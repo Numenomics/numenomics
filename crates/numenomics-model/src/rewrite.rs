@@ -82,6 +82,16 @@ pub enum KernelKind {
         /// Eliminated discrete latent variable.
         eliminated: VarId,
     },
+    /// Exact non-deduplicating Matheron conditional reconstruction for a dense GP block
+    /// (`NumenomicsPPL.DenseGp.matheron_map`): `f | y, θ = m + z₁ + K (K + σ² I)⁻¹ (y - m - (z₁ + z₂))`.
+    DenseGpMatheron {
+        /// Latent GP vector dimension `N`.
+        latent_dim: DimId,
+        /// Eliminated latent GP variable `f`.
+        eliminated: VarId,
+        /// Certified expression calling `dense_gp.rbf_matheron_reconstruct` in `post.exprs`.
+        spec: ExprId,
+    },
     /// Uniform random permutation over a `DimKind::Set` symmetry group.
     UniformGroup {
         /// Symmetric `Set` dimension.

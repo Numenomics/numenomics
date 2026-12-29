@@ -9,14 +9,18 @@
 //! - Strict soundness gate: `enable_dense_gp: false` default invariance & `PlanCache` isolation
 
 use numenomics_core::simd::cholesky_in_place;
-use numenomics_model::{DecisionStatus, DistFamily, GpKernel, Model, PsdStatus};
+use numenomics_model::{
+    DecisionStatus, DistFamily, GpKernel, KernelKind, Model, Posterior, PsdStatus,
+};
 use numenomics_passes::dense_gp::math::{
     exact_dense_gp_factorization, matheron_pushforward_covariance, matheron_sample, mv_normal_logp,
     rbf_covariance_1d, rbf_marginal_grad_1d,
 };
 use numenomics_passes::{
-    CompileOptions, DenseGpDeclineReason, DenseGpObsIndex, DenseGpObsKind, DenseGpPriorForm,
-    PlanCache, RULE_DENSE_GP_MARGINAL, analyze_dense_gp, compile_plan,
+    BoundData, CertError, CompileOptions, DenseGpCertDeclineReason, DenseGpDeclineReason,
+    DenseGpObsIndex, DenseGpObsKind, DenseGpPriorForm, PlanCache, RULE_DENSE_GP_MARGINAL,
+    ReconstructScratch, ReducedPosterior, ReducedScratch, THEOREM_DENSE_GP_MARGINAL,
+    analyze_dense_gp, compile_plan,
 };
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_syntax::{ModuleRegistry, compile_source};
@@ -995,81 +999,95 @@ model gp_prior_only[N](x: real[N]) {
 }
 
 // ============================================================================
-// 3. STRICT SOUNDNESS GATE & DEFAULT COMPILATION INVARIANCE
+// 3. CERTIFIED SOUNDNESS GATE, DEFAULT COMPILATION, AND CACHE ISOLATION
 // ============================================================================
 
 #[test]
-fn dense_gp_disabled_by_default_and_gated_in_compile_plan_and_cache() {
+fn dense_gp_certified_by_default_and_togglable_in_compile_plan_and_cache() {
     let default_opts = CompileOptions::default();
     assert!(
-        !default_opts.enable_dense_gp,
-        "enable_dense_gp MUST default to false"
+        default_opts.enable_dense_gp,
+        "enable_dense_gp MUST default to true for models passing the 5-point Lean certifier"
     );
 
     let model = parse_model(FIXTURE_GP_RBF_CENTERED, "gp_rbf_centered");
 
-    // Default compilation: zero dense GP analysis, zero dense GP decisions, 100% unchanged density.
+    // Default compilation on certified RBF+jitter model: eliminates f (N+3 -> 3),
+    // emits Proved CertWitness::DenseGp + Tono positivity receipt, and replays cleanly!
     let plan_default = compile_plan(&model, default_opts).expect("default compile");
-    assert_eq!(plan_default.dense_gp_analysis.matches.len(), 0);
+    assert_eq!(plan_default.dense_gp_eliminations.len(), 1);
+    assert_eq!(plan_default.dense_gp_cert_declines.len(), 0);
     assert_eq!(plan_default.dense_gp_analysis.declines.len(), 0);
-    assert!(
-        plan_default
-            .decisions
-            .iter()
-            .all(|d| d.rule.0 != RULE_DENSE_GP_MARGINAL),
-        "default compile must emit zero dense GP decisions"
-    );
     assert!(
         plan_default
             .post_constrained
             .state_vars
             .iter()
-            .any(|v| v.name == "f"),
-        "default compile must not eliminate f"
+            .all(|v| v.name != "f"),
+        "certified compile must eliminate f"
+    );
+    assert!(
+        plan_default.decisions.iter().any(|d| {
+            d.rule.0 == RULE_DENSE_GP_MARGINAL
+                && d.status == DecisionStatus::Fired
+                && d.reason.contains("cert=Proved@")
+        }),
+        "certified compile must log Fired Proved decision: {:?}",
+        plan_default.decisions
+    );
+    assert_eq!(
+        plan_default.dense_gp_eliminations[0].certificate.theorem,
+        THEOREM_DENSE_GP_MARGINAL
     );
     plan_default
         .replay_certificates()
-        .expect("default plan certificates replay");
+        .expect("certified dense GP plan certificates replay cleanly");
 
-    // Opt-in scaffolding mode (`enable_dense_gp: true`): records match & Skipped decision,
-    // emits ZERO unverified certificates, and preserves exact post_constrained density hash!
-    let opt_in_opts = default_opts.with_dense_gp(true);
-    let plan_opt_in = compile_plan(&model, opt_in_opts).expect("opt-in compile");
-    assert_eq!(plan_opt_in.dense_gp_analysis.matches.len(), 1);
-    assert_eq!(plan_opt_in.dense_gp_analysis.declines.len(), 0);
-    assert_eq!(
-        plan_default.post_constrained.content_hash(),
-        plan_opt_in.post_constrained.content_hash(),
-        "scaffolding mode must not mutate post_constrained density before Lean proof merges"
+    // Opt-out mode (`enable_dense_gp: false`): zero dense GP eliminations, zero decisions,
+    // `f` remains in `post_constrained.state_vars`.
+    let disabled_opts = default_opts.with_dense_gp(false);
+    let plan_disabled = compile_plan(&model, disabled_opts).expect("disabled compile");
+    assert_eq!(plan_disabled.dense_gp_eliminations.len(), 0);
+    assert_eq!(plan_disabled.dense_gp_analysis.matches.len(), 0);
+    assert!(
+        plan_disabled
+            .decisions
+            .iter()
+            .all(|d| d.rule.0 != RULE_DENSE_GP_MARGINAL),
+        "disabled compile must emit zero dense GP decisions"
     );
     assert!(
-        plan_opt_in.decisions.iter().any(|d| {
-            d.rule.0 == RULE_DENSE_GP_MARGINAL
-                && d.status == DecisionStatus::Skipped
-                && d.reason.contains("NumenomicsPPL.denseGp_sound")
-        }),
-        "opt-in compile must log explicit scaffolding gate decision: {:?}",
-        plan_opt_in.decisions
+        plan_disabled
+            .post_constrained
+            .state_vars
+            .iter()
+            .any(|v| v.name == "f"),
+        "disabled compile must not eliminate f"
     );
-    plan_opt_in
+    assert_ne!(
+        plan_default.post_constrained.content_hash(),
+        plan_disabled.post_constrained.content_hash(),
+        "certified elimination must transform post_constrained density"
+    );
+    plan_disabled
         .replay_certificates()
-        .expect("opt-in scaffolding plan certificates replay cleanly");
+        .expect("disabled plan certificates replay cleanly");
 
-    // PlanCache MUST distinguish `enable_dense_gp: false` from `enable_dense_gp: true`.
+    // PlanCache MUST distinguish `enable_dense_gp: true` from `enable_dense_gp: false`.
     let mut cache = PlanCache::new();
     let cached_default = cache
         .get_or_compile(&model, default_opts)
         .expect("cache default");
-    let cached_opt_in = cache
-        .get_or_compile(&model, opt_in_opts)
-        .expect("cache opt-in");
+    let cached_disabled = cache
+        .get_or_compile(&model, disabled_opts)
+        .expect("cache disabled");
     assert_eq!(
         cache.misses(),
         2,
         "cache must not alias enable_dense_gp flags"
     );
-    assert_eq!(cached_default.dense_gp_analysis.matches.len(), 0);
-    assert_eq!(cached_opt_in.dense_gp_analysis.matches.len(), 1);
+    assert_eq!(cached_default.dense_gp_eliminations.len(), 1);
+    assert_eq!(cached_disabled.dense_gp_eliminations.len(), 0);
 }
 
 #[test]
@@ -1225,4 +1243,548 @@ model schools[School](y: real[School], se: positive[School]) {
     let schools_analysis = analyze_dense_gp(&schools_model.to_constrained_density());
     assert_eq!(schools_analysis.matches.len(), 0);
     assert_eq!(schools_analysis.declines.len(), 0);
+}
+
+// ============================================================================
+// 4. PHASE 2 MANDATORY 5-POINT LEAN CONTRACT & RUNTIME VERIFICATION TESTS
+// ============================================================================
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase2_contract_points_1_and_2_decline_all_outside_lean_subset_patterns() {
+    let expect_cert_decline = |src: &str, entry: &str| -> DenseGpCertDeclineReason {
+        let model = parse_model(src, entry);
+        let plan = compile_plan(&model, CompileOptions::default()).expect("compile_plan");
+        assert!(
+            plan.dense_gp_eliminations.is_empty(),
+            "`{entry}` fell outside pudding#149 Lean subset and MUST NOT emit CertWitness::DenseGp"
+        );
+        assert!(
+            plan.decisions.iter().any(|d| {
+                d.rule.0 == RULE_DENSE_GP_MARGINAL && d.status == DecisionStatus::Refused
+            }),
+            "`{entry}` must emit DecisionStatus::Refused diagnostic: {:?}",
+            plan.decisions
+        );
+        assert_eq!(
+            plan.dense_gp_cert_declines.len(),
+            1,
+            "`{entry}` expected 1 cert decline, got: {:?}",
+            plan.dense_gp_cert_declines
+        );
+        plan.dense_gp_cert_declines[0].reason.clone()
+    };
+
+    // 1a. Zero jitter literal (`diag(0.0, N)`).
+    let src_zero_j = r"
+model gp_zero_j[N](x: real[N], y: real[N]) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = rbf(x, alpha, ell) + diag(0.0, N)
+    f: real[N] ~ mv_normal(zeros(N), k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+";
+    assert!(matches!(
+        expect_cert_decline(src_zero_j, "gp_zero_j"),
+        DenseGpCertDeclineReason::InvalidJitter { .. }
+    ));
+
+    // 1b. Missing jitter altogether (`rbf(x, alpha, ell)` with no `diag`).
+    let src_no_j = r"
+model gp_no_j[N](x: real[N], y: real[N]) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = rbf(x, alpha, ell)
+    f: real[N] ~ mv_normal(zeros(N), k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+";
+    assert_eq!(
+        expect_cert_decline(src_no_j, "gp_no_j"),
+        DenseGpCertDeclineReason::NonRbfOrMissingOutsideJitter
+    );
+
+    // 1c. Parameter-stage jitter (`j: positive ~ exponential(1.0)`).
+    let src_param_j = r"
+model gp_param_j[N](x: real[N], y: real[N]) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    j: positive ~ exponential(10.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = rbf(x, alpha, ell) + diag(j, N)
+    f: real[N] ~ mv_normal(zeros(N), k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+";
+    assert!(matches!(
+        expect_cert_decline(src_param_j, "gp_param_j"),
+        DenseGpCertDeclineReason::InvalidJitter { .. }
+    ));
+
+    // 1d. Jitter strictly INSIDE amplitude (`alpha^2 * (rbf(x, 1.0, ell) + diag(1e-6, N))`).
+    let src_inside_amp = r"
+model gp_inside_amp[N](x: real[N], y: real[N]) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = (alpha ^ 2) * (rbf(x, 1.0, ell) + diag(1e-6, N))
+    f: real[N] ~ mv_normal(zeros(N), k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+";
+    assert_eq!(
+        expect_cert_decline(src_inside_amp, "gp_inside_amp"),
+        DenseGpCertDeclineReason::NonRbfOrMissingOutsideJitter
+    );
+
+    // 1e. Vector data jitter (`j_vec: positive[N]`).
+    let src_vec_j = r"
+model gp_vec_j[N](x: real[N], j_vec: positive[N], y: real[N]) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = rbf(x, alpha, ell) + diag(j_vec)
+    f: real[N] ~ mv_normal(zeros(N), k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+";
+    assert!(matches!(
+        expect_cert_decline(src_vec_j, "gp_vec_j"),
+        DenseGpCertDeclineReason::InvalidJitter { .. }
+    ));
+
+    // 2a. Non-RBF kernel (`matern32`).
+    let src_matern32 = r"
+model gp_matern32[N](x: real[N], y: real[N]) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = matern32(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(zeros(N), k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+";
+    assert_eq!(
+        expect_cert_decline(src_matern32, "gp_matern32"),
+        DenseGpCertDeclineReason::NonRbfOrMissingOutsideJitter
+    );
+
+    // 2b. Heteroscedastic observation noise (`se[i]`).
+    let src_hetero = r"
+model gp_hetero[N](x: real[N], se: positive[N], y: real[N]) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(zeros(N), k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], se[i]) }
+}
+";
+    assert_eq!(
+        expect_cert_decline(src_hetero, "gp_hetero"),
+        DenseGpCertDeclineReason::NonScalarObsNoise
+    );
+
+    // 2c. Broader #308 fixtures outside the Lean-proved subset MUST decline cleanly:
+    assert!(matches!(
+        expect_cert_decline(FIXTURE_GP_CHOL_CENTERED, "gp_chol_centered"),
+        DenseGpCertDeclineReason::PriorNotCenteredCovariance { .. }
+    ));
+    assert!(matches!(
+        expect_cert_decline(FIXTURE_GP_CHOL_NONCENTERED, "gp_chol_noncentered"),
+        DenseGpCertDeclineReason::PriorNotCenteredCovariance { .. }
+    ));
+    assert!(matches!(
+        expect_cert_decline(FIXTURE_GP_INDEXED_HETERO, "gp_indexed_heteroscedastic"),
+        DenseGpCertDeclineReason::NonDirectIdentityObservation { .. }
+    ));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase2_contract_point_5_exact_amplitude_gradient_without_jitter_to_1e12() {
+    // Use an appreciable jitter `j = 0.25` so that erroneously differentiating jitter into
+    // `d_alpha C = 2 (K_signal + j I) / alpha` produces a glaring ~0.2+ error (analogous to
+    // the 16.057 vs 15.826 discrepancy documented in pudding#149!), while the exact
+    // `d_alpha C = 2 K_signal / alpha` matches central FD and analytical formula to < 1e-12!
+    let src = r"
+model gp_large_jitter[N](x: real[N], y: real[N]) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = rbf(x, alpha, ell) + diag(0.25, N)
+    f: real[N] ~ mv_normal(zeros(N), k_cov)
+    plate i in N {
+        observe y[i] ~ normal(f[i], sigma)
+    }
+}
+";
+    let model = parse_model(src, "gp_large_jitter");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile");
+    assert_eq!(plan.dense_gp_eliminations.len(), 1);
+    plan.replay_certificates().expect("replay cert");
+
+    let inputs = vec![-1.5, -0.7, 0.0, 0.6, 1.3, 2.1];
+    let obs_y = vec![0.4, -0.2, 0.9, 1.1, 0.3, -0.5];
+    let dim = inputs.len();
+    let jitter = 0.25;
+
+    let bound = BoundData::new()
+        .with_dim("N", dim)
+        .with_reals("x", inputs.clone())
+        .with_reals("y", obs_y.clone());
+    let posterior = ReducedPosterior::bind(plan, &bound).expect("bind");
+    assert_eq!(posterior.layout().total_dim, 3);
+
+    let alpha = 1.35_f64;
+    let ell = 0.85_f64;
+    let sigma = 0.42_f64;
+    let q = vec![alpha.ln(), ell.ln(), sigma.ln()];
+
+    let mut scratch = ReducedScratch::default();
+    let mut grad_u = vec![0.0_f64; 3];
+    let lp = posterior
+        .eval_value_grad(&q, &mut grad_u, &mut scratch)
+        .as_finite()
+        .expect("finite marginal logp");
+
+    // Expected constrained gradients = prior grad + marginal grad (WITHOUT jitter in d_alpha!).
+    let (marg_alpha_g, marg_ell_g, marg_sigma_g) =
+        rbf_marginal_grad_1d(&inputs, &obs_y, alpha, ell, jitter, sigma).expect("analytic grad");
+    // half_normal(2.0): d/dx [-0.5 (x/2)^2] = -x/4; exponential(1.0): d/dx [-x] = -1.0.
+    // Unconstrained log-bijector: q = ln(x), d/dq = x * d/dx + 1 (Jacobian term +q -> +1).
+    let expected_gu_alpha = alpha * (-alpha / 4.0 + marg_alpha_g) + 1.0;
+    let expected_gu_ell = ell * (-ell / 4.0 + marg_ell_g) + 1.0;
+    let expected_gu_sigma = sigma * (-1.0 + marg_sigma_g) + 1.0;
+
+    assert!(
+        (grad_u[0] - expected_gu_alpha).abs() < 1e-12,
+        "d/d(log alpha) mismatch: got {:.15}, expected {:.15}, diff={:.3e}",
+        grad_u[0],
+        expected_gu_alpha,
+        (grad_u[0] - expected_gu_alpha).abs()
+    );
+    assert!(
+        (grad_u[1] - expected_gu_ell).abs() < 1e-12,
+        "d/d(log ell) mismatch: got {:.15}, expected {:.15}, diff={:.3e}",
+        grad_u[1],
+        expected_gu_ell,
+        (grad_u[1] - expected_gu_ell).abs()
+    );
+    assert!(
+        (grad_u[2] - expected_gu_sigma).abs() < 1e-12,
+        "d/d(log sigma) mismatch: got {:.15}, expected {:.15}, diff={:.3e}",
+        grad_u[2],
+        expected_gu_sigma,
+        (grad_u[2] - expected_gu_sigma).abs()
+    );
+
+    // 6th-order Richardson central finite-difference check to < 1e-12 on all 3 coords!
+    let eval_at = |q_pt: &[f64]| -> f64 {
+        let mut s = ReducedScratch::default();
+        posterior
+            .eval_value(q_pt, &mut s)
+            .as_finite()
+            .expect("finite")
+    };
+    assert!((eval_at(&q) - lp).abs() < 1e-14);
+    let h = 2e-3_f64;
+    for idx in 0..3 {
+        let shift = |delta: f64| {
+            let mut pt = q.clone();
+            pt[idx] += delta;
+            eval_at(&pt)
+        };
+        let d1 = (shift(h) - shift(-h)) / (2.0 * h);
+        let d2 = (shift(2.0 * h) - shift(-2.0 * h)) / (4.0 * h);
+        let d3 = (shift(3.0 * h) - shift(-3.0 * h)) / (6.0 * h);
+        // Exact 6th-order central difference: (45 d1 - 9 d2 + d3) / 37 -> wait: standard weights:
+        // f'(0) = (45*(f(h)-f(-h)) - 9*(f(2h)-f(-2h)) + (f(3h)-f(-3h))) / (60*h)
+        //       = (90/60)*d1 - (36/60)*d2 + (6/60)*d3 = 1.5*d1 - 0.6*d2 + 0.1*d3
+        let fd = 1.5 * d1 - 0.6 * d2 + 0.1 * d3;
+        assert!(
+            (grad_u[idx] - fd).abs() < 1e-12,
+            "6th-order Richardson FD mismatch at coord {idx}: analytic={:.15}, fd={:.15}, diff={:.3e}",
+            grad_u[idx],
+            fd,
+            (grad_u[idx] - fd).abs()
+        );
+    }
+
+    // Explicitly demonstrate the buggy jitter-in-d_alpha formula differs markedly!
+    let mut c_mat = rbf_covariance_1d(&inputs, alpha, ell, jitter + sigma * sigma);
+    cholesky_in_place(&mut c_mat, dim).expect("chol C");
+    let fact = exact_dense_gp_factorization(
+        dim,
+        dim,
+        &vec![0.0; dim],
+        &rbf_covariance_1d(&inputs, alpha, ell, jitter),
+        &vec![0.0; dim],
+        &identity_matrix(dim),
+        &diag_matrix(&vec![sigma * sigma; dim]),
+        &obs_y,
+    )
+    .expect("fact");
+    // Extra erroneous diagonal trace term if jitter were included in d_alpha C:
+    // 0.5 * sum_i (a_i^2 - C_inv_ii) * (2 * jitter / alpha)
+    let mut c_inv_diag = vec![0.0; dim];
+    for col in 0..dim {
+        let mut basis = vec![0.0; dim];
+        basis[col] = 1.0;
+        let fwd =
+            numenomics_passes::dense_gp::math::solve_lower_vec(dim, &c_mat, &basis).expect("fwd");
+        let inv_col =
+            numenomics_passes::dense_gp::math::solve_upper_transpose_vec(dim, &c_mat, &fwd)
+                .expect("inv_col");
+        c_inv_diag[col] = inv_col[col];
+    }
+    let buggy_extra_d_alpha: f64 = (0..dim)
+        .map(|i| (fact.alpha_vec[i] * fact.alpha_vec[i] - c_inv_diag[i]) * jitter / alpha)
+        .sum();
+    assert!(
+        buggy_extra_d_alpha.abs() > 0.1,
+        "sanity check: jitter-in-d_alpha bug would introduce large error ({buggy_extra_d_alpha:.4})"
+    );
+    let buggy_gu_alpha = alpha * (-alpha / 4.0 + marg_alpha_g + buggy_extra_d_alpha) + 1.0;
+    assert!(
+        (grad_u[0] - buggy_gu_alpha).abs() > 0.1,
+        "runtime gradient must NOT match buggy jitter-included d_alpha"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+fn phase2_contract_points_3_and_4_non_dedup_matheron_and_no_jitter_folding() {
+    // Appreciable jitter `j = 0.25` with EXACT DUPLICATE INPUTS `x[1] == x[2]` and `x[3] == x[4]`:
+    // 1. Proves non-deduplicating Matheron reconstruction: coincident rows have independent jitter
+    //    so `Var(f[1] - f[2] | y) = 2 j sigma^2 / (j + sigma^2) > 0` (NOT 0 as deduped gp_marginal.rs!).
+    // 2. Proves jitter is NEVER folded into observation noise: true posterior `f | y` under
+    //    `K = alpha^2 R_ell + j I, R = sigma^2 I` differs dramatically from folded
+    //    `K' = alpha^2 R_ell, R' = (sigma^2 + j) I`, and our Matheron draws match the TRUE law!
+    let src = r"
+model gp_dup_no_fold[N](x: real[N], y: real[N]) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = rbf(x, alpha, ell) + diag(0.25, N)
+    f: real[N] ~ mv_normal(zeros(N), k_cov)
+    plate i in N {
+        observe y[i] ~ normal(f[i], sigma)
+    }
+}
+";
+    let model = parse_model(src, "gp_dup_no_fold");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile");
+    assert_eq!(plan.dense_gp_eliminations.len(), 1);
+    plan.replay_certificates().expect("replay cert");
+
+    // Exact duplicate inputs at indices (1, 2) and (3, 4)!
+    let inputs = vec![-1.0, 0.0, 0.0, 1.0, 1.0];
+    let obs_y = vec![-0.4, 1.2, -0.8, 0.9, -0.3];
+    let dim = inputs.len();
+    let jitter = 0.25;
+    let alpha = 1.1_f64;
+    let ell = 0.9_f64;
+    let sigma = 0.5_f64;
+    let q = vec![alpha.ln(), ell.ln(), sigma.ln()];
+
+    let bound = BoundData::new()
+        .with_dim("N", dim)
+        .with_reals("x", inputs.clone())
+        .with_reals("y", obs_y.clone());
+    let posterior = ReducedPosterior::bind(plan, &bound).expect("bind");
+
+    // Exact TRUE conditional moments (`K = alpha^2 R + j I, R = sigma^2 I`).
+    let k_true = rbf_covariance_1d(&inputs, alpha, ell, jitter);
+    let r_true = diag_matrix(&vec![sigma * sigma; dim]);
+    let true_fact = exact_dense_gp_factorization(
+        dim,
+        dim,
+        &vec![0.0; dim],
+        &k_true,
+        &vec![0.0; dim],
+        &identity_matrix(dim),
+        &r_true,
+        &obs_y,
+    )
+    .expect("true fact");
+
+    // Exact WRONG folded conditional moments (`K' = alpha^2 R, R' = (sigma^2 + j) I`).
+    let k_folded = rbf_covariance_1d(&inputs, alpha, ell, 0.0);
+    let r_folded = diag_matrix(&vec![sigma * sigma + jitter; dim]);
+    let folded_fact = exact_dense_gp_factorization(
+        dim,
+        dim,
+        &vec![0.0; dim],
+        &k_folded,
+        &vec![0.0; dim],
+        &identity_matrix(dim),
+        &r_folded,
+        &obs_y,
+    )
+    .expect("folded fact");
+
+    // Confirm marginal log-densities match identically (why folding is such a dangerous bug!).
+    assert!((true_fact.marginal_logp - folded_fact.marginal_logp).abs() < 1e-12);
+    // Confirm conditional posterior means differ strongly between true and folded laws!
+    assert!(
+        (true_fact.posterior_mean[1] - folded_fact.posterior_mean[1]).abs() > 0.3,
+        "true vs folded posterior mean must differ substantially"
+    );
+
+    // Check `ReducedPosterior::conditional_dense_gp_moments` matches TRUE law to < 1e-12.
+    let (rt_mean, rt_cov) = posterior
+        .conditional_dense_gp_moments(&q, 0)
+        .expect("conditional moments");
+    for i in 0..dim {
+        assert!((rt_mean[i] - true_fact.posterior_mean[i]).abs() < 1e-12);
+        for j in 0..dim {
+            assert!((rt_cov[i * dim + j] - true_fact.posterior_cov[i * dim + j]).abs() < 1e-12);
+        }
+    }
+
+    // Check `reconstruct_flat_into` is BIT-FOR-BIT identical to `Posterior::reconstruct`.
+    let flat_slots: Vec<(&str, usize)> = (0..dim).map(|i| ("f", i)).collect();
+    let flat_plan = posterior
+        .compile_flat_reconstruct_plan(&flat_slots, &[])
+        .expect("flat plan");
+    let mut flat_scratch = ReconstructScratch::default();
+    let mut flat_row = vec![0.0_f64; dim];
+
+    let n_draws = 12_000usize;
+    let mut mean_acc = vec![0.0_f64; dim];
+    let mut cov_acc = vec![0.0_f64; dim * dim];
+    let mut diff12_sq_acc = 0.0_f64;
+    let mut diff12_acc = 0.0_f64;
+
+    for draw_idx in 0..n_draws {
+        let seed = 0xD35E_6B00_u64 + draw_idx as u64;
+        posterior
+            .reconstruct_flat_into(&q, seed, &flat_plan, &mut flat_scratch, &mut flat_row)
+            .expect("flat reconstruct");
+        if draw_idx < 16 {
+            let draw = posterior.reconstruct(&q, seed).expect("reconstruct");
+            let f_map = &draw.values["f"];
+            for i in 0..dim {
+                assert_eq!(
+                    flat_row[i].to_bits(),
+                    f_map[i].to_bits(),
+                    "reconstruct_flat_into must be bitwise identical to Posterior::reconstruct"
+                );
+            }
+        }
+        // Duplicate rows MUST NOT be identical!
+        assert_ne!(
+            flat_row[1].to_bits(),
+            flat_row[2].to_bits(),
+            "non-deduplicating Matheron MUST NOT force coincident rows f[1] == f[2]"
+        );
+        for i in 0..dim {
+            mean_acc[i] += flat_row[i];
+            for j in 0..dim {
+                cov_acc[i * dim + j] += flat_row[i] * flat_row[j];
+            }
+        }
+        let d12 = flat_row[1] - flat_row[2];
+        diff12_acc += d12;
+        diff12_sq_acc += d12 * d12;
+    }
+
+    let nf = n_draws as f64;
+    for i in 0..dim {
+        let emp_mean = mean_acc[i] / nf;
+        let post_sd = true_fact.posterior_cov[i * dim + i].sqrt();
+        let mc_se = post_sd / nf.sqrt();
+        assert!(
+            (emp_mean - true_fact.posterior_mean[i]).abs() < 5.0 * mc_se,
+            "Matheron mean mismatch at f[{i}]: emp={emp_mean:.5}, true={:.5}, folded={:.5}",
+            true_fact.posterior_mean[i],
+            folded_fact.posterior_mean[i]
+        );
+        for j in 0..dim {
+            let emp_cov = cov_acc[i * dim + j] / nf - (mean_acc[i] / nf) * (mean_acc[j] / nf);
+            assert!(
+                (emp_cov - true_fact.posterior_cov[i * dim + j]).abs() < 0.025,
+                "Matheron cov[{i},{j}] mismatch: emp={emp_cov:.5}, true={:.5}, folded={:.5}",
+                true_fact.posterior_cov[i * dim + j],
+                folded_fact.posterior_cov[i * dim + j]
+            );
+        }
+    }
+
+    // Verify exact non-zero conditional difference variance for duplicate inputs:
+    // Var(f[1] - f[2] | y) = 2 * j * sigma^2 / (j + sigma^2) = 2 * 0.25 * 0.25 / 0.5 = 0.25!
+    let expected_var_diff12 = 2.0 * jitter * (sigma * sigma) / (jitter + sigma * sigma);
+    let emp_var_diff12 = diff12_sq_acc / nf - (diff12_acc / nf).powi(2);
+    assert!(
+        (emp_var_diff12 - expected_var_diff12).abs() < 0.02,
+        "duplicate-row difference variance mismatch: emp={emp_var_diff12:.5}, expected={expected_var_diff12:.5} (deduped sampler would give 0.0!)"
+    );
+}
+
+#[test]
+fn phase2_wrapper_tampering_and_2d_inputs_with_nonzero_mean() {
+    // 1. 2D inputs `X: real[N, D]` + non-zero scalar prior mean `mu ~ normal(0, 2)` + Stage::Data scalar jitter!
+    let src_2d = r"
+model gp_2d_mean_data_j[N, D](x: real[N, D], j_data: positive, y: real[N]) {
+    mu ~ normal(0.0, 2.0)
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = rbf(x, alpha, ell) + diag(j_data, N)
+    f: real[N] ~ mv_normal(mu, k_cov)
+    plate i in N {
+        observe y[i] ~ normal(f[i], sigma)
+    }
+}
+";
+    let model = parse_model(src_2d, "gp_2d_mean_data_j");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile 2d GP");
+    assert_eq!(plan.dense_gp_eliminations.len(), 1);
+    plan.replay_certificates().expect("replay 2d GP cert");
+
+    // Non-positive runtime data jitter MUST be rejected at bind time!
+    let bad_bound = BoundData::new()
+        .with_dim("N", 4)
+        .with_dim("D", 2)
+        .with_reals("x", vec![0.0, 0.1, 0.5, -0.2, 1.0, 0.4, 1.5, -0.5])
+        .with_reals("j_data", vec![0.0])
+        .with_reals("y", vec![0.2, -0.1, 0.5, 0.3]);
+    let bind_err = ReducedPosterior::bind(plan.clone(), &bad_bound)
+        .expect_err("zero runtime data jitter must fail at bind");
+    assert!(
+        bind_err.contains("strictly positive and finite"),
+        "unexpected bind error: {bind_err}"
+    );
+
+    // Positive data jitter binds cleanly with 4 surviving dims (`mu, alpha, ell, sigma`).
+    let good_bound = BoundData::new()
+        .with_dim("N", 4)
+        .with_dim("D", 2)
+        .with_reals("x", vec![0.0, 0.1, 0.5, -0.2, 1.0, 0.4, 1.5, -0.5])
+        .with_reals("j_data", vec![1e-4])
+        .with_reals("y", vec![0.2, -0.1, 0.5, 0.3]);
+    let post = ReducedPosterior::bind(plan.clone(), &good_bound).expect("bind 2d GP");
+    assert_eq!(post.layout().total_dim, 4);
+
+    // 2. Red-team wrapper tampering: mutating jitter_expr or reconstruct kernel MUST fail replay!
+    let mut bad_jitter_wrapper = plan.clone();
+    bad_jitter_wrapper.dense_gp_eliminations[0].jitter_expr =
+        bad_jitter_wrapper.dense_gp_eliminations[0].obs_sd;
+    assert!(matches!(
+        bad_jitter_wrapper.replay_certificates(),
+        Err(CertError::InvalidDenseGp(_))
+    ));
+
+    let mut bad_recon_wrapper = plan;
+    bad_recon_wrapper.dense_gp_eliminations[0]
+        .rewrite
+        .reconstruct
+        .kind = KernelKind::Identity;
+    assert!(matches!(
+        bad_recon_wrapper.replay_certificates(),
+        Err(CertError::InvalidPostFactors(_))
+    ));
 }

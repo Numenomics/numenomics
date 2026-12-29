@@ -103,6 +103,20 @@ pub const RULE_FP_STABILIZE: &str = "fp_stabilize";
 /// `fp_*` lemmas of the same file, one group per [`FpRewriteRule`].
 pub const THEOREM_FP_STABILIZE: &str = "NumenomicsPPL.soundRewrite_expr_congr";
 
+/// Canonical rule identifier for Pass 4 certified dense RBF GP marginalization (`Numenomics/numenomics#186`).
+pub const RULE_DENSE_GP_MARGINAL: &str = "pass4.dense_gp_marginal";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/DenseGp.lean`.
+pub const THEOREM_DENSE_GP_MARGINAL: &str = "NumenomicsPPL.denseGp_sound";
+
+/// Canonical marginal potential kernel for Pass 4 certified dense RBF GP marginalization
+/// (`y ~ N(m, α² R_ℓ(X) + j I + σ² I)` with strictly positive data-stage scalar jitter `j`).
+pub const KERNEL_DENSE_GP_MARGINAL: &str = "dense_gp.rbf_marginal";
+
+/// Canonical reconstruction kernel for Pass 4 non-deduplicating Matheron conditional sampling
+/// (`f | y, θ = m + z₁ + K (K + σ² I)⁻¹ (y - m - (z₁ + z₂))`, `K = α² R_ℓ(X) + j I`).
+pub const KERNEL_DENSE_GP_MATHERON: &str = "dense_gp.rbf_matheron_reconstruct";
+
 /// How observed data indexes into an eliminated Gaussian plate variable `alpha[plate_dim]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ObsIndexSpec {
@@ -546,6 +560,61 @@ impl LogQuadMultiObsBlockDiagWitness {
     }
 }
 
+/// Witness payload for [`THEOREM_DENSE_GP_MARGINAL`] (`NumenomicsPPL.denseGp_sound`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DenseGpWitness {
+    /// Eliminated unconstrained latent GP vector variable (`f: real[latent_dim]`).
+    pub eliminated_var: VarId,
+    /// Latent GP dimension `N` (`f: real[N]`, `y: real[N]`, `X: real[N]` or `real[N, D]`).
+    pub latent_dim: DimId,
+    /// Factor ID of the centered GP prior `f ~ mv_normal(prior_mean, prior_covariance)`.
+    pub prior_factor_id: FactorId,
+    /// Factor ID of the 1-to-1 scalar Gaussian likelihood `plate i in N { observe y[i] ~ normal(f[i], obs_sd) }`.
+    pub obs_factor_id: FactorId,
+    /// Prior mean expression `m(θ)` (scalar or `[N]`, free of `eliminated_var` and plates).
+    pub prior_mean: ExprId,
+    /// Prior covariance expression `K` in `pre.exprs`, resolving to `rbf(X, alpha, ell) + diag(jitter, N)`.
+    pub prior_covariance: ExprId,
+    /// `Stage::Data` input matrix/vector expression `X` (`real[N]` or `real[N, D]`).
+    pub inputs_expr: ExprId,
+    /// Scalar RBF amplitude expression `alpha` (algebraically positive, free of `eliminated_var` and plates).
+    pub amplitude_expr: ExprId,
+    /// Scalar RBF length-scale expression `ell` (algebraically positive, free of `eliminated_var` and plates).
+    pub lengthscale_expr: ExprId,
+    /// Strictly positive scalar `Stage::Data` jitter expression `j` added strictly outside `alpha^2`.
+    pub jitter_expr: ExprId,
+    /// Observed response data variable `y: real[N]` in `data_vars`.
+    pub obs_var: VarId,
+    /// Scalar observation noise standard deviation `sigma` (algebraically positive, free of `eliminated_var` and plates).
+    pub obs_sd: ExprId,
+    /// Replacement marginal factor ID in `post.factors`.
+    pub marginal_factor_id: FactorId,
+    /// Flat word-array Tono certificate proving `jitter > 0, ell > 0, sigma > 0 |- jitter + 1/ell^2 + 1/sigma^2 > 0`.
+    pub positivity_tono_cert: Vec<i64>,
+    /// Certified expression in `post.exprs` calling [`KERNEL_DENSE_GP_MATHERON`].
+    pub reconstruct_matheron: ExprId,
+}
+
+impl DenseGpWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.eliminated_var.0);
+        enc.write_u32(self.latent_dim.0);
+        enc.write_u32(self.prior_factor_id.0);
+        enc.write_u32(self.obs_factor_id.0);
+        enc.write_u32(self.prior_mean.0);
+        enc.write_u32(self.prior_covariance.0);
+        enc.write_u32(self.inputs_expr.0);
+        enc.write_u32(self.amplitude_expr.0);
+        enc.write_u32(self.lengthscale_expr.0);
+        enc.write_u32(self.jitter_expr.0);
+        enc.write_u32(self.obs_var.0);
+        enc.write_u32(self.obs_sd.0);
+        enc.write_u32(self.marginal_factor_id.0);
+        enc.write_slice(&self.positivity_tono_cert, |e, &word| e.write_i64(word));
+        enc.write_u32(self.reconstruct_matheron.0);
+    }
+}
+
 /// Rule-specific structural witness carried inside a [`RewriteCertificate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CertWitness {
@@ -569,6 +638,9 @@ pub enum CertWitness {
     /// 1D multi-observation affine-Gaussian + `Stage::Data` `| mi(mask)` elimination
     /// (`NumenomicsPPL.logQuad_multiObsMasked_blockDiag_sound`).
     LogQuadMultiObsBlockDiag(LogQuadMultiObsBlockDiagWitness),
+    /// Dense RBF GP marginalization + non-deduplicating Matheron reconstruction
+    /// (`NumenomicsPPL.denseGp_sound`).
+    DenseGp(DenseGpWitness),
 }
 
 impl CertWitness {
@@ -604,6 +676,10 @@ impl CertWitness {
             }
             Self::LogQuadMultiObsBlockDiag(w) => {
                 enc.write_tag(7);
+                w.encode_canonical(enc);
+            }
+            Self::DenseGp(w) => {
+                enc.write_tag(8);
                 w.encode_canonical(enc);
             }
         }

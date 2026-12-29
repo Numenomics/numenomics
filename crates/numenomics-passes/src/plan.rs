@@ -1,6 +1,9 @@
 //! Fixed pass stack (Passes 0..6) and user-facing `explain()` reporting (RFC §4.3, §5.2).
 
-use crate::dense_gp::{DenseGpAnalysis, analyze_dense_gp};
+use crate::dense_gp::{
+    DenseGpAnalysis, DenseGpCertDecline, DenseGpElimination, dense_gp_decline_decisions,
+    eliminate_dense_gp,
+};
 use crate::fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
 use crate::hmm_marginal::{HmmMarginalElimination, eliminate_hmm_marginal};
 use crate::logquad::{
@@ -49,11 +52,14 @@ pub struct CompileOptions {
     pub optimize: u8,
     /// If `true`, [`compile_plan`] fails on any unproved (`Tested`/`Assumed`) rewrite.
     pub certified: bool,
-    /// Explicit opt-in gate for Pass 4 dense GP structural discovery and diagnostics
-    /// (`Numenomics/numenomics#186`).
+    /// Enables certified Pass 4 dense RBF GP marginalization + non-deduplicating Matheron
+    /// reconstruction (`Numenomics/numenomics#186`, `NumenomicsPPL.denseGp_sound`).
     ///
-    /// Strictly `false` by default until `NumenomicsPPL.denseGp_sound` is proved and merged:
-    /// when `false`, default compilation, pass decisions, and sampling are 100% unchanged.
+    /// Enabled by default (`true`) **ONLY** for models passing all 5 points of Astra+Opus's
+    /// Lean 4 soundness certifier (`CertWitness::DenseGp` + Tono positivity receipt). Broader
+    /// GP patterns outside the proved subset cleanly decline certification with explicit
+    /// `DecisionStatus::Refused` diagnostics. Set to `false` (or use [`compile_black_box`])
+    /// to disable Pass 4 dense GP elimination altogether.
     pub enable_dense_gp: bool,
 }
 
@@ -62,7 +68,7 @@ impl Default for CompileOptions {
         Self {
             optimize: 6,
             certified: true,
-            enable_dense_gp: false,
+            enable_dense_gp: true,
         }
     }
 }
@@ -128,11 +134,14 @@ pub struct CompiledPlan {
     pub mv_eliminations: Vec<BlockDiagMvElimination>,
     /// Certified Pass 4 multivariate `BlockDiag(k)` non-centered multi-block eliminations applied in order.
     pub nc_mv_eliminations: Vec<BlockDiagNcMvElimination>,
-    /// Read-only Pass 4 dense GP structural discovery & decline diagnostics (`#186`).
-    ///
-    /// Always empty unless [`CompileOptions::enable_dense_gp`] is explicitly `true` and
-    /// `optimize >= 4`. Never mutates the density or emits unverified certificates.
+    /// Certified Pass 4 dense RBF GP eliminations (`NumenomicsPPL.denseGp_sound`) applied in order.
+    pub dense_gp_eliminations: Vec<DenseGpElimination>,
+    /// Read-only Pass 4 dense GP structural discovery & decline diagnostics for uneliminated
+    /// candidate GP blocks (`#186`).
     pub dense_gp_analysis: DenseGpAnalysis,
+    /// Explicit Lean soundness contract decline diagnostics for structurally matched GP blocks
+    /// falling outside the certified `NumenomicsPPL.denseGp_sound` subset.
+    pub dense_gp_cert_declines: Vec<DenseGpCertDecline>,
     /// Certified Pass 5 automatic Gaussian non-centerings applied in order.
     pub non_centerings: Vec<NonCenterRewrite>,
     /// Typed Pass 6 bijectors applied (`Constrained -> Unconstrained`).
@@ -158,6 +167,7 @@ impl CompiledPlan {
                 + self.multi_obs_eliminations.len()
                 + self.mv_eliminations.len()
                 + self.nc_mv_eliminations.len()
+                + self.dense_gp_eliminations.len()
                 + self.non_centerings.len(),
         );
         for fp in &self.fp_stabilizations {
@@ -224,6 +234,16 @@ impl CompiledPlan {
                 evidence: &nc_mv.rewrite.evidence,
                 post: &nc_mv.rewrite.post,
                 certificate: &nc_mv.certificate,
+            });
+        }
+        for gp in &self.dense_gp_eliminations {
+            steps.push(PlanCertificateStep {
+                pass: 4,
+                target: Cow::Borrowed(&gp.eliminated_name),
+                family: "dense RBF GP (Matheron)",
+                evidence: &gp.rewrite.evidence,
+                post: &gp.rewrite.post,
+                certificate: &gp.certificate,
             });
         }
         for nc in &self.non_centerings {
@@ -298,6 +318,10 @@ impl CompiledPlan {
             verify_block_diag_nc_mv_wrapper_matches_cert(step_pre, nc_mv)?;
             step_pre = &nc_mv.rewrite.post;
         }
+        for gp in &self.dense_gp_eliminations {
+            verify_dense_gp_wrapper_matches_cert(step_pre, gp)?;
+            step_pre = &gp.rewrite.post;
+        }
         Ok(())
     }
 
@@ -337,10 +361,15 @@ impl CompiledPlan {
             || !self.multi_obs_eliminations.is_empty()
             || !self.mv_eliminations.is_empty()
             || !self.nc_mv_eliminations.is_empty();
-        let recon_note = if !self.hmm_marginals.is_empty() && has_gauss_elim {
+        let has_dense_gp = !self.dense_gp_eliminations.is_empty();
+        let recon_note = if !self.hmm_marginals.is_empty() && (has_gauss_elim || has_dense_gp) {
             "FFBS + exact conditional reconstruction enabled"
         } else if !self.hmm_marginals.is_empty() {
             "FFBS discrete reconstruction enabled"
+        } else if has_dense_gp && has_gauss_elim {
+            "exact conditional + Matheron GP reconstruction enabled"
+        } else if has_dense_gp {
+            "non-deduplicating Matheron GP reconstruction enabled"
         } else if has_gauss_elim {
             "exact conditional reconstruction enabled"
         } else if !self.non_centerings.is_empty() {
@@ -435,7 +464,9 @@ fn compile_with_passes(
     let mut multi_obs_eliminations = Vec::new();
     let mut mv_eliminations = Vec::new();
     let mut nc_mv_eliminations = Vec::new();
+    let mut dense_gp_eliminations = Vec::new();
     let mut dense_gp_analysis = DenseGpAnalysis::default();
+    let mut dense_gp_cert_declines = Vec::new();
     let mut non_centerings = Vec::new();
 
     // Pass 1: Floating-point expression stabilization (to fixed point).
@@ -542,8 +573,16 @@ fn compile_with_passes(
             nc_mv_eliminations.push(nc_mv);
         }
         if opts.enable_dense_gp {
-            dense_gp_analysis = analyze_dense_gp(&current);
-            decisions.extend(dense_gp_analysis.to_decisions());
+            while let Some(gp) = eliminate_dense_gp(&current)? {
+                opts.admit(&gp.rewrite, &gp.certificate)?;
+                decisions.push(gp.rewrite.explain.clone());
+                current = gp.rewrite.post.clone();
+                dense_gp_eliminations.push(gp);
+            }
+            let (analysis, cert_declines, decline_decisions) = dense_gp_decline_decisions(&current);
+            dense_gp_analysis = analysis;
+            dense_gp_cert_declines = cert_declines;
+            decisions.extend(decline_decisions);
         }
         decisions.extend(skipped_logquad_decisions(&current));
     }
@@ -597,6 +636,19 @@ fn compile_with_passes(
                 predicted_cost: None,
             });
         }
+        for gp in &dense_gp_eliminations {
+            decisions.push(Decision {
+                pass: 5,
+                rule: RuleId::new("non_center_chart"),
+                status: DecisionStatus::Skipped,
+                reason: format!(
+                    "{} already eliminated by Pass 4 (dense GP)",
+                    gp.eliminated_name
+                ),
+                spans: gp.rewrite.explain.spans.clone(),
+                predicted_cost: None,
+            });
+        }
         let reserved_names: Vec<&str> = model
             .vars
             .iter()
@@ -639,7 +691,9 @@ fn compile_with_passes(
         multi_obs_eliminations,
         mv_eliminations,
         nc_mv_eliminations,
+        dense_gp_eliminations,
         dense_gp_analysis,
+        dense_gp_cert_declines,
         non_centerings,
         bijectors,
         decisions,
@@ -1161,6 +1215,74 @@ fn verify_block_diag_nc_mv_wrapper_matches_cert(
         return Err(CertError::InvalidPostFactors(
             "BlockDiagNcMvElimination reconstruction kernel diverges from certified witness".into(),
         ));
+    }
+    Ok(())
+}
+
+fn verify_dense_gp_wrapper_matches_cert(
+    step_pre: &Density<Constrained>,
+    gp: &DenseGpElimination,
+) -> Result<(), CertError> {
+    let CertWitness::DenseGp(w) = &gp.certificate.witness else {
+        return Err(CertError::InvalidDenseGp(format!(
+            "DenseGpElimination `{}` does not carry a DenseGpWitness",
+            gp.eliminated_name
+        )));
+    };
+    let Some(elim_name) = lookup_var_name(step_pre, w.eliminated_var) else {
+        return Err(CertError::InvalidEliminatedVar(
+            w.eliminated_var,
+            "missing from step pre-density".into(),
+        ));
+    };
+    let Some(dim_name) = lookup_dim_name(step_pre, w.latent_dim) else {
+        return Err(CertError::InvalidDenseGp(
+            "latent_dim missing from step pre-density".into(),
+        ));
+    };
+    let Some(obs_var_name) = lookup_var_name(step_pre, w.obs_var) else {
+        return Err(CertError::InvalidObsFactor(
+            "obs_var missing from step pre-density".into(),
+        ));
+    };
+    if gp.eliminated_var != w.eliminated_var
+        || gp.eliminated_name != elim_name
+        || gp.latent_dim != w.latent_dim
+        || gp.latent_dim_name != dim_name
+        || gp.prior_factor_id != w.prior_factor_id
+        || gp.obs_factor_id != w.obs_factor_id
+        || gp.prior_mean != w.prior_mean
+        || gp.prior_covariance != w.prior_covariance
+        || gp.inputs_expr != w.inputs_expr
+        || gp.amplitude_expr != w.amplitude_expr
+        || gp.lengthscale_expr != w.lengthscale_expr
+        || gp.jitter_expr != w.jitter_expr
+        || gp.obs_var != w.obs_var
+        || gp.obs_var_name != obs_var_name
+        || gp.obs_sd != w.obs_sd
+        || gp.marginal_factor_id != w.marginal_factor_id
+        || gp.reconstruct_matheron != w.reconstruct_matheron
+    {
+        return Err(CertError::InvalidDenseGp(format!(
+            "DenseGpElimination `{}` wrapper fields diverge from certified DenseGpWitness",
+            gp.eliminated_name
+        )));
+    }
+    let recon_ok = matches!(
+        &gp.rewrite.reconstruct.kind,
+        KernelKind::DenseGpMatheron {
+            latent_dim,
+            eliminated,
+            spec,
+        } if *latent_dim == w.latent_dim
+            && *eliminated == w.eliminated_var
+            && *spec == w.reconstruct_matheron
+    );
+    if !recon_ok {
+        return Err(CertError::InvalidPostFactors(format!(
+            "DenseGpElimination `{}` reconstruction kernel diverges from certified Matheron witness",
+            gp.eliminated_name
+        )));
     }
     Ok(())
 }

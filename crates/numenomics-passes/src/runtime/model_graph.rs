@@ -103,6 +103,7 @@ pub(crate) fn build_native_model_graph(
         || !plan.eliminations.is_empty()
         || !plan.mv_eliminations.is_empty()
         || !plan.nc_mv_eliminations.is_empty()
+        || !plan.dense_gp_eliminations.is_empty()
     {
         return None;
     }

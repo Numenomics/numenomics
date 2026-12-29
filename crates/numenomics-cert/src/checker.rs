@@ -2,16 +2,17 @@
 //! auditable, zero `unsafe`, zero floating-point heuristics).
 
 use crate::cert::{
-    CertWitness, FpStabilizeWitness, HmmMarginalWitness, KERNEL_LOGQUAD_COND_LINEAR,
-    KERNEL_LOGQUAD_COND_PREC, KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR,
-    KERNEL_LOGQUAD_MULTI_OBS_COND_PREC, KERNEL_LOGQUAD_MULTI_OBS_MARGINAL,
-    KERNEL_LOGQUAD_MV_COND_LINEAR, KERNEL_LOGQUAD_MV_COND_PREC, KERNEL_LOGQUAD_NC_COND_LINEAR,
-    KERNEL_LOGQUAD_NC_COND_PREC, KERNEL_LOGQUAD_NC_MV_COND_LINEAR, KERNEL_LOGQUAD_NC_MV_COND_PREC,
-    LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness, LogQuadMultiObsBlockDiagWitness,
-    LogQuadNonCenteredBlockDiagMvWitness, LogQuadNonCenteredBlockDiagWitness,
-    MultiObsFactorWitness, NonCenterWitness, ObsIndexSpec, RULE_FP_STABILIZE, RULE_HMM_MARGINAL,
-    RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
-    RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate,
+    CertWitness, DenseGpWitness, FpStabilizeWitness, HmmMarginalWitness, KERNEL_DENSE_GP_MARGINAL,
+    KERNEL_DENSE_GP_MATHERON, KERNEL_LOGQUAD_COND_LINEAR, KERNEL_LOGQUAD_COND_PREC,
+    KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR, KERNEL_LOGQUAD_MULTI_OBS_COND_PREC,
+    KERNEL_LOGQUAD_MULTI_OBS_MARGINAL, KERNEL_LOGQUAD_MV_COND_LINEAR, KERNEL_LOGQUAD_MV_COND_PREC,
+    KERNEL_LOGQUAD_NC_COND_LINEAR, KERNEL_LOGQUAD_NC_COND_PREC, KERNEL_LOGQUAD_NC_MV_COND_LINEAR,
+    KERNEL_LOGQUAD_NC_MV_COND_PREC, LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness,
+    LogQuadMultiObsBlockDiagWitness, LogQuadNonCenteredBlockDiagMvWitness,
+    LogQuadNonCenteredBlockDiagWitness, MultiObsFactorWitness, NonCenterWitness, ObsIndexSpec,
+    RULE_DENSE_GP_MARGINAL, RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
+    RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG,
+    RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate, THEOREM_DENSE_GP_MARGINAL,
     THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG,
     THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
     THEOREM_LOGQUAD_NC_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
@@ -20,10 +21,13 @@ use crate::fp::{
     bitwise_eq_tainted_exprs, expr_kind_bits_eq, map_expr_children, map_factor_exprs, zip_children,
     zip_expr_children,
 };
-use crate::tono::{block_diag_precision_obligation, replay_tono_cert};
+use crate::tono::{
+    block_diag_precision_obligation, dense_gp_positivity_obligation, replay_tono_cert,
+};
 use numenomics_model::{
     Atom, Constrained, Density, DimId, DimKind, DistFamily, DistModifier, Dtype, ExprId, ExprKind,
-    Factor, FactorKind, FactorRole, LinOp, Literal, MapOp, Support, VarId, VarKind,
+    Factor, FactorKind, FactorRole, GpKernel, LinOp, Literal, MapOp, Stage, Support, VarId,
+    VarKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -104,6 +108,9 @@ pub enum CertError {
     /// Pass 1 floating-point stabilization witness failed verification.
     #[error("invalid floating-point stabilization: {0}")]
     InvalidFpStabilize(String),
+    /// Pass 4 dense RBF GP witness failed the 5-point `NumenomicsPPL.denseGp_sound` contract.
+    #[error("invalid dense GP elimination: {0}")]
+    InvalidDenseGp(String),
 }
 
 /// Verifies `cert` against `(pre, post)` directly, rejecting any tampered or unsound rewrite.
@@ -244,6 +251,15 @@ pub fn verify_certificate(
                 });
             }
             verify_logquad_multi_obs_block_diag(pre, post, w)
+        }
+        CertWitness::DenseGp(w) => {
+            if cert.rule_id != RULE_DENSE_GP_MARGINAL || cert.theorem != THEOREM_DENSE_GP_MARGINAL {
+                return Err(CertError::UnknownTheorem {
+                    rule: cert.rule_id.clone(),
+                    theorem: cert.theorem.clone(),
+                });
+            }
+            verify_dense_gp(pre, post, w)
         }
     }
 }
@@ -4173,6 +4189,618 @@ fn expr_refs_var_inner(
     }
 }
 
+/// Verifies Pass 4 certified dense RBF GP elimination (`NumenomicsPPL.denseGp_sound`).
+///
+/// Strictly enforces Astra+Opus's 5-point Lean 4 contract (`pudding#149`):
+/// 1. Strictly positive, scalar, `Stage::Data` jitter strictly outside amplitude (`K = α² R_ℓ + j I`),
+///    independent of `θ` (rejects zero jitter, parameter-stage jitter, vector jitter, and `α²(R_ℓ + j I)`).
+/// 2. Certified Lean subset: RBF kernel, `Stage::Data` `X` (`Real[N]` or `Real[N, D]`) and `y` (`Real[N]`),
+///    1 observation per latent row (`H = I`, no offsets/scales/modifiers), and scalar observation noise `σ > 0`.
+/// 3. Exhaustiveness across all surviving pre factors, deterministics, and support bounds.
+/// 4. Tono Farkas positivity replay (`jitter > 0, ell > 0, sigma > 0 |- jitter + 1/ell^2 + 1/sigma^2 > 0`).
+/// 5. Canonical post-density marginal (`KERNEL_DENSE_GP_MARGINAL`) and non-deduplicating Matheron
+///    reconstruction (`KERNEL_DENSE_GP_MATHERON`) keeping `jitter_expr` and `obs_sd` strictly separate
+///    (never folding jitter into observation noise).
+#[allow(clippy::too_many_lines)]
+fn verify_dense_gp(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    w: &DenseGpWitness,
+) -> Result<(), CertError> {
+    let invalid = |msg: String| CertError::InvalidDenseGp(msg);
+
+    // 1. Latent dim exists and eliminated_var is unconstrained Real[latent_dim] in state_vars.
+    if !pre.dims.iter().any(|d| d.id == w.latent_dim) {
+        return Err(invalid(format!("unknown latent_dim {:?}", w.latent_dim)));
+    }
+    let elim = pre
+        .state_vars
+        .iter()
+        .find(|v| v.id == w.eliminated_var)
+        .ok_or_else(|| {
+            CertError::InvalidEliminatedVar(w.eliminated_var, "not in pre.state_vars".into())
+        })?;
+    if elim.kind != VarKind::Param
+        || elim.ty.dtype != Dtype::Real
+        || elim.ty.support != Support::Real
+        || elim.ty.dims.as_slice() != [w.latent_dim]
+    {
+        return Err(CertError::InvalidEliminatedVar(
+            w.eliminated_var,
+            "must be Param Real[latent_dim] with Support::Real".into(),
+        ));
+    }
+
+    // 2. Dims, data_vars, deterministic_vars unchanged; post.state_vars == pre \ {eliminated_var}.
+    if post.dims != pre.dims
+        || post.data_vars != pre.data_vars
+        || post.deterministic_vars != pre.deterministic_vars
+    {
+        return Err(invalid(
+            "dims, data_vars, or deterministic_vars altered by dense GP elimination".into(),
+        ));
+    }
+    let expected_surviving: Vec<_> = pre
+        .state_vars
+        .iter()
+        .filter(|v| v.id != w.eliminated_var)
+        .cloned()
+        .collect();
+    if post.state_vars != expected_surviving {
+        return Err(CertError::SurvivingStateMismatch);
+    }
+
+    // 3. Prior factor matches unmodified unplated `f ~ mv_normal(prior_mean, prior_covariance)`.
+    if w.prior_factor_id == w.obs_factor_id {
+        return Err(invalid(
+            "prior_factor_id and obs_factor_id must be distinct".into(),
+        ));
+    }
+    let prior = find_factor(&pre.factors, w.prior_factor_id)
+        .ok_or_else(|| CertError::InvalidPriorFactor("dense GP prior factor not found".into()))?;
+    match &prior.kind {
+        FactorKind::Dist {
+            family: DistFamily::MvNormal,
+            value,
+            args,
+            role: FactorRole::Latent,
+        } if prior.modifier.is_none()
+            && prior.plates.is_empty()
+            && args.as_slice() == [w.prior_mean, w.prior_covariance]
+            && is_direct_var_ref(pre, *value, w.eliminated_var) => {}
+        _ => {
+            return Err(CertError::InvalidPriorFactor(
+                "dense GP prior must be unmodified unplated Latent MvNormal(prior_mean, prior_covariance) on eliminated_var"
+                    .into(),
+            ));
+        }
+    }
+
+    // 4. Prior mean m(theta) is free of eliminated_var, plate-free, and scalar or [latent_dim].
+    if expr_refs_var(pre, w.prior_mean, w.eliminated_var) {
+        return Err(CertError::LeakedVariableReference(w.eliminated_var));
+    }
+    if expr_has_free_plate_index(pre, w.prior_mean) {
+        return Err(invalid(
+            "prior_mean must not contain free plate indices".into(),
+        ));
+    }
+    let Some(mean_dims) = dense_gp_expr_dims(pre, w.prior_mean) else {
+        return Err(invalid("could not determine shape of prior_mean".into()));
+    };
+    if !mean_dims.is_empty() && mean_dims.as_slice() != [w.latent_dim] {
+        return Err(invalid(format!(
+            "prior_mean shape {mean_dims:?} must be scalar [] or [{:?}]",
+            w.latent_dim
+        )));
+    }
+
+    // 5. Contract Points 1 & 2: covariance K resolves strictly to top-level
+    //    `LinOp::Sum([LinOp::Kernel(Rbf, X, [alpha, ell]), LinOp::Diag(j, N)])`
+    //    (in either order, NEVER inside `LinOp::Scale`!).
+    let cov_resolved = resolve_det_expr_acyclic(pre, w.prior_covariance)
+        .ok_or_else(|| invalid("cyclic or dangling prior_covariance reference".into()))?;
+    let Some(ExprKind::LinOp(LinOp::Sum(terms))) = pre.exprs.get(cov_resolved).map(|n| &n.kind)
+    else {
+        return Err(invalid(
+            "prior_covariance must resolve to top-level LinOp::Sum([Kernel(Rbf), Diag(jitter)]) outside amplitude"
+                .into(),
+        ));
+    };
+    if terms.len() != 2 {
+        return Err(invalid(format!(
+            "prior_covariance LinOp::Sum must have exactly 2 terms (RBF kernel + scalar jitter diag), found {}",
+            terms.len()
+        )));
+    }
+    let matched_pair = match (&terms[0], &terms[1]) {
+        (
+            LinOp::Kernel {
+                dim: k_dim,
+                kernel: GpKernel::Rbf,
+                inputs,
+                params,
+            },
+            LinOp::Diag { dim: d_dim, diag },
+        )
+        | (
+            LinOp::Diag { dim: d_dim, diag },
+            LinOp::Kernel {
+                dim: k_dim,
+                kernel: GpKernel::Rbf,
+                inputs,
+                params,
+            },
+        ) => {
+            *k_dim == w.latent_dim
+                && *d_dim == w.latent_dim
+                && *inputs == w.inputs_expr
+                && params.as_slice() == [w.amplitude_expr, w.lengthscale_expr]
+                && *diag == w.jitter_expr
+        }
+        _ => false,
+    };
+    if !matched_pair {
+        return Err(invalid(
+            "prior_covariance must be exact top-level `rbf(X, alpha, ell) + diag(j, N)` matching witness fields"
+                .into(),
+        ));
+    }
+
+    // 5a. Inputs X: strictly Stage::Data Real[N] or Real[N, D].
+    if !is_data_stage_gp_inputs(pre, w.inputs_expr, w.latent_dim) {
+        return Err(invalid(
+            "inputs_expr must be Stage::Data Real[latent_dim] or Real[latent_dim, D] independent of state_vars"
+                .into(),
+        ));
+    }
+
+    // 5b. Jitter j: strictly positive, finite, scalar, Stage::Data (independent of theta).
+    if !is_strictly_positive_scalar_data_expr(pre, w.jitter_expr) {
+        return Err(invalid(
+            "jitter_expr must be strictly positive, finite, scalar, Stage::Data (independent of parameters)"
+                .into(),
+        ));
+    }
+
+    // 5c. Amplitude alpha and length-scale ell: scalar, plate-free, free of eliminated_var, positive.
+    for &(label, expr) in &[
+        ("amplitude_expr", w.amplitude_expr),
+        ("lengthscale_expr", w.lengthscale_expr),
+    ] {
+        if expr_refs_var(pre, expr, w.eliminated_var) {
+            return Err(CertError::LeakedVariableReference(w.eliminated_var));
+        }
+        if expr_has_free_plate_index(pre, expr) {
+            return Err(invalid(format!(
+                "{label} must not contain free plate indices"
+            )));
+        }
+        if dense_gp_expr_dims(pre, expr).as_deref() != Some(&[]) {
+            return Err(invalid(format!("{label} must be scalar")));
+        }
+        if !is_algebraically_positive(pre, expr) {
+            return Err(CertError::UnprovedPositiveDefiniteness(expr));
+        }
+    }
+
+    // 6. Observation factor: unmodified 1-to-1 `plate i in N { observe y[i] ~ normal(f[i], sigma) }`
+    //    with Stage::Data `y: Real[N]` and scalar positive `sigma`.
+    let obs = find_factor(&pre.factors, w.obs_factor_id).ok_or_else(|| {
+        CertError::InvalidObsFactor("dense GP observation factor not found".into())
+    })?;
+    if !pre.data_vars.iter().any(|v| {
+        v.id == w.obs_var
+            && v.ty.dtype == Dtype::Real
+            && v.ty.dims.as_slice() == [w.latent_dim]
+            && matches!(v.ty.stage, Stage::Static | Stage::Data)
+    }) {
+        return Err(CertError::InvalidObsFactor(
+            "obs_var must be Stage::Data Real[latent_dim] in data_vars".into(),
+        ));
+    }
+    match &obs.kind {
+        FactorKind::Dist {
+            family: DistFamily::Normal,
+            value,
+            args,
+            role: FactorRole::Observed,
+        } if obs.modifier.is_none()
+            && obs.plates.as_slice() == [w.latent_dim]
+            && args.len() == 2
+            && args[1] == w.obs_sd
+            && is_plate_gather(pre, *value, w.obs_var, w.latent_dim)
+            && is_plate_gather(pre, args[0], w.eliminated_var, w.latent_dim) => {}
+        _ => {
+            return Err(CertError::InvalidObsFactor(
+                "dense GP observation must be unmodified 1-to-1 Observed Normal `y[i] ~ normal(f[i], sigma)` over [latent_dim]"
+                    .into(),
+            ));
+        }
+    }
+    if expr_refs_var(pre, w.obs_sd, w.eliminated_var) {
+        return Err(CertError::LeakedVariableReference(w.eliminated_var));
+    }
+    if expr_has_free_plate_index(pre, w.obs_sd)
+        || dense_gp_expr_dims(pre, w.obs_sd).as_deref() != Some(&[])
+    {
+        return Err(invalid(
+            "obs_sd must be a scalar independent of latent_dim (heteroscedastic noise is outside DenseGp Lean subset)"
+                .into(),
+        ));
+    }
+    if !is_algebraically_positive(pre, w.obs_sd) {
+        return Err(CertError::UnprovedPositiveDefiniteness(w.obs_sd));
+    }
+
+    // 7. Exhaustiveness: eliminated_var may not appear in any other factor, deterministic var, or support bound.
+    if support_bounds_ref_var(pre, w.eliminated_var)
+        || pre.deterministic_vars.iter().any(|dv| {
+            dv.init
+                .is_some_and(|e| expr_refs_var(pre, e, w.eliminated_var))
+        })
+    {
+        return Err(CertError::LeakedVariableReference(w.eliminated_var));
+    }
+    for factor in &pre.factors {
+        if factor.id != w.prior_factor_id
+            && factor.id != w.obs_factor_id
+            && factor_refs_var(pre, factor, w.eliminated_var)
+        {
+            return Err(CertError::LeakedVariableReference(w.eliminated_var));
+        }
+    }
+
+    // 8. Replay flat word-array Tono positivity certificate (`jitter > 0, ell > 0, sigma > 0`).
+    replay_tono_cert(&w.positivity_tono_cert, &dense_gp_positivity_obligation())
+        .map_err(|e| CertError::TonoReplayFailed(e.to_string()))?;
+
+    // 9. Post density preserves pre exprs and replaces {prior, obs} with fresh marginal_factor_id.
+    ensure_exprs_preserved(pre, post)?;
+    ensure_fresh_factor_id(pre, w.marginal_factor_id, "marginal_factor_id")?;
+    let surviving_pre: Vec<_> = pre
+        .factors
+        .iter()
+        .filter(|f| f.id != w.prior_factor_id && f.id != w.obs_factor_id)
+        .collect();
+    if post.factors.len() != surviving_pre.len() + 1 {
+        return Err(CertError::InvalidPostFactors(
+            "post.factors count mismatch for dense GP".into(),
+        ));
+    }
+    for f in surviving_pre {
+        if !post.factors.iter().any(|pf| pf == f) {
+            return Err(CertError::InvalidPostFactors(format!(
+                "surviving factor {:?} missing or altered in post",
+                f.id
+            )));
+        }
+    }
+    let marginal = find_factor(&post.factors, w.marginal_factor_id).ok_or_else(|| {
+        CertError::InvalidPostFactors("marginal_factor_id not found in post.factors".into())
+    })?;
+    if !marginal.plates.is_empty() || marginal.modifier.is_some() {
+        return Err(CertError::InvalidPostFactors(
+            "dense GP marginal factor must be unmodified with empty plates".into(),
+        ));
+    }
+    let FactorKind::Potential {
+        expr: marg_expr, ..
+    } = &marginal.kind
+    else {
+        return Err(CertError::InvalidPostFactors(
+            "dense GP marginal factor must be a Potential".into(),
+        ));
+    };
+
+    // 10. Contract Point 4: Both marginal and Matheron reconstruction calls MUST keep
+    //     `jitter_expr` and `obs_sd` strictly separate and identical to witness fields!
+    let check_dense_gp_call = |expr_id: ExprId, expected_kernel: &str| {
+        post.exprs.get(expr_id).is_some_and(|node| {
+            matches!(
+                &node.kind,
+                ExprKind::Call { kernel, args }
+                    if kernel.0 == expected_kernel
+                        && args.len() == 7
+                        && args[0] == w.prior_mean
+                        && args[1] == w.inputs_expr
+                        && args[2] == w.amplitude_expr
+                        && args[3] == w.lengthscale_expr
+                        && args[4] == w.jitter_expr
+                        && is_direct_var_ref(post, args[5], w.obs_var)
+                        && args[6] == w.obs_sd
+            )
+        })
+    };
+    if !check_dense_gp_call(*marg_expr, KERNEL_DENSE_GP_MARGINAL) {
+        return Err(CertError::InvalidPostFactors(format!(
+            "marginal potential must call `{KERNEL_DENSE_GP_MARGINAL}` with canonical un-folded witness args"
+        )));
+    }
+    if !check_dense_gp_call(w.reconstruct_matheron, KERNEL_DENSE_GP_MATHERON) {
+        return Err(CertError::InvalidPostFactors(format!(
+            "reconstruct_matheron must call `{KERNEL_DENSE_GP_MATHERON}` with canonical un-folded witness args"
+        )));
+    }
+    if factor_refs_var(post, marginal, w.eliminated_var)
+        || expr_refs_var(post, w.reconstruct_matheron, w.eliminated_var)
+    {
+        return Err(CertError::LeakedVariableReference(w.eliminated_var));
+    }
+
+    Ok(())
+}
+
+fn resolve_det_expr_acyclic(d: &Density<Constrained>, mut expr: ExprId) -> Option<ExprId> {
+    let mut visited = Vec::new();
+    for _ in 0..32 {
+        let node = d.exprs.get(expr)?;
+        let ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } = &node.kind
+        else {
+            return Some(expr);
+        };
+        let Some(init) = d
+            .deterministic_vars
+            .iter()
+            .find(|v| v.id == *vid)
+            .and_then(|v| v.init)
+        else {
+            return Some(expr);
+        };
+        if visited.contains(vid) {
+            return None;
+        }
+        visited.push(*vid);
+        expr = init;
+    }
+    None
+}
+
+fn expr_has_free_plate_index(d: &Density<Constrained>, expr: ExprId) -> bool {
+    fn walk(
+        d: &Density<Constrained>,
+        expr: ExprId,
+        bound: &mut Vec<DimId>,
+        visited: &mut Vec<VarId>,
+    ) -> bool {
+        let Some(node) = d.exprs.get(expr) else {
+            return true;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(p),
+                ..
+            } => !bound.contains(p),
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if visited.contains(vid) {
+                    return false;
+                }
+                visited.push(*vid);
+                let has = d
+                    .deterministic_vars
+                    .iter()
+                    .find(|v| v.id == *vid)
+                    .and_then(|v| v.init)
+                    .is_some_and(|init| walk(d, init, bound, visited));
+                visited.pop();
+                has
+            }
+            ExprKind::Atom { .. } => false,
+            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+                args.iter().any(|&a| walk(d, a, bound, visited))
+            }
+            ExprKind::Gather { source, index, .. } => {
+                walk(d, *source, bound, visited) || walk(d, *index, bound, visited)
+            }
+            ExprKind::Reduce { dims, arg, .. } => {
+                let prev = bound.len();
+                bound.extend_from_slice(dims);
+                let has = walk(d, *arg, bound, visited);
+                bound.truncate(prev);
+                has
+            }
+            ExprKind::Contract { inputs, .. } => {
+                inputs.iter().any(|&(e, _)| walk(d, e, bound, visited))
+            }
+            ExprKind::LinOp(op) => {
+                let mut exprs = Vec::new();
+                op.collect_exprs(&mut exprs);
+                exprs.into_iter().any(|e| walk(d, e, bound, visited))
+            }
+            ExprKind::Scan {
+                seq_dim,
+                init,
+                body,
+                ..
+            } => {
+                if walk(d, *init, bound, visited) {
+                    return true;
+                }
+                bound.push(*seq_dim);
+                let has = walk(d, *body, bound, visited);
+                bound.pop();
+                has
+            }
+        }
+    }
+    let mut bound = Vec::new();
+    let mut visited = Vec::new();
+    walk(d, expr, &mut bound, &mut visited)
+}
+
+fn dense_gp_expr_dims(d: &Density<Constrained>, expr: ExprId) -> Option<Vec<DimId>> {
+    let mut visited = Vec::new();
+    dense_gp_expr_dims_inner(d, expr, &mut visited)
+}
+
+fn dense_gp_expr_dims_inner(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    visited: &mut Vec<VarId>,
+) -> Option<Vec<DimId>> {
+    let node = d.exprs.get(expr)?;
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => {
+            if let Some(v) = d
+                .state_vars
+                .iter()
+                .chain(&d.data_vars)
+                .chain(&d.deterministic_vars)
+                .find(|v| v.id == *vid)
+            {
+                return Some(v.ty.dims.clone());
+            }
+            if visited.contains(vid) {
+                return None;
+            }
+            visited.push(*vid);
+            let res = d
+                .deterministic_vars
+                .iter()
+                .find(|v| v.id == *vid)
+                .and_then(|v| v.init)
+                .and_then(|init| dense_gp_expr_dims_inner(d, init, visited));
+            visited.pop();
+            res
+        }
+        ExprKind::Atom { dims, .. } => Some(dims.clone()),
+        ExprKind::Gather { source, dim, .. } => {
+            let mut dims = dense_gp_expr_dims_inner(d, *source, visited)?;
+            if let Some(pos) = dims.iter().position(|&x| x == *dim) {
+                dims.remove(pos);
+            }
+            Some(dims)
+        }
+        ExprKind::Map { op, args } => {
+            if let MapOp::Expand(dim) = op {
+                let mut dims = dense_gp_expr_dims_inner(d, *args.first()?, visited)?;
+                if !dims.contains(dim) {
+                    dims.push(*dim);
+                }
+                return Some(dims);
+            }
+            let mut best = Vec::new();
+            for &a in args {
+                let ad = dense_gp_expr_dims_inner(d, a, visited)?;
+                if ad.len() > best.len() {
+                    best = ad;
+                }
+            }
+            Some(best)
+        }
+        ExprKind::LinOp(op) => op.primary_dim().map(|dim| vec![dim, dim]),
+        _ => None,
+    }
+}
+
+/// Checks that `expr` is strictly positive, finite, scalar (`dims == []`), and `Stage::Data` /
+/// `Stage::Static` (independent of all `state_vars`).
+fn is_strictly_positive_scalar_data_expr(d: &Density<Constrained>, expr: ExprId) -> bool {
+    let mut visited = Vec::new();
+    let mut cur = expr;
+    for _ in 0..32 {
+        let Some(node) = d.exprs.get(cur) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(v)),
+                dims,
+            } => return dims.is_empty() && *v > 0.0 && v.is_finite(),
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Int(v)),
+                dims,
+            } => return dims.is_empty() && *v > 0,
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                dims,
+            } => {
+                if !dims.is_empty() || d.state_vars.iter().any(|v| v.id == *vid) {
+                    return false;
+                }
+                if let Some(dv) = d.data_vars.iter().find(|v| v.id == *vid) {
+                    return dv.ty.dtype == Dtype::Real
+                        && dv.ty.dims.is_empty()
+                        && matches!(dv.ty.stage, Stage::Static | Stage::Data)
+                        && var_has_nonneg_lower_support(d, *vid);
+                }
+                if visited.contains(vid) {
+                    return false;
+                }
+                visited.push(*vid);
+                let Some(det) = d.deterministic_vars.iter().find(|v| v.id == *vid) else {
+                    return false;
+                };
+                if !matches!(det.ty.stage, Stage::Static | Stage::Data) || !det.ty.dims.is_empty() {
+                    return false;
+                }
+                let Some(init) = det.init else {
+                    return false;
+                };
+                cur = init;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Checks that `expr` is strictly `Stage::Data` / `Stage::Static` with `Dtype::Real` and
+/// shape `[latent_dim]` or `[latent_dim, D]`.
+fn is_data_stage_gp_inputs(d: &Density<Constrained>, expr: ExprId, latent_dim: DimId) -> bool {
+    let mut visited = Vec::new();
+    let mut cur = expr;
+    for _ in 0..32 {
+        let Some(node) = d.exprs.get(cur) else {
+            return false;
+        };
+        let ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } = &node.kind
+        else {
+            return false;
+        };
+        if d.state_vars.iter().any(|v| v.id == *vid) {
+            return false;
+        }
+        if let Some(dv) = d.data_vars.iter().find(|v| v.id == *vid) {
+            if dv.ty.dtype != Dtype::Real || !matches!(dv.ty.stage, Stage::Static | Stage::Data) {
+                return false;
+            }
+            return match dv.ty.dims.as_slice() {
+                [d0] => *d0 == latent_dim,
+                [d0, d1] => *d0 == latent_dim && d.dims.iter().any(|decl| decl.id == *d1),
+                _ => false,
+            };
+        }
+        if visited.contains(vid) {
+            return false;
+        }
+        visited.push(*vid);
+        let Some(det) = d.deterministic_vars.iter().find(|v| v.id == *vid) else {
+            return false;
+        };
+        if !matches!(det.ty.stage, Stage::Static | Stage::Data) {
+            return false;
+        }
+        let Some(init) = det.init else {
+            return false;
+        };
+        cur = init;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4980,5 +5608,929 @@ mod tests {
             ),
             Err(CertError::InvalidFpStabilize(_))
         ));
+    }
+
+    /// Builds a valid `(pre, post, witness, cert)` fixture for `CertWitness::DenseGp`:
+    /// `alpha: positive`, `ell: positive`, `sigma: positive`, `x: real[N]` (Data), `y: real[N]` (Data),
+    /// `k_cov = rbf(x, alpha, ell) + diag(1e-6, N)`, `f: real[N] ~ mv_normal(zeros(N), k_cov)`,
+    /// `plate i in N { observe y[i] ~ normal(f[i], sigma) }`.
+    #[allow(clippy::too_many_lines)]
+    fn valid_dense_gp_fixture() -> (
+        Density<Constrained>,
+        Density<Constrained>,
+        DenseGpWitness,
+        RewriteCertificate,
+    ) {
+        use crate::tono::emit_dense_gp_positivity_cert;
+        use numenomics_model::{Dim, KernelId, PotentialRole, Size, Ty, VarDecl};
+
+        let sp = SourceSpan::default();
+        let mut model = Model::new("dense_gp_cert_test", None, sp);
+        let dim_n = DimId(0);
+        model.dims.push(Dim {
+            id: dim_n,
+            name: "N".into(),
+            kind: DimKind::Set,
+            size: Size::Dynamic("N".into()),
+            span: sp,
+        });
+
+        let zero_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(0.0)),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let pos_ty = Ty {
+            dtype: Dtype::Real,
+            dims: Vec::new(),
+            support: Support::Lower(zero_e),
+            stage: Stage::Param,
+        };
+        let alpha_v = VarId(0);
+        let ell_v = VarId(1);
+        let sigma_v = VarId(2);
+        let f_v = VarId(3);
+        let x_v = VarId(4);
+        let y_v = VarId(5);
+        let k_cov_v = VarId(6);
+
+        let x_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(x_v),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let alpha_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(alpha_v),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let ell_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(ell_v),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let sigma_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(sigma_v),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let jitter_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(1e-6)),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let k_linop = LinOp::Sum(vec![
+            LinOp::Kernel {
+                dim: dim_n,
+                kernel: GpKernel::Rbf,
+                inputs: x_e,
+                params: vec![alpha_e, ell_e],
+            },
+            LinOp::Diag {
+                dim: dim_n,
+                diag: jitter_e,
+            },
+        ]);
+        let k_init_e = model.exprs.push(ExprKind::LinOp(k_linop), sp);
+        let k_ref_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(k_cov_v),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let mean_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Fill {
+                    value: Literal::Real(0.0),
+                },
+                dims: vec![dim_n],
+            },
+            sp,
+        );
+        let f_ref_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(f_v),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let y_ref_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(y_v),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let plate_i = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(dim_n),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let f_i = model.exprs.push(
+            ExprKind::Gather {
+                source: f_ref_e,
+                dim: dim_n,
+                axis: 0,
+                index: plate_i,
+            },
+            sp,
+        );
+        let y_i = model.exprs.push(
+            ExprKind::Gather {
+                source: y_ref_e,
+                dim: dim_n,
+                axis: 0,
+                index: plate_i,
+            },
+            sp,
+        );
+        let two_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(2.0)),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let one_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(1.0)),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+
+        model.vars.push(VarDecl {
+            id: alpha_v,
+            name: "alpha".into(),
+            kind: VarKind::Param,
+            ty: pos_ty.clone(),
+            init: None,
+            span: sp,
+        });
+        model.vars.push(VarDecl {
+            id: ell_v,
+            name: "ell".into(),
+            kind: VarKind::Param,
+            ty: pos_ty.clone(),
+            init: None,
+            span: sp,
+        });
+        model.vars.push(VarDecl {
+            id: sigma_v,
+            name: "sigma".into(),
+            kind: VarKind::Param,
+            ty: pos_ty,
+            init: None,
+            span: sp,
+        });
+        model.vars.push(VarDecl {
+            id: f_v,
+            name: "f".into(),
+            kind: VarKind::Param,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: vec![dim_n],
+                support: Support::Real,
+                stage: Stage::Param,
+            },
+            init: None,
+            span: sp,
+        });
+        model.vars.push(VarDecl {
+            id: x_v,
+            name: "x".into(),
+            kind: VarKind::Data,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: vec![dim_n],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            init: None,
+            span: sp,
+        });
+        model.vars.push(VarDecl {
+            id: y_v,
+            name: "y".into(),
+            kind: VarKind::Data,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: vec![dim_n],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            init: None,
+            span: sp,
+        });
+        model.vars.push(VarDecl {
+            id: k_cov_v,
+            name: "k_cov".into(),
+            kind: VarKind::Deterministic,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: vec![dim_n, dim_n],
+                support: Support::Spd(dim_n),
+                stage: Stage::Param,
+            },
+            init: Some(k_init_e),
+            span: sp,
+        });
+
+        model.factors.push(Factor {
+            id: numenomics_model::FactorId(0),
+            plates: Vec::new(),
+            kind: FactorKind::Dist {
+                family: DistFamily::HalfNormal,
+                value: alpha_e,
+                args: vec![two_e],
+                role: FactorRole::Latent,
+            },
+            modifier: None,
+            span: sp,
+        });
+        model.factors.push(Factor {
+            id: numenomics_model::FactorId(1),
+            plates: Vec::new(),
+            kind: FactorKind::Dist {
+                family: DistFamily::HalfNormal,
+                value: ell_e,
+                args: vec![two_e],
+                role: FactorRole::Latent,
+            },
+            modifier: None,
+            span: sp,
+        });
+        model.factors.push(Factor {
+            id: numenomics_model::FactorId(2),
+            plates: Vec::new(),
+            kind: FactorKind::Dist {
+                family: DistFamily::Exponential,
+                value: sigma_e,
+                args: vec![one_e],
+                role: FactorRole::Latent,
+            },
+            modifier: None,
+            span: sp,
+        });
+        let prior_fid = numenomics_model::FactorId(3);
+        let obs_fid = numenomics_model::FactorId(4);
+        model.factors.push(Factor {
+            id: prior_fid,
+            plates: Vec::new(),
+            kind: FactorKind::Dist {
+                family: DistFamily::MvNormal,
+                value: f_ref_e,
+                args: vec![mean_e, k_ref_e],
+                role: FactorRole::Latent,
+            },
+            modifier: None,
+            span: sp,
+        });
+        model.factors.push(Factor {
+            id: obs_fid,
+            plates: vec![dim_n],
+            kind: FactorKind::Dist {
+                family: DistFamily::Normal,
+                value: y_i,
+                args: vec![f_i, sigma_e],
+                role: FactorRole::Observed,
+            },
+            modifier: None,
+            span: sp,
+        });
+
+        let pre = model.to_constrained_density();
+        let mut post = pre.clone();
+        post.state_vars.retain(|v| v.id != f_v);
+        post.factors
+            .retain(|f| f.id != prior_fid && f.id != obs_fid);
+
+        let y_post_ref = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(y_v),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let call_args = vec![mean_e, x_e, alpha_e, ell_e, jitter_e, y_post_ref, sigma_e];
+        let marg_e = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(KERNEL_DENSE_GP_MARGINAL),
+                args: call_args.clone(),
+            },
+            sp,
+        );
+        let recon_e = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(KERNEL_DENSE_GP_MATHERON),
+                args: call_args,
+            },
+            sp,
+        );
+        let marg_fid = numenomics_model::FactorId(5);
+        post.factors.push(Factor {
+            id: marg_fid,
+            plates: Vec::new(),
+            kind: FactorKind::Potential {
+                expr: marg_e,
+                scope: vec![alpha_v, ell_v, sigma_v, x_v, y_v],
+                role: PotentialRole::Raw,
+            },
+            modifier: None,
+            span: sp,
+        });
+
+        let witness = DenseGpWitness {
+            eliminated_var: f_v,
+            latent_dim: dim_n,
+            prior_factor_id: prior_fid,
+            obs_factor_id: obs_fid,
+            prior_mean: mean_e,
+            prior_covariance: k_ref_e,
+            inputs_expr: x_e,
+            amplitude_expr: alpha_e,
+            lengthscale_expr: ell_e,
+            jitter_expr: jitter_e,
+            obs_var: y_v,
+            obs_sd: sigma_e,
+            marginal_factor_id: marg_fid,
+            positivity_tono_cert: emit_dense_gp_positivity_cert(),
+            reconstruct_matheron: recon_e,
+        };
+        let cert = RewriteCertificate::seal(
+            RULE_DENSE_GP_MARGINAL,
+            THEOREM_DENSE_GP_MARGINAL,
+            pre.model_hash,
+            pre.content_hash(),
+            post.content_hash(),
+            CertWitness::DenseGp(witness.clone()),
+        );
+        (pre, post, witness, cert)
+    }
+
+    fn seal_dense_gp(
+        pre: &Density<Constrained>,
+        post: &Density<Constrained>,
+        w: DenseGpWitness,
+    ) -> RewriteCertificate {
+        RewriteCertificate::seal(
+            RULE_DENSE_GP_MARGINAL,
+            THEOREM_DENSE_GP_MARGINAL,
+            pre.model_hash,
+            pre.content_hash(),
+            post.content_hash(),
+            CertWitness::DenseGp(w),
+        )
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn dense_gp_accepts_valid_and_rejects_all_5_contract_mutant_violations() {
+        use numenomics_model::{KernelId, PotentialRole, Ty, VarDecl};
+
+        let (pre, post, w, cert) = valid_dense_gp_fixture();
+        assert_eq!(verify_certificate(&pre, &post, &cert), Ok(()));
+
+        let sp = SourceSpan::default();
+
+        // Mutant 1a: Zero jitter (`diag(0.0, N)`) -> InvalidDenseGp!
+        {
+            let mut m_pre = pre.clone();
+            let zero_j = m_pre.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Const(Literal::Real(0.0)),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let k_zero = m_pre.exprs.push(
+                ExprKind::LinOp(LinOp::Sum(vec![
+                    LinOp::Kernel {
+                        dim: w.latent_dim,
+                        kernel: GpKernel::Rbf,
+                        inputs: w.inputs_expr,
+                        params: vec![w.amplitude_expr, w.lengthscale_expr],
+                    },
+                    LinOp::Diag {
+                        dim: w.latent_dim,
+                        diag: zero_j,
+                    },
+                ])),
+                sp,
+            );
+            m_pre.deterministic_vars[0].init = Some(k_zero);
+            let mut m_post = m_pre.clone();
+            m_post.state_vars.retain(|v| v.id != w.eliminated_var);
+            m_post
+                .factors
+                .retain(|f| f.id != w.prior_factor_id && f.id != w.obs_factor_id);
+            let y_ref = m_post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(w.obs_var),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let args = vec![
+                w.prior_mean,
+                w.inputs_expr,
+                w.amplitude_expr,
+                w.lengthscale_expr,
+                zero_j,
+                y_ref,
+                w.obs_sd,
+            ];
+            let marg = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DENSE_GP_MARGINAL),
+                    args: args.clone(),
+                },
+                sp,
+            );
+            let recon = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DENSE_GP_MATHERON),
+                    args,
+                },
+                sp,
+            );
+            m_post.factors.push(Factor {
+                id: w.marginal_factor_id,
+                plates: Vec::new(),
+                kind: FactorKind::Potential {
+                    expr: marg,
+                    scope: Vec::new(),
+                    role: PotentialRole::Raw,
+                },
+                modifier: None,
+                span: sp,
+            });
+            let mut mw = w.clone();
+            mw.jitter_expr = zero_j;
+            mw.reconstruct_matheron = recon;
+            assert!(matches!(
+                verify_certificate(&m_pre, &m_post, &seal_dense_gp(&m_pre, &m_post, mw)),
+                Err(CertError::InvalidDenseGp(_))
+            ));
+        }
+
+        // Mutant 1b: Parameter-stage jitter (`j: positive` in state_vars) -> InvalidDenseGp!
+        {
+            let mut m_pre = pre.clone();
+            let zero_bound = m_pre.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Const(Literal::Real(0.0)),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let j_param_v = VarId(99);
+            m_pre.state_vars.push(VarDecl {
+                id: j_param_v,
+                name: "j_param".into(),
+                kind: VarKind::Param,
+                ty: Ty {
+                    dtype: Dtype::Real,
+                    dims: Vec::new(),
+                    support: Support::Lower(zero_bound),
+                    stage: Stage::Param,
+                },
+                init: None,
+                span: sp,
+            });
+            let j_param_e = m_pre.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(j_param_v),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let k_param_j = m_pre.exprs.push(
+                ExprKind::LinOp(LinOp::Sum(vec![
+                    LinOp::Kernel {
+                        dim: w.latent_dim,
+                        kernel: GpKernel::Rbf,
+                        inputs: w.inputs_expr,
+                        params: vec![w.amplitude_expr, w.lengthscale_expr],
+                    },
+                    LinOp::Diag {
+                        dim: w.latent_dim,
+                        diag: j_param_e,
+                    },
+                ])),
+                sp,
+            );
+            m_pre.deterministic_vars[0].init = Some(k_param_j);
+            let mut m_post = m_pre.clone();
+            m_post.state_vars.retain(|v| v.id != w.eliminated_var);
+            m_post
+                .factors
+                .retain(|f| f.id != w.prior_factor_id && f.id != w.obs_factor_id);
+            let y_ref = m_post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(w.obs_var),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let args = vec![
+                w.prior_mean,
+                w.inputs_expr,
+                w.amplitude_expr,
+                w.lengthscale_expr,
+                j_param_e,
+                y_ref,
+                w.obs_sd,
+            ];
+            let marg = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DENSE_GP_MARGINAL),
+                    args: args.clone(),
+                },
+                sp,
+            );
+            let recon = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DENSE_GP_MATHERON),
+                    args,
+                },
+                sp,
+            );
+            m_post.factors.push(Factor {
+                id: w.marginal_factor_id,
+                plates: Vec::new(),
+                kind: FactorKind::Potential {
+                    expr: marg,
+                    scope: Vec::new(),
+                    role: PotentialRole::Raw,
+                },
+                modifier: None,
+                span: sp,
+            });
+            let mut mw = w.clone();
+            mw.jitter_expr = j_param_e;
+            mw.reconstruct_matheron = recon;
+            assert!(matches!(
+                verify_certificate(&m_pre, &m_post, &seal_dense_gp(&m_pre, &m_post, mw)),
+                Err(CertError::InvalidDenseGp(_))
+            ));
+        }
+
+        // Mutant 1c: Jitter inside amplitude (`alpha^2 * (R_ell + j I)` via LinOp::Scale) -> InvalidDenseGp!
+        {
+            let mut m_pre = pre.clone();
+            let one_e = m_pre.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Const(Literal::Real(1.0)),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let a2_e = m_pre.exprs.push(
+                ExprKind::Map {
+                    op: MapOp::Mul,
+                    args: vec![w.amplitude_expr, w.amplitude_expr],
+                },
+                sp,
+            );
+            let k_inside = m_pre.exprs.push(
+                ExprKind::LinOp(LinOp::Scale {
+                    scalar: a2_e,
+                    op: Box::new(LinOp::Sum(vec![
+                        LinOp::Kernel {
+                            dim: w.latent_dim,
+                            kernel: GpKernel::Rbf,
+                            inputs: w.inputs_expr,
+                            params: vec![one_e, w.lengthscale_expr],
+                        },
+                        LinOp::Diag {
+                            dim: w.latent_dim,
+                            diag: w.jitter_expr,
+                        },
+                    ])),
+                }),
+                sp,
+            );
+            m_pre.deterministic_vars[0].init = Some(k_inside);
+            let mut m_post = post.clone();
+            // Rebuild post from m_pre to satisfy expr prefix check.
+            m_post.exprs = m_pre.exprs.clone();
+            m_post.deterministic_vars = m_pre.deterministic_vars.clone();
+            let y_ref = m_post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(w.obs_var),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let args = vec![
+                w.prior_mean,
+                w.inputs_expr,
+                w.amplitude_expr,
+                w.lengthscale_expr,
+                w.jitter_expr,
+                y_ref,
+                w.obs_sd,
+            ];
+            let marg = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DENSE_GP_MARGINAL),
+                    args: args.clone(),
+                },
+                sp,
+            );
+            let recon = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DENSE_GP_MATHERON),
+                    args,
+                },
+                sp,
+            );
+            if let Some(f) = m_post
+                .factors
+                .iter_mut()
+                .find(|f| f.id == w.marginal_factor_id)
+            {
+                f.kind = FactorKind::Potential {
+                    expr: marg,
+                    scope: Vec::new(),
+                    role: PotentialRole::Raw,
+                };
+            }
+            let mut mw = w.clone();
+            mw.reconstruct_matheron = recon;
+            assert!(matches!(
+                verify_certificate(&m_pre, &m_post, &seal_dense_gp(&m_pre, &m_post, mw)),
+                Err(CertError::InvalidDenseGp(_))
+            ));
+        }
+
+        // Mutant 2a: Non-RBF kernel (`GpKernel::Matern32`) -> InvalidDenseGp!
+        {
+            let mut m_pre = pre.clone();
+            let k_m32 = m_pre.exprs.push(
+                ExprKind::LinOp(LinOp::Sum(vec![
+                    LinOp::Kernel {
+                        dim: w.latent_dim,
+                        kernel: GpKernel::Matern32,
+                        inputs: w.inputs_expr,
+                        params: vec![w.amplitude_expr, w.lengthscale_expr],
+                    },
+                    LinOp::Diag {
+                        dim: w.latent_dim,
+                        diag: w.jitter_expr,
+                    },
+                ])),
+                sp,
+            );
+            m_pre.deterministic_vars[0].init = Some(k_m32);
+            let mut m_post = post.clone();
+            m_post.exprs = m_pre.exprs.clone();
+            m_post.deterministic_vars = m_pre.deterministic_vars.clone();
+            let y_ref = m_post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(w.obs_var),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let args = vec![
+                w.prior_mean,
+                w.inputs_expr,
+                w.amplitude_expr,
+                w.lengthscale_expr,
+                w.jitter_expr,
+                y_ref,
+                w.obs_sd,
+            ];
+            let marg = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DENSE_GP_MARGINAL),
+                    args: args.clone(),
+                },
+                sp,
+            );
+            let recon = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DENSE_GP_MATHERON),
+                    args,
+                },
+                sp,
+            );
+            if let Some(f) = m_post
+                .factors
+                .iter_mut()
+                .find(|f| f.id == w.marginal_factor_id)
+            {
+                f.kind = FactorKind::Potential {
+                    expr: marg,
+                    scope: Vec::new(),
+                    role: PotentialRole::Raw,
+                };
+            }
+            let mut mw = w.clone();
+            mw.reconstruct_matheron = recon;
+            assert!(matches!(
+                verify_certificate(&m_pre, &m_post, &seal_dense_gp(&m_pre, &m_post, mw)),
+                Err(CertError::InvalidDenseGp(_))
+            ));
+        }
+
+        // Mutant 2b: Non-scalar observation noise (`se[i]` heteroscedastic) -> InvalidDenseGp!
+        {
+            let mut m_pre = pre.clone();
+            let zero_bound = m_pre.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Const(Literal::Real(0.0)),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let se_v = VarId(100);
+            m_pre.data_vars.push(VarDecl {
+                id: se_v,
+                name: "se".into(),
+                kind: VarKind::Data,
+                ty: Ty {
+                    dtype: Dtype::Real,
+                    dims: vec![w.latent_dim],
+                    support: Support::Lower(zero_bound),
+                    stage: Stage::Data,
+                },
+                init: None,
+                span: sp,
+            });
+            let se_ref = m_pre.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(se_v),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let pi = m_pre.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::PlateIndex(w.latent_dim),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let se_i = m_pre.exprs.push(
+                ExprKind::Gather {
+                    source: se_ref,
+                    dim: w.latent_dim,
+                    axis: 0,
+                    index: pi,
+                },
+                sp,
+            );
+            if let Some(Factor {
+                kind: FactorKind::Dist { args, .. },
+                ..
+            }) = m_pre.factors.iter_mut().find(|f| f.id == w.obs_factor_id)
+            {
+                args[1] = se_i;
+            }
+            let mut m_post = m_pre.clone();
+            m_post.state_vars.retain(|v| v.id != w.eliminated_var);
+            m_post
+                .factors
+                .retain(|f| f.id != w.prior_factor_id && f.id != w.obs_factor_id);
+            let y_ref = m_post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(w.obs_var),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let args = vec![
+                w.prior_mean,
+                w.inputs_expr,
+                w.amplitude_expr,
+                w.lengthscale_expr,
+                w.jitter_expr,
+                y_ref,
+                se_i,
+            ];
+            let marg = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DENSE_GP_MARGINAL),
+                    args: args.clone(),
+                },
+                sp,
+            );
+            let recon = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DENSE_GP_MATHERON),
+                    args,
+                },
+                sp,
+            );
+            m_post.factors.push(Factor {
+                id: w.marginal_factor_id,
+                plates: Vec::new(),
+                kind: FactorKind::Potential {
+                    expr: marg,
+                    scope: Vec::new(),
+                    role: PotentialRole::Raw,
+                },
+                modifier: None,
+                span: sp,
+            });
+            let mut mw = w.clone();
+            mw.obs_sd = se_i;
+            mw.reconstruct_matheron = recon;
+            assert!(matches!(
+                verify_certificate(&m_pre, &m_post, &seal_dense_gp(&m_pre, &m_post, mw)),
+                Err(CertError::InvalidDenseGp(_))
+            ));
+        }
+
+        // Mutant 4: Jitter folded into observation noise in post Matheron / marginal call
+        // (`jitter = 0.0`, `obs_sd = sqrt(sigma^2 + j)`) -> InvalidPostFactors!
+        {
+            let mut m_post = post.clone();
+            let zero_e = m_post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Const(Literal::Real(0.0)),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let sig2 = m_post.exprs.push(
+                ExprKind::Map {
+                    op: MapOp::Mul,
+                    args: vec![w.obs_sd, w.obs_sd],
+                },
+                sp,
+            );
+            let folded_var = m_post.exprs.push(
+                ExprKind::Map {
+                    op: MapOp::Add,
+                    args: vec![sig2, w.jitter_expr],
+                },
+                sp,
+            );
+            let folded_sd = m_post.exprs.push(
+                ExprKind::Map {
+                    op: MapOp::Sqrt,
+                    args: vec![folded_var],
+                },
+                sp,
+            );
+            let y_ref = m_post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(w.obs_var),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let folded_args = vec![
+                w.prior_mean,
+                w.inputs_expr,
+                w.amplitude_expr,
+                w.lengthscale_expr,
+                zero_e,
+                y_ref,
+                folded_sd,
+            ];
+            let folded_recon = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DENSE_GP_MATHERON),
+                    args: folded_args,
+                },
+                sp,
+            );
+            let mut mw = w.clone();
+            mw.reconstruct_matheron = folded_recon;
+            assert!(matches!(
+                verify_certificate(&pre, &m_post, &seal_dense_gp(&pre, &m_post, mw)),
+                Err(CertError::InvalidPostFactors(_))
+            ));
+        }
+
+        // Mutant 5: Corrupted Tono positivity certificate -> TonoReplayFailed!
+        {
+            let mut mw = w;
+            mw.positivity_tono_cert[19] = 0; // zero jitter weight in Farkas combine
+            assert!(matches!(
+                verify_certificate(&pre, &post, &seal_dense_gp(&pre, &post, mw)),
+                Err(CertError::TonoReplayFailed(_))
+            ));
+        }
     }
 }

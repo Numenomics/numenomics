@@ -1,10 +1,22 @@
-//! Pass 4 dense Gaussian Process structural matcher, decline diagnostics, and
+//! Pass 4 dense Gaussian Process structural matcher, strict 5-point Lean certifier
+//! (`NumenomicsPPL.denseGp_sound`), certified elimination, decline diagnostics, and
 //! reference-math verification helpers (`Numenomics/numenomics#186`).
 //!
-//! # Soundness Gate
-//! Dense GP elimination is **strictly disabled by default** (`CompileOptions::enable_dense_gp == false`)
-//! and this module performs **read-only structural discovery** (no IR mutation and no unverified
-//! `CertWitness::DenseGp` emission) until `NumenomicsPPL.denseGp_sound` is proved and merged.
+//! # Soundness Gate (`pudding#149`)
+//! Certified Pass 4 dense GP elimination is enabled ONLY for models passing all 5 points of
+//! Astra+Opus's formally proved `NumenomicsPPL.denseGp_sound` contract:
+//! 1. Strictly positive, finite, scalar, `Stage::Data` jitter strictly outside amplitude
+//!    (`K = α² R_ℓ + j I`), independent of `θ`.
+//! 2. Certified Lean subset: centered RBF kernel, `Stage::Data` inputs `X` (`Real[N]` or
+//!    `Real[N, D]`) and observations `y` (`Real[N]`), 1 observation per latent row (`H = I`,
+//!    unmodified, no offsets/scales), and scalar observation noise `σ > 0`.
+//! 3. Non-deduplicating Matheron conditional draw reconstruction (`DenseGp.matheron_map`).
+//! 4. Jitter `j` and noise `σ` kept strictly separate (never folded into `σ² + j`).
+//! 5. Exact amplitude gradient `∂_α C = 2 α R_ℓ = 2 K_signal / α` excluding jitter.
+//!
+//! Broader structural GP patterns matched by [`analyze_dense_gp`] outside this Lean-proved subset
+//! cleanly decline certification with explicit [`DenseGpCertDeclineReason`] diagnostics and never
+//! emit an unproved [`numenomics_cert::CertWitness::DenseGp`].
 
 #![forbid(unsafe_code)]
 
@@ -12,16 +24,20 @@ use crate::logquad::{
     collect_expr_vars, expr_uses_var, factor_uses_var, is_positive_expr, is_provably_positive_expr,
     support_bounds_use_var,
 };
+pub use numenomics_cert::RULE_DENSE_GP_MARGINAL;
+use numenomics_cert::{
+    CertError, CertWitness, DenseGpWitness, KERNEL_DENSE_GP_MARGINAL, KERNEL_DENSE_GP_MATHERON,
+    RewriteCertificate, THEOREM_DENSE_GP_MARGINAL, emit_dense_gp_positivity_cert,
+    verify_certificate,
+};
 use numenomics_model::{
     Atom, Constrained, Decision, DecisionStatus, Density, DimId, DistFamily, DistModifier, Dtype,
-    ExprId, ExprKind, Factor, FactorId, FactorKind, FactorRole, GpKernel, LinOp, Literal, MapOp,
-    PsdStatus, RuleId, SourceSpan, Stage, Support, VarId,
+    Evidence, ExprId, ExprKind, Factor, FactorId, FactorKind, FactorRole, GpKernel, Kernel,
+    KernelId, KernelKind, LinOp, Literal, MapOp, PotentialRole, PsdStatus, Rewrite, RuleId,
+    SourceSpan, Stage, Support, VarId,
 };
 use std::collections::BTreeSet;
 use std::fmt;
-
-/// Canonical Pass 4 rule identifier for dense GP marginalization (`Numenomics/numenomics#186`).
-pub const RULE_DENSE_GP_MARGINAL: &str = "pass4.dense_gp_marginal";
 
 /// Summary of the covariance structure on a centered `mv_normal(mu, K)` prior.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -384,8 +400,10 @@ pub struct DenseGpAnalysis {
 impl DenseGpAnalysis {
     /// Converts discovery findings into Pass 4 [`Decision`] records for `explain()` reporting.
     ///
-    /// Matched blocks emit [`DecisionStatus::Skipped`] while elimination remains gated behind
-    /// `NumenomicsPPL.denseGp_sound`; declined candidates emit [`DecisionStatus::Refused`].
+    /// Declined structural candidates emit [`DecisionStatus::Refused`]; any remaining matched
+    /// blocks that were NOT certified under [`THEOREM_DENSE_GP_MARGINAL`] emit explicit
+    /// [`DecisionStatus::Refused`] certification-contract diagnostics explaining which of the
+    /// 5 `pudding#149` Lean soundness conditions declined certification.
     #[must_use]
     pub fn to_decisions(&self) -> Vec<Decision> {
         let mut out = Vec::with_capacity(self.matches.len() + self.declines.len());
@@ -395,7 +413,7 @@ impl DenseGpAnalysis {
                 rule: RuleId::new(RULE_DENSE_GP_MARGINAL),
                 status: DecisionStatus::Skipped,
                 reason: format!(
-                    "{}[{}]: matched {} with {} conjugate observation site(s) and {} hyperparameter dep(s) (scaffolding mode; elimination gated pending NumenomicsPPL.denseGp_sound)",
+                    "{}[{}]: matched {} with {} conjugate observation site(s) and {} hyperparameter dep(s) (outside certified NumenomicsPPL.denseGp_sound subset)",
                     m.latent_name,
                     m.latent_dim_name,
                     m.prior.label(),
@@ -418,6 +436,780 @@ impl DenseGpAnalysis {
         }
         out
     }
+}
+
+/// Explicit reason why a structurally matched dense GP fell outside the Lean-proved
+/// `NumenomicsPPL.denseGp_sound` (`pudding#149`) subset and cleanly declined certification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DenseGpCertDeclineReason {
+    /// Prior is not a centered covariance `mv_normal(m, K)` (e.g., `mv_normal_chol` or non-centered `L @ z`).
+    PriorNotCenteredCovariance {
+        /// Human-readable prior form label.
+        prior_label: &'static str,
+    },
+    /// Prior covariance is not top-level `rbf(X, alpha, ell) + diag(j, N)` outside amplitude.
+    NonRbfOrMissingOutsideJitter,
+    /// Jitter is not strictly positive, finite, scalar, and `Stage::Data` independent of `θ`.
+    InvalidJitter {
+        /// Specific contract violation detail.
+        detail: String,
+    },
+    /// Kernel inputs `X` are not `Stage::Data` `Real[N]` or `Real[N, D]`.
+    NonDataStageInputs,
+    /// Prior mean `m` has unsupported shape or contains free plate indices.
+    InvalidPriorMean,
+    /// RBF hyperparameter (`alpha` or `ell`) is not a plate-free algebraically positive scalar.
+    NonPositiveScalarHyperparameter {
+        /// Name of the offending hyperparameter (`"alpha"` or `"ell"`).
+        param: &'static str,
+    },
+    /// Multiple observation factors attached to `f` (`DenseGp.lean` certifies 1 observation factor).
+    MultipleObservationSites {
+        /// Number of observation factors found.
+        count: usize,
+    },
+    /// Observation is not unmodified 1-to-1 `y[i] ~ normal(f[i], sigma)` (`H = I`, zero offset, unit slope).
+    NonDirectIdentityObservation {
+        /// Specific contract violation detail.
+        detail: String,
+    },
+    /// Observation noise `sigma` is heteroscedastic or non-scalar.
+    NonScalarObsNoise,
+    /// A deterministic variable references the latent GP vector `f`.
+    DeterministicVarLeak,
+}
+
+impl fmt::Display for DenseGpCertDeclineReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PriorNotCenteredCovariance { prior_label } => write!(
+                f,
+                "prior form `{prior_label}` is outside the Lean-proved NumenomicsPPL.denseGp_sound centered RBF subset"
+            ),
+            Self::NonRbfOrMissingOutsideJitter => write!(
+                f,
+                "prior covariance must be top-level `rbf(X, alpha, ell) + diag(j, N)` strictly outside amplitude (rejects non-RBF kernels, zero jitter, and α²(R_ℓ + j I))"
+            ),
+            Self::InvalidJitter { detail } => {
+                write!(f, "jitter violates Lean contract: {detail}")
+            }
+            Self::NonDataStageInputs => {
+                write!(
+                    f,
+                    "kernel inputs X must be Stage::Data Real[N] or Real[N, D]"
+                )
+            }
+            Self::InvalidPriorMean => {
+                write!(
+                    f,
+                    "prior mean m must be plate-free with scalar or [N] shape"
+                )
+            }
+            Self::NonPositiveScalarHyperparameter { param } => {
+                write!(
+                    f,
+                    "RBF hyperparameter `{param}` must be a plate-free algebraically positive scalar"
+                )
+            }
+            Self::MultipleObservationSites { count } => write!(
+                f,
+                "found {count} observation factors; NumenomicsPPL.denseGp_sound certifies 1 observation factor per latent GP"
+            ),
+            Self::NonDirectIdentityObservation { detail } => write!(
+                f,
+                "observation site violates 1-to-1 H = I Lean contract: {detail}"
+            ),
+            Self::NonScalarObsNoise => write!(
+                f,
+                "observation noise must be a scalar σ > 0 (heteroscedastic/vector noise is outside NumenomicsPPL.denseGp_sound)"
+            ),
+            Self::DeterministicVarLeak => {
+                write!(
+                    f,
+                    "latent GP vector is referenced by a deterministic variable"
+                )
+            }
+        }
+    }
+}
+
+/// Certification-decline diagnostic for a candidate GP block that matched structurally
+/// but fell outside the Lean-proved `NumenomicsPPL.denseGp_sound` subset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DenseGpCertDecline {
+    /// Candidate latent state variable ID.
+    pub latent_var: VarId,
+    /// Candidate latent state variable name.
+    pub latent_name: String,
+    /// Dimension `N` of the candidate latent GP vector.
+    pub latent_dim: DimId,
+    /// Explicit Lean soundness contract decline reason.
+    pub reason: DenseGpCertDeclineReason,
+    /// Source span of the candidate GP block.
+    pub span: SourceSpan,
+}
+
+/// Certified Pass 4 dense RBF GP elimination record backed by [`THEOREM_DENSE_GP_MARGINAL`]
+/// and non-deduplicating Matheron reconstruction (`Numenomics/numenomics#186`).
+#[derive(Debug, Clone)]
+pub struct DenseGpElimination {
+    /// Eliminated latent GP variable name (e.g. `"f"`).
+    pub eliminated_name: String,
+    /// Eliminated latent GP variable ID.
+    pub eliminated_var: VarId,
+    /// Latent GP dimension name (e.g. `"N"`).
+    pub latent_dim_name: String,
+    /// Latent GP dimension ID.
+    pub latent_dim: DimId,
+    /// Prior factor ID in `pre`.
+    pub prior_factor_id: FactorId,
+    /// Observation factor ID in `pre`.
+    pub obs_factor_id: FactorId,
+    /// Prior mean expression `m(θ)`.
+    pub prior_mean: ExprId,
+    /// Prior covariance expression `K`.
+    pub prior_covariance: ExprId,
+    /// `Stage::Data` input matrix/vector expression `X`.
+    pub inputs_expr: ExprId,
+    /// Data variable name of `X` in `BoundData::reals`.
+    pub inputs_name: String,
+    /// Scalar RBF amplitude expression `alpha`.
+    pub amplitude_expr: ExprId,
+    /// Scalar RBF length-scale expression `ell`.
+    pub lengthscale_expr: ExprId,
+    /// Strictly positive scalar `Stage::Data` jitter expression `j` (never folded into `obs_sd`).
+    pub jitter_expr: ExprId,
+    /// Observed response data variable ID `y`.
+    pub obs_var: VarId,
+    /// Observed response data variable name `y`.
+    pub obs_var_name: String,
+    /// Scalar observation noise standard deviation expression `sigma`.
+    pub obs_sd: ExprId,
+    /// Replacement marginal factor ID in `post`.
+    pub marginal_factor_id: FactorId,
+    /// Certified Matheron reconstruction expression in `post.exprs`.
+    pub reconstruct_matheron: ExprId,
+    /// Replay-verified rewrite certificate (`CertWitness::DenseGp` + Tono positivity proof).
+    pub certificate: RewriteCertificate,
+    /// Proof-carrying rewrite (`Density<Constrained> -> Density<Constrained>`).
+    pub rewrite: Rewrite<Constrained, Constrained>,
+}
+
+struct CertifiedDenseGpSpec {
+    prior_factor_id: FactorId,
+    obs_factor_id: FactorId,
+    prior_mean: ExprId,
+    prior_covariance: ExprId,
+    inputs_expr: ExprId,
+    inputs_name: String,
+    amplitude_expr: ExprId,
+    lengthscale_expr: ExprId,
+    jitter_expr: ExprId,
+    obs_var: VarId,
+    obs_var_name: String,
+    obs_sd: ExprId,
+}
+
+/// Checks whether a structurally matched [`DenseGpMatch`] satisfies EVERY point of
+/// Astra+Opus's 5-point Lean 4 soundness contract (`NumenomicsPPL.denseGp_sound`).
+#[allow(clippy::too_many_lines)]
+fn check_lean_cert_contract(
+    d: &Density<Constrained>,
+    matched: &DenseGpMatch,
+) -> Result<CertifiedDenseGpSpec, DenseGpCertDeclineReason> {
+    // 1. Centered `mv_normal(m, K)` prior only.
+    let DenseGpPriorForm::CenteredCovariance {
+        prior_factor,
+        mean: prior_mean,
+        covariance: prior_covariance,
+        ..
+    } = &matched.prior
+    else {
+        return Err(DenseGpCertDeclineReason::PriorNotCenteredCovariance {
+            prior_label: matched.prior.label(),
+        });
+    };
+
+    // 2. No deterministic variable may depend on `f`.
+    if d.deterministic_vars.iter().any(|dv| {
+        dv.init
+            .is_some_and(|e| expr_uses_var(d, e, matched.latent_var))
+    }) {
+        return Err(DenseGpCertDeclineReason::DeterministicVarLeak);
+    }
+
+    // 3. Prior mean `m` must be plate-free and scalar or `[latent_dim]`.
+    if expr_has_any_free_plate_index(d, *prior_mean) {
+        return Err(DenseGpCertDeclineReason::InvalidPriorMean);
+    }
+    let Some(mean_dims) = expr_dims(d, *prior_mean) else {
+        return Err(DenseGpCertDeclineReason::InvalidPriorMean);
+    };
+    if !mean_dims.is_empty() && mean_dims.as_slice() != [matched.latent_dim] {
+        return Err(DenseGpCertDeclineReason::InvalidPriorMean);
+    }
+
+    // 4. Contract Points 1 & 2: Covariance `K` must resolve to exact top-level
+    //    `LinOp::Sum([LinOp::Kernel(Rbf, X, [alpha, ell]), LinOp::Diag(j, N)])`
+    //    strictly outside amplitude (NEVER inside `LinOp::Scale`!).
+    let cov_resolved = resolve_det_expr(d, *prior_covariance);
+    let Some(ExprKind::LinOp(LinOp::Sum(terms))) = d.exprs.get(cov_resolved).map(|n| &n.kind)
+    else {
+        return Err(DenseGpCertDeclineReason::NonRbfOrMissingOutsideJitter);
+    };
+    if terms.len() != 2 {
+        return Err(DenseGpCertDeclineReason::NonRbfOrMissingOutsideJitter);
+    }
+    let (inputs_expr, amplitude_expr, lengthscale_expr, jitter_expr) = match (&terms[0], &terms[1])
+    {
+        (
+            LinOp::Kernel {
+                dim: k_dim,
+                kernel: GpKernel::Rbf,
+                inputs,
+                params,
+            },
+            LinOp::Diag { dim: d_dim, diag },
+        )
+        | (
+            LinOp::Diag { dim: d_dim, diag },
+            LinOp::Kernel {
+                dim: k_dim,
+                kernel: GpKernel::Rbf,
+                inputs,
+                params,
+            },
+        ) if *k_dim == matched.latent_dim && *d_dim == matched.latent_dim && params.len() == 2 => {
+            (*inputs, params[0], params[1], *diag)
+        }
+        _ => return Err(DenseGpCertDeclineReason::NonRbfOrMissingOutsideJitter),
+    };
+
+    // 5. Inputs `X`: strictly `Stage::Data` `Real[N]` or `Real[N, D]`.
+    let Some(inputs_name) = extract_data_stage_gp_inputs_name(d, inputs_expr, matched.latent_dim)
+    else {
+        return Err(DenseGpCertDeclineReason::NonDataStageInputs);
+    };
+
+    // 6. Jitter `j`: strictly positive, finite, scalar, `Stage::Data` (independent of θ).
+    validate_strictly_positive_scalar_data_jitter(d, jitter_expr)?;
+
+    // 7. Hyperparameters `alpha` and `ell`: plate-free, algebraically positive scalars.
+    for &(param, expr) in &[("alpha", amplitude_expr), ("ell", lengthscale_expr)] {
+        if expr_has_any_free_plate_index(d, expr)
+            || expr_dims(d, expr).as_deref() != Some(&[])
+            || !is_positive_expr(d, expr)
+        {
+            return Err(DenseGpCertDeclineReason::NonPositiveScalarHyperparameter { param });
+        }
+    }
+
+    // 8. Observation site: strictly 1 unmodified 1-to-1 `y[i] ~ normal(f[i], sigma)` with scalar `sigma > 0`.
+    if matched.obs_sites.len() != 1 {
+        return Err(DenseGpCertDeclineReason::MultipleObservationSites {
+            count: matched.obs_sites.len(),
+        });
+    }
+    let site = &matched.obs_sites[0];
+    if !site.offsets.is_empty() {
+        return Err(DenseGpCertDeclineReason::NonDirectIdentityObservation {
+            detail: "additive observation offsets are outside NumenomicsPPL.denseGp_sound".into(),
+        });
+    }
+    if site.scale.is_some() || site.negate_scale {
+        return Err(DenseGpCertDeclineReason::NonDirectIdentityObservation {
+            detail: "non-unit observation slope/negation is outside NumenomicsPPL.denseGp_sound"
+                .into(),
+        });
+    }
+    let DenseGpObsKind::ScalarNormal {
+        obs_dim,
+        obs_index,
+        obs_sd,
+        is_heteroscedastic,
+        missing_mask,
+    } = &site.kind
+    else {
+        return Err(DenseGpCertDeclineReason::NonDirectIdentityObservation {
+            detail: "multivariate normal observation is outside NumenomicsPPL.denseGp_sound".into(),
+        });
+    };
+    if *obs_dim != matched.latent_dim || !matches!(obs_index, DenseGpObsIndex::DirectPlate) {
+        return Err(DenseGpCertDeclineReason::NonDirectIdentityObservation {
+            detail: "observation indexing must be 1-to-1 DirectPlate (H = I)".into(),
+        });
+    }
+    if missing_mask.is_some() {
+        return Err(DenseGpCertDeclineReason::NonDirectIdentityObservation {
+            detail: "`| mi(mask)` missingness modifier is outside NumenomicsPPL.denseGp_sound"
+                .into(),
+        });
+    }
+    if *is_heteroscedastic
+        || expr_has_any_free_plate_index(d, *obs_sd)
+        || expr_dims(d, *obs_sd).as_deref() != Some(&[])
+        || !is_positive_expr(d, *obs_sd)
+    {
+        return Err(DenseGpCertDeclineReason::NonScalarObsNoise);
+    }
+
+    Ok(CertifiedDenseGpSpec {
+        prior_factor_id: *prior_factor,
+        obs_factor_id: site.factor_id,
+        prior_mean: *prior_mean,
+        prior_covariance: *prior_covariance,
+        inputs_expr,
+        inputs_name,
+        amplitude_expr,
+        lengthscale_expr,
+        jitter_expr,
+        obs_var: site.obs_var,
+        obs_var_name: site.obs_var_name.clone(),
+        obs_sd: *obs_sd,
+    })
+}
+
+/// Attempts one certified Pass 4 dense RBF GP elimination under [`THEOREM_DENSE_GP_MARGINAL`]
+/// (`NumenomicsPPL.denseGp_sound`), immediately replaying the emitted [`RewriteCertificate`]
+/// (including the Tono positivity proof) through [`verify_certificate`].
+///
+/// Any candidate GP block falling outside the Lean-proved 5-point contract cleanly declines
+/// certification (returns `Ok(None)` without mutating `pre` or emitting an unproved certificate).
+///
+/// # Errors
+/// Returns [`CertError`] if an emitted certificate fails trusted replay verification.
+#[allow(clippy::too_many_lines)]
+pub fn eliminate_dense_gp(
+    pre: &Density<Constrained>,
+) -> Result<Option<DenseGpElimination>, CertError> {
+    let analysis = analyze_dense_gp(pre);
+    for matched in &analysis.matches {
+        let Ok(spec) = check_lean_cert_contract(pre, matched) else {
+            continue;
+        };
+
+        // Construct post-rewrite `Density<Constrained>`.
+        let mut post = pre.clone();
+        post.state_vars.retain(|v| v.id != matched.latent_var);
+        post.factors
+            .retain(|f| f.id != spec.prior_factor_id && f.id != spec.obs_factor_id);
+
+        #[allow(clippy::cast_possible_truncation)]
+        let next_factor_id = FactorId(
+            pre.factors
+                .iter()
+                .map(|f| f.id.0)
+                .max()
+                .map_or(0, |m| m + 1),
+        );
+
+        let span = matched.span;
+        let obs_var_ref = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(spec.obs_var),
+                dims: Vec::new(),
+            },
+            span,
+        );
+        let call_args = vec![
+            spec.prior_mean,
+            spec.inputs_expr,
+            spec.amplitude_expr,
+            spec.lengthscale_expr,
+            spec.jitter_expr,
+            obs_var_ref,
+            spec.obs_sd,
+        ];
+        let marg_expr = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(KERNEL_DENSE_GP_MARGINAL),
+                args: call_args.clone(),
+            },
+            span,
+        );
+        let reconstruct_matheron = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(KERNEL_DENSE_GP_MATHERON),
+                args: call_args,
+            },
+            span,
+        );
+
+        let mut scope = Vec::new();
+        collect_expr_vars(pre, spec.prior_mean, &mut scope);
+        collect_expr_vars(pre, spec.inputs_expr, &mut scope);
+        collect_expr_vars(pre, spec.amplitude_expr, &mut scope);
+        collect_expr_vars(pre, spec.lengthscale_expr, &mut scope);
+        collect_expr_vars(pre, spec.jitter_expr, &mut scope);
+        collect_expr_vars(pre, spec.obs_sd, &mut scope);
+        scope.push(spec.obs_var);
+        scope.retain(|&v| v != matched.latent_var);
+        scope.sort_unstable();
+        scope.dedup();
+
+        post.factors.push(Factor {
+            id: next_factor_id,
+            plates: Vec::new(),
+            kind: FactorKind::Potential {
+                expr: marg_expr,
+                scope,
+                role: PotentialRole::Raw,
+            },
+            modifier: None,
+            span,
+        });
+
+        let witness = DenseGpWitness {
+            eliminated_var: matched.latent_var,
+            latent_dim: matched.latent_dim,
+            prior_factor_id: spec.prior_factor_id,
+            obs_factor_id: spec.obs_factor_id,
+            prior_mean: spec.prior_mean,
+            prior_covariance: spec.prior_covariance,
+            inputs_expr: spec.inputs_expr,
+            amplitude_expr: spec.amplitude_expr,
+            lengthscale_expr: spec.lengthscale_expr,
+            jitter_expr: spec.jitter_expr,
+            obs_var: spec.obs_var,
+            obs_sd: spec.obs_sd,
+            marginal_factor_id: next_factor_id,
+            positivity_tono_cert: emit_dense_gp_positivity_cert(),
+            reconstruct_matheron,
+        };
+
+        let cert = RewriteCertificate::seal(
+            RULE_DENSE_GP_MARGINAL,
+            THEOREM_DENSE_GP_MARGINAL,
+            pre.model_hash,
+            pre.content_hash(),
+            post.content_hash(),
+            CertWitness::DenseGp(witness),
+        );
+
+        // Immediate trusted replay verification before returning `Evidence::Proved`!
+        verify_certificate(pre, &post, &cert)?;
+
+        let reconstruct = Kernel::new(KernelKind::DenseGpMatheron {
+            latent_dim: matched.latent_dim,
+            eliminated: matched.latent_var,
+            spec: reconstruct_matheron,
+        });
+
+        let short_hash = &cert.digest.to_hex()[..6];
+        let decision = Decision {
+            pass: 4,
+            rule: RuleId::new(RULE_DENSE_GP_MARGINAL),
+            status: DecisionStatus::Fired,
+            reason: format!(
+                "{}[{}], kernel=RBF+jitter, solver=DenseCholesky+Matheron, cert=Proved@{short_hash}",
+                matched.latent_name, matched.latent_dim_name
+            ),
+            spans: vec![span],
+            predicted_cost: Some(1.0),
+        };
+
+        let rewrite = Rewrite {
+            post,
+            reconstruct,
+            rule: RuleId::new(RULE_DENSE_GP_MARGINAL),
+            evidence: Evidence::Proved {
+                theorem: THEOREM_DENSE_GP_MARGINAL.to_owned(),
+                witness_hash: cert.digest,
+            },
+            explain: decision,
+        };
+
+        return Ok(Some(DenseGpElimination {
+            eliminated_name: matched.latent_name.clone(),
+            eliminated_var: matched.latent_var,
+            latent_dim_name: matched.latent_dim_name.clone(),
+            latent_dim: matched.latent_dim,
+            prior_factor_id: spec.prior_factor_id,
+            obs_factor_id: spec.obs_factor_id,
+            prior_mean: spec.prior_mean,
+            prior_covariance: spec.prior_covariance,
+            inputs_expr: spec.inputs_expr,
+            inputs_name: spec.inputs_name,
+            amplitude_expr: spec.amplitude_expr,
+            lengthscale_expr: spec.lengthscale_expr,
+            jitter_expr: spec.jitter_expr,
+            obs_var: spec.obs_var,
+            obs_var_name: spec.obs_var_name,
+            obs_sd: spec.obs_sd,
+            marginal_factor_id: next_factor_id,
+            reconstruct_matheron,
+            certificate: cert,
+            rewrite,
+        }));
+    }
+    Ok(None)
+}
+
+/// Returns explicit [`DenseGpCertDecline`] diagnostics for every structurally matched dense GP
+/// in `d` that falls outside the Lean-proved `NumenomicsPPL.denseGp_sound` subset, plus
+/// [`DecisionStatus::Refused`] decisions for both structural and certification declines.
+#[must_use]
+pub fn dense_gp_decline_decisions(
+    d: &Density<Constrained>,
+) -> (DenseGpAnalysis, Vec<DenseGpCertDecline>, Vec<Decision>) {
+    let analysis = analyze_dense_gp(d);
+    let mut cert_declines = Vec::new();
+    let mut decisions = Vec::new();
+    for m in &analysis.matches {
+        if let Err(reason) = check_lean_cert_contract(d, m) {
+            decisions.push(Decision {
+                pass: 4,
+                rule: RuleId::new(RULE_DENSE_GP_MARGINAL),
+                status: DecisionStatus::Refused,
+                reason: format!("{}: certification declined: {reason}", m.latent_name),
+                spans: vec![m.span],
+                predicted_cost: None,
+            });
+            cert_declines.push(DenseGpCertDecline {
+                latent_var: m.latent_var,
+                latent_name: m.latent_name.clone(),
+                latent_dim: m.latent_dim,
+                reason,
+                span: m.span,
+            });
+        }
+    }
+    for dec in &analysis.declines {
+        decisions.push(Decision {
+            pass: 4,
+            rule: RuleId::new(RULE_DENSE_GP_MARGINAL),
+            status: DecisionStatus::Refused,
+            reason: format!("{}: declined: {}", dec.latent_name, dec.reason),
+            spans: vec![dec.span],
+            predicted_cost: None,
+        });
+    }
+    (analysis, cert_declines, decisions)
+}
+
+#[allow(clippy::too_many_lines)]
+fn validate_strictly_positive_scalar_data_jitter(
+    d: &Density<Constrained>,
+    expr: ExprId,
+) -> Result<(), DenseGpCertDeclineReason> {
+    let mut visited = Vec::new();
+    let mut cur = expr;
+    for _ in 0..32 {
+        let Some(node) = d.exprs.get(cur) else {
+            return Err(DenseGpCertDeclineReason::InvalidJitter {
+                detail: "dangling jitter expression".into(),
+            });
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(v)),
+                dims,
+            } => {
+                if !dims.is_empty() {
+                    return Err(DenseGpCertDeclineReason::InvalidJitter {
+                        detail: "jitter must be a scalar, not a vector".into(),
+                    });
+                }
+                if !(*v > 0.0 && v.is_finite()) {
+                    return Err(DenseGpCertDeclineReason::InvalidJitter {
+                        detail: format!("jitter literal {v} is not strictly positive and finite"),
+                    });
+                }
+                return Ok(());
+            }
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Int(v)),
+                dims,
+            } => {
+                if !dims.is_empty() || *v <= 0 {
+                    return Err(DenseGpCertDeclineReason::InvalidJitter {
+                        detail: format!("jitter literal {v} must be a strictly positive scalar"),
+                    });
+                }
+                return Ok(());
+            }
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                dims,
+            } => {
+                if !dims.is_empty() {
+                    return Err(DenseGpCertDeclineReason::InvalidJitter {
+                        detail: "jitter must be scalar".into(),
+                    });
+                }
+                if d.state_vars.iter().any(|v| v.id == *vid) {
+                    return Err(DenseGpCertDeclineReason::InvalidJitter {
+                        detail: "parameter-stage jitter is forbidden; jitter must be Stage::Data independent of θ".into(),
+                    });
+                }
+                if let Some(dv) = d.data_vars.iter().find(|v| v.id == *vid) {
+                    if dv.ty.dtype != Dtype::Real
+                        || !dv.ty.dims.is_empty()
+                        || !matches!(dv.ty.stage, Stage::Static | Stage::Data)
+                    {
+                        return Err(DenseGpCertDeclineReason::InvalidJitter {
+                            detail: format!(
+                                "data jitter `{}` must be scalar Stage::Data real",
+                                dv.name
+                            ),
+                        });
+                    }
+                    let pos_data = positive_declared_data_vars(d);
+                    if !pos_data.contains(vid) {
+                        return Err(DenseGpCertDeclineReason::InvalidJitter {
+                            detail: format!(
+                                "data jitter `{}` lacks strictly positive support declaration",
+                                dv.name
+                            ),
+                        });
+                    }
+                    return Ok(());
+                }
+                if visited.contains(vid) {
+                    return Err(DenseGpCertDeclineReason::InvalidJitter {
+                        detail: "cyclic deterministic jitter reference".into(),
+                    });
+                }
+                visited.push(*vid);
+                let Some(det) = d.deterministic_vars.iter().find(|v| v.id == *vid) else {
+                    return Err(DenseGpCertDeclineReason::InvalidJitter {
+                        detail: "unresolved jitter variable".into(),
+                    });
+                };
+                if !matches!(det.ty.stage, Stage::Static | Stage::Data) || !det.ty.dims.is_empty() {
+                    return Err(DenseGpCertDeclineReason::InvalidJitter {
+                        detail: "deterministic jitter alias must be scalar Stage::Data".into(),
+                    });
+                }
+                let Some(init) = det.init else {
+                    return Err(DenseGpCertDeclineReason::InvalidJitter {
+                        detail: "deterministic jitter alias missing init".into(),
+                    });
+                };
+                cur = init;
+            }
+            _ => {
+                return Err(DenseGpCertDeclineReason::InvalidJitter {
+                    detail: "jitter must be a strictly positive scalar Stage::Data constant or positive data variable".into(),
+                });
+            }
+        }
+    }
+    Err(DenseGpCertDeclineReason::InvalidJitter {
+        detail: "jitter resolution exceeded depth limit".into(),
+    })
+}
+
+fn extract_data_stage_gp_inputs_name(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    latent_dim: DimId,
+) -> Option<String> {
+    let mut visited = Vec::new();
+    let mut cur = expr;
+    for _ in 0..32 {
+        let ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } = &d.exprs.get(cur)?.kind
+        else {
+            return None;
+        };
+        if d.state_vars.iter().any(|v| v.id == *vid) {
+            return None;
+        }
+        if let Some(dv) = d.data_vars.iter().find(|v| v.id == *vid) {
+            if dv.ty.dtype != Dtype::Real || !matches!(dv.ty.stage, Stage::Static | Stage::Data) {
+                return None;
+            }
+            let shape_ok = match dv.ty.dims.as_slice() {
+                [d0] => *d0 == latent_dim,
+                [d0, d1] => *d0 == latent_dim && d.dims.iter().any(|decl| decl.id == *d1),
+                _ => false,
+            };
+            return shape_ok.then(|| dv.name.clone());
+        }
+        if visited.contains(vid) {
+            return None;
+        }
+        visited.push(*vid);
+        let det = d.deterministic_vars.iter().find(|v| v.id == *vid)?;
+        if !matches!(det.ty.stage, Stage::Static | Stage::Data) {
+            return None;
+        }
+        cur = det.init?;
+    }
+    None
+}
+
+fn expr_has_any_free_plate_index(d: &Density<Constrained>, expr: ExprId) -> bool {
+    fn walk(
+        d: &Density<Constrained>,
+        expr: ExprId,
+        bound: &mut Vec<DimId>,
+        visited: &mut Vec<VarId>,
+    ) -> bool {
+        let Some(node) = d.exprs.get(expr) else {
+            return true;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(p),
+                ..
+            } => !bound.contains(p),
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if visited.contains(vid) {
+                    return false;
+                }
+                visited.push(*vid);
+                let has = det_var_init(d, *vid).is_some_and(|init| walk(d, init, bound, visited));
+                visited.pop();
+                has
+            }
+            ExprKind::Atom { .. } => false,
+            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+                args.iter().any(|&a| walk(d, a, bound, visited))
+            }
+            ExprKind::Gather { source, index, .. } => {
+                walk(d, *source, bound, visited) || walk(d, *index, bound, visited)
+            }
+            ExprKind::Reduce { dims, arg, .. } => {
+                let prev = bound.len();
+                bound.extend_from_slice(dims);
+                let has = walk(d, *arg, bound, visited);
+                bound.truncate(prev);
+                has
+            }
+            ExprKind::Contract { inputs, .. } => {
+                inputs.iter().any(|&(e, _)| walk(d, e, bound, visited))
+            }
+            ExprKind::LinOp(op) => {
+                let mut exprs = Vec::new();
+                op.collect_exprs(&mut exprs);
+                exprs.into_iter().any(|e| walk(d, e, bound, visited))
+            }
+            ExprKind::Scan {
+                seq_dim,
+                init,
+                body,
+                ..
+            } => {
+                if walk(d, *init, bound, visited) {
+                    return true;
+                }
+                bound.push(*seq_dim);
+                let has = walk(d, *body, bound, visited);
+                bound.pop();
+                has
+            }
+        }
+    }
+    let mut bound = Vec::new();
+    let mut visited = Vec::new();
+    walk(d, expr, &mut bound, &mut visited)
 }
 
 /// Runs read-only Pass 4 structural discovery for canonical dense Gaussian Process blocks.
