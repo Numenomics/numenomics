@@ -3498,4 +3498,168 @@ model {
             res_ported.worker_diagnostics
         );
     }
+
+    #[test]
+    fn sv_transport_signed_sigma_activates_natively_without_divergences() {
+        let data_val: Value = serde_json::from_str(
+            r#"{"T":16,"y":[0.42,-0.88,-0.13,0.59,0.25,-0.02,0.14,-0.84,2.14,-3.96,-0.52,0.75,0.88,0.38,-0.18,0.31]}"#,
+        )
+        .expect("parse data json");
+
+        // Sign-unconstrained sigma = 0.5 + s_raw activates non-centered SV transport cleanly
+        // without truncating sigma < 0.
+        let signed_sigma_src = r"
+model sv_signed_sigma[seq T](y: real[T]) {
+    mu ~ normal(0, 2)
+    phi_unit: unit ~ beta(18, 2)
+    s_raw ~ normal(0, 1)
+    h_std: real[T] ~ normal(0, 1)
+    phi = 2 * phi_unit - 1
+    sigma = 0.5 + s_raw
+    h0 = mu + h_std[0] * sigma / sqrt(4 * phi_unit * (1 - phi_unit))
+    h = scan_all t in T init h0 with |prev| {
+        select(t == 0, h0, mu + phi * (prev - mu) + h_std[t] * sigma)
+    }
+    plate t in T {
+        observe y[t] ~ normal(0, exp(0.5 * h[t]))
+    }
+}
+";
+        let signed_sess = NativeCascadeSession::open_num_source(
+            signed_sigma_src,
+            None,
+            &data_val,
+            CascadeRegime::FullNative,
+        )
+        .expect("open signed-sigma SV");
+        let mg_signed = signed_sess.model_graph().expect("signed SV ModelGraph");
+        assert!(
+            mg_signed.sv_tridiag_transport.is_some(),
+            "non-centered SV with sign-unconstrained sigma must detect sv_tridiag_transport"
+        );
+        let run_cfg = NativeRunConfig {
+            seed: 3,
+            n_chains: 4,
+            draws_per_chain: 250,
+            parallel_chains: Some(false),
+            ..NativeRunConfig::default()
+        };
+        let res_signed = signed_sess.run(&run_cfg).expect("signed SV run");
+        assert!(res_signed.bench.completed);
+        assert_eq!(res_signed.bench.n_divergences, 0);
+        assert_eq!(
+            res_signed
+                .worker_diagnostics
+                .get("whitebox_sv_transport_active"),
+            Some(&Value::Bool(true)),
+            "expected whitebox_sv_transport_active in signed-sigma run: {}",
+            res_signed.worker_diagnostics
+        );
+    }
+
+    #[test]
+    fn sv_transport_declines_unconstrained_phi_and_late_onset_multipliers() {
+        let data_val: Value = serde_json::from_str(
+            r#"{"T":16,"y":[0.42,-0.88,-0.13,0.59,0.25,-0.02,0.14,-0.84,2.14,-3.96,-0.52,0.75,0.88,0.38,-0.18,0.31]}"#,
+        )
+        .expect("parse data json");
+
+        // 1. Unconstrained phi with sqrt(abs(1 - phi * phi)) MUST decline SV transport so
+        //    |phi| >= 1 posterior support is never silently truncated.
+        let unconstrained_phi_src = r"
+model sv_unconstrained_phi[seq T](y: real[T]) {
+    mu ~ normal(0, 2)
+    phi ~ normal(0, 1)
+    sigma: positive ~ exponential(2)
+    h_std: real[T] ~ normal(0, 1)
+    h0 = mu + h_std[0] * sigma / sqrt(abs(1 - phi * phi))
+    h = scan_all t in T init h0 with |prev| {
+        select(t == 0, h0, mu + phi * (prev - mu) + h_std[t] * sigma)
+    }
+    plate t in T {
+        observe y[t] ~ normal(0, exp(0.5 * h[t]))
+    }
+}
+";
+        let unconst_sess = NativeCascadeSession::open_num_source(
+            unconstrained_phi_src,
+            None,
+            &data_val,
+            CascadeRegime::FullNative,
+        )
+        .expect("open unconstrained-phi SV");
+        let mg_unconst = unconst_sess
+            .model_graph()
+            .expect("unconstrained-phi ModelGraph");
+        assert!(
+            mg_unconst.sv_tridiag_transport.is_none(),
+            "unconstrained phi with sqrt(abs(1 - phi*phi)) must decline sv_tridiag_transport"
+        );
+
+        // 2. Late-onset time-varying recurrence multiplier at t >= 5 MUST decline SV transport.
+        let late_recurrence_src = r"
+model sv_late_recurrence[seq T](y: real[T]) {
+    mu ~ normal(0, 2)
+    phi_unit: unit ~ beta(18, 2)
+    sigma: positive ~ exponential(2)
+    h_std: real[T] ~ normal(0, 1)
+    phi = 2 * phi_unit - 1
+    h0 = mu + h_std[0] * sigma / sqrt(4 * phi_unit * (1 - phi_unit))
+    h = scan_all t in T init h0 with |prev| {
+        select(
+            t == 0,
+            h0,
+            mu + phi * (prev - mu) + h_std[t] * sigma * select(t >= 5, 2.0, 1.0)
+        )
+    }
+    plate t in T {
+        observe y[t] ~ normal(0, exp(0.5 * h[t]))
+    }
+}
+";
+        let late_rec_sess = NativeCascadeSession::open_num_source(
+            late_recurrence_src,
+            None,
+            &data_val,
+            CascadeRegime::FullNative,
+        )
+        .expect("open late-recurrence SV");
+        let mg_late_rec = late_rec_sess
+            .model_graph()
+            .expect("late-recurrence ModelGraph");
+        assert!(
+            mg_late_rec.sv_tridiag_transport.is_none(),
+            "late-onset recurrence multiplier at t >= 5 must decline sv_tridiag_transport"
+        );
+
+        // 3. Late-onset observation SD multiplier at t >= 5 MUST decline SV transport.
+        let late_obs_src = r"
+model sv_late_obs[seq T](y: real[T]) {
+    mu ~ normal(0, 2)
+    phi_unit: unit ~ beta(18, 2)
+    sigma: positive ~ exponential(2)
+    h_std: real[T] ~ normal(0, 1)
+    phi = 2 * phi_unit - 1
+    h0 = mu + h_std[0] * sigma / sqrt(4 * phi_unit * (1 - phi_unit))
+    h = scan_all t in T init h0 with |prev| {
+        select(t == 0, h0, mu + phi * (prev - mu) + h_std[t] * sigma)
+    }
+    plate t in T {
+        observe y[t] ~ normal(0, select(t >= 5, 2.0, 1.0) * exp(0.5 * h[t]))
+    }
+}
+";
+        let late_obs_sess = NativeCascadeSession::open_num_source(
+            late_obs_src,
+            None,
+            &data_val,
+            CascadeRegime::FullNative,
+        )
+        .expect("open late-obs SV");
+        let mg_late_obs = late_obs_sess.model_graph().expect("late-obs ModelGraph");
+        assert!(
+            mg_late_obs.sv_tridiag_transport.is_none(),
+            "late-onset observation multiplier at t >= 5 must decline sv_tridiag_transport"
+        );
+    }
 }

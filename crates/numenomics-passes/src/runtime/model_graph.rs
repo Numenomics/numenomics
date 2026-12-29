@@ -2670,12 +2670,13 @@ impl FgLowerCtx<'_> {
                 if !all_slots || latent_coords.len() != t_len {
                     continue;
                 }
-                if !self.has_std_normal_prior_on(sv.id, seq_dim, latent_coords[0]) {
+                if !self.has_std_normal_prior_on(sv.id, seq_dim, &latent_coords) {
                     continue;
                 }
 
-                // 4. Algebraically extract `(mu, phi, sigma)` via `LocalTape::affine` at steps
-                //    `t = 0, 1, 2` and verify stationarity `s0 = sigma / sqrt(1 - phi^2)` and
+                // 4. Algebraically extract `(mu, phi, sigma)` via `LocalTape::affine`, prove
+                //    `|phi(theta)| < 1` structurally, and verify recurrence time-invariance across
+                //    all steps `t in 0..T` plus stationarity `s0 = sigma / sqrt(1 - phi^2)` and
                 //    `c = (1 - phi) * mu` at diverse hyperparameter probes.
                 let Some((mu_expr, phi_expr, sigma_expr)) = self.extract_sv_ar1_params(
                     seq_dim,
@@ -2762,16 +2763,22 @@ impl FgLowerCtx<'_> {
             }
             if f.plates.as_slice() == [seq_dim] {
                 // Plated: `plate t in T { observe y[t] ~ normal(0, exp(0.5 * h[t])) }`.
+                // Verify `loc == 0`, `sd == exp(0.5 * h[t])`, and finite constant `y[t]`
+                // across ALL `t in 0..t_len` so late-onset covariates/multipliers fail closed.
                 let mut ok = true;
-                for check_t in [0usize, 1usize] {
-                    self.plate_indices.insert(seq_dim, check_t);
-                    let (Ok(loc_t), Ok(sd_t)) =
-                        (self.lower_expr(args[0]), self.lower_expr(args[1]))
-                    else {
+                let mut y_vec = Vec::with_capacity(t_len);
+                for t in 0..t_len {
+                    self.plate_indices.insert(seq_dim, t);
+                    let (Ok(val_t), Ok(loc_t), Ok(sd_t)) = (
+                        self.lower_expr(*value),
+                        self.lower_expr(args[0]),
+                        self.lower_expr(args[1]),
+                    ) else {
                         ok = false;
                         break;
                     };
-                    if loc_t.data.len() != 1
+                    if val_t.data.len() != 1
+                        || loc_t.data.len() != 1
                         || sd_t.data.len() != 1
                         || loc_t.data[0].as_const() != Some(0.0)
                     {
@@ -2782,22 +2789,7 @@ impl FgLowerCtx<'_> {
                         ok = false;
                         break;
                     };
-                    if !is_exp_half_h(sd_e, expected_dim + check_t) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if !ok {
-                    continue;
-                }
-                let mut y_vec = Vec::with_capacity(t_len);
-                for t in 0..t_len {
-                    self.plate_indices.insert(seq_dim, t);
-                    let Ok(val_t) = self.lower_expr(*value) else {
-                        ok = false;
-                        break;
-                    };
-                    if val_t.data.len() != 1 {
+                    if !is_exp_half_h(sd_e, expected_dim + t) {
                         ok = false;
                         break;
                     }
@@ -2833,7 +2825,7 @@ impl FgLowerCtx<'_> {
                 if !loc_zero {
                     continue;
                 }
-                let sd_ok = [0usize, 1usize].iter().all(|&t| {
+                let sd_ok = (0..t_len).all(|t| {
                     matches!(&sd_t.data[t], FgVal::Pure(e) if is_exp_half_h(e, expected_dim + t))
                 });
                 if !sd_ok {
@@ -2875,7 +2867,7 @@ impl FgLowerCtx<'_> {
         &mut self,
         var_id: VarId,
         seq_dim: DimId,
-        first_slot: usize,
+        latent_coords: &[usize],
     ) -> bool {
         let prev_plate = self.plate_indices.get(&seq_dim).copied();
         let mut found = false;
@@ -2905,18 +2897,27 @@ impl FgLowerCtx<'_> {
                     break;
                 }
             } else if f.plates.as_slice() == [seq_dim] {
-                self.plate_indices.insert(seq_dim, 0);
-                let val_ok = self.lower_expr(*value).is_ok_and(|vt| {
-                    matches!(vt.data.as_slice(), [FgVal::Pure(Expr::Slot(s))] if *s == first_slot)
-                });
-                if val_ok
-                    && let (Ok(loc_t), Ok(sd_t)) =
-                        (self.lower_expr(args[0]), self.lower_expr(args[1]))
-                    && loc_t.data.len() == 1
-                    && sd_t.data.len() == 1
-                    && loc_t.data[0].as_const() == Some(0.0)
-                    && sd_t.data[0].as_const() == Some(1.0)
-                {
+                let mut all_ok = true;
+                for (t, &slot) in latent_coords.iter().enumerate() {
+                    self.plate_indices.insert(seq_dim, t);
+                    let val_ok = self.lower_expr(*value).is_ok_and(|vt| {
+                        matches!(vt.data.as_slice(), [FgVal::Pure(Expr::Slot(s))] if *s == slot)
+                    });
+                    if !val_ok
+                        || !matches!(
+                            (self.lower_expr(args[0]), self.lower_expr(args[1])),
+                            (Ok(loc_t), Ok(sd_t))
+                                if loc_t.data.len() == 1
+                                    && sd_t.data.len() == 1
+                                    && loc_t.data[0].as_const() == Some(0.0)
+                                    && sd_t.data[0].as_const() == Some(1.0)
+                        )
+                    {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
                     found = true;
                     break;
                 }
@@ -2944,65 +2945,51 @@ impl FgLowerCtx<'_> {
         let prev_carry = self.vars.get(&carry_var).cloned();
         let prev_slot = expected_dim;
 
-        let restore = |ctx: &mut Self| {
-            if let Some(p) = prev_plate {
-                ctx.plate_indices.insert(seq_dim, p);
-            } else {
-                ctx.plate_indices.remove(&seq_dim);
+        // Lower `scan_init` at `t = 0` and `body` across ALL `t in 0..t_len` inside a closure so
+        // `plate_indices` and `vars[carry_var]` are ALWAYS restored on every exit path.
+        let lowered = (|| -> Option<(Expr, Expr, Vec<Expr>)> {
+            self.plate_indices.insert(seq_dim, 0);
+            let h0_t = self.lower_expr(scan_init).ok()?;
+            let FgVal::Pure(h0_expr) = h0_t.as_scalar().ok()?.clone() else {
+                return None;
+            };
+
+            self.vars.insert(
+                carry_var,
+                FgTensor::scalar(FgVal::Pure(Expr::slot(prev_slot))),
+            );
+            self.plate_indices.insert(seq_dim, 0);
+            let b0_t = self.lower_expr(body).ok()?;
+            let FgVal::Pure(b0_expr) = b0_t.as_scalar().ok()?.clone() else {
+                return None;
+            };
+
+            let mut step_bodies = Vec::with_capacity(latent_coords.len().saturating_sub(1));
+            for t in 1..latent_coords.len() {
+                self.plate_indices.insert(seq_dim, t);
+                let step_t = self.lower_expr(body).ok()?;
+                let FgVal::Pure(step_expr) = step_t.as_scalar().ok()?.clone() else {
+                    return None;
+                };
+                step_bodies.push(step_expr);
             }
-            if let Some(c) = prev_carry {
-                ctx.vars.insert(carry_var, c);
-            } else {
-                ctx.vars.remove(&carry_var);
-            }
-        };
+            Some((h0_expr, b0_expr, step_bodies))
+        })();
 
-        // Lower `scan_init` at `t = 0`.
-        self.plate_indices.insert(seq_dim, 0);
-        let Ok(h0_t) = self.lower_expr(scan_init) else {
-            restore(self);
+        if let Some(p) = prev_plate {
+            self.plate_indices.insert(seq_dim, p);
+        } else {
+            self.plate_indices.remove(&seq_dim);
+        }
+        if let Some(c) = prev_carry {
+            self.vars.insert(carry_var, c);
+        } else {
+            self.vars.remove(&carry_var);
+        }
+        let (h0_expr, b0_expr, step_bodies) = lowered?;
+        if step_bodies.is_empty() {
             return None;
-        };
-        let FgVal::Pure(h0_expr) = h0_t.as_scalar().ok()?.clone() else {
-            restore(self);
-            return None;
-        };
-
-        // Lower `body` at `t = 0`, `t = 1`, `t = 2` with `carry_var = Slot(prev_slot)`.
-        self.vars.insert(
-            carry_var,
-            FgTensor::scalar(FgVal::Pure(Expr::slot(prev_slot))),
-        );
-        self.plate_indices.insert(seq_dim, 0);
-        let Ok(b0_t) = self.lower_expr(body) else {
-            restore(self);
-            return None;
-        };
-        let FgVal::Pure(b0_expr) = b0_t.as_scalar().ok()?.clone() else {
-            restore(self);
-            return None;
-        };
-
-        self.plate_indices.insert(seq_dim, 1);
-        let Ok(b1_t) = self.lower_expr(body) else {
-            restore(self);
-            return None;
-        };
-        let FgVal::Pure(b1_expr) = b1_t.as_scalar().ok()?.clone() else {
-            restore(self);
-            return None;
-        };
-
-        self.plate_indices.insert(seq_dim, 2);
-        let Ok(b2_t) = self.lower_expr(body) else {
-            restore(self);
-            return None;
-        };
-        let FgVal::Pure(b2_expr) = b2_t.as_scalar().ok()?.clone() else {
-            restore(self);
-            return None;
-        };
-        restore(self);
+        }
 
         let latent_set: BTreeSet<usize> = latent_coords.iter().copied().collect();
         let has_forbidden = |e: &Expr| -> bool {
@@ -3013,12 +3000,11 @@ impl FgLowerCtx<'_> {
                 .any(|&s| s == prev_slot || s >= expected_dim || latent_set.contains(&s))
         };
 
-        // Decompose `h0_expr = mu0 + s0 * h_std[0]` (stripping `AssertFinite`/`AssertPosFinite`
-        // domain guards emitted by `lower_expr`'s `Div` lowering so `LocalTape::affine` sees the
-        // exact linear dependence on `h_std[0]`).
+        // Decompose `h0_expr = mu0 + s0 * h_std[0]` (stripping `AssertPosFinite` domain guards
+        // emitted by `lower_expr`'s `Div` lowering so `LocalTape::affine` sees the exact linear
+        // dependence on `h_std[0]`).
         let h0_clean = strip_assert_guards(&h0_expr);
-        let b1_clean = strip_assert_guards(&b1_expr);
-        let b2_clean = strip_assert_guards(&b2_expr);
+        let b1_clean = strip_assert_guards(&step_bodies[0]);
 
         let mut t0 = LocalTape::new();
         let r0 = t0.push_expr(&h0_clean);
@@ -3049,37 +3035,67 @@ impl FgLowerCtx<'_> {
             return None;
         }
 
-        // Decompose `b2_expr = c2 + phi2 * prev + sig2 * h_std[2]` to verify time-invariance.
-        let mut t2 = LocalTape::new();
-        let r2 = t2.push_expr(&b2_clean);
-        let a2 = t2.affine(r2, &|s| {
-            if s == prev_slot {
-                Some(0)
-            } else if s == latent_coords[2] {
-                Some(1)
-            } else {
-                None
-            }
-        })?;
-        let c2_e = t2.to_expr(a2.offset);
-        let phi2_e = t2.to_expr(a2.terms.iter().find(|&&(k, _)| k == 0)?.1);
-        let sig2_e = t2.to_expr(a2.terms.iter().find(|&&(k, _)| k == 1)?.1);
-        if has_forbidden(&c2_e) || has_forbidden(&phi2_e) || has_forbidden(&sig2_e) {
-            return None;
-        }
-
-        // Compile and verify stationarity + `b0 == h0` + time-invariance at 4 diverse probes.
         let mu_c = CompiledScalarExpr::from_expr(&mu0_e);
         let s0_c = CompiledScalarExpr::from_expr(&s0_e);
         let c1_c = CompiledScalarExpr::from_expr(&c1_e);
         let phi_step1 = CompiledScalarExpr::from_expr(&phi1_e);
         let sig_step1 = CompiledScalarExpr::from_expr(&sig1_e);
-        let c2_c = CompiledScalarExpr::from_expr(&c2_e);
-        let phi_step2 = CompiledScalarExpr::from_expr(&phi2_e);
-        let sig_step2 = CompiledScalarExpr::from_expr(&sig2_e);
-        let mut scratch = TapeScratch::default();
 
-        let probe_shifts = [0.0_f64, 0.35, -0.7, 1.15];
+        // Require a structural range proof that `|phi(theta)| < 1` for ALL `theta in R^d` so the
+        // transport never silently truncates unconstrained persistence parameters.
+        if !phi_step1.is_proved_abs_lt_one() {
+            return None;
+        }
+
+        // Verify recurrence time-invariance across ALL `t in 2..t_len`: fast structural equality
+        // under slot remap `h_std[1] -> h_std[t]`, falling back to affine decomposition + probe
+        // comparison if constant-folding differed at a step.
+        let mut extra_steps = Vec::new();
+        for t in 2..latent_coords.len() {
+            let step_clean = strip_assert_guards(&step_bodies[t - 1]);
+            let mut budget = 4096usize;
+            if expr_eq_remapped_slot(
+                &b1_clean,
+                &step_clean,
+                latent_coords[1],
+                latent_coords[t],
+                &mut budget,
+            ) {
+                continue;
+            }
+            let mut step_tape = LocalTape::new();
+            let step_root = step_tape.push_expr(&step_clean);
+            let step_aff = step_tape.affine(step_root, &|s| {
+                if s == prev_slot {
+                    Some(0)
+                } else if s == latent_coords[t] {
+                    Some(1)
+                } else {
+                    None
+                }
+            })?;
+            let step_c_expr = step_tape.to_expr(step_aff.offset);
+            let step_phi_expr = step_tape.to_expr(step_aff.terms.iter().find(|&&(k, _)| k == 0)?.1);
+            let step_sig_expr = step_tape.to_expr(step_aff.terms.iter().find(|&&(k, _)| k == 1)?.1);
+            if has_forbidden(&step_c_expr)
+                || has_forbidden(&step_phi_expr)
+                || has_forbidden(&step_sig_expr)
+            {
+                return None;
+            }
+            extra_steps.push((
+                CompiledScalarExpr::from_expr(&step_c_expr),
+                CompiledScalarExpr::from_expr(&step_phi_expr),
+                CompiledScalarExpr::from_expr(&step_sig_expr),
+            ));
+        }
+
+        // Verify stationarity + `b0 == h0` + time-invariance at diverse hyperparameter probes
+        // (including negative shifts so sign-unconstrained `sigma(theta)` is validated on both
+        // sides of zero).
+        let mut scratch = TapeScratch::default();
+        let mut any_nonzero_sig = false;
+        let probe_shifts = [0.0_f64, 0.35, -0.7, -1.35, 1.15];
         for (p_idx, &shift) in probe_shifts.iter().enumerate() {
             let mut u = vec![0.0_f64; expected_dim];
             for (i, ui) in u.iter_mut().enumerate() {
@@ -3095,9 +3111,6 @@ impl FgLowerCtx<'_> {
             let c1 = c1_c.eval_val(&u, &mut scratch);
             let phi = phi_step1.eval_val(&u, &mut scratch);
             let sig = sig_step1.eval_val(&u, &mut scratch);
-            let c2 = c2_c.eval_val(&u, &mut scratch);
-            let phi2 = phi_step2.eval_val(&u, &mut scratch);
-            let sig2 = sig_step2.eval_val(&u, &mut scratch);
 
             if !mu.is_finite()
                 || !s0.is_finite()
@@ -3105,19 +3118,29 @@ impl FgLowerCtx<'_> {
                 || !phi.is_finite()
                 || phi.abs() >= 1.0
                 || !sig.is_finite()
-                || sig <= 0.0
             {
                 return None;
+            }
+            if sig != 0.0 {
+                any_nonzero_sig = true;
             }
             let expected_init_sd = sig / ((1.0 - phi) * (1.0 + phi)).sqrt();
             let expected_intercept = (1.0 - phi) * mu;
             if (s0 - expected_init_sd).abs() > 1e-10 * (1.0 + expected_init_sd.abs())
                 || (c1 - expected_intercept).abs() > 1e-10 * (1.0 + expected_intercept.abs())
-                || (c1 - c2).abs() > 1e-12 * (1.0 + c1.abs())
-                || (phi - phi2).abs() > 1e-12 * (1.0 + phi.abs())
-                || (sig - sig2).abs() > 1e-12 * (1.0 + sig.abs())
             {
                 return None;
+            }
+            for (ct_c, phit_c, sigt_c) in &extra_steps {
+                let ct = ct_c.eval_val(&u, &mut scratch);
+                let phit = phit_c.eval_val(&u, &mut scratch);
+                let sigt = sigt_c.eval_val(&u, &mut scratch);
+                if (c1 - ct).abs() > 1e-12 * (1.0 + c1.abs())
+                    || (phi - phit).abs() > 1e-12 * (1.0 + phi.abs())
+                    || (sig - sigt).abs() > 1e-12 * (1.0 + sig.abs())
+                {
+                    return None;
+                }
             }
             // Verify `b0_expr` equals `h0_expr` at `t = 0` (regardless of `prev_slot`).
             let h0_v = h0_expr.eval_f64(&|s| if s < expected_dim { u[s] } else { 3.7 });
@@ -3130,7 +3153,42 @@ impl FgLowerCtx<'_> {
             }
         }
 
-        Some((mu_c, phi_step1, sig_step1))
+        any_nonzero_sig.then_some((mu_c, phi_step1, sig_step1))
+    }
+}
+
+/// Bounded structural equality between `a` and `b` after remapping `Slot(from_slot)` in `a` to
+/// `Slot(to_slot)` in `b`. Returns `false` if structurally unequal or if the node budget runs out.
+fn expr_eq_remapped_slot(
+    a: &Expr,
+    b: &Expr,
+    from_slot: usize,
+    to_slot: usize,
+    budget: &mut usize,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    match (a, b) {
+        (Expr::Const(x), Expr::Const(y)) => x.to_bits() == y.to_bits(),
+        (Expr::Slot(sa), Expr::Slot(sb)) => {
+            if *sa == from_slot {
+                *sb == to_slot
+            } else {
+                *sa == *sb && *sb != to_slot
+            }
+        }
+        (Expr::Hole, Expr::Hole) => true,
+        (Expr::Un(op_a, ca), Expr::Un(op_b, cb)) => {
+            op_a == op_b && expr_eq_remapped_slot(ca, cb, from_slot, to_slot, budget)
+        }
+        (Expr::Bin(op_a, la, ra), Expr::Bin(op_b, lb, rb)) => {
+            op_a == op_b
+                && expr_eq_remapped_slot(la, lb, from_slot, to_slot, budget)
+                && expr_eq_remapped_slot(ra, rb, from_slot, to_slot, budget)
+        }
+        _ => false,
     }
 }
 
@@ -3138,7 +3196,6 @@ impl FgLowerCtx<'_> {
 /// `AssertUnitOpen`) from an [`Expr`] so algebraic affine decomposition sees the underlying
 /// smooth expression.
 fn strip_assert_guards(expr: &Expr) -> Expr {
-    use numenomics_ir::graph::BinOp;
     match expr {
         Expr::Const(_) | Expr::Slot(_) | Expr::Hole => expr.clone(),
         Expr::Un(UnOp::AssertPosFinite, _) => Expr::c(0.0),

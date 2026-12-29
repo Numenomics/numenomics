@@ -4,8 +4,8 @@
 //! Wraps any [`Target`] with an exact, globally invertible joint diffeomorphism:
 //! - Hyperparameters `θ` are preserved identically.
 //! - Precision `Q(θ) = B_φ^T B_φ + σ^2 diag(D) = L(θ) L(θ)^T` is strictly SPD for all
-//!   `|φ| < 1`, `σ >= 0`, `D >= 0` (never forming `σ^{-2}`, staying smooth and finite down
-//!   to `σ = e^{-40}`).
+//!   `|φ| < 1`, finite real `σ ∈ ℝ`, `D >= 0` (never forming `σ^{-2}`, staying smooth and
+//!   finite across `σ = 0` and down to `|σ| = e^{-40}`).
 //! - Conditional mode shift `v(θ) = σ L(θ)^{-1} (b - μ D)`.
 //! - Core triangular back-solve `x(θ, u) = L(θ)^{-T} (v(θ) + u)` with log-Jacobian
 //!   `-∑_{i=0}^{T-1} ln(L_{ii}(θ))`.
@@ -146,6 +146,18 @@ impl<'a, T: Target + ?Sized> SvTridiagPulledTarget<'a, T> {
                 return None;
             }
         }
+        // Require structural range proofs so the transport can never silently truncate posterior
+        // support: `|phi(theta)| < 1` always, and `sigma(theta) > 0` strictly for centered SV
+        // (which takes `ln(sigma)` and divides by `sigma`). Non-centered SV uses only `sigma^2`
+        // and `sigma * q`, so any finite real `sigma(theta)` is exact without truncation.
+        if !spec.phi_expr.is_proved_abs_lt_one() {
+            return None;
+        }
+        if spec.parameterization == SvLatentParam::CenteredVolatility
+            && !spec.sigma_expr.is_proved_strictly_positive()
+        {
+            return None;
+        }
 
         let plan = Arc::new(SparseGaussianPlan::tridiagonal(t_len)?);
         let cert = SparseGaussianTransportCert::seal(
@@ -190,6 +202,14 @@ impl<'a, T: Target + ?Sized> SvTridiagPulledTarget<'a, T> {
         self.spec.n_steps
     }
 
+    #[inline]
+    fn sigma_valid(&self, sigma: f64) -> bool {
+        match self.spec.parameterization {
+            SvLatentParam::NonCenteredInnovations => sigma.is_finite(),
+            SvLatentParam::CenteredVolatility => sigma.is_finite() && sigma > 0.0,
+        }
+    }
+
     /// Audit the tridiagonal Cholesky factor and log-Jacobian at unconstrained point `u` through
     /// `numenomics_cert::audit_sparse_gaussian_transport_point`.
     #[must_use]
@@ -201,12 +221,7 @@ impl<'a, T: Target + ?Sized> SvTridiagPulledTarget<'a, T> {
         let phi = self.spec.phi_expr.eval_val(u, &mut tape);
         let sigma = self.spec.sigma_expr.eval_val(u, &mut tape);
         let mu = self.spec.mu_expr.eval_val(u, &mut tape);
-        if !mu.is_finite()
-            || !phi.is_finite()
-            || !(phi.abs() < 1.0)
-            || !sigma.is_finite()
-            || !(sigma > 0.0)
-        {
+        if !mu.is_finite() || !phi.is_finite() || !(phi.abs() < 1.0) || !self.sigma_valid(sigma) {
             return None;
         }
         let mut q_vals = vec![0.0; self.plan.a_nnz()];
@@ -250,12 +265,7 @@ impl<'a, T: Target + ?Sized> SvTridiagPulledTarget<'a, T> {
         let mu = self.spec.mu_expr.eval_val(u, &mut sc.tape);
         let phi = self.spec.phi_expr.eval_val(u, &mut sc.tape);
         let sigma = self.spec.sigma_expr.eval_val(u, &mut sc.tape);
-        if !mu.is_finite()
-            || !phi.is_finite()
-            || !(phi.abs() < 1.0)
-            || !sigma.is_finite()
-            || !(sigma > 0.0)
-        {
+        if !mu.is_finite() || !phi.is_finite() || !(phi.abs() < 1.0) || !self.sigma_valid(sigma) {
             return None;
         }
 
@@ -377,11 +387,7 @@ impl<'a, T: Target + ?Sized> SvTridiagPulledTarget<'a, T> {
             let mu = self.spec.mu_expr.eval_val(z, &mut sc.tape);
             let phi = self.spec.phi_expr.eval_val(z, &mut sc.tape);
             let sigma = self.spec.sigma_expr.eval_val(z, &mut sc.tape);
-            if !mu.is_finite()
-                || !phi.is_finite()
-                || !(phi.abs() < 1.0)
-                || !sigma.is_finite()
-                || !(sigma > 0.0)
+            if !mu.is_finite() || !phi.is_finite() || !(phi.abs() < 1.0) || !self.sigma_valid(sigma)
             {
                 return None;
             }
@@ -878,15 +884,31 @@ mod tests {
         inf_b.obs_linear[1] = f64::INFINITY;
         assert!(SvTridiagPulledTarget::try_new(&target, inf_b).is_none());
 
-        // 3. |phi| >= 1 at probe point rejected on construction.
+        // 3. |phi| >= 1 or structurally unproved unconstrained phi rejected on construction.
         let mut bad_phi = base_spec.clone();
         bad_phi.phi_expr = CompiledScalarExpr::from_expr(&Expr::c(1.0));
         assert!(SvTridiagPulledTarget::try_new(&target, bad_phi).is_none());
 
-        // 4. Negative sigma at probe point rejected on construction.
-        let mut bad_sig = base_spec.clone();
-        bad_sig.sigma_expr = CompiledScalarExpr::from_expr(&Expr::c(-0.5));
-        assert!(SvTridiagPulledTarget::try_new(&target, bad_sig).is_none());
+        let mut unconstrained_phi = base_spec.clone();
+        unconstrained_phi.phi_expr = CompiledScalarExpr::from_expr(&Expr::slot(1));
+        assert!(SvTridiagPulledTarget::try_new(&target, unconstrained_phi).is_none());
+
+        // 4. Negative or unproved-positive sigma is rejected for CenteredVolatility, while
+        //    NonCenteredInnovations accepts any finite real sigma cleanly.
+        let mut centered_neg_sig = base_spec.clone();
+        centered_neg_sig.parameterization = SvLatentParam::CenteredVolatility;
+        centered_neg_sig.sigma_expr = CompiledScalarExpr::from_expr(&Expr::c(-0.5));
+        assert!(SvTridiagPulledTarget::try_new(&target, centered_neg_sig).is_none());
+
+        let mut centered_unproved_sig = base_spec.clone();
+        centered_unproved_sig.parameterization = SvLatentParam::CenteredVolatility;
+        centered_unproved_sig.sigma_expr =
+            CompiledScalarExpr::from_expr(&(Expr::c(0.5) + Expr::slot(2)));
+        assert!(SvTridiagPulledTarget::try_new(&target, centered_unproved_sig).is_none());
+
+        let mut nc_neg_sig = base_spec.clone();
+        nc_neg_sig.sigma_expr = CompiledScalarExpr::from_expr(&Expr::c(-0.5));
+        assert!(SvTridiagPulledTarget::try_new(&target, nc_neg_sig).is_some());
 
         // 5. Runtime non-finite input or |phi| -> 1 underflow fails closed to -inf / zero grad.
         let pulled = SvTridiagPulledTarget::try_new(&target, base_spec).expect("valid");
@@ -899,6 +921,269 @@ mod tests {
         bad_u[1] = f64::NAN;
         assert_eq!(pulled.log_density_grad(&bad_u, &mut g), f64::NEG_INFINITY);
         assert!(g.iter().all(|&v| v == 0.0));
+    }
+
+    /// Non-centered SV target with sign-unconstrained `sigma = 0.5 + s_raw`, `s_raw ~ normal(0, 1)`.
+    /// Satisfies exact reflection symmetry `(sigma, h_std) -> (-sigma, -h_std)` in the likelihood
+    /// and `h_std` prior, with ~26% posterior mass in `sigma < 0`.
+    struct SignedSigmaSvTarget {
+        y: Vec<f64>,
+    }
+
+    impl SignedSigmaSvTarget {
+        fn eval_lp_grad(&self, z: &[f64], grad: Option<&mut [f64]>) -> f64 {
+            let t_len = self.y.len();
+            let mu = z[0];
+            let logit_pu = z[1];
+            let s_raw = z[2];
+            let pu = 1.0 / (1.0 + (-logit_pu).exp());
+            let one_m_pu = 1.0 / (1.0 + logit_pu.exp());
+            let phi = 2.0 * pu - 1.0;
+            let one_m_phi2 = 4.0 * pu * one_m_pu;
+            let s0 = one_m_phi2.sqrt();
+            let sigma = 0.5 + s_raw;
+            if !(s0 > 0.0) || !sigma.is_finite() {
+                if let Some(g) = grad {
+                    g.fill(0.0);
+                }
+                return f64::NEG_INFINITY;
+            }
+
+            let mut lp = -0.125 * mu * mu;
+            lp += 18.0 * pu.ln() + 2.0 * one_m_pu.ln();
+            lp += -0.5 * s_raw * s_raw;
+
+            let mut h = vec![0.0; t_len];
+            let h_std = &z[3..];
+            for &hs in h_std {
+                lp -= 0.5 * hs * hs;
+            }
+            h[0] = mu + h_std[0] * sigma / s0;
+            for t in 1..t_len {
+                h[t] = mu + phi * (h[t - 1] - mu) + h_std[t] * sigma;
+            }
+            for t in 0..t_len {
+                let y2 = self.y[t] * self.y[t];
+                lp += -0.5 * h[t] - 0.5 * y2 * (-h[t]).exp();
+            }
+
+            if !lp.is_finite() {
+                if let Some(g) = grad {
+                    g.fill(0.0);
+                }
+                return f64::NEG_INFINITY;
+            }
+
+            if let Some(g) = grad {
+                g.fill(0.0);
+                let mut d_h = vec![0.0; t_len];
+                for t in 0..t_len {
+                    let y2 = self.y[t] * self.y[t];
+                    d_h[t] = -0.5 + 0.5 * y2 * (-h[t]).exp();
+                }
+                let mut d_mu = -0.25 * mu;
+                let mut d_phi = 0.0_f64;
+                let mut d_sig = 0.0_f64;
+                for t in (1..t_len).rev() {
+                    let dh = d_h[t];
+                    d_mu += dh * (1.0 - phi);
+                    d_phi += dh * (h[t - 1] - mu);
+                    d_sig += dh * h_std[t];
+                    g[3 + t] = -h_std[t] + dh * sigma;
+                    d_h[t - 1] += dh * phi;
+                }
+                let dh0 = d_h[0];
+                d_mu += dh0;
+                d_sig += dh0 * h_std[0] / s0;
+                g[3] = -h_std[0] + dh0 * sigma / s0;
+                d_phi += dh0 * h_std[0] * sigma * phi / (s0 * one_m_phi2);
+
+                g[0] = d_mu;
+                g[1] = 18.0 * one_m_pu - 2.0 * pu + d_phi * (2.0 * pu * one_m_pu);
+                g[2] = -s_raw + d_sig;
+            }
+            lp
+        }
+    }
+
+    impl Target for SignedSigmaSvTarget {
+        fn dim(&self) -> usize {
+            3 + self.y.len()
+        }
+
+        fn log_density(&self, x: &[f64]) -> f64 {
+            self.eval_lp_grad(x, None)
+        }
+
+        fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+            self.eval_lp_grad(x, Some(grad))
+        }
+    }
+
+    #[test]
+    fn sv_transport_signed_sigma_reflection_identity_and_untruncated_posterior() {
+        let y = vec![
+            0.42, -0.88, -0.13, 0.59, 0.25, -0.02, 0.14, -0.03, -0.84, -0.32, 0.68, -0.10, 0.89,
+            0.31, -0.11, 0.98, -0.50, 0.75, 0.06, 0.06, -0.09, 0.30, -0.74, 1.45, -1.85, -0.52,
+            0.75, 0.88, 0.38, -0.18,
+        ];
+        let target = SignedSigmaSvTarget { y: y.clone() };
+        let t_len = y.len();
+        let (obs_prec, obs_linear) = fit_sv_laplace_obs_quadratic(&y).expect("laplace fit");
+        let pu = Expr::slot(1).sigmoid();
+        let phi = Expr::c(2.0) * pu - Expr::c(1.0);
+        let sigma_expr = Expr::c(0.5) + Expr::slot(2);
+        let spec = SvTridiagTransportSpec {
+            n_steps: t_len,
+            latent_coords: (3..3 + t_len).collect(),
+            mu_expr: CompiledScalarExpr::from_expr(&Expr::slot(0)),
+            phi_expr: CompiledScalarExpr::from_expr(&phi),
+            sigma_expr: CompiledScalarExpr::from_expr(&sigma_expr),
+            obs_prec,
+            obs_linear,
+            parameterization: SvLatentParam::NonCenteredInnovations,
+            requires_affine_peel: false,
+        };
+
+        let pulled = SvTridiagPulledTarget::try_new(&target, spec.clone())
+            .expect("non-centered SV transport accepts sign-unconstrained sigma");
+        let d = pulled.dim();
+
+        // 1. Exact finite density, gradient (< 1e-12 FD), and inverse roundtrip at sigma = -0.7
+        //    (s_raw = -1.2) AND at sigma = 0.0 (s_raw = -0.5), plus exact reflection identity
+        //    `(sigma, u_lat) -> (-sigma, -u_lat)`.
+        let mut u_neg = vec![0.0; d];
+        u_neg[0] = -0.45;
+        u_neg[1] = 1.9;
+        u_neg[2] = -1.2; // sigma = 0.5 + (-1.2) = -0.7
+        for i in 3..d {
+            u_neg[i] = 0.18 * ((i as f64) - 10.0) / 8.0;
+        }
+        let mut u_pos = u_neg.clone();
+        u_pos[2] = 0.2; // sigma = 0.5 + 0.2 = +0.7
+        for i in 3..d {
+            u_pos[i] = -u_neg[i];
+        }
+
+        let mut z_neg = vec![0.0; d];
+        let mut z_pos = vec![0.0; d];
+        let lj_neg = pulled
+            .forward_into(&u_neg, &mut z_neg)
+            .expect("forward finite at sigma = -0.7");
+        let lj_pos = pulled
+            .forward_into(&u_pos, &mut z_pos)
+            .expect("forward finite at sigma = +0.7");
+        assert!((lj_neg - lj_pos).abs() < 1e-13);
+        for i in 3..d {
+            assert!(
+                (z_neg[i] + z_pos[i]).abs() < 1e-13,
+                "reflection h_std[{i}] mismatch: {} vs {}",
+                z_neg[i],
+                -z_pos[i]
+            );
+        }
+
+        let lp_neg = pulled.log_density(&u_neg);
+        let lp_pos = pulled.log_density(&u_pos);
+        let prior_diff = -0.5 * (-1.2_f64).powi(2) - (-0.5 * 0.2_f64.powi(2));
+        assert!(
+            ((lp_neg - lp_pos) - prior_diff).abs() < 1e-12 * (1.0 + lp_neg.abs()),
+            "reflection density mismatch: {} vs {prior_diff}",
+            lp_neg - lp_pos
+        );
+
+        let mut u_rt = vec![0.0; d];
+        let inv_lj = pulled
+            .inverse_into(&z_neg, &mut u_rt)
+            .expect("inverse_into succeeds at sigma = -0.7");
+        assert!((inv_lj - lj_neg).abs() < 1e-13);
+        for i in 0..d {
+            assert!((u_rt[i] - u_neg[i]).abs() < 1e-12, "roundtrip[{i}]");
+        }
+
+        let mut g = vec![0.0; d];
+        let lp_g = pulled.log_density_grad(&u_neg, &mut g);
+        assert!((lp_g - lp_neg).abs() < 1e-13);
+        assert!(simd::all_finite(&g));
+        for j in 0..d {
+            let fd = fd6(
+                |val| {
+                    let mut up = u_neg.clone();
+                    up[j] = val;
+                    pulled.log_density(&up)
+                },
+                u_neg[j],
+                5e-3,
+            );
+            assert!(
+                (g[j] - fd).abs() < 1e-12 * (1.0 + lp_neg.abs() + fd.abs()),
+                "sigma=-0.7 grad[{j}]: got={} fd={} diff={:.3e}",
+                g[j],
+                fd,
+                (g[j] - fd).abs()
+            );
+        }
+
+        // Also check smoothness right at sigma = 0.0 (s_raw = -0.5).
+        let mut u_zero = u_neg.clone();
+        u_zero[2] = -0.5;
+        let lp_zero = pulled.log_density_grad(&u_zero, &mut g);
+        assert!(lp_zero.is_finite() && simd::all_finite(&g));
+
+        // 2. Full Cascade sampling recovers P(sigma < 0) without truncating mass, with 0 divs.
+        let mut mg = ModelGraph::from_factor_graph("test_signed_sigma_sv", FactorGraph::new());
+        mg.dim = target.dim();
+        mg.sv_tridiag_transport = Some(spec);
+
+        let cfg_base = CascadeConfig {
+            n_chains: 4,
+            draws_per_chain: 500,
+            seed: 7,
+            enable_sv_transport: false,
+            ..CascadeConfig::default()
+        };
+        let cfg_sv = CascadeConfig {
+            enable_sv_transport: true,
+            ..cfg_base.clone()
+        };
+        let out_base = run_cascade_with_model(&target, Some(&mg), &cfg_base);
+        let out_sv = run_cascade_with_model(&target, Some(&mg), &cfg_sv);
+        assert!(!out_base.abstained && !out_sv.abstained);
+        assert!(out_sv.diagnostics.whitebox_sv_transport_active);
+        assert_eq!(out_sv.diagnostics.n_divergent, 0);
+
+        let sign_stats = |chains: &[Vec<Vec<f64>>]| -> (f64, f64) {
+            let mut neg = 0usize;
+            let mut rb_sum = 0.0_f64;
+            let mut total = 0usize;
+            for ch in chains {
+                for draw in ch {
+                    let sig = 0.5 + draw[2];
+                    if sig < 0.0 {
+                        neg += 1;
+                    }
+                    // Exact Rao-Blackwell reflection identity:
+                    // P(sigma < 0 | |sigma|, y) = 1 / (1 + exp(|sigma|)).
+                    rb_sum += 1.0 / (1.0 + sig.abs().exp());
+                    total += 1;
+                }
+            }
+            ((neg as f64) / (total as f64), rb_sum / (total as f64))
+        };
+        let (p_neg_base, rb_base) = sign_stats(&out_base.chains);
+        let (p_neg_sv, rb_sv) = sign_stats(&out_sv.chains);
+        assert!(
+            (0.18..=0.38).contains(&p_neg_sv),
+            "expected non-truncated P(sigma < 0) around 0.26, got sv={p_neg_sv:.3} (rb={rb_sv:.3}, base={p_neg_base:.3})"
+        );
+        assert!(
+            (p_neg_sv - rb_sv).abs() < 0.08,
+            "SV empirical P(sigma < 0)={p_neg_sv:.3} disagrees with exact reflection expectation {rb_sv:.3}"
+        );
+        assert!(
+            (p_neg_sv - p_neg_base).abs() < 0.08 && (rb_sv - rb_base).abs() < 0.05,
+            "P(sigma < 0) parity mismatch: sv={p_neg_sv:.3} (rb={rb_sv:.3}) vs base={p_neg_base:.3} (rb={rb_base:.3})"
+        );
     }
 
     #[test]

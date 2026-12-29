@@ -159,6 +159,387 @@ impl CompiledScalarExpr {
         }
         val
     }
+
+    /// Soundly prove via structural open/closed interval propagation over all finite real inputs
+    /// `u in R^d` that this expression strictly satisfies `|f(u)| < 1` everywhere it is finite.
+    ///
+    /// Returns `false` (fails closed) whenever the expression could reach `|f(u)| >= 1` or cannot
+    /// be structurally bounded (e.g., an unconstrained coordinate `Slot(k)`).
+    #[must_use]
+    pub fn is_proved_abs_lt_one(&self) -> bool {
+        self.structural_range_bound().is_strictly_abs_lt_one()
+    }
+
+    /// Soundly prove via structural open/closed interval propagation over all finite real inputs
+    /// `u in R^d` that this expression strictly satisfies `f(u) > 0` everywhere it is finite.
+    ///
+    /// Returns `false` (fails closed) whenever the expression could reach `f(u) <= 0` or cannot
+    /// be structurally bounded.
+    #[must_use]
+    pub fn is_proved_strictly_positive(&self) -> bool {
+        self.structural_range_bound().is_strictly_positive()
+    }
+
+    fn structural_range_bound(&self) -> RangeBound {
+        let nodes = &self.tape.nodes;
+        let mut bounds: Vec<RangeBound> = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let b = match *node {
+                TNode::Const(c) => RangeBound::point(c),
+                TNode::Slot(_) | TNode::Hole => RangeBound::UNBOUNDED,
+                TNode::Un(op, a) => bounds[a as usize].apply_un(op),
+                TNode::Bin(op, a, b) => bounds[a as usize].apply_bin(op, bounds[b as usize]),
+            };
+            bounds.push(b);
+        }
+        bounds
+            .get(self.root as usize)
+            .copied()
+            .unwrap_or(RangeBound::UNBOUNDED)
+    }
+}
+
+/// Sound open/closed interval bound over all finite real evaluations of a [`LocalTape`].
+#[derive(Clone, Copy, Debug)]
+struct RangeBound {
+    lo: f64,
+    hi: f64,
+    lo_open: bool,
+    hi_open: bool,
+}
+
+#[allow(clippy::float_cmp)]
+impl RangeBound {
+    const UNBOUNDED: Self = Self {
+        lo: f64::NEG_INFINITY,
+        hi: f64::INFINITY,
+        lo_open: true,
+        hi_open: true,
+    };
+
+    const fn point(c: f64) -> Self {
+        if c.is_finite() {
+            Self {
+                lo: c,
+                hi: c,
+                lo_open: false,
+                hi_open: false,
+            }
+        } else {
+            Self::UNBOUNDED
+        }
+    }
+
+    const fn open(lo: f64, hi: f64) -> Self {
+        Self {
+            lo,
+            hi,
+            lo_open: true,
+            hi_open: true,
+        }
+    }
+
+    const fn closed(lo: f64, hi: f64) -> Self {
+        Self {
+            lo,
+            hi,
+            lo_open: false,
+            hi_open: false,
+        }
+    }
+
+    const fn nonneg_unbounded() -> Self {
+        Self {
+            lo: 0.0,
+            hi: f64::INFINITY,
+            lo_open: false,
+            hi_open: true,
+        }
+    }
+
+    fn as_const(self) -> Option<f64> {
+        if !self.lo_open && !self.hi_open && self.lo.is_finite() && self.lo == self.hi {
+            Some(self.lo)
+        } else {
+            None
+        }
+    }
+
+    fn is_strictly_positive(self) -> bool {
+        self.lo <= self.hi && (self.lo > 0.0 || (self.lo == 0.0 && self.lo_open))
+    }
+
+    fn is_strictly_abs_lt_one(self) -> bool {
+        self.lo <= self.hi
+            && (self.lo > -1.0 || (self.lo == -1.0 && self.lo_open))
+            && (self.hi < 1.0 || (self.hi == 1.0 && self.hi_open))
+    }
+
+    const fn neg(self) -> Self {
+        Self {
+            lo: -self.hi,
+            hi: -self.lo,
+            lo_open: self.hi_open,
+            hi_open: self.lo_open,
+        }
+    }
+
+    fn add(self, rhs: Self) -> Self {
+        let lo = if self.lo.is_finite() && rhs.lo.is_finite() {
+            self.lo + rhs.lo
+        } else {
+            f64::NEG_INFINITY
+        };
+        let hi = if self.hi.is_finite() && rhs.hi.is_finite() {
+            self.hi + rhs.hi
+        } else {
+            f64::INFINITY
+        };
+        Self {
+            lo,
+            hi,
+            lo_open: self.lo_open || rhs.lo_open || !lo.is_finite(),
+            hi_open: self.hi_open || rhs.hi_open || !hi.is_finite(),
+        }
+    }
+
+    fn scale(self, c: f64) -> Self {
+        if !c.is_finite() {
+            return Self::UNBOUNDED;
+        }
+        if c == 0.0 {
+            return Self::point(0.0);
+        }
+        let mul_end = |end: f64| {
+            if end.is_finite() {
+                let p = c * end;
+                if p.is_finite() {
+                    p
+                } else if p.is_sign_positive() {
+                    f64::INFINITY
+                } else {
+                    f64::NEG_INFINITY
+                }
+            } else if (end > 0.0) == (c > 0.0) {
+                f64::INFINITY
+            } else {
+                f64::NEG_INFINITY
+            }
+        };
+        if c > 0.0 {
+            let lo = mul_end(self.lo);
+            let hi = mul_end(self.hi);
+            Self {
+                lo,
+                hi,
+                lo_open: self.lo_open || !lo.is_finite(),
+                hi_open: self.hi_open || !hi.is_finite(),
+            }
+        } else {
+            let lo = mul_end(self.hi);
+            let hi = mul_end(self.lo);
+            Self {
+                lo,
+                hi,
+                lo_open: self.hi_open || !lo.is_finite(),
+                hi_open: self.lo_open || !hi.is_finite(),
+            }
+        }
+    }
+
+    fn mul(self, rhs: Self) -> Self {
+        if let Some(c) = self.as_const() {
+            return rhs.scale(c);
+        }
+        if let Some(c) = rhs.as_const() {
+            return self.scale(c);
+        }
+        if self.lo.is_finite() && self.hi.is_finite() && rhs.lo.is_finite() && rhs.hi.is_finite() {
+            let corners = [
+                (self.lo, self.lo_open, rhs.lo, rhs.lo_open),
+                (self.lo, self.lo_open, rhs.hi, rhs.hi_open),
+                (self.hi, self.hi_open, rhs.lo, rhs.lo_open),
+                (self.hi, self.hi_open, rhs.hi, rhs.hi_open),
+            ];
+            let mut lo = f64::INFINITY;
+            let mut lo_open = true;
+            let mut hi = f64::NEG_INFINITY;
+            let mut hi_open = true;
+            for (vx, ox, vy, oy) in corners {
+                let p = vx * vy;
+                if !p.is_finite() {
+                    return Self::UNBOUNDED;
+                }
+                let p_open = (ox && vy != 0.0) || (oy && vx != 0.0) || (ox && oy);
+                if p < lo {
+                    lo = p;
+                    lo_open = p_open;
+                } else if p == lo {
+                    lo_open &= p_open;
+                }
+                if p > hi {
+                    hi = p;
+                    hi_open = p_open;
+                } else if p == hi {
+                    hi_open &= p_open;
+                }
+            }
+            return Self {
+                lo,
+                hi,
+                lo_open,
+                hi_open,
+            };
+        }
+        if self.is_strictly_positive() && rhs.is_strictly_positive() {
+            return Self::open(0.0, f64::INFINITY);
+        }
+        if self.lo >= 0.0 && rhs.lo >= 0.0 {
+            return Self::nonneg_unbounded();
+        }
+        Self::UNBOUNDED
+    }
+
+    fn div(self, rhs: Self) -> Self {
+        if let Some(c) = rhs.as_const() {
+            if c == 0.0 || !c.is_finite() {
+                return Self::UNBOUNDED;
+            }
+            let div_end = |end: f64| {
+                if end.is_finite() {
+                    let q = end / c;
+                    if q.is_finite() {
+                        q
+                    } else if q.is_sign_positive() {
+                        f64::INFINITY
+                    } else {
+                        f64::NEG_INFINITY
+                    }
+                } else if (end > 0.0) == (c > 0.0) {
+                    f64::INFINITY
+                } else {
+                    f64::NEG_INFINITY
+                }
+            };
+            return if c > 0.0 {
+                let lo = div_end(self.lo);
+                let hi = div_end(self.hi);
+                Self {
+                    lo,
+                    hi,
+                    lo_open: self.lo_open || !lo.is_finite(),
+                    hi_open: self.hi_open || !hi.is_finite(),
+                }
+            } else {
+                let lo = div_end(self.hi);
+                let hi = div_end(self.lo);
+                Self {
+                    lo,
+                    hi,
+                    lo_open: self.hi_open || !lo.is_finite(),
+                    hi_open: self.lo_open || !hi.is_finite(),
+                }
+            };
+        }
+        if self.is_strictly_positive() && rhs.is_strictly_positive() {
+            return Self::open(0.0, f64::INFINITY);
+        }
+        Self::UNBOUNDED
+    }
+
+    fn apply_un(self, op: UnOp) -> Self {
+        match op {
+            UnOp::Neg => self.neg(),
+            UnOp::Abs => {
+                if self.is_strictly_positive() {
+                    self
+                } else if self.neg().is_strictly_positive() {
+                    self.neg()
+                } else {
+                    Self::nonneg_unbounded()
+                }
+            }
+            UnOp::Exp | UnOp::Softplus => Self::open(0.0, f64::INFINITY),
+            UnOp::Sigmoid => Self::open(0.0, 1.0),
+            UnOp::Erf => Self::open(-1.0, 1.0),
+            UnOp::Atan => Self::open(-core::f64::consts::FRAC_PI_2, core::f64::consts::FRAC_PI_2),
+            UnOp::Sin | UnOp::Cos => Self::closed(-1.0, 1.0),
+            UnOp::Sqrt => {
+                if self.is_strictly_positive() {
+                    Self::open(0.0, f64::INFINITY)
+                } else {
+                    Self::nonneg_unbounded()
+                }
+            }
+            UnOp::Square => {
+                if self.is_strictly_positive() || self.neg().is_strictly_positive() {
+                    Self::open(0.0, f64::INFINITY)
+                } else {
+                    Self::nonneg_unbounded()
+                }
+            }
+            UnOp::Recip => {
+                if self.is_strictly_positive() {
+                    Self::open(0.0, f64::INFINITY)
+                } else {
+                    Self::UNBOUNDED
+                }
+            }
+            UnOp::PowI(0) => Self::point(1.0),
+            UnOp::PowI(1) => self,
+            UnOp::PowI(n) if n > 0 && n % 2 == 0 => {
+                if self.is_strictly_positive() || self.neg().is_strictly_positive() {
+                    Self::open(0.0, f64::INFINITY)
+                } else {
+                    Self::nonneg_unbounded()
+                }
+            }
+            UnOp::PowI(n) if n < 0 && n % 2 == 0 => Self::open(0.0, f64::INFINITY),
+            UnOp::AssertPosFinite => Self::point(0.0),
+            UnOp::Ln
+            | UnOp::Ln1p
+            | UnOp::Expm1
+            | UnOp::LogSigmoid
+            | UnOp::NormalLcdf
+            | UnOp::NormalLccdf
+            | UnOp::Lgamma
+            | UnOp::PowI(_) => Self::UNBOUNDED,
+        }
+    }
+
+    fn apply_bin(self, op: BinOp, rhs: Self) -> Self {
+        match op {
+            BinOp::Add => self.add(rhs),
+            BinOp::Sub => self.add(rhs.neg()),
+            BinOp::Mul => self.mul(rhs),
+            BinOp::Div => self.div(rhs),
+            BinOp::Min => {
+                let lo = self.lo.min(rhs.lo);
+                let lo_open = (self.lo != lo || self.lo_open) && (rhs.lo != lo || rhs.lo_open);
+                let hi = self.hi.min(rhs.hi);
+                let hi_open = (self.hi == hi && self.hi_open) || (rhs.hi == hi && rhs.hi_open);
+                Self {
+                    lo,
+                    hi,
+                    lo_open,
+                    hi_open,
+                }
+            }
+            BinOp::Max => {
+                let lo = self.lo.max(rhs.lo);
+                let lo_open = (self.lo == lo && self.lo_open) || (rhs.lo == lo && rhs.lo_open);
+                let hi = self.hi.max(rhs.hi);
+                let hi_open = (self.hi != hi || self.hi_open) && (rhs.hi != hi || rhs.hi_open);
+                Self {
+                    lo,
+                    hi,
+                    lo_open,
+                    hi_open,
+                }
+            }
+            BinOp::LogAddExp | BinOp::LogDiffExp => Self::UNBOUNDED,
+        }
+    }
 }
 
 /// Directed structural non-centered funnel edge:
@@ -497,7 +878,9 @@ pub struct SvTridiagTransportSpec {
     /// Smooth expression for stationary persistence `phi(theta) in (-1, 1)` (independent of
     /// `latent_coords`).
     pub phi_expr: CompiledScalarExpr,
-    /// Smooth expression for innovation scale `sigma(theta) > 0` (independent of `latent_coords`).
+    /// Smooth expression for innovation scale `sigma(theta)` (independent of `latent_coords`).
+    /// May take any finite real value for [`SvLatentParam::NonCenteredInnovations`]; must be
+    /// structurally proved strictly positive for [`SvLatentParam::CenteredVolatility`].
     pub sigma_expr: CompiledScalarExpr,
     /// Frozen non-negative observation precision diagonal `D[0..T]` (`D_t >= 0`).
     pub obs_prec: Vec<f64>,

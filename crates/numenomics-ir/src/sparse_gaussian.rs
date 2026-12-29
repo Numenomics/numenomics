@@ -1197,7 +1197,7 @@ pub fn sv_precision_fill(
     {
         return false;
     }
-    if !phi.is_finite() || !(phi.abs() < 1.0) || !sigma.is_finite() || sigma < 0.0 {
+    if !phi.is_finite() || !(phi.abs() < 1.0) || !sigma.is_finite() {
         return false;
     }
     if obs_prec.iter().any(|&d| !d.is_finite() || d < 0.0) {
@@ -1269,7 +1269,6 @@ pub fn sv_precision_vjp(
     if !phi.is_finite()
         || !(phi.abs() < 1.0)
         || !sigma.is_finite()
-        || sigma < 0.0
         || !simd::all_finite(&d_a_lower[..plan.a_nnz()])
     {
         return None;
@@ -2670,12 +2669,12 @@ fn miri_transport_negative_controls_fail_closed() {
     let mut x = [0.0; 4];
     let mut q = vec![0.0; tri.a_nnz()];
 
-    // |phi| >= 1, NaN phi, negative sigma, negative obs_prec all fail closed.
+    // |phi| >= 1, NaN/Inf/overflowing sigma, negative obs_prec all fail closed.
     assert!(!sv_precision_fill(&tri, 1.0, 0.2, &[0.5; 4], &mut q));
     assert!(!sv_precision_fill(&tri, -1.0, 0.2, &[0.5; 4], &mut q));
     assert!(!sv_precision_fill(&tri, 1.05, 0.2, &[0.5; 4], &mut q));
     assert!(!sv_precision_fill(&tri, f64::NAN, 0.2, &[0.5; 4], &mut q));
-    assert!(!sv_precision_fill(&tri, 0.5, -0.1, &[0.5; 4], &mut q));
+    assert!(!sv_precision_fill(&tri, 0.5, f64::NAN, &[0.5; 4], &mut q));
     assert!(!sv_precision_fill(
         &tri,
         0.5,
@@ -2683,6 +2682,7 @@ fn miri_transport_negative_controls_fail_closed() {
         &[0.5; 4],
         &mut q
     ));
+    assert!(!sv_precision_fill(&tri, 0.5, 1e200, &[0.5; 4], &mut q));
     assert!(!sv_precision_fill(
         &tri,
         0.5,
@@ -2697,6 +2697,19 @@ fn miri_transport_negative_controls_fail_closed() {
         &[0.5, f64::NAN, 0.5, 0.5],
         &mut q
     ));
+    // Signed and zero finite sigma are valid (svPrecision_posDef depends only on sigma^2 >= 0).
+    let mut q_neg = vec![0.0; tri.a_nnz()];
+    let mut q_pos = vec![0.0; tri.a_nnz()];
+    assert!(sv_precision_fill(&tri, 0.5, -0.35, &[0.5; 4], &mut q_neg));
+    assert!(sv_precision_fill(&tri, 0.5, 0.35, &[0.5; 4], &mut q_pos));
+    assert_eq!(q_neg, q_pos);
+    let (dp_neg, ds_neg) =
+        sv_precision_vjp(&tri, 0.5, -0.35, &[0.5; 4], &vec![1.0; tri.a_nnz()]).expect("neg vjp");
+    let (dp_pos, ds_pos) =
+        sv_precision_vjp(&tri, 0.5, 0.35, &[0.5; 4], &vec![1.0; tri.a_nnz()]).expect("pos vjp");
+    assert!((dp_neg - dp_pos).abs() < 1e-15);
+    assert!((ds_neg + ds_pos).abs() < 1e-15);
+    assert!(sv_precision_fill(&tri, 0.5, 0.0, &[0.5; 4], &mut q_neg));
     assert!(sv_apply_innovations(1.0, &u, &mut x).is_none());
     assert!(sv_apply_innovations(-1.0, &u, &mut x).is_none());
 

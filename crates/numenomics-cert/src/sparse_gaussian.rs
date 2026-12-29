@@ -426,9 +426,9 @@ fn verify_sv_precision_consistency(
             sv.phi
         )));
     }
-    if !sv.sigma.is_finite() || sv.sigma < 0.0 {
+    if !sv.sigma.is_finite() {
         return Err(SparseGaussianCertError::InvalidSvPrecision(format!(
-            "sigma must be finite and >= 0, got {}",
+            "sigma must be finite, got {}",
             sv.sigma
         )));
     }
@@ -558,7 +558,14 @@ mod tests {
         verify_sparse_gaussian_transport_cert(&cert).expect("tridiagonal cert valid");
 
         let obs_prec = vec![0.5, 0.0, 1.3, 0.2, 0.7, 0.4];
-        for &sigma in &[0.3_f64, 1e-6_f64, (-40.0_f64).exp()] {
+        for &sigma in &[
+            0.3_f64,
+            -0.3_f64,
+            0.0_f64,
+            1e-6_f64,
+            (-40.0_f64).exp(),
+            -(-40.0_f64).exp(),
+        ] {
             let phi = 0.92;
             let (l_vals, log_jac) = tridiag_chol_sv(dim, phi, sigma, &obs_prec);
             let point = SparseGaussianTransportAuditPoint {
@@ -657,7 +664,7 @@ mod tests {
             Err(SparseGaussianCertError::LogJacobianMismatch(_))
         ));
 
-        // 7. |phi| >= 1, negative sigma, negative obs_prec, or inconsistent L L^T != Q rejected.
+        // 7. |phi| >= 1, non-finite/overflowing sigma, negative obs_prec, or inconsistent L L^T != Q rejected.
         for bad_sv in [
             SvPrecisionAuditParams {
                 phi: 1.0,
@@ -671,7 +678,12 @@ mod tests {
             },
             SvPrecisionAuditParams {
                 phi: 0.85,
-                sigma: -0.01,
+                sigma: f64::NAN,
+                obs_prec: obs_prec.clone(),
+            },
+            SvPrecisionAuditParams {
+                phi: 0.85,
+                sigma: 1e200,
                 obs_prec: obs_prec.clone(),
             },
             SvPrecisionAuditParams {
