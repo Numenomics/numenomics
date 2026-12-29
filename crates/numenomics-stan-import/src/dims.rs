@@ -228,6 +228,14 @@ impl DimTable {
                         (_, Some(c)) => LinearForm::default().add_scaled(&l, c),
                         _ => None,
                     },
+                    StanBinOp::Div | StanBinOp::IntDiv => {
+                        match (l.as_constant(), r.as_constant()) {
+                            (Some(a), Some(b)) if b != 0 => {
+                                a.checked_div(b).map(LinearForm::constant)
+                            }
+                            _ => None,
+                        }
+                    }
                     _ => None,
                 }
             }

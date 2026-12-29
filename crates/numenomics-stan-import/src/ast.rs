@@ -15,9 +15,11 @@ pub(crate) struct StanFnParam {
 #[derive(Debug, Clone)]
 pub(crate) struct StanFnDef {
     pub(crate) name: String,
+    /// Declared return type (`None` for `void`).
+    pub(crate) ret_ty: Option<StanFnParam>,
     pub(crate) params: Vec<(String, StanFnParam)>,
-    /// Straight-line local declarations/assignments preceding `return`.
-    pub(crate) locals: Vec<(String, StanExpr)>,
+    /// Straight-line local declarations (`Some(ty)`) or reassignments (`None`) preceding `return`.
+    pub(crate) locals: Vec<(String, Option<StanFnParam>, StanExpr)>,
     pub(crate) ret: StanExpr,
     pub(crate) line: usize,
 }
@@ -147,6 +149,12 @@ pub(crate) enum StanStmt {
     VarPlusEq {
         name: String,
         expr: StanExpr,
+        line: usize,
+    },
+    IndexPlusEq {
+        target: String,
+        indices: Vec<StanIndex>,
+        value: StanExpr,
         line: usize,
     },
     For {

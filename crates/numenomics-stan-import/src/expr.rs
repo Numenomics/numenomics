@@ -348,6 +348,115 @@ impl Expr {
         self.literal().is_some_and(|v| v - value == 0.0)
     }
 
+    /// Evaluates a compile-time scalar integer expression to its exact `i64` value.
+    ///
+    /// Returns `None` for any runtime expression (data, parameters, loop variables,
+    /// dynamic dimensions, containers, or expressions whose evaluation would overflow).
+    pub(crate) fn const_int(&self) -> Option<i64> {
+        if !self.ty.is_scalar() || self.ty.scalar == Scalar::Real {
+            return None;
+        }
+        match &self.node {
+            Node::Int(n) => Some(*n),
+            Node::Neg(a) => a.const_int()?.checked_neg(),
+            Node::Not(a) => Some(i64::from(!a.const_bool()?)),
+            Node::Local { def, .. } => def.const_int(),
+            Node::Map("abs", args) if args.len() == 1 => args[0].const_int()?.checked_abs(),
+            Node::Map("select", args) if args.len() == 3 => {
+                if args[0].const_bool()? {
+                    args[1].const_int()
+                } else {
+                    args[2].const_int()
+                }
+            }
+            Node::Bin(op, lhs, rhs) => match op {
+                BinOp::Add => lhs.const_int()?.checked_add(rhs.const_int()?),
+                BinOp::Sub => lhs.const_int()?.checked_sub(rhs.const_int()?),
+                BinOp::Mul => lhs.const_int()?.checked_mul(rhs.const_int()?),
+                BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::And
+                | BinOp::Or => Some(i64::from(self.const_bool()?)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Evaluates a compile-time scalar boolean/integer condition to `bool`.
+    fn const_bool(&self) -> Option<bool> {
+        if !self.ty.is_scalar() {
+            return None;
+        }
+        match &self.node {
+            Node::Int(n) => Some(*n != 0),
+            Node::Not(a) => Some(!a.const_bool()?),
+            Node::Local { def, .. } => def.const_bool(),
+            Node::Bin(op, lhs, rhs) => match op {
+                BinOp::And => Some(lhs.const_bool()? && rhs.const_bool()?),
+                BinOp::Or => Some(lhs.const_bool()? || rhs.const_bool()?),
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    if let (Some(a), Some(b)) = (lhs.const_int(), rhs.const_int()) {
+                        Some(match op {
+                            BinOp::Eq => a == b,
+                            BinOp::Ne => a != b,
+                            BinOp::Lt => a < b,
+                            BinOp::Le => a <= b,
+                            BinOp::Gt => a > b,
+                            BinOp::Ge => a >= b,
+                            _ => unreachable!(),
+                        })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Exact Stan truncating-toward-zero integer division (`int / int` and `int %/% int`).
+    ///
+    /// Constant integer quotients evaluate exactly (`1 / 2 == 0`, `-3 / 2 == -1`,
+    /// `3 / -2 == -1`, `-3 / -2 == 1`); division by zero, overflow, and runtime integer
+    /// quotients are refused cleanly because `.num` has no runtime truncating integer division.
+    pub(crate) fn int_div(lhs: &Self, rhs: &Self) -> Res<Self> {
+        if !lhs.ty.is_scalar()
+            || !rhs.ty.is_scalar()
+            || lhs.ty.scalar == Scalar::Real
+            || rhs.ty.scalar == Scalar::Real
+        {
+            return refuse(
+                "integer division `%/%`",
+                "Stan `%/%` applies to scalar integers only",
+            );
+        }
+        if let (Some(a), Some(b)) = (lhs.const_int(), rhs.const_int()) {
+            if b == 0 {
+                return refuse(
+                    "integer division by zero",
+                    "division by zero is undefined in Stan",
+                );
+            }
+            let Some(q) = a.checked_div(b) else {
+                return refuse(
+                    "integer division overflow",
+                    "integer quotient overflows 64-bit signed range",
+                );
+            };
+            return Ok(Self::int(q));
+        }
+        refuse(
+            "integer division",
+            "Stan truncates `int / int` toward zero (e.g. `1 / 2 == 0`, `-3 / 2 == -1`), which `.num` cannot represent for runtime integers; write `1.0 * a / b` for real division, or pass the quotient as data",
+        )
+    }
+
     pub(crate) fn fill(value: Self, ty: Ty) -> Self {
         let dims = ty.dims();
         Self::new(Node::Fill(Box::new(value), dims), ty)
@@ -447,9 +556,12 @@ impl Expr {
             _ if op.is_boolean() => Scalar::Bool,
             BinOp::Add | BinOp::Sub | BinOp::Mul if ints => Scalar::Int,
             BinOp::Div if ints => {
+                if lhs.ty.is_scalar() && rhs.ty.is_scalar() {
+                    return Self::int_div(&lhs, &rhs);
+                }
                 return refuse(
                     "integer division",
-                    "Stan truncates `int / int`; write `1.0 * a / b` for real division, or pass the result as data",
+                    "Stan truncates `int / int` toward zero (e.g. `1 / 2 == 0`, `-3 / 2 == -1`), which `.num` cannot represent for runtime integers; write `1.0 * a / b` for real division, or pass the quotient as data",
                 );
             }
             _ => Scalar::Real,

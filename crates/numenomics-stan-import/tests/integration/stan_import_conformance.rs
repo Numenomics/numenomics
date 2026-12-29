@@ -1,8 +1,8 @@
 //! Migration conformance tests for Stan/`brms` and `PyMC` → canonical `ModelGraph` v2 IR & `.num`.
 
-use crate::common::{assert_same_density, import, log_density, refused};
+use crate::common::{assert_compiled_parity, assert_same_density, import, log_density, refused};
 use numenomics_model::Evidence;
-use numenomics_passes::{CompileOptions, compile_plan, verify_certificate};
+use numenomics_passes::{BoundData, CompileOptions, compile_plan, verify_certificate};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_stan_import::{
     StanImportError, import_stan, sanitize_model_name, sanitize_module_path,
@@ -1893,5 +1893,959 @@ fn review_295_sliced_arg_support_safe_dummies_uniform_and_tuple_fns() {
                 normal_lpdf_ref(-0.8, 0.0, 1.0) + 0.2,
             ),
         ],
+    );
+}
+
+// ---- Issue #201 Part 2: Stan integer division, multi_student_t_cholesky,
+// ---- loop mixture accumulators (`lps[k] +=`), and frontier_dev 6/6 parity ---
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn stan_integer_division_truncates_toward_zero_and_refuses_runtime_issue_201() {
+    // 1. Positive and negative compile-time `int / int` and `int %/% int` truncate toward zero
+    //    (e.g. `1 / 2 == 0`, `-3 / 2 == -1`, `3 / -2 == -1`, `-3 / -2 == 1`, NEVER real `0.5`/`-1.5`
+    //    and NEVER floor `-2`).
+    let cases = [
+        ("1 / 2", 0.0),
+        ("-1 / 2", 0.0),
+        ("3 / 2", 1.0),
+        ("-3 / 2", -1.0),
+        ("3 / -2", -1.0),
+        ("-3 / -2", 1.0),
+        ("0 / -5", 0.0),
+        ("4 / 2", 2.0),
+        ("-7 / 3", -2.0),
+        ("7 / -3", -2.0),
+        ("-7 / -3", 2.0),
+        ("1 %/% 2", 0.0),
+        ("(-3) %/% 2", -1.0),
+        ("3 %/% (-2)", -1.0),
+        ("(-3) %/% (-2)", 1.0),
+        ("{1, 2}[1] / 2", 0.0),
+        ("{-3, 2}[1] / 2", -1.0),
+        ("{1, 2.0}[1] / 2", 0.5),
+        ("[1, 2][1] / 2", 0.5),
+        ("mean({1, 2})", 1.5),
+        ("mean([1, 2])", 1.5),
+        ("fabs(-3) / 2", 1.5),
+        ("abs(-3) / 2", 1.0),
+    ];
+    for (expr, expected) in cases {
+        let stan = format!(
+            "parameters {{ real x; }}
+             model {{ x ~ std_normal(); target += x * ({expr}); }}"
+        );
+        let imported = import(&stan);
+        let pts = [0.25_f64, -1.4].map(|x| {
+            (
+                ParamEnv::new().with_real("x", x),
+                normal_lpdf_ref(x, 0.0, 1.0) + expected * x,
+            )
+        });
+        assert_same_density(&imported, &DataEnv::new(), &pts);
+    }
+
+    // 2. Constant integer division in static dimension sizes (`vector[6 / 2]`).
+    let dim_div = import(
+        "parameters { vector[6 / 2] x; }
+         model { x ~ std_normal(); }",
+    );
+    assert_same_density(
+        &dim_div,
+        &DataEnv::new(),
+        &[
+            (
+                ParamEnv::new().with_reals("x", vec![0.1, -0.2, 0.3]),
+                normal_lpdf_ref(0.1, 0.0, 1.0)
+                    + normal_lpdf_ref(-0.2, 0.0, 1.0)
+                    + normal_lpdf_ref(0.3, 0.0, 1.0),
+            ),
+            (
+                ParamEnv::new().with_reals("x", vec![-1.0, 0.5, 0.8]),
+                normal_lpdf_ref(-1.0, 0.0, 1.0)
+                    + normal_lpdf_ref(0.5, 0.0, 1.0)
+                    + normal_lpdf_ref(0.8, 0.0, 1.0),
+            ),
+        ],
+    );
+
+    // 3. `functions {}` integer & real parameter, local, and return-type coercion semantics:
+    //    - `int` param/return keeps integer division (`idiv(-3, 2) == -1`, `id_int(-3) / 2 == -1`)
+    //    - `real` return / `real` local / `array[] real` param promotes `int -> real` (`-1.5`)
+    let fn_stan = r"
+functions {
+  int idiv(int a, int b) {
+    return a / b;
+  }
+  int id_int(int a) {
+    return a;
+  }
+  real to_real_ret(int a) {
+    return a;
+  }
+  real local_real_div(int a) {
+    real y = a;
+    return y / 2;
+  }
+  real first_half(array[] real xs) {
+    return xs[1] / 2;
+  }
+}
+data {
+  array[2] int g;
+}
+parameters {
+  real x;
+}
+model {
+  x ~ std_normal();
+  target += x * (idiv(1, 2) + idiv(-3, 2) + id_int(-3) / 2
+                 + to_real_ret(-3) / 2 + local_real_div(-3) + first_half(g));
+}
+";
+    let imp_fn = import(fn_stan);
+    // idiv(1, 2) = 0, idiv(-3, 2) = -1, id_int(-3) / 2 = -1,
+    // to_real_ret(-3) / 2 = -1.5, local_real_div(-3) = -1.5, first_half({3, 5}) = 1.5
+    // Total multiplier = 0 - 1 - 1 - 1.5 - 1.5 + 1.5 = -3.5.
+    let data_fn = DataEnv::new().with_ints("g", vec![3, 5]);
+    let pts_fn = [0.4_f64, -1.2].map(|x| {
+        (
+            ParamEnv::new().with_real("x", x),
+            normal_lpdf_ref(x, 0.0, 1.0) - 3.5 * x,
+        )
+    });
+    assert_same_density(&imp_fn, &data_fn, &pts_fn);
+
+    // 4. Soundness refusals: runtime `int / int` (data, loop variable, int array element,
+    //    int function param/return on runtime data) and division by zero MUST refuse cleanly.
+    for bad in [
+        "parameters { real x; } model { x ~ std_normal(); target += x * (1 / 0); }",
+        "parameters { real x; } model { x ~ std_normal(); target += x * (-3 / 0); }",
+        "parameters { real x; } model { x ~ std_normal(); target += x * (1 %/% 0); }",
+        "data { int n; } parameters { real x; } model { x ~ std_normal(); target += x * (n / 2); }",
+        "data { int n; } parameters { real x; } model { x ~ std_normal(); target += x * (n %/% 2); }",
+        "data { int<lower=1> K; } parameters { real x; }
+         model { x ~ std_normal(); for (k in 1:K) target += x * (k / 2); }",
+        "data { int<lower=1> K; array[K] int g; } parameters { real x; }
+         model { x ~ std_normal(); for (k in 1:K) target += x * (g[k] / 2); }",
+        "functions { int id_int(int a) { return a; } }
+         data { int n; } parameters { real x; }
+         model { x ~ std_normal(); target += x * (id_int(n) / 2); }",
+        "functions { int idiv(int a, int b) { return a / b; } }
+         data { int n; } parameters { real x; }
+         model { x ~ std_normal(); target += x * idiv(n, 2); }",
+        "functions { int bad_ret(real a) { return a; } }
+         parameters { real x; }
+         model { x ~ std_normal(); target += bad_ret(x); }",
+    ] {
+        refused(bad);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn stan_multi_student_t_cholesky_and_mixtures_match_ref_and_compiled_grad() {
+    // L = [[1.2, 0.0], [0.5, 0.9]] => Sigma = L L' = [[1.44, 0.60], [0.60, 1.06]]
+    let l_mat = [[1.2_f64, 0.0], [0.5, 0.9]];
+    let cov = [
+        [l_mat[0][0] * l_mat[0][0], l_mat[0][0] * l_mat[1][0]],
+        [
+            l_mat[1][0] * l_mat[0][0],
+            l_mat[1][0] * l_mat[1][0] + l_mat[1][1] * l_mat[1][1],
+        ],
+    ];
+    let nu = 3.5_f64;
+    let mu0 = [0.4, -0.7];
+
+    // 1. Standalone `target += multi_student_t_cholesky_lpdf(z | nu, mu, L)` with
+    //    `RefInterpreter` + `CompiledDensity` density & exact AD gradient parity.
+    let mvt_chol = r"
+data {
+  int<lower=1> D;
+  real<lower=0> nu;
+  vector[D] mu;
+  cholesky_factor_cov[D] L;
+}
+parameters {
+  vector[D] z;
+}
+model {
+  target += multi_student_t_cholesky_lpdf(z | nu, mu, L);
+}
+";
+    let imp_chol = import(mvt_chol);
+    let ref_data = DataEnv::new()
+        .with_dim("D", 2)
+        .with_real("nu", nu)
+        .with_reals("mu", mu0.to_vec())
+        .with_reals("L", l_mat.concat());
+    let bound_data = BoundData::new()
+        .with_dim("D", 2)
+        .with_reals("nu", vec![nu])
+        .with_reals("mu", mu0.to_vec())
+        .with_reals("L", l_mat.concat());
+    assert_compiled_parity(
+        &imp_chol,
+        &ref_data,
+        &bound_data,
+        "z",
+        &[vec![0.4, -0.7], vec![1.1, 0.3], vec![-0.9, 1.4]],
+        |q| mv_student_t_lpdf_2d([q[0], q[1]], nu, mu0, cov),
+    );
+
+    // 2. Sampling form `z ~ multi_student_t_cholesky(nu, mu, cholesky_decompose(Sigma))`
+    //    simplifies directly to `mv_student_t_lpdf(z, nu, mu, Sigma)`.
+    let mvt_decomp = r"
+data {
+  int<lower=1> D;
+  real<lower=0> nu;
+  vector[D] mu;
+  cov_matrix[D] Sigma;
+}
+parameters {
+  vector[D] z;
+}
+model {
+  z ~ multi_student_t_cholesky(nu, mu, cholesky_decompose(Sigma));
+}
+";
+    let imp_decomp = import(mvt_decomp);
+    assert!(imp_decomp.num_source.contains("mv_student_t_lpdf("));
+    let ref_cov = DataEnv::new()
+        .with_dim("D", 2)
+        .with_real("nu", nu)
+        .with_reals("mu", mu0.to_vec())
+        .with_reals("Sigma", cov.concat());
+    let bound_cov = BoundData::new()
+        .with_dim("D", 2)
+        .with_reals("nu", vec![nu])
+        .with_reals("mu", mu0.to_vec())
+        .with_reals("Sigma", cov.concat());
+    assert_compiled_parity(
+        &imp_decomp,
+        &ref_cov,
+        &bound_cov,
+        "z",
+        &[vec![0.2, -0.5], vec![-1.2, 0.8]],
+        |q| mv_student_t_lpdf_2d([q[0], q[1]], nu, mu0, cov),
+    );
+
+    // 3. Loop-built mixture using `multi_student_t_cholesky_lpdf` + `log_sum_exp(lps)`.
+    let mu_mix = [[-1.1, 0.4], [1.3, -0.6], [0.2, 1.0]];
+    let log_w = [0.25_f64.ln(), 0.45_f64.ln(), 0.30_f64.ln()];
+    let mix_chol = r"
+data {
+  int<lower=1> D;
+  int<lower=1> K;
+  real<lower=0> nu;
+  array[K] vector[D] mu;
+  vector[K] log_w;
+  cholesky_factor_cov[D] L;
+}
+parameters {
+  vector[D] z;
+}
+model {
+  vector[K] lps;
+  for (k in 1:K) {
+    lps[k] = log_w[k] + multi_student_t_cholesky_lpdf(z | nu, mu[k], L);
+  }
+  target += log_sum_exp(lps);
+}
+";
+    let imp_mix_chol = import(mix_chol);
+    let ref_mix = DataEnv::new()
+        .with_dim("D", 2)
+        .with_dim("K", 3)
+        .with_real("nu", nu)
+        .with_reals("mu", mu_mix.concat())
+        .with_reals("log_w", log_w.to_vec())
+        .with_reals("L", l_mat.concat());
+    let bound_mix = BoundData::new()
+        .with_dim("D", 2)
+        .with_dim("K", 3)
+        .with_reals("nu", vec![nu])
+        .with_reals("mu", mu_mix.concat())
+        .with_reals("log_w", log_w.to_vec())
+        .with_reals("L", l_mat.concat());
+    assert_compiled_parity(
+        &imp_mix_chol,
+        &ref_mix,
+        &bound_mix,
+        "z",
+        &[vec![0.3, -0.2], vec![-0.8, 0.9]],
+        |q| {
+            let terms: Vec<f64> = (0..3)
+                .map(|k| log_w[k] + mv_student_t_lpdf_2d([q[0], q[1]], nu, mu_mix[k], cov))
+                .collect();
+            log_sum_exp_ref(&terms)
+        },
+    );
+
+    // 4. Soundness refusals: unproven parameter factor and unbounded `nu`.
+    refused(
+        "data { vector[2] mu; real<lower=0> nu; }
+         parameters { vector[2] z; matrix[2, 2] L; }
+         model { target += multi_student_t_cholesky_lpdf(z | nu, mu, L); }",
+    );
+    refused(
+        "data { vector[2] mu; cholesky_factor_cov[2] L; }
+         parameters { real nu; vector[2] z; }
+         model { target += multi_student_t_cholesky_lpdf(z | nu, mu, L); }",
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn stan_loop_mixture_accumulators_and_array_vector_lse_match_ref_and_compiled_grad() {
+    let cov = [[1.4, 0.35], [0.35, 0.9]];
+    let l_mat = [[1.2_f64, 0.0], [0.4, 0.85]];
+    let l_cov = [
+        [l_mat[0][0] * l_mat[0][0], l_mat[0][0] * l_mat[1][0]],
+        [
+            l_mat[1][0] * l_mat[0][0],
+            l_mat[1][0] * l_mat[1][0] + l_mat[1][1] * l_mat[1][1],
+        ],
+    ];
+    let mu_mix = [[-1.0, 0.6], [1.2, -0.5], [0.1, 1.3]];
+    let log_w = [0.2_f64.ln(), 0.5_f64.ln(), 0.3_f64.ln()];
+    let nu = 4.0_f64;
+
+    // 1. Canonical Stan User's Guide `vector[K] lps = log_w; for (k in 1:K) lps[k] += ...;`
+    //    with `multi_normal_lpdf` fuses directly to `mv_normal_mix_lpdf`!
+    let lps_plus_eq_mvn = r"
+data {
+  int<lower=1> D;
+  int<lower=1> K;
+  matrix[K, D] mu;
+  vector[K] log_w;
+  cov_matrix[D] Sigma;
+}
+parameters {
+  vector[D] z;
+}
+model {
+  vector[K] lps = log_w;
+  for (k in 1:K) {
+    lps[k] += multi_normal_lpdf(z | mu[k]', Sigma);
+  }
+  target += log_sum_exp(lps);
+}
+";
+    let imp_peq = import(lps_plus_eq_mvn);
+    assert!(
+        imp_peq.num_source.contains("mv_normal_mix_lpdf("),
+        "expected mv_normal_mix_lpdf fusion:\n{}",
+        imp_peq.num_source
+    );
+    let ref_d = DataEnv::new()
+        .with_dim("D", 2)
+        .with_dim("K", 3)
+        .with_reals("mu", mu_mix.concat())
+        .with_reals("log_w", log_w.to_vec())
+        .with_reals("Sigma", cov.concat());
+    let bound_d = BoundData::new()
+        .with_dim("D", 2)
+        .with_dim("K", 3)
+        .with_reals("mu", mu_mix.concat())
+        .with_reals("log_w", log_w.to_vec())
+        .with_reals("Sigma", cov.concat());
+    assert_compiled_parity(
+        &imp_peq,
+        &ref_d,
+        &bound_d,
+        "z",
+        &[vec![0.4, -0.3], vec![-1.1, 0.8]],
+        |q| {
+            let terms: Vec<f64> = (0..3)
+                .map(|k| log_w[k] + mv_normal_lpdf_2d([q[0], q[1]], mu_mix[k], cov))
+                .collect();
+            log_sum_exp_ref(&terms)
+        },
+    );
+
+    // 2. `array[K] real lps;` + loop-local `real lp = ...; lps[k] = lp;` with `multi_student_t_lpdf`
+    //    fuses cleanly to `mv_student_t_mix_lpdf`.
+    let arr_lps_mvt = r"
+data {
+  int<lower=1> D;
+  int<lower=1> K;
+  array[K] vector[D] mu;
+  vector[K] log_w;
+  real<lower=0> nu;
+  cov_matrix[D] Sigma;
+}
+parameters {
+  vector[D] z;
+}
+model {
+  array[K] real lps;
+  for (k in 1:K) {
+    real lp_k = log_w[k] + multi_student_t_lpdf(z | nu, mu[k], Sigma);
+    lps[k] = lp_k;
+  }
+  target += log_sum_exp(lps);
+}
+";
+    let imp_arr = import(arr_lps_mvt);
+    assert!(
+        imp_arr.num_source.contains("mv_student_t_mix_lpdf("),
+        "expected mv_student_t_mix_lpdf fusion:\n{}",
+        imp_arr.num_source
+    );
+    assert_compiled_parity(
+        &imp_arr,
+        &ref_d.clone().with_real("nu", nu),
+        &bound_d.clone().with_reals("nu", vec![nu]),
+        "z",
+        &[vec![0.5, -0.2], vec![-0.9, 1.1]],
+        |q| {
+            let terms: Vec<f64> = (0..3)
+                .map(|k| log_w[k] + mv_student_t_lpdf_2d([q[0], q[1]], nu, mu_mix[k], cov))
+                .collect();
+            log_sum_exp_ref(&terms)
+        },
+    );
+
+    // 3. Nested plate finite mixture (Stan User's Guide Ch. 5.3):
+    //    `for (n in 1:N) { vector[K] lps = log_w; for (k in 1:K) lps[k] += normal_lpdf(...); target += log_sum_exp(lps); }`
+    let nested_mix = r"
+data {
+  int<lower=1> N;
+  int<lower=1> K;
+  vector[N] y;
+  vector[K] log_w;
+  vector<lower=0>[K] sigma;
+}
+parameters {
+  vector[K] mu;
+}
+model {
+  mu ~ normal(0, 5);
+  for (n in 1:N) {
+    vector[K] lps = log_w;
+    for (k in 1:K) {
+      lps[k] += normal_lpdf(y[n] | mu[k], sigma[k]);
+    }
+    target += log_sum_exp(lps);
+  }
+}
+";
+    let imp_nested = import(nested_mix);
+    let ys = [-1.2, 0.3, 1.5, -0.4];
+    let sigs = [0.6, 1.1, 0.8];
+    let ref_n = DataEnv::new()
+        .with_dim("N", 4)
+        .with_dim("K", 3)
+        .with_reals("y", ys.to_vec())
+        .with_reals("log_w", log_w.to_vec())
+        .with_reals("sigma", sigs.to_vec());
+    let bound_n = BoundData::new()
+        .with_dim("N", 4)
+        .with_dim("K", 3)
+        .with_reals("y", ys.to_vec())
+        .with_reals("log_w", log_w.to_vec())
+        .with_reals("sigma", sigs.to_vec());
+    assert_compiled_parity(
+        &imp_nested,
+        &ref_n,
+        &bound_n,
+        "mu",
+        &[vec![-0.8, 0.2, 1.1], vec![0.5, -1.0, 0.4]],
+        |mu| {
+            let mut lp: f64 = mu.iter().map(|&m| normal_lpdf_ref(m, 0.0, 5.0)).sum();
+            for &y in &ys {
+                let terms: Vec<f64> = (0..3)
+                    .map(|k| log_w[k] + normal_lpdf_ref(y, mu[k], sigs[k]))
+                    .collect();
+                lp += log_sum_exp_ref(&terms);
+            }
+            lp
+        },
+    );
+
+    // 4. Loop mixture with `multi_normal_cholesky_lpdf` via `log_sum_exp(scan_all ...)`.
+    let chol_mix = r"
+data {
+  int<lower=1> D;
+  int<lower=1> K;
+  array[K] vector[D] mu;
+  vector[K] log_w;
+  cholesky_factor_cov[D] L;
+}
+parameters {
+  vector[D] z;
+}
+model {
+  vector[K] lps = log_w;
+  for (k in 1:K) {
+    lps[k] += multi_normal_cholesky_lpdf(z | mu[k], L);
+  }
+  target += log_sum_exp(lps);
+}
+";
+    let imp_cm = import(chol_mix);
+    let ref_cm = DataEnv::new()
+        .with_dim("D", 2)
+        .with_dim("K", 3)
+        .with_reals("mu", mu_mix.concat())
+        .with_reals("log_w", log_w.to_vec())
+        .with_reals("L", l_mat.concat());
+    let bound_cm = BoundData::new()
+        .with_dim("D", 2)
+        .with_dim("K", 3)
+        .with_reals("mu", mu_mix.concat())
+        .with_reals("log_w", log_w.to_vec())
+        .with_reals("L", l_mat.concat());
+    assert_compiled_parity(
+        &imp_cm,
+        &ref_cm,
+        &bound_cm,
+        "z",
+        &[vec![0.2, -0.4], vec![-0.7, 1.0]],
+        |q| {
+            let terms: Vec<f64> = (0..3)
+                .map(|k| log_w[k] + mv_normal_lpdf_2d([q[0], q[1]], mu_mix[k], l_cov))
+                .collect();
+            log_sum_exp_ref(&terms)
+        },
+    );
+
+    // 5. Soundness refusals for malformed `lps[k] +=` statements.
+    for bad in [
+        // Uninitialized `lps`
+        "data { int<lower=1> K; } parameters { real x; }
+         model { x ~ std_normal(); vector[K] lps; for (k in 1:K) lps[k] += x; target += log_sum_exp(lps); }",
+        // Partial index update outside loop
+        "data { int<lower=1> K; vector[K] w; } parameters { real x; }
+         model { x ~ std_normal(); vector[K] lps = w; lps[1] += x; target += log_sum_exp(lps); }",
+        // Self-referential `lps[k] += lps[k]`
+        "data { int<lower=1> K; vector[K] w; } parameters { real x; }
+         model { x ~ std_normal(); vector[K] lps = w; for (k in 1:K) lps[k] += lps[k] + x; target += log_sum_exp(lps); }",
+        // Modifying data via `+=`
+        "data { int<lower=1> K; vector[K] w; } parameters { real x; }
+         model { x ~ std_normal(); for (k in 1:K) w[k] += x; }",
+    ] {
+        refused(bad);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn stan_frontier_dev_all_six_models_match_ref_and_compiled_grad_issue_201() {
+    // Helper: affine map `u = A * z + b` for D-dimensional square matrix A (row-major).
+    let apply_affine = |d: usize, a: &[f64], b: &[f64], z: &[f64]| -> Vec<f64> {
+        (0..d)
+            .map(|i| (0..d).map(|j| a[i * d + j] * z[j]).sum::<f64>() + b[i])
+            .collect()
+    };
+    // Helper: exact lower-triangular solve `L * y = rhs` for D-dimensional lower-triangular L.
+    let solve_lower = |d: usize, l: &[f64], rhs: &[f64]| -> Vec<f64> {
+        let mut y = vec![0.0_f64; d];
+        for i in 0..d {
+            let mut s = rhs[i];
+            for j in 0..i {
+                s -= l[i * d + j] * y[j];
+            }
+            y[i] = s / l[i * d + i];
+        }
+        y
+    };
+    // Helper: Cholesky factorization of symmetric PD matrix Sigma (row-major).
+    let chol = |d: usize, sig: &[f64]| -> Vec<f64> {
+        let mut l = vec![0.0_f64; d * d];
+        for i in 0..d {
+            for j in 0..=i {
+                let mut s = sig[i * d + j];
+                for k in 0..j {
+                    s -= l[i * d + k] * l[j * d + k];
+                }
+                l[i * d + j] = if i == j { s.sqrt() } else { s / l[j * d + j] };
+            }
+        }
+        l
+    };
+    let mvn_logp = |d: usize, u: &[f64], mu: &[f64], l: &[f64]| -> f64 {
+        let diff: Vec<f64> = u.iter().zip(mu).map(|(ui, mi)| ui - mi).collect();
+        let w = solve_lower(d, l, &diff);
+        let quad: f64 = w.iter().map(|v| v * v).sum();
+        let log_det: f64 = (0..d).map(|i| l[i * d + i].ln()).sum();
+        #[allow(clippy::cast_precision_loss)]
+        let df = d as f64;
+        -0.5 * df * (2.0 * PI).ln() - log_det - 0.5 * quad
+    };
+    let student_t_logp = |d: usize, u: &[f64], nu: f64, mu: &[f64], l: &[f64]| -> f64 {
+        let diff: Vec<f64> = u.iter().zip(mu).map(|(ui, mi)| ui - mi).collect();
+        let w = solve_lower(d, l, &diff);
+        let quad: f64 = w.iter().map(|v| v * v).sum();
+        let log_det: f64 = (0..d).map(|i| l[i * d + i].ln()).sum();
+        #[allow(clippy::cast_precision_loss)]
+        let df = d as f64;
+        lgamma_ref(f64::midpoint(nu, df))
+            - lgamma_ref(0.5 * nu)
+            - 0.5 * df * (nu * PI).ln()
+            - log_det
+            - f64::midpoint(nu, df) * (quad / nu).ln_1p()
+    };
+
+    // Build a deterministic invertible affine map `A`, `b` of size `d`.
+    let make_affine = |d: usize| -> (Vec<f64>, Vec<f64>, f64) {
+        let mut a = vec![0.0_f64; d * d];
+        let mut log_det = 0.0_f64;
+        for i in 0..d {
+            #[allow(clippy::cast_precision_loss)]
+            let diag = 0.8 + 0.1 * ((i % 4) as f64);
+            a[i * d + i] = diag;
+            log_det += diag.ln();
+            if i > 0 {
+                a[i * d + (i - 1)] = 0.15;
+            }
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let b: Vec<f64> = (0..d).map(|i| -0.3 + 0.12 * (i as f64)).collect();
+        (a, b, log_det)
+    };
+
+    // 1 & 2. `exact_bimodal_2d` (D=2, K=2) & `exact_multimodal_4d` (D=4, K=3):
+    //        shared-covariance Gaussian mixture on `u = A * z + b`.
+    let gauss_mix_stan = r"
+data {
+  int<lower=1> D;
+  matrix[D, D] A;
+  vector[D] b;
+  real log_abs_det_A;
+  int<lower=1> K;
+  array[K] vector[D] mu;
+  vector[K] log_w;
+  cov_matrix[D] Sigma;
+}
+parameters {
+  vector[D] z;
+}
+model {
+  vector[D] u = A * z + b;
+  vector[K] lps;
+  for (k in 1:K) {
+    lps[k] = log_w[k] + multi_normal_lpdf(u | mu[k], Sigma);
+  }
+  target += log_sum_exp(lps) + log_abs_det_A;
+}
+";
+    let imp_gm = import(gauss_mix_stan);
+    assert!(imp_gm.num_source.contains("mv_normal_mix_lpdf("));
+
+    // (1) exact_bimodal_2d (D=2, K=2)
+    let (a2, b2, ld2) = make_affine(2);
+    let sig2 = vec![1.2, 0.3, 0.3, 0.8];
+    let l2 = chol(2, &sig2);
+    let mu2 = vec![-1.5, 0.5, 1.5, -0.5];
+    let lw2 = vec![0.5_f64.ln(), 0.5_f64.ln()];
+    assert_compiled_parity(
+        &imp_gm,
+        &DataEnv::new()
+            .with_dim("D", 2)
+            .with_dim("K", 2)
+            .with_reals("A", a2.clone())
+            .with_reals("b", b2.clone())
+            .with_real("log_abs_det_A", ld2)
+            .with_reals("mu", mu2.clone())
+            .with_reals("log_w", lw2.clone())
+            .with_reals("Sigma", sig2.clone()),
+        &BoundData::new()
+            .with_dim("D", 2)
+            .with_dim("K", 2)
+            .with_reals("A", a2.clone())
+            .with_reals("b", b2.clone())
+            .with_reals("log_abs_det_A", vec![ld2])
+            .with_reals("mu", mu2.clone())
+            .with_reals("log_w", lw2.clone())
+            .with_reals("Sigma", sig2),
+        "z",
+        &[vec![0.3, -0.4], vec![-1.1, 0.7]],
+        |z| {
+            let u = apply_affine(2, &a2, &b2, z);
+            let terms = [
+                lw2[0] + mvn_logp(2, &u, &mu2[0..2], &l2),
+                lw2[1] + mvn_logp(2, &u, &mu2[2..4], &l2),
+            ];
+            log_sum_exp_ref(&terms) + ld2
+        },
+    );
+
+    // (2) exact_multimodal_4d (D=4, K=3)
+    let (a4, b4, ld4) = make_affine(4);
+    let mut sig4 = vec![0.0_f64; 16];
+    for i in 0..4 {
+        sig4[i * 4 + i] = 0.6;
+        if i + 1 < 4 {
+            sig4[i * 4 + (i + 1)] = 0.1;
+            sig4[(i + 1) * 4 + i] = 0.1;
+        }
+    }
+    let l4 = chol(4, &sig4);
+    let mu4 = vec![
+        -1.0, 0.5, 0.2, -0.3, // k=0
+        1.2, -0.8, 0.7, 0.4, // k=1
+        0.1, 1.1, -0.9, 0.8, // k=2
+    ];
+    let lw4 = vec![0.2_f64.ln(), 0.5_f64.ln(), 0.3_f64.ln()];
+    assert_compiled_parity(
+        &imp_gm,
+        &DataEnv::new()
+            .with_dim("D", 4)
+            .with_dim("K", 3)
+            .with_reals("A", a4.clone())
+            .with_reals("b", b4.clone())
+            .with_real("log_abs_det_A", ld4)
+            .with_reals("mu", mu4.clone())
+            .with_reals("log_w", lw4.clone())
+            .with_reals("Sigma", sig4.clone()),
+        &BoundData::new()
+            .with_dim("D", 4)
+            .with_dim("K", 3)
+            .with_reals("A", a4.clone())
+            .with_reals("b", b4.clone())
+            .with_reals("log_abs_det_A", vec![ld4])
+            .with_reals("mu", mu4.clone())
+            .with_reals("log_w", lw4.clone())
+            .with_reals("Sigma", sig4.clone()),
+        "z",
+        &[vec![0.2, -0.5, 0.4, -0.1], vec![-0.8, 0.6, -0.3, 0.9]],
+        |z| {
+            let u = apply_affine(4, &a4, &b4, z);
+            let terms: Vec<f64> = (0..3)
+                .map(|k| lw4[k] + mvn_logp(4, &u, &mu4[k * 4..(k + 1) * 4], &l4))
+                .collect();
+            log_sum_exp_ref(&terms) + ld4
+        },
+    );
+
+    // (3) `exact_student_t_4d`: multivariate Student-t on `u = A * z + b`.
+    let student_t_stan = r"
+data {
+  int<lower=1> D;
+  matrix[D, D] A;
+  vector[D] b;
+  real log_abs_det_A;
+  real<lower=0> nu;
+  vector[D] mu;
+  cov_matrix[D] Sigma;
+}
+parameters {
+  vector[D] z;
+}
+model {
+  vector[D] u = A * z + b;
+  target += multi_student_t_lpdf(u | nu, mu, Sigma) + log_abs_det_A;
+}
+";
+    let imp_st = import(student_t_stan);
+    assert!(imp_st.num_source.contains("mv_student_t_lpdf("));
+    let nu4 = 1.5_f64;
+    let mu_st = vec![0.1, -0.2, 0.3, -0.4];
+    assert_compiled_parity(
+        &imp_st,
+        &DataEnv::new()
+            .with_dim("D", 4)
+            .with_reals("A", a4.clone())
+            .with_reals("b", b4.clone())
+            .with_real("log_abs_det_A", ld4)
+            .with_real("nu", nu4)
+            .with_reals("mu", mu_st.clone())
+            .with_reals("Sigma", sig4.clone()),
+        &BoundData::new()
+            .with_dim("D", 4)
+            .with_reals("A", a4.clone())
+            .with_reals("b", b4.clone())
+            .with_reals("log_abs_det_A", vec![ld4])
+            .with_reals("nu", vec![nu4])
+            .with_reals("mu", mu_st.clone())
+            .with_reals("Sigma", sig4),
+        "z",
+        &[vec![0.4, -0.3, 0.5, -0.2], vec![-1.1, 0.8, -0.6, 0.3]],
+        |z| {
+            let u = apply_affine(4, &a4, &b4, z);
+            student_t_logp(4, &u, nu4, &mu_st, &l4) + ld4
+        },
+    );
+
+    // (4) `exact_funnel_10d`: Neal's funnel with masked slice `u[2:D]` on `u = A * z + b`.
+    let funnel_stan = r"
+data {
+  int<lower=1> D;
+  matrix[D, D] A;
+  vector[D] b;
+  real log_abs_det_A;
+  real<lower=0> v_sd;
+}
+parameters {
+  vector[D] z;
+}
+model {
+  vector[D] u = A * z + b;
+  target += normal_lpdf(u[1] | 0, v_sd) + normal_lpdf(u[2:D] | 0, exp(0.5 * u[1])) + log_abs_det_A;
+}
+";
+    let imp_funnel = import(funnel_stan);
+    let (a10, b10, ld10) = make_affine(10);
+    let v_sd = 3.0_f64;
+    assert_compiled_parity(
+        &imp_funnel,
+        &DataEnv::new()
+            .with_dim("D", 10)
+            .with_reals("A", a10.clone())
+            .with_reals("b", b10.clone())
+            .with_real("log_abs_det_A", ld10)
+            .with_real("v_sd", v_sd),
+        &BoundData::new()
+            .with_dim("D", 10)
+            .with_reals("A", a10.clone())
+            .with_reals("b", b10.clone())
+            .with_reals("log_abs_det_A", vec![ld10])
+            .with_reals("v_sd", vec![v_sd]),
+        "z",
+        &[
+            vec![0.4, -0.2, 0.3, -0.5, 0.1, 0.6, -0.4, 0.2, -0.1, 0.3],
+            vec![-0.7, 0.5, -0.1, 0.4, -0.6, 0.2, 0.3, -0.5, 0.4, -0.2],
+        ],
+        |z| {
+            let u = apply_affine(10, &a10, &b10, z);
+            let s = (0.5 * u[0]).exp();
+            let rest: f64 = u[1..].iter().map(|&ui| normal_lpdf_ref(ui, 0.0, s)).sum();
+            normal_lpdf_ref(u[0], 0.0, v_sd) + rest + ld10
+        },
+    );
+
+    // (5) `ill_cond_gaussian_100d`: Cholesky-parameterized ill-conditioned Gaussian on `u = A * z + b`.
+    let ill_cond_stan = r"
+data {
+  int<lower=1> D;
+  matrix[D, D] A;
+  vector[D] b;
+  real log_abs_det_A;
+  vector[D] mu;
+  cholesky_factor_cov[D] L;
+}
+parameters {
+  vector[D] z;
+}
+model {
+  vector[D] u = A * z + b;
+  target += multi_normal_cholesky_lpdf(u | mu, L) + log_abs_det_A;
+}
+";
+    let imp_ill = import(ill_cond_stan);
+    assert!(imp_ill.num_source.contains("mv_normal_chol_lpdf("));
+    let (a6, b6, ld6) = make_affine(6);
+    let mut l6 = vec![0.0_f64; 36];
+    for i in 0..6 {
+        #[allow(clippy::cast_precision_loss)]
+        let diag = 10.0_f64.powf(-(i as f64) * 0.4);
+        l6[i * 6 + i] = diag;
+        if i > 0 {
+            l6[i * 6 + (i - 1)] = 0.2 * diag;
+        }
+    }
+    let mu6 = vec![0.1, -0.2, 0.3, -0.4, 0.5, -0.6];
+    assert_compiled_parity(
+        &imp_ill,
+        &DataEnv::new()
+            .with_dim("D", 6)
+            .with_reals("A", a6.clone())
+            .with_reals("b", b6.clone())
+            .with_real("log_abs_det_A", ld6)
+            .with_reals("mu", mu6.clone())
+            .with_reals("L", l6.clone()),
+        &BoundData::new()
+            .with_dim("D", 6)
+            .with_reals("A", a6.clone())
+            .with_reals("b", b6.clone())
+            .with_reals("log_abs_det_A", vec![ld6])
+            .with_reals("mu", mu6.clone())
+            .with_reals("L", l6.clone()),
+        "z",
+        &[
+            vec![0.1, -0.2, 0.05, -0.04, 0.02, -0.01],
+            vec![-0.3, 0.15, -0.08, 0.03, -0.02, 0.015],
+        ],
+        |z| {
+            let u = apply_affine(6, &a6, &b6, z);
+            mvn_logp(6, &u, &mu6, &l6) + ld6
+        },
+    );
+
+    // (6) `student_t_mix_10d`: 3-component multivariate Student-t mixture on `u = A * z + b`.
+    let t_mix_stan = r"
+data {
+  int<lower=1> D;
+  matrix[D, D] A;
+  vector[D] b;
+  real log_abs_det_A;
+  int<lower=1> K;
+  array[K] vector[D] mu;
+  vector[K] log_w;
+  real<lower=0> nu;
+  cov_matrix[D] Sigma;
+}
+parameters {
+  vector[D] z;
+}
+model {
+  vector[D] u = A * z + b;
+  vector[K] lps;
+  for (k in 1:K) {
+    lps[k] = log_w[k] + multi_student_t_lpdf(u | nu, mu[k], Sigma);
+  }
+  target += log_sum_exp(lps) + log_abs_det_A;
+}
+";
+    let imp_t_mix = import(t_mix_stan);
+    assert!(imp_t_mix.num_source.contains("mv_student_t_mix_lpdf("));
+    let mut sig10 = vec![0.0_f64; 100];
+    for i in 0..10 {
+        sig10[i * 10 + i] = 0.75;
+    }
+    let chol10 = chol(10, &sig10);
+    let mu10: Vec<f64> = (0_i32..3)
+        .flat_map(|k| (0_i32..10).map(move |j| (f64::from(k) - 1.0) * 1.2 + 0.05 * f64::from(j)))
+        .collect();
+    let log_w10 = vec![0.25_f64.ln(), 0.45_f64.ln(), 0.30_f64.ln()];
+    let nu10 = 3.0_f64;
+    assert_compiled_parity(
+        &imp_t_mix,
+        &DataEnv::new()
+            .with_dim("D", 10)
+            .with_dim("K", 3)
+            .with_reals("A", a10.clone())
+            .with_reals("b", b10.clone())
+            .with_real("log_abs_det_A", ld10)
+            .with_reals("mu", mu10.clone())
+            .with_reals("log_w", log_w10.clone())
+            .with_real("nu", nu10)
+            .with_reals("Sigma", sig10.clone()),
+        &BoundData::new()
+            .with_dim("D", 10)
+            .with_dim("K", 3)
+            .with_reals("A", a10.clone())
+            .with_reals("b", b10.clone())
+            .with_reals("log_abs_det_A", vec![ld10])
+            .with_reals("mu", mu10.clone())
+            .with_reals("log_w", log_w10.clone())
+            .with_reals("nu", vec![nu10])
+            .with_reals("Sigma", sig10),
+        "z",
+        &[
+            vec![0.3, -0.2, 0.5, -0.1, 0.4, -0.3, 0.2, 0.1, -0.4, 0.2],
+            vec![-0.9, 0.4, -0.6, 0.7, -0.2, 0.5, -0.3, 0.8, -0.1, -0.5],
+        ],
+        |z| {
+            let u = apply_affine(10, &a10, &b10, z);
+            let terms: Vec<f64> = (0..3)
+                .map(|k| {
+                    log_w10[k] + student_t_logp(10, &u, nu10, &mu10[k * 10..(k + 1) * 10], &chol10)
+                })
+                .collect();
+            log_sum_exp_ref(&terms) + ld10
+        },
     );
 }
