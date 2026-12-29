@@ -2686,7 +2686,6 @@ impl<'a> Lowerer<'a> {
                             | "trace"
                             | "cholesky"
                             | "solve"
-                            | "inv"
                     );
                 if is_tensor_op && args.iter().any(|a| expr_references_any(a, tensor_names)) {
                     return true;

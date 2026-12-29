@@ -1303,5 +1303,27 @@ model scalar_helper_m[K](y: real[K]) {
             1,
             "scalar custom dist via helper fn must be implicitly plated over K"
         );
+
+        // 4. Elementwise `inv(x)` in a custom `dist` is scalar MapOp::Inv, NOT a tensor op,
+        //    so `v: positive[K] ~ inv_dist(...)` must implicitly plate over K cleanly.
+        let inv_src = r"
+dist inv_gamma_like(a: positive, b: positive) |x| {
+    return -(a + 1.0) * log(x) - b * inv(x)
+}
+
+model inv_plated[K](y: real[K]) {
+    v: positive[K] ~ inv_gamma_like(2.0, 1.0)
+    plate i in K {
+        observe y[i] ~ normal(0.0, v[i])
+    }
+}
+";
+        let m_inv = compile_source(inv_src, &reg, Some("inv_plated"))
+            .expect("custom dist using elementwise inv(x) on positive[K] must compile");
+        assert_eq!(
+            m_inv.factors[0].plates.len(),
+            1,
+            "elementwise inv(x) custom dist must be implicitly plated over K"
+        );
     }
 }

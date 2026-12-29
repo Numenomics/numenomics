@@ -1577,3 +1577,26 @@ fn predict_allow_new_levels_enforces_explicit_newdata_dim_upper_bound() {
     .expect("index 5 with omitted dims.School and allow_new_levels must succeed");
     assert_eq!(pred_inferred.n_obs, 2);
 }
+
+#[test]
+fn custom_dist_elementwise_inv_on_positive_vector_compiles_and_passes_audit() {
+    let src = r"dist inv_gamma_like(a: positive, b: positive) |x| {
+    return -(a + 1.0) * log(x) - b * inv(x)
+}
+
+model inv_plated[K](y: real[K]) {
+    v: positive[K] ~ inv_gamma_like(2.0, 1.0)
+    plate i in K {
+        observe y[i] ~ normal(0.0, v[i])
+    }
+}
+";
+    let model = compile_source(src, &ModuleRegistry::new(), Some("inv_plated"))
+        .expect("custom dist with elementwise inv(x) on positive[K] must compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile plan");
+    let bound = BoundData::new()
+        .with_dim("K", 3)
+        .with_reals("y", vec![-0.4, 0.2, 0.7]);
+    let audit = numenomics_lower::audit_plan(&plan, &bound).expect("audit inv_plated plan");
+    assert!(audit.passed, "inv_plated audit must pass: {audit:?}");
+}
