@@ -1303,7 +1303,7 @@ fn own_scan_steps(
     let args = model
         .exprs
         .get(call)
-        .map_or_else(Vec::new, |node| operands(&node.kind));
+        .map_or_else(Vec::new, |node| operands(model, &node.kind));
     args.into_iter()
         .filter_map(|arg| match model.exprs.get(arg)?.kind {
             ExprKind::Atom {
