@@ -62,6 +62,12 @@ impl ModuleRegistry {
 /// kernel constructor, ODE kernel, density kernel, distribution, or `<dist>_rng` draw.
 #[must_use]
 pub fn is_builtin_callable_name(name: &str) -> bool {
+    is_builtin_expr_fn_name(name) || DistFamily::from_name(name).is_some()
+}
+
+/// Returns `true` if a call `name(...)` in expression position means a built-in, so that no
+/// user `fn` may have this name. Bare distribution names are callable only after `~`.
+pub(crate) fn is_builtin_expr_fn_name(name: &str) -> bool {
     matches!(
         name,
         "zeros"
@@ -120,7 +126,6 @@ pub fn is_builtin_callable_name(name: &str) -> bool {
     ) || name == VEC_LIKE_KERNEL
         || is_ode_kernel(name)
         || DensityKernel::from_name(name).is_some()
-        || DistFamily::from_name(name).is_some()
         || name
             .strip_suffix("_rng")
             .and_then(DistFamily::from_name)
@@ -198,6 +203,9 @@ struct Scope {
     missing_masks: BTreeMap<VarId, MissingMask>,
     /// Ordered stack of enclosing plate `DimId`s
     active_plates: Vec<DimId>,
+    /// Sequence dimensions of the enclosing `scan`s, outermost first (a subset of
+    /// `active_plates`). A `*_rng` call draws anew at each step of these scans only.
+    active_scans: Vec<DimId>,
 }
 
 impl Scope {
@@ -208,6 +216,7 @@ impl Scope {
             vars: BTreeMap::new(),
             missing_masks: BTreeMap::new(),
             active_plates: Vec::new(),
+            active_scans: Vec::new(),
         }
     }
 
@@ -880,7 +889,10 @@ impl<'a> Lowerer<'a> {
                 &dist.args,
                 modifiers,
                 plates,
-                PotentialRole::Prior { target: var_id },
+                PotentialRole::Prior {
+                    target: var_id,
+                    value: value_expr.id,
+                },
                 span,
                 scope,
             )?;
@@ -1675,6 +1687,7 @@ impl<'a> Lowerer<'a> {
                     .vars
                     .insert(var.clone(), Binding::PlateIndex(dim_id));
                 scan_scope.active_plates.push(dim_id);
+                scan_scope.active_scans.push(dim_id);
                 scan_scope
                     .vars
                     .insert(carry.clone(), Binding::Var(carry_vid));
@@ -2477,9 +2490,29 @@ impl<'a> Lowerer<'a> {
                     ),
                 });
             }
-            let mut arg_ids = Vec::with_capacity(args.len());
+            let mut arg_ids = Vec::with_capacity(args.len() + scope.active_scans.len());
             for a in args {
                 arg_ids.push(self.lower_expr(a, scope)?.id);
+            }
+            // Inlining shares this node with every use of the `fn` parameter or local it is
+            // bound to, also inside scans of the callee. The step indices of the scans around
+            // the call itself follow the arguments, so that only those scans draw anew.
+            for &dim in &scope.active_scans {
+                let step = self.push_expr(
+                    ExprKind::Atom {
+                        atom: Atom::PlateIndex(dim),
+                        dims: Vec::new(),
+                    },
+                    Ty {
+                        dtype: Dtype::Index(dim),
+                        dims: Vec::new(),
+                        support: Support::Real,
+                        stage: Stage::Static,
+                    },
+                    None,
+                    span,
+                );
+                arg_ids.push(step.id);
             }
             return Ok(self.push_expr(
                 ExprKind::Call {
@@ -2610,6 +2643,7 @@ impl<'a> Lowerer<'a> {
         fn_scope
             .active_plates
             .clone_from(&caller_scope.active_plates);
+        fn_scope.active_scans.clone_from(&caller_scope.active_scans);
 
         for (param, arg_expr) in fn_def.params.iter().zip(args) {
             let lowered_arg = self.lower_expr(arg_expr, caller_scope)?;

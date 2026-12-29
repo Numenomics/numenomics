@@ -2,7 +2,6 @@
 //! posterior predictive evaluation (including fresh draws for unseen `Set`-dim groups).
 
 use crate::cascade::{SampleConfig, SampleOutput, rhat_and_ess};
-use crate::dist_sample::sample_dist;
 use crate::effects::{
     EffectEnv, MAX_PRIOR_ATTEMPTS, outcome_to_string, root_var_id, sample_modified, shape_len,
     try_eval_deterministics, var_shape,
@@ -1034,8 +1033,14 @@ pub fn predict_with_kind(
                 let shape = target.event_shape();
                 let mut attempts = 0;
                 let sampled = loop {
-                    let draw =
-                        sample_modified(*family, &arg_tensors, &shape, factor, &mut env, &mut rng)?;
+                    let draw = sample_modified(
+                        *family,
+                        &arg_tensors,
+                        Some(&shape),
+                        factor,
+                        &mut env,
+                        &mut rng,
+                    )?;
                     if draw.len() != indices.len() {
                         return Err(format!(
                             "`{}` draws {} values for {} elements of `{}`",
@@ -1101,8 +1106,13 @@ pub fn predict_with_kind(
                 for &aid in args {
                     arg_tensors.push(env.eval_expr(aid).map_err(outcome_to_string)?);
                 }
-                let evaluated =
-                    eval_observed_dist(*family, &arg_tensors, kind, &mut rng, factor.span)?;
+                let evaluated = match kind {
+                    PredictKind::Linpred => eval_dist_linpred(*family, &arg_tensors, factor.span),
+                    PredictKind::Epred => eval_dist_epred(*family, &arg_tensors, factor.span),
+                    PredictKind::Predict => {
+                        sample_modified(*family, &arg_tensors, None, factor, &mut env, &mut rng)
+                    }
+                }?;
                 y_draw.extend_from_slice(&evaluated);
             }
             env.plate_indices_mut().clear();
@@ -1858,20 +1868,6 @@ fn scalar_tensor_arg(
         .to_scalar(site)
         .and_then(|s| s.as_f64(site))
         .map_err(outcome_to_string)
-}
-
-fn eval_observed_dist(
-    family: DistFamily,
-    args: &[Tensor],
-    kind: PredictKind,
-    rng: &mut Substream,
-    site: SourceSpan,
-) -> Result<Vec<f64>, String> {
-    match kind {
-        PredictKind::Linpred => eval_dist_linpred(family, args, site),
-        PredictKind::Epred => eval_dist_epred(family, args, site),
-        PredictKind::Predict => sample_dist(family, args, None, rng, site),
-    }
 }
 
 fn eval_dist_linpred(

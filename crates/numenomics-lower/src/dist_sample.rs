@@ -5,7 +5,7 @@ use crate::effects::outcome_to_string;
 use numenomics_core::rng::Substream;
 use numenomics_core::special::{HALF_LN_2PI, lgamma, log_diff_exp};
 use numenomics_model::{DistFamily, SourceSpan};
-use numenomics_ref::math::{cholesky_lower, log_sum_exp, sigmoid};
+use numenomics_ref::math::{cholesky_lower, log_sum_exp, scalar_interval_log_prob, sigmoid};
 use numenomics_ref::tensor::Tensor;
 use std::f64::consts::PI;
 
@@ -242,6 +242,74 @@ fn vector_arg(
         .ok_or_else(|| format!("missing arg {i} for {}", family.as_str()))?
         .to_f64_vec(site)
         .map_err(outcome_to_string)
+}
+
+/// Draws from the scalar `family(args...)` conditioned on `[lo, hi]` by inverting its CDF, or
+/// `None` if it has no CDF here or the interval has no mass.
+///
+/// The CDF is the one that normalizes `| trunc(lo, hi)` in the density. It is evaluated in log
+/// space, which keeps the draw exact in tails that rejection cannot reach.
+pub(crate) fn sample_truncated_by_inversion(
+    family: DistFamily,
+    args: &[Tensor],
+    (lo, hi): (f64, f64),
+    rng: &mut Substream,
+    site: SourceSpan,
+) -> Option<f64> {
+    let args: Vec<f64> = args
+        .iter()
+        .map(|a| a.to_scalar(site).and_then(|s| s.as_f64(site)))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let bound = |v: f64| v.is_finite().then_some(v);
+    let log_mass = |upper: Option<f64>| {
+        scalar_interval_log_prob(family, &args, bound(lo), upper, site).unwrap_or(f64::NEG_INFINITY)
+    };
+    let total = log_mass(bound(hi));
+    if !total.is_finite() {
+        return None;
+    }
+    let target = total + rng.uniform_f64().ln();
+    let below = |x: f64| log_mass(Some(x)) < target;
+
+    // Bracket the quantile, stepping away from the finite bound if the other one is open.
+    let (mut left, mut right) = (lo, hi);
+    let mut step = 1.0;
+    while right == f64::INFINITY {
+        let x = lo + step;
+        if !x.is_finite() {
+            return None;
+        }
+        if below(x) {
+            left = x;
+        } else {
+            right = x;
+        }
+        step *= 2.0;
+    }
+    while left == f64::NEG_INFINITY {
+        let x = hi - step;
+        if !x.is_finite() {
+            return None;
+        }
+        if below(x) {
+            left = x;
+        } else {
+            right = x;
+        }
+        step *= 2.0;
+    }
+    loop {
+        let mid = f64::midpoint(left, right);
+        if mid <= left || mid >= right {
+            return Some(right);
+        }
+        if below(mid) {
+            left = mid;
+        } else {
+            right = mid;
+        }
+    }
 }
 
 fn sample_student_t(nu: f64, rng: &mut Substream) -> f64 {
@@ -953,5 +1021,85 @@ mod tests {
             let x = kumaraswamy_icdf(u, 2.0, 0.05);
             assert!(x > 0.0 && x < 1.0, "u={u}: got {x:?}");
         }
+    }
+
+    /// Kolmogorov-Smirnov distance of inverted draws from the closed-form truncated CDF.
+    #[test]
+    #[cfg_attr(miri, ignore = "too many draws")]
+    fn inversion_follows_the_truncated_distribution() {
+        use DistFamily as F;
+        type Case<'a> = (F, Vec<f64>, (f64, f64), &'a dyn Fn(f64) -> f64);
+        let inf = f64::INFINITY;
+        let exp_cdf = |x: f64| -(-x).exp_m1();
+        let cases: [Case<'_>; 6] = [
+            // Memoryless: the excess over any lower bound is exponential again.
+            (F::Exponential, vec![1.0], (300.0, inf), &|x| {
+                exp_cdf(x - 300.0)
+            }),
+            (F::Laplace, vec![0.0, 1.0], (-inf, -200.0), &|x| {
+                (x + 200.0).exp()
+            }),
+            (F::Laplace, vec![0.0, 1.0], (50.0, 51.0), &|x| {
+                exp_cdf(x - 50.0) / exp_cdf(1.0)
+            }),
+            (F::Uniform, vec![0.0, 1.0], (0.25, 0.5), &|x| {
+                4.0 * (x - 0.25)
+            }),
+            // `P(C > x) = atan(1 / x) / pi` for `x > 0`.
+            (F::Cauchy, vec![0.0, 1.0], (1e6, inf), &|x| 1.0 - 1e6 / x),
+            (F::HalfCauchy, vec![1.0], (-3.0, 1.0), &|x| {
+                4.0 * x.atan() / PI
+            }),
+        ];
+        for (family, args, bounds, cdf) in cases {
+            let args: Vec<Tensor> = args
+                .iter()
+                .map(|&v| Tensor::scalar(Scalar::Real(v)))
+                .collect();
+            let mut rng = Substream::new(270, PhaseDomain::Production, 0, 0);
+            let mut p: Vec<f64> = (0..4_000)
+                .map(|_| {
+                    let x = sample_truncated_by_inversion(
+                        family,
+                        &args,
+                        bounds,
+                        &mut rng,
+                        SourceSpan::SYNTHETIC,
+                    )
+                    .expect("draw");
+                    assert!((bounds.0..=bounds.1).contains(&x), "{family:?}: {x}");
+                    cdf(x)
+                })
+                .collect();
+            p.sort_by(f64::total_cmp);
+            let distance = (p.iter().enumerate())
+                .map(|(i, &p)| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let empirical = (i as f64 + 0.5) / 4_000.0;
+                    (p - empirical).abs()
+                })
+                .fold(0.0, f64::max);
+            // The 0.1 % critical value is `1.95 / sqrt(4000)`.
+            assert!(distance < 0.031, "{family:?} {bounds:?}: {distance}");
+        }
+    }
+
+    #[test]
+    fn inversion_refuses_a_region_without_mass_or_a_family_without_a_cdf() {
+        let one = Tensor::scalar(Scalar::Real(1.0));
+        let mut rng = Substream::new(1, PhaseDomain::Production, 0, 0);
+        let mut invert = |family, bounds| {
+            let args = [one.clone(), one.clone()];
+            sample_truncated_by_inversion(
+                family,
+                &args[..family.arity()],
+                bounds,
+                &mut rng,
+                SourceSpan::SYNTHETIC,
+            )
+        };
+        assert_eq!(invert(DistFamily::HalfNormal, (-2.0, -1.0)), None);
+        assert_eq!(invert(DistFamily::Normal, (2.0, 1.0)), None);
+        assert_eq!(invert(DistFamily::Gamma, (100.0, 101.0)), None);
     }
 }

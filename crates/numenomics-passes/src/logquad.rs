@@ -1087,7 +1087,7 @@ pub(crate) fn factor_uses_var(d: &Density<Constrained>, factor: &Factor, target:
                 || matches!(
                     role,
                     numenomics_model::PotentialRole::FlatPrior { target: v }
-                        | numenomics_model::PotentialRole::Prior { target: v }
+                        | numenomics_model::PotentialRole::Prior { target: v, .. }
                         if *v == target
                 )
                 || matches!(

@@ -7,7 +7,7 @@
 //! - [`Condition`]: Pearl-style `do` / fixed-parameter interventions that cut intervened
 //!   latent priors cleanly and evaluate via [`RefInterpreter`].
 
-use crate::dist_sample::sample_dist;
+use crate::dist_sample::{sample_dist, sample_truncated_by_inversion};
 use crate::target::{
     Target, check_prior_event, check_support, distribution_inputs, is_exchangeable, var_len,
 };
@@ -285,7 +285,7 @@ impl PriorPredictive {
                 let sampled = sample_modified(
                     *family,
                     &arg_tensors,
-                    &target.event_shape(),
+                    Some(&target.event_shape()),
                     factor,
                     &mut env,
                     rng,
@@ -575,7 +575,7 @@ fn run_lockstep_continuation_group(
             let sampled = sample_modified(
                 family,
                 &arg_tensors,
-                &target.event_shape(),
+                Some(&target.event_shape()),
                 factor,
                 env,
                 rng,
@@ -628,13 +628,14 @@ fn run_lockstep_continuation_group(
     Ok(true)
 }
 
-/// Draws one event of `factor`, honouring `| trunc(lo, hi)` by rejection.
+/// Draws one event of `factor`, honouring `| trunc(lo, hi)` by rejection, or by inversion of the
+/// CDF where the region is too improbable for that.
 ///
 /// `mi` and `weight` do not change what is drawn, and `cens` yields the uncensored value.
 pub(crate) fn sample_modified(
     family: DistFamily,
     args: &[Tensor],
-    event_shape: &[usize],
+    event_shape: Option<&[usize]>,
     factor: &Factor,
     env: &mut EffectEnv<'_>,
     rng: &mut Substream,
@@ -644,7 +645,7 @@ pub(crate) fn sample_modified(
         .as_ref()
         .and_then(DistModifier::trunc_bounds)
     else {
-        return sample_dist(family, args, Some(event_shape), rng, factor.span);
+        return sample_dist(family, args, event_shape, rng, factor.span);
     };
     let mut bound = |expr: Option<ExprId>, open: f64| {
         expr.map_or(Ok(open), |e| {
@@ -659,10 +660,15 @@ pub(crate) fn sample_modified(
         bound(bounds.hi, f64::INFINITY)?,
     );
     for _ in 0..MAX_PRIOR_ATTEMPTS {
-        let draw = sample_dist(family, args, Some(event_shape), rng, factor.span)?;
+        let draw = sample_dist(family, args, event_shape, rng, factor.span)?;
         if draw.iter().all(|v| (lo..=hi).contains(v)) {
             return Ok(draw);
         }
+    }
+    // The region may be far in a tail and still have a density, as when a posterior draw puts
+    // the location of a truncated likelihood well outside its bounds.
+    if let Some(draw) = sample_truncated_by_inversion(family, args, (lo, hi), rng, factor.span) {
+        return Ok(vec![draw]);
     }
     Err(format!(
         "none of {MAX_PRIOR_ATTEMPTS} draws lies inside `trunc({lo}, {hi})`"
@@ -856,7 +862,7 @@ impl Condition {
                 ..
             } => root_var_id(model, *value).is_none_or(|vid| !intervened_ids.contains(&vid)),
             FactorKind::Potential {
-                role: PotentialRole::Prior { target } | PotentialRole::FlatPrior { target },
+                role: PotentialRole::Prior { target, .. } | PotentialRole::FlatPrior { target },
                 ..
             } => !intervened_ids.contains(target),
             _ => true,
@@ -977,8 +983,18 @@ pub(crate) fn operands(kind: &ExprKind) -> Vec<ExprId> {
 /// Whether any node reachable from `roots` satisfies `pred`, looking through the
 /// definitions of deterministic variables.
 pub fn any_reachable(model: &Model, roots: &[ExprId], pred: impl Fn(&ExprKind) -> bool) -> bool {
+    any_reachable_outside(model, roots, None, pred)
+}
+
+/// [`any_reachable`] over the paths that do not pass through `skip`.
+pub(crate) fn any_reachable_outside(
+    model: &Model,
+    roots: &[ExprId],
+    skip: Option<ExprId>,
+    pred: impl Fn(&ExprKind) -> bool,
+) -> bool {
     let mut stack = roots.to_vec();
-    let mut visited = BTreeSet::new();
+    let mut visited: BTreeSet<ExprId> = skip.into_iter().collect();
     while let Some(id) = stack.pop() {
         if !visited.insert(id) {
             continue;
@@ -1115,14 +1131,16 @@ impl<'a> EffectEnv<'a> {
 
     pub(crate) fn eval_expr(&mut self, expr_id: ExprId) -> Result<Tensor, Outcome> {
         let seed = self.rng_seed;
+        let model = self.ctx.model();
         self.ctx
             .eval_expr_with_kernel(expr_id, |call_id, kernel, args, plate_indices, site| {
-                rng_family(kernel)?;
+                let arity = rng_family(kernel)?.arity().min(args.len());
+                let step_key = plate_step_key(&own_scan_steps(model, call_id, plate_indices));
                 Some(eval_rng_call(
                     call_id,
                     kernel,
-                    args,
-                    plate_indices,
+                    &args[..arity],
+                    step_key,
                     seed,
                     site,
                 ))
@@ -1130,11 +1148,33 @@ impl<'a> EffectEnv<'a> {
     }
 }
 
-/// Deterministic 64-bit substream step key from the active plate/scan coordinates.
+/// The active coordinates of the scans that a `*_rng` call was written in (the step indices
+/// among its arguments, see [`ExprKind::Call`]), without those of scans that only read it.
+fn own_scan_steps(
+    model: &Model,
+    call: ExprId,
+    active: &BTreeMap<DimId, usize>,
+) -> BTreeMap<DimId, usize> {
+    let args = model
+        .exprs
+        .get(call)
+        .map_or_else(Vec::new, |node| operands(&node.kind));
+    args.into_iter()
+        .filter_map(|arg| match model.exprs.get(arg)?.kind {
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(dim),
+                ..
+            } => Some((dim, *active.get(&dim)?)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Deterministic 64-bit substream step key from scan coordinates.
 ///
-/// Returns `0` outside plates/scans (preserving single-stream call-site semantics for
-/// top-level `emit` quantities) and distinct mixed keys for every `(dim, coord)` tuple
-/// inside `scan`/`scan_all` or plates so repeated steps draw independent variates.
+/// Returns `0` outside scans (preserving single-stream call-site semantics for top-level
+/// `emit` quantities) and distinct mixed keys for every `(dim, coord)` tuple inside
+/// `scan`/`scan_all` so repeated steps draw independent variates.
 fn plate_step_key(plate_indices: &BTreeMap<DimId, usize>) -> u64 {
     if plate_indices.is_empty() {
         return 0;
@@ -1155,14 +1195,14 @@ fn plate_step_key(plate_indices: &BTreeMap<DimId, usize>) -> u64 {
 
 /// Draws `family_rng(args...)`, vectorized over the shared dimension of its arguments.
 ///
-/// The Philox substream is keyed by `(expr_id, plate_indices)`, so a random quantity that
-/// several emits refer to shares one value per posterior draw while each step of a `scan`
-/// or `scan_all` draws an independent variate.
+/// The Philox substream is keyed by `(expr_id, step_key)`, so a random quantity that several
+/// emits or scan steps refer to shares one value per posterior draw, while a call written
+/// inside a `scan` or `scan_all` draws an independent variate at each step.
 fn eval_rng_call(
     expr_id: ExprId,
     kernel: &str,
     args: &[Tensor],
-    plate_indices: &BTreeMap<DimId, usize>,
+    step_key: u64,
     rng_seed: Option<u64>,
     site: SourceSpan,
 ) -> Result<Tensor, Outcome> {
@@ -1184,7 +1224,6 @@ fn eval_rng_call(
             args.len()
         )));
     }
-    let step_key = plate_step_key(plate_indices);
     let mut rng = Substream::new(
         seed,
         PhaseDomain::StanGeneratedQuantities,

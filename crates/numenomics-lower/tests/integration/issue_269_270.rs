@@ -1,0 +1,274 @@
+//! Regression tests for issues #269 and #270:
+//! - a `*_rng` call bound to a `fn` parameter or local is drawn once, not at each `scan` step
+//!   of the callee that reads it;
+//! - an autoregressive custom `dist` prior is not a top-level prior in `priorsense`;
+//! - `predict` draws observations inside their `| trunc(lo, hi)`.
+
+use numenomics_lower::{
+    DEFAULT_POWER_SCALE_ALPHA, NumFit, PredictData, SampleConfig, SampleOutput, attach_emits,
+    posterior_predict, power_scale_sensitivity, sample_posterior,
+};
+use numenomics_model::Draw;
+use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
+use numenomics_syntax::{ModuleRegistry, compile_source, format_source};
+use std::collections::{BTreeMap, BTreeSet};
+
+const N_DRAWS: usize = 2_000;
+
+/// Values of the emit `path` of `src` at each of [`N_DRAWS`] draws, with `T = 5` and `S = 3`.
+fn emitted_paths(src: &str) -> Vec<Vec<f64>> {
+    let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile");
+    let bound = BoundData::new().with_dim("T", 5).with_dim("S", 3);
+    let cfg = SampleConfig {
+        n_chains: 1,
+        n_warmup: 1,
+        n_draws: N_DRAWS,
+        seed: 269,
+    };
+    let mut output = SampleOutput {
+        reduced_dim: 1,
+        full_dim: 1,
+        total_draws: N_DRAWS,
+        divergences: 0,
+        compile_us: 0,
+        sample_ms: 0,
+        reconstructed_draws: (0..N_DRAWS)
+            .map(|_| Draw {
+                values: BTreeMap::from([("mu".to_owned(), vec![0.0])]),
+                discrete: BTreeMap::new(),
+            })
+            .collect(),
+        summaries: Vec::new(),
+        auxiliary_names: BTreeSet::new(),
+    };
+    let warnings = attach_emits(&model, &bound, &cfg, &mut output).expect("attach_emits");
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    output
+        .reconstructed_draws
+        .into_iter()
+        .map(|mut d| d.values.remove("path").expect("path"))
+        .collect()
+}
+
+fn mean_and_var(values: impl Iterator<Item = f64>) -> (f64, f64) {
+    let values: Vec<f64> = values.collect();
+    #[allow(clippy::cast_precision_loss)]
+    let n = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / n;
+    let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0);
+    (mean, var)
+}
+
+fn assert_close(actual: f64, expected: f64, tol: f64, label: &str) {
+    assert!(
+        (actual - expected).abs() <= tol,
+        "{label}: actual={actual}, expected={expected}, tol={tol}"
+    );
+}
+
+/// `path[t] = (t + 1) z` with one `z ~ normal(0, 1)` per draw, so `Var(path[4]) = 25`.
+fn assert_one_shared_step(src: &str) {
+    let paths = emitted_paths(src);
+    for path in &paths {
+        let mut expected = 0.0;
+        for (t, &v) in path.iter().enumerate() {
+            expected += path[0];
+            assert_close(v, expected, 1e-12, &format!("step {t} of {path:?}\n{src}"));
+        }
+    }
+    let (_, var) = mean_and_var(paths.iter().map(|p| p[4]));
+    assert_close(var, 25.0, 4.0, "Var(path[4])");
+}
+
+#[test]
+fn rng_arguments_and_locals_of_a_fn_are_drawn_once_per_call() {
+    for src in [
+        // The reproducer of #269, and the same with the parameters in the other order.
+        "fn walk(z, t0) { scan_all t in T init t0 with |acc| { acc + z } }
+model m[seq T]() { mu ~ normal(0, 1)\n emit path = walk(normal_rng(0, 1), 0.0) }",
+        "fn walk(t0, z) { scan_all t in T init t0 with |acc| { acc + z } }
+model m[seq T]() { mu ~ normal(0, 1)\n emit path = walk(0.0, normal_rng(0, 1)) }",
+        // Inside a larger argument, passed on through a second `fn`.
+        "fn walk(z) { scan_all t in T init 0.0 with |acc| { acc + z } }
+fn outer(u) { walk(u) }
+model m[seq T]() { mu ~ normal(0, 1)\n emit path = outer(mu + 2 * normal_rng(0, 0.5)) }",
+        // Bound to a local of the callee.
+        "fn walk() { z = normal_rng(0, 1)\n scan_all t in T init 0.0 with |acc| { acc + z } }
+model m[seq T]() { mu ~ normal(0, 1)\n emit path = walk() }",
+    ] {
+        assert_one_shared_step(src);
+    }
+}
+
+#[test]
+fn rng_calls_written_inside_a_scan_are_drawn_at_each_step() {
+    for src in [
+        "model m[seq T]() { mu ~ normal(0, 1)
+    emit path = scan_all t in T init 0.0 with |acc| { acc + normal_rng(0, 1) } }",
+        // The call is in the callee, or in an argument of it, and the scan is in the caller.
+        "fn noise() { normal_rng(0, 1) }
+model m[seq T]() { mu ~ normal(0, 1)
+    emit path = scan_all t in T init 0.0 with |acc| { acc + noise() } }",
+        "fn add(a, z) { a + z }
+model m[seq T]() { mu ~ normal(0, 1)
+    emit path = scan_all t in T init 0.0 with |acc| { add(acc, normal_rng(0, 1)) } }",
+    ] {
+        let paths = emitted_paths(src);
+        let (_, var) = mean_and_var(paths.iter().map(|p| p[4]));
+        assert_close(var, 5.0, 0.8, &format!("Var(path[4])\n{src}"));
+    }
+}
+
+#[test]
+fn nested_scans_redraw_an_argument_at_the_steps_of_the_caller_only() {
+    // Each step of `S` adds `5 z_s`: the variance is `25 (s + 1)`. Redrawing at the steps of
+    // `T` as well would give `5 (s + 1)`, and one draw for all of `S` would give `25 (s + 1)^2`.
+    let paths = emitted_paths(
+        "fn walk(z, t0) { scan t in T init t0 with |acc| { acc + z } }
+model m[seq S, seq T]() { mu ~ normal(0, 1)
+    emit path = scan_all s in S init 0.0 with |a| { walk(normal_rng(0, 1), a) } }",
+    );
+    let (_, var) = mean_and_var(paths.iter().map(|p| p[2]));
+    assert_close(var, 75.0, 12.0, "Var(path[2])");
+}
+
+fn fit_model(source: &str, bound: &BoundData, seed: u64) -> NumFit {
+    let model = compile_source(source, &ModuleRegistry::new(), None).expect("compile");
+    let cfg = SampleConfig {
+        n_chains: 2,
+        n_warmup: 100,
+        n_draws: 200,
+        seed,
+    };
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    let hash = plan.model_hash.to_hex();
+    let n_certs = plan.eliminations.len();
+    let posterior = ReducedPosterior::bind(plan, bound).expect("bind");
+    let output = sample_posterior(&posterior, &cfg, &model.name).expect("sample");
+    NumFit::from_sample_result(
+        &model.name,
+        hash,
+        format_source(source).expect("format"),
+        bound.dim_sizes.clone(),
+        String::new(),
+        n_certs,
+        &cfg,
+        &output,
+    )
+    .expect("NumFit")
+}
+
+#[test]
+fn autoregressive_custom_priors_match_builtin_ones_in_priorsense() {
+    let source = |prior: &str| {
+        format!(
+            "dist my_normal(m, s) |v| {{
+    return -0.5 * ((v - m) / s)^2 - log(s) - 0.5 * log(2.0 * 3.141592653589793)
+}}
+model ar[seq T](y: real[T]) {{
+    mu ~ my_normal(0.0, 2.0)
+    plate t in T {{
+        x[t] ~ {prior}
+    }}
+    plate t in T {{
+        observe y[t] ~ normal(mu + x[t], 0.5)
+    }}
+}}
+"
+        )
+    };
+    let bound = BoundData::new()
+        .with_dim("T", 4)
+        .with_reals("y", vec![2.0, 2.4, 3.1, 2.2]);
+    let lag = "select(t > 0, x[t - 1], 0.0)";
+    let builtin = fit_model(&source(&format!("normal({lag}, 1.0)")), &bound, 2_692);
+    let sensitivities = |fit: &NumFit| {
+        power_scale_sensitivity(fit, &bound, DEFAULT_POWER_SCALE_ALPHA)
+            .expect("priorsense")
+            .params
+            .into_iter()
+            .map(|p| (p.name, p.prior_sensitivity, p.lik_sensitivity))
+            .collect::<Vec<_>>()
+    };
+    let expected = sensitivities(&builtin);
+    // The same draws under the custom prior, with the lag in either hyperparameter.
+    for prior in [
+        format!("my_normal({lag}, 1.0)"),
+        format!("my_normal({lag}, 1.0 + 0.0 * {lag})"),
+    ] {
+        let mut custom = builtin.clone();
+        custom.num_source = format_source(&source(&prior)).expect("format");
+        assert_eq!(sensitivities(&custom), expected, "{prior}");
+    }
+
+    // Without a lag the custom prior is top-level, like its built-in form.
+    let mut custom = builtin.clone();
+    custom.num_source = format_source(&source("my_normal(0.0, 1.0)")).expect("format");
+    let mut plain = builtin;
+    plain.num_source = format_source(&source("normal(0.0, 1.0)")).expect("format");
+    let (custom, plain) = (sensitivities(&custom), sensitivities(&plain));
+    assert_ne!(plain, expected);
+    for (c, p) in custom.iter().zip(&plain) {
+        assert_close(c.1, p.1, 1e-11, &c.0);
+        assert_close(c.2, p.2, 1e-11, &c.0);
+    }
+}
+
+/// Posterior predictive draws of `observe y[i] ~ {likelihood}` with `mu` fixed at `mu`.
+fn predict_at(likelihood: &str, mu: f64) -> Vec<Vec<f64>> {
+    let source = format!(
+        "model m[N](lo: real[N], y: real[N]) {{
+    mu ~ normal(0, 1)
+    plate i in N {{
+        observe y[i] ~ {likelihood}
+    }}
+}}
+"
+    );
+    let bound = BoundData::new()
+        .with_dim("N", 2)
+        .with_reals("lo", vec![0.0, 0.5])
+        .with_reals("y", vec![0.7, 0.9]);
+    let mut fit = fit_model(&source, &bound, 270);
+    for row in &mut fit.draws {
+        row.fill(mu);
+    }
+    let newdata = PredictData::new()
+        .with_dim("N", 2)
+        .with_reals("lo", vec![0.0, 0.5]);
+    posterior_predict(&fit, &newdata, 270)
+        .expect("predict")
+        .draws
+}
+
+#[test]
+fn predict_draws_inside_the_truncation_bounds() {
+    for likelihood in [
+        "normal(mu, 1) | trunc(lo[i], 1)",
+        "normal(mu, 1) | trunc(lo[i], 1) | weight(0.5)",
+    ] {
+        let draws = predict_at(likelihood, 0.0);
+        for (i, lo) in [0.0, 0.5].into_iter().enumerate() {
+            assert!(
+                draws.iter().all(|d| (lo..=1.0).contains(&d[i])),
+                "{likelihood}: a draw of y[{i}] is outside [{lo}, 1]"
+            );
+        }
+        // `E[Z | 0 < Z < 1] = (phi(0) - phi(1)) / (Phi(1) - Phi(0))`.
+        let (mean, _) = mean_and_var(draws.iter().map(|d| d[0]));
+        assert_close(mean, 0.459_862, 0.06, likelihood);
+    }
+    // Without the modifier the draws leave the bounds.
+    let free = predict_at("normal(mu, 1)", 0.0);
+    assert!(free.iter().any(|d| d[0] < 0.0) && free.iter().any(|d| d[0] > 1.0));
+}
+
+#[test]
+fn predict_reaches_a_truncation_region_far_in_the_tail() {
+    // `P(Z > 8) = 6e-16`, where rejection would never accept a draw.
+    let draws = predict_at("normal(mu, 1) | trunc(lo[i], _)", -8.0);
+    assert!(draws.iter().all(|d| d[0] >= 0.0 && d[1] >= 0.5));
+    // `E[Z - 8 | Z > 8] = phi(8) / Phi(-8) - 8`.
+    let (mean, _) = mean_and_var(draws.iter().map(|d| d[0]));
+    assert_close(mean, 0.121_368, 0.025, "mean excess over 8");
+}

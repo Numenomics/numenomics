@@ -591,7 +591,9 @@ model cauchit_tail(y: real) {
     let post = ReducedPosterior::bind(plan, &bound).expect("bind");
     let mut ev = post.evaluator();
 
-    for eta in [-1e12, -1e15, -1e17] {
+    // -1e10, -1e14 and -1e16 are the points of #270, where `0.5 + atan(x) / pi` is off by
+    // 2e-7, 6e-3 and infinity.
+    for eta in [-1e10, -1e12, -1e14, -1e15, -1e16, -1e17] {
         let q = [eta];
         let mut grad = [0.0];
         let Outcome::Finite(compiled_lp) = ev.value_grad(&q, &mut grad) else {

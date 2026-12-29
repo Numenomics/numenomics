@@ -110,6 +110,7 @@ Flow-sensitive sequence guards (`N30`):
   }
 
 Tier 2 user-defined extensions:
+  // A `fn` or `dist` cannot have the name of a built-in one.
   fn soft_clip(x: real, lo: real, hi: real) -> real {
       return select(x < lo, lo, select(x > hi, hi, x))
   }
