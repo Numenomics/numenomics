@@ -645,6 +645,16 @@ impl<'a> CompiledTarget<'a> {
                 return Err(ArbitrationErr::Contradiction);
             }
             if y_plus == x || y_minus == x {
+                for y in [&y_plus, &y_minus] {
+                    if y.as_slice() != x {
+                        let (olp, clp) = self.evaluate_values(y);
+                        if !within((olp - clp).abs(), LP_TOL)
+                            && matches!(stencil_value_err(olp, clp), ArbitrationErr::Contradiction)
+                        {
+                            return Err(ArbitrationErr::Contradiction);
+                        }
+                    }
+                }
                 saw_unresolved = true;
                 continue;
             }
@@ -2356,6 +2366,83 @@ mod tests {
                 "must reject observed contradiction or non-finite value in mode {mode}: {result:?}"
             );
             assert!(compiled.audit(&[vec![BAD.to_vec()]], false).is_err());
+        }
+    }
+
+    #[test]
+    fn half_step_one_sided_rounding_still_evaluates_distinct_side_for_contradiction() {
+        // At power-of-2 boundary `x0 = 1.0`, `1.0 + 0.75 * u == 1.0` while `1.0 - 0.75 * u < 1.0`.
+        // When `y_plus == x` at `r = h / 2`, arbitration must still evaluate the distinct `y_minus`
+        // side and return `Contradiction` if `y_minus` exhibits `NaN` or a concrete LP mismatch.
+        let mu = 1.0 - 6.66e-4;
+        let sigma = 3.33e-10;
+        let mut g = FactorGraph::new();
+        let x = g.add_block("x", VarType::Continuous, &[1], false).unwrap();
+        g.add_factor(
+            "x0",
+            FactorKind::Normal,
+            &[g.var(x, 0), Expr::c(mu), Expr::c(sigma)],
+        )
+        .unwrap();
+        let density = CompiledDensity::compile(&g).unwrap();
+        let x_pt = [1.0_f64];
+        let distinct_minus = 1.0_f64 - UNIT_ROUNDOFF;
+        assert_ne!(distinct_minus, 1.0_f64);
+        assert_eq!(1.0_f64 + 0.75 * UNIT_ROUNDOFF, 1.0_f64);
+        assert_eq!(1.0_f64 - 0.75 * UNIT_ROUNDOFF, distinct_minus);
+
+        struct BoundaryContradictionOracle {
+            density: CompiledDensity,
+            distinct_x: f64,
+            inject_nan: bool,
+        }
+        impl Target for BoundaryContradictionOracle {
+            fn dim(&self) -> usize {
+                1
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let lp = self.density.log_density(x, &mut DensityScratch::default());
+                if x[0].to_bits() == self.distinct_x.to_bits() {
+                    if self.inject_nan { f64::NAN } else { lp + 0.1 }
+                } else {
+                    lp
+                }
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let lp = self
+                    .density
+                    .log_density_grad(x, grad, &mut DensityScratch::default());
+                grad[0] += 4.0 * f64::EPSILON * grad[0].abs();
+                lp
+            }
+        }
+
+        for inject_nan in [false, true] {
+            let oracle = BoundaryContradictionOracle {
+                density: density.clone(),
+                distinct_x: distinct_minus,
+                inject_nan,
+            };
+            let mut target = CompiledTarget::new(&oracle, density.clone());
+            let pair = target.evaluate(&x_pt);
+            assert!(pair.gradient_below_resolution());
+            // Verify the `r = h / 2` step actually hits the exact one-sided rounding boundary.
+            let scale = 1.0_f64.max(pair.compiled_grad[0].abs());
+            let eta = UNIT_ROUNDOFF * pair.compiled_lp.abs().max(1.0);
+            let h = (6912.0 * eta).powf(0.2).min(1.0);
+            let r_half = 0.5 * h;
+            let step = r_half / scale;
+            assert_eq!(x_pt[0] + step, x_pt[0]);
+            assert_eq!(x_pt[0] - step, distinct_minus);
+
+            assert!(
+                matches!(
+                    target.confirm_detailed(&x_pt, &pair, None),
+                    Err(ConfirmErr::Contradiction(_))
+                ),
+                "distinct side at one-sided rounding boundary must return Contradiction (inject_nan={inject_nan})"
+            );
+            assert!(!target.rounding_explains(&x_pt, &pair));
         }
     }
 }
