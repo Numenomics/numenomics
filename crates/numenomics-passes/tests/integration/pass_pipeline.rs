@@ -84,10 +84,11 @@ fn gate2_three_surface_byte_identical_model_ir_hash() {
 
     // Surface 2: R `model({ ... })` + `export_num()`
     let r_ppl = root.join("bindings/numenomics-r/R/ppl.R");
-    let r_script = format!(
-        r#"
-source("{}")
-schools <- model({{
+    // Pass the path via an environment variable so Windows backslashes are never
+    // interpreted as R string escape sequences (`\a`, `\n`, `\b`).
+    let r_script = r#"
+source(Sys.getenv("NUMENOMICS_R_PPL"))
+schools <- model({
   School <- dim_set()
   Obs    <- dim_set()
   school[Obs] <- data(index(School))
@@ -95,26 +96,32 @@ schools <- model({{
   mu     ~ normal(0, 5)
   tau    ~ half_normal(5) | positive()
   sigma  ~ exponential(1) | positive()
-  for (g in School) {{
+  for (g in School) {
     alpha[g] ~ normal(mu, tau)
-  }}
-  for (i in Obs) {{
+  }
+  for (i in Obs) {
     observe(y[i] ~ normal(alpha[school[i]], sigma))
-  }}
+  }
   emit(school_mean = alpha)
-}}, name = "schools", module = "demo.schools")
+}, name = "schools", module = "demo.schools")
 cat(export_num(schools))
-"#,
-        r_ppl.display()
-    );
-    match Command::new("Rscript").arg("-e").arg(&r_script).output() {
+"#;
+    match Command::new("Rscript")
+        .env("NUMENOMICS_R_PPL", &r_ppl)
+        .arg("-e")
+        .arg(r_script)
+        .output()
+    {
         Ok(r_out) => {
             assert!(
                 r_out.status.success(),
                 "Rscript failed: {}",
                 String::from_utf8_lossy(&r_out.stderr)
             );
-            let r_exported = String::from_utf8(r_out.stdout).expect("utf8 R output");
+            // Normalize Windows text-mode stdout CRLF to LF before comparing against `canon_num`.
+            let r_exported = String::from_utf8(r_out.stdout)
+                .expect("utf8 R output")
+                .replace("\r\n", "\n");
             let model_r =
                 compile_source(&r_exported, &reg, Some("schools")).expect("compile R export_num");
             let hash_r = model_r.content_hash();
@@ -166,7 +173,9 @@ print(export_num(m), end="")
         "python3 failed: {}",
         String::from_utf8_lossy(&py_out.stderr)
     );
-    let py_exported = String::from_utf8(py_out.stdout).expect("utf8 Python output");
+    let py_exported = String::from_utf8(py_out.stdout)
+        .expect("utf8 Python output")
+        .replace("\r\n", "\n");
     let model_py =
         compile_source(&py_exported, &reg, Some("schools")).expect("compile Python export_num");
     let hash_py = model_py.content_hash();
