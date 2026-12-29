@@ -17,5 +17,6 @@ mod pass_pipeline;
 mod plan_cache;
 mod positive_scale_normal_guards;
 mod runtime_soundness;
+mod user_ode_rk45;
 mod varying_slopes;
 mod wave3_stability_and_opts;

@@ -573,8 +573,16 @@ fn expr_references_var(
                 }
             }
             ExprKind::Atom { .. } => {}
-            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+            ExprKind::Map { args, .. } => {
                 stack.extend(args.iter().copied());
+            }
+            ExprKind::Call { kernel, args } => {
+                stack.extend(args.iter().copied());
+                if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    && let Some(ode) = density.user_ode(ode_id)
+                {
+                    stack.push(ode.rhs);
+                }
             }
             ExprKind::Reduce { arg, .. } => stack.push(*arg),
             ExprKind::Gather { source, index, .. } => {
@@ -1580,21 +1588,69 @@ impl FgLowerCtx<'_> {
         }
     }
 
+    fn collect_user_ode_rhs_deps(&mut self, ode_id: u32, deps: &mut BTreeSet<usize>) {
+        if let Some(ode) = self
+            .density
+            .user_ode(ode_id)
+            .or_else(|| self.model.user_ode(ode_id))
+            .cloned()
+        {
+            let state_len = self.dim_sizes.get(&ode.state_dim).copied().unwrap_or(0);
+            let prev_time = self.vars.insert(
+                ode.time_var,
+                FgTensor::scalar(FgVal::Opaque(BTreeSet::new())),
+            );
+            let prev_state = self.vars.insert(
+                ode.state_var,
+                FgTensor::from_vec(
+                    vec![ode.state_dim],
+                    vec![state_len],
+                    vec![FgVal::Opaque(BTreeSet::new()); state_len],
+                ),
+            );
+            self.collect_expr_deps_or_all(ode.rhs, deps);
+            if let Some(prev) = prev_time {
+                self.vars.insert(ode.time_var, prev);
+            } else {
+                self.vars.remove(&ode.time_var);
+            }
+            if let Some(prev) = prev_state {
+                self.vars.insert(ode.state_var, prev);
+            } else {
+                self.vars.remove(&ode.state_var);
+            }
+        } else {
+            deps.extend(0..self.fg.n_slots());
+        }
+    }
+
     fn lower_call(&mut self, kernel: &str, args: &[ExprId]) -> Result<FgTensor, String> {
         if kernel == VEC_LIKE_KERNEL {
-            let mut vals = Vec::with_capacity(args.len());
-            for &a in args {
+            if args.len() < 2 {
+                return Err(format!(
+                    "`{VEC_LIKE_KERNEL}` expects template vector and at least 1 element"
+                ));
+            }
+            let tmpl = self.lower_expr(args[0])?;
+            if tmpl.dims.len() != 1 {
+                return Err(format!(
+                    "`{VEC_LIKE_KERNEL}` template must be 1D, got shape {:?}",
+                    tmpl.shape
+                ));
+            }
+            let expected_len = tmpl.shape[0];
+            if args.len() - 1 != expected_len {
+                return Err(format!(
+                    "`{VEC_LIKE_KERNEL}` expected {expected_len} element(s), got {}",
+                    args.len() - 1
+                ));
+            }
+            let mut vals = Vec::with_capacity(expected_len);
+            for &a in &args[1..] {
                 let t = self.lower_expr(a)?;
                 vals.push(t.as_scalar()?.clone());
             }
-            let n = vals.len();
-            let dim = self
-                .model
-                .dims
-                .iter()
-                .find(|d| self.dim_sizes[&d.id] == n)
-                .map_or(DimId(u32::MAX), |d| d.id);
-            return Ok(FgTensor::from_vec(vec![dim], vec![n], vals));
+            return Ok(FgTensor::from_vec(tmpl.dims, tmpl.shape, vals));
         }
         if matches!(
             DensityKernel::from_name(kernel),
@@ -1637,10 +1693,29 @@ impl FgLowerCtx<'_> {
             }
             return Ok(FgTensor::scalar(sum_fg_vals(terms)));
         }
-        // Any other kernel call (e.g. mv_normal_lpdf, ode_rk45_*): collect exact slot deps.
+        // Any other kernel call (e.g. mv_normal_lpdf, ode_rk45_*, ode_*.user:*): collect exact
+        // slot deps, including variables captured inside `UserOdeDef::rhs`.
         let mut deps = BTreeSet::new();
         for &a in args {
             self.collect_expr_deps_or_all(a, &mut deps);
+        }
+        let user_ode = numenomics_model::parse_user_ode_kernel(kernel);
+        if let Some((_, ode_id)) = user_ode {
+            self.collect_user_ode_rhs_deps(ode_id, &mut deps);
+        }
+        if (user_ode.is_some() || numenomics_model::is_ode_kernel(kernel))
+            && args.len() >= 3
+            && let (Ok(y0_t), Ok(ts_t)) = (self.lower_expr(args[0]), self.lower_expr(args[2]))
+            && y0_t.dims.len() == 1
+            && ts_t.dims.len() == 1
+        {
+            let n_times = ts_t.data.len();
+            let n_states = y0_t.data.len();
+            return Ok(FgTensor::from_vec(
+                vec![ts_t.dims[0], y0_t.dims[0]],
+                vec![n_times, n_states],
+                vec![FgVal::Opaque(deps); n_times * n_states],
+            ));
         }
         Ok(FgTensor::scalar(FgVal::Opaque(deps)))
     }
@@ -2407,9 +2482,19 @@ fn collect_direct_vars(
             ..
         } => out.push(*vid),
         ExprKind::Atom { .. } => {}
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+        ExprKind::Map { args, .. } => {
             for &a in args {
                 collect_direct_vars(density, a, out);
+            }
+        }
+        ExprKind::Call { kernel, args } => {
+            for &a in args {
+                collect_direct_vars(density, a, out);
+            }
+            if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                && let Some(ode) = density.user_ode(ode_id)
+            {
+                collect_direct_vars(density, ode.rhs, out);
             }
         }
         ExprKind::Reduce { arg, .. } => collect_direct_vars(density, *arg, out),

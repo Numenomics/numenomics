@@ -786,9 +786,16 @@ fn expr_plate_indices_subset(d: &Density<Constrained>, expr: ExprId, allowed_pla
                 ok
             }
             ExprKind::Atom { .. } => true,
-            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+            ExprKind::Map { args, .. } => args
                 .iter()
                 .all(|&a| walk(d, a, allowed_plate, bound, visited_vars)),
+            ExprKind::Call { kernel, args } => {
+                args.iter()
+                    .all(|&a| walk(d, a, allowed_plate, bound, visited_vars))
+                    && numenomics_model::parse_user_ode_kernel(&kernel.0)
+                        .and_then(|(_, ode_id)| d.user_ode(ode_id))
+                        .is_none_or(|ode| walk(d, ode.rhs, allowed_plate, bound, visited_vars))
+            }
             ExprKind::Reduce { dims, arg, .. } => {
                 let prev = bound.len();
                 bound.extend_from_slice(dims);

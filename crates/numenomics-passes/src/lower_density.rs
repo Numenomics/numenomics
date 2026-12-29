@@ -341,7 +341,7 @@ pub(crate) fn lower_post_constrained(
     )?;
 
     // 3. Lower state variables in topological support-bound dependency order.
-    let topo_order = topo_sort_state_vars(density)?;
+    let topo_order = topo_sort_state_vars(density, &plan.model)?;
     let mut fwd_jac_terms = Vec::new();
     for idx in topo_order {
         let v = &density.state_vars[idx];
@@ -375,7 +375,7 @@ pub(crate) fn lower_post_constrained(
         .iter()
         .map(|nc| (nc.centered_var, nc))
         .collect();
-    let det_topo_order = topo_sort_deterministic_vars(density, &nc_by_centered)?;
+    let det_topo_order = topo_sort_deterministic_vars(density, &plan.model, &nc_by_centered)?;
     for &idx in &det_topo_order {
         let dv = &density.deterministic_vars[idx];
         let _ = ctx.lower_det_var(dv, &nc_by_centered)?;
@@ -521,7 +521,7 @@ pub(crate) fn lower_post_constrained_peeled(
         .iter()
         .map(|nc| (nc.centered_var, nc))
         .collect();
-    let det_topo_order = topo_sort_deterministic_vars(density, &nc_by_centered)?;
+    let det_topo_order = topo_sort_deterministic_vars(density, &plan.model, &nc_by_centered)?;
     for &idx in &det_topo_order {
         let dv = &density.deterministic_vars[idx];
         if dv.id == peeled_var {
@@ -609,8 +609,10 @@ pub(crate) fn compile_emits_evaluator(
         ctx.vars
             .insert(vid, SymTensor::from_vec(dims, shape, data_exprs));
     }
+    let det_topo_order = topo_sort_deterministic_vars(&density, model, &BTreeMap::new())?;
     let mut det_tensors: Vec<(String, SymTensor)> = Vec::new();
-    for dv in &density.deterministic_vars {
+    for &idx in &det_topo_order {
+        let dv = &density.deterministic_vars[idx];
         if let Some(needed) = &needed_det_vars
             && !needed.contains(&dv.id)
         {
@@ -673,8 +675,16 @@ fn collect_referenced_vars(model: &Model, roots: &[ExprId]) -> BTreeSet<VarId> {
             continue;
         };
         match &node.kind {
-            ExprKind::Call { args, .. } | ExprKind::Map { args, .. } => {
+            ExprKind::Map { args, .. } => {
                 stack.extend(args.iter().copied());
+            }
+            ExprKind::Call { kernel, args } => {
+                stack.extend(args.iter().copied());
+                if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    && let Some(ode) = model.user_ode(ode_id)
+                {
+                    stack.push(ode.rhs);
+                }
             }
             ExprKind::Atom {
                 atom: Atom::Ref(vid),
@@ -723,6 +733,11 @@ fn expr_uses_rng(model: &Model, root: ExprId) -> bool {
                     return true;
                 }
                 stack.extend(args.iter().copied());
+                if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    && let Some(ode) = model.user_ode(ode_id)
+                {
+                    stack.push(ode.rhs);
+                }
             }
             ExprKind::Atom {
                 atom: Atom::Ref(vid),
@@ -818,6 +833,7 @@ fn unconstrained_len_for_var(
 
 fn topo_sort_state_vars(
     density: &Density<numenomics_model::Constrained>,
+    model: &Model,
 ) -> Result<Vec<usize>, String> {
     fn dfs(
         u: usize,
@@ -848,7 +864,7 @@ fn topo_sort_state_vars(
     for (i, v) in density.state_vars.iter().enumerate() {
         let mut refs = Vec::new();
         for b_expr in v.ty.support.bound_exprs() {
-            collect_vars_in_expr(density, b_expr, &mut refs);
+            collect_vars_in_expr(density, model, b_expr, &mut refs);
         }
         for r in refs {
             if let Some(&dep_idx) = id_to_idx.get(&r)
@@ -871,6 +887,7 @@ fn topo_sort_state_vars(
 
 fn topo_sort_deterministic_vars(
     density: &Density<numenomics_model::Constrained>,
+    model: &Model,
     nc_by_centered: &BTreeMap<VarId, &NonCenterRewrite>,
 ) -> Result<Vec<usize>, String> {
     fn dfs(
@@ -903,11 +920,11 @@ fn topo_sort_deterministic_vars(
     for (i, dv) in density.deterministic_vars.iter().enumerate() {
         let mut refs = Vec::new();
         if let Some(init) = dv.init {
-            collect_direct_vars_in_expr(density, init, &mut refs);
+            collect_direct_vars_in_expr(density, model, init, &mut refs);
         }
         if let Some(nc) = nc_by_centered.get(&dv.id) {
-            collect_direct_vars_in_expr(density, nc.loc, &mut refs);
-            collect_direct_vars_in_expr(density, nc.scale, &mut refs);
+            collect_direct_vars_in_expr(density, model, nc.loc, &mut refs);
+            collect_direct_vars_in_expr(density, model, nc.scale, &mut refs);
             refs.push(nc.non_centered_var);
         }
         for r in refs {
@@ -965,6 +982,7 @@ fn extract_certified_nc_init(
 
 fn collect_direct_vars_in_expr(
     density: &Density<numenomics_model::Constrained>,
+    model: &Model,
     expr: ExprId,
     out: &mut Vec<VarId>,
 ) {
@@ -977,30 +995,40 @@ fn collect_direct_vars_in_expr(
             ..
         } => out.push(*vid),
         ExprKind::Atom { .. } => {}
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+        ExprKind::Map { args, .. } => {
             for &a in args {
-                collect_direct_vars_in_expr(density, a, out);
+                collect_direct_vars_in_expr(density, model, a, out);
             }
         }
-        ExprKind::Reduce { arg, .. } => collect_direct_vars_in_expr(density, *arg, out),
+        ExprKind::Call { kernel, args } => {
+            for &a in args {
+                collect_direct_vars_in_expr(density, model, a, out);
+            }
+            if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                && let Some(ode) = model.user_ode(ode_id)
+            {
+                collect_direct_vars_in_expr(density, model, ode.rhs, out);
+            }
+        }
+        ExprKind::Reduce { arg, .. } => collect_direct_vars_in_expr(density, model, *arg, out),
         ExprKind::Gather { source, index, .. } => {
-            collect_direct_vars_in_expr(density, *source, out);
-            collect_direct_vars_in_expr(density, *index, out);
+            collect_direct_vars_in_expr(density, model, *source, out);
+            collect_direct_vars_in_expr(density, model, *index, out);
         }
         ExprKind::Contract { inputs, .. } => {
             for &(e, _) in inputs {
-                collect_direct_vars_in_expr(density, e, out);
+                collect_direct_vars_in_expr(density, model, e, out);
             }
         }
         ExprKind::Scan { init, body, .. } => {
-            collect_direct_vars_in_expr(density, *init, out);
-            collect_direct_vars_in_expr(density, *body, out);
+            collect_direct_vars_in_expr(density, model, *init, out);
+            collect_direct_vars_in_expr(density, model, *body, out);
         }
         ExprKind::LinOp(lo) => {
             let mut exprs = Vec::new();
             lo.collect_exprs(&mut exprs);
             for e in exprs {
-                collect_direct_vars_in_expr(density, e, out);
+                collect_direct_vars_in_expr(density, model, e, out);
             }
         }
     }
@@ -1008,6 +1036,7 @@ fn collect_direct_vars_in_expr(
 
 fn collect_vars_in_expr(
     density: &Density<numenomics_model::Constrained>,
+    model: &Model,
     expr: ExprId,
     out: &mut Vec<VarId>,
 ) {
@@ -1036,8 +1065,16 @@ fn collect_vars_in_expr(
                 }
             }
             ExprKind::Atom { .. } => {}
-            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+            ExprKind::Map { args, .. } => {
                 stack.extend(args.iter().copied());
+            }
+            ExprKind::Call { kernel, args } => {
+                stack.extend(args.iter().copied());
+                if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    && let Some(ode) = model.user_ode(ode_id)
+                {
+                    stack.push(ode.rhs);
+                }
             }
             ExprKind::Reduce { arg, .. } => stack.push(*arg),
             ExprKind::Gather { source, index, .. } => {
@@ -2069,7 +2106,7 @@ impl<'a> LowerCtx<'a> {
     /// expanding deterministic variables already lowered in `self.vars`), collecting only:
     /// - single-element (or narrow slice) static/plate-indexed gathers into `raw_overrides`
     /// - remaining whole-variable references into `scope_vars`.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn collect_branch_captures(
         &self,
         expr: ExprId,
@@ -2078,12 +2115,13 @@ impl<'a> LowerCtx<'a> {
         visited_exprs: &mut BTreeSet<ExprId>,
         scope_vars: &mut BTreeSet<VarId>,
         raw_overrides: &mut BTreeMap<ExprId, SymTensor>,
+        allow_overrides: bool,
     ) {
         if !visited_exprs.insert(expr) {
             return;
         }
-        if shadowed_dims.is_empty()
-            && shadowed_vars.is_empty()
+        if allow_overrides
+            && shadowed_dims.is_empty()
             && let Some(pre) = self.expr_overrides.get(&expr)
         {
             raw_overrides.entry(expr).or_insert_with(|| pre.clone());
@@ -2108,8 +2146,8 @@ impl<'a> LowerCtx<'a> {
                 axis,
                 index,
             } => {
-                if shadowed_dims.is_empty()
-                    && shadowed_vars.is_empty()
+                if allow_overrides
+                    && shadowed_dims.is_empty()
                     && let Some(gathered) = self.try_eval_static_gather(
                         *source,
                         *dim,
@@ -2129,6 +2167,7 @@ impl<'a> LowerCtx<'a> {
                     visited_exprs,
                     scope_vars,
                     raw_overrides,
+                    allow_overrides,
                 );
                 self.collect_branch_captures(
                     *index,
@@ -2137,9 +2176,10 @@ impl<'a> LowerCtx<'a> {
                     visited_exprs,
                     scope_vars,
                     raw_overrides,
+                    allow_overrides,
                 );
             }
-            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+            ExprKind::Map { args, .. } => {
                 for &a in args {
                     self.collect_branch_captures(
                         a,
@@ -2148,7 +2188,43 @@ impl<'a> LowerCtx<'a> {
                         visited_exprs,
                         scope_vars,
                         raw_overrides,
+                        allow_overrides,
                     );
+                }
+            }
+            ExprKind::Call { kernel, args } => {
+                for &a in args {
+                    self.collect_branch_captures(
+                        a,
+                        shadowed_dims,
+                        shadowed_vars,
+                        visited_exprs,
+                        scope_vars,
+                        raw_overrides,
+                        allow_overrides,
+                    );
+                }
+                if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    && let Some(ode) = self.model.user_ode(ode_id)
+                {
+                    let ins_t = shadowed_vars.insert(ode.time_var);
+                    let ins_y = shadowed_vars.insert(ode.state_var);
+                    let mut rhs_visited = BTreeSet::new();
+                    self.collect_branch_captures(
+                        ode.rhs,
+                        shadowed_dims,
+                        shadowed_vars,
+                        &mut rhs_visited,
+                        scope_vars,
+                        raw_overrides,
+                        false,
+                    );
+                    if ins_t {
+                        shadowed_vars.remove(&ode.time_var);
+                    }
+                    if ins_y {
+                        shadowed_vars.remove(&ode.state_var);
+                    }
                 }
             }
             ExprKind::Reduce { arg, .. } => self.collect_branch_captures(
@@ -2158,6 +2234,7 @@ impl<'a> LowerCtx<'a> {
                 visited_exprs,
                 scope_vars,
                 raw_overrides,
+                allow_overrides,
             ),
             ExprKind::Contract { inputs, .. } => {
                 for &(e, _) in inputs {
@@ -2168,6 +2245,7 @@ impl<'a> LowerCtx<'a> {
                         visited_exprs,
                         scope_vars,
                         raw_overrides,
+                        allow_overrides,
                     );
                 }
             }
@@ -2185,6 +2263,7 @@ impl<'a> LowerCtx<'a> {
                     visited_exprs,
                     scope_vars,
                     raw_overrides,
+                    allow_overrides,
                 );
                 let inserted_dim = shadowed_dims.insert(*seq_dim);
                 let inserted_var = shadowed_vars.insert(*carry_var);
@@ -2198,6 +2277,7 @@ impl<'a> LowerCtx<'a> {
                     &mut body_visited,
                     scope_vars,
                     raw_overrides,
+                    false,
                 );
                 if inserted_dim {
                     shadowed_dims.remove(seq_dim);
@@ -2217,6 +2297,7 @@ impl<'a> LowerCtx<'a> {
                         visited_exprs,
                         scope_vars,
                         raw_overrides,
+                        allow_overrides,
                     );
                 }
             }
@@ -2252,6 +2333,7 @@ impl<'a> LowerCtx<'a> {
                     &mut visited_exprs,
                     &mut scope_vars,
                     &mut raw_overrides,
+                    true,
                 );
             }
         }
@@ -3805,20 +3887,31 @@ impl<'a> LowerCtx<'a> {
 
     fn lower_call(&mut self, kernel: &str, args: &[ExprId]) -> Result<SymTensor, String> {
         if kernel == VEC_LIKE_KERNEL {
-            let mut vals = Vec::with_capacity(args.len());
-            for &a in args {
+            if args.len() < 2 {
+                return Err(format!(
+                    "`{VEC_LIKE_KERNEL}` expects template vector and at least 1 element"
+                ));
+            }
+            let tmpl = self.lower_expr(args[0])?;
+            if tmpl.dims.len() != 1 {
+                return Err(format!(
+                    "`{VEC_LIKE_KERNEL}` template must be 1D, got shape {:?}",
+                    tmpl.shape
+                ));
+            }
+            let expected_len = tmpl.shape[0];
+            if args.len() - 1 != expected_len {
+                return Err(format!(
+                    "`{VEC_LIKE_KERNEL}` expected {expected_len} element(s), got {}",
+                    args.len() - 1
+                ));
+            }
+            let mut vals = Vec::with_capacity(expected_len);
+            for &a in &args[1..] {
                 let t = self.lower_expr(a)?;
                 vals.push(t.as_scalar()?.clone());
             }
-            // Match `numenomics-ref` synthetic vector dimension convention.
-            let n = vals.len();
-            let dim = self
-                .model
-                .dims
-                .iter()
-                .find(|d| self.dim_sizes[&d.id] == n)
-                .map_or(DimId(u32::MAX), |d| d.id);
-            return Ok(SymTensor::from_vec(vec![dim], vec![n], vals));
+            return Ok(SymTensor::from_vec(tmpl.dims, tmpl.shape, vals));
         }
         if let Some(density) = DensityKernel::from_name(kernel) {
             return match density {
@@ -3829,6 +3922,14 @@ impl<'a> LowerCtx<'a> {
                 DensityKernel::MvNormalMixLpdf => self.lower_mv_normal_mix_lpdf_call(args),
                 DensityKernel::MvStudentTMixLpdf => self.lower_mv_student_t_mix_lpdf_call(args),
             };
+        }
+        if let Some((stiff, ode_id)) = numenomics_model::parse_user_ode_kernel(kernel) {
+            if stiff {
+                return Err(format!(
+                    "stiff user ODE kernel `{kernel}` is not supported in CompiledDensity (no certified stiff integrator yet)"
+                ));
+            }
+            return self.lower_ode_rk45_user(kernel, ode_id, args);
         }
         if kernel == ODE_RK45_LOTKA_VOLTERRA {
             return self.lower_ode_rk45_lotka_volterra(args);
@@ -4349,6 +4450,260 @@ impl<'a> LowerCtx<'a> {
         Ok(SymTensor::scalar(lp))
     }
 
+    fn parse_ode_time_grid_and_tolerances(
+        &mut self,
+        kernel: &str,
+        init_time_t: &SymTensor,
+        grid_times_t: &SymTensor,
+        tol_args: Option<&[ExprId]>,
+    ) -> Result<(f64, Vec<f64>, f64, f64, usize), String> {
+        let t0 = init_time_t
+            .as_scalar()?
+            .as_const()
+            .ok_or_else(|| "ODE t0 must be constant".to_owned())?;
+        if !t0.is_finite() {
+            return Err(format!("{kernel} t0 must be finite, got {t0}"));
+        }
+        let mut ts = Vec::with_capacity(grid_times_t.data.len());
+        let mut prev_t = t0;
+        for (i, e) in grid_times_t.data.iter().enumerate() {
+            let t = e
+                .as_const()
+                .ok_or_else(|| "ODE time grid ts must be constant".to_owned())?;
+            let valid_order = if i == 0 { t > prev_t } else { t >= prev_t };
+            if !(t.is_finite() && valid_order) {
+                return Err(format!(
+                    "{kernel} ts[{i}]={t} must be finite and {} {prev_t}",
+                    if i == 0 {
+                        "strictly greater than"
+                    } else {
+                        "greater than or equal to"
+                    }
+                ));
+            }
+            prev_t = t;
+            ts.push(t);
+        }
+        if ts.is_empty() {
+            return Err(format!("{kernel} time grid ts must be non-empty"));
+        }
+        let (rtol, atol, max_steps) = if let Some(tols) = tol_args {
+            let rtol = self
+                .lower_expr(tols[0])?
+                .as_scalar()?
+                .as_const()
+                .ok_or_else(|| format!("{kernel} rtol must be constant"))?;
+            let atol = self
+                .lower_expr(tols[1])?
+                .as_scalar()?
+                .as_const()
+                .ok_or_else(|| format!("{kernel} atol must be constant"))?;
+            let max_steps_f = self
+                .lower_expr(tols[2])?
+                .as_scalar()?
+                .as_const()
+                .ok_or_else(|| format!("{kernel} max_steps must be constant"))?;
+            if !rtol.is_finite() || rtol <= 0.0 {
+                return Err(format!("{kernel} rtol must be finite and > 0, got {rtol}"));
+            }
+            if !atol.is_finite() || atol <= 0.0 {
+                return Err(format!("{kernel} atol must be finite and > 0, got {atol}"));
+            }
+            let max_safe = f64::from(u32::MAX);
+            if !max_steps_f.is_finite()
+                || max_steps_f < 1.0
+                || max_steps_f.fract() != 0.0
+                || max_steps_f > max_safe
+            {
+                return Err(format!(
+                    "{kernel} max_steps must be a positive integer >= 1, got {max_steps_f}"
+                ));
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let max_steps = max_steps_f as usize;
+            (rtol, atol, max_steps)
+        } else {
+            // Explicit canonical default contract shared with `numenomics-ref`.
+            (
+                ODE_RK45_DEFAULT_RTOL,
+                ODE_RK45_DEFAULT_ATOL,
+                ODE_RK45_DEFAULT_MAX_STEPS,
+            )
+        };
+        Ok((t0, ts, rtol, atol, max_steps))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_ode_rk45_user(
+        &mut self,
+        kernel: &str,
+        ode_id: u32,
+        args: &[ExprId],
+    ) -> Result<SymTensor, String> {
+        if args.len() != 3 && args.len() != 6 {
+            return Err(format!(
+                "user ODE kernel `{kernel}` expects 3 or 6 args (y0, t0, ts[, rtol, atol, max_steps]), got {}",
+                args.len()
+            ));
+        }
+        let y0_t = self.lower_expr(args[0])?;
+        let init_time_t = self.lower_expr(args[1])?;
+        let grid_times_t = self.lower_expr(args[2])?;
+        if y0_t.dims.len() != 1 || grid_times_t.dims.len() != 1 {
+            return Err(format!(
+                "user ODE kernel `{kernel}` expects 1D y0 and ts tensors, got {:?} and {:?}",
+                y0_t.shape, grid_times_t.shape
+            ));
+        }
+        let n_states = y0_t.data.len();
+        if n_states == 0 {
+            return Err(format!(
+                "user ODE kernel `{kernel}` state vector y0 must be non-empty"
+            ));
+        }
+        let ode_def = self
+            .model
+            .user_ode(ode_id)
+            .cloned()
+            .ok_or_else(|| format!("missing UserOdeDef id {ode_id} for `{kernel}`"))?;
+        if ode_def.stiff {
+            return Err(format!(
+                "stiff user ODE kernel `{kernel}` is not supported in CompiledDensity (no certified stiff integrator yet)"
+            ));
+        }
+        let state_dim = y0_t.dims[0];
+        let time_dim = grid_times_t.dims[0];
+        if state_dim != ode_def.state_dim {
+            return Err(format!(
+                "user ODE kernel `{kernel}` y0 dim {:?} does not match RHS state dim {:?}",
+                state_dim, ode_def.state_dim
+            ));
+        }
+        let tol_args = (args.len() == 6).then(|| &args[3..6]);
+        let (t0, ts, rtol, atol, max_steps) =
+            self.parse_ode_time_grid_and_tolerances(kernel, &init_time_t, &grid_times_t, tol_args)?;
+        let n_times = ts.len();
+
+        // Collect external variables and static-gather overrides referenced by `ode_def.rhs`
+        // while shadowing the ODE-local time and state bindings.
+        let mut shadowed_dims = BTreeSet::new();
+        let mut shadowed_vars = BTreeSet::from([ode_def.time_var, ode_def.state_var]);
+        let mut visited_exprs = BTreeSet::new();
+        let mut scope_vars = BTreeSet::new();
+        let mut raw_overrides = BTreeMap::new();
+        self.collect_branch_captures(
+            ode_def.rhs,
+            &mut shadowed_dims,
+            &mut shadowed_vars,
+            &mut visited_exprs,
+            &mut scope_vars,
+            &mut raw_overrides,
+            true,
+        );
+
+        let mut seen: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut captured: Vec<Expr> = Vec::new();
+        for t in raw_overrides.values() {
+            for e in &t.data {
+                collect_expr_slots(e, &mut seen, &mut captured);
+            }
+        }
+        for &vid in &scope_vars {
+            if let Some(t) = self.vars.get(&vid) {
+                for e in &t.data {
+                    collect_expr_slots(e, &mut seen, &mut captured);
+                }
+            }
+        }
+        let slot_map: BTreeMap<usize, usize> = seen
+            .into_iter()
+            .map(|(outer_s, idx)| (outer_s, 1 + n_states + idx))
+            .collect();
+
+        let mut rhs_overrides = BTreeMap::new();
+        for (eid, t) in raw_overrides {
+            let data = t
+                .data
+                .iter()
+                .map(|e| remap_expr_slots(e, &slot_map))
+                .collect();
+            rhs_overrides.insert(eid, SymTensor::from_vec(t.dims, t.shape, data));
+        }
+        let mut rhs_vars = BTreeMap::new();
+        for &vid in &scope_vars {
+            if let Some(t) = self.vars.get(&vid) {
+                let data = t
+                    .data
+                    .iter()
+                    .map(|e| remap_expr_slots(e, &slot_map))
+                    .collect();
+                rhs_vars.insert(
+                    vid,
+                    SymTensor::from_vec(t.dims.clone(), t.shape.clone(), data),
+                );
+            }
+        }
+        // Bind ODE-local slots: slot 0 = `t`, slots 1..=n_states = `y`.
+        rhs_vars.insert(ode_def.time_var, SymTensor::scalar(Expr::slot(0)));
+        rhs_vars.insert(
+            ode_def.state_var,
+            SymTensor::from_vec(
+                vec![ode_def.state_dim],
+                vec![n_states],
+                (1..=n_states).map(Expr::slot).collect(),
+            ),
+        );
+
+        let n_params = captured.len();
+        let mut rhs_ctx = Self {
+            density: self.density,
+            model: self.model,
+            dim_sizes: self.dim_sizes,
+            builder: NativeDensityBuilder::over_reals(1 + n_states + n_params),
+            vars: rhs_vars,
+            expr_overrides: rhs_overrides,
+            plate_indices: self.plate_indices.clone(),
+            slice_dims: BTreeMap::new(),
+            presliced_dims: self.presliced_dims.clone(),
+            unit_u_tensors: BTreeMap::new(),
+            positive_data_vars: self.positive_data_vars.clone(),
+            unconstrained: self.unconstrained,
+            always_outside_support: false,
+        };
+        let rhs_t = rhs_ctx.lower_expr(ode_def.rhs)?;
+        if rhs_t.dims != [ode_def.state_dim] || rhs_t.data.len() != n_states {
+            return Err(format!(
+                "user ODE RHS `{kernel}` expected dims [{:?}] (len {n_states}), got {:?} (len {})",
+                ode_def.state_dim,
+                rhs_t.dims,
+                rhs_t.data.len()
+            ));
+        }
+        let active = [
+            y0_t.data.iter().any(|e| e.as_const().is_none()),
+            captured.iter().any(|e| e.as_const().is_none()),
+        ];
+        let compiled_rhs =
+            rhs_ctx
+                .builder
+                .finish_ode_rhs(n_states, n_params, active, &rhs_t.data)?;
+        let out = self.builder.rk45_compiled(
+            t0,
+            ts,
+            rtol,
+            atol,
+            max_steps,
+            &y0_t.data,
+            &captured,
+            compiled_rhs,
+        )?;
+        Ok(SymTensor::from_vec(
+            vec![time_dim, state_dim],
+            vec![n_times, n_states],
+            out,
+        ))
+    }
+
     /// Lowers `ode_rk45_lotka_volterra(y0, t0, ts, theta[, rtol, atol, max_steps])`.
     ///
     /// When the 4-argument form omits `(rtol, atol, max_steps)`, uses the explicit canonical
@@ -4371,87 +4726,16 @@ impl<'a> LowerCtx<'a> {
                 "{ODE_RK45_LOTKA_VOLTERRA} expects y0 len 2 and theta len 4"
             ));
         }
-        let t0 = init_time_t
-            .as_scalar()?
-            .as_const()
-            .ok_or_else(|| "ODE t0 must be constant".to_owned())?;
-        if !t0.is_finite() {
-            return Err(format!(
-                "{ODE_RK45_LOTKA_VOLTERRA} t0 must be finite, got {t0}"
-            ));
-        }
-        let mut ts = Vec::with_capacity(grid_times_t.data.len());
-        let mut prev_t = t0;
-        for (i, e) in grid_times_t.data.iter().enumerate() {
-            let t = e
-                .as_const()
-                .ok_or_else(|| "ODE time grid ts must be constant".to_owned())?;
-            let valid_order = if i == 0 { t > prev_t } else { t >= prev_t };
-            if !(t.is_finite() && valid_order) {
-                return Err(format!(
-                    "{ODE_RK45_LOTKA_VOLTERRA} ts[{i}]={t} must be finite and {} {prev_t}",
-                    if i == 0 {
-                        "strictly greater than"
-                    } else {
-                        "greater than or equal to"
-                    }
-                ));
-            }
-            prev_t = t;
-            ts.push(t);
-        }
-        if ts.is_empty() {
-            return Err(format!(
-                "{ODE_RK45_LOTKA_VOLTERRA} time grid ts must be non-empty"
-            ));
-        }
-        let (rtol, atol, max_steps) = if args.len() == 7 {
-            let rtol = self
-                .lower_expr(args[4])?
-                .as_scalar()?
-                .as_const()
-                .ok_or_else(|| format!("{ODE_RK45_LOTKA_VOLTERRA} rtol must be constant"))?;
-            let atol = self
-                .lower_expr(args[5])?
-                .as_scalar()?
-                .as_const()
-                .ok_or_else(|| format!("{ODE_RK45_LOTKA_VOLTERRA} atol must be constant"))?;
-            let max_steps_f = self
-                .lower_expr(args[6])?
-                .as_scalar()?
-                .as_const()
-                .ok_or_else(|| format!("{ODE_RK45_LOTKA_VOLTERRA} max_steps must be constant"))?;
-            if !rtol.is_finite() || rtol <= 0.0 {
-                return Err(format!(
-                    "{ODE_RK45_LOTKA_VOLTERRA} rtol must be finite and > 0, got {rtol}"
-                ));
-            }
-            if !atol.is_finite() || atol <= 0.0 {
-                return Err(format!(
-                    "{ODE_RK45_LOTKA_VOLTERRA} atol must be finite and > 0, got {atol}"
-                ));
-            }
-            let max_safe = f64::from(u32::MAX);
-            if !max_steps_f.is_finite()
-                || max_steps_f < 1.0
-                || max_steps_f.fract() != 0.0
-                || max_steps_f > max_safe
-            {
-                return Err(format!(
-                    "{ODE_RK45_LOTKA_VOLTERRA} max_steps must be a positive integer >= 1, got {max_steps_f}"
-                ));
-            }
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let max_steps = max_steps_f as usize;
-            (rtol, atol, max_steps)
-        } else {
-            // Explicit canonical default contract shared with `numenomics-ref`.
-            (
-                ODE_RK45_DEFAULT_RTOL,
-                ODE_RK45_DEFAULT_ATOL,
-                ODE_RK45_DEFAULT_MAX_STEPS,
-            )
-        };
+        let tol_args = (args.len() == 7).then(|| &args[4..7]);
+        let (t0, ts, rtol, atol, max_steps) = self.parse_ode_time_grid_and_tolerances(
+            ODE_RK45_LOTKA_VOLTERRA,
+            &init_time_t,
+            &grid_times_t,
+            tol_args,
+        )?;
+        let n_times = ts.len();
+        let time_dim = grid_times_t.dims[0];
+        let state_dim = y0_t.dims[0];
         // Slots: 0 = t, 1 = u, 2 = v, 3 = alpha, 4 = beta, 5 = gamma, 6 = delta.
         let u = Expr::slot(1);
         let v = Expr::slot(2);
@@ -4483,11 +4767,9 @@ impl<'a> LowerCtx<'a> {
             &[du, dv],
             &jac,
         )?;
-        let time_dim = grid_times_t.dims[0];
-        let state_dim = y0_t.dims[0];
         Ok(SymTensor::from_vec(
             vec![time_dim, state_dim],
-            vec![grid_times_t.data.len(), 2],
+            vec![n_times, 2],
             out,
         ))
     }
@@ -6659,9 +6941,19 @@ fn collect_mi_guarded_data_vars(model: &Model) -> BTreeSet<VarId> {
                 out.insert(*vid);
             }
             ExprKind::Atom { .. } => {}
-            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+            ExprKind::Map { args, .. } => {
                 for &a in args {
                     collect_all_expr_vars(model, a, out);
+                }
+            }
+            ExprKind::Call { kernel, args } => {
+                for &a in args {
+                    collect_all_expr_vars(model, a, out);
+                }
+                if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    && let Some(ode) = model.user_ode(ode_id)
+                {
+                    collect_all_expr_vars(model, ode.rhs, out);
                 }
             }
             ExprKind::Reduce { arg, .. } => collect_all_expr_vars(model, *arg, out),

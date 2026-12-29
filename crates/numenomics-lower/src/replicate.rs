@@ -968,6 +968,7 @@ impl SeqExprCloner<'_> {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn clone_expr(&mut self, dst: &mut Model, expr: ExprId) -> Result<ExprId, String> {
         if let Some(&done) = self.expr_map.get(&expr) {
             return Ok(done);
@@ -1036,13 +1037,39 @@ impl SeqExprCloner<'_> {
                 body: self.clone_expr(dst, *body)?,
                 output: *output,
             },
-            ExprKind::Call { kernel, args } => ExprKind::Call {
-                kernel: kernel.clone(),
-                args: args
-                    .iter()
-                    .map(|&a| self.clone_expr(dst, a))
-                    .collect::<Result<_, _>>()?,
-            },
+            ExprKind::Call { kernel, args } => {
+                let new_kernel = if let Some((stiff, ode_id)) =
+                    numenomics_model::parse_user_ode_kernel(&kernel.0)
+                {
+                    let ode = self.orig.user_ode(ode_id).ok_or_else(|| {
+                        format!("unknown UserOdeDef id {ode_id} for `{kernel}` during replication")
+                    })?;
+                    let new_rhs = self.clone_expr(dst, ode.rhs)?;
+                    let new_ode_id = dst.add_user_ode(
+                        ode.time_var,
+                        ode.state_var,
+                        self.map_dim(ode.state_dim),
+                        new_rhs,
+                        ode.stiff,
+                        ode.span,
+                    );
+                    let prefix = if stiff {
+                        numenomics_model::ODE_BDF_USER_PREFIX
+                    } else {
+                        numenomics_model::ODE_RK45_USER_PREFIX
+                    };
+                    numenomics_model::KernelId::new(format!("{prefix}{new_ode_id}"))
+                } else {
+                    kernel.clone()
+                };
+                ExprKind::Call {
+                    kernel: new_kernel,
+                    args: args
+                        .iter()
+                        .map(|&a| self.clone_expr(dst, a))
+                        .collect::<Result<_, _>>()?,
+                }
+            }
         };
         let id = dst.exprs.push(kind, node.span);
         self.expr_map.insert(expr, id);
@@ -1253,7 +1280,7 @@ fn validate_continuation_exprs(
         {
             stack.extend(var.init);
         }
-        stack.extend(operands(&node.kind));
+        stack.extend(operands(model, &node.kind));
     }
     Ok(())
 }
@@ -1299,7 +1326,7 @@ fn check_causal_target_reads(
         {
             stack.extend(var.init);
         }
-        stack.extend(operands(&node.kind));
+        stack.extend(operands(model, &node.kind));
     }
     Ok(())
 }
@@ -1545,6 +1572,7 @@ impl<'m> PlateCopy<'m> {
     }
 
     /// `expr` with every dependence on element `j ∈ D` moved to element `i ∈ D__rep`.
+    #[allow(clippy::too_many_lines)]
     fn expr(&mut self, out: &mut ReplicatedModel, expr: ExprId) -> Result<ExprId, String> {
         if !self.varies(expr) {
             return Ok(expr);
@@ -1576,10 +1604,45 @@ impl<'m> PlateCopy<'m> {
                 },
                 args: self.all(out, args)?,
             },
-            ExprKind::Call { kernel, args } => ExprKind::Call {
-                kernel: kernel.clone(),
-                args: self.all(out, args)?,
-            },
+            ExprKind::Call { kernel, args } => {
+                let new_kernel = if let Some((stiff, ode_id)) =
+                    numenomics_model::parse_user_ode_kernel(&kernel.0)
+                {
+                    let ode = model.user_ode(ode_id).ok_or_else(|| {
+                        format!("unknown UserOdeDef id {ode_id} for `{kernel}` during replication")
+                    })?;
+                    if ode.state_dim == self.old_dim {
+                        return Err(self.unsupported(
+                            "user-defined ODE state dimension matches the replicated plate",
+                        ));
+                    }
+                    let new_rhs = self.expr(out, ode.rhs)?;
+                    if new_rhs == ode.rhs {
+                        kernel.clone()
+                    } else {
+                        let new_ode_id = out.model.add_user_ode(
+                            ode.time_var,
+                            ode.state_var,
+                            ode.state_dim,
+                            new_rhs,
+                            ode.stiff,
+                            ode.span,
+                        );
+                        let prefix = if stiff {
+                            numenomics_model::ODE_BDF_USER_PREFIX
+                        } else {
+                            numenomics_model::ODE_RK45_USER_PREFIX
+                        };
+                        numenomics_model::KernelId::new(format!("{prefix}{new_ode_id}"))
+                    }
+                } else {
+                    kernel.clone()
+                };
+                ExprKind::Call {
+                    kernel: new_kernel,
+                    args: self.all(out, args)?,
+                }
+            }
             ExprKind::Gather {
                 source,
                 dim,

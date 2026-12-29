@@ -18,7 +18,7 @@ use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_model::{
     Atom, DimId, DistFamily, DistModifier, Draw, Dtype, ExprId, ExprKind, Factor, FactorId,
     FactorKind, FactorRole, FaultKind, Model, Outcome, PotentialRole, Size, SourceSpan, Support,
-    VarDecl, VarId, VarKind,
+    VarDecl, VarId, VarKind, parse_user_ode_kernel,
 };
 use numenomics_ref::tensor::{Scalar, Tensor, compute_strides, unflatten};
 use numenomics_ref::{DataEnv, EvalContext, ParamEnv, RefInterpreter};
@@ -1098,8 +1098,9 @@ pub(crate) fn root_var_id(model: &Model, expr: ExprId) -> Option<VarId> {
     }
 }
 
-/// Direct operand expressions of one node, including those inside a [`LinOp`].
-pub(crate) fn operands(kind: &ExprKind) -> Vec<ExprId> {
+/// Direct operand expressions of one node, including those inside a [`LinOp`] or
+/// user-defined symbolic ODE RHS (`UserOdeDef::rhs`).
+pub(crate) fn operands(model: &Model, kind: &ExprKind) -> Vec<ExprId> {
     match kind {
         ExprKind::Atom { .. } => Vec::new(),
         ExprKind::LinOp(op) => {
@@ -1107,7 +1108,16 @@ pub(crate) fn operands(kind: &ExprKind) -> Vec<ExprId> {
             op.collect_exprs(&mut out);
             out
         }
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args.clone(),
+        ExprKind::Map { args, .. } => args.clone(),
+        ExprKind::Call { kernel, args } => {
+            let mut out = args.clone();
+            if let Some((_, ode_id)) = parse_user_ode_kernel(&kernel.0)
+                && let Some(ode) = model.user_ode(ode_id)
+            {
+                out.push(ode.rhs);
+            }
+            out
+        }
         ExprKind::Reduce { arg, .. } => vec![*arg],
         ExprKind::Gather { source, index, .. } => vec![*source, *index],
         ExprKind::Contract { inputs, .. } => inputs.iter().map(|(id, _)| *id).collect(),
@@ -1116,7 +1126,7 @@ pub(crate) fn operands(kind: &ExprKind) -> Vec<ExprId> {
 }
 
 /// Whether any node reachable from `roots` satisfies `pred`, looking through the
-/// definitions of deterministic variables.
+/// definitions of deterministic variables and user-defined ODE RHS expressions.
 pub fn any_reachable(model: &Model, roots: &[ExprId], pred: impl Fn(&ExprKind) -> bool) -> bool {
     any_reachable_outside(model, roots, None, pred)
 }
@@ -1149,7 +1159,7 @@ pub(crate) fn any_reachable_outside(
         {
             stack.extend(var.init);
         }
-        stack.extend(operands(&node.kind));
+        stack.extend(operands(model, &node.kind));
     }
     false
 }

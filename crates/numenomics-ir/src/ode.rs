@@ -54,6 +54,17 @@ pub(crate) struct JacobianEntry {
     pub(crate) at: u32,
 }
 
+/// Strategy used to evaluate the RHS Jacobian `df/dz` and `df/dtheta` for forward sensitivities.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RhsJacobian {
+    /// Fast path: sparse symbolic Jacobian nodes compiled directly into `rhs`.
+    Symbolic(Vec<JacobianEntry>),
+    /// General fallback: exact reverse-mode AD over `rhs` (`n_states` reverse passes per stage),
+    /// supporting arbitrary `UnOp`, `BinOp`, and `ArrayMap` ops (e.g. `CondBranch`, `Abs`,
+    /// `Max`/`Min`, `Hypot`, `MatMul`).
+    ReverseAd,
+}
+
 /// `dz/dt = f(t, z, theta)`, `z(t0) = z0`, as a map from `(z0, theta)` to `z(ts)`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Rk45 {
@@ -63,16 +74,16 @@ pub(crate) struct Rk45 {
     /// integrates sensitivities for exactly those, and they take part in the error control.
     pub(crate) active: [bool; 2],
     pub(crate) t0: f64,
-    /// Output times, ascending and after `t0`.
+    /// Output times, ascending and at or after `t0`.
     pub(crate) ts: Vec<f64>,
     pub(crate) rel_tol: f64,
     pub(crate) abs_tol: f64,
     /// Steps allowed between two output times.
     pub(crate) max_steps: usize,
-    /// Computes `f` and its Jacobian from the slots `t, z, theta`.
+    /// Computes `f` (and symbolic Jacobian when [`RhsJacobian::Symbolic`]) from slots `t, z, theta`.
     pub(crate) rhs: Program,
     pub(crate) derivatives: Vec<u32>,
-    pub(crate) jacobian: Vec<JacobianEntry>,
+    pub(crate) jacobian: RhsJacobian,
 }
 
 /// Right-hand side of the coupled system: `n` states, then the sensitivities of each state.
@@ -88,12 +99,14 @@ impl<'a> Coupled<'a> {
         let ns = ode.n_sens();
         ode.rhs.prepare(&mut scratch.program);
         scratch.program.vals[1 + n..][..theta.len()].copy_from_slice(theta);
-        // Pre-split Jacobian entries into branch-free state and parameter lists once per solve.
+        // Pre-split symbolic Jacobian entries into branch-free state and parameter lists once per solve.
         scratch.state_entries.clear();
         scratch.param_entries.clear();
-        if ns > 0 {
+        if ns > 0
+            && let RhsJacobian::Symbolic(entries) = &ode.jacobian
+        {
             let param_col_base = ns.saturating_sub(ode.n_params);
-            for e in &ode.jacobian {
+            for e in entries {
                 if e.arg < n {
                     scratch
                         .state_entries
@@ -115,25 +128,56 @@ impl<'a> Coupled<'a> {
         self.scratch.program.vals[0] = t;
         self.scratch.program.vals[1..=n].copy_from_slice(&x[..n]);
         self.ode.rhs.run(&mut self.scratch.program);
-        let vals = &self.scratch.program.vals;
-        for (d, &p) in dx[..n].iter_mut().zip(&self.ode.derivatives) {
-            *d = vals[p as usize];
+        {
+            let vals = &self.scratch.program.vals;
+            for (d, &p) in dx[..n].iter_mut().zip(&self.ode.derivatives) {
+                *d = vals[p as usize];
+            }
         }
         if ns == 0 {
             return;
         }
         let (sens, d_sens) = (&x[n..], &mut dx[n..]);
         d_sens.fill(0.0);
-        for &(dst_off, src_off, at) in &self.scratch.state_entries {
-            let v = vals[at];
-            let row = &mut d_sens[dst_off..dst_off + ns];
-            let src = &sens[src_off..src_off + ns];
-            for (d, &s) in row.iter_mut().zip(src) {
-                *d += v * s;
+        match &self.ode.jacobian {
+            RhsJacobian::Symbolic(_) => {
+                let vals = &self.scratch.program.vals;
+                for &(dst_off, src_off, at) in &self.scratch.state_entries {
+                    let v = vals[at];
+                    let row = &mut d_sens[dst_off..dst_off + ns];
+                    let src = &sens[src_off..src_off + ns];
+                    for (d, &s) in row.iter_mut().zip(src) {
+                        *d += v * s;
+                    }
+                }
+                for &(dst_idx, at) in &self.scratch.param_entries {
+                    d_sens[dst_idx] += vals[at];
+                }
             }
-        }
-        for &(dst_idx, at) in &self.scratch.param_entries {
-            d_sens[dst_idx] += vals[at];
+            RhsJacobian::ReverseAd => {
+                let param_col_base = ns.saturating_sub(self.ode.n_params);
+                for s in 0..n {
+                    self.ode.rhs.clear_adjoints(&mut self.scratch.program);
+                    self.scratch.program.adj[self.ode.derivatives[s] as usize] = 1.0;
+                    self.ode.rhs.reverse(&mut self.scratch.program);
+                    let adj = &self.scratch.program.adj;
+                    let row = &mut d_sens[s * ns..(s + 1) * ns];
+                    for j in 0..n {
+                        let v = adj[1 + j];
+                        if v != 0.0 {
+                            let src = &sens[j * ns..(j + 1) * ns];
+                            for (d, &sv) in row.iter_mut().zip(src) {
+                                *d += v * sv;
+                            }
+                        }
+                    }
+                    if self.ode.active[1] {
+                        for k in 0..self.ode.n_params {
+                            row[param_col_base + k] += adj[1 + n + k];
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -195,7 +239,8 @@ impl Rk45 {
 
     /// Validates solver parameters before stepping (`EXC-01` domain-boundary contract).
     fn validate_params(&self) -> bool {
-        if !(self.t0.is_finite()
+        if !(self.n_states > 0
+            && self.t0.is_finite()
             && !self.ts.is_empty()
             && self.rel_tol.is_finite()
             && self.rel_tol > 0.0
@@ -296,7 +341,7 @@ impl Rk45 {
             if !reached(t + dt, last) {
                 (dt, fresh) = (last - t, true);
             }
-            if steps == self.max_steps {
+            if !dt.is_finite() || dt <= 0.0 || steps == self.max_steps {
                 return false;
             }
             steps += 1;
@@ -340,6 +385,23 @@ impl Rk45 {
                 combine(x_new, x, FIFTH_ORDER.map(|b| h * b), [k1, k3, k4, k5, k6]);
                 f.eval_state_only(t + h, x_new, k7);
 
+                let stages_finite = x_new.iter().all(|v| v.is_finite())
+                    && k2.iter().all(|v| v.is_finite())
+                    && k3.iter().all(|v| v.is_finite())
+                    && k4.iter().all(|v| v.is_finite())
+                    && k5.iter().all(|v| v.is_finite())
+                    && k6.iter().all(|v| v.is_finite())
+                    && k7.iter().all(|v| v.is_finite());
+                if !stages_finite {
+                    dt *= 0.2;
+                    rejected += 1;
+                    if rejected == MAX_REJECTIONS || !(dt > 0.0 && dt.is_finite()) || !(t + dt > t)
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+
                 let e = ERROR_WEIGHTS.map(|b| h * b);
                 let h_abs = h.abs();
                 let mut error = 0.0_f64;
@@ -353,9 +415,7 @@ impl Rk45 {
                     let size = x[i].abs() + h_abs * k1[i].abs();
                     error = fmax_nan(error, diff.abs() / (self.abs_tol + self.rel_tol * size));
                 }
-                let stage_finite =
-                    x_new.iter().all(|v| v.is_finite()) && k7.iter().all(|v| v.is_finite());
-                if !error.is_finite() || error > 1.0 || !stage_finite {
+                if !error.is_finite() || error > 1.0 {
                     dt *= if error.is_finite() && error > 1.0 {
                         fmax_nan(0.9 * error.powf(-1.0 / 3.0), 0.2)
                     } else {
@@ -429,7 +489,7 @@ impl Rk45 {
                 // Finish exactly on the last output time.
                 (dt, fresh) = (last - t, true);
             }
-            if steps == self.max_steps {
+            if !dt.is_finite() || dt <= 0.0 || steps == self.max_steps {
                 return false;
             }
             steps += 1;
@@ -474,6 +534,23 @@ impl Rk45 {
                 combine(x_new, x, FIFTH_ORDER.map(|b| h * b), [k1, k3, k4, k5, k6]);
                 f.eval(t + h, x_new, k7);
 
+                let stages_finite = x_new.iter().all(|v| v.is_finite())
+                    && k2.iter().all(|v| v.is_finite())
+                    && k3.iter().all(|v| v.is_finite())
+                    && k4.iter().all(|v| v.is_finite())
+                    && k5.iter().all(|v| v.is_finite())
+                    && k6.iter().all(|v| v.is_finite())
+                    && k7.iter().all(|v| v.is_finite());
+                if !stages_finite {
+                    dt *= 0.2;
+                    rejected += 1;
+                    if rejected == MAX_REJECTIONS || !(dt > 0.0 && dt.is_finite()) || !(t + dt > t)
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+
                 let e = ERROR_WEIGHTS.map(|b| h * b);
                 let h_abs = h.abs();
                 let mut error = 0.0_f64;
@@ -487,9 +564,7 @@ impl Rk45 {
                     let size = x[i].abs() + h_abs * k1[i].abs();
                     error = fmax_nan(error, diff.abs() / (self.abs_tol + self.rel_tol * size));
                 }
-                let stage_finite =
-                    x_new.iter().all(|v| v.is_finite()) && k7.iter().all(|v| v.is_finite());
-                if !error.is_finite() || error > 1.0 || !stage_finite {
+                if !error.is_finite() || error > 1.0 {
                     dt *= if error.is_finite() && error > 1.0 {
                         fmax_nan(0.9 * error.powf(-1.0 / 3.0), 0.2)
                     } else {
@@ -626,7 +701,7 @@ mod tests {
             max_steps,
             rhs,
             derivatives,
-            jacobian,
+            jacobian: RhsJacobian::Symbolic(jacobian),
         }
     }
 
@@ -663,15 +738,17 @@ mod tests {
             max_steps,
             rhs,
             derivatives: roots[..n].iter().map(|&r| at(r)).collect(),
-            jacobian: entries
-                .iter()
-                .zip(&roots[n..])
-                .map(|(&(state, arg), &d)| JacobianEntry {
-                    state,
-                    arg,
-                    at: at(d),
-                })
-                .collect(),
+            jacobian: RhsJacobian::Symbolic(
+                entries
+                    .iter()
+                    .zip(&roots[n..])
+                    .map(|(&(state, arg), &d)| JacobianEntry {
+                        state,
+                        arg,
+                        at: at(d),
+                    })
+                    .collect(),
+            ),
         }
     }
 
@@ -701,15 +778,17 @@ mod tests {
             max_steps,
             rhs,
             derivatives: vec![pos[roots[0] as usize]],
-            jacobian: entries
-                .iter()
-                .zip(&roots[1..])
-                .map(|(&(state, arg), &d)| JacobianEntry {
-                    state,
-                    arg,
-                    at: pos[d as usize],
-                })
-                .collect(),
+            jacobian: RhsJacobian::Symbolic(
+                entries
+                    .iter()
+                    .zip(&roots[1..])
+                    .map(|(&(state, arg), &d)| JacobianEntry {
+                        state,
+                        arg,
+                        at: pos[d as usize],
+                    })
+                    .collect(),
+            ),
         }
     }
 
@@ -962,15 +1041,17 @@ mod tests {
             max_steps: 200,
             rhs,
             derivatives: vec![pos[roots[0] as usize]],
-            jacobian: entries
-                .iter()
-                .zip(&roots[1..])
-                .map(|(&(state, arg_idx), &d)| JacobianEntry {
-                    state,
-                    arg: arg_idx,
-                    at: pos[d as usize],
-                })
-                .collect(),
+            jacobian: RhsJacobian::Symbolic(
+                entries
+                    .iter()
+                    .zip(&roots[1..])
+                    .map(|(&(state, arg_idx), &d)| JacobianEntry {
+                        state,
+                        arg: arg_idx,
+                        at: pos[d as usize],
+                    })
+                    .collect(),
+            ),
         };
         let mut dout = vec![0.0; domain_ode.n_out()];
         let mut dwf = vec![0.0; domain_ode.n_work()];
@@ -1009,6 +1090,312 @@ mod tests {
         assert_eq!(
             out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             val_first.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn compiled_ode_rhs_symbolic_and_reverse_ad_match_exact_and_fd() {
+        use crate::DensityScratch;
+        use crate::density_builder::{BranchCmp, NativeDensityBuilder};
+        use crate::graph::UnOp;
+
+        // 1. Symbolic path with AssertPosFinite + LogAddExp (division-guarded Michaelis-Menten).
+        let rhs_b = NativeDensityBuilder::over_reals(1 + 1 + 2);
+        let z = Expr::slot(1);
+        let vm = Expr::slot(2);
+        let km = Expr::slot(3);
+        let denom = km + z.clone();
+        let dz = denom.clone().abs().apply(UnOp::AssertPosFinite) - vm * z / denom;
+        let compiled_sym = rhs_b.finish_ode_rhs(1, 2, [true, true], &[dz]).unwrap();
+        assert!(compiled_sym.uses_symbolic_jacobian());
+
+        let mut outer = NativeDensityBuilder::over_reals(3);
+        let sol = outer
+            .rk45_compiled(
+                0.0,
+                vec![0.25, 0.5, 1.5],
+                1e-13,
+                1e-14,
+                200_000,
+                &[Expr::slot(0)],
+                &[Expr::slot(1), Expr::slot(2)],
+                compiled_sym,
+            )
+            .unwrap();
+        let obj = Expr::c(0.4) * sol[0].clone() - Expr::c(0.7) * sol[1].clone()
+            + Expr::c(1.1) * sol[2].clone();
+        outer.add_log_density(&obj).unwrap();
+        let dens = outer.finish().unwrap();
+
+        let q = [2.5, 1.2, 0.8];
+        let mut sc = DensityScratch::default();
+        let mut grad = [0.0; 3];
+        let val = dens.log_density_grad(&q, &mut grad, &mut sc);
+        assert!(val.is_finite());
+
+        // Verify against 4th-order central finite differences to < 1e-10.
+        let h = 1e-4;
+        for k in 0..3 {
+            let mut qp1 = q;
+            let mut qm1 = q;
+            let mut qp2 = q;
+            let mut qm2 = q;
+            qp1[k] += h;
+            qm1[k] -= h;
+            qp2[k] += 2.0 * h;
+            qm2[k] -= 2.0 * h;
+            let fd = (-dens.log_density(&qp2, &mut sc) + 8.0 * dens.log_density(&qp1, &mut sc)
+                - 8.0 * dens.log_density(&qm1, &mut sc)
+                + dens.log_density(&qm2, &mut sc))
+                / (12.0 * h);
+            assert!(
+                (grad[k] - fd).abs() < 1e-10 * (1.0 + fd.abs()),
+                "symbolic MM coord {k}: grad={:.14} fd={fd:.14}",
+                grad[k]
+            );
+        }
+
+        // 2. Reverse-AD fallback path triggered by CondBranch (`select`) + `abs`.
+        // Use a C^1-smooth conditional + quadratic `|v|*v` drag (no mid-step jump discontinuity)
+        // so both ODE integration and 4th-order central FD agree to < 1e-10.
+        let mut rhs_rb = NativeDensityBuilder::over_reals(1 + 2 + 2);
+        let t = Expr::slot(0);
+        let x = Expr::slot(1);
+        let v = Expr::slot(2);
+        let omega = Expr::slot(3);
+        let drag = Expr::slot(4);
+        let drive = rhs_rb
+            .cond_branch(
+                BranchCmp::Lt,
+                t.clone(),
+                Expr::c(2.0),
+                &[omega.clone(), t],
+                &[Expr::c(0.5) * Expr::slot(0) * Expr::slot(1).apply(UnOp::Cos)],
+                &[Expr::c(0.0)],
+            )
+            .unwrap()
+            .pop()
+            .unwrap();
+        let dv = -(omega.square()) * x - drag * v.clone().abs() * v.clone() + drive;
+        let compiled_rev = rhs_rb.finish_ode_rhs(2, 2, [true, true], &[v, dv]).unwrap();
+        assert!(!compiled_rev.uses_symbolic_jacobian());
+
+        let mut outer_r = NativeDensityBuilder::over_reals(4);
+        let sol_r = outer_r
+            .rk45_compiled(
+                0.0,
+                vec![0.2, 0.4, 1.2],
+                1e-13,
+                1e-14,
+                200_000,
+                &[Expr::slot(0), Expr::slot(1)],
+                &[Expr::slot(2), Expr::slot(3)],
+                compiled_rev,
+            )
+            .unwrap();
+        let weights = [0.2, -0.3, 0.7, -0.5, 1.1, 0.4];
+        let mut obj_r = Expr::c(0.0);
+        for (s, &w) in sol_r.iter().zip(&weights) {
+            obj_r = obj_r + Expr::c(w) * s.clone();
+        }
+        outer_r.add_log_density(&obj_r).unwrap();
+        let dens_r = outer_r.finish().unwrap();
+
+        let qr = [1.2, -0.4, 1.5, 0.35];
+        let mut grad_r = [0.0; 4];
+        let val_r = dens_r.log_density_grad(&qr, &mut grad_r, &mut sc);
+        assert!(val_r.is_finite());
+        for k in 0..4 {
+            let mut qp1 = qr;
+            let mut qm1 = qr;
+            let mut qp2 = qr;
+            let mut qm2 = qr;
+            qp1[k] += h;
+            qm1[k] -= h;
+            qp2[k] += 2.0 * h;
+            qm2[k] -= 2.0 * h;
+            let fd = (-dens_r.log_density(&qp2, &mut sc) + 8.0 * dens_r.log_density(&qp1, &mut sc)
+                - 8.0 * dens_r.log_density(&qm1, &mut sc)
+                + dens_r.log_density(&qm2, &mut sc))
+                / (12.0 * h);
+            assert!(
+                (grad_r[k] - fd).abs() < 1e-10 * (1.0 + fd.abs()),
+                "reverse-AD coord {k}: grad={:.14} fd={fd:.14}",
+                grad_r[k]
+            );
+        }
+    }
+
+    #[test]
+    fn rk45_fast_log_decay_recovers_from_stage_nan_and_guards_invalid_configs() {
+        use crate::DensityScratch;
+        use crate::density_builder::NativeDensityBuilder;
+        use crate::graph::UnOp;
+
+        // `y' = -k * y * log(y)` with `k = 10`, `y0 = 4.0`: initial trial step `h = 0.1`
+        // overshoots stage 4 to `y < 0`, producing `NaN` from `AssertPosFinite + ln`.
+        // The step controller must reject the non-finite stage, shrink `dt`, and match
+        // exact `y(t) = exp(ln(y0) * exp(-k * t))` and its exact sensitivity.
+        let rhs_b = NativeDensityBuilder::over_reals(1 + 1 + 1);
+        let y = Expr::slot(1);
+        let k = Expr::slot(2);
+        let dy = y.clone().apply(UnOp::AssertPosFinite) - k * y.clone() * y.ln();
+        let compiled = rhs_b.finish_ode_rhs(1, 1, [true, true], &[dy]).unwrap();
+
+        let ts = vec![0.05, 0.25, 0.5];
+        let mut outer = NativeDensityBuilder::over_reals(2);
+        let sol = outer
+            .rk45_compiled(
+                0.0,
+                ts.clone(),
+                1e-12,
+                1e-13,
+                100_000,
+                &[Expr::slot(0)],
+                &[Expr::slot(1)],
+                compiled.clone(),
+            )
+            .unwrap();
+        let obj = sol[0].clone() + sol[1].clone() + sol[2].clone();
+        outer.add_log_density(&obj).unwrap();
+        let dens = outer.finish().unwrap();
+
+        let (y0, kv) = (4.0_f64, 10.0_f64);
+        let mut sc = DensityScratch::default();
+        let mut grad = [0.0; 2];
+        let got_val = dens.log_density_grad(&[y0, kv], &mut grad, &mut sc);
+        let mut exact_val = 0.0;
+        let mut exact_dy0 = 0.0;
+        let mut exact_dk = 0.0;
+        for &t in &ts {
+            let e = (-kv * t).exp();
+            let yt = (y0.ln() * e).exp();
+            exact_val += yt;
+            exact_dy0 += yt * e / y0;
+            exact_dk += -yt * t * y0.ln() * e;
+        }
+        assert!(
+            (got_val - exact_val).abs() < 1e-10,
+            "fast log decay val: got={got_val:.14} exact={exact_val:.14}"
+        );
+        assert!(
+            (grad[0] - exact_dy0).abs() < 1e-10,
+            "fast log decay d/dy0: got={:.14} exact={exact_dy0:.14}",
+            grad[0]
+        );
+        assert!(
+            (grad[1] - exact_dk).abs() < 1e-10,
+            "fast log decay d/dk: got={:.14} exact={exact_dk:.14}",
+            grad[1]
+        );
+
+        // Domain violation at t0 (y0 = -1.0 -> k1 is immediately NaN): returns -inf, zeroed grad.
+        let mut bad_grad = [123.0; 2];
+        let bad_val = dens.log_density_grad(&[-1.0, kv], &mut bad_grad, &mut sc);
+        assert!(bad_val.is_infinite() && bad_val.is_sign_negative());
+        assert_eq!(bad_grad, [0.0, 0.0]);
+
+        // Empty `ts` and `ts[0] <= t0` are rejected at build time (`EXC-01` Stan contract).
+        let mut inv_b = NativeDensityBuilder::over_reals(2);
+        assert!(
+            inv_b
+                .rk45_compiled(
+                    0.0,
+                    vec![],
+                    1e-10,
+                    1e-12,
+                    100,
+                    &[Expr::slot(0)],
+                    &[Expr::slot(1)],
+                    compiled.clone(),
+                )
+                .is_err()
+        );
+        assert!(
+            inv_b
+                .rk45_compiled(
+                    0.0,
+                    vec![0.0, 0.5],
+                    1e-10,
+                    1e-12,
+                    100,
+                    &[Expr::slot(0)],
+                    &[Expr::slot(1)],
+                    compiled.clone(),
+                )
+                .is_err()
+        );
+
+        // Invalid tolerances / times rejected cleanly at build time.
+        assert!(
+            inv_b
+                .rk45_compiled(
+                    0.0,
+                    vec![-0.1],
+                    1e-10,
+                    1e-12,
+                    100,
+                    &[Expr::slot(0)],
+                    &[Expr::slot(1)],
+                    compiled.clone(),
+                )
+                .is_err()
+        );
+        assert!(
+            inv_b
+                .rk45_compiled(
+                    0.0,
+                    vec![1.0, 0.5],
+                    1e-10,
+                    1e-12,
+                    100,
+                    &[Expr::slot(0)],
+                    &[Expr::slot(1)],
+                    compiled.clone(),
+                )
+                .is_err()
+        );
+        assert!(
+            inv_b
+                .rk45_compiled(
+                    0.0,
+                    vec![1.0],
+                    0.0,
+                    1e-12,
+                    100,
+                    &[Expr::slot(0)],
+                    &[Expr::slot(1)],
+                    compiled.clone(),
+                )
+                .is_err()
+        );
+        assert!(
+            inv_b
+                .rk45_compiled(
+                    0.0,
+                    vec![1.0],
+                    1e-10,
+                    -1.0,
+                    100,
+                    &[Expr::slot(0)],
+                    &[Expr::slot(1)],
+                    compiled.clone(),
+                )
+                .is_err()
+        );
+        assert!(
+            inv_b
+                .rk45_compiled(
+                    0.0,
+                    vec![1.0],
+                    1e-10,
+                    1e-12,
+                    0,
+                    &[Expr::slot(0)],
+                    &[Expr::slot(1)],
+                    compiled,
+                )
+                .is_err()
         );
     }
 
