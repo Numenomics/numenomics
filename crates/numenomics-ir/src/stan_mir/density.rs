@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::array_map::{ArrayMap, CmpOp, CondBranch, ConstMatrix, packed};
 use crate::compiled_density::DensityBuilder;
 use crate::graph::{Expr, FactorKind, UnOp};
-use crate::ode::{JacobianEntry, Rk45};
+use crate::ode::{JacobianEntry, RhsJacobian, Rk45};
 use crate::program::ProgramBuilder;
 
 use super::{
@@ -889,7 +889,7 @@ impl Exec {
             max_steps: max_steps as usize,
             rhs,
             derivatives,
-            jacobian,
+            jacobian: RhsJacobian::Symbolic(jacobian),
         };
         let args = [&z0.data[..], &theta.data].concat();
         Ok(Tensor {

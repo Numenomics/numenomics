@@ -5,7 +5,7 @@
 use crate::array_map::{ArrayMap, CmpOp, CondBranch, ConstMatrix, packed};
 use crate::compiled_density::{CompiledDensity, DensityBuilder};
 use crate::graph::{Expr, FactorKind};
-use crate::ode::{JacobianEntry, Rk45};
+use crate::ode::{JacobianEntry, RhsJacobian, Rk45};
 use crate::program::{Program, ProgramBuilder, ProgramScratch};
 
 /// Comparison operator for conditional branches in [`NativeDensityBuilder`].
@@ -88,6 +88,39 @@ impl CompiledVectorMap {
     pub fn eval(&self, inputs: &[f64], out: &mut [f64]) {
         let mut scratch = ProgramScratch::default();
         self.eval_with_scratch(inputs, out, &mut scratch);
+    }
+}
+
+/// Compiled ODE right-hand side `f(t, z, theta)` over `1 + n_states + n_params` slots
+/// (`[t, z_0..z_{n-1}, theta_0..theta_{p-1}]`), paired with its compiled state derivatives
+/// and forward-sensitivity Jacobian strategy (symbolic or exact reverse-mode AD).
+#[derive(Clone, Debug)]
+pub struct CompiledOdeRhs {
+    n_states: usize,
+    n_params: usize,
+    program: Program,
+    derivatives: Vec<u32>,
+    jacobian: RhsJacobian,
+}
+
+impl CompiledOdeRhs {
+    /// Number of state components `n_states`.
+    #[must_use]
+    pub const fn n_states(&self) -> usize {
+        self.n_states
+    }
+
+    /// Number of captured ODE parameters `n_params`.
+    #[must_use]
+    pub const fn n_params(&self) -> usize {
+        self.n_params
+    }
+
+    /// `true` iff sensitivities use the fast compiled symbolic Jacobian rather than
+    /// the general reverse-mode AD fallback.
+    #[must_use]
+    pub const fn uses_symbolic_jacobian(&self) -> bool {
+        matches!(self.jacobian, RhsJacobian::Symbolic(_))
     }
 }
 
@@ -438,7 +471,90 @@ impl NativeDensityBuilder {
             max_steps,
             rhs,
             derivatives,
-            jacobian,
+            jacobian: RhsJacobian::Symbolic(jacobian),
+        };
+        let mut args = Vec::with_capacity(n_states + n_params);
+        args.extend_from_slice(z0);
+        args.extend_from_slice(theta);
+        self.inner.call(ArrayMap::Rk45(Box::new(ode)), &args)
+    }
+
+    /// Non-stiff Dormand-Prince RK45 initial-value ODE solver with forward sensitivities
+    /// from a pre-compiled [`CompiledOdeRhs`] (built via [`Self::finish_ode_rhs`]).
+    ///
+    /// Returns `ts.len() * n_states` outputs ordered by time major (`out[t * n_states + s]`).
+    ///
+    /// # Errors
+    /// Returns an error string if dimensions, times, or tolerances are invalid or compilation fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rk45_compiled(
+        &mut self,
+        t0: f64,
+        ts: Vec<f64>,
+        rel_tol: f64,
+        abs_tol: f64,
+        max_steps: usize,
+        z0: &[Expr],
+        theta: &[Expr],
+        rhs: CompiledOdeRhs,
+    ) -> Result<Vec<Expr>, String> {
+        let n_states = z0.len();
+        let n_params = theta.len();
+        if n_states == 0 || rhs.n_states != n_states || rhs.n_params != n_params {
+            return Err(format!(
+                "rk45_compiled dimension mismatch: z0={n_states}, theta={n_params}, rhs=({}, {})",
+                rhs.n_states, rhs.n_params
+            ));
+        }
+        if !t0.is_finite() {
+            return Err(format!("rk45_compiled non-finite t0: {t0}"));
+        }
+        if ts.is_empty() {
+            return Err("rk45_compiled time grid ts must be non-empty".to_owned());
+        }
+        for (i, &t) in ts.iter().enumerate() {
+            let prev = if i == 0 { t0 } else { ts[i - 1] };
+            let valid_order = if i == 0 { t > prev } else { t >= prev };
+            if !(t.is_finite() && valid_order) {
+                return Err(format!(
+                    "rk45_compiled ts[{i}]={t} must be finite and {} {prev}",
+                    if i == 0 {
+                        "strictly greater than"
+                    } else {
+                        "greater than or equal to"
+                    }
+                ));
+            }
+        }
+        if !rel_tol.is_finite() || rel_tol <= 0.0 {
+            return Err(format!(
+                "rk45_compiled rel_tol must be finite and > 0, got {rel_tol}"
+            ));
+        }
+        if !abs_tol.is_finite() || abs_tol <= 0.0 {
+            return Err(format!(
+                "rk45_compiled abs_tol must be finite and > 0, got {abs_tol}"
+            ));
+        }
+        if max_steps == 0 {
+            return Err("rk45_compiled max_steps must be >= 1".to_owned());
+        }
+        let active = [
+            z0.iter().any(|e| e.as_const().is_none()),
+            theta.iter().any(|e| e.as_const().is_none()),
+        ];
+        let ode = Rk45 {
+            n_states,
+            n_params,
+            active,
+            t0,
+            ts,
+            rel_tol,
+            abs_tol,
+            max_steps,
+            rhs: rhs.program,
+            derivatives: rhs.derivatives,
+            jacobian: rhs.jacobian,
         };
         let mut args = Vec::with_capacity(n_states + n_params);
         args.extend_from_slice(z0);
@@ -452,6 +568,103 @@ impl NativeDensityBuilder {
     /// Returns an error string if finalization fails.
     pub fn finish(self) -> Result<CompiledDensity, String> {
         self.inner.finish()
+    }
+
+    /// Finalize a factor-free builder over `1 + n_states + n_params` slots
+    /// (`[t, z_0..z_{n-1}, theta_0..theta_{p-1}]`) into a [`CompiledOdeRhs`] for
+    /// [`Self::rk45_compiled`].
+    ///
+    /// Attempts symbolic Jacobian differentiation via `ProgramBuilder::gradient` first for
+    /// zero-overhead single-pass sensitivity evaluation, and falls back seamlessly to exact
+    /// reverse-mode AD over the RHS program when the RHS contains operations without symbolic
+    /// derivatives (e.g., `select`/`CondBranch`, `abs`, `max`/`min`, `mat_mul`, `hypot`).
+    ///
+    /// # Errors
+    /// Returns an error string if dimensions mismatch, any factor was added, or lowering fails.
+    pub fn finish_ode_rhs(
+        self,
+        n_states: usize,
+        n_params: usize,
+        active: [bool; 2],
+        rhs_outputs: &[Expr],
+    ) -> Result<CompiledOdeRhs, String> {
+        let expected_dim = 1 + n_states + n_params;
+        if n_states == 0 || self.dim != expected_dim || rhs_outputs.len() != n_states {
+            return Err(format!(
+                "finish_ode_rhs dimension mismatch: builder dim={}, expected {expected_dim}, rhs_outputs={} vs n_states={n_states}",
+                self.dim,
+                rhs_outputs.len()
+            ));
+        }
+        let mut pb = self.inner.into_program()?;
+        let mut roots = Vec::with_capacity(n_states);
+        for e in rhs_outputs {
+            roots.push(pb.expr(e)?);
+        }
+        if !active[0] && !active[1] {
+            let (program, pos) = pb.finish(&roots);
+            let derivatives = roots.iter().map(|&r| pos[r as usize]).collect();
+            return Ok(CompiledOdeRhs {
+                n_states,
+                n_params,
+                program,
+                derivatives,
+                jacobian: RhsJacobian::Symbolic(Vec::new()),
+            });
+        }
+        let mut sym_pb = pb.clone();
+        let args: Vec<u32> = (1..=n_states + n_params).map(|s| sym_pb.slot(s)).collect();
+        let mut sym_roots = roots.clone();
+        let mut entries = Vec::new();
+        let mut sym_ok = true;
+        for state in 0..n_states {
+            if let Ok(g) = sym_pb.gradient(sym_roots[state], &args) {
+                for (arg, d) in g.into_iter().enumerate() {
+                    if let Some(d) = d
+                        && (arg < n_states || active[1])
+                    {
+                        entries.push((state, arg));
+                        sym_roots.push(d);
+                    }
+                }
+            } else {
+                sym_ok = false;
+                break;
+            }
+        }
+        if sym_ok {
+            let (program, pos) = sym_pb.finish(&sym_roots);
+            let derivatives = sym_roots[..n_states]
+                .iter()
+                .map(|&r| pos[r as usize])
+                .collect();
+            let jacobian = entries
+                .iter()
+                .zip(&sym_roots[n_states..])
+                .map(|(&(state, arg), &d)| JacobianEntry {
+                    state,
+                    arg,
+                    at: pos[d as usize],
+                })
+                .collect();
+            Ok(CompiledOdeRhs {
+                n_states,
+                n_params,
+                program,
+                derivatives,
+                jacobian: RhsJacobian::Symbolic(jacobian),
+            })
+        } else {
+            let (program, pos) = pb.finish(&roots);
+            let derivatives = roots.iter().map(|&r| pos[r as usize]).collect();
+            Ok(CompiledOdeRhs {
+                n_states,
+                n_params,
+                program,
+                derivatives,
+                jacobian: RhsJacobian::ReverseAd,
+            })
+        }
     }
 
     /// Finalize a factor-free builder into a [`CompiledVectorMap`] evaluating `outputs`.

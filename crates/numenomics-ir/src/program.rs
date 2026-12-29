@@ -1574,8 +1574,16 @@ impl ProgramBuilder {
             }
             let mut parts: Vec<(u32, u32)> = Vec::with_capacity(2);
             match self.node(id) {
-                TNode::Const(_) | TNode::Slot(_) | TNode::Hole => {}
+                TNode::Const(_) | TNode::Hole => {}
+                TNode::Slot(_) => {
+                    if self.call_index_of(id).is_some() {
+                        return Err("no symbolic derivative of ArrayMap call".into());
+                    }
+                }
                 TNode::Un(op, x) => {
+                    if matches!(op, UnOp::AssertPosFinite | UnOp::PowI(0)) {
+                        continue;
+                    }
                     let one = self.constant(1.0);
                     let d = match op {
                         UnOp::Neg => self.constant(-1.0),
@@ -1615,7 +1623,10 @@ impl ProgramBuilder {
                             let q = self.bin(BinOp::Sub, one, id);
                             self.bin(BinOp::Mul, id, q)
                         }
-                        UnOp::AssertPosFinite => self.constant(0.0),
+                        UnOp::LogSigmoid => {
+                            let neg_x = self.un(UnOp::Neg, x);
+                            self.un(UnOp::Sigmoid, neg_x)
+                        }
                         op => return Err(format!("no symbolic derivative of {op:?}")),
                     };
                     parts.push((x, self.bin(BinOp::Mul, g, d)));
@@ -1631,6 +1642,14 @@ impl ProgramBuilder {
                         let ga = self.bin(BinOp::Div, g, b);
                         let gv = self.bin(BinOp::Mul, ga, id);
                         parts.extend([(a, ga), (b, self.un(UnOp::Neg, gv))]);
+                    }
+                    BinOp::LogAddExp => {
+                        let amb = self.bin(BinOp::Sub, a, b);
+                        let bma = self.bin(BinOp::Sub, b, a);
+                        let sa = self.un(UnOp::Sigmoid, amb);
+                        let sb = self.un(UnOp::Sigmoid, bma);
+                        parts.push((a, self.bin(BinOp::Mul, g, sa)));
+                        parts.push((b, self.bin(BinOp::Mul, g, sb)));
                     }
                     op => return Err(format!("no symbolic derivative of {op:?}")),
                 },
