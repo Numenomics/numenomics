@@ -200,8 +200,12 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "import-stan",
         about: "Translate Stan or brms source to `.num`",
-        synopsis: "<file.stan> [--model <name>] [--module <name>] [--json]",
+        synopsis: "<file.stan> [-o|--out <file.num>] [--model <name>] [--module <name>] [--json]",
         options: &[
+            (
+                "-o, --out <file.num>",
+                "Write translated `.num` source to a file (default stdout)",
+            ),
             (
                 "--model <name>",
                 "Name of the new model (default imported_model)",

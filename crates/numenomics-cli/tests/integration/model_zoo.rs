@@ -488,6 +488,30 @@ fn import_stan_writes_a_model_that_checks() {
     assert_eq!(checked["model"], "plain");
     assert_eq!(checked["model_hash"], doc["model_hash"]);
 
+    let written_short = case
+        .run("import-stan @m.stan -o @out/short.num --model plain --module demo.plain")
+        .expect("import-stan -o");
+    assert!(written_short.contains("Wrote plain"), "{written_short}");
+    assert_eq!(
+        fs::read_to_string(case.dir.join("out/short.num")).expect("read -o file"),
+        source
+    );
+    let checked_short = case.json("check @out/short.num --json");
+    assert_eq!(checked_short["model_hash"], doc["model_hash"]);
+
+    let written_long_json = case
+        .json("import-stan @m.stan --out @out/long.num --model plain --module demo.plain --json");
+    assert_eq!(written_long_json["ok"], true);
+    assert_eq!(written_long_json["model"], "plain");
+    assert_eq!(
+        written_long_json["out"],
+        case.dir.join("out/long.num").display().to_string()
+    );
+    assert_eq!(
+        fs::read_to_string(case.dir.join("out/long.num")).expect("read --out file"),
+        source
+    );
+
     let default = case.json("import-stan @m.stan --json");
     assert_eq!(default["model"], "imported_model");
     let (tool, _) = call_tool("num_import_stan", &json!({ "source": STAN }));

@@ -6,7 +6,9 @@ Every production crate (`numenomics-core`, `numenomics-algo`, `numenomics-cascad
 
 ## Verified Modules
 
-| Module |Anneal Spec | Contract |
+All 16 modules (24 proof units covering every function of the crate) are verified in [`proofs/verify.sh`](proofs/verify.sh) alongside 29 seeded mutant rejections.
+
+| Module | Anneal Spec | Contract |
 | :--- | :--- | :--- |
 | [`src/stage.rs`](src/stage.rs) | [`proofs/stage/Spec.lean`](proofs/stage/Spec.lean) | 32-bit `(stage, local_id)` packing and injectivity for tags $< 2^{12}$ and IDs $< 2^{20}$ |
 | [`src/cascade.rs`](src/cascade.rs) | [`proofs/cascade/Spec.lean`](proofs/cascade/Spec.lean) | Cascade DEO parity edge counts, discovery reserve, Stage-0 fallback allowance, and monotonic stop latch |

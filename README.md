@@ -213,6 +213,45 @@ let prepared = NutsPlan::new(4, 250, 500, 42).prepare_parallel(&oracle, &Executi
 let result = run_nuts_plan_parallel(prepared, &NutsConfig::default())?;
 ```
 
+## Verify It Yourself & Independent Auditability
+
+Every mathematical claim, compiler rewrite, and benchmark number in Numenomics is backed by public artifacts you can inspect or re-run directly:
+
+- **Methods & Papers ([papers.numenomics.com](https://papers.numenomics.com/)):**
+  - [Paper 23 — Cascade](https://papers.numenomics.com/html/23-cascade.html) (structural program analysis, conditional-Gaussian marginalization, and adaptive HMC)
+  - [Paper 18 — Split-Reference Evaluation](https://papers.numenomics.com/html/18-split-reference-evaluation.html) (`Bias-ESS`, formal auditing, and adversarial sampler evaluation)
+  - [Paper 24 — Methodology Report](https://papers.numenomics.com/html/24-numenomics-methodology-report.html) (proof-first, zero-trust, human-steered verification methodology)
+  - [Paper 15 — Cascade Engineering Report](https://papers.numenomics.com/html/15-cascade.html) (budgeted posterior inference and coupled final moves)
+  - [Paper 07 — Compiler Reparameterization](https://papers.numenomics.com/html/07-compiler-reparam-hmc.html) (white-box compiler-pass reparameterization and local flattening for HMC)
+- **Formal Verification & TCB:**
+  - [`pudding/TRUSTED.md`](https://github.com/Numenomics/pudding/blob/main/TRUSTED.md) — explicit Trusted Computing Base for Lean `v4.37.0`, 2,984 audited declarations (444 comparator-pinned theorems + 2,540 audited declarations), and `--paranoid` multi-kernel replay across 6 independent checkers (`Lean default`, `Lean paranoid`, `lean4lean`, `nanoda`, `con-leche`, `con-ron`)
+  - [`crates/numenomics-kernels/README.md`](crates/numenomics-kernels/README.md) — `#![no_std]` primitives verified directly from compiled Rust MIR with `cargo-anneal` (24 proof units across all 16 modules + 29 seeded mutant rejections in [`proofs/verify.sh`](crates/numenomics-kernels/proofs/verify.sh)) and Miri UB / Tree Borrows checks
+  - [Compiler Certificates](https://numenomics.com/docs/compiler/certificates/) — Pass 0–6 structural certificates, `numenomics-cert` replay verifier, and zero-shared-kernel Reference Interpreter differential auditing
+- **Independent Benchmarks & Parity Receipts:**
+  - [Evaluation Dashboard](https://eval.numenomics.com/) and raw release JSON ([`v0.8.0.json`](https://eval.numenomics.com/data/releases/v0.8.0.json))
+  - [APIN Benchmark Suite](https://apin.numenomics.com/) and model-level parity receipts ([`parity_receipts.json`](https://github.com/Numenomics/apin/blob/main/models/num/parity_receipts.json))
+
+### Audit an arbitrary `.stan` model locally
+
+```bash
+# 1. Translate Stan to canonical .num (zero C++ / stanc3 required), inspect
+#    certified rewrites, and verify Bayes factorization + gradients against
+#    the zero-shared-kernel Reference Interpreter:
+numenomics import-stan my_model.stan -o my_model.num
+numenomics explain my_model.num --data data.json
+numenomics audit my_model.num --data data.json --receipt --json
+
+# 2. Run Cascade directly against a BridgeStan-compiled .so oracle:
+cargo run --profile dist -p numenomics-engine --bin stan_bench -- \
+  --engine cascade --stan-lib my_model_model.so --stan-data data.json \
+  --n-chains 4 --n-draws 1000 --seed 42 --json-out cascade_draws.json
+
+# 3. Or benchmark the zero-stanc importer with explicit parity probes:
+cargo run --profile dist -p numenomics-engine --bin num_bench -- \
+  --stan-import my_model.stan --data data.json \
+  --probe-parity probes.json --n-chains 4 --n-draws 1000 --seed 42
+```
+
 ## Workspace crates
 
 | Crate | Role |

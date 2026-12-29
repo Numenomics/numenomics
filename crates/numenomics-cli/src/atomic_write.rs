@@ -123,7 +123,10 @@ fn replace(
     temp_prefix: &str,
     bytes: &[u8],
 ) -> io::Result<()> {
-    let dir = target.parent().unwrap_or_else(|| Path::new(""));
+    let dir = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
     fs::create_dir_all(dir)?;
     let (temp, mut file) = create_temp(dir, temp_prefix)?;
     let written = (|| {

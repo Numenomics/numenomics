@@ -181,13 +181,13 @@ Older JSON reports keep the observed meeting times. Loading a saved empirical ze
 
 ### Worker CLI (`numenomics-worker`)
 
-`numenomics-worker` runs Cascade over `apin` Broker v1/v2 sockets and BridgeStan shared libraries:
+`numenomics-worker` runs Cascade over `apin` Broker v1/v2 sockets and BridgeStan shared libraries. Use `--release` (`./target/release/numenomics-worker`) for fast local iteration, or `--profile dist` (`./target/dist/numenomics-worker`, `lto = "thin"`, `codegen-units = 1`) for official bake-off and distribution binaries:
 
 ```bash
-cargo build --release -p numenomics-engine --bin numenomics-worker
+cargo build --profile dist -p numenomics-engine --bin numenomics-worker
 
 # BridgeStan shared library (defaults to Cascade v0.8; pass `--stan-file` for Layer-2 white-box IR, or `--arm v05` for Cascade v0.5)
-./target/release/numenomics-worker \
+./target/dist/numenomics-worker \
   --bridgestan-so path/to/model_model.so \
   --stan-file path/to/model.stan \
   --data data.json \
@@ -198,7 +198,7 @@ cargo build --release -p numenomics-engine --bin numenomics-worker
   --out draws_v2.bin
 
 # APIN broker mode (defaults to --arm cascade; pass --arm v05 for Cascade v0.5)
-./target/release/numenomics-worker --broker-fd 3 --dim 10
+./target/dist/numenomics-worker --broker-fd 3 --dim 10
 ```
 
 ## Extended Rust examples
