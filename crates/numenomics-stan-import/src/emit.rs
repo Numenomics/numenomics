@@ -371,7 +371,9 @@ pub(crate) fn emit_num(
             names: BTreeMap::new(),
             dims,
             functions: program.functions.clone(),
+            overloaded_functions: program.overloaded_functions.clone(),
             pure_functions: program.pure_functions.clone(),
+            warnings: Vec::new(),
             inline_depth: 0,
             reads: BTreeSet::new(),
             need: Need::EveryDraw,
@@ -1980,6 +1982,13 @@ impl Emitter {
             return Ok(Some(self.leaf(Vec::new(), LeafKind::Potential(sum), line)));
         }
         let (value, slices) = value.unwrap_slices();
+        if value.any(&|n| matches!(n, Node::Slice { .. })) {
+            return refuse(
+                "nested slice in expression",
+                "a slice with non-static bounds cannot be nested inside a vectorized `target +=` expression; write an explicit loop or declare the slice length as data",
+            )
+            .map_err(at);
+        }
         let new = self.batch_frames(&value.ty.dims(), line)?;
         let batch_plates = plates(&new);
         let mask = slice_mask(&slices, &batch_plates).map_err(at)?;
@@ -2116,6 +2125,13 @@ impl Emitter {
 
         let target_raw = self.scope.expr(target, line)?;
         let (mut target, target_slices) = target_raw.unwrap_slices();
+        if target.any(&|n| matches!(n, Node::Slice { .. })) {
+            return refuse(
+                "nested slice in expression",
+                "a slice with non-static bounds cannot be nested inside the LHS of a sampling/target statement; write an explicit loop or declare the slice length as data",
+            )
+            .map_err(at);
+        }
         // Unroll sampling / target density over a 1D literal or index-literal subset
         // (e.g. `theta[{1, 3}] ~ normal(1, 0.5)` or `[a, b]' ~ normal(0, 1)`).
         if let Node::VecLit(elems) = &target.node
@@ -2233,14 +2249,34 @@ impl Emitter {
         for (index, arg) in args.into_iter().enumerate() {
             let rank = dists::arg_rank(family, index);
             let (arg_base, arg_slices) = arg.unwrap_slices();
+            if arg_base.any(&|n| matches!(n, Node::Slice { .. })) {
+                return refuse(
+                    "nested slice in expression",
+                    "a slice with non-static bounds cannot be nested inside a distribution argument; write an explicit loop or declare the slice length as data",
+                )
+                .map_err(at);
+            }
             let arg = if arg_base.ty.rank() == rank {
+                if !arg_slices.is_empty() {
+                    return refuse(
+                        "index range on event axis",
+                        "a slice on a multivariate event axis requires a static or declared dimension",
+                    )
+                    .map_err(at);
+                }
                 arg_base
             } else if arg_base.ty.rank() == rank + batch {
-                if arg_slices.is_empty() {
+                if arg_slices.is_empty() && target_slices.is_empty() {
                     arg_base.at_plates(&batch_plates).map_err(at)?
                 } else {
-                    index_sliced_arg(arg_base, &arg_slices, &target_slices, &batch_plates)
-                        .map_err(at)?
+                    index_sliced_arg(
+                        arg_base,
+                        &arg_slices,
+                        &target_slices,
+                        &batch_plates,
+                        &self.scope.dims,
+                    )
+                    .map_err(at)?
                 }
             } else {
                 return refuse(
@@ -2408,6 +2444,17 @@ impl Emitter {
             .map_err(at);
         }
         let target = self.scope.expr(target, line)?;
+        if target.any(&|n| matches!(n, Node::Slice { .. }))
+            || args
+                .iter()
+                .any(|a| a.any(&|n| matches!(n, Node::Slice { .. })))
+        {
+            return refuse(
+                "index range in multi_student_t",
+                "use static or declared slice dimensions with `multi_student_t`",
+            )
+            .map_err(at);
+        }
         let Some(batch) = target.ty.rank().checked_sub(1) else {
             return refuse(
                 "scalar outcome of multi_student_t",
@@ -2767,6 +2814,8 @@ impl Emitter {
         model_name: &str,
         module: Option<&str>,
     ) -> Result<(String, Vec<String>), StanImportError> {
+        self.warnings
+            .extend(std::mem::take(&mut self.scope.warnings));
         self.drop_unused_bindings(emits);
         for (name, err) in std::mem::take(&mut self.omitted) {
             self.warnings.push(format!(
@@ -3082,8 +3131,8 @@ fn slice_mask(
     batch_plates: &[Plate],
 ) -> Result<Option<Expr>, Refusal> {
     let mut cond: Option<Expr> = None;
-    for (axis, lo, hi) in slices {
-        let Some(plate) = batch_plates.get(*axis) else {
+    for slice in slices {
+        let Some(plate) = batch_plates.get(slice.axis) else {
             return refuse(
                 "index range on event axis",
                 "a slice on a multivariate event axis requires a static or declared dimension",
@@ -3097,52 +3146,113 @@ fn slice_mask(
             });
             Ok(())
         };
-        if let Some(lo_expr) = lo {
+        if let Some(lo_expr) = &slice.lo {
             push(Expr::bin(BinOp::Ge, p.clone(), lo_expr.clone())?)?;
         }
-        if let Some(hi_expr) = hi {
+        if let Some(hi_expr) = &slice.hi {
             push(Expr::bin(BinOp::Le, p, hi_expr.clone())?)?;
         }
     }
     Ok(cond)
 }
 
-/// Indexes a sliced argument expression in lockstep with a sliced target over `batch_plates`.
+/// Indexes a sliced (or unsliced) argument expression in lockstep with a sliced target
+/// over `batch_plates`, proving exact equal slice lengths and constant integer shifts.
 fn index_sliced_arg(
     base: Expr,
     arg_slices: &[crate::expr::SliceBound],
     target_slices: &[crate::expr::SliceBound],
     batch_plates: &[Plate],
+    dims: &DimTable,
 ) -> Result<Expr, Refusal> {
+    let one = crate::dims::LinearForm::constant(1);
     let mut cur = base;
     for (axis, plate) in batch_plates.iter().enumerate() {
-        let arg_lo = arg_slices
-            .iter()
-            .find(|(ax, _, _)| *ax == axis)
-            .and_then(|(_, lo, _)| lo.as_ref());
-        let tgt_lo = target_slices
-            .iter()
-            .find(|(ax, _, _)| *ax == axis)
-            .and_then(|(_, lo, _)| lo.as_ref());
-        let idx = match (arg_lo, tgt_lo) {
-            (None, None) => Expr::plate(plate),
-            (a, t) => {
-                let int_lit = |e: Option<&Expr>| match e.map(|e| &e.node) {
-                    Some(Node::Int(n)) => *n,
-                    _ => 1,
-                };
-                let shift = int_lit(a) - int_lit(t);
-                match shift.cmp(&0) {
-                    std::cmp::Ordering::Equal => Expr::plate(plate),
-                    std::cmp::Ordering::Greater => {
-                        Expr::bin(BinOp::Add, Expr::plate(plate), Expr::int(shift))?
-                    }
-                    std::cmp::Ordering::Less => Expr::bin(
-                        BinOp::Sub,
-                        Expr::plate(plate),
-                        Expr::int(shift.saturating_neg()),
-                    )?,
+        let arg_slice = arg_slices.iter().find(|s| s.axis == axis);
+        let tgt_slice = target_slices.iter().find(|s| s.axis == axis);
+        if arg_slice.is_none() && tgt_slice.is_none() {
+            cur = cur.at(0, Expr::plate(plate))?;
+            continue;
+        }
+        let arg_dims = cur.ty.dims();
+        let Some(arg_dim) = arg_dims.first() else {
+            return refuse(
+                "mismatched slice rank",
+                "argument has fewer batch axes than target",
+            );
+        };
+        if arg_dim != &plate.dim {
+            return refuse(
+                "mismatched slice dimensions",
+                format!(
+                    "sliced argument over `{arg_dim}` cannot be aligned with sliced target over `{}` without a shared dimension",
+                    plate.dim
+                ),
+            );
+        }
+        let Some(orig_dim_form) = dims.dim_form(&plate.dim) else {
+            return refuse(
+                "unverified slice alignment",
+                "slice bounds must have exact affine forms over declared dimensions",
+            );
+        };
+        let bound_forms = |slice: Option<&crate::expr::SliceBound>| {
+            let lo = match slice {
+                Some(s) => s.lo_form.clone()?,
+                None => one.clone(),
+            };
+            let hi = match slice {
+                Some(s) => s.hi_form.clone()?,
+                None => orig_dim_form.clone(),
+            };
+            Some((lo, hi))
+        };
+        let (Some((arg_lo, arg_hi)), Some((tgt_lo, tgt_hi))) =
+            (bound_forms(arg_slice), bound_forms(tgt_slice))
+        else {
+            return refuse(
+                "non-affine slice bound",
+                "aligned slices require affine bounds over integer data and constants",
+            );
+        };
+        let (Some(lo_shift), Some(hi_shift)) = (
+            arg_lo.add_scaled(&tgt_lo, -1),
+            arg_hi.add_scaled(&tgt_hi, -1),
+        ) else {
+            return refuse(
+                "slice bound overflow",
+                "slice offset overflowed integer arithmetic",
+            );
+        };
+        if lo_shift != hi_shift {
+            return refuse(
+                "mismatched slice lengths",
+                "sliced distribution argument and outcome must have provably equal slice lengths",
+            );
+        }
+        let Some(shift) = lo_shift.as_constant() else {
+            return refuse(
+                "data-dependent slice offset",
+                "cannot align slices with a non-constant shift between their start bounds; write an explicit loop or pass aligned slices",
+            );
+        };
+        let idx = match shift.cmp(&0) {
+            std::cmp::Ordering::Equal => Expr::plate(plate),
+            std::cmp::Ordering::Greater => {
+                Expr::bin(BinOp::Add, Expr::plate(plate), Expr::int(shift))?
+            }
+            std::cmp::Ordering::Less => {
+                if tgt_lo.as_constant().is_none_or(|v| v + shift < 1) {
+                    return refuse(
+                        "data-dependent shifted slice",
+                        "a negatively shifted slice requires a constant lower bound large enough to prove non-negative indices",
+                    );
                 }
+                Expr::bin(
+                    BinOp::Sub,
+                    Expr::plate(plate),
+                    Expr::int(shift.saturating_neg()),
+                )?
             }
         };
         cur = cur.at(0, idx)?;

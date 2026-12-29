@@ -2,7 +2,8 @@
 
 use crate::StanImportError;
 use crate::ast::{
-    StanBaseType, StanBinOp, StanDecl, StanExpr, StanFnDef, StanIndex, StanNum, StanType, StanUnOp,
+    StanBaseType, StanBinOp, StanDecl, StanExpr, StanFnDef, StanFnParam, StanIndex, StanNum,
+    StanType, StanUnOp,
 };
 use crate::dims::DimTable;
 use crate::expr::{BinOp, Dim, Expr, Node, Scalar, Shape, Tri, Ty};
@@ -49,8 +50,12 @@ pub(crate) struct Translator {
     pub(crate) dims: DimTable,
     /// Names from the `functions` block.
     pub(crate) functions: BTreeSet<String>,
+    /// Names with multiple definitions in `functions {}` (overloaded; always refused).
+    pub(crate) overloaded_functions: BTreeSet<String>,
     /// Pure straight-line user-defined functions eligible for ODE RHS / inlining.
     pub(crate) pure_functions: BTreeMap<String, StanFnDef>,
+    /// Non-fatal translation warnings emitted during expression translation.
+    pub(crate) warnings: Vec<String>,
     /// Current pure function inline recursion depth.
     pub(crate) inline_depth: usize,
     /// Names whose value was used.
@@ -272,6 +277,13 @@ impl Translator {
         line: usize,
     ) -> Res<Expr> {
         let at = |refusal: Refusal| refusal.at(line);
+        if base.any(&|n| matches!(n, Node::Slice { axis: a, .. } if *a == axis)) {
+            return refuse(
+                "chained slice",
+                "slicing an already-sliced axis is not supported; combine the bounds into one slice",
+            )
+            .map_err(at);
+        }
         let dims = base.ty.dims();
         let Some(orig_dim) = dims.get(axis).cloned() else {
             return refuse("index range", "too many indices for this expression").map_err(at);
@@ -333,14 +345,14 @@ impl Translator {
 
         // Check if `lo` is a constant >= 1 and `hi - lo + 1` matches a static or
         // already-registered dimension (no new unbound derived dimension).
-        let lo_const = match start {
-            None => Some(1_i64),
-            Some(e) => self
-                .dims
-                .form_of(e)
-                .and_then(|f| f.as_constant())
-                .filter(|&n| n >= 1),
+        let lo_form = match start {
+            None => Some(crate::dims::LinearForm::constant(1)),
+            Some(e) => self.dims.form_of(e),
         };
+        let lo_const = lo_form
+            .as_ref()
+            .and_then(crate::dims::LinearForm::as_constant)
+            .filter(|&n| n >= 1);
         let hi_form = match end {
             None => self.dims.dim_form(&orig_dim),
             Some(e) => self.dims.form_of(e),
@@ -410,7 +422,8 @@ impl Translator {
         }
 
         // Otherwise represent as a masked `Node::Slice` over the original axis dim `orig_dim`.
-        // Drop a redundant upper bound when `end` equals `orig_dim` itself (e.g. `u[2:D]`).
+        // Drop a redundant upper bound expression when `end` equals `orig_dim` itself (e.g. `u[2:D]`),
+        // while keeping `hi_form` intact for exact slice-length and shift verification.
         let hi_expr = if hi_form
             .as_ref()
             .is_some_and(|hf| self.dims.dim_form(&orig_dim).as_ref() == Some(hf))
@@ -426,6 +439,8 @@ impl Translator {
                 axis,
                 lo: lo_expr.map(Box::new),
                 hi: hi_expr.map(Box::new),
+                lo_form,
+                hi_form,
             },
             ty,
         ))
@@ -510,6 +525,13 @@ impl Translator {
         if name == "integrate_ode_rk45" {
             return self.integrate_ode_rk45(args, line);
         }
+        if self.overloaded_functions.contains(name) {
+            return refuse(
+                format!("overloaded user-defined function {name}"),
+                "the direct Stan importer does not resolve function overloads; give each overload a distinct name",
+            )
+            .map_err(|r| r.at(line));
+        }
         if let Some(fn_def) = self.pure_functions.get(name).cloned() {
             return self.inline_pure_fn(&fn_def, args, line);
         }
@@ -544,6 +566,15 @@ impl Translator {
             }
             ("rows" | "cols" | "size" | "num_elements", [x]) => {
                 let value = self.expr(x, line)?;
+                // A masked slice keeps the underlying array's `Ty`, so reporting `ty.dims()`
+                // would silently return the full length instead of the slice length.
+                if value.any(&|n| matches!(n, Node::Slice { .. })) {
+                    return refuse(
+                        format!("{name} of a slice"),
+                        "pass the slice length as integer data, or use static/declared slice bounds",
+                    )
+                    .map_err(at);
+                }
                 // The size alone would lose a rejection inside the argument.
                 if !value.is_defined(self.need) {
                     return refuse(
@@ -584,10 +615,15 @@ impl Translator {
             .map_err(at);
         }
         let arg_vals = self.exprs(args, line)?;
+        let mut coerced = Vec::with_capacity(arg_vals.len());
+        for (idx, ((pname, pty), val)) in fn_def.params.iter().zip(arg_vals).enumerate() {
+            let v = coerce_fn_arg(&fn_def.name, idx + 1, *pty, val).map_err(at)?;
+            coerced.push((pname.clone(), v));
+        }
         self.inline_depth += 1;
         let saved = self.names.clone();
-        for (p, v) in fn_def.params.iter().zip(arg_vals) {
-            self.names.insert(p.clone(), Name::Value(v));
+        for (p, v) in coerced {
+            self.names.insert(p, Name::Value(v));
         }
         let res = (|| {
             for (lname, lexpr) in &fn_def.locals {
@@ -618,6 +654,13 @@ impl Translator {
             )
             .map_err(at);
         };
+        if self.overloaded_functions.contains(fn_name) {
+            return refuse(
+                format!("overloaded ODE RHS function {fn_name}"),
+                "the direct Stan importer does not resolve function overloads; give the ODE RHS a unique name",
+            )
+            .map_err(at);
+        }
         let Some(fn_def) = self.pure_functions.get(fn_name).cloned() else {
             return refuse(
                 format!("ODE RHS function {fn_name}"),
@@ -625,10 +668,38 @@ impl Translator {
             )
             .map_err(at);
         };
-        if fn_def.params.len() != 5 {
+        let expected_ode_sig = [
+            StanFnParam {
+                base: StanBaseType::Real,
+                array_rank: 0,
+            },
+            StanFnParam {
+                base: StanBaseType::Real,
+                array_rank: 1,
+            },
+            StanFnParam {
+                base: StanBaseType::Real,
+                array_rank: 1,
+            },
+            StanFnParam {
+                base: StanBaseType::Real,
+                array_rank: 1,
+            },
+            StanFnParam {
+                base: StanBaseType::Int,
+                array_rank: 1,
+            },
+        ];
+        if fn_def.params.len() != 5
+            || fn_def
+                .params
+                .iter()
+                .zip(expected_ode_sig)
+                .any(|((_, pty), exp)| *pty != exp)
+        {
             return refuse(
                 format!("ODE RHS function {fn_name}"),
-                "expected 5 parameters `(t, y, theta, x_r, x_i)`",
+                "expected signature `(real t, array[] real y, array[] real theta, array[] real x_r, array[] int x_i)`",
             )
             .map_err(at);
         }
@@ -659,15 +730,20 @@ impl Translator {
         } else {
             Some(self.expr(&args[6], line)?)
         };
-        for tol in &args[7..] {
-            let tol_expr = self.expr(tol, line)?;
-            if tol_expr.depends_on_param() {
-                return refuse(
-                    "integrate_ode_rk45 tolerance depending on parameters",
-                    "ODE tolerances must be constants or data",
-                )
-                .map_err(at);
+        if args.len() == 10 {
+            for tol in &args[7..] {
+                let tol_expr = self.expr(tol, line)?;
+                if tol_expr.depends_on_param() {
+                    return refuse(
+                        "integrate_ode_rk45 tolerance depending on parameters",
+                        "ODE tolerances must be constants or data",
+                    )
+                    .map_err(at);
+                }
             }
+            self.warnings.push(format!(
+                "Line {line}: `integrate_ode_rk45` explicit tolerances (`rel_tol`, `abs_tol`, `max_steps`) are not emitted; `.num` `ode_rk45` uses its built-in DOPRI5 tolerances."
+            ));
         }
         let y0_dims = y0.ty.dims();
         let ts_dims = ts.ty.dims();
@@ -705,18 +781,19 @@ impl Translator {
 
         let saved = self.names.clone();
         self.names
-            .insert(fn_def.params[0].clone(), Name::Value(t_expr));
+            .insert(fn_def.params[0].0.clone(), Name::Value(t_expr));
         self.names
-            .insert(fn_def.params[1].clone(), Name::Value(state_expr.clone()));
+            .insert(fn_def.params[1].0.clone(), Name::Value(state_expr.clone()));
         self.names
-            .insert(fn_def.params[2].clone(), Name::Value(theta));
+            .insert(fn_def.params[2].0.clone(), Name::Value(theta));
         match x_r {
             Some(v) => {
-                self.names.insert(fn_def.params[3].clone(), Name::Value(v));
+                self.names
+                    .insert(fn_def.params[3].0.clone(), Name::Value(v));
             }
             None => {
                 self.names.insert(
-                    fn_def.params[3].clone(),
+                    fn_def.params[3].0.clone(),
                     Name::Refused(
                         Refusal::new("empty x_r in ODE RHS", "x_r was passed as empty")
                             .at(fn_def.line),
@@ -726,11 +803,12 @@ impl Translator {
         }
         match x_i {
             Some(v) => {
-                self.names.insert(fn_def.params[4].clone(), Name::Value(v));
+                self.names
+                    .insert(fn_def.params[4].0.clone(), Name::Value(v));
             }
             None => {
                 self.names.insert(
-                    fn_def.params[4].clone(),
+                    fn_def.params[4].0.clone(),
                     Name::Refused(
                         Refusal::new("empty x_i in ODE RHS", "x_i was passed as empty")
                             .at(fn_def.line),
@@ -803,6 +881,65 @@ impl Translator {
             line: decl.line,
             message: format!("wrong number of sizes on `{}`", decl.name),
         })
+    }
+}
+
+/// Validates that call argument `arg` matches the Stan parameter signature `param`
+/// and promotes scalar `int` arguments passed to a `real` parameter (preserving Stan's
+/// real-division semantics inside the inlined function body).
+fn coerce_fn_arg(
+    fn_name: &str,
+    arg_pos: usize,
+    param: StanFnParam,
+    arg: Expr,
+) -> Result<Expr, Refusal> {
+    let mismatch = || {
+        refuse(
+            format!("argument {arg_pos} type mismatch in call to {fn_name}"),
+            "call argument shape/type must match the declared Stan function parameter type",
+        )
+    };
+    if arg.ty.array.len() != param.array_rank {
+        return mismatch();
+    }
+    match param.base {
+        StanBaseType::Int => {
+            if !matches!(arg.ty.shape, Shape::Scalar) || arg.ty.scalar != Scalar::Int {
+                return mismatch();
+            }
+            Ok(arg)
+        }
+        StanBaseType::Real => {
+            if !matches!(arg.ty.shape, Shape::Scalar)
+                || !matches!(arg.ty.scalar, Scalar::Int | Scalar::Real)
+            {
+                return mismatch();
+            }
+            if arg.ty.scalar == Scalar::Int && param.array_rank == 0 {
+                Expr::bin(BinOp::Mul, Expr::real(1.0), arg)
+            } else {
+                Ok(arg)
+            }
+        }
+        StanBaseType::Vector => {
+            if !matches!(arg.ty.shape, Shape::Vector(_)) {
+                return mismatch();
+            }
+            Ok(arg)
+        }
+        StanBaseType::RowVector => {
+            if !matches!(arg.ty.shape, Shape::RowVector(_)) {
+                return mismatch();
+            }
+            Ok(arg)
+        }
+        StanBaseType::Matrix => {
+            if !matches!(arg.ty.shape, Shape::Matrix(..)) {
+                return mismatch();
+            }
+            Ok(arg)
+        }
+        _ => mismatch(),
     }
 }
 
@@ -936,6 +1073,12 @@ pub(crate) fn assign(ty: &Ty, value: Expr) -> Result<Expr, Refusal> {
         return refuse(
             "storing to_vector(matrix)",
             "use the matrix directly, or call `to_vector` where the result is used",
+        );
+    }
+    if value.any(&|n| matches!(n, Node::Slice { .. })) {
+        return refuse(
+            "assigning a masked slice",
+            "declare the slice's length as a data dimension or use the slice directly in a sampling/target statement or reduction",
         );
     }
     if ty.dims() != value.ty.dims() {

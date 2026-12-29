@@ -828,6 +828,12 @@ fn try_mv_mixture(x: &Expr) -> Option<Expr> {
 fn reduce_masked_slice(op: &str, x: Expr) -> Res<Expr> {
     let ty = x.ty.clone();
     let (base, slices) = x.unwrap_slices();
+    if base.any(&|n| matches!(n, Node::Slice { .. })) {
+        return refuse(
+            format!("{op} of nested slice"),
+            "slices must appear at the top level of `sum`/`prod`/`mean`",
+        );
+    }
     let dims = base.ty.dims();
     let [dim] = dims.as_slice() else {
         return refuse(
@@ -841,8 +847,8 @@ fn reduce_masked_slice(op: &str, x: Expr) -> Res<Expr> {
     };
     let p = Expr::plate(&plate);
     let mut cond: Option<Expr> = None;
-    for (axis, lo, hi) in slices {
-        if axis != 0 {
+    for slice in slices {
+        if slice.axis != 0 {
             return refuse(format!("{op} of slice"), "invalid slice axis");
         }
         let mut push = |clause: Expr| -> Res<()> {
@@ -852,10 +858,10 @@ fn reduce_masked_slice(op: &str, x: Expr) -> Res<Expr> {
             });
             Ok(())
         };
-        if let Some(lo_e) = lo {
+        if let Some(lo_e) = slice.lo {
             push(Expr::bin(BinOp::Ge, p.clone(), lo_e)?)?;
         }
-        if let Some(hi_e) = hi {
+        if let Some(hi_e) = slice.hi {
             push(Expr::bin(BinOp::Le, p.clone(), hi_e)?)?;
         }
     }

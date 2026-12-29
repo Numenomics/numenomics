@@ -2,8 +2,8 @@
 
 use crate::StanImportError;
 use crate::ast::{
-    StanBaseType, StanBinOp, StanConstraint, StanDecl, StanExpr, StanFnDef, StanIndex, StanNum,
-    StanProgram, StanStmt, StanTrunc, StanType, StanUnOp,
+    StanBaseType, StanBinOp, StanConstraint, StanDecl, StanExpr, StanFnDef, StanFnParam, StanIndex,
+    StanNum, StanProgram, StanStmt, StanTrunc, StanType, StanUnOp,
 };
 use crate::lexer::{Token, TokenKind, lex};
 
@@ -215,6 +215,7 @@ impl Parser {
         line: usize,
     ) -> Result<(), StanImportError> {
         self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut defined_names = std::collections::BTreeSet::new();
         while self.peek().kind != TokenKind::RBrace {
             if self.peek().kind == TokenKind::Eof {
                 return Err(StanImportError::Parse {
@@ -227,38 +228,51 @@ impl Parser {
             }
             let saved = self.pos;
             if let Some(fn_def) = self.try_parse_pure_fn() {
-                program.functions.insert(fn_def.name.clone());
+                let name = fn_def.name.clone();
+                program.functions.insert(name.clone());
+                if !defined_names.insert(name.clone()) {
+                    program.overloaded_functions.insert(name.clone());
+                    program.pure_functions.remove(&name);
+                    continue;
+                }
                 let impure_suffix = [
                     "_lp", "_lpdf", "_lpmf", "_lupdf", "_lupmf", "_rng", "_lcdf", "_lccdf",
                 ]
                 .iter()
-                .any(|s| fn_def.name.ends_with(s));
+                .any(|s| name.ends_with(s));
                 if !impure_suffix {
-                    program.pure_functions.insert(fn_def.name.clone(), fn_def);
+                    program.pure_functions.insert(name, fn_def);
                 }
                 continue;
             }
             // Fallback: skip one function declaration or definition and record its name.
             self.pos = saved;
-            let mut found_name = false;
+            let mut found_name: Option<String> = None;
             while !matches!(
                 self.peek().kind,
                 TokenKind::LBrace | TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
             ) {
                 if let TokenKind::Ident(name) = &self.peek().kind
                     && self.peek_at(1).kind == TokenKind::LParen
-                    && !found_name
+                    && found_name.is_none()
                 {
                     program.functions.insert(name.clone());
-                    found_name = true;
+                    found_name = Some(name.clone());
                 }
                 self.advance();
             }
             match self.peek().kind {
                 TokenKind::Semi => {
+                    // Forward declaration, not a definition.
                     self.advance();
                 }
                 TokenKind::LBrace => {
+                    if let Some(name) = found_name
+                        && !defined_names.insert(name.clone())
+                    {
+                        program.overloaded_functions.insert(name.clone());
+                        program.pure_functions.remove(&name);
+                    }
                     self.advance();
                     let mut depth = 1usize;
                     while depth > 0 {
@@ -288,54 +302,64 @@ impl Parser {
         Ok(())
     }
 
-    fn skip_fn_type(&mut self) -> bool {
+    fn parse_fn_param_type(&mut self) -> Option<StanFnParam> {
         if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "data") {
             self.advance();
         }
+        let mut array_rank = 0usize;
         if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "array") {
             self.advance();
             if !self.match_kind(&TokenKind::LBracket) {
-                return false;
+                return None;
             }
-            while self.match_kind(&TokenKind::Comma) {}
+            array_rank = 1;
+            while self.match_kind(&TokenKind::Comma) {
+                array_rank += 1;
+            }
             if !self.match_kind(&TokenKind::RBracket) {
-                return false;
+                return None;
             }
         }
-        let TokenKind::Ident(base) = &self.peek().kind else {
-            return false;
+        let TokenKind::Ident(base_kw) = self.peek().kind.clone() else {
+            return None;
         };
-        if !matches!(
-            base.as_str(),
-            "int" | "real" | "vector" | "row_vector" | "matrix" | "void"
-        ) {
-            return false;
-        }
+        let base = match base_kw.as_str() {
+            "int" => StanBaseType::Int,
+            "real" => StanBaseType::Real,
+            "vector" => StanBaseType::Vector,
+            "row_vector" => StanBaseType::RowVector,
+            "matrix" => StanBaseType::Matrix,
+            _ => return None,
+        };
         self.advance();
         if self.match_kind(&TokenKind::LBracket) {
-            while self.match_kind(&TokenKind::Comma) {}
-            if !self.match_kind(&TokenKind::RBracket) {
-                return false;
+            let mut legacy_rank = 1;
+            while self.match_kind(&TokenKind::Comma) {
+                legacy_rank += 1;
             }
+            if !self.match_kind(&TokenKind::RBracket) {
+                return None;
+            }
+            array_rank += legacy_rank;
         }
-        true
+        Some(StanFnParam { base, array_rank })
     }
 
     fn try_parse_pure_fn(&mut self) -> Option<StanFnDef> {
         let fn_line = self.peek().line;
-        if !self.skip_fn_type() {
-            return None;
+        if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "void") {
+            self.advance();
+        } else {
+            self.parse_fn_param_type()?;
         }
         let (name, _) = self.expect_ident("function name").ok()?;
         self.expect(&TokenKind::LParen, "`(`").ok()?;
         let mut params = Vec::new();
         if !self.match_kind(&TokenKind::RParen) {
             loop {
-                if !self.skip_fn_type() {
-                    return None;
-                }
+                let param_ty = self.parse_fn_param_type()?;
                 let (pname, _) = self.expect_ident("parameter name").ok()?;
-                params.push(pname);
+                params.push((pname, param_ty));
                 if !self.match_kind(&TokenKind::Comma) {
                     break;
                 }

@@ -1508,6 +1508,14 @@ model lotka_volterra[N, seq S = 2, seq P = 4](
 ";
     let imp_lv = import(lv_stan);
     assert!(imp_lv.num_source.contains("ode_rk45(z_init, 0, ts) with |"));
+    assert!(
+        imp_lv
+            .warnings
+            .iter()
+            .any(|w| w.contains("integrate_ode_rk45") && w.contains("tolerances")),
+        "expected explicit ODE tolerance warning, got: {:?}",
+        imp_lv.warnings
+    );
     let native_lv = compile_source(
         lv_native_num,
         &ModuleRegistry::new(),
@@ -1577,5 +1585,153 @@ model {
     refused(
         "data { int a; int b; } parameters { real x; }
          model { x ~ normal(a %/% b, 1); }",
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn review_295_negative_controls_for_slices_and_function_overloads() {
+    // 1. Nested masked slices inside expressions MUST fail closed (never drop upper bound `K`!).
+    for stan in [
+        "data { int<lower=1> N; int<lower=1> K; }
+         parameters { vector[N] x; }
+         model { x ~ std_normal(); target += -0.5 * square(x[:K]); }",
+        "data { int<lower=1> N; int<lower=1> K; }
+         parameters { vector[N] x; }
+         model { x ~ std_normal(); exp(x[:K]) ~ normal(0, 1); }",
+        "data { int<lower=1> N; int<lower=1> K; vector[N] y; }
+         parameters { vector[N] x; }
+         model { x ~ std_normal(); y[:K] - x[:K] ~ normal(0, 1); }",
+        "data { int<lower=1> N; int<lower=1> A; int<lower=1> K; vector[N] y; vector[N] z; }
+         parameters { real b; }
+         model { b ~ std_normal(); y[A:] ~ normal(b * z[:K], 1); }",
+    ] {
+        refused(stan);
+    }
+
+    // 2. Data-valued or mismatched slice bounds MUST fail closed (never silently misalign!).
+    for stan in [
+        "data { int<lower=1> N; int<lower=1> A; int<lower=1> K; int<lower=1> B; int<lower=1> P; vector[N] y; }
+         parameters { vector[N] mu; }
+         model { mu ~ std_normal(); y[A:K] ~ normal(mu[B:P], 1); }",
+        "data { int<lower=1> N; int<lower=1> A; int<lower=1> K; vector[N] y; vector[N] x; }
+         parameters { real<lower=0> s; }
+         model { s ~ exponential(1); y[A:K] ~ normal(x[1:(K - A + 1)], s); }",
+        "data { int<lower=1> N; vector[N] y; vector[N] x; }
+         parameters { real<lower=0> s; }
+         model { s ~ exponential(1); y[2:N] ~ normal(x, s); }",
+    ] {
+        refused(stan);
+    }
+
+    // Exact aligned data-valued slice `y[A:K] ~ normal(mu[A:K], 1)` (zero shift, identical bounds)
+    // MUST still succeed and match Stan's exact density!
+    let aligned = r"
+data {
+  int<lower=1> N;
+  int<lower=1> A;
+  int<lower=1> K;
+  vector[N] y;
+}
+parameters {
+  vector[N] mu;
+}
+model {
+  mu ~ std_normal();
+  y[A:K] ~ normal(mu[A:K], 1);
+}
+";
+    let imp_aligned = import(aligned);
+    let ys = [1.0, 2.0, 3.0, 4.0];
+    let data_al = DataEnv::new()
+        .with_dim("N", 4)
+        .with_ints("A", vec![2])
+        .with_ints("K", vec![3])
+        .with_reals("y", ys.to_vec());
+    let pts_al = [[0.1, 0.2, 0.3, 0.4], [-0.5, 1.5, -1.0, 2.5]].map(|mu: [f64; 4]| {
+        let mut lp: f64 = mu.iter().map(|&m| normal_lpdf_ref(m, 0.0, 1.0)).sum();
+        // Only indices 1 and 2 (1-based 2..=3) enter the likelihood.
+        lp += normal_lpdf_ref(ys[1], mu[1], 1.0) + normal_lpdf_ref(ys[2], mu[2], 1.0);
+        (ParamEnv::new().with_reals("mu", mu.to_vec()), lp)
+    });
+    assert_same_density(&imp_aligned, &data_al, &pts_al);
+
+    // 3. Chained slice-then-index (`x[L:N][g]`) MUST fail closed (never drop lower bound `L`!).
+    for stan in [
+        "data { int<lower=1> N; int<lower=1> L; int<lower=1> M; array[M] int<lower=1, upper=N> g; vector[M] y; }
+         parameters { vector[N] x; }
+         model { x ~ std_normal(); y ~ normal(x[L:N][g], 1); }",
+        "data { int<lower=1> N; int<lower=1> L; int<lower=1> g; real y; }
+         parameters { vector[N] x; }
+         model { x ~ std_normal(); y ~ normal(x[L:N][g], 1); }",
+    ] {
+        refused(stan);
+    }
+
+    // 4. `num_elements` / `size` / `rows` on a masked slice MUST fail closed (never return full `N`!).
+    for func in ["num_elements", "size", "rows"] {
+        refused(&format!(
+            "data {{ int<lower=1> N; int<lower=1> K; vector[N] x; }}
+             parameters {{ real a; }}
+             model {{ a ~ std_normal(); target += {func}(x[1:K]) * a; }}"
+        ));
+    }
+
+    // 5. Overloaded functions and argument-type mismatches in `functions {}` MUST fail closed!
+    // (a) Two pure overloads with the same name
+    let (c1, ..) = refused(
+        "functions {
+           real h(real x) { return x + 1; }
+           real h(int x) { return x + 2; }
+         }
+         parameters { real a; }
+         model { a ~ std_normal(); target += h(a); }",
+    );
+    assert!(c1.contains("overloaded"), "got `{c1}`");
+
+    // (b) Pure scalar overload + impure vector overload with the same name
+    let (c2, ..) = refused(
+        "functions {
+           real h(real x) { return x + 1; }
+           vector h(vector x) { if (rows(x) > 1) return x; return x; }
+         }
+         data { int<lower=1> N; }
+         parameters { vector[N] v; }
+         model { v ~ std_normal(); target += sum(h(v)); }",
+    );
+    assert!(c2.contains("overloaded"), "got `{c2}`");
+
+    // (c) Single pure scalar function called with a vector argument (type mismatch)
+    let (c3, ..) = refused(
+        "functions {
+           real h(real x) { return x + 1; }
+         }
+         data { int<lower=1> N; }
+         parameters { vector[N] v; }
+         model { v ~ std_normal(); target += sum(h(v)); }",
+    );
+    assert!(c3.contains("type mismatch"), "got `{c3}`");
+
+    // (d) Single pure `real` function called with an `int` argument promotes cleanly (`1 / 2 == 0.5`).
+    let promoted = import(
+        "functions {
+           real half_plus(real x, real y) { return x / 2 + y; }
+         }
+         parameters { real a; }
+         model { a ~ std_normal(); target += half_plus(1, a); }",
+    );
+    assert_same_density(
+        &promoted,
+        &DataEnv::new(),
+        &[
+            (
+                ParamEnv::new().with_real("a", 0.3),
+                normal_lpdf_ref(0.3, 0.0, 1.0) + 0.5 + 0.3,
+            ),
+            (
+                ParamEnv::new().with_real("a", -1.2),
+                normal_lpdf_ref(-1.2, 0.0, 1.0) + 0.5 - 1.2,
+            ),
+        ],
     );
 }

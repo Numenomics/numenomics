@@ -6,6 +6,7 @@
 //! index through elementwise operations and matrix products down to the
 //! variables. Integer values stay 1-based here; [`crate::render`] converts.
 
+use crate::dims::LinearForm;
 use crate::range::Need;
 use crate::range::Range;
 use crate::refusal::{Refusal, refuse};
@@ -13,8 +14,15 @@ use crate::refusal::{Refusal, refuse};
 /// Name of a `.num` dimension.
 pub(crate) type Dim = String;
 
-/// One unwrapped axis slice `(axis, lo, hi)` in 1-based inclusive coordinates.
-pub(crate) type SliceBound = (usize, Option<Expr>, Option<Expr>);
+/// One unwrapped masked slice on an axis: 1-based inclusive expressions and exact linear forms.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SliceBound {
+    pub(crate) axis: usize,
+    pub(crate) lo: Option<Expr>,
+    pub(crate) hi: Option<Expr>,
+    pub(crate) lo_form: Option<LinearForm>,
+    pub(crate) hi_form: Option<LinearForm>,
+}
 
 type Res<T> = Result<T, Refusal>;
 
@@ -255,6 +263,8 @@ pub(crate) enum Node {
         axis: usize,
         lo: Option<Box<Expr>>,
         hi: Option<Box<Expr>>,
+        lo_form: Option<LinearForm>,
+        hi_form: Option<LinearForm>,
     },
     Transpose(Box<Expr>),
     Flat(Box<Expr>),
@@ -691,16 +701,17 @@ impl Expr {
                 axis: slice_axis,
                 lo,
                 hi,
+                lo_form,
+                hi_form,
             } => {
-                if axis == slice_axis && kept.is_none() {
-                    let shifted = match lo {
-                        Some(lo_expr) => {
-                            let offset = Self::bin(BinOp::Sub, *lo_expr, Self::int(1))?;
-                            Self::bin(BinOp::Add, idx, offset)?
-                        }
-                        None => idx,
-                    };
-                    return base.at(axis, shifted);
+                // Never silently consume or discard a masked slice's lower/upper bounds
+                // (prevents both nested-slice mis-imports like `square(x[:K])` and
+                // chained-index bugs like `x[L:N][g]`).
+                if axis == slice_axis {
+                    return refuse(
+                        "index into a masked slice",
+                        "a slice with non-static bounds can only be used directly as a sampling/target argument or 1D reduction (`sum`/`prod`/`mean`), not nested inside another expression or chained index",
+                    );
                 }
                 let base = base.at(axis, idx)?;
                 let new_axis = if axis < slice_axis && kept.is_none() {
@@ -713,6 +724,8 @@ impl Expr {
                     axis: new_axis,
                     lo,
                     hi,
+                    lo_form,
+                    hi_form,
                 }
             }
             Node::Index { base, mut subs } => {
@@ -965,12 +978,26 @@ impl Expr {
     }
 
     /// Unwraps any outer [`Node::Slice`] layers, returning `(base, slices)` where
-    /// each entry is `(axis, lo, hi)` in 1-based inclusive coordinates.
+    /// each entry carries 1-based inclusive expressions and affine forms.
     pub(crate) fn unwrap_slices(self) -> (Self, Vec<SliceBound>) {
         let mut slices = Vec::new();
         let mut cur = self;
-        while let Node::Slice { base, axis, lo, hi } = cur.node {
-            slices.push((axis, lo.map(|b| *b), hi.map(|b| *b)));
+        while let Node::Slice {
+            base,
+            axis,
+            lo,
+            hi,
+            lo_form,
+            hi_form,
+        } = cur.node
+        {
+            slices.push(SliceBound {
+                axis,
+                lo: lo.map(|b| *b),
+                hi: hi.map(|b| *b),
+                lo_form,
+                hi_form,
+            });
             cur = *base;
         }
         slices.reverse();
@@ -1006,11 +1033,20 @@ impl Expr {
                     .map(|s| s.map(&mut *f).transpose())
                     .collect::<Res<_>>()?,
             },
-            Node::Slice { base, axis, lo, hi } => Node::Slice {
+            Node::Slice {
+                base,
+                axis,
+                lo,
+                hi,
+                lo_form,
+                hi_form,
+            } => Node::Slice {
                 base: one(base)?,
                 axis,
                 lo: lo.map(&mut one).transpose()?,
                 hi: hi.map(&mut one).transpose()?,
+                lo_form,
+                hi_form,
             },
             Node::Transpose(a) => Node::Transpose(one(a)?),
             Node::Flat(a) => Node::Flat(one(a)?),
