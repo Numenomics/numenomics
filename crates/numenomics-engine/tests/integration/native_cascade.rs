@@ -1595,7 +1595,14 @@ fn v090_rank5_eight_schools_centered_and_noncentered_exact_log_z_and_100k_draws(
             "{label}: zero-slack violation [{lb:.16}, {ub:.16}]"
         );
         assert!(lb <= lz && lz <= ub);
-        assert_eq!(res.bench.log_z_se, Some(0.0));
+        let expected_se = 0.5 * (ub - lb);
+        assert!(
+            (res.bench.log_z_se.expect("honest log_z_se") - expected_se).abs() < 1e-15
+                && expected_se > 0.0
+                && expected_se < 0.01,
+            "{label}: expected honest half-width log_z_se={expected_se:.6e}, got {:?}",
+            res.bench.log_z_se
+        );
         assert_eq!(
             res.worker_diagnostics["squeeze_rejection_active"],
             json!(true)
@@ -1810,4 +1817,51 @@ model improper_tau_hierarchy[J](y: real[J], sigma: positive[J]) {
         })
         .expect("run forced AdaptiveWalnuts");
     assert_ne!(res_forced.bench.route, "SqueezeRejection1D");
+
+    // 6. B4 regression: 0-D exact elimination must NOT emit zero-width uncertified [lb, ub].
+    let sess_0d = NativeCascadeSession::open_num_source(
+        EXACT_ZERO_DIM_NUM,
+        None,
+        &eight_schools_data(),
+        CascadeRegime::FullNative,
+    )
+    .expect("open 0d");
+    let res_0d = sess_0d
+        .run(&NativeRunConfig {
+            seed: 3,
+            n_chains: 2,
+            draws_per_chain: 20,
+            with_evidence: true,
+            ..NativeRunConfig::default()
+        })
+        .expect("run 0d");
+    assert!(res_0d.bench.log_z.is_some());
+    assert!(
+        res_0d.bench.log_z_lb.is_none() && res_0d.bench.log_z_ub.is_none(),
+        "0-D point log_z must not fabricate zero-width outward bounds"
+    );
+    assert!(res_0d.worker_diagnostics.get("log_z_lb").is_none());
+    assert!(res_0d.worker_diagnostics.get("log_z_ub").is_none());
+
+    // 7. SF2 & SF3 regression: tight max_evals falls back cleanly with an explicit note
+    //    (never silently swallowed and never exceeding max_evals!).
+    let res_tight = sess_c
+        .run(&NativeRunConfig {
+            seed: 7,
+            max_evals: 200,
+            n_chains: 2,
+            draws_per_chain: 20,
+            ..NativeRunConfig::default()
+        })
+        .expect("run tight budget");
+    assert_ne!(res_tight.bench.route, "SqueezeRejection1D");
+    let notes_arr = res_tight.worker_diagnostics["notes"]
+        .as_array()
+        .expect("notes array");
+    assert!(
+        notes_arr.iter().any(|v| v
+            .as_str()
+            .is_some_and(|s| s.contains("squeeze rejection failed closed"))),
+        "fallback reason must be recorded in diagnostics notes, got {notes_arr:?}"
+    );
 }

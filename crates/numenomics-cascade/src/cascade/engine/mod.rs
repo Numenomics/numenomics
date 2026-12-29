@@ -111,7 +111,7 @@ pub use scout::{
 };
 pub use squeeze_rejection::{
     CertifiedLogZEnclosure, CollapsedCoreSampleOutput, CollapsedNormalGroup,
-    CollapsedNormalHierarchy, DEFAULT_SQUEEZE_BINS, GaussianLocationPrior,
+    CollapsedNormalHierarchy, DEFAULT_SQUEEZE_BINS, GaussianLocationPrior, GroupSuffBounds,
     PiecewiseSqueezeEnvelope, RawSqueezeBin, ScalePrior1D, SqueezeError, SqueezeTelemetry,
 };
 pub use subspace_funnel::{FunnelBlock, SubspaceFunnel};
@@ -334,15 +334,15 @@ pub struct CascadeDiagnostics {
     #[serde(default)]
     pub squeeze_bins: usize,
     /// Fast squeeze acceptance rate (`n_squeeze_accepts / n_trials`) when active.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub squeeze_accept_rate: Option<f64>,
     /// Certified zero-slack lower bound `log Z_lb <= log Z_full` (populated when exact
     /// normalization provenance holds and 1D squeeze rejection certified the evidence).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_z_lb: Option<f64>,
     /// Certified zero-slack upper bound `log Z_full <= log Z_ub` (populated when exact
     /// normalization provenance holds and 1D squeeze rejection certified the evidence).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_z_ub: Option<f64>,
     /// Number of coordinates eliminated by Pass 2 certified Schur collapse.
     pub whitebox_schur_eliminated: usize,
@@ -3344,6 +3344,8 @@ fn try_run_stage0_gaussian_collapse(
     let probe_scales = [0.0_f64, 0.25, 0.75, 1.25];
     let mut lp_g0 = 0.0_f64;
     let mut lp_c0 = 0.0_f64;
+    let mut oracle_diff_min = f64::INFINITY;
+    let mut oracle_diff_max = f64::NEG_INFINITY;
     let mut grad_g = vec![0.0; full_dim];
     let mut grad_c = vec![0.0; full_dim];
     for (pi, &scale) in probe_scales.iter().enumerate() {
@@ -3404,6 +3406,9 @@ fn try_run_stage0_gaussian_collapse(
                 false,
             );
         }
+        let probe_diff = lp_c - lp_g;
+        oracle_diff_min = oracle_diff_min.min(probe_diff);
+        oracle_diff_max = oracle_diff_max.max(probe_diff);
         if pi == 0 {
             lp_g0 = lp_g;
             lp_c0 = lp_c;
@@ -3507,7 +3512,12 @@ fn try_run_stage0_gaussian_collapse(
     // `CollapsedCore.lean`, `CollapsedCoreEvidence.lean`): triggers purely structurally when
     // Stage-0 collapses `mg.graph` to `red_dim == 1` (`log_tau`) or `red_dim == 2` (`mu, log_tau`)
     // and the exact 4-point zero-offset marginal/Bayes identity holds against `plan.reduced()`.
-    let mut stage0_squeeze_enclosure: Option<(CertifiedLogZEnclosure, f64, bool)> = None;
+    // Stores `(enclosure, shifted_lb, shifted_ub, shifted_hat, exact_norm)` when certified.
+    let mut stage0_squeeze_enclosure: Option<(
+        CertifiedLogZEnclosure,
+        Option<(f64, f64, f64)>,
+        bool,
+    )> = None;
     let (red_chains, log_weights, abstain_reason, mut diag) = if let Some(core) =
         stage0_collapsed_core.as_ref()
         && budget.remaining() >= 4
@@ -3539,17 +3549,19 @@ fn try_run_stage0_gaussian_collapse(
         }
         if probe_ok {
             let n_chains_req = cfg.n_chains.max(1);
+            let remaining_cap = (cap != u64::MAX).then(|| budget.remaining());
             let sample_res: Result<
                 (Vec<Vec<Vec<f64>>>, CertifiedLogZEnclosure, SqueezeTelemetry),
                 SqueezeError,
             > = if let Some((mu_idx, _, _)) = core.mu_red_idx {
                 core.hierarchy
-                    .sample_exact(
+                    .sample_exact_budgeted(
                         DEFAULT_SQUEEZE_BINS,
                         n_chains_req,
                         n_req,
                         cfg.seed,
                         cfg.parallel_chains,
+                        remaining_cap,
                     )
                     .map(|so| {
                         let r_chains = so
@@ -3569,68 +3581,142 @@ fn try_run_stage0_gaussian_collapse(
                         (r_chains, so.enclosure, so.telemetry)
                     })
             } else {
-                core.hierarchy
-                    .build_adaptive_envelope(DEFAULT_SQUEEZE_BINS)
-                    .and_then(|env| {
-                        let (u_chains, tel) = env.sample_chains(
-                            &|u| core.hierarchy.ell(u),
-                            n_chains_req,
-                            n_req,
-                            cfg.seed,
-                            cfg.parallel_chains,
-                        )?;
-                        let s = core.hierarchy.tangent_scale();
-                        let mut r_chains = Vec::with_capacity(n_chains_req);
-                        for ch in u_chains {
-                            let mut r_ch = Vec::with_capacity(ch.len());
-                            for u in ch {
-                                let lt = (s * u.tan()).ln();
-                                if !lt.is_finite() {
-                                    return Err(SqueezeError::NonFiniteTarget { x: u, value: lt });
-                                }
-                                r_ch.push(vec![lt]);
-                            }
-                            r_chains.push(r_ch);
-                        }
-                        Ok((r_chains, env.enclosure(), tel))
+                let min_setup = (DEFAULT_SQUEEZE_BINS as u64).saturating_add(90);
+                if let Some(rem) = remaining_cap
+                    && rem < min_setup
+                {
+                    Err(SqueezeError::BudgetExceeded {
+                        max_evals: rem,
+                        used_evals: min_setup,
                     })
+                } else {
+                    core.hierarchy
+                        .build_adaptive_envelope(DEFAULT_SQUEEZE_BINS)
+                        .and_then(|env| {
+                            let setup_evals = env.setup_evals();
+                            let rem_sample = match remaining_cap {
+                                Some(rem) if setup_evals > rem => {
+                                    return Err(SqueezeError::BudgetExceeded {
+                                        max_evals: rem,
+                                        used_evals: setup_evals,
+                                    });
+                                }
+                                Some(rem) => Some(rem - setup_evals),
+                                None => None,
+                            };
+                            let (u_chains, tel) = env.sample_chains_budgeted(
+                                &|u| core.hierarchy.ell(u),
+                                n_chains_req,
+                                n_req,
+                                cfg.seed,
+                                cfg.parallel_chains,
+                                rem_sample,
+                            )?;
+                            let s = core.hierarchy.tangent_scale();
+                            let mut r_chains = Vec::with_capacity(n_chains_req);
+                            for ch in u_chains {
+                                let mut r_ch = Vec::with_capacity(ch.len());
+                                for u in ch {
+                                    let lt = (s * u.tan()).ln();
+                                    if !lt.is_finite() {
+                                        return Err(SqueezeError::NonFiniteTarget {
+                                            x: u,
+                                            value: lt,
+                                        });
+                                    }
+                                    r_ch.push(vec![lt]);
+                                }
+                                r_chains.push(r_ch);
+                            }
+                            Ok((r_chains, env.enclosure(), tel))
+                        })
+                }
             };
             match sample_res {
                 Ok((r_chains, enc, tel)) => {
-                    budget.add(tel.n_full_evals);
+                    budget.add(tel.setup_evals.saturating_add(tel.n_full_evals));
                     let exact_norm = compiled.normalization() == NormalizationProvenance::Exact;
+                    // Account for both `graph_log_offset` (e.g. untruncated Cauchy on Positive)
+                    // and `compiled.offset()` (constant shift `oracle - graph`) plus affine-peel
+                    // Jacobian `- peel.log_abs_det_a` with outward FP64 rounding.
+                    let c_off = compiled.offset();
+                    let peel_adj = peel_for_unmap.map_or(0.0, |p| p.log_abs_det_a);
+                    let shifted_evidence = if c_off.is_finite()
+                        && peel_adj.is_finite()
+                        && oracle_diff_min.is_finite()
+                        && oracle_diff_max.is_finite()
+                    {
+                        let raw_dn = oracle_diff_min.min(c_off);
+                        let raw_up = oracle_diff_max.max(c_off);
+                        let zero_shift = core.graph_log_offset == 0.0
+                            && peel_adj == 0.0
+                            && raw_dn == 0.0
+                            && raw_up == 0.0;
+                        let (lb, ub, hat) = if zero_shift {
+                            let hat = enc
+                                .log_z_point
+                                .unwrap_or(0.5 * (enc.log_z_lb + enc.log_z_ub));
+                            (enc.log_z_lb, enc.log_z_ub, hat)
+                        } else {
+                            let off_dn = numenomics_ir::interval::next_down_n(
+                                (core.graph_log_offset + raw_dn) - peel_adj,
+                                8,
+                            );
+                            let off_up = numenomics_ir::interval::next_up_n(
+                                (core.graph_log_offset + raw_up) - peel_adj,
+                                8,
+                            );
+                            let off_mid = (core.graph_log_offset + c_off) - peel_adj;
+                            let lb = (enc.log_z_lb + off_dn).next_down();
+                            let ub = (enc.log_z_ub + off_up).next_up();
+                            let hat = enc
+                                .log_z_point
+                                .map_or(0.5 * (lb + ub), |p| (p + off_mid).clamp(lb, ub));
+                            (lb, ub, hat)
+                        };
+                        (lb.is_finite() && ub.is_finite() && hat.is_finite() && lb <= ub)
+                            .then_some((lb, ub, hat))
+                    } else {
+                        None
+                    };
+
                     diag.kernel = Some(CascadeKernel::SqueezeRejection1D);
                     diag.squeeze_rejection_active = true;
                     diag.squeeze_bins = enc.n_bins;
                     diag.squeeze_accept_rate = Some(tel.squeeze_accept_rate);
-                    if exact_norm {
-                        let off = core.graph_log_offset;
-                        diag.log_z_lb = Some(if off == 0.0 {
-                            enc.log_z_lb
-                        } else {
-                            (enc.log_z_lb + off).next_down()
-                        });
-                        diag.log_z_ub = Some(if off == 0.0 {
-                            enc.log_z_ub
-                        } else {
-                            (enc.log_z_ub + off).next_up()
-                        });
+                    if exact_norm && let Some((lb, ub, _)) = shifted_evidence {
+                        diag.log_z_lb = Some(lb);
+                        diag.log_z_ub = Some(ub);
                     }
                     diag.n_divergent = 0;
+                    diag.warmup_evals = tel.setup_evals;
                     diag.sampling_evals = tel.n_full_evals;
                     diag.total_evals = budget.used();
-                    diag.notes.push(format!(
-                        "Stage-0 1D collapsed-core exact TV=0 squeeze rejection active: dim={}->{}->1 elim={} bins={} squeeze_acc={:.4} full_evals={} logZ_enclosure=[{:.6}, {:.6}]",
-                        full_dim,
-                        red_dim,
-                        elim_dim,
-                        enc.n_bins,
-                        tel.squeeze_accept_rate,
-                        tel.n_full_evals,
-                        enc.log_z_lb + core.graph_log_offset,
-                        enc.log_z_ub + core.graph_log_offset,
-                    ));
-                    stage0_squeeze_enclosure = Some((enc, core.graph_log_offset, exact_norm));
+                    let note = if exact_norm && let Some((lb, ub, _)) = shifted_evidence {
+                        format!(
+                            "Stage-0 1D collapsed-core exact TV=0 squeeze rejection active: dim={}->{}->1 elim={} bins={} squeeze_acc={:.4} setup_evals={} full_evals={} logZ_enclosure=[{lb:.6}, {ub:.6}]",
+                            full_dim,
+                            red_dim,
+                            elim_dim,
+                            enc.n_bins,
+                            tel.squeeze_accept_rate,
+                            tel.setup_evals,
+                            tel.n_full_evals,
+                        )
+                    } else {
+                        format!(
+                            "Stage-0 1D collapsed-core exact TV=0 squeeze rejection active: dim={}->{}->1 elim={} bins={} squeeze_acc={:.4} setup_evals={} full_evals={}",
+                            full_dim,
+                            red_dim,
+                            elim_dim,
+                            enc.n_bins,
+                            tel.squeeze_accept_rate,
+                            tel.setup_evals,
+                            tel.n_full_evals,
+                        )
+                    };
+                    diag.notes.push(note);
+                    stage0_squeeze_enclosure = Some((enc, shifted_evidence, exact_norm));
                     (r_chains, None, None, diag)
                 }
                 Err(err) => {
@@ -3814,7 +3900,8 @@ fn try_run_stage0_gaussian_collapse(
     diag.draws_per_chain = full_chains.first().map_or(0, Vec::len);
 
     let integral_estimate = if cfg.output_contract == OutputContract::IntegralEstimate
-        && let Some((enc, graph_log_offset, exact_norm)) = stage0_squeeze_enclosure
+        && let Some((_enc, Some((log_z_lb, log_z_ub, log_z_hat)), exact_norm)) =
+            stage0_squeeze_enclosure
     {
         let total_n = full_chains.iter().map(Vec::len).sum::<usize>();
         let nf = total_n.max(1) as f64;
@@ -3835,19 +3922,7 @@ fn try_run_stage0_gaussian_collapse(
             let var = (second_moment_estimate[j] - mean_estimate[j] * mean_estimate[j]).max(0.0);
             mean_mcse[j] = (var / nf).sqrt();
         }
-        let log_z_lb = if graph_log_offset == 0.0 {
-            enc.log_z_lb
-        } else {
-            (enc.log_z_lb + graph_log_offset).next_down()
-        };
-        let log_z_ub = if graph_log_offset == 0.0 {
-            enc.log_z_ub
-        } else {
-            (enc.log_z_ub + graph_log_offset).next_up()
-        };
-        let log_z_hat = enc
-            .log_z_point
-            .map_or(0.5 * (log_z_lb + log_z_ub), |p| p + graph_log_offset);
+        let log_z_mcse = 0.5 * (log_z_ub - log_z_lb).max(0.0);
         Some(IntegralEstimateSummary {
             normalization_provenance: compiled.normalization(),
             is_absolute_evidence: exact_norm,
@@ -3855,7 +3930,7 @@ fn try_run_stage0_gaussian_collapse(
             log_z_lb: exact_norm.then_some(log_z_lb),
             log_z_ub: exact_norm.then_some(log_z_ub),
             log_z_hat,
-            log_z_mcse: 0.0,
+            log_z_mcse,
             mean_estimate,
             mean_mcse,
             second_moment_estimate,
@@ -8195,14 +8270,84 @@ mod tests {
             "enable_whitebox_schur=false",
         );
 
-        // 1b. Config gate: output_contract != IndependentBatch
+        // 1b. Config gate: output_contract != IndependentBatch declines on Stage-0 models
+        // that are NOT certified 1D collapsed-core squeeze-rejection models (e.g. LogNormal scale
+        // prior), while certified 1D collapsed-core models (`g6` with Exponential prior) complete
+        // cleanly under IntegralEstimate via SqueezeRejection1D.
+        let mut g6_non_squeeze = FactorGraph::new();
+        {
+            let pos = VarType::Constrained(SupportConstraint::LowerBound(0.0));
+            let s = g6_non_squeeze.add_block("s", pos, &[], false).unwrap();
+            let w = g6_non_squeeze
+                .add_block("w", VarType::Continuous, &[5], false)
+                .unwrap();
+            g6_non_squeeze
+                .add_factor(
+                    "sp",
+                    FactorKind::LogNormal,
+                    &[g6_non_squeeze.var(s, 0), Expr::c(0.0), Expr::c(1.0)],
+                )
+                .unwrap();
+            for k in 0..5 {
+                g6_non_squeeze
+                    .add_factor(
+                        format!("wp[{k}]"),
+                        FactorKind::Normal,
+                        &[
+                            g6_non_squeeze.var(w, k),
+                            Expr::c(0.0),
+                            g6_non_squeeze.var(s, 0),
+                        ],
+                    )
+                    .unwrap();
+                g6_non_squeeze
+                    .add_factor(
+                        format!("y[{k}]"),
+                        FactorKind::Normal,
+                        &[
+                            Expr::c(0.2 * k as f64),
+                            g6_non_squeeze.var(w, k),
+                            Expr::c(1.0),
+                        ],
+                    )
+                    .unwrap();
+            }
+        }
+        let t6_ns = GraphTarget(g6_non_squeeze.clone());
+        let mut c6_ns =
+            CompiledTarget::new(&t6_ns, CompiledDensity::compile(&g6_non_squeeze).unwrap());
+        c6_ns.certify(3).unwrap();
+        let mg6_ns = ModelGraph::from_factor_graph("test", g6_non_squeeze);
         let mut cfg_contract = base_cfg.clone();
         cfg_contract.output_contract = OutputContract::IntegralEstimate;
         assert_declined_with(
-            try_run_stage0_gaussian_collapse(&c6, &mg6, &cfg_contract, Stopwatch::start(), false),
+            try_run_stage0_gaussian_collapse(
+                &c6_ns,
+                &mg6_ns,
+                &cfg_contract,
+                Stopwatch::start(),
+                false,
+            ),
             "output_contract",
-            "non-IndependentBatch contract",
+            "non-IndependentBatch contract on non-squeeze Stage-0 model",
         );
+        // Meanwhile `g6` (Exponential scale prior) is a certified 1D collapsed core and completes
+        // cleanly under IntegralEstimate via SqueezeRejection1D!
+        match try_run_stage0_gaussian_collapse(&c6, &mg6, &cfg_contract, Stopwatch::start(), false)
+        {
+            Stage0Outcome::Completed(out) => {
+                assert_eq!(
+                    out.diagnostics.kernel,
+                    Some(CascadeKernel::SqueezeRejection1D)
+                );
+                assert!(out.integral_estimate.is_some());
+            }
+            Stage0Outcome::Declined { notes, .. } => {
+                panic!(
+                    "expected 1D collapsed-core g6 to complete under IntegralEstimate: {notes:?}"
+                )
+            }
+        }
 
         // 1c. Config gate: force_kernel is set
         let mut cfg_forced = base_cfg.clone();
@@ -8349,8 +8494,8 @@ mod tests {
         g_keep_dep
             .add_factor(
                 "lam_p",
-                FactorKind::Exponential,
-                &[g_keep_dep.var(lam, 0), Expr::c(1.0)],
+                FactorKind::LogNormal,
+                &[g_keep_dep.var(lam, 0), Expr::c(0.0), Expr::c(1.0)],
             )
             .unwrap();
         for k in 0..5 {

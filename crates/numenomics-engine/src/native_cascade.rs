@@ -22,8 +22,8 @@ use std::time::Instant;
 
 use numenomics_cascade::cascade::engine::{
     CascadeConfig, CascadeDiagnostics, CascadeKernel, CollapsedNormalGroup,
-    CollapsedNormalHierarchy, DEFAULT_SQUEEZE_BINS, GaussianLocationPrior, OutputContract,
-    ScalePrior1D, run_cascade_with_model,
+    CollapsedNormalHierarchy, DEFAULT_SQUEEZE_BINS, GaussianLocationPrior, GroupSuffBounds,
+    OutputContract, ScalePrior1D, run_cascade_with_model,
 };
 use numenomics_cascade::target::Target;
 use numenomics_core::oracle::NormalizationProvenance;
@@ -1652,8 +1652,9 @@ impl NativeCascadeSession {
         // Structurally general 1D collapsed-core exact TV=0 squeeze rejection + certified
         // `[log Z_lb, log Z_ub]` enclosure (Pass 4 collapsed 1D scale core or 2D with
         // 1D Gaussian-conjugate global location `mu`).
-        if let Some((spec, hierarchy, probe_evals)) = self.prepare_verified_collapsed_core_1d(cfg)
-            && let Ok(res) = self.run_exact_collapsed_core_1d(
+        let mut squeeze_fallback_note: Option<String> = None;
+        if let Some((spec, hierarchy, probe_evals)) = self.prepare_verified_collapsed_core_1d(cfg) {
+            match self.run_exact_collapsed_core_1d(
                 &spec,
                 &hierarchy,
                 probe_evals,
@@ -1662,9 +1663,10 @@ impl NativeCascadeSession {
                 draws_per_chain,
                 &engine_name,
                 &model_hash,
-            )
-        {
-            return Ok(res);
+            )? {
+                CollapsedCore1DAttempt::Completed(res) => return Ok(*res),
+                CollapsedCore1DAttempt::Fallback(note) => squeeze_fallback_note = Some(note),
+            }
         }
 
         let target =
@@ -1719,7 +1721,7 @@ impl NativeCascadeSession {
             ))
         };
         let (
-            out,
+            mut out,
             chains_constrained,
             draws_constrained,
             draws_unconstrained,
@@ -1737,6 +1739,9 @@ impl NativeCascadeSession {
         } else {
             run_body()?
         };
+        if let Some(note) = squeeze_fallback_note {
+            out.diagnostics.notes.push(note);
+        }
 
         let n_faults = target.faults();
         let route = out
@@ -1847,8 +1852,9 @@ impl NativeCascadeSession {
             return self.run_exact_zero_dim_flat(cfg, n_chains, draws_per_chain, &model_hash);
         }
 
-        if let Some((spec, hierarchy, probe_evals)) = self.prepare_verified_collapsed_core_1d(cfg)
-            && let Ok(res) = self.run_exact_collapsed_core_1d_flat(
+        let mut squeeze_fallback_note: Option<String> = None;
+        if let Some((spec, hierarchy, probe_evals)) = self.prepare_verified_collapsed_core_1d(cfg) {
+            match self.run_exact_collapsed_core_1d_flat(
                 &spec,
                 &hierarchy,
                 probe_evals,
@@ -1856,9 +1862,10 @@ impl NativeCascadeSession {
                 n_chains,
                 draws_per_chain,
                 &model_hash,
-            )
-        {
-            return Ok(res);
+            )? {
+                CollapsedCore1DAttempt::Completed(res) => return Ok(*res),
+                CollapsedCore1DAttempt::Fallback(note) => squeeze_fallback_note = Some(note),
+            }
         }
 
         let target =
@@ -1905,7 +1912,7 @@ impl NativeCascadeSession {
             let reconstruct_s = t_recon.elapsed().as_secs_f64();
             Ok((out, flat_draws, abstained, reconstruct_s))
         };
-        let (out, flat_draws, abstained, reconstruct_s) = if parallel_chains
+        let (mut out, flat_draws, abstained, reconstruct_s) = if parallel_chains
             && let Some(k) = cfg.threads
             && k > 1
         {
@@ -1917,6 +1924,9 @@ impl NativeCascadeSession {
         } else {
             run_body()?
         };
+        if let Some(note) = squeeze_fallback_note {
+            out.diagnostics.notes.push(note);
+        }
 
         let n_faults = target.faults();
         let (log_z, log_z_lb, log_z_ub, log_z_se) = match &out.integral_estimate {
@@ -2217,8 +2227,10 @@ impl NativeCascadeSession {
             n_evals: 1,
             n_divergences: 0,
             log_z,
-            log_z_lb: log_z,
-            log_z_ub: log_z,
+            // 0-D evaluates a round-to-nearest FP64 point without outward-rounded interval
+            // arithmetic, so certified enclosure bounds are honestly omitted (`None`).
+            log_z_lb: None,
+            log_z_ub: None,
             draws_constrained,
             draws_unconstrained,
             regime: self.regime.as_str().to_owned(),
@@ -2347,8 +2359,8 @@ impl NativeCascadeSession {
                 compile_s: self.compile_s,
                 reconstruct_s,
                 log_z,
-                log_z_lb: log_z,
-                log_z_ub: log_z,
+                log_z_lb: None,
+                log_z_ub: None,
                 log_z_se,
             },
             evals_source,
@@ -2404,11 +2416,25 @@ impl NativeCascadeSession {
                 scatter: g.scatter,
                 log_scale_sum: g.log_scale_sum,
                 exact_single_sigma: g.exact_single_sigma,
+                suff_bounds: if g.exact_single_sigma.is_some() {
+                    None
+                } else {
+                    Some(GroupSuffBounds {
+                        y_bar: g.y_bar_bounds,
+                        obs_weight: g.obs_weight_bounds,
+                        scatter: g.scatter_bounds,
+                        log_scale_sum: g.log_scale_bounds,
+                    })
+                },
             })
             .collect();
         let hierarchy =
             CollapsedNormalHierarchy::new(mu_prior, spec.fixed_mu, tau_prior, &groups).ok()?;
 
+        // Respect tight `max_evals` caps before spending probe evaluations.
+        if cfg.max_evals > 0 && (cfg.max_evals as u64) < 4 {
+            return None;
+        }
         // Zero-offset exact Bayes-identity certification at 4 deterministic probes.
         let mut scratch = ReducedScratch::default();
         let mut q = vec![0.0_f64; spec.reduced_dim];
@@ -2449,22 +2475,30 @@ impl NativeCascadeSession {
         draws_per_chain: usize,
         engine_name: &str,
         model_hash: &str,
-    ) -> Result<NativeRunResult, String> {
+    ) -> Result<CollapsedCore1DAttempt<NativeRunResult>, String> {
         let plan = self.posterior.plan();
         let threads_allow_par = !matches!(cfg.threads, Some(0 | 1));
         let parallel_chains = cfg.parallel_chains.unwrap_or(threads_allow_par);
+        let max_squeeze_evals =
+            (cfg.max_evals > 0).then(|| (cfg.max_evals as u64).saturating_sub(probe_evals));
         let t_infer = Instant::now();
 
         let run_body = || -> Result<_, String> {
-            let sample_out = hierarchy
-                .sample_exact(
-                    DEFAULT_SQUEEZE_BINS,
-                    n_chains,
-                    draws_per_chain,
-                    cfg.seed,
-                    parallel_chains,
-                )
-                .map_err(|e| e.to_string())?;
+            let sample_out = match hierarchy.sample_exact_budgeted(
+                DEFAULT_SQUEEZE_BINS,
+                n_chains,
+                draws_per_chain,
+                cfg.seed,
+                parallel_chains,
+                max_squeeze_evals,
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    return Ok(CollapsedCore1DAttempt::Fallback(format!(
+                        "1D collapsed-core squeeze rejection failed closed and fell back to Cascade: {err}"
+                    )));
+                }
+            };
             let mut red_chains = Vec::with_capacity(n_chains);
             for ch in &sample_out.draws {
                 let mut r_ch = Vec::with_capacity(ch.len());
@@ -2482,49 +2516,80 @@ impl NativeCascadeSession {
             let (chains_constrained, draws_constrained, draws_unconstrained) =
                 self.reconstruct_chains_full(&red_chains, cfg.seed, parallel_chains)?;
             let reconstruct_s = t_recon.elapsed().as_secs_f64();
-            Ok((
+            Ok(CollapsedCore1DAttempt::Completed(Box::new((
                 sample_out,
                 chains_constrained,
                 draws_constrained,
                 draws_unconstrained,
                 reconstruct_s,
-            ))
+            ))))
+        };
+
+        let attempt = if parallel_chains
+            && let Some(k) = cfg.threads
+            && k > 1
+        {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(k)
+                .build()
+                .map_err(|e| format!("build rayon thread pool ({k}): {e}"))?;
+            pool.install(run_body)?
+        } else {
+            run_body()?
         };
 
         let (sample_out, chains_constrained, draws_constrained, draws_unconstrained, reconstruct_s) =
-            if parallel_chains
-                && let Some(k) = cfg.threads
-                && k > 1
-            {
-                let pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(k)
-                    .build()
-                    .map_err(|e| format!("build rayon thread pool ({k}): {e}"))?;
-                pool.install(run_body)?
-            } else {
-                run_body()?
+            match attempt {
+                CollapsedCore1DAttempt::Completed(data) => *data,
+                CollapsedCore1DAttempt::Fallback(note) => {
+                    return Ok(CollapsedCore1DAttempt::Fallback(note));
+                }
             };
 
         let wall_time_s = t_infer.elapsed().as_secs_f64();
         let enc = sample_out.enclosure;
         let tel = sample_out.telemetry;
-        let total_evals = probe_evals.saturating_add(tel.n_full_evals);
-        let (log_z, log_z_lb, log_z_ub, log_z_se) = match &self.provenance {
-            NormalizationProvenance::Exact => (
+        let warmup_evals = probe_evals.saturating_add(tel.setup_evals);
+        let total_evals = warmup_evals.saturating_add(tel.n_full_evals);
+        let exact_norm = self.provenance == NormalizationProvenance::Exact;
+        let (log_z, log_z_lb, log_z_ub, log_z_se) = if exact_norm {
+            (
                 enc.log_z_point,
                 Some(enc.log_z_lb),
                 Some(enc.log_z_ub),
-                Some(0.0),
-            ),
-            _ => (None, None, None, None),
+                Some(0.5 * (enc.log_z_ub - enc.log_z_lb).max(0.0)),
+            )
+        } else {
+            (None, None, None, None)
         };
         let evals_source = "exact_1d_squeeze_rejection".to_owned();
-        let output_contract =
-            if cfg.with_evidence && self.provenance == NormalizationProvenance::Exact {
-                OutputContract::IntegralEstimate
-            } else {
-                OutputContract::IndependentBatch
-            };
+        let output_contract = if cfg.with_evidence && exact_norm {
+            OutputContract::IntegralEstimate
+        } else {
+            OutputContract::IndependentBatch
+        };
+        let note = if exact_norm {
+            format!(
+                "Lean-backed 1D collapsed-core exact TV=0 squeeze rejection active: bins={} squeeze_acc={:.4} trials={} setup_evals={} full_evals={} logZ_enclosure=[{:.6}, {:.6}] width={:.3e}",
+                enc.n_bins,
+                tel.squeeze_accept_rate,
+                tel.n_trials,
+                tel.setup_evals,
+                tel.n_full_evals,
+                enc.log_z_lb,
+                enc.log_z_ub,
+                enc.width,
+            )
+        } else {
+            format!(
+                "Lean-backed 1D collapsed-core exact TV=0 squeeze rejection active: bins={} squeeze_acc={:.4} trials={} setup_evals={} full_evals={}",
+                enc.n_bins,
+                tel.squeeze_accept_rate,
+                tel.n_trials,
+                tel.setup_evals,
+                tel.n_full_evals,
+            )
+        };
         let diag = CascadeDiagnostics {
             cascade_version: "0.9.0-squeeze-1d".to_owned(),
             output_contract,
@@ -2537,6 +2602,7 @@ impl NativeCascadeSession {
             log_z_lb,
             log_z_ub,
             n_divergent: 0,
+            warmup_evals,
             sampling_evals: tel.n_full_evals,
             total_evals,
             max_evals: cfg.max_evals as u64,
@@ -2545,16 +2611,7 @@ impl NativeCascadeSession {
             n_chains: chains_constrained.len(),
             draws_per_chain: chains_constrained.first().map_or(0, Vec::len),
             requested_draws_per_chain: draws_per_chain,
-            notes: vec![format!(
-                "Lean-backed 1D collapsed-core exact TV=0 squeeze rejection active: bins={} squeeze_acc={:.4} trials={} full_evals={} logZ_enclosure=[{:.6}, {:.6}] width={:.3e}",
-                enc.n_bins,
-                tel.squeeze_accept_rate,
-                tel.n_trials,
-                tel.n_full_evals,
-                enc.log_z_lb,
-                enc.log_z_ub,
-                enc.width,
-            )],
+            notes: vec![note],
             ..CascadeDiagnostics::default()
         };
 
@@ -2612,14 +2669,16 @@ impl NativeCascadeSession {
             None,
         )?;
 
-        Ok(NativeRunResult {
-            bench,
-            chains_constrained,
-            log_weights: None,
-            abstained: false,
-            abstain_reason: None,
-            worker_diagnostics,
-        })
+        Ok(CollapsedCore1DAttempt::Completed(Box::new(
+            NativeRunResult {
+                bench,
+                chains_constrained,
+                log_weights: None,
+                abstained: false,
+                abstain_reason: None,
+                worker_diagnostics,
+            },
+        )))
     }
 
     #[allow(
@@ -2636,22 +2695,30 @@ impl NativeCascadeSession {
         n_chains: usize,
         draws_per_chain: usize,
         model_hash: &str,
-    ) -> Result<NativeFlatRunResult, String> {
+    ) -> Result<CollapsedCore1DAttempt<NativeFlatRunResult>, String> {
         let plan = self.posterior.plan();
         let threads_allow_par = !matches!(cfg.threads, Some(0 | 1));
         let parallel_chains = cfg.parallel_chains.unwrap_or(threads_allow_par);
+        let max_squeeze_evals =
+            (cfg.max_evals > 0).then(|| (cfg.max_evals as u64).saturating_sub(probe_evals));
         let t_infer = Instant::now();
 
         let run_body = || -> Result<_, String> {
-            let sample_out = hierarchy
-                .sample_exact(
-                    DEFAULT_SQUEEZE_BINS,
-                    n_chains,
-                    draws_per_chain,
-                    cfg.seed,
-                    parallel_chains,
-                )
-                .map_err(|e| e.to_string())?;
+            let sample_out = match hierarchy.sample_exact_budgeted(
+                DEFAULT_SQUEEZE_BINS,
+                n_chains,
+                draws_per_chain,
+                cfg.seed,
+                parallel_chains,
+                max_squeeze_evals,
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    return Ok(CollapsedCore1DAttempt::Fallback(format!(
+                        "1D collapsed-core squeeze rejection failed closed and fell back to Cascade: {err}"
+                    )));
+                }
+            };
             let mut red_chains = Vec::with_capacity(n_chains);
             for ch in &sample_out.draws {
                 let mut r_ch = Vec::with_capacity(ch.len());
@@ -2669,10 +2736,14 @@ impl NativeCascadeSession {
             let flat_draws =
                 self.reconstruct_chains_flat(&red_chains, cfg.seed, parallel_chains)?;
             let reconstruct_s = t_recon.elapsed().as_secs_f64();
-            Ok((sample_out, flat_draws, reconstruct_s))
+            Ok(CollapsedCore1DAttempt::Completed(Box::new((
+                sample_out,
+                flat_draws,
+                reconstruct_s,
+            ))))
         };
 
-        let (sample_out, flat_draws, reconstruct_s) = if parallel_chains
+        let attempt = if parallel_chains
             && let Some(k) = cfg.threads
             && k > 1
         {
@@ -2685,26 +2756,57 @@ impl NativeCascadeSession {
             run_body()?
         };
 
+        let (sample_out, flat_draws, reconstruct_s) = match attempt {
+            CollapsedCore1DAttempt::Completed(data) => *data,
+            CollapsedCore1DAttempt::Fallback(note) => {
+                return Ok(CollapsedCore1DAttempt::Fallback(note));
+            }
+        };
+
         let wall_time_s = t_infer.elapsed().as_secs_f64();
         let enc = sample_out.enclosure;
         let tel = sample_out.telemetry;
-        let total_evals = probe_evals.saturating_add(tel.n_full_evals);
-        let (log_z, log_z_lb, log_z_ub, log_z_se) = match &self.provenance {
-            NormalizationProvenance::Exact => (
+        let warmup_evals = probe_evals.saturating_add(tel.setup_evals);
+        let total_evals = warmup_evals.saturating_add(tel.n_full_evals);
+        let exact_norm = self.provenance == NormalizationProvenance::Exact;
+        let (log_z, log_z_lb, log_z_ub, log_z_se) = if exact_norm {
+            (
                 enc.log_z_point,
                 Some(enc.log_z_lb),
                 Some(enc.log_z_ub),
-                Some(0.0),
-            ),
-            _ => (None, None, None, None),
+                Some(0.5 * (enc.log_z_ub - enc.log_z_lb).max(0.0)),
+            )
+        } else {
+            (None, None, None, None)
         };
         let evals_source = "exact_1d_squeeze_rejection";
-        let output_contract =
-            if cfg.with_evidence && self.provenance == NormalizationProvenance::Exact {
-                OutputContract::IntegralEstimate
-            } else {
-                OutputContract::IndependentBatch
-            };
+        let output_contract = if cfg.with_evidence && exact_norm {
+            OutputContract::IntegralEstimate
+        } else {
+            OutputContract::IndependentBatch
+        };
+        let note = if exact_norm {
+            format!(
+                "Lean-backed 1D collapsed-core exact TV=0 squeeze rejection active: bins={} squeeze_acc={:.4} trials={} setup_evals={} full_evals={} logZ_enclosure=[{:.6}, {:.6}] width={:.3e}",
+                enc.n_bins,
+                tel.squeeze_accept_rate,
+                tel.n_trials,
+                tel.setup_evals,
+                tel.n_full_evals,
+                enc.log_z_lb,
+                enc.log_z_ub,
+                enc.width,
+            )
+        } else {
+            format!(
+                "Lean-backed 1D collapsed-core exact TV=0 squeeze rejection active: bins={} squeeze_acc={:.4} trials={} setup_evals={} full_evals={}",
+                enc.n_bins,
+                tel.squeeze_accept_rate,
+                tel.n_trials,
+                tel.setup_evals,
+                tel.n_full_evals,
+            )
+        };
         let diag = CascadeDiagnostics {
             cascade_version: "0.9.0-squeeze-1d".to_owned(),
             output_contract,
@@ -2717,6 +2819,7 @@ impl NativeCascadeSession {
             log_z_lb,
             log_z_ub,
             n_divergent: 0,
+            warmup_evals,
             sampling_evals: tel.n_full_evals,
             total_evals,
             max_evals: cfg.max_evals as u64,
@@ -2725,16 +2828,7 @@ impl NativeCascadeSession {
             n_chains,
             draws_per_chain,
             requested_draws_per_chain: draws_per_chain,
-            notes: vec![format!(
-                "Lean-backed 1D collapsed-core exact TV=0 squeeze rejection active: bins={} squeeze_acc={:.4} trials={} full_evals={} logZ_enclosure=[{:.6}, {:.6}] width={:.3e}",
-                enc.n_bins,
-                tel.squeeze_accept_rate,
-                tel.n_trials,
-                tel.n_full_evals,
-                enc.log_z_lb,
-                enc.log_z_ub,
-                enc.width,
-            )],
+            notes: vec![note],
             ..CascadeDiagnostics::default()
         };
 
@@ -2760,18 +2854,20 @@ impl NativeCascadeSession {
             None,
         )?;
 
-        Ok(NativeFlatRunResult {
-            n_chains,
-            draws_per_chain,
-            constrained_dim: self.param_names.len(),
-            flat_draws,
-            log_weights: None,
-            abstained: false,
-            abstain_reason: None,
-            worker_diagnostics,
-            wall_time_s,
-            reconstruct_s,
-        })
+        Ok(CollapsedCore1DAttempt::Completed(Box::new(
+            NativeFlatRunResult {
+                n_chains,
+                draws_per_chain,
+                constrained_dim: self.param_names.len(),
+                flat_draws,
+                log_weights: None,
+                abstained: false,
+                abstain_reason: None,
+                worker_diagnostics,
+                wall_time_s,
+                reconstruct_s,
+            },
+        )))
     }
 
     fn build_worker_diagnostics(
@@ -2928,6 +3024,11 @@ impl NativeCascadeSession {
         }
         Ok(row)
     }
+}
+
+enum CollapsedCore1DAttempt<T> {
+    Completed(Box<T>),
+    Fallback(String),
 }
 
 struct WorkerDiagMeta<'a> {

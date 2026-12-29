@@ -552,6 +552,7 @@ fn general_scale_priors_fixed_mu_1d_and_multi_obs_groups_enclosures_sound() {
             scatter: 3.1,
             log_scale_sum: 0.7,
             exact_single_sigma: None,
+            suff_bounds: None,
         },
         CollapsedNormalGroup {
             y_bar: -1.8,
@@ -560,6 +561,7 @@ fn general_scale_priors_fixed_mu_1d_and_multi_obs_groups_enclosures_sound() {
             scatter: 1.4,
             log_scale_sum: -0.2,
             exact_single_sigma: None,
+            suff_bounds: None,
         },
         CollapsedNormalGroup::single(9.0, 2.0),
     ];
@@ -801,4 +803,307 @@ fn negative_controls_fail_closed_cleanly() {
         CollapsedNormalHierarchy::new(None, 0.0, ScalePrior1D::HalfCauchy { scale: 1.0 }, &[]),
         Err(SqueezeError::InvalidModel { .. })
     ));
+}
+
+#[test]
+fn stage0_oracle_constant_offset_preserved_and_unknown_provenance_hides_enclosure() {
+    use numenomics_cascade::target::Target;
+    use std::sync::Arc;
+
+    struct ShiftedGraphTarget {
+        inner: GraphTarget,
+        shift: f64,
+        prov: NormalizationProvenance,
+    }
+    impl Target for ShiftedGraphTarget {
+        fn dim(&self) -> usize {
+            self.inner.dim()
+        }
+        fn log_density(&self, x: &[f64]) -> f64 {
+            self.inner.log_density(x) + self.shift
+        }
+        fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+            self.inner.log_density_grad(x, grad) + self.shift
+        }
+        fn normalization(&self) -> NormalizationProvenance {
+            self.prov.clone()
+        }
+    }
+
+    let build_graph = || {
+        let mut g = FactorGraph::new();
+        let mu = g.add_block("mu", VarType::Continuous, &[], false).unwrap();
+        let tau = g
+            .add_block(
+                "tau",
+                VarType::Constrained(SupportConstraint::LowerBound(0.0)),
+                &[],
+                false,
+            )
+            .unwrap();
+        let theta = g
+            .add_block("theta", VarType::Continuous, &[8], true)
+            .unwrap();
+        g.add_factor(
+            "mu_prior",
+            FactorKind::Normal,
+            &[g.var(mu, 0), Expr::c(0.0), Expr::c(5.0)],
+        )
+        .unwrap();
+        g.add_factor(
+            "tau_prior",
+            FactorKind::Cauchy,
+            &[g.var(tau, 0), Expr::c(0.0), Expr::c(5.0)],
+        )
+        .unwrap();
+        g.add_factor("tau_half_norm", FactorKind::Expression, &[Expr::c(LN_2)])
+            .unwrap();
+        for j in 0..8 {
+            g.add_factor(
+                format!("th[{j}]"),
+                FactorKind::Normal,
+                &[g.var(theta, j), g.var(mu, 0), g.var(tau, 0)],
+            )
+            .unwrap();
+            g.add_factor(
+                format!("y[{j}]"),
+                FactorKind::Normal,
+                &[
+                    Expr::c(EIGHT_SCHOOLS_Y[j]),
+                    g.var(theta, j),
+                    Expr::c(EIGHT_SCHOOLS_SIGMA[j]),
+                ],
+            )
+            .unwrap();
+        }
+        g
+    };
+
+    // B2 regression: oracle = graph + 3.0 and oracle = graph - 7.5 with Exact provenance.
+    for shift in [3.0_f64, -7.5_f64] {
+        let g = build_graph();
+        let mg = ModelGraph::from_factor_graph("test_ir", g.clone());
+        let target = ShiftedGraphTarget {
+            inner: GraphTarget::new(Arc::new(g)),
+            shift,
+            prov: NormalizationProvenance::Exact,
+        };
+        let cfg = CascadeConfig {
+            n_chains: 2,
+            draws_per_chain: 200,
+            seed: 19,
+            output_contract: OutputContract::IntegralEstimate,
+            ..CascadeConfig::default()
+        };
+        let out = run_cascade_with_model(&target, Some(&mg), &cfg);
+        assert!(
+            !out.abstained,
+            "shift={shift} abstained: {:?}",
+            out.abstain_reason
+        );
+        assert_eq!(
+            out.diagnostics.kernel,
+            Some(CascadeKernel::SqueezeRejection1D)
+        );
+        let ie = out.integral_estimate.expect("IntegralEstimateSummary");
+        let expected = EIGHT_SCHOOLS_LOG_Z_REF + shift;
+        let lz = ie.absolute_log_z_hat.expect("absolute_log_z_hat");
+        let lb = ie.log_z_lb.expect("log_z_lb");
+        let ub = ie.log_z_ub.expect("log_z_ub");
+        assert!(
+            (lz - expected).abs() <= 1e-12,
+            "shift={shift}: log_z={lz:.16} vs expected={expected:.16}"
+        );
+        assert!(
+            lb <= expected && expected <= ub,
+            "shift={shift}: expected {expected:.16} outside [{lb:.16}, {ub:.16}]"
+        );
+        // SF6: honest half-width SE.
+        assert!(
+            (ie.log_z_mcse - 0.5 * (ub - lb)).abs() < 1e-15 && ie.log_z_mcse > 0.0,
+            "expected honest half-width log_z_mcse, got {}",
+            ie.log_z_mcse
+        );
+    }
+
+    // SF4 regression: Unknown provenance MUST omit log_z_lb/ub AND hide enclosure in notes!
+    let g = build_graph();
+    let mg = ModelGraph::from_factor_graph("test_ir", g.clone());
+    let target_unk = ShiftedGraphTarget {
+        inner: GraphTarget::new(Arc::new(g)),
+        shift: 3.0,
+        prov: NormalizationProvenance::Unknown,
+    };
+    let cfg = CascadeConfig {
+        n_chains: 2,
+        draws_per_chain: 200,
+        seed: 19,
+        output_contract: OutputContract::IntegralEstimate,
+        ..CascadeConfig::default()
+    };
+    let out_unk = run_cascade_with_model(&target_unk, Some(&mg), &cfg);
+    assert_eq!(
+        out_unk.diagnostics.kernel,
+        Some(CascadeKernel::SqueezeRejection1D)
+    );
+    assert!(out_unk.diagnostics.log_z_lb.is_none());
+    assert!(out_unk.diagnostics.log_z_ub.is_none());
+    let ie_unk = out_unk.integral_estimate.expect("IntegralEstimateSummary");
+    assert!(!ie_unk.is_absolute_evidence);
+    assert!(ie_unk.absolute_log_z_hat.is_none());
+    assert!(ie_unk.log_z_lb.is_none());
+    assert!(ie_unk.log_z_ub.is_none());
+    assert!(
+        !out_unk
+            .diagnostics
+            .notes
+            .iter()
+            .any(|n| n.contains("logZ_enclosure")),
+        "Unknown provenance must not leak logZ_enclosure in notes: {:?}",
+        out_unk.diagnostics.notes
+    );
+}
+
+#[test]
+fn rng_streams_disjoint_across_450k_draws_no_overlap() {
+    use numenomics_cascade::sampling::{self, StreamTag};
+    use numenomics_core::rng::PhaseDomain;
+    use std::collections::HashSet;
+
+    // B3 regression: verify dedicated StreamTag::SqueezeRejection1D, StreamTag::CollapsedCoreMu,
+    // and Stage-0 StreamTag::BackSample (offset 0x5354_4730) never collide across 450,000 draws
+    // (covering the prior 191,743 lag collision!).
+    let seed = 42_u64;
+    let chain = 0_u64;
+    let mut squeeze_firsts = HashSet::with_capacity(450_000);
+    for di in 0..450_000_u64 {
+        let mut r_sq = sampling::stream(
+            seed,
+            PhaseDomain::Production,
+            chain,
+            StreamTag::SqueezeRejection1D,
+            di,
+        );
+        squeeze_firsts.insert(r_sq.uniform_f64().to_bits());
+    }
+    for di in 0..450_000_u64 {
+        let mut r_mu = sampling::stream(
+            seed,
+            PhaseDomain::Production,
+            chain,
+            StreamTag::CollapsedCoreMu,
+            di,
+        );
+        let mut r_bs = sampling::stream(
+            seed,
+            PhaseDomain::Production,
+            chain,
+            StreamTag::BackSample,
+            0x5354_4730_u64.wrapping_add(di),
+        );
+        let b_mu = r_mu.uniform_f64().to_bits();
+        let b_bs = r_bs.uniform_f64().to_bits();
+        assert_ne!(
+            b_mu, b_bs,
+            "CollapsedCoreMu vs BackSample collision at di={di}"
+        );
+        assert!(
+            !squeeze_firsts.contains(&b_mu),
+            "SqueezeRejection1D vs CollapsedCoreMu collision at di={di}"
+        );
+        assert!(
+            !squeeze_firsts.contains(&b_bs),
+            "SqueezeRejection1D vs BackSample collision at di={di}"
+        );
+    }
+}
+
+#[test]
+fn extreme_multi_obs_n20000_y1e6_outward_group_stats_and_budget_respected() {
+    // SF1 regression: extreme n = 20,000 observations centered around y ~ 1e6!
+    // Use exact symmetric integers around 1_000_000.0 so the exact mathematical mean is
+    // identically 1_000_000.0 and exact scatter is analytically closed-form (zero FP drift!).
+    let n = 20_000usize;
+    let base = 1_000_000.0_f64;
+    let sigma = 1.5_f64;
+    let mut ys = Vec::with_capacity(n);
+    let sigmas = vec![sigma; n];
+    // Symmetric pairs +k*0.1 and -k*0.1 around `base` (exact mean = base!).
+    let mut exact_sum_sq = 0.0_f64;
+    for i in 0..(n / 2) {
+        let d = ((i % 50) as f64 + 0.5) * 0.1;
+        ys.push(base + d);
+        ys.push(base - d);
+        exact_sum_sq += 2.0 * d * d;
+    }
+    let exact_weight = (n as f64) / (sigma * sigma);
+    let exact_scatter = exact_sum_sq / (sigma * sigma);
+    let exact_log_scale = (n as f64) * sigma.ln();
+
+    let g1 = CollapsedNormalGroup::from_observations(&ys, &sigmas).expect("20k obs group");
+    let g2 = CollapsedNormalGroup::single(base + 2.0, 2.0);
+    let h = CollapsedNormalHierarchy::new(
+        Some(GaussianLocationPrior {
+            mean: base,
+            sd: 5.0,
+        }),
+        base,
+        ScalePrior1D::HalfCauchy { scale: 2.0 },
+        &[g1, g2],
+    )
+    .expect("extreme 20k hierarchy");
+
+    // Independent exact reference using closed-form (exact_weight, exact_scatter, exact_log_scale).
+    let g1_exact = CollapsedNormalGroup {
+        y_bar: base,
+        obs_weight: exact_weight,
+        count: n,
+        scatter: exact_scatter,
+        log_scale_sum: exact_log_scale,
+        exact_single_sigma: None,
+        suff_bounds: None,
+    };
+    let h_ref = CollapsedNormalHierarchy::new(
+        Some(GaussianLocationPrior {
+            mean: base,
+            sd: 5.0,
+        }),
+        base,
+        ScalePrior1D::HalfCauchy { scale: 2.0 },
+        &[g1_exact, g2],
+    )
+    .expect("exact reference hierarchy");
+    let true_log_z = h_ref
+        .build_adaptive_envelope(512)
+        .unwrap()
+        .enclosure()
+        .log_z_point
+        .unwrap();
+
+    let env = h.build_adaptive_envelope(512).expect("512-bin envelope");
+    let enc = env.enclosure();
+    assert!(
+        enc.log_z_lb <= true_log_z && true_log_z <= enc.log_z_ub,
+        "SF1: true log Z ({true_log_z:.12}) fell outside outward enclosure [{:.12}, {:.12}]",
+        enc.log_z_lb,
+        enc.log_z_ub
+    );
+
+    // SF2 regression: tight max_evals budget fails closed with BudgetExceeded; generous budget
+    // succeeds with setup_evals + n_full_evals <= max_evals!
+    assert!(matches!(
+        h.sample_exact_budgeted(DEFAULT_SQUEEZE_BINS, 2, 100, 7, false, Some(50)),
+        Err(SqueezeError::BudgetExceeded { .. })
+    ));
+    let cap = 2_000_u64;
+    let out_b = h
+        .sample_exact_budgeted(DEFAULT_SQUEEZE_BINS, 2, 200, 7, false, Some(cap))
+        .expect("generous budget succeeds");
+    assert!(out_b.telemetry.setup_evals > 0);
+    assert!(
+        out_b.telemetry.setup_evals + out_b.telemetry.n_full_evals <= cap,
+        "used {} + {} > cap {cap}",
+        out_b.telemetry.setup_evals,
+        out_b.telemetry.n_full_evals
+    );
 }

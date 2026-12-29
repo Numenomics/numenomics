@@ -7,6 +7,7 @@ use super::priors::{
 use crate::plan::{CompiledPlan, resolve_dim_len_checked};
 use numenomics_cert::{ObsIndexSpec, ObsScaleSpec, classify_obs_scale};
 use numenomics_core::special::HALF_LN_2PI;
+use numenomics_ir::interval::{TRANSCENDENTAL_ULPS, next_down_n, next_up_n};
 use numenomics_model::{DimId, DistFamily, ExprId, Factor, VarId};
 use std::collections::BTreeMap;
 
@@ -31,6 +32,15 @@ pub(super) struct CenteredStats {
     /// Exact observation scale `s_0` when `count == 1` (`0.0` otherwise), preserving bit-exact
     /// `sigma_g` without an `exp(ln(sigma))` round-trip for 1-observation groups.
     single_sd: f64,
+    /// Outward-rounded FP64 interval bounds for certified multi-observation enclosures.
+    weight_dn: f64,
+    weight_up: f64,
+    num_dn: f64,
+    num_up: f64,
+    scatter_dn: f64,
+    scatter_up: f64,
+    log_scale_dn: f64,
+    log_scale_up: f64,
 }
 
 /// Marginal log-density of one group and its partials.
@@ -44,6 +54,7 @@ pub(super) struct GroupMarginal {
 
 impl CenteredStats {
     /// Adds observation `y` with scale `sd` (West's update of the weighted mean and scatter).
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
     pub(super) fn push(&mut self, y: f64, sd: f64) -> Result<(), String> {
         if !y.is_finite() {
             return Err(format!("non-finite observation {y}"));
@@ -56,11 +67,126 @@ impl CenteredStats {
                 "observation scale {sd} must be positive with a finite, nonzero precision"
             ));
         }
+        let sd2_dn = (sd * sd).next_down().max(0.0);
+        let sd2_up = (sd * sd).next_up();
+        let wi_dn = if sd2_up.is_finite() && sd2_up > 0.0 {
+            (1.0 / sd2_up).next_down().max(0.0)
+        } else {
+            0.0
+        };
+        let wi_up = if sd2_dn > 0.0 {
+            (1.0 / sd2_dn).next_up()
+        } else {
+            f64::INFINITY
+        };
+        let ls_dn = next_down_n(sd.ln(), TRANSCENDENTAL_ULPS);
+        let ls_up = next_up_n(sd.ln(), TRANSCENDENTAL_ULPS);
+
         if self.count == 0 {
             self.anchor = y;
             self.single_sd = sd;
+            self.weight_dn = wi_dn;
+            self.weight_up = wi_up;
+            self.num_dn = 0.0;
+            self.num_up = 0.0;
+            self.scatter_dn = 0.0;
+            self.scatter_up = 0.0;
+            self.log_scale_dn = ls_dn;
+            self.log_scale_up = ls_up;
         } else {
             self.single_sd = 0.0;
+            let off_dn = if self.num_dn >= 0.0 {
+                (self.num_dn / self.weight_up).next_down().max(0.0)
+            } else {
+                -((-self.num_dn) / self.weight_dn).next_up()
+            };
+            let off_up = if self.num_up >= 0.0 {
+                (self.num_up / self.weight_dn).next_up()
+            } else {
+                -((-self.num_up) / self.weight_up).next_down().max(0.0)
+            };
+            let (dy_dn, dy_up) = if (y - self.anchor) == 0.0 {
+                (0.0, 0.0)
+            } else {
+                ((y - self.anchor).next_down(), (y - self.anchor).next_up())
+            };
+            let d_dn = (dy_dn - off_up).next_down();
+            let d_up = (dy_up - off_dn).next_up();
+            let (d2_dn, d2_up) = if d_dn >= 0.0 {
+                ((d_dn * d_dn).next_down().max(0.0), (d_up * d_up).next_up())
+            } else if d_up <= 0.0 {
+                let lo = -d_up;
+                let hi = -d_dn;
+                ((lo * lo).next_down().max(0.0), (hi * hi).next_up())
+            } else {
+                let m = (-d_dn).max(d_up);
+                (0.0, (m * m).next_up())
+            };
+            // Monotone form `1 / (1/w_old + 1/wi)` avoids numerator/denominator dependency blowup.
+            let inv_sum_up = ((1.0 / self.weight_dn).next_up() + (1.0 / wi_dn).next_up()).next_up();
+            let inv_sum_dn = ((1.0 / self.weight_up).next_down().max(0.0)
+                + (1.0 / wi_up).next_down().max(0.0))
+            .next_down()
+            .max(0.0);
+            let coef_dn = if inv_sum_up.is_finite() && inv_sum_up > 0.0 {
+                (1.0 / inv_sum_up).next_down().max(0.0)
+            } else {
+                0.0
+            };
+            let coef_up = if inv_sum_dn > 0.0 {
+                (1.0 / inv_sum_dn).next_up()
+            } else {
+                f64::INFINITY
+            };
+            let inc_dn = if coef_dn == 0.0 || d2_dn == 0.0 {
+                0.0
+            } else {
+                (coef_dn * d2_dn).next_down().max(0.0)
+            };
+            let inc_up = if coef_up == 0.0 || d2_up == 0.0 {
+                0.0
+            } else {
+                (coef_up * d2_up).next_up()
+            };
+            self.scatter_dn = if self.scatter_dn == 0.0 {
+                inc_dn
+            } else if inc_dn == 0.0 {
+                self.scatter_dn
+            } else {
+                (self.scatter_dn + inc_dn).next_down().max(0.0)
+            };
+            self.scatter_up = if self.scatter_up == 0.0 {
+                inc_up
+            } else if inc_up == 0.0 {
+                self.scatter_up
+            } else {
+                (self.scatter_up + inc_up).next_up()
+            };
+
+            let term_dn = if dy_dn >= 0.0 {
+                if wi_dn == 0.0 || dy_dn == 0.0 {
+                    0.0
+                } else {
+                    (wi_dn * dy_dn).next_down().max(0.0)
+                }
+            } else {
+                -(wi_up * (-dy_dn)).next_up()
+            };
+            let term_up = if dy_up >= 0.0 {
+                if wi_up == 0.0 || dy_up == 0.0 {
+                    0.0
+                } else {
+                    (wi_up * dy_up).next_up()
+                }
+            } else {
+                -(wi_dn * (-dy_up)).next_down().max(0.0)
+            };
+            self.num_dn = (self.num_dn + term_dn).next_down();
+            self.num_up = (self.num_up + term_up).next_up();
+            self.weight_dn = (self.weight_dn + wi_dn).next_down().max(0.0);
+            self.weight_up = (self.weight_up + wi_up).next_up();
+            self.log_scale_dn = (self.log_scale_dn + ls_dn).next_down();
+            self.log_scale_up = (self.log_scale_up + ls_up).next_up();
         }
         let delta = (y - self.anchor) - self.offset;
         let frac = w / weight;
@@ -110,6 +236,39 @@ impl CenteredStats {
 
     pub(super) fn exact_single_sd(&self) -> Option<f64> {
         (self.count == 1 && self.scatter == 0.0 && self.single_sd > 0.0).then_some(self.single_sd)
+    }
+
+    pub(super) fn y_bar_bounds(&self) -> (f64, f64) {
+        if self.count <= 1 {
+            (self.anchor, self.anchor)
+        } else {
+            let off_dn = if self.num_dn >= 0.0 {
+                (self.num_dn / self.weight_up).next_down().max(0.0)
+            } else {
+                -((-self.num_dn) / self.weight_dn).next_up()
+            };
+            let off_up = if self.num_up >= 0.0 {
+                (self.num_up / self.weight_dn).next_up()
+            } else {
+                -((-self.num_up) / self.weight_up).next_down().max(0.0)
+            };
+            (
+                (self.anchor + off_dn).next_down(),
+                (self.anchor + off_up).next_up(),
+            )
+        }
+    }
+
+    pub(super) const fn weight_bounds(&self) -> (f64, f64) {
+        (self.weight_dn, self.weight_up)
+    }
+
+    pub(super) const fn scatter_bounds(&self) -> (f64, f64) {
+        (self.scatter_dn, self.scatter_up)
+    }
+
+    pub(super) const fn log_scale_bounds(&self) -> (f64, f64) {
+        (self.log_scale_dn, self.log_scale_up)
     }
 
     /// `∑ ln normal(y_i | mu, sigma s_i)` and its partials in `mu` and `sigma`.

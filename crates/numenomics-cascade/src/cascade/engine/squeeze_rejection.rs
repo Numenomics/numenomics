@@ -1,24 +1,31 @@
 //! Lean-backed 1D collapsed-core exact `TV = 0` piecewise squeeze rejection and certified
 //! zero-slack `[log Z_lb, log Z_ub]` evidence enclosures.
 //!
-//! Strictly implements the formally verified Lean 4 theorems in `Numenomics/pudding`:
-//! - `Cascade.Transforms.SqueezeRejection` (`pudding#153`): disjoint partition coverage,
-//!   outward-rounded density bounds `L_k <= exp(ell(x)) <= exp(U_k)`, terminal-bin lower
-//!   density `L_term = 0`, and **shared uniform variate `u`** across squeeze acceptance
-//!   (`u * hi <= lo`) and full evaluation (`u * hi <= f(x)`), yielding exact `TV = 0`
-//!   independent i.i.d. draws.
-//! - `Cascade.Transforms.CollapsedCore` (`pudding#153`): exact monotone-split endpoint
-//!   envelopes `ell(u) = rising(t(u)) + falling(t(u))` on `u in [0, pi/2)` under
-//!   `tau = s * tan(u)` after analytically eliminating the common Gaussian location `mu`.
-//! - `Cascade.Transforms.CollapsedCoreEvidence` (`pudding#154`): exact normalizing-constant
-//!   restoration `evidenceLogConst(J, p) = log(2/pi) + (1/2) log p - (J/2) log(2 pi)` (and
-//!   general multi-observation group sufficient-statistic extension), zero-slack
-//!   `[log Z_lb, log Z_ub]` enclosures, certified gap bound `enclosure_width_bound`, and
-//!   monotonic tightening under bin refinement (`enclosure_refinement_monotone`).
+//! # Formal Lean 4 Coverage vs. Numerically Verified Extensions
+//! - **Formally proven in `Numenomics/pudding#153`–`#154`:**
+//!   - `Cascade.Transforms.SqueezeRejection` (`pudding#153`): generic piecewise squeeze
+//!     rejection (`TV = 0` and linear/log evidence bounds) for any certified disjoint
+//!     partition with `L_k <= exp(ell(x)) <= exp(U_k)`, `L_term = 0`, and a **single shared
+//!     uniform variate `u`** across fast squeeze acceptance (`u * hi <= lo`) and full
+//!     evaluation (`u * hi <= f(x)`).
+//!   - `Cascade.Transforms.CollapsedCore` (`pudding#153`) &
+//!     `Cascade.Transforms.CollapsedCoreEvidence` (`pudding#154`): exact monotone-split
+//!     endpoint envelopes `ell(u) = rising(t(u)) + falling(t(u))` on `u in [0, pi/2)` under
+//!     `tau = s * tan(u)`, exact `evidenceLogConst(J, p) = log(2/pi) + (1/2) log p - (J/2) log(2 pi)`,
+//!     zero-slack `[log Z_lb, log Z_ub]` enclosures, `enclosure_width_bound`, and
+//!     `enclosure_refinement_monotone` for **`HalfCauchy` scale prior + single observation per
+//!     group + marginalized conjugate Gaussian common location `mu`**.
+//! - **Numerically verified extensions (same outward-rounded monotone-split construction,
+//!   outside the current Lean theorem statements):**
+//!   - Additional positive scale priors: `HalfNormal`, `HalfStudentT(df >= 1)`, `Exponential`.
+//!   - Multi-observation group sufficient statistics (`count >= 2`) with outward-rounded FP64
+//!     accumulation enclosures.
+//!   - Fixed-`mu` 1D collapsed cores (`mu_prior = None`).
 //!
 //! # Portability
-//! Zero `unsafe_code`, strictly deterministic `Philox-4x32-10` substreams (serial == parallel
-//! bit-identical), and `--no-default-features` WASM-clean.
+//! Zero `unsafe_code`, strictly deterministic `Philox-4x32-10` substreams with dedicated
+//! disjoint [`StreamTag`] domains (serial == parallel bit-identical, zero stream overlap across
+//! up to `2^48` draws per chain), and `--no-default-features` WASM-clean.
 
 use core::f64::consts::{FRAC_PI_2, LN_2, PI, TAU};
 use std::collections::BinaryHeap;
@@ -300,6 +307,14 @@ pub enum SqueezeError {
         /// Certified upper bound.
         log_z_ub: f64,
     },
+    /// Evaluation budget `max_evals` exhausted during envelope setup, quadrature, or sampling.
+    #[error("evaluation budget ({max_evals}) exceeded (used {used_evals})")]
+    BudgetExceeded {
+        /// Evaluation budget cap.
+        max_evals: u64,
+        /// Evaluations consumed when budget was exceeded.
+        used_evals: u64,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -386,6 +401,9 @@ pub struct SqueezeTelemetry {
     pub n_squeeze_accepts: u64,
     /// Full target evaluations performed (`ell(x)` calls when `u * hi_k > L_k`).
     pub n_full_evals: u64,
+    /// Target/endpoint evaluations spent building the envelope and certifying quadrature `log Z`.
+    #[serde(default)]
+    pub setup_evals: u64,
     /// Draws accepted after full target evaluation.
     pub n_eval_accepts: u64,
     /// Fraction of trials accepted immediately by squeeze (`n_squeeze_accepts / n_trials`).
@@ -414,6 +432,8 @@ pub struct PiecewiseSqueezeEnvelope {
     log_shift: f64,
     /// Certified zero-slack evidence enclosure (including additive normalizing constant `[c_dn, c_up]`).
     enclosure: CertifiedLogZEnclosure,
+    /// Total evaluations spent building the envelope and certifying quadrature `log Z`.
+    setup_evals: u64,
 }
 
 impl PiecewiseSqueezeEnvelope {
@@ -672,7 +692,14 @@ impl PiecewiseSqueezeEnvelope {
             total_proposal_area,
             log_shift,
             enclosure,
+            setup_evals: 0,
         })
+    }
+
+    /// Evaluations spent constructing this envelope and certifying its quadrature `log Z`.
+    #[must_use]
+    pub const fn setup_evals(&self) -> u64 {
+        self.setup_evals
     }
 
     /// Number of disjoint bins in this envelope.
@@ -782,9 +809,10 @@ impl PiecewiseSqueezeEnvelope {
 
     /// Draw `n_chains x draws_per_chain` independent exact `TV = 0` samples.
     ///
-    /// Every `(chain, draw)` uses its own deterministic `Philox-4x32-10` substream, so
-    /// `parallel == false` and `parallel == true` (and `--no-default-features` WASM) are
-    /// bit-for-bit identical.
+    /// Every `(chain, draw)` uses its own deterministic `Philox-4x32-10` substream under the
+    /// dedicated [`StreamTag::SqueezeRejection1D`] domain (disjoint from `StreamTag::BackSample`),
+    /// so `parallel == false` and `parallel == true` (and `--no-default-features` WASM) are
+    /// bit-for-bit identical with zero stream overlap up to `2^48` draws per chain.
     ///
     /// # Errors
     /// Returns [`SqueezeError`] if any draw encounters a non-finite target, envelope violation,
@@ -800,10 +828,32 @@ impl PiecewiseSqueezeEnvelope {
     where
         F: Fn(f64) -> f64 + Sync,
     {
+        self.sample_chains_budgeted(log_density, n_chains, draws_per_chain, seed, parallel, None)
+    }
+
+    /// Budgeted variant of [`Self::sample_chains`] enforcing an optional hard cap
+    /// `max_full_evals` on target evaluations during sampling.
+    ///
+    /// # Errors
+    /// Returns [`SqueezeError::BudgetExceeded`] if full target evaluations exceed
+    /// `max_full_evals`, or any [`SqueezeError`] from [`Self::sample_one`].
+    pub fn sample_chains_budgeted<F>(
+        &self,
+        log_density: &F,
+        n_chains: usize,
+        draws_per_chain: usize,
+        seed: u64,
+        parallel: bool,
+        max_full_evals: Option<u64>,
+    ) -> Result<(Vec<Vec<f64>>, SqueezeTelemetry), SqueezeError>
+    where
+        F: Fn(f64) -> f64 + Sync,
+    {
         if n_chains == 0 || draws_per_chain == 0 {
             return Ok((
                 vec![Vec::new(); n_chains],
                 SqueezeTelemetry {
+                    setup_evals: self.setup_evals,
                     n_bins: self.bins.len(),
                     ..SqueezeTelemetry::default()
                 },
@@ -821,13 +871,21 @@ impl PiecewiseSqueezeEnvelope {
                     seed,
                     PhaseDomain::Production,
                     ci as u64,
-                    StreamTag::BackSample,
-                    0x5351_5A31_u64.wrapping_add(di as u64),
+                    StreamTag::SqueezeRejection1D,
+                    di as u64,
                 );
                 let (x, tr, was_squeeze, fe) = self.sample_one(log_density, &mut rng)?;
                 draws.push(x);
                 trials += tr;
                 evals += fe;
+                if let Some(cap) = max_full_evals
+                    && evals > cap
+                {
+                    return Err(SqueezeError::BudgetExceeded {
+                        max_evals: cap,
+                        used_evals: evals,
+                    });
+                }
                 if was_squeeze {
                     sq_acc += 1;
                 } else {
@@ -856,6 +914,14 @@ impl PiecewiseSqueezeEnvelope {
             total_ev_acc += ev;
             total_evals += fe;
         }
+        if let Some(cap) = max_full_evals
+            && total_evals > cap
+        {
+            return Err(SqueezeError::BudgetExceeded {
+                max_evals: cap,
+                used_evals: total_evals,
+            });
+        }
 
         let n_draws = n_chains * draws_per_chain;
         let denom = total_trials.max(1) as f64;
@@ -864,6 +930,7 @@ impl PiecewiseSqueezeEnvelope {
             n_trials: total_trials,
             n_squeeze_accepts: total_sq_acc,
             n_full_evals: total_evals,
+            setup_evals: self.setup_evals,
             n_eval_accepts: total_ev_acc,
             squeeze_accept_rate: (total_sq_acc as f64) / denom,
             total_accept_rate: (n_draws as f64) / denom,
@@ -886,27 +953,31 @@ pub struct GaussianLocationPrior {
     pub sd: f64,
 }
 
-/// Supported positive 1D scale priors `tau > 0` with Lean-certified tangent-chart monotone split.
+/// Supported positive 1D scale priors `tau > 0` with tangent-chart monotone split.
+///
+/// `HalfCauchy` is formally proven in `Numenomics/pudding` (`CollapsedCore.lean` &
+/// `CollapsedCoreEvidence.lean`); `HalfNormal`, `HalfStudentT(df >= 1)`, and `Exponential`
+/// use the same outward-rounded monotone-split construction and are numerically verified.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ScalePrior1D {
-    /// `tau ~ half_cauchy(scale)` (`CollapsedCore.lean` / `CollapsedCoreEvidence.lean`).
+    /// `tau ~ half_cauchy(scale)` (formally proven in `CollapsedCore.lean` / `CollapsedCoreEvidence.lean`).
     HalfCauchy {
         /// Positive scale `s > 0`.
         scale: f64,
     },
-    /// `tau ~ half_normal(scale)`.
+    /// `tau ~ half_normal(scale)` (numerically verified outward-rounded extension).
     HalfNormal {
         /// Positive scale `s > 0`.
         scale: f64,
     },
-    /// `tau ~ half_student_t(df, scale)` with `df >= 1.0`.
+    /// `tau ~ half_student_t(df, scale)` with `df >= 1.0` (numerically verified extension).
     HalfStudentT {
         /// Degrees of freedom `nu >= 1.0`.
         df: f64,
         /// Positive scale `s > 0`.
         scale: f64,
     },
-    /// `tau ~ exponential(rate)`.
+    /// `tau ~ exponential(rate)` (numerically verified extension).
     Exponential {
         /// Positive rate `lambda > 0`.
         rate: f64,
@@ -1137,12 +1208,25 @@ impl ScalePrior1D {
     }
 }
 
+/// Outward-rounded FP64 interval enclosures for multi-observation group sufficient statistics.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GroupSuffBounds {
+    /// Outward-rounded `[y_bar_dn, y_bar_up]`.
+    pub y_bar: (f64, f64),
+    /// Outward-rounded `[obs_weight_dn, obs_weight_up]` (`obs_weight_dn > 0`).
+    pub obs_weight: (f64, f64),
+    /// Outward-rounded `[scatter_dn, scatter_up]` (`scatter_dn >= 0`).
+    pub scatter: (f64, f64),
+    /// Outward-rounded `[log_scale_dn, log_scale_up]`.
+    pub log_scale_sum: (f64, f64),
+}
+
 /// Sufficient statistics for one non-empty group in a collapsed hierarchical normal model.
 ///
 /// Covers both single-observation-per-group hierarchies (`count == 1`, `sigma_eff = sigma_g`,
-/// `scatter == 0`, zero data-constant rounding overhead) and arbitrary multi-observation groups
-/// (`count >= 1` with `y_bar`, total precision `obs_weight = sum s_i^-2`, scatter `S_g`,
-/// and `log_scale_sum = sum ln s_i`).
+/// `scatter == 0`, zero data-constant rounding overhead — formally proven in
+/// `CollapsedCoreEvidence.lean`) and multi-observation groups (`count >= 1`, numerically
+/// verified with outward-rounded accumulation enclosures in [`GroupSuffBounds`]).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CollapsedNormalGroup {
     /// Weighted observation mean `y_bar_g`.
@@ -1158,6 +1242,10 @@ pub struct CollapsedNormalGroup {
     /// Exact single-observation scale `sigma_g` when `count == 1 && scatter == 0.0`,
     /// eliminating reciprocal rounding in `sigma_g^2` and keeping `D_g + 0.5 ln W_g == 0` exact.
     pub exact_single_sigma: Option<f64>,
+    /// Optional outward-rounded accumulation enclosures for `count >= 2` (when `None` on
+    /// `count >= 2`, conservative Higham-style relative error margins are applied outward).
+    #[serde(default)]
+    pub suff_bounds: Option<GroupSuffBounds>,
 }
 
 impl CollapsedNormalGroup {
@@ -1171,11 +1259,113 @@ impl CollapsedNormalGroup {
             scatter: 0.0,
             log_scale_sum: sigma.ln(),
             exact_single_sigma: Some(sigma),
+            suff_bounds: None,
         }
     }
 
+    /// Construct a multi-observation group directly from `(ys, sigmas)` with rigorous
+    /// step-by-step outward-rounded FP64 accumulation bounds.
+    ///
+    /// # Errors
+    /// Returns [`SqueezeError::InvalidModel`] if slices are empty, mismatched, or contain
+    /// non-finite / non-positive values.
+    pub fn from_observations(ys: &[f64], sigmas: &[f64]) -> Result<Self, SqueezeError> {
+        if ys.is_empty() || ys.len() != sigmas.len() {
+            return Err(SqueezeError::InvalidModel {
+                detail: format!(
+                    "from_observations requires non-empty equal slices, got {} and {}",
+                    ys.len(),
+                    sigmas.len()
+                ),
+            });
+        }
+        if ys.len() == 1 {
+            if !ys[0].is_finite() || !sigmas[0].is_finite() || !(sigmas[0] > 0.0) {
+                return Err(SqueezeError::InvalidModel {
+                    detail: "non-finite observation or non-positive sigma".to_owned(),
+                });
+            }
+            return Ok(Self::single(ys[0], sigmas[0]));
+        }
+        let mut acc = OutwardGroupAcc::default();
+        for (&y, &sd) in ys.iter().zip(sigmas) {
+            acc.push(y, sd).ok_or_else(|| SqueezeError::InvalidModel {
+                detail: format!("invalid observation (y={y}, sd={sd})"),
+            })?;
+        }
+        Ok(acc.into_group())
+    }
+
+    /// Resolve outward-rounded `(y_bar_dn, y_bar_up)`, `(w_dn, w_up)`, `(sc_dn, sc_up)`, and
+    /// `(ls_dn, ls_up)` enclosing FP64 accumulation rounding.
+    fn resolved_bounds(&self) -> Result<GroupSuffBounds, SqueezeError> {
+        if let Some(b) = self.suff_bounds {
+            if !(b.y_bar.0.is_finite()
+                && b.y_bar.1.is_finite()
+                && b.y_bar.0 <= b.y_bar.1
+                && b.obs_weight.0.is_finite()
+                && b.obs_weight.0 > 0.0
+                && b.obs_weight.1.is_finite()
+                && b.obs_weight.0 <= b.obs_weight.1
+                && b.scatter.0.is_finite()
+                && b.scatter.0 >= 0.0
+                && b.scatter.1.is_finite()
+                && b.scatter.0 <= b.scatter.1
+                && b.log_scale_sum.0.is_finite()
+                && b.log_scale_sum.1.is_finite()
+                && b.log_scale_sum.0 <= b.log_scale_sum.1)
+            {
+                return Err(SqueezeError::InvalidModel {
+                    detail: "invalid or non-finite GroupSuffBounds".to_owned(),
+                });
+            }
+            return Ok(b);
+        }
+        // Fallback for manually constructed multi-observation groups without explicit bounds:
+        // apply a conservative Higham-style relative margin `gamma = (8 * count) * eps`.
+        if !self.y_bar.is_finite()
+            || !self.obs_weight.is_finite()
+            || !(self.obs_weight > 0.0)
+            || !self.scatter.is_finite()
+            || self.scatter < 0.0
+            || !self.log_scale_sum.is_finite()
+        {
+            return Err(SqueezeError::InvalidModel {
+                detail: "non-finite or invalid group sufficient statistics".to_owned(),
+            });
+        }
+        if self.count <= 1 {
+            return Ok(GroupSuffBounds {
+                y_bar: (self.y_bar, self.y_bar),
+                obs_weight: (self.obs_weight, self.obs_weight),
+                scatter: (self.scatter, self.scatter),
+                log_scale_sum: (self.log_scale_sum, self.log_scale_sum),
+            });
+        }
+        let gamma = ((8.0 * (self.count as f64)) * f64::EPSILON).min(0.25);
+        let one_m = (1.0 - gamma).next_down().max(0.5);
+        let one_p = (1.0 + gamma).next_up();
+        let w_dn = mul_dn_nn(self.obs_weight, one_m);
+        let w_up = mul_up_nn(self.obs_weight, one_p);
+        let sc_dn = mul_dn_nn(self.scatter, one_m);
+        let sc_up = mul_up_nn(self.scatter, one_p);
+        let ls_rad = mul_up_nn(self.log_scale_sum.abs().max(1.0), gamma);
+        let ls_dn = sub_dn(self.log_scale_sum, ls_rad);
+        let ls_up = add_up(self.log_scale_sum, ls_rad);
+        let spread = (self.scatter / self.obs_weight).sqrt();
+        let y_rad = mul_up_nn(self.y_bar.abs().max(spread).max(1.0), gamma);
+        let y_dn = sub_dn(self.y_bar, y_rad);
+        let y_up = add_up(self.y_bar, y_rad);
+        Ok(GroupSuffBounds {
+            y_bar: (y_dn, y_up),
+            obs_weight: (w_dn, w_up),
+            scatter: (sc_dn, sc_up),
+            log_scale_sum: (ls_dn, ls_up),
+        })
+    }
+
     /// Outward-rounded bounds `[sigma2_dn, sigma2_up]` and point value `sigma2` for `1 / W_g`.
-    fn eff_var_bounds(&self) -> Result<(f64, f64, f64), SqueezeError> {
+    fn eff_var_bounds(&self, bounds: &GroupSuffBounds) -> Result<(f64, f64, f64), SqueezeError> {
         if let Some(s) = self.exact_single_sigma {
             if !s.is_finite() || !(s > 0.0) {
                 return Err(SqueezeError::InvalidModel {
@@ -1190,51 +1380,32 @@ impl CollapsedNormalGroup {
             }
             return Ok((mul_dn_nn(s, s), s2, mul_up_nn(s, s)));
         }
-        if !self.obs_weight.is_finite() || !(self.obs_weight > 0.0) {
-            return Err(SqueezeError::InvalidModel {
-                detail: format!(
-                    "group obs_weight must be finite and > 0, got {}",
-                    self.obs_weight
-                ),
-            });
-        }
         let s2 = 1.0 / self.obs_weight;
-        if !s2.is_finite() || !(s2 > 0.0) {
+        let s2_dn = div_dn_pos(1.0, bounds.obs_weight.1);
+        let s2_up = div_up_pos(1.0, bounds.obs_weight.0);
+        if !s2.is_finite() || !(s2 > 0.0) || !(s2_dn > 0.0) || !s2_up.is_finite() {
             return Err(SqueezeError::InvalidModel {
-                detail: format!("group 1/obs_weight invalid: {s2}"),
+                detail: format!("group 1/obs_weight invalid: [{s2_dn}, {s2}, {s2_up}]"),
             });
         }
-        Ok((
-            div_dn_pos(1.0, self.obs_weight),
-            s2,
-            div_up_pos(1.0, self.obs_weight),
-        ))
+        Ok((s2_dn, s2, s2_up))
     }
 
     /// Outward-rounded group sufficient-statistic constant `-(D_g + 0.5 S_g + 0.5 ln W_g)`.
     /// Identically `(0.0, 0.0, 0.0)` for exact single-observation groups (`n_g == 1`).
-    fn suff_const_bounds(&self) -> Result<(f64, f64, f64), SqueezeError> {
+    fn suff_const_bounds(&self, bounds: &GroupSuffBounds) -> Result<(f64, f64, f64), SqueezeError> {
         if self.count == 0 {
             return Err(SqueezeError::InvalidModel {
                 detail: "empty group passed to CollapsedNormalHierarchy".to_owned(),
             });
         }
-        if !self.y_bar.is_finite()
-            || !self.scatter.is_finite()
-            || self.scatter < 0.0
-            || !self.log_scale_sum.is_finite()
-        {
-            return Err(SqueezeError::InvalidModel {
-                detail: "non-finite or negative group sufficient statistics".to_owned(),
-            });
-        }
         if self.exact_single_sigma.is_some() && self.count == 1 && self.scatter == 0.0 {
             return Ok((0.0, 0.0, 0.0));
         }
-        let half_s_dn = mul_dn_nn(0.5, self.scatter);
-        let half_s_up = mul_up_nn(0.5, self.scatter);
-        let ln_w_dn = ln_dn(self.obs_weight);
-        let ln_w_up = ln_up(self.obs_weight);
+        let half_s_dn = mul_dn_nn(0.5, bounds.scatter.0);
+        let half_s_up = mul_up_nn(0.5, bounds.scatter.1);
+        let ln_w_dn = ln_dn(bounds.obs_weight.0);
+        let ln_w_up = ln_up(bounds.obs_weight.1);
         let half_ln_w_dn = if ln_w_dn >= 0.0 {
             mul_dn_nn(0.5, ln_w_dn)
         } else {
@@ -1245,10 +1416,165 @@ impl CollapsedNormalGroup {
         } else {
             -mul_dn_nn(0.5, -ln_w_up)
         };
-        let sum_dn = add_dn(add_dn(self.log_scale_sum, half_s_dn), half_ln_w_dn);
-        let sum_up = add_up(add_up(self.log_scale_sum, half_s_up), half_ln_w_up);
+        let sum_dn = add_dn(add_dn(bounds.log_scale_sum.0, half_s_dn), half_ln_w_dn);
+        let sum_up = add_up(add_up(bounds.log_scale_sum.1, half_s_up), half_ln_w_up);
         let exact = -(self.log_scale_sum + 0.5 * self.scatter + 0.5 * self.obs_weight.ln());
+        if !sum_dn.is_finite() || !sum_up.is_finite() || !exact.is_finite() {
+            return Err(SqueezeError::InvalidModel {
+                detail: "non-finite group sufficient-statistic constant bounds".to_owned(),
+            });
+        }
         Ok((-sum_up, exact, -sum_dn))
+    }
+}
+
+/// Step-by-step outward-rounded West sufficient-statistic accumulator for multi-observation groups.
+#[derive(Default)]
+struct OutwardGroupAcc {
+    count: usize,
+    weight: f64,
+    anchor: f64,
+    offset: f64,
+    scatter: f64,
+    log_scale: f64,
+    single_sd: f64,
+    w_dn: f64,
+    w_up: f64,
+    num_dn: f64,
+    num_up: f64,
+    sc_dn: f64,
+    sc_up: f64,
+    ls_dn: f64,
+    ls_up: f64,
+}
+
+impl OutwardGroupAcc {
+    fn push(&mut self, y: f64, sd: f64) -> Option<()> {
+        if !y.is_finite() || !sd.is_finite() || !(sd > 0.0) {
+            return None;
+        }
+        let w = 1.0 / (sd * sd);
+        let new_w = self.weight + w;
+        if !(w > 0.0) || !new_w.is_finite() {
+            return None;
+        }
+        let sd2_dn = mul_dn_nn(sd, sd);
+        let sd2_up = mul_up_nn(sd, sd);
+        let wi_dn = div_dn_pos(1.0, sd2_up);
+        let wi_up = if sd2_dn > 0.0 {
+            div_up_pos(1.0, sd2_dn)
+        } else {
+            return None;
+        };
+        let lsi_dn = ln_dn(sd);
+        let lsi_up = ln_up(sd);
+
+        if self.count == 0 {
+            self.anchor = y;
+            self.single_sd = sd;
+            self.w_dn = wi_dn;
+            self.w_up = wi_up;
+            self.num_dn = 0.0;
+            self.num_up = 0.0;
+            self.sc_dn = 0.0;
+            self.sc_up = 0.0;
+            self.ls_dn = lsi_dn;
+            self.ls_up = lsi_up;
+        } else {
+            self.single_sd = 0.0;
+            let off_dn = if self.num_dn >= 0.0 {
+                div_dn_pos(self.num_dn, self.w_up)
+            } else {
+                -div_up_pos(-self.num_dn, self.w_dn)
+            };
+            let off_up = if self.num_up >= 0.0 {
+                div_up_pos(self.num_up, self.w_dn)
+            } else {
+                -div_dn_pos(-self.num_up, self.w_up)
+            };
+            let (dy_dn, dy_up) = if y == self.anchor {
+                (0.0, 0.0)
+            } else {
+                (sub_dn(y, self.anchor), sub_up(y, self.anchor))
+            };
+            let d_dn = sub_dn(dy_dn, off_up);
+            let d_up = sub_up(dy_up, off_dn);
+            let (d2_dn, d2_up) = sq_bounds(d_dn, d_up);
+            let inv_sum_up = add_up(div_up_pos(1.0, self.w_dn), div_up_pos(1.0, wi_dn));
+            let inv_sum_dn = add_dn(div_dn_pos(1.0, self.w_up), div_dn_pos(1.0, wi_up)).max(0.0);
+            let coef_dn = div_dn_pos(1.0, inv_sum_up);
+            let coef_up = if inv_sum_dn > 0.0 {
+                div_up_pos(1.0, inv_sum_dn)
+            } else {
+                return None;
+            };
+            let inc_dn = mul_dn_nn(coef_dn, d2_dn);
+            let inc_up = mul_up_nn(coef_up, d2_up);
+            self.sc_dn = if self.sc_dn == 0.0 {
+                inc_dn
+            } else if inc_dn == 0.0 {
+                self.sc_dn
+            } else {
+                add_dn(self.sc_dn, inc_dn).max(0.0)
+            };
+            self.sc_up = if self.sc_up == 0.0 {
+                inc_up
+            } else if inc_up == 0.0 {
+                self.sc_up
+            } else {
+                add_up(self.sc_up, inc_up)
+            };
+            let (term_dn, term_up) = mul_nonneg_signed(wi_dn, wi_up, dy_dn, dy_up);
+            self.num_dn = add_dn(self.num_dn, term_dn);
+            self.num_up = add_up(self.num_up, term_up);
+            self.w_dn = add_dn(self.w_dn, wi_dn).max(0.0);
+            self.w_up = add_up(self.w_up, wi_up);
+            self.ls_dn = add_dn(self.ls_dn, lsi_dn);
+            self.ls_up = add_up(self.ls_up, lsi_up);
+        }
+
+        let delta = (y - self.anchor) - self.offset;
+        let frac = w / new_w;
+        self.offset += delta * frac;
+        self.scatter += self.weight * frac * delta * delta;
+        self.weight = new_w;
+        self.log_scale += sd.ln();
+        self.count += 1;
+        Some(())
+    }
+
+    fn into_group(self) -> CollapsedNormalGroup {
+        let exact_single_sigma = (self.count == 1 && self.scatter == 0.0 && self.single_sd > 0.0)
+            .then_some(self.single_sd);
+        let suff_bounds = if exact_single_sigma.is_some() {
+            None
+        } else {
+            let off_dn = if self.num_dn >= 0.0 {
+                div_dn_pos(self.num_dn, self.w_up)
+            } else {
+                -div_up_pos(-self.num_dn, self.w_dn)
+            };
+            let off_up = if self.num_up >= 0.0 {
+                div_up_pos(self.num_up, self.w_dn)
+            } else {
+                -div_dn_pos(-self.num_up, self.w_up)
+            };
+            Some(GroupSuffBounds {
+                y_bar: (add_dn(self.anchor, off_dn), add_up(self.anchor, off_up)),
+                obs_weight: (self.w_dn, self.w_up),
+                scatter: (self.sc_dn, self.sc_up),
+                log_scale_sum: (self.ls_dn, self.ls_up),
+            })
+        };
+        CollapsedNormalGroup {
+            y_bar: self.anchor + self.offset,
+            obs_weight: self.weight,
+            count: self.count,
+            scatter: self.scatter,
+            log_scale_sum: self.log_scale,
+            exact_single_sigma,
+            suff_bounds,
+        }
     }
 }
 
@@ -1351,8 +1677,9 @@ impl CollapsedNormalHierarchy {
         let mut c_suff_up = 0.0_f64;
 
         for g in raw_groups {
-            let (sigma2_dn, sigma2, sigma2_up) = g.eff_var_bounds()?;
-            let (gs_dn, gs_exact, gs_up) = g.suff_const_bounds()?;
+            let bounds = g.resolved_bounds()?;
+            let (sigma2_dn, sigma2, sigma2_up) = g.eff_var_bounds(&bounds)?;
+            let (gs_dn, gs_exact, gs_up) = g.suff_const_bounds(&bounds)?;
             total_obs =
                 total_obs
                     .checked_add(g.count)
@@ -1374,9 +1701,9 @@ impl CollapsedNormalHierarchy {
             }
             let dy = g.y_bar - m0;
             let (dy_dn, dy_up) = if m0 == 0.0 {
-                (g.y_bar, g.y_bar)
+                (bounds.y_bar.0, bounds.y_bar.1)
             } else {
-                (sub_dn(g.y_bar, m0), sub_up(g.y_bar, m0))
+                (sub_dn(bounds.y_bar.0, m0), sub_up(bounds.y_bar.1, m0))
             };
             groups.push(PreparedGroup {
                 dy,
@@ -1831,7 +2158,8 @@ impl CollapsedNormalHierarchy {
             };
             raw.push(self.make_bin(a, b));
         }
-        self.finalize_envelope(&raw)
+        // `n_bins` distinct endpoints evaluated (0..n_bins-1).
+        self.finalize_envelope(&raw, n_bins as u64)
     }
 
     /// Build a certified adaptive-bisection envelope with `n_bins >= 2` bins by greedily
@@ -1874,7 +2202,7 @@ impl CollapsedNormalHierarchy {
             init_bins.push(bin);
         }
         if k_init == n_bins {
-            return self.finalize_envelope(&init_bins);
+            return self.finalize_envelope(&init_bins, k_init as u64);
         }
 
         #[derive(Clone, Copy)]
@@ -1913,6 +2241,7 @@ impl CollapsedNormalHierarchy {
             });
         }
 
+        let mut splits = 0_u64;
         let mut unsplit = Vec::new();
         while heap.len() + unsplit.len() < n_bins {
             let Some(top) = heap.pop() else {
@@ -1923,6 +2252,7 @@ impl CollapsedNormalHierarchy {
                 unsplit.push(top.bin);
                 continue;
             }
+            splits += 1;
             let left = self.make_bin(top.bin.lo_x, Some(mid));
             let right = if top.bin.is_terminal {
                 self.make_bin(mid, None)
@@ -1942,7 +2272,9 @@ impl CollapsedNormalHierarchy {
         let mut raw: Vec<RawSqueezeBin> = heap.into_iter().map(|e| e.bin).collect();
         raw.extend(unsplit);
         raw.sort_by(|a, b| a.lo_x.total_cmp(&b.lo_x));
-        self.finalize_envelope(&raw)
+        // Each initial bin plus each adaptive bisection evaluates 2 bin bounds.
+        let envelope_evals = (k_init as u64).saturating_add(splits.saturating_mul(2));
+        self.finalize_envelope(&raw, envelope_evals)
     }
 
     /// Finalizes a raw partition into a validated envelope and attaches the high-precision
@@ -1951,6 +2283,7 @@ impl CollapsedNormalHierarchy {
     fn finalize_envelope(
         &self,
         raw: &[RawSqueezeBin],
+        envelope_evals: u64,
     ) -> Result<PiecewiseSqueezeEnvelope, SqueezeError> {
         let mut env = PiecewiseSqueezeEnvelope::from_raw_bins(
             raw,
@@ -1959,7 +2292,8 @@ impl CollapsedNormalHierarchy {
             self.log_const_dn,
             self.log_const_up,
         )?;
-        let quad_log_z = self.quadrature_log_z(env.log_shift);
+        let (quad_log_z, quad_evals) = self.quadrature_log_z_counted(env.log_shift);
+        env.setup_evals = envelope_evals.saturating_add(quad_evals);
         env.attach_verified_point_log_z(quad_log_z)?;
         Ok(env)
     }
@@ -1967,18 +2301,24 @@ impl CollapsedNormalHierarchy {
     /// High-precision adaptive Gauss-Legendre quadrature for `log Z_full` on `(0, pi/2)`.
     #[must_use]
     pub fn quadrature_log_z(&self, log_shift: f64) -> f64 {
-        let integrand = |u: f64| {
+        self.quadrature_log_z_counted(log_shift).0
+    }
+
+    fn quadrature_log_z_counted(&self, log_shift: f64) -> (f64, u64) {
+        let mut evals = 0_u64;
+        let mut integrand = |u: f64| {
             if u <= 0.0 || u >= FRAC_PI_2 {
                 0.0
             } else {
+                evals += 1;
                 (self.ell(u) - log_shift).exp()
             }
         };
         // Split at pi/4 so HalfNormal / HalfStudentT peak and steep regions integrate to ~1e-15.
         let mid = 0.5 * FRAC_PI_2;
-        let i1 = integrate_adaptive(integrand, 0.0, mid, 1e-14);
-        let i2 = integrate_adaptive(integrand, mid, FRAC_PI_2, 1e-14);
-        (i1 + i2).ln() + log_shift + self.log_const_exact
+        let i1 = integrate_adaptive(&mut integrand, 0.0, mid, 1e-14);
+        let i2 = integrate_adaptive(&mut integrand, mid, FRAC_PI_2, 1e-14);
+        ((i1 + i2).ln() + log_shift + self.log_const_exact, evals)
     }
 
     /// Sample exact `TV = 0` i.i.d. draws of `(mu_opt, log_tau)` across `n_chains x draws_per_chain`
@@ -1995,9 +2335,56 @@ impl CollapsedNormalHierarchy {
         seed: u64,
         parallel: bool,
     ) -> Result<CollapsedCoreSampleOutput, SqueezeError> {
+        self.sample_exact_budgeted(n_bins, n_chains, draws_per_chain, seed, parallel, None)
+    }
+
+    /// Budgeted variant of [`Self::sample_exact`] honoring an optional hard cap `max_evals`
+    /// across envelope construction, quadrature `log Z` certification, and full sampling evals.
+    ///
+    /// # Errors
+    /// Returns [`SqueezeError::BudgetExceeded`] if setup + sampling evaluations exceed
+    /// `max_evals`, or any [`SqueezeError`] from envelope construction or sampling.
+    pub fn sample_exact_budgeted(
+        &self,
+        n_bins: usize,
+        n_chains: usize,
+        draws_per_chain: usize,
+        seed: u64,
+        parallel: bool,
+        max_evals: Option<u64>,
+    ) -> Result<CollapsedCoreSampleOutput, SqueezeError> {
+        if let Some(cap) = max_evals {
+            // Cheap pre-check so tiny budgets decline before building a large adaptive envelope.
+            let min_setup = (n_bins as u64).saturating_add(90);
+            if cap < min_setup {
+                return Err(SqueezeError::BudgetExceeded {
+                    max_evals: cap,
+                    used_evals: min_setup,
+                });
+            }
+        }
         let env = self.build_adaptive_envelope(n_bins)?;
-        let (u_chains, telemetry) =
-            env.sample_chains(&|u| self.ell(u), n_chains, draws_per_chain, seed, parallel)?;
+        let setup_evals = env.setup_evals();
+        let remaining = match max_evals {
+            Some(cap) => {
+                if setup_evals > cap {
+                    return Err(SqueezeError::BudgetExceeded {
+                        max_evals: cap,
+                        used_evals: setup_evals,
+                    });
+                }
+                Some(cap - setup_evals)
+            }
+            None => None,
+        };
+        let (u_chains, telemetry) = env.sample_chains_budgeted(
+            &|u| self.ell(u),
+            n_chains,
+            draws_per_chain,
+            seed,
+            parallel,
+            remaining,
+        )?;
 
         let backsample_chain = |ci: usize| -> Result<Vec<(Option<f64>, f64)>, SqueezeError> {
             let ch = &u_chains[ci];
@@ -2014,8 +2401,8 @@ impl CollapsedNormalHierarchy {
                             seed,
                             PhaseDomain::Production,
                             ci as u64,
-                            StreamTag::BackSample,
-                            0x4D55_434F_u64.wrapping_add(di as u64),
+                            StreamTag::CollapsedCoreMu,
+                            di as u64,
                         );
                         let mu_val = mean + sd * rng.normal_f64();
                         if !mu_val.is_finite() {
@@ -2413,49 +2800,12 @@ pub fn extract_collapsed_core_from_factor_graph(
         return None;
     }
 
-    // Accumulate observations per group slot into exact sufficient statistics.
-    #[derive(Default)]
-    struct GroupAcc {
-        count: usize,
-        weight: f64,
-        anchor: f64,
-        offset: f64,
-        scatter: f64,
-        log_scale: f64,
-        single_sd: f64,
-    }
-    impl GroupAcc {
-        fn push(&mut self, y: f64, sd: f64) -> Option<()> {
-            if !y.is_finite() || !sd.is_finite() || !(sd > 0.0) {
-                return None;
-            }
-            let w = 1.0 / (sd * sd);
-            let new_w = self.weight + w;
-            if !(w > 0.0) || !new_w.is_finite() {
-                return None;
-            }
-            if self.count == 0 {
-                self.anchor = y;
-                self.single_sd = sd;
-            } else {
-                self.single_sd = 0.0;
-            }
-            let delta = (y - self.anchor) - self.offset;
-            let frac = w / new_w;
-            self.offset += delta * frac;
-            self.scatter += self.weight * frac * delta * delta;
-            self.weight = new_w;
-            self.log_scale += sd.ln();
-            self.count += 1;
-            Some(())
-        }
-    }
-
+    // Accumulate observations per group slot with outward-rounded sufficient statistics.
     let mut used_factors = vec![false; graph.factors().len()];
     for &fi in &tau_factor_indices {
         used_factors[fi] = true;
     }
-    let mut group_accs: BTreeMap<usize, GroupAcc> = BTreeMap::new();
+    let mut group_accs: BTreeMap<usize, OutwardGroupAcc> = BTreeMap::new();
 
     if !centered_latents.is_empty() {
         // Centered mode: all observations must be `Normal(Const(y), Slot(theta_j), Const(sigma))`.
@@ -2491,7 +2841,7 @@ pub fn extract_collapsed_core_from_factor_graph(
             }
         }
         // Scan observation factors `Normal(Const(y), mu + tau * eta_j, Const(sigma))`.
-        let mut eta_slots_seen: BTreeMap<usize, GroupAcc> = BTreeMap::new();
+        let mut eta_slots_seen: BTreeMap<usize, OutwardGroupAcc> = BTreeMap::new();
         for (fi, f) in graph.factors().iter().enumerate() {
             if used_factors[fi] {
                 continue;
@@ -2611,15 +2961,7 @@ pub fn extract_collapsed_core_from_factor_graph(
     let groups: Vec<CollapsedNormalGroup> = group_accs
         .into_values()
         .filter(|g| g.count > 0)
-        .map(|g| CollapsedNormalGroup {
-            y_bar: g.anchor + g.offset,
-            obs_weight: g.weight,
-            count: g.count,
-            scatter: g.scatter,
-            log_scale_sum: g.log_scale,
-            exact_single_sigma: (g.count == 1 && g.scatter == 0.0 && g.single_sd > 0.0)
-                .then_some(g.single_sd),
-        })
+        .map(OutwardGroupAcc::into_group)
         .collect();
     if groups.is_empty() {
         return None;

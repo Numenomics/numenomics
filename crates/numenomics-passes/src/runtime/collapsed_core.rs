@@ -10,6 +10,7 @@ use super::ReducedPosterior;
 use super::bijectors::VarBijector;
 use super::priors::{PriorKind, ScalarParamRef};
 use crate::plan::CoordinateSpace;
+use numenomics_ir::interval::{TRANSCENDENTAL_ULPS, next_down_n, next_up_n};
 use numenomics_model::DistFamily;
 
 /// Structurally extracted Gaussian prior on a conjugate scalar global location `mu`.
@@ -65,6 +66,14 @@ pub struct Pass4CollapsedGroup {
     pub log_scale_sum: f64,
     /// Exact single-observation scale `sigma_g` when `count == 1 && scatter == 0.0`.
     pub exact_single_sigma: Option<f64>,
+    /// Outward-rounded `[y_bar_dn, y_bar_up]` enclosing FP64 accumulation rounding.
+    pub y_bar_bounds: (f64, f64),
+    /// Outward-rounded `[obs_weight_dn, obs_weight_up]` enclosing FP64 accumulation rounding.
+    pub obs_weight_bounds: (f64, f64),
+    /// Outward-rounded `[scatter_dn, scatter_up]` enclosing FP64 accumulation rounding.
+    pub scatter_bounds: (f64, f64),
+    /// Outward-rounded `[log_scale_dn, log_scale_up]` enclosing FP64 accumulation rounding.
+    pub log_scale_bounds: (f64, f64),
 }
 
 /// Structurally extracted 1D collapsed-core hierarchical normal specification.
@@ -257,19 +266,100 @@ impl ReducedPosterior {
 
             let inv_sig2 = 1.0 / (sigma_const * sigma_const);
             let ln_sig = sigma_const.ln();
+            let sig_is_one = sigma_const == 1.0;
+            let (inv_sig2_dn, inv_sig2_up) = if sig_is_one {
+                (1.0, 1.0)
+            } else {
+                let s2_dn = (sigma_const * sigma_const).next_down().max(0.0);
+                let s2_up = (sigma_const * sigma_const).next_up();
+                (
+                    (1.0 / s2_up).next_down().max(0.0),
+                    if s2_dn > 0.0 {
+                        (1.0 / s2_dn).next_up()
+                    } else {
+                        f64::INFINITY
+                    },
+                )
+            };
+            let (ln_sig_dn, ln_sig_up) = if sig_is_one {
+                (0.0, 0.0)
+            } else {
+                (
+                    next_down_n(ln_sig, TRANSCENDENTAL_ULPS),
+                    next_up_n(ln_sig, TRANSCENDENTAL_ULPS),
+                )
+            };
             for g in &blk.groups {
                 if g.count() == 0 {
                     continue;
                 }
                 let obs_weight = g.weight() * inv_sig2;
                 let scatter = g.scatter() * inv_sig2;
-                let log_scale_sum = g.log_scale() + (g.count() as f64) * ln_sig;
-                let exact_single_sigma = g.exact_single_sd().map(|s| s * sigma_const);
+                let count_f = g.count() as f64;
+                let log_scale_sum = g.log_scale() + count_f * ln_sig;
+                let exact_single_sigma = g
+                    .exact_single_sd()
+                    .map(|s| if sig_is_one { s } else { s * sigma_const });
+                let (w_dn_raw, w_up_raw) = g.weight_bounds();
+                let (sc_dn_raw, sc_up_raw) = g.scatter_bounds();
+                let (ls_dn_raw, ls_up_raw) = g.log_scale_bounds();
+                let obs_weight_bounds = if sig_is_one {
+                    (w_dn_raw, w_up_raw)
+                } else {
+                    (
+                        (w_dn_raw * inv_sig2_dn).next_down().max(0.0),
+                        (w_up_raw * inv_sig2_up).next_up(),
+                    )
+                };
+                let scatter_bounds = if sig_is_one {
+                    (sc_dn_raw, sc_up_raw)
+                } else {
+                    (
+                        if sc_dn_raw == 0.0 {
+                            0.0
+                        } else {
+                            (sc_dn_raw * inv_sig2_dn).next_down().max(0.0)
+                        },
+                        if sc_up_raw == 0.0 {
+                            0.0
+                        } else {
+                            (sc_up_raw * inv_sig2_up).next_up()
+                        },
+                    )
+                };
+                let log_scale_bounds = if sig_is_one {
+                    (ls_dn_raw, ls_up_raw)
+                } else {
+                    let add_dn = if ln_sig_dn >= 0.0 {
+                        (count_f * ln_sig_dn).next_down()
+                    } else {
+                        -(count_f * (-ln_sig_dn)).next_up()
+                    };
+                    let add_up = if ln_sig_up >= 0.0 {
+                        (count_f * ln_sig_up).next_up()
+                    } else {
+                        -(count_f * (-ln_sig_up)).next_down()
+                    };
+                    (
+                        (ls_dn_raw + add_dn).next_down(),
+                        (ls_up_raw + add_up).next_up(),
+                    )
+                };
+                let y_bar_bounds = g.y_bar_bounds();
                 if !obs_weight.is_finite()
                     || obs_weight <= 0.0
                     || !scatter.is_finite()
                     || scatter < 0.0
                     || !log_scale_sum.is_finite()
+                    || !obs_weight_bounds.0.is_finite()
+                    || obs_weight_bounds.0 <= 0.0
+                    || !obs_weight_bounds.1.is_finite()
+                    || !scatter_bounds.0.is_finite()
+                    || !scatter_bounds.1.is_finite()
+                    || !log_scale_bounds.0.is_finite()
+                    || !log_scale_bounds.1.is_finite()
+                    || !y_bar_bounds.0.is_finite()
+                    || !y_bar_bounds.1.is_finite()
                 {
                     return None;
                 }
@@ -280,6 +370,10 @@ impl ReducedPosterior {
                     scatter,
                     log_scale_sum,
                     exact_single_sigma,
+                    y_bar_bounds,
+                    obs_weight_bounds,
+                    scatter_bounds,
+                    log_scale_bounds,
                 });
             }
         }
