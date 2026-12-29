@@ -27,9 +27,15 @@ use numenomics_cert::{
 use numenomics_model::{
     Atom, Constrained, Decision, DecisionStatus, Density, DimId, DistFamily, Dtype, Evidence,
     ExprId, ExprKind, Factor, FactorId, FactorKind, FactorRole, Kernel, KernelId, KernelKind,
-    LinOp, Literal, MapOp, PotentialRole, Rewrite, RuleId, SourceSpan, Stage, Support, VarId,
+    LinOp, Literal, MapOp, PotentialRole, Rewrite, RuleId, Size, SourceSpan, Stage, Support, VarId,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Maximum total static observation count admitted on the unhoisted `O(N)` dynamic assembly path.
+const MAX_UNHOISTED_DYNAMIC_OBS: usize = 200;
+
+/// Maximum static `MatVecDot` block dimension `K` admitted without coupled multilevel shrinkage.
+const MAX_STATIC_MATVEC_DIM: usize = 16;
 
 /// One eliminated conditionally Gaussian 1D plate latent variable in [`DynamicBlockElimination`].
 #[derive(Debug, Clone)]
@@ -355,49 +361,6 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
     // dynamic heteroscedastic observation precision `G_g(θ)`). Static data-only designs with
     // scalar homoscedastic `sigma` (such as `diamonds` or static `sparse_crossed`) remain
     // available to native `ModelGraph` Schur / `LinearGaussian` hoisting.
-    //
-    // Likewise, decline single-variable homoscedastic dense `MatVecDot` regressions (standard
-    // Ridge/Horseshoe `y ~ normal(offset + dot(X[i], lam * z), sigma)`): native `ModelGraph`
-    // `LinearGaussian` hoisting + BLAS-3/spectral fast paths solve those in `O(K^3)` without
-    // emitting `O(N * K^2)` per-observation scalar expressions.
-    let single_homoscedastic_matvec = comp_var_ids.len() == 1
-        && comp_obs.len() == 1
-        && !(expr_has_plate_index(pre, comp_obs[0].obs_sd, comp_obs[0].obs_dim, 0)
-            && expr_uses_any_state_var(pre, comp_obs[0].obs_sd))
-        && comp_obs[0]
-            .terms
-            .iter()
-            .all(|t| matches!(t.access, DynamicBlockTermAccess::MatVecDot { .. }));
-    if single_homoscedastic_matvec {
-        return Ok(None);
-    }
-
-    // Cost gate (B4): decline unhoistable `O(N * K^2)` dense `MatVecDot` assemblies (where
-    // `obs_sd`, `offset`, or `term.scale` varies with `obs_dim`), as well as homoscedastic
-    // plate-varying-offset models (e.g. `a + b*t[i] + u1[g1[i]] + u2[g2[i]]` at large `N`)
-    // where native vectorized `ModelGraph` plates outperform per-observation dynamic assembly.
-    for o in &comp_obs {
-        let obs_sd_varies = expr_has_plate_index(pre, o.obs_sd, o.obs_dim, 0);
-        let offset_varies = o
-            .offset_leaves
-            .iter()
-            .any(|&(_, e)| expr_has_plate_index(pre, e, o.obs_dim, 0));
-        let scale_varies = o.terms.iter().any(|t| {
-            t.scale
-                .is_some_and(|s| expr_has_plate_index(pre, s, o.obs_dim, 0))
-        });
-        let has_matvec = o
-            .terms
-            .iter()
-            .any(|t| matches!(t.access, DynamicBlockTermAccess::MatVecDot { .. }));
-        if has_matvec && (obs_sd_varies || offset_varies || scale_varies) {
-            return Ok(None);
-        }
-        if !obs_sd_varies && (offset_varies || scale_varies) {
-            return Ok(None);
-        }
-    }
-
     let is_dynamic = comp_var_ids.iter().any(|&vid| {
         let c = &cands[cand_by_id[&vid]];
         expr_has_plate_index(pre, c.prior_sd, c.plate_dim, 0)
@@ -418,6 +381,208 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
     });
     if !is_dynamic {
         return Ok(None);
+    }
+
+    // Helper for recording explicit `DecisionStatus::Refused` diagnostics when the unified cost
+    // gate declines a dynamic block candidate.
+    let make_refusal_spans = || -> Vec<SourceSpan> {
+        let mut s = Vec::with_capacity(comp_var_ids.len() + comp_obs.len());
+        for &vid in &comp_var_ids {
+            s.push(cands[cand_by_id[&vid]].prior_span);
+        }
+        for o in &comp_obs {
+            s.push(o.span);
+        }
+        s
+    };
+    let candidate_var_names = || -> String {
+        comp_var_ids
+            .iter()
+            .map(|vid| cands[cand_by_id[vid]].name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    // Principled Unified Cost Gate (B4):
+    //
+    // Rule A (Hoist-only by default for large/unknown `N`):
+    // Check whether EVERY observation factor qualifies for `O(1)` global hoisting or `O(G)`
+    // single-group hoisting (disjoint latent variables in the row, `obs_dim`-invariant `offset`
+    // and `term.scale`, and `obs_sd` either `obs_dim`-invariant or depending on `obs_dim`
+    // exclusively through one `Index(G)[obs_dim]` data map).
+    // If ANY observation factor falls back to the unhoisted `O(N)` per-observation assembly path,
+    // ONLY admit if:
+    //   - it has no `MatVecDot` term (no `O(N * K^2)` unhoisted assembly), AND
+    //   - every unhoisted observation factor's `obs_dim` has `Size::Static(n)` with total
+    //     unhoisted `N <= MAX_UNHOISTED_DYNAMIC_OBS` (200).
+    let mut total_unhoisted_n: usize = 0;
+    for o in &comp_obs {
+        let mut seen_vars: BTreeSet<VarId> = BTreeSet::new();
+        let terms_disjoint_vars = o.terms.iter().all(|t| seen_vars.insert(t.var_id));
+        let obs_sd_varies = expr_has_plate_index(pre, o.obs_sd, o.obs_dim, 0);
+        let offset_varies = o
+            .offset_leaves
+            .iter()
+            .any(|&(_, e)| expr_has_plate_index(pre, e, o.obs_dim, 0));
+        let scale_varies = o.terms.iter().any(|t| {
+            t.scale
+                .is_some_and(|s| expr_has_plate_index(pre, s, o.obs_dim, 0))
+        });
+        let global_hoistable =
+            terms_disjoint_vars && !obs_sd_varies && !offset_varies && !scale_varies;
+        let group_hoistable = terms_disjoint_vars
+            && !offset_varies
+            && !scale_varies
+            && extract_sole_obs_group_index_var(pre, o.obs_sd, o.obs_dim).is_some();
+
+        if !global_hoistable && !group_hoistable {
+            let has_matvec = o
+                .terms
+                .iter()
+                .any(|t| matches!(t.access, DynamicBlockTermAccess::MatVecDot { .. }));
+            if has_matvec {
+                declines.push(Decision {
+                    pass: 4,
+                    rule: RuleId::new(RULE_DYNAMIC_BLOCK_MARGINAL),
+                    status: DecisionStatus::Refused,
+                    reason: format!(
+                        "[{}]: unhoisted O(N * K^2) MatVecDot observation factor rejected by cost gate",
+                        candidate_var_names()
+                    ),
+                    spans: make_refusal_spans(),
+                    predicted_cost: None,
+                });
+                return Ok(None);
+            }
+            let obs_static_n =
+                pre.dims
+                    .iter()
+                    .find(|d| d.id == o.obs_dim)
+                    .and_then(|d| match d.size {
+                        Size::Static(n) => Some(n),
+                        Size::Dynamic(_) => None,
+                    });
+            if let Some(n) = obs_static_n {
+                total_unhoisted_n = total_unhoisted_n.saturating_add(n);
+                if total_unhoisted_n > MAX_UNHOISTED_DYNAMIC_OBS {
+                    declines.push(Decision {
+                        pass: 4,
+                        rule: RuleId::new(RULE_DYNAMIC_BLOCK_MARGINAL),
+                        status: DecisionStatus::Refused,
+                        reason: format!(
+                            "[{}]: unhoisted O(N) observation count N = {total_unhoisted_n} exceeds cost gate (<= {MAX_UNHOISTED_DYNAMIC_OBS})",
+                            candidate_var_names()
+                        ),
+                        spans: make_refusal_spans(),
+                        predicted_cost: None,
+                    });
+                    return Ok(None);
+                }
+            } else {
+                declines.push(Decision {
+                    pass: 4,
+                    rule: RuleId::new(RULE_DYNAMIC_BLOCK_MARGINAL),
+                    status: DecisionStatus::Refused,
+                    reason: format!(
+                        "[{}]: unhoisted O(N) observation factor has dynamic/unknown N (cost gate requires global/group hoisting or static N <= {MAX_UNHOISTED_DYNAMIC_OBS})",
+                        candidate_var_names()
+                    ),
+                    spans: make_refusal_spans(),
+                    predicted_cost: None,
+                });
+                return Ok(None);
+            }
+        }
+    }
+
+    // Rule B (Dense `MatVecDot` block-dimension cap):
+    // Dense `X^T X` coupling across `K` columns incurs `O(K^2)` scalar IR nodes and a dense
+    // `K × K` Cholesky per gradient step. Decline single-variable homoscedastic `MatVecDot`
+    // (Ridge/Horseshoe, solved faster by `ModelGraph` BLAS-3/SIMD) and any `MatVecDot` block
+    // where:
+    //   - `K` is `Size::Static(k)` with `k > MAX_STATIC_MATVEC_DIM` (16), OR
+    //   - `K` is `Size::Dynamic` unless the term has heterogeneous per-coordinate shrinkage
+    //     (`per_coord_scale: Some(_)`) coupled with at least 2 sparse group plates (e.g.
+    //     `r2d2m2_multilevel`, where simplex-shrinkage funnel geometry dominates).
+    let matvec_var_ids: BTreeSet<VarId> = comp_obs
+        .iter()
+        .flat_map(|o| o.terms.iter())
+        .filter(|t| matches!(t.access, DynamicBlockTermAccess::MatVecDot { .. }))
+        .map(|t| t.var_id)
+        .collect();
+    if !matvec_var_ids.is_empty() {
+        let single_homoscedastic_matvec = comp_var_ids.len() == 1
+            && comp_obs.len() == 1
+            && !(expr_has_plate_index(pre, comp_obs[0].obs_sd, comp_obs[0].obs_dim, 0)
+                && expr_uses_any_state_var(pre, comp_obs[0].obs_sd));
+        if single_homoscedastic_matvec {
+            declines.push(Decision {
+                pass: 4,
+                rule: RuleId::new(RULE_DYNAMIC_BLOCK_MARGINAL),
+                status: DecisionStatus::Refused,
+                reason: format!(
+                    "[{}]: single-variable homoscedastic MatVecDot declined by cost gate (native ModelGraph fast path preferred)",
+                    candidate_var_names()
+                ),
+                spans: make_refusal_spans(),
+                predicted_cost: None,
+            });
+            return Ok(None);
+        }
+
+        let sparse_group_var_count = comp_var_ids
+            .iter()
+            .filter(|vid| !matvec_var_ids.contains(vid))
+            .count();
+
+        for o in &comp_obs {
+            for t in &o.terms {
+                if let DynamicBlockTermAccess::MatVecDot {
+                    per_coord_scale, ..
+                } = &t.access
+                {
+                    let c = &cands[cand_by_id[&t.var_id]];
+                    let k_size = pre
+                        .dims
+                        .iter()
+                        .find(|d| d.id == c.plate_dim)
+                        .map(|d| &d.size);
+                    match k_size {
+                        Some(Size::Static(k)) if *k > MAX_STATIC_MATVEC_DIM => {
+                            declines.push(Decision {
+                                pass: 4,
+                                rule: RuleId::new(RULE_DYNAMIC_BLOCK_MARGINAL),
+                                status: DecisionStatus::Refused,
+                                reason: format!(
+                                    "[{}]: dense MatVecDot block dimension K = {k} exceeds cost gate (<= {MAX_STATIC_MATVEC_DIM})",
+                                    candidate_var_names()
+                                ),
+                                spans: make_refusal_spans(),
+                                predicted_cost: None,
+                            });
+                            return Ok(None);
+                        }
+                        Some(Size::Static(_)) => {}
+                        _ => {
+                            if per_coord_scale.is_none() || sparse_group_var_count < 2 {
+                                declines.push(Decision {
+                                    pass: 4,
+                                    rule: RuleId::new(RULE_DYNAMIC_BLOCK_MARGINAL),
+                                    status: DecisionStatus::Refused,
+                                    reason: format!(
+                                        "[{}]: dense MatVecDot with dynamic K requires static K <= {MAX_STATIC_MATVEC_DIM} or heterogeneous per-coordinate shrinkage coupled with >= 2 group plates",
+                                        candidate_var_names()
+                                    ),
+                                    spans: make_refusal_spans(),
+                                    predicted_cost: None,
+                                });
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // Collect deterministic vars pruned strictly for this component.
@@ -1538,6 +1703,92 @@ fn expr_plate_indices_subset_of(
         ExprKind::Contract { inputs, .. } => inputs
             .iter()
             .all(|&(e, _)| expr_plate_indices_subset_of(d, e, allowed, depth + 1)),
+        _ => false,
+    }
+}
+
+/// If `expr` depends on `obs_dim` exclusively through gathers `index_map_var[i]` for a single
+/// `Index(group_dim)[obs_dim]` data variable, returns `Some((index_map_var, group_dim))`.
+/// Fail-closed (`None`) if any other `PlateIndex(obs_dim)` or unknown expression node appears.
+pub(crate) fn extract_sole_obs_group_index_var(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    obs_dim: DimId,
+) -> Option<(VarId, DimId)> {
+    let mut found: Option<(VarId, DimId)> = None;
+    if !collect_obs_group_index_var(d, expr, obs_dim, &mut found, 0) {
+        return None;
+    }
+    found
+}
+
+fn collect_obs_group_index_var(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    obs_dim: DimId,
+    found: &mut Option<(VarId, DimId)>,
+    depth: usize,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let Some(node) = d.exprs.get(expr) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::PlateIndex(dim),
+            ..
+        } => *dim != obs_dim,
+        ExprKind::Atom {
+            atom: Atom::Const(_) | Atom::Fill { .. },
+            ..
+        } => true,
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => d
+            .deterministic_vars
+            .iter()
+            .find(|v| v.id == *vid)
+            .and_then(|v| v.init)
+            .is_none_or(|init| collect_obs_group_index_var(d, init, obs_dim, found, depth + 1)),
+        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+            .iter()
+            .all(|&a| collect_obs_group_index_var(d, a, obs_dim, found, depth + 1)),
+        ExprKind::Gather { source, index, .. } => {
+            if matches!(
+                d.exprs.get(*index).map(|n| &n.kind),
+                Some(ExprKind::Atom {
+                    atom: Atom::PlateIndex(dim),
+                    ..
+                }) if *dim == obs_dim
+            ) && let Some(ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            }) = d.exprs.get(*source).map(|n| &n.kind)
+                && let Some(group_dim) = d.data_vars.iter().find_map(|v| {
+                    if v.id == *vid
+                        && v.ty.dims.as_slice() == [obs_dim]
+                        && let Dtype::Index(gdim) = v.ty.dtype
+                    {
+                        Some(gdim)
+                    } else {
+                        None
+                    }
+                })
+            {
+                match *found {
+                    None => {
+                        *found = Some((*vid, group_dim));
+                        return true;
+                    }
+                    Some((prev_v, prev_d)) => return prev_v == *vid && prev_d == group_dim,
+                }
+            }
+            collect_obs_group_index_var(d, *source, obs_dim, found, depth + 1)
+                && collect_obs_group_index_var(d, *index, obs_dim, found, depth + 1)
+        }
         _ => false,
     }
 }

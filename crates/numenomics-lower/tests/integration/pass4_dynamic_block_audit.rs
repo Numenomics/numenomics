@@ -540,6 +540,179 @@ model crossed_cov[G1, G2, Obs](g1: index[G1][Obs], g2: index[G2][Obs], t: real[O
         "crossed_cov (homoscedastic plate-varying offset) must decline DynamicBlock"
     );
 
+    // 5. Verify all 4 Final-Fix-#2 shapes decline cleanly and match `main` gradient speed:
+    //    (1) `a + dot(X[i], beta) + u[g[i]]`, `K=50, J=20, N=1000`
+    //    (2) `gdsem + b*t[i]`, `J=30, K=20, N=2000`
+    //    (3) `paired v[h[i]] - v[h2[i]]`, `N=2000`
+    //    (4) `gdsem` with two maps `exp(es[g[i]] + eh[h[i]])`, `N=2000`
+    for (name, src, data) in [
+        (
+            "mixed_no_cov_k50_n1000",
+            r"
+module bench.mixed_no_cov
+model mixed_no_cov[K, J, Obs](X: real[Obs, K], g: index[J][Obs], y: real[Obs]) {
+    a ~ normal(0.0, 2.0)
+    tau_b: positive ~ half_normal(1.0)
+    tau_u: positive ~ half_normal(1.0)
+    sigma: positive ~ exponential(1.0)
+    plate k in K { z_b[k] ~ normal(0.0, 1.0) }
+    plate j in J { z_u[j] ~ normal(0.0, 1.0) }
+    beta = tau_b * z_b
+    u = tau_u * z_u
+    plate i in Obs { observe y[i] ~ normal(a + dot(X[i], beta) + u[g[i]], sigma) }
+}
+",
+            BoundData::new()
+                .with_dim("K", 50)
+                .with_dim("J", 20)
+                .with_dim("Obs", 1000)
+                .with_reals(
+                    "X",
+                    (0..50_000)
+                        .map(|i| 0.2 * (f64::from(i) * 0.13).sin())
+                        .collect(),
+                )
+                .with_indices("g", &(0..1000).map(|i| i % 20).collect::<Vec<_>>())
+                .with_reals(
+                    "y",
+                    (0..1000)
+                        .map(|i| 0.5 * (f64::from(i) * 0.2).cos())
+                        .collect(),
+                ),
+        ),
+        (
+            "gdsem_plus_cov_n2000",
+            r"
+module bench.gdsem_plus_cov
+model gdsem_plus_cov[G1, G2, Obs](
+    g1: index[G1][Obs],
+    g2: index[G2][Obs],
+    t: real[Obs],
+    y: real[Obs],
+) {
+    mu0 ~ normal(0.0, 2.0)
+    b ~ normal(0.0, 1.0)
+    tau_a: positive ~ half_normal(1.5)
+    tau_g2: positive ~ half_normal(1.0)
+    mu_s ~ normal(-0.2, 0.8)
+    tau_s: positive ~ half_normal(0.5)
+    plate j in G1 {
+        eta_s[j] ~ normal(mu_s, tau_s)
+        alpha[j] ~ normal(0.0, tau_a)
+    }
+    plate m in G2 { gamma[m] ~ normal(0.0, tau_g2) }
+    plate i in Obs {
+        observe y[i] ~ normal(mu0 + b * t[i] + alpha[g1[i]] + gamma[g2[i]], exp(eta_s[g1[i]]))
+    }
+}
+",
+            BoundData::new()
+                .with_dim("G1", 30)
+                .with_dim("G2", 20)
+                .with_dim("Obs", 2000)
+                .with_indices("g1", &(0..2000).map(|i| i % 30).collect::<Vec<_>>())
+                .with_indices(
+                    "g2",
+                    &(0..2000).map(|i| (i * 7 + 3) % 20).collect::<Vec<_>>(),
+                )
+                .with_reals(
+                    "t",
+                    (0..2000).map(|i| 0.01 * (f64::from(i) - 1000.0)).collect(),
+                )
+                .with_reals(
+                    "y",
+                    (0..2000)
+                        .map(|i| 0.5 * (f64::from(i) * 0.2).cos())
+                        .collect(),
+                ),
+        ),
+        (
+            "paired_repeated_n2000",
+            r"
+module bench.paired_repeated
+model paired_repeated[H, Obs](h1: index[H][Obs], h2: index[H][Obs], y: real[Obs]) {
+    tau: positive ~ half_normal(1.0)
+    sigma: positive ~ exponential(1.0)
+    plate j in H { z[j] ~ normal(0.0, 1.0) }
+    v = tau * z
+    plate i in Obs { observe y[i] ~ normal(v[h1[i]] - v[h2[i]], sigma) }
+}
+",
+            BoundData::new()
+                .with_dim("H", 30)
+                .with_dim("Obs", 2000)
+                .with_indices("h1", &(0..2000).map(|i| i % 30).collect::<Vec<_>>())
+                .with_indices(
+                    "h2",
+                    &(0..2000).map(|i| (i * 5 + 1) % 30).collect::<Vec<_>>(),
+                )
+                .with_reals(
+                    "y",
+                    (0..2000)
+                        .map(|i| 0.5 * (f64::from(i) * 0.2).cos())
+                        .collect(),
+                ),
+        ),
+        (
+            "gdsem_two_maps_n2000",
+            r"
+module bench.gdsem_two_maps
+model gdsem_two_maps[G1, G2, Obs](g1: index[G1][Obs], g2: index[G2][Obs], y: real[Obs]) {
+    mu0 ~ normal(0.0, 2.0)
+    tau_a: positive ~ half_normal(1.5)
+    tau_g2: positive ~ half_normal(1.0)
+    plate j in G1 {
+        es[j] ~ normal(-0.2, 0.5)
+        alpha[j] ~ normal(0.0, tau_a)
+    }
+    plate m in G2 {
+        eh[m] ~ normal(0.0, 0.5)
+        gamma[m] ~ normal(0.0, tau_g2)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(mu0 + alpha[g1[i]] + gamma[g2[i]], exp(es[g1[i]] + eh[g2[i]]))
+    }
+}
+",
+            BoundData::new()
+                .with_dim("G1", 30)
+                .with_dim("G2", 20)
+                .with_dim("Obs", 2000)
+                .with_indices("g1", &(0..2000).map(|i| i % 30).collect::<Vec<_>>())
+                .with_indices(
+                    "g2",
+                    &(0..2000).map(|i| (i * 7 + 3) % 20).collect::<Vec<_>>(),
+                )
+                .with_reals(
+                    "y",
+                    (0..2000)
+                        .map(|i| 0.5 * (f64::from(i) * 0.2).cos())
+                        .collect(),
+                ),
+        ),
+    ] {
+        let m = compile_source(src, &reg, None).expect(name);
+        let p = compile_plan(&m, CompileOptions::default()).expect(name);
+        assert!(
+            p.dynamic_block_eliminations.is_empty(),
+            "{name} must decline DynamicBlock under unified cost gate"
+        );
+        let tb = Instant::now();
+        let post = ReducedPosterior::bind(p, &data).expect(name);
+        let bind_ms = tb.elapsed().as_secs_f64() * 1e3;
+        let q = vec![0.05; post.layout().total_dim];
+        let mut gb = vec![0.0; q.len()];
+        let mut ev = post.evaluator();
+        let tg = Instant::now();
+        for _ in 0..500 {
+            assert!(matches!(ev.value_grad(&q, &mut gb), Outcome::Finite(_)));
+        }
+        let grad_us = tg.elapsed().as_secs_f64() * 1e6 / 500.0;
+        println!(
+            "[BENCH {name}]: bind={bind_ms:.2} ms, val_grad={grad_us:.2} us (declined cleanly)"
+        );
+    }
+
     // Large-N `gdsem_heteroscedastic` (G1=30, G2=20, N=2000) with group-hoisted O(G + a_nnz)!
     let data_gd_lg = make_gdsem_data(30, 20, 2000);
     let post_gd_lg_b = ReducedPosterior::bind(

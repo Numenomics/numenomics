@@ -6,7 +6,7 @@
 //! module and never shares evaluation kernels with the independent `numenomics-ref`
 //! Reference Interpreter.
 
-use crate::dynamic_block::DynamicBlockElimination;
+use crate::dynamic_block::{DynamicBlockElimination, extract_sole_obs_group_index_var};
 use crate::logquad_multi_obs::MultiObsBlockDiagElimination;
 use crate::non_center::NonCenterRewrite;
 use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
@@ -8163,6 +8163,7 @@ impl LowerCtx<'_> {
                 } else {
                     0.0
                 };
+                let sum_y_c: f64 = y_raw.iter().map(|&yi| yi - y_bar).sum();
                 let ss_y: f64 = y_raw
                     .iter()
                     .map(|&yi| {
@@ -8174,8 +8175,9 @@ impl LowerCtx<'_> {
                     None => Expr::c(y_bar),
                     Some(off) => self.builder.bind(&(Expr::c(y_bar) - off.clone()))?,
                 };
-                let resid_sq =
-                    Expr::c(ss_y) + Expr::c(n_f64) * delta_bar.clone() * delta_bar.clone();
+                let resid_sq = Expr::c(ss_y)
+                    + Expr::c(2.0 * sum_y_c) * delta_bar.clone()
+                    + Expr::c(n_f64) * delta_bar.clone() * delta_bar.clone();
                 base_terms.push(
                     Expr::c(-n_f64 * HALF_LN_2PI)
                         - Expr::c(n_f64) * sigma_b.ln()
@@ -8377,6 +8379,7 @@ impl LowerCtx<'_> {
                         #[allow(clippy::cast_precision_loss)]
                         let ng_f64 = group_obs.len() as f64;
                         let y_bar_g = group_obs.iter().map(|&i| y_raw[i]).sum::<f64>() / ng_f64;
+                        let sum_y_c_g: f64 = group_obs.iter().map(|&i| y_raw[i] - y_bar_g).sum();
                         let ss_y_g: f64 = group_obs
                             .iter()
                             .map(|&i| {
@@ -8389,6 +8392,7 @@ impl LowerCtx<'_> {
                             Some(off) => self.builder.bind(&(Expr::c(y_bar_g) - off.clone()))?,
                         };
                         let resid_sq_g = Expr::c(ss_y_g)
+                            + Expr::c(2.0 * sum_y_c_g) * delta_bar_g.clone()
                             + Expr::c(ng_f64) * delta_bar_g.clone() * delta_bar_g.clone();
                         base_terms.push(
                             Expr::c(-ng_f64 * HALF_LN_2PI)
@@ -8643,92 +8647,6 @@ fn expr_uses_plate(
             .any(|&(e, _)| expr_uses_plate(d, e, plate, depth + 1)),
         // Fail-closed on any other expression node (Scan, LinOp, Select, etc.).
         _ => true,
-    }
-}
-
-/// If `expr` depends on `obs_dim` exclusively through gathers `index_map_var[i]` for a single
-/// `Index(group_dim)[obs_dim]` data variable, returns `Some((index_map_var, group_dim))`.
-/// Fail-closed (`None`) if any other `PlateIndex(obs_dim)` or unknown expression node appears.
-fn extract_sole_obs_group_index_var(
-    d: &Density<numenomics_model::Constrained>,
-    expr: ExprId,
-    obs_dim: DimId,
-) -> Option<(VarId, DimId)> {
-    let mut found: Option<(VarId, DimId)> = None;
-    if !collect_obs_group_index_var(d, expr, obs_dim, &mut found, 0) {
-        return None;
-    }
-    found
-}
-
-fn collect_obs_group_index_var(
-    d: &Density<numenomics_model::Constrained>,
-    expr: ExprId,
-    obs_dim: DimId,
-    found: &mut Option<(VarId, DimId)>,
-    depth: usize,
-) -> bool {
-    if depth > 32 {
-        return false;
-    }
-    let Some(node) = d.exprs.get(expr) else {
-        return false;
-    };
-    match &node.kind {
-        ExprKind::Atom {
-            atom: Atom::PlateIndex(dim),
-            ..
-        } => *dim != obs_dim,
-        ExprKind::Atom {
-            atom: Atom::Const(_) | Atom::Fill { .. },
-            ..
-        } => true,
-        ExprKind::Atom {
-            atom: Atom::Ref(vid),
-            ..
-        } => d
-            .deterministic_vars
-            .iter()
-            .find(|v| v.id == *vid)
-            .and_then(|v| v.init)
-            .is_none_or(|init| collect_obs_group_index_var(d, init, obs_dim, found, depth + 1)),
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
-            .iter()
-            .all(|&a| collect_obs_group_index_var(d, a, obs_dim, found, depth + 1)),
-        ExprKind::Gather { source, index, .. } => {
-            if matches!(
-                d.exprs.get(*index).map(|n| &n.kind),
-                Some(ExprKind::Atom {
-                    atom: Atom::PlateIndex(dim),
-                    ..
-                }) if *dim == obs_dim
-            ) && let Some(ExprKind::Atom {
-                atom: Atom::Ref(vid),
-                ..
-            }) = d.exprs.get(*source).map(|n| &n.kind)
-                && let Some(group_dim) = d.data_vars.iter().find_map(|v| {
-                    if v.id == *vid
-                        && v.ty.dims.as_slice() == [obs_dim]
-                        && let numenomics_model::Dtype::Index(gdim) = v.ty.dtype
-                    {
-                        Some(gdim)
-                    } else {
-                        None
-                    }
-                })
-            {
-                match *found {
-                    None => {
-                        *found = Some((*vid, group_dim));
-                        return true;
-                    }
-                    Some((prev_v, prev_d)) => return prev_v == *vid && prev_d == group_dim,
-                }
-            }
-            collect_obs_group_index_var(d, *source, obs_dim, found, depth + 1)
-                && collect_obs_group_index_var(d, *index, obs_dim, found, depth + 1)
-        }
-        _ => false,
     }
 }
 

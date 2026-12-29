@@ -535,11 +535,12 @@ fn dynamic_block_b1_b2_b4_offsets_scale_shapes_and_cache_toggle_regressions() {
     use numenomics_passes::PlanCache;
     let reg = ModuleRegistry::new();
 
-    // B1: Multi-term & negated offset on GDSEM (`mu0 - b * t[i] + alpha[g1[i]] + gamma[g2[i]]`)
+    // B1: Multi-term & negated offset on small static-N GDSEM
+    //     (`-mu0 + beta_t * t[i] + alpha[g1[i]] + gamma[g2[i]]`, `Obs = 16 <= 200`)
     //     MUST certify, replay, bind, and match central FD to `< 1e-10`.
     let gdsem_two_offsets = r"
 module b1.gdsem_two_offsets
-model gdsem_two_offsets[G1, G2, Obs](
+model gdsem_two_offsets[G1, G2, Obs = 16](
     g1: index[G1][Obs],
     g2: index[G2][Obs],
     t: real[Obs],
@@ -888,6 +889,285 @@ model r2d2m2_shifted[K, J1, J2, Obs](
             (lhs - rhs).abs() < ref_tol,
             "shifted r2d2m2 (shift={shift:.0e}) log Z mismatch: lhs={lhs} rhs={rhs} diff={:.3e} (tol={ref_tol:.3e})",
             (lhs - rhs).abs()
+        );
+    }
+}
+
+#[test]
+fn dynamic_block_group_hoist_shift_1e8_n2000_exact_compensation() {
+    // Regression for Final Fix #1: group-hoisted sufficient statistics at `N = 2000` with
+    // exactly representable `y + 1e8` (dyadic `k / 16.0` so `(y_i + 1e8) - 1e8 == y_i`
+    // bit-for-bit!). Without the `2 * delta_bar * sum(y_i - y_bar)` compensation term,
+    // rounding of `y_bar` leaves `~2.5e-4` error; with compensation, BOTH log-density AND
+    // gradient errors MUST stay strictly `< 1e-8`!
+    let src = r"
+module test.gdsem_shifted
+model gdsem_shifted[G1, G2, Obs](
+    g1: index[G1][Obs],
+    g2: index[G2][Obs],
+    y: real[Obs],
+    y_center: real,
+) {
+    mu0 ~ normal(y_center, 2.0)
+    tau_a: positive ~ half_normal(1.5)
+    tau_g2: positive ~ half_normal(1.0)
+    mu_s ~ normal(-0.2, 0.8)
+    tau_s: positive ~ half_normal(0.5)
+    plate j in G1 {
+        eta_s[j] ~ normal(mu_s, tau_s)
+        alpha[j] ~ normal(0.0, tau_a)
+    }
+    plate m in G2 {
+        gamma[m] ~ normal(0.0, tau_g2)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(mu0 + alpha[g1[i]] + gamma[g2[i]], exp(eta_s[g1[i]]))
+    }
+}
+";
+    let reg = ModuleRegistry::new();
+    let model = compile_source(src, &reg, Some("gdsem_shifted")).unwrap();
+    let plan = compile_plan(&model, CompileOptions::default()).unwrap();
+    assert_eq!(plan.dynamic_block_eliminations.len(), 1);
+
+    let (g1_n, g2_n, n) = (30_usize, 20_usize, 2000_usize);
+    let g1: Vec<usize> = (0..n).map(|i| i % g1_n).collect();
+    let g2: Vec<usize> = (0..n).map(|i| (i * 7 + 3) % g2_n).collect();
+    // Exact dyadic fractions `k / 16.0` in `[-4.0, 4.0]` so `y_i + 1e8` is exact in IEEE-754 f64.
+    let shift = 1e8_f64;
+    let y_base: Vec<f64> = (0..n)
+        .map(|i| (((i * 37 + 11) % 129) as f64 - 64.0) / 16.0)
+        .collect();
+    let y_shifted: Vec<f64> = y_base.iter().map(|&v| v + shift).collect();
+    for (&yb, &ys) in y_base.iter().zip(&y_shifted) {
+        assert_eq!(ys - shift, yb, "dyadic y_base must be exact after +1e8");
+    }
+
+    let data0 = BoundData::new()
+        .with_dim("G1", g1_n)
+        .with_dim("G2", g2_n)
+        .with_dim("Obs", n)
+        .with_indices("g1", &g1)
+        .with_indices("g2", &g2)
+        .with_reals("y", y_base)
+        .with_reals("y_center", vec![0.0]);
+    let data_shift = BoundData::new()
+        .with_dim("G1", g1_n)
+        .with_dim("G2", g2_n)
+        .with_dim("Obs", n)
+        .with_indices("g1", &g1)
+        .with_indices("g2", &g2)
+        .with_reals("y", y_shifted)
+        .with_reals("y_center", vec![shift]);
+
+    let post0 = ReducedPosterior::bind(plan.clone(), &data0).unwrap();
+    let post_shift = ReducedPosterior::bind(plan, &data_shift).unwrap();
+    let mut q0: Vec<f64> = (0..post0.layout().total_dim)
+        .map(|i| 0.15 * ((i as f64 + 1.0) * 0.43).sin())
+        .collect();
+    // Use an exact dyadic `mu0` so `(q0[0] + 1e8) - 1e8 == q0[0]` bit-for-bit as well.
+    q0[0] = 0.25;
+    let mut q_shift = q0.clone();
+    // Shift `mu0` (coordinate 0) by the exact same `+1e8`.
+    q_shift[0] += shift;
+    assert_eq!(
+        q_shift[0] - shift,
+        q0[0],
+        "dyadic mu0 must be exact after +1e8"
+    );
+
+    let mut g0 = vec![0.0; q0.len()];
+    let mut g_shift = vec![0.0; q_shift.len()];
+    let Outcome::Finite(lp0) = post0.evaluator().value_grad(&q0, &mut g0) else {
+        panic!("finite lp0");
+    };
+    let Outcome::Finite(lp_shift) = post_shift.evaluator().value_grad(&q_shift, &mut g_shift)
+    else {
+        panic!("finite lp_shift");
+    };
+
+    let lp_err = (lp_shift - lp0).abs();
+    assert!(
+        lp_err < 1e-8,
+        "group-hoist N=2000 shift=1e8 logp error {lp_err:.3e} >= 1e-8 (lp0={lp0}, lp_shift={lp_shift})"
+    );
+    let max_grad_err = g_shift
+        .iter()
+        .zip(&g0)
+        .map(|(&a, &b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_grad_err < 1e-8,
+        "group-hoist N=2000 shift=1e8 max grad error {max_grad_err:.3e} >= 1e-8"
+    );
+}
+
+#[test]
+fn dynamic_block_unified_cost_gate_declines_slow_variants_with_refused_decisions() {
+    use numenomics_model::DecisionStatus;
+    let reg = ModuleRegistry::new();
+
+    // All 4 regression shapes that must decline with explicit `DecisionStatus::Refused`:
+    // 1. Dense mixed-effects `a + dot(X[i], beta) + u[g[i]]` (both dynamic K and static K=50)
+    // 2. `gdsem + b*t[i]` (dynamic Obs and static Obs=500)
+    // 3. `paired v[h[i]] - v[h2[i]]` (repeated latent variable in same row)
+    // 4. `gdsem` with two maps `exp(es[g[i]] + eh[h[i]])`
+    let cases: [(&str, &str); 6] = [
+        (
+            "mixed_matvec_dynamic_k",
+            r"
+module cost.mixed_matvec_dynamic_k
+model mixed_matvec_dynamic_k[K, J, Obs](
+    X: real[Obs, K],
+    g: index[J][Obs],
+    y: real[Obs],
+) {
+    a ~ normal(0.0, 2.0)
+    tau_b: positive ~ half_normal(1.0)
+    tau_u: positive ~ half_normal(1.0)
+    sigma: positive ~ exponential(1.0)
+    plate k in K { z_b[k] ~ normal(0.0, 1.0) }
+    plate j in J { z_u[j] ~ normal(0.0, 1.0) }
+    beta = tau_b * z_b
+    u = tau_u * z_u
+    plate i in Obs { observe y[i] ~ normal(a + dot(X[i], beta) + u[g[i]], sigma) }
+}
+",
+        ),
+        (
+            "mixed_matvec_static_k50",
+            r"
+module cost.mixed_matvec_static_k50
+model mixed_matvec_static_k50[K = 50, J, Obs](
+    X: real[Obs, K],
+    g: index[J][Obs],
+    y: real[Obs],
+) {
+    a ~ normal(0.0, 2.0)
+    tau_b: positive ~ half_normal(1.0)
+    tau_u: positive ~ half_normal(1.0)
+    sigma: positive ~ exponential(1.0)
+    plate k in K { z_b[k] ~ normal(0.0, 1.0) }
+    plate j in J { z_u[j] ~ normal(0.0, 1.0) }
+    beta = tau_b * z_b
+    u = tau_u * z_u
+    plate i in Obs { observe y[i] ~ normal(a + dot(X[i], beta) + u[g[i]], sigma) }
+}
+",
+        ),
+        (
+            "gdsem_cov_dynamic_n",
+            r"
+module cost.gdsem_cov_dynamic_n
+model gdsem_cov_dynamic_n[G1, G2, Obs](
+    g1: index[G1][Obs],
+    g2: index[G2][Obs],
+    t: real[Obs],
+    y: real[Obs],
+) {
+    mu0 ~ normal(0.0, 2.0)
+    b ~ normal(0.0, 1.0)
+    tau_a: positive ~ half_normal(1.5)
+    tau_g2: positive ~ half_normal(1.0)
+    mu_s ~ normal(-0.2, 0.8)
+    tau_s: positive ~ half_normal(0.5)
+    plate j in G1 {
+        eta_s[j] ~ normal(mu_s, tau_s)
+        alpha[j] ~ normal(0.0, tau_a)
+    }
+    plate m in G2 { gamma[m] ~ normal(0.0, tau_g2) }
+    plate i in Obs {
+        observe y[i] ~ normal(mu0 + b * t[i] + alpha[g1[i]] + gamma[g2[i]], exp(eta_s[g1[i]]))
+    }
+}
+",
+        ),
+        (
+            "gdsem_cov_static_n500",
+            r"
+module cost.gdsem_cov_static_n500
+model gdsem_cov_static_n500[G1, G2, Obs = 500](
+    g1: index[G1][Obs],
+    g2: index[G2][Obs],
+    t: real[Obs],
+    y: real[Obs],
+) {
+    mu0 ~ normal(0.0, 2.0)
+    b ~ normal(0.0, 1.0)
+    tau_a: positive ~ half_normal(1.5)
+    tau_g2: positive ~ half_normal(1.0)
+    mu_s ~ normal(-0.2, 0.8)
+    tau_s: positive ~ half_normal(0.5)
+    plate j in G1 {
+        eta_s[j] ~ normal(mu_s, tau_s)
+        alpha[j] ~ normal(0.0, tau_a)
+    }
+    plate m in G2 { gamma[m] ~ normal(0.0, tau_g2) }
+    plate i in Obs {
+        observe y[i] ~ normal(mu0 + b * t[i] + alpha[g1[i]] + gamma[g2[i]], exp(eta_s[g1[i]]))
+    }
+}
+",
+        ),
+        (
+            "paired_repeated_var",
+            r"
+module cost.paired_repeated_var
+model paired_repeated_var[H, Obs](
+    h1: index[H][Obs],
+    h2: index[H][Obs],
+    y: real[Obs],
+) {
+    tau: positive ~ half_normal(1.0)
+    sigma: positive ~ exponential(1.0)
+    plate j in H { z[j] ~ normal(0.0, 1.0) }
+    v = tau * z
+    plate i in Obs { observe y[i] ~ normal(v[h1[i]] - v[h2[i]], sigma) }
+}
+",
+        ),
+        (
+            "gdsem_two_sd_maps",
+            r"
+module cost.gdsem_two_sd_maps
+model gdsem_two_sd_maps[G1, G2, Obs](
+    g1: index[G1][Obs],
+    g2: index[G2][Obs],
+    y: real[Obs],
+) {
+    mu0 ~ normal(0.0, 2.0)
+    tau_a: positive ~ half_normal(1.5)
+    tau_g2: positive ~ half_normal(1.0)
+    plate j in G1 {
+        es[j] ~ normal(-0.2, 0.5)
+        alpha[j] ~ normal(0.0, tau_a)
+    }
+    plate m in G2 {
+        eh[m] ~ normal(0.0, 0.5)
+        gamma[m] ~ normal(0.0, tau_g2)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(mu0 + alpha[g1[i]] + gamma[g2[i]], exp(es[g1[i]] + eh[g2[i]]))
+    }
+}
+",
+        ),
+    ];
+
+    for (name, src) in cases {
+        let model = compile_source(src, &reg, Some(name)).expect(name);
+        let plan = compile_plan(&model, CompileOptions::default()).expect(name);
+        assert!(
+            plan.dynamic_block_eliminations.is_empty(),
+            "{name}: must decline DynamicBlock under unified cost gate"
+        );
+        assert!(
+            plan.decisions.iter().any(|d| {
+                d.pass == 4
+                    && d.rule.0 == RULE_DYNAMIC_BLOCK_MARGINAL
+                    && d.status == DecisionStatus::Refused
+            }),
+            "{name}: must record explicit Pass 4 Refused decision for DynamicBlock cost gate"
         );
     }
 }
