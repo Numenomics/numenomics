@@ -39,6 +39,7 @@ pub mod child_funnels;
 mod compiled_target;
 pub mod cond_gaussian;
 mod coordinate_symmetry;
+pub mod fisher_damping;
 pub mod gp_collapse;
 pub(crate) mod group_whitening;
 pub mod integral_estimate;
@@ -89,6 +90,7 @@ use crate::par::par_map;
 use crate::sampling::{self, StreamTag};
 use crate::target::{Counted, EvalCounter, Target};
 
+pub use fisher_damping::{FisherDampingConfig, WarmupDisagreementConfig};
 pub use integral_estimate::{
     FactorizedLeafLift, IntegralEstimateSummary,
     IntegralEstimateSummary as V06IntegralEstimateSummary, LeafBlockCandidates,
@@ -180,6 +182,12 @@ pub struct CascadeConfig {
     pub allow_dense_metric: bool,
     /// Maximum dimension for regularized dense Fisher SPD metric (`0` forces `BdLr`).
     pub max_dense_dim: usize,
+    /// Certified statistical Fisher shrinkage & generalized-eigenvalue spectral damping
+    /// (`Cascade.Metrics.FisherDamping` in `pudding#152`).
+    pub fisher_damping: FisherDampingConfig,
+    /// Capped warmup disagreement guard (`rhat > 1.03 || scale_ratio > 1.5`) extending
+    /// metric adaptation by at most `max_extra_windows` before freezing the final metric.
+    pub warmup_disagreement_guard: WarmupDisagreementConfig,
     /// Symplectic integrator (`Leapfrog` or `OmelyanMn2`).
     pub use_omelyan_mn2: bool,
     /// Force a specific kernel instead of automatic routing.
@@ -232,6 +240,8 @@ impl Default for CascadeConfig {
             enable_funnel: true,
             allow_dense_metric: true,
             max_dense_dim: 100,
+            fisher_damping: FisherDampingConfig::default(),
+            warmup_disagreement_guard: WarmupDisagreementConfig::default(),
             use_omelyan_mn2: false,
             force_kernel: None,
             enable_whitebox_peel: true,
@@ -349,6 +359,26 @@ pub struct CascadeDiagnostics {
     pub metric_rank: usize,
     /// Active disjoint SPD blocks.
     pub metric_num_blocks: usize,
+    /// True if certified statistical Fisher shrinkage + generalized-eigenvalue spectral
+    /// damping promoted the frozen metric (`Cascade.Metrics.FisherDamping`).
+    #[serde(default)]
+    pub fisher_damping_active: bool,
+    /// Final Ledoit-Wolf shrinkage intensity `alpha in (0, 1]` applied to the empirical
+    /// Fisher matrix (`0.0` when Fisher damping did not activate).
+    #[serde(default)]
+    pub fisher_shrinkage_alpha: f64,
+    /// Number of extra capped warmup adaptation windows executed by the disagreement guard
+    /// (`0` when chains agreed cleanly after base warmup).
+    #[serde(default)]
+    pub warmup_extra_windows: usize,
+    /// Final cross-chain worst split-`R̂` observed at metric freeze (`None` when unavailable;
+    /// `Some(f64::INFINITY)` if a chain had non-finite diagnostics).
+    #[serde(default)]
+    pub warmup_freeze_rhat: Option<f64>,
+    /// Final cross-chain scale ratio observed at metric freeze (`None` when unavailable;
+    /// `Some(f64::INFINITY)` if a chain had non-finite diagnostics).
+    #[serde(default)]
+    pub warmup_freeze_scale_ratio: Option<f64>,
     /// Whether WALNUTS micro-stepping is enabled in production.
     pub walnuts_active: bool,
     /// Bounded WALNUTS halving cap `k_max` (`<= 5`).

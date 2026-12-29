@@ -1,6 +1,7 @@
 //! Consolidated integration test suite (shard B of 2, paired with `integration_a`
 //! so CI `test-cascade-int-1`/`2` compile and run in parallel with minimal link overhead).
 
+mod fisher_spectral_damping;
 mod heavy_tail_ablation;
 mod schur_sparse_takahashi;
 mod scout_mode_loss;
