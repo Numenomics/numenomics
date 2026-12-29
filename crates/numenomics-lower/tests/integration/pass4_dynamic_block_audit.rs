@@ -15,7 +15,7 @@ use numenomics_syntax::{ModuleRegistry, compile_source};
 const R2D2M2_MULTILEVEL_NUM: &str = r"
 module lower_test.r2d2m2_multilevel
 
-model r2d2m2_multilevel[K, J1, J2, Obs](
+model r2d2m2_multilevel[K = 6, J1, J2, Obs](
     X: real[Obs, K],
     g1: index[J1][Obs],
     g2: index[J2][Obs],
@@ -141,7 +141,7 @@ fn dynamic_block_r2d2m2_and_gdsem_pass_full_audit_plan_and_posterior_parity() {
         p_r2.dynamic_block_eliminations[0].certificate.theorem,
         THEOREM_DYNAMIC_BLOCK_MARGINAL
     );
-    let data_r2 = make_r2d2m2_data(4, 5, 3, 24);
+    let data_r2 = make_r2d2m2_data(6, 5, 3, 24);
     let audit_r2 = audit_plan(&p_r2, &data_r2).expect("audit_plan r2d2m2");
     assert!(
         audit_r2.passed,

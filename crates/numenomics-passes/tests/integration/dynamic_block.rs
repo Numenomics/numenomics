@@ -30,7 +30,7 @@ use numenomics_syntax::{ModuleRegistry, compile_source};
 const R2D2M2_MULTILEVEL_NUM: &str = r"
 module test.r2d2m2_multilevel
 
-model r2d2m2_multilevel[K, J1, J2, Obs](
+model r2d2m2_multilevel[K = 4, J1, J2, Obs](
     X: real[Obs, K],
     g1: index[J1][Obs],
     g2: index[J2][Obs],
@@ -737,7 +737,7 @@ model obs_indexed_dot[K, G, Obs](
 fn dynamic_block_centered_hoisting_survives_1e5_1e6_1e8_shifts() {
     let shifted_src = r"
 module test.r2d2m2_shifted
-model r2d2m2_shifted[K, J1, J2, Obs](
+model r2d2m2_shifted[K = 4, J1, J2, Obs](
     X: real[Obs, K],
     g1: index[J1][Obs],
     g2: index[J2][Obs],
@@ -1007,12 +1007,46 @@ fn dynamic_block_unified_cost_gate_declines_slow_variants_with_refused_decisions
     use numenomics_model::DecisionStatus;
     let reg = ModuleRegistry::new();
 
-    // All 4 regression shapes that must decline with explicit `DecisionStatus::Refused`:
+    // All regression shapes that must decline with explicit `DecisionStatus::Refused`:
     // 1. Dense mixed-effects `a + dot(X[i], beta) + u[g[i]]` (both dynamic K and static K=50)
     // 2. `gdsem + b*t[i]` (dynamic Obs and static Obs=500)
     // 3. `paired v[h[i]] - v[h2[i]]` (repeated latent variable in same row)
     // 4. `gdsem` with two maps `exp(es[g[i]] + eh[h[i]])`
-    let cases: [(&str, &str); 6] = [
+    // 5. `r2d2m2` / `horseshoe + 2 groups` (`per_coord_scale` + 2 groups) with dynamic K
+    let cases: [(&str, &str); 7] = [
+        (
+            "r2d2m2_dynamic_k_refused",
+            r"
+module cost.r2d2m2_dynamic_k_refused
+model r2d2m2_dynamic_k_refused[K, J1, J2, Obs](
+    X: real[Obs, K],
+    g1: index[J1][Obs],
+    g2: index[J2][Obs],
+    y: real[Obs],
+    dir_alpha: positive[K],
+) {
+    intercept ~ normal(0.0, 2.0)
+    sigma: positive ~ exponential(1.0)
+    r2: unit ~ beta(1.5, 2.5)
+    phi: simplex[K] ~ dirichlet(dir_alpha)
+    tau_g1: positive ~ half_normal(1.0)
+    tau_g2: positive ~ half_normal(1.0)
+    w = r2 / (1.0 - r2)
+    lam_beta = sigma * sqrt(w * phi)
+    lam_1 = sigma * tau_g1
+    lam_2 = sigma * tau_g2
+    plate k in K { z_beta[k] ~ normal(0.0, 1.0) }
+    plate j1 in J1 { z_g1[j1] ~ normal(0.0, 1.0) }
+    plate j2 in J2 { z_g2[j2] ~ normal(0.0, 1.0) }
+    beta = lam_beta * z_beta
+    u1 = lam_1 * z_g1
+    u2 = lam_2 * z_g2
+    plate i in Obs {
+        observe y[i] ~ normal(intercept + dot(X[i], beta) + u1[g1[i]] + u2[g2[i]], sigma)
+    }
+}
+",
+        ),
         (
             "mixed_matvec_dynamic_k",
             r"

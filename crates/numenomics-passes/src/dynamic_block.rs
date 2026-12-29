@@ -498,12 +498,9 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
     // Rule B (Dense `MatVecDot` block-dimension cap):
     // Dense `X^T X` coupling across `K` columns incurs `O(K^2)` scalar IR nodes and a dense
     // `K × K` Cholesky per gradient step. Decline single-variable homoscedastic `MatVecDot`
-    // (Ridge/Horseshoe, solved faster by `ModelGraph` BLAS-3/SIMD) and any `MatVecDot` block
-    // where:
-    //   - `K` is `Size::Static(k)` with `k > MAX_STATIC_MATVEC_DIM` (16), OR
-    //   - `K` is `Size::Dynamic` unless the term has heterogeneous per-coordinate shrinkage
-    //     (`per_coord_scale: Some(_)`) coupled with at least 2 sparse group plates (e.g.
-    //     `r2d2m2_multilevel`, where simplex-shrinkage funnel geometry dominates).
+    // (Ridge/Horseshoe, solved faster by `ModelGraph` BLAS-3/SIMD) and strictly require
+    // `Size::Static(k)` with `k <= MAX_STATIC_MATVEC_DIM` (16) for any `MatVecDot` term.
+    // Dynamic-`K` `MatVecDot` blocks are refused until bind-time dim-aware fallback lands.
     let matvec_var_ids: BTreeSet<VarId> = comp_obs
         .iter()
         .flat_map(|o| o.terms.iter())
@@ -530,17 +527,9 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
             return Ok(None);
         }
 
-        let sparse_group_var_count = comp_var_ids
-            .iter()
-            .filter(|vid| !matvec_var_ids.contains(vid))
-            .count();
-
         for o in &comp_obs {
             for t in &o.terms {
-                if let DynamicBlockTermAccess::MatVecDot {
-                    per_coord_scale, ..
-                } = &t.access
-                {
+                if matches!(t.access, DynamicBlockTermAccess::MatVecDot { .. }) {
                     let c = &cands[cand_by_id[&t.var_id]];
                     let k_size = pre
                         .dims
@@ -548,7 +537,8 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
                         .find(|d| d.id == c.plate_dim)
                         .map(|d| &d.size);
                     match k_size {
-                        Some(Size::Static(k)) if *k > MAX_STATIC_MATVEC_DIM => {
+                        Some(Size::Static(k)) if *k <= MAX_STATIC_MATVEC_DIM => {}
+                        Some(Size::Static(k)) => {
                             declines.push(Decision {
                                 pass: 4,
                                 rule: RuleId::new(RULE_DYNAMIC_BLOCK_MARGINAL),
@@ -562,22 +552,19 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
                             });
                             return Ok(None);
                         }
-                        Some(Size::Static(_)) => {}
                         _ => {
-                            if per_coord_scale.is_none() || sparse_group_var_count < 2 {
-                                declines.push(Decision {
-                                    pass: 4,
-                                    rule: RuleId::new(RULE_DYNAMIC_BLOCK_MARGINAL),
-                                    status: DecisionStatus::Refused,
-                                    reason: format!(
-                                        "[{}]: dense MatVecDot with dynamic K requires static K <= {MAX_STATIC_MATVEC_DIM} or heterogeneous per-coordinate shrinkage coupled with >= 2 group plates",
-                                        candidate_var_names()
-                                    ),
-                                    spans: make_refusal_spans(),
-                                    predicted_cost: None,
-                                });
-                                return Ok(None);
-                            }
+                            declines.push(Decision {
+                                pass: 4,
+                                rule: RuleId::new(RULE_DYNAMIC_BLOCK_MARGINAL),
+                                status: DecisionStatus::Refused,
+                                reason: format!(
+                                    "[{}]: dense MatVecDot with dynamic/unknown K declined by cost gate (requires static K <= {MAX_STATIC_MATVEC_DIM})",
+                                    candidate_var_names()
+                                ),
+                                spans: make_refusal_spans(),
+                                predicted_cost: None,
+                            });
+                            return Ok(None);
                         }
                     }
                 }
