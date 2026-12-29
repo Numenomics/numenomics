@@ -1315,55 +1315,199 @@ fn is_clean(hess: &[Vec<f64>], children: &Children, d: usize) -> Vec<bool> {
         .collect()
 }
 
+/// Screen the `p`-dimensional stiff subspace before `O(p^3)` joint diagonalization,
+/// returning `(r, V)` where `V` (`r x p`, orthonormal rows) spans every direction whose
+/// whitened curvature varies across the `M` Hessians (rotation-invariant: preserves rotated
+/// and anti-correlated funnel subspaces while pruning constant-curvature coordinates).
+///
+/// Returns `None` only when `mean(raw)` is ill-conditioned (`vals[p - 1] <= 1e-12 * vals[0]`)
+/// or `p < 2`, in which case the caller falls back to the unprefiltered path.
+#[allow(clippy::cast_precision_loss)]
+fn prefilter_varying_subspace(
+    raw: &[Vec<f64>],
+    vals: &[f64],
+    p: usize,
+) -> Option<(usize, Vec<f64>)> {
+    if p < 2 || raw.is_empty() || vals.len() < p {
+        return None;
+    }
+    if !(vals[0].is_finite() && vals[p - 1] > 1e-12 * vals[0]) {
+        return None;
+    }
+    let inv_sqrt: Vec<f64> = vals[..p].iter().map(|v| v.sqrt().recip()).collect();
+    // Exact mean-whitened Hessians `A_i = D^{-1/2} (U H_i U^T) D^{-1/2}` satisfy `mean(A_i) = I_p`
+    // with zero trace-normalization leakage from varying children into constant directions.
+    let a_mats: Vec<Vec<f64>> = par_map(raw.len(), |i| {
+        let src = &raw[i];
+        let mut a = vec![0.0_f64; p * p];
+        for r in 0..p {
+            let sr = inv_sqrt[r];
+            let src_row = &src[r * p..(r + 1) * p];
+            let dst_row = &mut a[r * p..(r + 1) * p];
+            for c in 0..p {
+                dst_row[c] = src_row[c] * sr * inv_sqrt[c];
+            }
+        }
+        a
+    });
+    // Rotation-invariant variation operator `S = (1/M) sum_i (A_i - I_p)^2`.
+    // For any constant-curvature direction `u`, `(A_i - I_p) u = 0` so `u^T S u = 0`.
+    let sq_devs: Vec<Vec<f64>> = par_map(a_mats.len(), |i| {
+        let mut dev = a_mats[i].clone();
+        for j in 0..p {
+            dev[j * p + j] -= 1.0;
+        }
+        matmul_t_sym(&dev, &dev, p, p)
+    });
+    let s_mat = mean_of(&sq_devs);
+    let (s_vals, s_vecs) = eigenvectors(&s_mat, p);
+    // Conservative variance threshold `(HESS_PREFILTER_SD)^2`: corresponds to
+    // `0.5 * sqrt(Var) > 0.5 * HESS_PREFILTER_SD` (2x margin below `HESS_PREFILTER_SD`, catching
+    // both anti-correlated degenerate rotated pairs and indefinite points).
+    let var_thresh = HESS_PREFILTER_SD * HESS_PREFILTER_SD;
+    let mut keep = vec![false; p];
+    let mut r = 0_usize;
+    for k in 0..p {
+        let sv = s_vals[k];
+        let passes = if !sv.is_finite() || sv > var_thresh {
+            true
+        } else if sv > 1e-4 {
+            let dir = &s_vecs[k * p..(k + 1) * p];
+            let mut log_scale = Vec::with_capacity(a_mats.len());
+            let mut non_pos = false;
+            for a in &a_mats {
+                let w = quad_form(a, dir);
+                if !w.is_finite() || w <= 0.0 {
+                    non_pos = true;
+                    break;
+                }
+                log_scale.push(0.5 * w.ln());
+            }
+            non_pos || sd_of(&log_scale) > HESS_PREFILTER_SD
+        } else {
+            false
+        };
+        if passes {
+            keep[k] = true;
+            r += 1;
+        }
+    }
+    let basis = select_rows(&s_vecs, p, &keep);
+    Some((r, basis))
+}
+
 /// Common eigenvectors of the Hessians in the leading `p` dimensions of the spectrum of their mean.
 #[allow(clippy::cast_precision_loss)]
 fn common_eigenvectors(
     hess: &[Vec<f64>],
-    (_vals, vecs): &(Vec<f64>, Vec<f64>),
+    (vals, vecs): &(Vec<f64>, Vec<f64>),
     inv_mean: &[f64],
     p: usize,
     d: usize,
 ) -> Option<Children> {
     // The arithmetic mean is a sum over children, so its leading eigenvectors span them.
     let stiff = &vecs[..p * d];
-    let mut reduced: Vec<Vec<f64>> = par_map(hess.len(), |i| {
+    let raw_proj: Vec<Vec<f64>> = par_map(hess.len(), |i| {
         let uh = matmul(stiff, &hess[i], p, d, d);
-        let mut k = matmul_t_sym(&uh, stiff, p, d);
-        let trace: f64 = (0..p).map(|j| k[j * p + j]).sum();
-        k.iter_mut().for_each(|v| *v /= trace);
-        k
+        matmul_t_sym(&uh, stiff, p, d)
     });
+
+    // Conservative rotation-invariant prefilter: project onto the varying subspace of dimension
+    // `r <= p` BEFORE running `O(r^3)` Jacobi so constant-curvature coordinates are pruned early.
+    let (r, mut reduced, proj_lift): (usize, Vec<Vec<f64>>, Option<Vec<f64>>) =
+        match prefilter_varying_subspace(&raw_proj, vals, p) {
+            Some((0, _)) => return None,
+            Some((r, v_mat)) if r < p => {
+                // `B_i = V A_i V^T = (V D^{-1/2}) raw_proj[i] (V D^{-1/2})^T`.
+                let mut v_d_inv_half = v_mat.clone();
+                let inv_sqrt: Vec<f64> = vals[..p].iter().map(|v| v.sqrt().recip()).collect();
+                for row in v_d_inv_half.chunks_exact_mut(p) {
+                    for (val, &isq) in row.iter_mut().zip(&inv_sqrt) {
+                        *val *= isq;
+                    }
+                }
+                let sub: Option<Vec<Vec<f64>>> = par_map(raw_proj.len(), |i| {
+                    let vr = matmul(&v_d_inv_half, &raw_proj[i], r, p, p);
+                    let mut k = matmul_t_sym(&vr, &v_d_inv_half, r, p);
+                    let trace: f64 = (0..r).map(|j| k[j * r + j]).sum();
+                    if !trace.is_finite() || trace <= 0.0 {
+                        return None;
+                    }
+                    k.iter_mut().for_each(|v| *v /= trace);
+                    Some(k)
+                })
+                .into_iter()
+                .collect();
+                (r, sub?, Some(v_mat))
+            }
+            _ => {
+                let full: Option<Vec<Vec<f64>>> = par_map(raw_proj.len(), |i| {
+                    let mut k = raw_proj[i].clone();
+                    let trace: f64 = (0..p).map(|j| k[j * p + j]).sum();
+                    if !trace.is_finite() || trace <= 0.0 {
+                        return None;
+                    }
+                    k.iter_mut().for_each(|v| *v /= trace);
+                    Some(k)
+                })
+                .into_iter()
+                .collect();
+                (p, full?, None)
+            }
+        };
+
     // Whiten by the mean, so that the common eigenvectors are orthogonal.
-    let (rv, re) = eigenvectors(&mean_of(&reduced), p);
-    if !(rv[0].is_finite() && rv[p - 1] > 0.0) {
+    let (rv, re) = eigenvectors(&mean_of(&reduced), r);
+    if !(rv[0].is_finite() && rv[r - 1] > 0.0) {
         return None;
     }
     let mut whiten = re.clone();
     let mut unwhiten = re;
     for (k, v) in rv.iter().enumerate() {
-        let r = v.sqrt();
-        whiten[k * p..(k + 1) * p].iter_mut().for_each(|a| *a /= r);
-        unwhiten[k * p..(k + 1) * p]
+        let s = v.sqrt();
+        whiten[k * r..(k + 1) * r].iter_mut().for_each(|a| *a /= s);
+        unwhiten[k * r..(k + 1) * r]
             .iter_mut()
-            .for_each(|a| *a *= r);
+            .for_each(|a| *a *= s);
     }
     reduced = par_map(reduced.len(), |i| {
-        let wk = matmul(&whiten, &reduced[i], p, p, p);
-        let mut k = matmul_t_sym(&wk, &whiten, p, p);
-        let trace: f64 = (0..p).map(|j| k[j * p + j]).sum();
+        let wk = matmul(&whiten, &reduced[i], r, r, r);
+        let mut k = matmul_t_sym(&wk, &whiten, r, r);
+        let trace: f64 = (0..r).map(|j| k[j * r + j]).sum();
+        if !trace.is_finite() || trace <= 0.0 {
+            return None;
+        }
         k.iter_mut().for_each(|v| *v /= trace);
-        k
-    });
-    let rotation = joint_diagonalize(&mut reduced, p);
-    let mut covectors = matmul(&matmul(&rotation, &unwhiten, p, p, p), stiff, p, p, d);
+        Some(k)
+    })
+    .into_iter()
+    .collect::<Option<Vec<_>>>()?;
+    let rotation = joint_diagonalize(&mut reduced, r);
+    let rot_unwhiten = matmul(&rotation, &unwhiten, r, r, r);
+    let mut covectors = if let Some(v_mat) = proj_lift {
+        // Lift `(rotation * unwhiten) * V * D^{1/2} * stiff`.
+        let mut u_sub = matmul(&rot_unwhiten, &v_mat, r, r, p);
+        let sqrt_vals: Vec<f64> = vals[..p].iter().map(|v| v.sqrt()).collect();
+        for row in u_sub.chunks_exact_mut(p) {
+            for (val, &sq) in row.iter_mut().zip(&sqrt_vals) {
+                *val *= sq;
+            }
+        }
+        matmul(&u_sub, stiff, r, p, d)
+    } else {
+        matmul(&rot_unwhiten, stiff, r, p, d)
+    };
     for row in covectors.chunks_exact_mut(d) {
         let norm = simd::dot(row, row).sqrt();
+        if !norm.is_finite() || norm <= 0.0 {
+            return None;
+        }
         row.iter_mut().for_each(|v| *v /= norm);
     }
     // On average the children do not move with the drivers: M⁻¹ Cᵀ (C M⁻¹ Cᵀ)⁻¹.
-    let raw = matmul(&covectors, inv_mean, p, d, d);
+    let raw = matmul(&covectors, inv_mean, r, d, d);
     let mut children = Children {
-        n: p,
+        n: r,
         covectors,
         directions: raw,
     };
@@ -2883,5 +3027,172 @@ mod tests {
                 "expected off-diagonal reduction at p={p}: before={before_off:e}, after={after_off:e}"
             );
         }
+    }
+
+    #[test]
+    fn prefilter_prunes_constant_curvature_and_preserves_rotated_multidriver_funnel_16d() {
+        // ---- Part A: Constant-curvature coordinate pruning under dense orthogonal rotation.
+        // Embed 8 varying funnel children + 40 constant-curvature coordinates (p = 48) under a
+        // dense orthogonal rotation Q, with EQUAL mean precision (= 1.0) across all 48 coords so
+        // `mean(H) = I_48` mixes every child across all basis vectors. `prefilter_varying_subspace`
+        // must project p = 48 -> r = 8 BEFORE Jacobi and recover all 8 rotated child covectors!
+        let n_vary = 8_usize;
+        let n_const = 40_usize;
+        let p = n_vary + n_const;
+        let d = p + 4;
+        let mut rng = stream(91_001);
+        let q_mat = faer::Mat::from_fn(p, p, |_, _| rng.normal_f64())
+            .qr()
+            .compute_Q();
+        let mut q = vec![0.0_f64; p * p];
+        for i in 0..p {
+            for j in 0..p {
+                q[i * p + j] = q_mat[(i, j)];
+            }
+        }
+        // Build 24 synthetic Hessians in `R^d` whose top-left `p x p` block is
+        // `Q diag(w_1(i), ..., w_8(i), 1, ..., 1) Q^T` with `mean_i(w_a(i)) = 1.0`.
+        let m = HESSIAN_POINTS;
+        let mut weights = vec![vec![1.0_f64; p]; m];
+        for a in 0..n_vary {
+            let mut raw_w = Vec::with_capacity(m);
+            for _ in 0..m {
+                raw_w.push((1.2 * rng.normal_f64()).exp());
+            }
+            let mean_w = raw_w.iter().sum::<f64>() / (m as f64);
+            for i in 0..m {
+                weights[i][a] = raw_w[i] / mean_w;
+            }
+        }
+        let mut hess_mats: Vec<Vec<f64>> = Vec::with_capacity(m);
+        for w in &weights {
+            let mut h = vec![0.0_f64; d * d];
+            for r in 0..p {
+                for c in 0..=r {
+                    let mut s = 0.0_f64;
+                    for k in 0..p {
+                        s += q[r * p + k] * w[k] * q[c * p + k];
+                    }
+                    h[r * d + c] = s;
+                    h[c * d + r] = s;
+                }
+            }
+            for j in p..d {
+                h[j * d + j] = 0.05;
+            }
+            hess_mats.push(h);
+        }
+        let mean_h = mean_of(&hess_mats);
+        let (vals, vecs) = eigenvectors(&mean_h, d);
+        let stiff = &vecs[..p * d];
+        let raw_proj: Vec<Vec<f64>> = hess_mats
+            .iter()
+            .map(|h| {
+                let uh = matmul(stiff, h, p, d, d);
+                matmul_t_sym(&uh, stiff, p, d)
+            })
+            .collect();
+        let (r_kept, _v_mat) =
+            prefilter_varying_subspace(&raw_proj, &vals, p).expect("prefilter must succeed");
+        assert_eq!(
+            r_kept, n_vary,
+            "prefilter must prune all {n_const} constant-curvature coords and keep exactly {n_vary}, got {r_kept}"
+        );
+
+        let inv_mean = inverse(mean_h, d).expect("SPD mean");
+        let children = common_eigenvectors(&hess_mats, &(vals, vecs), &inv_mean, p, d)
+            .expect("common_eigenvectors must recover rotated subspace");
+        assert_eq!(children.n, n_vary);
+        for a in 0..n_vary {
+            let mut true_c = vec![0.0_f64; d];
+            for r in 0..p {
+                true_c[r] = q[r * p + a];
+            }
+            let best_cos = (0..children.n)
+                .map(|j| {
+                    let row = &children.covectors[j * d..(j + 1) * d];
+                    simd::dot(row, &true_c).abs()
+                })
+                .fold(0.0_f64, f64::max);
+            assert!(
+                best_cos > 0.995,
+                "rotated child {a} not recovered after prefilter: best_cos={best_cos:.4}"
+            );
+        }
+
+        // ---- Part B: Rotated multidriver 16D funnel (`val_rotated_multidriver_funnel_16d` idiom)
+        // 8 children on 4 independent scale drivers + 4 constant-curvature Gaussian coords (d = 16),
+        // with shrunken children (`sigma_j = 0.05 * exp(t_{j/2})`, narrower than drivers) mixed by
+        // a dense orthogonal rotation Q.
+        let d16 = 16_usize;
+        let q16_mat = faer::Mat::from_fn(d16, d16, |_, _| rng.normal_f64())
+            .qr()
+            .compute_Q();
+        let mut q16 = vec![0.0_f64; d16 * d16];
+        let mut q16_t = vec![0.0_f64; d16 * d16];
+        for i in 0..d16 {
+            for j in 0..d16 {
+                q16[i * d16 + j] = q16_mat[(i, j)];
+                q16_t[j * d16 + i] = q16_mat[(i, j)];
+            }
+        }
+        // Unrotated coordinates u = [y_0..y_7 (8 children), t_0..t_3 (4 drivers), c_0..c_3 (4 const)].
+        // Child j depends on driver j / 2: y_j | t_{j/2} ~ N(0, (0.05 * exp(t_{j/2}))^2),
+        // t_k ~ N(0, 1), with weak likelihood precision `0.5 / 0.05^2 = 200` on y_j.
+        let child_scale = 0.05_f64;
+        let inv_s2 = 1.0 / (child_scale * child_scale);
+        let grad_rot = |x: &[f64]| -> Option<Vec<f64>> {
+            let u = linalg::matvec(&q16_t, d16, d16, x);
+            let mut gu = vec![0.0_f64; d16];
+            for k in 0..4 {
+                let t = u[8 + k];
+                let w = (-2.0 * t).exp() * inv_s2;
+                if !w.is_finite() {
+                    return None;
+                }
+                let mut gt = -t;
+                for sub in 0..2 {
+                    let j = 2 * k + sub;
+                    let y = u[j];
+                    gu[j] = -(w + 0.5 * inv_s2) * y;
+                    gt += -1.0 + w * y * y;
+                }
+                gu[8 + k] = gt;
+            }
+            for c in 12..16 {
+                gu[c] = -u[c];
+            }
+            let gx = linalg::matvec(&q16, d16, d16, &gu);
+            gx.iter().all(|v| v.is_finite()).then_some(gx)
+        };
+        let mut pts16 = Vec::with_capacity(400);
+        for _ in 0..400 {
+            let mut u = vec![0.0_f64; d16];
+            for k in 0..4 {
+                let t = rng.normal_f64();
+                let w = (-2.0 * t).exp() * inv_s2;
+                let sd = (w + 0.5 * inv_s2).recip().sqrt();
+                u[8 + k] = t;
+                u[2 * k] = sd * rng.normal_f64();
+                u[2 * k + 1] = sd * rng.normal_f64();
+            }
+            for item in &mut u[12..16] {
+                *item = rng.normal_f64();
+            }
+            pts16.push(linalg::matvec(&q16, d16, d16, &u));
+        }
+        let fitted = ChildFunnels::fit(&pts16, &grad_rot)
+            .expect("ChildFunnels must preserve rotated 16D multidriver funnel");
+        assert_eq!(
+            fitted.n_children(),
+            8,
+            "expected all 8 rotated children recovered, got {}",
+            fitted.n_children()
+        );
+        let (before, after) = fitted.spread();
+        assert!(
+            after < 0.1 * before,
+            "expected >10x spread reduction on rotated 16D funnel: before={before:.3}, after={after:.3}"
+        );
     }
 }

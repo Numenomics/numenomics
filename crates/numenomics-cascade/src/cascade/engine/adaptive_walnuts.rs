@@ -1852,6 +1852,33 @@ fn mean_cost(windows: &[WindowChainStat]) -> f64 {
     }
 }
 
+/// Stage-1 smooth probe gate: defer expensive black-box `ChildFunnels::fit` and `NeckPencil`
+/// probes when Stage 1 completed transitions cleanly with zero divergences and low tree cost.
+#[inline]
+fn stage1_defers_heavy_funnel_probes(s1_steps: usize, s1_divs: u64, s1_mean_cost: f64) -> bool {
+    s1_steps > 0 && s1_divs == 0 && s1_mean_cost <= 48.0
+}
+
+/// Stage-2 child-funnel search gate.
+///
+/// Mandatory guardrail: if Stage 1 deferred `ChildFunnels` because Stage 1 stayed smooth (e.g.
+/// chains stayed in a wide funnel mouth), Stage 2 skips `ChildFunnels` while Stage 2 remains
+/// smooth (`s2_divs_pre == 0 && s2_cost_pre <= 32.0`) and MUST retry it whenever
+/// `s2_divs_pre > 0 || s2_cost_pre > 32.0`.
+#[inline]
+fn stage2_should_search_children(
+    whitebox_funnel_edges: usize,
+    stage1_child_funnels_tried: bool,
+    stage1_child_funnels_deferred: bool,
+    s2_divs_pre: u64,
+    s2_cost_pre: f64,
+) -> bool {
+    whitebox_funnel_edges == 0
+        && ((!stage1_child_funnels_tried && !stage1_child_funnels_deferred)
+            || s2_divs_pre > 0
+            || s2_cost_pre > 32.0)
+}
+
 /// Append the changes of coordinates in `found` to `funnels`, move the chains there and
 /// re-equilibrate them for [`FUNNEL_REEQUIL_STEPS`] transitions under a unit metric, which is the
 /// scale of the new coordinates. Returns the per-chain [`WindowChainStat`], or `None` if nothing
@@ -2121,6 +2148,22 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
     diag.kernel = Some(CascadeKernel::AdaptiveWalnuts);
 
+    let aborted_output = |mut d_out: CascadeDiagnostics| {
+        d_out.total_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
+        d_out.sampling_evals = d_out.total_evals.saturating_sub(d_out.warmup_evals);
+        d_out.total_seconds = clock.elapsed();
+        d_out.sampling_seconds = (d_out.total_seconds - d_out.warmup_seconds).max(0.0);
+        AdaptiveWalnutsOutput {
+            chains: Vec::new(),
+            diagnostics: d_out,
+            abstain_reason: Some("aborted by fail-closed target guard".to_owned()),
+            symmetry_refuted: false,
+        }
+    };
+    if budget.is_aborted() {
+        return aborted_output(diag);
+    }
+
     let n_converged_unpruned = basins.iter().filter(|b| b.converged).count();
     let ln_copies = symmetry.map_or(0.0, CoordinateSymmetry::ln_order);
     let window = WarmupWindow {
@@ -2328,6 +2371,11 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     let mut stage1_metric_symmetrized = false;
     let mut stage1_late_divs = 0_u64;
     let mut stage1_child_funnels_tried = false;
+    let mut stage1_child_funnels_deferred = false;
+
+    if budget.is_aborted() {
+        return aborted_output(diag);
+    }
 
     // ------------------------------------------------------------------------
     // Stage 0: Fast equilibration (`0..s0`, max_tree_depth = 5) -> Diagonal Fisher metric.
@@ -2365,6 +2413,9 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             parallel,
         );
         step_cursor = s0;
+        if budget.is_aborted() {
+            return aborted_output(diag);
+        }
         let cost = window_cost_pairs(&ws0);
         trace::stage(cfg.trace.as_ref(), "stage0", &states, &metric, &cost);
 
@@ -2406,7 +2457,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     //     to SubspaceFunnel when declined
     //   - First Dense / plate-shared / high-rank BdLr Fisher metric install
     // ------------------------------------------------------------------------
-    if s1 > step_cursor && !warm_deadline.is_some_and(|dl| dl.passed()) {
+    if s1 > step_cursor && !warm_deadline.is_some_and(|dl| dl.passed()) && !budget.is_aborted() {
         let mut cfg1 = base_cfg.clone();
         cfg1.max_tree_depth = 7;
         let allow1 = if uncapped {
@@ -2434,6 +2485,9 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             parallel,
         );
         step_cursor = s1;
+        if budget.is_aborted() {
+            return aborted_output(diag);
+        }
         let cost = window_cost_pairs(&ws1);
         trace::stage(cfg.trace.as_ref(), "stage1", &states, &metric, &cost);
 
@@ -2509,6 +2563,10 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 // (global parameters, hyperparameters, and non-whitened children) and reset only
                 // the newly whitened child coordinates to unit scale (1.0), avoiding an
                 // unpreconditioned 120-step re-equilibration window on anisotropic models.
+                if budget.is_aborted() {
+                    return aborted_output(diag);
+                }
+
                 let old_ld = metric.log_det_inv_mass();
                 let s1_diag =
                     fit_cascade_metric(&states, &metric, false, 0, true, None, None, None);
@@ -2573,7 +2631,16 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             }
         }
 
-        if cfg.enable_funnel {
+        if cfg.enable_funnel && !budget.is_aborted() {
+            let s1_steps: usize = ws1.iter().map(|w| w.stats.completed).sum();
+            let s1_divs_pre: u64 = ws1
+                .iter()
+                .map(|w| w.stats.divergences)
+                .sum::<u64>()
+                .max(states.iter().map(|s| s.late_warmup_divergences).sum());
+            let s1_cost_pre = mean_cost(&ws1);
+            let stage1_smooth =
+                stage1_defers_heavy_funnel_probes(s1_steps, s1_divs_pre, s1_cost_pre);
             let mut transform_installed = false;
             let cg_warm_left = if uncapped {
                 u64::MAX
@@ -2616,7 +2683,10 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     transform_installed = true;
                 }
             }
-            if !transform_installed {
+            if !transform_installed && !budget.is_aborted() {
+                if diag.whitebox_funnel_edges == 0 && stage1_smooth {
+                    stage1_child_funnels_deferred = true;
+                }
                 let uf_t0 = clock.elapsed();
                 let uf_e0 = budget.used();
                 let uf_res = undo_funnels(
@@ -2625,8 +2695,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     &mut funnels,
                     &mut states,
                     &mut metric,
-                    diag.whitebox_funnel_edges == 0,
-                    mean_cost(&ws1),
+                    diag.whitebox_funnel_edges == 0 && !stage1_smooth,
+                    s1_cost_pre,
                     n + s3.saturating_sub(step_cursor),
                     step_cursor,
                     warm_seed,
@@ -2643,6 +2713,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 trace::event(cfg.trace.as_ref(), "stage1_undo_funnels", || {
                     serde_json::json!({
                         "installed": uf_res.is_some(),
+                        "deferred_smooth": stage1_smooth,
                         "evals": budget.used().saturating_sub(uf_e0),
                         "seconds": clock.elapsed() - uf_t0,
                     })
@@ -2652,9 +2723,15 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     cg_note = undone.note;
                 }
             }
+            // Disable speculative NeckPencil ray-extrapolation probes (`u_inf = 113..172`) on
+            // already-collapsed Schur/Woodbury/GP targets so warmup probes do not shoot out to
+            // extreme coordinates and trigger fail-closed recovery failures on a healthy collapse.
             if cond_gaussian.is_none()
                 && funnels.is_empty()
                 && diag.whitebox_funnel_edges == 0
+                && diag.whitebox_schur_eliminated == 0
+                && !stage1_smooth
+                && !budget.is_aborted()
                 && d > 64
             {
                 let np_t0 = clock.elapsed();
@@ -2709,6 +2786,10 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     step_cursor += FUNNEL_REEQUIL_STEPS;
                 }
             }
+        }
+
+        if budget.is_aborted() {
+            return aborted_output(diag);
         }
 
         let old_ld = metric.log_det_inv_mass();
@@ -2781,7 +2862,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     let mut s2_saturated_high_d = false;
     let mut s2_mix_clean = false;
     let mut s2_mix_stats: Option<Stage2MixingStats> = None;
-    if stage2_len > 0 && !warm_deadline.is_some_and(|dl| dl.passed()) {
+    if stage2_len > 0 && !warm_deadline.is_some_and(|dl| dl.passed()) && !budget.is_aborted() {
         let mut cfg2 = base_cfg.clone();
         cfg2.max_tree_depth = if uncapped && d <= 100 { 9 } else { 8 };
         let allow2 = if uncapped {
@@ -2829,6 +2910,9 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 parallel,
             );
             step_cursor = probe_end;
+            if budget.is_aborted() {
+                return aborted_output(diag);
+            }
 
             let s2a_elig: u64 = ws2a.iter().map(|w| w.stats.eligible_transitions).sum();
             let s2a_divs: u64 = ws2a.iter().map(|w| w.stats.divergences).sum();
@@ -3026,6 +3110,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 })
             });
             if s2a_elig >= 32
+                && (!stage1_child_funnels_deferred || mean_cost(&ws2a) <= 32.0)
                 && v06_early_warmup_exit(
                     metric_stable,
                     eps_aligned,
@@ -3073,6 +3158,9 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 parallel,
             );
             step_cursor = stage2_end;
+            if budget.is_aborted() {
+                return aborted_output(diag);
+            }
             if s2_ws.is_empty() {
                 s2_ws = ws2b;
             } else {
@@ -3129,15 +3217,22 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
             // Stage 1 can be too short to resolve a funnel that Stage 2 shows. If so, what matters
             // is how rough the target still is in the new coordinates. Skip a redundant second
-            // from-scratch ChildFunnels search when Stage 1 already searched and declined and
-            // Stage 2 is smooth and cheap (zero divergences and low tree depth).
-            let undone = if cfg.enable_funnel {
+            // from-scratch ChildFunnels search when Stage 1 already searched (or deferred because
+            // Stage 1 was smooth) and Stage 2 remains smooth and cheap; otherwise retry BOTH
+            // `undo_funnels` and `try_install_neck_pencil` whenever
+            // `s2_divs_pre > 0 || s2_cost_pre > 32.0`.
+            let undone = if cfg.enable_funnel && !budget.is_aborted() {
                 let uf2_t0 = clock.elapsed();
                 let uf2_e0 = budget.used();
                 let s2_divs_pre: u64 = s2_ws.iter().map(|w| w.stats.divergences).sum();
                 let s2_cost_pre = mean_cost(&s2_ws);
-                let search_children_s2 = diag.whitebox_funnel_edges == 0
-                    && (!stage1_child_funnels_tried || s2_divs_pre > 0 || s2_cost_pre > 32.0);
+                let search_children_s2 = stage2_should_search_children(
+                    diag.whitebox_funnel_edges,
+                    stage1_child_funnels_tried,
+                    stage1_child_funnels_deferred,
+                    s2_divs_pre,
+                    s2_cost_pre,
+                );
                 let mut stage2_tried = false;
                 let res = undo_funnels(
                     &*target,
@@ -3175,6 +3270,9 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 step_cursor += undone.steps;
                 cg_note = undone.note.clone().or(cg_note);
             }
+            if budget.is_aborted() {
+                return aborted_output(diag);
+            }
             let mut np_s2_ws: Option<Vec<WindowChainStat>> = None;
             let mut np_refined_histories: Option<(Vec<Vec<f64>>, Vec<Vec<f64>>)> = None;
             let mut np_pre_refine_mix: Option<Stage2MixingStats> = None;
@@ -3202,6 +3300,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 } else if cond_gaussian.is_none()
                     && funnels.is_empty()
                     && diag.whitebox_funnel_edges == 0
+                    && diag.whitebox_schur_eliminated == 0
                     && d > 64
                 {
                     let s2_divs_pre: u64 = s2_ws.iter().map(|w| w.stats.divergences).sum();
@@ -3307,6 +3406,10 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 base_cfg.target_accept = if stage2_divs_total >= 8 { 0.88 } else { 0.85 };
             } else if stage2_rough && !high_d_stiff_funnel {
                 base_cfg.target_accept = 0.85;
+            }
+
+            if budget.is_aborted() {
+                return aborted_output(diag);
             }
 
             let old_ld = metric.log_det_inv_mass();
@@ -3425,6 +3528,10 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     let mut s3_ess_ok = stage2_probe_clean;
     let mut s3_lp_stats: Option<(f64, f64, usize)> = None;
 
+    if budget.is_aborted() {
+        return aborted_output(diag);
+    }
+
     if !early_exit_taken {
         let stage3_len = s3.saturating_sub(s2).max(20);
         let stage3_end = step_cursor + stage3_len;
@@ -3471,6 +3578,10 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             warm_deadline,
             parallel,
         );
+
+        if budget.is_aborted() {
+            return aborted_output(diag);
+        }
 
         let cost3 = window_cost_pairs(&s3_ws);
         trace::stage(cfg.trace.as_ref(), "stage3", &states, &metric, &cost3);
@@ -3605,6 +3716,10 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         diag.notes.push(format!(
             "Black-box SubspaceFunnel active: child ranks {ranks:?}"
         ));
+    }
+
+    if budget.is_aborted() {
+        return aborted_output(diag);
     }
 
     // ------------------------------------------------------------------------
@@ -4430,5 +4545,263 @@ mod tests {
         assert!(!tried_initial_fit);
         assert_eq!(budget.used(), 0);
         assert_eq!(target.evals.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn stage1_smooth_defer_and_stage2_fallback_guardrail_unit_and_end_to_end() {
+        // 1. Pure unit checks of the Stage-1 smooth defer gate and Stage-2 mandatory guardrail.
+        assert!(stage1_defers_heavy_funnel_probes(160, 0, 12.0));
+        assert!(stage1_defers_heavy_funnel_probes(160, 0, 48.0));
+        assert!(!stage1_defers_heavy_funnel_probes(160, 0, 48.01));
+        assert!(!stage1_defers_heavy_funnel_probes(160, 1, 10.0));
+        assert!(!stage1_defers_heavy_funnel_probes(0, 0, 0.0));
+
+        // When Stage 1 deferred `ChildFunnels` (`deferred = true, tried = false`):
+        // - Smooth Stage 2 (`s2_divs == 0 && s2_cost <= 32.0`) skips `ChildFunnels`.
+        assert!(!stage2_should_search_children(0, false, true, 0, 16.0));
+        assert!(!stage2_should_search_children(0, false, true, 0, 32.0));
+        // - Rough OR high-cost Stage 2 MUST retry `ChildFunnels`!
+        assert!(stage2_should_search_children(0, false, true, 1, 12.0));
+        assert!(stage2_should_search_children(0, false, true, 0, 32.01));
+        // - White-box funnel edges suppress black-box search unconditionally.
+        assert!(!stage2_should_search_children(4, false, true, 5, 100.0));
+
+        // 2. End-to-end trace verification on a 70D smooth Gaussian: Stage 1 defers heavy probes
+        // (`deferred_smooth == true`, `evals == 0`) and neither `stage1_neck_pencil` nor
+        // `stage2_neck_pencil` fires.
+        use crate::cascade::engine::trace::{Trace, TraceSink};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct VecTraceSink(Arc<Mutex<Vec<(String, serde_json::Value)>>>);
+        impl TraceSink for VecTraceSink {
+            fn event(&self, name: &str, data: serde_json::Value) {
+                self.0.lock().unwrap().push((name.to_owned(), data));
+            }
+            fn history(&self, _stage: &str, _chain: usize, _p: &[Vec<f64>], _g: &[Vec<f64>]) {}
+        }
+        impl VecTraceSink {
+            fn snapshot(&self) -> Vec<(String, serde_json::Value)> {
+                self.0.lock().unwrap().clone()
+            }
+        }
+
+        struct IsoGauss(usize);
+        impl Target for IsoGauss {
+            fn dim(&self) -> usize {
+                self.0
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let mut lp = 0.0;
+                for (xi, gi) in x.iter().zip(grad.iter_mut()) {
+                    lp -= 0.5 * xi * xi;
+                    *gi = -xi;
+                }
+                lp
+            }
+        }
+
+        let sink_smooth = VecTraceSink::default();
+        let cfg_smooth = CascadeConfig {
+            n_chains: 4,
+            draws_per_chain: 40,
+            seed: 77,
+            parallel_chains: false,
+            enable_symmetry: false,
+            trace: Some(Trace::new(sink_smooth.clone())),
+            ..CascadeConfig::default()
+        };
+        let budget_smooth = EvalBudget::new(u64::MAX);
+        let clock_smooth = Stopwatch::start();
+        let diag_smooth = CascadeDiagnostics {
+            dim: 70,
+            ..CascadeDiagnostics::default()
+        };
+        let out_smooth = run_adaptive_walnuts(
+            &IsoGauss(70),
+            &cfg_smooth,
+            &[],
+            &budget_smooth,
+            clock_smooth,
+            None,
+            None,
+            u64::MAX,
+            diag_smooth,
+        );
+        assert!(out_smooth.abstain_reason.is_none());
+        let events_smooth = sink_smooth.snapshot();
+        let (_, s1_uf_data) = events_smooth
+            .iter()
+            .find(|(k, _)| k == "stage1_undo_funnels")
+            .expect("stage1_undo_funnels trace event expected");
+        assert_eq!(
+            s1_uf_data
+                .get("deferred_smooth")
+                .and_then(serde_json::Value::as_bool),
+            Some(true),
+            "smooth 70D target must defer Stage-1 heavy funnel probes: {s1_uf_data:?}"
+        );
+        assert_eq!(
+            s1_uf_data.get("evals").and_then(serde_json::Value::as_u64),
+            Some(0),
+            "deferred Stage-1 undo_funnels must spend 0 evals: {s1_uf_data:?}"
+        );
+        assert!(
+            !events_smooth.iter().any(|(k, _)| k == "stage1_neck_pencil"),
+            "smooth Stage 1 must defer stage1_neck_pencil"
+        );
+        assert!(
+            !events_smooth.iter().any(|(k, _)| k == "stage2_neck_pencil"),
+            "smooth Stage 2 must not run stage2_neck_pencil"
+        );
+
+        // 3. End-to-end Stage-1 smooth -> Stage-2 rough funnel guardrail test (d = 70):
+        // A 70D target that behaves smoothly in the wide mouth (Stage 1) and turns stiff with
+        // divergences / elevated tree cost in Stage 2 (triggered once total evals pass Stage 1
+        // so Stage 1 stays smooth with 0 divs and low cost while Stage 2 trips `s2_divs_pre > 0 ||
+        // s2_cost_pre > 32.0`). Both `stage2_undo_funnels` AND `stage2_neck_pencil` MUST fire!
+        struct DelayedRoughTarget {
+            d: usize,
+            evals: AtomicU64,
+            trigger_after: u64,
+        }
+        impl Target for DelayedRoughTarget {
+            fn dim(&self) -> usize {
+                self.d
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let mut g = vec![0.0; self.d];
+                self.log_density_grad(x, &mut g)
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let n = self.evals.fetch_add(1, Ordering::Relaxed);
+                let mut lp = 0.0;
+                // Smooth isotropic Gaussian while `n < trigger_after`, then strongly anisotropic
+                // (50x scale contraction on coord 0) so Stage 2 experiences divergences / high cost.
+                for (i, (&xi, gi)) in x.iter().zip(grad.iter_mut()).enumerate() {
+                    let prec = if n >= self.trigger_after && i == 0 {
+                        2500.0
+                    } else {
+                        1.0
+                    };
+                    lp -= 0.5 * prec * xi * xi;
+                    *gi = -prec * xi;
+                }
+                lp
+            }
+        }
+
+        // Compute exact cumulative evals up to end of Stage 1 on the smooth run so
+        // `trigger_after` flips strictly inside Stage 2 (after Stage 1 stays smooth).
+        let s1_eval_cutoff: u64 = events_smooth
+            .iter()
+            .filter(|(k, _)| k == "stage0" || k == "stage1")
+            .filter_map(|(_, d)| d.get("chains").and_then(|c| c.as_array()))
+            .flatten()
+            .filter_map(|c| c.get("evals").and_then(serde_json::Value::as_u64))
+            .sum::<u64>()
+            + 600;
+        let delayed = DelayedRoughTarget {
+            d: 70,
+            evals: AtomicU64::new(0),
+            trigger_after: s1_eval_cutoff,
+        };
+        let sink_delayed = VecTraceSink::default();
+        let cfg_delayed = CascadeConfig {
+            n_chains: 4,
+            draws_per_chain: 600,
+            seed: 77,
+            parallel_chains: false,
+            enable_symmetry: false,
+            trace: Some(Trace::new(sink_delayed.clone())),
+            ..CascadeConfig::default()
+        };
+        let budget_delayed = EvalBudget::new(u64::MAX);
+        let clock_delayed = Stopwatch::start();
+        let diag_delayed = CascadeDiagnostics {
+            dim: 70,
+            ..CascadeDiagnostics::default()
+        };
+        let _ = run_adaptive_walnuts(
+            &delayed,
+            &cfg_delayed,
+            &[],
+            &budget_delayed,
+            clock_delayed,
+            None,
+            None,
+            u64::MAX,
+            diag_delayed,
+        );
+        let events_delayed = sink_delayed.snapshot();
+        let (_, s1_uf_d) = events_delayed
+            .iter()
+            .find(|(k, _)| k == "stage1_undo_funnels")
+            .expect("stage1_undo_funnels event expected");
+        assert_eq!(
+            s1_uf_d
+                .get("deferred_smooth")
+                .and_then(serde_json::Value::as_bool),
+            Some(true),
+            "Stage 1 must defer while smooth: {s1_uf_d:?}"
+        );
+        let (_, s2_uf_d) = events_delayed
+            .iter()
+            .find(|(k, _)| k == "stage2_undo_funnels")
+            .expect("Stage 2 must retry undo_funnels when Stage 2 turns rough");
+        assert!(
+            s2_uf_d
+                .get("evals")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+                > 0,
+            "Stage 2 undo_funnels must actively run ChildFunnels search on rough Stage 2: {s2_uf_d:?}"
+        );
+        assert!(
+            events_delayed
+                .iter()
+                .any(|(k, _)| k == "stage2_neck_pencil"),
+            "Stage 2 must ALSO retry try_install_neck_pencil when Stage 1 deferred and Stage 2 turns rough"
+        );
+
+        // 4. Collapsed target (`whitebox_schur_eliminated > 0`) must NEVER fire NeckPencil probes
+        // even when Stage 2 turns rough (soundness guard 3b).
+        let delayed_collapsed = DelayedRoughTarget {
+            d: 70,
+            evals: AtomicU64::new(0),
+            trigger_after: s1_eval_cutoff.max(1500),
+        };
+        let sink_col = VecTraceSink::default();
+        let cfg_col = CascadeConfig {
+            trace: Some(Trace::new(sink_col.clone())),
+            ..cfg_delayed
+        };
+        let budget_col = EvalBudget::new(u64::MAX);
+        let diag_col = CascadeDiagnostics {
+            dim: 70,
+            whitebox_schur_eliminated: 40,
+            ..CascadeDiagnostics::default()
+        };
+        let _ = run_adaptive_walnuts(
+            &delayed_collapsed,
+            &cfg_col,
+            &[],
+            &budget_col,
+            Stopwatch::start(),
+            None,
+            None,
+            u64::MAX,
+            diag_col,
+        );
+        let events_col = sink_col.snapshot();
+        assert!(
+            !events_col
+                .iter()
+                .any(|(k, _)| k == "stage1_neck_pencil" || k == "stage2_neck_pencil"),
+            "already-collapsed targets must never run speculative NeckPencil probes"
+        );
     }
 }

@@ -412,11 +412,12 @@ impl CascadeRunOutput {
 // Budget guard.
 // ------------------------------------------------------------------------------------------
 
-/// Shared evaluation counter with a hard cap.
+/// Shared evaluation counter with a hard cap and optional fail-closed abort latch.
 #[derive(Debug)]
 pub struct EvalBudget {
     used: AtomicU64,
     cap: u64,
+    aborted: AtomicBool,
 }
 
 impl EvalBudget {
@@ -425,7 +426,20 @@ impl EvalBudget {
         Self {
             used: AtomicU64::new(0),
             cap,
+            aborted: AtomicBool::new(false),
         }
+    }
+
+    /// Trip the fail-closed abort latch so every [`BudgetedTarget`] sharing this budget
+    /// immediately stops issuing evaluations and stage loops unwind without burning remaining work.
+    pub fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+    }
+
+    /// Whether the fail-closed abort latch has been tripped.
+    #[inline]
+    pub fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
     }
 
     /// Evaluations taken so far.
@@ -642,9 +656,9 @@ impl<'a> BudgetedTarget<'a> {
         self.flush_locked(&mut st);
     }
 
-    /// A refused call happened.
+    /// A refused call happened or the shared [`EvalBudget`] was aborted fail-closed.
     pub fn exhausted(&self) -> bool {
-        self.exhausted.load(Ordering::Acquire)
+        self.exhausted.load(Ordering::Acquire) || self.budget.is_aborted()
     }
 
     /// Exact evaluations taken through this guard (excludes unspent pre-reserved leases).

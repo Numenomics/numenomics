@@ -469,8 +469,85 @@ fn select_schur_block(mg: &ModelGraph, max_colors: usize) -> Option<&CertifiedSc
         })
 }
 
+/// Minimum observation count `N` at which Pass-1 [`StructuralPulledTarget`] + `group_whitening`
+/// is statically preferred over Pass-2b [`WoodburyCollapsedTarget`] when Pass-1 `funnel_edges`
+/// already covers every eliminated regression coordinate (`O(N^2 P + N^3)` dense BLAS per
+/// Woodbury evaluation exceeds Pass-1 non-centering at larger `N`).
+const WOODBURY_FUNNEL_PREFER_PASS1_MIN_N: usize = 32;
+
+/// Purely static graph/dimension check: does Pass-1 `funnel_edges` (when enabled, valid in
+/// the current peel frame, and compilable by [`numenomics_ir::FunnelMap::compile`]) already
+/// cover every scale-varying eliminable coordinate of `block`?
+///
+/// Fixed-scale Gaussian coordinates (e.g. an intercept `alpha ~ N(0, 2^2)` whose
+/// `prior_var_expr` has `deps.is_empty()`) carry no funnel geometry and require no funnel edge,
+/// while requiring `covered_count > 0` ensures pure fixed-scale linear regressions still use
+/// Woodbury. Verifying `FunnelMap::compile` matches `StructuralPulledTarget` (`whitebox.rs`)
+/// so Woodbury is never skipped when non-triangular/invalid funnel edges would be dropped.
+fn woodbury_elim_covered_by_pass1_funnels(
+    mg: &ModelGraph,
+    block: &WoodburyLinearBlock,
+    enable_whitebox_funnel: bool,
+    has_affine_peel: bool,
+) -> bool {
+    if !enable_whitebox_funnel || mg.funnel_edges.is_empty() {
+        return false;
+    }
+    let active_edges: Vec<numenomics_ir::StructuralFunnelEdge> = mg
+        .funnel_edges
+        .iter()
+        .filter(|edge| {
+            has_affine_peel
+                || !(edge.requires_affine_peel
+                    || mg.requires_affine_peel
+                    || mg.affine_peel.is_some())
+        })
+        .cloned()
+        .collect();
+    if active_edges.is_empty() {
+        return false;
+    }
+    let mut covered = vec![false; mg.dim];
+    for edge in &active_edges {
+        if edge.child < mg.dim {
+            covered[edge.child] = true;
+        }
+    }
+    let mut covered_count = 0_usize;
+    for (j, &coord) in block.elim_coords.iter().enumerate() {
+        if coord >= mg.dim {
+            return false;
+        }
+        if covered[coord] {
+            covered_count += 1;
+        } else {
+            let has_fixed_prior_scale = block
+                .prior_var_exprs
+                .get(j)
+                .is_some_and(|expr| expr.deps.is_empty());
+            if !has_fixed_prior_scale {
+                return false;
+            }
+        }
+    }
+    if covered_count == 0 {
+        return false;
+    }
+    let alpha = vec![1.0; active_edges.len()];
+    numenomics_ir::FunnelMap::compile(&active_edges, &alpha, mg.dim).is_ok()
+}
+
 /// Select the highest-value certified Woodbury low-rank regression block (`N < P <= 256`).
-fn select_woodbury_block(mg: &ModelGraph) -> Option<&WoodburyLinearBlock> {
+///
+/// Purely static pre-sampling route gate (zero posterior-draw feedback): when Pass-1
+/// `funnel_edges` is enabled and already covers all eliminable coordinates with
+/// `n_obs >= WOODBURY_FUNNEL_PREFER_PASS1_MIN_N`, statically prefer Pass-1
+/// [`StructuralPulledTarget`] + `group_whitening` over Pass-2b Woodbury collapse.
+fn select_woodbury_block(
+    mg: &ModelGraph,
+    enable_whitebox_funnel: bool,
+    has_affine_peel: bool,
+) -> Option<&WoodburyLinearBlock> {
     mg.woodbury_blocks
         .iter()
         .filter(|b| {
@@ -480,8 +557,91 @@ fn select_woodbury_block(mg: &ModelGraph) -> Option<&WoodburyLinearBlock> {
                 && b.p_dim <= MAX_WOODBURY_P_DIM
                 && b.elim_coords.len() == b.p_dim
                 && !b.core_coords.is_empty()
+                && !(b.n_obs >= WOODBURY_FUNNEL_PREFER_PASS1_MIN_N
+                    && woodbury_elim_covered_by_pass1_funnels(
+                        mg,
+                        b,
+                        enable_whitebox_funnel,
+                        has_affine_peel,
+                    ))
         })
         .max_by_key(|b| b.p_dim)
+}
+
+/// Target wrapper that checks `is_failed()` around every evaluation and immediately trips
+/// `budget.abort()` on any fail-closed stationarity, recovery, or oracle fault so
+/// `run_cascade_core` unwinds immediately instead of burning remaining warmup/production draws.
+struct FailClosedTarget<'a, T: ?Sized, F> {
+    inner: &'a T,
+    budget: &'a EvalBudget,
+    is_failed: F,
+}
+
+impl<'a, T: ?Sized, F> FailClosedTarget<'a, T, F> {
+    fn new(inner: &'a T, budget: &'a EvalBudget, is_failed: F) -> Self {
+        Self {
+            inner,
+            budget,
+            is_failed,
+        }
+    }
+}
+
+impl<T: Target + ?Sized, F: Fn() -> bool + Send + Sync> Target for FailClosedTarget<'_, T, F> {
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+
+    fn log_density(&self, x: &[f64]) -> f64 {
+        if self.budget.is_aborted() || (self.is_failed)() {
+            self.budget.abort();
+            return f64::NEG_INFINITY;
+        }
+        let lp = self.inner.log_density(x);
+        if (self.is_failed)() {
+            self.budget.abort();
+            return f64::NEG_INFINITY;
+        }
+        lp
+    }
+
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        if self.budget.is_aborted() || (self.is_failed)() {
+            self.budget.abort();
+            grad.fill(0.0);
+            return f64::NEG_INFINITY;
+        }
+        let lp = self.inner.log_density_grad(x, grad);
+        if (self.is_failed)() {
+            self.budget.abort();
+            grad.fill(0.0);
+            return f64::NEG_INFINITY;
+        }
+        lp
+    }
+
+    fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
+        if self.budget.is_aborted() || (self.is_failed)() {
+            self.budget.abort();
+            hvp_out.fill(0.0);
+            return Some(f64::NEG_INFINITY);
+        }
+        let lp = self.inner.log_density_hvp(x, v, hvp_out)?;
+        if (self.is_failed)() {
+            self.budget.abort();
+            hvp_out.fill(0.0);
+            return Some(f64::NEG_INFINITY);
+        }
+        Some(lp)
+    }
+
+    fn normalization(&self) -> numenomics_core::oracle::NormalizationProvenance {
+        self.inner.normalization()
+    }
+
+    fn param_names(&self) -> Vec<String> {
+        self.inner.param_names()
+    }
 }
 
 /// Maximum per-unit block size extracted from [`CoordinateSymmetry`] for `PlateShared` metrics.
@@ -1011,6 +1171,18 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
     // `CoordinateSymmetry::find` avoids seconds of Schreier-Sims work on high-D radially
     // symmetric heavy-tail targets while NEVER bypassing symmetry for off-origin modes.
     scout_guard.flush();
+    if budget.is_aborted() {
+        diag.scout_evals = budget.used();
+        diag.warmup_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
+        diag.total_evals = diag.warmup_evals;
+        diag.total_seconds = clock.elapsed();
+        return (
+            Vec::new(),
+            None,
+            Some("aborted by fail-closed target guard".to_owned()),
+            diag,
+        );
+    }
     let scout_exhausted_pre_sym = scout_guard.exhausted();
     let has_pruned_traps = scout.n_raw_clusters >= 3 && scout.n_pruned_traps > 0;
     let imh_eligible_pre_sym = d <= 96
@@ -1098,6 +1270,18 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
     };
 
     scout_guard.flush();
+    if budget.is_aborted() {
+        diag.scout_evals = budget.used();
+        diag.warmup_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
+        diag.total_evals = diag.warmup_evals;
+        diag.total_seconds = clock.elapsed();
+        return (
+            Vec::new(),
+            None,
+            Some("aborted by fail-closed target guard".to_owned()),
+            diag,
+        );
+    }
     diag.scout_evals = budget.used();
     diag.n_basins = scout.n_raw_clusters;
     diag.n_basins_effective = scout.basins.len();
@@ -1162,6 +1346,17 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
         ) {
             frozen_imh_plan = Some(plan);
         }
+    }
+    if budget.is_aborted() {
+        diag.warmup_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
+        diag.total_evals = diag.warmup_evals;
+        diag.total_seconds = clock.elapsed();
+        return (
+            Vec::new(),
+            None,
+            Some("aborted by fail-closed target guard".to_owned()),
+            diag,
+        );
     }
     let attempted_imh = imh_already_tried || try_imh;
     // If IMH admission was declined (or chain initialization fails later) under a tight
@@ -1388,6 +1583,19 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
             let refuted = aw.symmetry_refuted;
             (aw.chains, None, aw.abstain_reason, refuted, aw.diagnostics)
         };
+
+    if budget.is_aborted() {
+        diag.total_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
+        diag.sampling_evals = diag.total_evals.saturating_sub(diag.warmup_evals);
+        diag.total_seconds = clock.elapsed();
+        diag.sampling_seconds = (diag.total_seconds - diag.warmup_seconds).max(0.0);
+        return (
+            Vec::new(),
+            None,
+            abstain_reason.or_else(|| Some("aborted by fail-closed target guard".to_owned())),
+            diag,
+        );
+    }
 
     // Copies hold equal mass, whichever of them the chains visited.
     // `FrozenStudentImh` already constructs its proposal over the full unfolded orbit, so skip
@@ -3726,9 +3934,14 @@ fn run_on_target<T: Target + Sync>(
                         ));
 
                         let pre_schur_faults = inner_counter.n_faults();
+                        let guarded_schur = FailClosedTarget::new(&schur, &schur_budget, || {
+                            schur.stationarity_failures() > 0
+                                || schur.recovery_failures() > 0
+                                || inner_counter.n_faults() > pre_schur_faults
+                        });
                         let (core_chains, log_weights, abstain_reason, mut schur_diag) =
                             run_cascade_core(
-                                &schur,
+                                &guarded_schur,
                                 cfg,
                                 &schur_budget,
                                 Some(&inner_counter),
@@ -3853,10 +4066,41 @@ fn run_on_target<T: Target + Sync>(
         }
 
         // Pass 2b candidate: certified Woodbury low-rank regression collapse (`N < P <= 256`)
-        // when no 1-color diagonal Schur block already activated.
-        if cfg.enable_whitebox_schur
-            && let Some(wb) = select_woodbury_block(mg)
-        {
+        // when no 1-color diagonal Schur block already activated and Pass-1 `funnel_edges` does
+        // not already cover an `N >= 32` block statically.
+        let woodbury_block = if cfg.enable_whitebox_schur {
+            let selected = select_woodbury_block(
+                mg,
+                cfg.enable_whitebox_funnel,
+                peeled_for_schur.has_affine_peel(),
+            );
+            if selected.is_none()
+                && cfg.enable_whitebox_funnel
+                && mg.woodbury_blocks.iter().any(|b| {
+                    b.n_obs >= WOODBURY_FUNNEL_PREFER_PASS1_MIN_N
+                        && b.n_obs < b.p_dim
+                        && b.p_dim >= 4
+                        && b.p_dim <= MAX_WOODBURY_P_DIM
+                        && b.elim_coords.len() == b.p_dim
+                        && !b.core_coords.is_empty()
+                        && woodbury_elim_covered_by_pass1_funnels(
+                            mg,
+                            b,
+                            true,
+                            peeled_for_schur.has_affine_peel(),
+                        )
+                })
+            {
+                diag.notes.push(
+                    "Layer-2 Woodbury statically deferred to Pass-1 StructuralPulledTarget + group_whitening (N >= 32 with full funnel_edges coverage)"
+                        .to_owned(),
+                );
+            }
+            selected
+        } else {
+            None
+        };
+        if let Some(wb) = woodbury_block {
             if !collapsed_cert_valid(&peeled_for_schur, mg, wb.requires_affine_peel) {
                 diag.notes.push(
                     "Layer-2 Woodbury certificate invalidated: requires_affine_peel but affine peel is disabled/unavailable"
@@ -3918,9 +4162,15 @@ fn run_on_target<T: Target + Sync>(
                                 ));
 
                                 let pre_wb_faults = inner_counter.n_faults();
+                                let guarded_wb =
+                                    FailClosedTarget::new(&wb_target, &wb_budget, || {
+                                        wb_target.stationarity_failures() > 0
+                                            || wb_target.recovery_failures() > 0
+                                            || inner_counter.n_faults() > pre_wb_faults
+                                    });
                                 let (core_chains, log_weights, abstain_reason, mut wb_diag) =
                                     run_cascade_core(
-                                        &wb_target,
+                                        &guarded_wb,
                                         cfg,
                                         &wb_budget,
                                         Some(&inner_counter),
@@ -4106,9 +4356,18 @@ fn run_on_target<T: Target + Sync>(
                                     peeled_for_schur.has_affine_peel()
                                 ));
 
+                                let guarded_gp =
+                                    FailClosedTarget::new(&gp_target, &gp_budget, || {
+                                        gp_target.recovery_failures() > 0
+                                    });
                                 let (core_chains, log_weights, abstain_reason, mut gp_diag) =
                                     run_cascade_core(
-                                        &gp_target, cfg, &gp_budget, None, clock, gp_diag,
+                                        &guarded_gp,
+                                        cfg,
+                                        &gp_budget,
+                                        None,
+                                        clock,
+                                        gp_diag,
                                     );
                                 let marginal_evals = gp_budget.used();
                                 if gp_target.recovery_failures() > 0 {
@@ -6970,5 +7229,209 @@ mod tests {
         let full = back_sample_stage0_draw(&plan, &red_theta, &mut rng)
             .expect("Stage-0 back-sampling must succeed at Bounded unconstrained 35.0");
         assert_eq!(full[2].to_bits(), 35.0_f64.to_bits());
+    }
+
+    #[test]
+    fn immediate_fail_closed_abort_on_recovery_failure_minimizes_wasted_evals() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Synthetic target that fails closed (`recovery_failures > 0`) after 40 evaluations.
+        // Without immediate abort, `run_cascade_core` would burn full warmup + 4 * 500 draws
+        // (> 10,000 evaluations) only to discard them. With `FailClosedTarget` + `EvalBudget::abort`,
+        // `run_cascade_core` must stop immediately near the failure threshold while failing closed.
+        struct DelayedRecoveryFailureTarget {
+            calls: AtomicU64,
+            recovery_failures: AtomicU64,
+            fail_at: u64,
+        }
+        impl Target for DelayedRecoveryFailureTarget {
+            fn dim(&self) -> usize {
+                4
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let c = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+                if c >= self.fail_at {
+                    self.recovery_failures.fetch_add(1, Ordering::Relaxed);
+                    return f64::NEG_INFINITY;
+                }
+                -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let c = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+                if c >= self.fail_at {
+                    self.recovery_failures.fetch_add(1, Ordering::Relaxed);
+                    grad.fill(0.0);
+                    return f64::NEG_INFINITY;
+                }
+                let mut lp = 0.0;
+                for (xi, gi) in x.iter().zip(grad.iter_mut()) {
+                    lp -= 0.5 * xi * xi;
+                    *gi = -xi;
+                }
+                lp
+            }
+        }
+
+        let inner = DelayedRecoveryFailureTarget {
+            calls: AtomicU64::new(0),
+            recovery_failures: AtomicU64::new(0),
+            fail_at: 40,
+        };
+        let budget = EvalBudget::new(u64::MAX);
+        let guarded = FailClosedTarget::new(&inner, &budget, || {
+            inner.recovery_failures.load(Ordering::Relaxed) > 0
+        });
+        let cfg = CascadeConfig {
+            n_chains: 4,
+            draws_per_chain: 500,
+            seed: 42,
+            parallel_chains: false,
+            ..CascadeConfig::default()
+        };
+        let diag = CascadeDiagnostics {
+            dim: 4,
+            ..CascadeDiagnostics::default()
+        };
+        let (chains, lw, abstain_reason, _out_diag) =
+            run_cascade_core(&guarded, &cfg, &budget, None, Stopwatch::start(), diag);
+
+        assert!(
+            budget.is_aborted(),
+            "EvalBudget abort latch must be tripped"
+        );
+        assert!(
+            inner.recovery_failures.load(Ordering::Relaxed) > 0,
+            "recovery failure must have been observed"
+        );
+        assert!(
+            chains.is_empty(),
+            "aborted run must fail closed with empty chains"
+        );
+        assert!(lw.is_none());
+        assert!(
+            abstain_reason.is_some(),
+            "aborted run must report an abstain reason"
+        );
+        let total_calls = inner.calls.load(Ordering::Relaxed);
+        assert!(
+            total_calls <= 60,
+            "expected immediate fail-closed abort near fail_at=40 (<= 60 calls), burned {total_calls}"
+        );
+    }
+
+    #[test]
+    fn static_woodbury_vs_pass1_route_gate_respects_n32_and_funnel_coverage() {
+        use numenomics_ir::graph::{Expr, FactorGraph};
+        use numenomics_ir::model_graph::{CompiledScalarExpr, StructuralFunnelEdge};
+
+        let c_one = CompiledScalarExpr::from_expr(&Expr::c(1.0));
+        let c_zero = CompiledScalarExpr::from_expr(&Expr::c(0.0));
+        let make_mg = |n_obs: usize,
+                       p_dim: usize,
+                       cover_all: bool,
+                       edge_requires_peel: bool,
+                       with_fixed_intercept: bool| {
+            let dim = p_dim + 2;
+            let elim_coords: Vec<usize> = (0..p_dim).collect();
+            let core_coords = vec![p_dim, p_dim + 1];
+            let scale_expr = CompiledScalarExpr::from_expr(&Expr::exp(Expr::slot(p_dim)));
+            let prior_var_exprs: Vec<CompiledScalarExpr> = (0..p_dim)
+                .map(|j| {
+                    if with_fixed_intercept && j == 0 {
+                        c_one.clone()
+                    } else {
+                        scale_expr.clone()
+                    }
+                })
+                .collect();
+            let block = WoodburyLinearBlock {
+                elim_coords,
+                core_coords,
+                n_obs,
+                p_dim,
+                design_x: vec![0.1; n_obs * p_dim],
+                prior_var_exprs,
+                obs_var_exprs: vec![c_one.clone()],
+                requires_affine_peel: false,
+            };
+            let start_edge = usize::from(with_fixed_intercept);
+            let end_edge = if cover_all { p_dim } else { p_dim - 1 };
+            let funnel_edges: Vec<StructuralFunnelEdge> = (start_edge..end_edge)
+                .map(|j| StructuralFunnelEdge {
+                    child: j,
+                    parents: vec![p_dim],
+                    loc_expr: None,
+                    log_scale_expr: c_zero.clone(),
+                    requires_affine_peel: edge_requires_peel,
+                })
+                .collect();
+            let mut mg = ModelGraph::from_factor_graph("test", FactorGraph::new());
+            mg.dim = dim;
+            mg.funnel_edges = funnel_edges;
+            mg.woodbury_blocks = vec![block];
+            mg
+        };
+
+        // N >= 32 with full Pass-1 funnel_edges coverage -> statically prefer Pass-1 (None).
+        let mg_n32 = make_mg(32, 120, true, false, false);
+        assert!(
+            select_woodbury_block(&mg_n32, true, false).is_none(),
+            "N=32 with full funnel coverage must defer Woodbury to Pass-1"
+        );
+        // Horseshoe regime: N=80, P=121 (1 fixed-scale intercept + 120 funnel-covered slopes).
+        let mg_hs = make_mg(80, 121, true, false, true);
+        assert!(
+            select_woodbury_block(&mg_hs, true, false).is_none(),
+            "N=80 horseshoe (fixed intercept + 120 funnel-covered slopes) must defer Woodbury to Pass-1"
+        );
+
+        // Small N (< 32) -> Woodbury still selected even with full funnel coverage.
+        let mg_n31 = make_mg(31, 121, true, false, true);
+        assert!(
+            select_woodbury_block(&mg_n31, true, false).is_some(),
+            "N=31 (< 32) must still select Woodbury"
+        );
+        let mg_n10 = make_mg(10, 120, true, false, false);
+        assert!(
+            select_woodbury_block(&mg_n10, true, false).is_some(),
+            "N=10 (< 32) must still select Woodbury"
+        );
+
+        // N >= 32 with incomplete coverage of scale-varying coordinates -> Woodbury still selected.
+        let mg_partial = make_mg(80, 120, false, false, false);
+        assert!(
+            select_woodbury_block(&mg_partial, true, false).is_some(),
+            "partial funnel coverage must still select Woodbury"
+        );
+
+        // N >= 32 with Pass-1 funnel disabled -> Woodbury still selected.
+        assert!(
+            select_woodbury_block(&mg_hs, false, false).is_some(),
+            "disabled Pass-1 funnel must still select Woodbury"
+        );
+
+        // N >= 32 where funnel edges require affine peel that is unavailable -> Woodbury selected;
+        // once peel is available -> deferred to Pass-1.
+        let mg_peel_edges = make_mg(80, 121, true, true, true);
+        assert!(
+            select_woodbury_block(&mg_peel_edges, true, false).is_some(),
+            "inactive peel-dependent funnel edges must not suppress Woodbury"
+        );
+        assert!(
+            select_woodbury_block(&mg_peel_edges, true, true).is_none(),
+            "active peel-dependent funnel edges must defer N=80 Woodbury to Pass-1"
+        );
+
+        // Non-triangular / cyclic funnel_edges that fail `FunnelMap::compile` must NOT skip
+        // Woodbury (matching `StructuralPulledTarget`, which drops all edges on compile failure).
+        let mut mg_cyclic = make_mg(80, 120, true, false, false);
+        mg_cyclic.funnel_edges[0].parents = vec![1];
+        mg_cyclic.funnel_edges[0].log_scale_expr = CompiledScalarExpr::from_expr(&Expr::slot(1));
+        mg_cyclic.funnel_edges[1].parents = vec![0];
+        mg_cyclic.funnel_edges[1].log_scale_expr = CompiledScalarExpr::from_expr(&Expr::slot(0));
+        assert!(
+            select_woodbury_block(&mg_cyclic, true, false).is_some(),
+            "cyclic funnel_edges failing FunnelMap::compile must keep Woodbury eligible"
+        );
     }
 }
