@@ -57,6 +57,14 @@ pub struct IntegralEstimateSummary {
     pub is_absolute_evidence: bool,
     /// Absolute log-evidence estimate (`Some(log_z_hat)` iff `is_absolute_evidence == true`).
     pub absolute_log_z_hat: Option<f64>,
+    /// Certified zero-slack lower bound `log Z_lb <= log Z_full` when proven by 1D collapsed-core
+    /// outward-rounded enclosure (`CollapsedCoreEvidence.enclosure_sound`), `None` otherwise.
+    #[serde(default)]
+    pub log_z_lb: Option<f64>,
+    /// Certified zero-slack upper bound `log Z_full <= log Z_ub` when proven by 1D collapsed-core
+    /// outward-rounded enclosure (`CollapsedCoreEvidence.enclosure_sound`), `None` otherwise.
+    #[serde(default)]
+    pub log_z_ub: Option<f64>,
     /// Log-integral estimate of the raw target density (`ln(mean_r Z_r)` unbiased in `Z` for
     /// standalone RQMC importance sampling, or cross-fitted log-scale Meng–Wong bridge estimate
     /// `0.5 * (c_0 + c_1)` — geometric mean in `Z`, not finite-sample unbiased in `Z` — when
@@ -949,6 +957,8 @@ fn finalize_integral_summary(
         normalization_provenance,
         is_absolute_evidence,
         absolute_log_z_hat: is_absolute_evidence.then_some(log_z_hat),
+        log_z_lb: None,
+        log_z_ub: None,
         log_z_hat,
         log_z_mcse,
         mean_estimate,
@@ -2102,6 +2112,8 @@ where
         normalization_provenance,
         is_absolute_evidence,
         absolute_log_z_hat: is_absolute_evidence.then_some(log_z_hat),
+        log_z_lb: None,
+        log_z_ub: None,
         log_z_hat,
         log_z_mcse,
         mean_estimate,

@@ -1541,3 +1541,327 @@ model diamonds_trunc[N, Kc](Xc: real[N, Kc], Y: real[N]) {
     );
     assert!(trunc_mg.compile_density().is_err());
 }
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::similar_names)]
+fn v090_rank5_eight_schools_centered_and_noncentered_exact_log_z_and_100k_draws() {
+    use numenomics_diag::rhat::rank_split_rhat_and_bulk_ess;
+
+    const EIGHT_SCHOOLS_LOG_Z_REF: f64 = -31.311_347_352_292_785;
+    let data = eight_schools_data();
+
+    let sess_c = NativeCascadeSession::open_num_source(
+        EIGHT_SCHOOLS_CENTERED_NUM,
+        None,
+        &data,
+        CascadeRegime::FullNative,
+    )
+    .expect("open centered");
+    let sess_nc = NativeCascadeSession::open_num_source(
+        EIGHT_SCHOOLS_NONCENTERED_NUM,
+        None,
+        &data,
+        CascadeRegime::FullNative,
+    )
+    .expect("open noncentered");
+
+    let cfg = NativeRunConfig {
+        seed: 2026,
+        n_chains: 4,
+        draws_per_chain: 25_000, // 100,000 draws total!
+        with_evidence: true,
+        ..NativeRunConfig::default()
+    };
+
+    let res_c = sess_c.run(&cfg).expect("run centered 100k");
+    let res_nc = sess_nc.run(&cfg).expect("run noncentered 100k");
+
+    for (label, res) in [("centered", &res_c), ("noncentered", &res_nc)] {
+        assert!(res.bench.completed, "{label} did not complete");
+        assert_eq!(res.bench.route, "SqueezeRejection1D", "{label} route");
+        assert_eq!(res.bench.n_divergences, 0, "{label} divergences");
+        assert_eq!(res.bench.reduced_dim, 2, "{label} reduced_dim");
+        assert_eq!(res.bench.n_chains, 4);
+        assert_eq!(res.bench.n_draws, 25_000);
+        let lz = res.bench.log_z.expect("exact log_z");
+        let lb = res.bench.log_z_lb.expect("certified log_z_lb");
+        let ub = res.bench.log_z_ub.expect("certified log_z_ub");
+        assert!(
+            (lz - EIGHT_SCHOOLS_LOG_Z_REF).abs() <= 1e-13,
+            "{label}: log_z={lz:.16} vs ref={EIGHT_SCHOOLS_LOG_Z_REF:.16}"
+        );
+        assert!(
+            lb <= EIGHT_SCHOOLS_LOG_Z_REF && EIGHT_SCHOOLS_LOG_Z_REF <= ub,
+            "{label}: zero-slack violation [{lb:.16}, {ub:.16}]"
+        );
+        assert!(lb <= lz && lz <= ub);
+        let expected_se = 0.5 * (ub - lb);
+        assert!(
+            (res.bench.log_z_se.expect("honest log_z_se") - expected_se).abs() < 1e-15
+                && expected_se > 0.0
+                && expected_se < 0.01,
+            "{label}: expected honest half-width log_z_se={expected_se:.6e}, got {:?}",
+            res.bench.log_z_se
+        );
+        assert_eq!(
+            res.worker_diagnostics["squeeze_rejection_active"],
+            json!(true)
+        );
+        assert_eq!(res.worker_diagnostics["log_z"], json!(lz));
+        assert_eq!(res.worker_diagnostics["log_z_lb"], json!(lb));
+        assert_eq!(res.worker_diagnostics["log_z_ub"], json!(ub));
+        eprintln!(
+            "Native {label} 100k: wall={:.2} ms (recon={:.2} ms), evals={}, log_z={lz:.15}, enclosure=[{lb:.12}, {ub:.12}]",
+            res.bench.wall_time_s * 1000.0,
+            res.bench.reconstruct_s * 1000.0,
+            res.bench.n_evals,
+        );
+    }
+
+    // Centered == non-centered exact log_z and enclosure bounds bit-for-bit!
+    assert_eq!(
+        res_c.bench.log_z.unwrap().to_bits(),
+        res_nc.bench.log_z.unwrap().to_bits()
+    );
+    assert_eq!(
+        res_c.bench.log_z_lb.unwrap().to_bits(),
+        res_nc.bench.log_z_lb.unwrap().to_bits()
+    );
+    assert_eq!(
+        res_c.bench.log_z_ub.unwrap().to_bits(),
+        res_nc.bench.log_z_ub.unwrap().to_bits()
+    );
+
+    // Check ESS ~= N (100,000), R-hat < 1.005, and centered vs non-centered moment parity
+    // across mu, tau, and all 8 school effects theta.1..theta.8!
+    let col_chains = |res: &numenomics_engine::NativeRunResult, name: &str| -> Vec<Vec<f64>> {
+        let idx = res
+            .bench
+            .param_names
+            .iter()
+            .position(|n| n == name)
+            .unwrap_or_else(|| panic!("missing param {name}"));
+        res.chains_constrained
+            .iter()
+            .map(|ch| ch.iter().map(|d| d[idx]).collect())
+            .collect()
+    };
+
+    for pname in [
+        "mu", "tau", "theta.1", "theta.2", "theta.3", "theta.4", "theta.5", "theta.6", "theta.7",
+        "theta.8",
+    ] {
+        let ch_c = col_chains(&res_c, pname);
+        let ch_nc = col_chains(&res_nc, pname);
+        let refs_c: Vec<&[f64]> = ch_c.iter().map(Vec::as_slice).collect();
+        let refs_nc: Vec<&[f64]> = ch_nc.iter().map(Vec::as_slice).collect();
+        let (rh_c, ess_c) = rank_split_rhat_and_bulk_ess(&refs_c);
+        let (rh_nc, ess_nc) = rank_split_rhat_and_bulk_ess(&refs_nc);
+        assert!(rh_c.value < 1.005, "centered {pname} R-hat={}", rh_c.value);
+        assert!(
+            rh_nc.value < 1.005,
+            "noncentered {pname} R-hat={}",
+            rh_nc.value
+        );
+        assert!(
+            ess_c > 90_000.0,
+            "centered {pname} ESS={ess_c:.1} should be ~= 100,000"
+        );
+        assert!(
+            ess_nc > 90_000.0,
+            "noncentered {pname} ESS={ess_nc:.1} should be ~= 100,000"
+        );
+
+        let mean_c: f64 = ch_c.iter().flatten().sum::<f64>() / 100_000.0;
+        let mean_nc: f64 = ch_nc.iter().flatten().sum::<f64>() / 100_000.0;
+        assert!(
+            (mean_c - mean_nc).abs() < 0.15,
+            "{pname} centered mean ({mean_c:.4}) vs noncentered mean ({mean_nc:.4})"
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn v090_rank5_general_structural_detection_and_negative_controls() {
+    use numenomics_cascade::cascade::engine::CascadeKernel;
+
+    // 1. Arbitrary renamed 1D fixed-mu collapsed core (`reduced_dim == 1`) with HalfStudentT(3, 2).
+    let fixed_mu_src = r"
+model widget_fixed_scale[G](obs: real[G], se: positive[G]) {
+    s_grp: positive ~ half_student_t(3.0, 2.0)
+    plate g in G {
+        eff[g] ~ normal(1.5, s_grp)
+        observe obs[g] ~ normal(eff[g], se[g])
+    }
+}
+";
+    let fixed_data = json!({
+        "G": 5,
+        "obs": [3.0, -1.0, 2.5, 0.5, 4.0],
+        "se": [1.0, 1.5, 0.8, 2.0, 1.2],
+    });
+    let sess_1d = NativeCascadeSession::open_num_source(
+        fixed_mu_src,
+        None,
+        &fixed_data,
+        CascadeRegime::FullNative,
+    )
+    .expect("open widget_fixed_scale");
+    assert_eq!(sess_1d.reduced_dim(), 1);
+    let res_1d = sess_1d
+        .run(&NativeRunConfig {
+            seed: 5,
+            n_chains: 2,
+            draws_per_chain: 500,
+            with_evidence: true,
+            ..NativeRunConfig::default()
+        })
+        .expect("run 1D fixed-mu");
+    assert_eq!(res_1d.bench.route, "SqueezeRejection1D");
+    assert_eq!(res_1d.bench.n_divergences, 0);
+    let lz_1d = res_1d.bench.log_z.expect("1D exact log_z");
+    assert!(res_1d.bench.log_z_lb.unwrap() <= lz_1d && lz_1d <= res_1d.bench.log_z_ub.unwrap());
+
+    // 2. Arbitrary multi-observation grouped hierarchy (`IndexedMap`) with non-zero m0 and HalfNormal.
+    let multi_obs_src = r"
+model clinics_multi_obs[C, N](clinic: index[C][N], y: real[N]) {
+    grand ~ normal(2.0, 3.0)
+    between_sd: positive ~ half_normal(4.0)
+    plate c in C {
+        alpha[c] ~ normal(grand, between_sd)
+    }
+    plate i in N {
+        observe y[i] ~ normal(alpha[clinic[i]], 1.5)
+    }
+}
+";
+    let multi_data = json!({
+        "C": 3,
+        "N": 7,
+        "clinic": [0, 0, 0, 1, 1, 2, 2],
+        "y": [1.0, 2.0, 3.0, -1.0, 0.5, 5.0, 6.0],
+    });
+    let sess_mo = NativeCascadeSession::open_num_source(
+        multi_obs_src,
+        None,
+        &multi_data,
+        CascadeRegime::FullNative,
+    )
+    .expect("open clinics_multi_obs");
+    let res_mo = sess_mo
+        .run(&NativeRunConfig {
+            seed: 9,
+            n_chains: 2,
+            draws_per_chain: 500,
+            with_evidence: true,
+            ..NativeRunConfig::default()
+        })
+        .expect("run multi-obs");
+    assert_eq!(res_mo.bench.route, "SqueezeRejection1D");
+    assert_eq!(res_mo.bench.n_divergences, 0);
+    let lz_mo = res_mo.bench.log_z.expect("multi-obs exact log_z");
+    assert!(res_mo.bench.log_z_lb.unwrap() <= lz_mo && lz_mo <= res_mo.bench.log_z_ub.unwrap());
+
+    // 3. Negative control: improper flat prior on tau -> MUST NOT activate SqueezeRejection1D
+    //    and MUST NOT report exact log_z!
+    let improper_src = r"
+model improper_tau_hierarchy[J](y: real[J], sigma: positive[J]) {
+    mu ~ normal(0.0, 5.0)
+    tau: positive ~ flat()
+    plate g in J {
+        theta[g] ~ normal(mu, tau)
+        observe y[g] ~ normal(theta[g], sigma[g])
+    }
+}
+";
+    let sess_imp = NativeCascadeSession::open_num_source(
+        improper_src,
+        None,
+        &eight_schools_data(),
+        CascadeRegime::FullNative,
+    )
+    .expect("open improper");
+    assert_eq!(sess_imp.provenance(), NormalizationProvenance::Unknown);
+    assert!(
+        sess_imp.posterior().extract_collapsed_core_1d().is_none(),
+        "improper flat prior must fail closed and never extract 1D collapsed core"
+    );
+
+    // 4. Negative control: BlackBox regime MUST NOT activate SqueezeRejection1D.
+    let sess_bb = NativeCascadeSession::open_num_source(
+        EIGHT_SCHOOLS_CENTERED_NUM,
+        None,
+        &eight_schools_data(),
+        CascadeRegime::BlackBox,
+    )
+    .expect("open blackbox");
+    assert!(sess_bb.posterior().extract_collapsed_core_1d().is_none());
+
+    // 5. Negative control: explicit force_kernel = AdaptiveWalnuts bypasses SqueezeRejection1D.
+    let sess_c = NativeCascadeSession::open_num_source(
+        EIGHT_SCHOOLS_CENTERED_NUM,
+        None,
+        &eight_schools_data(),
+        CascadeRegime::FullNative,
+    )
+    .expect("open centered");
+    let res_forced = sess_c
+        .run(&NativeRunConfig {
+            seed: 7,
+            max_evals: 8_000,
+            n_chains: 2,
+            draws_per_chain: 50,
+            force_kernel: Some(CascadeKernel::AdaptiveWalnuts),
+            ..NativeRunConfig::default()
+        })
+        .expect("run forced AdaptiveWalnuts");
+    assert_ne!(res_forced.bench.route, "SqueezeRejection1D");
+
+    // 6. B4 regression: 0-D exact elimination must NOT emit zero-width uncertified [lb, ub].
+    let sess_0d = NativeCascadeSession::open_num_source(
+        EXACT_ZERO_DIM_NUM,
+        None,
+        &eight_schools_data(),
+        CascadeRegime::FullNative,
+    )
+    .expect("open 0d");
+    let res_0d = sess_0d
+        .run(&NativeRunConfig {
+            seed: 3,
+            n_chains: 2,
+            draws_per_chain: 20,
+            with_evidence: true,
+            ..NativeRunConfig::default()
+        })
+        .expect("run 0d");
+    assert!(res_0d.bench.log_z.is_some());
+    assert!(
+        res_0d.bench.log_z_lb.is_none() && res_0d.bench.log_z_ub.is_none(),
+        "0-D point log_z must not fabricate zero-width outward bounds"
+    );
+    assert!(res_0d.worker_diagnostics.get("log_z_lb").is_none());
+    assert!(res_0d.worker_diagnostics.get("log_z_ub").is_none());
+
+    // 7. SF2 & SF3 regression: tight max_evals falls back cleanly with an explicit note
+    //    (never silently swallowed and never exceeding max_evals!).
+    let res_tight = sess_c
+        .run(&NativeRunConfig {
+            seed: 7,
+            max_evals: 200,
+            n_chains: 2,
+            draws_per_chain: 20,
+            ..NativeRunConfig::default()
+        })
+        .expect("run tight budget");
+    assert_ne!(res_tight.bench.route, "SqueezeRejection1D");
+    let notes_arr = res_tight.worker_diagnostics["notes"]
+        .as_array()
+        .expect("notes array");
+    assert!(
+        notes_arr.iter().any(|v| v
+            .as_str()
+            .is_some_and(|s| s.contains("squeeze rejection failed closed"))),
+        "fallback reason must be recorded in diagnostics notes, got {notes_arr:?}"
+    );
+}

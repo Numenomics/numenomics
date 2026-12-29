@@ -256,6 +256,12 @@ impl<'a> CompiledTarget<'a> {
         (PROBE_SCALES.len() * probe).saturating_add(audits.saturating_mul(1 + SCAN_CALLS))
     }
 
+    /// Constant additive offset `oracle_lp(x) - density.log_density(x)` determined during
+    /// certification (`0.0` when densities match without a constant shift).
+    pub(crate) const fn offset(&self) -> f64 {
+        self.offset
+    }
+
     /// Oracle calls spent so far on comparisons.
     pub(crate) const fn checks(&self) -> u64 {
         self.checks

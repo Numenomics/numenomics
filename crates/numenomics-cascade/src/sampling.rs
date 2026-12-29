@@ -27,6 +27,10 @@ pub enum StreamTag {
     Fit = 8,
     /// Islands.
     Island = 9,
+    /// Lean-backed 1D piecewise squeeze rejection proposals (disjoint from `BackSample`).
+    SqueezeRejection1D = 10,
+    /// Analytical conditional location `mu | tau, y` back-sampling for collapsed cores.
+    CollapsedCoreMu = 11,
 }
 
 /// Build the substream for `(seed, phase, lane, tag, step)`.

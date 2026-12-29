@@ -2,6 +2,7 @@
 //! and exact Gaussian conditional reconstruction kernel `K(q, seed)` for Gate 2.
 
 mod bijectors;
+mod collapsed_core;
 mod dense_gp;
 mod hmm;
 mod logquad_mv;
@@ -11,6 +12,9 @@ mod non_center;
 mod priors;
 
 use bijectors::{VarBijector, resolve_var_bijector};
+pub use collapsed_core::{
+    Pass4CollapsedCore1D, Pass4CollapsedGroup, Pass4CollapsedMu, Pass4ScalePrior1D,
+};
 use dense_gp::{
     DenseGpBlock, DenseGpMatheronScratch, bind_dense_gp_block, dense_gp_block_val_grad,
     dense_gp_conditional_factor, dense_gp_conditional_moments, reconstruct_dense_gp_matheron,
