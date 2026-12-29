@@ -257,7 +257,7 @@ fn l1_peel_mir(chained: bool) -> String {
               (initialize (Assign (FunApp (StanLib Plus__) ((FunApp (StanLib Times__) ((Var A) (Var z))) (Var b))))))
             {step2}
             (TargetPE (FunApp (StanLib std_normal_lupdf) ((Var {u_var}))))
-            (TargetPE (FunApp (StanLib multi_normal_cholesky_lupdf) ((Var {u_var}) (Var {b_var}) (Var L))))))
+            (TargetPE (FunApp (StanLib multi_student_t_lupdf) ((Var {u_var}) (Lit Real 5.0) (Var {b_var}) (Var L))))))
           (output_vars ((z <opaque> ((out_constrained_st (SVector AoS (Var D)))
                                      (out_unconstrained_st (SVector AoS (Var D)))
                                      (out_block Parameters) (out_trans Identity))))))"
@@ -270,11 +270,14 @@ fn model_graph_l1_peel_chained_singular_and_lazy_source_density_parity() {
     let mut seed = 0x5150u64;
     let (a1, b1) = dense_matrix(d, 1.8, &mut seed);
     let (a2, b2) = dense_matrix(d, -1.6, &mut seed);
-    let mut l_mat = vec![0.0; d * d];
+    // Symmetric positive definite scale matrix for the intentionally density-only L1
+    // `multi_student_t` factor.
+    let mut s_mat = vec![0.0; d * d];
     for i in 0..d {
-        l_mat[i * d + i] = 1.2;
+        s_mat[i * d + i] = 1.44;
         if i > 0 {
-            l_mat[i * d + (i - 1)] = 0.2;
+            s_mat[i * d + (i - 1)] = 0.2;
+            s_mat[(i - 1) * d + i] = 0.2;
         }
     }
     let z: Vec<f64> = (0..d).map(|i| -0.4 + 0.13 * (i as f64)).collect();
@@ -284,7 +287,7 @@ fn model_graph_l1_peel_chained_singular_and_lazy_source_density_parity() {
     for (chained, expected_var) in [(false, "u"), (true, "u2")] {
         let data = json!({
             "D": d, "A": to_rows(&a1, d), "b": b1,
-            "A2": to_rows(&a2, d), "b2": b2, "L": to_rows(&l_mat, d),
+            "A2": to_rows(&a2, d), "b2": b2, "L": to_rows(&s_mat, d),
         })
         .to_string();
         let mg = ModelGraph::from_stan_mir(&l1_peel_mir(chained), None, &data).unwrap();
@@ -322,7 +325,7 @@ fn model_graph_l1_peel_chained_singular_and_lazy_source_density_parity() {
     let mut a_sing = a1;
     a_sing.copy_within(0..d, d);
     let data_sing = json!({
-        "D": d, "A": to_rows(&a_sing, d), "b": b1, "L": to_rows(&l_mat, d),
+        "D": d, "A": to_rows(&a_sing, d), "b": b1, "L": to_rows(&s_mat, d),
     })
     .to_string();
     let mg_sing = ModelGraph::from_stan_mir(&l1_peel_mir(false), None, &data_sing).unwrap();

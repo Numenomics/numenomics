@@ -122,6 +122,16 @@ impl Exec {
         self.add_factor(label, FactorKind::Expression, &[e])
     }
 
+    /// Intern `e` into [`DensityBuilder`] during a density lift, or keep it as an
+    /// `Arc`-shared [`Expr`] during a structural lift.
+    fn bind_expr(&mut self, e: &Expr) -> IrResult<Expr> {
+        if let Some(density) = &mut self.density {
+            density.bind(e).map_err(unsupported)
+        } else {
+            Ok(e.clone())
+        }
+    }
+
     /// Constrained value of a [`Curved`] parameter from its unconstrained coordinates; adds
     /// the log-Jacobian to the density. These are Stan's definitions of the transforms.
     pub(super) fn constrain(&mut self, name: &str, c: Curved, raw: Tensor) -> IrResult<Tensor> {
@@ -134,10 +144,7 @@ impl Exec {
                 for i in (0..data.len()).filter(|i| i % k != 0) {
                     log_jacobian.push(raw.data[i].clone());
                     let step = raw.data[i].clone().exp();
-                    data[i] = self
-                        .builder()?
-                        .bind(&(data[i - 1].clone() + step))
-                        .map_err(unsupported)?;
+                    data[i] = self.bind_expr(&(data[i - 1].clone() + step))?;
                 }
                 Tensor { data, ..raw }
             }
@@ -161,19 +168,17 @@ impl Exec {
                         let half_l = Expr::c(core::f64::consts::LN_2)
                             + Expr::c(0.5) * two_y.clone()
                             - two_y.softplus();
-                        let b = self.builder()?;
-                        let half_l = b.bind(&half_l).map_err(unsupported)?;
+                        let half_l = self.bind_expr(&half_l)?;
                         let entry = z * half_log_scale.clone().exp();
-                        lower[i + n * j] = b.bind(&entry).map_err(unsupported)?;
-                        // d z / d y = 1 - z^2, and the entry scales by s_ij.
-                        log_jacobian.push(Expr::c(2.0) * half_l.clone());
-                        log_jacobian.push(half_log_scale.clone());
-                        half_log_scale = b.bind(&(half_log_scale + half_l)).map_err(unsupported)?;
+                        lower[i + n * j] = self.bind_expr(&entry)?;
+                        // d z / d y = 1 - z^2, and entries (i, k) for k > j scale by s_{ik},
+                        // so total weight on half_l_{ij} across row i is 2 + (i - 1 - j) = i - j + 1.
+                        #[allow(clippy::cast_precision_loss)]
+                        let jac_weight = (i - j + 1) as f64;
+                        log_jacobian.push(Expr::c(jac_weight) * half_l.clone());
+                        half_log_scale = self.bind_expr(&(half_log_scale + half_l))?;
                     }
-                    lower[i + n * i] = self
-                        .builder()?
-                        .bind(&half_log_scale.exp())
-                        .map_err(unsupported)?;
+                    lower[i + n * i] = self.bind_expr(&half_log_scale.exp())?;
                 }
                 matrix(n, |i, j| lower[i + n * j].clone())
             }
@@ -182,12 +187,11 @@ impl Exec {
         Ok(value)
     }
 
-    /// Stan 2.37+ uses the inverse isometric log ratio transform, unlike the
-    /// older stick-breaking coordinates of the structural graph's Simplex.
+    /// Stan 2.37+ inverse isometric log ratio transform (used in both density and
+    /// structural lifts so `ModelGraph::graph` matches BridgeStan/Stan 2.37+ exactly).
     #[allow(clippy::cast_precision_loss)]
     fn simplex(&mut self, raw: Tensor) -> IrResult<(Tensor, Expr)> {
         let k = raw.data.len() + 1;
-        let b = self.builder()?;
         // Helmert basis: column i has i equal positive entries followed by
         // -i times that entry. Reverse suffix sums apply it in linear time.
         let mut logits = vec![Expr::c(0.0); k];
@@ -196,18 +200,18 @@ impl Exec {
             let n = i as f64;
             let w = raw.data[i - 1].clone() * Expr::c((n * (n + 1.0)).sqrt().recip());
             logits[i] = suffix.clone() - Expr::c(n) * w.clone();
-            suffix = b.bind(&(suffix + w)).map_err(unsupported)?;
+            suffix = self.bind_expr(&(suffix + w))?;
         }
         logits[0] = suffix;
         let lse = logits.iter().cloned().reduce(log_add_exp).expect("K >= 1");
-        let lse = b.bind(&lse).map_err(unsupported)?;
+        let lse = self.bind_expr(&lse)?;
         // sum(logits) = 0. Keep the constant for exact Jacobian parity.
         let jac = Expr::c(0.5 * (k as f64).ln()) - Expr::c(k as f64) * lse.clone();
         let mut logs = Vec::with_capacity(k);
         let mut data = Vec::with_capacity(k);
         for z in logits {
-            let lp = b.bind(&(z - lse.clone())).map_err(unsupported)?;
-            data.push(b.bind(&lp.clone().exp()).map_err(unsupported)?);
+            let lp = self.bind_expr(&(z - lse.clone()))?;
+            data.push(self.bind_expr(&lp.clone().exp())?);
             logs.push(lp);
         }
         self.simplex_logs.push((data.clone(), logs));
@@ -762,6 +766,11 @@ impl Exec {
                 {
                     return Err(IrError::Data(format!("{d}: argument sizes do not match")));
                 }
+                if !self.density_only && n > MAX_CONDITIONALS {
+                    return Err(unsupported(format!(
+                        "{d} of dimension {n} exceeds structural conditional limit {MAX_CONDITIONALS}"
+                    )));
+                }
                 if rows > 1 && n > MAX_CONDITIONALS {
                     let (_, _, zs, log_det) = self.mvn_cholesky_whiten(d, y, mu, l)?;
                     let label = format!("{d}#{index}");
@@ -781,7 +790,7 @@ impl Exec {
                 }
                 Ok(true)
             }
-            ("multi_normal", [y, mu, sigma]) => {
+            ("multi_normal", [y, mu, sigma]) if self.density_only => {
                 let l = self.density_function("cholesky_decompose", std::slice::from_ref(sigma))?;
                 self.density_distribution(
                     "multi_normal_cholesky",
@@ -789,7 +798,7 @@ impl Exec {
                     index,
                 )
             }
-            ("multi_student_t", [y, nu, mu, sigma]) => {
+            ("multi_student_t", [y, nu, mu, sigma]) if self.density_only => {
                 let lp = self.multi_student_t_lpdf(y, nu, mu, sigma)?;
                 self.expression_factor(format!("{d}#{index}"), lp)?;
                 Ok(true)
@@ -798,6 +807,9 @@ impl Exec {
                 // Up to a constant for a constant shape, which `propto` drops as well.
                 let n = square_side(l, d)?;
                 let eta = eta.as_const()?;
+                if !eta.is_finite() || eta <= 0.0 {
+                    return Err(IrError::Data("invalid LKJ shape parameter".into()));
+                }
                 #[allow(clippy::cast_precision_loss)]
                 let terms = (1..n).map(|k| {
                     let power = (n - 1 - k) as f64 + 2.0 * eta - 2.0;
@@ -825,15 +837,12 @@ impl Exec {
             let mut z: Vec<Expr> = Vec::with_capacity(n);
             for i in 0..n {
                 let shift = sum_e((0..i).map(|j| super::mul_e(at(i, j), z[j].clone())));
-                let mean = self
-                    .builder()?
-                    .bind(&(mu[i].clone() + shift))
-                    .map_err(unsupported)?;
+                let mean = self.bind_expr(&(mu[i].clone() + shift))?;
                 let args = [y[i].clone(), mean.clone(), at(i, i)];
                 self.add_factor(label.to_string(), FactorKind::Normal, &args)?;
                 if i + 1 < n {
                     let scaled = (y[i].clone() - mean) / at(i, i);
-                    z.push(self.builder()?.bind(&scaled).map_err(unsupported)?);
+                    z.push(self.bind_expr(&scaled)?);
                 }
             }
             return Ok(());

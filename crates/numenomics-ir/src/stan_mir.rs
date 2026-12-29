@@ -1144,7 +1144,7 @@ impl Prepared {
     }
 }
 
-const WHITELIST: [&str; 28] = [
+const WHITELIST: [&str; 31] = [
     "bernoulli",
     "normal",
     "std_normal",
@@ -1158,8 +1158,11 @@ const WHITELIST: [&str; 28] = [
     "neg_binomial_2_log_glm",
     "gamma",
     "beta",
+    "dirichlet",
     "ordered_logistic",
     "multi_normal_prec",
+    "multi_normal_cholesky",
+    "lkj_corr_cholesky",
     "cauchy",
     "lognormal",
     "inv_gamma",
@@ -2291,8 +2294,8 @@ impl Exec {
         for (name, cst, _, tr) in params {
             let (kind, shape, _) = self.sized_type(cst)?;
             let replicated = Self::data_dependent_extent(cst);
-            if self.density_only
-                && let Some(c) = Curved::of(tr)
+            if let Some(c) = Curved::of(tr)
+                && (self.density_only || matches!(c, Curved::Simplex | Curved::CholeskyCorr))
             {
                 let n = c.unconstrained_len(kind, &shape)?;
                 let real = VarType::Continuous;
@@ -2303,6 +2306,12 @@ impl Exec {
                     data: raw,
                     ..Tensor::zeros(kind, shape, false)
                 };
+                self.bindings.push(ParamBinding {
+                    name: name.clone(),
+                    block: id,
+                    transform: tr.show(),
+                    replicated,
+                });
                 curved.push((name.clone(), c, raw));
                 continue;
             }
@@ -3703,7 +3712,7 @@ impl Exec {
             }
             return self.add_all(d, index, specs);
         }
-        if self.density_only && self.density_distribution(d, vals, index)? {
+        if self.density_distribution(d, vals, index)? {
             return Ok(());
         }
         if d == "normal" && !self.density_only {

@@ -2990,32 +2990,104 @@ fn try_run_stage0_gaussian_collapse(
     peeled_compiled: bool,
 ) -> Stage0Outcome {
     let decline =
-        |spent_evals: u64, note: Option<String>, deadline_expired: bool| Stage0Outcome::Declined {
+        |spent_evals: u64, note: String, deadline_expired: bool| Stage0Outcome::Declined {
             spent_evals,
-            notes: note.into_iter().collect(),
+            notes: vec![note],
             deadline_expired,
         };
 
-    if !stage0_gaussian_collapse_enabled()
-        || !cfg.enable_whitebox_schur
-        || cfg.output_contract != OutputContract::IndependentBatch
-        || cfg.force_kernel.is_some()
-    {
-        return decline(0, None, false);
+    if !stage0_gaussian_collapse_enabled() {
+        return decline(
+            0,
+            "Stage-0 declined: disabled by NUMENOMICS_CASCADE_STAGE0_COLLAPSE / NUMENOMICS_V06_STAGE0_COLLAPSE"
+                .to_owned(),
+            false,
+        );
+    }
+    if !cfg.enable_whitebox_schur {
+        return decline(
+            0,
+            "Stage-0 declined: enable_whitebox_schur is false".to_owned(),
+            false,
+        );
+    }
+    if cfg.output_contract != OutputContract::IndependentBatch {
+        return decline(
+            0,
+            format!(
+                "Stage-0 declined: output_contract {:?} != IndependentBatch",
+                cfg.output_contract
+            ),
+            false,
+        );
+    }
+    if let Some(kernel) = cfg.force_kernel {
+        return decline(
+            0,
+            format!("Stage-0 declined: force_kernel {kernel:?} is set"),
+            false,
+        );
     }
     let full_dim = mg.dim;
-    if full_dim < 5
-        || mg.graph.dim() != full_dim
-        || mg.graph.has_opaque()
-        || mg.graph.factors().is_empty()
-        || mg.graph.n_discrete() != 0
-    {
-        return decline(0, None, false);
+    if full_dim < 5 {
+        return decline(0, format!("Stage-0 declined: dim={full_dim} < 5"), false);
+    }
+    if mg.graph.dim() != full_dim {
+        return decline(
+            0,
+            format!(
+                "Stage-0 declined: graph dim {} != model dim {full_dim}",
+                mg.graph.dim()
+            ),
+            false,
+        );
+    }
+    if mg.graph.has_opaque() {
+        let mut n_opaque = 0usize;
+        let mut first_opaque = "";
+        for f in mg.graph.factors() {
+            if let FactorKind::OpaqueLeaf(spec) = &f.kind {
+                if n_opaque == 0 {
+                    first_opaque = &spec.name;
+                }
+                n_opaque += 1;
+            }
+        }
+        return decline(
+            0,
+            format!(
+                "Stage-0 declined: graph has {n_opaque} opaque factor(s) (lift_level={:?}, first={first_opaque:?})",
+                mg.lift_level
+            ),
+            false,
+        );
+    }
+    if mg.graph.factors().is_empty() {
+        return decline(
+            0,
+            "Stage-0 declined: graph has no factors".to_owned(),
+            false,
+        );
+    }
+    if mg.graph.n_discrete() != 0 {
+        return decline(
+            0,
+            format!(
+                "Stage-0 declined: graph has {} discrete coordinate(s)",
+                mg.graph.n_discrete()
+            ),
+            false,
+        );
     }
     // Bind graph coordinates to the certified compiled target's coordinate frame.
     let peel_for_unmap = if mg.requires_affine_peel || mg.affine_peel.is_some() {
         if !peeled_compiled {
-            return decline(0, None, false);
+            return decline(
+                0,
+                "Stage-0 declined: model requires affine peel but compiled density is unpeeled"
+                    .to_owned(),
+                false,
+            );
         }
         mg.affine_peel.as_ref()
     } else {
@@ -3028,10 +3100,8 @@ fn try_run_stage0_gaussian_collapse(
     if !mg.compiled_density_from_graph(peeled_compiled) {
         return decline(
             0,
-            Some(
-                "Stage-0 declined: compiled density was not built directly from ModelGraph::graph"
-                    .to_owned(),
-            ),
+            "Stage-0 declined: compiled density was not built directly from ModelGraph::graph"
+                .to_owned(),
             false,
         );
     }
@@ -3040,7 +3110,7 @@ fn try_run_stage0_gaussian_collapse(
     if deadline.is_some_and(|dl| dl.passed()) {
         return decline(
             0,
-            Some("Stage-0 skipped: wall-clock deadline expired before planning".to_owned()),
+            "Stage-0 skipped: wall-clock deadline expired before planning".to_owned(),
             true,
         );
     }
@@ -3057,14 +3127,44 @@ fn try_run_stage0_gaussian_collapse(
         eliminate_gaussian: true,
         ..PlannerConfig::default()
     };
-    let Ok(plan) = planner::compile(&mg.graph, &pcfg) else {
-        return decline(0, None, false);
+    let plan = match planner::compile(&mg.graph, &pcfg) {
+        Ok(plan) => plan,
+        Err(err) => {
+            return decline(
+                0,
+                format!("Stage-0 declined: planner::compile failed: {err}"),
+                false,
+            );
+        }
     };
     let red = plan.reduced();
     let red_dim = red.dim();
     let elim_dim = full_dim.saturating_sub(red_dim);
-    if red_dim == 0 || elim_dim < 4 || red.n_discrete() != 0 {
-        return decline(0, None, false);
+    if red_dim == 0 {
+        return decline(
+            0,
+            format!(
+                "Stage-0 declined: reduced dim is 0 (dim={full_dim}->0, elim={elim_dim}; fully Gaussian)"
+            ),
+            false,
+        );
+    }
+    if elim_dim < 4 {
+        return decline(
+            0,
+            format!("Stage-0 declined: eliminated dim {elim_dim} < 4 (dim={full_dim}->{red_dim})"),
+            false,
+        );
+    }
+    if red.n_discrete() != 0 {
+        return decline(
+            0,
+            format!(
+                "Stage-0 declined: reduced graph has {} discrete coordinate(s) (dim={full_dim}->{red_dim})",
+                red.n_discrete()
+            ),
+            false,
+        );
     }
 
     // Require at least one GaussianMarginal block and confirm every eliminated GaussianMarginal
@@ -3075,7 +3175,14 @@ fn try_run_stage0_gaussian_collapse(
         if let FactorKind::GaussianMarginal(spec) = &f.kind {
             n_gauss_blocks += 1;
             let Some(kind) = planner::gaussian::fast_path_kind(spec) else {
-                return decline(0, None, false);
+                return decline(
+                    0,
+                    format!(
+                        "Stage-0 declined: GaussianMarginal block #{n_gauss_blocks} (dim={full_dim}->{red_dim}, elim={elim_dim}, block_dim={}) has no pre-hoisted fast path",
+                        spec.dim
+                    ),
+                    false,
+                );
             };
             if !fast_path_tags.contains(&kind) {
                 fast_path_tags.push(kind);
@@ -3083,13 +3190,19 @@ fn try_run_stage0_gaussian_collapse(
         }
     }
     if n_gauss_blocks == 0 {
-        return decline(0, None, false);
+        return decline(
+            0,
+            format!(
+                "Stage-0 declined: planner emitted 0 GaussianMarginal blocks (dim={full_dim}->{red_dim}, elim={elim_dim})"
+            ),
+            false,
+        );
     }
 
     if deadline.is_some_and(|dl| dl.passed()) {
         return decline(
             0,
-            Some("Stage-0 skipped: wall-clock deadline expired after planning".to_owned()),
+            "Stage-0 skipped: wall-clock deadline expired after planning".to_owned(),
             true,
         );
     }
@@ -3114,7 +3227,7 @@ fn try_run_stage0_gaussian_collapse(
         if deadline.is_some_and(|dl| dl.passed()) {
             return decline(
                 budget.used(),
-                Some("Stage-0 declined: deadline expired during parity probes".to_owned()),
+                "Stage-0 declined: deadline expired during parity probes".to_owned(),
                 true,
             );
         }
@@ -3122,9 +3235,7 @@ fn try_run_stage0_gaussian_collapse(
         if budget.remaining() < 2 {
             return decline(
                 budget.used(),
-                Some(
-                    "Stage-0 declined: evaluation budget exhausted during parity probes".to_owned(),
-                ),
+                "Stage-0 declined: evaluation budget exhausted during parity probes".to_owned(),
                 false,
             );
         }
@@ -3139,7 +3250,7 @@ fn try_run_stage0_gaussian_collapse(
         let Ok(lp_g) = mg.graph.eval_log_density_grad(&x, &mut grad_g) else {
             return decline(
                 budget.used(),
-                Some("Stage-0 declined: ModelGraph::graph evaluation failed".to_owned()),
+                "Stage-0 declined: ModelGraph::graph evaluation failed".to_owned(),
                 false,
             );
         };
@@ -3151,7 +3262,7 @@ fn try_run_stage0_gaussian_collapse(
         {
             return decline(
                 budget.used(),
-                Some("Stage-0 declined: non-finite density or gradient at parity probe".to_owned()),
+                "Stage-0 declined: non-finite density or gradient at parity probe".to_owned(),
                 false,
             );
         }
@@ -3164,9 +3275,9 @@ fn try_run_stage0_gaussian_collapse(
         if max_grad_diff > 1e-6 * (1.0 + max_grad_norm) {
             return decline(
                 budget.used(),
-                Some(format!(
+                format!(
                     "Stage-0 declined: ModelGraph::graph gradient mismatch {max_grad_diff:.3e}"
-                )),
+                ),
                 false,
             );
         }
@@ -3179,9 +3290,9 @@ fn try_run_stage0_gaussian_collapse(
             if val_diff > 1e-5 {
                 return decline(
                     budget.used(),
-                    Some(format!(
+                    format!(
                         "Stage-0 declined: ModelGraph::graph offset-subtracted log-density mismatch {val_diff:.3e}"
-                    )),
+                    ),
                     false,
                 );
             }
@@ -3200,7 +3311,7 @@ fn try_run_stage0_gaussian_collapse(
         if deadline.is_some_and(|dl| dl.passed()) {
             return decline(
                 budget.used(),
-                Some("Stage-0 declined: deadline expired during reduced probes".to_owned()),
+                "Stage-0 declined: deadline expired during reduced probes".to_owned(),
                 true,
             );
         }
@@ -3208,10 +3319,7 @@ fn try_run_stage0_gaussian_collapse(
         if budget.remaining() < 2 {
             return decline(
                 budget.used(),
-                Some(
-                    "Stage-0 declined: evaluation budget exhausted during reduced probes"
-                        .to_owned(),
-                ),
+                "Stage-0 declined: evaluation budget exhausted during reduced probes".to_owned(),
                 false,
             );
         }
@@ -3219,24 +3327,22 @@ fn try_run_stage0_gaussian_collapse(
         let Ok(lp) = red.eval_log_density_grad(r, &mut r_grad) else {
             return decline(
                 budget.used(),
-                Some("Stage-0 declined: reduced graph evaluation failed".to_owned()),
+                "Stage-0 declined: reduced graph evaluation failed".to_owned(),
                 false,
             );
         };
         if !lp.is_finite() || !simd::all_finite(&r_grad) {
             return decline(
                 budget.used(),
-                Some("Stage-0 declined: non-finite reduced density or gradient".to_owned()),
+                "Stage-0 declined: non-finite reduced density or gradient".to_owned(),
                 false,
             );
         }
         if !verify_stage0_bayes_identity(&plan, &mg.graph, r, lp) {
             return decline(
                 budget.used(),
-                Some(
-                    "Stage-0 declined: reduced marginal + conditional density failed Bayes check"
-                        .to_owned(),
-                ),
+                "Stage-0 declined: reduced marginal + conditional density failed Bayes check"
+                    .to_owned(),
                 false,
             );
         }
@@ -3245,16 +3351,14 @@ fn try_run_stage0_gaussian_collapse(
     if deadline.is_some_and(|dl| dl.passed()) {
         return decline(
             budget.used(),
-            Some("Stage-0 declined: deadline expired before reduced sampling".to_owned()),
+            "Stage-0 declined: deadline expired before reduced sampling".to_owned(),
             true,
         );
     }
     if cap != u64::MAX && budget.remaining() == 0 {
         return decline(
             budget.used(),
-            Some(
-                "Stage-0 declined: evaluation budget exhausted before reduced sampling".to_owned(),
-            ),
+            "Stage-0 declined: evaluation budget exhausted before reduced sampling".to_owned(),
             false,
         );
     }
@@ -3293,10 +3397,10 @@ fn try_run_stage0_gaussian_collapse(
         let expired = deadline.is_some_and(|dl| dl.passed());
         return decline(
             spent_so_far,
-            Some(format!(
+            format!(
                 "Stage-0 reduced sampling did not complete: {}",
                 abstain_reason.unwrap_or_else(|| "insufficient reduced draws".to_owned())
-            )),
+            ),
             expired,
         );
     }
@@ -3304,7 +3408,7 @@ fn try_run_stage0_gaussian_collapse(
     if deadline.is_some_and(|dl| dl.passed()) {
         return decline(
             spent_so_far,
-            Some("Stage-0 abstained: wall-clock deadline expired before back-sampling".to_owned()),
+            "Stage-0 abstained: wall-clock deadline expired before back-sampling".to_owned(),
             true,
         );
     }
@@ -3364,10 +3468,8 @@ fn try_run_stage0_gaussian_collapse(
     if deadline_hit.load(core::sync::atomic::Ordering::Relaxed) {
         return decline(
             spent_so_far,
-            Some(
-                "Stage-0 abstained: wall-clock deadline expired during conditional back-sampling"
-                    .to_owned(),
-            ),
+            "Stage-0 abstained: wall-clock deadline expired during conditional back-sampling"
+                .to_owned(),
             true,
         );
     }
@@ -3377,7 +3479,7 @@ fn try_run_stage0_gaussian_collapse(
         let Some(ch) = ch_opt else {
             return decline(
                 spent_so_far,
-                Some("Stage-0 declined: conditional back-sampling failed".to_owned()),
+                "Stage-0 declined: conditional back-sampling failed".to_owned(),
                 false,
             );
         };
@@ -7474,6 +7576,303 @@ mod tests {
         assert!(
             select_woodbury_block(&mg_cyclic, true, false).is_some(),
             "cyclic funnel_edges failing FunnelMap::compile must keep Woodbury eligible"
+        );
+    }
+
+    #[test]
+    fn stage0_all_decline_gates_emit_explicit_reasons() {
+        use numenomics_ir::CompiledDensity;
+        use numenomics_ir::graph::{Expr, FactorGraph, FactorKind, OpaqueLeafSpec};
+        use numenomics_ir::schema::{SupportConstraint, VarType};
+
+        struct GraphTarget(FactorGraph);
+        impl Target for GraphTarget {
+            fn dim(&self) -> usize {
+                self.0.dim()
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                self.0.eval_log_density(x).unwrap()
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                self.0.eval_log_density_grad(x, grad).unwrap()
+            }
+        }
+
+        let assert_declined_with = |outcome: Stage0Outcome, needle: &str, ctx: &str| match outcome {
+            Stage0Outcome::Declined { notes, .. } => {
+                assert!(
+                    !notes.is_empty(),
+                    "{ctx}: Stage-0 declined silently with empty notes"
+                );
+                assert!(
+                    notes.iter().any(|n| n.contains(needle)),
+                    "{ctx}: expected note containing {needle:?}, got {notes:?}"
+                );
+            }
+            Stage0Outcome::Completed(_) => {
+                panic!("{ctx}: expected Stage-0 to decline with {needle:?}, but it completed");
+            }
+        };
+
+        // Build a valid 6D hierarchical Gaussian graph (dim=6: sigma + 5 Gaussian coords).
+        let build_valid_6d = || {
+            let mut g = FactorGraph::new();
+            let pos = VarType::Constrained(SupportConstraint::LowerBound(0.0));
+            let s = g.add_block("s", pos, &[], false).unwrap();
+            let w = g.add_block("w", VarType::Continuous, &[5], false).unwrap();
+            g.add_factor("sp", FactorKind::Exponential, &[g.var(s, 0), Expr::c(1.0)])
+                .unwrap();
+            for k in 0..5 {
+                g.add_factor(
+                    format!("wp[{k}]"),
+                    FactorKind::Normal,
+                    &[g.var(w, k), Expr::c(0.0), g.var(s, 0)],
+                )
+                .unwrap();
+                g.add_factor(
+                    format!("y[{k}]"),
+                    FactorKind::Normal,
+                    &[Expr::c(0.2 * k as f64), g.var(w, k), Expr::c(1.0)],
+                )
+                .unwrap();
+            }
+            g
+        };
+
+        let g6 = build_valid_6d();
+        let t6 = GraphTarget(g6.clone());
+        let mut c6 = CompiledTarget::new(&t6, CompiledDensity::compile(&g6).unwrap());
+        c6.certify(3).unwrap();
+        let mg6 = ModelGraph::from_factor_graph("test", g6);
+        let base_cfg = CascadeConfig {
+            n_chains: 2,
+            draws_per_chain: 20,
+            seed: 3,
+            parallel_chains: false,
+            ..CascadeConfig::default()
+        };
+
+        // 1a. Config gate: enable_whitebox_schur = false
+        let mut cfg_no_schur = base_cfg.clone();
+        cfg_no_schur.enable_whitebox_schur = false;
+        assert_declined_with(
+            try_run_stage0_gaussian_collapse(&c6, &mg6, &cfg_no_schur, Stopwatch::start(), false),
+            "enable_whitebox_schur is false",
+            "enable_whitebox_schur=false",
+        );
+
+        // 1b. Config gate: output_contract != IndependentBatch
+        let mut cfg_contract = base_cfg.clone();
+        cfg_contract.output_contract = OutputContract::IntegralEstimate;
+        assert_declined_with(
+            try_run_stage0_gaussian_collapse(&c6, &mg6, &cfg_contract, Stopwatch::start(), false),
+            "output_contract",
+            "non-IndependentBatch contract",
+        );
+
+        // 1c. Config gate: force_kernel is set
+        let mut cfg_forced = base_cfg.clone();
+        cfg_forced.force_kernel = Some(CascadeKernel::AdaptiveWalnuts);
+        assert_declined_with(
+            try_run_stage0_gaussian_collapse(&c6, &mg6, &cfg_forced, Stopwatch::start(), false),
+            "force_kernel",
+            "force_kernel set",
+        );
+
+        // 2a. Graph gate: dim < 5
+        let mut g_small = FactorGraph::new();
+        let x_small = g_small
+            .add_block("x", VarType::Continuous, &[3], false)
+            .unwrap();
+        for k in 0..3 {
+            g_small
+                .add_factor(
+                    format!("p[{k}]"),
+                    FactorKind::StdNormal,
+                    &[g_small.var(x_small, k)],
+                )
+                .unwrap();
+        }
+        let mg_small = ModelGraph::from_factor_graph("test", g_small);
+        assert_declined_with(
+            try_run_stage0_gaussian_collapse(&c6, &mg_small, &base_cfg, Stopwatch::start(), false),
+            "dim=3 < 5",
+            "dim < 5",
+        );
+
+        // 2b. Graph gate: empty factors
+        let mut g_empty = FactorGraph::new();
+        g_empty
+            .add_block("x", VarType::Continuous, &[6], false)
+            .unwrap();
+        let mg_empty = ModelGraph::from_factor_graph("test", g_empty);
+        assert_declined_with(
+            try_run_stage0_gaussian_collapse(&c6, &mg_empty, &base_cfg, Stopwatch::start(), false),
+            "graph has no factors",
+            "empty factors",
+        );
+
+        // 2c. Graph gate: discrete coordinates
+        let mut g_disc = build_valid_6d();
+        let cat = g_disc
+            .add_block("cat", VarType::Categorical { k: 3 }, &[], false)
+            .unwrap();
+        g_disc
+            .add_factor("cat_p", FactorKind::Expression, &[g_disc.var(cat, 0)])
+            .unwrap();
+        let mg_disc = ModelGraph::from_factor_graph("test", g_disc);
+        assert_declined_with(
+            try_run_stage0_gaussian_collapse(&c6, &mg_disc, &base_cfg, Stopwatch::start(), false),
+            "discrete coordinate(s)",
+            "discrete coordinate",
+        );
+
+        // 2d. Graph gate: opaque factor present (includes count + first opaque name)
+        let mut g_opaque = build_valid_6d();
+        g_opaque
+            .add_factor(
+                "opaque_test",
+                FactorKind::OpaqueLeaf(OpaqueLeafSpec {
+                    name: "custom_unsupported_dist".to_owned(),
+                    handle: None,
+                }),
+                &[Expr::Slot(0)],
+            )
+            .unwrap();
+        let mg_opaque = ModelGraph::from_factor_graph("test", g_opaque);
+        assert_declined_with(
+            try_run_stage0_gaussian_collapse(&c6, &mg_opaque, &base_cfg, Stopwatch::start(), false),
+            "custom_unsupported_dist",
+            "opaque leaf",
+        );
+
+        // 3. Affine peel mismatch gate
+        let mut mg_peel = mg6.clone();
+        mg_peel.requires_affine_peel = true;
+        assert_declined_with(
+            try_run_stage0_gaussian_collapse(&c6, &mg_peel, &base_cfg, Stopwatch::start(), false),
+            "requires affine peel",
+            "affine peel mismatch",
+        );
+
+        // 4a. Fully Gaussian model -> red_dim == 0
+        let mut g_all_gauss = FactorGraph::new();
+        let w_all = g_all_gauss
+            .add_block("w", VarType::Continuous, &[6], false)
+            .unwrap();
+        for k in 0..6 {
+            g_all_gauss
+                .add_factor(
+                    format!("p[{k}]"),
+                    FactorKind::StdNormal,
+                    &[g_all_gauss.var(w_all, k)],
+                )
+                .unwrap();
+        }
+        let mg_all_gauss = ModelGraph::from_factor_graph("test", g_all_gauss);
+        assert_declined_with(
+            try_run_stage0_gaussian_collapse(
+                &c6,
+                &mg_all_gauss,
+                &base_cfg,
+                Stopwatch::start(),
+                false,
+            ),
+            "reduced dim is 0",
+            "fully Gaussian red_dim==0",
+        );
+
+        // 4b. Negative control: eliminated dim < 4 (all non-Gaussian Cauchy priors, dim=6 -> elim=0)
+        let mut g_cauchy = FactorGraph::new();
+        let u = g_cauchy
+            .add_block("u", VarType::Continuous, &[6], false)
+            .unwrap();
+        for k in 0..6 {
+            g_cauchy
+                .add_factor(
+                    format!("c[{k}]"),
+                    FactorKind::Cauchy,
+                    &[g_cauchy.var(u, k), Expr::c(0.0), Expr::c(1.0)],
+                )
+                .unwrap();
+        }
+        let mg_cauchy = ModelGraph::from_factor_graph("test", g_cauchy);
+        assert_declined_with(
+            try_run_stage0_gaussian_collapse(&c6, &mg_cauchy, &base_cfg, Stopwatch::start(), false),
+            "eliminated dim 0 < 4",
+            "non-Gaussian elim_dim < 4",
+        );
+
+        // 5. Missing pre-hoisted fast path (keep-dependent linear coefficient on eliminated coords,
+        //    matching r2d2m2 / mv_regression_lkj idiom where planner discovers GaussianMarginal
+        //    but `fast_path_kind` returns None).
+        let mut g_keep_dep = FactorGraph::new();
+        let pos = VarType::Constrained(SupportConstraint::LowerBound(0.0));
+        let lam = g_keep_dep.add_block("lam", pos, &[], false).unwrap();
+        let z = g_keep_dep
+            .add_block("z", VarType::Continuous, &[5], false)
+            .unwrap();
+        g_keep_dep
+            .add_factor(
+                "lam_p",
+                FactorKind::Exponential,
+                &[g_keep_dep.var(lam, 0), Expr::c(1.0)],
+            )
+            .unwrap();
+        for k in 0..5 {
+            g_keep_dep
+                .add_factor(
+                    format!("zp[{k}]"),
+                    FactorKind::StdNormal,
+                    &[g_keep_dep.var(z, k)],
+                )
+                .unwrap();
+            // y_k ~ normal(lam * z_k, 1.0): linear in z_k with keep-dependent coefficient `lam`.
+            g_keep_dep
+                .add_factor(
+                    format!("y[{k}]"),
+                    FactorKind::Normal,
+                    &[
+                        Expr::c(0.3 * (k as f64 + 1.0)),
+                        g_keep_dep.var(lam, 0) * g_keep_dep.var(z, k),
+                        Expr::c(1.0),
+                    ],
+                )
+                .unwrap();
+        }
+        let mg_keep_dep = ModelGraph::from_factor_graph("test", g_keep_dep);
+        assert_declined_with(
+            try_run_stage0_gaussian_collapse(
+                &c6,
+                &mg_keep_dep,
+                &base_cfg,
+                Stopwatch::start(),
+                false,
+            ),
+            "has no pre-hoisted fast path",
+            "keep-dependent design missing fast path",
+        );
+
+        // 6. End-to-end check: run_cascade_with_model surfaces Stage-0 decline reason in
+        //    `out.diagnostics.notes` on a negative-control model.
+        let t_keep = GraphTarget(mg_keep_dep.graph.clone());
+        let e2e_cfg = CascadeConfig {
+            n_chains: 2,
+            draws_per_chain: 20,
+            max_evals: 20_000,
+            seed: 5,
+            parallel_chains: false,
+            ..CascadeConfig::default()
+        };
+        let out = run_cascade_with_model(&t_keep, Some(&mg_keep_dep), &e2e_cfg);
+        assert!(
+            out.diagnostics
+                .notes
+                .iter()
+                .any(|n| n.contains("Stage-0 declined:")
+                    && n.contains("has no pre-hoisted fast path")),
+            "expected Stage-0 decline reason in diagnostics.notes, got {:?}",
+            out.diagnostics.notes
         );
     }
 }
