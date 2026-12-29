@@ -514,8 +514,10 @@ pub(crate) fn un_derivative(op: UnOp, va: f64, vi: f64) -> f64 {
                 1.0
             } else if va < 0.0 {
                 -1.0
-            } else {
+            } else if va == 0.0 {
                 0.0
+            } else {
+                f64::NAN
             }
         }
         UnOp::Sin => va.cos(),

@@ -3391,8 +3391,30 @@ pub fn run_cascade_with_model<T: Target + Sync>(
                             .saturating_add(spent_evals),
                     ) {
                         fb_cfg.parallel_chains = cfg.effective_parallel_chains(true);
+                        // Under strict lift certification, never activate `mg.graph`-derived
+                        // structural transforms (`funnel_edges`, `schur_blocks`, `woodbury_blocks`,
+                        // `uncollapsed_gp`) unless `compiled` was built directly from `mg.graph`.
+                        // When a separate peeled source lift certified `affine_peel`, retain only
+                        // `affine_peel` so draws unmap accurately back to `z`-space.
+                        let peel_only_mg;
+                        let run_mg = if cfg.require_certified_lift
+                            && !mg.compiled_density_from_graph(peeled_compiled)
+                        {
+                            prior_notes.push(
+                                    "Graph-derived structural transforms withheld: certified density did not compile directly from ModelGraph::graph"
+                                        .to_owned(),
+                                );
+                            if peeled_compiled {
+                                peel_only_mg = mg.peel_only_clone();
+                                Some(&peel_only_mg)
+                            } else {
+                                None
+                            }
+                        } else {
+                            model_graph
+                        };
                         let mut fb_out =
-                            run_on_target(&compiled, model_graph, &fb_cfg, clock, peeled_compiled);
+                            run_on_target(&compiled, run_mg, &fb_cfg, clock, peeled_compiled);
                         fb_out.diagnostics.total_evals =
                             fb_out.diagnostics.total_evals.saturating_add(spent_evals);
                         fb_out

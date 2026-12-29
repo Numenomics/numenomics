@@ -25,6 +25,40 @@ pub const HALF_LN_2PI: f64 = 0.918_938_533_204_672_8;
 /// `ln(pi)`, correctly rounded.
 pub const LN_PI: f64 = 1.144_729_885_849_400_2;
 
+/// NaN-propagating maximum (`CMP-03` / IEEE 754-2019 `maximum`).
+///
+/// Unlike [`f64::max`], never silently swallows a `NaN` operand: returns `NaN` whenever either
+/// `a` or `b` is `NaN`. Breaks `+0.0` vs `-0.0` ties toward `+0.0`.
+#[inline]
+#[must_use]
+#[allow(clippy::float_cmp)]
+pub fn fmax_nan(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a > b || (a == b && a.is_sign_positive()) {
+        a
+    } else {
+        b
+    }
+}
+
+/// NaN-propagating minimum (`CMP-03` / IEEE 754-2019 `minimum`).
+///
+/// Unlike [`f64::min`], never silently swallows a `NaN` operand: returns `NaN` whenever either
+/// `a` or `b` is `NaN`. Breaks `+0.0` vs `-0.0` ties toward `-0.0`.
+#[inline]
+#[must_use]
+#[allow(clippy::float_cmp)]
+pub fn fmin_nan(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a < b || (a == b && a.is_sign_negative()) {
+        a
+    } else {
+        b
+    }
+}
+
 /// Below this the vector `exp` nears the point where it flushes to zero.
 const LOGISTIC_TAIL: f64 = -700.0;
 
@@ -577,7 +611,7 @@ fn gamma_tail(a: f64, x: f64) -> GammaTail {
                 break;
             }
         }
-        return GammaTail::Lower((ln_kernel + sum.ln()).min(0.0));
+        return GammaTail::Lower(fmin_nan(ln_kernel + sum.ln(), 0.0));
     }
     let mut b = x + 1.0 - a;
     let mut c = f64::INFINITY;
@@ -595,7 +629,7 @@ fn gamma_tail(a: f64, x: f64) -> GammaTail {
             break;
         }
     }
-    GammaTail::Upper((ln_kernel + h.ln()).min(0.0))
+    GammaTail::Upper(fmin_nan(ln_kernel + h.ln(), 0.0))
 }
 
 /// Replaces a vanishing Lentz denominator by a tiny one.
@@ -679,9 +713,9 @@ pub fn beta_inc(a: f64, b: f64, x: f64, y: f64) -> f64 {
     }
     let ln_kernel = lgamma(a + b) - lgamma(a) - lgamma(b) + a * x.ln() + b * y.ln();
     if x < (a + 1.0) / (a + b + 2.0) {
-        (ln_kernel.exp() * beta_fraction(a, b, x) / a).min(1.0)
+        fmin_nan(ln_kernel.exp() * beta_fraction(a, b, x) / a, 1.0)
     } else {
-        (1.0 - ln_kernel.exp() * beta_fraction(b, a, y) / b).max(0.0)
+        fmax_nan(1.0 - ln_kernel.exp() * beta_fraction(b, a, y) / b, 0.0)
     }
 }
 

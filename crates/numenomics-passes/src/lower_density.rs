@@ -20,6 +20,7 @@ use numenomics_ir::{CompiledDensity, ProgramScratch};
 use numenomics_model::{
     Atom, BijectorKind, Bounds, Density, DensityKernel, DimId, DistFamily, DistModifier, Dtype,
     ExprId, ExprKind, Factor, FactorId, FactorKind, GpKernel, LinOp, Literal, MapOp, Model,
+    ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS, ODE_RK45_DEFAULT_RTOL,
     ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR, ReduceOp, ScanOutput, Support,
     VEC_LIKE_KERNEL, VarDecl, VarId, VarKind,
 };
@@ -4348,6 +4349,11 @@ impl<'a> LowerCtx<'a> {
         Ok(SymTensor::scalar(lp))
     }
 
+    /// Lowers `ode_rk45_lotka_volterra(y0, t0, ts, theta[, rtol, atol, max_steps])`.
+    ///
+    /// When the 4-argument form omits `(rtol, atol, max_steps)`, uses the explicit canonical
+    /// contract [`ODE_RK45_DEFAULT_RTOL`], [`ODE_RK45_DEFAULT_ATOL`], and
+    /// [`ODE_RK45_DEFAULT_MAX_STEPS`] shared with `numenomics-ref`.
     #[allow(clippy::too_many_lines)]
     fn lower_ode_rk45_lotka_volterra(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
         if args.len() != 4 && args.len() != 7 {
@@ -4369,12 +4375,29 @@ impl<'a> LowerCtx<'a> {
             .as_scalar()?
             .as_const()
             .ok_or_else(|| "ODE t0 must be constant".to_owned())?;
+        if !t0.is_finite() {
+            return Err(format!(
+                "{ODE_RK45_LOTKA_VOLTERRA} t0 must be finite, got {t0}"
+            ));
+        }
         let mut ts = Vec::with_capacity(grid_times_t.data.len());
-        for e in &grid_times_t.data {
-            ts.push(
-                e.as_const()
-                    .ok_or_else(|| "ODE time grid ts must be constant".to_owned())?,
-            );
+        let mut prev_t = t0;
+        for (i, e) in grid_times_t.data.iter().enumerate() {
+            let t = e
+                .as_const()
+                .ok_or_else(|| "ODE time grid ts must be constant".to_owned())?;
+            if !(t.is_finite() && t > prev_t) {
+                return Err(format!(
+                    "{ODE_RK45_LOTKA_VOLTERRA} ts[{i}]={t} must be finite and strictly greater than {prev_t}"
+                ));
+            }
+            prev_t = t;
+            ts.push(t);
+        }
+        if ts.is_empty() {
+            return Err(format!(
+                "{ODE_RK45_LOTKA_VOLTERRA} time grid ts must be non-empty"
+            ));
         }
         let (rtol, atol, max_steps) = if args.len() == 7 {
             let rtol = self
@@ -4416,7 +4439,12 @@ impl<'a> LowerCtx<'a> {
             let max_steps = max_steps_f as usize;
             (rtol, atol, max_steps)
         } else {
-            (1e-10, 1e-12, 100_000)
+            // Explicit canonical default contract shared with `numenomics-ref`.
+            (
+                ODE_RK45_DEFAULT_RTOL,
+                ODE_RK45_DEFAULT_ATOL,
+                ODE_RK45_DEFAULT_MAX_STEPS,
+            )
         };
         // Slots: 0 = t, 1 = u, 2 = v, 3 = alpha, 4 = beta, 5 = gamma, 6 = delta.
         let u = Expr::slot(1);

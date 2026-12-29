@@ -5,10 +5,18 @@ on:
     branches: [main]
     paths:
       - "crates/numenomics-kernels/**"
+      - "crates/numenomics-cert/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain*"
       - ".github/workflows/anneal.yml"
   pull_request:
     paths:
       - "crates/numenomics-kernels/**"
+      - "crates/numenomics-cert/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain*"
       - ".github/workflows/anneal.yml"
   workflow_dispatch:
 

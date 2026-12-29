@@ -479,3 +479,269 @@ fn log_sum_exp_cols_portable_vs_avx2_edge_matrix() {
         }
     }
 }
+
+/// `CMP-03`: NaN-propagating `fmax_nan` / `fmin_nan` never swallow NaN and obey signed-zero ties.
+#[test]
+fn cmp03_fmax_fmin_nan_propagation_and_signed_zeros() {
+    let vals = [
+        f64::NEG_INFINITY,
+        -1e100,
+        -1.0,
+        -0.0,
+        0.0,
+        1.0,
+        1e100,
+        f64::INFINITY,
+        f64::NAN,
+    ];
+    for &a in &vals {
+        for &b in &vals {
+            let max_ab = special::fmax_nan(a, b);
+            let min_ab = special::fmin_nan(a, b);
+            let max_ba = special::fmax_nan(b, a);
+            let min_ba = special::fmin_nan(b, a);
+            if a.is_nan() || b.is_nan() {
+                assert!(
+                    max_ab.is_nan(),
+                    "fmax_nan({a}, {b}) swallowed NaN: {max_ab}"
+                );
+                assert!(
+                    min_ab.is_nan(),
+                    "fmin_nan({a}, {b}) swallowed NaN: {min_ab}"
+                );
+                assert!(max_ba.is_nan());
+                assert!(min_ba.is_nan());
+            } else {
+                assert_eq!(max_ab.to_bits(), max_ba.to_bits(), "fmax_nan commutativity");
+                assert_eq!(min_ab.to_bits(), min_ba.to_bits(), "fmin_nan commutativity");
+                assert!(max_ab >= a && max_ab >= b);
+                assert!(min_ab <= a && min_ab <= b);
+            }
+        }
+    }
+    assert!(special::fmax_nan(-0.0, 0.0).is_sign_positive());
+    assert!(special::fmax_nan(0.0, -0.0).is_sign_positive());
+    assert!(special::fmin_nan(-0.0, 0.0).is_sign_negative());
+    assert!(special::fmin_nan(0.0, -0.0).is_sign_negative());
+}
+
+/// `EXC-01`: NaN inputs to VJP helpers (`hypot_grad`, `add_abs_grad`, `add_sqrt_grad`) and
+/// `log_sum_exp_cols` (with NaN at every row/col offset, including alongside `±inf`) must never
+/// be silently swallowed.
+#[test]
+fn exc01_nan_propagation_in_vjp_and_lse_kernels() {
+    // hypot_grad at (NaN, 0.0) and (0.0, NaN) previously swallowed NaN via bare f64::max!
+    for (a, b) in [
+        (f64::NAN, 0.0),
+        (0.0, f64::NAN),
+        (f64::NAN, f64::NAN),
+        (f64::NAN, 1e-200),
+        (1e-200, f64::NAN),
+        (f64::INFINITY, 0.0),
+        (0.0, f64::NEG_INFINITY),
+    ] {
+        let mut out = [0.0];
+        hypot(&[a], &[b], &mut out);
+        let (mut ga, mut gb) = ([0.0], [0.0]);
+        hypot_grad(&[a], &[b], &out, &[1.0], &mut ga, &mut gb);
+        assert!(
+            ga[0].is_nan() && gb[0].is_nan(),
+            "hypot_grad({a}, {b}) swallowed NaN/inf: ga={} gb={}",
+            ga[0],
+            gb[0]
+        );
+    }
+
+    // add_abs_grad must propagate NaN when x is NaN (regardless of g).
+    for g in [1.0, -2.5, 0.0, f64::NAN] {
+        let mut dst = [0.0];
+        add_abs_grad(&mut dst, &[g], &[f64::NAN]);
+        assert!(
+            dst[0].is_nan(),
+            "add_abs_grad(g={g}, x=NaN) swallowed NaN: {}",
+            dst[0]
+        );
+    }
+
+    // add_sqrt_grad must propagate NaN when g is NaN even if sqrt(x) == 0.0.
+    let mut dst = [0.0];
+    add_sqrt_grad(&mut dst, &[f64::NAN], &[0.0]);
+    assert!(
+        dst[0].is_nan(),
+        "add_sqrt_grad(g=NaN, out=0.0) swallowed NaN: {}",
+        dst[0]
+    );
+
+    // log_sum_exp_cols: NaN at every row index 0..17 and every col 0..4 (including with +inf/-inf).
+    let rows = 17;
+    let cols = 4;
+    for nan_row in 0..rows {
+        for nan_col in 0..cols {
+            let mut x = vec![0.5; rows * cols];
+            for r in 0..rows {
+                x[r] = 1.0;
+                x[rows + r] = f64::NEG_INFINITY;
+                x[2 * rows + r] = -0.25;
+                x[3 * rows + r] = if r == nan_row { f64::INFINITY } else { 0.75 };
+            }
+            x[nan_col * rows + nan_row] = f64::NAN;
+            let mut out = vec![0.0; rows];
+            let mut sm = vec![0.0; rows * cols];
+            log_sum_exp_cols(rows, cols, &x, &mut out, &mut sm);
+            assert!(
+                out[nan_row].is_nan(),
+                "lse_cols({nan_row},{nan_col}) swallowed NaN: {}",
+                out[nan_row]
+            );
+            for c in 0..cols {
+                assert!(
+                    sm[c * rows + nan_row].is_nan(),
+                    "lse_cols softmax({nan_row},{c}) swallowed NaN"
+                );
+            }
+        }
+    }
+}
+
+/// `ORD-02`: SIMD lane parity & reduction determinism — every dispatched kernel must produce
+/// bit-identical outputs regardless of slice length (`1..=25`) or lane alignment (`0..8`), and
+/// `sum_product` must preserve exact commutativity, sign equivariance, and NaN propagation.
+#[test]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn ord02_simd_lane_parity_and_reduction_determinism() {
+    let probes: [f64; 12] = [
+        -15.0, -4.5, -1.25, -0.37, -1e-6, 0.0, 1e-6, 0.37, 1.25, 4.5, 15.0, 0.73,
+    ];
+    let probes_pos: [f64; 12] = [
+        1e-20, 1e-6, 0.1, 0.5, 0.707, 1.0, 1.414, 2.5, 10.0, 1e6, 1e20, 3.25,
+    ];
+
+    let check_unary_lane_parity = |name: &str, f: fn(&[f64], &mut [f64]), vals: &[f64]| {
+        let mut ref_out = Vec::with_capacity(vals.len());
+        for &v in vals {
+            let mut o = [0.0];
+            f(&[v], &mut o);
+            ref_out.push(o[0]);
+        }
+        // Check every length 1..=25 and shifted placement across SIMD vector boundaries.
+        for len in 1..=25_usize {
+            for shift in 0..8_usize {
+                let mut inp = vec![0.0; len];
+                for i in 0..len {
+                    inp[i] = vals[(i + shift) % vals.len()];
+                }
+                let mut out = vec![0.0; len];
+                f(&inp, &mut out);
+                for i in 0..len {
+                    let want = ref_out[(i + shift) % vals.len()];
+                    assert_eq!(
+                        out[i].to_bits(),
+                        want.to_bits(),
+                        "ORD-02 {name} lane divergence len={len} shift={shift} idx={i}: got={:.17e} want={:.17e}",
+                        out[i],
+                        want
+                    );
+                }
+            }
+        }
+    };
+
+    check_unary_lane_parity("exp", exp, &probes);
+    check_unary_lane_parity("ln", ln, &probes_pos);
+    check_unary_lane_parity("tanh", tanh, &probes);
+    check_unary_lane_parity("erfc", erfc, &probes);
+    check_unary_lane_parity("erf", erf, &probes);
+    check_unary_lane_parity("normal_lcdf", normal_lcdf, &probes);
+    check_unary_lane_parity("normal_lccdf", normal_lccdf, &probes);
+
+    // Binary hypot lane parity across lengths 1..=25.
+    let mut hypot_ref = Vec::with_capacity(probes.len());
+    for (&a, &b) in probes.iter().zip(&probes_pos) {
+        let mut o = [0.0];
+        hypot(&[a], &[b], &mut o);
+        hypot_ref.push(o[0]);
+    }
+    for len in 1..=25_usize {
+        let a: Vec<f64> = (0..len).map(|i| probes[i % probes.len()]).collect();
+        let b: Vec<f64> = (0..len).map(|i| probes_pos[i % probes_pos.len()]).collect();
+        let mut out = vec![0.0; len];
+        hypot(&a, &b, &mut out);
+        for i in 0..len {
+            let want = hypot_ref[i % hypot_ref.len()];
+            assert_eq!(
+                out[i].to_bits(),
+                want.to_bits(),
+                "ORD-02 hypot lane divergence len={len} idx={i}"
+            );
+        }
+    }
+
+    // Column-major log_sum_exp_cols row-position invariance across 1..=25 rows.
+    let sample_row = [-3.2_f64, 0.7, 2.4, -0.5, 1.1];
+    let cols = sample_row.len();
+    let mut ref_lse = [0.0];
+    let mut ref_sm = vec![0.0; cols];
+    log_sum_exp_cols(1, cols, &sample_row, &mut ref_lse, &mut ref_sm);
+    for rows in 1..=25_usize {
+        let mut x = vec![0.0; rows * cols];
+        for r in 0..rows {
+            for j in 0..cols {
+                x[j * rows + r] = sample_row[j];
+            }
+        }
+        let mut out = vec![0.0; rows];
+        let mut sm = vec![0.0; rows * cols];
+        log_sum_exp_cols(rows, cols, &x, &mut out, &mut sm);
+        for r in 0..rows {
+            assert_eq!(
+                out[r].to_bits(),
+                ref_lse[0].to_bits(),
+                "ORD-02 log_sum_exp_cols row divergence rows={rows} r={r}"
+            );
+            for j in 0..cols {
+                assert_eq!(
+                    sm[j * rows + r].to_bits(),
+                    ref_sm[j].to_bits(),
+                    "ORD-02 log_sum_exp_cols softmax divergence rows={rows} r={r} j={j}"
+                );
+            }
+        }
+    }
+
+    // Reduction order determinism for sum_product (Slice & Same) across lengths 0..=37.
+    for n in 0..=37_usize {
+        let a: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.73 - 4.1).sin()).collect();
+        let b: Vec<f64> = (0..n).map(|i| ((i as f64) * 1.17 + 0.3).cos()).collect();
+        let neg_a: Vec<f64> = a.iter().map(|&v| -v).collect();
+
+        let ab = sum_product(&a, Operand::Slice(&b));
+        let ba = sum_product(&b, Operand::Slice(&a));
+        let neg_ab = sum_product(&neg_a, Operand::Slice(&b));
+        assert_eq!(ab.to_bits(), ba.to_bits(), "ORD-02 dot commutativity n={n}");
+        if ab != 0.0 {
+            assert_eq!(
+                neg_ab.to_bits(),
+                (-ab).to_bits(),
+                "ORD-02 dot sign equivariance n={n}"
+            );
+        }
+
+        let sk = sum_product(&a, Operand::Same(2.75));
+        let neg_sk = sum_product(&neg_a, Operand::Same(2.75));
+        if sk != 0.0 {
+            assert_eq!(
+                neg_sk.to_bits(),
+                (-sk).to_bits(),
+                "ORD-02 sum_product Same sign equivariance n={n}"
+            );
+        }
+
+        // NaN at any index must propagate through both reduction paths.
+        for bad in 0..n {
+            let mut a_nan = a.clone();
+            a_nan[bad] = f64::NAN;
+            assert!(sum_product(&a_nan, Operand::Slice(&b)).is_nan());
+            assert!(sum_product(&a_nan, Operand::Same(2.75)).is_nan());
+        }
+    }
+}

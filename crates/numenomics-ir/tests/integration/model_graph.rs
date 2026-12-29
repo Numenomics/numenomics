@@ -1250,3 +1250,106 @@ fn woodbury_rejects_non_gaussian_and_adversarial_expressions() {
         );
     }
 }
+
+#[test]
+fn lifted_factor_graph_audit_provenance_never_clones_unverified_density() {
+    use numenomics_ir::graph::OpaqueLeafSpec;
+    use numenomics_ir::{AffinePeel, CompiledDensity, DensityAuditProvenance};
+
+    // 1. Clean compilable unpeeled graph -> DirectFromGraph.
+    let mut clean = FactorGraph::new();
+    let x = clean
+        .add_block("x", VarType::Continuous, &[2], false)
+        .unwrap();
+    clean
+        .add_factor("p0", FactorKind::StdNormal, &[clean.var(x, 0)])
+        .unwrap();
+    clean
+        .add_factor(
+            "p1",
+            FactorKind::Normal,
+            &[clean.var(x, 1), Expr::c(0.0), clean.var(x, 0).exp()],
+        )
+        .unwrap();
+    let mg_clean = ModelGraph::from_lifted_factor_graph("num", clean.clone(), None, false, || None);
+    assert_eq!(
+        mg_clean.density_audit_provenance(false),
+        DensityAuditProvenance::DirectFromGraph
+    );
+    assert!(mg_clean.compiled_density_from_graph(false));
+    assert!(mg_clean.compile_density().is_ok());
+
+    // 2. Graph with an opaque leaf cannot compile -> explicitly Unverified, compile_density Err.
+    let mut opaque = clean.clone();
+    opaque
+        .add_factor(
+            "opaque_lik",
+            FactorKind::OpaqueLeaf(OpaqueLeafSpec {
+                name: "black-box ODE".into(),
+                handle: None,
+            }),
+            &[opaque.var(x, 0), opaque.var(x, 1)],
+        )
+        .unwrap();
+    let mg_opaque =
+        ModelGraph::from_lifted_factor_graph("num", opaque.clone(), None, false, || None);
+    assert_eq!(
+        mg_opaque.density_audit_provenance(false),
+        DensityAuditProvenance::Unverified
+    );
+    assert!(!mg_opaque.compiled_density_from_graph(false));
+    assert!(mg_opaque.compile_density().is_err());
+
+    // 3. Peeled graph that compiles directly -> DirectFromGraph(peeled=true), Unverified(peeled=false).
+    let peel = AffinePeel::new(vec![2.0, 0.0, 0.0, 3.0], vec![0.5, -0.5], 2, "u").unwrap();
+    let mg_peeled = ModelGraph::from_lifted_factor_graph(
+        "num",
+        clean.clone(),
+        Some(peel.clone()),
+        false,
+        || None,
+    );
+    assert_eq!(
+        mg_peeled.density_audit_provenance(true),
+        DensityAuditProvenance::DirectFromGraph
+    );
+    assert!(mg_peeled.compiled_density_from_graph(true));
+    assert!(
+        mg_peeled
+            .compile_peeled_density()
+            .is_some_and(|r| r.is_ok())
+    );
+    assert_eq!(
+        mg_peeled.density_audit_provenance(false),
+        DensityAuditProvenance::Unverified
+    );
+    assert!(
+        mg_peeled.compile_density().is_err(),
+        "peeled graph must never compile u-space graph as z-space unpeeled density"
+    );
+
+    // 4. Peeled opaque graph with independent peeled_source_density -> IndependentSourceLift,
+    //    and peel_only_clone() strips graph-derived structural certificates while retaining peel.
+    let indep_peeled = CompiledDensity::compile(&clean).unwrap();
+    let mg_peeled_opaque =
+        ModelGraph::from_lifted_factor_graph("num", opaque, Some(peel), false, || {
+            Some(indep_peeled)
+        });
+    assert_eq!(
+        mg_peeled_opaque.density_audit_provenance(true),
+        DensityAuditProvenance::IndependentSourceLift
+    );
+    assert!(!mg_peeled_opaque.compiled_density_from_graph(true));
+    assert!(
+        mg_peeled_opaque
+            .compile_peeled_density()
+            .is_some_and(|r| r.is_ok())
+    );
+    assert!(!mg_peeled_opaque.funnel_edges.is_empty());
+    let stripped = mg_peeled_opaque.peel_only_clone();
+    assert!(stripped.affine_peel.is_some());
+    assert_eq!(stripped.funnel_edges.len(), 0);
+    assert_eq!(stripped.schur_blocks.len(), 0);
+    assert_eq!(stripped.woodbury_blocks.len(), 0);
+    assert!(stripped.uncollapsed_gp.is_none());
+}

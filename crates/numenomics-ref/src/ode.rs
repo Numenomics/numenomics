@@ -22,13 +22,14 @@
 
 use crate::tensor::Tensor;
 use numenomics_model::{
-    FaultKind, ODE_BDF_TWO_POOL, ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR,
-    Outcome, SourceSpan,
+    FaultKind, ODE_BDF_TWO_POOL, ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS,
+    ODE_RK45_DEFAULT_RTOL, ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR, Outcome,
+    SourceSpan,
 };
 
-const RK45_RTOL: f64 = 1e-10;
-const RK45_ATOL: f64 = 1e-12;
-const RK45_MAX_STEPS: usize = 100_000;
+const RK45_RTOL: f64 = ODE_RK45_DEFAULT_RTOL;
+const RK45_ATOL: f64 = ODE_RK45_DEFAULT_ATOL;
+const RK45_MAX_STEPS: usize = ODE_RK45_DEFAULT_MAX_STEPS;
 const RK45_FIRST_STEP: f64 = 0.1;
 const RK45_MAX_REJECTIONS: usize = 500;
 

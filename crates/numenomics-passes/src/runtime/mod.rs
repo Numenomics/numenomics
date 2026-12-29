@@ -1023,13 +1023,7 @@ impl ReducedPosterior {
         if self.has_pass34_eliminations() {
             return None;
         }
-        model_graph::build_native_model_graph(
-            &self.plan,
-            data,
-            source_ppl,
-            self.direct_compiled_density().cloned(),
-            self.layout.total_dim,
-        )
+        model_graph::build_native_model_graph(&self.plan, data, source_ppl, self.layout.total_dim)
     }
 
     /// Evaluates exact log-density and Hessian-vector product `(log p(q), H(q) v)` using

@@ -3143,10 +3143,12 @@ model trunc_normal_test[seq N = 4](y: real[N]) {
 
     #[test]
     fn native_model_graph_never_applies_whitebox_uncertified_on_unconstrained_normal_scale() {
-        // Regression for P1-4: unconstrained scale `s: real` inside `normal_lpdf(1.0, mu, s)`
-        // fails `CompiledDensity::compile(&mg.graph)`. `from_lifted_factor_graph` must preserve
-        // `source_density` as fallback so oracle certification actually runs, AND `require_certified_lift`
-        // must prevent any white-box transform from activating when certification cannot run/pass.
+        // Regression for P1-4 + Opus B.3: unconstrained scale `s: real` inside
+        // `normal_lpdf(1.0, mu, s)` fails `CompiledDensity::compile(&mg.graph)`.
+        // `from_lifted_factor_graph` must NEVER clone the oracle's own `source_density` for a
+        // tautological self-audit: `density_audit_provenance(false)` must be `Unverified`,
+        // `compile_density()` must return `Err`, and `require_certified_lift` must prevent any
+        // white-box transform from activating under BOTH tiny and full budgets.
         let src = r"
 model unc_scale_guard[seq J = 6](y: real[J]) {
     mu ~ normal(0.0, 2.0)
@@ -3169,40 +3171,60 @@ model unc_scale_guard[seq J = 6](y: real[J]) {
         )
         .expect("open unc_scale_guard");
         let mg = session.model_graph().expect("expected ModelGraph");
+        assert_eq!(
+            mg.density_audit_provenance(false),
+            numenomics_ir::DensityAuditProvenance::Unverified,
+            "uncompilable lifted graph must be explicitly Unverified (never tautologically cloned)"
+        );
         assert!(
-            mg.compile_density().is_ok(),
-            "preserved source_density fallback must keep compile_density() operational"
+            mg.compile_density().is_err(),
+            "uncompilable lifted graph must NOT silently substitute a cloned oracle density"
         );
 
-        // With a budget too small to afford certification checks, `require_certified_lift = true`
-        // must refuse to activate any white-box transforms uncertified.
-        let tiny_cfg = NativeRunConfig {
-            seed: 1,
-            max_evals: 20,
-            n_chains: 2,
-            draws_per_chain: 10,
-            threads: Some(1),
-            ..NativeRunConfig::default()
-        };
-        let tiny_res = session.run(&tiny_cfg).expect("tiny budget run");
-        assert_eq!(
-            tiny_res.worker_diagnostics.get("compiled_density_active"),
-            Some(&Value::Bool(false)),
-            "tiny budget cannot certify compiled density: {}",
-            tiny_res.worker_diagnostics
-        );
-        assert_eq!(
-            tiny_res.worker_diagnostics.get("whitebox_active"),
-            Some(&Value::Bool(false)),
-            "whitebox must NEVER activate without passing oracle certification: {}",
-            tiny_res.worker_diagnostics
-        );
-        assert_eq!(
-            tiny_res.worker_diagnostics.get("whitebox_funnel_edges"),
-            Some(&Value::from(0)),
-            "uncertified funnel edges must not activate: {}",
-            tiny_res.worker_diagnostics
-        );
+        for (label, cfg) in [
+            (
+                "tiny budget",
+                NativeRunConfig {
+                    seed: 1,
+                    max_evals: 20,
+                    n_chains: 2,
+                    draws_per_chain: 10,
+                    threads: Some(1),
+                    ..NativeRunConfig::default()
+                },
+            ),
+            (
+                "full budget",
+                NativeRunConfig {
+                    seed: 1,
+                    max_evals: 0,
+                    n_chains: 2,
+                    draws_per_chain: 20,
+                    threads: Some(1),
+                    ..NativeRunConfig::default()
+                },
+            ),
+        ] {
+            let res = session.run(&cfg).expect(label);
+            assert_eq!(
+                res.worker_diagnostics.get("compiled_density_active"),
+                Some(&Value::Bool(false)),
+                "{label}: unverified graph must not claim compiled_density_active: {}",
+                res.worker_diagnostics
+            );
+            assert_eq!(
+                res.worker_diagnostics.get("whitebox_active"),
+                Some(&Value::Bool(false)),
+                "{label}: whitebox must NEVER activate without passing non-tautological audit: {}",
+                res.worker_diagnostics
+            );
+            assert_eq!(
+                res.worker_diagnostics.get("whitebox_funnel_edges"),
+                Some(&Value::from(0)),
+                "{label}: uncertified funnel edges must not activate: {}",
+                res.worker_diagnostics
+            );
+        }
     }
 
     #[test]

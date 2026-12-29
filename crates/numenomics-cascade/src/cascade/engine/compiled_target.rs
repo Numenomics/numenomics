@@ -34,6 +34,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::PhaseDomain;
 use numenomics_core::simd;
+use numenomics_core::special::{fmax_nan, fmin_nan};
 use numenomics_ir::{AffinePeel, CompiledDensity, DensityScratch};
 use numenomics_kernels::v06_density_gate::{v06_audit_index, v06_audit_releases};
 
@@ -99,8 +100,8 @@ impl<'a> AuditGeometry<'a> {
         let mut sum = vec![0.0; d];
         for x in draws() {
             for (((l, h), s), &xi) in lo.iter_mut().zip(&mut hi).zip(&mut sum).zip(x) {
-                *l = l.min(xi);
-                *h = h.max(xi);
+                *l = fmin_nan(*l, xi);
+                *h = fmax_nan(*h, xi);
                 *s += xi;
             }
         }
@@ -115,7 +116,15 @@ impl<'a> AuditGeometry<'a> {
             .into_iter()
             .zip(&lo)
             .zip(&hi)
-            .map(|((v, &l), &h)| if h <= l { 0.0 } else { (v / n).sqrt() })
+            .map(|((v, &l), &h)| {
+                if !v.is_finite() || !l.is_finite() || !h.is_finite() {
+                    f64::NAN
+                } else if h <= l {
+                    0.0
+                } else {
+                    (v / n).sqrt()
+                }
+            })
             .collect();
         Self {
             chains,
@@ -132,7 +141,7 @@ impl<'a> AuditGeometry<'a> {
             .zip(x)
             .zip(&self.lo)
             .zip(&self.hi)
-            .map(|(((&ei, &xi), &li), &hi)| ei.abs() * (xi - li).max(hi - xi).max(0.0))
+            .map(|(((&ei, &xi), &li), &hi)| ei.abs() * fmax_nan(fmax_nan(xi - li, hi - xi), 0.0))
             .sum()
     }
 
@@ -160,7 +169,7 @@ impl<'a> AuditGeometry<'a> {
             }
         }
         let bx = if min_draw.is_some() {
-            min_val.abs().max(max_val.abs())
+            fmax_nan(min_val.abs(), max_val.abs())
         } else {
             0.0
         };
@@ -350,6 +359,14 @@ impl<'a> CompiledTarget<'a> {
         chains: &[Vec<Vec<f64>>],
         collapsed: bool,
     ) -> Result<(), String> {
+        // `EXC-01`: never release chains containing any non-finite draw (even at non-sampled indices).
+        if chains
+            .iter()
+            .flatten()
+            .any(|draw| draw.iter().any(|v| !v.is_finite()))
+        {
+            return Err("audited chains contain a non-finite draw".to_owned());
+        }
         let geom = AuditGeometry::from_chains(chains, collapsed);
         let mut draws = chains.iter().flat_map(|chain| {
             let len = chain.len() as u64;
@@ -503,11 +520,11 @@ impl<'a> CompiledTarget<'a> {
         if let Some(geom) = geom {
             // Fast O(d) bounding-box screen before scanning all draws.
             let b_box = geom.box_bound(x, &e);
-            if within(delta_abs + b_box.max(b_ref), LP_TOL) {
+            if within(delta_abs + fmax_nan(b_box, b_ref), LP_TOL) {
                 return Ok(());
             }
             let (b_x, extrema) = geom.observed_extrema(x, &e);
-            if within(delta_abs + b_x.max(b_ref), LP_TOL) {
+            if within(delta_abs + fmax_nan(b_x, b_ref), LP_TOL) {
                 return Ok(());
             }
             return self
@@ -569,23 +586,23 @@ impl<'a> CompiledTarget<'a> {
         }
 
         // One-nat local trust-region scaling along `v`.
-        let scale = 1.0_f64.max(claimed_c_v.abs());
+        let scale = fmax_nan(1.0, claimed_c_v.abs());
         let w: Vec<f64> = v.iter().map(|&vi| vi / scale).collect();
         let claimed_c = claimed_c_v / scale;
         let claimed_o = claimed_o_v / scale;
 
         // Optimal step minimizing `M_5 (h/2)^4 / 288 + 3 eta / (h/2)` at 1-nat nominal `M_5 = 1`.
-        let eta_c = UNIT_ROUNDOFF * 1.0_f64.max(pair.compiled_lp.abs());
-        let eta_o = UNIT_ROUNDOFF * 1.0_f64.max(pair.oracle_lp.abs());
-        let eta = eta_c.max(eta_o);
+        let eta_c = UNIT_ROUNDOFF * fmax_nan(1.0, pair.compiled_lp.abs());
+        let eta_o = UNIT_ROUNDOFF * fmax_nan(1.0, pair.oracle_lp.abs());
+        let eta = fmax_nan(eta_c, eta_o);
         let eta_delta = eta_c + eta_o;
-        let h = (6912.0 * eta).powf(0.2).min(1.0);
+        let h = fmin_nan((6912.0 * eta).powf(0.2), 1.0);
         if !(h > 0.0 && h.is_finite()) {
             return Err(ArbitrationErr::Contradiction);
         }
 
         let stencil_value_err = |olp: f64, clp: f64| -> ArbitrationErr {
-            let lp_mag = olp.abs().max(clp.abs());
+            let lp_mag = fmax_nan(olp.abs(), clp.abs());
             if olp.is_finite()
                 && clp.is_finite()
                 && within(
@@ -606,7 +623,7 @@ impl<'a> CompiledTarget<'a> {
         // paired value agreement beyond the Richardson stencil. Check BOTH sides before ever
         // returning `Unresolved`, giving `Contradiction` strict precedence.
         if distinct_extrema.is_empty() {
-            let outer = (2.0 * h).min(1.0);
+            let outer = fmin_nan(2.0 * h, 1.0);
             for sign in [1.0, -1.0] {
                 let y: Vec<f64> = x
                     .iter()
@@ -859,12 +876,13 @@ impl Pair {
             if !go.is_finite() || !gc.is_finite() {
                 return false;
             }
-            let mag = go.abs().max(gc.abs());
-            let ulp_bound = GRAD_ROUNDING_FACTOR * UNIT_ROUNDOFF * (1.0 + mag.max(1.0).ln()) * mag;
+            let mag = fmax_nan(go.abs(), gc.abs());
+            let ulp_bound =
+                GRAD_ROUNDING_FACTOR * UNIT_ROUNDOFF * (1.0 + fmax_nan(mag, 1.0).ln()) * mag;
             if !ulp_bound.is_finite() {
                 return false;
             }
-            residual.push(((go - gc).abs() - ulp_bound).max(0.0));
+            residual.push(fmax_nan((go - gc).abs() - ulp_bound, 0.0));
         }
         within(
             self.lp_diff().abs() + probe_ref_sd() * scaled_norm(&residual),
@@ -905,9 +923,9 @@ fn scaled_unit_direction(xs: &[f64]) -> Option<(f64, Vec<f64>)> {
     Some((full_norm, dir))
 }
 
-/// `diff <= bound` for finite numbers; NaN and infinities never pass.
+/// `0 <= diff <= bound` for finite numbers; NaN, negative values, and infinities never pass.
 fn within(diff: f64, bound: f64) -> bool {
-    diff <= bound && bound.is_finite()
+    diff.is_finite() && bound.is_finite() && diff >= 0.0 && diff <= bound
 }
 
 /// Largest magnitude; NaN if any value is.
@@ -2444,5 +2462,64 @@ mod tests {
             );
             assert!(!target.rounding_explains(&x_pt, &pair));
         }
+    }
+
+    /// `EXC-01` + `CMP-03`: NaN / non-finite draws and overflowing gradient residuals must never
+    /// be silently swallowed by `AuditGeometry`, `within`, `gradient_below_resolution`, or `audit`.
+    #[test]
+    fn exc01_cmp03_compiled_target_rejects_nan_draws_and_overflowing_residuals() {
+        // 1. `within` rejects NaN, infinities, and negative discrepancies.
+        assert!(!within(f64::NAN, LP_TOL));
+        assert!(!within(0.0, f64::NAN));
+        assert!(!within(f64::INFINITY, LP_TOL));
+        assert!(!within(f64::NEG_INFINITY, LP_TOL));
+        assert!(!within(-1e-9, LP_TOL));
+        assert!(!within(0.0, f64::INFINITY));
+        assert!(within(0.0, LP_TOL));
+
+        // 2. `AuditGeometry` propagates NaN through `lo`, `hi`, `sd`, and `box_bound` (never
+        //    clamping `NaN` to `0.0`).
+        let mut chain_with_nan: Vec<Vec<f64>> = (0..40)
+            .map(|k| vec![8.0 + 0.01 * (k as f64), 0.1, 0.2, 0.3])
+            .collect();
+        // Place NaN at a non-sampled interior draw index.
+        chain_with_nan[1] = vec![f64::NAN, 0.1, 0.2, 0.3];
+        let chains_nan = vec![chain_with_nan];
+        let geom = AuditGeometry::from_chains(&chains_nan, false);
+        assert!(geom.lo[0].is_nan() && geom.hi[0].is_nan() && geom.sd[0].is_nan());
+        assert!(
+            geom.box_bound(&[8.0, 0.1, 0.2, 0.3], &[1.0, 0.0, 0.0, 0.0])
+                .is_nan(),
+            "box_bound must propagate NaN rather than swallowing it to 0.0"
+        );
+
+        // 3. `audit` rejects chains containing NaN or ±inf even at non-audited indices.
+        let oracle_ok = oracle(0.0, 0.0);
+        let (mut compiled, res) = certified(&oracle_ok);
+        assert_eq!(res, Ok(()));
+        assert!(
+            compiled.audit(&chains_nan, false).is_err(),
+            "audit must reject chains containing a NaN draw"
+        );
+        let mut chains_inf = chains_nan;
+        chains_inf[0][1][0] = f64::INFINITY;
+        assert!(
+            compiled.audit(&chains_inf, false).is_err(),
+            "audit must reject chains containing an infinite draw"
+        );
+
+        // 4. `gradient_below_resolution` must reject finite opposite-sign huge gradients whose
+        //    difference overflows to +inf (previously `inf - inf` or bare `.max(0.0)` risked
+        //    swallowing NaN into residual 0.0).
+        let huge_pair = Pair {
+            oracle_lp: -10.0,
+            compiled_lp: -10.0,
+            oracle_grad: vec![1e308, 0.0],
+            compiled_grad: vec![-1e308, 0.0],
+        };
+        assert!(
+            !huge_pair.gradient_below_resolution(),
+            "overflowing gradient difference must never pass gradient_below_resolution"
+        );
     }
 }
