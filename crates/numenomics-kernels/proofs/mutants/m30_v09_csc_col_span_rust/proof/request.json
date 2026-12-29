@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "..",
+    "crate_root": "src/lib.rs",
+    "crate_name": "v09_sparse_gaussian",
+    "source_files": ["src/lib.rs"]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": [
+      "v09_etree_parent_acyclic",
+      "v09_csc_col_span_valid",
+      "v09_arrowhead_blocks_disjoint",
+      "v09_banded_lower_slot_valid",
+      "v09_takahashi_offdiag_valid"
+    ]
+  },
+  "proof": {
+    "source_root": "../../../v09_sparse_gaussian",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}
