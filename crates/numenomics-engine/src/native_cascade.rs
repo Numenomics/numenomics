@@ -3662,4 +3662,278 @@ model sv_late_obs[seq T](y: real[T]) {
             "late-onset observation multiplier at t >= 5 must decline sv_tridiag_transport"
         );
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
+    fn bym2_guarded_transport_activates_in_native_and_ported_stan_without_divergences() {
+        // Connected 5x5 irregular planar graph (25 regions -> 53D, well inside sd(log sigma) <= 0.25).
+        let rows = 5usize;
+        let cols = 5usize;
+        let n = rows * cols;
+        let mut node1_0 = Vec::new();
+        let mut node2_0 = Vec::new();
+        for r in 0..rows {
+            for c in 0..cols {
+                let u = r * cols + c;
+                if c + 1 < cols {
+                    node1_0.push(u);
+                    node2_0.push(u + 1);
+                }
+                if r + 1 < rows {
+                    node1_0.push(u);
+                    node2_0.push(u + cols);
+                }
+                if r + 1 < rows && c + 1 < cols && (r + c) % 2 == 0 {
+                    node1_0.push(u);
+                    node2_0.push(u + cols + 1);
+                }
+            }
+        }
+        let n_edges = node1_0.len();
+        let node1_1: Vec<usize> = node1_0.iter().map(|&x| x + 1).collect();
+        let node2_1: Vec<usize> = node2_0.iter().map(|&x| x + 1).collect();
+        let y_vals: Vec<i64> = (0..n)
+            .map(|i| {
+                let r = (i / cols) as f64;
+                let c = (i % cols) as f64;
+                let eta = (25.0_f64).ln()
+                    + 0.55 * (r * 0.7).cos() * (c * 0.8 + 0.3).sin()
+                    + 0.25 * if i % 3 == 0 { 1.0 } else { -0.5 };
+                eta.exp().round().max(1.0) as i64
+            })
+            .collect();
+        let e_vals: Vec<f64> = (0..n).map(|i| 20.0 + ((i * 7) % 15) as f64).collect();
+
+        let stan_data = serde_json::json!({
+            "N": n,
+            "N_edges": n_edges,
+            "node1": node1_1,
+            "node2": node2_1,
+            "y": y_vals,
+            "E": e_vals,
+            "scaling_factor": 0.65,
+        });
+        let native_data = serde_json::json!({
+            "N": n,
+            "N_edges": n_edges,
+            "node1": node1_0,
+            "node2": node2_0,
+            "y": y_vals,
+            "E": e_vals,
+            "scaling_factor": 0.65,
+        });
+
+        let stan_src = r"
+data {
+  int<lower=0> N;
+  int<lower=0> N_edges;
+  array[N_edges] int<lower=1, upper=N> node1;
+  array[N_edges] int<lower=1, upper=N> node2;
+  array[N] int<lower=0> y;
+  vector<lower=0>[N] E;
+  real<lower=0> scaling_factor;
+}
+transformed data {
+  vector[N] log_E = log(E);
+}
+parameters {
+  real beta0;
+  real<lower=0> sigma;
+  real<lower=0, upper=1> rho;
+  vector[N] theta;
+  vector[N] phi;
+}
+transformed parameters {
+  vector[N] convolved_re = sqrt(1 - rho) * theta + sqrt(rho / scaling_factor) * phi;
+}
+model {
+  y ~ poisson_log(log_E + beta0 + convolved_re * sigma);
+  target += -0.5 * dot_self(phi[node1] - phi[node2]);
+  beta0 ~ normal(0, 1);
+  theta ~ normal(0, 1);
+  sigma ~ normal(0, 1);
+  rho ~ beta(0.5, 0.5);
+  sum(phi) ~ normal(0, 0.001 * N);
+}
+";
+        let num_src = r"
+dist icar_laplacian(node1: index[N][N_edges], node2: index[N][N_edges]) |phi| {
+    return -0.5 * sum((phi[node1] - phi[node2])^2)
+}
+
+model spatial_counts[N, N_edges](
+    node1: index[N][N_edges],
+    node2: index[N][N_edges],
+    y: int[N],
+    E: positive[N],
+    scaling_factor: positive,
+) {
+    log_E = log(E)
+    intercept ~ normal(0, 1)
+    scale: positive ~ half_normal(1)
+    mix: unit ~ beta(0.5, 0.5)
+    iid: real[N] ~ normal(0, 1)
+    spatial: real[N] ~ icar_laplacian(node1, node2)
+    observe 0.0 ~ normal(sum(spatial), 0.001 * 25)
+    eta = log_E + intercept + scale * (sqrt(1 - mix) * iid + sqrt(mix / scaling_factor) * spatial)
+    plate i in N {
+        observe y[i] ~ poisson_log(eta[i])
+    }
+}
+";
+
+        let run_cfg = NativeRunConfig {
+            seed: 7,
+            n_chains: 2,
+            draws_per_chain: 150,
+            parallel_chains: Some(false),
+            ..NativeRunConfig::default()
+        };
+
+        let native = NativeCascadeSession::open_num_source(
+            num_src,
+            None,
+            &native_data,
+            CascadeRegime::FullNative,
+        )
+        .expect("open native BYM2");
+        let mg_native = native.model_graph().expect("native BYM2 ModelGraph");
+        assert!(
+            mg_native.bym2_guarded_transport.is_some(),
+            "native BYM2 with arbitrary variable names must detect bym2_guarded_transport"
+        );
+        let res_native = native.run(&run_cfg).expect("native BYM2 run");
+        assert!(res_native.bench.completed);
+        assert_eq!(res_native.bench.n_divergences, 0);
+        assert_eq!(
+            res_native
+                .worker_diagnostics
+                .get("whitebox_bym2_transport_active"),
+            Some(&Value::Bool(true)),
+            "expected whitebox_bym2_transport_active in native run: {}",
+            res_native.worker_diagnostics
+        );
+
+        let ported = NativeCascadeSession::open_stan_import_source(
+            stan_src,
+            "bym2_offset_only",
+            &stan_data,
+            &[],
+        )
+        .expect("open ported BYM2");
+        let mg_ported = ported.model_graph().expect("ported BYM2 ModelGraph");
+        assert!(
+            mg_ported.bym2_guarded_transport.is_some(),
+            "ported Stan bym2_offset_only must detect bym2_guarded_transport"
+        );
+        let res_ported = ported.run(&run_cfg).expect("ported BYM2 run");
+        assert!(res_ported.bench.completed);
+        assert_eq!(res_ported.bench.n_divergences, 0);
+        assert_eq!(
+            res_ported
+                .worker_diagnostics
+                .get("whitebox_bym2_transport_active"),
+            Some(&Value::Bool(true)),
+            "expected whitebox_bym2_transport_active in ported run: {}",
+            res_ported.worker_diagnostics
+        );
+    }
+
+    #[test]
+    fn bym2_guarded_detector_declines_unproved_rho_and_non_icar_graph() {
+        let native_data: Value = serde_json::from_str(
+            r#"{
+                "N": 9,
+                "N_edges": 14,
+                "node1": [0, 1, 3, 4, 6, 7, 0, 1, 2, 3, 4, 5, 0, 4],
+                "node2": [1, 2, 4, 5, 7, 8, 3, 4, 5, 6, 7, 8, 4, 8],
+                "y": [42, 31, 18, 55, 29, 14, 71, 46, 22],
+                "E": [25.0, 22.0, 20.0, 28.0, 24.0, 19.0, 30.0, 26.0, 21.0],
+                "scaling_factor": 0.65
+            }"#,
+        )
+        .expect("parse data");
+
+        // 1. Unconstrained rho (no `(0, 1)` proof) MUST decline.
+        let unproved_rho_src = r"
+dist icar_laplacian(node1: index[N][N_edges], node2: index[N][N_edges]) |phi| {
+    return -0.5 * sum((phi[node1] - phi[node2])^2)
+}
+
+model bad_rho[N, N_edges](
+    node1: index[N][N_edges],
+    node2: index[N][N_edges],
+    y: int[N],
+    E: positive[N],
+    scaling_factor: positive,
+) {
+    log_E = log(E)
+    beta0 ~ normal(0, 1)
+    sigma: positive ~ half_normal(1)
+    rho ~ normal(0.5, 0.1)
+    theta: real[N] ~ normal(0, 1)
+    phi: real[N] ~ icar_laplacian(node1, node2)
+    observe 0.0 ~ normal(sum(phi), 0.001 * 9)
+    eta = log_E + beta0 + sigma * (sqrt(abs(1 - rho)) * theta + sqrt(abs(rho) / scaling_factor) * phi)
+    plate i in N {
+        observe y[i] ~ poisson_log(eta[i])
+    }
+}
+";
+        let sess1 = NativeCascadeSession::open_num_source(
+            unproved_rho_src,
+            None,
+            &native_data,
+            CascadeRegime::FullNative,
+        )
+        .expect("open bad_rho");
+        assert!(
+            sess1
+                .model_graph()
+                .and_then(|mg| mg.bym2_guarded_transport.as_ref())
+                .is_none(),
+            "unproved rho bounds must decline bym2_guarded_transport"
+        );
+
+        // 2. Non-ICAR graph potential (`phi[node1] + phi[node2]` instead of difference) MUST decline.
+        let non_icar_src = r"
+dist non_icar_pot(node1: index[N][N_edges], node2: index[N][N_edges]) |phi| {
+    return -0.5 * sum((phi[node1] + phi[node2])^2)
+}
+
+model non_icar[N, N_edges](
+    node1: index[N][N_edges],
+    node2: index[N][N_edges],
+    y: int[N],
+    E: positive[N],
+    scaling_factor: positive,
+) {
+    log_E = log(E)
+    beta0 ~ normal(0, 1)
+    sigma: positive ~ half_normal(1)
+    rho: unit ~ beta(0.5, 0.5)
+    theta: real[N] ~ normal(0, 1)
+    phi: real[N] ~ non_icar_pot(node1, node2)
+    observe 0.0 ~ normal(sum(phi), 0.001 * 9)
+    eta = log_E + beta0 + sigma * (sqrt(1 - rho) * theta + sqrt(rho / scaling_factor) * phi)
+    plate i in N {
+        observe y[i] ~ poisson_log(eta[i])
+    }
+}
+";
+        let sess2 = NativeCascadeSession::open_num_source(
+            non_icar_src,
+            None,
+            &native_data,
+            CascadeRegime::FullNative,
+        )
+        .expect("open non_icar");
+        assert!(
+            sess2
+                .model_graph()
+                .and_then(|mg| mg.bym2_guarded_transport.as_ref())
+                .is_none(),
+            "non-ICAR potential must decline bym2_guarded_transport"
+        );
+    }
 }

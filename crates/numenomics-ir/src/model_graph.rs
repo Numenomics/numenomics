@@ -180,6 +180,50 @@ impl CompiledScalarExpr {
         self.structural_range_bound().is_strictly_positive()
     }
 
+    /// Soundly prove via structural open/closed interval propagation over all finite real inputs
+    /// `u in R^d` that this expression strictly satisfies `0 < f(u) < 1` everywhere it is finite.
+    ///
+    /// Returns `false` (fails closed) whenever the expression could reach `<= 0`, `>= 1`, or
+    /// cannot be structurally bounded.
+    #[must_use]
+    pub fn is_proved_unit_interval(&self) -> bool {
+        self.structural_range_bound().is_strictly_unit_interval()
+    }
+
+    /// If this expression is literally a direct single unconstrained coordinate `Slot(k)`,
+    /// returns `Some(k)`.
+    #[must_use]
+    pub fn single_identity_slot(&self) -> Option<usize> {
+        match self.tape.nodes.get(self.root as usize)? {
+            TNode::Slot(s) => Some(*s),
+            _ => None,
+        }
+    }
+
+    /// If this expression is literally `Exp(Slot(k))`, returns `Some(k)`.
+    #[must_use]
+    pub fn single_exp_slot(&self) -> Option<usize> {
+        match self.tape.nodes.get(self.root as usize)? {
+            TNode::Un(UnOp::Exp, a) => match self.tape.nodes.get(*a as usize)? {
+                TNode::Slot(s) => Some(*s),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// If this expression is literally `Sigmoid(Slot(k))`, returns `Some(k)`.
+    #[must_use]
+    pub fn single_sigmoid_slot(&self) -> Option<usize> {
+        match self.tape.nodes.get(self.root as usize)? {
+            TNode::Un(UnOp::Sigmoid, a) => match self.tape.nodes.get(*a as usize)? {
+                TNode::Slot(s) => Some(*s),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn structural_range_bound(&self) -> RangeBound {
         let nodes = &self.tape.nodes;
         let mut bounds: Vec<RangeBound> = Vec::with_capacity(nodes.len());
@@ -272,6 +316,12 @@ impl RangeBound {
     fn is_strictly_abs_lt_one(self) -> bool {
         self.lo <= self.hi
             && (self.lo > -1.0 || (self.lo == -1.0 && self.lo_open))
+            && (self.hi < 1.0 || (self.hi == 1.0 && self.hi_open))
+    }
+
+    fn is_strictly_unit_interval(self) -> bool {
+        self.lo <= self.hi
+            && (self.lo > 0.0 || (self.lo == 0.0 && self.lo_open))
             && (self.hi < 1.0 || (self.hi == 1.0 && self.hi_open))
     }
 
@@ -893,6 +943,67 @@ pub struct SvTridiagTransportSpec {
     pub requires_affine_peel: bool,
 }
 
+/// Observation likelihood family recognized for Lean-backed `guarded` semi-BYM2 transport.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Bym2LikelihoodSpec {
+    /// Poisson log-rate likelihood:
+    /// `y[i] ~ poisson_log(offset[i] + beta0 + sigma * (sqrt(1 - rho) * theta[i] + sqrt(rho / c) * phi[i]))`.
+    PoissonLog {
+        /// Non-negative observed counts `y[0..N]`.
+        y: Vec<f64>,
+        /// Finite log-exposure / constant offsets `offset[0..N]`.
+        offset: Vec<f64>,
+    },
+    /// Gaussian likelihood with constant per-node precision:
+    /// `y[i] ~ normal(offset[i] + beta0 + sigma * (sqrt(1 - rho) * theta[i] + sqrt(rho / c) * phi[i]), 1 / sqrt(obs_prec[i]))`.
+    Gaussian {
+        /// Finite observed responses `y[0..N]`.
+        y: Vec<f64>,
+        /// Finite constant offsets `offset[0..N]`.
+        offset: Vec<f64>,
+        /// Strictly positive observation precisions `obs_prec[0..N]`.
+        obs_prec: Vec<f64>,
+    },
+}
+
+/// Structural specification for Stage-0 / Layer-2 Lean-backed `guarded` semi-BYM2 spatial
+/// transport (`Cascade.Transforms.GuardedRoot`, `GuardedTransport`, `PriorWarps`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Bym2GuardedTransportSpec {
+    /// Number of spatial regions `N >= 4`.
+    pub n_nodes: usize,
+    /// Unconstrained coordinate indices of the spatial ICAR field `phi[0..N]`.
+    pub phi_coords: Vec<usize>,
+    /// Unconstrained coordinate indices of the IID unstructured field `theta[0..N]`.
+    pub theta_coords: Vec<usize>,
+    /// Deduplicated undirected positive-weight edges `(u, v, weight)` (`u < v < n_nodes`, `weight > 0`).
+    pub edges: Vec<(usize, usize, f64)>,
+    /// Positive soft sum-to-zero precision `kappa > 0` (`-0.5 * kappa * (sum phi)^2`).
+    pub soft_sum_prec: f64,
+    /// Positive BYM2 spatial variance scaling factor `c > 0` (`b = sigma * sqrt(rho / c)`).
+    pub scaling_factor: f64,
+    /// Smooth intercept expression `beta0(g)` (independent of `phi`, `theta`, and `rho_logit_coord`).
+    pub beta0_expr: CompiledScalarExpr,
+    /// Direct unconstrained coordinate when `beta0_expr == Slot(k)`.
+    pub beta0_coord: Option<usize>,
+    /// Smooth scale expression `sigma(g)` (structurally proved `> 0`, independent of `phi`,
+    /// `theta`, and `rho_logit_coord`).
+    pub sigma_expr: CompiledScalarExpr,
+    /// Direct unconstrained log-scale coordinate when `sigma_expr == Exp(Slot(k))`.
+    pub sigma_log_coord: Option<usize>,
+    /// Smooth mixing weight expression `rho(g)` (structurally proved in `(0, 1)`, independent of
+    /// `phi` and `theta`).
+    pub rho_expr: CompiledScalarExpr,
+    /// Direct unconstrained logit coordinate when `rho_expr == Sigmoid(Slot(k))` (enables exact
+    /// `Beta(1/2, 1/2)` warp `rho = sin^2(pi/2 * Phi(u))`).
+    pub rho_logit_coord: Option<usize>,
+    /// Recognized observation likelihood (`PoissonLog` or `Gaussian`).
+    pub likelihood: Bym2LikelihoodSpec,
+    /// `true` iff coordinates and expressions are bound to the post-affine-peel frame.
+    #[serde(default)]
+    pub requires_affine_peel: bool,
+}
+
 /// Provenance of the compiled density available to audit a [`ModelGraph`] against an oracle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DensityAuditProvenance {
@@ -943,6 +1054,9 @@ pub struct ModelGraph {
     /// if recognized.
     #[serde(default)]
     pub sv_tridiag_transport: Option<SvTridiagTransportSpec>,
+    /// Candidate Lean-backed `guarded` semi-BYM2 spatial transport, if recognized.
+    #[serde(default)]
+    pub bym2_guarded_transport: Option<Bym2GuardedTransportSpec>,
     /// `true` if `log_sum_exp` or `log_mix` appeared in the model body.
     pub has_log_sum_exp: bool,
     /// Number of hoistable `LinearGaussian` linear predictors in the graph.
@@ -1000,6 +1114,9 @@ impl ModelGraph {
             }
             if let Some(sv) = &mut mg.sv_tridiag_transport {
                 sv.requires_affine_peel = true;
+            }
+            if let Some(bym2) = &mut mg.bym2_guarded_transport {
+                bym2.requires_affine_peel = true;
             }
         }
         mg.has_log_sum_exp = lifted.report.has_log_sum_exp;
@@ -1067,6 +1184,9 @@ impl ModelGraph {
             if let Some(sv) = &mut mg.sv_tridiag_transport {
                 sv.requires_affine_peel = true;
             }
+            if let Some(bym2) = &mut mg.bym2_guarded_transport {
+                bym2.requires_affine_peel = true;
+            }
         }
         mg.has_log_sum_exp = has_log_sum_exp;
         if has_peel {
@@ -1129,6 +1249,7 @@ impl ModelGraph {
             woodbury_blocks,
             uncollapsed_gp: None,
             sv_tridiag_transport: None,
+            bym2_guarded_transport: None,
             has_log_sum_exp: false,
             hoisted_linear_predictors,
             graph,
@@ -1161,7 +1282,45 @@ impl ModelGraph {
         stripped.woodbury_blocks.clear();
         stripped.uncollapsed_gp = None;
         stripped.sv_tridiag_transport = None;
+        stripped.bym2_guarded_transport = None;
         stripped
+    }
+
+    /// Return a clone retaining ONLY certified global diffeomorphism transports
+    /// ([`Self::sv_tridiag_transport`] and/or [`Self::bym2_guarded_transport`], with all
+    /// graph-derived collapse/peel/funnel certificates stripped).
+    ///
+    /// Safe under `require_certified_lift` when `graph` contains opaque leaves because these
+    /// transports are pure changes of variables around the exact oracle target rather than
+    /// replacement densities.
+    #[must_use]
+    pub fn global_transport_only_clone(&self) -> Option<Self> {
+        if self.requires_affine_peel {
+            return None;
+        }
+        let sv = self
+            .sv_tridiag_transport
+            .as_ref()
+            .filter(|s| !s.requires_affine_peel)
+            .cloned();
+        let bym2 = self
+            .bym2_guarded_transport
+            .as_ref()
+            .filter(|b| !b.requires_affine_peel)
+            .cloned();
+        if sv.is_none() && bym2.is_none() {
+            return None;
+        }
+        let mut stripped = self.clone();
+        stripped.affine_peel = None;
+        stripped.requires_affine_peel = false;
+        stripped.funnel_edges.clear();
+        stripped.schur_blocks.clear();
+        stripped.woodbury_blocks.clear();
+        stripped.uncollapsed_gp = None;
+        stripped.sv_tridiag_transport = sv;
+        stripped.bym2_guarded_transport = bym2;
+        Some(stripped)
     }
 
     /// Return a clone retaining ONLY a certified global diffeomorphism transport
@@ -1185,6 +1344,7 @@ impl ModelGraph {
         stripped.woodbury_blocks.clear();
         stripped.uncollapsed_gp = None;
         stripped.sv_tridiag_transport = Some(sv.clone());
+        stripped.bym2_guarded_transport = None;
         Some(stripped)
     }
 

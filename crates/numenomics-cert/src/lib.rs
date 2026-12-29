@@ -25,12 +25,14 @@ pub use cert::{
     MultiObsFactorWitness, NonCenterWitness, NonCenteredMvTermWitness, ObsIndexSpec,
     RULE_DENSE_GP_MARGINAL, RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
     RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG,
-    RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RULE_TRANSPORT_SPARSE_GAUSSIAN,
-    RewriteCertificate, THEOREM_DENSE_GP_MARGINAL, THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL,
+    RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RULE_TRANSPORT_GUARDED_BYM2,
+    RULE_TRANSPORT_SPARSE_GAUSSIAN, RewriteCertificate, THEOREM_DENSE_GP_MARGINAL,
+    THEOREM_FP_STABILIZE, THEOREM_GUARDED_ROOT_RANK_ONE_INV, THEOREM_GUARDED_ROOT_SOFT_SUM,
+    THEOREM_GUARDED_TRANSPORT_FORWARD, THEOREM_GUARDED_TRANSPORT_JOINT, THEOREM_HMM_MARGINAL,
     THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV,
     THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG,
-    THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER, THEOREM_SV_PRECISION_POS_DEF,
-    THEOREM_TRANSPORT_SPARSE_GAUSSIAN,
+    THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER, THEOREM_PRIOR_WARP_BETA_HALF,
+    THEOREM_SV_PRECISION_POS_DEF, THEOREM_TRANSPORT_SPARSE_GAUSSIAN,
 };
 pub use checker::{CertError, ObsScaleSpec, classify_obs_scale, verify_certificate};
 pub use fp::FpRewriteRule;
@@ -39,8 +41,9 @@ pub use receipt::{
     ProvenRewriteEntry, RECEIPT_SCHEMA_VERSION, UnverifiedEntry, VerificationReceipt,
 };
 pub use sparse_gaussian::{
-    ArrowheadPartitionSpec, SparseGaussianCertError, SparseGaussianTransportAuditPoint,
-    SparseGaussianTransportCert, SvPrecisionAuditParams, audit_sparse_gaussian_transport_point,
+    ArrowheadPartitionSpec, GuardedBym2AuditPoint, SparseGaussianCertError,
+    SparseGaussianTransportAuditPoint, SparseGaussianTransportCert, SvPrecisionAuditParams,
+    audit_guarded_bym2_transport_point, audit_sparse_gaussian_transport_point,
     verify_sparse_gaussian_transport_cert,
 };
 pub use tono::{

@@ -35,6 +35,7 @@
 pub mod adaptive_walnuts;
 mod basin_evidence;
 mod basin_explorers;
+pub mod bym2_transport;
 pub mod child_funnels;
 mod compiled_target;
 pub mod cond_gaussian;
@@ -90,6 +91,9 @@ use crate::par::par_map;
 use crate::sampling::{self, StreamTag};
 use crate::target::{Counted, EvalCounter, Target};
 
+pub use bym2_transport::{
+    Bym2CalibratedParams, Bym2CalibrationOutcome, Bym2GuardedPulledTarget, MAX_PILOT_LOG_SIGMA_SD,
+};
 pub use fisher_damping::{FisherDampingConfig, WarmupDisagreementConfig};
 pub use integral_estimate::{
     FactorizedLeafLift, IntegralEstimateSummary,
@@ -202,6 +206,9 @@ pub struct CascadeConfig {
     /// Enable Stage-0 / Layer-2 tridiagonal sparse-Gaussian transport for AR(1) stochastic
     /// volatility latents (`transport.sparse_gaussian`).
     pub enable_sv_transport: bool,
+    /// Enable Stage-0 / Layer-2 Lean-backed `guarded` semi-BYM2 spatial transport
+    /// (`transport.guarded_bym2`, gated by pilot `sd(log sigma) <= 0.25`).
+    pub enable_bym2_transport: bool,
     /// Enable Layer-2 Pass 2 certified conditional-Gaussian Schur collapse over metered HVPs.
     pub enable_whitebox_schur: bool,
     /// Maximum CPR HVP colors admitted for metered BridgeStan Schur collapse (`1` = diagonal only).
@@ -248,6 +255,7 @@ impl Default for CascadeConfig {
             enable_whitebox_funnel: true,
             enable_group_whitening: true,
             enable_sv_transport: true,
+            enable_bym2_transport: true,
             enable_whitebox_schur: true,
             max_schur_hvp_colors: 4,
             enable_compiled_density: true,
@@ -301,6 +309,14 @@ pub struct CascadeDiagnostics {
     /// activated.
     #[serde(default)]
     pub whitebox_sv_transport_active: bool,
+    /// True if Layer-2 Lean-backed `guarded` semi-BYM2 spatial transport
+    /// (`transport.guarded_bym2`) activated.
+    #[serde(default)]
+    pub whitebox_bym2_transport_active: bool,
+    /// Pilot estimate of `sd(log sigma)` observed during `guarded` semi-BYM2 calibration
+    /// (whether active or declined by the `> 0.25` fallback gate).
+    #[serde(default)]
+    pub whitebox_bym2_pilot_log_sigma_sd: Option<f64>,
     /// Number of coordinates eliminated by Pass 2 certified Schur collapse.
     pub whitebox_schur_eliminated: usize,
     /// Number of CPR HVP colors used by active Schur collapse (`0` if inactive).
@@ -2847,6 +2863,22 @@ fn sv_transport_env_enabled() -> bool {
     true
 }
 
+fn bym2_transport_env_enabled() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(v) = std::env::var("NUMENOMICS_CASCADE_BYM2_TRANSPORT") {
+            let trimmed = v.trim();
+            if trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("off")
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Zero-overhead [`Target`] adapter over the reduced marginal [`FactorGraph`] produced by
 /// Stage-0 exact `GaussianMarginal` elimination.
 struct Stage0ReducedTarget<'a> {
@@ -3693,19 +3725,19 @@ pub fn run_cascade_with_model<T: Target + Sync>(
         // (only compilation was unsupported, e.g. opaque `scan_all`), under
         // `require_certified_lift` retain ONLY a certified global diffeomorphism transport
         // (`sv_transport_only_clone`, which wraps the exact oracle target rather than replacing it).
-        let sv_only_mg = if prior_checks == 0
+        let global_transport_mg = if prior_checks == 0
             && cfg.require_certified_lift
-            && cfg.enable_sv_transport
-            && sv_transport_env_enabled()
+            && ((cfg.enable_sv_transport && sv_transport_env_enabled())
+                || (cfg.enable_bym2_transport && bym2_transport_env_enabled()))
         {
-            model_graph.and_then(ModelGraph::sv_transport_only_clone)
+            model_graph.and_then(ModelGraph::global_transport_only_clone)
         } else {
             None
         };
         let rerun_mg = if prior_checks > 0 {
             None
         } else if cfg.require_certified_lift {
-            sv_only_mg.as_ref()
+            global_transport_mg.as_ref()
         } else {
             model_graph
         };
@@ -4747,6 +4779,83 @@ fn run_on_target<T: Target + Sync>(
                 abstain_reason,
                 diagnostics: diag,
             };
+        }
+
+        // Stage-0 / Layer-2 Lean-Backed `guarded` Semi-BYM2 Spatial Transport
+        // (`transport.guarded_bym2`: `GuardedRoot`, `GuardedTransport`, `PriorWarps`),
+        // cleanly gated by pilot `sd(log sigma) <= 0.25`.
+        if cfg.enable_bym2_transport
+            && bym2_transport_env_enabled()
+            && !peel_already_applied
+            && let Some(bym2_spec) = mg.bym2_guarded_transport.as_ref()
+            && !bym2_spec.requires_affine_peel
+            && (cfg.max_evals == 0 || budget.remaining() > 100)
+        {
+            match Bym2GuardedPulledTarget::try_calibrate_and_new(
+                target,
+                bym2_spec.clone(),
+                MAX_PILOT_LOG_SIGMA_SD,
+            ) {
+                Bym2CalibrationOutcome::Active {
+                    target: bym2_pulled,
+                    pilot_evals,
+                } => {
+                    if pilot_evals > 0 {
+                        budget.add(pilot_evals);
+                    }
+                    diag.whitebox_active = true;
+                    diag.whitebox_bym2_transport_active = true;
+                    diag.whitebox_bym2_pilot_log_sigma_sd = bym2_pulled.pilot_log_sigma_sd();
+                    diag.notes.push(format!(
+                        "Layer-2 {} active: ppl={} N={} beta_warp={} pilot_sd={:?} pilot_evals={} theorem={}",
+                        bym2_pulled.rule_id(),
+                        mg.source_ppl,
+                        bym2_pulled.n_nodes(),
+                        bym2_pulled.beta_warp_active(),
+                        bym2_pulled.pilot_log_sigma_sd(),
+                        pilot_evals,
+                        bym2_pulled.theorem(),
+                    ));
+                    let (u_chains, log_weights, abstain_reason, mut diag) =
+                        run_cascade_core(bym2_pulled.as_ref(), cfg, &budget, None, clock, diag);
+                    let ie_rem = if cfg.max_evals == 0 {
+                        DEFAULT_INTEGRAL_ESTIMATE_BUDGET
+                    } else {
+                        budget.remaining()
+                    };
+                    let integral_estimate = maybe_run_mapped_target_integral_estimate(
+                        bym2_pulled.as_ref(),
+                        |u| bym2_pulled.push_forward_draw(u),
+                        &u_chains,
+                        cfg,
+                        ie_rem,
+                        &mut diag,
+                    );
+                    let chains = bym2_pulled.push_forward_chains(u_chains);
+                    let abstained = abstain_reason.is_some() || chains.is_empty();
+                    return CascadeOutput {
+                        chains,
+                        log_weights,
+                        integral_estimate,
+                        abstained,
+                        abstain_reason,
+                        diagnostics: diag,
+                    };
+                }
+                Bym2CalibrationOutcome::Declined {
+                    pilot_evals,
+                    reason,
+                    pilot_log_sigma_sd,
+                } => {
+                    if pilot_evals > 0 {
+                        budget.add(pilot_evals);
+                    }
+                    diag.whitebox_bym2_pilot_log_sigma_sd = pilot_log_sigma_sd;
+                    diag.notes.push(format!(
+                        "Layer-2 transport.guarded_bym2 declined (fallback to baseline, pilot_evals={pilot_evals}): {reason}"
+                    ));
+                }
+            }
         }
 
         // Pass 0 (Affine Peel) + Pass 1 (Structural Hierarchical Non-Centering / Funnel Bijection).

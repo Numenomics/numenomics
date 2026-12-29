@@ -131,6 +131,34 @@ pub const THEOREM_TRANSPORT_SPARSE_GAUSSIAN: &str =
 pub const THEOREM_SV_PRECISION_POS_DEF: &str =
     "Cascade.Transforms.SparseGaussian.svPrecision_posDef";
 
+/// Canonical rule / audit identifier for Lean-backed `guarded` semi-BYM2 spatial transport.
+pub const RULE_TRANSPORT_GUARDED_BYM2: &str = "transport.guarded_bym2";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/Cascade/Transforms/GuardedRoot.lean`
+/// factoring `P + κ 1 1^T = R_root R_root^T` with `R_root = L (I + α v v^T)`.
+pub const THEOREM_GUARDED_ROOT_SOFT_SUM: &str =
+    "Cascade.Transforms.GuardedRoot.softSum_rankOne_root";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/Cascade/Transforms/GuardedRoot.lean`
+/// proving `(I + α v v^T)^{-1} = I - (α / sqrt(1 + q)) v v^T`.
+pub const THEOREM_GUARDED_ROOT_RANK_ONE_INV: &str =
+    "Cascade.Transforms.GuardedRoot.rankOne_core_inv";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/Cascade/Transforms/GuardedTransport.lean`
+/// proving `A = (R_root^{-1})^T` satisfies `A A^T = Q^{-1}` and `log |det A| = -1/2 log det Q`.
+pub const THEOREM_GUARDED_TRANSPORT_FORWARD: &str =
+    "Cascade.Transforms.GuardedTransport.precisionRoot_forward";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/Cascade/Transforms/GuardedTransport.lean`
+/// proving the joint semi-BYM2 pushforward with live conditional θ elimination and volume scale.
+pub const THEOREM_GUARDED_TRANSPORT_JOINT: &str =
+    "Cascade.Transforms.GuardedTransport.map_guardedSemi_joint";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/Cascade/Transforms/PriorWarps.lean`
+/// proving `β(1/2, 1/2)` pushforward via `ρ = sin^2(π/2 * Φ(u))`.
+pub const THEOREM_PRIOR_WARP_BETA_HALF: &str =
+    "Cascade.Transforms.PriorWarps.betaHalfWarp_logJacobian";
+
 /// How observed data indexes into an eliminated Gaussian plate variable `alpha[plate_dim]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ObsIndexSpec {
