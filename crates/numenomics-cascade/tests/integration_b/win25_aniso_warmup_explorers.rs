@@ -509,7 +509,7 @@ fn early_warmup_exit_works_above_dim_22() {
     let target = aniso_smooth_non_gaussian(d, 0.2, 1.0);
     let mut early_hits = 0_usize;
     let mut last_notes = Vec::new();
-    for seed in 0..8_u64 {
+    for seed in 0..16_u64 {
         let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 200,
