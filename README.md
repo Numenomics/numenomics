@@ -215,7 +215,7 @@ let result = run_nuts_plan_parallel(prepared, &NutsConfig::default())?;
 
 ## Verify It Yourself & Independent Auditability
 
-Every mathematical claim, compiler rewrite, and benchmark number in Numenomics is backed by public artifacts you can inspect or re-run directly:
+Key claims, certified rewrites, and benchmark results in Numenomics are backed by public artifacts you can inspect or re-run directly:
 
 - **Methods & Papers ([papers.numenomics.com](https://papers.numenomics.com/)):**
   - [Paper 23 — Cascade](https://papers.numenomics.com/html/23-cascade.html) (structural program analysis, conditional-Gaussian marginalization, and adaptive HMC)
@@ -235,8 +235,8 @@ Every mathematical claim, compiler rewrite, and benchmark number in Numenomics i
 
 ```bash
 # 1. Translate Stan to canonical .num (zero C++ / stanc3 required), inspect
-#    certified rewrites, and verify Bayes factorization + gradients against
-#    the zero-shared-kernel Reference Interpreter:
+#    certified rewrites, verify Bayes factorization against the Reference
+#    Interpreter, and spot-check gradients by finite differences:
 numenomics import-stan my_model.stan -o my_model.num
 numenomics explain my_model.num --data data.json
 numenomics audit my_model.num --data data.json --receipt --json
@@ -246,10 +246,18 @@ cargo run --profile dist -p numenomics-engine --bin stan_bench -- \
   --engine cascade --stan-lib my_model_model.so --stan-data data.json \
   --n-chains 4 --n-draws 1000 --seed 42 --json-out cascade_draws.json
 
-# 3. Or benchmark the zero-stanc importer with explicit parity probes:
+# 3a. Probe unconstrained log-density & gradient parity at points in probes.json
+#     (JSON array `[[q...], ...]`; exits after emitting the probe report so you can
+#     compare against BridgeStan, or use `apin/scripts/check_stan_model.py --stan
+#     my_model.stan --data my_data.json` for 1-command automated parity + CmdStan comparison):
 cargo run --profile dist -p numenomics-engine --bin num_bench -- \
   --stan-import my_model.stan --data data.json \
-  --probe-parity probes.json --n-chains 4 --n-draws 1000 --seed 42
+  --probe-parity probes.json --json-out parity_probes.json
+
+# 3b. Sample directly with the zero-stanc native importer (without --probe-parity):
+cargo run --profile dist -p numenomics-engine --bin num_bench -- \
+  --stan-import my_model.stan --data data.json \
+  --n-chains 4 --n-draws 1000 --seed 42 --json-out native_draws.json
 ```
 
 ## Workspace crates

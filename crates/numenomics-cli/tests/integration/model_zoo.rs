@@ -512,6 +512,31 @@ fn import_stan_writes_a_model_that_checks() {
         source
     );
 
+    // Exercise atomic_write::replace() on a bare relative filename in an isolated subprocess cwd.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_numenomics"))
+        .current_dir(&case.dir)
+        .args([
+            "import-stan",
+            "m.stan",
+            "-o",
+            "bare.num",
+            "--model",
+            "plain",
+            "--module",
+            "demo.plain",
+        ])
+        .output()
+        .expect("spawn numenomics binary");
+    assert!(
+        output.status.success(),
+        "bare relative -o failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(case.dir.join("bare.num")).expect("read bare -o file"),
+        source
+    );
+
     let default = case.json("import-stan @m.stan --json");
     assert_eq!(default["model"], "imported_model");
     let (tool, _) = call_tool("num_import_stan", &json!({ "source": STAN }));

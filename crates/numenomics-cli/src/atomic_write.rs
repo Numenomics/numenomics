@@ -117,16 +117,20 @@ fn rename_replacing(temp: &Path, target: &Path) -> io::Result<()> {
     }
 }
 
+fn parent_dir(target: &Path) -> &Path {
+    match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
 fn replace(
     target: &Path,
     permissions: Option<Permissions>,
     temp_prefix: &str,
     bytes: &[u8],
 ) -> io::Result<()> {
-    let dir = match target.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
+    let dir = parent_dir(target);
     fs::create_dir_all(dir)?;
     let (temp, mut file) = create_temp(dir, temp_prefix)?;
     let written = (|| {
@@ -180,6 +184,13 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn bare_relative_filename_resolves_parent_dir_to_current_directory() {
+        assert_eq!(parent_dir(Path::new("bare.num")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("sub/bare.num")), Path::new("sub"));
+        assert_eq!(parent_dir(Path::new("/tmp/bare.num")), Path::new("/tmp"));
     }
 
     #[test]
