@@ -4,10 +4,67 @@
 use crate::effects::outcome_to_string;
 use numenomics_core::rng::Substream;
 use numenomics_core::special::{HALF_LN_2PI, lgamma, log_diff_exp};
-use numenomics_model::{DistFamily, SourceSpan};
+use numenomics_model::{DistFamily, FaultKind, Outcome, SourceSpan};
 use numenomics_ref::math::{cholesky_lower, log_sum_exp, scalar_interval_log_prob, sigmoid};
 use numenomics_ref::tensor::Tensor;
 use std::f64::consts::PI;
+
+/// Maximum exponential-stepping iterations when bracketing an open truncation bound.
+const MAX_BRACKET_STEPS: usize = 2_048;
+
+/// Maximum bisection iterations when inverting a scalar CDF.
+///
+/// Even across the full finite `f64` dynamic range (`-f64::MAX..=f64::MAX` down to subnormal
+/// ULP), `f64::midpoint` converges in at most ~2152 steps.
+const MAX_BISECT_STEPS: usize = 4_096;
+
+/// Error from [`sample_dist_checked`], distinguishing invalid arguments from numerical
+/// overflow/underflow on valid parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SampleError {
+    /// Missing/invalid arguments, bad matrix/shape, or unsupported distribution family.
+    Invalid(String),
+    /// Valid parameters, but the unconditional draw overflowed (`+/-inf`, `NaN`) or underflowed
+    /// outside strictly positive / open-interval support (e.g. `0.0` for `log_normal`).
+    Numerical(String),
+}
+
+impl SampleError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Invalid(msg) | Self::Numerical(msg) => msg,
+        }
+    }
+}
+
+/// Outcome of inverting a scalar truncated CDF in [`sample_truncated_by_inversion`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum InversionResult {
+    /// Successfully inverted a finite, in-support draw inside the truncation bounds.
+    Draw(f64),
+    /// The family has a CDF, so no finite in-support draw is reachable (empty/non-finite
+    /// bounds, zero probability mass, or the conditional draw underflows/overflows `f64`).
+    Unreachable,
+    /// This distribution family has no scalar CDF for inversion.
+    Unsupported,
+}
+
+/// Whether `family` has strictly positive support `(0, +inf)` (where `0.0` is outside support).
+const fn has_strictly_positive_support(family: DistFamily) -> bool {
+    matches!(
+        family,
+        DistFamily::HalfNormal
+            | DistFamily::HalfStudentT
+            | DistFamily::HalfCauchy
+            | DistFamily::Exponential
+            | DistFamily::Gamma
+            | DistFamily::InvGamma
+            | DistFamily::LogNormal
+            | DistFamily::Weibull
+            | DistFamily::Frechet
+            | DistFamily::Gompertz
+    )
+}
 
 /// Draws one event from `family(args...)`.
 ///
@@ -16,9 +73,8 @@ use std::f64::consts::PI;
 ///
 /// # Errors
 /// Returns an error string on missing or non-scalar arguments, arguments outside the parameter
-/// space of `family` (they are never clamped), a draw that overflows, or a family without a
-/// generative sampler.
-#[allow(clippy::too_many_lines)]
+/// space of `family` (they are never clamped), a draw that overflows or underflows outside
+/// strictly positive support, or a family without a generative sampler.
 pub(crate) fn sample_dist(
     family: DistFamily,
     args: &[Tensor],
@@ -26,20 +82,38 @@ pub(crate) fn sample_dist(
     rng: &mut Substream,
     site: SourceSpan,
 ) -> Result<Vec<f64>, String> {
-    let sarg = |i: usize| -> Result<f64, String> {
+    sample_dist_checked(family, args, event_shape, rng, site).map_err(SampleError::into_message)
+}
+
+/// Like [`sample_dist`], preserving whether a failure came from invalid parameters or from
+/// numerical overflow/underflow of an unconditional draw.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn sample_dist_checked(
+    family: DistFamily,
+    args: &[Tensor],
+    event_shape: Option<&[usize]>,
+    rng: &mut Substream,
+    site: SourceSpan,
+) -> Result<Vec<f64>, SampleError> {
+    let sarg = |i: usize| -> Result<f64, SampleError> {
         args.get(i)
-            .ok_or_else(|| format!("missing arg {i} for {}", family.as_str()))?
+            .ok_or_else(|| {
+                SampleError::Invalid(format!("missing arg {i} for {}", family.as_str()))
+            })?
             .to_scalar(site)
             .and_then(|s| s.as_f64(site))
-            .map_err(outcome_to_string)
+            .map_err(|o| SampleError::Invalid(outcome_to_string(o)))
     };
     // Scalar argument `i`, which must satisfy `valid`.
-    let checked = |i: usize, needs: &str, valid: fn(f64) -> bool| -> Result<f64, String> {
+    let checked = |i: usize, needs: &str, valid: fn(f64) -> bool| -> Result<f64, SampleError> {
         let v = sarg(i)?;
         if valid(v) {
             Ok(v)
         } else {
-            Err(format!("`{}` needs {needs}, got {v}", family.as_str()))
+            Err(SampleError::Invalid(format!(
+                "`{}` needs {needs}, got {v}",
+                family.as_str()
+            )))
         }
     };
     let finite = |i, name: &str| checked(i, &format!("a finite {name}"), f64::is_finite);
@@ -105,7 +179,9 @@ pub(crate) fn sample_dist(
         DistFamily::Uniform => {
             let (lo, hi) = (finite(0, "lower bound")?, finite(1, "upper bound")?);
             if lo >= hi {
-                return Err(format!("`uniform` needs lo < hi, got ({lo}, {hi})"));
+                return Err(SampleError::Invalid(format!(
+                    "`uniform` needs lo < hi, got ({lo}, {hi})"
+                )));
             }
             vec![lo + (hi - lo) * rng.uniform_f64_half_open()]
         }
@@ -124,23 +200,24 @@ pub(crate) fn sample_dist(
                 rng,
             )]
         }
-        DistFamily::Poisson => vec![sample_poisson(sarg(0)?, rng)?],
-        DistFamily::PoissonLog => vec![sample_poisson(finite(0, "log rate")?.exp(), rng)?],
+        DistFamily::Poisson => vec![sample_poisson(sarg(0)?, rng).map_err(SampleError::Invalid)?],
+        DistFamily::PoissonLog => {
+            let rate = finite(0, "log rate")?.exp();
+            vec![sample_poisson(rate, rng).map_err(SampleError::Numerical)?]
+        }
         DistFamily::NegBinomial2 => {
             let mean = checked(0, "a finite mean >= 0", |v| v.is_finite() && v >= 0.0)?;
-            vec![sample_neg_binomial_2(
-                mean,
-                positive(1, "dispersion")?,
-                rng,
-            )?]
+            vec![
+                sample_neg_binomial_2(mean, positive(1, "dispersion")?, rng)
+                    .map_err(SampleError::Numerical)?,
+            ]
         }
         DistFamily::NegBinomial2Log => {
             let mean = finite(0, "log mean")?.exp();
-            vec![sample_neg_binomial_2(
-                mean,
-                positive(1, "dispersion")?,
-                rng,
-            )?]
+            vec![
+                sample_neg_binomial_2(mean, positive(1, "dispersion")?, rng)
+                    .map_err(SampleError::Numerical)?,
+            ]
         }
         DistFamily::Laplace => {
             let (loc, scale) = (finite(0, "location")?, positive(1, "scale")?);
@@ -149,11 +226,11 @@ pub(crate) fn sample_dist(
         }
         DistFamily::OrderedLogistic => {
             let eta = finite(0, "predictor")?;
-            let cuts = vector_arg(family, args, 1, site)?;
+            let cuts = vector_arg(family, args, 1, site).map_err(SampleError::Invalid)?;
             if cuts.iter().any(|c| !c.is_finite()) || cuts.windows(2).any(|w| w[0] >= w[1]) {
-                return Err(format!(
+                return Err(SampleError::Invalid(format!(
                     "`ordered_logistic` needs finite, increasing cutpoints, got {cuts:?}"
-                ));
+                )));
             }
             let u = rng.uniform_f64_half_open();
             let category = cuts.iter().take_while(|&&cut| u >= sigmoid(cut - eta));
@@ -163,32 +240,32 @@ pub(crate) fn sample_dist(
             }
         }
         DistFamily::Categorical => {
-            let probs = vector_arg(family, args, 0, site)?;
+            let probs = vector_arg(family, args, 0, site).map_err(SampleError::Invalid)?;
             let total: f64 = probs.iter().sum();
             if !probs.iter().all(|&p| p >= 0.0) || (total - 1.0).abs() > 1e-6 {
-                return Err(format!(
+                return Err(SampleError::Invalid(format!(
                     "`categorical` needs probabilities that sum to 1, got {probs:?}"
-                ));
+                )));
             }
             vec![sample_category(&probs, rng)]
         }
         DistFamily::CategoricalLogit => {
-            let logits = vector_arg(family, args, 0, site)?;
+            let logits = vector_arg(family, args, 0, site).map_err(SampleError::Invalid)?;
             let total = log_sum_exp(&logits);
             if !total.is_finite() {
-                return Err(format!(
+                return Err(SampleError::Invalid(format!(
                     "`categorical_logit` needs finite logits, got {logits:?}"
-                ));
+                )));
             }
             let probs: Vec<f64> = logits.iter().map(|l| (l - total).exp()).collect();
             vec![sample_category(&probs, rng)]
         }
         DistFamily::Dirichlet => {
-            let alphas = vector_arg(family, args, 0, site)?;
+            let alphas = vector_arg(family, args, 0, site).map_err(SampleError::Invalid)?;
             if !alphas.iter().all(|&a| a.is_finite() && a > 0.0) {
-                return Err(format!(
+                return Err(SampleError::Invalid(format!(
                     "`dirichlet` needs finite concentrations > 0, got {alphas:?}"
-                ));
+                )));
             }
             let mut gs: Vec<f64> = alphas.iter().map(|&a| sample_gamma(a, 1.0, rng)).collect();
             let sum: f64 = gs.iter().sum();
@@ -198,36 +275,56 @@ pub(crate) fn sample_dist(
             gs
         }
         DistFamily::MvNormal => {
-            let mu = vector_arg(family, args, 0, site)?;
-            let cov = vector_arg(family, args, 1, site)?;
-            let chol = covariance_factor(&cov).map_err(|e| format!("`mv_normal` {e}"))?;
-            sample_mv_normal_chol(&mu, &chol, rng)?
+            let mu = vector_arg(family, args, 0, site).map_err(SampleError::Invalid)?;
+            let cov = vector_arg(family, args, 1, site).map_err(SampleError::Invalid)?;
+            let chol = covariance_factor(&cov)
+                .map_err(|e| SampleError::Invalid(format!("`mv_normal` {e}")))?;
+            sample_mv_normal_chol(&mu, &chol, rng).map_err(SampleError::Invalid)?
         }
         DistFamily::MvNormalChol => {
-            let mu = vector_arg(family, args, 0, site)?;
-            let chol = vector_arg(family, args, 1, site)?;
-            check_cholesky_factor(&chol).map_err(|e| format!("`mv_normal_chol` {e}"))?;
-            sample_mv_normal_chol(&mu, &chol, rng)?
+            let mu = vector_arg(family, args, 0, site).map_err(SampleError::Invalid)?;
+            let chol = vector_arg(family, args, 1, site).map_err(SampleError::Invalid)?;
+            check_cholesky_factor(&chol)
+                .map_err(|e| SampleError::Invalid(format!("`mv_normal_chol` {e}")))?;
+            sample_mv_normal_chol(&mu, &chol, rng).map_err(SampleError::Invalid)?
         }
         DistFamily::LkjCorrChol => {
             let eta = sarg(0)?;
             let dim = event_shape
                 .and_then(|s| (s.len() == 2 && s[0] == s[1]).then_some(s[0]))
                 .ok_or_else(|| {
-                    "lkj_corr_chol requires a square [K, K] target variable".to_owned()
+                    SampleError::Invalid(
+                        "lkj_corr_chol requires a square [K, K] target variable".to_owned(),
+                    )
                 })?;
-            sample_lkj_corr_chol(dim, eta, rng)?
+            sample_lkj_corr_chol(dim, eta, rng).map_err(SampleError::Invalid)?
         }
         other => {
-            return Err(format!(
+            return Err(SampleError::Invalid(format!(
                 "sampling from `{}` is not supported",
                 other.as_str()
-            ));
+            )));
         }
     };
-    // Extreme but valid parameters can overflow, as in `exp(normal(0, 1000))`.
+    // Extreme but valid parameters can overflow (`exp(normal(1000, 1))`) or underflow to
+    // `0.0` outside strictly positive support (`exp(normal(-1000, 1))`).
     if let Some(bad) = draw.iter().find(|v| !v.is_finite()) {
-        return Err(format!("`{}` drew the value {bad}", family.as_str()));
+        return Err(SampleError::Numerical(format!(
+            "`{}` drew the value {bad}",
+            family.as_str()
+        )));
+    }
+    if has_strictly_positive_support(family) && draw.iter().any(|&v| v <= 0.0) {
+        return Err(SampleError::Numerical(format!(
+            "`{}` underflowed to 0 (outside strictly positive support)",
+            family.as_str()
+        )));
+    }
+    if family == DistFamily::Beta && draw.iter().any(|&v| v <= 0.0 || v >= 1.0) {
+        return Err(SampleError::Numerical(format!(
+            "`beta` drew boundary value {:?} (outside open (0, 1))",
+            draw[0]
+        )));
     }
     Ok(draw)
 }
@@ -244,65 +341,151 @@ fn vector_arg(
         .map_err(outcome_to_string)
 }
 
-/// Draws from the scalar `family(args...)` conditioned on `[lo, hi]` by inverting its CDF, or
-/// `None` if it has no CDF here or the interval has no mass.
+/// Draws from the scalar `family(args...)` conditioned on `[lo, hi]` by inverting its CDF.
 ///
+/// Explicit bounds in `lo` / `hi` must be finite; `None` represents an open endpoint.
 /// The CDF is the one that normalizes `| trunc(lo, hi)` in the density. It is evaluated in log
 /// space, which keeps the draw exact in tails that rejection cannot reach.
 pub(crate) fn sample_truncated_by_inversion(
     family: DistFamily,
     args: &[Tensor],
-    (lo, hi): (f64, f64),
+    (lo, hi): (Option<f64>, Option<f64>),
     rng: &mut Substream,
     site: SourceSpan,
-) -> Option<f64> {
-    let args: Vec<f64> = args
+) -> InversionResult {
+    if lo.is_some_and(|v| !v.is_finite()) || hi.is_some_and(|v| !v.is_finite()) {
+        return InversionResult::Unreachable;
+    }
+    if let (Some(a), Some(b)) = (lo, hi)
+        && a >= b
+    {
+        return InversionResult::Unreachable;
+    }
+    let Ok(args): Result<Vec<f64>, _> = args
         .iter()
         .map(|a| a.to_scalar(site).and_then(|s| s.as_f64(site)))
-        .collect::<Result<_, _>>()
-        .ok()?;
-    let bound = |v: f64| v.is_finite().then_some(v);
-    let log_mass = |upper: Option<f64>| {
-        scalar_interval_log_prob(family, &args, bound(lo), upper, site).unwrap_or(f64::NEG_INFINITY)
+        .collect()
+    else {
+        return InversionResult::Unreachable;
     };
-    let total = log_mass(bound(hi));
-    if !total.is_finite() {
-        return None;
+    if args.len() != family.arity() {
+        return InversionResult::Unreachable;
     }
+
+    // Invert `LogNormal(mu, sigma) | trunc(lo, hi)` in log-space via
+    // `Normal(mu, sigma) | trunc(ln(lo), ln(hi))` so extreme locations (e.g.
+    // `log_normal(1000, 1) | trunc(_, 1)`) invert cleanly without x-space overflow or
+    // subnormal collapse, and underflow to `0.0` is caught cleanly.
+    if family == DistFamily::LogNormal {
+        if !args[0].is_finite() || !args[1].is_finite() || args[1] <= 0.0 {
+            return InversionResult::Unreachable;
+        }
+        let log_lo = lo.filter(|&a| a > 0.0).map(f64::ln);
+        let log_hi = match hi {
+            Some(b) if b > 0.0 => Some(b.ln()),
+            Some(_) => return InversionResult::Unreachable,
+            None => None,
+        };
+        if let (Some(a), Some(b)) = (log_lo, log_hi)
+            && a >= b
+        {
+            return InversionResult::Unreachable;
+        }
+        let InversionResult::Draw(y) =
+            invert_scalar_cdf(DistFamily::Normal, &args, (log_lo, log_hi), rng, site)
+        else {
+            return InversionResult::Unreachable;
+        };
+        let mut x = y.exp();
+        if !x.is_finite() || x <= 0.0 {
+            return InversionResult::Unreachable;
+        }
+        // Guard against 1-ULP round-trip drift from `exp(ln(bound))` at the endpoints.
+        if let Some(a) = lo
+            && a > 0.0
+        {
+            x = x.max(a);
+        }
+        if let Some(b) = hi {
+            x = x.min(b);
+        }
+        return if x.is_finite() && x > 0.0 {
+            InversionResult::Draw(x)
+        } else {
+            InversionResult::Unreachable
+        };
+    }
+
+    invert_scalar_cdf(family, &args, (lo, hi), rng, site)
+}
+
+fn invert_scalar_cdf(
+    family: DistFamily,
+    args: &[f64],
+    (lo, hi): (Option<f64>, Option<f64>),
+    rng: &mut Substream,
+    site: SourceSpan,
+) -> InversionResult {
+    let total = match scalar_interval_log_prob(family, args, lo, hi, site) {
+        Ok(v) if v.is_finite() => v,
+        Err(Outcome::Fault {
+            kind: FaultKind::UnsupportedOperation,
+            ..
+        }) => return InversionResult::Unsupported,
+        _ => return InversionResult::Unreachable,
+    };
     let target = total + rng.uniform_f64().ln();
-    let below = |x: f64| log_mass(Some(x)) < target;
+    if !target.is_finite() {
+        return InversionResult::Unreachable;
+    }
+    let below = |x: f64| {
+        scalar_interval_log_prob(family, args, lo, Some(x), site).unwrap_or(f64::NEG_INFINITY)
+            < target
+    };
 
     // Bracket the quantile, stepping away from the finite bound if the other one is open.
-    let (mut left, mut right) = (lo, hi);
-    let mut step = 1.0;
-    while right == f64::INFINITY {
-        let x = lo + step;
-        if !x.is_finite() {
-            return None;
+    let (mut left, mut right) = match (lo, hi) {
+        (Some(a), Some(b)) => (a, b),
+        (Some(a), None) => {
+            let Some((l, r)) = bracket_upward(a, &below) else {
+                return InversionResult::Unreachable;
+            };
+            (l, r)
         }
-        if below(x) {
-            left = x;
-        } else {
-            right = x;
+        (None, Some(b)) => {
+            if has_strictly_positive_support(family) {
+                if b <= 0.0 {
+                    return InversionResult::Unreachable;
+                }
+                (0.0, b)
+            } else {
+                let Some((l, r)) = bracket_downward(b, &below) else {
+                    return InversionResult::Unreachable;
+                };
+                (l, r)
+            }
         }
-        step *= 2.0;
+        (None, None) => {
+            let bracket = if below(0.0) {
+                bracket_upward(0.0, &below)
+            } else {
+                bracket_downward(0.0, &below)
+            };
+            let Some((l, r)) = bracket else {
+                return InversionResult::Unreachable;
+            };
+            (l, r)
+        }
+    };
+
+    if !left.is_finite() || !right.is_finite() || left >= right {
+        return InversionResult::Unreachable;
     }
-    while left == f64::NEG_INFINITY {
-        let x = hi - step;
-        if !x.is_finite() {
-            return None;
-        }
-        if below(x) {
-            left = x;
-        } else {
-            right = x;
-        }
-        step *= 2.0;
-    }
-    loop {
+
+    for _ in 0..MAX_BISECT_STEPS {
         let mid = f64::midpoint(left, right);
-        if mid <= left || mid >= right {
-            return Some(right);
+        if !mid.is_finite() || mid <= left || mid >= right {
+            break;
         }
         if below(mid) {
             left = mid;
@@ -310,6 +493,50 @@ pub(crate) fn sample_truncated_by_inversion(
             right = mid;
         }
     }
+
+    if !right.is_finite()
+        || (has_strictly_positive_support(family) && right <= 0.0)
+        || lo.is_some_and(|a| right < a)
+        || hi.is_some_and(|b| right > b)
+    {
+        return InversionResult::Unreachable;
+    }
+    InversionResult::Draw(right)
+}
+
+fn bracket_upward(start: f64, below: &impl Fn(f64) -> bool) -> Option<(f64, f64)> {
+    let mut left = start;
+    let mut step = (start.abs() * 1e-12).max(1.0);
+    for _ in 0..MAX_BRACKET_STEPS {
+        let x = start + step;
+        if !x.is_finite() {
+            return None;
+        }
+        if below(x) {
+            left = x;
+        } else {
+            return Some((left, x));
+        }
+        step *= 2.0;
+    }
+    None
+}
+
+fn bracket_downward(start: f64, below: &impl Fn(f64) -> bool) -> Option<(f64, f64)> {
+    let mut right = start;
+    let mut step = (start.abs() * 1e-12).max(1.0);
+    for _ in 0..MAX_BRACKET_STEPS {
+        let x = start - step;
+        if !x.is_finite() {
+            return None;
+        }
+        if below(x) {
+            return Some((x, right));
+        }
+        right = x;
+        step *= 2.0;
+    }
+    None
 }
 
 fn sample_student_t(nu: f64, rng: &mut Substream) -> f64 {
@@ -1028,27 +1255,37 @@ mod tests {
     #[cfg_attr(miri, ignore = "too many draws")]
     fn inversion_follows_the_truncated_distribution() {
         use DistFamily as F;
-        type Case<'a> = (F, Vec<f64>, (f64, f64), &'a dyn Fn(f64) -> f64);
-        let inf = f64::INFINITY;
+        type Case<'a> = (
+            F,
+            Vec<f64>,
+            (Option<f64>, Option<f64>),
+            &'a dyn Fn(f64) -> f64,
+        );
         let exp_cdf = |x: f64| -(-x).exp_m1();
-        let cases: [Case<'_>; 6] = [
+        let cases: [Case<'_>; 7] = [
             // Memoryless: the excess over any lower bound is exponential again.
-            (F::Exponential, vec![1.0], (300.0, inf), &|x| {
+            (F::Exponential, vec![1.0], (Some(300.0), None), &|x| {
                 exp_cdf(x - 300.0)
             }),
-            (F::Laplace, vec![0.0, 1.0], (-inf, -200.0), &|x| {
+            (F::Laplace, vec![0.0, 1.0], (None, Some(-200.0)), &|x| {
                 (x + 200.0).exp()
             }),
-            (F::Laplace, vec![0.0, 1.0], (50.0, 51.0), &|x| {
+            (F::Laplace, vec![0.0, 1.0], (Some(50.0), Some(51.0)), &|x| {
                 exp_cdf(x - 50.0) / exp_cdf(1.0)
             }),
-            (F::Uniform, vec![0.0, 1.0], (0.25, 0.5), &|x| {
+            (F::Uniform, vec![0.0, 1.0], (Some(0.25), Some(0.5)), &|x| {
                 4.0 * (x - 0.25)
             }),
             // `P(C > x) = atan(1 / x) / pi` for `x > 0`.
-            (F::Cauchy, vec![0.0, 1.0], (1e6, inf), &|x| 1.0 - 1e6 / x),
-            (F::HalfCauchy, vec![1.0], (-3.0, 1.0), &|x| {
+            (F::Cauchy, vec![0.0, 1.0], (Some(1e6), None), &|x| {
+                1.0 - 1e6 / x
+            }),
+            (F::HalfCauchy, vec![1.0], (Some(-3.0), Some(1.0)), &|x| {
                 4.0 * x.atan() / PI
+            }),
+            // `LogNormal(1000, 1) | X <= 1`: `Y = ln(X)` has `-Y ~ Exp(1000)` to O(1e-6).
+            (F::LogNormal, vec![1000.0, 1.0], (None, Some(1.0)), &|x| {
+                (1000.0 * x.ln()).exp()
             }),
         ];
         for (family, args, bounds, cdf) in cases {
@@ -1059,15 +1296,19 @@ mod tests {
             let mut rng = Substream::new(270, PhaseDomain::Production, 0, 0);
             let mut p: Vec<f64> = (0..4_000)
                 .map(|_| {
-                    let x = sample_truncated_by_inversion(
+                    let InversionResult::Draw(x) = sample_truncated_by_inversion(
                         family,
                         &args,
                         bounds,
                         &mut rng,
                         SourceSpan::SYNTHETIC,
-                    )
-                    .expect("draw");
-                    assert!((bounds.0..=bounds.1).contains(&x), "{family:?}: {x}");
+                    ) else {
+                        panic!("expected draw for {family:?} {bounds:?}");
+                    };
+                    assert!(
+                        bounds.0.is_none_or(|lo| x >= lo) && bounds.1.is_none_or(|hi| x <= hi),
+                        "{family:?}: {x} outside {bounds:?}"
+                    );
                     cdf(x)
                 })
                 .collect();
@@ -1085,7 +1326,7 @@ mod tests {
     }
 
     #[test]
-    fn inversion_refuses_a_region_without_mass_or_a_family_without_a_cdf() {
+    fn inversion_refuses_a_region_without_mass_nonfinite_bounds_or_no_cdf() {
         let one = Tensor::scalar(Scalar::Real(1.0));
         let mut rng = Substream::new(1, PhaseDomain::Production, 0, 0);
         let mut invert = |family, bounds| {
@@ -1098,8 +1339,80 @@ mod tests {
                 SourceSpan::SYNTHETIC,
             )
         };
-        assert_eq!(invert(DistFamily::HalfNormal, (-2.0, -1.0)), None);
-        assert_eq!(invert(DistFamily::Normal, (2.0, 1.0)), None);
-        assert_eq!(invert(DistFamily::Gamma, (100.0, 101.0)), None);
+        assert_eq!(
+            invert(DistFamily::HalfNormal, (Some(-2.0), Some(-1.0))),
+            InversionResult::Unreachable
+        );
+        assert_eq!(
+            invert(DistFamily::Normal, (Some(2.0), Some(1.0))),
+            InversionResult::Unreachable
+        );
+        assert_eq!(
+            invert(DistFamily::Gamma, (Some(100.0), Some(101.0))),
+            InversionResult::Unsupported
+        );
+        // Non-finite explicit bounds must fail immediately instead of entering bisection.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                invert(DistFamily::Normal, (Some(bad), Some(1.0))),
+                InversionResult::Unreachable
+            );
+            assert_eq!(
+                invert(DistFamily::Normal, (Some(0.0), Some(bad))),
+                InversionResult::Unreachable
+            );
+        }
+    }
+
+    #[test]
+    fn log_normal_extreme_locations_reject_underflow_and_invert_cleanly() {
+        // Untruncated extreme negative `mu` must error instead of producing `0.0`.
+        let err = draw(DistFamily::LogNormal, &[-1000.0, 1.0]).expect_err("underflow");
+        assert!(err.contains("underflow"), "got: {err}");
+
+        let mut rng = Substream::new(270, PhaseDomain::Production, 0, 0);
+        let pos_args = [
+            Tensor::scalar(Scalar::Real(1000.0)),
+            Tensor::scalar(Scalar::Real(1.0)),
+        ];
+        let neg_args = [
+            Tensor::scalar(Scalar::Real(-1000.0)),
+            Tensor::scalar(Scalar::Real(1.0)),
+        ];
+        // `log_normal(1000, 1) | trunc(_, 1)` has valid finite strictly positive draws in (0, 1].
+        let InversionResult::Draw(x) = sample_truncated_by_inversion(
+            DistFamily::LogNormal,
+            &pos_args,
+            (None, Some(1.0)),
+            &mut rng,
+            SourceSpan::SYNTHETIC,
+        ) else {
+            panic!("expected draw for log_normal(1000, 1) | trunc(_, 1)");
+        };
+        assert!(x.is_finite() && x > 0.0 && x <= 1.0, "got {x:?}");
+
+        // `log_normal(-1000, 1) | trunc(1, _)` has valid finite strictly positive draws in [1, +inf).
+        let InversionResult::Draw(x) = sample_truncated_by_inversion(
+            DistFamily::LogNormal,
+            &neg_args,
+            (Some(1.0), None),
+            &mut rng,
+            SourceSpan::SYNTHETIC,
+        ) else {
+            panic!("expected draw for log_normal(-1000, 1) | trunc(1, _)");
+        };
+        assert!(x.is_finite() && x >= 1.0, "got {x:?}");
+
+        // `log_normal(-1000, 1) | trunc(_, 1)` underflows `f64` and must not return `0.0`.
+        assert_eq!(
+            sample_truncated_by_inversion(
+                DistFamily::LogNormal,
+                &neg_args,
+                (None, Some(1.0)),
+                &mut rng,
+                SourceSpan::SYNTHETIC,
+            ),
+            InversionResult::Unreachable
+        );
     }
 }

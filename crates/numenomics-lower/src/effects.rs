@@ -7,7 +7,9 @@
 //! - [`Condition`]: Pearl-style `do` / fixed-parameter interventions that cut intervened
 //!   latent priors cleanly and evaluate via [`RefInterpreter`].
 
-use crate::dist_sample::{sample_dist, sample_truncated_by_inversion};
+use crate::dist_sample::{
+    InversionResult, SampleError, sample_dist, sample_dist_checked, sample_truncated_by_inversion,
+};
 use crate::target::{
     Target, check_prior_event, check_support, distribution_inputs, is_exchangeable, var_len,
 };
@@ -647,31 +649,75 @@ pub(crate) fn sample_modified(
     else {
         return sample_dist(family, args, event_shape, rng, factor.span);
     };
-    let mut bound = |expr: Option<ExprId>, open: f64| {
-        expr.map_or(Ok(open), |e| {
-            env.eval_expr(e)
-                .and_then(|t| t.to_scalar(factor.span))
-                .and_then(|s| s.as_f64(factor.span))
-                .map_err(outcome_to_string)
-        })
+    let mut eval_bound = |expr: Option<ExprId>, which: &str| -> Result<Option<f64>, String> {
+        let Some(e) = expr else {
+            return Ok(None);
+        };
+        let value = env
+            .eval_expr(e)
+            .and_then(|t| t.to_scalar(factor.span))
+            .and_then(|s| s.as_f64(factor.span))
+            .map_err(outcome_to_string)?;
+        if !value.is_finite() {
+            return Err(format!(
+                "non-finite {which} truncation bound in `{}`: {value}",
+                family.as_str()
+            ));
+        }
+        Ok(Some(value))
     };
-    let (lo, hi) = (
-        bound(bounds.lo, f64::NEG_INFINITY)?,
-        bound(bounds.hi, f64::INFINITY)?,
-    );
+    let lo = eval_bound(bounds.lo, "lower")?;
+    let hi = eval_bound(bounds.hi, "upper")?;
+    if let (Some(a), Some(b)) = (lo, hi)
+        && a > b
+    {
+        return Err(format!(
+            "empty truncation interval `trunc({a}, {b})` in `{}`",
+            family.as_str()
+        ));
+    }
+    let in_interval = |v: f64| lo.is_none_or(|a| v >= a) && hi.is_none_or(|b| v <= b);
+    let mut numerical_err: Option<String> = None;
+    let mut inversion_tried = false;
     for _ in 0..MAX_PRIOR_ATTEMPTS {
-        let draw = sample_dist(family, args, event_shape, rng, factor.span)?;
-        if draw.iter().all(|v| (lo..=hi).contains(v)) {
-            return Ok(draw);
+        match sample_dist_checked(family, args, event_shape, rng, factor.span) {
+            Ok(draw) => {
+                if draw.iter().all(|&v| in_interval(v)) {
+                    return Ok(draw);
+                }
+            }
+            Err(SampleError::Invalid(e)) => return Err(e),
+            Err(SampleError::Numerical(e)) => {
+                numerical_err = Some(e);
+                if !inversion_tried {
+                    inversion_tried = true;
+                    match sample_truncated_by_inversion(family, args, (lo, hi), rng, factor.span) {
+                        InversionResult::Draw(draw) => return Ok(vec![draw]),
+                        InversionResult::Unreachable => {
+                            return Err(numerical_err.unwrap_or_default());
+                        }
+                        InversionResult::Unsupported => {}
+                    }
+                }
+            }
         }
     }
     // The region may be far in a tail and still have a density, as when a posterior draw puts
     // the location of a truncated likelihood well outside its bounds.
-    if let Some(draw) = sample_truncated_by_inversion(family, args, (lo, hi), rng, factor.span) {
+    if !inversion_tried
+        && let InversionResult::Draw(draw) =
+            sample_truncated_by_inversion(family, args, (lo, hi), rng, factor.span)
+    {
         return Ok(vec![draw]);
     }
+    if let Some(err) = numerical_err {
+        return Err(err);
+    }
+    let fmt_bound = |b: Option<f64>| b.map_or_else(|| "_".to_owned(), |v| v.to_string());
     Err(format!(
-        "none of {MAX_PRIOR_ATTEMPTS} draws lies inside `trunc({lo}, {hi})`"
+        "none of {MAX_PRIOR_ATTEMPTS} draws lies inside `trunc({}, {})`",
+        fmt_bound(lo),
+        fmt_bound(hi),
     ))
 }
 

@@ -272,3 +272,125 @@ fn predict_reaches_a_truncation_region_far_in_the_tail() {
     let (mean, _) = mean_and_var(draws.iter().map(|d| d[0]));
     assert_close(mean, 0.121_368, 0.025, "mean excess over 8");
 }
+
+#[test]
+fn predict_rejects_nonfinite_truncation_bounds_immediately() {
+    let source = "model m[N](lo: real[N], y: real[N]) {
+    mu ~ normal(0, 1)
+    plate i in N {
+        observe y[i] ~ normal(mu, 1) | trunc(lo[i], 1)
+    }
+}
+";
+    let bound = BoundData::new()
+        .with_dim("N", 1)
+        .with_reals("lo", vec![0.0])
+        .with_reals("y", vec![0.5]);
+    let mut fit = fit_model(source, &bound, 270);
+    for row in &mut fit.draws {
+        row.fill(0.0);
+    }
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let newdata = PredictData::new()
+            .with_dim("N", 1)
+            .with_reals("lo", vec![bad]);
+        let err = posterior_predict(&fit, &newdata, 270)
+            .expect_err("non-finite lower truncation bound must error instead of hanging");
+        assert!(
+            err.contains("non-finite lower truncation bound"),
+            "lo={bad}: unexpected error: {err}"
+        );
+    }
+
+    let hi_source = "model m[N](hi: real[N], y: real[N]) {
+    mu ~ normal(0, 1)
+    plate i in N {
+        observe y[i] ~ normal(mu, 1) | trunc(0, hi[i])
+    }
+}
+";
+    let hi_bound = BoundData::new()
+        .with_dim("N", 1)
+        .with_reals("hi", vec![1.0])
+        .with_reals("y", vec![0.5]);
+    let mut hi_fit = fit_model(hi_source, &hi_bound, 270);
+    for row in &mut hi_fit.draws {
+        row.fill(0.0);
+    }
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let newdata = PredictData::new()
+            .with_dim("N", 1)
+            .with_reals("hi", vec![bad]);
+        let err = posterior_predict(&hi_fit, &newdata, 270)
+            .expect_err("non-finite upper truncation bound must error instead of hanging");
+        assert!(
+            err.contains("non-finite upper truncation bound"),
+            "hi={bad}: unexpected error: {err}"
+        );
+    }
+}
+
+#[test]
+fn predict_truncated_log_normal_inverts_overflowing_draws_and_guards_underflow() {
+    // `log_normal(1000, 1)` overflows `exp(mu + z)` unconditionally, yet conditioned on
+    // `X <= 1` (`Y = ln(X) <= 0`) it has positive probability and finite draws in `(0, 1]`.
+    let draws = predict_at("log_normal(mu, 1) | trunc(_, 1)", 1000.0);
+    assert!(
+        draws
+            .iter()
+            .all(|d| d.iter().all(|&x| x.is_finite() && x > 0.0 && x <= 1.0)),
+        "log_normal(1000, 1) | trunc(_, 1) produced invalid draw"
+    );
+    // `-ln(X) ~ Exp(1000)` to O(1e-6), so `E[X | X <= 1] ≈ 1000 / 1001 ≈ 0.999001`.
+    let (mean, _) = mean_and_var(draws.iter().map(|d| d[0]));
+    assert_close(mean, 1000.0 / 1001.0, 5e-4, "E[X | X <= 1]");
+
+    // Symmetric extreme negative `mu = -1000` with `trunc(1, _)` yields finite draws in `[1, inf)`.
+    let upper_source = "model m[N](y: real[N]) {
+    mu ~ normal(0, 1)
+    plate i in N {
+        observe y[i] ~ log_normal(mu, 1) | trunc(1, _)
+    }
+}
+";
+    let upper_bound = BoundData::new().with_dim("N", 1).with_reals("y", vec![1.5]);
+    let mut upper_fit = fit_model(upper_source, &upper_bound, 270);
+    for row in &mut upper_fit.draws {
+        row.fill(-1000.0);
+    }
+    let upper_draws = posterior_predict(&upper_fit, &PredictData::new().with_dim("N", 1), 270)
+        .expect("predict log_normal(-1000, 1) | trunc(1, _)")
+        .draws;
+    assert!(
+        upper_draws
+            .iter()
+            .all(|d| d.iter().all(|&x| x.is_finite() && x >= 1.0)),
+        "log_normal(-1000, 1) | trunc(1, _) produced invalid draw"
+    );
+
+    // Extreme negative `mu = -1000` untruncated or with `trunc(_, 1)` underflows `f64` and must
+    // error cleanly rather than returning invalid `0.0` draws on strictly positive support.
+    for likelihood in ["log_normal(mu, 1)", "log_normal(mu, 1) | trunc(_, 1)"] {
+        let source = format!(
+            "model m[N](y: real[N]) {{
+    mu ~ normal(0, 1)
+    plate i in N {{
+        observe y[i] ~ {likelihood}
+    }}
+}}
+"
+        );
+        let bound = BoundData::new().with_dim("N", 1).with_reals("y", vec![0.5]);
+        let mut fit = fit_model(&source, &bound, 270);
+        for row in &mut fit.draws {
+            row.fill(-1000.0);
+        }
+        let newdata = PredictData::new().with_dim("N", 1);
+        let err = posterior_predict(&fit, &newdata, 270)
+            .expect_err("extreme negative mu log_normal must not underflow silently to 0.0");
+        assert!(
+            err.contains("underflow"),
+            "{likelihood}: unexpected error: {err}"
+        );
+    }
+}
