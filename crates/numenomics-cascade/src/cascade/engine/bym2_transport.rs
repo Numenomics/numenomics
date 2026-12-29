@@ -973,24 +973,24 @@ impl<'a, T: Target + ?Sized> Bym2GuardedPulledTarget<'a, T> {
         // `f(+,+) + f(-,-) - f(+,0) - f(-,0) - f(0,+) - f(0,-) + 2 f(0,0) = 2 h_s h_r f_sr`.
         let neg_h_sr = -(lp_pp + lp_mm - lp_s_plus - lp_s_minus - lp_rp - lp_rm + 2.0 * cur_lp)
             / (2.0 * h_s * h_r);
-        if !neg_h_rr.is_finite() || !neg_h_sr.is_finite() {
+        if !neg_h_rr.is_finite() || !neg_h_sr.is_finite() || neg_h_rr <= 1e-4 {
             return Bym2CalibrationOutcome::Declined {
                 pilot_evals: pilot.evals,
-                reason: "non-finite (log_sigma, logit_rho) Laplace curvature estimate".to_owned(),
+                reason:
+                    "flat, non-concave, or non-finite (log_sigma, logit_rho) Laplace curvature estimate"
+                        .to_owned(),
                 pilot_log_sigma_sd: None,
             };
         }
-        if neg_h_rr > 1e-4 {
-            let schur = neg_h_ss - (neg_h_sr * neg_h_sr) / neg_h_rr;
-            if !schur.is_finite() {
-                return Bym2CalibrationOutcome::Declined {
-                    pilot_evals: pilot.evals,
-                    reason: "non-finite Schur complement precision for log_sigma".to_owned(),
-                    pilot_log_sigma_sd: None,
-                };
-            }
-            eff_prec_ss = eff_prec_ss.min(schur);
+        let schur = neg_h_ss - (neg_h_sr * neg_h_sr) / neg_h_rr;
+        if !schur.is_finite() {
+            return Bym2CalibrationOutcome::Declined {
+                pilot_evals: pilot.evals,
+                reason: "non-finite Schur complement precision for log_sigma".to_owned(),
+                pilot_log_sigma_sd: None,
+            };
         }
+        eff_prec_ss = eff_prec_ss.min(schur);
         let hessian_sd = if eff_prec_ss > 0.0 {
             eff_prec_ss.recip().sqrt()
         } else {
@@ -1163,7 +1163,7 @@ impl<'a, T: Target + ?Sized> Bym2GuardedPulledTarget<'a, T> {
         }
         sc.ensure_dims(d, n);
 
-        // 1. Copy global coordinates and apply optional `Beta(1/2, 1/2)` warp on `rho_logit_coord`.
+        // 1. Copy global coordinates and apply mandatory `Beta(1/2, 1/2)` warp on `rho_logit_coord`.
         z_out.copy_from_slice(u);
         let (psi, sin_psi, cos_psi, log_jac_rho) = if let Some(r) = self.spec.rho_logit_coord {
             let (psi, s_p, c_p, z_r, lj_r) = beta_half_warp_forward(u[r])?;
@@ -1747,8 +1747,9 @@ fn validate_spec_structure(dim: usize, spec: &Bym2GuardedTransportSpec) -> Optio
         }
     }
     // Structural range proofs (`sigma > 0`, `rho in (0, 1)`), plus mandatory independent direct
-    // logit coordinate for `rho` so the cancellation-free `Beta(1/2, 1/2)` warp always applies
-    // (avoiding `sigmoid(z) == 1.0` support truncation for `logit rho > 36.7`).
+    // scalar coordinates `(beta0, log sigma, logit rho)` so the cancellation-free `Beta(1/2, 1/2)`
+    // warp and offset-only BYM2 contract always hold (avoiding `sigmoid(z) == 1.0` support
+    // truncation for `logit rho > 36.7`).
     if !spec.sigma_expr.is_proved_strictly_positive() || !spec.rho_expr.is_proved_unit_interval() {
         return None;
     }
@@ -1761,14 +1762,12 @@ fn validate_spec_structure(dim: usize, spec: &Bym2GuardedTransportSpec) -> Optio
     {
         return None;
     }
-    if let Some(b) = spec.beta0_coord
-        && (b >= dim || is_latent[b] || spec.beta0_expr.single_identity_slot() != Some(b))
-    {
+    let b = spec.beta0_coord?;
+    if b >= dim || is_latent[b] || spec.beta0_expr.single_identity_slot() != Some(b) {
         return None;
     }
-    if let Some(s) = spec.sigma_log_coord
-        && (s >= dim || is_latent[s] || spec.sigma_expr.single_exp_slot() != Some(s))
-    {
+    let s = spec.sigma_log_coord?;
+    if s >= dim || is_latent[s] || spec.sigma_expr.single_exp_slot() != Some(s) {
         return None;
     }
     Some(())
@@ -2666,25 +2665,56 @@ mod tests {
             Bym2GuardedPulledTarget::try_new(
                 &target,
                 no_rho_warp,
-                dummy_cal,
+                dummy_cal.clone(),
                 MAX_PILOT_LOG_SIGMA_SD
             )
             .is_none(),
             "try_new must also decline unwarped rho_logit_coord = None"
         );
 
-        // 0b. Missing `beta0_coord` (`None`) MUST decline immediately with zero pilot evals
-        //     (prevents unmodeled/coupled intercept expressions bypassing the pilot gate).
+        // 0b. Missing `beta0_coord` (`None`) or `sigma_log_coord` (`None`) MUST decline
+        //     immediately in both `try_calibrate_and_new` (zero pilot evals) and `try_new`
+        //     (prevents unmodeled/coupled global expressions bypassing the pilot gate).
         let mut no_beta0_coord = base_spec.clone();
         no_beta0_coord.beta0_coord = None;
         assert!(matches!(
             Bym2GuardedPulledTarget::try_calibrate_and_new(
                 &target,
-                no_beta0_coord,
+                no_beta0_coord.clone(),
                 MAX_PILOT_LOG_SIGMA_SD
             ),
             Bym2CalibrationOutcome::Declined { pilot_evals: 0, .. }
         ));
+        assert!(
+            Bym2GuardedPulledTarget::try_new(
+                &target,
+                no_beta0_coord,
+                dummy_cal.clone(),
+                MAX_PILOT_LOG_SIGMA_SD
+            )
+            .is_none(),
+            "try_new must also decline beta0_coord = None"
+        );
+        let mut no_sigma_coord = base_spec.clone();
+        no_sigma_coord.sigma_log_coord = None;
+        assert!(matches!(
+            Bym2GuardedPulledTarget::try_calibrate_and_new(
+                &target,
+                no_sigma_coord.clone(),
+                MAX_PILOT_LOG_SIGMA_SD
+            ),
+            Bym2CalibrationOutcome::Declined { pilot_evals: 0, .. }
+        ));
+        assert!(
+            Bym2GuardedPulledTarget::try_new(
+                &target,
+                no_sigma_coord,
+                dummy_cal,
+                MAX_PILOT_LOG_SIGMA_SD
+            )
+            .is_none(),
+            "try_new must also decline sigma_log_coord = None"
+        );
 
         // 0c. Coupled intercept expression `beta0 + 0.001 * rho` (where both `beta0_coord` and
         //     `rho_logit_coord` are `None`) MUST decline immediately with zero pilot evals.
