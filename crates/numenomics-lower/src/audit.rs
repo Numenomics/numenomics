@@ -96,16 +96,26 @@ struct DifferentialOutcome {
 /// Default relative tolerance for adaptive RK45 ODE solvers when not explicitly overridden.
 const DEFAULT_ODE_RTOL: f64 = 1e-10;
 
+/// Strict ceiling on ODE-adjusted absolute audit tolerance so loose user tolerances can never
+/// disable the differential audit gate.
+const MAX_ODE_AUDIT_ABS_TOL: f64 = 1e-5;
+
+/// Strict ceiling on ODE-adjusted relative audit tolerance.
+const MAX_ODE_AUDIT_REL_TOL: f64 = 1e-6;
+
 fn point_tolerance(ref_lp: f64, cand_lp: f64, ode_rtol: Option<f64>) -> f64 {
     let (abs_tol, rel_tol) = match ode_rtol {
-        Some(rtol) => (AUDIT_TOL.max(1e3 * rtol), AUDIT_REL_TOL.max(1e2 * rtol)),
+        Some(rtol) => (
+            (1e3 * rtol).clamp(AUDIT_TOL, MAX_ODE_AUDIT_ABS_TOL),
+            (1e2 * rtol).clamp(AUDIT_REL_TOL, MAX_ODE_AUDIT_REL_TOL),
+        ),
         None => (AUDIT_TOL, AUDIT_REL_TOL),
     };
     abs_tol + rel_tol * ref_lp.abs().max(cand_lp.abs())
 }
 
 fn grad_tolerance(analytic: f64, fd: f64, log_p: f64, ode_rtol: Option<f64>) -> f64 {
-    let lp_scale = ode_rtol.map_or(1e-9, |rt| 1e-9_f64.max(1e2 * rt));
+    let lp_scale = ode_rtol.map_or(1e-9, |rt| (1e2 * rt).clamp(1e-9, MAX_ODE_AUDIT_REL_TOL));
     GRAD_AUDIT_TOL + GRAD_AUDIT_REL_TOL * analytic.abs().max(fd.abs()) + lp_scale * log_p.abs()
 }
 
@@ -141,8 +151,10 @@ fn resolve_const_or_data_f64(model: &Model, bound: &BoundData, expr: ExprId) -> 
     }
 }
 
-/// Returns the maximum active ODE relative tolerance if any ODE solver kernel is reachable from
-/// the model's log-density factors, or `None` for non-ODE models.
+/// Returns the maximum active ODE relative tolerance if any ODE solver kernel with an
+/// independent `RefInterpreter` step controller (`ode_rk45.user:*`, `ode_rk45_sir`,
+/// `ode_rk45_one_comp_mm`) is reachable from the model's log-density factors, or `None` for
+/// non-ODE models and step-for-step lockstep kernels (`ode_rk45_lotka_volterra`).
 fn factor_ode_rtol(model: &Model, bound: &BoundData) -> Option<f64> {
     let mut stack = Vec::new();
     for f in &model.factors {
@@ -176,11 +188,11 @@ fn factor_ode_rtol(model: &Model, bound: &BoundData) -> Option<f64> {
         };
         match &node.kind {
             ExprKind::Call { kernel, args }
-                if is_ode_kernel(&kernel.0) || parse_user_ode_kernel(&kernel.0).is_some() =>
+                if (is_ode_kernel(&kernel.0) && kernel.0 != ODE_RK45_LOTKA_VOLTERRA)
+                    || parse_user_ode_kernel(&kernel.0).is_some() =>
             {
-                let explicit_rtol = if kernel.0 == ODE_RK45_LOTKA_VOLTERRA && args.len() == 7 {
-                    resolve_const_or_data_f64(model, bound, args[4])
-                } else if parse_user_ode_kernel(&kernel.0).is_some() && args.len() == 6 {
+                let explicit_rtol = if parse_user_ode_kernel(&kernel.0).is_some() && args.len() == 6
+                {
                     resolve_const_or_data_f64(model, bound, args[3])
                 } else {
                     None
@@ -615,7 +627,9 @@ fn differential_audit_values(
     let mut evaluator = posterior.evaluator();
     let mut grad = vec![0.0_f64; posterior.layout().total_dim];
     let mut max_disc = 0.0_f64;
-    let mut max_tol = ode_rtol.map_or(AUDIT_TOL, |rt| AUDIT_TOL.max(1e3 * rt));
+    let mut max_tol = ode_rtol.map_or(AUDIT_TOL, |rt| {
+        (1e3 * rt).clamp(AUDIT_TOL, MAX_ODE_AUDIT_ABS_TOL)
+    });
     let mut n_points = 0usize;
     let mut all_passed = true;
     let mut probe0: Option<ProbeGradSnapshot> = None;
@@ -1939,6 +1953,70 @@ model plain_normal(y: real) {
         assert!(
             (point_tolerance(100.0, 100.0, None) - (AUDIT_TOL + 100.0 * AUDIT_REL_TOL)).abs()
                 < 1e-20
+        );
+    }
+
+    #[test]
+    fn audit_ode_tolerance_is_strictly_capped_and_lotka_volterra_stays_tight() {
+        // 1. Loose user `rtol` can never inflate `point_tolerance` or `grad_tolerance` beyond the
+        //    strict ceiling (`MAX_ODE_AUDIT_ABS_TOL` / `MAX_ODE_AUDIT_REL_TOL`).
+        let loose_tol = point_tolerance(-13.7, -13.7, Some(0.05));
+        assert!(
+            loose_tol <= MAX_ODE_AUDIT_ABS_TOL + MAX_ODE_AUDIT_REL_TOL * 13.7 + 1e-18,
+            "loose rtol inflated point_tolerance to {loose_tol}"
+        );
+        assert!(
+            loose_tol < 1e-4,
+            "expected capped tol < 1e-4, got {loose_tol}"
+        );
+        let huge_tol = point_tolerance(-13.7, -13.7, Some(10.0));
+        assert!(
+            (huge_tol - loose_tol).abs() < 1e-18,
+            "tolerance must saturate cleanly at the cap"
+        );
+        let loose_grad_tol = grad_tolerance(1.0, 1.0, -13.7, Some(0.05));
+        assert!(
+            loose_grad_tol < 1e-3,
+            "loose rtol inflated grad_tolerance to {loose_grad_tol}"
+        );
+
+        // 2. Lockstep `ode_rk45_lotka_volterra` with loose `rtol = 0.05` keeps `factor_ode_rtol == None`
+        //    and strict `AUDIT_TOL + AUDIT_REL_TOL * |log p|` tolerance (never inflated to ~183!).
+        let lv_loose_src = r"
+model lv_loose[seq N, seq S = 2, seq P = 4](
+    ts: real[N],
+    y_init: positive[S],
+    y: positive[N, S]
+) {
+    theta: positive[P] ~ log_normal(-1.0, 1.0)
+    z_init: positive[S] ~ log_normal(2.0, 1.0)
+    sigma: positive ~ exponential(1.0)
+    z = ode_rk45_lotka_volterra(z_init, 0.0, ts, theta, 0.05, 1e-3, 500)
+    plate n in N {
+        plate k in S {
+            observe y[n, k] ~ log_normal(log(z[n, k]), sigma)
+        }
+    }
+}
+";
+        let lv_bound = BoundData::new()
+            .with_dim("N", 2)
+            .with_reals("ts", vec![1.0, 2.0])
+            .with_reals("y_init", vec![30.0, 4.0])
+            .with_reals("y", vec![47.2, 6.1, 70.2, 9.8]);
+        let lv_model =
+            compile_source(lv_loose_src, &ModuleRegistry::new(), None).expect("compile lv_loose");
+        assert_eq!(factor_ode_rtol(&lv_model, &lv_bound), None);
+        let lv_report = compile_and_audit(lv_loose_src, &lv_bound);
+        assert!(
+            lv_report.tolerance < 1e-6,
+            "expected strict audit tolerance for lockstep LV, got {}",
+            lv_report.tolerance
+        );
+        assert!(
+            lv_report.passed,
+            "lockstep LV audit failed: max_diff={}, tol={}",
+            lv_report.max_diff, lv_report.tolerance
         );
     }
 }

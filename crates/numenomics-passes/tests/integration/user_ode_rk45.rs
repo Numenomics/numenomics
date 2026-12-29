@@ -1272,3 +1272,159 @@ model pass4_ode_guard[G, N, seq Time, seq State = 1](
         );
     }
 }
+
+/// Regression (#301 Re-Check C): `ModelGraph` (`runtime/model_graph.rs`) must capture slot
+/// dependencies from `UserOdeDef::rhs` in `lower_call`, `expr_references_var`, and
+/// `collect_direct_vars`, preserve the 2D `[Time, State]` ODE shape, keep the likelihood factor
+/// for `mu = sol + offset_data`, and refuse to certify bogus Schur elimination blocks on `a`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn model_graph_tracks_user_ode_rhs_deps_blocks_bogus_schur_and_keeps_likelihood_factor() {
+    let reg = ModuleRegistry::new();
+
+    // Case 1: `a` is ONLY referenced inside `ode_rk45.user:*` RHS (`sum(a)`), and the likelihood
+    // uses `mu = sol + offset_data` with constant `sigma = 1.0`. Without RHS dependency tracking,
+    // `sol` has empty deps and `mu = sol + offset_data` silently drops the likelihood factor!
+    let src_mu = r"
+model mg_ode_mu[G, seq Time, seq State = 1](
+    y_init: real[State],
+    t0: real,
+    ts: real[Time],
+    offset_data: real[Time, State],
+    y_obs: real[Time, State]
+) {
+    plate j in G {
+        a[j] ~ normal(0.0, 2.0)
+    }
+    sol = ode_rk45(y_init, t0, ts) with |t, state| {
+        vec_like(state, -exp(sum(a)) * state[0])
+    }
+    mu = sol + offset_data
+    plate i in Time {
+        plate s in State {
+            observe y_obs[i, s] ~ normal(mu[i, s], 1.0)
+        }
+    }
+}
+";
+    let model_mu = compile_source(src_mu, &reg, Some("mg_ode_mu")).expect("compile mg_ode_mu");
+    let plan_mu = compile_plan(&model_mu, CompileOptions::default()).expect("plan mg_ode_mu");
+    let bound_mu = BoundData::new()
+        .with_dim("G", 3)
+        .with_dim("Time", 3)
+        .with_reals("y_init", vec![2.0])
+        .with_reals("t0", vec![0.0])
+        .with_reals("ts", vec![0.5, 1.0, 2.0])
+        .with_reals("offset_data", vec![0.1, 0.2, 0.3])
+        .with_reals("y_obs", vec![1.6, 1.3, 0.9]);
+    let post_mu = ReducedPosterior::bind(plan_mu, &bound_mu).expect("bind mg_ode_mu");
+    let mg_mu = post_mu
+        .build_model_graph(&bound_mu, "num")
+        .expect("build_model_graph for mg_ode_mu");
+
+    let a_block = mg_mu
+        .graph
+        .blocks()
+        .iter()
+        .find(|b| b.name == "a")
+        .expect("block `a` in ModelGraph");
+    let a_slots: std::collections::BTreeSet<usize> = a_block.slots().collect();
+    assert_eq!(a_slots.len(), 3);
+
+    // Schur must NOT eliminate `a` because `a` enters the nonlinear ODE RHS.
+    assert!(
+        mg_mu
+            .schur_blocks
+            .iter()
+            .all(|sb| sb.elim_coords.iter().all(|c| !a_slots.contains(c))),
+        "Schur must not eliminate `a` used in UserOdeDef::rhs: {:?}",
+        mg_mu.schur_blocks
+    );
+
+    // The `mu = sol + offset_data` likelihood must survive as OpaqueLeaf factors depending on ALL
+    // slots of `a` (not silently dropped!).
+    let opaque_ode_factors: Vec<_> = mg_mu
+        .graph
+        .factors()
+        .iter()
+        .filter(|f| {
+            matches!(f.kind, numenomics_ir::graph::FactorKind::OpaqueLeaf(_))
+                && a_slots.iter().all(|s| f.slots.contains(s))
+        })
+        .collect();
+    assert_eq!(
+        opaque_ode_factors.len(),
+        3,
+        "expected 3 OpaqueLeaf likelihood factors (one per time point) depending on all `a` slots, got {}",
+        opaque_ode_factors.len()
+    );
+
+    // Case 2: `a` ALSO has a direct conjugate Gaussian observation (`observe y_dir ~ normal(a, 1)`)
+    // plus the ODE observation via `sum(a)` in `UserOdeDef::rhs`. Neither Pass 4 nor ModelGraph
+    // Schur may eliminate `a`!
+    let src_schur = r"
+model mg_ode_schur[G, N, seq Time, seq State = 1](
+    g: index[G][N],
+    y_dir: real[N],
+    y_init: real[State],
+    t0: real,
+    ts: real[Time],
+    y_obs: real[Time]
+) {
+    mu ~ normal(0.0, 2.0)
+    plate j in G {
+        a[j] ~ normal(mu, 1.0)
+    }
+    plate i in N {
+        observe y_dir[i] ~ normal(a[g[i]], 1.0)
+    }
+    sol = ode_rk45(y_init, t0, ts) with |t, state| {
+        vec_like(state, -exp(sum(a)) * state[0])
+    }
+    plate k in Time {
+        observe y_obs[k] ~ normal(sol[k, 0], 1.0)
+    }
+}
+";
+    let model_sc =
+        compile_source(src_schur, &reg, Some("mg_ode_schur")).expect("compile mg_ode_schur");
+    let plan_sc = compile_plan(&model_sc, CompileOptions::default()).expect("plan mg_ode_schur");
+    assert!(plan_sc.eliminations.is_empty());
+    let bound_sc = BoundData::new()
+        .with_dim("G", 3)
+        .with_dim("N", 6)
+        .with_dim("Time", 2)
+        .with_ints("g", vec![0, 0, 1, 1, 2, 2])
+        .with_reals("y_dir", vec![0.1, -0.2, 0.3, 0.2, -0.1, 0.0])
+        .with_reals("y_init", vec![2.0])
+        .with_reals("t0", vec![0.0])
+        .with_reals("ts", vec![0.5, 1.0])
+        .with_reals("y_obs", vec![1.5, 1.1]);
+    let post_sc = ReducedPosterior::bind(plan_sc, &bound_sc).expect("bind mg_ode_schur");
+    let mg_sc = post_sc
+        .build_model_graph(&bound_sc, "num")
+        .expect("build_model_graph for mg_ode_schur");
+
+    let a_block_sc = mg_sc
+        .graph
+        .blocks()
+        .iter()
+        .find(|b| b.name == "a")
+        .expect("block `a` in mg_ode_schur");
+    let a_slots_sc: std::collections::BTreeSet<usize> = a_block_sc.slots().collect();
+    assert!(
+        mg_sc
+            .schur_blocks
+            .iter()
+            .all(|sb| sb.elim_coords.iter().all(|c| !a_slots_sc.contains(c))),
+        "ModelGraph Schur must NOT eliminate `a` when `a` enters UserOdeDef::rhs: {:?}",
+        mg_sc.schur_blocks
+    );
+    assert!(
+        mg_sc.graph.factors().iter().any(|f| {
+            matches!(f.kind, numenomics_ir::graph::FactorKind::OpaqueLeaf(_))
+                && a_slots_sc.iter().all(|s| f.slots.contains(s))
+        }),
+        "expected OpaqueLeaf ODE factor referencing all slots of `a`"
+    );
+}
