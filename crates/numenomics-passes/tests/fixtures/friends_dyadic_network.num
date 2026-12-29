@@ -1,0 +1,64 @@
+model friends_dyadic_network[seq D, seq H = 13, seq K = 78](
+    A: real[D, D],
+    b: real[D],
+    log_abs_det_A: real,
+    hh_a: int[K],
+    hh_b: int[K],
+    y_ab: int[K],
+    y_ba: int[K]
+) {
+    z: real[D] ~ flat()
+    u = A @ z + b
+
+    alpha = u[0]
+    log_sg = u[1]
+    log_sr = u[2]
+    eta_gr = u[3]
+    log_sd = u[4]
+    eta_d = u[5]
+
+    sg = exp(log_sg)
+    sr = exp(log_sr)
+    sd = exp(log_sd)
+    rho_gr = tanh(eta_gr)
+    rho_d = tanh(eta_d)
+    a_gr = abs(eta_gr)
+    a_d = abs(eta_d)
+    lsech_gr = -(a_gr + log1p_exp(-2.0 * a_gr) - log(2.0))
+    lsech_d = -(a_d + log1p_exp(-2.0 * a_d) - log(2.0))
+    inv_sech_gr = exp(-lsech_gr)
+    inv_sech_d = exp(-lsech_d)
+    half_log_2pi = 0.5 * log(2.0 * 3.141592653589793)
+
+    potential(z) += normal_lpdf(alpha, 0.0, 1.5)
+        + normal_lpdf(sg, 0.0, 1.0) + log(2.0) + log_sg
+        + normal_lpdf(sr, 0.0, 1.0) + log(2.0) + log_sr
+        + log(0.75) + 4.0 * lsech_gr
+        + normal_lpdf(sd, 0.0, 1.0) + log(2.0) + log_sd
+        + log(0.75) + 4.0 * lsech_d
+        + log_abs_det_A
+
+    plate h in H {
+        gh = u[6 + 2 * h]
+        rh = u[7 + 2 * h]
+        z0 = gh / sg
+        z1 = (rh / sr - rho_gr * z0) * inv_sech_gr
+        potential(z) += -0.5 * (z0 * z0 + z1 * z1) - (log_sg + log_sr + lsech_gr + 2.0 * half_log_2pi)
+    }
+
+    plate k in K {
+        dab = u[32 + 2 * k]
+        dba = u[33 + 2 * k]
+        z0 = dab / sd
+        z1 = (dba / sd - rho_d * z0) * inv_sech_d
+        ga = u[4 + 2 * hh_a[k]]
+        ra = u[5 + 2 * hh_a[k]]
+        gb = u[4 + 2 * hh_b[k]]
+        rb = u[5 + 2 * hh_b[k]]
+        eta_ab_k = alpha + ga + rb + dab
+        eta_ba_k = alpha + gb + ra + dba
+        potential(z) += -0.5 * (z0 * z0 + z1 * z1) - (2.0 * log_sd + lsech_d + 2.0 * half_log_2pi)
+            + y_ab[k] * eta_ab_k - exp(eta_ab_k) - lgamma(y_ab[k] + 1.0)
+            + y_ba[k] * eta_ba_k - exp(eta_ba_k) - lgamma(y_ba[k] + 1.0)
+    }
+}

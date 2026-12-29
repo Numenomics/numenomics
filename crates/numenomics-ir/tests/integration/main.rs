@@ -4,6 +4,7 @@
 mod common;
 mod compiled_density;
 mod ddm_mir;
+mod funnel_guards;
 mod funnel_map;
 mod gradient_paths;
 mod ir_adjoints_gp_parity;

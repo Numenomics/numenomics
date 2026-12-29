@@ -3,6 +3,7 @@
 
 mod differential_fuzzer;
 mod fp_stabilize;
+mod funnel_edge_parity;
 mod golden_corpus;
 mod hmm_marginal;
 mod ieee754_ref_matrix;

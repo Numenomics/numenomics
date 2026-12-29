@@ -1158,11 +1158,15 @@ fn expr_slots(e: &Expr) -> Vec<usize> {
     out
 }
 
+fn is_mul_square(a: &Arc<Expr>, b: &Arc<Expr>) -> bool {
+    Arc::ptr_eq(a, b) || a == b
+}
+
 fn is_sum_node(e: &Expr) -> bool {
     match e {
         Expr::Bin(BinOp::Add | BinOp::Sub, _, _) => true,
         Expr::Un(UnOp::Neg, inner) => is_sum_node(inner),
-        Expr::Bin(BinOp::Mul, a, b) => is_sum_node(a) || is_sum_node(b),
+        Expr::Bin(BinOp::Mul, a, b) => !is_mul_square(a, b) && (is_sum_node(a) || is_sum_node(b)),
         Expr::Bin(BinOp::Div, a, _) => is_sum_node(a),
         _ => false,
     }
@@ -1171,7 +1175,7 @@ fn is_sum_node(e: &Expr) -> bool {
 fn unwrap_square(e: &Expr) -> Option<&Expr> {
     match e {
         Expr::Un(UnOp::Square | UnOp::PowI(2), inner) => Some(inner),
-        Expr::Bin(BinOp::Mul, a, b) if a == b => Some(a),
+        Expr::Bin(BinOp::Mul, a, b) if is_mul_square(a, b) => Some(a),
         _ => None,
     }
 }
@@ -1227,10 +1231,10 @@ fn collect_additive(e: &Expr, mult: Expr, out: &mut Vec<AddTerm>) -> bool {
             collect_additive(a, mult.clone(), out) && collect_additive(b, -mult, out)
         }
         Expr::Un(UnOp::Neg, a) => collect_additive(a, -mult, out),
-        Expr::Bin(BinOp::Mul, a, b) if is_sum_node(b) => {
+        Expr::Bin(BinOp::Mul, a, b) if !is_mul_square(a, b) && is_sum_node(b) => {
             collect_additive(b, simplify_expr(&(mult * (**a).clone())), out)
         }
-        Expr::Bin(BinOp::Mul, a, b) if is_sum_node(a) => {
+        Expr::Bin(BinOp::Mul, a, b) if !is_mul_square(a, b) && is_sum_node(a) => {
             collect_additive(a, simplify_expr(&(mult * (**b).clone())), out)
         }
         Expr::Bin(BinOp::Div, a, b) if is_sum_node(a) => {
@@ -1303,6 +1307,44 @@ fn probe_phi_finite_with(
 // Funnel extraction
 // =======================================================================================
 
+/// Replace every `AssertPosFinite(_)` domain witness in `e` with the `0.0` it evaluates to
+/// inside the support, memoizing over shared `Arc<Expr>` nodes so DAGs stay linear-time.
+///
+/// Sound only for *detecting* a change of coordinates. Anything that evaluates a density,
+/// or integrates a coordinate out of one, must keep its witnesses: they define its support.
+fn strip_guards(e: &Expr) -> Expr {
+    fn go(e: &Expr, memo: &mut HashMap<*const Expr, Arc<Expr>, FastHash>) -> Arc<Expr> {
+        let key = std::ptr::from_ref(e);
+        if let Some(cached) = memo.get(&key) {
+            return Arc::clone(cached);
+        }
+        let res = Arc::new(match e {
+            Expr::Un(UnOp::AssertPosFinite, _) => Expr::Const(0.0),
+            Expr::Un(op, a) => Expr::Un(*op, go(a, memo)),
+            Expr::Bin(op, a, b) => Expr::Bin(*op, go(a, memo), go(b, memo)),
+            Expr::Const(_) | Expr::Slot(_) | Expr::Hole => e.clone(),
+        });
+        memo.insert(key, Arc::clone(&res));
+        res
+    }
+    // Root `e` stays borrowed for the entire call, so every pointer in `memo` remains live.
+    let mut memo: HashMap<*const Expr, Arc<Expr>, FastHash> = HashMap::default();
+    let arc = go(e, &mut memo);
+    drop(memo);
+    Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone())
+}
+
+/// Guard-free, simplified view of a factor argument in unconstrained coordinates.
+///
+/// Native lowering emits `a / b` as `guard(b) + guard(a / b) + a / b`; left in place, those
+/// witnesses hide the affine and square structure funnel detection matches on. Dropping them
+/// is sound here because a funnel edge only changes coordinates (with its own Jacobian): the
+/// density evaluated through it is still the guarded one. Do NOT use this for Schur or
+/// Woodbury certification, which eliminate coordinates from the density itself.
+fn funnel_view(graph: &FactorGraph, tape: &LocalTape, root: u32) -> Option<Expr> {
+    tape_root_to_unc_expr(graph, tape, root).map(|e| simplify_expr(&strip_guards(&e)))
+}
+
 #[derive(Clone, Debug)]
 struct CandidateSqTerm {
     neg_two_w: Expr,
@@ -1323,22 +1365,19 @@ fn extract_funnel_edges(graph: &FactorGraph) -> Vec<StructuralFunnelEdge> {
     for f in graph.factors() {
         match &f.kind {
             FactorKind::Normal if f.args.len() == 3 => {
-                let Some(Expr::Slot(c)) =
-                    tape_root_to_unc_expr(graph, &f.tape, f.args[0]).map(|x| simplify_expr(&x))
-                else {
+                let Some(Expr::Slot(c)) = funnel_view(graph, &f.tape, f.args[0]) else {
                     continue;
                 };
                 if edges_by_child.contains_key(&c) {
                     continue;
                 }
-                let (Some(mu_u), Some(sig_u)) = (
-                    tape_root_to_unc_expr(graph, &f.tape, f.args[1]),
-                    tape_root_to_unc_expr(graph, &f.tape, f.args[2]),
+                let (Some(mu_s), Some(sig_s)) = (
+                    funnel_view(graph, &f.tape, f.args[1]),
+                    funnel_view(graph, &f.tape, f.args[2]),
                 ) else {
                     continue;
                 };
-                let mu_s = simplify_expr(&mu_u);
-                let phi_s = simplify_ln(&sig_u);
+                let phi_s = simplify_ln(&sig_s);
                 let mu_deps = expr_slots(&mu_s);
                 let phi_deps = expr_slots(&phi_s);
                 if phi_deps.is_empty() || phi_deps.contains(&c) || mu_deps.contains(&c) {
@@ -1370,7 +1409,7 @@ fn extract_funnel_edges(graph: &FactorGraph) -> Vec<StructuralFunnelEdge> {
                 if !tape_may_contain_square(&f.tape) {
                     continue;
                 }
-                let Some(e_u) = tape_root_to_unc_expr(graph, &f.tape, f.args[0]) else {
+                let Some(e_u) = funnel_view(graph, &f.tape, f.args[0]) else {
                     continue;
                 };
                 let mut terms = Vec::new();
@@ -1406,19 +1445,16 @@ fn extract_funnel_edges(graph: &FactorGraph) -> Vec<StructuralFunnelEdge> {
     for f in graph.factors() {
         match &f.kind {
             FactorKind::Normal if f.args.len() == 3 => {
-                if let (Some(x_u), Some(sig_u)) = (
-                    tape_root_to_unc_expr(graph, &f.tape, f.args[0]),
-                    tape_root_to_unc_expr(graph, &f.tape, f.args[2]),
-                ) && let Expr::Slot(c) = simplify_expr(&x_u)
-                    && expr_slots(&simplify_expr(&sig_u)).is_empty()
+                if let (Some(Expr::Slot(c)), Some(sig_s)) = (
+                    funnel_view(graph, &f.tape, f.args[0]),
+                    funnel_view(graph, &f.tape, f.args[2]),
+                ) && expr_slots(&sig_s).is_empty()
                 {
                     const_prior_slots.insert(c);
                 }
             }
             FactorKind::StdNormal if f.args.len() == 1 => {
-                if let Some(x_u) = tape_root_to_unc_expr(graph, &f.tape, f.args[0])
-                    && let Expr::Slot(c) = simplify_expr(&x_u)
-                {
+                if let Some(Expr::Slot(c)) = funnel_view(graph, &f.tape, f.args[0]) {
                     const_prior_slots.insert(c);
                 }
             }
@@ -4243,6 +4279,39 @@ fn extract_uncollapsed_gp(
 mod tests {
     use super::*;
     use crate::compiled_density::DensityScratch;
+
+    #[test]
+    fn strip_guards_is_linear_on_shared_dags() {
+        // `h[k+1] = (guard(h[k]) + h[k]) + 0.5 * h[k]` has over 3^64 paths but O(64) nodes.
+        let mut h = Expr::Slot(0);
+        for _ in 0..64 {
+            let guard = (h.clone().abs() + Expr::c(1.0)).apply(UnOp::AssertPosFinite);
+            h = guard + h.clone() + Expr::c(0.5) * h;
+        }
+        let stripped = strip_guards(&h);
+        let mut tape = LocalTape::new();
+        tape.push_expr(&stripped);
+        assert!(tape.len() < 64 * 6, "{} nodes", tape.len());
+        assert!(
+            !tape
+                .nodes
+                .iter()
+                .any(|n| matches!(n, TNode::Un(UnOp::AssertPosFinite, _)))
+        );
+        assert_eq!(expr_slots(&simplify_expr(&stripped)), [0]);
+    }
+
+    #[test]
+    fn strip_guards_preserves_in_support_value() {
+        let (a, b) = (Expr::Slot(0), Expr::Slot(1).exp());
+        let q = a / b.clone();
+        let guarded = b.abs().apply(UnOp::AssertPosFinite) + q.clone();
+        let at = |s: usize| [1.7, -0.4][s];
+        let want = q.eval_f64(&at);
+        assert!((guarded.eval_f64(&at) - want).abs() < 1e-15);
+        assert!((strip_guards(&guarded).eval_f64(&at) - want).abs() < 1e-15);
+        assert_eq!(simplify_expr(&strip_guards(&guarded)), q);
+    }
 
     fn dense_salt_json(d: usize) -> (Vec<f64>, Vec<f64>, String, String) {
         let mut a = vec![0.0_f64; d * d];
