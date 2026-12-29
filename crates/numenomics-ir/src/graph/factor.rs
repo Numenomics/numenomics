@@ -614,26 +614,65 @@ pub(crate) fn log_density_from_vals<T: Real>(
         }
         FactorKind::Gamma => {
             let (x, alpha, beta) = (a(0), a(1), a(2));
-            alpha.clone() * beta.ln() - alpha.lgamma() + alpha.add_f(-1.0) * x.ln() - beta * x
+            if x.lower() <= 0.0 || alpha.lower() <= 0.0 || beta.lower() <= 0.0 {
+                if T::is_enclosure() {
+                    return Err(IrError::InvalidInterval(
+                        "gamma argument interval reaches <= 0".into(),
+                    ));
+                }
+                c(f64::NEG_INFINITY)
+            } else {
+                alpha.clone() * beta.ln() - alpha.lgamma() + alpha.add_f(-1.0) * x.ln() - beta * x
+            }
         }
         FactorKind::Beta => {
             let (x, p, q) = (a(0), a(1), a(2));
-            p.add_f(-1.0) * x.ln() + q.add_f(-1.0) * (-x).ln_1p() + (p.clone() + q.clone()).lgamma()
-                - p.lgamma()
-                - q.lgamma()
+            if x.lower() <= 0.0 || x.upper() >= 1.0 || p.lower() <= 0.0 || q.lower() <= 0.0 {
+                if T::is_enclosure() {
+                    return Err(IrError::InvalidInterval(
+                        "beta argument interval reaches outside (0, 1) or <= 0".into(),
+                    ));
+                }
+                c(f64::NEG_INFINITY)
+            } else {
+                p.add_f(-1.0) * x.ln()
+                    + q.add_f(-1.0) * (-x).ln_1p()
+                    + (p.clone() + q.clone()).lgamma()
+                    - p.lgamma()
+                    - q.lgamma()
+            }
         }
         FactorKind::Cauchy => {
             let z = (a(0) - a(1)) / a(2);
             -c(special::LN_PI) - a(2).ln() - z.sq().ln_1p()
         }
         FactorKind::LogNormal => {
-            let lx = a(0).ln();
-            let z = (lx.clone() - a(1)) / a(2);
-            -z.sq().scale(0.5) - a(2).ln() - c(HALF_LN_2PI) - lx
+            let (x, mu, sigma) = (a(0), a(1), a(2));
+            if x.lower() <= 0.0 || sigma.lower() <= 0.0 {
+                if T::is_enclosure() {
+                    return Err(IrError::InvalidInterval(
+                        "log_normal argument interval reaches <= 0".into(),
+                    ));
+                }
+                c(f64::NEG_INFINITY)
+            } else {
+                let lx = x.ln();
+                let z = (lx.clone() - mu) / sigma.clone();
+                -z.sq().scale(0.5) - sigma.ln() - c(HALF_LN_2PI) - lx
+            }
         }
         FactorKind::InvGamma => {
             let (x, alpha, beta) = (a(0), a(1), a(2));
-            alpha.clone() * beta.ln() - alpha.lgamma() - alpha.add_f(1.0) * x.ln() - beta / x
+            if x.lower() <= 0.0 || alpha.lower() <= 0.0 || beta.lower() <= 0.0 {
+                if T::is_enclosure() {
+                    return Err(IrError::InvalidInterval(
+                        "inv_gamma argument interval reaches <= 0".into(),
+                    ));
+                }
+                c(f64::NEG_INFINITY)
+            } else {
+                alpha.clone() * beta.ln() - alpha.lgamma() - alpha.add_f(1.0) * x.ln() - beta / x
+            }
         }
         FactorKind::Exponential => {
             let (x, lam) = (a(0), a(1));

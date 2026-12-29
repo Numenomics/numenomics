@@ -11,7 +11,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::LN_2;
 
-use numenomics_ir::graph::{Expr, FactorGraph, FactorKind as IrFactorKind, OpaqueLeafSpec, UnOp};
+use numenomics_ir::graph::{
+    BinOp, Expr, FactorGraph, FactorKind as IrFactorKind, LinearGaussianSpec, NoiseKind,
+    OffsetKind, OpaqueLeafSpec, UnOp,
+};
 use numenomics_ir::schema::VarType;
 use numenomics_ir::{AffinePeel, ModelGraph};
 use numenomics_model::{
@@ -137,6 +140,7 @@ pub(crate) fn build_native_model_graph(
         vars: data_vars,
         plate_indices: BTreeMap::new(),
         unit_u_tensors: BTreeMap::new(),
+        non_normal_slots: BTreeSet::new(),
         has_log_sum_exp: false,
         fg: &mut fg,
         factor_counter: 0,
@@ -157,6 +161,7 @@ pub(crate) fn build_native_model_graph(
         let mut u_offset = 0usize;
         let mut var_layouts: Vec<(usize, usize, Vec<usize>)> =
             Vec::with_capacity(density.state_vars.len());
+        let mut var_slot_ranges: BTreeMap<VarId, (usize, usize)> = BTreeMap::new();
         for v in &density.state_vars {
             let shape: Vec<usize> = v.ty.dims.iter().map(|d| dim_sizes[d]).collect();
             let c_len: usize = shape
@@ -179,10 +184,20 @@ pub(crate) fn build_native_model_graph(
                 )
                 .ok()?;
             var_layouts.push((u_offset, u_len, shape));
+            var_slot_ranges.insert(v.id, (u_offset, u_len));
             u_offset += u_len;
         }
         if u_offset != expected_dim {
             return None;
+        }
+        for f in &density.factors {
+            if let FactorKind::Dist { family, value, .. } = &f.kind
+                && (*family != DistFamily::Normal || f.modifier.is_some())
+                && let Some(vid) = extract_root_var_ref(density, *value)
+                && let Some(&(off, len)) = var_slot_ranges.get(&vid)
+            {
+                ctx.non_normal_slots.extend(off..off + len);
+            }
         }
         let topo_state = topo_sort_state_vars(density).ok()?;
         for idx in topo_state {
@@ -609,6 +624,7 @@ struct FgLowerCtx<'a> {
     vars: BTreeMap<VarId, FgTensor>,
     plate_indices: BTreeMap<DimId, usize>,
     unit_u_tensors: BTreeMap<VarId, FgTensor>,
+    non_normal_slots: BTreeSet<usize>,
     has_log_sum_exp: bool,
     fg: &'a mut FactorGraph,
     factor_counter: usize,
@@ -1728,6 +1744,28 @@ impl FgLowerCtx<'_> {
         if plate_lens.contains(&0) {
             return Ok(());
         }
+        // Recognize plated or vectorized constant-design Gaussian regressions
+        // (`observe Y[i] ~ normal(mu[i], sigma)` with shared `sigma` and affine `mu[i]`)
+        // and emit a single hoistable `FactorKind::LinearGaussian` instead of `N` scalar
+        // `Normal` factors.
+        if f.modifier.is_none()
+            && let FactorKind::Dist {
+                family: DistFamily::Normal,
+                value,
+                args,
+                ..
+            } = &f.kind
+            && args.len() == 2
+            && self.try_lower_linear_gaussian_factor(
+                *value,
+                args[0],
+                args[1],
+                &f.plates,
+                &plate_lens,
+            )?
+        {
+            return Ok(());
+        }
         let total: usize = if plate_lens.is_empty() {
             1
         } else {
@@ -1769,6 +1807,266 @@ impl FgLowerCtx<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Recognizes a plated or vectorized `Normal(y | mu, sigma)` factor whose observations
+    /// `y` are finite constants, whose `sigma` is a single shared pure expression, and whose
+    /// mean `mu` is affine in unconstrained continuous slots (plus an optional row-invariant
+    /// scalar offset), emitting one hoistable [`IrFactorKind::LinearGaussian`] factor.
+    ///
+    /// Returns `Ok(true)` if emitted, `Ok(false)` to fall back losslessly to scalar `Normal`s.
+    #[allow(clippy::too_many_lines)]
+    fn try_lower_linear_gaussian_factor(
+        &mut self,
+        value_expr: ExprId,
+        mu_expr: ExprId,
+        sig_expr: ExprId,
+        plates: &[DimId],
+        plate_lens: &[usize],
+    ) -> Result<bool, String> {
+        const MAX_LINEAR_GAUSSIAN_DESIGN_ELEMS: usize = 8_000_000;
+
+        if !plates.is_empty() && expr_uses_any_plate(self.density, sig_expr, plates) {
+            return Ok(false);
+        }
+        let sig_t = self.lower_expr(sig_expr)?;
+        if !sig_t.is_scalar() {
+            return Ok(false);
+        }
+        let FgVal::Pure(sig_e) = sig_t.data[0].clone() else {
+            return Ok(false);
+        };
+
+        let total_outer: usize = if plate_lens.is_empty() {
+            1
+        } else {
+            plate_lens.iter().product()
+        };
+        let strides = row_major_strides(plate_lens);
+        let saved: Vec<(DimId, Option<usize>)> = plates
+            .iter()
+            .map(|&p| (p, self.plate_indices.get(&p).copied()))
+            .collect();
+
+        let restore_plates = |ctx: &mut Self, saved: Vec<(DimId, Option<usize>)>| {
+            for (p, prev) in saved {
+                if let Some(v) = prev {
+                    ctx.plate_indices.insert(p, v);
+                } else {
+                    ctx.plate_indices.remove(&p);
+                }
+            }
+        };
+
+        let mut ys: Vec<f64> = Vec::with_capacity(total_outer);
+        let mut row_terms: Vec<Vec<(usize, f64)>> = Vec::with_capacity(total_outer);
+        let mut all_slots: BTreeSet<usize> = BTreeSet::new();
+        let mut expected_residual: Option<Vec<(f64, Expr)>> = None;
+        let mut scratch_slots: Vec<(usize, f64)> = Vec::new();
+        let mut scratch_residual: Vec<(f64, Expr)> = Vec::new();
+
+        for flat in 0..total_outer {
+            for (ax, &p) in plates.iter().enumerate() {
+                let idx = (flat / strides[ax]) % plate_lens[ax];
+                self.plate_indices.insert(p, idx);
+            }
+            let val_t = self.lower_expr(value_expr)?;
+            if val_t
+                .data
+                .iter()
+                .any(|v| !v.as_const().is_some_and(f64::is_finite))
+            {
+                restore_plates(self, saved);
+                return Ok(false);
+            }
+            let mu_t = self.lower_expr(mu_expr)?;
+            let pair = [val_t, mu_t];
+            let (dims, shape) = broadcast_shape(&pair)?;
+            let total_inner: usize = shape
+                .iter()
+                .product::<usize>()
+                .max(usize::from(shape.is_empty()));
+            if total_outer == 1 && total_inner < 2 {
+                restore_plates(self, saved);
+                return Ok(false);
+            }
+            for inner_flat in 0..total_inner {
+                let y_val = index_broadcast(&pair[0], &dims, &shape, inner_flat)?;
+                let Some(yv) = y_val.as_const().filter(|v| v.is_finite()) else {
+                    restore_plates(self, saved);
+                    return Ok(false);
+                };
+                let mu_val = index_broadcast(&pair[1], &dims, &shape, inner_flat)?;
+                let FgVal::Pure(mu_e) = mu_val else {
+                    restore_plates(self, saved);
+                    return Ok(false);
+                };
+                let mut const_acc = 0.0_f64;
+                scratch_slots.clear();
+                scratch_residual.clear();
+                if !decompose_affine_expr(
+                    &mu_e,
+                    1.0,
+                    &mut const_acc,
+                    &mut scratch_slots,
+                    &mut scratch_residual,
+                    512,
+                ) || !const_acc.is_finite()
+                {
+                    restore_plates(self, saved);
+                    return Ok(false);
+                }
+                let adj_y = yv - const_acc;
+                if !adj_y.is_finite() {
+                    restore_plates(self, saved);
+                    return Ok(false);
+                }
+                // Coalesce duplicate slots in this row.
+                scratch_slots.sort_unstable_by_key(|&(s, _)| s);
+                let mut coalesced: Vec<(usize, f64)> = Vec::with_capacity(scratch_slots.len());
+                for &(s, c) in &scratch_slots {
+                    if let Some(last) = coalesced.last_mut()
+                        && last.0 == s
+                    {
+                        last.1 += c;
+                    } else {
+                        coalesced.push((s, c));
+                    }
+                }
+                coalesced.retain(|&(_, c)| c != 0.0);
+                if coalesced.iter().any(|&(_, c)| !c.is_finite()) {
+                    restore_plates(self, saved);
+                    return Ok(false);
+                }
+                match &expected_residual {
+                    None => expected_residual = Some(scratch_residual.clone()),
+                    Some(exp_res) => {
+                        if !residual_terms_equal(exp_res, &scratch_residual) {
+                            restore_plates(self, saved);
+                            return Ok(false);
+                        }
+                    }
+                }
+                for &(s, _) in &coalesced {
+                    all_slots.insert(s);
+                }
+                ys.push(adj_y);
+                row_terms.push(coalesced);
+            }
+        }
+        restore_plates(self, saved);
+
+        let n = ys.len();
+        if n < 2 || all_slots.is_empty() {
+            return Ok(false);
+        }
+
+        // Promote any non-Gaussian scalar intercept slot (coefficient == 1.0 in every row,
+        // e.g. `Intercept ~ student_t(...)` in `pdb_diamonds`) into `OffsetKind::Scalar`
+        // provided at least one regression column remains, so both Stage-0/Schur and
+        // Woodbury blocks see only the Gaussian regression design columns.
+        let mut unit_counts: BTreeMap<usize, usize> = BTreeMap::new();
+        for terms in &row_terms {
+            for &(s, c) in terms {
+                if c.to_bits() == 1.0_f64.to_bits() {
+                    *unit_counts.entry(s).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut offset_slots: Vec<usize> = all_slots
+            .iter()
+            .copied()
+            .filter(|s| {
+                self.non_normal_slots.contains(s) && unit_counts.get(s).copied().unwrap_or(0) == n
+            })
+            .collect();
+        if offset_slots.len() >= all_slots.len() {
+            offset_slots.clear();
+        }
+        let offset_slot_set: BTreeSet<usize> = offset_slots.iter().copied().collect();
+        let col_slots: Vec<usize> = all_slots
+            .into_iter()
+            .filter(|s| !offset_slot_set.contains(s))
+            .collect();
+        let p = col_slots.len();
+        if p == 0 {
+            return Ok(false);
+        }
+        let Some(design_elems) = n.checked_mul(p) else {
+            return Ok(false);
+        };
+        if design_elems > MAX_LINEAR_GAUSSIAN_DESIGN_ELEMS {
+            return Ok(false);
+        }
+
+        let slot_to_col: BTreeMap<usize, usize> =
+            col_slots.iter().enumerate().map(|(j, &s)| (s, j)).collect();
+        // Sparsity guard: avoid densifying sparse crossed-effects or group-indexed indicator
+        // designs (e.g. `200 x 100` with 2 nonzeros/row) into dense `LinearGaussian` matrices,
+        // which would obscure diagonal/block-arrowhead Schur structure and slow compilation.
+        let mut nnz = 0usize;
+        let mut max_row_nnz = 0usize;
+        for terms in &row_terms {
+            let row_nnz = terms
+                .iter()
+                .filter(|&&(s, _)| slot_to_col.contains_key(&s))
+                .count();
+            nnz += row_nnz;
+            max_row_nnz = max_row_nnz.max(row_nnz);
+        }
+        if (p >= 2 && max_row_nnz <= 1) || nnz.saturating_mul(4) < design_elems {
+            return Ok(false);
+        }
+
+        let mut design = vec![0.0_f64; design_elems];
+        for (r, terms) in row_terms.iter().enumerate() {
+            let row = &mut design[r * p..(r + 1) * p];
+            for &(s, c) in terms {
+                if let Some(&j) = slot_to_col.get(&s) {
+                    row[j] += c;
+                }
+            }
+        }
+
+        let mut offset_expr_terms: Vec<Expr> = Vec::new();
+        for s in offset_slots {
+            offset_expr_terms.push(Expr::slot(s));
+        }
+        if let Some(res) = expected_residual {
+            for (scale, e) in res {
+                if scale.to_bits() == 1.0_f64.to_bits() {
+                    offset_expr_terms.push(e);
+                } else if scale.to_bits() == (-1.0_f64).to_bits() {
+                    offset_expr_terms.push(-e);
+                } else if scale != 0.0 {
+                    offset_expr_terms.push(Expr::c(scale) * e);
+                }
+            }
+        }
+
+        let mut args: Vec<Expr> = col_slots.into_iter().map(Expr::slot).collect();
+        let offset = if offset_expr_terms.is_empty() {
+            OffsetKind::None
+        } else {
+            args.push(sum_pure_exprs(offset_expr_terms));
+            OffsetKind::Scalar
+        };
+        args.push(sig_e);
+
+        let spec = LinearGaussianSpec {
+            y: ys,
+            design,
+            n,
+            p,
+            offset,
+            noise: NoiseKind::SharedSigma,
+            hoisted: None,
+        };
+        let label = self.next_label("linear_gaussian");
+        self.fg
+            .add_factor(label, IrFactorKind::LinearGaussian(Box::new(spec)), &args)
+            .map_err(|e| format!("add LinearGaussian factor: {e}"))?;
+        Ok(true)
     }
 
     /// Recursively splits additive `Potential` expressions so every `normal_lpdf(x, mu, sig)`
@@ -2063,6 +2361,204 @@ impl FgLowerCtx<'_> {
                 }
                 Ok(())
             }
+            DistFamily::HalfStudentT if args_t.len() == 2 => {
+                let all = [val_t, args_t.remove(0), args_t.remove(0)];
+                let (dims, shape) = broadcast_shape(&all)?;
+                let total: usize = shape
+                    .iter()
+                    .product::<usize>()
+                    .max(usize::from(shape.is_empty()));
+                for flat in 0..total {
+                    let x = index_broadcast(&all[0], &dims, &shape, flat)?;
+                    let nu = index_broadcast(&all[1], &dims, &shape, flat)?;
+                    let sig = index_broadcast(&all[2], &dims, &shape, flat)?;
+                    match (x, nu, sig) {
+                        (FgVal::Pure(xe), FgVal::Pure(ne), FgVal::Pure(se)) => {
+                            let guard = positive_support_half_norm_expr(&xe);
+                            let label = self.next_label("half_student_t");
+                            self.fg
+                                .add_factor(
+                                    label,
+                                    IrFactorKind::StudentT,
+                                    &[xe, ne, Expr::c(0.0), se],
+                                )
+                                .map_err(|e| format!("add HalfStudentT factor: {e}"))?;
+                            self.emit_expr_factor("half_student_t_norm", &FgVal::Pure(guard))?;
+                        }
+                        (x, nu, sig) => {
+                            let mut deps = BTreeSet::new();
+                            x.collect_slots(&mut deps);
+                            nu.collect_slots(&mut deps);
+                            sig.collect_slots(&mut deps);
+                            self.emit_opaque_deps("half_student_t", &deps)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            DistFamily::HalfCauchy if args_t.len() == 1 => {
+                let all = [val_t, args_t.remove(0)];
+                let (dims, shape) = broadcast_shape(&all)?;
+                let total: usize = shape
+                    .iter()
+                    .product::<usize>()
+                    .max(usize::from(shape.is_empty()));
+                for flat in 0..total {
+                    let x = index_broadcast(&all[0], &dims, &shape, flat)?;
+                    let sig = index_broadcast(&all[1], &dims, &shape, flat)?;
+                    match (x, sig) {
+                        (FgVal::Pure(xe), FgVal::Pure(se)) => {
+                            let guard = positive_support_half_norm_expr(&xe);
+                            let label = self.next_label("half_cauchy");
+                            self.fg
+                                .add_factor(label, IrFactorKind::Cauchy, &[xe, Expr::c(0.0), se])
+                                .map_err(|e| format!("add HalfCauchy factor: {e}"))?;
+                            self.emit_expr_factor("half_cauchy_norm", &FgVal::Pure(guard))?;
+                        }
+                        (x, sig) => {
+                            let mut deps = BTreeSet::new();
+                            x.collect_slots(&mut deps);
+                            sig.collect_slots(&mut deps);
+                            self.emit_opaque_deps("half_cauchy", &deps)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            DistFamily::Gamma if args_t.len() == 2 => {
+                let all = [val_t, args_t.remove(0), args_t.remove(0)];
+                let (dims, shape) = broadcast_shape(&all)?;
+                let total: usize = shape
+                    .iter()
+                    .product::<usize>()
+                    .max(usize::from(shape.is_empty()));
+                for flat in 0..total {
+                    let x = index_broadcast(&all[0], &dims, &shape, flat)?;
+                    let alpha = index_broadcast(&all[1], &dims, &shape, flat)?;
+                    let beta = index_broadcast(&all[2], &dims, &shape, flat)?;
+                    match (x, alpha, beta) {
+                        (FgVal::Pure(xe), FgVal::Pure(ae), FgVal::Pure(be)) => {
+                            let witness = positive_support_witness_expr(&[&xe, &ae, &be]);
+                            let label = self.next_label("gamma");
+                            self.fg
+                                .add_factor(label, IrFactorKind::Gamma, &[xe, ae, be])
+                                .map_err(|e| format!("add Gamma factor: {e}"))?;
+                            if let Some(w) = witness {
+                                self.emit_expr_factor("gamma_support", &FgVal::Pure(w))?;
+                            }
+                        }
+                        (x, alpha, beta) => {
+                            let mut deps = BTreeSet::new();
+                            x.collect_slots(&mut deps);
+                            alpha.collect_slots(&mut deps);
+                            beta.collect_slots(&mut deps);
+                            self.emit_opaque_deps("gamma", &deps)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            DistFamily::InvGamma if args_t.len() == 2 => {
+                let all = [val_t, args_t.remove(0), args_t.remove(0)];
+                let (dims, shape) = broadcast_shape(&all)?;
+                let total: usize = shape
+                    .iter()
+                    .product::<usize>()
+                    .max(usize::from(shape.is_empty()));
+                for flat in 0..total {
+                    let x = index_broadcast(&all[0], &dims, &shape, flat)?;
+                    let alpha = index_broadcast(&all[1], &dims, &shape, flat)?;
+                    let beta = index_broadcast(&all[2], &dims, &shape, flat)?;
+                    match (x, alpha, beta) {
+                        (FgVal::Pure(xe), FgVal::Pure(ae), FgVal::Pure(be)) => {
+                            let witness = positive_support_witness_expr(&[&xe, &ae, &be]);
+                            let label = self.next_label("inv_gamma");
+                            self.fg
+                                .add_factor(label, IrFactorKind::InvGamma, &[xe, ae, be])
+                                .map_err(|e| format!("add InvGamma factor: {e}"))?;
+                            if let Some(w) = witness {
+                                self.emit_expr_factor("inv_gamma_support", &FgVal::Pure(w))?;
+                            }
+                        }
+                        (x, alpha, beta) => {
+                            let mut deps = BTreeSet::new();
+                            x.collect_slots(&mut deps);
+                            alpha.collect_slots(&mut deps);
+                            beta.collect_slots(&mut deps);
+                            self.emit_opaque_deps("inv_gamma", &deps)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            DistFamily::Beta if args_t.len() == 2 => {
+                let all = [val_t, args_t.remove(0), args_t.remove(0)];
+                let (dims, shape) = broadcast_shape(&all)?;
+                let total: usize = shape
+                    .iter()
+                    .product::<usize>()
+                    .max(usize::from(shape.is_empty()));
+                for flat in 0..total {
+                    let x = index_broadcast(&all[0], &dims, &shape, flat)?;
+                    let a = index_broadcast(&all[1], &dims, &shape, flat)?;
+                    let b = index_broadcast(&all[2], &dims, &shape, flat)?;
+                    match (x, a, b) {
+                        (FgVal::Pure(xe), FgVal::Pure(ae), FgVal::Pure(be)) => {
+                            let one_minus_x = Expr::c(1.0) - xe.clone();
+                            let witness =
+                                positive_support_witness_expr(&[&xe, &one_minus_x, &ae, &be]);
+                            let label = self.next_label("beta");
+                            self.fg
+                                .add_factor(label, IrFactorKind::Beta, &[xe, ae, be])
+                                .map_err(|e| format!("add Beta factor: {e}"))?;
+                            if let Some(w) = witness {
+                                self.emit_expr_factor("beta_support", &FgVal::Pure(w))?;
+                            }
+                        }
+                        (x, a, b) => {
+                            let mut deps = BTreeSet::new();
+                            x.collect_slots(&mut deps);
+                            a.collect_slots(&mut deps);
+                            b.collect_slots(&mut deps);
+                            self.emit_opaque_deps("beta", &deps)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            DistFamily::LogNormal if args_t.len() == 2 => {
+                let all = [val_t, args_t.remove(0), args_t.remove(0)];
+                let (dims, shape) = broadcast_shape(&all)?;
+                let total: usize = shape
+                    .iter()
+                    .product::<usize>()
+                    .max(usize::from(shape.is_empty()));
+                for flat in 0..total {
+                    let x = index_broadcast(&all[0], &dims, &shape, flat)?;
+                    let mu = index_broadcast(&all[1], &dims, &shape, flat)?;
+                    let sig = index_broadcast(&all[2], &dims, &shape, flat)?;
+                    match (x, mu, sig) {
+                        (FgVal::Pure(xe), FgVal::Pure(me), FgVal::Pure(se)) => {
+                            let witness = positive_support_witness_expr(&[&xe, &se]);
+                            let label = self.next_label("log_normal");
+                            self.fg
+                                .add_factor(label, IrFactorKind::LogNormal, &[xe, me, se])
+                                .map_err(|e| format!("add LogNormal factor: {e}"))?;
+                            if let Some(w) = witness {
+                                self.emit_expr_factor("log_normal_support", &FgVal::Pure(w))?;
+                            }
+                        }
+                        (x, mu, sig) => {
+                            let mut deps = BTreeSet::new();
+                            x.collect_slots(&mut deps);
+                            mu.collect_slots(&mut deps);
+                            sig.collect_slots(&mut deps);
+                            self.emit_opaque_deps("log_normal", &deps)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
             _ => {
                 let mut deps = BTreeSet::new();
                 for v in &val_t.data {
@@ -2187,6 +2683,165 @@ fn collapse_tensor_to_opaque(t: &FgTensor) -> FgTensor {
 
 fn assert_finite_expr(e: Expr) -> Expr {
     (e.abs() + Expr::c(1.0)).apply(UnOp::AssertPosFinite)
+}
+
+/// `+ln(2)` half-distribution normalizing constant paired with a strict positivity witness
+/// (`AssertPosFinite`) whenever `x` is not statically a positive finite constant.
+fn positive_support_half_norm_expr(x: &Expr) -> Expr {
+    if x.as_const().is_some_and(|c| c > 0.0 && c.is_finite()) {
+        Expr::c(LN_2)
+    } else {
+        Expr::c(LN_2) + x.clone().apply(UnOp::AssertPosFinite)
+    }
+}
+
+/// Sums `AssertPosFinite` positivity witnesses for every operand that is not statically a
+/// strictly positive finite constant, returning `None` when all operands are statically positive.
+fn positive_support_witness_expr(exprs: &[&Expr]) -> Option<Expr> {
+    let witnesses: Vec<Expr> = exprs
+        .iter()
+        .filter(|e| !e.as_const().is_some_and(|c| c > 0.0 && c.is_finite()))
+        .map(|e| (*e).clone().apply(UnOp::AssertPosFinite))
+        .collect();
+    if witnesses.is_empty() {
+        None
+    } else {
+        Some(sum_pure_exprs(witnesses))
+    }
+}
+
+/// Unwinds nested `Gather` nodes to find the base `VarId` targeted by a `Dist` factor.
+fn extract_root_var_ref(
+    density: &Density<numenomics_model::Constrained>,
+    mut expr_id: ExprId,
+) -> Option<VarId> {
+    loop {
+        match &density.exprs.get(expr_id)?.kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => return Some(*vid),
+            ExprKind::Gather { source, .. } => expr_id = *source,
+            _ => return None,
+        }
+    }
+}
+
+/// Returns `true` iff `root` transitively references any `Atom::PlateIndex(d)` in `plates`.
+fn expr_uses_any_plate(
+    density: &Density<numenomics_model::Constrained>,
+    root: ExprId,
+    plates: &[DimId],
+) -> bool {
+    let mut stack = vec![root];
+    let mut visited = BTreeSet::new();
+    while let Some(eid) = stack.pop() {
+        if !visited.insert(eid) {
+            continue;
+        }
+        let Some(node) = density.exprs.get(eid) else {
+            continue;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(d),
+                ..
+            } => {
+                if plates.contains(d) {
+                    return true;
+                }
+            }
+            ExprKind::Atom { .. } => {}
+            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+                stack.extend(args.iter().copied());
+            }
+            ExprKind::Reduce { arg, .. } => stack.push(*arg),
+            ExprKind::Gather { source, index, .. } => {
+                stack.push(*source);
+                stack.push(*index);
+            }
+            ExprKind::Contract { inputs, .. } => {
+                stack.extend(inputs.iter().map(|(e, _)| *e));
+            }
+            ExprKind::Scan { init, body, .. } => {
+                stack.push(*init);
+                stack.push(*body);
+            }
+            ExprKind::LinOp(lo) => lo.collect_exprs(&mut stack),
+        }
+    }
+    false
+}
+
+/// Decomposes an `Expr` into `const_acc + sum_k coeff_k * Slot(k) + sum_m scale_m * residual_m`.
+fn decompose_affine_expr(
+    expr: &Expr,
+    scale: f64,
+    const_acc: &mut f64,
+    slots: &mut Vec<(usize, f64)>,
+    residual: &mut Vec<(f64, Expr)>,
+    depth_left: usize,
+) -> bool {
+    if depth_left == 0 || !scale.is_finite() {
+        return false;
+    }
+    if scale == 0.0 {
+        return true;
+    }
+    match expr {
+        Expr::Const(c) => {
+            if !c.is_finite() {
+                return false;
+            }
+            *const_acc += scale * c;
+            true
+        }
+        Expr::Slot(s) => {
+            slots.push((*s, scale));
+            true
+        }
+        Expr::Hole => false,
+        Expr::Un(UnOp::Neg, a) => {
+            decompose_affine_expr(a, -scale, const_acc, slots, residual, depth_left - 1)
+        }
+        Expr::Bin(BinOp::Add, a, b) => {
+            decompose_affine_expr(a, scale, const_acc, slots, residual, depth_left - 1)
+                && decompose_affine_expr(b, scale, const_acc, slots, residual, depth_left - 1)
+        }
+        Expr::Bin(BinOp::Sub, a, b) => {
+            decompose_affine_expr(a, scale, const_acc, slots, residual, depth_left - 1)
+                && decompose_affine_expr(b, -scale, const_acc, slots, residual, depth_left - 1)
+        }
+        Expr::Bin(BinOp::Mul, a, b) => {
+            if let Some(c) = a.as_const().filter(|v| v.is_finite()) {
+                decompose_affine_expr(b, scale * c, const_acc, slots, residual, depth_left - 1)
+            } else if let Some(c) = b.as_const().filter(|v| v.is_finite()) {
+                decompose_affine_expr(a, scale * c, const_acc, slots, residual, depth_left - 1)
+            } else {
+                residual.push((scale, expr.clone()));
+                true
+            }
+        }
+        Expr::Bin(BinOp::Div, a, b) => {
+            if let Some(c) = b.as_const().filter(|v| *v != 0.0 && v.is_finite()) {
+                decompose_affine_expr(a, scale / c, const_acc, slots, residual, depth_left - 1)
+            } else {
+                residual.push((scale, expr.clone()));
+                true
+            }
+        }
+        _ => {
+            residual.push((scale, expr.clone()));
+            true
+        }
+    }
+}
+
+fn residual_terms_equal(a: &[(f64, Expr)], b: &[(f64, Expr)]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|((sa, ea), (sb, eb))| {
+            sa.to_bits() == sb.to_bits() && expr_eq_bounded(ea, eb, 128)
+        })
 }
 
 fn fg_un(v: FgVal, f: impl FnOnce(Expr) -> Expr) -> FgVal {
@@ -3113,6 +3768,7 @@ mod tests {
             vars,
             plate_indices: BTreeMap::from([(d_obs, 2)]),
             unit_u_tensors: BTreeMap::new(),
+            non_normal_slots: BTreeSet::new(),
             has_log_sum_exp: false,
             fg: &mut fg,
             factor_counter: 0,
@@ -3173,5 +3829,379 @@ mod tests {
                 .unwrap_err()
                 .contains("not found")
         );
+    }
+
+    fn bind_num(src: &str, data: &BoundData) -> (crate::ReducedPosterior, ModelGraph) {
+        let reg = numenomics_syntax::ModuleRegistry::new();
+        let model = numenomics_syntax::compile_source(src, &reg, None).expect("compile .num");
+        let plan =
+            crate::compile_plan(&model, crate::CompileOptions::default()).expect("compile_plan");
+        let post = crate::ReducedPosterior::bind(plan, data).expect("bind posterior");
+        let mg = post
+            .build_model_graph(data, "num")
+            .expect("build_model_graph");
+        (post, mg)
+    }
+
+    fn assert_mg_parity(post: &crate::ReducedPosterior, mg: &ModelGraph, probes: &[Vec<f64>]) {
+        use numenomics_ir::DensityScratch;
+        use numenomics_model::{Outcome, Posterior};
+
+        let cd = mg.compile_density().expect("compile_density");
+        let mut sc = DensityScratch::default();
+        let mut eval = post.evaluator();
+        for q in probes {
+            let mut g_post = vec![0.0; q.len()];
+            let Outcome::Finite(lp_post) = eval.value_grad(q, &mut g_post) else {
+                panic!("posterior eval failed at {q:?}");
+            };
+            let mut g_cd = vec![0.0; q.len()];
+            let lp_cd = cd.log_density_grad(q, &mut g_cd, &mut sc);
+            assert!(
+                (lp_cd - lp_post).abs() < 1e-12 * (1.0 + lp_post.abs()),
+                "CompiledDensity logp mismatch at {q:?}: cd={lp_cd} post={lp_post}"
+            );
+            for (i, (&a, &b)) in g_cd.iter().zip(&g_post).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-11 * (1.0 + b.abs()),
+                    "CompiledDensity grad[{i}] mismatch at {q:?}: cd={a} post={b}"
+                );
+            }
+            let mut g_fg = vec![0.0; q.len()];
+            let lp_fg = mg
+                .graph
+                .eval_log_density_grad(q, &mut g_fg)
+                .expect("FactorGraph eval_log_density_grad");
+            assert!(
+                (lp_fg - lp_post).abs() < 1e-12 * (1.0 + lp_post.abs()),
+                "FactorGraph logp mismatch at {q:?}: fg={lp_fg} post={lp_post}"
+            );
+            for (i, (&a, &b)) in g_fg.iter().zip(&g_post).enumerate() {
+                assert!(
+                    (a - b).abs() < 1e-11 * (1.0 + b.abs()),
+                    "FactorGraph grad[{i}] mismatch at {q:?}: fg={a} post={b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn half_and_positive_scalar_priors_lower_to_l2_with_exact_parity() {
+        let src = r"
+model all_priors {
+    s_t: positive ~ half_student_t(3.0, 10.0)
+    s_c: positive ~ half_cauchy(5.0)
+    g: positive ~ gamma(2.5, 1.7)
+    ig: positive ~ inv_gamma(3.0, 2.0)
+    p: unit ~ beta(2.0, 4.0)
+    ln: positive ~ log_normal(0.5, 0.75)
+}
+";
+        let (post, mg) = bind_num(src, &BoundData::new());
+        assert_eq!(mg.lift_level, numenomics_ir::LiftLevel::L2);
+        assert!(!mg.graph.has_opaque());
+        assert_eq!(
+            mg.density_audit_provenance(false),
+            numenomics_ir::DensityAuditProvenance::DirectFromGraph
+        );
+        assert_mg_parity(
+            &post,
+            &mg,
+            &[
+                vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                vec![-0.7, 0.4, -0.2, 0.9, -1.1, 0.3],
+                vec![1.3, -1.2, 0.8, -0.6, 0.7, -0.9],
+            ],
+        );
+
+        // Negative controls on support: unconstrained `x: real` with ALL SIX newly lowered
+        // scalar priors must evaluate to `-inf` (never `NaN` or finite) outside their support
+        // in both `FactorGraph::eval_log_density` and `FactorGraph::eval_log_density_grad`,
+        // matching `ReducedPosterior`.
+        let oos_cases: &[(&str, &[f64], &[f64])] = &[
+            (
+                "model unc_half_t { x: real ~ half_student_t(3.0, 10.0) }",
+                &[-2.0, 0.0],
+                &[0.5, 2.5],
+            ),
+            (
+                "model unc_half_c { x: real ~ half_cauchy(5.0) }",
+                &[-1.5, 0.0],
+                &[0.4, 3.0],
+            ),
+            (
+                "model unc_gamma1 { x: real ~ gamma(1.0, 2.0) }",
+                &[-0.7, 0.0],
+                &[0.5, 2.0],
+            ),
+            (
+                "model unc_gamma2 { x: real ~ gamma(2.5, 1.7) }",
+                &[-0.7, 0.0],
+                &[0.5, 2.0],
+            ),
+            (
+                "model unc_inv_gamma { x: real ~ inv_gamma(2.0, 1.0) }",
+                &[-0.7, 0.0],
+                &[0.5, 2.0],
+            ),
+            (
+                "model unc_beta1 { x: real ~ beta(1.0, 1.0) }",
+                &[-0.3, 0.0, 1.0, 1.5],
+                &[0.25, 0.75],
+            ),
+            (
+                "model unc_beta2 { x: real ~ beta(2.0, 4.0) }",
+                &[-0.3, 0.0, 1.0, 1.5],
+                &[0.25, 0.75],
+            ),
+            (
+                "model unc_log_norm { x: real ~ log_normal(0.0, 1.0) }",
+                &[-0.7, 0.0],
+                &[0.5, 2.0],
+            ),
+        ];
+        for &(case_src, bad_xs, good_xs) in oos_cases {
+            let (u_post, u_mg) = bind_num(case_src, &BoundData::new());
+            assert_eq!(u_mg.lift_level, numenomics_ir::LiftLevel::L2);
+            let mut u_eval = numenomics_model::Posterior::evaluator(&u_post);
+            for &bad_x in bad_xs {
+                let lp_fg = u_mg
+                    .graph
+                    .eval_log_density(&[bad_x])
+                    .expect("eval_log_density");
+                assert!(
+                    !lp_fg.is_finite(),
+                    "{case_src}: eval_log_density at {bad_x} must be non-finite (outside support), got {lp_fg}"
+                );
+                let mut g_fg = [1.0];
+                let lp_fg_g = u_mg
+                    .graph
+                    .eval_log_density_grad(&[bad_x], &mut g_fg)
+                    .expect("eval_log_density_grad");
+                assert!(
+                    !lp_fg_g.is_finite(),
+                    "{case_src}: eval_log_density_grad at {bad_x} must be non-finite (outside support), got {lp_fg_g}"
+                );
+                assert_eq!(g_fg[0], 0.0, "{case_src}: out-of-support grad must be 0.0");
+                if let Ok(u_cd) = u_mg.compile_density() {
+                    let mut sc = numenomics_ir::DensityScratch::default();
+                    let mut g_cd = [1.0];
+                    let lp_cd = u_cd.log_density_grad(&[bad_x], &mut g_cd, &mut sc);
+                    assert_eq!(
+                        lp_cd,
+                        f64::NEG_INFINITY,
+                        "{case_src}: CompiledDensity at {bad_x} must return -inf, got {lp_cd}"
+                    );
+                }
+                let mut g_post = [0.0];
+                assert!(
+                    matches!(
+                        u_eval.value_grad(&[bad_x], &mut g_post),
+                        numenomics_model::Outcome::OutsideSupport
+                    ),
+                    "{case_src}: ReducedPosterior must be OutsideSupport at {bad_x}"
+                );
+            }
+            for &good_x in good_xs {
+                let mut g_fg = [0.0];
+                let lp_fg = u_mg
+                    .graph
+                    .eval_log_density_grad(&[good_x], &mut g_fg)
+                    .expect("in-support fg eval");
+                let mut g_post = [0.0];
+                let numenomics_model::Outcome::Finite(lp_post) =
+                    u_eval.value_grad(&[good_x], &mut g_post)
+                else {
+                    panic!("{case_src}: expected Finite at {good_x}");
+                };
+                assert!(
+                    (lp_fg - lp_post).abs() < 1e-12 * (1.0 + lp_post.abs()),
+                    "{case_src} lp mismatch at {good_x}: fg={lp_fg} post={lp_post}"
+                );
+                assert!(
+                    (g_fg[0] - g_post[0]).abs() < 1e-11 * (1.0 + g_post[0].abs()),
+                    "{case_src} grad mismatch at {good_x}: fg={} post={}",
+                    g_fg[0],
+                    g_post[0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn linear_regression_patterns_emit_hoistable_linear_gaussian_and_fallback_cleanly() {
+        let n = 40_usize;
+        let k = 6_usize;
+        let xc: Vec<f64> = (0..n * k)
+            .map(|idx| (((idx * 7 + 3) as f64) * 0.19).sin())
+            .collect();
+        let y: Vec<f64> = (0..n).map(|i| 7.5 + ((i as f64) * 0.13).cos()).collect();
+        let data = BoundData::new()
+            .with_dim("N", n)
+            .with_dim("Kc", k)
+            .with_reals("Xc", xc)
+            .with_reals("Y", y);
+
+        // 1. Diamonds pattern: `Intercept ~ student_t`, `sigma ~ half_student_t`, `mu = Intercept + Xc @ b`.
+        let diamonds_src = r"
+model diamonds_unit[N, Kc](Xc: real[N, Kc], Y: real[N]) {
+    b: real[Kc] ~ normal(0.0, 1.0)
+    Intercept ~ student_t(3.0, 8.0, 10.0)
+    sigma: positive ~ half_student_t(3.0, 10.0)
+    mu = Intercept + Xc @ b
+    plate i in N {
+        observe Y[i] ~ normal(mu[i], sigma)
+    }
+}
+";
+        let (post, mg) = bind_num(diamonds_src, &data);
+        assert_eq!(mg.lift_level, numenomics_ir::LiftLevel::L2);
+        assert_eq!(mg.hoisted_linear_predictors, 1);
+        let lg_specs: Vec<&LinearGaussianSpec> = mg
+            .graph
+            .factors()
+            .iter()
+            .filter_map(|f| match &f.kind {
+                IrFactorKind::LinearGaussian(s) => Some(s.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lg_specs.len(), 1);
+        assert_eq!(lg_specs[0].n, n);
+        assert_eq!(
+            lg_specs[0].p, k,
+            "student_t Intercept promoted to Scalar offset"
+        );
+        assert_eq!(lg_specs[0].offset, OffsetKind::Scalar);
+        assert_eq!(mg.schur_blocks.len(), 1);
+        assert_eq!(mg.schur_blocks[0].elim_coords.len(), k);
+        assert!(mg.schur_blocks[0].sparse_prec_exprs.is_some());
+        assert_mg_parity(
+            &post,
+            &mg,
+            &[vec![0.1, -0.2, 0.3, -0.4, 0.2, -0.1, 7.6, -1.5]],
+        );
+
+        // 2. Gaussian intercept + inline `dot(Xc[i], b)`: intercept stays in design (`p = k + 1`).
+        let gauss_int_src = r"
+model gauss_int[N, Kc](Xc: real[N, Kc], Y: real[N]) {
+    alpha ~ normal(0.0, 5.0)
+    b: real[Kc] ~ normal(0.0, 1.0)
+    sigma: positive ~ half_normal(2.0)
+    plate i in N {
+        observe Y[i] ~ normal(alpha + dot(Xc[i], b), sigma)
+    }
+}
+";
+        let (post2, mg2) = bind_num(gauss_int_src, &data);
+        assert_eq!(mg2.hoisted_linear_predictors, 1);
+        let lg2 = mg2
+            .graph
+            .factors()
+            .iter()
+            .find_map(|f| match &f.kind {
+                IrFactorKind::LinearGaussian(s) => Some(s.as_ref()),
+                _ => None,
+            })
+            .expect("LinearGaussian factor");
+        assert_eq!(lg2.p, k + 1);
+        assert_eq!(lg2.offset, OffsetKind::None);
+        assert_mg_parity(
+            &post2,
+            &mg2,
+            &[vec![7.2, 0.1, -0.2, 0.3, -0.1, 0.2, -0.3, -0.8]],
+        );
+
+        // 3. Nonlinear scalar offset `mu = exp(log_alpha) + Xc @ b` with `half_cauchy` noise.
+        let vec_offset_src = r"
+model vec_offset[N, Kc](Xc: real[N, Kc], Y: real[N]) {
+    b: real[Kc] ~ normal(0.0, 1.0)
+    log_alpha ~ normal(0.0, 2.0)
+    sigma: positive ~ half_cauchy(5.0)
+    mu = exp(log_alpha) + Xc @ b
+    plate i in N {
+        observe Y[i] ~ normal(mu[i], sigma)
+    }
+}
+";
+        let (post3, mg3) = bind_num(vec_offset_src, &data);
+        assert_eq!(mg3.hoisted_linear_predictors, 1);
+        let lg3 = mg3
+            .graph
+            .factors()
+            .iter()
+            .find_map(|f| match &f.kind {
+                IrFactorKind::LinearGaussian(s) => Some(s.as_ref()),
+                _ => None,
+            })
+            .expect("LinearGaussian factor");
+        assert_eq!(lg3.p, k);
+        assert_eq!(lg3.offset, OffsetKind::Scalar);
+        assert_mg_parity(
+            &post3,
+            &mg3,
+            &[vec![0.2, -0.1, 0.3, -0.2, 0.1, -0.3, 1.2, -0.5]],
+        );
+
+        // 4. Fallback control: nonlinear mean `sin(dot(Xc[i], b))` must not emit LinearGaussian
+        //    and must still match `ReducedPosterior` exactly.
+        let nonlin_src = r"
+model nonlin_reg[N, Kc](Xc: real[N, Kc], Y: real[N]) {
+    b: real[Kc] ~ normal(0.0, 1.0)
+    sigma: positive ~ half_normal(2.0)
+    plate i in N {
+        observe Y[i] ~ normal(sin(dot(Xc[i], b)), sigma)
+    }
+}
+";
+        let (post4, mg4) = bind_num(nonlin_src, &data);
+        assert_eq!(mg4.hoisted_linear_predictors, 0);
+        assert_mg_parity(&post4, &mg4, &[vec![0.2, -0.1, 0.3, -0.2, 0.1, -0.3, -0.4]]);
+
+        // 5. Sparsity guard: sparse crossed-effects design (`200 x 100`, 2 nonzeros/row -> 2% dense)
+        //    must stay sparse (0 `LinearGaussian` factors) so diagonal Schur blocks are preserved.
+        let crossed_src = r"
+model sparse_crossed[N, G1, G2](g1: index[G1][N], g2: index[G2][N], y: real[N]) {
+    a: real[G1] ~ normal(0.0, 1.0)
+    b: real[G2] ~ normal(0.0, 1.0)
+    sigma: positive ~ half_normal(2.0)
+    plate i in N {
+        observe y[i] ~ normal(a[g1[i]] + b[g2[i]], sigma)
+    }
+}
+";
+        let (nc, g1_len, g2_len) = (200_usize, 50_usize, 50_usize);
+        let g1_idx: Vec<usize> = (0..nc).map(|i| i % g1_len).collect();
+        let g2_idx: Vec<usize> = (0..nc).map(|i| (i * 7 + 3) % g2_len).collect();
+        let yc: Vec<f64> = (0..nc).map(|i| ((i as f64) * 0.23).sin()).collect();
+        let crossed_data = BoundData::new()
+            .with_dim("N", nc)
+            .with_dim("G1", g1_len)
+            .with_dim("G2", g2_len)
+            .with_indices("g1", &g1_idx)
+            .with_indices("g2", &g2_idx)
+            .with_reals("y", yc);
+        let (post5, mg5) = bind_num(crossed_src, &crossed_data);
+        assert_eq!(
+            mg5.hoisted_linear_predictors, 0,
+            "sparse 200x100 crossed-effects design must not densify into LinearGaussian"
+        );
+        assert!(
+            mg5.graph
+                .factors()
+                .iter()
+                .all(|f| !matches!(f.kind, IrFactorKind::LinearGaussian(_))),
+            "sparse crossed-effects design must keep scalar Normal factors"
+        );
+        assert!(
+            mg5.schur_blocks.iter().any(|b| b.is_diagonal),
+            "sparse crossed-effects design must preserve diagonal Schur blocks"
+        );
+        let q5: Vec<f64> = (0..mg5.dim)
+            .map(|i| 0.05 * ((i as f64) * 0.19).cos())
+            .collect();
+        assert_mg_parity(&post5, &mg5, &[q5]);
     }
 }
