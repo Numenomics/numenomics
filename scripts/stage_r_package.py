@@ -79,6 +79,29 @@ def _split_toml_sections(text: str) -> list[tuple[str | None, list[str]]]:
     return sections
 
 
+def _iter_dep_tables(data: dict, *, include_dev: bool = False) -> list[dict]:
+    """Return dependency tables across top-level and `[target.*]` sections."""
+    keys = ("dependencies", "build-dependencies", "dev-dependencies") if include_dev else (
+        "dependencies",
+        "build-dependencies",
+    )
+    dep_tables: list[dict] = []
+
+    for key in keys:
+        if isinstance(data.get(key), dict):
+            dep_tables.append(data[key])
+
+    targets = data.get("target")
+    if isinstance(targets, dict):
+        for target_cfg in targets.values():
+            if isinstance(target_cfg, dict):
+                for key in keys:
+                    if isinstance(target_cfg.get(key), dict):
+                        dep_tables.append(target_cfg[key])
+
+    return dep_tables
+
+
 def _extract_root_workspace_sections(
     root_cargo_toml: pathlib.Path,
     staged_crate_manifests: list[str],
@@ -94,12 +117,10 @@ def _extract_root_workspace_sections(
             for field, val in pkg.items():
                 if isinstance(val, dict) and val.get("workspace") is True:
                     used_pkg_fields.add(field)
-        for dep_key in ("dependencies", "build-dependencies"):
-            deps = data.get(dep_key, {})
-            if isinstance(deps, dict):
-                for dep_name, val in deps.items():
-                    if isinstance(val, dict) and val.get("workspace") is True:
-                        used_deps.add(dep_name)
+        for deps in _iter_dep_tables(data):
+            for dep_name, val in deps.items():
+                if isinstance(val, dict) and val.get("workspace") is True:
+                    used_deps.add(dep_name)
 
     text = root_cargo_toml.read_text(encoding="utf-8")
     sections = _split_toml_sections(text)
@@ -142,22 +163,8 @@ def _iter_path_deps(manifest_path: pathlib.Path) -> list[pathlib.Path]:
     """Return resolved directory paths for all local `[dependencies]` and `[build-dependencies]`."""
     data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
     base = manifest_path.parent
-    dep_tables: list[dict] = []
-
-    for key in ("dependencies", "build-dependencies"):
-        if isinstance(data.get(key), dict):
-            dep_tables.append(data[key])
-
-    targets = data.get("target")
-    if isinstance(targets, dict):
-        for target_cfg in targets.values():
-            if isinstance(target_cfg, dict):
-                for key in ("dependencies", "build-dependencies"):
-                    if isinstance(target_cfg.get(key), dict):
-                        dep_tables.append(target_cfg[key])
-
     paths: list[pathlib.Path] = []
-    for table in dep_tables:
+    for table in _iter_dep_tables(data):
         for spec in table.values():
             if isinstance(spec, dict) and "path" in spec:
                 paths.append((base / spec["path"]).resolve())
@@ -339,10 +346,7 @@ def _verify_staged_tree(
     # Static check: no Cargo.toml inside staged tree may escape `<out>/src/rust/workspace/`.
     for toml_file in sorted((out_dir / "src" / "rust").rglob("Cargo.toml")):
         data = tomllib.loads(toml_file.read_text(encoding="utf-8"))
-        for key in ("dependencies", "build-dependencies", "dev-dependencies"):
-            table = data.get(key)
-            if not isinstance(table, dict):
-                continue
+        for table in _iter_dep_tables(data, include_dev=True):
             for dep_name, spec in table.items():
                 if isinstance(spec, dict) and "path" in spec:
                     resolved = (toml_file.parent / spec["path"]).resolve()
