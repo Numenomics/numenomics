@@ -191,8 +191,9 @@ Built-in math & density (`*_lpdf`) kernels:
 ODE solvers:
   Symbolic user RHS: ode_rk45(y0, t0, ts) with |t, y| { ... }   (DOPRI5)
                      ode_bdf(y0, t0, ts) with |t, y| { ... }    (stiff TR-BDF2)
-  Built-in kernels:  ode_rk45_lotka_volterra(y0, t0, ts, theta[, rtol, atol, max_steps]),
-                     ode_rk45_sir, ode_rk45_one_comp_mm, ode_bdf_two_pool",
+  Built-in kernels:  ode_rk45_lotka_volterra, ode_rk45_sir, ode_rk45_one_comp_mm
+                       (y0, t0, ts, theta[, rtol, atol, max_steps]),
+                     ode_bdf_two_pool(y0, t0, ts, theta)",
     },
     DocTopic {
         name: "passes",

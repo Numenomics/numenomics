@@ -26,7 +26,7 @@ pub use expr::{
     ODE_BDF_TWO_POOL, ODE_BDF_USER_PREFIX, ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS,
     ODE_RK45_DEFAULT_RTOL, ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR,
     ODE_RK45_USER_PREFIX, PsdStatus, ReduceOp, ScanOutput, VEC_LIKE_KERNEL, is_ode_kernel,
-    parse_user_ode_kernel,
+    is_rk45_ode_kernel, parse_user_ode_kernel,
 };
 pub use factor::{
     BijectorKind, BijectorTerm, Bounds, DistFamily, DistModifier, Factor, FactorKind, FactorRole,

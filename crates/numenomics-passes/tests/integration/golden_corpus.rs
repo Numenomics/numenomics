@@ -1151,3 +1151,80 @@ fn gate10_golden_corpus_all_30_models() {
         "expected >= 4 verified certificates across corpus (HMM + 1D + MV + NonCenter), got {total_certs}"
     );
 }
+
+#[test]
+fn golden_corpus_rk45_sir_and_one_comp_mm_lower_to_compiled_density_with_ref_parity() {
+    use numenomics_model::Posterior;
+    use numenomics_passes::{BoundData, ReducedPosterior};
+
+    let reg = ModuleRegistry::new();
+
+    // 1. Golden corpus `sir_epidemic_ode` (0-parameter data-only ODE lowers cleanly & matches Ref)
+    let sir_model = compile_source(SRC_SIR_ODE, &reg, Some("sir_model")).expect("compile sir");
+    let sir_plan = compile_plan(&sir_model, CompileOptions::default()).expect("plan sir");
+    let sir_bound = BoundData::new()
+        .with_dim("Time", 4)
+        .with_reals("y_init", vec![762.0, 1.0, 0.0])
+        .with_reals("t0", vec![0.0])
+        .with_reals("ts", vec![1.0, 2.0, 3.0, 4.0])
+        .with_reals("theta", vec![2.0, 0.5, 763.0])
+        .with_ints("cases", vec![3, 8, 15, 30]);
+    let sir_data = DataEnv::new()
+        .with_dim("Time", 4)
+        .with_reals("y_init", vec![762.0, 1.0, 0.0])
+        .with_real("t0", 0.0)
+        .with_reals("ts", vec![1.0, 2.0, 3.0, 4.0])
+        .with_reals("theta", vec![2.0, 0.5, 763.0])
+        .with_ints("cases", vec![3, 8, 15, 30]);
+    let sir_post = ReducedPosterior::bind(sir_plan, &sir_bound).expect("bind sir_model");
+    let mut empty_grad = [];
+    let Outcome::Finite(sir_compiled) = sir_post.evaluator().value_grad(&[], &mut empty_grad)
+    else {
+        panic!("sir_model compiled finite");
+    };
+    let Outcome::Finite(sir_ref) =
+        RefInterpreter::new(&sir_model).eval_log_density(&sir_data, &ParamEnv::new())
+    else {
+        panic!("sir_model ref finite");
+    };
+    assert!(
+        (sir_compiled - sir_ref).abs() < 1e-8 * (1.0 + sir_ref.abs()),
+        "golden sir_model compiled={sir_compiled:.15} vs ref={sir_ref:.15}"
+    );
+
+    // 2. Golden corpus `pk_one_comp_mm_ode` lowers cleanly, matches Ref + FD gradient on `sigma`
+    let mm_model =
+        compile_source(SRC_PK_ONE_COMP_MM, &reg, Some("pk_one_comp_mm")).expect("compile mm");
+    let mm_plan = compile_plan(&mm_model, CompileOptions::default()).expect("plan mm");
+    let mm_bound = BoundData::new()
+        .with_dim("Time", 3)
+        .with_reals("y_init", vec![30.0, 0.0])
+        .with_reals("t0", vec![0.0])
+        .with_reals("ts", vec![0.5, 1.0, 2.0])
+        .with_reals("theta", vec![1.2, 5.0, 2.5])
+        .with_reals("obs", vec![10.0, 15.0, 18.0]);
+    let mm_data = DataEnv::new()
+        .with_dim("Time", 3)
+        .with_reals("y_init", vec![30.0, 0.0])
+        .with_real("t0", 0.0)
+        .with_reals("ts", vec![0.5, 1.0, 2.0])
+        .with_reals("theta", vec![1.2, 5.0, 2.5])
+        .with_reals("obs", vec![10.0, 15.0, 18.0]);
+    let mm_post = ReducedPosterior::bind(mm_plan, &mm_bound).expect("bind pk_one_comp_mm");
+    let q_mm = [0.25_f64.ln()];
+    let mut g_mm = [0.0];
+    let Outcome::Finite(mm_compiled) = mm_post.evaluator().value_grad(&q_mm, &mut g_mm) else {
+        panic!("pk_one_comp_mm compiled finite");
+    };
+    let (_, jac) = mm_post.forward_transform(&q_mm).expect("forward_transform");
+    let Outcome::Finite(mm_ref) = RefInterpreter::new(&mm_model)
+        .eval_log_density(&mm_data, &ParamEnv::new().with_real("sigma", 0.25))
+    else {
+        panic!("pk_one_comp_mm ref finite");
+    };
+    assert!(
+        (mm_compiled - (mm_ref + jac)).abs() < 1e-8 * (1.0 + (mm_ref + jac).abs()),
+        "golden pk_one_comp_mm compiled={mm_compiled:.15} vs ref+jac={:.15}",
+        mm_ref + jac
+    );
+}

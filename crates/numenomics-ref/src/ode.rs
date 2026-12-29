@@ -24,7 +24,7 @@ use crate::tensor::Tensor;
 use numenomics_model::{
     FaultKind, ODE_BDF_TWO_POOL, ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS,
     ODE_RK45_DEFAULT_RTOL, ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR, Outcome,
-    SourceSpan,
+    SourceSpan, is_rk45_ode_kernel,
 };
 
 const RK45_RTOL: f64 = ODE_RK45_DEFAULT_RTOL;
@@ -38,7 +38,8 @@ const TRBDF2_ATOL: f64 = 1e-12;
 const TRBDF2_MAX_STEPS: usize = 200_000;
 
 /// Evaluates one of the registered ODE solver kernels on tensor arguments `(y0, t0, ts, theta)`
-/// (or `(y0, t0, ts, theta, rtol, atol, max_steps)` for `ode_rk45_lotka_volterra`).
+/// (or `(y0, t0, ts, theta, rtol, atol, max_steps)` for explicit RK45 kernels
+/// `ode_rk45_lotka_volterra`, `ode_rk45_sir`, and `ode_rk45_one_comp_mm`).
 ///
 /// # Errors
 /// Returns [`Outcome::Fault`] on invalid argument shapes, invalid tolerances, invalid `ts`
@@ -62,7 +63,7 @@ pub fn eval_ode_kernel_with_active(
     active: [bool; 2],
     site: SourceSpan,
 ) -> Result<Tensor, Outcome> {
-    let accepts_tol = kernel == ODE_RK45_LOTKA_VOLTERRA;
+    let accepts_tol = is_rk45_ode_kernel(kernel);
     if args.len() != 4 && !(accepts_tol && args.len() == 7) {
         return Err(Outcome::Fault {
             site,
@@ -213,7 +214,7 @@ pub fn eval_ode_kernel_with_active(
                     message: "`ode_rk45_sir` population N must be strictly positive".into(),
                 });
             }
-            solve_dopri5(&y0, t0, &ts, site, |_t, y, dy| {
+            solve_dopri5_with_tol(&y0, t0, &ts, rtol, atol, max_steps, site, |_t, y, dy| {
                 let s = y[0];
                 let i = y[1];
                 let infection = beta * s * i / pop;
@@ -227,7 +228,7 @@ pub fn eval_ode_kernel_with_active(
         ODE_RK45_ONE_COMP_MM => match (y0.len(), theta.len()) {
             (2, 3) => {
                 let (k_a, k_m, v_m) = (theta[0], theta[1], theta[2]);
-                solve_dopri5(&y0, t0, &ts, site, |_t, y, dy| {
+                solve_dopri5_with_tol(&y0, t0, &ts, rtol, atol, max_steps, site, |_t, y, dy| {
                     let depot = y[0];
                     let conc = y[1];
                     let denom = k_m + conc;
@@ -245,7 +246,7 @@ pub fn eval_ode_kernel_with_active(
             }
             (1, 4) => {
                 let (k_a, k_m, v_m, d0) = (theta[0], theta[1], theta[2], theta[3]);
-                solve_dopri5(&y0, t0, &ts, site, |t, y, dy| {
+                solve_dopri5_with_tol(&y0, t0, &ts, rtol, atol, max_steps, site, |t, y, dy| {
                     let conc = y[0];
                     let denom = k_m + conc;
                     if denom <= 0.0 {
@@ -394,12 +395,31 @@ pub(crate) fn validate_time_grid(t0: f64, ts: &[f64], site: SourceSpan) -> Resul
 }
 
 /// Scale-aware adaptive Dormand-Prince RK4(5) (DOPRI5) integrator with FSAL property
-/// used for `ode_rk45_sir`, `ode_rk45_one_comp_mm`, and user-defined symbolic `ode_rk45`.
-#[allow(clippy::too_many_lines)]
+/// using default `(RK45_RTOL, RK45_ATOL, RK45_MAX_STEPS)`.
 pub(crate) fn solve_dopri5<F>(
     y0: &[f64],
     t0: f64,
     ts: &[f64],
+    site: SourceSpan,
+    rhs: F,
+) -> Result<Vec<f64>, Outcome>
+where
+    F: FnMut(f64, &[f64], &mut [f64]) -> Result<(), Outcome>,
+{
+    solve_dopri5_with_tol(y0, t0, ts, RK45_RTOL, RK45_ATOL, RK45_MAX_STEPS, site, rhs)
+}
+
+/// Scale-aware adaptive Dormand-Prince RK4(5) (DOPRI5) integrator with FSAL property
+/// and explicit `(rtol, atol, max_steps)`, used for `ode_rk45_sir`, `ode_rk45_one_comp_mm`,
+/// and user-defined symbolic `ode_rk45`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn solve_dopri5_with_tol<F>(
+    y0: &[f64],
+    t0: f64,
+    ts: &[f64],
+    rtol: f64,
+    atol: f64,
+    max_steps: usize,
     site: SourceSpan,
     mut rhs: F,
 ) -> Result<Vec<f64>, Outcome>
@@ -425,7 +445,7 @@ where
     let mut y_next = vec![0.0_f64; n];
 
     rhs(t, &y, &mut k1)?;
-    let mut step_size = initial_step_size(&y, &k1, ts[ts.len() - 1] - t0);
+    let mut step_size = initial_step_size(&y, &k1, ts[ts.len() - 1] - t0, rtol, atol);
     let mut steps = 0usize;
 
     for &t_target in ts {
@@ -434,11 +454,11 @@ where
             continue;
         }
         while t < t_target {
-            if steps >= RK45_MAX_STEPS {
+            if steps >= max_steps {
                 return Err(Outcome::Fault {
                     site,
                     kind: FaultKind::BudgetExceeded,
-                    message: format!("RK45 ODE solver exceeded max steps ({RK45_MAX_STEPS})"),
+                    message: format!("RK45 ODE solver exceeded max steps ({max_steps})"),
                 });
             }
             let remaining = t_target - t;
@@ -468,7 +488,8 @@ where
             )?;
             steps += 1;
 
-            let err_norm = dopri5_error_norm(&y, &y_next, &k1, &k3, &k4, &k5, &k6, &k7, step);
+            let err_norm =
+                dopri5_error_norm(&y, &y_next, &k1, &k3, &k4, &k5, &k6, &k7, step, rtol, atol);
             let hit_target = (remaining - step).abs() <= f64::EPSILON * t_target.abs().max(1.0);
 
             if err_norm <= 1.0 && y_next.iter().all(|v| v.is_finite()) {
@@ -518,6 +539,8 @@ fn dopri5_error_norm(
     k6: &[f64],
     k7: &[f64],
     h: f64,
+    rtol: f64,
+    atol: f64,
 ) -> f64 {
     let n = y.len();
     let mut sum_sq = 0.0_f64;
@@ -527,7 +550,7 @@ fn dopri5_error_norm(
                 - (17_253.0 / 339_200.0) * k5[i]
                 + (22.0 / 525.0) * k6[i]
                 - 0.025 * k7[i]);
-        let scale = RK45_ATOL + RK45_RTOL * y[i].abs().max(y_next[i].abs());
+        let scale = atol + rtol * y[i].abs().max(y_next[i].abs());
         let ratio = err_i / scale;
         sum_sq += ratio * ratio;
     }
@@ -535,12 +558,12 @@ fn dopri5_error_norm(
     (sum_sq / (n as f64)).sqrt()
 }
 
-fn initial_step_size(y0: &[f64], f0: &[f64], span: f64) -> f64 {
+fn initial_step_size(y0: &[f64], f0: &[f64], span: f64, rtol: f64, atol: f64) -> f64 {
     let n = y0.len();
     let mut norm_y = 0.0_f64;
     let mut norm_f = 0.0_f64;
     for i in 0..n {
-        let sc = RK45_ATOL + RK45_RTOL * y0[i].abs();
+        let sc = atol + rtol * y0[i].abs();
         norm_y += (y0[i] / sc).powi(2);
         norm_f += (f0[i] / sc).powi(2);
     }

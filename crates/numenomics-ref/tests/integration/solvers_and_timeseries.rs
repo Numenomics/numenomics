@@ -957,6 +957,46 @@ fn ode_lotka_volterra_optional_tolerances_and_invalid_rejection() {
             "expected DomainError for ({rtol}, {atol}, {max_steps})"
         );
     }
+
+    // Verify 7-arg optional tolerances on `ode_rk45_sir` and `ode_rk45_one_comp_mm` (1D & 2D).
+    let extra_cases: &[(&str, &[f64], &[f64])] = &[
+        ("ode_rk45_sir", &[762.0, 1.0, 0.0], &[2.0, 0.5, 763.0]),
+        ("ode_rk45_one_comp_mm", &[30.0, 0.0], &[1.2, 5.0, 2.5]),
+        ("ode_rk45_one_comp_mm", &[0.0], &[1.2, 5.0, 2.5, 30.0]),
+    ];
+    for &(kernel, ky0, ktheta) in extra_cases {
+        let b4 = vec![
+            Tensor::from_f64(vec![DimId(1)], vec![ky0.len()], ky0),
+            Tensor::scalar(numenomics_ref::Scalar::Real(0.0)),
+            Tensor::from_f64(vec![DimId(0)], vec![3], &[0.5, 1.0, 2.0]),
+            Tensor::from_f64(vec![DimId(2)], vec![ktheta.len()], ktheta),
+        ];
+        let s4 = eval_ode_kernel(kernel, &b4, SourceSpan::SYNTHETIC)
+            .expect("4-arg")
+            .to_f64_vec(SourceSpan::SYNTHETIC)
+            .expect("s4");
+        let mut b7 = b4.clone();
+        b7.push(Tensor::scalar(numenomics_ref::Scalar::Real(1e-10)));
+        b7.push(Tensor::scalar(numenomics_ref::Scalar::Real(1e-12)));
+        b7.push(Tensor::scalar(numenomics_ref::Scalar::Int(100_000)));
+        let s7 = eval_ode_kernel(kernel, &b7, SourceSpan::SYNTHETIC)
+            .expect("7-arg default")
+            .to_f64_vec(SourceSpan::SYNTHETIC)
+            .expect("s7");
+        assert_eq!(s4, s7, "{kernel}: 7-arg default must match 4-arg");
+
+        let mut b1 = b4;
+        b1.push(Tensor::scalar(numenomics_ref::Scalar::Real(1e-10)));
+        b1.push(Tensor::scalar(numenomics_ref::Scalar::Real(1e-12)));
+        b1.push(Tensor::scalar(numenomics_ref::Scalar::Int(1)));
+        assert!(matches!(
+            eval_ode_kernel(kernel, &b1, SourceSpan::SYNTHETIC),
+            Err(Outcome::Fault {
+                kind: FaultKind::BudgetExceeded,
+                ..
+            })
+        ));
+    }
 }
 
 #[test]
