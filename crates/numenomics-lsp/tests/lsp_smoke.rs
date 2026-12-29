@@ -676,3 +676,64 @@ fn hmm_pass3_hover_exit_codes_and_cli_flags() {
         "unexpected --version output"
     );
 }
+
+#[test]
+fn lsp_cli_flags_accept_stdio_and_client_process_id() {
+    use std::io::Write as _;
+
+    // Standard LSP client flags (`--stdio`, `--clientProcessId <pid>`, `--clientProcessId=<pid>`)
+    // start the stdio server normally, while unknown flags fail cleanly.
+    let bin = env!("CARGO_BIN_EXE_numenomics-lsp");
+    let mut shutdown_exit_payload = Vec::new();
+    write_lsp_frame(
+        &mut shutdown_exit_payload,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "shutdown", "params": null }),
+    )
+    .unwrap();
+    write_lsp_frame(
+        &mut shutdown_exit_payload,
+        &json!({ "jsonrpc": "2.0", "method": "exit", "params": null }),
+    )
+    .unwrap();
+
+    for cli_args in [
+        &["--stdio"][..],
+        &["--stdio", "--clientProcessId", "12345"][..],
+        &["--stdio", "--clientProcessId=12345"][..],
+    ] {
+        let mut child = std::process::Command::new(bin)
+            .args(cli_args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn numenomics-lsp");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(&shutdown_exit_payload)
+            .expect("write LSP frames");
+        let output = child.wait_with_output().expect("wait on numenomics-lsp");
+        assert!(
+            output.status.success(),
+            "numenomics-lsp {cli_args:?} must exit 0 on shutdown+exit, stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut reader = Cursor::new(output.stdout);
+        let reply = read_lsp_frame(&mut reader)
+            .expect("parse LSP reply")
+            .expect("shutdown reply present");
+        assert_eq!(reply["id"], 1);
+    }
+
+    let bad_flag = std::process::Command::new(bin)
+        .arg("--bogus-flag")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run numenomics-lsp --bogus-flag");
+    assert!(
+        !bad_flag.status.success(),
+        "unknown flag must still exit non-zero"
+    );
+}

@@ -1420,7 +1420,7 @@ fn spatial_icar_custom_dist_with_indexed_adjacency_supports_audit_sample_loo_and
     // plate lifting, pass audit against RefInterpreter, sample, and run LOO + priorsense.
     let icar_src = r"dist icar_prior(tau: positive, node1: index[Region][Edge], node2: index[Region][Edge]) |phi| {
     diff = phi[node1] - phi[node2]
-    return -0.5 * tau * sum(diff * diff)
+    return 0.5 * (sum(ones(Region)) - 1.0) * log(tau) - 0.5 * tau * sum(diff * diff)
 }
 
 model spatial_icar[Region, Edge](
