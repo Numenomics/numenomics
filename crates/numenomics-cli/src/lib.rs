@@ -304,6 +304,8 @@ pub struct ImportStanArgs {
     pub model: String,
     /// Optional `.num` module path.
     pub module: Option<String>,
+    /// Optional output `.num` file path (defaults to stdout when omitted).
+    pub out: Option<PathBuf>,
     /// Emit structured JSON output.
     pub json: bool,
 }
@@ -1877,20 +1879,51 @@ pub(crate) fn parse_primed_bounds(
 
 fn cmd_import_stan(args: &ImportStanArgs) -> Result<String, String> {
     let source = read_source(&args.file)?;
-    let doc = import_stan_json(&source, &args.model, args.module.as_deref())
+    let mut doc = import_stan_json(&source, &args.model, args.module.as_deref())
         .map_err(|e| format!("{}: {e}", args.file.display()))?;
+    // `#` starts a `.num` comment, so the text output stays a valid source file.
+    let mut rendered = String::new();
+    for warning in doc["warnings"].as_array().into_iter().flatten() {
+        for line in warning.as_str().unwrap_or_default().lines() {
+            let _ = writeln!(rendered, "# import-stan: {line}");
+        }
+    }
+    rendered.push_str(doc["num_source"].as_str().unwrap_or_default());
+    if !rendered.is_empty() && !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+
+    if let Some(out_path) = &args.out {
+        write_atomic(out_path, "import_stan", rendered.as_bytes())
+            .map_err(|e| format!("failed to write output `{}`: {e}", out_path.display()))?;
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert(
+                "out".to_owned(),
+                Value::String(out_path.display().to_string()),
+            );
+        }
+        if args.json {
+            return fmt_json_string(&doc);
+        }
+        let model_name = doc["model"].as_str().unwrap_or(&args.model);
+        let mut msg = format!(
+            "Wrote {} ({} bytes) -> {}\n",
+            model_name,
+            rendered.len(),
+            out_path.display()
+        );
+        for warning in doc["warnings"].as_array().into_iter().flatten() {
+            if let Some(text) = warning.as_str() {
+                let _ = writeln!(msg, "warning: {text}");
+            }
+        }
+        return Ok(msg);
+    }
+
     if args.json {
         return fmt_json_string(&doc);
     }
-    // `#` starts a `.num` comment, so the text output stays a valid source file.
-    let mut out = String::new();
-    for warning in doc["warnings"].as_array().into_iter().flatten() {
-        for line in warning.as_str().unwrap_or_default().lines() {
-            let _ = writeln!(out, "# import-stan: {line}");
-        }
-    }
-    out.push_str(doc["num_source"].as_str().unwrap_or_default());
-    Ok(out)
+    Ok(rendered)
 }
 
 /// Translates Stan source; shared by `import-stan` and the MCP tool `num_import_stan`.
@@ -2873,6 +2906,7 @@ fn parse_import_stan(args: &[String]) -> Result<ImportStanArgs, String> {
     let mut file: Option<PathBuf> = None;
     let mut model = DEFAULT_IMPORT_MODEL.to_owned();
     let mut module: Option<String> = None;
+    let mut out: Option<PathBuf> = None;
     let mut json = false;
     let mut i = 0;
 
@@ -2885,6 +2919,16 @@ fn parse_import_stan(args: &[String]) -> Result<ImportStanArgs, String> {
             val.clone_into(&mut model);
         } else if let Some(val) = consume_flag_value(args, &mut i, "--module")? {
             module = Some(val.to_owned());
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--out")? {
+            if val.is_empty() {
+                return Err("`--out` must not be empty".to_owned());
+            }
+            out = Some(PathBuf::from(val));
+        } else if let Some(val) = consume_flag_value(args, &mut i, "-o")? {
+            if val.is_empty() {
+                return Err("`-o` must not be empty".to_owned());
+            }
+            out = Some(PathBuf::from(val));
         } else if arg.starts_with('-') {
             return Err(format!("unknown flag `{arg}` for `import-stan`"));
         } else if file.is_none() {
@@ -2901,6 +2945,7 @@ fn parse_import_stan(args: &[String]) -> Result<ImportStanArgs, String> {
         file: file.ok_or_else(|| "missing <file.stan> for `import-stan`".to_owned())?,
         model,
         module,
+        out,
         json,
     })
 }
@@ -3075,5 +3120,72 @@ model schools[School, Obs](school: index[School][Obs], y: real[Obs]) {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_import_stan_accepts_short_and_long_out_flags() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+
+        let short =
+            parse_command(&s(&["import-stan", "model.stan", "-o", "model.num"])).expect("short -o");
+        assert_eq!(
+            short,
+            Command::ImportStan(ImportStanArgs {
+                file: PathBuf::from("model.stan"),
+                model: DEFAULT_IMPORT_MODEL.to_owned(),
+                module: None,
+                out: Some(PathBuf::from("model.num")),
+                json: false,
+            })
+        );
+
+        let long = parse_command(&s(&[
+            "import-stan",
+            "model.stan",
+            "--out=dir/model.num",
+            "--model",
+            "schools",
+            "--json",
+        ]))
+        .expect("long --out=");
+        assert_eq!(
+            long,
+            Command::ImportStan(ImportStanArgs {
+                file: PathBuf::from("model.stan"),
+                model: "schools".to_owned(),
+                module: None,
+                out: Some(PathBuf::from("dir/model.num")),
+                json: true,
+            })
+        );
+
+        let stdout_default =
+            parse_command(&s(&["import-stan", "model.stan"])).expect("stdout default");
+        assert_eq!(
+            stdout_default,
+            Command::ImportStan(ImportStanArgs {
+                file: PathBuf::from("model.stan"),
+                model: DEFAULT_IMPORT_MODEL.to_owned(),
+                module: None,
+                out: None,
+                json: false,
+            })
+        );
+
+        assert!(
+            parse_command(&s(&["import-stan", "model.stan", "-o"]))
+                .expect_err("missing -o value")
+                .contains("missing value for `-o`")
+        );
+        assert!(
+            parse_command(&s(&["import-stan", "model.stan", "--out"]))
+                .expect_err("missing --out value")
+                .contains("missing value for `--out`")
+        );
+        assert!(
+            parse_command(&s(&["import-stan", "model.stan", "--out="]))
+                .expect_err("empty --out value")
+                .contains("must not be empty")
+        );
     }
 }

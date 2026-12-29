@@ -65,7 +65,7 @@ Key CLI verbs:
   numenomics sbc schools.num --data data.json --mode prior|posterior
   numenomics fmt schools.num --check|--write
   numenomics bisect schools.num --data data.json
-  numenomics import-stan model.stan --model schools
+  numenomics import-stan model.stan -o schools.num --model schools
   numenomics mcp",
     },
     DocTopic {
@@ -351,7 +351,7 @@ tagged with `Evidence::Assumed` so downstream audits track translation provenanc
 
 Stan / brms:
   - Rust / native API:  `numenomics_stan_import::import_stan(src, model, module)`
-  - CLI:                `numenomics import-stan model.stan [--model M] [--module P] [--json]`
+  - CLI:                `numenomics import-stan model.stan [-o|--out out.num] [--model M] [--module P] [--json]`
   - MCP tool:           `num_import_stan` (deferred; discover via `num_tool_search`)
   - R helper (`brms`):  `brms_to_num(fit_or_stan_code, module_name, model_name)`
   - WASM helper:        `import_stan_to_num(stan_source, ...)`
@@ -367,7 +367,7 @@ PyMC:
     Pass 5 non-centering.
 
 After importing:
-  1. Run `numenomics check imported.num` (`import-stan ... > imported.num`) to verify Pass 0 invariants & N30 guards.
+  1. Run `numenomics check imported.num` (after `import-stan model.stan -o imported.num`) to verify Pass 0 invariants & N30 guards.
   2. Run `numenomics explain imported.num --data data.json` to inspect eliminations.
   3. Run `numenomics audit imported.num --data data.json --receipt --ledger ledger.json`
      to record `Evidence::Assumed` provenance and verify Bayes factorization.",

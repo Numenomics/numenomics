@@ -73,7 +73,7 @@ Comments: `// line` and `/* block */`. Binary ops: `||`, `&&`, `==`, `!=`, `<`, 
 - `numenomics sbc <file.num> --data <data.json>` — Simulation-Based Calibration (prior & posterior SBC).
 - `numenomics audit <file.num> --data <data.json>` — Replay certificates and verify Bayes factorization against the Reference Interpreter.
 - `numenomics bisect <file.num> --data <data.json>` — Binary-search `optimize=0..6` to isolate any discrepancy.
-- `numenomics import-stan <file.stan> [-o <out.num>]` — Translate supported Stan / `brms` models to canonical `.num` (zero C++ required).
+- `numenomics import-stan <file.stan> [-o|--out <out.num>] [--model <name>] [--module <name>] [--json]` — Translate supported Stan / `brms` models to canonical `.num` (zero C++ required).
 - `numenomics mcp` — JSON-RPC 2.0 stdio MCP server exposing check, fmt, explain, sample, audit, and workflow tools for coding agents.
 - `numenomics-lsp` — Zero-dependency stdio LSP server (`initialize`, `didOpen`/`didChange` diagnostics with `N30` JSON counterexamples, `formatting`, and `hover` with Pass 4 elimination & Pass 6 bijector insights).
 
