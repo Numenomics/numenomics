@@ -181,7 +181,7 @@ For custom log-density oracles, Cascade (`run_cascade` / `run_cascade_with_model
 
 ### Julia & C ABI
 
-Install the Julia package directly from GitHub (`subdir="bindings/julia"`), or download `libnumenomics_ffi` + `include/numenomics.h` from [GitHub Releases](https://github.com/Numenomics/numenomics/releases) / build from source (`cargo build --release -p numenomics-ffi`; header at [`bindings/numenomics-ffi/include/numenomics.h`](bindings/numenomics-ffi/include/numenomics.h)):
+Install the Julia package directly from GitHub (`subdir="bindings/julia"`), or download `libnumenomics_ffi` + headers from [GitHub Releases](https://github.com/Numenomics/numenomics/releases) / build from source (`cargo build --release -p numenomics-ffi`; C headers at [`bindings/numenomics-ffi/include/numenomics.h`](bindings/numenomics-ffi/include/numenomics.h) and [`bindings/numenomics-ffi/include/numenomics_ppl.h`](bindings/numenomics-ffi/include/numenomics_ppl.h); see [`bindings/julia/README.md`](bindings/julia/README.md)):
 
 ```julia
 using Pkg
@@ -189,9 +189,18 @@ Pkg.add(url="https://github.com/Numenomics/numenomics", subdir="bindings/julia")
 
 using Numenomics
 
-oracle = register_logdensity_oracle(model) # any LogDensityProblems.jl model
+# Native `.num` PPL workflow (full parity with CLI, Python, and R)
+fit = sample_num(source, data; chains=4, warmup=200, draws=500, seed=42)
+loo = loo_num(fit, data)
+cmp = loo_compare_num(Dict("m1" => loo, "m2" => loo2))
+ps  = priorsense_num(fit, data; alpha=1.05)
+pp  = predict_num(fit, newdata; kind="predict", allow_new_levels=true, seed=42)
+sbc = sbc_num(source, data; sims=24, chains=2, warmup=80, draws=80, mode="prior")
+
+# Black-box LogDensityProblems.jl oracle
+oracle = register_logdensity_oracle(model)
 res = run_nuts(oracle; n_chains=4, n_warmup=250, n_draws=500, seed=42)
-draws = draws_view(res)
+draws_arr = draws_view(res)
 ```
 
 ### BridgeStan (Rust)

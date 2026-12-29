@@ -5,11 +5,14 @@ use std::ptr;
 
 use numenomics_ffi::ppl::{
     numenomics_ppl_audit, numenomics_ppl_check, numenomics_ppl_explain, numenomics_ppl_import_stan,
-    numenomics_ppl_log_density, numenomics_ppl_sample, numenomics_ppl_string_free,
+    numenomics_ppl_log_density, numenomics_ppl_loo, numenomics_ppl_loo_compare,
+    numenomics_ppl_predict, numenomics_ppl_priorsense, numenomics_ppl_sample, numenomics_ppl_sbc,
+    numenomics_ppl_string_free,
 };
 use numenomics_ffi::{
-    NUMENOMICS_ERR_INVALID_ARG, NUMENOMICS_ERR_NULL_POINTER, NUMENOMICS_OK, NumenomicsError,
-    numenomics_error_code, numenomics_error_free, numenomics_error_message,
+    NUMENOMICS_ERR_INVALID_ARG, NUMENOMICS_ERR_NULL_POINTER, NUMENOMICS_ERR_ORACLE_EVAL,
+    NUMENOMICS_OK, NumenomicsError, numenomics_error_code, numenomics_error_free,
+    numenomics_error_message,
 };
 use serde_json::Value;
 
@@ -392,4 +395,844 @@ fn ppl_log_density_matches_analytic_normal_and_outside_support() {
     assert_eq!(res2["ok"], true);
     assert_eq!(res2["outcome"], "outside_support");
     assert!(res2["log_density"].is_null());
+}
+
+const NORMAL_TIGHT_PRIOR_NUM: &str = r"
+model normal_tight[N](y: real[N]) {
+    mu: real ~ normal(0, 0.25)
+    sigma: positive ~ half_normal(2)
+    plate i in N {
+        observe y[i] ~ normal(mu, sigma)
+    }
+}
+";
+
+const LOGISTIC_REG_NUM: &str = r"
+model logistic_reg[N](x: real[N], y: int[N]) {
+    alpha: real ~ normal(0, 2)
+    beta: real ~ normal(0, 2)
+    plate i in N {
+        observe y[i] ~ bernoulli_logit(alpha + beta * x[i])
+    }
+}
+";
+
+const GROUPED_HIER_NUM: &str = r"
+model grouped_hier[G, N](group: index[G][N], y: real[N]) {
+    mu: real ~ normal(0, 3)
+    tau: positive ~ half_normal(1)
+    sigma: positive ~ half_normal(1)
+    plate g in G {
+        a[g]: real ~ normal(mu, tau)
+    }
+    plate i in N {
+        observe y[i] ~ normal(a[group[i]], sigma)
+    }
+}
+";
+
+fn sample_fit_json(
+    src: &str,
+    data: &str,
+    chains: usize,
+    warmup: usize,
+    draws: usize,
+    seed: u64,
+) -> String {
+    let c_src = CString::new(src).unwrap();
+    let c_data = CString::new(data).unwrap();
+    let mut out_json: *mut c_char = ptr::null_mut();
+    let mut out_err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Valid pointers and NUL-terminated UTF-8 strings.
+    let rc = unsafe {
+        numenomics_ppl_sample(
+            c_src.as_ptr(),
+            c_data.as_ptr(),
+            ptr::null(),
+            chains,
+            warmup,
+            draws,
+            seed,
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_OK, "sample_fit_json failed");
+    assert!(out_err.is_null());
+    assert!(!out_json.is_null());
+    // SAFETY: `out_json` is owned by caller until `numenomics_ppl_string_free`.
+    let text = unsafe { CStr::from_ptr(out_json) }
+        .to_str()
+        .expect("valid UTF-8")
+        .to_owned();
+    // SAFETY: Free once via `numenomics_ppl_string_free`.
+    unsafe {
+        numenomics_ppl_string_free(out_json);
+    }
+    text
+}
+
+#[test]
+fn ppl_loo_and_loo_compare_end_to_end() {
+    let data = r#"{"dims":{"N":6},"y":[2.1,1.9,2.4,1.8,2.0,2.2]}"#;
+    let fit1 = sample_fit_json(NORMAL_MEAN_NUM, data, 2, 80, 80, 101);
+    let fit2 = sample_fit_json(NORMAL_TIGHT_PRIOR_NUM, data, 2, 80, 80, 102);
+
+    let c_fit1 = CString::new(fit1).unwrap();
+    let c_fit2 = CString::new(fit2).unwrap();
+    let c_data = CString::new(data).unwrap();
+
+    let mut out_loo1: *mut c_char = ptr::null_mut();
+    let mut out_err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Valid pointers and NUL-terminated UTF-8 strings.
+    let rc1 = unsafe {
+        numenomics_ppl_loo(
+            c_fit1.as_ptr(),
+            c_data.as_ptr(),
+            &raw mut out_loo1,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc1, NUMENOMICS_OK);
+    assert!(out_err.is_null());
+    let loo1 = take_json_string(out_loo1);
+    assert_eq!(loo1["model_name"], "normal_mean");
+    assert_eq!(loo1["n_obs"], 6);
+    assert_eq!(loo1["n_draws"], 160);
+    assert!(loo1["elpd_loo"].as_f64().unwrap().is_finite());
+    assert!(loo1["se_elpd_loo"].as_f64().unwrap().is_finite());
+    assert!(loo1["p_loo"].as_f64().unwrap().is_finite());
+    assert!(loo1["elpd_waic"].as_f64().unwrap().is_finite());
+    assert_eq!(loo1["pointwise_elpd"].as_array().unwrap().len(), 6);
+    assert_eq!(loo1["pointwise_pareto_k"].as_array().unwrap().len(), 6);
+    let k_total = loo1["n_k_good"].as_u64().unwrap()
+        + loo1["n_k_ok"].as_u64().unwrap()
+        + loo1["n_k_bad"].as_u64().unwrap()
+        + loo1["n_k_very_bad"].as_u64().unwrap();
+    assert_eq!(k_total, 6);
+
+    let mut out_loo2: *mut c_char = ptr::null_mut();
+    // SAFETY: Valid pointers and NUL-terminated UTF-8 strings.
+    let rc2 = unsafe {
+        numenomics_ppl_loo(
+            c_fit2.as_ptr(),
+            c_data.as_ptr(),
+            &raw mut out_loo2,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc2, NUMENOMICS_OK);
+    assert!(out_err.is_null());
+    let loo2 = take_json_string(out_loo2);
+    assert_eq!(loo2["model_name"], "normal_tight");
+
+    // Compare via JSON object form
+    let obj_payload = serde_json::json!({ "wide": loo1, "tight": loo2 }).to_string();
+    let c_obj = CString::new(obj_payload).unwrap();
+    let mut out_cmp: *mut c_char = ptr::null_mut();
+    // SAFETY: Valid pointers and NUL-terminated UTF-8 string.
+    let rc_cmp =
+        unsafe { numenomics_ppl_loo_compare(c_obj.as_ptr(), &raw mut out_cmp, &raw mut out_err) };
+    assert_eq!(rc_cmp, NUMENOMICS_OK);
+    assert!(out_err.is_null());
+    let cmp = take_json_string(out_cmp);
+    let rows = cmp["comparison"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!((rows[0]["elpd_diff"].as_f64().unwrap()).abs() < 1e-12);
+    assert!(rows[1]["elpd_diff"].as_f64().unwrap() <= 0.0);
+    let weights = cmp["stacking_weights"].as_object().unwrap();
+    assert_eq!(weights.len(), 2);
+    let weight_sum: f64 = weights.values().map(|v| v.as_f64().unwrap()).sum();
+    assert!((weight_sum - 1.0).abs() < 1e-6, "weight_sum={weight_sum}");
+
+    // Compare via JSON array form `[{"name": ..., "loo": ...}]`
+    let arr_payload = serde_json::json!([
+        { "name": "wide", "loo": loo1 },
+        { "name": "tight", "loo": loo2 },
+    ])
+    .to_string();
+    let c_arr = CString::new(arr_payload).unwrap();
+    let mut out_cmp2: *mut c_char = ptr::null_mut();
+    // SAFETY: Valid pointers and NUL-terminated UTF-8 string.
+    let rc_cmp2 =
+        unsafe { numenomics_ppl_loo_compare(c_arr.as_ptr(), &raw mut out_cmp2, &raw mut out_err) };
+    assert_eq!(rc_cmp2, NUMENOMICS_OK);
+    assert!(out_err.is_null());
+    let cmp2 = take_json_string(out_cmp2);
+    assert_eq!(cmp2["comparison"][0]["name"], cmp["comparison"][0]["name"]);
+}
+
+#[test]
+fn ppl_priorsense_valid_and_invalid_alpha() {
+    let data = r#"{"dims":{"N":6},"y":[2.1,1.9,2.4,1.8,2.0,2.2]}"#;
+    let fit = sample_fit_json(NORMAL_MEAN_NUM, data, 2, 80, 80, 201);
+    let c_fit = CString::new(fit).unwrap();
+    let c_data = CString::new(data).unwrap();
+
+    let mut out_json: *mut c_char = ptr::null_mut();
+    let mut out_err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Valid pointers and alpha > 1.0.
+    let rc = unsafe {
+        numenomics_ppl_priorsense(
+            c_fit.as_ptr(),
+            c_data.as_ptr(),
+            1.05,
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_OK);
+    assert!(out_err.is_null());
+    let ps = take_json_string(out_json);
+    assert_eq!(ps["model_name"], "normal_mean");
+    assert!((ps["alpha"].as_f64().unwrap() - 1.05).abs() < 1e-12);
+    let params = ps["params"].as_array().unwrap();
+    assert_eq!(params.len(), 2);
+    for p in params {
+        assert!(p["prior_sensitivity"].as_f64().unwrap().is_finite());
+        assert!(p["lik_sensitivity"].as_f64().unwrap().is_finite());
+        assert!(p["diagnosis"].as_str().is_some());
+    }
+
+    // Invalid alpha values: 1.0, 0.5, NaN, Infinity
+    for bad_alpha in [1.0, 0.5, f64::NAN, f64::INFINITY] {
+        out_json = ptr::null_mut();
+        out_err = ptr::null_mut();
+        // SAFETY: Valid pointers, invalid alpha.
+        let rc_bad = unsafe {
+            numenomics_ppl_priorsense(
+                c_fit.as_ptr(),
+                c_data.as_ptr(),
+                bad_alpha,
+                &raw mut out_json,
+                &raw mut out_err,
+            )
+        };
+        assert_eq!(rc_bad, NUMENOMICS_ERR_INVALID_ARG);
+        assert!(out_json.is_null());
+        let (code, msg) = take_error(out_err);
+        assert_eq!(code, NUMENOMICS_ERR_INVALID_ARG);
+        assert!(msg.contains("alpha"));
+    }
+}
+
+#[test]
+fn ppl_predict_kinds_and_invalid_kind() {
+    let log_data = r#"{"dims":{"N":6},"x":[-2.0,-1.0,-0.2,0.4,1.2,2.1],"y":[0,0,0,1,1,1]}"#;
+    let log_fit = sample_fit_json(LOGISTIC_REG_NUM, log_data, 2, 80, 60, 301);
+    let c_log_fit = CString::new(log_fit).unwrap();
+    let c_newdata = CString::new(r#"{"dims":{"N":3},"x":[-1.5,0.0,1.5]}"#).unwrap();
+
+    for (kind_opt, expected_kind) in [
+        (Some("linpred"), "linpred"),
+        (Some("epred"), "epred"),
+        (Some("predict"), "predict"),
+        (None, "predict"),
+    ] {
+        let c_kind = kind_opt.map(|k| CString::new(k).unwrap());
+        let mut out_json: *mut c_char = ptr::null_mut();
+        let mut out_err: *mut NumenomicsError = ptr::null_mut();
+        // SAFETY: Valid pointers and NUL-terminated UTF-8 strings.
+        let rc = unsafe {
+            numenomics_ppl_predict(
+                c_log_fit.as_ptr(),
+                c_newdata.as_ptr(),
+                1,
+                42,
+                c_kind.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                &raw mut out_json,
+                &raw mut out_err,
+            )
+        };
+        assert_eq!(rc, NUMENOMICS_OK);
+        assert!(out_err.is_null());
+        let pred = take_json_string(out_json);
+        assert_eq!(pred["kind"], expected_kind);
+        assert_eq!(pred["n_draws"], 120);
+        assert_eq!(pred["n_obs"], 3);
+        assert_eq!(pred["summaries"].as_array().unwrap().len(), 3);
+        let draws = pred["draws"].as_array().unwrap();
+        assert_eq!(draws.len(), 120);
+        for row in draws {
+            for val in row.as_array().unwrap() {
+                let v = val.as_f64().unwrap();
+                assert!(v.is_finite());
+                if expected_kind == "epred" {
+                    assert!(v > 0.0 && v < 1.0, "epred out of (0,1): {v}");
+                } else if expected_kind == "predict" {
+                    assert!(
+                        v.abs() < 1e-12 || (v - 1.0).abs() < 1e-12,
+                        "bernoulli predict not 0/1: {v}"
+                    );
+                }
+            }
+        }
+    }
+
+    let c_bad_kind = CString::new("bogus").unwrap();
+    let mut out_json: *mut c_char = ptr::null_mut();
+    let mut out_err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Valid pointers, invalid kind string.
+    let rc_bad = unsafe {
+        numenomics_ppl_predict(
+            c_log_fit.as_ptr(),
+            c_newdata.as_ptr(),
+            1,
+            42,
+            c_bad_kind.as_ptr(),
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc_bad, NUMENOMICS_ERR_INVALID_ARG);
+    assert!(out_json.is_null());
+    let (code, _) = take_error(out_err);
+    assert_eq!(code, NUMENOMICS_ERR_INVALID_ARG);
+}
+
+#[test]
+fn ppl_predict_allow_new_levels_behavior() {
+    let grp_data = r#"{"dims":{"G":2,"N":4},"group":[0,0,1,1],"y":[1.0,1.2,-1.0,-0.8]}"#;
+    let grp_fit = sample_fit_json(GROUPED_HIER_NUM, grp_data, 2, 60, 50, 302);
+    let c_grp_fit = CString::new(grp_fit).unwrap();
+    let c_unseen = CString::new(r#"{"dims":{"G":3,"N":2},"group":[0,2]}"#).unwrap();
+
+    let mut out_json: *mut c_char = ptr::null_mut();
+    let mut out_err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Valid pointers; allow_new_levels=1 permits unseen group index 2.
+    let rc_allow = unsafe {
+        numenomics_ppl_predict(
+            c_grp_fit.as_ptr(),
+            c_unseen.as_ptr(),
+            1,
+            77,
+            ptr::null(),
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc_allow, NUMENOMICS_OK);
+    assert!(out_err.is_null());
+    let pred_allow = take_json_string(out_json);
+    assert_eq!(pred_allow["n_seen_groups"], 1);
+    assert_eq!(pred_allow["n_unseen_groups_drawn"], 1);
+
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: Valid pointers; allow_new_levels=0 must reject unseen group index 2.
+    let rc_deny = unsafe {
+        numenomics_ppl_predict(
+            c_grp_fit.as_ptr(),
+            c_unseen.as_ptr(),
+            0,
+            77,
+            ptr::null(),
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc_deny, NUMENOMICS_ERR_ORACLE_EVAL);
+    assert!(out_json.is_null());
+    let (code, _msg) = take_error(out_err);
+    assert_eq!(code, NUMENOMICS_ERR_ORACLE_EVAL);
+}
+
+#[test]
+fn ppl_sbc_prior_and_primed_modes() {
+    let c_src = CString::new(NORMAL_MEAN_NUM).unwrap();
+    let c_data = CString::new(r#"{"dims":{"N":4},"y":[0.5,-0.2,0.8,0.1]}"#).unwrap();
+
+    // 1. Prior SBC with default NULL mode
+    let mut out_json: *mut c_char = ptr::null_mut();
+    let mut out_err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Valid pointers and arguments.
+    let rc_prior = unsafe {
+        numenomics_ppl_sbc(
+            c_src.as_ptr(),
+            c_data.as_ptr(),
+            ptr::null(),
+            4,
+            1,
+            30,
+            20,
+            42,
+            ptr::null(),
+            ptr::null(),
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc_prior, NUMENOMICS_OK);
+    assert!(out_err.is_null());
+    let rep_prior = take_json_string(out_json);
+    assert_eq!(rep_prior["mode"], "prior");
+    assert_eq!(rep_prior["model_name"], "normal_mean");
+    assert_eq!(rep_prior["n_sims"], 4);
+    assert_eq!(rep_prior["n_failed_sims"], 0);
+    assert!((rep_prior["primed_acceptance_rate"].as_f64().unwrap() - 1.0).abs() < 1e-12);
+    let quants = rep_prior["quantities"].as_array().unwrap();
+    assert!(quants.iter().any(|q| q["name"] == "joint_log_lik"));
+
+    // 2. Primed-Prior SBC with parameter bounds
+    let c_primed = CString::new(r#"{"mu":[-2.0,2.0]}"#).unwrap();
+    let c_prior_mode = CString::new("prior").unwrap();
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: Valid pointers and primed bounds.
+    let rc_primed = unsafe {
+        numenomics_ppl_sbc(
+            c_src.as_ptr(),
+            c_data.as_ptr(),
+            ptr::null(),
+            4,
+            1,
+            30,
+            20,
+            43,
+            c_primed.as_ptr(),
+            c_prior_mode.as_ptr(),
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc_primed, NUMENOMICS_OK);
+    assert!(out_err.is_null());
+    let rep_primed = take_json_string(out_json);
+    assert_eq!(rep_primed["mode"], "prior");
+    assert_eq!(rep_primed["n_failed_sims"], 0);
+    let rate = rep_primed["primed_acceptance_rate"].as_f64().unwrap();
+    assert!(rate > 0.0 && rate <= 1.0, "unexpected primed rate: {rate}");
+}
+
+#[test]
+fn ppl_sbc_posterior_mode_and_primed_rejection() {
+    let c_src = CString::new(NORMAL_MEAN_NUM).unwrap();
+    let c_data = CString::new(r#"{"dims":{"N":4},"y":[0.5,-0.2,0.8,0.1]}"#).unwrap();
+    let c_post_mode = CString::new("posterior").unwrap();
+    let c_primed = CString::new(r#"{"mu":[-2.0,2.0]}"#).unwrap();
+
+    let mut out_json: *mut c_char = ptr::null_mut();
+    let mut out_err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Valid pointers and posterior mode.
+    let rc_post = unsafe {
+        numenomics_ppl_sbc(
+            c_src.as_ptr(),
+            c_data.as_ptr(),
+            ptr::null(),
+            3,
+            1,
+            30,
+            20,
+            44,
+            ptr::null(),
+            c_post_mode.as_ptr(),
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc_post, NUMENOMICS_OK);
+    assert!(out_err.is_null());
+    let rep_post = take_json_string(out_json);
+    assert_eq!(rep_post["mode"], "posterior");
+    assert_eq!(rep_post["n_sims"], 3);
+    assert_eq!(rep_post["n_failed_sims"], 0);
+    assert_ne!(rep_post["quantities"].as_array().unwrap().len(), 0);
+
+    // Reject primed_bounds in posterior mode
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: Valid pointers; primed_bounds rejected in posterior mode.
+    let rc_bad_combo = unsafe {
+        numenomics_ppl_sbc(
+            c_src.as_ptr(),
+            c_data.as_ptr(),
+            ptr::null(),
+            2,
+            1,
+            20,
+            10,
+            45,
+            c_primed.as_ptr(),
+            c_post_mode.as_ptr(),
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc_bad_combo, NUMENOMICS_ERR_INVALID_ARG);
+    assert!(out_json.is_null());
+    let (code, msg) = take_error(out_err);
+    assert_eq!(code, NUMENOMICS_ERR_INVALID_ARG);
+    assert!(msg.contains("primed_bounds"));
+}
+
+#[test]
+fn ppl_loo_null_and_utf8_guards() {
+    let invalid_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
+    let bad_cstr = invalid_utf8.as_ptr().cast::<c_char>();
+    let valid_json = CString::new("{}").unwrap();
+
+    let mut out_json: *mut c_char = ptr::null_mut();
+    let mut out_err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Intentionally passing NULL fit_json to test defensive guard.
+    let rc = unsafe {
+        numenomics_ppl_loo(
+            ptr::null(),
+            ptr::null(),
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_ERR_NULL_POINTER);
+    assert!(out_json.is_null());
+    assert_eq!(take_error(out_err).0, NUMENOMICS_ERR_NULL_POINTER);
+
+    out_err = ptr::null_mut();
+    // SAFETY: Intentionally passing NULL out_json to test defensive guard.
+    let rc = unsafe {
+        numenomics_ppl_loo(
+            valid_json.as_ptr(),
+            ptr::null(),
+            ptr::null_mut(),
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_ERR_NULL_POINTER);
+    assert_eq!(take_error(out_err).0, NUMENOMICS_ERR_NULL_POINTER);
+
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: `bad_cstr` is NUL-terminated non-UTF-8 bytes; tests UTF-8 guard.
+    let rc =
+        unsafe { numenomics_ppl_loo(bad_cstr, ptr::null(), &raw mut out_json, &raw mut out_err) };
+    assert_eq!(rc, NUMENOMICS_ERR_INVALID_ARG);
+    assert!(out_json.is_null());
+    assert!(take_error(out_err).1.contains("UTF-8"));
+
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: `bad_cstr` is NUL-terminated non-UTF-8 bytes in data_json.
+    let rc = unsafe {
+        numenomics_ppl_loo(
+            valid_json.as_ptr(),
+            bad_cstr,
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_ERR_INVALID_ARG);
+    assert!(out_json.is_null());
+    assert!(take_error(out_err).1.contains("UTF-8"));
+}
+
+#[test]
+fn ppl_loo_compare_and_priorsense_null_and_utf8_guards() {
+    let invalid_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
+    let bad_cstr = invalid_utf8.as_ptr().cast::<c_char>();
+    let valid_json = CString::new("{}").unwrap();
+
+    let mut out_json: *mut c_char = ptr::null_mut();
+    let mut out_err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Intentionally passing NULL named_loos_json.
+    let rc =
+        unsafe { numenomics_ppl_loo_compare(ptr::null(), &raw mut out_json, &raw mut out_err) };
+    assert_eq!(rc, NUMENOMICS_ERR_NULL_POINTER);
+    assert_eq!(take_error(out_err).0, NUMENOMICS_ERR_NULL_POINTER);
+
+    out_err = ptr::null_mut();
+    // SAFETY: Intentionally passing NULL out_json.
+    let rc = unsafe {
+        numenomics_ppl_loo_compare(valid_json.as_ptr(), ptr::null_mut(), &raw mut out_err)
+    };
+    assert_eq!(rc, NUMENOMICS_ERR_NULL_POINTER);
+    assert_eq!(take_error(out_err).0, NUMENOMICS_ERR_NULL_POINTER);
+
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: `bad_cstr` is NUL-terminated non-UTF-8 bytes.
+    let rc = unsafe { numenomics_ppl_loo_compare(bad_cstr, &raw mut out_json, &raw mut out_err) };
+    assert_eq!(rc, NUMENOMICS_ERR_INVALID_ARG);
+    assert!(take_error(out_err).1.contains("UTF-8"));
+
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: Empty JSON object rejected by `parse_named_loos_str`.
+    let rc = unsafe {
+        numenomics_ppl_loo_compare(valid_json.as_ptr(), &raw mut out_json, &raw mut out_err)
+    };
+    assert_eq!(rc, NUMENOMICS_ERR_INVALID_ARG);
+    assert!(out_json.is_null());
+    assert_eq!(take_error(out_err).0, NUMENOMICS_ERR_INVALID_ARG);
+
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: Intentionally passing NULL fit_json to priorsense.
+    let rc = unsafe {
+        numenomics_ppl_priorsense(
+            ptr::null(),
+            ptr::null(),
+            1.05,
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_ERR_NULL_POINTER);
+    assert_eq!(take_error(out_err).0, NUMENOMICS_ERR_NULL_POINTER);
+
+    out_err = ptr::null_mut();
+    // SAFETY: Intentionally passing NULL out_json to priorsense.
+    let rc = unsafe {
+        numenomics_ppl_priorsense(
+            valid_json.as_ptr(),
+            ptr::null(),
+            1.05,
+            ptr::null_mut(),
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_ERR_NULL_POINTER);
+    assert_eq!(take_error(out_err).0, NUMENOMICS_ERR_NULL_POINTER);
+
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: `bad_cstr` is NUL-terminated non-UTF-8 bytes in fit_json.
+    let rc = unsafe {
+        numenomics_ppl_priorsense(
+            bad_cstr,
+            ptr::null(),
+            1.05,
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_ERR_INVALID_ARG);
+    assert!(take_error(out_err).1.contains("UTF-8"));
+}
+
+#[test]
+fn ppl_predict_null_and_utf8_guards() {
+    let invalid_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
+    let bad_cstr = invalid_utf8.as_ptr().cast::<c_char>();
+    let valid_json = CString::new("{}").unwrap();
+
+    let mut out_json: *mut c_char = ptr::null_mut();
+    let mut out_err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Intentionally passing NULL fit_json to predict.
+    let rc = unsafe {
+        numenomics_ppl_predict(
+            ptr::null(),
+            ptr::null(),
+            1,
+            42,
+            ptr::null(),
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_ERR_NULL_POINTER);
+    assert_eq!(take_error(out_err).0, NUMENOMICS_ERR_NULL_POINTER);
+
+    out_err = ptr::null_mut();
+    // SAFETY: Intentionally passing NULL out_json to predict.
+    let rc = unsafe {
+        numenomics_ppl_predict(
+            valid_json.as_ptr(),
+            ptr::null(),
+            1,
+            42,
+            ptr::null(),
+            ptr::null_mut(),
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_ERR_NULL_POINTER);
+    assert_eq!(take_error(out_err).0, NUMENOMICS_ERR_NULL_POINTER);
+
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: `bad_cstr` is NUL-terminated non-UTF-8 bytes in newdata_json.
+    let rc = unsafe {
+        numenomics_ppl_predict(
+            valid_json.as_ptr(),
+            bad_cstr,
+            1,
+            42,
+            ptr::null(),
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_ERR_INVALID_ARG);
+    assert!(take_error(out_err).1.contains("UTF-8"));
+
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: `bad_cstr` is NUL-terminated non-UTF-8 bytes in kind.
+    let rc = unsafe {
+        numenomics_ppl_predict(
+            valid_json.as_ptr(),
+            ptr::null(),
+            1,
+            42,
+            bad_cstr,
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_ERR_INVALID_ARG);
+    assert!(take_error(out_err).1.contains("UTF-8"));
+}
+
+#[test]
+fn ppl_sbc_null_and_count_guards() {
+    let valid_src = CString::new(NORMAL_MEAN_NUM).unwrap();
+
+    let mut out_json: *mut c_char = ptr::null_mut();
+    let mut out_err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Intentionally passing NULL source to sbc.
+    let rc = unsafe {
+        numenomics_ppl_sbc(
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            2,
+            1,
+            10,
+            10,
+            42,
+            ptr::null(),
+            ptr::null(),
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_ERR_NULL_POINTER);
+    assert_eq!(take_error(out_err).0, NUMENOMICS_ERR_NULL_POINTER);
+
+    out_err = ptr::null_mut();
+    // SAFETY: Intentionally passing NULL out_json to sbc.
+    let rc = unsafe {
+        numenomics_ppl_sbc(
+            valid_src.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            2,
+            1,
+            10,
+            10,
+            42,
+            ptr::null(),
+            ptr::null(),
+            ptr::null_mut(),
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_ERR_NULL_POINTER);
+    assert_eq!(take_error(out_err).0, NUMENOMICS_ERR_NULL_POINTER);
+
+    for (sims, chains, draws, needle) in [
+        (0usize, 1usize, 10usize, "sims"),
+        (2, 0, 10, "chains"),
+        (2, 1, 0, "draws"),
+    ] {
+        out_json = ptr::null_mut();
+        out_err = ptr::null_mut();
+        // SAFETY: Valid pointers; intentionally testing zero count argument rejection.
+        let rc = unsafe {
+            numenomics_ppl_sbc(
+                valid_src.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                sims,
+                chains,
+                10,
+                draws,
+                42,
+                ptr::null(),
+                ptr::null(),
+                &raw mut out_json,
+                &raw mut out_err,
+            )
+        };
+        assert_eq!(rc, NUMENOMICS_ERR_INVALID_ARG);
+        assert!(out_json.is_null());
+        let (code, msg) = take_error(out_err);
+        assert_eq!(code, NUMENOMICS_ERR_INVALID_ARG);
+        assert!(msg.contains(needle));
+    }
+}
+
+#[test]
+fn ppl_sbc_mode_bounds_and_utf8_guards() {
+    let invalid_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
+    let bad_cstr = invalid_utf8.as_ptr().cast::<c_char>();
+    let valid_src = CString::new(NORMAL_MEAN_NUM).unwrap();
+    let valid_json = CString::new("{}").unwrap();
+
+    let bad_mode = CString::new("invalid_mode").unwrap();
+    let mut out_json: *mut c_char = ptr::null_mut();
+    let mut out_err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Valid pointers, invalid SBC mode string.
+    let rc = unsafe {
+        numenomics_ppl_sbc(
+            valid_src.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            2,
+            1,
+            10,
+            10,
+            42,
+            ptr::null(),
+            bad_mode.as_ptr(),
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_ERR_INVALID_ARG);
+    assert!(take_error(out_err).1.contains("mode"));
+
+    let bad_primed = CString::new(r#"{"mu":[2.0,2.0]}"#).unwrap();
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: Valid pointers, degenerate primed_bounds (lo == hi).
+    let rc = unsafe {
+        numenomics_ppl_sbc(
+            valid_src.as_ptr(),
+            valid_json.as_ptr(),
+            ptr::null(),
+            2,
+            1,
+            10,
+            10,
+            42,
+            bad_primed.as_ptr(),
+            ptr::null(),
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_ERR_INVALID_ARG);
+    assert!(take_error(out_err).1.contains("lo < hi"));
+
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: `bad_cstr` is NUL-terminated non-UTF-8 bytes in source.
+    let rc = unsafe {
+        numenomics_ppl_sbc(
+            bad_cstr,
+            ptr::null(),
+            ptr::null(),
+            2,
+            1,
+            10,
+            10,
+            42,
+            ptr::null(),
+            ptr::null(),
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_ERR_INVALID_ARG);
+    assert!(take_error(out_err).1.contains("UTF-8"));
 }

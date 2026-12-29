@@ -767,3 +767,196 @@ _custom_blackbox(x) = x > 0 ? sin(x) : cos(x)
     end
     @test_throws UnsupportedTuringModelError from_turing(u32_indexed_then_whole())
 end
+
+# ============================================================================
+# 5. Post-Fit Workflow Parity (loo, loo_compare, priorsense, predict, sbc)
+# ============================================================================
+
+const _NORMAL_WIDE_NUM = """
+model normal_wide[N](y: real[N]) {
+    mu: real ~ normal(0, 5)
+    sigma: positive ~ half_normal(2)
+    plate i in N {
+        observe y[i] ~ normal(mu, sigma)
+    }
+}
+"""
+
+const _NORMAL_TIGHT_NUM = """
+model normal_tight[N](y: real[N]) {
+    mu: real ~ normal(0, 0.25)
+    sigma: positive ~ half_normal(2)
+    plate i in N {
+        observe y[i] ~ normal(mu, sigma)
+    }
+}
+"""
+
+const _LOGISTIC_NUM = """
+model logistic_reg[N](x: real[N], y: int[N]) {
+    alpha: real ~ normal(0, 2)
+    beta: real ~ normal(0, 2)
+    plate i in N {
+        observe y[i] ~ bernoulli_logit(alpha + beta * x[i])
+    }
+}
+"""
+
+const _GROUPED_HIER_NUM = """
+model grouped_hier[G, N](group: index[G][N], y: real[N]) {
+    mu: real ~ normal(0, 3)
+    tau: positive ~ half_normal(1)
+    sigma: positive ~ half_normal(1)
+    plate g in G {
+        a[g]: real ~ normal(mu, tau)
+    }
+    plate i in N {
+        observe y[i] ~ normal(a[group[i]], sigma)
+    }
+}
+"""
+
+@testset "5. Post-Fit Workflow Parity (loo, loo_compare, priorsense, predict, sbc)" begin
+    data = Dict("dims" => Dict("N" => 6), "y" => [2.1, 1.9, 2.4, 1.8, 2.0, 2.2])
+    fit_wide = sample_num(_NORMAL_WIDE_NUM, data; chains = 2, warmup = 80, draws = 80, seed = 101)
+    fit_tight = sample_num(_NORMAL_TIGHT_NUM, data; chains = 2, warmup = 80, draws = 80, seed = 102)
+
+    # 5a. NumFit save/load round-trip
+    mktempdir() do dir
+        path = joinpath(dir, "fit_wide.numfit")
+        @test save_numfit(fit_wide, path) == path
+        reloaded = load_numfit(path)
+        @test reloaded.schema_version == "numfit/v1"
+        @test reloaded.model_hash == fit_wide.model_hash
+        @test draws(reloaded) == draws(fit_wide)
+        @test length(summary(reloaded)) == length(summary(fit_wide))
+    end
+
+    # 5b. PSIS-LOO-CV (`loo_num`)
+    loo_wide = loo_num(fit_wide, data)
+    loo_tight = loo_num(fit_tight, data)
+    @test loo_wide["model_name"] == "normal_wide"
+    @test loo_wide["n_obs"] == 6
+    @test loo_wide["n_draws"] == 160
+    @test isfinite(loo_wide["elpd_loo"])
+    @test isfinite(loo_wide["se_elpd_loo"])
+    @test isfinite(loo_wide["p_loo"])
+    @test isfinite(loo_wide["elpd_waic"])
+    @test length(loo_wide["pointwise_elpd"]) == 6
+    @test length(loo_wide["pointwise_pareto_k"]) == 6
+    @test loo_wide["n_k_good"] + loo_wide["n_k_ok"] + loo_wide["n_k_bad"] + loo_wide["n_k_very_bad"] == 6
+
+    # 5c. Model comparison & Bayesian stacking (`loo_compare_num`)
+    cmp_dict = loo_compare_num(Dict("wide" => loo_wide, "tight" => loo_tight))
+    @test length(cmp_dict["comparison"]) == 2
+    @test abs(cmp_dict["comparison"][1]["elpd_diff"]) < 1e-12
+    @test cmp_dict["comparison"][2]["elpd_diff"] <= 0.0
+    weights = cmp_dict["stacking_weights"]
+    @test length(weights) == 2
+    @test isapprox(sum(Float64(v) for v in values(weights)), 1.0; atol = 1e-6)
+    @test all(Float64(v) >= -1e-9 for v in values(weights))
+
+    # Pair vector and NamedTuple inputs match Dict input
+    cmp_pairs = loo_compare_num(["wide" => loo_wide, "tight" => loo_tight])
+    cmp_nt = loo_compare_num((wide = loo_wide, tight = loo_tight))
+    @test cmp_pairs["comparison"][1]["name"] == cmp_dict["comparison"][1]["name"]
+    @test cmp_nt["comparison"][1]["name"] == cmp_dict["comparison"][1]["name"]
+    @test_throws ErrorException loo_compare_num(Dict{String, Any}())
+
+    # 5d. Prior/likelihood power-scaling sensitivity (`priorsense_num`)
+    ps = priorsense_num(fit_wide, data)
+    @test ps["model_name"] == "normal_wide"
+    @test isapprox(ps["alpha"], 1.05; atol = 1e-12)
+    @test length(ps["params"]) == 2
+    for p in ps["params"]
+        @test isfinite(p["prior_sensitivity"])
+        @test isfinite(p["lik_sensitivity"])
+        @test p["diagnosis"] isa String
+    end
+    ps_custom = priorsense_num(fit_wide, data; alpha = 1.1)
+    @test isapprox(ps_custom["alpha"], 1.1; atol = 1e-12)
+    @test_throws ErrorException priorsense_num(fit_wide, data; alpha = 1.0)
+    @test_throws ErrorException priorsense_num(fit_wide, data; alpha = 0.5)
+
+    # 5e. Out-of-sample predictions (`predict_num`, `posterior_linpred`, `posterior_epred`, `posterior_predict`)
+    log_data = Dict("dims" => Dict("N" => 6), "x" => [-2.0, -1.0, -0.2, 0.4, 1.2, 2.1], "y" => [0, 0, 0, 1, 1, 1])
+    log_fit = sample_num(_LOGISTIC_NUM, log_data; chains = 2, warmup = 80, draws = 60, seed = 201)
+    newdata = Dict("dims" => Dict("N" => 3), "x" => [-1.5, 0.0, 1.5])
+
+    lin = posterior_linpred(log_fit, newdata; seed = 42)
+    ep = posterior_epred(log_fit, newdata; seed = 42)
+    pp = posterior_predict(log_fit, newdata; seed = 42)
+    pp2 = predict_num(log_fit, newdata; kind = "predict", seed = 42)
+    @test lin["kind"] == "linpred"
+    @test ep["kind"] == "epred"
+    @test pp["kind"] == "predict"
+    @test pp["draws"] == pp2["draws"] # deterministic Philox seed
+    @test ep["n_draws"] == 120 && ep["n_obs"] == 3
+    @test all(all(v -> 0.0 < v < 1.0, row) for row in ep["draws"])
+    @test all(all(v -> v == 0.0 || v == 1.0, row) for row in pp["draws"])
+    @test all(all(isfinite, row) for row in lin["draws"])
+    @test_throws ErrorException predict_num(log_fit, newdata; kind = "unknown")
+
+    # Hierarchical unseen Set-dim group level handling (`allow_new_levels`)
+    grp_data = Dict("dims" => Dict("G" => 2, "N" => 4), "group" => [0, 0, 1, 1], "y" => [1.0, 1.2, -1.0, -0.8])
+    grp_fit = sample_num(_GROUPED_HIER_NUM, grp_data; chains = 2, warmup = 60, draws = 50, seed = 202)
+    unseen = Dict("dims" => Dict("G" => 3, "N" => 2), "group" => [0, 2])
+    pred_allow = predict_num(grp_fit, unseen; allow_new_levels = true, seed = 77)
+    @test pred_allow["n_seen_groups"] == 1
+    @test pred_allow["n_unseen_groups_drawn"] == 1
+    @test_throws ErrorException predict_num(grp_fit, unseen; allow_new_levels = false, seed = 77)
+
+    # 5f. Prior, Primed-Prior, and Posterior SBC (`sbc_num`, `posterior_sbc`)
+    sbc_data = Dict("dims" => Dict("N" => 4), "y" => [0.5, -0.2, 0.8, 0.1])
+    rep_prior = sbc_num(_NORMAL_WIDE_NUM, sbc_data; sims = 4, chains = 1, warmup = 30, draws = 20, seed = 42)
+    @test rep_prior["mode"] == "prior"
+    @test rep_prior["model_name"] == "normal_wide"
+    @test rep_prior["n_sims"] == 4
+    @test rep_prior["n_failed_sims"] == 0
+    @test isapprox(rep_prior["primed_acceptance_rate"], 1.0; atol = 1e-12)
+    @test any(q -> q["name"] == "joint_log_lik", rep_prior["quantities"])
+
+    rep_primed = sbc_num(
+        _NORMAL_WIDE_NUM,
+        sbc_data;
+        sims = 4,
+        chains = 1,
+        warmup = 30,
+        draws = 20,
+        seed = 43,
+        primed_bounds = Dict("mu" => (-2.0, 2.0)),
+    )
+    @test rep_primed["mode"] == "prior"
+    @test rep_primed["n_failed_sims"] == 0
+    @test 0.0 < rep_primed["primed_acceptance_rate"] <= 1.0
+
+    rep_post = posterior_sbc(_NORMAL_WIDE_NUM, sbc_data; sims = 3, chains = 1, warmup = 30, draws = 20, seed = 44)
+    @test rep_post["mode"] == "posterior"
+    @test rep_post["n_sims"] == 3
+    @test rep_post["n_failed_sims"] == 0
+    @test !isempty(rep_post["quantities"])
+
+    # TuringLoweringResult overload for sbc_num / posterior_sbc
+    @model function _sbc_turing_normal(y)
+        mu ~ Normal(0.0, 2.0)
+        sigma ~ truncated(Normal(0.0, 1.5); lower = 0.0)
+        for i in eachindex(y)
+            y[i] ~ Normal(mu, sigma)
+        end
+    end
+    low_sbc = from_turing(_sbc_turing_normal([0.4, -0.3, 0.7, 0.2]))
+    rep_turing_sbc = sbc_num(low_sbc; sims = 3, chains = 1, warmup = 30, draws = 20, seed = 55)
+    @test rep_turing_sbc["mode"] == "prior"
+    @test rep_turing_sbc["n_failed_sims"] == 0
+
+    # SBC error guards
+    @test_throws ErrorException sbc_num(_NORMAL_WIDE_NUM, sbc_data; sims = 0)
+    @test_throws ErrorException sbc_num(_NORMAL_WIDE_NUM, sbc_data; mode = "invalid")
+    @test_throws ErrorException sbc_num(
+        _NORMAL_WIDE_NUM,
+        sbc_data;
+        sims = 2,
+        mode = "posterior",
+        primed_bounds = Dict("mu" => (-1.0, 1.0)),
+    )
+end

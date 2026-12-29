@@ -193,6 +193,131 @@ int numenomics_ppl_log_density(
     NumenomicsError **out_err
 );
 
+/* ========================================================================= */
+/* Post-Fit Workflow Diagnostics, Prediction & Calibration                   */
+/* ========================================================================= */
+
+/*
+ * Compute PSIS-LOO-CV and WAIC diagnostics from a serialized `numfit/v1` JSON
+ * artifact and observed data bindings via `numenomics_lower::compute_loo`.
+ *
+ * - `fit_json`: required non-NULL `numfit/v1` JSON string.
+ * - `data_json`: nullable (defaults to `"{}"`); JSON data bindings.
+ * - `out_json`: required non-NULL out-pointer receiving serialized `LooResult`
+ *   JSON (`model_name`, `n_draws`, `n_obs`, `elpd_loo`, `se_elpd_loo`,
+ *   `p_loo`, `elpd_waic`, `p_waic`, `max_pareto_k`, `n_k_good`, `n_k_ok`,
+ *   `n_k_bad`, `n_k_very_bad`, `pointwise_elpd`, `pointwise_pareto_k`).
+ * - `out_err`: nullable error out-pointer.
+ */
+int numenomics_ppl_loo(
+    const char *fit_json,
+    const char *data_json,       /* nullable -> "{}" */
+    char **out_json,
+    NumenomicsError **out_err
+);
+
+/*
+ * Compare multiple PSIS-LOO results and compute Yao et al. (2018) Bayesian
+ * stacking weights via `numenomics_lower::loo_compare` and
+ * `numenomics_lower::stacking_weights`.
+ *
+ * - `named_loos_json`: required non-NULL JSON string, either a JSON object
+ *   `{"model_a": <LooResult>, "model_b": <LooResult>}` or a JSON array
+ *   `[{"name": "model_a", "loo": <LooResult>}, ...]`.
+ * - `out_json`: required non-NULL out-pointer receiving JSON with keys
+ *   `comparison` (ranked array of `LooCompareRow`) and `stacking_weights`
+ *   (object mapping model names to simplex weights summing to 1).
+ * - `out_err`: nullable error out-pointer.
+ */
+int numenomics_ppl_loo_compare(
+    const char *named_loos_json,
+    char **out_json,
+    NumenomicsError **out_err
+);
+
+/*
+ * Compute Kallioinen et al. (2024) `priorsense` power-scaling prior and
+ * likelihood sensitivity diagnostics via `numenomics_lower::power_scale_sensitivity`.
+ *
+ * - `fit_json`: required non-NULL `numfit/v1` JSON string.
+ * - `data_json`: nullable (defaults to `"{}"`); JSON data bindings.
+ * - `alpha`: power-scaling exponent (must be finite and > 1.0; typical default `1.05`).
+ * - `out_json`: required non-NULL out-pointer receiving serialized
+ *   `PowerScaleResult` JSON (`model_name`, `alpha`, `n_draws`, `params`, ...).
+ * - `out_err`: nullable error out-pointer.
+ */
+int numenomics_ppl_priorsense(
+    const char *fit_json,
+    const char *data_json,       /* nullable -> "{}" */
+    double alpha,
+    char **out_json,
+    NumenomicsError **out_err
+);
+
+/*
+ * Evaluate out-of-sample posterior predictions (`"linpred"`, `"epred"`, or
+ * `"predict"`) from a serialized `numfit/v1` artifact via
+ * `numenomics_lower::predict_with_kind`.
+ *
+ * - `fit_json`: required non-NULL `numfit/v1` JSON string.
+ * - `newdata_json`: nullable (defaults to `"{}"`); JSON object with new
+ *   covariate/index/dimension bindings.
+ * - `allow_new_levels`: non-zero enables fresh random-effect draws for unseen
+ *   `Set`-dim group levels; `0` rejects unseen levels.
+ * - `seed`: deterministic 64-bit Philox PRNG seed.
+ * - `kind`: nullable (defaults to `"predict"`); `"linpred"`, `"epred"`, or `"predict"`.
+ * - `out_json`: required non-NULL out-pointer receiving serialized
+ *   `PredictResult` JSON (`kind`, `model_name`, `observed_var`, `n_draws`,
+ *   `n_obs`, `n_seen_groups`, `n_unseen_groups_drawn`, `summaries`, `draws`).
+ * - `out_err`: nullable error out-pointer.
+ */
+int numenomics_ppl_predict(
+    const char *fit_json,
+    const char *newdata_json,    /* nullable -> "{}" */
+    int allow_new_levels,
+    uint64_t seed,
+    const char *kind,            /* nullable -> "predict" */
+    char **out_json,
+    NumenomicsError **out_err
+);
+
+/*
+ * Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior
+ * & Posterior SBC) via `numenomics_lower::run_sbc` and
+ * `numenomics_lower::run_posterior_sbc`.
+ *
+ * - `source`: required non-NULL `.num` source text.
+ * - `data_json`: nullable (defaults to `"{}"`); JSON data/dimension bindings.
+ * - `model_name`: nullable model selector.
+ * - `sims`: number of SBC simulation replications (must be >= 1).
+ * - `chains`: number of Markov chains per simulation (must be >= 1).
+ * - `warmup`: warmup iterations per chain.
+ * - `draws`: post-warmup draws per chain (must be >= 1).
+ * - `seed`: deterministic 64-bit root PRNG seed.
+ * - `primed_bounds_json`: nullable JSON object `{"param": [lo, hi], ...}` with
+ *   finite `lo < hi` for Primed-Prior SBC (only supported when `mode` is `"prior"`).
+ * - `mode`: nullable (defaults to `"prior"`); `"prior"` or `"posterior"`.
+ * - `out_json`: required non-NULL out-pointer receiving serialized `SbcReport`
+ *   JSON (`mode`, `model_name`, `model_hash`, `n_sims`, `n_failed_sims`,
+ *   `total_divergences`, `primed_acceptance_rate`, `min_log_gamma`, `passed`,
+ *   `quantities`, ...).
+ * - `out_err`: nullable error out-pointer.
+ */
+int numenomics_ppl_sbc(
+    const char *source,
+    const char *data_json,          /* nullable -> "{}" */
+    const char *model_name,         /* nullable */
+    size_t sims,
+    size_t chains,
+    size_t warmup,
+    size_t draws,
+    uint64_t seed,
+    const char *primed_bounds_json, /* nullable */
+    const char *mode,               /* nullable -> "prior" */
+    char **out_json,
+    NumenomicsError **out_err
+);
+
 #ifdef __cplusplus
 }
 #endif
