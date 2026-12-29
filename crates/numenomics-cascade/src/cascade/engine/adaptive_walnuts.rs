@@ -50,7 +50,9 @@ use crate::cascade::engine::scout::{DiscoveredBasin, reaches_a_mode};
 use crate::cascade::engine::subspace_funnel::SubspaceFunnel;
 use crate::cascade::engine::trace;
 use crate::cascade::engine::warmup_split::{RunLeft, WarmupWindow};
-use crate::cascade::engine::{CascadeConfig, CascadeDiagnostics, CascadeKernel, RefTarget};
+use crate::cascade::engine::{
+    CascadeConfig, CascadeDiagnostics, CascadeKernel, MAX_DENSE_TRANSPORT_DIM, RefTarget,
+};
 use crate::cascade::plan::{BudgetedTarget, Deadline, EvalBudget, Stopwatch};
 use crate::par::{par_for_each_mut, par_map};
 use crate::sampling::{self, StreamTag};
@@ -1301,7 +1303,7 @@ fn try_install_neck_pencil<T: Target + Sync>(
         dim: d,
         ..Default::default()
     };
-    if d <= 64 || cond_gaussian.is_some() || !funnels.is_empty() {
+    if d <= 64 || d > MAX_DENSE_TRANSPORT_DIM || cond_gaussian.is_some() || !funnels.is_empty() {
         empty_diag.reject_reason = Some("pre-gate skipped".to_owned());
         return (None, empty_diag);
     }
@@ -1473,6 +1475,9 @@ fn install_child_funnels<T: Target + Sync>(
     tried_initial_fit: &mut bool,
 ) -> Option<(Vec<WindowChainStat>, String)> {
     let d = target.dim();
+    if d > MAX_DENSE_TRANSPORT_DIM {
+        return None;
+    }
     let left = stop.saturating_sub(budget.used()).min(work);
     let cost = child_funnels::fit_evals(d);
     let micros = |seconds: f64| (1e6 * seconds) as u64;
@@ -4283,5 +4288,147 @@ mod tests {
             m_stuck.lp_rhat > 1.2 || m_stuck.med_rhat > 1.2,
             "stuck chains must fail mixing check: {m_stuck:?}"
         );
+    }
+
+    #[test]
+    fn dim_above_dense_transport_cap_skips_all_three_transports_with_zero_evals() {
+        // D = 513 (> MAX_DENSE_TRANSPORT_DIM = 512) funnel target: all three O(D^3) dense
+        // transports (`NeckPencil`, `ChildFunnels`, `SubspaceFunnel`) must skip immediately
+        // with zero Hessian / target evaluations.
+        const D: usize = MAX_DENSE_TRANSPORT_DIM + 1;
+
+        struct Funnel513 {
+            evals: AtomicU64,
+        }
+        impl Target for Funnel513 {
+            fn dim(&self) -> usize {
+                D
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                self.evals.fetch_add(1, Ordering::Relaxed);
+                let v = x[0];
+                let inv_var = (-v).exp();
+                let mut lp = -0.5 * v * v / 9.0 - 0.5 * ((D - 1) as f64) * v;
+                for &xi in &x[1..] {
+                    lp -= 0.5 * xi * xi * inv_var;
+                }
+                lp
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                self.evals.fetch_add(1, Ordering::Relaxed);
+                let v = x[0];
+                let inv_var = (-v).exp();
+                let mut sum_sq = 0.0;
+                for i in 1..D {
+                    let xi = x[i];
+                    sum_sq += xi * xi;
+                    grad[i] = -xi * inv_var;
+                }
+                grad[0] = -v / 9.0 - 0.5 * ((D - 1) as f64) + 0.5 * sum_sq * inv_var;
+                -0.5 * v * v / 9.0 - 0.5 * ((D - 1) as f64) * v - 0.5 * sum_sq * inv_var
+            }
+        }
+
+        let target = Funnel513 {
+            evals: AtomicU64::new(0),
+        };
+        let cfg = NutsConfig {
+            max_tree_depth: 3,
+            ..NutsConfig::default()
+        };
+        let mut metric = LowRankDiagMetric::diagonal(&vec![1.0; D]);
+        let mut states: Vec<PooledChainState> = (0..2)
+            .map(|k| {
+                let mut eval = CascadeTargetEval::new(&target, None, &[]);
+                let init = vec![0.2 * (k as f64); D];
+                let mut st = numenomics_algo::nuts::init_pooled_chain(
+                    &mut eval,
+                    D,
+                    k,
+                    100 + u64::from(k),
+                    &cfg,
+                    &[init.as_slice()],
+                )
+                .expect("init 513D chain");
+                numenomics_algo::nuts::run_pooled_warmup_window(
+                    &mut st,
+                    &mut eval,
+                    &metric,
+                    0,
+                    8,
+                    0,
+                    8,
+                    0,
+                    200 + u64::from(k),
+                    &cfg,
+                    |_, _| {},
+                )
+                .expect("warmup 513D chain");
+                st
+            })
+            .collect();
+
+        // 1. `SubspaceFunnel::fit_with_deadline` skips immediately with empty output.
+        let histories: Vec<_> = states
+            .iter()
+            .map(PooledChainState::adapter_histories)
+            .collect();
+        assert_eq!(SubspaceFunnel::fit_with_deadline(&histories, None).len(), 0);
+
+        // Reset counter and budget so any dense-transport probe shows up immediately.
+        target.evals.store(0, Ordering::Relaxed);
+        let budget = EvalBudget::new(u64::MAX);
+        let mut cond_gaussian: Option<ConditionalTransport> = None;
+
+        // 2. `try_install_neck_pencil` skips with 0 evals even with uncapped budget.
+        let (np_res, np_diag) = try_install_neck_pencil(
+            &target,
+            &mut cond_gaussian,
+            &[],
+            &mut states,
+            &mut metric,
+            u64::MAX,
+            1e-6,
+            8,
+            42,
+            0,
+            &cfg,
+            &budget,
+            u64::MAX,
+            u64::MAX,
+            None,
+            false,
+            true,
+        );
+        assert!(np_res.is_none());
+        assert_eq!(np_diag.probes_used, 0);
+        assert_eq!(np_diag.reject_reason.as_deref(), Some("pre-gate skipped"));
+        assert_eq!(budget.used(), 0);
+        assert_eq!(target.evals.load(Ordering::Relaxed), 0);
+
+        // 3. `install_child_funnels` skips before `fit_evals` and `tried_initial_fit`, 0 evals.
+        let mut tried_initial_fit = false;
+        let cf_res = install_child_funnels(
+            &target,
+            &mut cond_gaussian,
+            &mut states,
+            &mut metric,
+            8,
+            42,
+            0,
+            u64::MAX,
+            1e-6,
+            &cfg,
+            &budget,
+            u64::MAX,
+            u64::MAX,
+            None,
+            false,
+            &mut tried_initial_fit,
+        );
+        assert!(cf_res.is_none());
+        assert!(!tried_initial_fit);
+        assert_eq!(budget.used(), 0);
+        assert_eq!(target.evals.load(Ordering::Relaxed), 0);
     }
 }

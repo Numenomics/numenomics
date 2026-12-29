@@ -337,7 +337,7 @@ impl SubspaceFunnel {
             return funnels;
         };
         let d = first.len();
-        if deadline.is_some_and(|dl| dl.passed()) {
+        if d > super::MAX_DENSE_TRANSPORT_DIM || deadline.is_some_and(|dl| dl.passed()) {
             return funnels;
         }
         let (mut train, mut select, mut gate) = (Draws::new(d), Draws::new(d), Draws::new(d));

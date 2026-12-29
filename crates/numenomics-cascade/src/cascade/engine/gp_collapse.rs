@@ -1434,4 +1434,90 @@ mod tests {
             "gp_exp_quad_cov with constrained hyperparams + mean offset must certify"
         );
     }
+
+    #[test]
+    fn gp_cholesky_tail_small_coord_gradient_bug_is_rejected_by_certification() {
+        // Ill-conditioned GP/Cholesky model where an extreme probe reaches `|lp| > 5e11` and
+        // `|g_sigma| ~ 1.4e12` while `|g_rho| ~ 400`. An injected `0.01` error on `g_rho` MUST
+        // be rejected by certification (huge `g_sigma` must never mask a small-coordinate bug).
+        let n = 8_usize;
+        let xs: Vec<f64> = (0..n).map(|i| 1e-8 * (i as f64)).collect();
+        let ys: Vec<f64> = xs.iter().map(|&x| 10_000.0 * (0.5 + x.cos())).collect();
+        let x_json: Vec<String> = xs.iter().map(|v| format!("{v:.16}")).collect();
+        let y_json: Vec<String> = ys.iter().map(|v| format!("{v:.16}")).collect();
+        let data = format!(
+            r#"{{"N":{n},"x":[{}],"y":[{}]}}"#,
+            x_json.join(","),
+            y_json.join(",")
+        );
+        let mir = r"
+        ((input_vars
+          ((N <opaque> SInt)
+           (x <opaque> (SArray SReal (Var N)))
+           (y <opaque> (SVector AoS (Var N)))))
+         (prepare_data
+          ((Decl (decl_adtype DataOnly) (decl_id N) (decl_type (Sized SInt)) (initialize Default))
+           (Decl (decl_adtype DataOnly) (decl_id x) (decl_type (Sized (SArray SReal (Var N)))) (initialize Default))
+           (Decl (decl_adtype DataOnly) (decl_id y) (decl_type (Sized (SVector AoS (Var N)))) (initialize Default))))
+         (log_prob
+          ((Decl (decl_adtype AutoDiffable) (decl_id alpha) (decl_type (Sized SReal)) (initialize Default))
+           (Decl (decl_adtype AutoDiffable) (decl_id rho) (decl_type (Sized SReal)) (initialize Default))
+           (Decl (decl_adtype AutoDiffable) (decl_id sigma) (decl_type (Sized SReal)) (initialize Default))
+           (Decl (decl_adtype AutoDiffable) (decl_id mu) (decl_type (Sized SReal)) (initialize Default))
+           (Decl (decl_adtype AutoDiffable) (decl_id eta) (decl_type (Sized (SVector AoS (Var N)))) (initialize Default))
+           (Decl (decl_adtype AutoDiffable) (decl_id K) (decl_type (Sized (SMatrix AoS (Var N) (Var N))))
+            (initialize (Assign (FunApp (StanLib Plus__)
+             ((FunApp (StanLib gp_exp_quad_cov) ((Var x) (Var alpha) (Var rho)))
+              (FunApp (StanLib diag_matrix) ((FunApp (StanLib rep_vector) ((Lit Real 1e-10) (Var N))))))))))
+           (Decl (decl_adtype AutoDiffable) (decl_id L_K) (decl_type (Sized (SMatrix AoS (Var N) (Var N))))
+            (initialize (Assign (FunApp (StanLib cholesky_decompose) ((Var K))))))
+           (Decl (decl_adtype AutoDiffable) (decl_id f) (decl_type (Sized (SVector AoS (Var N))))
+            (initialize (Assign (FunApp (StanLib Plus__)
+             ((Var mu) (FunApp (StanLib Times__) ((Var L_K) (Var eta))))))))
+           (TargetPE (FunApp (StanLib normal_lpdf) ((Var alpha) (Lit Real 0.0) (Lit Real 2.0))))
+           (TargetPE (FunApp (StanLib normal_lpdf) ((Var rho) (Lit Real 0.0) (Lit Real 2.0))))
+           (TargetPE (FunApp (StanLib normal_lpdf) ((Var sigma) (Lit Real 0.0) (Lit Real 1.0))))
+           (TargetPE (FunApp (StanLib normal_lpdf) ((Var mu) (Lit Real 0.0) (Lit Real 2.0))))
+           (TargetPE (FunApp (StanLib std_normal_lpdf) ((Var eta))))
+           (TargetPE (FunApp (StanLib normal_lpdf) ((Var y) (Var f) (Var sigma))))))
+         (output_vars
+          ((alpha <opaque> ((out_unconstrained_st SReal) (out_constrained_st SReal) (out_block Parameters) (out_trans (Lower (Lit Real 0.0)))))
+           (rho <opaque> ((out_unconstrained_st SReal) (out_constrained_st SReal) (out_block Parameters) (out_trans (Lower (Lit Real 0.0)))))
+           (sigma <opaque> ((out_unconstrained_st SReal) (out_constrained_st SReal) (out_block Parameters) (out_trans (Lower (Lit Real 0.0)))))
+           (mu <opaque> ((out_unconstrained_st SReal) (out_constrained_st SReal) (out_block Parameters) (out_trans Identity)))
+           (eta <opaque> ((out_unconstrained_st (SVector AoS (Var N))) (out_constrained_st (SVector AoS (Var N))) (out_block Parameters) (out_trans Identity))))))
+        ";
+        let mg = ModelGraph::from_stan_mir(mir, None, &data).expect("MIR lift");
+        let compiled = mg.compile_density().expect("compiled density");
+
+        struct PerturbedGpOracle(CompiledDensity);
+        impl Target for PerturbedGpOracle {
+            fn dim(&self) -> usize {
+                self.0.dim()
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                self.0.log_density(x, &mut DensityScratch::default())
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let lp = self
+                    .0
+                    .log_density_grad(x, grad, &mut DensityScratch::default());
+                if lp.abs() > 5e11 {
+                    grad[1] += 0.01;
+                }
+                lp
+            }
+            fn normalization(&self) -> NormalizationProvenance {
+                NormalizationProvenance::Unknown
+            }
+        }
+
+        let inner = PerturbedGpOracle(compiled.clone());
+        let mut target =
+            crate::cascade::engine::compiled_target::CompiledTarget::new(&inner, compiled);
+        let err = target
+            .certify(6)
+            .expect_err("0.01 gradient bug on small g_rho coord must fail certification");
+        assert!(err.contains("gradient differs"), "{err}");
+    }
 }
