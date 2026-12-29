@@ -220,6 +220,11 @@ impl Translator {
                     let args = self.exprs(args, line)?;
                     return functions::lpdf(dist, value, args, self.need).map_err(at);
                 }
+                if let Some(dist) = name.strip_suffix("_lccdf") {
+                    let value = self.expr(value, line)?;
+                    let args = self.exprs(args, line)?;
+                    return functions::lccdf(dist, value, args, self.need).map_err(at);
+                }
                 refuse(
                     format!("{name} inside an expression"),
                     "a density is supported as its own `target +=` term, optionally weighted, or as a scalar normalized `_lpdf` expression",

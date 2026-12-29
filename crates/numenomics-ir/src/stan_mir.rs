@@ -3387,6 +3387,9 @@ impl Exec {
             .filter(|f| f.head() == Some("StanLib"))
             .and_then(|f| f.list().and_then(|x| x.get(1)).and_then(Sexp::atom))
             .and_then(|n| {
+                if n == "wiener_lccdf" {
+                    return Some(n.to_string());
+                }
                 ["_lupdf", "_lpdf", "_lupmf", "_lpmf"]
                     .iter()
                     .find_map(|suf| n.strip_suffix(suf))
@@ -3754,7 +3757,7 @@ impl Exec {
             "normal" | "gamma" | "beta" | "cauchy" | "lognormal" | "inv_gamma" => 3,
             "std_normal" => 1,
             "student_t" => 4,
-            "wiener" => 5,
+            "wiener" | "wiener_lccdf" => 5,
             "poisson" | "poisson_log" | "bernoulli" | "bernoulli_logit" | "exponential" => 2,
             _ => {
                 return Err(unsupported(format!(
@@ -3794,6 +3797,10 @@ impl Exec {
                         rt: konst(0)?,
                         boundary: Boundary::Upper,
                     },
+                    vec![a(1), a(2), a(3), a(4)],
+                ),
+                "wiener_lccdf" => (
+                    FactorKind::WienerSurvival { rt: konst(0)? },
                     vec![a(1), a(2), a(3), a(4)],
                 ),
                 "poisson" | "poisson_log" => {
@@ -4345,6 +4352,7 @@ fn const_lcdf_lccdf_expr(name: &str, v: &[Tensor]) -> Option<IrResult<Tensor>> {
         "exponential" => 2,
         "normal" | "cauchy" => 3,
         "student_t" => 4,
+        "wiener" if is_ccdf => 5,
         _ => return None,
     };
     if v.len() != arity {
@@ -4418,6 +4426,15 @@ fn const_lcdf_lccdf_expr(name: &str, v: &[Tensor]) -> Option<IrResult<Tensor>> {
                 } else {
                     (-(-beta * y).exp_m1()).ln()
                 }
+            }
+            "wiener" => {
+                let v = crate::wiener::wiener_lccdf(a(0), a(1), a(2), a(3), a(4));
+                if !v.is_finite() {
+                    return Some(Err(unsupported(format!(
+                        "{name}: invalid wiener_lccdf domain"
+                    ))));
+                }
+                v
             }
             // student_t(y | nu, mu, sigma)
             _ => {
@@ -6820,5 +6837,64 @@ mod tests {
             enc.lo,
             enc.hi
         );
+
+        // S6: Constant wiener_lccdf evaluates accurately via const_lcdf_lccdf_expr, and
+        // FactorKind::WienerSurvival evaluates with exact value and Dual gradient.
+        let t_w = stanlib(
+            "wiener_lccdf",
+            &[
+                Tensor::scalar(Expr::c(0.8), false),
+                Tensor::scalar(Expr::c(1.2), false),
+                Tensor::scalar(Expr::c(0.15), false),
+                Tensor::scalar(Expr::c(0.5), false),
+                Tensor::scalar(Expr::c(1.5), false),
+            ],
+        )
+        .unwrap();
+        let w_val = t_w.data[0].eval_f64(&|_| 0.0);
+        let w_expected = crate::wiener::wiener_lccdf(0.8, 1.2, 0.15, 0.5, 1.5);
+        assert!(
+            (w_val - w_expected).abs() < 1e-13,
+            "const wiener_lccdf: got {w_val} vs {w_expected}"
+        );
+
+        let mut g_w = FactorGraph::new();
+        let _ = g_w
+            .add_block(
+                "alpha",
+                VarType::Constrained(SupportConstraint::LowerBound(0.0)),
+                &[],
+                false,
+            )
+            .unwrap();
+        let _ = g_w
+            .add_block(
+                "tau",
+                VarType::Constrained(SupportConstraint::Bounded { lo: 0.0, hi: 0.5 }),
+                &[],
+                false,
+            )
+            .unwrap();
+        let _ = g_w
+            .add_block(
+                "beta",
+                VarType::Constrained(SupportConstraint::Bounded { lo: 0.0, hi: 1.0 }),
+                &[],
+                false,
+            )
+            .unwrap();
+        let _ = g_w
+            .add_block("delta", VarType::Continuous, &[], false)
+            .unwrap();
+        g_w.add_factor(
+            "surv",
+            FactorKind::WienerSurvival { rt: 0.8 },
+            &[Expr::slot(0), Expr::slot(1), Expr::slot(2), Expr::slot(3)],
+        )
+        .unwrap();
+        let u_pt = [1.2_f64.ln(), (0.15_f64 / 0.35).ln(), 0.0, 1.5];
+        let mut grad = [0.0; 4];
+        let lp = g_w.eval_log_density_grad(&u_pt, &mut grad).unwrap();
+        assert!(lp.is_finite() && grad.iter().all(|g| g.is_finite()));
     }
 }

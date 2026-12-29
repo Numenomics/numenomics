@@ -135,6 +135,7 @@ Continuous — skewed / response-time / circular / extreme (6):
   shifted_lognormal(mu, sigma, ndt)
   gen_extreme_value(mu, sigma, xi)
   wiener(alpha, tau, beta, delta)
+  wiener_lccdf(y, alpha, tau, beta, delta)   (right-censored log-survival kernel)
 
 Continuous — positive `(0, +inf)` (11):
   half_normal(sigma)            half_student_t(nu, sigma)     half_cauchy(scale)

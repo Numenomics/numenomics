@@ -2454,7 +2454,9 @@ impl Emitter {
                 }
             }
             Role::AtMost | Role::AtLeast => {
-                if !dists::has_cdf(family) {
+                if !(dists::has_cdf(family)
+                    || (family == DistFamily::Wiener && matches!(role, Role::AtLeast)))
+                {
                     return refuse(
                         format!("{raw_dist} CDF that depends on parameters"),
                         CDF_FAMILIES,

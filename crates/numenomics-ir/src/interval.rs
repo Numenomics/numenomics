@@ -524,6 +524,16 @@ impl Real for Interval {
             |x| special_up(x).min(1.0),
         )
     }
+    fn erfcx_nonneg(&self) -> Self {
+        if self.hi < 0.0 {
+            return Self::ENTIRE;
+        }
+        // erfcx is strictly decreasing on [0, +inf).
+        let lo_arg = self.lo.max(0.0);
+        let lo = special_down(special::erfcx_nonneg(self.hi)).max(0.0);
+        let hi = special_up(special::erfcx_nonneg(lo_arg));
+        Self::sanitize(lo, hi)
+    }
     fn normal_lcdf(&self) -> Self {
         // ln Phi is increasing; endpoint enclosures with relative slack (the f64 kernel
         // is accurate to a few ULPs, and the tail branch is a convergent CF in log space).

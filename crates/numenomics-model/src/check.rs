@@ -1766,7 +1766,7 @@ impl<'a> Checker<'a> {
             }
         }
         match density {
-            DensityKernel::NormalLpdf => {
+            DensityKernel::NormalLpdf | DensityKernel::WienerLccdf => {
                 let mut common_dims: Option<&[DimId]> = None;
                 for t in arg_tys {
                     if !t.dims.is_empty() {

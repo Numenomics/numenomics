@@ -742,6 +742,192 @@ fn wiener_f0_large_log(t_star: f64, w: f64) -> Option<f64> {
     val.is_finite().then_some(val)
 }
 
+/// Evaluates the exact right-censored two-boundary Wiener first-passage log-survival
+/// `wiener_lccdf(y, alpha, tau, beta, delta) = ln P(T > y)` (Lean `NumenomicsPPL.WienerSurvival`).
+///
+/// # Domain convention
+/// - Requires `alpha > 0`, `tau >= 0`, `0 < beta < 1`, and finite inputs.
+/// - When `y <= tau`, no boundary crossing can occur before `tau`, so `P(T > y) = 1`
+///   and `ln S(y) = 0.0`.
+#[must_use]
+pub fn wiener_lccdf_logp(
+    y: f64,
+    alpha: f64,
+    tau: f64,
+    beta: f64,
+    delta: f64,
+    site: SourceSpan,
+) -> Outcome {
+    if !y.is_finite()
+        || !alpha.is_finite()
+        || !tau.is_finite()
+        || !beta.is_finite()
+        || !delta.is_finite()
+    {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: "non-finite input to `wiener_lccdf`".into(),
+        };
+    }
+    if alpha <= 0.0 || tau < 0.0 || beta <= 0.0 || beta >= 1.0 {
+        return Outcome::OutsideSupport;
+    }
+    let elapsed = y - tau;
+    if elapsed <= 0.0 {
+        return Outcome::Finite(0.0);
+    }
+    let u = elapsed / (alpha * alpha);
+    let mu = delta * alpha;
+    let Some(val) = wiener_log_survival_ref(u, beta, mu) else {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::NaN,
+            message: "failed to evaluate Wiener survival series".into(),
+        };
+    };
+    check_finite_logp(val, "wiener_lccdf", site)
+}
+
+fn wiener_log_survival_ref(u: f64, w: f64, mu: f64) -> Option<f64> {
+    if u < 0.25 {
+        wiener_log_survival_small_ref(u, w, mu)
+    } else {
+        wiener_log_survival_large_ref(u, w, mu)
+    }
+}
+
+fn wiener_log_survival_small_ref(u: f64, w: f64, mu: f64) -> Option<f64> {
+    let mut max_k: i32 = 5;
+    while max_k < 500 {
+        let d = f64::from(2 * max_k - 2);
+        if -(d * d) / (2.0 * u) < -52.0 {
+            break;
+        }
+        max_k += 1;
+    }
+    let mu_u = mu * u;
+    let half_mu2_u = 0.5 * mu * mu * u;
+    let tilt_up = mu * (1.0 - w) - half_mu2_u;
+    let tilt_lo = -mu * w - half_mu2_u;
+    let inv_2u = 0.5 / u;
+    let inv_sqrt_2u = inv_2u.sqrt();
+
+    let straddles_k0 = -w < mu_u && mu_u < 1.0 - w;
+    let c_shift = if straddles_k0 {
+        0.0
+    } else {
+        let mut e_max = f64::NEG_INFINITY;
+        for k in -max_k..=max_k {
+            let kf = f64::from(k);
+            let d_dir_up = 1.0 - w - 2.0 * kf;
+            let d_dir_lo = -w - 2.0 * kf;
+            e_max = e_max
+                .max(tilt_up - d_dir_up * d_dir_up * inv_2u)
+                .max(tilt_lo - d_dir_lo * d_dir_lo * inv_2u);
+            if d_dir_lo < mu_u && mu_u < d_dir_up {
+                e_max = e_max.max(2.0 * kf * mu);
+            }
+            let d_img_up = 1.0 + w - 2.0 * kf;
+            let d_img_lo = w - 2.0 * kf;
+            e_max = e_max
+                .max(tilt_up - d_img_up * d_img_up * inv_2u)
+                .max(tilt_lo - d_img_lo * d_img_lo * inv_2u);
+            if d_img_lo < mu_u && mu_u < d_img_up {
+                e_max = e_max.max(2.0 * (kf - w) * mu);
+            }
+        }
+        e_max.min(0.0)
+    };
+
+    let eval_pair = |d1: f64, d0: f64, pref: f64, skip_unit: bool| -> f64 {
+        let a1 = (d1 - mu_u) * inv_sqrt_2u;
+        let a0 = (d0 - mu_u) * inv_sqrt_2u;
+        let e1 = tilt_up - d1 * d1 * inv_2u - c_shift;
+        let e0 = tilt_lo - d0 * d0 * inv_2u - c_shift;
+        if a1 <= 0.0 {
+            0.5 * e1.exp() * erfcx_fn(-a1) - 0.5 * e0.exp() * erfcx_fn(-a0)
+        } else if a0 >= 0.0 {
+            0.5 * e0.exp() * erfcx_fn(a0) - 0.5 * e1.exp() * erfcx_fn(a1)
+        } else {
+            let t = 0.5 * e1.exp() * erfcx_fn(a1) + 0.5 * e0.exp() * erfcx_fn(-a0);
+            if skip_unit {
+                -t
+            } else {
+                (pref - c_shift).exp() - t
+            }
+        }
+    };
+
+    let mut acc = 0.0_f64;
+    for k in -max_k..=max_k {
+        let kf = f64::from(k);
+        let two_k = 2.0 * kf;
+        let dir = eval_pair(
+            1.0 - w - two_k,
+            -w - two_k,
+            two_k * mu,
+            straddles_k0 && k == 0,
+        );
+        let img = eval_pair(1.0 + w - two_k, w - two_k, 2.0 * (kf - w) * mu, false);
+        acc += dir - img;
+    }
+
+    let val = if straddles_k0 {
+        if !acc.is_finite() || acc <= -1.0 {
+            return None;
+        }
+        acc.ln_1p()
+    } else {
+        if !acc.is_finite() || acc <= 0.0 {
+            return None;
+        }
+        c_shift + acc.ln()
+    };
+    val.is_finite().then_some(val)
+}
+
+fn wiener_log_survival_large_ref(u: f64, w: f64, mu: f64) -> Option<f64> {
+    let m_shift = (-mu * w).max(mu * (1.0 - w));
+    let exp_lo = (-mu * w - m_shift).exp();
+    let exp_hi = (mu * (1.0 - w) - m_shift).exp();
+    let bracket_odd = exp_lo + exp_hi;
+    let bracket_even = exp_lo - exp_hi;
+    let mu2 = mu * mu;
+    let reflect = w > 0.5;
+    let w_arg = if reflect { 1.0 - w } else { w };
+
+    let mut acc = 0.0_f64;
+    for k in 1_u32..=1000 {
+        let kf = f64::from(k);
+        let k_pi = kf * PI;
+        let decay = (-0.5 * (kf * kf - 1.0) * PI * PI * u).exp();
+        let mut sin_term = (k_pi * w_arg).sin();
+        if reflect && k % 2 == 0 {
+            sin_term = -sin_term;
+        }
+        let weight = (2.0 * k_pi * sin_term) / (mu2 + k_pi * k_pi);
+        let bracket = if k % 2 == 1 {
+            bracket_odd
+        } else {
+            bracket_even
+        };
+        acc += weight * bracket * decay;
+
+        let next_k = kf + 1.0;
+        let next_bound =
+            (4.0 / (next_k * PI)) * (-0.5 * (next_k * next_k - 1.0) * PI * PI * u).exp();
+        if k >= 3 && next_bound < f64::EPSILON * acc.abs().max(f64::MIN_POSITIVE) {
+            break;
+        }
+    }
+    if !acc.is_finite() || acc <= 0.0 {
+        return None;
+    }
+    let val = m_shift - f64::midpoint(mu2, PI * PI) * u + acc.ln();
+    val.is_finite().then_some(val)
+}
+
 /// Evaluates `dirichlet(alpha)` log-density at simplex vector `x`.
 #[must_use]
 pub fn dirichlet_logp(x: &[f64], alpha: &[f64], site: SourceSpan) -> Outcome {
@@ -1909,6 +2095,23 @@ fn scalar_dist_lcdf_lccdf(
                 }
             }
         }
+        DistFamily::Wiener if args[0] > 0.0 && args[1] >= 0.0 && args[2] > 0.0 && args[2] < 1.0 => {
+            let elapsed = x - args[1];
+            if elapsed <= 0.0 {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else {
+                let u = elapsed / (args[0] * args[0]);
+                let mu = args[3] * args[0];
+                let Some(lccdf) = wiener_log_survival_ref(u, args[2], mu) else {
+                    return Err(Outcome::Fault {
+                        site,
+                        kind: FaultKind::NaN,
+                        message: "failed to evaluate Wiener survival series".into(),
+                    });
+                };
+                Ok((log1mexp_neg(-lccdf), lccdf))
+            }
+        }
         DistFamily::Normal
         | DistFamily::HalfNormal
         | DistFamily::Exponential
@@ -1920,7 +2123,8 @@ fn scalar_dist_lcdf_lccdf(
         | DistFamily::Frechet
         | DistFamily::Gompertz
         | DistFamily::ShiftedLogNormal
-        | DistFamily::GenExtremeValue => Err(Outcome::OutsideSupport),
+        | DistFamily::GenExtremeValue
+        | DistFamily::Wiener => Err(Outcome::OutsideSupport),
         other => Err(Outcome::Fault {
             site,
             kind: FaultKind::UnsupportedOperation,

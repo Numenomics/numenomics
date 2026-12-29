@@ -370,6 +370,301 @@ pub fn wiener_zero_drift_lpdf(dt: f64, a: f64, w: f64) -> f64 {
     wiener_lpdf(dt, a, 0.0, w, 0.0)
 }
 
+/// Crossover normalized time `u = (y - tau) / alpha^2` between the small-time `erfcx`
+/// reflection series and the large-time shifted spectral series for [`wiener_lccdf`].
+pub const SURVIVAL_CROSSOVER_U: f64 = 0.25;
+
+/// Small-time `erfcx` drift-tilt factored series for `ln S(u; w, mu)` (Lean
+/// `NumenomicsPPL.WienerSurvival.wiener_erfcx_exponent_identity` and
+/// `wiener_erfcx_image_exponent_identity`).
+///
+/// Uses the exact `k`-independent drift tilt factorization
+/// `2 k mu - (delta - mu u)^2 / (2 u) = -delta^2 / (2 u) + mu * tilt - 0.5 * mu^2 * u`
+/// (and its image-charge counterpart with `2 (k - w) mu`) so every `k`-dependent exponent
+/// is `<= 0` and no `exp(2 k mu)` overflow can occur for arbitrarily large `|mu|`.
+///
+/// # Errors
+/// Returns an error for interval enclosures whose `z`-bounds straddle `0` inside a branch.
+pub fn wiener_log_survival_small_time<T: Real>(u: &T, w: &T, mu: &T) -> IrResult<T> {
+    let u_hi = u.upper();
+    let u_v = u.value();
+    let w_v = w.value();
+    let mu_v = mu.value();
+    let mu_u_v = mu_v * u_v;
+
+    // Choose truncation index K so exp(-(2K - 2)^2 / (2 u_hi)) < 1e-22 (minimum 5).
+    let mut max_k: i32 = 5;
+    while max_k < 500 {
+        let d = f64::from(2 * max_k - 2);
+        if -(d * d) / (2.0 * u_hi) < -52.0 {
+            break;
+        }
+        max_k += 1;
+    }
+
+    // Check whether the k = 0 direct term straddles z = 0 (mean trajectory w + mu*u in (0, 1)).
+    let straddles_k0 = !T::is_enclosure() && (-w_v < mu_u_v && mu_u_v < 1.0 - w_v);
+
+    // Pre-pass in plain f64 to find the exact maximum exponent `c_shift <= 0` so that every
+    // shifted exponential in the sum lies in (0, 1] with zero overflow and zero underflow.
+    // Because `ln(sum s_i exp(E_i)) = c_shift + ln(sum s_i exp(E_i - c_shift))` is algebraically
+    // independent of `c_shift`, treating `c_shift` as a constant preserves exact 1st and 2nd
+    // derivatives.
+    let c_shift = if straddles_k0 {
+        0.0
+    } else {
+        let half_mu2_u_v = 0.5 * mu_v * mu_v * u_v;
+        let tilt_up_v = mu_v * (1.0 - w_v) - half_mu2_u_v;
+        let tilt_lo_v = -mu_v * w_v - half_mu2_u_v;
+        let inv_2u_v = 0.5 / u_v;
+        let mut e_max = f64::NEG_INFINITY;
+        for k in -max_k..=max_k {
+            let kf = f64::from(k);
+            let d_dir_up = 1.0 - w_v - 2.0 * kf;
+            let d_dir_lo = -w_v - 2.0 * kf;
+            e_max = e_max
+                .max(tilt_up_v - d_dir_up * d_dir_up * inv_2u_v)
+                .max(tilt_lo_v - d_dir_lo * d_dir_lo * inv_2u_v);
+            if d_dir_lo < mu_u_v && mu_u_v < d_dir_up {
+                e_max = e_max.max(2.0 * kf * mu_v);
+            }
+            let d_img_up = 1.0 + w_v - 2.0 * kf;
+            let d_img_lo = w_v - 2.0 * kf;
+            e_max = e_max
+                .max(tilt_up_v - d_img_up * d_img_up * inv_2u_v)
+                .max(tilt_lo_v - d_img_lo * d_img_lo * inv_2u_v);
+            if d_img_lo < mu_u_v && mu_u_v < d_img_up {
+                e_max = e_max.max(2.0 * (kf - w_v) * mu_v);
+            }
+        }
+        e_max.min(0.0)
+    };
+
+    let two_u = u.scale(2.0);
+    let inv_2u = two_u.recip();
+    let inv_sqrt_2u = two_u.sqrt().recip();
+    let mu_u = mu.clone() * u.clone();
+    let half_mu2_u = mu.sq() * u.scale(0.5);
+    let one_minus_w = T::cst(1.0) - w.clone();
+    let tilt_up = mu.clone() * one_minus_w.clone() - half_mu2_u.clone();
+    let tilt_lo = -(mu.clone() * w.clone()) - half_mu2_u;
+
+    // Evaluates `exp(pref - c_shift) * (Phi((d1 - mu*u)/sqrt(u)) - Phi((d0 - mu*u)/sqrt(u)))`
+    // using the exact k-independent erfcx factorization. When `skip_unit` is true, omits the
+    // leading `+1` from the k = 0 direct straddling term so the caller can use `ln_1p`.
+    let eval_pair = |d1: T, d0: T, pref: T, skip_unit: bool| -> IrResult<T> {
+        let a1 = (d1.clone() - mu_u.clone()) * inv_sqrt_2u.clone();
+        let a0 = (d0.clone() - mu_u.clone()) * inv_sqrt_2u.clone();
+        if T::is_enclosure()
+            && ((a1.lower() < 0.0 && a1.upper() > 0.0) || (a0.lower() < 0.0 && a0.upper() > 0.0))
+        {
+            return Err(invalid(
+                "small-time Wiener survival interval straddles erfcx sign boundary",
+            ));
+        }
+        let e1 = tilt_up.clone() - d1.sq() * inv_2u.clone() - T::cst(c_shift);
+        let e0 = tilt_lo.clone() - d0.sq() * inv_2u.clone() - T::cst(c_shift);
+        if a1.value() <= 0.0 {
+            let t1 = (e1.exp() * (-a1).erfcx_nonneg()).scale(0.5);
+            let t0 = (e0.exp() * (-a0).erfcx_nonneg()).scale(0.5);
+            Ok(t1 - t0)
+        } else if a0.value() >= 0.0 {
+            let t0 = (e0.exp() * a0.erfcx_nonneg()).scale(0.5);
+            let t1 = (e1.exp() * a1.erfcx_nonneg()).scale(0.5);
+            Ok(t0 - t1)
+        } else {
+            let t1 = (e1.exp() * a1.erfcx_nonneg()).scale(0.5);
+            let t0 = (e0.exp() * (-a0).erfcx_nonneg()).scale(0.5);
+            if skip_unit {
+                Ok(-(t1 + t0))
+            } else {
+                let unit = (pref - T::cst(c_shift)).exp();
+                Ok(unit - t1 - t0)
+            }
+        }
+    };
+
+    let mut acc = T::cst(0.0);
+    for k in -max_k..=max_k {
+        let kf = f64::from(k);
+        let two_k = 2.0 * kf;
+        let d_dir_up = one_minus_w.add_f(-two_k);
+        let d_dir_lo = (-w.clone()).add_f(-two_k);
+        let pref_dir = mu.scale(two_k);
+        let skip_unit = straddles_k0 && k == 0;
+        let dir = eval_pair(d_dir_up, d_dir_lo, pref_dir, skip_unit)?;
+
+        let d_img_up = w.add_f(1.0 - two_k);
+        let d_img_lo = w.add_f(-two_k);
+        let pref_img = (T::cst(kf) - w.clone()) * mu.scale(2.0);
+        let img = eval_pair(d_img_up, d_img_lo, pref_img, false)?;
+
+        acc = acc + (dir - img);
+    }
+
+    if straddles_k0 {
+        Ok(acc.ln_1p())
+    } else {
+        Ok(T::cst(c_shift) + acc.ln())
+    }
+}
+
+/// Overflow-free large-time spectral series for `ln S(u; w, mu)` (Lean
+/// `NumenomicsPPL.WienerSurvival.wiener_large_time_shift_equiv`).
+///
+/// Factors out `M = max(-mu * w, mu * (1 - w))` as a constant shift so both inner
+/// exponentials lie in `(0, 1]`, mode brackets lie in `(-1, 2]`, and all decay exponents
+/// `-0.5 * (k^2 - 1) * pi^2 * u <= 0` for arbitrarily large `|mu|`.
+pub fn wiener_log_survival_large_time<T: Real>(u: &T, w: &T, mu: &T) -> T {
+    let u_lo = u.lower();
+    let w_v = w.value();
+    let mu_v = mu.value();
+    // Constant shift M = max(-mu * w, mu * (1 - w)) cancels identically in the spectral
+    // identity for all M in R, so treating it as a plain f64 preserves exact C^infinity
+    // derivatives everywhere (including at mu = 0).
+    let m_shift = if T::is_enclosure() {
+        let e1 = -(mu.clone() * w.clone());
+        let e2 = mu.clone() * (T::cst(1.0) - w.clone());
+        e1.upper().max(e2.upper())
+    } else {
+        (-mu_v * w_v).max(mu_v * (1.0 - w_v))
+    };
+
+    let exp_lo = (-(mu.clone() * w.clone()) - T::cst(m_shift)).exp();
+    let exp_hi = (mu.clone() * (T::cst(1.0) - w.clone()) - T::cst(m_shift)).exp();
+    let bracket_odd = exp_lo.clone() + exp_hi.clone();
+    let bracket_even = exp_lo - exp_hi;
+
+    let mu2 = mu.sq();
+    let reflect = !T::is_enclosure() && w_v > 0.5;
+    let w_arg = if reflect {
+        T::cst(1.0) - w.clone()
+    } else {
+        w.clone()
+    };
+
+    let mut acc = T::cst(0.0);
+    let mut tail = 0.0_f64;
+    for k in (1_u32..).take(MAX_TERMS) {
+        let kf = f64::from(k);
+        let k_pi = kf * PI;
+        let decay = u.scale(-(kf * kf - 1.0) * PI2_HALF).exp();
+        let mut sin_term = w_arg.scale(k_pi).sin();
+        if reflect && k % 2 == 0 {
+            sin_term = -sin_term;
+        }
+        let weight = sin_term.scale(2.0 * k_pi) / (mu2.clone() + T::cst(k_pi * k_pi));
+        let bracket = if k % 2 == 1 {
+            bracket_odd.clone()
+        } else {
+            bracket_even.clone()
+        };
+        acc = acc + weight * bracket * decay;
+
+        let next_k = kf + 1.0;
+        let next_decay = (-(next_k * next_k - 1.0) * PI2_HALF * u_lo).exp();
+        let next_bound = (4.0 / (next_k * PI)) * next_decay;
+        let scale = acc.value().abs().max(f64::MIN_POSITIVE);
+        if k >= 3 && next_bound < POINT_REL_TOL * scale {
+            if T::is_enclosure() {
+                tail = (1..=30)
+                    .map(|i| {
+                        let kk = kf + f64::from(i);
+                        (4.0 / (kk * PI)) * (-(kk * kk - 1.0) * PI2_HALF * u_lo).exp()
+                    })
+                    .sum::<f64>()
+                    * 2.0;
+            }
+            break;
+        }
+    }
+
+    if tail > 0.0 {
+        acc = acc.widen_abs(tail);
+    }
+
+    let log_pref = T::cst(m_shift) - (mu2 + T::cst(PI * PI)) * u.scale(0.5);
+    log_pref + acc.ln()
+}
+
+/// Exact normalized two-boundary Wiener log-survival `ln P(tau_{0,1} > u | w, mu)`
+/// for `u > 0`, `w in (0, 1)`, and finite `mu`.
+///
+/// # Errors
+/// Propagates enclosure errors when an interval leaves the valid parameter domain.
+pub fn wiener_log_survival<T: Real>(u: &T, w: &T, mu: &T) -> IrResult<T> {
+    let (u_lo, u_hi, w_lo, w_hi) = (u.lower(), u.upper(), w.lower(), w.upper());
+    if !(w_lo > 0.0 && w_hi < 1.0 && mu.lower().is_finite() && mu.upper().is_finite()) {
+        if T::is_enclosure() {
+            return Err(invalid("Wiener survival parameter box leaves valid domain"));
+        }
+        return Ok(T::cst(f64::NAN));
+    }
+    if !(u_lo > 0.0) {
+        if T::is_enclosure() {
+            if u_hi <= 0.0 {
+                return Ok(T::cst(0.0));
+            }
+            return Err(invalid("decision-time box crosses u = 0"));
+        }
+        return Ok(T::cst(0.0));
+    }
+    if u.value() < SURVIVAL_CROSSOVER_U {
+        wiener_log_survival_small_time(u, w, mu)
+    } else {
+        Ok(wiener_log_survival_large_time(u, w, mu))
+    }
+}
+
+/// Generic log-survival probability `ln P(T > t | a, w, v)` at decision time `t = rt - ndt`.
+///
+/// # Domain convention
+/// - `a > 0`, `w in (0, 1)`, `v` finite: valid parameters (`NaN` otherwise for point scalars).
+/// - `t <= 0`: the process cannot have exited before `ndt`, so `P(T > t) = 1` and `ln S = 0.0`
+///   with zero derivatives (matching shifted positive-support CCDFs in `numenomics`).
+///
+/// # Errors
+/// Propagates [`wiener_log_survival`] errors for enclosure scalars.
+pub fn wiener_lccdf_decision_time<T: Real>(t: &T, a: &T, w: &T, v: &T) -> IrResult<T> {
+    if !(a.lower() > 0.0 && a.upper().is_finite()) {
+        if T::is_enclosure() {
+            return Err(invalid("boundary separation box leaves (0, +inf)"));
+        }
+        return Ok(T::cst(f64::NAN));
+    }
+    let u = t.clone() / a.sq();
+    let mu = v.clone() * a.clone();
+    wiener_log_survival(&u, w, &mu)
+}
+
+/// Exact right-censored two-boundary Wiener first-passage log-survival
+/// `wiener_lccdf(rt, alpha, tau, beta, delta) = ln P(T > rt)`.
+///
+/// # Domain convention
+/// - Requires `alpha > 0`, `tau >= 0`, `0 < beta < 1`, finite `delta` and `rt`; returns `NaN`
+///   outside this parameter domain.
+/// - When `rt <= tau`, no boundary crossing can occur before `tau`, so `P(T > rt) = 1` and
+///   this function returns `0.0`.
+#[must_use]
+pub fn wiener_lccdf(rt: f64, alpha: f64, tau: f64, beta: f64, delta: f64) -> f64 {
+    if !(alpha > 0.0
+        && alpha.is_finite()
+        && tau >= 0.0
+        && tau.is_finite()
+        && beta > 0.0
+        && beta < 1.0
+        && delta.is_finite()
+        && rt.is_finite())
+    {
+        return f64::NAN;
+    }
+    let t = rt - tau;
+    if !(t > 0.0) {
+        return 0.0;
+    }
+    wiener_lccdf_decision_time(&t, &alpha, &beta, &delta).unwrap_or(f64::NAN)
+}
+
 /// Bit-faithful port of `CmdStan` 2.40's 4-parameter `wiener_lpdf` (Navarro–Fuss with
 /// `WIENER_ERR = 1e-6` term counts). Kept as a reference: it carries truncation error up
 /// to `~1e-9` and underflows to `-inf` near the wall, unlike [`wiener_lpdf`].
@@ -813,5 +1108,301 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wiener_lccdf_small_and_large_time_agree_value_and_gradient() {
+        use crate::scalar::Dual;
+        for &w in &[0.01, 0.25, 0.5, 0.75, 0.99] {
+            for &mu in &[-100.0, -15.0, -2.5, 0.0, 2.5, 15.0, 100.0] {
+                for &u in &[0.15, SURVIVAL_CROSSOVER_U, 0.4] {
+                    // C^0 value parity
+                    let s_val = wiener_log_survival_small_time(&u, &w, &mu).unwrap();
+                    let l_val = wiener_log_survival_large_time(&u, &w, &mu);
+                    assert!(
+                        s_val.is_finite() && l_val.is_finite(),
+                        "u={u} w={w} mu={mu}"
+                    );
+                    let tol = 1e-11 * (1.0 + l_val.abs());
+                    assert!(
+                        (s_val - l_val).abs() < tol,
+                        "value mismatch at u={u} w={w} mu={mu}: small={s_val} large={l_val} diff={}",
+                        (s_val - l_val).abs()
+                    );
+                    // C^1 gradient parity w.r.t. (u, w, mu) at the crossover
+                    if (u - SURVIVAL_CROSSOVER_U).abs() < 1e-12 {
+                        let dirs = [
+                            (
+                                Dual::seed(u, 1.0),
+                                Dual::constant(w),
+                                Dual::constant(mu),
+                                "u",
+                            ),
+                            (
+                                Dual::constant(u),
+                                Dual::seed(w, 1.0),
+                                Dual::constant(mu),
+                                "w",
+                            ),
+                            (
+                                Dual::constant(u),
+                                Dual::constant(w),
+                                Dual::seed(mu, 1.0),
+                                "mu",
+                            ),
+                        ];
+                        for (du, dw, dmu, label) in dirs {
+                            let ds = wiener_log_survival_small_time(&du, &dw, &dmu).unwrap();
+                            let dl = wiener_log_survival_large_time(&du, &dw, &dmu);
+                            let gtol = if mu.abs() > 20.0 {
+                                1e-9 * (1.0 + dl.d.abs())
+                            } else {
+                                1e-12 * (1.0 + dl.d.abs())
+                            };
+                            assert!(
+                                (ds.d - dl.d).abs() < gtol,
+                                "grad mismatch ({label}) at u={u} w={w} mu={mu}: small={} large={}",
+                                ds.d,
+                                dl.d
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wiener_lccdf_integrates_with_upper_and_lower_lpdf_to_one() {
+        let cases = [
+            (1.2, 0.2, 0.5, 0.0, 0.35),
+            (1.2, 0.2, 0.5, 0.0, 1.5),
+            (1.5, 0.15, 0.3, 1.8, 0.6),
+            (1.5, 0.15, 0.7, -2.5, 0.8),
+            (0.8, 0.1, 0.05, 3.0, 0.25),
+            (0.8, 0.1, 0.95, -3.0, 0.45),
+            (2.0, 0.0, 0.4, 0.75, 1.2),
+        ];
+        for (alpha, tau, beta, delta, t_max) in cases {
+            let hit_mass = quadrature::integrate_adaptive(
+                |rt| {
+                    if rt <= tau {
+                        0.0
+                    } else {
+                        let fu = wiener_lpdf_boundary(rt, alpha, tau, beta, delta, Boundary::Upper)
+                            .exp();
+                        let fl = wiener_lpdf_boundary(rt, alpha, tau, beta, delta, Boundary::Lower)
+                            .exp();
+                        fu + fl
+                    }
+                },
+                tau + 1e-9,
+                t_max,
+                1e-13,
+            );
+            let surv = wiener_lccdf(t_max, alpha, tau, beta, delta).exp();
+            let total = hit_mass + surv;
+            assert!(
+                (total - 1.0).abs() < 1e-11,
+                "alpha={alpha} tau={tau} beta={beta} delta={delta} t_max={t_max}: hit={hit_mass} surv={surv} total={total}"
+            );
+        }
+    }
+
+    #[test]
+    fn wiener_lccdf_dual_and_jet2_match_finite_differences() {
+        use crate::scalar::{Dual, Jet2};
+        let cases = [
+            (0.35, 1.2, 0.15, 0.4, 1.5),   // small-time (u ~ 0.139)
+            (0.80, 1.2, 0.15, 0.6, -2.0),  // large-time (u ~ 0.451)
+            (0.51, 1.2, 0.15, 0.3, 0.0),   // exact crossover (u = 0.25)
+            (0.25, 1.5, 0.10, 0.02, 20.0), // extreme beta & large drift (mu = 30)
+            (0.90, 1.5, 0.10, 0.98, -25.0),
+        ];
+        let h = 1e-6;
+        for (rt, alpha, tau, beta, delta) in cases {
+            let eval_f = |a: f64, ndt: f64, b: f64, d: f64| wiener_lccdf(rt, a, ndt, b, d);
+            let eval_dual = |a: Dual<f64>, ndt: Dual<f64>, b: Dual<f64>, d: Dual<f64>| {
+                let t = Dual::constant(rt) - ndt;
+                wiener_lccdf_decision_time(&t, &a, &b, &d).unwrap()
+            };
+            let eval_jet = |a: Jet2<f64>, ndt: Jet2<f64>, b: Jet2<f64>, d: Jet2<f64>| {
+                let t = Jet2::constant(rt) - ndt;
+                wiener_lccdf_decision_time(&t, &a, &b, &d).unwrap()
+            };
+
+            let fd = [
+                (eval_f(alpha + h, tau, beta, delta) - eval_f(alpha - h, tau, beta, delta))
+                    / (2.0 * h),
+                (eval_f(alpha, tau + h, beta, delta) - eval_f(alpha, tau - h, beta, delta))
+                    / (2.0 * h),
+                (eval_f(alpha, tau, beta + h, delta) - eval_f(alpha, tau, beta - h, delta))
+                    / (2.0 * h),
+                (eval_f(alpha, tau, beta, delta + h) - eval_f(alpha, tau, beta, delta - h))
+                    / (2.0 * h),
+            ];
+            let duals = [
+                eval_dual(
+                    Dual::seed(alpha, 1.0),
+                    Dual::constant(tau),
+                    Dual::constant(beta),
+                    Dual::constant(delta),
+                ),
+                eval_dual(
+                    Dual::constant(alpha),
+                    Dual::seed(tau, 1.0),
+                    Dual::constant(beta),
+                    Dual::constant(delta),
+                ),
+                eval_dual(
+                    Dual::constant(alpha),
+                    Dual::constant(tau),
+                    Dual::seed(beta, 1.0),
+                    Dual::constant(delta),
+                ),
+                eval_dual(
+                    Dual::constant(alpha),
+                    Dual::constant(tau),
+                    Dual::constant(beta),
+                    Dual::seed(delta, 1.0),
+                ),
+            ];
+            let jets = [
+                eval_jet(
+                    Jet2::seed(alpha, 1.0),
+                    Jet2::constant(tau),
+                    Jet2::constant(beta),
+                    Jet2::constant(delta),
+                ),
+                eval_jet(
+                    Jet2::constant(alpha),
+                    Jet2::seed(tau, 1.0),
+                    Jet2::constant(beta),
+                    Jet2::constant(delta),
+                ),
+                eval_jet(
+                    Jet2::constant(alpha),
+                    Jet2::constant(tau),
+                    Jet2::seed(beta, 1.0),
+                    Jet2::constant(delta),
+                ),
+                eval_jet(
+                    Jet2::constant(alpha),
+                    Jet2::constant(tau),
+                    Jet2::constant(beta),
+                    Jet2::seed(delta, 1.0),
+                ),
+            ];
+            for i in 0..4 {
+                let tol = 1e-8 * (1.0 + fd[i].abs());
+                assert!(
+                    (duals[i].d - fd[i]).abs() < tol,
+                    "Dual grad[{i}] mismatch for ({rt},{alpha},{tau},{beta},{delta}): dual={} fd={}",
+                    duals[i].d,
+                    fd[i]
+                );
+                assert!(
+                    (jets[i].d - duals[i].d).abs() < 1e-12 * (1.0 + duals[i].d.abs()),
+                    "Jet2 grad[{i}] mismatch: jet={} dual={}",
+                    jets[i].d,
+                    duals[i].d
+                );
+                // Second derivative finite difference check using Dual first derivatives
+                let h2 = 1e-5;
+                let fd2 = match i {
+                    0 => {
+                        (eval_dual(
+                            Dual::seed(alpha + h2, 1.0),
+                            Dual::constant(tau),
+                            Dual::constant(beta),
+                            Dual::constant(delta),
+                        )
+                        .d - eval_dual(
+                            Dual::seed(alpha - h2, 1.0),
+                            Dual::constant(tau),
+                            Dual::constant(beta),
+                            Dual::constant(delta),
+                        )
+                        .d) / (2.0 * h2)
+                    }
+                    1 => {
+                        (eval_dual(
+                            Dual::constant(alpha),
+                            Dual::seed(tau + h2, 1.0),
+                            Dual::constant(beta),
+                            Dual::constant(delta),
+                        )
+                        .d - eval_dual(
+                            Dual::constant(alpha),
+                            Dual::seed(tau - h2, 1.0),
+                            Dual::constant(beta),
+                            Dual::constant(delta),
+                        )
+                        .d) / (2.0 * h2)
+                    }
+                    2 => {
+                        (eval_dual(
+                            Dual::constant(alpha),
+                            Dual::constant(tau),
+                            Dual::seed(beta + h2, 1.0),
+                            Dual::constant(delta),
+                        )
+                        .d - eval_dual(
+                            Dual::constant(alpha),
+                            Dual::constant(tau),
+                            Dual::seed(beta - h2, 1.0),
+                            Dual::constant(delta),
+                        )
+                        .d) / (2.0 * h2)
+                    }
+                    _ => {
+                        (eval_dual(
+                            Dual::constant(alpha),
+                            Dual::constant(tau),
+                            Dual::constant(beta),
+                            Dual::seed(delta + h2, 1.0),
+                        )
+                        .d - eval_dual(
+                            Dual::constant(alpha),
+                            Dual::constant(tau),
+                            Dual::constant(beta),
+                            Dual::seed(delta - h2, 1.0),
+                        )
+                        .d) / (2.0 * h2)
+                    }
+                };
+                let tol2 = 1e-6 * (1.0 + fd2.abs());
+                assert!(
+                    (jets[i].dd - fd2).abs() < tol2,
+                    "Jet2 hess[{i}] mismatch for ({rt},{alpha},{tau},{beta},{delta}): jet={} fd2={}",
+                    jets[i].dd,
+                    fd2
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wiener_lccdf_extreme_drift_and_domain_edges() {
+        // Extreme drift |mu| = |delta * alpha| up to 500: finite, <= 0, no Inf/NaN.
+        for &mu in &[-500.0, -150.0, -100.0, 100.0, 150.0, 500.0] {
+            for &beta in &[0.01, 0.5, 0.99] {
+                for &u in &[0.001, 0.05, 0.25, 1.0, 10.0] {
+                    let v = wiener_lccdf(u, 1.0, 0.0, beta, mu);
+                    assert!(
+                        v.is_finite() && v <= 0.0,
+                        "non-finite or positive at u={u} beta={beta} mu={mu}: {v}"
+                    );
+                }
+            }
+        }
+        // rt <= tau yields log S = 0.0; invalid parameters yield NaN.
+        assert_eq!(wiener_lccdf(0.2, 1.0, 0.2, 0.5, 1.0), 0.0);
+        assert_eq!(wiener_lccdf(0.1, 1.0, 0.2, 0.5, 1.0), 0.0);
+        assert!(wiener_lccdf(0.5, 0.0, 0.1, 0.5, 1.0).is_nan());
+        assert!(wiener_lccdf(0.5, 1.0, -0.1, 0.5, 1.0).is_nan());
+        assert!(wiener_lccdf(0.5, 1.0, 0.1, 0.0, 1.0).is_nan());
+        assert!(wiener_lccdf(0.5, 1.0, 0.1, 1.0, 1.0).is_nan());
+        assert!(wiener_lccdf(0.5, 1.0, 0.1, 0.5, f64::NAN).is_nan());
     }
 }

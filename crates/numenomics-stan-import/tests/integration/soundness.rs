@@ -478,6 +478,57 @@ fn truncation_needs_an_exact_cdf() {
 }
 
 #[test]
+fn wiener_lccdf_imports_standalone_and_inside_lapse_mixture() {
+    let stan = r"
+data {
+  real<lower=0> t0;
+  int<lower=1> N_c;
+  array[N_c] real<lower=0> t_max;
+}
+parameters {
+  real<lower=0> alpha;
+  real<lower=0, upper=0.2> tau;
+  real<lower=0, upper=1> beta;
+  real delta;
+  real<lower=0, upper=1> eps;
+  real<lower=0, upper=1> p_to;
+}
+model {
+  alpha ~ lognormal(0, 0.5);
+  tau ~ beta(2, 5);
+  beta ~ beta(2, 2);
+  delta ~ normal(0, 2);
+  eps ~ beta(1, 9);
+  p_to ~ beta(2, 6);
+  target += wiener_lccdf(t0 | alpha, tau, beta, delta);
+  for (i in 1:N_c) {
+    target += log_mix(eps, log(p_to), wiener_lccdf(t_max[i] | alpha, tau, beta, delta));
+  }
+}
+";
+    let imported = import(stan);
+    assert!(
+        imported.num_source.contains("wiener_lccdf"),
+        "expected wiener_lccdf kernel call in imported .num:\n{}",
+        imported.num_source
+    );
+    numenomics_model::check_model(&imported.model).expect("check_model");
+    let data = DataEnv::new()
+        .with_real("t0", 0.5)
+        .with_dim("N_c", 3)
+        .with_reals("t_max", vec![0.35, 0.65, 2.0]);
+    let params = ParamEnv::new()
+        .with_real("alpha", 1.2)
+        .with_real("tau", 0.1)
+        .with_real("beta", 0.5)
+        .with_real("delta", 1.5)
+        .with_real("eps", 0.1)
+        .with_real("p_to", 0.25);
+    let lp = log_density(&imported, &data, &params);
+    assert!(lp.is_finite(), "expected finite log-density, got {lp}");
+}
+
+#[test]
 fn truncated_densities_divide_by_the_stan_cdf() {
     // (distribution, density, log P(1 < Y < 4))
     type Row = (&'static str, fn(f64, f64) -> f64, fn(f64) -> f64);

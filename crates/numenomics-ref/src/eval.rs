@@ -8,7 +8,7 @@ use crate::math::{
     mv_normal_mix_logp, mv_normal_prec_logp, mv_student_t_logp, mv_student_t_mix_logp,
     ordered_acat_logp, ordered_cratio_logp, ordered_logistic_logp, ordered_probit_logp,
     ordered_sratio_logp, phi_approx, scalar_dist_cens_logp, scalar_dist_logp,
-    scalar_dist_trunc_logp, sigmoid, softplus, std_normal_lcdf, tan_half_inv,
+    scalar_dist_trunc_logp, sigmoid, softplus, std_normal_lcdf, tan_half_inv, wiener_lccdf_logp,
 };
 use crate::tensor::{
     Scalar, Tensor, axis_positions, combine_broadcast_dims, combine_broadcast_dims_nary,
@@ -2922,6 +2922,100 @@ fn eval_density_kernel(
             let mu = args[3].to_f64_vec(site)?;
             let cov = args[4].to_f64_vec(site)?;
             mv_student_t_mix_logp(&x, &log_w, nu, &mu, &cov, site)
+        }
+        DensityKernel::WienerLccdf => {
+            let mut common_dims: Option<&[DimId]> = None;
+            for arg in args {
+                if !arg.dims.is_empty() {
+                    if let Some(prev) = common_dims {
+                        if prev != arg.dims.as_slice() {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "wiener_lccdf argument dims {:?} do not match {:?}",
+                                    arg.dims, prev
+                                ),
+                            });
+                        }
+                    } else {
+                        common_dims = Some(&arg.dims);
+                    }
+                }
+            }
+            let ys = args[0].to_f64_vec(site)?;
+            let alphas = args[1].to_f64_vec(site)?;
+            let taus = args[2].to_f64_vec(site)?;
+            let betas = args[3].to_f64_vec(site)?;
+            let deltas = args[4].to_f64_vec(site)?;
+            if ys.is_empty()
+                || alphas.is_empty()
+                || taus.is_empty()
+                || betas.is_empty()
+                || deltas.is_empty()
+            {
+                return Err(Outcome::Fault {
+                    site,
+                    kind: FaultKind::DimensionMismatch,
+                    message: "wiener_lccdf arguments must be non-empty".into(),
+                });
+            }
+            let n = ys
+                .len()
+                .max(alphas.len())
+                .max(taus.len())
+                .max(betas.len())
+                .max(deltas.len());
+            for (label, len) in [
+                ("y", ys.len()),
+                ("alpha", alphas.len()),
+                ("tau", taus.len()),
+                ("beta", betas.len()),
+                ("delta", deltas.len()),
+            ] {
+                if len != 1 && len != n {
+                    return Err(Outcome::Fault {
+                        site,
+                        kind: FaultKind::DimensionMismatch,
+                        message: format!(
+                            "wiener_lccdf broadcast mismatch: `{label}` has len {len}, expected 1 or {n}"
+                        ),
+                    });
+                }
+            }
+            let mut acc = 0.0_f64;
+            for i in 0..n {
+                let y = if ys.len() == 1 { ys[0] } else { ys[i] };
+                let alpha = if alphas.len() == 1 {
+                    alphas[0]
+                } else {
+                    alphas[i]
+                };
+                let tau = if taus.len() == 1 { taus[0] } else { taus[i] };
+                let beta = if betas.len() == 1 { betas[0] } else { betas[i] };
+                let delta = if deltas.len() == 1 {
+                    deltas[0]
+                } else {
+                    deltas[i]
+                };
+                match wiener_lccdf_logp(y, alpha, tau, beta, delta, site) {
+                    Outcome::Finite(v) => acc += v,
+                    other => return Err(other),
+                }
+            }
+            if acc.is_finite() {
+                Outcome::Finite(acc)
+            } else {
+                Outcome::Fault {
+                    site,
+                    kind: if acc.is_nan() {
+                        FaultKind::NaN
+                    } else {
+                        FaultKind::Infinity
+                    },
+                    message: "non-finite wiener_lccdf result".into(),
+                }
+            }
         }
     };
     match outcome {
