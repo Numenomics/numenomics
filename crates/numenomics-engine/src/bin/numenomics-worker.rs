@@ -1637,6 +1637,11 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 "NUMENOMICS_V06_SV_TRANSPORT",
                 default_cfg.enable_sv_transport,
             ),
+            enable_bym2_transport: env_bool_alias(
+                "NUMENOMICS_CASCADE_BYM2_TRANSPORT",
+                "NUMENOMICS_V06_BYM2_TRANSPORT",
+                default_cfg.enable_bym2_transport,
+            ),
             enable_whitebox_schur: env_bool_alias(
                 "NUMENOMICS_CASCADE_SCHUR",
                 "NUMENOMICS_V06_SCHUR",

@@ -182,6 +182,43 @@ pub enum SparseGaussianCertError {
     /// Stationary SV precision side-condition (`|φ| < 1`, `σ >= 0`, `D >= 0`, `L L^T == Q`) failed.
     #[error("SV precision audit failed: {0}")]
     InvalidSvPrecision(String),
+    /// Guarded semi-BYM2 precision, rank-1 root, or Jacobian side-condition failed.
+    #[error("guarded BYM2 audit failed: {0}")]
+    InvalidGuardedBym2(String),
+}
+
+/// Runtime evaluation point audited against `Cascade.Transforms.GuardedRoot`,
+/// `Cascade.Transforms.GuardedTransport`, and `Cascade.Transforms.PriorWarps`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GuardedBym2AuditPoint {
+    /// Lower-triangular CSC entries of Cholesky factor `L_0` of `P_0 = Pi (L_G + diag(d_ref)) Pi^T`.
+    pub l_vals: Vec<f64>,
+    /// Inverse permutation `new = perm_inv[old]` mapping original nodes to AMD-ordered columns.
+    pub perm_inv: Vec<usize>,
+    /// Positive-weight undirected spatial graph edges `(u, v, weight)` (`u < v < dim`).
+    pub edges: Vec<(usize, usize, f64)>,
+    /// Strictly positive reference grounding diagonal `d_ref[0..dim]`.
+    pub diag_ref: Vec<f64>,
+    /// Strictly positive soft sum-to-zero precision `kappa > 0`.
+    pub soft_sum_prec: f64,
+    /// Rank-1 soft-sum vector `v = sqrt(kappa) L_0^{-1} 1` in permuted frame (`len == dim`).
+    pub rank1_v: Vec<f64>,
+    /// Reported `alpha(q) = 1 / (sqrt(1 + q) + 1)`.
+    pub rank1_alpha: f64,
+    /// Reported `beta(q) = alpha(q) / sqrt(1 + q)`.
+    pub rank1_beta: f64,
+    /// Reported `log |det A| = -0.5 * ln(1 + q) - sum_i ln(L_{0,ii})`.
+    pub reported_log_det_a: f64,
+    /// Live volume scale `s(sigma, rho) > 0`.
+    pub volume_scale: f64,
+    /// Live unstructured loading `a = sigma * sqrt(1 - rho)`.
+    pub theta_a: f64,
+    /// Non-negative working observation weights `w[0..dim]`.
+    pub obs_weights: Vec<f64>,
+    /// Finite `Beta(1/2, 1/2)` warp log-Jacobian contribution (`0.0` if unwarped).
+    pub beta_warp_log_jac: f64,
+    /// Reported total forward log-Jacobian `J_rho + n * ln(s) + log |det A| - 0.5 * sum ln(1 + a^2 w_i)`.
+    pub reported_total_log_jac: f64,
 }
 
 /// Verify structural invariants and digest of a [`SparseGaussianTransportCert`].
@@ -506,6 +543,284 @@ fn verify_sv_precision_consistency(
     Ok(())
 }
 
+/// Audit a runtime `guarded` semi-BYM2 evaluation point against a [`SparseGaussianTransportCert`]
+/// and the formally verified `GuardedRoot` / `GuardedTransport` / `PriorWarps` invariants,
+/// returning the exact certified total forward log-Jacobian.
+///
+/// Verifies in `O(nnz(L_0) + |E|)` time:
+/// 1. All `v09_sparse_gaussian` structural invariants and SHA-256 certificate digest.
+/// 2. Strict diagonal positivity `L_{0,ii} > 0`, exact diagonal factorization consistency
+///    `(L_0 L_0^T)_{r,r} == P_{0,r,r}` for every row `r`, and matrix-vector action consistency
+///    `L_0 (L_0^T x) == P_0 x` across deterministic probe vectors (catching any mutated edge
+///    weight or non-SPD factor).
+/// 3. `softSum_rankOne_root`: `kappa > 0`, `L_0 v == sqrt(kappa) 1`, `q = v^T v >= 0`,
+///    `alpha = 1 / (sqrt(1 + q) + 1)`.
+/// 4. `rankOne_core_inv`: `beta = alpha / sqrt(1 + q)` and `alpha - beta - alpha * beta * q == 0`.
+/// 5. `precisionRoot_forward`: `log |det A| == -0.5 * ln(1 + q) - sum_i ln(L_{0,ii})`.
+/// 6. `map_guardedSemi_joint`: `s > 0`, `w_i >= 0`, `d_i = 1 + a^2 w_i > 0`, and exact total
+///    log-Jacobian `J_rho + n * ln(s) + log |det A| - 0.5 * sum_i ln(d_i)`.
+///
+/// # Errors
+/// Returns [`SparseGaussianCertError`] on any structural, factorization, rank-1, or Jacobian
+/// violation.
+#[allow(clippy::too_many_lines)]
+pub fn audit_guarded_bym2_transport_point(
+    cert: &SparseGaussianTransportCert,
+    point: &GuardedBym2AuditPoint,
+    tol: f64,
+) -> Result<f64, SparseGaussianCertError> {
+    verify_sparse_gaussian_transport_cert(cert)?;
+    if !tol.is_finite() || tol < 0.0 {
+        return Err(SparseGaussianCertError::NonFiniteOrMalformed(
+            "tol must be finite and non-negative".to_owned(),
+        ));
+    }
+    let n = cert.dim;
+    let n_f64 = f64::from(u32::try_from(n).map_err(|_| {
+        SparseGaussianCertError::StructuralInvariant("dim exceeds u32::MAX".to_owned())
+    })?);
+    let l_nnz = cert.l_row_idx.len();
+    if point.l_vals.len() != l_nnz {
+        return Err(SparseGaussianCertError::NonFiniteOrMalformed(format!(
+            "l_vals len {} != certified l_nnz {l_nnz}",
+            point.l_vals.len()
+        )));
+    }
+    if point.perm_inv.len() != n
+        || point.diag_ref.len() != n
+        || point.rank1_v.len() != n
+        || point.obs_weights.len() != n
+    {
+        return Err(SparseGaussianCertError::InvalidGuardedBym2(
+            "mismatched vector lengths in GuardedBym2AuditPoint".to_owned(),
+        ));
+    }
+    if point.l_vals.iter().any(|v| !v.is_finite())
+        || point.diag_ref.iter().any(|&d| !d.is_finite() || d <= 0.0)
+        || point.rank1_v.iter().any(|v| !v.is_finite())
+        || point.obs_weights.iter().any(|&w| !w.is_finite() || w < 0.0)
+    {
+        return Err(SparseGaussianCertError::InvalidGuardedBym2(
+            "non-finite or out-of-domain vector entry in GuardedBym2AuditPoint".to_owned(),
+        ));
+    }
+    if !point.soft_sum_prec.is_finite()
+        || point.soft_sum_prec <= 0.0
+        || !point.rank1_alpha.is_finite()
+        || !point.rank1_beta.is_finite()
+        || !point.reported_log_det_a.is_finite()
+        || !point.volume_scale.is_finite()
+        || point.volume_scale <= 0.0
+        || !point.theta_a.is_finite()
+        || !point.beta_warp_log_jac.is_finite()
+        || !point.reported_total_log_jac.is_finite()
+    {
+        return Err(SparseGaussianCertError::InvalidGuardedBym2(
+            "non-finite or out-of-domain scalar in GuardedBym2AuditPoint".to_owned(),
+        ));
+    }
+
+    // Verify `perm_inv` is a bijection on `0..n`.
+    let mut seen = vec![false; n];
+    for &p in &point.perm_inv {
+        if p >= n || seen[p] {
+            return Err(SparseGaussianCertError::InvalidGuardedBym2(
+                "perm_inv is not a valid bijection on 0..dim".to_owned(),
+            ));
+        }
+        seen[p] = true;
+    }
+
+    // 1. Check strict diagonal positivity of `L_0` and accumulate `sum ln(L_{0,ii})` +
+    //    exact row-wise diagonal of `L_0 L_0^T`: `(L_0 L_0^T)_{r,r} = sum_{p: row(p) == r} L[p]^2`.
+    let mut sum_log_diag = 0.0_f64;
+    let mut llt_diag = vec![0.0_f64; n];
+    for col in 0..n {
+        let start = cert.l_col_ptr[col];
+        let end = cert.l_col_ptr[col + 1];
+        let diag = point.l_vals[start];
+        if !diag.is_finite() || diag <= 0.0 {
+            return Err(SparseGaussianCertError::NonPositiveDiagonal { col });
+        }
+        sum_log_diag += diag.ln();
+        for p in start..end {
+            let v = point.l_vals[p];
+            llt_diag[cert.l_row_idx[p]] += v * v;
+        }
+    }
+
+    // 2. Verify exact diagonal consistency `(L_0 L_0^T)_{r,r} == P_{0,r,r}` for all `r` and
+    //    verify edge validity (`u != v`, `w > 0`).
+    let mut p0_diag = vec![0.0_f64; n];
+    for (old_i, &d_i) in point.diag_ref.iter().enumerate() {
+        p0_diag[point.perm_inv[old_i]] = d_i;
+    }
+    for &(u, v, w) in &point.edges {
+        if u >= n || v >= n || u == v || !w.is_finite() || w <= 0.0 {
+            return Err(SparseGaussianCertError::InvalidGuardedBym2(format!(
+                "invalid graph edge ({u}, {v}, {w})"
+            )));
+        }
+        p0_diag[point.perm_inv[u]] += w;
+        p0_diag[point.perm_inv[v]] += w;
+    }
+    for r in 0..n {
+        let diag_tol = tol.max(1e-10) * (1.0 + p0_diag[r].abs());
+        if (llt_diag[r] - p0_diag[r]).abs() > diag_tol {
+            return Err(SparseGaussianCertError::InvalidGuardedBym2(format!(
+                "(L_0 L_0^T)_{{{r},{r}}}={} != P_0={}",
+                llt_diag[r], p0_diag[r]
+            )));
+        }
+    }
+
+    // 3. Verify `L_0 (L_0^T x) == P_0 x` on 3 deterministic probe vectors (`O(l_nnz + |E|)`).
+    let mut x_probe = vec![0.0_f64; n];
+    let mut lt_x = vec![0.0_f64; n];
+    let mut applied_p = vec![0.0_f64; n];
+    let mut p0_x = vec![0.0_f64; n];
+    for probe_id in 0u32..3 {
+        for (r, slot) in x_probe.iter_mut().enumerate() {
+            let r_f64 = f64::from(u32::try_from(r).unwrap_or(u32::MAX));
+            let phase = (r_f64 + 1.0) * f64::from(probe_id + 1);
+            *slot = (phase * 0.618_033_988_749_894_9).sin()
+                + 0.35 * (phase * 1.324_717_957_244_746).cos();
+        }
+        // `lt_x = L_0^T x_probe`
+        for col in 0..n {
+            let start = cert.l_col_ptr[col];
+            let end = cert.l_col_ptr[col + 1];
+            let mut acc = 0.0_f64;
+            for p in start..end {
+                acc += point.l_vals[p] * x_probe[cert.l_row_idx[p]];
+            }
+            lt_x[col] = acc;
+        }
+        // `applied_p = L_0 lt_x`
+        applied_p.fill(0.0);
+        for col in 0..n {
+            let s = lt_x[col];
+            let start = cert.l_col_ptr[col];
+            let end = cert.l_col_ptr[col + 1];
+            for p in start..end {
+                applied_p[cert.l_row_idx[p]] += point.l_vals[p] * s;
+            }
+        }
+        // `p0_x = P_0 x_probe`
+        for (old_i, &d_i) in point.diag_ref.iter().enumerate() {
+            let pr = point.perm_inv[old_i];
+            p0_x[pr] = d_i * x_probe[pr];
+        }
+        for &(u, v, w) in &point.edges {
+            let pu = point.perm_inv[u];
+            let pv = point.perm_inv[v];
+            let diff = w * (x_probe[pu] - x_probe[pv]);
+            p0_x[pu] += diff;
+            p0_x[pv] -= diff;
+        }
+        let mut max_err = 0.0_f64;
+        let mut scale = 1.0_f64;
+        for r in 0..n {
+            max_err = max_err.max((applied_p[r] - p0_x[r]).abs());
+            scale = scale.max(p0_x[r].abs());
+        }
+        let matvec_tol = tol.max(1e-9) * scale * n_f64.sqrt();
+        if !max_err.is_finite() || max_err > matvec_tol {
+            return Err(SparseGaussianCertError::InvalidGuardedBym2(format!(
+                "L_0 L_0^T probe {probe_id} mismatch: max_err={max_err:.3e} > tol={matvec_tol:.3e}"
+            )));
+        }
+    }
+
+    // 4. Verify `softSum_rankOne_root`: `L_0 v == sqrt(kappa) 1`.
+    let sqrt_kappa = point.soft_sum_prec.sqrt();
+    let mut lv = vec![0.0_f64; n];
+    for col in 0..n {
+        let vc = point.rank1_v[col];
+        let start = cert.l_col_ptr[col];
+        let end = cert.l_col_ptr[col + 1];
+        for p in start..end {
+            lv[cert.l_row_idx[p]] += point.l_vals[p] * vc;
+        }
+    }
+    let lv_tol = tol.max(1e-9) * (1.0 + sqrt_kappa) * n_f64.sqrt();
+    for (r, &lvr) in lv.iter().enumerate() {
+        if !lvr.is_finite() || (lvr - sqrt_kappa).abs() > lv_tol {
+            return Err(SparseGaussianCertError::InvalidGuardedBym2(format!(
+                "(L_0 v)[{r}]={lvr} != sqrt(kappa)={sqrt_kappa}"
+            )));
+        }
+    }
+
+    // 5. Verify `alpha`, `beta`, and `rankOne_core_inv`: `alpha - beta - alpha * beta * q == 0`.
+    let q: f64 = point.rank1_v.iter().map(|&vi| vi * vi).sum();
+    if !q.is_finite() || q < 0.0 {
+        return Err(SparseGaussianCertError::InvalidGuardedBym2(
+            "q = v^T v is not finite non-negative".to_owned(),
+        ));
+    }
+    let s1q = (1.0 + q).sqrt();
+    let expected_alpha = (s1q + 1.0).recip();
+    let expected_beta = expected_alpha / s1q;
+    let inv_ident = point.rank1_alpha - point.rank1_beta - point.rank1_alpha * point.rank1_beta * q;
+    let coeff_tol = tol.max(1e-12);
+    if (point.rank1_alpha - expected_alpha).abs() > coeff_tol * (1.0 + expected_alpha)
+        || (point.rank1_beta - expected_beta).abs() > coeff_tol * (1.0 + expected_beta)
+        || inv_ident.abs() > coeff_tol * (1.0 + q * point.rank1_alpha * point.rank1_beta)
+    {
+        return Err(SparseGaussianCertError::InvalidGuardedBym2(format!(
+            "rankOne_core_inv failed: alpha={} (exp {expected_alpha}), beta={} (exp {expected_beta}), ident={inv_ident:.3e}",
+            point.rank1_alpha, point.rank1_beta
+        )));
+    }
+
+    // 6. Verify `precisionRoot_forward`: `log |det A| == -0.5 * ln(1 + q) - sum_i ln(L_{0,ii})`.
+    let expected_log_det_a = -0.5 * (1.0 + q).ln() - sum_log_diag;
+    if !expected_log_det_a.is_finite()
+        || (point.reported_log_det_a - expected_log_det_a).abs()
+            > tol * (1.0 + expected_log_det_a.abs())
+    {
+        return Err(SparseGaussianCertError::LogJacobianMismatch(format!(
+            "log |det A| mismatch: reported={} expected={expected_log_det_a}",
+            point.reported_log_det_a
+        )));
+    }
+
+    // 7. Verify `map_guardedSemi_joint`: `d_i = 1 + a^2 w_i > 0` and exact total log-Jacobian.
+    let a2 = point.theta_a * point.theta_a;
+    if !a2.is_finite() {
+        return Err(SparseGaussianCertError::InvalidGuardedBym2(
+            "a^2 overflowed".to_owned(),
+        ));
+    }
+    let mut sum_log_d = 0.0_f64;
+    for &wi in &point.obs_weights {
+        let di = 1.0 + a2 * wi;
+        if !di.is_finite() || di <= 0.0 {
+            return Err(SparseGaussianCertError::InvalidGuardedBym2(
+                "conditional precision d_i = 1 + a^2 w_i is not finite positive".to_owned(),
+            ));
+        }
+        sum_log_d += di.ln();
+    }
+    let expected_total_lj =
+        point.beta_warp_log_jac + n_f64 * point.volume_scale.ln() + expected_log_det_a
+            - 0.5 * sum_log_d;
+    if !expected_total_lj.is_finite() {
+        return Err(SparseGaussianCertError::NonFiniteOrMalformed(
+            "computed total BYM2 log-Jacobian is not finite".to_owned(),
+        ));
+    }
+    let lj_err = (point.reported_total_log_jac - expected_total_lj).abs();
+    if lj_err > tol * (1.0 + expected_total_lj.abs()) {
+        return Err(SparseGaussianCertError::LogJacobianMismatch(format!(
+            "guarded BYM2 total log-Jacobian mismatch: reported={} expected={expected_total_lj} |diff|={lj_err:.3e}",
+            point.reported_total_log_jac
+        )));
+    }
+    Ok(expected_total_lj)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,5 +1022,113 @@ mod tests {
                 Err(SparseGaussianCertError::InvalidSvPrecision(_))
             ));
         }
+    }
+
+    #[test]
+    fn guarded_bym2_transport_point_audit_passes_and_rejects_mutated_edges_or_root() {
+        // 4-node path graph (tridiagonal Laplacian): 0-1-2-3.
+        let n = 4usize;
+        let cert = SparseGaussianTransportCert::seal(
+            n,
+            vec![1, 2, 3, 4],
+            vec![0, 2, 4, 6, 7],
+            vec![0, 1, 1, 2, 2, 3, 3],
+            None,
+            None,
+        );
+        let edges = vec![(0, 1, 1.0), (1, 2, 1.0), (2, 3, 1.0)];
+        let diag_ref = vec![0.4, 0.7, 0.5, 0.9];
+        // Factor tridiagonal P_0 = L_G + diag(diag_ref).
+        let mut l_vals = Vec::with_capacity(7);
+        let mut prev_sub = 0.0_f64;
+        let mut sum_log_l = 0.0_f64;
+        for (col, &d_ref) in diag_ref.iter().enumerate() {
+            let deg = if col == 0 || col + 1 == n { 1.0 } else { 2.0 };
+            let l_diag = (deg + d_ref - prev_sub * prev_sub).sqrt();
+            sum_log_l += l_diag.ln();
+            l_vals.push(l_diag);
+            if col + 1 < n {
+                let l_sub = -1.0 / l_diag;
+                l_vals.push(l_sub);
+                prev_sub = l_sub;
+            }
+        }
+        let kappa = 625.0_f64;
+        let sqrt_k = kappa.sqrt();
+        // Solve L_0 v = sqrt_k * 1.
+        let mut v = vec![sqrt_k; n];
+        for col in 0..n {
+            let start = cert.l_col_ptr[col];
+            v[col] /= l_vals[start];
+            if col + 1 < n {
+                v[col + 1] -= l_vals[start + 1] * v[col];
+            }
+        }
+        let q: f64 = v.iter().map(|&vi| vi * vi).sum();
+        let s1q = (1.0 + q).sqrt();
+        let alpha = (s1q + 1.0).recip();
+        let beta = alpha / s1q;
+        let log_det_a = -0.5 * (1.0 + q).ln() - sum_log_l;
+        let obs_weights = vec![2.5, 1.2, 3.8, 0.9];
+        let theta_a = 0.35_f64;
+        let volume_scale = 1.08_f64;
+        let beta_warp_log_jac = -0.42_f64;
+        let sum_log_d: f64 = obs_weights
+            .iter()
+            .map(|&w| (1.0 + theta_a * theta_a * w).ln())
+            .sum();
+        let total_lj = beta_warp_log_jac + 4.0 * volume_scale.ln() + log_det_a - 0.5 * sum_log_d;
+
+        let valid = GuardedBym2AuditPoint {
+            l_vals,
+            perm_inv: vec![0, 1, 2, 3],
+            edges,
+            diag_ref,
+            soft_sum_prec: kappa,
+            rank1_v: v,
+            rank1_alpha: alpha,
+            rank1_beta: beta,
+            reported_log_det_a: log_det_a,
+            volume_scale,
+            theta_a,
+            obs_weights,
+            beta_warp_log_jac,
+            reported_total_log_jac: total_lj,
+        };
+        let audited = audit_guarded_bym2_transport_point(&cert, &valid, 1e-12)
+            .expect("valid guarded BYM2 point passes");
+        assert!((audited - total_lj).abs() < 1e-13);
+
+        // Negative control 1: mutated edge weight rejected fail-closed.
+        let mut bad_edge = valid.clone();
+        bad_edge.edges[1].2 = 1.05;
+        assert!(matches!(
+            audit_guarded_bym2_transport_point(&cert, &bad_edge, 1e-12),
+            Err(SparseGaussianCertError::InvalidGuardedBym2(_))
+        ));
+
+        // Negative control 2: wrong sign / using alpha instead of beta rejected.
+        let mut bad_beta = valid.clone();
+        bad_beta.rank1_beta = bad_beta.rank1_alpha;
+        assert!(matches!(
+            audit_guarded_bym2_transport_point(&cert, &bad_beta, 1e-12),
+            Err(SparseGaussianCertError::InvalidGuardedBym2(_))
+        ));
+
+        // Negative control 3: non-positive volume scale rejected.
+        let mut bad_scale = valid.clone();
+        bad_scale.volume_scale = 0.0;
+        assert!(matches!(
+            audit_guarded_bym2_transport_point(&cert, &bad_scale, 1e-12),
+            Err(SparseGaussianCertError::InvalidGuardedBym2(_))
+        ));
+
+        // Negative control 4: mismatched total log-Jacobian rejected.
+        let mut bad_lj = valid;
+        bad_lj.reported_total_log_jac += 1e-6;
+        assert!(matches!(
+            audit_guarded_bym2_transport_point(&cert, &bad_lj, 1e-12),
+            Err(SparseGaussianCertError::LogJacobianMismatch(_))
+        ));
     }
 }

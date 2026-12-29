@@ -428,6 +428,73 @@ impl SparseGaussianPlan {
         Some(plan)
     }
 
+    /// Build a symbolic elimination tree and lower-triangular CSC Cholesky pattern using an
+    /// Approximate Minimum Degree (AMD) fill-reducing ordering (via `faer` when enabled; identity
+    /// ordering otherwise).
+    ///
+    /// Returns `(plan, perm_fwd, perm_inv)` where `old = perm_fwd[new]` and `new = perm_inv[old]`,
+    /// and `plan` encodes the permuted lower-triangular sparsity of `P A P^T`.
+    #[must_use]
+    pub fn try_new_amd(
+        dim: usize,
+        sym_pairs: &[(usize, usize)],
+    ) -> Option<(Self, Vec<usize>, Vec<usize>)> {
+        if dim == 0 {
+            return None;
+        }
+        for &(r, c) in sym_pairs {
+            if r >= dim || c >= dim {
+                return None;
+            }
+        }
+        #[cfg(feature = "faer")]
+        let (perm_fwd, perm_inv) = {
+            let mut upper_orig = Vec::with_capacity(sym_pairs.len());
+            for &(r, c) in sym_pairs {
+                let (ur, uc) = if r <= c { (r, c) } else { (c, r) };
+                upper_orig.push(Pair::new(ur, uc));
+            }
+            let (sym_upper, _) =
+                SymbolicSparseColMat::<usize>::try_new_from_indices(dim, dim, &upper_orig).ok()?;
+            let params = CholeskySymbolicParams {
+                supernodal_flop_ratio_threshold: SupernodalThreshold::FORCE_SIMPLICIAL,
+                ..CholeskySymbolicParams::default()
+            };
+            let symbolic = factorize_symbolic_cholesky(
+                sym_upper.as_ref(),
+                Side::Upper,
+                SymmetricOrdering::Amd,
+                params,
+            )
+            .ok()?;
+            if let Some(p) = symbolic.perm() {
+                let (fwd, inv) = p.arrays();
+                (fwd.to_vec(), inv.to_vec())
+            } else {
+                ((0..dim).collect(), (0..dim).collect())
+            }
+        };
+        #[cfg(not(feature = "faer"))]
+        let (perm_fwd, perm_inv): (Vec<usize>, Vec<usize>) =
+            ((0..dim).collect(), (0..dim).collect());
+
+        if perm_fwd.len() != dim || perm_inv.len() != dim {
+            return None;
+        }
+        for (new_idx, &old_idx) in perm_fwd.iter().enumerate() {
+            if old_idx >= dim || perm_inv[old_idx] != new_idx {
+                return None;
+            }
+        }
+
+        let mut perm_pairs = Vec::with_capacity(sym_pairs.len());
+        for &(r, c) in sym_pairs {
+            perm_pairs.push((perm_inv[r], perm_inv[c]));
+        }
+        let plan = Self::try_new(dim, &perm_pairs)?;
+        Some((plan, perm_fwd, perm_inv))
+    }
+
     /// Matrix dimension `b`.
     #[must_use]
     pub const fn dim(&self) -> usize {
@@ -672,6 +739,30 @@ impl SparseGaussianPlan {
             rhs[j] = x_j;
         }
         simd::all_finite(&rhs[..self.dim])
+    }
+
+    /// Multiply `out = L^T x` using lower-triangular CSC factor `l_vals`.
+    #[must_use]
+    pub fn mul_lower_transpose(&self, l_vals: &[f64], x: &[f64], out: &mut [f64]) -> bool {
+        if l_vals.len() < self.l_nnz() || x.len() < self.dim || out.len() < self.dim {
+            return false;
+        }
+        if !simd::all_finite(&l_vals[..self.l_nnz()]) || !simd::all_finite(&x[..self.dim]) {
+            return false;
+        }
+        for j in 0..self.dim {
+            let start = self.l_col_ptr[j];
+            let end = self.l_col_ptr[j + 1];
+            let mut acc = 0.0_f64;
+            for p in start..end {
+                acc += l_vals[p] * x[self.l_row_idx[p]];
+            }
+            if !acc.is_finite() {
+                return false;
+            }
+            out[j] = acc;
+        }
+        true
     }
 
     /// Solve `H x = rhs` (`L L^T x = rhs`) into `out[..dim]`.
@@ -1472,6 +1563,124 @@ pub fn fit_sv_laplace_obs_quadratic(y: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
         return None;
     }
     Some((d_vec, b_vec))
+}
+
+/// Rationalized rank-1 precision-root coefficient `alpha(q) = 1 / (sqrt(1 + q) + 1)`
+/// (`Cascade.Transforms.GuardedRoot.alpha` & `alpha_spec`), well-defined for all `q >= 0`.
+#[must_use]
+pub fn guarded_root_alpha(q: f64) -> Option<f64> {
+    if !q.is_finite() || q < 0.0 {
+        return None;
+    }
+    let denom = (1.0 + q).sqrt() + 1.0;
+    let a = denom.recip();
+    (a.is_finite() && a > 0.0).then_some(a)
+}
+
+/// Forward rank-1 inverse coefficient `beta(q) = alpha(q) / sqrt(1 + q)`
+/// (`Cascade.Transforms.GuardedRoot.rankOne_core_inv`), satisfying
+/// `(I + alpha v v^T)(I - beta v v^T) = I` for `q = v^T v >= 0`.
+#[must_use]
+pub fn guarded_root_beta(q: f64) -> Option<f64> {
+    let alpha = guarded_root_alpha(q)?;
+    let s = (1.0 + q).sqrt();
+    if !(s > 0.0) || !s.is_finite() {
+        return None;
+    }
+    let b = alpha / s;
+    (b.is_finite() && b > 0.0).then_some(b)
+}
+
+/// Verify that an undirected weighted graph on `0..n_nodes` has strictly positive finite edge
+/// weights, no self-loops or out-of-bounds endpoints, and is connected
+/// (`Cascade.Transforms.GuardedRoot.connected_softSum_posDef`).
+#[must_use]
+pub fn is_graph_connected(n_nodes: usize, edges: &[(usize, usize, f64)]) -> bool {
+    if n_nodes == 0 {
+        return false;
+    }
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    for &(u, v, w) in edges {
+        if u >= n_nodes || v >= n_nodes || u == v || !w.is_finite() || !(w > 0.0) {
+            return false;
+        }
+        adj[u].push(v);
+        adj[v].push(u);
+    }
+    if n_nodes == 1 {
+        return true;
+    }
+    let mut visited = vec![false; n_nodes];
+    let mut queue = std::collections::VecDeque::with_capacity(n_nodes);
+    visited[0] = true;
+    queue.push_back(0);
+    let mut count = 1usize;
+    while let Some(u) = queue.pop_front() {
+        for &v in &adj[u] {
+            if !visited[v] {
+                visited[v] = true;
+                count += 1;
+                queue.push_back(v);
+            }
+        }
+    }
+    count == n_nodes
+}
+
+/// Populate the lower-triangular CSC entries of the permuted grounded graph Laplacian
+/// `P_perm = Pi (L_G + diag(diag_add)) Pi^T` into `a_lower_out[..plan.a_nnz()]`, where
+/// `perm_inv[old] = new`.
+///
+/// Fails closed (`false`) on out-of-bounds indices, self-loops, non-positive/non-finite edge
+/// weights, missing sparsity slots, or non-finite diagonal additions.
+#[must_use]
+pub fn fill_laplacian_lower_csc(
+    plan: &SparseGaussianPlan,
+    perm_inv: &[usize],
+    edges: &[(usize, usize, f64)],
+    diag_add: &[f64],
+    a_lower_out: &mut [f64],
+) -> bool {
+    let n = plan.dim();
+    let a_nnz = plan.a_nnz();
+    if n == 0 || perm_inv.len() != n || diag_add.len() != n || a_lower_out.len() < a_nnz {
+        return false;
+    }
+    if !simd::all_finite(diag_add) {
+        return false;
+    }
+    a_lower_out[..a_nnz].fill(0.0);
+    for old_i in 0..n {
+        let p = perm_inv[old_i];
+        if p >= n {
+            return false;
+        }
+        let Some(slot) = plan.find_a_slot(p, p) else {
+            return false;
+        };
+        a_lower_out[slot] += diag_add[old_i];
+    }
+    for &(u, v, w) in edges {
+        if u >= n || v >= n || u == v || !w.is_finite() || !(w > 0.0) {
+            return false;
+        }
+        let pu = perm_inv[u];
+        let pv = perm_inv[v];
+        if pu >= n || pv >= n || pu == pv {
+            return false;
+        }
+        let (Some(su), Some(sv)) = (plan.find_a_slot(pu, pu), plan.find_a_slot(pv, pv)) else {
+            return false;
+        };
+        a_lower_out[su] += w;
+        a_lower_out[sv] += w;
+        let (row, col) = if pu > pv { (pu, pv) } else { (pv, pu) };
+        let Some(soff) = plan.find_a_slot(row, col) else {
+            return false;
+        };
+        a_lower_out[soff] -= w;
+    }
+    simd::all_finite(&a_lower_out[..a_nnz])
 }
 
 /// Decoded CPR entry mapping an original `(row, col)` entry straight to its permuted
