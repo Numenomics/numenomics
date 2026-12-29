@@ -276,6 +276,35 @@ impl NativeDensityBuilder {
         Ok((outs, log_jac))
     }
 
+    /// Exact sparse dynamic Gaussian block marginalization `(Q_lower, b) -> log_marginal` where
+    /// `log_marginal = 0.5 * b^T Q^{-1} b - 0.5 * log det(Q) + (dim/2) ln(2π)` and reverse-mode
+    /// VJP uses `DynamicBlock.dynamicBlock_logMarginal_deriv` + `takahashi_selected_inverse`.
+    ///
+    /// # Errors
+    /// Returns an error string if argument counts do not match `plan`.
+    pub fn gauss_marginal(
+        &mut self,
+        plan: Arc<SparseGaussianPlan>,
+        q_lower: &[Expr],
+        b: &[Expr],
+    ) -> Result<Expr, String> {
+        let a_nnz = plan.a_nnz();
+        let dim = plan.dim();
+        if q_lower.len() != a_nnz || b.len() != dim {
+            return Err(format!(
+                "gauss_marginal(dim={dim}, a_nnz={a_nnz}) expects ({a_nnz}, {dim}), got ({}, {})",
+                q_lower.len(),
+                b.len()
+            ));
+        }
+        let mut args = Vec::with_capacity(a_nnz + dim);
+        args.extend_from_slice(q_lower);
+        args.extend_from_slice(b);
+        let mut outs = self.inner.call(ArrayMap::GaussMarginal(plan), &args)?;
+        outs.pop()
+            .ok_or_else(|| "gauss_marginal missing scalar output".to_owned())
+    }
+
     /// Constant-matrix product `X B` where `X` is `rows x cols` column-major and `B` is
     /// `cols x rhs_cols` column-major. Returns `rows x rhs_cols` column-major outputs.
     ///

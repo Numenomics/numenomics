@@ -144,6 +144,7 @@ fn plan_key(model: &Model, opts: CompileOptions) -> ContentHash {
         optimize,
         certified,
         enable_dense_gp,
+        enable_dynamic_block,
     } = opts;
     let mut enc = CanonicalEncoder::new("numenomics.cache.plan.v1");
     enc.write_u32(COMPILER_ABI_VERSION);
@@ -151,6 +152,7 @@ fn plan_key(model: &Model, opts: CompileOptions) -> ContentHash {
     enc.write_tag(optimize);
     enc.write_bool(certified);
     enc.write_bool(enable_dense_gp);
+    enc.write_bool(enable_dynamic_block);
     enc.write_slice(&source_fingerprint(model).0, |e, &b| e.write_tag(b));
     enc.finish_hash()
 }

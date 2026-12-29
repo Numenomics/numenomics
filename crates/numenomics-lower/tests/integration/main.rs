@@ -8,6 +8,7 @@ mod issue_269_270;
 mod model_comparison;
 mod numfit_contract;
 mod pass4_dense_gp_audit;
+mod pass4_dynamic_block_audit;
 mod pass4_multi_obs_audit;
 mod pass5_hygiene_end_to_end;
 mod posterior_sbc;

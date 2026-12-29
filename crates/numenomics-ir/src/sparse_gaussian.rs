@@ -781,6 +781,161 @@ impl SparseGaussianPlan {
         takahashi_selected_inverse(self.dim, &self.l_col_ptr, &self.l_row_idx, l_vals, z_vals)
     }
 
+    /// Evaluate the exact canonical Gaussian log-marginal integral into caller-owned slices
+    /// (zero heap allocations; derivative of `logMarginal` proved in
+    /// `Cascade.Transforms.DynamicBlock.dynamicBlock_logMarginal_deriv` and Gaussian integral
+    /// normalization `(b/2) ln(2π)` via `Normalization.lean`'s `integral_exp_neg_mul_sqn` /
+    /// `lintegral_comp_affine`):
+    ///
+    /// `log ∫ exp(h^T w - 1/2 w^T H w) dw = 1/2 h^T H^{-1} h - 1/2 log det(H) + (b/2) ln(2π)`.
+    ///
+    /// Populates `l_vals_out[..l_nnz]` (`H = L L^T`) and `w_star_out[..dim]` (`w* = H^{-1} h`).
+    #[must_use]
+    pub fn log_marginal_forward_into_slices(
+        &self,
+        a_lower_vals: &[f64],
+        linear_h: &[f64],
+        l_vals_out: &mut [f64],
+        w_star_out: &mut [f64],
+    ) -> Option<f64> {
+        if linear_h.len() < self.dim
+            || l_vals_out.len() < self.l_nnz()
+            || w_star_out.len() < self.dim
+            || !simd::all_finite(&linear_h[..self.dim])
+        {
+            return None;
+        }
+        let log_det = self.factor_llt_into(a_lower_vals, l_vals_out)?;
+        if !self.solve_spd_into(l_vals_out, linear_h, w_star_out) {
+            return None;
+        }
+        let mut quad = 0.0_f64;
+        for i in 0..self.dim {
+            quad += linear_h[i] * w_star_out[i];
+        }
+        let lp = 0.5 * quad - 0.5 * log_det + (self.dim as f64) * HALF_LN_2PI;
+        if lp.is_finite() { Some(lp) } else { None }
+    }
+
+    /// Zero-allocation reverse-mode VJP of [`Self::log_marginal_forward_into_slices`] from
+    /// cached `(l_vals, w_star)` using [`takahashi_selected_inverse`]
+    /// (`Cascade.Transforms.DynamicBlock.dynamicBlock_logMarginal_deriv` +
+    /// `Cascade.Transforms.TakahashiSelectedInverse.trace_mul_eq_sum_support`):
+    ///
+    /// - `d_linear_h_out[i] += adj * w*_i`
+    /// - `d_a_lower_out[p]  += adj * (-0.5 * weight_p * (Z_{rc} + w*_r * w*_c))`
+    ///
+    /// where `weight_p = 1.0` on the diagonal (`r == c`) and `2.0` on strictly lower entries
+    /// (`r > c`). Uses `z_vals_scratch[..l_nnz]` as caller-owned scratch.
+    #[must_use]
+    pub fn log_marginal_vjp_from_l_into_slices(
+        &self,
+        l_vals: &[f64],
+        w_star: &[f64],
+        adj: f64,
+        z_vals_scratch: &mut [f64],
+        d_a_lower_out: &mut [f64],
+        d_linear_h_out: &mut [f64],
+    ) -> bool {
+        let a_nnz = self.a_nnz();
+        let l_nnz = self.l_nnz();
+        if !adj.is_finite()
+            || l_vals.len() < l_nnz
+            || w_star.len() < self.dim
+            || z_vals_scratch.len() < l_nnz
+            || d_a_lower_out.len() < a_nnz
+            || d_linear_h_out.len() < self.dim
+        {
+            return false;
+        }
+        if !simd::all_finite(&l_vals[..l_nnz]) || !simd::all_finite(&w_star[..self.dim]) {
+            return false;
+        }
+        if !self.selected_inverse_into(l_vals, z_vals_scratch) {
+            return false;
+        }
+
+        for i in 0..self.dim {
+            d_linear_h_out[i] += adj * w_star[i];
+        }
+
+        for col in 0..self.dim {
+            let w_c = w_star[col];
+            for p in self.a_col_ptr[col]..self.a_col_ptr[col + 1] {
+                let row = self.a_row_idx[p];
+                let z_rc = z_vals_scratch[self.a_to_l_pos[p]];
+                let factor = if self.a_is_offdiag[p] { -1.0 } else { -0.5 };
+                d_a_lower_out[p] += adj * factor * (z_rc + w_star[row] * w_c);
+            }
+        }
+
+        simd::all_finite(&d_a_lower_out[..a_nnz]) && simd::all_finite(&d_linear_h_out[..self.dim])
+    }
+
+    /// Exact conditional posterior draw `x | θ ~ N(w*, H^{-1})` from pre-factored `L`
+    /// (`H = L L^T`) and conditional mode `w* = H^{-1} h`:
+    ///
+    /// Solves `L^T δ = z` (`z ~ N(0, I)`) and writes `x_out[i] = w*[i] + δ[i]`, equivalently
+    /// `L^T x = L^T w* + z`. Zero heap allocations.
+    #[must_use]
+    pub fn sample_conditional_from_l(
+        &self,
+        l_vals: &[f64],
+        w_star: &[f64],
+        z_std_normal: &[f64],
+        x_out: &mut [f64],
+    ) -> bool {
+        if l_vals.len() < self.l_nnz()
+            || w_star.len() < self.dim
+            || z_std_normal.len() < self.dim
+            || x_out.len() < self.dim
+        {
+            return false;
+        }
+        if !simd::all_finite(&w_star[..self.dim]) || !simd::all_finite(&z_std_normal[..self.dim]) {
+            return false;
+        }
+        x_out[..self.dim].copy_from_slice(&z_std_normal[..self.dim]);
+        if !self.solve_lower_transpose_in_place(l_vals, x_out) {
+            return false;
+        }
+        for i in 0..self.dim {
+            x_out[i] += w_star[i];
+        }
+        simd::all_finite(&x_out[..self.dim])
+    }
+
+    /// Factor `H = L L^T`, solve `w* = H^{-1} h`, and draw an exact conditional sample
+    /// `x = w* + L^{-T} z ~ N(H^{-1} h, H^{-1})` into `x_out[..dim]`.
+    ///
+    /// Returns `Some(log_det_h)` on success, or `None` if `H` is not SPD or inputs are non-finite.
+    #[must_use]
+    pub fn sample_conditional(
+        &self,
+        a_lower_vals: &[f64],
+        linear_h: &[f64],
+        z_std_normal: &[f64],
+        ws: &mut SparseGaussianWorkspace,
+        x_out: &mut [f64],
+    ) -> Option<f64> {
+        if linear_h.len() < self.dim
+            || z_std_normal.len() < self.dim
+            || x_out.len() < self.dim
+            || !simd::all_finite(&linear_h[..self.dim])
+        {
+            return None;
+        }
+        ws.ensure_for(self);
+        let log_det = self.factor_llt_into(a_lower_vals, &mut ws.l_vals)?;
+        if !self.solve_spd_into(&ws.l_vals, linear_h, &mut ws.w_star) {
+            return None;
+        }
+        if !self.sample_conditional_from_l(&ws.l_vals, &ws.w_star, z_std_normal, x_out) {
+            return None;
+        }
+        Some(log_det)
+    }
+
     /// Evaluate the exact canonical Gaussian log-marginal integral:
     ///
     /// `log ∫ exp(h^T w - 1/2 w^T H w) dw = 1/2 h^T H^{-1} h - 1/2 log det(H) + (b/2) ln(2π)`.
@@ -793,20 +948,13 @@ impl SparseGaussianPlan {
         linear_h: &[f64],
         ws: &mut SparseGaussianWorkspace,
     ) -> Option<f64> {
-        if linear_h.len() < self.dim || !simd::all_finite(&linear_h[..self.dim]) {
-            return None;
-        }
         ws.ensure_for(self);
-        let log_det = self.factor_llt_into(a_lower_vals, &mut ws.l_vals)?;
-        if !self.solve_spd_into(&ws.l_vals, linear_h, &mut ws.w_star) {
-            return None;
-        }
-        let mut quad = 0.0_f64;
-        for i in 0..self.dim {
-            quad += linear_h[i] * ws.w_star[i];
-        }
-        let lp = 0.5 * quad - 0.5 * log_det + (self.dim as f64) * HALF_LN_2PI;
-        if lp.is_finite() { Some(lp) } else { None }
+        self.log_marginal_forward_into_slices(
+            a_lower_vals,
+            linear_h,
+            &mut ws.l_vals,
+            &mut ws.w_star,
+        )
     }
 
     /// Evaluate [`Self::log_marginal`] and accumulate its exact reverse-mode VJP into
@@ -827,32 +975,15 @@ impl SparseGaussianPlan {
         d_a_lower_out: &mut [f64],
         d_linear_h_out: &mut [f64],
     ) -> Option<f64> {
-        let a_nnz = self.a_nnz();
-        if !adj.is_finite() || d_a_lower_out.len() < a_nnz || d_linear_h_out.len() < self.dim {
-            return None;
-        }
         let lp = self.log_marginal(a_lower_vals, linear_h, ws)?;
-        if !self.selected_inverse_into(&ws.l_vals, &mut ws.z_vals) {
-            return None;
-        }
-
-        for i in 0..self.dim {
-            d_linear_h_out[i] += adj * ws.w_star[i];
-        }
-
-        for col in 0..self.dim {
-            let w_c = ws.w_star[col];
-            for p in self.a_col_ptr[col]..self.a_col_ptr[col + 1] {
-                let row = self.a_row_idx[p];
-                let z_rc = ws.z_vals[self.a_to_l_pos[p]];
-                let factor = if self.a_is_offdiag[p] { -1.0 } else { -0.5 };
-                d_a_lower_out[p] += adj * factor * (z_rc + ws.w_star[row] * w_c);
-            }
-        }
-
-        if simd::all_finite(&d_a_lower_out[..a_nnz])
-            && simd::all_finite(&d_linear_h_out[..self.dim])
-        {
+        if self.log_marginal_vjp_from_l_into_slices(
+            &ws.l_vals,
+            &ws.w_star,
+            adj,
+            &mut ws.z_vals,
+            d_a_lower_out,
+            d_linear_h_out,
+        ) {
             Some(lp)
         } else {
             None

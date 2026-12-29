@@ -4,6 +4,7 @@
 mod builtin_ode_rk45;
 mod dense_gp;
 mod differential_fuzzer;
+mod dynamic_block;
 mod fp_stabilize;
 mod funnel_edge_parity;
 mod golden_corpus;

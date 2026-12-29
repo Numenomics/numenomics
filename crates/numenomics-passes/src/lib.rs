@@ -7,6 +7,7 @@
 
 pub mod cache;
 pub mod dense_gp;
+pub mod dynamic_block;
 pub mod fp_stabilize;
 pub mod hmm_marginal;
 pub mod logquad;
@@ -25,6 +26,10 @@ pub use dense_gp::{
     DenseGpObsKind, DenseGpObsSite, DenseGpPriorForm, RULE_DENSE_GP_MARGINAL, analyze_dense_gp,
     dense_gp_decline_decisions, eliminate_dense_gp,
 };
+pub use dynamic_block::{
+    DynamicBlockElimObs, DynamicBlockElimTerm, DynamicBlockElimVar, DynamicBlockElimination,
+    RULE_DYNAMIC_BLOCK_MARGINAL, eliminate_dynamic_block,
+};
 pub use fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
 pub use hmm_marginal::{HmmMarginalElimination, eliminate_hmm_marginal};
 pub use logquad::{BlockDiagElimination, derive_bijectors, eliminate_block_diag_logquad};
@@ -38,8 +43,10 @@ pub use logquad_nc::{
 };
 pub use non_center::{NonCenterRewrite, non_center_one, non_center_one_with_reserved};
 pub use numenomics_cert::{
-    CertError, CertWitness, DenseGpWitness, FpRewriteRule, FpRewriteSite, FpStabilizeWitness,
-    HmmMarginalWitness, KERNEL_DENSE_GP_MARGINAL, KERNEL_DENSE_GP_MATHERON,
+    CertError, CertWitness, DenseGpWitness, DynamicBlockLinearTermWitness, DynamicBlockObsWitness,
+    DynamicBlockTermAccess, DynamicBlockVarWitness, DynamicBlockWitness, FpRewriteRule,
+    FpRewriteSite, FpStabilizeWitness, HmmMarginalWitness, KERNEL_DENSE_GP_MARGINAL,
+    KERNEL_DENSE_GP_MATHERON, KERNEL_DYNAMIC_BLOCK_MARGINAL, KERNEL_DYNAMIC_BLOCK_RECONSTRUCT,
     KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR, KERNEL_LOGQUAD_MULTI_OBS_COND_PREC,
     KERNEL_LOGQUAD_MULTI_OBS_MARGINAL, LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness,
     LogQuadMultiObsBlockDiagWitness, LogQuadNonCenteredBlockDiagMvWitness,
@@ -47,8 +54,8 @@ pub use numenomics_cert::{
     NonCenteredMvTermWitness, ObsIndexSpec, RULE_FP_STABILIZE, RULE_HMM_MARGINAL,
     RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
     RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate,
-    THEOREM_DENSE_GP_MARGINAL, THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL,
-    THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV,
+    THEOREM_DENSE_GP_MARGINAL, THEOREM_DYNAMIC_BLOCK_MARGINAL, THEOREM_FP_STABILIZE,
+    THEOREM_HMM_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV,
     THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG,
     THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER, dense_gp_positivity_obligation,
     emit_dense_gp_positivity_cert, verify_certificate,

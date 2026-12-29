@@ -225,6 +225,10 @@ pub(crate) enum ArrayMap {
     /// Exact sparse Gaussian triangular transport `(Q_lower, v, u) -> (x, log_jac)` where
     /// `Q = L L^T`, `x = L^{-T}(v + u)`, and `log_jac = -sum_i ln(L_{ii})`.
     GaussTransport(Arc<SparseGaussianPlan>),
+    /// Exact sparse dynamic Gaussian block marginalization `(Q_lower, b) -> log_marginal` where
+    /// `log_marginal = 0.5 * b^T Q^{-1} b - 0.5 * log det(Q) + (dim/2) ln(2π)` and reverse-mode
+    /// VJP uses `DynamicBlock.dynamicBlock_logMarginal_deriv` + `takahashi_selected_inverse`.
+    GaussMarginal(Arc<SparseGaussianPlan>),
     /// States at the output times, by time, of an initial value problem.
     Rk45(Box<Rk45>),
 }
@@ -249,6 +253,7 @@ impl ArrayMap {
             Self::SparseRows(rows) => rows.n_in(),
             Self::Hmm(chains) => chains.n_in(),
             Self::GaussTransport(plan) => plan.a_nnz() + 2 * plan.dim(),
+            Self::GaussMarginal(plan) => plan.a_nnz() + plan.dim(),
             Self::Rk45(ode) => ode.n_in(),
         }
     }
@@ -258,7 +263,7 @@ impl ArrayMap {
             Self::Cholesky { n } | Self::LowerSelfTranspose { n } => packed(*n, 0),
             Self::SolveLower { n } | Self::Recurrence { n } | Self::HypotBatch { n } => *n,
             Self::SolveLowerMulti { n, rhs } => *n * *rhs,
-            Self::Hypot | Self::FusedDenseMlp(_) => 1,
+            Self::Hypot | Self::FusedDenseMlp(_) | Self::GaussMarginal(_) => 1,
             Self::CondBranch(br) => br.n_out,
             Self::CondBranchBatch { branch, n_lanes } => branch.n_out * *n_lanes,
             Self::Eigen { n } => *n * (*n + 1),
@@ -299,6 +304,7 @@ impl ArrayMap {
             Self::FusedDenseMlp(mlp) => mlp.n_work(),
             Self::Hmm(chains) => chains.n_work(),
             Self::GaussTransport(plan) => 2 * plan.l_nnz() + plan.dim(),
+            Self::GaussMarginal(plan) => 2 * plan.l_nnz() + plan.dim(),
             Self::Rk45(ode) => ode.n_work(),
             _ => 0,
         }
@@ -521,6 +527,24 @@ impl ArrayMap {
                     false
                 }
             }
+            Self::GaussMarginal(plan) => {
+                let a_nnz = plan.a_nnz();
+                let dim = plan.dim();
+                let l_nnz = plan.l_nnz();
+                let (a_lower, linear_h) = x.split_at(a_nnz);
+                let (l_vals, rest_work) = work.split_at_mut(l_nnz);
+                let (w_star, _) = rest_work.split_at_mut(dim);
+                if let Some(lp) =
+                    plan.log_marginal_forward_into_slices(a_lower, linear_h, l_vals, w_star)
+                {
+                    out[0] = lp;
+                    true
+                } else {
+                    l_vals.fill(f64::NAN);
+                    w_star.fill(f64::NAN);
+                    false
+                }
+            }
             Self::Rk45(ode) => ode.solve(x, out, work),
             Self::SolveLower { .. }
             | Self::HypotBatch { .. }
@@ -655,6 +679,24 @@ impl ArrayMap {
                 let (g_v, g_u) = g_vu.split_at_mut(dim);
                 if !plan.transport_vjp_from_l_into_slices(
                     l_vals, x_primal, g_x, g_lj[0], s_buf, w_buf, g_a, g_v, g_u,
+                ) {
+                    g_in.fill(f64::NAN);
+                }
+            }
+            Self::GaussMarginal(plan) => {
+                let a_nnz = plan.a_nnz();
+                let dim = plan.dim();
+                let l_nnz = plan.l_nnz();
+                let (l_vals, rest_work) = work.split_at_mut(l_nnz);
+                let (w_star, z_scratch) = rest_work.split_at_mut(dim);
+                let (g_a, g_b) = g_in.split_at_mut(a_nnz);
+                if !plan.log_marginal_vjp_from_l_into_slices(
+                    l_vals,
+                    w_star,
+                    g_out[0],
+                    &mut z_scratch[..l_nnz],
+                    g_a,
+                    g_b,
                 ) {
                     g_in.fill(f64::NAN);
                 }
@@ -1444,6 +1486,50 @@ mod tests {
                         &mut q,
                     ));
                     [q, normals(6, 21), normals(6, 22)].concat()
+                },
+            ),
+            (
+                {
+                    let pairs = [
+                        (0, 0),
+                        (1, 1),
+                        (2, 2),
+                        (3, 3),
+                        (4, 4),
+                        (5, 5),
+                        (4, 0),
+                        (4, 1),
+                        (5, 2),
+                        (5, 3),
+                        (5, 4),
+                    ];
+                    let plan = Arc::new(SparseGaussianPlan::try_new(6, &pairs).unwrap());
+                    ArrayMap::GaussMarginal(plan)
+                },
+                {
+                    let pairs = [
+                        (0, 0),
+                        (1, 1),
+                        (2, 2),
+                        (3, 3),
+                        (4, 4),
+                        (5, 5),
+                        (4, 0),
+                        (4, 1),
+                        (5, 2),
+                        (5, 3),
+                        (5, 4),
+                    ];
+                    let plan = SparseGaussianPlan::try_new(6, &pairs).unwrap();
+                    let mut q = vec![0.0; plan.a_nnz()];
+                    for col in 0..6 {
+                        let start = plan.a_col_ptr()[col];
+                        q[start] = 3.5 + 0.4 * (col as f64);
+                        for p in (start + 1)..plan.a_col_ptr()[col + 1] {
+                            q[p] = 0.25 * ((p as f64) - 1.5).sin();
+                        }
+                    }
+                    [q, normals(6, 29)].concat()
                 },
             ),
         ] {

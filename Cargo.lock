@@ -811,6 +811,7 @@ dependencies = [
 name = "numenomics-cert"
 version = "0.8.0"
 dependencies = [
+ "numenomics-core",
  "numenomics-kernels",
  "numenomics-model",
  "serde",

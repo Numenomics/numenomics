@@ -159,6 +159,35 @@ pub const THEOREM_GUARDED_TRANSPORT_JOINT: &str =
 pub const THEOREM_PRIOR_WARP_BETA_HALF: &str =
     "Cascade.Transforms.PriorWarps.betaHalfWarp_logJacobian";
 
+/// Canonical rule identifier for Pass 4 dynamic conditionally Gaussian block marginalization
+/// (`Numenomics/pudding#153`, `DynamicBlock.lean` + `TakahashiSelectedInverse.lean`).
+pub const RULE_DYNAMIC_BLOCK_MARGINAL: &str = "pass4.dynamic_block_marginal";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/Cascade/Transforms/DynamicBlock.lean`
+/// establishing the exact envelope + support-restricted trace derivative of `logMarginal`
+/// (paired with `TakahashiSelectedInverse.trace_mul_eq_sum_support` and `Normalization.lean`'s
+/// `integral_exp_neg_mul_sqn` / `lintegral_comp_affine` for the `(d/2) ln(2π)` Gaussian
+/// integral normalization).
+pub const THEOREM_DYNAMIC_BLOCK_MARGINAL: &str =
+    "Cascade.Transforms.DynamicBlock.dynamicBlock_logMarginal_deriv";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/Cascade/Transforms/DynamicBlock.lean`
+/// proving `(I + A^T A).PosDef`.
+pub const THEOREM_DYNAMIC_BLOCK_SCALED_PRECISION: &str =
+    "Cascade.Transforms.DynamicBlock.scaledDesign_precision";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/Cascade/Transforms/DynamicBlock.lean`
+/// proving `(P + ∑_g A_g^T G_g A_g).PosDef` whenever `P.PosDef` and every `G_g.PosSemidef`.
+pub const THEOREM_DYNAMIC_BLOCK_GROUPED_PRECISION: &str =
+    "Cascade.Transforms.DynamicBlock.groupedDesign_precision";
+
+/// Canonical marginal potential kernel for Pass 4 dynamic sparse Gaussian block elimination.
+pub const KERNEL_DYNAMIC_BLOCK_MARGINAL: &str = "dynamic_block.sparse_marginal";
+
+/// Canonical reconstruction kernel for Pass 4 dynamic sparse Gaussian conditional sampling
+/// (`L^T x = L^T m + z`, `z ~ N(0, I)`).
+pub const KERNEL_DYNAMIC_BLOCK_RECONSTRUCT: &str = "dynamic_block.sparse_reconstruct";
+
 /// How observed data indexes into an eliminated Gaussian plate variable `alpha[plate_dim]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ObsIndexSpec {
@@ -657,6 +686,184 @@ impl DenseGpWitness {
     }
 }
 
+/// One eliminated Gaussian latent variable inside a [`DynamicBlockWitness`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DynamicBlockVarWitness {
+    /// Eliminated unconstrained real state variable (`Real` or `Real[plate_dim]`).
+    pub var_id: VarId,
+    /// Optional 1D plate dimension (`None` for a scalar latent).
+    pub plate_dim: Option<DimId>,
+    /// Factor ID of the unmodified Gaussian prior `x ~ normal(prior_mean, prior_sd)`.
+    pub prior_factor_id: FactorId,
+    /// Prior mean expression (free of all eliminated variables).
+    pub prior_mean: ExprId,
+    /// Prior standard deviation expression (free of all eliminated variables, strictly positive).
+    pub prior_sd: ExprId,
+    /// `true` iff prior is `normal(0, 1)` (`scaledDesign_precision` applies with `P = I`).
+    pub is_non_centered: bool,
+}
+
+impl DynamicBlockVarWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.var_id.0);
+        match self.plate_dim {
+            None => enc.write_tag(0),
+            Some(d) => {
+                enc.write_tag(1);
+                enc.write_u32(d.0);
+            }
+        }
+        enc.write_u32(self.prior_factor_id.0);
+        enc.write_u32(self.prior_mean.0);
+        enc.write_u32(self.prior_sd.0);
+        enc.write_tag(u8::from(self.is_non_centered));
+    }
+}
+
+/// How a linear term inside a [`DynamicBlockObsWitness`] accesses an eliminated variable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DynamicBlockTermAccess {
+    /// Scalar eliminated variable (`plate_dim == None`).
+    Scalar,
+    /// Direct 1-to-1 plate gather `x[i]` on the observation's plate.
+    DirectPlate,
+    /// Hierarchical many-to-one gather `x[index_map[i]]`.
+    IndexedMap {
+        /// Validated `Index(plate_dim)[obs_dim]` data variable.
+        index_map_var: VarId,
+    },
+    /// Matrix-vector row inner product `dot(X[i], s * x)` or `(X @ (s * x))[i]` where
+    /// `X: real[obs_dim, plate_dim]` is a data matrix and optional `per_coord_scale` is a
+    /// `[plate_dim]` vector expression free of all eliminated variables.
+    MatVecDot {
+        /// `Stage::Data` design matrix variable `X: real[obs_dim, plate_dim]`.
+        design_var: VarId,
+        /// Optional per-coordinate dynamic scale vector `s(θ)` of shape `[plate_dim]`.
+        per_coord_scale: Option<ExprId>,
+    },
+}
+
+impl DynamicBlockTermAccess {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        match *self {
+            Self::Scalar => enc.write_tag(0),
+            Self::DirectPlate => enc.write_tag(1),
+            Self::IndexedMap { index_map_var } => {
+                enc.write_tag(2);
+                enc.write_u32(index_map_var.0);
+            }
+            Self::MatVecDot {
+                design_var,
+                per_coord_scale,
+            } => {
+                enc.write_tag(3);
+                enc.write_u32(design_var.0);
+                match per_coord_scale {
+                    None => enc.write_tag(0),
+                    Some(e) => {
+                        enc.write_tag(1);
+                        enc.write_u32(e.0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One additive linear term `±scale(θ) * access(x_k)` in a dynamic Gaussian observation mean.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DynamicBlockLinearTermWitness {
+    /// Index into [`DynamicBlockWitness::eliminated_vars`].
+    pub var_idx: usize,
+    /// Access pattern into that eliminated variable.
+    pub access: DynamicBlockTermAccess,
+    /// Optional scalar or per-observation dynamic multiplier expression (free of all eliminated vars).
+    pub scale: Option<ExprId>,
+    /// When `true`, term enters with a minus sign.
+    pub negate: bool,
+}
+
+impl DynamicBlockLinearTermWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u64(self.var_idx as u64);
+        self.access.encode_canonical(enc);
+        match self.scale {
+            None => enc.write_tag(0),
+            Some(e) => {
+                enc.write_tag(1);
+                enc.write_u32(e.0);
+            }
+        }
+        enc.write_tag(u8::from(self.negate));
+    }
+}
+
+/// One Gaussian observation factor absorbed into a [`DynamicBlockWitness`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DynamicBlockObsWitness {
+    /// Factor ID of the unmodified `Observed Normal` likelihood in `pre`.
+    pub factor_id: FactorId,
+    /// Optional observation plate dimension (`None` for a scalar observation).
+    pub obs_dim: Option<DimId>,
+    /// Observed response data variable `y` in `pre.data_vars`.
+    pub obs_var: VarId,
+    /// Observation standard deviation expression `sigma(θ)` (free of all eliminated vars, strictly positive).
+    pub obs_sd: ExprId,
+    /// Optional additive offset expression `c(θ)` (free of all eliminated vars).
+    pub offset: Option<ExprId>,
+    /// Additive linear terms in the eliminated variables (`>= 1`).
+    pub terms: Vec<DynamicBlockLinearTermWitness>,
+}
+
+impl DynamicBlockObsWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.factor_id.0);
+        match self.obs_dim {
+            None => enc.write_tag(0),
+            Some(d) => {
+                enc.write_tag(1);
+                enc.write_u32(d.0);
+            }
+        }
+        enc.write_u32(self.obs_var.0);
+        enc.write_u32(self.obs_sd.0);
+        match self.offset {
+            None => enc.write_tag(0),
+            Some(e) => {
+                enc.write_tag(1);
+                enc.write_u32(e.0);
+            }
+        }
+        enc.write_slice(&self.terms, |e, t| t.encode_canonical(e));
+    }
+}
+
+/// Witness payload for [`THEOREM_DYNAMIC_BLOCK_MARGINAL`] (`DynamicBlock.lean` +
+/// `TakahashiSelectedInverse.lean`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DynamicBlockWitness {
+    /// Eliminated conditionally Gaussian latent variables (`>= 1`).
+    pub eliminated_vars: Vec<DynamicBlockVarWitness>,
+    /// Absorbed Gaussian observation factors (`>= 1`).
+    pub obs_factors: Vec<DynamicBlockObsWitness>,
+    /// Deterministic variables depending solely on `eliminated_vars` pruned from `post`.
+    pub pruned_det_vars: Vec<VarId>,
+    /// Replacement marginal potential factor ID in `post.factors`.
+    pub marginal_factor_id: FactorId,
+    /// Certified expression in `post.exprs` calling [`KERNEL_DYNAMIC_BLOCK_RECONSTRUCT`].
+    pub reconstruct_expr: ExprId,
+}
+
+impl DynamicBlockWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_slice(&self.eliminated_vars, |e, v| v.encode_canonical(e));
+        enc.write_slice(&self.obs_factors, |e, o| o.encode_canonical(e));
+        enc.write_slice(&self.pruned_det_vars, |e, v| e.write_u32(v.0));
+        enc.write_u32(self.marginal_factor_id.0);
+        enc.write_u32(self.reconstruct_expr.0);
+    }
+}
+
 /// Rule-specific structural witness carried inside a [`RewriteCertificate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CertWitness {
@@ -683,6 +890,9 @@ pub enum CertWitness {
     /// Dense RBF GP marginalization + non-deduplicating Matheron reconstruction
     /// (`NumenomicsPPL.denseGp_sound`).
     DenseGp(DenseGpWitness),
+    /// Dynamic conditionally Gaussian block marginalization + exact Takahashi VJP
+    /// (`Cascade.Transforms.DynamicBlock.dynamicBlock_logMarginal_deriv`).
+    DynamicBlock(DynamicBlockWitness),
 }
 
 impl CertWitness {
@@ -722,6 +932,10 @@ impl CertWitness {
             }
             Self::DenseGp(w) => {
                 enc.write_tag(8);
+                w.encode_canonical(enc);
+            }
+            Self::DynamicBlock(w) => {
+                enc.write_tag(9);
                 w.encode_canonical(enc);
             }
         }

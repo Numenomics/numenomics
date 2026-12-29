@@ -17,6 +17,7 @@
 //! Every check is strictly fail-closed on non-SPD, non-finite, or structurally malformed inputs.
 
 use crate::cert::{RULE_TRANSPORT_SPARSE_GAUSSIAN, THEOREM_TRANSPORT_SPARSE_GAUSSIAN};
+use numenomics_core::special::HALF_LN_2PI;
 use numenomics_kernels::v09_sparse_gaussian::{
     v09_arrowhead_blocks_disjoint, v09_banded_lower_slot_valid, v09_csc_col_span_valid,
     v09_etree_parent_acyclic, v09_takahashi_offdiag_valid,
@@ -185,6 +186,9 @@ pub enum SparseGaussianCertError {
     /// Guarded semi-BYM2 precision, rank-1 root, or Jacobian side-condition failed.
     #[error("guarded BYM2 audit failed: {0}")]
     InvalidGuardedBym2(String),
+    /// Dynamic Gaussian block precision, solve, or marginal audit failed.
+    #[error("dynamic Gaussian block audit failed: {0}")]
+    InvalidDynamicBlock(String),
 }
 
 /// Runtime evaluation point audited against `Cascade.Transforms.GuardedRoot`,
@@ -821,6 +825,129 @@ pub fn audit_guarded_bym2_transport_point(
     Ok(expected_total_lj)
 }
 
+/// Runtime evaluation point audited against `Cascade.Transforms.DynamicBlock`
+/// (`scaledDesign_precision`, `groupedDesign_precision`, `dynamicBlock_logMarginal_deriv`)
+/// and `Cascade.Transforms.TakahashiSelectedInverse`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DynamicBlockAuditPoint {
+    /// Lower-triangular CSC entries of Cholesky factor `L(θ)` (`Q(θ) = L(θ) L(θ)^T`).
+    pub l_vals: Vec<f64>,
+    /// Linear term `b(θ)` in the permuted frame (`len == dim`).
+    pub linear_b: Vec<f64>,
+    /// Conditional mode `m(θ) = Q(θ)^{-1} b(θ)` in the permuted frame (`len == dim`).
+    pub mode_m: Vec<f64>,
+    /// Base term `base(θ)` independent of eliminated latents.
+    pub base: f64,
+    /// Reported marginal log-density `base + 0.5 * b^T m - 0.5 * log det Q + (dim/2) ln(2π)`.
+    pub reported_log_marginal: f64,
+}
+
+/// Audit a runtime evaluation point of a dynamic conditionally Gaussian block against a
+/// [`SparseGaussianTransportCert`] (`DynamicBlock.lean` + `TakahashiSelectedInverse.lean`),
+/// returning the exact certified marginal log-density.
+///
+/// Verifies in `O(nnz(L))` time:
+/// 1. All `v09_sparse_gaussian` structural invariants and SHA-256 certificate digest.
+/// 2. Strict diagonal positivity `L_{ii} > 0` (`Q = L L^T ≻ 0`).
+/// 3. Exact linear system consistency `L (L^T m) == b`.
+/// 4. Exact canonical log-marginal `base + 0.5 * b^T m - ∑ ln(L_{ii}) + (dim/2) ln(2π)`.
+///
+/// # Errors
+/// Returns [`SparseGaussianCertError`] on any structural, SPD, solve, or log-marginal violation.
+pub fn audit_dynamic_block_point(
+    cert: &SparseGaussianTransportCert,
+    point: &DynamicBlockAuditPoint,
+    tol: f64,
+) -> Result<f64, SparseGaussianCertError> {
+    verify_sparse_gaussian_transport_cert(cert)?;
+    if !tol.is_finite() || tol < 0.0 {
+        return Err(SparseGaussianCertError::NonFiniteOrMalformed(
+            "tol must be finite and non-negative".to_owned(),
+        ));
+    }
+    let n = cert.dim;
+    let l_nnz = cert.l_row_idx.len();
+    if point.l_vals.len() != l_nnz || point.linear_b.len() != n || point.mode_m.len() != n {
+        return Err(SparseGaussianCertError::InvalidDynamicBlock(
+            "mismatched vector lengths in DynamicBlockAuditPoint".to_owned(),
+        ));
+    }
+    if point.l_vals.iter().any(|v| !v.is_finite())
+        || point.linear_b.iter().any(|v| !v.is_finite())
+        || point.mode_m.iter().any(|v| !v.is_finite())
+        || !point.base.is_finite()
+        || !point.reported_log_marginal.is_finite()
+    {
+        return Err(SparseGaussianCertError::NonFiniteOrMalformed(
+            "non-finite entry in DynamicBlockAuditPoint".to_owned(),
+        ));
+    }
+
+    let mut sum_log_diag = 0.0_f64;
+    for col in 0..n {
+        let diag = point.l_vals[cert.l_col_ptr[col]];
+        if !diag.is_finite() || diag <= 0.0 {
+            return Err(SparseGaussianCertError::NonPositiveDiagonal { col });
+        }
+        sum_log_diag += diag.ln();
+    }
+
+    // Verify `L (L^T m) == b` in `O(nnz(L))`.
+    let mut lt_m = vec![0.0_f64; n];
+    for col in 0..n {
+        let mut acc = 0.0_f64;
+        for p in cert.l_col_ptr[col]..cert.l_col_ptr[col + 1] {
+            acc += point.l_vals[p] * point.mode_m[cert.l_row_idx[p]];
+        }
+        lt_m[col] = acc;
+    }
+    let mut q_m = vec![0.0_f64; n];
+    for col in 0..n {
+        let s = lt_m[col];
+        for p in cert.l_col_ptr[col]..cert.l_col_ptr[col + 1] {
+            q_m[cert.l_row_idx[p]] += point.l_vals[p] * s;
+        }
+    }
+    let b_scale = point
+        .linear_b
+        .iter()
+        .fold(1.0_f64, |acc, &v| acc.max(v.abs()));
+    let n_f64 = f64::from(u32::try_from(n).map_err(|_| {
+        SparseGaussianCertError::StructuralInvariant("dim exceeds u32::MAX".to_owned())
+    })?);
+    let solve_tol = tol.max(1e-9) * b_scale * n_f64.sqrt();
+    for i in 0..n {
+        let err = (q_m[i] - point.linear_b[i]).abs();
+        if !err.is_finite() || err > solve_tol {
+            return Err(SparseGaussianCertError::InvalidDynamicBlock(format!(
+                "(L L^T m)[{i}]={} != b[{i}]={} (err={err:.3e} > tol={solve_tol:.3e})",
+                q_m[i], point.linear_b[i]
+            )));
+        }
+    }
+
+    let quad: f64 = point
+        .linear_b
+        .iter()
+        .zip(&point.mode_m)
+        .map(|(&b_i, &m_i)| b_i * m_i)
+        .sum();
+    let expected = point.base + 0.5 * quad - sum_log_diag + n_f64 * HALF_LN_2PI;
+    if !expected.is_finite() {
+        return Err(SparseGaussianCertError::NonFiniteOrMalformed(
+            "computed dynamic block log-marginal is not finite".to_owned(),
+        ));
+    }
+    let err = (point.reported_log_marginal - expected).abs();
+    if err > tol * (1.0 + expected.abs()) {
+        return Err(SparseGaussianCertError::InvalidDynamicBlock(format!(
+            "log_marginal mismatch: reported={} expected={expected} |diff|={err:.3e}",
+            point.reported_log_marginal
+        )));
+    }
+    Ok(expected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1129,6 +1256,68 @@ mod tests {
         assert!(matches!(
             audit_guarded_bym2_transport_point(&cert, &bad_lj, 1e-12),
             Err(SparseGaussianCertError::LogJacobianMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn dynamic_block_point_audit_passes_and_rejects_tampering() {
+        // 3x3 tridiagonal SPD L: diag = [2, 1.5, 2.5], subdiag = [0.5, -0.4]
+        let cert = SparseGaussianTransportCert::seal(
+            3,
+            vec![1, 2, 3],
+            vec![0, 2, 4, 5],
+            vec![0, 1, 1, 2, 2],
+            Some(1),
+            None,
+        );
+        let l_vals = vec![2.0, 0.5, 1.5, -0.4, 2.5];
+        let mode_m = vec![0.3, -0.7, 1.1];
+        // Compute b = L (L^T m)
+        let lt_m = [
+            2.0 * 0.3 + 0.5 * (-0.7),
+            1.5 * (-0.7) + (-0.4) * 1.1,
+            2.5 * 1.1,
+        ];
+        let linear_b = vec![
+            2.0 * lt_m[0],
+            0.5 * lt_m[0] + 1.5 * lt_m[1],
+            -0.4 * lt_m[1] + 2.5 * lt_m[2],
+        ];
+        let base = -1.25;
+        let quad: f64 = linear_b.iter().zip(&mode_m).map(|(b, m)| b * m).sum();
+        let sum_log_diag = 2.0_f64.ln() + 1.5_f64.ln() + 2.5_f64.ln();
+        let reported_log_marginal = base + 0.5 * quad - sum_log_diag + 3.0 * HALF_LN_2PI;
+
+        let valid = DynamicBlockAuditPoint {
+            l_vals,
+            linear_b,
+            mode_m,
+            base,
+            reported_log_marginal,
+        };
+        let audited =
+            audit_dynamic_block_point(&cert, &valid, 1e-12).expect("valid dynamic block passes");
+        assert!((audited - reported_log_marginal).abs() < 1e-13);
+
+        let mut bad_mode = valid.clone();
+        bad_mode.mode_m[1] += 1e-4;
+        assert!(matches!(
+            audit_dynamic_block_point(&cert, &bad_mode, 1e-12),
+            Err(SparseGaussianCertError::InvalidDynamicBlock(_))
+        ));
+
+        let mut bad_lp = valid.clone();
+        bad_lp.reported_log_marginal += 1e-5;
+        assert!(matches!(
+            audit_dynamic_block_point(&cert, &bad_lp, 1e-12),
+            Err(SparseGaussianCertError::InvalidDynamicBlock(_))
+        ));
+
+        let mut bad_diag = valid;
+        bad_diag.l_vals[2] = 0.0;
+        assert!(matches!(
+            audit_dynamic_block_point(&cert, &bad_diag, 1e-12),
+            Err(SparseGaussianCertError::NonPositiveDiagonal { col: 1 })
         ));
     }
 }
