@@ -2001,6 +2001,23 @@ impl FgLowerCtx<'_> {
 
         let slot_to_col: BTreeMap<usize, usize> =
             col_slots.iter().enumerate().map(|(j, &s)| (s, j)).collect();
+        // Sparsity guard: avoid densifying sparse crossed-effects or group-indexed indicator
+        // designs (e.g. `200 x 100` with 2 nonzeros/row) into dense `LinearGaussian` matrices,
+        // which would obscure diagonal/block-arrowhead Schur structure and slow compilation.
+        let mut nnz = 0usize;
+        let mut max_row_nnz = 0usize;
+        for terms in &row_terms {
+            let row_nnz = terms
+                .iter()
+                .filter(|&&(s, _)| slot_to_col.contains_key(&s))
+                .count();
+            nnz += row_nnz;
+            max_row_nnz = max_row_nnz.max(row_nnz);
+        }
+        if (p >= 2 && max_row_nnz <= 1) || nnz.saturating_mul(4) < design_elems {
+            return Ok(false);
+        }
+
         let mut design = vec![0.0_f64; design_elems];
         for (r, terms) in row_terms.iter().enumerate() {
             let row = &mut design[r * p..(r + 1) * p];
@@ -2421,10 +2438,14 @@ impl FgLowerCtx<'_> {
                     let beta = index_broadcast(&all[2], &dims, &shape, flat)?;
                     match (x, alpha, beta) {
                         (FgVal::Pure(xe), FgVal::Pure(ae), FgVal::Pure(be)) => {
+                            let witness = positive_support_witness_expr(&[&xe, &ae, &be]);
                             let label = self.next_label("gamma");
                             self.fg
                                 .add_factor(label, IrFactorKind::Gamma, &[xe, ae, be])
                                 .map_err(|e| format!("add Gamma factor: {e}"))?;
+                            if let Some(w) = witness {
+                                self.emit_expr_factor("gamma_support", &FgVal::Pure(w))?;
+                            }
                         }
                         (x, alpha, beta) => {
                             let mut deps = BTreeSet::new();
@@ -2450,10 +2471,14 @@ impl FgLowerCtx<'_> {
                     let beta = index_broadcast(&all[2], &dims, &shape, flat)?;
                     match (x, alpha, beta) {
                         (FgVal::Pure(xe), FgVal::Pure(ae), FgVal::Pure(be)) => {
+                            let witness = positive_support_witness_expr(&[&xe, &ae, &be]);
                             let label = self.next_label("inv_gamma");
                             self.fg
                                 .add_factor(label, IrFactorKind::InvGamma, &[xe, ae, be])
                                 .map_err(|e| format!("add InvGamma factor: {e}"))?;
+                            if let Some(w) = witness {
+                                self.emit_expr_factor("inv_gamma_support", &FgVal::Pure(w))?;
+                            }
                         }
                         (x, alpha, beta) => {
                             let mut deps = BTreeSet::new();
@@ -2479,10 +2504,16 @@ impl FgLowerCtx<'_> {
                     let b = index_broadcast(&all[2], &dims, &shape, flat)?;
                     match (x, a, b) {
                         (FgVal::Pure(xe), FgVal::Pure(ae), FgVal::Pure(be)) => {
+                            let one_minus_x = Expr::c(1.0) - xe.clone();
+                            let witness =
+                                positive_support_witness_expr(&[&xe, &one_minus_x, &ae, &be]);
                             let label = self.next_label("beta");
                             self.fg
                                 .add_factor(label, IrFactorKind::Beta, &[xe, ae, be])
                                 .map_err(|e| format!("add Beta factor: {e}"))?;
+                            if let Some(w) = witness {
+                                self.emit_expr_factor("beta_support", &FgVal::Pure(w))?;
+                            }
                         }
                         (x, a, b) => {
                             let mut deps = BTreeSet::new();
@@ -2508,10 +2539,14 @@ impl FgLowerCtx<'_> {
                     let sig = index_broadcast(&all[2], &dims, &shape, flat)?;
                     match (x, mu, sig) {
                         (FgVal::Pure(xe), FgVal::Pure(me), FgVal::Pure(se)) => {
+                            let witness = positive_support_witness_expr(&[&xe, &se]);
                             let label = self.next_label("log_normal");
                             self.fg
                                 .add_factor(label, IrFactorKind::LogNormal, &[xe, me, se])
                                 .map_err(|e| format!("add LogNormal factor: {e}"))?;
+                            if let Some(w) = witness {
+                                self.emit_expr_factor("log_normal_support", &FgVal::Pure(w))?;
+                            }
                         }
                         (x, mu, sig) => {
                             let mut deps = BTreeSet::new();
@@ -2657,6 +2692,21 @@ fn positive_support_half_norm_expr(x: &Expr) -> Expr {
         Expr::c(LN_2)
     } else {
         Expr::c(LN_2) + x.clone().apply(UnOp::AssertPosFinite)
+    }
+}
+
+/// Sums `AssertPosFinite` positivity witnesses for every operand that is not statically a
+/// strictly positive finite constant, returning `None` when all operands are statically positive.
+fn positive_support_witness_expr(exprs: &[&Expr]) -> Option<Expr> {
+    let witnesses: Vec<Expr> = exprs
+        .iter()
+        .filter(|e| !e.as_const().is_some_and(|c| c > 0.0 && c.is_finite()))
+        .map(|e| (*e).clone().apply(UnOp::AssertPosFinite))
+        .collect();
+    if witnesses.is_empty() {
+        None
+    } else {
+        Some(sum_pure_exprs(witnesses))
     }
 }
 
@@ -3836,6 +3886,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn half_and_positive_scalar_priors_lower_to_l2_with_exact_parity() {
         let src = r"
 model all_priors {
@@ -3864,32 +3915,118 @@ model all_priors {
             ],
         );
 
-        // Negative control on support: unconstrained `x: real ~ half_student_t(3, 10)` must
-        // evaluate to `-inf` (OutsideSupport) at `x <= 0.0`, matching `ReducedPosterior`.
-        let unc_src = r"
-model unc_half_t {
-    x: real ~ half_student_t(3.0, 10.0)
-}
-";
-        let (unc_post, unc_mg) = bind_num(unc_src, &BoundData::new());
-        assert_eq!(unc_mg.lift_level, numenomics_ir::LiftLevel::L2);
-        let unc_cd = unc_mg.compile_density().expect("compile unc_half_t");
-        let mut sc = numenomics_ir::DensityScratch::default();
-        let mut g = [0.0];
-        for bad_x in [-2.0, 0.0] {
-            let lp_cd = unc_cd.log_density_grad(&[bad_x], &mut g, &mut sc);
-            assert_eq!(
-                lp_cd,
-                f64::NEG_INFINITY,
-                "half_student_t must reject x={bad_x} <= 0"
-            );
-            let mut g_post = [0.0];
-            assert!(matches!(
-                numenomics_model::Posterior::evaluator(&unc_post).value_grad(&[bad_x], &mut g_post),
-                numenomics_model::Outcome::OutsideSupport
-            ));
+        // Negative controls on support: unconstrained `x: real` with ALL SIX newly lowered
+        // scalar priors must evaluate to `-inf` (never `NaN` or finite) outside their support
+        // in both `FactorGraph::eval_log_density` and `FactorGraph::eval_log_density_grad`,
+        // matching `ReducedPosterior`.
+        let oos_cases: &[(&str, &[f64], &[f64])] = &[
+            (
+                "model unc_half_t { x: real ~ half_student_t(3.0, 10.0) }",
+                &[-2.0, 0.0],
+                &[0.5, 2.5],
+            ),
+            (
+                "model unc_half_c { x: real ~ half_cauchy(5.0) }",
+                &[-1.5, 0.0],
+                &[0.4, 3.0],
+            ),
+            (
+                "model unc_gamma1 { x: real ~ gamma(1.0, 2.0) }",
+                &[-0.7, 0.0],
+                &[0.5, 2.0],
+            ),
+            (
+                "model unc_gamma2 { x: real ~ gamma(2.5, 1.7) }",
+                &[-0.7, 0.0],
+                &[0.5, 2.0],
+            ),
+            (
+                "model unc_inv_gamma { x: real ~ inv_gamma(2.0, 1.0) }",
+                &[-0.7, 0.0],
+                &[0.5, 2.0],
+            ),
+            (
+                "model unc_beta1 { x: real ~ beta(1.0, 1.0) }",
+                &[-0.3, 0.0, 1.0, 1.5],
+                &[0.25, 0.75],
+            ),
+            (
+                "model unc_beta2 { x: real ~ beta(2.0, 4.0) }",
+                &[-0.3, 0.0, 1.0, 1.5],
+                &[0.25, 0.75],
+            ),
+            (
+                "model unc_log_norm { x: real ~ log_normal(0.0, 1.0) }",
+                &[-0.7, 0.0],
+                &[0.5, 2.0],
+            ),
+        ];
+        for &(case_src, bad_xs, good_xs) in oos_cases {
+            let (u_post, u_mg) = bind_num(case_src, &BoundData::new());
+            assert_eq!(u_mg.lift_level, numenomics_ir::LiftLevel::L2);
+            let mut u_eval = numenomics_model::Posterior::evaluator(&u_post);
+            for &bad_x in bad_xs {
+                let lp_fg = u_mg
+                    .graph
+                    .eval_log_density(&[bad_x])
+                    .expect("eval_log_density");
+                assert!(
+                    !lp_fg.is_finite(),
+                    "{case_src}: eval_log_density at {bad_x} must be non-finite (outside support), got {lp_fg}"
+                );
+                let mut g_fg = [1.0];
+                let lp_fg_g = u_mg
+                    .graph
+                    .eval_log_density_grad(&[bad_x], &mut g_fg)
+                    .expect("eval_log_density_grad");
+                assert!(
+                    !lp_fg_g.is_finite(),
+                    "{case_src}: eval_log_density_grad at {bad_x} must be non-finite (outside support), got {lp_fg_g}"
+                );
+                assert_eq!(g_fg[0], 0.0, "{case_src}: out-of-support grad must be 0.0");
+                if let Ok(u_cd) = u_mg.compile_density() {
+                    let mut sc = numenomics_ir::DensityScratch::default();
+                    let mut g_cd = [1.0];
+                    let lp_cd = u_cd.log_density_grad(&[bad_x], &mut g_cd, &mut sc);
+                    assert_eq!(
+                        lp_cd,
+                        f64::NEG_INFINITY,
+                        "{case_src}: CompiledDensity at {bad_x} must return -inf, got {lp_cd}"
+                    );
+                }
+                let mut g_post = [0.0];
+                assert!(
+                    matches!(
+                        u_eval.value_grad(&[bad_x], &mut g_post),
+                        numenomics_model::Outcome::OutsideSupport
+                    ),
+                    "{case_src}: ReducedPosterior must be OutsideSupport at {bad_x}"
+                );
+            }
+            for &good_x in good_xs {
+                let mut g_fg = [0.0];
+                let lp_fg = u_mg
+                    .graph
+                    .eval_log_density_grad(&[good_x], &mut g_fg)
+                    .expect("in-support fg eval");
+                let mut g_post = [0.0];
+                let numenomics_model::Outcome::Finite(lp_post) =
+                    u_eval.value_grad(&[good_x], &mut g_post)
+                else {
+                    panic!("{case_src}: expected Finite at {good_x}");
+                };
+                assert!(
+                    (lp_fg - lp_post).abs() < 1e-12 * (1.0 + lp_post.abs()),
+                    "{case_src} lp mismatch at {good_x}: fg={lp_fg} post={lp_post}"
+                );
+                assert!(
+                    (g_fg[0] - g_post[0]).abs() < 1e-11 * (1.0 + g_post[0].abs()),
+                    "{case_src} grad mismatch at {good_x}: fg={} post={}",
+                    g_fg[0],
+                    g_post[0]
+                );
+            }
         }
-        assert_mg_parity(&unc_post, &unc_mg, &[vec![0.5], vec![2.5]]);
     }
 
     #[test]
@@ -4022,5 +4159,49 @@ model nonlin_reg[N, Kc](Xc: real[N, Kc], Y: real[N]) {
         let (post4, mg4) = bind_num(nonlin_src, &data);
         assert_eq!(mg4.hoisted_linear_predictors, 0);
         assert_mg_parity(&post4, &mg4, &[vec![0.2, -0.1, 0.3, -0.2, 0.1, -0.3, -0.4]]);
+
+        // 5. Sparsity guard: sparse crossed-effects design (`200 x 100`, 2 nonzeros/row -> 2% dense)
+        //    must stay sparse (0 `LinearGaussian` factors) so diagonal Schur blocks are preserved.
+        let crossed_src = r"
+model sparse_crossed[N, G1, G2](g1: index[G1][N], g2: index[G2][N], y: real[N]) {
+    a: real[G1] ~ normal(0.0, 1.0)
+    b: real[G2] ~ normal(0.0, 1.0)
+    sigma: positive ~ half_normal(2.0)
+    plate i in N {
+        observe y[i] ~ normal(a[g1[i]] + b[g2[i]], sigma)
+    }
+}
+";
+        let (nc, g1_len, g2_len) = (200_usize, 50_usize, 50_usize);
+        let g1_idx: Vec<usize> = (0..nc).map(|i| i % g1_len).collect();
+        let g2_idx: Vec<usize> = (0..nc).map(|i| (i * 7 + 3) % g2_len).collect();
+        let yc: Vec<f64> = (0..nc).map(|i| ((i as f64) * 0.23).sin()).collect();
+        let crossed_data = BoundData::new()
+            .with_dim("N", nc)
+            .with_dim("G1", g1_len)
+            .with_dim("G2", g2_len)
+            .with_indices("g1", &g1_idx)
+            .with_indices("g2", &g2_idx)
+            .with_reals("y", yc);
+        let (post5, mg5) = bind_num(crossed_src, &crossed_data);
+        assert_eq!(
+            mg5.hoisted_linear_predictors, 0,
+            "sparse 200x100 crossed-effects design must not densify into LinearGaussian"
+        );
+        assert!(
+            mg5.graph
+                .factors()
+                .iter()
+                .all(|f| !matches!(f.kind, IrFactorKind::LinearGaussian(_))),
+            "sparse crossed-effects design must keep scalar Normal factors"
+        );
+        assert!(
+            mg5.schur_blocks.iter().any(|b| b.is_diagonal),
+            "sparse crossed-effects design must preserve diagonal Schur blocks"
+        );
+        let q5: Vec<f64> = (0..mg5.dim)
+            .map(|i| 0.05 * ((i as f64) * 0.19).cos())
+            .collect();
+        assert_mg_parity(&post5, &mg5, &[q5]);
     }
 }

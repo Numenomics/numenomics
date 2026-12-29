@@ -763,8 +763,12 @@ impl GroupPrec {
 struct GroupHeader {
     prec: GroupPrec,
     const_alpha: f64,
-    /// Dynamic offset expressions `e_0, ..., e_{m-1}`; `u = [1.0, e_0, ..., e_{m-1}]`.
+    /// Dynamic offset expressions `e_0, ..., e_{m-1}`; `u = [1.0, e_0 - a_0, ..., e_{m-1} - a_{m-1}]`.
     offsets: Vec<ScalarExpr>,
+    /// Constant centering shifts `a_0, ..., a_{m-1}` (e.g. data mean `y_bar` for a scalar
+    /// regression intercept) eliminating catastrophic cancellation in `u^T Q_g u` and `(Q_g u)_i`
+    /// near the posterior mode while leaving gradients w.r.t. `offsets` unchanged (`d(e - a)/de = 1`).
+    offset_shifts: Vec<f64>,
     /// Symmetric `(1 + m) x (1 + m)` matrix `Q_g` such that `rest_g = u^T Q_g u`.
     q_res: Vec<f64>,
 }
@@ -777,8 +781,9 @@ impl GroupHeader {
     fn eval_u<T: Real>(&self, src: &dyn SlotSource<T>) -> IrResult<Vec<T>> {
         let mut u = Vec::with_capacity(self.n_u());
         u.push(T::cst(1.0));
-        for expr in &self.offsets {
-            u.push(expr.eval(src)?);
+        for (expr, &shift) in self.offsets.iter().zip(&self.offset_shifts) {
+            let v = expr.eval(src)?;
+            u.push(if shift == 0.0 { v } else { v - T::cst(shift) });
         }
         Ok(u)
     }
@@ -834,8 +839,8 @@ impl GroupHeader {
         out: &mut [f64; MAX_GROUP_OFFSETS + 1],
     ) -> IrResult<usize> {
         out[0] = 1.0;
-        for (i, expr) in self.offsets.iter().enumerate() {
-            out[1 + i] = expr.eval(src)?;
+        for (i, (expr, &shift)) in self.offsets.iter().zip(&self.offset_shifts).enumerate() {
+            out[1 + i] = expr.eval(src)? - shift;
         }
         Ok(1 + self.offsets.len())
     }
@@ -1114,6 +1119,7 @@ struct GroupBuilder {
     const_alpha: f64,
     offset_map: HashMap<String, usize>,
     offsets: Vec<ScalarExpr>,
+    offset_shifts: Vec<f64>,
     gram: GramAccum,
     /// Per-u-index linear basis row of length `d` allocated lazily on first nonzero entry.
     lin_rows: Vec<Option<Vec<f64>>>,
@@ -1130,6 +1136,7 @@ impl GroupBuilder {
             const_alpha: 0.0,
             offset_map: HashMap::new(),
             offsets: Vec::new(),
+            offset_shifts: Vec::new(),
             gram,
             lin_rows: vec![None],
             q_rows: vec![vec![0.0]],
@@ -1146,6 +1153,7 @@ impl GroupBuilder {
         }
         let u_idx = 1 + self.offsets.len();
         self.offsets.push(expr);
+        self.offset_shifts.push(0.0);
         self.offset_map.insert(key, u_idx);
         self.lin_rows.push(None);
         let new_m = 1 + self.offsets.len();
@@ -1154,6 +1162,29 @@ impl GroupBuilder {
         }
         self.q_rows.push(vec![0.0; new_m]);
         Some(u_idx)
+    }
+
+    /// `true` iff offset `u_idx >= 1` has not yet been accumulated into `lin_rows` or `q_rows`,
+    /// so its constant centering shift `offset_shifts[u_idx - 1]` may be chosen freely.
+    fn offset_unused(&self, u_idx: usize) -> bool {
+        self.lin_rows[u_idx].is_none()
+            && self.q_rows[u_idx].iter().all(|&x| x == 0.0)
+            && self.q_rows.iter().all(|row| row[u_idx] == 0.0)
+    }
+
+    /// Express `r0_const + sum_k c_k e_{u_k - 1}` in the shifted basis
+    /// `u_t = e_{t-1} - offset_shifts[t-1]`.
+    fn shift_r0_terms(&self, r0_const: f64, dyn_terms: &[(usize, f64)]) -> Vec<(usize, f64)> {
+        let mut c0 = r0_const;
+        for &(u_idx, c) in dyn_terms {
+            c0 += c * self.offset_shifts[u_idx - 1];
+        }
+        let mut out = Vec::with_capacity(1 + dyn_terms.len());
+        if c0 != 0.0 {
+            out.push((0, c0));
+        }
+        out.extend_from_slice(dyn_terms);
+        out
     }
 
     fn add_gram(&mut self, i: usize, j: usize, val: f64, budget: &mut MemBudget) -> Option<()> {
@@ -1240,6 +1271,7 @@ impl GroupBuilder {
                 prec: self.prec,
                 const_alpha: self.const_alpha,
                 offsets: self.offsets,
+                offset_shifts: self.offset_shifts,
                 q_res,
             },
             mat: self.gram.into_group_mat(d),
@@ -1344,16 +1376,14 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                 decompose_offset(&m.tape, r.offset, 1.0, &mut r0_const, &mut r0_map)?;
 
                 let gb = &mut builders[gi];
-                let mut r0_terms: Vec<(usize, f64)> = Vec::with_capacity(1 + r0_map.len());
-                if r0_const != 0.0 {
-                    r0_terms.push((0, r0_const));
-                }
+                let mut dyn_terms: Vec<(usize, f64)> = Vec::with_capacity(r0_map.len());
                 for (okey, (oexpr, c)) in r0_map {
                     if c != 0.0 {
                         let u_idx = gb.intern_offset(okey, oexpr)?;
-                        r0_terms.push((u_idx, c));
+                        dyn_terms.push((u_idx, c));
                     }
                 }
+                let r0_terms = gb.shift_r0_terms(r0_const, &dyn_terms);
                 gb.add_rank1_residual(weight, &r0_terms, &coefs, &mut budget)?;
             }
             MemberForm::LinearGaussian { cols } => {
@@ -1433,7 +1463,38 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                     }
                 }
 
-                // Compute (or reuse) sufficient statistics (G = A^T A, A^T y, A^T 1, y^T y, sum y).
+                // Center a fresh single-variable scalar intercept (e.g. `Intercept` in GLM
+                // regressions) at the response mean `y_bar = mean(y)` so `y - o` is accumulated
+                // directly around `y - y_bar`, eliminating catastrophic cancellation in
+                // `u^T Q_g u` and `(Q_g u)_i` near the posterior mode.
+                if matches!(lg.offset, OffsetKind::Scalar) && o_terms.len() == 1 && n > 0 {
+                    let (u_idx, c) = o_terms[0];
+                    if c != 0.0 && gb.offset_unused(u_idx) {
+                        let y_bar = lg.y.iter().sum::<f64>() / nf;
+                        let shift = (y_bar - o_const) / c;
+                        if shift.is_finite() {
+                            gb.offset_shifts[u_idx - 1] = shift;
+                        }
+                    }
+                }
+                let mut o_const_shifted = o_const;
+                for &(u_idx, c) in &o_terms {
+                    o_const_shifted += c * gb.offset_shifts[u_idx - 1];
+                }
+                for (_, xc, xterms) in &mut kept_decomp {
+                    for &(u_idx, c) in xterms.iter() {
+                        *xc += c * gb.offset_shifts[u_idx - 1];
+                    }
+                }
+                let y_shift = if o_const_shifted.is_finite() {
+                    o_const_shifted
+                } else {
+                    0.0
+                };
+                let o_const = o_const_shifted - y_shift;
+
+                // Compute (or reuse) sufficient statistics around `dy_r = y_r - y_shift`
+                // (`G = A^T A`, `A^T dy`, `A^T 1`, `dy^T dy`, `sum dy`).
                 let (gram_a, aty, at1, yty, sum_y): (
                     std::borrow::Cow<'_, [f64]>,
                     std::borrow::Cow<'_, [f64]>,
@@ -1441,13 +1502,38 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                     f64,
                     f64,
                 ) = if let Some(h) = &lg.hoisted {
-                    (
-                        std::borrow::Cow::Borrowed(&h.gram),
-                        std::borrow::Cow::Borrowed(&h.aty),
-                        std::borrow::Cow::Borrowed(&h.at1),
-                        h.yty,
-                        h.sum_y,
-                    )
+                    if y_shift == 0.0 {
+                        (
+                            std::borrow::Cow::Borrowed(&h.gram),
+                            std::borrow::Cow::Borrowed(&h.aty),
+                            std::borrow::Cow::Borrowed(&h.at1),
+                            h.yty,
+                            h.sum_y,
+                        )
+                    } else {
+                        let mut ay = vec![0.0; p];
+                        let mut yy = 0.0;
+                        let mut sy = 0.0;
+                        for r in 0..n {
+                            let dy = lg.y[r] - y_shift;
+                            yy += dy * dy;
+                            sy += dy;
+                            let row = &lg.design[r * p..(r + 1) * p];
+                            for j in 0..p {
+                                let aj = row[j];
+                                if aj != 0.0 {
+                                    ay[j] += aj * dy;
+                                }
+                            }
+                        }
+                        (
+                            std::borrow::Cow::Borrowed(&h.gram),
+                            std::borrow::Cow::Owned(ay),
+                            std::borrow::Cow::Borrowed(&h.at1),
+                            yy,
+                            sy,
+                        )
+                    }
                 } else {
                     let gr_bytes = p.checked_mul(p)?.checked_mul(size_of::<f64>())?;
                     if gr_bytes > MAX_FAST_PATH_BYTES {
@@ -1459,16 +1545,16 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                     let mut yy = 0.0;
                     let mut sy = 0.0;
                     for r in 0..n {
-                        let yr = lg.y[r];
-                        yy += yr * yr;
-                        sy += yr;
+                        let dy = lg.y[r] - y_shift;
+                        yy += dy * dy;
+                        sy += dy;
                         let row = &lg.design[r * p..(r + 1) * p];
                         for j in 0..p {
                             let aj = row[j];
                             if aj == 0.0 {
                                 continue;
                             }
-                            ay[j] += aj * yr;
+                            ay[j] += aj * dy;
                             a1[j] += aj;
                             for l in j..p {
                                 let al = row[l];
@@ -1659,16 +1745,14 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                                 &mut r0_map,
                             )?;
                             let gb = &mut builders[gi];
-                            let mut r0_terms = Vec::with_capacity(1 + r0_map.len());
-                            if r0_const != 0.0 {
-                                r0_terms.push((0, r0_const));
-                            }
+                            let mut dyn_terms = Vec::with_capacity(r0_map.len());
                             for (okey, (oexpr, c)) in r0_map {
                                 if c != 0.0 {
                                     let u_idx = gb.intern_offset(okey, oexpr)?;
-                                    r0_terms.push((u_idx, c));
+                                    dyn_terms.push((u_idx, c));
                                 }
                             }
+                            let r0_terms = gb.shift_r0_terms(r0_const, &dyn_terms);
                             gb.add_rank1_residual(weight, &r0_terms, &row_coefs[i], &mut budget)?;
                         }
                     }
@@ -1723,17 +1807,14 @@ fn extract_hoisted_form(spec: &GaussianMarginalSpec) -> Option<HoistedForm> {
                             let mut r0c = 0.0;
                             let mut r0m = BTreeMap::new();
                             decompose_offset(&m.tape, ri.offset, 1.0, &mut r0c, &mut r0m)?;
-                            let mut terms = Vec::with_capacity(1 + r0m.len());
-                            if r0c != 0.0 {
-                                terms.push((0, r0c));
-                            }
+                            let mut dyn_terms = Vec::with_capacity(r0m.len());
                             for (okey, (oexpr, c)) in r0m {
                                 if c != 0.0 {
                                     let u_idx = gb.intern_offset(okey, oexpr)?;
-                                    terms.push((u_idx, c));
+                                    dyn_terms.push((u_idx, c));
                                 }
                             }
-                            row_r0.push(terms);
+                            row_r0.push(gb.shift_r0_terms(r0c, &dyn_terms));
                         }
                         for i in 0..dm {
                             for j in 0..dm {
@@ -4711,7 +4792,7 @@ impl HoistedMultiGroup {
 
 #[derive(Clone, Debug)]
 enum CompiledFastPathInner {
-    SpectralTwoGroup(SpectralTwoGroup),
+    SpectralTwoGroup(Box<SpectralTwoGroup>),
     BlockArrowhead(BlockArrowhead),
     MultiGroup(HoistedMultiGroup),
 }
@@ -4738,7 +4819,7 @@ impl CompiledFastPath {
             && form.dim <= 256
             && let Some(sp) = try_build_spectral(&form)
         {
-            return Some(Self(CompiledFastPathInner::SpectralTwoGroup(sp)));
+            return Some(Self(CompiledFastPathInner::SpectralTwoGroup(Box::new(sp))));
         }
         if let Some(ba) = try_build_block_arrowhead(&form) {
             return Some(Self(CompiledFastPathInner::BlockArrowhead(ba)));
@@ -6025,4 +6106,169 @@ pub fn conditional_covariance(
     let mut cov = vec![0.0; spec.dim * spec.dim];
     linalg::chol_inverse_sym(&l, spec.dim, &mut cov);
     Ok(cov)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{Expr, FactorGraph, FactorKind, LinearGaussianSpec, NoiseKind, OffsetKind};
+    use crate::planner::{self, PlannerConfig};
+    use crate::schema::{SupportConstraint, VarType};
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn centered_scalar_offset_avoids_mode_cancellation_fallback_and_matches_general() {
+        // Large non-zero response mean `y_bar = 100.0`, `N = 500`, `p = 6`, small `sigma = 0.12`:
+        // without offset centering, `(Q_g u)_1` cancels `~50_000` at `o == y_bar` and falls back
+        // to the O(N p^2) general path. With centering, SpectralTwoGroup succeeds directly with
+        // full machine accuracy.
+        let n = 500_usize;
+        let p = 6_usize;
+        let mut design = vec![0.0; n * p];
+        for r in 0..n {
+            for j in 0..p {
+                design[r * p + j] = (((r * (j + 2) + j * 13) as f64) * 0.17).sin();
+            }
+        }
+        let y_mean_target = 100.0_f64;
+        let y: Vec<f64> = (0..n)
+            .map(|r| y_mean_target + 0.12 * ((r as f64) * 0.31).cos())
+            .collect();
+        let y_bar = y.iter().sum::<f64>() / (n as f64);
+
+        let mut fg = FactorGraph::new();
+        fg.add_block("b", VarType::Continuous, &[p], false).unwrap();
+        fg.add_block("intercept", VarType::Continuous, &[], false)
+            .unwrap();
+        fg.add_block(
+            "sigma",
+            VarType::Constrained(SupportConstraint::LowerBound(0.0)),
+            &[],
+            false,
+        )
+        .unwrap();
+        for j in 0..p {
+            fg.add_factor(
+                format!("prior_b_{j}"),
+                FactorKind::Normal,
+                &[Expr::slot(j), Expr::c(0.0), Expr::c(1.0)],
+            )
+            .unwrap();
+        }
+        fg.add_factor(
+            "prior_int",
+            FactorKind::StudentT,
+            &[Expr::slot(p), Expr::c(3.0), Expr::c(100.0), Expr::c(10.0)],
+        )
+        .unwrap();
+        fg.add_factor(
+            "prior_sig",
+            FactorKind::Cauchy,
+            &[Expr::slot(p + 1), Expr::c(0.0), Expr::c(5.0)],
+        )
+        .unwrap();
+        let mut args: Vec<Expr> = (0..p).map(Expr::slot).collect();
+        args.push(Expr::slot(p)); // scalar intercept
+        args.push(Expr::slot(p + 1)); // sigma
+        fg.add_factor(
+            "lik",
+            FactorKind::LinearGaussian(Box::new(LinearGaussianSpec {
+                y,
+                design,
+                n,
+                p,
+                offset: OffsetKind::Scalar,
+                noise: NoiseKind::SharedSigma,
+                hoisted: None,
+            })),
+            &args,
+        )
+        .unwrap();
+
+        let pcfg = PlannerConfig {
+            apply_wall_charts: false,
+            hoist_sufficient_statistics: false,
+            contract_discrete: false,
+            integrate_cutpoints: false,
+            eliminate_gaussian: true,
+            ..PlannerConfig::default()
+        };
+        let plan = planner::compile(&fg, &pcfg).expect("planner::compile");
+        let red = plan.reduced();
+        let spec = red
+            .factors()
+            .iter()
+            .find_map(|f| match &f.kind {
+                FactorKind::GaussianMarginal(s) => Some(s.as_ref()),
+                _ => None,
+            })
+            .expect("GaussianMarginal");
+        let fp = CompiledFastPath::compile(spec).expect("CompiledFastPath");
+        assert_eq!(fp.kind_name(), "spectral_2group");
+
+        // Evaluate right at the mode `intercept == y_bar, sigma == 0.12` AND off-mode.
+        for &(intercept, sigma) in &[(y_bar, 0.12), (y_bar + 1e-9, 0.05), (y_bar - 2.5, 0.5)] {
+            struct TwoSlots([f64; 2]);
+            impl SlotSource<f64> for TwoSlots {
+                fn slot(&self, s: usize) -> f64 {
+                    self.0[s]
+                }
+                fn disc(&self, _s: usize) -> i64 {
+                    0
+                }
+            }
+            let src = TwoSlots([intercept, sigma]);
+            let FastEval::Ok(lp_fast) = fp.eval_generic(&src).expect("fast eval_generic") else {
+                panic!(
+                    "expected spectral_2group fast eval without fallback at ({intercept}, {sigma})"
+                );
+            };
+            let FastEval::Ok((lp_vg, grads_fast)) =
+                fp.eval_val_grad(&src).expect("fast eval_val_grad")
+            else {
+                panic!(
+                    "expected spectral_2group eval_val_grad without fallback at ({intercept}, {sigma})"
+                );
+            };
+            let lp_gen = marginal_log_density_general(spec, &src).expect("general eval");
+            assert!(
+                (lp_fast - lp_gen).abs() < 1e-11 * (1.0 + lp_gen.abs()),
+                "lp mismatch at ({intercept}, {sigma}): fast={lp_fast} gen={lp_gen}"
+            );
+            assert!((lp_vg - lp_fast).abs() < 1e-12 * (1.0 + lp_fast.abs()));
+
+            // Compare fast gradient vs general `MarginalAdjoint::new_general` directional derivatives.
+            let mut gen_adj = MarginalAdjoint::new_general(spec, &src).expect("general adjoint");
+            let mut g_fast = [0.0_f64; 2];
+            for &(s, dv) in &grads_fast.inline[..grads_fast.len] {
+                g_fast[s] += dv;
+            }
+            for &(s, dv) in &grads_fast.overflow {
+                g_fast[s] += dv;
+            }
+            for i in 0..2 {
+                struct TwoDuals([Dual<f64>; 2]);
+                impl SlotSource<Dual<f64>> for TwoDuals {
+                    fn slot(&self, s: usize) -> Dual<f64> {
+                        self.0[s]
+                    }
+                    fn disc(&self, _s: usize) -> i64 {
+                        0
+                    }
+                }
+                let dsrc = TwoDuals([
+                    Dual::seed(intercept, if i == 0 { 1.0 } else { 0.0 }),
+                    Dual::seed(sigma, if i == 1 { 1.0 } else { 0.0 }),
+                ]);
+                let g_gen_i = gen_adj
+                    .directional(spec, &dsrc, &|s| s == i)
+                    .expect("general directional");
+                assert!(
+                    (g_fast[i] - g_gen_i).abs() < 1e-9 * (1.0 + g_gen_i.abs()),
+                    "grad[{i}] mismatch at ({intercept}, {sigma}): fast={} gen={g_gen_i}",
+                    g_fast[i],
+                );
+            }
+        }
+    }
 }
