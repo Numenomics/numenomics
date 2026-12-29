@@ -904,3 +904,275 @@ model unused_det_test[J](y: real[J], sigma: positive[J]) {
         assert_eq!(a.to_bits(), b.to_bits(), "0-D mismatch at {i}: {a} vs {b}");
     }
 }
+
+fn fnv1a_f64_slice(vals: &[f64]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &v in vals {
+        for b in v.to_bits().to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+fn large_plated_indexed_models_parity_and_draws() {
+    use numenomics_ir::DensityScratch;
+    use numenomics_model::{Outcome, Posterior};
+
+    // 1. Diamonds-style plated linear regression (N=5000, P=25): exercises borrowed Gather +
+    //    Woodbury Pass-3 row scan early-stop (5000 qualifying Normal rows vs dim=27).
+    let diamonds_src = r"
+model diamonds_like[N, P](X: real[N, P], y: real[N]) {
+    alpha ~ normal(0.0, 5.0)
+    plate p in P {
+        beta[p] ~ normal(0.0, 2.0)
+    }
+    sigma: positive ~ half_normal(2.0)
+    plate i in N {
+        observe y[i] ~ normal(alpha + dot(X[i], beta), sigma)
+    }
+}
+";
+    let (n_diam, p_diam) = (5000_usize, 25_usize);
+    let x_diam: Vec<Vec<f64>> = (0..n_diam)
+        .map(|i| {
+            (0..p_diam)
+                .map(|j| (((i * 7 + j * 13) as f64) * 0.17).sin())
+                .collect()
+        })
+        .collect();
+    let y_diam: Vec<f64> = (0..n_diam)
+        .map(|i| 0.5 + ((i as f64) * 0.11).cos() * 0.4)
+        .collect();
+    let diam_data = json!({ "N": n_diam, "P": p_diam, "X": x_diam, "y": y_diam });
+
+    let diam_sess = NativeCascadeSession::open_num_source(
+        diamonds_src,
+        Some("diamonds_like"),
+        &diam_data,
+        CascadeRegime::FullNative,
+    )
+    .expect("open diamonds_like");
+    let diam_mg = diam_sess.model_graph().expect("diamonds ModelGraph");
+    assert_eq!(diam_mg.woodbury_blocks.len(), 0);
+    let diam_cd = diam_mg
+        .compile_density()
+        .expect("diamonds compiled density");
+    let diam_q: Vec<f64> = (0..diam_sess.unc_dim())
+        .map(|i| 0.1 * ((i as f64) * 0.37).sin())
+        .collect();
+    let mut diam_g_cd = vec![0.0; diam_q.len()];
+    let mut sc = DensityScratch::default();
+    let diam_lp_cd = diam_cd.log_density_grad(&diam_q, &mut diam_g_cd, &mut sc);
+    let mut diam_g_post = vec![0.0; diam_q.len()];
+    let Outcome::Finite(diam_lp_post) = diam_sess
+        .posterior()
+        .evaluator()
+        .value_grad(&diam_q, &mut diam_g_post)
+    else {
+        panic!("diamonds posterior eval failed");
+    };
+    assert!(
+        (diam_lp_cd - diam_lp_post).abs() < 1e-9,
+        "diamonds lp mismatch: {diam_lp_cd} vs {diam_lp_post}"
+    );
+    for (i, (&a, &b)) in diam_g_cd.iter().zip(&diam_g_post).enumerate() {
+        assert!(
+            (a - b).abs() < 1e-8,
+            "diamonds grad[{i}] mismatch: {a} vs {b}"
+        );
+    }
+
+    // 2. MRP-style crossed hierarchical logistic regression (N=2500, 3 crossed groups)
+    //    with Pass-0 leading affine peel: exercises borrowed Gather + lazy peeled density.
+    let mrp_salted_src = r"
+model mrp_salted[D, N](
+    A: real[D, D],
+    b: real[D],
+    g1: index[D][N],
+    g2: index[D][N],
+    g3: index[D][N],
+    y: int[N]
+) {
+    z: real[D] ~ flat()
+    u = A @ z + b
+    plate d in D {
+        potential(z) += normal_lpdf(u[d], 0.0, 1.5)
+    }
+    plate i in N {
+        observe y[i] ~ bernoulli_logit(u[g1[i]] + u[g2[i]] + u[g3[i]])
+    }
+}
+";
+    let (d_mrp, n_mrp) = (32_usize, 2500_usize);
+    let mut a_mrp = vec![vec![0.0; d_mrp]; d_mrp];
+    for i in 0..d_mrp {
+        a_mrp[i][i] = 1.0 + 0.01 * (i as f64);
+        if i + 1 < d_mrp {
+            a_mrp[i][i + 1] = 0.05;
+        }
+    }
+    let b_mrp: Vec<f64> = (0..d_mrp).map(|i| 0.02 * (i as f64) - 0.3).collect();
+    let g1: Vec<usize> = (0..n_mrp).map(|i| i % 10).collect();
+    let g2: Vec<usize> = (0..n_mrp).map(|i| 10 + (i * 3) % 11).collect();
+    let g3: Vec<usize> = (0..n_mrp).map(|i| 21 + (i * 7) % 11).collect();
+    let y_mrp: Vec<i64> = (0..n_mrp).map(|i| i64::from(i % 2 == 0)).collect();
+    let mrp_data = json!({
+        "D": d_mrp, "N": n_mrp, "A": a_mrp, "b": b_mrp,
+        "g1": g1, "g2": g2, "g3": g3, "y": y_mrp
+    });
+
+    let mrp_sess = NativeCascadeSession::open_num_source(
+        mrp_salted_src,
+        Some("mrp_salted"),
+        &mrp_data,
+        CascadeRegime::FullNative,
+    )
+    .expect("open mrp_salted");
+    let mrp_mg = mrp_sess.model_graph().expect("mrp ModelGraph");
+    assert!(mrp_mg.affine_peel.is_some(), "expected Pass-0 affine peel");
+    assert!(
+        mrp_mg.compiled_density_from_graph(true),
+        "direct graph should compile peeled density without invoking fallback"
+    );
+    let mrp_u_cd = mrp_mg
+        .compile_peeled_density()
+        .expect("peeled density present")
+        .expect("peeled density ok");
+    let mrp_z: Vec<f64> = (0..d_mrp)
+        .map(|i| 0.05 * ((i as f64) * 0.29).sin())
+        .collect();
+    let mut mrp_u = vec![0.0; d_mrp];
+    for i in 0..d_mrp {
+        mrp_u[i] = b_mrp[i] + (0..d_mrp).map(|j| a_mrp[i][j] * mrp_z[j]).sum::<f64>();
+    }
+    let mut mrp_g_u = vec![0.0; d_mrp];
+    let mrp_lp_u = mrp_u_cd.log_density_grad(&mrp_u, &mut mrp_g_u, &mut sc);
+    let mut mrp_g_z = vec![0.0; d_mrp];
+    let Outcome::Finite(mrp_lp_z) = mrp_sess
+        .posterior()
+        .evaluator()
+        .value_grad(&mrp_z, &mut mrp_g_z)
+    else {
+        panic!("mrp posterior eval failed");
+    };
+    assert!(
+        (mrp_lp_u - mrp_lp_z).abs() < 1e-9,
+        "mrp peeled vs unpeeled lp mismatch: {mrp_lp_u} vs {mrp_lp_z}"
+    );
+    for j in 0..d_mrp {
+        let expected_gz: f64 = (0..d_mrp).map(|i| a_mrp[i][j] * mrp_g_u[i]).sum();
+        assert!(
+            (mrp_g_z[j] - expected_gz).abs() < 1e-8,
+            "mrp grad[{j}] mismatch: {} vs {expected_gz}",
+            mrp_g_z[j]
+        );
+    }
+
+    // 3. BYM2-style indexed spatial graph model (N=1000, E=4000): heavy Gather in plate.
+    let bym2_src = r"
+model bym2_like[N, E](node1: index[N][E], node2: index[N][E], y: real[N]) {
+    alpha ~ normal(0.0, 2.0)
+    sigma: positive ~ half_normal(1.0)
+    plate i in N {
+        phi[i] ~ normal(0.0, 1.0)
+    }
+    plate e in E {
+        potential(phi) += -0.5 * (phi[node1[e]] - phi[node2[e]]) ^ 2
+    }
+    plate i in N {
+        observe y[i] ~ normal(alpha + phi[i], sigma)
+    }
+}
+";
+    let (n_bym, e_bym) = (1000_usize, 4000_usize);
+    let node1: Vec<usize> = (0..e_bym).map(|e| e % n_bym).collect();
+    let node2: Vec<usize> = (0..e_bym)
+        .map(|e| (e + 1 + (e / n_bym) * 7) % n_bym)
+        .collect();
+    let y_bym: Vec<f64> = (0..n_bym).map(|i| ((i as f64) * 0.19).sin()).collect();
+    let bym_data = json!({ "N": n_bym, "E": e_bym, "node1": node1, "node2": node2, "y": y_bym });
+
+    let bym_sess = NativeCascadeSession::open_num_source(
+        bym2_src,
+        Some("bym2_like"),
+        &bym_data,
+        CascadeRegime::FullNative,
+    )
+    .expect("open bym2_like");
+    let bym_mg = bym_sess.model_graph().expect("bym2 ModelGraph");
+    let bym_cd = bym_mg.compile_density().expect("bym2 compiled density");
+    let bym_q: Vec<f64> = (0..bym_sess.unc_dim())
+        .map(|i| 0.05 * ((i as f64) * 0.23).cos())
+        .collect();
+    let mut bym_g_cd = vec![0.0; bym_q.len()];
+    let bym_lp_cd = bym_cd.log_density_grad(&bym_q, &mut bym_g_cd, &mut sc);
+    let mut bym_g_post = vec![0.0; bym_q.len()];
+    let Outcome::Finite(bym_lp_post) = bym_sess
+        .posterior()
+        .evaluator()
+        .value_grad(&bym_q, &mut bym_g_post)
+    else {
+        panic!("bym2 posterior eval failed");
+    };
+    assert!((bym_lp_cd - bym_lp_post).abs() < 1e-9);
+    for (i, (&a, &b)) in bym_g_cd.iter().zip(&bym_g_post).enumerate() {
+        assert!((a - b).abs() < 1e-8, "bym2 grad[{i}] mismatch: {a} vs {b}");
+    }
+
+    // 4. Deterministic draws on a representative plated/indexed model (N=400, P=6).
+    let n_draw = 400_usize;
+    let p_draw = 6_usize;
+    let x_draw: Vec<Vec<f64>> = (0..n_draw)
+        .map(|i| {
+            (0..p_draw)
+                .map(|j| (((i * 5 + j * 11) as f64) * 0.21).sin())
+                .collect()
+        })
+        .collect();
+    let y_draw: Vec<f64> = (0..n_draw)
+        .map(|i| 0.3 + ((i as f64) * 0.13).cos() * 0.5)
+        .collect();
+    let draw_data = json!({ "N": n_draw, "P": p_draw, "X": x_draw, "y": y_draw });
+    let draw_sess = NativeCascadeSession::open_num_source(
+        diamonds_src,
+        Some("diamonds_like"),
+        &draw_data,
+        CascadeRegime::FullNative,
+    )
+    .expect("open diamonds_draw");
+    let cfg = NativeRunConfig {
+        seed: 42,
+        max_evals: 20_000,
+        n_chains: 1,
+        draws_per_chain: 40,
+        threads: Some(1),
+        ..NativeRunConfig::default()
+    };
+    let run_a = draw_sess.run(&cfg).expect("run diamonds_draw a");
+    let run_b = draw_sess.run(&cfg).expect("run diamonds_draw b");
+    assert!(run_a.bench.completed);
+    assert_eq!(run_a.bench.draws_unconstrained.len(), 40);
+    let flat_a: Vec<f64> = run_a
+        .bench
+        .draws_unconstrained
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    let flat_b: Vec<f64> = run_b
+        .bench
+        .draws_unconstrained
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(
+        fnv1a_f64_slice(&flat_a),
+        fnv1a_f64_slice(&flat_b),
+        "deterministic Cascade draws must be bit-identical across runs"
+    );
+}

@@ -566,13 +566,15 @@ impl ModelGraph {
     }
 
     /// Build a [`ModelGraph`] directly from any [`FactorGraph`] with optional Pass 0 leading
-    /// affine peel, `has_log_sum_exp` metadata, and precompiled unpeeled / peeled densities
-    /// (PPL-agnostic entrypoint used by native `.num` and imported `.stan` frontends).
+    /// affine peel, `has_log_sum_exp` metadata, unpeeled fallback density, and a lazy peeled
+    /// fallback density builder (PPL-agnostic entrypoint used by native `.num` and imported
+    /// `.stan` frontends).
     ///
     /// When `affine_peel` is `Some`, `graph` MUST already be expressed in post-peel
     /// coordinates `u = A * z + b`; all extracted `funnel_edges`, `schur_blocks`, and
     /// `woodbury_blocks` are marked `requires_affine_peel = true`, and `peeled_source_density`
-    /// is populated from `graph` (when `compiles_well(&graph)`) or the supplied fallback.
+    /// is populated from `graph` (when `compiles_well(&graph)` and `CompiledDensity::compile`
+    /// succeeds) or by lazily invoking `build_peeled_source_density` as fallback.
     #[must_use]
     pub fn from_lifted_factor_graph(
         source_ppl: impl Into<String>,
@@ -580,7 +582,7 @@ impl ModelGraph {
         affine_peel: Option<AffinePeel>,
         has_log_sum_exp: bool,
         source_density: Option<CompiledDensity>,
-        peeled_source_density: Option<CompiledDensity>,
+        build_peeled_source_density: impl FnOnce() -> Option<CompiledDensity>,
     ) -> Self {
         let mut mg = Self::from_factor_graph(source_ppl, graph);
         let has_peel = affine_peel.is_some();
@@ -607,7 +609,7 @@ impl ModelGraph {
             mg.peeled_source_density = Some(if let Ok(density) = graph_peeled {
                 mg.peeled_density_from_graph = true;
                 Ok(density)
-            } else if let Some(density) = peeled_source_density {
+            } else if let Some(density) = build_peeled_source_density() {
                 mg.peeled_density_from_graph = false;
                 Ok(density)
             } else {
@@ -3781,6 +3783,82 @@ fn finalize_woodbury_candidate(
     }
 }
 
+struct ExtractedExprRow {
+    factor_idx: usize,
+    term_idx: usize,
+    obs_var_unc: Expr,
+    coeffs: BTreeMap<usize, f64>,
+    forbidden: BTreeSet<usize>,
+}
+
+/// Pass 3 helper: scan row-by-row `FactorKind::Normal(y_i, alpha + X_i beta, sigma)`
+/// factors for qualifying Woodbury likelihood rows.
+///
+/// Stops scanning as soon as the count of **qualifying** rows reaches `max_rows`
+/// (`min(dim - used_coords.len(), MAX_WOODBURY_P_DIM)`), because a valid Woodbury
+/// block requires strictly fewer rows than candidate coordinates (`rows.len() < cand_coords.len()`)
+/// and `cand_coords.len() <= MAX_WOODBURY_P_DIM`. Only rows that pass the full
+/// qualification predicate count toward `max_rows`, so non-qualifying `Normal` factors
+/// can never prematurely suppress a valid block.
+///
+/// Returns `(rows, factors_scanned)` where `rows` is cleared when early-stopped.
+fn scan_woodbury_normal_rows(
+    graph: &FactorGraph,
+    used_coords: &BTreeSet<usize>,
+    max_rows: usize,
+) -> (Vec<ExtractedExprRow>, usize) {
+    let mut normal_rows: Vec<ExtractedExprRow> = Vec::new();
+    if max_rows == 0 {
+        return (normal_rows, 0);
+    }
+    let mut factors_scanned = 0_usize;
+    for (fi, f) in graph.factors().iter().enumerate() {
+        factors_scanned += 1;
+        if !matches!(f.kind, FactorKind::Normal) || f.args.len() != 3 || f.scope.len() < 2 {
+            continue;
+        }
+        let (Some(x_u), Some(mu_u), Some(sig_u)) = (
+            tape_root_to_unc_expr(graph, &f.tape, f.args[0]),
+            tape_root_to_unc_expr(graph, &f.tape, f.args[1]),
+            tape_root_to_unc_expr(graph, &f.tape, f.args[2]).map(|e| simplify_expr(&e)),
+        ) else {
+            continue;
+        };
+        if !prove_strictly_positive(&sig_u) {
+            continue;
+        }
+        let obs_var_unc = simplify_expr(&sig_u.square());
+        let mut forbidden: BTreeSet<usize> = expr_slots(&obs_var_unc).into_iter().collect();
+        let payload = x_u - mu_u;
+        let mut coeffs = BTreeMap::new();
+        extract_const_linear_terms(&payload, 1.0, &mut coeffs, &mut forbidden);
+        coeffs.retain(|&c, v| {
+            !forbidden.contains(&c)
+                && !used_coords.contains(&c)
+                && matches!(
+                    graph.blocks()[graph.block_of_coord(c).0].ty,
+                    VarType::Continuous
+                )
+                && v.is_finite()
+                && *v != 0.0
+        });
+        if coeffs.len() >= 2 {
+            normal_rows.push(ExtractedExprRow {
+                factor_idx: fi,
+                term_idx: 0,
+                obs_var_unc,
+                coeffs,
+                forbidden,
+            });
+            if normal_rows.len() >= max_rows {
+                normal_rows.clear();
+                break;
+            }
+        }
+    }
+    (normal_rows, factors_scanned)
+}
+
 fn extract_woodbury_blocks(graph: &FactorGraph) -> Vec<WoodburyLinearBlock> {
     let dim = graph.dim();
     let mut used_coords: BTreeSet<usize> = BTreeSet::new();
@@ -3882,14 +3960,6 @@ fn extract_woodbury_blocks(graph: &FactorGraph) -> Vec<WoodburyLinearBlock> {
     // (e.g. `-0.5 * dot_self(y - (alpha + X * beta)) * exp(-2.0 * log_sigma)` or
     // `-0.5 * dot_self((y - X * beta) / sigma)`), both single-factor (`dot_self`) and
     // multi-factor (`for (i in 1:N) target += -0.5 * square(...)`).
-    struct ExtractedExprRow {
-        factor_idx: usize,
-        term_idx: usize,
-        obs_var_unc: Expr,
-        coeffs: BTreeMap<usize, f64>,
-        forbidden: BTreeSet<usize>,
-    }
-
     let mut single_row_pool: Vec<ExtractedExprRow> = Vec::new();
     for (fi, f) in graph.factors().iter().enumerate() {
         if !matches!(f.kind, FactorKind::Expression) || f.args.len() != 1 || f.scope.len() < 2 {
@@ -4003,46 +4073,11 @@ fn extract_woodbury_blocks(graph: &FactorGraph) -> Vec<WoodburyLinearBlock> {
 
     // Pass 3: row-by-row `FactorKind::Normal(y_i, alpha + X_i beta, sigma)` likelihoods
     // (common in native `.num` plated linear regressions like `friends_horseshoe_sparse`).
-    let mut normal_rows: Vec<ExtractedExprRow> = Vec::new();
-    for (fi, f) in graph.factors().iter().enumerate() {
-        if !matches!(f.kind, FactorKind::Normal) || f.args.len() != 3 || f.scope.len() < 2 {
-            continue;
-        }
-        let (Some(x_u), Some(mu_u), Some(sig_u)) = (
-            tape_root_to_unc_expr(graph, &f.tape, f.args[0]),
-            tape_root_to_unc_expr(graph, &f.tape, f.args[1]),
-            tape_root_to_unc_expr(graph, &f.tape, f.args[2]).map(|e| simplify_expr(&e)),
-        ) else {
-            continue;
-        };
-        if !prove_strictly_positive(&sig_u) {
-            continue;
-        }
-        let obs_var_unc = simplify_expr(&sig_u.square());
-        let mut forbidden: BTreeSet<usize> = expr_slots(&obs_var_unc).into_iter().collect();
-        let payload = x_u - mu_u;
-        let mut coeffs = BTreeMap::new();
-        extract_const_linear_terms(&payload, 1.0, &mut coeffs, &mut forbidden);
-        coeffs.retain(|&c, v| {
-            !forbidden.contains(&c)
-                && !used_coords.contains(&c)
-                && matches!(
-                    graph.blocks()[graph.block_of_coord(c).0].ty,
-                    VarType::Continuous
-                )
-                && v.is_finite()
-                && *v != 0.0
-        });
-        if coeffs.len() >= 2 {
-            normal_rows.push(ExtractedExprRow {
-                factor_idx: fi,
-                term_idx: 0,
-                obs_var_unc,
-                coeffs,
-                forbidden,
-            });
-        }
-    }
+    let max_normal_rows = dim
+        .saturating_sub(used_coords.len())
+        .min(MAX_WOODBURY_P_DIM);
+    let (normal_rows, _factors_scanned) =
+        scan_woodbury_normal_rows(graph, &used_coords, max_normal_rows);
     if !normal_rows.is_empty() {
         let mut all_forbidden = BTreeSet::new();
         let mut cand_set = BTreeSet::new();
@@ -4443,5 +4478,333 @@ mod tests {
                 grad_z[j]
             );
         }
+    }
+
+    #[test]
+    fn from_lifted_factor_graph_builds_peeled_density_lazily() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let make_peel = || {
+            AffinePeel::new(vec![1.0, 0.2, 0.0, 1.5], vec![0.1, -0.3], 2, "u")
+                .expect("valid 2x2 AffinePeel")
+        };
+
+        let make_direct_graph = || {
+            let mut g = FactorGraph::new();
+            let u = g.add_block("u", VarType::Continuous, &[2], false).unwrap();
+            let u0 = g.var(u, 0);
+            let u1 = g.var(u, 1);
+            g.add_factor("p0", FactorKind::StdNormal, &[u0]).unwrap();
+            g.add_factor("p1", FactorKind::StdNormal, &[u1]).unwrap();
+            g
+        };
+
+        // 1. No affine peel -> closure is never invoked.
+        let calls = AtomicUsize::new(0);
+        let mg_no_peel = ModelGraph::from_lifted_factor_graph(
+            "num",
+            make_direct_graph(),
+            None,
+            false,
+            None,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(mg_no_peel.compile_peeled_density().is_none());
+
+        // 2. Affine peel + direct-compilable graph -> closure is NOT invoked.
+        let calls = AtomicUsize::new(0);
+        let mg_direct = ModelGraph::from_lifted_factor_graph(
+            "num",
+            make_direct_graph(),
+            Some(make_peel()),
+            false,
+            None,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "lazy peeled density builder must NOT run when the direct graph compiles"
+        );
+        assert!(mg_direct.compiled_density_from_graph(true));
+        let direct_cd = mg_direct
+            .compile_peeled_density()
+            .expect("peeled density present")
+            .expect("direct graph compiles");
+
+        // 3. Affine peel + non-compilable graph (OpaqueLeaf) -> closure IS invoked as fallback.
+        let mut g_opaque = make_direct_graph();
+        let op_args = vec![Expr::slot(0), Expr::slot(1)];
+        g_opaque
+            .add_factor(
+                "opaque",
+                FactorKind::OpaqueLeaf(crate::graph::OpaqueLeafSpec {
+                    name: "custom_opaque".into(),
+                    handle: None,
+                }),
+                &op_args,
+            )
+            .unwrap();
+        assert!(!compiles_well(&g_opaque));
+
+        let fallback_cd = CompiledDensity::compile(&make_direct_graph()).unwrap();
+        let calls = AtomicUsize::new(0);
+        let mg_fallback = ModelGraph::from_lifted_factor_graph(
+            "num",
+            g_opaque,
+            Some(make_peel()),
+            false,
+            None,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some(fallback_cd)
+            },
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "lazy peeled density builder MUST run once when fallback triggers"
+        );
+        assert!(!mg_fallback.compiled_density_from_graph(true));
+        let used_cd = mg_fallback
+            .compile_peeled_density()
+            .expect("peeled fallback present")
+            .expect("peeled fallback ok");
+        let mut sc = DensityScratch::default();
+        let u = [0.4, -0.7];
+        let mut g1 = [0.0; 2];
+        let mut g2 = [0.0; 2];
+        assert_eq!(
+            direct_cd.log_density_grad(&u, &mut g1, &mut sc).to_bits(),
+            used_cd.log_density_grad(&u, &mut g2, &mut sc).to_bits()
+        );
+        assert_eq!(g1, g2);
+
+        // 4. Affine peel + empty graph + fallback returns None -> closure invoked, returns Err.
+        let mut g_empty = FactorGraph::new();
+        g_empty
+            .add_block("u", VarType::Continuous, &[2], false)
+            .unwrap();
+        let calls = AtomicUsize::new(0);
+        let mg_empty = ModelGraph::from_lifted_factor_graph(
+            "num",
+            g_empty,
+            Some(make_peel()),
+            false,
+            None,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!mg_empty.compiled_density_from_graph(true));
+        assert!(mg_empty.compile_peeled_density().unwrap().is_err());
+    }
+
+    #[test]
+    fn woodbury_pass3_finds_valid_block_after_non_qualifying_normal_factors() {
+        // dim = 10: log_sigma (0), aux (1), beta[0..8] (2..10).
+        // Put 30 non-qualifying Normal factors (all with scope.len() >= 2!) BEFORE
+        // 4 qualifying Normal regression rows on beta[0..8]. Early-stop MUST count only
+        // qualifying rows, so this valid 4x8 Woodbury block is still extracted.
+        let p = 8_usize;
+        let n_obs = 4_usize;
+        let mut g = FactorGraph::new();
+        let lsig_b = g
+            .add_block("log_sigma", VarType::Continuous, &[], false)
+            .unwrap();
+        let aux_b = g.add_block("aux", VarType::Continuous, &[], false).unwrap();
+        let beta_b = g
+            .add_block("beta", VarType::Continuous, &[p], false)
+            .unwrap();
+        let lsig = g.var(lsig_b, 0);
+        let aux = g.var(aux_b, 0);
+        g.add_factor("p_lsig", FactorKind::StdNormal, std::slice::from_ref(&lsig))
+            .unwrap();
+        g.add_factor("p_aux", FactorKind::StdNormal, std::slice::from_ref(&aux))
+            .unwrap();
+        for j in 0..p {
+            let bj = g.var(beta_b, j);
+            g.add_factor(
+                format!("p_beta_{j}"),
+                FactorKind::StdNormal,
+                std::slice::from_ref(&bj),
+            )
+            .unwrap();
+        }
+
+        // 30 non-qualifying Normal factors with scope.len() >= 2 touching only core coords.
+        let sigma = lsig.clone().exp();
+        for k in 0..10 {
+            // Nonlinear mean `aux * log_sigma`: fails `coeffs.len() >= 2`.
+            g.add_factor(
+                format!("nonqual_nonlin_{k}"),
+                FactorKind::Normal,
+                &[
+                    Expr::c(0.1 * f64::from(k)),
+                    aux.clone() * lsig.clone(),
+                    Expr::c(1.0),
+                ],
+            )
+            .unwrap();
+            // Scale depends on `log_sigma`, mean only linear in `aux`: only 1 linear coord.
+            g.add_factor(
+                format!("nonqual_single_coord_{k}"),
+                FactorKind::Normal,
+                &[Expr::c(0.2 * f64::from(k)), aux.clone(), sigma.clone()],
+            )
+            .unwrap();
+            // Negative constant scale: fails `prove_strictly_positive`.
+            g.add_factor(
+                format!("nonqual_neg_scale_{k}"),
+                FactorKind::Normal,
+                &[
+                    Expr::c(0.3 * f64::from(k)),
+                    aux.clone() + lsig.clone(),
+                    Expr::c(-1.0),
+                ],
+            )
+            .unwrap();
+        }
+
+        // 4 qualifying Normal regression rows on beta[0..8] with shared sigma = exp(log_sigma).
+        for i in 0..n_obs {
+            let mut lin = Expr::c(0.0);
+            for j in 0..p {
+                let x_ij = (((i * 7 + j * 11 + 1) as f64) * 0.37).sin();
+                lin = lin + Expr::c(x_ij) * g.var(beta_b, j);
+            }
+            g.add_factor(
+                format!("lik_{i}"),
+                FactorKind::Normal,
+                &[Expr::c(0.5 * (i as f64)), lin, sigma.clone()],
+            )
+            .unwrap();
+        }
+
+        let total_factors = g.factors().len();
+        let (rows, scanned) = scan_woodbury_normal_rows(&g, &BTreeSet::new(), g.dim());
+        assert_eq!(rows.len(), n_obs);
+        assert_eq!(scanned, total_factors);
+
+        let mg = ModelGraph::from_factor_graph("test", g);
+        assert_eq!(
+            mg.woodbury_blocks.len(),
+            1,
+            "valid 4x8 Woodbury block must still be extracted after 30 non-qualifying Normal factors"
+        );
+        assert_eq!(mg.woodbury_blocks[0].n_obs, n_obs);
+        assert_eq!(mg.woodbury_blocks[0].p_dim, p);
+    }
+
+    #[test]
+    fn woodbury_pass3_early_stops_at_dim_and_max_woodbury_p_dim() {
+        // Case A: dim = 8 <= MAX_WOODBURY_P_DIM; 5 non-qualifying Normal factors followed by
+        // 200 qualifying Normal rows -> must stop immediately on the 8th qualifying row.
+        let p = 7_usize;
+        let mut g = FactorGraph::new();
+        let lsig_b = g
+            .add_block("log_sigma", VarType::Continuous, &[], false)
+            .unwrap();
+        let beta_b = g
+            .add_block("beta", VarType::Continuous, &[p], false)
+            .unwrap();
+        let lsig = g.var(lsig_b, 0);
+        let sigma = lsig.clone().exp();
+        g.add_factor("p_lsig", FactorKind::StdNormal, std::slice::from_ref(&lsig))
+            .unwrap();
+        for j in 0..p {
+            let bj = g.var(beta_b, j);
+            g.add_factor(
+                format!("p_beta_{j}"),
+                FactorKind::StdNormal,
+                std::slice::from_ref(&bj),
+            )
+            .unwrap();
+        }
+        let n_priors = g.factors().len();
+        for k in 0..5 {
+            g.add_factor(
+                format!("nonqual_{k}"),
+                FactorKind::Normal,
+                &[
+                    Expr::c(0.0),
+                    g.var(beta_b, 0) * g.var(beta_b, 1),
+                    Expr::c(1.0),
+                ],
+            )
+            .unwrap();
+        }
+        for i in 0..200_u32 {
+            let mu = Expr::c(1.0 + 0.01 * f64::from(i)) * g.var(beta_b, 0)
+                + Expr::c(0.5 - 0.01 * f64::from(i)) * g.var(beta_b, 1);
+            g.add_factor(
+                format!("qual_{i}"),
+                FactorKind::Normal,
+                &[Expr::c(f64::from(i)), mu, sigma.clone()],
+            )
+            .unwrap();
+        }
+
+        let dim = g.dim();
+        assert_eq!(dim, 8);
+        let (rows, scanned) = scan_woodbury_normal_rows(&g, &BTreeSet::new(), dim);
+        assert_eq!(rows.len(), 0, "early-stopped scan must discard rows");
+        assert_eq!(
+            scanned,
+            n_priors + 5 + dim,
+            "must stop on the exact dim-th qualifying row instead of scanning all 200 rows"
+        );
+        let mg = ModelGraph::from_factor_graph("test", g);
+        assert_eq!(mg.woodbury_blocks.len(), 0);
+
+        // Case B: dim = 300 > MAX_WOODBURY_P_DIM (256); 3 non-qualifying + 320 qualifying rows
+        // -> must stop early at MAX_WOODBURY_P_DIM qualifying rows.
+        let mut g_big = FactorGraph::new();
+        let lsig_b = g_big
+            .add_block("log_sigma", VarType::Continuous, &[], false)
+            .unwrap();
+        let beta_b = g_big
+            .add_block("beta", VarType::Continuous, &[299], false)
+            .unwrap();
+        let sigma_big = g_big.var(lsig_b, 0).exp();
+        for k in 0..3 {
+            g_big
+                .add_factor(
+                    format!("nonqual_{k}"),
+                    FactorKind::Normal,
+                    &[
+                        Expr::c(0.0),
+                        g_big.var(beta_b, 0) * g_big.var(beta_b, 1),
+                        Expr::c(1.0),
+                    ],
+                )
+                .unwrap();
+        }
+        for i in 0..320_u32 {
+            let mu = Expr::c(1.0) * g_big.var(beta_b, 0) + Expr::c(2.0) * g_big.var(beta_b, 1);
+            g_big
+                .add_factor(
+                    format!("qual_{i}"),
+                    FactorKind::Normal,
+                    &[Expr::c(f64::from(i)), mu, sigma_big.clone()],
+                )
+                .unwrap();
+        }
+        assert_eq!(g_big.dim(), 300);
+        let max_rows = g_big.dim().min(MAX_WOODBURY_P_DIM);
+        let (rows_big, scanned_big) = scan_woodbury_normal_rows(&g_big, &BTreeSet::new(), max_rows);
+        assert_eq!(rows_big.len(), 0);
+        assert_eq!(scanned_big, 3 + MAX_WOODBURY_P_DIM);
+        let mg_big = ModelGraph::from_factor_graph("test", g_big);
+        assert_eq!(mg_big.woodbury_blocks.len(), 0);
     }
 }

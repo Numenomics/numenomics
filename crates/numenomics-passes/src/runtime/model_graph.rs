@@ -224,19 +224,18 @@ pub(crate) fn build_native_model_graph(
         return None;
     }
 
-    let peeled_source_density = if let Some(u_var_id) = peeled_var_id {
-        lower_post_constrained_peeled(plan, data, &BTreeSet::new(), u_var_id, expected_dim).ok()
-    } else {
-        None
-    };
-
     let mg = ModelGraph::from_lifted_factor_graph(
         source_ppl,
         fg,
         affine_peel,
         has_log_sum_exp,
         source_density,
-        peeled_source_density,
+        || {
+            peeled_var_id.and_then(|u_var_id| {
+                lower_post_constrained_peeled(plan, data, &BTreeSet::new(), u_var_id, expected_dim)
+                    .ok()
+            })
+        },
     );
     (mg.dim == expected_dim).then_some(mg)
 }
@@ -903,11 +902,7 @@ impl FgLowerCtx<'_> {
                 dim,
                 axis,
                 index,
-            } => {
-                let src = self.lower_expr(*source)?;
-                let idx_t = self.lower_expr(*index)?;
-                gather_tensor(&src, *dim, *axis, &idx_t)
-            }
+            } => self.lower_gather(*source, *dim, *axis, *index),
             ExprKind::Contract { inputs, output } => self.lower_contract(inputs, output),
             ExprKind::Scan {
                 seq_dim,
@@ -925,6 +920,54 @@ impl FgLowerCtx<'_> {
                     self.collect_expr_deps_or_all(e, &mut deps);
                 }
                 Ok(FgTensor::scalar(FgVal::Opaque(deps)))
+            }
+        }
+    }
+
+    fn lower_gather(
+        &mut self,
+        source: ExprId,
+        dim: DimId,
+        axis: usize,
+        index: ExprId,
+    ) -> Result<FgTensor, String> {
+        let src_ref = expr_ref_var(self.density, source);
+        let idx_ref = expr_ref_var(self.density, index);
+        match (src_ref, idx_ref) {
+            (Some(src_vid), Some(idx_vid)) => {
+                let src = self
+                    .vars
+                    .get(&src_vid)
+                    .ok_or_else(|| format!("unresolved var {src_vid:?}"))?;
+                let idx_t = self
+                    .vars
+                    .get(&idx_vid)
+                    .ok_or_else(|| format!("unresolved var {idx_vid:?}"))?;
+                gather_tensor(src, dim, axis, idx_t)
+            }
+            (Some(src_vid), None) => {
+                if !self.vars.contains_key(&src_vid) {
+                    return Err(format!("unresolved var {src_vid:?}"));
+                }
+                let idx_t = self.lower_expr(index)?;
+                let src = self
+                    .vars
+                    .get(&src_vid)
+                    .ok_or_else(|| format!("unresolved var {src_vid:?}"))?;
+                gather_tensor(src, dim, axis, &idx_t)
+            }
+            (None, Some(idx_vid)) => {
+                let src = self.lower_expr(source)?;
+                let idx_t = self
+                    .vars
+                    .get(&idx_vid)
+                    .ok_or_else(|| format!("unresolved var {idx_vid:?}"))?;
+                gather_tensor(&src, dim, axis, idx_t)
+            }
+            (None, None) => {
+                let src = self.lower_expr(source)?;
+                let idx_t = self.lower_expr(index)?;
+                gather_tensor(&src, dim, axis, &idx_t)
             }
         }
     }
@@ -2522,6 +2565,19 @@ fn index_broadcast(
     Ok(t.data[t_flat].clone())
 }
 
+fn expr_ref_var(
+    density: &Density<numenomics_model::Constrained>,
+    expr_id: ExprId,
+) -> Option<VarId> {
+    density.exprs.get(expr_id).and_then(|n| match &n.kind {
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => Some(*vid),
+        _ => None,
+    })
+}
+
 fn gather_tensor(
     src: &FgTensor,
     dim: DimId,
@@ -2604,5 +2660,440 @@ fn lit_to_f64(lit: &Literal) -> f64 {
                 0.0
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numenomics_model::{DimKind, Size, SourceSpan};
+
+    fn assert_fg_val_eq(a: &FgVal, b: &FgVal) {
+        match (a, b) {
+            (FgVal::Pure(ea), FgVal::Pure(eb)) => {
+                assert_eq!(format!("{ea:?}"), format!("{eb:?}"));
+            }
+            (FgVal::Opaque(da), FgVal::Opaque(db)) => assert_eq!(da, db),
+            _ => panic!("FgVal variant mismatch: {a:?} vs {b:?}"),
+        }
+    }
+
+    fn assert_fg_tensor_eq(a: &FgTensor, b: &FgTensor) {
+        assert_eq!(a.dims, b.dims);
+        assert_eq!(a.shape, b.shape);
+        assert_eq!(a.data.len(), b.data.len());
+        for (va, vb) in a.data.iter().zip(&b.data) {
+            assert_fg_val_eq(va, vb);
+        }
+    }
+
+    fn assert_gather_matches_owned(
+        ctx: &mut FgLowerCtx<'_>,
+        gather_expr: ExprId,
+        source: ExprId,
+        dim: DimId,
+        axis: usize,
+        index: ExprId,
+    ) {
+        let fast = ctx.lower_expr(gather_expr);
+        let owned = ctx.lower_expr(source).and_then(|src| {
+            ctx.lower_expr(index)
+                .and_then(|idx| gather_tensor(&src, dim, axis, &idx))
+        });
+        match (fast, owned) {
+            (Ok(tf), Ok(to)) => assert_fg_tensor_eq(&tf, &to),
+            (Err(ef), Err(eo)) => assert_eq!(ef, eo, "error message mismatch"),
+            (f, o) => panic!("fast vs owned result mismatch: fast={f:?}, owned={o:?}"),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn borrowed_gather_matches_owned_across_1d_multidim_nested_and_error_cases() {
+        let span = SourceSpan::SYNTHETIC;
+        let mut model = Model::new("gather_test", None, span);
+        let d0 = model.add_dim("D0", Size::Static(3), DimKind::Set, span);
+        let d1 = model.add_dim("D1", Size::Static(4), DimKind::Set, span);
+        let d2 = model.add_dim("D2", Size::Static(2), DimKind::Set, span);
+        let d_obs = model.add_dim("Obs", Size::Static(3), DimKind::Set, span);
+
+        let v_id = VarId(0);
+        let mat_id = VarId(1);
+        let sq_id = VarId(2);
+        let t3_id = VarId(3);
+        let idx_scalar_id = VarId(4);
+        let idx_vec_id = VarId(5);
+        let idx_2d_id = VarId(6);
+        let idx_oob_id = VarId(7);
+        let missing_id = VarId(99);
+
+        let mut density = model.to_constrained_density();
+
+        let e_ref = |d: &mut Density<numenomics_model::Constrained>, vid: VarId| {
+            d.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(vid),
+                    dims: Vec::new(),
+                },
+                span,
+            )
+        };
+        let e_const = |d: &mut Density<numenomics_model::Constrained>, x: f64| {
+            d.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Const(Literal::Real(x)),
+                    dims: Vec::new(),
+                },
+                span,
+            )
+        };
+        let e_plate = |d: &mut Density<numenomics_model::Constrained>, dim: DimId| {
+            d.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::PlateIndex(dim),
+                    dims: Vec::new(),
+                },
+                span,
+            )
+        };
+
+        let ref_v = e_ref(&mut density, v_id);
+        let ref_mat = e_ref(&mut density, mat_id);
+        let ref_sq = e_ref(&mut density, sq_id);
+        let ref_t3 = e_ref(&mut density, t3_id);
+        let ref_idx_scalar = e_ref(&mut density, idx_scalar_id);
+        let ref_idx_vec = e_ref(&mut density, idx_vec_id);
+        let ref_idx_2d = e_ref(&mut density, idx_2d_id);
+        let ref_idx_oob = e_ref(&mut density, idx_oob_id);
+        let ref_missing = e_ref(&mut density, missing_id);
+
+        let c_0 = e_const(&mut density, 0.0);
+        let c_1 = e_const(&mut density, 1.0);
+        let c_2 = e_const(&mut density, 2.0);
+        let c_neg1 = e_const(&mut density, -1.0);
+        let c_oob = e_const(&mut density, 4.0);
+        let plate_obs = e_plate(&mut density, d_obs);
+
+        // 1D: (Ref, Const), (Ref, PlateIndex), (Ref, Ref scalar), (Ref, Ref vector)
+        let g_1d_const = density.exprs.push(
+            ExprKind::Gather {
+                source: ref_v,
+                dim: d0,
+                axis: 0,
+                index: c_2,
+            },
+            span,
+        );
+        let g_1d_plate = density.exprs.push(
+            ExprKind::Gather {
+                source: ref_v,
+                dim: d0,
+                axis: 0,
+                index: plate_obs,
+            },
+            span,
+        );
+        let g_1d_ref_scalar = density.exprs.push(
+            ExprKind::Gather {
+                source: ref_v,
+                dim: d0,
+                axis: 0,
+                index: ref_idx_scalar,
+            },
+            span,
+        );
+        let g_1d_ref_vec = density.exprs.push(
+            ExprKind::Gather {
+                source: ref_v,
+                dim: d0,
+                axis: 0,
+                index: ref_idx_vec,
+            },
+            span,
+        );
+
+        // 2D matrix [D0=3, D1=4]: gather axis 0 and axis 1
+        let g_2d_ax0 = density.exprs.push(
+            ExprKind::Gather {
+                source: ref_mat,
+                dim: d0,
+                axis: 0,
+                index: c_1,
+            },
+            span,
+        );
+        let g_2d_ax1 = density.exprs.push(
+            ExprKind::Gather {
+                source: ref_mat,
+                dim: d1,
+                axis: 0,
+                index: ref_idx_vec,
+            },
+            span,
+        );
+        // 2D square matrix [D0=3, D0=3]: repeated dim, axis_occ = 0 and axis_occ = 1
+        let g_sq_occ0 = density.exprs.push(
+            ExprKind::Gather {
+                source: ref_sq,
+                dim: d0,
+                axis: 0,
+                index: c_1,
+            },
+            span,
+        );
+        let g_sq_occ1 = density.exprs.push(
+            ExprKind::Gather {
+                source: ref_sq,
+                dim: d0,
+                axis: 1,
+                index: c_2,
+            },
+            span,
+        );
+
+        // 3D tensor [D2=2, D0=3, D1=4]: gather middle axis with 2D index tensor
+        let g_3d_mid = density.exprs.push(
+            ExprKind::Gather {
+                source: ref_t3,
+                dim: d0,
+                axis: 0,
+                index: ref_idx_2d,
+            },
+            span,
+        );
+
+        // Nested gather 1: Gather(Ref(v), index = Gather(Ref(idx_vec), index = PlateIndex(Obs)))
+        let inner_idx_gather = density.exprs.push(
+            ExprKind::Gather {
+                source: ref_idx_vec,
+                dim: d_obs,
+                axis: 0,
+                index: plate_obs,
+            },
+            span,
+        );
+        let g_nested_idx = density.exprs.push(
+            ExprKind::Gather {
+                source: ref_v,
+                dim: d0,
+                axis: 0,
+                index: inner_idx_gather,
+            },
+            span,
+        );
+
+        // Nested gather 2: Gather(Gather(Ref(mat), D0, 0, c_1), D1, 0, c_2)
+        let g_nested_src = density.exprs.push(
+            ExprKind::Gather {
+                source: g_2d_ax0,
+                dim: d1,
+                axis: 0,
+                index: c_2,
+            },
+            span,
+        );
+
+        // Non-ref source + Ref index: Gather(Map(Add, Ref(v), 1.0), D0, 0, Ref(idx_vec))
+        let v_plus_1 = density.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Add,
+                args: vec![ref_v, c_1],
+            },
+            span,
+        );
+        let g_expr_src_ref_idx = density.exprs.push(
+            ExprKind::Gather {
+                source: v_plus_1,
+                dim: d0,
+                axis: 0,
+                index: ref_idx_vec,
+            },
+            span,
+        );
+
+        // Error cases: negative OOB, >= axis_len OOB, ref OOB, unresolved source, unresolved index
+        let g_oob_neg = density.exprs.push(
+            ExprKind::Gather {
+                source: ref_v,
+                dim: d0,
+                axis: 0,
+                index: c_neg1,
+            },
+            span,
+        );
+        let g_oob_hi = density.exprs.push(
+            ExprKind::Gather {
+                source: ref_v,
+                dim: d0,
+                axis: 0,
+                index: c_oob,
+            },
+            span,
+        );
+        let g_oob_ref = density.exprs.push(
+            ExprKind::Gather {
+                source: ref_v,
+                dim: d0,
+                axis: 0,
+                index: ref_idx_oob,
+            },
+            span,
+        );
+        let g_missing_src = density.exprs.push(
+            ExprKind::Gather {
+                source: ref_missing,
+                dim: d0,
+                axis: 0,
+                index: c_oob, // also OOB: unresolved source must take precedence
+            },
+            span,
+        );
+        let g_missing_idx = density.exprs.push(
+            ExprKind::Gather {
+                source: ref_v,
+                dim: d0,
+                axis: 0,
+                index: ref_missing,
+            },
+            span,
+        );
+        let g_missing_dim = density.exprs.push(
+            ExprKind::Gather {
+                source: ref_v,
+                dim: d2,
+                axis: 0,
+                index: c_0,
+            },
+            span,
+        );
+
+        let dim_sizes = BTreeMap::from([(d0, 3), (d1, 4), (d2, 2), (d_obs, 3)]);
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            v_id,
+            FgTensor::from_vec(
+                vec![d0],
+                vec![3],
+                (0..3).map(|i| FgVal::Pure(Expr::slot(i))).collect(),
+            ),
+        );
+        vars.insert(
+            mat_id,
+            FgTensor::from_vec(
+                vec![d0, d1],
+                vec![3, 4],
+                (0..12).map(|i| FgVal::Pure(Expr::slot(i))).collect(),
+            ),
+        );
+        vars.insert(
+            sq_id,
+            FgTensor::from_vec(
+                vec![d0, d0],
+                vec![3, 3],
+                (0..9).map(|i| FgVal::Pure(Expr::slot(100 + i))).collect(),
+            ),
+        );
+        vars.insert(
+            t3_id,
+            FgTensor::from_vec(
+                vec![d2, d0, d1],
+                vec![2, 3, 4],
+                (0..24).map(|i| FgVal::Pure(Expr::slot(200 + i))).collect(),
+            ),
+        );
+        vars.insert(idx_scalar_id, FgTensor::scalar(FgVal::Pure(Expr::c(1.0))));
+        vars.insert(
+            idx_vec_id,
+            FgTensor::from_vec(
+                vec![d_obs],
+                vec![3],
+                vec![
+                    FgVal::Pure(Expr::c(2.0)),
+                    FgVal::Pure(Expr::c(0.0)),
+                    FgVal::Pure(Expr::c(1.0)),
+                ],
+            ),
+        );
+        vars.insert(
+            idx_2d_id,
+            FgTensor::from_vec(
+                vec![d2, d_obs],
+                vec![2, 3],
+                [0.0, 2.0, 1.0, 2.0, 1.0, 0.0]
+                    .into_iter()
+                    .map(|x| FgVal::Pure(Expr::c(x)))
+                    .collect(),
+            ),
+        );
+        vars.insert(idx_oob_id, FgTensor::scalar(FgVal::Pure(Expr::c(3.0))));
+
+        let mut fg = FactorGraph::new();
+        let mut ctx = FgLowerCtx {
+            density: &density,
+            model: &model,
+            dim_sizes: &dim_sizes,
+            vars,
+            plate_indices: BTreeMap::from([(d_obs, 2)]),
+            unit_u_tensors: BTreeMap::new(),
+            has_log_sum_exp: false,
+            fg: &mut fg,
+            factor_counter: 0,
+        };
+
+        let cases = [
+            (g_1d_const, ref_v, d0, 0, c_2),
+            (g_1d_plate, ref_v, d0, 0, plate_obs),
+            (g_1d_ref_scalar, ref_v, d0, 0, ref_idx_scalar),
+            (g_1d_ref_vec, ref_v, d0, 0, ref_idx_vec),
+            (g_2d_ax0, ref_mat, d0, 0, c_1),
+            (g_2d_ax1, ref_mat, d1, 0, ref_idx_vec),
+            (g_sq_occ0, ref_sq, d0, 0, c_1),
+            (g_sq_occ1, ref_sq, d0, 1, c_2),
+            (g_3d_mid, ref_t3, d0, 0, ref_idx_2d),
+            (g_nested_idx, ref_v, d0, 0, inner_idx_gather),
+            (g_nested_src, g_2d_ax0, d1, 0, c_2),
+            (g_expr_src_ref_idx, v_plus_1, d0, 0, ref_idx_vec),
+            (g_oob_neg, ref_v, d0, 0, c_neg1),
+            (g_oob_hi, ref_v, d0, 0, c_oob),
+            (g_oob_ref, ref_v, d0, 0, ref_idx_oob),
+            (g_missing_src, ref_missing, d0, 0, c_oob),
+            (g_missing_idx, ref_v, d0, 0, ref_missing),
+            (g_missing_dim, ref_v, d2, 0, c_0),
+        ];
+        for (gather_e, src_e, dim, axis, idx_e) in cases {
+            assert_gather_matches_owned(&mut ctx, gather_e, src_e, dim, axis, idx_e);
+        }
+
+        // Spot-check that error cases really errored with expected diagnostics.
+        assert!(
+            ctx.lower_expr(g_oob_neg)
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+        assert!(
+            ctx.lower_expr(g_oob_hi)
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+        assert!(
+            ctx.lower_expr(g_oob_ref)
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+        assert!(
+            ctx.lower_expr(g_missing_src)
+                .unwrap_err()
+                .contains("unresolved var")
+        );
+        assert!(
+            ctx.lower_expr(g_missing_idx)
+                .unwrap_err()
+                .contains("unresolved var")
+        );
+        assert!(
+            ctx.lower_expr(g_missing_dim)
+                .unwrap_err()
+                .contains("not found")
+        );
     }
 }
