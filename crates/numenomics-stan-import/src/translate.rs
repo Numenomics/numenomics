@@ -479,18 +479,7 @@ impl Translator {
         let values = if scalar == Scalar::Real {
             values
                 .into_iter()
-                .map(|v| {
-                    if v.ty.scalar == Scalar::Int {
-                        if let Some(n) = v.const_int() {
-                            #[allow(clippy::cast_precision_loss)]
-                            Ok(Expr::real(n as f64))
-                        } else {
-                            Expr::bin(BinOp::Mul, Expr::real(1.0), v)
-                        }
-                    } else {
-                        Ok(v)
-                    }
-                })
+                .map(|v| v.promote_scalar(Scalar::Real))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(at)?
         } else {
@@ -749,7 +738,12 @@ impl Translator {
         let y0 = self.expr(&args[1], line)?;
         let t0 = self.expr(&args[2], line)?;
         let ts = self.expr(&args[3], line)?;
-        let theta = self.expr(&args[4], line)?;
+        let theta = coerce_fn_value(
+            "argument 5 (`theta`) of integrate_ode_rk45",
+            fn_def.params[2].1,
+            self.expr(&args[4], line)?,
+        )
+        .map_err(at)?;
         let is_empty_data_arg = |e: &StanExpr| -> bool {
             match strip_parens_expr(e) {
                 StanExpr::Call { name, args }
@@ -766,12 +760,26 @@ impl Translator {
         let x_r = if is_empty_data_arg(&args[5]) {
             None
         } else {
-            Some(self.expr(&args[5], line)?)
+            Some(
+                coerce_fn_value(
+                    "argument 6 (`x_r`) of integrate_ode_rk45",
+                    fn_def.params[3].1,
+                    self.expr(&args[5], line)?,
+                )
+                .map_err(at)?,
+            )
         };
         let x_i = if is_empty_data_arg(&args[6]) {
             None
         } else {
-            Some(self.expr(&args[6], line)?)
+            Some(
+                coerce_fn_value(
+                    "argument 7 (`x_i`) of integrate_ode_rk45",
+                    fn_def.params[4].1,
+                    self.expr(&args[6], line)?,
+                )
+                .map_err(at)?,
+            )
         };
         if args.len() == 10 {
             for tol in &args[7..] {
@@ -859,6 +867,13 @@ impl Translator {
                 );
             }
         }
+        let Some(ode_ret_ty) = fn_def.ret_ty else {
+            return refuse(
+                format!("void ODE RHS function {fn_name}"),
+                "ODE RHS must return `array[] real`",
+            )
+            .map_err(at);
+        };
         let mut ode_local_types: BTreeMap<String, StanFnParam> = fn_def
             .params
             .iter()
@@ -878,7 +893,13 @@ impl Translator {
                 };
                 self.names.insert(lname.clone(), Name::Value(v));
             }
-            self.expr(&fn_def.ret, fn_def.line)
+            let ret_expr = self.expr(&fn_def.ret, fn_def.line)?;
+            coerce_fn_value(
+                &format!("return value of ODE RHS {}", fn_def.name),
+                ode_ret_ty,
+                ret_expr,
+            )
+            .map_err(at)
         })();
         self.names = saved;
         let rhs_raw = rhs_raw?;
@@ -980,15 +1001,7 @@ fn coerce_fn_value(context: &str, param: StanFnParam, arg: Expr) -> Result<Expr,
             {
                 return mismatch();
             }
-            if arg.ty.scalar == Scalar::Int {
-                if let Some(n) = arg.const_int() {
-                    #[allow(clippy::cast_precision_loss)]
-                    return Ok(Expr::real(n as f64));
-                }
-                Expr::bin(BinOp::Mul, Expr::real(1.0), arg)
-            } else {
-                Ok(arg)
-            }
+            arg.promote_scalar(Scalar::Real)
         }
         StanBaseType::Vector => {
             if !matches!(arg.ty.shape, Shape::Vector(_)) {

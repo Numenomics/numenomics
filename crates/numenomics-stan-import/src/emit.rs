@@ -809,6 +809,7 @@ impl Emitter {
             )
             .map_err(at);
         }
+        check_index_plus_eq_loop_reads(body)?;
         let plate = Plate {
             var: var.to_owned(),
             dim: self.scope.dims.resolve(end).map_err(at)?,
@@ -3694,6 +3695,237 @@ fn expr_mentions_ident(expr: &StanExpr, name: &str) -> bool {
                 || expr_mentions_ident(otherwise, name)
         }
     }
+}
+
+/// Refuses any loop that updates an outer container `target[k] += ...` while also
+/// reading `target` anywhere in the loop body (before or after the update, directly
+/// or through locals/other assignments) except as `target[k]` with the exact same
+/// loop-variable indices.
+fn check_index_plus_eq_loop_reads(body: &[StanStmt]) -> Res<()> {
+    let mut local_decls = BTreeSet::new();
+    for_each_decl(body, &mut |d| {
+        local_decls.insert(d.name.clone());
+    });
+    let mut updates: Vec<(&str, &[StanIndex], usize)> = Vec::new();
+    collect_index_plus_eqs(body, &local_decls, &mut updates);
+    for (target, indices, line) in updates {
+        let Some(expected_vars) = plain_ident_indices(indices) else {
+            return refuse(
+                format!("partial or unlooped indexed += on {target}"),
+                "update every element once in a `for` loop over the container's full size",
+            )
+            .map_err(|r| r.at(line));
+        };
+        if let Some(bad_line) = stmts_have_disallowed_read(body, target, &expected_vars) {
+            return refuse(
+                format!("reading {target} in a loop that updates {target} with +="),
+                "do not read other elements or the whole container inside a loop that updates it with `+=`; read it after the loop finishes",
+            )
+            .map_err(|r| r.at(bad_line));
+        }
+    }
+    Ok(())
+}
+
+fn collect_index_plus_eqs<'a>(
+    stmts: &'a [StanStmt],
+    local_decls: &BTreeSet<String>,
+    out: &mut Vec<(&'a str, &'a [StanIndex], usize)>,
+) {
+    for stmt in stmts {
+        match stmt {
+            StanStmt::IndexPlusEq {
+                target,
+                indices,
+                line,
+                ..
+            } if !local_decls.contains(target) => {
+                out.push((target.as_str(), indices.as_slice(), *line));
+            }
+            StanStmt::For { body, .. } | StanStmt::Unsupported { body, .. } => {
+                collect_index_plus_eqs(body, local_decls, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn plain_ident_indices(indices: &[StanIndex]) -> Option<Vec<&str>> {
+    if indices.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(indices.len());
+    for idx in indices {
+        match idx {
+            StanIndex::At(e) => match strip_parens(e) {
+                StanExpr::Ident(name) => out.push(name.as_str()),
+                _ => return None,
+            },
+            StanIndex::All | StanIndex::Range { .. } => return None,
+        }
+    }
+    Some(out)
+}
+
+fn indices_have_disallowed_read(
+    indices: &[StanIndex],
+    target: &str,
+    expected_vars: &[&str],
+) -> bool {
+    indices.iter().any(|idx| match idx {
+        StanIndex::At(e) => expr_has_disallowed_read(e, target, expected_vars),
+        StanIndex::Range { start, end } => {
+            start
+                .as_ref()
+                .is_some_and(|e| expr_has_disallowed_read(e, target, expected_vars))
+                || end
+                    .as_ref()
+                    .is_some_and(|e| expr_has_disallowed_read(e, target, expected_vars))
+        }
+        StanIndex::All => false,
+    })
+}
+
+fn expr_has_disallowed_read(expr: &StanExpr, target: &str, expected_vars: &[&str]) -> bool {
+    match expr {
+        StanExpr::Ident(id) => id == target,
+        StanExpr::Num(_) => false,
+        StanExpr::Unary { expr, .. } | StanExpr::Paren(expr) | StanExpr::Transpose(expr) => {
+            expr_has_disallowed_read(expr, target, expected_vars)
+        }
+        StanExpr::Binary { lhs, rhs, .. } => {
+            expr_has_disallowed_read(lhs, target, expected_vars)
+                || expr_has_disallowed_read(rhs, target, expected_vars)
+        }
+        StanExpr::Call { args, .. } | StanExpr::Literal { elements: args, .. } => args
+            .iter()
+            .any(|a| expr_has_disallowed_read(a, target, expected_vars)),
+        StanExpr::DistCall { value, args, .. } => {
+            expr_has_disallowed_read(value, target, expected_vars)
+                || args
+                    .iter()
+                    .any(|a| expr_has_disallowed_read(a, target, expected_vars))
+        }
+        StanExpr::Index { base, indices } => {
+            if matches!(strip_parens(base), StanExpr::Ident(id) if id == target) {
+                plain_ident_indices(indices).as_deref() != Some(expected_vars)
+            } else {
+                expr_has_disallowed_read(base, target, expected_vars)
+                    || indices_have_disallowed_read(indices, target, expected_vars)
+            }
+        }
+        StanExpr::Ternary {
+            cond,
+            then,
+            otherwise,
+        } => {
+            expr_has_disallowed_read(cond, target, expected_vars)
+                || expr_has_disallowed_read(then, target, expected_vars)
+                || expr_has_disallowed_read(otherwise, target, expected_vars)
+        }
+    }
+}
+
+fn stmts_have_disallowed_read(
+    stmts: &[StanStmt],
+    target: &str,
+    expected_vars: &[&str],
+) -> Option<usize> {
+    for stmt in stmts {
+        match stmt {
+            StanStmt::Decl(decl) => {
+                if decl
+                    .init
+                    .as_ref()
+                    .is_some_and(|e| expr_has_disallowed_read(e, target, expected_vars))
+                    || decl
+                        .ty
+                        .all_dims()
+                        .into_iter()
+                        .any(|e| expr_has_disallowed_read(e, target, expected_vars))
+                    || [&decl.ty.constraint.lower, &decl.ty.constraint.upper]
+                        .into_iter()
+                        .flatten()
+                        .any(|e| expr_has_disallowed_read(e, target, expected_vars))
+                {
+                    return Some(decl.line);
+                }
+            }
+            StanStmt::Assign {
+                indices,
+                value,
+                line,
+                ..
+            } => {
+                if indices_have_disallowed_read(indices, target, expected_vars)
+                    || expr_has_disallowed_read(value, target, expected_vars)
+                {
+                    return Some(*line);
+                }
+            }
+            StanStmt::Sample {
+                target: sample_target,
+                args,
+                trunc,
+                line,
+                ..
+            } => {
+                if expr_has_disallowed_read(sample_target, target, expected_vars)
+                    || args
+                        .iter()
+                        .any(|a| expr_has_disallowed_read(a, target, expected_vars))
+                    || trunc.as_ref().is_some_and(|t| {
+                        [&t.lower, &t.upper]
+                            .into_iter()
+                            .flatten()
+                            .any(|e| expr_has_disallowed_read(e, target, expected_vars))
+                    })
+                {
+                    return Some(*line);
+                }
+            }
+            StanStmt::TargetPlusEq { expr, line } | StanStmt::VarPlusEq { expr, line, .. } => {
+                if expr_has_disallowed_read(expr, target, expected_vars) {
+                    return Some(*line);
+                }
+            }
+            StanStmt::IndexPlusEq {
+                target: upd,
+                indices,
+                value,
+                line,
+            } => {
+                if expr_has_disallowed_read(value, target, expected_vars)
+                    || (upd != target
+                        && indices_have_disallowed_read(indices, target, expected_vars))
+                {
+                    return Some(*line);
+                }
+            }
+            StanStmt::For {
+                start,
+                end,
+                body,
+                line,
+                ..
+            } => {
+                if expr_has_disallowed_read(start, target, expected_vars)
+                    || expr_has_disallowed_read(end, target, expected_vars)
+                {
+                    return Some(*line);
+                }
+                if let Some(bad) = stmts_have_disallowed_read(body, target, expected_vars) {
+                    return Some(bad);
+                }
+            }
+            StanStmt::Unsupported { body, .. } => {
+                if let Some(bad) = stmts_have_disallowed_read(body, target, expected_vars) {
+                    return Some(bad);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Checks whether all assignments to `name` in `stmts` write distinct 1-based literal

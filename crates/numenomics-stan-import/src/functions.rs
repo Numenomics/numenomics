@@ -79,7 +79,9 @@ pub(crate) fn call(name: &str, args: Vec<Expr>, need: Need) -> Res<Expr> {
             }
             let op = if name == "fmin" { BinOp::Lt } else { BinOp::Gt };
             let first = Expr::bin(op, a.clone(), b.clone())?;
-            Expr::map("select", vec![first, a, b])
+            let mut out = Expr::map("select", vec![first, a, b])?;
+            out.ty.scalar = Scalar::Real;
+            Ok(out)
         }
         "log_diff_exp" => {
             let [a, b] = take(name, args)?;
@@ -130,17 +132,21 @@ pub(crate) fn call(name: &str, args: Vec<Expr>, need: Need) -> Res<Expr> {
             if let Node::VecLit(elems) = &x.node
                 && elems.iter().all(|e| e.ty.is_scalar())
             {
+                let scalar = x.ty.scalar;
                 let elems = elems.clone();
                 match name {
                     "sum" => {
                         let mut iter = elems.into_iter();
                         let first = iter.next().expect("non-empty literal");
-                        return iter.try_fold(first, |acc, e| Expr::bin(BinOp::Add, acc, e));
+                        let total = iter.try_fold(first, |acc, e| Expr::bin(BinOp::Add, acc, e))?;
+                        return total.promote_scalar(scalar);
                     }
                     "prod" => {
                         let mut iter = elems.into_iter();
                         let first = iter.next().expect("non-empty literal");
-                        return iter.try_fold(first, |acc, e| Expr::bin(BinOp::Mul, acc, e));
+                        let product =
+                            iter.try_fold(first, |acc, e| Expr::bin(BinOp::Mul, acc, e))?;
+                        return product.promote_scalar(scalar);
                     }
                     "mean" => {
                         #[allow(clippy::cast_precision_loss)]

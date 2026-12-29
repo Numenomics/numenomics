@@ -1925,6 +1925,14 @@ fn stan_integer_division_truncates_toward_zero_and_refuses_runtime_issue_201() {
         ("{-3, 2}[1] / 2", -1.0),
         ("{1, 2.0}[1] / 2", 0.5),
         ("[1, 2][1] / 2", 0.5),
+        ("fmin(1, 2) / 2", 0.5),
+        ("fmax(3, 2) / 2", 1.5),
+        ("rep_vector(1, 3)[1] / 2", 0.5),
+        ("ones_vector(3)[2] / 2", 0.5),
+        ("rep_matrix(1, 2, 3)[1, 2] / 2", 0.5),
+        ("to_vector({1, 2})[1] / 2", 0.5),
+        ("to_row_vector({1, 2})[1] / 2", 0.5),
+        ("sum(to_vector({1, 2})) / 2", 1.5),
         ("mean({1, 2})", 1.5),
         ("mean([1, 2])", 1.5),
         ("fabs(-3) / 2", 1.5),
@@ -2016,12 +2024,84 @@ model {
     });
     assert_same_density(&imp_fn, &data_fn, &pts_fn);
 
-    // 4. Soundness refusals: runtime `int / int` (data, loop variable, int array element,
-    //    int function param/return on runtime data) and division by zero MUST refuse cleanly.
+    // 4. Runtime `fmin(n, 5) / 2` returns `real` (NOT over-refused as integer division)
+    //    and `integrate_ode_rk45` coerces integer literal `theta = {1, 3}` to `array[] real`
+    //    so `theta[1] / 2 == 0.5` (NOT truncated `0`).
+    let fmin_runtime = import(
+        "data { int n; }
+         parameters { real x; }
+         model { x ~ std_normal(); target += x * (fmin(n, 5) / 2); }",
+    );
+    assert_same_density(
+        &fmin_runtime,
+        &DataEnv::new().with_ints("n", vec![3]),
+        &[
+            (
+                ParamEnv::new().with_real("x", 0.4),
+                normal_lpdf_ref(0.4, 0.0, 1.0) + 1.5 * 0.4,
+            ),
+            (
+                ParamEnv::new().with_real("x", -1.2),
+                normal_lpdf_ref(-1.2, 0.0, 1.0) + 1.5 * -1.2,
+            ),
+        ],
+    );
+
+    // Linear ODE dy/dt = (theta[1] / 2) * y with theta = {1, 3} => y(t) = y0 * exp(0.5 * t).
+    let ode_int_theta = import(
+        "functions {
+           array[] real lin_rhs(real t, array[] real y, array[] real theta,
+                                array[] real x_r, array[] int x_i) {
+             return {(theta[1] / 2) * y[1]};
+           }
+         }
+         data {
+           int<lower=1> N;
+           array[N] real ts;
+           array[N] real y_obs;
+         }
+         parameters {
+           array[1] real<lower=0> y0;
+         }
+         transformed parameters {
+           array[N, 1] real y_hat = integrate_ode_rk45(
+               lin_rhs, y0, 0, ts, {1, 3}, rep_array(0.0, 0), rep_array(0, 0));
+         }
+         model {
+           y0 ~ lognormal(0, 1);
+           for (n in 1:N) {
+             y_obs[n] ~ normal(y_hat[n, 1], 1);
+           }
+         }",
+    );
+    let ts_ode = [0.5_f64, 1.0];
+    let y_obs_ode = [1.4_f64, 2.0];
+    let data_ode = DataEnv::new()
+        .with_dim("N", 2)
+        .with_reals("ts", ts_ode.to_vec())
+        .with_reals("y_obs", y_obs_ode.to_vec());
+    let pts_ode = [1.0_f64, 1.8].map(|y0| {
+        let lp_prior = -y0.ln() - 0.5 * y0.ln().powi(2) - 0.5 * (2.0 * PI).ln();
+        let lp_lik: f64 = ts_ode
+            .iter()
+            .zip(y_obs_ode)
+            .map(|(&t, yo)| normal_lpdf_ref(yo, y0 * (0.5 * t).exp(), 1.0))
+            .sum();
+        (
+            ParamEnv::new().with_reals("y0", vec![y0]),
+            lp_prior + lp_lik,
+        )
+    });
+    assert_same_density(&ode_int_theta, &data_ode, &pts_ode);
+
+    // 5. Soundness refusals: runtime `int / int` (data, loop variable, int array element,
+    //    int function param/return on runtime data), 32-bit Stan `int` overflow, and division by zero.
     for bad in [
         "parameters { real x; } model { x ~ std_normal(); target += x * (1 / 0); }",
         "parameters { real x; } model { x ~ std_normal(); target += x * (-3 / 0); }",
         "parameters { real x; } model { x ~ std_normal(); target += x * (1 %/% 0); }",
+        "parameters { real x; } model { x ~ std_normal(); target += x * ((2000000000 + 2000000000) / 2); }",
+        "parameters { real x; } model { x ~ std_normal(); target += x * (2147483648 / 2); }",
         "data { int n; } parameters { real x; } model { x ~ std_normal(); target += x * (n / 2); }",
         "data { int n; } parameters { real x; } model { x ~ std_normal(); target += x * (n %/% 2); }",
         "data { int<lower=1> K; } parameters { real x; }
@@ -2182,7 +2262,124 @@ model {
         },
     );
 
-    // 4. Soundness refusals: unproven parameter factor and unbounded `nu`.
+    // 4. `p=3` non-diagonal `multi_student_t_cholesky_lpdf` with ALL arguments (`nu`, `mu`, `L`, `z`)
+    //    parameter-dependent: verify `RefInterpreter` vs `CompiledDensity` density AND AD gradient
+    //    against central finite differences across all unconstrained coordinates.
+    let mvt_chol_p3_params = r"
+parameters {
+  real<lower=0> nu;
+  vector[3] mu;
+  vector<lower=0>[3] tau;
+  cholesky_factor_corr[3] L_Omega;
+  vector[3] z;
+}
+model {
+  nu ~ exponential(0.2);
+  mu ~ std_normal();
+  tau ~ exponential(1);
+  L_Omega ~ lkj_corr_cholesky(2);
+  matrix[3, 3] L = diag_pre_multiply(tau, L_Omega);
+  target += multi_student_t_cholesky_lpdf(z | nu, mu, L);
+}
+";
+    let imp_p3 = import(mvt_chol_p3_params);
+    let plan_p3 = compile_plan(&imp_p3.model, CompileOptions::default()).expect("compile p=3 plan");
+    let post_p3 = numenomics_passes::ReducedPosterior::bind(plan_p3, &BoundData::new())
+        .expect("bind p=3 posterior");
+    let mut scratch_p3 = numenomics_passes::ReducedScratch::default();
+    // Unconstrained layout: nu (1) + mu (3) + tau (3) + L_Omega (3*(3-1)/2 = 3) + z (3) = 13.
+    let q_pts = [
+        vec![
+            1.2, 0.3, -0.4, 0.5, 0.1, -0.2, 0.3, 0.35, -0.25, 0.4, 0.6, -0.5, 0.2,
+        ],
+        vec![
+            0.7, -0.2, 0.6, -0.1, -0.3, 0.4, -0.1, -0.4, 0.3, -0.2, -0.7, 0.4, 0.9,
+        ],
+    ];
+    let h = 1e-6_f64;
+    for q in &q_pts {
+        let mut grad = vec![0.0_f64; q.len()];
+        let lp = match post_p3.eval_value_grad(q, &mut grad, &mut scratch_p3) {
+            numenomics_model::Outcome::Finite(v) => v,
+            other => panic!("p=3 multi_student_t_cholesky eval failed: {other:?}"),
+        };
+        assert!(lp.is_finite());
+        for j in 0..q.len() {
+            let mut qp = q.clone();
+            let mut qm = q.clone();
+            qp[j] += h;
+            qm[j] -= h;
+            let lp_p = match post_p3.eval_value(&qp, &mut scratch_p3) {
+                numenomics_model::Outcome::Finite(v) => v,
+                other => panic!("p=3 +h failed: {other:?}"),
+            };
+            let lp_m = match post_p3.eval_value(&qm, &mut scratch_p3) {
+                numenomics_model::Outcome::Finite(v) => v,
+                other => panic!("p=3 -h failed: {other:?}"),
+            };
+            let fd = (lp_p - lp_m) / (2.0 * h);
+            let scale = 1.0 + fd.abs();
+            assert!(
+                (grad[j] - fd).abs() < 1e-5 * scale,
+                "p=3 AD grad[{j}]={} != FD {} (lp={lp})\n{}",
+                grad[j],
+                fd,
+                imp_p3.num_source
+            );
+        }
+    }
+
+    // Also check exact RefInterpreter vs analytical value on a concrete non-diagonal 3x3 factor.
+    let nu3 = 4.2_f64;
+    let mu3 = [0.2, -0.5, 0.7];
+    let tau3 = [1.1_f64, 0.8, 1.3];
+    // Lower-triangular correlation Cholesky L_Omega with non-zero off-diagonals
+    let r21 = 0.4_f64;
+    let r22 = (1.0 - r21 * r21).sqrt();
+    let r31 = -0.3_f64;
+    let r32 = 0.5_f64;
+    let r33 = (1.0 - r31 * r31 - r32 * r32).sqrt();
+    let l_omega3 = [1.0, 0.0, 0.0, r21, r22, 0.0, r31, r32, r33];
+    let l3 = [
+        tau3[0],
+        0.0,
+        0.0,
+        tau3[1] * r21,
+        tau3[1] * r22,
+        0.0,
+        tau3[2] * r31,
+        tau3[2] * r32,
+        tau3[2] * r33,
+    ];
+    let mvt3_analytical = |z: [f64; 3]| -> f64 {
+        let d0 = z[0] - mu3[0];
+        let d1 = z[1] - mu3[1];
+        let d2 = z[2] - mu3[2];
+        let w0 = d0 / l3[0];
+        let w1 = (d1 - l3[3] * w0) / l3[4];
+        let w2 = (d2 - l3[6] * w0 - l3[7] * w1) / l3[8];
+        let quad = w0 * w0 + w1 * w1 + w2 * w2;
+        let log_det = l3[0].ln() + l3[4].ln() + l3[8].ln();
+        lgamma_ref(f64::midpoint(nu3, 3.0))
+            - lgamma_ref(0.5 * nu3)
+            - 1.5 * (nu3 * PI).ln()
+            - log_det
+            - f64::midpoint(nu3, 3.0) * (quad / nu3).ln_1p()
+    };
+    let pts_p3_ref = [[0.8, -0.1, 1.2], [-0.6, 0.9, -0.3]].map(|z| {
+        (
+            ParamEnv::new()
+                .with_real("nu", nu3)
+                .with_reals("mu", mu3.to_vec())
+                .with_reals("tau", tau3.to_vec())
+                .with_reals("L_Omega", l_omega3.to_vec())
+                .with_reals("z", z.to_vec()),
+            mvt3_analytical(z),
+        )
+    });
+    assert_same_density(&imp_p3, &DataEnv::new(), &pts_p3_ref);
+
+    // 5. Soundness refusals: unproven parameter factor and unbounded `nu`.
     refused(
         "data { vector[2] mu; real<lower=0> nu; }
          parameters { vector[2] z; matrix[2, 2] L; }
@@ -2425,6 +2622,22 @@ model {
         // Modifying data via `+=`
         "data { int<lower=1> K; vector[K] w; } parameters { real x; }
          model { x ~ std_normal(); for (k in 1:K) w[k] += x; }",
+        // Reading whole container `l` AFTER `l[k] +=` in the same loop (Blocker 2 case 1)
+        "data { int<lower=1> K; vector[K] a; vector[K] b; } parameters { real x; }
+         model { x ~ std_normal(); vector[K] l = a;
+           for (k in 1:K) { l[k] += x * b[k]; target += sum(l); } }",
+        // Reading whole container `l` BEFORE `l[k] +=` in the same loop (Blocker 2 case 2)
+        "data { int<lower=1> K; vector[K] a; vector[K] b; } parameters { real x; }
+         model { x ~ std_normal(); vector[K] l = a;
+           for (k in 1:K) { target += x * sum(l); l[k] += x * b[k]; } }",
+        // Indirect read of a different element `l[1]` via a local before `l[k] +=` (Blocker 2 case 3)
+        "data { int<lower=1> K; vector[K] a; } parameters { real x; }
+         model { x ~ std_normal(); vector[K] l = a;
+           for (k in 1:K) { real p = x * l[1]; l[k] += p; } target += sum(l); }",
+        // Indirect read of whole `l` through another loop container `c[k]` before `l[k] +=` (Blocker 2 case 4)
+        "data { int<lower=1> K; vector[K] a; } parameters { real x; }
+         model { x ~ std_normal(); vector[K] l = a; vector[K] c;
+           for (k in 1:K) { c[k] = x * sum(l); l[k] += c[k]; } target += sum(l); }",
     ] {
         refused(bad);
     }

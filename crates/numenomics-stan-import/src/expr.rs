@@ -348,18 +348,18 @@ impl Expr {
         self.literal().is_some_and(|v| v - value == 0.0)
     }
 
-    /// Evaluates a compile-time scalar integer expression to its exact `i64` value.
+    /// Evaluates a compile-time scalar integer expression to its exact Stan 32-bit `i32` value.
     ///
     /// Returns `None` for any runtime expression (data, parameters, loop variables,
-    /// dynamic dimensions, containers, or expressions whose evaluation would overflow).
-    pub(crate) fn const_int(&self) -> Option<i64> {
+    /// dynamic dimensions, containers, or expressions whose evaluation overflows 32-bit Stan `int`).
+    pub(crate) fn const_int(&self) -> Option<i32> {
         if !self.ty.is_scalar() || self.ty.scalar == Scalar::Real {
             return None;
         }
         match &self.node {
-            Node::Int(n) => Some(*n),
+            Node::Int(n) => i32::try_from(*n).ok(),
             Node::Neg(a) => a.const_int()?.checked_neg(),
-            Node::Not(a) => Some(i64::from(!a.const_bool()?)),
+            Node::Not(a) => Some(i32::from(!a.const_bool()?)),
             Node::Local { def, .. } => def.const_int(),
             Node::Map("abs", args) if args.len() == 1 => args[0].const_int()?.checked_abs(),
             Node::Map("select", args) if args.len() == 3 => {
@@ -380,7 +380,7 @@ impl Expr {
                 | BinOp::Gt
                 | BinOp::Ge
                 | BinOp::And
-                | BinOp::Or => Some(i64::from(self.const_bool()?)),
+                | BinOp::Or => Some(i32::from(self.const_bool()?)),
                 _ => None,
             },
             _ => None,
@@ -446,15 +446,35 @@ impl Expr {
             let Some(q) = a.checked_div(b) else {
                 return refuse(
                     "integer division overflow",
-                    "integer quotient overflows 64-bit signed range",
+                    "integer quotient overflows 32-bit Stan `int` range",
                 );
             };
-            return Ok(Self::int(q));
+            return Ok(Self::int(i64::from(q)));
         }
         refuse(
             "integer division",
             "Stan truncates `int / int` toward zero (e.g. `1 / 2 == 0`, `-3 / 2 == -1`), which `.num` cannot represent for runtime integers; write `1.0 * a / b` for real division, or pass the quotient as data",
         )
+    }
+
+    /// Promotes an `Int`-typed expression to `Real` when `target == Scalar::Real`.
+    pub(crate) fn promote_scalar(self, target: Scalar) -> Res<Self> {
+        if target != Scalar::Real || self.ty.scalar != Scalar::Int {
+            return Ok(self);
+        }
+        if let Some(n) = self.const_int() {
+            return Ok(Self::real(f64::from(n)));
+        }
+        if let Node::VecLit(elems) = self.node {
+            let mut ty = self.ty;
+            ty.scalar = Scalar::Real;
+            let promoted = elems
+                .into_iter()
+                .map(|e| e.promote_scalar(Scalar::Real))
+                .collect::<Res<Vec<_>>>()?;
+            return Ok(Self::new(Node::VecLit(promoted), ty));
+        }
+        Self::bin(BinOp::Mul, Self::real(1.0), self)
     }
 
     pub(crate) fn fill(value: Self, ty: Ty) -> Self {
@@ -875,7 +895,7 @@ impl Expr {
                     let var = vars.remove(axis);
                     let body = body.replace_plates(&[(var, idx)])?;
                     if vars.is_empty() {
-                        return Ok(body);
+                        return body.promote_scalar(ty.scalar);
                     }
                     Node::Comp {
                         vars,
@@ -936,7 +956,7 @@ impl Expr {
                     }
                 }
                 if dims.is_empty() {
-                    return Ok(*value);
+                    return value.promote_scalar(ty.scalar);
                 }
                 Node::Fill(value, dims)
             }
@@ -945,7 +965,7 @@ impl Expr {
                     if let Some(d) = kept {
                         Node::Expand(inner, d)
                     } else {
-                        return Ok(*inner);
+                        return inner.promote_scalar(ty.scalar);
                     }
                 } else {
                     let inner = inner.at(axis, idx)?;
@@ -968,7 +988,7 @@ impl Expr {
                                 format!("index {k} exceeds literal length {}", elems.len()),
                             );
                         }
-                        return Ok(elems.swap_remove(pos));
+                        return elems.swap_remove(pos).promote_scalar(ty.scalar);
                     }
                     let mut subs = vec![None; self.ty.rank()];
                     subs[0] = Some(idx);
