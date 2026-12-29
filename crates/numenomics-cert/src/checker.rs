@@ -4082,7 +4082,7 @@ fn factor_refs_var(d: &Density<Constrained>, factor: &Factor, target: VarId) -> 
                 || matches!(
                     role,
                     numenomics_model::PotentialRole::FlatPrior { target: v }
-                        | numenomics_model::PotentialRole::Prior { target: v }
+                        | numenomics_model::PotentialRole::Prior { target: v, .. }
                         if *v == target
                 )
                 || matches!(

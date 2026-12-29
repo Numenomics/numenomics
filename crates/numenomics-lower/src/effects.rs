@@ -7,7 +7,10 @@
 //! - [`Condition`]: Pearl-style `do` / fixed-parameter interventions that cut intervened
 //!   latent priors cleanly and evaluate via [`RefInterpreter`].
 
-use crate::dist_sample::sample_dist;
+use crate::dist_sample::{
+    InversionResult, SampleError, sample_dist_checked, sample_dist_with_redraw,
+    sample_truncated_by_inversion,
+};
 use crate::target::{
     Target, check_prior_event, check_support, distribution_inputs, is_exchangeable, var_len,
 };
@@ -124,11 +127,19 @@ impl PriorPredictive {
                 }
             }
         }
+        let mut last_numerical_err: Option<String> = None;
         for attempt in 0..MAX_PRIOR_ATTEMPTS {
             let mut rng = Substream::new(seed, PhaseDomain::Production, 0, attempt as u64);
-            if let Some(draw) = Self::attempt(model, data, prefix, &mut rng)? {
+            if let Some(draw) =
+                Self::attempt(model, data, prefix, &mut last_numerical_err, &mut rng)?
+            {
                 return Ok((draw, attempt + 1));
             }
+        }
+        if let Some(err) = last_numerical_err {
+            return Err(format!(
+                "none of {MAX_PRIOR_ATTEMPTS} prior draws succeeded (last numerical error: {err})"
+            ));
         }
         Err(format!(
             "none of {MAX_PRIOR_ATTEMPTS} prior draws lies inside the parameter bounds"
@@ -141,6 +152,7 @@ impl PriorPredictive {
         model: &Model,
         data: &DataEnv,
         prefix: Option<&ContinuationPrefix>,
+        last_numerical_err: &mut Option<String>,
         rng: &mut Substream,
     ) -> Result<Option<PriorPredictiveSample>, String> {
         let dim_sizes = resolve_dim_sizes(model, data).map_err(outcome_to_string)?;
@@ -201,6 +213,7 @@ impl PriorPredictive {
                     &mut values,
                     &mut drawn,
                     &mut unchecked,
+                    last_numerical_err,
                     rng,
                 )? {
                     return Ok(None);
@@ -282,20 +295,19 @@ impl PriorPredictive {
                 if latent {
                     check_prior_event(var, *family, &target)?;
                 }
-                let sampled = sample_modified(
+                let Some(sampled) = sample_prior_predictive_factor(
                     *family,
                     &arg_tensors,
-                    &target.event_shape(),
+                    Some(&target.event_shape()),
                     factor,
+                    latent,
                     &mut env,
+                    last_numerical_err,
                     rng,
-                )
-                .map_err(|e| {
-                    format!(
-                        "PriorPredictive sampling failed for {}: {e}",
-                        family.as_str()
-                    )
-                })?;
+                )?
+                else {
+                    return Ok(None);
+                };
 
                 if indices.len() != sampled.len() {
                     return Err(format!(
@@ -492,7 +504,7 @@ fn lockstep_group_end(model: &Model, start: usize, prefix: &ContinuationPrefix) 
 
 /// Runs a lockstep group of `Seq`-plated factors step-by-step in `flat` order so feedback
 /// like `z[t] <- y[t - 1]` and `y[t] <- z[t]` sees each newly simulated step immediately.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn run_lockstep_continuation_group(
     model: &Model,
     group: &[Factor],
@@ -500,6 +512,7 @@ fn run_lockstep_continuation_group(
     values: &mut BTreeMap<VarId, Vec<f64>>,
     drawn: &mut BTreeMap<VarId, Vec<bool>>,
     unchecked: &mut Vec<VarId>,
+    last_numerical_err: &mut Option<String>,
     rng: &mut Substream,
 ) -> Result<bool, String> {
     let plates = &group[0].plates;
@@ -572,20 +585,19 @@ fn run_lockstep_continuation_group(
             if latent {
                 check_prior_event(var, family, &target)?;
             }
-            let sampled = sample_modified(
+            let Some(sampled) = sample_prior_predictive_factor(
                 family,
                 &arg_tensors,
-                &target.event_shape(),
+                Some(&target.event_shape()),
                 factor,
+                latent,
                 env,
+                last_numerical_err,
                 rng,
-            )
-            .map_err(|e| {
-                format!(
-                    "PriorPredictive sampling failed for {}: {e}",
-                    family.as_str()
-                )
-            })?;
+            )?
+            else {
+                return Ok(false);
+            };
             if indices.len() != sampled.len() {
                 return Err(format!(
                     "`{}` draws {} values for the {} elements of its target in `{}`",
@@ -628,45 +640,174 @@ fn run_lockstep_continuation_group(
     Ok(true)
 }
 
-/// Draws one event of `factor`, honouring `| trunc(lo, hi)` by rejection.
+/// Samples one factor event inside [`PriorPredictive`].
 ///
+/// For untruncated latent draws, a numerical boundary/underflow error records
+/// `last_numerical_err` and returns `Ok(None)` so the caller rejects and retries the full
+/// joint attempt. Observed draws use capped per-event boundary redraws so rare rounding onto
+/// an open boundary (e.g. `beta(50, 0.05)`) does not fail simulation while genuinely
+/// unrepresentable distributions (e.g. `log_normal(-1000, 1)`) still return `Err`.
+#[allow(clippy::too_many_arguments)]
+fn sample_prior_predictive_factor(
+    family: DistFamily,
+    args: &[Tensor],
+    event_shape: Option<&[usize]>,
+    factor: &Factor,
+    latent: bool,
+    env: &mut EffectEnv<'_>,
+    last_numerical_err: &mut Option<String>,
+    rng: &mut Substream,
+) -> Result<Option<Vec<f64>>, String> {
+    let untruncated = factor
+        .modifier
+        .as_ref()
+        .and_then(DistModifier::trunc_bounds)
+        .is_none();
+    let res = if latent {
+        sample_modified_checked(family, args, event_shape, factor, env, rng)
+    } else {
+        sample_modified_with_redraw(family, args, event_shape, factor, env, rng)
+    };
+    match res {
+        Ok(draw) => Ok(Some(draw)),
+        Err(SampleError::Numerical(msg)) if latent && untruncated => {
+            *last_numerical_err = Some(msg);
+            Ok(None)
+        }
+        Err(e) => Err(format!(
+            "PriorPredictive sampling failed for {}: {}",
+            family.as_str(),
+            e.into_message()
+        )),
+    }
+}
+
+/// Draws one event of `factor`, honouring `| trunc(lo, hi)` by rejection, or by inversion of the
+/// CDF where the region is too improbable for that.
+///
+/// Untruncated draws apply a capped boundary redraw (`MAX_BOUNDARY_REDRAWS`) so occasional
+/// floating-point rounding onto an open support boundary does not fail prediction, while
+/// invalid parameters and genuinely unrepresentable distributions still return `Err`.
 /// `mi` and `weight` do not change what is drawn, and `cens` yields the uncensored value.
 pub(crate) fn sample_modified(
     family: DistFamily,
     args: &[Tensor],
-    event_shape: &[usize],
+    event_shape: Option<&[usize]>,
     factor: &Factor,
     env: &mut EffectEnv<'_>,
     rng: &mut Substream,
 ) -> Result<Vec<f64>, String> {
+    sample_modified_with_redraw(family, args, event_shape, factor, env, rng)
+        .map_err(SampleError::into_message)
+}
+
+/// Like [`sample_modified_checked`], using capped per-event boundary redraws when untruncated.
+fn sample_modified_with_redraw(
+    family: DistFamily,
+    args: &[Tensor],
+    event_shape: Option<&[usize]>,
+    factor: &Factor,
+    env: &mut EffectEnv<'_>,
+    rng: &mut Substream,
+) -> Result<Vec<f64>, SampleError> {
+    if factor
+        .modifier
+        .as_ref()
+        .and_then(DistModifier::trunc_bounds)
+        .is_none()
+    {
+        return sample_dist_with_redraw(family, args, event_shape, rng, factor.span);
+    }
+    sample_modified_checked(family, args, event_shape, factor, env, rng)
+}
+
+/// Like [`sample_modified`], preserving whether a failure came from invalid arguments/bounds or
+/// from numerical overflow/underflow/boundary rounding on valid parameters.
+pub(crate) fn sample_modified_checked(
+    family: DistFamily,
+    args: &[Tensor],
+    event_shape: Option<&[usize]>,
+    factor: &Factor,
+    env: &mut EffectEnv<'_>,
+    rng: &mut Substream,
+) -> Result<Vec<f64>, SampleError> {
     let Some(bounds) = factor
         .modifier
         .as_ref()
         .and_then(DistModifier::trunc_bounds)
     else {
-        return sample_dist(family, args, Some(event_shape), rng, factor.span);
+        return sample_dist_checked(family, args, event_shape, rng, factor.span);
     };
-    let mut bound = |expr: Option<ExprId>, open: f64| {
-        expr.map_or(Ok(open), |e| {
-            env.eval_expr(e)
-                .and_then(|t| t.to_scalar(factor.span))
-                .and_then(|s| s.as_f64(factor.span))
-                .map_err(outcome_to_string)
-        })
+    let mut eval_bound = |expr: Option<ExprId>, which: &str| -> Result<Option<f64>, SampleError> {
+        let Some(e) = expr else {
+            return Ok(None);
+        };
+        let value = env
+            .eval_expr(e)
+            .and_then(|t| t.to_scalar(factor.span))
+            .and_then(|s| s.as_f64(factor.span))
+            .map_err(|o| SampleError::Invalid(outcome_to_string(o)))?;
+        if !value.is_finite() {
+            return Err(SampleError::Invalid(format!(
+                "non-finite {which} truncation bound in `{}`: {value}",
+                family.as_str()
+            )));
+        }
+        Ok(Some(value))
     };
-    let (lo, hi) = (
-        bound(bounds.lo, f64::NEG_INFINITY)?,
-        bound(bounds.hi, f64::INFINITY)?,
-    );
+    let lo = eval_bound(bounds.lo, "lower")?;
+    let hi = eval_bound(bounds.hi, "upper")?;
+    if let (Some(a), Some(b)) = (lo, hi)
+        && a > b
+    {
+        return Err(SampleError::Invalid(format!(
+            "empty truncation interval `trunc({a}, {b})` in `{}`",
+            family.as_str()
+        )));
+    }
+    let in_interval = |v: f64| lo.is_none_or(|a| v >= a) && hi.is_none_or(|b| v <= b);
+    let mut numerical_err: Option<String> = None;
+    let mut inversion_tried = false;
     for _ in 0..MAX_PRIOR_ATTEMPTS {
-        let draw = sample_dist(family, args, Some(event_shape), rng, factor.span)?;
-        if draw.iter().all(|v| (lo..=hi).contains(v)) {
-            return Ok(draw);
+        match sample_dist_checked(family, args, event_shape, rng, factor.span) {
+            Ok(draw) => {
+                if draw.iter().all(|&v| in_interval(v)) {
+                    return Ok(draw);
+                }
+            }
+            Err(SampleError::Invalid(e)) => return Err(SampleError::Invalid(e)),
+            Err(SampleError::Numerical(e)) => {
+                numerical_err = Some(e);
+                if !inversion_tried {
+                    inversion_tried = true;
+                    match sample_truncated_by_inversion(family, args, (lo, hi), rng, factor.span) {
+                        InversionResult::Draw(draw) => return Ok(vec![draw]),
+                        InversionResult::Unreachable => {
+                            return Err(SampleError::Numerical(numerical_err.unwrap_or_default()));
+                        }
+                        InversionResult::Unsupported => {}
+                    }
+                }
+            }
         }
     }
-    Err(format!(
-        "none of {MAX_PRIOR_ATTEMPTS} draws lies inside `trunc({lo}, {hi})`"
-    ))
+    // The region may be far in a tail and still have a density, as when a posterior draw puts
+    // the location of a truncated likelihood well outside its bounds.
+    if !inversion_tried
+        && let InversionResult::Draw(draw) =
+            sample_truncated_by_inversion(family, args, (lo, hi), rng, factor.span)
+    {
+        return Ok(vec![draw]);
+    }
+    if let Some(err) = numerical_err {
+        return Err(SampleError::Numerical(err));
+    }
+    let fmt_bound = |b: Option<f64>| b.map_or_else(|| "_".to_owned(), |v| v.to_string());
+    Err(SampleError::Numerical(format!(
+        "none of {MAX_PRIOR_ATTEMPTS} draws lies inside `trunc({}, {})`",
+        fmt_bound(lo),
+        fmt_bound(hi),
+    )))
 }
 
 /// Output of the [`PointwiseLogLik`] effect handler for PSIS-LOO / WAIC.
@@ -856,7 +997,7 @@ impl Condition {
                 ..
             } => root_var_id(model, *value).is_none_or(|vid| !intervened_ids.contains(&vid)),
             FactorKind::Potential {
-                role: PotentialRole::Prior { target } | PotentialRole::FlatPrior { target },
+                role: PotentialRole::Prior { target, .. } | PotentialRole::FlatPrior { target },
                 ..
             } => !intervened_ids.contains(target),
             _ => true,
@@ -977,8 +1118,18 @@ pub(crate) fn operands(kind: &ExprKind) -> Vec<ExprId> {
 /// Whether any node reachable from `roots` satisfies `pred`, looking through the
 /// definitions of deterministic variables.
 pub fn any_reachable(model: &Model, roots: &[ExprId], pred: impl Fn(&ExprKind) -> bool) -> bool {
+    any_reachable_outside(model, roots, None, pred)
+}
+
+/// [`any_reachable`] over the paths that do not pass through `skip`.
+pub(crate) fn any_reachable_outside(
+    model: &Model,
+    roots: &[ExprId],
+    skip: Option<ExprId>,
+    pred: impl Fn(&ExprKind) -> bool,
+) -> bool {
     let mut stack = roots.to_vec();
-    let mut visited = BTreeSet::new();
+    let mut visited: BTreeSet<ExprId> = skip.into_iter().collect();
     while let Some(id) = stack.pop() {
         if !visited.insert(id) {
             continue;
@@ -1115,14 +1266,16 @@ impl<'a> EffectEnv<'a> {
 
     pub(crate) fn eval_expr(&mut self, expr_id: ExprId) -> Result<Tensor, Outcome> {
         let seed = self.rng_seed;
+        let model = self.ctx.model();
         self.ctx
             .eval_expr_with_kernel(expr_id, |call_id, kernel, args, plate_indices, site| {
-                rng_family(kernel)?;
+                let arity = rng_family(kernel)?.arity().min(args.len());
+                let step_key = plate_step_key(&own_scan_steps(model, call_id, plate_indices));
                 Some(eval_rng_call(
                     call_id,
                     kernel,
-                    args,
-                    plate_indices,
+                    &args[..arity],
+                    step_key,
                     seed,
                     site,
                 ))
@@ -1130,11 +1283,33 @@ impl<'a> EffectEnv<'a> {
     }
 }
 
-/// Deterministic 64-bit substream step key from the active plate/scan coordinates.
+/// The active coordinates of the scans that a `*_rng` call was written in (the step indices
+/// among its arguments, see [`ExprKind::Call`]), without those of scans that only read it.
+fn own_scan_steps(
+    model: &Model,
+    call: ExprId,
+    active: &BTreeMap<DimId, usize>,
+) -> BTreeMap<DimId, usize> {
+    let args = model
+        .exprs
+        .get(call)
+        .map_or_else(Vec::new, |node| operands(&node.kind));
+    args.into_iter()
+        .filter_map(|arg| match model.exprs.get(arg)?.kind {
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(dim),
+                ..
+            } => Some((dim, *active.get(&dim)?)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Deterministic 64-bit substream step key from scan coordinates.
 ///
-/// Returns `0` outside plates/scans (preserving single-stream call-site semantics for
-/// top-level `emit` quantities) and distinct mixed keys for every `(dim, coord)` tuple
-/// inside `scan`/`scan_all` or plates so repeated steps draw independent variates.
+/// Returns `0` outside scans (preserving single-stream call-site semantics for top-level
+/// `emit` quantities) and distinct mixed keys for every `(dim, coord)` tuple inside
+/// `scan`/`scan_all` so repeated steps draw independent variates.
 fn plate_step_key(plate_indices: &BTreeMap<DimId, usize>) -> u64 {
     if plate_indices.is_empty() {
         return 0;
@@ -1155,14 +1330,14 @@ fn plate_step_key(plate_indices: &BTreeMap<DimId, usize>) -> u64 {
 
 /// Draws `family_rng(args...)`, vectorized over the shared dimension of its arguments.
 ///
-/// The Philox substream is keyed by `(expr_id, plate_indices)`, so a random quantity that
-/// several emits refer to shares one value per posterior draw while each step of a `scan`
-/// or `scan_all` draws an independent variate.
+/// The Philox substream is keyed by `(expr_id, step_key)`, so a random quantity that several
+/// emits or scan steps refer to shares one value per posterior draw, while a call written
+/// inside a `scan` or `scan_all` draws an independent variate at each step.
 fn eval_rng_call(
     expr_id: ExprId,
     kernel: &str,
     args: &[Tensor],
-    plate_indices: &BTreeMap<DimId, usize>,
+    step_key: u64,
     rng_seed: Option<u64>,
     site: SourceSpan,
 ) -> Result<Tensor, Outcome> {
@@ -1184,7 +1359,6 @@ fn eval_rng_call(
             args.len()
         )));
     }
-    let step_key = plate_step_key(plate_indices);
     let mut rng = Substream::new(
         seed,
         PhaseDomain::StanGeneratedQuantities,
@@ -1199,7 +1373,8 @@ fn eval_rng_call(
             DistFamily::Categorical | DistFamily::CategoricalLogit | DistFamily::OrderedLogistic
         )
     {
-        let draw = sample_dist(family, args, None, &mut rng, site).map_err(fault)?;
+        let draw = sample_dist_with_redraw(family, args, None, &mut rng, site)
+            .map_err(|e| fault(e.into_message()))?;
         return Ok(if family.event_rank() == 0 {
             Tensor::from_f64(Vec::new(), Vec::new(), &draw)
         } else {
@@ -1225,7 +1400,10 @@ fn eval_rng_call(
             .iter()
             .map(|a| Tensor::scalar(a.data[if a.is_scalar() { 0 } else { idx }]))
             .collect();
-        out.extend(sample_dist(family, &elem, None, &mut rng, site).map_err(fault)?);
+        out.extend(
+            sample_dist_with_redraw(family, &elem, None, &mut rng, site)
+                .map_err(|e| fault(e.into_message()))?,
+        );
     }
     let (dims, shape) = shape_of.map_or_else(Default::default, |t| (t.dims, t.shape));
     Ok(Tensor::from_f64(dims, shape, &out))
@@ -1315,4 +1493,55 @@ pub(crate) fn draw_to_param_env(model: &Model, draw: &Draw, fallback: &ParamEnv)
         }
     }
     ParamEnv { reals, discrete }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numenomics_syntax::{ModuleRegistry, compile_source};
+
+    #[test]
+    fn lockstep_continuation_group_retries_vague_prior_and_redraws_observed_boundary() {
+        let src = r"
+model feedback[seq T](y: real[T]) {
+    plate t in T {
+        z[t]: positive ~ gamma(0.001, select(t > 0, 0.001 + 0.0 * y[t - 1], 0.001))
+    }
+    plate t in T {
+        observe y[t] ~ beta(50.0 + 0.0 * z[t], 0.05)
+    }
+}
+";
+        let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile");
+        let t_dim = model.dims.iter().find(|d| d.name == "T").expect("T dim").id;
+        let z_var = model.var_by_name("z").expect("z var").id;
+        let y_var = model.var_by_name("y").expect("y var").id;
+
+        let prefix = ContinuationPrefix {
+            prefix_dim_lens: BTreeMap::from([(t_dim, 2)]),
+            prefix_values: BTreeMap::from([(z_var, vec![1.0, 1.0]), (y_var, vec![0.9, 0.9])]),
+        };
+        assert!(
+            lockstep_group_end(&model, 0, &prefix).is_some(),
+            "model must enter run_lockstep_continuation_group"
+        );
+
+        let ext_data = DataEnv::new().with_dim("T", 4);
+        for seed in 0..100_u64 {
+            let sample = PriorPredictive::sample_continuation(&model, &ext_data, &prefix, seed)
+                .unwrap_or_else(|e| panic!("lockstep continuation failed on seed {seed}: {e}"));
+            let z = &sample.params.reals["z"];
+            let y = &sample.y_sim["y"];
+            assert_eq!(z.len(), 4);
+            assert_eq!(y.len(), 4);
+            assert!(
+                z.iter().all(|&v| v.is_finite() && v > 0.0),
+                "seed {seed}: invalid z={z:?}"
+            );
+            assert!(
+                y.iter().all(|&v| v.is_finite() && v > 0.0 && v < 1.0),
+                "seed {seed}: invalid y={y:?}"
+            );
+        }
+    }
 }

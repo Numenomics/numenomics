@@ -922,13 +922,18 @@ pub fn map_factor_exprs(factor: &Factor, f: &mut dyn FnMut(ExprId) -> ExprId) ->
             role,
         } => {
             *expr = f(*expr);
-            if let numenomics_model::PotentialRole::Observed { is_missing, value } = role {
-                if let Some(miss) = is_missing {
-                    *miss = f(*miss);
+            match role {
+                numenomics_model::PotentialRole::Observed { is_missing, value } => {
+                    if let Some(miss) = is_missing {
+                        *miss = f(*miss);
+                    }
+                    if let Some(val) = value {
+                        *val = f(*val);
+                    }
                 }
-                if let Some(val) = value {
-                    *val = f(*val);
-                }
+                numenomics_model::PotentialRole::Prior { value, .. } => *value = f(*value),
+                numenomics_model::PotentialRole::Raw
+                | numenomics_model::PotentialRole::FlatPrior { .. } => {}
             }
         }
     }
@@ -999,5 +1004,31 @@ fn map_linop(op: &mut LinOp, f: &mut dyn FnMut(ExprId) -> ExprId) {
                 map_linop(m, f);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numenomics_model::{FactorId, PotentialRole, SourceSpan};
+
+    #[test]
+    fn map_factor_exprs_renumbers_the_value_of_a_custom_prior() {
+        let factor = |expr, value| Factor {
+            id: FactorId(0),
+            plates: Vec::new(),
+            kind: FactorKind::Potential {
+                expr: ExprId(expr),
+                scope: vec![VarId(0)],
+                role: PotentialRole::Prior {
+                    target: VarId(0),
+                    value: ExprId(value),
+                },
+            },
+            modifier: None,
+            span: SourceSpan::SYNTHETIC,
+        };
+        let mapped = map_factor_exprs(&factor(7, 3), &mut |e| ExprId(e.0 + 10));
+        assert_eq!(mapped, factor(17, 13));
     }
 }

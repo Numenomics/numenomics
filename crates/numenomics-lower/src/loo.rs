@@ -30,13 +30,13 @@
 //! doubling, `(CJS_dist(1 / alpha) + CJS_dist(alpha)) / (2 log2(alpha))`, and `0.05` is the
 //! paper's threshold on that scale.
 
-use crate::effects::{PointwiseLogLik, any_reachable, is_ref_to};
+use crate::effects::{PointwiseLogLik, any_reachable_outside, is_ref_to};
 use crate::fit::{DrawColumns, NumFit, mean_and_sd};
 use numenomics_core::result::TailIndexOutcome;
 use numenomics_diag::psis::{TiedWeightsPolicy, compute_hz_psis};
 use numenomics_model::{
-    DistModifier, Factor, FactorId, FactorKind, FactorRole, Model, Outcome, PotentialRole, Support,
-    VarKind,
+    DistModifier, ExprId, Factor, FactorId, FactorKind, FactorRole, Model, Outcome, PotentialRole,
+    Support, VarKind,
 };
 use numenomics_passes::{
     BoundData, CertWitness, CompileOptions, HmmMarginalElimination, compile_plan,
@@ -1043,11 +1043,12 @@ fn exp_normalized_weights(log_weights: &[f64]) -> Vec<f64> {
 /// custom `dist`) whose hyperparameters involve no other parameter, a `flat()` prior, or a
 /// raw `potential` that touches no data.
 fn is_top_level_prior(model: &Model, factor: &Factor) -> bool {
-    let depends_on = |roots: &[_], kind: VarKind| {
-        any_reachable(model, roots, |k| {
+    let depends_on_outside = |roots: &[ExprId], skip: Option<ExprId>, kind: VarKind| {
+        any_reachable_outside(model, roots, skip, |k| {
             is_ref_to(k, |vid| model.var(vid).is_some_and(|v| v.kind == kind))
         })
     };
+    let depends_on = |roots: &[ExprId], kind| depends_on_outside(roots, None, kind);
     match &factor.kind {
         FactorKind::Dist {
             args,
@@ -1064,13 +1065,9 @@ fn is_top_level_prior(model: &Model, factor: &Factor) -> bool {
         } => true,
         FactorKind::Potential {
             expr,
-            role: PotentialRole::Prior { target },
+            role: PotentialRole::Prior { value, .. },
             ..
-        } => !any_reachable(model, &[*expr], |k| {
-            is_ref_to(k, |vid| {
-                vid != *target && model.var(vid).is_some_and(|v| v.kind == VarKind::Param)
-            })
-        }),
+        } => !depends_on_outside(&[*expr], Some(*value), VarKind::Param),
         FactorKind::Potential {
             expr,
             role: PotentialRole::Raw,

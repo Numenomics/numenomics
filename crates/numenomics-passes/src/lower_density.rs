@@ -6779,7 +6779,7 @@ fn collect_mi_guarded_data_vars(model: &Model) -> BTreeSet<VarId> {
                 collect_all_expr_vars(model, *expr, &mut unguarded_uses);
                 match role {
                     numenomics_model::PotentialRole::FlatPrior { target }
-                    | numenomics_model::PotentialRole::Prior { target } => {
+                    | numenomics_model::PotentialRole::Prior { target, .. } => {
                         unguarded_uses.insert(*target);
                     }
                     numenomics_model::PotentialRole::Observed { is_missing, value } => {

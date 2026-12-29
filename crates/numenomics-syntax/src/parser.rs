@@ -6,7 +6,8 @@ use crate::ast::{
     SupportSpec, TypeExpr, UnOp,
 };
 use crate::lexer::{LexError, Token, TokenKind, lex};
-use numenomics_model::{FileId, SourceSpan};
+use crate::lower::is_builtin_expr_fn_name;
+use numenomics_model::{DistFamily, FileId, SourceSpan};
 use thiserror::Error;
 
 /// Syntax error produced during lexing or parsing.
@@ -40,6 +41,16 @@ pub fn parse_file(source: &str, file_id: FileId) -> Result<SourceFile, ParseErro
         depth: 0,
     };
     parser.parse_source_file()
+}
+
+/// Error for a definition that every unqualified use would ignore in favour of the built-in.
+fn shadows_builtin(span: SourceSpan, keyword: &str, name: &str, what: &str) -> ParseError {
+    ParseError::Syntax {
+        span,
+        message: format!(
+            "`{keyword} {name}` has the name of a built-in {what}; choose another name, such as `my_{name}`"
+        ),
+    }
 }
 
 struct Parser {
@@ -166,7 +177,10 @@ impl Parser {
 
     fn parse_fn_def(&mut self) -> Result<FnDef, ParseError> {
         let kw = self.expect(&TokenKind::Fn, "`fn`")?;
-        let (name, _) = self.expect_ident("function name")?;
+        let (name, name_span) = self.expect_ident("function name")?;
+        if is_builtin_expr_fn_name(&name) {
+            return Err(shadows_builtin(name_span, "fn", &name, "function"));
+        }
         let params = self.parse_fn_params()?;
         let return_ty = if self.eat(&TokenKind::Arrow).is_some() {
             Some(self.parse_type_expr()?)
@@ -187,7 +201,10 @@ impl Parser {
 
     fn parse_dist_def(&mut self) -> Result<DistDef, ParseError> {
         let kw = self.expect(&TokenKind::Dist, "`dist`")?;
-        let (name, _) = self.expect_ident("distribution name")?;
+        let (name, name_span) = self.expect_ident("distribution name")?;
+        if name == "flat" || DistFamily::from_name(&name).is_some() {
+            return Err(shadows_builtin(name_span, "dist", &name, "distribution"));
+        }
         let params = self.parse_fn_params()?;
         self.expect(&TokenKind::Pipe, "`|`")?;
         let (value_var, _) = self.expect_ident("distribution value binder")?;

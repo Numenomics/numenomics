@@ -4,6 +4,7 @@
 mod effects_loo_priorsense_regression;
 mod issue_216_prior_predictive;
 mod issue_217_regressions;
+mod issue_269_270;
 mod model_comparison;
 mod numfit_contract;
 mod pass4_multi_obs_audit;

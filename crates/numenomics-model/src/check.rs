@@ -629,7 +629,7 @@ impl<'a> Checker<'a> {
                 ),
             );
         }
-        if let PotentialRole::Prior { target } | PotentialRole::FlatPrior { target } = role {
+        if let PotentialRole::Prior { target, .. } | PotentialRole::FlatPrior { target } = role {
             match self.model.var(target) {
                 None => {
                     self.err(
@@ -1654,6 +1654,9 @@ impl<'a> Checker<'a> {
         span: SourceSpan,
         active_plates: &[DimId],
     ) -> Ty {
+        if let Some(family) = kernel.strip_suffix("_rng").and_then(DistFamily::from_name) {
+            return self.infer_rng_call(kernel, family, args, span, active_plates);
+        }
         let arg_tys: Vec<Ty> = args
             .iter()
             .map(|&a| self.infer_expr(a, active_plates, false))
@@ -1682,26 +1685,53 @@ impl<'a> Checker<'a> {
         if let Some(density) = DensityKernel::from_name(kernel) {
             return self.infer_density_kernel_call(density, &arg_tys, stage, span);
         }
-        if let Some(family) = kernel.strip_suffix("_rng").and_then(DistFamily::from_name) {
-            if arg_tys.len() != family.arity() {
-                self.err(
-                    CheckErrorKind::InvalidDist,
-                    span,
-                    format!(
-                        "`{kernel}` expects {} argument(s), got {}",
-                        family.arity(),
-                        arg_tys.len()
-                    ),
-                );
-            }
-            return Ty::scalar_real(Stage::Draw);
-        }
         self.err(
             CheckErrorKind::UnknownRef,
             span,
             format!("unknown function or kernel `{kernel}`"),
         );
         Ty::scalar_real(stage)
+    }
+
+    /// Checks `family_rng(args..., steps...)`, where `steps` are the indices of the scans that
+    /// draw anew (see [`ExprKind::Call`]).
+    fn infer_rng_call(
+        &mut self,
+        kernel: &str,
+        family: DistFamily,
+        args: &[ExprId],
+        span: SourceSpan,
+        active_plates: &[DimId],
+    ) -> Ty {
+        let (args, steps) = args.split_at(family.arity().min(args.len()));
+        for &a in args {
+            self.infer_expr(a, active_plates, false);
+        }
+        let mut n_args = args.len();
+        for &step in steps {
+            self.infer_expr(step, active_plates, false);
+            let is_step = self.model.exprs.get(step).is_some_and(|n| {
+                matches!(
+                    n.kind,
+                    ExprKind::Atom {
+                        atom: Atom::PlateIndex(_),
+                        ..
+                    }
+                )
+            });
+            n_args += usize::from(!is_step);
+        }
+        if n_args != family.arity() {
+            self.err(
+                CheckErrorKind::InvalidDist,
+                span,
+                format!(
+                    "`{kernel}` expects {} argument(s), got {n_args}",
+                    family.arity()
+                ),
+            );
+        }
+        Ty::scalar_real(Stage::Draw)
     }
 
     #[allow(clippy::too_many_lines)]

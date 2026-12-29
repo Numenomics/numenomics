@@ -1933,7 +1933,11 @@ fn scalar_dist_lcdf_lccdf(
 }
 
 /// Evaluates `log(F(hi) - F(lo))` stably in log space, handling one-sided bounds.
-fn scalar_interval_log_prob(
+///
+/// # Errors
+/// Returns [`Outcome::OutsideSupport`] for an empty or impossible interval, and a fault for
+/// non-finite inputs or a family without a CDF.
+pub fn scalar_interval_log_prob(
     family: DistFamily,
     args: &[f64],
     lo: Option<f64>,

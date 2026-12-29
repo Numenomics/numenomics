@@ -577,9 +577,11 @@ fn direct_ir_conflicting_modifier_chain_is_rejected_by_check_model() {
 
 #[test]
 fn cauchit_inv_extreme_negative_tail_avoids_cancellation() {
+    // Use a flat prior so the log-density is purely `log(cauchit_inv(eta))` and is never
+    // masked by a huge `-0.5 * eta^2` prior term at `|eta| = 1e10..1e17`.
     let src = r"
 model cauchit_tail(y: real) {
-    eta ~ normal(0.0, 1.0)
+    eta ~ flat()
     observe y ~ bernoulli(cauchit_inv(eta))
 }
 ";
@@ -591,7 +593,9 @@ model cauchit_tail(y: real) {
     let post = ReducedPosterior::bind(plan, &bound).expect("bind");
     let mut ev = post.evaluator();
 
-    for eta in [-1e12, -1e15, -1e17] {
+    // -1e10, -1e14 and -1e16 are the points of #270, where `0.5 + atan(x) / pi` is off by
+    // 2e-7, 6e-3 and infinity.
+    for eta in [-1e10_f64, -1e12, -1e14, -1e15, -1e16, -1e17] {
         let q = [eta];
         let mut grad = [0.0];
         let Outcome::Finite(compiled_lp) = ev.value_grad(&q, &mut grad) else {
@@ -600,13 +604,19 @@ model cauchit_tail(y: real) {
         let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&model, &post, &data, &q) else {
             panic!("ref cauchit_inv({eta}) returned non-finite");
         };
+        let exact_lp = ((-1.0 / eta).atan() / std::f64::consts::PI).ln();
         assert!(
-            (compiled_lp - ref_lp).abs() < 1e-10 * (1.0 + ref_lp.abs()),
-            "eta={eta}: compiled={compiled_lp:.12} ref={ref_lp:.12}"
+            (compiled_lp - exact_lp).abs() < 1e-10,
+            "eta={eta}: compiled={compiled_lp:.12} exact={exact_lp:.12}"
         );
         assert!(
-            grad[0].is_finite(),
-            "eta={eta}: non-finite grad {}",
+            (compiled_lp - ref_lp).abs() < 1e-10,
+            "eta={eta}: compiled={compiled_lp:.12} ref={ref_lp:.12}"
+        );
+        let exact_grad = 1.0 / ((1.0 + eta * eta) * (-1.0 / eta).atan());
+        assert!(
+            grad[0].is_finite() && (grad[0] - exact_grad).abs() < 1e-10 * exact_grad.abs(),
+            "eta={eta}: compiled_grad={:.12e} exact_grad={exact_grad:.12e}",
             grad[0]
         );
     }

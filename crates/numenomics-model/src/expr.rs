@@ -739,7 +739,9 @@ pub enum ExprKind {
     Call {
         /// Registered kernel identifier.
         kernel: KernelId,
-        /// Argument expressions.
+        /// Argument expressions. In a `<dist>_rng` call, the [`Atom::PlateIndex`] of each `scan`
+        /// around the call follows them: the call draws anew at each step of these scans, and
+        /// keeps one value over the steps of any other scan that reads it.
         args: Vec<ExprId>,
     },
 }

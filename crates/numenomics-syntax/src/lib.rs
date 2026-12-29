@@ -1152,4 +1152,59 @@ model pong(x: real) {
             "expected recursive submodel cycle error, got: {err_m:?}"
         );
     }
+
+    /// #270: the built-in used to win silently, so `pow(t, 2.0)` was `t^2` instead of `t + 2`.
+    #[test]
+    fn definitions_named_like_a_builtin_are_refused() {
+        for name in [
+            "pow",
+            "exp",
+            "sum",
+            "select",
+            "zeros",
+            "rbf",
+            "diag",
+            "softmax",
+            "vec_like",
+            "normal_lpdf",
+            "normal_rng",
+            "ode_rk45_sir",
+        ] {
+            let src = format!(
+                "fn {name}(x, y) {{ x + y }}\nmodel m() {{\n    t ~ normal(0, 1)\n    potential(t) += {name}(t, 2.0)\n}}\n"
+            );
+            let err = compile_source(&src, &ModuleRegistry::new(), None).expect_err(name);
+            let CompileError::Parse(ParseError::Syntax { span, message }) = err else {
+                panic!("expected a parse error for `fn {name}`, got {err:?}");
+            };
+            assert!(
+                message.contains(&format!("`fn {name}`")) && message.contains("built-in"),
+                "{message}"
+            );
+            assert_eq!(&src[span.start as usize..span.end as usize], name);
+        }
+        for name in ["normal", "kumaraswamy", "flat"] {
+            let src = format!("dist {name}(m) |y| {{ -(y - m)^2 }}\n");
+            let err = parse_file(&src, FileId(0)).expect_err(name).to_string();
+            assert!(
+                err.contains(&format!("`dist {name}`")) && err.contains("built-in"),
+                "{err}"
+            );
+        }
+    }
+
+    /// A `fn` and a `dist` live in different namespaces, and `model` names never shadow.
+    #[test]
+    fn definitions_that_no_builtin_hides_are_accepted() {
+        let src = r"
+fn beta(x) { 2 * x }
+dist exp(r) |y| { log(r) - r * y }
+model m(y: real) {
+    t: positive ~ exp(1.5)
+    observe y ~ normal(beta(t), 1)
+}
+";
+        let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile");
+        assert_eq!(model.factors.len(), 2);
+    }
 }

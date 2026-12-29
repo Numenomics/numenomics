@@ -430,6 +430,9 @@ pub enum PotentialRole {
     Prior {
         /// Parameter sampled from the custom distribution.
         target: VarId,
+        /// Sampled value (`x[t]` in `x[t] ~ my_dist(...)`). Any other reference to `target`
+        /// in the potential, such as `x[t - 1]`, comes from a hyperparameter.
+        value: ExprId,
     },
     /// Custom `dist` observation (`observe y ~ my_dist(args...)`) lowered to a potential.
     Observed {
@@ -452,9 +455,10 @@ impl PotentialRole {
                 enc.write_tag(1);
                 enc.write_u32(target.0);
             }
-            Self::Prior { target } => {
+            Self::Prior { target, value } => {
                 enc.write_tag(2);
                 enc.write_u32(target.0);
+                enc.write_u32(value.0);
             }
             Self::Observed { is_missing, value } => {
                 enc.write_tag(3);
