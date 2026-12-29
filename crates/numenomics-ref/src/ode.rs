@@ -41,8 +41,9 @@ const TRBDF2_MAX_STEPS: usize = 200_000;
 /// (or `(y0, t0, ts, theta, rtol, atol, max_steps)` for `ode_rk45_lotka_volterra`).
 ///
 /// # Errors
-/// Returns [`Outcome::Fault`] on invalid argument shapes, invalid tolerances, non-increasing `ts`,
-/// non-finite values, domain singularities, or step-limit exhaustion.
+/// Returns [`Outcome::Fault`] on invalid argument shapes, invalid tolerances, invalid `ts`
+/// (`ts` empty, `ts[0] <= t0`, or decreasing `ts`), non-finite values, domain singularities, or
+/// step-limit exhaustion.
 pub fn eval_ode_kernel(kernel: &str, args: &[Tensor], site: SourceSpan) -> Result<Tensor, Outcome> {
     eval_ode_kernel_with_active(kernel, args, [false, false], site)
 }
@@ -51,8 +52,9 @@ pub fn eval_ode_kernel(kernel: &str, args: &[Tensor], site: SourceSpan) -> Resul
 /// `[y0_active, theta_active]` matching Boost.Odeint / Stan coupled error control.
 ///
 /// # Errors
-/// Returns [`Outcome::Fault`] on invalid argument shapes, invalid tolerances, non-increasing `ts`,
-/// non-finite values, domain singularities, or step-limit exhaustion.
+/// Returns [`Outcome::Fault`] on invalid argument shapes, invalid tolerances, invalid `ts`
+/// (`ts` empty, `ts[0] <= t0`, or decreasing `ts`), non-finite values, domain singularities, or
+/// step-limit exhaustion.
 #[allow(clippy::too_many_lines)]
 pub fn eval_ode_kernel_with_active(
     kernel: &str,
@@ -329,26 +331,60 @@ pub(crate) fn validate_time_grid(t0: f64, ts: &[f64], site: SourceSpan) -> Resul
     if !t0.is_finite() {
         return Err(Outcome::Fault {
             site,
-            kind: FaultKind::NaN,
+            kind: if t0.is_nan() {
+                FaultKind::NaN
+            } else {
+                FaultKind::Infinity
+            },
             message: "non-finite initial time t0".into(),
         });
     }
-    let mut prev = t0;
-    for (i, &t) in ts.iter().enumerate() {
+    let Some(&first) = ts.first() else {
+        return Err(Outcome::Fault {
+            site,
+            kind: FaultKind::DomainError,
+            message: "ODE output times `ts` must be non-empty".into(),
+        });
+    };
+    if !first.is_finite() {
+        return Err(Outcome::Fault {
+            site,
+            kind: if first.is_nan() {
+                FaultKind::NaN
+            } else {
+                FaultKind::Infinity
+            },
+            message: "non-finite output time ts[0]".into(),
+        });
+    }
+    if first <= t0 {
+        return Err(Outcome::Fault {
+            site,
+            kind: FaultKind::DomainError,
+            message: format!(
+                "ODE output times `ts` must satisfy ts[0] > t0 and ts[i] >= ts[i - 1] (got ts[0]={first}, t0={t0})"
+            ),
+        });
+    }
+    let mut prev = first;
+    for (i, &t) in ts.iter().enumerate().skip(1) {
         if !t.is_finite() {
             return Err(Outcome::Fault {
                 site,
-                kind: FaultKind::NaN,
+                kind: if t.is_nan() {
+                    FaultKind::NaN
+                } else {
+                    FaultKind::Infinity
+                },
                 message: format!("non-finite output time ts[{i}]"),
             });
         }
-        let invalid = if i == 0 { t < prev } else { t <= prev };
-        if invalid {
+        if t < prev {
             return Err(Outcome::Fault {
                 site,
                 kind: FaultKind::DomainError,
                 message: format!(
-                    "ODE output times `ts` must be strictly increasing and >= t0 (got ts[{i}]={t}, prev={prev})"
+                    "ODE output times `ts` must satisfy ts[0] > t0 and ts[i] >= ts[i - 1] (got ts[{i}]={t}, prev={prev})"
                 ),
             });
         }

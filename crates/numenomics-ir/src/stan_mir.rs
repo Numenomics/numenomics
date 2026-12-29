@@ -2295,7 +2295,10 @@ impl Exec {
             let (kind, shape, _) = self.sized_type(cst)?;
             let replicated = Self::data_dependent_extent(cst);
             if let Some(c) = Curved::of(tr)
-                && (self.density_only || matches!(c, Curved::Simplex | Curved::CholeskyCorr))
+                && (self.density_only
+                    || c == Curved::CholeskyCorr
+                    || (c == Curved::Simplex
+                        && shape.first().copied().unwrap_or(0) <= density::MAX_STRUCTURAL_SIMPLEX))
             {
                 let n = c.unconstrained_len(kind, &shape)?;
                 let real = VarType::Continuous;

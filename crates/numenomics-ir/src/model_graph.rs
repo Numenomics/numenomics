@@ -519,10 +519,11 @@ pub struct ModelGraph {
     pub hoisted_linear_predictors: usize,
     /// Underlying typed factor graph.
     pub graph: FactorGraph,
-    /// Cached direct compilation outcome of [`Self::graph`] for unpeeled audit when populated
-    /// by [`Self::from_lifted_factor_graph`].
+    /// Lazily cached direct compilation outcome of [`Self::graph`] for unpeeled density
+    /// evaluation and audit. Deferred via [`OnceLock`] so constructing a [`ModelGraph`]
+    /// skips `CompiledDensity::compile` unless the unpeeled density is actually requested.
     #[serde(skip)]
-    graph_compiled_density: Option<Result<CompiledDensity, String>>,
+    graph_compiled_density: Arc<OnceLock<Result<CompiledDensity, String>>>,
     /// Lazily compiled density from the model source, where [`Self::graph`] is not the
     /// complete density in the original coordinates.
     #[serde(skip)]
@@ -657,16 +658,10 @@ impl ModelGraph {
                         .into(),
                 )
             });
-        } else {
-            // Compile directly from `mg.graph` without any oracle-cloning fallback so audit
-            // failures or uncompilable graphs are explicitly surfaced as `Unverified`.
-            let direct = if mg.graph.factors().is_empty() {
-                Err("a model without factors".into())
-            } else {
-                CompiledDensity::compile(&mg.graph)
-            };
-            mg.graph_compiled_density = Some(direct);
         }
+        // When `has_peel` is false, leave `mg.graph_compiled_density` uninitialized so
+        // `compile_density()` compiles strictly from `mg.graph` lazily on first demand
+        // (via `OnceLock`) without any oracle-cloning fallback.
         mg
     }
 
@@ -700,7 +695,7 @@ impl ModelGraph {
             has_log_sum_exp: false,
             hoisted_linear_predictors,
             graph,
-            graph_compiled_density: None,
+            graph_compiled_density: Arc::new(OnceLock::new()),
             source_density: None,
             peeled_source_density: None,
             peeled_density_from_graph: false,
@@ -756,12 +751,16 @@ impl ModelGraph {
             if self.requires_affine_peel
                 || self.graph.factors().is_empty()
                 || self.graph.has_opaque()
+                || !self.graph.blocks().iter().all(|b| b.ty.is_elementwise())
             {
                 return DensityAuditProvenance::Unverified;
             }
-            match &self.graph_compiled_density {
-                Some(Ok(_)) | None => DensityAuditProvenance::DirectFromGraph,
-                Some(Err(_)) => DensityAuditProvenance::Unverified,
+            match self
+                .graph_compiled_density
+                .get_or_init(|| CompiledDensity::compile(&self.graph))
+            {
+                Ok(_) => DensityAuditProvenance::DirectFromGraph,
+                Err(_) => DensityAuditProvenance::Unverified,
             }
         }
     }
@@ -786,11 +785,16 @@ impl ModelGraph {
                 "unpeeled density unavailable: ModelGraph::graph is in post-affine-peel coordinates"
                     .into(),
             ),
-            None => match &self.graph_compiled_density {
-                Some(res) => res.clone(),
-                None if self.graph.factors().is_empty() => Err("a model without factors".into()),
-                None => CompiledDensity::compile(&self.graph),
-            },
+            None => self
+                .graph_compiled_density
+                .get_or_init(|| {
+                    if self.graph.factors().is_empty() {
+                        Err("a model without factors".into())
+                    } else {
+                        CompiledDensity::compile(&self.graph)
+                    }
+                })
+                .clone(),
         }
     }
 
@@ -4594,7 +4598,8 @@ mod tests {
             g
         };
 
-        // 1. No affine peel -> closure is never invoked.
+        // 1. No affine peel -> closure is never invoked AND unpeeled graph compilation is
+        //    deferred lazily via `OnceLock` until `compile_density()` is requested.
         let calls = AtomicUsize::new(0);
         let mg_no_peel =
             ModelGraph::from_lifted_factor_graph("num", make_direct_graph(), None, false, || {
@@ -4603,6 +4608,55 @@ mod tests {
             });
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(mg_no_peel.compile_peeled_density().is_none());
+        assert!(
+            mg_no_peel.graph_compiled_density.get().is_none(),
+            "unpeeled graph density must NOT be compiled eagerly in from_lifted_factor_graph"
+        );
+        let mg_no_peel_clone = mg_no_peel.clone();
+        assert_eq!(
+            mg_no_peel.density_audit_provenance(false),
+            DensityAuditProvenance::DirectFromGraph
+        );
+        assert!(
+            mg_no_peel.graph_compiled_density.get().is_some(),
+            "density_audit_provenance(false) lazily populates the OnceLock cache"
+        );
+        assert!(
+            mg_no_peel_clone.graph_compiled_density.get().is_some(),
+            "clones share the lazily compiled OnceLock entry"
+        );
+        assert!(mg_no_peel.compile_density().is_ok());
+
+        // Non-elementwise block graph (Ordered) reports Unverified without compiling.
+        let mut g_ordered = FactorGraph::new();
+        let ord = g_ordered
+            .add_block(
+                "ord",
+                VarType::Constrained(SupportConstraint::Ordered),
+                &[2],
+                false,
+            )
+            .unwrap();
+        let o0 = g_ordered.var(ord, 0);
+        g_ordered
+            .add_factor("p0", FactorKind::StdNormal, &[o0])
+            .unwrap();
+        let mg_ordered =
+            ModelGraph::from_lifted_factor_graph("num", g_ordered, None, false, || None);
+        assert!(mg_ordered.graph_compiled_density.get().is_none());
+        assert_eq!(
+            mg_ordered.density_audit_provenance(false),
+            DensityAuditProvenance::Unverified
+        );
+        assert!(
+            mg_ordered.graph_compiled_density.get().is_none(),
+            "non-elementwise block short-circuits to Unverified without invoking compiler"
+        );
+        assert!(mg_ordered.compile_density().is_err());
+        assert_eq!(
+            mg_ordered.density_audit_provenance(false),
+            DensityAuditProvenance::Unverified
+        );
 
         // 2. Affine peel + direct-compilable graph -> closure is NOT invoked.
         let calls = AtomicUsize::new(0);

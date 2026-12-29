@@ -1191,6 +1191,132 @@ fn p0_3_stage0_declines_separate_source_density_with_inconsistent_graph() {
 }
 
 #[test]
+fn strict_certified_lift_withholds_inconsistent_graph_transforms_and_samples_cleanly() {
+    // Pairing a correct `source_density` with an inconsistent `ModelGraph::graph` (same dim and
+    // genuine structural certificates: funnel edges + Schur block, but wrong observations `y=50`)
+    // under `require_certified_lift = true` MUST emit the `"withheld"` diagnostic note, activate
+    // ZERO graph-derived structural transforms, and still sample the true `good_graph` target cleanly.
+    let good_graph = build_accel_gp(24, 6, 901);
+
+    let mut bad_graph = FactorGraph::new();
+    let pos = VarType::Constrained(SupportConstraint::LowerBound(0.0));
+    let sigma_y = bad_graph
+        .add_block("sigma_y", pos.clone(), &[], false)
+        .unwrap();
+    let sigma_w = bad_graph.add_block("sigma_w", pos, &[], false).unwrap();
+    let w = bad_graph
+        .add_block("w", VarType::Continuous, &[6], false)
+        .unwrap();
+    bad_graph
+        .add_factor(
+            "sy_p",
+            FactorKind::Normal,
+            &[bad_graph.var(sigma_y, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+    bad_graph
+        .add_factor(
+            "sw_p",
+            FactorKind::Normal,
+            &[bad_graph.var(sigma_w, 0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .unwrap();
+    for k in 0..6 {
+        bad_graph
+            .add_factor(
+                format!("w_p[{k}]"),
+                FactorKind::Normal,
+                &[
+                    bad_graph.var(w, k),
+                    Expr::c(50.0),
+                    bad_graph.var(sigma_w, 0),
+                ],
+            )
+            .unwrap();
+    }
+    let mut args: Vec<Expr> = (0..6).map(|k| bad_graph.var(w, k)).collect();
+    args.push(bad_graph.var(sigma_y, 0));
+    let mut design = vec![0.0; 24 * 6];
+    for r in 0..24 {
+        design[r * 6 + (r % 6)] = 1.0;
+    }
+    bad_graph
+        .add_factor(
+            "y_lik",
+            FactorKind::LinearGaussian(Box::new(LinearGaussianSpec {
+                y: vec![50.0; 24],
+                design,
+                n: 24,
+                p: 6,
+                offset: OffsetKind::None,
+                noise: NoiseKind::SharedSigma,
+                hoisted: None,
+            })),
+            &args,
+        )
+        .unwrap();
+
+    let good_compiled = CompiledDensity::compile(&good_graph).unwrap();
+    let mg = ModelGraph::from_factor_graph("test", bad_graph).with_source_density(good_compiled);
+    assert!(
+        !mg.compiled_density_from_graph(false),
+        "separate source_density must not claim DirectFromGraph provenance"
+    );
+    assert!(
+        !mg.funnel_edges.is_empty() || !mg.schur_blocks.is_empty(),
+        "test fixture bad_graph must expose structural transforms so withholding is non-vacuous"
+    );
+
+    let target = FactorGraphTarget {
+        graph: good_graph.clone(),
+    };
+    let cfg = V06RunConfig {
+        n_chains: 2,
+        draws_per_chain: 40,
+        seed: 42,
+        parallel_chains: false,
+        require_certified_lift: true,
+        enable_whitebox_funnel: true,
+        enable_whitebox_schur: true,
+        ..V06RunConfig::default()
+    };
+    let out = run_cascade_v06_with_model(&target, Some(&mg), &cfg);
+    assert!(
+        !out.abstained,
+        "inconsistent graph under require_certified_lift must still sample cleanly: {:?}",
+        out.abstain_reason
+    );
+    assert!(
+        out.diagnostics.notes.iter().any(|n| n.contains("withheld")),
+        "expected 'withheld' diagnostic note for inconsistent graph under require_certified_lift, got {:?}",
+        out.diagnostics.notes
+    );
+    assert!(
+        !has_stage0_note(&out.diagnostics.notes),
+        "Stage-0 must not activate on inconsistent graph: {:?}",
+        out.diagnostics.notes
+    );
+    assert!(
+        !out.diagnostics.whitebox_active
+            && !out.diagnostics.whitebox_affine_peeled
+            && out.diagnostics.whitebox_funnel_edges == 0
+            && out.diagnostics.whitebox_group_whitened == 0
+            && out.diagnostics.whitebox_schur_eliminated == 0,
+        "zero graph-derived structural transforms may activate when withheld: {:?}",
+        out.diagnostics
+    );
+    // Posterior draws must track `good_graph` (near 0), NOT `bad_graph` (50.0).
+    let (mean, _) = posterior_mean_sd(&out.chains);
+    for k in 2..8 {
+        assert!(
+            mean[k].abs() < 5.0,
+            "coord {k} mean = {} looks like bad_graph (50.0) instead of good_graph!",
+            mean[k]
+        );
+    }
+}
+
+#[test]
 fn p0_3_stage0_huge_1e8_constant_offset_parity() {
     let graph = build_accel_gp(24, 6, 902);
     let mg = ModelGraph::from_factor_graph("test", graph.clone());

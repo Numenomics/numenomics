@@ -1,7 +1,8 @@
 //! What only a density lift ([`lift_density`](super::lift_density)) lowers: operations and
 //! parameter transforms whose results are numbers to compute, not structure to analyse.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 
 use crate::array_map::{ArrayMap, CmpOp, CondBranch, ConstMatrix, packed};
 use crate::compiled_density::DensityBuilder;
@@ -20,6 +21,85 @@ const MIN_PRODUCT: usize = 64;
 /// Up to this dimension a multivariate normal is written out as conditional normals, which
 /// batches over many small observations.
 const MAX_CONDITIONALS: usize = 8;
+/// Up to this dimension `Curved::Simplex` is lowered inline into structural `FactorGraph`
+/// expressions (exact Stan 2.37+ ILR). Larger simplexes (`K > MAX_STRUCTURAL_SIMPLEX`) fall
+/// back in structural mode to a compact `SupportConstraint::Simplex` block so `N` per-element
+/// factors never replicate an `O(K)` `log_sum_exp` DAG `N` times (`O(N * K)`), while
+/// density-only lowering (`Prepared::into_density`) stays uncapped with exact `< 1e-12` parity.
+pub(super) const MAX_STRUCTURAL_SIMPLEX: usize = 64;
+
+/// Structural equality over two `Expr` slices with `Arc::ptr_eq` fast path and iterative
+/// DAG memoization (`O(|DAG|)` instead of cubic/quadratic unmemoized tree comparison on
+/// shared structural expressions such as `Curved::Simplex` transforms).
+#[allow(clippy::float_cmp)]
+fn expr_slice_same_dag(a: &[Expr], b: &[Expr]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut seen: HashSet<(*const Expr, *const Expr)> = HashSet::new();
+    let mut stack: Vec<(&Expr, &Expr)> = Vec::new();
+    for (ea, eb) in a.iter().zip(b) {
+        match (ea, eb) {
+            (Expr::Slot(x), Expr::Slot(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (Expr::Const(x), Expr::Const(y)) => {
+                if x != y {
+                    return false;
+                }
+            }
+            (Expr::Hole, Expr::Hole) => {}
+            (Expr::Un(op1, x), Expr::Un(op2, y)) => {
+                if op1 != op2 {
+                    return false;
+                }
+                if !Arc::ptr_eq(x, y) {
+                    stack.push((x, y));
+                }
+            }
+            (Expr::Bin(op1, x1, y1), Expr::Bin(op2, x2, y2)) => {
+                if op1 != op2 {
+                    return false;
+                }
+                if !Arc::ptr_eq(x1, x2) {
+                    stack.push((x1, x2));
+                }
+                if !Arc::ptr_eq(y1, y2) {
+                    stack.push((y1, y2));
+                }
+            }
+            _ => return false,
+        }
+    }
+    while let Some((ea, eb)) = stack.pop() {
+        let pair = (std::ptr::from_ref(ea), std::ptr::from_ref(eb));
+        if !seen.insert(pair) {
+            continue;
+        }
+        match (ea, eb) {
+            (Expr::Slot(x), Expr::Slot(y)) if x == y => {}
+            (Expr::Const(x), Expr::Const(y)) if x == y => {}
+            (Expr::Hole, Expr::Hole) => {}
+            (Expr::Un(op1, x), Expr::Un(op2, y)) if op1 == op2 => {
+                if !Arc::ptr_eq(x, y) {
+                    stack.push((x, y));
+                }
+            }
+            (Expr::Bin(op1, x1, y1), Expr::Bin(op2, x2, y2)) if op1 == op2 => {
+                if !Arc::ptr_eq(x1, x2) {
+                    stack.push((x1, x2));
+                }
+                if !Arc::ptr_eq(y1, y2) {
+                    stack.push((y1, y2));
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
 
 /// Parameter transforms that mix coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -743,7 +823,7 @@ impl Exec {
                 let (_, logs) = self
                     .simplex_logs
                     .iter()
-                    .find(|(p, _)| *p == phi.data)
+                    .find(|(p, _)| expr_slice_same_dag(p, &phi.data))
                     .ok_or_else(|| unsupported("Dirichlet on a non-parameter simplex"))?;
                 let lp = sum_e(
                     alpha

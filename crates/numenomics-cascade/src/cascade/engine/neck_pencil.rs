@@ -4909,7 +4909,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_rejects_multi_likelihood_blocks_before_isolating_all_drivers() {
+    fn rejects_pure_multi_likelihood_blocks_after_screening_all_drivers() {
         // 6 independent likelihood-dominated scale blocks (rank 6 each, `kappa / n ≈ 1.0`,
         // zero `-n * t` normalizer). Per-driver screening caches orthogonal 1-driver rejections
         // without aborting discovery early and rejects cleanly after all drivers are checked.
@@ -4986,15 +4986,18 @@ mod tests {
 
     #[test]
     fn likelihood_first_multi_block_still_discovers_and_admits_prior_funnel() {
-        // Regression guard: 3 likelihood-dominated blocks (larger driver spread so they are
-        // discovered FIRST in ray rounds) + 1 genuine centered prior funnel block (rank 8).
-        // Must NOT abort discovery after 2 rejected likelihood blocks: all likelihood blocks
-        // must be rejected (kappa/n >= 0.5) AND the genuine prior funnel block must still be
-        // discovered and admitted!
+        // Regression guard against early likelihood-block abort:
+        // 3 likelihood-dominated blocks (rank 8, driver SD 0.7 -> higher rank dominates early
+        // ray discovery so >= 2 likelihood blocks are screened FIRST) + 1 genuine centered
+        // scale-prior funnel block (rank 5, driver SD 1.2), verified across multiple seeds.
+        // Every seed must reject the likelihood blocks (kappa/n >= 0.5) AND still discover and
+        // admit the genuine prior funnel block (kappa/n < 0.25, rank 5).
         let n_lik = 3_usize;
-        let rank_l = 6_usize;
-        let rank_p = 8_usize;
+        let rank_l = 8_usize;
+        let rank_p = 5_usize;
         let nb = 2_usize;
+        let lik_drv_sd = 0.7_f64;
+        let prior_drv_sd = 1.2_f64;
         let lik_children = n_lik * rank_l;
         let prior_off = lik_children;
         let comp_off = prior_off + rank_p;
@@ -5006,6 +5009,7 @@ mod tests {
             let mut lp = 0.0_f64;
             let mut g = vec![0.0_f64; d];
             // 3 likelihood-dominated blocks (no `-rank_l * t` prior normalizer; kappa/n ≈ 1.0).
+            let lik_var = lik_drv_sd * lik_drv_sd;
             for b in 0..n_lik {
                 let off = b * rank_l;
                 let t = u[lik_drv_off + b];
@@ -5020,8 +5024,8 @@ mod tests {
                     lp -= 0.5 * (w + 1.0) * r * r;
                     g[off + j] = -(w + 1.0) * r;
                 }
-                lp -= 0.5 * t * t;
-                g[lik_drv_off + b] = w * q - t;
+                lp -= 0.5 * t * t / lik_var;
+                g[lik_drv_off + b] = w * q - t / lik_var;
             }
             // 1 genuine centered scale-prior funnel block (`-rank_p * tp`, kappa/n ≈ 0.0).
             let tp = u[prior_drv_idx];
@@ -5036,9 +5040,10 @@ mod tests {
                 lp -= 0.01 * x * x;
                 g[prior_off + j] = -wp * x - 0.02 * x;
             }
+            let prior_var = prior_drv_sd * prior_drv_sd;
             let tp_c = tp + 0.5;
-            lp += -(rank_p as f64) * tp - 0.5 * wp * qp - 0.5 * (tp_c / 0.9).powi(2);
-            g[prior_drv_idx] = -(rank_p as f64) + wp * qp - tp_c / (0.9 * 0.9);
+            lp += -(rank_p as f64) * tp - 0.5 * wp * qp - 0.5 * tp_c * tp_c / prior_var;
+            g[prior_drv_idx] = -(rank_p as f64) + wp * qp - tp_c / prior_var;
 
             for j in 0..nb {
                 let c = u[comp_off + j];
@@ -5052,60 +5057,93 @@ mod tests {
             }
         };
 
-        let mut rng = Substream::new(0x7777_8888, PhaseDomain::Pilot, 0x7E57_0105, 0);
-        let mut zs = Vec::with_capacity(64);
-        let mut gs = Vec::with_capacity(64);
-        for _ in 0..64 {
-            let mut u = vec![0.0_f64; d];
-            for b in 0..n_lik {
-                let t = rng.normal_f64();
-                let w = (-2.0 * t).exp();
-                let sd = (1.0 / (w + 1.0)).sqrt();
-                u[lik_drv_off + b] = t;
-                for j in 0..rank_l {
-                    u[b * rank_l + j] = sd * rng.normal_f64();
+        let seeds = [
+            0x7777_8888_u64,
+            0x1234_5678,
+            0xDEAD_BEEF,
+            0xCAFE_BABE,
+            0x9E37_79B9,
+        ];
+        let mut seeds_with_two_lik_before_prior = 0_usize;
+        for &seed in &seeds {
+            let mut rng = Substream::new(seed, PhaseDomain::Pilot, 0x7E57_0105, 0);
+            let mut zs = Vec::with_capacity(64);
+            let mut gs = Vec::with_capacity(64);
+            for _ in 0..64 {
+                let mut u = vec![0.0_f64; d];
+                for b in 0..n_lik {
+                    let t = lik_drv_sd * rng.normal_f64();
+                    let w = (-2.0 * t).exp();
+                    let sd = (1.0 / (w + 1.0)).sqrt();
+                    u[lik_drv_off + b] = t;
+                    for j in 0..rank_l {
+                        u[b * rank_l + j] = sd * rng.normal_f64();
+                    }
+                }
+                let tp = -0.5 + prior_drv_sd * rng.normal_f64();
+                let wp = (-2.0 * tp).exp();
+                let sp = (1.0 / (wp + 0.02)).sqrt();
+                u[prior_drv_idx] = tp;
+                for j in 0..rank_p {
+                    u[prior_off + j] = sp * rng.normal_f64();
+                }
+                for j in 0..nb {
+                    u[comp_off + j] = rng.normal_f64();
+                }
+                let (_, g) = eval_mixed(&u).unwrap();
+                zs.push(u);
+                gs.push(g);
+            }
+
+            let cfg = NeckPencilConfig {
+                seed,
+                ..NeckPencilConfig::default()
+            };
+            let (opt, diag) =
+                NeckPencilTransport::discover_and_fit_with_config(&zs, &gs, &cfg, &eval_mixed);
+            assert!(
+                opt.is_some() && diag.active,
+                "seed={seed:#x}: prior funnel block must still be discovered and admitted after >= 2 likelihood blocks: {diag:?}"
+            );
+            assert_eq!(
+                diag.n_drivers, 1,
+                "seed={seed:#x}: must admit only the 1 genuine prior funnel block: {diag:?}"
+            );
+            assert_eq!(diag.child_ranks, vec![rank_p], "seed={seed:#x}");
+            let admitted_rate = diag
+                .max_neck_mass_rate_observed
+                .expect("must record admitted prior block kappa/n");
+            assert!(
+                admitted_rate < 0.25,
+                "seed={seed:#x}: admitted block should be the prior block (kappa/n ≈ 0), got {admitted_rate:.4}"
+            );
+            let n_rejected_lik = diag
+                .candidate_neck_mass_rates
+                .iter()
+                .filter(|&&r| r >= 0.5)
+                .count();
+            assert!(
+                n_rejected_lik >= 2,
+                "seed={seed:#x}: expected >= 2 likelihood blocks discovered and rejected alongside the admitted prior block, got {:?}",
+                diag.candidate_neck_mass_rates
+            );
+            if let Some(prior_pos) = diag
+                .candidate_neck_mass_rates
+                .iter()
+                .position(|&r| r < 0.25)
+            {
+                let lik_before_prior = diag.candidate_neck_mass_rates[..prior_pos]
+                    .iter()
+                    .filter(|&&r| r >= 0.5)
+                    .count();
+                if lik_before_prior >= 2 {
+                    seeds_with_two_lik_before_prior += 1;
                 }
             }
-            let tp = -0.5 + 0.9 * rng.normal_f64();
-            let sp = tp.exp();
-            u[prior_drv_idx] = tp;
-            for j in 0..rank_p {
-                u[prior_off + j] = sp * rng.normal_f64();
-            }
-            for j in 0..nb {
-                u[comp_off + j] = rng.normal_f64();
-            }
-            let (_, g) = eval_mixed(&u).unwrap();
-            zs.push(u);
-            gs.push(g);
         }
-
-        let (opt, diag) = NeckPencilTransport::discover_and_fit(&zs, &gs, &eval_mixed);
         assert!(
-            opt.is_some() && diag.active,
-            "prior funnel block must still be discovered and admitted after >= 2 likelihood blocks: {diag:?}"
-        );
-        assert_eq!(
-            diag.n_drivers, 1,
-            "must admit only the 1 genuine prior funnel block: {diag:?}"
-        );
-        assert_eq!(diag.child_ranks, vec![rank_p]);
-        let admitted_rate = diag
-            .max_neck_mass_rate_observed
-            .expect("must record admitted prior block kappa/n");
-        assert!(
-            admitted_rate < 0.25,
-            "admitted block should be the prior block (kappa/n ≈ 0), got {admitted_rate:.4}"
-        );
-        let n_rejected_lik = diag
-            .candidate_neck_mass_rates
-            .iter()
-            .filter(|&&r| r >= 0.5)
-            .count();
-        assert!(
-            n_rejected_lik >= 2,
-            "expected >= 2 likelihood blocks discovered and rejected alongside the admitted prior block, got {:?}",
-            diag.candidate_neck_mass_rates
+            seeds_with_two_lik_before_prior >= 1,
+            "expected at least one seed to discover >= 2 likelihood blocks BEFORE the prior block so early-abort regression is genuinely exercised"
         );
     }
 }

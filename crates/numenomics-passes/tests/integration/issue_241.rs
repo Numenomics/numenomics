@@ -1934,6 +1934,72 @@ model lotka_volterra[N, seq S = 2, seq P = 4](
             "max_steps={max_steps}: expected both accepted ({accepted}) and BudgetExceeded rejected ({rejected}) draws"
         );
     }
+
+    // 3. Repeated output times `ts = [1.0, 2.0, 2.0]` must succeed with exact ref-vs-compiled
+    //    agreement, while `ts[0] <= t0` must be rejected by BOTH compiled lowering and RefInterpreter.
+    let src_rep = lv_n20(", 1e-5, 1e-3, 500");
+    let m_rep = compile_source(&src_rep, &reg, Some("lotka_volterra")).expect("compile rep");
+    let ts_rep = vec![1.0, 2.0, 2.0];
+    let y_rep = vec![47.2, 6.1, 70.2, 9.8, 71.0, 10.1];
+    let bound_rep = BoundData::new()
+        .with_dim("N", 3)
+        .with_reals("ts", ts_rep.clone())
+        .with_reals("y_init", vec![30.0, 4.0])
+        .with_reals("y", y_rep.clone());
+    let data_rep = DataEnv::new()
+        .with_dim("N", 3)
+        .with_reals("ts", ts_rep)
+        .with_reals("y_init", vec![30.0, 4.0])
+        .with_reals("y", y_rep.clone());
+    let p_rep = ReducedPosterior::bind(
+        compile_plan(&m_rep, CompileOptions::default()).expect("plan rep"),
+        &bound_rep,
+    )
+    .expect("bind rep");
+    let mut ev_rep = p_rep.evaluator();
+    let q_rep = vec![-0.60, -3.60, -0.20, -3.65, 3.50, 1.75, -1.40, -1.40];
+    let mut grad_rep = vec![0.0; q_rep.len()];
+    let Outcome::Finite(c_rep) = ev_rep.value_grad(&q_rep, &mut grad_rep) else {
+        panic!("expected finite compiled lp for ts=[1.0, 2.0, 2.0]");
+    };
+    let Outcome::Finite(r_rep) = ref_unconstrained_lp(&m_rep, &p_rep, &data_rep, &q_rep) else {
+        panic!("expected finite ref lp for ts=[1.0, 2.0, 2.0]");
+    };
+    assert!(
+        (c_rep - r_rep).abs() < 1e-12,
+        "ts=[1.0, 2.0, 2.0] ref-vs-compiled mismatch: compiled={c_rep:.15}, ref={r_rep:.15}"
+    );
+
+    for bad_ts in [vec![0.0, 1.0, 2.0], vec![-0.5, 1.0, 2.0]] {
+        let bound_bad = BoundData::new()
+            .with_dim("N", 3)
+            .with_reals("ts", bad_ts.clone())
+            .with_reals("y_init", vec![30.0, 4.0])
+            .with_reals("y", y_rep.clone());
+        assert!(
+            ReducedPosterior::bind(
+                compile_plan(&m_rep, CompileOptions::default()).expect("plan bad"),
+                &bound_bad,
+            )
+            .is_err(),
+            "compiled lowering must reject ts={bad_ts:?} with t0=0.0"
+        );
+        let data_bad = DataEnv::new()
+            .with_dim("N", 3)
+            .with_reals("ts", bad_ts.clone())
+            .with_reals("y_init", vec![30.0, 4.0])
+            .with_reals("y", y_rep.clone());
+        assert!(
+            matches!(
+                ref_unconstrained_lp(&m_rep, &p_rep, &data_bad, &q_rep),
+                Outcome::Fault {
+                    kind: numenomics_model::FaultKind::DomainError,
+                    ..
+                }
+            ),
+            "RefInterpreter must reject ts={bad_ts:?} with t0=0.0 as DomainError"
+        );
+    }
 }
 
 #[test]

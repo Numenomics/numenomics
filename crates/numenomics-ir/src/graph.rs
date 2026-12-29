@@ -553,7 +553,7 @@ impl FactorNode {
             )));
         }
         let mut tape = LocalTape::new();
-        let roots = args.iter().map(|e| tape.push_expr(e)).collect();
+        let roots = tape.push_exprs(args);
         Ok(Self {
             label,
             kind,

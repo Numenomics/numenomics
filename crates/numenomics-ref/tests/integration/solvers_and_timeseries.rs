@@ -958,3 +958,79 @@ fn ode_lotka_volterra_optional_tolerances_and_invalid_rejection() {
         );
     }
 }
+
+#[test]
+fn ode_time_grid_allows_repeated_times_and_rejects_t0_le_ts0() {
+    // Stan/compiled ODE contract: `ts` must be non-empty, `ts[0] > t0`, and `ts[i] >= ts[i - 1]`.
+    // Repeated output times such as `[1.0, 2.0, 2.0]` are valid and produce bit-identical states.
+    let kernels: &[(&str, &[f64], &[f64])] = &[
+        (
+            "ode_rk45_lotka_volterra",
+            &[30.0, 4.0],
+            &[0.55, 0.028, 0.84, 0.026],
+        ),
+        ("ode_rk45_sir", &[762.0, 1.0, 0.0], &[2.0, 0.5, 763.0]),
+        ("ode_rk45_one_comp_mm", &[10.0, 0.0], &[1.2, 2.5, 1.8]),
+        ("ode_bdf_two_pool", &[1.0, 0.0], &[1.5, 0.05, 0.4, 0.1]),
+    ];
+
+    for &(kernel, y0, theta) in kernels {
+        let state_dim = y0.len();
+        let solve = |t0: f64, ts: &[f64]| {
+            eval_ode_kernel(
+                kernel,
+                &[
+                    Tensor::from_f64(vec![DimId(1)], vec![state_dim], y0),
+                    Tensor::scalar(numenomics_ref::Scalar::Real(t0)),
+                    Tensor::from_f64(vec![DimId(0)], vec![ts.len()], ts),
+                    Tensor::from_f64(vec![DimId(2)], vec![theta.len()], theta),
+                ],
+                SourceSpan::SYNTHETIC,
+            )
+        };
+
+        let base_vals = solve(0.0, &[1.0, 2.0])
+            .unwrap_or_else(|e| panic!("{kernel} [1.0, 2.0] failed: {e:?}"))
+            .to_f64_vec(SourceSpan::SYNTHETIC)
+            .expect("base_vals");
+        let repeated_vals = solve(0.0, &[1.0, 2.0, 2.0])
+            .unwrap_or_else(|e| panic!("{kernel} [1.0, 2.0, 2.0] failed: {e:?}"))
+            .to_f64_vec(SourceSpan::SYNTHETIC)
+            .expect("repeated_vals");
+        assert_eq!(repeated_vals.len(), 3 * state_dim, "{kernel}");
+        assert_eq!(
+            repeated_vals[0..state_dim],
+            base_vals[0..state_dim],
+            "{kernel}"
+        );
+        assert_eq!(
+            repeated_vals[state_dim..2 * state_dim],
+            base_vals[state_dim..2 * state_dim],
+            "{kernel}"
+        );
+        assert_eq!(
+            repeated_vals[2 * state_dim..3 * state_dim],
+            base_vals[state_dim..2 * state_dim],
+            "{kernel}: repeated output time must match identically"
+        );
+
+        // Reject ts[0] == t0, ts[0] < t0, empty ts, and strictly decreasing ts.
+        for bad_ts in [
+            &[0.0, 1.0][..],
+            &[-0.5, 1.0][..],
+            &[][..],
+            &[1.0, 2.0, 1.5][..],
+        ] {
+            assert!(
+                matches!(
+                    solve(0.0, bad_ts),
+                    Err(Outcome::Fault {
+                        kind: FaultKind::DomainError,
+                        ..
+                    })
+                ),
+                "{kernel}: expected DomainError for ts={bad_ts:?} with t0=0.0"
+            );
+        }
+    }
+}
