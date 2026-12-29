@@ -33,8 +33,9 @@ pub use effects::{
 pub use emit::attach_emits;
 pub use fit::{
     FitParamSummary, NUMFIT_SCHEMA_VERSION, NumFit, PredictData, PredictKind, PredictObsSummary,
-    PredictResult, parse_bound_data_str, parse_bound_data_value, posterior_epred,
-    posterior_linpred, posterior_predict, predict_out_of_sample, predict_with_kind,
+    PredictObservableDraws, PredictResult, parse_bound_data_str, parse_bound_data_value,
+    posterior_epred, posterior_linpred, posterior_predict, predict_by_observable,
+    predict_out_of_sample, predict_with_kind,
 };
 pub use loo::{
     DEFAULT_POWER_SCALE_ALPHA, LooCompareRow, LooResult, PowerScaleParam, PowerScaleResult,
