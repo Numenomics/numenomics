@@ -49,11 +49,6 @@ jobs:
             archive: tar.gz
             lib_name: libnumenomics_ffi.so
             exe_ext: ""
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            archive: tar.gz
-            lib_name: libnumenomics_ffi.dylib
-            exe_ext: ""
           - os: windows-2022
             target: x86_64-pc-windows-msvc
             archive: zip
@@ -126,11 +121,6 @@ jobs:
             target: aarch64
             manylinux: auto
             args: --release --out ../../artifacts -i python3.10
-          - os: macos-latest
-            platform_tag: macos-arm64
-            target: aarch64
-            manylinux: ""
-            args: --release --out ../../artifacts
           - os: windows-2022
             platform_tag: windows-x64
             target: x64
@@ -146,7 +136,7 @@ jobs:
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      # Cache native Rust artifacts on macOS/Windows; Linux builds run inside a
+      # Cache native Rust artifacts on Windows; Linux builds run inside a
       # manylinux Docker container with its own toolchain and root-owned target files.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: matrix.os != 'ubuntu-24.04' && matrix.os != 'ubuntu-24.04-arm'
@@ -211,10 +201,6 @@ jobs:
             platform_tag: linux-x86_64
             rust_target: ""
             build_source: "true"
-          - os: macos-latest
-            platform_tag: macos-arm64
-            rust_target: ""
-            build_source: "false"
           - os: windows-2022
             platform_tag: windows-x86_64
             rust_target: x86_64-pc-windows-gnu
@@ -255,8 +241,6 @@ jobs:
         env:
           PLATFORM_TAG: ${{ matrix.platform_tag }}
           BUILD_SOURCE: ${{ matrix.build_source }}
-          # Oldest macOS that CRAN's R supports. The default is the version of the runner.
-          MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
           set -euo pipefail
           mkdir -p artifacts r-build-out
@@ -301,12 +285,113 @@ jobs:
           path: artifacts/*
           if-no-files-found: error
 
+  # Consolidate all three macOS arm64 builds onto a single runner. GitHub's hosted macOS arm64
+  # pool throttles concurrent runner acquisition (~1 runner per ~5 min) and cancels jobs that
+  # remain queued for 15 minutes; queueing Native, Python, and R simultaneously reliably starved
+  # 1-2 jobs and skipped downstream nightly release publishing and r-universe syncing.
+  macos-arm64:
+    name: macOS arm64 (native + Python + R)
+    permissions:
+      contents: read
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Stage self-contained R package
+        shell: bash
+        run: python3 scripts/stage_r_package.py --out staged-r-pkg
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            bindings/numenomics-py -> bindings/numenomics-py/target
+            staged-r-pkg/src/rust -> staged-r-pkg/src/rust/target
+          shared-key: "nightly-macos-arm64"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build CLI, LSP, workers, and C/Julia FFI library
+        shell: bash
+        run: |
+          cargo build --locked --release \
+            -p numenomics-cli --bin numenomics \
+            -p numenomics-lsp --bin numenomics-lsp \
+            -p numenomics-engine --bin numenomics-worker \
+            -p numenomics-stan --bin numenomics-stan-worker \
+            -p numenomics-ffi --lib
+      - name: Package native archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="dist/numenomics-nightly-aarch64-apple-darwin"
+          mkdir -p "${stage}/bin" "${stage}/lib" "${stage}/include"
+          cp target/release/numenomics "${stage}/bin/"
+          cp target/release/numenomics-lsp "${stage}/bin/"
+          cp target/release/numenomics-worker "${stage}/bin/"
+          cp target/release/numenomics-stan-worker "${stage}/bin/"
+          cp target/release/libnumenomics_ffi.dylib "${stage}/lib/"
+          cp bindings/numenomics-ffi/include/numenomics.h "${stage}/include/"
+          cp LICENSE README.md "${stage}/"
+          mkdir -p artifacts-native
+          tar -czf "artifacts-native/numenomics-nightly-aarch64-apple-darwin.tar.gz" -C dist "numenomics-nightly-aarch64-apple-darwin"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-aarch64-apple-darwin
+          path: artifacts-native/*
+          if-no-files-found: error
+      - name: Build Python cp310-abi3 wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          target: aarch64
+          working-directory: bindings/numenomics-py
+          args: --release --out ../../artifacts-python
+          manylinux: ""
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-macos-arm64
+          path: artifacts-python/*.whl
+          if-no-files-found: error
+      - uses: r-lib/actions/setup-r@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2
+        with:
+          use-public-rspm: true
+      - name: Install R dependencies
+        shell: Rscript {0}
+        run: |
+          repo <- Sys.getenv("RSPM")
+          if (!nzchar(repo)) repo <- getOption("repos")
+          repo <- repo[!is.na(repo) & nzchar(repo) & repo != "@CRAN@"]
+          if (!length(repo)) repo <- "https://cloud.r-project.org"
+          install.packages(c("posterior", "jsonlite"), repos = repo)
+      - name: Build R binary package
+        shell: bash
+        env:
+          # Oldest macOS that CRAN's R supports. The default is the version of the runner.
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts-r r-build-out
+          (cd r-build-out && R CMD INSTALL --build --no-multiarch ../staged-r-pkg)
+          shopt -s nullglob
+          for f in r-build-out/numenomics_*.tgz; do
+            cp "$f" "artifacts-r/numenomics-nightly-r-macos-arm64.tgz"
+          done
+          ls -la artifacts-r
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: r-package-macos-arm64
+          path: artifacts-r/*
+          if-no-files-found: error
+
   publish:
     name: Publish nightly release
     if: >-
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
       && github.ref == 'refs/heads/main'
-    needs: [native, python, python-sdist, r-package]
+    needs: [native, python, python-sdist, r-package, macos-arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -371,7 +456,7 @@ jobs:
     if: >-
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
       && github.ref == 'refs/heads/main'
-    needs: [r-package]
+    needs: [r-package, macos-arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
