@@ -1195,6 +1195,7 @@ pub(crate) fn explain_model_json(
             CompileOptions {
                 optimize,
                 certified: true,
+                ..CompileOptions::default()
             },
         )
         .map_err(|e| e.to_string())?;
@@ -2083,6 +2084,7 @@ fn bisect_level(model: &Model, bound: &BoundData, opt: u8) -> Result<(LevelStatu
         CompileOptions {
             optimize: opt,
             certified: true,
+            ..CompileOptions::default()
         },
     )
     .map_err(|e| format!("compile_plan failed at optimize={opt}: {e}"))?;
@@ -2144,6 +2146,7 @@ fn baseline_evaluates(model: &Model, bound: &BoundData) -> bool {
     let options = CompileOptions {
         optimize: 0,
         certified: true,
+        ..CompileOptions::default()
     };
     compile_plan(model, options)
         .map_err(|e| e.to_string())

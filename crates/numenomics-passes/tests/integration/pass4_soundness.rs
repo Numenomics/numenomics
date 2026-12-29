@@ -447,6 +447,7 @@ fn unhandled_factors_and_modifiers_are_refused() {
         CompileOptions {
             optimize: 0,
             certified: true,
+            ..CompileOptions::default()
         },
     )
     .expect("optimize=0 plan");

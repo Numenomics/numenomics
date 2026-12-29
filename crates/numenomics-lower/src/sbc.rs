@@ -386,6 +386,7 @@ pub fn run_sbc(
         CompileOptions {
             optimize: cfg.optimize_level,
             certified: true,
+            ..CompileOptions::default()
         },
     )
     .map_err(|e| format!("SBC compile_plan failed: {e}"))?;
@@ -603,6 +604,7 @@ pub fn run_posterior_sbc(
     let options = CompileOptions {
         optimize: config.optimize_level,
         certified: true,
+        ..CompileOptions::default()
     };
     let plan = compile_plan(model, options)
         .map_err(|e| format!("Posterior SBC compile_plan failed: {e}"))?;

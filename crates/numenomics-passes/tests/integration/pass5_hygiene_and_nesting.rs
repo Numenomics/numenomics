@@ -516,6 +516,7 @@ model nested2[H, J](h: index[H][J], y: real[J], sigma: positive[J]) {
             CompileOptions {
                 optimize: opt,
                 certified: true,
+                ..CompileOptions::default()
             },
         )
         .expect("compile plan");

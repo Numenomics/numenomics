@@ -1725,6 +1725,7 @@ model simplex_m[K](y: int[K]) {
             CompileOptions {
                 optimize: 0,
                 certified: false,
+                ..CompileOptions::default()
             },
         )
         .expect("plan");

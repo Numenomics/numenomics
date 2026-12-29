@@ -1355,6 +1355,7 @@ impl NativeCascadeSession {
                 CompileOptions {
                     optimize: 6,
                     certified: true,
+                    ..CompileOptions::default()
                 },
             )
             .map_err(|e| format!("compile_plan failed: {e}"))?,
@@ -1435,6 +1436,7 @@ impl NativeCascadeSession {
             CompileOptions {
                 optimize: 6,
                 certified: true,
+                ..CompileOptions::default()
             },
         )
         .map_err(|e| format!("compile_plan on imported stan failed: {e}"))?;

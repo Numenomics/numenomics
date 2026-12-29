@@ -1,0 +1,12 @@
+module fixtures.gp_rbf_centered
+
+model gp_rbf_centered[N](x: real[N], y: real[N]) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(zeros(N), k_cov)
+    plate i in N {
+        observe y[i] ~ normal(f[i], sigma)
+    }
+}

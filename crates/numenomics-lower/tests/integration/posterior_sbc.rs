@@ -66,6 +66,7 @@ fn fit_model_artifact(
         CompileOptions {
             optimize: 6,
             certified: true,
+            ..CompileOptions::default()
         },
     )
     .expect("compile plan");

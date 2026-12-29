@@ -717,13 +717,7 @@ fn evaluate_loo_log_lik_matrix(
         .any(|v| v.kind == VarKind::Param && matches!(v.ty.support, Support::Finite(_)));
 
     let hmm_by_factor: BTreeMap<FactorId, HmmMarginalElimination> = if has_finite_latent {
-        match compile_plan(
-            &model,
-            CompileOptions {
-                optimize: 6,
-                certified: true,
-            },
-        ) {
+        match compile_plan(&model, CompileOptions::default()) {
             Ok(plan) => plan
                 .hmm_marginals
                 .into_iter()

@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
+pub mod dense_gp;
 pub mod fp_stabilize;
 pub mod hmm_marginal;
 pub mod logquad;
@@ -18,6 +19,11 @@ pub mod plan;
 pub mod runtime;
 
 pub use cache::{COMPILER_ABI_VERSION, DEFAULT_PLAN_CACHE_CAP, PlanCache};
+pub use dense_gp::{
+    DenseGpAnalysis, DenseGpDecline, DenseGpDeclineReason, DenseGpKernelSummary, DenseGpMatch,
+    DenseGpObsIndex, DenseGpObsKind, DenseGpObsSite, DenseGpPriorForm, RULE_DENSE_GP_MARGINAL,
+    analyze_dense_gp,
+};
 pub use fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
 pub use hmm_marginal::{HmmMarginalElimination, eliminate_hmm_marginal};
 pub use logquad::{BlockDiagElimination, derive_bijectors, eliminate_block_diag_logquad};

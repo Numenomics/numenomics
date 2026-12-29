@@ -649,6 +649,7 @@ fn gate8_skipped_when_optimize_below_4() {
     let opts = CompileOptions {
         optimize: 3,
         certified: true,
+        ..CompileOptions::default()
     };
     let plan = compile_plan(&model, opts).expect("compile plan opt=3");
     assert!(plan.mv_eliminations.is_empty());
