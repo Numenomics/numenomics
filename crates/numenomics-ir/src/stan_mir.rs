@@ -2298,7 +2298,7 @@ impl Exec {
                 && (self.density_only
                     || c == Curved::CholeskyCorr
                     || (c == Curved::Simplex
-                        && shape.first().copied().unwrap_or(0) <= density::MAX_STRUCTURAL_SIMPLEX))
+                        && shape.last().copied().unwrap_or(0) <= density::MAX_STRUCTURAL_SIMPLEX))
             {
                 let n = c.unconstrained_len(kind, &shape)?;
                 let real = VarType::Continuous;
@@ -6061,6 +6061,20 @@ mod tests {
 
     fn consts(kind: Kind, xs: &[f64]) -> Tensor {
         Tensor::vector(kind, xs.iter().map(|&x| Expr::c(x)).collect(), false)
+    }
+
+    #[test]
+    fn simplex_arrays_count_coordinates_per_vector() {
+        let simplex = Curved::Simplex;
+        let vectors = Kind::Vector.array_of();
+        assert_eq!(simplex.unconstrained_len(vectors, &[2, 3, 5]).unwrap(), 24);
+        assert_eq!(simplex.unconstrained_len(vectors, &[3, 1]).unwrap(), 0);
+        assert_eq!(simplex.unconstrained_len(vectors, &[0, 3]).unwrap(), 0);
+        assert!(simplex.unconstrained_len(vectors, &[2, 0]).is_err());
+        assert!(simplex.unconstrained_len(vectors, &[3]).is_err());
+        for kind in [Kind::Scalar, Kind::RowVector, Kind::Matrix] {
+            assert!(simplex.unconstrained_len(kind.array_of(), &[2, 3]).is_err());
+        }
     }
 
     #[test]

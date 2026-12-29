@@ -365,6 +365,91 @@ fn sarray_vector_row_vector_matrix_matmul_transpose_compiles_natively() {
 }
 
 #[test]
+fn nested_simplex_arrays_keep_independent_jacobians_and_stan_slot_order() {
+    // Reduced stanc 2.39 MIR for array[2,2] simplex[K] phi between real a and b.
+    // phi[2,1] ~ dirichlet(alpha);
+    // target += weights' * phi[1,2] + a * phi[2,2,1] + b;
+    let mir = r"
+((input_vars ((K _ SInt) (alpha _ (SVector AoS (Var K))) (weights _ (SVector AoS (Var K)))))
+ (prepare_data ((Decl (decl_id K)) (Decl (decl_id alpha)) (Decl (decl_id weights))))
+ (log_prob
+  ((Decl (decl_id a)) (Decl (decl_id phi)) (Decl (decl_id b))
+   (TargetPE (FunApp (StanLib dirichlet_lpdf (FnLpdf true) AoS)
+     ((Indexed (Var phi) ((Single (Lit Int 2)) (Single (Lit Int 1)))) (Var alpha))))
+   (TargetPE (FunApp (StanLib Times__ FnPlain AoS)
+     ((FunApp (StanLib Transpose__ FnPlain AoS) ((Var weights)))
+      (Indexed (Var phi) ((Single (Lit Int 1)) (Single (Lit Int 2)))))))
+   (TargetPE (FunApp (StanLib Times__ FnPlain AoS)
+     ((Var a) (Indexed (Var phi) ((Single (Lit Int 2)) (Single (Lit Int 2)) (Single (Lit Int 1)))))))
+   (TargetPE (Var b))))
+ (output_vars
+  ((a _ ((out_block Parameters)))
+   (phi _ ((out_block Parameters) (out_trans Simplex)
+     (out_constrained_st (SArray (SArray (SVector AoS (Var K)) (Lit Int 2)) (Lit Int 2)))
+     (out_unconstrained_st (SArray (SArray (SVector AoS
+       (FunApp (StanLib Minus__ FnPlain AoS) ((Var K) (Lit Int 1)))) (Lit Int 2)) (Lit Int 2)))))
+   (b _ ((out_block Parameters))))))
+";
+    let data = r#"{"K":3,"alpha":[0.5,2,1.4],"weights":[0.35,-1.1,0.24]}"#;
+    let model = ModelGraph::from_stan_mir(mir, None, data).unwrap();
+    assert_eq!(model.lift_level, numenomics_ir::LiftLevel::L2);
+    let scopes: Vec<_> = model
+        .graph
+        .factors()
+        .iter()
+        .filter(|f| f.label.starts_with("jacobian(phi)"))
+        .map(|f| f.scope.as_slice())
+        .collect();
+    assert_eq!(scopes, [&[1, 2], &[3, 4], &[5, 6], &[7, 8]]);
+
+    // BridgeStan 2.9.0 with propto and Jacobian, no fitted offset.
+    let x = [0.25, -1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, -0.375];
+    let expected = [
+        0.563_917_890_727_241_9,
+        0.647_785_094_711_505_2,
+        0.606_705_085_277_738_6,
+        0.765_436_966_400_046_7,
+        -0.043_432_592_020_516_94,
+        -1.060_660_171_779_821_2,
+        -0.429_416_662_601_653_45,
+        -0.535_226_728_601_950_5,
+        -0.616_812_373_709_227_1,
+        1.0,
+    ];
+    let cd = model.compile_density().unwrap();
+    assert_eq!(cd.dim(), x.len());
+    let mut scratch = DensityScratch::default();
+    let mut grad = [0.0; 10];
+    let lp = cd.log_density_grad(&x, &mut grad, &mut scratch);
+    assert!((lp + 13.739_047_531_003_402).abs() < 1e-12);
+    for (g, want) in grad.iter().zip(expected) {
+        assert!(((g - want) / want).abs() < 1e-12, "{g} vs {want}");
+    }
+    check_fd(&cd, &x, 1e-5, 1e-8, "nested simplex");
+
+    // K=1 consumes no coordinates. Above the structural cap the source
+    // density must still compile, using the final dimension for K.
+    for k in [1, 2, 8, 65] {
+        let data = serde_json::json!({"K": k, "alpha": vec![0.5; k], "weights": vec![0.0; k]});
+        let cd = compile(mir, &data.to_string());
+        assert_eq!(cd.dim(), 2 + 4 * (k - 1));
+        let mut y = vec![0.0; cd.dim()];
+        let mut grad = vec![0.0; cd.dim()];
+        let lp = cd.log_density_grad(&y, &mut grad, &mut scratch);
+        let n = k as f64;
+        let want = (4.0 * (0.5 - n) + 0.5 * n) * n.ln();
+        assert!((lp - want).abs() < 1e-12 * (1.0 + want.abs()));
+        assert!((grad[0] - 1.0 / n).abs() < 1e-12);
+        assert!((grad[cd.dim() - 1] - 1.0).abs() < 1e-12);
+        for (i, v) in y[1..cd.dim() - 1].iter_mut().enumerate() {
+            *v = if i % 2 == 0 { 1e6 } else { -1e6 };
+        }
+        assert!(cd.log_density_grad(&y, &mut grad, &mut scratch).is_finite());
+        assert!(grad.iter().all(|v| v.is_finite()));
+    }
+}
+
+#[test]
 fn curved_simplex_matches_stan_237_ilr_and_bridgestan_and_handles_extremes() {
     type SimplexRef<'a> = (&'a str, &'a [f64], &'a [f64], &'a [f64], f64, &'a [f64]);
     // Exact stanc 2.39 --debug-mir for:
@@ -494,6 +579,22 @@ fn curved_simplex_matches_stan_237_ilr_and_bridgestan_and_handles_extremes() {
                 (g - rg).abs() <= 1e-12 * top,
                 "{label}: grad[{i}]={g} vs ref={rg}"
             );
+        }
+        // The schema still uses Stan's pre-2.37 stick-breaking coordinates.
+        // Compare at the same constrained point. The ILR log-Jacobian differs
+        // by log(sqrt(K)) from the triangular stick-breaking determinant.
+        if label.ends_with("jacobian_only") {
+            use numenomics_ir::{SupportConstraint, VarType};
+            let legacy = VarType::Constrained(SupportConstraint::Simplex);
+            let (phi, _, _) = ref_simplex(y);
+            let mut stick = vec![0.0; y.len()];
+            legacy.unconstrain(&phi, &mut stick).unwrap();
+            let mut recovered = vec![0.0; phi.len()];
+            let jac = legacy.constrain(&stick, &mut recovered);
+            for (p, q) in phi.iter().zip(recovered) {
+                assert!(((p - q) / p).abs() < 1e-12);
+            }
+            assert!((lp - jac - 0.5 * (phi.len() as f64).ln()).abs() < 1e-12);
         }
         check_fd(&cd, y, 1e-6, 1e-6, label);
     }

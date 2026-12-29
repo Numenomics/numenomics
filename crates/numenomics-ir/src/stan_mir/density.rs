@@ -23,9 +23,9 @@ const MIN_PRODUCT: usize = 64;
 const MAX_CONDITIONALS: usize = 8;
 /// Up to this dimension `Curved::Simplex` is lowered inline into structural `FactorGraph`
 /// expressions (exact Stan 2.37+ ILR). Larger simplexes (`K > MAX_STRUCTURAL_SIMPLEX`) fall
-/// back in structural mode to a compact `SupportConstraint::Simplex` block so `N` per-element
-/// factors never replicate an `O(K)` `log_sum_exp` DAG `N` times (`O(N * K)`), while
-/// density-only lowering (`Prepared::into_density`) stays uncapped with exact `< 1e-12` parity.
+/// back in structural mode to a compact `SupportConstraint::Simplex` block (opaque
+/// for arrays) so per-element factors never replicate an `O(K)` log-sum-exp DAG.
+/// Density-only lowering (`Prepared::into_density`) stays uncapped.
 pub(super) const MAX_STRUCTURAL_SIMPLEX: usize = 64;
 
 /// Structural equality over two `Expr` slices with `Arc::ptr_eq` fast path and iterative
@@ -123,6 +123,13 @@ impl Curved {
         match (self, kind) {
             (Self::Ordered, Kind::Vector | Kind::Array(_)) => Ok(shape.iter().product()),
             (Self::Simplex, Kind::Vector) if matches!(shape, [k] if *k > 0) => Ok(shape[0] - 1),
+            (Self::Simplex, Kind::Array(Element::Vector))
+                if let Some((&k, outer)) = shape.split_last()
+                    && !outer.is_empty()
+                    && k > 0 =>
+            {
+                Ok(outer.iter().product::<usize>() * (k - 1))
+            }
             (Self::CholeskyCorr, Kind::Matrix) if shape[0] == shape[1] => {
                 Ok(shape[0] * shape[0].saturating_sub(1) / 2)
             }
@@ -229,9 +236,24 @@ impl Exec {
                 Tensor { data, ..raw }
             }
             Curved::Simplex => {
-                let (value, jac) = self.simplex(raw)?;
-                log_jacobian.push(jac);
-                value
+                // Stan reads K-1 contiguous coordinates per simplex in array order.
+                // Keep independent Jacobian factors so slices retain their own scopes.
+                let (&k, outer) = raw.shape.split_last().expect("validated simplex shape");
+                let count = outer.iter().product::<usize>();
+                let mut data = Vec::with_capacity(count * k);
+                let width = k - 1;
+                for i in 0..count {
+                    // K=1 has an empty input slice for every array element.
+                    let (phi, jac) = self.simplex(&raw.data[i * width..(i + 1) * width])?;
+                    data.extend(phi);
+                    let label = if outer.is_empty() {
+                        format!("jacobian({name})")
+                    } else {
+                        format!("jacobian({name})[{}]", i + 1)
+                    };
+                    self.expression_factor(label, jac)?;
+                }
+                return Ok(Tensor { data, ..raw });
             }
             Curved::CholeskyCorr => {
                 // Row i is z_i0, z_i1 s_i1, .., s_ii with z = tanh(y) and s_ij^2 the product of
@@ -270,15 +292,15 @@ impl Exec {
     /// Stan 2.37+ inverse isometric log ratio transform (used in both density and
     /// structural lifts so `ModelGraph::graph` matches BridgeStan/Stan 2.37+ exactly).
     #[allow(clippy::cast_precision_loss)]
-    fn simplex(&mut self, raw: Tensor) -> IrResult<(Tensor, Expr)> {
-        let k = raw.data.len() + 1;
+    fn simplex(&mut self, raw: &[Expr]) -> IrResult<(Vec<Expr>, Expr)> {
+        let k = raw.len() + 1;
         // Helmert basis: column i has i equal positive entries followed by
         // -i times that entry. Reverse suffix sums apply it in linear time.
         let mut logits = vec![Expr::c(0.0); k];
         let mut suffix = Expr::c(0.0);
         for i in (1..k).rev() {
             let n = i as f64;
-            let w = raw.data[i - 1].clone() * Expr::c((n * (n + 1.0)).sqrt().recip());
+            let w = raw[i - 1].clone() * Expr::c((n * (n + 1.0)).sqrt().recip());
             logits[i] = suffix.clone() - Expr::c(n) * w.clone();
             suffix = self.bind_expr(&(suffix + w))?;
         }
@@ -295,7 +317,7 @@ impl Exec {
             logs.push(lp);
         }
         self.simplex_logs.push((data.clone(), logs));
-        Ok((Tensor { data, ..raw }, jac))
+        Ok((data, jac))
     }
 
     /// Apply a Stan library function to white-box arguments.
