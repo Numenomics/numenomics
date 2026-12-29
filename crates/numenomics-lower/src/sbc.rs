@@ -10,21 +10,22 @@
 
 use crate::cascade::{SampleConfig, sample_posterior};
 use crate::effects::{
-    Condition, PointwiseLogLik, PriorPredictive, any_reachable, draw_to_param_env, is_ref_to,
-    root_var_id,
+    Condition, ContinuationPrefix, PointwiseLogLik, PriorPredictive, any_reachable,
+    draw_to_param_env, is_ref_to, outcome_to_string, root_var_id, shape_len,
 };
-use crate::replicate::ReplicatedModel;
+use crate::replicate::{ReplicatedModel, SeqContinuedDim};
 use crate::target::check_prior;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_model::{
-    Atom, DimId, Draw, Dtype, ExprId, ExprKind, FactorKind, FactorRole, Literal, MapOp, Model,
-    PotentialRole, Size, Support, VarDecl, VarKind,
+    Atom, DimId, DimKind, Draw, Dtype, ExprId, ExprKind, FactorKind, FactorRole, Literal, MapOp,
+    Model, PotentialRole, Size, Support, VarDecl, VarKind,
 };
 use numenomics_passes::{BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan};
-use numenomics_ref::{DataEnv, ParamEnv};
+use numenomics_ref::tensor::{compute_strides, unflatten};
+use numenomics_ref::{DataEnv, EvalContext, ParamEnv};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::LN_2;
 use std::fmt::{self, Write as _};
 use std::time::Instant;
@@ -36,7 +37,7 @@ pub const JOINT_LOG_LIK_NAME: &str = "joint_log_lik";
 ///
 /// Bump it whenever a change to the simulation loop, tie-breaking, tracked quantities, or
 /// statistics alters the report for a fixed model, data, and configuration.
-pub const SBC_ABI_VERSION: u32 = 3;
+pub const SBC_ABI_VERSION: u32 = 4;
 
 /// Configuration for [`run_sbc`].
 #[derive(Debug, Clone)]
@@ -121,6 +122,31 @@ impl fmt::Display for SbcMode {
     }
 }
 
+/// Explicit simulation policy for `Seq`-dimension observed factors in [`run_posterior_sbc`].
+///
+/// Concatenating an independently restarted chain onto an uninterrupted HMM/SSM breaks
+/// Posterior SBC exchangeability. Callers must choose one of two explicit policies:
+/// - [`SeqSbcPolicy::IndependentSequence`]: replicates the sequence as an independent chain
+///   with a fresh `Seq` dimension, fresh initial-state factor, local latent path regeneration,
+///   and a single shared global prior:
+///   `p(theta, z_o, z_r, y_o, y_r) = p(theta) p(z_o, y_o | theta) p(z_r, y_r | theta)`.
+/// - [`SeqSbcPolicy::PrefixContinuation`]: simulates a continuation from the posterior
+///   terminal state `Q(y_r | theta, y_o) = p(y_{T:T+H} | theta, y_{0:T})` and refits the
+///   uninterrupted sequence of length `T + H` retaining the cross-boundary transition with no
+///   fresh initial prior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeqSbcPolicy {
+    /// Independent replicated sequence with fresh initial-state prior and local latent
+    /// path regeneration.
+    IndependentSequence,
+    /// Prefix continuation from the posterior terminal state across the sequence boundary.
+    PrefixContinuation {
+        /// Optional continuation horizon `H >= 1`; `None` defaults to the observed sequence length `T`.
+        horizon: Option<usize>,
+    },
+}
+
 /// Configuration for [`run_posterior_sbc`] (Säilynoja, Bürkner, Vehtari 2025).
 #[derive(Debug, Clone)]
 pub struct PosteriorSbcConfig {
@@ -140,6 +166,9 @@ pub struct PosteriorSbcConfig {
     pub max_tracked_params: usize,
     /// Calibration pass threshold for `log_gamma` (`passed = log_gamma >= threshold`).
     pub log_gamma_threshold: f64,
+    /// Explicit policy for observed factors plated over a `Seq` dimension (`None` refuses
+    /// `Seq`-only observed plates with an actionable error).
+    pub seq_policy: Option<SeqSbcPolicy>,
 }
 
 impl Default for PosteriorSbcConfig {
@@ -152,6 +181,7 @@ impl Default for PosteriorSbcConfig {
             include_joint_log_lik: true,
             max_tracked_params: 12,
             log_gamma_threshold: -6.0,
+            seq_policy: None,
         }
     }
 }
@@ -560,6 +590,7 @@ pub fn run_sbc(
 /// Returns an error string if configuration is invalid, compilation or certificate
 /// verification fails, the model has no supported exchangeable observation plate,
 /// baseline sampling fails or yields zero draws, or all replication refits fail.
+#[allow(clippy::too_many_lines)]
 pub fn run_posterior_sbc(
     model: &Model,
     observed_data: &BoundData,
@@ -576,10 +607,11 @@ pub fn run_posterior_sbc(
     let plan = compile_plan(model, options)
         .map_err(|e| format!("Posterior SBC compile_plan failed: {e}"))?;
     let certificates_verified = verify_plan_certificates(&plan)?;
-    let replicated = ReplicatedModel::build(model)?;
+    let replicated = ReplicatedModel::build_with_policy(model, config.seq_policy)?;
     let replicated_plan = compile_plan(&replicated.model, options)
         .map_err(|e| format!("Posterior SBC compile_plan of the replicated model failed: {e}"))?;
     verify_plan_certificates(&replicated_plan)?;
+    let continuation_lens = replicated.resolve_continuation_lens(observed_data)?;
     let orig_dim = count_state_coords(
         &plan.pre_density.state_vars,
         &plan.model,
@@ -602,11 +634,21 @@ pub fn run_posterior_sbc(
     }
     let selected_indices = select_thinned_indices(n_base, config.n_sims);
 
-    let cond_model = build_conditioned_likelihood_model(model)?;
+    let local_seq_latents = replicated.local_seq_latent_names();
+    let indep_latent_pairs = replicated.independent_latent_pairs();
+    let cond_model = build_conditioned_likelihood_model(model, &local_seq_latents)?;
     let observed_ref = bound_to_ref_data(observed_data);
     let empty_params = ParamEnv::new();
-    let tracked_specs =
-        select_tracked_params(model, &observed_data.dim_sizes, config.max_tracked_params);
+    let mut refit_dim_sizes = observed_data.dim_sizes.clone();
+    for (_, name, _, extended) in &continuation_lens {
+        refit_dim_sizes.insert(name.clone(), *extended);
+    }
+    let tracked_specs = select_tracked_params_with_refit_dims(
+        model,
+        &observed_data.dim_sizes,
+        &refit_dim_sizes,
+        config.max_tracked_params,
+    );
 
     let mut trackers: Vec<QuantityAccumulator> = tracked_specs
         .iter()
@@ -634,6 +676,9 @@ pub fn run_posterior_sbc(
         observed_data,
         observed_ref: &observed_ref,
         empty_params: &empty_params,
+        local_seq_latents: &local_seq_latents,
+        indep_latent_pairs: &indep_latent_pairs,
+        continuation_lens: &continuation_lens,
         tracked_specs: &tracked_specs,
         config,
     };
@@ -693,6 +738,7 @@ struct TrackedParamSpec {
     label: String,
     var_name: String,
     elem_index: usize,
+    refit_elem_index: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -811,6 +857,9 @@ struct PosteriorSimCtx<'a> {
     observed_data: &'a BoundData,
     observed_ref: &'a DataEnv,
     empty_params: &'a ParamEnv,
+    local_seq_latents: &'a BTreeSet<String>,
+    indep_latent_pairs: &'a [(String, String)],
+    continuation_lens: &'a [(DimId, String, usize, usize)],
     tracked_specs: &'a [TrackedParamSpec],
     config: &'a PosteriorSbcConfig,
 }
@@ -910,6 +959,14 @@ fn validate_posterior_config(config: &PosteriorSbcConfig) -> Result<(), String> 
             config.optimize_level
         ));
     }
+    if matches!(
+        config.seq_policy,
+        Some(SeqSbcPolicy::PrefixContinuation { horizon: Some(0) })
+    ) {
+        return Err(
+            "PosteriorSbcConfig PrefixContinuation requires horizon >= 1 (or None)".to_owned(),
+        );
+    }
     Ok(())
 }
 
@@ -923,36 +980,55 @@ fn select_thinned_indices(n_avail: usize, n_needed: usize) -> Vec<usize> {
         .collect()
 }
 
-fn build_conditioned_likelihood_model(model: &Model) -> Result<Model, String> {
+fn build_conditioned_likelihood_model(
+    model: &Model,
+    local_seq_latents: &BTreeSet<String>,
+) -> Result<Model, String> {
     let mut cond = Condition::new();
     for var in &model.vars {
-        if var.kind == VarKind::Param {
+        if var.kind == VarKind::Param && !local_seq_latents.contains(&var.name) {
             cond.interventions.insert(var.name.clone(), Vec::new());
         }
     }
     let mut cond_model = cond.apply(model)?;
     // Posterior SBC already validated `check_simulable(model, SbcMode::Posterior)` and fixes
-    // every parameter as data; only observed `Dist` factors participate in forward-simulating
-    // `y_rep`, so any surviving prior `Potential` factors (e.g. raw prior penalties) can be
-    // dropped here.
-    cond_model.factors.retain(|f| {
-        matches!(
-            f.kind,
-            FactorKind::Dist {
-                role: FactorRole::Observed,
-                ..
-            }
-        )
+    // global parameters as data. Keep observed `Dist` factors and latent `Dist` factors for
+    // local `Seq` latents (which regenerate fresh under `IndependentSequence` or extend from
+    // the posterior terminal state under `PrefixContinuation`); drop surviving prior `Potential`s.
+    cond_model.factors.retain(|f| match &f.kind {
+        FactorKind::Dist {
+            role: FactorRole::Observed,
+            ..
+        } => true,
+        FactorKind::Dist {
+            value,
+            role: FactorRole::Latent,
+            ..
+        } => root_var_id(model, *value)
+            .and_then(|vid| model.var(vid))
+            .is_some_and(|v| local_seq_latents.contains(&v.name)),
+        _ => false,
     });
     Ok(cond_model)
 }
 
-fn build_cond_data_env(model: &Model, observed_ref: &DataEnv, params: &ParamEnv) -> DataEnv {
+fn build_cond_data_env(
+    model: &Model,
+    observed_ref: &DataEnv,
+    params: &ParamEnv,
+    skip_local_seq_latents: &BTreeSet<String>,
+) -> DataEnv {
     let mut cond_data = observed_ref.clone();
     for (name, vals) in &params.reals {
+        if skip_local_seq_latents.contains(name) {
+            continue;
+        }
         cond_data.reals.insert(name.clone(), vals.clone());
     }
     for (name, vals) in &params.discrete {
+        if skip_local_seq_latents.contains(name) {
+            continue;
+        }
         let is_int = model
             .var_by_name(name)
             .is_some_and(|v| matches!(v.ty.dtype, Dtype::Int | Dtype::Index(_)));
@@ -971,6 +1047,163 @@ fn build_cond_data_env(model: &Model, observed_ref: &DataEnv, params: &ParamEnv)
     cond_data
 }
 
+fn overlay_params(base: &ParamEnv, overlay: &ParamEnv) -> ParamEnv {
+    let mut out = base.clone();
+    for (name, vals) in &overlay.reals {
+        out.discrete.remove(name);
+        out.reals.insert(name.clone(), vals.clone());
+    }
+    for (name, vals) in &overlay.discrete {
+        out.reals.remove(name);
+        out.discrete.insert(name.clone(), vals.clone());
+    }
+    out
+}
+
+fn draw_to_rep_param_env(
+    model: &Model,
+    draw: &Draw,
+    fallback: &ParamEnv,
+    indep_latent_pairs: &[(String, String)],
+) -> ParamEnv {
+    let mut params = draw_to_param_env(model, draw, fallback);
+    for (orig_name, rep_name) in indep_latent_pairs {
+        if let Some(d) = params.discrete.remove(rep_name) {
+            params.reals.remove(orig_name);
+            params.discrete.insert(orig_name.clone(), d);
+        } else if let Some(r) = params.reals.remove(rep_name) {
+            params.discrete.remove(orig_name);
+            params.reals.insert(orig_name.clone(), r);
+        }
+    }
+    params
+}
+
+fn build_continuation_prefix(
+    ctx: &PosteriorSimCtx<'_>,
+    theta_params: &ParamEnv,
+) -> Result<(DataEnv, ContinuationPrefix), String> {
+    let mut ext_data = build_cond_data_env(
+        ctx.model,
+        ctx.observed_ref,
+        theta_params,
+        ctx.local_seq_latents,
+    );
+    let mut prefix_dim_lens = BTreeMap::new();
+    for &(dim_id, ref name, prefix_len, extended_len) in ctx.continuation_lens {
+        prefix_dim_lens.insert(dim_id, prefix_len);
+        ext_data.dim_sizes.insert(name.clone(), extended_len);
+    }
+
+    let mut prefix_values: BTreeMap<numenomics_model::VarId, Vec<f64>> = BTreeMap::new();
+    for cont in ctx.replicated.continuation_dims() {
+        for var in &cont.local_latents {
+            let vals = if let Some(r) = theta_params.reals.get(&var.name) {
+                r.clone()
+            } else if let Some(d) = theta_params.discrete.get(&var.name) {
+                #[allow(clippy::cast_precision_loss)]
+                d.iter().map(|&idx| idx as f64).collect()
+            } else {
+                return Err(format!(
+                    "Posterior SBC prefix continuation missing baseline latent draw for `{}`",
+                    var.name
+                ));
+            };
+            prefix_values.insert(var.id, vals);
+        }
+        for target in &cont.local_targets {
+            let vals = if let Some(r) = ctx.observed_ref.reals.get(&target.name) {
+                r.clone()
+            } else if let Some(ints) = ctx.observed_ref.ints.get(&target.name) {
+                #[allow(clippy::cast_precision_loss)]
+                ints.iter().map(|&i| i as f64).collect()
+            } else {
+                return Err(format!(
+                    "Posterior SBC prefix continuation missing observed data `{}`",
+                    target.name
+                ));
+            };
+            prefix_values.insert(target.id, vals);
+        }
+    }
+
+    Ok((
+        ext_data,
+        ContinuationPrefix {
+            prefix_dim_lens,
+            prefix_values,
+        },
+    ))
+}
+
+/// Evaluates the joint log-likelihood of the replicated / continuation observations only:
+/// full `y_rep` for `Set`-replicated factors and suffix `t >= T` for `Seq`-continued factors.
+fn eval_continuation_joint_ll(
+    model: &Model,
+    data_ref: &DataEnv,
+    params: &ParamEnv,
+    continued_dims: &[SeqContinuedDim],
+    prefix_dim_lens: &BTreeMap<DimId, usize>,
+) -> Result<f64, String> {
+    let mut ctx = EvalContext::build(model, data_ref, params).map_err(outcome_to_string)?;
+    ctx.check_supports().map_err(outcome_to_string)?;
+    ctx.eval_deterministics().map_err(outcome_to_string)?;
+
+    let mut continued_factor_axes: BTreeMap<numenomics_model::FactorId, Vec<(usize, usize)>> =
+        BTreeMap::new();
+    for cont in continued_dims {
+        let prefix_len = prefix_dim_lens[&cont.source.id];
+        for &(fid, axis) in &cont.observed_factors {
+            continued_factor_axes
+                .entry(fid)
+                .or_default()
+                .push((axis, prefix_len));
+        }
+    }
+
+    let mut total = 0.0_f64;
+    for factor in &model.factors {
+        let FactorKind::Dist {
+            role: FactorRole::Observed,
+            ..
+        } = &factor.kind
+        else {
+            continue;
+        };
+        let raw_ll = ctx.eval_factor_pointwise(factor).map_err(|other| {
+            format!(
+                "continuation joint_log_lik failed on factor {:?}: {}",
+                factor.id,
+                outcome_to_string(other)
+            )
+        })?;
+        if let Some(axes) = continued_factor_axes.get(&factor.id) {
+            let plate_shape: Vec<usize> =
+                factor.plates.iter().map(|d| ctx.dim_sizes()[d]).collect();
+            let strides = compute_strides(&plate_shape);
+            for (flat, entry) in raw_ll.into_iter().enumerate() {
+                let Some(val) = entry else {
+                    continue;
+                };
+                let coords = unflatten(flat, &strides, &plate_shape);
+                if axes
+                    .iter()
+                    .all(|&(axis, prefix_len)| coords[axis] >= prefix_len)
+                {
+                    total += val;
+                }
+            }
+        } else {
+            total += raw_ll.into_iter().flatten().sum::<f64>();
+        }
+    }
+    if !total.is_finite() {
+        return Err("continuation joint_log_lik produced non-finite total".to_owned());
+    }
+    Ok(total)
+}
+
+#[allow(clippy::too_many_lines)]
 fn run_single_posterior_sim(
     ctx: &PosteriorSimCtx<'_>,
     sim_idx: usize,
@@ -980,32 +1213,77 @@ fn run_single_posterior_sim(
 ) {
     let seeds = SimSeeds::new(ctx.config.refit_sample.seed, sim_idx);
     let theta_params = draw_to_param_env(ctx.model, theta_draw, ctx.empty_params);
-    let cond_data = build_cond_data_env(ctx.model, ctx.observed_ref, &theta_params);
 
-    let (rep_ref, out) = match simulate_and_refit(ctx, sim_idx, &seeds, &cond_data) {
-        Ok(tuple) => tuple,
-        Err(msg) => {
-            state.n_failed_sims += 1;
-            state.last_error = Some(msg);
-            return;
-        }
-    };
+    let (ll_ref, true_ll_params, out) =
+        match simulate_and_refit(ctx, sim_idx, &seeds, &theta_params) {
+            Ok(tuple) => tuple,
+            Err(msg) => {
+                state.n_failed_sims += 1;
+                state.last_error = Some(msg);
+                return;
+            }
+        };
     state.reduced_dim = out.reduced_dim;
     state.max_rank = out.reconstructed_draws.len();
     state.total_divergences += out.divergences;
 
     let (true_ll, ll_draws_opt) = if ctx.config.include_joint_log_lik {
-        let true_res = match PointwiseLogLik.eval(ctx.model, &rep_ref, &theta_params) {
-            Ok(res) => res.total,
-            Err(msg) => {
-                state.n_failed_sims += 1;
-                state.last_error = Some(format!("sim {sim_idx} true log_lik failed: {msg}"));
-                return;
+        if ctx.replicated.is_continuation() {
+            let prefix_dim_lens: BTreeMap<DimId, usize> = ctx
+                .continuation_lens
+                .iter()
+                .map(|&(did, _, prefix_len, _)| (did, prefix_len))
+                .collect();
+            let true_res = match eval_continuation_joint_ll(
+                ctx.model,
+                &ll_ref,
+                &true_ll_params,
+                ctx.replicated.continuation_dims(),
+                &prefix_dim_lens,
+            ) {
+                Ok(res) => res,
+                Err(msg) => {
+                    state.n_failed_sims += 1;
+                    state.last_error = Some(format!("sim {sim_idx} true log_lik failed: {msg}"));
+                    return;
+                }
+            };
+            let mut draw_lls = Vec::with_capacity(out.reconstructed_draws.len());
+            for draw in &out.reconstructed_draws {
+                let d_params = draw_to_param_env(ctx.model, draw, &true_ll_params);
+                match eval_continuation_joint_ll(
+                    ctx.model,
+                    &ll_ref,
+                    &d_params,
+                    ctx.replicated.continuation_dims(),
+                    &prefix_dim_lens,
+                ) {
+                    Ok(res) => draw_lls.push(res),
+                    Err(msg) => {
+                        state.n_failed_sims += 1;
+                        state.last_error =
+                            Some(format!("sim {sim_idx} refit log_lik failed: {msg}"));
+                        return;
+                    }
+                }
             }
-        };
-        let draw_lls =
-            match eval_draws_joint_ll(ctx.model, &rep_ref, &out.reconstructed_draws, &theta_params)
-            {
+            (Some(true_res), Some(draw_lls))
+        } else {
+            let true_res = match PointwiseLogLik.eval(ctx.model, &ll_ref, &true_ll_params) {
+                Ok(res) => res.total,
+                Err(msg) => {
+                    state.n_failed_sims += 1;
+                    state.last_error = Some(format!("sim {sim_idx} true log_lik failed: {msg}"));
+                    return;
+                }
+            };
+            let draw_lls = match eval_draws_joint_ll(
+                ctx.model,
+                &ll_ref,
+                &out.reconstructed_draws,
+                &true_ll_params,
+                ctx.indep_latent_pairs,
+            ) {
                 Ok(lls) => lls,
                 Err(msg) => {
                     state.n_failed_sims += 1;
@@ -1013,7 +1291,8 @@ fn run_single_posterior_sim(
                     return;
                 }
             };
-        (Some(true_res), Some(draw_lls))
+            (Some(true_res), Some(draw_lls))
+        }
     } else {
         (None, None)
     };
@@ -1042,12 +1321,36 @@ fn simulate_and_refit(
     ctx: &PosteriorSimCtx<'_>,
     sim_idx: usize,
     seeds: &SimSeeds,
-    cond_data: &DataEnv,
-) -> Result<(DataEnv, crate::cascade::SampleOutput), String> {
-    let pp = PriorPredictive
-        .sample(ctx.cond_model, cond_data, seeds.data)
-        .map_err(|msg| format!("sim {sim_idx} y_rep simulation failed: {msg}"))?;
-    let (_, rep_ref) = build_sim_data(ctx.model, ctx.observed_data, ctx.observed_ref, &pp.y_sim);
+    theta_params: &ParamEnv,
+) -> Result<(DataEnv, ParamEnv, crate::cascade::SampleOutput), String> {
+    let (pp, ll_ref) = if ctx.replicated.is_continuation() {
+        let (ext_data, prefix) = build_continuation_prefix(ctx, theta_params)
+            .map_err(|msg| format!("sim {sim_idx} continuation prefix failed: {msg}"))?;
+        let pp =
+            PriorPredictive::sample_continuation(ctx.cond_model, &ext_data, &prefix, seeds.data)
+                .map_err(|msg| format!("sim {sim_idx} y_rep continuation failed: {msg}"))?;
+        let mut ext_ref = ctx.observed_ref.clone();
+        for &(_, ref name, _, extended) in ctx.continuation_lens {
+            ext_ref.dim_sizes.insert(name.clone(), extended);
+        }
+        let (_, ll_ref) = build_sim_data(ctx.model, ctx.observed_data, &ext_ref, &pp.y_sim);
+        (pp, ll_ref)
+    } else {
+        let cond_data = build_cond_data_env(
+            ctx.model,
+            ctx.observed_ref,
+            theta_params,
+            ctx.local_seq_latents,
+        );
+        let pp = PriorPredictive
+            .sample(ctx.cond_model, &cond_data, seeds.data)
+            .map_err(|msg| format!("sim {sim_idx} y_rep simulation failed: {msg}"))?;
+        let (_, rep_ref) =
+            build_sim_data(ctx.model, ctx.observed_data, ctx.observed_ref, &pp.y_sim);
+        (pp, rep_ref)
+    };
+
+    let true_ll_params = overlay_params(theta_params, &pp.params);
     let both = ctx
         .replicated
         .bind(ctx.observed_data, &pp.y_sim)
@@ -1062,7 +1365,7 @@ fn simulate_and_refit(
     };
     let out = sample_posterior(&aug_post, &refit_cfg, &ctx.model.name)
         .map_err(|msg| format!("sim {sim_idx} refit sampling failed: {msg}"))?;
-    Ok((rep_ref, out))
+    Ok((ll_ref, true_ll_params, out))
 }
 
 fn eval_draws_joint_ll(
@@ -1070,10 +1373,11 @@ fn eval_draws_joint_ll(
     data_ref: &DataEnv,
     draws: &[Draw],
     fallback: &ParamEnv,
+    indep_latent_pairs: &[(String, String)],
 ) -> Result<Vec<f64>, String> {
     let mut lls = Vec::with_capacity(draws.len());
     for draw in draws {
-        let params = draw_to_param_env(model, draw, fallback);
+        let params = draw_to_rep_param_env(model, draw, fallback, indep_latent_pairs);
         let res = PointwiseLogLik.eval(model, data_ref, &params)?;
         lls.push(res.total);
     }
@@ -1099,7 +1403,7 @@ fn record_ranks_for_sim(
             if let Some(v) = draw
                 .values
                 .get(&spec.var_name)
-                .and_then(|vec| vec.get(spec.elem_index))
+                .and_then(|vec| vec.get(spec.refit_elem_index))
                 .copied()
             {
                 draw_buf.push(v);
@@ -1117,6 +1421,15 @@ fn select_tracked_params(
     dim_sizes: &BTreeMap<String, usize>,
     max_tracked_params: usize,
 ) -> Vec<TrackedParamSpec> {
+    select_tracked_params_with_refit_dims(model, dim_sizes, dim_sizes, max_tracked_params)
+}
+
+fn select_tracked_params_with_refit_dims(
+    model: &Model,
+    dim_sizes: &BTreeMap<String, usize>,
+    refit_dim_sizes: &BTreeMap<String, usize>,
+    max_tracked_params: usize,
+) -> Vec<TrackedParamSpec> {
     let mut out = Vec::new();
     // Pass 1: scalar hyperparameters in declaration order.
     for var in &model.vars {
@@ -1128,32 +1441,64 @@ fn select_tracked_params(
                 label: var.name.clone(),
                 var_name: var.name.clone(),
                 elem_index: 0,
+                refit_elem_index: 0,
             });
         }
     }
-    // Pass 2: leading plate/vector coordinates up to max_tracked_params.
-    for var in &model.vars {
-        if out.len() >= max_tracked_params {
-            return out;
-        }
-        if var.kind != VarKind::Param || var.ty.dims.is_empty() {
-            continue;
-        }
-        let len: usize = var
-            .ty
-            .dims
-            .iter()
-            .map(|&did| resolve_dim_len(model, did, dim_sizes))
-            .product();
-        for elem_index in 0..len {
+    let has_seq_dim = |var: &VarDecl| {
+        var.ty.dims.iter().any(|&did| {
+            model
+                .dim(did)
+                .is_some_and(|d| matches!(d.kind, DimKind::Seq))
+        })
+    };
+    // Pass 2: non-Seq plate/vector parameters (e.g. HMM `pi`, `trans`, `mu`).
+    // Pass 3: Seq-indexed local latent coordinates (remapped to refit strides if extended).
+    for want_seq in [false, true] {
+        for var in &model.vars {
             if out.len() >= max_tracked_params {
                 return out;
             }
-            out.push(TrackedParamSpec {
-                label: format!("{}[{elem_index}]", var.name),
-                var_name: var.name.clone(),
-                elem_index,
-            });
+            if var.kind != VarKind::Param || var.ty.dims.is_empty() || has_seq_dim(var) != want_seq
+            {
+                continue;
+            }
+            let base_shape: Vec<usize> = var
+                .ty
+                .dims
+                .iter()
+                .map(|&did| resolve_dim_len(model, did, dim_sizes))
+                .collect();
+            let refit_shape: Vec<usize> = var
+                .ty
+                .dims
+                .iter()
+                .map(|&did| resolve_dim_len(model, did, refit_dim_sizes))
+                .collect();
+            let len = shape_len(&base_shape);
+            let base_strides = compute_strides(&base_shape);
+            let refit_strides = compute_strides(&refit_shape);
+            for elem_index in 0..len {
+                if out.len() >= max_tracked_params {
+                    return out;
+                }
+                let refit_elem_index = if base_shape == refit_shape {
+                    elem_index
+                } else {
+                    let coords = unflatten(elem_index, &base_strides, &base_shape);
+                    coords
+                        .iter()
+                        .zip(&refit_strides)
+                        .map(|(&c, &s)| c * s)
+                        .sum()
+                };
+                out.push(TrackedParamSpec {
+                    label: format!("{}[{elem_index}]", var.name),
+                    var_name: var.name.clone(),
+                    elem_index,
+                    refit_elem_index,
+                });
+            }
         }
     }
     out

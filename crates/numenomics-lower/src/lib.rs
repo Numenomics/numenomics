@@ -43,5 +43,5 @@ pub use loo::{
 };
 pub use sbc::{
     JOINT_LOG_LIK_NAME, PosteriorSbcConfig, SBC_ABI_VERSION, SbcConfig, SbcMode, SbcQuantityResult,
-    SbcReport, evaluate_sbc_ranks, run_posterior_sbc, run_sbc,
+    SbcReport, SeqSbcPolicy, evaluate_sbc_ranks, run_posterior_sbc, run_sbc,
 };
