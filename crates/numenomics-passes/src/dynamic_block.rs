@@ -137,10 +137,21 @@ struct ParsedLinearTerm {
 /// replays it through [`verify_certificate`] before returning `Evidence::Proved`.
 ///
 /// # Errors
-/// Returns [`CertError`] if the optimizer's own emitted certificate fails trusted replay.
-#[allow(clippy::too_many_lines)]
+/// Returns [`CertError`] only on unrecoverable internal errors; uncertifiable candidates decline
+/// cleanly (`Ok(None)`).
 pub fn eliminate_dynamic_block(
     pre: &Density<Constrained>,
+) -> Result<Option<DynamicBlockElimination>, CertError> {
+    let mut declines = Vec::new();
+    eliminate_dynamic_block_with_declines(pre, &mut declines)
+}
+
+/// Same as [`eliminate_dynamic_block`], additionally recording an explicit `Refused` Pass 4
+/// [`Decision`] if certificate verification declines a structurally matched candidate.
+#[allow(clippy::too_many_lines, clippy::unnecessary_wraps)]
+pub(crate) fn eliminate_dynamic_block_with_declines(
+    pre: &Density<Constrained>,
+    declines: &mut Vec<Decision>,
 ) -> Result<Option<DynamicBlockElimination>, CertError> {
     // 1. Collect all candidate 1D unconstrained Real state vars with unmodified Latent Normal priors.
     let mut cands: Vec<CandVarInfo> = Vec::new();
@@ -359,6 +370,32 @@ pub fn eliminate_dynamic_block(
             .all(|t| matches!(t.access, DynamicBlockTermAccess::MatVecDot { .. }));
     if single_homoscedastic_matvec {
         return Ok(None);
+    }
+
+    // Cost gate (B4): decline unhoistable `O(N * K^2)` dense `MatVecDot` assemblies (where
+    // `obs_sd`, `offset`, or `term.scale` varies with `obs_dim`), as well as homoscedastic
+    // plate-varying-offset models (e.g. `a + b*t[i] + u1[g1[i]] + u2[g2[i]]` at large `N`)
+    // where native vectorized `ModelGraph` plates outperform per-observation dynamic assembly.
+    for o in &comp_obs {
+        let obs_sd_varies = expr_has_plate_index(pre, o.obs_sd, o.obs_dim, 0);
+        let offset_varies = o
+            .offset_leaves
+            .iter()
+            .any(|&(_, e)| expr_has_plate_index(pre, e, o.obs_dim, 0));
+        let scale_varies = o.terms.iter().any(|t| {
+            t.scale
+                .is_some_and(|s| expr_has_plate_index(pre, s, o.obs_dim, 0))
+        });
+        let has_matvec = o
+            .terms
+            .iter()
+            .any(|t| matches!(t.access, DynamicBlockTermAccess::MatVecDot { .. }));
+        if has_matvec && (obs_sd_varies || offset_varies || scale_varies) {
+            return Ok(None);
+        }
+        if !obs_sd_varies && (offset_varies || scale_varies) {
+            return Ok(None);
+        }
     }
 
     let is_dynamic = comp_var_ids.iter().any(|&vid| {
@@ -588,9 +625,22 @@ pub fn eliminate_dynamic_block(
         post.content_hash(),
         CertWitness::DynamicBlock(witness),
     );
-    // Fail-closed: if the trusted verifier declines this candidate, decline the optimization
-    // cleanly rather than aborting `compile_plan`.
-    if verify_certificate(pre, &post, &certificate).is_err() {
+    // Fail-closed: if the trusted verifier declines this candidate, record an explicit `Refused`
+    // Pass 4 decision and decline cleanly rather than aborting `compile_plan`.
+    if let Err(err) = verify_certificate(pre, &post, &certificate) {
+        let var_names = wrapper_vars
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        declines.push(Decision {
+            pass: 4,
+            rule: RuleId::new(RULE_DYNAMIC_BLOCK_MARGINAL),
+            status: DecisionStatus::Refused,
+            reason: format!("[{var_names}]: declined by certificate verifier ({err})"),
+            spans,
+            predicted_cost: None,
+        });
         return Ok(None);
     }
 
@@ -1325,16 +1375,20 @@ fn expr_has_plate_index(
     depth: usize,
 ) -> bool {
     if depth > 32 {
-        return false;
+        return true;
     }
     let Some(node) = d.exprs.get(expr) else {
-        return false;
+        return true;
     };
     match &node.kind {
         ExprKind::Atom {
             atom: Atom::PlateIndex(dim),
             ..
         } => *dim == plate,
+        ExprKind::Atom {
+            atom: Atom::Const(_) | Atom::Fill { .. },
+            ..
+        } => false,
         ExprKind::Atom {
             atom: Atom::Ref(vid),
             ..
@@ -1351,10 +1405,12 @@ fn expr_has_plate_index(
             expr_has_plate_index(d, *source, plate, depth + 1)
                 || expr_has_plate_index(d, *index, plate, depth + 1)
         }
+        ExprKind::Reduce { arg, .. } => expr_has_plate_index(d, *arg, plate, depth + 1),
         ExprKind::Contract { inputs, .. } => inputs
             .iter()
             .any(|&(e, _)| expr_has_plate_index(d, e, plate, depth + 1)),
-        _ => false,
+        // Fail-closed on any other expression node (Scan, LinOp, Select, etc.).
+        _ => true,
     }
 }
 
@@ -1367,9 +1423,9 @@ fn expr_has_any_plate_index(d: &Density<Constrained>, expr: ExprId, depth: usize
     };
     match &node.kind {
         ExprKind::Atom {
-            atom: Atom::PlateIndex(_),
+            atom: Atom::Const(_) | Atom::Fill { .. },
             ..
-        } => true,
+        } => false,
         ExprKind::Atom {
             atom: Atom::Ref(vid),
             ..
@@ -1386,10 +1442,12 @@ fn expr_has_any_plate_index(d: &Density<Constrained>, expr: ExprId, depth: usize
             expr_has_any_plate_index(d, *source, depth + 1)
                 || expr_has_any_plate_index(d, *index, depth + 1)
         }
+        ExprKind::Reduce { arg, .. } => expr_has_any_plate_index(d, *arg, depth + 1),
         ExprKind::Contract { inputs, .. } => inputs
             .iter()
             .any(|&(e, _)| expr_has_any_plate_index(d, e, depth + 1)),
-        _ => false,
+        // Fail-closed on any other expression node (Scan, LinOp, Select, etc.).
+        _ => true,
     }
 }
 

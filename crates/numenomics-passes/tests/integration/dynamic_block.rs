@@ -107,23 +107,27 @@ fn assert_fd_grad_parity(post: &ReducedPosterior, q: &[f64], tol: f64, label: &s
     assert!(lp0.is_finite(), "{label}: non-finite lp {lp0}");
 
     // 4-point Richardson central difference (`O(h^4)` truncation error) for `< 1e-10` verification.
-    let eps = 1e-4_f64;
+    let base_eps = 1e-4_f64;
     let mut q_probe = q.to_vec();
     let mut g_tmp = vec![0.0; d];
     for j in 0..d {
-        let mut eval_at = |delta: f64| -> f64 {
-            q_probe[j] = q[j] + delta;
+        // Scale step slightly when `|q[j]| >> 1` so `q[j] + h` does not lose precision to ULP(q[j]).
+        let eps = base_eps * (1.0 + 1e-4 * q[j].abs());
+        let mut eval_at = |x_val: f64| -> f64 {
+            q_probe[j] = x_val;
             let Outcome::Finite(lp) = eval.value_grad(&q_probe, &mut g_tmp) else {
-                panic!("{label}: non-finite probe at coord {j} delta={delta}");
+                panic!("{label}: non-finite probe at coord {j} x={x_val}");
             };
             q_probe[j] = q[j];
             lp
         };
-        let fm2 = eval_at(-2.0 * eps);
-        let fm1 = eval_at(-eps);
-        let fp1 = eval_at(eps);
-        let fp2 = eval_at(2.0 * eps);
-        let fd = (fm2 - 8.0 * fm1 + 8.0 * fp1 - fp2) / (12.0 * eps);
+        let xp1 = q[j] + eps;
+        let h = xp1 - q[j];
+        let fm2 = eval_at(q[j] - 2.0 * h);
+        let fm1 = eval_at(q[j] - h);
+        let fp1 = eval_at(q[j] + h);
+        let fp2 = eval_at(q[j] + 2.0 * h);
+        let fd = (fm2 - 8.0 * fm1 + 8.0 * fp1 - fp2) / (12.0 * h);
         let err = (grad[j] - fd).abs();
         let scale = 1.0 + fd.abs();
         assert!(
@@ -726,4 +730,164 @@ model obs_indexed_dot[K, G, Obs](
     assert_eq!(p_on.dynamic_block_eliminations.len(), 1);
     assert_eq!(p_off.dynamic_block_eliminations.len(), 0);
     assert_eq!(cache.misses(), 2);
+}
+
+#[test]
+fn dynamic_block_centered_hoisting_survives_1e5_1e6_1e8_shifts() {
+    let shifted_src = r"
+module test.r2d2m2_shifted
+model r2d2m2_shifted[K, J1, J2, Obs](
+    X: real[Obs, K],
+    g1: index[J1][Obs],
+    g2: index[J2][Obs],
+    y: real[Obs],
+    dir_alpha: positive[K],
+    y_center: real,
+) {
+    intercept ~ normal(y_center, 2.0)
+    sigma: positive ~ exponential(1.0)
+    r2: unit ~ beta(1.5, 2.5)
+    phi: simplex[K] ~ dirichlet(dir_alpha)
+    tau_g1: positive ~ half_normal(1.0)
+    tau_g2: positive ~ half_normal(1.0)
+
+    w = r2 / (1.0 - r2)
+    lam_beta = sigma * sqrt(w * phi)
+    lam_1 = sigma * tau_g1
+    lam_2 = sigma * tau_g2
+
+    plate k in K { z_beta[k] ~ normal(0.0, 1.0) }
+    plate j1 in J1 { z_g1[j1] ~ normal(0.0, 1.0) }
+    plate j2 in J2 { z_g2[j2] ~ normal(0.0, 1.0) }
+
+    beta = lam_beta * z_beta
+    u1 = lam_1 * z_g1
+    u2 = lam_2 * z_g2
+
+    plate i in Obs {
+        observe y[i] ~ normal(intercept + dot(X[i], beta) + u1[g1[i]] + u2[g2[i]], sigma)
+    }
+}
+";
+    let reg = ModuleRegistry::new();
+    let m_r2 = compile_source(shifted_src, &reg, Some("r2d2m2_shifted")).unwrap();
+    let p_r2 = compile_plan(&m_r2, CompileOptions::default()).unwrap();
+    assert_eq!(p_r2.dynamic_block_eliminations.len(), 1);
+
+    let (k, j1, j2, n) = (4_usize, 5_usize, 3_usize, 30_usize);
+    let x_mat: Vec<f64> = (0..n * k)
+        .map(|idx| 0.5 * ((idx * 5 + 1) as f64 * 0.37).sin())
+        .collect();
+    let g1: Vec<usize> = (0..n).map(|i| i % j1).collect();
+    let g2: Vec<usize> = (0..n).map(|i| (i * 2 + 1) % j2).collect();
+    let y_base: Vec<f64> = (0..n)
+        .map(|i| 0.8 + 0.6 * ((i + 1) as f64 * 0.41).cos())
+        .collect();
+    let dir_alpha = vec![1.0, 1.5, 2.0, 1.25];
+
+    // Reference unshifted evaluation at `shift = 0` — exact shift invariance guarantees
+    // `lp(y + S, intercept + S, y_center = S) == lp(y, intercept, y_center = 0)` and identical
+    // gradients for ALL shifts `S in {1e5, 1e6, 1e8}`!
+    let data0 = BoundData::new()
+        .with_dim("K", k)
+        .with_dim("J1", j1)
+        .with_dim("J2", j2)
+        .with_dim("Obs", n)
+        .with_reals("X", x_mat.clone())
+        .with_indices("g1", &g1)
+        .with_indices("g2", &g2)
+        .with_reals("y", y_base.clone())
+        .with_reals("dir_alpha", dir_alpha.clone())
+        .with_reals("y_center", vec![0.0]);
+    let post0 = ReducedPosterior::bind(p_r2.clone(), &data0).unwrap();
+    let q0 = vec![0.3, -0.4, 0.2, 0.1, -0.3, 0.25, -0.5, -0.2];
+    let mut g0 = vec![0.0; q0.len()];
+    let Outcome::Finite(lp0) = post0.evaluator().value_grad(&q0, &mut g0) else {
+        panic!("finite lp0");
+    };
+
+    for &shift in &[1e5_f64, 1e6_f64, 1e8_f64] {
+        let y_shifted: Vec<f64> = y_base.iter().map(|&v| v + shift).collect();
+        let data = BoundData::new()
+            .with_dim("K", k)
+            .with_dim("J1", j1)
+            .with_dim("J2", j2)
+            .with_dim("Obs", n)
+            .with_reals("X", x_mat.clone())
+            .with_indices("g1", &g1)
+            .with_indices("g2", &g2)
+            .with_reals("y", y_shifted.clone())
+            .with_reals("dir_alpha", dir_alpha.clone())
+            .with_reals("y_center", vec![shift]);
+        let post = ReducedPosterior::bind(p_r2.clone(), &data).expect("bind shifted r2d2m2");
+
+        let mut q = q0.clone();
+        q[0] += shift;
+        // 4-point Richardson central FD on `y_shifted` (exact O(1) lp thanks to `y_center = shift`).
+        assert_fd_grad_parity(&post, &q, 1e-9, &format!("r2d2m2_shift_{shift:.0e}"));
+
+        let mut g_shift = vec![0.0; q.len()];
+        let Outcome::Finite(lp_red) = post.evaluator().value_grad(&q, &mut g_shift) else {
+            panic!("finite lp at shift {shift}");
+        };
+        // Also check shift-invariance relative to `y_base` within IEEE-754 input rounding (`~1e-15 * shift`).
+        let input_round_tol = 1e-9 + 1e-12 * shift;
+        assert!(
+            (lp_red - lp0).abs() < input_round_tol,
+            "shift={shift:.0e} lp cancellation: got={lp_red} expected={lp0} diff={:.3e}",
+            (lp_red - lp0).abs()
+        );
+        for (idx, (&a, &b)) in g_shift.iter().zip(&g0).enumerate() {
+            assert!(
+                (a - b).abs() < input_round_tol * (1.0 + b.abs()),
+                "shift={shift:.0e} grad[{idx}] cancellation: got={a} expected={b} diff={:.3e}",
+                (a - b).abs()
+            );
+        }
+
+        // Exact Bayes identity vs RefInterpreter (zero cancellation in log Z!).
+        let (_th, log_jac) = post.forward_transform(&q).unwrap();
+        let draw0 = post.reconstruct(&q, 0).unwrap();
+        let dim = post.dynamic_block_dim(0).unwrap();
+        let z: Vec<f64> = (0..dim).map(|j| 0.3 * ((j + 1) as f64).sin()).collect();
+        let (var_draws, log_cond) = post
+            .conditional_dynamic_block_draw_log_density(&q, 0, &z)
+            .unwrap();
+        let ref_data = DataEnv::new()
+            .with_dim("K", k)
+            .with_dim("J1", j1)
+            .with_dim("J2", j2)
+            .with_dim("Obs", n)
+            .with_reals("X", x_mat.clone())
+            .with_indices("g1", &g1)
+            .with_indices("g2", &g2)
+            .with_reals("y", y_shifted)
+            .with_reals("dir_alpha", dir_alpha.clone())
+            .with_real("y_center", shift);
+        let mut ref_params = ParamEnv::new();
+        for (name, vals) in &draw0.values {
+            if vals.len() == 1 {
+                ref_params = ref_params.with_real(name.clone(), vals[0]);
+            } else {
+                ref_params = ref_params.with_reals(name.clone(), vals.clone());
+            }
+        }
+        for (name, vals) in &var_draws {
+            ref_params = ref_params.with_reals(name.clone(), vals.clone());
+        }
+        let lp_joint_ref = RefInterpreter::new(&m_r2)
+            .eval_log_density(&ref_data, &ref_params)
+            .as_finite()
+            .expect("ref finite");
+        let lhs = lp_red + log_cond;
+        let rhs = lp_joint_ref + log_jac;
+        // `RefInterpreter` evaluates `intercept + dot(...)` at magnitude `shift`, incurring
+        // `O(N * eps_mach * shift)` rounding; our centered hoisted formula has zero cancellation.
+        let ref_tol = 1e-9 * (1.0 + rhs.abs()) + 1e-14 * shift;
+        assert!(
+            (lhs - rhs).abs() < ref_tol,
+            "shifted r2d2m2 (shift={shift:.0e}) log Z mismatch: lhs={lhs} rhs={rhs} diff={:.3e} (tol={ref_tol:.3e})",
+            (lhs - rhs).abs()
+        );
+    }
 }

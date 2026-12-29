@@ -782,9 +782,10 @@ impl SparseGaussianPlan {
     }
 
     /// Evaluate the exact canonical Gaussian log-marginal integral into caller-owned slices
-    /// (zero heap allocations; derivative proved in
+    /// (zero heap allocations; derivative of `logMarginal` proved in
     /// `Cascade.Transforms.DynamicBlock.dynamicBlock_logMarginal_deriv` and Gaussian integral
-    /// normalization `(b/2) ln(2π)` proved in `Cascade.Transforms.SchurCollapseV06`):
+    /// normalization `(b/2) ln(2π)` via `Normalization.lean`'s `integral_exp_neg_mul_sqn` /
+    /// `lintegral_comp_affine`):
     ///
     /// `log ∫ exp(h^T w - 1/2 w^T H w) dw = 1/2 h^T H^{-1} h - 1/2 log det(H) + (b/2) ln(2π)`.
     ///

@@ -165,8 +165,9 @@ pub const RULE_DYNAMIC_BLOCK_MARGINAL: &str = "pass4.dynamic_block_marginal";
 
 /// Canonical Lean 4 theorem proved in `pudding/lean/src/Cascade/Transforms/DynamicBlock.lean`
 /// establishing the exact envelope + support-restricted trace derivative of `logMarginal`
-/// (paired with `Cascade.Transforms.SchurCollapseV06` for the exact `(d/2) ln(2π)` Gaussian
-/// integral normalization and `TakahashiSelectedInverse.trace_mul_eq_sum_support`).
+/// (paired with `TakahashiSelectedInverse.trace_mul_eq_sum_support` and `Normalization.lean`'s
+/// `integral_exp_neg_mul_sqn` / `lintegral_comp_affine` for the `(d/2) ln(2π)` Gaussian
+/// integral normalization).
 pub const THEOREM_DYNAMIC_BLOCK_MARGINAL: &str =
     "Cascade.Transforms.DynamicBlock.dynamicBlock_logMarginal_deriv";
 

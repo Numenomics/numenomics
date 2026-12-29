@@ -205,6 +205,84 @@ fn dynamic_block_r2d2m2_and_gdsem_pass_full_audit_plan_and_posterior_parity() {
 }
 
 #[test]
+fn dynamic_block_must_fix_2_reduce_in_obs_sd_and_offset_bind_and_audit() {
+    let reg = ModuleRegistry::new();
+    let (k, g1_len, g2_len, n) = (3_usize, 4_usize, 3_usize, 18_usize);
+    let x_mat: Vec<f64> = (0..n * k)
+        .map(|idx| 0.3 * ((idx * 5 + 1) as f64 * 0.37).sin())
+        .collect();
+    let g1: Vec<usize> = (0..n).map(|i| i % g1_len).collect();
+    let g2: Vec<usize> = (0..n).map(|i| (i * 2 + 1) % g2_len).collect();
+    let y: Vec<f64> = (0..n)
+        .map(|i| 0.5 * ((i + 1) as f64 * 0.29).cos())
+        .collect();
+    let data = BoundData::new()
+        .with_dim("K", k)
+        .with_dim("G1", g1_len)
+        .with_dim("G2", g2_len)
+        .with_dim("Obs", n)
+        .with_reals("X", x_mat)
+        .with_indices("g1", &g1)
+        .with_indices("g2", &g2)
+        .with_reals("y", y);
+
+    let cases = [
+        (
+            "reduce_sum_obs_sd",
+            "observe y[i] ~ normal(alpha[g1[i]] + gamma[g2[i]], sigma * exp(0.1 * sum(X[i])))",
+        ),
+        (
+            "reduce_lse_obs_sd",
+            "observe y[i] ~ normal(alpha[g1[i]] + gamma[g2[i]], exp(log_sum_exp(X[i])))",
+        ),
+        (
+            "reduce_sum_offset",
+            "observe y[i] ~ normal(sum(X[i]) + alpha[g1[i]] + gamma[g2[i]], exp(eta_s[g1[i]]))",
+        ),
+        (
+            "reduce_mean_offset",
+            "observe y[i] ~ normal(mean(X[i]) + alpha[g1[i]] + gamma[g2[i]], exp(eta_s[g1[i]]))",
+        ),
+        (
+            "reduce_max_offset",
+            "observe y[i] ~ normal(max(X[i]) + alpha[g1[i]] + gamma[g2[i]], exp(eta_s[g1[i]]))",
+        ),
+    ];
+
+    for (name, obs_line) in cases {
+        let src = format!(
+            r"
+module mf2.{name}
+model {name}[K, G1, G2, Obs](
+    X: real[Obs, K],
+    g1: index[G1][Obs],
+    g2: index[G2][Obs],
+    y: real[Obs],
+) {{
+    sigma: positive ~ exponential(1.0)
+    tau_a: positive ~ half_normal(1.5)
+    tau_g2: positive ~ half_normal(1.0)
+    plate j in G1 {{
+        eta_s[j] ~ normal(-0.2, 0.5)
+        alpha[j] ~ normal(0.0, tau_a)
+    }}
+    plate m in G2 {{
+        gamma[m] ~ normal(0.0, tau_g2)
+    }}
+    plate i in Obs {{
+        {obs_line}
+    }}
+}}
+"
+        );
+        let model = compile_source(&src, &reg, Some(name)).expect(name);
+        let plan = compile_plan(&model, CompileOptions::default()).expect(name);
+        let report = audit_plan(&plan, &data).expect(name);
+        assert!(report.passed, "{name} audit_plan failed: {report:#?}");
+    }
+}
+
+#[test]
 #[ignore = "release micro-benchmark: run with `cargo test --release -p numenomics-lower --test integration bench_dynamic_block -- --ignored --nocapture`"]
 fn bench_dynamic_block_uncollapsed_vs_collapsed() {
     use numenomics_model::Outcome;
@@ -364,4 +442,136 @@ model ridge[K, Obs](X: real[Obs, K], y: real[Obs]) {
             "\n[BENCH Ridge K={k}, N={n}]: bind={bind_ms:.2} ms, val_grad={grad_us:.2} us (DynamicBlock declined cleanly)"
         );
     }
+
+    // 4. Opus Must-Fix #1 regression suite:
+    //    (a) `a + b*t[i] + dot(X[i], beta) + u[g[i]]` at K=50, N=1000 (bind + grad) & K=20, N=500
+    //    (b) Heteroscedastic Ridge `sigma = exp(c + b*t[i])`, K=20, N=500
+    //    (c) Large-N `gdsem (G1=30, G2=20, N=2000)` (group-hoisted O(G + a_nnz)!)
+    //    (d) `crossed effects + covariate (N=2000)`
+    let mixed_cov_src = r"
+module bench.mixed_cov
+model mixed_cov[K, G, Obs](X: real[Obs, K], g: index[G][Obs], t: real[Obs], y: real[Obs]) {
+    a ~ normal(0.0, 2.0)
+    b ~ normal(0.0, 1.0)
+    tau_b: positive ~ half_normal(1.0)
+    tau_u: positive ~ half_normal(1.0)
+    sigma: positive ~ exponential(1.0)
+    plate k in K { z_b[k] ~ normal(0.0, 1.0) }
+    plate j in G { z_u[j] ~ normal(0.0, 1.0) }
+    beta = tau_b * z_b
+    u = tau_u * z_u
+    plate i in Obs { observe y[i] ~ normal(a + b * t[i] + dot(X[i], beta) + u[g[i]], sigma) }
+}
+";
+    let m_mc = compile_source(mixed_cov_src, &reg, Some("mixed_cov")).unwrap();
+    let p_mc = compile_plan(&m_mc, CompileOptions::default()).unwrap();
+    assert!(
+        p_mc.dynamic_block_eliminations.is_empty(),
+        "mixed_cov must decline DynamicBlock (no O(N*K^2) blowup)"
+    );
+    let (k_mc, g_mc, n_mc) = (50_usize, 20_usize, 1000_usize);
+    let d_mc = BoundData::new()
+        .with_dim("K", k_mc)
+        .with_dim("G", g_mc)
+        .with_dim("Obs", n_mc)
+        .with_reals(
+            "X",
+            (0..n_mc * k_mc).map(|i| 0.3 * (i as f64).sin()).collect(),
+        )
+        .with_indices("g", &(0..n_mc).map(|i| i % g_mc).collect::<Vec<_>>())
+        .with_reals("t", (0..n_mc).map(|i| 0.1 * (i as f64 * 0.01)).collect())
+        .with_reals("y", (0..n_mc).map(|i| 0.5 * (i as f64).cos()).collect());
+    let t0 = Instant::now();
+    let post_mc = ReducedPosterior::bind(p_mc, &d_mc).unwrap();
+    let bind_mc_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let q_mc = vec![0.1; post_mc.layout().total_dim];
+    let mut g_buf = vec![0.0; q_mc.len()];
+    let mut ev_mc = post_mc.evaluator();
+    let t1 = Instant::now();
+    for _ in 0..500 {
+        assert!(matches!(
+            ev_mc.value_grad(&q_mc, &mut g_buf),
+            Outcome::Finite(_)
+        ));
+    }
+    let grad_mc_us = t1.elapsed().as_secs_f64() * 1e6 / 500.0;
+    println!(
+        "[BENCH mixed_cov K=50, G=20, N=1000]: bind={bind_mc_ms:.2} ms, val_grad={grad_mc_us:.2} us (declined cleanly)"
+    );
+
+    let hetero_ridge_src = r"
+module bench.hetero_ridge
+model hetero_ridge[K, Obs](X: real[Obs, K], t: real[Obs], y: real[Obs]) {
+    a ~ normal(0.0, 2.0)
+    c ~ normal(0.0, 1.0)
+    b ~ normal(0.0, 0.5)
+    tau: positive ~ half_normal(1.0)
+    plate k in K { z[k] ~ normal(0.0, 1.0) }
+    beta = tau * z
+    plate i in Obs { observe y[i] ~ normal(a + dot(X[i], beta), exp(c + b * t[i])) }
+}
+";
+    let m_hr = compile_source(hetero_ridge_src, &reg, Some("hetero_ridge")).unwrap();
+    let p_hr = compile_plan(&m_hr, CompileOptions::default()).unwrap();
+    assert!(
+        p_hr.dynamic_block_eliminations.is_empty(),
+        "hetero_ridge must decline DynamicBlock"
+    );
+
+    let crossed_cov_src = r"
+module bench.crossed_cov
+model crossed_cov[G1, G2, Obs](g1: index[G1][Obs], g2: index[G2][Obs], t: real[Obs], y: real[Obs]) {
+    a ~ normal(0.0, 2.0)
+    b ~ normal(0.0, 1.0)
+    tau1: positive ~ half_normal(1.0)
+    tau2: positive ~ half_normal(1.0)
+    sigma: positive ~ exponential(1.0)
+    plate j in G1 { z1[j] ~ normal(0.0, 1.0) }
+    plate m in G2 { z2[m] ~ normal(0.0, 1.0) }
+    u1 = tau1 * z1
+    u2 = tau2 * z2
+    plate i in Obs { observe y[i] ~ normal(a + b * t[i] + u1[g1[i]] + u2[g2[i]], sigma) }
+}
+";
+    let model_crossed = compile_source(crossed_cov_src, &reg, Some("crossed_cov")).unwrap();
+    let plan_crossed = compile_plan(&model_crossed, CompileOptions::default()).unwrap();
+    assert!(
+        plan_crossed.dynamic_block_eliminations.is_empty(),
+        "crossed_cov (homoscedastic plate-varying offset) must decline DynamicBlock"
+    );
+
+    // Large-N `gdsem_heteroscedastic` (G1=30, G2=20, N=2000) with group-hoisted O(G + a_nnz)!
+    let data_gd_lg = make_gdsem_data(30, 20, 2000);
+    let post_gd_lg_b = ReducedPosterior::bind(
+        compile_plan(&m_gd, CompileOptions::default().with_dynamic_block(false)).unwrap(),
+        &data_gd_lg,
+    )
+    .unwrap();
+    let post_gd_lg_d = ReducedPosterior::bind(
+        compile_plan(&m_gd, CompileOptions::default()).unwrap(),
+        &data_gd_lg,
+    )
+    .unwrap();
+    let cfg_lg = SampleConfig {
+        n_chains: 4,
+        n_warmup: 300,
+        n_draws: 300,
+        seed: 42,
+    };
+    let out_lg_b = sample_posterior(&post_gd_lg_b, &cfg_lg, "gdsem_lg_base").unwrap();
+    let out_lg_d = sample_posterior(&post_gd_lg_d, &cfg_lg, "gdsem_lg_db").unwrap();
+    let e_lg_b = min_ess(&out_lg_b) / (out_lg_b.sample_ms.max(1) as f64 / 1000.0);
+    let e_lg_d = min_ess(&out_lg_d) / (out_lg_d.sample_ms.max(1) as f64 / 1000.0);
+    println!(
+        "[BENCH gdsem_heteroscedastic LARGE-N (G1=30,G2=20,N=2000)]: \
+         base({}D)={}ms divs={} minESS/s={e_lg_b:.1} | \
+         DynamicBlock({}D)={}ms divs={} minESS/s={e_lg_d:.1} ({:.2}x)",
+        out_lg_b.reduced_dim,
+        out_lg_b.sample_ms,
+        out_lg_b.divergences,
+        out_lg_d.reduced_dim,
+        out_lg_d.sample_ms,
+        out_lg_d.divergences,
+        e_lg_d / e_lg_b.max(1e-9),
+    );
 }

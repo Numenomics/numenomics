@@ -4,7 +4,7 @@ use crate::dense_gp::{
     DenseGpAnalysis, DenseGpCertDecline, DenseGpElimination, collect_dense_gp_referenced_vars,
     dense_gp_bindable_in_density, dense_gp_decline_decisions, eliminate_dense_gp,
 };
-use crate::dynamic_block::{DynamicBlockElimination, eliminate_dynamic_block};
+use crate::dynamic_block::{DynamicBlockElimination, eliminate_dynamic_block_with_declines};
 use crate::fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
 use crate::hmm_marginal::{HmmMarginalElimination, eliminate_hmm_marginal};
 use crate::logquad::{
@@ -625,12 +625,15 @@ fn compile_with_passes(
             decisions.extend(decline_decisions);
         }
         if opts.enable_dynamic_block {
-            while let Some(db) = eliminate_dynamic_block(&current)? {
+            let mut db_declines = Vec::new();
+            while let Some(db) = eliminate_dynamic_block_with_declines(&current, &mut db_declines)?
+            {
                 opts.admit(&db.rewrite, &db.certificate)?;
                 decisions.push(db.rewrite.explain.clone());
                 current = db.rewrite.post.clone();
                 dynamic_block_eliminations.push(db);
             }
+            decisions.extend(db_declines);
         }
         decisions.extend(skipped_logquad_decisions(&current));
     }
