@@ -25,15 +25,21 @@ use numenomics_core::oracle::{
 };
 use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::ResultPayload;
-use numenomics_diag::rhat::rank_split_rhat_and_bulk_ess;
+use numenomics_diag::ess::bulk_tail_ess;
+use numenomics_diag::rhat::rank_split_rhat;
+use numenomics_lower::{
+    NUMFIT_SCHEMA_VERSION, NumFit, PredictData, PredictKind, PriorPredictive, compute_loo,
+    predict_by_observable,
+};
 use numenomics_model::{
-    BijectorKind, DecisionStatus, DimId, Draw, Dtype, Evaluator, Evidence, Model, Outcome,
-    Posterior, Size, VarDecl, VarKind,
+    BijectorKind, DecisionStatus, DimId, Draw, Dtype, Evaluator, Evidence, FactorKind, FactorRole,
+    Model, Outcome, Posterior, PotentialRole, Size, Stage, VarDecl, VarKind,
 };
 use numenomics_passes::{
     BoundData, CompileOptions, CompiledPlan, CoordinateSpace, ReducedPosterior, ReducedScratch,
     compile_plan, reconstruction_seed,
 };
+use numenomics_ref::DataEnv;
 use numenomics_stan_import::import_stan;
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
 use serde::Serialize;
@@ -53,6 +59,33 @@ const MAX_PLATE_COORDS: usize = 10;
 const LARGE_MODEL_THRESHOLD: usize = 32;
 /// Maximum total parameter summary rows returned to keep browser DOM updates snappy.
 const MAX_TOTAL_SUMMARIES: usize = 32;
+/// Maximum scalar parameters included in `chain_draws` for trace and Rank-ECDF plots.
+const MAX_TRACE_PARAMS: usize = 64;
+/// Maximum draws per chain included in `chain_draws` (evenly strided if exceeded).
+const MAX_TRACE_DRAWS_PER_CHAIN: usize = 250;
+/// Maximum total draws across all chains per parameter in `chain_draws` so worst-case
+/// browser JSON payloads stay well under 1 MB even on `8×5000` runs.
+const MAX_TRACE_DRAWS_PER_PARAM: usize = 1_000;
+/// Maximum posterior draws used for in-browser posterior predictive checks.
+const MAX_PPC_DRAWS: usize = 200;
+/// Maximum sample draw curves serialized for PPC / prior-predictive overlays.
+const MAX_PREDICTIVE_SAMPLE_DRAWS: usize = 40;
+/// Maximum observations serialized in PPC / prior-predictive quantile and overlay arrays.
+const MAX_PREDICTIVE_OBS: usize = 512;
+/// Safe interactive upper bound on prior predictive forward simulation draws.
+const MAX_PRIOR_PREDICTIVE_DRAWS: usize = 200;
+/// Minimum posterior draws required to run PSIS-LOO.
+const MIN_LOO_DRAWS_REQUIRED: usize = 4;
+/// Lower clamp on the dynamic per-observation LOO draw budget (when enough draws exist).
+const MIN_LOO_DRAWS_BUDGET: usize = 16;
+/// Upper cap on posterior draws used for in-browser PSIS-LOO / WAIC evaluation.
+const MAX_LOO_DRAWS: usize = 400;
+/// Upper cap on `draws * n_obs` cells evaluated by in-browser PSIS-LOO (~< 0.4s in WASM).
+const MAX_LOO_CELLS: usize = 200_000;
+/// Maximum number of observations for automatic in-browser PSIS-LOO.
+const MAX_LOO_OBS: usize = 2_000;
+/// Maximum pointwise Pareto-k values serialized in `loo.pareto_k`.
+const MAX_LOO_PARETO_K: usize = 2_048;
 
 // ============================================================================
 // Single-Threaded WASM Oracle Adapter over `ReducedPosterior`
@@ -436,6 +469,117 @@ struct ParamSummaryJson {
     q95: Option<f64>,
     rhat: Option<f64>,
     ess_bulk: f64,
+    ess_tail: f64,
+    mcse: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct ParamTraceJson {
+    name: String,
+    chains: Vec<Vec<f64>>,
+}
+
+#[derive(Serialize)]
+struct PredictiveObservableJson {
+    name: String,
+    observed: Vec<f64>,
+    n_obs: usize,
+    q05: Vec<f64>,
+    q25: Vec<f64>,
+    q50: Vec<f64>,
+    q75: Vec<f64>,
+    q95: Vec<f64>,
+    sample_draws: Vec<Vec<f64>>,
+    obs_truncated: bool,
+}
+
+#[derive(Serialize)]
+struct PpcPayload {
+    available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    n_draws_used: usize,
+    observables: Vec<PredictiveObservableJson>,
+}
+
+impl PpcPayload {
+    fn unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            available: false,
+            reason: Some(reason.into()),
+            n_draws_used: 0,
+            observables: Vec::new(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct LooKCountsJson {
+    good: usize,
+    ok: usize,
+    bad: usize,
+    very_bad: usize,
+}
+
+#[derive(Serialize)]
+struct LooPayload {
+    available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elpd_loo: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    se_elpd_loo: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p_loo: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waic: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elpd_waic: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    p_waic: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_pareto_k: Option<f64>,
+    n_obs: usize,
+    n_draws: usize,
+    pareto_k: Vec<Option<f64>>,
+    pareto_k_truncated: bool,
+    k_counts: LooKCountsJson,
+}
+
+impl LooPayload {
+    fn unavailable(reason: impl Into<String>) -> Self {
+        Self {
+            available: false,
+            reason: Some(reason.into()),
+            elpd_loo: None,
+            se_elpd_loo: None,
+            p_loo: None,
+            waic: None,
+            elpd_waic: None,
+            p_waic: None,
+            max_pareto_k: None,
+            n_obs: 0,
+            n_draws: 0,
+            pareto_k: Vec::new(),
+            pareto_k_truncated: false,
+            k_counts: LooKCountsJson {
+                good: 0,
+                ok: 0,
+                bad: 0,
+                very_bad: 0,
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct PriorPredictiveResponse {
+    model_name: String,
+    model_hash: String,
+    n_draws: usize,
+    seed: u64,
+    observables: Vec<PredictiveObservableJson>,
 }
 
 #[derive(Serialize)]
@@ -456,7 +600,14 @@ struct SampleResponse {
     draws: usize,
     divergences: usize,
     total_draws: usize,
+    /// Left `None` on `wasm32` where `std::time::Instant::now()` panics; JS measures wall time.
+    wall_ms: Option<f64>,
     summaries: Vec<ParamSummaryJson>,
+    chain_draws: Vec<ParamTraceJson>,
+    chain_draws_truncated: bool,
+    chain_draws_total_params: usize,
+    ppc: PpcPayload,
+    loo: LooPayload,
 }
 
 // ============================================================================
@@ -663,6 +814,33 @@ pub fn sample_num_json(
     }
 
     let summaries = build_summaries(&posterior, &reconstructed, out_chains, out_draws, orig_dim);
+    let (chain_draws, chain_draws_truncated, chain_draws_total_params) =
+        build_chain_draws(&posterior, &reconstructed, out_chains, out_draws);
+    let ppc = build_ppc_payload(
+        source,
+        &compiled_model,
+        &model_hash,
+        &bound,
+        &reconstructed,
+        orig_dim,
+        reduced_dim,
+        certificates_verified,
+        n_warmup,
+        raw.divergences,
+        seed,
+    );
+    let loo = build_loo_payload(
+        source,
+        &compiled_model,
+        &model_hash,
+        &bound,
+        &reconstructed,
+        orig_dim,
+        reduced_dim,
+        certificates_verified,
+        n_warmup,
+        raw.divergences,
+    );
 
     let resp = SampleResponse {
         model_name: compiled_model.name,
@@ -680,7 +858,75 @@ pub fn sample_num_json(
         draws: out_draws,
         divergences: raw.divergences,
         total_draws,
+        wall_ms: None,
         summaries,
+        chain_draws,
+        chain_draws_truncated,
+        chain_draws_total_params,
+        ppc,
+        loo,
+    };
+    serde_json::to_string(&resp).map_err(|e| e.to_string())
+}
+
+/// Pure-Rust core for [`prior_predictive_num`]: runs `numenomics_lower::PriorPredictive`
+/// forward simulation `n_draws` times (clamped to `1..=200`) and returns observed data
+/// arrays alongside simulated prior-predictive quantiles (`q05`, `q25`, `q50`, `q75`, `q95`)
+/// and up to 40 sample draw curves for ECDF/overlay plots.
+///
+/// # Errors
+/// Returns an error string if compilation, data binding, or forward simulation fails,
+/// or if the model has no `observe` likelihood factors.
+pub fn prior_predictive_num_json(
+    source: &str,
+    data_json: &str,
+    model: Option<&str>,
+    n_draws: usize,
+    seed: u64,
+) -> Result<String, String> {
+    let compiled_model = compile_source(source, &ModuleRegistry::new(), model)
+        .map_err(|e| compile_error_message(&e))?;
+    let bound = parse_data_json(data_json, &compiled_model)?;
+    let n_draws = n_draws.clamp(1, MAX_PRIOR_PREDICTIVE_DRAWS);
+    let ref_data = DataEnv {
+        dim_sizes: bound.dim_sizes.clone(),
+        reals: bound.reals.clone(),
+        ints: bound.ints.clone(),
+    };
+
+    let mut sim_by_obs: BTreeMap<String, Vec<Vec<f64>>> = BTreeMap::new();
+    for draw_idx in 0..n_draws {
+        let sample = PriorPredictive.sample(
+            &compiled_model,
+            &ref_data,
+            seed.wrapping_add(draw_idx as u64),
+        )?;
+        for (name, values) in sample.y_sim {
+            sim_by_obs.entry(name).or_default().push(values);
+        }
+    }
+
+    if sim_by_obs.is_empty() {
+        return Err(format!(
+            "model `{}` has no `observe` likelihood factors for prior predictive simulation",
+            compiled_model.name
+        ));
+    }
+
+    let observables = sim_by_obs
+        .into_iter()
+        .map(|(name, sim_draws)| {
+            let observed = extract_observed_data(&bound, &name);
+            summarize_predictive_observable(name, observed, &sim_draws)
+        })
+        .collect();
+
+    let resp = PriorPredictiveResponse {
+        model_name: compiled_model.name.clone(),
+        model_hash: compiled_model.content_hash().to_hex(),
+        n_draws,
+        seed,
+        observables,
     };
     serde_json::to_string(&resp).map_err(|e| e.to_string())
 }
@@ -756,9 +1002,30 @@ pub fn list_samplers() -> String {
     Value::from(list.to_vec()).to_string()
 }
 
+/// Runs deterministic prior predictive forward simulation (`numenomics_lower::PriorPredictive`)
+/// in-browser (clamped to `1..=200` draws) and returns compact JSON containing observed data
+/// arrays alongside simulated prior-predictive quantiles (`q05`, `q25`, `q50`, `q75`, `q95`)
+/// and up to 40 sample draw curves.
+///
+/// # Errors
+/// Returns a `JsValue` error string on compile, data binding, or simulation failures.
+#[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
+pub fn prior_predictive_num(
+    source: &str,
+    data_json: &str,
+    model: Option<String>,
+    n_draws: usize,
+    seed: u64,
+) -> Result<String, JsValue> {
+    prior_predictive_num_json(source, data_json, model.as_deref(), n_draws, seed)
+        .map_err(|e| JsValue::from_str(&e))
+}
+
 /// Compiles [`ReducedPosterior`], verifies all certificates, runs `sampler` (omitted = NUTS;
 /// see [`list_samplers`]) in-browser (clamped to `chains <= 8`, `warmup <= 2000`, `draws <= 5000`), reconstructs full-space
-/// draws, and returns compact JSON posterior summaries with `R-hat` and bulk ESS.
+/// draws, and returns compact JSON posterior summaries (`R-hat`, bulk/tail ESS, MCSE),
+/// per-chain trace draws, posterior predictive checks (`ppc`), and PSIS-LOO/WAIC (`loo`).
 ///
 /// # Errors
 /// Returns a `JsValue` error string on compile, data binding, certificate verification,
@@ -1173,7 +1440,23 @@ fn summarize_chains(name: &str, flat: &[f64], n_chains: usize, n_draws: usize) -
     let chain_slices: Vec<&[f64]> = (0..n_chains)
         .map(|c| &flat[c * n_draws..(c + 1) * n_draws])
         .collect();
-    let (rhat_res, ess_bulk) = rank_split_rhat_and_bulk_ess(&chain_slices);
+    let rhat_res = rank_split_rhat(&chain_slices);
+    let ess = bulk_tail_ess(&chain_slices);
+    let ess_bulk = if ess.ess_bulk.is_finite() {
+        ess.ess_bulk
+    } else {
+        0.0
+    };
+    let ess_tail = if ess.ess_tail.is_finite() {
+        ess.ess_tail
+    } else {
+        0.0
+    };
+    let mcse = if sd.is_finite() && ess_bulk > 0.0 {
+        finite_opt(sd / ess_bulk.sqrt())
+    } else {
+        None
+    };
 
     ParamSummaryJson {
         name: name.to_owned(),
@@ -1183,7 +1466,521 @@ fn summarize_chains(name: &str, flat: &[f64], n_chains: usize, n_draws: usize) -
         q50: finite_opt(q50),
         q95: finite_opt(q95),
         rhat: finite_opt(rhat_res.value),
-        ess_bulk: if ess_bulk.is_finite() { ess_bulk } else { 0.0 },
+        ess_bulk,
+        ess_tail,
+        mcse,
+    }
+}
+
+/// Returns evenly spaced indices in `0..len` of length `len.min(max_count)`.
+fn evenly_strided_indices(len: usize, max_count: usize) -> Vec<usize> {
+    if len == 0 || max_count == 0 {
+        return Vec::new();
+    }
+    if len <= max_count {
+        return (0..len).collect();
+    }
+    if max_count == 1 {
+        return vec![0];
+    }
+    (0..max_count)
+        .map(|i| i * (len - 1) / (max_count - 1))
+        .collect()
+}
+
+/// Extracts bounded per-chain scalar traces (`[chain][draw]`) for trace and Rank-ECDF plots.
+fn build_chain_draws(
+    posterior: &ReducedPosterior,
+    draws: &[Draw],
+    n_chains: usize,
+    n_draws: usize,
+) -> (Vec<ParamTraceJson>, bool, usize) {
+    let Some(first) = draws.first() else {
+        return (Vec::new(), false, 0);
+    };
+    let plan = posterior.plan();
+    let nc_z_names: BTreeSet<&str> = plan
+        .non_centerings
+        .iter()
+        .map(|nc| nc.non_centered_name.as_str())
+        .collect();
+
+    let mut ordered_vars: Vec<(&str, usize)> = Vec::new();
+    let mut seen_vars: BTreeSet<&str> = BTreeSet::new();
+
+    for var in &plan.post_constrained.state_vars {
+        if nc_z_names.contains(var.name.as_str()) {
+            continue;
+        }
+        if seen_vars.insert(var.name.as_str())
+            && let Some(vals) = first.values.get(&var.name)
+        {
+            ordered_vars.push((var.name.as_str(), vals.len()));
+        }
+    }
+
+    let reconstructed_names = plan
+        .hmm_marginals
+        .iter()
+        .map(|h| h.discrete_name.as_str())
+        .chain(plan.eliminations.iter().map(|e| e.eliminated_name.as_str()))
+        .chain(
+            plan.mv_eliminations
+                .iter()
+                .map(|m| m.eliminated_name.as_str()),
+        )
+        .chain(plan.non_centerings.iter().map(|n| n.centered_name.as_str()));
+    for name in reconstructed_names {
+        if seen_vars.insert(name)
+            && let Some(vals) = first.values.get(name)
+        {
+            ordered_vars.push((name, vals.len()));
+        }
+    }
+
+    let total_params: usize = ordered_vars.iter().map(|(_, len)| *len).sum();
+    let max_draws_per_chain =
+        (MAX_TRACE_DRAWS_PER_PARAM / n_chains.max(1)).clamp(1, MAX_TRACE_DRAWS_PER_CHAIN);
+    let draw_indices = evenly_strided_indices(n_draws, max_draws_per_chain);
+    let draws_subsampled = draw_indices.len() < n_draws;
+
+    let mut traces = Vec::with_capacity(total_params.min(MAX_TRACE_PARAMS));
+    'outer: for (var_name, len) in ordered_vars {
+        for k in 0..len {
+            if traces.len() >= MAX_TRACE_PARAMS {
+                break 'outer;
+            }
+            let label = if len == 1 {
+                var_name.to_owned()
+            } else {
+                format!("{var_name}[{k}]")
+            };
+            let mut chains = Vec::with_capacity(n_chains);
+            for c in 0..n_chains {
+                let mut chain_vals = Vec::with_capacity(draw_indices.len());
+                for &d in &draw_indices {
+                    let slot = c * n_draws + d;
+                    let val = draws
+                        .get(slot)
+                        .and_then(|draw| draw.values.get(var_name))
+                        .and_then(|v| v.get(k))
+                        .copied()
+                        .unwrap_or(f64::NAN);
+                    chain_vals.push(val);
+                }
+                chains.push(chain_vals);
+            }
+            traces.push(ParamTraceJson {
+                name: label,
+                chains,
+            });
+        }
+    }
+
+    let truncated = total_params > MAX_TRACE_PARAMS || draws_subsampled;
+    (traces, truncated, total_params)
+}
+
+fn is_public_fit_quantity(model: &Model, name: &str) -> bool {
+    if model.emits.iter().any(|e| e.name == name) {
+        return true;
+    }
+    match model.var_by_name(name) {
+        Some(var) => match var.kind {
+            VarKind::Param => true,
+            VarKind::Deterministic => var.ty.stage >= Stage::Param,
+            VarKind::Data | VarKind::Local => false,
+        },
+        None => false,
+    }
+}
+
+/// Builds an in-memory [`NumFit`] over an evenly strided subset of `reconstructed` draws so
+/// `numenomics_lower::predict_with_kind` and `numenomics_lower::compute_loo` run directly
+/// with zero duplicated math and zero filesystem I/O.
+#[allow(clippy::too_many_arguments)]
+fn build_in_memory_fit(
+    source: &str,
+    model: &Model,
+    model_hash: &str,
+    bound: &BoundData,
+    reconstructed: &[Draw],
+    orig_dim: usize,
+    reduced_dim: usize,
+    certificates_verified: usize,
+    warmup: usize,
+    divergences: usize,
+    max_draws: usize,
+) -> Result<NumFit, String> {
+    let Some(first) = reconstructed.first() else {
+        return Err("no reconstructed posterior draws available".to_owned());
+    };
+    let mut layout: Vec<(&str, usize)> = Vec::with_capacity(first.values.len());
+    let mut param_names = Vec::new();
+    for (name, vals) in &first.values {
+        if !is_public_fit_quantity(model, name) {
+            continue;
+        }
+        layout.push((name.as_str(), vals.len()));
+        if vals.len() == 1 {
+            param_names.push(name.clone());
+        } else {
+            for k in 0..vals.len() {
+                param_names.push(format!("{name}[{k}]"));
+            }
+        }
+    }
+
+    let indices = evenly_strided_indices(reconstructed.len(), max_draws);
+    let mut draws = Vec::with_capacity(indices.len());
+    for idx in indices {
+        let draw = &reconstructed[idx];
+        let mut row = Vec::with_capacity(param_names.len());
+        for &(name, expected_len) in &layout {
+            let vals = draw
+                .values
+                .get(name)
+                .ok_or_else(|| format!("draw {idx} missing reconstructed variable `{name}`"))?;
+            if vals.len() != expected_len {
+                return Err(format!(
+                    "draw {idx} variable `{name}` expected length {expected_len}, got {}",
+                    vals.len()
+                ));
+            }
+            row.extend_from_slice(vals);
+        }
+        draws.push(row);
+    }
+
+    let thinned_len = draws.len();
+    let canonical_source = format_source(source).unwrap_or_else(|_| source.to_owned());
+    Ok(NumFit {
+        schema_version: NUMFIT_SCHEMA_VERSION.to_owned(),
+        model_name: model.name.clone(),
+        model_hash: model_hash.to_owned(),
+        num_source: canonical_source,
+        dim_sizes: bound.dim_sizes.clone(),
+        orig_dim,
+        reduced_dim,
+        explain_text: String::new(),
+        certificates_verified,
+        param_names,
+        draws,
+        summaries: Vec::new(),
+        summaries_from_draws: false,
+        divergences,
+        chains: 1,
+        warmup,
+        draws_per_chain: thinned_len,
+    })
+}
+
+fn count_observed_terms(model: &Model, bound: &BoundData) -> usize {
+    let mut total = 0usize;
+    for factor in &model.factors {
+        let is_observed = matches!(
+            factor.kind,
+            FactorKind::Dist {
+                role: FactorRole::Observed,
+                ..
+            } | FactorKind::Potential {
+                role: PotentialRole::Observed { .. },
+                ..
+            }
+        );
+        if !is_observed {
+            continue;
+        }
+        let mut prod = 1usize;
+        for &dim_id in &factor.plates {
+            prod = prod.saturating_mul(resolve_dim_len_from_bound(model, dim_id, bound));
+        }
+        total = total.saturating_add(prod);
+    }
+    total
+}
+
+fn resolve_dim_len_from_bound(model: &Model, dim_id: DimId, bound: &BoundData) -> usize {
+    let Some(d) = model.dim(dim_id) else {
+        return 1;
+    };
+    match &d.size {
+        Size::Static(n) => *n,
+        Size::Dynamic(name) => {
+            if let Some(&n) = bound
+                .dim_sizes
+                .get(name)
+                .or_else(|| bound.dim_sizes.get(&d.name))
+            {
+                return n;
+            }
+            for v in &model.vars {
+                if v.kind == VarKind::Data && v.ty.dims.as_slice() == [dim_id] {
+                    if let Some(reals) = bound.reals.get(&v.name) {
+                        return reals.len();
+                    }
+                    if let Some(ints) = bound.ints.get(&v.name) {
+                        return ints.len();
+                    }
+                }
+            }
+            1
+        }
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn extract_observed_data(bound: &BoundData, name: &str) -> Vec<f64> {
+    if let Some(reals) = bound.reals.get(name) {
+        return reals.clone();
+    }
+    if let Some(ints) = bound.ints.get(name) {
+        return ints.iter().map(|&v| v as f64).collect();
+    }
+    Vec::new()
+}
+
+fn summarize_predictive_observable(
+    name: String,
+    observed: Vec<f64>,
+    sim_draws: &[Vec<f64>],
+) -> PredictiveObservableJson {
+    let n_obs = sim_draws.first().map_or(0, Vec::len);
+    let obs_limit = n_obs.min(MAX_PREDICTIVE_OBS);
+    let obs_truncated = n_obs > obs_limit || observed.len() > obs_limit;
+    let observed_capped = observed.into_iter().take(obs_limit).collect();
+
+    let mut q05 = Vec::with_capacity(obs_limit);
+    let mut q25 = Vec::with_capacity(obs_limit);
+    let mut q50 = Vec::with_capacity(obs_limit);
+    let mut q75 = Vec::with_capacity(obs_limit);
+    let mut q95 = Vec::with_capacity(obs_limit);
+    let mut col = Vec::with_capacity(sim_draws.len());
+
+    for obs_idx in 0..obs_limit {
+        col.clear();
+        for draw in sim_draws {
+            if let Some(&v) = draw.get(obs_idx)
+                && v.is_finite()
+            {
+                col.push(v);
+            }
+        }
+        col.sort_by(f64::total_cmp);
+        q05.push(numenomics_core::stats::quantile_sorted(&col, 0.05));
+        q25.push(numenomics_core::stats::quantile_sorted(&col, 0.25));
+        q50.push(numenomics_core::stats::quantile_sorted(&col, 0.50));
+        q75.push(numenomics_core::stats::quantile_sorted(&col, 0.75));
+        q95.push(numenomics_core::stats::quantile_sorted(&col, 0.95));
+    }
+
+    let sample_indices = evenly_strided_indices(sim_draws.len(), MAX_PREDICTIVE_SAMPLE_DRAWS);
+    let sample_draws = sample_indices
+        .into_iter()
+        .map(|idx| sim_draws[idx].iter().take(obs_limit).copied().collect())
+        .collect();
+
+    PredictiveObservableJson {
+        name,
+        observed: observed_capped,
+        n_obs,
+        q05,
+        q25,
+        q50,
+        q75,
+        q95,
+        sample_draws,
+        obs_truncated,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ppc_payload(
+    source: &str,
+    model: &Model,
+    model_hash: &str,
+    bound: &BoundData,
+    reconstructed: &[Draw],
+    orig_dim: usize,
+    reduced_dim: usize,
+    certificates_verified: usize,
+    warmup: usize,
+    divergences: usize,
+    seed: u64,
+) -> PpcPayload {
+    let has_dist_observed = model.factors.iter().any(|f| {
+        matches!(
+            f.kind,
+            FactorKind::Dist {
+                role: FactorRole::Observed,
+                ..
+            }
+        )
+    });
+    let has_potential_observed = model.factors.iter().any(|f| {
+        matches!(
+            f.kind,
+            FactorKind::Potential {
+                role: PotentialRole::Observed { .. },
+                ..
+            }
+        )
+    });
+    if !has_dist_observed {
+        if has_potential_observed {
+            return PpcPayload::unavailable(
+                "posterior predictive simulation is not available for custom `dist` / `potential` \
+                 likelihoods without a generative sampler",
+            );
+        }
+        return PpcPayload::unavailable(
+            "model has no `observe` likelihood factors for posterior predictive checks",
+        );
+    }
+
+    let fit = match build_in_memory_fit(
+        source,
+        model,
+        model_hash,
+        bound,
+        reconstructed,
+        orig_dim,
+        reduced_dim,
+        certificates_verified,
+        warmup,
+        divergences,
+        MAX_PPC_DRAWS,
+    ) {
+        Ok(fit) => fit,
+        Err(reason) => return PpcPayload::unavailable(reason),
+    };
+
+    let mut newdata = PredictData::new();
+    newdata.dims.clone_from(&bound.dim_sizes);
+    newdata.reals.clone_from(&bound.reals);
+    newdata.ints.clone_from(&bound.ints);
+
+    match predict_by_observable(
+        &fit,
+        &newdata,
+        PredictKind::Predict,
+        seed.wrapping_add(0x5050_4300),
+    ) {
+        Ok(obs_draws_list) => {
+            let n_draws_used = obs_draws_list.first().map_or(0, |o| o.draws.len());
+            let mut observables = Vec::with_capacity(obs_draws_list.len());
+            for obs_entry in obs_draws_list {
+                let raw_observed = extract_observed_data(bound, &obs_entry.name);
+                let mut aligned_observed = Vec::with_capacity(obs_entry.obs_indices.len());
+                for &idx in &obs_entry.obs_indices {
+                    let Some(&val) = raw_observed.get(idx) else {
+                        return PpcPayload::unavailable(format!(
+                            "cannot align observed data for `{}`: index {idx} out of bounds \
+                             (observed length {})",
+                            obs_entry.name,
+                            raw_observed.len()
+                        ));
+                    };
+                    aligned_observed.push(val);
+                }
+                observables.push(summarize_predictive_observable(
+                    obs_entry.name,
+                    aligned_observed,
+                    &obs_entry.draws,
+                ));
+            }
+            PpcPayload {
+                available: true,
+                reason: None,
+                n_draws_used,
+                observables,
+            }
+        }
+        Err(reason) => PpcPayload::unavailable(reason),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_loo_payload(
+    source: &str,
+    model: &Model,
+    model_hash: &str,
+    bound: &BoundData,
+    reconstructed: &[Draw],
+    orig_dim: usize,
+    reduced_dim: usize,
+    certificates_verified: usize,
+    warmup: usize,
+    divergences: usize,
+) -> LooPayload {
+    if reconstructed.len() < MIN_LOO_DRAWS_REQUIRED {
+        return LooPayload::unavailable(format!(
+            "need at least {MIN_LOO_DRAWS_REQUIRED} posterior draws for PSIS-LOO"
+        ));
+    }
+    let n_obs_est = count_observed_terms(model, bound);
+    if n_obs_est == 0 {
+        return LooPayload::unavailable("model has no `observe` likelihood factors for PSIS-LOO");
+    }
+    if n_obs_est > MAX_LOO_OBS {
+        return LooPayload::unavailable(format!(
+            "auto PSIS-LOO skipped for {n_obs_est} observations (browser limit is {MAX_LOO_OBS}); \
+             use CLI `numenomics loo` for large datasets"
+        ));
+    }
+    let loo_draw_budget =
+        (MAX_LOO_CELLS / n_obs_est.max(1)).clamp(MIN_LOO_DRAWS_BUDGET, MAX_LOO_DRAWS);
+    let max_loo_draws = reconstructed.len().min(loo_draw_budget);
+
+    let fit = match build_in_memory_fit(
+        source,
+        model,
+        model_hash,
+        bound,
+        reconstructed,
+        orig_dim,
+        reduced_dim,
+        certificates_verified,
+        warmup,
+        divergences,
+        max_loo_draws,
+    ) {
+        Ok(fit) => fit,
+        Err(reason) => return LooPayload::unavailable(reason),
+    };
+
+    match compute_loo(&fit, bound) {
+        Ok(res) => {
+            let pareto_k_truncated = res.pointwise_pareto_k.len() > MAX_LOO_PARETO_K;
+            let pareto_k = res
+                .pointwise_pareto_k
+                .iter()
+                .take(MAX_LOO_PARETO_K)
+                .map(|&k| finite_opt(k))
+                .collect();
+            LooPayload {
+                available: true,
+                reason: None,
+                elpd_loo: finite_opt(res.elpd_loo),
+                se_elpd_loo: finite_opt(res.se_elpd_loo),
+                p_loo: finite_opt(res.p_loo),
+                waic: finite_opt(-2.0 * res.elpd_waic),
+                elpd_waic: finite_opt(res.elpd_waic),
+                p_waic: finite_opt(res.p_waic),
+                max_pareto_k: finite_opt(res.max_pareto_k),
+                n_obs: res.n_obs,
+                n_draws: res.n_draws,
+                pareto_k,
+                pareto_k_truncated,
+                k_counts: LooKCountsJson {
+                    good: res.n_k_good,
+                    ok: res.n_k_ok,
+                    bad: res.n_k_bad,
+                    very_bad: res.n_k_very_bad,
+                },
+            }
+        }
+        Err(reason) => LooPayload::unavailable(reason),
     }
 }
 
@@ -2104,5 +2901,523 @@ model fp_wasm[Obs](w: real[Obs], z: real[Obs]) {
         assert_eq!(nested.expect("nested").reals, flat.expect("flat").reals);
         let err = parse_data_json(r#"{"X": [[1, 2], [3]]}"#, &model).unwrap_err();
         assert!(err.contains("ragged array `X`"), "{err}");
+    }
+
+    #[test]
+    fn wasm_ppl_sample_inspection_fields_on_hierarchical_normal() {
+        let data_json = r#"{
+            "dims": { "School": 8, "Obs": 8 },
+            "school": [0, 1, 2, 3, 4, 5, 6, 7],
+            "y": [28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0]
+        }"#;
+        let raw = sample_num_json(
+            SCHOOLS_NUM,
+            data_json,
+            Some("schools"),
+            2,
+            80,
+            100,
+            42,
+            None,
+        )
+        .expect("sample_num_json");
+        let v = json(&raw);
+
+        // 1. Enriched summaries: ess_tail and mcse alongside existing fields.
+        let summaries = v["summaries"].as_array().expect("summaries");
+        assert_eq!(summaries.len(), 11);
+        for s in summaries {
+            let sd = s["sd"].as_f64().expect("finite sd");
+            let ess_bulk = s["ess_bulk"].as_f64().expect("finite ess_bulk");
+            let ess_tail = s["ess_tail"].as_f64().expect("finite ess_tail");
+            assert!(ess_bulk > 0.0, "expected positive ess_bulk: {s}");
+            assert!(ess_tail > 0.0, "expected positive ess_tail: {s}");
+            let mcse = s["mcse"].as_f64().expect("finite mcse");
+            let expected_mcse = sd / ess_bulk.sqrt();
+            assert!(
+                (mcse - expected_mcse).abs() < 1e-12,
+                "mcse mismatch: got {mcse}, expected {expected_mcse}"
+            );
+        }
+
+        // 2. Per-chain trace draws for trace / Rank-ECDF plots.
+        assert_eq!(v["chain_draws_truncated"], false);
+        assert_eq!(v["chain_draws_total_params"], 11);
+        let traces = v["chain_draws"].as_array().expect("chain_draws");
+        assert_eq!(traces.len(), 11);
+        assert_eq!(traces[0]["name"], "mu");
+        let mu_chains = traces[0]["chains"].as_array().expect("mu chains");
+        assert_eq!(mu_chains.len(), 2);
+        assert_eq!(mu_chains[0].as_array().expect("chain 0").len(), 100);
+        assert_eq!(mu_chains[1].as_array().expect("chain 1").len(), 100);
+
+        // 3. Posterior predictive checks.
+        let ppc = &v["ppc"];
+        assert_eq!(ppc["available"], true, "ppc: {ppc}");
+        assert!(ppc["reason"].is_null());
+        assert_eq!(ppc["n_draws_used"], 200);
+        let obs = &ppc["observables"].as_array().expect("ppc observables")[0];
+        assert_eq!(obs["name"], "y");
+        assert_eq!(obs["n_obs"], 8);
+        assert_eq!(obs["obs_truncated"], false);
+        assert_eq!(obs["observed"].as_array().expect("observed").len(), 8);
+        for q in ["q05", "q25", "q50", "q75", "q95"] {
+            assert_eq!(obs[q].as_array().expect(q).len(), 8);
+        }
+        for i in 0..8 {
+            let q05 = obs["q05"][i].as_f64().expect("q05");
+            let q25 = obs["q25"][i].as_f64().expect("q25");
+            let q50 = obs["q50"][i].as_f64().expect("q50");
+            let q75 = obs["q75"][i].as_f64().expect("q75");
+            let q95 = obs["q95"][i].as_f64().expect("q95");
+            assert!(q05 <= q25 && q25 <= q50 && q50 <= q75 && q75 <= q95);
+        }
+        let sample_draws = obs["sample_draws"].as_array().expect("sample_draws");
+        assert_eq!(sample_draws.len(), MAX_PREDICTIVE_SAMPLE_DRAWS);
+        assert_eq!(sample_draws[0].as_array().expect("draw 0").len(), 8);
+
+        // 4. PSIS-LOO & WAIC.
+        let loo = &v["loo"];
+        assert_eq!(loo["available"], true, "loo: {loo}");
+        assert!(loo["reason"].is_null());
+        assert_eq!(loo["n_obs"], 8);
+        assert_eq!(loo["n_draws"], 200);
+        assert_eq!(loo["pareto_k_truncated"], false);
+        for field in [
+            "elpd_loo",
+            "se_elpd_loo",
+            "p_loo",
+            "waic",
+            "elpd_waic",
+            "p_waic",
+            "max_pareto_k",
+        ] {
+            assert!(
+                loo[field].as_f64().is_some_and(f64::is_finite),
+                "expected finite `{field}` in loo: {loo}"
+            );
+        }
+        let pareto_k = loo["pareto_k"].as_array().expect("pareto_k");
+        assert_eq!(pareto_k.len(), 8);
+        let k_sum = loo["k_counts"]["good"].as_u64().expect("good")
+            + loo["k_counts"]["ok"].as_u64().expect("ok")
+            + loo["k_counts"]["bad"].as_u64().expect("bad")
+            + loo["k_counts"]["very_bad"].as_u64().expect("very_bad");
+        assert_eq!(k_sum, 8);
+    }
+
+    #[test]
+    fn wasm_ppl_sample_inspection_non_gaussian_poisson_and_bernoulli() {
+        let poisson_src = r"
+model poisson_reg[Obs](x: real[Obs], y: int[Obs]) {
+    a ~ normal(0, 2)
+    b ~ normal(0, 1)
+    plate i in Obs {
+        observe y[i] ~ poisson_log(a + b * x[i])
+    }
+}
+";
+        let poisson_data = r#"{
+            "dims": { "Obs": 10 },
+            "x": [-1.5, -1.0, -0.5, -0.2, 0.0, 0.2, 0.5, 0.8, 1.2, 1.5],
+            "y": [1, 1, 2, 2, 3, 4, 5, 6, 9, 11]
+        }"#;
+        let pv = json(
+            &sample_num_json(poisson_src, poisson_data, None, 2, 80, 80, 17, None)
+                .expect("sample poisson"),
+        );
+        assert_eq!(pv["ppc"]["available"], true, "poisson ppc: {}", pv["ppc"]);
+        assert_eq!(
+            pv["ppc"]["observables"][0]["observed"]
+                .as_array()
+                .expect("observed")
+                .len(),
+            10
+        );
+        assert_eq!(pv["loo"]["available"], true, "poisson loo: {}", pv["loo"]);
+        assert_eq!(pv["loo"]["n_obs"], 10);
+        assert!(pv["loo"]["elpd_loo"].as_f64().is_some_and(f64::is_finite));
+
+        let bern_src = r"
+model bern_reg[Obs](x: real[Obs], y: int[Obs]) {
+    a ~ normal(0, 2)
+    b ~ normal(0, 2)
+    plate i in Obs {
+        observe y[i] ~ bernoulli_logit(a + b * x[i])
+    }
+}
+";
+        let bern_data = r#"{
+            "dims": { "Obs": 10 },
+            "x": [-2.0, -1.5, -1.0, -0.5, -0.1, 0.1, 0.5, 1.0, 1.5, 2.0],
+            "y": [0, 0, 0, 0, 1, 0, 1, 1, 1, 1]
+        }"#;
+        let bv = json(
+            &sample_num_json(bern_src, bern_data, None, 2, 80, 80, 23, None)
+                .expect("sample bernoulli"),
+        );
+        assert_eq!(bv["ppc"]["available"], true, "bernoulli ppc: {}", bv["ppc"]);
+        assert_eq!(bv["loo"]["available"], true, "bernoulli loo: {}", bv["loo"]);
+        assert_eq!(bv["loo"]["n_obs"], 10);
+        assert!(bv["loo"]["waic"].as_f64().is_some_and(f64::is_finite));
+    }
+
+    #[test]
+    fn wasm_ppl_prior_predictive_returns_finite_quantiles_and_sample_draws() {
+        let data_json = r#"{
+            "dims": { "School": 8, "Obs": 8 },
+            "school": [0, 1, 2, 3, 4, 5, 6, 7],
+            "y": [28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0]
+        }"#;
+        let raw_a = prior_predictive_num_json(SCHOOLS_NUM, data_json, Some("schools"), 60, 123)
+            .expect("prior_predictive_num_json");
+        let raw_b = prior_predictive_num_json(SCHOOLS_NUM, data_json, Some("schools"), 60, 123)
+            .expect("prior_predictive_num_json deterministic");
+        assert_eq!(raw_a, raw_b, "prior predictive must be deterministic");
+
+        let v = json(&raw_a);
+        assert_eq!(v["model_name"], "schools");
+        assert_eq!(v["n_draws"], 60);
+        assert_eq!(v["seed"], 123);
+        let obs = &v["observables"].as_array().expect("observables")[0];
+        assert_eq!(obs["name"], "y");
+        assert_eq!(obs["n_obs"], 8);
+        assert_eq!(obs["obs_truncated"], false);
+        assert_eq!(obs["observed"].as_array().expect("observed").len(), 8);
+        assert_eq!(
+            obs["sample_draws"].as_array().expect("sample_draws").len(),
+            MAX_PREDICTIVE_SAMPLE_DRAWS
+        );
+        for i in 0..8 {
+            let q05 = obs["q05"][i].as_f64().expect("q05");
+            let q25 = obs["q25"][i].as_f64().expect("q25");
+            let q50 = obs["q50"][i].as_f64().expect("q50");
+            let q75 = obs["q75"][i].as_f64().expect("q75");
+            let q95 = obs["q95"][i].as_f64().expect("q95");
+            assert!(
+                q05.is_finite()
+                    && q95.is_finite()
+                    && q05 <= q25
+                    && q25 <= q50
+                    && q50 <= q75
+                    && q75 <= q95,
+                "invalid prior predictive quantiles at {i}: {obs}"
+            );
+        }
+    }
+
+    #[test]
+    fn wasm_ppl_graceful_unavailable_ppc_and_loo_without_failing_sample() {
+        let prior_only = r"
+model prior_only() {
+    mu ~ normal(0, 1)
+    sigma: positive ~ exponential(1)
+}
+";
+        let v = json(
+            &sample_num_json(prior_only, "{}", None, 2, 30, 40, 7, None)
+                .expect("sample prior_only"),
+        );
+        assert_eq!(v["model_name"], "prior_only");
+        assert_eq!(v["ppc"]["available"], false);
+        assert!(
+            v["ppc"]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("observe")),
+            "expected actionable ppc reason: {}",
+            v["ppc"]
+        );
+        assert_eq!(v["loo"]["available"], false);
+        assert!(
+            v["loo"]["reason"].as_str().is_some_and(|r| !r.is_empty()),
+            "expected actionable loo reason: {}",
+            v["loo"]
+        );
+        assert_eq!(v["chain_draws"].as_array().expect("traces").len(), 2);
+
+        let pp_err = prior_predictive_num_json(prior_only, "{}", None, 10, 7).unwrap_err();
+        assert!(pp_err.contains("observe"), "{pp_err}");
+    }
+
+    #[test]
+    fn wasm_ppl_chain_draws_truncates_cleanly_on_many_params() {
+        let big_model = r"
+model many_params[K]() {
+    plate k in K {
+        x[k] ~ normal(0, 1)
+    }
+}
+";
+        let v = json(
+            &sample_num_json(
+                big_model,
+                r#"{"dims": {"K": 70}}"#,
+                None,
+                2,
+                20,
+                20,
+                9,
+                None,
+            )
+            .expect("sample big_model"),
+        );
+        assert_eq!(v["chain_draws_truncated"], true);
+        assert_eq!(v["chain_draws_total_params"], 70);
+        assert_eq!(
+            v["chain_draws"].as_array().expect("traces").len(),
+            MAX_TRACE_PARAMS
+        );
+    }
+
+    #[test]
+    fn wasm_ppl_ppc_and_loo_succeed_above_200_draws() {
+        let data_json = r#"{
+            "dims": { "School": 8, "Obs": 8 },
+            "school": [0, 1, 2, 3, 4, 5, 6, 7],
+            "y": [28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0]
+        }"#;
+        // 2x120 = 240 draws (Playground default)
+        let v240 = json(
+            &sample_num_json(
+                SCHOOLS_NUM,
+                data_json,
+                Some("schools"),
+                2,
+                60,
+                120,
+                42,
+                None,
+            )
+            .expect("sample 2x120"),
+        );
+        assert_eq!(v240["ppc"]["available"], true, "ppc 240: {}", v240["ppc"]);
+        assert_eq!(v240["ppc"]["n_draws_used"], MAX_PPC_DRAWS);
+        assert_eq!(v240["loo"]["available"], true, "loo 240: {}", v240["loo"]);
+        assert_eq!(v240["loo"]["n_draws"], 240);
+
+        // 4x250 = 1000 draws
+        let v1000 = json(
+            &sample_num_json(
+                SCHOOLS_NUM,
+                data_json,
+                Some("schools"),
+                4,
+                60,
+                250,
+                42,
+                None,
+            )
+            .expect("sample 4x250"),
+        );
+        assert_eq!(
+            v1000["ppc"]["available"], true,
+            "ppc 1000: {}",
+            v1000["ppc"]
+        );
+        assert_eq!(v1000["ppc"]["n_draws_used"], MAX_PPC_DRAWS);
+        assert_eq!(
+            v1000["loo"]["available"], true,
+            "loo 1000: {}",
+            v1000["loo"]
+        );
+        assert_eq!(v1000["loo"]["n_draws"], MAX_LOO_DRAWS);
+        assert_eq!(
+            v1000["chain_draws"][0]["chains"][0]
+                .as_array()
+                .expect("chain 0")
+                .len(),
+            250
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wasm_ppl_ppc_aligns_multi_observable_transposed_plate_and_indirect_indexing() {
+        // (a) Two observables: y1[3] near -10, y2[5] near +20
+        let multi_src = r"
+model two_obs[N1, N2](y1: real[N1], y2: real[N2]) {
+    m1 ~ normal(0, 20)
+    m2 ~ normal(0, 20)
+    plate i in N1 {
+        observe y1[i] ~ normal(m1, 0.2)
+    }
+    plate j in N2 {
+        observe y2[j] ~ normal(m2, 0.2)
+    }
+}
+";
+        let multi_data = r#"{
+            "dims": { "N1": 3, "N2": 5 },
+            "y1": [-10.1, -9.9, -10.0],
+            "y2": [19.8, 20.1, 20.0, 20.2, 19.9]
+        }"#;
+        let mv = json(
+            &sample_num_json(multi_src, multi_data, None, 2, 60, 60, 11, None)
+                .expect("sample multi_obs"),
+        );
+        assert_eq!(mv["ppc"]["available"], true, "multi ppc: {}", mv["ppc"]);
+        let obs_list = mv["ppc"]["observables"].as_array().expect("observables");
+        assert_eq!(obs_list.len(), 2);
+        assert_eq!(obs_list[0]["name"], "y1");
+        assert_eq!(obs_list[0]["n_obs"], 3);
+        assert_eq!(obs_list[0]["observed"].as_array().expect("y1 obs").len(), 3);
+        assert!((obs_list[0]["q50"][0].as_f64().expect("y1 q50") - (-10.0)).abs() < 1.0);
+        assert_eq!(obs_list[1]["name"], "y2");
+        assert_eq!(obs_list[1]["n_obs"], 5);
+        assert_eq!(obs_list[1]["observed"].as_array().expect("y2 obs").len(), 5);
+        assert!((obs_list[1]["q50"][0].as_f64().expect("y2 q50") - 20.0).abs() < 1.0);
+
+        // (b) Transposed 2D plate: y: real[I, J], plate j in J { plate i in I { observe y[i, j] } }
+        let transposed_src = r"
+model transposed_2d[I, J](y: real[I, J]) {
+    plate i in I {
+        plate j in J {
+            mu[i, j] ~ normal(0, 200)
+        }
+    }
+    plate j in J {
+        plate i in I {
+            observe y[i, j] ~ normal(mu[i, j], 0.1)
+        }
+    }
+}
+";
+        let transposed_data = r#"{
+            "dims": { "I": 2, "J": 3 },
+            "y": [[0.0, 10.0, 20.0], [100.0, 110.0, 120.0]]
+        }"#;
+        let tv = json(
+            &sample_num_json(transposed_src, transposed_data, None, 2, 60, 60, 13, None)
+                .expect("sample transposed"),
+        );
+        assert_eq!(
+            tv["ppc"]["available"], true,
+            "transposed ppc: {}",
+            tv["ppc"]
+        );
+        let tobs = &tv["ppc"]["observables"][0];
+        assert_eq!(tobs["name"], "y");
+        assert_eq!(tobs["n_obs"], 6);
+        let expected_y = [0.0, 10.0, 20.0, 100.0, 110.0, 120.0];
+        for (k, &exp) in expected_y.iter().enumerate() {
+            let obs_k = tobs["observed"][k].as_f64().expect("obs_k");
+            let q50_k = tobs["q50"][k].as_f64().expect("q50_k");
+            assert!((obs_k - exp).abs() < 1e-12, "obs[{k}]={obs_k} != {exp}");
+            assert!(
+                (q50_k - exp).abs() < 1.0,
+                "transposed misalignment at {k}: q50={q50_k}, expected={exp}"
+            );
+        }
+
+        // (c) Indirect data indexing: observe y[p[i]] ~ normal(mu[i], 0.1)
+        let indirect_src = r"
+model indirect_obs[N](p: index[N][N], y: real[N]) {
+    plate i in N {
+        mu[i] ~ normal(0, 100)
+        observe y[p[i]] ~ normal(mu[i], 0.1)
+    }
+}
+";
+        let indirect_data = r#"{
+            "dims": { "N": 4 },
+            "p": [2, 0, 3, 1],
+            "y": [10.0, 40.0, 20.0, 30.0]
+        }"#;
+        let iv = json(
+            &sample_num_json(indirect_src, indirect_data, None, 2, 60, 60, 19, None)
+                .expect("sample indirect"),
+        );
+        assert_eq!(iv["ppc"]["available"], true, "indirect ppc: {}", iv["ppc"]);
+        let iobs = &iv["ppc"]["observables"][0];
+        assert_eq!(iobs["name"], "y");
+        assert_eq!(iobs["n_obs"], 4);
+        let expected_ind = [10.0, 40.0, 20.0, 30.0];
+        for (k, &exp) in expected_ind.iter().enumerate() {
+            let obs_k = iobs["observed"][k].as_f64().expect("obs_k");
+            let q50_k = iobs["q50"][k].as_f64().expect("q50_k");
+            assert!((obs_k - exp).abs() < 1e-12, "obs[{k}]={obs_k} != {exp}");
+            assert!(
+                (q50_k - exp).abs() < 1.0,
+                "indirect misalignment at {k}: q50={q50_k}, expected={exp}"
+            );
+        }
+
+        // Duplicate indirect indices must not silently misalign; report unavailable with reason.
+        let dup_data = r#"{
+            "dims": { "N": 2 },
+            "p": [0, 0],
+            "y": [10.0, 40.0]
+        }"#;
+        let dv = json(
+            &sample_num_json(indirect_src, dup_data, None, 2, 30, 30, 19, None)
+                .expect("sample dup indirect"),
+        );
+        assert_eq!(dv["ppc"]["available"], false, "dup ppc: {}", dv["ppc"]);
+        assert!(
+            dv["ppc"]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("multiple `observe`")),
+            "unexpected dup reason: {}",
+            dv["ppc"]
+        );
+    }
+
+    #[test]
+    fn wasm_ppl_single_draw_custom_dist_and_compact_trace_caps() {
+        // 1-draw edge case: LOO reports available=false with clear reason, sample succeeds.
+        let data_json = r#"{
+            "dims": { "School": 8, "Obs": 8 },
+            "school": [0, 1, 2, 3, 4, 5, 6, 7],
+            "y": [28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0]
+        }"#;
+        let v1 = json(
+            &sample_num_json(SCHOOLS_NUM, data_json, Some("schools"), 1, 10, 1, 42, None)
+                .expect("sample 1 draw"),
+        );
+        assert_eq!(v1["loo"]["available"], false);
+        assert!(
+            v1["loo"]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("at least 4")),
+            "unexpected 1-draw loo reason: {}",
+            v1["loo"]
+        );
+
+        // Custom dist preset: PPC reports custom dist unsupported (not "no observe factors").
+        let presets = json(PRESETS);
+        let custom = presets
+            .as_array()
+            .and_then(|a| a.iter().find(|p| p["id"] == "custom_dist"))
+            .expect("custom_dist preset");
+        let cv = json(
+            &sample_num_json(
+                custom["source"].as_str().expect("source"),
+                &custom["data"].to_string(),
+                None,
+                2,
+                30,
+                30,
+                42,
+                None,
+            )
+            .expect("sample custom_dist"),
+        );
+        assert_eq!(cv["ppc"]["available"], false);
+        assert!(
+            cv["ppc"]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("custom")),
+            "expected custom-dist reason, got: {}",
+            cv["ppc"]
+        );
+
+        // 8 chains x 200 draws caps chain_draws to 125 draws/chain (1000 total per param).
+        let small = "model scalar() { x ~ normal(0, 1) }";
+        let v8 =
+            json(&sample_num_json(small, "{}", None, 8, 20, 200, 5, None).expect("sample 8x200"));
+        assert_eq!(v8["chain_draws_truncated"], true);
+        let x_chains = v8["chain_draws"][0]["chains"].as_array().expect("x chains");
+        assert_eq!(x_chains.len(), 8);
+        assert_eq!(x_chains[0].as_array().expect("chain 0").len(), 125);
     }
 }

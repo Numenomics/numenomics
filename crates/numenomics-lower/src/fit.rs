@@ -1153,6 +1153,162 @@ pub fn predict_with_kind(
     })
 }
 
+/// Per-observable posterior predictive draws aligned to target variable indices.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PredictObservableDraws {
+    /// Observed data variable name (e.g. `"y"`, `"y1"`).
+    pub name: String,
+    /// Sorted flat row-major indices in the observed variable that were predicted.
+    pub obs_indices: Vec<usize>,
+    /// Posterior predictive draws in row-major `[n_draws][obs_indices.len()]` order.
+    pub draws: Vec<Vec<f64>>,
+}
+
+/// Evaluates posterior predictive draws via [`predict_with_kind`] and aligns each simulated
+/// value to its exact `(variable, flat_index)` target resolved via [`Target::resolve`].
+///
+/// This guarantees 1-to-1 alignment with observed data arrays for multi-observable models,
+/// transposed multi-dimensional plates, and indirect data-indexed observations (`y[p[i]]`).
+///
+/// # Errors
+/// Returns an error string if [`predict_with_kind`] fails, an `observe` target cannot be
+/// resolved statically from data/plate indices, two `observe` statements target the same
+/// element, or predicted draw widths do not match the resolved target indices.
+#[allow(clippy::too_many_lines)]
+pub fn predict_by_observable(
+    fit: &NumFit,
+    newdata: &PredictData,
+    kind: PredictKind,
+    seed: u64,
+) -> Result<Vec<PredictObservableDraws>, String> {
+    let pred = predict_with_kind(fit, newdata, kind, seed)?;
+    let model = compile_source(
+        &fit.num_source,
+        &ModuleRegistry::new(),
+        Some(&fit.model_name),
+    )
+    .map_err(|e| format!("failed to compile embedded `.num` source: {e}"))?;
+
+    let observed_factors: Vec<_> = model
+        .factors
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.kind,
+                FactorKind::Dist {
+                    role: FactorRole::Observed,
+                    ..
+                }
+            )
+        })
+        .collect();
+    let observed_target_ids: Vec<VarId> = observed_factors
+        .iter()
+        .filter_map(|f| match &f.kind {
+            FactorKind::Dist { value, .. } => root_var_id(&model, *value),
+            _ => None,
+        })
+        .collect();
+
+    let ResolvedPredictDims { dim_sizes, .. } = resolve_predict_dims(&model, fit, newdata)?;
+
+    let mut base_vars = BTreeMap::new();
+    for var in &model.vars {
+        if var.kind != VarKind::Data || observed_target_ids.contains(&var.id) {
+            continue;
+        }
+        let shape = var_shape(&var.ty.dims, &dim_sizes);
+        let expected = shape_len(&shape);
+        let tensor = bind_predict_data_var(var, newdata, shape, expected)?;
+        base_vars.insert(var.id, tensor);
+    }
+
+    let mut env = EffectEnv::new(&model, dim_sizes.clone(), base_vars);
+    let mut var_order: Vec<VarId> = Vec::new();
+    let mut var_slots: BTreeMap<VarId, BTreeMap<usize, usize>> = BTreeMap::new();
+    let mut pred_slot = 0usize;
+
+    for factor in &observed_factors {
+        let FactorKind::Dist { value, .. } = &factor.kind else {
+            continue;
+        };
+        let Some(vid) = root_var_id(&model, *value) else {
+            return Err(
+                "cannot align posterior predictive draws: `observe` target is not a variable"
+                    .to_owned(),
+            );
+        };
+        let Some(var) = model.var(vid) else {
+            return Err(format!("unknown observed target variable {vid:?}"));
+        };
+        let slots = var_slots.entry(vid).or_insert_with(|| {
+            var_order.push(vid);
+            BTreeMap::new()
+        });
+
+        let plate_shape: Vec<usize> = factor.plates.iter().map(|d| dim_sizes[d]).collect();
+        let total = shape_len(&plate_shape);
+        let plate_strides = compute_strides(&plate_shape);
+        for flat in 0..total {
+            let coords = unflatten(flat, &plate_strides, &plate_shape);
+            env.plate_indices_mut().clear();
+            for (&dim, &coord) in factor.plates.iter().zip(&coords) {
+                env.plate_indices_mut().insert(dim, coord);
+            }
+            let target = Target::resolve(&model, *value, &mut env).map_err(|e| {
+                format!(
+                    "cannot statically align posterior predictive target `{}`: {e}",
+                    var.name
+                )
+            })?;
+            for idx in target.indices() {
+                if slots.insert(idx, pred_slot).is_some() {
+                    return Err(format!(
+                        "`{}[{idx}]` is targeted by multiple `observe` statements and cannot be \
+                         aligned unambiguously",
+                        var.name
+                    ));
+                }
+                pred_slot += 1;
+            }
+        }
+        env.plate_indices_mut().clear();
+    }
+
+    if pred_slot != pred.n_obs {
+        return Err(format!(
+            "cannot align posterior predictive draws: predicted {} values across {} resolved target \
+             indices",
+            pred.n_obs, pred_slot
+        ));
+    }
+
+    let mut out = Vec::with_capacity(var_order.len());
+    for vid in var_order {
+        let var = model
+            .var(vid)
+            .ok_or_else(|| format!("unknown observed variable {vid:?}"))?;
+        let slots = &var_slots[&vid];
+        let obs_indices: Vec<usize> = slots.keys().copied().collect();
+        let src_slots: Vec<usize> = slots.values().copied().collect();
+        let mut aligned_draws = Vec::with_capacity(pred.draws.len());
+        for draw in &pred.draws {
+            let mut row = Vec::with_capacity(src_slots.len());
+            for &slot in &src_slots {
+                row.push(draw[slot]);
+            }
+            aligned_draws.push(row);
+        }
+        out.push(PredictObservableDraws {
+            name: var.name.clone(),
+            obs_indices,
+            draws: aligned_draws,
+        });
+    }
+
+    Ok(out)
+}
+
 /// Puts the rows of an `ordered` parameter that were drawn for new groups in order.
 ///
 /// # Errors
