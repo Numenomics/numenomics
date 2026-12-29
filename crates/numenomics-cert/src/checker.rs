@@ -1086,9 +1086,16 @@ fn expr_plate_indices_subset(d: &Density<Constrained>, expr: ExprId, allowed_pla
                 ok
             }
             ExprKind::Atom { .. } => true,
-            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+            ExprKind::Map { args, .. } => args
                 .iter()
                 .all(|&a| walk(d, a, allowed_plate, bound, visited_vars)),
+            ExprKind::Call { kernel, args } => {
+                args.iter()
+                    .all(|&a| walk(d, a, allowed_plate, bound, visited_vars))
+                    && numenomics_model::parse_user_ode_kernel(&kernel.0)
+                        .and_then(|(_, ode_id)| d.user_ode(ode_id))
+                        .is_none_or(|ode| walk(d, ode.rhs, allowed_plate, bound, visited_vars))
+            }
             ExprKind::Reduce { dims, arg, .. } => {
                 let prev_len = bound.len();
                 bound.extend_from_slice(dims);
@@ -3374,8 +3381,12 @@ fn expr_has_plate_index(d: &Density<Constrained>, expr: ExprId) -> bool {
             ..
         } => true,
         ExprKind::Atom { .. } => false,
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+        ExprKind::Map { args, .. } => args.iter().any(|&a| a < expr && expr_has_plate_index(d, a)),
+        ExprKind::Call { kernel, args } => {
             args.iter().any(|&a| a < expr && expr_has_plate_index(d, a))
+                || numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    .and_then(|(_, ode_id)| d.user_ode(ode_id))
+                    .is_some_and(|ode| ode.rhs < expr && expr_has_plate_index(d, ode.rhs))
         }
         ExprKind::Reduce { arg, .. } => *arg < expr && expr_has_plate_index(d, *arg),
         ExprKind::Gather { source, index, .. } => {
@@ -4130,9 +4141,16 @@ fn expr_refs_var_inner(
                 .is_some_and(|init| expr_refs_var_inner(d, init, target, visited))
         }
         ExprKind::Atom { .. } => false,
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+        ExprKind::Map { args, .. } => args
             .iter()
             .any(|&a| expr_refs_var_inner(d, a, target, visited)),
+        ExprKind::Call { kernel, args } => {
+            args.iter()
+                .any(|&a| expr_refs_var_inner(d, a, target, visited))
+                || numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    .and_then(|(_, ode_id)| d.user_ode(ode_id))
+                    .is_some_and(|ode| expr_refs_var_inner(d, ode.rhs, target, visited))
+        }
         ExprKind::Reduce { arg, .. } => expr_refs_var_inner(d, *arg, target, visited),
         ExprKind::Gather { source, index, .. } => {
             expr_refs_var_inner(d, *source, target, visited)

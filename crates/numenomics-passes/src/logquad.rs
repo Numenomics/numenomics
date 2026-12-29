@@ -1142,9 +1142,19 @@ fn collect_expr_vars_inner(
             }
         }
         ExprKind::Atom { .. } => {}
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+        ExprKind::Map { args, .. } => {
             for &a in args {
                 collect_expr_vars_inner(d, a, out, visited);
+            }
+        }
+        ExprKind::Call { kernel, args } => {
+            for &a in args {
+                collect_expr_vars_inner(d, a, out, visited);
+            }
+            if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                && let Some(ode) = d.user_ode(ode_id)
+            {
+                collect_expr_vars_inner(d, ode.rhs, out, visited);
             }
         }
         ExprKind::Reduce { arg, .. } => collect_expr_vars_inner(d, *arg, out, visited),

@@ -1181,3 +1181,94 @@ model plated_ode[Group, seq Time, seq State = 1](
         );
     }
 }
+
+/// Pass 4 (`logquad`) must NOT eliminate a hierarchical latent `alpha[j] ~ normal(mu, tau)`
+/// that is directly observed AND also referenced only inside an `ode_rk45.user:*` RHS closure.
+#[test]
+fn pass4_skips_latent_referenced_only_inside_user_ode_rhs() {
+    let reg = ModuleRegistry::new();
+    let src = r"
+model pass4_ode_guard[G, N, seq Time, seq State = 1](
+    g: index[G][N],
+    y_direct: real[N],
+    y_init: real[State],
+    t0: real,
+    ts: real[Time],
+    y_ode: real[Time]
+) {
+    mu ~ normal(0.0, 1.0)
+    tau: positive ~ half_normal(1.0)
+    sigma_d: positive ~ half_normal(1.0)
+    sigma_ode: positive ~ half_normal(1.0)
+    plate j in G {
+        alpha[j] ~ normal(mu, tau)
+    }
+    plate i in N {
+        observe y_direct[i] ~ normal(alpha[g[i]], sigma_d)
+    }
+    sol = ode_rk45(y_init, t0, ts) with |t, state| {
+        vec_like(state, -exp(sum(alpha)) * state[0])
+    }
+    plate k in Time {
+        observe y_ode[k] ~ normal(sol[k, 0], sigma_ode)
+    }
+}
+";
+    let model = compile_source(src, &reg, Some("pass4_ode_guard")).expect("compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    assert!(
+        plan.eliminations.is_empty() && plan.multi_obs_eliminations.is_empty(),
+        "Pass 4 must skip eliminating `alpha` when referenced in UserOdeDef::rhs"
+    );
+    assert!(
+        !plan.post_constrained.user_odes.is_empty(),
+        "Density<Constrained> must carry UserOdeDef metadata"
+    );
+
+    let bound = BoundData::new()
+        .with_dim("G", 2)
+        .with_dim("N", 4)
+        .with_dim("Time", 3)
+        .with_ints("g", vec![0, 0, 1, 1])
+        .with_reals("y_direct", vec![-0.4, -0.6, 0.2, 0.1])
+        .with_reals("y_init", vec![2.0])
+        .with_reals("t0", vec![0.0])
+        .with_reals("ts", vec![0.5, 1.0, 2.0])
+        .with_reals("y_ode", vec![1.5, 1.1, 0.6]);
+    let data = DataEnv::new()
+        .with_dim("G", 2)
+        .with_dim("N", 4)
+        .with_dim("Time", 3)
+        .with_ints("g", vec![0, 0, 1, 1])
+        .with_reals("y_direct", vec![-0.4, -0.6, 0.2, 0.1])
+        .with_reals("y_init", vec![2.0])
+        .with_reals("t0", vec![0.0])
+        .with_reals("ts", vec![0.5, 1.0, 2.0])
+        .with_reals("y_ode", vec![1.5, 1.1, 0.6]);
+
+    let post = ReducedPosterior::bind(plan, &bound).expect("bind pass4_ode_guard");
+    // q = [mu, log(tau), log(sigma_d), log(sigma_ode), z_alpha[0], z_alpha[1]]
+    // Pass 5 non-centers `alpha[0..G]` with scale `tau = exp(q[1])`, contributing
+    // `G * ln(tau) = 2 * q[1]` to the reference density Jacobian.
+    let q = vec![0.1, -0.3, -0.5, -0.4, -0.5, 0.2];
+    let mut grad = vec![0.0; q.len()];
+    let Outcome::Finite(clp) = post.evaluator().value_grad(&q, &mut grad) else {
+        panic!("pass4_ode_guard finite");
+    };
+    let Outcome::Finite(rlp) = ref_unconstrained_lp(&model, &post, &data, &q) else {
+        panic!("pass4_ode_guard ref finite");
+    };
+    let nc_jac = 2.0 * q[1];
+    assert!(
+        (clp - (rlp + nc_jac)).abs() < 1e-10 * (1.0 + (rlp + nc_jac).abs()),
+        "pass4_ode_guard compiled vs ref+nc_jac: {clp:.15} vs {:.15}",
+        rlp + nc_jac
+    );
+    let fd = central_fd_compiled(&post, &q, 1e-5);
+    for (i, (&ga, &gf)) in grad.iter().zip(&fd).enumerate() {
+        assert!(
+            (ga - gf).abs() < 1e-7 * (1.0 + gf.abs()),
+            "pass4_ode_guard grad[{i}]: {ga:.12} vs fd={gf:.12}"
+        );
+    }
+}

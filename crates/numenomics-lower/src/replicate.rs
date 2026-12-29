@@ -1253,7 +1253,7 @@ fn validate_continuation_exprs(
         {
             stack.extend(var.init);
         }
-        stack.extend(operands(&node.kind));
+        stack.extend(operands(model, &node.kind));
     }
     Ok(())
 }
@@ -1299,7 +1299,7 @@ fn check_causal_target_reads(
         {
             stack.extend(var.init);
         }
-        stack.extend(operands(&node.kind));
+        stack.extend(operands(model, &node.kind));
     }
     Ok(())
 }

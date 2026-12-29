@@ -675,8 +675,16 @@ fn collect_referenced_vars(model: &Model, roots: &[ExprId]) -> BTreeSet<VarId> {
             continue;
         };
         match &node.kind {
-            ExprKind::Call { args, .. } | ExprKind::Map { args, .. } => {
+            ExprKind::Map { args, .. } => {
                 stack.extend(args.iter().copied());
+            }
+            ExprKind::Call { kernel, args } => {
+                stack.extend(args.iter().copied());
+                if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    && let Some(ode) = model.user_ode(ode_id)
+                {
+                    stack.push(ode.rhs);
+                }
             }
             ExprKind::Atom {
                 atom: Atom::Ref(vid),
@@ -725,6 +733,11 @@ fn expr_uses_rng(model: &Model, root: ExprId) -> bool {
                     return true;
                 }
                 stack.extend(args.iter().copied());
+                if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    && let Some(ode) = model.user_ode(ode_id)
+                {
+                    stack.push(ode.rhs);
+                }
             }
             ExprKind::Atom {
                 atom: Atom::Ref(vid),
@@ -6928,9 +6941,19 @@ fn collect_mi_guarded_data_vars(model: &Model) -> BTreeSet<VarId> {
                 out.insert(*vid);
             }
             ExprKind::Atom { .. } => {}
-            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+            ExprKind::Map { args, .. } => {
                 for &a in args {
                     collect_all_expr_vars(model, a, out);
+                }
+            }
+            ExprKind::Call { kernel, args } => {
+                for &a in args {
+                    collect_all_expr_vars(model, a, out);
+                }
+                if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    && let Some(ode) = model.user_ode(ode_id)
+                {
+                    collect_all_expr_vars(model, ode.rhs, out);
                 }
             }
             ExprKind::Reduce { arg, .. } => collect_all_expr_vars(model, *arg, out),

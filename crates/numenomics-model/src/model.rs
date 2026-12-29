@@ -361,6 +361,7 @@ impl Model {
             exprs: self.exprs.clone(),
             factors: self.factors.clone(),
             jacobians: Vec::new(),
+            user_odes: self.user_odes.clone(),
             _frame: PhantomData,
         }
     }
@@ -418,6 +419,9 @@ pub struct Density<F: Frame> {
     pub factors: Vec<Factor>,
     /// Typed bijector Jacobian terms (always empty in [`Constrained`], populated in [`Unconstrained`]).
     pub jacobians: Vec<BijectorTerm>,
+    /// User-defined symbolic ODE right-hand sides referenced via `ode_*.user:<id>` calls.
+    #[serde(default)]
+    pub user_odes: Vec<UserOdeDef>,
     #[serde(skip)]
     _frame: PhantomData<F>,
 }
@@ -427,6 +431,12 @@ impl<F: Frame> Density<F> {
     #[must_use]
     pub const fn frame_name(&self) -> &'static str {
         F::NAME
+    }
+
+    /// Looks up a user-defined symbolic ODE right-hand side by id.
+    #[must_use]
+    pub fn user_ode(&self, id: u32) -> Option<&UserOdeDef> {
+        self.user_odes.iter().find(|ode| ode.id == id)
     }
 
     /// Computes a canonical SHA-256 content hash of this [`Density`].
@@ -442,6 +452,10 @@ impl<F: Frame> Density<F> {
         self.exprs.encode_canonical(&mut enc);
         enc.write_slice(&self.factors, |e, f| f.encode_canonical(e));
         enc.write_slice(&self.jacobians, |e, j| j.encode_canonical(e));
+        if !self.user_odes.is_empty() {
+            enc.write_tag(0x55);
+            enc.write_slice(&self.user_odes, |e, ode| ode.encode_canonical(e));
+        }
         enc.finish_hash()
     }
 }
@@ -460,6 +474,7 @@ impl Density<Constrained> {
             exprs: self.exprs,
             factors: self.factors,
             jacobians,
+            user_odes: self.user_odes,
             _frame: PhantomData,
         }
     }

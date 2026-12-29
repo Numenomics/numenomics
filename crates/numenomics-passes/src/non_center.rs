@@ -540,8 +540,12 @@ fn expr_has_any_plate_index(d: &Density<Constrained>, expr: ExprId) -> bool {
             ..
         } => true,
         ExprKind::Atom { .. } => false,
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+        ExprKind::Map { args, .. } => args.iter().any(|&a| expr_has_any_plate_index(d, a)),
+        ExprKind::Call { kernel, args } => {
             args.iter().any(|&a| expr_has_any_plate_index(d, a))
+                || numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    .and_then(|(_, ode_id)| d.user_ode(ode_id))
+                    .is_some_and(|ode| expr_has_any_plate_index(d, ode.rhs))
         }
         ExprKind::Reduce { arg, .. } => expr_has_any_plate_index(d, *arg),
         ExprKind::Gather { source, index, .. } => {

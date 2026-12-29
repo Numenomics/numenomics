@@ -43,10 +43,12 @@
 //! `L_ii² ∏_{j<i} √ρ_ij` because `ρ_i0 = 1` and `ρ_ii = L_ii²`.
 
 use crate::any_reachable;
+use crate::effects::operands;
 use numenomics_cert::{AssumedEntry, ProvenRewriteEntry, UnverifiedEntry, VerificationReceipt};
 use numenomics_model::{
     Atom, BijectorKind, DimId, EmitDecl, Evidence, ExprId, ExprKind, FactorKind, Literal, Model,
-    Outcome, Posterior as _, Size, Stage, Support, Ty, VarDecl, VarId, VarKind,
+    ODE_RK45_LOTKA_VOLTERRA, Outcome, Posterior as _, Size, Stage, Support, Ty, VarDecl, VarId,
+    VarKind, is_ode_kernel, parse_user_ode_kernel,
 };
 use numenomics_passes::{
     BoundData, CompiledPlan, CoordinateSpace, HmmMarginalElimination, ReducedPosterior,
@@ -91,12 +93,118 @@ struct DifferentialOutcome {
     grad_passed: bool,
 }
 
-fn point_tolerance(ref_lp: f64, cand_lp: f64) -> f64 {
-    AUDIT_TOL + AUDIT_REL_TOL * ref_lp.abs().max(cand_lp.abs())
+/// Default relative tolerance for adaptive RK45 ODE solvers when not explicitly overridden.
+const DEFAULT_ODE_RTOL: f64 = 1e-10;
+
+fn point_tolerance(ref_lp: f64, cand_lp: f64, ode_rtol: Option<f64>) -> f64 {
+    let (abs_tol, rel_tol) = match ode_rtol {
+        Some(rtol) => (AUDIT_TOL.max(1e3 * rtol), AUDIT_REL_TOL.max(1e2 * rtol)),
+        None => (AUDIT_TOL, AUDIT_REL_TOL),
+    };
+    abs_tol + rel_tol * ref_lp.abs().max(cand_lp.abs())
 }
 
-fn grad_tolerance(analytic: f64, fd: f64, log_p: f64) -> f64 {
-    GRAD_AUDIT_TOL + GRAD_AUDIT_REL_TOL * analytic.abs().max(fd.abs()) + 1e-9 * log_p.abs()
+fn grad_tolerance(analytic: f64, fd: f64, log_p: f64, ode_rtol: Option<f64>) -> f64 {
+    let lp_scale = ode_rtol.map_or(1e-9, |rt| 1e-9_f64.max(1e2 * rt));
+    GRAD_AUDIT_TOL + GRAD_AUDIT_REL_TOL * analytic.abs().max(fd.abs()) + lp_scale * log_p.abs()
+}
+
+fn resolve_const_or_data_f64(model: &Model, bound: &BoundData, expr: ExprId) -> Option<f64> {
+    match &model.exprs.get(expr)?.kind {
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(v)),
+            ..
+        } => Some(*v),
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(v)),
+            ..
+        } =>
+        {
+            #[allow(clippy::cast_precision_loss)]
+            Some(*v as f64)
+        }
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => {
+            let var = model.var(*vid)?;
+            if let Some(vals) = bound.reals.get(&var.name) {
+                vals.first().copied()
+            } else if let Some(vals) = bound.ints.get(&var.name) {
+                #[allow(clippy::cast_precision_loss)]
+                vals.first().map(|&v| v as f64)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Returns the maximum active ODE relative tolerance if any ODE solver kernel is reachable from
+/// the model's log-density factors, or `None` for non-ODE models.
+fn factor_ode_rtol(model: &Model, bound: &BoundData) -> Option<f64> {
+    let mut stack = Vec::new();
+    for f in &model.factors {
+        match &f.kind {
+            FactorKind::Dist { value, args, .. } => {
+                stack.push(*value);
+                stack.extend(args.iter().copied());
+            }
+            FactorKind::Potential { expr, .. } => stack.push(*expr),
+            FactorKind::Table { logits, .. } => stack.push(*logits),
+            FactorKind::LogQuad {
+                precision,
+                linear,
+                constant,
+                ..
+            } => {
+                precision.collect_exprs(&mut stack);
+                stack.push(*linear);
+                stack.push(*constant);
+            }
+        }
+    }
+    let mut visited = std::collections::BTreeSet::new();
+    let mut max_rtol: Option<f64> = None;
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(node) = model.exprs.get(id) else {
+            continue;
+        };
+        match &node.kind {
+            ExprKind::Call { kernel, args }
+                if is_ode_kernel(&kernel.0) || parse_user_ode_kernel(&kernel.0).is_some() =>
+            {
+                let explicit_rtol = if kernel.0 == ODE_RK45_LOTKA_VOLTERRA && args.len() == 7 {
+                    resolve_const_or_data_f64(model, bound, args[4])
+                } else if parse_user_ode_kernel(&kernel.0).is_some() && args.len() == 6 {
+                    resolve_const_or_data_f64(model, bound, args[3])
+                } else {
+                    None
+                };
+                let rtol = explicit_rtol
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(DEFAULT_ODE_RTOL);
+                max_rtol = Some(max_rtol.map_or(rtol, |prev| prev.max(rtol)));
+            }
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if let Some(var) = model.var(*vid)
+                    && var.kind == VarKind::Deterministic
+                {
+                    stack.extend(var.init);
+                }
+            }
+            _ => {}
+        }
+        stack.extend(operands(model, &node.kind));
+    }
+    max_rtol
 }
 
 /// Metadata for a single rewrite certificate replayed against `numenomics-cert`.
@@ -501,12 +609,13 @@ fn differential_audit_values(
     bound: &BoundData,
 ) -> Result<ValueAuditOutcome, String> {
     let plan = posterior.plan();
+    let ode_rtol = factor_ode_rtol(&plan.model, bound);
     let data = bound_to_ref_data(bound);
     let interp = RefInterpreter::new(&plan.model);
     let mut evaluator = posterior.evaluator();
     let mut grad = vec![0.0_f64; posterior.layout().total_dim];
     let mut max_disc = 0.0_f64;
-    let mut max_tol = AUDIT_TOL;
+    let mut max_tol = ode_rtol.map_or(AUDIT_TOL, |rt| AUDIT_TOL.max(1e3 * rt));
     let mut n_points = 0usize;
     let mut all_passed = true;
     let mut probe0: Option<ProbeGradSnapshot> = None;
@@ -558,7 +667,7 @@ fn differential_audit_values(
             if !disc.is_finite() {
                 return Err("non-finite audit discrepancy".to_owned());
             }
-            let tol = point_tolerance(ref_lp, cand_lp);
+            let tol = point_tolerance(ref_lp, cand_lp, ode_rtol);
             n_points += 1;
             if disc >= tol {
                 all_passed = false;
@@ -583,6 +692,7 @@ fn check_gradients_fd(
     q0: &[f64],
     log_p0: f64,
     analytic_grad: &[f64],
+    ode_rtol: Option<f64>,
 ) -> Result<(f64, f64, usize, bool), String> {
     let dim = q0.len();
     if dim == 0 {
@@ -612,7 +722,8 @@ fn check_gradients_fd(
                 "reduced evaluator returned non-finite gradient[{idx}] = {g}"
             ));
         }
-        let base_h = 1e-6 * (1.0 + q0[idx].abs());
+        let step_scale = ode_rtol.map_or(1e-6, |rt| (rt.cbrt() * 0.1).clamp(1e-6, 1e-3));
+        let base_h = step_scale * (1.0 + q0[idx].abs());
         let mut fd_val: Option<f64> = None;
         for shrink in 0..4u32 {
             let h = base_h * 0.5_f64.powi(shrink.cast_signed());
@@ -633,7 +744,7 @@ fn check_gradients_fd(
         if !err.is_finite() {
             return Err(format!("non-finite gradient discrepancy at coord {idx}"));
         }
-        let tol = grad_tolerance(g, fd, log_p0);
+        let tol = grad_tolerance(g, fd, log_p0, ode_rtol);
         checked += 1;
         if err >= tol {
             passed = false;
@@ -649,10 +760,11 @@ fn differential_audit(
     posterior: &ReducedPosterior,
     bound: &BoundData,
 ) -> Result<DifferentialOutcome, String> {
+    let ode_rtol = factor_ode_rtol(&posterior.plan().model, bound);
     let val = differential_audit_values(posterior, bound)?;
     let (grad_max_diff, grad_tolerance, grad_coords_checked, grad_passed) =
         if let Some(snap) = val.probe0 {
-            check_gradients_fd(posterior, &snap.q, snap.log_p, &snap.grad)?
+            check_gradients_fd(posterior, &snap.q, snap.log_p, &snap.grad, ode_rtol)?
         } else {
             (0.0, GRAD_AUDIT_TOL, 0, true)
         };
@@ -1647,5 +1759,186 @@ model ar1_bounds[seq T](y: real[T]) {
             report.grad_max_diff
         );
         assert!(report.grad_coords_checked >= 4);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn audit_pass4_skips_latent_used_inside_user_ode_rhs_and_samples_cleanly() {
+        // Regression (#301 review): `alpha[j] ~ normal(mu, tau)` is directly observed by
+        // `y_direct` AND also referenced ONLY inside the `ode_rk45.user:*` RHS closure.
+        // Pass 4 must NOT eliminate `alpha`, `effects::any_reachable` must see `alpha`
+        // through `UserOdeDef::rhs`, and both `audit_plan` and `sample_posterior` must succeed.
+        let src = r"
+model pass4_user_ode_shared_latent[G, N, seq Time, seq State = 1](
+    g: index[G][N],
+    y_direct: real[N],
+    y_init: real[State],
+    t0: real,
+    ts: real[Time],
+    y_ode: real[Time]
+) {
+    mu ~ normal(0.0, 1.0)
+    tau: positive ~ half_normal(1.0)
+    sigma_d: positive ~ half_normal(1.0)
+    sigma_ode: positive ~ half_normal(1.0)
+    plate j in G {
+        alpha[j] ~ normal(mu, tau)
+    }
+    plate i in N {
+        observe y_direct[i] ~ normal(alpha[g[i]], sigma_d)
+    }
+    sol = ode_rk45(y_init, t0, ts) with |t, state| {
+        vec_like(state, -exp(sum(alpha)) * state[0])
+    }
+    plate k in Time {
+        observe y_ode[k] ~ normal(sol[k, 0], sigma_ode)
+    }
+}
+";
+        let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile");
+        let alpha_id = model
+            .vars
+            .iter()
+            .find(|v| v.name == "alpha")
+            .expect("alpha var")
+            .id;
+        // `effects::any_reachable` must see `alpha` through `UserOdeDef::rhs` from `y_ode` factor.
+        let ode_obs_factor = model
+            .factors
+            .iter()
+            .find(|f| match &f.kind {
+                FactorKind::Dist { value, .. } => {
+                    crate::effects::root_var_id(&model, *value)
+                        == model.vars.iter().find(|v| v.name == "y_ode").map(|v| v.id)
+                }
+                _ => false,
+            })
+            .expect("y_ode observation factor");
+        let ode_roots = match &ode_obs_factor.kind {
+            FactorKind::Dist { args, .. } => args.clone(),
+            _ => unreachable!(),
+        };
+        assert!(
+            any_reachable(&model, &ode_roots, |k| {
+                matches!(k, ExprKind::Atom { atom: Atom::Ref(v), .. } if *v == alpha_id)
+            }),
+            "any_reachable must traverse UserOdeDef::rhs and find `alpha`"
+        );
+
+        let plan = compile_plan(&model, CompileOptions::default()).expect("compile_plan");
+        assert!(
+            plan.eliminations.is_empty() && plan.multi_obs_eliminations.is_empty(),
+            "Pass 4 must not eliminate `alpha` referenced in UserOdeDef::rhs: elims={:?}, multi={:?}",
+            plan.eliminations,
+            plan.multi_obs_eliminations
+        );
+        assert!(
+            plan.post_constrained
+                .state_vars
+                .iter()
+                .chain(&plan.post_constrained.deterministic_vars)
+                .any(|v| v.id == alpha_id),
+            "`alpha` must survive in post_constrained (state or Pass-5 non-centered deterministic)"
+        );
+
+        let bound = BoundData::new()
+            .with_dim("G", 2)
+            .with_dim("N", 4)
+            .with_dim("Time", 3)
+            .with_ints("g", vec![0, 0, 1, 1])
+            .with_reals("y_direct", vec![-0.4, -0.6, 0.2, 0.1])
+            .with_reals("y_init", vec![2.0])
+            .with_reals("t0", vec![0.0])
+            .with_reals("ts", vec![0.5, 1.0, 2.0])
+            .with_reals("y_ode", vec![1.5, 1.1, 0.6]);
+
+        let report = audit_plan(&plan, &bound).expect("audit_plan");
+        assert!(
+            report.passed && report.grad_passed,
+            "audit failed: max_diff={}, tol={}, grad_max_diff={}, grad_tol={}",
+            report.max_diff,
+            report.tolerance,
+            report.grad_max_diff,
+            report.grad_tolerance
+        );
+
+        let posterior = ReducedPosterior::bind(plan, &bound).expect("bind");
+        let sample_out = crate::sample_posterior(
+            &posterior,
+            &crate::SampleConfig {
+                n_chains: 1,
+                n_warmup: 20,
+                n_draws: 20,
+                seed: 7,
+            },
+            &model.name,
+        )
+        .expect("sample_posterior");
+        assert_eq!(sample_out.reconstructed_draws.len(), 20);
+        assert!(
+            sample_out
+                .reconstructed_draws
+                .iter()
+                .all(|d| d.values["alpha"].iter().all(|v| v.is_finite())),
+            "expected finite reconstructed `alpha` draws"
+        );
+    }
+
+    #[test]
+    fn audit_user_ode_exponential_growth_passes_with_ode_aware_tolerance() {
+        // Regression (#301 review): a 1-parameter exponential growth ODE at default `rtol = 1e-10`
+        // can exhibit ~1e-8 discrepancy between independent `RefInterpreter` (`solve_dopri5`) and
+        // `CompiledDensity` (`Rk45`), which must pass `audit_plan` under ODE-aware tolerances
+        // while non-ODE models retain strict `AUDIT_TOL` / `AUDIT_REL_TOL`.
+        let src = r"
+model exp_growth[seq Time, seq State = 1](
+    y_init: real[State],
+    t0: real,
+    ts: real[Time],
+    y_obs: real[Time]
+) {
+    r ~ normal(1.0, 0.5)
+    sol = ode_rk45(y_init, t0, ts) with |t, state| {
+        vec_like(state, r * state[0])
+    }
+    plate i in Time {
+        observe y_obs[i] ~ normal(sol[i, 0], 0.5)
+    }
+}
+";
+        let bound = BoundData::new()
+            .with_dim("Time", 4)
+            .with_reals("y_init", vec![1.0])
+            .with_reals("t0", vec![0.0])
+            .with_reals("ts", vec![1.0, 2.0, 3.0, 4.0])
+            .with_reals("y_obs", vec![2.7, 7.4, 20.1, 54.6]);
+
+        let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile");
+        assert_eq!(factor_ode_rtol(&model, &bound), Some(DEFAULT_ODE_RTOL));
+        let report = compile_and_audit(src, &bound);
+        assert!(
+            report.passed && report.grad_passed,
+            "exp_growth ODE audit failed: max_diff={}, tol={}, grad_max_diff={}, grad_tol={}",
+            report.max_diff,
+            report.tolerance,
+            report.grad_max_diff,
+            report.grad_tolerance
+        );
+
+        // Non-ODE models must keep `factor_ode_rtol == None` and strict AUDIT_TOL/AUDIT_REL_TOL.
+        let non_ode_src = r"
+model plain_normal(y: real) {
+    mu ~ normal(0.0, 1.0)
+    observe y ~ normal(mu, 1.0)
+}
+";
+        let plain_model =
+            compile_source(non_ode_src, &ModuleRegistry::new(), None).expect("compile plain");
+        let plain_bound = BoundData::new().with_reals("y", vec![0.5]);
+        assert_eq!(factor_ode_rtol(&plain_model, &plain_bound), None);
+        assert!(
+            (point_tolerance(100.0, 100.0, None) - (AUDIT_TOL + 100.0 * AUDIT_REL_TOL)).abs()
+                < 1e-20
+        );
     }
 }
