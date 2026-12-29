@@ -1,8 +1,8 @@
 //! Fixed pass stack (Passes 0..6) and user-facing `explain()` reporting (RFC §4.3, §5.2).
 
 use crate::dense_gp::{
-    DenseGpAnalysis, DenseGpCertDecline, DenseGpElimination, dense_gp_decline_decisions,
-    eliminate_dense_gp,
+    DenseGpAnalysis, DenseGpCertDecline, DenseGpElimination, collect_dense_gp_referenced_vars,
+    dense_gp_bindable_in_density, dense_gp_decline_decisions, eliminate_dense_gp,
 };
 use crate::fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
 use crate::hmm_marginal::{HmmMarginalElimination, eliminate_hmm_marginal};
@@ -656,6 +656,34 @@ fn compile_with_passes(
             .chain(model.emits.iter().map(|e| e.name.as_str()))
             .collect();
         let mut nc_done = Vec::new();
+        for gp in &dense_gp_eliminations {
+            let mut gp_refs = Vec::new();
+            collect_dense_gp_referenced_vars(&current, gp, &mut gp_refs);
+            for vid in gp_refs {
+                if !nc_done.contains(&vid) {
+                    nc_done.push(vid);
+                    if current.state_vars.iter().any(|v| {
+                        v.id == vid
+                            && v.ty.dtype == numenomics_model::Dtype::Real
+                            && v.ty.support == Support::Real
+                            && v.ty.dims.len() == 1
+                    }) && let Some(name) = lookup_var_name(&current, vid)
+                    {
+                        decisions.push(Decision {
+                            pass: 5,
+                            rule: RuleId::new("non_center_chart"),
+                            status: DecisionStatus::Skipped,
+                            reason: format!(
+                                "{name} referenced by Pass 4 dense GP `{}`; kept in state_vars",
+                                gp.eliminated_name
+                            ),
+                            spans: gp.rewrite.explain.spans.clone(),
+                            predicted_cost: None,
+                        });
+                    }
+                }
+            }
+        }
         while let Some(nc) = non_center_one_with_reserved(&current, &nc_done, &reserved_names)? {
             opts.admit(&nc.rewrite, &nc.certificate)?;
             nc_done.push(nc.non_centered_var);
@@ -663,6 +691,17 @@ fn compile_with_passes(
             current = nc.rewrite.post.clone();
             non_centerings.push(nc);
         }
+    }
+
+    // Post-Pass-5 compile-time invariant: verify every certified Dense GP block's referenced
+    // variables remain directly bindable in the final `post_constrained` density. If any
+    // downstream pass ever mutated or moved a referenced variable, roll back cleanly to an
+    // uncollapsed plan (`enable_dense_gp = false`) rather than emitting an unbindable plan.
+    if !dense_gp_eliminations
+        .iter()
+        .all(|gp| dense_gp_bindable_in_density(&current, gp))
+    {
+        return compile_with_passes(model, opts.with_dense_gp(false), apply_bijectors);
     }
 
     // Pass 6: Support bijectors (`Constrained -> Unconstrained`), applied exactly once

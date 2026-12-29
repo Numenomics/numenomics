@@ -1096,6 +1096,42 @@ fn validate_strictly_positive_scalar_data_jitter(
     })
 }
 
+/// Collects every `VarId` referenced by a certified [`DenseGpElimination`] (`prior_mean`,
+/// `inputs_expr`, `amplitude_expr`, `lengthscale_expr`, `jitter_expr`, `obs_sd`, `obs_var`)
+/// so downstream passes (such as Pass 5 non-centering) keep them intact in `state_vars`.
+pub(crate) fn collect_dense_gp_referenced_vars(
+    d: &Density<Constrained>,
+    gp: &DenseGpElimination,
+    out: &mut Vec<VarId>,
+) {
+    collect_expr_vars(d, gp.prior_mean, out);
+    collect_expr_vars(d, gp.inputs_expr, out);
+    collect_expr_vars(d, gp.amplitude_expr, out);
+    collect_expr_vars(d, gp.lengthscale_expr, out);
+    collect_expr_vars(d, gp.jitter_expr, out);
+    collect_expr_vars(d, gp.obs_sd, out);
+    out.push(gp.obs_var);
+    out.sort_unstable();
+    out.dedup();
+}
+
+/// Post-Pass-5 compile-time invariant check: returns `true` iff every expression referenced by
+/// `gp` remains directly bindable against `final_density` (`ReducedPosterior::bind` will succeed).
+#[must_use]
+pub(crate) fn dense_gp_bindable_in_density(
+    final_density: &Density<Constrained>,
+    gp: &DenseGpElimination,
+) -> bool {
+    is_bindable_prior_mean(final_density, gp.prior_mean, gp.latent_dim)
+        && extract_data_stage_gp_inputs_name(final_density, gp.inputs_expr, gp.latent_dim)
+            .as_deref()
+            == Some(gp.inputs_name.as_str())
+        && is_bindable_positive_scalar_param(final_density, gp.amplitude_expr)
+        && is_bindable_positive_scalar_param(final_density, gp.lengthscale_expr)
+        && is_bindable_positive_scalar_param(final_density, gp.obs_sd)
+        && validate_strictly_positive_scalar_data_jitter(final_density, gp.jitter_expr).is_ok()
+}
+
 /// Checks that `expr` is directly bindable by `runtime/dense_gp.rs::resolve_prior_mean`:
 /// either a finite scalar/vector constant/fill literal (`zeros(N)`, `0.0`, `1.5`) or a direct
 /// `Atom::Ref` to a `Real` variable in `state_vars` or `data_vars` with shape `[]` or `[latent_dim]`.

@@ -2022,3 +2022,122 @@ model gp_cert_const_sigma[N](x: real[N], y: real[N]) {
         assert_eq!(draw.values["f"].len(), 4);
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase2_pass4_dense_gp_blocks_pass5_non_centering_on_hierarchical_vector_means() {
+    // Regression test for Opus Pass 4 -> Pass 5 interaction blocker:
+    // Hierarchical vector means `m: real[N] ~ normal(m0, tau)` are eligible for Pass 5
+    // non-centering unless Pass 5 explicitly skips variables referenced by a certified Pass 4
+    // Dense GP block. All 3 variants MUST certify Dense GP, keep `m` in `state_vars`,
+    // replay certificates, bind cleanly, and reconstruct `(m, f)`!
+    let cases: &[(&str, &str, bool)] = &[
+        // 1. Vectorized `m: real[N] ~ normal(m0, tau)`
+        (
+            "gp_hier_mean_vec",
+            r"
+model gp_hier_mean_vec[N](x: real[N], y: real[N]) {
+    m0 ~ normal(0.0, 2.0)
+    tau: positive ~ half_normal(1.0)
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    m: real[N] ~ normal(m0, tau)
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(m, k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+",
+            false,
+        ),
+        // 2. Plated `plate i in N { m[i] ~ normal(m0, tau) }`
+        (
+            "gp_hier_mean_plated",
+            r"
+model gp_hier_mean_plated[N](x: real[N], y: real[N]) {
+    m0 ~ normal(0.0, 2.0)
+    tau: positive ~ half_normal(1.0)
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    plate i in N { m[i] ~ normal(m0, tau) }
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(m, k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+",
+            false,
+        ),
+        // 3. Hierarchical `m` also observed elsewhere (`observe z[i] ~ normal(m[i], s_z)`)
+        (
+            "gp_hier_mean_obs_elsewhere",
+            r"
+model gp_hier_mean_obs_elsewhere[N](x: real[N], z: real[N], y: real[N]) {
+    m0 ~ normal(0.0, 2.0)
+    tau: positive ~ half_normal(1.0)
+    s_z: positive ~ exponential(1.0)
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    plate i in N {
+        m[i] ~ normal(m0, tau)
+        observe z[i] ~ normal(m[i], s_z)
+    }
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(m, k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+",
+            true,
+        ),
+    ];
+
+    for &(entry, src, has_z) in cases {
+        let model = parse_model(src, entry);
+        let plan = compile_plan(&model, CompileOptions::default())
+            .unwrap_or_else(|e| panic!("compile_plan failed for `{entry}`: {e}"));
+        assert_eq!(
+            plan.dense_gp_eliminations.len(),
+            1,
+            "`{entry}` should certify Pass 4 Dense GP elimination"
+        );
+        assert!(
+            plan.non_centerings.is_empty(),
+            "Pass 5 must skip non-centering hierarchical vector mean `m` referenced by Dense GP in `{entry}`"
+        );
+        assert!(
+            plan.post_constrained
+                .state_vars
+                .iter()
+                .any(|v| v.name == "m"),
+            "`m` must remain in post_constrained.state_vars for `{entry}`"
+        );
+        plan.replay_certificates()
+            .unwrap_or_else(|e| panic!("cert replay failed for `{entry}`: {e}"));
+
+        let mut bound = BoundData::new()
+            .with_dim("N", 5)
+            .with_reals("x", vec![-2.0, -1.0, 0.0, 1.0, 2.0])
+            .with_reals("y", vec![0.3, -0.2, 0.5, 0.1, -0.4]);
+        if has_z {
+            bound = bound.with_reals("z", vec![0.1, -0.1, 0.2, 0.0, -0.2]);
+        }
+        let post = ReducedPosterior::bind(plan, &bound)
+            .unwrap_or_else(|e| panic!("ReducedPosterior::bind failed for `{entry}`: {e}"));
+        let q = vec![0.1_f64; post.layout().total_dim];
+        let mut g = vec![0.0_f64; post.layout().total_dim];
+        let mut scratch = ReducedScratch::default();
+        assert!(
+            post.eval_value_grad(&q, &mut g, &mut scratch)
+                .as_finite()
+                .is_some(),
+            "`{entry}` must evaluate finite value+grad"
+        );
+        let draw = post
+            .reconstruct(&q, 77)
+            .unwrap_or_else(|e| panic!("reconstruct failed for `{entry}`: {e}"));
+        assert_eq!(draw.values["m"].len(), 5);
+        assert_eq!(draw.values["f"].len(), 5);
+        assert!(draw.values["f"].iter().all(|v| v.is_finite()));
+    }
+}

@@ -410,3 +410,117 @@ model gp_tiny_jitter[N](x: real[N], y: real[N]) {
         assert!(f_vals.iter().all(|v| v.is_finite()));
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn hierarchical_vector_means_pass4_dense_gp_and_pass5_bind_and_audit_cleanly() {
+    // End-to-end `audit_plan` parity test for all 3 hierarchical vector-mean variants
+    // under `CompileOptions::default()`:
+    // 1. Vectorized `m: real[N] ~ normal(m0, tau)`
+    // 2. Plated `plate i in N { m[i] ~ normal(m0, tau) }`
+    // 3. Hierarchical `m` also observed elsewhere (`observe z[i] ~ normal(m[i], s_z)`)
+    let reg = ModuleRegistry::new();
+    let cases: &[(&str, &str, bool)] = &[
+        (
+            "gp_hier_vec_audit",
+            r"
+model gp_hier_vec_audit[N](x: real[N], y: real[N]) {
+    m0 ~ normal(0.0, 2.0)
+    tau: positive ~ half_normal(1.0)
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    m: real[N] ~ normal(m0, tau)
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(m, k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+",
+            false,
+        ),
+        (
+            "gp_hier_plated_audit",
+            r"
+model gp_hier_plated_audit[N](x: real[N], y: real[N]) {
+    m0 ~ normal(0.0, 2.0)
+    tau: positive ~ half_normal(1.0)
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    plate i in N { m[i] ~ normal(m0, tau) }
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(m, k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+",
+            false,
+        ),
+        (
+            "gp_hier_obs_elsewhere_audit",
+            r"
+model gp_hier_obs_elsewhere_audit[N](x: real[N], z: real[N], y: real[N]) {
+    m0 ~ normal(0.0, 2.0)
+    tau: positive ~ half_normal(1.0)
+    s_z: positive ~ exponential(1.0)
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    plate i in N {
+        m[i] ~ normal(m0, tau)
+        observe z[i] ~ normal(m[i], s_z)
+    }
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(m, k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+",
+            true,
+        ),
+    ];
+
+    for &(entry, src, has_z) in cases {
+        let model = compile_source(src, &reg, Some(entry)).expect("compile");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("compile_plan");
+        assert_eq!(
+            plan.dense_gp_eliminations.len(),
+            1,
+            "`{entry}` should certify Dense GP elimination"
+        );
+        assert_eq!(
+            plan.non_centerings.len(),
+            0,
+            "Pass 5 must skip non-centering `m` referenced by Dense GP in `{entry}`"
+        );
+        plan.replay_certificates()
+            .unwrap_or_else(|e| panic!("replay_certificates failed for `{entry}`: {e}"));
+
+        let mut bound = BoundData::new()
+            .with_dim("N", 6)
+            .with_reals("x", vec![-2.5, -1.5, -0.5, 0.5, 1.5, 2.5])
+            .with_reals("y", vec![0.4, -0.3, 0.6, -0.1, 0.2, 0.5]);
+        if has_z {
+            bound = bound.with_reals("z", vec![0.2, -0.1, 0.3, 0.0, -0.2, 0.1]);
+        }
+        let post = ReducedPosterior::bind(plan.clone(), &bound)
+            .unwrap_or_else(|e| panic!("ReducedPosterior::bind failed for `{entry}`: {e}"));
+        let expected_dim = if has_z { 6 + 6 } else { 5 + 6 };
+        assert_eq!(
+            post.layout().total_dim,
+            expected_dim,
+            "`{entry}` expected N eliminated from f"
+        );
+
+        let report = audit_plan(&plan, &bound)
+            .unwrap_or_else(|e| panic!("audit_plan failed for `{entry}`: {e}"));
+        assert!(
+            report.passed && report.max_diff < 1e-11,
+            "`{entry}` value audit failed: max_diff={:.3e}",
+            report.max_diff
+        );
+        assert!(
+            report.grad_passed,
+            "`{entry}` grad audit failed: grad_max_diff={:.3e}",
+            report.grad_max_diff
+        );
+    }
+}
