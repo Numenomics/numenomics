@@ -478,6 +478,119 @@ fn truncation_needs_an_exact_cdf() {
 }
 
 #[test]
+fn wiener_lccdf_imports_standalone_and_inside_lapse_mixture() {
+    let stan = r"
+data {
+  real<lower=0> t0;
+  int<lower=1> N_c;
+  array[N_c] real<lower=0> t_max;
+}
+parameters {
+  real<lower=0> alpha;
+  real<lower=0, upper=0.2> tau;
+  real<lower=0, upper=1> beta;
+  real delta;
+  real<lower=0, upper=1> eps;
+  real<lower=0, upper=1> p_to;
+}
+model {
+  alpha ~ lognormal(0, 0.5);
+  tau ~ beta(2, 5);
+  beta ~ beta(2, 2);
+  delta ~ normal(0, 2);
+  eps ~ beta(1, 9);
+  p_to ~ beta(2, 6);
+  target += wiener_lccdf(t0 | alpha, tau, beta, delta);
+  for (i in 1:N_c) {
+    target += log_mix(eps, log(p_to), wiener_lccdf(t_max[i] | alpha, tau, beta, delta));
+  }
+}
+";
+    let imported = import(stan);
+    assert!(
+        imported.num_source.contains("wiener_lccdf"),
+        "expected wiener_lccdf kernel call in imported .num:\n{}",
+        imported.num_source
+    );
+    numenomics_model::check_model(&imported.model).expect("check_model");
+    let data = DataEnv::new()
+        .with_real("t0", 0.5)
+        .with_dim("N_c", 3)
+        .with_reals("t_max", vec![0.35, 0.65, 2.0]);
+    let params = ParamEnv::new()
+        .with_real("alpha", 1.2)
+        .with_real("tau", 0.1)
+        .with_real("beta", 0.5)
+        .with_real("delta", 1.5)
+        .with_real("eps", 0.1)
+        .with_real("p_to", 0.25);
+    let lp = log_density(&imported, &data, &params);
+    assert!(lp.is_finite(), "expected finite log-density, got {lp}");
+}
+
+#[test]
+fn wiener_lccdf_tau_zero_stan_import_matches_ref_and_compiled() {
+    use numenomics_model::Posterior;
+    use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
+    use std::collections::BTreeMap;
+
+    let stan = r"
+data {
+  int<lower=1> N_c;
+  array[N_c] real<lower=0> tm;
+}
+parameters {
+  real<lower=0> alpha;
+  real<lower=0, upper=1> beta;
+  real delta;
+}
+model {
+  alpha ~ lognormal(0, 0.5);
+  beta ~ beta(2, 2);
+  delta ~ normal(0, 2);
+  for (i in 1:N_c) {
+    target += wiener_lccdf(tm[i] | alpha, 0, beta, delta);
+  }
+}
+";
+    let imported = import(stan);
+    numenomics_model::check_model(&imported.model).expect("check_model");
+    let plan = compile_plan(&imported.model, CompileOptions::default()).expect("compile_plan");
+    let bound = BoundData::new()
+        .with_dim("N_c", 3)
+        .with_reals("tm", vec![0.15, 0.55, 1.8]);
+    let data = DataEnv::new()
+        .with_dim("N_c", 3)
+        .with_reals("tm", vec![0.15, 0.55, 1.8]);
+    let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+    let mut ev = post.evaluator();
+
+    for q in &[vec![0.1, 0.0, 1.5], vec![0.3, -0.8, -2.5]] {
+        let mut grad = vec![0.0; q.len()];
+        let Outcome::Finite(lp_compiled) = ev.value_grad(q, &mut grad) else {
+            panic!("compiled eval returned non-Finite for tau=0 at q={q:?}");
+        };
+        let (_, jac) = post.forward_transform(q).expect("forward_transform");
+        let draw = post.reconstruct(q, 0).expect("reconstruct");
+        let param_env = ParamEnv {
+            reals: draw.values,
+            discrete: BTreeMap::new(),
+        };
+        let Outcome::Finite(lp_ref) =
+            RefInterpreter::new(&imported.model).eval_log_density(&data, &param_env)
+        else {
+            panic!("ref eval returned non-Finite for tau=0 at q={q:?}");
+        };
+        let expected = lp_ref + jac;
+        assert!(
+            (lp_compiled - expected).abs() < 1e-11 * (1.0 + expected.abs()),
+            "tau=0 parity mismatch at q={q:?}: compiled={lp_compiled} ref={expected}"
+        );
+        assert!(grad.iter().all(|g| g.is_finite()));
+    }
+}
+
+#[test]
 fn truncated_densities_divide_by_the_stan_cdf() {
     // (distribution, density, log P(1 < Y < 4))
     type Row = (&'static str, fn(f64, f64) -> f64, fn(f64) -> f64);

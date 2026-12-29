@@ -87,6 +87,9 @@ pub trait Real:
     /// Error function.
     #[must_use]
     fn erf(&self) -> Self;
+    /// Scaled complementary error function `exp(x^2) * erfc(x)` for `x >= 0`.
+    #[must_use]
+    fn erfcx_nonneg(&self) -> Self;
     /// Stable `ln Phi(x)` for the standard normal CDF `Phi` (finite in both tails).
     #[must_use]
     fn normal_lcdf(&self) -> Self;
@@ -253,6 +256,31 @@ fn opaque_missing(label: &str, semantics: &'static str, what: &str) -> IrError {
     }
 }
 
+/// Cancellation-free asymptotic first and second derivatives of `erfcx(x)` for `x >= 15`.
+///
+/// `erfcx'(x)  ~ -1 / (sqrt(pi) x^2) * sum_{m=0}^{10} (-1)^m (2m+1)!! / (2 x^2)^m`
+/// `erfcx''(x) ~  2 / (sqrt(pi) x^3) * sum_{m=0}^{10} (-1)^m (2m+1)!! (m+1) / (2 x^2)^m`
+fn erfcx_asymptotic_derivs<T: Real>(x: &T) -> (T, T) {
+    let inv_x = x.recip();
+    let inv_x2 = inv_x.sq();
+    let s = inv_x2.scale(-0.5);
+    let mut pow = T::cst(1.0);
+    let mut odd_fact = 1.0_f64;
+    let mut sum1 = T::cst(1.0);
+    let mut sum2 = T::cst(1.0);
+    for m in 1_u32..=10 {
+        odd_fact *= f64::from(2 * m + 1);
+        pow = pow * s.clone();
+        let term = pow.scale(odd_fact);
+        sum1 = sum1 + term.clone();
+        sum2 = sum2 + term.scale(f64::from(m + 1));
+    }
+    let inv_sqrt_pi = 0.5 * core::f64::consts::FRAC_2_SQRT_PI;
+    let f1 = -(sum1 * inv_x2.clone()).scale(inv_sqrt_pi);
+    let f2 = (sum2 * inv_x2 * inv_x).scale(core::f64::consts::FRAC_2_SQRT_PI);
+    (f1, f2)
+}
+
 impl Real for f64 {
     #[inline]
     fn cst(x: f64) -> Self {
@@ -321,6 +349,10 @@ impl Real for f64 {
     #[inline]
     fn erf(&self) -> Self {
         special::erf(*self)
+    }
+    #[inline]
+    fn erfcx_nonneg(&self) -> Self {
+        special::erfcx_nonneg(*self)
     }
     #[inline]
     fn normal_lcdf(&self) -> Self {
@@ -547,6 +579,18 @@ impl<T: Real> Real for Jet2<T> {
             .scale(core::f64::consts::FRAC_2_SQRT_PI);
         let f2 = -(g.clone() * self.v.clone()).scale(2.0);
         self.chain(self.v.erf(), g, f2)
+    }
+    fn erfcx_nonneg(&self) -> Self {
+        let f = self.v.erfcx_nonneg();
+        let (f1, f2) = if !T::is_enclosure() && self.v.value() >= 15.0 {
+            erfcx_asymptotic_derivs(&self.v)
+        } else {
+            let f1 =
+                (self.v.clone() * f.clone()).scale(2.0) - T::cst(core::f64::consts::FRAC_2_SQRT_PI);
+            let f2 = f.scale(2.0) + (self.v.clone() * f1.clone()).scale(2.0);
+            (f1, f2)
+        };
+        self.chain(f, f1, f2)
     }
     fn normal_lcdf(&self) -> Self {
         // r = phi(x)/Phi(x) = exp(-x^2/2 - ln sqrt(2pi) - ln Phi(x)); r' = r(-x - r).
@@ -801,6 +845,15 @@ impl<T: Real> Real for Dual<T> {
             .exp()
             .scale(core::f64::consts::FRAC_2_SQRT_PI);
         self.chain(self.v.erf(), g)
+    }
+    fn erfcx_nonneg(&self) -> Self {
+        let f = self.v.erfcx_nonneg();
+        let f1 = if !T::is_enclosure() && self.v.value() >= 15.0 {
+            erfcx_asymptotic_derivs(&self.v).0
+        } else {
+            (self.v.clone() * f.clone()).scale(2.0) - T::cst(core::f64::consts::FRAC_2_SQRT_PI)
+        };
+        self.chain(f, f1)
     }
     fn normal_lcdf(&self) -> Self {
         // Derivative phi(x)/Phi(x), computed in log space on the primal.

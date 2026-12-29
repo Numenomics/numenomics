@@ -410,6 +410,12 @@ pub enum FactorKind {
         /// Boundary hit.
         boundary: Boundary,
     },
+    /// Right-censored two-boundary Wiener first-passage survival `log P(T > rt)`;
+    /// `[a, ndt, w, v]` (Lean `NumenomicsPPL.WienerSurvival`).
+    WienerSurvival {
+        /// Censoring time.
+        rt: f64,
+    },
     /// Log-potential table over discrete variables; args are the table entries.
     FiniteDiscreteTable(Box<TableSpec>),
     /// Log-barrier `n ln g(x)` (energy `-n ln g`); `[g]`.
@@ -457,6 +463,7 @@ impl FactorKind {
             Self::LinearGaussian(_) => "linear_gaussian",
             Self::MultiNormalPrec(_) => "multi_normal_prec",
             Self::WienerFirstPassage { .. } => "wiener",
+            Self::WienerSurvival { .. } => "wiener_lccdf",
             Self::FiniteDiscreteTable(_) => "finite_discrete_table",
             Self::LogBarrier { .. } => "log_barrier",
             Self::OpaqueLeaf(_) => "opaque_leaf",
@@ -485,7 +492,9 @@ impl FactorKind {
             | Self::Expression
             | Self::Binomial { .. }
             | Self::BinomialLogit { .. } => Some(1),
-            Self::StudentT | Self::WienerFirstPassage { .. } => Some(4),
+            Self::StudentT | Self::WienerFirstPassage { .. } | Self::WienerSurvival { .. } => {
+                Some(4)
+            }
             Self::OrderedLogistic { n_cat, .. }
             | Self::OrderedProbit { n_cat, .. }
             | Self::Categorical { n_cat, .. }

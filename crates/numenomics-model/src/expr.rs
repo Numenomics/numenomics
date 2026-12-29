@@ -793,6 +793,8 @@ pub enum DensityKernel {
     MvNormalMixLpdf,
     /// `mv_student_t_mix_lpdf(x, log_w, nu, mu, Sigma)` — K-component multivariate Student-t mixture log-density.
     MvStudentTMixLpdf,
+    /// `wiener_lccdf(y, alpha, tau, beta, delta)` — right-censored two-boundary Wiener first-passage log-survival.
+    WienerLccdf,
 }
 
 impl DensityKernel {
@@ -804,6 +806,7 @@ impl DensityKernel {
         Self::MvStudentTLpdf,
         Self::MvNormalMixLpdf,
         Self::MvStudentTMixLpdf,
+        Self::WienerLccdf,
     ];
 
     /// Canonical kernel identifier string.
@@ -816,6 +819,7 @@ impl DensityKernel {
             Self::MvStudentTLpdf => "mv_student_t_lpdf",
             Self::MvNormalMixLpdf => "mv_normal_mix_lpdf",
             Self::MvStudentTMixLpdf => "mv_student_t_mix_lpdf",
+            Self::WienerLccdf => "wiener_lccdf",
         }
     }
 
@@ -829,6 +833,7 @@ impl DensityKernel {
             "mv_student_t_lpdf" => Some(Self::MvStudentTLpdf),
             "mv_normal_mix_lpdf" => Some(Self::MvNormalMixLpdf),
             "mv_student_t_mix_lpdf" => Some(Self::MvStudentTMixLpdf),
+            "wiener_lccdf" => Some(Self::WienerLccdf),
             _ => None,
         }
     }
@@ -839,7 +844,7 @@ impl DensityKernel {
         match self {
             Self::NormalLpdf | Self::MvNormalLpdf | Self::MvNormalCholLpdf => 3,
             Self::MvStudentTLpdf | Self::MvNormalMixLpdf => 4,
-            Self::MvStudentTMixLpdf => 5,
+            Self::MvStudentTMixLpdf | Self::WienerLccdf => 5,
         }
     }
 
@@ -853,6 +858,7 @@ impl DensityKernel {
             Self::MvStudentTLpdf => "(x, nu, mu, Sigma)",
             Self::MvNormalMixLpdf => "(x, log_w, mu, Sigma)",
             Self::MvStudentTMixLpdf => "(x, log_w, nu, mu, Sigma)",
+            Self::WienerLccdf => "(y, alpha, tau, beta, delta)",
         }
     }
 }

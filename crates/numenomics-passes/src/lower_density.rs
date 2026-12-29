@@ -3921,6 +3921,7 @@ impl<'a> LowerCtx<'a> {
                 DensityKernel::MvStudentTLpdf => self.lower_mv_student_t_lpdf_call(args),
                 DensityKernel::MvNormalMixLpdf => self.lower_mv_normal_mix_lpdf_call(args),
                 DensityKernel::MvStudentTMixLpdf => self.lower_mv_student_t_mix_lpdf_call(args),
+                DensityKernel::WienerLccdf => self.lower_wiener_lccdf_call(args),
             };
         }
         if let Some((stiff, ode_id)) = numenomics_model::parse_user_ode_kernel(kernel) {
@@ -4028,6 +4029,94 @@ impl<'a> LowerCtx<'a> {
         if sd_t.data.len() == 1 {
             total = total + sd_t.data[0].clone().apply(UnOp::AssertPosFinite);
         }
+        Ok(SymTensor::scalar(self.builder.bind(&total)?))
+    }
+
+    fn lower_wiener_lccdf_call(&mut self, args: &[ExprId]) -> Result<SymTensor, String> {
+        if args.len() != 5 {
+            return Err(format!(
+                "wiener_lccdf expects 5 args (y, alpha, tau, beta, delta), got {}",
+                args.len()
+            ));
+        }
+        let y_t = self.lower_expr(args[0])?;
+        let alpha_t = self.lower_expr(args[1])?;
+        let tau_t = self.lower_expr(args[2])?;
+        let beta_t = self.lower_expr(args[3])?;
+        let delta_t = self.lower_expr(args[4])?;
+        let mut common_dims: Option<&[DimId]> = None;
+        for t in [&y_t, &alpha_t, &tau_t, &beta_t, &delta_t] {
+            if !t.dims.is_empty() {
+                if let Some(prev) = common_dims {
+                    if prev != t.dims.as_slice() {
+                        return Err(format!(
+                            "wiener_lccdf argument dims {:?} do not match {:?}",
+                            t.dims, prev
+                        ));
+                    }
+                } else {
+                    common_dims = Some(&t.dims);
+                }
+            }
+        }
+        if y_t.data.is_empty()
+            || alpha_t.data.is_empty()
+            || tau_t.data.is_empty()
+            || beta_t.data.is_empty()
+            || delta_t.data.is_empty()
+        {
+            return Err("wiener_lccdf arguments must be non-empty".to_owned());
+        }
+        let n = y_t
+            .data
+            .len()
+            .max(alpha_t.data.len())
+            .max(tau_t.data.len())
+            .max(beta_t.data.len())
+            .max(delta_t.data.len());
+        for (label, len) in [
+            ("y", y_t.data.len()),
+            ("alpha", alpha_t.data.len()),
+            ("tau", tau_t.data.len()),
+            ("beta", beta_t.data.len()),
+            ("delta", delta_t.data.len()),
+        ] {
+            if len != 1 && len != n {
+                return Err(format!(
+                    "wiener_lccdf broadcast mismatch: `{label}` has len {len}, expected 1 or {n}"
+                ));
+            }
+        }
+        let mut terms = Vec::with_capacity(n);
+        for i in 0..n {
+            let y = if y_t.data.len() == 1 {
+                y_t.data[0].clone()
+            } else {
+                y_t.data[i].clone()
+            };
+            let alpha = if alpha_t.data.len() == 1 {
+                alpha_t.data[0].clone()
+            } else {
+                alpha_t.data[i].clone()
+            };
+            let tau = if tau_t.data.len() == 1 {
+                tau_t.data[0].clone()
+            } else {
+                tau_t.data[i].clone()
+            };
+            let beta = if beta_t.data.len() == 1 {
+                beta_t.data[0].clone()
+            } else {
+                beta_t.data[i].clone()
+            };
+            let delta = if delta_t.data.len() == 1 {
+                delta_t.data[0].clone()
+            } else {
+                delta_t.data[i].clone()
+            };
+            terms.push(self.wiener_lccdf_expr(y, alpha, tau, beta, delta)?);
+        }
+        let total = sum_exprs(terms);
         Ok(SymTensor::scalar(self.builder.bind(&total)?))
     }
 
@@ -6213,6 +6302,222 @@ impl<'a> LowerCtx<'a> {
         self.cond_or(BranchCmp::Lt, t_star, Expr::c(0.2), small_lp, large_lp)
     }
 
+    /// Lean-backed right-censored two-boundary Wiener first-passage log-survival
+    /// `wiener_lccdf(y, alpha, tau, beta, delta) = ln P(T > y)` with full reverse-mode AD
+    /// (Lean `NumenomicsPPL.WienerSurvival`).
+    #[allow(clippy::too_many_lines)]
+    fn wiener_lccdf_expr(
+        &mut self,
+        y: Expr,
+        alpha: Expr,
+        tau: Expr,
+        beta: Expr,
+        delta: Expr,
+    ) -> Result<Expr, String> {
+        let domain_witness = alpha.clone().apply(UnOp::AssertPosFinite)
+            + beta.clone().apply(UnOp::AssertPosFinite)
+            + (Expr::c(1.0) - beta.clone()).apply(UnOp::AssertPosFinite);
+        let safe_alpha = self.cond_or(
+            BranchCmp::Le,
+            alpha.clone(),
+            Expr::c(0.0),
+            Expr::c(1.0),
+            alpha,
+        )?;
+        let beta_pos = self.cond_or(
+            BranchCmp::Le,
+            beta.clone(),
+            Expr::c(0.0),
+            Expr::c(0.5),
+            beta,
+        )?;
+        let safe_beta = self.cond_or(
+            BranchCmp::Ge,
+            beta_pos.clone(),
+            Expr::c(1.0),
+            Expr::c(0.5),
+            beta_pos,
+        )?;
+        let raw_elapsed = y - tau.clone();
+        let safe_elapsed = self.cond_or(
+            BranchCmp::Le,
+            raw_elapsed.clone(),
+            Expr::c(0.0),
+            Expr::c(1.0),
+            raw_elapsed.clone(),
+        )?;
+        let u = safe_elapsed / safe_alpha.clone().square();
+        let mu = delta * safe_alpha;
+        let surv_pos = self.wiener_log_survival_expr(u, safe_beta, mu)?;
+        let surv = self.cond_or(
+            BranchCmp::Le,
+            raw_elapsed,
+            Expr::c(0.0),
+            Expr::c(0.0),
+            surv_pos,
+        )?;
+        let with_tau_guard =
+            self.cond_or(BranchCmp::Lt, tau, Expr::c(0.0), Expr::c(f64::NAN), surv)?;
+        Ok(with_tau_guard + domain_witness)
+    }
+
+    /// Small-time `erfcx` drift-tilt factored series (`u < 0.25`) and overflow-free large-time
+    /// shifted spectral series (`u >= 0.25`) for `ln S(u; w, mu)`.
+    #[allow(clippy::too_many_lines)]
+    fn wiener_log_survival_expr(&mut self, u: Expr, w: Expr, mu: Expr) -> Result<Expr, String> {
+        let u_small = self.cond_or(
+            BranchCmp::Ge,
+            u.clone(),
+            Expr::c(0.25),
+            Expr::c(0.1),
+            u.clone(),
+        )?;
+        let u_large = self.cond_or(
+            BranchCmp::Lt,
+            u.clone(),
+            Expr::c(0.25),
+            Expr::c(0.5),
+            u.clone(),
+        )?;
+
+        let one_minus_w = Expr::c(1.0) - w.clone();
+        let mu2 = mu.clone().square();
+        let m_shift = (-(mu.clone() * w.clone())).fmax(mu.clone() * one_minus_w.clone());
+
+        // --- Small-time branch (u < 0.25): k in -4..=4 reaches < 1e-30 uniformly ---
+        let two_u = Expr::c(2.0) * u_small.clone();
+        let inv_2u = two_u.clone().recip();
+        let inv_sqrt_2u = two_u.sqrt().recip();
+        let mu_u = mu.clone() * u_small.clone();
+        let half_mu2_u = Expr::c(0.5) * mu2.clone() * u_small;
+        let tilt_up = mu.clone() * one_minus_w.clone() - half_mu2_u.clone();
+        let tilt_lo = -(mu.clone() * w.clone()) - half_mu2_u.clone();
+        let c_shift = (m_shift.clone() - half_mu2_u).fmin(Expr::c(0.0));
+
+        let mut small_terms = Vec::with_capacity(9);
+        for k in -4_i32..=4 {
+            let kf = f64::from(k);
+            let two_k = 2.0 * kf;
+            let d_dir_up = one_minus_w.clone() - Expr::c(two_k);
+            let d_dir_lo = -w.clone() - Expr::c(two_k);
+            let pref_dir = Expr::c(two_k) * mu.clone();
+            let dir = self.wiener_erfcx_pair_expr(
+                d_dir_up,
+                d_dir_lo,
+                pref_dir,
+                &mu_u,
+                &inv_2u,
+                &inv_sqrt_2u,
+                &tilt_up,
+                &tilt_lo,
+                &c_shift,
+            )?;
+
+            let d_img_up = w.clone() + Expr::c(1.0 - two_k);
+            let d_img_lo = w.clone() - Expr::c(two_k);
+            let pref_img = Expr::c(2.0) * (Expr::c(kf) - w.clone()) * mu.clone();
+            let img = self.wiener_erfcx_pair_expr(
+                d_img_up,
+                d_img_lo,
+                pref_img,
+                &mu_u,
+                &inv_2u,
+                &inv_sqrt_2u,
+                &tilt_up,
+                &tilt_lo,
+                &c_shift,
+            )?;
+
+            small_terms.push(dir - img);
+        }
+        let small_lp = c_shift + sum_exprs(small_terms).ln();
+
+        // --- Large-time branch (u >= 0.25): 9 shifted spectral modes reach < 1e-42 ---
+        let half_pi2 = 0.5 * PI * PI;
+        let exp_lo = (-(mu.clone() * w.clone()) - m_shift.clone()).exp();
+        let exp_hi = (mu * one_minus_w.clone() - m_shift.clone()).exp();
+        let bracket_odd = exp_lo.clone() + exp_hi.clone();
+        let bracket_even = exp_lo - exp_hi;
+
+        let mut large_lo_terms = Vec::with_capacity(9);
+        let mut large_hi_terms = Vec::with_capacity(9);
+        for k in 1_u32..=9 {
+            let kf = f64::from(k);
+            let k_pi = kf * PI;
+            let decay = (Expr::c(-half_pi2 * (kf * kf - 1.0)) * u_large.clone()).exp();
+            let denom = mu2.clone() + Expr::c(k_pi * k_pi);
+            let bracket = if k % 2 == 1 {
+                bracket_odd.clone()
+            } else {
+                bracket_even.clone()
+            };
+            let coeff = (Expr::c(2.0 * k_pi) * bracket * decay) / denom;
+            large_lo_terms.push(coeff.clone() * (Expr::c(k_pi) * w.clone()).apply(UnOp::Sin));
+            let sign = if k % 2 == 1 { 1.0 } else { -1.0 };
+            large_hi_terms.push(
+                Expr::c(sign) * coeff * (Expr::c(k_pi) * one_minus_w.clone()).apply(UnOp::Sin),
+            );
+        }
+        let large_acc = self.cond_or(
+            BranchCmp::Le,
+            w,
+            Expr::c(0.5),
+            sum_exprs(large_lo_terms),
+            sum_exprs(large_hi_terms),
+        )?;
+        let large_lp = m_shift - Expr::c(0.5) * (mu2 + Expr::c(PI * PI)) * u_large + large_acc.ln();
+
+        self.cond_or(BranchCmp::Lt, u, Expr::c(0.25), small_lp, large_lp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wiener_erfcx_pair_expr(
+        &mut self,
+        d1: Expr,
+        d0: Expr,
+        pref: Expr,
+        mu_u: &Expr,
+        inv_2u: &Expr,
+        inv_sqrt_2u: &Expr,
+        tilt_up: &Expr,
+        tilt_lo: &Expr,
+        c_shift: &Expr,
+    ) -> Result<Expr, String> {
+        let a1 = (d1.clone() - mu_u.clone()) * inv_sqrt_2u.clone();
+        let a0 = (d0.clone() - mu_u.clone()) * inv_sqrt_2u.clone();
+        let e1 = tilt_up.clone() - d1.square() * inv_2u.clone() - c_shift.clone();
+        let e0 = tilt_lo.clone() - d0.square() * inv_2u.clone() - c_shift.clone();
+
+        let abs_a1 = self.cond_or(
+            BranchCmp::Lt,
+            a1.clone(),
+            Expr::c(0.0),
+            -a1.clone(),
+            a1.clone(),
+        )?;
+        let abs_a0 = self.cond_or(
+            BranchCmp::Lt,
+            a0.clone(),
+            Expr::c(0.0),
+            -a0.clone(),
+            a0.clone(),
+        )?;
+
+        let ln_erfcx_a1 = self.log_erfcx_nonneg_expr(abs_a1)?;
+        let ln_erfcx_a0 = self.log_erfcx_nonneg_expr(abs_a0)?;
+
+        let t1 = Expr::c(0.5) * (e1 + ln_erfcx_a1).exp();
+        let t0 = Expr::c(0.5) * (e0 + ln_erfcx_a0).exp();
+
+        let both_neg = t1.clone() - t0.clone();
+        let both_pos = t0.clone() - t1.clone();
+        let unit = (pref - c_shift.clone()).exp();
+        let straddle = unit - t1 - t0;
+
+        let a1_pos_branch = self.cond_or(BranchCmp::Ge, a0, Expr::c(0.0), both_pos, straddle)?;
+        self.cond_or(BranchCmp::Le, a1, Expr::c(0.0), both_neg, a1_pos_branch)
+    }
+
     /// Minimax rational approximation for `ln(erfcx(u))` on `u >= 0` (max error `< 1e-15`).
     fn log_erfcx_nonneg_expr(&mut self, u: Expr) -> Result<Expr, String> {
         const ERFCX_A_P: [f64; 9] = [
@@ -6386,6 +6691,15 @@ impl<'a> LowerCtx<'a> {
         x: Expr,
         args: &[Expr],
     ) -> Result<Expr, String> {
+        if family == DistFamily::Wiener {
+            return self.wiener_lccdf_expr(
+                x,
+                args[0].clone(),
+                args[1].clone(),
+                args[2].clone(),
+                args[3].clone(),
+            );
+        }
         let raw = scalar_dist_lccdf(family, x.clone(), args)?;
         if matches!(
             family,
@@ -6439,6 +6753,15 @@ impl<'a> LowerCtx<'a> {
             }
             (None, None) => return Err("empty censoring bounds".into()),
         };
+        if family == DistFamily::Wiener {
+            let mut lp = raw;
+            lp = self.guard_outside_neg_inf(BranchCmp::Le, args[0].clone(), Expr::c(0.0), lp)?;
+            // Survival convention allows `tau == 0.0` (only `tau < 0.0` is outside support).
+            lp = self.guard_outside_neg_inf(BranchCmp::Lt, args[1].clone(), Expr::c(0.0), lp)?;
+            lp = self.guard_outside_neg_inf(BranchCmp::Le, args[2].clone(), Expr::c(0.0), lp)?;
+            lp = self.guard_outside_neg_inf(BranchCmp::Ge, args[2].clone(), Expr::c(1.0), lp)?;
+            return Ok(lp);
+        }
         self.apply_family_param_guards(family, args, raw)
     }
 
@@ -6448,6 +6771,11 @@ impl<'a> LowerCtx<'a> {
         args: &[Expr],
         bounds: &Bounds,
     ) -> Result<Expr, String> {
+        if family == DistFamily::Wiener {
+            return Err(
+                "truncation (`| trunc(...)`) is not supported for defective upper-boundary `wiener`; use right-censoring `| cens(lo, _)` or `wiener_lccdf(...)`".into(),
+            );
+        }
         self.scalar_cens_logp(family, args, bounds)
     }
 }

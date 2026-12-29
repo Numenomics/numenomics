@@ -412,6 +412,42 @@ pub(crate) fn cdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need) -> Res<E
     }
 }
 
+/// Normalized log-CCDF values `d_lccdf(x | args)` inside expressions (such as
+/// `log_mix` or `log_sum_exp` right-censored + lapse mixtures), lowered to `.num`
+/// built-in survival kernels (`wiener_lccdf`).
+///
+/// Note: `wiener_lccdf(y | alpha, tau, beta, delta)` is a Numenomics two-boundary
+/// survival extension (`log(1 - F_upper(y) - F_lower(y))`), distinct from Stan's
+/// defective `wiener_lccdf_unnorm` (which remains rejected).
+pub(crate) fn lccdf(dist: &str, mut x: Expr, args: Vec<Expr>, _need: Need) -> Res<Expr> {
+    x.ty.scalar = Scalar::Real;
+    let name = format!("{dist}_lccdf");
+    match dist {
+        "wiener" => {
+            let [alpha, tau, beta, delta] = take(&name, args)?;
+            if !x.ty.is_scalar()
+                || !alpha.ty.is_scalar()
+                || !tau.ty.is_scalar()
+                || !beta.ty.is_scalar()
+                || !delta.ty.is_scalar()
+            {
+                return refuse(
+                    name,
+                    "only scalar `wiener_lccdf` is supported inside an expression; loop over rows or use `target += wiener_lccdf(...)`",
+                );
+            }
+            Ok(Expr::new(
+                Node::Call("wiener_lccdf", vec![x, alpha, tau, beta, delta]),
+                Ty::scalar(Scalar::Real),
+            ))
+        }
+        _ => refuse(
+            format!("{name} inside an expression"),
+            "use `target += d_lccdf(y | ...)` as its own statement, or `wiener_lccdf(y | alpha, tau, beta, delta)` inside an expression",
+        ),
+    }
+}
+
 /// Normalized log-density values `d_lpdf(x | args)` inside expressions (such as
 /// `log_mix` or `log_sum_exp` mixture accumulators), lowered to exact `.num`
 /// expressions or built-in `.num` density kernels (`mv_normal_lpdf`,

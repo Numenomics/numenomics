@@ -730,6 +730,11 @@ pub(crate) fn log_density_from_vals<T: Real>(
                 Boundary::Lower => wiener::upper_lpdf_decision_time(&t, &aa, &(c(1.0) - w), &(-v))?,
             }
         }
+        FactorKind::WienerSurvival { rt } => {
+            let (aa, ndt, w, v) = (a(0), a(1), a(2), a(3));
+            let t = c(*rt) - ndt;
+            wiener::wiener_lccdf_decision_time(&t, &aa, &w, &v)?
+        }
         FactorKind::FiniteDiscreteTable(t) => {
             let values: Vec<i64> = t.vars.iter().map(|&s| src.disc(s)).collect();
             match t.index(&values) {

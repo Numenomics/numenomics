@@ -17,7 +17,8 @@
 use core::f64::consts::{FRAC_1_SQRT_2, LN_2, PI};
 
 use crate::vmath::{
-    erf_one, erfc_one, erfcx_nonneg, exp_one, ln_1p_unit, normal_lcdf_one, split_square,
+    erf_one, erfc_one, erfcx_nonneg as erfcx_nonneg_impl, exp_one, ln_1p_unit, normal_lcdf_one,
+    split_square,
 };
 
 /// `ln(2 pi) / 2`, correctly rounded.
@@ -301,6 +302,28 @@ pub fn erfc(x: f64) -> f64 {
     erfc_one::<false>(x)
 }
 
+/// Scaled complementary error function `exp(x^2) * erfc(x)` for `x >= 0`.
+///
+/// Error below `16 eps` across `[0, +inf)`, returning `1` at `0` and `0` at `+inf`.
+#[inline]
+#[must_use]
+pub fn erfcx_nonneg(x: f64) -> f64 {
+    crate::vmath::erfcx_nonneg::<false>(x)
+}
+
+/// Full-domain scaled complementary error function `exp(x^2) * erfc(x)`.
+#[inline]
+#[must_use]
+pub fn erfcx(x: f64) -> f64 {
+    if x >= 0.0 {
+        crate::vmath::erfcx_nonneg::<false>(x)
+    } else if x.is_nan() {
+        f64::NAN
+    } else {
+        (x * x).exp() * erfc_one::<false>(x)
+    }
+}
+
 /// Standard normal distribution function `Phi(x) = erfc(-x / sqrt(2)) / 2`.
 ///
 /// Error below `16 eps` down to the smallest normal result, near `x = -37.5`. A rounded
@@ -322,7 +345,7 @@ fn normal_cdf_nonpos(x: f64) -> f64 {
     // subnormal result is rounded once.
     let (hi, lo) = split_square(-x);
     let half = exp_one::<false>(-0.25 * hi);
-    let scaled = 0.5 * erfcx_nonneg::<false>(-x * FRAC_1_SQRT_2) * exp_one::<false>(-0.5 * lo);
+    let scaled = 0.5 * erfcx_nonneg_impl::<false>(-x * FRAC_1_SQRT_2) * exp_one::<false>(-0.5 * lo);
     (half * scaled) * half
 }
 
