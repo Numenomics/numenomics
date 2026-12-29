@@ -4,6 +4,9 @@ use crate::dense_gp::{
     DenseGpAnalysis, DenseGpCertDecline, DenseGpElimination, collect_dense_gp_referenced_vars,
     dense_gp_bindable_in_density, dense_gp_decline_decisions, eliminate_dense_gp,
 };
+use crate::dynamic_block::{
+    DynamicBlockElimination, collect_dynamic_block_referenced_vars, eliminate_dynamic_block,
+};
 use crate::fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
 use crate::hmm_marginal::{HmmMarginalElimination, eliminate_hmm_marginal};
 use crate::logquad::{
@@ -136,6 +139,9 @@ pub struct CompiledPlan {
     pub nc_mv_eliminations: Vec<BlockDiagNcMvElimination>,
     /// Certified Pass 4 dense RBF GP eliminations (`NumenomicsPPL.denseGp_sound`) applied in order.
     pub dense_gp_eliminations: Vec<DenseGpElimination>,
+    /// Certified Pass 4 dynamic sparse Gaussian block eliminations
+    /// (`Cascade.Transforms.DynamicBlock.dynamicBlock_logMarginal_deriv`) applied in order.
+    pub dynamic_block_eliminations: Vec<DynamicBlockElimination>,
     /// Read-only Pass 4 dense GP structural discovery & decline diagnostics for uneliminated
     /// candidate GP blocks (`#186`).
     pub dense_gp_analysis: DenseGpAnalysis,
@@ -159,6 +165,7 @@ impl CompiledPlan {
     /// Pass 1 (`fp_stabilizations`), Pass 3 (`hmm_marginals`), Pass 4 (`eliminations`,
     /// `mv_eliminations`), and Pass 5 (`non_centerings`).
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn certificate_steps(&self) -> Vec<PlanCertificateStep<'_>> {
         let mut steps = Vec::with_capacity(
             self.fp_stabilizations.len()
@@ -168,6 +175,7 @@ impl CompiledPlan {
                 + self.mv_eliminations.len()
                 + self.nc_mv_eliminations.len()
                 + self.dense_gp_eliminations.len()
+                + self.dynamic_block_eliminations.len()
                 + self.non_centerings.len(),
         );
         for fp in &self.fp_stabilizations {
@@ -246,6 +254,22 @@ impl CompiledPlan {
                 certificate: &gp.certificate,
             });
         }
+        for db in &self.dynamic_block_eliminations {
+            let names = db
+                .vars
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            steps.push(PlanCertificateStep {
+                pass: 4,
+                target: Cow::Owned(names),
+                family: "dynamic sparse Gaussian block (Takahashi)",
+                evidence: &db.rewrite.evidence,
+                post: &db.rewrite.post,
+                certificate: &db.certificate,
+            });
+        }
         for nc in &self.non_centerings {
             steps.push(PlanCertificateStep {
                 pass: 5,
@@ -322,6 +346,10 @@ impl CompiledPlan {
             verify_dense_gp_wrapper_matches_cert(step_pre, gp)?;
             step_pre = &gp.rewrite.post;
         }
+        for db in &self.dynamic_block_eliminations {
+            verify_dynamic_block_wrapper_matches_cert(step_pre, db)?;
+            step_pre = &db.rewrite.post;
+        }
         Ok(())
     }
 
@@ -360,7 +388,8 @@ impl CompiledPlan {
         let has_gauss_elim = !self.eliminations.is_empty()
             || !self.multi_obs_eliminations.is_empty()
             || !self.mv_eliminations.is_empty()
-            || !self.nc_mv_eliminations.is_empty();
+            || !self.nc_mv_eliminations.is_empty()
+            || !self.dynamic_block_eliminations.is_empty();
         let has_dense_gp = !self.dense_gp_eliminations.is_empty();
         let recon_note = if !self.hmm_marginals.is_empty() && (has_gauss_elim || has_dense_gp) {
             "FFBS + exact conditional reconstruction enabled"
@@ -465,6 +494,7 @@ fn compile_with_passes(
     let mut mv_eliminations = Vec::new();
     let mut nc_mv_eliminations = Vec::new();
     let mut dense_gp_eliminations = Vec::new();
+    let mut dynamic_block_eliminations = Vec::new();
     let mut dense_gp_analysis = DenseGpAnalysis::default();
     let mut dense_gp_cert_declines = Vec::new();
     let mut non_centerings = Vec::new();
@@ -584,6 +614,12 @@ fn compile_with_passes(
             dense_gp_cert_declines = cert_declines;
             decisions.extend(decline_decisions);
         }
+        while let Some(db) = eliminate_dynamic_block(&current)? {
+            opts.admit(&db.rewrite, &db.certificate)?;
+            decisions.push(db.rewrite.explain.clone());
+            current = db.rewrite.post.clone();
+            dynamic_block_eliminations.push(db);
+        }
         decisions.extend(skipped_logquad_decisions(&current));
     }
 
@@ -649,6 +685,22 @@ fn compile_with_passes(
                 predicted_cost: None,
             });
         }
+        for db in &dynamic_block_eliminations {
+            let names = db
+                .vars
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            decisions.push(Decision {
+                pass: 5,
+                rule: RuleId::new("non_center_chart"),
+                status: DecisionStatus::Skipped,
+                reason: format!("[{names}] already eliminated by Pass 4 (dynamic block)"),
+                spans: db.rewrite.explain.spans.clone(),
+                predicted_cost: None,
+            });
+        }
         let reserved_names: Vec<&str> = model
             .vars
             .iter()
@@ -678,6 +730,33 @@ fn compile_with_passes(
                                 gp.eliminated_name
                             ),
                             spans: gp.rewrite.explain.spans.clone(),
+                            predicted_cost: None,
+                        });
+                    }
+                }
+            }
+        }
+        for db in &dynamic_block_eliminations {
+            let mut db_refs = Vec::new();
+            collect_dynamic_block_referenced_vars(&current, db, &mut db_refs);
+            for vid in db_refs {
+                if !nc_done.contains(&vid) {
+                    nc_done.push(vid);
+                    if current.state_vars.iter().any(|v| {
+                        v.id == vid
+                            && v.ty.dtype == numenomics_model::Dtype::Real
+                            && v.ty.support == Support::Real
+                            && v.ty.dims.len() == 1
+                    }) && let Some(name) = lookup_var_name(&current, vid)
+                    {
+                        decisions.push(Decision {
+                            pass: 5,
+                            rule: RuleId::new("non_center_chart"),
+                            status: DecisionStatus::Skipped,
+                            reason: format!(
+                                "{name} referenced by Pass 4 dynamic block; kept in state_vars"
+                            ),
+                            spans: db.rewrite.explain.spans.clone(),
                             predicted_cost: None,
                         });
                     }
@@ -731,6 +810,7 @@ fn compile_with_passes(
         mv_eliminations,
         nc_mv_eliminations,
         dense_gp_eliminations,
+        dynamic_block_eliminations,
         dense_gp_analysis,
         dense_gp_cert_declines,
         non_centerings,
@@ -1322,6 +1402,73 @@ fn verify_dense_gp_wrapper_matches_cert(
             "DenseGpElimination `{}` reconstruction kernel diverges from certified Matheron witness",
             gp.eliminated_name
         )));
+    }
+    Ok(())
+}
+
+fn verify_dynamic_block_wrapper_matches_cert(
+    step_pre: &Density<Constrained>,
+    db: &DynamicBlockElimination,
+) -> Result<(), CertError> {
+    let CertWitness::DynamicBlock(w) = &db.certificate.witness else {
+        return Err(CertError::InvalidDynamicBlock(
+            "DynamicBlockElimination does not carry a DynamicBlockWitness".into(),
+        ));
+    };
+    if db.vars.len() != w.eliminated_vars.len()
+        || db.obs_factors.len() != w.obs_factors.len()
+        || db.pruned_det_vars != w.pruned_det_vars
+        || db.marginal_factor_id != w.marginal_factor_id
+    {
+        return Err(CertError::InvalidDynamicBlock(
+            "DynamicBlockElimination wrapper counts or IDs diverge from certified witness".into(),
+        ));
+    }
+    for (v, wv) in db.vars.iter().zip(&w.eliminated_vars) {
+        let Some(name) = lookup_var_name(step_pre, wv.var_id) else {
+            return Err(CertError::InvalidEliminatedVar(
+                wv.var_id,
+                "missing from step pre-density".into(),
+            ));
+        };
+        if v.var_id != wv.var_id
+            || v.name != name
+            || Some(v.plate_dim) != wv.plate_dim
+            || v.prior_factor_id != wv.prior_factor_id
+            || v.prior_mean != wv.prior_mean
+            || v.prior_sd != wv.prior_sd
+            || v.is_non_centered != wv.is_non_centered
+        {
+            return Err(CertError::InvalidDynamicBlock(format!(
+                "DynamicBlockElimination var `{}` diverges from certified witness",
+                v.name
+            )));
+        }
+    }
+    for (o, wo) in db.obs_factors.iter().zip(&w.obs_factors) {
+        if o.factor_id != wo.factor_id
+            || Some(o.obs_dim) != wo.obs_dim
+            || o.obs_var != wo.obs_var
+            || o.obs_sd != wo.obs_sd
+            || o.offset != wo.offset
+            || o.terms.len() != wo.terms.len()
+        {
+            return Err(CertError::InvalidDynamicBlock(format!(
+                "DynamicBlockElimination obs factor {:?} diverges from certified witness",
+                o.factor_id
+            )));
+        }
+        for (t, wt) in o.terms.iter().zip(&wo.terms) {
+            if t.var_idx != wt.var_idx
+                || t.access != wt.access
+                || t.scale != wt.scale
+                || t.negate != wt.negate
+            {
+                return Err(CertError::InvalidDynamicBlock(
+                    "DynamicBlockElimination linear term diverges from certified witness".into(),
+                ));
+            }
+        }
     }
     Ok(())
 }

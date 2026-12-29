@@ -1227,6 +1227,17 @@ fn place_gaussian_latents(
         log_cond += -(n as f64) * half_ln_two_pi - log_det_half - 0.5 * quad;
         params.reals.insert(gp.eliminated_name.clone(), f_draw);
     }
+
+    for (block, _db) in plan.dynamic_block_eliminations.iter().enumerate() {
+        let dim = posterior.dynamic_block_dim(block)?;
+        let z: Vec<f64> = (0..dim).map(standardized).collect();
+        let (var_draws, block_log_cond) =
+            posterior.conditional_dynamic_block_draw_log_density(q, block, &z)?;
+        log_cond += block_log_cond;
+        for (name, values) in var_draws {
+            params.reals.insert(name, values);
+        }
+    }
     Ok(log_cond)
 }
 

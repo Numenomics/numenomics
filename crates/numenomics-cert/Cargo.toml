@@ -14,6 +14,7 @@ documentation.workspace = true
 readme.workspace = true
 
 [dependencies]
+numenomics-core = { version = "0.8.0", path = "../numenomics-core", default-features = false }
 numenomics-kernels = { version = "0.8.0", path = "../numenomics-kernels" }
 numenomics-model = { version = "0.8.0", path = "../numenomics-model" }
 serde.workspace = true

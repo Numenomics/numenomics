@@ -6,16 +6,18 @@
 //! module and never shares evaluation kernels with the independent `numenomics-ref`
 //! Reference Interpreter.
 
+use crate::dynamic_block::DynamicBlockElimination;
 use crate::logquad_multi_obs::MultiObsBlockDiagElimination;
 use crate::non_center::NonCenterRewrite;
 use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use crate::runtime::BoundData;
-use numenomics_cert::ObsIndexSpec;
+use numenomics_cert::{DynamicBlockTermAccess, ObsIndexSpec};
 use numenomics_core::special::{HALF_LN_2PI, LN_PI, lgamma};
 use numenomics_ir::density_builder::{
     BranchCmp, CompiledVectorMap, NativeDensityBuilder, packed_lower_idx,
 };
 use numenomics_ir::graph::{Expr, FactorKind as IrFactorKind, UnOp};
+use numenomics_ir::sparse_gaussian::{SparseGaussianPlan, SparseGaussianWorkspace};
 use numenomics_ir::{CompiledDensity, ProgramScratch};
 use numenomics_model::{
     Atom, BijectorKind, Bounds, Density, DensityKernel, DimId, DistFamily, DistModifier, Dtype,
@@ -26,6 +28,7 @@ use numenomics_model::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_1_SQRT_2, LN_2, PI};
+use std::sync::Arc;
 
 /// Tolerance for symmetry of covariance matrices and zero upper triangle of Cholesky factors.
 const MATRIX_STRUCTURE_TOL: f64 = 1e-8;
@@ -179,6 +182,81 @@ impl MultiObsReconEvaluator {
     }
 }
 
+/// One bound dynamic sparse Gaussian block inside [`DynamicBlockReconEvaluator`].
+#[derive(Debug, Clone)]
+pub(crate) struct DynamicBlockReconBlock {
+    /// Cached AMD-ordered symbolic simplicial Cholesky plan.
+    pub(crate) plan: Arc<SparseGaussianPlan>,
+    /// Forward permutation `orig = perm_fwd[perm]`.
+    pub(crate) perm_fwd: Vec<usize>,
+    /// Offset of `q_lower[0..plan.a_nnz()]` inside `map`'s output vector.
+    pub(crate) q_offset: usize,
+    /// Offset of `b[0..plan.dim()]` inside `map`'s output vector.
+    pub(crate) b_offset: usize,
+    /// Eliminated variables in original unpermuted coordinate order: `(name, orig_offset, len)`.
+    pub(crate) vars: Vec<(String, usize, usize)>,
+}
+
+/// Compiled pure-Rust evaluator for Pass 4 dynamic sparse Gaussian conditional sampling
+/// (`theta -> [(q_lower, b) for each dynamic block]`, followed by exact triangular solve
+/// `L^T x = L^T m + z`, `z ~ N(0, I)`).
+#[derive(Debug, Clone)]
+pub(crate) struct DynamicBlockReconEvaluator {
+    pub(crate) blocks: Vec<DynamicBlockReconBlock>,
+    pub(crate) map: CompiledVectorMap,
+}
+
+impl DynamicBlockReconEvaluator {
+    pub(crate) fn eval_flat_with_scratch(
+        &self,
+        theta: &[f64],
+        flat_out: &mut [f64],
+        scratch: &mut ProgramScratch,
+    ) -> Result<(), String> {
+        if theta.len() != self.map.dim() {
+            return Err(format!(
+                "dynamic_block_recon input len {} != expected {}",
+                theta.len(),
+                self.map.dim()
+            ));
+        }
+        self.map.eval_with_scratch(theta, flat_out, scratch);
+        Ok(())
+    }
+
+    pub(crate) fn sample_block_into(
+        &self,
+        block_idx: usize,
+        flat_params: &[f64],
+        z_std_normal: &[f64],
+        ws: &mut SparseGaussianWorkspace,
+        x_perm_buf: &mut [f64],
+        x_orig_out: &mut [f64],
+    ) -> Result<(), String> {
+        let blk = self
+            .blocks
+            .get(block_idx)
+            .ok_or_else(|| format!("dynamic block {block_idx} out of range"))?;
+        let dim = blk.plan.dim();
+        let a_nnz = blk.plan.a_nnz();
+        let q_lower = &flat_params[blk.q_offset..blk.q_offset + a_nnz];
+        let linear_b = &flat_params[blk.b_offset..blk.b_offset + dim];
+        if blk
+            .plan
+            .sample_conditional(q_lower, linear_b, &z_std_normal[..dim], ws, x_perm_buf)
+            .is_none()
+        {
+            return Err(format!(
+                "dynamic block {block_idx} conditional Cholesky/solve failed (non-SPD or non-finite)"
+            ));
+        }
+        for (p, &orig_idx) in blk.perm_fwd.iter().enumerate() {
+            x_orig_out[orig_idx] = x_perm_buf[p];
+        }
+        Ok(())
+    }
+}
+
 /// Result of lowering `plan.post_constrained` (minus certified Pass 3/4/5 factors)
 /// into a batched SIMD [`CompiledDensity`].
 #[derive(Debug, Clone)]
@@ -198,6 +276,8 @@ pub(crate) struct LoweredDensity {
     /// Optional compiled evaluator for Pass 4 multi-observation affine-Gaussian conditional
     /// moments `(mean_g, sd_g)` (supports arbitrary offsets, slopes, per-group priors, and masks).
     pub(crate) multi_obs_recon: Option<MultiObsReconEvaluator>,
+    /// Optional compiled evaluator for Pass 4 dynamic sparse Gaussian conditional sampling.
+    pub(crate) dynamic_block_recon: Option<DynamicBlockReconEvaluator>,
     pub(crate) total_u_dim: usize,
     pub(crate) total_c_dim: usize,
 }
@@ -468,6 +548,62 @@ pub(crate) fn lower_post_constrained(
         Some(MultiObsReconEvaluator { blocks, map })
     };
 
+    // 5d. When Pass 4 dynamic sparse Gaussian block eliminations are present, build their
+    //     AMD-ordered `SparseGaussianPlan`s once and compile a direct constrained-space
+    //     parameter map `theta -> [(q_lower, b)...]` for exact `L^T` conditional back-sampling.
+    let mut dynamic_block_plans = Vec::with_capacity(plan.dynamic_block_eliminations.len());
+    for elim in &plan.dynamic_block_eliminations {
+        dynamic_block_plans.push(build_dynamic_block_plan(elim, &dim_sizes, data)?);
+    }
+    let dynamic_block_recon = if plan.dynamic_block_eliminations.is_empty() {
+        None
+    } else {
+        let mut db_ctx = LowerCtx::new(
+            density,
+            &plan.model,
+            &dim_sizes,
+            data,
+            total_constrained_dim,
+            false,
+        )?;
+        for lv in &lowered_vars {
+            let slots: Vec<Expr> = (lv.c_offset..lv.c_offset + lv.c_len)
+                .map(Expr::slot)
+                .collect();
+            db_ctx.vars.insert(
+                lv.id,
+                SymTensor::from_vec(lv.dims.clone(), lv.shape.clone(), slots),
+            );
+        }
+        for &idx in &det_topo_order {
+            let dv = &density.deterministic_vars[idx];
+            let _ = db_ctx.lower_det_var(dv, &nc_by_centered)?;
+        }
+        let mut blocks = Vec::with_capacity(plan.dynamic_block_eliminations.len());
+        let mut out_exprs = Vec::new();
+        for (elim, bound) in plan
+            .dynamic_block_eliminations
+            .iter()
+            .zip(&dynamic_block_plans)
+        {
+            let (q_lower, linear_b, _base) =
+                db_ctx.lower_dynamic_block_system(elim, data, bound)?;
+            let q_offset = out_exprs.len();
+            out_exprs.extend(q_lower);
+            let b_offset = out_exprs.len();
+            out_exprs.extend(linear_b);
+            blocks.push(DynamicBlockReconBlock {
+                plan: Arc::clone(&bound.plan),
+                perm_fwd: bound.perm_fwd.clone(),
+                q_offset,
+                b_offset,
+                vars: bound.vars.clone(),
+            });
+        }
+        let map = db_ctx.builder.finish_vector_map(&out_exprs)?;
+        Some(DynamicBlockReconEvaluator { blocks, map })
+    };
+
     // 6. Lower EVERY surviving factor not in `claimed_factors` (strict claim-every-factor invariant).
     for f in &density.factors {
         if claimed_factors.contains(&f.id) {
@@ -482,6 +618,16 @@ pub(crate) fn lower_post_constrained(
         ctx.lower_multi_obs_marginal(elim, data)?;
     }
 
+    // 6c. Lower exact marginalized log-densities for every Pass 4 dynamic sparse Gaussian block
+    //     elimination using `ArrayMap::GaussMarginal` (exact Takahashi selected-inverse VJP).
+    for (elim, bound) in plan
+        .dynamic_block_eliminations
+        .iter()
+        .zip(&dynamic_block_plans)
+    {
+        ctx.lower_dynamic_block_marginal(elim, data, bound)?;
+    }
+
     let always_outside_support = ctx.always_outside_support;
     let compiled = ctx.builder.finish()?;
     Ok(LoweredDensity {
@@ -491,6 +637,7 @@ pub(crate) fn lower_post_constrained(
         forward_map,
         nc_recon,
         multi_obs_recon,
+        dynamic_block_recon,
         total_u_dim: total_unconstrained_dim,
         total_c_dim: total_constrained_dim,
     })
@@ -7853,6 +8000,415 @@ impl LowerCtx<'_> {
         }
         Ok(out)
     }
+
+    /// Lowers the dynamic sparse Gaussian precision `q_lower(θ)`, linear term `b(θ)`, and
+    /// base scalar `base(θ)` for `elim` into `self.builder` using the precomputed AMD-ordered
+    /// [`SparseGaussianPlan`].
+    #[allow(clippy::too_many_lines)]
+    fn lower_dynamic_block_system(
+        &mut self,
+        elim: &DynamicBlockElimination,
+        data: &BoundData,
+        bound: &BoundDynamicBlockPlan,
+    ) -> Result<(Vec<Expr>, Vec<Expr>, Expr), String> {
+        let dim = bound.plan.dim();
+        let a_nnz = bound.plan.a_nnz();
+        let mut q_terms: Vec<Vec<Expr>> = (0..a_nnz).map(|_| Vec::new()).collect();
+        let mut b_terms: Vec<Vec<Expr>> = (0..dim).map(|_| Vec::new()).collect();
+        let mut base_terms: Vec<Expr> = Vec::new();
+
+        // 1. Gaussian priors `P(θ)`, `b_prior(θ)`, `base_prior(θ)` for every eliminated var.
+        for (v_idx, ev) in elim.vars.iter().enumerate() {
+            let &(_, v_off, v_len) = &bound.vars[v_idx];
+            if ev.is_non_centered {
+                for k in 0..v_len {
+                    let p = bound.perm_inv[v_off + k];
+                    let diag_slot = bound
+                        .plan
+                        .find_a_slot(p, p)
+                        .ok_or_else(|| format!("missing diagonal slot ({p}, {p})"))?;
+                    q_terms[diag_slot].push(Expr::c(1.0));
+                }
+                #[allow(clippy::cast_precision_loss)]
+                base_terms.push(Expr::c(-(v_len as f64) * HALF_LN_2PI));
+            } else {
+                let prev_idx = self.plate_indices.get(&ev.plate_dim).copied();
+                for k in 0..v_len {
+                    self.plate_indices.insert(ev.plate_dim, k);
+                    let mu_k = self.lower_expr(ev.prior_mean)?.as_scalar()?.clone();
+                    let tau_k = self.lower_expr(ev.prior_sd)?.as_scalar()?.clone();
+                    let tau_b = self.builder.bind(&tau_k)?;
+                    let inv_var = self
+                        .builder
+                        .bind(&(Expr::c(1.0) / (tau_b.clone() * tau_b.clone())))?;
+                    let p = bound.perm_inv[v_off + k];
+                    let diag_slot = bound
+                        .plan
+                        .find_a_slot(p, p)
+                        .ok_or_else(|| format!("missing diagonal slot ({p}, {p})"))?;
+                    q_terms[diag_slot].push(inv_var.clone());
+                    let mu_b = self.builder.bind(&mu_k)?;
+                    b_terms[p].push(mu_b.clone() * inv_var.clone());
+                    base_terms.push(
+                        Expr::c(-HALF_LN_2PI)
+                            - tau_b.ln()
+                            - Expr::c(0.5) * mu_b.clone() * mu_b * inv_var,
+                    );
+                }
+                if let Some(old) = prev_idx {
+                    self.plate_indices.insert(ev.plate_dim, old);
+                } else {
+                    self.plate_indices.remove(&ev.plate_dim);
+                }
+            }
+        }
+
+        // 2. Dynamic Gaussian observations: `Q += ∑_i w_i a_i a_i^T`, `b += ∑_i w_i r_i a_i`.
+        for (obs_idx, obs) in elim.obs_factors.iter().enumerate() {
+            let obs_count = self.dim_sizes[&obs.obs_dim];
+            let y_raw: Vec<f64> = if let Some(rv) = data.reals.get(&obs.obs_var_name) {
+                rv.clone()
+            } else if let Some(iv) = data.ints.get(&obs.obs_var_name) {
+                #[allow(clippy::cast_precision_loss)]
+                iv.iter().map(|&v| v as f64).collect()
+            } else {
+                return Err(format!("missing observed data `{}`", obs.obs_var_name));
+            };
+            if y_raw.len() != obs_count {
+                return Err(format!(
+                    "observed `{}` len {} != plate dim `{}` len {obs_count}",
+                    obs.obs_var_name,
+                    y_raw.len(),
+                    obs.obs_dim_name
+                ));
+            }
+            for (i, &yi) in y_raw.iter().enumerate() {
+                if !yi.is_finite() {
+                    return Err(format!(
+                        "non-finite observed `{}` at index {i}: {yi}",
+                        obs.obs_var_name
+                    ));
+                }
+            }
+
+            // Pre-lower any plate-free `per_coord_scale` vectors for `MatVecDot` terms.
+            let mut per_coord_vecs: Vec<Option<Vec<Expr>>> = Vec::with_capacity(obs.terms.len());
+            for term in &obs.terms {
+                if let DynamicBlockTermAccess::MatVecDot {
+                    per_coord_scale: Some(pcs_expr),
+                    ..
+                } = term.access
+                {
+                    let tensor = self.lower_expr(pcs_expr)?;
+                    let &(_, _, v_len) = &bound.vars[term.var_idx];
+                    let vec = if tensor.data.len() == 1 {
+                        let s = self.builder.bind(&tensor.data[0])?;
+                        vec![s; v_len]
+                    } else if tensor.data.len() == v_len {
+                        let mut bound_v = Vec::with_capacity(v_len);
+                        for e in &tensor.data {
+                            bound_v.push(self.builder.bind(e)?);
+                        }
+                        bound_v
+                    } else {
+                        return Err(format!(
+                            "per_coord_scale len {} != expected {v_len}",
+                            tensor.data.len()
+                        ));
+                    };
+                    per_coord_vecs.push(Some(vec));
+                } else {
+                    per_coord_vecs.push(None);
+                }
+            }
+
+            let obs_bound = &bound.obs_data[obs_idx];
+            let prev_idx = self.plate_indices.get(&obs.obs_dim).copied();
+            for (i, &yi) in y_raw.iter().enumerate() {
+                self.plate_indices.insert(obs.obs_dim, i);
+                let sigma_i = self.lower_expr(obs.obs_sd)?.as_scalar()?.clone();
+                let sigma_b = self.builder.bind(&sigma_i)?;
+                let w_i = self
+                    .builder
+                    .bind(&(Expr::c(1.0) / (sigma_b.clone() * sigma_b.clone())))?;
+                let offset_i = match obs.offset {
+                    Some(off) => self.lower_expr(off)?.as_scalar()?.clone(),
+                    None => Expr::c(0.0),
+                };
+                let r_i = self.builder.bind(&(Expr::c(yi) - offset_i))?;
+                base_terms.push(
+                    Expr::c(-HALF_LN_2PI)
+                        - sigma_b.ln()
+                        - Expr::c(0.5) * w_i.clone() * r_i.clone() * r_i.clone(),
+                );
+
+                // Assemble sparse row `a_i` in permuted coordinates (merging any duplicate cols).
+                let mut row_map: BTreeMap<usize, Vec<Expr>> = BTreeMap::new();
+                for (t_idx, term) in obs.terms.iter().enumerate() {
+                    let &(_, v_off, v_len) = &bound.vars[term.var_idx];
+                    let raw_scale = match term.scale {
+                        Some(s_expr) => self.lower_expr(s_expr)?.as_scalar()?.clone(),
+                        None => Expr::c(1.0),
+                    };
+                    let outer_scale = if term.negate {
+                        self.builder.bind(&(-raw_scale))?
+                    } else {
+                        self.builder.bind(&raw_scale)?
+                    };
+
+                    match &obs_bound.term_data[t_idx] {
+                        BoundDynamicTermData::DirectPlate => {
+                            let p = bound.perm_inv[v_off + i];
+                            row_map.entry(p).or_default().push(outer_scale);
+                        }
+                        BoundDynamicTermData::IndexedMap(idx_vec) => {
+                            let p = bound.perm_inv[v_off + idx_vec[i]];
+                            row_map.entry(p).or_default().push(outer_scale);
+                        }
+                        BoundDynamicTermData::MatVecDot(x_row_major) => {
+                            let row_start = i * v_len;
+                            let pcs = per_coord_vecs[t_idx].as_deref();
+                            for k in 0..v_len {
+                                let x_ik = x_row_major[row_start + k];
+                                if x_ik == 0.0 {
+                                    continue;
+                                }
+                                let mut coeff = Expr::c(x_ik) * outer_scale.clone();
+                                if let Some(pcs_v) = pcs {
+                                    coeff = coeff * pcs_v[k].clone();
+                                }
+                                let coeff_b = self.builder.bind(&coeff)?;
+                                let p = bound.perm_inv[v_off + k];
+                                row_map.entry(p).or_default().push(coeff_b);
+                            }
+                        }
+                    }
+                }
+
+                let mut row_entries: Vec<(usize, Expr)> = Vec::with_capacity(row_map.len());
+                for (p, parts) in row_map {
+                    let merged = if parts.len() == 1 {
+                        parts.into_iter().next().unwrap()
+                    } else {
+                        self.builder.bind(&sum_exprs(parts))?
+                    };
+                    row_entries.push((p, merged));
+                }
+
+                let w_r = self.builder.bind(&(w_i.clone() * r_i))?;
+                for (idx_a, &(pa, ref ca)) in row_entries.iter().enumerate() {
+                    b_terms[pa].push(w_r.clone() * ca.clone());
+                    let w_ca = self.builder.bind(&(w_i.clone() * ca.clone()))?;
+                    let diag_slot = bound
+                        .plan
+                        .find_a_slot(pa, pa)
+                        .ok_or_else(|| format!("missing diagonal slot ({pa}, {pa})"))?;
+                    q_terms[diag_slot].push(w_ca.clone() * ca.clone());
+                    for &(pb, ref cb) in &row_entries[(idx_a + 1)..] {
+                        // Since `row_entries` comes from a `BTreeMap`, `pb > pa`.
+                        let slot = bound
+                            .plan
+                            .find_a_slot(pb, pa)
+                            .ok_or_else(|| format!("missing lower slot ({pb}, {pa})"))?;
+                        q_terms[slot].push(w_ca.clone() * cb.clone());
+                    }
+                }
+            }
+
+            if let Some(old) = prev_idx {
+                self.plate_indices.insert(obs.obs_dim, old);
+            } else {
+                self.plate_indices.remove(&obs.obs_dim);
+            }
+        }
+
+        let q_lower: Vec<Expr> = q_terms.into_iter().map(sum_exprs).collect();
+        let linear_b: Vec<Expr> = b_terms.into_iter().map(sum_exprs).collect();
+        let base = sum_exprs(base_terms);
+        Ok((q_lower, linear_b, base))
+    }
+
+    /// Lowers the exact marginalized log-density for a Pass 4 dynamic sparse Gaussian block
+    /// into `self.builder` via [`NativeDensityBuilder::gauss_marginal`] (exact
+    /// `DynamicBlock.dynamicBlock_logMarginal_deriv` + `TakahashiSelectedInverse` VJP).
+    fn lower_dynamic_block_marginal(
+        &mut self,
+        elim: &DynamicBlockElimination,
+        data: &BoundData,
+        bound: &BoundDynamicBlockPlan,
+    ) -> Result<(), String> {
+        let (q_lower, linear_b, base) = self.lower_dynamic_block_system(elim, data, bound)?;
+        let marg = self
+            .builder
+            .gauss_marginal(Arc::clone(&bound.plan), &q_lower, &linear_b)?;
+        let total = base + marg;
+        self.builder.add_log_density(&total)?;
+        Ok(())
+    }
+}
+
+enum BoundDynamicTermData {
+    DirectPlate,
+    IndexedMap(Vec<usize>),
+    MatVecDot(Vec<f64>),
+}
+
+struct BoundDynamicObsData {
+    term_data: Vec<BoundDynamicTermData>,
+}
+
+struct BoundDynamicBlockPlan {
+    plan: Arc<SparseGaussianPlan>,
+    perm_fwd: Vec<usize>,
+    perm_inv: Vec<usize>,
+    vars: Vec<(String, usize, usize)>,
+    obs_data: Vec<BoundDynamicObsData>,
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_dynamic_block_plan(
+    elim: &DynamicBlockElimination,
+    dim_sizes: &BTreeMap<DimId, usize>,
+    data: &BoundData,
+) -> Result<BoundDynamicBlockPlan, String> {
+    let mut vars = Vec::with_capacity(elim.vars.len());
+    let mut total_dim = 0usize;
+    for ev in &elim.vars {
+        let len = *dim_sizes
+            .get(&ev.plate_dim)
+            .ok_or_else(|| format!("missing dim size for `{}`", ev.plate_dim_name))?;
+        vars.push((ev.name.clone(), total_dim, len));
+        total_dim += len;
+    }
+    if total_dim == 0 {
+        return Err("dynamic block has zero total dimension".to_owned());
+    }
+
+    let mut sym_pairs: Vec<(usize, usize)> = Vec::with_capacity(total_dim * 2);
+    for j in 0..total_dim {
+        sym_pairs.push((j, j));
+    }
+
+    let mut obs_data = Vec::with_capacity(elim.obs_factors.len());
+    for obs in &elim.obs_factors {
+        let obs_count = *dim_sizes
+            .get(&obs.obs_dim)
+            .ok_or_else(|| format!("missing dim size for `{}`", obs.obs_dim_name))?;
+        let mut term_data = Vec::with_capacity(obs.terms.len());
+        for term in &obs.terms {
+            let &(_, _, v_len) = &vars[term.var_idx];
+            match term.access {
+                DynamicBlockTermAccess::Scalar => {
+                    return Err(
+                        "scalar dynamic block access is unsupported in 1D block builder".to_owned(),
+                    );
+                }
+                DynamicBlockTermAccess::DirectPlate => {
+                    if v_len != obs_count {
+                        return Err(format!(
+                            "DirectPlate length mismatch: {v_len} != {obs_count}"
+                        ));
+                    }
+                    term_data.push(BoundDynamicTermData::DirectPlate);
+                }
+                DynamicBlockTermAccess::IndexedMap { index_map_var } => {
+                    let im_name = elim
+                        .rewrite
+                        .post
+                        .data_vars
+                        .iter()
+                        .find(|v| v.id == index_map_var)
+                        .map(|v| v.name.as_str())
+                        .ok_or_else(|| format!("missing data_var {index_map_var:?}"))?;
+                    let raw = data
+                        .ints
+                        .get(im_name)
+                        .ok_or_else(|| format!("missing index map data `{im_name}`"))?;
+                    if raw.len() != obs_count {
+                        return Err(format!(
+                            "index map `{im_name}` len {} != {obs_count}",
+                            raw.len()
+                        ));
+                    }
+                    let mut mapped = Vec::with_capacity(obs_count);
+                    for &g in raw {
+                        let gu = usize::try_from(g).ok().filter(|&v| v < v_len).ok_or_else(
+                            || {
+                                format!(
+                                    "IndexMap `{im_name}` entry {g} out of bounds for size {v_len}"
+                                )
+                            },
+                        )?;
+                        mapped.push(gu);
+                    }
+                    term_data.push(BoundDynamicTermData::IndexedMap(mapped));
+                }
+                DynamicBlockTermAccess::MatVecDot { design_var, .. } => {
+                    let x_name = elim
+                        .rewrite
+                        .post
+                        .data_vars
+                        .iter()
+                        .find(|v| v.id == design_var)
+                        .map(|v| v.name.as_str())
+                        .ok_or_else(|| format!("missing design data_var {design_var:?}"))?;
+                    let raw = data
+                        .reals
+                        .get(x_name)
+                        .ok_or_else(|| format!("missing design matrix `{x_name}`"))?;
+                    let expected = obs_count * v_len;
+                    if raw.len() != expected {
+                        return Err(format!(
+                            "design matrix `{x_name}` len {} != expected {expected}",
+                            raw.len()
+                        ));
+                    }
+                    if raw.iter().any(|v| !v.is_finite()) {
+                        return Err(format!("non-finite entry in design matrix `{x_name}`"));
+                    }
+                    term_data.push(BoundDynamicTermData::MatVecDot(raw.clone()));
+                }
+            }
+        }
+
+        let mut touched = Vec::new();
+        for i in 0..obs_count {
+            touched.clear();
+            for (t_idx, term) in obs.terms.iter().enumerate() {
+                let &(_, v_off, v_len) = &vars[term.var_idx];
+                match &term_data[t_idx] {
+                    BoundDynamicTermData::DirectPlate => touched.push(v_off + i),
+                    BoundDynamicTermData::IndexedMap(idx_vec) => touched.push(v_off + idx_vec[i]),
+                    BoundDynamicTermData::MatVecDot(x_mat) => {
+                        let row_start = i * v_len;
+                        for k in 0..v_len {
+                            if x_mat[row_start + k] != 0.0 {
+                                touched.push(v_off + k);
+                            }
+                        }
+                    }
+                }
+            }
+            touched.sort_unstable();
+            touched.dedup();
+            for a in 0..touched.len() {
+                for b in (a + 1)..touched.len() {
+                    sym_pairs.push((touched[b], touched[a]));
+                }
+            }
+        }
+        obs_data.push(BoundDynamicObsData { term_data });
+    }
+
+    let (plan, perm_fwd, perm_inv) = SparseGaussianPlan::try_new_amd(total_dim, &sym_pairs)
+        .ok_or_else(|| "failed to build AMD SparseGaussianPlan for dynamic block".to_owned())?;
+    Ok(BoundDynamicBlockPlan {
+        plan: Arc::new(plan),
+        perm_fwd,
+        perm_inv,
+        vars,
+        obs_data,
+    })
 }
 
 const fn map_op_to_branch_cmp(op: MapOp) -> Option<BranchCmp> {

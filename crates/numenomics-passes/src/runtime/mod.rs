@@ -44,6 +44,7 @@ use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use numenomics_cert::CertWitness;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::special::{HALF_LN_2PI, LN_PI, digamma, lgamma, sigmoid, softplus};
+use numenomics_ir::sparse_gaussian::SparseGaussianWorkspace;
 use numenomics_ir::{DensityScratch, ProgramScratch};
 use numenomics_model::{
     Atom, BijectorKind, DistFamily, Draw, Evaluator, ExprKind, FactorId, FactorKind, Facts,
@@ -148,9 +149,14 @@ pub struct ReconstructScratch {
     forward_prog: ProgramScratch,
     nc_prog: ProgramScratch,
     multi_obs_prog: ProgramScratch,
+    dynamic_block_prog: ProgramScratch,
     emits_prog: ProgramScratch,
     values: Vec<f64>,
     multi_obs_moments: Vec<f64>,
+    dynamic_block_params: Vec<f64>,
+    dynamic_block_z: Vec<f64>,
+    dynamic_block_x_perm: Vec<f64>,
+    dynamic_block_ws: SparseGaussianWorkspace,
     emits_in: Vec<f64>,
     mv_work: Vec<f64>,
     mv_z: Vec<f64>,
@@ -214,6 +220,7 @@ pub struct FlatReconstructPlan {
     mv_block_offsets: Vec<usize>,
     nc_mv_block_offsets: Vec<usize>,
     dense_gp_block_offsets: Vec<usize>,
+    dynamic_block_offsets: Vec<usize>,
     hmm_block_offsets: Vec<usize>,
     run_emits: bool,
     emits_input_ranges: Vec<(usize, usize)>,
@@ -382,6 +389,11 @@ impl ReducedPosterior {
                 certified_pass34_factors.insert(w.marginal_factor_id);
             }
         }
+        for db in &plan.dynamic_block_eliminations {
+            if let CertWitness::DynamicBlock(w) = &db.certificate.witness {
+                certified_pass34_factors.insert(w.marginal_factor_id);
+            }
+        }
 
         for nc in &plan.non_centerings {
             verify_nc_matches_post_det(&plan.post_constrained, nc)?;
@@ -395,7 +407,8 @@ impl ReducedPosterior {
         // invalid count data) into the general fallback.
         let can_try_specialized = plan.post_constrained.deterministic_vars.len()
             == plan.non_centerings.len()
-            && plan.multi_obs_eliminations.is_empty();
+            && plan.multi_obs_eliminations.is_empty()
+            && plan.dynamic_block_eliminations.is_empty();
         if can_try_specialized {
             match Self::bind_specialized(plan.clone(), data) {
                 Ok(mut spec) => {
@@ -1194,6 +1207,85 @@ impl ReducedPosterior {
         recon.eval_moments(theta, block_idx)
     }
 
+    /// Returns the total eliminated latent dimension of dynamic sparse Gaussian block `block_idx`.
+    ///
+    /// # Errors
+    /// Returns an error string if `block_idx` is out of range.
+    pub fn dynamic_block_dim(&self, block_idx: usize) -> Result<usize, String> {
+        let recon = self
+            .compiled_general
+            .as_ref()
+            .and_then(|l| l.dynamic_block_recon.as_ref())
+            .ok_or_else(|| format!("dynamic block {block_idx} out of range"))?;
+        recon
+            .blocks
+            .get(block_idx)
+            .map(|b| b.plan.dim())
+            .ok_or_else(|| format!("dynamic block {block_idx} out of range"))
+    }
+
+    /// Evaluates one exact conditional draw `x | q = m(q) + L(q)^{-T} z` and its exact conditional
+    /// log-density `log p(x | q) = -(d/2) ln(2π) + (1/2) log det Q(q) - (1/2) ||z||^2` for
+    /// dynamic sparse Gaussian block `block_idx` (used by `numenomics-lower` Bayes-identity audits).
+    ///
+    /// # Errors
+    /// Returns an error string if `q` or `z_std_normal` has the wrong length, `q` lies outside
+    /// support, `Q(q)` is not SPD, or `block_idx` is out of range.
+    #[allow(clippy::type_complexity)]
+    pub fn conditional_dynamic_block_draw_log_density(
+        &self,
+        q: &[f64],
+        block_idx: usize,
+        z_std_normal: &[f64],
+    ) -> Result<(Vec<(String, Vec<f64>)>, f64), String> {
+        let (theta, _) = self.unconstrain_to_constrained(q)?;
+        let recon = self
+            .compiled_general
+            .as_ref()
+            .and_then(|l| l.dynamic_block_recon.as_ref())
+            .ok_or_else(|| format!("dynamic block {block_idx} out of range"))?;
+        let blk = recon
+            .blocks
+            .get(block_idx)
+            .ok_or_else(|| format!("dynamic block {block_idx} out of range"))?;
+        let dim = blk.plan.dim();
+        if z_std_normal.len() != dim {
+            return Err(format!(
+                "z_std_normal len {} != dynamic block dim {dim}",
+                z_std_normal.len()
+            ));
+        }
+        let mut flat_params = vec![0.0_f64; recon.map.out_dim()];
+        let mut prog_scratch = ProgramScratch::default();
+        recon.eval_flat_with_scratch(&theta, &mut flat_params, &mut prog_scratch)?;
+        let a_nnz = blk.plan.a_nnz();
+        let q_lower = &flat_params[blk.q_offset..blk.q_offset + a_nnz];
+        let linear_b = &flat_params[blk.b_offset..blk.b_offset + dim];
+        let mut ws = SparseGaussianWorkspace::for_plan(&blk.plan);
+        let mut x_perm = vec![0.0_f64; dim];
+        let Some(log_det) =
+            blk.plan
+                .sample_conditional(q_lower, linear_b, z_std_normal, &mut ws, &mut x_perm)
+        else {
+            return Err(format!(
+                "dynamic block {block_idx} conditional Cholesky/solve failed"
+            ));
+        };
+        let mut x_orig = vec![0.0_f64; dim];
+        for (p, &orig_idx) in blk.perm_fwd.iter().enumerate() {
+            x_orig[orig_idx] = x_perm[p];
+        }
+        let quad: f64 = z_std_normal.iter().map(|&z| z * z).sum();
+        #[allow(clippy::cast_precision_loss)]
+        let log_cond = -(dim as f64) * HALF_LN_2PI + 0.5 * log_det - 0.5 * quad;
+        let draws = blk
+            .vars
+            .iter()
+            .map(|(name, off, len)| (name.clone(), x_orig[*off..*off + *len].to_vec()))
+            .collect();
+        Ok((draws, log_cond))
+    }
+
     /// Computes exact analytical conditional multivariate Gaussian posterior `(mean_g, precision_g)`
     /// for each group `g` in eliminated non-centered multi-block `block_idx` given `q`.
     ///
@@ -1435,6 +1527,29 @@ impl ReducedPosterior {
             var_ranges.insert(blk.eliminated_name.clone(), (off, blk.n));
         }
 
+        // 2a4. Pass 4 certified dynamic sparse Gaussian blocks (exact L^T triangular solve).
+        let mut dynamic_block_offsets =
+            Vec::with_capacity(self.plan.dynamic_block_eliminations.len());
+        if !self.plan.dynamic_block_eliminations.is_empty() {
+            let recon = self
+                .compiled_general
+                .as_ref()
+                .and_then(|l| l.dynamic_block_recon.as_ref())
+                .ok_or_else(|| {
+                    "missing compiled dynamic block reconstruction evaluator".to_owned()
+                })?;
+            for (b_idx, blk) in recon.blocks.iter().enumerate() {
+                let _ = b_idx;
+                let base = cursor;
+                let dim = blk.plan.dim();
+                cursor += dim;
+                dynamic_block_offsets.push(base);
+                for (name, v_off, v_len) in &blk.vars {
+                    var_ranges.insert(name.clone(), (base + v_off, *v_len));
+                }
+            }
+        }
+
         // 2b. Pass 3 HMM discrete blocks.
         let mut hmm_block_offsets = Vec::with_capacity(self.hmm_blocks.len());
         for hmm in &self.hmm_blocks {
@@ -1563,6 +1678,7 @@ impl ReducedPosterior {
             mv_block_offsets,
             nc_mv_block_offsets,
             dense_gp_block_offsets,
+            dynamic_block_offsets,
             hmm_block_offsets,
             run_emits,
             emits_input_ranges,
@@ -1752,6 +1868,51 @@ impl ReducedPosterior {
                 &mut scratch.dense_gp_scratch,
                 &mut rest[rel..rel + blk.n],
             )?;
+        }
+
+        // 2a4. Exact sparse Cholesky L^T conditional reconstruction for every Pass 4 dynamic block.
+        if !self.plan.dynamic_block_eliminations.is_empty() {
+            let recon = self
+                .compiled_general
+                .as_ref()
+                .and_then(|l| l.dynamic_block_recon.as_ref())
+                .ok_or_else(|| "dynamic block 0 out of range".to_owned())?;
+            if scratch.dynamic_block_params.len() != recon.map.out_dim() {
+                scratch
+                    .dynamic_block_params
+                    .resize(recon.map.out_dim(), 0.0);
+            }
+            recon.eval_flat_with_scratch(
+                theta,
+                &mut scratch.dynamic_block_params,
+                &mut scratch.dynamic_block_prog,
+            )?;
+            for (b_idx, &abs_off) in plan.dynamic_block_offsets.iter().enumerate() {
+                let blk = recon
+                    .blocks
+                    .get(b_idx)
+                    .ok_or_else(|| format!("dynamic block {b_idx} out of range"))?;
+                let dim = blk.plan.dim();
+                if scratch.dynamic_block_z.len() < dim {
+                    scratch.dynamic_block_z.resize(dim, 0.0);
+                }
+                if scratch.dynamic_block_x_perm.len() < dim {
+                    scratch.dynamic_block_x_perm.resize(dim, 0.0);
+                }
+                let mut rng = ReconstructedBlock::DynamicBlock.stream(seed, b_idx);
+                for z in &mut scratch.dynamic_block_z[..dim] {
+                    *z = rng.normal_f64();
+                }
+                let rel = abs_off - plan.theta_buf_len;
+                recon.sample_block_into(
+                    b_idx,
+                    &scratch.dynamic_block_params,
+                    &scratch.dynamic_block_z[..dim],
+                    &mut scratch.dynamic_block_ws,
+                    &mut scratch.dynamic_block_x_perm[..dim],
+                    &mut rest[rel..rel + dim],
+                )?;
+            }
         }
 
         // 2b. Exact FFBS discrete state reconstruction for every Pass 3 HMM block.
@@ -2366,6 +2527,38 @@ impl Posterior for ReducedPosterior {
             draw.values.insert(blk.eliminated_name.clone(), samples);
         }
 
+        // 2a4. Exact sparse Cholesky L^T conditional reconstruction for every Pass 4 dynamic block
+        if !self.plan.dynamic_block_eliminations.is_empty() {
+            let recon = self
+                .compiled_general
+                .as_ref()
+                .and_then(|l| l.dynamic_block_recon.as_ref())
+                .ok_or_else(|| "dynamic block 0 out of range".to_owned())?;
+            let mut flat_params = vec![0.0_f64; recon.map.out_dim()];
+            let mut prog_scratch = ProgramScratch::default();
+            recon.eval_flat_with_scratch(&theta, &mut flat_params, &mut prog_scratch)?;
+            let mut ws = SparseGaussianWorkspace::default();
+            for (b_idx, blk) in recon.blocks.iter().enumerate() {
+                let dim = blk.plan.dim();
+                let mut rng = ReconstructedBlock::DynamicBlock.stream(seed, b_idx);
+                let z: Vec<f64> = (0..dim).map(|_| rng.normal_f64()).collect();
+                let mut x_perm = vec![0.0_f64; dim];
+                let mut x_orig = vec![0.0_f64; dim];
+                recon.sample_block_into(
+                    b_idx,
+                    &flat_params,
+                    &z,
+                    &mut ws,
+                    &mut x_perm,
+                    &mut x_orig,
+                )?;
+                for (name, v_off, v_len) in &blk.vars {
+                    draw.values
+                        .insert(name.clone(), x_orig[*v_off..*v_off + *v_len].to_vec());
+                }
+            }
+        }
+
         // 2b. Exact FFBS discrete state reconstruction for every Pass 3 HMM block
         if !self.hmm_blocks.is_empty() {
             for (idx, hmm) in self.hmm_blocks.iter().enumerate() {
@@ -2419,6 +2612,7 @@ enum ReconstructedBlock {
     GaussianNcMv = 4,
     GaussianMultiObs = 5,
     DenseGp = 6,
+    DynamicBlock = 7,
 }
 
 impl ReconstructedBlock {

@@ -14,8 +14,10 @@ pub mod sparse_gaussian;
 pub mod tono;
 
 pub use cert::{
-    CertWitness, DenseGpWitness, FpRewriteSite, FpStabilizeWitness, HmmMarginalWitness,
-    KERNEL_DENSE_GP_MARGINAL, KERNEL_DENSE_GP_MATHERON, KERNEL_LOGQUAD_COND_LINEAR,
+    CertWitness, DenseGpWitness, DynamicBlockLinearTermWitness, DynamicBlockObsWitness,
+    DynamicBlockTermAccess, DynamicBlockVarWitness, DynamicBlockWitness, FpRewriteSite,
+    FpStabilizeWitness, HmmMarginalWitness, KERNEL_DENSE_GP_MARGINAL, KERNEL_DENSE_GP_MATHERON,
+    KERNEL_DYNAMIC_BLOCK_MARGINAL, KERNEL_DYNAMIC_BLOCK_RECONSTRUCT, KERNEL_LOGQUAD_COND_LINEAR,
     KERNEL_LOGQUAD_COND_PREC, KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR,
     KERNEL_LOGQUAD_MULTI_OBS_COND_PREC, KERNEL_LOGQUAD_MULTI_OBS_MARGINAL,
     KERNEL_LOGQUAD_MV_COND_LINEAR, KERNEL_LOGQUAD_MV_COND_PREC, KERNEL_LOGQUAD_NC_COND_LINEAR,
@@ -23,11 +25,13 @@ pub use cert::{
     LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness, LogQuadMultiObsBlockDiagWitness,
     LogQuadNonCenteredBlockDiagMvWitness, LogQuadNonCenteredBlockDiagWitness,
     MultiObsFactorWitness, NonCenterWitness, NonCenteredMvTermWitness, ObsIndexSpec,
-    RULE_DENSE_GP_MARGINAL, RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
-    RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG,
-    RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RULE_TRANSPORT_GUARDED_BYM2,
-    RULE_TRANSPORT_SPARSE_GAUSSIAN, RewriteCertificate, THEOREM_DENSE_GP_MARGINAL,
-    THEOREM_FP_STABILIZE, THEOREM_GUARDED_ROOT_RANK_ONE_INV, THEOREM_GUARDED_ROOT_SOFT_SUM,
+    RULE_DENSE_GP_MARGINAL, RULE_DYNAMIC_BLOCK_MARGINAL, RULE_FP_STABILIZE, RULE_HMM_MARGINAL,
+    RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
+    RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER,
+    RULE_TRANSPORT_GUARDED_BYM2, RULE_TRANSPORT_SPARSE_GAUSSIAN, RewriteCertificate,
+    THEOREM_DENSE_GP_MARGINAL, THEOREM_DYNAMIC_BLOCK_GROUPED_PRECISION,
+    THEOREM_DYNAMIC_BLOCK_MARGINAL, THEOREM_DYNAMIC_BLOCK_SCALED_PRECISION, THEOREM_FP_STABILIZE,
+    THEOREM_GUARDED_ROOT_RANK_ONE_INV, THEOREM_GUARDED_ROOT_SOFT_SUM,
     THEOREM_GUARDED_TRANSPORT_FORWARD, THEOREM_GUARDED_TRANSPORT_JOINT, THEOREM_HMM_MARGINAL,
     THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV,
     THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG,
@@ -41,10 +45,10 @@ pub use receipt::{
     ProvenRewriteEntry, RECEIPT_SCHEMA_VERSION, UnverifiedEntry, VerificationReceipt,
 };
 pub use sparse_gaussian::{
-    ArrowheadPartitionSpec, GuardedBym2AuditPoint, SparseGaussianCertError,
+    ArrowheadPartitionSpec, DynamicBlockAuditPoint, GuardedBym2AuditPoint, SparseGaussianCertError,
     SparseGaussianTransportAuditPoint, SparseGaussianTransportCert, SvPrecisionAuditParams,
-    audit_guarded_bym2_transport_point, audit_sparse_gaussian_transport_point,
-    verify_sparse_gaussian_transport_cert,
+    audit_dynamic_block_point, audit_guarded_bym2_transport_point,
+    audit_sparse_gaussian_transport_point, verify_sparse_gaussian_transport_cert,
 };
 pub use tono::{
     MAX_TONO_OPS, MAX_TONO_WORDS, OP_ASSERT_GOAL, OP_ASSUME, OP_FARKAS_COMBINE, OP_NONNEG_DIV_SQ,
