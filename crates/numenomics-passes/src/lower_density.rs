@@ -12,11 +12,11 @@ use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use crate::runtime::BoundData;
 use numenomics_cert::ObsIndexSpec;
 use numenomics_core::special::{HALF_LN_2PI, LN_PI, lgamma};
-use numenomics_ir::CompiledDensity;
 use numenomics_ir::density_builder::{
     BranchCmp, CompiledVectorMap, NativeDensityBuilder, packed_lower_idx,
 };
 use numenomics_ir::graph::{Expr, FactorKind as IrFactorKind, UnOp};
+use numenomics_ir::{CompiledDensity, ProgramScratch};
 use numenomics_model::{
     Atom, BijectorKind, Bounds, Density, DensityKernel, DimId, DistFamily, DistModifier, Dtype,
     ExprId, ExprKind, Factor, FactorId, FactorKind, GpKernel, LinOp, Literal, MapOp, Model,
@@ -81,7 +81,12 @@ pub(crate) struct NcReconEvaluator {
 }
 
 impl NcReconEvaluator {
-    pub(crate) fn eval_centered(&self, theta: &[f64]) -> Result<Vec<(String, Vec<f64>)>, String> {
+    pub(crate) fn eval_into_with_scratch(
+        &self,
+        theta: &[f64],
+        flat_out: &mut [f64],
+        scratch: &mut ProgramScratch,
+    ) -> Result<(), String> {
         if theta.len() != self.map.dim() {
             return Err(format!(
                 "nc_recon input len {} != expected {}",
@@ -89,8 +94,14 @@ impl NcReconEvaluator {
                 self.map.dim()
             ));
         }
+        self.map.eval_with_scratch(theta, flat_out, scratch);
+        Ok(())
+    }
+
+    pub(crate) fn eval_centered(&self, theta: &[f64]) -> Result<Vec<(String, Vec<f64>)>, String> {
         let mut flat_out = vec![0.0_f64; self.map.out_dim()];
-        self.map.eval(theta, &mut flat_out);
+        let mut scratch = ProgramScratch::default();
+        self.eval_into_with_scratch(theta, &mut flat_out, &mut scratch)?;
         Ok(self
             .slices
             .iter()
@@ -99,15 +110,9 @@ impl NcReconEvaluator {
     }
 
     pub(crate) fn eval_jacobian(&self, theta: &[f64]) -> Result<f64, String> {
-        if theta.len() != self.map.dim() {
-            return Err(format!(
-                "nc_recon input len {} != expected {}",
-                theta.len(),
-                self.map.dim()
-            ));
-        }
         let mut flat_out = vec![0.0_f64; self.map.out_dim()];
-        self.map.eval(theta, &mut flat_out);
+        let mut scratch = ProgramScratch::default();
+        self.eval_into_with_scratch(theta, &mut flat_out, &mut scratch)?;
         let jac = flat_out.last().copied().unwrap_or(0.0);
         if !jac.is_finite() {
             return Err("non-centered scale must be strictly positive".into());
@@ -129,11 +134,12 @@ pub(crate) struct MultiObsReconEvaluator {
 }
 
 impl MultiObsReconEvaluator {
-    pub(crate) fn eval_moments(
+    pub(crate) fn eval_flat_with_scratch(
         &self,
         theta: &[f64],
-        block_idx: usize,
-    ) -> Result<Vec<(f64, f64)>, String> {
+        flat_out: &mut [f64],
+        scratch: &mut ProgramScratch,
+    ) -> Result<(), String> {
         if theta.len() != self.map.dim() {
             return Err(format!(
                 "multi_obs_recon input len {} != expected {}",
@@ -141,12 +147,22 @@ impl MultiObsReconEvaluator {
                 self.map.dim()
             ));
         }
+        self.map.eval_with_scratch(theta, flat_out, scratch);
+        Ok(())
+    }
+
+    pub(crate) fn eval_moments(
+        &self,
+        theta: &[f64],
+        block_idx: usize,
+    ) -> Result<Vec<(f64, f64)>, String> {
         let &(ref name, off, group_count) = self
             .blocks
             .get(block_idx)
             .ok_or_else(|| format!("multi-obs block {block_idx} out of range"))?;
         let mut flat_out = vec![0.0_f64; self.map.out_dim()];
-        self.map.eval(theta, &mut flat_out);
+        let mut scratch = ProgramScratch::default();
+        self.eval_flat_with_scratch(theta, &mut flat_out, &mut scratch)?;
         let mut moments = Vec::with_capacity(group_count);
         for g in 0..group_count {
             let mean = flat_out[off + 2 * g];
@@ -207,6 +223,15 @@ pub(crate) struct EmitsEvaluator {
 }
 
 impl EmitsEvaluator {
+    pub(crate) fn eval_flat_with_scratch(
+        &self,
+        input: &[f64],
+        flat_out: &mut [f64],
+        scratch: &mut ProgramScratch,
+    ) {
+        self.map.eval_with_scratch(input, flat_out, scratch);
+    }
+
     pub(crate) fn eval(
         &self,
         values: &BTreeMap<String, Vec<f64>>,
@@ -225,7 +250,8 @@ impl EmitsEvaluator {
             input.extend_from_slice(vals);
         }
         let mut flat_out = vec![0.0_f64; self.map.out_dim()];
-        self.map.eval(&input, &mut flat_out);
+        let mut scratch = ProgramScratch::default();
+        self.eval_flat_with_scratch(&input, &mut flat_out, &mut scratch);
         let mut out = BTreeMap::new();
         for (name, offset, len) in &self.emit_slices {
             out.insert(name.clone(), flat_out[*offset..*offset + *len].to_vec());
@@ -519,21 +545,33 @@ pub(crate) fn lower_post_constrained_peeled(
     ctx.builder.finish()
 }
 
-/// Compiles a pure-Rust [`EmitsEvaluator`] for all `model.emits` given full original
-/// constrained continuous parameters. Returns `Ok(None)` if `model.emits` is empty.
+/// Compiles a pure-Rust [`EmitsEvaluator`] for deterministic `model.emits` (and, when
+/// `include_stan_tp` is `true`, scalar/1D non-SPD `deterministic_vars` matching Stan
+/// `transformed parameters`) given full original constrained continuous parameters.
+/// Returns `Ok(None)` if no outputs are requested.
 ///
 /// # Errors
 /// Returns an error string if dimensions/data are missing or an emit expression is unsupported.
 pub(crate) fn compile_emits_evaluator(
     model: &Model,
     data: &BoundData,
+    include_stan_tp: bool,
 ) -> Result<Option<EmitsEvaluator>, String> {
     type ParamSlice = (VarId, Vec<DimId>, Vec<usize>, usize, usize);
+    let non_rng_emits: Vec<_> = model
+        .emits
+        .iter()
+        .filter(|emit| !expr_uses_rng(model, emit.expr))
+        .collect();
+    if !include_stan_tp && non_rng_emits.is_empty() {
+        return Ok(None);
+    }
     let density = model.to_constrained_density();
-    let has_scalar_or_vec_det = density.deterministic_vars.iter().any(|dv| {
-        dv.init.is_some() && dv.ty.dims.len() <= 1 && !matches!(dv.ty.support, Support::Spd(_))
-    });
-    if model.emits.is_empty() && !has_scalar_or_vec_det {
+    let has_scalar_or_vec_det = include_stan_tp
+        && density.deterministic_vars.iter().any(|dv| {
+            dv.init.is_some() && dv.ty.dims.len() <= 1 && !matches!(dv.ty.support, Support::Spd(_))
+        });
+    if non_rng_emits.is_empty() && !has_scalar_or_vec_det {
         return Ok(None);
     }
     let dim_sizes = resolve_all_dims(model, data)?;
@@ -557,6 +595,13 @@ pub(crate) fn compile_emits_evaluator(
         total_dim += len;
     }
 
+    let needed_det_vars = if include_stan_tp {
+        None
+    } else {
+        let roots: Vec<ExprId> = non_rng_emits.iter().map(|e| e.expr).collect();
+        Some(collect_referenced_vars(model, &roots))
+    };
+
     let mut ctx = LowerCtx::new(&density, model, &dim_sizes, data, total_dim, false)?;
     for (vid, dims, shape, off, len) in param_slices {
         let data_exprs: Vec<Expr> = (off..off + len).map(Expr::slot).collect();
@@ -565,10 +610,16 @@ pub(crate) fn compile_emits_evaluator(
     }
     let mut det_tensors: Vec<(String, SymTensor)> = Vec::new();
     for dv in &density.deterministic_vars {
+        if let Some(needed) = &needed_det_vars
+            && !needed.contains(&dv.id)
+        {
+            continue;
+        }
         if let Some(init) = dv.init
             && let Ok(t) = ctx.lower_expr(init)
         {
-            if dv.ty.dims.len() <= 1
+            if include_stan_tp
+                && dv.ty.dims.len() <= 1
                 && !matches!(dv.ty.support, Support::Spd(_))
                 && !existing_names.contains(&dv.name)
             {
@@ -578,16 +629,10 @@ pub(crate) fn compile_emits_evaluator(
         }
     }
 
-    let mut emit_slices = Vec::with_capacity(model.emits.len() + det_tensors.len());
+    let mut emit_slices = Vec::with_capacity(non_rng_emits.len() + det_tensors.len());
     let mut out_exprs = Vec::new();
     let mut emitted_names: BTreeSet<String> = BTreeSet::new();
-    for emit in &model.emits {
-        // Stochastic `*_rng` generated quantities (`Stage::Draw`) are evaluated per draw by
-        // `numenomics_lower::emit::attach_emits` using Philox substreams, not in the
-        // deterministic `CompiledVectorMap`.
-        if expr_uses_rng(model, emit.expr) {
-            continue;
-        }
+    for emit in non_rng_emits {
         let t = ctx.lower_expr(emit.expr)?;
         let off = out_exprs.len();
         let len = t.data.len();
@@ -613,6 +658,51 @@ pub(crate) fn compile_emits_evaluator(
         emit_slices,
         map,
     }))
+}
+
+fn collect_referenced_vars(model: &Model, roots: &[ExprId]) -> BTreeSet<VarId> {
+    let mut stack = roots.to_vec();
+    let mut seen_exprs = BTreeSet::new();
+    let mut seen_vars = BTreeSet::new();
+    while let Some(eid) = stack.pop() {
+        if !seen_exprs.insert(eid) {
+            continue;
+        }
+        let Some(node) = model.exprs.get(eid) else {
+            continue;
+        };
+        match &node.kind {
+            ExprKind::Call { args, .. } | ExprKind::Map { args, .. } => {
+                stack.extend(args.iter().copied());
+            }
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if seen_vars.insert(*vid)
+                    && let Some(v) = model.var(*vid)
+                    && let Some(init) = v.init
+                {
+                    stack.push(init);
+                }
+            }
+            ExprKind::Atom { .. } => {}
+            ExprKind::Reduce { arg, .. } => stack.push(*arg),
+            ExprKind::Gather { source, index, .. } => {
+                stack.push(*source);
+                stack.push(*index);
+            }
+            ExprKind::Contract { inputs, .. } => {
+                stack.extend(inputs.iter().map(|(e, _)| *e));
+            }
+            ExprKind::Scan { init, body, .. } => {
+                stack.push(*init);
+                stack.push(*body);
+            }
+            ExprKind::LinOp(linop) => linop.collect_exprs(&mut stack),
+        }
+    }
+    seen_vars
 }
 
 fn expr_uses_rng(model: &Model, root: ExprId) -> bool {

@@ -11,11 +11,11 @@ mod priors;
 
 use bijectors::{VarBijector, resolve_var_bijector};
 pub use hmm::hmm_pointwise_deletion_log_lik;
-use hmm::{HmmBlock, bind_hmm_blocks, ffbs_sample, hmm_forward_val_grad};
+use hmm::{HmmBlock, bind_hmm_blocks, ffbs_sample, ffbs_sample_with_scratch, hmm_forward_val_grad};
 use logquad_mv::{
     BlockDiagMvStats, BlockDiagNcMvStats, bind_mv_block, bind_nc_mv_block, mv_block_val_grad,
     mv_conditional_moments, nc_mv_block_val_grad, nc_mv_conditional_moments, reconstruct_mv_block,
-    reconstruct_nc_mv_block,
+    reconstruct_mv_block_into, reconstruct_nc_mv_block, reconstruct_nc_mv_block_into,
 };
 use logquad_scalar::{
     BlockSuffStats, GroupMarginal, IidNormalObs, bind_1d_blocks, bind_iid_normal_obs_factor,
@@ -34,7 +34,7 @@ use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use numenomics_cert::CertWitness;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::special::{HALF_LN_2PI, LN_PI, digamma, lgamma, sigmoid, softplus};
-use numenomics_ir::DensityScratch;
+use numenomics_ir::{DensityScratch, ProgramScratch};
 use numenomics_model::{
     Atom, BijectorKind, DistFamily, Draw, Evaluator, ExprKind, FactorId, FactorKind, Facts,
     FaultKind, Layout, Outcome, Posterior, Support, VarId, VarLayout,
@@ -131,6 +131,136 @@ struct VarStorage {
     bijector: VarBijector,
 }
 
+/// Reusable per-thread scratch buffers for zero-allocation flat draw reconstruction via
+/// [`ReducedPosterior::reconstruct_flat_into`].
+#[derive(Debug, Default, Clone)]
+pub struct ReconstructScratch {
+    forward_prog: ProgramScratch,
+    nc_prog: ProgramScratch,
+    multi_obs_prog: ProgramScratch,
+    emits_prog: ProgramScratch,
+    values: Vec<f64>,
+    multi_obs_moments: Vec<f64>,
+    emits_in: Vec<f64>,
+    mv_work: Vec<f64>,
+    mv_z: Vec<f64>,
+    mv_mu: Vec<f64>,
+    mv_tau: Vec<f64>,
+    hmm_alpha: Vec<f64>,
+    hmm_scratch: Vec<f64>,
+    hmm_path: Vec<usize>,
+}
+
+/// Source specification for one contiguous segment of an original unconstrained parameter vector.
+#[derive(Clone, Debug)]
+pub enum FlatUncSource {
+    /// Copy directly from reduced unconstrained coordinates `q[offset..offset + len]`.
+    SurvivingQ {
+        /// Start offset inside reduced `q`.
+        offset: usize,
+        /// Number of scalar elements.
+        len: usize,
+    },
+    /// Copy from a reconstructed real-support variable named `var_name`.
+    Reconstructed {
+        /// Original parameter name in `Draw::values`.
+        var_name: String,
+        /// Expected scalar element count.
+        len: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct FlatOutputSlot {
+    buf_index: usize,
+    name: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CompiledUncCopy {
+    FromQ { q_offset: usize, len: usize },
+    FromBuf { buf_offset: usize, len: usize },
+}
+
+#[derive(Clone, Debug)]
+struct CheckedEmitSlice {
+    offset: usize,
+    len: usize,
+    fallback_offset: Option<usize>,
+    name: String,
+}
+
+/// Precomputed integer-indexed plan for zero-allocation flat draw reconstruction via
+/// [`ReducedPosterior::reconstruct_flat_into`].
+#[derive(Clone, Debug)]
+pub struct FlatReconstructPlan {
+    theta_buf_len: usize,
+    total_buf_len: usize,
+    nc_recon_offset: usize,
+    nc_block_offsets: Vec<usize>,
+    block_offsets: Vec<usize>,
+    multi_obs_offsets: Vec<usize>,
+    mv_block_offsets: Vec<usize>,
+    nc_mv_block_offsets: Vec<usize>,
+    hmm_block_offsets: Vec<usize>,
+    run_emits: bool,
+    emits_input_ranges: Vec<(usize, usize)>,
+    emits_out_offset: usize,
+    checked_emit_slices: Vec<CheckedEmitSlice>,
+    output_slots: Vec<FlatOutputSlot>,
+    unc_copies: Vec<CompiledUncCopy>,
+    unc_dim: usize,
+}
+
+impl FlatReconstructPlan {
+    /// Number of scalar columns written to `out_row` by [`ReducedPosterior::reconstruct_flat_into`].
+    #[must_use]
+    pub fn out_dim(&self) -> usize {
+        self.output_slots.len()
+    }
+
+    /// Number of scalar columns written to `out_unc` by [`Self::copy_unconstrained_into`].
+    #[must_use]
+    pub const fn unconstrained_dim(&self) -> usize {
+        self.unc_dim
+    }
+
+    /// Extracts the original unconstrained row into `out_unc` using the values already
+    /// populated in `scratch` by [`ReducedPosterior::reconstruct_flat_into`].
+    ///
+    /// # Errors
+    /// Returns an error string if `out_unc.len() != self.unconstrained_dim()`.
+    pub fn copy_unconstrained_into(
+        &self,
+        q: &[f64],
+        scratch: &ReconstructScratch,
+        out_unc: &mut [f64],
+    ) -> Result<(), String> {
+        if out_unc.len() != self.unc_dim {
+            return Err(format!(
+                "unconstrained output row len {} != expected {}",
+                out_unc.len(),
+                self.unc_dim
+            ));
+        }
+        let mut cursor = 0usize;
+        for &copy in &self.unc_copies {
+            match copy {
+                CompiledUncCopy::FromQ { q_offset, len } => {
+                    out_unc[cursor..cursor + len].copy_from_slice(&q[q_offset..q_offset + len]);
+                    cursor += len;
+                }
+                CompiledUncCopy::FromBuf { buf_offset, len } => {
+                    out_unc[cursor..cursor + len]
+                        .copy_from_slice(&scratch.values[buf_offset..buf_offset + len]);
+                    cursor += len;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Reusable per-thread scratch buffers for allocation-free evaluation of [`ReducedPosterior`].
 #[derive(Debug, Default, Clone)]
 pub struct ReducedScratch {
@@ -173,12 +303,32 @@ impl ReducedPosterior {
     /// Binds concrete data to `plan`, computing Pass 2 sufficient statistics once
     /// and validating all `IndexMap` bounds at data load (RFC §8 Rule 4).
     ///
+    /// Includes scalar/1D non-SPD `deterministic_vars` in the compiled emits evaluator
+    /// (matching Stan `transformed parameters`). Use [`Self::bind_with_stan_tp`] with
+    /// `include_stan_tp = false` when only `model.emits` are needed.
+    ///
+    /// # Errors
+    /// Returns an error string if required data bindings are missing, shapes mismatch,
+    /// any bijector/support is unsupported, any `IndexMap` entry is out of bounds, or any
+    /// surviving factor (or modifier on one) has no evaluator. No factor is ever skipped.
+    pub fn bind(plan: CompiledPlan, data: &BoundData) -> Result<Self, String> {
+        Self::bind_with_stan_tp(plan, data, true)
+    }
+
+    /// Binds concrete data to `plan`, optionally restricting deterministic emit compilation
+    /// to `model.emits` (`include_stan_tp = false`) instead of all scalar/1D deterministic
+    /// variables (`include_stan_tp = true`).
+    ///
     /// # Errors
     /// Returns an error string if required data bindings are missing, shapes mismatch,
     /// any bijector/support is unsupported, any `IndexMap` entry is out of bounds, or any
     /// surviving factor (or modifier on one) has no evaluator. No factor is ever skipped.
     #[allow(clippy::too_many_lines)]
-    pub fn bind(plan: CompiledPlan, data: &BoundData) -> Result<Self, String> {
+    pub fn bind_with_stan_tp(
+        plan: CompiledPlan,
+        data: &BoundData,
+        include_stan_tp: bool,
+    ) -> Result<Self, String> {
         plan.replay_certificates()
             .map_err(|e| format!("certificate replay failed at bind time: {e}"))?;
 
@@ -231,7 +381,8 @@ impl ReducedPosterior {
         if can_try_specialized {
             match Self::bind_specialized(plan.clone(), data) {
                 Ok(mut spec) => {
-                    spec.emits_eval = compile_emits_evaluator(&spec.plan.model, data)?;
+                    spec.emits_eval =
+                        compile_emits_evaluator(&spec.plan.model, data, include_stan_tp)?;
                     return Ok(spec);
                 }
                 Err(err) if is_fatal_data_bind_error(&err) => return Err(err),
@@ -239,7 +390,7 @@ impl ReducedPosterior {
             }
         }
 
-        Self::bind_general(plan, data, &certified_pass34_factors)
+        Self::bind_general(plan, data, &certified_pass34_factors, include_stan_tp)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -247,6 +398,7 @@ impl ReducedPosterior {
         plan: CompiledPlan,
         data: &BoundData,
         certified_pass34_factors: &BTreeSet<FactorId>,
+        include_stan_tp: bool,
     ) -> Result<Self, String> {
         let marginal_kernels = certified_marginal_kernels(&plan)?;
         let mut seen_factor_ids = BTreeSet::new();
@@ -376,7 +528,7 @@ impl ReducedPosterior {
             storage.clear();
         }
 
-        let emits_eval = compile_emits_evaluator(&plan.model, data)?;
+        let emits_eval = compile_emits_evaluator(&plan.model, data, include_stan_tp)?;
         let facts = build_posterior_facts(&plan, data);
 
         Ok(Self {
@@ -962,12 +1114,20 @@ impl ReducedPosterior {
         block_idx: usize,
     ) -> Result<Vec<(f64, f64)>, String> {
         let (theta, _) = self.unconstrain_to_constrained(q)?;
+        self.conditional_moments_from_theta(&theta, block_idx)
+    }
+
+    fn conditional_moments_from_theta(
+        &self,
+        theta: &[f64],
+        block_idx: usize,
+    ) -> Result<Vec<(f64, f64)>, String> {
         let blk = self
             .blocks
             .get(block_idx)
             .ok_or_else(|| format!("block {block_idx} out of range"))?;
         let (mu, tau, sigma) = blk
-            .hyperparameters(&theta)
+            .hyperparameters(theta)
             .filter(|(_, tau, sigma)| tau.is_finite() && sigma.is_finite())
             .ok_or_else(|| "prior and observation sd must be strictly positive".to_owned())?;
         Ok(blk
@@ -995,12 +1155,20 @@ impl ReducedPosterior {
         block_idx: usize,
     ) -> Result<Vec<(f64, f64)>, String> {
         let (theta, _) = self.unconstrain_to_constrained(q)?;
+        self.conditional_multi_obs_moments_from_theta(&theta, block_idx)
+    }
+
+    fn conditional_multi_obs_moments_from_theta(
+        &self,
+        theta: &[f64],
+        block_idx: usize,
+    ) -> Result<Vec<(f64, f64)>, String> {
         let recon = self
             .compiled_general
             .as_ref()
             .and_then(|l| l.multi_obs_recon.as_ref())
             .ok_or_else(|| format!("multi-obs block {block_idx} out of range"))?;
-        recon.eval_moments(&theta, block_idx)
+        recon.eval_moments(theta, block_idx)
     }
 
     /// Computes exact analytical conditional multivariate Gaussian posterior `(mean_g, precision_g)`
@@ -1044,7 +1212,12 @@ impl ReducedPosterior {
         mv_conditional_moments(blk, &theta)
     }
 
-    fn unconstrain_to_constrained(&self, q: &[f64]) -> Result<(Vec<f64>, f64), String> {
+    fn unconstrain_to_constrained_into(
+        &self,
+        q: &[f64],
+        out: &mut [f64],
+        prog_scratch: &mut ProgramScratch,
+    ) -> Result<f64, String> {
         if q.len() != self.layout.total_dim {
             return Err(format!(
                 "expected q of len {}, got {}",
@@ -1058,22 +1231,508 @@ impl ReducedPosterior {
             }
         }
         if let Some(lowered) = &self.compiled_general {
-            let mut out = vec![0.0; self.constrained_dim + 1];
-            lowered.forward_map.eval(q, &mut out);
+            debug_assert_eq!(out.len(), self.constrained_dim + 1);
+            lowered.forward_map.eval_with_scratch(q, out, prog_scratch);
             if out.iter().any(|v| !v.is_finite()) {
                 return Err("non-finite constrained transform output".into());
             }
-            let log_jac = out.pop().unwrap_or(0.0);
-            return Ok((out, log_jac));
+            return Ok(out[self.constrained_dim]);
         }
-        let mut theta = vec![0.0; self.constrained_dim];
+        debug_assert_eq!(out.len(), self.constrained_dim);
         let mut log_jac = 0.0;
         for st in &self.storage {
             let u_slice = &q[st.u_offset..st.u_offset + st.u_len];
-            let x_slice = &mut theta[st.c_offset..st.c_offset + st.c_len];
+            let x_slice = &mut out[st.c_offset..st.c_offset + st.c_len];
             log_jac += st.bijector.forward(u_slice, x_slice)?;
         }
-        Ok((theta, log_jac))
+        Ok(log_jac)
+    }
+
+    fn unconstrain_to_constrained(&self, q: &[f64]) -> Result<(Vec<f64>, f64), String> {
+        let buf_len = if self.compiled_general.is_some() {
+            self.constrained_dim + 1
+        } else {
+            self.constrained_dim
+        };
+        let mut out = vec![0.0; buf_len];
+        let mut scratch = ProgramScratch::default();
+        let log_jac = self.unconstrain_to_constrained_into(q, &mut out, &mut scratch)?;
+        out.truncate(self.constrained_dim);
+        Ok((out, log_jac))
+    }
+
+    /// Compiles a zero-allocation, integer-indexed reconstruction plan for the requested
+    /// `(var_name, row_major_index)` output slots (and optional original unconstrained slots).
+    ///
+    /// # Errors
+    /// Returns an error string if any requested slot variable is missing or out of bounds.
+    #[allow(clippy::too_many_lines)]
+    pub fn compile_flat_reconstruct_plan(
+        &self,
+        slots: &[(&str, usize)],
+        unc_sources: &[FlatUncSource],
+    ) -> Result<FlatReconstructPlan, String> {
+        let theta_buf_len = if self.compiled_general.is_some() {
+            self.constrained_dim + 1
+        } else {
+            self.constrained_dim
+        };
+        let mut cursor = theta_buf_len;
+        let mut var_ranges: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+
+        // 1. Surviving constrained state variables live directly in `values[0..constrained_dim]`.
+        if let Some(lowered) = &self.compiled_general {
+            for lv in &lowered.vars {
+                var_ranges.insert(lv.name.clone(), (lv.c_offset, lv.c_len));
+            }
+        } else {
+            for st in &self.storage {
+                var_ranges.insert(st.name.clone(), (st.c_offset, st.c_len));
+            }
+        }
+
+        // 1b. Pass 5 non-centered blocks.
+        let mut nc_recon_offset = 0usize;
+        let mut nc_block_offsets = Vec::with_capacity(self.nc_blocks.len());
+        if let Some(lowered) = &self.compiled_general {
+            if let Some(nc_recon) = &lowered.nc_recon {
+                nc_recon_offset = cursor;
+                cursor += nc_recon.map.out_dim();
+                for (name, off, len) in &nc_recon.slices {
+                    var_ranges.insert(name.clone(), (nc_recon_offset + *off, *len));
+                }
+            }
+        } else {
+            for blk in &self.nc_blocks {
+                let off = cursor;
+                cursor += blk.group_count;
+                nc_block_offsets.push(off);
+                var_ranges.insert(blk.centered_name.clone(), (off, blk.group_count));
+            }
+        }
+
+        // 2. Pass 4 1D Gaussian blocks.
+        let mut block_offsets = Vec::with_capacity(self.blocks.len());
+        for blk in &self.blocks {
+            let off = cursor;
+            let len = blk.groups.len();
+            cursor += len;
+            block_offsets.push(off);
+            var_ranges.insert(blk.eliminated_name.clone(), (off, len));
+        }
+
+        // 2m. Pass 4 multi-obs masked blocks.
+        let mut multi_obs_offsets = Vec::with_capacity(self.plan.multi_obs_eliminations.len());
+        if !self.plan.multi_obs_eliminations.is_empty() {
+            let recon = self
+                .compiled_general
+                .as_ref()
+                .and_then(|l| l.multi_obs_recon.as_ref())
+                .ok_or_else(|| "missing compiled multi-obs reconstruction evaluator".to_owned())?;
+            for (b_idx, elim) in self.plan.multi_obs_eliminations.iter().enumerate() {
+                let &(_, _, group_count) = recon
+                    .blocks
+                    .get(b_idx)
+                    .ok_or_else(|| format!("multi-obs block {b_idx} out of range"))?;
+                let off = cursor;
+                cursor += group_count;
+                multi_obs_offsets.push(off);
+                var_ranges.insert(elim.eliminated_name.clone(), (off, group_count));
+            }
+        }
+
+        // 2a. Pass 4 MV blocks.
+        let mut mv_block_offsets = Vec::with_capacity(self.mv_blocks.len());
+        for blk in &self.mv_blocks {
+            let off = cursor;
+            let len = blk.group_count * blk.feature_dim;
+            cursor += len;
+            mv_block_offsets.push(off);
+            var_ranges.insert(blk.eliminated_name.clone(), (off, len));
+        }
+
+        // 2a2. Pass 4 NC-MV blocks.
+        let mut nc_mv_block_offsets = Vec::with_capacity(self.nc_mv_blocks.len());
+        for blk in &self.nc_mv_blocks {
+            let base = cursor;
+            let len = blk.group_count * blk.feature_dim;
+            cursor += len;
+            nc_mv_block_offsets.push(base);
+            for (r, name) in blk.eliminated_names.iter().enumerate() {
+                var_ranges.insert(name.clone(), (base + r * blk.group_count, blk.group_count));
+            }
+        }
+
+        // 2b. Pass 3 HMM discrete blocks.
+        let mut hmm_block_offsets = Vec::with_capacity(self.hmm_blocks.len());
+        for hmm in &self.hmm_blocks {
+            let off = cursor;
+            cursor += hmm.time_len;
+            hmm_block_offsets.push(off);
+            var_ranges.insert(hmm.discrete_name.clone(), (off, hmm.time_len));
+        }
+
+        // 3. Emits evaluator or Atom::Ref alias fallback.
+        let mut run_emits = false;
+        let mut emits_input_ranges = Vec::new();
+        let mut emits_out_offset = cursor;
+        let mut checked_emit_slices = Vec::new();
+        if let Some(emits_eval) = &self.emits_eval {
+            let requested_names: BTreeSet<&str> = slots
+                .iter()
+                .map(|(n, _)| *n)
+                .chain(unc_sources.iter().filter_map(|s| match s {
+                    FlatUncSource::SurvivingQ { .. } => None,
+                    FlatUncSource::Reconstructed { var_name, .. } => Some(var_name.as_str()),
+                }))
+                .collect();
+            let any_emit_needed = emits_eval
+                .emit_slices
+                .iter()
+                .any(|(name, _, _)| requested_names.contains(name.as_str()));
+            if any_emit_needed {
+                run_emits = true;
+                emits_input_ranges.reserve(emits_eval.param_order.len());
+                for (name, expected_len) in &emits_eval.param_order {
+                    let &(src_off, src_len) = var_ranges.get(name).ok_or_else(|| {
+                        format!("missing reconstructed parameter `{name}` for emit eval")
+                    })?;
+                    if src_len != *expected_len {
+                        return Err(format!(
+                            "reconstructed parameter `{name}` len {src_len} != expected {expected_len}"
+                        ));
+                    }
+                    emits_input_ranges.push((src_off, src_len));
+                }
+                emits_out_offset = cursor;
+                cursor += emits_eval.map.out_dim();
+                for (name, off, len) in &emits_eval.emit_slices {
+                    let abs_off = emits_out_offset + *off;
+                    let prev = var_ranges.insert(name.clone(), (abs_off, *len));
+                    if requested_names.contains(name.as_str()) {
+                        checked_emit_slices.push(CheckedEmitSlice {
+                            offset: abs_off,
+                            len: *len,
+                            fallback_offset: prev
+                                .and_then(|(p_off, p_len)| (p_len == *len).then_some(p_off)),
+                            name: name.clone(),
+                        });
+                    }
+                }
+            }
+        } else {
+            for emit in &self.plan.model.emits {
+                if let Some(ExprKind::Atom {
+                    atom: Atom::Ref(vid),
+                    ..
+                }) = self.plan.model.exprs.get(emit.expr).map(|n| &n.kind)
+                    && let Some(var) = self.plan.model.var(*vid)
+                    && let Some(&range) = var_ranges.get(&var.name)
+                {
+                    var_ranges.insert(emit.name.clone(), range);
+                }
+            }
+        }
+
+        // 4. Resolve output slots to integer buffer indices.
+        let mut output_slots = Vec::with_capacity(slots.len());
+        for &(var_name, elem_index) in slots {
+            let &(base, len) = var_ranges
+                .get(var_name)
+                .ok_or_else(|| format!("reconstructed draw missing parameter/emit `{var_name}`"))?;
+            if elem_index >= len {
+                return Err(format!(
+                    "reconstructed `{var_name}` len {len} out of bounds at index {elem_index}"
+                ));
+            }
+            output_slots.push(FlatOutputSlot {
+                buf_index: base + elem_index,
+                name: var_name.to_owned(),
+            });
+        }
+
+        // 5. Resolve unconstrained extraction instructions.
+        let mut unc_copies = Vec::with_capacity(unc_sources.len());
+        let mut unc_dim = 0usize;
+        for src in unc_sources {
+            match src {
+                FlatUncSource::SurvivingQ { offset, len } => {
+                    unc_copies.push(CompiledUncCopy::FromQ {
+                        q_offset: *offset,
+                        len: *len,
+                    });
+                    unc_dim += *len;
+                }
+                FlatUncSource::Reconstructed { var_name, len } => {
+                    let &(base, actual_len) = var_ranges.get(var_name).ok_or_else(|| {
+                        format!("reconstructed draw missing real-support parameter `{var_name}`")
+                    })?;
+                    if actual_len != *len {
+                        return Err(format!(
+                            "unconstrained slot `{var_name}` len {actual_len} != expected {len}"
+                        ));
+                    }
+                    unc_copies.push(CompiledUncCopy::FromBuf {
+                        buf_offset: base,
+                        len: *len,
+                    });
+                    unc_dim += *len;
+                }
+            }
+        }
+
+        Ok(FlatReconstructPlan {
+            theta_buf_len,
+            total_buf_len: cursor,
+            nc_recon_offset,
+            nc_block_offsets,
+            block_offsets,
+            multi_obs_offsets,
+            mv_block_offsets,
+            nc_mv_block_offsets,
+            hmm_block_offsets,
+            run_emits,
+            emits_input_ranges,
+            emits_out_offset,
+            checked_emit_slices,
+            output_slots,
+            unc_copies,
+            unc_dim,
+        })
+    }
+
+    /// Reconstructs one draw at unconstrained coordinates `q` directly into `out_row`
+    /// using precomputed integer slot indices (`plan`) and reusable `scratch`.
+    ///
+    /// Performs zero heap allocations per draw in steady state, computes
+    /// `unconstrain_to_constrained(q)` once, and produces strictly bit-identical values
+    /// to [`Posterior::reconstruct`].
+    ///
+    /// # Errors
+    /// Returns an error string if `q` or `out_row` has wrong length, `q` lies outside support,
+    /// or any reconstructed output is non-finite.
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    pub fn reconstruct_flat_into(
+        &self,
+        q: &[f64],
+        seed: u64,
+        plan: &FlatReconstructPlan,
+        scratch: &mut ReconstructScratch,
+        out_row: &mut [f64],
+    ) -> Result<(), String> {
+        if out_row.len() != plan.output_slots.len() {
+            return Err(format!(
+                "flat reconstruct out_row len {} != expected {}",
+                out_row.len(),
+                plan.output_slots.len()
+            ));
+        }
+        if scratch.values.len() != plan.total_buf_len {
+            scratch.values.resize(plan.total_buf_len, 0.0);
+        }
+
+        // 1. Transform unconstrained `q` -> constrained surviving `theta` ONCE.
+        let _ = self.unconstrain_to_constrained_into(
+            q,
+            &mut scratch.values[..plan.theta_buf_len],
+            &mut scratch.forward_prog,
+        )?;
+
+        let (theta_part, rest) = scratch.values.split_at_mut(plan.theta_buf_len);
+        let theta = &theta_part[..self.constrained_dim];
+
+        // 1b. Exact deterministic reconstruction for Pass 5 non-centered blocks.
+        if let Some(lowered) = &self.compiled_general {
+            if let Some(nc_recon) = &lowered.nc_recon {
+                let rel = plan.nc_recon_offset - plan.theta_buf_len;
+                let out_len = nc_recon.map.out_dim();
+                nc_recon.eval_into_with_scratch(
+                    theta,
+                    &mut rest[rel..rel + out_len],
+                    &mut scratch.nc_prog,
+                )?;
+            }
+        } else {
+            for (blk, &abs_off) in self.nc_blocks.iter().zip(&plan.nc_block_offsets) {
+                let loc = blk.loc.eval(theta);
+                let scale = blk.scale.eval(theta);
+                let rel = abs_off - plan.theta_buf_len;
+                let dst = &mut rest[rel..rel + blk.group_count];
+                for (g, d) in dst.iter_mut().enumerate() {
+                    *d = loc + scale * theta[blk.z_offset + g];
+                }
+            }
+        }
+
+        // 2. Exact conditional Gaussian reconstruction K(q, seed) for every 1D eliminated block.
+        for (b_idx, (blk, &abs_off)) in self.blocks.iter().zip(&plan.block_offsets).enumerate() {
+            let mut rng = ReconstructedBlock::Gaussian.stream(seed, b_idx);
+            let (mu, tau, sigma) = blk
+                .hyperparameters(theta)
+                .filter(|(_, tau, sigma)| tau.is_finite() && sigma.is_finite())
+                .ok_or_else(|| "prior and observation sd must be strictly positive".to_owned())?;
+            let rel = abs_off - plan.theta_buf_len;
+            let dst = &mut rest[rel..rel + blk.groups.len()];
+            for (g, d) in blk.groups.iter().zip(dst.iter_mut()) {
+                let (mean, sd) = if blk.is_non_centered {
+                    g.conditional_non_centered(mu, tau, sigma)
+                } else {
+                    g.conditional(mu, tau, sigma)
+                };
+                let z = rng.normal_f64();
+                *d = mean + sd * z;
+            }
+        }
+
+        // 2m. Exact conditional Gaussian reconstruction for every multi-obs masked block.
+        if !self.plan.multi_obs_eliminations.is_empty() {
+            let recon = self
+                .compiled_general
+                .as_ref()
+                .and_then(|l| l.multi_obs_recon.as_ref())
+                .ok_or_else(|| "multi-obs block 0 out of range".to_owned())?;
+            if scratch.multi_obs_moments.len() != recon.map.out_dim() {
+                scratch.multi_obs_moments.resize(recon.map.out_dim(), 0.0);
+            }
+            recon.eval_flat_with_scratch(
+                theta,
+                &mut scratch.multi_obs_moments,
+                &mut scratch.multi_obs_prog,
+            )?;
+            for (b_idx, &abs_off) in plan.multi_obs_offsets.iter().enumerate() {
+                let &(ref name, m_off, group_count) = recon
+                    .blocks
+                    .get(b_idx)
+                    .ok_or_else(|| format!("multi-obs block {b_idx} out of range"))?;
+                let mut rng = ReconstructedBlock::GaussianMultiObs.stream(seed, b_idx);
+                let rel = abs_off - plan.theta_buf_len;
+                let dst = &mut rest[rel..rel + group_count];
+                for (g, d) in dst.iter_mut().enumerate() {
+                    let mean = scratch.multi_obs_moments[m_off + 2 * g];
+                    let sd = scratch.multi_obs_moments[m_off + 2 * g + 1];
+                    if !mean.is_finite() || !sd.is_finite() || sd <= 0.0 {
+                        return Err(format!(
+                            "invalid conditional moments for `{name}[{g}]`: mean={mean}, sd={sd}"
+                        ));
+                    }
+                    let z = rng.normal_f64();
+                    *d = mean + sd * z;
+                }
+            }
+        }
+
+        // 2a. Exact Cholesky conditional reconstruction for every multivariate BlockDiag(k) block.
+        for (b_idx, (blk, &abs_off)) in self
+            .mv_blocks
+            .iter()
+            .zip(&plan.mv_block_offsets)
+            .enumerate()
+        {
+            let mut rng = ReconstructedBlock::GaussianMv.stream(seed, b_idx);
+            let rel = abs_off - plan.theta_buf_len;
+            let len = blk.group_count * blk.feature_dim;
+            reconstruct_mv_block_into(
+                blk,
+                theta,
+                &mut rng,
+                &mut scratch.mv_work,
+                &mut scratch.mv_z,
+                &mut rest[rel..rel + len],
+            )?;
+        }
+
+        // 2a2. Exact QR conditional reconstruction for every non-centered multi-block BlockDiag(k).
+        for (b_idx, (blk, &abs_off)) in self
+            .nc_mv_blocks
+            .iter()
+            .zip(&plan.nc_mv_block_offsets)
+            .enumerate()
+        {
+            let mut rng = ReconstructedBlock::GaussianNcMv.stream(seed, b_idx);
+            let rel = abs_off - plan.theta_buf_len;
+            let len = blk.group_count * blk.feature_dim;
+            reconstruct_nc_mv_block_into(
+                blk,
+                theta,
+                &mut rng,
+                &mut scratch.mv_work,
+                &mut scratch.mv_mu,
+                &mut scratch.mv_tau,
+                &mut scratch.mv_z,
+                &mut rest[rel..rel + len],
+            )?;
+        }
+
+        // 2b. Exact FFBS discrete state reconstruction for every Pass 3 HMM block.
+        for (idx, (hmm, &abs_off)) in self
+            .hmm_blocks
+            .iter()
+            .zip(&plan.hmm_block_offsets)
+            .enumerate()
+        {
+            let mut rng = ReconstructedBlock::HmmPath.stream(seed, idx);
+            ffbs_sample_with_scratch(
+                hmm,
+                theta,
+                &mut rng,
+                &mut scratch.hmm_alpha,
+                &mut scratch.hmm_scratch,
+                &mut scratch.hmm_path,
+            )?;
+            let rel = abs_off - plan.theta_buf_len;
+            let dst = &mut rest[rel..rel + hmm.time_len];
+            for (d, &s) in dst.iter_mut().zip(&scratch.hmm_path) {
+                *d = s as f64;
+            }
+        }
+
+        // 3. Populate requested deterministic `emit` generated quantities.
+        if plan.run_emits
+            && let Some(emits_eval) = &self.emits_eval
+        {
+            scratch.emits_in.clear();
+            for &(src_off, len) in &plan.emits_input_ranges {
+                scratch
+                    .emits_in
+                    .extend_from_slice(&scratch.values[src_off..src_off + len]);
+            }
+            let e_base = plan.emits_out_offset;
+            let e_len = emits_eval.map.out_dim();
+            emits_eval.eval_flat_with_scratch(
+                &scratch.emits_in,
+                &mut scratch.values[e_base..e_base + e_len],
+                &mut scratch.emits_prog,
+            );
+            for chk in &plan.checked_emit_slices {
+                if !scratch.values[chk.offset..chk.offset + chk.len]
+                    .iter()
+                    .all(|v| v.is_finite())
+                {
+                    if let Some(fb) = chk.fallback_offset {
+                        scratch.values.copy_within(fb..fb + chk.len, chk.offset);
+                    } else {
+                        return Err(format!(
+                            "reconstructed draw missing parameter/emit `{}`",
+                            chk.name
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 4. Gather flat constrained output row using precomputed integer indices.
+        for (dst, slot) in out_row.iter_mut().zip(&plan.output_slots) {
+            let v = scratch.values[slot.buf_index];
+            if !v.is_finite() {
+                return Err(format!(
+                    "non-finite reconstructed value for `{}`: {v}",
+                    slot.name
+                ));
+            }
+            *dst = v;
+        }
+
+        Ok(())
     }
 
     /// Evaluates log-density only (without computing gradients) using reusable `scratch`.
@@ -1566,7 +2225,7 @@ impl Posterior for ReducedPosterior {
         // 2. Exact conditional Gaussian reconstruction K(q, seed) for every eliminated block
         for (b_idx, blk) in self.blocks.iter().enumerate() {
             let mut rng = ReconstructedBlock::Gaussian.stream(seed, b_idx);
-            let moments = self.conditional_moments(q, b_idx)?;
+            let moments = self.conditional_moments_from_theta(&theta, b_idx)?;
             let mut samples = Vec::with_capacity(moments.len());
             for (mean, sd) in moments {
                 let z = rng.normal_f64();
@@ -1578,7 +2237,7 @@ impl Posterior for ReducedPosterior {
         // 2m. Exact conditional Gaussian reconstruction for every multi-obs masked block
         for (b_idx, elim) in self.plan.multi_obs_eliminations.iter().enumerate() {
             let mut rng = ReconstructedBlock::GaussianMultiObs.stream(seed, b_idx);
-            let moments = self.conditional_multi_obs_moments(q, b_idx)?;
+            let moments = self.conditional_multi_obs_moments_from_theta(&theta, b_idx)?;
             let mut samples = Vec::with_capacity(moments.len());
             for (mean, sd) in moments {
                 let z = rng.normal_f64();
@@ -1604,11 +2263,15 @@ impl Posterior for ReducedPosterior {
         }
 
         // 2b. Exact FFBS discrete state reconstruction for every Pass 3 HMM block
-        for (name, z_path) in self.reconstruct_discrete(q, seed)? {
-            #[allow(clippy::cast_precision_loss)]
-            let z_f64: Vec<f64> = z_path.iter().map(|&s| s as f64).collect();
-            draw.discrete.insert(name.clone(), z_path);
-            draw.values.insert(name, z_f64);
+        if !self.hmm_blocks.is_empty() {
+            for (idx, hmm) in self.hmm_blocks.iter().enumerate() {
+                let mut rng = ReconstructedBlock::HmmPath.stream(seed, idx);
+                let z_path = ffbs_sample(hmm, &theta, &mut rng)?;
+                #[allow(clippy::cast_precision_loss)]
+                let z_f64: Vec<f64> = z_path.iter().map(|&s| s as f64).collect();
+                draw.discrete.insert(hmm.discrete_name.clone(), z_path);
+                draw.values.insert(hmm.discrete_name.clone(), z_f64);
+            }
         }
 
         // 3. Populate ALL `emit` generated quantities (general expressions via compiled

@@ -31,11 +31,12 @@ use numenomics_model::{
     Support, VarId, VarKind,
 };
 use numenomics_passes::{
-    BoundData, CompileOptions, CompiledPlan, ReducedPosterior, ReducedScratch, compile_black_box,
-    compile_plan,
+    BoundData, CompileOptions, CompiledPlan, FlatReconstructPlan, FlatUncSource,
+    ReconstructScratch, ReducedPosterior, ReducedScratch, compile_black_box, compile_plan,
 };
 use numenomics_stan_import::{import_stan, sanitize_model_name};
 use numenomics_syntax::{ModuleRegistry, compile_source};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -210,6 +211,33 @@ pub struct NativeRunResult {
     pub abstain_reason: Option<String>,
     /// Rich diagnostics JSON embedded into `approx_v2.bin` and sidecar `.json`.
     pub worker_diagnostics: Value,
+}
+
+/// Flat-buffer output of [`NativeCascadeSession::run_flat`] for zero-copy `approx_v2.bin`
+/// serialization in `numenomics-worker`, skipping discarded `draws_unconstrained` and
+/// duplicated nested `chains_constrained` / `draws_constrained` allocations.
+#[derive(Clone, Debug)]
+pub struct NativeFlatRunResult {
+    /// Number of retained chains `C`.
+    pub n_chains: usize,
+    /// Retained draws per chain `N`.
+    pub draws_per_chain: usize,
+    /// Constrained output dimension `D` (`param_names.len()`).
+    pub constrained_dim: usize,
+    /// Contiguous row-major constrained draws of length `C * N * D`.
+    pub flat_draws: Vec<f64>,
+    /// Optional importance log-weights (length `C*N`) when non-uniform.
+    pub log_weights: Option<Vec<f64>>,
+    /// Honest abstention flag.
+    pub abstained: bool,
+    /// Abstention reason when `abstained == true`.
+    pub abstain_reason: Option<String>,
+    /// Rich diagnostics JSON embedded into `approx_v2.bin` and sidecar `.json`.
+    pub worker_diagnostics: Value,
+    /// Wall-clock inference seconds (sampling + reconstruction).
+    pub wall_time_s: f64,
+    /// Draw reconstruction seconds.
+    pub reconstruct_s: f64,
 }
 
 /// Single point evaluation returned by [`NativeCascadeSession::probe_unconstrained`].
@@ -1241,6 +1269,7 @@ pub struct NativeCascadeSession {
     param_names: Vec<String>,
     unc_slots: Vec<UnconstrainedSlot>,
     unc_dim: usize,
+    flat_plan: Option<FlatReconstructPlan>,
     import_warnings: Vec<String>,
 }
 
@@ -1439,7 +1468,7 @@ impl NativeCascadeSession {
             .map(|d| format!("pass{}:{}", d.pass, d.rule))
             .collect();
 
-        let posterior = ReducedPosterior::bind(plan, data)
+        let posterior = ReducedPosterior::bind_with_stan_tp(plan, data, is_stan_import)
             .map_err(|e| format!("ReducedPosterior::bind: {e}"))?;
         let model_graph = match regime {
             CascadeRegime::BlackBox => None,
@@ -1450,6 +1479,23 @@ impl NativeCascadeSession {
         let (output_slots, param_names) =
             build_output_slots(posterior.plan(), data, is_stan_import)?;
         let (unc_slots, unc_dim) = build_unconstrained_slots(&posterior, data)?;
+        let slot_refs: Vec<(&str, usize)> = output_slots
+            .iter()
+            .map(|s| (s.var_name.as_str(), s.row_major_index))
+            .collect();
+        let unc_sources: Vec<FlatUncSource> = unc_slots
+            .iter()
+            .map(|s| match s.surviving_q_range {
+                Some((offset, len)) => FlatUncSource::SurvivingQ { offset, len },
+                None => FlatUncSource::Reconstructed {
+                    var_name: s.var_name.clone(),
+                    len: s.expected_len,
+                },
+            })
+            .collect();
+        let flat_plan = posterior
+            .compile_flat_reconstruct_plan(&slot_refs, &unc_sources)
+            .ok();
         let compile_s = t0.elapsed().as_secs_f64();
 
         Ok(Self {
@@ -1464,6 +1510,7 @@ impl NativeCascadeSession {
             param_names,
             unc_slots,
             unc_dim,
+            flat_plan,
             import_warnings,
         })
     }
@@ -1621,7 +1668,33 @@ impl NativeCascadeSession {
         };
 
         let t_infer = Instant::now();
-        let out = if parallel_chains
+        let run_body = || -> Result<_, String> {
+            let out = run_cascade_with_model(&target, model_graph, &cascade_cfg);
+            let t_recon = Instant::now();
+            let abstained = out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2;
+            let (chains_constrained, draws_constrained, draws_unconstrained) = if abstained {
+                (Vec::new(), Vec::new(), Vec::new())
+            } else {
+                self.reconstruct_chains_full(&out.chains, cfg.seed, parallel_chains)?
+            };
+            let reconstruct_s = t_recon.elapsed().as_secs_f64();
+            Ok((
+                out,
+                chains_constrained,
+                draws_constrained,
+                draws_unconstrained,
+                abstained,
+                reconstruct_s,
+            ))
+        };
+        let (
+            out,
+            chains_constrained,
+            draws_constrained,
+            draws_unconstrained,
+            abstained,
+            reconstruct_s,
+        ) = if parallel_chains
             && let Some(k) = cfg.threads
             && k > 1
         {
@@ -1629,9 +1702,9 @@ impl NativeCascadeSession {
                 .num_threads(k)
                 .build()
                 .map_err(|e| format!("build rayon thread pool ({k}): {e}"))?;
-            pool.install(|| run_cascade_with_model(&target, model_graph, &cascade_cfg))
+            pool.install(run_body)?
         } else {
-            run_cascade_with_model(&target, model_graph, &cascade_cfg)
+            run_body()?
         };
 
         let n_faults = target.faults();
@@ -1643,33 +1716,6 @@ impl NativeCascadeSession {
             Some(ie) if ie.is_absolute_evidence => (ie.absolute_log_z_hat, Some(ie.log_z_mcse)),
             _ => (None, None),
         };
-
-        let t_recon = Instant::now();
-        let mut chains_constrained: Vec<Vec<Vec<f64>>> = Vec::new();
-        let mut draws_constrained: Vec<Vec<f64>> = Vec::new();
-        let mut draws_unconstrained: Vec<Vec<f64>> = Vec::new();
-        let abstained = out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2;
-
-        if !abstained {
-            let total_draws = out.n_chains() * out.draws_per_chain();
-            chains_constrained.reserve(out.n_chains());
-            draws_constrained.reserve(total_draws);
-            draws_unconstrained.reserve(total_draws);
-            for (c_idx, chain) in out.chains.iter().enumerate() {
-                let mut chain_c = Vec::with_capacity(chain.len());
-                for (d_idx, q) in chain.iter().enumerate() {
-                    let recon_seed = draw_reconstruct_seed(cfg.seed, c_idx, d_idx);
-                    let draw = self.posterior.reconstruct(q, recon_seed)?;
-                    let c_row = self.extract_constrained_row(&draw)?;
-                    let u_row = self.extract_unconstrained_row(q, &draw)?;
-                    chain_c.push(c_row.clone());
-                    draws_constrained.push(c_row);
-                    draws_unconstrained.push(u_row);
-                }
-                chains_constrained.push(chain_c);
-            }
-        }
-        let reconstruct_s = t_recon.elapsed().as_secs_f64();
         let wall_time_s = t_infer.elapsed().as_secs_f64();
 
         let ret_chains = chains_constrained.len();
@@ -1707,7 +1753,20 @@ impl NativeCascadeSession {
 
         let worker_diagnostics = self.build_worker_diagnostics(
             &out.diagnostics,
-            &bench,
+            &WorkerDiagMeta {
+                regime: &bench.regime,
+                optimize_level: bench.optimize_level,
+                reduced_dim: bench.reduced_dim,
+                constrained_dim: bench.constrained_dim,
+                passes_fired: &bench.passes_fired,
+                certificates_verified: bench.certificates_verified,
+                model_hash: &bench.model_hash,
+                n_faults: bench.n_faults,
+                compile_s: bench.compile_s,
+                reconstruct_s: bench.reconstruct_s,
+                log_z: bench.log_z,
+                log_z_se: bench.log_z_se,
+            },
             &evals_source,
             out.abstain_reason.as_deref(),
         )?;
@@ -1720,6 +1779,294 @@ impl NativeCascadeSession {
             abstain_reason: out.abstain_reason,
             worker_diagnostics,
         })
+    }
+
+    /// Runs Cascade inference and reconstructs constrained draws directly into a single flat
+    /// `Vec<f64>` (`C * N * constrained_dim`) for `numenomics-worker`, skipping discarded
+    /// `draws_unconstrained` and nested `Vec<Vec<Vec<f64>>>` / `draws_constrained` clones.
+    ///
+    /// Produces bit-identical constrained draws and identical `worker_diagnostics` to
+    /// [`Self::run`].
+    ///
+    /// # Errors
+    /// Returns an error string if reconstruction or thread-pool creation fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn run_flat(&self, cfg: &NativeRunConfig) -> Result<NativeFlatRunResult, String> {
+        let n_chains = cfg.n_chains.max(1);
+        let draws_per_chain = cfg.draws_per_chain.max(2);
+        let reduced_dim = self.reduced_dim();
+        let plan = self.posterior.plan();
+        let model_hash = plan.model_hash.to_hex()[..16].to_owned();
+
+        if reduced_dim == 0 {
+            return self.run_exact_zero_dim_flat(cfg, n_chains, draws_per_chain, &model_hash);
+        }
+
+        let target =
+            ReducedPosteriorTarget::new(Arc::clone(&self.posterior), self.provenance.clone());
+        let threads_allow_par = !matches!(cfg.threads, Some(0 | 1));
+        let parallel_chains = cfg.parallel_chains.unwrap_or(threads_allow_par);
+        let output_contract =
+            if cfg.with_evidence && self.provenance == NormalizationProvenance::Exact {
+                OutputContract::IntegralEstimate
+            } else {
+                OutputContract::IndependentBatch
+            };
+
+        let model_graph = self
+            .model_graph
+            .as_ref()
+            .filter(|mg| mg.dim == target.dim());
+        let cascade_cfg = CascadeConfig {
+            max_evals: cfg.max_evals,
+            max_seconds: cfg
+                .max_seconds
+                .and_then(|s| (s > 0.0 && s.is_finite()).then_some((s * 0.96).max(0.05))),
+            n_chains,
+            draws_per_chain,
+            warmup_frac: cfg.warmup_frac,
+            seed: cfg.seed,
+            parallel_chains,
+            output_contract,
+            force_kernel: cfg.force_kernel,
+            require_certified_lift: model_graph.is_some(),
+            ..CascadeConfig::default()
+        };
+
+        let t_infer = Instant::now();
+        let run_body = || -> Result<_, String> {
+            let out = run_cascade_with_model(&target, model_graph, &cascade_cfg);
+            let t_recon = Instant::now();
+            let abstained = out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2;
+            let flat_draws = if abstained {
+                Vec::new()
+            } else {
+                self.reconstruct_chains_flat(&out.chains, cfg.seed, parallel_chains)?
+            };
+            let reconstruct_s = t_recon.elapsed().as_secs_f64();
+            Ok((out, flat_draws, abstained, reconstruct_s))
+        };
+        let (out, flat_draws, abstained, reconstruct_s) = if parallel_chains
+            && let Some(k) = cfg.threads
+            && k > 1
+        {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(k)
+                .build()
+                .map_err(|e| format!("build rayon thread pool ({k}): {e}"))?;
+            pool.install(run_body)?
+        } else {
+            run_body()?
+        };
+
+        let n_faults = target.faults();
+        let (log_z, log_z_se) = match &out.integral_estimate {
+            Some(ie) if ie.is_absolute_evidence => (ie.absolute_log_z_hat, Some(ie.log_z_mcse)),
+            _ => (None, None),
+        };
+        let wall_time_s = t_infer.elapsed().as_secs_f64();
+        let ret_chains = if abstained { 0 } else { out.n_chains() };
+        let ret_draws = if abstained { 0 } else { out.draws_per_chain() };
+        let evals_source = "native_engine_counter";
+        let regime_str = self.regime.as_str();
+
+        let worker_diagnostics = self.build_worker_diagnostics(
+            &out.diagnostics,
+            &WorkerDiagMeta {
+                regime: regime_str,
+                optimize_level: plan.optimize,
+                reduced_dim,
+                constrained_dim: self.param_names.len(),
+                passes_fired: &self.passes_fired,
+                certificates_verified: self.certificates_verified,
+                model_hash: &model_hash,
+                n_faults,
+                compile_s: self.compile_s,
+                reconstruct_s,
+                log_z,
+                log_z_se,
+            },
+            evals_source,
+            out.abstain_reason.as_deref(),
+        )?;
+
+        Ok(NativeFlatRunResult {
+            n_chains: ret_chains,
+            draws_per_chain: ret_draws,
+            constrained_dim: self.param_names.len(),
+            flat_draws,
+            log_weights: out.log_weights,
+            abstained,
+            abstain_reason: out.abstain_reason,
+            worker_diagnostics,
+            wall_time_s,
+            reconstruct_s,
+        })
+    }
+
+    fn reconstruct_chains_flat(
+        &self,
+        chains: &[Vec<Vec<f64>>],
+        root_seed: u64,
+        parallel: bool,
+    ) -> Result<Vec<f64>, String> {
+        let n_chains = chains.len();
+        let draws_per_chain = chains.first().map_or(0, Vec::len);
+        let c_dim = self.param_names.len();
+        if n_chains == 0 || draws_per_chain == 0 || c_dim == 0 {
+            return Ok(Vec::new());
+        }
+        let chain_stride = draws_per_chain * c_dim;
+        let mut flat = vec![0.0_f64; n_chains * chain_stride];
+
+        if let Some(flat_plan) = &self.flat_plan {
+            let recon_chain = |c_idx: usize, chain: &[Vec<f64>], chain_buf: &mut [f64]| {
+                let mut scratch = ReconstructScratch::default();
+                for (d_idx, q) in chain.iter().enumerate() {
+                    let recon_seed = draw_reconstruct_seed(root_seed, c_idx, d_idx);
+                    let row = &mut chain_buf[d_idx * c_dim..(d_idx + 1) * c_dim];
+                    self.posterior.reconstruct_flat_into(
+                        q,
+                        recon_seed,
+                        flat_plan,
+                        &mut scratch,
+                        row,
+                    )?;
+                }
+                Ok::<(), String>(())
+            };
+
+            if parallel && n_chains > 1 {
+                flat.par_chunks_exact_mut(chain_stride)
+                    .enumerate()
+                    .try_for_each(|(c_idx, chain_buf)| {
+                        recon_chain(c_idx, &chains[c_idx], chain_buf)
+                    })?;
+            } else if parallel && n_chains == 1 && draws_per_chain >= 256 {
+                let n_threads = rayon::current_num_threads().max(1);
+                let chunk_draws = draws_per_chain.div_ceil(n_threads).max(64);
+                let chain = &chains[0];
+                flat.par_chunks_mut(chunk_draws * c_dim)
+                    .enumerate()
+                    .try_for_each(|(chunk_idx, chunk_buf)| {
+                        let start_d = chunk_idx * chunk_draws;
+                        let n_d = chunk_buf.len() / c_dim;
+                        let mut scratch = ReconstructScratch::default();
+                        for local_d in 0..n_d {
+                            let d_idx = start_d + local_d;
+                            let recon_seed = draw_reconstruct_seed(root_seed, 0, d_idx);
+                            let row = &mut chunk_buf[local_d * c_dim..(local_d + 1) * c_dim];
+                            self.posterior.reconstruct_flat_into(
+                                &chain[d_idx],
+                                recon_seed,
+                                flat_plan,
+                                &mut scratch,
+                                row,
+                            )?;
+                        }
+                        Ok::<(), String>(())
+                    })?;
+            } else {
+                for (c_idx, chain_buf) in flat.chunks_exact_mut(chain_stride).enumerate() {
+                    recon_chain(c_idx, &chains[c_idx], chain_buf)?;
+                }
+            }
+            return Ok(flat);
+        }
+
+        // Fallback when `flat_plan` could not be precompiled (e.g. unlowered `*_rng` emits).
+        for (c_idx, chain) in chains.iter().enumerate() {
+            for (d_idx, q) in chain.iter().enumerate() {
+                let recon_seed = draw_reconstruct_seed(root_seed, c_idx, d_idx);
+                let draw = self.posterior.reconstruct(q, recon_seed)?;
+                let c_row = self.extract_constrained_row(&draw)?;
+                let start = (c_idx * draws_per_chain + d_idx) * c_dim;
+                flat[start..start + c_dim].copy_from_slice(&c_row);
+            }
+        }
+        Ok(flat)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn reconstruct_chains_full(
+        &self,
+        chains: &[Vec<Vec<f64>>],
+        root_seed: u64,
+        parallel: bool,
+    ) -> Result<(Vec<Vec<Vec<f64>>>, Vec<Vec<f64>>, Vec<Vec<f64>>), String> {
+        let n_chains = chains.len();
+        let draws_per_chain = chains.first().map_or(0, Vec::len);
+        let c_dim = self.param_names.len();
+        let u_dim = self.unc_dim;
+        let total_draws = n_chains * draws_per_chain;
+
+        if let Some(flat_plan) = &self.flat_plan {
+            let recon_one_chain = |c_idx: usize, chain: &[Vec<f64>]| {
+                let mut scratch = ReconstructScratch::default();
+                let mut chain_c = Vec::with_capacity(chain.len());
+                let mut chain_u = Vec::with_capacity(chain.len());
+                for (d_idx, q) in chain.iter().enumerate() {
+                    let recon_seed = draw_reconstruct_seed(root_seed, c_idx, d_idx);
+                    let mut c_row = vec![0.0_f64; c_dim];
+                    self.posterior.reconstruct_flat_into(
+                        q,
+                        recon_seed,
+                        flat_plan,
+                        &mut scratch,
+                        &mut c_row,
+                    )?;
+                    let mut u_row = vec![0.0_f64; u_dim];
+                    flat_plan.copy_unconstrained_into(q, &scratch, &mut u_row)?;
+                    chain_c.push(c_row);
+                    chain_u.push(u_row);
+                }
+                Ok::<(Vec<Vec<f64>>, Vec<Vec<f64>>), String>((chain_c, chain_u))
+            };
+
+            let per_chain: Vec<(Vec<Vec<f64>>, Vec<Vec<f64>>)> = if parallel && n_chains > 1 {
+                chains
+                    .par_iter()
+                    .enumerate()
+                    .map(|(c_idx, chain)| recon_one_chain(c_idx, chain))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                chains
+                    .iter()
+                    .enumerate()
+                    .map(|(c_idx, chain)| recon_one_chain(c_idx, chain))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+
+            let mut chains_constrained = Vec::with_capacity(n_chains);
+            let mut draws_constrained = Vec::with_capacity(total_draws);
+            let mut draws_unconstrained = Vec::with_capacity(total_draws);
+            for (chain_c, chain_u) in per_chain {
+                for row in &chain_c {
+                    draws_constrained.push(row.clone());
+                }
+                chains_constrained.push(chain_c);
+                draws_unconstrained.extend(chain_u);
+            }
+            return Ok((chains_constrained, draws_constrained, draws_unconstrained));
+        }
+
+        let mut chains_constrained = Vec::with_capacity(n_chains);
+        let mut draws_constrained = Vec::with_capacity(total_draws);
+        let mut draws_unconstrained = Vec::with_capacity(total_draws);
+        for (c_idx, chain) in chains.iter().enumerate() {
+            let mut chain_c = Vec::with_capacity(chain.len());
+            for (d_idx, q) in chain.iter().enumerate() {
+                let recon_seed = draw_reconstruct_seed(root_seed, c_idx, d_idx);
+                let draw = self.posterior.reconstruct(q, recon_seed)?;
+                let c_row = self.extract_constrained_row(&draw)?;
+                let u_row = self.extract_unconstrained_row(q, &draw)?;
+                chain_c.push(c_row.clone());
+                draws_constrained.push(c_row);
+                draws_unconstrained.push(u_row);
+            }
+            chains_constrained.push(chain_c);
+        }
+        Ok((chains_constrained, draws_constrained, draws_unconstrained))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1754,29 +2101,15 @@ impl NativeCascadeSession {
             ),
         };
 
+        let threads_allow_par = !matches!(cfg.threads, Some(0 | 1));
+        let parallel_chains = cfg.parallel_chains.unwrap_or(threads_allow_par);
         let t_recon = Instant::now();
-        let mut chains_constrained = Vec::new();
-        let mut draws_constrained = Vec::new();
-        let mut draws_unconstrained = Vec::new();
-        if !abstained {
-            let total = n_chains * draws_per_chain;
-            chains_constrained.reserve(n_chains);
-            draws_constrained.reserve(total);
-            draws_unconstrained.reserve(total);
-            for c_idx in 0..n_chains {
-                let mut chain_c = Vec::with_capacity(draws_per_chain);
-                for d_idx in 0..draws_per_chain {
-                    let recon_seed = draw_reconstruct_seed(cfg.seed, c_idx, d_idx);
-                    let draw = self.posterior.reconstruct(&[], recon_seed)?;
-                    let c_row = self.extract_constrained_row(&draw)?;
-                    let u_row = self.extract_unconstrained_row(&[], &draw)?;
-                    chain_c.push(c_row.clone());
-                    draws_constrained.push(c_row);
-                    draws_unconstrained.push(u_row);
-                }
-                chains_constrained.push(chain_c);
-            }
-        }
+        let (chains_constrained, draws_constrained, draws_unconstrained) = if abstained {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let empty_chains = vec![vec![Vec::new(); draws_per_chain]; n_chains];
+            self.reconstruct_chains_full(&empty_chains, cfg.seed, parallel_chains)?
+        };
         let reconstruct_s = t_recon.elapsed().as_secs_f64();
         let wall_time_s = t_infer.elapsed().as_secs_f64();
         let (log_z, log_z_se) = match (logp, &self.provenance) {
@@ -1830,8 +2163,25 @@ impl NativeCascadeSession {
             evals_source: evals_source.clone(),
         };
 
-        let worker_diagnostics =
-            self.build_worker_diagnostics(&diag, &bench, &evals_source, abstain_reason.as_deref())?;
+        let worker_diagnostics = self.build_worker_diagnostics(
+            &diag,
+            &WorkerDiagMeta {
+                regime: &bench.regime,
+                optimize_level: bench.optimize_level,
+                reduced_dim: bench.reduced_dim,
+                constrained_dim: bench.constrained_dim,
+                passes_fired: &bench.passes_fired,
+                certificates_verified: bench.certificates_verified,
+                model_hash: &bench.model_hash,
+                n_faults: bench.n_faults,
+                compile_s: bench.compile_s,
+                reconstruct_s: bench.reconstruct_s,
+                log_z: bench.log_z,
+                log_z_se: bench.log_z_se,
+            },
+            &evals_source,
+            abstain_reason.as_deref(),
+        )?;
 
         Ok(NativeRunResult {
             bench,
@@ -1843,10 +2193,109 @@ impl NativeCascadeSession {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
+    fn run_exact_zero_dim_flat(
+        &self,
+        cfg: &NativeRunConfig,
+        n_chains: usize,
+        draws_per_chain: usize,
+        model_hash: &str,
+    ) -> Result<NativeFlatRunResult, String> {
+        let plan = self.posterior.plan();
+        let t_infer = Instant::now();
+        let mut scratch = ReducedScratch::default();
+        let outcome = self.posterior.eval_value(&[], &mut scratch);
+        let (logp, abstained, abstain_reason) = match outcome {
+            Outcome::Finite(v) if v.is_finite() => (Some(v), false, None),
+            Outcome::OutsideSupport => (
+                None,
+                true,
+                Some("0-D exact elimination evaluated outside support".to_owned()),
+            ),
+            Outcome::Finite(_) => (
+                None,
+                true,
+                Some("0-D exact elimination returned non-finite log-density".to_owned()),
+            ),
+            Outcome::Fault { message, .. } => (
+                None,
+                true,
+                Some(format!("0-D exact elimination fault: {message}")),
+            ),
+        };
+
+        let threads_allow_par = !matches!(cfg.threads, Some(0 | 1));
+        let parallel_chains = cfg.parallel_chains.unwrap_or(threads_allow_par);
+        let t_recon = Instant::now();
+        let flat_draws = if abstained {
+            Vec::new()
+        } else {
+            let empty_chains = vec![vec![Vec::new(); draws_per_chain]; n_chains];
+            self.reconstruct_chains_flat(&empty_chains, cfg.seed, parallel_chains)?
+        };
+        let reconstruct_s = t_recon.elapsed().as_secs_f64();
+        let wall_time_s = t_infer.elapsed().as_secs_f64();
+        let (log_z, log_z_se) = match (logp, &self.provenance) {
+            (Some(v), NormalizationProvenance::Exact) => (Some(v), Some(0.0)),
+            _ => (None, None),
+        };
+        let ret_chains = if abstained { 0 } else { n_chains };
+        let ret_draws = if abstained { 0 } else { draws_per_chain };
+        let evals_source = "exact_0d_analytic";
+        let diag = CascadeDiagnostics {
+            cascade_version: "native-0d-exact".to_owned(),
+            output_contract: OutputContract::IndependentBatch,
+            dim: 0,
+            whitebox_active: true,
+            total_evals: 1,
+            max_evals: cfg.max_evals as u64,
+            sampling_seconds: reconstruct_s,
+            total_seconds: wall_time_s,
+            n_chains: ret_chains,
+            draws_per_chain: ret_draws,
+            requested_draws_per_chain: draws_per_chain,
+            notes: vec!["0-D exact analytic elimination + conditional reconstruction".to_owned()],
+            ..CascadeDiagnostics::default()
+        };
+
+        let worker_diagnostics = self.build_worker_diagnostics(
+            &diag,
+            &WorkerDiagMeta {
+                regime: self.regime.as_str(),
+                optimize_level: plan.optimize,
+                reduced_dim: 0,
+                constrained_dim: self.param_names.len(),
+                passes_fired: &self.passes_fired,
+                certificates_verified: self.certificates_verified,
+                model_hash,
+                n_faults: u64::from(abstained),
+                compile_s: self.compile_s,
+                reconstruct_s,
+                log_z,
+                log_z_se,
+            },
+            evals_source,
+            abstain_reason.as_deref(),
+        )?;
+
+        Ok(NativeFlatRunResult {
+            n_chains: ret_chains,
+            draws_per_chain: ret_draws,
+            constrained_dim: self.param_names.len(),
+            flat_draws,
+            log_weights: None,
+            abstained,
+            abstain_reason,
+            worker_diagnostics,
+            wall_time_s,
+            reconstruct_s,
+        })
+    }
+
     fn build_worker_diagnostics(
         &self,
         diag: &CascadeDiagnostics,
-        bench: &BenchOutput,
+        meta: &WorkerDiagMeta<'_>,
         evals_source: &str,
         abstain_reason: Option<&str>,
     ) -> Result<Value, String> {
@@ -1863,7 +2312,7 @@ impl NativeCascadeSession {
             "param_names".to_owned(),
             serde_json::to_value(&self.param_names).map_err(|e| e.to_string())?,
         );
-        obj.insert("regime".to_owned(), Value::String(bench.regime.clone()));
+        obj.insert("regime".to_owned(), Value::String(meta.regime.to_owned()));
         obj.insert(
             "access_contract".to_owned(),
             Value::String(self.regime.access_contract().to_owned()),
@@ -1874,37 +2323,37 @@ impl NativeCascadeSession {
         );
         obj.insert(
             "optimize_level".to_owned(),
-            Value::from(bench.optimize_level),
+            Value::from(meta.optimize_level),
         );
-        obj.insert("reduced_dim".to_owned(), Value::from(bench.reduced_dim));
+        obj.insert("reduced_dim".to_owned(), Value::from(meta.reduced_dim));
         obj.insert("original_dim".to_owned(), Value::from(self.unc_dim));
         obj.insert(
             "constrained_dim".to_owned(),
-            Value::from(bench.constrained_dim),
+            Value::from(meta.constrained_dim),
         );
         obj.insert(
             "passes_fired".to_owned(),
-            serde_json::to_value(&bench.passes_fired).map_err(|e| e.to_string())?,
+            serde_json::to_value(meta.passes_fired).map_err(|e| e.to_string())?,
         );
         obj.insert(
             "certificates_verified".to_owned(),
-            Value::from(bench.certificates_verified),
+            Value::from(meta.certificates_verified),
         );
         obj.insert(
             "model_hash".to_owned(),
-            Value::String(bench.model_hash.clone()),
+            Value::String(meta.model_hash.to_owned()),
         );
-        obj.insert("n_faults".to_owned(), Value::from(bench.n_faults));
-        obj.insert("compile_s".to_owned(), Value::from(bench.compile_s));
-        obj.insert("reconstruct_s".to_owned(), Value::from(bench.reconstruct_s));
+        obj.insert("n_faults".to_owned(), Value::from(meta.n_faults));
+        obj.insert("compile_s".to_owned(), Value::from(meta.compile_s));
+        obj.insert("reconstruct_s".to_owned(), Value::from(meta.reconstruct_s));
         obj.insert(
             "normalization_provenance".to_owned(),
             Value::String(format!("{:?}", self.provenance)),
         );
-        if let Some(lz) = bench.log_z {
+        if let Some(lz) = meta.log_z {
             obj.insert("log_z".to_owned(), Value::from(lz));
         }
-        if let Some(se) = bench.log_z_se {
+        if let Some(se) = meta.log_z_se {
             obj.insert("log_z_se".to_owned(), Value::from(se));
         }
         if !self.import_warnings.is_empty() {
@@ -1920,7 +2369,7 @@ impl NativeCascadeSession {
             );
         }
         // Mark whitebox_active true when either Layer-2 ModelGraph or Pass 2..5 compiler pass fired.
-        let compiler_wb = bench.passes_fired.iter().any(|p| {
+        let compiler_wb = meta.passes_fired.iter().any(|p| {
             p.starts_with("pass2:")
                 || p.starts_with("pass3:")
                 || p.starts_with("pass4:")
@@ -1991,6 +2440,21 @@ impl NativeCascadeSession {
         }
         Ok(row)
     }
+}
+
+struct WorkerDiagMeta<'a> {
+    regime: &'a str,
+    optimize_level: u8,
+    reduced_dim: usize,
+    constrained_dim: usize,
+    passes_fired: &'a [String],
+    certificates_verified: usize,
+    model_hash: &'a str,
+    n_faults: u64,
+    compile_s: f64,
+    reconstruct_s: f64,
+    log_z: Option<f64>,
+    log_z_se: Option<f64>,
 }
 
 fn verify_all_plan_certificates(plan: &CompiledPlan) -> Result<usize, String> {

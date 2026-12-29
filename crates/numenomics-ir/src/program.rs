@@ -305,10 +305,10 @@ fn next_program_id() -> u64 {
     NEXT_PROGRAM_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Buffers of a [`Program`]. After [`Program::forward`], `vals` holds the slots, the constants
-/// and every result.
+/// Reusable scratch buffers for evaluating a [`Program`] or [`crate::CompiledVectorMap`]
+/// without per-call heap allocations.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ProgramScratch {
+pub struct ProgramScratch {
     pub(crate) vals: Vec<f64>,
     pub(crate) adj: Vec<f64>,
     pub(crate) aux: Vec<f64>,

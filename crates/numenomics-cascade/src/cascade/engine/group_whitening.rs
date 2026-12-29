@@ -99,7 +99,12 @@ pub(super) fn whiten_groups<T: Target + Sync>(
         }
     }
 
-    let Some(evidence) = select_child_evidence(&train_obs, &test_obs) else {
+    let evidence = if parallel {
+        select_child_evidence(&train_obs, &test_obs)
+    } else {
+        crate::par::with_serial_execution(|| select_child_evidence(&train_obs, &test_obs))
+    };
+    let Some(evidence) = evidence else {
         return Vec::new();
     };
 
@@ -159,6 +164,10 @@ pub(super) fn whiten_groups<T: Target + Sync>(
 /// Fit per-child evidence on `train_obs` and apply per-child and aggregate held-out validation
 /// gates on `test_obs`.
 ///
+/// Evaluates each child independently via deterministic [`par_map`] and folds the results in
+/// strict child-index order `0..m`, guaranteeing bit-identical floating-point output across
+/// serial and parallel runs.
+///
 /// Returns `None` if no child passes or the aggregate held-out gain fails to clear the deployment
 /// threshold.
 #[must_use]
@@ -166,40 +175,76 @@ pub(crate) fn select_child_evidence(
     train_obs: &[Vec<[f64; 3]>],
     test_obs: &[Vec<[f64; 3]>],
 ) -> Option<Vec<ChildEvidence>> {
+    enum ChildOutcome {
+        Skip,
+        InvalidTest,
+        Evaluated {
+            candidate: ChildEvidence,
+            train_gain: f64,
+            test_gain: f64,
+        },
+    }
+
     let m = train_obs.len();
     if m == 0 || test_obs.len() != m {
         return None;
     }
+
+    let eval_child = |j: usize| -> ChildOutcome {
+        let tr = &train_obs[j];
+        let te = &test_obs[j];
+        if tr.len() < MIN_HALF_DRAWS || te.len() < MIN_HALF_DRAWS {
+            return ChildOutcome::Skip;
+        }
+        let candidate = fit_child_evidence(tr);
+        if !candidate.is_active() {
+            return ChildOutcome::Skip;
+        }
+        let Some(train_gain) = mean_log_density_gain(tr, candidate) else {
+            return ChildOutcome::Skip;
+        };
+        let Some(test_gain) = mean_log_density_gain(te, candidate) else {
+            return ChildOutcome::InvalidTest;
+        };
+        ChildOutcome::Evaluated {
+            candidate,
+            train_gain,
+            test_gain,
+        }
+    };
+
+    let outcomes: Vec<ChildOutcome> = if m <= 1 {
+        (0..m).map(eval_child).collect()
+    } else {
+        par_map(m, eval_child)
+    };
 
     let mut evidence = vec![ChildEvidence::default(); m];
     let mut accepted_count = 0_usize;
     let mut accepted_test_gain = 0.0_f64;
     let mut raw_neg_loss = 0.0_f64;
 
-    for j in 0..m {
-        let tr = &train_obs[j];
-        let te = &test_obs[j];
-        if tr.len() < MIN_HALF_DRAWS || te.len() < MIN_HALF_DRAWS {
-            continue;
-        }
-        let candidate = fit_child_evidence(tr);
-        if !candidate.is_active() {
-            continue;
-        }
-        let Some(train_gain) = mean_log_density_gain(tr, candidate) else {
-            continue;
-        };
-        let test_gain = mean_log_density_gain(te, candidate)?;
-        if test_gain < 0.0 {
-            raw_neg_loss += -test_gain;
-        }
-        if train_gain > 0.0
-            && test_gain > MIN_CHILD_GAIN
-            && test_gain >= MIN_HELD_OUT_RATIO * train_gain
-        {
-            evidence[j] = candidate;
-            accepted_count += 1;
-            accepted_test_gain += test_gain;
+    for (j, outcome) in outcomes.into_iter().enumerate() {
+        match outcome {
+            ChildOutcome::Skip => {}
+            ChildOutcome::InvalidTest => return None,
+            ChildOutcome::Evaluated {
+                candidate,
+                train_gain,
+                test_gain,
+            } => {
+                if test_gain < 0.0 {
+                    raw_neg_loss += -test_gain;
+                }
+                if train_gain > 0.0
+                    && test_gain > MIN_CHILD_GAIN
+                    && test_gain >= MIN_HELD_OUT_RATIO * train_gain
+                {
+                    evidence[j] = candidate;
+                    accepted_count += 1;
+                    accepted_test_gain += test_gain;
+                }
+            }
         }
     }
 
@@ -966,5 +1011,63 @@ mod tests {
             let rhat = split_rhat(&out_gw.chains, k);
             assert!(rhat < 1.05, "global coord {k} rhat={rhat}");
         }
+    }
+
+    #[test]
+    fn select_child_evidence_parallel_is_bit_identical_to_serial() {
+        let mut rng = sampling::stream(1337, PhaseDomain::Pilot, 0, StreamTag::Coupled, 7);
+        let m = 32_usize;
+        let n = 64_usize;
+        let mut train_obs: Vec<Vec<[f64; 3]>> = (0..m).map(|_| Vec::with_capacity(n)).collect();
+        let mut test_obs: Vec<Vec<[f64; 3]>> = (0..m).map(|_| Vec::with_capacity(n)).collect();
+
+        for j in 0..m {
+            let is_strong = j % 2 == 0;
+            let h = -1.5 + 0.1 * (j as f64);
+            let info = 80.0 + 4.0 * (j as f64);
+            for _ in 0..n {
+                let mu = 0.2 * std_normal(&mut rng);
+                let phi = -0.2 + 0.6 * std_normal(&mut rng);
+                if is_strong {
+                    let ev = ChildEvidence {
+                        information: info,
+                        center: h,
+                    };
+                    let (mid, ls, _, _) = evidence_params(phi, mu, ev);
+                    train_obs[j].push([mid + ls.exp() * std_normal(&mut rng), mu, phi]);
+                    test_obs[j].push([mid + ls.exp() * std_normal(&mut rng), mu, phi]);
+                } else {
+                    train_obs[j].push([mu + phi.exp() * std_normal(&mut rng), mu, phi]);
+                    test_obs[j].push([mu + phi.exp() * std_normal(&mut rng), mu, phi]);
+                }
+            }
+        }
+
+        let par_res = select_child_evidence(&train_obs, &test_obs).expect("par accepted");
+        let ser_res =
+            crate::par::with_serial_execution(|| select_child_evidence(&train_obs, &test_obs))
+                .expect("ser accepted");
+        assert_eq!(par_res.len(), ser_res.len());
+        for (j, (p, s)) in par_res.iter().zip(&ser_res).enumerate() {
+            assert_eq!(
+                p.information.to_bits(),
+                s.information.to_bits(),
+                "child {j} information bits diverged"
+            );
+            assert_eq!(
+                p.center.to_bits(),
+                s.center.to_bits(),
+                "child {j} center bits diverged"
+            );
+        }
+
+        // Non-finite test observation on a child with active candidate must still return None.
+        let mut bad_test = test_obs.clone();
+        bad_test[0][0][0] = f64::NAN;
+        assert!(select_child_evidence(&train_obs, &bad_test).is_none());
+        assert!(
+            crate::par::with_serial_execution(|| select_child_evidence(&train_obs, &bad_test))
+                .is_none()
+        );
     }
 }

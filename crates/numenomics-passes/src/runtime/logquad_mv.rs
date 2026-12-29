@@ -40,8 +40,8 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone)]
 pub(super) struct BlockDiagNcMvStats {
     pub(super) eliminated_names: Vec<String>,
-    group_count: usize,
-    feature_dim: usize,
+    pub(super) group_count: usize,
+    pub(super) feature_dim: usize,
     data: CompressedGroups,
     prior_means: Vec<ScalarParamRef>,
     prior_sds: Vec<ScalarParamRef>,
@@ -54,8 +54,8 @@ pub(super) struct BlockDiagNcMvStats {
 #[derive(Debug, Clone)]
 pub(super) struct BlockDiagMvStats {
     pub(super) eliminated_name: String,
-    group_count: usize,
-    feature_dim: usize,
+    pub(super) group_count: usize,
+    pub(super) feature_dim: usize,
     data: CompressedGroups,
     /// Offset of `mu: real[K]` in constrained state vector `theta`.
     mu_offset: usize,
@@ -653,32 +653,52 @@ fn val_grad(
 }
 
 /// Draws the coefficients of every group from `N(m_g, P_g^-1)`, as
+/// `mu + L0 (z + U^-1 noise)`, writing directly into `out` while reusing `work_buf` and `z_buf`.
+pub(super) fn reconstruct_mv_block_into(
+    blk: &BlockDiagMvStats,
+    theta: &[f64],
+    rng: &mut Substream,
+    work_buf: &mut Vec<f64>,
+    z_buf: &mut Vec<f64>,
+    out: &mut [f64],
+) -> Result<(), String> {
+    let k = blk.feature_dim;
+    debug_assert_eq!(out.len(), blk.group_count * k);
+    work_buf.resize(workspace_len(k), 0.0);
+    let mut w = Workspace::new(k, blk, theta, work_buf).ok_or(OUTSIDE_SUPPORT)?;
+    let mu = &theta[blk.mu_offset..][..k];
+    z_buf.resize(k, 0.0);
+    for g in 0..blk.group_count {
+        w.solve(&blk.data, g, mu);
+        for noise in z_buf.iter_mut() {
+            *noise = rng.normal_f64();
+        }
+        w.solve_upper(z_buf);
+        for (z, &mean) in z_buf.iter_mut().zip(w.z.iter()) {
+            *z += mean;
+        }
+        let dst = &mut out[g * k..(g + 1) * k];
+        for (d, c) in dst.iter_mut().zip(w.coefficients(mu, z_buf)) {
+            if !c.is_finite() {
+                return Err("posterior precision is not finite".into());
+            }
+            *d = c;
+        }
+    }
+    Ok(())
+}
+
+/// Draws the coefficients of every group from `N(m_g, P_g^-1)`, as
 /// `mu + L0 (z + U^-1 noise)`.
 pub(super) fn reconstruct_mv_block(
     blk: &BlockDiagMvStats,
     theta: &[f64],
     rng: &mut Substream,
 ) -> Result<Vec<f64>, String> {
-    let k = blk.feature_dim;
-    let mut buffer = vec![0.0; workspace_len(k)];
-    let mut w = Workspace::new(k, blk, theta, &mut buffer).ok_or(OUTSIDE_SUPPORT)?;
-    let mu = &theta[blk.mu_offset..][..k];
-    let mut samples = Vec::with_capacity(blk.group_count * k);
-    let mut z = vec![0.0; k];
-    for g in 0..blk.group_count {
-        w.solve(&blk.data, g, mu);
-        for noise in &mut z {
-            *noise = rng.normal_f64();
-        }
-        w.solve_upper(&mut z);
-        for (z, &mean) in z.iter_mut().zip(w.z.iter()) {
-            *z += mean;
-        }
-        samples.extend(w.coefficients(mu, &z));
-    }
-    if samples.iter().any(|v| !v.is_finite()) {
-        return Err("posterior precision is not finite".into());
-    }
+    let mut work_buf = Vec::new();
+    let mut z_buf = Vec::new();
+    let mut samples = vec![0.0; blk.group_count * blk.feature_dim];
+    reconstruct_mv_block_into(blk, theta, rng, &mut work_buf, &mut z_buf, &mut samples)?;
     Ok(samples)
 }
 
@@ -950,6 +970,47 @@ fn nc_val_grad(
     Ok(-count * (HALF_LN_2PI + ln_sigma) - blk.known_log_scale - ln_det - 0.5 * quad)
 }
 
+/// Draws standardized `z_g = w.z + U^-1 eps` for every group `g` and writes directly into
+/// `out_flat` (`k` contiguous blocks of length `group_count`), reusing scratch buffers.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reconstruct_nc_mv_block_into(
+    blk: &BlockDiagNcMvStats,
+    theta: &[f64],
+    rng: &mut Substream,
+    work_buf: &mut Vec<f64>,
+    mu_buf: &mut Vec<f64>,
+    tau_buf: &mut Vec<f64>,
+    z_buf: &mut Vec<f64>,
+    out_flat: &mut [f64],
+) -> Result<(), String> {
+    let k = blk.feature_dim;
+    let groups = blk.group_count;
+    debug_assert_eq!(out_flat.len(), k * groups);
+    mu_buf.clear();
+    mu_buf.extend(blk.prior_means.iter().map(|p| p.eval(theta)));
+    tau_buf.clear();
+    tau_buf.extend(blk.prior_sds.iter().map(|p| p.eval(theta)));
+    let sigma = blk.obs_sd.eval(theta);
+    work_buf.resize(workspace_len(k), 0.0);
+    let mut w = Workspace::new_diagonal(k, tau_buf, sigma, work_buf).ok_or(OUTSIDE_SUPPORT)?;
+    z_buf.resize(k, 0.0);
+    for g in 0..groups {
+        w.solve(&blk.data, g, mu_buf);
+        for noise in z_buf.iter_mut() {
+            *noise = rng.normal_f64();
+        }
+        w.solve_upper(z_buf);
+        for r in 0..k {
+            let val = w.z[r] + z_buf[r];
+            if !val.is_finite() {
+                return Err("non-centered posterior precision is not finite".into());
+            }
+            out_flat[r * groups + g] = val;
+        }
+    }
+    Ok(())
+}
+
 /// Draws standardized `z_g = w.z + U^-1 eps` for every group `g` and scatters into
 /// one `Vec<f64>` of length `group_count` per eliminated variable `r in 0..K`.
 pub(super) fn reconstruct_nc_mv_block(
@@ -958,28 +1019,25 @@ pub(super) fn reconstruct_nc_mv_block(
     rng: &mut Substream,
 ) -> Result<Vec<Vec<f64>>, String> {
     let k = blk.feature_dim;
-    let mu: Vec<f64> = blk.prior_means.iter().map(|p| p.eval(theta)).collect();
-    let taus: Vec<f64> = blk.prior_sds.iter().map(|p| p.eval(theta)).collect();
-    let sigma = blk.obs_sd.eval(theta);
-    let mut buffer = vec![0.0; workspace_len(k)];
-    let mut w = Workspace::new_diagonal(k, &taus, sigma, &mut buffer).ok_or(OUTSIDE_SUPPORT)?;
-    let mut per_var = vec![Vec::with_capacity(blk.group_count); k];
-    let mut z = vec![0.0; k];
-    for g in 0..blk.group_count {
-        w.solve(&blk.data, g, &mu);
-        for noise in &mut z {
-            *noise = rng.normal_f64();
-        }
-        w.solve_upper(&mut z);
-        for r in 0..k {
-            let val = w.z[r] + z[r];
-            if !val.is_finite() {
-                return Err("non-centered posterior precision is not finite".into());
-            }
-            per_var[r].push(val);
-        }
-    }
-    Ok(per_var)
+    let groups = blk.group_count;
+    let mut work_buf = Vec::new();
+    let mut mu_buf = Vec::new();
+    let mut tau_buf = Vec::new();
+    let mut z_buf = Vec::new();
+    let mut flat = vec![0.0; k * groups];
+    reconstruct_nc_mv_block_into(
+        blk,
+        theta,
+        rng,
+        &mut work_buf,
+        &mut mu_buf,
+        &mut tau_buf,
+        &mut z_buf,
+        &mut flat,
+    )?;
+    Ok((0..k)
+        .map(|r| flat[r * groups..(r + 1) * groups].to_vec())
+        .collect())
 }
 
 /// Conditional mean `m_z(g)` and standardized precision `P_z(g) = U_g^T U_g` of every group `g`.

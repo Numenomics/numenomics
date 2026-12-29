@@ -13,8 +13,8 @@ pub mod native_cascade;
 pub mod stan_lift;
 
 pub use native_cascade::{
-    BenchOutput, CascadeRegime, NativeCascadeSession, NativeRunConfig, NativeRunResult,
-    ParityProbeResult, ReducedPosteriorTarget, audit_normalization_provenance,
+    BenchOutput, CascadeRegime, NativeCascadeSession, NativeFlatRunResult, NativeRunConfig,
+    NativeRunResult, ParityProbeResult, ReducedPosteriorTarget, audit_normalization_provenance,
     load_bound_data_from_file, load_bound_data_from_value,
 };
 

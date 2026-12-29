@@ -35,6 +35,9 @@ rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [[bin]]
 name = "numenomics-worker"
 path = "src/bin/numenomics-worker.rs"
