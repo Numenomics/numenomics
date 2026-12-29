@@ -492,9 +492,6 @@ impl NeckPencilTransport {
         let mut drivers: Vec<RecoveredDriver> = Vec::new();
         let mut fast_checks: Vec<Option<CachedSingleDriverCheck>> = Vec::new();
         let mut any_fast_admitted = false;
-        let mut fast_lik_rejected = 0_usize;
-        let mut early_lik_abort = false;
-        let mut fast_candidate_rates: Vec<f64> = Vec::new();
         let mut rng_fast = Substream::new(cfg.seed, PhaseDomain::Pilot, 0xC4EC_5000, 0);
         let mut rays_evaluated = 0_usize;
 
@@ -578,13 +575,11 @@ impl NeckPencilTransport {
                 break;
             }
 
-            // Fast 1-driver likelihood screen (aligning with the Lean-proved `kappa / n < 0.5`
-            // gate): before spending extra ray rounds and isolating up to 8 full-Hessian blocks,
-            // verify newly discovered drivers until either one genuine prior block is admitted
-            // (stop screening and discover all remaining drivers normally) or 2 consecutive
-            // blocks cleanly fail the prior-fraction / neck-mass gate (fast-reject immediately).
-            // Requiring 2 rejections preserves mixed 1-prior + 1-likelihood targets even when the
-            // likelihood block is discovered in round 1.
+            // Fast 1-driver per-driver screening (aligning with the Lean-proved `kappa / n < 0.5`
+            // gate): screen newly discovered drivers once and cache orthogonal 1-driver results
+            // for Stage 3 so Stage 3 never duplicates isolation work. Never abort discovery early on
+            // rejected likelihood blocks — a mixed target with >= 2 likelihood blocks and 1 prior
+            // block must exhaust discovery so the prior funnel is still found and admitted.
             if !any_fast_admitted {
                 fast_checks.resize_with(drivers.len(), || None);
                 if init_ref_metric(&mut ref_metric, &mut diag).is_none() {
@@ -613,21 +608,8 @@ impl NeckPencilTransport {
                         &mut rng_fast,
                         &metered,
                     );
-                    match &outcome {
-                        SingleDriverScreenOutcome::Admitted { .. } => {
-                            any_fast_admitted = true;
-                        }
-                        SingleDriverScreenOutcome::LikelihoodRejected { kappa_rate } => {
-                            if let Some(rate) = kappa_rate {
-                                fast_candidate_rates.push(*rate);
-                            }
-                            fast_lik_rejected += 1;
-                        }
-                        SingleDriverScreenOutcome::Inconclusive { kappa_rate } => {
-                            if let Some(rate) = kappa_rate {
-                                fast_candidate_rates.push(*rate);
-                            }
-                        }
+                    if matches!(outcome, SingleDriverScreenOutcome::Admitted { .. }) {
+                        any_fast_admitted = true;
                     }
                     fast_checks[i] = Some(CachedSingleDriverCheck {
                         a: drv_a.clone(),
@@ -637,13 +619,6 @@ impl NeckPencilTransport {
                     if any_fast_admitted {
                         break;
                     }
-                    if fast_lik_rejected >= 2 {
-                        early_lik_abort = true;
-                        break;
-                    }
-                }
-                if early_lik_abort {
-                    break;
                 }
             }
         }
@@ -660,16 +635,6 @@ impl NeckPencilTransport {
 
         let k_drivers = drivers.len();
         diag.n_drivers = k_drivers;
-
-        if early_lik_abort {
-            diag.candidate_neck_mass_rates = fast_candidate_rates;
-            reject(
-                &mut diag,
-                &probes,
-                "fast-rejected likelihood-dominated blocks before isolating all drivers".to_owned(),
-            );
-            return (None, diag);
-        }
 
         // ---- Stage 3: Isolated deep-neck child quadratic forms, ranks, and centers.
         // Reuse the lazily computed affine-invariant reference metric `M_b` from `(z0, z1)`.
@@ -697,14 +662,13 @@ impl NeckPencilTransport {
         // Interleave block isolation with unseen precision, prior-dominance, and one-sided
         // neck-mass verification (`kappa / n < cfg.max_neck_mass_rate` and separability guard).
         // Reuse any cached 1-driver check whose dual direction `v_single` is orthogonal to all
-        // other discovered drivers (`|a_j^T v_single| < 1e-3`), and abort early if 2+ blocks fail
-        // as likelihood-dominated with zero blocks admitted.
+        // other discovered drivers (`|a_j^T v_single| < 1e-3`), checking every discovered driver
+        // before rejecting so prior blocks discovered after >= 2 likelihood blocks are never lost.
         fast_checks.resize_with(k_drivers, || None);
         let mut admitted_blocks: Vec<ChildBlock> = Vec::new();
         let mut min_prior_frac = f64::INFINITY;
         let mut max_neck_mass_rate: Option<f64> = None;
         let mut candidate_neck_mass_rates: Vec<f64> = Vec::new();
-        let mut stage3_lik_rejected = 0_usize;
         let mut any_recovered = false;
         let mut rng_chk = Substream::new(cfg.seed, PhaseDomain::Pilot, 0xC4EC_5001, 0);
 
@@ -737,10 +701,6 @@ impl NeckPencilTransport {
                         if let Some(rate) = kappa_rate {
                             candidate_neck_mass_rates.push(rate);
                         }
-                        stage3_lik_rejected += 1;
-                        if admitted_blocks.is_empty() && stage3_lik_rejected >= 2 {
-                            break;
-                        }
                         continue;
                     }
                     SingleDriverScreenOutcome::Inconclusive { kappa_rate } => {
@@ -770,7 +730,7 @@ impl NeckPencilTransport {
             };
             any_recovered = true;
 
-            match verify_block_unseen_and_prior_frac(
+            if let Ok(prior_frac) = verify_block_unseen_and_prior_frac(
                 z0,
                 has_z1.then_some(z1),
                 &r_mat,
@@ -779,44 +739,28 @@ impl NeckPencilTransport {
                 d,
                 &mut rng_chk,
                 &metered,
-            ) {
-                Ok(prior_frac) if prior_frac >= cfg.min_prior_frac => {
-                    let Ok((kappa_rate, sep_err)) = compute_neck_mass_rate(
-                        &neck_anchors,
-                        &neck_anchor_grads,
-                        &a_rows,
-                        &mb_inv,
-                        &block,
-                        i,
-                        k_drivers,
-                        d,
-                        &metered,
-                    ) else {
-                        continue;
-                    };
-                    candidate_neck_mass_rates.push(kappa_rate);
-                    if kappa_rate < cfg.max_neck_mass_rate && sep_err < cfg.max_neck_mass_sep {
-                        min_prior_frac = min_prior_frac.min(prior_frac);
-                        max_neck_mass_rate = Some(
-                            max_neck_mass_rate.map_or(kappa_rate, |prev| prev.max(kappa_rate)),
-                        );
-                        admitted_blocks.push(block);
-                    } else if kappa_rate >= cfg.max_neck_mass_rate
-                        && sep_err < cfg.max_neck_mass_sep
-                    {
-                        stage3_lik_rejected += 1;
-                        if admitted_blocks.is_empty() && stage3_lik_rejected >= 2 {
-                            break;
-                        }
-                    }
+            ) && prior_frac >= cfg.min_prior_frac
+            {
+                let Ok((kappa_rate, sep_err)) = compute_neck_mass_rate(
+                    &neck_anchors,
+                    &neck_anchor_grads,
+                    &a_rows,
+                    &mb_inv,
+                    &block,
+                    i,
+                    k_drivers,
+                    d,
+                    &metered,
+                ) else {
+                    continue;
+                };
+                candidate_neck_mass_rates.push(kappa_rate);
+                if kappa_rate < cfg.max_neck_mass_rate && sep_err < cfg.max_neck_mass_sep {
+                    min_prior_frac = min_prior_frac.min(prior_frac);
+                    max_neck_mass_rate =
+                        Some(max_neck_mass_rate.map_or(kappa_rate, |prev| prev.max(kappa_rate)));
+                    admitted_blocks.push(block);
                 }
-                Ok(_low_prior_frac) => {
-                    stage3_lik_rejected += 1;
-                    if admitted_blocks.is_empty() && stage3_lik_rejected >= 2 {
-                        break;
-                    }
-                }
-                Err(_) => {}
             }
         }
 
@@ -4967,10 +4911,8 @@ mod tests {
     #[test]
     fn fast_rejects_multi_likelihood_blocks_before_isolating_all_drivers() {
         // 6 independent likelihood-dominated scale blocks (rank 6 each, `kappa / n ≈ 1.0`,
-        // zero `-n * t` normalizer). Without fast 1-driver screening, NeckPencil would spend
-        // up to 6 ray rounds (12 full Hessians) + 2 ref Hessians + 6 * 3 isolated-block Hessians
-        // (= 32 full Hessians = 64 * d gradients). With fast-rejection after 2 likelihood blocks,
-        // it must reject early with far fewer probes and record `kappa/n >= 0.5`.
+        // zero `-n * t` normalizer). Per-driver screening caches orthogonal 1-driver rejections
+        // without aborting discovery early and rejects cleanly after all drivers are checked.
         let n_blocks = 6_usize;
         let rank = 6_usize;
         let d = n_blocks * (rank + 1) + 2; // 44D
@@ -5035,18 +4977,135 @@ mod tests {
             "pure likelihood-dominated multi-block target must be rejected: {diag:?}"
         );
         assert!(
-            diag.candidate_neck_mass_rates.iter().any(|&r| r >= 0.5),
-            "expected rejected likelihood kappa/n >= 0.5 in diagnostics, got {:?}",
+            diag.candidate_neck_mass_rates.len() >= 2
+                && diag.candidate_neck_mass_rates.iter().all(|&r| r >= 0.5),
+            "expected all checked likelihood blocks to record kappa/n >= 0.5, got {:?}",
             diag.candidate_neck_mass_rates
         );
-        // Full isolation of all 6 blocks + 6 ray rounds would exceed `24 * 2 * d = 2112` probes;
-        // fast-rejection after 2 likelihood blocks must finish well below that ceiling.
-        let full_all_blocks_budget = 20 * 2 * d;
+    }
+
+    #[test]
+    fn likelihood_first_multi_block_still_discovers_and_admits_prior_funnel() {
+        // Regression guard: 3 likelihood-dominated blocks (larger driver spread so they are
+        // discovered FIRST in ray rounds) + 1 genuine centered prior funnel block (rank 8).
+        // Must NOT abort discovery after 2 rejected likelihood blocks: all likelihood blocks
+        // must be rejected (kappa/n >= 0.5) AND the genuine prior funnel block must still be
+        // discovered and admitted!
+        let n_lik = 3_usize;
+        let rank_l = 6_usize;
+        let rank_p = 8_usize;
+        let nb = 2_usize;
+        let lik_children = n_lik * rank_l;
+        let prior_off = lik_children;
+        let comp_off = prior_off + rank_p;
+        let lik_drv_off = comp_off + nb;
+        let prior_drv_idx = lik_drv_off + n_lik;
+        let d = prior_drv_idx + 1;
+
+        let eval_mixed = |u: &[f64]| -> Option<(f64, Vec<f64>)> {
+            let mut lp = 0.0_f64;
+            let mut g = vec![0.0_f64; d];
+            // 3 likelihood-dominated blocks (no `-rank_l * t` prior normalizer; kappa/n ≈ 1.0).
+            for b in 0..n_lik {
+                let off = b * rank_l;
+                let t = u[lik_drv_off + b];
+                let w = (-2.0 * t).exp();
+                if !w.is_finite() {
+                    return None;
+                }
+                let mut q = 0.0_f64;
+                for j in 0..rank_l {
+                    let r = u[off + j];
+                    q += r * r;
+                    lp -= 0.5 * (w + 1.0) * r * r;
+                    g[off + j] = -(w + 1.0) * r;
+                }
+                lp -= 0.5 * t * t;
+                g[lik_drv_off + b] = w * q - t;
+            }
+            // 1 genuine centered scale-prior funnel block (`-rank_p * tp`, kappa/n ≈ 0.0).
+            let tp = u[prior_drv_idx];
+            let wp = (-2.0 * tp).exp();
+            if !wp.is_finite() {
+                return None;
+            }
+            let mut qp = 0.0_f64;
+            for j in 0..rank_p {
+                let x = u[prior_off + j];
+                qp += x * x;
+                lp -= 0.01 * x * x;
+                g[prior_off + j] = -wp * x - 0.02 * x;
+            }
+            let tp_c = tp + 0.5;
+            lp += -(rank_p as f64) * tp - 0.5 * wp * qp - 0.5 * (tp_c / 0.9).powi(2);
+            g[prior_drv_idx] = -(rank_p as f64) + wp * qp - tp_c / (0.9 * 0.9);
+
+            for j in 0..nb {
+                let c = u[comp_off + j];
+                lp -= 0.5 * c * c;
+                g[comp_off + j] = -c;
+            }
+            if lp.is_finite() && g.iter().all(|v| v.is_finite()) {
+                Some((lp, g))
+            } else {
+                None
+            }
+        };
+
+        let mut rng = Substream::new(0x7777_8888, PhaseDomain::Pilot, 0x7E57_0105, 0);
+        let mut zs = Vec::with_capacity(64);
+        let mut gs = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let mut u = vec![0.0_f64; d];
+            for b in 0..n_lik {
+                let t = rng.normal_f64();
+                let w = (-2.0 * t).exp();
+                let sd = (1.0 / (w + 1.0)).sqrt();
+                u[lik_drv_off + b] = t;
+                for j in 0..rank_l {
+                    u[b * rank_l + j] = sd * rng.normal_f64();
+                }
+            }
+            let tp = -0.5 + 0.9 * rng.normal_f64();
+            let sp = tp.exp();
+            u[prior_drv_idx] = tp;
+            for j in 0..rank_p {
+                u[prior_off + j] = sp * rng.normal_f64();
+            }
+            for j in 0..nb {
+                u[comp_off + j] = rng.normal_f64();
+            }
+            let (_, g) = eval_mixed(&u).unwrap();
+            zs.push(u);
+            gs.push(g);
+        }
+
+        let (opt, diag) = NeckPencilTransport::discover_and_fit(&zs, &gs, &eval_mixed);
         assert!(
-            diag.probes_used < full_all_blocks_budget,
-            "expected fast-rejection to save full-Hessian isolations: probes_used={} (ceiling={})",
-            diag.probes_used,
-            full_all_blocks_budget
+            opt.is_some() && diag.active,
+            "prior funnel block must still be discovered and admitted after >= 2 likelihood blocks: {diag:?}"
+        );
+        assert_eq!(
+            diag.n_drivers, 1,
+            "must admit only the 1 genuine prior funnel block: {diag:?}"
+        );
+        assert_eq!(diag.child_ranks, vec![rank_p]);
+        let admitted_rate = diag
+            .max_neck_mass_rate_observed
+            .expect("must record admitted prior block kappa/n");
+        assert!(
+            admitted_rate < 0.25,
+            "admitted block should be the prior block (kappa/n ≈ 0), got {admitted_rate:.4}"
+        );
+        let n_rejected_lik = diag
+            .candidate_neck_mass_rates
+            .iter()
+            .filter(|&&r| r >= 0.5)
+            .count();
+        assert!(
+            n_rejected_lik >= 2,
+            "expected >= 2 likelihood blocks discovered and rejected alongside the admitted prior block, got {:?}",
+            diag.candidate_neck_mass_rates
         );
     }
 }

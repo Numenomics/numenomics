@@ -475,13 +475,15 @@ fn select_schur_block(mg: &ModelGraph, max_colors: usize) -> Option<&CertifiedSc
 /// Woodbury evaluation exceeds Pass-1 non-centering at larger `N`).
 const WOODBURY_FUNNEL_PREFER_PASS1_MIN_N: usize = 32;
 
-/// Purely static graph/dimension check: does Pass-1 `funnel_edges` (when enabled and valid in
-/// the current peel frame) already cover every scale-varying eliminable coordinate of `block`?
+/// Purely static graph/dimension check: does Pass-1 `funnel_edges` (when enabled, valid in
+/// the current peel frame, and compilable by [`numenomics_ir::FunnelMap::compile`]) already
+/// cover every scale-varying eliminable coordinate of `block`?
 ///
 /// Fixed-scale Gaussian coordinates (e.g. an intercept `alpha ~ N(0, 2^2)` whose
 /// `prior_var_expr` has `deps.is_empty()`) carry no funnel geometry and require no funnel edge,
 /// while requiring `covered_count > 0` ensures pure fixed-scale linear regressions still use
-/// Woodbury.
+/// Woodbury. Verifying `FunnelMap::compile` matches `StructuralPulledTarget` (`whitebox.rs`)
+/// so Woodbury is never skipped when non-triangular/invalid funnel edges would be dropped.
 fn woodbury_elim_covered_by_pass1_funnels(
     mg: &ModelGraph,
     block: &WoodburyLinearBlock,
@@ -491,11 +493,23 @@ fn woodbury_elim_covered_by_pass1_funnels(
     if !enable_whitebox_funnel || mg.funnel_edges.is_empty() {
         return false;
     }
+    let active_edges: Vec<numenomics_ir::StructuralFunnelEdge> = mg
+        .funnel_edges
+        .iter()
+        .filter(|edge| {
+            has_affine_peel
+                || !(edge.requires_affine_peel
+                    || mg.requires_affine_peel
+                    || mg.affine_peel.is_some())
+        })
+        .cloned()
+        .collect();
+    if active_edges.is_empty() {
+        return false;
+    }
     let mut covered = vec![false; mg.dim];
-    for edge in &mg.funnel_edges {
-        let edge_ok = has_affine_peel
-            || !(edge.requires_affine_peel || mg.requires_affine_peel || mg.affine_peel.is_some());
-        if edge_ok && edge.child < mg.dim {
+    for edge in &active_edges {
+        if edge.child < mg.dim {
             covered[edge.child] = true;
         }
     }
@@ -516,7 +530,11 @@ fn woodbury_elim_covered_by_pass1_funnels(
             }
         }
     }
-    covered_count > 0
+    if covered_count == 0 {
+        return false;
+    }
+    let alpha = vec![1.0; active_edges.len()];
+    numenomics_ir::FunnelMap::compile(&active_edges, &alpha, mg.dim).is_ok()
 }
 
 /// Select the highest-value certified Woodbury low-rank regression block (`N < P <= 256`).
@@ -7402,6 +7420,18 @@ mod tests {
         assert!(
             select_woodbury_block(&mg_peel_edges, true, true).is_none(),
             "active peel-dependent funnel edges must defer N=80 Woodbury to Pass-1"
+        );
+
+        // Non-triangular / cyclic funnel_edges that fail `FunnelMap::compile` must NOT skip
+        // Woodbury (matching `StructuralPulledTarget`, which drops all edges on compile failure).
+        let mut mg_cyclic = make_mg(80, 120, true, false, false);
+        mg_cyclic.funnel_edges[0].parents = vec![1];
+        mg_cyclic.funnel_edges[0].log_scale_expr = CompiledScalarExpr::from_expr(&Expr::slot(1));
+        mg_cyclic.funnel_edges[1].parents = vec![0];
+        mg_cyclic.funnel_edges[1].log_scale_expr = CompiledScalarExpr::from_expr(&Expr::slot(0));
+        assert!(
+            select_woodbury_block(&mg_cyclic, true, false).is_some(),
+            "cyclic funnel_edges failing FunnelMap::compile must keep Woodbury eligible"
         );
     }
 }
