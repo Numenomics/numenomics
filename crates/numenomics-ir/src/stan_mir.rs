@@ -294,7 +294,52 @@ enum Kind {
     Vector,
     RowVector,
     Matrix,
-    Array,
+    Array(Element),
+}
+
+/// The trailing dimensions of a Stan array belong to its element. All preceding
+/// dimensions are array axes, including for nested `SArray` declarations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Element {
+    Scalar,
+    Vector,
+    RowVector,
+    Matrix,
+}
+
+impl Kind {
+    fn array_of(self) -> Self {
+        Self::Array(match self {
+            Self::Scalar => Element::Scalar,
+            Self::Vector => Element::Vector,
+            Self::RowVector => Element::RowVector,
+            Self::Matrix => Element::Matrix,
+            Self::Array(element) => element,
+        })
+    }
+
+    fn indexed(self, kept: &[bool]) -> IrResult<Self> {
+        let (element, rank) = match self {
+            Self::Scalar => return Err(unsupported("indexing a scalar")),
+            Self::Array(Element::Scalar) => (Self::Scalar, 0),
+            Self::Array(Element::Vector) | Self::Vector => (Self::Vector, 1),
+            Self::Array(Element::RowVector) | Self::RowVector => (Self::RowVector, 1),
+            Self::Array(Element::Matrix) | Self::Matrix => (Self::Matrix, 2),
+        };
+        let (outer, inner) = kept.split_at(kept.len() - rank);
+        let selected = match inner {
+            [true, true] => Self::Matrix,
+            [false, true] => Self::RowVector,
+            [true, false] => Self::Vector,
+            [true] => element,
+            _ => Self::Scalar,
+        };
+        Ok(if outer.contains(&true) {
+            selected.array_of()
+        } else {
+            selected
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -422,7 +467,7 @@ impl Tensor {
 }
 
 fn offset_of(kind: Kind, shape: &[usize], idx: &[usize]) -> usize {
-    if kind == Kind::Array {
+    if matches!(kind, Kind::Array(_)) {
         idx.iter().zip(shape).fold(0, |acc, (&i, &s)| acc * s + i)
     } else {
         let mut off = 0;
@@ -516,45 +561,22 @@ fn positions(t: &Tensor, sels: &[Sel]) -> IrResult<(Vec<usize>, Kind, Vec<usize>
         .filter(|&d| kept[d])
         .map(|d| lists[d].len())
         .collect();
-    let kind = match t.kind {
-        Kind::Scalar => return Err(unsupported("indexing a scalar")),
-        Kind::Array => {
-            if shape.is_empty() {
-                Kind::Scalar
-            } else {
-                Kind::Array
-            }
-        }
-        Kind::Vector | Kind::RowVector => {
-            if kept[0] {
-                t.kind
-            } else {
-                Kind::Scalar
-            }
-        }
-        Kind::Matrix => match (kept[0], kept[1]) {
-            (true, true) => Kind::Matrix,
-            (false, true) => Kind::RowVector,
-            (true, false) => Kind::Vector,
-            (false, false) => Kind::Scalar,
-        },
-    };
+    let kind = t.kind.indexed(&kept)?;
     let total: usize = lists.iter().map(Vec::len).product();
     let mut out = Vec::with_capacity(total);
     let mut counter = vec![0usize; nd];
-    let row_major = kind == Kind::Array;
+    // A selected matrix is column-major even when its source array is row-major.
+    let mut order: Vec<_> = (0..nd).collect();
+    if matches!(kind, Kind::Array(_)) {
+        order.reverse();
+    }
     let mut src = vec![0usize; nd];
     for _ in 0..total {
         for d in 0..nd {
             src[d] = lists[d][counter[d]];
         }
         out.push(offset_of(t.kind, &t.shape, &src));
-        let order: Vec<usize> = if row_major {
-            (0..nd).rev().collect()
-        } else {
-            (0..nd).collect()
-        };
-        for d in order {
+        for &d in &order {
             counter[d] += 1;
             if counter[d] < lists[d].len() {
                 break;
@@ -1538,6 +1560,9 @@ struct Exec {
     density: Option<DensityBuilder>,
     /// Number of factors added to [`Self::density`] in [`Self::density_only`] mode.
     density_factors: usize,
+    /// Simplex values and their log probabilities before exponentiation, for
+    /// Dirichlet priors even when a probability would underflow.
+    simplex_logs: Vec<(Vec<Expr>, Vec<Expr>)>,
     scopes: Vec<Scope>,
     inputs: BTreeMap<String, Sexp>,
     user_fns: BTreeMap<String, UserFnEntry>,
@@ -1722,6 +1747,7 @@ impl Exec {
             density_only: false,
             density: None,
             density_factors: 0,
+            simplex_logs: Vec::new(),
             scopes: vec![BTreeMap::new()],
             inputs: BTreeMap::new(),
             user_fns: BTreeMap::new(),
@@ -2114,12 +2140,12 @@ impl Exec {
                 Ok((Kind::Matrix, vec![r, c], false))
             }
             Some("SArray") => {
-                let (_, inner, int) =
+                let (element, inner, int) =
                     self.sized_type(l.get(1).ok_or_else(|| unsupported("SArray"))?)?;
                 let n = dim(self, l.get(2))?;
                 let mut shape = vec![n];
                 shape.extend(inner);
-                Ok((Kind::Array, shape, int))
+                Ok((element.array_of(), shape, int))
             }
             _ => Err(unsupported(format!("type {}", t.show()))),
         }
@@ -2290,10 +2316,23 @@ impl Exec {
             let id = self.graph.add_block(name.clone(), ty, &shape, replicated)?;
             let off = self.graph.blocks()[id.0].con_offset;
             let n: usize = shape.iter().product();
+            // Stan reads each parameter matrix column-major, while an array stores
+            // all axes row-major until indexing extracts a standalone matrix.
+            let data = if kind == Kind::Array(Element::Matrix) {
+                let (r, c) = (shape[shape.len() - 2], shape[shape.len() - 1]);
+                (0..n)
+                    .map(|i| {
+                        let base = i - i % (r * c);
+                        Expr::Slot(off + base + i % c * r + (i - base) / c)
+                    })
+                    .collect()
+            } else {
+                (off..off + n).map(Expr::Slot).collect()
+            };
             let t = Tensor {
                 kind,
                 shape,
-                data: (off..off + n).map(Expr::Slot).collect(),
+                data,
                 int: false,
             };
             self.param_vals.insert(name.clone(), t);
@@ -3262,7 +3301,7 @@ impl Exec {
                                 }
                                 let int = vals.iter().all(|v| v.int);
                                 let kind = if which == "FnMakeArray" {
-                                    Kind::Array
+                                    Kind::Array(Element::Scalar)
                                 } else {
                                     Kind::RowVector
                                 };
@@ -3853,7 +3892,7 @@ impl Exec {
                 }
                 (cols, Box::new(move |i, j| i + rows * j))
             }
-            Kind::Array if theta.shape.len() == 2 => {
+            Kind::Array(_) if theta.shape.len() == 2 => {
                 let (rows, cols) = (theta.shape[0], theta.shape[1]);
                 if rows != n_trials {
                     return Err(IrError::Data(format!(
@@ -3862,7 +3901,7 @@ impl Exec {
                 }
                 (cols, Box::new(move |i, j| i * cols + j))
             }
-            Kind::Vector | Kind::RowVector | Kind::Array => {
+            Kind::Vector | Kind::RowVector | Kind::Array(_) => {
                 // One shared category vector for all trials.
                 (theta.numel(), Box::new(move |_i, j| j))
             }
@@ -4553,7 +4592,7 @@ fn stack(array: bool, parts: &[Tensor]) -> IrResult<Tensor> {
             _ => Ok(p.data.clone()),
         };
         return Ok(Tensor {
-            kind: Kind::Array,
+            kind: first.kind.array_of(),
             shape: [&[parts.len()], &first.shape[..]].concat(),
             data: parts
                 .iter()
@@ -4692,7 +4731,7 @@ fn transpose(a: &Tensor) -> IrResult<Tensor> {
                 int: a.int,
             })
         }
-        Kind::Array => Err(unsupported("transpose of an array")),
+        Kind::Array(_) => Err(unsupported("transpose of an array")),
     }
 }
 
@@ -4915,7 +4954,11 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
         "dims" => {
             #[allow(clippy::cast_precision_loss)]
             let dims = arg(0)?.shape.iter().map(|&n| Expr::Const(n as f64));
-            Ok(Tensor::vector(Kind::Array, dims.collect(), true))
+            Ok(Tensor::vector(
+                Kind::Array(Element::Scalar),
+                dims.collect(),
+                true,
+            ))
         }
         "prod" => {
             let t = arg(0)?;
@@ -4967,13 +5010,13 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
             let kind = match name {
                 "to_vector" => Kind::Vector,
                 "to_row_vector" => Kind::RowVector,
-                _ => Kind::Array,
+                _ => Kind::Array(Element::Scalar),
             };
             // to_array_1d of a matrix is column-major as well; arrays are already row-major.
             Ok(Tensor::vector(
                 kind,
                 t.data.clone(),
-                t.int && kind == Kind::Array,
+                t.int && matches!(kind, Kind::Array(_)),
             ))
         }
         "rep_vector" | "rep_row_vector" | "rep_array" => {
@@ -4986,12 +5029,12 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
             let kind = match name {
                 "rep_vector" => Kind::Vector,
                 "rep_row_vector" => Kind::RowVector,
-                _ => Kind::Array,
+                _ => Kind::Array(Element::Scalar),
             };
             Ok(Tensor::vector(
                 kind,
                 vec![x.data[0].clone(); n],
-                x.int && kind == Kind::Array,
+                x.int && matches!(kind, Kind::Array(_)),
             ))
         }
         "to_matrix" => {
@@ -5017,7 +5060,7 @@ fn stanlib(name: &str, v: &[Tensor]) -> IrResult<Tensor> {
                 let shape = match t.kind {
                     Kind::Matrix => t.shape.clone(),
                     Kind::RowVector => vec![1, t.numel()],
-                    Kind::Vector | Kind::Array => vec![t.numel(), 1],
+                    Kind::Vector | Kind::Array(_) => vec![t.numel(), 1],
                     Kind::Scalar => return Err(unsupported("to_matrix of a scalar")),
                 };
                 Ok(Tensor {
@@ -6009,6 +6052,97 @@ mod tests {
     }
 
     #[test]
+    fn array_indices_preserve_element_axes_and_orientation() {
+        let mut ex = Exec::new();
+        for (ty, kind) in [
+            ("(SVector AoS (Lit Int 3))", Kind::Vector),
+            ("(SRowVector AoS (Lit Int 3))", Kind::RowVector),
+            ("(SMatrix AoS (Lit Int 2) (Lit Int 3))", Kind::Matrix),
+            ("(SArray SReal (Lit Int 3))", Kind::Array(Element::Scalar)),
+        ] {
+            let ty =
+                Sexp::parse(&format!("(SArray (SArray {ty} (Lit Int 4)) (Lit Int 2))")).unwrap();
+            let (array, shape, int) = ex.sized_type(&ty).unwrap();
+            let t = Tensor::zeros(array, shape, int);
+            let one = Sel::One(1);
+            let (_, slice, dims) = positions(&t, &[one.clone(), Sel::Many(vec![3, 0])]).unwrap();
+            assert_eq!(slice, kind.array_of());
+            assert_eq!(dims[0], 2);
+            let (pos, element, dims) = positions(&t, &[one.clone(), one.clone()]).unwrap();
+            assert_eq!(element, kind);
+            assert_eq!(dims, t.shape[2..]);
+            if kind == Kind::Matrix {
+                assert_eq!(pos, [30, 33, 31, 34, 32, 35]);
+                let (_, rows, _) = positions(&t, &[Sel::All, one.clone(), one.clone()]).unwrap();
+                assert_eq!(rows, Kind::RowVector.array_of());
+                let (_, col, _) =
+                    positions(&t, &[one.clone(), one.clone(), Sel::All, one]).unwrap();
+                assert_eq!(col, Kind::Vector);
+            }
+        }
+    }
+
+    #[test]
+    fn matrix_array_literals_round_trip_through_indexing() {
+        let matrix = Tensor {
+            kind: Kind::Matrix,
+            shape: vec![2, 3],
+            data: (0..6).map(Expr::Slot).collect(),
+            int: false,
+        };
+        let array = stack(true, &[matrix.clone(), matrix.clone()]).unwrap();
+        let (pos, kind, shape) = positions(&array, &[Sel::One(1)]).unwrap();
+        assert_eq!((kind, shape), (Kind::Matrix, matrix.shape));
+        assert_eq!(
+            pos.into_iter()
+                .map(|i| array.data[i].clone())
+                .collect::<Vec<_>>(),
+            matrix.data
+        );
+    }
+
+    #[test]
+    fn array_parameters_preserve_stan_matrix_layout_and_linear_algebra() {
+        // Nested array[2, 3] matrix[2, 3]: each 2x3 matrix is column-major in Stan slots
+        // (6 consecutive slots per matrix), stored row-major inside the array, and
+        // extracted back to column-major Kind::Matrix on indexing.
+        let mut ex = Exec::new();
+        let cst = Sexp::parse(
+            "(SArray (SArray (SMatrix AoS (Lit Int 2) (Lit Int 3)) (Lit Int 3)) (Lit Int 2))",
+        )
+        .unwrap();
+        let id = Sexp::Atom("Identity".into());
+        ex.bind_parameters(&[("W".into(), cst.clone(), cst, id)])
+            .unwrap();
+        let w = ex.param_vals["W"].clone();
+        assert_eq!(w.kind, Kind::Array(Element::Matrix));
+        assert_eq!(w.shape, vec![2, 3, 2, 3]);
+        for m0 in 0..2 {
+            for m1 in 0..3 {
+                let (pos, kind, shape) = positions(&w, &[Sel::One(m0), Sel::One(m1)]).unwrap();
+                assert_eq!((kind, shape), (Kind::Matrix, vec![2, 3]));
+                let base = (m0 * 3 + m1) * 6;
+                let got: Vec<Expr> = pos.into_iter().map(|i| w.data[i].clone()).collect();
+                let want: Vec<Expr> = (base..base + 6).map(Expr::Slot).collect();
+                assert_eq!(got, want, "slot mismatch at W[{m0}, {m1}]");
+
+                // Extracted matrix supports transpose and matmul cleanly.
+                let mat = Tensor {
+                    kind,
+                    shape: vec![2, 3],
+                    data: got,
+                    int: false,
+                };
+                let mt = transpose(&mat).unwrap();
+                assert_eq!((mt.kind, mt.shape), (Kind::Matrix, vec![3, 2]));
+                let v = consts(Kind::Vector, &[1.0, 2.0, 3.0]);
+                let mv = matmul(&mat, &v).unwrap();
+                assert_eq!((mv.kind, mv.shape), (Kind::Vector, vec![2]));
+            }
+        }
+    }
+
+    #[test]
     fn expression_lpdfs_match_closed_forms() {
         let slots = [0.7, -0.2, 1.3, 2.5];
         let at = |t: &Tensor| t.data[0].eval_f64(&|s| slots[s]);
@@ -6222,7 +6356,12 @@ mod tests {
         let (mut ex, p) = glm_exec(k);
         let (x, xr) = design(n, k);
         let ys = [1.0, 0.0, 0.0, 1.0, 1.0];
-        let vals = [consts(Kind::Array, &ys), x, p[0].clone(), p[1].clone()];
+        let vals = [
+            consts(Kind::Array(Element::Scalar), &ys),
+            x,
+            p[0].clone(),
+            p[1].clone(),
+        ];
         ex.distribution("bernoulli_logit_glm", &vals, 3).unwrap();
         assert_eq!(ex.graph.factors().len(), n);
         let theta = [0.2, -0.7, 1.1, 0.0];
@@ -6240,7 +6379,7 @@ mod tests {
         assert!((lp - want).abs() < 1e-12, "{lp} vs {want}");
         let (mut ex, p) = glm_exec(k);
         let vals = [
-            consts(Kind::Array, &[2.0; 5]),
+            consts(Kind::Array(Element::Scalar), &[2.0; 5]),
             design(n, k).0,
             p[0].clone(),
             p[1].clone(),

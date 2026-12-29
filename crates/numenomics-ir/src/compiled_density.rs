@@ -1192,6 +1192,71 @@ impl DensityBuilder {
                     self.term(lq, nf - yf);
                 }
             }
+            FactorKind::CategoricalLogit { k, n_cat } => {
+                if *n_cat == 0 || a.len() != *n_cat || *k == 0 || *k > *n_cat {
+                    return Err("invalid categorical_logit arguments".into());
+                }
+                self.term(a[*k - 1], 1.0);
+                let lse = a
+                    .iter()
+                    .copied()
+                    .reduce(|acc, x| self.bin(BinOp::LogAddExp, acc, x))
+                    .expect("n_cat > 0");
+                self.term(lse, -1.0);
+            }
+            FactorKind::Categorical { k, n_cat } => {
+                if *n_cat == 0 || a.len() != *n_cat || *k == 0 || *k > *n_cat {
+                    return Err("invalid categorical arguments".into());
+                }
+                self.require(a[*k - 1], POSITIVE, "probability")?;
+                let lp = self.un(UnOp::Ln, a[*k - 1]);
+                self.term(lp, 1.0);
+            }
+            FactorKind::MultinomialLogit { counts } => {
+                if counts.is_empty() || a.len() != counts.len() {
+                    return Err("invalid multinomial_logit arguments".into());
+                }
+                let total: u64 = counts.iter().sum();
+                #[allow(clippy::cast_precision_loss)]
+                let mut offset = special::lgamma(total as f64 + 1.0);
+                for (&c, &eta) in counts.iter().zip(a) {
+                    if c > 0 {
+                        #[allow(clippy::cast_precision_loss)]
+                        let cf = c as f64;
+                        offset -= special::lgamma(cf + 1.0);
+                        self.term(eta, cf);
+                    }
+                }
+                self.offset += offset;
+                if total > 0 {
+                    let lse = a
+                        .iter()
+                        .copied()
+                        .reduce(|acc, x| self.bin(BinOp::LogAddExp, acc, x))
+                        .expect("non-empty counts");
+                    #[allow(clippy::cast_precision_loss)]
+                    self.term(lse, -(total as f64));
+                }
+            }
+            FactorKind::Multinomial { counts } => {
+                if counts.is_empty() || a.len() != counts.len() {
+                    return Err("invalid multinomial arguments".into());
+                }
+                let total: u64 = counts.iter().sum();
+                #[allow(clippy::cast_precision_loss)]
+                let mut offset = special::lgamma(total as f64 + 1.0);
+                for (&c, &p) in counts.iter().zip(a) {
+                    if c > 0 {
+                        #[allow(clippy::cast_precision_loss)]
+                        let cf = c as f64;
+                        self.require(p, POSITIVE, "probability")?;
+                        offset -= special::lgamma(cf + 1.0);
+                        let lp = self.un(UnOp::Ln, p);
+                        self.term(lp, cf);
+                    }
+                }
+                self.offset += offset;
+            }
             FactorKind::LogBarrier { n } => {
                 let l = self.un(UnOp::Ln, a[0]);
                 self.term(l, *n);
