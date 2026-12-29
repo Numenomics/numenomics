@@ -328,7 +328,7 @@ fn direct_ir_unknown_kernel_rejected_by_check_model() {
 
 #[test]
 fn chained_cens_and_weight_modifiers_roundtrip_parity_and_fd() {
-    let src = "model weighted_survival[NObs, NCens](\n    t_obs: real[NObs],\n    w_obs: real[NObs],\n    t_cens: real[NCens],\n    w_cens: real[NCens]\n) {\n    rate: positive ~ gamma(2.0, 1.0)\n    plate i in NObs {\n        observe t_obs[i] ~ exponential(rate) | weight(w_obs[i])\n    }\n    plate j in NCens {\n        observe t_cens[j] ~ exponential(rate) | cens(t_cens[j], _) | weight(w_cens[j])\n    }\n}\n";
+    let src = "model weighted_survival[NObs, NCens](\n    t_obs: real[NObs],\n    w_obs: real[NObs],\n    t_cens: real[NCens],\n    w_cens: real[NCens],\n) {\n    rate: positive ~ gamma(2.0, 1.0)\n    plate i in NObs {\n        observe t_obs[i] ~ exponential(rate) | weight(w_obs[i])\n    }\n    plate j in NCens {\n        observe t_cens[j] ~ exponential(rate) | cens(t_cens[j], _) | weight(w_cens[j])\n    }\n}\n";
 
     // Formatter round-trip must preserve chained `| cens(...) | weight(...)`.
     let formatted = format_source(src).expect("format");
