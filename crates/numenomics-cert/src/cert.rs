@@ -117,6 +117,20 @@ pub const KERNEL_DENSE_GP_MARGINAL: &str = "dense_gp.rbf_marginal";
 /// (`f | y, θ = m + z₁ + K (K + σ² I)⁻¹ (y - m - (z₁ + z₂))`, `K = α² R_ℓ(X) + j I`).
 pub const KERNEL_DENSE_GP_MATHERON: &str = "dense_gp.rbf_matheron_reconstruct";
 
+/// Canonical rule / audit identifier for sparse Gaussian triangular transport
+/// `(θ, u) ↦ (θ, L(θ)^{-T} (v(θ) + u))`.
+pub const RULE_TRANSPORT_SPARSE_GAUSSIAN: &str = "transport.sparse_gaussian";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/Cascade/Transforms/SparseGaussian.lean`
+/// for the joint triangular Gaussian back-solve pushforward with log-Jacobian `-∑ ln L_{ii}(θ)`.
+pub const THEOREM_TRANSPORT_SPARSE_GAUSSIAN: &str =
+    "Cascade.Transforms.SparseGaussian.map_backSolve_joint";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/Cascade/Transforms/SparseGaussian.lean`
+/// establishing strict positive definiteness of `Q(θ) = B_φ^T B_φ + σ^2 D` for `|φ| < 1`, `D >= 0`.
+pub const THEOREM_SV_PRECISION_POS_DEF: &str =
+    "Cascade.Transforms.SparseGaussian.svPrecision_posDef";
+
 /// How observed data indexes into an eliminated Gaussian plate variable `alpha[plate_dim]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ObsIndexSpec {

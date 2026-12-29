@@ -12,11 +12,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::LN_2;
 
 use numenomics_ir::graph::{
-    BinOp, Expr, FactorGraph, FactorKind as IrFactorKind, LinearGaussianSpec, NoiseKind,
+    BinOp, Expr, FactorGraph, FactorKind as IrFactorKind, LinearGaussianSpec, LocalTape, NoiseKind,
     OffsetKind, OpaqueLeafSpec, UnOp,
 };
 use numenomics_ir::schema::VarType;
-use numenomics_ir::{AffinePeel, ModelGraph};
+use numenomics_ir::sparse_gaussian::fit_sv_laplace_obs_quadratic;
+use numenomics_ir::{
+    AffinePeel, CompiledScalarExpr, ModelGraph, SvLatentParam, SvTridiagTransportSpec, TapeScratch,
+};
 use numenomics_model::{
     Atom, BijectorKind, Density, DensityKernel, DimId, DistFamily, DistModifier, Dtype, ExprId,
     ExprKind, Factor, FactorKind, Literal, MapOp, Model, ReduceOp, ScanOutput, Support,
@@ -234,19 +237,30 @@ pub(crate) fn build_native_model_graph(
         ctx.lower_factor(f).ok()?;
     }
 
+    let sv_transport = if affine_peel.is_none() {
+        ctx.detect_sv_tridiag_transport(&bijector_map, expected_dim)
+    } else {
+        None
+    };
+
     let has_log_sum_exp = ctx.has_log_sum_exp;
     if fg.dim() != expected_dim {
         return None;
     }
 
-    let mg =
+    let mut mg =
         ModelGraph::from_lifted_factor_graph(source_ppl, fg, affine_peel, has_log_sum_exp, || {
             peeled_var_id.and_then(|u_var_id| {
                 lower_post_constrained_peeled(plan, data, &BTreeSet::new(), u_var_id, expected_dim)
                     .ok()
             })
         });
-    (mg.dim == expected_dim).then_some(mg)
+    if mg.dim == expected_dim {
+        mg.sv_tridiag_transport = sv_transport;
+        Some(mg)
+    } else {
+        None
+    }
 }
 
 /// Detect Pass 0 leading affine reparameterization `u = A @ z + b` on `density`.
@@ -2571,6 +2585,644 @@ impl FgLowerCtx<'_> {
                     }
                 }
                 self.emit_opaque_deps(family.as_str(), &deps)
+            }
+        }
+    }
+
+    /// Detect stationary AR(1) stochastic volatility latent structure (`h_std ~ N(0, 1)`,
+    /// `h[0] = mu + h_std[0] * sigma / sqrt(1 - phi^2)`,
+    /// `h[t] = mu + phi * (h[t-1] - mu) + h_std[t] * sigma`,
+    /// `y[t] ~ normal(0, exp(0.5 * h[t]))`) and extract a certified [`SvTridiagTransportSpec`]
+    /// with Stage-0 Laplace observation quadratic `(D, b)`.
+    #[allow(clippy::too_many_lines)]
+    fn detect_sv_tridiag_transport(
+        &mut self,
+        bijector_map: &BTreeMap<VarId, &BijectorKind>,
+        expected_dim: usize,
+    ) -> Option<SvTridiagTransportSpec> {
+        // 1. Find a 1D deterministic `scan_all` variable `h` over a sequence dimension `T >= 4`.
+        for dv in &self.density.deterministic_vars {
+            let Some(init_id) = dv.init else {
+                continue;
+            };
+            if dv.ty.dims.len() != 1 {
+                continue;
+            }
+            let seq_dim = dv.ty.dims[0];
+            let t_len = *self.dim_sizes.get(&seq_dim)?;
+            if t_len < 4 {
+                continue;
+            }
+            let Some(node) = self.density.exprs.get(init_id) else {
+                continue;
+            };
+            let ExprKind::Scan {
+                seq_dim: scan_dim,
+                init: scan_init,
+                carry_var,
+                body,
+                output: ScanOutput::All,
+            } = node.kind
+            else {
+                continue;
+            };
+            if scan_dim != seq_dim {
+                continue;
+            }
+
+            // 2. Match observation factor `observe y[t] ~ normal(0, exp(0.5 * h[t]))` (plated
+            //    or vectorized over `seq_dim`) and extract the finite constant vector `y[0..T]`.
+            let Some(y_obs) = self.match_sv_normal_obs_factor(dv.id, seq_dim, t_len, expected_dim)
+            else {
+                continue;
+            };
+
+            // 3. Find a 1D unconstrained `Real[seq_dim]` state variable `h_std` with `Identity`
+            //    bijector, `Normal(0, 1)` prior, and stationary AR(1) recurrence in `(scan_init, body)`.
+            for sv in &self.density.state_vars {
+                if !matches!(sv.ty.support, Support::Real)
+                    || sv.ty.dims.len() != 1
+                    || sv.ty.dims[0] != seq_dim
+                {
+                    continue;
+                }
+                if let Some(bij) = bijector_map.get(&sv.id)
+                    && !matches!(bij, BijectorKind::Identity)
+                {
+                    continue;
+                }
+                let Some(latent_tensor) = self.vars.get(&sv.id) else {
+                    continue;
+                };
+                if latent_tensor.data.len() != t_len {
+                    continue;
+                }
+                let mut latent_coords = Vec::with_capacity(t_len);
+                let mut all_slots = true;
+                for v in &latent_tensor.data {
+                    if let FgVal::Pure(Expr::Slot(s)) = v {
+                        latent_coords.push(*s);
+                    } else {
+                        all_slots = false;
+                        break;
+                    }
+                }
+                if !all_slots || latent_coords.len() != t_len {
+                    continue;
+                }
+                if !self.has_std_normal_prior_on(sv.id, seq_dim, &latent_coords) {
+                    continue;
+                }
+
+                // 4. Algebraically extract `(mu, phi, sigma)` via `LocalTape::affine`, prove
+                //    `|phi(theta)| < 1` structurally, and verify recurrence time-invariance across
+                //    all steps `t in 0..T` plus stationarity `s0 = sigma / sqrt(1 - phi^2)` and
+                //    `c = (1 - phi) * mu` at diverse hyperparameter probes.
+                let Some((mu_expr, phi_expr, sigma_expr)) = self.extract_sv_ar1_params(
+                    seq_dim,
+                    scan_init,
+                    carry_var,
+                    body,
+                    &latent_coords,
+                    expected_dim,
+                ) else {
+                    continue;
+                };
+
+                let Some((obs_prec, obs_linear)) = fit_sv_laplace_obs_quadratic(&y_obs) else {
+                    continue;
+                };
+                return Some(SvTridiagTransportSpec {
+                    n_steps: t_len,
+                    latent_coords,
+                    mu_expr,
+                    phi_expr,
+                    sigma_expr,
+                    obs_prec,
+                    obs_linear,
+                    parameterization: SvLatentParam::NonCenteredInnovations,
+                    requires_affine_peel: false,
+                });
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn match_sv_normal_obs_factor(
+        &mut self,
+        h_var: VarId,
+        seq_dim: DimId,
+        t_len: usize,
+        expected_dim: usize,
+    ) -> Option<Vec<f64>> {
+        let prev_h = self.vars.get(&h_var).cloned();
+        let prev_plate = self.plate_indices.get(&seq_dim).copied();
+        let probe_slots: Vec<FgVal> = (0..t_len)
+            .map(|t| FgVal::Pure(Expr::slot(expected_dim + t)))
+            .collect();
+        self.vars.insert(
+            h_var,
+            FgTensor::from_vec(vec![seq_dim], vec![t_len], probe_slots),
+        );
+
+        let is_exp_half_h = |expr: &Expr, slot: usize| -> bool {
+            let mut deps = Vec::new();
+            expr.collect_slots(&mut deps);
+            deps.sort_unstable();
+            deps.dedup();
+            if deps != [slot] {
+                return false;
+            }
+            for &h_val in &[-1.8_f64, -0.3, 0.0, 1.4] {
+                let got = expr.eval_f64(&|s| if s == slot { h_val } else { 0.0 });
+                let want = (0.5 * h_val).exp();
+                if !got.is_finite() || (got - want).abs() > 1e-12 * want.max(1.0) {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let mut matched_y: Option<Vec<f64>> = None;
+        for f in &self.density.factors {
+            if f.modifier.is_some() {
+                continue;
+            }
+            let FactorKind::Dist {
+                family: DistFamily::Normal,
+                value,
+                args,
+                ..
+            } = &f.kind
+            else {
+                continue;
+            };
+            if args.len() != 2 {
+                continue;
+            }
+            if f.plates.as_slice() == [seq_dim] {
+                // Plated: `plate t in T { observe y[t] ~ normal(0, exp(0.5 * h[t])) }`.
+                // Verify `loc == 0`, `sd == exp(0.5 * h[t])`, and finite constant `y[t]`
+                // across ALL `t in 0..t_len` so late-onset covariates/multipliers fail closed.
+                let mut ok = true;
+                let mut y_vec = Vec::with_capacity(t_len);
+                for t in 0..t_len {
+                    self.plate_indices.insert(seq_dim, t);
+                    let (Ok(val_t), Ok(loc_t), Ok(sd_t)) = (
+                        self.lower_expr(*value),
+                        self.lower_expr(args[0]),
+                        self.lower_expr(args[1]),
+                    ) else {
+                        ok = false;
+                        break;
+                    };
+                    if val_t.data.len() != 1
+                        || loc_t.data.len() != 1
+                        || sd_t.data.len() != 1
+                        || loc_t.data[0].as_const() != Some(0.0)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    let FgVal::Pure(ref sd_e) = sd_t.data[0] else {
+                        ok = false;
+                        break;
+                    };
+                    if !is_exp_half_h(sd_e, expected_dim + t) {
+                        ok = false;
+                        break;
+                    }
+                    let Some(yt) = val_t.data[0].as_const() else {
+                        ok = false;
+                        break;
+                    };
+                    if !yt.is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    y_vec.push(yt);
+                }
+                if ok && y_vec.len() == t_len && y_vec.iter().any(|&v| v != 0.0) {
+                    matched_y = Some(y_vec);
+                    break;
+                }
+            } else if f.plates.is_empty() {
+                // Vectorized: `observe y ~ normal(0, exp(0.5 * h))`.
+                self.plate_indices.remove(&seq_dim);
+                let (Ok(val_t), Ok(loc_t), Ok(sd_t)) = (
+                    self.lower_expr(*value),
+                    self.lower_expr(args[0]),
+                    self.lower_expr(args[1]),
+                ) else {
+                    continue;
+                };
+                if val_t.data.len() != t_len || sd_t.data.len() != t_len {
+                    continue;
+                }
+                let loc_zero = loc_t.data.iter().all(|v| v.as_const() == Some(0.0))
+                    && (loc_t.data.len() == 1 || loc_t.data.len() == t_len);
+                if !loc_zero {
+                    continue;
+                }
+                let sd_ok = (0..t_len).all(|t| {
+                    matches!(&sd_t.data[t], FgVal::Pure(e) if is_exp_half_h(e, expected_dim + t))
+                });
+                if !sd_ok {
+                    continue;
+                }
+                let mut y_vec = Vec::with_capacity(t_len);
+                let mut ok = true;
+                for v in &val_t.data {
+                    if let Some(yt) = v.as_const()
+                        && yt.is_finite()
+                    {
+                        y_vec.push(yt);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && y_vec.len() == t_len && y_vec.iter().any(|&v| v != 0.0) {
+                    matched_y = Some(y_vec);
+                    break;
+                }
+            }
+        }
+
+        if let Some(h) = prev_h {
+            self.vars.insert(h_var, h);
+        } else {
+            self.vars.remove(&h_var);
+        }
+        if let Some(p) = prev_plate {
+            self.plate_indices.insert(seq_dim, p);
+        } else {
+            self.plate_indices.remove(&seq_dim);
+        }
+        matched_y
+    }
+
+    fn has_std_normal_prior_on(
+        &mut self,
+        var_id: VarId,
+        seq_dim: DimId,
+        latent_coords: &[usize],
+    ) -> bool {
+        let prev_plate = self.plate_indices.get(&seq_dim).copied();
+        let mut found = false;
+        for f in &self.density.factors {
+            if f.modifier.is_some() {
+                continue;
+            }
+            let FactorKind::Dist {
+                family: DistFamily::Normal,
+                value,
+                args,
+                ..
+            } = &f.kind
+            else {
+                continue;
+            };
+            if args.len() != 2 {
+                continue;
+            }
+            if f.plates.is_empty() && expr_ref_var(self.density, *value) == Some(var_id) {
+                self.plate_indices.remove(&seq_dim);
+                if let (Ok(loc_t), Ok(sd_t)) = (self.lower_expr(args[0]), self.lower_expr(args[1]))
+                    && loc_t.data.iter().all(|v| v.as_const() == Some(0.0))
+                    && sd_t.data.iter().all(|v| v.as_const() == Some(1.0))
+                {
+                    found = true;
+                    break;
+                }
+            } else if f.plates.as_slice() == [seq_dim] {
+                let mut all_ok = true;
+                for (t, &slot) in latent_coords.iter().enumerate() {
+                    self.plate_indices.insert(seq_dim, t);
+                    let val_ok = self.lower_expr(*value).is_ok_and(|vt| {
+                        matches!(vt.data.as_slice(), [FgVal::Pure(Expr::Slot(s))] if *s == slot)
+                    });
+                    if !val_ok
+                        || !matches!(
+                            (self.lower_expr(args[0]), self.lower_expr(args[1])),
+                            (Ok(loc_t), Ok(sd_t))
+                                if loc_t.data.len() == 1
+                                    && sd_t.data.len() == 1
+                                    && loc_t.data[0].as_const() == Some(0.0)
+                                    && sd_t.data[0].as_const() == Some(1.0)
+                        )
+                    {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if let Some(p) = prev_plate {
+            self.plate_indices.insert(seq_dim, p);
+        } else {
+            self.plate_indices.remove(&seq_dim);
+        }
+        found
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn extract_sv_ar1_params(
+        &mut self,
+        seq_dim: DimId,
+        scan_init: ExprId,
+        carry_var: VarId,
+        body: ExprId,
+        latent_coords: &[usize],
+        expected_dim: usize,
+    ) -> Option<(CompiledScalarExpr, CompiledScalarExpr, CompiledScalarExpr)> {
+        let prev_plate = self.plate_indices.get(&seq_dim).copied();
+        let prev_carry = self.vars.get(&carry_var).cloned();
+        let prev_slot = expected_dim;
+
+        // Lower `scan_init` at `t = 0` and `body` across ALL `t in 0..t_len` inside a closure so
+        // `plate_indices` and `vars[carry_var]` are ALWAYS restored on every exit path.
+        let lowered = (|| -> Option<(Expr, Expr, Vec<Expr>)> {
+            self.plate_indices.insert(seq_dim, 0);
+            let h0_t = self.lower_expr(scan_init).ok()?;
+            let FgVal::Pure(h0_expr) = h0_t.as_scalar().ok()?.clone() else {
+                return None;
+            };
+
+            self.vars.insert(
+                carry_var,
+                FgTensor::scalar(FgVal::Pure(Expr::slot(prev_slot))),
+            );
+            self.plate_indices.insert(seq_dim, 0);
+            let b0_t = self.lower_expr(body).ok()?;
+            let FgVal::Pure(b0_expr) = b0_t.as_scalar().ok()?.clone() else {
+                return None;
+            };
+
+            let mut step_bodies = Vec::with_capacity(latent_coords.len().saturating_sub(1));
+            for t in 1..latent_coords.len() {
+                self.plate_indices.insert(seq_dim, t);
+                let step_t = self.lower_expr(body).ok()?;
+                let FgVal::Pure(step_expr) = step_t.as_scalar().ok()?.clone() else {
+                    return None;
+                };
+                step_bodies.push(step_expr);
+            }
+            Some((h0_expr, b0_expr, step_bodies))
+        })();
+
+        if let Some(p) = prev_plate {
+            self.plate_indices.insert(seq_dim, p);
+        } else {
+            self.plate_indices.remove(&seq_dim);
+        }
+        if let Some(c) = prev_carry {
+            self.vars.insert(carry_var, c);
+        } else {
+            self.vars.remove(&carry_var);
+        }
+        let (h0_expr, b0_expr, step_bodies) = lowered?;
+        if step_bodies.is_empty() {
+            return None;
+        }
+
+        let latent_set: BTreeSet<usize> = latent_coords.iter().copied().collect();
+        let has_forbidden = |e: &Expr| -> bool {
+            let mut slots = Vec::new();
+            e.collect_slots(&mut slots);
+            slots
+                .iter()
+                .any(|&s| s == prev_slot || s >= expected_dim || latent_set.contains(&s))
+        };
+
+        // Decompose `h0_expr = mu0 + s0 * h_std[0]` (stripping `AssertPosFinite` domain guards
+        // emitted by `lower_expr`'s `Div` lowering so `LocalTape::affine` sees the exact linear
+        // dependence on `h_std[0]`).
+        let h0_clean = strip_assert_guards(&h0_expr);
+        let b1_clean = strip_assert_guards(&step_bodies[0]);
+
+        let mut t0 = LocalTape::new();
+        let r0 = t0.push_expr(&h0_clean);
+        let a0 = t0.affine(r0, &|s| (s == latent_coords[0]).then_some(0))?;
+        let mu0_e = t0.to_expr(a0.offset);
+        let s0_node = a0.terms.iter().find(|&&(k, _)| k == 0)?.1;
+        let s0_e = t0.to_expr(s0_node);
+        if has_forbidden(&mu0_e) || has_forbidden(&s0_e) {
+            return None;
+        }
+
+        // Decompose `b1_expr = c1 + phi1 * prev + sig1 * h_std[1]`.
+        let mut t1 = LocalTape::new();
+        let r1 = t1.push_expr(&b1_clean);
+        let a1 = t1.affine(r1, &|s| {
+            if s == prev_slot {
+                Some(0)
+            } else if s == latent_coords[1] {
+                Some(1)
+            } else {
+                None
+            }
+        })?;
+        let c1_e = t1.to_expr(a1.offset);
+        let phi1_e = t1.to_expr(a1.terms.iter().find(|&&(k, _)| k == 0)?.1);
+        let sig1_e = t1.to_expr(a1.terms.iter().find(|&&(k, _)| k == 1)?.1);
+        if has_forbidden(&c1_e) || has_forbidden(&phi1_e) || has_forbidden(&sig1_e) {
+            return None;
+        }
+
+        let mu_c = CompiledScalarExpr::from_expr(&mu0_e);
+        let s0_c = CompiledScalarExpr::from_expr(&s0_e);
+        let c1_c = CompiledScalarExpr::from_expr(&c1_e);
+        let phi_step1 = CompiledScalarExpr::from_expr(&phi1_e);
+        let sig_step1 = CompiledScalarExpr::from_expr(&sig1_e);
+
+        // Require a structural range proof that `|phi(theta)| < 1` for ALL `theta in R^d` so the
+        // transport never silently truncates unconstrained persistence parameters.
+        if !phi_step1.is_proved_abs_lt_one() {
+            return None;
+        }
+
+        // Verify recurrence time-invariance across ALL `t in 2..t_len`: fast structural equality
+        // under slot remap `h_std[1] -> h_std[t]`, falling back to affine decomposition + probe
+        // comparison if constant-folding differed at a step.
+        let mut extra_steps = Vec::new();
+        for t in 2..latent_coords.len() {
+            let step_clean = strip_assert_guards(&step_bodies[t - 1]);
+            let mut budget = 4096usize;
+            if expr_eq_remapped_slot(
+                &b1_clean,
+                &step_clean,
+                latent_coords[1],
+                latent_coords[t],
+                &mut budget,
+            ) {
+                continue;
+            }
+            let mut step_tape = LocalTape::new();
+            let step_root = step_tape.push_expr(&step_clean);
+            let step_aff = step_tape.affine(step_root, &|s| {
+                if s == prev_slot {
+                    Some(0)
+                } else if s == latent_coords[t] {
+                    Some(1)
+                } else {
+                    None
+                }
+            })?;
+            let step_c_expr = step_tape.to_expr(step_aff.offset);
+            let step_phi_expr = step_tape.to_expr(step_aff.terms.iter().find(|&&(k, _)| k == 0)?.1);
+            let step_sig_expr = step_tape.to_expr(step_aff.terms.iter().find(|&&(k, _)| k == 1)?.1);
+            if has_forbidden(&step_c_expr)
+                || has_forbidden(&step_phi_expr)
+                || has_forbidden(&step_sig_expr)
+            {
+                return None;
+            }
+            extra_steps.push((
+                CompiledScalarExpr::from_expr(&step_c_expr),
+                CompiledScalarExpr::from_expr(&step_phi_expr),
+                CompiledScalarExpr::from_expr(&step_sig_expr),
+            ));
+        }
+
+        // Verify stationarity + `b0 == h0` + time-invariance at diverse hyperparameter probes
+        // (including negative shifts so sign-unconstrained `sigma(theta)` is validated on both
+        // sides of zero).
+        let mut scratch = TapeScratch::default();
+        let mut any_nonzero_sig = false;
+        let probe_shifts = [0.0_f64, 0.35, -0.7, -1.35, 1.15];
+        for (p_idx, &shift) in probe_shifts.iter().enumerate() {
+            let mut u = vec![0.0_f64; expected_dim];
+            for (i, ui) in u.iter_mut().enumerate() {
+                if latent_set.contains(&i) {
+                    *ui = 0.23 * (f64::from(u32::try_from(i % 3).unwrap_or(0)) - 1.0);
+                } else {
+                    *ui = shift
+                        + 0.17 * (f64::from(u32::try_from((i + p_idx) % 5).unwrap_or(0)) - 2.0);
+                }
+            }
+            let mu = mu_c.eval_val(&u, &mut scratch);
+            let s0 = s0_c.eval_val(&u, &mut scratch);
+            let c1 = c1_c.eval_val(&u, &mut scratch);
+            let phi = phi_step1.eval_val(&u, &mut scratch);
+            let sig = sig_step1.eval_val(&u, &mut scratch);
+
+            if !mu.is_finite()
+                || !s0.is_finite()
+                || !c1.is_finite()
+                || !phi.is_finite()
+                || phi.abs() >= 1.0
+                || !sig.is_finite()
+            {
+                return None;
+            }
+            if sig != 0.0 {
+                any_nonzero_sig = true;
+            }
+            let expected_init_sd = sig / ((1.0 - phi) * (1.0 + phi)).sqrt();
+            let expected_intercept = (1.0 - phi) * mu;
+            if (s0 - expected_init_sd).abs() > 1e-10 * (1.0 + expected_init_sd.abs())
+                || (c1 - expected_intercept).abs() > 1e-10 * (1.0 + expected_intercept.abs())
+            {
+                return None;
+            }
+            for (ct_c, phit_c, sigt_c) in &extra_steps {
+                let ct = ct_c.eval_val(&u, &mut scratch);
+                let phit = phit_c.eval_val(&u, &mut scratch);
+                let sigt = sigt_c.eval_val(&u, &mut scratch);
+                if (c1 - ct).abs() > 1e-12 * (1.0 + c1.abs())
+                    || (phi - phit).abs() > 1e-12 * (1.0 + phi.abs())
+                    || (sig - sigt).abs() > 1e-12 * (1.0 + sig.abs())
+                {
+                    return None;
+                }
+            }
+            // Verify `b0_expr` equals `h0_expr` at `t = 0` (regardless of `prev_slot`).
+            let h0_v = h0_expr.eval_f64(&|s| if s < expected_dim { u[s] } else { 3.7 });
+            let b0_v = b0_expr.eval_f64(&|s| if s < expected_dim { u[s] } else { 3.7 });
+            if !h0_v.is_finite()
+                || !b0_v.is_finite()
+                || (h0_v - b0_v).abs() > 1e-10 * (1.0 + h0_v.abs())
+            {
+                return None;
+            }
+        }
+
+        any_nonzero_sig.then_some((mu_c, phi_step1, sig_step1))
+    }
+}
+
+/// Bounded structural equality between `a` and `b` after remapping `Slot(from_slot)` in `a` to
+/// `Slot(to_slot)` in `b`. Returns `false` if structurally unequal or if the node budget runs out.
+fn expr_eq_remapped_slot(
+    a: &Expr,
+    b: &Expr,
+    from_slot: usize,
+    to_slot: usize,
+    budget: &mut usize,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    match (a, b) {
+        (Expr::Const(x), Expr::Const(y)) => x.to_bits() == y.to_bits(),
+        (Expr::Slot(sa), Expr::Slot(sb)) => {
+            if *sa == from_slot {
+                *sb == to_slot
+            } else {
+                *sa == *sb && *sb != to_slot
+            }
+        }
+        (Expr::Hole, Expr::Hole) => true,
+        (Expr::Un(op_a, ca), Expr::Un(op_b, cb)) => {
+            op_a == op_b && expr_eq_remapped_slot(ca, cb, from_slot, to_slot, budget)
+        }
+        (Expr::Bin(op_a, la, ra), Expr::Bin(op_b, lb, rb)) => {
+            op_a == op_b
+                && expr_eq_remapped_slot(la, lb, from_slot, to_slot, budget)
+                && expr_eq_remapped_slot(ra, rb, from_slot, to_slot, budget)
+        }
+        _ => false,
+    }
+}
+
+/// Strip zero-valued domain guards (`AssertFinite`, `AssertPosFinite`, `AssertNonNegFinite`,
+/// `AssertUnitOpen`) from an [`Expr`] so algebraic affine decomposition sees the underlying
+/// smooth expression.
+fn strip_assert_guards(expr: &Expr) -> Expr {
+    match expr {
+        Expr::Const(_) | Expr::Slot(_) | Expr::Hole => expr.clone(),
+        Expr::Un(UnOp::AssertPosFinite, _) => Expr::c(0.0),
+        Expr::Un(op, a) => strip_assert_guards(a).apply(*op),
+        Expr::Bin(BinOp::Add, a, b) => {
+            let sa = strip_assert_guards(a);
+            let sb = strip_assert_guards(b);
+            if sa.as_const() == Some(0.0) {
+                sb
+            } else if sb.as_const() == Some(0.0) {
+                sa
+            } else {
+                sa + sb
+            }
+        }
+        Expr::Bin(op, a, b) => {
+            let sa = strip_assert_guards(a);
+            let sb = strip_assert_guards(b);
+            match op {
+                BinOp::Add => sa + sb,
+                BinOp::Sub => sa - sb,
+                BinOp::Mul => sa * sb,
+                BinOp::Div => sa / sb,
+                BinOp::LogAddExp => sa.log_add_exp(sb),
+                BinOp::LogDiffExp => sa.log_diff_exp(sb),
+                BinOp::Max => sa.fmax(sb),
+                BinOp::Min => sa.fmin(sb),
             }
         }
     }

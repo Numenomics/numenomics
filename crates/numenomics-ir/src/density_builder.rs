@@ -2,11 +2,14 @@
 //! native `ModelGraph` v2 (`numenomics-model`) programs into SIMD-batched
 //! reverse-mode autodiff programs without duplicating the autodiff engine.
 
+use std::sync::Arc;
+
 use crate::array_map::{ArrayMap, CmpOp, CondBranch, ConstMatrix, packed};
 use crate::compiled_density::{CompiledDensity, DensityBuilder};
 use crate::graph::{Expr, FactorKind};
 use crate::ode::{JacobianEntry, RhsJacobian, Rk45};
 use crate::program::{Program, ProgramBuilder, ProgramScratch};
+use crate::sparse_gaussian::SparseGaussianPlan;
 
 /// Comparison operator for conditional branches in [`NativeDensityBuilder`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,6 +239,41 @@ impl NativeDensityBuilder {
         args.extend_from_slice(rhs_col_major);
         self.inner
             .call(ArrayMap::SolveLowerMulti { n, rhs: rhs_cols }, &args)
+    }
+
+    /// Exact sparse Gaussian triangular transport `(Q_lower, v, u) -> (x, log_jac)` where
+    /// `Q = L L^T`, `x = L^{-T} (v + u)`, and `log_jac = -sum_i ln(L_{ii})`.
+    ///
+    /// Returns `(x, log_jac)` with `x.len() == plan.dim()`.
+    ///
+    /// # Errors
+    /// Returns an error string if argument counts do not match `plan`.
+    pub fn gauss_transport(
+        &mut self,
+        plan: Arc<SparseGaussianPlan>,
+        q_lower: &[Expr],
+        v: &[Expr],
+        u: &[Expr],
+    ) -> Result<(Vec<Expr>, Expr), String> {
+        let a_nnz = plan.a_nnz();
+        let dim = plan.dim();
+        if q_lower.len() != a_nnz || v.len() != dim || u.len() != dim {
+            return Err(format!(
+                "gauss_transport(dim={dim}, a_nnz={a_nnz}) expects ({a_nnz}, {dim}, {dim}), got ({}, {}, {})",
+                q_lower.len(),
+                v.len(),
+                u.len()
+            ));
+        }
+        let mut args = Vec::with_capacity(a_nnz + 2 * dim);
+        args.extend_from_slice(q_lower);
+        args.extend_from_slice(v);
+        args.extend_from_slice(u);
+        let mut outs = self.inner.call(ArrayMap::GaussTransport(plan), &args)?;
+        let log_jac = outs
+            .pop()
+            .ok_or_else(|| "gauss_transport missing log_jac output".to_owned())?;
+        Ok((outs, log_jac))
     }
 
     /// Constant-matrix product `X B` where `X` is `rows x cols` column-major and `B` is
@@ -746,6 +784,84 @@ mod tests {
             map2.eval_with_scratch(&in2, &mut fast2, &mut scratch);
             for (r, f) in ref2.iter().zip(&fast2) {
                 assert_eq!(r.to_bits(), f.to_bits(), "map2 mismatch at step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn gauss_transport_compiled_density_fd_parity_and_tiny_sigma() {
+        use crate::compiled_density::DensityScratch;
+        use crate::sparse_gaussian::SparseGaussianPlan;
+
+        // Build a CompiledDensity using `NativeDensityBuilder::gauss_transport` with
+        // Q(phi, sigma) = B_phi^T B_phi + sigma^2 D and shift v = sigma * b_const.
+        let t_len = 5usize;
+        let plan = Arc::new(SparseGaussianPlan::tridiagonal(t_len).expect("tridiag plan"));
+        let obs_prec = [0.5, 0.0, 1.2, 0.4, 0.9];
+        let b_const = [0.2, -0.4, 0.7, -0.1, 0.3];
+
+        // Slots: 0 = logit(phi_unit), 1 = log(sigma), 2..2+T = u[0..T].
+        let mut b = NativeDensityBuilder::over_reals(2 + t_len);
+        let phi = Expr::c(2.0) * Expr::slot(0).sigmoid() - Expr::c(1.0);
+        let sigma = Expr::slot(1).exp();
+        let sigma2 = sigma.clone() * sigma.clone();
+        let phi2 = phi.clone() * phi.clone();
+
+        let mut q_lower = Vec::with_capacity(plan.a_nnz());
+        for col in 0..t_len {
+            let base = if col == 0 || col + 1 == t_len {
+                Expr::c(1.0)
+            } else {
+                Expr::c(1.0) + phi2.clone()
+            };
+            q_lower.push(base + sigma2.clone() * Expr::c(obs_prec[col]));
+            if col + 1 < t_len {
+                q_lower.push(-phi.clone());
+            }
+        }
+        let v_exprs: Vec<Expr> = b_const
+            .iter()
+            .map(|&bi| sigma.clone() * Expr::c(bi))
+            .collect();
+        let u_exprs: Vec<Expr> = (0..t_len).map(|i| Expr::slot(2 + i)).collect();
+
+        let (x_out, log_jac) = b
+            .gauss_transport(Arc::clone(&plan), &q_lower, &v_exprs, &u_exprs)
+            .expect("gauss_transport");
+        let mut lp = log_jac;
+        for (i, xi) in x_out.iter().enumerate() {
+            lp = lp - Expr::c(0.5 + 0.1 * (i as f64)) * xi.clone().square();
+        }
+        b.add_log_density(&lp).expect("add log_density");
+        let density = b.finish().expect("finish compiled density");
+
+        let mut sc = DensityScratch::default();
+        for &log_sig in &[-1.1_f64, -40.0_f64] {
+            let mut pt = vec![1.6, log_sig, 0.3, -0.5, 0.2, -0.1, 0.4];
+            let mut grad = vec![0.0; pt.len()];
+            let val = density.log_density_grad(&pt, &mut grad, &mut sc);
+            assert!(val.is_finite() && grad.iter().all(|g| g.is_finite()));
+
+            let h = 5e-3;
+            for j in 0..pt.len() {
+                let x0 = pt[j];
+                let mut eval_at = |xj: f64| -> f64 {
+                    pt[j] = xj;
+                    let v = density.log_density(&pt, &mut sc);
+                    pt[j] = x0;
+                    v
+                };
+                let mut fd4 = |s: f64| {
+                    (eval_at(x0 - 2.0 * s) - 8.0 * eval_at(x0 - s) + 8.0 * eval_at(x0 + s)
+                        - eval_at(x0 + 2.0 * s))
+                        / (12.0 * s)
+                };
+                let fd = (16.0 * fd4(0.5 * h) - fd4(h)) / 15.0;
+                assert!(
+                    (grad[j] - fd).abs() < 1e-11 * (1.0 + fd.abs()),
+                    "log_sig={log_sig} grad[{j}]: got={} fd={fd}",
+                    grad[j]
+                );
             }
         }
     }

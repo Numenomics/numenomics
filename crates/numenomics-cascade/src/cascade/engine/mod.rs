@@ -47,6 +47,7 @@ mod pair_search;
 pub mod schur;
 pub mod scout;
 pub mod subspace_funnel;
+pub mod sv_transport;
 pub mod trace;
 mod warmup_split;
 pub mod whitebox;
@@ -102,6 +103,7 @@ pub use scout::{
     ScoutReport,
 };
 pub use subspace_funnel::{FunnelBlock, SubspaceFunnel};
+pub use sv_transport::SvTridiagPulledTarget;
 pub use trace::{Trace, TraceSink};
 pub use whitebox::{StructuralPulledTarget, StructuralPulledTarget as V06StructuralPulledTarget};
 
@@ -189,6 +191,9 @@ pub struct CascadeConfig {
     /// Enable zero-gradient Stage-1 group-effect whitening (smooth partial centering) on
     /// white-box funnel edges, gated by per-child and aggregate held-out validation.
     pub enable_group_whitening: bool,
+    /// Enable Stage-0 / Layer-2 tridiagonal sparse-Gaussian transport for AR(1) stochastic
+    /// volatility latents (`transport.sparse_gaussian`).
+    pub enable_sv_transport: bool,
     /// Enable Layer-2 Pass 2 certified conditional-Gaussian Schur collapse over metered HVPs.
     pub enable_whitebox_schur: bool,
     /// Maximum CPR HVP colors admitted for metered BridgeStan Schur collapse (`1` = diagonal only).
@@ -232,6 +237,7 @@ impl Default for CascadeConfig {
             enable_whitebox_peel: true,
             enable_whitebox_funnel: true,
             enable_group_whitening: true,
+            enable_sv_transport: true,
             enable_whitebox_schur: true,
             max_schur_hvp_colors: 4,
             enable_compiled_density: true,
@@ -281,6 +287,10 @@ pub struct CascadeDiagnostics {
     /// Number of funnel children whitened by Stage-1 smooth partial centering (`0` if inactive).
     #[serde(default)]
     pub whitebox_group_whitened: usize,
+    /// True if Layer-2 tridiagonal sparse-Gaussian SV transport (`transport.sparse_gaussian`)
+    /// activated.
+    #[serde(default)]
+    pub whitebox_sv_transport_active: bool,
     /// Number of coordinates eliminated by Pass 2 certified Schur collapse.
     pub whitebox_schur_eliminated: usize,
     /// Number of CPR HVP colors used by active Schur collapse (`0` if inactive).
@@ -2791,6 +2801,22 @@ fn stage0_gaussian_collapse_enabled() -> bool {
     true
 }
 
+fn sv_transport_env_enabled() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(v) = std::env::var("NUMENOMICS_CASCADE_SV_TRANSPORT") {
+            let trimmed = v.trim();
+            if trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("off")
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Zero-overhead [`Target`] adapter over the reduced marginal [`FactorGraph`] produced by
 /// Stage-0 exact `GaussianMarginal` elimination.
 struct Stage0ReducedTarget<'a> {
@@ -3634,9 +3660,22 @@ pub fn run_cascade_with_model<T: Target + Sync>(
     let Some((mut compiled, peeled_compiled)) = certified else {
         // If any certification ran and failed, the lift contradicted the oracle, so do not
         // trust the graph's structural certificates either. If nothing failed certification
-        // (only compilation was unsupported), keep `model_graph` for structural passes.
-        let rerun_mg = if prior_checks > 0 || cfg.require_certified_lift {
+        // (only compilation was unsupported, e.g. opaque `scan_all`), under
+        // `require_certified_lift` retain ONLY a certified global diffeomorphism transport
+        // (`sv_transport_only_clone`, which wraps the exact oracle target rather than replacing it).
+        let sv_only_mg = if prior_checks == 0
+            && cfg.require_certified_lift
+            && cfg.enable_sv_transport
+            && sv_transport_env_enabled()
+        {
+            model_graph.and_then(ModelGraph::sv_transport_only_clone)
+        } else {
             None
+        };
+        let rerun_mg = if prior_checks > 0 {
+            None
+        } else if cfg.require_certified_lift {
+            sv_only_mg.as_ref()
         } else {
             model_graph
         };
@@ -4633,6 +4672,53 @@ fn run_on_target<T: Target + Sync>(
             budget.add(spent_in_schur);
         }
 
+        // Stage-0 / Layer-2 Tridiagonal Sparse-Gaussian Transport (`transport.sparse_gaussian`)
+        // for stationary AR(1) stochastic-volatility latents (`map_backSolve_joint` +
+        // `svPrecision_posDef`).
+        if cfg.enable_sv_transport
+            && sv_transport_env_enabled()
+            && !peel_already_applied
+            && let Some(sv_spec) = mg.sv_tridiag_transport.as_ref()
+            && !sv_spec.requires_affine_peel
+            && let Some(sv_pulled) = SvTridiagPulledTarget::try_new(target, sv_spec.clone())
+        {
+            diag.whitebox_active = true;
+            diag.whitebox_sv_transport_active = true;
+            diag.notes.push(format!(
+                "Layer-2 {} active: ppl={} T={} param={:?} cert={}",
+                sv_pulled.certificate().rule_id,
+                mg.source_ppl,
+                sv_pulled.n_steps(),
+                sv_spec.parameterization,
+                sv_pulled.certificate().theorem,
+            ));
+            let (u_chains, log_weights, abstain_reason, mut diag) =
+                run_cascade_core(&sv_pulled, cfg, &budget, None, clock, diag);
+            let ie_rem = if cfg.max_evals == 0 {
+                DEFAULT_INTEGRAL_ESTIMATE_BUDGET
+            } else {
+                budget.remaining()
+            };
+            let integral_estimate = maybe_run_mapped_target_integral_estimate(
+                &sv_pulled,
+                |u| sv_pulled.push_forward_draw(u),
+                &u_chains,
+                cfg,
+                ie_rem,
+                &mut diag,
+            );
+            let chains = sv_pulled.push_forward_chains(u_chains);
+            let abstained = abstain_reason.is_some() || chains.is_empty();
+            return CascadeOutput {
+                chains,
+                log_weights,
+                integral_estimate,
+                abstained,
+                abstain_reason,
+                diagnostics: diag,
+            };
+        }
+
         // Pass 0 (Affine Peel) + Pass 1 (Structural Hierarchical Non-Centering / Funnel Bijection).
         let mut pulled = StructuralPulledTarget::from_model_graph_with_peeled_inner(
             target,
@@ -4818,6 +4904,26 @@ fn maybe_run_mapped_integral_estimate<T: Target + Sync>(
     rem_budget: u64,
     diag: &mut CascadeDiagnostics,
 ) -> Option<IntegralEstimateSummary> {
+    maybe_run_mapped_target_integral_estimate(
+        pulled,
+        |v| pulled.push_forward_draw(v),
+        v_chains,
+        cfg,
+        rem_budget,
+        diag,
+    )
+}
+
+/// Run `IntegralEstimate` on any diffeomorphism-wrapped target, mapping moments back into
+/// original coordinates via `push_forward`.
+fn maybe_run_mapped_target_integral_estimate<T: Target + Sync>(
+    pulled: &T,
+    push_forward: impl Fn(&[f64]) -> Vec<f64> + Sync,
+    v_chains: &[Vec<Vec<f64>>],
+    cfg: &CascadeConfig,
+    rem_budget: u64,
+    diag: &mut CascadeDiagnostics,
+) -> Option<IntegralEstimateSummary> {
     if v06_output_contract_allows_rqmc(output_contract_tag(cfg.output_contract)) != 1 {
         return None;
     }
@@ -4845,7 +4951,7 @@ fn maybe_run_mapped_integral_estimate<T: Target + Sync>(
         ie_budget,
         orig_dim,
         |v| {
-            let z = pulled.push_forward_draw(v);
+            let z = push_forward(v);
             let m2 = z.iter().map(|x| x * x).collect();
             Ok((z, m2))
         },
