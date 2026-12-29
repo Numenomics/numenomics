@@ -744,4 +744,63 @@ fn ord02_simd_lane_parity_and_reduction_determinism() {
             assert!(sum_product(&a_nan, Operand::Same(2.75)).is_nan());
         }
     }
+
+    // Dense 0-ULP bit-for-bit SIMD vs 1-element scalar sweep across 16,384 points covering
+    // the full `normal_lcdf_avx2` fast-path domain `[-6, 6]`, deep tails, and `ln_avx2`
+    // mantissa/exponent sweep (catches any FMA vs unfused divergence such as `ln_reduced_vec`).
+    let dense_n: usize = 16_384;
+    let dense_real: Vec<f64> = (0..dense_n)
+        .map(|i| {
+            let t = (i as f64) / ((dense_n - 1) as f64);
+            // First half densely covers `[-6.0, 6.0]` (including `normal_lcdf_avx2` `|x| < 5.656`
+            // fast path); second half covers wide tails `[-40.0, 40.0]`.
+            if i < dense_n / 2 {
+                -6.0 + 12.0 * (2.0 * t)
+            } else {
+                -40.0 + 80.0 * (2.0 * t - 1.0)
+            }
+        })
+        .collect();
+    let dense_pos: Vec<f64> = (0..dense_n)
+        .map(|i| {
+            let t = (i as f64) / ((dense_n - 1) as f64);
+            // Sweep across multiple octaves around `[sqrt(1/2), sqrt(2)]` and wide exponents.
+            if i < dense_n / 2 {
+                0.25 + 3.5 * (2.0 * t)
+            } else {
+                2.0_f64.powf(-200.0 + 400.0 * (2.0 * t - 1.0))
+            }
+        })
+        .collect();
+
+    for (name, f, xs) in [
+        ("exp", exp as fn(&[f64], &mut [f64]), &dense_real),
+        ("tanh", tanh as fn(&[f64], &mut [f64]), &dense_real),
+        ("erf", erf as fn(&[f64], &mut [f64]), &dense_real),
+        ("erfc", erfc as fn(&[f64], &mut [f64]), &dense_real),
+        (
+            "normal_lcdf",
+            normal_lcdf as fn(&[f64], &mut [f64]),
+            &dense_real,
+        ),
+        (
+            "normal_lccdf",
+            normal_lccdf as fn(&[f64], &mut [f64]),
+            &dense_real,
+        ),
+        ("ln", ln as fn(&[f64], &mut [f64]), &dense_pos),
+    ] {
+        let mut batched = vec![0.0; xs.len()];
+        f(xs, &mut batched);
+        for (i, (&x, &got)) in xs.iter().zip(&batched).enumerate() {
+            let mut single = [0.0];
+            f(&[x], &mut single);
+            assert_eq!(
+                got.to_bits(),
+                single[0].to_bits(),
+                "ORD-02 dense 0-ULP parity failed for {name}[{i}] x={x:.17e}: batched={got:.17e} single={:.17e}",
+                single[0]
+            );
+        }
+    }
 }

@@ -4386,9 +4386,15 @@ impl<'a> LowerCtx<'a> {
             let t = e
                 .as_const()
                 .ok_or_else(|| "ODE time grid ts must be constant".to_owned())?;
-            if !(t.is_finite() && t > prev_t) {
+            let valid_order = if i == 0 { t > prev_t } else { t >= prev_t };
+            if !(t.is_finite() && valid_order) {
                 return Err(format!(
-                    "{ODE_RK45_LOTKA_VOLTERRA} ts[{i}]={t} must be finite and strictly greater than {prev_t}"
+                    "{ODE_RK45_LOTKA_VOLTERRA} ts[{i}]={t} must be finite and {} {prev_t}",
+                    if i == 0 {
+                        "strictly greater than"
+                    } else {
+                        "greater than or equal to"
+                    }
                 ));
             }
             prev_t = t;

@@ -603,11 +603,11 @@ impl ModelGraph {
     /// When `affine_peel` is `Some`, `graph` MUST already be expressed in post-peel
     /// coordinates `u = A * z + b`; all extracted `funnel_edges`, `schur_blocks`, and
     /// `woodbury_blocks` are marked `requires_affine_peel = true`, and `peeled_source_density`
-    /// is populated from `graph` (when `compiles_well(&graph)` and `CompiledDensity::compile`
-    /// succeeds, yielding [`DensityAuditProvenance::DirectFromGraph`]) or by lazily invoking
-    /// `build_peeled_source_density` as fallback (yielding
-    /// [`DensityAuditProvenance::IndependentSourceLift`], which audits the affine pullback
-    /// against the `z`-space oracle without claiming `graph` was directly compiled).
+    /// is populated directly from `graph` whenever `CompiledDensity::compile(&graph)` succeeds
+    /// (yielding [`DensityAuditProvenance::DirectFromGraph`] regardless of tape size heuristic),
+    /// lazily invoking `build_peeled_source_density` (yielding
+    /// [`DensityAuditProvenance::IndependentSourceLift`]) only when `graph` cannot compile on
+    /// its own.
     #[must_use]
     pub fn from_lifted_factor_graph(
         source_ppl: impl Into<String>,
@@ -633,7 +633,13 @@ impl ModelGraph {
         }
         mg.has_log_sum_exp = has_log_sum_exp;
         if has_peel {
-            let graph_peeled = if compiles_well(&mg.graph) && !mg.graph.factors().is_empty() {
+            // Determine direct provenance by whether `mg.graph` actually compiles cleanly,
+            // NOT by the `MAX_NODES_PER_FACTOR` size heuristic (e.g. `friends_dyadic_network`
+            // averages 66 nodes/factor yet compiles and certifies directly from `mg.graph`).
+            let graph_peeled = if !mg.graph.factors().is_empty()
+                && !mg.graph.has_opaque()
+                && mg.graph.blocks().iter().all(|b| b.ty.is_elementwise())
+            {
                 CompiledDensity::compile(&mg.graph)
             } else {
                 Err("lifted FactorGraph does not compile directly in peeled space".into())
@@ -4590,16 +4596,11 @@ mod tests {
 
         // 1. No affine peel -> closure is never invoked.
         let calls = AtomicUsize::new(0);
-        let mg_no_peel = ModelGraph::from_lifted_factor_graph(
-            "num",
-            make_direct_graph(),
-            None,
-            false,
-            || {
+        let mg_no_peel =
+            ModelGraph::from_lifted_factor_graph("num", make_direct_graph(), None, false, || {
                 calls.fetch_add(1, Ordering::SeqCst);
                 None
-            },
-        );
+            });
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(mg_no_peel.compile_peeled_density().is_none());
 
@@ -4643,16 +4644,11 @@ mod tests {
 
         let fallback_cd = CompiledDensity::compile(&make_direct_graph()).unwrap();
         let calls = AtomicUsize::new(0);
-        let mg_fallback = ModelGraph::from_lifted_factor_graph(
-            "num",
-            g_opaque,
-            Some(make_peel()),
-            false,
-            || {
+        let mg_fallback =
+            ModelGraph::from_lifted_factor_graph("num", g_opaque, Some(make_peel()), false, || {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Some(fallback_cd)
-            },
-        );
+            });
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
@@ -4679,16 +4675,11 @@ mod tests {
             .add_block("u", VarType::Continuous, &[2], false)
             .unwrap();
         let calls = AtomicUsize::new(0);
-        let mg_empty = ModelGraph::from_lifted_factor_graph(
-            "num",
-            g_empty,
-            Some(make_peel()),
-            false,
-            || {
+        let mg_empty =
+            ModelGraph::from_lifted_factor_graph("num", g_empty, Some(make_peel()), false, || {
                 calls.fetch_add(1, Ordering::SeqCst);
                 None
-            },
-        );
+            });
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(!mg_empty.compiled_density_from_graph(true));
         assert!(mg_empty.compile_peeled_density().unwrap().is_err());

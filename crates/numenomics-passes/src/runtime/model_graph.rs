@@ -223,18 +223,13 @@ pub(crate) fn build_native_model_graph(
         return None;
     }
 
-    let mg = ModelGraph::from_lifted_factor_graph(
-        source_ppl,
-        fg,
-        affine_peel,
-        has_log_sum_exp,
-        || {
+    let mg =
+        ModelGraph::from_lifted_factor_graph(source_ppl, fg, affine_peel, has_log_sum_exp, || {
             peeled_var_id.and_then(|u_var_id| {
                 lower_post_constrained_peeled(plan, data, &BTreeSet::new(), u_var_id, expected_dim)
                     .ok()
             })
-        },
-    );
+        });
     (mg.dim == expected_dim).then_some(mg)
 }
 

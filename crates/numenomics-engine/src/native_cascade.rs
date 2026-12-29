@@ -3274,4 +3274,120 @@ model ode_mv_guard[seq N = 4, seq S = 2, seq P = 4](
             );
         }
     }
+
+    #[test]
+    #[allow(clippy::cast_possible_wrap)]
+    fn friends_dyadic_network_activates_all_182_funnel_edges_end_to_end() {
+        // Regression for Opus review Finding 1 on #296: `friends_dyadic_network` averages ~66
+        // nodes/factor (> `MAX_NODES_PER_FACTOR = 64`), yet `CompiledDensity::compile(&mg.graph)`
+        // succeeds and certifies cleanly. Both `FullNative` (`from_lifted_factor_graph`) and
+        // `ModelGraph::from_stan_mir` under `require_certified_lift = true` MUST keep ALL 182
+        // funnel edges ACTIVE during Cascade execution (`whitebox_funnel_edges == 182`).
+        const DYADIC_NUM: &str =
+            include_str!("../../numenomics-passes/tests/fixtures/friends_dyadic_network.num");
+        const DYADIC_MIR: &str =
+            include_str!("../../numenomics-passes/tests/fixtures/friends_dyadic_network.mir");
+        const H: usize = 13;
+        const K: usize = H * (H - 1) / 2;
+        const D: usize = 6 + 2 * H + 2 * K;
+
+        let mut a_rows = vec![vec![0.0_f64; D]; D];
+        for i in 0..D {
+            a_rows[i][i] = 1.2 + 0.05 * (i % 5) as f64;
+            if i + 1 < D {
+                a_rows[i + 1][i] = 0.15;
+                a_rows[i][i + 1] = 0.07;
+            }
+        }
+        let b: Vec<f64> = (0..D).map(|i| -0.25 + 0.1 * (i % 4) as f64).collect();
+        let flat_a: Vec<f64> = a_rows.iter().flatten().copied().collect();
+        let log_det = numenomics_ir::AffinePeel::new(flat_a, b.clone(), D, "u")
+            .expect("invertible")
+            .log_abs_det_a;
+        let (hh_a, hh_b): (Vec<i64>, Vec<i64>) = (1..=H as i64)
+            .flat_map(|i| (i + 1..=H as i64).map(move |j| (i, j)))
+            .unzip();
+        let y_ab: Vec<i64> = (0..K as i64).map(|k| (k * 7) % 5).collect();
+        let y_ba: Vec<i64> = (0..K as i64).map(|k| (k * 3) % 4).collect();
+
+        let data = json!({
+            "D": D,
+            "H": H,
+            "K": K,
+            "A": a_rows,
+            "b": b,
+            "log_abs_det_A": log_det,
+            "hh_a": hh_a,
+            "hh_b": hh_b,
+            "y_ab": y_ab,
+            "y_ba": y_ba,
+        });
+
+        // 1. Native `.num` path via `NativeCascadeSession::open_num_source` (FullNative).
+        let session = NativeCascadeSession::open_num_source(
+            DYADIC_NUM,
+            Some("friends_dyadic_network"),
+            &data,
+            CascadeRegime::FullNative,
+        )
+        .expect("open friends_dyadic_network");
+        let mg = session.model_graph().expect("expected ModelGraph");
+        assert_eq!(mg.funnel_edges.len(), 182);
+        assert_eq!(
+            mg.density_audit_provenance(true),
+            numenomics_ir::DensityAuditProvenance::DirectFromGraph,
+            "peeled graph compiles cleanly and must report DirectFromGraph regardless of node count heuristic"
+        );
+        let cfg = NativeRunConfig {
+            seed: 7,
+            n_chains: 1,
+            draws_per_chain: 4,
+            max_evals: 0,
+            threads: Some(1),
+            ..NativeRunConfig::default()
+        };
+        let res = session
+            .run(&cfg)
+            .expect("native friends_dyadic_network run");
+        assert_eq!(
+            res.worker_diagnostics.get("compiled_density_active"),
+            Some(&Value::Bool(true)),
+            "expected compiled density active: {}",
+            res.worker_diagnostics
+        );
+        assert_eq!(
+            res.worker_diagnostics.get("whitebox_funnel_edges"),
+            Some(&Value::from(182)),
+            "expected ALL 182 active funnel edges in FullNative Cascade run: {}",
+            res.worker_diagnostics
+        );
+
+        // 2. Stan MIR path (`ModelGraph::from_stan_mir`, where `!compiles_well(&mg.graph)`
+        //    selects `lift_density_peeled`) under `require_certified_lift = true`.
+        let stan_mg =
+            ModelGraph::from_stan_mir(DYADIC_MIR, None, &data.to_string()).expect("Stan MIR lift");
+        assert_eq!(stan_mg.funnel_edges.len(), 182);
+        let oracle =
+            ReducedPosteriorTarget::new(Arc::clone(session.posterior()), session.provenance());
+        let cascade_cfg = CascadeConfig {
+            seed: 7,
+            n_chains: 1,
+            draws_per_chain: 4,
+            max_evals: 0,
+            parallel_chains: false,
+            require_certified_lift: true,
+            ..CascadeConfig::default()
+        };
+        let stan_out = run_cascade_with_model(&oracle, Some(&stan_mg), &cascade_cfg);
+        assert!(
+            stan_out.diagnostics.compiled_density_active,
+            "Stan MIR compiled density must certify: {:?}",
+            stan_out.diagnostics.notes
+        );
+        assert_eq!(
+            stan_out.diagnostics.whitebox_funnel_edges, 182,
+            "Stan MIR under require_certified_lift must keep ALL 182 active funnel edges: {:?}",
+            stan_out.diagnostics.notes
+        );
+    }
 }

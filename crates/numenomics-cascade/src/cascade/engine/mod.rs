@@ -3393,17 +3393,37 @@ pub fn run_cascade_with_model<T: Target + Sync>(
                         fb_cfg.parallel_chains = cfg.effective_parallel_chains(true);
                         // Under strict lift certification, never activate `mg.graph`-derived
                         // structural transforms (`funnel_edges`, `schur_blocks`, `woodbury_blocks`,
-                        // `uncollapsed_gp`) unless `compiled` was built directly from `mg.graph`.
-                        // When a separate peeled source lift certified `affine_peel`, retain only
-                        // `affine_peel` so draws unmap accurately back to `z`-space.
+                        // `uncollapsed_gp`) unless `mg.graph` itself compiles and agrees with the
+                        // certified target. When `compiled` came from an independent source lift
+                        // (e.g., Stan MIR `lift_density_peeled` chosen over `graph` by the
+                        // `MAX_NODES_PER_FACTOR` size heuristic), cross-check
+                        // `CompiledDensity::compile(&mg.graph)` against the already-certified
+                        // `compiled` target (0 oracle evals) before withholding transforms.
+                        let has_graph_transforms = !mg.funnel_edges.is_empty()
+                            || !mg.schur_blocks.is_empty()
+                            || !mg.woodbury_blocks.is_empty()
+                            || mg.uncollapsed_gp.is_some();
+                        let graph_certified_against_compiled = cfg.require_certified_lift
+                            && !mg.compiled_density_from_graph(peeled_compiled)
+                            && has_graph_transforms
+                            && peeled_compiled == mg.requires_affine_peel
+                            && !mg.graph.factors().is_empty()
+                            && !mg.graph.has_opaque()
+                            && numenomics_ir::CompiledDensity::compile(&mg.graph).is_ok_and(
+                                |graph_density| {
+                                    let mut cross = CompiledTarget::new(&compiled, graph_density);
+                                    cross.certify(cfg.seed).is_ok()
+                                },
+                            );
                         let peel_only_mg;
                         let run_mg = if cfg.require_certified_lift
                             && !mg.compiled_density_from_graph(peeled_compiled)
+                            && !graph_certified_against_compiled
                         {
                             prior_notes.push(
-                                    "Graph-derived structural transforms withheld: certified density did not compile directly from ModelGraph::graph"
-                                        .to_owned(),
-                                );
+                                "Graph-derived structural transforms withheld: certified density did not compile directly from ModelGraph::graph"
+                                    .to_owned(),
+                            );
                             if peeled_compiled {
                                 peel_only_mg = mg.peel_only_clone();
                                 Some(&peel_only_mg)

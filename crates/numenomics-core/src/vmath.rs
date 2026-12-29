@@ -1118,8 +1118,11 @@ unsafe fn normal_lcdf_avx2(x: *const f64, out: *mut f64, n: usize) {
         p = _mm256_fmadd_pd(z, p, _mm256_set1_pd(2.857_142_874_366_239e-1));
         p = _mm256_fmadd_pd(z, p, _mm256_set1_pd(3.999_999_999_940_942e-1));
         p = _mm256_fmadd_pd(z, p, _mm256_set1_pd(6.666_666_666_666_735e-1));
-        let hsq = _mm256_mul_pd(half, _mm256_mul_pd(f, f));
-        let r = _mm256_fmadd_pd(s, _mm256_fmadd_pd(z, p, hsq), _mm256_mul_pd(k, ln2_lo));
+        let hsq = _mm256_mul_pd(_mm256_mul_pd(half, f), f);
+        let r = _mm256_add_pd(
+            _mm256_mul_pd(s, _mm256_add_pd(hsq, _mm256_mul_pd(z, p))),
+            _mm256_mul_pd(k, ln2_lo),
+        );
         _mm256_sub_pd(
             _mm256_mul_pd(k, ln2_hi),
             _mm256_sub_pd(_mm256_sub_pd(hsq, r), f),
@@ -1466,12 +1469,16 @@ unsafe fn ln_avx2(x: *const f64, out: *mut f64, n: usize) {
                 p0 = _mm256_fmadd_pd(z0, p0, c0);
                 p1 = _mm256_fmadd_pd(z1, p1, c0);
 
-                let hsq0 = _mm256_mul_pd(half, _mm256_mul_pd(f0, f0));
-                let hsq1 = _mm256_mul_pd(half, _mm256_mul_pd(f1, f1));
-                let r0 =
-                    _mm256_fmadd_pd(s0, _mm256_fmadd_pd(z0, p0, hsq0), _mm256_mul_pd(k0, ln2_lo));
-                let r1 =
-                    _mm256_fmadd_pd(s1, _mm256_fmadd_pd(z1, p1, hsq1), _mm256_mul_pd(k1, ln2_lo));
+                let hsq0 = _mm256_mul_pd(_mm256_mul_pd(half, f0), f0);
+                let hsq1 = _mm256_mul_pd(_mm256_mul_pd(half, f1), f1);
+                let r0 = _mm256_add_pd(
+                    _mm256_mul_pd(s0, _mm256_add_pd(hsq0, _mm256_mul_pd(z0, p0))),
+                    _mm256_mul_pd(k0, ln2_lo),
+                );
+                let r1 = _mm256_add_pd(
+                    _mm256_mul_pd(s1, _mm256_add_pd(hsq1, _mm256_mul_pd(z1, p1))),
+                    _mm256_mul_pd(k1, ln2_lo),
+                );
                 let res0 = _mm256_sub_pd(
                     _mm256_mul_pd(k0, ln2_hi),
                     _mm256_sub_pd(_mm256_sub_pd(hsq0, r0), f0),

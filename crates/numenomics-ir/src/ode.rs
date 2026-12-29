@@ -205,9 +205,17 @@ impl Rk45 {
         {
             return false;
         }
-        let mut prev = self.t0;
-        for &t in &self.ts {
-            if !(t.is_finite() && t > prev) {
+        // Stan requires `t0 < ts[0]` and non-decreasing subsequent times `ts[i] >= ts[i - 1]`
+        // (repeated output times such as `[1.0, 2.0, 2.0]` are valid).
+        let Some(&first) = self.ts.first() else {
+            return false;
+        };
+        if !(first.is_finite() && first > self.t0) {
+            return false;
+        }
+        let mut prev = first;
+        for &t in &self.ts[1..] {
+            if !(t.is_finite() && t >= prev) {
                 return false;
             }
             prev = t;
@@ -875,10 +883,6 @@ mod tests {
                 ..base.clone()
             },
             Rk45 {
-                ts: vec![1.0, 1.0],
-                ..base.clone()
-            },
-            Rk45 {
                 ts: vec![2.0, 1.0],
                 ..base.clone()
             },
@@ -897,6 +901,39 @@ mod tests {
                 "case {idx} solve_value_only"
             );
         }
+
+        // Stan-valid repeated output times `ts = [1.0, 2.0, 2.0]` (`ts[0] > t0`, `ts[i] >= ts[i-1]`)
+        // must succeed and match `[1.0, 2.0]` identically at the repeated time point.
+        let ref_ode = Rk45 {
+            ts: vec![1.0, 2.0],
+            ..base.clone()
+        };
+        let rep_ode = Rk45 {
+            ts: vec![1.0, 2.0, 2.0],
+            ..base.clone()
+        };
+        let mut ref_out = vec![0.0; ref_ode.n_out()];
+        let mut ref_wf = vec![0.0; ref_ode.n_work()];
+        let mut ref_wv = vec![0.0; ref_ode.n_work_value_only()];
+        let mut rep_out = vec![0.0; rep_ode.n_out()];
+        let mut rep_wf = vec![0.0; rep_ode.n_work()];
+        let mut rep_wv = vec![0.0; rep_ode.n_work_value_only()];
+        assert!(ref_ode.solve(&arg, &mut ref_out, &mut ref_wf));
+        assert!(rep_ode.solve(&arg, &mut rep_out, &mut rep_wf));
+        assert_eq!(rep_out[0..2], ref_out[0..2]);
+        assert_eq!(rep_out[2..4], ref_out[2..4]);
+        assert_eq!(rep_out[4..6], ref_out[2..4]);
+        let ns = rep_ode.n_sens();
+        let n_st = rep_ode.n_states;
+        assert_eq!(
+            rep_wf[n_st * ns..2 * n_st * ns],
+            rep_wf[2 * n_st * ns..3 * n_st * ns]
+        );
+        assert!(ref_ode.solve_value_only(&arg, &mut ref_out, &mut ref_wv));
+        assert!(rep_ode.solve_value_only(&arg, &mut rep_out, &mut rep_wv));
+        assert_eq!(rep_out[0..2], ref_out[0..2]);
+        assert_eq!(rep_out[2..4], ref_out[2..4]);
+        assert_eq!(rep_out[4..6], ref_out[2..4]);
 
         // RHS `dz/dt = -1 + 0 * ln(z)` stays finite at z = 0.05 (k1 = -1), so after h = 0.1
         // `x_new = -0.05` is STILL finite, while `k7 = -1 + 0 * ln(-0.05) = NaN`!
