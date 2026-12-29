@@ -1,0 +1,13 @@
+module fixtures.gp_chol_noncentered
+
+model gp_chol_noncentered[N](l_unit: real[N, N], se: positive[N], y: real[N]) {
+    mu ~ normal(0.0, 2.0)
+    alpha: positive ~ half_normal(2.0)
+    a ~ normal(0.0, 2.0)
+    l_cov = alpha * l_unit
+    z: real[N] ~ normal(0.0, 1.0)
+    f = mu + l_cov @ z
+    plate i in N {
+        observe y[i] ~ normal(a + f[i], se[i])
+    }
+}

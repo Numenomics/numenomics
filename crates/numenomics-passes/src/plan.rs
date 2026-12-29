@@ -1,5 +1,6 @@
 //! Fixed pass stack (Passes 0..6) and user-facing `explain()` reporting (RFC §4.3, §5.2).
 
+use crate::dense_gp::{DenseGpAnalysis, analyze_dense_gp};
 use crate::fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
 use crate::hmm_marginal::{HmmMarginalElimination, eliminate_hmm_marginal};
 use crate::logquad::{
@@ -48,6 +49,12 @@ pub struct CompileOptions {
     pub optimize: u8,
     /// If `true`, [`compile_plan`] fails on any unproved (`Tested`/`Assumed`) rewrite.
     pub certified: bool,
+    /// Explicit opt-in gate for Pass 4 dense GP structural discovery and diagnostics
+    /// (`Numenomics/numenomics#186`).
+    ///
+    /// Strictly `false` by default until `NumenomicsPPL.denseGp_sound` is proved and merged:
+    /// when `false`, default compilation, pass decisions, and sampling are 100% unchanged.
+    pub enable_dense_gp: bool,
 }
 
 impl Default for CompileOptions {
@@ -55,7 +62,17 @@ impl Default for CompileOptions {
         Self {
             optimize: 6,
             certified: true,
+            enable_dense_gp: false,
         }
+    }
+}
+
+impl CompileOptions {
+    /// Returns a copy of these options with [`Self::enable_dense_gp`] set.
+    #[must_use]
+    pub const fn with_dense_gp(mut self, enable: bool) -> Self {
+        self.enable_dense_gp = enable;
+        self
     }
 }
 
@@ -111,6 +128,11 @@ pub struct CompiledPlan {
     pub mv_eliminations: Vec<BlockDiagMvElimination>,
     /// Certified Pass 4 multivariate `BlockDiag(k)` non-centered multi-block eliminations applied in order.
     pub nc_mv_eliminations: Vec<BlockDiagNcMvElimination>,
+    /// Read-only Pass 4 dense GP structural discovery & decline diagnostics (`#186`).
+    ///
+    /// Always empty unless [`CompileOptions::enable_dense_gp`] is explicitly `true` and
+    /// `optimize >= 4`. Never mutates the density or emits unverified certificates.
+    pub dense_gp_analysis: DenseGpAnalysis,
     /// Certified Pass 5 automatic Gaussian non-centerings applied in order.
     pub non_centerings: Vec<NonCenterRewrite>,
     /// Typed Pass 6 bijectors applied (`Constrained -> Unconstrained`).
@@ -388,6 +410,7 @@ pub fn compile_black_box(model: &Model) -> Result<CompiledPlan, PassError> {
         CompileOptions {
             optimize: 0,
             certified: true,
+            enable_dense_gp: false,
         },
         true,
     )
@@ -412,6 +435,7 @@ fn compile_with_passes(
     let mut multi_obs_eliminations = Vec::new();
     let mut mv_eliminations = Vec::new();
     let mut nc_mv_eliminations = Vec::new();
+    let mut dense_gp_analysis = DenseGpAnalysis::default();
     let mut non_centerings = Vec::new();
 
     // Pass 1: Floating-point expression stabilization (to fixed point).
@@ -517,6 +541,10 @@ fn compile_with_passes(
             current = nc_mv.rewrite.post.clone();
             nc_mv_eliminations.push(nc_mv);
         }
+        if opts.enable_dense_gp {
+            dense_gp_analysis = analyze_dense_gp(&current);
+            decisions.extend(dense_gp_analysis.to_decisions());
+        }
         decisions.extend(skipped_logquad_decisions(&current));
     }
 
@@ -611,6 +639,7 @@ fn compile_with_passes(
         multi_obs_eliminations,
         mv_eliminations,
         nc_mv_eliminations,
+        dense_gp_analysis,
         non_centerings,
         bijectors,
         decisions,

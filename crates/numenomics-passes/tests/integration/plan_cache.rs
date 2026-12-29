@@ -32,6 +32,7 @@ fn opts(optimize: u8, certified: bool) -> CompileOptions {
     CompileOptions {
         optimize,
         certified,
+        ..CompileOptions::default()
     }
 }
 

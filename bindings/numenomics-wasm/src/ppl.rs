@@ -537,6 +537,7 @@ pub fn explain_num_json(
         CompileOptions {
             optimize,
             certified: true,
+            ..CompileOptions::default()
         },
     )
     .map_err(|e| e.to_string())?;

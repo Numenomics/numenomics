@@ -704,6 +704,7 @@ fn ppl_explain(
         CompileOptions {
             optimize,
             certified: true,
+            ..CompileOptions::default()
         },
     )
     .map_err(|e| PyValueError::new_err(e.to_string()))?;

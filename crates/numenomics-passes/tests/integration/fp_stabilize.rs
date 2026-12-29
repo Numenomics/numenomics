@@ -1652,6 +1652,7 @@ model two_round() {
         CompileOptions {
             optimize: 0,
             certified: true,
+            ..CompileOptions::default()
         },
     )
     .expect("optimize=0");

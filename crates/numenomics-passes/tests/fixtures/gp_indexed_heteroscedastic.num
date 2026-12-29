@@ -1,0 +1,18 @@
+module fixtures.gp_indexed_heteroscedastic
+
+model gp_indexed_heteroscedastic[Grid, Obs](
+    x: real[Grid],
+    idx: index[Grid][Obs],
+    offset_a: real[Obs],
+    se: positive[Obs],
+    is_missing: bool[Obs],
+    y: real[Obs]
+) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, Grid)
+    f: real[Grid] ~ mv_normal(zeros(Grid), k_cov)
+    plate i in Obs {
+        observe y[i] ~ normal(offset_a[i] + f[idx[i]], se[i]) | mi(is_missing[i])
+    }
+}

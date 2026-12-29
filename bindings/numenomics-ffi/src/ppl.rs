@@ -487,6 +487,7 @@ pub unsafe extern "C" fn numenomics_ppl_explain(
             CompileOptions {
                 optimize,
                 certified: true,
+                ..CompileOptions::default()
             },
         ) {
             Ok(p) => p,

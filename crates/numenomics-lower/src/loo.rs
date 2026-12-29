@@ -722,6 +722,7 @@ fn evaluate_loo_log_lik_matrix(
             CompileOptions {
                 optimize: 6,
                 certified: true,
+                ..CompileOptions::default()
             },
         ) {
             Ok(plan) => plan

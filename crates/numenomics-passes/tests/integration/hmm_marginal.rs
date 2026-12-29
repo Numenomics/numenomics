@@ -434,6 +434,7 @@ fn gate7_pass3_skipped_when_optimize_below_3() {
     let opts = CompileOptions {
         optimize: 2,
         certified: true,
+        ..CompileOptions::default()
     };
     let plan = compile_plan(&model, opts).expect("compile plan opt=2");
     assert!(plan.hmm_marginals.is_empty());

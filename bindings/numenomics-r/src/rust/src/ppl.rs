@@ -181,6 +181,7 @@ pub fn numenomics_ppl_explain(
         CompileOptions {
             optimize: opt,
             certified: true,
+            ..CompileOptions::default()
         },
     )
     .map_err(|e| Error::Other(e.to_string()))?;

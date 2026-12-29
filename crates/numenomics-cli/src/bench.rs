@@ -141,6 +141,7 @@ fn run_bench(args: &BenchArgs) -> Result<BenchReceipt, String> {
         CompileOptions {
             optimize: 6,
             certified: true,
+            ..CompileOptions::default()
         },
     )
     .map_err(|err| format!("optimized compile_plan (optimize=6) failed: {err}"))?;
@@ -197,6 +198,7 @@ fn measure_baseline(
         CompileOptions {
             optimize: 0,
             certified: false,
+            ..CompileOptions::default()
         },
     )
     .map_err(|err| format!("baseline compile_plan (optimize=0) failed: {err}"))?;
