@@ -10,8 +10,8 @@ use crate::ode::{JacobianEntry, Rk45};
 use crate::program::ProgramBuilder;
 
 use super::{
-    Exec, IrError, IrResult, Kind, Scope, Sexp, Tensor, UserFnEntry, Val, bcast, glm_check,
-    glm_eta, glm_shape, log_add_exp, stanlib, sum_e, transpose, unsupported,
+    Element, Exec, IrError, IrResult, Kind, Scope, Sexp, Tensor, UserFnEntry, Val, bcast,
+    glm_check, glm_eta, glm_shape, log_add_exp, stanlib, sum_e, transpose, unsupported,
 };
 
 /// Matrix products with fewer scalar multiplications are expanded, which batches them with
@@ -25,6 +25,7 @@ const MAX_CONDITIONALS: usize = 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Curved {
     Ordered,
+    Simplex,
     CholeskyCorr,
 }
 
@@ -32,6 +33,7 @@ impl Curved {
     pub(super) fn of(transform: &Sexp) -> Option<Self> {
         match transform.atom()? {
             "Ordered" => Some(Self::Ordered),
+            "Simplex" => Some(Self::Simplex),
             "CholeskyCorr" => Some(Self::CholeskyCorr),
             _ => None,
         }
@@ -39,7 +41,8 @@ impl Curved {
 
     pub(super) fn unconstrained_len(self, kind: Kind, shape: &[usize]) -> IrResult<usize> {
         match (self, kind) {
-            (Self::Ordered, Kind::Vector | Kind::Array) => Ok(shape.iter().product()),
+            (Self::Ordered, Kind::Vector | Kind::Array(_)) => Ok(shape.iter().product()),
+            (Self::Simplex, Kind::Vector) if matches!(shape, [k] if *k > 0) => Ok(shape[0] - 1),
             (Self::CholeskyCorr, Kind::Matrix) if shape[0] == shape[1] => {
                 Ok(shape[0] * shape[0].saturating_sub(1) / 2)
             }
@@ -138,6 +141,11 @@ impl Exec {
                 }
                 Tensor { data, ..raw }
             }
+            Curved::Simplex => {
+                let (value, jac) = self.simplex(raw)?;
+                log_jacobian.push(jac);
+                value
+            }
             Curved::CholeskyCorr => {
                 // Row i is z_i0, z_i1 s_i1, .., s_ii with z = tanh(y) and s_ij^2 the product of
                 // 1 - z_ik^2 over k < j. In terms of l = ln(1 - z^2) all scales are exp(sum l / 2),
@@ -172,6 +180,38 @@ impl Exec {
         };
         self.expression_factor(format!("jacobian({name})"), sum_e(log_jacobian))?;
         Ok(value)
+    }
+
+    /// Stan 2.37+ uses the inverse isometric log ratio transform, unlike the
+    /// older stick-breaking coordinates of the structural graph's Simplex.
+    #[allow(clippy::cast_precision_loss)]
+    fn simplex(&mut self, raw: Tensor) -> IrResult<(Tensor, Expr)> {
+        let k = raw.data.len() + 1;
+        let b = self.builder()?;
+        // Helmert basis: column i has i equal positive entries followed by
+        // -i times that entry. Reverse suffix sums apply it in linear time.
+        let mut logits = vec![Expr::c(0.0); k];
+        let mut suffix = Expr::c(0.0);
+        for i in (1..k).rev() {
+            let n = i as f64;
+            let w = raw.data[i - 1].clone() * Expr::c((n * (n + 1.0)).sqrt().recip());
+            logits[i] = suffix.clone() - Expr::c(n) * w.clone();
+            suffix = b.bind(&(suffix + w)).map_err(unsupported)?;
+        }
+        logits[0] = suffix;
+        let lse = logits.iter().cloned().reduce(log_add_exp).expect("K >= 1");
+        let lse = b.bind(&lse).map_err(unsupported)?;
+        // sum(logits) = 0. Keep the constant for exact Jacobian parity.
+        let jac = Expr::c(0.5 * (k as f64).ln()) - Expr::c(k as f64) * lse.clone();
+        let mut logs = Vec::with_capacity(k);
+        let mut data = Vec::with_capacity(k);
+        for z in logits {
+            let lp = b.bind(&(z - lse.clone())).map_err(unsupported)?;
+            data.push(b.bind(&lp.clone().exp()).map_err(unsupported)?);
+            logs.push(lp);
+        }
+        self.simplex_logs.push((data.clone(), logs));
+        Ok((Tensor { data, ..raw }, jac))
     }
 
     /// Apply a Stan library function to white-box arguments.
@@ -682,7 +722,7 @@ impl Exec {
         self.builder()?.bind(&sum_e(terms)).map_err(unsupported)
     }
 
-    /// Lower a matrix-variate density. Returns `false` if `d` is not one of them.
+    /// Lower a multivariate density. Returns `false` if `d` is not one of them.
     pub(super) fn density_distribution(
         &mut self,
         d: &str,
@@ -690,6 +730,26 @@ impl Exec {
         index: usize,
     ) -> IrResult<bool> {
         match (d, v) {
+            ("dirichlet", [phi, alpha]) => {
+                // With data-only concentrations, Stan's propto drops the normalizer.
+                let alpha = alpha.consts()?;
+                if alpha.len() != phi.numel() || alpha.iter().any(|&a| !a.is_finite() || a <= 0.0) {
+                    return Err(IrError::Data("invalid Dirichlet concentrations".into()));
+                }
+                let (_, logs) = self
+                    .simplex_logs
+                    .iter()
+                    .find(|(p, _)| *p == phi.data)
+                    .ok_or_else(|| unsupported("Dirichlet on a non-parameter simplex"))?;
+                let lp = sum_e(
+                    alpha
+                        .into_iter()
+                        .zip(logs)
+                        .map(|(a, x)| super::mul_e(Expr::c(a - 1.0), x.clone())),
+                );
+                self.expression_factor(format!("{d}#{index}"), lp)?;
+                Ok(true)
+            }
             ("multi_normal_cholesky", [y, mu, l]) => {
                 let n = square_side(l, d)?;
                 if n == 0 || !y.numel().is_multiple_of(n) || !mu.numel().is_multiple_of(n) {
@@ -833,7 +893,7 @@ impl Exec {
         };
         let args = [&z0.data[..], &theta.data].concat();
         Ok(Tensor {
-            kind: Kind::Array,
+            kind: Kind::Array(Element::Scalar),
             shape,
             data: self.call(ArrayMap::Rk45(Box::new(ode)), &args)?,
             int: false,
@@ -854,7 +914,11 @@ impl Exec {
             return Err(unsupported(format!("`{f}` is not one user function")));
         };
         let slots = |range: core::ops::Range<usize>| {
-            Tensor::vector(Kind::Array, range.map(Expr::Slot).collect(), false)
+            Tensor::vector(
+                Kind::Array(Element::Scalar),
+                range.map(Expr::Slot).collect(),
+                false,
+            )
         };
         let args = vec![
             Tensor::scalar(Expr::Slot(0), false),

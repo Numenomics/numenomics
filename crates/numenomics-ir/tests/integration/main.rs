@@ -15,6 +15,7 @@ mod perf_parity;
 mod planner;
 mod semantics;
 mod stan_density;
+mod stan_mir_sarray_simplex;
 mod wiener;
 mod win15_perf_parity;
 mod win22_ir_lifting_planner_coloring;
