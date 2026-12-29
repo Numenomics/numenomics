@@ -6523,6 +6523,383 @@ mod tests {
             ));
         }
 
+        // Mutant 4b: Jitter folded into observation noise in post MARGINAL factor call
+        // (`jitter = 0.0`, `obs_sd = sqrt(sigma^2 + j)` while Matheron stays valid) -> InvalidPostFactors!
+        {
+            let mut m_post = post.clone();
+            let zero_e = m_post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Const(Literal::Real(0.0)),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let sig2 = m_post.exprs.push(
+                ExprKind::Map {
+                    op: MapOp::Mul,
+                    args: vec![w.obs_sd, w.obs_sd],
+                },
+                sp,
+            );
+            let folded_var = m_post.exprs.push(
+                ExprKind::Map {
+                    op: MapOp::Add,
+                    args: vec![sig2, w.jitter_expr],
+                },
+                sp,
+            );
+            let folded_sd = m_post.exprs.push(
+                ExprKind::Map {
+                    op: MapOp::Sqrt,
+                    args: vec![folded_var],
+                },
+                sp,
+            );
+            let y_ref = m_post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(w.obs_var),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let folded_marg = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DENSE_GP_MARGINAL),
+                    args: vec![
+                        w.prior_mean,
+                        w.inputs_expr,
+                        w.amplitude_expr,
+                        w.lengthscale_expr,
+                        zero_e,
+                        y_ref,
+                        folded_sd,
+                    ],
+                },
+                sp,
+            );
+            if let Some(f) = m_post
+                .factors
+                .iter_mut()
+                .find(|f| f.id == w.marginal_factor_id)
+            {
+                f.kind = FactorKind::Potential {
+                    expr: folded_marg,
+                    scope: Vec::new(),
+                    role: PotentialRole::Raw,
+                };
+            }
+            assert!(matches!(
+                verify_certificate(&pre, &m_post, &seal_dense_gp(&pre, &m_post, w.clone())),
+                Err(CertError::InvalidPostFactors(_))
+            ));
+        }
+
+        // Mutant 1d: Negative jitter literal (`diag(-1e-6, N)`) -> InvalidDenseGp!
+        {
+            let mut m_pre = pre.clone();
+            let neg_j = m_pre.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Const(Literal::Real(-1e-6)),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let k_neg = m_pre.exprs.push(
+                ExprKind::LinOp(LinOp::Sum(vec![
+                    LinOp::Kernel {
+                        dim: w.latent_dim,
+                        kernel: GpKernel::Rbf,
+                        inputs: w.inputs_expr,
+                        params: vec![w.amplitude_expr, w.lengthscale_expr],
+                    },
+                    LinOp::Diag {
+                        dim: w.latent_dim,
+                        diag: neg_j,
+                    },
+                ])),
+                sp,
+            );
+            m_pre.deterministic_vars[0].init = Some(k_neg);
+            let mut m_post = m_pre.clone();
+            m_post.state_vars.retain(|v| v.id != w.eliminated_var);
+            m_post
+                .factors
+                .retain(|f| f.id != w.prior_factor_id && f.id != w.obs_factor_id);
+            let y_ref = m_post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(w.obs_var),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let args = vec![
+                w.prior_mean,
+                w.inputs_expr,
+                w.amplitude_expr,
+                w.lengthscale_expr,
+                neg_j,
+                y_ref,
+                w.obs_sd,
+            ];
+            let marg = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DENSE_GP_MARGINAL),
+                    args: args.clone(),
+                },
+                sp,
+            );
+            let recon = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DENSE_GP_MATHERON),
+                    args,
+                },
+                sp,
+            );
+            m_post.factors.push(Factor {
+                id: w.marginal_factor_id,
+                plates: Vec::new(),
+                kind: FactorKind::Potential {
+                    expr: marg,
+                    scope: Vec::new(),
+                    role: PotentialRole::Raw,
+                },
+                modifier: None,
+                span: sp,
+            });
+            let mut mw = w.clone();
+            mw.jitter_expr = neg_j;
+            mw.reconstruct_matheron = recon;
+            assert!(matches!(
+                verify_certificate(&m_pre, &m_post, &seal_dense_gp(&m_pre, &m_post, mw)),
+                Err(CertError::InvalidDenseGp(_))
+            ));
+        }
+
+        // Mutant 1e: Vector data jitter (`j_vec: positive[N]`) -> InvalidDenseGp!
+        {
+            let mut m_pre = pre.clone();
+            let zero_bound = m_pre.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Const(Literal::Real(0.0)),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let j_vec_v = VarId(101);
+            m_pre.data_vars.push(VarDecl {
+                id: j_vec_v,
+                name: "j_vec".into(),
+                kind: VarKind::Data,
+                ty: Ty {
+                    dtype: Dtype::Real,
+                    dims: vec![w.latent_dim],
+                    support: Support::Lower(zero_bound),
+                    stage: Stage::Data,
+                },
+                init: None,
+                span: sp,
+            });
+            let j_vec_e = m_pre.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(j_vec_v),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let k_vec = m_pre.exprs.push(
+                ExprKind::LinOp(LinOp::Sum(vec![
+                    LinOp::Kernel {
+                        dim: w.latent_dim,
+                        kernel: GpKernel::Rbf,
+                        inputs: w.inputs_expr,
+                        params: vec![w.amplitude_expr, w.lengthscale_expr],
+                    },
+                    LinOp::Diag {
+                        dim: w.latent_dim,
+                        diag: j_vec_e,
+                    },
+                ])),
+                sp,
+            );
+            m_pre.deterministic_vars[0].init = Some(k_vec);
+            let mut m_post = m_pre.clone();
+            m_post.state_vars.retain(|v| v.id != w.eliminated_var);
+            m_post
+                .factors
+                .retain(|f| f.id != w.prior_factor_id && f.id != w.obs_factor_id);
+            let y_ref = m_post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(w.obs_var),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let args = vec![
+                w.prior_mean,
+                w.inputs_expr,
+                w.amplitude_expr,
+                w.lengthscale_expr,
+                j_vec_e,
+                y_ref,
+                w.obs_sd,
+            ];
+            let marg = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DENSE_GP_MARGINAL),
+                    args: args.clone(),
+                },
+                sp,
+            );
+            let recon = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DENSE_GP_MATHERON),
+                    args,
+                },
+                sp,
+            );
+            m_post.factors.push(Factor {
+                id: w.marginal_factor_id,
+                plates: Vec::new(),
+                kind: FactorKind::Potential {
+                    expr: marg,
+                    scope: Vec::new(),
+                    role: PotentialRole::Raw,
+                },
+                modifier: None,
+                span: sp,
+            });
+            let mut mw = w.clone();
+            mw.jitter_expr = j_vec_e;
+            mw.reconstruct_matheron = recon;
+            assert!(matches!(
+                verify_certificate(&m_pre, &m_post, &seal_dense_gp(&m_pre, &m_post, mw)),
+                Err(CertError::InvalidDenseGp(_))
+            ));
+        }
+
+        // Mutant 1f: Aliased parameter-stage jitter (`j_alias = j_param` in deterministic_vars) -> InvalidDenseGp!
+        {
+            let mut m_pre = pre.clone();
+            let zero_bound = m_pre.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Const(Literal::Real(0.0)),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let j_param_v = VarId(102);
+            let j_alias_v = VarId(103);
+            m_pre.state_vars.push(VarDecl {
+                id: j_param_v,
+                name: "j_param".into(),
+                kind: VarKind::Param,
+                ty: Ty {
+                    dtype: Dtype::Real,
+                    dims: Vec::new(),
+                    support: Support::Lower(zero_bound),
+                    stage: Stage::Param,
+                },
+                init: None,
+                span: sp,
+            });
+            let j_param_e = m_pre.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(j_param_v),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            m_pre.deterministic_vars.push(VarDecl {
+                id: j_alias_v,
+                name: "j_alias".into(),
+                kind: VarKind::Deterministic,
+                ty: Ty {
+                    dtype: Dtype::Real,
+                    dims: Vec::new(),
+                    support: Support::Lower(zero_bound),
+                    stage: Stage::Data, // even with forged Stage::Data metadata on the alias!
+                },
+                init: Some(j_param_e),
+                span: sp,
+            });
+            let j_alias_e = m_pre.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(j_alias_v),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let k_alias = m_pre.exprs.push(
+                ExprKind::LinOp(LinOp::Sum(vec![
+                    LinOp::Kernel {
+                        dim: w.latent_dim,
+                        kernel: GpKernel::Rbf,
+                        inputs: w.inputs_expr,
+                        params: vec![w.amplitude_expr, w.lengthscale_expr],
+                    },
+                    LinOp::Diag {
+                        dim: w.latent_dim,
+                        diag: j_alias_e,
+                    },
+                ])),
+                sp,
+            );
+            m_pre.deterministic_vars[0].init = Some(k_alias);
+            let mut m_post = m_pre.clone();
+            m_post.state_vars.retain(|v| v.id != w.eliminated_var);
+            m_post
+                .factors
+                .retain(|f| f.id != w.prior_factor_id && f.id != w.obs_factor_id);
+            let y_ref = m_post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(w.obs_var),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let args = vec![
+                w.prior_mean,
+                w.inputs_expr,
+                w.amplitude_expr,
+                w.lengthscale_expr,
+                j_alias_e,
+                y_ref,
+                w.obs_sd,
+            ];
+            let marg = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DENSE_GP_MARGINAL),
+                    args: args.clone(),
+                },
+                sp,
+            );
+            let recon = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DENSE_GP_MATHERON),
+                    args,
+                },
+                sp,
+            );
+            m_post.factors.push(Factor {
+                id: w.marginal_factor_id,
+                plates: Vec::new(),
+                kind: FactorKind::Potential {
+                    expr: marg,
+                    scope: Vec::new(),
+                    role: PotentialRole::Raw,
+                },
+                modifier: None,
+                span: sp,
+            });
+            let mut mw = w.clone();
+            mw.jitter_expr = j_alias_e;
+            mw.reconstruct_matheron = recon;
+            assert!(matches!(
+                verify_certificate(&m_pre, &m_post, &seal_dense_gp(&m_pre, &m_post, mw)),
+                Err(CertError::InvalidDenseGp(_))
+            ));
+        }
+
         // Mutant 5: Corrupted Tono positivity certificate -> TonoReplayFailed!
         {
             let mut mw = w;

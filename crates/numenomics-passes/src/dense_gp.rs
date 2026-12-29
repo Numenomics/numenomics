@@ -638,14 +638,13 @@ fn check_lean_cert_contract(
         return Err(DenseGpCertDeclineReason::DeterministicVarLeak);
     }
 
-    // 3. Prior mean `m` must be plate-free and scalar or `[latent_dim]`.
-    if expr_has_any_free_plate_index(d, *prior_mean) {
-        return Err(DenseGpCertDeclineReason::InvalidPriorMean);
-    }
-    let Some(mean_dims) = expr_dims(d, *prior_mean) else {
-        return Err(DenseGpCertDeclineReason::InvalidPriorMean);
-    };
-    if !mean_dims.is_empty() && mean_dims.as_slice() != [matched.latent_dim] {
+    // 3. Prior mean `m` must be plate-free, scalar or `[latent_dim]`, and directly bindable by
+    //    `runtime/dense_gp.rs::resolve_prior_mean` (constant/fill literal or direct state/data
+    //    Real variable — compound expressions or deterministic aliases cleanly decline so
+    //    existing models remain uncollapsed and bindable under default `enable_dense_gp = true`).
+    if expr_has_any_free_plate_index(d, *prior_mean)
+        || !is_bindable_prior_mean(d, *prior_mean, matched.latent_dim)
+    {
         return Err(DenseGpCertDeclineReason::InvalidPriorMean);
     }
 
@@ -694,12 +693,10 @@ fn check_lean_cert_contract(
     // 6. Jitter `j`: strictly positive, finite, scalar, `Stage::Data` (independent of θ).
     validate_strictly_positive_scalar_data_jitter(d, jitter_expr)?;
 
-    // 7. Hyperparameters `alpha` and `ell`: plate-free, algebraically positive scalars.
+    // 7. Hyperparameters `alpha` and `ell`: plate-free, algebraically positive, directly bindable
+    //    scalar constant or state/data variable (no deterministic aliases/derived expressions).
     for &(param, expr) in &[("alpha", amplitude_expr), ("ell", lengthscale_expr)] {
-        if expr_has_any_free_plate_index(d, expr)
-            || expr_dims(d, expr).as_deref() != Some(&[])
-            || !is_positive_expr(d, expr)
-        {
+        if expr_has_any_free_plate_index(d, expr) || !is_bindable_positive_scalar_param(d, expr) {
             return Err(DenseGpCertDeclineReason::NonPositiveScalarHyperparameter { param });
         }
     }
@@ -747,8 +744,7 @@ fn check_lean_cert_contract(
     }
     if *is_heteroscedastic
         || expr_has_any_free_plate_index(d, *obs_sd)
-        || expr_dims(d, *obs_sd).as_deref() != Some(&[])
-        || !is_positive_expr(d, *obs_sd)
+        || !is_bindable_positive_scalar_param(d, *obs_sd)
     {
         return Err(DenseGpCertDeclineReason::NonScalarObsNoise);
     }
@@ -1098,6 +1094,80 @@ fn validate_strictly_positive_scalar_data_jitter(
     Err(DenseGpCertDeclineReason::InvalidJitter {
         detail: "jitter resolution exceeded depth limit".into(),
     })
+}
+
+/// Checks that `expr` is directly bindable by `runtime/dense_gp.rs::resolve_prior_mean`:
+/// either a finite scalar/vector constant/fill literal (`zeros(N)`, `0.0`, `1.5`) or a direct
+/// `Atom::Ref` to a `Real` variable in `state_vars` or `data_vars` with shape `[]` or `[latent_dim]`.
+/// Compound expressions (`mu + b * w`, `2.0 * mu`, `-1.5`) and deterministic aliases (`mm = ...`)
+/// cleanly decline so existing models stay uncollapsed and bindable under default `enable_dense_gp`.
+fn is_bindable_prior_mean(d: &Density<Constrained>, expr: ExprId, latent_dim: DimId) -> bool {
+    let Some(node) = d.exprs.get(expr) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom:
+                Atom::Fill {
+                    value: Literal::Real(v),
+                }
+                | Atom::Const(Literal::Real(v)),
+            dims,
+        } => v.is_finite() && (dims.is_empty() || dims.as_slice() == [latent_dim]),
+        ExprKind::Atom {
+            atom:
+                Atom::Fill {
+                    value: Literal::Int(_),
+                }
+                | Atom::Const(Literal::Int(_)),
+            dims,
+        } => dims.is_empty() || dims.as_slice() == [latent_dim],
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            dims,
+        } if dims.is_empty() => d
+            .state_vars
+            .iter()
+            .chain(&d.data_vars)
+            .find(|v| v.id == *vid)
+            .is_some_and(|v| {
+                v.ty.dtype == Dtype::Real
+                    && (v.ty.dims.is_empty() || v.ty.dims.as_slice() == [latent_dim])
+            }),
+        _ => false,
+    }
+}
+
+/// Checks that `expr` is directly bindable by `runtime/priors.rs::resolve_scalar_expr` AND
+/// algebraically positive: either a finite strictly positive scalar literal or a direct `Atom::Ref`
+/// to a scalar `Real` variable in `state_vars` or `data_vars` with positive support (never a
+/// `deterministic_vars` alias or derived expression like `aa = alpha` or `ss = sigma * 2.0`).
+fn is_bindable_positive_scalar_param(d: &Density<Constrained>, expr: ExprId) -> bool {
+    let Some(node) = d.exprs.get(expr) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(v)),
+            dims,
+        } => dims.is_empty() && *v > 0.0 && v.is_finite(),
+        ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(v)),
+            dims,
+        } => dims.is_empty() && *v > 0,
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            dims,
+        } if dims.is_empty() => {
+            d.state_vars
+                .iter()
+                .chain(&d.data_vars)
+                .find(|v| v.id == *vid)
+                .is_some_and(|v| v.ty.dtype == Dtype::Real && v.ty.dims.is_empty())
+                && is_positive_expr(d, expr)
+        }
+        _ => false,
+    }
 }
 
 fn extract_data_stage_gp_inputs_name(

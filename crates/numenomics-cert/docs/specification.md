@@ -14,7 +14,7 @@ Before dispatching to any rule-specific witness verifier, `verify_certificate(pr
 6. **Constrained Frame Invariant (`CertError::UnexpectedJacobians`)**: `pre.jacobians.is_empty() && post.jacobians.is_empty()`. Support bijector Jacobians belong strictly to `Density<Unconstrained>` (Pass 6) and must never appear in constrained-frame rewrite proofs.
 7. **Rule/Theorem Pairing (`CertError::UnknownTheorem`)**: `(cert.rule_id, cert.theorem)` must exactly match the registered pair for the `CertWitness` variant.
 
-Across **all eight** witness kinds, the verifier also enforces:
+Across **all nine** witness kinds, the verifier also enforces:
 
 - **Fresh Replacement IDs (`CertError::InvalidPostFactors` / `CertError::InvalidFpStabilize`)**: Elimination and chart-transform witnesses introduce a fresh marginal or replacement factor ID (`marginal_factor_id`, `std_prior_factor_id`, or `marginal_factor`) not already present in `pre.factors`; `fp_stabilize` introduces fresh expression IDs strictly beyond `pre.exprs.len()`.
 - **Surviving Structure Preservation**: Every factor in `pre.factors` outside the eliminated/replaced factor IDs appears unchanged in `post.factors` (and `fp_stabilize` preserves all `dims`, `data_vars`, `state_vars`, and factor/deterministic shells up to the witnessed expression rewrites).
@@ -111,9 +111,9 @@ with atom coordinates `[tau, sigma, n_g, inv_tau_sq, n_g_div_sigma_sq]`:
 
 ### Proved (Formal `SoundRewrite` + Replay-Verified Certificate)
 
-- Measure-theoretic soundness of the eight rewrite rules listed in Section 2 (`ν.bind K = μ`), proved in Lean 4 over Mathlib under `pudding/lean/src/NumenomicsPPL/`.
+- Measure-theoretic soundness of the nine rewrite rules listed in Section 2 (`ν.bind K = μ`), proved in Lean 4 over Mathlib under `pudding/lean/src/NumenomicsPPL/`.
 - Structural integrity, hash binding, non-vacuity, exhaustiveness, fresh factor IDs, and algebraic positivity side-conditions checked on every compile by `verify_certificate`.
-- Strict posterior precision side-condition (`1/tau^2 + n_g/sigma^2 > 0`) for scalar block-diagonal Gaussian elimination via overflow-checked Tono Farkas replay.
+- Strict posterior precision side-condition (`1/tau^2 + n_g/sigma^2 > 0`) for scalar block-diagonal Gaussian elimination and strict positivity (`jitter > 0, ell > 0, sigma > 0 |- jitter + 1/ell^2 + 1/sigma^2 > 0`) for dense RBF GP elimination via overflow-checked Tono Farkas replay.
 
 ### Assumed (Outside the Formal Proof Chain)
 

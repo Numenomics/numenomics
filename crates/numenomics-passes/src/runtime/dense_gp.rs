@@ -437,6 +437,28 @@ pub(super) fn dense_gp_block_val_grad(
         }
     }
 
+    // 1b. Tiny-jitter / extreme-amplitude SPD guard for `K = α² R_ℓ + j I`:
+    //     When `j < n * α² * 1e-8`, f64 rounding can cause `K` to lose Cholesky positive
+    //     definiteness even while `C = K + σ² I` remains numerically PD. Without adding any
+    //     silent extra jitter (preserving the exact certified law), verify `cholesky_in_place(K)`
+    //     here and reject non-PD `K` as `Outcome::OutsideSupport` (-inf) during sampling so no
+    //     accepted draw can ever abort post-sampling Matheron reconstruction!
+    if blk.jitter < (n as f64) * a2 * 1e-8 {
+        let mut chol_k = vec![0.0_f64; n * n];
+        let diag_k = a2 + blk.jitter;
+        for i in 0..n {
+            chol_k[i * n + i] = diag_k;
+            for j in 0..i {
+                let off_k = a2 * r_mat[i * n + j];
+                chol_k[i * n + j] = off_k;
+                chol_k[j * n + i] = off_k;
+            }
+        }
+        if cholesky_in_place(&mut chol_k, n).is_err() {
+            return Err(Outcome::OutsideSupport);
+        }
+    }
+
     // 2. Cholesky-factorize `C = L_C L_C^T` using centralized `numenomics_core::simd::cholesky_in_place`.
     if cholesky_in_place(&mut chol_c, n).is_err() {
         return Err(Outcome::Fault {

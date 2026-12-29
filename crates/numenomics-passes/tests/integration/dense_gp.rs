@@ -1788,3 +1788,237 @@ model gp_2d_mean_data_j[N, D](x: real[N, D], j_data: positive, y: real[N]) {
         Err(CertError::InvalidPostFactors(_))
     ));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase2_default_on_bindability_declines_compound_means_and_aliased_hyperparams() {
+    // Regression test for Opus review blocker: with `enable_dense_gp = true` by default,
+    // compound/aliased prior means and deterministic-alias scalar hyperparameters MUST
+    // cleanly decline Pass 4 Dense GP certification (so they stay uncollapsed and bind cleanly!)
+    // rather than certifying a plan that `ReducedPosterior::bind` rejects.
+    let cases: &[(&str, &str, bool)] = &[
+        // 1. Compound prior mean `mu + b * w`
+        (
+            "gp_compound_mean",
+            r"
+model gp_compound_mean[N](x: real[N], w: real[N], y: real[N]) {
+    mu ~ normal(0.0, 2.0)
+    b ~ normal(0.0, 1.0)
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(mu + b * w, k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+",
+            true,
+        ),
+        // 2. Deterministic-aliased compound prior mean `mm = mu + b * w`
+        (
+            "gp_aliased_mean",
+            r"
+model gp_aliased_mean[N](x: real[N], w: real[N], y: real[N]) {
+    mu ~ normal(0.0, 2.0)
+    b ~ normal(0.0, 1.0)
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    mm = mu + b * w
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(mm, k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+",
+            true,
+        ),
+        // 3. Negative scalar literal prior mean `-1.5` (`MapOp::Neg`)
+        (
+            "gp_neg_const_mean",
+            r"
+model gp_neg_const_mean[N](x: real[N], y: real[N]) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(-1.5, k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+",
+            false,
+        ),
+        // 4. Scaled prior mean `2.0 * mu`
+        (
+            "gp_scaled_mean",
+            r"
+model gp_scaled_mean[N](x: real[N], y: real[N]) {
+    mu ~ normal(0.0, 2.0)
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(2.0 * mu, k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+",
+            false,
+        ),
+        // 5. Deterministic-aliased amplitude `aa = alpha`
+        (
+            "gp_aliased_alpha",
+            r"
+model gp_aliased_alpha[N](x: real[N], y: real[N]) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    aa = alpha
+    k_cov = rbf(x, aa, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(zeros(N), k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+",
+            false,
+        ),
+        // 6. Derived deterministic observation noise `ss = sigma * 2.0`
+        (
+            "gp_derived_sigma",
+            r"
+model gp_derived_sigma[N](x: real[N], y: real[N]) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    ss: positive = sigma * 2.0
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(zeros(N), k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], ss) }
+}
+",
+            false,
+        ),
+    ];
+
+    for &(entry, src, has_w) in cases {
+        let model = parse_model(src, entry);
+        let plan = compile_plan(&model, CompileOptions::default())
+            .unwrap_or_else(|e| panic!("default compile failed for `{entry}`: {e}"));
+        assert!(
+            plan.dense_gp_eliminations.is_empty(),
+            "`{entry}` must decline Dense GP certification cleanly instead of failing at bind time"
+        );
+        assert_eq!(
+            plan.dense_gp_cert_declines.len(),
+            1,
+            "`{entry}` must record explicit DenseGpCertDecline"
+        );
+        plan.replay_certificates()
+            .unwrap_or_else(|e| panic!("cert replay failed for `{entry}`: {e}"));
+
+        let mut bound = BoundData::new()
+            .with_dim("N", 4)
+            .with_reals("x", vec![-1.5, -0.5, 0.5, 1.5])
+            .with_reals("y", vec![0.2, -0.1, 0.5, 0.3]);
+        if has_w {
+            bound = bound.with_reals("w", vec![0.1, 0.4, -0.3, 0.8]);
+        }
+        let post = ReducedPosterior::bind(plan, &bound)
+            .unwrap_or_else(|e| panic!("default bind failed for `{entry}`: {e}"));
+        let q = vec![0.1_f64; post.layout().total_dim];
+        let mut g = vec![0.0_f64; post.layout().total_dim];
+        let mut scratch = ReducedScratch::default();
+        assert!(
+            post.eval_value_grad(&q, &mut g, &mut scratch)
+                .as_finite()
+                .is_some(),
+            "`{entry}` uncollapsed fallback must evaluate cleanly"
+        );
+    }
+
+    // Positive invariant: every certified Dense GP variant binds & evaluates cleanly!
+    let certified_variants: &[(&str, &str)] = &[
+        (
+            "gp_cert_const_mean",
+            r"
+model gp_cert_const_mean[N](x: real[N], y: real[N]) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(1.5, k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+",
+        ),
+        (
+            "gp_cert_data_vec_mean",
+            r"
+model gp_cert_data_vec_mean[N](x: real[N], m0: real[N], y: real[N]) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(m0, k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+",
+        ),
+        (
+            "gp_cert_state_vec_mean",
+            r"
+model gp_cert_state_vec_mean[N](x: real[N], y: real[N]) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    plate i in N { m[i] ~ normal(0.0, 2.0) }
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(m, k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+",
+        ),
+        (
+            "gp_cert_const_sigma",
+            r"
+model gp_cert_const_sigma[N](x: real[N], y: real[N]) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(zeros(N), k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], 0.35) }
+}
+",
+        ),
+    ];
+
+    for &(entry, src) in certified_variants {
+        let model = parse_model(src, entry);
+        let plan = compile_plan(&model, CompileOptions::default())
+            .unwrap_or_else(|e| panic!("compile failed for `{entry}`: {e}"));
+        assert_eq!(
+            plan.dense_gp_eliminations.len(),
+            1,
+            "`{entry}` should certify Dense GP elimination"
+        );
+        plan.replay_certificates()
+            .unwrap_or_else(|e| panic!("cert replay failed for `{entry}`: {e}"));
+        let bound = BoundData::new()
+            .with_dim("N", 4)
+            .with_reals("x", vec![-1.5, -0.5, 0.5, 1.5])
+            .with_reals("m0", vec![0.1, -0.2, 0.3, -0.1])
+            .with_reals("y", vec![0.2, -0.1, 0.5, 0.3]);
+        let post = ReducedPosterior::bind(plan, &bound)
+            .unwrap_or_else(|e| panic!("certified `{entry}` MUST bind cleanly: {e}"));
+        let q = vec![0.1_f64; post.layout().total_dim];
+        let mut g = vec![0.0_f64; post.layout().total_dim];
+        let mut scratch = ReducedScratch::default();
+        assert!(
+            post.eval_value_grad(&q, &mut g, &mut scratch)
+                .as_finite()
+                .is_some(),
+            "certified `{entry}` must evaluate finite value+grad"
+        );
+        let draw = post
+            .reconstruct(&q, 42)
+            .unwrap_or_else(|e| panic!("certified `{entry}` must reconstruct cleanly: {e}"));
+        assert_eq!(draw.values["f"].len(), 4);
+    }
+}

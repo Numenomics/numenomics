@@ -1,11 +1,17 @@
 //! End-to-end Pass 4 certified dense RBF GP (`Numenomics/numenomics#186`, `NumenomicsPPL.denseGp_sound`)
 //! audit & Cascade NUTS posterior recovery tests:
 //! 1. `gp_rbf_centered.num`: eliminates `N` latent GP dims (`N + 3 → 3`), replays Tono positivity
-//!    certificate, passes `audit_plan` (`RefInterpreter` vs `CompiledDensity` + FD gradient `< 1e-12`),
-//!    and recovers exact posterior `(alpha, ell, sigma, f)` means & SDs with zero divergences!
+//!    certificate, passes `audit_plan` (`RefInterpreter` vs `CompiledDensity` value `< 1e-12` and
+//!    central FD gradient `< 1e-8`), and recovers exact posterior `(alpha, ell, sigma, f)` means &
+//!    SDs with zero divergences!
 //! 2. `gp_chol_noncentered.num`: cleanly declines Pass 4 Dense GP certification under Contract
 //!    Points 1 & 2 (`PriorNotCenteredCovariance`), never emits an unproved `CertWitness::DenseGp`,
 //!    and passes `audit_plan` cleanly uncollapsed.
+//! 3. Compound/aliased prior means & scalar hyperparameters cleanly decline and still bind + audit
+//!    under default `CompileOptions::default()`.
+//! 4. Tiny jitter (`j = 1e-12, N = 40`, wide amplitude prior) rejects numerically non-PD `K`
+//!    during sampling without adding silent jitter, so `sample_posterior` never aborts during
+//!    post-sampling Matheron reconstruction.
 
 use numenomics_cert::{RULE_DENSE_GP_MARGINAL, THEOREM_DENSE_GP_MARGINAL};
 use numenomics_lower::{SampleConfig, audit_plan, sample_posterior};
@@ -237,4 +243,170 @@ fn gp_chol_noncentered_declines_lean_certification_cleanly_and_audits_uncollapse
         "gp_chol_noncentered grad audit failed: grad_max_diff={:.3e}",
         report.grad_max_diff
     );
+}
+
+#[test]
+fn compound_mean_and_aliased_hyperparams_decline_and_audit_under_default_options() {
+    let reg = ModuleRegistry::new();
+    let cases: &[(&str, &str, bool)] = &[
+        (
+            "gp_compound_mean_audit",
+            r"
+model gp_compound_mean_audit[N](x: real[N], w: real[N], y: real[N]) {
+    mu ~ normal(0.0, 2.0)
+    b ~ normal(0.0, 1.0)
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(mu + b * w, k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+",
+            true,
+        ),
+        (
+            "gp_aliased_mean_audit",
+            r"
+model gp_aliased_mean_audit[N](x: real[N], w: real[N], y: real[N]) {
+    mu ~ normal(0.0, 2.0)
+    b ~ normal(0.0, 1.0)
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    mm = mu + b * w
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(mm, k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+",
+            true,
+        ),
+        (
+            "gp_aliased_alpha_audit",
+            r"
+model gp_aliased_alpha_audit[N](x: real[N], y: real[N]) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    aa = alpha
+    k_cov = rbf(x, aa, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(zeros(N), k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], sigma) }
+}
+",
+            false,
+        ),
+        (
+            "gp_derived_sigma_audit",
+            r"
+model gp_derived_sigma_audit[N](x: real[N], y: real[N]) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    ss: positive = sigma * 2.0
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(zeros(N), k_cov)
+    plate i in N { observe y[i] ~ normal(f[i], ss) }
+}
+",
+            false,
+        ),
+    ];
+
+    for &(entry, src, has_w) in cases {
+        let model = compile_source(src, &reg, Some(entry)).expect("compile");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        assert!(
+            plan.dense_gp_eliminations.is_empty(),
+            "`{entry}` must decline Dense GP certification cleanly"
+        );
+        assert_eq!(plan.dense_gp_cert_declines.len(), 1);
+        let mut bound = BoundData::new()
+            .with_dim("N", 5)
+            .with_reals("x", vec![-2.0, -1.0, 0.0, 1.0, 2.0])
+            .with_reals("y", vec![0.4, -0.3, 0.6, -0.1, 0.2]);
+        if has_w {
+            bound = bound.with_reals("w", vec![-0.5, 0.2, 0.8, -0.1, 0.4]);
+        }
+        let report = audit_plan(&plan, &bound)
+            .unwrap_or_else(|e| panic!("audit_plan failed for `{entry}`: {e}"));
+        assert!(
+            report.passed && report.grad_passed,
+            "`{entry}` default uncollapsed audit failed: max_diff={:.3e}, grad_max_diff={:.3e}",
+            report.max_diff,
+            report.grad_max_diff
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::cast_precision_loss)]
+fn tiny_jitter_wide_amplitude_never_aborts_matheron_reconstruction_after_sampling() {
+    // Regression test for Opus should-fix: with tiny jitter `j = 1e-12`, `N = 40` closely spaced
+    // inputs, and a very wide amplitude prior (`half_normal(50.0)`), extreme amplitude proposals
+    // make `K = α² R_ℓ + j I` lose f64 Cholesky PD even while `C = K + σ² I` stays PD.
+    // The SPD guard in `dense_gp_block_val_grad` rejects non-PD `K` as `-inf` during sampling
+    // (never adding silent jitter!), so `sample_posterior` completes and reconstructs every draw!
+    let src = r"
+model gp_tiny_jitter[N](x: real[N], y: real[N]) {
+    alpha: positive ~ half_normal(50.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = rbf(x, alpha, ell) + diag(1e-12, N)
+    f: real[N] ~ mv_normal(zeros(N), k_cov)
+    plate i in N {
+        observe y[i] ~ normal(f[i], sigma)
+    }
+}
+";
+    let reg = ModuleRegistry::new();
+    let model = compile_source(src, &reg, Some("gp_tiny_jitter")).expect("compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile_plan");
+    assert_eq!(plan.dense_gp_eliminations.len(), 1);
+    plan.replay_certificates().expect("replay cert");
+
+    let n = 40usize;
+    let x: Vec<f64> = (0..n)
+        .map(|i| -2.0 + 4.0 * (i as f64) / ((n - 1) as f64))
+        .collect();
+    let y: Vec<f64> = x
+        .iter()
+        .enumerate()
+        .map(|(i, &xi)| 1.5 * (1.1 * xi).sin() + 0.3 * (((i * 13 + 5) % 11) as f64 - 5.0) / 5.0)
+        .collect();
+    let bound = BoundData::new()
+        .with_dim("N", n)
+        .with_reals("x", x)
+        .with_reals("y", y);
+    let posterior = ReducedPosterior::bind(plan, &bound).expect("bind tiny jitter GP");
+    assert_eq!(posterior.layout().total_dim, 3);
+
+    // Explicitly verify an extreme-amplitude point where K is non-PD in f64 is rejected as
+    // OutsideSupport during evaluation (NOT accepted into the chain!).
+    let extreme_q = vec![(1e5_f64).ln(), (3.0_f64).ln(), (0.5_f64).ln()];
+    let mut extreme_g = vec![0.0_f64; 3];
+    let mut scratch = numenomics_passes::ReducedScratch::default();
+    assert_eq!(
+        posterior.eval_value_grad(&extreme_q, &mut extreme_g, &mut scratch),
+        numenomics_model::Outcome::OutsideSupport,
+        "non-PD K at extreme amplitude must be rejected during sampling"
+    );
+
+    let cfg = SampleConfig {
+        n_chains: 2,
+        n_warmup: 250,
+        n_draws: 250,
+        seed: 20_261_230,
+    };
+    let out = sample_posterior(&posterior, &cfg, "gp_tiny_jitter")
+        .expect("tiny-jitter GP sampling + Matheron reconstruction must not abort");
+    assert_eq!(out.reduced_dim, 3);
+    assert_eq!(out.full_dim, n + 3);
+    assert_eq!(out.reconstructed_draws.len(), 500);
+    for draw in &out.reconstructed_draws {
+        let f_vals = &draw.values["f"];
+        assert_eq!(f_vals.len(), n);
+        assert!(f_vals.iter().all(|v| v.is_finite()));
+    }
 }
