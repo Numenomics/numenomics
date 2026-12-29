@@ -3166,17 +3166,19 @@ impl FgLowerCtx<'_> {
     /// Purely structural IR detector for Lean-backed `guarded` semi-BYM2 spatial transport
     /// (`Cascade.Transforms.GuardedRoot`, `GuardedTransport`, `PriorWarps`).
     ///
-    /// Matches (with zero model-name, dim-count, or dataset-constant dispatch):
+    /// Scope: **offset-only** BYM2 spatial models with direct scalar coordinates `(beta0,
+    /// log sigma, logit rho)` (models with per-node covariates or coupled global expressions
+    /// decline cleanly). Matches (with zero model-name, dim-count, or dataset-constant dispatch):
     /// 1. Two distinct 1D unconstrained `Real[R]` fields (`phi`, `theta`) with `N >= 4` and
     ///    `Identity` bijectors.
     /// 2. Connected ICAR / graph-Laplacian pairwise edge factor on `phi` (`weight > 0`).
     /// 3. Positive soft sum-to-zero constraint on `phi` (`kappa > 0`).
     /// 4. IID `Normal(0, 1)` prior on `theta`.
-    /// 5. Scalar hyperparameters `sigma` (structurally proved `> 0`) and `rho` (structurally
-    ///    proved in `(0, 1)`), with `PoissonLog` or constant-precision `Gaussian` likelihood
-    ///    whose linear predictor is
-    ///    `offset[i] + beta0(g) + sigma * (sqrt(1 - rho) * theta[i] + sqrt(rho / c) * phi[i])`
-    ///    for every region `i in 0..N` (`c > 0`).
+    /// 5. Scalar hyperparameters `beta0` (direct `Real` intercept), `sigma` (direct `Exp`
+    ///    positive scale), and `rho` (independent direct `Sigmoid` unit-interval mixing weight),
+    ///    with `PoissonLog` or constant-precision `Gaussian` likelihood whose linear predictor is
+    ///    `offset[i] + beta0 + sigma * (sqrt(1 - rho) * theta[i] + sqrt(rho / c) * phi[i])`
+    ///    for every region `i in 0..N` (`c > 0`, constant `offset[i]`).
     /// 6. Strict exclusivity: no other factor in the model references `phi` or `theta`.
     #[allow(clippy::too_many_lines)]
     fn detect_bym2_guarded_transport(
@@ -3305,6 +3307,9 @@ impl FgLowerCtx<'_> {
                 let rho_logit_coord = rho_expr
                     .single_sigmoid_slot()
                     .filter(|r| !beta0_expr.deps.contains(r) && !sigma_expr.deps.contains(r));
+                if beta0_coord.is_none() || sigma_log_coord.is_none() || rho_logit_coord.is_none() {
+                    continue;
+                }
 
                 return Some(Bym2GuardedTransportSpec {
                     n_nodes,

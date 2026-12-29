@@ -1,6 +1,11 @@
 //! Stage-0 / Layer-2 Lean-backed `guarded` semi-BYM2 spatial transport
 //! (`Cascade.Transforms.GuardedRoot`, `GuardedTransport`, `PriorWarps`).
 //!
+//! Scope: **offset-only** BYM2 spatial models (`offset[i] + beta0 + sigma * (sqrt(1 - rho) * theta[i] + sqrt(rho / c) * phi[i])`)
+//! with direct scalar global coordinates `(beta0, log sigma, logit rho)`. Models with per-node
+//! regression covariates or compound/coupled global expressions decline cleanly with zero state
+//! leakage.
+//!
 //! Wraps any [`Target`] with an exact, globally invertible joint diffeomorphism over
 //! `(globals, phi[0..N], theta[0..N])`:
 //!
@@ -21,14 +26,18 @@
 //!    - Volume scalar `s(sigma, rho) > 0` combining exact Takahashi diagonal precision match
 //!      `p_{0,i} = (Q_0^{-1})_{ii}^{-1} - lambda_{0,i} > 0` with a `C^2` cubic spline residual
 //!      along `psi = arcsin(sqrt(rho)) in [0, pi/2]` matching exact `-0.5/N (log det Q - log det Q_0)`.
-//!    - `Beta(1/2, 1/2)` warp `rho = sin^2(pi/2 * Phi(u_rho))` (`PriorWarps.betaHalfWarp_logJacobian`)
-//!      with cancellation-free tail arithmetic for both `u_rho <= 0` and `u_rho > 0`.
+//!    - Mandatory `Beta(1/2, 1/2)` warp `rho = sin^2(pi/2 * Phi(u_rho))`
+//!      (`PriorWarps.betaHalfWarp_logJacobian`) with cancellation-free tail arithmetic for both
+//!      `u_rho <= 0` and `u_rho > 0` (avoiding `sigmoid(z) == 1.0` support truncation at large
+//!      `logit rho`).
 //!    - `C^2` natural cubic spline `phi` shift `shift(beta0, psi) = m_0(psi) + (beta0 - beta0_ref) m_1(psi)`
 //!      tabulated along `psi in [0, pi/2]` (analytic at both `rho -> 0+` and `rho -> 1-`).
-//! 4. **Fail-closed fallback gate:**
-//!    Declines cleanly (falling back to baseline with zero state leakage) when pilot
-//!    `sd(log sigma) > 0.25` ([`MAX_PILOT_LOG_SIGMA_SD`]), or when any structural, range-proof,
-//!    graph-connectivity, certificate, or probe-point audit check fails.
+//! 4. **Fail-closed Laplace heuristic fallback gate:**
+//!    Declines cleanly (falling back to baseline with zero state leakage) when the deterministic
+//!    sparse Laplace marginal heuristic estimates `sd(log sigma) > 0.25`
+//!    ([`MAX_PILOT_LOG_SIGMA_SD`]), when any Laplace curvature/profile probe fails or is
+//!    non-finite, or when any structural, range-proof, graph-connectivity, certificate, or
+//!    probe-point audit check fails.
 
 #![forbid(unsafe_code)]
 
@@ -52,8 +61,8 @@ use numenomics_ir::{Bym2GuardedTransportSpec, Bym2LikelihoodSpec, TapeScratch};
 
 use crate::target::Target;
 
-/// Default maximum pilot `sd(log sigma)` above which `guarded` semi-BYM2 cleanly falls back to
-/// baseline Cascade.
+/// Default maximum Laplace heuristic pilot `sd(log sigma)` above which `guarded` semi-BYM2
+/// cleanly falls back to baseline Cascade.
 pub const MAX_PILOT_LOG_SIGMA_SD: f64 = 0.25;
 
 /// Number of uniformly spaced knots on `psi = arcsin(sqrt(rho)) in [0, pi/2]` for the `C^2`
@@ -760,9 +769,10 @@ impl<'a, T: Target + ?Sized> Bym2GuardedPulledTarget<'a, T> {
     }
 
     /// Deterministically calibrate `(beta0_ref, sigma_ref, rho_ref, obs_weights, working_y)` and
-    /// pilot `sd(log sigma)` via sparse Laplace marginal optimization on `inner`, enforce the
-    /// `sd(log sigma) <= max_pilot_log_sigma_sd` fallback gate, and construct a certified
-    /// [`Bym2GuardedPulledTarget`].
+    /// the Laplace heuristic pilot `sd(log sigma)` via sparse Laplace marginal optimization on
+    /// `inner`, enforce the `sd(log sigma) <= max_pilot_log_sigma_sd` fallback gate, and construct
+    /// a certified [`Bym2GuardedPulledTarget`] (offset-only BYM2 with direct `(beta0, log sigma,
+    /// logit rho)` coordinates).
     #[allow(clippy::too_many_lines)]
     #[must_use]
     pub fn try_calibrate_and_new(
@@ -786,6 +796,22 @@ impl<'a, T: Target + ?Sized> Bym2GuardedPulledTarget<'a, T> {
                 pilot_log_sigma_sd: None,
             };
         };
+        let Some(rho_logit_coord) = spec.rho_logit_coord else {
+            return Bym2CalibrationOutcome::Declined {
+                pilot_evals: 0,
+                reason: "rho expression is not an independent direct logit coordinate (Beta(1/2, 1/2) warp required)"
+                    .to_owned(),
+                pilot_log_sigma_sd: None,
+            };
+        };
+        let Some(beta0_coord) = spec.beta0_coord else {
+            return Bym2CalibrationOutcome::Declined {
+                pilot_evals: 0,
+                reason: "beta0 expression is not a direct scalar intercept coordinate".to_owned(),
+                pilot_log_sigma_sd: None,
+            };
+        };
+        let _ = (sigma_log_coord, rho_logit_coord, beta0_coord);
         let Some((plan, perm_fwd, perm_inv)) = build_bym2_amd_plan(n, &spec.edges) else {
             return Bym2CalibrationOutcome::Declined {
                 pilot_evals: 0,
@@ -881,35 +907,30 @@ impl<'a, T: Target + ?Sized> Bym2GuardedPulledTarget<'a, T> {
             };
         };
 
-        // Deterministic coordinate optimization (3 sweeps of safeguarded quadratic 1D steps).
-        let has_beta0 = spec.beta0_coord.is_some();
-        let has_rho = spec.rho_logit_coord.is_some();
+        // Deterministic coordinate optimization (3 sweeps of safeguarded quadratic 1D steps
+        // over direct `(beta0, log_sigma, logit_rho)` coordinates).
         let mut step_b0 = 0.4_f64;
         let mut step_ls = 0.4_f64;
         let mut step_lr = 0.8_f64;
         for _sweep in 0..3 {
-            if has_beta0 {
-                (b0, cur_lp) = optimize_1d_quad(b0, cur_lp, step_b0, -10.0, 10.0, |x| {
-                    pilot.eval_marginal_lp(x, log_sig, logit_rho)
-                });
-                step_b0 *= 0.45;
-            }
+            (b0, cur_lp) = optimize_1d_quad(b0, cur_lp, step_b0, -10.0, 10.0, |x| {
+                pilot.eval_marginal_lp(x, log_sig, logit_rho)
+            });
+            step_b0 *= 0.45;
             (log_sig, cur_lp) = optimize_1d_quad(log_sig, cur_lp, step_ls, -4.5, 2.5, |x| {
                 pilot.eval_marginal_lp(b0, x, logit_rho)
             });
             step_ls *= 0.45;
-            if has_rho {
-                (logit_rho, cur_lp) =
-                    optimize_1d_quad(logit_rho, cur_lp, step_lr, -4.5, 4.5, |x| {
-                        pilot.eval_marginal_lp(b0, log_sig, x)
-                    });
-                step_lr *= 0.45;
-            }
+            (logit_rho, cur_lp) = optimize_1d_quad(logit_rho, cur_lp, step_lr, -4.5, 4.5, |x| {
+                pilot.eval_marginal_lp(b0, log_sig, x)
+            });
+            step_lr *= 0.45;
         }
 
-        // Estimate `pilot_log_sigma_sd` from BOTH local curvature (Hessian Schur complement with
-        // `beta0` / `logit_rho`) AND left/right profile drops at `log_sig ± max_pilot_log_sigma_sd`
-        // so asymmetric funnels toward `sigma -> 0+` cleanly decline.
+        // Laplace heuristic estimate of `pilot_log_sigma_sd`: combines local curvature (Schur
+        // complement with `logit_rho`) and left/right profile drops at `log_sig ± delta` so
+        // asymmetric funnels toward `sigma -> 0+` cleanly decline. Fails closed on any failed or
+        // non-finite curvature probe.
         let delta = max_pilot_log_sigma_sd.clamp(0.05, 0.5);
         let h_s = 0.08_f64.min(0.5 * delta);
         let (Some(lp_s_plus), Some(lp_s_minus)) = (
@@ -931,29 +952,44 @@ impl<'a, T: Target + ?Sized> Bym2GuardedPulledTarget<'a, T> {
             };
         }
 
-        // Account for cross-curvature with `logit_rho` (and `beta0` if present) via 2x2/3x3 block.
+        // Account for cross-curvature with `logit_rho` via 2x2 Schur complement; fail closed if
+        // any probe fails or produces a non-finite curvature entry.
         let mut eff_prec_ss = neg_h_ss;
-        if has_rho {
-            let h_r = 0.25_f64;
-            if let (Some(lp_rp), Some(lp_rm), Some(lp_pp), Some(lp_mm)) = (
-                pilot.eval_marginal_lp(b0, log_sig, logit_rho + h_r),
-                pilot.eval_marginal_lp(b0, log_sig, logit_rho - h_r),
-                pilot.eval_marginal_lp(b0, log_sig + h_s, logit_rho + h_r),
-                pilot.eval_marginal_lp(b0, log_sig - h_s, logit_rho - h_r),
-            ) {
-                let neg_h_rr = -(lp_rp - 2.0 * cur_lp + lp_rm) / (h_r * h_r);
-                // Mixed partial via diagonal stencil:
-                // `f(+,+) + f(-,-) - f(+,0) - f(-,0) - f(0,+) - f(0,-) + 2 f(0,0) = 2 h_s h_r f_sr`.
-                let neg_h_sr = -(lp_pp + lp_mm - lp_s_plus - lp_s_minus - lp_rp - lp_rm
-                    + 2.0 * cur_lp)
-                    / (2.0 * h_s * h_r);
-                if neg_h_rr > 1e-4 && neg_h_sr.is_finite() {
-                    let schur = neg_h_ss - (neg_h_sr * neg_h_sr) / neg_h_rr;
-                    if schur.is_finite() {
-                        eff_prec_ss = eff_prec_ss.min(schur);
-                    }
-                }
+        let h_r = 0.25_f64;
+        let (Some(lp_rp), Some(lp_rm), Some(lp_pp), Some(lp_mm)) = (
+            pilot.eval_marginal_lp(b0, log_sig, logit_rho + h_r),
+            pilot.eval_marginal_lp(b0, log_sig, logit_rho - h_r),
+            pilot.eval_marginal_lp(b0, log_sig + h_s, logit_rho + h_r),
+            pilot.eval_marginal_lp(b0, log_sig - h_s, logit_rho - h_r),
+        ) else {
+            return Bym2CalibrationOutcome::Declined {
+                pilot_evals: pilot.evals,
+                reason: "non-finite Laplace marginal curvature probe around logit_rho".to_owned(),
+                pilot_log_sigma_sd: None,
+            };
+        };
+        let neg_h_rr = -(lp_rp - 2.0 * cur_lp + lp_rm) / (h_r * h_r);
+        // Mixed partial via diagonal stencil:
+        // `f(+,+) + f(-,-) - f(+,0) - f(-,0) - f(0,+) - f(0,-) + 2 f(0,0) = 2 h_s h_r f_sr`.
+        let neg_h_sr = -(lp_pp + lp_mm - lp_s_plus - lp_s_minus - lp_rp - lp_rm + 2.0 * cur_lp)
+            / (2.0 * h_s * h_r);
+        if !neg_h_rr.is_finite() || !neg_h_sr.is_finite() {
+            return Bym2CalibrationOutcome::Declined {
+                pilot_evals: pilot.evals,
+                reason: "non-finite (log_sigma, logit_rho) Laplace curvature estimate".to_owned(),
+                pilot_log_sigma_sd: None,
+            };
+        }
+        if neg_h_rr > 1e-4 {
+            let schur = neg_h_ss - (neg_h_sr * neg_h_sr) / neg_h_rr;
+            if !schur.is_finite() {
+                return Bym2CalibrationOutcome::Declined {
+                    pilot_evals: pilot.evals,
+                    reason: "non-finite Schur complement precision for log_sigma".to_owned(),
+                    pilot_log_sigma_sd: None,
+                };
             }
+            eff_prec_ss = eff_prec_ss.min(schur);
         }
         let hessian_sd = if eff_prec_ss > 0.0 {
             eff_prec_ss.recip().sqrt()
@@ -1006,9 +1042,6 @@ impl<'a, T: Target + ?Sized> Bym2GuardedPulledTarget<'a, T> {
             };
         };
         let pilot_evals = pilot.evals;
-
-        // Avoid unused variable warning on `sigma_log_coord` (verified non-None above).
-        let _ = sigma_log_coord;
 
         let cal = Bym2CalibratedParams {
             beta0_ref,
@@ -1713,19 +1746,20 @@ fn validate_spec_structure(dim: usize, spec: &Bym2GuardedTransportSpec) -> Optio
             return None;
         }
     }
-    // Structural range proofs (`sigma > 0`, `rho in (0, 1)`).
+    // Structural range proofs (`sigma > 0`, `rho in (0, 1)`), plus mandatory independent direct
+    // logit coordinate for `rho` so the cancellation-free `Beta(1/2, 1/2)` warp always applies
+    // (avoiding `sigmoid(z) == 1.0` support truncation for `logit rho > 36.7`).
     if !spec.sigma_expr.is_proved_strictly_positive() || !spec.rho_expr.is_proved_unit_interval() {
         return None;
     }
-    if let Some(r) = spec.rho_logit_coord {
-        if r >= dim
-            || is_latent[r]
-            || spec.rho_expr.single_sigmoid_slot() != Some(r)
-            || spec.beta0_expr.deps.contains(&r)
-            || spec.sigma_expr.deps.contains(&r)
-        {
-            return None;
-        }
+    let r = spec.rho_logit_coord?;
+    if r >= dim
+        || is_latent[r]
+        || spec.rho_expr.single_sigmoid_slot() != Some(r)
+        || spec.beta0_expr.deps.contains(&r)
+        || spec.sigma_expr.deps.contains(&r)
+    {
+        return None;
     }
     if let Some(b) = spec.beta0_coord
         && (b >= dim || is_latent[b] || spec.beta0_expr.single_identity_slot() != Some(b))
@@ -2601,57 +2635,73 @@ mod tests {
             (log_abs_det_fd - lj_exact).abs() <= 1e-8 * (1.0 + lj_exact.abs()),
             "exact D x D log|det(dz/du)| mismatch: fd={log_abs_det_fd:.12} analytic={lj_exact:.12}"
         );
-
-        // Also verify non-warped mode (`rho_logit_coord: None`) roundtrip + FD gradient parity!
-        let mut unwarped_spec = spec;
-        unwarped_spec.rho_logit_coord = None;
-        let Bym2CalibrationOutcome::Active {
-            target: unwarped, ..
-        } = Bym2GuardedPulledTarget::try_calibrate_and_new(
-            &target,
-            unwarped_spec,
-            MAX_PILOT_LOG_SIGMA_SD,
-        )
-        else {
-            panic!("expected active unwarped guarded BYM2 transport");
-        };
-        assert!(!unwarped.beta_warp_active());
-        let mut z_uw = vec![0.0; d];
-        let lj_uw = unwarped.forward_into(&u_jac, &mut z_uw).expect("uw fwd");
-        let mut u_uw_rt = vec![0.0; d];
-        let lj_uw_inv = unwarped.inverse_into(&z_uw, &mut u_uw_rt).expect("uw inv");
-        assert!((lj_uw - lj_uw_inv).abs() <= 1e-12 * (1.0 + lj_uw.abs()));
-        let uw_rt_err = u_jac
-            .iter()
-            .zip(&u_uw_rt)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f64, f64::max);
-        assert!(uw_rt_err <= 1e-13, "unwarped roundtrip err={uw_rt_err:.3e}");
-        let mut g_uw = vec![0.0; d];
-        let lp_uw = unwarped.log_density_grad(&u_jac, &mut g_uw);
-        assert!(lp_uw.is_finite());
-        for &j in &[0usize, 1, 2, 3, 3 + n, d - 1] {
-            let g_fd = fd6(
-                |xj| {
-                    let mut up = u_jac.clone();
-                    up[j] = xj;
-                    unwarped.log_density(&up)
-                },
-                u_jac[j],
-                1e-4,
-            );
-            assert!(
-                (g_uw[j] - g_fd).abs() <= 1e-7 * (1.0 + g_fd.abs()),
-                "unwarped coord {j}: analytic={} fd={g_fd}",
-                g_uw[j]
-            );
-        }
     }
 
     #[test]
     fn bym2_guarded_negative_controls_fail_closed_with_zero_leakage() {
-        let target = make_synthetic_bym2(4, 4, 15.0, 0.55, 0.65, 99);
+        let target = make_synthetic_bym2(6, 6, 25.0, 0.55, 0.65, 99);
         let base_spec = target.build_spec();
+
+        // 0a. Missing `rho_logit_coord` (`None`) MUST decline immediately with zero pilot evals
+        //     (prevents unwarped `sigmoid(z) == 1.0` support truncation for `logit rho > 36.7`).
+        let mut no_rho_warp = base_spec.clone();
+        no_rho_warp.rho_logit_coord = None;
+        assert!(matches!(
+            Bym2GuardedPulledTarget::try_calibrate_and_new(
+                &target,
+                no_rho_warp.clone(),
+                MAX_PILOT_LOG_SIGMA_SD
+            ),
+            Bym2CalibrationOutcome::Declined { pilot_evals: 0, .. }
+        ));
+        let dummy_cal = Bym2CalibratedParams {
+            beta0_ref: 0.0,
+            sigma_ref: 0.5,
+            rho_ref: 0.5,
+            obs_weights: vec![1.0; target.n],
+            working_y: vec![0.0; target.n],
+            pilot_log_sigma_sd: Some(0.1),
+        };
+        assert!(
+            Bym2GuardedPulledTarget::try_new(
+                &target,
+                no_rho_warp,
+                dummy_cal,
+                MAX_PILOT_LOG_SIGMA_SD
+            )
+            .is_none(),
+            "try_new must also decline unwarped rho_logit_coord = None"
+        );
+
+        // 0b. Missing `beta0_coord` (`None`) MUST decline immediately with zero pilot evals
+        //     (prevents unmodeled/coupled intercept expressions bypassing the pilot gate).
+        let mut no_beta0_coord = base_spec.clone();
+        no_beta0_coord.beta0_coord = None;
+        assert!(matches!(
+            Bym2GuardedPulledTarget::try_calibrate_and_new(
+                &target,
+                no_beta0_coord,
+                MAX_PILOT_LOG_SIGMA_SD
+            ),
+            Bym2CalibrationOutcome::Declined { pilot_evals: 0, .. }
+        ));
+
+        // 0c. Coupled intercept expression `beta0 + 0.001 * rho` (where both `beta0_coord` and
+        //     `rho_logit_coord` are `None`) MUST decline immediately with zero pilot evals.
+        let mut coupled_beta0 = base_spec.clone();
+        coupled_beta0.beta0_expr = CompiledScalarExpr::from_expr(
+            &(Expr::slot(0) + Expr::c(0.001) * Expr::slot(2).sigmoid()),
+        );
+        coupled_beta0.beta0_coord = None;
+        coupled_beta0.rho_logit_coord = None;
+        assert!(matches!(
+            Bym2GuardedPulledTarget::try_calibrate_and_new(
+                &target,
+                coupled_beta0,
+                MAX_PILOT_LOG_SIGMA_SD
+            ),
+            Bym2CalibrationOutcome::Declined { pilot_evals: 0, .. }
+        ));
 
         // 1. Unproved rho bounds (unconstrained Slot(2) instead of Sigmoid(Slot(2))).
         let mut bad_rho = base_spec.clone();

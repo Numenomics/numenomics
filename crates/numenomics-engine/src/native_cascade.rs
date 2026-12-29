@@ -3840,6 +3840,7 @@ model spatial_counts[N, N_edges](
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn bym2_guarded_detector_declines_unproved_rho_and_non_icar_graph() {
         let native_data: Value = serde_json::from_str(
             r#"{
@@ -3934,6 +3935,132 @@ model non_icar[N, N_edges](
                 .and_then(|mg| mg.bym2_guarded_transport.as_ref())
                 .is_none(),
             "non-ICAR potential must decline bym2_guarded_transport"
+        );
+
+        // 3. Coupled intercept (`intercept + 0.001 * mix`, yielding `beta0_coord = None` and
+        //    `rho_logit_coord = None`) MUST decline cleanly so unwarped / coupled models cannot
+        //    bypass the pilot gate or trigger `sigmoid(z) == 1.0` support truncation.
+        let coupled_intercept_src = r"
+dist icar_laplacian(node1: index[N][N_edges], node2: index[N][N_edges]) |phi| {
+    return -0.5 * sum((phi[node1] - phi[node2])^2)
+}
+
+model coupled_beta0[N, N_edges](
+    node1: index[N][N_edges],
+    node2: index[N][N_edges],
+    y: int[N],
+    E: positive[N],
+    scaling_factor: positive,
+) {
+    log_E = log(E)
+    intercept ~ normal(0, 1)
+    scale: positive ~ half_normal(1)
+    mix: unit ~ beta(0.5, 0.5)
+    iid: real[N] ~ normal(0, 1)
+    spatial: real[N] ~ icar_laplacian(node1, node2)
+    observe 0.0 ~ normal(sum(spatial), 0.001 * 9)
+    eta = log_E + (intercept + 0.001 * mix) + scale * (sqrt(1 - mix) * iid + sqrt(mix / scaling_factor) * spatial)
+    plate i in N {
+        observe y[i] ~ poisson_log(eta[i])
+    }
+}
+";
+        let sess3 = NativeCascadeSession::open_num_source(
+            coupled_intercept_src,
+            None,
+            &native_data,
+            CascadeRegime::FullNative,
+        )
+        .expect("open coupled_beta0");
+        assert!(
+            sess3
+                .model_graph()
+                .and_then(|mg| mg.bym2_guarded_transport.as_ref())
+                .is_none(),
+            "coupled intercept (`intercept + 0.001 * mix`) must decline bym2_guarded_transport"
+        );
+
+        // 4. Zero-intercept BYM2 (`beta0_coord = None`) MUST decline cleanly.
+        let no_intercept_src = r"
+dist icar_laplacian(node1: index[N][N_edges], node2: index[N][N_edges]) |phi| {
+    return -0.5 * sum((phi[node1] - phi[node2])^2)
+}
+
+model no_beta0[N, N_edges](
+    node1: index[N][N_edges],
+    node2: index[N][N_edges],
+    y: int[N],
+    E: positive[N],
+    scaling_factor: positive,
+) {
+    log_E = log(E)
+    scale: positive ~ half_normal(1)
+    mix: unit ~ beta(0.5, 0.5)
+    iid: real[N] ~ normal(0, 1)
+    spatial: real[N] ~ icar_laplacian(node1, node2)
+    observe 0.0 ~ normal(sum(spatial), 0.001 * 9)
+    eta = log_E + scale * (sqrt(1 - mix) * iid + sqrt(mix / scaling_factor) * spatial)
+    plate i in N {
+        observe y[i] ~ poisson_log(eta[i])
+    }
+}
+";
+        let sess4 = NativeCascadeSession::open_num_source(
+            no_intercept_src,
+            None,
+            &native_data,
+            CascadeRegime::FullNative,
+        )
+        .expect("open no_beta0");
+        assert!(
+            sess4
+                .model_graph()
+                .and_then(|mg| mg.bym2_guarded_transport.as_ref())
+                .is_none(),
+            "zero-intercept BYM2 (`beta0_coord = None`) must decline bym2_guarded_transport"
+        );
+
+        // 5. Proved `(0, 1)` rho expression that is NOT a direct single logit coordinate
+        //    (`rho_logit_coord = None`, e.g. `rho = 0.1 + 0.8 * mix`) MUST decline cleanly.
+        let non_direct_rho_src = r"
+dist icar_laplacian(node1: index[N][N_edges], node2: index[N][N_edges]) |phi| {
+    return -0.5 * sum((phi[node1] - phi[node2])^2)
+}
+
+model non_direct_rho[N, N_edges](
+    node1: index[N][N_edges],
+    node2: index[N][N_edges],
+    y: int[N],
+    E: positive[N],
+    scaling_factor: positive,
+) {
+    log_E = log(E)
+    intercept ~ normal(0, 1)
+    scale: positive ~ half_normal(1)
+    mix: unit ~ beta(0.5, 0.5)
+    rho_scaled = 0.1 + 0.8 * mix
+    iid: real[N] ~ normal(0, 1)
+    spatial: real[N] ~ icar_laplacian(node1, node2)
+    observe 0.0 ~ normal(sum(spatial), 0.001 * 9)
+    eta = log_E + intercept + scale * (sqrt(1 - rho_scaled) * iid + sqrt(rho_scaled / scaling_factor) * spatial)
+    plate i in N {
+        observe y[i] ~ poisson_log(eta[i])
+    }
+}
+";
+        let sess5 = NativeCascadeSession::open_num_source(
+            non_direct_rho_src,
+            None,
+            &native_data,
+            CascadeRegime::FullNative,
+        )
+        .expect("open non_direct_rho");
+        assert!(
+            sess5
+                .model_graph()
+                .and_then(|mg| mg.bym2_guarded_transport.as_ref())
+                .is_none(),
+            "non-direct rho expression (`rho_logit_coord = None`) must decline bym2_guarded_transport"
         );
     }
 }
