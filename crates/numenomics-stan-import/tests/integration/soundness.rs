@@ -529,6 +529,68 @@ model {
 }
 
 #[test]
+fn wiener_lccdf_tau_zero_stan_import_matches_ref_and_compiled() {
+    use numenomics_model::Posterior;
+    use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
+    use std::collections::BTreeMap;
+
+    let stan = r"
+data {
+  int<lower=1> N_c;
+  array[N_c] real<lower=0> tm;
+}
+parameters {
+  real<lower=0> alpha;
+  real<lower=0, upper=1> beta;
+  real delta;
+}
+model {
+  alpha ~ lognormal(0, 0.5);
+  beta ~ beta(2, 2);
+  delta ~ normal(0, 2);
+  for (i in 1:N_c) {
+    target += wiener_lccdf(tm[i] | alpha, 0, beta, delta);
+  }
+}
+";
+    let imported = import(stan);
+    numenomics_model::check_model(&imported.model).expect("check_model");
+    let plan = compile_plan(&imported.model, CompileOptions::default()).expect("compile_plan");
+    let bound = BoundData::new()
+        .with_dim("N_c", 3)
+        .with_reals("tm", vec![0.15, 0.55, 1.8]);
+    let data = DataEnv::new()
+        .with_dim("N_c", 3)
+        .with_reals("tm", vec![0.15, 0.55, 1.8]);
+    let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+    let mut ev = post.evaluator();
+
+    for q in &[vec![0.1, 0.0, 1.5], vec![0.3, -0.8, -2.5]] {
+        let mut grad = vec![0.0; q.len()];
+        let Outcome::Finite(lp_compiled) = ev.value_grad(q, &mut grad) else {
+            panic!("compiled eval returned non-Finite for tau=0 at q={q:?}");
+        };
+        let (_, jac) = post.forward_transform(q).expect("forward_transform");
+        let draw = post.reconstruct(q, 0).expect("reconstruct");
+        let param_env = ParamEnv {
+            reals: draw.values,
+            discrete: BTreeMap::new(),
+        };
+        let Outcome::Finite(lp_ref) =
+            RefInterpreter::new(&imported.model).eval_log_density(&data, &param_env)
+        else {
+            panic!("ref eval returned non-Finite for tau=0 at q={q:?}");
+        };
+        let expected = lp_ref + jac;
+        assert!(
+            (lp_compiled - expected).abs() < 1e-11 * (1.0 + expected.abs()),
+            "tau=0 parity mismatch at q={q:?}: compiled={lp_compiled} ref={expected}"
+        );
+        assert!(grad.iter().all(|g| g.is_finite()));
+    }
+}
+
+#[test]
 fn truncated_densities_divide_by_the_stan_cdf() {
     // (distribution, density, log P(1 < Y < 4))
     type Row = (&'static str, fn(f64, f64) -> f64, fn(f64) -> f64);

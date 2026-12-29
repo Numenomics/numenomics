@@ -6896,5 +6896,32 @@ mod tests {
         let mut grad = [0.0; 4];
         let lp = g_w.eval_log_density_grad(&u_pt, &mut grad).unwrap();
         assert!(lp.is_finite() && grad.iter().all(|g| g.is_finite()));
+
+        // NaN non-decision time must propagate NaN through FactorKind::WienerSurvival.
+        let mut g_nan = FactorGraph::new();
+        let _ = g_nan
+            .add_block("alpha", VarType::Continuous, &[], false)
+            .unwrap();
+        let _ = g_nan
+            .add_block("ndt", VarType::Continuous, &[], false)
+            .unwrap();
+        let _ = g_nan
+            .add_block("beta", VarType::Continuous, &[], false)
+            .unwrap();
+        let _ = g_nan
+            .add_block("delta", VarType::Continuous, &[], false)
+            .unwrap();
+        g_nan
+            .add_factor(
+                "surv_nan",
+                FactorKind::WienerSurvival { rt: 0.8 },
+                &[Expr::slot(0), Expr::slot(1), Expr::slot(2), Expr::slot(3)],
+            )
+            .unwrap();
+        let lp_nan = g_nan.eval_log_density(&[1.2, f64::NAN, 0.5, 1.5]).unwrap();
+        assert!(
+            lp_nan.is_nan(),
+            "WienerSurvival with ndt=NaN must return NaN, got {lp_nan}"
+        );
     }
 }

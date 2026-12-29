@@ -2207,6 +2207,13 @@ pub fn scalar_dist_trunc_logp(
     hi: Option<f64>,
     site: SourceSpan,
 ) -> Outcome {
+    if family == DistFamily::Wiener {
+        return Outcome::Fault {
+            site,
+            kind: FaultKind::UnsupportedOperation,
+            message: "truncation (`| trunc(...)`) is not supported for defective upper-boundary `wiener`; use right-censoring `| cens(lo, _)` or `wiener_lccdf(...)`".into(),
+        };
+    }
     if !x.is_finite() {
         return Outcome::Fault {
             site,

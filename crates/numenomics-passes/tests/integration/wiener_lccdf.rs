@@ -248,3 +248,79 @@ fn wiener_censored_lapse_mixture_integrates_to_exact_one() {
         assert!(mix_timeout > 0.0 && mix_timeout.ln().is_finite());
     }
 }
+
+#[test]
+fn wiener_right_censored_tau_zero_parity_and_gradients() {
+    let src = r"
+model WienerCensTauZero[N](t_max: real[N]) {
+    alpha: positive ~ log_normal(0.0, 0.5)
+    beta: unit ~ beta(2.0, 2.0)
+    delta: real ~ normal(0.0, 2.0)
+
+    plate i in N {
+        observe t_max[i] ~ wiener(alpha, 0.0, beta, delta) | cens(t_max[i], _)
+    }
+}
+";
+    let bound = BoundData::new()
+        .with_dim("N", 3)
+        .with_reals("t_max", vec![0.15, 0.55, 1.8]);
+    let data_env = DataEnv::new()
+        .with_dim("N", 3)
+        .with_reals("t_max", vec![0.15, 0.55, 1.8]);
+    let points = vec![
+        vec![0.1, 0.0, 1.5],
+        vec![0.3, -0.8, -3.0],
+        vec![-0.1, 0.8, 0.0],
+    ];
+    assert_parity_and_fd(
+        src,
+        "WienerCensTauZero",
+        &bound,
+        &data_env,
+        &points,
+        1e-11,
+        1e-8,
+    );
+}
+
+#[test]
+fn wiener_truncation_is_refused_consistently() {
+    let src = r"
+model WienerTrunc(y: real) {
+    alpha: positive ~ log_normal(0.0, 0.5)
+    tau: positive ~ log_normal(-2.0, 0.3)
+    beta: unit ~ beta(2.0, 2.0)
+    delta: real ~ normal(0.0, 2.0)
+    observe y ~ wiener(alpha, tau, beta, delta) | trunc(0.3, _)
+}
+";
+    let reg = ModuleRegistry::new();
+    let model = compile_source(src, &reg, Some("WienerTrunc")).expect("compile");
+    check_model(&model).expect("check_model");
+    // Bound ReducedPosterior (CompiledDensity / fallback) must refuse truncation on defective
+    // upper-boundary wiener consistently with RefInterpreter.
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    let bound = BoundData::new().with_reals("y", vec![0.6]);
+    if let Ok(post) = ReducedPosterior::bind(plan, &bound) {
+        let mut ev = post.evaluator();
+        let mut grad = vec![0.0; 4];
+        let compiled_out = ev.value_grad(&[0.2, -2.0, 0.0, 1.0], &mut grad);
+        assert!(
+            matches!(compiled_out, Outcome::Fault { .. }),
+            "expected ReducedPosterior Fault on wiener | trunc, got {compiled_out:?}"
+        );
+    }
+    // RefInterpreter must also refuse truncation on defective upper-boundary wiener.
+    let data = DataEnv::new().with_real("y", 0.6);
+    let params = ParamEnv::new()
+        .with_real("alpha", 1.2)
+        .with_real("tau", 0.1)
+        .with_real("beta", 0.5)
+        .with_real("delta", 1.0);
+    let out = RefInterpreter::new(&model).eval_log_density(&data, &params);
+    assert!(
+        matches!(out, Outcome::Fault { .. }),
+        "expected RefInterpreter Fault on wiener | trunc, got {out:?}"
+    );
+}

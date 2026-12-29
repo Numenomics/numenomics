@@ -415,6 +415,10 @@ pub(crate) fn cdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need) -> Res<E
 /// Normalized log-CCDF values `d_lccdf(x | args)` inside expressions (such as
 /// `log_mix` or `log_sum_exp` right-censored + lapse mixtures), lowered to `.num`
 /// built-in survival kernels (`wiener_lccdf`).
+///
+/// Note: `wiener_lccdf(y | alpha, tau, beta, delta)` is a Numenomics two-boundary
+/// survival extension (`log(1 - F_upper(y) - F_lower(y))`), distinct from Stan's
+/// defective `wiener_lccdf_unnorm` (which remains rejected).
 pub(crate) fn lccdf(dist: &str, mut x: Expr, args: Vec<Expr>, _need: Need) -> Res<Expr> {
     x.ty.scalar = Scalar::Real;
     let name = format!("{dist}_lccdf");

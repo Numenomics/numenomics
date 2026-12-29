@@ -600,7 +600,13 @@ pub fn wiener_log_survival<T: Real>(u: &T, w: &T, mu: &T) -> IrResult<T> {
         }
         return Ok(T::cst(f64::NAN));
     }
-    if !(u_lo > 0.0) {
+    if u_lo.is_nan() || u_hi.is_nan() {
+        if T::is_enclosure() {
+            return Err(invalid("decision-time box is NaN"));
+        }
+        return Ok(T::cst(f64::NAN));
+    }
+    if u_lo <= 0.0 {
         if T::is_enclosure() {
             if u_hi <= 0.0 {
                 return Ok(T::cst(0.0));

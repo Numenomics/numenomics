@@ -6753,6 +6753,15 @@ impl<'a> LowerCtx<'a> {
             }
             (None, None) => return Err("empty censoring bounds".into()),
         };
+        if family == DistFamily::Wiener {
+            let mut lp = raw;
+            lp = self.guard_outside_neg_inf(BranchCmp::Le, args[0].clone(), Expr::c(0.0), lp)?;
+            // Survival convention allows `tau == 0.0` (only `tau < 0.0` is outside support).
+            lp = self.guard_outside_neg_inf(BranchCmp::Lt, args[1].clone(), Expr::c(0.0), lp)?;
+            lp = self.guard_outside_neg_inf(BranchCmp::Le, args[2].clone(), Expr::c(0.0), lp)?;
+            lp = self.guard_outside_neg_inf(BranchCmp::Ge, args[2].clone(), Expr::c(1.0), lp)?;
+            return Ok(lp);
+        }
         self.apply_family_param_guards(family, args, raw)
     }
 
@@ -6762,6 +6771,11 @@ impl<'a> LowerCtx<'a> {
         args: &[Expr],
         bounds: &Bounds,
     ) -> Result<Expr, String> {
+        if family == DistFamily::Wiener {
+            return Err(
+                "truncation (`| trunc(...)`) is not supported for defective upper-boundary `wiener`; use right-censoring `| cens(lo, _)` or `wiener_lccdf(...)`".into(),
+            );
+        }
         self.scalar_cens_logp(family, args, bounds)
     }
 }
