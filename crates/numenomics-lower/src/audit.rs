@@ -1103,7 +1103,7 @@ fn apply_non_centerings(
     Ok(log_jacobian)
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn place_gaussian_latents(
     posterior: &ReducedPosterior,
     q: &[f64],
@@ -1205,6 +1205,25 @@ fn place_gaussian_latents(
         for (term, values) in nc_mv.terms.iter().zip(per_var) {
             params.reals.insert(term.eliminated_name.clone(), values);
         }
+    }
+
+    for (block, gp) in plan.dense_gp_eliminations.iter().enumerate() {
+        let (mean, factor_f, log_det_half) = posterior.conditional_dense_gp_factor(q, block)?;
+        let n = mean.len();
+        let z: Vec<f64> = (0..n).map(standardized).collect();
+        let mut f_draw = Vec::with_capacity(n);
+        let mut quad = 0.0_f64;
+        for i in 0..n {
+            let mut s = mean[i];
+            let row = &factor_f[i * n..(i + 1) * n];
+            for j in 0..n {
+                s += row[j] * z[j];
+            }
+            f_draw.push(s);
+            quad += z[i] * z[i];
+        }
+        log_cond += -(n as f64) * half_ln_two_pi - log_det_half - 0.5 * quad;
+        params.reals.insert(gp.eliminated_name.clone(), f_draw);
     }
     Ok(log_cond)
 }

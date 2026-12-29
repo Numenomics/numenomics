@@ -109,6 +109,7 @@ fn has_pass34_marginalization(post: &ReducedPosterior) -> bool {
         || !p.multi_obs_eliminations.is_empty()
         || !p.mv_eliminations.is_empty()
         || !p.nc_mv_eliminations.is_empty()
+        || !p.dense_gp_eliminations.is_empty()
 }
 
 fn ref_unconstrained_outcome(

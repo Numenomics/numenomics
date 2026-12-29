@@ -2,6 +2,7 @@
 //! and exact Gaussian conditional reconstruction kernel `K(q, seed)` for Gate 2.
 
 mod bijectors;
+mod dense_gp;
 mod hmm;
 mod logquad_mv;
 mod logquad_scalar;
@@ -10,6 +11,11 @@ mod non_center;
 mod priors;
 
 use bijectors::{VarBijector, resolve_var_bijector};
+use dense_gp::{
+    DenseGpBlock, DenseGpMatheronScratch, bind_dense_gp_block, dense_gp_block_val_grad,
+    dense_gp_conditional_factor, dense_gp_conditional_moments, reconstruct_dense_gp_matheron,
+    reconstruct_dense_gp_matheron_into,
+};
 pub use hmm::hmm_pointwise_deletion_log_lik;
 use hmm::{HmmBlock, bind_hmm_blocks, ffbs_sample, ffbs_sample_with_scratch, hmm_forward_val_grad};
 use logquad_mv::{
@@ -149,6 +155,7 @@ pub struct ReconstructScratch {
     hmm_alpha: Vec<f64>,
     hmm_scratch: Vec<f64>,
     hmm_path: Vec<usize>,
+    dense_gp_scratch: DenseGpMatheronScratch,
 }
 
 /// Source specification for one contiguous segment of an original unconstrained parameter vector.
@@ -202,6 +209,7 @@ pub struct FlatReconstructPlan {
     multi_obs_offsets: Vec<usize>,
     mv_block_offsets: Vec<usize>,
     nc_mv_block_offsets: Vec<usize>,
+    dense_gp_block_offsets: Vec<usize>,
     hmm_block_offsets: Vec<usize>,
     run_emits: bool,
     emits_input_ranges: Vec<(usize, usize)>,
@@ -293,6 +301,7 @@ pub struct ReducedPosterior {
     blocks: Vec<BlockSuffStats>,
     mv_blocks: Vec<BlockDiagMvStats>,
     nc_mv_blocks: Vec<BlockDiagNcMvStats>,
+    dense_gp_blocks: Vec<DenseGpBlock>,
     nc_blocks: Vec<NonCenterBlock>,
     nc_obs: Vec<NonCenterObsFactor>,
     compiled_general: Option<LoweredDensity>,
@@ -361,6 +370,11 @@ impl ReducedPosterior {
         }
         for nc_mv in &plan.nc_mv_eliminations {
             if let CertWitness::LogQuadNonCenteredBlockDiagMv(w) = &nc_mv.certificate.witness {
+                certified_pass34_factors.insert(w.marginal_factor_id);
+            }
+        }
+        for gp in &plan.dense_gp_eliminations {
+            if let CertWitness::DenseGp(w) = &gp.certificate.witness {
                 certified_pass34_factors.insert(w.marginal_factor_id);
             }
         }
@@ -484,6 +498,10 @@ impl ReducedPosterior {
         for nc_mv in &plan.nc_mv_eliminations {
             nc_mv_blocks.push(bind_nc_mv_block(nc_mv, &plan, &var_c_offset_map, data)?);
         }
+        let mut dense_gp_blocks = Vec::with_capacity(plan.dense_gp_eliminations.len());
+        for gp in &plan.dense_gp_eliminations {
+            dense_gp_blocks.push(bind_dense_gp_block(gp, &plan, &var_c_offset_map, data)?);
+        }
 
         // Build `storage` for all surviving variables whenever all bijectors have
         // static/data bounds (used by `inverse_transform` and hybrid Pass 3/4 VJP).
@@ -516,6 +534,7 @@ impl ReducedPosterior {
                         || !blocks.is_empty()
                         || !mv_blocks.is_empty()
                         || !nc_mv_blocks.is_empty()
+                        || !dense_gp_blocks.is_empty()
                     {
                         return Err(e);
                     }
@@ -543,6 +562,7 @@ impl ReducedPosterior {
             blocks,
             mv_blocks,
             nc_mv_blocks,
+            dense_gp_blocks,
             nc_blocks,
             nc_obs: Vec::new(),
             compiled_general: Some(lowered),
@@ -875,6 +895,10 @@ impl ReducedPosterior {
         for nc_mv in &plan.nc_mv_eliminations {
             nc_mv_blocks.push(bind_nc_mv_block(nc_mv, &plan, &var_c_offset_map, data)?);
         }
+        let mut dense_gp_blocks = Vec::with_capacity(plan.dense_gp_eliminations.len());
+        for gp in &plan.dense_gp_eliminations {
+            dense_gp_blocks.push(bind_dense_gp_block(gp, &plan, &var_c_offset_map, data)?);
+        }
 
         let facts = build_posterior_facts(&plan, data);
 
@@ -890,6 +914,7 @@ impl ReducedPosterior {
             blocks,
             mv_blocks,
             nc_mv_blocks,
+            dense_gp_blocks,
             nc_blocks,
             nc_obs,
             compiled_general: None,
@@ -1206,6 +1231,46 @@ impl ReducedPosterior {
         mv_conditional_moments(blk, &theta)
     }
 
+    /// Computes exact analytical conditional posterior `(mu_post, cov_post)` for eliminated
+    /// Pass 4 dense RBF GP block `block_idx` given unconstrained coordinate vector `q`,
+    /// under the true `K = α² R_ℓ(X) + j I` prior and `S = σ² I` observation noise.
+    ///
+    /// # Errors
+    /// Returns an error string if `q` has the wrong length, lies outside support,
+    /// or `block_idx` is out of range.
+    pub fn conditional_dense_gp_moments(
+        &self,
+        q: &[f64],
+        block_idx: usize,
+    ) -> Result<(Vec<f64>, Vec<f64>), String> {
+        let (theta, _) = self.unconstrain_to_constrained(q)?;
+        let blk = self
+            .dense_gp_blocks
+            .get(block_idx)
+            .ok_or_else(|| format!("dense GP block {block_idx} out of range"))?;
+        dense_gp_conditional_moments(blk, &theta)
+    }
+
+    /// Computes cancellation-free QR conditional factor `(mu_post, factor_f, log_det_half)` for
+    /// eliminated Pass 4 dense RBF GP block `block_idx` (`F F^T = cov_post`,
+    /// `log_det_half = 0.5 * log det(cov_post)`), avoiding squaring the condition number of `K`.
+    ///
+    /// # Errors
+    /// Returns an error string if `q` has the wrong length, lies outside support,
+    /// or `block_idx` is out of range.
+    pub fn conditional_dense_gp_factor(
+        &self,
+        q: &[f64],
+        block_idx: usize,
+    ) -> Result<(Vec<f64>, Vec<f64>, f64), String> {
+        let (theta, _) = self.unconstrain_to_constrained(q)?;
+        let blk = self
+            .dense_gp_blocks
+            .get(block_idx)
+            .ok_or_else(|| format!("dense GP block {block_idx} out of range"))?;
+        dense_gp_conditional_factor(blk, &theta)
+    }
+
     fn unconstrain_to_constrained_into(
         &self,
         q: &[f64],
@@ -1357,6 +1422,15 @@ impl ReducedPosterior {
             }
         }
 
+        // 2a3. Pass 4 certified dense RBF GP blocks (non-deduplicating Matheron reconstruction).
+        let mut dense_gp_block_offsets = Vec::with_capacity(self.dense_gp_blocks.len());
+        for blk in &self.dense_gp_blocks {
+            let off = cursor;
+            cursor += blk.n;
+            dense_gp_block_offsets.push(off);
+            var_ranges.insert(blk.eliminated_name.clone(), (off, blk.n));
+        }
+
         // 2b. Pass 3 HMM discrete blocks.
         let mut hmm_block_offsets = Vec::with_capacity(self.hmm_blocks.len());
         for hmm in &self.hmm_blocks {
@@ -1484,6 +1558,7 @@ impl ReducedPosterior {
             multi_obs_offsets,
             mv_block_offsets,
             nc_mv_block_offsets,
+            dense_gp_block_offsets,
             hmm_block_offsets,
             run_emits,
             emits_input_ranges,
@@ -1657,6 +1732,24 @@ impl ReducedPosterior {
             )?;
         }
 
+        // 2a3. Exact non-deduplicating Matheron reconstruction for every Pass 4 dense GP block.
+        for (b_idx, (blk, &abs_off)) in self
+            .dense_gp_blocks
+            .iter()
+            .zip(&plan.dense_gp_block_offsets)
+            .enumerate()
+        {
+            let mut rng = ReconstructedBlock::DenseGp.stream(seed, b_idx);
+            let rel = abs_off - plan.theta_buf_len;
+            reconstruct_dense_gp_matheron_into(
+                blk,
+                theta,
+                &mut rng,
+                &mut scratch.dense_gp_scratch,
+                &mut rest[rel..rel + blk.n],
+            )?;
+        }
+
         // 2b. Exact FFBS discrete state reconstruction for every Pass 3 HMM block.
         for (idx, (hmm, &abs_off)) in self
             .hmm_blocks
@@ -1764,6 +1857,7 @@ impl ReducedPosterior {
                 || !self.blocks.is_empty()
                 || !self.mv_blocks.is_empty()
                 || !self.nc_mv_blocks.is_empty()
+                || !self.dense_gp_blocks.is_empty()
             {
                 if scratch.theta.len() != self.constrained_dim + 1 {
                     scratch.theta.resize(self.constrained_dim + 1, 0.0);
@@ -1840,6 +1934,7 @@ impl ReducedPosterior {
                 || !self.blocks.is_empty()
                 || !self.mv_blocks.is_empty()
                 || !self.nc_mv_blocks.is_empty()
+                || !self.dense_gp_blocks.is_empty()
             {
                 if scratch.theta.len() != self.constrained_dim + 1 {
                     scratch.theta.resize(self.constrained_dim + 1, 0.0);
@@ -1915,6 +2010,9 @@ impl ReducedPosterior {
         }
         for nc_mv in &self.nc_mv_blocks {
             logp += nc_mv_block_val_grad(nc_mv, theta, g_theta, self.plan.model.span)?;
+        }
+        for gp in &self.dense_gp_blocks {
+            logp += dense_gp_block_val_grad(gp, theta, g_theta, self.plan.model.span)?;
         }
         Ok(logp)
     }
@@ -2175,6 +2273,7 @@ impl Posterior for ReducedPosterior {
         &self.facts
     }
 
+    #[allow(clippy::too_many_lines)]
     fn reconstruct(&self, q: &[f64], seed: u64) -> Result<Draw, String> {
         let (theta, _) = self.unconstrain_to_constrained(q)?;
         let mut draw = Draw::default();
@@ -2256,6 +2355,13 @@ impl Posterior for ReducedPosterior {
             }
         }
 
+        // 2a3. Exact non-deduplicating Matheron reconstruction for every Pass 4 dense GP block
+        for (b_idx, blk) in self.dense_gp_blocks.iter().enumerate() {
+            let mut rng = ReconstructedBlock::DenseGp.stream(seed, b_idx);
+            let samples = reconstruct_dense_gp_matheron(blk, &theta, &mut rng)?;
+            draw.values.insert(blk.eliminated_name.clone(), samples);
+        }
+
         // 2b. Exact FFBS discrete state reconstruction for every Pass 3 HMM block
         if !self.hmm_blocks.is_empty() {
             for (idx, hmm) in self.hmm_blocks.iter().enumerate() {
@@ -2308,6 +2414,7 @@ enum ReconstructedBlock {
     HmmPath = 3,
     GaussianNcMv = 4,
     GaussianMultiObs = 5,
+    DenseGp = 6,
 }
 
 impl ReconstructedBlock {

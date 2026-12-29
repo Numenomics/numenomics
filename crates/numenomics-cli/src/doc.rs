@@ -233,6 +233,11 @@ Untrusted rewrite passes emit compact structural certificates replayed by
           1D multi-observation affine-Gaussian + `Stage::Data` `| mi(mask)`
           block-diagonal marginalization.
           Theorem: NumenomicsPPL.logQuad_multiObsMasked_blockDiag_sound
+  Pass 4  pass4.dense_gp_marginal (`RULE_DENSE_GP_MARGINAL`)
+          Dense RBF Gaussian Process marginalization (`K = α² R_ℓ(X) + j I`,
+          strictly positive scalar `Stage::Data` jitter outside amplitude, 1:1
+          scalar `σ`) with non-deduplicating Matheron reconstruction.
+          Theorem: NumenomicsPPL.denseGp_sound
   Pass 5  non_center_chart (`RULE_NON_CENTER`)
           Automatic Gaussian non-centering chart transform on surviving
           hierarchical funnels (skipped for blocks eliminated in Pass 4).

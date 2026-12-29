@@ -1138,6 +1138,21 @@ pub fn plan_to_mermaid(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>)
         prev = id;
     }
 
+    for gp in &plan.dense_gp_eliminations {
+        step += 1;
+        let id = format!("P4GP_{step}");
+        let target = escape_mermaid_label(&gp.eliminated_name);
+        let theorem = escape_mermaid_label(&gp.certificate.theorem);
+        let digest_hex = gp.certificate.digest.to_hex();
+        let short_digest = short_hex(&digest_hex);
+        let _ = writeln!(
+            out,
+            "  {id}[\"Pass 4: DenseGP {target}<br/>{theorem} ({short_digest})\"]"
+        );
+        let _ = writeln!(out, "  {prev} --> {id}");
+        prev = id;
+    }
+
     for nc in &plan.non_centerings {
         step += 1;
         let id = format!("P5_{step}");
@@ -1296,6 +1311,7 @@ fn collect_explain_decisions(plan: &CompiledPlan) -> Vec<Value> {
     let mut multi_obs_iter = plan.multi_obs_eliminations.iter();
     let mut mv_iter = plan.mv_eliminations.iter();
     let mut nc_mv_iter = plan.nc_mv_eliminations.iter();
+    let mut gp_iter = plan.dense_gp_eliminations.iter();
     let mut nc_iter = plan.non_centerings.iter();
     plan.decisions
         .iter()
@@ -1326,6 +1342,9 @@ fn collect_explain_decisions(plan: &CompiledPlan) -> Vec<Value> {
                     (4, RULE_LOGQUAD_NC_BLOCK_DIAG_MV) => nc_mv_iter
                         .next()
                         .map(|item| item.certificate.digest.to_hex()),
+                    (4, numenomics_passes::RULE_DENSE_GP_MARGINAL) => {
+                        gp_iter.next().map(|item| item.certificate.digest.to_hex())
+                    }
                     (5, RULE_NON_CENTER) => {
                         nc_iter.next().map(|item| item.certificate.digest.to_hex())
                     }

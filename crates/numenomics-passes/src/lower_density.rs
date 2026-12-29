@@ -6184,7 +6184,18 @@ impl<'a> LowerCtx<'a> {
         mu: &[Expr],
         l_packed: &[Expr],
     ) -> Result<Expr, String> {
-        let diff: Vec<Expr> = (0..n).map(|i| y[i].clone() - mu[i].clone()).collect();
+        if mu.len() != n && mu.len() != 1 {
+            return Err(format!(
+                "mv_normal mean len {} incompatible with dim {n}",
+                mu.len()
+            ));
+        }
+        let diff: Vec<Expr> = (0..n)
+            .map(|i| {
+                let mu_i = if mu.len() == 1 { &mu[0] } else { &mu[i] };
+                y[i].clone() - mu_i.clone()
+            })
+            .collect();
         let z = self.builder.solve_lower(n, l_packed, &diff)?;
         let quad = sum_exprs(z.into_iter().map(Expr::square).collect());
         let log_det = sum_exprs(

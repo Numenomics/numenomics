@@ -773,6 +773,7 @@ fn format_dim_hover(model: &Model, name: &str, kind: &DimKind, size: &Size) -> S
     format!("```num\ndim {name}: {kind_str}\n```\nSize: {size_str}")
 }
 
+#[allow(clippy::too_many_lines)]
 fn format_var_hover(
     model: &Model,
     var_id: numenomics_model::VarId,
@@ -861,6 +862,16 @@ fn format_var_hover(
                 out,
                 "\n\n⚡ Automatically eliminated by Pass 4 (LogQuad MultiObs({}), Proved@{short_hash})\n- Exact conditional reconstruction enabled",
                 elim.obs_factors.len()
+            );
+        } else if let Some(gp) = plan
+            .dense_gp_eliminations
+            .iter()
+            .find(|e| e.eliminated_var == var.id)
+        {
+            let short_hash = &gp.certificate.digest.to_hex()[..6];
+            let _ = write!(
+                out,
+                "\n\n⚡ Automatically eliminated by Pass 4 (Dense RBF GP, Proved@{short_hash})\n- Non-deduplicating Matheron reconstruction enabled"
             );
         } else if let Some(bij) = plan.bijectors.iter().find(|b| b.var == var.id) {
             let _ = write!(

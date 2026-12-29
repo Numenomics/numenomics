@@ -295,6 +295,69 @@ pub fn emit_block_diag_precision_cert() -> Vec<i64> {
     ]
 }
 
+/// Returns the trusted obligation spec for Pass 4 certified dense RBF GP positivity
+/// (`NumenomicsPPL.DenseGp.prior_posDef`, `noise_spd`, `length_pos`):
+/// `jitter > 0, ell > 0, sigma > 0 |- jitter + 1/ell^2 + 1/sigma^2 > 0`.
+#[must_use]
+pub fn dense_gp_positivity_obligation() -> TonoObligationSpec {
+    const VAR_NAMES: &[&str] = &["jitter", "ell", "sigma", "inv_ell_sq", "inv_sigma_sq"];
+    TonoObligationSpec {
+        name: "pass4.dense_gp.positivity",
+        var_names: VAR_NAMES,
+        atom_kinds: vec![
+            TonoAtomKind::Var,
+            TonoAtomKind::Var,
+            TonoAtomKind::Var,
+            TonoAtomKind::InvSq(1),
+            TonoAtomKind::InvSq(2),
+        ],
+        assumptions: vec![
+            TonoLinearFact::var_bound(5, 0, 0, true), // jitter > 0
+            TonoLinearFact::var_bound(5, 1, 0, true), // ell > 0
+            TonoLinearFact::var_bound(5, 2, 0, true), // sigma > 0
+        ],
+        goal: TonoLinearFact {
+            coeffs: vec![1, 0, 0, 1, 1],
+            rhs: 0,
+            strict: true,
+        },
+    }
+}
+
+/// Emits the canonical 26-word Tono certificate proving
+/// `jitter > 0, ell > 0, sigma > 0 |- jitter + 1/ell^2 + 1/sigma^2 > 0`.
+#[must_use]
+pub fn emit_dense_gp_positivity_cert() -> Vec<i64> {
+    vec![
+        TONO_MAGIC,
+        TONO_VERSION,
+        5, // num_vars
+        7, // num_nodes
+        OP_ASSUME,
+        0, // fact 0: jitter > 0
+        OP_ASSUME,
+        1, // fact 1: ell > 0
+        OP_ASSUME,
+        2, // fact 2: sigma > 0
+        OP_POS_INV_SQ,
+        1,
+        3, // fact 3: 1/ell^2 > 0
+        OP_POS_INV_SQ,
+        2,
+        4, // fact 4: 1/sigma^2 > 0
+        OP_FARKAS_COMBINE,
+        3,
+        0,
+        1,
+        3,
+        1,
+        4,
+        1, // fact 5: 1*jitter + 1*(1/ell^2) + 1*(1/sigma^2) > 0
+        OP_ASSERT_GOAL,
+        5, // assert fact 5 entails goal
+    ]
+}
+
 /// Replays a flat Tono word-array certificate against `spec` in `O(nodes)` time with zero search.
 ///
 /// # Errors
@@ -649,5 +712,32 @@ mod tests {
                 max_ops: MAX_TONO_OPS,
             })
         );
+    }
+
+    #[test]
+    fn replays_canonical_dense_gp_positivity_cert_and_rejects_tampering() {
+        let spec = dense_gp_positivity_obligation();
+        let cert = emit_dense_gp_positivity_cert();
+        assert_eq!(cert.len(), 26);
+        assert_eq!(replay_tono_cert(&cert, &spec), Ok(()));
+
+        // Zeroing the jitter Farkas weight breaks exact goal entailment.
+        let mut tampered = cert.clone();
+        tampered[19] = 0;
+        assert!(matches!(
+            replay_tono_cert(&tampered, &spec),
+            Err(TonoError::GoalNotEntailed { node: 6 })
+        ));
+
+        // Negative Farkas weight is rejected immediately.
+        let mut neg = cert;
+        neg[21] = -1;
+        assert!(matches!(
+            replay_tono_cert(&neg, &spec),
+            Err(TonoError::NegativeFarkasWeight {
+                node: 5,
+                weight: -1,
+            })
+        ));
     }
 }
