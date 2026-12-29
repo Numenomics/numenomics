@@ -13,7 +13,7 @@ use std::f64::consts::LN_2;
 
 use numenomics_ir::graph::{Expr, FactorGraph, FactorKind as IrFactorKind, OpaqueLeafSpec, UnOp};
 use numenomics_ir::schema::VarType;
-use numenomics_ir::{AffinePeel, CompiledDensity, ModelGraph};
+use numenomics_ir::{AffinePeel, ModelGraph};
 use numenomics_model::{
     Atom, BijectorKind, Density, DensityKernel, DimId, DistFamily, DistModifier, Dtype, ExprId,
     ExprKind, Factor, FactorKind, Literal, MapOp, Model, ReduceOp, ScanOutput, Support,
@@ -94,7 +94,6 @@ pub(crate) fn build_native_model_graph(
     plan: &CompiledPlan,
     data: &BoundData,
     source_ppl: &str,
-    source_density: Option<CompiledDensity>,
     expected_dim: usize,
 ) -> Option<ModelGraph> {
     if plan.coordinates != CoordinateSpace::Unconstrained || expected_dim == 0 {
@@ -224,19 +223,13 @@ pub(crate) fn build_native_model_graph(
         return None;
     }
 
-    let mg = ModelGraph::from_lifted_factor_graph(
-        source_ppl,
-        fg,
-        affine_peel,
-        has_log_sum_exp,
-        source_density,
-        || {
+    let mg =
+        ModelGraph::from_lifted_factor_graph(source_ppl, fg, affine_peel, has_log_sum_exp, || {
             peeled_var_id.and_then(|u_var_id| {
                 lower_post_constrained_peeled(plan, data, &BTreeSet::new(), u_var_id, expected_dim)
                     .ok()
             })
-        },
-    );
+        });
     (mg.dim == expected_dim).then_some(mg)
 }
 

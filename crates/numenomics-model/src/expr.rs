@@ -746,6 +746,19 @@ pub enum ExprKind {
 
 /// Registered kernel name for Dormand-Prince RK4(5) Lotka-Volterra ODE solver.
 pub const ODE_RK45_LOTKA_VOLTERRA: &str = "ode_rk45_lotka_volterra";
+/// Explicit canonical default relative tolerance (`rtol`) used when a 4-argument
+/// `ode_rk45_*` call omits `(rtol, atol, max_steps)`.
+///
+/// Shared across compiled lowering (`numenomics-passes`) and the independent reference
+/// interpreter (`numenomics-ref`). Callers needing custom or Stan-matching tolerances
+/// (e.g. `1e-5, 1e-3, 500`) should pass the explicit 7-argument form
+/// `ode_rk45_lotka_volterra(y0, t0, ts, theta, rtol, atol, max_steps)`.
+pub const ODE_RK45_DEFAULT_RTOL: f64 = 1e-10;
+/// Explicit canonical default absolute tolerance (`atol`) for 4-argument `ode_rk45_*` calls.
+pub const ODE_RK45_DEFAULT_ATOL: f64 = 1e-12;
+/// Explicit canonical default per-output-interval step budget (`max_steps`) for 4-argument
+/// `ode_rk45_*` calls.
+pub const ODE_RK45_DEFAULT_MAX_STEPS: usize = 100_000;
 /// Registered kernel name for Dormand-Prince RK4(5) SIR epidemiological ODE solver.
 pub const ODE_RK45_SIR: &str = "ode_rk45_sir";
 /// Registered kernel name for Dormand-Prince RK4(5) 1-compartment Michaelis-Menten ODE solver.

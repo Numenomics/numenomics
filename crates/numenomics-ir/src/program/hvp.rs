@@ -602,14 +602,15 @@ fn un_derivs_1_2(op: UnOp, va: f64, vi: f64) -> (f64, f64) {
             (-v2, 2.0 * v2 * vi)
         }
         UnOp::Abs => {
-            let s = if va > 0.0 {
-                1.0
+            if va > 0.0 {
+                (1.0, 0.0)
             } else if va < 0.0 {
-                -1.0
+                (-1.0, 0.0)
+            } else if va == 0.0 {
+                (0.0, 0.0)
             } else {
-                0.0
-            };
-            (s, 0.0)
+                (f64::NAN, f64::NAN)
+            }
         }
         UnOp::Sin => (va.cos(), -vi),
         UnOp::Cos => (-va.sin(), -vi),

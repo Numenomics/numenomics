@@ -721,8 +721,10 @@ impl Program {
                             1.0
                         } else if x < 0.0 {
                             -1.0
-                        } else {
+                        } else if x == 0.0 {
                             0.0
+                        } else {
+                            f64::NAN
                         };
                         done[*i] += vmath::sum_product(g, Operand::Same(s));
                     }
@@ -734,6 +736,8 @@ impl Program {
                                 done[i] += gi;
                             } else if x < 0.0 {
                                 done[i] -= gi;
+                            } else if x.is_nan() {
+                                done[i] += gi * f64::NAN;
                             }
                         }
                     }

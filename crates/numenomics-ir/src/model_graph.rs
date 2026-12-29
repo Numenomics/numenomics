@@ -467,6 +467,26 @@ pub struct UncollapsedGpSpec {
     pub requires_affine_peel: bool,
 }
 
+/// Provenance of the compiled density available to audit a [`ModelGraph`] against an oracle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DensityAuditProvenance {
+    /// Compiled directly from [`ModelGraph::graph`]: certifying/auditing it genuinely
+    /// cross-checks the lifted `FactorGraph` (and its extracted structural certificates)
+    /// against the oracle.
+    DirectFromGraph,
+    /// Compiled from an independent source-level lift distinct from [`ModelGraph::graph`]
+    /// (e.g., Stan MIR -> `CompiledDensity` audited against `BridgeStan` C++, or a peeled
+    /// `u`-space lowering audited against a `z`-space oracle). Certifies the compiled density
+    /// (and [`ModelGraph::affine_peel`] when peeled), but does NOT directly verify
+    /// [`ModelGraph::graph`]'s structural certificates.
+    IndependentSourceLift,
+    /// No independent compiled density is available for audit (e.g., [`ModelGraph::graph`]
+    /// contains opaque leaves or fails direct compilation, or `graph` is in peeled coordinates
+    /// without an independent unpeeled source density). Audit is explicitly unverified rather
+    /// than tautologically self-checking a clone of the oracle's own density.
+    Unverified,
+}
+
 /// PPL-agnostic structural model graph consumed by Cascade Layer-2 passes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelGraph {
@@ -499,6 +519,10 @@ pub struct ModelGraph {
     pub hoisted_linear_predictors: usize,
     /// Underlying typed factor graph.
     pub graph: FactorGraph,
+    /// Cached direct compilation outcome of [`Self::graph`] for unpeeled audit when populated
+    /// by [`Self::from_lifted_factor_graph`].
+    #[serde(skip)]
+    graph_compiled_density: Option<Result<CompiledDensity, String>>,
     /// Lazily compiled density from the model source, where [`Self::graph`] is not the
     /// complete density in the original coordinates.
     #[serde(skip)]
@@ -565,23 +589,31 @@ impl ModelGraph {
         Ok(mg)
     }
 
-    /// Build a [`ModelGraph`] directly from any [`FactorGraph`] with optional Pass 0 leading
-    /// affine peel, `has_log_sum_exp` metadata, unpeeled fallback density, and a lazy peeled
-    /// fallback density builder (PPL-agnostic entrypoint used by native `.num` and imported
-    /// `.stan` frontends).
+    /// Build a [`ModelGraph`] directly from any lifted [`FactorGraph`] with optional Pass 0
+    /// leading affine peel, `has_log_sum_exp` metadata, and a lazy independently lowered
+    /// peeled `u`-space density builder (PPL-agnostic entrypoint used by native `.num` and
+    /// imported `.stan` frontends).
+    ///
+    /// **Soundness (non-tautological audit):** never accepts or substitutes a clone of the
+    /// unpeeled oracle density when `graph` cannot compile on its own. When `affine_peel` is
+    /// `None`, [`Self::compile_density`] compiles strictly from `graph`; if `graph` contains
+    /// opaque leaves or fails direct compilation, [`Self::density_audit_provenance`] reports
+    /// [`DensityAuditProvenance::Unverified`] and [`Self::compile_density`] returns `Err(...)`.
     ///
     /// When `affine_peel` is `Some`, `graph` MUST already be expressed in post-peel
     /// coordinates `u = A * z + b`; all extracted `funnel_edges`, `schur_blocks`, and
     /// `woodbury_blocks` are marked `requires_affine_peel = true`, and `peeled_source_density`
-    /// is populated from `graph` (when `compiles_well(&graph)` and `CompiledDensity::compile`
-    /// succeeds) or by lazily invoking `build_peeled_source_density` as fallback.
+    /// is populated directly from `graph` whenever `CompiledDensity::compile(&graph)` succeeds
+    /// (yielding [`DensityAuditProvenance::DirectFromGraph`] regardless of tape size heuristic),
+    /// lazily invoking `build_peeled_source_density` (yielding
+    /// [`DensityAuditProvenance::IndependentSourceLift`]) only when `graph` cannot compile on
+    /// its own.
     #[must_use]
     pub fn from_lifted_factor_graph(
         source_ppl: impl Into<String>,
         graph: FactorGraph,
         affine_peel: Option<AffinePeel>,
         has_log_sum_exp: bool,
-        source_density: Option<CompiledDensity>,
         build_peeled_source_density: impl FnOnce() -> Option<CompiledDensity>,
     ) -> Self {
         let mut mg = Self::from_factor_graph(source_ppl, graph);
@@ -601,10 +633,16 @@ impl ModelGraph {
         }
         mg.has_log_sum_exp = has_log_sum_exp;
         if has_peel {
-            let graph_peeled = if compiles_well(&mg.graph) && !mg.graph.factors().is_empty() {
+            // Determine direct provenance by whether `mg.graph` actually compiles cleanly,
+            // NOT by the `MAX_NODES_PER_FACTOR` size heuristic (e.g. `friends_dyadic_network`
+            // averages 66 nodes/factor yet compiles and certifies directly from `mg.graph`).
+            let graph_peeled = if !mg.graph.factors().is_empty()
+                && !mg.graph.has_opaque()
+                && mg.graph.blocks().iter().all(|b| b.ty.is_elementwise())
+            {
                 CompiledDensity::compile(&mg.graph)
             } else {
-                Err("graph does not compile directly".into())
+                Err("lifted FactorGraph does not compile directly in peeled space".into())
             };
             mg.peeled_source_density = Some(if let Ok(density) = graph_peeled {
                 mg.peeled_density_from_graph = true;
@@ -614,17 +652,20 @@ impl ModelGraph {
                 Ok(density)
             } else {
                 mg.peeled_density_from_graph = false;
-                Err("no peeled compiled density available".into())
+                Err(
+                    "lifted FactorGraph cannot compile independently for peeled audit (unverified)"
+                        .into(),
+                )
             });
-        }
-        if let Some(density) = source_density {
-            let graph_compiles = !has_peel
-                && compiles_well(&mg.graph)
-                && !mg.graph.factors().is_empty()
-                && CompiledDensity::compile(&mg.graph).is_ok();
-            if !graph_compiles {
-                mg.source_density = Some(LazySourceDensity::precompiled(density));
-            }
+        } else {
+            // Compile directly from `mg.graph` without any oracle-cloning fallback so audit
+            // failures or uncompilable graphs are explicitly surfaced as `Unverified`.
+            let direct = if mg.graph.factors().is_empty() {
+                Err("a model without factors".into())
+            } else {
+                CompiledDensity::compile(&mg.graph)
+            };
+            mg.graph_compiled_density = Some(direct);
         }
         mg
     }
@@ -659,6 +700,7 @@ impl ModelGraph {
             has_log_sum_exp: false,
             hoisted_linear_predictors,
             graph,
+            graph_compiled_density: None,
             source_density: None,
             peeled_source_density: None,
             peeled_density_from_graph: false,
@@ -672,30 +714,83 @@ impl ModelGraph {
         self
     }
 
+    /// Return a clone retaining only [`Self::affine_peel`] (with all unverified
+    /// [`Self::graph`]-derived structural certificates cleared).
+    ///
+    /// Used when an independent peeled density passed oracle certification (certifying
+    /// `affine_peel`), while `graph` itself was not directly compiled and therefore its
+    /// `funnel_edges`, `schur_blocks`, `woodbury_blocks`, and `uncollapsed_gp` must not
+    /// activate under strict lift certification.
+    #[must_use]
+    pub fn peel_only_clone(&self) -> Self {
+        let mut stripped = self.clone();
+        stripped.funnel_edges.clear();
+        stripped.schur_blocks.clear();
+        stripped.woodbury_blocks.clear();
+        stripped.uncollapsed_gp = None;
+        stripped
+    }
+
+    /// Audit provenance of the compiled density returned by [`Self::compile_density`]
+    /// (`peeled == false`) or [`Self::compile_peeled_density`] (`peeled == true`).
+    #[must_use]
+    pub fn density_audit_provenance(&self, peeled: bool) -> DensityAuditProvenance {
+        if peeled {
+            if self.affine_peel.is_none() {
+                return DensityAuditProvenance::Unverified;
+            }
+            match &self.peeled_source_density {
+                Some(Ok(_)) if self.peeled_density_from_graph => {
+                    DensityAuditProvenance::DirectFromGraph
+                }
+                Some(Ok(_)) => DensityAuditProvenance::IndependentSourceLift,
+                None if !self.graph.factors().is_empty() && !self.graph.has_opaque() => {
+                    DensityAuditProvenance::DirectFromGraph
+                }
+                Some(Err(_)) | None => DensityAuditProvenance::Unverified,
+            }
+        } else {
+            if self.source_density.is_some() {
+                return DensityAuditProvenance::IndependentSourceLift;
+            }
+            if self.requires_affine_peel
+                || self.graph.factors().is_empty()
+                || self.graph.has_opaque()
+            {
+                return DensityAuditProvenance::Unverified;
+            }
+            match &self.graph_compiled_density {
+                Some(Ok(_)) | None => DensityAuditProvenance::DirectFromGraph,
+                Some(Err(_)) => DensityAuditProvenance::Unverified,
+            }
+        }
+    }
+
     /// `true` iff [`Self::compile_density`] (for `peeled == false`) or
     /// [`Self::compile_peeled_density`] (for `peeled == true`) compiles directly from
     /// [`Self::graph`] rather than from a separately supplied or source-level density.
     #[must_use]
     pub fn compiled_density_from_graph(&self, peeled: bool) -> bool {
-        if peeled {
-            match &self.peeled_source_density {
-                Some(_) => self.peeled_density_from_graph,
-                None => self.affine_peel.is_some() && !self.graph.factors().is_empty(),
-            }
-        } else {
-            self.source_density.is_none() && !self.graph.factors().is_empty()
-        }
+        self.density_audit_provenance(peeled) == DensityAuditProvenance::DirectFromGraph
     }
 
     /// Compile the model's log-density over its unconstrained coordinates.
     ///
     /// # Errors
-    /// Returns the reason if some part of the model is not covered.
+    /// Returns the reason if some part of the model is not covered or if the graph is in
+    /// post-affine-peel coordinates without an independent unpeeled source density.
     pub fn compile_density(&self) -> Result<CompiledDensity, String> {
         match &self.source_density {
             Some(density) => density.get_or_compile(),
-            None if self.graph.factors().is_empty() => Err("a model without factors".into()),
-            None => CompiledDensity::compile(&self.graph),
+            None if self.requires_affine_peel => Err(
+                "unpeeled density unavailable: ModelGraph::graph is in post-affine-peel coordinates"
+                    .into(),
+            ),
+            None => match &self.graph_compiled_density {
+                Some(res) => res.clone(),
+                None if self.graph.factors().is_empty() => Err("a model without factors".into()),
+                None => CompiledDensity::compile(&self.graph),
+            },
         }
     }
 
@@ -4501,17 +4596,11 @@ mod tests {
 
         // 1. No affine peel -> closure is never invoked.
         let calls = AtomicUsize::new(0);
-        let mg_no_peel = ModelGraph::from_lifted_factor_graph(
-            "num",
-            make_direct_graph(),
-            None,
-            false,
-            None,
-            || {
+        let mg_no_peel =
+            ModelGraph::from_lifted_factor_graph("num", make_direct_graph(), None, false, || {
                 calls.fetch_add(1, Ordering::SeqCst);
                 None
-            },
-        );
+            });
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(mg_no_peel.compile_peeled_density().is_none());
 
@@ -4522,7 +4611,6 @@ mod tests {
             make_direct_graph(),
             Some(make_peel()),
             false,
-            None,
             || {
                 calls.fetch_add(1, Ordering::SeqCst);
                 None
@@ -4556,17 +4644,11 @@ mod tests {
 
         let fallback_cd = CompiledDensity::compile(&make_direct_graph()).unwrap();
         let calls = AtomicUsize::new(0);
-        let mg_fallback = ModelGraph::from_lifted_factor_graph(
-            "num",
-            g_opaque,
-            Some(make_peel()),
-            false,
-            None,
-            || {
+        let mg_fallback =
+            ModelGraph::from_lifted_factor_graph("num", g_opaque, Some(make_peel()), false, || {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Some(fallback_cd)
-            },
-        );
+            });
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
@@ -4593,17 +4675,11 @@ mod tests {
             .add_block("u", VarType::Continuous, &[2], false)
             .unwrap();
         let calls = AtomicUsize::new(0);
-        let mg_empty = ModelGraph::from_lifted_factor_graph(
-            "num",
-            g_empty,
-            Some(make_peel()),
-            false,
-            None,
-            || {
+        let mg_empty =
+            ModelGraph::from_lifted_factor_graph("num", g_empty, Some(make_peel()), false, || {
                 calls.fetch_add(1, Ordering::SeqCst);
                 None
-            },
-        );
+            });
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(!mg_empty.compiled_density_from_graph(true));
         assert!(mg_empty.compile_peeled_density().unwrap().is_err());

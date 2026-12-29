@@ -903,3 +903,126 @@ fn midpoint_uniform23_numerator_contracts() {
     assert_eq!(midpoint_uniform23_numerator(0), 1);
     assert_eq!(midpoint_uniform23_numerator(u32::MAX), (1 << 24) - 1);
 }
+
+/// `EXC-01` + `ORD-02`: explicit domain-boundary rejection, saturation, and determinism contracts
+/// across `v06_density_gate`, `v06_checkers`, `basin_evidence`, `coordinate_symmetry`, and
+/// `child_funnels` (including `0`, `u32::MAX`, `u64::MAX`, `i64::MIN`/`MAX`, and invalid tags).
+#[test]
+fn exc01_ord02_kernel_domain_boundary_and_determinism_contracts() {
+    use numenomics_kernels::{basin_evidence, child_funnels, coordinate_symmetry, heavy_tail};
+
+    // v06_density_gate: zero compared or confirmed != compared (including confirmed > compared)
+    // must NEVER release draws.
+    assert_eq!(v06_density_gate::v06_audit_releases(0, 0), 0);
+    assert_eq!(v06_density_gate::v06_audit_releases(0, 1), 0);
+    assert_eq!(v06_density_gate::v06_audit_releases(10, 9), 0);
+    assert_eq!(v06_density_gate::v06_audit_releases(10, 11), 0);
+    assert_eq!(v06_density_gate::v06_audit_releases(u64::MAX, u64::MAX), 1);
+    assert_eq!(
+        v06_density_gate::v06_audit_releases(u64::MAX, u64::MAX - 1),
+        0
+    );
+
+    // v06_audit_index: out-of-domain inputs return 0 cleanly without wrap or divide-by-zero.
+    assert_eq!(v06_density_gate::v06_audit_index(0, 0, 0), 0);
+    assert_eq!(v06_density_gate::v06_audit_index(0, 0, 100), 0);
+    assert_eq!(v06_density_gate::v06_audit_index(5, 5, 100), 0);
+    assert_eq!(v06_density_gate::v06_audit_index(0, 101, 100), 0);
+    assert_eq!(
+        v06_density_gate::v06_audit_index(u64::MAX, u64::MAX, u64::MAX),
+        0
+    );
+    // Strict monotonicity and endpoint coverage for valid domain.
+    for (audits, len) in [(1_u64, 1_u64), (1, 17), (16, 16), (16, 100), (16, 1000)] {
+        let mut prev = None;
+        for k in 0..audits {
+            let pos = v06_density_gate::v06_audit_index(k, audits, len);
+            assert!(pos < len, "k={k} audits={audits} len={len} pos={pos}");
+            if let Some(p) = prev {
+                assert!(pos > p, "non-strictly-increasing audit index");
+            }
+            prev = Some(pos);
+        }
+        assert_eq!(prev, Some(len - 1), "must always include the last draw");
+    }
+
+    // v06_gate_affordable & v06_remaining_evals saturation edges.
+    assert_eq!(v06_density_gate::v06_gate_affordable(0, 0), 1);
+    assert_eq!(v06_density_gate::v06_gate_affordable(0, 1), 0);
+    assert_eq!(v06_density_gate::v06_gate_affordable(9, 1), 0);
+    assert_eq!(v06_density_gate::v06_gate_affordable(10, 1), 1);
+    assert_eq!(v06_density_gate::v06_gate_affordable(u64::MAX, u64::MAX), 0);
+    assert_eq!(v06_density_gate::v06_remaining_evals(0, 0), 0);
+    assert_eq!(v06_density_gate::v06_remaining_evals(10, 11), 0);
+    assert_eq!(v06_density_gate::v06_remaining_evals(10, u64::MAX), 0);
+
+    // v06_checkers: reject every out-of-domain tag / dimension / conflict.
+    assert_eq!(v06_checkers::v06_ir_pass_admit_structural(1, 0, 1), 1);
+    assert_eq!(v06_checkers::v06_ir_pass_admit_structural(0, 0, 1), 0);
+    assert_eq!(v06_checkers::v06_ir_pass_admit_structural(1, 1, 1), 0);
+    assert_eq!(v06_checkers::v06_ir_pass_admit_structural(1, 0, 0), 0);
+    assert_eq!(v06_checkers::v06_output_contract_allows_rqmc(0), 0);
+    assert_eq!(v06_checkers::v06_output_contract_allows_rqmc(1), 1);
+    assert_eq!(v06_checkers::v06_output_contract_allows_rqmc(2), 0);
+    assert_eq!(v06_checkers::v06_output_contract_allows_rqmc(u32::MAX), 0);
+    assert_eq!(v06_checkers::v06_schur_block_dims_valid(10, 10, 0, 10), 0);
+    assert_eq!(v06_checkers::v06_schur_block_dims_valid(10, 0, 11, 20), 0);
+    assert_eq!(v06_checkers::v06_schur_block_dims_valid(10, 5, 5, 4), 0);
+    assert_eq!(v06_checkers::v06_schur_block_dims_valid(10, 4, 5, 5), 0);
+    assert_eq!(v06_checkers::v06_schur_block_dims_valid(10, 5, 5, 5), 1);
+    assert_eq!(v06_checkers::v06_defensive_alpha_bps_valid(0, 0), 0);
+    assert_eq!(v06_checkers::v06_defensive_alpha_bps_valid(10_001, 1), 0);
+    assert_eq!(v06_checkers::v06_defensive_alpha_bps_valid(50, 100), 0);
+    assert_eq!(v06_checkers::v06_defensive_alpha_bps_valid(100, 100), 1);
+
+    // coordinate_symmetry: zero modulus returns 0; non-zero stays strictly in [0, n).
+    assert_eq!(coordinate_symmetry::symmetry_choice(u32::MAX, 0), 0);
+    for n in [1_u32, 2, 3, 7, 16, u32::MAX] {
+        for w in [0_u32, 1, u32::MAX / 2, u32::MAX - 1, u32::MAX] {
+            let idx = coordinate_symmetry::symmetry_choice(w, n);
+            assert!(idx < n, "w={w} n={n} idx={idx}");
+            assert_eq!(idx, coordinate_symmetry::symmetry_choice(w, n));
+        }
+    }
+
+    // basin_evidence: saturated u32 edges never wrap or falsely exclude.
+    assert_eq!(basin_evidence::basin_evidence_excludes(0, 0, 0), 0);
+    assert_eq!(
+        basin_evidence::basin_evidence_excludes(u32::MAX, u32::MAX, 0),
+        0
+    );
+    assert_eq!(
+        basin_evidence::basin_evidence_excludes(u32::MAX, 0, u32::MAX),
+        0
+    );
+    assert_eq!(
+        basin_evidence::basin_evidence_excludes(u32::MAX, u32::MAX - 1, 0),
+        1
+    );
+
+    // child_funnels: zero children/drivers never installs transport; > 2^20 saturates safely.
+    assert_eq!(child_funnels::v06_child_funnels_admit(0, 4, 100, 10), 0);
+    assert_eq!(child_funnels::v06_child_funnels_admit(4, 4, 100, 10), 0);
+    assert_eq!(child_funnels::v06_child_funnels_admit(2, 4, 100, 51), 0);
+    assert_eq!(child_funnels::v06_child_funnels_admit(2, 4, 100, 50), 1);
+    assert_eq!(child_funnels::v06_probe_evals(u64::MAX, 1), u64::MAX);
+    assert_eq!(child_funnels::v06_probe_evals(1, u64::MAX), u64::MAX);
+    assert_eq!(
+        child_funnels::v06_child_funnels_worthwhile(u64::MAX, 1000),
+        0
+    );
+
+    // heavy_tail: invalid provenance / saturated scores / zero period never misfire.
+    assert_eq!(heavy_tail::tail_geometry_is_laplace(0, 1), 0);
+    assert_eq!(heavy_tail::tail_geometry_is_laplace(1, 0), 0);
+    assert_eq!(heavy_tail::tail_geometry_is_laplace(1, 1), 1);
+    assert_eq!(heavy_tail::tail_geometry_is_laplace(2, 1), 0);
+    assert_eq!(heavy_tail::tail_geometry_is_laplace(u32::MAX, 1), 0);
+    assert_eq!(heavy_tail::radial_doubling_is_tail(0, 10, 2000), 0);
+    assert_eq!(
+        heavy_tail::radial_doubling_is_tail(u32::MAX, u32::MAX, 2000),
+        0
+    );
+    assert_eq!(heavy_tail::imh_admit(10, 9, 1, 500, 0), 0);
+    assert_eq!(heavy_tail::imh_admit(5, 10, 1, 1001, 0), 0);
+}

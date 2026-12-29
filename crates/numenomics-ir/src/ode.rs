@@ -9,6 +9,8 @@
 
 use core::cell::RefCell;
 
+use numenomics_core::special::fmax_nan;
+
 use crate::program::{Program, ProgramScratch};
 
 /// Reusable RHS program scratch and pre-split Jacobian index buffers per thread so repeated
@@ -191,10 +193,40 @@ impl Rk45 {
         11 * self.n_states
     }
 
+    /// Validates solver parameters before stepping (`EXC-01` domain-boundary contract).
+    fn validate_params(&self) -> bool {
+        if !(self.t0.is_finite()
+            && !self.ts.is_empty()
+            && self.rel_tol.is_finite()
+            && self.rel_tol > 0.0
+            && self.abs_tol.is_finite()
+            && self.abs_tol > 0.0
+            && self.max_steps > 0)
+        {
+            return false;
+        }
+        // Stan requires `t0 < ts[0]` and non-decreasing subsequent times `ts[i] >= ts[i - 1]`
+        // (repeated output times such as `[1.0, 2.0, 2.0]` are valid).
+        let Some(&first) = self.ts.first() else {
+            return false;
+        };
+        if !(first.is_finite() && first > self.t0) {
+            return false;
+        }
+        let mut prev = first;
+        for &t in &self.ts[1..] {
+            if !(t.is_finite() && t >= prev) {
+                return false;
+            }
+            prev = t;
+        }
+        true
+    }
+
     /// Write `z(ts)` to `out` and its Jacobian to the front of `work`. Returns `false` where
     /// Stan reports a failed integration.
     pub(crate) fn solve(&self, arg: &[f64], out: &mut [f64], work: &mut [f64]) -> bool {
-        if arg.iter().any(|x| !x.is_finite()) {
+        if !self.validate_params() || arg.iter().any(|x| !x.is_finite()) {
             return false;
         }
         with_ode_scratch(|scratch| {
@@ -212,7 +244,7 @@ impl Rk45 {
     /// Writes `z(ts)` to `out`; `work` must have length at least [`Self::n_work_value_only`].
     #[allow(dead_code)]
     pub(crate) fn solve_value_only(&self, arg: &[f64], out: &mut [f64], work: &mut [f64]) -> bool {
-        if arg.iter().any(|x| !x.is_finite()) {
+        if !self.validate_params() || arg.iter().any(|x| !x.is_finite()) {
             return false;
         }
         with_ode_scratch(|scratch| self.solve_value_only_with_scratch(arg, out, work, scratch))
@@ -252,6 +284,9 @@ impl Rk45 {
                 let h = t - t_old;
                 let b = interpolation((self.ts[done] - t_old) / h).map(|b| h * b);
                 combine(dense, x_new, b, [k1, k3, k4, k5, k6, k7]);
+                if !dense.iter().all(|v| v.is_finite()) {
+                    return false;
+                }
                 out[done * n..][..n].copy_from_slice(dense);
                 (done, steps) = (done + 1, 0);
             }
@@ -267,6 +302,9 @@ impl Rk45 {
             steps += 1;
             if fresh {
                 f.eval_state_only(t, x, k1);
+                if !k1.iter().all(|v| v.is_finite()) {
+                    return false;
+                }
                 fresh = false;
             } else {
                 core::mem::swap(&mut k1, &mut k7);
@@ -313,24 +351,28 @@ impl Rk45 {
                         + e[4] * k6[i]
                         + e[5] * k7[i];
                     let size = x[i].abs() + h_abs * k1[i].abs();
-                    error = error.max(diff.abs() / (self.abs_tol + self.rel_tol * size));
+                    error = fmax_nan(error, diff.abs() / (self.abs_tol + self.rel_tol * size));
                 }
-                if error > 1.0 {
-                    dt *= (0.9 * error.powf(-1.0 / 3.0)).max(0.2);
+                let stage_finite =
+                    x_new.iter().all(|v| v.is_finite()) && k7.iter().all(|v| v.is_finite());
+                if !error.is_finite() || error > 1.0 || !stage_finite {
+                    dt *= if error.is_finite() && error > 1.0 {
+                        fmax_nan(0.9 * error.powf(-1.0 / 3.0), 0.2)
+                    } else {
+                        0.2
+                    };
                     rejected += 1;
-                    if rejected == MAX_REJECTIONS {
+                    if rejected == MAX_REJECTIONS || !(dt > 0.0 && dt.is_finite()) || !(t + dt > t)
+                    {
                         return false;
                     }
                     continue;
                 }
                 t += h;
                 if error < 0.5 {
-                    dt *= 0.9 * error.max(5.0_f64.powi(-5)).powf(-1.0 / 5.0);
+                    dt *= 0.9 * fmax_nan(error, 5.0_f64.powi(-5)).powf(-1.0 / 5.0);
                 }
                 break;
-            }
-            if !x_new.iter().all(|v| v.is_finite()) {
-                return false;
             }
             core::mem::swap(&mut x, &mut x_new);
         }
@@ -373,6 +415,9 @@ impl Rk45 {
                 let b = interpolation((self.ts[done] - t_old) / h).map(|b| h * b);
                 // `x_new` holds the state at the start of the step just taken.
                 combine(dense, x_new, b, [k1, k3, k4, k5, k6, k7]);
+                if !dense.iter().all(|v| v.is_finite()) {
+                    return false;
+                }
                 out[done * n..][..n].copy_from_slice(&dense[..n]);
                 jac[done * n * ns..][..n * ns].copy_from_slice(&dense[n..]);
                 (done, steps) = (done + 1, 0);
@@ -390,6 +435,9 @@ impl Rk45 {
             steps += 1;
             if fresh {
                 f.eval(t, x, k1);
+                if !k1.iter().all(|v| v.is_finite()) {
+                    return false;
+                }
                 fresh = false;
             } else {
                 // First same as last: the derivative at the end starts the next step.
@@ -437,25 +485,28 @@ impl Rk45 {
                         + e[4] * k6[i]
                         + e[5] * k7[i];
                     let size = x[i].abs() + h_abs * k1[i].abs();
-                    error = error.max(diff.abs() / (self.abs_tol + self.rel_tol * size));
+                    error = fmax_nan(error, diff.abs() / (self.abs_tol + self.rel_tol * size));
                 }
-                if error > 1.0 {
-                    dt *= (0.9 * error.powf(-1.0 / 3.0)).max(0.2);
+                let stage_finite =
+                    x_new.iter().all(|v| v.is_finite()) && k7.iter().all(|v| v.is_finite());
+                if !error.is_finite() || error > 1.0 || !stage_finite {
+                    dt *= if error.is_finite() && error > 1.0 {
+                        fmax_nan(0.9 * error.powf(-1.0 / 3.0), 0.2)
+                    } else {
+                        0.2
+                    };
                     rejected += 1;
-                    if rejected == MAX_REJECTIONS {
+                    if rejected == MAX_REJECTIONS || !(dt > 0.0 && dt.is_finite()) || !(t + dt > t)
+                    {
                         return false;
                     }
                     continue;
                 }
                 t += h;
                 if error < 0.5 {
-                    dt *= 0.9 * error.max(5.0_f64.powi(-5)).powf(-1.0 / 5.0);
+                    dt *= 0.9 * fmax_nan(error, 5.0_f64.powi(-5)).powf(-1.0 / 5.0);
                 }
                 break;
-            }
-            // A state that is not finite never becomes finite again.
-            if !x_new.iter().all(|v| v.is_finite()) {
-                return false;
             }
             core::mem::swap(&mut x, &mut x_new);
         }
@@ -779,6 +830,186 @@ mod tests {
         let mut bwork_val = vec![0.0; blowup.n_work_value_only()];
         assert!(!blowup.solve(&[1.0], &mut bout, &mut bwork_full));
         assert!(!blowup.solve_value_only(&[1.0], &mut bout, &mut bwork_val));
+    }
+
+    /// `EXC-01` + `CMP-03`: domain-boundary parameter validation and RHS NaN rejection.
+    ///
+    /// Previously `error = error.max(...)` silently swallowed `NaN` from `k7` or stage RHS
+    /// domain singularities (`ln(z)` at `z <= 0`), allowing a NaN step to be accepted and
+    /// interpolated into `out`.
+    #[test]
+    fn exc01_cmp03_ode_rejects_invalid_params_and_rhs_nan_stages() {
+        let base = lotka_volterra_ode(1e-6, 1e-6, 1_000, [true, true]);
+        let arg = [30.0, 4.0, 0.55, 0.028, 0.84, 0.026];
+        let mut out = vec![0.0; base.n_out()];
+        let mut work_full = vec![0.0; base.n_work()];
+        let mut work_val = vec![0.0; base.n_work_value_only()];
+
+        let invalid_cases: Vec<Rk45> = vec![
+            Rk45 {
+                rel_tol: 0.0,
+                ..base.clone()
+            },
+            Rk45 {
+                rel_tol: -1e-6,
+                ..base.clone()
+            },
+            Rk45 {
+                rel_tol: f64::NAN,
+                ..base.clone()
+            },
+            Rk45 {
+                abs_tol: 0.0,
+                ..base.clone()
+            },
+            Rk45 {
+                abs_tol: f64::INFINITY,
+                ..base.clone()
+            },
+            Rk45 {
+                max_steps: 0,
+                ..base.clone()
+            },
+            Rk45 {
+                t0: f64::NAN,
+                ..base.clone()
+            },
+            Rk45 {
+                ts: Vec::new(),
+                ..base.clone()
+            },
+            Rk45 {
+                ts: vec![0.0, 1.0],
+                ..base.clone()
+            },
+            Rk45 {
+                ts: vec![2.0, 1.0],
+                ..base.clone()
+            },
+            Rk45 {
+                ts: vec![1.0, f64::NAN],
+                ..base.clone()
+            },
+        ];
+        for (idx, bad) in invalid_cases.iter().enumerate() {
+            let mut o = vec![0.0; bad.n_out()];
+            let mut wf = vec![0.0; bad.n_work()];
+            let mut wv = vec![0.0; bad.n_work_value_only()];
+            assert!(!bad.solve(&arg, &mut o, &mut wf), "case {idx} solve");
+            assert!(
+                !bad.solve_value_only(&arg, &mut o, &mut wv),
+                "case {idx} solve_value_only"
+            );
+        }
+
+        // Stan-valid repeated output times `ts = [1.0, 2.0, 2.0]` (`ts[0] > t0`, `ts[i] >= ts[i-1]`)
+        // must succeed and match `[1.0, 2.0]` identically at the repeated time point.
+        let ref_ode = Rk45 {
+            ts: vec![1.0, 2.0],
+            ..base.clone()
+        };
+        let rep_ode = Rk45 {
+            ts: vec![1.0, 2.0, 2.0],
+            ..base.clone()
+        };
+        let mut ref_out = vec![0.0; ref_ode.n_out()];
+        let mut ref_wf = vec![0.0; ref_ode.n_work()];
+        let mut ref_wv = vec![0.0; ref_ode.n_work_value_only()];
+        let mut rep_out = vec![0.0; rep_ode.n_out()];
+        let mut rep_wf = vec![0.0; rep_ode.n_work()];
+        let mut rep_wv = vec![0.0; rep_ode.n_work_value_only()];
+        assert!(ref_ode.solve(&arg, &mut ref_out, &mut ref_wf));
+        assert!(rep_ode.solve(&arg, &mut rep_out, &mut rep_wf));
+        assert_eq!(rep_out[0..2], ref_out[0..2]);
+        assert_eq!(rep_out[2..4], ref_out[2..4]);
+        assert_eq!(rep_out[4..6], ref_out[2..4]);
+        let ns = rep_ode.n_sens();
+        let n_st = rep_ode.n_states;
+        assert_eq!(
+            rep_wf[n_st * ns..2 * n_st * ns],
+            rep_wf[2 * n_st * ns..3 * n_st * ns]
+        );
+        assert!(ref_ode.solve_value_only(&arg, &mut ref_out, &mut ref_wv));
+        assert!(rep_ode.solve_value_only(&arg, &mut rep_out, &mut rep_wv));
+        assert_eq!(rep_out[0..2], ref_out[0..2]);
+        assert_eq!(rep_out[2..4], ref_out[2..4]);
+        assert_eq!(rep_out[4..6], ref_out[2..4]);
+
+        // RHS `dz/dt = -1 + 0 * ln(z)` stays finite at z = 0.05 (k1 = -1), so after h = 0.1
+        // `x_new = -0.05` is STILL finite, while `k7 = -1 + 0 * ln(-0.05) = NaN`!
+        // With bare `error.max(NaN)`, `error` stayed 0.0 and accepted the NaN `k7` into `out`!
+        let mut pb = ProgramBuilder::new(2, Vec::new());
+        let z = Expr::Slot(1);
+        let dz = Expr::Const(-1.0) + Expr::Const(0.0) * z.ln();
+        let args = vec![pb.slot(1)];
+        let r0 = pb.expr(&dz).unwrap();
+        let g = pb.gradient(r0, &args).unwrap();
+        let mut roots = vec![r0];
+        let mut entries = Vec::new();
+        if let Some(d) = g[0] {
+            entries.push((0, 0));
+            roots.push(d);
+        }
+        let (rhs, pos) = pb.finish(&roots);
+        let domain_ode = Rk45 {
+            n_states: 1,
+            n_params: 0,
+            active: [true, false],
+            t0: 0.0,
+            ts: vec![0.1],
+            rel_tol: 1e-6,
+            abs_tol: 1e-6,
+            max_steps: 200,
+            rhs,
+            derivatives: vec![pos[roots[0] as usize]],
+            jacobian: entries
+                .iter()
+                .zip(&roots[1..])
+                .map(|(&(state, arg_idx), &d)| JacobianEntry {
+                    state,
+                    arg: arg_idx,
+                    at: pos[d as usize],
+                })
+                .collect(),
+        };
+        let mut dout = vec![0.0; domain_ode.n_out()];
+        let mut dwf = vec![0.0; domain_ode.n_work()];
+        let mut dwv = vec![0.0; domain_ode.n_work_value_only()];
+        assert!(
+            !domain_ode.solve(&[0.05], &mut dout, &mut dwf),
+            "k7 NaN must be rejected in coupled solve (never swallowed into out={dout:?})"
+        );
+        assert!(
+            !domain_ode.solve_value_only(&[0.05], &mut dout, &mut dwv),
+            "k7 NaN must be rejected in solve_value_only (never swallowed into out={dout:?})"
+        );
+
+        // `ORD-02`: exact bit-for-bit determinism across repeated solves.
+        assert!(base.solve(&arg, &mut out, &mut work_full));
+        let out_first = out.clone();
+        let work_first = work_full.clone();
+        assert!(base.solve(&arg, &mut out, &mut work_full));
+        assert_eq!(
+            out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            out_first.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            work_full[..base.n_out() * base.n_sens()]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            work_first[..base.n_out() * base.n_sens()]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert!(base.solve_value_only(&arg, &mut out, &mut work_val));
+        let val_first = out.clone();
+        assert!(base.solve_value_only(&arg, &mut out, &mut work_val));
+        assert_eq!(
+            out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            val_first.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
     }
 
     #[test]
