@@ -18,6 +18,14 @@ const MAX_BRACKET_STEPS: usize = 2_048;
 /// ULP), `f64::midpoint` converges in at most ~2152 steps.
 const MAX_BISECT_STEPS: usize = 4_096;
 
+/// Maximum per-event redraws when a valid draw rounds or underflows onto an open support
+/// boundary (e.g. `beta(50, 0.05)` rounding to `1.0`, `gamma(0.001, 1)` underflowing to `0.0`,
+/// or `beta(0.01, 0.01)` yielding `0.0 / 0.0 = NaN`).
+///
+/// Genuinely unrepresentable distributions (e.g. `log_normal(-1000, 1)` or
+/// `log_normal(1000, 1)`) exhaust all redraws and return the underlying numerical error.
+pub(crate) const MAX_BOUNDARY_REDRAWS: usize = 128;
+
 /// Error from [`sample_dist_checked`], distinguishing invalid arguments from numerical
 /// overflow/underflow on valid parameters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +83,7 @@ const fn has_strictly_positive_support(family: DistFamily) -> bool {
 /// Returns an error string on missing or non-scalar arguments, arguments outside the parameter
 /// space of `family` (they are never clamped), a draw that overflows or underflows outside
 /// strictly positive support, or a family without a generative sampler.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sample_dist(
     family: DistFamily,
     args: &[Tensor],
@@ -83,6 +92,27 @@ pub(crate) fn sample_dist(
     site: SourceSpan,
 ) -> Result<Vec<f64>, String> {
     sample_dist_checked(family, args, event_shape, rng, site).map_err(SampleError::into_message)
+}
+
+/// Draws one event from `family(args...)`, retrying up to [`MAX_BOUNDARY_REDRAWS`] times on
+/// numerical boundary/underflow/overflow errors while immediately propagating invalid-argument
+/// errors.
+pub(crate) fn sample_dist_with_redraw(
+    family: DistFamily,
+    args: &[Tensor],
+    event_shape: Option<&[usize]>,
+    rng: &mut Substream,
+    site: SourceSpan,
+) -> Result<Vec<f64>, SampleError> {
+    let mut last_err = None;
+    for _ in 0..MAX_BOUNDARY_REDRAWS {
+        match sample_dist_checked(family, args, event_shape, rng, site) {
+            Ok(draw) => return Ok(draw),
+            Err(SampleError::Invalid(msg)) => return Err(SampleError::Invalid(msg)),
+            Err(SampleError::Numerical(msg)) => last_err = Some(msg),
+        }
+    }
+    Err(SampleError::Numerical(last_err.unwrap_or_default()))
 }
 
 /// Like [`sample_dist`], preserving whether a failure came from invalid parameters or from

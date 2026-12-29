@@ -8,7 +8,8 @@
 //!   latent priors cleanly and evaluate via [`RefInterpreter`].
 
 use crate::dist_sample::{
-    InversionResult, SampleError, sample_dist, sample_dist_checked, sample_truncated_by_inversion,
+    InversionResult, SampleError, sample_dist_checked, sample_dist_with_redraw,
+    sample_truncated_by_inversion,
 };
 use crate::target::{
     Target, check_prior_event, check_support, distribution_inputs, is_exchangeable, var_len,
@@ -126,11 +127,19 @@ impl PriorPredictive {
                 }
             }
         }
+        let mut last_numerical_err: Option<String> = None;
         for attempt in 0..MAX_PRIOR_ATTEMPTS {
             let mut rng = Substream::new(seed, PhaseDomain::Production, 0, attempt as u64);
-            if let Some(draw) = Self::attempt(model, data, prefix, &mut rng)? {
+            if let Some(draw) =
+                Self::attempt(model, data, prefix, &mut last_numerical_err, &mut rng)?
+            {
                 return Ok((draw, attempt + 1));
             }
+        }
+        if let Some(err) = last_numerical_err {
+            return Err(format!(
+                "none of {MAX_PRIOR_ATTEMPTS} prior draws succeeded (last numerical error: {err})"
+            ));
         }
         Err(format!(
             "none of {MAX_PRIOR_ATTEMPTS} prior draws lies inside the parameter bounds"
@@ -143,6 +152,7 @@ impl PriorPredictive {
         model: &Model,
         data: &DataEnv,
         prefix: Option<&ContinuationPrefix>,
+        last_numerical_err: &mut Option<String>,
         rng: &mut Substream,
     ) -> Result<Option<PriorPredictiveSample>, String> {
         let dim_sizes = resolve_dim_sizes(model, data).map_err(outcome_to_string)?;
@@ -203,6 +213,7 @@ impl PriorPredictive {
                     &mut values,
                     &mut drawn,
                     &mut unchecked,
+                    last_numerical_err,
                     rng,
                 )? {
                     return Ok(None);
@@ -284,32 +295,18 @@ impl PriorPredictive {
                 if latent {
                     check_prior_event(var, *family, &target)?;
                 }
-                let untruncated = factor
-                    .modifier
-                    .as_ref()
-                    .and_then(DistModifier::trunc_bounds)
-                    .is_none();
-                let sampled = match sample_modified_checked(
+                let Some(sampled) = sample_prior_predictive_factor(
                     *family,
                     &arg_tensors,
                     Some(&target.event_shape()),
                     factor,
+                    latent,
                     &mut env,
+                    last_numerical_err,
                     rng,
-                ) {
-                    Ok(draw) => draw,
-                    // For untruncated latent priors, a draw that rounds or underflows to a
-                    // support boundary (e.g. `gamma(0.001, 0.001)` -> `0.0` or
-                    // `beta(0.01, 0.01)` -> `0.0`/`1.0`/`NaN`) rejects the attempt so
-                    // `PriorPredictive::sample_counted` retries cleanly.
-                    Err(SampleError::Numerical(_)) if latent && untruncated => return Ok(None),
-                    Err(e) => {
-                        return Err(format!(
-                            "PriorPredictive sampling failed for {}: {}",
-                            family.as_str(),
-                            e.into_message()
-                        ));
-                    }
+                )?
+                else {
+                    return Ok(None);
                 };
 
                 if indices.len() != sampled.len() {
@@ -507,7 +504,7 @@ fn lockstep_group_end(model: &Model, start: usize, prefix: &ContinuationPrefix) 
 
 /// Runs a lockstep group of `Seq`-plated factors step-by-step in `flat` order so feedback
 /// like `z[t] <- y[t - 1]` and `y[t] <- z[t]` sees each newly simulated step immediately.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn run_lockstep_continuation_group(
     model: &Model,
     group: &[Factor],
@@ -515,6 +512,7 @@ fn run_lockstep_continuation_group(
     values: &mut BTreeMap<VarId, Vec<f64>>,
     drawn: &mut BTreeMap<VarId, Vec<bool>>,
     unchecked: &mut Vec<VarId>,
+    last_numerical_err: &mut Option<String>,
     rng: &mut Substream,
 ) -> Result<bool, String> {
     let plates = &group[0].plates;
@@ -587,20 +585,19 @@ fn run_lockstep_continuation_group(
             if latent {
                 check_prior_event(var, family, &target)?;
             }
-            let sampled = sample_modified(
+            let Some(sampled) = sample_prior_predictive_factor(
                 family,
                 &arg_tensors,
                 Some(&target.event_shape()),
                 factor,
+                latent,
                 env,
+                last_numerical_err,
                 rng,
-            )
-            .map_err(|e| {
-                format!(
-                    "PriorPredictive sampling failed for {}: {e}",
-                    family.as_str()
-                )
-            })?;
+            )?
+            else {
+                return Ok(false);
+            };
             if indices.len() != sampled.len() {
                 return Err(format!(
                     "`{}` draws {} values for the {} elements of its target in `{}`",
@@ -643,9 +640,54 @@ fn run_lockstep_continuation_group(
     Ok(true)
 }
 
+/// Samples one factor event inside [`PriorPredictive`].
+///
+/// For untruncated latent draws, a numerical boundary/underflow error records
+/// `last_numerical_err` and returns `Ok(None)` so the caller rejects and retries the full
+/// joint attempt. Observed draws use capped per-event boundary redraws so rare rounding onto
+/// an open boundary (e.g. `beta(50, 0.05)`) does not fail simulation while genuinely
+/// unrepresentable distributions (e.g. `log_normal(-1000, 1)`) still return `Err`.
+#[allow(clippy::too_many_arguments)]
+fn sample_prior_predictive_factor(
+    family: DistFamily,
+    args: &[Tensor],
+    event_shape: Option<&[usize]>,
+    factor: &Factor,
+    latent: bool,
+    env: &mut EffectEnv<'_>,
+    last_numerical_err: &mut Option<String>,
+    rng: &mut Substream,
+) -> Result<Option<Vec<f64>>, String> {
+    let untruncated = factor
+        .modifier
+        .as_ref()
+        .and_then(DistModifier::trunc_bounds)
+        .is_none();
+    let res = if latent {
+        sample_modified_checked(family, args, event_shape, factor, env, rng)
+    } else {
+        sample_modified_with_redraw(family, args, event_shape, factor, env, rng)
+    };
+    match res {
+        Ok(draw) => Ok(Some(draw)),
+        Err(SampleError::Numerical(msg)) if latent && untruncated => {
+            *last_numerical_err = Some(msg);
+            Ok(None)
+        }
+        Err(e) => Err(format!(
+            "PriorPredictive sampling failed for {}: {}",
+            family.as_str(),
+            e.into_message()
+        )),
+    }
+}
+
 /// Draws one event of `factor`, honouring `| trunc(lo, hi)` by rejection, or by inversion of the
 /// CDF where the region is too improbable for that.
 ///
+/// Untruncated draws apply a capped boundary redraw (`MAX_BOUNDARY_REDRAWS`) so occasional
+/// floating-point rounding onto an open support boundary does not fail prediction, while
+/// invalid parameters and genuinely unrepresentable distributions still return `Err`.
 /// `mi` and `weight` do not change what is drawn, and `cens` yields the uncensored value.
 pub(crate) fn sample_modified(
     family: DistFamily,
@@ -655,8 +697,28 @@ pub(crate) fn sample_modified(
     env: &mut EffectEnv<'_>,
     rng: &mut Substream,
 ) -> Result<Vec<f64>, String> {
-    sample_modified_checked(family, args, event_shape, factor, env, rng)
+    sample_modified_with_redraw(family, args, event_shape, factor, env, rng)
         .map_err(SampleError::into_message)
+}
+
+/// Like [`sample_modified_checked`], using capped per-event boundary redraws when untruncated.
+fn sample_modified_with_redraw(
+    family: DistFamily,
+    args: &[Tensor],
+    event_shape: Option<&[usize]>,
+    factor: &Factor,
+    env: &mut EffectEnv<'_>,
+    rng: &mut Substream,
+) -> Result<Vec<f64>, SampleError> {
+    if factor
+        .modifier
+        .as_ref()
+        .and_then(DistModifier::trunc_bounds)
+        .is_none()
+    {
+        return sample_dist_with_redraw(family, args, event_shape, rng, factor.span);
+    }
+    sample_modified_checked(family, args, event_shape, factor, env, rng)
 }
 
 /// Like [`sample_modified`], preserving whether a failure came from invalid arguments/bounds or
@@ -1311,7 +1373,8 @@ fn eval_rng_call(
             DistFamily::Categorical | DistFamily::CategoricalLogit | DistFamily::OrderedLogistic
         )
     {
-        let draw = sample_dist(family, args, None, &mut rng, site).map_err(fault)?;
+        let draw = sample_dist_with_redraw(family, args, None, &mut rng, site)
+            .map_err(|e| fault(e.into_message()))?;
         return Ok(if family.event_rank() == 0 {
             Tensor::from_f64(Vec::new(), Vec::new(), &draw)
         } else {
@@ -1337,7 +1400,10 @@ fn eval_rng_call(
             .iter()
             .map(|a| Tensor::scalar(a.data[if a.is_scalar() { 0 } else { idx }]))
             .collect();
-        out.extend(sample_dist(family, &elem, None, &mut rng, site).map_err(fault)?);
+        out.extend(
+            sample_dist_with_redraw(family, &elem, None, &mut rng, site)
+                .map_err(|e| fault(e.into_message()))?,
+        );
     }
     let (dims, shape) = shape_of.map_or_else(Default::default, |t| (t.dims, t.shape));
     Ok(Tensor::from_f64(dims, shape, &out))
@@ -1427,4 +1493,55 @@ pub(crate) fn draw_to_param_env(model: &Model, draw: &Draw, fallback: &ParamEnv)
         }
     }
     ParamEnv { reals, discrete }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numenomics_syntax::{ModuleRegistry, compile_source};
+
+    #[test]
+    fn lockstep_continuation_group_retries_vague_prior_and_redraws_observed_boundary() {
+        let src = r"
+model feedback[seq T](y: real[T]) {
+    plate t in T {
+        z[t]: positive ~ gamma(0.001, select(t > 0, 0.001 + 0.0 * y[t - 1], 0.001))
+    }
+    plate t in T {
+        observe y[t] ~ beta(50.0 + 0.0 * z[t], 0.05)
+    }
+}
+";
+        let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile");
+        let t_dim = model.dims.iter().find(|d| d.name == "T").expect("T dim").id;
+        let z_var = model.var_by_name("z").expect("z var").id;
+        let y_var = model.var_by_name("y").expect("y var").id;
+
+        let prefix = ContinuationPrefix {
+            prefix_dim_lens: BTreeMap::from([(t_dim, 2)]),
+            prefix_values: BTreeMap::from([(z_var, vec![1.0, 1.0]), (y_var, vec![0.9, 0.9])]),
+        };
+        assert!(
+            lockstep_group_end(&model, 0, &prefix).is_some(),
+            "model must enter run_lockstep_continuation_group"
+        );
+
+        let ext_data = DataEnv::new().with_dim("T", 4);
+        for seed in 0..100_u64 {
+            let sample = PriorPredictive::sample_continuation(&model, &ext_data, &prefix, seed)
+                .unwrap_or_else(|e| panic!("lockstep continuation failed on seed {seed}: {e}"));
+            let z = &sample.params.reals["z"];
+            let y = &sample.y_sim["y"];
+            assert_eq!(z.len(), 4);
+            assert_eq!(y.len(), 4);
+            assert!(
+                z.iter().all(|&v| v.is_finite() && v > 0.0),
+                "seed {seed}: invalid z={z:?}"
+            );
+            assert!(
+                y.iter().all(|&v| v.is_finite() && v > 0.0 && v < 1.0),
+                "seed {seed}: invalid y={y:?}"
+            );
+        }
+    }
 }

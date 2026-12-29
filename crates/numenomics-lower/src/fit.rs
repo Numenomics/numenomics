@@ -1037,8 +1037,9 @@ pub fn predict_with_kind(
                     .as_ref()
                     .and_then(numenomics_model::DistModifier::trunc_bounds)
                     .is_none();
-                let mut attempts = 0;
-                let sampled = loop {
+                let mut last_numerical_err: Option<String> = None;
+                let mut sampled = None;
+                for _ in 0..MAX_PRIOR_ATTEMPTS {
                     let draw = match sample_modified_checked(
                         *family,
                         &arg_tensors,
@@ -1048,14 +1049,8 @@ pub fn predict_with_kind(
                         &mut rng,
                     ) {
                         Ok(draw) => draw,
-                        Err(SampleError::Numerical(_)) if untruncated => {
-                            attempts += 1;
-                            if attempts == MAX_PRIOR_ATTEMPTS {
-                                return Err(format!(
-                                    "none of {attempts} draws of `{}` lies inside its support",
-                                    var.name
-                                ));
-                            }
+                        Err(SampleError::Numerical(msg)) if untruncated => {
+                            last_numerical_err = Some(msg);
                             continue;
                         }
                         Err(e) => return Err(e.into_message()),
@@ -1075,15 +1070,18 @@ pub fn predict_with_kind(
                     let in_order = !matches!(var.ty.support, Support::Ordered(_))
                         || draw.windows(2).all(|w| w[0] < w[1]);
                     if in_bounds && in_order {
-                        break draw;
+                        sampled = Some(draw);
+                        break;
                     }
-                    attempts += 1;
-                    if attempts == MAX_PRIOR_ATTEMPTS {
-                        return Err(format!(
-                            "none of {attempts} draws of `{}` lies inside its support",
-                            var.name
-                        ));
-                    }
+                }
+                let Some(sampled) = sampled else {
+                    let detail = last_numerical_err
+                        .as_deref()
+                        .map_or(String::new(), |e| format!(" (last numerical error: {e})"));
+                    return Err(format!(
+                        "none of {MAX_PRIOR_ATTEMPTS} draws of `{}` lies inside its support{detail}",
+                        var.name
+                    ));
                 };
                 for (&index, v) in indices.iter().zip(sampled) {
                     buf[index] = v;

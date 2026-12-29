@@ -439,4 +439,193 @@ fn prior_predictive_retries_boundary_underflow_on_vague_gamma_and_beta_priors() 
         .sample(&bad_model, &empty, 1)
         .expect_err("invalid gamma shape 0.0 must return Err");
     assert!(err.contains("shape > 0"), "unexpected error: {err}");
+
+    // When all untruncated prior retries exhaust on numerical overflow/underflow, the error
+    // must surface the last numerical error message rather than only a generic bounds message.
+    let overflow_model = compile_source(
+        "model m() { x: positive ~ log_normal(1000.0, 1.0) }\n",
+        &reg,
+        None,
+    )
+    .expect("compile overflow log_normal");
+    let err = PriorPredictive
+        .sample(&overflow_model, &empty, 1)
+        .expect_err("overflowing log_normal(1000, 1) must fail");
+    assert!(
+        err.contains("drew the value inf"),
+        "unexpected error: {err}"
+    );
+
+    let underflow_model = compile_source(
+        "model m() { x: positive ~ log_normal(-1000.0, 1.0) }\n",
+        &reg,
+        None,
+    )
+    .expect("compile underflow log_normal");
+    let err = PriorPredictive
+        .sample(&underflow_model, &empty, 1)
+        .expect_err("underflowing log_normal(-1000, 1) must fail");
+    assert!(err.contains("underflow"), "unexpected error: {err}");
+}
+
+#[test]
+fn observed_predict_and_prior_predictive_redraw_boundary_rounded_draws() {
+    let reg = ModuleRegistry::new();
+
+    // 1. `posterior_predict` (`25 obs x 400 draws`, 20 seeds) on `beta(20, 0.2)` and
+    //    `gamma(0.01, 1)` must succeed 20/20 times with strictly in-support finite draws.
+    for (likelihood, y_init, upper) in [
+        ("beta(20.0 + 0.0 * mu, 0.2)", 0.9, Some(1.0)),
+        ("gamma(0.01 + 0.0 * mu, 1.0)", 0.5, None),
+    ] {
+        let src = format!(
+            "model m[N](y: real[N]) {{
+    mu ~ normal(0, 1)
+    plate i in N {{
+        observe y[i] ~ {likelihood}
+    }}
+}}
+"
+        );
+        let bound = BoundData::new()
+            .with_dim("N", 2)
+            .with_reals("y", vec![y_init; 2]);
+        let mut fit = fit_model(&src, &bound, 270);
+        for row in &mut fit.draws {
+            row.fill(0.0);
+        }
+        assert_eq!(fit.draws.len(), 400);
+        let newdata = PredictData::new().with_dim("N", 25);
+        for seed in 0..20_u64 {
+            let pred = posterior_predict(&fit, &newdata, seed)
+                .unwrap_or_else(|e| panic!("{likelihood} failed on seed {seed}: {e}"));
+            assert_eq!(pred.draws.len(), 400);
+            for row in &pred.draws {
+                assert_eq!(row.len(), 25);
+                for &v in row {
+                    assert!(
+                        v.is_finite() && v > 0.0 && upper.is_none_or(|hi| v < hi),
+                        "{likelihood} seed {seed}: invalid draw {v:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. `PriorPredictive` with observed `beta(50, 0.05)` and `gamma(0.001, 1)` must succeed
+    //    cleanly across 200 seeds with strictly in-support draws.
+    let empty = DataEnv::new();
+    let obs_beta = compile_source(
+        "model m(y: real) {\n    mu ~ normal(0, 1)\n    observe y ~ beta(50.0 + 0.0 * mu, 0.05)\n}\n",
+        &reg,
+        None,
+    )
+    .expect("compile obs_beta");
+    for seed in 0..200_u64 {
+        let s = PriorPredictive
+            .sample(&obs_beta, &empty, seed)
+            .unwrap_or_else(|e| panic!("observed beta(50, 0.05) failed on seed {seed}: {e}"));
+        let y = s.y_sim["y"][0];
+        assert!(y.is_finite() && y > 0.0 && y < 1.0, "seed {seed}: {y:?}");
+    }
+
+    let obs_gamma = compile_source(
+        "model m(y: real) {\n    mu ~ normal(0, 1)\n    observe y ~ gamma(0.001 + 0.0 * mu, 1.0)\n}\n",
+        &reg,
+        None,
+    )
+    .expect("compile obs_gamma");
+    for seed in 0..200_u64 {
+        let s = PriorPredictive
+            .sample(&obs_gamma, &empty, seed)
+            .unwrap_or_else(|e| panic!("observed gamma(0.001, 1) failed on seed {seed}: {e}"));
+        let y = s.y_sim["y"][0];
+        assert!(y.is_finite() && y > 0.0, "seed {seed}: {y:?}");
+    }
+}
+
+#[test]
+fn emit_rng_redraws_boundary_rounded_draws_and_rejects_underflow() {
+    let reg = ModuleRegistry::new();
+    let rng_src = r"
+model m() {
+    mu ~ normal(0, 1)
+    emit b = beta_rng(50.0 + 0.0 * mu, 0.05)
+    emit g = gamma_rng(0.001 + 0.0 * mu, 1.0)
+}
+";
+    let rng_model = compile_source(rng_src, &reg, None).expect("compile rng");
+    let cfg = SampleConfig {
+        n_chains: 1,
+        n_warmup: 1,
+        n_draws: N_DRAWS,
+        seed: 270,
+    };
+    let mut output = SampleOutput {
+        reduced_dim: 1,
+        full_dim: 1,
+        total_draws: N_DRAWS,
+        divergences: 0,
+        compile_us: 0,
+        sample_ms: 0,
+        reconstructed_draws: (0..N_DRAWS)
+            .map(|_| Draw {
+                values: BTreeMap::from([("mu".to_owned(), vec![0.0])]),
+                discrete: BTreeMap::new(),
+            })
+            .collect(),
+        summaries: Vec::new(),
+        auxiliary_names: BTreeSet::new(),
+    };
+    let warnings = attach_emits(&rng_model, &BoundData::new(), &cfg, &mut output)
+        .expect("attach_emits boundary redraw");
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    for (i, d) in output.reconstructed_draws.iter().enumerate() {
+        let b = d.values["b"][0];
+        let g = d.values["g"][0];
+        assert!(b.is_finite() && b > 0.0 && b < 1.0, "draw {i}: b={b:?}");
+        assert!(g.is_finite() && g > 0.0, "draw {i}: g={g:?}");
+    }
+
+    let underflow_rng_src = r"
+model m() {
+    mu ~ normal(0, 1)
+    emit z = log_normal_rng(-1000.0 + 0.0 * mu, 1.0)
+}
+";
+    let underflow_rng_model =
+        compile_source(underflow_rng_src, &reg, None).expect("compile underflow rng");
+    let mut bad_output = SampleOutput {
+        reduced_dim: 1,
+        full_dim: 1,
+        total_draws: 4,
+        divergences: 0,
+        compile_us: 0,
+        sample_ms: 0,
+        reconstructed_draws: (0..4)
+            .map(|_| Draw {
+                values: BTreeMap::from([("mu".to_owned(), vec![0.0])]),
+                discrete: BTreeMap::new(),
+            })
+            .collect(),
+        summaries: Vec::new(),
+        auxiliary_names: BTreeSet::new(),
+    };
+    let bad_cfg = SampleConfig {
+        n_chains: 1,
+        n_warmup: 1,
+        n_draws: 4,
+        seed: 270,
+    };
+    let bad_warnings = attach_emits(
+        &underflow_rng_model,
+        &BoundData::new(),
+        &bad_cfg,
+        &mut bad_output,
+    )
+    .expect("attach_emits returns warnings for failed emit");
+    assert!(
+        bad_warnings.iter().any(|w| w.contains("underflow")),
+        "expected underflow warning for log_normal_rng(-1000, 1), got: {bad_warnings:?}"
+    );
 }
