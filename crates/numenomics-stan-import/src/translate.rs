@@ -2,7 +2,8 @@
 
 use crate::StanImportError;
 use crate::ast::{
-    StanBaseType, StanBinOp, StanDecl, StanExpr, StanIndex, StanNum, StanType, StanUnOp,
+    StanBaseType, StanBinOp, StanDecl, StanExpr, StanFnDef, StanFnParam, StanIndex, StanNum,
+    StanType, StanUnOp,
 };
 use crate::dims::DimTable;
 use crate::expr::{BinOp, Dim, Expr, Node, Scalar, Shape, Tri, Ty};
@@ -29,6 +30,15 @@ pub(crate) enum Name {
         decl: Box<StanDecl>,
         init: Expr,
     },
+    /// Element-by-element construction of a static-sized last axis (`xi[i, 1] = ...; xi[i, 2] = ...;`).
+    StaticBuild {
+        ty: Ty,
+        depth: usize,
+        decl: Box<StanDecl>,
+        static_len: usize,
+        loop_vars: Option<Vec<crate::expr::Plate>>,
+        elems: Vec<Option<Expr>>,
+    },
     /// `real lprior = 0;` followed only by `lprior += ...`.
     Accumulator,
     /// Its definition has no `.num` form; reading it reports why.
@@ -40,6 +50,14 @@ pub(crate) struct Translator {
     pub(crate) dims: DimTable,
     /// Names from the `functions` block.
     pub(crate) functions: BTreeSet<String>,
+    /// Names with multiple definitions in `functions {}` (overloaded; always refused).
+    pub(crate) overloaded_functions: BTreeSet<String>,
+    /// Pure straight-line user-defined functions eligible for ODE RHS / inlining.
+    pub(crate) pure_functions: BTreeMap<String, StanFnDef>,
+    /// Non-fatal translation warnings emitted during expression translation.
+    pub(crate) warnings: Vec<String>,
+    /// Current pure function inline recursion depth.
+    pub(crate) inline_depth: usize,
     /// Names whose value was used.
     pub(crate) reads: BTreeSet<String>,
     /// What the expression being translated has to satisfy.
@@ -48,6 +66,8 @@ pub(crate) struct Translator {
     pub(crate) recurrence_carry: Option<(String, String, Expr)>,
     /// Active loop-local element values `h[t]` for earlier non-recursive helpers in a 1D recurrence.
     pub(crate) recurrence_step_helpers: BTreeMap<String, (String, Expr)>,
+    /// Counter for synthetic slice comprehension plate variables (`s_0`, `s_1`, ...).
+    pub(crate) slice_counter: usize,
 }
 
 impl Translator {
@@ -168,12 +188,9 @@ impl Translator {
                 for index in indices {
                     match index {
                         StanIndex::All => axis += 1,
-                        StanIndex::Range => {
-                            return refuse(
-                                "index range",
-                                "`.num` has no slices; pass the slice as its own data or parameter",
-                            )
-                            .map_err(at);
+                        StanIndex::Range { start, end } => {
+                            out = self.slice_axis(out, axis, start.as_ref(), end.as_ref(), line)?;
+                            axis += 1;
                         }
                         StanIndex::At(idx) => {
                             let idx = self.expr(idx, line)?;
@@ -186,6 +203,10 @@ impl Translator {
                 }
                 Ok(out)
             }
+            StanExpr::Literal {
+                elements,
+                bracketed,
+            } => self.literal(elements, *bracketed, line),
             StanExpr::Call { name, args } => self.call(name, args, line),
             StanExpr::DistCall { name, value, args } => {
                 self.check_not_user_defined(name, line)?;
@@ -217,7 +238,9 @@ impl Translator {
         match self.names.get(name) {
             Some(Name::Value(value)) => Ok(value.clone()),
             Some(Name::Refused(err)) => Err(err.clone()),
-            Some(Name::Declared { .. } | Name::RecurrenceInit { .. }) => refuse(
+            Some(
+                Name::Declared { .. } | Name::RecurrenceInit { .. } | Name::StaticBuild { .. },
+            ) => refuse(
                 format!("{name} used before it is assigned"),
                 "assign the whole variable once, or every element in one `for` loop",
             )
@@ -234,6 +257,259 @@ impl Translator {
         }
     }
 
+    fn fresh_slice_var(&mut self) -> String {
+        loop {
+            let candidate = format!("s_{}", self.slice_counter);
+            self.slice_counter += 1;
+            if !self.names.contains_key(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn slice_axis(
+        &mut self,
+        base: Expr,
+        axis: usize,
+        start: Option<&StanExpr>,
+        end: Option<&StanExpr>,
+        line: usize,
+    ) -> Res<Expr> {
+        let at = |refusal: Refusal| refusal.at(line);
+        if base.any(&|n| matches!(n, Node::Slice { axis: a, .. } if *a == axis)) {
+            return refuse(
+                "chained slice",
+                "slicing an already-sliced axis is not supported; combine the bounds into one slice",
+            )
+            .map_err(at);
+        }
+        let dims = base.ty.dims();
+        let Some(orig_dim) = dims.get(axis).cloned() else {
+            return refuse("index range", "too many indices for this expression").map_err(at);
+        };
+        let lo_expr = start.map(|e| self.expr(e, line)).transpose()?;
+        let hi_expr = end.map(|e| self.expr(e, line)).transpose()?;
+        for bound in lo_expr.iter().chain(hi_expr.iter()) {
+            if !bound.ty.is_scalar() || bound.ty.scalar != Scalar::Int {
+                return refuse("index range", "slice bounds must be scalar integers").map_err(at);
+            }
+            if bound.depends_on_param() {
+                return refuse(
+                    "index range that depends on parameters",
+                    "slice bounds cannot depend on parameters",
+                )
+                .map_err(at);
+            }
+        }
+
+        // Direct constant slice of a 1D VecLit.
+        if axis == 0
+            && let Node::VecLit(ref elems) = base.node
+        {
+            let lo_c = match &lo_expr {
+                Some(e) => match e.node {
+                    Node::Int(n) if n >= 1 => Some(n),
+                    _ => None,
+                },
+                None => Some(1),
+            };
+            let hi_c = match &hi_expr {
+                Some(e) => match e.node {
+                    Node::Int(n) => Some(n),
+                    _ => None,
+                },
+                None => i64::try_from(elems.len()).ok(),
+            };
+            if let (Some(lo_v), Some(hi_v)) = (lo_c, hi_c) {
+                let lo_u = usize::try_from(lo_v - 1).ok();
+                let hi_u = usize::try_from(hi_v).ok();
+                let Some((lo_idx, hi_idx)) = lo_u.zip(hi_u) else {
+                    return refuse("index range", "slice bounds are out of range for literal")
+                        .map_err(at);
+                };
+                if lo_idx >= hi_idx || hi_idx > elems.len() {
+                    return refuse("index range", "slice bounds are out of range for literal")
+                        .map_err(at);
+                }
+                let sliced = elems[lo_idx..hi_idx].to_vec();
+                let new_len = i64::try_from(sliced.len()).expect("len fits i64");
+                let new_dim = self
+                    .dims
+                    .resolve(&StanExpr::Num(StanNum::Int(new_len)))
+                    .map_err(at)?;
+                let new_ty = base.ty.replace_axis(0, &new_dim);
+                return Ok(Expr::new(Node::VecLit(sliced), new_ty));
+            }
+        }
+
+        // Check if `lo` is a constant >= 1 and `hi - lo + 1` matches a static or
+        // already-registered dimension (no new unbound derived dimension).
+        let lo_form = match start {
+            None => Some(crate::dims::LinearForm::constant(1)),
+            Some(e) => self.dims.form_of(e),
+        };
+        let lo_const = lo_form
+            .as_ref()
+            .and_then(crate::dims::LinearForm::as_constant)
+            .filter(|&n| n >= 1);
+        let hi_form = match end {
+            None => self.dims.dim_form(&orig_dim),
+            Some(e) => self.dims.form_of(e),
+        };
+        if let (Some(lo_c), Some(hi_f)) = (lo_const, hi_form.as_ref())
+            && let Some(len_f) = hi_f
+                .clone()
+                .add_scaled(&crate::dims::LinearForm::constant(lo_c - 1), -1)
+            && let Some(mut slice_dim) = self.dims.find_existing_or_static(&len_f).map_err(at)?
+        {
+            // When the slice is the entire axis (`1:orig_dim`), keep `base` unchanged.
+            if lo_c == 1 && slice_dim == orig_dim {
+                return Ok(base);
+            }
+            // Avoid repeating an already-present axis dimension in a multi-dim slice
+            // (e.g. `M[1:2, 2:3]` has two length-2 axes; `.num` forbids nested plates over one dim).
+            if dims[..axis].contains(&slice_dim)
+                && let Some(n) = len_f.as_constant().and_then(|v| usize::try_from(v).ok())
+            {
+                slice_dim = self.dims.fresh_static(n);
+            }
+            let slice_ty = base.ty.replace_axis(axis, &slice_dim);
+            let plate = crate::expr::Plate {
+                var: self.fresh_slice_var(),
+                dim: slice_dim,
+            };
+            // Always emit `p + (lo_c - 1)` as `Bin(Add, Plate(p), Int(shift))` so
+            // `render.rs` emits a `Dtype::Int` index (`p + 0` or `p + k`) on `seq orig_dim`.
+            let shift = lo_c - 1;
+            let idx = Expr::bin(BinOp::Add, Expr::plate(&plate), Expr::int(shift)).map_err(at)?;
+            if axis == 0 {
+                let body = base.at(0, idx).map_err(at)?;
+                return Ok(Expr::new(
+                    Node::Comp {
+                        vars: vec![plate],
+                        body: Box::new(body),
+                    },
+                    slice_ty,
+                ));
+            }
+            // Multi-dim slice on `axis > 0`: ensure all leading axes 0..axis are in `Comp.vars`.
+            let (mut vars, mut body) = match base.node {
+                Node::Comp { vars, body } if vars.len() == axis => (vars, *body),
+                _ => {
+                    let mut lead_vars = Vec::with_capacity(axis);
+                    let mut cur = base;
+                    for d in &dims[..axis] {
+                        let p = crate::expr::Plate {
+                            var: self.fresh_slice_var(),
+                            dim: d.clone(),
+                        };
+                        cur = cur.at(0, Expr::plate(&p)).map_err(at)?;
+                        lead_vars.push(p);
+                    }
+                    (lead_vars, cur)
+                }
+            };
+            body = body.at(0, idx).map_err(at)?;
+            vars.push(plate);
+            return Ok(Expr::new(
+                Node::Comp {
+                    vars,
+                    body: Box::new(body),
+                },
+                slice_ty,
+            ));
+        }
+
+        // Otherwise represent as a masked `Node::Slice` over the original axis dim `orig_dim`.
+        // Drop a redundant upper bound expression when `end` equals `orig_dim` itself (e.g. `u[2:D]`),
+        // while keeping `hi_form` intact for exact slice-length and shift verification.
+        let hi_expr = if hi_form
+            .as_ref()
+            .is_some_and(|hf| self.dims.dim_form(&orig_dim).as_ref() == Some(hf))
+        {
+            None
+        } else {
+            hi_expr
+        };
+        let ty = base.ty.clone();
+        Ok(Expr::new(
+            Node::Slice {
+                base: Box::new(base),
+                axis,
+                lo: lo_expr.map(Box::new),
+                hi: hi_expr.map(Box::new),
+                lo_form,
+                hi_form,
+            },
+            ty,
+        ))
+    }
+
+    fn literal(&mut self, elements: &[StanExpr], bracketed: bool, line: usize) -> Res<Expr> {
+        let at = |refusal: Refusal| refusal.at(line);
+        if elements.is_empty() {
+            return refuse(
+                "empty vector literal",
+                "`.num` dimensions must be positive; empty literals are only supported in `integrate_ode_rk45` unused data args",
+            )
+            .map_err(at);
+        }
+        let values = self.exprs(elements, line)?;
+        let len = i64::try_from(values.len()).expect("literal length fits i64");
+        let len_dim = self
+            .dims
+            .resolve(&StanExpr::Num(StanNum::Int(len)))
+            .map_err(at)?;
+        let first = &values[0];
+        for other in &values[1..] {
+            if other.ty.dims() != first.ty.dims() {
+                return refuse(
+                    "heterogeneous vector literal",
+                    "all elements of a vector or array literal must have the same shape",
+                )
+                .map_err(at);
+            }
+        }
+        let scalar = if values.iter().all(|v| v.ty.scalar == Scalar::Int) {
+            Scalar::Int
+        } else {
+            Scalar::Real
+        };
+        if bracketed {
+            if first.ty.is_scalar() {
+                let ty = Ty::new(scalar, Vec::new(), Shape::RowVector(len_dim));
+                return Ok(Expr::new(Node::VecLit(values), ty));
+            }
+            if first.ty.array.is_empty()
+                && let Shape::RowVector(cols) = &first.ty.shape
+            {
+                let cols = cols.clone();
+                if values.len() == 1 {
+                    let row = values.into_iter().next().expect("len == 1");
+                    let expanded = Expr::new(
+                        Node::Expand(Box::new(row), len_dim.clone()),
+                        Ty::matrix(cols.clone(), len_dim.clone()),
+                    );
+                    return Ok(Expr::new(
+                        Node::Transpose(Box::new(expanded)),
+                        Ty::matrix(len_dim, cols),
+                    ));
+                }
+                return Ok(Expr::new(Node::VecLit(values), Ty::matrix(len_dim, cols)));
+            }
+            return refuse(
+                "matrix literal",
+                "`[...]` literals support scalars (row vectors) and row vectors (matrices)",
+            )
+            .map_err(at);
+        }
+        let mut array = vec![len_dim];
+        array.extend(first.ty.array.clone());
+        let ty = Ty::new(scalar, array, first.ty.shape.clone());
+        Ok(Expr::new(Node::VecLit(values), ty))
+    }
+
     pub(crate) fn check_not_user_defined(&self, name: &str, line: usize) -> Res<()> {
         if self.functions.contains(name) {
             return refuse(
@@ -246,6 +522,19 @@ impl Translator {
     }
 
     fn call(&mut self, name: &str, args: &[StanExpr], line: usize) -> Res<Expr> {
+        if name == "integrate_ode_rk45" {
+            return self.integrate_ode_rk45(args, line);
+        }
+        if self.overloaded_functions.contains(name) {
+            return refuse(
+                format!("overloaded user-defined function {name}"),
+                "the direct Stan importer does not resolve function overloads; give each overload a distinct name",
+            )
+            .map_err(|r| r.at(line));
+        }
+        if let Some(fn_def) = self.pure_functions.get(name).cloned() {
+            return self.inline_pure_fn(&fn_def, args, line);
+        }
         self.check_not_user_defined(name, line)?;
         let at = |refusal: Refusal| refusal.at(line);
         // Calls that take sizes rather than values.
@@ -277,6 +566,15 @@ impl Translator {
             }
             ("rows" | "cols" | "size" | "num_elements", [x]) => {
                 let value = self.expr(x, line)?;
+                // A masked slice keeps the underlying array's `Ty`, so reporting `ty.dims()`
+                // would silently return the full length instead of the slice length.
+                if value.any(&|n| matches!(n, Node::Slice { .. })) {
+                    return refuse(
+                        format!("{name} of a slice"),
+                        "pass the slice length as integer data, or use static/declared slice bounds",
+                    )
+                    .map_err(at);
+                }
                 // The size alone would lose a rejection inside the argument.
                 if !value.is_defined(self.need) {
                     return refuse(
@@ -298,6 +596,267 @@ impl Translator {
                 functions::call(name, args, self.need).map_err(at)
             }
         }
+    }
+
+    fn inline_pure_fn(&mut self, fn_def: &StanFnDef, args: &[StanExpr], line: usize) -> Res<Expr> {
+        let at = |r: Refusal| r.at(line);
+        if self.inline_depth >= 16 {
+            return refuse(
+                format!("recursive user-defined function {}", fn_def.name),
+                "recursive functions cannot be inlined into `.num`",
+            )
+            .map_err(at);
+        }
+        if args.len() != fn_def.params.len() {
+            return refuse(
+                format!("{} with {} argument(s)", fn_def.name, args.len()),
+                format!("expected {}", fn_def.params.len()),
+            )
+            .map_err(at);
+        }
+        let arg_vals = self.exprs(args, line)?;
+        let mut coerced = Vec::with_capacity(arg_vals.len());
+        for (idx, ((pname, pty), val)) in fn_def.params.iter().zip(arg_vals).enumerate() {
+            let v = coerce_fn_arg(&fn_def.name, idx + 1, *pty, val).map_err(at)?;
+            coerced.push((pname.clone(), v));
+        }
+        self.inline_depth += 1;
+        let saved = self.names.clone();
+        for (p, v) in coerced {
+            self.names.insert(p, Name::Value(v));
+        }
+        let res = (|| {
+            for (lname, lexpr) in &fn_def.locals {
+                let v = self.expr(lexpr, fn_def.line)?;
+                self.names.insert(lname.clone(), Name::Value(v));
+            }
+            self.expr(&fn_def.ret, fn_def.line)
+        })();
+        self.names = saved;
+        self.inline_depth -= 1;
+        res
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn integrate_ode_rk45(&mut self, args: &[StanExpr], line: usize) -> Res<Expr> {
+        let at = |r: Refusal| r.at(line);
+        if args.len() != 7 && args.len() != 10 {
+            return refuse(
+                format!("integrate_ode_rk45 with {} argument(s)", args.len()),
+                "expected 7 or 10 arguments: `(ode_fn, y0, t0, ts, theta, x_r, x_i[, rel_tol, abs_tol, max_steps])`",
+            )
+            .map_err(at);
+        }
+        let StanExpr::Ident(fn_name) = strip_parens_expr(&args[0]) else {
+            return refuse(
+                "integrate_ode_rk45",
+                "first argument must be the name of a pure ODE RHS function in `functions {}`",
+            )
+            .map_err(at);
+        };
+        if self.overloaded_functions.contains(fn_name) {
+            return refuse(
+                format!("overloaded ODE RHS function {fn_name}"),
+                "the direct Stan importer does not resolve function overloads; give the ODE RHS a unique name",
+            )
+            .map_err(at);
+        }
+        let Some(fn_def) = self.pure_functions.get(fn_name).cloned() else {
+            return refuse(
+                format!("ODE RHS function {fn_name}"),
+                "define the ODE RHS as a straight-line pure function in `functions {}`",
+            )
+            .map_err(at);
+        };
+        let expected_ode_sig = [
+            StanFnParam {
+                base: StanBaseType::Real,
+                array_rank: 0,
+            },
+            StanFnParam {
+                base: StanBaseType::Real,
+                array_rank: 1,
+            },
+            StanFnParam {
+                base: StanBaseType::Real,
+                array_rank: 1,
+            },
+            StanFnParam {
+                base: StanBaseType::Real,
+                array_rank: 1,
+            },
+            StanFnParam {
+                base: StanBaseType::Int,
+                array_rank: 1,
+            },
+        ];
+        if fn_def.params.len() != 5
+            || fn_def
+                .params
+                .iter()
+                .zip(expected_ode_sig)
+                .any(|((_, pty), exp)| *pty != exp)
+        {
+            return refuse(
+                format!("ODE RHS function {fn_name}"),
+                "expected signature `(real t, array[] real y, array[] real theta, array[] real x_r, array[] int x_i)`",
+            )
+            .map_err(at);
+        }
+        let y0 = self.expr(&args[1], line)?;
+        let t0 = self.expr(&args[2], line)?;
+        let ts = self.expr(&args[3], line)?;
+        let theta = self.expr(&args[4], line)?;
+        let is_empty_data_arg = |e: &StanExpr| -> bool {
+            match strip_parens_expr(e) {
+                StanExpr::Call { name, args }
+                    if name == "rep_array"
+                        && args.len() == 2
+                        && matches!(strip_parens_expr(&args[1]), StanExpr::Num(n) if n.is_zero()) =>
+                {
+                    true
+                }
+                StanExpr::Literal { elements, .. } if elements.is_empty() => true,
+                _ => false,
+            }
+        };
+        let x_r = if is_empty_data_arg(&args[5]) {
+            None
+        } else {
+            Some(self.expr(&args[5], line)?)
+        };
+        let x_i = if is_empty_data_arg(&args[6]) {
+            None
+        } else {
+            Some(self.expr(&args[6], line)?)
+        };
+        if args.len() == 10 {
+            for tol in &args[7..] {
+                let tol_expr = self.expr(tol, line)?;
+                if tol_expr.depends_on_param() {
+                    return refuse(
+                        "integrate_ode_rk45 tolerance depending on parameters",
+                        "ODE tolerances must be constants or data",
+                    )
+                    .map_err(at);
+                }
+            }
+            self.warnings.push(format!(
+                "Line {line}: `integrate_ode_rk45` explicit tolerances (`rel_tol`, `abs_tol`, `max_steps`) are not emitted; `.num` `ode_rk45` uses its built-in DOPRI5 tolerances."
+            ));
+        }
+        let y0_dims = y0.ty.dims();
+        let ts_dims = ts.ty.dims();
+        let ([state_dim], [time_dim]) = (y0_dims.as_slice(), ts_dims.as_slice()) else {
+            return refuse(
+                "integrate_ode_rk45 shapes",
+                "expected 1D initial state `y0` and 1D time grid `ts`",
+            )
+            .map_err(at);
+        };
+        if !t0.ty.is_scalar() {
+            return refuse("integrate_ode_rk45", "initial time `t0` must be a scalar").map_err(at);
+        }
+        let time_var = format!("t_ode_{}", self.slice_counter);
+        let state_var = format!("y_ode_{}", self.slice_counter);
+        self.slice_counter += 1;
+
+        let t_expr = Expr::new(
+            Node::Var {
+                name: time_var.clone(),
+                kind: crate::expr::VarKind::Carry { param: false },
+                range: crate::range::Range::ALL,
+            },
+            Ty::scalar(Scalar::Real),
+        );
+        let state_ty = Ty::new(Scalar::Real, vec![state_dim.clone()], Shape::Scalar);
+        let state_expr = Expr::new(
+            Node::Var {
+                name: state_var.clone(),
+                kind: crate::expr::VarKind::Carry { param: true },
+                range: crate::range::Range::ALL,
+            },
+            state_ty.clone(),
+        );
+
+        let saved = self.names.clone();
+        self.names
+            .insert(fn_def.params[0].0.clone(), Name::Value(t_expr));
+        self.names
+            .insert(fn_def.params[1].0.clone(), Name::Value(state_expr.clone()));
+        self.names
+            .insert(fn_def.params[2].0.clone(), Name::Value(theta));
+        match x_r {
+            Some(v) => {
+                self.names
+                    .insert(fn_def.params[3].0.clone(), Name::Value(v));
+            }
+            None => {
+                self.names.insert(
+                    fn_def.params[3].0.clone(),
+                    Name::Refused(
+                        Refusal::new("empty x_r in ODE RHS", "x_r was passed as empty")
+                            .at(fn_def.line),
+                    ),
+                );
+            }
+        }
+        match x_i {
+            Some(v) => {
+                self.names
+                    .insert(fn_def.params[4].0.clone(), Name::Value(v));
+            }
+            None => {
+                self.names.insert(
+                    fn_def.params[4].0.clone(),
+                    Name::Refused(
+                        Refusal::new("empty x_i in ODE RHS", "x_i was passed as empty")
+                            .at(fn_def.line),
+                    ),
+                );
+            }
+        }
+        let rhs_raw = (|| {
+            for (lname, lexpr) in &fn_def.locals {
+                let v = self.expr(lexpr, fn_def.line)?;
+                self.names.insert(lname.clone(), Name::Value(v));
+            }
+            self.expr(&fn_def.ret, fn_def.line)
+        })();
+        self.names = saved;
+        let rhs_raw = rhs_raw?;
+        let rhs = match rhs_raw.node {
+            Node::VecLit(elems) if rhs_raw.ty.dims() == [state_dim.clone()] => {
+                let mut call_args = Vec::with_capacity(elems.len() + 1);
+                call_args.push(state_expr);
+                call_args.extend(elems);
+                Expr::new(Node::Call("vec_like", call_args), state_ty)
+            }
+            _ if rhs_raw.ty.dims() == [state_dim.clone()] => rhs_raw,
+            _ => {
+                return refuse(
+                    format!("ODE RHS {fn_name} return shape"),
+                    "ODE RHS must return a 1D vector/array matching `y0`'s length",
+                )
+                .map_err(at);
+            }
+        };
+        let out_ty = Ty::new(
+            Scalar::Real,
+            vec![time_dim.clone(), state_dim.clone()],
+            Shape::Scalar,
+        );
+        Ok(Expr::new(
+            Node::UserOde {
+                y0: Box::new(y0),
+                t0: Box::new(t0),
+                ts: Box::new(ts),
+                time_var,
+                state_var,
+                rhs: Box::new(rhs),
+            },
+            out_ty,
+        ))
     }
 
     fn scalar_fill(&mut self, name: &str, value: &StanExpr, line: usize) -> Res<Expr> {
@@ -322,6 +881,65 @@ impl Translator {
             line: decl.line,
             message: format!("wrong number of sizes on `{}`", decl.name),
         })
+    }
+}
+
+/// Validates that call argument `arg` matches the Stan parameter signature `param`
+/// and promotes scalar `int` arguments passed to a `real` parameter (preserving Stan's
+/// real-division semantics inside the inlined function body).
+fn coerce_fn_arg(
+    fn_name: &str,
+    arg_pos: usize,
+    param: StanFnParam,
+    arg: Expr,
+) -> Result<Expr, Refusal> {
+    let mismatch = || {
+        refuse(
+            format!("argument {arg_pos} type mismatch in call to {fn_name}"),
+            "call argument shape/type must match the declared Stan function parameter type",
+        )
+    };
+    if arg.ty.array.len() != param.array_rank {
+        return mismatch();
+    }
+    match param.base {
+        StanBaseType::Int => {
+            if !matches!(arg.ty.shape, Shape::Scalar) || arg.ty.scalar != Scalar::Int {
+                return mismatch();
+            }
+            Ok(arg)
+        }
+        StanBaseType::Real => {
+            if !matches!(arg.ty.shape, Shape::Scalar)
+                || !matches!(arg.ty.scalar, Scalar::Int | Scalar::Real)
+            {
+                return mismatch();
+            }
+            if arg.ty.scalar == Scalar::Int && param.array_rank == 0 {
+                Expr::bin(BinOp::Mul, Expr::real(1.0), arg)
+            } else {
+                Ok(arg)
+            }
+        }
+        StanBaseType::Vector => {
+            if !matches!(arg.ty.shape, Shape::Vector(_)) {
+                return mismatch();
+            }
+            Ok(arg)
+        }
+        StanBaseType::RowVector => {
+            if !matches!(arg.ty.shape, Shape::RowVector(_)) {
+                return mismatch();
+            }
+            Ok(arg)
+        }
+        StanBaseType::Matrix => {
+            if !matches!(arg.ty.shape, Shape::Matrix(..)) {
+                return mismatch();
+            }
+            Ok(arg)
+        }
+        _ => mismatch(),
     }
 }
 
@@ -455,6 +1073,12 @@ pub(crate) fn assign(ty: &Ty, value: Expr) -> Result<Expr, Refusal> {
         return refuse(
             "storing to_vector(matrix)",
             "use the matrix directly, or call `to_vector` where the result is used",
+        );
+    }
+    if value.any(&|n| matches!(n, Node::Slice { .. })) {
+        return refuse(
+            "assigning a masked slice",
+            "declare the slice's length as a data dimension or use the slice directly in a sampling/target statement or reduction",
         );
     }
     if ty.dims() != value.ty.dims() {

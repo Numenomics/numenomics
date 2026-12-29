@@ -6,12 +6,23 @@
 //! index through elementwise operations and matrix products down to the
 //! variables. Integer values stay 1-based here; [`crate::render`] converts.
 
+use crate::dims::LinearForm;
 use crate::range::Need;
 use crate::range::Range;
 use crate::refusal::{Refusal, refuse};
 
 /// Name of a `.num` dimension.
 pub(crate) type Dim = String;
+
+/// One unwrapped masked slice on an axis: 1-based inclusive expressions and exact linear forms.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SliceBound {
+    pub(crate) axis: usize,
+    pub(crate) lo: Option<Expr>,
+    pub(crate) hi: Option<Expr>,
+    pub(crate) lo_form: Option<LinearForm>,
+    pub(crate) hi_form: Option<LinearForm>,
+}
 
 type Res<T> = Result<T, Refusal>;
 
@@ -103,6 +114,11 @@ impl Ty {
     /// The element type along the first axis.
     pub(crate) fn first_removed(&self) -> Self {
         self.index(0, None)
+    }
+
+    /// Replaces `axis` with `new_dim` (public wrapper for slices).
+    pub(crate) fn replace_axis(&self, axis: usize, new_dim: &Dim) -> Self {
+        self.index(axis, Some(new_dim))
     }
 
     /// The type after replacing `axis` by `with` (`None` removes it).
@@ -231,13 +247,29 @@ pub(crate) enum Node {
     Whole(&'static str, Box<Expr>),
     /// `rep_vector` and friends.
     Fill(Box<Expr>, Vec<Dim>),
+    /// `expand(v, dim)` — appends a singleton/broadcast axis.
+    Expand(Box<Expr>, Dim),
+    /// Fixed-length literal `[a, b, c]` or `{a, b, c}` (elements along axis 0).
+    VecLit(Vec<Expr>),
     /// One entry per axis of `base`; `None` keeps the axis.
     Index {
         base: Box<Expr>,
         subs: Vec<Option<Expr>>,
     },
+    /// Masked slice `base[lo:hi]` along `axis` keeping original dimension `D`
+    /// without introducing an unbound derived dimension. Bounds are 1-based inclusive.
+    Slice {
+        base: Box<Expr>,
+        axis: usize,
+        lo: Option<Box<Expr>>,
+        hi: Option<Box<Expr>>,
+        lo_form: Option<LinearForm>,
+        hi_form: Option<LinearForm>,
+    },
     Transpose(Box<Expr>),
     Flat(Box<Expr>),
+    /// Built-in `.num` kernel call (`mv_normal_lpdf`, `mv_student_t_lpdf`, `vec_like`, etc.).
+    Call(&'static str, Vec<Expr>),
     /// Covariance function call.
     Kernel(&'static str, Vec<Expr>),
     /// `diag(v, dim)`.
@@ -255,12 +287,24 @@ pub(crate) enum Node {
         vars: Vec<Plate>,
         body: Box<Expr>,
     },
-    /// First-order 1D recurrence lowered to `scan_all`.
+    /// First-order 1D recurrence or comprehension lowered to `scan_all`.
     Scan {
         plate: Plate,
         init: Box<Expr>,
         carry: String,
         step: Box<Expr>,
+        /// True for `for (t in 2:T)` recurrences (`select(t == 0, init, step)`),
+        /// false for pure 1..N map comprehensions (`step` for every index).
+        select_init: bool,
+    },
+    /// User-defined RK45 ODE solution `ode_rk45(y0, t0, ts) with |t, y| { rhs }`.
+    UserOde {
+        y0: Box<Expr>,
+        t0: Box<Expr>,
+        ts: Box<Expr>,
+        time_var: String,
+        state_var: String,
+        rhs: Box<Expr>,
     },
 }
 
@@ -643,7 +687,47 @@ impl Expr {
         }
         let kept = idx.ty.dims().pop();
         let ty = self.ty.index(axis, kept.as_ref());
+        // Indexing by an integer array literal `{i1, i2, ...}` unrolls elementwise.
+        if let Node::VecLit(idx_elems) = idx.node {
+            let mut out = Vec::with_capacity(idx_elems.len());
+            for elem in idx_elems {
+                out.push(self.clone().at(axis, elem)?);
+            }
+            return Ok(Self::new(Node::VecLit(out), ty));
+        }
         let node = match self.node {
+            Node::Slice {
+                base,
+                axis: slice_axis,
+                lo,
+                hi,
+                lo_form,
+                hi_form,
+            } => {
+                // Never silently consume or discard a masked slice's lower/upper bounds
+                // (prevents both nested-slice mis-imports like `square(x[:K])` and
+                // chained-index bugs like `x[L:N][g]`).
+                if axis == slice_axis {
+                    return refuse(
+                        "index into a masked slice",
+                        "a slice with non-static bounds can only be used directly as a sampling/target argument or 1D reduction (`sum`/`prod`/`mean`), not nested inside another expression or chained index",
+                    );
+                }
+                let base = base.at(axis, idx)?;
+                let new_axis = if axis < slice_axis && kept.is_none() {
+                    slice_axis - 1
+                } else {
+                    slice_axis
+                };
+                Node::Slice {
+                    base: Box::new(base),
+                    axis: new_axis,
+                    lo,
+                    hi,
+                    lo_form,
+                    hi_form,
+                }
+            }
             Node::Index { base, mut subs } => {
                 let mut open = 0;
                 for sub in &mut subs {
@@ -744,11 +828,64 @@ impl Expr {
                 }
                 Node::Fill(value, dims)
             }
+            Node::Expand(inner, dim) => {
+                if axis == self.ty.rank() - 1 {
+                    if let Some(d) = kept {
+                        Node::Expand(inner, d)
+                    } else {
+                        return Ok(*inner);
+                    }
+                } else {
+                    let inner = inner.at(axis, idx)?;
+                    if inner.ty.is_scalar() {
+                        Node::Fill(Box::new(inner), vec![dim])
+                    } else {
+                        Node::Expand(Box::new(inner), dim)
+                    }
+                }
+            }
+            Node::VecLit(mut elems) => {
+                if axis == 0 && kept.is_none() {
+                    if let Node::Int(k) = idx.node {
+                        let Ok(pos) = usize::try_from(k - 1) else {
+                            return refuse("out-of-bounds literal index", "index must be >= 1");
+                        };
+                        if pos >= elems.len() {
+                            return refuse(
+                                "out-of-bounds literal index",
+                                format!("index {k} exceeds literal length {}", elems.len()),
+                            );
+                        }
+                        return Ok(elems.swap_remove(pos));
+                    }
+                    let mut subs = vec![None; self.ty.rank()];
+                    subs[0] = Some(idx);
+                    Node::Index {
+                        base: Box::new(Self::new(Node::VecLit(elems), self.ty)),
+                        subs,
+                    }
+                } else if axis > 0 {
+                    let mapped = elems
+                        .into_iter()
+                        .map(|e| e.at(axis - 1, idx.clone()))
+                        .collect::<Res<Vec<_>>>()?;
+                    Node::VecLit(mapped)
+                } else {
+                    let mut subs = vec![None; self.ty.rank()];
+                    subs[axis] = Some(idx);
+                    Node::Index {
+                        base: Box::new(Self::new(Node::VecLit(elems), self.ty)),
+                        subs,
+                    }
+                }
+            }
             node @ (Node::Var { .. }
             | Node::Local { .. }
             | Node::Whole(..)
+            | Node::Call(..)
             | Node::Comp { .. }
-            | Node::Scan { .. }) => {
+            | Node::Scan { .. }
+            | Node::UserOde { .. }) => {
                 let mut subs = vec![None; self.ty.rank()];
                 subs[axis] = Some(idx);
                 Node::Index {
@@ -840,6 +977,33 @@ impl Expr {
         plates.iter().try_fold(self, |e, p| e.at(0, Self::plate(p)))
     }
 
+    /// Unwraps any outer [`Node::Slice`] layers, returning `(base, slices)` where
+    /// each entry carries 1-based inclusive expressions and affine forms.
+    pub(crate) fn unwrap_slices(self) -> (Self, Vec<SliceBound>) {
+        let mut slices = Vec::new();
+        let mut cur = self;
+        while let Node::Slice {
+            base,
+            axis,
+            lo,
+            hi,
+            lo_form,
+            hi_form,
+        } = cur.node
+        {
+            slices.push(SliceBound {
+                axis,
+                lo: lo.map(|b| *b),
+                hi: hi.map(|b| *b),
+                lo_form,
+                hi_form,
+            });
+            cur = *base;
+        }
+        slices.reverse();
+        (cur, slices)
+    }
+
     /// Rebuilds the node with `f` applied to every direct child.
     pub(crate) fn map_children(self, f: &mut dyn FnMut(Self) -> Res<Self>) -> Res<Self> {
         let mut one = |e: Box<Self>| f(*e).map(Box::new);
@@ -853,18 +1017,36 @@ impl Expr {
                 dot,
             },
             Node::Map(op, args) => Node::Map(op, args.into_iter().map(f).collect::<Res<_>>()?),
+            Node::Call(op, args) => Node::Call(op, args.into_iter().map(f).collect::<Res<_>>()?),
             Node::Kernel(op, args) => {
                 Node::Kernel(op, args.into_iter().map(f).collect::<Res<_>>()?)
             }
             Node::Reduce(op, a) => Node::Reduce(op, one(a)?),
             Node::Whole(op, a) => Node::Whole(op, one(a)?),
             Node::Fill(a, dims) => Node::Fill(one(a)?, dims),
+            Node::Expand(a, dim) => Node::Expand(one(a)?, dim),
+            Node::VecLit(elems) => Node::VecLit(elems.into_iter().map(f).collect::<Res<_>>()?),
             Node::Index { base, subs } => Node::Index {
                 base: one(base)?,
                 subs: subs
                     .into_iter()
                     .map(|s| s.map(&mut *f).transpose())
                     .collect::<Res<_>>()?,
+            },
+            Node::Slice {
+                base,
+                axis,
+                lo,
+                hi,
+                lo_form,
+                hi_form,
+            } => Node::Slice {
+                base: one(base)?,
+                axis,
+                lo: lo.map(&mut one).transpose()?,
+                hi: hi.map(&mut one).transpose()?,
+                lo_form,
+                hi_form,
             },
             Node::Transpose(a) => Node::Transpose(one(a)?),
             Node::Flat(a) => Node::Flat(one(a)?),
@@ -884,11 +1066,28 @@ impl Expr {
                 init,
                 carry,
                 step,
+                select_init,
             } => Node::Scan {
                 plate,
                 init: one(init)?,
                 carry,
                 step: one(step)?,
+                select_init,
+            },
+            Node::UserOde {
+                y0,
+                t0,
+                ts,
+                time_var,
+                state_var,
+                rhs,
+            } => Node::UserOde {
+                y0: one(y0)?,
+                t0: one(t0)?,
+                ts: one(ts)?,
+                time_var,
+                state_var,
+                rhs: one(rhs)?,
             },
             leaf @ (Node::Int(_)
             | Node::Real(_)
@@ -909,6 +1108,7 @@ impl Expr {
             | Node::Reduce(_, a)
             | Node::Whole(_, a)
             | Node::Fill(a, _)
+            | Node::Expand(a, _)
             | Node::Transpose(a)
             | Node::Flat(a)
             | Node::Diag(a, _)
@@ -924,10 +1124,30 @@ impl Expr {
                 f(a);
                 f(b);
             }
-            Node::Map(_, args) | Node::Kernel(_, args) => args.iter().for_each(f),
+            Node::UserOde {
+                y0, t0, ts, rhs, ..
+            } => {
+                f(y0);
+                f(t0);
+                f(ts);
+                f(rhs);
+            }
+            Node::Map(_, args)
+            | Node::Call(_, args)
+            | Node::Kernel(_, args)
+            | Node::VecLit(args) => args.iter().for_each(f),
             Node::Index { base, subs } => {
                 f(base);
                 subs.iter().flatten().for_each(f);
+            }
+            Node::Slice { base, lo, hi, .. } => {
+                f(base);
+                if let Some(lo) = lo {
+                    f(lo);
+                }
+                if let Some(hi) = hi {
+                    f(hi);
+                }
             }
         }
     }
@@ -972,6 +1192,7 @@ impl Expr {
             init,
             carry,
             step,
+            select_init,
         } = self.node
         {
             let inner: Vec<(Plate, Self)> = with
@@ -985,6 +1206,7 @@ impl Expr {
                     init: Box::new(init.replace_plates(with)?),
                     carry,
                     step: Box::new(step.replace_plates(&inner)?),
+                    select_init,
                 },
                 self.ty,
             ));
@@ -993,27 +1215,66 @@ impl Expr {
     }
 
     /// Rewrites every loop-assigned container that is used whole as a vector
-    /// expression.
+    /// expression (or a `scan_all` comprehension when elementwise lifting does
+    /// not apply, e.g. loop-built `lps` vectors for `log_sum_exp`).
     pub(crate) fn lift_comps(self) -> Res<Self> {
         if let Node::Comp { vars, body } = self.node {
             let [var] = vars.as_slice() else {
                 return Err(not_liftable());
             };
             let (body, ty) = (body.lift_comps()?, self.ty);
-            return if body.mentions(&var.var) {
-                let lifted = body.lift(var)?;
-                if lifted.ty.dims() == ty.dims() {
-                    Ok(Self::new(lifted.node, ty))
-                } else {
-                    Err(not_liftable())
+            if body.mentions(&var.var) {
+                if let Ok(lifted) = body.clone().lift(var)
+                    && lifted.ty.dims() == ty.dims()
+                {
+                    return Ok(Self::new(lifted.node, ty));
                 }
+                if body.ty.is_scalar()
+                    && !body.any(&|n| {
+                        matches!(
+                            n,
+                            Node::Transpose(_)
+                                | Node::Flat(_)
+                                | Node::Cholesky(_)
+                                | Node::Comp { .. }
+                        )
+                    })
+                {
+                    let clean_var = var.var.replace('#', "_c");
+                    let clean_plate = Plate {
+                        var: clean_var.clone(),
+                        dim: var.dim.clone(),
+                    };
+                    let renamed =
+                        body.replace_plates(&[(var.clone(), Self::plate(&clean_plate))])?;
+                    let init = if renamed.ty.scalar == Scalar::Int {
+                        Self::int(0)
+                    } else {
+                        Self::real(0.0)
+                    };
+                    return Ok(Self::new(
+                        Node::Scan {
+                            plate: clean_plate,
+                            init: Box::new(init),
+                            carry: format!("s_{clean_var}"),
+                            step: Box::new(renamed),
+                            select_init: false,
+                        },
+                        ty,
+                    ));
+                }
+                return Err(not_liftable());
             } else if body.ty.is_scalar() {
-                Ok(Self::fill(body, ty))
-            } else {
-                Err(not_liftable())
-            };
+                return Ok(Self::fill(body, ty));
+            }
+            return Err(not_liftable());
         }
         self.map_children(&mut Self::lift_comps)
+    }
+
+    /// Public wrapper around [`Self::lift`] for pattern recognition (e.g. `mv_*_mix_lpdf`).
+    pub(crate) fn lift_over(self, var: &Plate) -> Res<Self> {
+        self.lift(var)
     }
 
     /// Turns the element at loop variable `var` into the whole vector, adding

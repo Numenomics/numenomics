@@ -43,18 +43,35 @@ fn int_data(expr: &Expr) -> Option<(&str, &[Option<Expr>])> {
     }
 }
 
-/// `t + c` / `t - c` as a signed offset from a loop variable.
-pub(crate) fn lag(expr: &Expr) -> Option<(&Plate, i64)> {
-    let Node::Bin(op, lhs, rhs) = &expr.node else {
-        return None;
-    };
-    match (op, &lhs.node, &rhs.node) {
-        (BinOp::Add, Node::Plate(p), Node::Int(c)) | (BinOp::Add, Node::Int(c), Node::Plate(p)) => {
-            Some((p, *c))
-        }
-        (BinOp::Sub, Node::Plate(p), Node::Int(c)) => Some((p, -c)),
+/// `a * t + b` as an affine integer expression over a loop variable (`a >= 1`).
+pub(crate) fn affine_index(expr: &Expr) -> Option<(&Plate, i64, i64)> {
+    match &expr.node {
+        Node::Plate(p) => Some((p, 1, 0)),
+        Node::Bin(BinOp::Mul, lhs, rhs) => match (&lhs.node, &rhs.node) {
+            (Node::Int(a), Node::Plate(p)) | (Node::Plate(p), Node::Int(a)) if *a >= 1 => {
+                Some((p, *a, 0))
+            }
+            _ => None,
+        },
+        Node::Bin(BinOp::Add, lhs, rhs) => match (affine_index(lhs), &rhs.node) {
+            (Some((p, a, b)), Node::Int(c)) => Some((p, a, b.checked_add(*c)?)),
+            _ => match (&lhs.node, affine_index(rhs)) {
+                (Node::Int(c), Some((p, a, b))) => Some((p, a, b.checked_add(*c)?)),
+                _ => None,
+            },
+        },
+        Node::Bin(BinOp::Sub, lhs, rhs) => match (affine_index(lhs), &rhs.node) {
+            (Some((p, a, b)), Node::Int(c)) => Some((p, a, b.checked_sub(*c)?)),
+            _ => None,
+        },
         _ => None,
     }
+}
+
+/// `t + c` / `t - c` as a signed offset from a loop variable.
+pub(crate) fn lag(expr: &Expr) -> Option<(&Plate, i64)> {
+    let (p, a, b) = affine_index(expr)?;
+    (a == 1 && !matches!(expr.node, Node::Plate(_))).then_some((p, b))
 }
 
 /// A loop condition that sets the first iteration of one branch of a
@@ -107,6 +124,7 @@ impl<'a> Guard<'a> {
 
 impl Facts {
     /// Checks `expr` as a value, recording what it needs.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn check(&mut self, expr: &Expr) -> Res<()> {
         self.dims.extend(expr.ty.dims());
         if let Some((name, subs)) = int_data(expr) {
@@ -162,6 +180,22 @@ impl Facts {
                 self.first = first;
                 result
             }
+            Node::Expand(inner, dim) => {
+                self.dims.insert(dim.clone());
+                self.check(inner)
+            }
+            Node::VecLit(elems) => {
+                if expr.ty.rank() != 1 {
+                    return refuse(
+                        "multi-dimensional literal",
+                        "`.num` materializes 1D vector literals via `vec_like`; pass higher-rank constants as data",
+                    );
+                }
+                for elem in elems {
+                    self.check(elem)?;
+                }
+                Ok(())
+            }
             Node::Transpose(_) => refuse(
                 "transpose",
                 "`.num` has no transpose here; it is supported in `A' * v`, `v' * A'`, `A' * B'`, in an assignment, and where the result is indexed",
@@ -175,12 +209,17 @@ impl Facts {
                 "it is supported only as the factor of `multi_normal_cholesky`; for a latent Gaussian process write `f ~ multi_normal(mu, K)`",
             ),
             Node::Scan {
-                plate, init, step, ..
+                plate,
+                init,
+                step,
+                select_init,
+                ..
             } => {
                 self.seq.insert(plate.dim.clone());
                 self.dims.insert(plate.dim.clone());
                 self.check(init)?;
-                let before = self.first.insert(plate.dim.clone(), 2);
+                let first_iter = if *select_init { 2 } else { 1 };
+                let before = self.first.insert(plate.dim.clone(), first_iter);
                 let result = self.check(step);
                 match before {
                     Some(first) => self.first.insert(plate.dim.clone(), first),
@@ -188,9 +227,21 @@ impl Facts {
                 };
                 result
             }
+            Node::UserOde {
+                y0, t0, ts, rhs, ..
+            } => {
+                self.check(y0)?;
+                self.check(t0)?;
+                self.check(ts)?;
+                self.check(rhs)
+            }
             Node::Comp { .. } => refuse(
                 "whole use of a loop-assigned container",
                 "its elements have no vectorized `.num` form",
+            ),
+            Node::Slice { .. } => refuse(
+                "index range",
+                "this slice cannot be materialized without an explicit dimension; use it in a sampling/target statement or reduction, or declare its size as data",
             ),
             _ => {
                 let mut result = Ok(());
@@ -266,19 +317,21 @@ impl Facts {
         match &idx.node {
             Node::Plate(p) if p.dim == *dim => return Ok(true),
             Node::Int(n) if *n >= 1 => {}
-            _ if let Some((plate, by)) = lag(idx) => {
+            _ if let Some((plate, a, b)) = affine_index(idx) => {
                 let first = self.first.get(&plate.dim).copied().unwrap_or(1);
-                if first.saturating_add(by) < 1 {
+                if a.saturating_mul(first).saturating_add(b) < 1 {
                     return refuse(
                         "lag before the first element",
                         "guard it with the loop variable, for example `t == 1 ? start : x[t - 1]`",
                     );
                 }
+                self.seq.insert(plate.dim.clone());
+                self.dims.insert(plate.dim.clone());
             }
             _ => {
                 return refuse(
                     "index expression",
-                    "an index must be a loop variable, a lag such as `t - 1`, a literal, or integer data",
+                    "an index must be a loop variable, a lag or affine index such as `t - 1` or `2 * k - 1`, a literal, or integer data",
                 );
             }
         }
@@ -342,6 +395,7 @@ impl Renderer<'_> {
         (format!("{l} {op} {r}"), prec)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn print(&self, expr: &Expr) -> (String, u8) {
         let call = |name: &str, args: String| (format!("{name}({args})"), prec::ATOM);
         if let Some((name, _)) = int_data(expr) {
@@ -374,7 +428,9 @@ impl Renderer<'_> {
                     self.infix(lhs, "@", rhs, prec::MATMUL)
                 }
             }
-            Node::Map(op, args) | Node::Kernel(op, args) => call(op, self.list(args)),
+            Node::Map(op, args) | Node::Call(op, args) | Node::Kernel(op, args) => {
+                call(op, self.list(args))
+            }
             Node::Reduce(op, a) | Node::Whole(op, a) => call(op, self.value(a)),
             Node::Fill(value, dims) => {
                 let dims_text = dims.join(", ");
@@ -388,6 +444,11 @@ impl Renderer<'_> {
                     let v = self.at_least(value, prec::MUL);
                     (format!("{v} * ones({dims_text})"), prec::MUL)
                 }
+            }
+            Node::Expand(inner, dim) => call("expand", format!("{}, {dim}", self.value(inner))),
+            Node::VecLit(elems) => {
+                let dim = &expr.ty.dims()[0];
+                call("vec_like", format!("zeros({dim}), {}", self.list(elems)))
             }
             Node::Index { base, subs } => {
                 let base = self.at_least(base, prec::ATOM);
@@ -412,18 +473,47 @@ impl Renderer<'_> {
                 init,
                 carry,
                 step,
+                select_init,
             } => {
                 let init_s = self.value(init);
                 let step_s = self.value(step);
+                let body = if *select_init {
+                    format!("select({} == 0, {}, {})", plate.var, init_s, step_s)
+                } else {
+                    step_s
+                };
                 (
                     format!(
-                        "scan_all {} in {} init {} with |{}| {{ select({} == 0, {}, {}) }}",
-                        plate.var, plate.dim, init_s, carry, plate.var, init_s, step_s
+                        "scan_all {} in {} init {} with |{}| {{ {} }}",
+                        plate.var, plate.dim, init_s, carry, body
                     ),
                     prec::ATOM,
                 )
             }
-            Node::Transpose(_) | Node::Flat(_) | Node::Cholesky(_) | Node::Comp { .. } => {
+            Node::UserOde {
+                y0,
+                t0,
+                ts,
+                time_var,
+                state_var,
+                rhs,
+            } => (
+                format!(
+                    "ode_rk45({}, {}, {}) with |{}, {}| {{ {} }}",
+                    self.value(y0),
+                    self.value(t0),
+                    self.value(ts),
+                    time_var,
+                    state_var,
+                    self.value(rhs)
+                ),
+                prec::ATOM,
+            ),
+            Node::Transpose(_)
+            | Node::Flat(_)
+            | Node::Cholesky(_)
+            | Node::Comp { .. }
+            | Node::Slice { .. } => {
                 unreachable!("`Facts::check` refuses this node: {expr:?}")
             }
         }
@@ -483,12 +573,24 @@ impl Renderer<'_> {
             Node::Local { def, .. } => self.index(def),
             Node::Index { base, subs } => self.subscripts(self.index(base), subs),
             _ => {
-                let (plate, offset) = lag(expr).expect("checked index expression");
+                let (plate, a, b) = affine_index(expr).expect("checked index expression");
                 let var = &plate.var;
-                match offset {
-                    0 => var.clone(),
-                    o if o < 0 => format!("{var} - {}", o.unsigned_abs()),
-                    o => format!("{var} + {o}"),
+                // Convert 1-based Stan `a * (p_0 + 1) + b` to 0-based `.num`: `a * p_0 + (a + b - 1)`.
+                let c0 = a + b - 1;
+                if a == 1 {
+                    match c0 {
+                        // Keep `+ 0` explicitly so `Index(other_dim) + 0` has `Dtype::Int`
+                        // when indexing across a different `seq` dimension.
+                        0 => format!("{var} + 0"),
+                        o if o < 0 => format!("{var} - {}", o.unsigned_abs()),
+                        o => format!("{var} + {o}"),
+                    }
+                } else {
+                    match c0 {
+                        0 => format!("{a} * {var}"),
+                        o if o < 0 => format!("{a} * {var} - {}", o.unsigned_abs()),
+                        o => format!("{a} * {var} + {o}"),
+                    }
                 }
             }
         }

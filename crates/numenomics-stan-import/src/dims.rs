@@ -16,7 +16,7 @@ pub(crate) struct LinearForm {
 }
 
 impl LinearForm {
-    fn constant(value: i64) -> Self {
+    pub(crate) fn constant(value: i64) -> Self {
         Self {
             constant: value,
             terms: BTreeMap::new(),
@@ -30,7 +30,7 @@ impl LinearForm {
         }
     }
 
-    fn add_scaled(mut self, other: &Self, scale: i64) -> Option<Self> {
+    pub(crate) fn add_scaled(mut self, other: &Self, scale: i64) -> Option<Self> {
         self.constant = self
             .constant
             .checked_add(other.constant.checked_mul(scale)?)?;
@@ -42,7 +42,7 @@ impl LinearForm {
         Some(self)
     }
 
-    fn as_constant(&self) -> Option<i64> {
+    pub(crate) fn as_constant(&self) -> Option<i64> {
         self.terms.is_empty().then_some(self.constant)
     }
 
@@ -155,6 +155,58 @@ impl DimTable {
     /// Whether `name` is a `transformed data` integer that stands for a size.
     pub(crate) fn is_alias(&self, name: &str) -> bool {
         self.aliases.iter().any(|(_, alias)| alias == name)
+    }
+
+    /// Linear form of a Stan size expression, if it is affine over integer data.
+    pub(crate) fn form_of(&self, expr: &StanExpr) -> Option<LinearForm> {
+        self.linear_form(expr)
+    }
+
+    /// Linear form of a previously registered dimension name.
+    pub(crate) fn dim_form(&self, name: &str) -> Option<LinearForm> {
+        self.entry(name).map(|e| e.form.clone())
+    }
+
+    /// Returns an existing dimension with `form`, or creates a static dimension
+    /// when `form` is a positive constant. Returns `Ok(None)` for non-static
+    /// derived forms not already in the table (avoiding unbound derived dims).
+    pub(crate) fn find_existing_or_static(
+        &mut self,
+        form: &LinearForm,
+    ) -> Result<Option<String>, Refusal> {
+        if let Some(entry) = self.entries.iter().find(|e| e.form == *form) {
+            return Ok(Some(entry.name.clone()));
+        }
+        if let Some(n) = form.as_constant() {
+            let Some(n) = usize::try_from(n).ok().filter(|n| *n > 0) else {
+                return refuse(format!("slice length {n}"), "slice length must be positive");
+            };
+            let alias = self
+                .aliases
+                .iter()
+                .find(|(f, _)| *f == *form)
+                .map(|(_, name)| name.clone());
+            let name = alias.unwrap_or_else(|| self.fresh(format!("Dim{n}")));
+            self.entries.push(DimEntry {
+                name: name.clone(),
+                form: form.clone(),
+                origin: DimOrigin::Static(n),
+            });
+            return Ok(Some(name));
+        }
+        Ok(None)
+    }
+
+    /// Creates a distinct static dimension `Dim{n}_... = n` (used when two axes
+    /// of a multi-dimensional slice share the same static length).
+    pub(crate) fn fresh_static(&mut self, n: usize) -> String {
+        let name = self.fresh(format!("Dim{n}"));
+        self.entries.push(DimEntry {
+            name: name.clone(),
+            form: LinearForm::constant(i64::try_from(n).expect("static dim fits i64")),
+            origin: DimOrigin::Static(n),
+        });
+        name
     }
 
     fn linear_form(&self, expr: &StanExpr) -> Option<LinearForm> {

@@ -1,12 +1,36 @@
 //! Minimal AST for the directly supported Stan / `brms` subset.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Parameter type signature for a parsed pure Stan function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StanFnParam {
+    pub(crate) base: StanBaseType,
+    /// Number of `array[...]` dimensions (`0` for non-array parameters).
+    pub(crate) array_rank: usize,
+}
+
+/// A pure straight-line function parsed from the `functions {}` block
+/// (supporting ODE RHS functions for `integrate_ode_rk45` and pure helpers).
+#[derive(Debug, Clone)]
+pub(crate) struct StanFnDef {
+    pub(crate) name: String,
+    pub(crate) params: Vec<(String, StanFnParam)>,
+    /// Straight-line local declarations/assignments preceding `return`.
+    pub(crate) locals: Vec<(String, StanExpr)>,
+    pub(crate) ret: StanExpr,
+    pub(crate) line: usize,
+}
 
 /// Parsed Stan program organized into standard blocks.
 #[derive(Debug, Default)]
 pub(crate) struct StanProgram {
-    /// Names defined in the skipped `functions` block.
+    /// All names defined in the `functions` block.
     pub(crate) functions: BTreeSet<String>,
+    /// Names with more than one definition in `functions {}` (overloaded; always refused).
+    pub(crate) overloaded_functions: BTreeSet<String>,
+    /// Pure straight-line functions eligible for ODE RHS or inline expansion.
+    pub(crate) pure_functions: BTreeMap<String, StanFnDef>,
     pub(crate) data: Vec<StanDecl>,
     pub(crate) transformed_data: Vec<StanStmt>,
     pub(crate) parameters: Vec<StanDecl>,
@@ -231,6 +255,11 @@ pub(crate) enum StanExpr {
         then: Box<StanExpr>,
         otherwise: Box<StanExpr>,
     },
+    /// `[a, b, c]` (row-vector / matrix literal) or `{a, b, c}` (array literal).
+    Literal {
+        elements: Vec<StanExpr>,
+        bracketed: bool,
+    },
 }
 
 /// One position inside `x[...]`.
@@ -239,6 +268,9 @@ pub(crate) enum StanIndex {
     At(StanExpr),
     /// Empty position or bare `:`, keeping the whole axis.
     All,
-    /// `a:b`, `a:` or `:b`.
-    Range,
+    /// `a:b`, `a:` or `:b` (1-based inclusive bounds; `None` = 1 or axis length).
+    Range {
+        start: Option<StanExpr>,
+        end: Option<StanExpr>,
+    },
 }

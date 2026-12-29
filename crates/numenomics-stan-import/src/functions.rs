@@ -93,7 +93,23 @@ pub(crate) fn call(name: &str, args: Vec<Expr>, need: Need) -> Res<Expr> {
             let [a, b] = take(name, args)?;
             Expr::map("log_add_exp", vec![a, b])
         }
-        "sum" | "prod" | "mean" | "max" | "min" | "log_sum_exp" => {
+        "log_sum_exp" => {
+            let [x] = take(name, args)?;
+            if x.ty.is_scalar() {
+                return Ok(x);
+            }
+            let x = untransposed(x);
+            if let Node::VecLit(elems) = x.node {
+                let mut iter = elems.into_iter();
+                let first = iter.next().expect("non-empty literal");
+                return iter.try_fold(first, |acc, e| Expr::map("log_add_exp", vec![acc, e]));
+            }
+            if let Some(mix) = try_mv_mixture(&x) {
+                return Ok(mix);
+            }
+            Ok(Expr::reduce("log_sum_exp", x))
+        }
+        "sum" | "prod" | "mean" | "max" | "min" => {
             let [x] = take(name, args)?;
             if x.ty.is_scalar() {
                 return Ok(x);
@@ -101,8 +117,37 @@ pub(crate) fn call(name: &str, args: Vec<Expr>, need: Need) -> Res<Expr> {
             if matches!(name, "max" | "min") && !x.is_defined(need) {
                 return refuse(name, SKIPS_NAN);
             }
+            let x = untransposed(x);
+            if matches!(x.node, Node::Slice { .. }) && matches!(name, "sum" | "prod" | "mean") {
+                return reduce_masked_slice(name, x);
+            }
+            if let Node::VecLit(elems) = &x.node
+                && elems.iter().all(|e| e.ty.is_scalar())
+            {
+                let elems = elems.clone();
+                match name {
+                    "sum" => {
+                        let mut iter = elems.into_iter();
+                        let first = iter.next().expect("non-empty literal");
+                        return iter.try_fold(first, |acc, e| Expr::bin(BinOp::Add, acc, e));
+                    }
+                    "prod" => {
+                        let mut iter = elems.into_iter();
+                        let first = iter.next().expect("non-empty literal");
+                        return iter.try_fold(first, |acc, e| Expr::bin(BinOp::Mul, acc, e));
+                    }
+                    "mean" => {
+                        let n = i64::try_from(elems.len()).expect("literal length fits i64");
+                        let mut iter = elems.into_iter();
+                        let first = iter.next().expect("non-empty literal");
+                        let total = iter.try_fold(first, |acc, e| Expr::bin(BinOp::Add, acc, e))?;
+                        return Expr::bin(BinOp::Div, total, Expr::int(n));
+                    }
+                    _ => {}
+                }
+            }
             let op = REDUCTIONS.iter().find(|op| **op == name);
-            Ok(Expr::reduce(op.expect("listed reduction"), untransposed(x)))
+            Ok(Expr::reduce(op.expect("listed reduction"), x))
         }
         "variance" | "sd" => {
             let [x] = take(name, args)?;
@@ -190,6 +235,24 @@ pub(crate) fn call(name: &str, args: Vec<Expr>, need: Need) -> Res<Expr> {
         }
         "pi" => Ok(Expr::real(std::f64::consts::PI)),
         "e" => Ok(Expr::real(std::f64::consts::E)),
+        "log2" if args.is_empty() => Ok(Expr::real(std::f64::consts::LN_2)),
+        "log2" => {
+            let [x] = take(name, args)?;
+            Expr::bin(
+                BinOp::Div,
+                Expr::map1("log", x),
+                Expr::real(std::f64::consts::LN_2),
+            )
+        }
+        "log10" if args.is_empty() => Ok(Expr::real(std::f64::consts::LN_10)),
+        "log10" => {
+            let [x] = take(name, args)?;
+            Expr::bin(
+                BinOp::Div,
+                Expr::map1("log", x),
+                Expr::real(std::f64::consts::LN_10),
+            )
+        }
         _ if name.ends_with("_rng") => refuse(
             name,
             "random draws are not part of a `.num` model; use posterior predictive sampling instead",
@@ -336,16 +399,34 @@ pub(crate) fn cdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need) -> Res<E
     }
 }
 
-/// Scalar normalized log-density values `d_lpdf(x | args)` inside expressions (such as
-/// `log_mix`), lowered to exact closed-form `.num` expressions with normalizing constants
+/// Normalized log-density values `d_lpdf(x | args)` inside expressions (such as
+/// `log_mix` or `log_sum_exp` mixture accumulators), lowered to exact `.num`
+/// expressions or built-in `.num` density kernels (`mv_normal_lpdf`,
+/// `mv_normal_chol_lpdf`, `mv_student_t_lpdf`) with normalizing constants
 /// preserved and Stan's argument domain constraints proven by `range.rs`.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need) -> Res<Expr> {
     x.ty.scalar = Scalar::Real;
     let name = format!("{dist}_lpdf");
+    match dist {
+        "multi_normal" => {
+            let [mu, cov] = take(&name, args)?;
+            return mv_normal_lpdf(&name, x, mu, cov);
+        }
+        "multi_normal_cholesky" => {
+            let [mu, factor] = take(&name, args)?;
+            return mv_normal_chol_lpdf(&name, x, mu, factor);
+        }
+        "multi_student_t" => {
+            let [nu, mu, cov] = take(&name, args)?;
+            return mv_student_t_lpdf(&name, x, nu, mu, cov, need);
+        }
+        _ => {}
+    }
     if !x.ty.is_scalar() || args.iter().any(|a| !a.ty.is_scalar()) {
         return refuse(
             format!("{name} inside an expression"),
-            "only the scalar normalized form is supported inside an expression",
+            "only scalar or single-event multivariate normalized `_lpdf` forms are supported inside an expression",
         );
     }
     let half_ln_2pi = Expr::real(0.5 * (2.0 * std::f64::consts::PI).ln());
@@ -428,9 +509,117 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need) -> Res<
             let quad = Expr::bin(BinOp::Mul, Expr::real(0.5), Expr::map1("square", z))?;
             Expr::bin(BinOp::Sub, head, quad)
         }
+        "student_t" => {
+            let [nu, mu, sigma] = take(&name, args)?;
+            if !nu.is_valid_scale(need) || !sigma.is_valid_scale(need) {
+                return invalid_domain();
+            }
+            let half = Expr::real(0.5);
+            let half_nu = Expr::bin(BinOp::Mul, half.clone(), nu.clone())?;
+            let half_nu_p1 = Expr::bin(
+                BinOp::Mul,
+                half.clone(),
+                Expr::bin(BinOp::Add, nu.clone(), Expr::int(1))?,
+            )?;
+            let z = Expr::bin(BinOp::Div, Expr::bin(BinOp::Sub, x, mu)?, sigma.clone())?;
+            let head = Expr::bin(
+                BinOp::Sub,
+                Expr::map1("lgamma", half_nu_p1.clone()),
+                Expr::map1("lgamma", half_nu),
+            )?;
+            let norm = Expr::bin(
+                BinOp::Add,
+                Expr::bin(
+                    BinOp::Mul,
+                    half,
+                    Expr::map1(
+                        "log",
+                        Expr::bin(BinOp::Mul, nu.clone(), Expr::real(std::f64::consts::PI))?,
+                    ),
+                )?,
+                Expr::map1("log", sigma),
+            )?;
+            let quad = Expr::bin(
+                BinOp::Mul,
+                half_nu_p1,
+                Expr::map1("log1p", Expr::bin(BinOp::Div, Expr::map1("square", z), nu)?),
+            )?;
+            Expr::bin(BinOp::Sub, Expr::bin(BinOp::Sub, head, norm)?, quad)
+        }
+        "gamma" => {
+            let [alpha, beta] = take(&name, args)?;
+            if !x.range().is_positive() || !alpha.is_valid_scale(need) || !beta.is_valid_scale(need)
+            {
+                return invalid_domain();
+            }
+            let t1 = Expr::bin(BinOp::Mul, alpha.clone(), Expr::map1("log", beta.clone()))?;
+            let t2 = Expr::map1("lgamma", alpha.clone());
+            let t3 = Expr::bin(
+                BinOp::Mul,
+                Expr::bin(BinOp::Sub, alpha, Expr::int(1))?,
+                Expr::map1("log", x.clone()),
+            )?;
+            let t4 = Expr::bin(BinOp::Mul, beta, x)?;
+            Expr::bin(
+                BinOp::Sub,
+                Expr::bin(BinOp::Add, Expr::bin(BinOp::Sub, t1, t2)?, t3)?,
+                t4,
+            )
+        }
+        "inv_gamma" => {
+            let [alpha, beta] = take(&name, args)?;
+            if !x.range().is_positive() || !alpha.is_valid_scale(need) || !beta.is_valid_scale(need)
+            {
+                return invalid_domain();
+            }
+            let t1 = Expr::bin(BinOp::Mul, alpha.clone(), Expr::map1("log", beta.clone()))?;
+            let t2 = Expr::map1("lgamma", alpha.clone());
+            let t3 = Expr::bin(
+                BinOp::Mul,
+                Expr::bin(BinOp::Add, alpha, Expr::int(1))?,
+                Expr::map1("log", x.clone()),
+            )?;
+            let t4 = Expr::bin(BinOp::Div, beta, x)?;
+            Expr::bin(
+                BinOp::Sub,
+                Expr::bin(BinOp::Sub, Expr::bin(BinOp::Sub, t1, t2)?, t3)?,
+                t4,
+            )
+        }
+        "beta" => {
+            let [alpha, beta] = take(&name, args)?;
+            if !x.range().is_positive()
+                || !crate::range::Range::closed(1.0, 1.0).is_above(x.range())
+                || !alpha.is_valid_scale(need)
+                || !beta.is_valid_scale(need)
+            {
+                return invalid_domain();
+            }
+            let sum_ab = Expr::bin(BinOp::Add, alpha.clone(), beta.clone())?;
+            let norm = Expr::bin(
+                BinOp::Sub,
+                Expr::map1("lgamma", sum_ab),
+                Expr::bin(
+                    BinOp::Add,
+                    Expr::map1("lgamma", alpha.clone()),
+                    Expr::map1("lgamma", beta.clone()),
+                )?,
+            )?;
+            let t1 = Expr::bin(
+                BinOp::Mul,
+                Expr::bin(BinOp::Sub, alpha, Expr::int(1))?,
+                Expr::map1("log", x.clone()),
+            )?;
+            let t2 = Expr::bin(
+                BinOp::Mul,
+                Expr::bin(BinOp::Sub, beta, Expr::int(1))?,
+                Expr::map1("log1p", Expr::neg(x)),
+            )?;
+            Expr::bin(BinOp::Add, Expr::bin(BinOp::Add, norm, t1)?, t2)
+        }
         _ => refuse(
             format!("{name} inside an expression"),
-            "a density is supported as its own `target +=` term, or as a scalar `normal`/`std_normal`/`cauchy`/`double_exponential`/`exponential`/`lognormal` `_lpdf` expression",
+            "a density is supported as its own `target +=` term, or as a supported normalized `_lpdf` expression",
         ),
     }
 }
@@ -483,4 +672,245 @@ fn take<const N: usize>(name: &str, args: Vec<Expr>) -> Res<[Expr; N]> {
             format!("expected {N} argument(s)"),
         )
     })
+}
+
+fn check_mv_dims(name: &str, x: &Expr, mu: &Expr, mat: &Expr) -> Res<()> {
+    let (xd, md, cd) = (x.ty.dims(), mu.ty.dims(), mat.ty.dims());
+    if xd.len() != 1 || md.len() != 1 || cd.len() != 2 {
+        return refuse(
+            format!("{name} inside an expression"),
+            "expected 1D vector outcome and location with a 2D square matrix",
+        );
+    }
+    if xd[0] != md[0] || cd[0] != xd[0] || cd[1] != xd[0] {
+        return refuse(
+            format!("mismatched sizes in {name}"),
+            "outcome, location and matrix dimensions must match; use one size variable for all",
+        );
+    }
+    Ok(())
+}
+
+fn mv_normal_lpdf(name: &str, x: Expr, mu: Expr, cov: Expr) -> Res<Expr> {
+    check_mv_dims(name, &x, &mu, &cov)?;
+    if !cov.is_symmetric() {
+        return refuse(format!("covariance of {name}"), NOT_SYMMETRIC);
+    }
+    if let Node::MatMul { lhs, rhs, .. } = &cov.node
+        && let Node::Transpose(inner) = &rhs.node
+        && inner == lhs
+        && lhs.ty.tri == Tri::Cholesky
+    {
+        return Ok(Expr::new(
+            Node::Call("mv_normal_chol_lpdf", vec![x, mu, (**lhs).clone()]),
+            Ty::scalar(Scalar::Real),
+        ));
+    }
+    Ok(Expr::new(
+        Node::Call("mv_normal_lpdf", vec![x, mu, cov]),
+        Ty::scalar(Scalar::Real),
+    ))
+}
+
+fn mv_normal_chol_lpdf(name: &str, x: Expr, mu: Expr, factor: Expr) -> Res<Expr> {
+    check_mv_dims(name, &x, &mu, &factor)?;
+    if let Node::Cholesky(cov) = factor.node {
+        return Ok(Expr::new(
+            Node::Call("mv_normal_lpdf", vec![x, mu, *cov]),
+            Ty::scalar(Scalar::Real),
+        ));
+    }
+    if factor.depends_on_param() && factor.ty.tri != Tri::Cholesky {
+        return refuse(
+            format!("factor of {name}"),
+            "Stan rejects a factor with entries above the diagonal or a diagonal that is not positive; use a Cholesky factor parameter, `cholesky_decompose`, or one of them scaled by `<lower=0>` values",
+        );
+    }
+    Ok(Expr::new(
+        Node::Call("mv_normal_chol_lpdf", vec![x, mu, factor]),
+        Ty::scalar(Scalar::Real),
+    ))
+}
+
+fn mv_student_t_lpdf(name: &str, x: Expr, nu: Expr, mu: Expr, cov: Expr, need: Need) -> Res<Expr> {
+    if !nu.ty.is_scalar() || !nu.is_valid_scale(need) {
+        return refuse(
+            format!("{name} with a possibly invalid degrees of freedom"),
+            "Stan rejects `nu <= 0`; declare it with `<lower=0>`",
+        );
+    }
+    check_mv_dims(name, &x, &mu, &cov)?;
+    if !cov.is_symmetric() {
+        return refuse(format!("covariance of {name}"), NOT_SYMMETRIC);
+    }
+    Ok(Expr::new(
+        Node::Call("mv_student_t_lpdf", vec![x, nu, mu, cov]),
+        Ty::scalar(Scalar::Real),
+    ))
+}
+
+/// Recognizes `log_sum_exp(lps)` built in a 1D loop `for (k in 1:K) lps[k] = log_w[k] + mv_*_lpdf(...)`
+/// and lowers it directly to `.num`'s `mv_normal_mix_lpdf` / `mv_student_t_mix_lpdf` kernels.
+fn try_mv_mixture(x: &Expr) -> Option<Expr> {
+    let Node::Comp { vars, body } = &x.node else {
+        return None;
+    };
+    let [plate] = vars.as_slice() else {
+        return None;
+    };
+    let (log_w_elem, density_call) = match &body.node {
+        Node::Bin(BinOp::Add, lhs, rhs) => match (&lhs.node, &rhs.node) {
+            (_, Node::Call("mv_normal_lpdf" | "mv_student_t_lpdf", _)) => {
+                (Some((**lhs).clone()), rhs.as_ref())
+            }
+            (Node::Call("mv_normal_lpdf" | "mv_student_t_lpdf", _), _) => {
+                (Some((**rhs).clone()), lhs.as_ref())
+            }
+            _ => return None,
+        },
+        Node::Call("mv_normal_lpdf" | "mv_student_t_lpdf", _) => (None, body.as_ref()),
+        _ => return None,
+    };
+    let log_w = match log_w_elem {
+        Some(w) if w.mentions(&plate.var) => w.lift_over(plate).ok()?,
+        Some(w) if w.ty.is_scalar() => Expr::fill(w, Ty::vector(plate.dim.clone())),
+        None => Expr::fill(Expr::real(0.0), Ty::vector(plate.dim.clone())),
+        _ => return None,
+    };
+    if log_w.ty.dims() != [plate.dim.clone()] {
+        return None;
+    }
+    match &density_call.node {
+        Node::Call("mv_normal_lpdf", args) if args.len() == 3 => {
+            let (u, mu_k, cov) = (&args[0], &args[1], &args[2]);
+            if u.mentions(&plate.var) || cov.mentions(&plate.var) || !mu_k.mentions(&plate.var) {
+                return None;
+            }
+            let mu = mu_k.clone().lift_over(plate).ok()?;
+            if mu.ty.dims() != [plate.dim.clone(), u.ty.dims()[0].clone()] {
+                return None;
+            }
+            Some(Expr::new(
+                Node::Call(
+                    "mv_normal_mix_lpdf",
+                    vec![u.clone(), log_w, mu, cov.clone()],
+                ),
+                Ty::scalar(Scalar::Real),
+            ))
+        }
+        Node::Call("mv_student_t_lpdf", args) if args.len() == 4 => {
+            let (u, nu, mu_k, cov) = (&args[0], &args[1], &args[2], &args[3]);
+            if u.mentions(&plate.var)
+                || nu.mentions(&plate.var)
+                || cov.mentions(&plate.var)
+                || !mu_k.mentions(&plate.var)
+            {
+                return None;
+            }
+            let mu = mu_k.clone().lift_over(plate).ok()?;
+            if mu.ty.dims() != [plate.dim.clone(), u.ty.dims()[0].clone()] {
+                return None;
+            }
+            Some(Expr::new(
+                Node::Call(
+                    "mv_student_t_mix_lpdf",
+                    vec![u.clone(), log_w, nu.clone(), mu, cov.clone()],
+                ),
+                Ty::scalar(Scalar::Real),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Lowers `sum`/`prod`/`mean` over a 1D masked [`Node::Slice`] using `scan_all`
+/// with a `select` mask over the original axis dimension.
+fn reduce_masked_slice(op: &str, x: Expr) -> Res<Expr> {
+    let ty = x.ty.clone();
+    let (base, slices) = x.unwrap_slices();
+    if base.any(&|n| matches!(n, Node::Slice { .. })) {
+        return refuse(
+            format!("{op} of nested slice"),
+            "slices must appear at the top level of `sum`/`prod`/`mean`",
+        );
+    }
+    let dims = base.ty.dims();
+    let [dim] = dims.as_slice() else {
+        return refuse(
+            format!("{op} of multi-dimensional slice"),
+            "use a loop or static slice bounds for multi-dimensional reductions",
+        );
+    };
+    let plate = crate::expr::Plate {
+        var: "s_red".to_owned(),
+        dim: dim.clone(),
+    };
+    let p = Expr::plate(&plate);
+    let mut cond: Option<Expr> = None;
+    for slice in slices {
+        if slice.axis != 0 {
+            return refuse(format!("{op} of slice"), "invalid slice axis");
+        }
+        let mut push = |clause: Expr| -> Res<()> {
+            cond = Some(match cond.take() {
+                Some(prev) => Expr::bin(BinOp::And, prev, clause)?,
+                None => clause,
+            });
+            Ok(())
+        };
+        if let Some(lo_e) = slice.lo {
+            push(Expr::bin(BinOp::Ge, p.clone(), lo_e)?)?;
+        }
+        if let Some(hi_e) = slice.hi {
+            push(Expr::bin(BinOp::Le, p.clone(), hi_e)?)?;
+        }
+    }
+    let Some(cond) = cond else {
+        return Ok(Expr::reduce(
+            REDUCTIONS.iter().copied().find(|r| *r == op).expect("op"),
+            base,
+        ));
+    };
+    let elem = base.at(0, p)?;
+    let neutral = if op == "prod" {
+        Expr::real(1.0)
+    } else {
+        Expr::real(0.0)
+    };
+    let masked = Expr::map("select", vec![cond.clone(), elem, neutral.clone()])?;
+    let vec_scan = Expr::new(
+        Node::Scan {
+            plate: plate.clone(),
+            init: Box::new(neutral),
+            carry: "s_acc".to_owned(),
+            step: Box::new(masked),
+            select_init: false,
+        },
+        ty.clone(),
+    );
+    match op {
+        "sum" => Ok(Expr::reduce("sum", vec_scan)),
+        "prod" => Ok(Expr::reduce("prod", vec_scan)),
+        "mean" => {
+            let count_scan = Expr::new(
+                Node::Scan {
+                    plate,
+                    init: Box::new(Expr::real(0.0)),
+                    carry: "s_cnt".to_owned(),
+                    step: Box::new(Expr::map(
+                        "select",
+                        vec![cond, Expr::real(1.0), Expr::real(0.0)],
+                    )?),
+                    select_init: false,
+                },
+                ty,
+            );
+            Expr::bin(
+                BinOp::Div,
+                Expr::reduce("sum", vec_scan),
+                Expr::reduce("sum", count_scan),
+            )
+        }
+        _ => unreachable!(),
+    }
 }

@@ -1088,7 +1088,7 @@ parameters { real a; real<lower=0> s; vector[N] v; }";
         ("print(a);", "print"),
         ("target += foo(a);", "function foo"),
         ("a ~ normal(2, 1);", "second sampling statement for a"),
-        ("exp(a) ~ normal(0, 1);", "transformed parameter"),
+        ("exp(a) ~ normal(0, 1) T[0, ];", "transformed parameter"),
         (
             "for (n in 2:N) y[n] ~ normal(y[n - 1], s);",
             "starting != 1",
@@ -1097,12 +1097,11 @@ parameters { real a; real<lower=0> s; vector[N] v; }";
         ("target += log(normal_lpdf(y | a, s));", ""),
         ("target += -normal_lpdf(y | a, s);", "subtracted"),
         ("y ~ skew_double_exponential(a, s, 1, 0.5);", "distribution"),
-        ("y[1:2] ~ normal(a, s);", ""),
         ("r0 ~ normal(a, s) T[lo, ];", "vector truncation bound"),
         ("target += foo(0 | a, 1);", ""),
         ("target += target();", "target()"),
         (
-            "real r = 0; r = a; r = s; y ~ normal(r, 1);",
+            "real r = 0; for (n in 1:N) r = r * a; y ~ normal(r, 1);",
             "reassignment",
         ),
         ("y ~ normal(append_row(y, y), s);", "append_row"),
@@ -1111,11 +1110,7 @@ parameters { real a; real<lower=0> s; vector[N] v; }";
         assert!(got.contains(construct), "`{model}` gave `{got}`");
     }
     for (parameters, model) in [
-        ("real a;", ""),
-        ("real a; real<lower=a, upper=a + 1> b;", "a ~ normal(0, 1);"),
         ("positive_ordered[3] a;", "a ~ normal(0, 1);"),
-        ("vector[2] a;", "a[1] ~ normal(0, 1); a[2] ~ normal(5, 1);"),
-        ("vector[2] a;", "a[1] ~ normal(0, 1);"),
         ("matrix[2, 2] a;", "to_vector(a) ~ normal(0, 1);"),
         ("real plate;", "plate ~ normal(0, 1);"),
     ] {

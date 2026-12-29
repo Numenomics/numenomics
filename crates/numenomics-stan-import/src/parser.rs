@@ -2,8 +2,8 @@
 
 use crate::StanImportError;
 use crate::ast::{
-    StanBaseType, StanBinOp, StanConstraint, StanDecl, StanExpr, StanIndex, StanNum, StanProgram,
-    StanStmt, StanTrunc, StanType, StanUnOp,
+    StanBaseType, StanBinOp, StanConstraint, StanDecl, StanExpr, StanFnDef, StanFnParam, StanIndex,
+    StanNum, StanProgram, StanStmt, StanTrunc, StanType, StanUnOp,
 };
 use crate::lexer::{Token, TokenKind, lex};
 
@@ -128,7 +128,7 @@ impl Parser {
         while self.peek().kind != TokenKind::Eof {
             let (kw, line) = self.expect_ident("Stan block keyword")?;
             match kw.as_str() {
-                "functions" => self.skip_functions(&mut program, line)?,
+                "functions" => self.parse_functions(&mut program, line)?,
                 "data" => {
                     self.expect(&TokenKind::LBrace, "`{`")?;
                     while self.peek().kind != TokenKind::RBrace {
@@ -203,33 +203,230 @@ impl Parser {
         Ok(program)
     }
 
-    /// Skips the `functions` block, keeping only the names it defines. A call that
-    /// affects the density is refused where it occurs.
-    fn skip_functions(
+    /// Parses the `functions` block, recording every function name in
+    /// `program.functions` and storing pure straight-line functions (for
+    /// `integrate_ode_rk45` RHS definitions and pure helpers) in
+    /// `program.pure_functions`. Functions with side effects, control flow,
+    /// `_lp`/`_lpdf`/`_lpmf`/`_rng` suffixes, or unsupported syntax are skipped
+    /// cleanly and refused if called outside `generated quantities`.
+    fn parse_functions(
         &mut self,
         program: &mut StanProgram,
         line: usize,
     ) -> Result<(), StanImportError> {
         self.expect(&TokenKind::LBrace, "`{`")?;
-        let mut depth = 1usize;
-        while depth > 0 {
-            let tok = self.advance();
-            match tok.kind {
-                TokenKind::LBrace => depth += 1,
-                TokenKind::RBrace => depth -= 1,
-                TokenKind::Ident(name) if depth == 1 && self.peek().kind == TokenKind::LParen => {
-                    program.functions.insert(name);
+        let mut defined_names = std::collections::BTreeSet::new();
+        while self.peek().kind != TokenKind::RBrace {
+            if self.peek().kind == TokenKind::Eof {
+                return Err(StanImportError::Parse {
+                    line,
+                    message: "unterminated `functions` block".into(),
+                });
+            }
+            if self.match_kind(&TokenKind::Semi) {
+                continue;
+            }
+            let saved = self.pos;
+            if let Some(fn_def) = self.try_parse_pure_fn() {
+                let name = fn_def.name.clone();
+                program.functions.insert(name.clone());
+                if !defined_names.insert(name.clone()) {
+                    program.overloaded_functions.insert(name.clone());
+                    program.pure_functions.remove(&name);
+                    continue;
                 }
-                TokenKind::Eof => {
+                let impure_suffix = [
+                    "_lp", "_lpdf", "_lpmf", "_lupdf", "_lupmf", "_rng", "_lcdf", "_lccdf",
+                ]
+                .iter()
+                .any(|s| name.ends_with(s));
+                if !impure_suffix {
+                    program.pure_functions.insert(name, fn_def);
+                }
+                continue;
+            }
+            // Fallback: skip one function declaration or definition and record its name.
+            self.pos = saved;
+            let mut found_name: Option<String> = None;
+            let mut paren_depth = 0usize;
+            while !matches!(
+                self.peek().kind,
+                TokenKind::LBrace | TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof
+            ) {
+                match &self.peek().kind {
+                    TokenKind::LParen => paren_depth += 1,
+                    TokenKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                    TokenKind::Ident(name)
+                        if paren_depth == 0
+                            && name != "tuple"
+                            && self.peek_at(1).kind == TokenKind::LParen
+                            && found_name.is_none() =>
+                    {
+                        program.functions.insert(name.clone());
+                        found_name = Some(name.clone());
+                    }
+                    _ => {}
+                }
+                self.advance();
+            }
+            match self.peek().kind {
+                TokenKind::Semi => {
+                    // Forward declaration, not a definition.
+                    self.advance();
+                }
+                TokenKind::LBrace => {
+                    if let Some(name) = found_name
+                        && !defined_names.insert(name.clone())
+                    {
+                        program.overloaded_functions.insert(name.clone());
+                        program.pure_functions.remove(&name);
+                    }
+                    self.advance();
+                    let mut depth = 1usize;
+                    while depth > 0 {
+                        match self.advance().kind {
+                            TokenKind::LBrace => depth += 1,
+                            TokenKind::RBrace => depth -= 1,
+                            TokenKind::Eof => {
+                                return Err(StanImportError::Parse {
+                                    line,
+                                    message: "unterminated `functions` block".into(),
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                TokenKind::RBrace => break,
+                _ => {
                     return Err(StanImportError::Parse {
                         line,
                         message: "unterminated `functions` block".into(),
                     });
                 }
-                _ => {}
             }
         }
+        self.expect(&TokenKind::RBrace, "`}`")?;
         Ok(())
+    }
+
+    fn parse_fn_param_type(&mut self) -> Option<StanFnParam> {
+        if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "data") {
+            self.advance();
+        }
+        let mut array_rank = 0usize;
+        if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "array") {
+            self.advance();
+            if !self.match_kind(&TokenKind::LBracket) {
+                return None;
+            }
+            array_rank = 1;
+            while self.match_kind(&TokenKind::Comma) {
+                array_rank += 1;
+            }
+            if !self.match_kind(&TokenKind::RBracket) {
+                return None;
+            }
+        }
+        let TokenKind::Ident(base_kw) = self.peek().kind.clone() else {
+            return None;
+        };
+        let base = match base_kw.as_str() {
+            "int" => StanBaseType::Int,
+            "real" => StanBaseType::Real,
+            "vector" => StanBaseType::Vector,
+            "row_vector" => StanBaseType::RowVector,
+            "matrix" => StanBaseType::Matrix,
+            _ => return None,
+        };
+        self.advance();
+        if self.match_kind(&TokenKind::LBracket) {
+            let mut legacy_rank = 1;
+            while self.match_kind(&TokenKind::Comma) {
+                legacy_rank += 1;
+            }
+            if !self.match_kind(&TokenKind::RBracket) {
+                return None;
+            }
+            array_rank += legacy_rank;
+        }
+        Some(StanFnParam { base, array_rank })
+    }
+
+    fn try_parse_pure_fn(&mut self) -> Option<StanFnDef> {
+        let fn_line = self.peek().line;
+        if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "void") {
+            self.advance();
+        } else {
+            self.parse_fn_param_type()?;
+        }
+        let (name, _) = self.expect_ident("function name").ok()?;
+        self.expect(&TokenKind::LParen, "`(`").ok()?;
+        let mut params = Vec::new();
+        if !self.match_kind(&TokenKind::RParen) {
+            loop {
+                let param_ty = self.parse_fn_param_type()?;
+                let (pname, _) = self.expect_ident("parameter name").ok()?;
+                params.push((pname, param_ty));
+                if !self.match_kind(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RParen, "`)`").ok()?;
+        }
+        if self.peek().kind != TokenKind::LBrace {
+            return None;
+        }
+        self.advance(); // `{`
+        let mut locals = Vec::new();
+        let mut ret = None;
+        while self.peek().kind != TokenKind::RBrace {
+            if self.peek().kind == TokenKind::Eof {
+                return None;
+            }
+            if self.match_kind(&TokenKind::Semi) {
+                continue;
+            }
+            if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "return") {
+                self.advance();
+                let expr = self.parse_expr(0).ok()?;
+                self.expect(&TokenKind::Semi, "`;`").ok()?;
+                ret = Some(expr);
+                // Must be the final statement in the function body.
+                while self.match_kind(&TokenKind::Semi) {}
+                if self.peek().kind != TokenKind::RBrace {
+                    return None;
+                }
+                break;
+            }
+            // Allow only straight-line `T name = expr;` or `name = expr;`.
+            if self.is_type_start() {
+                let decl = self.parse_decl().ok()?;
+                let init = decl.init?;
+                if decl.ty.is_constrained() {
+                    return None;
+                }
+                locals.push((decl.name, init));
+            } else if let TokenKind::Ident(lhs) = self.peek().kind.clone()
+                && self.peek_at(1).kind == TokenKind::Eq
+            {
+                self.advance();
+                self.advance();
+                let rhs = self.parse_expr(0).ok()?;
+                self.expect(&TokenKind::Semi, "`;`").ok()?;
+                locals.push((lhs, rhs));
+            } else {
+                return None;
+            }
+        }
+        self.expect(&TokenKind::RBrace, "`}`").ok()?;
+        Some(StanFnDef {
+            name,
+            params,
+            locals,
+            ret: ret?,
+            line: fn_line,
+        })
     }
 
     fn parse_stmt_block(&mut self) -> Result<Vec<StanStmt>, StanImportError> {
@@ -637,16 +834,24 @@ impl Parser {
                 if at_end(&self.peek().kind) {
                     items.push(StanIndex::All);
                 } else {
-                    self.parse_expr(0)?;
-                    items.push(StanIndex::Range);
+                    let end = self.parse_expr(0)?;
+                    items.push(StanIndex::Range {
+                        start: None,
+                        end: Some(end),
+                    });
                 }
             } else {
                 let expr = self.parse_expr(0)?;
                 if self.match_kind(&TokenKind::Colon) {
-                    if !at_end(&self.peek().kind) {
-                        self.parse_expr(0)?;
-                    }
-                    items.push(StanIndex::Range);
+                    let end = if at_end(&self.peek().kind) {
+                        None
+                    } else {
+                        Some(self.parse_expr(0)?)
+                    };
+                    items.push(StanIndex::Range {
+                        start: Some(expr),
+                        end,
+                    });
                 } else {
                     items.push(StanIndex::At(expr));
                 }
@@ -734,13 +939,21 @@ impl Parser {
                 self.expect(&TokenKind::RParen, "`)`")?;
                 StanExpr::Paren(Box::new(inner))
             }
-            TokenKind::LBrace | TokenKind::LBracket => {
-                return Err(StanImportError::Unsupported {
-                    line: self.peek().line,
-                    construct: "vector literal".into(),
-                    hint: "`.num` has no `[a, b]` or `{a, b}` literal; pass the values as data"
-                        .into(),
-                });
+            TokenKind::LBracket => {
+                self.advance();
+                let elements = self.parse_expr_list(&TokenKind::RBracket)?;
+                StanExpr::Literal {
+                    elements,
+                    bracketed: true,
+                }
+            }
+            TokenKind::LBrace => {
+                self.advance();
+                let elements = self.parse_expr_list(&TokenKind::RBrace)?;
+                StanExpr::Literal {
+                    elements,
+                    bracketed: false,
+                }
             }
             _ => {
                 let tok = self.peek();
