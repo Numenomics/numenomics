@@ -2044,6 +2044,7 @@ fn var_name(d: &Density<Constrained>, var: VarId) -> String {
 ///
 /// Provided for scaffolding verification and future Pass 4 certified runtime lowering.
 pub mod math {
+    use numenomics_core::simd::cholesky_in_place;
     use std::f64::consts::PI;
 
     /// Exact dense GP marginalization and conditional posterior factorization for:
@@ -2071,37 +2072,6 @@ pub mod math {
         pub posterior_cov: Vec<f64>,
         /// Gain matrix `G = K H^T C^{-1}` (`N x M`, row-major) used by Matheron's rule.
         pub kalman_gain: Vec<f64>,
-    }
-
-    /// Computes dense lower-triangular Cholesky factor `L` such that `A = L L^T` (row-major).
-    /// Returns `None` if `A` is not positive definite or dimensions disagree.
-    #[must_use]
-    pub fn cholesky_lower(n: usize, a: &[f64]) -> Option<Vec<f64>> {
-        if a.len() != n.checked_mul(n)? {
-            return None;
-        }
-        let mut l = vec![0.0_f64; n * n];
-        for i in 0..n {
-            for j in 0..=i {
-                let mut sum = a[i * n + j];
-                for k in 0..j {
-                    sum -= l[i * n + k] * l[j * n + k];
-                }
-                if i == j {
-                    if !sum.is_finite() || sum <= 0.0 {
-                        return None;
-                    }
-                    l[i * n + j] = sum.sqrt();
-                } else {
-                    let diag = l[j * n + j];
-                    if !diag.is_finite() || diag <= 0.0 {
-                        return None;
-                    }
-                    l[i * n + j] = sum / diag;
-                }
-            }
-        }
-        Some(l)
     }
 
     /// Forward-substitutes `L x = b` for lower-triangular `L` (`n x n`, row-major).
@@ -2171,7 +2141,8 @@ pub mod math {
         if mu.len() != n || cov.len() != n * n {
             return None;
         }
-        let l = cholesky_lower(n, cov)?;
+        let mut l = cov.to_vec();
+        cholesky_in_place(&mut l, n).ok()?;
         let diff: Vec<f64> = x.iter().zip(mu).map(|(xi, mi)| xi - mi).collect();
         let u = solve_lower_vec(n, &l, &diff)?;
         let log_det_half: f64 = (0..n).map(|i| l[i * n + i].ln()).sum();
@@ -2239,7 +2210,8 @@ pub mod math {
             marginal_mean[row] = acc;
         }
 
-        let chol_c = cholesky_lower(m_obs, &cov_c)?;
+        let mut chol_c = cov_c.clone();
+        cholesky_in_place(&mut chol_c, m_obs).ok()?;
         let resid: Vec<f64> = obs_y
             .iter()
             .zip(&marginal_mean)
@@ -2453,7 +2425,8 @@ pub mod math {
         for idx in 0..dim {
             cov_c[idx * dim + idx] += sigma_sq;
         }
-        let chol_l = cholesky_lower(dim, &cov_c)?;
+        let mut chol_l = cov_c;
+        cholesky_in_place(&mut chol_l, dim).ok()?;
         let whitened_u = solve_lower_vec(dim, &chol_l, obs_y)?;
         let solved_v = solve_upper_transpose_vec(dim, &chol_l, &whitened_u)?;
 

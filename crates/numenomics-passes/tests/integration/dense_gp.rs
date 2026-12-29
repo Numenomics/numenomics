@@ -8,10 +8,11 @@
 //! - Comprehensive negative controls verifying explicit `DenseGpDeclineReason` diagnostics
 //! - Strict soundness gate: `enable_dense_gp: false` default invariance & `PlanCache` isolation
 
+use numenomics_core::simd::cholesky_in_place;
 use numenomics_model::{DecisionStatus, DistFamily, GpKernel, Model, PsdStatus};
 use numenomics_passes::dense_gp::math::{
-    cholesky_lower, exact_dense_gp_factorization, matheron_pushforward_covariance, matheron_sample,
-    mv_normal_logp, rbf_covariance_1d, rbf_marginal_grad_1d,
+    exact_dense_gp_factorization, matheron_pushforward_covariance, matheron_sample, mv_normal_logp,
+    rbf_covariance_1d, rbf_marginal_grad_1d,
 };
 use numenomics_passes::{
     CompileOptions, DenseGpDeclineReason, DenseGpObsIndex, DenseGpObsKind, DenseGpPriorForm,
@@ -202,7 +203,8 @@ fn dense_gp_centered_rbf_fixture_matches_with_exact_marginal_matheron_and_grad_p
     let f_test = vec![0.75, -0.45, 0.62, 1.41, -0.18, -0.83];
 
     let k0 = rbf_covariance_1d(&inputs, alpha, ell, jitter);
-    let chol_k0 = cholesky_lower(dim, &k0).expect("K0 PD");
+    let mut chol_k0 = k0.clone();
+    cholesky_in_place(&mut chol_k0, dim).expect("K0 PD");
     let h_eye = identity_matrix(dim);
     let r_diag = diag_matrix(&vec![sigma * sigma; dim]);
     let chol_r = diag_matrix(&vec![sigma; dim]);
@@ -396,7 +398,8 @@ fn dense_gp_centered_and_noncentered_cholesky_twins_match_with_exact_jacobian_an
     let inputs = vec![-1.2, -0.3, 0.5, 1.4, 2.0];
     let dim = inputs.len();
     let k_unit = rbf_covariance_1d(&inputs, 1.0, 0.9, 1e-5);
-    let l_unit = cholesky_lower(dim, &k_unit).expect("L_unit PD");
+    let mut l_unit = k_unit;
+    cholesky_in_place(&mut l_unit, dim).expect("L_unit PD");
     let se = vec![0.25, 0.40, 0.30, 0.55, 0.20];
     let obs_y = vec![0.9, -0.1, 0.4, 1.3, 0.2];
 
