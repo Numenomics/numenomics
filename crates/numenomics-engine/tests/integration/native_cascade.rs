@@ -1176,3 +1176,368 @@ model bym2_like[N, E](node1: index[N][E], node2: index[N][E], y: real[N]) {
         "deterministic Cascade draws must be bit-identical across runs"
     );
 }
+
+#[test]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn pdb_diamonds_native_eliminates_24_schur_coords_with_exact_parity() {
+    use numenomics_ir::graph::FactorKind;
+    use numenomics_ir::{DensityAuditProvenance, DensityScratch, LiftLevel};
+    use numenomics_model::{Outcome, Posterior};
+
+    let src = r"
+model diamonds[N, Kc](
+    Xc: real[N, Kc],
+    Y: real[N]
+) {
+    b: real[Kc] ~ normal(0, 1)
+    Intercept ~ student_t(3, 8, 10)
+    sigma: positive ~ half_student_t(3, 10)
+    mu = Intercept + Xc @ b
+    plate i in N {
+        observe Y[i] ~ normal(mu[i], sigma)
+    }
+}
+";
+    let (n, kc) = (400_usize, 24_usize);
+    let mut xc: Vec<Vec<f64>> = (0..n)
+        .map(|i| {
+            let base = ((i as f64) * 0.13).sin();
+            (0..kc)
+                .map(|j| {
+                    let t = ((i * (j + 3) + j * 17) as f64) * 0.13;
+                    let indep = t.sin() + 0.3 * (t * 0.7).cos();
+                    // Introduce realistic collinearity matching `pdb_diamonds` polynomial terms.
+                    if j < 6 {
+                        0.92 * base + 0.08 * indep
+                    } else {
+                        indep
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    // Center each column of Xc like `brms::make_standata` in `pdb_diamonds`.
+    for j in 0..kc {
+        let mean = xc.iter().map(|row| row[j]).sum::<f64>() / (n as f64);
+        for row in &mut xc {
+            row[j] -= mean;
+        }
+    }
+    let b_true: Vec<f64> = (0..kc).map(|j| 0.35 * ((j as f64) * 0.41).cos()).collect();
+    let y: Vec<f64> = (0..n)
+        .map(|i| {
+            let lin: f64 = xc[i].iter().zip(&b_true).map(|(x, b)| x * b).sum();
+            let noise = 0.2 * ((i as f64) * 1.37).sin();
+            7.8 + lin + noise
+        })
+        .collect();
+    let data = json!({ "N": n, "Kc": kc, "Xc": xc, "Y": y });
+
+    let native = NativeCascadeSession::open_num_source(
+        src,
+        Some("diamonds"),
+        &data,
+        CascadeRegime::FullNative,
+    )
+    .expect("open diamonds native");
+    let mg = native.model_graph().expect("diamonds ModelGraph");
+
+    // 1. Structural & certification invariants: L2, DirectFromGraph, 1 hoisted LinearGaussian,
+    //    0 opaque leaves, disjoint 24 eliminated / 2 core slots covering 0..26.
+    assert_eq!(mg.dim, kc + 2);
+    assert_eq!(mg.lift_level, LiftLevel::L2);
+    assert!(!mg.graph.has_opaque());
+    assert_eq!(
+        mg.density_audit_provenance(false),
+        DensityAuditProvenance::DirectFromGraph
+    );
+    assert_eq!(mg.hoisted_linear_predictors, 1);
+    let n_lg = mg
+        .graph
+        .factors()
+        .iter()
+        .filter(|f| matches!(f.kind, FactorKind::LinearGaussian(_)))
+        .count();
+    assert_eq!(n_lg, 1, "expected 1 hoisted LinearGaussian factor");
+    assert_eq!(mg.schur_blocks.len(), 1);
+    let blk = &mg.schur_blocks[0];
+    assert_eq!(blk.elim_coords.len(), kc);
+    assert_eq!(blk.core_coords.len(), 2);
+    assert!(blk.sparse_prec_exprs.is_some());
+    for &c in &blk.elim_coords {
+        assert!(
+            !blk.core_coords.contains(&c),
+            "elim and core slots must be strictly disjoint"
+        );
+    }
+
+    // 2. Exact log-density and gradient parity (< 1e-12 relative) between compiled graph
+    //    and `ReducedPosterior`.
+    let cd = mg.compile_density().expect("compile diamonds density");
+    let mut sc = DensityScratch::default();
+    let q: Vec<f64> = (0..kc + 2)
+        .map(|i| match i {
+            24 => 7.75,
+            25 => -1.5,
+            _ => 0.1 * ((i as f64) * 0.29).sin(),
+        })
+        .collect();
+    let mut g_cd = vec![0.0; kc + 2];
+    let lp_cd = cd.log_density_grad(&q, &mut g_cd, &mut sc);
+    let mut g_post = vec![0.0; kc + 2];
+    let Outcome::Finite(lp_post) = native.posterior().evaluator().value_grad(&q, &mut g_post)
+    else {
+        panic!("posterior eval failed");
+    };
+    assert!(
+        (lp_cd - lp_post).abs() < 1e-12 * (1.0 + lp_post.abs()),
+        "logp mismatch: cd={lp_cd} post={lp_post}"
+    );
+    for (i, (&a, &b)) in g_cd.iter().zip(&g_post).enumerate() {
+        assert!(
+            (a - b).abs() < 1e-11 * (1.0 + b.abs()),
+            "grad[{i}] mismatch: cd={a} post={b}"
+        );
+    }
+
+    // 3. Sampling: Stage-0 exact collapse eliminates all 24 coordinates, slashes evaluations
+    //    vs black-box, maintains R-hat < 1.05 & 0 divergences, and matches posterior moments.
+    let cfg = NativeRunConfig {
+        seed: 7,
+        n_chains: 4,
+        draws_per_chain: 300,
+        threads: Some(2),
+        ..NativeRunConfig::default()
+    };
+    let nat_res = native.run(&cfg).expect("run diamonds native");
+    assert!(nat_res.bench.completed);
+    assert_eq!(nat_res.bench.n_divergences, 0);
+    assert_eq!(nat_res.worker_diagnostics["whitebox_active"], json!(true));
+    assert_eq!(
+        nat_res.worker_diagnostics["compiled_density_active"],
+        json!(true)
+    );
+    assert_eq!(
+        nat_res.worker_diagnostics["whitebox_schur_eliminated"],
+        json!(kc)
+    );
+
+    let bb = NativeCascadeSession::open_num_source(
+        src,
+        Some("diamonds"),
+        &data,
+        CascadeRegime::BlackBox,
+    )
+    .expect("open diamonds blackbox");
+    let bb_res = bb.run(&cfg).expect("run diamonds blackbox");
+    assert!(bb_res.bench.completed);
+    assert!(
+        nat_res.bench.n_evals * 2 < bb_res.bench.n_evals,
+        "native collapsed evals ({}) should be < half of blackbox ({})",
+        nat_res.bench.n_evals,
+        bb_res.bench.n_evals
+    );
+
+    for col in 0..(kc + 2) {
+        let per_chain: Vec<Vec<f64>> = nat_res
+            .chains_constrained
+            .iter()
+            .map(|ch| ch.iter().map(|d| d[col]).collect())
+            .collect();
+        let refs: Vec<&[f64]> = per_chain.iter().map(Vec::as_slice).collect();
+        let rhat = numenomics_diag::rhat::rank_split_rhat(&refs).value;
+        assert!(
+            rhat < 1.05,
+            "param {} ({}): R-hat {rhat:.4} >= 1.05",
+            col,
+            nat_res.bench.param_names[col]
+        );
+
+        let nat_vals: Vec<f64> = nat_res
+            .bench
+            .draws_constrained
+            .iter()
+            .map(|d| d[col])
+            .collect();
+        let bb_vals: Vec<f64> = bb_res
+            .bench
+            .draws_constrained
+            .iter()
+            .map(|d| d[col])
+            .collect();
+        let mean_n = nat_vals.iter().sum::<f64>() / (nat_vals.len() as f64);
+        let mean_b = bb_vals.iter().sum::<f64>() / (bb_vals.len() as f64);
+        let sd_n = (nat_vals.iter().map(|x| (x - mean_n).powi(2)).sum::<f64>()
+            / ((nat_vals.len() - 1) as f64))
+            .sqrt();
+        let sd_b = (bb_vals.iter().map(|x| (x - mean_b).powi(2)).sum::<f64>()
+            / ((bb_vals.len() - 1) as f64))
+            .sqrt();
+        assert!(
+            (mean_n - mean_b).abs() < 0.30 * sd_b.max(1e-4),
+            "param {} mean mismatch: native={mean_n:.5} vs bb={mean_b:.5} (sd={sd_b:.5})",
+            nat_res.bench.param_names[col]
+        );
+        assert!(
+            (sd_n - sd_b).abs() < 0.30 * sd_b.max(1e-4),
+            "param {} sd mismatch: native={sd_n:.5} vs bb={sd_b:.5}",
+            nat_res.bench.param_names[col]
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn negative_control_inconsistent_residual_density_and_overlapping_slots_fail_closed() {
+    use numenomics_cascade::cascade::engine::schur::SchurCollapseSpec;
+    use numenomics_cascade::cascade::engine::{CascadeConfig, run_cascade_with_model};
+    use numenomics_cascade::target::FnTarget;
+    use numenomics_ir::{DensityAuditProvenance, LiftLevel};
+    use numenomics_model::{Outcome, Posterior};
+
+    // 1. Overlapping or duplicate eliminated/core coordinate slots must be rejected fail-closed.
+    assert!(
+        SchurCollapseSpec::new(
+            6,
+            vec![0, 1, 2, 3],
+            vec![3, 4, 5], // overlaps on slot 3
+            vec![(0, 0), (1, 1), (2, 2), (3, 3)],
+            vec![0, 0, 0, 0],
+            1,
+            vec![1],
+            1,
+            0,
+        )
+        .is_none(),
+        "overlapping elim/core slots must fail closed"
+    );
+    assert!(
+        SchurCollapseSpec::new(
+            6,
+            vec![0, 1, 1, 2], // duplicate eliminated slot
+            vec![3, 4, 5],
+            vec![(0, 0), (1, 1), (2, 2), (3, 3)],
+            vec![0, 0, 0, 0],
+            1,
+            vec![1],
+            1,
+            0,
+        )
+        .is_none(),
+        "duplicate elim slots must fail closed"
+    );
+
+    // 2. Inconsistent residual density under `require_certified_lift = true` must fail closed:
+    //    Stage-0 / Layer-2 Schur must never activate when the oracle contradicts `ModelGraph`.
+    let src = r"
+model diamonds_neg[N, Kc](Xc: real[N, Kc], Y: real[N]) {
+    b: real[Kc] ~ normal(0, 1)
+    Intercept ~ student_t(3, 8, 10)
+    sigma: positive ~ half_student_t(3, 10)
+    mu = Intercept + Xc @ b
+    plate i in N {
+        observe Y[i] ~ normal(mu[i], sigma)
+    }
+}
+";
+    let (n, kc) = (60_usize, 6_usize);
+    let xc: Vec<Vec<f64>> = (0..n)
+        .map(|i| {
+            (0..kc)
+                .map(|j| (((i * (j + 2) + j * 5) as f64) * 0.21).sin())
+                .collect()
+        })
+        .collect();
+    let y: Vec<f64> = (0..n)
+        .map(|i| 7.8 + 0.2 * ((i as f64) * 0.3).cos())
+        .collect();
+    let data = json!({ "N": n, "Kc": kc, "Xc": xc, "Y": y });
+    let sess = NativeCascadeSession::open_num_source(
+        src,
+        Some("diamonds_neg"),
+        &data,
+        CascadeRegime::FullNative,
+    )
+    .expect("open diamonds_neg");
+    let mg = sess.model_graph().expect("ModelGraph");
+    assert_eq!(mg.lift_level, LiftLevel::L2);
+    assert_eq!(
+        mg.density_audit_provenance(false),
+        DensityAuditProvenance::DirectFromGraph
+    );
+
+    let post_a = std::sync::Arc::clone(sess.posterior());
+    let post_b = std::sync::Arc::clone(sess.posterior());
+    let dim = sess.reduced_dim();
+    // Perturb the oracle residual density with an extra quadratic term on core coord `Intercept`
+    // (`-0.5 * (x[kc] - 2.0)^2`) so it disagrees with `mg.graph`.
+    let perturbed_target = FnTarget::new(
+        dim,
+        move |x: &[f64]| {
+            let mut g = vec![0.0; dim];
+            match post_a.evaluator().value_grad(x, &mut g) {
+                Outcome::Finite(lp) => lp - 0.5 * (x[kc] - 2.0).powi(2),
+                _ => f64::NEG_INFINITY,
+            }
+        },
+        move |x: &[f64], g: &mut [f64]| {
+            if let Outcome::Finite(lp) = post_b.evaluator().value_grad(x, g) {
+                g[kc] -= x[kc] - 2.0;
+                lp - 0.5 * (x[kc] - 2.0).powi(2)
+            } else {
+                g.fill(0.0);
+                f64::NEG_INFINITY
+            }
+        },
+    );
+    let cfg = CascadeConfig {
+        seed: 11,
+        n_chains: 2,
+        draws_per_chain: 40,
+        parallel_chains: false,
+        require_certified_lift: true,
+        ..CascadeConfig::default()
+    };
+    let out = run_cascade_with_model(&perturbed_target, Some(mg), &cfg);
+    assert!(!out.abstained, "fail-closed fallback should still sample");
+    assert!(
+        !out.diagnostics.compiled_density_active,
+        "inconsistent residual density must not activate compiled density"
+    );
+    assert!(
+        !out.diagnostics.whitebox_active,
+        "inconsistent residual density must not activate whitebox transforms"
+    );
+    assert_eq!(
+        out.diagnostics.whitebox_schur_eliminated, 0,
+        "inconsistent residual density must not eliminate any Schur coordinates"
+    );
+
+    // 3. Unsupported distribution modifier (`| trunc`) still degrades to L1 / Unverified
+    //    and stays fail-closed under `require_certified_lift = true`.
+    let trunc_src = r"
+model diamonds_trunc[N, Kc](Xc: real[N, Kc], Y: real[N]) {
+    b: real[Kc] ~ normal(0, 1)
+    Intercept ~ student_t(3, 8, 10)
+    sigma: positive ~ normal(0, 10) | trunc(0.01, 50.0)
+    mu = Intercept + Xc @ b
+    plate i in N {
+        observe Y[i] ~ normal(mu[i], sigma)
+    }
+}
+";
+    let trunc_sess = NativeCascadeSession::open_num_source(
+        trunc_src,
+        Some("diamonds_trunc"),
+        &data,
+        CascadeRegime::FullNative,
+    )
+    .expect("open diamonds_trunc");
+    let trunc_mg = trunc_sess.model_graph().expect("trunc ModelGraph");
+    assert_eq!(trunc_mg.lift_level, LiftLevel::L1);
+    assert_eq!(
+        trunc_mg.density_audit_provenance(false),
+        DensityAuditProvenance::Unverified
+    );
+    assert!(trunc_mg.compile_density().is_err());
+}
