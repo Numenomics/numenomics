@@ -34,6 +34,12 @@ const MAX_OOD_BANK_SIZE: usize = 512;
 const DEFENSIVE_U_DF: f64 = 5.0;
 /// Scale multiplier for the whitened `u`-space defensive prior floor.
 const DEFENSIVE_U_SCALE: f64 = 1.5;
+/// Minimum held-out selection-split NLL improvement (nats/obs) required for the discrete
+/// pairwise-interaction candidate to replace the baseline linear-ridge encoder.
+const INTERACTION_MIN_NLL_MARGIN: f64 = 0.02;
+/// Minimum paired one-sided z-score (`mean_gain / se_gain`) on the held-out selection split
+/// so noise-only and linear controls never flip the untouched baseline encoder.
+const INTERACTION_PAIRED_SE_Z: f64 = 1.5;
 
 /// Configuration for fitting a [`PrismArtifact`].
 ///
@@ -543,39 +549,61 @@ impl Prism {
         let (sel_u, sel_log_jac) = transform_rows_to_u(&support, &sel_th, n_sel)?;
 
         let tr_y = gather_rows(train_y, d_y, &tr_idx);
-        let (encoder, tr_s) =
+        let (base_encoder, base_tr_s) =
             PrismEncoder::fit_dense_with_train_summaries(&tr_y, n_tr, d_y, &tr_u, d_theta)?;
-        let s_dim = encoder.summary_dim();
+        let base_sel_s = encode_dense_indexed(&base_encoder, train_y, d_y, &sel_idx)?;
 
-        let mut sel_s = vec![0.0; n_sel * s_dim];
-        for (i, &orig) in sel_idx.iter().enumerate() {
-            encoder.encode_dense_into(
-                &train_y[orig * d_y..(orig + 1) * d_y],
-                &mut sel_s[i * s_dim..(i + 1) * s_dim],
-            )?;
-        }
-        let mut cal_s = vec![0.0; n_cal * s_dim];
-        for (i, &orig) in cal_idx.iter().enumerate() {
-            encoder.encode_dense_into(
-                &train_y[orig * d_y..(orig + 1) * d_y],
-                &mut cal_s[i * s_dim..(i + 1) * s_dim],
-            )?;
-        }
-
-        fit_portfolio_from_splits(
-            support,
-            encoder,
-            &tr_s,
+        let base_cand = fit_portfolio_candidate(
+            &support,
+            &base_encoder,
+            &base_tr_s,
             &tr_u,
             n_tr,
-            &sel_s,
+            &base_sel_s,
             &sel_u,
             &sel_log_jac,
+            n_sel,
+            config,
+        )?;
+
+        // For high-dimensional all-discrete dense observations (d_y > 16), evaluate a separate
+        // train-only pairwise-interaction candidate encoder gated strictly on the 15% selection
+        // split with an explicit positive-margin safeguard. Calibration stays untouched.
+        let (chosen_encoder, chosen_tr_s, chosen_sel_s, chosen_cand) = if base_encoder
+            .is_all_discrete_compressed()
+            && let Some(selected) = try_select_discrete_interaction_candidate(
+                &support,
+                &tr_y,
+                n_tr,
+                d_y,
+                &tr_u,
+                d_theta,
+                train_y,
+                &sel_idx,
+                &sel_u,
+                &sel_log_jac,
+                &base_cand,
+                config,
+            )? {
+            selected
+        } else {
+            (base_encoder, base_tr_s, base_sel_s, base_cand)
+        };
+
+        let cal_s = encode_dense_indexed(&chosen_encoder, train_y, d_y, &cal_idx)?;
+
+        finalize_portfolio_artifact(
+            support,
+            chosen_encoder,
+            &chosen_tr_s,
+            n_tr,
+            &chosen_sel_s,
             n_sel,
             &cal_s,
             &cal_th,
             n_cal,
             n_total,
+            chosen_cand,
             config,
         )
     }
@@ -688,9 +716,9 @@ impl Prism {
             )?;
         }
 
-        fit_portfolio_from_splits(
-            support,
-            encoder,
+        let selected = fit_portfolio_candidate(
+            &support,
+            &encoder,
             &tr_s,
             &tr_u,
             n_tr,
@@ -698,11 +726,12 @@ impl Prism {
             &sel_u,
             &sel_log_jac,
             n_sel,
-            &cal_s,
-            &cal_th,
-            n_cal,
-            n_total,
             config,
+        )?;
+
+        finalize_portfolio_artifact(
+            support, encoder, &tr_s, n_tr, &sel_s, n_sel, &cal_s, &cal_th, n_cal, n_total,
+            selected, config,
         )
     }
 }
@@ -747,6 +776,23 @@ fn gather_rows(data: &[f64], dim: usize, indices: &[usize]) -> Vec<f64> {
     out
 }
 
+fn encode_dense_indexed(
+    encoder: &PrismEncoder,
+    data: &[f64],
+    d_y: usize,
+    indices: &[usize],
+) -> Result<Vec<f64>, SbiError> {
+    let s_dim = encoder.summary_dim();
+    let mut out = vec![0.0; indices.len() * s_dim];
+    for (i, &orig) in indices.iter().enumerate() {
+        encoder.encode_dense_into(
+            &data[orig * d_y..(orig + 1) * d_y],
+            &mut out[i * s_dim..(i + 1) * s_dim],
+        )?;
+    }
+    Ok(out)
+}
+
 fn transform_rows_to_u(
     support: &SupportTransform,
     thetas: &[f64],
@@ -762,11 +808,142 @@ fn transform_rows_to_u(
     Ok((us, log_jacs))
 }
 
-/// Core 3-way portfolio trainer, EM stacker, and held-out calibrator.
+struct SelectedPortfolioCandidate {
+    active_members: Vec<PrismMember>,
+    active_weights: Vec<f64>,
+    active_names: Vec<String>,
+    candidate_selection_nlls: Vec<(String, f64)>,
+    nll_opt: f64,
+    em_sel_lps: Vec<f64>,
+    stacked_selection_nll: f64,
+    stacked_sel_lps: Vec<f64>,
+    selection_energy_score: f64,
+    failed_candidates: Vec<(String, String)>,
+}
+
+fn eval_stacked_sel_lps(sel_lps: &[Vec<f64>], weights: &[f64]) -> Vec<f64> {
+    let m_tot = sel_lps.len();
+    let n_sel = sel_lps.first().map_or(0, Vec::len);
+    let log_w: Vec<f64> = weights
+        .iter()
+        .map(|&v| if v > 0.0 { v.ln() } else { f64::NEG_INFINITY })
+        .collect();
+    let mut terms = vec![f64::NEG_INFINITY; m_tot];
+    let mut out = Vec::with_capacity(n_sel);
+    for i in 0..n_sel {
+        for m in 0..m_tot {
+            terms[m] = if weights[m] > 0.0 {
+                log_w[m] + sel_lps[m][i]
+            } else {
+                f64::NEG_INFINITY
+            };
+        }
+        out.push(log_sum_exp(&terms));
+    }
+    out
+}
+
+fn paired_log_score_clears_margin(base_lps: &[f64], cand_lps: &[f64]) -> bool {
+    let n = base_lps.len();
+    if n == 0 || cand_lps.len() != n || !cand_lps.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    if !base_lps.iter().all(|v| v.is_finite()) {
+        return true;
+    }
+    let inv_n = 1.0 / (n as f64);
+    let mut sum_d = 0.0;
+    for i in 0..n {
+        sum_d += cand_lps[i] - base_lps[i];
+    }
+    let mean_d = sum_d * inv_n;
+    if !mean_d.is_finite() || mean_d < INTERACTION_MIN_NLL_MARGIN {
+        return false;
+    }
+    if n < 2 {
+        return true;
+    }
+    let mut var_d = 0.0;
+    for i in 0..n {
+        let diff = (cand_lps[i] - base_lps[i]) - mean_d;
+        var_d += diff * diff;
+    }
+    let se_d = (var_d / (((n - 1) * n) as f64)).sqrt();
+    mean_d > INTERACTION_PAIRED_SE_Z * se_d
+}
+
+/// Positive-margin safeguard gating the discrete pairwise-interaction candidate on the untouched
+/// 15% selection split. Requires a genuine improvement in both pure EM log-score stacking and the
+/// final energy-refined portfolio, exceeding both the absolute nat margin and paired SE threshold.
+fn interaction_candidate_clears_margin(
+    base: &SelectedPortfolioCandidate,
+    cand: &SelectedPortfolioCandidate,
+) -> bool {
+    if !cand.nll_opt.is_finite() || !cand.stacked_selection_nll.is_finite() {
+        return false;
+    }
+    if !base.nll_opt.is_finite() || !base.stacked_selection_nll.is_finite() {
+        return true;
+    }
+    let em_gain = base.nll_opt - cand.nll_opt;
+    let stacked_gain = base.stacked_selection_nll - cand.stacked_selection_nll;
+    em_gain >= INTERACTION_MIN_NLL_MARGIN
+        && stacked_gain >= INTERACTION_MIN_NLL_MARGIN
+        && paired_log_score_clears_margin(&base.em_sel_lps, &cand.em_sel_lps)
+        && paired_log_score_clears_margin(&base.stacked_sel_lps, &cand.stacked_sel_lps)
+}
+
+/// Fit and selection-gate the discrete pairwise-interaction candidate encoder on `(train, sel)`
+/// strictly without touching the calibration split. Returns `Some(...)` only when train-only
+/// pair screening finds informative pairs and the resulting portfolio clears the positive-margin
+/// safeguard over `base_cand` on the 15% selection split.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn try_select_discrete_interaction_candidate(
+    support: &SupportTransform,
+    tr_y: &[f64],
+    n_tr: usize,
+    d_y: usize,
+    tr_u: &[f64],
+    d_theta: usize,
+    train_y: &[f64],
+    sel_idx: &[usize],
+    sel_u: &[f64],
+    sel_log_jac: &[f64],
+    base_cand: &SelectedPortfolioCandidate,
+    config: &PrismConfig,
+) -> Result<Option<(PrismEncoder, Vec<f64>, Vec<f64>, SelectedPortfolioCandidate)>, SbiError> {
+    let Some((int_encoder, int_tr_s)) =
+        PrismEncoder::fit_dense_discrete_interaction_with_train_summaries(
+            tr_y, n_tr, d_y, tr_u, d_theta,
+        )?
+    else {
+        return Ok(None);
+    };
+    let int_sel_s = encode_dense_indexed(&int_encoder, train_y, d_y, sel_idx)?;
+    let int_cand = fit_portfolio_candidate(
+        support,
+        &int_encoder,
+        &int_tr_s,
+        tr_u,
+        n_tr,
+        &int_sel_s,
+        sel_u,
+        sel_log_jac,
+        sel_idx.len(),
+        config,
+    )?;
+    if interaction_candidate_clears_margin(base_cand, &int_cand) {
+        Ok(Some((int_encoder, int_tr_s, int_sel_s, int_cand)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Core 2-split portfolio trainer and EM stacker (strictly Train + Selection; never touches Calibration).
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn fit_portfolio_from_splits(
-    support: SupportTransform,
-    encoder: PrismEncoder,
+fn fit_portfolio_candidate(
+    support: &SupportTransform,
+    encoder: &PrismEncoder,
     tr_s: &[f64],
     tr_u: &[f64],
     n_tr: usize,
@@ -774,12 +951,8 @@ fn fit_portfolio_from_splits(
     sel_u: &[f64],
     sel_log_jac: &[f64],
     n_sel: usize,
-    cal_s: &[f64],
-    cal_th: &[f64],
-    n_cal: usize,
-    n_total: usize,
     config: &PrismConfig,
-) -> Result<PrismArtifact, SbiError> {
+) -> Result<SelectedPortfolioCandidate, SbiError> {
     let d_theta = support.dim();
     let s_dim = encoder.summary_dim();
 
@@ -1010,10 +1183,11 @@ fn fit_portfolio_from_splits(
     // 50 monotone EM steps on Selection split with defensive floor & < 1e-3 pruning,
     // followed by Energy-Score-aligned convex simplex refinement bounded within 0.05 nats of NLL_opt.
     let (w_nll, nll_opt) = em_stack_selection(&sel_lps, prior_idx, defensive_floor, 1e-3);
+    let em_sel_lps = eval_stacked_sel_lps(&sel_lps, &w_nll);
     let (raw_weights, stacked_selection_nll, selection_energy_score) =
         refine_weights_energy_constrained(
             &candidates,
-            &support,
+            support,
             sel_s,
             sel_u,
             n_sel,
@@ -1026,6 +1200,7 @@ fn fit_portfolio_from_splits(
             defensive_floor,
             config.seed,
         );
+    let stacked_sel_lps = eval_stacked_sel_lps(&sel_lps, &raw_weights);
 
     let mut active_members = Vec::new();
     let mut active_weights = Vec::new();
@@ -1037,6 +1212,49 @@ fn fit_portfolio_from_splits(
             active_weights.push(w);
         }
     }
+
+    Ok(SelectedPortfolioCandidate {
+        active_members,
+        active_weights,
+        active_names,
+        candidate_selection_nlls,
+        nll_opt,
+        em_sel_lps,
+        stacked_selection_nll,
+        stacked_sel_lps,
+        selection_energy_score,
+        failed_candidates,
+    })
+}
+
+/// Freeze OOD thresholds on Selection split and calibrate strictly on untouched Calibration split.
+#[allow(clippy::too_many_arguments)]
+fn finalize_portfolio_artifact(
+    support: SupportTransform,
+    encoder: PrismEncoder,
+    tr_s: &[f64],
+    n_tr: usize,
+    sel_s: &[f64],
+    n_sel: usize,
+    cal_s: &[f64],
+    cal_th: &[f64],
+    n_cal: usize,
+    n_total: usize,
+    selected: SelectedPortfolioCandidate,
+    config: &PrismConfig,
+) -> Result<PrismArtifact, SbiError> {
+    let d_theta = support.dim();
+    let s_dim = encoder.summary_dim();
+    let SelectedPortfolioCandidate {
+        active_members,
+        active_weights,
+        active_names,
+        candidate_selection_nlls,
+        stacked_selection_nll,
+        selection_energy_score,
+        failed_candidates,
+        ..
+    } = selected;
     let log_weights: Vec<f64> = active_weights.iter().map(|&w| w.ln()).collect();
 
     // Build compact OOD reference summary bank from train split and freeze OOD threshold
@@ -2510,5 +2728,321 @@ impl ExternalProposalAdapter for ConditionedPrism<'_> {
 
     fn trained_prior_log_prob(&self, _theta: &[f64]) -> Option<f64> {
         None
+    }
+}
+
+#[cfg(test)]
+mod discrete_interaction_tests {
+    use numenomics_core::rng::{PhaseDomain, Substream};
+
+    use super::*;
+
+    fn fit_baseline_only_dense(
+        train_y: &[f64],
+        n_total: usize,
+        d_y: usize,
+        train_theta: &[f64],
+        d_theta: usize,
+        config: &PrismConfig,
+    ) -> PrismArtifact {
+        let (tr_idx, sel_idx, cal_idx) =
+            build_three_way_split(n_total, config.seed).expect("split");
+        let n_tr = tr_idx.len();
+        let n_sel = sel_idx.len();
+        let n_cal = cal_idx.len();
+
+        let tr_th = gather_rows(train_theta, d_theta, &tr_idx);
+        let sel_th = gather_rows(train_theta, d_theta, &sel_idx);
+        let cal_th = gather_rows(train_theta, d_theta, &cal_idx);
+
+        let support = SupportTransform::fit(vec![ParamSupport::Unbounded; d_theta], &tr_th, n_tr)
+            .expect("support");
+        let (tr_u, _) = transform_rows_to_u(&support, &tr_th, n_tr).expect("tr_u");
+        let (sel_u, sel_log_jac) = transform_rows_to_u(&support, &sel_th, n_sel).expect("sel_u");
+        let tr_y = gather_rows(train_y, d_y, &tr_idx);
+        let (encoder, tr_s) =
+            PrismEncoder::fit_dense_with_train_summaries(&tr_y, n_tr, d_y, &tr_u, d_theta)
+                .expect("base enc");
+        let sel_s = encode_dense_indexed(&encoder, train_y, d_y, &sel_idx).expect("sel_s");
+        let cal_s = encode_dense_indexed(&encoder, train_y, d_y, &cal_idx).expect("cal_s");
+        let cand = fit_portfolio_candidate(
+            &support,
+            &encoder,
+            &tr_s,
+            &tr_u,
+            n_tr,
+            &sel_s,
+            &sel_u,
+            &sel_log_jac,
+            n_sel,
+            config,
+        )
+        .expect("base cand");
+        finalize_portfolio_artifact(
+            support, encoder, &tr_s, n_tr, &sel_s, n_sel, &cal_s, &cal_th, n_cal, n_total, cand,
+            config,
+        )
+        .expect("base art")
+    }
+
+    fn eval_held_out(
+        art: &PrismArtifact,
+        test_y: &[f64],
+        test_th: &[f64],
+        n_test: usize,
+        d_y: usize,
+        d_theta: usize,
+        seed: u64,
+    ) -> (f64, f64, f64) {
+        let mut lp_sum = 0.0;
+        let mut es_sum = 0.0;
+        let mut cov_hits = 0_usize;
+        let mut rng = Substream::new(seed, PhaseDomain::Production, 90, 0);
+        for i in 0..n_test {
+            let cond = art
+                .condition_dense(&test_y[i * d_y..(i + 1) * d_y])
+                .expect("cond");
+            let th = &test_th[i * d_theta..(i + 1) * d_theta];
+            lp_sum += cond.log_prob(th).expect("lp");
+            let (draws, _) = cond.sample(16, &mut rng).expect("sample");
+            es_sum += compute_energy_score(&draws, th);
+            if cond.in_conformal_hpd_set(th).expect("hpd") {
+                cov_hits += 1;
+            }
+        }
+        let n_f = n_test as f64;
+        (lp_sum / n_f, es_sum / n_f, (cov_hits as f64) / n_f)
+    }
+
+    #[test]
+    fn discrete_interaction_gating_leaves_calibration_split_strictly_untouched() {
+        let n_total = 256;
+        let d_y = 24;
+        let seed = 7401_u64;
+        let mut rng = Substream::new(seed, PhaseDomain::Pilot, 75, 0);
+        let mut ys = Vec::with_capacity(n_total * d_y);
+        let mut ths = Vec::with_capacity(n_total);
+        for _ in 0..n_total {
+            let b0: f64 = if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 };
+            let b1: f64 = if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 };
+            ys.push(b0);
+            ys.push(b1);
+            for _ in 2..d_y {
+                ys.push(if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 });
+            }
+            let lbl = if (b0 - b1).abs() < 0.5 { 1.0 } else { -1.0 };
+            ths.push(lbl + 0.4 * rng.normal_f64());
+        }
+
+        let (_, _, cal_idx) = build_three_way_split(n_total, seed).expect("split");
+        let mut ys_perturbed = ys.clone();
+        let mut ths_perturbed = ths.clone();
+        for &c in &cal_idx {
+            // Flip bits and perturb theta ONLY on the 10% calibration split.
+            ys_perturbed[c * d_y] = 1.0 - ys_perturbed[c * d_y];
+            ths_perturbed[c] = -ths_perturbed[c] + 3.0;
+        }
+
+        let cfg = PrismConfig {
+            max_epochs: Some(12),
+            hidden_dim: Some(16),
+            batch_size: 32,
+            mdn_components: 2,
+            flow_blocks: 2,
+            cm_charts: 2,
+            cm_residual_blocks: 1,
+            seed,
+            ..PrismConfig::default()
+        };
+        let art_a = Prism::fit_dense(&ys, n_total, d_y, &ths, 1, None, &cfg).expect("art_a");
+        let art_b = Prism::fit_dense(&ys_perturbed, n_total, d_y, &ths_perturbed, 1, None, &cfg)
+            .expect("art_b");
+
+        // Interaction candidate must have been chosen on both.
+        assert!(art_a.encoder().dense_explicit_pairs().contains(&(0, 1)));
+        // Encoder, stacked members, stacking weights, selection NLL, and frozen OOD threshold
+        // must be bit-identical despite perturbing the entire calibration split!
+        assert_eq!(art_a.encoder(), art_b.encoder());
+        assert_eq!(art_a.members(), art_b.members());
+        assert_eq!(art_a.weights(), art_b.weights());
+        assert_eq!(
+            art_a.summary().stacked_selection_nll.to_bits(),
+            art_b.summary().stacked_selection_nll.to_bits()
+        );
+        assert_eq!(
+            art_a.summary().calibration.ood_q95_threshold.to_bits(),
+            art_b.summary().calibration.ood_q95_threshold.to_bits()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn paired_baseline_vs_gated_interaction_parity_glm_and_noise_benchmarks() {
+        let cfg = PrismConfig {
+            max_epochs: Some(18),
+            hidden_dim: Some(24),
+            batch_size: 32,
+            mdn_components: 3,
+            flow_blocks: 2,
+            cm_charts: 2,
+            cm_residual_blocks: 1,
+            seed: 7501,
+            ..PrismConfig::default()
+        };
+        let n_total = 320;
+        let n_test = 128;
+        let sigma = 0.45;
+
+        // 1. 17-bit and 24-bit parity (balanced 4-block and i.i.d.) vs untouched baseline.
+        for d_y in [17_usize, 24] {
+            for balanced in [true, false] {
+                let mut rng = Substream::new(
+                    7510 + (d_y as u64) * 10 + u64::from(balanced),
+                    PhaseDomain::Pilot,
+                    76,
+                    0,
+                );
+                let mut tr_y = Vec::with_capacity(n_total * d_y);
+                let mut tr_th = Vec::with_capacity(n_total);
+                if balanced {
+                    let combos = [(0.0_f64, 0.0_f64), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)];
+                    for _ in 0..(n_total / 4) {
+                        let nuisance: Vec<f64> = (2..d_y)
+                            .map(|_| if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 })
+                            .collect();
+                        for &(b0, b1) in &combos {
+                            tr_y.push(b0);
+                            tr_y.push(b1);
+                            tr_y.extend_from_slice(&nuisance);
+                            let lbl = if (b0 - b1).abs() < 0.5 { 1.0 } else { -1.0 };
+                            tr_th.push(lbl + sigma * rng.normal_f64());
+                        }
+                    }
+                } else {
+                    for _ in 0..n_total {
+                        let b0: f64 = if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 };
+                        let b1: f64 = if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 };
+                        tr_y.push(b0);
+                        tr_y.push(b1);
+                        for _ in 2..d_y {
+                            tr_y.push(if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 });
+                        }
+                        let lbl = if (b0 - b1).abs() < 0.5 { 1.0 } else { -1.0 };
+                        tr_th.push(lbl + sigma * rng.normal_f64());
+                    }
+                }
+                let mut te_y = Vec::with_capacity(n_test * d_y);
+                let mut te_th = Vec::with_capacity(n_test);
+                for _ in 0..n_test {
+                    let b0: f64 = if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 };
+                    let b1: f64 = if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 };
+                    te_y.push(b0);
+                    te_y.push(b1);
+                    for _ in 2..d_y {
+                        te_y.push(if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 });
+                    }
+                    let lbl = if (b0 - b1).abs() < 0.5 { 1.0 } else { -1.0 };
+                    te_th.push(lbl + sigma * rng.normal_f64());
+                }
+
+                let base = fit_baseline_only_dense(&tr_y, n_total, d_y, &tr_th, 1, &cfg);
+                let gated = Prism::fit_dense(&tr_y, n_total, d_y, &tr_th, 1, None, &cfg)
+                    .expect("gated parity");
+                let (b_lp, b_es, _b_cov) = eval_held_out(&base, &te_y, &te_th, n_test, d_y, 1, 801);
+                let (g_lp, g_es, g_cov) = eval_held_out(&gated, &te_y, &te_th, n_test, d_y, 1, 801);
+                assert!(
+                    g_lp > b_lp + 0.35,
+                    "parity d_y={d_y} balanced={balanced}: gated lp ({g_lp:.4}) must beat base ({b_lp:.4}) by >0.35 nats"
+                );
+                assert!(
+                    g_es < b_es - 0.15,
+                    "parity d_y={d_y} balanced={balanced}: gated es ({g_es:.4}) must beat base ({b_es:.4})"
+                );
+                assert!(
+                    g_cov >= 0.75,
+                    "parity d_y={d_y} balanced={balanced}: gated conformal coverage too low ({g_cov:.3})"
+                );
+            }
+        }
+
+        // 2. bernoulli_glm_raw (d_y=100, d_theta=10): bit-exact zero regression vs baseline.
+        {
+            let d_y = 100;
+            let d_th = 10;
+            let n_glm = 320;
+            let mut rng = Substream::new(7590, PhaseDomain::Pilot, 77, 0);
+            let mut design = vec![0.0; d_y * d_th];
+            for v in &mut design {
+                *v = 0.45 * rng.normal_f64();
+            }
+            let sample_glm = |n: usize, r: &mut Substream| -> (Vec<f64>, Vec<f64>) {
+                let mut ys = Vec::with_capacity(n * d_y);
+                let mut ths = Vec::with_capacity(n * d_th);
+                for _ in 0..n {
+                    let mut th = [0.0; 10];
+                    for v in &mut th {
+                        *v = r.normal_f64();
+                    }
+                    ths.extend_from_slice(&th);
+                    for j in 0..d_y {
+                        let mut eta = 0.0;
+                        for k in 0..d_th {
+                            eta += design[j * d_th + k] * th[k];
+                        }
+                        let p = 1.0 / (1.0 + (-eta).exp());
+                        ys.push(if r.uniform_f64() < p { 1.0 } else { 0.0 });
+                    }
+                }
+                (ys, ths)
+            };
+            let (tr_y, tr_th) = sample_glm(n_glm, &mut rng);
+            let (te_y, te_th) = sample_glm(n_test, &mut rng);
+            let base = fit_baseline_only_dense(&tr_y, n_glm, d_y, &tr_th, d_th, &cfg);
+            let gated = Prism::fit_dense(&tr_y, n_glm, d_y, &tr_th, d_th, None, &cfg)
+                .expect("gated glm100");
+            let (b_lp, b_es, b_cov) = eval_held_out(&base, &te_y, &te_th, n_test, d_y, d_th, 802);
+            let (g_lp, g_es, g_cov) = eval_held_out(&gated, &te_y, &te_th, n_test, d_y, d_th, 802);
+            assert_eq!(
+                gated, base,
+                "bernoulli_glm_raw must have bit-exact zero regression"
+            );
+            assert_eq!(g_lp.to_bits(), b_lp.to_bits());
+            assert_eq!(g_es.to_bits(), b_es.to_bits());
+            assert_eq!(g_cov.to_bits(), b_cov.to_bits());
+        }
+
+        // 3. Noise-only discrete control (d_y=24): bit-exact zero regression vs baseline.
+        {
+            let d_y = 24;
+            let mut rng = Substream::new(7599, PhaseDomain::Pilot, 78, 0);
+            let mut tr_y = Vec::with_capacity(n_total * d_y);
+            let mut tr_th = Vec::with_capacity(n_total);
+            for _ in 0..n_total {
+                tr_th.push(rng.normal_f64());
+                for _ in 0..d_y {
+                    tr_y.push(if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 });
+                }
+            }
+            let mut te_y = Vec::with_capacity(n_test * d_y);
+            let mut te_th = Vec::with_capacity(n_test);
+            for _ in 0..n_test {
+                te_th.push(rng.normal_f64());
+                for _ in 0..d_y {
+                    te_y.push(if rng.uniform_f64() < 0.5 { 1.0 } else { 0.0 });
+                }
+            }
+            let base = fit_baseline_only_dense(&tr_y, n_total, d_y, &tr_th, 1, &cfg);
+            let gated = Prism::fit_dense(&tr_y, n_total, d_y, &tr_th, 1, None, &cfg)
+                .expect("gated noise24");
+            let (b_lp, b_es, b_cov) = eval_held_out(&base, &te_y, &te_th, n_test, d_y, 1, 803);
+            let (g_lp, g_es, g_cov) = eval_held_out(&gated, &te_y, &te_th, n_test, d_y, 1, 803);
+            assert_eq!(
+                gated, base,
+                "noise-only discrete control must not flip baseline"
+            );
+            assert_eq!(g_lp.to_bits(), b_lp.to_bits());
+            assert_eq!(g_es.to_bits(), b_es.to_bits());
+            assert_eq!(g_cov.to_bits(), b_cov.to_bits());
+        }
     }
 }
