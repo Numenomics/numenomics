@@ -207,15 +207,20 @@ fn dynamic_block_r2d2m2_and_gdsem_pass_full_audit_plan_and_posterior_parity() {
 #[test]
 #[ignore = "release micro-benchmark: run with `cargo test --release -p numenomics-lower --test integration bench_dynamic_block -- --ignored --nocapture`"]
 fn bench_dynamic_block_uncollapsed_vs_collapsed() {
+    use numenomics_model::Outcome;
+    use std::time::Instant;
+
     let reg = ModuleRegistry::new();
-    let cfg = SampleConfig {
-        n_chains: 4,
-        n_warmup: 400,
-        n_draws: 400,
-        seed: 99,
+    let seeds = [11_u64, 22, 33, 44, 55, 66];
+    let min_ess = |out: &numenomics_lower::SampleOutput| -> f64 {
+        out.summaries
+            .iter()
+            .filter_map(|s| s.ess_bulk)
+            .fold(f64::INFINITY, f64::min)
     };
 
-    // Benchmark 1: `gdsem_heteroscedastic` (G1=12, G2=10, Obs=80 => 39D -> 17D)
+    // 1. Default-vs-default 6-seed benchmark on `gdsem_heteroscedastic` (G1=12, G2=10, N=80)
+    //    comparing default `origin/main` (`with_dynamic_block(false)`) vs `DynamicBlock` (default).
     let m_gd = compile_source(
         GDSEM_HETEROSCEDASTIC_NUM,
         &reg,
@@ -223,74 +228,140 @@ fn bench_dynamic_block_uncollapsed_vs_collapsed() {
     )
     .expect("compile gdsem");
     let data_gd = make_gdsem_data(12, 10, 80);
-    let post_gd_c = ReducedPosterior::bind(
-        compile_plan(&m_gd, CompileOptions::default()).unwrap(),
-        &data_gd,
-    )
-    .unwrap();
-    let post_gd_u = ReducedPosterior::bind(compile_black_box(&m_gd).unwrap(), &data_gd).unwrap();
-
-    let out_gd_u = sample_posterior(&post_gd_u, &cfg, "gdsem_uncollapsed").unwrap();
-    let out_gd_c = sample_posterior(&post_gd_c, &cfg, "gdsem_collapsed").unwrap();
-
-    let min_ess = |out: &numenomics_lower::SampleOutput| -> f64 {
-        out.summaries
+    let plan_gd_base =
+        compile_plan(&m_gd, CompileOptions::default().with_dynamic_block(false)).unwrap();
+    let plan_gd_db = compile_plan(&m_gd, CompileOptions::default()).unwrap();
+    assert!(
+        plan_gd_db
+            .non_centerings
             .iter()
-            .filter_map(|s| s.ess_bulk)
-            .fold(f64::INFINITY, f64::min)
-    };
-    let ess_u = min_ess(&out_gd_u);
-    let ess_c = min_ess(&out_gd_c);
-    let ess_s_u = ess_u / (out_gd_u.sample_ms.max(1) as f64 / 1000.0);
-    let ess_s_c = ess_c / (out_gd_c.sample_ms.max(1) as f64 / 1000.0);
+            .any(|nc| nc.centered_name == "eta_s")
+    );
+    let post_gd_base = ReducedPosterior::bind(plan_gd_base, &data_gd).unwrap();
+    let post_gd_db = ReducedPosterior::bind(plan_gd_db, &data_gd).unwrap();
+
+    println!("\n[BENCH 6-seed default-vs-default: gdsem_heteroscedastic (G1=12,G2=10,N=80)]");
+    let mut base_ess_s = Vec::new();
+    let mut db_ess_s = Vec::new();
+    let mut base_divs = 0usize;
+    let mut db_divs = 0usize;
+    for &seed in &seeds {
+        let cfg = SampleConfig {
+            n_chains: 4,
+            n_warmup: 400,
+            n_draws: 400,
+            seed,
+        };
+        let out_b = sample_posterior(&post_gd_base, &cfg, "gdsem_base").unwrap();
+        let out_d = sample_posterior(&post_gd_db, &cfg, "gdsem_db").unwrap();
+        let eb = min_ess(&out_b) / (out_b.sample_ms.max(1) as f64 / 1000.0);
+        let ed = min_ess(&out_d) / (out_d.sample_ms.max(1) as f64 / 1000.0);
+        base_ess_s.push(eb);
+        db_ess_s.push(ed);
+        base_divs += out_b.divergences;
+        db_divs += out_d.divergences;
+        println!(
+            "  seed={seed}: base({}D)={}ms divs={} minESS/s={eb:.1} | DynamicBlock({}D)={}ms divs={} minESS/s={ed:.1} ({:.2}x)",
+            out_b.reduced_dim,
+            out_b.sample_ms,
+            out_b.divergences,
+            out_d.reduced_dim,
+            out_d.sample_ms,
+            out_d.divergences,
+            ed / eb.max(1e-9),
+        );
+    }
+    let avg_b = base_ess_s.iter().sum::<f64>() / seeds.len() as f64;
+    let avg_d = db_ess_s.iter().sum::<f64>() / seeds.len() as f64;
     println!(
-        "\n[BENCH gdsem_heteroscedastic (G1=12,G2=10,N=80)]\n  \
-         uncollapsed ({}D): {} ms, divs={}, minESS={:.1}, minESS/s={:.1}\n  \
-         DynamicBlock ({}D): {} ms, divs={}, minESS={:.1}, minESS/s={:.1} ({:.2}x minESS/s)",
-        out_gd_u.reduced_dim,
-        out_gd_u.sample_ms,
-        out_gd_u.divergences,
-        ess_u,
-        ess_s_u,
-        out_gd_c.reduced_dim,
-        out_gd_c.sample_ms,
-        out_gd_c.divergences,
-        ess_c,
-        ess_s_c,
-        ess_s_c / ess_s_u.max(1e-9),
+        "  MEAN: base divs={base_divs} minESS/s={avg_b:.1} | DynamicBlock divs={db_divs} minESS/s={avg_d:.1} ({:.2}x)",
+        avg_d / avg_b.max(1e-9)
     );
 
-    // Benchmark 2: `r2d2m2_multilevel` (K=6, J1=15, J2=12, Obs=80 => 43D -> 10D)
+    // 2. Default-vs-default 6-seed benchmark on `r2d2m2_multilevel` (K=6, J1=15, J2=12, N=80)
     let m_r2 = compile_source(R2D2M2_MULTILEVEL_NUM, &reg, Some("r2d2m2_multilevel"))
         .expect("compile r2d2m2");
     let data_r2 = make_r2d2m2_data(6, 15, 12, 80);
-    let post_r2_c = ReducedPosterior::bind(
+    let post_r2_base = ReducedPosterior::bind(
+        compile_plan(&m_r2, CompileOptions::default().with_dynamic_block(false)).unwrap(),
+        &data_r2,
+    )
+    .unwrap();
+    let post_r2_db = ReducedPosterior::bind(
         compile_plan(&m_r2, CompileOptions::default()).unwrap(),
         &data_r2,
     )
     .unwrap();
-    let post_r2_u = ReducedPosterior::bind(compile_black_box(&m_r2).unwrap(), &data_r2).unwrap();
 
-    let out_r2_u = sample_posterior(&post_r2_u, &cfg, "r2d2m2_uncollapsed").unwrap();
-    let out_r2_c = sample_posterior(&post_r2_c, &cfg, "r2d2m2_collapsed").unwrap();
-    let ess_r2_u = min_ess(&out_r2_u);
-    let ess_r2_c = min_ess(&out_r2_c);
-    let ess_s_r2_u = ess_r2_u / (out_r2_u.sample_ms.max(1) as f64 / 1000.0);
-    let ess_s_r2_c = ess_r2_c / (out_r2_c.sample_ms.max(1) as f64 / 1000.0);
+    println!("\n[BENCH 6-seed default-vs-default: r2d2m2_multilevel (K=6,J1=15,J2=12,N=80)]");
+    let mut r2_b = Vec::new();
+    let mut r2_d = Vec::new();
+    for &seed in &seeds {
+        let cfg = SampleConfig {
+            n_chains: 4,
+            n_warmup: 400,
+            n_draws: 400,
+            seed,
+        };
+        let out_b = sample_posterior(&post_r2_base, &cfg, "r2_base").unwrap();
+        let out_d = sample_posterior(&post_r2_db, &cfg, "r2_db").unwrap();
+        let eb = min_ess(&out_b) / (out_b.sample_ms.max(1) as f64 / 1000.0);
+        let ed = min_ess(&out_d) / (out_d.sample_ms.max(1) as f64 / 1000.0);
+        r2_b.push(eb);
+        r2_d.push(ed);
+        println!(
+            "  seed={seed}: base({}D)={}ms divs={} minESS/s={eb:.1} | DynamicBlock({}D)={}ms divs={} minESS/s={ed:.1} ({:.2}x)",
+            out_b.reduced_dim,
+            out_b.sample_ms,
+            out_b.divergences,
+            out_d.reduced_dim,
+            out_d.sample_ms,
+            out_d.divergences,
+            ed / eb.max(1e-9),
+        );
+    }
+    let avg_r2_b = r2_b.iter().sum::<f64>() / seeds.len() as f64;
+    let avg_r2_d = r2_d.iter().sum::<f64>() / seeds.len() as f64;
     println!(
-        "[BENCH r2d2m2_multilevel (K=6,J1=15,J2=12,N=80)]\n  \
-         uncollapsed ({}D): {} ms, divs={}, minESS={:.1}, minESS/s={:.1}\n  \
-         DynamicBlock ({}D): {} ms, divs={}, minESS={:.1}, minESS/s={:.1} ({:.2}x minESS/s)\n",
-        out_r2_u.reduced_dim,
-        out_r2_u.sample_ms,
-        out_r2_u.divergences,
-        ess_r2_u,
-        ess_s_r2_u,
-        out_r2_c.reduced_dim,
-        out_r2_c.sample_ms,
-        out_r2_c.divergences,
-        ess_r2_c,
-        ess_s_r2_c,
-        ess_s_r2_c / ess_s_r2_u.max(1e-9),
+        "  MEAN: base minESS/s={avg_r2_b:.1} | DynamicBlock minESS/s={avg_r2_d:.1} ({:.2}x)",
+        avg_r2_d / avg_r2_b.max(1e-9)
     );
+
+    // 3. Ridge regression B4 guard benchmark: K=20 N=500 and K=50 N=1000 (bind time + grad us).
+    let ridge_src = r"
+module bench.ridge
+model ridge[K, Obs](X: real[Obs, K], y: real[Obs]) {
+    a ~ normal(0.0, 2.0)
+    tau: positive ~ half_normal(1.0)
+    sigma: positive ~ exponential(1.0)
+    plate k in K { z[k] ~ normal(0.0, 1.0) }
+    beta = tau * z
+    plate i in Obs { observe y[i] ~ normal(a + dot(X[i], beta), sigma) }
+}
+";
+    let m_ridge = compile_source(ridge_src, &reg, Some("ridge")).unwrap();
+    for &(k, n) in &[(20_usize, 500_usize), (50_usize, 1000_usize)] {
+        let d = BoundData::new()
+            .with_dim("K", k)
+            .with_dim("Obs", n)
+            .with_reals("X", (0..n * k).map(|i| 0.3 * (i as f64).sin()).collect())
+            .with_reals("y", (0..n).map(|i| 0.5 * (i as f64).cos()).collect());
+        let t0 = Instant::now();
+        let plan = compile_plan(&m_ridge, CompileOptions::default()).unwrap();
+        assert!(plan.dynamic_block_eliminations.is_empty());
+        let post = ReducedPosterior::bind(plan, &d).unwrap();
+        let bind_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let q = vec![0.1; post.layout().total_dim];
+        let mut g = vec![0.0; q.len()];
+        let mut eval = post.evaluator();
+        let iters = 2000_usize;
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            assert!(matches!(eval.value_grad(&q, &mut g), Outcome::Finite(_)));
+        }
+        let grad_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        println!(
+            "\n[BENCH Ridge K={k}, N={n}]: bind={bind_ms:.2} ms, val_grad={grad_us:.2} us (DynamicBlock declined cleanly)"
+        );
+    }
 }

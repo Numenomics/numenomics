@@ -8123,6 +8123,162 @@ impl LowerCtx<'_> {
             }
 
             let obs_bound = &bound.obs_data[obs_idx];
+            // Fast O(a_nnz) hoisted sufficient-statistics path: when `obs_sd`, `offset`, and
+            // every `term.scale` are invariant across `obs_dim` and each observation term targets
+            // a distinct eliminated variable, hoist `G = A_data^T A_data`, `A_data^T y`,
+            // `A_data^T 1`, `sum(y)`, `sum(y^2)` in pure `f64` once at bind time so IR size is
+            // strictly `O(a_nnz)` (completely independent of `N`).
+            let terms_disjoint_vars = {
+                let mut seen = BTreeSet::new();
+                obs.terms.iter().all(|t| seen.insert(t.var_idx))
+            };
+            let hoistable = terms_disjoint_vars
+                && !expr_uses_plate(self.density, obs.obs_sd, obs.obs_dim, 0)
+                && obs
+                    .offset
+                    .is_none_or(|off| !expr_uses_plate(self.density, off, obs.obs_dim, 0))
+                && obs.terms.iter().all(|t| {
+                    t.scale
+                        .is_none_or(|s| !expr_uses_plate(self.density, s, obs.obs_dim, 0))
+                });
+
+            if hoistable {
+                let sigma_expr = self.lower_expr(obs.obs_sd)?.as_scalar()?.clone();
+                let sigma_b = self.builder.bind(&sigma_expr)?;
+                let w = self
+                    .builder
+                    .bind(&(Expr::c(1.0) / (sigma_b.clone() * sigma_b.clone())))?;
+                let offset_b = match obs.offset {
+                    Some(off) => {
+                        let e = self.lower_expr(off)?.as_scalar()?.clone();
+                        Some(self.builder.bind(&e)?)
+                    }
+                    None => None,
+                };
+
+                #[allow(clippy::cast_precision_loss)]
+                let n_f64 = obs_count as f64;
+                let sum_y: f64 = y_raw.iter().sum();
+                let sum_y2: f64 = y_raw.iter().map(|&yi| yi * yi).sum();
+                let resid_sq = match &offset_b {
+                    None => Expr::c(sum_y2),
+                    Some(off) => {
+                        Expr::c(sum_y2) - Expr::c(2.0 * sum_y) * off.clone()
+                            + Expr::c(n_f64) * off.clone() * off.clone()
+                    }
+                };
+                base_terms.push(
+                    Expr::c(-n_f64 * HALF_LN_2PI)
+                        - Expr::c(n_f64) * sigma_b.ln()
+                        - Expr::c(0.5) * w.clone() * resid_sq,
+                );
+
+                // Per-coordinate dynamic scale `coord_scale[p]` (bound once per coordinate).
+                let mut coord_scale: Vec<Option<Expr>> = vec![None; dim];
+                for (t_idx, term) in obs.terms.iter().enumerate() {
+                    let &(_, v_off, v_len) = &bound.vars[term.var_idx];
+                    let raw_scale = match term.scale {
+                        Some(s_expr) => self.lower_expr(s_expr)?.as_scalar()?.clone(),
+                        None => Expr::c(1.0),
+                    };
+                    let outer_scale = if term.negate {
+                        self.builder.bind(&(-raw_scale))?
+                    } else {
+                        self.builder.bind(&raw_scale)?
+                    };
+                    let pcs = per_coord_vecs[t_idx].as_deref();
+                    for k in 0..v_len {
+                        let p = bound.perm_inv[v_off + k];
+                        let sc = match pcs {
+                            Some(pv) => {
+                                self.builder.bind(&(outer_scale.clone() * pv[k].clone()))?
+                            }
+                            None => outer_scale.clone(),
+                        };
+                        coord_scale[p] = Some(sc);
+                    }
+                }
+
+                // Accumulate pure-f64 sufficient statistics over `i in 0..obs_count`.
+                let mut stat_c = vec![0.0_f64; dim];
+                let mut stat_cy = vec![0.0_f64; dim];
+                let mut stat_g = vec![0.0_f64; a_nnz];
+                let mut row_f64: Vec<(usize, f64)> = Vec::new();
+                for (i, &yi) in y_raw.iter().enumerate() {
+                    row_f64.clear();
+                    for (t_idx, term) in obs.terms.iter().enumerate() {
+                        let &(_, v_off, v_len) = &bound.vars[term.var_idx];
+                        match &obs_bound.term_data[t_idx] {
+                            BoundDynamicTermData::DirectPlate => {
+                                row_f64.push((bound.perm_inv[v_off + i], 1.0));
+                            }
+                            BoundDynamicTermData::IndexedMap(idx_vec) => {
+                                row_f64.push((bound.perm_inv[v_off + idx_vec[i]], 1.0));
+                            }
+                            BoundDynamicTermData::MatVecDot(x_row_major) => {
+                                let row_start = i * v_len;
+                                for k in 0..v_len {
+                                    let x_ik = x_row_major[row_start + k];
+                                    if x_ik != 0.0 {
+                                        row_f64.push((bound.perm_inv[v_off + k], x_ik));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    row_f64.sort_unstable_by_key(|&(p, _)| p);
+                    for (idx_a, &(pa, ca)) in row_f64.iter().enumerate() {
+                        stat_c[pa] += ca;
+                        stat_cy[pa] += ca * yi;
+                        let diag_slot = bound
+                            .plan
+                            .find_a_slot(pa, pa)
+                            .ok_or_else(|| format!("missing diagonal slot ({pa}, {pa})"))?;
+                        stat_g[diag_slot] += ca * ca;
+                        for &(pb, cb) in &row_f64[(idx_a + 1)..] {
+                            let slot = bound
+                                .plan
+                                .find_a_slot(pb, pa)
+                                .ok_or_else(|| format!("missing lower slot ({pb}, {pa})"))?;
+                            stat_g[slot] += ca * cb;
+                        }
+                    }
+                }
+
+                // Emit O(dim) linear terms and O(a_nnz) precision terms.
+                for p in 0..dim {
+                    if stat_c[p] == 0.0 && stat_cy[p] == 0.0 {
+                        continue;
+                    }
+                    let Some(ref sc) = coord_scale[p] else {
+                        continue;
+                    };
+                    let rhs = match &offset_b {
+                        None => Expr::c(stat_cy[p]),
+                        Some(off) => Expr::c(stat_cy[p]) - off.clone() * Expr::c(stat_c[p]),
+                    };
+                    b_terms[p].push(w.clone() * sc.clone() * rhs);
+                }
+                for col in 0..dim {
+                    let Some(ref sc_c) = coord_scale[col] else {
+                        continue;
+                    };
+                    let w_sc_c = self.builder.bind(&(w.clone() * sc_c.clone()))?;
+                    for slot in bound.plan.a_col_ptr()[col]..bound.plan.a_col_ptr()[col + 1] {
+                        let g_val = stat_g[slot];
+                        if g_val == 0.0 {
+                            continue;
+                        }
+                        let row = bound.plan.a_row_idx()[slot];
+                        let Some(ref sc_r) = coord_scale[row] else {
+                            continue;
+                        };
+                        q_terms[slot].push(w_sc_c.clone() * sc_r.clone() * Expr::c(g_val));
+                    }
+                }
+                continue;
+            }
+
             let prev_idx = self.plate_indices.get(&obs.obs_dim).copied();
             for (i, &yi) in y_raw.iter().enumerate() {
                 self.plate_indices.insert(obs.obs_dim, i);
@@ -8244,6 +8400,46 @@ impl LowerCtx<'_> {
         let total = base + marg;
         self.builder.add_log_density(&total)?;
         Ok(())
+    }
+}
+
+fn expr_uses_plate(
+    d: &Density<numenomics_model::Constrained>,
+    expr: ExprId,
+    plate: DimId,
+    depth: usize,
+) -> bool {
+    if depth > 32 {
+        return true;
+    }
+    let Some(node) = d.exprs.get(expr) else {
+        return true;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::PlateIndex(dim),
+            ..
+        } => *dim == plate,
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => d
+            .deterministic_vars
+            .iter()
+            .find(|v| v.id == *vid)
+            .and_then(|v| v.init)
+            .is_some_and(|init| expr_uses_plate(d, init, plate, depth + 1)),
+        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+            .iter()
+            .any(|&a| expr_uses_plate(d, a, plate, depth + 1)),
+        ExprKind::Gather { source, index, .. } => {
+            expr_uses_plate(d, *source, plate, depth + 1)
+                || expr_uses_plate(d, *index, plate, depth + 1)
+        }
+        ExprKind::Contract { inputs, .. } => inputs
+            .iter()
+            .any(|&(e, _)| expr_uses_plate(d, e, plate, depth + 1)),
+        _ => false,
     }
 }
 

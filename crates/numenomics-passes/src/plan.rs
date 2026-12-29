@@ -4,9 +4,7 @@ use crate::dense_gp::{
     DenseGpAnalysis, DenseGpCertDecline, DenseGpElimination, collect_dense_gp_referenced_vars,
     dense_gp_bindable_in_density, dense_gp_decline_decisions, eliminate_dense_gp,
 };
-use crate::dynamic_block::{
-    DynamicBlockElimination, collect_dynamic_block_referenced_vars, eliminate_dynamic_block,
-};
+use crate::dynamic_block::{DynamicBlockElimination, eliminate_dynamic_block};
 use crate::fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
 use crate::hmm_marginal::{HmmMarginalElimination, eliminate_hmm_marginal};
 use crate::logquad::{
@@ -64,6 +62,9 @@ pub struct CompileOptions {
     /// `DecisionStatus::Refused` diagnostics. Set to `false` (or use [`compile_black_box`])
     /// to disable Pass 4 dense GP elimination altogether.
     pub enable_dense_gp: bool,
+    /// Enables certified Pass 4 dynamic sparse Gaussian block marginalization
+    /// (`Numenomics/pudding#153`, `Cascade.Transforms.DynamicBlock` + Takahashi VJP).
+    pub enable_dynamic_block: bool,
 }
 
 impl Default for CompileOptions {
@@ -72,6 +73,7 @@ impl Default for CompileOptions {
             optimize: 6,
             certified: true,
             enable_dense_gp: true,
+            enable_dynamic_block: true,
         }
     }
 }
@@ -81,6 +83,13 @@ impl CompileOptions {
     #[must_use]
     pub const fn with_dense_gp(mut self, enable: bool) -> Self {
         self.enable_dense_gp = enable;
+        self
+    }
+
+    /// Returns a copy of these options with [`Self::enable_dynamic_block`] set.
+    #[must_use]
+    pub const fn with_dynamic_block(mut self, enable: bool) -> Self {
+        self.enable_dynamic_block = enable;
         self
     }
 }
@@ -469,6 +478,7 @@ pub fn compile_black_box(model: &Model) -> Result<CompiledPlan, PassError> {
             optimize: 0,
             certified: true,
             enable_dense_gp: false,
+            enable_dynamic_block: false,
         },
         true,
     )
@@ -614,11 +624,13 @@ fn compile_with_passes(
             dense_gp_cert_declines = cert_declines;
             decisions.extend(decline_decisions);
         }
-        while let Some(db) = eliminate_dynamic_block(&current)? {
-            opts.admit(&db.rewrite, &db.certificate)?;
-            decisions.push(db.rewrite.explain.clone());
-            current = db.rewrite.post.clone();
-            dynamic_block_eliminations.push(db);
+        if opts.enable_dynamic_block {
+            while let Some(db) = eliminate_dynamic_block(&current)? {
+                opts.admit(&db.rewrite, &db.certificate)?;
+                decisions.push(db.rewrite.explain.clone());
+                current = db.rewrite.post.clone();
+                dynamic_block_eliminations.push(db);
+            }
         }
         decisions.extend(skipped_logquad_decisions(&current));
     }
@@ -730,33 +742,6 @@ fn compile_with_passes(
                                 gp.eliminated_name
                             ),
                             spans: gp.rewrite.explain.spans.clone(),
-                            predicted_cost: None,
-                        });
-                    }
-                }
-            }
-        }
-        for db in &dynamic_block_eliminations {
-            let mut db_refs = Vec::new();
-            collect_dynamic_block_referenced_vars(&current, db, &mut db_refs);
-            for vid in db_refs {
-                if !nc_done.contains(&vid) {
-                    nc_done.push(vid);
-                    if current.state_vars.iter().any(|v| {
-                        v.id == vid
-                            && v.ty.dtype == numenomics_model::Dtype::Real
-                            && v.ty.support == Support::Real
-                            && v.ty.dims.len() == 1
-                    }) && let Some(name) = lookup_var_name(&current, vid)
-                    {
-                        decisions.push(Decision {
-                            pass: 5,
-                            rule: RuleId::new("non_center_chart"),
-                            status: DecisionStatus::Skipped,
-                            reason: format!(
-                                "{name} referenced by Pass 4 dynamic block; kept in state_vars"
-                            ),
-                            spans: db.rewrite.explain.spans.clone(),
                             predicted_cost: None,
                         });
                     }
@@ -1431,9 +1416,20 @@ fn verify_dynamic_block_wrapper_matches_cert(
                 "missing from step pre-density".into(),
             ));
         };
+        let Some(pdim) = wv.plate_dim else {
+            return Err(CertError::InvalidDynamicBlock(
+                "DynamicBlockElimination expects 1D plate_dim".into(),
+            ));
+        };
+        let Some(pdim_name) = lookup_dim_name(step_pre, pdim) else {
+            return Err(CertError::InvalidDynamicBlock(
+                "plate_dim missing from step pre-density".into(),
+            ));
+        };
         if v.var_id != wv.var_id
             || v.name != name
-            || Some(v.plate_dim) != wv.plate_dim
+            || v.plate_dim != pdim
+            || v.plate_dim_name != pdim_name
             || v.prior_factor_id != wv.prior_factor_id
             || v.prior_mean != wv.prior_mean
             || v.prior_sd != wv.prior_sd
@@ -1446,9 +1442,26 @@ fn verify_dynamic_block_wrapper_matches_cert(
         }
     }
     for (o, wo) in db.obs_factors.iter().zip(&w.obs_factors) {
+        let Some(odim) = wo.obs_dim else {
+            return Err(CertError::InvalidDynamicBlock(
+                "DynamicBlockElimination expects 1D obs_dim".into(),
+            ));
+        };
+        let Some(odim_name) = lookup_dim_name(step_pre, odim) else {
+            return Err(CertError::InvalidDynamicBlock(
+                "obs_dim missing from step pre-density".into(),
+            ));
+        };
+        let Some(obs_var_name) = lookup_var_name(step_pre, wo.obs_var) else {
+            return Err(CertError::InvalidObsFactor(
+                "obs_var missing from step pre-density".into(),
+            ));
+        };
         if o.factor_id != wo.factor_id
-            || Some(o.obs_dim) != wo.obs_dim
+            || o.obs_dim != odim
+            || o.obs_dim_name != odim_name
             || o.obs_var != wo.obs_var
+            || o.obs_var_name != obs_var_name
             || o.obs_sd != wo.obs_sd
             || o.offset != wo.offset
             || o.terms.len() != wo.terms.len()

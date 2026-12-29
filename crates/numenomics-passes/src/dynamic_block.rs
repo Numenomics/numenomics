@@ -344,6 +344,23 @@ pub fn eliminate_dynamic_block(
     // dynamic heteroscedastic observation precision `G_g(θ)`). Static data-only designs with
     // scalar homoscedastic `sigma` (such as `diamonds` or static `sparse_crossed`) remain
     // available to native `ModelGraph` Schur / `LinearGaussian` hoisting.
+    //
+    // Likewise, decline single-variable homoscedastic dense `MatVecDot` regressions (standard
+    // Ridge/Horseshoe `y ~ normal(offset + dot(X[i], lam * z), sigma)`): native `ModelGraph`
+    // `LinearGaussian` hoisting + BLAS-3/spectral fast paths solve those in `O(K^3)` without
+    // emitting `O(N * K^2)` per-observation scalar expressions.
+    let single_homoscedastic_matvec = comp_var_ids.len() == 1
+        && comp_obs.len() == 1
+        && !(expr_has_plate_index(pre, comp_obs[0].obs_sd, comp_obs[0].obs_dim, 0)
+            && expr_uses_any_state_var(pre, comp_obs[0].obs_sd))
+        && comp_obs[0]
+            .terms
+            .iter()
+            .all(|t| matches!(t.access, DynamicBlockTermAccess::MatVecDot { .. }));
+    if single_homoscedastic_matvec {
+        return Ok(None);
+    }
+
     let is_dynamic = comp_var_ids.iter().any(|&vid| {
         let c = &cands[cand_by_id[&vid]];
         expr_has_plate_index(pre, c.prior_sd, c.plate_dim, 0)
@@ -571,7 +588,11 @@ pub fn eliminate_dynamic_block(
         post.content_hash(),
         CertWitness::DynamicBlock(witness),
     );
-    verify_certificate(pre, &post, &certificate)?;
+    // Fail-closed: if the trusted verifier declines this candidate, decline the optimization
+    // cleanly rather than aborting `compile_plan`.
+    if verify_certificate(pre, &post, &certificate).is_err() {
+        return Ok(None);
+    }
 
     let var_names = wrapper_vars
         .iter()
@@ -1006,6 +1027,7 @@ fn match_linear_leaf(
         let b_free = !active.iter().any(|&v| expr_uses_var(d, args[1], v));
         if a_free
             && !b_free
+            && expr_is_scalar_in_plate(d, args[0], obs_dim, 0)
             && let Some(access) = match_inner_access(d, args[1], obs_dim, cand, active, pruned_dets)
         {
             return Some(ParsedLinearTerm {
@@ -1017,6 +1039,7 @@ fn match_linear_leaf(
         }
         if b_free
             && !a_free
+            && expr_is_scalar_in_plate(d, args[1], obs_dim, 0)
             && let Some(access) = match_inner_access(d, args[0], obs_dim, cand, active, pruned_dets)
         {
             return Some(ParsedLinearTerm {
@@ -1039,10 +1062,12 @@ fn match_linear_leaf(
         {
             let scale_expr = if is_direct_var_ref(d, args[1], cand.var_id)
                 && !active.iter().any(|&v| expr_uses_var(d, args[0], v))
+                && expr_is_scalar_in_plate(d, args[0], obs_dim, 0)
             {
                 Some(args[0])
             } else if is_direct_var_ref(d, args[0], cand.var_id)
                 && !active.iter().any(|&v| expr_uses_var(d, args[1], v))
+                && expr_is_scalar_in_plate(d, args[1], obs_dim, 0)
             {
                 Some(args[1])
             } else {
@@ -1239,11 +1264,13 @@ fn match_scaled_vec(
     {
         if is_direct_var_ref(d, args[1], var_id)
             && !active.iter().any(|&v| expr_uses_var(d, args[0], v))
+            && !expr_has_any_plate_index(d, args[0], 0)
         {
             return Some(Some(args[0]));
         }
         if is_direct_var_ref(d, args[0], var_id)
             && !active.iter().any(|&v| expr_uses_var(d, args[1], v))
+            && !expr_has_any_plate_index(d, args[1], 0)
         {
             return Some(Some(args[1]));
         }
@@ -1331,33 +1358,128 @@ fn expr_has_plate_index(
     }
 }
 
-/// Collects surviving variables referenced by a [`DynamicBlockElimination`] so Pass 5 does not
-/// rename/non-center them underneath the block.
-pub(crate) fn collect_dynamic_block_referenced_vars(
-    d: &Density<Constrained>,
-    elim: &DynamicBlockElimination,
-    out: &mut Vec<VarId>,
-) {
-    for v in &elim.vars {
-        collect_expr_vars(d, v.prior_mean, out);
-        collect_expr_vars(d, v.prior_sd, out);
+fn expr_has_any_plate_index(d: &Density<Constrained>, expr: ExprId, depth: usize) -> bool {
+    if depth > 32 {
+        return true;
     }
-    for obs in &elim.obs_factors {
-        collect_expr_vars(d, obs.obs_sd, out);
-        if let Some(off) = obs.offset {
-            collect_expr_vars(d, off, out);
+    let Some(node) = d.exprs.get(expr) else {
+        return true;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::PlateIndex(_),
+            ..
+        } => true,
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => d
+            .deterministic_vars
+            .iter()
+            .find(|v| v.id == *vid)
+            .and_then(|v| v.init)
+            .is_some_and(|init| expr_has_any_plate_index(d, init, depth + 1)),
+        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+            .iter()
+            .any(|&a| expr_has_any_plate_index(d, a, depth + 1)),
+        ExprKind::Gather { source, index, .. } => {
+            expr_has_any_plate_index(d, *source, depth + 1)
+                || expr_has_any_plate_index(d, *index, depth + 1)
         }
-        for t in &obs.terms {
-            if let Some(s) = t.scale {
-                collect_expr_vars(d, s, out);
-            }
-            if let DynamicBlockTermAccess::MatVecDot {
-                per_coord_scale: Some(pcs),
-                ..
-            } = t.access
-            {
-                collect_expr_vars(d, pcs, out);
-            }
+        ExprKind::Contract { inputs, .. } => inputs
+            .iter()
+            .any(|&(e, _)| expr_has_any_plate_index(d, e, depth + 1)),
+        _ => false,
+    }
+}
+
+fn expr_rank(d: &Density<Constrained>, expr: ExprId, depth: usize) -> Option<usize> {
+    if depth > 32 {
+        return None;
+    }
+    let node = d.exprs.get(expr)?;
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::Const(_) | Atom::PlateIndex(_) | Atom::Fill { .. },
+            dims,
+        } => Some(dims.len()),
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => d
+            .state_vars
+            .iter()
+            .chain(&d.data_vars)
+            .chain(&d.deterministic_vars)
+            .find(|v| v.id == *vid)
+            .map(|v| v.ty.dims.len()),
+        ExprKind::Gather { source, index, .. } => {
+            let src_rank = expr_rank(d, *source, depth + 1)?;
+            let idx_rank = expr_rank(d, *index, depth + 1)?;
+            Some(src_rank.saturating_sub(1) + idx_rank)
         }
+        ExprKind::Map { args, .. } => {
+            let mut max_r = 0usize;
+            for &a in args {
+                max_r = max_r.max(expr_rank(d, a, depth + 1)?);
+            }
+            Some(max_r)
+        }
+        ExprKind::Contract { output, .. } => Some(output.len()),
+        _ => None,
+    }
+}
+
+fn expr_is_scalar_in_plate(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    obs_dim: DimId,
+    depth: usize,
+) -> bool {
+    if expr_rank(d, expr, depth) != Some(0) {
+        return false;
+    }
+    // Ensure any PlateIndex inside `expr` is strictly `obs_dim`.
+    expr_plate_indices_subset_of(d, expr, obs_dim, depth)
+}
+
+fn expr_plate_indices_subset_of(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    allowed: DimId,
+    depth: usize,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let Some(node) = d.exprs.get(expr) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::PlateIndex(dim),
+            ..
+        } => *dim == allowed,
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => d
+            .deterministic_vars
+            .iter()
+            .find(|v| v.id == *vid)
+            .and_then(|v| v.init)
+            .is_none_or(|init| expr_plate_indices_subset_of(d, init, allowed, depth + 1)),
+        ExprKind::Atom { .. } => true,
+        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+            .iter()
+            .all(|&a| expr_plate_indices_subset_of(d, a, allowed, depth + 1)),
+        ExprKind::Gather { source, index, .. } => {
+            expr_plate_indices_subset_of(d, *source, allowed, depth + 1)
+                && expr_plate_indices_subset_of(d, *index, allowed, depth + 1)
+        }
+        ExprKind::Contract { inputs, .. } => inputs
+            .iter()
+            .all(|&(e, _)| expr_plate_indices_subset_of(d, e, allowed, depth + 1)),
+        _ => false,
     }
 }

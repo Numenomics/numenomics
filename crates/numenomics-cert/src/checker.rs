@@ -4568,6 +4568,7 @@ fn verify_dynamic_block(
             "dynamic block requires at least one observation factor".into(),
         ));
     }
+    ensure_exprs_preserved(pre, post)?;
 
     // 1. Validate distinct eliminated state variables and their Gaussian priors.
     let mut elim_var_ids = Vec::with_capacity(w.eliminated_vars.len());
@@ -4760,14 +4761,20 @@ fn verify_dynamic_block(
             return Err(CertError::UnprovedPositiveDefiniteness(obs.obs_sd));
         }
         if let Some(off) = obs.offset {
+            if post.exprs.get(off).is_none() {
+                return Err(CertError::InvalidObsFactor(
+                    "witness offset expr not found in post.exprs".into(),
+                ));
+            }
             for &ev_id in &elim_var_ids {
-                if expr_refs_var(pre, off, ev_id) {
+                if expr_refs_var(post, off, ev_id) {
                     return Err(CertError::LeakedVariableReference(ev_id));
                 }
             }
         }
 
-        // Validate each declared linear term's structural types and freedom from eliminated vars.
+        // Validate each declared linear term's structural types, scalar/plate-free scale shapes,
+        // and freedom from eliminated vars.
         for term in &obs.terms {
             let Some(ev) = w.eliminated_vars.get(term.var_idx) else {
                 return Err(invalid("term.var_idx out of bounds".into()));
@@ -4777,6 +4784,12 @@ fn verify_dynamic_block(
                     if expr_refs_var(pre, s, ev_id) {
                         return Err(CertError::LeakedVariableReference(ev_id));
                     }
+                }
+                if !dynamic_expr_is_scalar_in_plate(pre, s, obs.obs_dim, 0) {
+                    return Err(invalid(
+                        "dynamic block term scale must evaluate to a scalar inside obs plate"
+                            .into(),
+                    ));
                 }
             }
             match term.access {
@@ -4835,6 +4848,12 @@ fn verify_dynamic_block(
                             if expr_refs_var(pre, pcs, ev_id) {
                                 return Err(CertError::LeakedVariableReference(ev_id));
                             }
+                        }
+                        if expr_has_free_plate_index(pre, pcs) {
+                            return Err(invalid(
+                                "MatVecDot per_coord_scale must not depend on free plate indices"
+                                    .into(),
+                            ));
                         }
                     }
                 }
@@ -4897,7 +4916,7 @@ fn verify_dynamic_block(
             Some(off_expr) => {
                 let mut expected_off_leaves = Vec::new();
                 decompose_dynamic_additive_leaves(
-                    pre,
+                    post,
                     off_expr,
                     &pruned_det_set,
                     false,
@@ -4918,7 +4937,7 @@ fn verify_dynamic_block(
                             .position(|(i, &(eneg, eexpr))| {
                                 !used[i]
                                     && eneg == lneg
-                                    && exprs_structurally_equal(pre, lexpr, eexpr, 0)
+                                    && exprs_structurally_equal(post, lexpr, eexpr, 0)
                             })
                     else {
                         return Err(CertError::InvalidObsFactor(
@@ -4995,7 +5014,6 @@ fn verify_dynamic_block(
         ));
     }
 
-    ensure_exprs_preserved(pre, post)?;
     ensure_fresh_factor_id(pre, w.marginal_factor_id, "marginal_factor_id")?;
     let surviving_pre: Vec<_> = pre
         .factors
@@ -5031,19 +5049,55 @@ fn verify_dynamic_block(
             "dynamic block marginal factor must be a Potential".into(),
         ));
     };
-    let is_kernel_call = |expr_id: ExprId, expected: &str| {
-        post.exprs.get(expr_id).is_some_and(
-            |node| matches!(&node.kind, ExprKind::Call { kernel, .. } if kernel.0 == expected),
-        )
+    let mut expected_args = Vec::new();
+    for ev in &w.eliminated_vars {
+        expected_args.push(ExpectedDynamicCallArg::ExactExpr(ev.prior_mean));
+        expected_args.push(ExpectedDynamicCallArg::ExactExpr(ev.prior_sd));
+    }
+    for obs in &w.obs_factors {
+        if let Some(off) = obs.offset {
+            expected_args.push(ExpectedDynamicCallArg::ExactExpr(off));
+        }
+        expected_args.push(ExpectedDynamicCallArg::ExactExpr(obs.obs_sd));
+        expected_args.push(ExpectedDynamicCallArg::ObsVarRef(obs.obs_var));
+        for term in &obs.terms {
+            if let Some(s) = term.scale {
+                expected_args.push(ExpectedDynamicCallArg::ExactExpr(s));
+            }
+            if let DynamicBlockTermAccess::MatVecDot {
+                per_coord_scale: Some(pcs),
+                ..
+            } = term.access
+            {
+                expected_args.push(ExpectedDynamicCallArg::ExactExpr(pcs));
+            }
+        }
+    }
+
+    let check_dynamic_call = |expr_id: ExprId, expected_kernel: &str| {
+        post.exprs.get(expr_id).is_some_and(|node| {
+            let ExprKind::Call { kernel, args } = &node.kind else {
+                return false;
+            };
+            if kernel.0 != expected_kernel || args.len() != expected_args.len() {
+                return false;
+            }
+            args.iter()
+                .zip(&expected_args)
+                .all(|(&arg, exp)| match *exp {
+                    ExpectedDynamicCallArg::ExactExpr(eid) => arg == eid,
+                    ExpectedDynamicCallArg::ObsVarRef(vid) => is_direct_var_ref(post, arg, vid),
+                })
+        })
     };
-    if !is_kernel_call(*marg_expr, KERNEL_DYNAMIC_BLOCK_MARGINAL) {
+    if !check_dynamic_call(*marg_expr, KERNEL_DYNAMIC_BLOCK_MARGINAL) {
         return Err(CertError::InvalidPostFactors(format!(
-            "marginal potential must call `{KERNEL_DYNAMIC_BLOCK_MARGINAL}`"
+            "marginal potential must call `{KERNEL_DYNAMIC_BLOCK_MARGINAL}` with canonical witness args"
         )));
     }
-    if !is_kernel_call(w.reconstruct_expr, KERNEL_DYNAMIC_BLOCK_RECONSTRUCT) {
+    if !check_dynamic_call(w.reconstruct_expr, KERNEL_DYNAMIC_BLOCK_RECONSTRUCT) {
         return Err(CertError::InvalidPostFactors(format!(
-            "reconstruct_expr must call `{KERNEL_DYNAMIC_BLOCK_RECONSTRUCT}`"
+            "reconstruct_expr must call `{KERNEL_DYNAMIC_BLOCK_RECONSTRUCT}` with canonical witness args"
         )));
     }
     for &ev_id in &elim_var_ids {
@@ -5054,6 +5108,71 @@ fn verify_dynamic_block(
     }
 
     Ok(())
+}
+
+enum ExpectedDynamicCallArg {
+    ExactExpr(ExprId),
+    ObsVarRef(VarId),
+}
+
+fn dynamic_expr_is_scalar_in_plate(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    obs_dim: Option<DimId>,
+    depth: usize,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let Some(dims) = dense_gp_expr_dims(d, expr) else {
+        return false;
+    };
+    if !dims.is_empty() {
+        return false;
+    }
+    // Also ensure any free PlateIndex inside `expr` matches `obs_dim` (never unbound).
+    dynamic_expr_plate_indices_subset(d, expr, obs_dim, depth)
+}
+
+fn dynamic_expr_plate_indices_subset(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    allowed: Option<DimId>,
+    depth: usize,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let Some(node) = d.exprs.get(expr) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::PlateIndex(dim),
+            ..
+        } => allowed == Some(*dim),
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => d
+            .deterministic_vars
+            .iter()
+            .find(|v| v.id == *vid)
+            .and_then(|v| v.init)
+            .is_none_or(|init| dynamic_expr_plate_indices_subset(d, init, allowed, depth + 1)),
+        ExprKind::Atom { .. } => true,
+        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+            .iter()
+            .all(|&a| dynamic_expr_plate_indices_subset(d, a, allowed, depth + 1)),
+        ExprKind::Gather { source, index, .. } => {
+            dynamic_expr_plate_indices_subset(d, *source, allowed, depth + 1)
+                && dynamic_expr_plate_indices_subset(d, *index, allowed, depth + 1)
+        }
+        ExprKind::Contract { inputs, .. } => inputs
+            .iter()
+            .all(|&(e, _)| dynamic_expr_plate_indices_subset(d, e, allowed, depth + 1)),
+        _ => false,
+    }
 }
 
 fn is_const_real_val(d: &Density<Constrained>, expr: ExprId, expected: f64) -> bool {

@@ -13,7 +13,11 @@
 //! 3. Fail-closed soundness negative controls: GDSEM latent-to-scale coupling, nonlinear mean,
 //!    bilinear latent product, non-Gaussian likelihood, and certificate wrapper tampering.
 
-#![allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+#![allow(
+    clippy::cast_lossless,
+    clippy::cast_precision_loss,
+    clippy::too_many_lines
+)]
 
 use numenomics_cert::{CertError, RULE_DYNAMIC_BLOCK_MARGINAL, THEOREM_DYNAMIC_BLOCK_MARGINAL};
 use numenomics_model::{Outcome, Posterior};
@@ -311,13 +315,12 @@ fn dynamic_block_gdsem_heteroscedastic_exact_log_z_takahashi_grad_and_reconstruc
     let db = &plan.dynamic_block_eliminations[0];
     let elim_names: Vec<&str> = db.vars.iter().map(|v| v.name.as_str()).collect();
     assert_eq!(elim_names, vec!["alpha", "gamma"]);
-    // Kept scale factor `eta_s` MUST remain in state_vars!
+    // B3: Pass 5 MUST still non-center `eta_s` (eliminating the scale funnel!).
     assert!(
-        plan.post_constrained
-            .state_vars
+        plan.non_centerings
             .iter()
-            .any(|v| v.name == "eta_s"),
-        "kept heteroscedastic scale factor `eta_s` must remain in state_vars"
+            .any(|nc| nc.centered_name == "eta_s"),
+        "Pass 5 must still non-center `eta_s` when Pass 4 DynamicBlock eliminates [alpha, gamma]"
     );
     plan.replay_certificates()
         .expect("DynamicBlock certificate must replay cleanly");
@@ -351,6 +354,7 @@ fn dynamic_block_gdsem_heteroscedastic_exact_log_z_takahashi_grad_and_reconstruc
         panic!("finite reduced lp");
     };
     let (_theta_vec, log_jac) = post.forward_transform(&q).expect("forward_transform");
+    let nc_log_jac = post.non_center_jacobian(&q).expect("non_center_jacobian");
     let draw0 = post.reconstruct(&q, 0).expect("reconstruct");
     let dim = post.dynamic_block_dim(0).expect("dim");
     assert_eq!(dim, g1_len + g2_len);
@@ -383,7 +387,7 @@ fn dynamic_block_gdsem_heteroscedastic_exact_log_z_takahashi_grad_and_reconstruc
         .as_finite()
         .expect("RefInterpreter");
     let lhs = lp_reduced + log_cond;
-    let rhs = lp_joint_ref + log_jac;
+    let rhs = lp_joint_ref + log_jac + nc_log_jac;
     assert!(
         (lhs - rhs).abs() < 1e-11 * (1.0 + rhs.abs()),
         "gdsem_heteroscedastic Bayes identity mismatch: lhs={lhs} rhs={rhs} diff={:.3e}",
@@ -477,4 +481,249 @@ model bilinear[G1, G2, Obs](g1: index[G1][Obs], g2: index[G2][Obs], y: real[Obs]
         p_tampered.replay_certificates(),
         Err(CertError::InvalidDynamicBlock(_))
     ));
+
+    // 5. B5 forgery control A: swapping `obs_var_name` on wrapper MUST fail closed.
+    let mut p_swapped_obs = compile_plan(&m_ok, CompileOptions::default()).expect("plan");
+    p_swapped_obs.dynamic_block_eliminations[0].obs_factors[0].obs_var_name = "forged_y".to_owned();
+    assert!(matches!(
+        p_swapped_obs.replay_certificates(),
+        Err(CertError::InvalidDynamicBlock(_))
+    ));
+
+    // 6. B5 forgery control B: resealing a DynamicBlock certificate with empty marginal call args
+    //    MUST be rejected by `verify_certificate`.
+    let p_clean = compile_plan(&m_ok, CompileOptions::default()).expect("plan");
+    let db_clean = &p_clean.dynamic_block_eliminations[0];
+    let mut forged_post = db_clean.rewrite.post.clone();
+    let numenomics_cert::CertWitness::DynamicBlock(w_clean) = &db_clean.certificate.witness else {
+        panic!("expected DynamicBlock witness");
+    };
+    let empty_call = forged_post.exprs.push(
+        numenomics_model::ExprKind::Call {
+            kernel: numenomics_model::KernelId::new(numenomics_cert::KERNEL_DYNAMIC_BLOCK_MARGINAL),
+            args: Vec::new(),
+        },
+        numenomics_model::SourceSpan::default(),
+    );
+    for f in &mut forged_post.factors {
+        if f.id == w_clean.marginal_factor_id
+            && let numenomics_model::FactorKind::Potential { expr, .. } = &mut f.kind
+        {
+            *expr = empty_call;
+        }
+    }
+    let forged_cert = numenomics_cert::RewriteCertificate::seal(
+        RULE_DYNAMIC_BLOCK_MARGINAL,
+        THEOREM_DYNAMIC_BLOCK_MARGINAL,
+        p_clean.pre_density.model_hash,
+        p_clean.pre_density.content_hash(),
+        forged_post.content_hash(),
+        db_clean.certificate.witness.clone(),
+    );
+    assert!(matches!(
+        numenomics_cert::verify_certificate(&p_clean.pre_density, &forged_post, &forged_cert),
+        Err(CertError::InvalidPostFactors(_))
+    ));
+}
+
+#[test]
+fn dynamic_block_b1_b2_b4_offsets_scale_shapes_and_cache_toggle_regressions() {
+    use numenomics_passes::PlanCache;
+    let reg = ModuleRegistry::new();
+
+    // B1: Multi-term & negated offset on GDSEM (`mu0 - b * t[i] + alpha[g1[i]] + gamma[g2[i]]`)
+    //     MUST certify, replay, bind, and match central FD to `< 1e-10`.
+    let gdsem_two_offsets = r"
+module b1.gdsem_two_offsets
+model gdsem_two_offsets[G1, G2, Obs](
+    g1: index[G1][Obs],
+    g2: index[G2][Obs],
+    t: real[Obs],
+    y: real[Obs],
+) {
+    mu0 ~ normal(0.0, 2.0)
+    beta_t ~ normal(0.0, 1.0)
+    tau_a: positive ~ half_normal(1.5)
+    tau_g2: positive ~ half_normal(1.0)
+    mu_s ~ normal(-0.2, 0.8)
+    tau_s: positive ~ half_normal(0.5)
+    plate j in G1 {
+        eta_s[j] ~ normal(mu_s, tau_s)
+        alpha[j] ~ normal(0.0, tau_a)
+    }
+    plate m in G2 {
+        gamma[m] ~ normal(0.0, tau_g2)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(-mu0 + beta_t * t[i] + alpha[g1[i]] + gamma[g2[i]], exp(eta_s[g1[i]]))
+    }
+}
+";
+    let m_gd2 = compile_source(gdsem_two_offsets, &reg, Some("gdsem_two_offsets")).unwrap();
+    let p_gd2 = compile_plan(&m_gd2, CompileOptions::default()).unwrap();
+    assert_eq!(p_gd2.dynamic_block_eliminations.len(), 1);
+    p_gd2
+        .replay_certificates()
+        .expect("B1 multi-term/negated offset must verify cleanly");
+    let data_gd2 = BoundData::new()
+        .with_dim("G1", 4)
+        .with_dim("G2", 3)
+        .with_dim("Obs", 16)
+        .with_indices("g1", &(0..16).map(|i| i % 4).collect::<Vec<_>>())
+        .with_indices("g2", &(0..16).map(|i| (i * 2 + 1) % 3).collect::<Vec<_>>())
+        .with_reals("t", (0..16).map(|i| 0.2 * (i as f64 - 7.5)).collect())
+        .with_reals("y", (0..16).map(|i| 0.4 * (i as f64).sin()).collect());
+    let post_gd2 = ReducedPosterior::bind(p_gd2, &data_gd2).expect("bind gdsem_two_offsets");
+    let q_gd2 = vec![0.1; post_gd2.layout().total_dim];
+    assert_fd_grad_parity(&post_gd2, &q_gd2, 1e-10, "gdsem_two_offsets");
+
+    // B1 + B4: Ridge with covariate, Ridge with `-a`, Horseshoe with covariate all compile
+    //          cleanly without error AND decline DynamicBlock (staying on fast ModelGraph path).
+    for (name, src) in [
+        (
+            "ridge_cov",
+            r"
+module b1.ridge_cov
+model ridge_cov[K, Obs](X: real[Obs, K], t: real[Obs], y: real[Obs]) {
+    a ~ normal(0.0, 2.0)
+    b ~ normal(0.0, 1.0)
+    tau: positive ~ half_normal(1.0)
+    sigma: positive ~ exponential(1.0)
+    plate k in K { z[k] ~ normal(0.0, 1.0) }
+    beta = tau * z
+    plate i in Obs { observe y[i] ~ normal(a + b * t[i] + dot(X[i], beta), sigma) }
+}
+",
+        ),
+        (
+            "ridge_neg_a",
+            r"
+module b1.ridge_neg_a
+model ridge_neg_a[K, Obs](X: real[Obs, K], y: real[Obs]) {
+    a ~ normal(0.0, 2.0)
+    tau: positive ~ half_normal(1.0)
+    sigma: positive ~ exponential(1.0)
+    plate k in K { z[k] ~ normal(0.0, 1.0) }
+    beta = tau * z
+    plate i in Obs { observe y[i] ~ normal(-a + dot(X[i], beta), sigma) }
+}
+",
+        ),
+        (
+            "horseshoe_cov",
+            r"
+module b1.horseshoe_cov
+model horseshoe_cov[K, Obs](X: real[Obs, K], t: real[Obs], y: real[Obs]) {
+    a ~ normal(0.0, 2.0)
+    b ~ normal(0.0, 1.0)
+    tau: positive ~ half_cauchy(1.0)
+    plate k in K {
+        lam[k]: positive ~ half_cauchy(1.0)
+        z[k] ~ normal(0.0, 1.0)
+    }
+    sigma: positive ~ exponential(1.0)
+    beta = (tau * lam) * z
+    plate i in Obs { observe y[i] ~ normal(a + b * t[i] + dot(X[i], beta), sigma) }
+}
+",
+        ),
+    ] {
+        let m = compile_source(src, &reg, Some(name)).expect(name);
+        let p = compile_plan(&m, CompileOptions::default()).expect(name);
+        assert!(
+            p.dynamic_block_eliminations.is_empty(),
+            "{name}: single-var homoscedastic MatVecDot must decline DynamicBlock (B4)"
+        );
+        let d = BoundData::new()
+            .with_dim("K", 4)
+            .with_dim("Obs", 12)
+            .with_reals("X", (0..48).map(|i| 0.3 * (i as f64).sin()).collect())
+            .with_reals("t", (0..12).map(|i| 0.1 * (i as f64)).collect())
+            .with_reals("y", (0..12).map(|i| 0.5 * (i as f64).cos()).collect());
+        let post = ReducedPosterior::bind(p, &d).expect(name);
+        let q = vec![0.1; post.layout().total_dim];
+        assert_fd_grad_parity(&post, &q, 1e-9, name);
+    }
+
+    // B2: Vector scale on gathered variable AND observation-indexed scale inside `dot`
+    //     MUST decline DynamicBlock cleanly and bind without error.
+    let vec_scale_gather = r"
+module b2.vec_scale_gather
+model vec_scale_gather[G, Obs](g: index[G][Obs], y: real[Obs]) {
+    sigma: positive ~ exponential(1.0)
+    plate j in G {
+        lam[j]: positive ~ half_normal(1.0)
+        z[j] ~ normal(0.0, 1.0)
+    }
+    u = lam * z
+    plate i in Obs { observe y[i] ~ normal(u[g[i]], sigma) }
+}
+";
+    let m_vs = compile_source(vec_scale_gather, &reg, Some("vec_scale_gather")).unwrap();
+    let p_vs = compile_plan(&m_vs, CompileOptions::default()).unwrap();
+    assert!(
+        p_vs.dynamic_block_eliminations.is_empty(),
+        "B2: vector scale on gathered variable must decline DynamicBlock"
+    );
+    let d_vs = BoundData::new()
+        .with_dim("G", 5)
+        .with_dim("Obs", 15)
+        .with_indices("g", &(0..15).map(|i| i % 5).collect::<Vec<_>>())
+        .with_reals("y", (0..15).map(|i| 0.2 * (i as f64)).collect());
+    let post_vs = ReducedPosterior::bind(p_vs, &d_vs).expect("bind vec_scale_gather");
+    assert_fd_grad_parity(
+        &post_vs,
+        &vec![0.1; post_vs.layout().total_dim],
+        1e-9,
+        "vec_scale_gather",
+    );
+
+    let obs_indexed_dot = r"
+module b2.obs_indexed_dot
+model obs_indexed_dot[K, G, Obs](
+    X: real[Obs, K],
+    g: index[G][Obs],
+    t: real[Obs],
+    y: real[Obs],
+) {
+    tau: positive ~ half_normal(1.0)
+    sigma: positive ~ exponential(1.0)
+    plate k in K { z[k] ~ normal(0.0, 1.0) }
+    plate j in G { u[j] ~ normal(0.0, 1.0) }
+    plate i in Obs {
+        observe y[i] ~ normal(dot(X[i], (tau * t[i]) * z) + tau * u[g[i]], sigma)
+    }
+}
+";
+    let m_oid = compile_source(obs_indexed_dot, &reg, Some("obs_indexed_dot")).unwrap();
+    let p_oid = compile_plan(&m_oid, CompileOptions::default()).unwrap();
+    // `z` must NOT be eliminated with an observation-indexed per_coord_scale; model must bind!
+    let d_oid = BoundData::new()
+        .with_dim("K", 3)
+        .with_dim("G", 4)
+        .with_dim("Obs", 12)
+        .with_reals("X", (0..36).map(|i| 0.3 * (i as f64).sin()).collect())
+        .with_indices("g", &(0..12).map(|i| i % 4).collect::<Vec<_>>())
+        .with_reals("t", (0..12).map(|i| 0.5 + 0.1 * (i as f64)).collect())
+        .with_reals("y", (0..12).map(|i| 0.4 * (i as f64).cos()).collect());
+    let post_oid = ReducedPosterior::bind(p_oid, &d_oid).expect("bind obs_indexed_dot");
+    assert_fd_grad_parity(
+        &post_oid,
+        &vec![0.1; post_oid.layout().total_dim],
+        1e-9,
+        "obs_indexed_dot",
+    );
+
+    // B4: `CompileOptions::with_dynamic_block(false)` toggles DynamicBlock and is keyed in PlanCache.
+    let m_r2 = compile_source(R2D2M2_MULTILEVEL_NUM, &reg, Some("r2d2m2_multilevel")).unwrap();
+    let mut cache = PlanCache::new();
+    let p_on = cache
+        .get_or_compile(&m_r2, CompileOptions::default())
+        .unwrap();
+    let p_off = cache
+        .get_or_compile(&m_r2, CompileOptions::default().with_dynamic_block(false))
+        .unwrap();
+    assert_eq!(p_on.dynamic_block_eliminations.len(), 1);
+    assert_eq!(p_off.dynamic_block_eliminations.len(), 0);
+    assert_eq!(cache.misses(), 2);
 }
