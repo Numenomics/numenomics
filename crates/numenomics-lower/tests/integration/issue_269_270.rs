@@ -5,11 +5,12 @@
 //! - `predict` draws observations inside their `| trunc(lo, hi)`.
 
 use numenomics_lower::{
-    DEFAULT_POWER_SCALE_ALPHA, NumFit, PredictData, SampleConfig, SampleOutput, attach_emits,
-    posterior_predict, power_scale_sensitivity, sample_posterior,
+    DEFAULT_POWER_SCALE_ALPHA, NumFit, PredictData, PriorPredictive, SampleConfig, SampleOutput,
+    attach_emits, posterior_predict, power_scale_sensitivity, sample_posterior,
 };
 use numenomics_model::Draw;
 use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
+use numenomics_ref::DataEnv;
 use numenomics_syntax::{ModuleRegistry, compile_source, format_source};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -393,4 +394,49 @@ fn predict_truncated_log_normal_inverts_overflowing_draws_and_guards_underflow()
             "{likelihood}: unexpected error: {err}"
         );
     }
+}
+
+#[test]
+fn prior_predictive_retries_boundary_underflow_on_vague_gamma_and_beta_priors() {
+    let reg = ModuleRegistry::new();
+    let empty = DataEnv::new();
+
+    // Vague `gamma(0.001, 0.001)` underflows `sample_gamma` to `0.0` ~50% of the time;
+    // `PriorPredictive` must treat that as a rejected attempt and succeed with 0/400 errors.
+    let gamma_model = compile_source(
+        "model m() { x: positive ~ gamma(0.001, 0.001) }\n",
+        &reg,
+        None,
+    )
+    .expect("compile gamma");
+    for seed in 0..400_u64 {
+        let sample = PriorPredictive
+            .sample(&gamma_model, &empty, seed)
+            .unwrap_or_else(|e| panic!("gamma(0.001, 0.001) failed on seed {seed}: {e}"));
+        let x = sample.params.reals["x"][0];
+        assert!(x.is_finite() && x > 0.0, "seed {seed}: invalid draw {x:?}");
+    }
+
+    // Vague `beta(0.01, 0.01)` rounds to `0.0`/`1.0` ~36% of the time; `PriorPredictive`
+    // must retry cleanly and succeed with 0/400 errors.
+    let beta_model = compile_source("model m() { p: unit ~ beta(0.01, 0.01) }\n", &reg, None)
+        .expect("compile beta");
+    for seed in 0..400_u64 {
+        let sample = PriorPredictive
+            .sample(&beta_model, &empty, seed)
+            .unwrap_or_else(|e| panic!("beta(0.01, 0.01) failed on seed {seed}: {e}"));
+        let p = sample.params.reals["p"][0];
+        assert!(
+            p.is_finite() && p > 0.0 && p < 1.0,
+            "seed {seed}: invalid draw {p:?}"
+        );
+    }
+
+    // Invalid parameters must still fail immediately with an error (not retry silently).
+    let bad_model = compile_source("model m() { x: positive ~ gamma(0.0, 1.0) }\n", &reg, None)
+        .expect("compile bad gamma");
+    let err = PriorPredictive
+        .sample(&bad_model, &empty, 1)
+        .expect_err("invalid gamma shape 0.0 must return Err");
+    assert!(err.contains("shape > 0"), "unexpected error: {err}");
 }

@@ -284,20 +284,33 @@ impl PriorPredictive {
                 if latent {
                     check_prior_event(var, *family, &target)?;
                 }
-                let sampled = sample_modified(
+                let untruncated = factor
+                    .modifier
+                    .as_ref()
+                    .and_then(DistModifier::trunc_bounds)
+                    .is_none();
+                let sampled = match sample_modified_checked(
                     *family,
                     &arg_tensors,
                     Some(&target.event_shape()),
                     factor,
                     &mut env,
                     rng,
-                )
-                .map_err(|e| {
-                    format!(
-                        "PriorPredictive sampling failed for {}: {e}",
-                        family.as_str()
-                    )
-                })?;
+                ) {
+                    Ok(draw) => draw,
+                    // For untruncated latent priors, a draw that rounds or underflows to a
+                    // support boundary (e.g. `gamma(0.001, 0.001)` -> `0.0` or
+                    // `beta(0.01, 0.01)` -> `0.0`/`1.0`/`NaN`) rejects the attempt so
+                    // `PriorPredictive::sample_counted` retries cleanly.
+                    Err(SampleError::Numerical(_)) if latent && untruncated => return Ok(None),
+                    Err(e) => {
+                        return Err(format!(
+                            "PriorPredictive sampling failed for {}: {}",
+                            family.as_str(),
+                            e.into_message()
+                        ));
+                    }
+                };
 
                 if indices.len() != sampled.len() {
                     return Err(format!(
@@ -642,14 +655,28 @@ pub(crate) fn sample_modified(
     env: &mut EffectEnv<'_>,
     rng: &mut Substream,
 ) -> Result<Vec<f64>, String> {
+    sample_modified_checked(family, args, event_shape, factor, env, rng)
+        .map_err(SampleError::into_message)
+}
+
+/// Like [`sample_modified`], preserving whether a failure came from invalid arguments/bounds or
+/// from numerical overflow/underflow/boundary rounding on valid parameters.
+pub(crate) fn sample_modified_checked(
+    family: DistFamily,
+    args: &[Tensor],
+    event_shape: Option<&[usize]>,
+    factor: &Factor,
+    env: &mut EffectEnv<'_>,
+    rng: &mut Substream,
+) -> Result<Vec<f64>, SampleError> {
     let Some(bounds) = factor
         .modifier
         .as_ref()
         .and_then(DistModifier::trunc_bounds)
     else {
-        return sample_dist(family, args, event_shape, rng, factor.span);
+        return sample_dist_checked(family, args, event_shape, rng, factor.span);
     };
-    let mut eval_bound = |expr: Option<ExprId>, which: &str| -> Result<Option<f64>, String> {
+    let mut eval_bound = |expr: Option<ExprId>, which: &str| -> Result<Option<f64>, SampleError> {
         let Some(e) = expr else {
             return Ok(None);
         };
@@ -657,12 +684,12 @@ pub(crate) fn sample_modified(
             .eval_expr(e)
             .and_then(|t| t.to_scalar(factor.span))
             .and_then(|s| s.as_f64(factor.span))
-            .map_err(outcome_to_string)?;
+            .map_err(|o| SampleError::Invalid(outcome_to_string(o)))?;
         if !value.is_finite() {
-            return Err(format!(
+            return Err(SampleError::Invalid(format!(
                 "non-finite {which} truncation bound in `{}`: {value}",
                 family.as_str()
-            ));
+            )));
         }
         Ok(Some(value))
     };
@@ -671,10 +698,10 @@ pub(crate) fn sample_modified(
     if let (Some(a), Some(b)) = (lo, hi)
         && a > b
     {
-        return Err(format!(
+        return Err(SampleError::Invalid(format!(
             "empty truncation interval `trunc({a}, {b})` in `{}`",
             family.as_str()
-        ));
+        )));
     }
     let in_interval = |v: f64| lo.is_none_or(|a| v >= a) && hi.is_none_or(|b| v <= b);
     let mut numerical_err: Option<String> = None;
@@ -686,7 +713,7 @@ pub(crate) fn sample_modified(
                     return Ok(draw);
                 }
             }
-            Err(SampleError::Invalid(e)) => return Err(e),
+            Err(SampleError::Invalid(e)) => return Err(SampleError::Invalid(e)),
             Err(SampleError::Numerical(e)) => {
                 numerical_err = Some(e);
                 if !inversion_tried {
@@ -694,7 +721,7 @@ pub(crate) fn sample_modified(
                     match sample_truncated_by_inversion(family, args, (lo, hi), rng, factor.span) {
                         InversionResult::Draw(draw) => return Ok(vec![draw]),
                         InversionResult::Unreachable => {
-                            return Err(numerical_err.unwrap_or_default());
+                            return Err(SampleError::Numerical(numerical_err.unwrap_or_default()));
                         }
                         InversionResult::Unsupported => {}
                     }
@@ -711,14 +738,14 @@ pub(crate) fn sample_modified(
         return Ok(vec![draw]);
     }
     if let Some(err) = numerical_err {
-        return Err(err);
+        return Err(SampleError::Numerical(err));
     }
     let fmt_bound = |b: Option<f64>| b.map_or_else(|| "_".to_owned(), |v| v.to_string());
-    Err(format!(
+    Err(SampleError::Numerical(format!(
         "none of {MAX_PRIOR_ATTEMPTS} draws lies inside `trunc({}, {})`",
         fmt_bound(lo),
         fmt_bound(hi),
-    ))
+    )))
 }
 
 /// Output of the [`PointwiseLogLik`] effect handler for PSIS-LOO / WAIC.

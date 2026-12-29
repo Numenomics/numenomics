@@ -2,9 +2,10 @@
 //! posterior predictive evaluation (including fresh draws for unseen `Set`-dim groups).
 
 use crate::cascade::{SampleConfig, SampleOutput, rhat_and_ess};
+use crate::dist_sample::SampleError;
 use crate::effects::{
-    EffectEnv, MAX_PRIOR_ATTEMPTS, outcome_to_string, root_var_id, sample_modified, shape_len,
-    try_eval_deterministics, var_shape,
+    EffectEnv, MAX_PRIOR_ATTEMPTS, outcome_to_string, root_var_id, sample_modified,
+    sample_modified_checked, shape_len, try_eval_deterministics, var_shape,
 };
 use crate::target::{Target, check_prior_event, element_bounds, is_exchangeable};
 use numenomics_core::rng::{PhaseDomain, Substream};
@@ -1031,16 +1032,34 @@ pub fn predict_with_kind(
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(outcome_to_string)?;
                 let shape = target.event_shape();
+                let untruncated = factor
+                    .modifier
+                    .as_ref()
+                    .and_then(numenomics_model::DistModifier::trunc_bounds)
+                    .is_none();
                 let mut attempts = 0;
                 let sampled = loop {
-                    let draw = sample_modified(
+                    let draw = match sample_modified_checked(
                         *family,
                         &arg_tensors,
                         Some(&shape),
                         factor,
                         &mut env,
                         &mut rng,
-                    )?;
+                    ) {
+                        Ok(draw) => draw,
+                        Err(SampleError::Numerical(_)) if untruncated => {
+                            attempts += 1;
+                            if attempts == MAX_PRIOR_ATTEMPTS {
+                                return Err(format!(
+                                    "none of {attempts} draws of `{}` lies inside its support",
+                                    var.name
+                                ));
+                            }
+                            continue;
+                        }
+                        Err(e) => return Err(e.into_message()),
+                    };
                     if draw.len() != indices.len() {
                         return Err(format!(
                             "`{}` draws {} values for {} elements of `{}`",
