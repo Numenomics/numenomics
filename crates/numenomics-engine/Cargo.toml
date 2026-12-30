@@ -18,19 +18,19 @@ default = []
 vulkan = ["numenomics-gpu/vulkan"]
 
 [dependencies]
-numenomics-cert = { version = "0.8.0", path = "../numenomics-cert" }
-numenomics-core = { version = "0.8.0", path = "../numenomics-core" }
-numenomics-ir = { version = "0.8.0", path = "../numenomics-ir" }
-numenomics-model = { version = "0.8.0", path = "../numenomics-model" }
-numenomics-passes = { version = "0.8.0", path = "../numenomics-passes" }
-numenomics-stan-import = { version = "0.8.0", path = "../numenomics-stan-import" }
-numenomics-syntax = { version = "0.8.0", path = "../numenomics-syntax" }
-numenomics-diag = { version = "0.8.0", path = "../numenomics-diag" }
-numenomics-algo = { version = "0.8.0", path = "../numenomics-algo" }
-numenomics-sbi = { version = "0.8.0", path = "../numenomics-sbi", features = ["parallel"] }
-numenomics-cascade = { version = "0.8.0", path = "../numenomics-cascade" }
-numenomics-gpu = { version = "0.8.0", path = "../numenomics-gpu" }
-numenomics-stan = { version = "0.8.0", path = "../numenomics-stan" }
+numenomics-cert = { version = "0.8.1", path = "../numenomics-cert" }
+numenomics-core = { version = "0.8.1", path = "../numenomics-core" }
+numenomics-ir = { version = "0.8.1", path = "../numenomics-ir" }
+numenomics-model = { version = "0.8.1", path = "../numenomics-model" }
+numenomics-passes = { version = "0.8.1", path = "../numenomics-passes" }
+numenomics-stan-import = { version = "0.8.1", path = "../numenomics-stan-import" }
+numenomics-syntax = { version = "0.8.1", path = "../numenomics-syntax" }
+numenomics-diag = { version = "0.8.1", path = "../numenomics-diag" }
+numenomics-algo = { version = "0.8.1", path = "../numenomics-algo" }
+numenomics-sbi = { version = "0.8.1", path = "../numenomics-sbi", features = ["parallel"] }
+numenomics-cascade = { version = "0.8.1", path = "../numenomics-cascade" }
+numenomics-gpu = { version = "0.8.1", path = "../numenomics-gpu" }
+numenomics-stan = { version = "0.8.1", path = "../numenomics-stan" }
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true

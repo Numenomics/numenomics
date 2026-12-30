@@ -18,9 +18,9 @@ default = []
 vulkan = ["dep:wgpu"]
 
 [dependencies]
-numenomics-core = { version = "0.8.0", path = "../numenomics-core" }
-numenomics-diag = { version = "0.8.0", path = "../numenomics-diag" }
-numenomics-kernels = { version = "0.8.0", path = "../numenomics-kernels" }
+numenomics-core = { version = "0.8.1", path = "../numenomics-core" }
+numenomics-diag = { version = "0.8.1", path = "../numenomics-diag" }
+numenomics-kernels = { version = "0.8.1", path = "../numenomics-kernels" }
 wgpu = { workspace = true, optional = true }
 rayon.workspace = true
 serde.workspace = true

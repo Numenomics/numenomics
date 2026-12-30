@@ -14,14 +14,14 @@ documentation.workspace = true
 readme.workspace = true
 
 [dependencies]
-numenomics-algo = { version = "0.8.0", path = "../numenomics-algo" }
-numenomics-cert = { version = "0.8.0", path = "../numenomics-cert" }
-numenomics-core = { version = "0.8.0", path = "../numenomics-core" }
-numenomics-diag = { version = "0.8.0", path = "../numenomics-diag" }
-numenomics-model = { version = "0.8.0", path = "../numenomics-model" }
-numenomics-passes = { version = "0.8.0", path = "../numenomics-passes" }
-numenomics-ref = { version = "0.8.0", path = "../numenomics-ref" }
-numenomics-syntax = { version = "0.8.0", path = "../numenomics-syntax" }
+numenomics-algo = { version = "0.8.1", path = "../numenomics-algo" }
+numenomics-cert = { version = "0.8.1", path = "../numenomics-cert" }
+numenomics-core = { version = "0.8.1", path = "../numenomics-core" }
+numenomics-diag = { version = "0.8.1", path = "../numenomics-diag" }
+numenomics-model = { version = "0.8.1", path = "../numenomics-model" }
+numenomics-passes = { version = "0.8.1", path = "../numenomics-passes" }
+numenomics-ref = { version = "0.8.1", path = "../numenomics-ref" }
+numenomics-syntax = { version = "0.8.1", path = "../numenomics-syntax" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
