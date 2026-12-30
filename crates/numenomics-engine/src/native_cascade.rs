@@ -419,6 +419,29 @@ pub fn audit_normalization_provenance(
     model: &Model,
     is_stan_import: bool,
 ) -> NormalizationProvenance {
+    audit_normalization_provenance_impl(model, None, is_stan_import)
+}
+
+/// Audits normalization provenance using runtime-bound [`BoundData`] to verify declared
+/// [`Support`] and index bounds on `VarKind::Data` variables.
+///
+/// Standalone [`audit_normalization_provenance`] never trusts unverified `Data` supports because
+/// callers can bind out-of-support values; this entry point trusts a `Data` variable's declared
+/// support only when every bound value passes runtime validation.
+#[must_use]
+pub(crate) fn audit_normalization_provenance_with_data(
+    model: &Model,
+    data: &BoundData,
+    is_stan_import: bool,
+) -> NormalizationProvenance {
+    audit_normalization_provenance_impl(model, Some(data), is_stan_import)
+}
+
+fn audit_normalization_provenance_impl(
+    model: &Model,
+    data: Option<&BoundData>,
+    is_stan_import: bool,
+) -> NormalizationProvenance {
     if is_stan_import {
         return NormalizationProvenance::Unknown;
     }
@@ -437,13 +460,18 @@ pub fn audit_normalization_provenance(
         }
     }
 
+    let verified_data = data.map_or_else(BTreeSet::new, |bound| {
+        collect_verified_data_vars(model, bound)
+    });
+    let mut ctx = ProvenanceCtx::new(model, &det_init, verified_data, data.is_some());
+
     let mut prior_counts: BTreeMap<VarId, usize> = BTreeMap::new();
     let mut deps: BTreeMap<VarId, BTreeSet<VarId>> = BTreeMap::new();
     for v in &model.vars {
         if v.kind == VarKind::Param {
             let entry = deps.entry(v.id).or_default();
             for bound_e in v.ty.support.bound_exprs() {
-                if !expr_provably_total(model, bound_e, &det_init, &mut BTreeSet::new()) {
+                if !ctx.eval_pred(bound_e, ExprPredicate::Total) {
                     return NormalizationProvenance::Unknown;
                 }
                 collect_transitive_param_refs(model, bound_e, &param_ids, &det_init, entry);
@@ -475,8 +503,8 @@ pub fn audit_normalization_provenance(
             let Some(var) = model.var(vid) else {
                 return NormalizationProvenance::Unknown;
             };
-            if !prior_args_provably_in_domain(model, *family, args, &det_init)
-                || !prior_matches_declared_support(model, *family, &var.ty.support, args, &det_init)
+            if !prior_args_provably_in_domain(&mut ctx, *family, args)
+                || !prior_matches_declared_support(&mut ctx, *family, &var.ty.support, args)
             {
                 return NormalizationProvenance::Unknown;
             }
@@ -658,6 +686,229 @@ fn has_dependency_cycle(nodes: &BTreeSet<VarId>, deps: &BTreeMap<VarId, BTreeSet
     false
 }
 
+const DATA_SUPPORT_TOL: f64 = 1e-6;
+
+fn resolve_dim_len(
+    model: &Model,
+    dim_id: numenomics_model::DimId,
+    data: &BoundData,
+) -> Option<usize> {
+    let dim = model.dim(dim_id)?;
+    match &dim.size {
+        Size::Static(n) => Some(*n),
+        Size::Dynamic(name) => data.dim_sizes.get(name).copied(),
+    }
+}
+
+fn collect_verified_data_vars(model: &Model, data: &BoundData) -> BTreeSet<VarId> {
+    let mut verified = BTreeSet::new();
+    for var in &model.vars {
+        if var.kind == VarKind::Data && validate_data_var(model, var, data) {
+            verified.insert(var.id);
+        }
+    }
+    verified
+}
+
+fn validate_data_var(model: &Model, var: &numenomics_model::VarDecl, data: &BoundData) -> bool {
+    let Ok(shape) = resolve_shape(model, &var.ty.dims, data) else {
+        return false;
+    };
+    let expected_len: usize = shape
+        .iter()
+        .product::<usize>()
+        .max(usize::from(shape.is_empty()));
+    let is_int = matches!(var.ty.dtype, Dtype::Int | Dtype::Index(_))
+        || matches!(var.ty.support, Support::Finite(_));
+
+    if is_int {
+        let Some(ints) = data.ints.get(&var.name) else {
+            return false;
+        };
+        if ints.len() != expected_len {
+            return false;
+        }
+        if let Dtype::Index(idx_dim) = var.ty.dtype {
+            let Some(dim_len) = resolve_dim_len(model, idx_dim, data) else {
+                return false;
+            };
+            if !ints
+                .iter()
+                .all(|&v| v >= 0 && usize::try_from(v).is_ok_and(|u| u < dim_len))
+            {
+                return false;
+            }
+        }
+        match &var.ty.support {
+            Support::Real => true,
+            Support::Finite(d) => resolve_dim_len(model, *d, data).is_some_and(|k| {
+                k >= 1
+                    && ints
+                        .iter()
+                        .all(|&v| v >= 0 && usize::try_from(v).is_ok_and(|u| u < k))
+            }),
+            _ => {
+                #[allow(clippy::cast_precision_loss)]
+                let as_reals: Vec<f64> = ints.iter().map(|&v| v as f64).collect();
+                validate_real_support(model, var, &shape, &as_reals, data)
+            }
+        }
+    } else {
+        let Some(reals) = data.reals.get(&var.name) else {
+            return false;
+        };
+        if reals.len() != expected_len || !reals.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        validate_real_support(model, var, &shape, reals, data)
+    }
+}
+
+fn validate_real_support(
+    model: &Model,
+    var: &numenomics_model::VarDecl,
+    shape: &[usize],
+    vals: &[f64],
+    data: &BoundData,
+) -> bool {
+    match &var.ty.support {
+        Support::Real => true,
+        Support::Lower(lo) => {
+            expr_const_f64(model, *lo).is_some_and(|lo_v| vals.iter().all(|&v| v > lo_v))
+        }
+        Support::Upper(hi) => {
+            expr_const_f64(model, *hi).is_some_and(|hi_v| vals.iter().all(|&v| v < hi_v))
+        }
+        Support::Interval(lo, hi) => matches!(
+            (expr_const_f64(model, *lo), expr_const_f64(model, *hi)),
+            (Some(a), Some(b)) if b > a && vals.iter().all(|&v| v > a && v < b)
+        ),
+        Support::Simplex(d) => check_dim_fibers(&var.ty.dims, shape, vals, *d, |fiber| {
+            fiber.iter().all(|&v| v > 0.0)
+                && (fiber.iter().sum::<f64>() - 1.0).abs() <= DATA_SUPPORT_TOL
+        }),
+        Support::Ordered(d) => check_dim_fibers(&var.ty.dims, shape, vals, *d, |fiber| {
+            fiber.windows(2).all(|w| w[0] < w[1])
+        }),
+        Support::ZeroSum(d) => check_dim_fibers(&var.ty.dims, shape, vals, *d, |fiber| {
+            fiber.iter().sum::<f64>().abs() <= DATA_SUPPORT_TOL
+        }),
+        Support::UnitVector(d) => check_dim_fibers(&var.ty.dims, shape, vals, *d, |fiber| {
+            let norm_sq: f64 = fiber.iter().map(|v| v * v).sum();
+            (norm_sq - 1.0).abs() <= DATA_SUPPORT_TOL
+        }),
+        Support::Finite(d) => resolve_dim_len(model, *d, data).is_some_and(|k| {
+            #[allow(clippy::cast_precision_loss)]
+            let states = k as f64;
+            k >= 1
+                && vals
+                    .iter()
+                    .all(|&v| (0.0..states).contains(&v) && v.fract() == 0.0)
+        }),
+        Support::CholCorr(d) => {
+            check_trailing_square_matrices(&var.ty.dims, shape, vals, *d, is_valid_chol_corr)
+        }
+        Support::Spd(d) => {
+            check_trailing_square_matrices(&var.ty.dims, shape, vals, *d, is_valid_spd)
+        }
+    }
+}
+
+fn check_dim_fibers(
+    dims: &[numenomics_model::DimId],
+    shape: &[usize],
+    vals: &[f64],
+    target_dim: numenomics_model::DimId,
+    predicate: impl Fn(&[f64]) -> bool,
+) -> bool {
+    let mut matched_axis = None;
+    for (ax, &d) in dims.iter().enumerate() {
+        if d == target_dim {
+            if matched_axis.is_some() {
+                return false;
+            }
+            matched_axis = Some(ax);
+        }
+    }
+    let Some(ax) = matched_axis else {
+        return false;
+    };
+    let k = shape[ax];
+    if k == 0 {
+        return false;
+    }
+    let inner_stride: usize = shape[ax + 1..].iter().product::<usize>().max(1);
+    let outer_count: usize = shape[..ax].iter().product::<usize>().max(1);
+    let mut fiber = vec![0.0_f64; k];
+    for outer in 0..outer_count {
+        for inner in 0..inner_stride {
+            let base = outer * (k * inner_stride) + inner;
+            for (i, slot) in fiber.iter_mut().enumerate() {
+                *slot = vals[base + i * inner_stride];
+            }
+            if !predicate(&fiber) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn check_trailing_square_matrices(
+    dims: &[numenomics_model::DimId],
+    shape: &[usize],
+    vals: &[f64],
+    target_dim: numenomics_model::DimId,
+    predicate: impl Fn(usize, &[f64]) -> bool,
+) -> bool {
+    let n = dims.len();
+    if n < 2 || dims[n - 2] != target_dim || dims[n - 1] != target_dim {
+        return false;
+    }
+    let k = shape[n - 1];
+    if k == 0 || shape[n - 2] != k {
+        return false;
+    }
+    vals.chunks_exact(k * k).all(|mat| predicate(k, mat))
+}
+
+fn is_valid_chol_corr(k: usize, m: &[f64]) -> bool {
+    m.chunks_exact(k).enumerate().all(|(i, row)| {
+        let sum_sq: f64 = row.iter().map(|v| v * v).sum();
+        row[i] > 0.0
+            && row[i + 1..].iter().all(|&v| v.abs() <= DATA_SUPPORT_TOL)
+            && (sum_sq - 1.0).abs() <= DATA_SUPPORT_TOL
+    })
+}
+
+fn is_valid_spd(k: usize, m: &[f64]) -> bool {
+    for i in 0..k {
+        for j in (i + 1)..k {
+            if (m[i * k + j] - m[j * k + i]).abs() > DATA_SUPPORT_TOL {
+                return false;
+            }
+        }
+    }
+    let mut l = vec![0.0_f64; k * k];
+    for i in 0..k {
+        for j in 0..=i {
+            let mut sum = m[i * k + j];
+            for p in 0..j {
+                sum -= l[i * k + p] * l[j * k + p];
+            }
+            if i == j {
+                if sum <= 0.0 || !sum.is_finite() {
+                    return false;
+                }
+                l[i * k + j] = sum.sqrt();
+            } else {
+                l[i * k + j] = sum / l[j * k + j];
+            }
+        }
+    }
+    true
+}
+
 fn dims_nonempty_static(model: &Model, dims: &[numenomics_model::DimId]) -> bool {
     dims.iter().all(|d| {
         model
@@ -666,920 +917,937 @@ fn dims_nonempty_static(model: &Model, dims: &[numenomics_model::DimId]) -> bool
     })
 }
 
-/// Verifies recursively that `expr_id` is provably total and finite on the declared supports
-/// of all referenced parameters and data (never triggering `OutsideSupport`, NaN, or division
-/// by zero).
-#[allow(clippy::too_many_lines)]
-fn expr_provably_total(
-    model: &Model,
-    expr_id: numenomics_model::ExprId,
-    det_init: &BTreeMap<VarId, numenomics_model::ExprId>,
-    visited_dets: &mut BTreeSet<VarId>,
-) -> bool {
-    use numenomics_model::{Literal, MapOp};
-
-    let Some(node) = model.exprs.get(expr_id) else {
-        return false;
-    };
-    match &node.kind {
-        ExprKind::Atom { atom, .. } => match atom {
-            Atom::Const(Literal::Real(v))
-            | Atom::Fill {
-                value: Literal::Real(v),
-            } => v.is_finite(),
-            Atom::Const(Literal::Int(_) | Literal::Bool(_))
-            | Atom::Fill {
-                value: Literal::Int(_) | Literal::Bool(_),
-            }
-            | Atom::PlateIndex(_) => true,
-            Atom::Ref(vid) => {
-                if let Some(&init_e) = det_init.get(vid) {
-                    if !visited_dets.insert(*vid) {
-                        return false;
-                    }
-                    let ok = expr_provably_total(model, init_e, det_init, visited_dets);
-                    visited_dets.remove(vid);
-                    return ok;
-                }
-                model
-                    .var(*vid)
-                    .is_some_and(|var| matches!(var.kind, VarKind::Param | VarKind::Data))
-            }
-        },
-        ExprKind::Gather {
-            source, dim, index, ..
-        } => {
-            expr_provably_total(model, *source, det_init, visited_dets)
-                && expr_provably_valid_index(model, *index, *dim, det_init, visited_dets)
-        }
-        ExprKind::Map { op, args } => {
-            if args.len() != op.arity() {
-                return false;
-            }
-            match op {
-                MapOp::Neg
-                | MapOp::Exp
-                | MapOp::Abs
-                | MapOp::Tanh
-                | MapOp::Sigmoid
-                | MapOp::Softplus
-                | MapOp::Log1pExp
-                | MapOp::Sin
-                | MapOp::Cos
-                | MapOp::Atan
-                | MapOp::Square
-                | MapOp::Relu
-                | MapOp::Not
-                | MapOp::Expand(_)
-                | MapOp::Expm1
-                | MapOp::NormalCdf
-                | MapOp::PhiApprox
-                | MapOp::Erfcx
-                | MapOp::LogBesselI0
-                | MapOp::CauchitInv
-                | MapOp::CloglogInv
-                | MapOp::TanHalfInv => expr_provably_total(model, args[0], det_init, visited_dets),
-                MapOp::Log | MapOp::Lgamma => {
-                    expr_provably_positive(model, args[0], det_init, visited_dets)
-                }
-                MapOp::Log1p => expr_provably_gt_neg_one(model, args[0], det_init, visited_dets),
-                MapOp::Sqrt => expr_provably_nonnegative(model, args[0], det_init, visited_dets),
-                MapOp::Logit => expr_provably_unit(model, args[0], det_init, visited_dets),
-                MapOp::Inv => expr_provably_nonzero(model, args[0], det_init, visited_dets),
-                MapOp::Add
-                | MapOp::Sub
-                | MapOp::Mul
-                | MapOp::Lt
-                | MapOp::Le
-                | MapOp::Gt
-                | MapOp::Ge
-                | MapOp::Eq
-                | MapOp::Ne
-                | MapOp::And
-                | MapOp::Or
-                | MapOp::LogAddExp => {
-                    expr_provably_total(model, args[0], det_init, visited_dets)
-                        && expr_provably_total(model, args[1], det_init, visited_dets)
-                }
-                MapOp::Div => {
-                    expr_provably_total(model, args[0], det_init, visited_dets)
-                        && expr_provably_nonzero(model, args[1], det_init, visited_dets)
-                }
-                MapOp::Pow => {
-                    if let Some(exp_int) = expr_const_exact_i64(model, args[1]) {
-                        if exp_int >= 0 {
-                            expr_provably_total(model, args[0], det_init, visited_dets)
-                        } else {
-                            expr_provably_nonzero(model, args[0], det_init, visited_dets)
-                        }
-                    } else if expr_const_f64(model, args[1]) == Some(0.5) {
-                        expr_provably_nonnegative(model, args[0], det_init, visited_dets)
-                    } else {
-                        expr_provably_positive(model, args[0], det_init, visited_dets)
-                            && expr_provably_total(model, args[1], det_init, visited_dets)
-                    }
-                }
-                MapOp::LogDiffExp => {
-                    matches!(
-                        (expr_const_f64(model, args[0]), expr_const_f64(model, args[1])),
-                        (Some(a), Some(b)) if a > b
-                    )
-                }
-                MapOp::Select => {
-                    expr_provably_total(model, args[0], det_init, visited_dets)
-                        && expr_provably_total(model, args[1], det_init, visited_dets)
-                        && expr_provably_total(model, args[2], det_init, visited_dets)
-                }
-                MapOp::LogMix => {
-                    expr_provably_unit(model, args[0], det_init, visited_dets)
-                        && expr_provably_total(model, args[1], det_init, visited_dets)
-                        && expr_provably_total(model, args[2], det_init, visited_dets)
-                }
-            }
-        }
-        ExprKind::Reduce { arg, dims, .. } => {
-            dims_nonempty_static(model, dims)
-                && expr_provably_total(model, *arg, det_init, visited_dets)
-        }
-        ExprKind::Contract { inputs, .. } => inputs
-            .iter()
-            .all(|&(e, _)| expr_provably_total(model, e, det_init, visited_dets)),
-        ExprKind::Call { kernel, args } => {
-            kernel.0 == numenomics_model::VEC_LIKE_KERNEL
-                && args.len() >= 2
-                && args
-                    .iter()
-                    .all(|&a| expr_provably_total(model, a, det_init, visited_dets))
-        }
-        ExprKind::LinOp(_) | ExprKind::Scan { .. } => false,
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ExprPredicate {
+    Total,
+    Positive,
+    NonNegative,
+    Negative,
+    NonZero,
+    GtNegOne,
+    Unit,
+    ValidIndex(numenomics_model::DimId),
 }
 
-fn expr_provably_valid_index(
-    model: &Model,
-    expr_id: numenomics_model::ExprId,
-    target_dim: numenomics_model::DimId,
-    det_init: &BTreeMap<VarId, numenomics_model::ExprId>,
-    visited_dets: &mut BTreeSet<VarId>,
-) -> bool {
-    let Some(node) = model.exprs.get(expr_id) else {
-        return false;
-    };
-    match &node.kind {
-        ExprKind::Atom {
-            atom: Atom::PlateIndex(d),
-            ..
-        } => *d == target_dim,
-        ExprKind::Atom {
-            atom: Atom::Const(numenomics_model::Literal::Int(v)),
-            ..
-        } => {
-            *v >= 0
-                && usize::try_from(*v).is_ok_and(|idx| {
-                    model
-                        .dim(target_dim)
-                        .is_some_and(|d| matches!(d.size, Size::Static(n) if idx < n))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemoState {
+    Visiting,
+    Cached(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimplexMemo {
+    Visiting,
+    Cached(Option<numenomics_model::DimId>),
+}
+
+/// Memoized provenance checker ensuring `O(|E|)` traversal across shared deterministic DAGs
+/// and restricting `VarKind::Data` support proofs to runtime-verified data variables.
+struct ProvenanceCtx<'a> {
+    model: &'a Model,
+    det_init: &'a BTreeMap<VarId, numenomics_model::ExprId>,
+    verified_data: BTreeSet<VarId>,
+    has_bound_data: bool,
+    memo: BTreeMap<(numenomics_model::ExprId, ExprPredicate), MemoState>,
+    simplex_memo: BTreeMap<numenomics_model::ExprId, SimplexMemo>,
+}
+
+impl<'a> ProvenanceCtx<'a> {
+    const fn new(
+        model: &'a Model,
+        det_init: &'a BTreeMap<VarId, numenomics_model::ExprId>,
+        verified_data: BTreeSet<VarId>,
+        has_bound_data: bool,
+    ) -> Self {
+        Self {
+            model,
+            det_init,
+            verified_data,
+            has_bound_data,
+            memo: BTreeMap::new(),
+            simplex_memo: BTreeMap::new(),
+        }
+    }
+
+    fn var_support_trusted(&self, var: &numenomics_model::VarDecl) -> bool {
+        match var.kind {
+            VarKind::Param => true,
+            VarKind::Data => self.verified_data.contains(&var.id),
+            VarKind::Deterministic | VarKind::Local => false,
+        }
+    }
+
+    fn eval_pred(&mut self, expr_id: numenomics_model::ExprId, pred: ExprPredicate) -> bool {
+        let key = (expr_id, pred);
+        if let Some(state) = self.memo.get(&key) {
+            return match *state {
+                MemoState::Visiting => false,
+                MemoState::Cached(v) => v,
+            };
+        }
+        self.memo.insert(key, MemoState::Visiting);
+        let res = match pred {
+            ExprPredicate::Total => self.eval_total(expr_id),
+            ExprPredicate::Positive => self.eval_positive(expr_id),
+            ExprPredicate::NonNegative => self.eval_nonnegative(expr_id),
+            ExprPredicate::Negative => self.eval_negative(expr_id),
+            ExprPredicate::NonZero => self.eval_nonzero(expr_id),
+            ExprPredicate::GtNegOne => self.eval_gt_neg_one(expr_id),
+            ExprPredicate::Unit => self.eval_unit(expr_id),
+            ExprPredicate::ValidIndex(dim) => self.eval_valid_index(expr_id, dim),
+        };
+        self.memo.insert(key, MemoState::Cached(res));
+        res
+    }
+
+    fn eval_simplex_dim(
+        &mut self,
+        expr_id: numenomics_model::ExprId,
+    ) -> Option<numenomics_model::DimId> {
+        if let Some(state) = self.simplex_memo.get(&expr_id) {
+            return match *state {
+                SimplexMemo::Visiting => None,
+                SimplexMemo::Cached(d) => d,
+            };
+        }
+        self.simplex_memo.insert(expr_id, SimplexMemo::Visiting);
+        let res = self.eval_simplex_dim_uncached(expr_id);
+        self.simplex_memo.insert(expr_id, SimplexMemo::Cached(res));
+        res
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn eval_total(&mut self, expr_id: numenomics_model::ExprId) -> bool {
+        use numenomics_model::{Literal, MapOp};
+
+        let Some(node) = self.model.exprs.get(expr_id) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom { atom, .. } => match atom {
+                Atom::Const(Literal::Real(v))
+                | Atom::Fill {
+                    value: Literal::Real(v),
+                } => v.is_finite(),
+                Atom::Const(Literal::Int(_) | Literal::Bool(_))
+                | Atom::Fill {
+                    value: Literal::Int(_) | Literal::Bool(_),
+                }
+                | Atom::PlateIndex(_) => true,
+                Atom::Ref(vid) => {
+                    if let Some(&init_e) = self.det_init.get(vid) {
+                        return self.eval_pred(init_e, ExprPredicate::Total);
+                    }
+                    self.model.var(*vid).is_some_and(|var| match var.kind {
+                        VarKind::Param => true,
+                        VarKind::Data => {
+                            !self.has_bound_data || self.verified_data.contains(&var.id)
+                        }
+                        VarKind::Deterministic | VarKind::Local => false,
+                    })
+                }
+            },
+            ExprKind::Gather {
+                source, dim, index, ..
+            } => {
+                self.eval_pred(*source, ExprPredicate::Total)
+                    && self.eval_pred(*index, ExprPredicate::ValidIndex(*dim))
+            }
+            ExprKind::Map { op, args } => {
+                if args.len() != op.arity() {
+                    return false;
+                }
+                match op {
+                    MapOp::Neg
+                    | MapOp::Exp
+                    | MapOp::Abs
+                    | MapOp::Tanh
+                    | MapOp::Sigmoid
+                    | MapOp::Softplus
+                    | MapOp::Log1pExp
+                    | MapOp::Sin
+                    | MapOp::Cos
+                    | MapOp::Atan
+                    | MapOp::Square
+                    | MapOp::Relu
+                    | MapOp::Not
+                    | MapOp::Expand(_)
+                    | MapOp::Expm1
+                    | MapOp::NormalCdf
+                    | MapOp::PhiApprox
+                    | MapOp::Erfcx
+                    | MapOp::LogBesselI0
+                    | MapOp::CauchitInv
+                    | MapOp::CloglogInv
+                    | MapOp::TanHalfInv => self.eval_pred(args[0], ExprPredicate::Total),
+                    MapOp::Log | MapOp::Lgamma => self.eval_pred(args[0], ExprPredicate::Positive),
+                    MapOp::Log1p => self.eval_pred(args[0], ExprPredicate::GtNegOne),
+                    MapOp::Sqrt => self.eval_pred(args[0], ExprPredicate::NonNegative),
+                    MapOp::Logit => self.eval_pred(args[0], ExprPredicate::Unit),
+                    MapOp::Inv => self.eval_pred(args[0], ExprPredicate::NonZero),
+                    MapOp::Add
+                    | MapOp::Sub
+                    | MapOp::Mul
+                    | MapOp::Lt
+                    | MapOp::Le
+                    | MapOp::Gt
+                    | MapOp::Ge
+                    | MapOp::Eq
+                    | MapOp::Ne
+                    | MapOp::And
+                    | MapOp::Or
+                    | MapOp::LogAddExp => {
+                        self.eval_pred(args[0], ExprPredicate::Total)
+                            && self.eval_pred(args[1], ExprPredicate::Total)
+                    }
+                    MapOp::Div => {
+                        self.eval_pred(args[0], ExprPredicate::Total)
+                            && self.eval_pred(args[1], ExprPredicate::NonZero)
+                    }
+                    MapOp::Pow => {
+                        if let Some(exp_int) = expr_const_exact_i64(self.model, args[1]) {
+                            if exp_int >= 0 {
+                                self.eval_pred(args[0], ExprPredicate::Total)
+                            } else {
+                                self.eval_pred(args[0], ExprPredicate::NonZero)
+                            }
+                        } else if expr_const_f64(self.model, args[1]) == Some(0.5) {
+                            self.eval_pred(args[0], ExprPredicate::NonNegative)
+                        } else {
+                            self.eval_pred(args[0], ExprPredicate::Positive)
+                                && self.eval_pred(args[1], ExprPredicate::Total)
+                        }
+                    }
+                    MapOp::LogDiffExp => {
+                        matches!(
+                            (
+                                expr_const_f64(self.model, args[0]),
+                                expr_const_f64(self.model, args[1])
+                            ),
+                            (Some(a), Some(b)) if a > b
+                        )
+                    }
+                    MapOp::Select => {
+                        self.eval_pred(args[0], ExprPredicate::Total)
+                            && self.eval_pred(args[1], ExprPredicate::Total)
+                            && self.eval_pred(args[2], ExprPredicate::Total)
+                    }
+                    MapOp::LogMix => {
+                        self.eval_pred(args[0], ExprPredicate::Unit)
+                            && self.eval_pred(args[1], ExprPredicate::Total)
+                            && self.eval_pred(args[2], ExprPredicate::Total)
+                    }
+                }
+            }
+            ExprKind::Reduce { arg, dims, .. } => {
+                dims_nonempty_static(self.model, dims) && self.eval_pred(*arg, ExprPredicate::Total)
+            }
+            ExprKind::Contract { inputs, .. } => inputs
+                .iter()
+                .all(|&(e, _)| self.eval_pred(e, ExprPredicate::Total)),
+            ExprKind::Call { kernel, args } => {
+                kernel.0 == numenomics_model::VEC_LIKE_KERNEL
+                    && args.len() >= 2
+                    && args
+                        .iter()
+                        .all(|&a| self.eval_pred(a, ExprPredicate::Total))
+            }
+            ExprKind::LinOp(_) | ExprKind::Scan { .. } => false,
+        }
+    }
+
+    fn eval_valid_index(
+        &mut self,
+        expr_id: numenomics_model::ExprId,
+        target_dim: numenomics_model::DimId,
+    ) -> bool {
+        let Some(node) = self.model.exprs.get(expr_id) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(d),
+                ..
+            } => *d == target_dim,
+            ExprKind::Atom {
+                atom: Atom::Const(numenomics_model::Literal::Int(v)),
+                ..
+            } => {
+                *v >= 0
+                    && usize::try_from(*v).is_ok_and(|idx| {
+                        self.model
+                            .dim(target_dim)
+                            .is_some_and(|d| matches!(d.size, Size::Static(n) if idx < n))
+                    })
+            }
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if let Some(&init_e) = self.det_init.get(vid) {
+                    return self.eval_pred(init_e, ExprPredicate::ValidIndex(target_dim));
+                }
+                self.model.var(*vid).is_some_and(|var| {
+                    self.var_support_trusted(var)
+                        && (var.ty.dtype == Dtype::Index(target_dim)
+                            || var.ty.support == Support::Finite(target_dim))
                 })
-        }
-        ExprKind::Atom {
-            atom: Atom::Ref(vid),
-            ..
-        } => {
-            if let Some(&init_e) = det_init.get(vid) {
-                if !visited_dets.insert(*vid) {
-                    return false;
-                }
-                let ok =
-                    expr_provably_valid_index(model, init_e, target_dim, det_init, visited_dets);
-                visited_dets.remove(vid);
-                return ok;
             }
-            model.var(*vid).is_some_and(|var| {
-                matches!(var.kind, VarKind::Param | VarKind::Data)
-                    && (var.ty.dtype == Dtype::Index(target_dim)
-                        || var.ty.support == Support::Finite(target_dim))
-            })
-        }
-        ExprKind::Gather {
-            source, dim, index, ..
-        } => {
-            expr_provably_valid_index(model, *source, target_dim, det_init, visited_dets)
-                && expr_provably_valid_index(model, *index, *dim, det_init, visited_dets)
-        }
-        ExprKind::Map {
-            op: numenomics_model::MapOp::Expand(_),
-            args,
-        } => {
-            args.len() == 1
-                && expr_provably_valid_index(model, args[0], target_dim, det_init, visited_dets)
-        }
-        ExprKind::Map {
-            op: numenomics_model::MapOp::Select,
-            args,
-        } => {
-            args.len() == 3
-                && expr_provably_total(model, args[0], det_init, visited_dets)
-                && expr_provably_valid_index(model, args[1], target_dim, det_init, visited_dets)
-                && expr_provably_valid_index(model, args[2], target_dim, det_init, visited_dets)
-        }
-        _ => false,
-    }
-}
-
-#[allow(clippy::too_many_lines)]
-fn expr_provably_positive(
-    model: &Model,
-    expr_id: numenomics_model::ExprId,
-    det_init: &BTreeMap<VarId, numenomics_model::ExprId>,
-    visited_dets: &mut BTreeSet<VarId>,
-) -> bool {
-    use numenomics_model::{Literal, MapOp, ReduceOp};
-
-    let Some(node) = model.exprs.get(expr_id) else {
-        return false;
-    };
-    match &node.kind {
-        ExprKind::Atom {
-            atom:
-                Atom::Const(Literal::Real(v))
-                | Atom::Fill {
-                    value: Literal::Real(v),
-                },
-            ..
-        } => *v > 0.0 && v.is_finite(),
-        ExprKind::Atom {
-            atom:
-                Atom::Const(Literal::Int(v))
-                | Atom::Fill {
-                    value: Literal::Int(v),
-                },
-            ..
-        } => *v > 0,
-        ExprKind::Atom {
-            atom: Atom::Ref(vid),
-            ..
-        } => {
-            if let Some(&init_e) = det_init.get(vid) {
-                if !visited_dets.insert(*vid) {
-                    return false;
-                }
-                let ok = expr_provably_positive(model, init_e, det_init, visited_dets);
-                visited_dets.remove(vid);
-                return ok;
+            ExprKind::Gather {
+                source, dim, index, ..
+            } => {
+                self.eval_pred(*source, ExprPredicate::ValidIndex(target_dim))
+                    && self.eval_pred(*index, ExprPredicate::ValidIndex(*dim))
             }
-            let Some(var) = model.var(*vid) else {
-                return false;
-            };
-            if !matches!(var.kind, VarKind::Param | VarKind::Data) {
-                return false;
-            }
-            match &var.ty.support {
-                Support::Lower(lo) => expr_const_f64(model, *lo).is_some_and(|v| v >= 0.0),
-                Support::Interval(lo, hi) => {
-                    matches!(
-                        (expr_const_f64(model, *lo), expr_const_f64(model, *hi)),
-                        (Some(a), Some(b)) if a >= 0.0 && b > a
-                    )
-                }
-                Support::Simplex(_) => true,
-                _ => false,
-            }
-        }
-        ExprKind::Gather {
-            source, dim, index, ..
-        } => {
-            expr_provably_positive(model, *source, det_init, visited_dets)
-                && expr_provably_valid_index(model, *index, *dim, det_init, visited_dets)
-        }
-        ExprKind::Map { op, args } => {
-            if args.len() != op.arity() {
-                return false;
-            }
-            match op {
-                MapOp::Exp | MapOp::Softplus | MapOp::Log1pExp | MapOp::Sigmoid => {
-                    expr_provably_total(model, args[0], det_init, visited_dets)
-                }
-                MapOp::Sqrt | MapOp::Inv | MapOp::Expand(_) => {
-                    expr_provably_positive(model, args[0], det_init, visited_dets)
-                }
-                MapOp::Neg => expr_provably_negative(model, args[0], det_init, visited_dets),
-                MapOp::Add => {
-                    (expr_provably_positive(model, args[0], det_init, visited_dets)
-                        && expr_provably_nonnegative(model, args[1], det_init, visited_dets))
-                        || (expr_provably_nonnegative(model, args[0], det_init, visited_dets)
-                            && expr_provably_positive(model, args[1], det_init, visited_dets))
-                }
-                MapOp::Mul | MapOp::Div => {
-                    expr_provably_positive(model, args[0], det_init, visited_dets)
-                        && expr_provably_positive(model, args[1], det_init, visited_dets)
-                }
-                MapOp::Pow => {
-                    if let Some(exp_int) = expr_const_exact_i64(model, args[1])
-                        && exp_int != 0
-                        && exp_int % 2 == 0
-                    {
-                        expr_provably_nonzero(model, args[0], det_init, visited_dets)
-                    } else {
-                        expr_provably_positive(model, args[0], det_init, visited_dets)
-                            && expr_provably_total(model, args[1], det_init, visited_dets)
-                    }
-                }
-                MapOp::Select => {
-                    expr_provably_total(model, args[0], det_init, visited_dets)
-                        && expr_provably_positive(model, args[1], det_init, visited_dets)
-                        && expr_provably_positive(model, args[2], det_init, visited_dets)
-                }
-                _ => false,
-            }
-        }
-        ExprKind::Reduce { op, arg, dims } => {
-            matches!(
-                op,
-                ReduceOp::Sum | ReduceOp::Prod | ReduceOp::Max | ReduceOp::Min | ReduceOp::Mean
-            ) && dims_nonempty_static(model, dims)
-                && expr_provably_positive(model, *arg, det_init, visited_dets)
-        }
-        _ => false,
-    }
-}
-
-#[allow(clippy::too_many_lines)]
-fn expr_provably_nonnegative(
-    model: &Model,
-    expr_id: numenomics_model::ExprId,
-    det_init: &BTreeMap<VarId, numenomics_model::ExprId>,
-    visited_dets: &mut BTreeSet<VarId>,
-) -> bool {
-    use numenomics_model::{Literal, MapOp, ReduceOp};
-
-    let Some(node) = model.exprs.get(expr_id) else {
-        return false;
-    };
-    match &node.kind {
-        ExprKind::Atom {
-            atom:
-                Atom::Const(Literal::Real(v))
-                | Atom::Fill {
-                    value: Literal::Real(v),
-                },
-            ..
-        } => *v >= 0.0 && v.is_finite(),
-        ExprKind::Atom {
-            atom:
-                Atom::Const(Literal::Int(v))
-                | Atom::Fill {
-                    value: Literal::Int(v),
-                },
-            ..
-        } => *v >= 0,
-        ExprKind::Atom {
-            atom: Atom::PlateIndex(_),
-            ..
-        } => true,
-        ExprKind::Atom {
-            atom: Atom::Ref(vid),
-            ..
-        } => {
-            if let Some(&init_e) = det_init.get(vid) {
-                if !visited_dets.insert(*vid) {
-                    return false;
-                }
-                let ok = expr_provably_nonnegative(model, init_e, det_init, visited_dets);
-                visited_dets.remove(vid);
-                return ok;
-            }
-            let Some(var) = model.var(*vid) else {
-                return false;
-            };
-            if !matches!(var.kind, VarKind::Param | VarKind::Data) {
-                return false;
-            }
-            if matches!(var.ty.dtype, Dtype::Index(_)) {
-                return true;
-            }
-            match &var.ty.support {
-                Support::Lower(lo) => expr_const_f64(model, *lo).is_some_and(|v| v >= 0.0),
-                Support::Interval(lo, hi) => {
-                    matches!(
-                        (expr_const_f64(model, *lo), expr_const_f64(model, *hi)),
-                        (Some(a), Some(b)) if a >= 0.0 && b > a
-                    )
-                }
-                Support::Simplex(_) | Support::Finite(_) => true,
-                _ => false,
-            }
-        }
-        ExprKind::Gather {
-            source, dim, index, ..
-        } => {
-            expr_provably_nonnegative(model, *source, det_init, visited_dets)
-                && expr_provably_valid_index(model, *index, *dim, det_init, visited_dets)
-        }
-        ExprKind::Map { op, args } => {
-            if args.len() != op.arity() {
-                return false;
-            }
-            match op {
-                MapOp::Exp
-                | MapOp::Softplus
-                | MapOp::Log1pExp
-                | MapOp::Sigmoid
-                | MapOp::Abs
-                | MapOp::Square
-                | MapOp::Relu
-                | MapOp::NormalCdf
-                | MapOp::PhiApprox
-                | MapOp::CauchitInv
-                | MapOp::CloglogInv
-                | MapOp::Erfcx
-                | MapOp::LogBesselI0 => expr_provably_total(model, args[0], det_init, visited_dets),
-                MapOp::Sqrt | MapOp::Expand(_) => {
-                    expr_provably_nonnegative(model, args[0], det_init, visited_dets)
-                }
-                MapOp::Inv => expr_provably_positive(model, args[0], det_init, visited_dets),
-                MapOp::Add | MapOp::Mul => {
-                    expr_provably_nonnegative(model, args[0], det_init, visited_dets)
-                        && expr_provably_nonnegative(model, args[1], det_init, visited_dets)
-                }
-                MapOp::Div => {
-                    expr_provably_nonnegative(model, args[0], det_init, visited_dets)
-                        && expr_provably_positive(model, args[1], det_init, visited_dets)
-                }
-                MapOp::Pow => {
-                    if let Some(exp_int) = expr_const_exact_i64(model, args[1]) {
-                        if exp_int >= 0 && exp_int % 2 == 0 {
-                            expr_provably_total(model, args[0], det_init, visited_dets)
-                        } else if exp_int >= 0 {
-                            expr_provably_nonnegative(model, args[0], det_init, visited_dets)
-                        } else if exp_int % 2 == 0 {
-                            expr_provably_nonzero(model, args[0], det_init, visited_dets)
-                        } else {
-                            expr_provably_positive(model, args[0], det_init, visited_dets)
-                        }
-                    } else if expr_const_f64(model, args[1]) == Some(0.5) {
-                        expr_provably_nonnegative(model, args[0], det_init, visited_dets)
-                    } else {
-                        expr_provably_positive(model, args[0], det_init, visited_dets)
-                            && expr_provably_total(model, args[1], det_init, visited_dets)
-                    }
-                }
-                MapOp::Select => {
-                    expr_provably_total(model, args[0], det_init, visited_dets)
-                        && expr_provably_nonnegative(model, args[1], det_init, visited_dets)
-                        && expr_provably_nonnegative(model, args[2], det_init, visited_dets)
-                }
-                _ => false,
-            }
-        }
-        ExprKind::Reduce { op, arg, dims } => {
-            matches!(
-                op,
-                ReduceOp::Sum | ReduceOp::Prod | ReduceOp::Max | ReduceOp::Min | ReduceOp::Mean
-            ) && dims_nonempty_static(model, dims)
-                && expr_provably_nonnegative(model, *arg, det_init, visited_dets)
-        }
-        _ => false,
-    }
-}
-
-fn expr_provably_negative(
-    model: &Model,
-    expr_id: numenomics_model::ExprId,
-    det_init: &BTreeMap<VarId, numenomics_model::ExprId>,
-    visited_dets: &mut BTreeSet<VarId>,
-) -> bool {
-    use numenomics_model::{Literal, MapOp};
-
-    let Some(node) = model.exprs.get(expr_id) else {
-        return false;
-    };
-    match &node.kind {
-        ExprKind::Atom {
-            atom:
-                Atom::Const(Literal::Real(v))
-                | Atom::Fill {
-                    value: Literal::Real(v),
-                },
-            ..
-        } => *v < 0.0 && v.is_finite(),
-        ExprKind::Atom {
-            atom:
-                Atom::Const(Literal::Int(v))
-                | Atom::Fill {
-                    value: Literal::Int(v),
-                },
-            ..
-        } => *v < 0,
-        ExprKind::Atom {
-            atom: Atom::Ref(vid),
-            ..
-        } => {
-            if let Some(&init_e) = det_init.get(vid) {
-                if !visited_dets.insert(*vid) {
-                    return false;
-                }
-                let ok = expr_provably_negative(model, init_e, det_init, visited_dets);
-                visited_dets.remove(vid);
-                return ok;
-            }
-            let Some(var) = model.var(*vid) else {
-                return false;
-            };
-            if !matches!(var.kind, VarKind::Param | VarKind::Data) {
-                return false;
-            }
-            match &var.ty.support {
-                Support::Upper(hi) => expr_const_f64(model, *hi).is_some_and(|v| v <= 0.0),
-                Support::Interval(lo, hi) => {
-                    matches!(
-                        (expr_const_f64(model, *lo), expr_const_f64(model, *hi)),
-                        (Some(a), Some(b)) if b <= 0.0 && b > a
-                    )
-                }
-                _ => false,
-            }
-        }
-        ExprKind::Gather {
-            source, dim, index, ..
-        } => {
-            expr_provably_negative(model, *source, det_init, visited_dets)
-                && expr_provably_valid_index(model, *index, *dim, det_init, visited_dets)
-        }
-        ExprKind::Map { op, args } => {
-            if args.len() != op.arity() {
-                return false;
-            }
-            match op {
-                MapOp::Neg => expr_provably_positive(model, args[0], det_init, visited_dets),
-                MapOp::Inv | MapOp::Expand(_) => {
-                    expr_provably_negative(model, args[0], det_init, visited_dets)
-                }
-                MapOp::Add => {
-                    expr_provably_negative(model, args[0], det_init, visited_dets)
-                        && expr_provably_negative(model, args[1], det_init, visited_dets)
-                }
-                MapOp::Mul | MapOp::Div => {
-                    (expr_provably_positive(model, args[0], det_init, visited_dets)
-                        && expr_provably_negative(model, args[1], det_init, visited_dets))
-                        || (expr_provably_negative(model, args[0], det_init, visited_dets)
-                            && expr_provably_positive(model, args[1], det_init, visited_dets))
-                }
-                MapOp::Select => {
-                    expr_provably_total(model, args[0], det_init, visited_dets)
-                        && expr_provably_negative(model, args[1], det_init, visited_dets)
-                        && expr_provably_negative(model, args[2], det_init, visited_dets)
-                }
-                _ => false,
-            }
-        }
-        _ => false,
-    }
-}
-
-#[allow(clippy::too_many_lines)]
-fn expr_provably_nonzero(
-    model: &Model,
-    expr_id: numenomics_model::ExprId,
-    det_init: &BTreeMap<VarId, numenomics_model::ExprId>,
-    visited_dets: &mut BTreeSet<VarId>,
-) -> bool {
-    use numenomics_model::{Literal, MapOp};
-
-    let Some(node) = model.exprs.get(expr_id) else {
-        return false;
-    };
-    match &node.kind {
-        ExprKind::Atom {
-            atom:
-                Atom::Const(Literal::Real(v))
-                | Atom::Fill {
-                    value: Literal::Real(v),
-                },
-            ..
-        } => *v != 0.0 && v.is_finite(),
-        ExprKind::Atom {
-            atom:
-                Atom::Const(Literal::Int(v))
-                | Atom::Fill {
-                    value: Literal::Int(v),
-                },
-            ..
-        } => *v != 0,
-        ExprKind::Atom {
-            atom: Atom::Ref(vid),
-            ..
-        } => {
-            if let Some(&init_e) = det_init.get(vid) {
-                if !visited_dets.insert(*vid) {
-                    return false;
-                }
-                let ok = expr_provably_nonzero(model, init_e, det_init, visited_dets);
-                visited_dets.remove(vid);
-                return ok;
-            }
-            let Some(var) = model.var(*vid) else {
-                return false;
-            };
-            if !matches!(var.kind, VarKind::Param | VarKind::Data) {
-                return false;
-            }
-            match &var.ty.support {
-                Support::Lower(lo) => expr_const_f64(model, *lo).is_some_and(|v| v >= 0.0),
-                Support::Upper(hi) => expr_const_f64(model, *hi).is_some_and(|v| v <= 0.0),
-                Support::Interval(lo, hi) => {
-                    matches!(
-                        (expr_const_f64(model, *lo), expr_const_f64(model, *hi)),
-                        (Some(a), Some(b)) if b > a && (a >= 0.0 || b <= 0.0)
-                    )
-                }
-                Support::Simplex(_) => true,
-                _ => false,
-            }
-        }
-        ExprKind::Gather {
-            source, dim, index, ..
-        } => {
-            expr_provably_nonzero(model, *source, det_init, visited_dets)
-                && expr_provably_valid_index(model, *index, *dim, det_init, visited_dets)
-        }
-        ExprKind::Map { op, args } => {
-            if args.len() != op.arity() {
-                return false;
-            }
-            match op {
-                MapOp::Exp | MapOp::Softplus | MapOp::Log1pExp | MapOp::Sigmoid => {
-                    expr_provably_total(model, args[0], det_init, visited_dets)
-                }
-                MapOp::Neg | MapOp::Abs | MapOp::Square | MapOp::Inv | MapOp::Expand(_) => {
-                    expr_provably_nonzero(model, args[0], det_init, visited_dets)
-                }
-                MapOp::Sqrt => expr_provably_positive(model, args[0], det_init, visited_dets),
-                MapOp::Mul | MapOp::Div => {
-                    expr_provably_nonzero(model, args[0], det_init, visited_dets)
-                        && expr_provably_nonzero(model, args[1], det_init, visited_dets)
-                }
-                MapOp::Add => {
-                    (expr_provably_positive(model, args[0], det_init, visited_dets)
-                        && expr_provably_nonnegative(model, args[1], det_init, visited_dets))
-                        || (expr_provably_nonnegative(model, args[0], det_init, visited_dets)
-                            && expr_provably_positive(model, args[1], det_init, visited_dets))
-                        || (expr_provably_negative(model, args[0], det_init, visited_dets)
-                            && expr_provably_negative(model, args[1], det_init, visited_dets))
-                }
-                MapOp::Pow => {
-                    if let Some(exp_int) = expr_const_exact_i64(model, args[1]) {
-                        if exp_int == 0 {
-                            expr_provably_total(model, args[0], det_init, visited_dets)
-                        } else {
-                            expr_provably_nonzero(model, args[0], det_init, visited_dets)
-                        }
-                    } else if expr_const_f64(model, args[1]) == Some(0.5) {
-                        expr_provably_positive(model, args[0], det_init, visited_dets)
-                    } else {
-                        expr_provably_positive(model, args[0], det_init, visited_dets)
-                            && expr_provably_total(model, args[1], det_init, visited_dets)
-                    }
-                }
-                MapOp::Select => {
-                    expr_provably_total(model, args[0], det_init, visited_dets)
-                        && expr_provably_nonzero(model, args[1], det_init, visited_dets)
-                        && expr_provably_nonzero(model, args[2], det_init, visited_dets)
-                }
-                _ => false,
-            }
-        }
-        _ => false,
-    }
-}
-
-fn expr_provably_gt_neg_one(
-    model: &Model,
-    expr_id: numenomics_model::ExprId,
-    det_init: &BTreeMap<VarId, numenomics_model::ExprId>,
-    visited_dets: &mut BTreeSet<VarId>,
-) -> bool {
-    use numenomics_model::Literal;
-
-    let Some(node) = model.exprs.get(expr_id) else {
-        return false;
-    };
-    match &node.kind {
-        ExprKind::Atom {
-            atom:
-                Atom::Const(Literal::Real(v))
-                | Atom::Fill {
-                    value: Literal::Real(v),
-                },
-            ..
-        } => *v > -1.0 && v.is_finite(),
-        ExprKind::Atom {
-            atom:
-                Atom::Const(Literal::Int(v))
-                | Atom::Fill {
-                    value: Literal::Int(v),
-                },
-            ..
-        } => *v > -1,
-        ExprKind::Atom {
-            atom: Atom::Ref(vid),
-            ..
-        } => {
-            if let Some(&init_e) = det_init.get(vid) {
-                if !visited_dets.insert(*vid) {
-                    return false;
-                }
-                let ok = expr_provably_gt_neg_one(model, init_e, det_init, visited_dets);
-                visited_dets.remove(vid);
-                return ok;
-            }
-            let Some(var) = model.var(*vid) else {
-                return false;
-            };
-            if !matches!(var.kind, VarKind::Param | VarKind::Data) {
-                return false;
-            }
-            match &var.ty.support {
-                Support::Lower(lo) => expr_const_f64(model, *lo).is_some_and(|v| v >= -1.0),
-                Support::Interval(lo, hi) => {
-                    matches!(
-                        (expr_const_f64(model, *lo), expr_const_f64(model, *hi)),
-                        (Some(a), Some(b)) if a >= -1.0 && b > a
-                    )
-                }
-                _ => expr_provably_nonnegative(model, expr_id, det_init, visited_dets),
-            }
-        }
-        _ => expr_provably_nonnegative(model, expr_id, det_init, visited_dets),
-    }
-}
-
-fn expr_provably_unit(
-    model: &Model,
-    expr_id: numenomics_model::ExprId,
-    det_init: &BTreeMap<VarId, numenomics_model::ExprId>,
-    visited_dets: &mut BTreeSet<VarId>,
-) -> bool {
-    let Some(node) = model.exprs.get(expr_id) else {
-        return false;
-    };
-    match &node.kind {
-        ExprKind::Atom {
-            atom:
-                Atom::Const(numenomics_model::Literal::Real(v))
-                | Atom::Fill {
-                    value: numenomics_model::Literal::Real(v),
-                },
-            ..
-        } => *v > 0.0 && *v < 1.0,
-        ExprKind::Atom {
-            atom: Atom::Ref(vid),
-            ..
-        } => {
-            if let Some(&init_e) = det_init.get(vid) {
-                if !visited_dets.insert(*vid) {
-                    return false;
-                }
-                let ok = expr_provably_unit(model, init_e, det_init, visited_dets);
-                visited_dets.remove(vid);
-                return ok;
-            }
-            let Some(var) = model.var(*vid) else {
-                return false;
-            };
-            if !matches!(var.kind, VarKind::Param | VarKind::Data) {
-                return false;
-            }
-            matches!(
-                &var.ty.support,
-                Support::Interval(lo, hi)
-                    if matches!(
-                        (expr_const_f64(model, *lo), expr_const_f64(model, *hi)),
-                        (Some(a), Some(b)) if a >= 0.0 && b <= 1.0 && b > a
-                    )
-            )
-        }
-        ExprKind::Gather {
-            source, dim, index, ..
-        } => {
-            expr_provably_unit(model, *source, det_init, visited_dets)
-                && expr_provably_valid_index(model, *index, *dim, det_init, visited_dets)
-        }
-        ExprKind::Map { op, args } => match op {
-            numenomics_model::MapOp::Sigmoid => {
-                args.len() == 1 && expr_provably_total(model, args[0], det_init, visited_dets)
-            }
-            numenomics_model::MapOp::Expand(_) => {
-                args.len() == 1 && expr_provably_unit(model, args[0], det_init, visited_dets)
-            }
-            numenomics_model::MapOp::Select => {
+            ExprKind::Map {
+                op: numenomics_model::MapOp::Expand(_),
+                args,
+            } => args.len() == 1 && self.eval_pred(args[0], ExprPredicate::ValidIndex(target_dim)),
+            ExprKind::Map {
+                op: numenomics_model::MapOp::Select,
+                args,
+            } => {
                 args.len() == 3
-                    && expr_provably_total(model, args[0], det_init, visited_dets)
-                    && expr_provably_unit(model, args[1], det_init, visited_dets)
-                    && expr_provably_unit(model, args[2], det_init, visited_dets)
+                    && self.eval_pred(args[0], ExprPredicate::Total)
+                    && self.eval_pred(args[1], ExprPredicate::ValidIndex(target_dim))
+                    && self.eval_pred(args[2], ExprPredicate::ValidIndex(target_dim))
             }
             _ => false,
-        },
-        _ => false,
+        }
     }
-}
 
-fn expr_simplex_dim(
-    model: &Model,
-    expr_id: numenomics_model::ExprId,
-    det_init: &BTreeMap<VarId, numenomics_model::ExprId>,
-    visited_dets: &mut BTreeSet<VarId>,
-) -> Option<numenomics_model::DimId> {
-    let node = model.exprs.get(expr_id)?;
-    match &node.kind {
-        ExprKind::Atom {
-            atom: Atom::Ref(vid),
-            ..
-        } => {
-            if let Some(&init_e) = det_init.get(vid) {
-                if !visited_dets.insert(*vid) {
+    fn eval_positive(&mut self, expr_id: numenomics_model::ExprId) -> bool {
+        use numenomics_model::{MapOp, ReduceOp};
+
+        let Some(node) = self.model.exprs.get(expr_id) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom { atom, .. } if atom_literal_f64(atom).is_some() => {
+                atom_literal_f64(atom).is_some_and(|v| v > 0.0)
+            }
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if let Some(&init_e) = self.det_init.get(vid) {
+                    return self.eval_pred(init_e, ExprPredicate::Positive);
+                }
+                let Some(var) = self.model.var(*vid) else {
+                    return false;
+                };
+                if !self.var_support_trusted(var) {
+                    return false;
+                }
+                match &var.ty.support {
+                    Support::Lower(lo) => expr_const_f64(self.model, *lo).is_some_and(|v| v >= 0.0),
+                    Support::Interval(lo, hi) => matches!(
+                        (
+                            expr_const_f64(self.model, *lo),
+                            expr_const_f64(self.model, *hi)
+                        ),
+                        (Some(a), Some(b)) if a >= 0.0 && b > a
+                    ),
+                    Support::Simplex(_) => true,
+                    _ => false,
+                }
+            }
+            ExprKind::Gather {
+                source, dim, index, ..
+            } => {
+                self.eval_pred(*source, ExprPredicate::Positive)
+                    && self.eval_pred(*index, ExprPredicate::ValidIndex(*dim))
+            }
+            ExprKind::Map { op, args } => {
+                if args.len() != op.arity() {
+                    return false;
+                }
+                match op {
+                    MapOp::Exp | MapOp::Softplus | MapOp::Log1pExp | MapOp::Sigmoid => {
+                        self.eval_pred(args[0], ExprPredicate::Total)
+                    }
+                    MapOp::Sqrt | MapOp::Inv | MapOp::Expand(_) => {
+                        self.eval_pred(args[0], ExprPredicate::Positive)
+                    }
+                    MapOp::Neg => self.eval_pred(args[0], ExprPredicate::Negative),
+                    MapOp::Add => {
+                        (self.eval_pred(args[0], ExprPredicate::Positive)
+                            && self.eval_pred(args[1], ExprPredicate::NonNegative))
+                            || (self.eval_pred(args[0], ExprPredicate::NonNegative)
+                                && self.eval_pred(args[1], ExprPredicate::Positive))
+                    }
+                    MapOp::Mul | MapOp::Div => {
+                        self.eval_pred(args[0], ExprPredicate::Positive)
+                            && self.eval_pred(args[1], ExprPredicate::Positive)
+                    }
+                    MapOp::Pow => {
+                        if let Some(exp_int) = expr_const_exact_i64(self.model, args[1])
+                            && exp_int != 0
+                            && exp_int % 2 == 0
+                        {
+                            self.eval_pred(args[0], ExprPredicate::NonZero)
+                        } else {
+                            self.eval_pred(args[0], ExprPredicate::Positive)
+                                && self.eval_pred(args[1], ExprPredicate::Total)
+                        }
+                    }
+                    MapOp::Select => {
+                        self.eval_pred(args[0], ExprPredicate::Total)
+                            && self.eval_pred(args[1], ExprPredicate::Positive)
+                            && self.eval_pred(args[2], ExprPredicate::Positive)
+                    }
+                    _ => false,
+                }
+            }
+            ExprKind::Reduce { op, arg, dims } => {
+                matches!(
+                    op,
+                    ReduceOp::Sum | ReduceOp::Prod | ReduceOp::Max | ReduceOp::Min | ReduceOp::Mean
+                ) && dims_nonempty_static(self.model, dims)
+                    && self.eval_pred(*arg, ExprPredicate::Positive)
+            }
+            _ => false,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn eval_nonnegative(&mut self, expr_id: numenomics_model::ExprId) -> bool {
+        use numenomics_model::{Literal, MapOp, ReduceOp};
+
+        let Some(node) = self.model.exprs.get(expr_id) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom:
+                    Atom::Const(Literal::Real(v))
+                    | Atom::Fill {
+                        value: Literal::Real(v),
+                    },
+                ..
+            } => *v >= 0.0 && v.is_finite(),
+            ExprKind::Atom {
+                atom:
+                    Atom::Const(Literal::Int(v))
+                    | Atom::Fill {
+                        value: Literal::Int(v),
+                    },
+                ..
+            } => *v >= 0,
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(_),
+                ..
+            } => true,
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if let Some(&init_e) = self.det_init.get(vid) {
+                    return self.eval_pred(init_e, ExprPredicate::NonNegative);
+                }
+                let Some(var) = self.model.var(*vid) else {
+                    return false;
+                };
+                if !self.var_support_trusted(var) {
+                    return false;
+                }
+                if matches!(var.ty.dtype, Dtype::Index(_)) {
+                    return true;
+                }
+                match &var.ty.support {
+                    Support::Lower(lo) => expr_const_f64(self.model, *lo).is_some_and(|v| v >= 0.0),
+                    Support::Interval(lo, hi) => matches!(
+                        (
+                            expr_const_f64(self.model, *lo),
+                            expr_const_f64(self.model, *hi)
+                        ),
+                        (Some(a), Some(b)) if a >= 0.0 && b > a
+                    ),
+                    Support::Simplex(_) | Support::Finite(_) => true,
+                    _ => false,
+                }
+            }
+            ExprKind::Gather {
+                source, dim, index, ..
+            } => {
+                self.eval_pred(*source, ExprPredicate::NonNegative)
+                    && self.eval_pred(*index, ExprPredicate::ValidIndex(*dim))
+            }
+            ExprKind::Map { op, args } => {
+                if args.len() != op.arity() {
+                    return false;
+                }
+                match op {
+                    MapOp::Exp
+                    | MapOp::Softplus
+                    | MapOp::Log1pExp
+                    | MapOp::Sigmoid
+                    | MapOp::Abs
+                    | MapOp::Square
+                    | MapOp::Relu
+                    | MapOp::NormalCdf
+                    | MapOp::PhiApprox
+                    | MapOp::CauchitInv
+                    | MapOp::CloglogInv
+                    | MapOp::Erfcx
+                    | MapOp::LogBesselI0 => self.eval_pred(args[0], ExprPredicate::Total),
+                    MapOp::Sqrt | MapOp::Expand(_) => {
+                        self.eval_pred(args[0], ExprPredicate::NonNegative)
+                    }
+                    MapOp::Inv => self.eval_pred(args[0], ExprPredicate::Positive),
+                    MapOp::Add | MapOp::Mul => {
+                        self.eval_pred(args[0], ExprPredicate::NonNegative)
+                            && self.eval_pred(args[1], ExprPredicate::NonNegative)
+                    }
+                    MapOp::Div => {
+                        self.eval_pred(args[0], ExprPredicate::NonNegative)
+                            && self.eval_pred(args[1], ExprPredicate::Positive)
+                    }
+                    MapOp::Pow => {
+                        if let Some(exp_int) = expr_const_exact_i64(self.model, args[1]) {
+                            if exp_int >= 0 && exp_int % 2 == 0 {
+                                self.eval_pred(args[0], ExprPredicate::Total)
+                            } else if exp_int >= 0 {
+                                self.eval_pred(args[0], ExprPredicate::NonNegative)
+                            } else if exp_int % 2 == 0 {
+                                self.eval_pred(args[0], ExprPredicate::NonZero)
+                            } else {
+                                self.eval_pred(args[0], ExprPredicate::Positive)
+                            }
+                        } else if expr_const_f64(self.model, args[1]) == Some(0.5) {
+                            self.eval_pred(args[0], ExprPredicate::NonNegative)
+                        } else {
+                            self.eval_pred(args[0], ExprPredicate::Positive)
+                                && self.eval_pred(args[1], ExprPredicate::Total)
+                        }
+                    }
+                    MapOp::Select => {
+                        self.eval_pred(args[0], ExprPredicate::Total)
+                            && self.eval_pred(args[1], ExprPredicate::NonNegative)
+                            && self.eval_pred(args[2], ExprPredicate::NonNegative)
+                    }
+                    _ => false,
+                }
+            }
+            ExprKind::Reduce { op, arg, dims } => {
+                matches!(
+                    op,
+                    ReduceOp::Sum | ReduceOp::Prod | ReduceOp::Max | ReduceOp::Min | ReduceOp::Mean
+                ) && dims_nonempty_static(self.model, dims)
+                    && self.eval_pred(*arg, ExprPredicate::NonNegative)
+            }
+            _ => false,
+        }
+    }
+
+    fn eval_negative(&mut self, expr_id: numenomics_model::ExprId) -> bool {
+        use numenomics_model::{Literal, MapOp};
+
+        let Some(node) = self.model.exprs.get(expr_id) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom:
+                    Atom::Const(Literal::Real(v))
+                    | Atom::Fill {
+                        value: Literal::Real(v),
+                    },
+                ..
+            } => *v < 0.0 && v.is_finite(),
+            ExprKind::Atom {
+                atom:
+                    Atom::Const(Literal::Int(v))
+                    | Atom::Fill {
+                        value: Literal::Int(v),
+                    },
+                ..
+            } => *v < 0,
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if let Some(&init_e) = self.det_init.get(vid) {
+                    return self.eval_pred(init_e, ExprPredicate::Negative);
+                }
+                let Some(var) = self.model.var(*vid) else {
+                    return false;
+                };
+                if !self.var_support_trusted(var) {
+                    return false;
+                }
+                match &var.ty.support {
+                    Support::Upper(hi) => expr_const_f64(self.model, *hi).is_some_and(|v| v <= 0.0),
+                    Support::Interval(lo, hi) => matches!(
+                        (
+                            expr_const_f64(self.model, *lo),
+                            expr_const_f64(self.model, *hi)
+                        ),
+                        (Some(a), Some(b)) if b <= 0.0 && b > a
+                    ),
+                    _ => false,
+                }
+            }
+            ExprKind::Gather {
+                source, dim, index, ..
+            } => {
+                self.eval_pred(*source, ExprPredicate::Negative)
+                    && self.eval_pred(*index, ExprPredicate::ValidIndex(*dim))
+            }
+            ExprKind::Map { op, args } => {
+                if args.len() != op.arity() {
+                    return false;
+                }
+                match op {
+                    MapOp::Neg => self.eval_pred(args[0], ExprPredicate::Positive),
+                    MapOp::Inv | MapOp::Expand(_) => {
+                        self.eval_pred(args[0], ExprPredicate::Negative)
+                    }
+                    MapOp::Add => {
+                        self.eval_pred(args[0], ExprPredicate::Negative)
+                            && self.eval_pred(args[1], ExprPredicate::Negative)
+                    }
+                    MapOp::Mul | MapOp::Div => {
+                        (self.eval_pred(args[0], ExprPredicate::Positive)
+                            && self.eval_pred(args[1], ExprPredicate::Negative))
+                            || (self.eval_pred(args[0], ExprPredicate::Negative)
+                                && self.eval_pred(args[1], ExprPredicate::Positive))
+                    }
+                    MapOp::Select => {
+                        self.eval_pred(args[0], ExprPredicate::Total)
+                            && self.eval_pred(args[1], ExprPredicate::Negative)
+                            && self.eval_pred(args[2], ExprPredicate::Negative)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn eval_nonzero(&mut self, expr_id: numenomics_model::ExprId) -> bool {
+        use numenomics_model::MapOp;
+
+        let Some(node) = self.model.exprs.get(expr_id) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom { atom, .. } if atom_literal_f64(atom).is_some() => {
+                atom_literal_f64(atom).is_some_and(|v| v != 0.0)
+            }
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if let Some(&init_e) = self.det_init.get(vid) {
+                    return self.eval_pred(init_e, ExprPredicate::NonZero);
+                }
+                let Some(var) = self.model.var(*vid) else {
+                    return false;
+                };
+                if !self.var_support_trusted(var) {
+                    return false;
+                }
+                match &var.ty.support {
+                    Support::Lower(lo) => expr_const_f64(self.model, *lo).is_some_and(|v| v >= 0.0),
+                    Support::Upper(hi) => expr_const_f64(self.model, *hi).is_some_and(|v| v <= 0.0),
+                    Support::Interval(lo, hi) => matches!(
+                        (
+                            expr_const_f64(self.model, *lo),
+                            expr_const_f64(self.model, *hi)
+                        ),
+                        (Some(a), Some(b)) if b > a && (a >= 0.0 || b <= 0.0)
+                    ),
+                    Support::Simplex(_) => true,
+                    _ => false,
+                }
+            }
+            ExprKind::Gather {
+                source, dim, index, ..
+            } => {
+                self.eval_pred(*source, ExprPredicate::NonZero)
+                    && self.eval_pred(*index, ExprPredicate::ValidIndex(*dim))
+            }
+            ExprKind::Map { op, args } => {
+                if args.len() != op.arity() {
+                    return false;
+                }
+                match op {
+                    MapOp::Exp | MapOp::Softplus | MapOp::Log1pExp | MapOp::Sigmoid => {
+                        self.eval_pred(args[0], ExprPredicate::Total)
+                    }
+                    MapOp::Neg | MapOp::Abs | MapOp::Square | MapOp::Inv | MapOp::Expand(_) => {
+                        self.eval_pred(args[0], ExprPredicate::NonZero)
+                    }
+                    MapOp::Sqrt => self.eval_pred(args[0], ExprPredicate::Positive),
+                    MapOp::Mul | MapOp::Div => {
+                        self.eval_pred(args[0], ExprPredicate::NonZero)
+                            && self.eval_pred(args[1], ExprPredicate::NonZero)
+                    }
+                    MapOp::Add => {
+                        (self.eval_pred(args[0], ExprPredicate::Positive)
+                            && self.eval_pred(args[1], ExprPredicate::NonNegative))
+                            || (self.eval_pred(args[0], ExprPredicate::NonNegative)
+                                && self.eval_pred(args[1], ExprPredicate::Positive))
+                            || (self.eval_pred(args[0], ExprPredicate::Negative)
+                                && self.eval_pred(args[1], ExprPredicate::Negative))
+                    }
+                    MapOp::Pow => {
+                        if let Some(exp_int) = expr_const_exact_i64(self.model, args[1]) {
+                            if exp_int == 0 {
+                                self.eval_pred(args[0], ExprPredicate::Total)
+                            } else {
+                                self.eval_pred(args[0], ExprPredicate::NonZero)
+                            }
+                        } else if expr_const_f64(self.model, args[1]) == Some(0.5) {
+                            self.eval_pred(args[0], ExprPredicate::Positive)
+                        } else {
+                            self.eval_pred(args[0], ExprPredicate::Positive)
+                                && self.eval_pred(args[1], ExprPredicate::Total)
+                        }
+                    }
+                    MapOp::Select => {
+                        self.eval_pred(args[0], ExprPredicate::Total)
+                            && self.eval_pred(args[1], ExprPredicate::NonZero)
+                            && self.eval_pred(args[2], ExprPredicate::NonZero)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn eval_gt_neg_one(&mut self, expr_id: numenomics_model::ExprId) -> bool {
+        use numenomics_model::Literal;
+
+        let Some(node) = self.model.exprs.get(expr_id) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom:
+                    Atom::Const(Literal::Real(v))
+                    | Atom::Fill {
+                        value: Literal::Real(v),
+                    },
+                ..
+            } => *v > -1.0 && v.is_finite(),
+            ExprKind::Atom {
+                atom:
+                    Atom::Const(Literal::Int(v))
+                    | Atom::Fill {
+                        value: Literal::Int(v),
+                    },
+                ..
+            } => *v > -1,
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if let Some(&init_e) = self.det_init.get(vid) {
+                    return self.eval_pred(init_e, ExprPredicate::GtNegOne);
+                }
+                let Some(var) = self.model.var(*vid) else {
+                    return false;
+                };
+                if !self.var_support_trusted(var) {
+                    return false;
+                }
+                match &var.ty.support {
+                    Support::Lower(lo) => {
+                        expr_const_f64(self.model, *lo).is_some_and(|v| v >= -1.0)
+                    }
+                    Support::Interval(lo, hi) => matches!(
+                        (
+                            expr_const_f64(self.model, *lo),
+                            expr_const_f64(self.model, *hi)
+                        ),
+                        (Some(a), Some(b)) if a >= -1.0 && b > a
+                    ),
+                    _ => self.eval_pred(expr_id, ExprPredicate::NonNegative),
+                }
+            }
+            _ => self.eval_pred(expr_id, ExprPredicate::NonNegative),
+        }
+    }
+
+    /// Provably strictly inside the open unit interval `(0, 1)` in `f64`.
+    ///
+    /// Intentionally excludes `MapOp::Sigmoid`, which rounds to `1.0` in `f64` for `|x| > 37`
+    /// and triggers `OutsideSupport` in `Logit`, `LogMix`, and `Bernoulli` lowering.
+    fn eval_unit(&mut self, expr_id: numenomics_model::ExprId) -> bool {
+        let Some(node) = self.model.exprs.get(expr_id) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom:
+                    Atom::Const(numenomics_model::Literal::Real(v))
+                    | Atom::Fill {
+                        value: numenomics_model::Literal::Real(v),
+                    },
+                ..
+            } => *v > 0.0 && *v < 1.0,
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if let Some(&init_e) = self.det_init.get(vid) {
+                    return self.eval_pred(init_e, ExprPredicate::Unit);
+                }
+                let Some(var) = self.model.var(*vid) else {
+                    return false;
+                };
+                if !self.var_support_trusted(var) {
+                    return false;
+                }
+                matches!(
+                    &var.ty.support,
+                    Support::Interval(lo, hi)
+                        if matches!(
+                            (expr_const_f64(self.model, *lo), expr_const_f64(self.model, *hi)),
+                            (Some(a), Some(b)) if a >= 0.0 && b <= 1.0 && b > a
+                        )
+                )
+            }
+            ExprKind::Gather {
+                source, dim, index, ..
+            } => {
+                self.eval_pred(*source, ExprPredicate::Unit)
+                    && self.eval_pred(*index, ExprPredicate::ValidIndex(*dim))
+            }
+            ExprKind::Map { op, args } => match op {
+                numenomics_model::MapOp::Expand(_) => {
+                    args.len() == 1 && self.eval_pred(args[0], ExprPredicate::Unit)
+                }
+                numenomics_model::MapOp::Select => {
+                    args.len() == 3
+                        && self.eval_pred(args[0], ExprPredicate::Total)
+                        && self.eval_pred(args[1], ExprPredicate::Unit)
+                        && self.eval_pred(args[2], ExprPredicate::Unit)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn eval_simplex_dim_uncached(
+        &mut self,
+        expr_id: numenomics_model::ExprId,
+    ) -> Option<numenomics_model::DimId> {
+        let node = self.model.exprs.get(expr_id)?;
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if let Some(&init_e) = self.det_init.get(vid) {
+                    return self.eval_simplex_dim(init_e);
+                }
+                let var = self.model.var(*vid)?;
+                if !self.var_support_trusted(var) {
                     return None;
                 }
-                let dim = expr_simplex_dim(model, init_e, det_init, visited_dets);
-                visited_dets.remove(vid);
-                return dim;
+                match var.ty.support {
+                    Support::Simplex(d) => Some(d),
+                    _ => None,
+                }
             }
-            let var = model.var(*vid)?;
-            if !matches!(var.kind, VarKind::Param | VarKind::Data) {
-                return None;
+            ExprKind::Gather {
+                source, dim, index, ..
+            } => {
+                if !self.eval_pred(*index, ExprPredicate::ValidIndex(*dim)) {
+                    return None;
+                }
+                let s_dim = self.eval_simplex_dim(*source)?;
+                (s_dim != *dim).then_some(s_dim)
             }
-            match var.ty.support {
-                Support::Simplex(d) => Some(d),
-                _ => None,
+            ExprKind::Map {
+                op: numenomics_model::MapOp::Expand(d),
+                args,
+            } if args.len() == 1 => {
+                let s_dim = self.eval_simplex_dim(args[0])?;
+                (s_dim != *d).then_some(s_dim)
             }
+            ExprKind::Map {
+                op: numenomics_model::MapOp::Select,
+                args,
+            } if args.len() == 3 => {
+                if !self.eval_pred(args[0], ExprPredicate::Total) {
+                    return None;
+                }
+                let d1 = self.eval_simplex_dim(args[1])?;
+                let d2 = self.eval_simplex_dim(args[2])?;
+                (d1 == d2).then_some(d1)
+            }
+            _ => None,
         }
-        ExprKind::Gather {
-            source, dim, index, ..
-        } => {
-            if !expr_provably_valid_index(model, *index, *dim, det_init, visited_dets) {
-                return None;
-            }
-            let s_dim = expr_simplex_dim(model, *source, det_init, visited_dets)?;
-            (s_dim != *dim).then_some(s_dim)
-        }
-        ExprKind::Map {
-            op: numenomics_model::MapOp::Expand(d),
-            args,
-        } if args.len() == 1 => {
-            let s_dim = expr_simplex_dim(model, args[0], det_init, visited_dets)?;
-            (s_dim != *d).then_some(s_dim)
-        }
-        ExprKind::Map {
-            op: numenomics_model::MapOp::Select,
-            args,
-        } if args.len() == 3 => {
-            if !expr_provably_total(model, args[0], det_init, visited_dets) {
-                return None;
-            }
-            let d1 = expr_simplex_dim(model, args[1], det_init, visited_dets)?;
-            let d2 = expr_simplex_dim(model, args[2], det_init, visited_dets)?;
-            (d1 == d2).then_some(d1)
-        }
-        _ => None,
     }
 }
 
 fn prior_args_provably_in_domain(
-    model: &Model,
+    ctx: &mut ProvenanceCtx<'_>,
     family: DistFamily,
     args: &[numenomics_model::ExprId],
-    det_init: &BTreeMap<VarId, numenomics_model::ExprId>,
 ) -> bool {
     if !args
         .iter()
-        .all(|&arg| expr_provably_total(model, arg, det_init, &mut BTreeSet::new()))
+        .all(|&arg| ctx.eval_pred(arg, ExprPredicate::Total))
     {
         return false;
     }
-    let pos = |e| expr_provably_positive(model, e, det_init, &mut BTreeSet::new());
-    let unit = |e| expr_provably_unit(model, e, det_init, &mut BTreeSet::new());
-    let simplex = |e| expr_simplex_dim(model, e, det_init, &mut BTreeSet::new()).is_some();
     match family {
         DistFamily::Normal | DistFamily::Cauchy | DistFamily::LogNormal => {
-            args.len() == 2 && pos(args[1])
+            args.len() == 2 && ctx.eval_pred(args[1], ExprPredicate::Positive)
         }
         DistFamily::HalfNormal
         | DistFamily::HalfCauchy
         | DistFamily::Exponential
         | DistFamily::Poisson
         | DistFamily::Dirichlet
-        | DistFamily::LkjCorrChol => args.len() == 1 && pos(args[0]),
-        DistFamily::StudentT => args.len() == 3 && pos(args[0]) && pos(args[2]),
+        | DistFamily::LkjCorrChol => {
+            args.len() == 1 && ctx.eval_pred(args[0], ExprPredicate::Positive)
+        }
+        DistFamily::StudentT => {
+            args.len() == 3
+                && ctx.eval_pred(args[0], ExprPredicate::Positive)
+                && ctx.eval_pred(args[2], ExprPredicate::Positive)
+        }
         DistFamily::HalfStudentT
         | DistFamily::Beta
         | DistFamily::Gamma
         | DistFamily::InvGamma
-        | DistFamily::Weibull => args.len() == 2 && pos(args[0]) && pos(args[1]),
-        DistFamily::Bernoulli => args.len() == 1 && unit(args[0]),
+        | DistFamily::Weibull => {
+            args.len() == 2
+                && ctx.eval_pred(args[0], ExprPredicate::Positive)
+                && ctx.eval_pred(args[1], ExprPredicate::Positive)
+        }
+        DistFamily::Bernoulli => args.len() == 1 && ctx.eval_pred(args[0], ExprPredicate::Unit),
         DistFamily::BernoulliLogit | DistFamily::PoissonLog | DistFamily::CategoricalLogit => {
             args.len() == 1
         }
-        DistFamily::Categorical => args.len() == 1 && simplex(args[0]),
+        DistFamily::Categorical => args.len() == 1 && ctx.eval_simplex_dim(args[0]).is_some(),
         _ => false,
+    }
+}
+
+fn atom_literal_f64(atom: &Atom) -> Option<f64> {
+    match *atom {
+        Atom::Const(numenomics_model::Literal::Real(v))
+        | Atom::Fill {
+            value: numenomics_model::Literal::Real(v),
+        } => v.is_finite().then_some(v),
+        Atom::Const(numenomics_model::Literal::Int(v))
+        | Atom::Fill {
+            value: numenomics_model::Literal::Int(v),
+        } =>
+        {
+            #[allow(clippy::cast_precision_loss)]
+            Some(v as f64)
+        }
+        _ => None,
     }
 }
 
@@ -1625,12 +1893,12 @@ fn expr_const_exact_i64(model: &Model, expr_id: numenomics_model::ExprId) -> Opt
 }
 
 fn prior_matches_declared_support(
-    model: &Model,
+    ctx: &mut ProvenanceCtx<'_>,
     family: DistFamily,
     support: &Support,
     args: &[numenomics_model::ExprId],
-    det_init: &BTreeMap<VarId, numenomics_model::ExprId>,
 ) -> bool {
+    let model = ctx.model;
     match family {
         DistFamily::Normal
         | DistFamily::Cauchy
@@ -1669,8 +1937,7 @@ fn prior_matches_declared_support(
                     .dim(*fin_dim)
                     .is_some_and(|dim| !matches!(dim.size, Size::Static(0)))
                     && args.len() == 1
-                    && expr_simplex_dim(model, args[0], det_init, &mut BTreeSet::new())
-                        == Some(*fin_dim)
+                    && ctx.eval_simplex_dim(args[0]) == Some(*fin_dim)
                     && numenomics_model::infer_expr_dims(
                         &model.exprs,
                         args[0],
@@ -2295,7 +2562,8 @@ impl NativeCascadeSession {
     ) -> Result<Self, String> {
         // Independently replay every emitted rewrite certificate through `numenomics-cert`.
         let certificates_verified = verify_all_plan_certificates(&plan)?;
-        let provenance = audit_normalization_provenance(&plan.model, is_stan_import);
+        let provenance =
+            audit_normalization_provenance_with_data(&plan.model, data, is_stan_import);
 
         let passes_fired: Vec<String> = plan
             .decisions
@@ -6104,5 +6372,146 @@ model non_direct_rho[N, N_edges](
             NormalizationProvenance::Unknown,
             "categorical_logit with Finite(M) != logits dim K must be Unknown"
         );
+    }
+
+    #[test]
+    fn audit_provenance_validates_bound_data_supports() {
+        let src = r"
+model positive_data_shift(d: positive) {
+    x: positive ~ half_normal(1.0)
+    y ~ normal(log(x + d), 1.0)
+}
+";
+        let model = compile_source(src, &ModuleRegistry::new(), Some("positive_data_shift"))
+            .expect("compile positive_data_shift");
+
+        // (a) Standalone audit without BoundData must NOT trust unverified `d: positive`.
+        assert_eq!(
+            audit_normalization_provenance(&model, false),
+            NormalizationProvenance::Unknown,
+            "standalone audit must not trust unverified VarKind::Data declared support"
+        );
+
+        // (b) `from_plan` with out-of-support `d = -1.0` or boundary `d = 0.0` must return Unknown.
+        for bad_d in [-1.0, 0.0] {
+            let sess_bad = NativeCascadeSession::open_num_source(
+                src,
+                None,
+                &json!({ "d": bad_d }),
+                CascadeRegime::FullNative,
+            )
+            .expect("open positive_data_shift with invalid d");
+            assert_eq!(
+                sess_bad.provenance(),
+                NormalizationProvenance::Unknown,
+                "from_plan with violating d = {bad_d} must downgrade provenance to Unknown"
+            );
+        }
+
+        // (c) `from_plan` with valid `d = 2.0` retains Exact.
+        let sess_ok = NativeCascadeSession::open_num_source(
+            src,
+            None,
+            &json!({ "d": 2.0 }),
+            CascadeRegime::FullNative,
+        )
+        .expect("open positive_data_shift with valid d");
+        assert_eq!(
+            sess_ok.provenance(),
+            NormalizationProvenance::Exact,
+            "from_plan with verified d = 2.0 should retain Exact provenance"
+        );
+
+        // Non-finite bound data must also be downgraded to Unknown.
+        let mut nan_data = BoundData::new();
+        nan_data.reals.insert("d".to_owned(), vec![f64::NAN]);
+        assert_eq!(
+            audit_normalization_provenance_with_data(&model, &nan_data, false),
+            NormalizationProvenance::Unknown,
+            "NaN bound data must downgrade provenance to Unknown"
+        );
+
+        // Simplex data validation for Categorical prior.
+        let cat_src = r"
+model cat_data[K](pi: simplex[K]) {
+    z: finite[K] ~ categorical(pi)
+}
+";
+        let cat_model =
+            compile_source(cat_src, &ModuleRegistry::new(), Some("cat_data")).expect("compile");
+        assert_eq!(
+            audit_normalization_provenance(&cat_model, false),
+            NormalizationProvenance::Unknown,
+            "standalone audit must not trust unverified simplex data"
+        );
+        let mut good_simplex = BoundData::new().with_dim("K", 3);
+        good_simplex
+            .reals
+            .insert("pi".to_owned(), vec![0.2, 0.3, 0.5]);
+        assert_eq!(
+            audit_normalization_provenance_with_data(&cat_model, &good_simplex, false),
+            NormalizationProvenance::Exact
+        );
+        let mut bad_simplex = BoundData::new().with_dim("K", 3);
+        bad_simplex
+            .reals
+            .insert("pi".to_owned(), vec![0.5, 0.5, 0.5]);
+        assert_eq!(
+            audit_normalization_provenance_with_data(&cat_model, &bad_simplex, false),
+            NormalizationProvenance::Unknown
+        );
+    }
+
+    #[test]
+    fn audit_provenance_memoizes_deep_shared_deterministic_dag() {
+        use std::fmt::Write;
+
+        let build_doubling_dag = |positive_base: bool| {
+            let mut src = String::from("model deep_dag {\n");
+            if positive_base {
+                src.push_str("    a0: positive ~ half_normal(1.0)\n");
+            } else {
+                src.push_str("    a0 ~ normal(0.0, 1.0)\n");
+            }
+            for i in 1..=35 {
+                let prev = i - 1;
+                let _ = writeln!(src, "    a{i} = a{prev} + a{prev}");
+            }
+            src.push_str("    y ~ normal(a35, a35)\n}\n");
+            compile_source(&src, &ModuleRegistry::new(), Some("deep_dag"))
+                .expect("compile 35-layer doubling DAG")
+        };
+
+        let t0 = Instant::now();
+        let pos_dag = build_doubling_dag(true);
+        assert_eq!(
+            audit_normalization_provenance(&pos_dag, false),
+            NormalizationProvenance::Exact
+        );
+        let real_dag = build_doubling_dag(false);
+        assert_eq!(
+            audit_normalization_provenance(&real_dag, false),
+            NormalizationProvenance::Unknown
+        );
+        assert!(
+            t0.elapsed().as_secs_f64() < 2.0,
+            "35-layer doubling DAG provenance audit must run in linear time, took {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn audit_provenance_rejects_logit_of_sigmoid() {
+        for src in [
+            "model m { x ~ normal(0.0, 1.0)\n y ~ normal(logit(sigmoid(x)), 1.0) }",
+            "model m { x: positive ~ half_normal(1.0)\n y ~ normal(logit(sigmoid(x)), 1.0) }",
+        ] {
+            let model = compile_source(src, &ModuleRegistry::new(), Some("m")).expect("compile");
+            assert_eq!(
+                audit_normalization_provenance(&model, false),
+                NormalizationProvenance::Unknown,
+                "logit(sigmoid(x)) saturates to 1.0 in f64 for |x| > 37 and must be Unknown"
+            );
+        }
     }
 }
