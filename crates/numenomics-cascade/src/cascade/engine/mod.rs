@@ -455,6 +455,9 @@ pub struct CascadeDiagnostics {
     pub thin: usize,
     /// Production divergences.
     pub n_divergent: u64,
+    /// Production transitions that hit `max_tree_depth` without U-turning.
+    #[serde(default)]
+    pub n_max_treedepth: u64,
     /// Production WALNUTS reversibility rejects.
     pub n_walnuts_reversibility_rejects: u64,
     /// Evaluations spent in Phase 0: the scout and the search for symmetries.
@@ -1668,6 +1671,8 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
         diag.step_size = out.diagnostics.step_size;
         diag.thin = out.diagnostics.thin;
         diag.n_divergent = out.diagnostics.n_divergent;
+        diag.n_max_treedepth = out.diagnostics.n_max_treedepth;
+        diag.n_walnuts_reversibility_rejects = out.diagnostics.n_walnuts_reversibility_rejects;
         diag.warmup_evals = inner_counter.map_or_else(
             || pre_kernel_evals + out.diagnostics.warmup_evals,
             |ic| {
