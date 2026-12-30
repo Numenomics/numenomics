@@ -49,6 +49,43 @@ pub(super) struct BlockDiagNcMvStats {
     known_log_scale: f64,
 }
 
+/// Binding for a vector or matrix MV hyperparameter (`mu`, `tau`, or `l_omega`)
+/// from either constrained `state_vars` (accumulating gradients) or `data_vars`
+/// (fixed at data load, skipping gradient writes).
+#[derive(Debug, Clone)]
+enum MvArrayParamRef {
+    State(usize),
+    Data(Vec<f64>),
+}
+
+impl MvArrayParamRef {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn as_slice<'a>(&'a self, theta: &'a [f64], len: usize) -> &'a [f64] {
+        match self {
+            Self::State(off) => &theta[*off..*off + len],
+            Self::Data(vals) => &vals[..len],
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn get(&self, theta: &[f64], idx: usize) -> f64 {
+        match self {
+            Self::State(off) => theta[*off + idx],
+            Self::Data(vals) => vals[idx],
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn add_grad(&self, idx: usize, grad: f64, g_theta: &mut [f64]) {
+        if let Self::State(off) = self {
+            g_theta[*off + idx] += grad;
+        }
+    }
+}
+
 /// Precomputed data-load sufficient statistics for one eliminated multivariate
 /// `BlockDiag(k)` varying-slopes Gaussian block.
 #[derive(Debug, Clone)]
@@ -57,14 +94,14 @@ pub(super) struct BlockDiagMvStats {
     pub(super) group_count: usize,
     pub(super) feature_dim: usize,
     data: CompressedGroups,
-    /// Offset of `mu: real[K]` in constrained state vector `theta`.
-    mu_offset: usize,
-    /// Optional offset of `tau: positive[K]` in constrained state vector `theta`.
-    tau_offset: Option<usize>,
-    /// Optional offset of `l_omega: chol_corr[K]` in constrained state vector `theta`.
-    chol_corr_offset: Option<usize>,
-    /// Offset of scalar `sigma: positive` in constrained state vector `theta`.
-    sigma_offset: usize,
+    /// Prior mean `mu: real[K]` from constrained `state_vars` or `data_vars`.
+    mu: MvArrayParamRef,
+    /// Optional prior scale `tau: positive[K]` from constrained `state_vars` or `data_vars`.
+    tau: Option<MvArrayParamRef>,
+    /// Optional prior Cholesky factor `l_omega: chol_corr[K]` from constrained `state_vars` or `data_vars`.
+    chol_corr: Option<MvArrayParamRef>,
+    /// Scalar observation scale `sigma: positive` from constrained `state_vars` or `data_vars`.
+    sigma: ScalarParamRef,
 }
 
 /// `[X_g | y_g]` of every group, compressed to `O(K^2)` numbers by orthogonal rotations.
@@ -190,6 +227,87 @@ fn residual(y: f64, x: &[f64], a: &[f64]) -> f64 {
     sum + lost
 }
 
+fn bind_mv_array_var(
+    vid: VarId,
+    label: &str,
+    expected_len: usize,
+    require_positive: bool,
+    plan: &CompiledPlan,
+    var_c_offset_map: &BTreeMap<VarId, usize>,
+    data: &BoundData,
+) -> Result<MvArrayParamRef, String> {
+    if let Some(&offset) = var_c_offset_map.get(&vid) {
+        return Ok(MvArrayParamRef::State(offset));
+    }
+    let Some(dv) = plan.post_constrained.data_vars.iter().find(|v| v.id == vid) else {
+        let name = plan
+            .model
+            .var(vid)
+            .map_or_else(|| format!("{vid:?}"), |v| format!("`{}`", v.name));
+        return Err(format!("missing {label} var {name}"));
+    };
+    let vals = data
+        .reals
+        .get(&dv.name)
+        .ok_or_else(|| format!("missing data `{}` for {label}", dv.name))?;
+    if vals.len() != expected_len {
+        return Err(format!(
+            "data `{}` len {} != expected {expected_len}",
+            dv.name,
+            vals.len()
+        ));
+    }
+    if require_positive {
+        if let Some(&bad) = vals.iter().find(|&&v| v <= 0.0 || !v.is_finite()) {
+            return Err(format!(
+                "data `{}` must be strictly positive and finite, got {bad}",
+                dv.name
+            ));
+        }
+    } else if let Some(&bad) = vals.iter().find(|&&v| !v.is_finite()) {
+        return Err(format!("non-finite entry {bad} in data `{}`", dv.name));
+    }
+    Ok(MvArrayParamRef::Data(vals.clone()))
+}
+
+fn bind_mv_scalar_positive_var(
+    vid: VarId,
+    label: &str,
+    plan: &CompiledPlan,
+    var_c_offset_map: &BTreeMap<VarId, usize>,
+    data: &BoundData,
+) -> Result<ScalarParamRef, String> {
+    if let Some(&offset) = var_c_offset_map.get(&vid) {
+        return Ok(ScalarParamRef::StateIdx(offset));
+    }
+    let Some(dv) = plan.post_constrained.data_vars.iter().find(|v| v.id == vid) else {
+        let name = plan
+            .model
+            .var(vid)
+            .map_or_else(|| format!("{vid:?}"), |v| format!("`{}`", v.name));
+        return Err(format!("missing {label} var {name}"));
+    };
+    let vals = data
+        .reals
+        .get(&dv.name)
+        .ok_or_else(|| format!("missing data `{}` for {label}", dv.name))?;
+    if vals.len() != 1 {
+        return Err(format!(
+            "data `{}` len {} != expected 1",
+            dv.name,
+            vals.len()
+        ));
+    }
+    let val = vals[0];
+    if val <= 0.0 || !val.is_finite() {
+        return Err(format!(
+            "data `{}` must be strictly positive and finite, got {val}",
+            dv.name
+        ));
+    }
+    Ok(ScalarParamRef::Const(val))
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) fn bind_mv_block(
     mv: &BlockDiagMvElimination,
@@ -235,28 +353,58 @@ pub(super) fn bind_mv_block(
         ));
     }
 
-    let mu_offset = *var_c_offset_map
-        .get(&mv.prior_mu_var)
-        .ok_or_else(|| format!("missing prior mu var `{}`", mv.prior_mu_name))?;
-    let tau_offset = match mv.prior_tau_var {
-        Some(vid) => Some(
-            *var_c_offset_map
-                .get(&vid)
-                .ok_or_else(|| format!("missing prior tau var {vid:?}"))?,
-        ),
+    let mu = bind_mv_array_var(
+        mv.prior_mu_var,
+        "prior mu",
+        feature_dim,
+        false,
+        plan,
+        var_c_offset_map,
+        data,
+    )?;
+    let tau = match mv.prior_tau_var {
+        Some(vid) => Some(bind_mv_array_var(
+            vid,
+            "prior tau",
+            feature_dim,
+            true,
+            plan,
+            var_c_offset_map,
+            data,
+        )?),
         None => None,
     };
-    let chol_corr_offset = match mv.prior_chol_corr_var {
-        Some(vid) => Some(
-            *var_c_offset_map
-                .get(&vid)
-                .ok_or_else(|| format!("missing prior chol_corr var {vid:?}"))?,
-        ),
+    let chol_corr = match mv.prior_chol_corr_var {
+        Some(vid) => {
+            let bound = bind_mv_array_var(
+                vid,
+                "prior chol_corr",
+                feature_dim * feature_dim,
+                false,
+                plan,
+                var_c_offset_map,
+                data,
+            )?;
+            if let MvArrayParamRef::Data(ref vals) = bound {
+                for row in 0..feature_dim {
+                    let diag = vals[row * feature_dim + row];
+                    if diag <= 0.0 || !diag.is_finite() {
+                        let name = plan
+                            .model
+                            .var(vid)
+                            .map_or_else(|| format!("{vid:?}"), |v| v.name.clone());
+                        return Err(format!(
+                            "data `{name}` diagonal must be strictly positive and finite, got {diag}"
+                        ));
+                    }
+                }
+            }
+            Some(bound)
+        }
         None => None,
     };
-    let sigma_offset = *var_c_offset_map
-        .get(&mv.obs_sigma_var)
-        .ok_or_else(|| format!("missing obs sigma var {:?}", mv.obs_sigma_var))?;
+    let sigma =
+        bind_mv_scalar_positive_var(mv.obs_sigma_var, "obs sigma", plan, var_c_offset_map, data)?;
 
     let mut group = Vec::with_capacity(obs_count);
     for (obs_idx, (&yi, &raw_g)) in y_vec.iter().zip(group_map).enumerate() {
@@ -290,10 +438,10 @@ pub(super) fn bind_mv_block(
         group_count,
         feature_dim,
         data: CompressedGroups::new(feature_dim, group_count, x_mat, y_vec, &group),
-        mu_offset,
-        tau_offset,
-        chol_corr_offset,
-        sigma_offset,
+        mu,
+        tau,
+        chol_corr,
+        sigma,
     })
 }
 
@@ -301,15 +449,15 @@ pub(super) fn bind_mv_block(
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn prior_factor(k: usize, blk: &BlockDiagMvStats, theta: &[f64], l0: &mut [f64]) -> Option<()> {
-    if blk.tau_offset.is_none() && blk.chol_corr_offset.is_none() {
+    if blk.tau.is_none() && blk.chol_corr.is_none() {
         return None;
     }
     for row in 0..k {
-        let scale = blk.tau_offset.map_or(1.0, |off| theta[off + row]);
+        let scale = blk.tau.as_ref().map_or(1.0, |tau| tau.get(theta, row));
         for col in 0..k {
-            l0[row * k + col] = match blk.chol_corr_offset {
+            l0[row * k + col] = match blk.chol_corr.as_ref() {
                 _ if col > row => 0.0,
-                Some(off) => scale * theta[off + row * k + col],
+                Some(chol) => scale * chol.get(theta, row * k + col),
                 None if col == row => scale,
                 None => 0.0,
             };
@@ -366,7 +514,7 @@ impl<'a> Workspace<'a> {
     #[inline(always)]
     #[allow(clippy::inline_always, clippy::many_single_char_names)]
     fn new(k: usize, blk: &BlockDiagMvStats, theta: &[f64], buffer: &'a mut [f64]) -> Option<Self> {
-        let sigma = theta[blk.sigma_offset];
+        let sigma = blk.sigma.eval(theta);
         let inv_sigma = 1.0 / sigma;
         if sigma <= 0.0 || !sigma.is_finite() || !inv_sigma.is_finite() {
             return None;
@@ -588,7 +736,7 @@ fn val_grad(
     let Some(mut w) = Workspace::new(k, blk, theta, buffer) else {
         return Err(Outcome::OutsideSupport);
     };
-    let mu = &theta[blk.mu_offset..][..k];
+    let mu = blk.mu.as_slice(theta, k);
 
     let mut count = 0.0;
     let mut ln_det = 0.0;
@@ -623,32 +771,30 @@ fn val_grad(
     }
 
     for (i, &g) in g_mu.iter().enumerate() {
-        g_theta[blk.mu_offset + i] += g;
+        blk.mu.add_grad(i, g, g_theta);
     }
     if count > 0.0 {
-        g_theta[blk.sigma_offset] += (residuals - count) * w.inv_sigma;
+        blk.sigma
+            .add_grad((residuals - count) * w.inv_sigma, g_theta);
     }
     for row in 0..k {
         for col in 0..=row {
             let g = g_l0[row * k + col];
-            let (tau, corr) = (
-                blk.tau_offset.map(|off| off + row),
-                blk.chol_corr_offset.map(|off| off + row * k + col),
-            );
-            if let Some(tau) = tau {
-                let entry = match corr {
-                    Some(corr) => theta[corr],
+            if let Some(tau) = blk.tau.as_ref() {
+                let entry = match blk.chol_corr.as_ref() {
+                    Some(chol) => chol.get(theta, row * k + col),
                     None if row == col => 1.0,
                     None => 0.0,
                 };
-                g_theta[tau] += g * entry;
+                tau.add_grad(row, g * entry, g_theta);
             }
-            if let Some(corr) = corr {
-                g_theta[corr] += g * tau.map_or(1.0, |tau| theta[tau]);
+            if let Some(chol) = blk.chol_corr.as_ref() {
+                let scale = blk.tau.as_ref().map_or(1.0, |tau| tau.get(theta, row));
+                chol.add_grad(row * k + col, g * scale, g_theta);
             }
         }
     }
-    let ln_sigma = theta[blk.sigma_offset].ln();
+    let ln_sigma = blk.sigma.eval(theta).ln();
     Ok(-count * (HALF_LN_2PI + ln_sigma) - ln_det - 0.5 * quad)
 }
 
@@ -666,7 +812,7 @@ pub(super) fn reconstruct_mv_block_into(
     debug_assert_eq!(out.len(), blk.group_count * k);
     work_buf.resize(workspace_len(k), 0.0);
     let mut w = Workspace::new(k, blk, theta, work_buf).ok_or(OUTSIDE_SUPPORT)?;
-    let mu = &theta[blk.mu_offset..][..k];
+    let mu = blk.mu.as_slice(theta, k);
     z_buf.resize(k, 0.0);
     for g in 0..blk.group_count {
         w.solve(&blk.data, g, mu);
@@ -730,7 +876,7 @@ pub(super) fn mv_conditional_moments(
     let k = blk.feature_dim;
     let mut buffer = vec![0.0; workspace_len(k)];
     let mut w = Workspace::new(k, blk, theta, &mut buffer).ok_or(OUTSIDE_SUPPORT)?;
-    let mu = &theta[blk.mu_offset..][..k];
+    let mu = blk.mu.as_slice(theta, k);
     let inv_l0 = invert_lower(k, w.l0);
     let mut out = Vec::with_capacity(blk.group_count);
     for g in 0..blk.group_count {
