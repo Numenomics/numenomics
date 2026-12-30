@@ -1839,14 +1839,13 @@ generated quantities {
 }
 ";
     let imported = import(stan);
-    // `corr_matrix` in `generated quantities` parses cleanly and omits `L @ L'` with a warning per §9.
+    // `corr_matrix` in `generated quantities` now lowers `L_Omega * L_Omega'` cleanly via `transpose(...)`.
     assert!(
         imported
-            .warnings
-            .iter()
-            .any(|w| w.contains("generated quantity `Omega` is omitted")),
-        "expected omission warning for `Omega`, got {:?}",
-        imported.warnings
+            .num_source
+            .contains("emit Omega = L_Omega @ transpose(L_Omega)"),
+        "expected emitted `Omega = L_Omega @ transpose(L_Omega)`, got:\n{}",
+        imported.num_source
     );
     // Verify exact density at two points against closed-form 2D MVN with L = diag(1, 2), Sigma = diag(1, 4).
     let data = DataEnv::new()

@@ -345,6 +345,10 @@ impl Parser {
             "vector" => StanBaseType::Vector,
             "row_vector" => StanBaseType::RowVector,
             "matrix" => StanBaseType::Matrix,
+            "cholesky_factor_corr" => StanBaseType::CholeskyFactorCorr,
+            "cholesky_factor_cov" => StanBaseType::CholeskyFactorCov,
+            "cov_matrix" => StanBaseType::CovMatrix,
+            "corr_matrix" => StanBaseType::CorrMatrix,
             _ => return None,
         };
         self.advance();
@@ -627,17 +631,20 @@ impl Parser {
                 "if" => {
                     self.advance();
                     self.expect(&TokenKind::LParen, "`(`")?;
-                    self.parse_expr(0)?;
+                    let cond = self.parse_expr(0)?;
                     self.expect(&TokenKind::RParen, "`)`")?;
-                    let mut body = self.parse_body()?;
-                    if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "else") {
+                    let then_body = self.parse_body()?;
+                    let else_body = if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "else")
+                    {
                         self.advance();
-                        body.extend(self.parse_body()?);
-                    }
-                    return Ok(StanStmt::Unsupported {
-                        construct: "if",
-                        hint: "split the data by case (for censoring: `target += d_lccdf(y_cens | ...)` over the censored rows), use `cond ? a : b` for values, or use `select(cond, a, b)` and `| weight(...)` in `.num`",
-                        body,
+                        self.parse_body()?
+                    } else {
+                        Vec::new()
+                    };
+                    return Ok(StanStmt::If {
+                        cond,
+                        then_body,
+                        else_body,
                         line,
                     });
                 }

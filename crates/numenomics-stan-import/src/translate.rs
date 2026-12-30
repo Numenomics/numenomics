@@ -104,7 +104,7 @@ impl Translator {
     }
 
     /// Like `expr`, but a comparison stays a truth value.
-    fn condition(&mut self, expr: &StanExpr, line: usize) -> Res<Expr> {
+    pub(crate) fn condition(&mut self, expr: &StanExpr, line: usize) -> Res<Expr> {
         let cond = self.value(expr, line)?;
         if !cond.ty.is_scalar() {
             return refuse("container as a condition", "Stan conditions are scalars")
@@ -1251,7 +1251,11 @@ fn coerce_fn_value(context: &str, param: StanFnParam, arg: Expr) -> Result<Expr,
             }
             Ok(arg)
         }
-        StanBaseType::Matrix => {
+        StanBaseType::Matrix
+        | StanBaseType::CholeskyFactorCorr
+        | StanBaseType::CholeskyFactorCov
+        | StanBaseType::CovMatrix
+        | StanBaseType::CorrMatrix => {
             if !matches!(arg.ty.shape, Shape::Matrix(..)) {
                 return mismatch();
             }

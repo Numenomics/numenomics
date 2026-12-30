@@ -769,6 +769,14 @@ pub const ODE_RK45_ONE_COMP_MM: &str = "ode_rk45_one_comp_mm";
 pub const ODE_BDF_TWO_POOL: &str = "ode_bdf_two_pool";
 /// Registered kernel name for constructing a 1D vector matching a template tensor's named dim.
 pub const VEC_LIKE_KERNEL: &str = "vec_like";
+/// Registered kernel name for declarative 1D scatter `scatter(base, indices, values) -> real[N]`.
+pub const SCATTER_KERNEL: &str = "scatter";
+/// Registered kernel name for `Stage::Data` thin QR orthonormal factor `qr_thin_Q(X) -> real[M, N]`.
+pub const QR_THIN_Q_KERNEL: &str = "qr_thin_Q";
+/// Registered kernel name for `Stage::Data` thin QR upper-triangular factor `qr_thin_R(X) -> real[N, N]`.
+pub const QR_THIN_R_KERNEL: &str = "qr_thin_R";
+/// Registered kernel name for `Stage::Data` dense square matrix inverse `inverse(A) -> real[N, N]`.
+pub const MATRIX_INVERSE_KERNEL: &str = "inverse";
 /// Kernel name prefix for user-defined explicit RK4(5) symbolic ODE RHS definitions.
 pub const ODE_RK45_USER_PREFIX: &str = "ode_rk45.user:";
 /// Kernel name prefix for user-defined stiff TR-BDF2 symbolic ODE RHS definitions.

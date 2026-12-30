@@ -734,6 +734,120 @@ pub fn beta_inc(a: f64, b: f64, x: f64, y: f64) -> f64 {
     }
 }
 
+/// Log complementary CDF `log P(X > x)` for `X ~ student_t(nu, mu, sigma)`.
+///
+/// Exact `-ln(2)` at `x == mu`, cancellation-free `log1p(-0.5 * I_x(nu/2, 1/2))` for `x < mu`,
+/// and log-space continued fraction for `x > mu` so extreme upper tails do not underflow.
+/// Returns `NaN` for invalid `nu <= 0`, `sigma <= 0`, or non-finite inputs.
+#[must_use]
+pub fn student_t_lccdf(x: f64, nu: f64, mu: f64, sigma: f64) -> f64 {
+    if !(x.is_finite()
+        && nu > 0.0
+        && nu.is_finite()
+        && mu.is_finite()
+        && sigma > 0.0
+        && sigma.is_finite())
+    {
+        return f64::NAN;
+    }
+    let t = (x - mu) / sigma;
+    if !t.is_finite() {
+        return f64::NAN;
+    }
+    if t == 0.0 {
+        return -std::f64::consts::LN_2;
+    }
+    let abs_t = t.abs();
+    // Large-`nu`, small-`t^2 / nu` Hill (1970) Algorithm 395 transformation (exact to ~1e-15
+    // across `nu >= 1e5` and `t^2 / nu <= 1e-4`, where Lentz's incomplete-beta CF loses digits
+    // to `1 - x = t^2 / (nu + t^2)` cancellation). Outside `t^2 / nu <= 1e-4`, the exact
+    // log-space incomplete-beta path with Stirling's `lgamma` ratio is full precision (~1e-15)
+    // and meets Hill smoothly to `< 1e-13` at the boundary.
+    if nu >= 1e5 && abs_t < 1e150 {
+        let u = (abs_t / nu.sqrt()).powi(2);
+        if u <= 1e-4 {
+            let a = nu - 0.5;
+            let z = if u < 1e-200 { t * t } else { a * u.ln_1p() };
+            // For `nu >= 1e30` and `u <= 1e-4`, Hill's correction `|corr| <= u / (48 * nu) <= 2.1e-36`,
+            // which is 20 orders of magnitude below f64 ULP (`1.0 + corr == 1.0`). Skipping it above
+            // `1e30` is exact to 0 ULPs while preventing `z^3` / `b = 48 * a^2` overflow for huge `nu`.
+            let mag = if nu < 1e30 {
+                let b = 48.0 * a * a;
+                let corr = ((((-0.4 * z - 3.3) * z - 24.0) * z - 85.5) / (0.8 * z * z + 100.0 + b)
+                    + z
+                    + 3.0)
+                    / b;
+                (1.0 + corr) * z.sqrt()
+            } else {
+                z.sqrt()
+            };
+            return normal_lccdf(if t > 0.0 { mag } else { -mag });
+        }
+    }
+    let a = 0.5 * nu;
+    let b = 0.5;
+    // Compute `px = nu / (nu + t^2)` and log-space `log_x`, `log_complement` without squaring
+    // `t` or `1/t` into overflow or underflow (handles extreme tails like `t = ±1e200` cleanly).
+    let ln_s = abs_t.ln() - 0.5 * nu.ln();
+    let (px, py, log_x, log_complement) = if ln_s > 20.0 {
+        let inv_s2 = if ln_s > 170.0 {
+            0.0
+        } else {
+            (-2.0 * ln_s).exp()
+        };
+        let ln1p_inv = inv_s2.ln_1p();
+        let log_x = -2.0 * ln_s - ln1p_inv;
+        let log_complement = -ln1p_inv;
+        (
+            inv_s2 / (1.0 + inv_s2),
+            1.0 / (1.0 + inv_s2),
+            log_x,
+            log_complement,
+        )
+    } else if ln_s < -20.0 {
+        let u = (2.0 * ln_s).exp();
+        let ln1p_u = u.ln_1p();
+        let log_x = -ln1p_u;
+        let log_complement = 2.0 * ln_s - ln1p_u;
+        (1.0 / (1.0 + u), u / (1.0 + u), log_x, log_complement)
+    } else {
+        let u = (t / nu.sqrt()).powi(2);
+        let ln1p_u = u.ln_1p();
+        (1.0 / (1.0 + u), u / (1.0 + u), -ln1p_u, u.ln() - ln1p_u)
+    };
+    // Exact Stirling ratio for `lgamma(a + 0.5) - lgamma(a)` at large `a` to avoid cancellation.
+    let ln_gamma_ratio = if a >= 1e4 {
+        let inv_a = 1.0 / a;
+        let inv_a2 = inv_a * inv_a;
+        0.5 * a.ln() - 0.125 * inv_a + (1.0 / 192.0) * inv_a * inv_a2
+            - (1.0 / 640.0) * inv_a * inv_a2 * inv_a2
+    } else {
+        lgamma(a + b) - lgamma(a)
+    };
+    let ln_beta_inv = ln_gamma_ratio - 0.5 * std::f64::consts::PI.ln();
+    if t > 0.0 {
+        let ln_ibeta = if px < (a + 1.0) / (a + b + 2.0) {
+            let ln_kernel = ln_beta_inv + a * log_x + b * log_complement;
+            ln_kernel + (beta_fraction(a, b, px) / a).ln()
+        } else {
+            let ln_comp =
+                ln_beta_inv + a * log_x + b * log_complement + (beta_fraction(b, a, py) / b).ln();
+            (-ln_comp.exp()).ln_1p()
+        };
+        -std::f64::consts::LN_2 + ln_ibeta
+    } else {
+        let ibeta = if px < (a + 1.0) / (a + b + 2.0) {
+            let ln_kernel = ln_beta_inv + a * log_x + b * log_complement;
+            (ln_kernel + (beta_fraction(a, b, px) / a).ln()).exp()
+        } else {
+            let ln_comp =
+                ln_beta_inv + a * log_x + b * log_complement + (beta_fraction(b, a, py) / b).ln();
+            (1.0 - ln_comp.exp()).max(0.0)
+        };
+        (-0.5 * ibeta).ln_1p()
+    }
+}
+
 /// Continued fraction of the incomplete beta function, by Lentz's recurrence.
 fn beta_fraction(a: f64, b: f64, x: f64) -> f64 {
     let mut c = 1.0;
@@ -757,4 +871,171 @@ fn beta_fraction(a: f64, b: f64, x: f64) -> f64 {
         }
     }
     h
+}
+
+#[cfg(test)]
+mod student_t_lccdf_tests {
+    use super::*;
+
+    #[test]
+    fn student_t_lccdf_matches_closed_forms() {
+        // Zero-centered at x == mu is exact -ln(2) for any nu, sigma.
+        for (nu, sigma) in [(1.0, 1.0), (3.0, 2.5), (7.5, 0.4), (100.0, 10.0)] {
+            assert_eq!(
+                student_t_lccdf(0.0, nu, 0.0, sigma),
+                -std::f64::consts::LN_2
+            );
+            assert_eq!(
+                student_t_lccdf(1.5, nu, 1.5, sigma),
+                -std::f64::consts::LN_2
+            );
+        }
+        // nu == 1 (Cauchy): P(X > x) = 0.5 - atan((x - mu)/sigma) / pi = atan2(sigma, x - mu) / pi.
+        for &(x, mu, sigma) in &[
+            (0.0_f64, 1.2_f64, 2.5_f64),
+            (0.0, -1.2, 2.5),
+            (0.0, -20.0, 1.0),
+            (0.0, 5.0, 0.3),
+        ] {
+            let expected = (sigma.atan2(x - mu) / std::f64::consts::PI).ln();
+            let got = student_t_lccdf(x, 1.0, mu, sigma);
+            assert!(
+                (got - expected).abs() < 1e-13,
+                "nu=1 x={x} mu={mu} sigma={sigma}: got {got}, expected {expected}"
+            );
+        }
+        // nu == 2: P(T > t) = 0.5 * (1 - t / sqrt(2 + t^2)).
+        for &(x, mu, sigma) in &[
+            (0.0_f64, 1.0_f64, 2.0_f64),
+            (0.0, -1.5, 0.7),
+            (0.0, -10.0, 1.0),
+        ] {
+            let t = (x - mu) / sigma;
+            let expected = if t > 0.0 {
+                // 0.5 * (1 - t / sqrt(2 + t^2)) = 1 / (sqrt(2 + t^2) * (sqrt(2 + t^2) + t))
+                let s = (2.0 + t * t).sqrt();
+                (1.0 / (s * (s + t))).ln()
+            } else {
+                (0.5 * (1.0 - t / (2.0 + t * t).sqrt())).ln()
+            };
+            let got = student_t_lccdf(x, 2.0, mu, sigma);
+            assert!(
+                (got - expected).abs() < 1e-13,
+                "nu=2 x={x} mu={mu} sigma={sigma}: got {got}, expected {expected}"
+            );
+        }
+        // nu == 3: P(T > t) = 0.5 - (atan(t/sqrt(3)) + (t/sqrt(3)) / (1 + t^2/3)) / pi.
+        for &(x, mu, sigma) in &[
+            (0.0_f64, 1.0_f64, 2.5_f64),
+            (0.0, -1.0, 2.5),
+            (0.0, 3.0, 0.5),
+        ] {
+            let t = (x - mu) / sigma;
+            let r = t / 3.0_f64.sqrt();
+            let cdf = 0.5 + (r.atan() + r / (1.0 + r * r)) / std::f64::consts::PI;
+            let expected = (1.0 - cdf).ln();
+            let got = student_t_lccdf(x, 3.0, mu, sigma);
+            assert!(
+                (got - expected).abs() < 1e-13,
+                "nu=3 x={x} mu={mu} sigma={sigma}: got {got}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn student_t_lccdf_extreme_tails_and_asymptotic_continuity() {
+        // Extreme upper tail (nu=1, t=1e200): exact Cauchy log(1 / (pi * 1e200)) ≈ -461.661748.
+        let extreme_hi = student_t_lccdf(1e200, 1.0, 0.0, 1.0);
+        let expected_hi = -200.0 * 10.0_f64.ln() - std::f64::consts::PI.ln();
+        assert!(extreme_hi.is_finite(), "expected finite, got {extreme_hi}");
+        assert!(
+            (extreme_hi - expected_hi).abs() < 1e-11,
+            "extreme upper tail: got {extreme_hi}, expected {expected_hi}"
+        );
+        // Extreme lower tail (nu=1, t=-1e200): finite and ~ -1 / (pi * 1e200) (within f64 of 0).
+        let extreme_lo = student_t_lccdf(-1e200, 1.0, 0.0, 1.0);
+        assert!(extreme_lo.is_finite(), "expected finite, got {extreme_lo}");
+        assert!(
+            extreme_lo <= 0.0 && extreme_lo > -1e-199,
+            "extreme lower tail out of bounds: {extreme_lo}"
+        );
+        // Huge nu (nu=1e12, t=±5.0): matches normal_lccdf(±5.0) without lgamma cancellation.
+        for t in [5.0_f64, -5.0_f64] {
+            let got = student_t_lccdf(t, 1e12, 0.0, 1.0);
+            let norm = normal_lccdf(t);
+            assert!(got.is_finite(), "huge nu t={t}: got {got}");
+            assert!(
+                (got - norm).abs() < 1e-8 * (1.0 + norm.abs()),
+                "huge nu t={t}: got {got}, normal_lccdf={norm}"
+            );
+        }
+        // Huge nu with large t (nu=1e12, t=1e6): finite via Stirling ratio.
+        let huge_nu_large_t = student_t_lccdf(1e6, 1e12, 0.0, 1.0);
+        assert!(
+            huge_nu_large_t.is_finite() && huge_nu_large_t < 0.0,
+            "huge nu large t: got {huge_nu_large_t}"
+        );
+        // Astra R2 P1: (nu = 1e8, t = 9999.0) has t^2 / nu ≈ 1 so normal asymptotic is invalid;
+        // exact log-space incomplete-beta gives ≈ -34.652369e6 (NOT -39.2e6 from Cornish-Fisher).
+        let mid_ratio = student_t_lccdf(9999.0, 1e8, 0.0, 1.0);
+        let expected_exact = -34_652_368.810_660_92;
+        assert!(mid_ratio.is_finite(), "nu=1e8, t=9999: got {mid_ratio}");
+        assert!(
+            (mid_ratio - expected_exact).abs() < 1e-5 * expected_exact.abs(),
+            "nu=1e8, t=9999: got {mid_ratio}, expected {expected_exact}"
+        );
+        // Continuity across the `t^2 / nu = 1e-4` handover boundary between Hill (1970) and
+        // exact log-space incomplete beta at nu = 1e5, 1e8, 1e12 (both positive and negative t).
+        for nu in [1e5_f64, 1e8_f64, 1e12_f64] {
+            let t_cut = 1e-2 * nu.sqrt();
+            let eps = 1e-7 * t_cut;
+            let below = student_t_lccdf(t_cut - eps, nu, 0.0, 1.0);
+            let above = student_t_lccdf(t_cut + eps, nu, 0.0, 1.0);
+            let mid_below = student_t_lccdf(t_cut - 2.0 * eps, nu, 0.0, 1.0);
+            // Linear extrapolation from `t_cut - 2*eps` and `t_cut - eps` to `t_cut + eps`
+            // (a step of `2*eps` beyond `t_cut - eps`).
+            let extrapolated = 3.0 * below - 2.0 * mid_below;
+            assert!(
+                (above - extrapolated).abs() < 1e-10 * (1.0 + above.abs()),
+                "cutoff discontinuity at nu={nu:e}, t_cut={t_cut}: below={below:.15}, above={above:.15}, extrap={extrapolated:.15}"
+            );
+            let neg_below = student_t_lccdf(-(t_cut - eps), nu, 0.0, 1.0);
+            let neg_above = student_t_lccdf(-(t_cut + eps), nu, 0.0, 1.0);
+            let neg_mid = student_t_lccdf(-(t_cut - 2.0 * eps), nu, 0.0, 1.0);
+            let neg_extrap = 3.0 * neg_below - 2.0 * neg_mid;
+            assert!(
+                (neg_above - neg_extrap).abs() < 1e-10 * (1.0 + neg_above.abs()),
+                "negative cutoff discontinuity at nu={nu:e}, t_cut={t_cut}: below={neg_below:.15}, above={neg_above:.15}, extrap={neg_extrap:.15}"
+            );
+        }
+        // Astra R3 P1: extreme huge-`nu` / large-`t` pairs where `z^3` or `b = 48*a^2` would
+        // overflow `f64::MAX` must stay finite, properly ordered, non-reversed, and match
+        // `normal_lccdf` to relative precision `~1e-10`.
+        for (nu, t_mag) in [(1e120_f64, 1e55_f64), (1e200_f64, 1e95_f64)] {
+            let pos = student_t_lccdf(t_mag, nu, 0.0, 1.0);
+            let neg = student_t_lccdf(-t_mag, nu, 0.0, 1.0);
+            let norm_pos = normal_lccdf(t_mag);
+            let norm_neg = normal_lccdf(-t_mag);
+            assert!(
+                pos.is_finite() && pos < -1e100,
+                "positive huge-nu tail invalid for nu={nu:e}, t={t_mag:e}: got {pos:e}"
+            );
+            assert!(
+                neg.is_finite() && neg <= 0.0 && neg > -1e-100,
+                "negative huge-nu tail invalid for nu={nu:e}, t=-{t_mag:e}: got {neg:e}"
+            );
+            assert!(
+                pos < neg,
+                "tail ordering reversed for nu={nu:e}, t={t_mag:e}"
+            );
+            assert!(
+                (pos - norm_pos).abs() <= 1e-10 * norm_pos.abs(),
+                "positive tail mismatch for nu={nu:e}, t={t_mag:e}: got {pos:e}, normal={norm_pos:e}"
+            );
+            assert!(
+                (neg - norm_neg).abs() <= 1e-10 * (1.0 + norm_neg.abs()),
+                "negative tail mismatch for nu={nu:e}, t=-{t_mag:e}: got {neg:e}, normal={norm_neg:e}"
+            );
+        }
+    }
 }

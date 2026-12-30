@@ -1017,6 +1017,7 @@ dependencies = [
 name = "numenomics-stan-import"
 version = "0.9.1"
 dependencies = [
+ "numenomics-core",
  "numenomics-model",
  "numenomics-passes",
  "numenomics-ref",

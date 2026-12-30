@@ -1,6 +1,7 @@
 //! Consolidated integration test suite (single binary to eliminate redundant
 //! LLVM codegen, linking, and target/ disk bloat across test targets).
 
+mod brms_unblockers;
 mod common;
 mod issue_195;
 mod lpmf_and_2d_recurrences;

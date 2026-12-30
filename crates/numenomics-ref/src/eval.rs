@@ -4,11 +4,12 @@ use crate::env::{DataEnv, ParamEnv};
 use crate::math::{
     cauchit_inv, cholesky_lower, cloglog_inv, dirichlet_logp, dirichlet_multinomial_logp, erfcx_fn,
     lgamma, lkj_corr_chol_logp, log_add_exp, log_bessel_i0, log_diff_exp, log_mix, log_sum_exp,
-    multinomial_logit_logp, multinomial_logp, mv_normal_chol_logp, mv_normal_logp,
-    mv_normal_mix_logp, mv_normal_prec_logp, mv_student_t_logp, mv_student_t_mix_logp,
-    ordered_acat_logp, ordered_cratio_logp, ordered_logistic_logp, ordered_probit_logp,
-    ordered_sratio_logp, phi_approx, scalar_dist_cens_logp, scalar_dist_logp,
-    scalar_dist_trunc_logp, sigmoid, softplus, std_normal_lcdf, tan_half_inv, wiener_lccdf_logp,
+    matrix_inverse_ref, multinomial_logit_logp, multinomial_logp, mv_normal_chol_logp,
+    mv_normal_logp, mv_normal_mix_logp, mv_normal_prec_logp, mv_student_t_logp,
+    mv_student_t_mix_logp, ordered_acat_logp, ordered_cratio_logp, ordered_logistic_logp,
+    ordered_probit_logp, ordered_sratio_logp, phi_approx, qr_thin_ref, scalar_dist_cens_logp,
+    scalar_dist_logp, scalar_dist_trunc_logp, sigmoid, softplus, std_normal_lcdf, tan_half_inv,
+    wiener_lccdf_logp,
 };
 use crate::tensor::{
     Scalar, Tensor, axis_positions, combine_broadcast_dims, combine_broadcast_dims_nary,
@@ -16,9 +17,10 @@ use crate::tensor::{
 };
 use numenomics_model::{
     Atom, DensityKernel, DimId, DistFamily, DistModifier, Dtype, Evaluator, ExprId, ExprKind,
-    FactorKind, FaultKind, GpKernel, Layout, LinOp, Literal, MapOp, Model, Outcome, PotentialRole,
-    ScanOutput, Size, SourceSpan, Support, VEC_LIKE_KERNEL, VarId, VarKind, VarLayout,
-    infer_expr_dims, is_ode_kernel, parse_user_ode_kernel,
+    FactorKind, FaultKind, GpKernel, Layout, LinOp, Literal, MATRIX_INVERSE_KERNEL, MapOp, Model,
+    Outcome, PotentialRole, QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, SCATTER_KERNEL, ScanOutput, Size,
+    SourceSpan, Support, VEC_LIKE_KERNEL, VarId, VarKind, VarLayout, infer_expr_dims,
+    is_ode_kernel, parse_user_ode_kernel,
 };
 use std::collections::BTreeMap;
 
@@ -1764,6 +1766,161 @@ impl<'a> EvalContext<'a> {
                             dims: tmpl.dims,
                             shape: tmpl.shape,
                             data,
+                        })
+                    } else if kernel.0 == SCATTER_KERNEL {
+                        if args.len() != 3 {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "`{SCATTER_KERNEL}` expects 3 arguments, got {}",
+                                    args.len()
+                                ),
+                            });
+                        }
+                        let base = self.eval_expr_inner(args[0], custom_kernel.as_deref_mut())?;
+                        let indices =
+                            self.eval_expr_inner(args[1], custom_kernel.as_deref_mut())?;
+                        let values = self.eval_expr_inner(args[2], custom_kernel.as_deref_mut())?;
+                        if base.dims.len() != 1 {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "`{SCATTER_KERNEL}` base must be 1D, got shape {:?}",
+                                    base.shape
+                                ),
+                            });
+                        }
+                        if indices.data.len() != values.data.len() {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "`{SCATTER_KERNEL}` indices len {} != values len {}",
+                                    indices.data.len(),
+                                    values.data.len()
+                                ),
+                            });
+                        }
+                        let len = base.shape[0];
+                        let all_int = base.data.iter().all(|s| matches!(s, Scalar::Int(_)))
+                            && values.data.iter().all(|s| matches!(s, Scalar::Int(_)));
+                        let mut out: Vec<Scalar> = if all_int {
+                            base.data
+                        } else {
+                            base.data
+                                .iter()
+                                .map(|s| s.as_f64(site).map(Scalar::Real))
+                                .collect::<Result<Vec<_>, _>>()?
+                        };
+                        for (idx_s, val_s) in indices.data.iter().zip(&values.data) {
+                            let raw_idx = idx_s.as_i64(site)?;
+                            let Ok(idx) = usize::try_from(raw_idx) else {
+                                return Err(Outcome::Fault {
+                                    site,
+                                    kind: FaultKind::IndexOutOfBounds,
+                                    message: format!(
+                                        "`{SCATTER_KERNEL}` negative index {raw_idx} out of bounds for len {len}"
+                                    ),
+                                });
+                            };
+                            if idx >= len {
+                                return Err(Outcome::Fault {
+                                    site,
+                                    kind: FaultKind::IndexOutOfBounds,
+                                    message: format!(
+                                        "`{SCATTER_KERNEL}` index {idx} out of bounds for len {len}"
+                                    ),
+                                });
+                            }
+                            out[idx] = if all_int {
+                                *val_s
+                            } else {
+                                Scalar::Real(val_s.as_f64(site)?)
+                            };
+                        }
+                        Ok(Tensor {
+                            dims: base.dims,
+                            shape: base.shape,
+                            data: out,
+                        })
+                    } else if kernel.0 == QR_THIN_Q_KERNEL || kernel.0 == QR_THIN_R_KERNEL {
+                        if args.len() != 1 {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "`{}` expects 1 matrix argument, got {}",
+                                    kernel.0,
+                                    args.len()
+                                ),
+                            });
+                        }
+                        let mat = self.eval_expr_inner(args[0], custom_kernel.as_deref_mut())?;
+                        if mat.dims.len() != 2 {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "`{}` requires a 2D matrix, got shape {:?}",
+                                    kernel.0, mat.shape
+                                ),
+                            });
+                        }
+                        let raw: Vec<f64> = mat
+                            .data
+                            .iter()
+                            .map(|s| s.as_f64(site))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let (q, r) = qr_thin_ref(mat.shape[0], mat.shape[1], &raw, site)?;
+                        if kernel.0 == QR_THIN_Q_KERNEL {
+                            Ok(Tensor {
+                                dims: mat.dims,
+                                shape: mat.shape,
+                                data: q.into_iter().map(Scalar::Real).collect(),
+                            })
+                        } else {
+                            let k_dim = mat.dims[1];
+                            let k_len = mat.shape[1];
+                            Ok(Tensor {
+                                dims: vec![k_dim, k_dim],
+                                shape: vec![k_len, k_len],
+                                data: r.into_iter().map(Scalar::Real).collect(),
+                            })
+                        }
+                    } else if kernel.0 == MATRIX_INVERSE_KERNEL {
+                        if args.len() != 1 {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "`{MATRIX_INVERSE_KERNEL}` expects 1 square matrix argument, got {}",
+                                    args.len()
+                                ),
+                            });
+                        }
+                        let mat = self.eval_expr_inner(args[0], custom_kernel.as_deref_mut())?;
+                        if mat.dims.len() != 2 || mat.shape[0] != mat.shape[1] {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "`{MATRIX_INVERSE_KERNEL}` requires a 2D square matrix, got shape {:?}",
+                                    mat.shape
+                                ),
+                            });
+                        }
+                        let raw: Vec<f64> = mat
+                            .data
+                            .iter()
+                            .map(|s| s.as_f64(site))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let inv = matrix_inverse_ref(mat.shape[0], &raw, site)?;
+                        Ok(Tensor {
+                            dims: mat.dims,
+                            shape: mat.shape,
+                            data: inv.into_iter().map(Scalar::Real).collect(),
                         })
                     } else if let Some(density) = DensityKernel::from_name(&kernel.0) {
                         let mut evaluated = Vec::with_capacity(args.len());
