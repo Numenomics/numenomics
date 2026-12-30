@@ -3,9 +3,13 @@
 //!
 //! ### Formal verification
 //! Exact invariance of evidence `Z` and Meng–Wong bridge weights under frozen-transport pullback
-//! (`z`-coordinates) is formally proved in **`Numenomics/pudding#179`** (Lean 4 theorems
-//! `GroupWhitening.map_run_base`, `integral_run_eq`, `bridge_in_frozen_transport_coords`, and
-//! `bridge_weight_in_frozen_transport_coords`).
+//! (`z`-coordinates) is formally proved in:
+//! - **`Numenomics/pudding#179`** (`GroupWhitening.map_run_base`, `integral_run_eq`,
+//!   `bridge_in_frozen_transport_coords`, and `bridge_weight_in_frozen_transport_coords`),
+//! - **`Numenomics/pudding#183`** (`ShearTransport.lean`: `TriangularQuadLinearShear`,
+//!   `det_fderiv_apply = 1`, `log_abs_det_fderiv_apply = 0`, `MeasurePreserving`, and
+//!   `bridge_in_frozen_transport_triShear_comp_run` / `bridge_in_frozen_transport_run_comp_triShear`
+//!   / `bridge_in_frozen_transport_shear_comp_run` / `bridge_in_frozen_transport_comp_shear`).
 //!
 //! ### Compile-time correctness invariants
 //! 1. **Frozen-only pullback**: [`TransportPipeline<Adapting>`] ([`AdaptingTransport`]) permits
@@ -51,6 +55,7 @@ use crate::cascade::engine::integral_estimate::{
     IntegralEstimateSummary, run_cross_fit_bridge_integral_estimate_mapped,
 };
 use crate::cascade::engine::neck_pencil::NeckPencilTransport;
+use crate::cascade::engine::quadratic_shear::QuadraticShearTransport;
 use crate::cascade::engine::subspace_funnel::SubspaceFunnel;
 use crate::error::VNextError;
 use crate::target::Target;
@@ -135,8 +140,8 @@ pub trait FrozenDiffeomorphism: Send + Sync {
 }
 
 /// Typestate transport pipeline composing an optional outermost [`ConditionalTransport`]
-/// (`CondGaussianTransport`, `ChildFunnels`, or `NeckPencilTransport`) with zero or more
-/// inner [`SubspaceFunnel`] layers: `x = T_cg(T_0(T_1(...(z))))`.
+/// (`CondGaussianTransport`, `ChildFunnels`, `NeckPencilTransport`, or `QuadraticShearTransport`)
+/// with zero or more inner [`SubspaceFunnel`] layers: `x = T_cg(T_0(T_1(...(z))))`.
 #[derive(Clone, Debug)]
 pub struct TransportPipeline<S: sealed::TransportState> {
     dim: usize,
@@ -207,6 +212,12 @@ impl TransportPipeline<Adapting> {
     /// Install a [`NeckPencilTransport`] as the outermost layer during warmup.
     pub fn set_neck_pencil(&mut self, np: NeckPencilTransport) {
         self.cond_gaussian = Some(ConditionalTransport::NeckPencil(Box::new(np)));
+    }
+
+    /// Install a volume-preserving [`QuadraticShearTransport`] (`log|det DT| == 0`,
+    /// `Numenomics/pudding#183` `ShearTransport.lean`) as the outermost layer during warmup.
+    pub fn set_quadratic_shear(&mut self, qs: QuadraticShearTransport) {
+        self.cond_gaussian = Some(ConditionalTransport::QuadraticShear(Box::new(qs)));
     }
 
     /// Append an inner [`SubspaceFunnel`] layer during warmup.
@@ -288,6 +299,15 @@ impl TransportPipeline<Frozen> {
         t.freeze()
     }
 
+    /// Construct a frozen transport from an already-fitted [`QuadraticShearTransport`]
+    /// (`Numenomics/pudding#183` `ShearTransport.lean`).
+    #[must_use]
+    pub fn from_quadratic_shear(dim: usize, qs: QuadraticShearTransport) -> Self {
+        let mut t = AdaptingTransport::new(dim);
+        t.set_quadratic_shear(qs);
+        t.freeze()
+    }
+
     /// Unique monotonic identifier assigned when this transport was frozen.
     #[inline]
     #[must_use]
@@ -308,12 +328,22 @@ impl TransportPipeline<Frozen> {
         &self.funnels
     }
 
-    /// Returns `true` iff an outermost conditional-Gaussian / child-funnel / neck-pencil
-    /// transport is active.
+    /// Returns `true` iff an outermost conditional-Gaussian / child-funnel / neck-pencil /
+    /// quadratic-shear transport is active.
     #[inline]
     #[must_use]
     pub fn has_cond_gaussian(&self) -> bool {
         self.cond_gaussian.is_some()
+    }
+
+    /// Returns `true` iff a frozen [`QuadraticShearTransport`] is active as the outermost layer.
+    #[inline]
+    #[must_use]
+    pub fn has_quadratic_shear(&self) -> bool {
+        matches!(
+            self.cond_gaussian,
+            Some(ConditionalTransport::QuadraticShear(_))
+        )
     }
 
     /// Number of active [`SubspaceFunnel`] layers.
@@ -1184,5 +1214,201 @@ mod tests {
             matches!(err_mapped, VNextError::InvalidInput(_)),
             "expected InvalidInput, got {err_mapped:?}"
         );
+    }
+
+    #[test]
+    fn frozen_transport_quadratic_shear_and_funnel_composition_roundtrip_and_fd_grad_parity() {
+        use crate::cascade::engine::quadratic_shear::{QuadLinearTerm, QuadraticShearTransport};
+
+        // Compose outer `QuadraticShearTransport` (`log|det| == 0`, Numenomics/pudding#183)
+        // with inner `SubspaceFunnel`: `x = T_shear(T_funnel(z))`.
+        let d = 4;
+        let target = ExactNealFunnel {
+            dim: d,
+            sigma_v: 2.0,
+        };
+        let shear = QuadraticShearTransport::from_triangular_quad_linear(
+            d,
+            vec![
+                QuadLinearTerm {
+                    child: 1,
+                    parent: 0,
+                    quad: 0.35,
+                    lin: -0.4,
+                },
+                QuadLinearTerm {
+                    child: 2,
+                    parent: 0,
+                    quad: -0.2,
+                    lin: 0.25,
+                },
+                QuadLinearTerm {
+                    child: 3,
+                    parent: 1,
+                    quad: 0.15,
+                    lin: 0.3,
+                },
+            ],
+        )
+        .expect("valid TriangularQuadLinearShear");
+
+        let block = FunnelBlock {
+            driver: vec![1.0, 0.0, 0.0, 0.0],
+            children: vec![
+                vec![0.0, 1.0, 0.0, 0.0],
+                vec![0.0, 0.0, 1.0, 0.0],
+                vec![0.0, 0.0, 0.0, 1.0],
+            ],
+            slope: 0.4,
+            intercept: 0.05,
+        };
+        let mut factor = vec![0.0; d * d];
+        for i in 0..d {
+            factor[i * d + i] = 1.0;
+        }
+        let funnel = SubspaceFunnel::new(vec![0.15, -0.1, 0.05, 0.2], factor, block)
+            .expect("valid SubspaceFunnel");
+
+        let mut adapting = AdaptingTransport::new(d);
+        adapting.set_quadratic_shear(shear);
+        adapting.push_funnel(funnel);
+        let frozen = adapting.freeze();
+        assert!(frozen.has_quadratic_shear());
+        assert_eq!(frozen.n_funnels(), 1);
+
+        let pulled = FrozenPullbackTarget::new(&target, &frozen);
+
+        // Verify exact inverse roundtrip `< 1e-12` and exact log_det = funnel_log_det + 0.
+        let z = vec![-0.8, 0.5, -0.3, 0.6];
+        let (x, log_det) = frozen.forward_with_log_det(&z);
+        let z_rt = frozen.inverse(&x);
+        for j in 0..d {
+            assert!(
+                (z_rt[j] - z[j]).abs() < 1e-12,
+                "composed inverse mismatch at coord {j}: {} vs {}",
+                z_rt[j],
+                z[j]
+            );
+        }
+        let (x_rt, _) = frozen.forward_with_log_det(&z_rt);
+        for j in 0..d {
+            assert!(
+                (x_rt[j] - x[j]).abs() < 1e-12,
+                "composed forward roundtrip mismatch at coord {j}: {} vs {}",
+                x_rt[j],
+                x[j]
+            );
+        }
+
+        // Verify exact pullback density and FD gradient parity `< 1e-7`.
+        let lp = pulled.log_density(&z);
+        let expected_lp = target.log_density(&x) + log_det;
+        assert!((lp - expected_lp).abs() < 1e-12);
+
+        let mut grad = vec![0.0; d];
+        let lp_g = pulled.log_density_grad(&z, &mut grad);
+        assert!((lp_g - lp).abs() < 1e-12);
+
+        let eps = 1e-6;
+        for j in 0..d {
+            let mut zp = z.clone();
+            let mut zm = z.clone();
+            zp[j] += eps;
+            zm[j] -= eps;
+            let fd = (pulled.log_density(&zp) - pulled.log_density(&zm)) / (2.0 * eps);
+            assert!(
+                (grad[j] - fd).abs() < 1e-7 * (1.0 + fd.abs()),
+                "composed grad[{j}]={} != fd={fd}",
+                grad[j]
+            );
+        }
+    }
+
+    #[test]
+    fn frozen_transport_quadratic_shear_bridge_preserves_exact_log_z_on_rosenbrock() {
+        use crate::cascade::engine::quadratic_shear::{QuadLinearTerm, QuadraticShearTransport};
+
+        // Normalized 10D paired Rosenbrock (`exact log Z = 0.0`):
+        //   x_{2k} ~ N(1, 0.5),  x_{2k+1} | x_{2k} ~ N(x_{2k}^2, 1/(2b))
+        let d = 10;
+        let b = 25.0_f64;
+        let norm_per_pair = -core::f64::consts::PI.ln() + 0.5 * b.ln();
+        let target = FnTarget::new(
+            d,
+            move |x: &[f64]| {
+                let mut lp = 0.0;
+                for k in 0..(d / 2) {
+                    let a = x[2 * k];
+                    let c = x[2 * k + 1];
+                    let r1 = 1.0 - a;
+                    let r2 = c - a * a;
+                    lp += norm_per_pair - r1 * r1 - b * r2 * r2;
+                }
+                lp
+            },
+            move |x: &[f64], g: &mut [f64]| {
+                let mut lp = 0.0;
+                for k in 0..(d / 2) {
+                    let a = x[2 * k];
+                    let c = x[2 * k + 1];
+                    let r1 = 1.0 - a;
+                    let r2 = c - a * a;
+                    lp += norm_per_pair - r1 * r1 - b * r2 * r2;
+                    g[2 * k] = 2.0 * r1 + 4.0 * b * a * r2;
+                    g[2 * k + 1] = -2.0 * b * r2;
+                }
+                lp
+            },
+        )
+        .with_normalization(NormalizationProvenance::Exact);
+
+        // Exact unit-Jacobian shear `x_{2k+1} = z_{2k+1} + z_{2k}^2` (`Numenomics/pudding#183`).
+        let terms: Vec<QuadLinearTerm> = (0..(d / 2))
+            .map(|k| QuadLinearTerm {
+                child: 2 * k + 1,
+                parent: 2 * k,
+                quad: 1.0,
+                lin: 0.0,
+            })
+            .collect();
+        let shear = QuadraticShearTransport::from_triangular_quad_linear(d, terms)
+            .expect("valid Rosenbrock shear");
+        let frozen = FrozenTransport::from_quadratic_shear(d, shear);
+        let pulled = FrozenPullbackTarget::new(&target, &frozen);
+
+        // Exact draws in x-space pulled back to z-space (where target is exact Gaussian!).
+        let s0 = (0.5_f64).sqrt();
+        let s1 = (0.5 / b).sqrt();
+        let mut x_chains = Vec::with_capacity(4);
+        for c in 0..4_u32 {
+            let mut rng = Substream::new(909, PhaseDomain::Pilot, c, 0);
+            let mut ch = Vec::with_capacity(250);
+            for _ in 0..250 {
+                let mut x = vec![0.0; d];
+                for k in 0..(d / 2) {
+                    let a = 1.0 + s0 * rng.normal_f64();
+                    let y = a * a + s1 * rng.normal_f64();
+                    x[2 * k] = a;
+                    x[2 * k + 1] = y;
+                }
+                ch.push(x);
+            }
+            x_chains.push(ch);
+        }
+        let z_coords = pulled
+            .pull_back_chains(&x_chains)
+            .expect("exact Rosenbrock draws pull back cleanly");
+
+        let summary = pulled
+            .run_cross_fit_bridge(&z_coords, OutputContract::IntegralEstimate, 42, 4_096)
+            .expect("frozen-shear bridge succeeds");
+        assert!(
+            summary.log_z_hat.abs() < 0.03,
+            "exact log Z = 0.0 must be preserved, got {:.5} (mcse={:.5})",
+            summary.log_z_hat,
+            summary.log_z_mcse
+        );
+        assert_eq!(summary.log_z_reliability, LogZReliability::Reliable);
+        assert_eq!(summary.absolute_log_z_hat, Some(summary.log_z_hat));
     }
 }

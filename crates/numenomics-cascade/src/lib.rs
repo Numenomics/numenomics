@@ -73,9 +73,10 @@ pub use cascade::engine::{
     CollapsedNormalHierarchy, DEFAULT_SQUEEZE_BINS, FisherDampingConfig, Frozen,
     FrozenDiffeomorphism, FrozenPullbackTarget, FrozenTransport, FrozenTransportCoords,
     GaussianLocationPrior, GroupSuffBounds, LOG_Z_MCSE_RELIABILITY_THRESHOLD, LogZReliability,
-    OutputContract, PiecewiseSqueezeEnvelope, RawSqueezeBin, ScalePrior1D, SqueezeError,
-    SqueezeTelemetry, TransportPipeline, WarmupDisagreementConfig, run_cascade,
-    run_cascade_with_model,
+    MAX_QUADRATIC_SHEAR_DIM, OutputContract, PiecewiseSqueezeEnvelope, QuadCrossTerm,
+    QuadLinearTerm, QuadraticShearConfig, QuadraticShearDiagnostics, QuadraticShearTransport,
+    RawSqueezeBin, ScalePrior1D, SqueezeError, SqueezeTelemetry, TransportPipeline,
+    WarmupDisagreementConfig, run_cascade, run_cascade_with_model,
 };
 pub use error::VNextError;
 pub use target::{FnTarget, GraphTarget, MixedTarget, Target};
