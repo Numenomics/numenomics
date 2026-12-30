@@ -137,11 +137,14 @@ fn seq_posterior_sbc_ar1_independent_and_continuation_calibrated() {
     let report_cont = run_posterior_sbc(
         &model,
         &observed,
-        &seq_psbc_cfg(
-            1873,
-            1874,
-            SeqSbcPolicy::PrefixContinuation { horizon: Some(6) },
-        ),
+        &PosteriorSbcConfig {
+            n_sims: 48,
+            ..seq_psbc_cfg(
+                1873,
+                1874,
+                SeqSbcPolicy::PrefixContinuation { horizon: Some(6) },
+            )
+        },
     )
     .expect("AR(1) PrefixContinuation Posterior SBC");
     let text_cont = report_cont.to_text();

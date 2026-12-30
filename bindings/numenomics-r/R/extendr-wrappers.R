@@ -65,11 +65,10 @@ numenomics_ppl_optimize <- function(source, data_json, model, jacobian, max_iter
 }
 
 numenomics_ppl_laplace <- function(
-  source, data_json, model, draws, jacobian, max_iters, grad_tol, seed
+  source, data_json, model, draws, max_iters, grad_tol, seed
 ) {
   .Call(
-    wrap__numenomics_ppl_laplace, source, data_json, model, draws, jacobian, max_iters, grad_tol,
-    seed
+    wrap__numenomics_ppl_laplace, source, data_json, model, draws, max_iters, grad_tol, seed
   )
 }
 

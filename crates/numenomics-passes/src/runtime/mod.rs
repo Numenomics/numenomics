@@ -2089,6 +2089,11 @@ impl ReducedPosterior {
     /// Evaluates log-density and exact analytic gradient using reusable `scratch`, optionally
     /// omitting the Pass 6 support bijector log-Jacobian (`include_jacobian = false` yields the
     /// constrained-space log-density `log p_C(T(q))` for penalized MLE optimization).
+    ///
+    /// Both static bijectors (`self.storage`) and dynamic-bound bijectors (`forward_map`)
+    /// subtract the support log-Jacobian and its gradient via exact analytic differentiation
+    /// (`Bijector::vjp` for static bijectors; reverse-mode AD over the compiled `forward_map`
+    /// program for dynamic-bound bijectors).
     pub fn eval_value_grad_with_jacobian(
         &self,
         q: &[f64],
@@ -2143,30 +2148,16 @@ impl ReducedPosterior {
                 }
             }
         } else if let Some(lowered) = &self.compiled_general {
-            let mut out_buf = vec![0.0_f64; self.constrained_dim + 1];
+            let mut g_jac = vec![0.0_f64; u_dim];
             let mut prog_scratch = ProgramScratch::default();
-            lowered
-                .forward_map
-                .eval_with_scratch(q, &mut out_buf, &mut prog_scratch);
-            let log_jac = out_buf[self.constrained_dim];
-            let cbrt_eps = f64::EPSILON.cbrt();
-            let mut qp = q.to_vec();
-            for j in 0..u_dim {
-                let h = cbrt_eps * q[j].abs().max(1.0);
-                let hi = q[j] + h;
-                let lo = q[j] - h;
-                qp[j] = hi;
-                lowered
-                    .forward_map
-                    .eval_with_scratch(&qp, &mut out_buf, &mut prog_scratch);
-                let lj_hi = out_buf[self.constrained_dim];
-                qp[j] = lo;
-                lowered
-                    .forward_map
-                    .eval_with_scratch(&qp, &mut out_buf, &mut prog_scratch);
-                let lj_lo = out_buf[self.constrained_dim];
-                qp[j] = q[j];
-                g_out[j] -= (lj_hi - lj_lo) / (hi - lo);
+            let log_jac = lowered.forward_map.eval_output_value_grad_with_scratch(
+                self.constrained_dim,
+                q,
+                &mut g_jac,
+                &mut prog_scratch,
+            );
+            for (g, &gj) in g_out.iter_mut().zip(&g_jac) {
+                *g -= gj;
             }
             let lp_c = lp_u - log_jac;
             if lp_c.is_finite() && g_out.iter().all(|g| g.is_finite()) {

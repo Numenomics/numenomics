@@ -110,6 +110,7 @@ fn cli_sample_defaults_to_cascade_and_supports_engine_modes() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn cli_optimize_laplace_and_pathfinder_subcommands() {
     let dir = temp_dir("subcommands");
     let norm_path = dir.join("norm.num");
@@ -172,13 +173,30 @@ fn cli_optimize_laplace_and_pathfinder_subcommands() {
     assert_eq!(lap_doc["total_draws"], 200);
     assert!(lap_doc["laplace_log_z"].as_f64().unwrap().is_finite());
     assert!(lap_doc["log_det_cov"].as_f64().unwrap().is_finite());
+    assert!(lap_doc["hessian_method"].as_str().is_some());
+    assert_eq!(lap_doc["hessian_regularized"], false);
     let loaded_lap = NumFit::load(&lap_fit).expect("load laplace fit");
+    assert!(loaded_lap.hessian_method.is_some());
+    assert_eq!(loaded_lap.hessian_regularized, Some(false));
     assert!(loaded_lap.param_names.iter().any(|n| n == "theta[0]"));
     assert!(
         loaded_lap
             .param_names
             .iter()
             .any(|n| n == "school_shift[0]")
+    );
+
+    // `laplace` must unconditionally include the Jacobian (reject `--no-jacobian`)
+    let bad_lap = run_cli(&s(&[
+        "laplace",
+        norm_path.to_str().unwrap(),
+        "--data",
+        norm_data.to_str().unwrap(),
+        "--no-jacobian",
+    ]));
+    assert!(
+        bad_lap.is_err(),
+        "`numenomics laplace --no-jacobian` must be rejected"
     );
 
     // 3. `numenomics pathfinder --json --save-fit` on Pass 4 hierarchical model

@@ -2681,6 +2681,7 @@ fn build_in_memory_fit(
         engine: None,
         route: None,
         n_evals: None,
+        warmup_evals: None,
         pareto_k: None,
         elbo: None,
         log_det_cov: None,
@@ -2688,6 +2689,8 @@ fn build_in_memory_fit(
         log_density_mode: None,
         grad_norm: None,
         converged: None,
+        hessian_method: None,
+        hessian_regularized: None,
     })
 }
 

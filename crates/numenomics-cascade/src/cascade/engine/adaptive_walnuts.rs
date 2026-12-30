@@ -2496,7 +2496,16 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     // adapted step size, skip Stage-0 burn-in and keep smooth early-warmup exit eligibility while
     // retaining full Stage 1/2/3 lengths (160/240/160) so rough/funnel targets do not under-warm.
     let explored_unimodal = starts.is_some() && !multi_basin_warmup;
-    let n_warmup: usize = if uncapped {
+    let n_warmup: usize = if let Some(req) = cfg.warmup_steps {
+        let base = req.max(200);
+        if uncapped {
+            base
+        } else {
+            let warm_left = warm_stop.saturating_sub(budget.used());
+            let est_per_chain = (warm_left / (c as u64 * 12)).clamp(80, base as u64);
+            est_per_chain as usize
+        }
+    } else if uncapped {
         uncapped_warmup_steps(multi_basin_warmup)
     } else {
         let warm_left = warm_stop.saturating_sub(budget.used());
@@ -4216,6 +4225,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         late_divs = states.iter().map(|s| s.late_warmup_divergences).sum();
         stage3_rough = divergences_escalate_exact(s3_divs_exact, s3_elig_exact);
         max_energy_tail_ok = u32::from(check_energy_tail_ok(&states, d));
+        let s3_completed = s3_ws.iter().map(|w| w.stats.completed).max().unwrap_or(0);
+        step_cursor += s3_completed;
         if s2_saturated_high_d {
             s3_lp_stats = measure_window_lp_mixing(&states);
             if s2_mix_clean && let Some((rh, ess, n_lp)) = s3_lp_stats {
@@ -4301,6 +4312,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     let warmup_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
     let warmup_core_evals = budget.used();
     diag.warmup_evals = warmup_evals;
+    diag.warmup_draws_per_chain = step_cursor;
     diag.warmup_seconds = warmup_end;
     diag.kernel_warmup_evals = warmup_core_evals.saturating_sub(kernel_warm_evals_start);
     diag.kernel_warmup_seconds = (warmup_end - kernel_warm_start).max(0.0);

@@ -112,7 +112,8 @@ pub struct NumFit {
     pub divergences: usize,
     /// Number of Markov chains.
     pub chains: usize,
-    /// Number of warmup iterations per chain.
+    /// Actual warmup / adaptation iterations executed per chain (exact for `nuts`; adaptive
+    /// actual count for `cascade`, including `0` on direct / non-MCMC fast paths).
     pub warmup: usize,
     /// Number of post-warmup production draws per chain.
     pub draws_per_chain: usize,
@@ -125,6 +126,9 @@ pub struct NumFit {
     /// Total target evaluations reported by the engine (when available).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub n_evals: Option<u64>,
+    /// Target evaluations spent in warmup / pilot adaptation (when reported by Cascade).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_evals: Option<u64>,
     /// Multi-path Pathfinder PSIS Pareto `k_hat` diagnostic (when `engine == "pathfinder"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pareto_k: Option<f64>,
@@ -134,7 +138,9 @@ pub struct NumFit {
     /// Log-determinant `ln det(Σ)` of the Laplace covariance (when `engine == "laplace"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_det_cov: Option<f64>,
-    /// Laplace marginal log-evidence estimate `log Z_Laplace` (when `engine == "laplace"`).
+    /// Laplace marginal log-evidence estimate `log Z_Laplace` (when `engine == "laplace"` and
+    /// normalization provenance is `Exact`, optimization converged, and `-H(q*)` is
+    /// unregularized strictly SPD).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub laplace_log_z: Option<f64>,
     /// Target log-density at the MAP mode (for `laplace` / `optimize`).
@@ -146,15 +152,25 @@ pub struct NumFit {
     /// Whether MAP optimization converged (for `laplace` / `optimize`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub converged: Option<bool>,
+    /// Hessian method used by Laplace (`"exact_hvp"`, `"central_fd"`, or `"exact_0d"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hessian_method: Option<String>,
+    /// Whether spectral SPD regularization was required on `-H(q*)` in Laplace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hessian_regularized: Option<bool>,
 }
 
 impl NumFit {
     /// Attaches engine/mode metadata and fast-mode diagnostics from [`EngineMeta`].
     #[must_use]
     pub fn with_engine_meta(mut self, meta: &EngineMeta) -> Self {
+        if let Some(w) = meta.warmup_draws {
+            self.warmup = w;
+        }
         self.engine = Some(meta.engine.clone());
         self.route.clone_from(&meta.route);
         self.n_evals = meta.n_evals;
+        self.warmup_evals = meta.warmup_evals;
         self.pareto_k = meta.pareto_k;
         self.elbo = meta.elbo;
         self.log_det_cov = meta.log_det_cov;
@@ -162,6 +178,8 @@ impl NumFit {
         self.log_density_mode = meta.log_density_mode;
         self.grad_norm = meta.grad_norm;
         self.converged = meta.converged;
+        self.hessian_method.clone_from(&meta.hessian_method);
+        self.hessian_regularized = meta.hessian_regularized;
         self
     }
 
@@ -265,6 +283,7 @@ impl NumFit {
             engine: Some("cascade".to_owned()),
             route: None,
             n_evals: None,
+            warmup_evals: None,
             pareto_k: None,
             elbo: None,
             log_det_cov: None,
@@ -272,6 +291,8 @@ impl NumFit {
             log_density_mode: None,
             grad_norm: None,
             converged: None,
+            hessian_method: None,
+            hessian_regularized: None,
         };
         fit.refresh_summary_moments();
         Ok(fit)

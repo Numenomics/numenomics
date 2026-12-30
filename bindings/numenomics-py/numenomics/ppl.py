@@ -592,7 +592,6 @@ class ModelBuilder:
         data: dict[str, Any],
         *,
         draws: int = 1000,
-        jacobian: bool = True,
         max_iters: int = 500,
         grad_tol: float = 1e-8,
         seed: int = 42,
@@ -603,7 +602,6 @@ class ModelBuilder:
             data,
             model=self.name,
             draws=draws,
-            jacobian=jacobian,
             max_iters=max_iters,
             grad_tol=grad_tol,
             seed=seed,
@@ -795,6 +793,11 @@ class NumFit:
         return None if val is None else int(val)
 
     @property
+    def warmup_evals(self) -> int | None:
+        val = self._payload.get("warmup_evals")
+        return None if val is None else int(val)
+
+    @property
     def pareto_k(self) -> float | None:
         val = self._payload.get("pareto_k")
         return None if val is None else float(val)
@@ -827,6 +830,16 @@ class NumFit:
     @property
     def converged(self) -> bool | None:
         val = self._payload.get("converged")
+        return None if val is None else bool(val)
+
+    @property
+    def hessian_method(self) -> str | None:
+        val = self._payload.get("hessian_method")
+        return None if val is None else str(val)
+
+    @property
+    def hessian_regularized(self) -> bool | None:
+        val = self._payload.get("hessian_regularized")
         return None if val is None else bool(val)
 
     def to_dict(self) -> dict[str, Any]:
@@ -1141,7 +1154,6 @@ def _cli_laplace(
     model_name: str | None,
     *,
     draws: int = 1000,
-    jacobian: bool = True,
     max_iters: int = 500,
     grad_tol: float = 1e-8,
     seed: int = 42,
@@ -1159,7 +1171,6 @@ def _cli_laplace(
             str(data_path),
             "--draws",
             str(draws),
-            "--jacobian" if jacobian else "--no-jacobian",
             "--max-iters",
             str(max_iters),
             "--grad-tol",
@@ -1438,13 +1449,14 @@ def laplace_num(
     *,
     model: str | None = None,
     draws: int = 1000,
-    jacobian: bool = True,
     max_iters: int = 500,
     grad_tol: float = 1e-8,
     seed: int = 42,
 ) -> NumFit:
-    """Compute a Laplace Gaussian approximation at the MAP mode and return a `NumFit`
-    carrying constrained draws, reconstructed latents, emits, `log_det_cov`, and `laplace_log_z`."""
+    """Compute a Laplace Gaussian approximation at the MAP mode (unconditionally including
+    the Pass 6 support bijector log-Jacobian) and return a `NumFit` carrying constrained
+    draws, reconstructed latents, emits, `log_det_cov`, `hessian_method`,
+    `hessian_regularized`, and (when sound) `laplace_log_z`."""
     source, mname = _as_source_and_model(source_or_model, model)
     bound_data = data or {}
     data_json = json.dumps(bound_data)
@@ -1455,7 +1467,6 @@ def laplace_num(
             data_json,
             mname,
             int(draws),
-            bool(jacobian),
             int(max_iters),
             float(grad_tol),
             int(seed),
@@ -1466,7 +1477,6 @@ def laplace_num(
         bound_data,
         mname,
         draws=draws,
-        jacobian=jacobian,
         max_iters=max_iters,
         grad_tol=grad_tol,
         seed=seed,

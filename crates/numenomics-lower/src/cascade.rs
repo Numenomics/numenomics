@@ -22,15 +22,16 @@ use numenomics_cascade::{
 };
 use numenomics_core::oracle::{
     CapabilitySet, DensityEvaluator, DensityOracle, DensitySemantics, DerivativeSource,
-    EvalOutcome, ExecutionAffinity, GradEvaluator, LocalOracle, OracleDescriptor, OracleError,
-    OracleKind, SyncOracle,
+    EvalOutcome, ExecutionAffinity, GradEvaluator, LocalOracle, NormalizationProvenance,
+    OracleDescriptor, OracleError, OracleKind, SyncOracle,
 };
 use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::ResultPayload;
 use numenomics_diag::rhat::rank_split_rhat_and_bulk_ess;
 use numenomics_model::{Draw, Evaluator, Model, Outcome, Posterior};
 use numenomics_passes::{
-    BoundData, ReducedPosterior, ReducedScratch, pass5_auxiliary_names, reconstruction_seed,
+    BoundData, ReducedPosterior, ReducedScratch, audit_normalization_provenance,
+    audit_normalization_provenance_with_data, pass5_auxiliary_names, reconstruction_seed,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -58,7 +59,14 @@ pub const RNG_ABI_VERSION: u32 = 2;
 pub struct SampleConfig {
     /// Number of independent Markov chains.
     pub n_chains: usize,
-    /// Number of warmup adaptation iterations per chain.
+    /// Target warmup / adaptation iterations per chain.
+    ///
+    /// For `nuts`, every chain executes exactly `n_warmup` warmup transitions.
+    /// For `cascade`, `n_warmup` (when `> 0`) is forwarded as the per-chain adaptation
+    /// target (`>= 200` transitions for `AdaptiveWalnuts`); Cascade may exit early on
+    /// verified smooth targets, extend via capped disagreement windows, or execute `0`
+    /// warmup chain steps on direct non-MCMC / frozen-IMH / constant-Hessian routes.
+    /// Persisted [`NumFit::warmup`] records the actual warmup transitions per chain executed.
     pub n_warmup: usize,
     /// Number of post-warmup production draws per chain.
     pub n_draws: usize,
@@ -129,6 +137,13 @@ pub struct EngineMeta {
     /// Total target evaluations used (when reported by the engine).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub n_evals: Option<u64>,
+    /// Actual warmup / adaptation transitions executed per chain (honestly reflecting
+    /// Cascade's adaptive warmup or `0` on direct / non-MCMC fast modes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_draws: Option<usize>,
+    /// Target evaluations spent in warmup / pilot adaptation (when reported by Cascade).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_evals: Option<u64>,
     /// PSIS Pareto `k_hat` diagnostic (populated for `pathfinder`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pareto_k: Option<f64>,
@@ -138,7 +153,9 @@ pub struct EngineMeta {
     /// Log-determinant `ln det(Σ)` of the Laplace covariance (populated for `laplace`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_det_cov: Option<f64>,
-    /// Laplace marginal log-evidence estimate `log Z_Laplace` (populated for `laplace`).
+    /// Laplace marginal log-evidence estimate `log Z_Laplace` (populated for `laplace` **only**
+    /// when normalization provenance is `Exact`, optimization converged, and `-H(q*)` is
+    /// unregularized strictly SPD).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub laplace_log_z: Option<f64>,
     /// Log-density at the MAP mode (populated for `laplace` / `optimize`).
@@ -150,9 +167,9 @@ pub struct EngineMeta {
     /// Whether MAP optimization converged (populated for `laplace` / `optimize`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub converged: Option<bool>,
-    /// Hessian source (`"exact_hvp"`, `"central_fd"`, or `"exact_0d"` for `laplace`).
+    /// Hessian method (`"exact_hvp"`, `"central_fd"`, or `"exact_0d"` for `laplace`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hessian_source: Option<String>,
+    pub hessian_method: Option<String>,
     /// Whether the Laplace Hessian needed spectral SPD regularization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hessian_regularized: Option<bool>,
@@ -186,14 +203,17 @@ impl Default for PplOptimizeOptions {
 }
 
 /// Options for [`laplace_posterior`] (MAP + exact HVP/FD Hessian Gaussian approximation).
+///
+/// Laplace approximation is performed unconditionally on the unconstrained posterior density
+/// including the Pass 6 support bijector log-Jacobian (`jacobian = true`) so that draws
+/// transformed back to constrained space and `laplace_log_z` correspond to the true posterior
+/// measure.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PplLaplaceOptions {
     /// Number of Gaussian draws drawn from the Laplace approximation (default `1000`).
     pub n_draws: usize,
     /// Deterministic Philox root seed (default `42`).
     pub seed: u64,
-    /// Include Pass 6 support bijector log-Jacobian during MAP/Hessian evaluation (default `true`).
-    pub jacobian: bool,
     /// Maximum L-BFGS iterations for mode finding (default `500`).
     pub max_iters: usize,
     /// Gradient norm convergence tolerance for mode finding (default `1e-8`).
@@ -205,7 +225,6 @@ impl Default for PplLaplaceOptions {
         Self {
             n_draws: 1000,
             seed: 42,
-            jacobian: true,
             max_iters: 500,
             grad_tol: 1e-8,
         }
@@ -496,15 +515,30 @@ impl Target for PosteriorCascadeTarget<'_> {
 }
 
 /// Zero-allocation thread-safe Cascade [`Target`] adapter around [`ReducedPosterior`],
-/// supporting exact AD HVPs and optional Pass 6 Jacobian exclusion (`jacobian = false`).
+/// supporting exact AD HVPs, audited normalization provenance, and optional Pass 6 Jacobian
+/// exclusion (`jacobian = false`, strictly for penalized-MLE optimization).
 struct ReducedCascadeTarget<'a> {
     posterior: &'a ReducedPosterior,
     include_jacobian: bool,
+    provenance: NormalizationProvenance,
     param_names: Vec<String>,
 }
 
 impl<'a> ReducedCascadeTarget<'a> {
-    fn new(posterior: &'a ReducedPosterior, include_jacobian: bool) -> Self {
+    fn new(
+        posterior: &'a ReducedPosterior,
+        include_jacobian: bool,
+        data: Option<&BoundData>,
+    ) -> Self {
+        let provenance = if include_jacobian {
+            if let Some(bound) = data {
+                audit_normalization_provenance_with_data(&posterior.plan().model, bound, false)
+            } else {
+                audit_normalization_provenance(&posterior.plan().model, false)
+            }
+        } else {
+            NormalizationProvenance::Unknown
+        };
         let layout = posterior.layout();
         let mut param_names = Vec::with_capacity(layout.total_dim);
         for vl in &layout.vars {
@@ -519,6 +553,7 @@ impl<'a> ReducedCascadeTarget<'a> {
         Self {
             posterior,
             include_jacobian,
+            provenance,
             param_names,
         }
     }
@@ -585,6 +620,10 @@ impl Target for ReducedCascadeTarget<'_> {
         }
     }
 
+    fn normalization(&self) -> NormalizationProvenance {
+        self.provenance.clone()
+    }
+
     fn param_names(&self) -> Vec<String> {
         self.param_names.clone()
     }
@@ -641,7 +680,7 @@ pub fn sample_reduced_posterior(
     model_name: &str,
     mode: InferenceMode,
 ) -> Result<(SampleOutput, EngineMeta), String> {
-    let target = ReducedCascadeTarget::new(posterior, true);
+    let target = ReducedCascadeTarget::new(posterior, true, data);
     let model_graph = data
         .and_then(|d| posterior.build_model_graph(d, "num"))
         .filter(|mg| mg.dim == posterior.layout().total_dim);
@@ -679,6 +718,7 @@ fn run_mode_on_target<T: Target + Sync>(
             let cascade_cfg = CascadeConfig {
                 n_chains: config.n_chains,
                 draws_per_chain: cascade_draws,
+                warmup_steps: (config.n_warmup > 0).then_some(config.n_warmup),
                 seed: config.seed,
                 parallel_chains: cfg!(feature = "parallel") && config.n_chains > 1,
                 require_certified_lift: model_graph.is_some(),
@@ -730,6 +770,8 @@ fn run_mode_on_target<T: Target + Sync>(
                 engine: "cascade".to_owned(),
                 route: Some(route),
                 n_evals: Some(out.diagnostics.total_evals),
+                warmup_draws: Some(out.diagnostics.warmup_draws_per_chain),
+                warmup_evals: Some(out.diagnostics.warmup_evals),
                 pareto_k: None,
                 elbo: None,
                 log_det_cov: None,
@@ -737,7 +779,7 @@ fn run_mode_on_target<T: Target + Sync>(
                 log_density_mode: None,
                 grad_norm: None,
                 converged: None,
-                hessian_source: None,
+                hessian_method: None,
                 hessian_regularized: None,
                 wall_ms: u64::try_from(sample_ms).unwrap_or(u64::MAX),
             };
@@ -777,14 +819,16 @@ fn run_mode_on_target<T: Target + Sync>(
                 engine: "laplace".to_owned(),
                 route: Some("Laplace".to_owned()),
                 n_evals: Some(u64::try_from(lap.n_evals).unwrap_or(u64::MAX)),
+                warmup_draws: Some(0),
+                warmup_evals: None,
                 pareto_k: None,
                 elbo: None,
                 log_det_cov: Some(lap.log_det_cov),
-                laplace_log_z: Some(lap.laplace_log_z),
+                laplace_log_z: lap.laplace_log_z,
                 log_density_mode: Some(lap.log_density_mode),
                 grad_norm: Some(lap.grad_norm),
                 converged: Some(lap.converged),
-                hessian_source: Some(lap.hessian_source),
+                hessian_method: Some(lap.hessian_method),
                 hessian_regularized: Some(lap.hessian_regularized),
                 wall_ms: u64::try_from(wall_ms_u128).unwrap_or(u64::MAX),
             };
@@ -820,6 +864,8 @@ fn run_mode_on_target<T: Target + Sync>(
                 engine: "pathfinder".to_owned(),
                 route: Some("MultiPathPathfinder".to_owned()),
                 n_evals: Some(u64::try_from(pf.n_evals).unwrap_or(u64::MAX)),
+                warmup_draws: Some(0),
+                warmup_evals: None,
                 pareto_k: Some(pf.pareto_k),
                 elbo: Some(pf.elbo),
                 log_det_cov: None,
@@ -827,7 +873,7 @@ fn run_mode_on_target<T: Target + Sync>(
                 log_density_mode: None,
                 grad_norm: None,
                 converged: None,
-                hessian_source: None,
+                hessian_method: None,
                 hessian_regularized: None,
                 wall_ms: u64::try_from(wall_ms_u128).unwrap_or(u64::MAX),
             };
@@ -848,6 +894,8 @@ fn run_mode_on_target<T: Target + Sync>(
                 engine: "optimize".to_owned(),
                 route: Some("LbfgsMap".to_owned()),
                 n_evals: Some(u64::try_from(opt.n_evals).unwrap_or(u64::MAX)),
+                warmup_draws: Some(0),
+                warmup_evals: None,
                 pareto_k: None,
                 elbo: None,
                 log_det_cov: None,
@@ -855,7 +903,7 @@ fn run_mode_on_target<T: Target + Sync>(
                 log_density_mode: Some(opt.log_density),
                 grad_norm: Some(opt.grad_norm),
                 converged: Some(opt.converged),
-                hessian_source: None,
+                hessian_method: None,
                 hessian_regularized: None,
                 wall_ms: u64::try_from(wall_ms_u128).unwrap_or(u64::MAX),
             };
@@ -872,6 +920,10 @@ fn run_exact_zero_dim(
 ) -> Result<(SampleOutput, EngineMeta), String> {
     let t0 = Instant::now();
     let lp = target.log_density(&[]);
+    if mode == InferenceMode::Pathfinder && !lp.is_finite() {
+        return Err("pathfinder: 0-D target log_density is non-finite".to_owned());
+    }
+    let exact_norm = target.normalization() == NormalizationProvenance::Exact;
     let (n_chains, n_draws) = if mode == InferenceMode::Optimize {
         (1, 1)
     } else {
@@ -891,16 +943,19 @@ fn run_exact_zero_dim(
         engine: mode.as_str().to_owned(),
         route: Some("Exact0D".to_owned()),
         n_evals: Some(1),
+        warmup_draws: Some(0),
+        warmup_evals: Some(0),
         pareto_k: (mode == InferenceMode::Pathfinder).then_some(0.0),
         elbo: (mode == InferenceMode::Pathfinder).then_some(lp),
         log_det_cov: (mode == InferenceMode::Laplace).then_some(0.0),
-        laplace_log_z: (mode == InferenceMode::Laplace).then_some(lp),
+        laplace_log_z: (mode == InferenceMode::Laplace && exact_norm && lp.is_finite())
+            .then_some(lp),
         log_density_mode: matches!(mode, InferenceMode::Laplace | InferenceMode::Optimize)
             .then_some(lp),
         grad_norm: matches!(mode, InferenceMode::Laplace | InferenceMode::Optimize).then_some(0.0),
         converged: matches!(mode, InferenceMode::Laplace | InferenceMode::Optimize)
             .then_some(lp.is_finite()),
-        hessian_source: (mode == InferenceMode::Laplace).then(|| "exact_0d".to_owned()),
+        hessian_method: (mode == InferenceMode::Laplace).then(|| "exact_0d".to_owned()),
         hessian_regularized: (mode == InferenceMode::Laplace).then_some(false),
         wall_ms: u64::try_from(wall_ms_u128).unwrap_or(u64::MAX),
     };
@@ -973,6 +1028,8 @@ fn run_nuts_mode(
         engine: "nuts".to_owned(),
         route: Some("Nuts".to_owned()),
         n_evals: None,
+        warmup_draws: Some(config.n_warmup),
+        warmup_evals: None,
         pareto_k: None,
         elbo: None,
         log_det_cov: None,
@@ -980,7 +1037,7 @@ fn run_nuts_mode(
         log_density_mode: None,
         grad_norm: None,
         converged: None,
-        hessian_source: None,
+        hessian_method: None,
         hessian_regularized: None,
         wall_ms: u64::try_from(sample_ms).unwrap_or(u64::MAX),
     };
@@ -1001,7 +1058,7 @@ pub fn optimize_posterior(
     options: &PplOptimizeOptions,
 ) -> Result<OptimizeResult, String> {
     let t0 = Instant::now();
-    let target = ReducedCascadeTarget::new(posterior, options.jacobian);
+    let target = ReducedCascadeTarget::new(posterior, options.jacobian, Some(data));
     let opt_cfg = OptimizeConfig {
         max_iters: options.max_iters,
         grad_tol: options.grad_tol,
@@ -1094,7 +1151,7 @@ pub fn laplace_posterior(
         return Err("PplLaplaceOptions requires n_draws >= 1".to_owned());
     }
     let t0 = Instant::now();
-    let target = ReducedCascadeTarget::new(posterior, options.jacobian);
+    let target = ReducedCascadeTarget::new(posterior, true, Some(data));
     let lap_cfg = LaplaceConfig {
         n_draws: options.n_draws,
         seed: options.seed,
@@ -1130,14 +1187,16 @@ pub fn laplace_posterior(
         engine: "laplace".to_owned(),
         route: Some("Laplace".to_owned()),
         n_evals: Some(u64::try_from(lap.n_evals).unwrap_or(u64::MAX)),
+        warmup_draws: Some(0),
+        warmup_evals: None,
         pareto_k: None,
         elbo: None,
         log_det_cov: Some(lap.log_det_cov),
-        laplace_log_z: Some(lap.laplace_log_z),
+        laplace_log_z: lap.laplace_log_z,
         log_density_mode: Some(lap.log_density_mode),
         grad_norm: Some(lap.grad_norm),
         converged: Some(lap.converged),
-        hessian_source: Some(lap.hessian_source),
+        hessian_method: Some(lap.hessian_method),
         hessian_regularized: Some(lap.hessian_regularized),
         wall_ms,
     };
@@ -1179,7 +1238,7 @@ pub fn pathfinder_posterior(
         return Err("PplPathfinderOptions requires n_paths >= 1".to_owned());
     }
     let t0 = Instant::now();
-    let target = ReducedCascadeTarget::new(posterior, true);
+    let target = ReducedCascadeTarget::new(posterior, true, Some(data));
     let pf_cfg = PathfinderModeConfig {
         n_paths: options.n_paths,
         n_draws: options.n_draws,
@@ -1213,6 +1272,8 @@ pub fn pathfinder_posterior(
         engine: "pathfinder".to_owned(),
         route: Some("MultiPathPathfinder".to_owned()),
         n_evals: Some(u64::try_from(pf.n_evals).unwrap_or(u64::MAX)),
+        warmup_draws: Some(0),
+        warmup_evals: None,
         pareto_k: Some(pf.pareto_k),
         elbo: Some(pf.elbo),
         log_det_cov: None,
@@ -1220,7 +1281,7 @@ pub fn pathfinder_posterior(
         log_density_mode: None,
         grad_norm: None,
         converged: None,
-        hessian_source: None,
+        hessian_method: None,
         hessian_regularized: None,
         wall_ms,
     };

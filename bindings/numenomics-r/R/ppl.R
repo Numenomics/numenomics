@@ -873,15 +873,18 @@ optimize_num <- function(
 
 #' Compute a Laplace Gaussian approximation at the MAP mode for a `.num` model
 #'
+#' Unconditionally includes the Pass 6 support bijector log-Jacobian so draws
+#' transform back to the true constrained posterior measure.
+#'
 #' @param x A `numenomics_model` or a `.num` character string.
 #' @param data Named list of bound data and dimension sizes.
 #' @param model Optional entry model name.
 #' @param draws Number of Gaussian draws (default `1000L`).
-#' @param jacobian Logical; include Pass 6 support Jacobian (default `TRUE`).
 #' @param max_iters Maximum L-BFGS iterations for mode finding (default `500L`).
 #' @param grad_tol Euclidean gradient convergence tolerance (default `1e-8`).
 #' @param seed Deterministic root PRNG seed (default `42`).
-#' @return An S3 object of class `"numfit"` carrying `laplace_log_z`, `log_det_cov`,
+#' @return An S3 object of class `"numfit"` carrying `log_det_cov`,
+#'   `hessian_method`, `hessian_regularized`, `laplace_log_z` (when sound),
 #'   and reconstructed draws/emits.
 #' @export
 laplace_num <- function(
@@ -889,7 +892,6 @@ laplace_num <- function(
     data,
     model = NULL,
     draws = 1000L,
-    jacobian = TRUE,
     max_iters = 500L,
     grad_tol = 1e-8,
     seed = 42) {
@@ -903,7 +905,6 @@ laplace_num <- function(
       data_json,
       mname,
       as.integer(draws),
-      isTRUE(jacobian),
       as.integer(max_iters),
       as.numeric(grad_tol),
       as.numeric(seed)
@@ -920,7 +921,6 @@ laplace_num <- function(
       "laplace", tf,
       "--data", df,
       "--draws", as.character(as.integer(draws)),
-      if (isTRUE(jacobian)) "--jacobian" else "--no-jacobian",
       "--max-iters", as.character(as.integer(max_iters)),
       "--grad-tol", format(as.numeric(grad_tol), scientific = TRUE),
       "--seed", .num_fmt_seed(seed),

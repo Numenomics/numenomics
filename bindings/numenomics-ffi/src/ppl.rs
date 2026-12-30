@@ -942,8 +942,11 @@ pub unsafe extern "C" fn numenomics_ppl_optimize(
     })
 }
 
-/// Compute a Laplace Gaussian approximation at the MAP mode over a `.num` model,
-/// returning a serialized `numfit/v1` JSON artifact with `laplace_log_z` and `log_det_cov`.
+/// Compute a Laplace Gaussian approximation at the MAP mode over a `.num` model
+/// (unconditionally including the Pass 6 support bijector log-Jacobian), returning a
+/// serialized `numfit/v1` JSON artifact with `log_det_cov`, `hessian_method`,
+/// `hessian_regularized`, and (when normalization provenance is `Exact`, optimization
+/// converged, and `-H(q*)` is unregularized strictly SPD) `laplace_log_z`.
 ///
 /// # Safety
 /// - `source` must be a valid non-null NUL-terminated UTF-8 C string.
@@ -957,7 +960,6 @@ pub unsafe extern "C" fn numenomics_ppl_laplace(
     data_json: *const c_char,
     model_name: *const c_char,
     draws: usize,
-    jacobian: c_int,
     max_iters: usize,
     grad_tol: f64,
     seed: u64,
@@ -1026,7 +1028,6 @@ pub unsafe extern "C" fn numenomics_ppl_laplace(
         let opts = PplLaplaceOptions {
             n_draws: draws,
             seed,
-            jacobian: jacobian != 0,
             max_iters: if max_iters == 0 {
                 defaults.max_iters
             } else {

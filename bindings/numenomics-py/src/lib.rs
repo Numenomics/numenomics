@@ -876,9 +876,10 @@ fn ppl_optimize(
     })
 }
 
-/// Compute a Laplace Gaussian approximation at the MAP mode, returning a `numfit/v1` JSON artifact.
+/// Compute a Laplace Gaussian approximation at the MAP mode (unconditionally including the
+/// Pass 6 support bijector log-Jacobian), returning a `numfit/v1` JSON artifact.
 #[pyfunction]
-#[pyo3(signature = (source, data_json="{}", model=None, draws=1000, jacobian=true, max_iters=500, grad_tol=1e-8, seed=42))]
+#[pyo3(signature = (source, data_json="{}", model=None, draws=1000, max_iters=500, grad_tol=1e-8, seed=42))]
 #[allow(clippy::too_many_arguments)]
 fn ppl_laplace(
     py: Python<'_>,
@@ -886,7 +887,6 @@ fn ppl_laplace(
     data_json: &str,
     model: Option<&str>,
     draws: usize,
-    jacobian: bool,
     max_iters: usize,
     grad_tol: f64,
     seed: u64,
@@ -904,7 +904,6 @@ fn ppl_laplace(
         let opts = PplLaplaceOptions {
             n_draws: draws,
             seed,
-            jacobian,
             max_iters,
             grad_tol,
         };

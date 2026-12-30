@@ -17,6 +17,7 @@ pub mod logquad_nc;
 mod lower_density;
 pub mod non_center;
 pub mod plan;
+pub mod provenance;
 pub mod runtime;
 
 pub use cache::{COMPILER_ABI_VERSION, DEFAULT_PLAN_CACHE_CAP, PlanCache};
@@ -65,6 +66,7 @@ pub use plan::{
     CompileOptions, CompiledPlan, CoordinateSpace, PassError, PlanCertificateStep,
     compile_black_box, compile_plan,
 };
+pub use provenance::{audit_normalization_provenance, audit_normalization_provenance_with_data};
 pub use runtime::{
     BoundData, FlatReconstructPlan, FlatUncSource, HmmDeletionEvaluator, PASS5_AUX_FACT_PREFIX,
     Pass4CollapsedCore1D, Pass4CollapsedGroup, Pass4CollapsedMu, Pass4ScalePrior1D,

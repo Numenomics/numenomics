@@ -215,8 +215,6 @@ pub struct LaplaceArgs {
     pub model: Option<String>,
     /// Number of Gaussian draws drawn from the Laplace approximation.
     pub draws: usize,
-    /// Include Pass 6 support bijector Jacobian (`true` by default).
-    pub jacobian: bool,
     /// Maximum L-BFGS iterations for mode finding.
     pub max_iters: usize,
     /// Euclidean gradient norm convergence tolerance.
@@ -1569,6 +1567,12 @@ pub(crate) fn sample_model_json_with_fit_mode(
     if let Some(n_evals) = meta.n_evals {
         doc["n_evals"] = json!(n_evals);
     }
+    if let Some(warmup_draws) = meta.warmup_draws {
+        doc["warmup_draws"] = json!(warmup_draws);
+    }
+    if let Some(warmup_evals) = meta.warmup_evals {
+        doc["warmup_evals"] = json!(warmup_evals);
+    }
     if let Some(k) = meta.pareto_k {
         doc["pareto_k"] = json!(k);
     }
@@ -1589,6 +1593,12 @@ pub(crate) fn sample_model_json_with_fit_mode(
     }
     if let Some(conv) = meta.converged {
         doc["converged"] = json!(conv);
+    }
+    if let Some(ref hm) = meta.hessian_method {
+        doc["hessian_method"] = json!(hm);
+    }
+    if let Some(hr) = meta.hessian_regularized {
+        doc["hessian_regularized"] = json!(hr);
     }
     if !emit_warnings.is_empty() {
         doc["emit_warnings"] = json!(emit_warnings);
@@ -1748,7 +1758,6 @@ fn cmd_laplace(args: &LaplaceArgs) -> Result<String, String> {
     let opts = PplLaplaceOptions {
         n_draws: args.draws,
         seed: args.seed,
-        jacobian: args.jacobian,
         max_iters: args.max_iters,
         grad_tol: args.grad_tol,
     };
@@ -1776,7 +1785,7 @@ fn cmd_laplace(args: &LaplaceArgs) -> Result<String, String> {
         "converged": meta.converged,
         "log_det_cov": meta.log_det_cov,
         "laplace_log_z": meta.laplace_log_z,
-        "hessian_source": meta.hessian_source,
+        "hessian_method": meta.hessian_method,
         "hessian_regularized": meta.hessian_regularized,
         "n_evals": meta.n_evals,
         "wall_ms": meta.wall_ms,
@@ -1804,15 +1813,17 @@ fn cmd_laplace(args: &LaplaceArgs) -> Result<String, String> {
     let _ = writeln!(
         out,
         "Engine: laplace ({})  |  Dims: {} → {}  |  Draws: {}",
-        meta.hessian_source.as_deref().unwrap_or("hessian"),
+        meta.hessian_method.as_deref().unwrap_or("hessian"),
         num_fit.orig_dim,
         num_fit.reduced_dim,
         num_fit.draws.len()
     );
+    let log_z_label = meta
+        .laplace_log_z
+        .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.6}"));
     let _ = writeln!(
         out,
-        "laplace_log_z: {:.6}  |  log_det_cov: {:.6}  |  grad_norm: {:.3e}  |  Wall: {} ms",
-        meta.laplace_log_z.unwrap_or(f64::NAN),
+        "laplace_log_z: {log_z_label}  |  log_det_cov: {:.6}  |  grad_norm: {:.3e}  |  Wall: {} ms",
         meta.log_det_cov.unwrap_or(f64::NAN),
         meta.grad_norm.unwrap_or(f64::NAN),
         meta.wall_ms
@@ -3066,7 +3077,6 @@ fn parse_laplace(args: &[String]) -> Result<LaplaceArgs, String> {
     let mut data: Option<PathBuf> = None;
     let mut model: Option<String> = None;
     let mut draws = defaults.n_draws;
-    let mut jacobian = defaults.jacobian;
     let mut max_iters = defaults.max_iters;
     let mut grad_tol = defaults.grad_tol;
     let mut seed = defaults.seed;
@@ -3078,12 +3088,6 @@ fn parse_laplace(args: &[String]) -> Result<LaplaceArgs, String> {
         let arg = args[i].as_str();
         if arg == "--json" {
             json = true;
-            i += 1;
-        } else if arg == "--jacobian" {
-            jacobian = true;
-            i += 1;
-        } else if arg == "--no-jacobian" {
-            jacobian = false;
             i += 1;
         } else if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
             model = Some(val.to_owned());
@@ -3125,7 +3129,6 @@ fn parse_laplace(args: &[String]) -> Result<LaplaceArgs, String> {
             .ok_or_else(|| "missing required `--data <data.json>` for `laplace`".to_owned())?,
         model,
         draws,
-        jacobian,
         max_iters,
         grad_tol,
         seed,

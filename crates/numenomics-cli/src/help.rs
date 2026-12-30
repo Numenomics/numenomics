@@ -123,13 +123,11 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "laplace",
         about: "Compute Laplace Gaussian approximation at the MAP mode",
-        synopsis: "<file.num> --data <data.json> [--model <name>] [--draws N] [--jacobian|--no-jacobian] [--max-iters N] [--grad-tol TOL] [--seed S] [--save-fit <path.numfit>] [--json]",
+        synopsis: "<file.num> --data <data.json> [--model <name>] [--draws N] [--max-iters N] [--grad-tol TOL] [--seed S] [--save-fit <path.numfit>] [--json]",
         options: &[
             DATA,
             MODEL,
             ("--draws <N>", "Number of Gaussian draws (default 1000)"),
-            ("--jacobian", "Include Pass 6 support Jacobian (default)"),
-            ("--no-jacobian", "Omit Pass 6 support Jacobian"),
             ("--max-iters <N>", "Maximum L-BFGS iterations (default 500)"),
             (
                 "--grad-tol <TOL>",

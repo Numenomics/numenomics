@@ -248,6 +248,20 @@ function _dlsym(sym::Symbol)::Ptr{Cvoid}
     end
 end
 
+function _try_dlsym(sym::Symbol)::Ptr{Cvoid}
+    return lock(_LIB_LOCK) do
+        ptr = get(_SYM_CACHE, sym, C_NULL)
+        if ptr == C_NULL
+            found = Libdl.dlsym(_lib_handle(), sym; throw_error = false)
+            if found !== nothing && found != C_NULL
+                ptr = found
+                _SYM_CACHE[sym] = ptr
+            end
+        end
+        return ptr
+    end
+end
+
 """
     set_library_path!(path::AbstractString)
 

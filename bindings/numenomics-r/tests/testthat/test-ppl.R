@@ -509,6 +509,9 @@ test_that("Cascade default mode and fast inference helpers (optimize, laplace, p
   expect_equal(lap$engine, "laplace")
   expect_true(is.finite(lap$laplace_log_z))
   expect_true(is.finite(lap$log_det_cov))
+  expect_true(is.character(lap$hessian_method))
+  expect_identical(lap$hessian_regularized, FALSE)
+  expect_false("jacobian" %in% names(formals(laplace_num)))
 
   pf <- pathfinder_num(m, dat, paths = 4L, draws = 200L, seed = 42)
   expect_s3_class(pf, "numfit")

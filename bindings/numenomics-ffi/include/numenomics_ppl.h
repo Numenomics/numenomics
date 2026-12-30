@@ -158,7 +158,14 @@ int numenomics_ppl_sample(
  * - `model_name`: nullable model selector.
  * - `mode`: nullable (defaults to `"cascade"`).
  * - `chains`: number of chains (must be >= 1).
- * - `warmup`: warmup iterations per chain.
+ * - `warmup`: target warmup/adaptation iterations per chain. For `"nuts"`, each
+ *   chain runs exactly `warmup` warmup transitions. For `"cascade"`, `warmup`
+ *   (when > 0) is forwarded as the per-chain adaptation target (`>= 200` for
+ *   `AdaptiveWalnuts`); Cascade may exit early on smooth targets, add capped
+ *   disagreement windows, or run `0` warmup chain transitions on direct
+ *   non-MCMC / frozen-IMH / constant-Hessian routes. Persisted `NumFit.warmup`
+ *   records the actual warmup transitions executed per chain (alongside
+ *   `warmup_evals`).
  * - `draws`: draws per chain (must be >= 1).
  * - `seed`: deterministic 64-bit RNG seed.
  * - `out_json`: required non-NULL out-pointer receiving `numfit/v1` JSON.
@@ -209,16 +216,21 @@ int numenomics_ppl_optimize(
  * (falling back to central finite differences) and draw constrained samples with
  * Pass 3/4/5 conditional reconstruction and `emit` evaluation.
  *
+ * Laplace unconditionally includes the Pass 6 support bijector log-Jacobian so
+ * unconstrained draws transform back to the true constrained posterior measure.
+ * `laplace_log_z` is populated only when normalization provenance is `Exact`,
+ * MAP optimization converged, and `-H(q*)` is unregularized strictly SPD.
+ *
  * - `source`: required non-NULL `.num` source text.
  * - `data_json`: nullable (defaults to `"{}"`); JSON data bindings.
  * - `model_name`: nullable model selector.
  * - `draws`: number of Gaussian draws (must be >= 1).
- * - `jacobian`: non-zero includes Pass 6 support Jacobian (default); `0` omits it.
  * - `max_iters`: maximum L-BFGS iterations (`0` uses default `500`).
  * - `grad_tol`: gradient convergence tolerance (`<= 0` uses default `1e-8`).
  * - `seed`: deterministic 64-bit RNG seed.
  * - `out_json`: required non-NULL out-pointer receiving `numfit/v1` JSON with
- *   `laplace_log_z` and `log_det_cov`.
+ *   `log_det_cov`, `hessian_method`, `hessian_regularized`, and (when sound)
+ *   `laplace_log_z`.
  * - `out_err`: nullable error out-pointer.
  */
 int numenomics_ppl_laplace(
@@ -226,7 +238,6 @@ int numenomics_ppl_laplace(
     const char *data_json,       /* nullable -> "{}" */
     const char *model_name,      /* nullable */
     size_t draws,
-    int jacobian,
     size_t max_iters,            /* 0 -> default (500) */
     double grad_tol,             /* <= 0 -> default (1e-8) */
     uint64_t seed,

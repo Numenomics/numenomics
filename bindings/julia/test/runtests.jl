@@ -1082,10 +1082,45 @@ end
     @test lap.engine == "laplace"
     @test lap.laplace_log_z !== nothing && isfinite(lap.laplace_log_z)
     @test lap.log_det_cov !== nothing && isfinite(lap.log_det_cov)
+    @test lap.hessian_method !== nothing
+    @test lap.hessian_regularized === false
     @test size(draws(lap)) == (200, 1, length(lap.param_names))
 
     pf = pathfinder_num(norm_known, data; paths = 4, draws = 200, seed = 42)
     @test pf.engine == "pathfinder"
     @test pf.pareto_k !== nothing && isfinite(pf.pareto_k)
     @test size(draws(pf)) == (200, 1, length(pf.param_names))
+
+    # v0.9.1 shared-library backward-compatibility fallback / error semantics
+    fake_v091_ptr = Ptr{Cvoid}(UInt(0x1234))
+    fake_v091_resolver = sym -> (sym === :numenomics_ppl_sample ? fake_v091_ptr : C_NULL)
+    sym_name, sym_ptr = Numenomics._resolve_sample_symbol("cascade"; resolver = fake_v091_resolver)
+    @test sym_name === :numenomics_ppl_sample
+    @test sym_ptr == fake_v091_ptr
+
+    for explicit_mode in ("nuts", "pathfinder", "laplace", "optimize")
+        err = try
+            Numenomics._resolve_sample_symbol(explicit_mode; resolver = fake_v091_resolver)
+            nothing
+        catch e
+            e
+        end
+        @test err isa ErrorException
+        @test occursin("0.10.0", sprint(showerror, err))
+    end
+
+    for (sym, api) in (
+        (:numenomics_ppl_optimize, "optimize_num"),
+        (:numenomics_ppl_laplace, "laplace_num"),
+        (:numenomics_ppl_pathfinder, "pathfinder_num"),
+    )
+        err = try
+            Numenomics._require_v010_symbol(sym, api; resolver = fake_v091_resolver)
+            nothing
+        catch e
+            e
+        end
+        @test err isa ErrorException
+        @test occursin("0.10.0", sprint(showerror, err))
+    end
 end

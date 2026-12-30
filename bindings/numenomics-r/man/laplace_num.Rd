@@ -9,7 +9,6 @@ laplace_num(
   data,
   model = NULL,
   draws = 1000L,
-  jacobian = TRUE,
   max_iters = 500L,
   grad_tol = 1e-8,
   seed = 42
@@ -24,8 +23,6 @@ laplace_num(
 
 \item{draws}{Number of Gaussian draws (default \code{1000L}).}
 
-\item{jacobian}{Logical; include Pass 6 support Jacobian (default \code{TRUE}).}
-
 \item{max_iters}{Maximum L-BFGS iterations for mode finding (default \code{500L}).}
 
 \item{grad_tol}{Euclidean gradient convergence tolerance (default \code{1e-8}).}
@@ -33,9 +30,10 @@ laplace_num(
 \item{seed}{Deterministic root PRNG seed (default \code{42}).}
 }
 \value{
-An S3 object of class \code{"numfit"} carrying \code{laplace_log_z}, \code{log_det_cov},
-and reconstructed draws/emits.
+An S3 object of class \code{"numfit"} carrying \code{log_det_cov}, \code{hessian_method},
+\code{hessian_regularized}, \code{laplace_log_z} (when sound), and reconstructed draws/emits.
 }
 \description{
 Compute a Laplace Gaussian approximation at the MAP mode for a \code{.num} model.
+Unconditionally includes the Pass 6 support bijector log-Jacobian.
 }

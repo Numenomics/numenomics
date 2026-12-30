@@ -1370,7 +1370,6 @@ model normal_known[N](y: real[N]) {
             hier_data.as_ptr(),
             ptr::null(),
             200,
-            1,
             500,
             1e-8,
             42,
@@ -1384,6 +1383,8 @@ model normal_known[N](y: real[N]) {
     assert_eq!(lap["draws"].as_array().unwrap().len(), 200);
     assert!(lap["laplace_log_z"].as_f64().unwrap().is_finite());
     assert!(lap["log_det_cov"].as_f64().unwrap().is_finite());
+    assert!(lap["hessian_method"].as_str().is_some());
+    assert_eq!(lap["hessian_regularized"], false);
     assert!(
         lap["param_names"]
             .as_array()

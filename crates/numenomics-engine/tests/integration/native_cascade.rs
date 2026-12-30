@@ -1904,8 +1904,10 @@ model norm_fast[N](y: real[N]) {
         })
         .expect("laplace");
     assert!(lap.converged);
-    assert!(lap.laplace_log_z.is_finite());
+    assert!(lap.laplace_log_z.expect("exact norm log_z").is_finite());
     assert!(lap.log_det_cov.is_finite());
+    assert!(!lap.hessian_regularized);
+    assert_ne!(lap.hessian_method, "");
     assert_eq!(lap.draws_constrained.len(), 500);
 
     let pf = sess
@@ -1936,7 +1938,7 @@ model norm_fast[N](y: real[N]) {
         .expect("hier laplace");
     assert_eq!(h_lap.draws_constrained.len(), 200);
     assert!(h_lap.param_names.iter().any(|n| n == "theta.1"));
-    assert!(h_lap.laplace_log_z.is_finite());
+    assert!(h_lap.laplace_log_z.expect("exact norm log_z").is_finite());
 
     let h_pf = h_sess
         .pathfinder(&PathfinderModeConfig {

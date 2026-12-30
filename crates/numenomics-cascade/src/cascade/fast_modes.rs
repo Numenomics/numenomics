@@ -8,6 +8,7 @@
 use core::fmt;
 use core::str::FromStr;
 
+use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::result::TailIndexOutcome;
 use numenomics_core::rng::PhaseDomain;
 use numenomics_core::simd::{axpy, dot};
@@ -490,9 +491,16 @@ pub struct LaplaceTargetOutput {
     /// Log-determinant `ln det(Σ)` of the Gaussian covariance `Σ = (-H(q*))^{-1}`.
     pub log_det_cov: f64,
     /// Laplace marginal log-evidence estimate `log p(q*) + (d/2) ln(2π) + (1/2) ln det(Σ)`.
-    pub laplace_log_z: f64,
-    /// Hessian provenance (`"exact_hvp"`, `"central_fd"`, or `"exact_0d"`).
-    pub hessian_source: String,
+    ///
+    /// Populated (`Some`) **only** when all three soundness preconditions hold:
+    /// 1. `target.normalization() == NormalizationProvenance::Exact`,
+    /// 2. MAP optimization converged (`converged == true`), and
+    /// 3. the negative Hessian at `q*` is unregularized strictly SPD (`!hessian_regularized`).
+    ///
+    /// Withheld (`None`) otherwise.
+    pub laplace_log_z: Option<f64>,
+    /// Hessian method provenance (`"exact_hvp"`, `"central_fd"`, or `"exact_0d"`).
+    pub hessian_method: String,
     /// `true` iff `-H(q*)` had non-positive eigenvalues and was spectrally floored to SPD.
     pub hessian_regularized: bool,
     /// Unconstrained draws `q^{(s)} ~ N(q*, Σ)` (length `n_draws`).
@@ -519,17 +527,20 @@ pub fn run_laplace(
             "laplace: n_draws must be >= 1".into(),
         ));
     }
+    let exact_norm = target.normalization() == NormalizationProvenance::Exact;
     let d = target.dim();
     if d == 0 {
         let lp = target.log_density(&[]);
+        let converged = lp.is_finite();
+        let laplace_log_z = (exact_norm && converged).then_some(lp);
         return Ok(LaplaceTargetOutput {
             mode: Vec::new(),
             log_density_mode: lp,
             grad_norm: 0.0,
-            converged: lp.is_finite(),
+            converged,
             log_det_cov: 0.0,
-            laplace_log_z: lp,
-            hessian_source: "exact_0d".to_owned(),
+            laplace_log_z,
+            hessian_method: "exact_0d".to_owned(),
             hessian_regularized: false,
             draws: vec![Vec::new(); cfg.n_draws],
             n_evals: 1,
@@ -540,14 +551,17 @@ pub fn run_laplace(
     opt_cfg.seed = cfg.seed;
     let opt = run_optimize(target, &opt_cfg)?;
 
-    let (neg_h, hessian_source, hess_evals) =
+    let (neg_h, hessian_method, hess_evals) =
         compute_neg_hessian(target, &opt.mode).ok_or_else(|| {
             VNextError::Numerical("laplace: Hessian evaluation produced non-finite values".into())
         })?;
     let total_evals = opt.n_evals + hess_evals;
 
     let (chol_cov, log_det_cov, hessian_regularized) = factor_laplace_covariance(&neg_h, d)?;
-    let laplace_log_z = opt.log_density + (d as f64) * HALF_LN_2PI + 0.5 * log_det_cov;
+    let raw_log_z = opt.log_density + (d as f64) * HALF_LN_2PI + 0.5 * log_det_cov;
+    let laplace_log_z =
+        (exact_norm && opt.converged && !hessian_regularized && raw_log_z.is_finite())
+            .then_some(raw_log_z);
 
     let mut rng = sampling::stream(
         cfg.seed,
@@ -572,7 +586,7 @@ pub fn run_laplace(
         converged: opt.converged,
         log_det_cov,
         laplace_log_z,
-        hessian_source: hessian_source.to_owned(),
+        hessian_method: hessian_method.to_owned(),
         hessian_regularized,
         draws,
         n_evals: total_evals,
@@ -772,6 +786,11 @@ pub fn run_pathfinder(
     let d = target.dim();
     if d == 0 {
         let lp = target.log_density(&[]);
+        if !lp.is_finite() {
+            return Err(VNextError::Numerical(
+                "pathfinder: 0-D target log_density is non-finite".into(),
+            ));
+        }
         return Ok(PathfinderModeOutput {
             draws: vec![Vec::new(); cfg.n_draws],
             pareto_k: 0.0,
@@ -894,7 +913,11 @@ pub fn run_pathfinder(
 
     let weights = normalized_weights(&psis.smoothed_log_weights)
         .or_else(|| normalized_weights(&log_weights))
-        .unwrap_or_else(|| vec![1.0 / (pool_len as f64); pool_len]);
+        .ok_or_else(|| {
+            VNextError::Numerical(
+                "pathfinder: zero finite importance weight mass across all candidate draws".into(),
+            )
+        })?;
 
     // Systematic importance resampling of `cfg.n_draws` equally-weighted posterior draws.
     let mut resamp_rng = sampling::stream(
@@ -953,4 +976,222 @@ fn normalized_weights(log_w: &[f64]) -> Option<Vec<f64>> {
         *wi /= sum;
     }
     Some(w)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CustomNormTarget {
+        dim: usize,
+        prov: NormalizationProvenance,
+        val_fn: fn(&[f64]) -> f64,
+        grad_fn: fn(&[f64], &mut [f64]) -> f64,
+    }
+
+    impl Target for CustomNormTarget {
+        fn dim(&self) -> usize {
+            self.dim
+        }
+
+        fn log_density(&self, x: &[f64]) -> f64 {
+            (self.val_fn)(x)
+        }
+
+        fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+            (self.grad_fn)(x, grad)
+        }
+
+        fn normalization(&self) -> NormalizationProvenance {
+            self.prov.clone()
+        }
+    }
+
+    fn std_norm_val(x: &[f64]) -> f64 {
+        let d = x.len() as f64;
+        -0.5 * x.iter().map(|v| v * v).sum::<f64>() - d * HALF_LN_2PI
+    }
+
+    fn std_norm_grad(x: &[f64], g: &mut [f64]) -> f64 {
+        for (gi, &xi) in g.iter_mut().zip(x) {
+            *gi = -xi;
+        }
+        std_norm_val(x)
+    }
+
+    fn zero_d_const(_x: &[f64]) -> f64 {
+        -3.25
+    }
+
+    fn zero_d_neg_inf(_x: &[f64]) -> f64 {
+        f64::NEG_INFINITY
+    }
+
+    fn zero_d_nan(_x: &[f64]) -> f64 {
+        f64::NAN
+    }
+
+    fn zero_d_grad(x: &[f64], _g: &mut [f64]) -> f64 {
+        zero_d_const(x)
+    }
+
+    fn saddle_val(x: &[f64]) -> f64 {
+        -0.5 * x[0] * x[0] + 0.5 * x[1] * x[1]
+    }
+
+    fn saddle_grad(x: &[f64], g: &mut [f64]) -> f64 {
+        g[0] = -x[0];
+        g[1] = x[1];
+        saddle_val(x)
+    }
+
+    fn always_outside_val(_x: &[f64]) -> f64 {
+        f64::NEG_INFINITY
+    }
+
+    #[test]
+    fn laplace_gates_log_z_on_provenance_convergence_and_spd_hessian() {
+        let base_cfg = LaplaceConfig {
+            n_draws: 32,
+            seed: 42,
+            optimize: OptimizeConfig::default(),
+        };
+
+        // (a1) d > 0: Exact -> Some(0.0); Unknown / Unnormalized / KnownRelative -> None
+        let exact_t = CustomNormTarget {
+            dim: 2,
+            prov: NormalizationProvenance::Exact,
+            val_fn: std_norm_val,
+            grad_fn: std_norm_grad,
+        };
+        let exact_out = run_laplace(&exact_t, &base_cfg).expect("exact laplace");
+        assert!(exact_out.converged);
+        assert!(!exact_out.hessian_regularized);
+        assert_eq!(exact_out.hessian_method, "central_fd");
+        assert!(exact_out.laplace_log_z.unwrap().abs() < 1e-6);
+
+        for prov in [
+            NormalizationProvenance::Unknown,
+            NormalizationProvenance::Unnormalized,
+            NormalizationProvenance::KnownRelative {
+                ref_id: "rel".to_owned(),
+            },
+        ] {
+            let t = CustomNormTarget {
+                dim: 2,
+                prov,
+                val_fn: std_norm_val,
+                grad_fn: std_norm_grad,
+            };
+            let out = run_laplace(&t, &base_cfg).expect("non-exact laplace");
+            assert!(out.converged);
+            assert!(!out.hessian_regularized);
+            assert!(
+                out.laplace_log_z.is_none(),
+                "laplace_log_z must be withheld on non-Exact provenance"
+            );
+        }
+
+        // (a2) d == 0: Exact -> Some(-3.25); Unknown / Unnormalized -> None
+        let exact_0d = CustomNormTarget {
+            dim: 0,
+            prov: NormalizationProvenance::Exact,
+            val_fn: zero_d_const,
+            grad_fn: zero_d_grad,
+        };
+        let out_0d_exact = run_laplace(&exact_0d, &base_cfg).expect("0d exact");
+        assert_eq!(out_0d_exact.hessian_method, "exact_0d");
+        assert!(!out_0d_exact.hessian_regularized);
+        assert_eq!(out_0d_exact.laplace_log_z, Some(-3.25));
+
+        for prov in [
+            NormalizationProvenance::Unknown,
+            NormalizationProvenance::Unnormalized,
+        ] {
+            let t0 = CustomNormTarget {
+                dim: 0,
+                prov,
+                val_fn: zero_d_const,
+                grad_fn: zero_d_grad,
+            };
+            let out0 = run_laplace(&t0, &base_cfg).expect("0d non-exact");
+            assert!(out0.laplace_log_z.is_none());
+        }
+
+        // (b) Unconverged mode (d = 65 skips Newton polish; max_iters = 0 keeps grad_norm > tol)
+        let unconv_t = CustomNormTarget {
+            dim: 65,
+            prov: NormalizationProvenance::Exact,
+            val_fn: std_norm_val,
+            grad_fn: std_norm_grad,
+        };
+        let unconv_cfg = LaplaceConfig {
+            n_draws: 16,
+            seed: 42,
+            optimize: OptimizeConfig {
+                max_iters: 0,
+                grad_tol: 1e-8,
+                init: Some(vec![5.0; 65]),
+                ..OptimizeConfig::default()
+            },
+        };
+        let unconv_out = run_laplace(&unconv_t, &unconv_cfg).expect("unconverged laplace");
+        assert!(!unconv_out.converged);
+        assert!(unconv_out.laplace_log_z.is_none());
+
+        // (c) Non-PSD / regularized Hessian at exact stationary saddle point (0, 0)
+        let saddle_t = CustomNormTarget {
+            dim: 2,
+            prov: NormalizationProvenance::Exact,
+            val_fn: saddle_val,
+            grad_fn: saddle_grad,
+        };
+        let saddle_out = run_laplace(&saddle_t, &base_cfg).expect("saddle laplace");
+        assert!(saddle_out.converged);
+        assert!(saddle_out.hessian_regularized);
+        assert!(
+            saddle_out.laplace_log_z.is_none(),
+            "laplace_log_z must be withheld when Hessian required spectral regularization"
+        );
+    }
+
+    #[test]
+    fn pathfinder_fails_closed_on_zero_importance_mass_and_nonfinite_0d() {
+        let cfg = PathfinderModeConfig {
+            n_paths: 2,
+            n_draws: 16,
+            draws_per_path: 16,
+            seed: 42,
+            ..PathfinderModeConfig::default()
+        };
+
+        // 0-D target with -inf or NaN fails closed
+        for bad_fn in [zero_d_neg_inf as fn(&[f64]) -> f64, zero_d_nan] {
+            let t0 = CustomNormTarget {
+                dim: 0,
+                prov: NormalizationProvenance::Exact,
+                val_fn: bad_fn,
+                grad_fn: zero_d_grad,
+            };
+            let err = run_pathfinder(&t0, &cfg).expect_err("non-finite 0-D must fail closed");
+            assert!(
+                matches!(err, VNextError::Numerical(_)),
+                "expected Numerical error, got {err:?}"
+            );
+        }
+
+        // d > 0 target where importance weighting yields zero finite mass fails closed
+        let zero_mass_t = CustomNormTarget {
+            dim: 2,
+            prov: NormalizationProvenance::Exact,
+            val_fn: always_outside_val,
+            grad_fn: std_norm_grad,
+        };
+        let err = run_pathfinder(&zero_mass_t, &cfg)
+            .expect_err("zero finite importance mass must fail closed");
+        assert!(
+            matches!(err, VNextError::Numerical(_)),
+            "expected Numerical error, got {err:?}"
+        );
+    }
 }

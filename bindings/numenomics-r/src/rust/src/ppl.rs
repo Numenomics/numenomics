@@ -402,7 +402,6 @@ pub fn numenomics_ppl_laplace(
     data_json: &str,
     model: Nullable<&str>,
     draws: i32,
-    jacobian: bool,
     max_iters: i32,
     grad_tol: f64,
     seed: f64,
@@ -425,7 +424,6 @@ pub fn numenomics_ppl_laplace(
     let opts = PplLaplaceOptions {
         n_draws,
         seed: seed_u,
-        jacobian,
         max_iters: if max_it == 0 {
             defaults.max_iters
         } else {

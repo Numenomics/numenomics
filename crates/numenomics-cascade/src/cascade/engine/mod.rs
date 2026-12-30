@@ -182,6 +182,11 @@ pub struct CascadeConfig {
     pub n_chains: usize,
     /// Requested draws per chain `N`.
     pub draws_per_chain: usize,
+    /// Optional caller-requested warmup transitions per chain (`None` = Cascade's default
+    /// adaptive schedule: 640 unimodal / 768 multi-basin). When `Some(w)` is provided,
+    /// Cascade targets `w.max(200)` base adaptation transitions per chain (subject to smooth
+    /// early-warmup exit and capped disagreement guard extensions).
+    pub warmup_steps: Option<usize>,
     /// Share of finite budgets allocated to warmup (clamped to `[0.10, 0.50]`).
     pub warmup_frac: f64,
     /// Root RNG seed.
@@ -262,6 +267,7 @@ impl Default for CascadeConfig {
             max_seconds: None,
             n_chains: 4,
             draws_per_chain: 1000,
+            warmup_steps: None,
             warmup_frac: 0.30,
             seed: 0,
             parallel_chains: true,
@@ -455,6 +461,10 @@ pub struct CascadeDiagnostics {
     pub scout_evals: u64,
     /// Evaluations spent in warmup (scout + kernel warmup).
     pub warmup_evals: u64,
+    /// Actual warmup / adaptation transitions executed per chain (`0` for direct non-MCMC /
+    /// frozen-IMH / constant-Hessian routes that run no warmup chain steps).
+    #[serde(default)]
+    pub warmup_draws_per_chain: usize,
     /// Evaluations spent in kernel warmup only.
     pub kernel_warmup_evals: u64,
     /// Evaluations spent in production sampling.

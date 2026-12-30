@@ -52,6 +52,10 @@ class TestFastModesApi(unittest.TestCase):
         with self.assertRaises(ValueError):
             numenomics.sample_num(NORMAL_NUM, NORMAL_DATA, mode="bogus")
 
+    def test_laplace_has_no_jacobian_toggle(self) -> None:
+        with self.assertRaises(TypeError):
+            numenomics.laplace_num(NORMAL_NUM, NORMAL_DATA, jacobian=False)  # type: ignore[call-arg]
+
     @mock.patch.object(ppl, "_native_module", lambda: None)
     def test_cli_fallback_fast_modes_mocked(self) -> None:
         seen: list[list[str]] = []
@@ -96,6 +100,8 @@ class TestFastModesApi(unittest.TestCase):
                 "pareto_k": 0.1 if engine == "pathfinder" else None,
                 "laplace_log_z": -6.5 if engine == "laplace" else None,
                 "log_det_cov": -1.2 if engine == "laplace" else None,
+                "hessian_method": "exact_hvp" if engine == "laplace" else None,
+                "hessian_regularized": False if engine == "laplace" else None,
             }
             fit_path.write_text(json.dumps(payload), encoding="utf-8")
             return "ok"
@@ -109,6 +115,9 @@ class TestFastModesApi(unittest.TestCase):
             self.assertEqual(lap.engine, "laplace")
             self.assertAlmostEqual(lap.laplace_log_z or 0.0, -6.5)
             self.assertAlmostEqual(lap.log_det_cov or 0.0, -1.2)
+            self.assertEqual(lap.hessian_method, "exact_hvp")
+            self.assertIs(lap.hessian_regularized, False)
+            self.assertNotIn("--no-jacobian", seen[-1])
 
             pf = numenomics.pathfinder_num(NORMAL_NUM, NORMAL_DATA, paths=2, draws=50)
             self.assertEqual(pf.engine, "pathfinder")
@@ -138,6 +147,8 @@ class TestFastModesApi(unittest.TestCase):
         self.assertEqual(lap.engine, "laplace")
         self.assertEqual(len(lap.draws), 200)
         self.assertTrue(math.isfinite(lap.laplace_log_z or float("nan")))
+        self.assertIsNotNone(lap.hessian_method)
+        self.assertIs(lap.hessian_regularized, False)
         self.assertIn("theta[0]", lap.param_names)
         self.assertIn("school_shift[0]", lap.param_names)
 

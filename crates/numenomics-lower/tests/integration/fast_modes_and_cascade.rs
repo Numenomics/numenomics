@@ -494,3 +494,250 @@ fn pathfinder_produces_finite_draws_pareto_k_and_pass4_reconstruction() {
             .all(|row| row.iter().all(|v| v.is_finite()))
     );
 }
+
+#[test]
+fn laplace_always_includes_bijector_jacobian_on_positive_param_and_preserves_hessian_meta() {
+    // Gamma(3, 1) on positive support:
+    // - Constrained mode (jacobian = false): (3 - 1) / 1 = 2.0
+    // - Unconstrained log-space MAP (jacobian = true): exp(u*) = 3.0, log_det_cov = -ln(3)
+    const GAMMA_POS: &str = r"
+model gamma_pos() {
+    sigma: positive ~ gamma(3.0, 1.0)
+}
+";
+    let data = BoundData::new();
+    let (model, posterior, explain, n_certs) = bind_model(GAMMA_POS, &data);
+
+    let opt_mle = optimize_posterior(
+        &model,
+        &posterior,
+        &data,
+        n_certs,
+        &PplOptimizeOptions {
+            jacobian: false,
+            ..PplOptimizeOptions::default()
+        },
+    )
+    .expect("optimize mle");
+    let opt_map = optimize_posterior(
+        &model,
+        &posterior,
+        &data,
+        n_certs,
+        &PplOptimizeOptions {
+            jacobian: true,
+            ..PplOptimizeOptions::default()
+        },
+    )
+    .expect("optimize map");
+    assert!((opt_mle.params["sigma"][0] - 2.0).abs() < 1e-6);
+    assert!((opt_map.params["sigma"][0] - 3.0).abs() < 1e-6);
+
+    let (fit, meta, warnings) = laplace_posterior(
+        &model,
+        GAMMA_POS,
+        &posterior,
+        &data,
+        explain,
+        n_certs,
+        &PplLaplaceOptions {
+            n_draws: 4000,
+            seed: 42,
+            ..PplLaplaceOptions::default()
+        },
+    )
+    .expect("laplace gamma");
+    assert_eq!(warnings, Vec::<String>::new());
+    assert_eq!(meta.converged, Some(true));
+    assert_eq!(meta.hessian_regularized, Some(false));
+    assert!(meta.hessian_method.is_some());
+    // Log-density at mode must match unconstrained MAP (jacobian=true), not MLE (jacobian=false)
+    assert!(
+        (meta.log_density_mode.unwrap() - opt_map.log_density).abs() < 1e-7,
+        "Laplace must include bijector Jacobian: mode logp {} vs MAP {}",
+        meta.log_density_mode.unwrap(),
+        opt_map.log_density
+    );
+    // Exact covariance in u = log(sigma): Var(u) = 1/3 => log_det_cov = -ln(3)
+    assert!(
+        (meta.log_det_cov.unwrap() + 3.0_f64.ln()).abs() < 1e-5,
+        "log_det_cov {} vs -ln(3) {}",
+        meta.log_det_cov.unwrap(),
+        -3.0_f64.ln()
+    );
+    // Median of exp(N(ln 3, 1/3)) is 3.0 (not 2.0)
+    let sigma_sum = fit
+        .summaries
+        .iter()
+        .find(|s| s.name == "sigma")
+        .expect("sigma summary");
+    assert!(
+        (sigma_sum.q50 - 3.0).abs() < 0.15,
+        "Laplace median {} should center at unconstrained MAP 3.0, not MLE 2.0",
+        sigma_sum.q50
+    );
+    // Verify hessian_method and hessian_regularized survive NumFit JSON round-trip
+    assert_eq!(fit.hessian_method, meta.hessian_method);
+    assert_eq!(fit.hessian_regularized, Some(false));
+    let json_text = fit.to_json_string().expect("serialize");
+    let reloaded = NumFit::from_json_str(&json_text).expect("deserialize");
+    assert_eq!(reloaded.hessian_method, meta.hessian_method);
+    assert_eq!(reloaded.hessian_regularized, Some(false));
+    assert_eq!(reloaded.laplace_log_z, meta.laplace_log_z);
+}
+
+#[test]
+fn laplace_withholds_log_z_on_unnormalized_potential_model() {
+    // Arbitrary `potential +=` term => NormalizationProvenance::Unknown => laplace_log_z must be None
+    const UNNORM: &str = r"
+model unnorm_pot() {
+    mu: real ~ normal(0, 2)
+    potential += -0.5 * (mu - 3.0) * (mu - 3.0)
+}
+";
+    let data = BoundData::new();
+    let (model, posterior, explain, n_certs) = bind_model(UNNORM, &data);
+    let (fit, meta, _) = laplace_posterior(
+        &model,
+        UNNORM,
+        &posterior,
+        &data,
+        explain,
+        n_certs,
+        &PplLaplaceOptions {
+            n_draws: 200,
+            seed: 17,
+            ..PplLaplaceOptions::default()
+        },
+    )
+    .expect("laplace unnorm");
+    assert_eq!(meta.converged, Some(true));
+    assert_eq!(meta.hessian_regularized, Some(false));
+    assert!(meta.hessian_method.is_some());
+    assert!(meta.log_det_cov.unwrap().is_finite());
+    assert!(
+        meta.laplace_log_z.is_none(),
+        "laplace_log_z must be None on unnormalized potential model, got {:?}",
+        meta.laplace_log_z
+    );
+    assert!(fit.laplace_log_z.is_none());
+    assert_eq!(fit.hessian_method, meta.hessian_method);
+    assert_eq!(fit.hessian_regularized, Some(false));
+}
+
+#[test]
+fn cascade_warmup_accounting_forwards_budget_and_records_actual_warmup() {
+    let x = vec![-2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5];
+    let y_bin = vec![0i64, 0, 0, 0, 1, 0, 1, 1, 1, 1];
+    let data = BoundData::new()
+        .with_dim("N", x.len())
+        .with_reals("x", x)
+        .with_ints("y", y_bin);
+    let (model, posterior, explain, n_certs) = bind_model(LOGISTIC_REG, &data);
+
+    let cfg = SampleConfig {
+        n_chains: 2,
+        n_warmup: 120,
+        n_draws: 80,
+        seed: 55,
+    };
+    let (out, meta) = sample_reduced_posterior(
+        &posterior,
+        Some(&data),
+        &cfg,
+        &model.name,
+        InferenceMode::Cascade,
+    )
+    .expect("cascade logistic");
+    assert_eq!(meta.engine, "cascade");
+    let actual_warmup = meta.warmup_draws.expect("warmup_draws recorded");
+    assert!(
+        meta.warmup_evals.unwrap_or(0) > 0,
+        "Cascade warmup_evals must be recorded"
+    );
+
+    let fit = NumFit::from_sample_result(
+        &model.name,
+        posterior.plan().model_hash.to_hex(),
+        LOGISTIC_REG,
+        data.dim_sizes.clone(),
+        explain,
+        n_certs,
+        &cfg,
+        &out,
+    )
+    .expect("numfit")
+    .with_engine_meta(&meta);
+    assert_eq!(
+        fit.warmup, actual_warmup,
+        "persisted NumFit.warmup must match actual executed Cascade warmup draws"
+    );
+    assert_eq!(fit.warmup_evals, meta.warmup_evals);
+}
+
+#[test]
+fn dynamic_bound_jacobian_exclusion_matches_analytic_gradient() {
+    use numenomics_model::Outcome;
+    use numenomics_passes::ReducedScratch;
+
+    const DYN_BOUND: &str = r"
+model dyn_bound() {
+    a: real ~ normal(0, 2)
+    b: lower(a) ~ normal(a + 2, 1)
+}
+";
+    let data = BoundData::new();
+    let (model, posterior, _, n_certs) = bind_model(DYN_BOUND, &data);
+    let mut scratch = ReducedScratch::default();
+    let mut grad = vec![0.0_f64; 2];
+
+    for q in [[0.3, 0.7], [-1.1, 0.2], [1.4, -0.5]] {
+        let Outcome::Finite(lp0) =
+            posterior.eval_value_grad_with_jacobian(&q, &mut grad, &mut scratch, false)
+        else {
+            panic!("expected finite constrained log-density at {q:?}");
+        };
+        assert!(lp0.is_finite());
+
+        // Compare exact reverse-mode AD gradient against high-precision central FD
+        let h = 1e-6;
+        let mut g_tmp = vec![0.0_f64; 2];
+        for j in 0..2 {
+            let mut qp = q;
+            qp[j] += h;
+            let Outcome::Finite(lp_hi) =
+                posterior.eval_value_grad_with_jacobian(&qp, &mut g_tmp, &mut scratch, false)
+            else {
+                panic!("finite hi");
+            };
+            qp[j] = q[j] - h;
+            let Outcome::Finite(lp_lo) =
+                posterior.eval_value_grad_with_jacobian(&qp, &mut g_tmp, &mut scratch, false)
+            else {
+                panic!("finite lo");
+            };
+            let fd = (lp_hi - lp_lo) / (2.0 * h);
+            assert!(
+                (grad[j] - fd).abs() < 1e-8,
+                "dynamic-bound jacobian=false grad[{j}] at {q:?}: analytic={} vs fd={fd}",
+                grad[j]
+            );
+        }
+    }
+
+    // Penalized MLE (jacobian=false): mode of normal(0, 2) * normal(b | a + 2, 1) is (a=0, b=2)
+    let opt_mle = optimize_posterior(
+        &model,
+        &posterior,
+        &data,
+        n_certs,
+        &PplOptimizeOptions {
+            jacobian: false,
+            ..PplOptimizeOptions::default()
+        },
+    )
+    .expect("optimize dynamic bound mle");
+    assert!(opt_mle.converged && opt_mle.grad_norm < 1e-6);
+    assert!((opt_mle.params["a"][0]).abs() < 1e-6);
+    assert!((opt_mle.params["b"][0] - 2.0).abs() < 1e-6);
+}
