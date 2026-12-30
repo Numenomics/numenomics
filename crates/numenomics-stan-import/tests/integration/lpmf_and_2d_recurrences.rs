@@ -2296,6 +2296,65 @@ model {
         exact_vec_val,
         Some(&exact_vec_grad),
     );
+
+    // R4: Tiny positive `phi = 1e-150` with vectorized `k = [0, 1, 3]` and unconstrained `data { real phi; }`
+    // must keep true `phi = 1e-150` in the exact `lgamma` branch (returning `log(1e-150) ≈ -345.39`
+    // for k = 1, NOT clamped `log(1e-120)`!).
+    let phi_tiny = 1e-150_f64;
+    let ref_tiny = DataEnv::new()
+        .with_ints("k", vec![0, 1, 3])
+        .with_real("phi", phi_tiny);
+    let bound_tiny = BoundData::new()
+        .with_ints("k", vec![0, 1, 3])
+        .with_reals("phi", vec![phi_tiny]);
+    let exact_tiny_val = |q: &[f64]| -> f64 {
+        let (log_mu, eta) = (q[0], q[1]);
+        let mu = log_mu.exp();
+        let exp_eta = eta.exp();
+        // Exact at phi = 1e-150:
+        //   k = 0: -phi * log1p(mean / phi) ≈ 0
+        //   k = 1: log(phi) - log1p(phi / mean) - phi * log1p(mean / phi) ≈ log(phi)
+        //   k = 3: (lgamma(3) - lgamma(4) + log(phi)) = -log(3) + log(phi)
+        let nb_sum = |mean: f64| {
+            -phi_tiny * (mean / phi_tiny).ln_1p()
+                + (phi_tiny.ln() - (phi_tiny / mean).ln_1p() - phi_tiny * (mean / phi_tiny).ln_1p())
+                + (phi_tiny.ln()
+                    - 3.0_f64.ln()
+                    - 3.0 * (phi_tiny / mean).ln_1p()
+                    - phi_tiny * (mean / phi_tiny).ln_1p())
+        };
+        (-mu + log_mu) + normal_lpdf(eta, 0.0, 1.0) + nb_sum(mu) + nb_sum(exp_eta)
+    };
+    let exact_tiny_grad = |q: &[f64]| -> Vec<f64> {
+        let (log_mu, eta) = (q[0], q[1]);
+        let mu = log_mu.exp();
+        let exp_eta = eta.exp();
+        let g_log_mu = (1.0 - mu)
+            + (0.0 - phi_tiny * mu / (mu + phi_tiny))
+            + (1.0 - (1.0 + phi_tiny) * mu / (mu + phi_tiny))
+            + (3.0 - (3.0 + phi_tiny) * mu / (mu + phi_tiny));
+        let g_eta = (-eta)
+            + (0.0 - phi_tiny * exp_eta / (exp_eta + phi_tiny))
+            + (1.0 - (1.0 + phi_tiny) * exp_eta / (exp_eta + phi_tiny))
+            + (3.0 - (3.0 + phi_tiny) * exp_eta / (exp_eta + phi_tiny));
+        vec![g_log_mu, g_eta]
+    };
+    assert_exact_parity(
+        stan_vec_data_phi,
+        &ref_tiny,
+        &bound_tiny,
+        &[vec![0.0, 0.0], vec![0.4, -0.3]],
+        |q| {
+            (
+                ParamEnv::new()
+                    .with_reals("mu", vec![q[0].exp()])
+                    .with_reals("eta", vec![q[1]]),
+                q[0],
+            )
+        },
+        exact_tiny_val,
+        Some(&exact_tiny_grad),
+    );
 }
 
 #[test]

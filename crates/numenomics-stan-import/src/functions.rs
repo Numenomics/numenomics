@@ -1251,19 +1251,27 @@ pub(crate) fn lpmf(
 /// `< (k/12) * (k/phi)^3 < 1e-19 * k` (below f64 precision) and exact derivative wrt `phi`.
 fn nb2_binom_coeff(k: &Expr, phi: &Expr) -> Res<Expr> {
     let needs_safe_phi = !(phi.range().is_positive() || (k.ty.is_scalar() && phi.ty.is_scalar()));
-    let phi_pos = if needs_safe_phi {
-        // `fmax(phi, 1e-120)` proves `lo >= 1e-120 > 0` and `square(lo) >= 1e-240 > 0` in `range.rs`,
-        // allowing vectorized `select` over `log`/`lgamma`/`/` even for `data { real phi; }`.
-        let eps = Expr::real(1e-120);
-        let gt_eps = Expr::bin(BinOp::Gt, phi.clone(), eps.clone())?;
-        Expr::map("select", vec![gt_eps, phi.clone(), eps])?
+    let (phi_exact, phi_asymp) = if needs_safe_phi {
+        // Keep true positive `phi` down to `1e-300` in the exact `lgamma` branch (so tiny valid
+        // `phi = 1e-150` is preserved verbatim), while clamping the asymptotic branch (only active
+        // for `phi > 1e6 * (k + 1)`) at `1.0` so `square(phi_asymp)` never underflows in `range.rs`.
+        let tiny = Expr::real(1e-300);
+        let gt_tiny = Expr::bin(BinOp::Gt, phi.clone(), tiny.clone())?;
+        let exact_p = Expr::map("select", vec![gt_tiny, phi.clone(), tiny])?;
+        let one = Expr::real(1.0);
+        let gt_one = Expr::bin(BinOp::Gt, phi.clone(), one.clone())?;
+        let asymp_p = Expr::map("select", vec![gt_one, phi.clone(), one])?;
+        (exact_p, asymp_p)
     } else {
-        phi.clone()
+        (phi.clone(), phi.clone())
     };
 
-    let g_k_phi = Expr::map1("lgamma", Expr::bin(BinOp::Add, k.clone(), phi_pos.clone())?);
+    let g_k_phi = Expr::map1(
+        "lgamma",
+        Expr::bin(BinOp::Add, k.clone(), phi_exact.clone())?,
+    );
     let g_k1 = Expr::map1("lgamma", Expr::bin(BinOp::Add, k.clone(), Expr::int(1))?);
-    let g_phi = Expr::map1("lgamma", phi_pos.clone());
+    let g_phi = Expr::map1("lgamma", phi_exact);
     let exact_rising = Expr::bin(BinOp::Sub, g_k_phi, g_phi)?;
 
     let k_minus_1 = Expr::bin(BinOp::Sub, k.clone(), Expr::real(1.0))?;
@@ -1273,11 +1281,11 @@ fn nb2_binom_coeff(k: &Expr, phi: &Expr) -> Res<Expr> {
         Expr::bin(BinOp::Mul, Expr::real(2.0), k.clone())?,
         Expr::real(1.0),
     )?;
-    let term0 = Expr::bin(BinOp::Mul, k.clone(), Expr::map1("log", phi_pos.clone()))?;
+    let term0 = Expr::bin(BinOp::Mul, k.clone(), Expr::map1("log", phi_asymp.clone()))?;
     let term1 = Expr::bin(
         BinOp::Div,
         k_km1.clone(),
-        Expr::bin(BinOp::Mul, Expr::real(2.0), phi_pos.clone())?,
+        Expr::bin(BinOp::Mul, Expr::real(2.0), phi_asymp.clone())?,
     )?;
     let term2 = Expr::bin(
         BinOp::Div,
@@ -1285,7 +1293,7 @@ fn nb2_binom_coeff(k: &Expr, phi: &Expr) -> Res<Expr> {
         Expr::bin(
             BinOp::Mul,
             Expr::real(12.0),
-            Expr::map1("square", phi_pos.clone()),
+            Expr::map1("square", phi_asymp),
         )?,
     )?;
     let asymp_rising = Expr::bin(BinOp::Sub, Expr::bin(BinOp::Add, term0, term1)?, term2)?;
@@ -1295,7 +1303,7 @@ fn nb2_binom_coeff(k: &Expr, phi: &Expr) -> Res<Expr> {
         Expr::real(1e6),
         Expr::bin(BinOp::Add, k.clone(), Expr::real(1.0))?,
     )?;
-    let use_asymp = Expr::bin(BinOp::Gt, phi_pos, thresh)?;
+    let use_asymp = Expr::bin(BinOp::Gt, phi.clone(), thresh)?;
     let rising = Expr::map("select", vec![use_asymp, asymp_rising, exact_rising])?;
     let binom = Expr::bin(BinOp::Sub, rising, g_k1)?;
     if needs_safe_phi {
