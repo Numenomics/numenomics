@@ -94,10 +94,12 @@ jobs:
         with:
           shared-key: "ppl-wasm"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Check numenomics-wasm (wasm32)
+      - name: Check numenomics-wasm (wasm32 +simd128)
+        env:
+          RUSTFLAGS: "-D warnings -C target-feature=+simd128"
         run: cargo check --locked -p numenomics-wasm --target wasm32-unknown-unknown
-      - name: Test numenomics-wasm (native ppl tests)
-        run: cargo test --locked -p numenomics-wasm -- ppl
+      - name: Test numenomics-wasm (native tests)
+        run: cargo test --locked -p numenomics-wasm
 
   ppl-bindings:
     name: PPL Bindings

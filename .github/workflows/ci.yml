@@ -355,11 +355,17 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Check kernels, core, and diag (wasm32)
+      - name: Check kernels, core, and diag (wasm32 +simd128)
+        env:
+          RUSTFLAGS: "-D warnings -C target-feature=+simd128"
         run: cargo check --locked --target wasm32-unknown-unknown -p numenomics-kernels -p numenomics-core -p numenomics-diag
-      - name: Check algo without default features (wasm32)
+      - name: Check algo without default features (wasm32 +simd128)
+        env:
+          RUSTFLAGS: "-D warnings -C target-feature=+simd128"
         run: cargo check --locked --target wasm32-unknown-unknown -p numenomics-algo --no-default-features
-      - name: Check numenomics-wasm (wasm32)
+      - name: Check numenomics-wasm (wasm32 +simd128)
+        env:
+          RUSTFLAGS: "-D warnings -C target-feature=+simd128"
         run: cargo check --locked --target wasm32-unknown-unknown -p numenomics-wasm
 
   # Standalone binding manifests are excluded from the root workspace so root
