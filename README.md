@@ -131,7 +131,7 @@ For NUTS on BridgeStan models, `numenomics::numenomics_sample_stan()` is also av
 
 ### CLI, LSP & MCP
 
-Download prebuilt archives (`numenomics`, `numenomics-lsp`, `numenomics-worker`, `numenomics-stan-worker`, `libnumenomics_ffi`, and `include/numenomics.h`) for Linux (`x86_64`, `aarch64`), macOS (`arm64`), and Windows (`x86_64`) from [GitHub Releases](https://github.com/Numenomics/numenomics/releases) (tagged releases or the rolling `nightly` pre-release), or build from source:
+Download prebuilt archives (`numenomics`, `numenomics-lsp`, `numenomics-worker`, `numenomics-stan-worker`, `libnumenomics_ffi`, `include/numenomics.h`, and `include/numenomics_ppl.h`) for Linux (`x86_64`, `aarch64`), macOS (`arm64`), and Windows (`x86_64`) from [GitHub Releases](https://github.com/Numenomics/numenomics/releases) (tagged releases or the rolling `nightly` pre-release), or build from source:
 
 ```bash
 # Build release binaries from source

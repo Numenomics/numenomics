@@ -3,7 +3,8 @@ name: Nightly Releases
 # Builds and publishes rolling nightly prebuilt binaries to the `nightly`
 # GitHub pre-release and syncs the self-contained `r-universe` branch:
 #   - Native CLI + LSP + workers + C/Julia FFI archives (`numenomics`, `numenomics-lsp`,
-#     `numenomics-worker`, `numenomics-stan-worker`, `libnumenomics_ffi`, `include/numenomics.h`)
+#     `numenomics-worker`, `numenomics-stan-worker`, `libnumenomics_ffi`, `include/numenomics.h`,
+#     `include/numenomics_ppl.h`)
 #     for Linux x86_64, Linux aarch64, macOS arm64, Windows x86_64
 #   - Python cp310-abi3 wheels (`numenomics-*.whl`) for Linux x86_64/aarch64 (manylinux),
 #     macOS arm64, Windows x64, plus standalone sdist (`numenomics-*.tar.gz`)
@@ -90,6 +91,7 @@ jobs:
           cp "target/release/numenomics-stan-worker${EXE_EXT}" "${stage}/bin/"
           cp "target/release/${LIB_NAME}" "${stage}/lib/"
           cp "bindings/numenomics-ffi/include/numenomics.h" "${stage}/include/"
+          cp "bindings/numenomics-ffi/include/numenomics_ppl.h" "${stage}/include/"
           cp LICENSE README.md "${stage}/"
           mkdir -p artifacts
           if [[ "${ARCHIVE}" == "tar.gz" ]]; then
@@ -335,6 +337,7 @@ jobs:
           cp target/release/numenomics-stan-worker "${stage}/bin/"
           cp target/release/libnumenomics_ffi.dylib "${stage}/lib/"
           cp bindings/numenomics-ffi/include/numenomics.h "${stage}/include/"
+          cp bindings/numenomics-ffi/include/numenomics_ppl.h "${stage}/include/"
           cp LICENSE README.md "${stage}/"
           mkdir -p artifacts-native
           tar -czf "artifacts-native/numenomics-nightly-aarch64-apple-darwin.tar.gz" -C dist "numenomics-nightly-aarch64-apple-darwin"
@@ -422,7 +425,7 @@ jobs:
           Rolling nightly build from \`main\` commit \`${short_sha}\` (${build_date} UTC).
 
           ### Included assets
-          - **Native CLI, LSP & FFI** (\`numenomics-nightly-<target>.{tar.gz,zip}\`): \`numenomics\`, \`numenomics-lsp\`, \`numenomics-worker\`, \`numenomics-stan-worker\`, \`libnumenomics_ffi\`, and \`include/numenomics.h\` for Linux x86_64, Linux aarch64, macOS arm64, and Windows x86_64
+          - **Native CLI, LSP & FFI** (\`numenomics-nightly-<target>.{tar.gz,zip}\`): \`numenomics\`, \`numenomics-lsp\`, \`numenomics-worker\`, \`numenomics-stan-worker\`, \`libnumenomics_ffi\`, \`include/numenomics.h\`, and \`include/numenomics_ppl.h\` for Linux x86_64, Linux aarch64, macOS arm64, and Windows x86_64
           - **Python cp310-abi3 wheels & sdist** (\`numenomics-*.whl\`, \`numenomics-*.tar.gz\`): install with \`pip install <wheel-url>\` (Python 3.10+)
           - **R packages** (self-contained source tarball + platform binaries, also mirrored to [numenomics.r-universe.dev](https://numenomics.r-universe.dev)): install with \`install.packages("numenomics", repos = c("https://numenomics.r-universe.dev", "https://cloud.r-project.org"))\`
           - **Checksums**: \`SHA256SUMS.txt\`
