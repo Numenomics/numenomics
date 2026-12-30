@@ -3,20 +3,21 @@
 
 use crate::cert::{
     CertWitness, DenseGpWitness, DynamicBlockLinearTermWitness, DynamicBlockMarkovPrior,
-    DynamicBlockTermAccess, DynamicBlockWitness, FpStabilizeWitness, HmmMarginalWitness,
-    KERNEL_DENSE_GP_MARGINAL, KERNEL_DENSE_GP_MATHERON, KERNEL_DYNAMIC_BLOCK_MARGINAL,
-    KERNEL_DYNAMIC_BLOCK_RECONSTRUCT, KERNEL_LOGQUAD_COND_LINEAR, KERNEL_LOGQUAD_COND_PREC,
-    KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR, KERNEL_LOGQUAD_MULTI_OBS_COND_PREC,
-    KERNEL_LOGQUAD_MULTI_OBS_MARGINAL, KERNEL_LOGQUAD_MV_COND_LINEAR, KERNEL_LOGQUAD_MV_COND_PREC,
-    KERNEL_LOGQUAD_NC_COND_LINEAR, KERNEL_LOGQUAD_NC_COND_PREC, KERNEL_LOGQUAD_NC_MV_COND_LINEAR,
-    KERNEL_LOGQUAD_NC_MV_COND_PREC, LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness,
-    LogQuadMultiObsBlockDiagWitness, LogQuadNonCenteredBlockDiagMvWitness,
-    LogQuadNonCenteredBlockDiagWitness, MultiObsFactorWitness, NonCenterWitness, ObsIndexSpec,
-    RULE_DENSE_GP_MARGINAL, RULE_DYNAMIC_BLOCK_MARGINAL, RULE_FP_STABILIZE, RULE_HMM_MARGINAL,
-    RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
-    RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate,
-    THEOREM_DENSE_GP_MARGINAL, THEOREM_DYNAMIC_BLOCK_MARGINAL, THEOREM_FP_STABILIZE,
-    THEOREM_HMM_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV,
+    DynamicBlockTermAccess, DynamicBlockWitness, FpStabilizeWitness, HmmEmissionArg,
+    HmmMarginalWitness, KERNEL_DENSE_GP_MARGINAL, KERNEL_DENSE_GP_MATHERON,
+    KERNEL_DYNAMIC_BLOCK_MARGINAL, KERNEL_DYNAMIC_BLOCK_RECONSTRUCT, KERNEL_LOGQUAD_COND_LINEAR,
+    KERNEL_LOGQUAD_COND_PREC, KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR,
+    KERNEL_LOGQUAD_MULTI_OBS_COND_PREC, KERNEL_LOGQUAD_MULTI_OBS_MARGINAL,
+    KERNEL_LOGQUAD_MV_COND_LINEAR, KERNEL_LOGQUAD_MV_COND_PREC, KERNEL_LOGQUAD_NC_COND_LINEAR,
+    KERNEL_LOGQUAD_NC_COND_PREC, KERNEL_LOGQUAD_NC_MV_COND_LINEAR, KERNEL_LOGQUAD_NC_MV_COND_PREC,
+    LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness, LogQuadMultiObsBlockDiagWitness,
+    LogQuadNonCenteredBlockDiagMvWitness, LogQuadNonCenteredBlockDiagWitness,
+    MultiObsFactorWitness, NonCenterWitness, ObsIndexSpec, RULE_DENSE_GP_MARGINAL,
+    RULE_DYNAMIC_BLOCK_MARGINAL, RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
+    RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG,
+    RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate, THEOREM_DENSE_GP_MARGINAL,
+    THEOREM_DYNAMIC_BLOCK_MARGINAL, THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL,
+    THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV,
     THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG,
     THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
 };
@@ -2615,6 +2616,307 @@ fn verify_non_center(
     Ok(())
 }
 
+/// Returns `true` iff `family` is a supported Pass 3 HMM emission distribution family.
+const fn is_supported_hmm_emission_family(family: DistFamily) -> bool {
+    matches!(
+        family,
+        DistFamily::Normal
+            | DistFamily::LogNormal
+            | DistFamily::Exponential
+            | DistFamily::Gamma
+            | DistFamily::StudentT
+            | DistFamily::Poisson
+            | DistFamily::PoissonLog
+            | DistFamily::Bernoulli
+            | DistFamily::BernoulliLogit
+            | DistFamily::Binomial
+            | DistFamily::BinomialLogit
+            | DistFamily::NegBinomial2
+            | DistFamily::NegBinomial2Log
+            | DistFamily::Categorical
+            | DistFamily::CategoricalLogit
+    )
+}
+
+/// Returns `true` iff `obs_dtype` is valid for observed data under `family`.
+const fn hmm_obs_dtype_compatible(family: DistFamily, obs_dtype: Dtype) -> bool {
+    match family {
+        DistFamily::Normal
+        | DistFamily::LogNormal
+        | DistFamily::Exponential
+        | DistFamily::Gamma
+        | DistFamily::StudentT => matches!(obs_dtype, Dtype::Real),
+        DistFamily::Poisson
+        | DistFamily::PoissonLog
+        | DistFamily::Bernoulli
+        | DistFamily::BernoulliLogit
+        | DistFamily::Binomial
+        | DistFamily::BinomialLogit
+        | DistFamily::NegBinomial2
+        | DistFamily::NegBinomial2Log => matches!(obs_dtype, Dtype::Int | Dtype::Real),
+        DistFamily::Categorical | DistFamily::CategoricalLogit => matches!(obs_dtype, Dtype::Int),
+        _ => false,
+    }
+}
+
+/// Returns `true` iff argument `arg_idx` of `family` must be algebraically strictly positive.
+const fn hmm_arg_requires_positivity(family: DistFamily, arg_idx: usize) -> bool {
+    matches!(
+        (family, arg_idx),
+        (
+            DistFamily::Normal | DistFamily::LogNormal | DistFamily::NegBinomial2Log,
+            1
+        ) | (DistFamily::Exponential | DistFamily::Poisson, 0)
+            | (DistFamily::Gamma | DistFamily::NegBinomial2, 0 | 1)
+            | (DistFamily::StudentT, 0 | 2)
+    )
+}
+
+fn is_finite_numeric_const(d: &Density<Constrained>, expr: ExprId) -> bool {
+    d.exprs.get(expr).is_some_and(|node| {
+        matches!(
+            &node.kind,
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(v)),
+                dims,
+            } if dims.is_empty() && v.is_finite()
+        ) || matches!(
+            &node.kind,
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Int(_)),
+                dims,
+            } if dims.is_empty()
+        )
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ExpectedHmmCallArg {
+    VarRef(VarId),
+    ExactExpr(ExprId),
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_hmm_emission_arg(
+    pre: &Density<Constrained>,
+    w: &HmmMarginalWitness,
+    obs_support: &Support,
+    arg_idx: usize,
+    arg_expr: ExprId,
+    arg_spec: &HmmEmissionArg,
+) -> Result<bool, CertError> {
+    let is_categorical = matches!(
+        w.emission_family,
+        DistFamily::Categorical | DistFamily::CategoricalLogit
+    );
+    let is_binomial_trials = matches!(
+        w.emission_family,
+        DistFamily::Binomial | DistFamily::BinomialLogit
+    ) && arg_idx == 0;
+
+    if let Some(vid) = arg_spec.var()
+        && vid == w.discrete_var
+    {
+        return Err(CertError::LeakedVariableReference(w.discrete_var));
+    }
+
+    let depends_on_state = match *arg_spec {
+        HmmEmissionArg::Const(eid) => {
+            if is_categorical {
+                return Err(CertError::InvalidHmmMarginal(
+                    "categorical HMM emission parameter cannot be a scalar constant".into(),
+                ));
+            }
+            if eid != arg_expr || !is_finite_numeric_const(pre, arg_expr) {
+                return Err(CertError::InvalidHmmMarginal(format!(
+                    "emission arg {arg_idx} constant expression mismatch or non-finite"
+                )));
+            }
+            false
+        }
+        HmmEmissionArg::Scalar { var } => {
+            if is_categorical {
+                return Err(CertError::InvalidHmmMarginal(
+                    "categorical HMM emission parameter cannot be scalar".into(),
+                ));
+            }
+            if !is_var_ref(pre, arg_expr, var) {
+                return Err(CertError::InvalidHmmMarginal(format!(
+                    "emission arg {arg_idx} does not match scalar ref {var:?}"
+                )));
+            }
+            if is_binomial_trials {
+                let data_v = pre.data_vars.iter().find(|v| v.id == var).ok_or_else(|| {
+                    CertError::InvalidHmmMarginal(
+                        "binomial HMM trial count `n` must be a data variable".into(),
+                    )
+                })?;
+                if !matches!(data_v.ty.stage, Stage::Static | Stage::Data)
+                    || !matches!(data_v.ty.dtype, Dtype::Int | Dtype::Real)
+                    || !data_v.ty.dims.is_empty()
+                {
+                    return Err(CertError::InvalidHmmMarginal(
+                        "binomial HMM scalar trial count `n` must be Stage::Data scalar Int/Real"
+                            .into(),
+                    ));
+                }
+            } else {
+                let v = pre
+                    .state_vars
+                    .iter()
+                    .chain(&pre.data_vars)
+                    .find(|v| v.id == var)
+                    .ok_or_else(|| {
+                        CertError::InvalidHmmMarginal(format!(
+                            "emission arg {arg_idx} scalar var {var:?} not in state/data vars"
+                        ))
+                    })?;
+                if pre.data_vars.iter().any(|dv| dv.id == var)
+                    && !matches!(v.ty.stage, Stage::Static | Stage::Data)
+                {
+                    return Err(CertError::InvalidHmmMarginal(format!(
+                        "emission arg {arg_idx} data var {var:?} must be Stage::Data/Static"
+                    )));
+                }
+                if v.ty.dtype != Dtype::Real || !v.ty.dims.is_empty() {
+                    return Err(CertError::InvalidHmmMarginal(format!(
+                        "emission arg {arg_idx} scalar var {var:?} must be scalar Real"
+                    )));
+                }
+            }
+            false
+        }
+        HmmEmissionArg::PerState { var } => {
+            if is_categorical || is_binomial_trials {
+                return Err(CertError::InvalidHmmMarginal(format!(
+                    "emission arg {arg_idx} of `{}` cannot be 1D PerState",
+                    w.emission_family.as_str()
+                )));
+            }
+            if !is_state_indexed_by_z(pre, arg_expr, var, w) {
+                return Err(CertError::InvalidHmmMarginal(format!(
+                    "emission arg {arg_idx} must be indexed by discrete_var as var[z[t]]"
+                )));
+            }
+            let v = pre
+                .state_vars
+                .iter()
+                .chain(&pre.data_vars)
+                .find(|v| v.id == var)
+                .ok_or_else(|| {
+                    CertError::InvalidHmmMarginal(format!(
+                        "emission arg {arg_idx} per-state var {var:?} not in state/data vars"
+                    ))
+                })?;
+            if pre.data_vars.iter().any(|dv| dv.id == var)
+                && !matches!(v.ty.stage, Stage::Static | Stage::Data)
+            {
+                return Err(CertError::InvalidHmmMarginal(format!(
+                    "emission arg {arg_idx} data var {var:?} must be Stage::Data/Static"
+                )));
+            }
+            if v.ty.dtype != Dtype::Real || v.ty.dims != [w.state_dim] {
+                return Err(CertError::InvalidHmmMarginal(format!(
+                    "emission arg {arg_idx} per-state var {var:?} must be Real[state_dim]"
+                )));
+            }
+            true
+        }
+        HmmEmissionArg::PerStateVec { var, event_dim } => {
+            if !is_categorical || arg_idx != 0 {
+                return Err(CertError::InvalidHmmMarginal(format!(
+                    "PerStateVec emission arg is only valid for Categorical/CategoricalLogit, not `{}`",
+                    w.emission_family.as_str()
+                )));
+            }
+            if !pre.dims.iter().any(|d| d.id == event_dim) {
+                return Err(CertError::InvalidHmmMarginal(
+                    "categorical emission event_dim not found".into(),
+                ));
+            }
+            if let Support::Finite(fin_dim) = *obs_support
+                && fin_dim != event_dim
+            {
+                return Err(CertError::InvalidHmmMarginal(
+                    "categorical emission event_dim does not match Finite obs_var support".into(),
+                ));
+            }
+            if !is_state_indexed_by_z(pre, arg_expr, var, w) {
+                return Err(CertError::InvalidHmmMarginal(
+                    "categorical emission arg must be indexed by discrete_var as var[z[t]]".into(),
+                ));
+            }
+            let is_state_var = pre.state_vars.iter().any(|v| v.id == var);
+            let v = pre
+                .state_vars
+                .iter()
+                .chain(&pre.data_vars)
+                .find(|v| v.id == var)
+                .ok_or_else(|| {
+                    CertError::InvalidHmmMarginal(format!(
+                        "categorical emission var {var:?} not in state/data vars"
+                    ))
+                })?;
+            if !is_state_var && !matches!(v.ty.stage, Stage::Static | Stage::Data) {
+                return Err(CertError::InvalidHmmMarginal(
+                    "categorical emission data var must be Stage::Data/Static".into(),
+                ));
+            }
+            if v.ty.dtype != Dtype::Real || v.ty.dims != [w.state_dim, event_dim] {
+                return Err(CertError::InvalidHmmMarginal(
+                    "categorical emission var must be Real[state_dim, event_dim]".into(),
+                ));
+            }
+            if w.emission_family == DistFamily::Categorical
+                && is_state_var
+                && v.ty.support != Support::Simplex(event_dim)
+            {
+                return Err(CertError::InvalidHmmMarginal(
+                    "latent Categorical HMM emission probs must have Support::Simplex(event_dim)"
+                        .into(),
+                ));
+            }
+            true
+        }
+        HmmEmissionArg::PerTimeData { var } => {
+            if !is_binomial_trials {
+                return Err(CertError::InvalidHmmMarginal(format!(
+                    "PerTimeData emission arg is only valid for Binomial/BinomialLogit trials, not `{}` arg {arg_idx}",
+                    w.emission_family.as_str()
+                )));
+            }
+            if !is_plate_gather(pre, arg_expr, var, w.time_dim) {
+                return Err(CertError::InvalidHmmMarginal(
+                    "binomial HMM per-time trial count must be indexed as n[t]".into(),
+                ));
+            }
+            let data_v = pre.data_vars.iter().find(|v| v.id == var).ok_or_else(|| {
+                CertError::InvalidHmmMarginal(
+                    "binomial HMM per-time trial count must be in data_vars".into(),
+                )
+            })?;
+            if !matches!(data_v.ty.stage, Stage::Static | Stage::Data)
+                || !matches!(data_v.ty.dtype, Dtype::Int | Dtype::Real)
+                || data_v.ty.dims != [w.time_dim]
+            {
+                return Err(CertError::InvalidHmmMarginal(
+                    "binomial HMM per-time trial count must be Stage::Data Int/Real[time_dim]"
+                        .into(),
+                ));
+            }
+            false
+        }
+    };
+
+    if hmm_arg_requires_positivity(w.emission_family, arg_idx)
+        && !is_algebraically_positive(pre, arg_expr)
+    {
+        return Err(CertError::UnprovedPositiveDefiniteness(arg_expr));
+    }
+
+    Ok(depends_on_state)
+}
+
 #[allow(clippy::too_many_lines)]
 fn verify_hmm_marginal(
     pre: &Density<Constrained>,
@@ -2671,7 +2973,22 @@ fn verify_hmm_marginal(
         CertError::InvalidHmmMarginal,
     )?;
 
-    // 4. Verify `init_probs_var`, `trans_var`, `emission_mu_var`, `emission_sigma_var`, and `obs_var`.
+    // 4. Verify `init_probs_var`, `trans_var`, `emission_family`, and `obs_var`.
+    if !is_supported_hmm_emission_family(w.emission_family) {
+        return Err(CertError::InvalidHmmMarginal(format!(
+            "unsupported HMM emission family `{}`",
+            w.emission_family.as_str()
+        )));
+    }
+    if w.emission_args.len() != w.emission_family.arity() {
+        return Err(CertError::InvalidHmmMarginal(format!(
+            "HMM emission `{}` expects {} arg(s), witness supplied {}",
+            w.emission_family.as_str(),
+            w.emission_family.arity(),
+            w.emission_args.len()
+        )));
+    }
+
     let init_v = pre
         .state_vars
         .iter()
@@ -2698,41 +3015,19 @@ fn verify_hmm_marginal(
             "trans_var must be Real[state_dim, state_dim] with Support::Simplex(state_dim)".into(),
         ));
     }
-    let mu_v = pre
-        .state_vars
-        .iter()
-        .find(|v| v.id == w.emission_mu_var)
-        .ok_or_else(|| CertError::InvalidHmmMarginal("emission_mu_var not in state_vars".into()))?;
-    if mu_v.ty.dtype != Dtype::Real || mu_v.ty.dims != [w.state_dim] {
-        return Err(CertError::InvalidHmmMarginal(
-            "emission_mu_var must be Real[state_dim]".into(),
-        ));
-    }
-    let sigma_v = pre
-        .state_vars
-        .iter()
-        .chain(&pre.data_vars)
-        .find(|v| v.id == w.emission_sigma_var)
-        .ok_or_else(|| {
-            CertError::InvalidHmmMarginal("emission_sigma_var not found in state/data vars".into())
-        })?;
-    let sigma_per_state = if sigma_v.ty.dims.is_empty() {
-        false
-    } else if sigma_v.ty.dims == [w.state_dim] {
-        true
-    } else {
-        return Err(CertError::InvalidHmmMarginal(
-            "emission_sigma_var must be scalar or [state_dim]".into(),
-        ));
-    };
-    if !pre
+    let obs_decl = pre
         .data_vars
         .iter()
-        .any(|v| v.id == w.obs_var && v.ty.dtype == Dtype::Real && v.ty.dims == [w.time_dim])
+        .find(|v| v.id == w.obs_var)
+        .ok_or_else(|| CertError::InvalidHmmMarginal("obs_var not found in data_vars".into()))?;
+    if !matches!(obs_decl.ty.stage, Stage::Static | Stage::Data)
+        || obs_decl.ty.dims != [w.time_dim]
+        || !hmm_obs_dtype_compatible(w.emission_family, obs_decl.ty.dtype)
     {
-        return Err(CertError::InvalidHmmMarginal(
-            "obs_var must be Real[time_dim] in data_vars".into(),
-        ));
+        return Err(CertError::InvalidHmmMarginal(format!(
+            "obs_var must be Stage::Data over [time_dim] with dtype compatible with `{}`",
+            w.emission_family.as_str()
+        )));
     }
 
     // 5. Verify transition factor: unmodified Latent Categorical over [time_dim].
@@ -2757,37 +3052,86 @@ fn verify_hmm_marginal(
         }
     }
 
-    // 6. Verify emission factor: unmodified Observed Normal over [time_dim].
+    // 6. Verify emission factor: Observed supported family over [time_dim] with optional Stage::Data `| mi(mask)`.
     let emit_factor = find_factor(&pre.factors, w.emission_factor)
         .ok_or_else(|| CertError::InvalidHmmMarginal("emission_factor not found".into()))?;
-    match &emit_factor.kind {
-        FactorKind::Dist {
-            family: DistFamily::Normal,
-            value,
-            args,
-            role: FactorRole::Observed,
-        } if emit_factor.modifier.is_none()
-            && emit_factor.plates == [w.time_dim]
-            && args.len() == 2
-            && is_plate_gather(pre, *value, w.obs_var, w.time_dim)
-            && is_state_indexed_by_z(pre, args[0], w.emission_mu_var, w)
-            && matches_emission_sigma(pre, args[1], w, sigma_per_state) =>
-        {
-            if !is_algebraically_positive(pre, args[1]) {
-                return Err(CertError::UnprovedPositiveDefiniteness(args[1]));
+    if emit_factor.plates != [w.time_dim] {
+        return Err(CertError::InvalidHmmMarginal(
+            "emission_factor must be plated strictly over [time_dim]".into(),
+        ));
+    }
+    match (w.missing_mask, &emit_factor.modifier) {
+        (None, None) => {}
+        (Some(mask_expr), Some(DistModifier::Mi { is_missing })) if *is_missing == mask_expr => {
+            if expr_refs_var(pre, mask_expr, w.discrete_var) {
+                return Err(CertError::LeakedVariableReference(w.discrete_var));
+            }
+            if !is_strictly_data_mask(pre, mask_expr, w.time_dim)
+                || !dynamic_expr_is_scalar_in_plate(pre, mask_expr, Some(w.time_dim), 0)
+            {
+                return Err(CertError::InvalidHmmMarginal(
+                    "HMM missing_mask must be a scalar Stage::Data Bool/Int expression (no state_vars, no foreign plate indices)"
+                        .into(),
+                ));
             }
         }
         _ => {
             return Err(CertError::InvalidHmmMarginal(
-                "emission_factor must be unmodified Observed Normal over [time_dim] with mu[z[t]] and positive sigma"
+                "emission_factor may carry at most a single Stage::Data `| mi(mask)` modifier matching witness.missing_mask"
                     .into(),
             ));
         }
     }
+    match &emit_factor.kind {
+        FactorKind::Dist {
+            family,
+            value,
+            args,
+            role: FactorRole::Observed,
+        } if *family == w.emission_family
+            && args.len() == w.emission_args.len()
+            && is_plate_gather(pre, *value, w.obs_var, w.time_dim) =>
+        {
+            let mut has_state_dep = false;
+            for (arg_idx, (&arg_expr, arg_spec)) in args.iter().zip(&w.emission_args).enumerate() {
+                if verify_hmm_emission_arg(
+                    pre,
+                    w,
+                    &obs_decl.ty.support,
+                    arg_idx,
+                    arg_expr,
+                    arg_spec,
+                )? {
+                    has_state_dep = true;
+                }
+            }
+            if !has_state_dep {
+                return Err(CertError::InvalidHmmMarginal(
+                    "emission_factor must depend on discrete_var via at least one per-state argument"
+                        .into(),
+                ));
+            }
+        }
+        _ => {
+            return Err(CertError::InvalidHmmMarginal(format!(
+                "emission_factor must be Observed `{}` over [time_dim] on obs_var[t] with matching args",
+                w.emission_family.as_str()
+            )));
+        }
+    }
 
-    // 7. Exhaustiveness: discrete_var must not leak into any other pre factor, support bound, or post factor.
+    // 7. Exhaustiveness: discrete_var must not leak into support bounds, deterministics,
+    //    other pre factors, or any post factor.
     if support_bounds_ref_var(pre, w.discrete_var) {
         return Err(CertError::LeakedVariableReference(w.discrete_var));
+    }
+    for dv in &pre.deterministic_vars {
+        if dv
+            .init
+            .is_some_and(|e| expr_refs_var(pre, e, w.discrete_var))
+        {
+            return Err(CertError::LeakedVariableReference(w.discrete_var));
+        }
     }
     for factor in &pre.factors {
         if factor.id != w.transition_factor
@@ -2826,29 +3170,50 @@ fn verify_hmm_marginal(
     let marginal = find_factor(&post.factors, w.marginal_factor).ok_or_else(|| {
         CertError::InvalidPostFactors("marginal_factor not found in post.factors".into())
     })?;
-    let expected_marg_vars = [
-        w.init_probs_var,
-        w.trans_var,
-        w.emission_mu_var,
-        w.emission_sigma_var,
-        w.obs_var,
+    let mut expected_scope = vec![w.init_probs_var, w.trans_var];
+    let mut expected_call_args = vec![
+        ExpectedHmmCallArg::VarRef(w.init_probs_var),
+        ExpectedHmmCallArg::VarRef(w.trans_var),
     ];
-    let marg_expr = extract_raw_marginal_potential(marginal, expected_marg_vars.to_vec(), "HMM")?;
+    for arg_spec in &w.emission_args {
+        match *arg_spec {
+            HmmEmissionArg::Const(eid) => {
+                expected_call_args.push(ExpectedHmmCallArg::ExactExpr(eid));
+            }
+            HmmEmissionArg::Scalar { var }
+            | HmmEmissionArg::PerState { var }
+            | HmmEmissionArg::PerStateVec { var, .. }
+            | HmmEmissionArg::PerTimeData { var } => {
+                expected_scope.push(var);
+                expected_call_args.push(ExpectedHmmCallArg::VarRef(var));
+            }
+        }
+    }
+    expected_scope.push(w.obs_var);
+    expected_call_args.push(ExpectedHmmCallArg::VarRef(w.obs_var));
+    if let Some(mask) = w.missing_mask {
+        collect_expr_vars(pre, mask, &mut expected_scope);
+        expected_call_args.push(ExpectedHmmCallArg::ExactExpr(mask));
+    }
+    let marg_expr = extract_raw_marginal_potential(marginal, expected_scope, "HMM")?;
     let valid_marginal_call = post.exprs.get(marg_expr).is_some_and(|node| {
         matches!(
             &node.kind,
             ExprKind::Call { kernel, args }
                 if kernel.0 == RULE_HMM_MARGINAL
-                    && args.len() == expected_marg_vars.len()
+                    && args.len() == expected_call_args.len()
                     && args
                         .iter()
-                        .zip(&expected_marg_vars)
-                        .all(|(&arg, &vid)| is_direct_var_ref(post, arg, vid))
+                        .zip(&expected_call_args)
+                        .all(|(&arg, &exp)| match exp {
+                            ExpectedHmmCallArg::VarRef(vid) => is_direct_var_ref(post, arg, vid),
+                            ExpectedHmmCallArg::ExactExpr(eid) => arg == eid,
+                        })
         )
     });
     if !valid_marginal_call {
         return Err(CertError::InvalidPostFactors(format!(
-            "HMM marginal potential must call `{RULE_HMM_MARGINAL}` with certified [init_probs, trans, emission_mu, emission_sigma, obs_var] args"
+            "HMM marginal potential must call `{RULE_HMM_MARGINAL}` with certified [init_probs, trans, emission_args..., obs_var, missing_mask?] args"
         )));
     }
 
@@ -3473,19 +3838,6 @@ fn is_state_indexed_by_z(
     *dim == w.state_dim
         && is_var_ref(d, *source, var)
         && is_plate_gather(d, *index, w.discrete_var, w.time_dim)
-}
-
-fn matches_emission_sigma(
-    d: &Density<Constrained>,
-    expr: ExprId,
-    w: &HmmMarginalWitness,
-    per_state: bool,
-) -> bool {
-    if per_state {
-        is_state_indexed_by_z(d, expr, w.emission_sigma_var, w)
-    } else {
-        is_var_ref(d, expr, w.emission_sigma_var)
-    }
 }
 
 fn extract_affine_non_center(
@@ -9061,6 +9413,674 @@ mod tests {
             assert!(matches!(
                 verify_certificate(&m_pre, &m_post, &seal(&m_pre, &m_post, valid_w)),
                 Err(CertError::InvalidObsFactor(_))
+            ));
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn verify_hmm_marginal_non_normal_and_missing_mask_mutants() {
+        use numenomics_model::{Dim, FactorId, KernelId, Model, Size, SourceSpan, Ty, VarDecl};
+        let sp = SourceSpan::SYNTHETIC;
+        let time_dim = DimId(0);
+        let state_dim = DimId(1);
+        let vocab_dim = DimId(2);
+        let z_var = VarId(0);
+        let pi_var = VarId(1);
+        let trans_var = VarId(2);
+        let rate_var = VarId(3);
+        let y_var = VarId(4);
+        let miss_var = VarId(5);
+        let emit_cat_var = VarId(6);
+        let y_cat_var = VarId(7);
+
+        let mut exprs = Model::new("scratch", None, sp).exprs;
+        let zero_r = exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(0.0)),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let zero_i = exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Int(0)),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let one_i = exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Int(1)),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let t_idx = exprs.push(
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(time_dim),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let t_eq_0 = exprs.push(
+            ExprKind::Map {
+                op: MapOp::Eq,
+                args: vec![t_idx, zero_i],
+            },
+            sp,
+        );
+        let t_sub_1 = exprs.push(
+            ExprKind::Map {
+                op: MapOp::Sub,
+                args: vec![t_idx, one_i],
+            },
+            sp,
+        );
+        let z_ref = exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(z_var),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let z_t = exprs.push(
+            ExprKind::Gather {
+                source: z_ref,
+                dim: time_dim,
+                axis: 0,
+                index: t_idx,
+            },
+            sp,
+        );
+        let z_prev = exprs.push(
+            ExprKind::Gather {
+                source: z_ref,
+                dim: time_dim,
+                axis: 0,
+                index: t_sub_1,
+            },
+            sp,
+        );
+        let pi_ref = exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(pi_var),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let trans_ref = exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(trans_var),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let trans_prev = exprs.push(
+            ExprKind::Gather {
+                source: trans_ref,
+                dim: state_dim,
+                axis: 0,
+                index: z_prev,
+            },
+            sp,
+        );
+        let trans_sel = exprs.push(
+            ExprKind::Map {
+                op: MapOp::Select,
+                args: vec![t_eq_0, pi_ref, trans_prev],
+            },
+            sp,
+        );
+        let rate_ref = exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(rate_var),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let rate_z = exprs.push(
+            ExprKind::Gather {
+                source: rate_ref,
+                dim: state_dim,
+                axis: 0,
+                index: z_t,
+            },
+            sp,
+        );
+        let y_ref = exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(y_var),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let y_t = exprs.push(
+            ExprKind::Gather {
+                source: y_ref,
+                dim: time_dim,
+                axis: 0,
+                index: t_idx,
+            },
+            sp,
+        );
+        let miss_ref = exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(miss_var),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let miss_t = exprs.push(
+            ExprKind::Gather {
+                source: miss_ref,
+                dim: time_dim,
+                axis: 0,
+                index: t_idx,
+            },
+            sp,
+        );
+        let emit_cat_ref = exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(emit_cat_var),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let emit_cat_z = exprs.push(
+            ExprKind::Gather {
+                source: emit_cat_ref,
+                dim: state_dim,
+                axis: 0,
+                index: z_t,
+            },
+            sp,
+        );
+        let y_cat_ref = exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(y_cat_var),
+                dims: Vec::new(),
+            },
+            sp,
+        );
+        let y_cat_t = exprs.push(
+            ExprKind::Gather {
+                source: y_cat_ref,
+                dim: time_dim,
+                axis: 0,
+                index: t_idx,
+            },
+            sp,
+        );
+
+        let dims = vec![
+            Dim {
+                id: time_dim,
+                name: "Time".into(),
+                kind: DimKind::Seq,
+                size: Size::Dynamic("Time".into()),
+                span: sp,
+            },
+            Dim {
+                id: state_dim,
+                name: "State".into(),
+                kind: DimKind::Set,
+                size: Size::Dynamic("State".into()),
+                span: sp,
+            },
+            Dim {
+                id: vocab_dim,
+                name: "Vocab".into(),
+                kind: DimKind::Set,
+                size: Size::Dynamic("Vocab".into()),
+                span: sp,
+            },
+        ];
+
+        let state_vars = [
+            VarDecl {
+                id: z_var,
+                name: "z".into(),
+                kind: VarKind::Param,
+                ty: Ty {
+                    dtype: Dtype::Int,
+                    dims: vec![time_dim],
+                    support: Support::Finite(state_dim),
+                    stage: Stage::Param,
+                },
+                init: None,
+                span: sp,
+            },
+            VarDecl {
+                id: pi_var,
+                name: "pi".into(),
+                kind: VarKind::Param,
+                ty: Ty {
+                    dtype: Dtype::Real,
+                    dims: vec![state_dim],
+                    support: Support::Simplex(state_dim),
+                    stage: Stage::Param,
+                },
+                init: None,
+                span: sp,
+            },
+            VarDecl {
+                id: trans_var,
+                name: "trans".into(),
+                kind: VarKind::Param,
+                ty: Ty {
+                    dtype: Dtype::Real,
+                    dims: vec![state_dim, state_dim],
+                    support: Support::Simplex(state_dim),
+                    stage: Stage::Param,
+                },
+                init: None,
+                span: sp,
+            },
+            VarDecl {
+                id: rate_var,
+                name: "rate".into(),
+                kind: VarKind::Param,
+                ty: Ty {
+                    dtype: Dtype::Real,
+                    dims: vec![state_dim],
+                    support: Support::Lower(zero_r),
+                    stage: Stage::Param,
+                },
+                init: None,
+                span: sp,
+            },
+        ];
+
+        let data_vars = vec![
+            VarDecl {
+                id: y_var,
+                name: "y".into(),
+                kind: VarKind::Data,
+                ty: Ty {
+                    dtype: Dtype::Real,
+                    dims: vec![time_dim],
+                    support: Support::Real,
+                    stage: Stage::Data,
+                },
+                init: None,
+                span: sp,
+            },
+            VarDecl {
+                id: miss_var,
+                name: "is_missing".into(),
+                kind: VarKind::Data,
+                ty: Ty {
+                    dtype: Dtype::Bool,
+                    dims: vec![time_dim],
+                    support: Support::Real,
+                    stage: Stage::Data,
+                },
+                init: None,
+                span: sp,
+            },
+        ];
+
+        let mut m_poisson = Model::new("hmm_poisson_mi", None, sp);
+        m_poisson.dims = dims.clone();
+        m_poisson.vars = state_vars.iter().cloned().chain(data_vars).collect();
+        m_poisson.exprs = exprs.clone();
+        m_poisson.factors = vec![
+            Factor {
+                id: FactorId(0),
+                plates: vec![time_dim],
+                kind: FactorKind::Dist {
+                    family: DistFamily::Categorical,
+                    value: z_t,
+                    args: vec![trans_sel],
+                    role: FactorRole::Latent,
+                },
+                modifier: None,
+                span: sp,
+            },
+            Factor {
+                id: FactorId(1),
+                plates: vec![time_dim],
+                kind: FactorKind::Dist {
+                    family: DistFamily::Poisson,
+                    value: y_t,
+                    args: vec![rate_z],
+                    role: FactorRole::Observed,
+                },
+                modifier: Some(DistModifier::Mi { is_missing: miss_t }),
+                span: sp,
+            },
+        ];
+        let pre_poisson = m_poisson.to_constrained_density();
+
+        let build_post = |pre: &Density<Constrained>,
+                          arg_vars: &[VarId],
+                          mask: Option<ExprId>|
+         -> Density<Constrained> {
+            let mut post = pre.clone();
+            post.state_vars.retain(|v| v.id != z_var);
+            post.factors
+                .retain(|f| f.id != FactorId(0) && f.id != FactorId(1));
+            let mut call_args: Vec<ExprId> = arg_vars
+                .iter()
+                .map(|&vid| {
+                    post.exprs.push(
+                        ExprKind::Atom {
+                            atom: Atom::Ref(vid),
+                            dims: Vec::new(),
+                        },
+                        sp,
+                    )
+                })
+                .collect();
+            let mut scope = arg_vars.to_vec();
+            if let Some(m) = mask {
+                call_args.push(m);
+                collect_expr_vars(pre, m, &mut scope);
+            }
+            scope.sort_unstable();
+            scope.dedup();
+            let marg = post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(RULE_HMM_MARGINAL),
+                    args: call_args,
+                },
+                sp,
+            );
+            post.factors.push(Factor {
+                id: FactorId(2),
+                plates: Vec::new(),
+                kind: FactorKind::Potential {
+                    expr: marg,
+                    scope,
+                    role: PotentialRole::Raw,
+                },
+                modifier: None,
+                span: sp,
+            });
+            post
+        };
+
+        let seal =
+            |pre: &Density<Constrained>, post: &Density<Constrained>, w: HmmMarginalWitness| {
+                RewriteCertificate::seal(
+                    RULE_HMM_MARGINAL,
+                    THEOREM_HMM_MARGINAL,
+                    pre.model_hash,
+                    pre.content_hash(),
+                    post.content_hash(),
+                    CertWitness::HmmMarginal(w),
+                )
+            };
+
+        let post_poisson = build_post(
+            &pre_poisson,
+            &[pi_var, trans_var, rate_var, y_var],
+            Some(miss_t),
+        );
+        let valid_poisson_w = HmmMarginalWitness {
+            discrete_var: z_var,
+            time_dim,
+            state_dim,
+            transition_factor: FactorId(0),
+            emission_factor: FactorId(1),
+            emission_family: DistFamily::Poisson,
+            init_probs_var: pi_var,
+            trans_var,
+            emission_args: vec![HmmEmissionArg::PerState { var: rate_var }],
+            obs_var: y_var,
+            missing_mask: Some(miss_t),
+            marginal_factor: FactorId(2),
+        };
+        assert_eq!(
+            verify_certificate(
+                &pre_poisson,
+                &post_poisson,
+                &seal(&pre_poisson, &post_poisson, valid_poisson_w.clone())
+            ),
+            Ok(()),
+            "valid masked Poisson HMM certificate must pass"
+        );
+
+        // Mutant 1: dropped `missing_mask` when pre has `| mi(miss_t)` -> InvalidHmmMarginal!
+        {
+            let mut mw = valid_poisson_w.clone();
+            mw.missing_mask = None;
+            assert!(matches!(
+                verify_certificate(
+                    &pre_poisson,
+                    &post_poisson,
+                    &seal(&pre_poisson, &post_poisson, mw)
+                ),
+                Err(CertError::InvalidHmmMarginal(_))
+            ));
+        }
+
+        // Mutant 2: non-scalar vector `miss_ref` (`Bool[Time]`) as `missing_mask` -> InvalidHmmMarginal!
+        {
+            let mut m_pre = pre_poisson.clone();
+            m_pre.factors[1].modifier = Some(DistModifier::Mi {
+                is_missing: miss_ref,
+            });
+            let m_post = build_post(
+                &m_pre,
+                &[pi_var, trans_var, rate_var, y_var],
+                Some(miss_ref),
+            );
+            let mut mw = valid_poisson_w.clone();
+            mw.missing_mask = Some(miss_ref);
+            assert!(matches!(
+                verify_certificate(&m_pre, &m_post, &seal(&m_pre, &m_post, mw)),
+                Err(CertError::InvalidHmmMarginal(_))
+            ));
+        }
+
+        // Mutant 3: `Stage::Param` variable in `data_vars` referenced by `missing_mask` -> InvalidHmmMarginal!
+        {
+            let mut m_pre = pre_poisson.clone();
+            m_pre.data_vars[1].ty.stage = Stage::Param;
+            let mut m_post = post_poisson.clone();
+            m_post.data_vars[1].ty.stage = Stage::Param;
+            assert!(matches!(
+                verify_certificate(
+                    &m_pre,
+                    &m_post,
+                    &seal(&m_pre, &m_post, valid_poisson_w.clone())
+                ),
+                Err(CertError::InvalidHmmMarginal(_))
+            ));
+        }
+
+        // Mutant 4: `missing_mask` referencing eliminated `discrete_var` (`z[t]`) -> LeakedVariableReference!
+        {
+            let mut m_pre = pre_poisson.clone();
+            m_pre.factors[1].modifier = Some(DistModifier::Mi { is_missing: z_t });
+            let m_post = build_post(&m_pre, &[pi_var, trans_var, rate_var, y_var], Some(z_t));
+            let mut mw = valid_poisson_w.clone();
+            mw.missing_mask = Some(z_t);
+            assert_eq!(
+                verify_certificate(&m_pre, &m_post, &seal(&m_pre, &m_post, mw)),
+                Err(CertError::LeakedVariableReference(z_var))
+            );
+        }
+
+        // Mutant 5: unconstrained (non-positive) `rate` on `Poisson` -> UnprovedPositiveDefiniteness!
+        {
+            let mut m_pre = pre_poisson.clone();
+            m_pre.state_vars[3].ty.support = Support::Real;
+            let mut m_post = post_poisson.clone();
+            m_post.state_vars[2].ty.support = Support::Real;
+            assert!(matches!(
+                verify_certificate(
+                    &m_pre,
+                    &m_post,
+                    &seal(&m_pre, &m_post, valid_poisson_w.clone())
+                ),
+                Err(CertError::UnprovedPositiveDefiniteness(_))
+            ));
+        }
+
+        // Mutant 6: forged `emission_family` (`PoissonLog` when pre is `Poisson`) -> InvalidHmmMarginal!
+        {
+            let mut mw = valid_poisson_w.clone();
+            mw.emission_family = DistFamily::PoissonLog;
+            assert!(matches!(
+                verify_certificate(
+                    &pre_poisson,
+                    &post_poisson,
+                    &seal(&pre_poisson, &post_poisson, mw)
+                ),
+                Err(CertError::InvalidHmmMarginal(_))
+            ));
+        }
+
+        // Mutant 7: `discrete_var` leaked into `deterministic_vars` -> LeakedVariableReference!
+        {
+            let mut m_pre = pre_poisson.clone();
+            m_pre.deterministic_vars.push(VarDecl {
+                id: VarId(88),
+                name: "z_copy".into(),
+                kind: VarKind::Deterministic,
+                ty: Ty {
+                    dtype: Dtype::Int,
+                    dims: vec![time_dim],
+                    support: Support::Finite(state_dim),
+                    stage: Stage::Param,
+                },
+                init: Some(z_ref),
+                span: sp,
+            });
+            let mut m_post = post_poisson.clone();
+            m_post.deterministic_vars = m_pre.deterministic_vars.clone();
+            assert_eq!(
+                verify_certificate(
+                    &m_pre,
+                    &m_post,
+                    &seal(&m_pre, &m_post, valid_poisson_w.clone())
+                ),
+                Err(CertError::LeakedVariableReference(z_var))
+            );
+        }
+
+        // Mutant 8: valid `Categorical` HMM with `PerStateVec` passes; mismatched `obs_var` dtype
+        // (`Real` instead of `Int`) or non-`Simplex` latent probs is rejected!
+        {
+            let mut cat_state = state_vars[..3].to_vec();
+            cat_state.push(VarDecl {
+                id: emit_cat_var,
+                name: "emit".into(),
+                kind: VarKind::Param,
+                ty: Ty {
+                    dtype: Dtype::Real,
+                    dims: vec![state_dim, vocab_dim],
+                    support: Support::Simplex(vocab_dim),
+                    stage: Stage::Param,
+                },
+                init: None,
+                span: sp,
+            });
+            let cat_data = vec![VarDecl {
+                id: y_cat_var,
+                name: "y_cat".into(),
+                kind: VarKind::Data,
+                ty: Ty {
+                    dtype: Dtype::Int,
+                    dims: vec![time_dim],
+                    support: Support::Finite(vocab_dim),
+                    stage: Stage::Data,
+                },
+                init: None,
+                span: sp,
+            }];
+            let mut m_cat = Model::new("hmm_cat", None, sp);
+            m_cat.dims = dims;
+            m_cat.vars = cat_state.into_iter().chain(cat_data).collect();
+            m_cat.exprs = exprs;
+            m_cat.factors = vec![
+                Factor {
+                    id: FactorId(0),
+                    plates: vec![time_dim],
+                    kind: FactorKind::Dist {
+                        family: DistFamily::Categorical,
+                        value: z_t,
+                        args: vec![trans_sel],
+                        role: FactorRole::Latent,
+                    },
+                    modifier: None,
+                    span: sp,
+                },
+                Factor {
+                    id: FactorId(1),
+                    plates: vec![time_dim],
+                    kind: FactorKind::Dist {
+                        family: DistFamily::Categorical,
+                        value: y_cat_t,
+                        args: vec![emit_cat_z],
+                        role: FactorRole::Observed,
+                    },
+                    modifier: None,
+                    span: sp,
+                },
+            ];
+            let pre_cat = m_cat.to_constrained_density();
+            let post_cat = build_post(
+                &pre_cat,
+                &[pi_var, trans_var, emit_cat_var, y_cat_var],
+                None,
+            );
+            let valid_cat_w = HmmMarginalWitness {
+                discrete_var: z_var,
+                time_dim,
+                state_dim,
+                transition_factor: FactorId(0),
+                emission_factor: FactorId(1),
+                emission_family: DistFamily::Categorical,
+                init_probs_var: pi_var,
+                trans_var,
+                emission_args: vec![HmmEmissionArg::PerStateVec {
+                    var: emit_cat_var,
+                    event_dim: vocab_dim,
+                }],
+                obs_var: y_cat_var,
+                missing_mask: None,
+                marginal_factor: FactorId(2),
+            };
+            assert_eq!(
+                verify_certificate(
+                    &pre_cat,
+                    &post_cat,
+                    &seal(&pre_cat, &post_cat, valid_cat_w.clone())
+                ),
+                Ok(()),
+                "valid Categorical HMM certificate must pass"
+            );
+
+            // Mutant 8a: Categorical obs_var with Real dtype -> InvalidHmmMarginal!
+            let mut bad_obs_pre = pre_cat.clone();
+            bad_obs_pre.data_vars[0].ty.dtype = Dtype::Real;
+            let mut bad_obs_post = post_cat.clone();
+            bad_obs_post.data_vars[0].ty.dtype = Dtype::Real;
+            assert!(matches!(
+                verify_certificate(
+                    &bad_obs_pre,
+                    &bad_obs_post,
+                    &seal(&bad_obs_pre, &bad_obs_post, valid_cat_w.clone())
+                ),
+                Err(CertError::InvalidHmmMarginal(_))
+            ));
+
+            // Mutant 8b: Categorical latent probs with Support::Real instead of Simplex -> InvalidHmmMarginal!
+            let mut bad_simplex_pre = pre_cat;
+            bad_simplex_pre.state_vars[3].ty.support = Support::Real;
+            let mut bad_simplex_post = post_cat;
+            bad_simplex_post.state_vars[2].ty.support = Support::Real;
+            assert!(matches!(
+                verify_certificate(
+                    &bad_simplex_pre,
+                    &bad_simplex_post,
+                    &seal(&bad_simplex_pre, &bad_simplex_post, valid_cat_w)
+                ),
+                Err(CertError::InvalidHmmMarginal(_))
             ));
         }
     }

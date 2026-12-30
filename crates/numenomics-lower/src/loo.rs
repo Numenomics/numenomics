@@ -39,11 +39,10 @@ use numenomics_model::{
     Support, VarKind,
 };
 use numenomics_passes::{
-    BoundData, CertWitness, CompileOptions, HmmMarginalElimination, compile_plan,
-    hmm_pointwise_deletion_log_lik,
+    BoundData, CertWitness, CompileOptions, HmmDeletionEvaluator, compile_plan,
 };
 use numenomics_ref::math::log_sum_exp;
-use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
+use numenomics_ref::{DataEnv, RefInterpreter};
 use numenomics_syntax::{ModuleRegistry, compile_source};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -668,36 +667,7 @@ pub fn power_scale_sensitivity(
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn evaluate_hmm_deletion_for_draw(
-    hmm: &HmmMarginalElimination,
-    ref_data: &DataEnv,
-    params: &ParamEnv,
-) -> Result<Vec<f64>, String> {
-    let lookup_real = |name: &str| -> Result<&[f64], String> {
-        params
-            .reals
-            .get(name)
-            .or_else(|| ref_data.reals.get(name))
-            .map(Vec::as_slice)
-            .ok_or_else(|| format!("missing HMM parameter or data `{name}` for deletion LOO"))
-    };
-    let pi = lookup_real(&hmm.init_probs_name)?;
-    let trans = lookup_real(&hmm.trans_name)?;
-    let mu = lookup_real(&hmm.emission_mu_name)?;
-    let sigma = lookup_real(&hmm.emission_sigma_name)?;
-    let y = ref_data
-        .reals
-        .get(&hmm.obs_var_name)
-        .map(Vec::as_slice)
-        .ok_or_else(|| {
-            format!(
-                "missing HMM observed data `{}` for deletion LOO",
-                hmm.obs_var_name
-            )
-        })?;
-    hmm_pointwise_deletion_log_lik(pi, trans, mu, sigma, hmm.emission_sigma_per_state, y)
-}
-
+#[allow(clippy::too_many_lines)]
 fn evaluate_loo_log_lik_matrix(
     fit: &NumFit,
     data: &BoundData,
@@ -716,18 +686,25 @@ fn evaluate_loo_log_lik_matrix(
         .iter()
         .any(|v| v.kind == VarKind::Param && matches!(v.ty.support, Support::Finite(_)));
 
-    let hmm_by_factor: BTreeMap<FactorId, HmmMarginalElimination> = if has_finite_latent {
+    let merged_bound = BoundData {
+        dim_sizes: ref_data.dim_sizes.clone(),
+        reals: ref_data.reals.clone(),
+        ints: ref_data.ints.clone(),
+    };
+
+    let hmm_by_factor: BTreeMap<FactorId, HmmDeletionEvaluator> = if has_finite_latent {
         match compile_plan(&model, CompileOptions::default()) {
-            Ok(plan) => plan
-                .hmm_marginals
-                .into_iter()
-                .filter_map(|hmm| {
+            Ok(plan) => {
+                let mut map = BTreeMap::new();
+                for hmm in &plan.hmm_marginals {
                     let CertWitness::HmmMarginal(w) = &hmm.certificate.witness else {
-                        return None;
+                        continue;
                     };
-                    Some((w.emission_factor, hmm))
-                })
-                .collect(),
+                    let eval = HmmDeletionEvaluator::bind(&plan, hmm, &merged_bound)?;
+                    map.insert(w.emission_factor, eval);
+                }
+                map
+            }
             Err(_) => BTreeMap::new(),
         }
     } else {
@@ -764,11 +741,10 @@ fn evaluate_loo_log_lik_matrix(
                 .map_err(|err| format!("PointwiseLogLik failed on draw {draw_idx}: {err}"))?;
             let mut combined = Vec::with_capacity(res.log_lik.len());
             for (fid, factor_ll) in res.by_factor {
-                if let Some(hmm) = hmm_by_factor.get(&fid) {
-                    let del_ll =
-                        evaluate_hmm_deletion_for_draw(hmm, &ref_data, &params).map_err(|err| {
-                            format!("HMM deletion LOO failed on draw {draw_idx}: {err}")
-                        })?;
+                if let Some(hmm_eval) = hmm_by_factor.get(&fid) {
+                    let del_ll = hmm_eval.eval_draw(&params.reals).map_err(|err| {
+                        format!("HMM deletion LOO failed on draw {draw_idx}: {err}")
+                    })?;
                     combined.extend_from_slice(&del_ll);
                 } else {
                     combined.extend_from_slice(&factor_ll);
@@ -778,11 +754,10 @@ fn evaluate_loo_log_lik_matrix(
         } else {
             let mut combined = Vec::new();
             for factor in &model.factors {
-                if let Some(hmm) = hmm_by_factor.get(&factor.id) {
-                    let del_ll =
-                        evaluate_hmm_deletion_for_draw(hmm, &ref_data, &params).map_err(|err| {
-                            format!("HMM deletion LOO failed on draw {draw_idx}: {err}")
-                        })?;
+                if let Some(hmm_eval) = hmm_by_factor.get(&factor.id) {
+                    let del_ll = hmm_eval.eval_draw(&params.reals).map_err(|err| {
+                        format!("HMM deletion LOO failed on draw {draw_idx}: {err}")
+                    })?;
                     combined.extend_from_slice(&del_ll);
                 }
             }

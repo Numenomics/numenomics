@@ -1,7 +1,7 @@
 //! Canonical proof-carrying rewrite certificate format for `ModelGraph` v2.
 
 use crate::fp::FpRewriteRule;
-use numenomics_model::{CanonicalEncoder, ContentHash, DimId, ExprId, FactorId, VarId};
+use numenomics_model::{CanonicalEncoder, ContentHash, DimId, DistFamily, ExprId, FactorId, VarId};
 use serde::{Deserialize, Serialize};
 
 /// Canonical rule identifier for Pass 4 block-diagonal Gaussian elimination.
@@ -300,6 +300,77 @@ impl NonCenterWitness {
     }
 }
 
+/// Structural access pattern for one parameter argument of a Pass 3 HMM emission factor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HmmEmissionArg {
+    /// Constant scalar literal (`Literal::Real` or `Literal::Int`) in `pre.exprs`.
+    Const(ExprId),
+    /// Scalar parameter or data variable (`dims == []`), referenced directly.
+    Scalar {
+        /// Variable ID in `pre.state_vars` or `pre.data_vars`.
+        var: VarId,
+    },
+    /// Per-state 1D parameter or data variable (`dims == [state_dim]`), indexed as `var[z[t]]`.
+    PerState {
+        /// Variable ID in `pre.state_vars` or `pre.data_vars`.
+        var: VarId,
+    },
+    /// Per-state 2D vector parameter or data variable (`dims == [state_dim, event_dim]`),
+    /// indexed along axis 0 as `var[z[t]]` (e.g. `Categorical` / `CategoricalLogit` emissions).
+    PerStateVec {
+        /// Variable ID in `pre.state_vars` or `pre.data_vars`.
+        var: VarId,
+        /// Event / vocabulary dimension (`event_dim`).
+        event_dim: DimId,
+    },
+    /// Per-time 1D `Stage::Data` variable (`dims == [time_dim]`), indexed as `var[t]`
+    /// (e.g. trial counts `n[t]` in `Binomial(n[t], p[z[t]])`).
+    PerTimeData {
+        /// Data variable ID in `pre.data_vars`.
+        var: VarId,
+    },
+}
+
+impl HmmEmissionArg {
+    /// Returns the referenced variable ID, or `None` for constant literals.
+    #[must_use]
+    pub const fn var(&self) -> Option<VarId> {
+        match *self {
+            Self::Const(_) => None,
+            Self::Scalar { var }
+            | Self::PerState { var }
+            | Self::PerStateVec { var, .. }
+            | Self::PerTimeData { var } => Some(var),
+        }
+    }
+
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        match *self {
+            Self::Const(expr) => {
+                enc.write_tag(0);
+                enc.write_u32(expr.0);
+            }
+            Self::Scalar { var } => {
+                enc.write_tag(1);
+                enc.write_u32(var.0);
+            }
+            Self::PerState { var } => {
+                enc.write_tag(2);
+                enc.write_u32(var.0);
+            }
+            Self::PerStateVec { var, event_dim } => {
+                enc.write_tag(3);
+                enc.write_u32(var.0);
+                enc.write_u32(event_dim.0);
+            }
+            Self::PerTimeData { var } => {
+                enc.write_tag(4);
+                enc.write_u32(var.0);
+            }
+        }
+    }
+}
+
 /// Witness payload for [`THEOREM_HMM_MARGINAL`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HmmMarginalWitness {
@@ -311,18 +382,20 @@ pub struct HmmMarginalWitness {
     pub state_dim: DimId,
     /// Factor ID of the Markov transition factor `z[t] ~ categorical(select(...))`.
     pub transition_factor: FactorId,
-    /// Factor ID of the Normal emission factor `observe y[t] ~ normal(mu[z[t]], sigma[...])`.
+    /// Factor ID of the observed emission factor `observe y[t] ~ family(args...)`.
     pub emission_factor: FactorId,
+    /// Emission distribution family (`Normal`, `Poisson`, `Categorical`, `Bernoulli`, etc.).
+    pub emission_family: DistFamily,
     /// Initial state distribution variable `pi: simplex[state_dim]`.
     pub init_probs_var: VarId,
     /// Transition matrix variable `trans: simplex[state_dim][state_dim]`.
     pub trans_var: VarId,
-    /// State emission mean vector `mu: real[state_dim]`.
-    pub emission_mu_var: VarId,
-    /// Emission standard deviation variable (`sigma: positive` or `sigma: positive[state_dim]`).
-    pub emission_sigma_var: VarId,
-    /// Observed response data variable `y: real[time_dim]` in `data_vars`.
+    /// Certified parameter arguments of `emission_factor`, in distribution arity order.
+    pub emission_args: Vec<HmmEmissionArg>,
+    /// Observed response data variable `y[time_dim]` in `data_vars`.
     pub obs_var: VarId,
+    /// Optional scalar `Stage::Data` missingness indicator expression from `| mi(mask)`.
+    pub missing_mask: Option<ExprId>,
     /// Replacement marginalized HMM likelihood factor ID in `post`.
     pub marginal_factor: FactorId,
 }
@@ -334,11 +407,12 @@ impl HmmMarginalWitness {
         enc.write_u32(self.state_dim.0);
         enc.write_u32(self.transition_factor.0);
         enc.write_u32(self.emission_factor.0);
+        enc.write_str(self.emission_family.as_str());
         enc.write_u32(self.init_probs_var.0);
         enc.write_u32(self.trans_var.0);
-        enc.write_u32(self.emission_mu_var.0);
-        enc.write_u32(self.emission_sigma_var.0);
+        enc.write_slice(&self.emission_args, |e, arg| arg.encode_canonical(e));
         enc.write_u32(self.obs_var.0);
+        encode_opt_expr(enc, self.missing_mask);
         enc.write_u32(self.marginal_factor.0);
     }
 }
@@ -1070,42 +1144,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hmm_marginal_witness_digest_commits_to_obs_var() {
+    fn hmm_marginal_witness_digest_commits_to_all_emission_fields() {
         let base = HmmMarginalWitness {
             discrete_var: VarId(0),
             time_dim: DimId(0),
             state_dim: DimId(1),
             transition_factor: FactorId(0),
             emission_factor: FactorId(1),
+            emission_family: DistFamily::Normal,
             init_probs_var: VarId(1),
             trans_var: VarId(2),
-            emission_mu_var: VarId(3),
-            emission_sigma_var: VarId(4),
+            emission_args: vec![
+                HmmEmissionArg::PerState { var: VarId(3) },
+                HmmEmissionArg::Scalar { var: VarId(4) },
+            ],
             obs_var: VarId(5),
+            missing_mask: None,
             marginal_factor: FactorId(2),
         };
-        let mut altered = base.clone();
-        altered.obs_var = VarId(6);
+        let seal_w = |w: HmmMarginalWitness| {
+            RewriteCertificate::seal(
+                RULE_HMM_MARGINAL,
+                THEOREM_HMM_MARGINAL,
+                ContentHash::default(),
+                ContentHash::default(),
+                ContentHash::default(),
+                CertWitness::HmmMarginal(w),
+            )
+        };
+        let c_base = seal_w(base.clone());
 
-        let c1 = RewriteCertificate::seal(
-            RULE_HMM_MARGINAL,
-            THEOREM_HMM_MARGINAL,
-            ContentHash::default(),
-            ContentHash::default(),
-            ContentHash::default(),
-            CertWitness::HmmMarginal(base),
-        );
-        let c2 = RewriteCertificate::seal(
-            RULE_HMM_MARGINAL,
-            THEOREM_HMM_MARGINAL,
-            ContentHash::default(),
-            ContentHash::default(),
-            ContentHash::default(),
-            CertWitness::HmmMarginal(altered),
-        );
+        let mut alt_obs = base.clone();
+        alt_obs.obs_var = VarId(6);
         assert_ne!(
-            c1.digest, c2.digest,
+            c_base.digest,
+            seal_w(alt_obs).digest,
             "HmmMarginalWitness.obs_var must be committed in certificate digest"
+        );
+
+        let mut alt_family = base.clone();
+        alt_family.emission_family = DistFamily::LogNormal;
+        assert_ne!(
+            c_base.digest,
+            seal_w(alt_family).digest,
+            "HmmMarginalWitness.emission_family must be committed in certificate digest"
+        );
+
+        let mut alt_args = base.clone();
+        alt_args.emission_args[1] = HmmEmissionArg::PerState { var: VarId(4) };
+        assert_ne!(
+            c_base.digest,
+            seal_w(alt_args).digest,
+            "HmmMarginalWitness.emission_args must be committed in certificate digest"
+        );
+
+        let mut alt_mask = base;
+        alt_mask.missing_mask = Some(ExprId(9));
+        assert_ne!(
+            c_base.digest,
+            seal_w(alt_mask).digest,
+            "HmmMarginalWitness.missing_mask must be committed in certificate digest"
         );
     }
 }
