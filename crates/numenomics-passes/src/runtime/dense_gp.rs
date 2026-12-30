@@ -24,10 +24,12 @@ use super::priors::{ScalarParamRef, resolve_scalar_expr};
 use crate::dense_gp::DenseGpElimination;
 use crate::plan::{CompiledPlan, resolve_dim_len_checked};
 use numenomics_core::rng::Substream;
-use numenomics_core::simd::cholesky_in_place;
+use numenomics_core::simd;
 use numenomics_core::special::HALF_LN_2PI;
+use numenomics_core::vmath;
+use numenomics_ir::linalg::{chol_inverse_sym_with_scratch, cholesky_f64};
 use numenomics_model::{Atom, ExprId, ExprKind, FaultKind, Literal, Outcome, SourceSpan, VarId};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Prior mean representation `m(θ) ∈ R^N` for a certified dense GP block.
 #[derive(Debug, Clone)]
@@ -80,6 +82,12 @@ pub(super) struct DenseGpBlock {
     /// Row-major `n × n` pairwise squared Euclidean distances `‖X_i - X_j‖²`.
     /// Coincident inputs have `sq_dist[i * n + j] == 0.0` and are NEVER deduplicated.
     sq_dist: Vec<f64>,
+    /// Bitwise-deduplicated off-diagonal (`i > j`) squared distances for batched SIMD `vmath::exp`.
+    /// Only deduplicates redundant scalar `exp` evaluations (e.g. `n - 1` on a 1D uniform grid);
+    /// coincident latent rows remain distinct in `K` with independent diagonal jitter `j I`.
+    unique_sq: Vec<f64>,
+    /// Packed lower-triangle (`i > j`) index into `unique_sq`.
+    pair_unique_idx: Vec<usize>,
     /// Observed response vector `y` of length `n`.
     y: Vec<f64>,
     /// Strictly positive, finite, scalar `Stage::Data` jitter `j > 0` added outside `α²`.
@@ -90,14 +98,68 @@ pub(super) struct DenseGpBlock {
     sigma: ScalarParamRef,
 }
 
+/// Reusable scratch buffers for zero-allocation [`dense_gp_block_val_grad`] evaluation
+/// (embedded inside [`super::ReducedScratch`]).
+#[derive(Debug, Default, Clone)]
+pub(super) struct DenseGpScratch {
+    exp_args: Vec<f64>,
+    exp_vals: Vec<f64>,
+    r_mat: Vec<f64>,
+    chol_c: Vec<f64>,
+    c_inv: Vec<f64>,
+    li_buf: Vec<f64>,
+    resid: Vec<f64>,
+}
+
+impl DenseGpScratch {
+    #[inline]
+    fn ensure_dims(&mut self, n: usize, n_uniq: usize) {
+        if self.exp_args.len() < n_uniq {
+            self.exp_args.resize(n_uniq, 0.0);
+            self.exp_vals.resize(n_uniq, 0.0);
+        }
+        let nn = n * n;
+        if self.r_mat.len() < nn {
+            self.r_mat.resize(nn, 0.0);
+            self.chol_c.resize(nn, 0.0);
+            self.c_inv.resize(nn, 0.0);
+        }
+        if self.resid.len() < n {
+            self.resid.resize(n, 0.0);
+        }
+    }
+}
+
 /// Reusable scratch buffers for zero-allocation Matheron reconstruction.
 #[derive(Debug, Default, Clone)]
 pub(super) struct DenseGpMatheronScratch {
+    exp_args: Vec<f64>,
+    exp_vals: Vec<f64>,
     k_prior: Vec<f64>,
     chol_k: Vec<f64>,
     chol_c: Vec<f64>,
     z1: Vec<f64>,
     work: Vec<f64>,
+}
+
+impl DenseGpMatheronScratch {
+    #[inline]
+    fn ensure_dims(&mut self, n: usize, n_uniq: usize) {
+        if self.exp_args.len() < n_uniq {
+            self.exp_args.resize(n_uniq, 0.0);
+            self.exp_vals.resize(n_uniq, 0.0);
+        }
+        let nn = n * n;
+        if self.k_prior.len() < nn {
+            self.k_prior.resize(nn, 0.0);
+            self.chol_k.resize(nn, 0.0);
+            self.chol_c.resize(nn, 0.0);
+        }
+        if self.z1.len() < n {
+            self.z1.resize(n, 0.0);
+            self.work.resize(n, 0.0);
+        }
+    }
 }
 
 /// Binds one certified [`DenseGpElimination`] to concrete data, validating strict positivity
@@ -144,6 +206,11 @@ pub(super) fn bind_dense_gp_block(
         ));
     }
     let mut sq_dist = vec![0.0_f64; n * n];
+    // Bitwise-deduplicate off-diagonal squared distances so batched SIMD `vmath::exp`
+    // computes each distinct distance once per evaluation (e.g. `n - 1` on a 1D uniform grid).
+    let mut unique_sq = Vec::new();
+    let mut bit_to_idx: HashMap<u64, usize> = HashMap::new();
+    let mut pair_unique_idx = Vec::with_capacity(n.saturating_mul(n.saturating_sub(1)) / 2);
     for i in 0..n {
         for j in 0..i {
             let mut acc = 0.0_f64;
@@ -153,6 +220,12 @@ pub(super) fn bind_dense_gp_block(
             }
             sq_dist[i * n + j] = acc;
             sq_dist[j * n + i] = acc;
+            let idx = *bit_to_idx.entry(acc.to_bits()).or_insert_with(|| {
+                let id = unique_sq.len();
+                unique_sq.push(acc);
+                id
+            });
+            pair_unique_idx.push(idx);
         }
     }
 
@@ -194,6 +267,8 @@ pub(super) fn bind_dense_gp_block(
         eliminated_name: elim.eliminated_name.clone(),
         n,
         sq_dist,
+        unique_sq,
+        pair_unique_idx,
         y: y_vals.clone(),
         jitter,
         prior_mean,
@@ -355,11 +430,8 @@ fn resolve_prior_mean(
 #[inline]
 fn solve_lower_in_place(n: usize, l: &[f64], x: &mut [f64]) -> bool {
     for i in 0..n {
-        let mut s = x[i];
         let row = &l[i * n..];
-        for j in 0..i {
-            s -= row[j] * x[j];
-        }
+        let s = x[i] - simd::dot(&row[..i], &x[..i]);
         let diag = row[i];
         if !(diag > 0.0 && diag.is_finite()) {
             return false;
@@ -369,25 +441,33 @@ fn solve_lower_in_place(n: usize, l: &[f64], x: &mut [f64]) -> bool {
     true
 }
 
-/// Back-substitutes `L^T x = x` in place for lower-triangular `L` (`n × n`, row-major).
+/// Back-substitutes `L^T x = x` in place for lower-triangular `L` (`n × n`, row-major)
+/// using contiguous row-major SAXPY updates (zero strided column accesses).
 #[inline]
 fn solve_upper_t_in_place(n: usize, l: &[f64], x: &mut [f64]) -> bool {
-    for i in (0..n).rev() {
-        let mut s = x[i];
-        for j in (i + 1)..n {
-            s -= l[j * n + i] * x[j];
-        }
-        let diag = l[i * n + i];
+    for j in (0..n).rev() {
+        let row = &l[j * n..];
+        let diag = row[j];
         if !(diag > 0.0 && diag.is_finite()) {
             return false;
         }
-        x[i] = s / diag;
+        let xj = x[j] / diag;
+        x[j] = xj;
+        let row_prefix = &row[..j];
+        let x_prefix = &mut x[..j];
+        for i in 0..j {
+            x_prefix[i] -= row_prefix[i] * xj;
+        }
     }
     true
 }
 
 /// Evaluates the exact marginal log-density `log N(y | m, α² R_ℓ(X) + j I + σ² I)` and
 /// accumulates exact analytic gradients into `g_theta` matching `DenseGp.Model.log_marginal_deriv`.
+///
+/// Reuses all matrix/vector buffers from `scratch` and dispatches Cholesky + symmetric
+/// inverse to `faer` (`Par::Seq` + reused `MemBuffer`) for `n >= 32` for zero steady-state
+/// heap allocations.
 ///
 /// **Contract Point 5:** `∂_α C = 2 α R_ℓ = 2 K_signal / α` differentiates ONLY the signal
 /// covariance `α² R_ℓ` and strictly excludes the data-stage jitter `j I`!
@@ -397,6 +477,7 @@ pub(super) fn dense_gp_block_val_grad(
     theta: &[f64],
     g_theta: &mut [f64],
     site: SourceSpan,
+    scratch: &mut DenseGpScratch,
 ) -> Result<f64, Outcome> {
     let alpha = blk.alpha.eval(theta);
     let ell = blk.ell.eval(theta);
@@ -416,51 +497,66 @@ pub(super) fn dense_gp_block_val_grad(
         return Ok(0.0);
     }
 
+    let n_uniq = blk.unique_sq.len();
+    let nn = n * n;
+    scratch.ensure_dims(n, n_uniq);
+
     let a2 = alpha * alpha;
     let ell2 = ell * ell;
+    let neg_inv_2ell2 = -0.5 / ell2;
     let inv_ell3 = 1.0 / (ell2 * ell);
     let diag_extra = blk.jitter + sigma * sigma;
 
-    // 1. Build unit-amplitude RBF correlation matrix `R` and marginal covariance `C = α² R + (j + σ²) I`.
-    let mut r_mat = vec![0.0_f64; n * n];
-    let mut chol_c = vec![0.0_f64; n * n];
+    // 1. Batch-evaluate `exp(-0.5 * sq_dist / ell^2)` over deduplicated unique off-diagonal
+    //    distances via SIMD `vmath::exp`, then scatter lower triangles of `R` and
+    //    `C = α² R + (j + σ²) I` (both `cholesky_f64` paths read only the lower triangle).
+    for (dst, &d) in scratch.exp_args[..n_uniq].iter_mut().zip(&blk.unique_sq) {
+        *dst = neg_inv_2ell2 * d;
+    }
+    vmath::exp(&scratch.exp_args[..n_uniq], &mut scratch.exp_vals[..n_uniq]);
+
+    let exp_vals = &scratch.exp_vals[..n_uniq];
+    let r_mat = &mut scratch.r_mat[..nn];
+    let chol_c = &mut scratch.chol_c[..nn];
+    let diag_c = a2 + diag_extra;
+    let mut pair = 0_usize;
     for i in 0..n {
-        r_mat[i * n + i] = 1.0;
-        chol_c[i * n + i] = a2 + diag_extra;
+        let row = i * n;
+        r_mat[row + i] = 1.0;
+        chol_c[row + i] = diag_c;
         for j in 0..i {
-            let r_ij = (-0.5 * blk.sq_dist[i * n + j] / ell2).exp();
-            r_mat[i * n + j] = r_ij;
-            r_mat[j * n + i] = r_ij;
-            let c_ij = a2 * r_ij;
-            chol_c[i * n + j] = c_ij;
-            chol_c[j * n + i] = c_ij;
+            let r_ij = exp_vals[blk.pair_unique_idx[pair]];
+            pair += 1;
+            r_mat[row + j] = r_ij;
+            chol_c[row + j] = a2 * r_ij;
         }
     }
 
     // 1b. Tiny-jitter / extreme-amplitude SPD guard for `K = α² R_ℓ + j I`:
     //     When `j < n * α² * 1e-8`, f64 rounding can cause `K` to lose Cholesky positive
     //     definiteness even while `C = K + σ² I` remains numerically PD. Without adding any
-    //     silent extra jitter (preserving the exact certified law), verify `cholesky_in_place(K)`
-    //     here and reject non-PD `K` as `Outcome::OutsideSupport` (-inf) during sampling so no
-    //     accepted draw can ever abort post-sampling Matheron reconstruction!
+    //     silent extra jitter (preserving the exact certified law), verify `cholesky_f64(K)`
+    //     here (reusing `scratch.c_inv` before Step 4) and reject non-PD `K` as
+    //     `Outcome::OutsideSupport` (-inf) during sampling so no accepted draw can ever abort
+    //     post-sampling Matheron reconstruction!
     if blk.jitter < (n as f64) * a2 * 1e-8 {
-        let mut chol_k = vec![0.0_f64; n * n];
+        let chol_k = &mut scratch.c_inv[..nn];
         let diag_k = a2 + blk.jitter;
         for i in 0..n {
-            chol_k[i * n + i] = diag_k;
+            let row = i * n;
+            chol_k[row + i] = diag_k;
             for j in 0..i {
-                let off_k = a2 * r_mat[i * n + j];
-                chol_k[i * n + j] = off_k;
-                chol_k[j * n + i] = off_k;
+                chol_k[row + j] = a2 * r_mat[row + j];
             }
         }
-        if cholesky_in_place(&mut chol_k, n).is_err() {
+        if cholesky_f64(chol_k, n).is_err() {
             return Err(Outcome::OutsideSupport);
         }
     }
 
-    // 2. Cholesky-factorize `C = L_C L_C^T` using centralized `numenomics_core::simd::cholesky_in_place`.
-    if cholesky_in_place(&mut chol_c, n).is_err() {
+    // 2. Cholesky-factorize `C = L_C L_C^T` via `faer` blocked LLT (`Par::Seq` + reused
+    //    `MemBuffer` for `n >= 32`) or `simd::cholesky_in_place` (`n < 32`).
+    if cholesky_f64(chol_c, n).is_err() {
         return Err(Outcome::Fault {
             site,
             kind: FaultKind::NonPositiveDefinite,
@@ -472,8 +568,8 @@ pub(super) fn dense_gp_block_val_grad(
     }
 
     // 3. Solve `L_C u = y - m` and `L_C^T a = u` -> `a = C^{-1} (y - m)`.
-    let mut resid = vec![0.0_f64; n];
-    for i in 0..n {
+    let resid = &mut scratch.resid[..n];
+    for (i, dst) in resid.iter_mut().enumerate() {
         let r = blk.y[i] - blk.prior_mean.eval_at(theta, i);
         if !r.is_finite() {
             return Err(Outcome::Fault {
@@ -482,9 +578,9 @@ pub(super) fn dense_gp_block_val_grad(
                 message: format!("non-finite dense GP residual at index {i}"),
             });
         }
-        resid[i] = r;
+        *dst = r;
     }
-    if !solve_lower_in_place(n, &chol_c, &mut resid) {
+    if !solve_lower_in_place(n, chol_c, resid) {
         return Err(Outcome::Fault {
             site,
             kind: FaultKind::NonPositiveDefinite,
@@ -492,15 +588,13 @@ pub(super) fn dense_gp_block_val_grad(
         });
     }
     let mut log_det_half = 0.0_f64;
-    let mut quad = 0.0_f64;
     for i in 0..n {
         log_det_half += chol_c[i * n + i].ln();
-        quad += resid[i] * resid[i];
     }
+    let quad = simd::dot(resid, resid);
     let logp = -(n as f64) * HALF_LN_2PI - log_det_half - 0.5 * quad;
 
-    let mut a = resid;
-    if !solve_upper_t_in_place(n, &chol_c, &mut a) {
+    if !solve_upper_t_in_place(n, chol_c, resid) {
         return Err(Outcome::Fault {
             site,
             kind: FaultKind::NonPositiveDefinite,
@@ -508,56 +602,49 @@ pub(super) fn dense_gp_block_val_grad(
         });
     }
 
-    // 4. Compute lower-triangular `L_C^{-1}` and symmetric `C^{-1} = L_C^{-T} L_C^{-1}`.
-    let mut l_inv = vec![0.0_f64; n * n];
-    for j in 0..n {
-        let inv_jj = 1.0 / chol_c[j * n + j];
-        l_inv[j * n + j] = inv_jj;
-        for i in (j + 1)..n {
-            let mut sum = 0.0_f64;
-            let row = &chol_c[i * n..];
-            for k in j..i {
-                sum += row[k] * l_inv[k * n + j];
-            }
-            l_inv[i * n + j] = -sum / row[i];
-        }
-    }
+    // 4. Compute symmetric `C^{-1} = L_C^{-T} L_C^{-1}` via `faer` blocked LLT inverse
+    //    (`Par::Seq` + reused `MemBuffer` for `n >= 32`) or zero-alloc SIMD kernel (`n < 32`).
+    chol_inverse_sym_with_scratch(chol_c, n, &mut scratch.li_buf, &mut scratch.c_inv[..nn]);
 
     // 5. Exact directional derivatives (`DenseGp.Model.log_marginal_deriv`):
     //    `d_theta log p = 0.5 * tr((a a^T - C^{-1}) d_theta C) + dm^T a`
     //    with `d_alpha C = 2 alpha R_ell` (STRICTLY WITHOUT JITTER!).
-    let mut g_alpha = 0.0_f64;
-    let mut g_ell = 0.0_f64;
-    let mut g_sigma = 0.0_f64;
+    let a = &scratch.resid[..n];
+    let c_inv = &scratch.c_inv[..nn];
+    let r_mat = &scratch.r_mat[..nn];
+    let sq_dist = &blk.sq_dist;
+
+    let mut sum_diag_w = 0.0_f64;
+    let mut sum_off_r = 0.0_f64;
+    let mut sum_off_rd = 0.0_f64;
 
     for i in 0..n {
+        let ai = a[i];
+        let row = i * n;
         // Diagonal term `(i, i)`: `R[i, i] = 1`, `sq_dist[i, i] = 0`, `d_alpha C_ii = 2*alpha`, `d_sigma C_ii = 2*sigma`.
-        let mut diag_inv = 0.0_f64;
-        for k in i..n {
-            let v = l_inv[k * n + i];
-            diag_inv += v * v;
-        }
-        let diag_w = a[i] * a[i] - diag_inv;
-        g_alpha += diag_w * alpha; // 0.5 * diag_w * (2 * alpha * 1.0)
-        g_sigma += diag_w * sigma; // 0.5 * diag_w * (2 * sigma)
+        sum_diag_w += ai * ai - c_inv[row + i];
 
         // Strictly lower-triangular terms `(i, j)` with `j < i` (doubled by symmetry, cancelling `0.5`).
+        let c_inv_row = &c_inv[row..row + i];
+        let r_row = &r_mat[row..row + i];
+        let sq_row = &sq_dist[row..row + i];
+        let a_prefix = &a[..i];
         for j in 0..i {
-            let mut off_inv = 0.0_f64;
-            for k in i..n {
-                off_inv += l_inv[k * n + i] * l_inv[k * n + j];
-            }
-            let off_w = a[i] * a[j] - off_inv;
-            let r_ij = r_mat[i * n + j];
-            g_alpha += off_w * (2.0 * alpha * r_ij);
-            g_ell += off_w * (a2 * r_ij * blk.sq_dist[i * n + j] * inv_ell3);
+            let off_w = ai * a_prefix[j] - c_inv_row[j];
+            let r_ij = r_row[j];
+            sum_off_r += off_w * r_ij;
+            sum_off_rd += off_w * (r_ij * sq_row[j]);
         }
     }
+
+    let g_alpha = alpha * (sum_diag_w + 2.0 * sum_off_r);
+    let g_ell = (a2 * inv_ell3) * sum_off_rd;
+    let g_sigma = sigma * sum_diag_w;
 
     blk.alpha.add_grad(g_alpha, g_theta);
     blk.ell.add_grad(g_ell, g_theta);
     blk.sigma.add_grad(g_sigma, g_theta);
-    blk.prior_mean.add_grad(&a, g_theta);
+    blk.prior_mean.add_grad(a, g_theta);
 
     Ok(logp)
 }
@@ -599,16 +686,17 @@ pub(super) fn dense_gp_conditional_factor(
     let inv_sigma = 1.0 / sigma;
 
     // 1. Exact prior `K = α² R_ℓ + j I = L_K L_K^T`.
+    let neg_inv_2ell2 = -0.5 / ell2;
     let mut chol_k = vec![0.0_f64; n * n];
     for i in 0..n {
         chol_k[i * n + i] = a2 + blk.jitter;
         for j in 0..i {
-            let val = a2 * (-0.5 * blk.sq_dist[i * n + j] / ell2).exp();
+            let val = a2 * (neg_inv_2ell2 * blk.sq_dist[i * n + j]).exp();
             chol_k[i * n + j] = val;
             chol_k[j * n + i] = val;
         }
     }
-    cholesky_in_place(&mut chol_k, n)
+    cholesky_f64(&mut chol_k, n)
         .map_err(|_| "dense GP prior covariance K is not positive definite".to_owned())?;
 
     // 2. QR-absorb `[L_K / σ | (y - m) / σ]` into `[I_n | 0]` via Givens rotations -> `[U | c]`.
@@ -755,41 +843,48 @@ pub(super) fn reconstruct_dense_gp_matheron_into(
 
     let a2 = alpha * alpha;
     let ell2 = ell * ell;
+    let neg_inv_2ell2 = -0.5 / ell2;
     let s2 = sigma * sigma;
 
+    let n_uniq = blk.unique_sq.len();
     let nn = n * n;
-    scratch.k_prior.resize(nn, 0.0);
-    scratch.chol_k.resize(nn, 0.0);
-    scratch.chol_c.resize(nn, 0.0);
-    scratch.z1.resize(n, 0.0);
-    scratch.work.resize(n, 0.0);
+    scratch.ensure_dims(n, n_uniq);
 
-    // 1. Construct exact prior covariance `K = α² R_ℓ(X) + j I` and marginal `C = K + σ² I`.
+    // 1. Construct exact prior covariance `K = α² R_ℓ(X) + j I` and marginal `C = K + σ² I`
+    //    using batched SIMD `vmath::exp` over deduplicated unique off-diagonal distances.
+    for (dst, &d) in scratch.exp_args[..n_uniq].iter_mut().zip(&blk.unique_sq) {
+        *dst = neg_inv_2ell2 * d;
+    }
+    vmath::exp(&scratch.exp_args[..n_uniq], &mut scratch.exp_vals[..n_uniq]);
+
+    let exp_vals = &scratch.exp_vals[..n_uniq];
+    let diag_k = a2 + blk.jitter;
+    let diag_c = diag_k + s2;
+    let mut pair = 0_usize;
     for i in 0..n {
-        let diag_k = a2 + blk.jitter;
-        scratch.k_prior[i * n + i] = diag_k;
-        scratch.chol_k[i * n + i] = diag_k;
-        scratch.chol_c[i * n + i] = diag_k + s2;
+        let row = i * n;
+        scratch.k_prior[row + i] = diag_k;
+        scratch.chol_k[row + i] = diag_k;
+        scratch.chol_c[row + i] = diag_c;
         for j in 0..i {
-            let off_k = a2 * (-0.5 * blk.sq_dist[i * n + j] / ell2).exp();
-            scratch.k_prior[i * n + j] = off_k;
+            let off_k = a2 * exp_vals[blk.pair_unique_idx[pair]];
+            pair += 1;
+            scratch.k_prior[row + j] = off_k;
             scratch.k_prior[j * n + i] = off_k;
-            scratch.chol_k[i * n + j] = off_k;
-            scratch.chol_k[j * n + i] = off_k;
-            scratch.chol_c[i * n + j] = off_k;
-            scratch.chol_c[j * n + i] = off_k;
+            scratch.chol_k[row + j] = off_k;
+            scratch.chol_c[row + j] = off_k;
         }
     }
 
     // 2. Factorize `K = L_K L_K^T` (strictly PD via positive data-stage jitter `j > 0`, NO dedup!)
     //    and `C = L_C L_C^T`.
-    cholesky_in_place(&mut scratch.chol_k, n).map_err(|_| {
+    cholesky_f64(&mut scratch.chol_k[..nn], n).map_err(|_| {
         format!(
             "dense GP prior covariance K is not positive definite during Matheron reconstruction of `{}`",
             blk.eliminated_name
         )
     })?;
-    cholesky_in_place(&mut scratch.chol_c, n).map_err(|_| {
+    cholesky_f64(&mut scratch.chol_c[..nn], n).map_err(|_| {
         format!(
             "dense GP marginal covariance C is not positive definite during Matheron reconstruction of `{}`",
             blk.eliminated_name
@@ -797,16 +892,12 @@ pub(super) fn reconstruct_dense_gp_matheron_into(
     })?;
 
     // 3. Draw `eps_f ~ N(0, I_n)` into `work`, then compute centered prior draw `z1 = L_K * eps_f`.
-    for eps in &mut scratch.work {
+    for eps in &mut scratch.work[..n] {
         *eps = rng.normal_f64();
     }
     for i in 0..n {
-        let row = &scratch.chol_k[i * n..];
-        let mut s = 0.0_f64;
-        for j in 0..=i {
-            s += row[j] * scratch.work[j];
-        }
-        scratch.z1[i] = s;
+        let row = &scratch.chol_k[(i * n)..=(i * n + i)];
+        scratch.z1[i] = simd::dot(row, &scratch.work[..=i]);
     }
 
     // 4. Draw `z2 = sigma * eps_y ~ N(0, sigma^2 I_n)` and form simulated residual
@@ -818,19 +909,16 @@ pub(super) fn reconstruct_dense_gp_matheron_into(
     }
 
     // 5. Solve `C w = r` in place (`w = (K + sigma^2 I)^{-1} (y - m - (z1 + z2))`).
-    if !solve_lower_in_place(n, &scratch.chol_c, &mut scratch.work)
-        || !solve_upper_t_in_place(n, &scratch.chol_c, &mut scratch.work)
+    if !solve_lower_in_place(n, &scratch.chol_c[..nn], &mut scratch.work[..n])
+        || !solve_upper_t_in_place(n, &scratch.chol_c[..nn], &mut scratch.work[..n])
     {
         return Err("dense GP Matheron linear solve failed".into());
     }
 
     // 6. Apply Matheron update `f = m + z1 + K w` using the TRUE `K = alpha^2 R_ell + j I`.
     for (i, dst) in out.iter_mut().enumerate() {
-        let row = &scratch.k_prior[i * n..];
-        let mut corr = 0.0_f64;
-        for j in 0..n {
-            corr += row[j] * scratch.work[j];
-        }
+        let row = &scratch.k_prior[i * n..i * n + n];
+        let corr = simd::dot(row, &scratch.work[..n]);
         let val = blk.prior_mean.eval_at(theta, i) + scratch.z1[i] + corr;
         if !val.is_finite() {
             return Err(format!(

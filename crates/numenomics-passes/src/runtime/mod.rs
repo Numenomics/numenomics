@@ -16,9 +16,9 @@ pub use collapsed_core::{
     Pass4CollapsedCore1D, Pass4CollapsedGroup, Pass4CollapsedMu, Pass4ScalePrior1D,
 };
 use dense_gp::{
-    DenseGpBlock, DenseGpMatheronScratch, bind_dense_gp_block, dense_gp_block_val_grad,
-    dense_gp_conditional_factor, dense_gp_conditional_moments, reconstruct_dense_gp_matheron,
-    reconstruct_dense_gp_matheron_into,
+    DenseGpBlock, DenseGpMatheronScratch, DenseGpScratch, bind_dense_gp_block,
+    dense_gp_block_val_grad, dense_gp_conditional_factor, dense_gp_conditional_moments,
+    reconstruct_dense_gp_matheron, reconstruct_dense_gp_matheron_into,
 };
 pub use hmm::hmm_pointwise_deletion_log_lik;
 use hmm::{HmmBlock, bind_hmm_blocks, ffbs_sample, ffbs_sample_with_scratch, hmm_forward_val_grad};
@@ -284,6 +284,8 @@ impl FlatReconstructPlan {
 #[derive(Debug, Default, Clone)]
 pub struct ReducedScratch {
     cd: DensityScratch,
+    forward_prog: ProgramScratch,
+    dense_gp: DenseGpScratch,
     theta: Vec<f64>,
     g_theta: Vec<f64>,
     g_u_direct: Vec<f64>,
@@ -2031,10 +2033,15 @@ impl ReducedPosterior {
                     scratch.g_theta.resize(self.constrained_dim, 0.0);
                 }
                 scratch.g_theta.fill(0.0);
-                lowered.forward_map.eval(q, &mut scratch.theta);
+                lowered.forward_map.eval_with_scratch(
+                    q,
+                    &mut scratch.theta,
+                    &mut scratch.forward_prog,
+                );
                 match self.eval_pass34_blocks(
                     &scratch.theta[..self.constrained_dim],
                     &mut scratch.g_theta,
+                    &mut scratch.dense_gp,
                 ) {
                     Ok(extra) => lp += extra,
                     Err(o) => return o,
@@ -2111,10 +2118,15 @@ impl ReducedPosterior {
                     scratch.g_u_extra.resize(u_dim, 0.0);
                 }
                 scratch.g_theta.fill(0.0);
-                lowered.forward_map.eval(q, &mut scratch.theta);
+                lowered.forward_map.eval_with_scratch(
+                    q,
+                    &mut scratch.theta,
+                    &mut scratch.forward_prog,
+                );
                 match self.eval_pass34_blocks(
                     &scratch.theta[..self.constrained_dim],
                     &mut scratch.g_theta,
+                    &mut scratch.dense_gp,
                 ) {
                     Ok(extra) => lp += extra,
                     Err(o) => {
@@ -2148,7 +2160,12 @@ impl ReducedPosterior {
         self.eval_value_grad_specialized(q, g_out, scratch)
     }
 
-    fn eval_pass34_blocks(&self, theta: &[f64], g_theta: &mut [f64]) -> Result<f64, Outcome> {
+    fn eval_pass34_blocks(
+        &self,
+        theta: &[f64],
+        g_theta: &mut [f64],
+        dense_gp_scratch: &mut DenseGpScratch,
+    ) -> Result<f64, Outcome> {
         let mut logp = 0.0_f64;
         for hmm in &self.hmm_blocks {
             logp += hmm_forward_val_grad(hmm, theta, g_theta)?;
@@ -2177,7 +2194,13 @@ impl ReducedPosterior {
             logp += nc_mv_block_val_grad(nc_mv, theta, g_theta, self.plan.model.span)?;
         }
         for gp in &self.dense_gp_blocks {
-            logp += dense_gp_block_val_grad(gp, theta, g_theta, self.plan.model.span)?;
+            logp += dense_gp_block_val_grad(
+                gp,
+                theta,
+                g_theta,
+                self.plan.model.span,
+                dense_gp_scratch,
+            )?;
         }
         Ok(logp)
     }
@@ -2362,7 +2385,7 @@ impl ReducedPosterior {
         }
 
         // 2c–3b. Certified Pass 3 HMM and Pass 4 1D/MV BlockDiag marginal blocks
-        match self.eval_pass34_blocks(theta, g_theta) {
+        match self.eval_pass34_blocks(theta, g_theta, &mut scratch.dense_gp) {
             Ok(extra) => logp += extra,
             Err(outcome) => return outcome,
         }

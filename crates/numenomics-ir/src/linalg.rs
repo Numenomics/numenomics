@@ -59,15 +59,15 @@ pub fn cholesky_in_place<T: Real>(a: &mut [T], n: usize) -> IrResult<()> {
 /// # Errors
 /// Returns [`IrError::NotPositiveDefinite`] when the matrix is not SPD.
 pub fn cholesky_f64(a: &mut [f64], n: usize) -> IrResult<()> {
-    #[cfg(feature = "faer")]
-    if n >= FAER_MIN_DIM {
-        return cholesky_faer(a, n);
-    }
     if a.len() != n * n {
         return Err(IrError::DimensionMismatch {
             expected: n * n,
             actual: a.len(),
         });
+    }
+    #[cfg(feature = "faer")]
+    if n >= FAER_MIN_DIM {
+        return cholesky_faer(a, n);
     }
     simd::cholesky_in_place(a, n)
         .map_err(|(j, d)| IrError::NotPositiveDefinite(format!("pivot {j} = {d:?}")))
@@ -83,28 +83,31 @@ mod faer_scratch {
 
     struct Scratch {
         buf: MemBuffer,
-        size: usize,
-        align: usize,
+        req: StackReq,
     }
 
     thread_local! {
         static SCRATCH: RefCell<Option<Scratch>> = const { RefCell::new(None) };
     }
 
-    /// Run `f` on a stack satisfying `req`, growing the cached buffer when needed.
+    /// Run `f` on a stack satisfying `req`, growing the cached buffer monotonically when needed
+    /// (via `prev.or(req)` so alternating size/alignment requirements never ping-pong).
     pub(super) fn with_stack<R>(req: StackReq, f: impl FnOnce(&mut MemStack) -> R) -> R {
         let mut f = Some(f);
         let reused = SCRATCH.with(|cell| {
             // Re-entrant use (never expected) falls back to a fresh buffer below.
             let mut slot = cell.try_borrow_mut().ok()?;
-            let fits = slot
-                .as_ref()
-                .is_some_and(|s| s.size >= req.size_bytes() && s.align >= req.align_bytes());
+            let fits = slot.as_ref().is_some_and(|s| {
+                s.req.size_bytes() >= req.size_bytes() && s.req.align_bytes() >= req.align_bytes()
+            });
             if !fits {
+                let next_req = match slot.as_ref() {
+                    Some(prev) => prev.req.or(req),
+                    None => req,
+                };
                 *slot = Some(Scratch {
-                    buf: MemBuffer::new(req),
-                    size: req.size_bytes(),
-                    align: req.align_bytes(),
+                    buf: MemBuffer::new(next_req),
+                    req: next_req,
                 });
             }
             let scratch = slot.as_mut()?;
@@ -209,11 +212,18 @@ pub fn chol_inverse(l: &[f64], n: usize) -> Vec<f64> {
 /// lower Cholesky factor `L` of `A`, written to `out` (`n x n`).
 ///
 /// Costs `~n^3 / 3` flops (triangular inverse plus a triangular product) instead of the
-/// `2 n^3` of `n` column solves; dispatches to `faer` for large `n` when enabled.
+/// `2 n^3` of `n` column solves; dispatches to `faer` (`Par::Seq`, reusing thread-local
+/// `MemBuffer` scratch) for large `n` when enabled, and reuses caller-owned `li_scratch`
+/// on the small-`n` / non-`faer` fallback path (zero heap allocations in steady state).
 ///
 /// # Panics
 /// Panics if `l` or `out` is shorter than `n * n`.
-pub fn chol_inverse_sym(l: &[f64], n: usize, out: &mut [f64]) {
+pub fn chol_inverse_sym_with_scratch(
+    l: &[f64],
+    n: usize,
+    li_scratch: &mut Vec<f64>,
+    out: &mut [f64],
+) {
     assert!(l.len() >= n * n && out.len() >= n * n, "buffer too short");
     #[cfg(feature = "faer")]
     if n >= FAER_MIN_DIM {
@@ -232,28 +242,39 @@ pub fn chol_inverse_sym(l: &[f64], n: usize, out: &mut [f64]) {
         return;
     }
     // Columns of L^{-1} stored as rows: li[j * n + i] = (L^{-1})_{ij} for i >= j.
-    let mut li = vec![0.0; n * n];
+    let nn = n * n;
+    if li_scratch.len() < nn {
+        li_scratch.resize(nn, 0.0);
+    }
+    let li = &mut li_scratch[..nn];
     for j in 0..n {
         li[j * n + j] = 1.0 / l[j * n + j];
         for i in j + 1..n {
-            let mut s = 0.0;
-            for k in j..i {
-                s += l[i * n + k] * li[j * n + k];
-            }
+            let s = simd::dot(&l[i * n + j..i * n + i], &li[j * n + j..j * n + i]);
             li[j * n + i] = -s / l[i * n + i];
         }
     }
     // (A^{-1})_{ij} = sum_{k >= i} (L^{-1})_{ki} (L^{-1})_{kj} for i >= j.
     for i in 0..n {
         for j in 0..=i {
-            let mut s = 0.0;
-            for k in i..n {
-                s += li[i * n + k] * li[j * n + k];
-            }
-            out[i * n + j] = s;
+            out[i * n + j] = simd::dot(&li[i * n + i..i * n + n], &li[j * n + i..j * n + n]);
         }
     }
     mirror_lower(out, n);
+}
+
+/// Full symmetric inverse `A^{-1} = L^{-T} L^{-1}` (row-major, both triangles) from the
+/// lower Cholesky factor `L` of `A`, written to `out` (`n x n`).
+///
+/// Costs `~n^3 / 3` flops (triangular inverse plus a triangular product) instead of the
+/// `2 n^3` of `n` column solves; dispatches to `faer` for large `n` when enabled.
+/// Use [`chol_inverse_sym_with_scratch`] in hot loops to also avoid allocating for `n < 32`.
+///
+/// # Panics
+/// Panics if `l` or `out` is shorter than `n * n`.
+pub fn chol_inverse_sym(l: &[f64], n: usize, out: &mut [f64]) {
+    let mut scratch = Vec::new();
+    chol_inverse_sym_with_scratch(l, n, &mut scratch, out);
 }
 
 /// Copy the lower triangle of a row-major `n x n` matrix into its upper triangle.
@@ -301,8 +322,9 @@ mod tests {
 
     #[test]
     fn symmetric_inverse_matches_column_solves_on_both_paths() {
-        // n = 12 exercises the generic path, n = 60 the faer path (when enabled).
-        for n in [1, 12, 60] {
+        // n = 12 exercises the generic path, n = 32 and 60 the faer path (when enabled).
+        let mut li_scratch = Vec::new();
+        for n in [1, 12, 32, 60, 16] {
             let mut a = vec![0.0; n * n];
             for i in 0..n {
                 for j in 0..n {
@@ -314,7 +336,7 @@ mod tests {
             cholesky_f64(&mut l, n).unwrap();
             let reference = chol_inverse(&l, n);
             let mut inv = vec![f64::NAN; n * n];
-            chol_inverse_sym(&l, n, &mut inv);
+            chol_inverse_sym_with_scratch(&l, n, &mut li_scratch, &mut inv);
             for i in 0..n {
                 for j in 0..n {
                     let (x, y) = (inv[i * n + j], reference[i * n + j]);
