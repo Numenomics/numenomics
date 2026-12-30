@@ -39,8 +39,9 @@
 //! (`run ∘ sh` and `sh ∘ run`). [`QuadraticShearTransport`] extends that core directly with a
 //! translation center `center` (Lebesgue measure preserving), orthonormal frame conjugation `Q`
 //! (`Q^T Q = I_r`, preserving `det(I_d + Q D_v delta(v) Q^T) = det(I_r + D_v delta(v)) = 1`),
-//! and strictly lower-triangular cross-product terms (`0 <= p < q < child < r`, keeping
-//! `D_v delta(v)` strictly lower-triangular with unit determinant). When `center = 0`,
+//! and strictly lower-triangular cross-product terms (`0 <= p < q < child < r`, keeping the
+//! shear correction `∂δ/∂v` strictly lower-triangular so the full map Jacobian
+//! `I_d + Q (∂δ/∂v) Q^T` has determinant `det(I_r + ∂δ/∂v) = 1`). When `center = 0`,
 //! `Q = I_d`, and `cross_terms` is empty, it reduces literally to `TriangularQuadLinearShear`.
 //!
 //! ### Black-box discovery & conservative stop rule
@@ -277,9 +278,11 @@ impl QuadraticShearTransport {
     /// centered at `center`.
     ///
     /// Input frames within `‖Q^T Q - I‖_∞ <= 1e-5` are re-orthonormalized via two-pass Modified
-    /// Gram-Schmidt so the stored frame satisfies `‖Q^T Q - I‖_∞ <= 1e-12` (and `gram_err *
-    /// Σ|lin| <= 1e-6`), preventing near-orthogonal frames with large linear shear terms from
-    /// creating singular maps.
+    /// Gram-Schmidt so the stored frame satisfies `‖Q^T Q - I‖_∞ <= 1e-12`, and the
+    /// rounding-floored Gram error times worst-case chained DAG linear amplification satisfies
+    /// `(gram_err + d * ε_mach) * total_linear_amp <= 1e-6`, preventing near-orthogonal frames
+    /// or floating-point dot-product cancellation from creating singular maps under large or
+    /// chained linear shear terms.
     ///
     /// # Errors
     /// Returns an error string if dimensions mismatch, `basis` is not nearly orthonormal
@@ -486,7 +489,7 @@ impl QuadraticShearTransport {
                 max_gram_err = max_gram_err.max(err);
             }
         }
-        let mut lin_l1 = 0.0_f64;
+        let mut by_child: Vec<Vec<(usize, f64)>> = vec![Vec::new(); r];
         for t in &self.quad_lin_terms {
             if t.child >= r {
                 return Err(format!(
@@ -506,11 +509,30 @@ impl QuadraticShearTransport {
                     t.child, t.parent
                 ));
             }
-            lin_l1 += t.lin.abs();
+            if t.lin != 0.0 {
+                by_child[t.child].push((t.parent, t.lin.abs()));
+            }
         }
-        if !lin_l1.is_finite() || max_gram_err * lin_l1 > 1e-6 {
+        // Forward-DP worst-case chained linear amplification across the DAG `0..r`, paired with
+        // a floating-point dot-product rounding floor `(d as f64) * f64::EPSILON`, so cancellation
+        // in `q_i · q_j` combined with multi-hop linear chains cannot yield a singular map.
+        let mut amp = vec![1.0_f64; r];
+        let mut total_linear_amp = 0.0_f64;
+        for c in 0..r {
+            for &(p, abs_lin) in &by_child[c] {
+                amp[c] += abs_lin * amp[p];
+            }
+            if !amp[c].is_finite() {
+                return Err(format!(
+                    "quadratic shear chained linear amplification overflowed at basis coord {c}"
+                ));
+            }
+            total_linear_amp += amp[c] - 1.0;
+        }
+        let gram_err_bound = max_gram_err + (d as f64) * f64::EPSILON;
+        if !total_linear_amp.is_finite() || gram_err_bound * total_linear_amp > 1e-6 {
             return Err(format!(
-                "quadratic shear basis gram error {max_gram_err:.2e} * linear norm {lin_l1:.2e} exceeds 1e-6"
+                "quadratic shear gram error bound {gram_err_bound:.2e} * chained linear amplification {total_linear_amp:.2e} exceeds 1e-6"
             ));
         }
         for t in &self.cross_terms {
@@ -1968,6 +1990,51 @@ mod tests {
         let mut bad = shear;
         bad.basis[1] = vec![eps, 1.0];
         assert!(bad.validate().is_err());
+
+        // Astra R2 P1 #1 counterexample: 12D frame where SIMD dot product rounds Gram error to
+        // 0.0 while a 2-hop linear chain (`0 -> 1 -> 2` with `L = 2^42`) amplifies `eps = 2^-84`
+        // by `L^2 = 2^84` to `det = 0`. Both `from_basis` and `validate` MUST reject it.
+        let d12 = 12;
+        let a = 2.0_f64.powi(-28);
+        let eps12 = 2.0_f64.powi(-84);
+        let l_chain = 2.0_f64.powi(42);
+        let mut q0 = vec![0.0_f64; d12];
+        q0[0] = 1.0;
+        q0[4] = a;
+        q0[8] = a;
+        let mut q1 = vec![0.0_f64; d12];
+        q1[1] = 1.0;
+        let mut q2 = vec![0.0_f64; d12];
+        q2[0] = eps12;
+        q2[2] = 0.5;
+        q2[3] = 0.5;
+        q2[4] = 0.5;
+        q2[8] = -0.5;
+        let chain_terms = vec![
+            QuadLinearTerm {
+                child: 1,
+                parent: 0,
+                quad: 0.0,
+                lin: l_chain,
+            },
+            QuadLinearTerm {
+                child: 2,
+                parent: 1,
+                quad: 0.0,
+                lin: l_chain,
+            },
+        ];
+        assert!(
+            QuadraticShearTransport::from_basis(
+                d12,
+                vec![0.0; d12],
+                vec![q0, q1, q2],
+                chain_terms,
+                Vec::new(),
+            )
+            .is_err(),
+            "12D chained linear amplification counterexample must be rejected"
+        );
     }
 
     #[test]
