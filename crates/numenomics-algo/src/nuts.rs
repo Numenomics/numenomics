@@ -6,14 +6,19 @@
 
 use std::sync::Arc;
 
+#[cfg(test)]
+use faer::Side;
 use faer::diag::Diag;
 use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::cholesky::llt::factor::{
+    LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
+};
 use faer::linalg::evd::{
     ComputeEigenvectors, SelfAdjointEvdParams, self_adjoint_evd, self_adjoint_evd_scratch,
 };
 use faer::linalg::matmul::triangular::{self as tri_matmul, BlockStructure};
 use faer::linalg::triangular_solve::solve_lower_triangular_in_place;
-use faer::{Auto, Mat, MatMut, MatRef, Par, Side, Spec};
+use faer::{Auto, Mat, MatMut, MatRef, Par, Spec};
 use numenomics_core::cert::GuaranteeLevel;
 use numenomics_core::oracle::{
     DensityOracle, EvalOutcome, GradEvaluator, OracleDescriptor, OracleError, SyncOracle,
@@ -1706,10 +1711,10 @@ impl LowRankDiagMetric {
         if !all_finite_mat(&b_mat) {
             return base;
         }
-        let Ok(llt) = b_mat.llt(Side::Lower) else {
+        let Some(l_mat) = chol_lower_seq(&b_mat) else {
             return base;
         };
-        let l_ref = llt.L();
+        let l_ref = l_mat.as_ref();
         let mut l_flat = vec![0.0_f64; m * m];
         for i in 0..m {
             let diag = l_ref[(i, i)];
@@ -3383,10 +3388,10 @@ impl LowRankDiagMetric {
         if !all_finite_mat(&a_mat) {
             return Self::fit_block_diag_low_rank_from_history(positions, grads, inv_mass_diag);
         }
-        let Ok(llt) = a_mat.llt(Side::Lower) else {
+        let Some(l_mat) = chol_lower_seq(&a_mat) else {
             return Self::fit_block_diag_low_rank_from_history(positions, grads, inv_mass_diag);
         };
-        let l_ref = llt.L();
+        let l_ref = l_mat.as_ref();
         let mut l_flat = vec![0.0_f64; dim * dim];
         for i in 0..dim {
             let diag = l_ref[(i, i)];
@@ -3838,6 +3843,38 @@ fn sym_evd_seq(mat: &Mat<f64>) -> Option<(Vec<f64>, Mat<f64>)> {
     Some((vals, u))
 }
 
+/// Lower-triangular Cholesky factorization `A = L L^T` with explicit `faer::Par::Seq`
+/// (avoiding `faer::get_global_parallelism()` inside outer Rayon chain/particle loops).
+fn chol_lower_seq(mat: &Mat<f64>) -> Option<Mat<f64>> {
+    let n = mat.nrows();
+    if n != mat.ncols() {
+        return None;
+    }
+    if n == 0 {
+        return Some(Mat::zeros(0, 0));
+    }
+    let mut l = mat.clone();
+    let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
+        n,
+        Par::Seq,
+        Spec::default(),
+    ));
+    cholesky_in_place(
+        l.as_mut(),
+        LltRegularization::default(),
+        Par::Seq,
+        MemStack::new(&mut mem),
+        Spec::default(),
+    )
+    .ok()?;
+    for j in 0..n {
+        for i in 0..j {
+            l[(i, j)] = 0.0;
+        }
+    }
+    Some(l)
+}
+
 fn mirror_lower_mat_in_place(m: &mut Mat<f64>) {
     let d = m.nrows();
     for j in 0..d {
@@ -3910,8 +3947,8 @@ fn spd_fisher_geom_mean(c_q: &Mat<f64>, c_g: &Mat<f64>) -> Option<Mat<f64>> {
     if d == 0 {
         return Some(Mat::zeros(0, 0));
     }
-    if let Ok(llt_q) = c_q.llt(Side::Lower) {
-        let l_q = llt_q.L();
+    if let Some(l_q_mat) = chol_lower_seq(c_q) {
+        let l_q = l_q_mat.as_ref();
         let mut min_diag = f64::INFINITY;
         let mut max_diag = 0.0_f64;
         for i in 0..d {

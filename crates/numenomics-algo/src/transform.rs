@@ -22,7 +22,10 @@
     clippy::cast_possible_truncation
 )]
 
-use faer::{Mat, Side};
+use faer::diag::Diag;
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
+use faer::{Mat, Par, Spec};
 use numenomics_core::oracle::{
     DensityEvaluator, EvalOutcome, GradEvaluator, OracleDescriptor, OracleError,
 };
@@ -5386,6 +5389,38 @@ fn median_positive(vals: &[f64]) -> Option<f64> {
     stats::median(&mut positive.collect::<Vec<f64>>())
 }
 
+/// Symmetric lower-triangle eigendecomposition with explicit `faer::Par::Seq`
+/// (never dispatching through `faer::get_global_parallelism()` inside outer Rayon loops).
+fn self_adjoint_evd_seq(mat: &Mat<f64>) -> Option<(Vec<f64>, Mat<f64>)> {
+    let n = mat.nrows();
+    if n != mat.ncols() {
+        return None;
+    }
+    if n == 0 {
+        return Some((Vec::new(), Mat::zeros(0, 0)));
+    }
+    let mut s = Diag::<f64>::zeros(n);
+    let mut u = Mat::<f64>::zeros(n, n);
+    let mut mem = MemBuffer::new(self_adjoint_evd_scratch::<f64>(
+        n,
+        ComputeEigenvectors::Yes,
+        Par::Seq,
+        Spec::default(),
+    ));
+    self_adjoint_evd(
+        mat.as_ref(),
+        s.as_mut(),
+        Some(u.as_mut()),
+        Par::Seq,
+        MemStack::new(&mut mem),
+        Spec::default(),
+    )
+    .ok()?;
+    let s_col = s.column_vector();
+    let eigvals: Vec<f64> = (0..n).map(|i| s_col[i]).collect();
+    Some((eigvals, u))
+}
+
 /// Build dense SPD affine whitening `S = V Lambda^{-1/2} V^T` for `d <= 128`.
 #[allow(clippy::too_many_lines)]
 fn build_dense_whitening<E: GradEvaluator>(
@@ -5433,19 +5468,17 @@ fn build_dense_whitening<E: GradEvaluator>(
         }
     }
 
-    let Ok(evd) = prec.self_adjoint_eigen(Side::Lower) else {
+    let Some((eigvals, u_mat_owned)) = self_adjoint_evd_seq(&prec) else {
         numenomics_core::simd::vzeroupper();
         return Ok(build_diagonal_whitening(center, fallback_diag_prec));
     };
     numenomics_core::simd::vzeroupper();
-    let s_diag = evd.S().column_vector();
-    let eigvals: Vec<f64> = (0..d).map(|i| s_diag[i]).collect();
     let Some(med_pos) = median_positive(&eigvals) else {
         return Ok(build_diagonal_whitening(center, fallback_diag_prec));
     };
     // Purely relative SPD floor: lambda_safe = 1e-4 * med(lambda_+).
     let lambda_safe = 1e-4 * med_pos;
-    let u_mat = evd.U();
+    let u_mat = u_mat_owned.as_ref();
 
     let mut s_mat = vec![0.0; d * d];
     let mut s_inv = vec![0.0; d * d];
@@ -5823,12 +5856,9 @@ fn try_fit_quadratic_shear<E: GradEvaluator>(
     let mut raw_basis: Vec<Vec<f64>> = Vec::with_capacity(r_cap);
     if odd_residuals.len() >= 8 {
         let cov_odd = build_weighted_cov(&odd_residuals);
-        let evd_odd_res = cov_odd.self_adjoint_eigen(Side::Lower);
+        let evd_odd_res = self_adjoint_evd_seq(&cov_odd);
         numenomics_core::simd::vzeroupper();
-        if let Ok(evd_odd) = evd_odd_res {
-            let s_odd = evd_odd.S().column_vector();
-            let eig_odd: Vec<f64> = (0..n_free).map(|i| s_odd[i]).collect();
-            let u_odd = evd_odd.U();
+        if let Some((eig_odd, u_odd)) = evd_odd_res {
             let mut order_odd: Vec<usize> = (0..n_free).collect();
             order_odd.sort_by(|&a, &b| eig_odd[b].total_cmp(&eig_odd[a]));
             let lam_max = eig_odd[order_odd[0]];
@@ -5864,12 +5894,9 @@ fn try_fit_quadratic_shear<E: GradEvaluator>(
                         })
                         .collect();
                     let cov_even = build_weighted_cov(&even_perp);
-                    let evd_even_res = cov_even.self_adjoint_eigen(Side::Lower);
+                    let evd_even_res = self_adjoint_evd_seq(&cov_even);
                     numenomics_core::simd::vzeroupper();
-                    if let Ok(evd_even) = evd_even_res {
-                        let s_even = evd_even.S().column_vector();
-                        let eig_even: Vec<f64> = (0..n_free).map(|i| s_even[i]).collect();
-                        let u_even = evd_even.U();
+                    if let Some((eig_even, u_even)) = evd_even_res {
                         let mut order_even: Vec<usize> = (0..n_free).collect();
                         order_even.sort_by(|&a, &b| eig_even[b].total_cmp(&eig_even[a]));
                         let lam_e_max = eig_even[order_even[0]];
@@ -5912,14 +5939,11 @@ fn try_fit_quadratic_shear<E: GradEvaluator>(
     if raw_basis.len() < 2 {
         raw_basis.clear();
         let cov = build_weighted_cov(&residuals);
-        let evd_res = cov.self_adjoint_eigen(Side::Lower);
+        let evd_res = self_adjoint_evd_seq(&cov);
         numenomics_core::simd::vzeroupper();
-        let Ok(evd) = evd_res else {
+        let Some((eig_vals, u_mat)) = evd_res else {
             return Ok(QuadraticShear::identity(d));
         };
-        let s_vec = evd.S().column_vector();
-        let eig_vals: Vec<f64> = (0..n_free).map(|i| s_vec[i]).collect();
-        let u_mat = evd.U();
 
         let mut order_eigs: Vec<usize> = (0..n_free).collect();
         order_eigs.sort_by(|&a, &b| eig_vals[b].total_cmp(&eig_vals[a]));

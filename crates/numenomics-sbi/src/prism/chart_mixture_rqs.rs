@@ -16,9 +16,13 @@
 
 use core::f64::consts::PI;
 
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::cholesky::llt::factor::{
+    LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
+};
+use faer::linalg::cholesky::llt::solve::solve_in_place as llt_solve_in_place;
 use faer::linalg::matmul::matmul;
-use faer::linalg::solvers::Solve;
-use faer::{Accum, Mat, MatMut, MatRef, Par, Side};
+use faer::{Accum, Mat, MatMut, MatRef, Par, Spec};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::special::{HALF_LN_2PI, lgamma, log_sum_exp};
 use serde::{Deserialize, Serialize};
@@ -2994,16 +2998,41 @@ impl PrismLinearGaussian {
             for j in 0..p {
                 a[(j, j)] += reg;
             }
-            if let Ok(chol) = a.as_ref().llt(Side::Lower) {
-                chol.solve(stu.as_ref())
+            let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
+                p,
+                Par::Seq,
+                Spec::default(),
+            ));
+            let chol_ok = cholesky_in_place(
+                a.as_mut(),
+                LltRegularization::default(),
+                Par::Seq,
+                MemStack::new(&mut mem),
+                Spec::default(),
+            )
+            .is_ok();
+            let factored = if chol_ok {
+                true
             } else {
+                a = sts.clone();
                 for j in 0..p {
-                    a[(j, j)] += 1.0;
+                    a[(j, j)] += reg + 1.0;
                 }
-                a.as_ref()
-                    .llt(Side::Lower)
-                    .map_or_else(|_| Mat::zeros(p, q), |chol| chol.solve(stu.as_ref()))
+                cholesky_in_place(
+                    a.as_mut(),
+                    LltRegularization::default(),
+                    Par::Seq,
+                    MemStack::new(&mut mem),
+                    Spec::default(),
+                )
+                .is_ok()
+            };
+            if !factored {
+                return Mat::zeros(p, q);
             }
+            let mut rhs = stu.clone();
+            llt_solve_in_place(a.as_ref(), rhs.as_mut(), Par::Seq, MemStack::new(&mut []));
+            rhs
         };
 
         let s_all = MatRef::from_row_major_slice(&s_centered, n_train, p);
@@ -3267,8 +3296,21 @@ impl PrismLinearGaussian {
 
         let mut chol_l = vec![0.0; q * q];
         let mut log_det_l = 0.0;
-        let chol_ok = if let Ok(llt) = sigma.as_ref().llt(Side::Lower) {
-            let l_ref = llt.L();
+        let mut chol_mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
+            q,
+            Par::Seq,
+            Spec::default(),
+        ));
+        let chol_ok = if cholesky_in_place(
+            sigma.as_mut(),
+            LltRegularization::default(),
+            Par::Seq,
+            MemStack::new(&mut chol_mem),
+            Spec::default(),
+        )
+        .is_ok()
+        {
+            let l_ref = sigma.as_ref();
             let mut valid = true;
             for i in 0..q {
                 let diag = l_ref[(i, i)];

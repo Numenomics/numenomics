@@ -45,7 +45,28 @@
 use std::f64::consts::LN_2;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use faer::linalg::solvers::{DenseSolveCore, Solve};
+use faer::diag::Diag;
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::cholesky::llt::factor::{
+    LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
+};
+use faer::linalg::evd::{ComputeEigenvectors, evd_real, evd_scratch};
+use faer::linalg::householder::{
+    apply_block_householder_sequence_on_the_left_in_place_scratch,
+    apply_block_householder_sequence_on_the_left_in_place_with_conj,
+};
+use faer::linalg::lu::partial_pivoting::factor::{lu_in_place, lu_in_place_scratch};
+use faer::linalg::lu::partial_pivoting::inverse::{
+    inverse as lu_inverse, inverse_scratch as lu_inverse_scratch,
+};
+use faer::linalg::lu::partial_pivoting::solve::{
+    solve_in_place as lu_solve_in_place, solve_in_place_scratch as lu_solve_in_place_scratch,
+};
+use faer::linalg::qr::no_pivoting::factor::{
+    qr_in_place, qr_in_place_scratch, recommended_block_size,
+};
+use faer::linalg::svd::{ComputeSvdVectors, svd as faer_svd, svd_scratch as faer_svd_scratch};
+use faer::{Conj, Mat, Par, Spec};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::simd;
 use numenomics_core::stats;
@@ -1734,6 +1755,39 @@ fn finite_diff_hessian(
     Some(h_mat)
 }
 
+/// Compute the thin orthogonal factor `Q` (`m x min(m, n)`) of `a` with explicit `Par::Seq`.
+fn thin_qr_q_seq(a: &Mat<f64>) -> Mat<f64> {
+    let (m, n) = a.shape();
+    let size = m.min(n);
+    if size == 0 {
+        return Mat::zeros(m, 0);
+    }
+    let mut qr = a.clone();
+    let bs = recommended_block_size::<f64>(m, n).max(1);
+    let mut q_coeff = Mat::<f64>::zeros(bs, size);
+    let qr_req = qr_in_place_scratch::<f64>(m, n, bs, Par::Seq, Spec::default());
+    let apply_req =
+        apply_block_householder_sequence_on_the_left_in_place_scratch::<f64>(m, bs, size);
+    let mut mem = MemBuffer::new(qr_req.or(apply_req));
+    qr_in_place(
+        qr.as_mut(),
+        q_coeff.as_mut(),
+        Par::Seq,
+        MemStack::new(&mut mem),
+        Spec::default(),
+    );
+    let mut q = Mat::<f64>::identity(m, size);
+    apply_block_householder_sequence_on_the_left_in_place_with_conj(
+        qr.as_ref().subcols(0, size),
+        q_coeff.as_ref(),
+        Conj::No,
+        q.as_mut(),
+        Par::Seq,
+        MemStack::new(&mut mem),
+    );
+    q
+}
+
 /// Fast symmetric Cholesky-congruence path for [`pencil_clusters`] when `-H_1` is well-conditioned
 /// SPD: factoring `-H_1 = L L^T` reduces `H_1^{-1} H_2 v = r v` to the exact symmetric eigenproblem
 /// `(L^{-1} (-H_2) L^{-T}) u = r u` (`v = L^{-T} u`), ~5–10× faster than general nonsymmetric EVD.
@@ -1744,15 +1798,27 @@ fn pencil_clusters_symmetric_spd(
     d: usize,
     cfg: &NeckPencilConfig,
 ) -> Option<Vec<PencilCluster>> {
-    let neg_h1 = faer::Mat::from_fn(d, d, |i, j| {
+    let mut l_owned = faer::Mat::from_fn(d, d, |i, j| {
         if i >= j {
             -0.5 * (h1[i * d + j] + h1[j * d + i])
         } else {
             0.0
         }
     });
-    let llt = neg_h1.llt(faer::Side::Lower).ok()?;
-    let l = llt.L();
+    let mut chol_mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
+        d,
+        Par::Seq,
+        Spec::default(),
+    ));
+    cholesky_in_place(
+        l_owned.as_mut(),
+        LltRegularization::default(),
+        Par::Seq,
+        MemStack::new(&mut chol_mem),
+        Spec::default(),
+    )
+    .ok()?;
+    let l = l_owned.as_ref();
     let mut min_d = f64::INFINITY;
     let mut max_d = 0.0_f64;
     for i in 0..d {
@@ -1861,34 +1927,87 @@ fn pencil_clusters(h1: &[f64], h2: &[f64], d: usize, cfg: &NeckPencilConfig) -> 
     {
         return clusters;
     }
-    let m1 = faer::Mat::from_fn(d, d, |i, j| h1[i * d + j]);
-    let m2 = faer::Mat::from_fn(d, d, |i, j| h2[i * d + j]);
-    let lu = m1.partial_piv_lu();
-    let u = lu.U();
+    let mut m1 = faer::Mat::from_fn(d, d, |i, j| h1[i * d + j]);
+    let mut pencil = faer::Mat::from_fn(d, d, |i, j| h2[i * d + j]);
+    let mut perm = vec![0usize; d];
+    let mut perm_inv = vec![0usize; d];
+    let factor_req = lu_in_place_scratch::<usize, f64>(d, d, Par::Seq, Spec::default());
+    let solve_req = lu_solve_in_place_scratch::<usize, f64>(d, d, Par::Seq);
+    let evd_req = evd_scratch::<f64>(
+        d,
+        ComputeEigenvectors::No,
+        ComputeEigenvectors::Yes,
+        Par::Seq,
+        Spec::default(),
+    );
+    let mut mem = MemBuffer::new(factor_req.or(solve_req).or(evd_req));
+    let (_, row_perm) = lu_in_place(
+        m1.as_mut(),
+        &mut perm,
+        &mut perm_inv,
+        Par::Seq,
+        MemStack::new(&mut mem),
+        Spec::default(),
+    );
     for i in 0..d {
-        let piv = u[(i, i)];
+        let piv = m1[(i, i)];
         if !piv.is_finite() || piv == 0.0 {
             return Vec::new();
         }
     }
-    let pencil = lu.solve(&m2);
-    let Ok(evd) = pencil.eigen() else {
+    lu_solve_in_place(
+        m1.as_ref(),
+        m1.as_ref(),
+        row_perm,
+        pencil.as_mut(),
+        Par::Seq,
+        MemStack::new(&mut mem),
+    );
+    let mut s_re = Diag::<f64>::zeros(d);
+    let mut s_im = Diag::<f64>::zeros(d);
+    let mut u_real = Mat::<f64>::zeros(d, d);
+    if evd_real(
+        pencil.as_ref(),
+        s_re.as_mut(),
+        s_im.as_mut(),
+        None,
+        Some(u_real.as_mut()),
+        Par::Seq,
+        MemStack::new(&mut mem),
+        Spec::default(),
+    )
+    .is_err()
+    {
         return Vec::new();
-    };
-    let s_diag = evd.S();
-    let u_mat = evd.U();
+    }
 
+    // In `evd_real`, a real eigenvalue has `s_im[k] == 0.0` with eigenvector column `k`;
+    // a complex conjugate pair `(k, k + 1)` has `s_im[k] != 0.0` and shares real-part column `k`.
     let mut real_pos: Vec<(f64, usize)> = Vec::new();
-    for k in 0..d {
-        let ev = s_diag[k];
-        let re = ev.re;
-        let im = ev.im;
-        let mag = re.hypot(im);
-        if re > 0.0 && mag.is_finite() && im.abs() <= 1e-3 * mag {
-            let log_r = re.ln();
-            if log_r.is_finite() && log_r.abs() >= cfg.min_abs_log_eig {
-                real_pos.push((log_r, k));
+    let mut k_idx = 0usize;
+    while k_idx < d {
+        let re = s_re[k_idx];
+        let im = s_im[k_idx];
+        if im == 0.0 {
+            if re > 0.0 && re.is_finite() {
+                let log_r = re.ln();
+                if log_r.is_finite() && log_r.abs() >= cfg.min_abs_log_eig {
+                    real_pos.push((log_r, k_idx));
+                }
             }
+            k_idx += 1;
+        } else {
+            let mag = re.hypot(im);
+            if re > 0.0 && mag.is_finite() && im.abs() <= 1e-3 * mag {
+                let log_r = re.ln();
+                if log_r.is_finite() && log_r.abs() >= cfg.min_abs_log_eig {
+                    real_pos.push((log_r, k_idx));
+                    if k_idx + 1 < d {
+                        real_pos.push((log_r, k_idx));
+                    }
+                }
+            }
+            k_idx += 2;
         }
     }
     real_pos.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1911,7 +2030,7 @@ fn pencil_clusters(h1: &[f64], h2: &[f64], d: usize, cfg: &NeckPencilConfig) -> 
                 real_pos[k..=q].iter().map(|&(lr, _)| lr).sum::<f64>() / (size as f64);
             let mut basis: Vec<Vec<f64>> = Vec::with_capacity(size);
             for &(_, col_idx) in &real_pos[k..=q] {
-                let col: Vec<f64> = (0..d).map(|i| u_mat[(i, col_idx)].re).collect();
+                let col: Vec<f64> = (0..d).map(|i| u_real[(i, col_idx)]).collect();
                 basis.push(col);
             }
             clusters.push(PencilCluster {
@@ -1946,7 +2065,7 @@ fn recover_driver_from_cluster(
     }
     // Thin QR orthonormalization of the cluster eigenvector matrix B (d x c).
     let b_mat = faer::Mat::from_fn(d, c, |i, j| cluster.basis[j][i]);
-    let q_mat = b_mat.qr().compute_thin_Q();
+    let q_mat = thin_qr_q_seq(&b_mat);
     let q_cols: Vec<Vec<f64>> = (0..c)
         .map(|j| (0..d).map(|i| q_mat[(i, j)]).collect())
         .collect();
@@ -2809,27 +2928,69 @@ fn compute_neck_mass_rate(
     Ok((med_rate, med_sep))
 }
 
-/// Check that `Q_raw` (`n_q x d`) has full row rank via SVD singular-value ratio.
+/// Check that `Q_raw` (`n_q x d`) has full row rank via singular-value ratio (`Par::Seq`,
+/// skipping singular vectors `U`/`V`).
 fn check_full_row_rank(q_raw: &[f64], n_q: usize, d: usize) -> bool {
     let mat = faer::Mat::from_fn(n_q, d, |i, j| q_raw[i * d + j]);
-    let Ok(svd) = mat.thin_svd() else {
+    let size = n_q.min(d);
+    if size < n_q || n_q == 0 {
         return false;
-    };
-    let s = svd.S();
+    }
+    let mut s = Diag::<f64>::zeros(size);
+    let mut mem = MemBuffer::new(faer_svd_scratch::<f64>(
+        n_q,
+        d,
+        ComputeSvdVectors::No,
+        ComputeSvdVectors::No,
+        Par::Seq,
+        Spec::default(),
+    ));
+    if faer_svd(
+        mat.as_ref(),
+        s.as_mut(),
+        None,
+        None,
+        Par::Seq,
+        MemStack::new(&mut mem),
+        Spec::default(),
+    )
+    .is_err()
+    {
+        return false;
+    }
     let s_max = s[0];
     let s_min = s[n_q - 1];
     s_max.is_finite() && s_min.is_finite() && s_max > 0.0 && s_min / s_max > 1e-5
 }
 
-/// Orthonormal basis `D_b` (`d x r`, row-major) for `ker(Q_raw)`.
+/// Orthonormal basis `D_b` (`d x r`, row-major) for `ker(Q_raw)` (`Par::Seq`, skipping `U`).
 fn nullspace_basis(q_raw: &[f64], n_q: usize, d: usize) -> Option<Vec<f64>> {
     let r = d.checked_sub(n_q)?;
     if r == 0 {
         return Some(Vec::new());
     }
     let mat = faer::Mat::from_fn(n_q, d, |i, j| q_raw[i * d + j]);
-    let svd = mat.svd().ok()?;
-    let v = svd.V(); // d x d, columns n_q..d span ker(Q_raw)
+    let size = n_q.min(d);
+    let mut s = Diag::<f64>::zeros(size);
+    let mut v = Mat::<f64>::zeros(d, d);
+    let mut mem = MemBuffer::new(faer_svd_scratch::<f64>(
+        n_q,
+        d,
+        ComputeSvdVectors::No,
+        ComputeSvdVectors::Full,
+        Par::Seq,
+        Spec::default(),
+    ));
+    faer_svd(
+        mat.as_ref(),
+        s.as_mut(),
+        None,
+        Some(v.as_mut()),
+        Par::Seq,
+        MemStack::new(&mut mem),
+        Spec::default(),
+    )
+    .ok()?;
     let mut db = vec![0.0_f64; d * r];
     for i in 0..d {
         for j in 0..r {
@@ -3069,7 +3230,7 @@ fn fit_complement_shear(
         k0_raw[idx] = db_t[idx] - s_q[idx];
     }
     let k0_t_mat = faer::Mat::from_fn(d, r, |i, j| k0_raw[j * d + i]);
-    let q_orth = k0_t_mat.qr().compute_thin_Q();
+    let q_orth = thin_qr_q_seq(&k0_t_mat);
     let mut k0_orth = vec![0.0_f64; r * d];
     for i in 0..r {
         for j in 0..d {
@@ -3606,7 +3767,7 @@ fn matmul_t(a: &[f64], b: &[f64], rows: usize, inner: usize, cols: usize) -> Vec
     out
 }
 
-/// Partial-pivoting LU inverse and `ln|det A|` via `faer`.
+/// Partial-pivoting LU inverse and `ln|det A|` via `faer` (`Par::Seq`).
 fn lu_inverse_and_logdet(a: &[f64], n: usize) -> Option<(Vec<f64>, f64)> {
     if n == 0 {
         return Some((Vec::new(), 0.0));
@@ -3614,18 +3775,37 @@ fn lu_inverse_and_logdet(a: &[f64], n: usize) -> Option<(Vec<f64>, f64)> {
     if !a.iter().all(|v| v.is_finite()) {
         return None;
     }
-    let mat = faer::Mat::from_fn(n, n, |i, j| a[i * n + j]);
-    let lu = mat.partial_piv_lu();
-    let u = lu.U();
+    let mut mat = faer::Mat::from_fn(n, n, |i, j| a[i * n + j]);
+    let mut perm = vec![0usize; n];
+    let mut perm_inv = vec![0usize; n];
+    let factor_req = lu_in_place_scratch::<usize, f64>(n, n, Par::Seq, Spec::default());
+    let inv_req = lu_inverse_scratch::<usize, f64>(n, Par::Seq);
+    let mut mem = MemBuffer::new(factor_req.or(inv_req));
+    let (_, row_perm) = lu_in_place(
+        mat.as_mut(),
+        &mut perm,
+        &mut perm_inv,
+        Par::Seq,
+        MemStack::new(&mut mem),
+        Spec::default(),
+    );
     let mut log_abs_det = 0.0_f64;
     for i in 0..n {
-        let piv = u[(i, i)].abs();
+        let piv = mat[(i, i)].abs();
         if !piv.is_finite() || piv <= 1e-15 {
             return None;
         }
         log_abs_det += piv.ln();
     }
-    let inv_mat = lu.inverse();
+    let mut inv_mat = Mat::<f64>::zeros(n, n);
+    lu_inverse(
+        inv_mat.as_mut(),
+        mat.as_ref(),
+        mat.as_ref(),
+        row_perm,
+        Par::Seq,
+        MemStack::new(&mut mem),
+    );
     let mut inv = vec![0.0_f64; n * n];
     for i in 0..n {
         for j in 0..n {

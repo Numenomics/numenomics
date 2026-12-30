@@ -17,6 +17,8 @@
 
 #![forbid(unsafe_code)]
 
+use core::cell::RefCell;
+
 use numenomics_core::simd;
 use numenomics_core::special::HALF_LN_2PI;
 use numenomics_kernels::v09_sparse_gaussian::{
@@ -165,6 +167,162 @@ pub fn takahashi_selected_inverse(
     true
 }
 
+/// Internal fast Takahashi selected inverse on a pre-validated lower-triangular chordal CSC
+/// pattern (`SparseGaussianPlan` / `SparseSchurPlan`).
+///
+/// Structural invariants (`col_ptr` spans, diagonal-first `row_idx[start] == j`, strictly
+/// ascending `row_idx`, and `v09_takahashi_offdiag_valid`) are already certified once at plan
+/// construction time. Exploits:
+/// - `m == 0` / `m == 1` branch-free scalar recurrences (leaves & tridiagonal columns),
+/// - `c_len == rem` supernodal/arrowhead lockstep SIMD `dot` + `axpy` (zero `row_idx` reads),
+/// - binary search when `c_len > 8 * rem` (sparse columns touching wide separators).
+#[must_use]
+fn takahashi_selected_inverse_validated(
+    b: usize,
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    l_vals: &[f64],
+    z_vals: &mut [f64],
+) -> bool {
+    if b == 0 || col_ptr.len() <= b {
+        return false;
+    }
+    let l_nnz = col_ptr[b];
+    if row_idx.len() < l_nnz || l_vals.len() < l_nnz || z_vals.len() < l_nnz {
+        return false;
+    }
+
+    for j in (0..b).rev() {
+        let start = col_ptr[j];
+        let end = col_ptr[j + 1];
+        let l_jj = l_vals[start];
+        if !(l_jj > 0.0) || !l_jj.is_finite() {
+            return false;
+        }
+        let inv_l_jj = l_jj.recip();
+        let off_start = start + 1;
+        let m = end - off_start;
+        if m == 0 {
+            let z_jj = inv_l_jj * inv_l_jj;
+            if !z_jj.is_finite() || !(z_jj > 0.0) {
+                return false;
+            }
+            z_vals[start] = z_jj;
+            continue;
+        }
+        if m == 1 {
+            let col_k = row_idx[off_start];
+            let l_a = l_vals[off_start];
+            let z_sub = -inv_l_jj * (z_vals[col_ptr[col_k]] * l_a);
+            if !z_sub.is_finite() {
+                return false;
+            }
+            let z_jj = inv_l_jj * (inv_l_jj - l_a * z_sub);
+            if !z_jj.is_finite() || !(z_jj > 0.0) {
+                return false;
+            }
+            z_vals[off_start] = z_sub;
+            z_vals[start] = z_jj;
+            continue;
+        }
+
+        z_vals[off_start..end].fill(0.0);
+        for pa in off_start..end {
+            let col_k = row_idx[pa];
+            let l_a = l_vals[pa];
+            let c_start = col_ptr[col_k];
+            let c_end = col_ptr[col_k + 1];
+            let mut sum_a = z_vals[c_start] * l_a;
+            let rem = end - (pa + 1);
+            if rem > 0 {
+                let c_off = c_start + 1;
+                let c_len = c_end - c_off;
+                if c_len == rem {
+                    // Exact supernodal/arrowhead lockstep: chordality + equal strictly-increasing
+                    // lengths guarantee `row_idx[c_off + t] == row_idx[pa + 1 + t]` for all `t`.
+                    let z_k = &z_vals[c_off..c_end];
+                    let l_j = &l_vals[pa + 1..end];
+                    sum_a += simd::dot(z_k, l_j);
+                    // Copy `z_k` pointer-disjointly: `col_k > j` guarantees `c_off >= end`.
+                    let (left, right) = z_vals.split_at_mut(c_off);
+                    simd::axpy(&mut left[pa + 1..end], l_a, &right[..rem]);
+                } else if c_len > 8 * rem {
+                    let mut ptr = c_off;
+                    for pb in (pa + 1)..end {
+                        let r_b = row_idx[pb];
+                        let Ok(off) = row_idx[ptr..c_end].binary_search(&r_b) else {
+                            return false;
+                        };
+                        ptr += off;
+                        let z_kb = z_vals[ptr];
+                        sum_a += z_kb * l_vals[pb];
+                        z_vals[pb] += z_kb * l_a;
+                        ptr += 1;
+                    }
+                } else {
+                    let mut ptr = c_off;
+                    for pb in (pa + 1)..end {
+                        let r_b = row_idx[pb];
+                        while ptr < c_end && row_idx[ptr] < r_b {
+                            ptr += 1;
+                        }
+                        if ptr >= c_end || row_idx[ptr] != r_b {
+                            return false;
+                        }
+                        let z_kb = z_vals[ptr];
+                        sum_a += z_kb * l_vals[pb];
+                        z_vals[pb] += z_kb * l_a;
+                        ptr += 1;
+                    }
+                }
+            }
+            z_vals[pa] += sum_a;
+        }
+        let mut diag_dot = 0.0;
+        for p in off_start..end {
+            let z_pj = -inv_l_jj * z_vals[p];
+            if !z_pj.is_finite() {
+                return false;
+            }
+            z_vals[p] = z_pj;
+            diag_dot += l_vals[p] * z_pj;
+        }
+        let z_jj = inv_l_jj * (inv_l_jj - diag_dot);
+        if !z_jj.is_finite() || !(z_jj > 0.0) {
+            return false;
+        }
+        z_vals[start] = z_jj;
+    }
+    true
+}
+
+thread_local! {
+    static SPARSE_LLT_WORK: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Borrow a thread-local `f64` work slice of length `>= dim` with zero steady-state heap
+/// allocations (falls back to a local `Vec` only on re-entrant borrows).
+#[inline]
+fn with_llt_work<R>(dim: usize, f: impl FnOnce(&mut [f64]) -> R) -> R {
+    let mut f = Some(f);
+    let reused = SPARSE_LLT_WORK.with(|cell| {
+        let mut work = cell.try_borrow_mut().ok()?;
+        if work.len() < dim {
+            work.resize(dim, 0.0);
+        }
+        let f = f.take()?;
+        Some(f(&mut work[..dim]))
+    });
+    match (reused, f) {
+        (Some(r), _) => r,
+        (None, Some(f)) => {
+            let mut work = vec![0.0; dim];
+            f(&mut work)
+        }
+        (None, None) => unreachable!("closure consumed without a result"),
+    }
+}
+
 /// Reusable scratch buffers for [`SparseGaussianPlan`] factorization, selected inverse,
 /// `log_marginal`, `log_marginal_vjp`, `transport`, and `transport_vjp` (zero per-call heap
 /// allocations once warm).
@@ -180,6 +338,8 @@ pub struct SparseGaussianWorkspace {
     pub rhs: Vec<f64>,
     /// Reusable lower-CSC adjoint scratch (`len >= l_nnz`) for reverse-mode Cholesky VJP.
     pub l_adj: Vec<f64>,
+    /// Reusable scatter/gather scratch (`len >= dim`) for zero-scan left-looking LLT and VJP.
+    pub work: Vec<f64>,
 }
 
 impl SparseGaussianWorkspace {
@@ -192,6 +352,7 @@ impl SparseGaussianWorkspace {
             w_star: vec![0.0; plan.dim()],
             rhs: vec![0.0; plan.dim()],
             l_adj: vec![0.0; plan.l_nnz()],
+            work: vec![0.0; plan.dim()],
         }
     }
 
@@ -213,6 +374,9 @@ impl SparseGaussianWorkspace {
         }
         if self.l_adj.len() < l_nnz {
             self.l_adj.resize(l_nnz, 0.0);
+        }
+        if self.work.len() < dim {
+            self.work.resize(dim, 0.0);
         }
     }
 }
@@ -243,6 +407,18 @@ pub struct SparseGaussianPlan {
     a_to_l_pos: Vec<usize>,
     /// Input lower-triangle symmetry weight: `true` if off-diagonal (`row > col`), `false` if diagonal.
     a_is_offdiag: Vec<bool>,
+    /// Precomputed CSR row pointers for strictly-lower entries of `L` (`len == dim + 1`),
+    /// enabling O(1)-lookup zero-scan left-looking Cholesky and reverse-mode Cholesky VJP.
+    l_row_ptr: Vec<usize>,
+    /// Column index `k < r` for each strictly-lower entry of `L` in row `r` (`len == l_nnz - dim`).
+    l_row_col: Vec<usize>,
+    /// CSC slot `p` in `l_vals` for each strictly-lower entry `(r, k)` of `L` (`len == l_nnz - dim`).
+    l_row_pos: Vec<usize>,
+    /// Cached exact lower half-bandwidth `max_{(r, c) in L} (r - c)` validated at construction.
+    max_lower_bandwidth: usize,
+    /// Cached structural flag: `true` iff `A` and `L` have canonical zero-fill tridiagonal layout
+    /// (`a_nnz == l_nnz == 2 * dim - 1`, slot `2*j` = `(j, j)`, slot `2*j + 1` = `(j + 1, j)`).
+    is_tridiagonal_canonical: bool,
 }
 
 impl SparseGaussianPlan {
@@ -361,6 +537,8 @@ impl SparseGaussianPlan {
 
         let l_nnz = l_row_idx.len();
         let l_nnz_u32 = u32::try_from(l_nnz).ok()?;
+        let mut max_lower_bandwidth = 0usize;
+        let mut row_counts = vec![0usize; dim];
         for col in 0..dim {
             let s = u32::try_from(l_col_ptr[col]).ok()?;
             let e = u32::try_from(l_col_ptr[col + 1]).ok()?;
@@ -368,12 +546,50 @@ impl SparseGaussianPlan {
                 return None;
             }
             let col32 = u32::try_from(col).ok()?;
+            let mut prev_row = col;
             for p in (l_col_ptr[col] + 1)..l_col_ptr[col + 1] {
-                let rk32 = u32::try_from(l_row_idx[p]).ok()?;
+                let row = l_row_idx[p];
+                if row <= prev_row {
+                    return None;
+                }
+                prev_row = row;
+                let rk32 = u32::try_from(row).ok()?;
                 let p32 = u32::try_from(p).ok()?;
                 if v09_takahashi_offdiag_valid(col32, rk32, dim_u32, p32, e, l_nnz_u32) != 1 {
                     return None;
                 }
+                max_lower_bandwidth = max_lower_bandwidth.max(row - col);
+                row_counts[row] += 1;
+            }
+        }
+        // Certify cached `max_lower_bandwidth` once via `v09_banded_lower_slot_valid`.
+        let bw_u32 = u32::try_from(max_lower_bandwidth).ok()?;
+        for col in 0..dim {
+            let col32 = u32::try_from(col).ok()?;
+            for &row in &l_row_idx[l_col_ptr[col]..l_col_ptr[col + 1]] {
+                let row32 = u32::try_from(row).ok()?;
+                if v09_banded_lower_slot_valid(row32, col32, dim_u32, bw_u32) != 1 {
+                    return None;
+                }
+            }
+        }
+
+        // Build strictly-lower CSR index of `L` for zero-scan left-looking Cholesky and VJP.
+        let mut l_row_ptr = vec![0usize; dim + 1];
+        for r in 0..dim {
+            l_row_ptr[r + 1] = l_row_ptr[r] + row_counts[r];
+        }
+        let strict_nnz = l_row_ptr[dim];
+        let mut l_row_col = vec![0usize; strict_nnz];
+        let mut l_row_pos = vec![0usize; strict_nnz];
+        let mut row_cursor = l_row_ptr[..dim].to_vec();
+        for col in 0..dim {
+            for p in (l_col_ptr[col] + 1)..l_col_ptr[col + 1] {
+                let row = l_row_idx[p];
+                let slot = row_cursor[row];
+                l_row_col[slot] = col;
+                l_row_pos[slot] = p;
+                row_cursor[row] = slot + 1;
             }
         }
 
@@ -391,6 +607,25 @@ impl SparseGaussianPlan {
             }
         }
 
+        let is_tridiagonal_canonical = a_nnz == 2 * dim - 1
+            && l_nnz == a_nnz
+            && max_lower_bandwidth <= 1
+            && (0..dim).all(|col| {
+                let base = 2 * col;
+                let expected_end = if col + 1 < dim { base + 2 } else { base + 1 };
+                a_col_ptr[col] == base
+                    && a_col_ptr[col + 1] == expected_end
+                    && l_col_ptr[col] == base
+                    && l_col_ptr[col + 1] == expected_end
+                    && a_row_idx[base] == col
+                    && l_row_idx[base] == col
+                    && a_to_l_pos[base] == base
+                    && (col + 1 == dim
+                        || (a_row_idx[base + 1] == col + 1
+                            && l_row_idx[base + 1] == col + 1
+                            && a_to_l_pos[base + 1] == base + 1))
+            });
+
         Some(Self {
             dim,
             etree,
@@ -400,6 +635,11 @@ impl SparseGaussianPlan {
             l_row_idx,
             a_to_l_pos,
             a_is_offdiag,
+            l_row_ptr,
+            l_row_col,
+            l_row_pos,
+            max_lower_bandwidth,
+            is_tridiagonal_canonical,
         })
     }
 
@@ -573,27 +813,27 @@ impl SparseGaussianPlan {
         Some(start + off)
     }
 
+    /// Exact cached lower half-bandwidth `max_{(row, col) in L} (row - col)`.
+    #[inline]
+    #[must_use]
+    pub const fn lower_bandwidth(&self) -> usize {
+        self.max_lower_bandwidth
+    }
+
     /// Returns `true` iff every nonzero of `L` lies within lower half-bandwidth `bandwidth`
-    /// (`row - col <= bandwidth`), checked via `v09_banded_lower_slot_valid`.
+    /// (`row - col <= bandwidth`), validated at construction via `v09_banded_lower_slot_valid`
+    /// and queried in `O(1)` time.
+    #[inline]
     #[must_use]
     pub fn is_banded(&self, bandwidth: usize) -> bool {
-        let (Ok(dim32), Ok(bw32)) = (u32::try_from(self.dim), u32::try_from(bandwidth)) else {
-            return false;
-        };
-        for col in 0..self.dim {
-            let Ok(col32) = u32::try_from(col) else {
-                return false;
-            };
-            for &row in &self.l_row_idx[self.l_col_ptr[col]..self.l_col_ptr[col + 1]] {
-                let Ok(row32) = u32::try_from(row) else {
-                    return false;
-                };
-                if v09_banded_lower_slot_valid(row32, col32, dim32, bw32) != 1 {
-                    return false;
-                }
-            }
-        }
-        true
+        u32::try_from(bandwidth).is_ok() && self.max_lower_bandwidth <= bandwidth
+    }
+
+    /// Returns `true` iff this plan has canonical zero-fill tridiagonal layout.
+    #[inline]
+    #[must_use]
+    pub const fn is_tridiagonal_canonical(&self) -> bool {
+        self.is_tridiagonal_canonical
     }
 
     /// Validate an arrowhead leaf/hub block partition `[0, leaf_count)` vs
@@ -616,11 +856,125 @@ impl SparseGaussianPlan {
         v09_arrowhead_blocks_disjoint(l, h, t, m) == 1
     }
 
-    /// Pure-Rust numeric right-looking simplicial Cholesky factorization `H = L L^T` into
-    /// `l_vals[..l_nnz]`.
+    /// Zero-indirection `O(dim)` tridiagonal Cholesky fast path.
+    fn factor_llt_tridiag(&self, a_lower_vals: &[f64], l: &mut [f64]) -> Option<f64> {
+        let mut prev_e = 0.0_f64;
+        let mut half_log_det = 0.0_f64;
+        for k in 0..self.dim {
+            let idx = 2 * k;
+            let piv = a_lower_vals[idx] - prev_e * prev_e;
+            if !(piv > 0.0) || !piv.is_finite() {
+                return None;
+            }
+            let l_kk = piv.sqrt();
+            if !(l_kk > 0.0) || !l_kk.is_finite() {
+                return None;
+            }
+            l[idx] = l_kk;
+            half_log_det += l_kk.ln();
+            if k + 1 < self.dim {
+                let e_k = a_lower_vals[idx + 1] / l_kk;
+                if !e_k.is_finite() {
+                    return None;
+                }
+                l[idx + 1] = e_k;
+                prev_e = e_k;
+            }
+        }
+        let log_det = 2.0 * half_log_det;
+        log_det.is_finite().then_some(log_det)
+    }
+
+    /// Pure-Rust numeric left-looking simplicial Cholesky factorization `H = L L^T` into
+    /// `l_vals[..l_nnz]` using caller-owned `work[..dim]` scratch (zero linear scans, zero
+    /// heap allocations).
+    #[must_use]
+    pub fn factor_llt_with_work(
+        &self,
+        a_lower_vals: &[f64],
+        l_vals: &mut [f64],
+        work: &mut [f64],
+    ) -> Option<f64> {
+        let a_nnz = self.a_nnz();
+        let l_nnz = self.l_nnz();
+        if a_lower_vals.len() < a_nnz || l_vals.len() < l_nnz || work.len() < self.dim {
+            return None;
+        }
+        if !simd::all_finite(&a_lower_vals[..a_nnz]) {
+            return None;
+        }
+        let l = &mut l_vals[..l_nnz];
+        if self.is_tridiagonal_canonical {
+            return self.factor_llt_tridiag(a_lower_vals, l);
+        }
+
+        let w = &mut work[..self.dim];
+        w.fill(0.0);
+        let mut half_log_det = 0.0_f64;
+
+        for j in 0..self.dim {
+            // 1. Scatter column `j` of lower-triangular `A` into `w`.
+            for p in self.a_col_ptr[j]..self.a_col_ptr[j + 1] {
+                w[self.a_row_idx[p]] = a_lower_vals[p];
+            }
+
+            // 2. Subtract rank-1 updates from every column `k < j` with `L_{j, k} != 0` via
+            //    precomputed CSR row pointers (O(1) lookup, zero linear scans).
+            for idx in self.l_row_ptr[j]..self.l_row_ptr[j + 1] {
+                let k = self.l_row_col[idx];
+                let pos_jk = self.l_row_pos[idx];
+                let l_jk = l[pos_jk];
+                let k_end = self.l_col_ptr[k + 1];
+                for p in pos_jk..k_end {
+                    w[self.l_row_idx[p]] -= l[p] * l_jk;
+                }
+            }
+
+            // 3. Extract pivot, scale column `j` of `L`, and reset touched `w` entries to 0.0.
+            let j_start = self.l_col_ptr[j];
+            let j_end = self.l_col_ptr[j + 1];
+            let piv = w[j];
+            w[j] = 0.0;
+            if !(piv > 0.0) || !piv.is_finite() {
+                for &r in &self.l_row_idx[(j_start + 1)..j_end] {
+                    w[r] = 0.0;
+                }
+                return None;
+            }
+            let l_jj = piv.sqrt();
+            if !(l_jj > 0.0) || !l_jj.is_finite() {
+                for &r in &self.l_row_idx[(j_start + 1)..j_end] {
+                    w[r] = 0.0;
+                }
+                return None;
+            }
+            l[j_start] = l_jj;
+            half_log_det += l_jj.ln();
+
+            let inv_l_jj = l_jj.recip();
+            for p in (j_start + 1)..j_end {
+                let r = self.l_row_idx[p];
+                let v = w[r] * inv_l_jj;
+                w[r] = 0.0;
+                if !v.is_finite() {
+                    for &rem_r in &self.l_row_idx[(p + 1)..j_end] {
+                        w[rem_r] = 0.0;
+                    }
+                    return None;
+                }
+                l[p] = v;
+            }
+        }
+
+        let log_det = 2.0 * half_log_det;
+        log_det.is_finite().then_some(log_det)
+    }
+
+    /// Pure-Rust numeric simplicial Cholesky factorization `H = L L^T` into `l_vals[..l_nnz]`.
     ///
     /// Returns `Some(log_det_h)` where `log_det_h = 2 * sum_j ln(L_{jj})`, or `None` if `H` is
-    /// not strictly positive definite or buffers are undersized.
+    /// not strictly positive definite or buffers are undersized. Zero steady-state heap
+    /// allocations (uses thread-local scatter scratch on non-tridiagonal plans).
     #[must_use]
     pub fn factor_llt_into(&self, a_lower_vals: &[f64], l_vals: &mut [f64]) -> Option<f64> {
         let a_nnz = self.a_nnz();
@@ -631,63 +985,12 @@ impl SparseGaussianPlan {
         if !simd::all_finite(&a_lower_vals[..a_nnz]) {
             return None;
         }
-
-        let l = &mut l_vals[..l_nnz];
-        l.fill(0.0);
-        for k in 0..a_nnz {
-            l[self.a_to_l_pos[k]] = a_lower_vals[k];
+        if self.is_tridiagonal_canonical {
+            return self.factor_llt_tridiag(a_lower_vals, &mut l_vals[..l_nnz]);
         }
-
-        let mut half_log_det = 0.0_f64;
-        for k in 0..self.dim {
-            let k_start = self.l_col_ptr[k];
-            let k_end = self.l_col_ptr[k + 1];
-            let piv = l[k_start];
-            if !(piv > 0.0) || !piv.is_finite() {
-                return None;
-            }
-            let l_kk = piv.sqrt();
-            if !(l_kk > 0.0) || !l_kk.is_finite() {
-                return None;
-            }
-            l[k_start] = l_kk;
-            half_log_det += l_kk.ln();
-
-            let inv_l_kk = l_kk.recip();
-            for p in (k_start + 1)..k_end {
-                let v = l[p] * inv_l_kk;
-                if !v.is_finite() {
-                    return None;
-                }
-                l[p] = v;
-            }
-
-            // Rank-1 trailing update on every target column `col_j > k` in `L_{*, k}`.
-            for pa in (k_start + 1)..k_end {
-                let col_j = self.l_row_idx[pa];
-                let l_jk = l[pa];
-                let mut ptr = self.l_col_ptr[col_j];
-                let c_end = self.l_col_ptr[col_j + 1];
-                for pb in pa..k_end {
-                    let r_b = self.l_row_idx[pb];
-                    while ptr < c_end && self.l_row_idx[ptr] < r_b {
-                        ptr += 1;
-                    }
-                    if ptr >= c_end || self.l_row_idx[ptr] != r_b {
-                        return None;
-                    }
-                    l[ptr] -= l[pb] * l_jk;
-                    ptr += 1;
-                }
-            }
-        }
-
-        let log_det = 2.0 * half_log_det;
-        if log_det.is_finite() {
-            Some(log_det)
-        } else {
-            None
-        }
+        with_llt_work(self.dim, |work| {
+            self.factor_llt_with_work(a_lower_vals, l_vals, work)
+        })
     }
 
     /// Solve `L y = rhs` in place using lower-triangular CSC factor `l_vals`.
@@ -695,6 +998,31 @@ impl SparseGaussianPlan {
     pub fn solve_lower_in_place(&self, l_vals: &[f64], rhs: &mut [f64]) -> bool {
         if l_vals.len() < self.l_nnz() || rhs.len() < self.dim {
             return false;
+        }
+        if self.is_tridiagonal_canonical {
+            let l0 = l_vals[0];
+            if !(l0 > 0.0) || !l0.is_finite() {
+                return false;
+            }
+            let mut prev = rhs[0] / l0;
+            if !prev.is_finite() {
+                return false;
+            }
+            rhs[0] = prev;
+            for j in 1..self.dim {
+                let idx = 2 * j;
+                let l_jj = l_vals[idx];
+                if !(l_jj > 0.0) || !l_jj.is_finite() {
+                    return false;
+                }
+                let y_j = (rhs[j] - l_vals[idx - 1] * prev) / l_jj;
+                if !y_j.is_finite() {
+                    return false;
+                }
+                rhs[j] = y_j;
+                prev = y_j;
+            }
+            return true;
         }
         for j in 0..self.dim {
             let start = self.l_col_ptr[j];
@@ -720,6 +1048,32 @@ impl SparseGaussianPlan {
     pub fn solve_lower_transpose_in_place(&self, l_vals: &[f64], rhs: &mut [f64]) -> bool {
         if l_vals.len() < self.l_nnz() || rhs.len() < self.dim {
             return false;
+        }
+        if self.is_tridiagonal_canonical {
+            let last = self.dim - 1;
+            let l_last = l_vals[2 * last];
+            if !(l_last > 0.0) || !l_last.is_finite() {
+                return false;
+            }
+            let mut next = rhs[last] / l_last;
+            if !next.is_finite() {
+                return false;
+            }
+            rhs[last] = next;
+            for j in (0..last).rev() {
+                let idx = 2 * j;
+                let l_jj = l_vals[idx];
+                if !(l_jj > 0.0) || !l_jj.is_finite() {
+                    return false;
+                }
+                let x_j = (rhs[j] - l_vals[idx + 1] * next) / l_jj;
+                if !x_j.is_finite() {
+                    return false;
+                }
+                rhs[j] = x_j;
+                next = x_j;
+            }
+            return true;
         }
         for j in (0..self.dim).rev() {
             let start = self.l_col_ptr[j];
@@ -750,6 +1104,23 @@ impl SparseGaussianPlan {
         if !simd::all_finite(&l_vals[..self.l_nnz()]) || !simd::all_finite(&x[..self.dim]) {
             return false;
         }
+        if self.is_tridiagonal_canonical {
+            let last = self.dim - 1;
+            for j in 0..last {
+                let idx = 2 * j;
+                let acc = l_vals[idx] * x[j] + l_vals[idx + 1] * x[j + 1];
+                if !acc.is_finite() {
+                    return false;
+                }
+                out[j] = acc;
+            }
+            let acc_last = l_vals[2 * last] * x[last];
+            if !acc_last.is_finite() {
+                return false;
+            }
+            out[last] = acc_last;
+            return true;
+        }
         for j in 0..self.dim {
             let start = self.l_col_ptr[j];
             let end = self.l_col_ptr[j + 1];
@@ -778,7 +1149,51 @@ impl SparseGaussianPlan {
     /// Compute the exact Takahashi selected inverse `Z = H^{-1}` on `L`'s sparsity pattern.
     #[must_use]
     pub fn selected_inverse_into(&self, l_vals: &[f64], z_vals: &mut [f64]) -> bool {
-        takahashi_selected_inverse(self.dim, &self.l_col_ptr, &self.l_row_idx, l_vals, z_vals)
+        if self.is_tridiagonal_canonical {
+            let l_nnz = self.l_nnz();
+            if l_vals.len() < l_nnz || z_vals.len() < l_nnz {
+                return false;
+            }
+            let last = self.dim - 1;
+            let d_last = l_vals[2 * last];
+            if !(d_last > 0.0) || !d_last.is_finite() {
+                return false;
+            }
+            let inv_last = d_last.recip();
+            let mut z_next = inv_last * inv_last;
+            if !z_next.is_finite() || !(z_next > 0.0) {
+                return false;
+            }
+            z_vals[2 * last] = z_next;
+            for k in (0..last).rev() {
+                let idx = 2 * k;
+                let d_k = l_vals[idx];
+                if !(d_k > 0.0) || !d_k.is_finite() {
+                    return false;
+                }
+                let inv_d = d_k.recip();
+                let e_k = l_vals[idx + 1];
+                let z_sub = -inv_d * (z_next * e_k);
+                if !z_sub.is_finite() {
+                    return false;
+                }
+                let z_diag = inv_d * (inv_d - e_k * z_sub);
+                if !z_diag.is_finite() || !(z_diag > 0.0) {
+                    return false;
+                }
+                z_vals[idx + 1] = z_sub;
+                z_vals[idx] = z_diag;
+                z_next = z_diag;
+            }
+            return true;
+        }
+        takahashi_selected_inverse_validated(
+            self.dim,
+            &self.l_col_ptr,
+            &self.l_row_idx,
+            l_vals,
+            z_vals,
+        )
     }
 
     /// Evaluate the exact canonical Gaussian log-marginal integral into caller-owned slices
@@ -926,7 +1341,7 @@ impl SparseGaussianPlan {
             return None;
         }
         ws.ensure_for(self);
-        let log_det = self.factor_llt_into(a_lower_vals, &mut ws.l_vals)?;
+        let log_det = self.factor_llt_with_work(a_lower_vals, &mut ws.l_vals, &mut ws.work)?;
         if !self.solve_spd_into(&ws.l_vals, linear_h, &mut ws.w_star) {
             return None;
         }
@@ -948,13 +1363,17 @@ impl SparseGaussianPlan {
         linear_h: &[f64],
         ws: &mut SparseGaussianWorkspace,
     ) -> Option<f64> {
+        if linear_h.len() < self.dim || !simd::all_finite(&linear_h[..self.dim]) {
+            return None;
+        }
         ws.ensure_for(self);
-        self.log_marginal_forward_into_slices(
-            a_lower_vals,
-            linear_h,
-            &mut ws.l_vals,
-            &mut ws.w_star,
-        )
+        let log_det = self.factor_llt_with_work(a_lower_vals, &mut ws.l_vals, &mut ws.work)?;
+        if !self.solve_spd_into(&ws.l_vals, linear_h, &mut ws.w_star) {
+            return None;
+        }
+        let quad = simd::dot(&linear_h[..self.dim], &ws.w_star[..self.dim]);
+        let lp = 0.5 * quad - 0.5 * log_det + (self.dim as f64) * HALF_LN_2PI;
+        lp.is_finite().then_some(lp)
     }
 
     /// Evaluate [`Self::log_marginal`] and accumulate its exact reverse-mode VJP into
@@ -990,6 +1409,116 @@ impl SparseGaussianPlan {
         }
     }
 
+    /// Zero-indirection `O(dim)` tridiagonal Cholesky reverse-mode VJP fast path.
+    fn factor_llt_vjp_tridiag(
+        &self,
+        l_vals: &[f64],
+        s: &mut [f64],
+        d_a_lower_out: &mut [f64],
+    ) -> bool {
+        let a_nnz = self.a_nnz();
+        for k in (0..self.dim).rev() {
+            let idx = 2 * k;
+            let l_kk = l_vals[idx];
+            if !(l_kk > 0.0) || !l_kk.is_finite() {
+                return false;
+            }
+            let inv_l_kk = l_kk.recip();
+            let mut s_diag = s[idx];
+            if k + 1 < self.dim {
+                let sp = s[idx + 1];
+                s_diag -= sp * l_vals[idx + 1] * inv_l_kk;
+                s[idx + 1] = sp * inv_l_kk;
+            }
+            let g_w = 0.5 * s_diag * inv_l_kk;
+            s[idx] = g_w;
+            if k > 0 {
+                s[idx - 1] -= 2.0 * g_w * l_vals[idx - 1];
+            }
+        }
+        for k in 0..a_nnz {
+            d_a_lower_out[k] += s[k];
+        }
+        simd::all_finite(&d_a_lower_out[..a_nnz])
+    }
+
+    /// Exact reverse-mode VJP of simplicial Cholesky `A = L L^T` in place on `s_buf[..l_nnz]`
+    /// using caller-owned `work[..dim]` scratch (zero linear scans, zero heap allocations).
+    #[must_use]
+    pub fn factor_llt_vjp_with_work(
+        &self,
+        l_vals: &[f64],
+        s_buf: &mut [f64],
+        work: &mut [f64],
+        d_a_lower_out: &mut [f64],
+    ) -> bool {
+        let a_nnz = self.a_nnz();
+        let l_nnz = self.l_nnz();
+        if l_vals.len() < l_nnz
+            || s_buf.len() < l_nnz
+            || work.len() < self.dim
+            || d_a_lower_out.len() < a_nnz
+        {
+            return false;
+        }
+        if !simd::all_finite(&l_vals[..l_nnz]) || !simd::all_finite(&s_buf[..l_nnz]) {
+            return false;
+        }
+        let s = &mut s_buf[..l_nnz];
+        if self.is_tridiagonal_canonical {
+            return self.factor_llt_vjp_tridiag(l_vals, s, d_a_lower_out);
+        }
+
+        let w = &mut work[..self.dim];
+        w.fill(0.0);
+
+        // Reverse of left-looking Cholesky in descending column order `j = dim - 1 .. 0`.
+        for j in (0..self.dim).rev() {
+            let j_start = self.l_col_ptr[j];
+            let j_end = self.l_col_ptr[j + 1];
+            let l_jj = l_vals[j_start];
+            if !(l_jj > 0.0) || !l_jj.is_finite() {
+                return false;
+            }
+
+            let inv_l_jj = l_jj.recip();
+            let mut s_diag = s[j_start];
+            for p in (j_start + 1)..j_end {
+                let sp = s[p];
+                s_diag -= sp * l_vals[p] * inv_l_jj;
+                let g = sp * inv_l_jj;
+                s[p] = g;
+                w[self.l_row_idx[p]] = g;
+            }
+            let g_diag = 0.5 * s_diag * inv_l_jj;
+            s[j_start] = g_diag;
+            w[j] = g_diag;
+
+            for idx in self.l_row_ptr[j]..self.l_row_ptr[j + 1] {
+                let k = self.l_row_col[idx];
+                let pos_jk = self.l_row_pos[idx];
+                let l_jk = l_vals[pos_jk];
+                let k_end = self.l_col_ptr[k + 1];
+                let mut d_ljk = 2.0 * g_diag * l_jk;
+                for p in (pos_jk + 1)..k_end {
+                    let g = w[self.l_row_idx[p]];
+                    s[p] -= g * l_jk;
+                    d_ljk += g * l_vals[p];
+                }
+                s[pos_jk] -= d_ljk;
+            }
+
+            for &r in &self.l_row_idx[j_start..j_end] {
+                w[r] = 0.0;
+            }
+        }
+
+        for k in 0..a_nnz {
+            d_a_lower_out[k] += s[self.a_to_l_pos[k]];
+        }
+        simd::all_finite(&d_a_lower_out[..a_nnz])
+    }
+
     /// Exact reverse-mode VJP of simplicial Cholesky `A = L L^T` in place on `s_buf[..l_nnz]`.
     ///
     /// On entry, `s_buf[..l_nnz]` holds the upstream adjoints `∂f/∂L` on `L`'s lower-CSC pattern.
@@ -997,8 +1526,8 @@ impl SparseGaussianPlan {
     /// is incremented by `∂f/∂a_lower[k]` for each stored lower-triangular input entry `k`
     /// (treating each off-diagonal `a_lower[k]` as symmetric across `(r, c)` and `(c, r)`).
     ///
-    /// Zero heap allocations; returns `false` if buffers are undersized or any pivot / value is
-    /// non-positive or non-finite.
+    /// Zero steady-state heap allocations; returns `false` if buffers are undersized or any pivot /
+    /// value is non-positive or non-finite.
     #[must_use]
     pub fn factor_llt_vjp_in_place(
         &self,
@@ -1014,67 +1543,12 @@ impl SparseGaussianPlan {
         if !simd::all_finite(&l_vals[..l_nnz]) || !simd::all_finite(&s_buf[..l_nnz]) {
             return false;
         }
-        let l_nnz_u32 = u32::try_from(l_nnz).ok();
-        let s = &mut s_buf[..l_nnz];
-
-        for k in (0..self.dim).rev() {
-            let k_start = self.l_col_ptr[k];
-            let k_end = self.l_col_ptr[k + 1];
-            if let Some(nnz32) = l_nnz_u32 {
-                let (Ok(s32), Ok(e32)) = (u32::try_from(k_start), u32::try_from(k_end)) else {
-                    return false;
-                };
-                if v09_csc_col_span_valid(s32, e32, nnz32) != 1 {
-                    return false;
-                }
-            } else if k_start >= k_end || k_end > l_nnz {
-                return false;
-            }
-            let l_kk = l_vals[k_start];
-            if !(l_kk > 0.0) || !l_kk.is_finite() {
-                return false;
-            }
-
-            // Reverse of trailing rank-1 update: `a_next[ptr] = a_cur[ptr] - l[pb] * l[pa]`.
-            for pa in (k_start + 1)..k_end {
-                let col_j = self.l_row_idx[pa];
-                let l_jk = l_vals[pa];
-                let mut ptr = self.l_col_ptr[col_j];
-                let c_end = self.l_col_ptr[col_j + 1];
-                for pb in pa..k_end {
-                    let r_b = self.l_row_idx[pb];
-                    while ptr < c_end && self.l_row_idx[ptr] < r_b {
-                        ptr += 1;
-                    }
-                    if ptr >= c_end || self.l_row_idx[ptr] != r_b {
-                        return false;
-                    }
-                    let g = s[ptr];
-                    if pb == pa {
-                        s[pa] -= 2.0 * g * l_jk;
-                    } else {
-                        s[pb] -= g * l_jk;
-                        s[pa] -= g * l_vals[pb];
-                    }
-                    ptr += 1;
-                }
-            }
-
-            // Reverse of off-diagonal scaling `l[p] = a_cur[p] / l_kk` and pivot `sqrt`.
-            let inv_l_kk = l_kk.recip();
-            let mut s_diag = s[k_start];
-            for p in (k_start + 1)..k_end {
-                let sp = s[p];
-                s_diag -= sp * l_vals[p] * inv_l_kk;
-                s[p] = sp * inv_l_kk;
-            }
-            s[k_start] = 0.5 * s_diag * inv_l_kk;
+        if self.is_tridiagonal_canonical {
+            return self.factor_llt_vjp_tridiag(l_vals, &mut s_buf[..l_nnz], d_a_lower_out);
         }
-
-        for k in 0..a_nnz {
-            d_a_lower_out[k] += s[self.a_to_l_pos[k]];
-        }
-        simd::all_finite(&d_a_lower_out[..a_nnz])
+        with_llt_work(self.dim, |work| {
+            self.factor_llt_vjp_with_work(l_vals, s_buf, work, d_a_lower_out)
+        })
     }
 
     /// Exact reverse-mode VJP of [`Self::factor_llt_into`], copying `d_l_vals[..l_nnz]` into
@@ -1124,21 +1598,9 @@ impl SparseGaussianPlan {
         {
             return None;
         }
-        let l_nnz_u32 = u32::try_from(l_nnz).ok();
         let mut sum_log_diag = 0.0_f64;
         for j in 0..self.dim {
             let start = self.l_col_ptr[j];
-            let end = self.l_col_ptr[j + 1];
-            if let Some(nnz32) = l_nnz_u32 {
-                let (Ok(s32), Ok(e32)) = (u32::try_from(start), u32::try_from(end)) else {
-                    return None;
-                };
-                if v09_csc_col_span_valid(s32, e32, nnz32) != 1 {
-                    return None;
-                }
-            } else if start >= end || end > l_nnz {
-                return None;
-            }
             let l_jj = l_vals[start];
             if !(l_jj > 0.0) || !l_jj.is_finite() {
                 return None;
@@ -1255,8 +1717,24 @@ impl SparseGaussianPlan {
         ws: &mut SparseGaussianWorkspace,
         x_out: &mut [f64],
     ) -> Option<f64> {
+        if v.len() < self.dim
+            || u.len() < self.dim
+            || x_out.len() < self.dim
+            || !simd::all_finite(&v[..self.dim])
+            || !simd::all_finite(&u[..self.dim])
+        {
+            return None;
+        }
         ws.ensure_for(self);
-        self.transport_forward_into_slices(a_lower_vals, v, u, &mut ws.l_vals, x_out)
+        let log_det = self.factor_llt_with_work(a_lower_vals, &mut ws.l_vals, &mut ws.work)?;
+        for i in 0..self.dim {
+            x_out[i] = v[i] + u[i];
+        }
+        if !self.solve_lower_transpose_in_place(&ws.l_vals, x_out) {
+            return None;
+        }
+        let log_jac = -0.5 * log_det;
+        log_jac.is_finite().then_some(log_jac)
     }
 
     /// Exact reverse-mode VJP of [`Self::transport_from_l`] with respect to `(l_vals, v, u)`.
@@ -1304,21 +1782,40 @@ impl SparseGaussianPlan {
             return false;
         }
 
-        for j in 0..self.dim {
-            let w_j = w_buf[j];
-            d_v_out[j] += w_j;
-            d_u_out[j] += w_j;
+        if self.is_tridiagonal_canonical {
+            let last = self.dim - 1;
+            for j in 0..self.dim {
+                let w_j = w_buf[j];
+                d_v_out[j] += w_j;
+                d_u_out[j] += w_j;
 
-            let start = self.l_col_ptr[j];
-            let end = self.l_col_ptr[j + 1];
-            let l_jj = l_vals[start];
-            if !(l_jj > 0.0) || !l_jj.is_finite() {
-                return false;
+                let idx = 2 * j;
+                let l_jj = l_vals[idx];
+                if !(l_jj > 0.0) || !l_jj.is_finite() {
+                    return false;
+                }
+                d_l_out[idx] += -w_j * x[j] - g_log_jac / l_jj;
+                if j < last {
+                    d_l_out[idx + 1] += -w_j * x[j + 1];
+                }
             }
-            d_l_out[start] += -w_j * x[j] - g_log_jac / l_jj;
-            for p in (start + 1)..end {
-                let row = self.l_row_idx[p];
-                d_l_out[p] += -w_j * x[row];
+        } else {
+            for j in 0..self.dim {
+                let w_j = w_buf[j];
+                d_v_out[j] += w_j;
+                d_u_out[j] += w_j;
+
+                let start = self.l_col_ptr[j];
+                let end = self.l_col_ptr[j + 1];
+                let l_jj = l_vals[start];
+                if !(l_jj > 0.0) || !l_jj.is_finite() {
+                    return false;
+                }
+                d_l_out[start] += -w_j * x[j] - g_log_jac / l_jj;
+                for p in (start + 1)..end {
+                    let row = self.l_row_idx[p];
+                    d_l_out[p] += -w_j * x[row];
+                }
             }
         }
 
@@ -1376,17 +1873,21 @@ impl SparseGaussianPlan {
         d_u_out: &mut [f64],
     ) -> Option<f64> {
         let log_jac = self.transport(a_lower_vals, v, u, ws, x_out)?;
-        if !self.transport_vjp_from_l_into_slices(
+        let l_nnz = self.l_nnz();
+        ws.l_adj[..l_nnz].fill(0.0);
+        if !self.transport_from_l_vjp(
             &ws.l_vals,
             x_out,
             g_x,
             g_log_jac,
-            &mut ws.l_adj,
             &mut ws.rhs,
-            d_a_lower_out,
+            &mut ws.l_adj,
             d_v_out,
             d_u_out,
         ) {
+            return None;
+        }
+        if !self.factor_llt_vjp_with_work(&ws.l_vals, &mut ws.l_adj, &mut ws.work, d_a_lower_out) {
             return None;
         }
         Some(log_jac)
@@ -1414,15 +1915,11 @@ pub fn sv_precision_fill(
     if dim == 0
         || obs_prec.len() != dim
         || a_lower_out.len() < plan.a_nnz()
-        || !plan.is_banded(1)
-        || plan.a_nnz() != 2 * dim - 1
+        || !plan.is_tridiagonal_canonical()
     {
         return false;
     }
     if !phi.is_finite() || !(phi.abs() < 1.0) || !sigma.is_finite() {
-        return false;
-    }
-    if obs_prec.iter().any(|&d| !d.is_finite() || d < 0.0) {
         return false;
     }
     let sigma2 = sigma * sigma;
@@ -1431,37 +1928,39 @@ pub fn sv_precision_fill(
     }
 
     if dim == 1 {
-        let diag = (1.0 - phi) * (1.0 + phi) + sigma2 * obs_prec[0];
+        let d0 = obs_prec[0];
+        if !d0.is_finite() || d0 < 0.0 {
+            return false;
+        }
+        let diag = (1.0 - phi) * (1.0 + phi) + sigma2 * d0;
         if !(diag > 0.0) || !diag.is_finite() {
             return false;
         }
-        a_lower_out[plan.a_col_ptr()[0]] = diag;
+        a_lower_out[0] = diag;
         return true;
     }
 
     let phi2 = phi * phi;
+    let last = dim - 1;
+    let neg_phi = -phi;
     for col in 0..dim {
-        let start = plan.a_col_ptr()[col];
-        let end = plan.a_col_ptr()[col + 1];
-        let expected_len = if col + 1 < dim { 2 } else { 1 };
-        if end - start != expected_len || plan.a_row_idx()[start] != col {
+        let d_c = obs_prec[col];
+        if !d_c.is_finite() || d_c < 0.0 {
             return false;
         }
-        let base_diag = if col == 0 || col + 1 == dim {
+        let base_diag = if col == 0 || col == last {
             1.0
         } else {
             1.0 + phi2
         };
-        let diag = base_diag + sigma2 * obs_prec[col];
+        let diag = base_diag + sigma2 * d_c;
         if !(diag > 0.0) || !diag.is_finite() {
             return false;
         }
-        a_lower_out[start] = diag;
-        if col + 1 < dim {
-            if plan.a_row_idx()[start + 1] != col + 1 {
-                return false;
-            }
-            a_lower_out[start + 1] = -phi;
+        let base = 2 * col;
+        a_lower_out[base] = diag;
+        if col < last {
+            a_lower_out[base + 1] = neg_phi;
         }
     }
     true
@@ -1483,8 +1982,7 @@ pub fn sv_precision_vjp(
     if dim == 0
         || obs_prec.len() != dim
         || d_a_lower.len() < plan.a_nnz()
-        || !plan.is_banded(1)
-        || plan.a_nnz() != 2 * dim - 1
+        || !plan.is_tridiagonal_canonical()
     {
         return None;
     }
@@ -1497,23 +1995,25 @@ pub fn sv_precision_vjp(
     }
 
     if dim == 1 {
-        let g0 = d_a_lower[plan.a_col_ptr()[0]];
+        let g0 = d_a_lower[0];
         let d_phi = -2.0 * phi * g0;
         let d_sigma = 2.0 * sigma * obs_prec[0] * g0;
         return (d_phi.is_finite() && d_sigma.is_finite()).then_some((d_phi, d_sigma));
     }
 
+    let last = dim - 1;
+    let two_phi = 2.0 * phi;
     let mut d_phi = 0.0_f64;
     let mut d_sigma_sum = 0.0_f64;
     for col in 0..dim {
-        let start = plan.a_col_ptr()[col];
-        let g_diag = d_a_lower[start];
-        if col > 0 && col + 1 < dim {
-            d_phi += 2.0 * phi * g_diag;
+        let base = 2 * col;
+        let g_diag = d_a_lower[base];
+        if col > 0 && col < last {
+            d_phi += two_phi * g_diag;
         }
         d_sigma_sum += obs_prec[col] * g_diag;
-        if col + 1 < dim {
-            d_phi -= d_a_lower[start + 1];
+        if col < last {
+            d_phi -= d_a_lower[base + 1];
         }
     }
     let d_sigma = 2.0 * sigma * d_sigma_sum;
@@ -1896,6 +2396,34 @@ impl SparseSchurPlan {
         let l_row_idx = simplicial.row_idx();
         let l_nnz = simplicial.len_val();
 
+        // Certify simplicial CSC invariants once at construction so `factor_and_selected_inverse`
+        // can run `takahashi_selected_inverse_validated` without per-eval structural rescans.
+        let b_u32 = u32::try_from(b).ok()?;
+        let l_nnz_u32 = u32::try_from(l_nnz).ok()?;
+        for col in 0..b {
+            let start = l_col_ptr[col];
+            let end = l_col_ptr[col + 1];
+            let s32 = u32::try_from(start).ok()?;
+            let e32 = u32::try_from(end).ok()?;
+            if v09_csc_col_span_valid(s32, e32, l_nnz_u32) != 1 || l_row_idx[start] != col {
+                return None;
+            }
+            let col32 = u32::try_from(col).ok()?;
+            let mut prev_row = col;
+            for p in (start + 1)..end {
+                let row = l_row_idx[p];
+                if row <= prev_row {
+                    return None;
+                }
+                prev_row = row;
+                let rk32 = u32::try_from(row).ok()?;
+                let p32 = u32::try_from(p).ok()?;
+                if v09_takahashi_offdiag_valid(col32, rk32, b_u32, p32, e32, l_nnz_u32) != 1 {
+                    return None;
+                }
+            }
+        }
+
         // Require genuinely sparse fill-in and low Takahashi work relative to dense O(b^3).
         let mut takahashi_work: u128 = 0;
         for j in 0..b {
@@ -2130,7 +2658,7 @@ impl SparseSchurPlan {
             return None;
         }
 
-        if !takahashi_selected_inverse(
+        if !takahashi_selected_inverse_validated(
             self.b,
             col_ptr,
             row_idx,
@@ -3080,4 +3608,261 @@ fn miri_transport_negative_controls_fail_closed() {
         tri.transport(&q, &v, &[0.0, f64::INFINITY, 0.0, 0.0], &mut ws, &mut x)
             .is_none()
     );
+}
+
+#[cfg(test)]
+#[test]
+fn multi_shape_sparse_gaussian_parity_tridiag_banded_arrowhead_and_grid() {
+    // Verify exact <= 1e-12 parity across small, awkward prime (137), medium, and large (500)
+    // dimensions for:
+    // - cached `is_banded` / `lower_bandwidth` / `is_tridiagonal_canonical`
+    // - left-looking `factor_llt_into` & tridiagonal fast path
+    // - reverse left-looking `factor_llt_vjp_in_place`
+    // - fast `selected_inverse_into` vs standalone `takahashi_selected_inverse`
+    // - `log_marginal_vjp` & `transport_vjp`
+    let verify_plan = |name: &str, plan: &SparseGaussianPlan, a_vals: &[f64]| {
+        let n = plan.dim();
+        let mut ws = SparseGaussianWorkspace::for_plan(plan);
+
+        // 1. Factor LLT via workspace and via slice API must agree bit-for-bit.
+        let mut l_slice = vec![0.0; plan.l_nnz()];
+        let ld_ws = plan
+            .factor_llt_with_work(a_vals, &mut ws.l_vals, &mut ws.work)
+            .unwrap_or_else(|| panic!("{name}: ws factor_llt failed"));
+        let ld_sl = plan
+            .factor_llt_into(a_vals, &mut l_slice)
+            .unwrap_or_else(|| panic!("{name}: slice factor_llt failed"));
+        assert!((ld_ws - ld_sl).abs() <= 1e-14, "{name}: log_det mismatch");
+        assert_eq!(
+            ws.l_vals, l_slice,
+            "{name}: L mismatch between ws and slice"
+        );
+
+        // 2. Selected inverse via fast plan method must match standalone `takahashi_selected_inverse`.
+        let mut z_fast = vec![0.0; plan.l_nnz()];
+        let mut z_ref = vec![0.0; plan.l_nnz()];
+        assert!(plan.selected_inverse_into(&ws.l_vals, &mut z_fast));
+        assert!(takahashi_selected_inverse(
+            n,
+            plan.l_col_ptr(),
+            plan.l_row_idx(),
+            &ws.l_vals,
+            &mut z_ref,
+        ));
+        let mut max_z_err = 0.0_f64;
+        for (a, b) in z_fast.iter().zip(&z_ref) {
+            max_z_err = max_z_err.max((a - b).abs() / (1.0 + b.abs()));
+        }
+        assert!(
+            max_z_err <= 1e-12,
+            "{name}: Takahashi selected inverse mismatch {max_z_err:.3e}"
+        );
+
+        // 3. Verify `L L^T x == A x` for a deterministic probe vector `x`.
+        let x: Vec<f64> = (0..n)
+            .map(|i| (((i * 13 + 7) as f64) * 0.27).sin())
+            .collect();
+        let mut ax = vec![0.0; n];
+        for col in 0..n {
+            for p in plan.a_col_ptr()[col]..plan.a_col_ptr()[col + 1] {
+                let row = plan.a_row_idx()[p];
+                let v = a_vals[p];
+                ax[row] += v * x[col];
+                if row != col {
+                    ax[col] += v * x[row];
+                }
+            }
+        }
+        let mut solved = vec![0.0; n];
+        assert!(plan.solve_spd_into(&ws.l_vals, &ax, &mut solved));
+        let mut max_solve_err = 0.0_f64;
+        for i in 0..n {
+            max_solve_err = max_solve_err.max((solved[i] - x[i]).abs());
+        }
+        assert!(
+            max_solve_err <= 1e-11,
+            "{name}: solve_spd roundtrip error {max_solve_err:.3e}"
+        );
+
+        // 4. Verify `log_marginal_vjp` and `transport_vjp` consistency (and FD spot-checks).
+        let h: Vec<f64> = (0..n).map(|i| 0.3 * ((i as f64) * 0.19).cos()).collect();
+        let mut d_a_lm = vec![0.0; plan.a_nnz()];
+        let mut d_h_lm = vec![0.0; n];
+        let lp = plan
+            .log_marginal_vjp(a_vals, &h, 1.0, &mut ws, &mut d_a_lm, &mut d_h_lm)
+            .unwrap_or_else(|| panic!("{name}: log_marginal_vjp failed"));
+        assert!(lp.is_finite());
+
+        let v: Vec<f64> = (0..n).map(|i| 0.15 * ((i as f64) * 0.23).sin()).collect();
+        let u: Vec<f64> = (0..n).map(|i| -0.2 * ((i as f64) * 0.17).cos()).collect();
+        let g_x: Vec<f64> = (0..n)
+            .map(|i| 0.25 * (((i + 3) as f64) * 0.31).sin())
+            .collect();
+        let mut x_tr = vec![0.0; n];
+        let mut d_a_tr = vec![0.0; plan.a_nnz()];
+        let mut d_v_tr = vec![0.0; n];
+        let mut d_u_tr = vec![0.0; n];
+        let lj = plan
+            .transport_vjp(
+                a_vals,
+                &v,
+                &u,
+                &g_x,
+                1.25,
+                &mut ws,
+                &mut x_tr,
+                &mut d_a_tr,
+                &mut d_v_tr,
+                &mut d_u_tr,
+            )
+            .unwrap_or_else(|| panic!("{name}: transport_vjp failed"));
+        assert!(lj.is_finite());
+
+        // 6th-order Richardson directional FD check along dense perturbation `delta_a` for both VJPs.
+        let delta_a: Vec<f64> = (0..plan.a_nnz())
+            .map(|k| 0.05 * (((k * 11 + 3) as f64) * 0.41).sin())
+            .collect();
+        let h_fd = 2e-3;
+        let fd_lm = richardson_fd4(
+            |t| {
+                let a_t: Vec<f64> = a_vals
+                    .iter()
+                    .zip(&delta_a)
+                    .map(|(&a, &da)| a + t * da)
+                    .collect();
+                plan.log_marginal(&a_t, &h, &mut ws).unwrap()
+            },
+            0.0,
+            h_fd,
+        );
+        let dir_lm: f64 = d_a_lm.iter().zip(&delta_a).map(|(g, d)| g * d).sum();
+        assert!(
+            (dir_lm - fd_lm).abs() <= 1e-10 * (1.0 + lp.abs() + fd_lm.abs()),
+            "{name}: log_marginal directional VJP got={dir_lm} fd={fd_lm} diff={:.3e}",
+            (dir_lm - fd_lm).abs()
+        );
+
+        let mut x_tmp = vec![0.0; n];
+        let fd_tr = richardson_fd4(
+            |t| {
+                let a_t: Vec<f64> = a_vals
+                    .iter()
+                    .zip(&delta_a)
+                    .map(|(&a, &da)| a + t * da)
+                    .collect();
+                let lj_t = plan.transport(&a_t, &v, &u, &mut ws, &mut x_tmp).unwrap();
+                g_x.iter().zip(&x_tmp).map(|(g, x)| g * x).sum::<f64>() + 1.25 * lj_t
+            },
+            0.0,
+            h_fd,
+        );
+        let dir_tr: f64 = d_a_tr.iter().zip(&delta_a).map(|(g, d)| g * d).sum();
+        assert!(
+            (dir_tr - fd_tr).abs() <= 1e-10 * (1.0 + lj.abs() + fd_tr.abs()),
+            "{name}: transport directional VJP got={dir_tr} fd={fd_tr} diff={:.3e}",
+            (dir_tr - fd_tr).abs()
+        );
+    };
+
+    for &n in &[16usize, 64, 137, 500] {
+        // 1. Tridiagonal
+        let tri = SparseGaussianPlan::tridiagonal(n).expect("tridiag");
+        assert!(tri.is_tridiagonal_canonical());
+        assert_eq!(tri.lower_bandwidth(), 1);
+        assert!(tri.is_banded(1));
+        assert!(!tri.is_banded(0));
+        let obs_prec: Vec<f64> = (0..n).map(|i| 0.4 + 0.1 * ((i % 5) as f64)).collect();
+        let mut q = vec![0.0; tri.a_nnz()];
+        assert!(sv_precision_fill(&tri, 0.89, 0.25, &obs_prec, &mut q));
+        verify_plan(&format!("tridiag_{n}"), &tri, &q);
+
+        // 2. Banded (bw = 4)
+        let bw = 4usize;
+        let mut b_pairs = Vec::new();
+        for j in 0..n {
+            for i in j..=(j + bw).min(n - 1) {
+                b_pairs.push((i, j));
+            }
+        }
+        let banded = SparseGaussianPlan::try_new(n, &b_pairs).expect("banded");
+        assert!(!banded.is_tridiagonal_canonical());
+        assert_eq!(banded.lower_bandwidth(), bw);
+        assert!(banded.is_banded(bw));
+        assert!(!banded.is_banded(bw - 1));
+        let mut a_b = vec![0.0; banded.a_nnz()];
+        for col in 0..n {
+            for p in banded.a_col_ptr()[col]..banded.a_col_ptr()[col + 1] {
+                let row = banded.a_row_idx()[p];
+                a_b[p] = if row == col {
+                    6.0 + 0.01 * (row as f64)
+                } else {
+                    -0.25 / ((row - col) as f64)
+                };
+            }
+        }
+        verify_plan(&format!("banded4_{n}"), &banded, &a_b);
+
+        // 3. Arrowhead (8 hubs)
+        let hubs = 8usize;
+        let leaves = n - hubs;
+        let mut ah_pairs = Vec::new();
+        for i in 0..n {
+            ah_pairs.push((i, i));
+        }
+        for l in 0..leaves {
+            for h in leaves..n {
+                ah_pairs.push((h, l));
+            }
+        }
+        for h1 in leaves..n {
+            for h2 in (h1 + 1)..n {
+                ah_pairs.push((h2, h1));
+            }
+        }
+        let ah = SparseGaussianPlan::try_new(n, &ah_pairs).expect("arrowhead");
+        assert!(!ah.is_tridiagonal_canonical());
+        assert!(!ah.is_banded(1));
+        let mut a_ah = vec![0.0; ah.a_nnz()];
+        for col in 0..n {
+            for p in ah.a_col_ptr()[col]..ah.a_col_ptr()[col + 1] {
+                let row = ah.a_row_idx()[p];
+                a_ah[p] = if row == col {
+                    (n as f64) * 0.2 + 5.0
+                } else {
+                    -0.05
+                };
+            }
+        }
+        verify_plan(&format!("arrow8_{n}"), &ah, &a_ah);
+    }
+
+    // 4. 2D AMD grids (non-banded with fill-in): 4x4, 8x8, 12x12, 22x22 (484).
+    for &side in &[4usize, 8, 12, 22] {
+        let n = side * side;
+        let mut pairs = Vec::new();
+        for i in 0..n {
+            pairs.push((i, i));
+        }
+        for r in 0..side {
+            for c in 0..side {
+                let u = r * side + c;
+                if c + 1 < side {
+                    pairs.push((u, u + 1));
+                }
+                if r + 1 < side {
+                    pairs.push((u, u + side));
+                }
+            }
+        }
+        let (grid, _, _) = SparseGaussianPlan::try_new_amd(n, &pairs).expect("grid amd");
+        assert!(!grid.is_tridiagonal_canonical());
+        let mut a_g = vec![0.0; grid.a_nnz()];
+        for col in 0..n {
+            for p in grid.a_col_ptr()[col]..grid.a_col_ptr()[col + 1] {
+                let row = grid.a_row_idx()[p];
+                a_g[p] = if row == col { 5.5 } else { -0.4 };
+            }
+        }
+        verify_plan(&format!("grid_{side}x{side}"), &grid, &a_g);
+    }
 }
