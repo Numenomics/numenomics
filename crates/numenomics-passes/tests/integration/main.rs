@@ -20,6 +20,7 @@ mod pass4_soundness;
 mod pass5_hygiene_and_nesting;
 mod pass_pipeline;
 mod plan_cache;
+mod plated_guard_hoisting;
 mod positive_scale_normal_guards;
 mod runtime_soundness;
 mod user_ode_rk45;

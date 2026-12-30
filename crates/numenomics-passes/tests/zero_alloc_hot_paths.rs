@@ -597,3 +597,160 @@ fn end_to_end_nuts_on_dense_gp_steady_state_is_zero_alloc() {
     );
     assert_eq!(measured.bytes, 0);
 }
+
+#[test]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn plated_non_normal_and_stage_data_eval_steady_state_is_zero_alloc() {
+    let n = 500_usize;
+    let x: Vec<f64> = (0..n)
+        .map(|i| -1.5 + 3.0 * (i as f64) / ((n - 1) as f64))
+        .collect();
+    let y_counts: Vec<i64> = (0..n)
+        .map(|i| i64::try_from((i * 7 + 3) % 15).expect("fits i64"))
+        .collect();
+    let y_pos: Vec<f64> = (0..n)
+        .map(|i| 0.25 + 3.5 * ((i as f64) * 0.618_033_988_75).fract())
+        .collect();
+    let y_unit: Vec<f64> = (0..n)
+        .map(|i| 0.05 + 0.90 * ((i as f64) * 0.618_033_988_75 + 0.13).fract())
+        .collect();
+    let y_real: Vec<f64> = (0..n)
+        .map(|i| -2.0 + 4.0 * ((i as f64) * 0.618_033_988_75 + 0.27).fract())
+        .collect();
+
+    let cases: Vec<(&str, &str, BoundData, Vec<f64>)> = vec![
+        (
+            "poisson_glm",
+            r"
+model poisson_glm[N](x: real[N], y: int[N]) {
+    a ~ normal(0, 5)
+    b ~ normal(0, 5)
+    plate i in N { observe y[i] ~ poisson(exp(a + b * x[i])) }
+}
+",
+            BoundData::new()
+                .with_dim("N", n)
+                .with_reals("x", x.clone())
+                .with_ints("y", y_counts.clone()),
+            vec![0.4, 0.25],
+        ),
+        (
+            "gamma_reg",
+            r"
+model gamma_reg[N](x: real[N], y: real[N]) {
+    a ~ normal(0, 5)
+    b ~ normal(0, 5)
+    shape: positive ~ exponential(1)
+    plate i in N { observe y[i] ~ gamma(shape, shape * exp(-(a + b * x[i]))) }
+}
+",
+            BoundData::new()
+                .with_dim("N", n)
+                .with_reals("x", x.clone())
+                .with_reals("y", y_pos),
+            vec![0.3, -0.2, 0.6],
+        ),
+        (
+            "beta_reg",
+            r"
+model beta_reg[N](x: real[N], y: real[N]) {
+    a ~ normal(0, 5)
+    b ~ normal(0, 5)
+    phi: positive ~ exponential(1)
+    plate i in N {
+        mu_i = inv_logit(a + b * x[i])
+        observe y[i] ~ beta(phi * mu_i, phi * (1 - mu_i))
+    }
+}
+",
+            BoundData::new()
+                .with_dim("N", n)
+                .with_reals("x", x.clone())
+                .with_reals("y", y_unit),
+            vec![0.1, 0.4, 1.0],
+        ),
+        (
+            "student_t_reg",
+            r"
+model student_t_reg[N](x: real[N], y: real[N]) {
+    a ~ normal(0, 5)
+    b ~ normal(0, 5)
+    sigma: positive ~ exponential(1)
+    nu: positive ~ gamma(2, 0.1)
+    plate i in N { observe y[i] ~ student_t(nu, a + b * x[i], sigma) }
+}
+",
+            BoundData::new()
+                .with_dim("N", n)
+                .with_reals("x", x.clone())
+                .with_reals("y", y_real),
+            vec![0.2, 0.3, -0.2, 1.4],
+        ),
+        (
+            "neg_binom2_log",
+            r"
+model neg_binom2_log[N](x: real[N], y: int[N]) {
+    a ~ normal(0, 5)
+    b ~ normal(0, 5)
+    phi: positive ~ exponential(1)
+    plate i in N { observe y[i] ~ neg_binomial_2_log(a + b * x[i], phi) }
+}
+",
+            BoundData::new()
+                .with_dim("N", n)
+                .with_reals("x", x)
+                .with_ints("y", y_counts),
+            vec![0.7, 0.2, 0.5],
+        ),
+    ];
+
+    for (name, src, bound, q_base) in cases {
+        let model = parse_model(src, name);
+        let plan = compile_plan(&model, CompileOptions::default()).expect("compile plan");
+        let posterior = ReducedPosterior::bind(plan, &bound).expect("bind posterior");
+        let dim = posterior.layout().total_dim;
+        let mut grad = vec![0.0_f64; dim];
+        let mut scratch = ReducedScratch::default();
+
+        // Warmup so scratch buffers reach steady-state capacity.
+        for _ in 0..2 {
+            assert!(
+                posterior
+                    .eval_value_grad(&q_base, &mut grad, &mut scratch)
+                    .as_finite()
+                    .is_some(),
+                "{name}: warmup eval_value_grad non-finite"
+            );
+            assert!(
+                posterior
+                    .eval_value(&q_base, &mut scratch)
+                    .as_finite()
+                    .is_some(),
+                "{name}: warmup eval_value non-finite"
+            );
+        }
+
+        let mut q = q_base.clone();
+        let (_, stats) = measure_allocs(|| {
+            let mut acc = 0.0_f64;
+            for iter in 0..30_u32 {
+                q[0] = q_base[0] + 0.01 * f64::from(iter % 5);
+                let lp = posterior
+                    .eval_value_grad(&q, &mut grad, &mut scratch)
+                    .as_finite()
+                    .expect("finite steady-state lp");
+                let lp_val = posterior
+                    .eval_value(&q, &mut scratch)
+                    .as_finite()
+                    .expect("finite steady-state eval_value");
+                acc += lp + lp_val + grad[0];
+            }
+            black_box(acc)
+        });
+        assert_eq!(
+            stats.count, 0,
+            "{name}: steady-state plated eval allocated: {stats:?}"
+        );
+        assert_eq!(stats.bytes, 0);
+    }
+}
