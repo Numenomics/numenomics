@@ -320,10 +320,7 @@ fn verify_fp_stabilize(
     if post.state_vars != pre.state_vars {
         return Err(CertError::SurvivingStateMismatch);
     }
-    if post.dims != pre.dims || post.data_vars != pre.data_vars {
-        return Err(invalid("dimensions or data variables altered".into()));
-    }
-    ensure_exprs_preserved(pre, post)?;
+    ensure_frame_preserved(pre, post, FrameDetVars::VerifiedByPass, invalid)?;
 
     // 3. Factors and deterministic definitions agree up to the expressions they refer to.
     let mut pending = BTreeMap::new();
@@ -415,6 +412,78 @@ fn relate(
             "{old:?} is replaced by both {known:?} and {new:?}"
         )));
     }
+    Ok(())
+}
+
+/// How a certified rewrite is permitted to update `deterministic_vars`.
+#[derive(Clone, Copy)]
+enum FrameDetVars<'a> {
+    /// `post.deterministic_vars` must equal `pre.deterministic_vars` verbatim.
+    Unchanged,
+    /// `post.deterministic_vars` must equal `pre.deterministic_vars` minus `pruned`
+    /// (every entry distinct and present in `pre.deterministic_vars`).
+    Pruned(&'a [VarId]),
+    /// `deterministic_vars` undergoes a pass-specific transformation verified directly
+    /// by the calling verifier (`verify_fp_stabilize`, `verify_non_center`).
+    VerifiedByPass,
+}
+
+/// Shared frame-preservation invariant enforced by every certificate verifier:
+/// - `dims`, `data_vars`, and `user_odes` are preserved verbatim;
+/// - `deterministic_vars` satisfies `det_vars`;
+/// - `post.exprs` strictly extends `pre.exprs` with bit-identical pre-existing nodes and
+///   acyclic topological suffix operands (`ensure_exprs_preserved`).
+fn ensure_frame_preserved(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    det_vars: FrameDetVars<'_>,
+    make_err: impl Fn(String) -> CertError,
+) -> Result<(), CertError> {
+    if post.dims != pre.dims {
+        return Err(make_err("post.dims altered by rewrite".into()));
+    }
+    if post.data_vars != pre.data_vars {
+        return Err(make_err("post.data_vars altered by rewrite".into()));
+    }
+    if post.user_odes != pre.user_odes {
+        return Err(make_err("post.user_odes altered by rewrite".into()));
+    }
+    match det_vars {
+        FrameDetVars::Unchanged => {
+            if post.deterministic_vars != pre.deterministic_vars {
+                return Err(make_err(
+                    "post.deterministic_vars altered by rewrite".into(),
+                ));
+            }
+        }
+        FrameDetVars::Pruned(pruned) => {
+            let mut seen = BTreeSet::new();
+            for &vid in pruned {
+                if !seen.insert(vid) {
+                    return Err(make_err("duplicate pruned_det_vars entry".into()));
+                }
+                if !pre.deterministic_vars.iter().any(|v| v.id == vid) {
+                    return Err(make_err(format!(
+                        "pruned deterministic var {vid:?} not found in pre.deterministic_vars"
+                    )));
+                }
+            }
+            let expected_post_dets: Vec<_> = pre
+                .deterministic_vars
+                .iter()
+                .filter(|v| !seen.contains(&v.id))
+                .cloned()
+                .collect();
+            if post.deterministic_vars != expected_post_dets {
+                return Err(make_err(
+                    "post.deterministic_vars must equal pre.deterministic_vars minus pruned_det_vars"
+                        .into(),
+                ));
+            }
+        }
+        FrameDetVars::VerifiedByPass => {}
+    }
+    ensure_exprs_preserved(pre, post)?;
     Ok(())
 }
 
@@ -605,9 +674,14 @@ fn verify_logquad_block_diag(
     replay_tono_cert(&w.precision_tono_cert, &block_diag_precision_obligation())
         .map_err(|e| CertError::TonoReplayFailed(e.to_string()))?;
 
-    // 7. Post expressions preserve every pre-existing expression node, and post factors equal
+    // 7. Post frame & expressions preserve pre, and post factors equal
     //    surviving pre factors plus the certified fresh marginal factor.
-    ensure_exprs_preserved(pre, post)?;
+    ensure_frame_preserved(
+        pre,
+        post,
+        FrameDetVars::Unchanged,
+        CertError::InvalidPostFactors,
+    )?;
     ensure_fresh_factor_id(pre, w.marginal_factor_id, "marginal_factor_id")?;
     let surviving_pre: Vec<_> = pre
         .factors
@@ -693,7 +767,7 @@ fn verify_logquad_multi_obs_block_diag(
         ));
     }
 
-    // 2. Post state variables equal `pre.state_vars \ {eliminated_var}`, and dims/data/det vars are unchanged.
+    // 2. Post state variables equal `pre.state_vars \ {eliminated_var}`, and frame fields are unchanged.
     let expected_post_vars: Vec<_> = pre
         .state_vars
         .iter()
@@ -703,14 +777,12 @@ fn verify_logquad_multi_obs_block_diag(
     if post.state_vars != expected_post_vars {
         return Err(CertError::SurvivingStateMismatch);
     }
-    if post.dims != pre.dims
-        || post.data_vars != pre.data_vars
-        || post.deterministic_vars != pre.deterministic_vars
-    {
-        return Err(CertError::InvalidPostFactors(
-            "multi-obs elimination must preserve dims, data_vars, and deterministic_vars".into(),
-        ));
-    }
+    ensure_frame_preserved(
+        pre,
+        post,
+        FrameDetVars::Unchanged,
+        CertError::InvalidPostFactors,
+    )?;
 
     // 3. Prior factor matches unmodified `plate g in plate_dim { alpha[g] ~ normal(prior_mean, prior_sd) }`.
     let prior = find_factor(&pre.factors, w.prior_factor_id)
@@ -749,10 +821,7 @@ fn verify_logquad_multi_obs_block_diag(
         return Err(CertError::UnprovedPositiveDefiniteness(w.prior_sd));
     }
 
-    // 4. Preserve pre.exprs first so any fresh composite offset exprs in post.exprs can be verified.
-    ensure_exprs_preserved(pre, post)?;
-
-    // 5. Verify M >= 1 distinct affine-Gaussian observation factors with optional Stage::Data `| mi(mask)`.
+    // 4. Verify M >= 1 distinct affine-Gaussian observation factors with optional Stage::Data `| mi(mask)`.
     if w.obs_factors.is_empty() {
         return Err(CertError::InvalidObsFactor(
             "multi-obs elimination requires at least one observation factor".into(),
@@ -1664,9 +1733,14 @@ fn verify_logquad_nc_block_diag(
         ));
     }
 
-    // 8. Verify deterministic pruning, expression preservation, and post factors.
-    ensure_exprs_preserved(pre, post)?;
-    verify_pruned_det_vars(pre, post, &eliminated, &w.pruned_det_vars)?;
+    // 8. Verify frame preservation, deterministic pruning leak checks, and post factors.
+    ensure_frame_preserved(
+        pre,
+        post,
+        FrameDetVars::Pruned(&w.pruned_det_vars),
+        CertError::InvalidPostFactors,
+    )?;
+    verify_pruned_det_vars_no_leaks(post, &eliminated, &w.pruned_det_vars)?;
     ensure_fresh_factor_id(pre, w.marginal_factor_id, "marginal_factor_id")?;
     let surviving_pre: Vec<_> = pre
         .factors
@@ -2150,9 +2224,14 @@ fn verify_logquad_nc_block_diag_mv(
         ));
     }
 
-    // 6. Verify deterministic pruning, expression preservation, and post factors.
-    ensure_exprs_preserved(pre, post)?;
-    verify_pruned_det_vars(pre, post, &eliminated_vars, &w.pruned_det_vars)?;
+    // 6. Verify frame preservation, deterministic pruning leak checks, and post factors.
+    ensure_frame_preserved(
+        pre,
+        post,
+        FrameDetVars::Pruned(&w.pruned_det_vars),
+        CertError::InvalidPostFactors,
+    )?;
+    verify_pruned_det_vars_no_leaks(post, &eliminated_vars, &w.pruned_det_vars)?;
     ensure_fresh_factor_id(pre, w.marginal_factor_id, "marginal_factor_id")?;
     let surviving_pre: Vec<_> = pre
         .factors
@@ -2298,9 +2377,15 @@ fn verify_non_center(
         return Err(CertError::UnprovedPositiveDefiniteness(w.scale));
     }
 
-    // 6. `post.exprs` preserves `pre.exprs` and `post.state_vars` equals `pre.state_vars`
-    //    with `centered_var` replaced by `non_centered_var` (whose name is also fresh in `pre`).
-    ensure_exprs_preserved(pre, post)?;
+    // 6. `post` preserves frame (`dims`, `data_vars`, `user_odes`, `exprs`) and `post.state_vars`
+    //    equals `pre.state_vars` with `centered_var` replaced by `non_centered_var` (whose name is
+    //    also fresh in `pre`).
+    ensure_frame_preserved(
+        pre,
+        post,
+        FrameDetVars::VerifiedByPass,
+        CertError::InvalidNonCenter,
+    )?;
     if post.state_vars.len() != pre.state_vars.len() {
         return Err(CertError::SurvivingStateMismatch);
     }
@@ -2476,7 +2561,7 @@ fn verify_hmm_marginal(
         ));
     }
 
-    // 3. `post.state_vars` must equal `pre.state_vars \ {discrete_var}`.
+    // 3. `post.state_vars` must equal `pre.state_vars \ {discrete_var}` and frame must be preserved.
     let expected_post_vars: Vec<_> = pre
         .state_vars
         .iter()
@@ -2486,8 +2571,14 @@ fn verify_hmm_marginal(
     if post.state_vars != expected_post_vars {
         return Err(CertError::SurvivingStateMismatch);
     }
+    ensure_frame_preserved(
+        pre,
+        post,
+        FrameDetVars::Unchanged,
+        CertError::InvalidHmmMarginal,
+    )?;
 
-    // 4. Verify `init_probs_var`, `trans_var`, `emission_mu_var`, and `emission_sigma_var`.
+    // 4. Verify `init_probs_var`, `trans_var`, `emission_mu_var`, `emission_sigma_var`, and `obs_var`.
     let init_v = pre
         .state_vars
         .iter()
@@ -2541,6 +2632,15 @@ fn verify_hmm_marginal(
             "emission_sigma_var must be scalar or [state_dim]".into(),
         ));
     };
+    if !pre
+        .data_vars
+        .iter()
+        .any(|v| v.id == w.obs_var && v.ty.dtype == Dtype::Real && v.ty.dims == [w.time_dim])
+    {
+        return Err(CertError::InvalidHmmMarginal(
+            "obs_var must be Real[time_dim] in data_vars".into(),
+        ));
+    }
 
     // 5. Verify transition factor: unmodified Latent Categorical over [time_dim].
     let trans_factor = find_factor(&pre.factors, w.transition_factor)
@@ -2576,7 +2676,7 @@ fn verify_hmm_marginal(
         } if emit_factor.modifier.is_none()
             && emit_factor.plates == [w.time_dim]
             && args.len() == 2
-            && is_observed_plate_gather(pre, *value, w.time_dim)
+            && is_plate_gather(pre, *value, w.obs_var, w.time_dim)
             && is_state_indexed_by_z(pre, args[0], w.emission_mu_var, w)
             && matches_emission_sigma(pre, args[1], w, sigma_per_state) =>
         {
@@ -2633,13 +2733,42 @@ fn verify_hmm_marginal(
     let marginal = find_factor(&post.factors, w.marginal_factor).ok_or_else(|| {
         CertError::InvalidPostFactors("marginal_factor not found in post.factors".into())
     })?;
-    if !matches!(
-        marginal.kind,
-        FactorKind::Potential { .. } | FactorKind::Table { .. }
-    ) {
+    if !marginal.plates.is_empty() || marginal.modifier.is_some() {
         return Err(CertError::InvalidPostFactors(
-            "HMM marginal_factor must be Potential or Table".into(),
+            "HMM marginal_factor must be unmodified with empty plates".into(),
         ));
+    }
+    let FactorKind::Potential {
+        expr: marg_expr, ..
+    } = &marginal.kind
+    else {
+        return Err(CertError::InvalidPostFactors(
+            "HMM marginal_factor must be a Potential".into(),
+        ));
+    };
+    let expected_marg_vars = [
+        w.init_probs_var,
+        w.trans_var,
+        w.emission_mu_var,
+        w.emission_sigma_var,
+        w.obs_var,
+    ];
+    let valid_marginal_call = post.exprs.get(*marg_expr).is_some_and(|node| {
+        matches!(
+            &node.kind,
+            ExprKind::Call { kernel, args }
+                if kernel.0 == RULE_HMM_MARGINAL
+                    && args.len() == expected_marg_vars.len()
+                    && args
+                        .iter()
+                        .zip(&expected_marg_vars)
+                        .all(|(&arg, &vid)| is_direct_var_ref(post, arg, vid))
+        )
+    });
+    if !valid_marginal_call {
+        return Err(CertError::InvalidPostFactors(format!(
+            "HMM marginal potential must call `{RULE_HMM_MARGINAL}` with certified [init_probs, trans, emission_mu, emission_sigma, obs_var] args"
+        )));
     }
 
     Ok(())
@@ -2760,9 +2889,14 @@ fn verify_logquad_block_diag_mv(
         }
     }
 
-    // 7. Post expressions preserve every pre-existing expression node, and post factors must
-    //    equal surviving pre factors plus certified fresh Potential/Table marginal.
-    ensure_exprs_preserved(pre, post)?;
+    // 7. Post frame & expressions preserve pre, and post factors must equal surviving
+    //    pre factors plus the certified fresh unmodified Potential marginal.
+    ensure_frame_preserved(
+        pre,
+        post,
+        FrameDetVars::Unchanged,
+        CertError::InvalidBlockDiagMv,
+    )?;
     ensure_fresh_factor_id(pre, w.marginal_factor, "marginal_factor")?;
     let surviving_pre: Vec<_> = pre
         .factors
@@ -2785,13 +2919,42 @@ fn verify_logquad_block_diag_mv(
     let marginal = find_factor(&post.factors, w.marginal_factor).ok_or_else(|| {
         CertError::InvalidPostFactors("marginal_factor not found in post.factors".into())
     })?;
-    if !matches!(
-        marginal.kind,
-        FactorKind::Potential { .. } | FactorKind::Table { .. }
-    ) {
+    if !marginal.plates.is_empty() || marginal.modifier.is_some() {
         return Err(CertError::InvalidPostFactors(
-            "multivariate BlockDiag marginal_factor must be Potential or Table".into(),
+            "multivariate BlockDiag marginal_factor must be unmodified with empty plates".into(),
         ));
+    }
+    let FactorKind::Potential {
+        expr: marg_expr, ..
+    } = &marginal.kind
+    else {
+        return Err(CertError::InvalidPostFactors(
+            "multivariate BlockDiag marginal_factor must be a Potential".into(),
+        ));
+    };
+    let mut expected_marg_vars = vec![w.prior_mu_var, w.obs_sigma_var];
+    if let Some(tau_id) = w.prior_tau_var {
+        expected_marg_vars.push(tau_id);
+    }
+    if let Some(chol_id) = w.prior_chol_corr_var {
+        expected_marg_vars.push(chol_id);
+    }
+    let valid_marginal_call = post.exprs.get(*marg_expr).is_some_and(|node| {
+        matches!(
+            &node.kind,
+            ExprKind::Call { kernel, args }
+                if kernel.0 == RULE_LOGQUAD_BLOCK_DIAG_MV
+                    && args.len() == expected_marg_vars.len()
+                    && args
+                        .iter()
+                        .zip(&expected_marg_vars)
+                        .all(|(&arg, &vid)| is_direct_var_ref(post, arg, vid))
+        )
+    });
+    if !valid_marginal_call {
+        return Err(CertError::InvalidPostFactors(format!(
+            "multivariate BlockDiag marginal potential must call `{RULE_LOGQUAD_BLOCK_DIAG_MV}` with certified [prior_mu, obs_sigma, prior_tau?, prior_chol_corr?] args"
+        )));
     }
 
     // 8. Verify certified centered MV conditional reconstruction expressions in `post.exprs`.
@@ -3108,36 +3271,6 @@ fn support_bounds_ref_var(d: &Density<Constrained>, target: VarId) -> bool {
                 .into_iter()
                 .any(|e| expr_refs_var(d, e, target))
         })
-}
-
-fn is_observed_plate_gather(d: &Density<Constrained>, expr: ExprId, dim: DimId) -> bool {
-    let Some(ExprKind::Gather {
-        source,
-        dim: gdim,
-        axis: 0,
-        index,
-    }) = d.exprs.get(expr).map(|n| &n.kind)
-    else {
-        return false;
-    };
-    if *gdim != dim {
-        return false;
-    }
-    let Some(ExprKind::Atom {
-        atom: Atom::Ref(vid),
-        ..
-    }) = d.exprs.get(*source).map(|n| &n.kind)
-    else {
-        return false;
-    };
-    d.data_vars.iter().any(|v| v.id == *vid)
-        && matches!(
-            d.exprs.get(*index).map(|n| &n.kind),
-            Some(ExprKind::Atom {
-                atom: Atom::PlateIndex(p),
-                ..
-            }) if *p == dim
-        )
 }
 
 fn is_time_eq_zero(d: &Density<Constrained>, expr: ExprId, time_dim: DimId) -> bool {
@@ -3910,38 +4043,11 @@ fn flatten_add_tree(d: &Density<Constrained>, expr: ExprId, out: &mut Vec<ExprId
     out.push(expr);
 }
 
-fn verify_pruned_det_vars(
-    pre: &Density<Constrained>,
+fn verify_pruned_det_vars_no_leaks(
     post: &Density<Constrained>,
     eliminated_vars: &[VarId],
     pruned_det_vars: &[VarId],
 ) -> Result<(), CertError> {
-    let mut seen = Vec::with_capacity(pruned_det_vars.len());
-    for &vid in pruned_det_vars {
-        if seen.contains(&vid) {
-            return Err(CertError::InvalidPostFactors(
-                "duplicate pruned_det_vars entry".into(),
-            ));
-        }
-        if !pre.deterministic_vars.iter().any(|v| v.id == vid) {
-            return Err(CertError::InvalidPostFactors(format!(
-                "pruned deterministic var {vid:?} not found in pre.deterministic_vars"
-            )));
-        }
-        seen.push(vid);
-    }
-    let expected_post_dets: Vec<_> = pre
-        .deterministic_vars
-        .iter()
-        .filter(|v| !pruned_det_vars.contains(&v.id))
-        .cloned()
-        .collect();
-    if post.deterministic_vars != expected_post_dets {
-        return Err(CertError::InvalidPostFactors(
-            "post.deterministic_vars must equal pre.deterministic_vars minus pruned_det_vars"
-                .into(),
-        ));
-    }
     for &dead_id in eliminated_vars.iter().chain(pruned_det_vars.iter()) {
         if support_bounds_ref_var(post, dead_id) {
             return Err(CertError::LeakedVariableReference(dead_id));
@@ -4248,15 +4354,9 @@ fn verify_dense_gp(
         ));
     }
 
-    // 2. Dims, data_vars, deterministic_vars unchanged; post.state_vars == pre \ {eliminated_var}.
-    if post.dims != pre.dims
-        || post.data_vars != pre.data_vars
-        || post.deterministic_vars != pre.deterministic_vars
-    {
-        return Err(invalid(
-            "dims, data_vars, or deterministic_vars altered by dense GP elimination".into(),
-        ));
-    }
+    // 2. Frame (`dims`, `data_vars`, `deterministic_vars`, `user_odes`, `exprs`) preserved;
+    //    `post.state_vars == pre \ {eliminated_var}`.
+    ensure_frame_preserved(pre, post, FrameDetVars::Unchanged, invalid)?;
     let expected_surviving: Vec<_> = pre
         .state_vars
         .iter()
@@ -4472,8 +4572,7 @@ fn verify_dense_gp(
     replay_tono_cert(&w.positivity_tono_cert, &dense_gp_positivity_obligation())
         .map_err(|e| CertError::TonoReplayFailed(e.to_string()))?;
 
-    // 9. Post density preserves pre exprs and replaces {prior, obs} with fresh marginal_factor_id.
-    ensure_exprs_preserved(pre, post)?;
+    // 9. Post density replaces {prior, obs} with fresh marginal_factor_id.
     ensure_fresh_factor_id(pre, w.marginal_factor_id, "marginal_factor_id")?;
     let surviving_pre: Vec<_> = pre
         .factors
@@ -4568,7 +4667,7 @@ fn verify_dynamic_block(
             "dynamic block requires at least one observation factor".into(),
         ));
     }
-    ensure_exprs_preserved(pre, post)?;
+    ensure_frame_preserved(pre, post, FrameDetVars::Pruned(&w.pruned_det_vars), invalid)?;
 
     // 1. Validate distinct eliminated state variables and their Gaussian priors.
     let mut elim_var_ids = Vec::with_capacity(w.eliminated_vars.len());
@@ -4987,12 +5086,7 @@ fn verify_dynamic_block(
         }
     }
 
-    // 4. Verify post state vars, deterministic vars, data vars, dims, and factors.
-    if pre.data_vars != post.data_vars || pre.dims != post.dims {
-        return Err(invalid(
-            "data_vars or dims modified by dynamic block rewrite".into(),
-        ));
-    }
+    // 4. Verify post state vars and factors (frame fields were verified upfront).
     let expected_post_state: Vec<_> = pre
         .state_vars
         .iter()
@@ -5001,17 +5095,6 @@ fn verify_dynamic_block(
         .collect();
     if post.state_vars != expected_post_state {
         return Err(CertError::SurvivingStateMismatch);
-    }
-    let expected_post_det: Vec<_> = pre
-        .deterministic_vars
-        .iter()
-        .filter(|v| !pruned_det_set.contains(&v.id))
-        .cloned()
-        .collect();
-    if post.deterministic_vars != expected_post_det {
-        return Err(invalid(
-            "post.deterministic_vars does not match pre minus pruned_det_vars".into(),
-        ));
     }
 
     ensure_fresh_factor_id(pre, w.marginal_factor_id, "marginal_factor_id")?;

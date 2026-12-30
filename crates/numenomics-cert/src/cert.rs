@@ -321,6 +321,8 @@ pub struct HmmMarginalWitness {
     pub emission_mu_var: VarId,
     /// Emission standard deviation variable (`sigma: positive` or `sigma: positive[state_dim]`).
     pub emission_sigma_var: VarId,
+    /// Observed response data variable `y: real[time_dim]` in `data_vars`.
+    pub obs_var: VarId,
     /// Replacement marginalized HMM likelihood factor ID in `post`.
     pub marginal_factor: FactorId,
 }
@@ -336,6 +338,7 @@ impl HmmMarginalWitness {
         enc.write_u32(self.trans_var.0);
         enc.write_u32(self.emission_mu_var.0);
         enc.write_u32(self.emission_sigma_var.0);
+        enc.write_u32(self.obs_var.0);
         enc.write_u32(self.marginal_factor.0);
     }
 }
@@ -997,5 +1000,50 @@ impl RewriteCertificate {
         enc.write_slice(&self.post_density_hash.0, |e, &b| e.write_tag(b));
         self.witness.encode_canonical(&mut enc);
         enc.finish_hash()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hmm_marginal_witness_digest_commits_to_obs_var() {
+        let base = HmmMarginalWitness {
+            discrete_var: VarId(0),
+            time_dim: DimId(0),
+            state_dim: DimId(1),
+            transition_factor: FactorId(0),
+            emission_factor: FactorId(1),
+            init_probs_var: VarId(1),
+            trans_var: VarId(2),
+            emission_mu_var: VarId(3),
+            emission_sigma_var: VarId(4),
+            obs_var: VarId(5),
+            marginal_factor: FactorId(2),
+        };
+        let mut altered = base.clone();
+        altered.obs_var = VarId(6);
+
+        let c1 = RewriteCertificate::seal(
+            RULE_HMM_MARGINAL,
+            THEOREM_HMM_MARGINAL,
+            ContentHash::default(),
+            ContentHash::default(),
+            ContentHash::default(),
+            CertWitness::HmmMarginal(base),
+        );
+        let c2 = RewriteCertificate::seal(
+            RULE_HMM_MARGINAL,
+            THEOREM_HMM_MARGINAL,
+            ContentHash::default(),
+            ContentHash::default(),
+            ContentHash::default(),
+            CertWitness::HmmMarginal(altered),
+        );
+        assert_ne!(
+            c1.digest, c2.digest,
+            "HmmMarginalWitness.obs_var must be committed in certificate digest"
+        );
     }
 }
