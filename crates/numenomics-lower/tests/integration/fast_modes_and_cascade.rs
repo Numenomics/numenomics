@@ -655,6 +655,15 @@ fn cascade_warmup_accounting_forwards_budget_and_records_actual_warmup() {
         meta.warmup_evals.unwrap_or(0) > 0,
         "Cascade warmup_evals must be recorded"
     );
+    // Logistic regression runs AdaptiveWalnuts (non-constant Hessian), so executed warmup
+    // transitions must be positive and bounded by the forwarded budget floor (>= 200) plus
+    // any capped disagreement extensions.
+    if meta.route.as_deref() == Some("AdaptiveWalnuts") {
+        assert!(
+            actual_warmup > 0 && actual_warmup <= 200,
+            "expected positive executed warmup transitions <= 200, got {actual_warmup}"
+        );
+    }
 
     let fit = NumFit::from_sample_result(
         &model.name,
