@@ -1580,7 +1580,27 @@ fn recurrence_2d_invalid_cycle_and_out_of_order_refusals() {
     );
     assert!(c.contains("cross-plate recurrence dependency"), "got `{c}`");
 
-    // 12. P1-4: Sibling recurrence reading whole container `sum(a)` across plates must be refused!
+    // 12. P1-4: Sibling recurrence reading `a[c + 1, t]` (future plate) must be refused!
+    let (c, ..) = refused(
+        "data { int<lower=1> C; int<lower=1> T; matrix[C, T] spend; matrix[C, T] y; }
+         parameters { vector<lower=0, upper=1>[C] alpha; vector<lower=0, upper=1>[C] beta; }
+         model {
+           alpha ~ beta(2, 2);
+           beta ~ beta(2, 2);
+           matrix[C, T] a;
+           matrix[C, T] b;
+           for (c in 1:C) {
+             a[c, 1] = spend[c, 1];
+             b[c, 1] = 0.0;
+             for (t in 2:T) a[c, t] = alpha[c] * a[c, t - 1] + spend[c, t];
+             for (t in 2:T) b[c, t] = a[c + 1, t] + beta[c] * b[c, t - 1];
+           }
+           for (c in 1:C) for (t in 1:T) y[c, t] ~ normal(b[c, t], 1);
+         }",
+    );
+    assert!(c.contains("cross-plate recurrence dependency"), "got `{c}`");
+
+    // 13. P1-4: Sibling recurrence reading whole container `sum(a)` across plates must be refused!
     let (c, ..) = refused(
         "data { int<lower=1> C; int<lower=1> T; matrix[C, T] spend; matrix[C, T] y; }
          parameters { vector<lower=0, upper=1>[C] alpha; vector<lower=0, upper=1>[C] beta; }
@@ -1962,15 +1982,19 @@ model {
         .with_reals("p_d", vec![p_d])
         .with_reals("theta_d", theta_d);
 
+    // Exact Stan Math `neg_binomial_2_lpmf.hpp` / `neg_binomial_2_log_lpmf.hpp` `include_summand`:
+    //   - `phi * log(phi) - phi * log(mu + phi)` is retained whenever EITHER location OR precision is autodiff.
+    //   - `binomial_coefficient_log(k + phi - 1, k)` is retained iff precision is autodiff.
+    //   - `k * log(mu)` / `k * eta` is retained iff location is autodiff.
     let nb2_stan_lupmf = |k: i64, mu: f64, mu_ad: bool, phi: f64, phi_ad: bool| -> f64 {
         if !mu_ad && !phi_ad {
             return 0.0;
         }
         #[allow(clippy::cast_precision_loss)]
         let kf = k as f64;
-        let mut lp = -(kf + phi) * (mu + phi).ln();
+        let mut lp = phi * phi.ln() - (kf + phi) * (mu + phi).ln();
         if phi_ad {
-            lp += lgamma_ref(kf + phi) - lgamma_ref(kf + 1.0) - lgamma_ref(phi) + phi * phi.ln();
+            lp += lgamma_ref(kf + phi) - lgamma_ref(kf + 1.0) - lgamma_ref(phi);
         }
         if mu_ad {
             lp += kf * mu.ln();
@@ -1984,9 +2008,9 @@ model {
         #[allow(clippy::cast_precision_loss)]
         let kf = k as f64;
         let lse = log_sum_exp_ref(&[eta, phi.ln()]);
-        let mut lp = -(kf + phi) * lse;
+        let mut lp = phi * phi.ln() - (kf + phi) * lse;
         if phi_ad {
-            lp += lgamma_ref(kf + phi) - lgamma_ref(kf + 1.0) - lgamma_ref(phi) + phi * phi.ln();
+            lp += lgamma_ref(kf + phi) - lgamma_ref(kf + 1.0) - lgamma_ref(phi);
         }
         if eta_ad {
             lp += kf * eta;
@@ -2039,6 +2063,7 @@ data {
   vector<lower=0, upper=1>[2] p_b;
   array[2] int<lower=0> k_bin;
   array[2] int<lower=0> n_bin;
+  int<lower=0> n0_rt;
   array[3] int<lower=0> y_m;
   simplex[3] theta_m;
   array[2] int<lower=0> k_p;
@@ -2053,9 +2078,11 @@ model {
   phi ~ exponential(1);
 
   // Runtime boundary arrays: [0, 1] | [0.0, 1.0], [0, 5] | ([5, 5], [0.0, 1.0]),
-  // multinomial [0, 3, 2] | [0.0, 0.6, 0.4], poisson [0, 2] | [0.0, 1.5]
+  // runtime binomial(0 | n0_rt=0, 1.0) == 0.0, multinomial [0, 3, 2] | [0.0, 0.6, 0.4],
+  // poisson [0, 2] | [0.0, 1.5]
   real lp_rt = bernoulli_lpmf(y_b | p_b)
     + binomial_lpmf(k_bin | n_bin, p_b)
+    + binomial_lpmf(0 | n0_rt, 1.0)
     + multinomial_lpmf(y_m | theta_m)
     + poisson_lpmf(k_p | lam_p);
 
@@ -2076,6 +2103,7 @@ model {
         .with_reals("p_b", vec![0.0, 1.0])
         .with_ints("k_bin", vec![0, 5])
         .with_ints("n_bin", vec![5, 5])
+        .with_ints("n0_rt", vec![0])
         .with_ints("y_m", vec![0, 3, 2])
         .with_reals("theta_m", vec![0.0, 0.6, 0.4])
         .with_ints("k_p", vec![0, 2])
@@ -2085,6 +2113,7 @@ model {
         .with_reals("p_b", vec![0.0, 1.0])
         .with_ints("k_bin", vec![0, 5])
         .with_ints("n_bin", vec![5, 5])
+        .with_ints("n0_rt", vec![0])
         .with_ints("y_m", vec![0, 3, 2])
         .with_reals("theta_m", vec![0.0, 0.6, 0.4])
         .with_ints("k_p", vec![0, 2])
@@ -2120,60 +2149,78 @@ model {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn nb2_large_phi_1e16_no_catastrophic_cancellation() {
-    // P1-5: At `k = 0, mu = 1.0 (eta = 0.0), phi = 1e16`, `phi * (log(phi) - log(mu + phi))`
-    // suffers complete catastrophic cancellation (evaluates to 0.0 instead of -1.0!).
-    // Our `-phi * log1p(mu / phi)` and `-phi * log1p_exp(eta - log(phi))` forms must match `-1.0`
-    // in both value AND AD gradient within `1e-12`!
+    // P1-5 & R2-3: At `phi = 1e16`, naive `phi * (log(phi) - log(mu + phi))` cancels to 0.0
+    // AND naive `lgamma(k + phi) - lgamma(phi)` cancels to 0.0 (since `phi + k == phi` in f64!).
+    // Verify BOTH `k = 0` AND positive counts `k = 1, 3` for `neg_binomial_2_lpmf` and
+    // `neg_binomial_2_log_lpmf` match the exact Poisson limit in BOTH value AND exact AD
+    // gradient (wrt `log_mu`, `eta`, and `log_phi`) within `1e-12`!
     let stan = r"
-data {
-  real<lower=0> phi_big;
-}
 parameters {
   real<lower=0> mu;
   real eta;
+  real<lower=0> phi;
 }
 model {
   mu ~ exponential(1);
   eta ~ std_normal();
-  real lp_nb = neg_binomial_2_lpmf(0 | mu, phi_big)
-    + neg_binomial_2_log_lpmf(0 | eta, phi_big);
+  phi ~ lognormal(0.0, 50.0);
+  real lp_nb = neg_binomial_2_lpmf(0 | mu, phi)
+    + neg_binomial_2_lpmf(1 | mu, phi)
+    + neg_binomial_2_lpmf(3 | mu, phi)
+    + neg_binomial_2_log_lpmf(0 | eta, phi)
+    + neg_binomial_2_log_lpmf(1 | eta, phi)
+    + neg_binomial_2_log_lpmf(3 | eta, phi);
   target += lp_nb;
 }
 ";
-    let phi_big = 1e16_f64;
-    let ref_data = DataEnv::new().with_real("phi_big", phi_big);
-    let bound_data = BoundData::new().with_reals("phi_big", vec![phi_big]);
-
+    // At phi = 1e16, NB2(k | mu, phi) = Poisson(k | mu) + O(1 / phi) (differs from Poisson by < 1e-15!).
+    // Note: lognormal(phi | 0, 50) + log|dphi/d(log_phi)| = normal_lpdf(log_phi, 0, 50).
     let exact_val = |q: &[f64]| -> f64 {
-        let (log_mu, eta) = (q[0], q[1]);
+        let (log_mu, eta, log_phi) = (q[0], q[1], q[2]);
         let mu = log_mu.exp();
-        let nb1 = -phi_big * (mu / phi_big).ln_1p();
-        let nb2 = -phi_big * log1p_exp_ref(eta - phi_big.ln());
-        (-mu + log_mu) + normal_lpdf(eta, 0.0, 1.0) + nb1 + nb2
+        let exp_eta = eta.exp();
+        let prior = (-mu + log_mu) + normal_lpdf(eta, 0.0, 1.0) + normal_lpdf(log_phi, 0.0, 50.0);
+        let pois_mu = poisson_lpmf_ref(0, mu) + poisson_lpmf_ref(1, mu) + poisson_lpmf_ref(3, mu);
+        let pois_eta = poisson_lpmf_ref(0, exp_eta)
+            + poisson_lpmf_ref(1, exp_eta)
+            + poisson_lpmf_ref(3, exp_eta);
+        prior + pois_mu + pois_eta
     };
     let exact_grad = |q: &[f64]| -> Vec<f64> {
-        let (log_mu, eta) = (q[0], q[1]);
+        let (log_mu, eta, log_phi) = (q[0], q[1], q[2]);
         let mu = log_mu.exp();
-        // d/d(log_mu) [-mu + log_mu - phi * log1p(mu / phi)] = 1 - mu - mu / (1 + mu / phi)
-        let g_log_mu = 1.0 - mu - mu / (1.0 + mu / phi_big);
-        // d/d(eta) [-eta^2/2 - phi * log1p_exp(eta - log(phi))] = -eta - phi * sigmoid(eta - log(phi))
-        let g_eta = -eta - phi_big * sigmoid_ref(eta - phi_big.ln());
-        vec![g_log_mu, g_eta]
+        let exp_eta = eta.exp();
+        let phi = log_phi.exp();
+        // d/d(log_mu) [NB2(k | mu, phi)] = k - (k + phi) * mu / (mu + phi) -> k - mu as phi -> 1e16
+        let g_log_mu = (1.0 - mu)
+            + (0.0 - (0.0 + phi) * mu / (mu + phi))
+            + (1.0 - (1.0 + phi) * mu / (mu + phi))
+            + (3.0 - (3.0 + phi) * mu / (mu + phi));
+        let g_eta = (-eta)
+            + (0.0 - (0.0 + phi) * exp_eta / (exp_eta + phi))
+            + (1.0 - (1.0 + phi) * exp_eta / (exp_eta + phi))
+            + (3.0 - (3.0 + phi) * exp_eta / (exp_eta + phi));
+        // d/d(log_phi) of NB2(k | mean, phi) is O(1 / phi) ≈ 0 at phi = 1e16;
+        // d/d(log_phi) [normal_lpdf(log_phi, 0, 50)] = -log_phi / 2500.
+        let g_log_phi = -log_phi / (50.0 * 50.0);
+        vec![g_log_mu, g_eta, g_log_phi]
     };
 
-    // Evaluate directly at mu = 1.0 (q[0] = 0.0), eta = 0.0 (q[1] = 0.0) where each NB2 term is -1.0!
+    let log_phi_1e16 = 1e16_f64.ln();
     assert_exact_parity(
         stan,
-        &ref_data,
-        &bound_data,
-        &[vec![0.0, 0.0], vec![0.3, -0.4]],
+        &DataEnv::new(),
+        &BoundData::new(),
+        &[vec![0.0, 0.0, log_phi_1e16], vec![0.4, -0.3, log_phi_1e16]],
         |q| {
             (
                 ParamEnv::new()
                     .with_reals("mu", vec![q[0].exp()])
-                    .with_reals("eta", vec![q[1]]),
-                q[0],
+                    .with_reals("eta", vec![q[1]])
+                    .with_reals("phi", vec![q[2].exp()]),
+                q[0] + q[2],
             )
         },
         exact_val,

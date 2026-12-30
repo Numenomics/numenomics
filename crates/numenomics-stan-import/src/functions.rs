@@ -955,7 +955,15 @@ pub(crate) fn lpmf(
             }
             check_const_binomial_bounds(&name, &x_int, &n)?;
             let needs_log_p = x_range.hi > 0.0;
-            let needs_log1m_p = !(x_const.is_some() && x_const == n_const);
+            // When `p` is fixed/data (non-param) under `Need::EveryDraw` and `n` can be 0
+            // at runtime (e.g. `binomial_lpmf(0 | n, 1.0)` with `n = 0`), only require
+            // `p < 1` statically if `n > k` is guaranteed; otherwise runtime `select(n == 0, 0.0, p)`
+            // handles `n == 0` cleanly and faults on `log1p(-1.0)` if `n > 0`.
+            let needs_log1m_p = if !p.depends_on_param() && need == Need::EveryDraw {
+                n_range.lo > x_range.hi
+            } else {
+                !(x_const.is_some() && x_const == n_const)
+            };
             check_prob(&p, needs_log_p, needs_log1m_p)?;
             check_const_binomial_prob_pairs(&name, &x_int, &n, &p)?;
             if unnormalized && !p.depends_on_param() {
@@ -967,7 +975,11 @@ pub(crate) fn lpmf(
             if x_const == Some(0) && n_const == Some(0) {
                 Expr::real(0.0)
             } else if x_const == Some(0) {
-                Expr::bin(BinOp::Mul, n_real, Expr::map1("log1p", Expr::neg(p)))?
+                // Guard `log1p(-p)` when runtime `n == 0` so `binomial_lpmf(0 | 0, 1.0) == 0.0`
+                // with exact zero gradient instead of `0 * log(0) = NaN`.
+                let n_is_zero = Expr::bin(BinOp::Eq, n_int, Expr::int(0))?;
+                let safe_q = Expr::map("select", vec![n_is_zero, Expr::real(0.0), p])?;
+                Expr::bin(BinOp::Mul, n_real, Expr::map1("log1p", Expr::neg(safe_q)))?
             } else if x_const.is_some() && x_const == n_const {
                 Expr::bin(BinOp::Mul, n_real, Expr::map1("log", p))?
             } else {
@@ -1071,8 +1083,10 @@ pub(crate) fn lpmf(
             // Exact Stan Math `neg_binomial_2_lpmf.hpp` `include_summand` rules:
             //   inc_mu  = include_summand<propto, T_location>
             //   inc_phi = include_summand<propto, T_precision>
-            //   binomial_coefficient_log(k + phi - 1, k) = lgamma(k + phi) - lgamma(k + 1) - lgamma(phi)
-            //   is included as a whole whenever `inc_phi` is true (keeping `-lgamma(k + 1)`!).
+            //   - `binomial_coefficient_log(k + phi - 1, k)` is included iff `inc_phi`.
+            //   - `phi * log(phi) - phi * log(mu + phi) = -phi * log1p(mu / phi)` is retained
+            //     whenever either `inc_mu` or `inc_phi` holds (matching Stan Math 1-for-1 and
+            //     staying cancellation-free at large `phi`).
             let inc_mu = !unnormalized || mu.depends_on_param();
             let inc_phi = !unnormalized || phi.depends_on_param();
             if !inc_mu && !inc_phi {
@@ -1085,16 +1099,7 @@ pub(crate) fn lpmf(
                 Expr::map1("log1p", Expr::bin(BinOp::Div, mu.clone(), phi.clone())?),
             )?);
             if x_const == Some(0) {
-                if inc_phi {
-                    neg_phi_log1p
-                } else {
-                    // `inc_mu && !inc_phi`: Stan drops `phi * log(phi)`, leaving `-phi * log(mu + phi)`.
-                    Expr::neg(Expr::bin(
-                        BinOp::Mul,
-                        phi.clone(),
-                        Expr::map1("log", Expr::bin(BinOp::Add, mu, phi)?),
-                    )?)
-                }
+                neg_phi_log1p
             } else {
                 let is_zero = Expr::bin(BinOp::Eq, x_int, Expr::int(0))?;
                 let safe_mu = Expr::map("select", vec![is_zero, Expr::real(1.0), mu.clone()])?;
@@ -1125,19 +1130,14 @@ pub(crate) fn lpmf(
                         )?
                     }
                     (true, false) => {
-                        // Stan drops `binom` and `phi * log(phi)`, retains `k * log(mu) - (k + phi) * log(mu + phi)`
-                        // = `-k * log1p(phi / mu) - phi * log(mu + phi)`.
+                        // Stan drops `binom`, retains `k * log(mu) + phi * log(phi) - (k + phi) * log(mu + phi)`
+                        // = `-k * log1p(phi / mu) - phi * log1p(mu / phi)`.
                         let t1 = Expr::neg(Expr::bin(
                             BinOp::Mul,
                             x_real,
-                            Expr::map1("log1p", Expr::bin(BinOp::Div, phi.clone(), safe_mu)?),
+                            Expr::map1("log1p", Expr::bin(BinOp::Div, phi, safe_mu)?),
                         )?);
-                        let t2 = Expr::neg(Expr::bin(
-                            BinOp::Mul,
-                            phi.clone(),
-                            Expr::map1("log", Expr::bin(BinOp::Add, mu, phi)?),
-                        )?);
-                        Expr::bin(BinOp::Add, t1, t2)?
+                        Expr::bin(BinOp::Add, t1, neg_phi_log1p)?
                     }
                     (false, false) => unreachable!("handled above"),
                 }
@@ -1155,7 +1155,9 @@ pub(crate) fn lpmf(
                     "Stan rejects non-positive `phi` in `neg_binomial_2_log`; declare it with `<lower=0>`",
                 ));
             }
-            // Exact Stan Math `neg_binomial_2_log_lpmf.hpp` `include_summand` rules.
+            // Exact Stan Math `neg_binomial_2_log_lpmf.hpp` `include_summand` rules:
+            //   - `binomial_coefficient_log(k + phi - 1, k)` is included iff `inc_phi`.
+            //   - `-phi * log1p_exp(eta - log(phi))` is retained whenever `inc_eta || inc_phi`.
             let inc_eta = !unnormalized || eta.depends_on_param();
             let inc_phi = !unnormalized || phi.depends_on_param();
             if !inc_eta && !inc_phi {
@@ -1172,13 +1174,7 @@ pub(crate) fn lpmf(
                 ),
             )?);
             if x_const == Some(0) {
-                if inc_phi {
-                    neg_phi_sp
-                } else {
-                    // `inc_eta && !inc_phi`: Stan drops `phi * log(phi)`, leaving `-phi * log_add_exp(eta, log(phi))`.
-                    let lse = Expr::map("log_add_exp", vec![eta, log_phi])?;
-                    Expr::neg(Expr::bin(BinOp::Mul, phi, lse)?)
-                }
+                neg_phi_sp
             } else {
                 match (inc_eta, inc_phi) {
                     (true, true) => {
@@ -1200,16 +1196,14 @@ pub(crate) fn lpmf(
                         Expr::bin(BinOp::Add, Expr::bin(BinOp::Add, binom, neg_phi_sp)?, t_k)?
                     }
                     (true, false) => {
-                        // Stan drops `binom` and `phi * log(phi)`, retains `k * eta - (k + phi) * log_add_exp(eta, log(phi))`
-                        // = `-k * log1p_exp(log(phi) - eta) - phi * log_add_exp(eta, log(phi))`.
-                        let lse = Expr::map("log_add_exp", vec![eta.clone(), log_phi.clone()])?;
+                        // Stan drops `binom`, retains `k * eta + phi * log(phi) - (k + phi) * log_add_exp(eta, log(phi))`
+                        // = `-k * log1p_exp(log(phi) - eta) - phi * log1p_exp(eta - log(phi))`.
                         let t1 = Expr::neg(Expr::bin(
                             BinOp::Mul,
                             x_real,
                             Expr::map1("log1p_exp", Expr::bin(BinOp::Sub, log_phi, eta)?),
                         )?);
-                        let t2 = Expr::neg(Expr::bin(BinOp::Mul, phi, lse)?);
-                        Expr::bin(BinOp::Add, t1, t2)?
+                        Expr::bin(BinOp::Add, t1, neg_phi_sp)?
                     }
                     (false, false) => unreachable!("handled above"),
                 }
@@ -1249,11 +1243,57 @@ pub(crate) fn lpmf(
     }
 }
 
+/// Cancellation-free `binomial_coefficient_log(k + phi - 1, k) = lgamma(k + phi) - lgamma(phi) - lgamma(k + 1)`.
+///
+/// At large `phi` (e.g. `phi = 1e16`), `k + phi == phi` in f64 so naive `lgamma(k + phi) - lgamma(phi)`
+/// collapses to `0.0` instead of `k * log(phi)`. When `phi > 1e6 * (k + 1)`, the exact rising-factorial
+/// expansion `k * log(phi) + k*(k - 1)/(2*phi) - k*(k - 1)*(2*k - 1)/(12*phi^2)` has remainder
+/// `< (k/12) * (k/phi)^3 < 1e-19 * k` (below f64 precision) and exact derivative wrt `phi`.
 fn nb2_binom_coeff(k: &Expr, phi: &Expr) -> Res<Expr> {
     let g_k_phi = Expr::map1("lgamma", Expr::bin(BinOp::Add, k.clone(), phi.clone())?);
     let g_k1 = Expr::map1("lgamma", Expr::bin(BinOp::Add, k.clone(), Expr::int(1))?);
     let g_phi = Expr::map1("lgamma", phi.clone());
-    Expr::bin(BinOp::Sub, Expr::bin(BinOp::Sub, g_k_phi, g_k1)?, g_phi)
+    let exact_rising = Expr::bin(BinOp::Sub, g_k_phi, g_phi)?;
+
+    let k_minus_1 = Expr::bin(BinOp::Sub, k.clone(), Expr::real(1.0))?;
+    let k_km1 = Expr::bin(BinOp::Mul, k.clone(), k_minus_1)?;
+    let two_k_m1 = Expr::bin(
+        BinOp::Sub,
+        Expr::bin(BinOp::Mul, Expr::real(2.0), k.clone())?,
+        Expr::real(1.0),
+    )?;
+    let term0 = Expr::bin(BinOp::Mul, k.clone(), Expr::map1("log", phi.clone()))?;
+    let term1 = Expr::bin(
+        BinOp::Div,
+        k_km1.clone(),
+        Expr::bin(BinOp::Mul, Expr::real(2.0), phi.clone())?,
+    )?;
+    let term2 = Expr::bin(
+        BinOp::Div,
+        Expr::bin(BinOp::Mul, k_km1, two_k_m1)?,
+        Expr::bin(
+            BinOp::Mul,
+            Expr::real(12.0),
+            Expr::map1("square", phi.clone()),
+        )?,
+    )?;
+    let asymp_rising = Expr::bin(BinOp::Sub, Expr::bin(BinOp::Add, term0, term1)?, term2)?;
+
+    let is_scalar = k.ty.is_scalar() && phi.ty.is_scalar();
+    let rising = if is_scalar
+        || (asymp_rising.is_defined(Need::Num) && exact_rising.is_defined(Need::Num))
+    {
+        let thresh = Expr::bin(
+            BinOp::Mul,
+            Expr::real(1e6),
+            Expr::bin(BinOp::Add, k.clone(), Expr::real(1.0))?,
+        )?;
+        let use_asymp = Expr::bin(BinOp::Gt, phi.clone(), thresh)?;
+        Expr::map("select", vec![use_asymp, asymp_rising, exact_rising])?
+    } else {
+        exact_rising
+    };
+    Expr::bin(BinOp::Sub, rising, g_k1)
 }
 
 fn const_int_elems(e: &Expr) -> Option<Vec<i32>> {
