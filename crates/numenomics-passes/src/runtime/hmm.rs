@@ -251,10 +251,16 @@ pub(super) fn hmm_forward_val_grad(
         let mut out = [0.0];
         let mut work = vec![0.0; sweeps.n_work()];
         sweeps.forward(&args, &mut out, &mut work);
+        if !out[0].is_finite() {
+            return Err(Outcome::OutsideSupport);
+        }
         sweeps.vjp(&args, &mut work, &[1.0], &mut adjoint);
         out[0]
     } else {
         let log_z = log_sum_exp(&args[..states]);
+        if !log_z.is_finite() {
+            return Err(Outcome::OutsideSupport);
+        }
         for (g, &alpha) in adjoint.iter_mut().zip(&args[..states]) {
             *g = (alpha - log_z).exp();
         }
@@ -371,19 +377,45 @@ fn hmm_forward_val_grad_unscaled_sd(
     Ok(log_z)
 }
 
-fn sample_categorical_log_probs(log_probs: &[f64], rng: &mut Substream) -> usize {
+fn sample_categorical_log_probs(log_probs: &[f64], rng: &mut Substream) -> Result<usize, String> {
+    if log_probs.is_empty() {
+        return Err("cannot sample HMM state from empty log-weights".to_owned());
+    }
+    if log_probs.iter().any(|lp| lp.is_nan()) {
+        return Err("non-finite NaN log-weight during HMM FFBS sampling".to_owned());
+    }
     let max_lp = log_probs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let weights: Vec<f64> = log_probs.iter().map(|&lp| (lp - max_lp).exp()).collect();
+    if !max_lp.is_finite() {
+        return Err("all HMM FFBS log-weights are non-finite (zero posterior support)".to_owned());
+    }
+    let weights: Vec<f64> = log_probs
+        .iter()
+        .map(|&lp| {
+            if lp.is_finite() {
+                (lp - max_lp).exp()
+            } else {
+                0.0
+            }
+        })
+        .collect();
     let total: f64 = weights.iter().sum();
+    if !total.is_finite() || total <= 0.0 {
+        return Err("HMM FFBS weights failed to normalize".to_owned());
+    }
     let target = rng.uniform_f64() * total;
     let mut cdf = 0.0;
+    let mut last_positive = None;
     for (idx, &wt) in weights.iter().enumerate() {
+        if wt <= 0.0 {
+            continue;
+        }
+        last_positive = Some(idx);
         cdf += wt;
-        if target <= cdf {
-            return idx;
+        if target < cdf {
+            return Ok(idx);
         }
     }
-    weights.len().saturating_sub(1)
+    last_positive.ok_or_else(|| "HMM FFBS weights had no positive entry".to_owned())
 }
 
 /// Forward filtering, backward sampling.
@@ -451,7 +483,8 @@ pub(super) fn ffbs_sample_with_scratch(
 
     path.resize(time_len, 0);
     let last_off = (time_len - 1) * states;
-    path[time_len - 1] = sample_categorical_log_probs(&alpha_buf[last_off..last_off + states], rng);
+    path[time_len - 1] =
+        sample_categorical_log_probs(&alpha_buf[last_off..last_off + states], rng)?;
 
     for step in (0..time_len.saturating_sub(1)).rev() {
         let curr_off = step * states;
@@ -460,7 +493,7 @@ pub(super) fn ffbs_sample_with_scratch(
             scratch[prev_s] =
                 alpha_buf[curr_off + prev_s] + log_trans[prev_s * states + next_state];
         }
-        path[step] = sample_categorical_log_probs(scratch, rng);
+        path[step] = sample_categorical_log_probs(scratch, rng)?;
     }
 
     Ok(())
@@ -618,4 +651,77 @@ pub fn hmm_pointwise_deletion_log_lik(
     }
 
     Ok(del_ll)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numenomics_core::rng::PhaseDomain;
+
+    fn make_hmm_block(y: Vec<f64>) -> HmmBlock {
+        let states = 3;
+        HmmBlock {
+            discrete_name: "z".to_owned(),
+            time_len: y.len(),
+            state_count: states,
+            pi_offset: 0,
+            trans_offset: states,
+            mu_offset: states + states * states,
+            sigma: HmmSigmaRef::Data {
+                values: vec![1.0],
+                per_state: false,
+            },
+            sweeps: transition_sweeps(states, &y),
+            y,
+        }
+    }
+
+    #[test]
+    fn sample_categorical_log_probs_rejects_all_neginf_and_skips_zero_weight_slots() {
+        let mut rng = Substream::new(42, PhaseDomain::Production, 0, 0);
+        assert!(sample_categorical_log_probs(&[], &mut rng).is_err());
+        assert!(sample_categorical_log_probs(&[f64::NEG_INFINITY; 3], &mut rng).is_err());
+        assert!(sample_categorical_log_probs(&[0.0, f64::NAN, -1.0], &mut rng).is_err());
+        assert!(sample_categorical_log_probs(&[0.0, f64::INFINITY, -1.0], &mut rng).is_err());
+
+        for seed in 0_u64..64 {
+            let mut s_rng = Substream::new(seed, PhaseDomain::Production, 0, 0);
+            let idx = sample_categorical_log_probs(
+                &[f64::NEG_INFINITY, 0.0, f64::NEG_INFINITY],
+                &mut s_rng,
+            )
+            .expect("single finite weight must succeed");
+            assert_eq!(idx, 1, "must never pick -inf states (0 or 2)");
+        }
+    }
+
+    #[test]
+    fn hmm_zero_density_t1_and_t2_return_outside_support_and_fail_ffbs() {
+        // State vector layout: pi[3], trans[3*3], mu[3]
+        let mut theta = vec![0.0_f64; 3 + 9 + 3];
+        theta[..12].fill(1.0 / 3.0);
+        // Extreme observation forces `-0.5 * z^2 == -inf` for all states (zero posterior density).
+        for y in [vec![1e200], vec![1e200, 1e200]] {
+            let hmm = make_hmm_block(y);
+            let mut g_theta = vec![0.0_f64; theta.len()];
+            let res = hmm_forward_val_grad(&hmm, &theta, &mut g_theta);
+            assert!(
+                matches!(res, Err(Outcome::OutsideSupport)),
+                "T={} zero-density HMM must return OutsideSupport, got {res:?}",
+                hmm.time_len
+            );
+            assert!(
+                g_theta.iter().all(|g| g.is_finite()),
+                "gradient buffer must remain finite on OutsideSupport"
+            );
+
+            let mut rng = Substream::new(7, PhaseDomain::Production, 0, 0);
+            let ffbs_res = ffbs_sample(&hmm, &theta, &mut rng);
+            assert!(
+                ffbs_res.is_err(),
+                "T={} FFBS must fail closed on all -inf weights instead of returning state S-1, got {ffbs_res:?}",
+                hmm.time_len
+            );
+        }
+    }
 }

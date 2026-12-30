@@ -1323,12 +1323,15 @@ struct LowerCtx<'a> {
     unit_u_tensors: BTreeMap<VarId, SymTensor>,
     /// Data variables whose actual bound values were verified strictly positive and finite.
     positive_data_vars: BTreeSet<VarId>,
+    /// `true` when any `| mi(...)`-guarded real data variable contained a non-finite entry.
+    has_mi_nonfinite_data: bool,
     /// `true` when lowering in unconstrained space (Pass 6 bijectors enforce param supports).
     unconstrained: bool,
     always_outside_support: bool,
 }
 
 impl<'a> LowerCtx<'a> {
+    #[allow(clippy::too_many_lines)]
     fn new(
         density: &'a Density<numenomics_model::Constrained>,
         model: &'a Model,
@@ -1339,6 +1342,7 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<Self, String> {
         let mut vars = BTreeMap::new();
         let mut positive_data_vars = BTreeSet::new();
+        let mut has_mi_nonfinite_data = false;
         let mi_guarded = collect_mi_guarded_data_vars(model);
 
         for dv in &density.data_vars {
@@ -1409,8 +1413,11 @@ impl<'a> LowerCtx<'a> {
                             raw.len()
                         ));
                     }
-                    if !mi_guarded.contains(&dv.id) && raw.iter().any(|v| !v.is_finite()) {
-                        return Err(format!("non-finite entry in real data `{}`", dv.name));
+                    if raw.iter().any(|v| !v.is_finite()) {
+                        if !mi_guarded.contains(&dv.id) {
+                            return Err(format!("non-finite entry in real data `{}`", dv.name));
+                        }
+                        has_mi_nonfinite_data = true;
                     }
                     if !raw.is_empty() && raw.iter().all(|v| v.is_finite() && *v > 0.0) {
                         positive_data_vars.insert(dv.id);
@@ -1433,6 +1440,7 @@ impl<'a> LowerCtx<'a> {
             presliced_dims: BTreeMap::new(),
             unit_u_tensors: BTreeMap::new(),
             positive_data_vars,
+            has_mi_nonfinite_data,
             unconstrained,
             always_outside_support: false,
         })
@@ -1944,6 +1952,13 @@ impl<'a> LowerCtx<'a> {
                 .iter()
                 .map(|t| index_broadcast(t, &out_dims, &out_shape, flat))
                 .collect::<Result<_, _>>()?;
+            if self.has_mi_nonfinite_data
+                && elems
+                    .iter()
+                    .any(|x| x.as_const().is_some_and(|c| !c.is_finite()))
+            {
+                return Err(format!("non-finite operand in `{op:?}` from unmasked data"));
+            }
             let e = match op {
                 MapOp::Neg => -elems[0].clone(),
                 MapOp::Exp => elems[0].clone().exp(),
@@ -2575,6 +2590,7 @@ impl<'a> LowerCtx<'a> {
             presliced_dims: child_presliced.clone(),
             unit_u_tensors: remapped_unit_u.clone(),
             positive_data_vars: self.positive_data_vars.clone(),
+            has_mi_nonfinite_data: self.has_mi_nonfinite_data,
             unconstrained: self.unconstrained,
             always_outside_support: false,
         };
@@ -2590,6 +2606,7 @@ impl<'a> LowerCtx<'a> {
             presliced_dims: child_presliced,
             unit_u_tensors: remapped_unit_u,
             positive_data_vars: self.positive_data_vars.clone(),
+            has_mi_nonfinite_data: self.has_mi_nonfinite_data,
             unconstrained: self.unconstrained,
             always_outside_support: false,
         };
@@ -3466,6 +3483,16 @@ impl<'a> LowerCtx<'a> {
         reduce_dims: &[DimId],
     ) -> Result<SymTensor, String> {
         let src = self.lower_expr(arg)?;
+        if self.has_mi_nonfinite_data
+            && src
+                .data
+                .iter()
+                .any(|x| x.as_const().is_some_and(|c| !c.is_finite()))
+        {
+            return Err(format!(
+                "non-finite operand in `{op:?}` reduction from unmasked data"
+            ));
+        }
         let mut red_remaining: Vec<DimId> = reduce_dims.to_vec();
         let mut kept_axes = Vec::new();
         let mut out_dims = Vec::new();
@@ -3594,7 +3621,15 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<SymTensor, String> {
         let mut tensors = Vec::with_capacity(inputs.len());
         for &(eid, _) in inputs {
-            tensors.push(self.lower_expr(eid)?);
+            let t = self.lower_expr(eid)?;
+            if self.has_mi_nonfinite_data
+                && t.data
+                    .iter()
+                    .any(|x| x.as_const().is_some_and(|c| !c.is_finite()))
+            {
+                return Err("non-finite operand in contraction from unmasked data".to_owned());
+            }
+            tensors.push(t);
         }
 
         // Fast BLAS/SIMD path for 2-operand matrix-vector (`[0, 1], [1] -> [0]`)
@@ -4904,6 +4939,7 @@ impl<'a> LowerCtx<'a> {
             presliced_dims: self.presliced_dims.clone(),
             unit_u_tensors: BTreeMap::new(),
             positive_data_vars: self.positive_data_vars.clone(),
+            has_mi_nonfinite_data: self.has_mi_nonfinite_data,
             unconstrained: self.unconstrained,
             always_outside_support: false,
         };
@@ -5165,6 +5201,7 @@ impl<'a> LowerCtx<'a> {
         ))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn lower_factor(&mut self, f: &Factor) -> Result<(), String> {
         let mut plate_lens = Vec::with_capacity(f.plates.len());
         for &p in &f.plates {
@@ -5197,14 +5234,40 @@ impl<'a> LowerCtx<'a> {
                     args,
                     ..
                 } => self.lower_dist_factor(*family, *value, args, f.modifier.as_ref())?,
-                FactorKind::Potential { expr, .. } => {
+                FactorKind::Potential { expr, role, .. } => {
                     if f.modifier.is_some() {
                         return Err(format!(
                             "unexpected modifier on Potential factor {:?}",
                             f.id
                         ));
                     }
+                    let is_observed_mi = matches!(
+                        role,
+                        numenomics_model::PotentialRole::Observed {
+                            is_missing: Some(_),
+                            ..
+                        }
+                    );
+                    if let numenomics_model::PotentialRole::Observed {
+                        is_missing: Some(is_missing),
+                        ..
+                    } = role
+                        && self.eval_static_missing_indicator(*is_missing)?
+                    {
+                        continue;
+                    }
                     let t = self.lower_expr(*expr)?;
+                    if self.has_mi_nonfinite_data
+                        && (t.data.iter().any(expr_contains_nan_const)
+                            || (is_observed_mi
+                                && !t
+                                    .data
+                                    .iter()
+                                    .all(|e| e.as_const() == Some(f64::NEG_INFINITY))
+                                && t.data.iter().any(expr_contains_nonfinite_const)))
+                    {
+                        return Err("non-finite constant in observed potential factor".to_owned());
+                    }
                     let lp = sum_exprs(t.data);
                     if lp
                         .as_const()
@@ -5240,6 +5303,20 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
+    /// Evaluates a static `| mi(...)` missingness indicator, rejecting dynamic or non-finite
+    /// values (such as `NaN` from `0.0 / 0.0`) before converting to `bool`.
+    fn eval_static_missing_indicator(&mut self, is_missing: ExprId) -> Result<bool, String> {
+        let m = self.lower_expr(is_missing)?;
+        let mv = m
+            .as_scalar()?
+            .as_const()
+            .ok_or_else(|| "dynamic `mi(...)` indicator is unsupported".to_owned())?;
+        if !mv.is_finite() {
+            return Err(format!("non-finite `mi(...)` indicator value: {mv}"));
+        }
+        Ok(mv != 0.0)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn lower_dist_factor(
         &mut self,
@@ -5249,32 +5326,32 @@ impl<'a> LowerCtx<'a> {
         modifier: Option<&DistModifier>,
     ) -> Result<(), String> {
         // Handle `| mi(is_missing)` before evaluating `value_expr`.
-        if let Some(is_missing) = modifier.and_then(DistModifier::missing_indicator) {
-            let m = self.lower_expr(is_missing)?;
-            let mv = m
-                .as_scalar()?
-                .as_const()
-                .ok_or_else(|| "dynamic `mi(...)` indicator is unsupported".to_owned())?;
-            if mv != 0.0 {
-                return Ok(());
-            }
+        if let Some(is_missing) = modifier.and_then(DistModifier::missing_indicator)
+            && self.eval_static_missing_indicator(is_missing)?
+        {
+            return Ok(());
         }
 
         let val_t = self.lower_expr(value_expr)?;
-        if val_t
-            .data
-            .iter()
-            .any(|e| e.as_const().is_some_and(|c| !c.is_finite()))
-        {
+        if val_t.data.iter().any(|e| {
+            if self.has_mi_nonfinite_data {
+                expr_contains_nonfinite_const(e)
+            } else {
+                e.as_const().is_some_and(|c| !c.is_finite())
+            }
+        }) {
             return Err("non-finite observed value in distribution factor".to_owned());
         }
         let mut args_t = Vec::with_capacity(arg_exprs.len());
         for &a in arg_exprs {
             let t = self.lower_expr(a)?;
-            if t.data
-                .iter()
-                .any(|e| e.as_const().is_some_and(|c| !c.is_finite()))
-            {
+            if t.data.iter().any(|e| {
+                if self.has_mi_nonfinite_data {
+                    expr_contains_nonfinite_const(e)
+                } else {
+                    e.as_const().is_some_and(|c| !c.is_finite())
+                }
+            }) {
                 return Err("non-finite constant argument in distribution factor".to_owned());
             }
             args_t.push(t);
@@ -6533,13 +6610,67 @@ impl<'a> LowerCtx<'a> {
 
         // --- Small-time branch (u < 0.25): k in -4..=4 reaches < 1e-30 uniformly ---
         let two_u = Expr::c(2.0) * u_small.clone();
-        let inv_2u = two_u.clone().recip();
+        let inv_u = u_small.clone().recip();
         let inv_sqrt_2u = two_u.sqrt().recip();
-        let mu_u = mu.clone() * u_small.clone();
-        let half_mu2_u = Expr::c(0.5) * mu2.clone() * u_small;
-        let tilt_up = mu.clone() * one_minus_w.clone() - half_mu2_u.clone();
-        let tilt_lo = -(mu.clone() * w.clone()) - half_mu2_u.clone();
-        let c_shift = (m_shift.clone() - half_mu2_u).fmin(Expr::c(0.0));
+        let mu_u = mu.clone() * u_small;
+
+        // Exact cancellation-free boundary exponents:
+        //   e_up0 = -(1 - w - mu*u)^2 / (2u) <= 0
+        //   e_lo0 = -(w + mu*u)^2 / (2u) <= 0
+        //   e_lo0 - e_up0 = (0.5 - w - mu*u) / u  (<= -0.5/u when mu*u >= 1 - w)
+        //   e_up0 - e_lo0 = (mu*u + w - 0.5) / u  (<= -0.5/u when mu*u <= -w)
+        // Computing boundary and shifted image exponents directly from factored squared
+        // residuals avoids catastrophic cancellation of `mu*(1-w) - 0.5*mu^2*u - d^2/(2u)`
+        // at tiny `u` and huge `|mu|`.
+        let a_up0 = (one_minus_w.clone() - mu_u.clone()) * inv_sqrt_2u.clone();
+        let a_lo0 = (w.clone() + mu_u.clone()) * inv_sqrt_2u.clone();
+        let e_up0 = -a_up0.square();
+        let e_lo0 = -a_lo0.square();
+        let e_lo_minus_up = (Expr::c(0.5) - w.clone() - mu_u.clone()) * inv_u.clone();
+        let e_up_minus_lo = (mu_u.clone() + w.clone() - Expr::c(0.5)) * inv_u.clone();
+
+        let c_shift_pos = self.cond_or(
+            BranchCmp::Ge,
+            mu_u.clone(),
+            one_minus_w.clone(),
+            e_up0.clone(),
+            Expr::c(0.0),
+        )?;
+        let c_shift = self.cond_or(
+            BranchCmp::Le,
+            mu_u.clone(),
+            -w.clone(),
+            e_lo0.clone(),
+            c_shift_pos,
+        )?;
+        let e_up_shift_pos = self.cond_or(
+            BranchCmp::Ge,
+            mu_u.clone(),
+            one_minus_w.clone(),
+            Expr::c(0.0),
+            e_up0,
+        )?;
+        let e_up_shift = self.cond_or(
+            BranchCmp::Le,
+            mu_u.clone(),
+            -w.clone(),
+            e_up_minus_lo,
+            e_up_shift_pos,
+        )?;
+        let e_lo_shift_pos = self.cond_or(
+            BranchCmp::Ge,
+            mu_u.clone(),
+            one_minus_w.clone(),
+            e_lo_minus_up,
+            e_lo0,
+        )?;
+        let e_lo_shift = self.cond_or(
+            BranchCmp::Le,
+            mu_u.clone(),
+            -w.clone(),
+            Expr::c(0.0),
+            e_lo_shift_pos,
+        )?;
 
         let mut small_terms = Vec::with_capacity(9);
         for k in -4_i32..=4 {
@@ -6548,30 +6679,56 @@ impl<'a> LowerCtx<'a> {
             let d_dir_up = one_minus_w.clone() - Expr::c(two_k);
             let d_dir_lo = -w.clone() - Expr::c(two_k);
             let pref_dir = Expr::c(two_k) * mu.clone();
+            // E1_dir(k) - e_up0 = -(d_dir_up^2 - (1-w)^2) / (2u) = -2k(k - (1-w)) / u <= 0
+            // E0_dir(k) - e_lo0 = -(d_dir_lo^2 - w^2) / (2u)     = -2k(k + w) / u <= 0
+            let delta_e1_dir = if k == 0 {
+                Expr::c(0.0)
+            } else {
+                Expr::c(two_k) * (Expr::c(kf) - one_minus_w.clone()) * inv_u.clone()
+            };
+            let delta_e0_dir = if k == 0 {
+                Expr::c(0.0)
+            } else {
+                Expr::c(two_k) * (Expr::c(kf) + w.clone()) * inv_u.clone()
+            };
             let dir = self.wiener_erfcx_pair_expr(
                 d_dir_up,
                 d_dir_lo,
                 pref_dir,
+                delta_e1_dir,
+                delta_e0_dir,
                 &mu_u,
-                &inv_2u,
                 &inv_sqrt_2u,
-                &tilt_up,
-                &tilt_lo,
+                &e_up_shift,
+                &e_lo_shift,
                 &c_shift,
             )?;
 
             let d_img_up = w.clone() + Expr::c(1.0 - two_k);
             let d_img_lo = w.clone() - Expr::c(two_k);
             let pref_img = Expr::c(2.0) * (Expr::c(kf) - w.clone()) * mu.clone();
+            // E1_img(k) - e_up0 = -(d_img_up^2 - (1-w)^2) / (2u) = -2(k - 1)(k - w) / u <= 0
+            // E0_img(k) - e_lo0 = -(d_img_lo^2 - w^2) / (2u)     = -2k(k - w) / u <= 0
+            let delta_e1_img = if k == 1 {
+                Expr::c(0.0)
+            } else {
+                Expr::c(2.0 * (kf - 1.0)) * (Expr::c(kf) - w.clone()) * inv_u.clone()
+            };
+            let delta_e0_img = if k == 0 {
+                Expr::c(0.0)
+            } else {
+                Expr::c(two_k) * (Expr::c(kf) - w.clone()) * inv_u.clone()
+            };
             let img = self.wiener_erfcx_pair_expr(
                 d_img_up,
                 d_img_lo,
                 pref_img,
+                delta_e1_img,
+                delta_e0_img,
                 &mu_u,
-                &inv_2u,
                 &inv_sqrt_2u,
-                &tilt_up,
-                &tilt_lo,
+                &e_up_shift,
+                &e_lo_shift,
                 &c_shift,
             )?;
 
@@ -6623,20 +6780,23 @@ impl<'a> LowerCtx<'a> {
         d1: Expr,
         d0: Expr,
         pref: Expr,
+        delta_e1: Expr,
+        delta_e0: Expr,
         mu_u: &Expr,
-        inv_2u: &Expr,
         inv_sqrt_2u: &Expr,
-        tilt_up: &Expr,
-        tilt_lo: &Expr,
+        e_up_shift: &Expr,
+        e_lo_shift: &Expr,
         c_shift: &Expr,
     ) -> Result<Expr, String> {
-        let a1 = (d1.clone() - mu_u.clone()) * inv_sqrt_2u.clone();
-        let a0 = (d0.clone() - mu_u.clone()) * inv_sqrt_2u.clone();
-        let e1 = tilt_up.clone() - d1.square() * inv_2u.clone() - c_shift.clone();
-        let e0 = tilt_lo.clone() - d0.square() * inv_2u.clone() - c_shift.clone();
+        let a1 = (d1 - mu_u.clone()) * inv_sqrt_2u.clone();
+        let a0 = (d0 - mu_u.clone()) * inv_sqrt_2u.clone();
+        let e1 = e_up_shift.clone() - delta_e1;
+        let e0 = e_lo_shift.clone() - delta_e0;
 
+        // Match the outer `BranchCmp::Le` (`a1 <= 0.0 -> both_neg`) so `abs_a1 = -a1`
+        // preserves the derivative sign at the exact boundary `a1 == 0.0`.
         let abs_a1 = self.cond_or(
-            BranchCmp::Lt,
+            BranchCmp::Le,
             a1.clone(),
             Expr::c(0.0),
             -a1.clone(),
@@ -6765,6 +6925,9 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<(), String> {
         let final_lp = if let Some(w_expr) = modifier.and_then(DistModifier::weight_expr) {
             let w = self.lower_expr(w_expr)?.as_scalar()?.clone();
+            if self.has_mi_nonfinite_data && expr_contains_nonfinite_const(&w) {
+                return Err("non-finite weight in distribution modifier".to_owned());
+            }
             let lp = self.builder.bind(&lp)?;
             let ninf = Expr::c(f64::NEG_INFINITY);
             // Guard `-inf` ahead of `w * lp` so constant/data `w == 0` cannot fold
@@ -6867,15 +7030,26 @@ impl<'a> LowerCtx<'a> {
         let raw = match (bounds.lo, bounds.hi) {
             (Some(lo_e), None) => {
                 let lo = self.lower_expr(lo_e)?.as_scalar()?.clone();
+                if self.has_mi_nonfinite_data && expr_contains_nonfinite_const(&lo) {
+                    return Err("non-finite censoring/truncation bound in modifier".to_owned());
+                }
                 self.scalar_lccdf_clamped(family, lo, args)?
             }
             (None, Some(hi_e)) => {
                 let hi = self.lower_expr(hi_e)?.as_scalar()?.clone();
+                if self.has_mi_nonfinite_data && expr_contains_nonfinite_const(&hi) {
+                    return Err("non-finite censoring/truncation bound in modifier".to_owned());
+                }
                 self.scalar_lcdf_clamped(family, hi, args)?
             }
             (Some(lo_e), Some(hi_e)) => {
                 let lo = self.lower_expr(lo_e)?.as_scalar()?.clone();
                 let hi = self.lower_expr(hi_e)?.as_scalar()?.clone();
+                if self.has_mi_nonfinite_data
+                    && (expr_contains_nonfinite_const(&lo) || expr_contains_nonfinite_const(&hi))
+                {
+                    return Err("non-finite censoring/truncation bound in modifier".to_owned());
+                }
                 let interval_lp = if matches!(
                     family,
                     DistFamily::Exponential | DistFamily::LogNormal | DistFamily::Weibull
@@ -7568,6 +7742,34 @@ fn capture_expr_slots(groups: &[&[Expr]]) -> (Vec<Expr>, Vec<Vec<Expr>>) {
     (captured, remapped)
 }
 
+fn expr_contains_const_pred(root: &Expr, pred: impl Fn(f64) -> bool) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = vec![root];
+    while let Some(e) = stack.pop() {
+        if !visited.insert(std::ptr::from_ref(e)) {
+            continue;
+        }
+        match e {
+            Expr::Const(c) if pred(*c) => return true,
+            Expr::Const(_) | Expr::Slot(_) | Expr::Hole => {}
+            Expr::Un(_, child) => stack.push(child.as_ref()),
+            Expr::Bin(_, lhs, rhs) => {
+                stack.push(lhs.as_ref());
+                stack.push(rhs.as_ref());
+            }
+        }
+    }
+    false
+}
+
+fn expr_contains_nonfinite_const(root: &Expr) -> bool {
+    expr_contains_const_pred(root, |c| !c.is_finite())
+}
+
+fn expr_contains_nan_const(root: &Expr) -> bool {
+    expr_contains_const_pred(root, f64::is_nan)
+}
+
 #[allow(clippy::too_many_lines)]
 fn collect_mi_guarded_data_vars(model: &Model) -> BTreeSet<VarId> {
     fn collect_all_expr_vars(model: &Model, expr: ExprId, out: &mut BTreeSet<VarId>) {
@@ -7621,32 +7823,6 @@ fn collect_mi_guarded_data_vars(model: &Model) -> BTreeSet<VarId> {
         }
     }
 
-    fn extract_guarded_lhs_var(
-        model: &Model,
-        expr: ExprId,
-        unguarded: &mut BTreeSet<VarId>,
-    ) -> Option<VarId> {
-        let node = model.exprs.get(expr)?;
-        match &node.kind {
-            ExprKind::Atom {
-                atom: Atom::Ref(vid),
-                ..
-            } => model
-                .vars
-                .iter()
-                .any(|v| v.id == *vid && v.kind == VarKind::Data)
-                .then_some(*vid),
-            ExprKind::Gather { source, index, .. } => {
-                collect_all_expr_vars(model, *index, unguarded);
-                extract_guarded_lhs_var(model, *source, unguarded)
-            }
-            _ => {
-                collect_all_expr_vars(model, expr, unguarded);
-                None
-            }
-        }
-    }
-
     let mut guarded_candidates = BTreeSet::new();
     let mut unguarded_uses = BTreeSet::new();
 
@@ -7662,27 +7838,45 @@ fn collect_mi_guarded_data_vars(model: &Model) -> BTreeSet<VarId> {
         collect_all_expr_vars(model, emit.expr, &mut unguarded_uses);
     }
     for f in &model.factors {
-        if let Some(modifier) = &f.modifier {
-            for e in modifier.exprs() {
-                collect_all_expr_vars(model, e, &mut unguarded_uses);
-            }
-        }
-        let has_mi = f
+        let mi_expr = f
             .modifier
             .as_ref()
-            .and_then(DistModifier::missing_indicator)
-            .is_some();
+            .and_then(DistModifier::missing_indicator);
+        let has_mi = mi_expr.is_some();
+        if let Some(modifier) = &f.modifier {
+            if let Some(mi) = mi_expr {
+                collect_all_expr_vars(model, mi, &mut unguarded_uses);
+                if let Some(w) = modifier.weight_expr() {
+                    collect_all_expr_vars(model, w, &mut guarded_candidates);
+                }
+                if let Some(b) = modifier.cens_bounds() {
+                    for e in b.exprs() {
+                        collect_all_expr_vars(model, e, &mut guarded_candidates);
+                    }
+                }
+                if let Some(b) = modifier.trunc_bounds() {
+                    for e in b.exprs() {
+                        collect_all_expr_vars(model, e, &mut guarded_candidates);
+                    }
+                }
+            } else {
+                for e in modifier.exprs() {
+                    collect_all_expr_vars(model, e, &mut unguarded_uses);
+                }
+            }
+        }
         match &f.kind {
             FactorKind::Dist { value, args, .. } => {
                 if has_mi {
-                    if let Some(vid) = extract_guarded_lhs_var(model, *value, &mut unguarded_uses) {
-                        guarded_candidates.insert(vid);
+                    collect_all_expr_vars(model, *value, &mut guarded_candidates);
+                    for &a in args {
+                        collect_all_expr_vars(model, a, &mut guarded_candidates);
                     }
                 } else {
                     collect_all_expr_vars(model, *value, &mut unguarded_uses);
-                }
-                for &a in args {
-                    collect_all_expr_vars(model, a, &mut unguarded_uses);
+                    for &a in args {
+                        collect_all_expr_vars(model, a, &mut unguarded_uses);
+                    }
                 }
             }
             FactorKind::LogQuad {
@@ -7707,31 +7901,51 @@ fn collect_mi_guarded_data_vars(model: &Model) -> BTreeSet<VarId> {
                 unguarded_uses.extend(finite_vars.iter().copied());
                 collect_all_expr_vars(model, *logits, &mut unguarded_uses);
             }
-            FactorKind::Potential { expr, scope, role } => {
-                unguarded_uses.extend(scope.iter().copied());
-                collect_all_expr_vars(model, *expr, &mut unguarded_uses);
-                match role {
-                    numenomics_model::PotentialRole::FlatPrior { target }
-                    | numenomics_model::PotentialRole::Prior { target, .. } => {
-                        unguarded_uses.insert(*target);
+            FactorKind::Potential { expr, scope, role } => match role {
+                numenomics_model::PotentialRole::Observed {
+                    is_missing: Some(m),
+                    value,
+                } => {
+                    collect_all_expr_vars(model, *m, &mut unguarded_uses);
+                    guarded_candidates.extend(scope.iter().copied());
+                    collect_all_expr_vars(model, *expr, &mut guarded_candidates);
+                    if let Some(v) = value {
+                        collect_all_expr_vars(model, *v, &mut guarded_candidates);
                     }
-                    numenomics_model::PotentialRole::Observed { is_missing, value } => {
-                        if let Some(m) = is_missing {
-                            collect_all_expr_vars(model, *m, &mut unguarded_uses);
-                        }
-                        if let Some(v) = value {
-                            collect_all_expr_vars(model, *v, &mut unguarded_uses);
-                        }
-                    }
-                    numenomics_model::PotentialRole::Raw => {}
                 }
-            }
+                numenomics_model::PotentialRole::FlatPrior { target }
+                | numenomics_model::PotentialRole::Prior { target, .. } => {
+                    unguarded_uses.extend(scope.iter().copied());
+                    collect_all_expr_vars(model, *expr, &mut unguarded_uses);
+                    unguarded_uses.insert(*target);
+                }
+                numenomics_model::PotentialRole::Observed {
+                    is_missing: None,
+                    value,
+                } => {
+                    unguarded_uses.extend(scope.iter().copied());
+                    collect_all_expr_vars(model, *expr, &mut unguarded_uses);
+                    if let Some(v) = value {
+                        collect_all_expr_vars(model, *v, &mut unguarded_uses);
+                    }
+                }
+                numenomics_model::PotentialRole::Raw => {
+                    unguarded_uses.extend(scope.iter().copied());
+                    collect_all_expr_vars(model, *expr, &mut unguarded_uses);
+                }
+            },
         }
     }
 
+    let data_var_ids: BTreeSet<VarId> = model
+        .vars
+        .iter()
+        .filter(|v| v.kind == VarKind::Data)
+        .map(|v| v.id)
+        .collect();
     guarded_candidates
         .into_iter()
-        .filter(|vid| !unguarded_uses.contains(vid))
+        .filter(|vid| data_var_ids.contains(vid) && !unguarded_uses.contains(vid))
         .collect()
 }
 
@@ -7813,15 +8027,10 @@ impl LowerCtx<'_> {
                 self.plate_indices.insert(obs_plate, i);
                 // CRITICAL SOUNDNESS: evaluate `| mi(mask)` FIRST and skip missing entries
                 // before ever touching `y_raw[i]` (which may be `NaN`!).
-                if let Some(mask_expr) = obs.missing_mask {
-                    let m = self.lower_expr(mask_expr)?;
-                    let mv = m
-                        .as_scalar()?
-                        .as_const()
-                        .ok_or_else(|| "dynamic `mi(...)` indicator is unsupported".to_owned())?;
-                    if mv != 0.0 {
-                        continue;
-                    }
+                if let Some(mask_expr) = obs.missing_mask
+                    && self.eval_static_missing_indicator(mask_expr)?
+                {
+                    continue;
                 }
 
                 let yi = y_raw[i];
@@ -7850,6 +8059,16 @@ impl LowerCtx<'_> {
                 {
                     return Err(format!(
                         "observation sd must be strictly positive and finite, got {c}"
+                    ));
+                }
+                if self.has_mi_nonfinite_data
+                    && (expr_contains_nonfinite_const(&offset_expr)
+                        || expr_contains_nonfinite_const(&slope_expr)
+                        || expr_contains_nonfinite_const(&scale_expr))
+                {
+                    return Err(format!(
+                        "non-finite predictor/scale for `{}` at unmasked index {i}",
+                        obs.obs_var_name
                     ));
                 }
                 per_group[g].push(MultiObsTermExprs {

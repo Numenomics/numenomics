@@ -405,84 +405,78 @@ pub fn wiener_log_survival_small_time<T: Real>(u: &T, w: &T, mu: &T) -> IrResult
     // Check whether the k = 0 direct term straddles z = 0 (mean trajectory w + mu*u in (0, 1)).
     let straddles_k0 = !T::is_enclosure() && (-w_v < mu_u_v && mu_u_v < 1.0 - w_v);
 
-    // Pre-pass in plain f64 to find the exact maximum exponent `c_shift <= 0` so that every
-    // shifted exponential in the sum lies in (0, 1] with zero overflow and zero underflow.
-    // Because `ln(sum s_i exp(E_i)) = c_shift + ln(sum s_i exp(E_i - c_shift))` is algebraically
-    // independent of `c_shift`, treating `c_shift` as a constant preserves exact 1st and 2nd
-    // derivatives.
-    let c_shift = if straddles_k0 {
-        0.0
-    } else {
-        let half_mu2_u_v = 0.5 * mu_v * mu_v * u_v;
-        let tilt_up_v = mu_v * (1.0 - w_v) - half_mu2_u_v;
-        let tilt_lo_v = -mu_v * w_v - half_mu2_u_v;
-        let inv_2u_v = 0.5 / u_v;
-        let mut e_max = f64::NEG_INFINITY;
-        for k in -max_k..=max_k {
-            let kf = f64::from(k);
-            let d_dir_up = 1.0 - w_v - 2.0 * kf;
-            let d_dir_lo = -w_v - 2.0 * kf;
-            e_max = e_max
-                .max(tilt_up_v - d_dir_up * d_dir_up * inv_2u_v)
-                .max(tilt_lo_v - d_dir_lo * d_dir_lo * inv_2u_v);
-            if d_dir_lo < mu_u_v && mu_u_v < d_dir_up {
-                e_max = e_max.max(2.0 * kf * mu_v);
-            }
-            let d_img_up = 1.0 + w_v - 2.0 * kf;
-            let d_img_lo = w_v - 2.0 * kf;
-            e_max = e_max
-                .max(tilt_up_v - d_img_up * d_img_up * inv_2u_v)
-                .max(tilt_lo_v - d_img_lo * d_img_lo * inv_2u_v);
-            if d_img_lo < mu_u_v && mu_u_v < d_img_up {
-                e_max = e_max.max(2.0 * (kf - w_v) * mu_v);
-            }
-        }
-        e_max.min(0.0)
-    };
-
+    // Exact cancellation-free boundary exponents:
+    //   e_up0 = -(1 - w - mu*u)^2 / (2u) <= 0
+    //   e_lo0 = -(w + mu*u)^2 / (2u) <= 0
+    //   e_lo0 - e_up0 = (0.5 - w - mu*u) / u
+    //   e_up0 - e_lo0 = (mu*u + w - 0.5) / u
+    // Compute `inv_sqrt_2u` once and set the dominant shifted exponent to exact `0` in its
+    // winning branch rather than subtracting `e - c_shift`, eliminating 1-ULP cancellation
+    // spikes while preserving exact derivatives of all orders (`Dual`, `Jet2`) and tight
+    // `Interval` enclosures.
+    let one_minus_w_v = 1.0 - w_v;
     let two_u = u.scale(2.0);
-    let inv_2u = two_u.recip();
+    let inv_u = u.recip();
     let inv_sqrt_2u = two_u.sqrt().recip();
     let mu_u = mu.clone() * u.clone();
-    let half_mu2_u = mu.sq() * u.scale(0.5);
     let one_minus_w = T::cst(1.0) - w.clone();
-    let tilt_up = mu.clone() * one_minus_w.clone() - half_mu2_u.clone();
-    let tilt_lo = -(mu.clone() * w.clone()) - half_mu2_u;
+    let a_up0 = (one_minus_w.clone() - mu_u.clone()) * inv_sqrt_2u.clone();
+    let a_lo0 = (w.clone() + mu_u.clone()) * inv_sqrt_2u.clone();
+    let e_up0 = -a_up0.sq();
+    let e_lo0 = -a_lo0.sq();
+    let (c_shift, e_up_shift, e_lo_shift) =
+        if straddles_k0 || (-w_v < mu_u_v && mu_u_v < one_minus_w_v) {
+            (T::cst(0.0), e_up0, e_lo0)
+        } else if mu_u_v >= one_minus_w_v {
+            (
+                e_up0,
+                T::cst(0.0),
+                (T::cst(0.5) - w.clone() - mu_u.clone()) * inv_u.clone(),
+            )
+        } else {
+            (
+                e_lo0,
+                (mu_u.clone() + w.clone() - T::cst(0.5)) * inv_u.clone(),
+                T::cst(0.0),
+            )
+        };
 
     // Evaluates `exp(pref - c_shift) * (Phi((d1 - mu*u)/sqrt(u)) - Phi((d0 - mu*u)/sqrt(u)))`
     // using the exact k-independent erfcx factorization. When `skip_unit` is true, omits the
     // leading `+1` from the k = 0 direct straddling term so the caller can use `ln_1p`.
-    let eval_pair = |d1: T, d0: T, pref: T, skip_unit: bool| -> IrResult<T> {
-        let a1 = (d1.clone() - mu_u.clone()) * inv_sqrt_2u.clone();
-        let a0 = (d0.clone() - mu_u.clone()) * inv_sqrt_2u.clone();
-        if T::is_enclosure()
-            && ((a1.lower() < 0.0 && a1.upper() > 0.0) || (a0.lower() < 0.0 && a0.upper() > 0.0))
-        {
-            return Err(invalid(
-                "small-time Wiener survival interval straddles erfcx sign boundary",
-            ));
-        }
-        let e1 = tilt_up.clone() - d1.sq() * inv_2u.clone() - T::cst(c_shift);
-        let e0 = tilt_lo.clone() - d0.sq() * inv_2u.clone() - T::cst(c_shift);
-        if a1.value() <= 0.0 {
-            let t1 = (e1.exp() * (-a1).erfcx_nonneg()).scale(0.5);
-            let t0 = (e0.exp() * (-a0).erfcx_nonneg()).scale(0.5);
-            Ok(t1 - t0)
-        } else if a0.value() >= 0.0 {
-            let t0 = (e0.exp() * a0.erfcx_nonneg()).scale(0.5);
-            let t1 = (e1.exp() * a1.erfcx_nonneg()).scale(0.5);
-            Ok(t0 - t1)
-        } else {
-            let t1 = (e1.exp() * a1.erfcx_nonneg()).scale(0.5);
-            let t0 = (e0.exp() * (-a0).erfcx_nonneg()).scale(0.5);
-            if skip_unit {
-                Ok(-(t1 + t0))
-            } else {
-                let unit = (pref - T::cst(c_shift)).exp();
-                Ok(unit - t1 - t0)
+    let eval_pair =
+        |d1: T, d0: T, pref: T, delta_e1: T, delta_e0: T, skip_unit: bool| -> IrResult<T> {
+            let a1 = (d1 - mu_u.clone()) * inv_sqrt_2u.clone();
+            let a0 = (d0 - mu_u.clone()) * inv_sqrt_2u.clone();
+            if T::is_enclosure()
+                && ((a1.lower() < 0.0 && a1.upper() > 0.0)
+                    || (a0.lower() < 0.0 && a0.upper() > 0.0))
+            {
+                return Err(invalid(
+                    "small-time Wiener survival interval straddles erfcx sign boundary",
+                ));
             }
-        }
-    };
+            let e1 = e_up_shift.clone() - delta_e1;
+            let e0 = e_lo_shift.clone() - delta_e0;
+            if a1.value() <= 0.0 {
+                let t1 = (e1.exp() * (-a1).erfcx_nonneg()).scale(0.5);
+                let t0 = (e0.exp() * (-a0).erfcx_nonneg()).scale(0.5);
+                Ok(t1 - t0)
+            } else if a0.value() >= 0.0 {
+                let t0 = (e0.exp() * a0.erfcx_nonneg()).scale(0.5);
+                let t1 = (e1.exp() * a1.erfcx_nonneg()).scale(0.5);
+                Ok(t0 - t1)
+            } else {
+                let t1 = (e1.exp() * a1.erfcx_nonneg()).scale(0.5);
+                let t0 = (e0.exp() * (-a0).erfcx_nonneg()).scale(0.5);
+                if skip_unit {
+                    Ok(-(t1 + t0))
+                } else {
+                    let unit = (pref - c_shift.clone()).exp();
+                    Ok(unit - t1 - t0)
+                }
+            }
+        };
 
     let mut acc = T::cst(0.0);
     for k in -max_k..=max_k {
@@ -491,13 +485,47 @@ pub fn wiener_log_survival_small_time<T: Real>(u: &T, w: &T, mu: &T) -> IrResult
         let d_dir_up = one_minus_w.add_f(-two_k);
         let d_dir_lo = (-w.clone()).add_f(-two_k);
         let pref_dir = mu.scale(two_k);
+        let delta_e1_dir = if k == 0 {
+            T::cst(0.0)
+        } else {
+            (T::cst(kf) - one_minus_w.clone()).scale(two_k) * inv_u.clone()
+        };
+        let delta_e0_dir = if k == 0 {
+            T::cst(0.0)
+        } else {
+            (T::cst(kf) + w.clone()).scale(two_k) * inv_u.clone()
+        };
         let skip_unit = straddles_k0 && k == 0;
-        let dir = eval_pair(d_dir_up, d_dir_lo, pref_dir, skip_unit)?;
+        let dir = eval_pair(
+            d_dir_up,
+            d_dir_lo,
+            pref_dir,
+            delta_e1_dir,
+            delta_e0_dir,
+            skip_unit,
+        )?;
 
         let d_img_up = w.add_f(1.0 - two_k);
         let d_img_lo = w.add_f(-two_k);
         let pref_img = (T::cst(kf) - w.clone()) * mu.scale(2.0);
-        let img = eval_pair(d_img_up, d_img_lo, pref_img, false)?;
+        let delta_e1_img = if k == 1 {
+            T::cst(0.0)
+        } else {
+            (T::cst(kf) - w.clone()).scale(2.0 * (kf - 1.0)) * inv_u.clone()
+        };
+        let delta_e0_img = if k == 0 {
+            T::cst(0.0)
+        } else {
+            (T::cst(kf) - w.clone()).scale(two_k) * inv_u.clone()
+        };
+        let img = eval_pair(
+            d_img_up,
+            d_img_lo,
+            pref_img,
+            delta_e1_img,
+            delta_e0_img,
+            false,
+        )?;
 
         acc = acc + (dir - img);
     }
@@ -505,7 +533,7 @@ pub fn wiener_log_survival_small_time<T: Real>(u: &T, w: &T, mu: &T) -> IrResult
     if straddles_k0 {
         Ok(acc.ln_1p())
     } else {
-        Ok(T::cst(c_shift) + acc.ln())
+        Ok(c_shift + acc.ln())
     }
 }
 
@@ -1410,5 +1438,88 @@ mod tests {
         assert!(wiener_lccdf(0.5, 1.0, 0.1, 0.0, 1.0).is_nan());
         assert!(wiener_lccdf(0.5, 1.0, 0.1, 1.0, 1.0).is_nan());
         assert!(wiener_lccdf(0.5, 1.0, 0.1, 0.5, f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn wiener_lccdf_binary64_1ulp_cancellation_regressions() {
+        use crate::interval::Interval;
+        use crate::scalar::{Dual, Jet2};
+
+        // Astra R2 non-straddling 1-ULP case (mu*u = 1.25 > 0.5): previously overflowed because
+        // `c_shift` used `sqrt(0.5 / u)` while `e_up0` used `1 / sqrt(2 * u)`.
+        let u = 1.8e-22_f64;
+        let w = 0.5_f64;
+        let mu = 6.944_444_444_444_444e21_f64;
+        let val = wiener_log_survival_small_time(&u, &w, &mu).expect("f64 eval");
+        let expected_dominant = -((1.0 - w - mu * u) / (2.0 * u).sqrt()).powi(2);
+        assert!(
+            val.is_finite() && val < 0.0 && (val - expected_dominant).abs() < 1e6,
+            "unexpected f64 value at u={u:e}, mu={mu:e}: val={val} expected~{expected_dominant}"
+        );
+
+        let dual_u = wiener_log_survival_small_time(
+            &Dual::seed(u, 1.0),
+            &Dual::constant(w),
+            &Dual::constant(mu),
+        )
+        .expect("Dual u");
+        assert!(dual_u.v.is_finite() && dual_u.d.is_finite());
+        assert_eq!(dual_u.v, val);
+
+        let jet_mu = wiener_log_survival_small_time(
+            &Jet2::constant(u),
+            &Jet2::constant(w),
+            &Jet2::seed(mu, 1.0),
+        )
+        .expect("Jet2 mu");
+        assert!(jet_mu.v.is_finite() && jet_mu.d.is_finite() && jet_mu.dd.is_finite());
+        assert_eq!(jet_mu.v, val);
+
+        // Enclosure over a tight box strictly in the mu*u > 1 - w region must stay finite
+        // and soundly enclose the point value.
+        let iv = wiener_log_survival_small_time(
+            &Interval {
+                lo: u * (1.0 - 1e-12),
+                hi: u * (1.0 + 1e-12),
+            },
+            &Interval { lo: w, hi: w },
+            &Interval {
+                lo: mu * (1.0 - 1e-12),
+                hi: mu * (1.0 + 1e-12),
+            },
+        )
+        .expect("Interval enclosure");
+        assert!(
+            iv.lo.is_finite() && iv.hi.is_finite() && iv.lo <= val && val <= iv.hi,
+            "enclosure [{}, {}] failed to bound {val}",
+            iv.lo,
+            iv.hi
+        );
+
+        // Also cover Astra R1 boundary/straddle points in f64, Dual, and Jet2.
+        for (u_r1, mu_r1) in [
+            (7e-23_f64, 7.142_857_142_857_143e21_f64),
+            (3e-23_f64, 1.666_666_666_666_666_4e22_f64),
+        ] {
+            let v = wiener_log_survival_small_time(&u_r1, &w, &mu_r1).expect("R1 f64");
+            assert!(
+                v.is_finite() && (v - (-std::f64::consts::LN_2)).abs() < 1e-4,
+                "R1 f64 mismatch at u={u_r1:e}, mu={mu_r1:e}: {v}"
+            );
+            let d = wiener_log_survival_small_time(
+                &Dual::constant(u_r1),
+                &Dual::constant(w),
+                &Dual::seed(mu_r1, 1.0),
+            )
+            .expect("R1 Dual");
+            assert!(d.v.is_finite() && d.d.is_finite());
+            let j = wiener_log_survival_small_time(
+                &Jet2::constant(u_r1),
+                &Jet2::constant(w),
+                &Jet2::seed(mu_r1, 1.0),
+            )
+            .expect("R1 Jet2");
+            assert!(j.v.is_finite() && j.d.is_finite() && j.dd.is_finite());
+        }
     }
 }

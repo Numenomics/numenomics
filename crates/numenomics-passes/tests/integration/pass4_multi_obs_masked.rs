@@ -652,3 +652,189 @@ model mi_pred_b[N](xm: real[N], ms: bool[N], y: real[N]) {
         Outcome::Finite(v) if v.is_finite()
     ));
 }
+
+#[test]
+fn masked_sigma_and_predictor_nan_bind_parity() {
+    use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
+
+    let reg = ModuleRegistry::new();
+    let src_dist = r"
+model masked_pred_sigma[N](y: real[N], x: real[N], sig: real[N], miss: bool[N]) {
+    beta ~ normal(0.0, 2.0)
+    plate i in N {
+        observe y[i] ~ normal(beta * x[i], sig[i]) | mi(miss[i])
+    }
+}
+";
+    let model = compile_source(src_dist, &reg, None).expect("compile masked_pred_sigma");
+    let bound = BoundData::new()
+        .with_dim("N", 3)
+        .with_reals("y", vec![1.2, f64::NAN, -0.4])
+        .with_reals("x", vec![0.5, f64::NAN, 1.5])
+        .with_reals("sig", vec![0.8, f64::NAN, 0.6])
+        .with_ints("miss", vec![0, 1, 0]);
+    let data = DataEnv::new()
+        .with_dim("N", 3)
+        .with_reals("y", vec![1.2, f64::NAN, -0.4])
+        .with_reals("x", vec![0.5, f64::NAN, 1.5])
+        .with_reals("sig", vec![0.8, f64::NAN, 0.6])
+        .with_bools("miss", &[false, true, false]);
+    let post = ReducedPosterior::bind(
+        compile_plan(&model, CompileOptions::default()).expect("plan"),
+        &bound,
+    )
+    .expect("masked NaN in y/x/sig must bind cleanly");
+    let mut g = [0.0];
+    let Outcome::Finite(lp_compiled) = post.evaluator().value_grad(&[0.35], &mut g) else {
+        panic!("expected finite compiled lp for masked_pred_sigma");
+    };
+    let Outcome::Finite(lp_ref) = RefInterpreter::new(&model)
+        .eval_log_density(&data, &ParamEnv::new().with_real("beta", 0.35))
+    else {
+        panic!("expected finite ref lp for masked_pred_sigma");
+    };
+    assert!(
+        (lp_compiled - lp_ref).abs() < 1e-11,
+        "lp_compiled={lp_compiled} lp_ref={lp_ref}"
+    );
+
+    // Unmasked NaN in predictor x or sigma must still fail bind.
+    for (field, vals) in [
+        ("x", vec![f64::NAN, f64::NAN, 1.5]),
+        ("sig", vec![f64::NAN, f64::NAN, 0.6]),
+    ] {
+        let mut bad = bound.clone();
+        bad.reals.insert(field.to_owned(), vals);
+        assert!(
+            ReducedPosterior::bind(
+                compile_plan(&model, CompileOptions::default()).expect("plan"),
+                &bad,
+            )
+            .is_err(),
+            "unmasked NaN in `{field}` must fail bind"
+        );
+    }
+}
+
+#[test]
+fn masked_custom_dist_nan_bind_parity() {
+    use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
+
+    let reg = ModuleRegistry::new();
+    let src_custom = r"
+dist custom_norm(mu: real, s: real) |val| {
+    -0.5 * ((val - mu) / s)^2 - log(s)
+}
+model masked_custom_dist[N](y: real[N], x: real[N], sig: real[N], miss: bool[N]) {
+    beta ~ normal(0.0, 2.0)
+    plate i in N {
+        observe y[i] ~ custom_norm(beta * x[i], sig[i]) | mi(miss[i])
+    }
+}
+";
+    let model = compile_source(src_custom, &reg, Some("masked_custom_dist")).expect("compile");
+    let bound = BoundData::new()
+        .with_dim("N", 3)
+        .with_reals("y", vec![1.2, f64::NAN, -0.4])
+        .with_reals("x", vec![0.5, f64::NAN, 1.5])
+        .with_reals("sig", vec![0.8, f64::NAN, 0.6])
+        .with_ints("miss", vec![0, 1, 0]);
+    let data = DataEnv::new()
+        .with_dim("N", 3)
+        .with_reals("y", vec![1.2, f64::NAN, -0.4])
+        .with_reals("x", vec![0.5, f64::NAN, 1.5])
+        .with_reals("sig", vec![0.8, f64::NAN, 0.6])
+        .with_bools("miss", &[false, true, false]);
+    let post = ReducedPosterior::bind(
+        compile_plan(&model, CompileOptions::default()).expect("plan"),
+        &bound,
+    )
+    .expect("masked NaN in custom dist y/x/sig must bind cleanly");
+    let mut g = [0.0];
+    let Outcome::Finite(lp_compiled) = post.evaluator().value_grad(&[0.35], &mut g) else {
+        panic!("expected finite compiled lp for masked_custom_dist");
+    };
+    let Outcome::Finite(lp_ref) = RefInterpreter::new(&model)
+        .eval_log_density(&data, &ParamEnv::new().with_real("beta", 0.35))
+    else {
+        panic!("expected finite ref lp for masked_custom_dist");
+    };
+    assert!(
+        (lp_compiled - lp_ref).abs() < 1e-11,
+        "lp_compiled={lp_compiled} lp_ref={lp_ref}"
+    );
+
+    let mut bad = bound;
+    bad.reals
+        .insert("x".to_owned(), vec![f64::NAN, f64::NAN, 1.5]);
+    assert!(
+        ReducedPosterior::bind(
+            compile_plan(&model, CompileOptions::default()).expect("plan"),
+            &bad,
+        )
+        .is_err(),
+        "unmasked NaN in custom dist predictor must fail bind"
+    );
+}
+
+#[test]
+fn nan_computed_missingness_indicator_fails_bind_instead_of_dropping() {
+    let reg = ModuleRegistry::new();
+    let cases = [
+        (
+            "nan_mi_dist",
+            r"
+model nan_mi_dist[N](y: real[N], a: real[N], b: real[N]) {
+    mu ~ normal(0.0, 2.0)
+    plate i in N {
+        observe y[i] ~ normal(mu, 1.0) | mi((a[i] / b[i]) > 0.0)
+    }
+}
+",
+        ),
+        (
+            "nan_mi_custom_dist",
+            r"
+dist custom_norm(mu: real, s: real) |val| {
+    -0.5 * ((val - mu) / s)^2 - log(s)
+}
+model nan_mi_custom_dist[N](y: real[N], a: real[N], b: real[N]) {
+    mu ~ normal(0.0, 2.0)
+    plate i in N {
+        observe y[i] ~ custom_norm(mu, 1.0) | mi((a[i] / b[i]) > 0.0)
+    }
+}
+",
+        ),
+        (
+            "nan_mi_multi_obs",
+            r"
+model nan_mi_multi_obs[N](y: real[N], a: real[N], b: real[N]) {
+    mu ~ normal(0.0, 2.0)
+    plate i in N {
+        x[i] ~ normal(mu, 1.0)
+        observe y[i] ~ normal(x[i], 1.0) | mi((a[i] / b[i]) > 0.0)
+    }
+}
+",
+        ),
+    ];
+
+    let bound = BoundData::new()
+        .with_dim("N", 1)
+        .with_reals("y", vec![1.0])
+        .with_reals("a", vec![0.0])
+        .with_reals("b", vec![0.0]);
+
+    for (name, src) in cases {
+        let model = compile_source(src, &reg, Some(name)).expect("compile");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        let err = ReducedPosterior::bind(plan, &bound).expect_err(&format!(
+            "`{name}`: NaN missingness indicator `(0/0) > 0` must fail bind instead of silently dropping"
+        ));
+        assert!(
+            err.contains("non-finite"),
+            "`{name}`: expected non-finite mi(...) error, got: {err}"
+        );
+    }
+}

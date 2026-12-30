@@ -382,18 +382,45 @@ pub fn sample_conditional(
                 j.vals[encode(&full, &j.cards)]
             })
             .collect();
+        if logits.is_empty() || logits.iter().any(|l| l.is_nan()) {
+            return Err(IrError::InvalidGraph(format!(
+                "discrete conditional sampling for `{}` encountered empty or NaN logits",
+                spec.names.get(x).map_or("?", String::as_str)
+            )));
+        }
         let lse = special::log_sum_exp(&logits);
+        if !lse.is_finite() {
+            return Err(IrError::InvalidGraph(format!(
+                "discrete conditional sampling for `{}` has zero posterior support (all -inf/non-finite logits)",
+                spec.names.get(x).map_or("?", String::as_str)
+            )));
+        }
         let u = rng.uniform_f64();
         let mut acc = 0.0;
-        let mut pick = logits.len() - 1;
-        for (i, l) in logits.iter().enumerate() {
-            acc += (l - lse).exp();
+        let mut last_positive = None;
+        let mut pick = None;
+        for (i, &l) in logits.iter().enumerate() {
+            if !l.is_finite() {
+                continue;
+            }
+            let p = (l - lse).exp();
+            if p <= 0.0 {
+                continue;
+            }
+            last_positive = Some(i);
+            acc += p;
             if u < acc {
-                pick = i;
+                pick = Some(i);
                 break;
             }
         }
-        value[x] = Some(pick);
+        let chosen = pick.or(last_positive).ok_or_else(|| {
+            IrError::InvalidGraph(format!(
+                "discrete conditional sampling for `{}` had no positive-weight state",
+                spec.names.get(x).map_or("?", String::as_str)
+            ))
+        })?;
+        value[x] = Some(chosen);
     }
     Ok(value
         .iter()
@@ -626,4 +653,73 @@ pub fn max_clique_states(cards: &[usize], scopes: &[Vec<usize>], order: &[usize]
         pots.push(u);
     }
     worst
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{Expr, LocalTape, TableSpec};
+    use numenomics_core::rng::PhaseDomain;
+
+    struct EmptySrc;
+    impl SlotSource<f64> for EmptySrc {
+        fn slot(&self, _s: usize) -> f64 {
+            0.0
+        }
+        fn disc(&self, _s: usize) -> i64 {
+            0
+        }
+    }
+
+    fn single_var_spec(logits: &[f64]) -> DiscreteMarginalSpec {
+        let mut tape = LocalTape::new();
+        let exprs: Vec<Expr> = logits.iter().map(|&v| Expr::c(v)).collect();
+        let args = tape.push_exprs(&exprs);
+        let table = FactorNode {
+            label: "t".to_owned(),
+            kind: FactorKind::FiniteDiscreteTable(Box::new(TableSpec {
+                vars: vec![0],
+                cards: vec![logits.len()],
+                los: vec![10],
+            })),
+            tape,
+            args,
+            slots: Vec::new(),
+            scope: Vec::new(),
+        };
+        DiscreteMarginalSpec {
+            tables: vec![table],
+            cards: vec![logits.len()],
+            los: vec![10],
+            order: vec![0],
+            names: vec!["z".to_owned()],
+        }
+    }
+
+    #[test]
+    fn sample_conditional_rejects_all_neginf_and_never_picks_neginf_state() {
+        let all_neginf = single_var_spec(&[f64::NEG_INFINITY; 3]);
+        let mut rng = Substream::new(1, PhaseDomain::Production, 0, 0);
+        assert!(
+            matches!(
+                sample_conditional(&all_neginf, &EmptySrc, &mut rng),
+                Err(IrError::InvalidGraph(_))
+            ),
+            "all -inf logits must fail closed instead of silently picking S-1"
+        );
+
+        let with_nan = single_var_spec(&[0.0, f64::NAN, -1.0]);
+        assert!(matches!(
+            sample_conditional(&with_nan, &EmptySrc, &mut rng),
+            Err(IrError::InvalidGraph(_))
+        ));
+
+        let single_support = single_var_spec(&[f64::NEG_INFINITY, 0.0, f64::NEG_INFINITY]);
+        for seed in 0_u64..64 {
+            let mut s_rng = Substream::new(seed, PhaseDomain::Production, 0, 0);
+            let draw = sample_conditional(&single_support, &EmptySrc, &mut s_rng)
+                .expect("single finite logit must succeed");
+            assert_eq!(draw, vec![11], "must always pick the unique finite state");
+        }
+    }
 }

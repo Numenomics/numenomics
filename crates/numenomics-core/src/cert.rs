@@ -170,10 +170,13 @@ impl Interval {
     }
 
     /// Conservative outward-rounded lower bound on `exp(x)` ([`TRANSCENDENTAL_ULP_MARGIN`] ULPs
-    /// downward, clamped `>= 0`).
+    /// downward, clamped `>= 0`). Propagates `NaN` (including `-NaN`).
     #[inline]
     #[must_use]
     pub fn exp_lower(x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
         if !x.is_finite() {
             return if x.is_sign_negative() {
                 0.0
@@ -185,10 +188,13 @@ impl Interval {
     }
 
     /// Conservative outward-rounded upper bound on `exp(x)` ([`TRANSCENDENTAL_ULP_MARGIN`] ULPs
-    /// upward).
+    /// upward). Propagates `NaN` (including `-NaN`).
     #[inline]
     #[must_use]
     pub fn exp_upper(x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
         if !x.is_finite() {
             return if x.is_sign_negative() {
                 0.0
@@ -200,10 +206,13 @@ impl Interval {
     }
 
     /// Conservative outward-rounded lower bound on `ln(x)` for `x > 0`
-    /// ([`TRANSCENDENTAL_ULP_MARGIN`] ULPs downward).
+    /// ([`TRANSCENDENTAL_ULP_MARGIN`] ULPs downward). Propagates `NaN` (including `-NaN`).
     #[inline]
     #[must_use]
     pub fn ln_lower(x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
         if !x.is_finite() || x <= 0.0 {
             return f64::NEG_INFINITY;
         }
@@ -211,10 +220,13 @@ impl Interval {
     }
 
     /// Conservative outward-rounded upper bound on `ln(x)` for `x > 0`
-    /// ([`TRANSCENDENTAL_ULP_MARGIN`] ULPs upward).
+    /// ([`TRANSCENDENTAL_ULP_MARGIN`] ULPs upward). Propagates `NaN` (including `-NaN`).
     #[inline]
     #[must_use]
     pub fn ln_upper(x: f64) -> f64 {
+        if x.is_nan() {
+            return f64::NAN;
+        }
         if !x.is_finite() {
             return if x.is_sign_positive() {
                 f64::INFINITY
@@ -2742,5 +2754,27 @@ mod tests {
                 0xf2, 0x00, 0x15, 0xad,
             ]
         );
+    }
+
+    #[test]
+    fn interval_transcendentals_propagate_positive_and_negative_nan() {
+        let neg_nan = f64::from_bits(f64::NAN.to_bits() | (1_u64 << 63));
+        assert!(neg_nan.is_nan() && neg_nan.is_sign_negative());
+
+        for nan in [f64::NAN, -f64::NAN, neg_nan] {
+            assert!(Interval::exp_lower(nan).is_nan());
+            assert!(Interval::exp_upper(nan).is_nan());
+            assert!(Interval::ln_lower(nan).is_nan());
+            assert!(Interval::ln_upper(nan).is_nan());
+        }
+
+        // Preserve existing infinity semantics.
+        assert_eq!(Interval::exp_lower(f64::NEG_INFINITY), 0.0);
+        assert_eq!(Interval::exp_upper(f64::NEG_INFINITY), 0.0);
+        assert_eq!(Interval::exp_lower(f64::INFINITY), f64::INFINITY);
+        assert_eq!(Interval::exp_upper(f64::INFINITY), f64::INFINITY);
+        assert_eq!(Interval::ln_lower(f64::NEG_INFINITY), f64::NEG_INFINITY);
+        assert_eq!(Interval::ln_upper(f64::NEG_INFINITY), f64::NEG_INFINITY);
+        assert_eq!(Interval::ln_upper(f64::INFINITY), f64::INFINITY);
     }
 }
