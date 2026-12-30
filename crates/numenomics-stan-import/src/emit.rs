@@ -378,6 +378,7 @@ pub(crate) fn emit_num(
             reads: BTreeSet::new(),
             need: Need::EveryDraw,
             recurrence_carry: None,
+            outer_plate_siblings: BTreeMap::new(),
             recurrence_step_helpers: BTreeMap::new(),
             slice_counter: 0,
         },
@@ -1825,22 +1826,41 @@ impl Emitter {
         };
         let carry_ty = Ty::vector(other_dim.clone());
 
+        // Translate all inline `t = 1` initializations BEFORE finishing any `for (t in 2:T)` loop,
+        // matching Stan's execution order (so `b[c, 1]` cannot read `a[c, 2]` or `a[C, 1]`).
+        let mut prepared = Vec::with_capacity(targets.len());
+        let shadowed_c_init = self
+            .scope
+            .names
+            .insert(plate_var.to_owned(), Name::Value(Expr::plate(&outer_plate)));
         for t in targets {
             if t.time_var == plate_var {
+                self.restore_names(vec![(plate_var.to_owned(), shadowed_c_init)]);
                 return Err(redeclared(t.time_var, t.time_line));
             }
-            self.check_recurrence_loop_var(t.time_var, t.time_line)?;
-            let time_dim = self
+            if let Err(err) = self.check_recurrence_loop_var(t.time_var, t.time_line) {
+                self.restore_names(vec![(plate_var.to_owned(), shadowed_c_init)]);
+                return Err(err);
+            }
+            let time_dim = match self
                 .scope
                 .dims
                 .resolve(t.time_end)
-                .map_err(|r| r.at(t.time_line))?;
+                .map_err(|r| r.at(t.time_line))
+            {
+                Ok(d) => d,
+                Err(err) => {
+                    self.restore_names(vec![(plate_var.to_owned(), shadowed_c_init)]);
+                    return Err(err);
+                }
+            };
             let (state_ty, state_decl, pre_init) = match self.scope.names.get(t.name).cloned() {
                 Some(Name::Declared { ty, decl, .. }) => (ty, decl, None),
                 Some(Name::RecurrenceInit { ty, decl, init, .. }) => (ty, decl, Some(init)),
                 _ => unreachable!("verified above"),
             };
             if state_ty.dims()[t.time_axis] != time_dim {
+                self.restore_names(vec![(plate_var.to_owned(), shadowed_c_init)]);
                 return refuse(
                     "loop over a different size",
                     "the recurrence loop must run over the variable's declared time dimension",
@@ -1849,22 +1869,16 @@ impl Emitter {
             }
             let state_var = t.name.to_owned();
             let elem_ty = state_ty.first_removed().first_removed();
-            let time_plate = Plate {
-                var: t.time_var.to_owned(),
-                dim: time_dim,
-            };
-            let carry_name = self.fresh_carry_name(&state_var);
-
-            let shadowed_c = self
-                .scope
-                .names
-                .insert(plate_var.to_owned(), Name::Value(Expr::plate(&outer_plate)));
-
-            // Translate init expression (over `outer_plate`) if initialized inside this loop.
             let init_res: Res<Expr> = match (pre_init, t.init_rhs) {
                 (Some(init), None) => Ok(init),
                 (None, Some((init_e, init_l))) => {
-                    let saved_outer = self.bind_recurrence_locals(&outer_locals)?;
+                    let saved_outer = match self.bind_recurrence_locals(&outer_locals) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            self.restore_names(vec![(plate_var.to_owned(), shadowed_c_init)]);
+                            return Err(err);
+                        }
+                    };
                     let r = self
                         .scope
                         .expr(init_e, init_l)
@@ -1888,15 +1902,33 @@ impl Emitter {
                 }
                 _ => unreachable!("verified above"),
             };
-
             let state_init = match init_res {
                 Ok(v) => v,
                 Err(err) => {
-                    self.restore_names(vec![(plate_var.to_owned(), shadowed_c)]);
+                    self.restore_names(vec![(plate_var.to_owned(), shadowed_c_init)]);
                     return self.refuse_name(&state_var, err).map(|()| true);
                 }
             };
+            prepared.push((t, time_dim, state_ty, state_decl, elem_ty, state_init));
+        }
+        self.restore_names(vec![(plate_var.to_owned(), shadowed_c_init)]);
 
+        // Now translate each inner `for (t in 2:T)` recurrence in order, recording every
+        // finished target in `outer_plate_siblings` so later sibling targets in the same
+        // outer `for (c in 1:C)` loop can only read it at the exact same plate index `c`.
+        let prev_siblings = std::mem::take(&mut self.scope.outer_plate_siblings);
+        for (t, time_dim, state_ty, state_decl, elem_ty, state_init) in prepared {
+            let state_var = t.name.to_owned();
+            let time_plate = Plate {
+                var: t.time_var.to_owned(),
+                dim: time_dim,
+            };
+            let carry_name = self.fresh_carry_name(&state_var);
+
+            let shadowed_c = self
+                .scope
+                .names
+                .insert(plate_var.to_owned(), Name::Value(Expr::plate(&outer_plate)));
             let shadowed_t = self
                 .scope
                 .names
@@ -1966,9 +1998,12 @@ impl Emitter {
 
             let state_step = match step_result {
                 Ok(s) => s,
-                Err(err) => return self.refuse_name(&state_var, err).map(|()| true),
+                Err(err) => {
+                    self.scope.outer_plate_siblings = prev_siblings;
+                    return self.refuse_name(&state_var, err).map(|()| true);
+                }
             };
-            self.finish_2d_recurrence(
+            if let Err(err) = self.finish_2d_recurrence(
                 &state_var,
                 t.step_line,
                 state_ty,
@@ -1979,8 +2014,15 @@ impl Emitter {
                 carry_name,
                 state_init,
                 state_step,
-            )?;
+            ) {
+                self.scope.outer_plate_siblings = prev_siblings;
+                return Err(err);
+            }
+            self.scope
+                .outer_plate_siblings
+                .insert(state_var, (plate_var.to_owned(), t.time_axis));
         }
+        self.scope.outer_plate_siblings = prev_siblings;
         Ok(true)
     }
 

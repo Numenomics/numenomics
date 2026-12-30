@@ -156,17 +156,6 @@ fn neg_binomial_2_lpmf_ref(k: i64, mu: f64, phi: f64) -> f64 {
     }
 }
 
-fn neg_binomial_2_lupmf_ref(k: i64, mu: f64, phi: f64) -> f64 {
-    #[allow(clippy::cast_precision_loss)]
-    let kf = k as f64;
-    let denom = (mu + phi).ln();
-    if k == 0 {
-        phi * (phi.ln() - denom)
-    } else {
-        lgamma_ref(kf + phi) - lgamma_ref(phi) + kf * (mu.ln() - denom) + phi * (phi.ln() - denom)
-    }
-}
-
 fn neg_binomial_2_log_lpmf_ref(k: i64, eta: f64, phi: f64) -> f64 {
     #[allow(clippy::cast_precision_loss)]
     let kf = k as f64;
@@ -178,18 +167,6 @@ fn neg_binomial_2_log_lpmf_ref(k: i64, eta: f64, phi: f64) -> f64 {
         lgamma_ref(kf + phi) - lgamma_ref(kf + 1.0) - lgamma_ref(phi)
             + kf * (eta - denom)
             + phi * (log_phi - denom)
-    }
-}
-
-fn neg_binomial_2_log_lupmf_ref(k: i64, eta: f64, phi: f64) -> f64 {
-    #[allow(clippy::cast_precision_loss)]
-    let kf = k as f64;
-    let log_phi = phi.ln();
-    let denom = log_sum_exp_ref(&[eta, log_phi]);
-    if k == 0 {
-        phi * (log_phi - denom)
-    } else {
-        lgamma_ref(kf + phi) - lgamma_ref(phi) + kf * (eta - denom) + phi * (log_phi - denom)
     }
 }
 
@@ -842,8 +819,8 @@ model {
                 binomial_logit_lupmf_ref(2, 5, eta),
             ]);
             lp += log_sum_exp_ref(&[
-                neg_binomial_2_lupmf_ref(2, mu, phi),
-                neg_binomial_2_log_lupmf_ref(2, eta, phi),
+                neg_binomial_2_lpmf_ref(2, mu, phi),
+                neg_binomial_2_log_lpmf_ref(2, eta, phi),
             ]);
             lp += log_sum_exp_ref(&[eta, -eta]);
             lp
@@ -1013,8 +990,36 @@ fn discrete_lpmf_out_of_support_and_domain_refusals() {
          model { target += log_sum_exp(categorical_lpmf(0 | theta), 0); }",
     );
     refused(
+        "parameters { simplex[3] theta; }
+         model { target += log_sum_exp(categorical_lpmf(4 | theta), 0); }",
+    );
+    refused(
         "parameters { vector<lower=0>[3] v; }
          model { v ~ exponential(1); target += log_sum_exp(categorical_lpmf(1 | v), 0); }",
+    );
+    // P1-3: `rep_vector(theta[1], 3)` inherits elementwise [0, 1] bounds but does NOT sum to 1!
+    let (c, ..) = refused(
+        "parameters { simplex[3] theta; }
+         model { target += log_sum_exp(categorical_lpmf(1 | rep_vector(theta[1], 3)), 0); }",
+    );
+    assert!(c.contains("may not be a simplex"), "got `{c}`");
+    let (c, ..) = refused(
+        "parameters { simplex[3] theta; }
+         model { target += log_sum_exp(multinomial_lpmf({1, 1, 1} | rep_vector(theta[1], 3)), 0); }",
+    );
+    assert!(c.contains("may not be a simplex"), "got `{c}`");
+    // Constant LOG_ZERO & elementwise k > N refusals
+    refused(
+        "parameters { real a; }
+         model { a ~ std_normal(); target += log_sum_exp(categorical_lpmf(1 | [0.0, 1.0]'), a); }",
+    );
+    refused(
+        "parameters { real a; }
+         model { a ~ std_normal(); target += log_sum_exp(multinomial_lpmf({1, 2} | [0.0, 1.0]'), a); }",
+    );
+    refused(
+        "parameters { real<lower=0, upper=1> p; }
+         model { p ~ beta(2, 2); target += log_sum_exp(binomial_lpmf({1, 6} | {5, 5}, p), 0); }",
     );
 }
 
@@ -1553,13 +1558,55 @@ fn recurrence_2d_invalid_cycle_and_out_of_order_refusals() {
          }",
     );
     assert!(c.contains("may be undefined"), "got `{c}`");
+
+    // 11. P1-4: Two sibling recurrences `a`, `b` in the same outer `for (c in 1:C)` loop:
+    //     `b[c, t]` reading future plate `a[C, t]` (uninitialized in Stan when c < C) must be refused!
+    let (c, ..) = refused(
+        "data { int<lower=1> C; int<lower=1> T; matrix[C, T] spend; matrix[C, T] y; }
+         parameters { vector<lower=0, upper=1>[C] alpha; vector<lower=0, upper=1>[C] beta; }
+         model {
+           alpha ~ beta(2, 2);
+           beta ~ beta(2, 2);
+           matrix[C, T] a;
+           matrix[C, T] b;
+           for (c in 1:C) {
+             a[c, 1] = spend[c, 1];
+             b[c, 1] = 0.0;
+             for (t in 2:T) a[c, t] = alpha[c] * a[c, t - 1] + spend[c, t];
+             for (t in 2:T) b[c, t] = a[C, t] + beta[c] * b[c, t - 1];
+           }
+           for (c in 1:C) for (t in 1:T) y[c, t] ~ normal(b[c, t], 1);
+         }",
+    );
+    assert!(c.contains("cross-plate recurrence dependency"), "got `{c}`");
+
+    // 12. P1-4: Sibling recurrence reading whole container `sum(a)` across plates must be refused!
+    let (c, ..) = refused(
+        "data { int<lower=1> C; int<lower=1> T; matrix[C, T] spend; matrix[C, T] y; }
+         parameters { vector<lower=0, upper=1>[C] alpha; vector<lower=0, upper=1>[C] beta; }
+         model {
+           alpha ~ beta(2, 2);
+           beta ~ beta(2, 2);
+           matrix[C, T] a;
+           matrix[C, T] b;
+           for (c in 1:C) {
+             a[c, 1] = spend[c, 1];
+             b[c, 1] = 0.0;
+             for (t in 2:T) a[c, t] = alpha[c] * a[c, t - 1] + spend[c, t];
+             for (t in 2:T) b[c, t] = sum(a) + beta[c] * b[c, t - 1];
+           }
+           for (c in 1:C) for (t in 1:T) y[c, t] ~ normal(b[c, t], 1);
+         }",
+    );
+    assert!(c.contains("cross-plate recurrence dependency"), "got `{c}`");
 }
 
 #[test]
 #[allow(clippy::too_many_lines)]
 fn all_discrete_lpmf_exact_closed_form_gradients_within_1e12() {
-    // Verifies <= 1e-12 EXACT closed-form gradient parity (no finite-difference floor!)
-    // for every discrete _lpmf/_lupmf family, including simplex[K] parameter categorical/multinomial.
+    // Verifies <= 1e-12 EXACT closed-form value & gradient parity (no finite-difference floor!)
+    // through EXPRESSION lowering (`real lp_expr = ...; target += lp_expr;`, NOT top-level
+    // declarative `target += d_lpmf(...)` factor lowering!) for every discrete _lpmf/_lupmf family.
     let stan = r"
 parameters {
   real<lower=0> lam;
@@ -1577,13 +1624,22 @@ model {
   phi ~ exponential(1);
   logits ~ std_normal();
 
-  target += poisson_lpmf(3 | lam) + poisson_log_lpmf(4 | eta);
-  target += bernoulli_lpmf(1 | p) + bernoulli_lpmf(0 | p);
-  target += bernoulli_logit_lpmf(1 | eta) + bernoulli_logit_lpmf(0 | eta);
-  target += binomial_lpmf(2 | 5, p) + binomial_logit_lpmf(2 | 5, eta);
-  target += neg_binomial_2_lpmf(3 | mu, phi) + neg_binomial_2_log_lpmf(2 | eta, phi);
-  target += categorical_lpmf(2 | softmax(logits)) + categorical_logit_lpmf(3 | logits);
-  target += poisson_lupmf(2 | lam) + binomial_lupmf(1 | 4, p) + neg_binomial_2_lupmf(2 | mu, phi);
+  real lp_expr = poisson_lpmf(3 | lam)
+    + poisson_log_lpmf(4 | eta)
+    + bernoulli_lpmf(1 | p)
+    + bernoulli_lpmf(0 | p)
+    + bernoulli_logit_lpmf(1 | eta)
+    + bernoulli_logit_lpmf(0 | eta)
+    + binomial_lpmf(2 | 5, p)
+    + binomial_logit_lpmf(2 | 5, eta)
+    + neg_binomial_2_lpmf(3 | mu, phi)
+    + neg_binomial_2_log_lpmf(2 | eta, phi)
+    + categorical_lpmf(2 | softmax(logits))
+    + categorical_logit_lpmf(3 | logits)
+    + poisson_lupmf(2 | lam)
+    + binomial_lupmf(1 | 4, p)
+    + neg_binomial_2_lupmf(2 | mu, phi);
+  target += lp_expr;
 }
 ";
     let beta22 = |x: f64| 6.0_f64.ln() + x.ln() + (-x).ln_1p();
@@ -1618,7 +1674,9 @@ model {
             + lp_cat2
             + poisson_lupmf_ref(2, lam)
             + binomial_lupmf_ref(1, 4, p)
-            + neg_binomial_2_lupmf_ref(2, mu, phi)
+            // Stan Math `neg_binomial_2_lupmf` with autodiff `mu` and `phi` retains the full
+            // `binomial_coefficient_log(k + phi - 1, k)` term (including `-lgamma(k + 1)`).
+            + neg_binomial_2_lpmf_ref(2, mu, phi)
     };
     let exact_grad = |q: &[f64]| -> Vec<f64> {
         let (lam, eta, p, mu, phi) = (q[0].exp(), q[1], sigmoid_ref(q[2]), q[3].exp(), q[4].exp());
@@ -1828,6 +1886,413 @@ model {
             for t in 0..t_len {
                 lp +=
                     normal_lpdf(y[t * 2], st[t][0], sig) + normal_lpdf(y[t * 2 + 1], st[t][1], sig);
+            }
+            lp
+        },
+        None,
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn lupmf_exact_stan_math_include_summand_mixed_data_and_autodiff() {
+    // P1-1: Verify Stan Math's exact `include_summand<propto, ...>` rules inside `log_sum_exp`:
+    //   - `neg_binomial_2_lupmf(k | mu_param, phi_param)`: keeps full `binomial_coefficient_log(k+phi-1, k)` (incl. `-lgamma(k+1)`).
+    //   - `neg_binomial_2_lupmf(k | mu_data,  phi_param)`: keeps `binomial_coefficient_log`, drops `k*log(mu_data)`.
+    //   - `neg_binomial_2_lupmf(k | mu_param, phi_data)`: drops `binomial_coefficient_log` & `phi*log(phi)`, keeps `k*log(mu) - (k+phi)*log(mu+phi)`.
+    //   - `neg_binomial_2_lupmf(k | mu_data,  phi_data)`: returns `0.0`.
+    //   - Same 4-way matrix for `neg_binomial_2_log_lupmf`.
+    //   - Data-only `poisson_lupmf`, `bernoulli_lupmf`, `binomial_lupmf`, `categorical_lupmf`, `multinomial_lupmf` return `0.0`.
+    let stan = r"
+data {
+  real<lower=0> mu_d;
+  real eta_d;
+  real<lower=0> phi_d;
+  real<lower=0> lam_d;
+  real<lower=0, upper=1> p_d;
+  simplex[3] theta_d;
+}
+parameters {
+  real<lower=0> mu_p;
+  real eta_p;
+  real<lower=0> phi_p;
+}
+model {
+  mu_p ~ exponential(1);
+  eta_p ~ std_normal();
+  phi_p ~ exponential(1);
+
+  // Mix each `_lupmf` variant with `0.0` in `log_sum_exp` so every single additive constant
+  // changes BOTH the log-density AND the gradient!
+  target += log_sum_exp(neg_binomial_2_lupmf(3 | mu_p, phi_p), 0.0);
+  target += log_sum_exp(neg_binomial_2_lupmf(3 | mu_d, phi_p), 0.0);
+  target += log_sum_exp(neg_binomial_2_lupmf(3 | mu_p, phi_d), 0.0);
+  target += log_sum_exp(neg_binomial_2_lupmf(3 | mu_d, phi_d), eta_p);
+
+  target += log_sum_exp(neg_binomial_2_log_lupmf(3 | eta_p, phi_p), 0.0);
+  target += log_sum_exp(neg_binomial_2_log_lupmf(3 | eta_d, phi_p), 0.0);
+  target += log_sum_exp(neg_binomial_2_log_lupmf(3 | eta_p, phi_d), 0.0);
+  target += log_sum_exp(neg_binomial_2_log_lupmf(3 | eta_d, phi_d), eta_p);
+
+  // Data-only `_lupmf` terms all return 0.0 in Stan Math
+  target += log_sum_exp(
+    poisson_lupmf(4 | lam_d)
+      + bernoulli_lupmf(1 | p_d)
+      + binomial_lupmf(2 | 5, p_d)
+      + categorical_lupmf(2 | theta_d)
+      + multinomial_lupmf({1, 2, 1} | theta_d),
+    eta_p
+  );
+}
+";
+    let (mu_d, eta_d, phi_d, lam_d, p_d) = (2.3_f64, 0.4_f64, 1.7_f64, 3.1_f64, 0.6_f64);
+    let theta_d = vec![0.2, 0.5, 0.3];
+    let ref_data = DataEnv::new()
+        .with_real("mu_d", mu_d)
+        .with_real("eta_d", eta_d)
+        .with_real("phi_d", phi_d)
+        .with_real("lam_d", lam_d)
+        .with_real("p_d", p_d)
+        .with_reals("theta_d", theta_d.clone());
+    let bound_data = BoundData::new()
+        .with_reals("mu_d", vec![mu_d])
+        .with_reals("eta_d", vec![eta_d])
+        .with_reals("phi_d", vec![phi_d])
+        .with_reals("lam_d", vec![lam_d])
+        .with_reals("p_d", vec![p_d])
+        .with_reals("theta_d", theta_d);
+
+    let nb2_stan_lupmf = |k: i64, mu: f64, mu_ad: bool, phi: f64, phi_ad: bool| -> f64 {
+        if !mu_ad && !phi_ad {
+            return 0.0;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let kf = k as f64;
+        let mut lp = -(kf + phi) * (mu + phi).ln();
+        if phi_ad {
+            lp += lgamma_ref(kf + phi) - lgamma_ref(kf + 1.0) - lgamma_ref(phi) + phi * phi.ln();
+        }
+        if mu_ad {
+            lp += kf * mu.ln();
+        }
+        lp
+    };
+    let nb2_log_stan_lupmf = |k: i64, eta: f64, eta_ad: bool, phi: f64, phi_ad: bool| -> f64 {
+        if !eta_ad && !phi_ad {
+            return 0.0;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let kf = k as f64;
+        let lse = log_sum_exp_ref(&[eta, phi.ln()]);
+        let mut lp = -(kf + phi) * lse;
+        if phi_ad {
+            lp += lgamma_ref(kf + phi) - lgamma_ref(kf + 1.0) - lgamma_ref(phi) + phi * phi.ln();
+        }
+        if eta_ad {
+            lp += kf * eta;
+        }
+        lp
+    };
+
+    assert_exact_parity(
+        stan,
+        &ref_data,
+        &bound_data,
+        &[vec![0.5, -0.3, 0.8], vec![-0.4, 0.7, -0.2]],
+        |q| {
+            (
+                ParamEnv::new()
+                    .with_reals("mu_p", vec![q[0].exp()])
+                    .with_reals("eta_p", vec![q[1]])
+                    .with_reals("phi_p", vec![q[2].exp()]),
+                q[0] + q[2],
+            )
+        },
+        |q| {
+            let (mu_p, eta_p, phi_p) = (q[0].exp(), q[1], q[2].exp());
+            let mut lp = (-mu_p + q[0]) + normal_lpdf(eta_p, 0.0, 1.0) + (-phi_p + q[2]);
+            lp += log_sum_exp_ref(&[nb2_stan_lupmf(3, mu_p, true, phi_p, true), 0.0]);
+            lp += log_sum_exp_ref(&[nb2_stan_lupmf(3, mu_d, false, phi_p, true), 0.0]);
+            lp += log_sum_exp_ref(&[nb2_stan_lupmf(3, mu_p, true, phi_d, false), 0.0]);
+            lp += log_sum_exp_ref(&[nb2_stan_lupmf(3, mu_d, false, phi_d, false), eta_p]);
+
+            lp += log_sum_exp_ref(&[nb2_log_stan_lupmf(3, eta_p, true, phi_p, true), 0.0]);
+            lp += log_sum_exp_ref(&[nb2_log_stan_lupmf(3, eta_d, false, phi_p, true), 0.0]);
+            lp += log_sum_exp_ref(&[nb2_log_stan_lupmf(3, eta_p, true, phi_d, false), 0.0]);
+            lp += log_sum_exp_ref(&[nb2_log_stan_lupmf(3, eta_d, false, phi_d, false), eta_p]);
+
+            lp += log_sum_exp_ref(&[0.0, eta_p]);
+            lp
+        },
+        None,
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn discrete_lpmf_boundary_zero_log_zero_and_poisson_zero_rate() {
+    // P1-2: Guard `0 * log(0)` across bernoulli, binomial, multinomial, poisson, and nb2
+    // for BOTH compile-time literals AND runtime boundary data arrays, plus `poisson_lpmf(0 | 0) == 0.0`!
+    let stan = r"
+data {
+  array[2] int<lower=0, upper=1> y_b;
+  vector<lower=0, upper=1>[2] p_b;
+  array[2] int<lower=0> k_bin;
+  array[2] int<lower=0> n_bin;
+  array[3] int<lower=0> y_m;
+  simplex[3] theta_m;
+  array[2] int<lower=0> k_p;
+  vector<lower=0>[2] lam_p;
+}
+parameters {
+  real a;
+  real<lower=0> phi;
+}
+model {
+  a ~ std_normal();
+  phi ~ exponential(1);
+
+  // Runtime boundary arrays: [0, 1] | [0.0, 1.0], [0, 5] | ([5, 5], [0.0, 1.0]),
+  // multinomial [0, 3, 2] | [0.0, 0.6, 0.4], poisson [0, 2] | [0.0, 1.5]
+  real lp_rt = bernoulli_lpmf(y_b | p_b)
+    + binomial_lpmf(k_bin | n_bin, p_b)
+    + multinomial_lpmf(y_m | theta_m)
+    + poisson_lpmf(k_p | lam_p);
+
+  // Literal boundary cases: poisson_lpmf(0 | 0.0) == 0.0, bernoulli_lpmf({0,1} | [0.0, 1.0]'),
+  // multinomial_lpmf({0, 3, 2} | [0.0, 0.6, 0.4]'), neg_binomial_2_lpmf(0 | 0.0, phi) == 0.0
+  real lp_lit = poisson_lpmf(0 | 0.0)
+    + bernoulli_lpmf({0, 1} | [0.0, 1.0]')
+    + binomial_lpmf(0 | 5, 0.0)
+    + binomial_lpmf(5 | 5, 1.0)
+    + multinomial_lpmf({0, 3, 2} | [0.0, 0.6, 0.4]')
+    + neg_binomial_2_lpmf(0 | 0.0, phi);
+
+  target += log_sum_exp(lp_rt + a, lp_lit - a);
+}
+";
+    let ref_data = DataEnv::new()
+        .with_ints("y_b", vec![0, 1])
+        .with_reals("p_b", vec![0.0, 1.0])
+        .with_ints("k_bin", vec![0, 5])
+        .with_ints("n_bin", vec![5, 5])
+        .with_ints("y_m", vec![0, 3, 2])
+        .with_reals("theta_m", vec![0.0, 0.6, 0.4])
+        .with_ints("k_p", vec![0, 2])
+        .with_reals("lam_p", vec![0.0, 1.5]);
+    let bound_data = BoundData::new()
+        .with_ints("y_b", vec![0, 1])
+        .with_reals("p_b", vec![0.0, 1.0])
+        .with_ints("k_bin", vec![0, 5])
+        .with_ints("n_bin", vec![5, 5])
+        .with_ints("y_m", vec![0, 3, 2])
+        .with_reals("theta_m", vec![0.0, 0.6, 0.4])
+        .with_ints("k_p", vec![0, 2])
+        .with_reals("lam_p", vec![0.0, 1.5]);
+
+    let mult_expected = lgamma_ref(6.0) - lgamma_ref(4.0) - lgamma_ref(3.0)
+        + 3.0 * 0.6_f64.ln()
+        + 2.0 * 0.4_f64.ln();
+    let lp_rt_expected = mult_expected + poisson_lpmf_ref(2, 1.5);
+    let lp_lit_expected = mult_expected;
+
+    assert_exact_parity(
+        stan,
+        &ref_data,
+        &bound_data,
+        &[vec![0.4, 0.2], vec![-0.7, 0.9]],
+        |q| {
+            (
+                ParamEnv::new()
+                    .with_reals("a", vec![q[0]])
+                    .with_reals("phi", vec![q[1].exp()]),
+                q[1],
+            )
+        },
+        |q| {
+            let (a, phi) = (q[0], q[1].exp());
+            normal_lpdf(a, 0.0, 1.0)
+                + (-phi + q[1])
+                + log_sum_exp_ref(&[lp_rt_expected + a, lp_lit_expected - a])
+        },
+        None,
+    );
+}
+
+#[test]
+fn nb2_large_phi_1e16_no_catastrophic_cancellation() {
+    // P1-5: At `k = 0, mu = 1.0 (eta = 0.0), phi = 1e16`, `phi * (log(phi) - log(mu + phi))`
+    // suffers complete catastrophic cancellation (evaluates to 0.0 instead of -1.0!).
+    // Our `-phi * log1p(mu / phi)` and `-phi * log1p_exp(eta - log(phi))` forms must match `-1.0`
+    // in both value AND AD gradient within `1e-12`!
+    let stan = r"
+data {
+  real<lower=0> phi_big;
+}
+parameters {
+  real<lower=0> mu;
+  real eta;
+}
+model {
+  mu ~ exponential(1);
+  eta ~ std_normal();
+  real lp_nb = neg_binomial_2_lpmf(0 | mu, phi_big)
+    + neg_binomial_2_log_lpmf(0 | eta, phi_big);
+  target += lp_nb;
+}
+";
+    let phi_big = 1e16_f64;
+    let ref_data = DataEnv::new().with_real("phi_big", phi_big);
+    let bound_data = BoundData::new().with_reals("phi_big", vec![phi_big]);
+
+    let exact_val = |q: &[f64]| -> f64 {
+        let (log_mu, eta) = (q[0], q[1]);
+        let mu = log_mu.exp();
+        let nb1 = -phi_big * (mu / phi_big).ln_1p();
+        let nb2 = -phi_big * log1p_exp_ref(eta - phi_big.ln());
+        (-mu + log_mu) + normal_lpdf(eta, 0.0, 1.0) + nb1 + nb2
+    };
+    let exact_grad = |q: &[f64]| -> Vec<f64> {
+        let (log_mu, eta) = (q[0], q[1]);
+        let mu = log_mu.exp();
+        // d/d(log_mu) [-mu + log_mu - phi * log1p(mu / phi)] = 1 - mu - mu / (1 + mu / phi)
+        let g_log_mu = 1.0 - mu - mu / (1.0 + mu / phi_big);
+        // d/d(eta) [-eta^2/2 - phi * log1p_exp(eta - log(phi))] = -eta - phi * sigmoid(eta - log(phi))
+        let g_eta = -eta - phi_big * sigmoid_ref(eta - phi_big.ln());
+        vec![g_log_mu, g_eta]
+    };
+
+    // Evaluate directly at mu = 1.0 (q[0] = 0.0), eta = 0.0 (q[1] = 0.0) where each NB2 term is -1.0!
+    assert_exact_parity(
+        stan,
+        &ref_data,
+        &bound_data,
+        &[vec![0.0, 0.0], vec![0.3, -0.4]],
+        |q| {
+            (
+                ParamEnv::new()
+                    .with_reals("mu", vec![q[0].exp()])
+                    .with_reals("eta", vec![q[1]]),
+                q[0],
+            )
+        },
+        exact_val,
+        Some(&exact_grad),
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn sibling_outer_plate_same_plate_read_and_transposed_slice_reads_parity() {
+    // P1-4 positive + P2: Two sibling recurrences `a` and `b` in the same outer `for (c in 1:C)`
+    // loop where `b[c, t]` reads `a[c, t]` at the EXACT same plate `c` (sound!), plus downstream
+    // transposed reads `b[c, t]` and `b[c]`!
+    let stan = r"
+data {
+  int<lower=1> C;
+  int<lower=2> T;
+  matrix[C, T] spend;
+  matrix[C, T] y;
+}
+parameters {
+  vector<lower=0, upper=1>[C] alpha;
+  vector<lower=0, upper=1>[C] beta;
+  real<lower=0> sigma;
+}
+transformed parameters {
+  matrix[C, T] a;
+  matrix[C, T] b;
+  for (c in 1:C) {
+    a[c, 1] = spend[c, 1];
+    b[c, 1] = spend[c, 1];
+    for (t in 2:T) {
+      a[c, t] = alpha[c] * a[c, t - 1] + spend[c, t];
+    }
+    for (t in 2:T) {
+      b[c, t] = a[c, t] + beta[c] * b[c, t - 1];
+    }
+  }
+}
+model {
+  alpha ~ beta(2, 2);
+  beta ~ beta(2, 2);
+  sigma ~ exponential(1);
+  for (c in 1:C) {
+    // Downstream transposed slice read `b[c]` and elementwise `a[c, t]`
+    target += normal_lpdf(sum(b[c]) | 0.0, 10.0);
+    for (t in 1:T) {
+      y[c, t] ~ normal(b[c, t] + 0.1 * a[c, t], sigma);
+    }
+  }
+}
+";
+    let (c_len, t_len) = (2, 4);
+    let spend = vec![1.0, 2.0, 0.5, 1.5, 0.5, 1.0, 3.0, 0.0];
+    let y = vec![1.1, 3.2, 4.0, 5.1, 0.6, 1.8, 4.9, 3.7];
+    let ref_data = DataEnv::new()
+        .with_dim("C", c_len)
+        .with_dim("T", t_len)
+        .with_reals("spend", spend.clone())
+        .with_reals("y", y.clone());
+    let bound_data = BoundData::new()
+        .with_dim("C", c_len)
+        .with_dim("T", t_len)
+        .with_reals("spend", spend.clone())
+        .with_reals("y", y.clone());
+
+    let beta22 = |x: f64| 6.0_f64.ln() + x.ln() + (-x).ln_1p();
+    let unit_jac = |x: f64| x.ln() + (-x).ln_1p();
+
+    assert_exact_parity(
+        stan,
+        &ref_data,
+        &bound_data,
+        &[
+            vec![0.2, -0.4, 0.5, -0.1, -0.2],
+            vec![-0.6, 0.3, -0.3, 0.7, 0.4],
+        ],
+        |q| {
+            let a0 = sigmoid_ref(q[0]);
+            let a1 = sigmoid_ref(q[1]);
+            let b0 = sigmoid_ref(q[2]);
+            let b1 = sigmoid_ref(q[3]);
+            (
+                ParamEnv::new()
+                    .with_reals("alpha", vec![a0, a1])
+                    .with_reals("beta", vec![b0, b1])
+                    .with_reals("sigma", vec![q[4].exp()]),
+                unit_jac(a0) + unit_jac(a1) + unit_jac(b0) + unit_jac(b1) + q[4],
+            )
+        },
+        |q| {
+            let alpha = [sigmoid_ref(q[0]), sigmoid_ref(q[1])];
+            let beta = [sigmoid_ref(q[2]), sigmoid_ref(q[3])];
+            let sigma = q[4].exp();
+            let mut lp = beta22(alpha[0])
+                + beta22(alpha[1])
+                + beta22(beta[0])
+                + beta22(beta[1])
+                + unit_jac(alpha[0])
+                + unit_jac(alpha[1])
+                + unit_jac(beta[0])
+                + unit_jac(beta[1])
+                + (-sigma + q[4]);
+            let mut a = vec![vec![0.0_f64; t_len]; c_len];
+            let mut b = vec![vec![0.0_f64; t_len]; c_len];
+            for c in 0..c_len {
+                a[c][0] = spend[c * t_len];
+                b[c][0] = spend[c * t_len];
+                for t in 1..t_len {
+                    a[c][t] = alpha[c] * a[c][t - 1] + spend[c * t_len + t];
+                }
+                for t in 1..t_len {
+                    b[c][t] = a[c][t] + beta[c] * b[c][t - 1];
+                }
+                let sum_bc: f64 = b[c].iter().sum();
+                lp += normal_lpdf(sum_bc, 0.0, 10.0);
+                for t in 0..t_len {
+                    lp += normal_lpdf(y[c * t_len + t], b[c][t] + 0.1 * a[c][t], sigma);
+                }
             }
             lp
         },

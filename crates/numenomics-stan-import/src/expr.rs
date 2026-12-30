@@ -60,6 +60,8 @@ pub(crate) struct Ty {
     pub(crate) array: Vec<Dim>,
     pub(crate) shape: Shape,
     pub(crate) tri: Tri,
+    /// Structurally proven simplex vector (declared `simplex[K]` or `softmax(...)`).
+    pub(crate) simplex: bool,
 }
 
 impl Ty {
@@ -69,6 +71,7 @@ impl Ty {
             array,
             shape,
             tri: Tri::General,
+            simplex: false,
         }
     }
 
@@ -134,6 +137,7 @@ impl Ty {
             return ty;
         }
         ty.tri = Tri::General;
+        ty.simplex = false;
         ty.shape = match (ty.shape, axis - ty.array.len(), with) {
             (Shape::Vector(_), _, Some(d)) => Shape::Vector(d.clone()),
             (Shape::RowVector(_), _, Some(d)) => Shape::RowVector(d.clone()),
@@ -533,6 +537,7 @@ impl Expr {
         let mut ty = arg.ty.clone();
         ty.scalar = scalar;
         ty.tri = Tri::General;
+        ty.simplex = false;
         match arg.node {
             // Keep a transpose outermost, where products and indexing can use it.
             Node::Transpose(inner) => {
@@ -759,6 +764,7 @@ impl Expr {
         }
         let mut ty = self.ty.clone();
         ty.tri = Tri::General;
+        ty.simplex = false;
         ty.shape = match ty.shape {
             Shape::Vector(d) => Shape::RowVector(d),
             Shape::RowVector(d) => Shape::Vector(d),
@@ -1417,6 +1423,7 @@ impl Expr {
         }
         let mut ty = self.ty.clone();
         ty.tri = Tri::General;
+        ty.simplex = false;
         ty.shape = match ty.shape {
             _ if !ty.array.is_empty() => return Err(not_liftable()),
             Shape::Scalar => Shape::Vector(var.dim.clone()),
@@ -1532,6 +1539,7 @@ fn elementwise(args: Vec<Expr>, scalar: Scalar, make: impl FnOnce(Vec<Expr>) -> 
     let mut ty = first.ty.clone();
     ty.scalar = scalar;
     ty.tri = Tri::General;
+    ty.simplex = false;
     for other in &containers[1..] {
         let (a, b) = (ty.dims(), other.ty.dims());
         if a.len() != b.len()

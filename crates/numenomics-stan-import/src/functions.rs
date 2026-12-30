@@ -1,5 +1,6 @@
 //! Stan math functions with an exact `.num` form.
 
+use crate::dims::DimTable;
 use crate::expr::{BinOp, Dim, Expr, Node, Scalar, Shape, Tri, Ty};
 use crate::range::Need;
 use crate::refusal::{Refusal, refuse};
@@ -182,7 +183,8 @@ pub(crate) fn call(name: &str, args: Vec<Expr>, need: Need) -> Res<Expr> {
         }
         "softmax" => {
             let [x] = take(name, args)?;
-            let ty = x.ty.clone();
+            let mut ty = x.ty.clone();
+            ty.simplex = true;
             Ok(Expr::new(Node::Whole("softmax", Box::new(x)), ty))
         }
         "log_softmax" => {
@@ -680,7 +682,8 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need) -> Res<
 /// Discrete log-probability-mass values `d_lpmf(k | args)` and unnormalized
 /// `d_lupmf(k | args)` inside expressions (such as marginalized discrete
 /// `log_sum_exp` / `log_mix` accumulators), lowered to exact `.num` expressions
-/// with Stan's normalization constants and domain/support proofs preserved.
+/// matching Stan Math's exact `include_summand` normalization rules, cancellation-free
+/// NB2 identities, boundary guards (`0 * log(0)`), and structural simplex/domain proofs.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn lpmf(
     dist: &str,
@@ -688,6 +691,7 @@ pub(crate) fn lpmf(
     args: Vec<Expr>,
     need: Need,
     unnormalized: bool,
+    dims: &DimTable,
 ) -> Res<Expr> {
     let suffix = if unnormalized { "lupmf" } else { "lpmf" };
     let name = format!("{dist}_{suffix}");
@@ -701,7 +705,15 @@ pub(crate) fn lpmf(
     match dist {
         "categorical" | "categorical_logit" => {
             let [param] = take(&name, args)?;
-            return categorical_lpmf(&name, dist == "categorical_logit", x, param, need);
+            return categorical_lpmf(
+                &name,
+                dist == "categorical_logit",
+                x,
+                param,
+                need,
+                unnormalized,
+                dims,
+            );
         }
         "multinomial" | "multinomial_logit" => {
             let [param] = take(&name, args)?;
@@ -749,9 +761,15 @@ pub(crate) fn lpmf(
     let x_int = x.clone();
     let mut x_real = x;
     x_real.ty.scalar = Scalar::Real;
-    let is_vec = !x_real.ty.is_scalar() || args.iter().any(|a| !a.ty.is_scalar());
 
     let valid_pos = |e: &Expr| e.is_valid_scale(need) && e.range().hi > 0.0;
+    let valid_nonneg = |e: &Expr| {
+        if e.depends_on_param() || need == Need::Always {
+            e.range().is_nonnegative()
+        } else {
+            e.range().lo >= 0.0
+        }
+    };
     let invalid_domain = |hint: &str| {
         Refusal::new(
             format!("{name} with a possibly invalid argument"),
@@ -777,7 +795,7 @@ pub(crate) fn lpmf(
                 ));
             }
         } else {
-            if r.hi < 0.0 || r.lo > 1.0 {
+            if r.hi < 0.0 || r.lo > 1.0 || r.lo < 0.0 || r.hi > 1.0 {
                 return Err(invalid_domain("probability is outside [0, 1]"));
             }
             if needs_log_p && r.hi <= 0.0 {
@@ -802,17 +820,32 @@ pub(crate) fn lpmf(
                     "Stan rejects negative Poisson counts; declare count outcomes with `<lower=0>`",
                 ));
             }
-            if !valid_pos(&lam) {
+            if !valid_nonneg(&lam) {
                 return Err(invalid_domain(
-                    "Stan rejects non-positive Poisson rate; declare it with `<lower=0>`",
+                    "Stan rejects negative Poisson rate; declare it with `<lower=0>`",
                 ));
+            }
+            let needs_log_lam = x_range.hi > 0.0;
+            if needs_log_lam && !valid_pos(&lam) {
+                return Err(invalid_domain(
+                    "Stan rejects non-positive Poisson rate where count > 0; declare it with `<lower=0>`",
+                ));
+            }
+            check_const_zero_log_pairs(&name, &x_int, &lam, |k, l| k > 0 && l <= 0.0)?;
+            // Stan Math `poisson_lpmf`: `if (!include_summand<propto, T_rate>::value) return 0.0;`
+            if unnormalized && !lam.depends_on_param() {
+                return Ok(Expr::real(0.0));
             }
             if x_const == Some(0) {
                 Expr::neg(lam)
             } else {
+                // Guard `log(lam)` with `select(k == 0, 1.0, lam)` so `k == 0, lam == 0`
+                // never computes `0 * log(0) = NaN` in forward or reverse AD.
+                let is_zero = Expr::bin(BinOp::Eq, x_int, Expr::int(0))?;
+                let safe_lam = Expr::map("select", vec![is_zero, Expr::real(1.0), lam.clone()])?;
                 let core = Expr::bin(
                     BinOp::Sub,
-                    Expr::bin(BinOp::Mul, x_real.clone(), Expr::map1("log", lam.clone()))?,
+                    Expr::bin(BinOp::Mul, x_real.clone(), Expr::map1("log", safe_lam))?,
                     lam,
                 )?;
                 if unnormalized {
@@ -829,6 +862,9 @@ pub(crate) fn lpmf(
                 return Err(invalid_domain(
                     "Stan rejects negative Poisson counts; declare count outcomes with `<lower=0>`",
                 ));
+            }
+            if unnormalized && !alpha.depends_on_param() {
+                return Ok(Expr::real(0.0));
             }
             if x_const == Some(0) {
                 Expr::neg(Expr::map1("exp", alpha))
@@ -853,28 +889,31 @@ pub(crate) fn lpmf(
                     "Stan rejects Bernoulli outcomes outside {0, 1}; declare them with `<lower=0, upper=1>`",
                 ));
             }
+            let needs_log_p = x_range.hi > 0.0;
+            let needs_log1m_p = x_range.lo < 1.0;
+            check_prob(&p, needs_log_p, needs_log1m_p)?;
+            check_const_zero_log_pairs(&name, &x_int, &p, |y, pv| {
+                (y == 1 && pv <= 0.0) || (y == 0 && pv >= 1.0)
+            })?;
+            if unnormalized && !p.depends_on_param() {
+                return Ok(Expr::real(0.0));
+            }
             match x_const {
-                Some(1) => {
-                    check_prob(&p, true, false)?;
-                    Expr::map1("log", p)
-                }
-                Some(0) => {
-                    check_prob(&p, false, true)?;
-                    Expr::map1("log1p", Expr::neg(p))
-                }
+                Some(1) => Expr::map1("log", p),
+                Some(0) => Expr::map1("log1p", Expr::neg(p)),
                 _ => {
-                    check_prob(&p, true, true)?;
-                    let lp1 = Expr::map1("log", p.clone());
-                    let lp0 = Expr::map1("log1p", Expr::neg(p));
-                    if is_vec {
-                        let t1 = Expr::bin(BinOp::Mul, x_real.clone(), lp1)?;
-                        let one_minus_x = Expr::bin(BinOp::Sub, Expr::int(1), x_real)?;
-                        let t0 = Expr::bin(BinOp::Mul, one_minus_x, lp0)?;
-                        Expr::bin(BinOp::Add, t1, t0)?
-                    } else {
-                        let is_one = Expr::bin(BinOp::Eq, x_int, Expr::int(1))?;
-                        Expr::map("select", vec![is_one, lp1, lp0])?
-                    }
+                    // Guard both log inputs BEFORE `log`/`log1p` so boundary arrays like
+                    // `bernoulli_lpmf([0, 1] | [0.0, 1.0])` evaluate to exact `0.0` without
+                    // `0 * log(0)` NaNs in value or reverse-mode AD!
+                    let is_one = Expr::bin(BinOp::Eq, x_int, Expr::int(1))?;
+                    let safe_p =
+                        Expr::map("select", vec![is_one.clone(), p.clone(), Expr::real(1.0)])?;
+                    let safe_q = Expr::map("select", vec![is_one, Expr::real(0.0), p])?;
+                    Expr::bin(
+                        BinOp::Add,
+                        Expr::map1("log", safe_p),
+                        Expr::map1("log1p", Expr::neg(safe_q)),
+                    )?
                 }
             }
         }
@@ -884,6 +923,9 @@ pub(crate) fn lpmf(
                 return Err(invalid_domain(
                     "Stan rejects Bernoulli outcomes outside {0, 1}; declare them with `<lower=0, upper=1>`",
                 ));
+            }
+            if unnormalized && !alpha.depends_on_param() {
+                return Ok(Expr::real(0.0));
             }
             match x_const {
                 Some(1) => Expr::neg(Expr::map1("log1p_exp", Expr::neg(alpha))),
@@ -911,22 +953,36 @@ pub(crate) fn lpmf(
                     "Stan requires `0 <= k <= N` for binomial counts; declare count outcomes and trials with `<lower=0>`",
                 ));
             }
+            check_const_binomial_bounds(&name, &x_int, &n)?;
+            let needs_log_p = x_range.hi > 0.0;
+            let needs_log1m_p = !(x_const.is_some() && x_const == n_const);
+            check_prob(&p, needs_log_p, needs_log1m_p)?;
+            check_const_binomial_prob_pairs(&name, &x_int, &n, &p)?;
+            if unnormalized && !p.depends_on_param() {
+                return Ok(Expr::real(0.0));
+            }
+            let n_int = n.clone();
             let mut n_real = n;
             n_real.ty.scalar = Scalar::Real;
-            if x_const == Some(0) {
-                check_prob(&p, false, true)?;
+            if x_const == Some(0) && n_const == Some(0) {
+                Expr::real(0.0)
+            } else if x_const == Some(0) {
                 Expr::bin(BinOp::Mul, n_real, Expr::map1("log1p", Expr::neg(p)))?
             } else if x_const.is_some() && x_const == n_const {
-                check_prob(&p, true, false)?;
                 Expr::bin(BinOp::Mul, n_real, Expr::map1("log", p))?
             } else {
-                check_prob(&p, true, true)?;
+                // Guard both `log(p)` (when `k == 0`) and `log1p(-p)` (when `k == n`)
+                // so boundary data (`k = 0, p = 0` or `k = n, p = 1`) never triggers `0 * log(0)`.
+                let is_zero = Expr::bin(BinOp::Eq, x_int.clone(), Expr::int(0))?;
+                let is_full = Expr::bin(BinOp::Eq, x_int, n_int)?;
+                let safe_p = Expr::map("select", vec![is_zero, Expr::real(1.0), p.clone()])?;
+                let safe_q = Expr::map("select", vec![is_full, Expr::real(0.0), p])?;
                 let n_minus_k = Expr::bin(BinOp::Sub, n_real.clone(), x_real.clone())?;
-                let t1 = Expr::bin(BinOp::Mul, x_real.clone(), Expr::map1("log", p.clone()))?;
+                let t1 = Expr::bin(BinOp::Mul, x_real.clone(), Expr::map1("log", safe_p))?;
                 let t2 = Expr::bin(
                     BinOp::Mul,
                     n_minus_k.clone(),
-                    Expr::map1("log1p", Expr::neg(p)),
+                    Expr::map1("log1p", Expr::neg(safe_q)),
                 )?;
                 let core = Expr::bin(BinOp::Add, t1, t2)?;
                 if unnormalized {
@@ -952,9 +1008,15 @@ pub(crate) fn lpmf(
                     "Stan requires `0 <= k <= N` for binomial counts; declare count outcomes and trials with `<lower=0>`",
                 ));
             }
+            check_const_binomial_bounds(&name, &x_int, &n)?;
+            if unnormalized && !alpha.depends_on_param() {
+                return Ok(Expr::real(0.0));
+            }
             let mut n_real = n;
             n_real.ty.scalar = Scalar::Real;
-            if x_const == Some(0) {
+            if x_const == Some(0) && n_const == Some(0) {
+                Expr::real(0.0)
+            } else if x_const == Some(0) {
                 Expr::bin(
                     BinOp::Mul,
                     n_real,
@@ -994,37 +1056,91 @@ pub(crate) fn lpmf(
                     "Stan rejects negative `neg_binomial_2` counts; declare count outcomes with `<lower=0>`",
                 ));
             }
-            if !valid_pos(&mu) || !valid_pos(&phi) {
+            if !valid_nonneg(&mu) || !valid_pos(&phi) {
                 return Err(invalid_domain(
-                    "Stan rejects non-positive `mu` or `phi` in `neg_binomial_2`; declare them with `<lower=0>`",
+                    "Stan rejects negative `mu` or non-positive `phi` in `neg_binomial_2`; declare them with `<lower=0>`",
                 ));
             }
-            let denom = Expr::map1("log", Expr::bin(BinOp::Add, mu.clone(), phi.clone())?);
-            let log_phi = Expr::map1("log", phi.clone());
+            let needs_pos_mu = x_range.hi > 0.0;
+            if needs_pos_mu && !valid_pos(&mu) {
+                return Err(invalid_domain(
+                    "Stan rejects non-positive `mu` in `neg_binomial_2` where count > 0; declare it with `<lower=0>`",
+                ));
+            }
+            check_const_zero_log_pairs(&name, &x_int, &mu, |k, m| k > 0 && m <= 0.0)?;
+            // Exact Stan Math `neg_binomial_2_lpmf.hpp` `include_summand` rules:
+            //   inc_mu  = include_summand<propto, T_location>
+            //   inc_phi = include_summand<propto, T_precision>
+            //   binomial_coefficient_log(k + phi - 1, k) = lgamma(k + phi) - lgamma(k + 1) - lgamma(phi)
+            //   is included as a whole whenever `inc_phi` is true (keeping `-lgamma(k + 1)`!).
+            let inc_mu = !unnormalized || mu.depends_on_param();
+            let inc_phi = !unnormalized || phi.depends_on_param();
+            if !inc_mu && !inc_phi {
+                return Ok(Expr::real(0.0));
+            }
+            // Cancellation-free `phi * (log(phi) - log(mu + phi)) = -phi * log1p(mu / phi)`.
+            let neg_phi_log1p = Expr::neg(Expr::bin(
+                BinOp::Mul,
+                phi.clone(),
+                Expr::map1("log1p", Expr::bin(BinOp::Div, mu.clone(), phi.clone())?),
+            )?);
             if x_const == Some(0) {
-                Expr::bin(BinOp::Mul, phi, Expr::bin(BinOp::Sub, log_phi, denom)?)?
-            } else {
-                let g_k_phi = Expr::map1(
-                    "lgamma",
-                    Expr::bin(BinOp::Add, x_real.clone(), phi.clone())?,
-                );
-                let g_phi = Expr::map1("lgamma", phi.clone());
-                let gamma_part = if unnormalized {
-                    Expr::bin(BinOp::Sub, g_k_phi, g_phi)?
+                if inc_phi {
+                    neg_phi_log1p
                 } else {
-                    let g_k1 = Expr::map1(
-                        "lgamma",
-                        Expr::bin(BinOp::Add, x_real.clone(), Expr::int(1))?,
-                    );
-                    Expr::bin(BinOp::Sub, Expr::bin(BinOp::Sub, g_k_phi, g_k1)?, g_phi)?
-                };
-                let t1 = Expr::bin(
-                    BinOp::Mul,
-                    x_real,
-                    Expr::bin(BinOp::Sub, Expr::map1("log", mu), denom.clone())?,
-                )?;
-                let t2 = Expr::bin(BinOp::Mul, phi, Expr::bin(BinOp::Sub, log_phi, denom)?)?;
-                Expr::bin(BinOp::Add, Expr::bin(BinOp::Add, gamma_part, t1)?, t2)?
+                    // `inc_mu && !inc_phi`: Stan drops `phi * log(phi)`, leaving `-phi * log(mu + phi)`.
+                    Expr::neg(Expr::bin(
+                        BinOp::Mul,
+                        phi.clone(),
+                        Expr::map1("log", Expr::bin(BinOp::Add, mu, phi)?),
+                    )?)
+                }
+            } else {
+                let is_zero = Expr::bin(BinOp::Eq, x_int, Expr::int(0))?;
+                let safe_mu = Expr::map("select", vec![is_zero, Expr::real(1.0), mu.clone()])?;
+                match (inc_mu, inc_phi) {
+                    (true, true) => {
+                        let binom = nb2_binom_coeff(&x_real, &phi)?;
+                        // Cancellation-free: `-k * log1p(phi / mu) - phi * log1p(mu / phi)`.
+                        let t1 = Expr::neg(Expr::bin(
+                            BinOp::Mul,
+                            x_real,
+                            Expr::map1("log1p", Expr::bin(BinOp::Div, phi, safe_mu)?),
+                        )?);
+                        Expr::bin(BinOp::Add, Expr::bin(BinOp::Add, binom, t1)?, neg_phi_log1p)?
+                    }
+                    (false, true) => {
+                        // Stan drops `k * log(mu)`, retains `binom + phi * log(phi) - (k + phi) * log(mu + phi)`
+                        // = `binom - phi * log1p(mu / phi) - k * log(mu + phi)`.
+                        let binom = nb2_binom_coeff(&x_real, &phi)?;
+                        let t_k = Expr::neg(Expr::bin(
+                            BinOp::Mul,
+                            x_real,
+                            Expr::map1("log", Expr::bin(BinOp::Add, mu, phi)?),
+                        )?);
+                        Expr::bin(
+                            BinOp::Add,
+                            Expr::bin(BinOp::Add, binom, neg_phi_log1p)?,
+                            t_k,
+                        )?
+                    }
+                    (true, false) => {
+                        // Stan drops `binom` and `phi * log(phi)`, retains `k * log(mu) - (k + phi) * log(mu + phi)`
+                        // = `-k * log1p(phi / mu) - phi * log(mu + phi)`.
+                        let t1 = Expr::neg(Expr::bin(
+                            BinOp::Mul,
+                            x_real,
+                            Expr::map1("log1p", Expr::bin(BinOp::Div, phi.clone(), safe_mu)?),
+                        )?);
+                        let t2 = Expr::neg(Expr::bin(
+                            BinOp::Mul,
+                            phi.clone(),
+                            Expr::map1("log", Expr::bin(BinOp::Add, mu, phi)?),
+                        )?);
+                        Expr::bin(BinOp::Add, t1, t2)?
+                    }
+                    (false, false) => unreachable!("handled above"),
+                }
             }
         }
         "neg_binomial_2_log" => {
@@ -1039,32 +1155,64 @@ pub(crate) fn lpmf(
                     "Stan rejects non-positive `phi` in `neg_binomial_2_log`; declare it with `<lower=0>`",
                 ));
             }
+            // Exact Stan Math `neg_binomial_2_log_lpmf.hpp` `include_summand` rules.
+            let inc_eta = !unnormalized || eta.depends_on_param();
+            let inc_phi = !unnormalized || phi.depends_on_param();
+            if !inc_eta && !inc_phi {
+                return Ok(Expr::real(0.0));
+            }
             let log_phi = Expr::map1("log", phi.clone());
-            let denom = Expr::map("log_add_exp", vec![eta.clone(), log_phi.clone()])?;
+            // Cancellation-free: `phi * (log(phi) - log_add_exp(eta, log(phi))) = -phi * log1p_exp(eta - log(phi))`.
+            let neg_phi_sp = Expr::neg(Expr::bin(
+                BinOp::Mul,
+                phi.clone(),
+                Expr::map1(
+                    "log1p_exp",
+                    Expr::bin(BinOp::Sub, eta.clone(), log_phi.clone())?,
+                ),
+            )?);
             if x_const == Some(0) {
-                Expr::bin(BinOp::Mul, phi, Expr::bin(BinOp::Sub, log_phi, denom)?)?
-            } else {
-                let g_k_phi = Expr::map1(
-                    "lgamma",
-                    Expr::bin(BinOp::Add, x_real.clone(), phi.clone())?,
-                );
-                let g_phi = Expr::map1("lgamma", phi.clone());
-                let gamma_part = if unnormalized {
-                    Expr::bin(BinOp::Sub, g_k_phi, g_phi)?
+                if inc_phi {
+                    neg_phi_sp
                 } else {
-                    let g_k1 = Expr::map1(
-                        "lgamma",
-                        Expr::bin(BinOp::Add, x_real.clone(), Expr::int(1))?,
-                    );
-                    Expr::bin(BinOp::Sub, Expr::bin(BinOp::Sub, g_k_phi, g_k1)?, g_phi)?
-                };
-                let t1 = Expr::bin(
-                    BinOp::Mul,
-                    x_real,
-                    Expr::bin(BinOp::Sub, eta, denom.clone())?,
-                )?;
-                let t2 = Expr::bin(BinOp::Mul, phi, Expr::bin(BinOp::Sub, log_phi, denom)?)?;
-                Expr::bin(BinOp::Add, Expr::bin(BinOp::Add, gamma_part, t1)?, t2)?
+                    // `inc_eta && !inc_phi`: Stan drops `phi * log(phi)`, leaving `-phi * log_add_exp(eta, log(phi))`.
+                    let lse = Expr::map("log_add_exp", vec![eta, log_phi])?;
+                    Expr::neg(Expr::bin(BinOp::Mul, phi, lse)?)
+                }
+            } else {
+                match (inc_eta, inc_phi) {
+                    (true, true) => {
+                        let binom = nb2_binom_coeff(&x_real, &phi)?;
+                        // Cancellation-free: `-k * log1p_exp(log(phi) - eta) - phi * log1p_exp(eta - log(phi))`.
+                        let t1 = Expr::neg(Expr::bin(
+                            BinOp::Mul,
+                            x_real,
+                            Expr::map1("log1p_exp", Expr::bin(BinOp::Sub, log_phi, eta)?),
+                        )?);
+                        Expr::bin(BinOp::Add, Expr::bin(BinOp::Add, binom, t1)?, neg_phi_sp)?
+                    }
+                    (false, true) => {
+                        // Stan drops `k * eta`, retains `binom + phi * log(phi) - (k + phi) * log_add_exp(eta, log(phi))`
+                        // = `binom - phi * log1p_exp(eta - log(phi)) - k * log_add_exp(eta, log(phi))`.
+                        let binom = nb2_binom_coeff(&x_real, &phi)?;
+                        let lse = Expr::map("log_add_exp", vec![eta, log_phi])?;
+                        let t_k = Expr::neg(Expr::bin(BinOp::Mul, x_real, lse)?);
+                        Expr::bin(BinOp::Add, Expr::bin(BinOp::Add, binom, neg_phi_sp)?, t_k)?
+                    }
+                    (true, false) => {
+                        // Stan drops `binom` and `phi * log(phi)`, retains `k * eta - (k + phi) * log_add_exp(eta, log(phi))`
+                        // = `-k * log1p_exp(log(phi) - eta) - phi * log_add_exp(eta, log(phi))`.
+                        let lse = Expr::map("log_add_exp", vec![eta.clone(), log_phi.clone()])?;
+                        let t1 = Expr::neg(Expr::bin(
+                            BinOp::Mul,
+                            x_real,
+                            Expr::map1("log1p_exp", Expr::bin(BinOp::Sub, log_phi, eta)?),
+                        )?);
+                        let t2 = Expr::neg(Expr::bin(BinOp::Mul, phi, lse)?);
+                        Expr::bin(BinOp::Add, t1, t2)?
+                    }
+                    (false, false) => unreachable!("handled above"),
+                }
             }
         }
         _ => {
@@ -1101,6 +1249,114 @@ pub(crate) fn lpmf(
     }
 }
 
+fn nb2_binom_coeff(k: &Expr, phi: &Expr) -> Res<Expr> {
+    let g_k_phi = Expr::map1("lgamma", Expr::bin(BinOp::Add, k.clone(), phi.clone())?);
+    let g_k1 = Expr::map1("lgamma", Expr::bin(BinOp::Add, k.clone(), Expr::int(1))?);
+    let g_phi = Expr::map1("lgamma", phi.clone());
+    Expr::bin(BinOp::Sub, Expr::bin(BinOp::Sub, g_k_phi, g_k1)?, g_phi)
+}
+
+fn const_int_elems(e: &Expr) -> Option<Vec<i32>> {
+    if let Some(v) = e.const_int() {
+        return Some(vec![v]);
+    }
+    if let Node::VecLit(elems) = &e.node {
+        return elems.iter().map(Expr::const_int).collect();
+    }
+    None
+}
+
+fn const_real_elems(e: &Expr) -> Option<Vec<f64>> {
+    if let Some(v) = e.literal() {
+        return Some(vec![v]);
+    }
+    if let Node::VecLit(elems) = &e.node {
+        return elems.iter().map(Expr::literal).collect();
+    }
+    None
+}
+
+fn check_const_zero_log_pairs(
+    name: &str,
+    k_expr: &Expr,
+    p_expr: &Expr,
+    bad: impl Fn(i32, f64) -> bool,
+) -> Res<()> {
+    let (Some(ks), Some(ps)) = (const_int_elems(k_expr), const_real_elems(p_expr)) else {
+        return Ok(());
+    };
+    let len = ks.len().max(ps.len());
+    if (ks.len() != 1 && ks.len() != len) || (ps.len() != 1 && ps.len() != len) {
+        return Ok(());
+    }
+    for i in 0..len {
+        let k = ks[if ks.len() == 1 { 0 } else { i }];
+        let p = ps[if ps.len() == 1 { 0 } else { i }];
+        if bad(k, p) {
+            return refuse(
+                format!("{name} with an out-of-support boundary pair"),
+                "this outcome/parameter combination evaluates to `LOG_ZERO` (`-inf`) in Stan, which `.num` cannot represent",
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_const_binomial_bounds(name: &str, k_expr: &Expr, n_expr: &Expr) -> Res<()> {
+    let (Some(ks), Some(ns)) = (const_int_elems(k_expr), const_int_elems(n_expr)) else {
+        return Ok(());
+    };
+    let len = ks.len().max(ns.len());
+    if (ks.len() != 1 && ks.len() != len) || (ns.len() != 1 && ns.len() != len) {
+        return Ok(());
+    }
+    for i in 0..len {
+        let k = ks[if ks.len() == 1 { 0 } else { i }];
+        let n = ns[if ns.len() == 1 { 0 } else { i }];
+        if k < 0 || n < 0 || k > n {
+            return refuse(
+                format!("{name} with out-of-support counts (`k > N` or negative)"),
+                "Stan requires `0 <= k <= N` for every binomial element",
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_const_binomial_prob_pairs(
+    name: &str,
+    k_expr: &Expr,
+    n_expr: &Expr,
+    p_expr: &Expr,
+) -> Res<()> {
+    let (Some(ks), Some(ns), Some(ps)) = (
+        const_int_elems(k_expr),
+        const_int_elems(n_expr),
+        const_real_elems(p_expr),
+    ) else {
+        return Ok(());
+    };
+    let len = ks.len().max(ns.len()).max(ps.len());
+    if (ks.len() != 1 && ks.len() != len)
+        || (ns.len() != 1 && ns.len() != len)
+        || (ps.len() != 1 && ps.len() != len)
+    {
+        return Ok(());
+    }
+    for i in 0..len {
+        let k = ks[if ks.len() == 1 { 0 } else { i }];
+        let n = ns[if ns.len() == 1 { 0 } else { i }];
+        let p = ps[if ps.len() == 1 { 0 } else { i }];
+        if (k > 0 && p <= 0.0) || (k < n && p >= 1.0) {
+            return refuse(
+                format!("{name} with an out-of-support boundary pair"),
+                "this binomial count/probability combination evaluates to `LOG_ZERO` (`-inf`) in Stan",
+            );
+        }
+    }
+    Ok(())
+}
+
 fn binomial_lchoose(n: Expr, k: Expr, n_minus_k: Expr) -> Res<Expr> {
     let lg_total = Expr::map1("lgamma", Expr::bin(BinOp::Add, n, Expr::int(1))?);
     let lg_succ = Expr::map1("lgamma", Expr::bin(BinOp::Add, k, Expr::int(1))?);
@@ -1112,25 +1368,41 @@ fn binomial_lchoose(n: Expr, k: Expr, n_minus_k: Expr) -> Res<Expr> {
     )
 }
 
-fn is_valid_simplex(theta: &Expr, need: Need) -> bool {
-    if theta.range() == crate::range::Range::SIMPLEX {
+/// Structural simplex provenance: only accepts vectors declared as `simplex[K]`
+/// (including `array[...] simplex[K]` indexed down to the simplex vector),
+/// `softmax(...)` outputs, or explicit constant vector literals with nonnegative
+/// entries summing to `1`. Never trusts elementwise `Range::SIMPLEX` (which
+/// `rep_vector(theta[1], 3)` would inherit despite summing to `3 * theta[1] != 1`).
+fn is_valid_simplex(theta: &Expr) -> bool {
+    if let Node::Local { def, .. } = &theta.node {
+        return is_valid_simplex(def);
+    }
+    if theta.ty.simplex && theta.ty.array.is_empty() && matches!(theta.ty.shape, Shape::Vector(_)) {
         return true;
     }
-    if !theta.depends_on_param() && need == Need::EveryDraw {
-        if let Node::VecLit(elems) = &theta.node
-            && elems.iter().all(|e| e.literal().is_some())
-        {
-            let vals: Vec<f64> = elems.iter().filter_map(Expr::literal).collect();
-            let sum: f64 = vals.iter().sum();
-            return vals.iter().all(|&v| v > 0.0 && v <= 1.0) && (sum - 1.0).abs() <= 1e-6;
-        }
-        let r = theta.range();
-        return r.lo >= 0.0 && r.hi <= 1.0 && r.hi > 0.0;
+    if let Node::VecLit(elems) = &theta.node
+        && elems.iter().all(|e| e.literal().is_some())
+    {
+        let vals: Vec<f64> = elems.iter().filter_map(Expr::literal).collect();
+        let sum: f64 = vals.iter().sum();
+        return !vals.is_empty()
+            && vals
+                .iter()
+                .all(|&v| v.is_finite() && (0.0..=1.0).contains(&v))
+            && (sum - 1.0).abs() <= 1e-6;
     }
     false
 }
 
-fn categorical_lpmf(name: &str, logit: bool, x: Expr, param: Expr, need: Need) -> Res<Expr> {
+fn categorical_lpmf(
+    name: &str,
+    logit: bool,
+    x: Expr,
+    param: Expr,
+    _need: Need,
+    unnormalized: bool,
+    dims: &DimTable,
+) -> Res<Expr> {
     if param.ty.dims().len() != 1 {
         return refuse(
             format!("{name} with non-vector parameter"),
@@ -1152,17 +1424,41 @@ fn categorical_lpmf(name: &str, logit: bool, x: Expr, param: Expr, need: Need) -
             "write an explicit loop over the sliced outcomes",
         );
     }
-    if x.const_int().is_some_and(|v| v <= 0) || x.range().hi < 1.0 {
+    let k_dim = &param.ty.dims()[0];
+    let k_static = dims.static_size(k_dim);
+    if let Some(ks) = const_int_elems(&x) {
+        for k in ks {
+            if k < 1 || k_static.is_some_and(|km| usize::try_from(k).is_ok_and(|u| u > km)) {
+                return refuse(
+                    format!("{name} with an out-of-support category"),
+                    "Stan categorical outcomes are 1-based integers in `1..K`",
+                );
+            }
+            if !logit
+                && let Some(ps) = const_real_elems(&param)
+                && let Ok(idx) = usize::try_from(k - 1)
+                && ps.get(idx).is_some_and(|&pv| pv <= 0.0)
+            {
+                return refuse(
+                    format!("{name} selecting a zero-probability category"),
+                    "selecting a zero-probability category evaluates to `LOG_ZERO` (`-inf`) in Stan",
+                );
+            }
+        }
+    } else if x.range().hi < 1.0 {
         return refuse(
             format!("{name} with an out-of-support category"),
             "Stan categorical outcomes are 1-based integers in `1..K`",
         );
     }
-    if !logit && !is_valid_simplex(&param, need) {
+    if !logit && !is_valid_simplex(&param) {
         return refuse(
             format!("{name} with a parameter that may not be a simplex"),
             "Stan requires a simplex probability vector; declare it as `simplex[K]`, use `softmax(...)`, or use `categorical_logit_lpmf`",
         );
+    }
+    if unnormalized && !param.depends_on_param() {
+        return Ok(Expr::real(0.0));
     }
     let elem_lp = if logit {
         let lse = Expr::reduce("log_sum_exp", param.clone());
@@ -1200,9 +1496,9 @@ fn categorical_lpmf(name: &str, logit: bool, x: Expr, param: Expr, need: Need) -
 fn multinomial_lpmf(
     name: &str,
     logit: bool,
-    mut x: Expr,
+    x: Expr,
     param: Expr,
-    need: Need,
+    _need: Need,
     unnormalized: bool,
 ) -> Res<Expr> {
     if x.ty.dims().len() != 1 || x.ty.dims() != param.ty.dims() {
@@ -1217,28 +1513,40 @@ fn multinomial_lpmf(
             "Stan rejects negative multinomial counts; declare them with `<lower=0>`",
         );
     }
-    if !logit && !is_valid_simplex(&param, need) {
+    if !logit && !is_valid_simplex(&param) {
         return refuse(
             format!("{name} with a parameter that may not be a simplex"),
             "Stan requires a simplex probability vector; declare it as `simplex[K]`, use `softmax(...)`, or use `multinomial_logit_lpmf`",
         );
     }
-    x.ty.scalar = Scalar::Real;
+    if !logit {
+        check_const_zero_log_pairs(name, &x, &param, |k, p| k > 0 && p <= 0.0)?;
+    }
+    if unnormalized && !param.depends_on_param() {
+        return Ok(Expr::real(0.0));
+    }
+    let x_int = x.clone();
+    let mut x_real = x;
+    x_real.ty.scalar = Scalar::Real;
     let log_probs = if logit {
         let lse = Expr::reduce("log_sum_exp", param.clone());
         Expr::bin(BinOp::Sub, param, lse)?
     } else {
-        Expr::map1("log", param)
+        // Guard `log(theta)` with `select(y == 0, 1.0, theta)` so zero-count categories
+        // with `theta[k] == 0` evaluate `0 * log(1.0) = 0.0` without `0 * log(0)` NaNs!
+        let is_zero = Expr::bin(BinOp::Eq, x_int, Expr::int(0))?;
+        let safe_theta = Expr::map("select", vec![is_zero, Expr::real(1.0), param])?;
+        Expr::map1("log", safe_theta)
     };
-    let core = Expr::reduce("sum", Expr::bin(BinOp::Mul, x.clone(), log_probs)?);
+    let core = Expr::reduce("sum", Expr::bin(BinOp::Mul, x_real.clone(), log_probs)?);
     if unnormalized {
         return Ok(core);
     }
-    let total = Expr::reduce("sum", x.clone());
+    let total = Expr::reduce("sum", x_real.clone());
     let lg_total = Expr::map1("lgamma", Expr::bin(BinOp::Add, total, Expr::int(1))?);
     let lg_each = Expr::reduce(
         "sum",
-        Expr::map1("lgamma", Expr::bin(BinOp::Add, x, Expr::int(1))?),
+        Expr::map1("lgamma", Expr::bin(BinOp::Add, x_real, Expr::int(1))?),
     );
     let norm = Expr::bin(BinOp::Sub, lg_total, lg_each)?;
     Expr::bin(BinOp::Add, norm, core)
