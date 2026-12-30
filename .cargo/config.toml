@@ -1,0 +1,4 @@
+# Enable WebAssembly 128-bit SIMD for wasm32-unknown-unknown browser builds.
+# Standard stable wasm32 +simd128 (supported in all modern browsers; never nightly wasm64).
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128"]

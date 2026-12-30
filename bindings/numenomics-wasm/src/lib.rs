@@ -23,7 +23,9 @@ use numenomics_core::result::{
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
+pub mod export;
 pub mod ppl;
+pub mod tabular;
 
 #[derive(Serialize)]
 struct NutsMetadataJson {

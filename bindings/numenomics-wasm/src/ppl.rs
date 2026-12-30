@@ -10,8 +10,9 @@
 #![forbid(unsafe_code)]
 
 use core::fmt::{self, Write as _};
-use numenomics_algo::mams::{MamsConfig, run_mams_local};
-use numenomics_algo::nuts::run_nuts_local;
+use core::sync::atomic::{AtomicU64, Ordering};
+use numenomics_algo::mams::{MamsConfig, run_mams_chain, run_mams_local};
+use numenomics_algo::nuts::{NutsConfig, run_nuts_chain, run_nuts_local};
 use numenomics_cascade::{CascadeConfig, Target, run_cascade};
 use numenomics_cert::{
     ProvenRewriteEntry, RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
@@ -25,6 +26,7 @@ use numenomics_core::oracle::{
 };
 use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::ResultPayload;
+use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_diag::ess::bulk_tail_ess;
 use numenomics_diag::rhat::rank_split_rhat;
 use numenomics_lower::{
@@ -42,17 +44,23 @@ use numenomics_passes::{
 use numenomics_ref::DataEnv;
 use numenomics_stan_import::import_stan;
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use wasm_bindgen::prelude::*;
 
-/// Safe interactive upper bound on parallel-free sequential browser chains.
-const MAX_CHAINS: usize = 8;
-/// Safe interactive upper bound on warmup iterations per chain.
-const MAX_WARMUP: usize = 2_000;
-/// Safe interactive upper bound on post-warmup draws per chain.
-const MAX_DRAWS: usize = 5_000;
+/// Safe upper bound on flat `Float64` draw-buffer allocation in `wasm32` linear memory (1 GiB).
+/// Protects against malformed / `usize::MAX` inputs panicking on OOM while removing small Playground caps.
+const SAFE_MAX_DRAW_BUFFER_BYTES: usize = 1024 * 1024 * 1024;
+/// Safe upper bound on warmup steps per chain to prevent arithmetic overflow / malformed inputs.
+const SAFE_MAX_WARMUP_STEPS: usize = 10_000_000;
+/// Resource-estimator memory thresholds for the browser UI warning tiers.
+const ESTIMATE_CAUTION_BYTES: u64 = 32 * 1024 * 1024;
+const ESTIMATE_HIGH_BYTES: u64 = 128 * 1024 * 1024;
+const ESTIMATE_CRITICAL_BYTES: u64 = 512 * 1024 * 1024;
+/// Resource-estimator compute-work (`total_steps * reduced_dim`) warning thresholds.
+const ESTIMATE_CAUTION_WORK: u64 = 2_000_000;
+const ESTIMATE_HIGH_WORK: u64 = 10_000_000;
 /// Maximum number of coordinates summarized per plate/vector when `total_params > LARGE_MODEL_THRESHOLD`.
 const MAX_PLATE_COORDS: usize = 10;
 /// Dimension threshold above which vector summaries are capped to leading hyperparameters + first 10 coords.
@@ -138,12 +146,14 @@ struct WasmEvalAdapter {
     inner: Box<dyn Evaluator>,
     dim: usize,
     grad_scratch: Vec<f64>,
+    eval_count: u64,
 }
 
 impl fmt::Debug for WasmEvalAdapter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WasmEvalAdapter")
             .field("dim", &self.dim)
+            .field("eval_count", &self.eval_count)
             .finish_non_exhaustive()
     }
 }
@@ -160,6 +170,7 @@ impl DensityEvaluator for WasmEvalAdapter {
                 actual: theta.len(),
             });
         }
+        self.eval_count = self.eval_count.saturating_add(1);
         map_outcome(self.inner.value_grad(theta, &mut self.grad_scratch))
     }
 }
@@ -182,6 +193,7 @@ impl GradEvaluator for WasmEvalAdapter {
                 actual: grad_out.len(),
             });
         }
+        self.eval_count = self.eval_count.saturating_add(1);
         map_outcome(self.inner.value_grad(theta, grad_out))
     }
 }
@@ -205,6 +217,7 @@ impl DensityOracle for WasmPosteriorOracle<'_> {
             inner,
             dim,
             grad_scratch: vec![0.0_f64; dim],
+            eval_count: 0,
         })
     }
 }
@@ -243,6 +256,16 @@ pub enum Sampler {
 struct RawDraws {
     chains: Vec<Vec<Vec<f64>>>,
     divergences: usize,
+}
+
+/// Draws in unconstrained coordinates (`[draw][coordinate]`) and diagnostics for a single worker chain.
+struct SingleChainRawDraws {
+    draws: Vec<Vec<f64>>,
+    divergences: usize,
+    max_treedepth_hits: usize,
+    n_evals: u64,
+    step_size: Option<f64>,
+    e_bfmi: Option<f64>,
 }
 
 impl Sampler {
@@ -345,15 +368,178 @@ impl Sampler {
             divergences: usize::try_from(diagnostics.n_divergent).unwrap_or(usize::MAX),
         })
     }
+
+    /// Executes a single chain keyed deterministically by `(seed, chain_index)`.
+    ///
+    /// For NUTS and MAMS, draws are bit-identical to chain `chain_index` of multi-chain [`Self::run`].
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn run_single_chain(
+        self,
+        posterior: &ReducedPosterior,
+        model_name: &str,
+        chain_index: u32,
+        n_warmup: usize,
+        n_draws: usize,
+        seed: u64,
+    ) -> Result<SingleChainRawDraws, String> {
+        let dim = posterior.layout().total_dim;
+        match self {
+            Self::Cascade => {
+                // Derive an independent deterministic chain seed using splitmix64 mixing.
+                let chain_seed = derive_independent_chain_seed(seed, chain_index);
+                let target = CascadeTarget::new(posterior);
+                let config = CascadeConfig {
+                    n_chains: 1,
+                    draws_per_chain: n_draws,
+                    seed: chain_seed,
+                    parallel_chains: false,
+                    ..CascadeConfig::default()
+                };
+                let out = run_cascade(&target, &config);
+                if out.abstained || out.chains.first().is_none_or(Vec::is_empty) {
+                    let reason = out.abstain_reason.as_deref().unwrap_or("no draws returned");
+                    return Err(format!("Cascade abstained: {reason}"));
+                }
+                let chain = out.chains.into_iter().next().unwrap_or_default();
+                Ok(SingleChainRawDraws {
+                    draws: chain,
+                    divergences: usize::try_from(out.diagnostics.n_divergent).unwrap_or(usize::MAX),
+                    max_treedepth_hits: 0,
+                    n_evals: target.eval_count(),
+                    step_size: finite_opt(out.diagnostics.step_size),
+                    e_bfmi: None,
+                })
+            }
+            Self::Nuts => {
+                let oracle = WasmPosteriorOracle::new(posterior, model_name);
+                let plan = InferencePlan::nuts(1, n_warmup, n_draws, seed);
+                let prepared = plan
+                    .prepare(&oracle, &ExecutionDevice::wasm())
+                    .map_err(|e| e.to_string())?;
+                let token = prepared.try_nuts_token().map_err(|e| e.to_string())?;
+                let mut eval = oracle.acquire_evaluator().map_err(|e| e.to_string())?;
+                let out = run_nuts_chain(
+                    token,
+                    &mut eval,
+                    dim,
+                    chain_index,
+                    n_warmup,
+                    n_draws,
+                    seed,
+                    &NutsConfig::default(),
+                )
+                .map_err(|e| e.to_string())?;
+                let mut draws = Vec::with_capacity(n_draws);
+                for d in 0..n_draws {
+                    let start = d * dim;
+                    draws.push(out.draws[start..start + dim].to_vec());
+                }
+                Ok(SingleChainRawDraws {
+                    draws,
+                    divergences: usize::try_from(out.n_divergent).unwrap_or(usize::MAX),
+                    max_treedepth_hits: 0,
+                    n_evals: eval.eval_count,
+                    step_size: finite_opt(out.final_step_size),
+                    e_bfmi: compute_e_bfmi(&out.energies),
+                })
+            }
+            Self::Mams => {
+                if dim < 2 {
+                    return Err(
+                        "MAMS needs at least two sampling dimensions. Choose NUTS instead.".into(),
+                    );
+                }
+                let oracle = WasmPosteriorOracle::new(posterior, model_name);
+                let plan = InferencePlan::nuts(1, n_warmup, n_draws, seed);
+                let _prepared = plan
+                    .prepare(&oracle, &ExecutionDevice::wasm())
+                    .map_err(|e| e.to_string())?;
+                let mut eval = oracle.acquire_evaluator().map_err(|e| e.to_string())?;
+                let mut init_rng =
+                    Substream::new(seed, PhaseDomain::Pilot, chain_index, u64::MAX - 1);
+                let mut init = vec![0.0_f64; dim];
+                init_rng.fill_normal_f64(&mut init);
+                for v in &mut init {
+                    *v *= 0.5;
+                }
+                let chain_cfg = MamsConfig {
+                    n_warmup,
+                    n_draws,
+                    ..MamsConfig::default()
+                };
+                let out = run_mams_chain(&mut eval, &init, &chain_cfg, seed, chain_index)
+                    .map_err(|e| e.to_string())?;
+                let mut draws = Vec::with_capacity(n_draws);
+                for d in 0..n_draws {
+                    let start = d * dim;
+                    draws.push(out.draws[start..start + dim].to_vec());
+                }
+                Ok(SingleChainRawDraws {
+                    draws,
+                    divergences: usize::try_from(out.n_divergent).unwrap_or(usize::MAX),
+                    max_treedepth_hits: 0,
+                    n_evals: out.eval_count,
+                    step_size: finite_opt(out.step_size),
+                    e_bfmi: None,
+                })
+            }
+        }
+    }
+}
+
+fn derive_independent_chain_seed(seed: u64, chain_index: u32) -> u64 {
+    let mut x = seed
+        ^ u64::from(chain_index)
+            .wrapping_add(1)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn compute_e_bfmi(energies: &[f64]) -> Option<f64> {
+    if energies.len() < 2 || energies.iter().any(|e| !e.is_finite()) {
+        return None;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let n = energies.len() as f64;
+    let mean = energies.iter().sum::<f64>() / n;
+    let denom: f64 = energies.iter().map(|&e| (e - mean) * (e - mean)).sum();
+    if denom <= 0.0 || !denom.is_finite() {
+        return None;
+    }
+    let numer: f64 = energies
+        .windows(2)
+        .map(|w| {
+            let d = w[1] - w[0];
+            d * d
+        })
+        .sum();
+    finite_opt(numer / denom)
 }
 
 /// [`Target`] over a [`ReducedPosterior`] for Cascade.
-struct CascadeTarget<'a>(&'a ReducedPosterior);
+struct CascadeTarget<'a> {
+    posterior: &'a ReducedPosterior,
+    evals: AtomicU64,
+}
 
-impl CascadeTarget<'_> {
+impl<'a> CascadeTarget<'a> {
+    fn new(posterior: &'a ReducedPosterior) -> Self {
+        Self {
+            posterior,
+            evals: AtomicU64::new(0),
+        }
+    }
+
+    fn eval_count(&self) -> u64 {
+        self.evals.load(Ordering::Relaxed)
+    }
+
     fn eval(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        self.evals.fetch_add(1, Ordering::Relaxed);
         match self
-            .0
+            .posterior
             .eval_value_grad(x, grad, &mut ReducedScratch::default())
         {
             Outcome::Finite(v) if v.is_finite() && grad.iter().all(|g| g.is_finite()) => v,
@@ -367,7 +553,7 @@ impl CascadeTarget<'_> {
 
 impl Target for CascadeTarget<'_> {
     fn dim(&self) -> usize {
-        self.0.layout().total_dim
+        self.posterior.layout().total_dim
     }
 
     fn log_density(&self, x: &[f64]) -> f64 {
@@ -392,7 +578,8 @@ fn run_cascade_draws(
         parallel_chains: false,
         ..CascadeConfig::default()
     };
-    let out = run_cascade(&CascadeTarget(posterior), &config);
+    let target = CascadeTarget::new(posterior);
+    let out = run_cascade(&target, &config);
     if out.abstained || out.chains.iter().all(Vec::is_empty) {
         let reason = out.abstain_reason.as_deref().unwrap_or("no draws returned");
         return Err(format!("Cascade abstained: {reason}"));
@@ -610,6 +797,206 @@ struct SampleResponse {
     loo: LooPayload,
 }
 
+#[derive(Serialize)]
+struct ResourceEstimateResponse {
+    model_name: String,
+    model_hash: String,
+    param_count: usize,
+    orig_dim: usize,
+    reduced_dim: usize,
+    n_chains: usize,
+    n_draws: usize,
+    warmup: usize,
+    total_draws: u64,
+    draw_buffer_bytes: u64,
+    per_chain_buffer_bytes: u64,
+    arrow_bundle_bytes_est: u64,
+    estimated_total_steps: u64,
+    within_safe_bounds: bool,
+    warning_tier: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning_message: Option<String>,
+}
+
+/// Per-chain diagnostics produced by [`sample_num_chain`] and aggregated by [`combine_chain_fits`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChainWorkerDiagnostics {
+    /// Zero-based deterministic chain index (`0..n_chains`).
+    pub chain_index: u32,
+    /// Divergent transitions during post-warmup sampling.
+    pub divergences: usize,
+    /// Transitions hitting the sampler's max tree depth during post-warmup sampling.
+    pub max_treedepth_hits: usize,
+    /// Total log-density / gradient evaluations across warmup and production.
+    pub n_evals: u64,
+    /// Optional wall-clock milliseconds (populated by JS worker via `performance.now()` on `wasm32`).
+    pub wall_ms: Option<f64>,
+    /// Final adapted step size used during production sampling, if finite.
+    pub step_size: Option<f64>,
+    /// Energy Bayesian Fraction of Missing Information (E-BFMI), if available.
+    #[serde(default)]
+    pub e_bfmi: Option<f64>,
+}
+
+/// Compact metadata emitted alongside each Web Worker's transferable `Float64Array` draw buffer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChainFitMetadata {
+    /// Model name.
+    pub model_name: String,
+    /// Sampler identifier (`nuts`, `cascade`, or `mams`).
+    pub sampler: String,
+    /// Canonical SHA-256 hex digest of the compiled model.
+    pub model_hash: String,
+    /// Original constrained parameter coordinate count.
+    pub orig_dim: usize,
+    /// Unconstrained sampling coordinate count after compiler reductions.
+    pub reduced_dim: usize,
+    /// Total constrained public parameters.
+    pub total_params: usize,
+    /// Count of verified rewrite certificates.
+    pub certificates_verified: usize,
+    /// Count of Pass 1 FP stabilizations.
+    pub fp_stabilizations: usize,
+    /// Count of Pass 3 HMM marginals.
+    pub hmm_marginals: usize,
+    /// Count of Pass 4 multivariate eliminations.
+    pub mv_eliminations: usize,
+    /// Zero-based chain index executed by this worker.
+    pub chain_index: u32,
+    /// Warmup steps used (`None` for self-scheduled samplers such as Cascade).
+    pub warmup: Option<usize>,
+    /// Number of post-warmup draws in this chain.
+    pub n_draws: usize,
+    /// Number of constrained scalar parameters per draw (`param_names.len()`).
+    pub n_params: usize,
+    /// Root RNG seed shared across chains (substreamed by `chain_index`).
+    pub seed: u64,
+    /// Ordered constrained public parameter names (including Pass 3/4 reconstructed latents).
+    pub param_names: Vec<String>,
+    /// Per-chain sampling diagnostics.
+    pub diagnostics: ChainWorkerDiagnostics,
+}
+
+/// Typed binary result for a single Web Worker chain (`sample_num_chain`).
+///
+/// Transfers flat row-major `[n_draws, n_params]` constrained draws directly as an owned JS
+/// `Float64Array` (zero JSON encoding of draws, ready for `postMessage(..., [draws.buffer])`).
+#[wasm_bindgen]
+#[derive(Debug)]
+pub struct ChainFitTypedResult {
+    metadata_json: String,
+    chain_index: u32,
+    n_draws: usize,
+    n_params: usize,
+    param_names: Vec<String>,
+    draws: Vec<f64>,
+}
+
+#[wasm_bindgen]
+impl ChainFitTypedResult {
+    /// Compact JSON metadata (`ChainFitMetadata`) including `param_names` and per-chain diagnostics.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn metadata_json(&self) -> String {
+        self.metadata_json.clone()
+    }
+
+    /// Zero-based deterministic chain index.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn chain_index(&self) -> u32 {
+        self.chain_index
+    }
+
+    /// Number of post-warmup draws in this chain.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn n_draws(&self) -> usize {
+        self.n_draws
+    }
+
+    /// Number of constrained scalar parameters per draw.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn n_params(&self) -> usize {
+        self.n_params
+    }
+
+    /// JSON array of ordered constrained public parameter names.
+    #[wasm_bindgen(getter)]
+    #[must_use]
+    pub fn param_names_json(&self) -> String {
+        serde_json::to_string(&self.param_names).unwrap_or_else(|_| "[]".to_owned())
+    }
+
+    /// Owned JS `Float64Array` of flat row-major `[n_draws, n_params]` constrained draws.
+    #[must_use]
+    pub fn draws(&self) -> Vec<f64> {
+        self.draws.clone()
+    }
+
+    /// Move the flat row-major `[n_draws, n_params]` constrained draws out as an owned JS
+    /// `Float64Array` without an extra Rust-side clone (leaves the internal buffer empty).
+    #[must_use]
+    pub fn take_draws(&mut self) -> Vec<f64> {
+        std::mem::take(&mut self.draws)
+    }
+}
+
+impl ChainFitTypedResult {
+    /// Borrow the raw flat row-major `[n_draws, n_params]` constrained draw slice natively.
+    #[must_use]
+    pub fn draws_slice(&self) -> &[f64] {
+        &self.draws
+    }
+
+    /// Borrow the compact JSON metadata string natively.
+    #[must_use]
+    pub fn metadata_json_str(&self) -> &str {
+        &self.metadata_json
+    }
+
+    /// Borrow the ordered constrained parameter names natively.
+    #[must_use]
+    pub fn param_names(&self) -> &[String] {
+        &self.param_names
+    }
+}
+
+#[derive(Serialize)]
+struct CombinedFitResponse {
+    model_name: String,
+    sampler: String,
+    model_hash: String,
+    orig_dim: usize,
+    reduced_dim: usize,
+    total_params: usize,
+    certificates_verified: usize,
+    fp_stabilizations: usize,
+    hmm_marginals: usize,
+    mv_eliminations: usize,
+    chains: usize,
+    warmup: Option<usize>,
+    draws: usize,
+    divergences: usize,
+    max_treedepth_hits: usize,
+    n_evals: u64,
+    total_draws: usize,
+    wall_ms: Option<f64>,
+    total_cpu_ms: Option<f64>,
+    step_sizes: Vec<Option<f64>>,
+    e_bfmi: Vec<Option<f64>>,
+    max_rhat: Option<f64>,
+    min_ess_bulk: Option<f64>,
+    min_ess_tail: Option<f64>,
+    param_names: Vec<String>,
+    per_chain: Vec<ChainWorkerDiagnostics>,
+    summaries: Vec<ParamSummaryJson>,
+    chain_draws: Vec<ParamTraceJson>,
+    chain_draws_truncated: bool,
+    chain_draws_total_params: usize,
+}
+
 // ============================================================================
 // Pure-Rust Core Implementations (Testable Natively Without JS)
 // ============================================================================
@@ -748,13 +1135,187 @@ pub fn import_stan_to_num_json(
     serde_json::to_string(&resp).map_err(|e| e.to_string())
 }
 
-/// Pure-Rust core for [`sample_num`]: compiles [`ReducedPosterior`], verifies all emitted
-/// certificates, runs `sampler` (`None` = NUTS; see [`Sampler`]) sequentially, reconstructs
-/// full-space draws, and summarizes parameters with `rank_split_rhat_and_bulk_ess`.
+fn validate_sampling_counts(chains: usize, warmup: usize, draws: usize) -> Result<(), String> {
+    if chains == 0 {
+        return Err("n_chains must be >= 1".to_owned());
+    }
+    if draws == 0 {
+        return Err("n_draws must be >= 1".to_owned());
+    }
+    if u32::try_from(chains).is_err() {
+        return Err(format!(
+            "n_chains ({chains}) exceeds u32 chain identifier limit"
+        ));
+    }
+    if warmup > SAFE_MAX_WARMUP_STEPS {
+        return Err(format!(
+            "warmup ({warmup}) exceeds safe per-chain iteration bound ({SAFE_MAX_WARMUP_STEPS})"
+        ));
+    }
+    if warmup.checked_add(draws).is_none() {
+        return Err(format!(
+            "sampling step count overflow: warmup ({warmup}) + draws ({draws})"
+        ));
+    }
+    if chains.checked_mul(draws).is_none() {
+        return Err(format!(
+            "total draw count overflow: chains ({chains}) * draws ({draws})"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_draw_buffer_bounds(
+    chains: usize,
+    draws: usize,
+    n_params: usize,
+) -> Result<usize, String> {
+    let total_draws = chains
+        .checked_mul(draws)
+        .ok_or_else(|| format!("total draw count overflow: chains ({chains}) * draws ({draws})"))?;
+    let width = n_params.max(1);
+    let total_cells = total_draws.checked_mul(width).ok_or_else(|| {
+        format!("draw buffer size overflow: total_draws ({total_draws}) * params ({n_params})")
+    })?;
+    let bytes = total_cells
+        .checked_mul(core::mem::size_of::<f64>())
+        .ok_or_else(|| {
+            format!("draw buffer byte count overflow: cells ({total_cells}) * 8 bytes")
+        })?;
+    if bytes > SAFE_MAX_DRAW_BUFFER_BYTES {
+        return Err(format!(
+            "requested draw buffer ({bytes} bytes for {chains} chains x {draws} draws x {n_params} params) \
+             exceeds safe WASM linear-memory limit ({SAFE_MAX_DRAW_BUFFER_BYTES} bytes)"
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Pure-Rust core for [`estimate_fit_resources`]: compiles model structure and estimates
+/// draw-buffer memory, parameter count, and warning tier for the browser UI indicator.
 ///
 /// # Errors
-/// Returns an error string if compilation, data binding, certificate verification,
-/// sampler execution, or draw reconstruction fails, or if `sampler` is unknown.
+/// Returns an error string on invalid/overflowing counts, model compile errors, or data JSON errors.
+pub fn estimate_fit_resources_json(
+    source: &str,
+    data_json: &str,
+    model: Option<&str>,
+    n_chains: usize,
+    n_draws: usize,
+    warmup: usize,
+) -> Result<String, String> {
+    if n_chains == 0 {
+        return Err("n_chains must be >= 1".to_owned());
+    }
+    if n_draws == 0 {
+        return Err("n_draws must be >= 1".to_owned());
+    }
+    let chains_u64 = u64::try_from(n_chains).map_err(|_| "n_chains overflow".to_owned())?;
+    let draws_u64 = u64::try_from(n_draws).map_err(|_| "n_draws overflow".to_owned())?;
+    let warmup_u64 = u64::try_from(warmup).map_err(|_| "warmup overflow".to_owned())?;
+    let total_draws = chains_u64
+        .checked_mul(draws_u64)
+        .ok_or_else(|| format!("total draws overflow: {n_chains} * {n_draws}"))?;
+    let steps_per_chain = warmup_u64
+        .checked_add(draws_u64)
+        .ok_or_else(|| format!("steps per chain overflow: {warmup} + {n_draws}"))?;
+    let estimated_total_steps = chains_u64
+        .checked_mul(steps_per_chain)
+        .ok_or_else(|| format!("total steps overflow: {n_chains} * ({warmup} + {n_draws})"))?;
+
+    let compiled_model = compile_source(source, &ModuleRegistry::new(), model)
+        .map_err(|e| compile_error_message(&e))?;
+    let bound = parse_data_json(data_json, &compiled_model)?;
+    let plan =
+        compile_plan(&compiled_model, CompileOptions::default()).map_err(|e| e.to_string())?;
+    let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
+    let reduced_dim = count_sampling_coords(&plan, &bound.dim_sizes);
+    let model_hash = plan.model_hash.to_hex();
+
+    let param_count_u64 = u64::try_from(orig_dim).map_err(|_| "param_count overflow".to_owned())?;
+    let per_chain_buffer_bytes = draws_u64
+        .checked_mul(param_count_u64)
+        .and_then(|c| c.checked_mul(8))
+        .ok_or_else(|| "per-chain draw buffer bytes overflow".to_owned())?;
+    let draw_buffer_bytes = total_draws
+        .checked_mul(param_count_u64)
+        .and_then(|c| c.checked_mul(8))
+        .ok_or_else(|| "total draw buffer bytes overflow".to_owned())?;
+    let arrow_bundle_bytes_est = draw_buffer_bytes
+        .checked_add(total_draws.saturating_mul(8))
+        .and_then(|b| b.checked_add(4096))
+        .ok_or_else(|| "estimated Arrow bundle bytes overflow".to_owned())?;
+
+    let within_safe_bounds = draw_buffer_bytes <= SAFE_MAX_DRAW_BUFFER_BYTES as u64
+        && warmup <= SAFE_MAX_WARMUP_STEPS
+        && u32::try_from(n_chains).is_ok();
+    let compute_work = estimated_total_steps.saturating_mul(reduced_dim.max(1) as u64);
+
+    let (warning_tier, warning_message) = if !within_safe_bounds {
+        (
+            "critical",
+            Some(format!(
+                "Requested configuration ({draw_buffer_bytes} bytes) exceeds safe WASM memory or \
+                 iteration bounds; reduce draws, chains, or parameter count."
+            )),
+        )
+    } else if draw_buffer_bytes >= ESTIMATE_CRITICAL_BYTES {
+        (
+            "critical",
+            Some(format!(
+                "Very large browser fit (~{} MiB draw buffer); may approach browser tab memory limits.",
+                draw_buffer_bytes / (1024 * 1024)
+            )),
+        )
+    } else if draw_buffer_bytes >= ESTIMATE_HIGH_BYTES || compute_work >= ESTIMATE_HIGH_WORK {
+        (
+            "high",
+            Some(format!(
+                "Large browser workload (~{} MiB draw buffer, {estimated_total_steps} total steps \
+                 in {reduced_dim}D reduced space); multi-worker execution recommended.",
+                draw_buffer_bytes / (1024 * 1024)
+            )),
+        )
+    } else if draw_buffer_bytes >= ESTIMATE_CAUTION_BYTES || compute_work >= ESTIMATE_CAUTION_WORK {
+        (
+            "caution",
+            Some(format!(
+                "Moderate browser workload (~{} MiB draw buffer, {estimated_total_steps} total steps).",
+                draw_buffer_bytes / (1024 * 1024)
+            )),
+        )
+    } else {
+        ("ok", None)
+    };
+
+    let resp = ResourceEstimateResponse {
+        model_name: compiled_model.name,
+        model_hash,
+        param_count: orig_dim,
+        orig_dim,
+        reduced_dim,
+        n_chains,
+        n_draws,
+        warmup,
+        total_draws,
+        draw_buffer_bytes,
+        per_chain_buffer_bytes,
+        arrow_bundle_bytes_est,
+        estimated_total_steps,
+        within_safe_bounds,
+        warning_tier,
+        warning_message,
+    };
+    serde_json::to_string(&resp).map_err(|e| e.to_string())
+}
+
+/// Pure-Rust core for [`sample_num`]: compiles [`ReducedPosterior`], verifies all emitted
+/// certificates, runs `sampler` (`None` = NUTS; see [`Sampler`]) sequentially, reconstructs
+/// full-space draws, and summarizes parameters with `rank_split_rhat` and `bulk_tail_ess`.
+///
+/// # Errors
+/// Returns an error string if sampling counts are invalid/overflowing, compilation, data binding,
+/// certificate verification, sampler execution, or draw reconstruction fails, or if `sampler` is unknown.
 #[allow(clippy::too_many_arguments)]
 pub fn sample_num_json(
     source: &str,
@@ -767,9 +1328,10 @@ pub fn sample_num_json(
     sampler: Option<&str>,
 ) -> Result<String, String> {
     let sampler = Sampler::parse(sampler)?;
-    let n_chains = chains.clamp(1, MAX_CHAINS);
-    let n_warmup = warmup.min(MAX_WARMUP);
-    let n_draws = draws.clamp(1, MAX_DRAWS);
+    validate_sampling_counts(chains, warmup, draws)?;
+    let n_chains = chains;
+    let n_warmup = warmup;
+    let n_draws = draws;
 
     let compiled_model = compile_source(source, &ModuleRegistry::new(), model)
         .map_err(|e| compile_error_message(&e))?;
@@ -782,6 +1344,7 @@ pub fn sample_num_json(
     let hmm_marginals = plan.hmm_marginals.len();
     let mv_eliminations = plan.mv_eliminations.len();
     let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
+    validate_draw_buffer_bounds(n_chains, n_draws, orig_dim)?;
     let model_hash = plan.model_hash.to_hex();
     let posterior = ReducedPosterior::bind(plan, &bound)?;
     let reduced_dim = posterior.layout().total_dim;
@@ -865,6 +1428,329 @@ pub fn sample_num_json(
         chain_draws_total_params,
         ppc,
         loo,
+    };
+    serde_json::to_string(&resp).map_err(|e| e.to_string())
+}
+
+/// Pure-Rust core for [`sample_num_chain`]: runs a single deterministic chain (`chain_index`)
+/// suitable for a 1-worker-per-chain browser Web Worker pool.
+///
+/// Returns a [`ChainFitTypedResult`] carrying flat row-major `[n_draws, n_params]` constrained
+/// draws (including Pass 3/4 reconstructed latents via `ordered_public_params`) and compact
+/// per-chain metadata/diagnostics JSON.
+///
+/// # Errors
+/// Returns an error string on invalid counts, compilation, data binding, certificate verification,
+/// sampler execution, or draw reconstruction failure.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn sample_num_chain_typed(
+    source: &str,
+    data_json: &str,
+    model: Option<&str>,
+    chain_index: u32,
+    warmup: usize,
+    draws: usize,
+    seed: u64,
+    sampler: Option<&str>,
+) -> Result<ChainFitTypedResult, String> {
+    let sampler = Sampler::parse(sampler)?;
+    validate_sampling_counts(1, warmup, draws)?;
+
+    let compiled_model = compile_source(source, &ModuleRegistry::new(), model)
+        .map_err(|e| compile_error_message(&e))?;
+    let bound = parse_data_json(data_json, &compiled_model)?;
+    let plan =
+        compile_plan(&compiled_model, CompileOptions::default()).map_err(|e| e.to_string())?;
+
+    let certificates_verified = verify_all_certificates(&plan)?.len();
+    let fp_stabilizations = plan.fp_stabilizations.len();
+    let hmm_marginals = plan.hmm_marginals.len();
+    let mv_eliminations = plan.mv_eliminations.len();
+    let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
+    validate_draw_buffer_bounds(1, draws, orig_dim)?;
+
+    let model_hash = plan.model_hash.to_hex();
+    let posterior = ReducedPosterior::bind(plan, &bound)?;
+    let reduced_dim = posterior.layout().total_dim;
+
+    let raw = sampler.run_single_chain(
+        &posterior,
+        &compiled_model.name,
+        chain_index,
+        warmup,
+        draws,
+        seed,
+    )?;
+    let out_draws = raw.draws.len();
+    if out_draws == 0 {
+        return Err(format!(
+            "{} returned 0 draws for chain {chain_index}",
+            sampler.label()
+        ));
+    }
+
+    let mut reconstructed = Vec::with_capacity(out_draws);
+    for (d, q) in raw.draws.iter().enumerate() {
+        let draw_seed = reconstruction_seed(seed, chain_index, d as u64);
+        reconstructed.push(posterior.reconstruct(q, draw_seed)?);
+    }
+
+    let first = reconstructed
+        .first()
+        .ok_or_else(|| "no reconstructed draws available".to_owned())?;
+    let ordered_vars = ordered_public_params(posterior.plan(), first);
+    let mut param_names = Vec::new();
+    for &(var_name, len) in &ordered_vars {
+        if len == 1 {
+            param_names.push(var_name.to_owned());
+        } else {
+            for k in 0..len {
+                param_names.push(format!("{var_name}[{k}]"));
+            }
+        }
+    }
+    let n_params = param_names.len();
+    let total_cells = out_draws
+        .checked_mul(n_params)
+        .ok_or_else(|| "single-chain flat draw buffer size overflow".to_owned())?;
+    let mut flat_draws = Vec::with_capacity(total_cells);
+    for (d, draw) in reconstructed.iter().enumerate() {
+        for &(var_name, expected_len) in &ordered_vars {
+            let vals = draw
+                .values
+                .get(var_name)
+                .ok_or_else(|| format!("draw {d} missing reconstructed variable `{var_name}`"))?;
+            if vals.len() != expected_len {
+                return Err(format!(
+                    "draw {d} variable `{var_name}` expected length {expected_len}, got {}",
+                    vals.len()
+                ));
+            }
+            flat_draws.extend_from_slice(vals);
+        }
+    }
+
+    let diagnostics = ChainWorkerDiagnostics {
+        chain_index,
+        divergences: raw.divergences,
+        max_treedepth_hits: raw.max_treedepth_hits,
+        n_evals: raw.n_evals,
+        wall_ms: None,
+        step_size: raw.step_size,
+        e_bfmi: raw.e_bfmi,
+    };
+    let metadata = ChainFitMetadata {
+        model_name: compiled_model.name,
+        sampler: sampler.id().to_owned(),
+        model_hash,
+        orig_dim,
+        reduced_dim,
+        total_params: orig_dim,
+        certificates_verified,
+        fp_stabilizations,
+        hmm_marginals,
+        mv_eliminations,
+        chain_index,
+        warmup: sampler.uses_warmup().then_some(warmup),
+        n_draws: out_draws,
+        n_params,
+        seed,
+        param_names: param_names.clone(),
+        diagnostics,
+    };
+    let metadata_json = serde_json::to_string(&metadata).map_err(|e| e.to_string())?;
+    Ok(ChainFitTypedResult {
+        metadata_json,
+        chain_index,
+        n_draws: out_draws,
+        n_params,
+        param_names,
+        draws: flat_draws,
+    })
+}
+
+/// Pure-Rust core for [`combine_chain_fits`]: combines flat `[n_chains, n_draws, n_params]`
+/// draw buffers and per-chain [`ChainFitMetadata`] JSON from `C` independent Web Workers into
+/// full multi-chain Vehtari split-$\hat{R}$, bulk/tail ESS, MCSE, quantiles, summaries,
+/// bounded trace draws, and combined diagnostics matching multi-chain [`sample_num_json`].
+///
+/// # Errors
+/// Returns an error string if metadata JSON is invalid, chains disagree on shape/model/params,
+/// or `flat_draws.len()` does not equal `n_chains * n_draws * n_params`.
+#[allow(clippy::too_many_lines)]
+pub fn combine_chain_fits_json(
+    flat_draws: &[f64],
+    chain_metadata_json: &str,
+) -> Result<String, String> {
+    let metas: Vec<ChainFitMetadata> = serde_json::from_str(chain_metadata_json)
+        .map_err(|e| format!("invalid chain metadata JSON: {e}"))?;
+    if metas.is_empty() {
+        return Err("combine_chain_fits requires at least 1 chain".to_owned());
+    }
+    let first = &metas[0];
+    let n_chains = metas.len();
+    let n_draws = first.n_draws;
+    let n_params = first.param_names.len();
+    if n_draws == 0 {
+        return Err("chain metadata has n_draws == 0".to_owned());
+    }
+    if first.n_params != n_params {
+        return Err(format!(
+            "chain 0 metadata mismatch: n_params={} != param_names.len()={n_params}",
+            first.n_params
+        ));
+    }
+
+    for (idx, m) in metas.iter().enumerate().skip(1) {
+        if m.model_hash != first.model_hash {
+            return Err(format!(
+                "chain {idx} model_hash `{}` does not match chain 0 `{}`",
+                m.model_hash, first.model_hash
+            ));
+        }
+        if m.model_name != first.model_name {
+            return Err(format!(
+                "chain {idx} model_name `{}` does not match chain 0 `{}`",
+                m.model_name, first.model_name
+            ));
+        }
+        if m.sampler != first.sampler {
+            return Err(format!(
+                "chain {idx} sampler `{}` does not match chain 0 `{}`",
+                m.sampler, first.sampler
+            ));
+        }
+        if m.n_draws != n_draws {
+            return Err(format!(
+                "chain {idx} n_draws ({}) does not match chain 0 ({n_draws})",
+                m.n_draws
+            ));
+        }
+        if m.n_params != n_params || m.param_names != first.param_names {
+            return Err(format!(
+                "chain {idx} parameter layout does not match chain 0"
+            ));
+        }
+    }
+
+    let total_draws = n_chains
+        .checked_mul(n_draws)
+        .ok_or_else(|| "combined total_draws overflow".to_owned())?;
+    let expected_len = total_draws
+        .checked_mul(n_params)
+        .ok_or_else(|| "combined draw buffer length overflow".to_owned())?;
+    if flat_draws.len() != expected_len {
+        return Err(format!(
+            "flat_draws length mismatch: expected {expected_len} ({n_chains} chains x {n_draws} draws x {n_params} params), got {}",
+            flat_draws.len()
+        ));
+    }
+
+    let mut param_buf = vec![0.0_f64; total_draws];
+    let mut summaries = Vec::with_capacity(n_params);
+    let chain_stride = n_draws * n_params;
+    for (p, name) in first.param_names.iter().enumerate() {
+        for c in 0..n_chains {
+            let chain_base = c * chain_stride;
+            let dst_base = c * n_draws;
+            for d in 0..n_draws {
+                param_buf[dst_base + d] = flat_draws[chain_base + d * n_params + p];
+            }
+        }
+        summaries.push(summarize_chains(name, &param_buf, n_chains, n_draws));
+    }
+
+    let max_draws_per_chain =
+        (MAX_TRACE_DRAWS_PER_PARAM / n_chains.max(1)).clamp(1, MAX_TRACE_DRAWS_PER_CHAIN);
+    let draw_indices = evenly_strided_indices(n_draws, max_draws_per_chain);
+    let draws_subsampled = draw_indices.len() < n_draws;
+    let trace_param_count = n_params.min(MAX_TRACE_PARAMS);
+    let mut chain_draws = Vec::with_capacity(trace_param_count);
+    for (p, name) in first.param_names.iter().enumerate().take(trace_param_count) {
+        let mut chains_vec = Vec::with_capacity(n_chains);
+        for c in 0..n_chains {
+            let chain_base = c * chain_stride;
+            let mut vals = Vec::with_capacity(draw_indices.len());
+            for &d in &draw_indices {
+                vals.push(flat_draws[chain_base + d * n_params + p]);
+            }
+            chains_vec.push(vals);
+        }
+        chain_draws.push(ParamTraceJson {
+            name: name.clone(),
+            chains: chains_vec,
+        });
+    }
+    let chain_draws_truncated = n_params > MAX_TRACE_PARAMS || draws_subsampled;
+
+    let mut divergences = 0usize;
+    let mut max_treedepth_hits = 0usize;
+    let mut n_evals = 0u64;
+    let mut wall_ms: Option<f64> = None;
+    let mut total_cpu_ms: Option<f64> = None;
+    let mut step_sizes = Vec::with_capacity(n_chains);
+    let mut e_bfmi = Vec::with_capacity(n_chains);
+    let mut per_chain = Vec::with_capacity(n_chains);
+
+    for m in &metas {
+        let diag = &m.diagnostics;
+        divergences = divergences.saturating_add(diag.divergences);
+        max_treedepth_hits = max_treedepth_hits.saturating_add(diag.max_treedepth_hits);
+        n_evals = n_evals.saturating_add(diag.n_evals);
+        if let Some(ms) = diag.wall_ms
+            && ms.is_finite()
+        {
+            wall_ms = Some(wall_ms.map_or(ms, |cur| cur.max(ms)));
+            total_cpu_ms = Some(total_cpu_ms.map_or(ms, |cur| cur + ms));
+        }
+        step_sizes.push(diag.step_size);
+        e_bfmi.push(diag.e_bfmi);
+        per_chain.push(diag.clone());
+    }
+
+    let max_rhat = summaries.iter().filter_map(|s| s.rhat).reduce(f64::max);
+    let min_ess_bulk = summaries
+        .iter()
+        .map(|s| s.ess_bulk)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .reduce(f64::min);
+    let min_ess_tail = summaries
+        .iter()
+        .map(|s| s.ess_tail)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .reduce(f64::min);
+
+    let resp = CombinedFitResponse {
+        model_name: first.model_name.clone(),
+        sampler: first.sampler.clone(),
+        model_hash: first.model_hash.clone(),
+        orig_dim: first.orig_dim,
+        reduced_dim: first.reduced_dim,
+        total_params: first.total_params,
+        certificates_verified: first.certificates_verified,
+        fp_stabilizations: first.fp_stabilizations,
+        hmm_marginals: first.hmm_marginals,
+        mv_eliminations: first.mv_eliminations,
+        chains: n_chains,
+        warmup: first.warmup,
+        draws: n_draws,
+        divergences,
+        max_treedepth_hits,
+        n_evals,
+        total_draws,
+        wall_ms,
+        total_cpu_ms,
+        step_sizes,
+        e_bfmi,
+        max_rhat,
+        min_ess_bulk,
+        min_ess_tail,
+        param_names: first.param_names.clone(),
+        per_chain,
+        summaries,
+        chain_draws,
+        chain_draws_truncated,
+        chain_draws_total_params: n_params,
     };
     serde_json::to_string(&resp).map_err(|e| e.to_string())
 }
@@ -1022,14 +1908,40 @@ pub fn prior_predictive_num(
         .map_err(|e| JsValue::from_str(&e))
 }
 
-/// Compiles [`ReducedPosterior`], verifies all certificates, runs `sampler` (omitted = NUTS;
-/// see [`list_samplers`]) in-browser (clamped to `chains <= 8`, `warmup <= 2000`, `draws <= 5000`), reconstructs full-space
-/// draws, and returns compact JSON posterior summaries (`R-hat`, bulk/tail ESS, MCSE),
-/// per-chain trace draws, posterior predictive checks (`ppc`), and PSIS-LOO/WAIC (`loo`).
+/// Estimates draw-buffer memory bytes, parameter count, and warning tier for a `.num` fit
+/// without running sampling, powering the browser UI's memory/runtime indicator.
 ///
 /// # Errors
-/// Returns a `JsValue` error string on compile, data binding, certificate verification,
-/// or sampling failures.
+/// Returns a `JsValue` error string on invalid counts (`0` or overflow), compile errors, or bad data JSON.
+#[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value)]
+pub fn estimate_fit_resources(
+    model_src: &str,
+    data_json: &str,
+    n_chains: usize,
+    n_draws: usize,
+    warmup: usize,
+    model: Option<String>,
+) -> Result<String, JsValue> {
+    estimate_fit_resources_json(
+        model_src,
+        data_json,
+        model.as_deref(),
+        n_chains,
+        n_draws,
+        warmup,
+    )
+    .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Compiles [`ReducedPosterior`], verifies all certificates, runs `sampler` (omitted = NUTS;
+/// see [`list_samplers`]) in-browser, reconstructs full-space draws, and returns compact JSON
+/// posterior summaries (`R-hat`, bulk/tail ESS, MCSE), per-chain trace draws, posterior predictive
+/// checks (`ppc`), and PSIS-LOO/WAIC (`loo`).
+///
+/// # Errors
+/// Returns a `JsValue` error string on invalid/overflowing counts, compile, data binding,
+/// certificate verification, or sampling failures.
 #[wasm_bindgen]
 #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 pub fn sample_num(
@@ -1053,6 +1965,54 @@ pub fn sample_num(
         sampler.as_deref(),
     )
     .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Per-chain Web Worker entry point: compiles [`ReducedPosterior`], verifies all certificates,
+/// runs a single deterministic chain (`chain_index`), and returns a [`ChainFitTypedResult`]
+/// with flat row-major `[n_draws, n_params]` constrained draws (`Float64Array`, transferable
+/// across Web Workers) and compact per-chain diagnostics/metadata JSON.
+///
+/// # Errors
+/// Returns a `JsValue` error string on invalid counts, compile, data binding, certificate
+/// verification, or sampling failures.
+#[wasm_bindgen]
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+pub fn sample_num_chain(
+    source: &str,
+    data_json: &str,
+    model: Option<String>,
+    chain_index: u32,
+    warmup: usize,
+    draws: usize,
+    seed: u64,
+    sampler: Option<String>,
+) -> Result<ChainFitTypedResult, JsValue> {
+    sample_num_chain_typed(
+        source,
+        data_json,
+        model.as_deref(),
+        chain_index,
+        warmup,
+        draws,
+        seed,
+        sampler.as_deref(),
+    )
+    .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Combines flat `[n_chains, n_draws, n_params]` constrained draws (`Float64Array`) and
+/// per-chain metadata JSON from `C` independent Web Workers into full multi-chain Vehtari
+/// split-Rhat, bulk/tail ESS, MCSE, quantiles, summaries, bounded traces, and combined
+/// diagnostics matching multi-chain [`sample_num`].
+///
+/// # Errors
+/// Returns a `JsValue` error string on malformed metadata, mismatched chains, or buffer length mismatch.
+#[wasm_bindgen]
+pub fn combine_chain_fits(
+    flat_draws: &[f64],
+    chain_metadata_json: &str,
+) -> Result<String, JsValue> {
+    combine_chain_fits_json(flat_draws, chain_metadata_json).map_err(|e| JsValue::from_str(&e))
 }
 
 // ============================================================================
@@ -3828,5 +4788,261 @@ model pass5_hygiene[J](y: real[J], sigma: positive[J]) {
                 "internal Pass 5 auxiliary `{aux_name}` leaked into `{field}`"
             );
         }
+    }
+
+    #[test]
+    fn wasm_ppl_cap_removal_and_sanity_validation() {
+        let scalar = "model scalar() { x ~ normal(0, 1) }";
+
+        // Zero counts and overflows rejected cleanly (never silently clamped or panicking).
+        assert!(
+            sample_num_json(scalar, "{}", None, 0, 10, 10, 1, None)
+                .unwrap_err()
+                .contains("n_chains")
+        );
+        assert!(
+            sample_num_json(scalar, "{}", None, 1, 10, 0, 1, None)
+                .unwrap_err()
+                .contains("n_draws")
+        );
+        assert!(sample_num_json(scalar, "{}", None, usize::MAX, 10, 10, 1, None).is_err());
+        assert!(sample_num_json(scalar, "{}", None, 2, usize::MAX, 10, 1, None).is_err());
+        assert!(sample_num_json(scalar, "{}", None, 2, 10, usize::MAX, 1, None).is_err());
+        assert!(sample_num_chain_typed(scalar, "{}", None, 0, 10, 0, 1, None).is_err());
+        assert!(sample_num_chain_typed(scalar, "{}", None, 0, usize::MAX, 10, 1, None).is_err());
+        assert!(sample_num_chain_typed(scalar, "{}", None, 0, 10, usize::MAX, 1, None).is_err());
+
+        // Exceeds old MAX_CHAINS = 8 without clamping.
+        let v_chains =
+            json(&sample_num_json(scalar, "{}", None, 10, 10, 10, 7, None).expect("10 chains"));
+        assert_eq!(v_chains["chains"], 10);
+        assert_eq!(v_chains["total_draws"], 100);
+
+        // Exceeds old MAX_DRAWS = 5_000 without clamping (fast 1D standard normal).
+        let v_draws =
+            json(&sample_num_json(scalar, "{}", None, 1, 20, 5_100, 9, None).expect("5100 draws"));
+        assert_eq!(v_draws["draws"], 5_100);
+        assert_eq!(v_draws["total_draws"], 5_100);
+
+        // Exceeds old MAX_WARMUP = 2_000 without clamping.
+        let v_warmup = json(
+            &sample_num_json(scalar, "{}", None, 1, 2_100, 10, 11, None).expect("2100 warmup"),
+        );
+        assert_eq!(v_warmup["warmup"], 2_100);
+        assert_eq!(v_warmup["draws"], 10);
+    }
+
+    #[test]
+    fn wasm_ppl_estimate_fit_resources_tiers_and_overflow_checks() {
+        let data_json = r#"{
+            "dims": { "School": 8, "Obs": 8 },
+            "school": [0, 1, 2, 3, 4, 5, 6, 7],
+            "y": [28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0]
+        }"#;
+        let ok = json(
+            &estimate_fit_resources_json(SCHOOLS_NUM, data_json, Some("schools"), 4, 1_000, 1_000)
+                .expect("ok estimate"),
+        );
+        assert_eq!(ok["param_count"], 11);
+        assert_eq!(ok["reduced_dim"], 3);
+        assert_eq!(ok["total_draws"], 4_000);
+        assert_eq!(ok["draw_buffer_bytes"], 4_000 * 11 * 8);
+        assert_eq!(ok["per_chain_buffer_bytes"], 1_000 * 11 * 8);
+        assert_eq!(ok["within_safe_bounds"], true);
+        assert_eq!(ok["warning_tier"], "ok");
+        assert!(ok["warning_message"].is_null());
+
+        // Large hierarchical model exceeding 32 MiB -> caution, >128 MiB -> high, >512 MiB -> critical.
+        let big_data = r#"{ "dims": { "School": 10000, "Obs": 10000 } }"#;
+        let caution = json(
+            &estimate_fit_resources_json(SCHOOLS_NUM, big_data, Some("schools"), 4, 200, 200)
+                .expect("caution estimate"),
+        );
+        assert_eq!(caution["param_count"], 10_003);
+        assert_eq!(caution["reduced_dim"], 3);
+        // 4 * 200 * 10003 * 8 = 64_019_200 bytes (~61 MiB) -> caution
+        assert_eq!(caution["warning_tier"], "caution");
+        assert_eq!(caution["within_safe_bounds"], true);
+
+        let high = json(
+            &estimate_fit_resources_json(SCHOOLS_NUM, big_data, Some("schools"), 4, 500, 500)
+                .expect("high estimate"),
+        );
+        // 4 * 500 * 10003 * 8 = 160_048_000 bytes (~152 MiB) -> high
+        assert_eq!(high["warning_tier"], "high");
+        assert_eq!(high["within_safe_bounds"], true);
+
+        let critical = json(
+            &estimate_fit_resources_json(SCHOOLS_NUM, big_data, Some("schools"), 8, 2_000, 1_000)
+                .expect("critical estimate"),
+        );
+        // 8 * 2000 * 10003 * 8 = 1.28 GB -> critical & exceeds safe bounds
+        assert_eq!(critical["warning_tier"], "critical");
+        assert_eq!(critical["within_safe_bounds"], false);
+
+        // Invalid / overflowing inputs return clean errors.
+        assert!(estimate_fit_resources_json(SCHOOLS_NUM, data_json, None, 0, 100, 100).is_err());
+        assert!(estimate_fit_resources_json(SCHOOLS_NUM, data_json, None, 4, 0, 100).is_err());
+        assert!(
+            estimate_fit_resources_json(SCHOOLS_NUM, data_json, None, usize::MAX, 100, 100)
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wasm_ppl_worker_pool_split_and_combine_matches_multichain_bit_for_bit() {
+        let data_json = r#"{
+            "dims": { "School": 8, "Obs": 8 },
+            "school": [0, 1, 2, 3, 4, 5, 6, 7],
+            "y": [28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0]
+        }"#;
+        let n_chains = 4usize;
+        let warmup = 80usize;
+        let draws = 100usize;
+        let seed = 42u64;
+
+        let multi = json(
+            &sample_num_json(
+                SCHOOLS_NUM,
+                data_json,
+                Some("schools"),
+                n_chains,
+                warmup,
+                draws,
+                seed,
+                None,
+            )
+            .expect("multi-chain schools"),
+        );
+
+        let mut flat = Vec::new();
+        let mut metas: Vec<ChainFitMetadata> = Vec::new();
+        for c in 0..u32::try_from(n_chains).expect("u32") {
+            let mut chain_res = sample_num_chain_typed(
+                SCHOOLS_NUM,
+                data_json,
+                Some("schools"),
+                c,
+                warmup,
+                draws,
+                seed,
+                None,
+            )
+            .expect("single worker chain");
+            assert_eq!(chain_res.chain_index(), c);
+            assert_eq!(chain_res.n_draws(), draws);
+            assert_eq!(chain_res.n_params(), 11);
+            assert_eq!(chain_res.draws_slice().len(), draws * 11);
+
+            let mut meta: ChainFitMetadata =
+                serde_json::from_str(chain_res.metadata_json_str()).expect("chain meta");
+            assert!(meta.diagnostics.n_evals > 0, "expected positive n_evals");
+            assert!(
+                meta.diagnostics.step_size.is_some_and(f64::is_finite),
+                "expected finite step_size"
+            );
+            assert!(
+                meta.diagnostics.e_bfmi.is_some_and(f64::is_finite),
+                "expected finite e_bfmi"
+            );
+            // Simulate JS worker setting wall_ms via performance.now().
+            meta.diagnostics.wall_ms = Some(10.0 + f64::from(c) * 2.5);
+            metas.push(meta);
+            flat.extend_from_slice(&chain_res.take_draws());
+            assert_eq!(chain_res.draws_slice().len(), 0);
+        }
+
+        let metas_json = serde_json::to_string(&metas).expect("serialize metas");
+        let combined = json(&combine_chain_fits_json(&flat, &metas_json).expect("combine"));
+
+        assert_eq!(combined["model_name"], multi["model_name"]);
+        assert_eq!(combined["model_hash"], multi["model_hash"]);
+        assert_eq!(combined["orig_dim"], 11);
+        assert_eq!(combined["reduced_dim"], 3);
+        assert_eq!(combined["chains"], n_chains);
+        assert_eq!(combined["draws"], draws);
+        assert_eq!(combined["total_draws"], n_chains * draws);
+        assert_eq!(combined["divergences"], multi["divergences"]);
+        assert_eq!(combined["wall_ms"], 17.5);
+        assert_eq!(combined["total_cpu_ms"], 10.0 + 12.5 + 15.0 + 17.5);
+        assert!(combined["n_evals"].as_u64().is_some_and(|e| e > 0));
+        assert!(combined["max_rhat"].as_f64().is_some_and(|r| r < 1.15));
+        assert!(combined["min_ess_bulk"].as_f64().is_some_and(|e| e > 10.0));
+        assert!(combined["min_ess_tail"].as_f64().is_some_and(|e| e > 10.0));
+
+        // Summaries must match multi-chain sample_num bit-for-bit across all 11 parameters
+        // (including Pass 4 collapsed & reconstructed alpha[0..8])!
+        let m_sum = multi["summaries"].as_array().expect("multi summaries");
+        let c_sum = combined["summaries"]
+            .as_array()
+            .expect("combined summaries");
+        assert_eq!(c_sum.len(), m_sum.len());
+        for (a, b) in c_sum.iter().zip(m_sum.iter()) {
+            assert_eq!(a["name"], b["name"]);
+            for field in [
+                "mean", "sd", "q05", "q50", "q95", "rhat", "ess_bulk", "ess_tail", "mcse",
+            ] {
+                let fa = a[field].as_f64().expect("finite combined");
+                let fb = b[field].as_f64().expect("finite multi");
+                assert_eq!(
+                    fa.to_bits(),
+                    fb.to_bits(),
+                    "bit mismatch on {} {}: {fa} vs {fb}",
+                    a["name"],
+                    field
+                );
+            }
+        }
+
+        // Also verify MAMS worker parity and Cascade worker path.
+        let mams_multi = json(
+            &sample_num_json(
+                SCHOOLS_NUM,
+                data_json,
+                Some("schools"),
+                2,
+                60,
+                60,
+                77,
+                Some("mams"),
+            )
+            .expect("mams multi"),
+        );
+        let mut mams_flat = Vec::new();
+        let mut mams_metas: Vec<ChainFitMetadata> = Vec::new();
+        for c in 0..2u32 {
+            let mut ch = sample_num_chain_typed(
+                SCHOOLS_NUM,
+                data_json,
+                Some("schools"),
+                c,
+                60,
+                60,
+                77,
+                Some("mams"),
+            )
+            .expect("mams chain");
+            mams_metas.push(serde_json::from_str(ch.metadata_json_str()).expect("meta"));
+            mams_flat.extend_from_slice(&ch.take_draws());
+        }
+        let mams_combined = json(
+            &combine_chain_fits_json(
+                &mams_flat,
+                &serde_json::to_string(&mams_metas).expect("json"),
+            )
+            .expect("mams combine"),
+        );
+        assert_eq!(mams_combined["summaries"], mams_multi["summaries"]);
+
+        // Error paths in combine_chain_fits_json
+        assert!(combine_chain_fits_json(&[], "[]").is_err());
+        assert!(combine_chain_fits_json(&flat[..flat.len() - 1], &metas_json).is_err());
+        let mut bad_metas = metas.clone();
+        bad_metas[1].n_draws += 1;
+        assert!(
+            combine_chain_fits_json(&flat, &serde_json::to_string(&bad_metas).expect("json"))
+                .is_err()
+        );
     }
 }
