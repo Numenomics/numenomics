@@ -734,6 +734,51 @@ pub fn beta_inc(a: f64, b: f64, x: f64, y: f64) -> f64 {
     }
 }
 
+/// Log complementary CDF `log P(X > x)` for `X ~ student_t(nu, mu, sigma)`.
+///
+/// Exact `-ln(2)` at `x == mu`, cancellation-free `log1p(-0.5 * I_x(nu/2, 1/2))` for `x < mu`,
+/// and log-space continued fraction for `x > mu` so extreme upper tails do not underflow.
+/// Returns `NaN` for invalid `nu <= 0`, `sigma <= 0`, or non-finite inputs.
+#[must_use]
+pub fn student_t_lccdf(x: f64, nu: f64, mu: f64, sigma: f64) -> f64 {
+    if !(x.is_finite()
+        && nu > 0.0
+        && nu.is_finite()
+        && mu.is_finite()
+        && sigma > 0.0
+        && sigma.is_finite())
+    {
+        return f64::NAN;
+    }
+    let t = (x - mu) / sigma;
+    if !t.is_finite() {
+        return f64::NAN;
+    }
+    if t == 0.0 {
+        return -std::f64::consts::LN_2;
+    }
+    let a = 0.5 * nu;
+    let b = 0.5;
+    let (px, py) = if t.abs() > 1e150 {
+        let ratio = (nu.sqrt() / t).powi(2);
+        (ratio, 1.0)
+    } else {
+        let u = (t * t) / nu;
+        (1.0 / (1.0 + u), u / (1.0 + u))
+    };
+    if t > 0.0 {
+        let ln_ibeta = if px < (a + 1.0) / (a + b + 2.0) {
+            let ln_kernel = lgamma(a + b) - lgamma(a) - lgamma(b) + a * px.ln() + b * py.ln();
+            ln_kernel + (beta_fraction(a, b, px) / a).ln()
+        } else {
+            beta_inc(a, b, px, py).ln()
+        };
+        -std::f64::consts::LN_2 + ln_ibeta
+    } else {
+        (-0.5 * beta_inc(a, b, px, py)).ln_1p()
+    }
+}
+
 /// Continued fraction of the incomplete beta function, by Lentz's recurrence.
 fn beta_fraction(a: f64, b: f64, x: f64) -> f64 {
     let mut c = 1.0;
@@ -757,4 +802,74 @@ fn beta_fraction(a: f64, b: f64, x: f64) -> f64 {
         }
     }
     h
+}
+
+#[cfg(test)]
+mod student_t_lccdf_tests {
+    use super::*;
+
+    #[test]
+    fn student_t_lccdf_matches_closed_forms() {
+        // Zero-centered at x == mu is exact -ln(2) for any nu, sigma.
+        for (nu, sigma) in [(1.0, 1.0), (3.0, 2.5), (7.5, 0.4), (100.0, 10.0)] {
+            assert_eq!(
+                student_t_lccdf(0.0, nu, 0.0, sigma),
+                -std::f64::consts::LN_2
+            );
+            assert_eq!(
+                student_t_lccdf(1.5, nu, 1.5, sigma),
+                -std::f64::consts::LN_2
+            );
+        }
+        // nu == 1 (Cauchy): P(X > x) = 0.5 - atan((x - mu)/sigma) / pi = atan2(sigma, x - mu) / pi.
+        for &(x, mu, sigma) in &[
+            (0.0_f64, 1.2_f64, 2.5_f64),
+            (0.0, -1.2, 2.5),
+            (0.0, -20.0, 1.0),
+            (0.0, 5.0, 0.3),
+        ] {
+            let expected = (sigma.atan2(x - mu) / std::f64::consts::PI).ln();
+            let got = student_t_lccdf(x, 1.0, mu, sigma);
+            assert!(
+                (got - expected).abs() < 1e-13,
+                "nu=1 x={x} mu={mu} sigma={sigma}: got {got}, expected {expected}"
+            );
+        }
+        // nu == 2: P(T > t) = 0.5 * (1 - t / sqrt(2 + t^2)).
+        for &(x, mu, sigma) in &[
+            (0.0_f64, 1.0_f64, 2.0_f64),
+            (0.0, -1.5, 0.7),
+            (0.0, -10.0, 1.0),
+        ] {
+            let t = (x - mu) / sigma;
+            let expected = if t > 0.0 {
+                // 0.5 * (1 - t / sqrt(2 + t^2)) = 1 / (sqrt(2 + t^2) * (sqrt(2 + t^2) + t))
+                let s = (2.0 + t * t).sqrt();
+                (1.0 / (s * (s + t))).ln()
+            } else {
+                (0.5 * (1.0 - t / (2.0 + t * t).sqrt())).ln()
+            };
+            let got = student_t_lccdf(x, 2.0, mu, sigma);
+            assert!(
+                (got - expected).abs() < 1e-13,
+                "nu=2 x={x} mu={mu} sigma={sigma}: got {got}, expected {expected}"
+            );
+        }
+        // nu == 3: P(T > t) = 0.5 - (atan(t/sqrt(3)) + (t/sqrt(3)) / (1 + t^2/3)) / pi.
+        for &(x, mu, sigma) in &[
+            (0.0_f64, 1.0_f64, 2.5_f64),
+            (0.0, -1.0, 2.5),
+            (0.0, 3.0, 0.5),
+        ] {
+            let t = (x - mu) / sigma;
+            let r = t / 3.0_f64.sqrt();
+            let cdf = 0.5 + (r.atan() + r / (1.0 + r * r)) / std::f64::consts::PI;
+            let expected = (1.0 - cdf).ln();
+            let got = student_t_lccdf(x, 3.0, mu, sigma);
+            assert!(
+                (got - expected).abs() < 1e-13,
+                "nu=3 x={x} mu={mu} sigma={sigma}: got {got}, expected {expected}"
+            );
+        }
+    }
 }

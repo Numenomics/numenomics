@@ -6,10 +6,10 @@ use crate::ast::{
 };
 use numenomics_model::{
     Atom, Bounds, DensityKernel, DimId, DimKind, DistFamily, DistModifier, Dtype, ExprId, ExprKind,
-    FactorKind, FactorRole, GpKernel, IndexMap, KernelId, LinOp, Literal, MapOp, Model,
-    ODE_BDF_USER_PREFIX, ODE_RK45_USER_PREFIX, PotentialRole, ReduceOp, ScanOutput, Size,
-    SourceSpan, Stage, Support, Ty, VEC_LIKE_KERNEL, VarId, VarKind, is_ode_kernel,
-    is_rk45_ode_kernel, parse_user_ode_kernel,
+    FactorKind, FactorRole, GpKernel, IndexMap, KernelId, LinOp, Literal, MATRIX_INVERSE_KERNEL,
+    MapOp, Model, ODE_BDF_USER_PREFIX, ODE_RK45_USER_PREFIX, PotentialRole, QR_THIN_Q_KERNEL,
+    QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL, ScanOutput, Size, SourceSpan, Stage, Support, Ty,
+    VEC_LIKE_KERNEL, VarId, VarKind, is_ode_kernel, is_rk45_ode_kernel, parse_user_ode_kernel,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -123,8 +123,15 @@ pub(crate) fn is_builtin_expr_fn_name(name: &str) -> bool {
             | "square"
             | "inv"
             | "relu"
-    ) || name == VEC_LIKE_KERNEL
-        || is_ode_kernel(name)
+            | "transpose"
+    ) || matches!(
+        name,
+        VEC_LIKE_KERNEL
+            | SCATTER_KERNEL
+            | QR_THIN_Q_KERNEL
+            | QR_THIN_R_KERNEL
+            | MATRIX_INVERSE_KERNEL
+    ) || is_ode_kernel(name)
         || DensityKernel::from_name(name).is_some()
         || name
             .strip_suffix("_rng")
@@ -2154,6 +2161,41 @@ impl<'a> Lowerer<'a> {
             return self.lower_matmul(&a, &b, span);
         }
 
+        // 2D matrix transpose: `transpose(M)` via 1-operand Einstein axis swap `[0, 1] -> [1, 0]`
+        if name == "transpose" {
+            if args.len() != 1 {
+                return Err(LowerError {
+                    span,
+                    message: format!("`transpose` expects 1 matrix argument, got {}", args.len()),
+                });
+            }
+            let inner = self.lower_expr(&args[0], scope)?;
+            if inner.ty.dims.len() != 2 {
+                return Err(LowerError {
+                    span,
+                    message: format!(
+                        "`transpose` requires a 2D matrix, got rank {}",
+                        inner.ty.dims.len()
+                    ),
+                });
+            }
+            let ty = Ty {
+                dtype: inner.ty.dtype,
+                dims: vec![inner.ty.dims[1], inner.ty.dims[0]],
+                support: Support::Real,
+                stage: inner.ty.stage,
+            };
+            return Ok(self.push_expr(
+                ExprKind::Contract {
+                    inputs: vec![(inner.id, vec![0, 1])],
+                    output: vec![1, 0],
+                },
+                ty,
+                None,
+                span,
+            ));
+        }
+
         // Structured LinOp constructors: rbf, matern32, matern52, ou/ornstein_uhlenbeck, periodic, linear_kernel, diag, dense
         if let Some(kernel) = match name {
             "rbf" => Some(GpKernel::Rbf),
@@ -2466,6 +2508,80 @@ impl<'a> Lowerer<'a> {
             ));
         }
 
+        // Declarative 1D scatter: `scatter(base: real[N], indices: index[N][K], values: real[K]) -> real[N]`
+        if name == SCATTER_KERNEL {
+            if args.len() != 3 {
+                return Err(LowerError {
+                    span,
+                    message: format!(
+                        "`{SCATTER_KERNEL}` expects 3 arguments (base, indices, values), got {}",
+                        args.len()
+                    ),
+                });
+            }
+            let base = self.lower_expr(&args[0], scope)?;
+            let indices = self.lower_expr(&args[1], scope)?;
+            let values = self.lower_expr(&args[2], scope)?;
+            let dtype = if base.ty.dtype == Dtype::Int && values.ty.dtype == Dtype::Int {
+                Dtype::Int
+            } else {
+                Dtype::Real
+            };
+            let ty = Ty {
+                dtype,
+                dims: base.ty.dims.clone(),
+                support: Support::Real,
+                stage: base.ty.stage.join(indices.ty.stage).join(values.ty.stage),
+            };
+            return Ok(self.push_expr(
+                ExprKind::Call {
+                    kernel: KernelId::new(SCATTER_KERNEL),
+                    args: vec![base.id, indices.id, values.id],
+                },
+                ty,
+                None,
+                span,
+            ));
+        }
+
+        // Stage::Data thin QR decomposition and square matrix inverse
+        if matches!(
+            name,
+            QR_THIN_Q_KERNEL | QR_THIN_R_KERNEL | MATRIX_INVERSE_KERNEL
+        ) {
+            if args.len() != 1 {
+                return Err(LowerError {
+                    span,
+                    message: format!("`{name}` expects 1 matrix argument, got {}", args.len()),
+                });
+            }
+            let mat = self.lower_expr(&args[0], scope)?;
+            let out_dims = if mat.ty.dims.len() == 2 {
+                if name == QR_THIN_R_KERNEL {
+                    vec![mat.ty.dims[1], mat.ty.dims[1]]
+                } else {
+                    mat.ty.dims.clone()
+                }
+            } else {
+                Vec::new()
+            };
+            let ty = Ty {
+                dtype: Dtype::Real,
+                dims: out_dims,
+                support: Support::Real,
+                stage: mat.ty.stage,
+            };
+            return Ok(self.push_expr(
+                ExprKind::Call {
+                    kernel: KernelId::new(name),
+                    args: vec![mat.id],
+                },
+                ty,
+                None,
+                span,
+            ));
+        }
+
         // User-defined pure function (`fn`) call inlining with lexical hygiene
         if let Some((fn_key, fn_def, fn_file)) = self.resolve_fn(callee) {
             return self.inline_fn(fn_key, fn_def, fn_file, args, span, scope);
@@ -2678,6 +2794,11 @@ impl<'a> Lowerer<'a> {
                             | "min"
                             | "log_sum_exp"
                             | "dot"
+                            | "transpose"
+                            | "scatter"
+                            | "qr_thin_Q"
+                            | "qr_thin_R"
+                            | "inverse"
                             | "softmax"
                             | "diag"
                             | "dense"

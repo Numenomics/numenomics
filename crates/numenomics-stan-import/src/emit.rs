@@ -136,6 +136,8 @@ enum Modifier {
 struct Density {
     family: DistFamily,
     args: Vec<Expr>,
+    /// Optional `| mi(is_skipped)` data-constant skip guard (e.g. `if (!prior_only)`).
+    mi: Option<Expr>,
     modifier: Modifier,
 }
 
@@ -257,7 +259,7 @@ impl Density {
             Modifier::Weight(w) => (Some(w), None),
             Modifier::Trunc(lo, hi) | Modifier::Cens(lo, hi) => (lo.as_ref(), hi.as_ref()),
         };
-        self.args.iter().chain(a).chain(b)
+        self.args.iter().chain(self.mi.as_ref()).chain(a).chain(b)
     }
 }
 
@@ -284,8 +286,9 @@ struct Factor<'a> {
 
 enum Role<'a> {
     Sample(Option<&'a StanTrunc>),
-    /// `target += weight * d_lpdf(...)`.
-    Target(Option<Expr>),
+    /// `target += weight * d_lpdf(...)`; `trunc_zero` attaches `| trunc(0, _)` when paired
+    /// with `- k * d_lccdf(0 | ...)` on a positive-support parameter.
+    Target(Option<Expr>, bool),
     /// `d_lcdf`: the value is known to be at most `y`.
     AtMost,
     /// `d_lccdf`: the value is known to be at least `y`.
@@ -316,6 +319,10 @@ struct Emitter {
     partial: Vec<(String, usize)>,
     /// Straight-line reassignable locals tracked for SSA versioning.
     locals_meta: BTreeMap<String, LocalMeta>,
+    /// Active data-constant, plate-free `if (cond)` guards enclosing the current statements.
+    if_guards: Vec<Expr>,
+    /// Scalar real variables declared in `transformed parameters` that accumulate in `model`.
+    model_accumulators: BTreeSet<String>,
     leaves: Vec<Leaf>,
     facts: Facts,
     /// Data and parameters, which Stan does not let other names shadow.
@@ -366,6 +373,16 @@ pub(crate) fn emit_num(
         }
     }
 
+    let mut model_accumulators = BTreeSet::new();
+    for_each_decl(&program.transformed_parameters, &mut |decl| {
+        if decl.ty.base == StanBaseType::Real && decl.ty.is_scalar() && !decl.ty.is_constrained() {
+            let mw = Writes::of(&decl.name, &program.model);
+            if mw.assigned == 0 && mw.index_accumulated == 0 && mw.accumulated > 0 {
+                model_accumulators.insert(decl.name.clone());
+            }
+        }
+    });
+
     let mut emitter = Emitter {
         scope: Translator {
             names: BTreeMap::new(),
@@ -391,6 +408,8 @@ pub(crate) fn emit_num(
         accumulated: BTreeMap::new(),
         partial: Vec::new(),
         locals_meta: BTreeMap::new(),
+        if_guards: Vec::new(),
+        model_accumulators,
         leaves: Vec::new(),
         facts: Facts::default(),
         globals,
@@ -641,6 +660,7 @@ impl Emitter {
                 let density = Density {
                     family,
                     args,
+                    mi: None,
                     modifier: Modifier::None,
                 };
                 leaves.push(self.latent(&param, target, density, param.line)?);
@@ -696,6 +716,7 @@ impl Emitter {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn statement(&mut self, stmt: &StanStmt, rest: &[StanStmt]) -> Res<()> {
         match stmt {
             StanStmt::Decl(decl) => self.declaration(decl, rest),
@@ -706,23 +727,49 @@ impl Emitter {
                 line,
             } => self.assignment(target, indices, value, *line, rest),
             StanStmt::VarPlusEq { name, expr, line } => {
-                match self.scope.names.get(name) {
-                    Some(Name::Accumulator) => {}
-                    // The declaration already refused it as reassigned.
-                    Some(Name::Refused(_)) => return Ok(()),
-                    _ => {
-                        return refuse(
-                            format!("{name} +="),
-                            "only `target +=` and `lprior +=` density accumulators are supported",
-                        )
-                        .map_err(|r| r.at(*line));
+                match self.scope.names.get(name).cloned() {
+                    Some(Name::Accumulator) => {
+                        let terms = self.target_terms(expr, *line)?;
+                        let accumulator = self.accumulated.entry(name.clone()).or_default();
+                        accumulator.terms.extend(terms);
+                        accumulator.line = *line;
+                        Ok(())
                     }
+                    // The declaration already refused it as reassigned.
+                    Some(Name::Refused(_)) => Ok(()),
+                    Some(Name::Value(prev))
+                        if let Some(meta) = self.locals_meta.get(name).cloned()
+                            && meta.depth == self.loops.len() =>
+                    {
+                        let res = self
+                            .scope
+                            .expr(expr, *line)
+                            .and_then(|rhs| Expr::bin(BinOp::Add, prev, rhs).map_err(|r| r.at(*line)))
+                            .and_then(|v| assign(&meta.ty, v).map_err(|r| r.at(*line)))
+                            .and_then(|v| {
+                                let range = self.enforced_range(&meta.decl, &v)?;
+                                Ok((v, range))
+                            });
+                        match res {
+                            Ok((val, range)) => {
+                                self.partial.retain(|(n, _)| n != name);
+                                let next_ver = meta.version + 1;
+                                if let Some(m) = self.locals_meta.get_mut(name) {
+                                    m.version = next_ver;
+                                }
+                                let ssa_name = self.fresh_ssa_name(name, next_ver);
+                                self.bind_as(name, &ssa_name, val, range, *line);
+                                Ok(())
+                            }
+                            Err(err) => self.refuse_name(name, err),
+                        }
+                    }
+                    _ => refuse(
+                        format!("{name} +="),
+                        "only `target +=`, `lprior +=` density accumulators, and initialized local `+=` updates are supported",
+                    )
+                    .map_err(|r| r.at(*line)),
                 }
-                let terms = self.target_terms(expr, *line)?;
-                let accumulator = self.accumulated.entry(name.clone()).or_default();
-                accumulator.terms.extend(terms);
-                accumulator.line = *line;
-                Ok(())
             }
             StanStmt::IndexPlusEq {
                 target,
@@ -761,6 +808,12 @@ impl Emitter {
                 body,
                 line,
             } => self.for_loop(var, start, end, body, *line, rest),
+            StanStmt::If {
+                cond,
+                then_body,
+                else_body,
+                line,
+            } => self.if_stmt(cond, then_body, else_body, *line),
             StanStmt::Unsupported {
                 construct,
                 hint,
@@ -768,6 +821,169 @@ impl Emitter {
                 ..
             } => refuse(*construct, *hint).map_err(|r| r.at(*line)),
         }
+    }
+
+    fn active_guard(&self) -> Result<Option<Expr>, Refusal> {
+        let mut iter = self.if_guards.iter().cloned();
+        let Some(first) = iter.next() else {
+            return Ok(None);
+        };
+        let combined = iter.try_fold(first, |acc, g| Expr::bin(BinOp::And, acc, g))?;
+        Ok(Some(combined))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn if_stmt(
+        &mut self,
+        cond: &StanExpr,
+        then_body: &[StanStmt],
+        else_body: &[StanStmt],
+        line: usize,
+    ) -> Res<()> {
+        let at = |r: Refusal| r.at(line);
+        let cond_expr = self.scope.condition(cond, line)?;
+        if cond_expr.depends_on_param() || cond_expr.has_plate() {
+            return refuse(
+                "if",
+                "split the data by case (for censoring: `target += d_lccdf(y_cens | ...)` over the censored rows), use `cond ? a : b` for values, or use `select(cond, a, b)` and `| weight(...)` in `.num`",
+            )
+            .map_err(at);
+        }
+        self.facts.check(&cond_expr).map_err(at)?;
+
+        // Compile-time constant `if (1)` / `if (0)`: execute only the taken branch.
+        if let Some(const_val) = cond_expr.const_bool() {
+            let taken = if const_val { then_body } else { else_body };
+            let mut branch_locals = BTreeSet::new();
+            for stmt in taken {
+                if let StanStmt::Decl(d) = stmt {
+                    branch_locals.insert(d.name.clone());
+                }
+            }
+            let res = self.statements(taken);
+            for local in &branch_locals {
+                self.scope.names.remove(local);
+                self.locals_meta.remove(local);
+            }
+            let (left, kept) = std::mem::take(&mut self.partial)
+                .into_iter()
+                .partition(|(name, _)| branch_locals.contains(name));
+            self.partial = kept;
+            res?;
+            left.iter().try_for_each(|p| self.check_read(p))?;
+            return Ok(());
+        }
+
+        let names_before = self.scope.names.clone();
+        let meta_before = self.locals_meta.clone();
+
+        let run_branch =
+            |this: &mut Self, guard: Expr, body: &[StanStmt]| -> Res<BTreeMap<String, Expr>> {
+                let mut branch_locals = BTreeSet::new();
+                for stmt in body {
+                    if let StanStmt::Decl(d) = stmt {
+                        branch_locals.insert(d.name.clone());
+                    }
+                }
+                this.if_guards.push(guard);
+                let res = this.statements(body);
+                this.if_guards.pop();
+                let mut updates = BTreeMap::new();
+                if res.is_ok() {
+                    for (name, before) in &names_before {
+                        if branch_locals.contains(name) {
+                            continue;
+                        }
+                        if let Some(Name::Value(after_val)) = this.scope.names.get(name) {
+                            let changed = match before {
+                                Name::Value(prev_val) => prev_val != after_val,
+                                Name::Declared { .. } => true,
+                                _ => false,
+                            };
+                            if changed {
+                                updates.insert(name.clone(), after_val.clone());
+                            }
+                        }
+                    }
+                }
+                let (left, kept) = std::mem::take(&mut this.partial)
+                    .into_iter()
+                    .partition(|(name, _)| branch_locals.contains(name));
+                this.partial = kept;
+                res?;
+                left.iter().try_for_each(|p| this.check_read(p))?;
+                Ok(updates)
+            };
+
+        let then_updates = run_branch(self, cond_expr.clone(), then_body)?;
+        self.scope.names = names_before.clone();
+        self.locals_meta = meta_before.clone();
+
+        let else_updates = if else_body.is_empty() {
+            BTreeMap::new()
+        } else {
+            let neg_cond = cond_expr.clone().simplify_not();
+            let u = run_branch(self, neg_cond, else_body)?;
+            self.scope.names = names_before.clone();
+            self.locals_meta = meta_before;
+            u
+        };
+
+        let updated_names: BTreeSet<String> = then_updates
+            .keys()
+            .chain(else_updates.keys())
+            .cloned()
+            .collect();
+        for name in updated_names {
+            let (then_v, else_v) = match (then_updates.get(&name), else_updates.get(&name)) {
+                (Some(t), Some(e)) => (t.clone(), e.clone()),
+                (Some(t), None) => match names_before.get(&name) {
+                    Some(Name::Value(prev)) => (t.clone(), prev.clone()),
+                    _ => {
+                        return refuse(
+                            format!("conditional initialization of {name}"),
+                            "initialize the variable before the `if` or assign it in both `if` and `else` branches",
+                        )
+                        .map_err(at);
+                    }
+                },
+                (None, Some(e)) => match names_before.get(&name) {
+                    Some(Name::Value(prev)) => (prev.clone(), e.clone()),
+                    _ => {
+                        return refuse(
+                            format!("conditional initialization of {name}"),
+                            "initialize the variable before the `if` or assign it in both `if` and `else` branches",
+                        )
+                        .map_err(at);
+                    }
+                },
+                (None, None) => unreachable!(),
+            };
+            let then_v = then_v.lift_comps().map_err(at)?;
+            let else_v = else_v.lift_comps().map_err(at)?;
+            let merged =
+                Expr::map("select", vec![cond_expr.clone(), then_v, else_v]).map_err(at)?;
+            let (ty, decl, next_ver) = if let Some(meta) = self.locals_meta.get(&name).cloned() {
+                let v = meta.version + 1;
+                if let Some(m) = self.locals_meta.get_mut(&name) {
+                    m.version = v;
+                }
+                (meta.ty, meta.decl, Some(v))
+            } else if let Some(Name::Declared { ty, decl, .. }) = names_before.get(&name) {
+                (ty.clone(), decl.clone(), None)
+            } else {
+                continue;
+            };
+            let merged = assign(&ty, merged).map_err(at)?;
+            let range = self.enforced_range(&decl, &merged)?;
+            if let Some(ver) = next_ver {
+                let ssa_name = self.fresh_ssa_name(&name, ver);
+                self.bind_as(&name, &ssa_name, merged, range, line);
+            } else {
+                self.bind(&name, merged, range, line);
+            }
+        }
+        Ok(())
     }
 
     fn require_model_block(&self, construct: &str, line: usize) -> Res<()> {
@@ -790,6 +1006,12 @@ impl Emitter {
         if is_two(start)
             && self.loops.is_empty()
             && self.try_recurrence_loop(var, end, body, line)?
+        {
+            return Ok(());
+        }
+        if let Some(start_val) = literal_int_index(start).filter(|&v| v >= 2)
+            && self.loops.is_empty()
+            && self.try_shifted_build_loop(var, start_val, end, body, line)?
         {
             return Ok(());
         }
@@ -851,6 +1073,179 @@ impl Emitter {
             None => self.scope.names.remove(var),
         };
         result
+    }
+
+    /// Lowers a shifted `for (i in c:K)` (`c >= 2`) container-build loop where every
+    /// statement writes `[..., i - (c - 1)]` (such as `brms`'s `transformed data` centering:
+    /// `for (i in 2:K) { means_X[i - 1] = mean(X[, i]); Xc[, i - 1] = X[, i] - means_X[i - 1]; }`).
+    #[allow(clippy::too_many_lines)]
+    fn try_shifted_build_loop(
+        &mut self,
+        var: &str,
+        start_val: i64,
+        end: &StanExpr,
+        body: &[StanStmt],
+        line: usize,
+    ) -> Res<bool> {
+        struct ShiftedEntry<'a> {
+            name: &'a str,
+            axis: usize,
+            value: &'a StanExpr,
+            line: usize,
+            ty: Ty,
+            decl: Box<StanDecl>,
+        }
+        if body.is_empty() || start_val < 2 {
+            return Ok(false);
+        }
+        let Ok(_end_dim) = self.scope.dims.resolve(end) else {
+            return Ok(false);
+        };
+        let shift = start_val - 1;
+        let is_var_minus_shift = |expr: &StanExpr| -> bool {
+            matches!(
+                strip_parens(expr),
+                StanExpr::Binary {
+                    op: StanBinOp::Sub,
+                    lhs,
+                    rhs,
+                } if matches!(strip_parens(lhs), StanExpr::Ident(id) if id == var)
+                    && literal_int_index(rhs) == Some(shift)
+            )
+        };
+        let mut entries = Vec::with_capacity(body.len());
+        let mut seen = BTreeSet::new();
+        let mut common_dim: Option<Dim> = None;
+        for stmt in body {
+            let StanStmt::Assign {
+                target,
+                indices,
+                value,
+                line: sline,
+            } = stmt
+            else {
+                return Ok(false);
+            };
+            if !seen.insert(target.as_str()) {
+                return Ok(false);
+            }
+            let Some(Name::Declared { ty, depth: 0, decl }) = self.scope.names.get(target).cloned()
+            else {
+                return Ok(false);
+            };
+            let dims = ty.dims();
+            if dims.len() != indices.len() || dims.is_empty() || dims.len() > 2 {
+                return Ok(false);
+            }
+            let mut matched_axis = None;
+            for (ax, idx) in indices.iter().enumerate() {
+                match idx {
+                    StanIndex::At(e) if is_var_minus_shift(e) => {
+                        if matched_axis.is_some() {
+                            return Ok(false);
+                        }
+                        matched_axis = Some(ax);
+                    }
+                    StanIndex::All => {}
+                    _ => return Ok(false),
+                }
+            }
+            let Some(axis) = matched_axis else {
+                return Ok(false);
+            };
+            let axis_dim = dims[axis].clone();
+            if let Some(prev) = &common_dim {
+                if *prev != axis_dim {
+                    return Ok(false);
+                }
+            } else {
+                common_dim = Some(axis_dim);
+            }
+            entries.push(ShiftedEntry {
+                name: target.as_str(),
+                axis,
+                value,
+                line: *sline,
+                ty,
+                decl,
+            });
+        }
+        let Some(target_dim) = common_dim else {
+            return Ok(false);
+        };
+        self.check_recurrence_loop_var(var, line)?;
+
+        let mut shifted_var = format!("{var}_0");
+        while self.idents.contains(&shifted_var) || self.globals.contains(&shifted_var) {
+            shifted_var.push('_');
+        }
+        self.idents.insert(shifted_var.clone());
+        let plate = Plate {
+            var: shifted_var,
+            dim: target_dim,
+        };
+        let shifted_idx =
+            Expr::bin(BinOp::Add, Expr::plate(&plate), Expr::int(shift)).map_err(|r| r.at(line))?;
+        let shadowed = self
+            .scope
+            .names
+            .insert(var.to_owned(), Name::Value(shifted_idx));
+
+        for entry in entries {
+            let at = |r: Refusal| r.at(entry.line);
+            let res: Res<(Expr, Range)> = (|| {
+                let raw = self.scope.expr(entry.value, entry.line)?;
+                let elem_ty = if entry.ty.rank() == 1 || entry.axis == 0 {
+                    entry.ty.first_removed()
+                } else {
+                    Ty::vector(entry.ty.dims()[0].clone())
+                };
+                let elem_val = assign(&elem_ty, raw).map_err(at)?;
+                let mut fresh = self.new_frame(plate.clone());
+                let _ = write!(fresh.plate.var, "#{}", fresh.id);
+                let renamed = elem_val
+                    .replace_plates(&[(plate.clone(), Expr::plate(&fresh.plate))])
+                    .map_err(at)?;
+                let built = if entry.ty.rank() == 2 && entry.axis == 1 {
+                    let comp_ty =
+                        Ty::matrix(entry.ty.dims()[1].clone(), entry.ty.dims()[0].clone());
+                    let comp = Expr::new(
+                        Node::Comp {
+                            vars: vec![fresh.plate],
+                            body: Box::new(renamed),
+                        },
+                        comp_ty,
+                    );
+                    comp.transpose().map_err(at)?
+                } else {
+                    Expr::new(
+                        Node::Comp {
+                            vars: vec![fresh.plate],
+                            body: Box::new(renamed),
+                        },
+                        entry.ty.clone(),
+                    )
+                };
+                let range = self.enforced_range(&entry.decl, &built)?;
+                Ok((built, range))
+            })();
+            match res {
+                Ok((val, range)) => self.bind(entry.name, val, range, entry.line),
+                Err(err) => {
+                    match shadowed {
+                        Some(previous) => self.scope.names.insert(var.to_owned(), previous),
+                        None => self.scope.names.remove(var),
+                    };
+                    return self.refuse_name(entry.name, err).map(|()| true);
+                }
+            }
+        }
+
+        match shadowed {
+            Some(previous) => self.scope.names.insert(var.to_owned(), previous),
+            None => self.scope.names.remove(var),
+        };
+        Ok(true)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2162,7 +2557,10 @@ impl Emitter {
             && decl.ty.is_scalar()
             && !decl.ty.is_constrained()
             && writes.assigned == 0
-            && writes.accumulated > 0
+            && writes.index_accumulated == 0
+            && (writes.accumulated > 0
+                || (self.block == Block::TransformedParameters
+                    && self.model_accumulators.contains(name)))
         {
             self.scope.names.insert(name.clone(), Name::Accumulator);
             let terms = match &decl.init {
@@ -2200,11 +2598,10 @@ impl Emitter {
         } else {
             None
         };
-        let is_ssa_reassign = writes.accumulated == 0
-            && writes.index_accumulated == 0
-            && writes.assigned >= 1
+        let rank_one = decl.ty.array_dims.len() + decl.ty.type_dims.len() == 1;
+        let is_ssa_reassign = writes.total() >= 1
             && !has_unsupported_writes(name, rest)
-            && all_writes_are_straight_line_whole(name, rest);
+            && all_writes_are_mutable_local(name, rank_one, decl.init.is_some(), rest);
         let is_index_accum = decl.init.is_some()
             && writes.assigned == 0
             && writes.accumulated == 0
@@ -2607,6 +3004,52 @@ impl Emitter {
             accumulator.line = line;
             return Ok(());
         }
+        // Declarative 1D scatter update: `Yl[Jmi] = Ymi;` (or `Yl[k] = val;`) on an initialized
+        // 1D local vector/array -> `Yl_2 = scatter(Yl, Jmi, Ymi)`.
+        if let [StanIndex::At(idx_stan)] = indices
+            && let Some(Name::Value(prev)) = self.scope.names.get(target).cloned()
+            && let Some(meta) = self.locals_meta.get(target).cloned()
+            && meta.depth == self.loops.len()
+            && meta.ty.rank() == 1
+        {
+            let at = |r: Refusal| r.at(line);
+            let res: Res<(Expr, Range)> = (|| {
+                let idx = self.scope.expr(idx_stan, line)?;
+                if idx.ty.scalar != Scalar::Int || idx.ty.rank() > 1 || idx.depends_on_param() {
+                    return refuse(
+                        format!("scatter index on {target}"),
+                        "scatter indices must be a parameter-free integer or 1D integer data array",
+                    )
+                    .map_err(at);
+                }
+                let raw_val = self.scope.expr(value, line)?;
+                if raw_val.ty.dims() != idx.ty.dims() {
+                    return refuse(
+                        format!("scatter value shape on {target}"),
+                        "assigned values must match the length of the index array",
+                    )
+                    .map_err(at);
+                }
+                let val = raw_val.promote_scalar(meta.ty.scalar).map_err(at)?;
+                let scattered =
+                    Expr::new(Node::Call("scatter", vec![prev, idx, val]), meta.ty.clone());
+                let range = self.enforced_range(&meta.decl, &scattered)?;
+                Ok((scattered, range))
+            })();
+            return match res {
+                Ok((scattered, range)) => {
+                    self.partial.retain(|(n, _)| n != target);
+                    let next_ver = meta.version + 1;
+                    if let Some(m) = self.locals_meta.get_mut(target) {
+                        m.version = next_ver;
+                    }
+                    let ssa_name = self.fresh_ssa_name(target, next_ver);
+                    self.bind_as(target, &ssa_name, scattered, range, line);
+                    Ok(())
+                }
+                Err(err) => self.refuse_name(target, err),
+            };
+        }
         if indices.is_empty()
             && matches!(self.scope.names.get(target), Some(Name::Value(_)))
             && let Some(meta) = self.locals_meta.get(target).cloned()
@@ -2669,6 +3112,7 @@ impl Emitter {
 
     /// Lowers `lps[k] += expr;` inside a full loop over an initialized container
     /// (e.g. `vector[K] lps = log_w; for (k in 1:K) lps[k] += ...; target += log_sum_exp(lps);`).
+    #[allow(clippy::too_many_lines)]
     fn index_plus_eq(
         &mut self,
         target: &str,
@@ -2770,7 +3214,16 @@ impl Emitter {
             Ok((comp, range)) => {
                 // Previous value was consumed elementwise by the update.
                 self.partial.retain(|(n, _)| n != target);
-                self.bind(target, comp, range, line);
+                if let Some(meta) = self.locals_meta.get(target).cloned() {
+                    let next_ver = meta.version + 1;
+                    if let Some(m) = self.locals_meta.get_mut(target) {
+                        m.version = next_ver;
+                    }
+                    let ssa_name = self.fresh_ssa_name(target, next_ver);
+                    self.bind_as(target, &ssa_name, comp, range, line);
+                } else {
+                    self.bind(target, comp, range, line);
+                }
                 Ok(())
             }
             Err(err) => self.refuse_name(target, err),
@@ -2966,7 +3419,14 @@ impl Emitter {
                 Expr::new(node, ty)
             }
         } else {
-            match self.top_level_binding(emit_name, value.clone(), range, line) {
+            let effective_name = if !self.if_guards.is_empty()
+                && self.leaves.iter().any(|l| l.defines() == Some(emit_name))
+            {
+                self.fresh_ssa_name(emit_name, 1)
+            } else {
+                emit_name.to_owned()
+            };
+            match self.top_level_binding(&effective_name, value.clone(), range, line) {
                 Ok(var) => var,
                 Err(refusal) => {
                     self.warnings.push(format!(
@@ -3035,7 +3495,9 @@ impl Emitter {
     // ---- Densities --------------------------------------------------------
 
     /// Lowers the right-hand side of `target +=`.
+    #[allow(clippy::too_many_lines)]
     fn target_terms(&mut self, expr: &StanExpr, line: usize) -> Res<Vec<Leaf>> {
+        let at = |r: Refusal| r.at(line);
         let mut terms = Vec::new();
         split_sum(expr, false, &mut terms);
         let is_density = |e: &StanExpr| {
@@ -3047,15 +3509,165 @@ impl Emitter {
             let value = self.scope.expr(expr, line)?;
             return Ok(self.potential(value, line)?.into_iter().collect());
         }
+
+        // Recognize `brms` truncated positive-support prior normalizers:
+        // `d_lpdf(x | [nu,] loc, s) - k * d_lccdf(0 | [nu,] loc, s)` for `student_t`, `normal`, `cauchy`.
+        let mut consumed = vec![false; terms.len()];
+        let mut trunc_zero_for = vec![false; terms.len()];
+        let mut extra_potentials: Vec<Leaf> = Vec::new();
+
+        for (lccdf_idx, (neg, term)) in terms.iter().enumerate() {
+            if !*neg {
+                continue;
+            }
+            let Some((k_weights, lccdf_name, lccdf_val, lccdf_args_stan)) = split_weight(term)
+            else {
+                continue;
+            };
+            let Some((dist, "lccdf")) = density_name(lccdf_name) else {
+                continue;
+            };
+            if !matches!(dist, "student_t" | "normal" | "cauchy") {
+                continue;
+            }
+            let Ok(val_expr) = self.scope.expr(lccdf_val, line) else {
+                continue;
+            };
+            if !val_expr.is_literal(0.0) {
+                continue;
+            }
+            let Ok(lccdf_args) = self.scope.exprs(lccdf_args_stan, line) else {
+                continue;
+            };
+            let (nu_opt, loc, scale) = match (dist, lccdf_args.as_slice()) {
+                ("normal" | "cauchy", [loc, scale]) => (None, loc, scale),
+                ("student_t", [nu, loc, scale]) => (Some(nu), loc, scale),
+                _ => continue,
+            };
+            if !scale.is_valid_scale(self.scope.need)
+                || nu_opt.is_some_and(|nu| !nu.is_valid_scale(self.scope.need))
+            {
+                continue;
+            }
+            let Ok(k_opt) = self.weight(&k_weights, line) else {
+                continue;
+            };
+            let k_expr = k_opt.unwrap_or_else(|| Expr::int(1));
+
+            // Search for a matching positive-support `d_lpdf`/`d_lupdf(x | ...)` in the same sum.
+            let mut matched_pair: Option<(usize, Param, Expr)> = None;
+            for (p_idx, (p_neg, p_term)) in terms.iter().enumerate() {
+                if *p_neg || consumed[p_idx] || p_idx == lccdf_idx {
+                    continue;
+                }
+                let Some((p_weights, p_name, p_val, p_args_stan)) = split_weight(p_term) else {
+                    continue;
+                };
+                if !p_weights.is_empty() {
+                    continue;
+                }
+                let Some((p_dist, p_suf)) = density_name(p_name) else {
+                    continue;
+                };
+                if p_dist != dist || !matches!(p_suf, "lpdf" | "lupdf") {
+                    continue;
+                }
+                let Ok(p_target) = self.scope.expr(p_val, line) else {
+                    continue;
+                };
+                let Some(param) = self.target_param(&p_target) else {
+                    continue;
+                };
+                if !matches!(param.support, Support::Positive) {
+                    continue;
+                }
+                let Ok(p_args) = self.scope.exprs(p_args_stan, line) else {
+                    continue;
+                };
+                if p_args == lccdf_args {
+                    matched_pair = Some((p_idx, param, p_target));
+                    break;
+                }
+            }
+
+            if let Some((p_idx, _param, p_target)) = matched_pair {
+                let target_dims = p_target.ty.dims();
+                let k_matches_count = k_matches_elem_count(&k_expr, &target_dims, &self.scope.dims);
+                if loc.is_literal(0.0) {
+                    // `d_lccdf(0 | [nu,] 0, s) == -ln(2)` identically for all valid `nu, s > 0`.
+                    // `fold_half` folds `d_lpdf(x | [nu,] 0, s)` into `half_d`, adding `+ N_x * ln(2)`.
+                    // Emit exact `(k - N_x) * ln(2)` only when `k` does not statically equal `N_x`.
+                    consumed[lccdf_idx] = true;
+                    if !k_matches_count {
+                        let count_expr = elem_count_expr(&target_dims).map_err(at)?;
+                        let diff = Expr::bin(BinOp::Sub, k_expr, count_expr).map_err(at)?;
+                        let offset =
+                            Expr::bin(BinOp::Mul, diff, Expr::real(std::f64::consts::LN_2))
+                                .map_err(at)?;
+                        extra_potentials.push(self.constant_potential(offset, line)?);
+                    }
+                } else if matches!(dist, "normal" | "cauchy") && k_matches_count {
+                    // Exact `| trunc(0, _)` handles both constant and parameter-dependent `loc, s`.
+                    consumed[lccdf_idx] = true;
+                    trunc_zero_for[p_idx] = true;
+                } else {
+                    // Non-zero location with constant hyperparameters: compute exact `-k * lccdf(0 | ...)`.
+                    let lccdf_const = match dist {
+                        "normal" => eval_const_real(loc)
+                            .zip(eval_const_real(scale))
+                            .filter(|&(_, s)| s > 0.0)
+                            .map(|(m, s)| numenomics_core::special::normal_lccdf(-m / s)),
+                        "cauchy" => eval_const_real(loc)
+                            .zip(eval_const_real(scale))
+                            .filter(|&(_, s)| s > 0.0)
+                            .map(|(m, s)| (s.atan2(-m) / std::f64::consts::PI).ln()),
+                        "student_t" => nu_opt
+                            .and_then(eval_const_real)
+                            .zip(eval_const_real(loc))
+                            .zip(eval_const_real(scale))
+                            .filter(|&((nu, _), s)| nu > 0.0 && s > 0.0)
+                            .map(|((nu, m), s)| {
+                                numenomics_core::special::student_t_lccdf(0.0, nu, m, s)
+                            }),
+                        _ => None,
+                    };
+                    if let Some(lccdf_val) = lccdf_const.filter(|v| v.is_finite()) {
+                        consumed[lccdf_idx] = true;
+                        let offset =
+                            Expr::bin(BinOp::Mul, k_expr, Expr::real(-lccdf_val)).map_err(at)?;
+                        extra_potentials.push(self.constant_potential(offset, line)?);
+                    }
+                }
+            } else if loc.is_literal(0.0) && !k_expr.depends_on_param() {
+                // Standalone `- k * d_lccdf(0 | [nu,] 0, s)` with zero location equals constant `+k * ln(2)`
+                // independent of `nu` and `s` (even if `nu` or `s` is a parameter).
+                consumed[lccdf_idx] = true;
+                self.warnings.push(format!(
+                    "Line {line}: `{lccdf_name}(0 | ...)` with zero location is constant `-ln(2)` and does not depend on parameters."
+                ));
+            }
+        }
+
         let mut leaves = Vec::new();
-        for (negative, term) in terms {
+        for (idx, (negative, term)) in terms.into_iter().enumerate() {
+            if consumed[idx] {
+                continue;
+            }
             if let StanExpr::Ident(name) = term
                 && matches!(self.scope.names.get(name), Some(Name::Accumulator))
             {
                 leaves.extend(self.expand_accumulator(name, negative, line)?);
             } else if let Some((weights, name, value, args)) = split_weight(term) {
                 let weight = self.weight(&weights, line)?;
-                leaves.extend(self.density_term(negative, weight, name, value, args, line)?);
+                leaves.extend(self.density_term(
+                    negative,
+                    weight,
+                    trunc_zero_for[idx],
+                    name,
+                    value,
+                    args,
+                    line,
+                )?);
             } else {
                 let mut value = self.scope.expr(term, line)?;
                 if !value.ty.is_scalar() {
@@ -3063,7 +3675,7 @@ impl Emitter {
                         "vector added to a density call",
                         "put the vector in its own `target +=` statement",
                     )
-                    .map_err(|r| r.at(line));
+                    .map_err(at);
                 }
                 if negative {
                     value = Expr::neg(value);
@@ -3071,7 +3683,20 @@ impl Emitter {
                 leaves.extend(self.potential(value, line)?);
             }
         }
+        leaves.extend(extra_potentials);
         Ok(leaves)
+    }
+
+    /// Emits a scalar constant/data potential offset (e.g. exact truncated-prior normalizer),
+    /// gated by any enclosing `if` guards.
+    fn constant_potential(&mut self, value: Expr, line: usize) -> Res<Leaf> {
+        let at = |r: Refusal| r.at(line);
+        let value = match self.active_guard().map_err(at)? {
+            Some(guard) => Expr::map("select", vec![guard, value, Expr::real(0.0)]).map_err(at)?,
+            None => value,
+        };
+        self.facts.check(&value).map_err(at)?;
+        Ok(self.leaf(Vec::new(), LeafKind::Potential(value), line))
     }
 
     fn expand_accumulator(&mut self, name: &str, negative: bool, line: usize) -> Res<Vec<Leaf>> {
@@ -3139,10 +3764,12 @@ impl Emitter {
         Ok(weight.filter(|w| !w.is_literal(1.0)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn density_term(
         &mut self,
         negative: bool,
         weight: Option<Expr>,
+        trunc_zero: bool,
         name: &str,
         value: &StanExpr,
         args: &[StanExpr],
@@ -3196,7 +3823,7 @@ impl Emitter {
         let role = match suffix {
             "lcdf" => Role::AtMost,
             "lccdf" => Role::AtLeast,
-            _ => Role::Target(weight),
+            _ => Role::Target(weight, trunc_zero),
         };
         self.factor(Factor {
             target: value,
@@ -3227,6 +3854,12 @@ impl Emitter {
                 .try_fold(first, |acc, e| Expr::bin(BinOp::Add, acc, e))
                 .map_err(at)?;
             let sum = sum.lift_comps().map_err(at)?;
+            let sum = match self.active_guard().map_err(at)? {
+                Some(guard) => {
+                    Expr::map("select", vec![guard, sum, Expr::real(0.0)]).map_err(at)?
+                }
+                None => sum,
+            };
             self.facts.check(&sum).map_err(at)?;
             return Ok(Some(self.leaf(Vec::new(), LeafKind::Potential(sum), line)));
         }
@@ -3245,6 +3878,10 @@ impl Emitter {
         let value = value.lift_comps().map_err(at)?;
         let value = match mask {
             Some(cond) => Expr::map("select", vec![cond, value, Expr::real(0.0)]).map_err(at)?,
+            None => value,
+        };
+        let value = match self.active_guard().map_err(at)? {
+            Some(guard) => Expr::map("select", vec![guard, value, Expr::real(0.0)]).map_err(at)?,
             None => value,
         };
         self.facts.check(&value).map_err(at)?;
@@ -3326,7 +3963,7 @@ impl Emitter {
         };
         let Some(mut family) = dists::family(dist) else {
             if matches!(dist, "multi_student_t" | "multi_student_t_cholesky")
-                && matches!(role, Role::Sample(None) | Role::Target(_))
+                && matches!(role, Role::Sample(None) | Role::Target(..))
             {
                 return self
                     .multi_student_t_factor(dist, target, args, role, line)
@@ -3388,11 +4025,11 @@ impl Emitter {
         if let Node::VecLit(elems) = &target.node
             && family.event_rank() == 0
             && elems.iter().all(|e| e.ty.is_scalar())
-            && matches!(role, Role::Sample(None) | Role::Target(_))
+            && matches!(role, Role::Sample(None) | Role::Target(..))
         {
             let elems = elems.clone();
             let weight = match &role {
-                Role::Target(w) => w.clone(),
+                Role::Target(w, _) => w.clone(),
                 _ => None,
             };
             if target.depends_on_param() {
@@ -3422,6 +4059,12 @@ impl Emitter {
                     lp_expr = Expr::bin(BinOp::Mul, w, lp_expr).map_err(at)?;
                 }
                 let lp_expr = lp_expr.lift_comps().map_err(at)?;
+                let lp_expr = match self.active_guard().map_err(at)? {
+                    Some(guard) => {
+                        Expr::map("select", vec![guard, lp_expr, Expr::real(0.0)]).map_err(at)?
+                    }
+                    None => lp_expr,
+                };
                 self.facts.check(&lp_expr).map_err(at)?;
                 return Ok(vec![self.leaf(
                     Vec::new(),
@@ -3451,6 +4094,7 @@ impl Emitter {
                 let density = Density {
                     family,
                     args: elem_args,
+                    mi: None,
                     modifier,
                 };
                 leaves.push(self.observe(elem, density, Vec::new(), line)?);
@@ -3555,10 +4199,11 @@ impl Emitter {
             drawn.push(arg);
         }
 
-        let is_target_role = matches!(role, Role::Target(_));
+        let is_target_role = matches!(role, Role::Target(..));
         let modifier = match role {
-            Role::Target(Some(weight)) => Modifier::Weight(weight),
-            Role::Target(None) | Role::Sample(None) => Modifier::None,
+            Role::Target(_, true) => Modifier::Trunc(Some(Expr::int(0)), None),
+            Role::Target(Some(weight), false) => Modifier::Weight(weight),
+            Role::Target(None, false) | Role::Sample(None) => Modifier::None,
             Role::Sample(Some(trunc)) => {
                 let mut bound = |bound: &Option<StanExpr>| -> Res<Option<Expr>> {
                     let Some(expr) = bound else {
@@ -3598,10 +4243,12 @@ impl Emitter {
         let density = Density {
             family,
             args: drawn,
+            mi: None,
             modifier,
         };
 
         if let Some(param) = param
+            && self.if_guards.is_empty()
             && slice_cond.is_none()
             && !matches!(density.modifier, Modifier::Cens(..))
         {
@@ -3645,6 +4292,10 @@ impl Emitter {
                 if let Some(cond) = slice_cond {
                     lp_expr =
                         Expr::map("select", vec![cond, lp_expr, Expr::real(0.0)]).map_err(at)?;
+                }
+                if let Some(guard) = self.active_guard().map_err(at)? {
+                    lp_expr =
+                        Expr::map("select", vec![guard, lp_expr, Expr::real(0.0)]).map_err(at)?;
                 }
                 self.facts.check(&lp_expr).map_err(at)?;
                 return Ok(vec![self.leaf(new, LeafKind::Potential(lp_expr), line)]);
@@ -3741,8 +4392,11 @@ impl Emitter {
         let target = target.lift_comps().map_err(at)?;
         let mut lp_expr =
             crate::functions::lpdf(dist, target, drawn, self.scope.need).map_err(at)?;
-        if let Role::Target(Some(w)) = role {
+        if let Role::Target(Some(w), _) = role {
             lp_expr = Expr::bin(BinOp::Mul, w, lp_expr).map_err(at)?;
+        }
+        if let Some(guard) = self.active_guard().map_err(at)? {
+            lp_expr = Expr::map("select", vec![guard, lp_expr, Expr::real(0.0)]).map_err(at)?;
         }
         self.facts.check(&lp_expr).map_err(at)?;
         Ok(self.leaf(new, LeafKind::Potential(lp_expr), line))
@@ -3792,6 +4446,13 @@ impl Emitter {
             (target, Vec::new())
         };
 
+        if matches!(target.node, Node::Transpose(_)) {
+            return refuse(
+                format!("transposed parameter {name} in sampling statement"),
+                "put the prior on the parameter directly without transposing",
+            )
+            .map_err(at);
+        }
         if !self.declared.insert(name.clone()) {
             return refuse(
                 format!("second sampling statement for {name}"),
@@ -3921,11 +4582,15 @@ impl Emitter {
     fn observe(
         &mut self,
         mut value: Expr,
-        density: Density,
+        mut density: Density,
         new: Vec<Frame>,
         line: usize,
     ) -> Res<Leaf> {
         let at = |r: Refusal| r.at(line);
+        if let Some(guard) = self.active_guard().map_err(at)? {
+            let skip = guard.simplify_not();
+            density.mi = Some(combine_mi(density.mi, skip).map_err(at)?);
+        }
         let mut frames = self.loops.iter().chain(&new);
         if let Some(unused) = frames.find(|f| !value.mentions(&f.plate.var)) {
             return refuse(
@@ -4322,13 +4987,23 @@ fn density_text(r: &Renderer<'_>, density: &Density) -> String {
         let text = |b: &Option<Expr>| b.as_ref().map_or_else(|| "_".to_owned(), |e| r.value(e));
         format!("{}, {}", text(lo), text(hi))
     };
-    let call = format!("{}({})", density.family.as_str(), r.list(&density.args));
-    match &density.modifier {
-        Modifier::None => call,
-        Modifier::Weight(w) => format!("{call} | weight({})", r.value(w)),
-        Modifier::Trunc(lo, hi) => format!("{call} | trunc({})", bounds(lo, hi)),
-        Modifier::Cens(lo, hi) => format!("{call} | cens({})", bounds(lo, hi)),
+    let mut out = format!("{}({})", density.family.as_str(), r.list(&density.args));
+    if let Some(mi) = &density.mi {
+        let _ = write!(out, " | mi({})", r.value(mi));
     }
+    match &density.modifier {
+        Modifier::None => {}
+        Modifier::Weight(w) => {
+            let _ = write!(out, " | weight({})", r.value(w));
+        }
+        Modifier::Trunc(lo, hi) => {
+            let _ = write!(out, " | trunc({})", bounds(lo, hi));
+        }
+        Modifier::Cens(lo, hi) => {
+            let _ = write!(out, " | cens({})", bounds(lo, hi));
+        }
+    }
+    out
 }
 
 fn data_type(decl: &StanDecl, ty: &Ty, index: Option<&Dim>) -> String {
@@ -4731,36 +5406,151 @@ fn has_unsupported_writes(name: &str, stmts: &[StanStmt]) -> bool {
     stmts.iter().any(|stmt| match stmt {
         StanStmt::Unsupported { body, .. } => Writes::of(name, body).total() > 0,
         StanStmt::For { body, .. } => has_unsupported_writes(name, body),
+        StanStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => has_unsupported_writes(name, then_body) || has_unsupported_writes(name, else_body),
         _ => false,
     })
 }
 
-/// Checks whether every write to `name` in `stmts` is a whole-variable assignment
-/// at the same loop nesting level (no writes inside `for` loops or indexed writes).
-fn all_writes_are_straight_line_whole(name: &str, stmts: &[StanStmt]) -> bool {
+/// Checks whether every write to `name` in `stmts` is a supported SSA local update:
+/// - whole-variable assignment (`x = expr`) or whole `x += expr` at the same nesting level
+///   (including inside data-constant `if`/`else` branches),
+/// - 1D scatter assignment (`x[idx] = val`) when `rank_one && initialized`, or
+/// - full-loop indexed additive update (`for (...) x[n] += expr`) when `initialized`.
+fn all_writes_are_mutable_local(
+    name: &str,
+    rank_one: bool,
+    initialized: bool,
+    stmts: &[StanStmt],
+) -> bool {
     for stmt in stmts {
         match stmt {
             StanStmt::Assign {
                 target, indices, ..
             } if target == name => {
-                if !indices.is_empty() {
+                let scatter_ok =
+                    rank_one && initialized && matches!(indices.as_slice(), [StanIndex::At(_)]);
+                if !indices.is_empty() && !scatter_ok {
                     return false;
                 }
             }
-            StanStmt::VarPlusEq { name: target, .. } | StanStmt::IndexPlusEq { target, .. }
-                if target == name =>
-            {
+            StanStmt::VarPlusEq { name: target, .. } if target == name => {
+                if !initialized {
+                    return false;
+                }
+            }
+            StanStmt::IndexPlusEq { target, .. } if target == name => {
+                // `IndexPlusEq` is valid inside a `for` loop, not at top level without a loop.
                 return false;
             }
-            StanStmt::For { body, .. } | StanStmt::Unsupported { body, .. }
-                if Writes::of(name, body).total() > 0 =>
-            {
+            StanStmt::For { body, .. } => {
+                let w = Writes::of(name, body);
+                if w.total() > 0
+                    && !(initialized
+                        && w.assigned == 0
+                        && w.accumulated == 0
+                        && w.index_accumulated > 0)
+                {
+                    return false;
+                }
+            }
+            StanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if !all_writes_are_mutable_local(name, rank_one, initialized, then_body)
+                    || !all_writes_are_mutable_local(name, rank_one, initialized, else_body)
+                {
+                    return false;
+                }
+            }
+            StanStmt::Unsupported { body, .. } if Writes::of(name, body).total() > 0 => {
                 return false;
             }
             _ => {}
         }
     }
     true
+}
+
+fn combine_mi(existing: Option<Expr>, skip: Expr) -> Result<Expr, Refusal> {
+    match existing {
+        Some(prev) => Expr::bin(BinOp::Or, prev, skip),
+        None => Ok(skip),
+    }
+}
+
+fn k_matches_elem_count(k: &Expr, target_dims: &[Dim], dims: &DimTable) -> bool {
+    match target_dims {
+        [] => k.is_literal(1.0),
+        [d] => {
+            matches!(&k.node, Node::DimSize(kd) if kd == d)
+                || dims
+                    .static_size(d)
+                    .zip(k.const_int().and_then(|v| usize::try_from(v).ok()))
+                    .is_some_and(|(s, kv)| s == kv)
+        }
+        _ => {
+            let static_prod = target_dims
+                .iter()
+                .try_fold(1usize, |acc, d| acc.checked_mul(dims.static_size(d)?));
+            static_prod
+                .zip(k.const_int().and_then(|v| usize::try_from(v).ok()))
+                .is_some_and(|(p, kv)| p == kv)
+        }
+    }
+}
+
+fn elem_count_expr(target_dims: &[Dim]) -> Result<Expr, Refusal> {
+    let mut iter = target_dims.iter().cloned().map(Expr::dim_size);
+    let Some(first) = iter.next() else {
+        return Ok(Expr::int(1));
+    };
+    iter.try_fold(first, |acc, d| Expr::bin(BinOp::Mul, acc, d))
+}
+
+/// Evaluates a compile-time scalar real/int constant expression to `f64`.
+fn eval_const_real(expr: &Expr) -> Option<f64> {
+    if !expr.ty.is_scalar() {
+        return None;
+    }
+    match &expr.node {
+        #[allow(clippy::cast_precision_loss)]
+        Node::Int(n) => Some(*n as f64),
+        Node::Real(v) => Some(*v),
+        Node::Neg(a) => Some(-eval_const_real(a)?),
+        Node::Local { def, .. } => eval_const_real(def),
+        Node::Bin(op, a, b) => {
+            let (x, y) = (eval_const_real(a)?, eval_const_real(b)?);
+            let out = match op {
+                BinOp::Add => x + y,
+                BinOp::Sub => x - y,
+                BinOp::Mul => x * y,
+                BinOp::Div => x / y,
+                BinOp::Pow => x.powf(y),
+                _ => return None,
+            };
+            out.is_finite().then_some(out)
+        }
+        Node::Map(op, args) if args.len() == 1 => {
+            let x = eval_const_real(&args[0])?;
+            let out = match *op {
+                "sqrt" => x.sqrt(),
+                "exp" => x.exp(),
+                "log" => x.ln(),
+                "abs" => x.abs(),
+                "square" => x * x,
+                "inv" => 1.0 / x,
+                _ => return None,
+            };
+            out.is_finite().then_some(out)
+        }
+        _ => None,
+    }
 }
 
 /// Extracts `rhs` from `name = name + rhs` or `name = rhs + name` (when `rhs` does not mention `name`).
@@ -4872,6 +5662,14 @@ fn collect_index_plus_eqs<'a>(
             StanStmt::For { body, .. } | StanStmt::Unsupported { body, .. } => {
                 collect_index_plus_eqs(body, local_decls, out);
             }
+            StanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_index_plus_eqs(then_body, local_decls, out);
+                collect_index_plus_eqs(else_body, local_decls, out);
+            }
             _ => {}
         }
     }
@@ -4953,6 +5751,7 @@ fn expr_has_disallowed_read(expr: &StanExpr, target: &str, expected_vars: &[&str
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn stmts_have_disallowed_read(
     stmts: &[StanStmt],
     target: &str,
@@ -5045,6 +5844,22 @@ fn stmts_have_disallowed_read(
                     return Some(bad);
                 }
             }
+            StanStmt::If {
+                cond,
+                then_body,
+                else_body,
+                line,
+            } => {
+                if expr_has_disallowed_read(cond, target, expected_vars) {
+                    return Some(*line);
+                }
+                if let Some(bad) = stmts_have_disallowed_read(then_body, target, expected_vars) {
+                    return Some(bad);
+                }
+                if let Some(bad) = stmts_have_disallowed_read(else_body, target, expected_vars) {
+                    return Some(bad);
+                }
+            }
             StanStmt::Unsupported { body, .. } => {
                 if let Some(bad) = stmts_have_disallowed_read(body, target, expected_vars) {
                     return Some(bad);
@@ -5078,6 +5893,15 @@ fn is_static_element_build(name: &str, k: usize, stmts: &[StanStmt]) -> bool {
                     if !collect(name, body, seen) {
                         return false;
                     }
+                }
+                StanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } if Writes::of(name, then_body).total() + Writes::of(name, else_body).total()
+                    > 0 =>
+                {
+                    return false;
                 }
                 StanStmt::Unsupported { body, .. } if Writes::of(name, body).total() > 0 => {
                     return false;
@@ -5678,6 +6502,14 @@ impl Writes {
                 StanStmt::For { body, .. } | StanStmt::Unsupported { body, .. } => {
                     self.count(name, body);
                 }
+                StanStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    self.count(name, then_body);
+                    self.count(name, else_body);
+                }
                 _ => {}
             }
         }
@@ -5690,6 +6522,14 @@ fn for_each_decl<'a>(stmts: &'a [StanStmt], f: &mut dyn FnMut(&'a StanDecl)) {
             StanStmt::Decl(decl) => f(decl),
             StanStmt::For { body, .. } | StanStmt::Unsupported { body, .. } => {
                 for_each_decl(body, f);
+            }
+            StanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                for_each_decl(then_body, f);
+                for_each_decl(else_body, f);
             }
             _ => {}
         }
@@ -5772,6 +6612,14 @@ fn loop_bounds(stmts: &[StanStmt], dims: &mut BTreeSet<String>) {
                     dims.insert(name.clone());
                 }
                 loop_bounds(body, dims);
+            }
+            StanStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                loop_bounds(then_body, dims);
+                loop_bounds(else_body, dims);
             }
             StanStmt::Unsupported { body, .. } => loop_bounds(body, dims),
             _ => {}

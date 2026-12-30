@@ -12,6 +12,7 @@ use crate::non_center::NonCenterRewrite;
 use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use crate::runtime::BoundData;
 use numenomics_cert::{DynamicBlockTermAccess, ObsIndexSpec};
+use numenomics_core::dense::{matrix_inverse_row_major, qr_thin_row_major};
 use numenomics_core::special::{HALF_LN_2PI, LN_PI, lgamma};
 use numenomics_ir::density_builder::{
     BranchCmp, CompiledVectorMap, NativeDensityBuilder, packed_lower_idx,
@@ -21,9 +22,10 @@ use numenomics_ir::sparse_gaussian::{SparseGaussianPlan, SparseGaussianWorkspace
 use numenomics_ir::{CompiledDensity, ProgramScratch};
 use numenomics_model::{
     Atom, BijectorKind, Bounds, Density, DensityKernel, DimId, DistFamily, DistModifier, Dtype,
-    ExprId, ExprKind, Factor, FactorId, FactorKind, GpKernel, LinOp, Literal, MapOp, Model,
-    ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS, ODE_RK45_DEFAULT_RTOL,
-    ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR, ReduceOp, ScanOutput, Support,
+    ExprId, ExprKind, Factor, FactorId, FactorKind, GpKernel, LinOp, Literal,
+    MATRIX_INVERSE_KERNEL, MapOp, Model, ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS,
+    ODE_RK45_DEFAULT_RTOL, ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR,
+    QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL, ScanOutput, Support,
     VEC_LIKE_KERNEL, VarDecl, VarId, VarKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -4983,6 +4985,27 @@ impl<'a> LowerCtx<'a> {
             tensors.push(t);
         }
 
+        // Fast zero-arithmetic path for 1-operand 2D transpose (`[0, 1] -> [1, 0]`).
+        if inputs.len() == 1
+            && inputs[0].1.as_slice() == [0, 1]
+            && output_labels == [1, 0]
+            && tensors[0].dims.len() == 2
+        {
+            let t = &tensors[0];
+            let (nrows, ncols) = (t.shape[0], t.shape[1]);
+            let mut out = Vec::with_capacity(nrows * ncols);
+            for col in 0..ncols {
+                for row in 0..nrows {
+                    out.push(t.data[row * ncols + col].clone());
+                }
+            }
+            return Ok(SymTensor::from_vec(
+                vec![t.dims[1], t.dims[0]],
+                vec![ncols, nrows],
+                out,
+            ));
+        }
+
         // Fast BLAS/SIMD path for 2-operand matrix-vector (`[0, 1], [1] -> [0]`)
         // and matrix-matrix (`[0, 1], [1, 2] -> [0, 2]`).
         if inputs.len() == 2 {
@@ -5418,6 +5441,7 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn lower_call(&mut self, kernel: &str, args: &[ExprId]) -> Result<SymTensor, String> {
         if kernel == VEC_LIKE_KERNEL {
             if args.len() < 2 {
@@ -5445,6 +5469,118 @@ impl<'a> LowerCtx<'a> {
                 vals.push(t.as_scalar()?.clone());
             }
             return Ok(SymTensor::from_vec(tmpl.dims, tmpl.shape, vals));
+        }
+        if kernel == SCATTER_KERNEL {
+            if args.len() != 3 {
+                return Err(format!(
+                    "`{SCATTER_KERNEL}` expects 3 arguments (base, indices, values), got {}",
+                    args.len()
+                ));
+            }
+            let base = self.lower_expr(args[0])?;
+            let indices = self.lower_expr(args[1])?;
+            let values = self.lower_expr(args[2])?;
+            if base.dims.len() != 1 {
+                return Err(format!(
+                    "`{SCATTER_KERNEL}` base must be 1D, got shape {:?}",
+                    base.shape
+                ));
+            }
+            if indices.data.len() != values.data.len() {
+                return Err(format!(
+                    "`{SCATTER_KERNEL}` indices len {} != values len {}",
+                    indices.data.len(),
+                    values.data.len()
+                ));
+            }
+            let len = base.shape[0];
+            let mut out = base.data;
+            for (idx_e, val_e) in indices.data.iter().zip(values.data) {
+                let raw = idx_e
+                    .as_const()
+                    .ok_or_else(|| format!("`{SCATTER_KERNEL}` requires static/data indices"))?;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                if !raw.is_finite() || raw < 0.0 || raw.fract() != 0.0 || (raw as usize) >= len {
+                    return Err(format!(
+                        "`{SCATTER_KERNEL}` index {raw} out of bounds for len {len}"
+                    ));
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let idx = raw as usize;
+                out[idx] = val_e;
+            }
+            return Ok(SymTensor::from_vec(base.dims, base.shape, out));
+        }
+        if kernel == QR_THIN_Q_KERNEL || kernel == QR_THIN_R_KERNEL {
+            if args.len() != 1 {
+                return Err(format!(
+                    "`{kernel}` expects 1 matrix argument, got {}",
+                    args.len()
+                ));
+            }
+            let mat = self.lower_expr(args[0])?;
+            if mat.dims.len() != 2 {
+                return Err(format!(
+                    "`{kernel}` requires a 2D matrix, got shape {:?}",
+                    mat.shape
+                ));
+            }
+            let raw: Vec<f64> = mat
+                .data
+                .iter()
+                .map(|e| {
+                    e.as_const()
+                        .ok_or_else(|| format!("`{kernel}` requires a Static or Data stage matrix"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let (q, r) = qr_thin_row_major(mat.shape[0], mat.shape[1], &raw)
+                .map_err(|e| format!("`{kernel}`: {e}"))?;
+            return if kernel == QR_THIN_Q_KERNEL {
+                Ok(SymTensor::from_vec(
+                    mat.dims,
+                    mat.shape,
+                    q.into_iter().map(Expr::c).collect(),
+                ))
+            } else {
+                let k_dim = mat.dims[1];
+                let k_len = mat.shape[1];
+                Ok(SymTensor::from_vec(
+                    vec![k_dim, k_dim],
+                    vec![k_len, k_len],
+                    r.into_iter().map(Expr::c).collect(),
+                ))
+            };
+        }
+        if kernel == MATRIX_INVERSE_KERNEL {
+            if args.len() != 1 {
+                return Err(format!(
+                    "`{MATRIX_INVERSE_KERNEL}` expects 1 square matrix argument, got {}",
+                    args.len()
+                ));
+            }
+            let mat = self.lower_expr(args[0])?;
+            if mat.dims.len() != 2 || mat.shape[0] != mat.shape[1] {
+                return Err(format!(
+                    "`{MATRIX_INVERSE_KERNEL}` requires a 2D square matrix, got shape {:?}",
+                    mat.shape
+                ));
+            }
+            let raw: Vec<f64> = mat
+                .data
+                .iter()
+                .map(|e| {
+                    e.as_const().ok_or_else(|| {
+                        format!("`{MATRIX_INVERSE_KERNEL}` requires a Static or Data stage matrix")
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let inv = matrix_inverse_row_major(mat.shape[0], &raw)
+                .map_err(|e| format!("`{MATRIX_INVERSE_KERNEL}`: {e}"))?;
+            return Ok(SymTensor::from_vec(
+                mat.dims,
+                mat.shape,
+                inv.into_iter().map(Expr::c).collect(),
+            ));
         }
         if let Some(density) = DensityKernel::from_name(kernel) {
             return match density {
@@ -9082,6 +9218,14 @@ fn scalar_dist_expr(
 fn scalar_dist_lcdf(family: DistFamily, x: Expr, args: &[Expr]) -> Result<Expr, String> {
     match family {
         DistFamily::Normal => Ok(((x - args[0].clone()) / args[1].clone()).normal_lcdf()),
+        DistFamily::Cauchy => {
+            let z = (x - args[0].clone()) / args[1].clone();
+            if let Some(zv) = z.as_const() {
+                Ok(Expr::c((1.0_f64.atan2(-zv) / PI).ln()))
+            } else {
+                Ok((Expr::c(0.5) + z.apply(UnOp::Atan) / Expr::c(PI)).ln())
+            }
+        }
         DistFamily::LogNormal => Ok(((x.ln() - args[0].clone()) / args[1].clone()).normal_lcdf()),
         DistFamily::ShiftedLogNormal => {
             Ok((((x - args[2].clone()).ln() - args[0].clone()) / args[1].clone()).normal_lcdf())
@@ -9118,6 +9262,14 @@ fn scalar_dist_lcdf(family: DistFamily, x: Expr, args: &[Expr]) -> Result<Expr, 
 fn scalar_dist_lccdf(family: DistFamily, x: Expr, args: &[Expr]) -> Result<Expr, String> {
     match family {
         DistFamily::Normal => Ok(((x - args[0].clone()) / args[1].clone()).normal_lccdf()),
+        DistFamily::Cauchy => {
+            let z = (x - args[0].clone()) / args[1].clone();
+            if let Some(zv) = z.as_const() {
+                Ok(Expr::c((1.0_f64.atan2(zv) / PI).ln()))
+            } else {
+                Ok((Expr::c(0.5) + (-z).apply(UnOp::Atan) / Expr::c(PI)).ln())
+            }
+        }
         DistFamily::LogNormal => Ok(((x.ln() - args[0].clone()) / args[1].clone()).normal_lccdf()),
         DistFamily::ShiftedLogNormal => {
             Ok((((x - args[2].clone()).ln() - args[0].clone()) / args[1].clone()).normal_lccdf())

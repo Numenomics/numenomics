@@ -345,6 +345,7 @@ impl Expr {
                 .get(1..)
                 .and_then(|elems| elems.iter().map(Self::range).reduce(Range::join))
                 .unwrap_or(Range::ALL),
+            Node::Call("scatter", args) if args.len() == 3 => args[0].range().join(args[2].range()),
             Node::Reduce(..)
             | Node::Whole(..)
             | Node::MatMul { .. }

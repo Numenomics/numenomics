@@ -262,6 +262,203 @@ fn implicit_ql<const FMA: bool>(d: &mut [f64], e: &mut [f64], v: &mut [f64]) -> 
     true
 }
 
+/// Thin Householder QR decomposition `A = Q R` of a row-major `nrows x ncols` matrix
+/// (`nrows >= ncols >= 1`) with canonical non-negative `R` diagonal (matching Stan Math's
+/// `qr_thin_Q` / `qr_thin_R` sign convention).
+///
+/// Returns `(Q, R)` in row-major layout where `Q` has shape `nrows x ncols` (`Q' Q = I`)
+/// and `R` has shape `ncols x ncols` (upper triangular with `R[j, j] >= 0`).
+///
+/// # Errors
+/// Returns an error if `nrows < ncols`, `ncols == 0`, `a.len() != nrows * ncols`, or any
+/// entry is non-finite.
+pub fn qr_thin_row_major(
+    nrows: usize,
+    ncols: usize,
+    a: &[f64],
+) -> Result<(Vec<f64>, Vec<f64>), &'static str> {
+    if ncols == 0 || nrows < ncols {
+        return Err("qr_thin requires nrows >= ncols >= 1");
+    }
+    if a.len() != nrows * ncols {
+        return Err("qr_thin input length does not match nrows * ncols");
+    }
+    if !a.iter().all(|x| x.is_finite()) {
+        return Err("qr_thin input contains non-finite values");
+    }
+
+    let mut r = a.to_vec();
+    let mut reflectors: Vec<(Vec<f64>, f64)> = Vec::with_capacity(ncols);
+
+    for k in 0..ncols {
+        let len = nrows - k;
+        let mut v = vec![0.0; len];
+        let mut max_abs = 0.0_f64;
+        for i in 0..len {
+            let val = r[(k + i) * ncols + k];
+            v[i] = val;
+            max_abs = max_abs.max(val.abs());
+        }
+        if max_abs == 0.0 {
+            reflectors.push((v, 0.0));
+            continue;
+        }
+        // Scale by `max_abs` to avoid intermediate overflow/underflow in squared norms.
+        let mut sum_sq = 0.0_f64;
+        for x in &mut v {
+            *x /= max_abs;
+            sum_sq += *x * *x;
+        }
+        let norm_scaled = sum_sq.sqrt();
+        let alpha_scaled = if v[0] >= 0.0 {
+            -norm_scaled
+        } else {
+            norm_scaled
+        };
+        v[0] -= alpha_scaled;
+        let v_norm_sq: f64 = v.iter().map(|x| x * x).sum();
+        if v_norm_sq == 0.0 {
+            reflectors.push((v, 0.0));
+            continue;
+        }
+        let beta = 2.0 / v_norm_sq;
+
+        // Apply `I - beta * v * v'` to trailing columns `j in k..ncols`.
+        for j in k..ncols {
+            let mut d = 0.0_f64;
+            for i in 0..len {
+                d += v[i] * r[(k + i) * ncols + j];
+            }
+            let scale = beta * d;
+            for i in 0..len {
+                r[(k + i) * ncols + j] -= scale * v[i];
+            }
+        }
+        r[k * ncols + k] = alpha_scaled * max_abs;
+        for i in 1..len {
+            r[(k + i) * ncols + k] = 0.0;
+        }
+        reflectors.push((v, beta));
+    }
+
+    // Accumulate thin `Q` (`nrows x ncols`) from the reflectors in reverse order.
+    let mut q = vec![0.0; nrows * ncols];
+    for j in 0..ncols {
+        q[j * ncols + j] = 1.0;
+    }
+    for k in (0..ncols).rev() {
+        let (ref v, beta) = reflectors[k];
+        if beta == 0.0 {
+            continue;
+        }
+        let len = nrows - k;
+        for j in k..ncols {
+            let mut d = 0.0_f64;
+            for i in 0..len {
+                d += v[i] * q[(k + i) * ncols + j];
+            }
+            let scale = beta * d;
+            for i in 0..len {
+                q[(k + i) * ncols + j] -= scale * v[i];
+            }
+        }
+    }
+
+    // Extract upper-triangular `R` (`ncols x ncols`) and enforce canonical `R[j, j] >= 0`.
+    let mut r_thin = vec![0.0; ncols * ncols];
+    for i in 0..ncols {
+        for j in i..ncols {
+            r_thin[i * ncols + j] = r[i * ncols + j];
+        }
+    }
+    for j in 0..ncols {
+        if r_thin[j * ncols + j] < 0.0 {
+            for c in j..ncols {
+                r_thin[j * ncols + c] = -r_thin[j * ncols + c];
+            }
+            for i in 0..nrows {
+                q[i * ncols + j] = -q[i * ncols + j];
+            }
+        }
+    }
+    if !q.iter().all(|x| x.is_finite()) || !r_thin.iter().all(|x| x.is_finite()) {
+        return Err("qr_thin produced non-finite entries");
+    }
+    Ok((q, r_thin))
+}
+
+/// Dense matrix inverse `A^{-1}` of a row-major square `n x n` matrix via partial-pivoting
+/// Gauss-Jordan elimination.
+///
+/// # Errors
+/// Returns an error if `n == 0`, `a.len() != n * n`, any entry is non-finite, or the matrix
+/// is singular.
+pub fn matrix_inverse_row_major(n: usize, a: &[f64]) -> Result<Vec<f64>, &'static str> {
+    if n == 0 {
+        return Err("matrix inverse requires n >= 1");
+    }
+    if a.len() != n * n {
+        return Err("matrix inverse input length does not match n * n");
+    }
+    if !a.iter().all(|x| x.is_finite()) {
+        return Err("matrix inverse input contains non-finite values");
+    }
+
+    let mut m = a.to_vec();
+    let mut inv = vec![0.0; n * n];
+    for i in 0..n {
+        inv[i * n + i] = 1.0;
+    }
+
+    for col in 0..n {
+        let mut pivot_row = col;
+        let mut pivot_abs = m[col * n + col].abs();
+        for row in (col + 1)..n {
+            let cand = m[row * n + col].abs();
+            if cand > pivot_abs {
+                pivot_abs = cand;
+                pivot_row = row;
+            }
+        }
+        let pivot = m[pivot_row * n + col];
+        if pivot == 0.0 || !pivot.is_finite() {
+            return Err("singular matrix in inverse");
+        }
+        if pivot_row != col {
+            for j in 0..n {
+                m.swap(col * n + j, pivot_row * n + j);
+                inv.swap(col * n + j, pivot_row * n + j);
+            }
+        }
+        let inv_pivot = 1.0 / pivot;
+        for j in col..n {
+            m[col * n + j] *= inv_pivot;
+        }
+        for j in 0..n {
+            inv[col * n + j] *= inv_pivot;
+        }
+        for row in 0..n {
+            if row == col {
+                continue;
+            }
+            let factor = m[row * n + col];
+            if factor != 0.0 {
+                for j in col..n {
+                    m[row * n + j] -= factor * m[col * n + j];
+                }
+                for j in 0..n {
+                    inv[row * n + j] -= factor * inv[col * n + j];
+                }
+            }
+        }
+    }
+
+    if !inv.iter().all(|x| x.is_finite()) {
+        return Err("singular or ill-conditioned matrix in inverse");
+    }
+    Ok(inv)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,5 +574,65 @@ mod tests {
                 assert_eq!(t[j + 3 * i].to_bits(), a[i + 2 * j].to_bits());
             }
         }
+    }
+
+    #[test]
+    fn qr_thin_and_matrix_inverse_satisfy_identities() {
+        for (nrows, ncols) in [(1, 1), (3, 1), (5, 3), (8, 4), (4, 4)] {
+            let a = noise(nrows * ncols, (nrows * 31 + ncols) as u64);
+            let (q, r) = qr_thin_row_major(nrows, ncols, &a).expect("qr_thin succeeds");
+            assert_eq!(q.len(), nrows * ncols);
+            assert_eq!(r.len(), ncols * ncols);
+            // R upper-triangular with canonical nonnegative diagonal.
+            for i in 0..ncols {
+                assert!(r[i * ncols + i] >= 0.0, "negative R diag at {i}");
+                for j in 0..i {
+                    assert_eq!(r[i * ncols + j], 0.0);
+                }
+            }
+            // Q' * Q == I.
+            for i in 0..ncols {
+                for j in 0..ncols {
+                    let dot: f64 = (0..nrows)
+                        .map(|row| q[row * ncols + i] * q[row * ncols + j])
+                        .sum();
+                    let expected = if i == j { 1.0 } else { 0.0 };
+                    assert!(
+                        (dot - expected).abs() < 1e-13,
+                        "Q'Q[{i},{j}]={dot} != {expected}"
+                    );
+                }
+            }
+            // Q * R == A.
+            for i in 0..nrows {
+                for j in 0..ncols {
+                    let val: f64 = (0..ncols)
+                        .map(|k| q[i * ncols + k] * r[k * ncols + j])
+                        .sum();
+                    assert!(
+                        (val - a[i * ncols + j]).abs() < 1e-13,
+                        "QR[{i},{j}]={val} != {}",
+                        a[i * ncols + j]
+                    );
+                }
+            }
+            // R^{-1} * R == I and R * R^{-1} == I.
+            let r_inv = matrix_inverse_row_major(ncols, &r).expect("R invertible");
+            for i in 0..ncols {
+                for j in 0..ncols {
+                    let prod: f64 = (0..ncols)
+                        .map(|k| r[i * ncols + k] * r_inv[k * ncols + j])
+                        .sum();
+                    let expected = if i == j { 1.0 } else { 0.0 };
+                    assert!(
+                        (prod - expected).abs() < 1e-12,
+                        "R*R_inv[{i},{j}]={prod} != {expected}"
+                    );
+                }
+            }
+        }
+        // Reject nrows < ncols and singular matrices.
+        assert!(qr_thin_row_major(2, 3, &[1.0; 6]).is_err());
+        assert!(matrix_inverse_row_major(2, &[1.0, 2.0, 2.0, 4.0]).is_err());
     }
 }

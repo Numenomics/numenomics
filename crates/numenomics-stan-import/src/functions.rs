@@ -206,6 +206,46 @@ pub(crate) fn call(name: &str, args: Vec<Expr>, need: Need) -> Res<Expr> {
             let scalar = x.ty.scalar;
             one_axis(name, x, |d| Ty::new(scalar, vec![d], Shape::Scalar))
         }
+        "transpose" => {
+            let [x] = take(name, args)?;
+            x.transpose()
+        }
+        "qr_thin_Q" | "qr_thin_R" => {
+            let [x] = take(name, args)?;
+            if x.depends_on_param() {
+                return refuse(
+                    format!("{name} on a parameter-dependent matrix"),
+                    "`qr_thin_Q` and `qr_thin_R` are supported on data / `transformed data` matrices only",
+                );
+            }
+            let (rows, cols) = match (x.ty.array.as_slice(), &x.ty.shape) {
+                ([], Shape::Matrix(r, c)) => (r.clone(), c.clone()),
+                _ => return refuse(name, "expected a 2D matrix argument"),
+            };
+            let (kernel, out_ty) = if name == "qr_thin_Q" {
+                ("qr_thin_Q", Ty::matrix(rows, cols))
+            } else {
+                ("qr_thin_R", Ty::matrix(cols.clone(), cols))
+            };
+            Ok(Expr::new(Node::Call(kernel, vec![x]), out_ty))
+        }
+        "inverse" => {
+            let [x] = take(name, args)?;
+            if x.depends_on_param() {
+                return refuse(
+                    "inverse on a parameter-dependent matrix",
+                    "`inverse` is supported on data / `transformed data` square matrices only",
+                );
+            }
+            let dim = match (x.ty.array.as_slice(), &x.ty.shape) {
+                ([], Shape::Matrix(r, c)) if r == c => r.clone(),
+                _ => return refuse(name, "expected a square 2D matrix argument"),
+            };
+            Ok(Expr::new(
+                Node::Call("inverse", vec![x]),
+                Ty::matrix(dim.clone(), dim),
+            ))
+        }
         "diag_matrix" => {
             let [v] = take(name, args)?;
             let dim = only_dim(name, &v)?;

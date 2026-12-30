@@ -392,7 +392,7 @@ impl Expr {
     }
 
     /// Evaluates a compile-time scalar boolean/integer condition to `bool`.
-    fn const_bool(&self) -> Option<bool> {
+    pub(crate) fn const_bool(&self) -> Option<bool> {
         if !self.ty.is_scalar() {
             return None;
         }
@@ -529,6 +529,36 @@ impl Expr {
         Self::unary(arg, scalar, Node::Neg)
     }
 
+    /// Whether this expression references any enclosing plate / loop variable.
+    pub(crate) fn has_plate(&self) -> bool {
+        self.any(&|n| matches!(n, Node::Plate(_)))
+    }
+
+    /// Logical negation of a boolean expression, simplifying double negations and comparisons.
+    pub(crate) fn simplify_not(self) -> Self {
+        let bool_expr = self.into_bool();
+        match bool_expr.node {
+            Node::Not(inner) => *inner,
+            Node::Bin(op, lhs, rhs) => {
+                let flipped = match op {
+                    BinOp::Eq => Some(BinOp::Ne),
+                    BinOp::Ne => Some(BinOp::Eq),
+                    BinOp::Lt => Some(BinOp::Ge),
+                    BinOp::Le => Some(BinOp::Gt),
+                    BinOp::Gt => Some(BinOp::Le),
+                    BinOp::Ge => Some(BinOp::Lt),
+                    _ => None,
+                };
+                if let Some(flipped) = flipped {
+                    Self::new(Node::Bin(flipped, lhs, rhs), bool_expr.ty)
+                } else {
+                    Self::not(Self::new(Node::Bin(op, lhs, rhs), bool_expr.ty))
+                }
+            }
+            node => Self::not(Self::new(node, bool_expr.ty)),
+        }
+    }
+
     pub(crate) fn not(arg: Self) -> Self {
         Self::unary(arg.into_bool(), Scalar::Bool, Node::Not)
     }
@@ -592,6 +622,16 @@ impl Expr {
             _ => Scalar::Real,
         };
         let (lhs, rhs) = match op {
+            BinOp::Sub => {
+                if let (Node::Bin(BinOp::Add, inner, c1), Node::Int(c2)) = (&lhs.node, &rhs.node)
+                    && let Node::Int(c1_val) = c1.node
+                    && c1_val == *c2
+                    && inner.ty.scalar == Scalar::Int
+                {
+                    return Ok((**inner).clone());
+                }
+                (lhs, rhs)
+            }
             BinOp::And | BinOp::Or => (lhs.into_bool(), rhs.into_bool()),
             BinOp::Add if lhs.is_covariance() != rhs.is_covariance() => {
                 if lhs.is_covariance() {
@@ -1024,6 +1064,27 @@ impl Expr {
             | Node::Comp { .. }
             | Node::Scan { .. }
             | Node::UserOde { .. }) => {
+                if axis == 1
+                    && kept.is_none()
+                    && self.ty.is_plain_matrix()
+                    && !matches!(
+                        &idx.node,
+                        Node::Plate(p) if p.dim == *dim && dims[0] != *dim
+                    )
+                    && !matches!(
+                        &idx.node,
+                        Node::Var { kind: VarKind::IntData, .. } if dims[0] != *dim
+                    )
+                {
+                    let transposed = Self::new(node, self.ty).transpose()?;
+                    return Ok(Self::new(
+                        Node::Index {
+                            base: Box::new(transposed),
+                            subs: vec![Some(idx), None],
+                        },
+                        ty,
+                    ));
+                }
                 let mut subs = vec![None; self.ty.rank()];
                 subs[axis] = Some(idx);
                 Node::Index {
@@ -1367,15 +1428,9 @@ impl Expr {
                 {
                     return Ok(Self::new(lifted.node, ty));
                 }
-                if body.ty.is_scalar()
+                if (body.ty.is_scalar() || (body.ty.rank() == 1 && !body.depends_on_param()))
                     && !body.any(&|n| {
-                        matches!(
-                            n,
-                            Node::Transpose(_)
-                                | Node::Flat(_)
-                                | Node::Cholesky(_)
-                                | Node::Comp { .. }
-                        )
+                        matches!(n, Node::Flat(_) | Node::Cholesky(_) | Node::Comp { .. })
                     })
                 {
                     let clean_var = var.var.replace('#', "_c");
@@ -1385,10 +1440,14 @@ impl Expr {
                     };
                     let renamed =
                         body.replace_plates(&[(var.clone(), Self::plate(&clean_plate))])?;
-                    let init = if renamed.ty.scalar == Scalar::Int {
-                        Self::int(0)
+                    let init = if renamed.ty.is_scalar() {
+                        if renamed.ty.scalar == Scalar::Int {
+                            Self::int(0)
+                        } else {
+                            Self::real(0.0)
+                        }
                     } else {
-                        Self::real(0.0)
+                        Self::fill(Self::real(0.0), renamed.ty.clone())
                     };
                     return Ok(Self::new(
                         Node::Scan {

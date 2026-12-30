@@ -164,6 +164,12 @@ pub(crate) enum StanStmt {
         body: Vec<StanStmt>,
         line: usize,
     },
+    If {
+        cond: StanExpr,
+        then_body: Vec<StanStmt>,
+        else_body: Vec<StanStmt>,
+        line: usize,
+    },
     /// Control flow outside the subset. `body` is kept to see what it assigns.
     Unsupported {
         construct: &'static str,

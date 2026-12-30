@@ -8,8 +8,9 @@
 //! - Rejects cyclic `Support` bound dependencies and stage violations (`Static < Data < Param < Draw`).
 
 use crate::expr::{
-    Atom, DensityKernel, ExprKind, ExprStore, LinOp, Literal, MapOp, ScanOutput, VEC_LIKE_KERNEL,
-    is_ode_kernel, is_rk45_ode_kernel, parse_user_ode_kernel,
+    Atom, DensityKernel, ExprKind, ExprStore, LinOp, Literal, MATRIX_INVERSE_KERNEL, MapOp,
+    QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, SCATTER_KERNEL, ScanOutput, VEC_LIKE_KERNEL, is_ode_kernel,
+    is_rk45_ode_kernel, parse_user_ode_kernel,
 };
 use crate::factor::{DistFamily, DistModifier, Factor, FactorKind, FactorRole, PotentialRole};
 use crate::model::{Model, VarKind};
@@ -1682,6 +1683,15 @@ impl<'a> Checker<'a> {
         if kernel == VEC_LIKE_KERNEL {
             return self.infer_vec_like_call(&arg_tys, stage, span);
         }
+        if kernel == SCATTER_KERNEL {
+            return self.infer_scatter_call(&arg_tys, stage, span);
+        }
+        if kernel == QR_THIN_Q_KERNEL || kernel == QR_THIN_R_KERNEL {
+            return self.infer_qr_thin_call(kernel, &arg_tys, span);
+        }
+        if kernel == MATRIX_INVERSE_KERNEL {
+            return self.infer_matrix_inverse_call(&arg_tys, span);
+        }
         if let Some(density) = DensityKernel::from_name(kernel) {
             return self.infer_density_kernel_call(density, &arg_tys, stage, span);
         }
@@ -2330,6 +2340,229 @@ impl<'a> Checker<'a> {
             dims: vec![dim],
             support: Support::Real,
             stage,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn infer_scatter_call(&mut self, arg_tys: &[Ty], stage: Stage, span: SourceSpan) -> Ty {
+        if arg_tys.len() != 3 {
+            self.err(
+                CheckErrorKind::TypeMismatch,
+                span,
+                format!(
+                    "`{SCATTER_KERNEL}` expects 3 arguments (base, indices, values), got {}",
+                    arg_tys.len()
+                ),
+            );
+            return Ty::scalar_real(stage);
+        }
+        let base_ty = &arg_tys[0];
+        let idx_ty = &arg_tys[1];
+        let val_ty = &arg_tys[2];
+        if base_ty.dims.len() != 1 {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                span,
+                format!(
+                    "`{SCATTER_KERNEL}` base must be 1D, got dims {:?}",
+                    base_ty.dims
+                ),
+            );
+            return Ty::scalar_real(stage);
+        }
+        let target_dim = base_ty.dims[0];
+        if idx_ty.stage > Stage::Data {
+            self.err(
+                CheckErrorKind::StageViolation,
+                span,
+                format!(
+                    "`{SCATTER_KERNEL}` indices must be Static or Data stage, got {:?}",
+                    idx_ty.stage
+                ),
+            );
+        }
+        if idx_ty.dims.len() > 1 {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                span,
+                format!(
+                    "`{SCATTER_KERNEL}` indices must be scalar or 1D, got dims {:?}",
+                    idx_ty.dims
+                ),
+            );
+        }
+        match idx_ty.dtype {
+            Dtype::Index(d) if d == target_dim => {}
+            Dtype::Int => {
+                if let Some(dim) = self.model.dim(target_dim)
+                    && dim.kind != DimKind::Seq
+                {
+                    self.err(
+                        CheckErrorKind::ExpectedSeqDim,
+                        span,
+                        format!(
+                            "`{SCATTER_KERNEL}` integer index requires seq dim `{}`",
+                            dim.name
+                        ),
+                    );
+                }
+            }
+            other => {
+                self.err(
+                    CheckErrorKind::TypeMismatch,
+                    span,
+                    format!(
+                        "`{SCATTER_KERNEL}` indices must be index[{target_dim:?}] or int, got {other:?}"
+                    ),
+                );
+            }
+        }
+        if val_ty.dims != idx_ty.dims {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                span,
+                format!(
+                    "`{SCATTER_KERNEL}` values dims {:?} must match indices dims {:?}",
+                    val_ty.dims, idx_ty.dims
+                ),
+            );
+        }
+        if !matches!(base_ty.dtype, Dtype::Real | Dtype::Int) {
+            self.err(
+                CheckErrorKind::TypeMismatch,
+                span,
+                format!(
+                    "`{SCATTER_KERNEL}` base must be numeric, got {:?}",
+                    base_ty.dtype
+                ),
+            );
+        }
+        if !matches!(val_ty.dtype, Dtype::Real | Dtype::Int) {
+            self.err(
+                CheckErrorKind::TypeMismatch,
+                span,
+                format!(
+                    "`{SCATTER_KERNEL}` values must be numeric, got {:?}",
+                    val_ty.dtype
+                ),
+            );
+        }
+        let dtype = if base_ty.dtype == Dtype::Int && val_ty.dtype == Dtype::Int {
+            Dtype::Int
+        } else {
+            Dtype::Real
+        };
+        Ty {
+            dtype,
+            dims: vec![target_dim],
+            support: Support::Real,
+            stage,
+        }
+    }
+
+    fn infer_qr_thin_call(&mut self, kernel: &str, arg_tys: &[Ty], span: SourceSpan) -> Ty {
+        if arg_tys.len() != 1 {
+            self.err(
+                CheckErrorKind::TypeMismatch,
+                span,
+                format!(
+                    "`{kernel}` expects 1 matrix argument, got {}",
+                    arg_tys.len()
+                ),
+            );
+            return Ty::scalar_real(Stage::Data);
+        }
+        let mat_ty = &arg_tys[0];
+        if mat_ty.stage > Stage::Data {
+            self.err(
+                CheckErrorKind::StageViolation,
+                span,
+                format!(
+                    "`{kernel}` requires a Static or Data stage matrix, got {:?}",
+                    mat_ty.stage
+                ),
+            );
+        }
+        if mat_ty.dims.len() != 2 {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                span,
+                format!(
+                    "`{kernel}` requires a 2D matrix, got dims {:?}",
+                    mat_ty.dims
+                ),
+            );
+            return Ty::scalar_real(mat_ty.stage);
+        }
+        if !matches!(mat_ty.dtype, Dtype::Real | Dtype::Int) {
+            self.err(
+                CheckErrorKind::TypeMismatch,
+                span,
+                format!("`{kernel}` matrix must be numeric, got {:?}", mat_ty.dtype),
+            );
+        }
+        let out_dims = if kernel == QR_THIN_Q_KERNEL {
+            vec![mat_ty.dims[0], mat_ty.dims[1]]
+        } else {
+            vec![mat_ty.dims[1], mat_ty.dims[1]]
+        };
+        Ty {
+            dtype: Dtype::Real,
+            dims: out_dims,
+            support: Support::Real,
+            stage: mat_ty.stage,
+        }
+    }
+
+    fn infer_matrix_inverse_call(&mut self, arg_tys: &[Ty], span: SourceSpan) -> Ty {
+        if arg_tys.len() != 1 {
+            self.err(
+                CheckErrorKind::TypeMismatch,
+                span,
+                format!(
+                    "`{MATRIX_INVERSE_KERNEL}` expects 1 square matrix argument, got {}",
+                    arg_tys.len()
+                ),
+            );
+            return Ty::scalar_real(Stage::Data);
+        }
+        let mat_ty = &arg_tys[0];
+        if mat_ty.stage > Stage::Data {
+            self.err(
+                CheckErrorKind::StageViolation,
+                span,
+                format!(
+                    "`{MATRIX_INVERSE_KERNEL}` requires a Static or Data stage matrix, got {:?}",
+                    mat_ty.stage
+                ),
+            );
+        }
+        if mat_ty.dims.len() != 2 || mat_ty.dims[0] != mat_ty.dims[1] {
+            self.err(
+                CheckErrorKind::DimMismatch,
+                span,
+                format!(
+                    "`{MATRIX_INVERSE_KERNEL}` requires a 2D square matrix, got dims {:?}",
+                    mat_ty.dims
+                ),
+            );
+            return Ty::scalar_real(mat_ty.stage);
+        }
+        if !matches!(mat_ty.dtype, Dtype::Real | Dtype::Int) {
+            self.err(
+                CheckErrorKind::TypeMismatch,
+                span,
+                format!(
+                    "`{MATRIX_INVERSE_KERNEL}` matrix must be numeric, got {:?}",
+                    mat_ty.dtype
+                ),
+            );
+        }
+        Ty {
+            dtype: Dtype::Real,
+            dims: mat_ty.dims.clone(),
+            support: Support::Real,
+            stage: mat_ty.stage,
         }
     }
 
@@ -3418,7 +3651,19 @@ where
                 }
                 return Ok(Vec::new());
             }
-            if name == VEC_LIKE_KERNEL && !args.is_empty() {
+            if (name == VEC_LIKE_KERNEL || name == SCATTER_KERNEL) && !args.is_empty() {
+                return infer_expr_dims(exprs, args[0], var_dims);
+            }
+            if name == QR_THIN_Q_KERNEL && args.len() == 1 {
+                return infer_expr_dims(exprs, args[0], var_dims);
+            }
+            if name == QR_THIN_R_KERNEL && args.len() == 1 {
+                let dims = infer_expr_dims(exprs, args[0], var_dims)?;
+                if dims.len() == 2 {
+                    return Ok(vec![dims[1], dims[1]]);
+                }
+            }
+            if name == MATRIX_INVERSE_KERNEL && args.len() == 1 {
                 return infer_expr_dims(exprs, args[0], var_dims);
             }
             Ok(Vec::new())

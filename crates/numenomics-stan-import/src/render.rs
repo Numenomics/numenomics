@@ -198,10 +198,13 @@ impl Facts {
                 }
                 Ok(())
             }
-            Node::Transpose(_) => refuse(
-                "transpose",
-                "`.num` has no transpose here; it is supported in `A' * v`, `v' * A'`, `A' * B'`, in an assignment, and where the result is indexed",
-            ),
+            Node::Transpose(inner) => self.check(inner),
+            Node::Call("scatter", args) if args.len() == 3 => {
+                self.check(&args[0])?;
+                let dim = args[0].ty.dims()[0].clone();
+                self.check_index(&args[1], &dim)?;
+                self.check(&args[2])
+            }
             Node::Flat(_) => refuse(
                 "to_vector(matrix)",
                 "it is supported as `to_vector(Z) ~ ...` and in the arguments of such a statement",
@@ -438,9 +441,19 @@ impl Renderer<'_> {
                     self.infix(lhs, "@", rhs, prec::MATMUL)
                 }
             }
+            Node::Call("scatter", args) if args.len() == 3 => call(
+                "scatter",
+                format!(
+                    "{}, {}, {}",
+                    self.value(&args[0]),
+                    self.index(&args[1]),
+                    self.value(&args[2])
+                ),
+            ),
             Node::Map(op, args) | Node::Call(op, args) | Node::Kernel(op, args) => {
                 call(op, self.list(args))
             }
+            Node::Transpose(inner) => call("transpose", self.value(inner)),
             Node::Reduce(op, a) | Node::Whole(op, a) => call(op, self.value(a)),
             Node::Fill(value, dims) => {
                 let dims_text = dims.join(", ");
@@ -524,11 +537,7 @@ impl Renderer<'_> {
                 ),
                 prec::ATOM,
             ),
-            Node::Transpose(_)
-            | Node::Flat(_)
-            | Node::Cholesky(_)
-            | Node::Comp { .. }
-            | Node::Slice { .. } => {
+            Node::Flat(_) | Node::Cholesky(_) | Node::Comp { .. } | Node::Slice { .. } => {
                 unreachable!("`Facts::check` refuses this node: {expr:?}")
             }
         }

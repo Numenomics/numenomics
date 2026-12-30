@@ -132,10 +132,17 @@ indexed *structurally*: `X * beta` → `X[i] @ beta`, `alpha[g]` → `alpha[g[i]
 - Stan's `fmax(NaN, 1)` is 1, and `NaN > 0` is false, where `.num` rejects the
   draw. The operands of `fmin`, `fmax`, `min`, `max` and comparisons must
   therefore be defined for every draw.
-- `'` on a vector changes only its orientation. On a matrix, `A' * v` → `v @ A`,
-  `v' * A'` → `A @ v`, `A' * B'` → `(B @ A)'`. A binding `u = (...)'` is stored
-  untransposed and read back through its named dimensions. `A' * B` has no
-  `.num` form.
+- `'` and `transpose(...)` on a vector change only its orientation. On a matrix,
+  `A' * v` → `v @ A`, `v' * A'` → `A @ v`, `A' * B'` → `(B @ A)'`, a binding
+  `u = (...)'` is stored untransposed and read back through its named
+  dimensions, and general matrix transposes (`A' * B`, `A * B'`, `transpose(M)`,
+  column slices `X[, i]`) lower to `.num`'s `transpose(...)` (1-operand
+  contraction `[0, 1] -> [1, 0]`).
+- `qr_thin_Q(X)`, `qr_thin_R(X)`, and `inverse(A)` on `Stage::Data` matrices
+  (e.g. `brms` `decomp = "QR"` in `transformed data`) lower to `.num`'s
+  `qr_thin_Q` / `qr_thin_R` / `inverse` data-stage kernels with canonical
+  non-negative `R` diagonal (`X = Q * R`, `Q' * Q = I`). Parameter-dependent
+  arguments remain `Unsupported`.
 - `rep_vector(0, N)` → `zeros(N)`, `rep_vector(1, N)` → `ones(N)`,
   `rep_vector(v, N)` → `expand(v, N)`, `rep_matrix(v, R, C)` → `v * ones(R, C)`.
 - `gp_*_cov(x, s, l)` → `rbf`, `matern32`, `matern52`, `ou`, `periodic`.
@@ -183,10 +190,36 @@ The right-hand side splits at `+` and `-` when a term is a density call.
 
 Weights in data need a declaration that says so: `vector<lower=0>[N] w`.
 
-`real lprior = 0; lprior += ...; target += lprior;` is expanded in place. Reading
-the accumulator does not empty it, so a second `target += lprior` counts its terms
-again. An accumulator is `Unsupported` if it contains a prior and is counted
-twice, or if one of its terms never reaches `target`.
+`real lprior = 0; lprior += ...; target += lprior;` is expanded in place
+(including when declared in `transformed parameters` and incremented in
+`transformed parameters` or `model`). Reading the accumulator does not empty it,
+so a second `target += lprior` counts its terms again. An accumulator is
+`Unsupported` if it contains a prior and is counted twice, or if one of its
+terms never reaches `target`.
+
+`brms` truncated positive-support SD prior normalizers
+`d_lpdf(sd | [nu,] loc, s) - k * d_lccdf(0 | [nu,] loc, s)` (`student_t`,
+`normal`, `cauchy`) are recognized with exact log-density parity: for `loc == 0`,
+they lower to `half_student_t(nu, s)` / `half_normal(s)` / `half_cauchy(s)`
+(with exact `(k - N_x) * ln(2)` potential only when `k` differs from element
+count `N_x`, even when `nu` or `s` is a parameter); for `loc != 0`, `normal` and
+`cauchy` with `k == N_x` lower to `| trunc(0, _)`, and constant-hyperparameter
+forms emit the exact `-k * d_lccdf(0 | ...)` normalizer.
+
+## 6a. Data-constant `if` blocks and 1D `scatter`
+
+- Data-constant, plate-free `if (cond) { ... } [else { ... }]` blocks (such as
+  `brms`'s `if (!prior_only) { ... }`) gate observed likelihoods with
+  `| mi(!cond)` and potentials with `select(cond, expr, 0.0)`, merge conditional
+  assignments to outer locals via `select(cond, then_val, else_val)`, and fold
+  compile-time constant conditions directly. Parameter-dependent or loop-indexed
+  `if` conditions remain `Unsupported`.
+- 1D missing-value scatter updates (`vector[N] Yl = Y; Yl[Jmi] = Ymi;`) lower to
+  declarative `.num` `scatter(Y, Jmi, Ymi)` (preserving exact `O(N)` reverse-mode
+  gradients w.r.t. `Ymi` and zero sensitivity to dummy observed entries at `Jmi`),
+  and whole-container additive updates (`mu += ...`) lower via SSA versioning.
+- Shifted container-build loops (`for (i in 2:K) { means_X[i - 1] = mean(X[, i]); Xc[, i - 1] = X[, i] - means_X[i - 1]; }`)
+  lower via `scan_all` + `transpose(X)`.
 
 ## 7. Parameters without a prior
 
@@ -263,8 +296,8 @@ omitted with a warning that names it.
 
 ## 10. Always `Unsupported`
 
-`if`, `while`, `print`, `reject`, calls to impure/control-flow user-defined
-functions outside `generated quantities`, element-wise bounds, a second whole
-sampling statement for one parameter, loop-carried non-additive reassignment,
-`append_row` and other functions with no `.num` form, and names that are `.num`
-keywords.
+Parameter-dependent or loop-indexed `if`, `while`, `print`, `reject`, calls to
+impure/control-flow user-defined functions outside `generated quantities`,
+element-wise bounds, a second whole sampling statement for one parameter,
+loop-carried non-additive reassignment, `append_row` and other functions with no
+`.num` form, and names that are `.num` keywords.
