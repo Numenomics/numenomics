@@ -882,6 +882,17 @@ pub mod vulkan {
         }
     }
 
+    /// Zero-copy view of a native-endian `&[u32]` slice as `&[u8]` for `wgpu::Queue::write_buffer`.
+    #[inline]
+    pub(crate) fn u32_slice_as_ne_bytes(slice: &[u32]) -> &[u8] {
+        // SAFETY: `u32` has no padding bytes and every byte pattern is valid for `u8`.
+        // Alignment of `u8` (1) <= alignment of `u32` (4), and `slice.len() * 4` cannot
+        // overflow `isize::MAX` because `slice` is already a valid Rust slice.
+        unsafe {
+            std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), std::mem::size_of_val(slice))
+        }
+    }
+
     /// WGSL `f32` batched isotropic standard Gaussian log-density draft compute shader.
     pub(super) const BATCHED_GAUSSIAN_LOGP_F32_WGSL: &str = r"
 struct Params {
@@ -1282,6 +1293,21 @@ fn coalesced_row_reduce_f64_wg256(@builtin(global_invocation_id) gid: vec3<u32>)
             .iter()
             .filter(|a| a.supports_shader_f64)
             .min_by_key(|a| (adapter_device_type_rank(&a.device_type), a.adapter_index))
+    }
+
+    /// Select the preferred Vulkan adapter for `f32`-capable compute workloads (such as `SoA`
+    /// mega-kernels), preferring the default `SHADER_F64` discrete-GPU-ranked adapter first
+    /// so all modules share one `VulkanComputeContext`, and falling back to discrete-GPU-ranked
+    /// `f32`-only adapters when no adapter advertises `SHADER_F64`.
+    #[must_use]
+    pub(crate) fn select_preferred_vulkan_adapter_any_precision(
+        adapters: &[VulkanAdapterInfo],
+    ) -> Option<&VulkanAdapterInfo> {
+        select_default_vulkan_adapter(adapters).or_else(|| {
+            adapters
+                .iter()
+                .min_by_key(|a| (adapter_device_type_rank(&a.device_type), a.adapter_index))
+        })
     }
 
     /// Enumerate all available vendor-neutral Vulkan adapters on the host.
@@ -2326,6 +2352,23 @@ fn coalesced_row_reduce_f64_wg256(@builtin(global_invocation_id) gid: vec3<u32>)
         ))
     }
 
+    /// Acquire the shared process-wide `Arc<VulkanComputeContext>` for the preferred
+    /// discrete-GPU-ranked Vulkan adapter (created with full `adapter.limits()`).
+    ///
+    /// # Errors
+    /// Returns [`GpuError::VulkanUnavailable`] if no Vulkan adapter is present or
+    /// [`GpuError::VulkanComputeError`] if device initialization fails.
+    pub(crate) fn get_or_init_default_vulkan_context() -> Result<Arc<VulkanComputeContext>, GpuError>
+    {
+        let adapters = enumerate_vulkan_adapters()?;
+        let best = select_preferred_vulkan_adapter_any_precision(&adapters).ok_or_else(|| {
+            GpuError::VulkanUnavailable {
+                message: "no Vulkan adapter available".to_owned(),
+            }
+        })?;
+        get_or_init_vulkan_context(best.adapter_index)
+    }
+
     /// Launch a WGSL `f32` batched standard Gaussian log-density draft compute kernel on Vulkan.
     ///
     /// Reuses a process-wide cached `Arc<VulkanComputeContext>` per `adapter_index` without
@@ -2399,5 +2442,57 @@ fn coalesced_row_reduce_f64_wg256(@builtin(global_invocation_id) gid: vec3<u32>)
                 true,
             ),
         ]
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn mock_adapter(
+            idx: usize,
+            device_type: &str,
+            supports_shader_f64: bool,
+        ) -> VulkanAdapterInfo {
+            VulkanAdapterInfo {
+                adapter_index: idx,
+                name: format!("mock-{device_type}-{idx}"),
+                vendor: 0,
+                device_id: 0,
+                device_type: device_type.to_owned(),
+                driver: "mock".to_owned(),
+                driver_info: String::new(),
+                supports_shader_f64,
+                supports_bf16: false,
+            }
+        }
+
+        #[test]
+        fn u32_slice_as_ne_bytes_matches_explicit_conversion() {
+            let words = [0_u32, 1, 0xDEAD_BEEF, u32::MAX];
+            let expected: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+            assert_eq!(u32_slice_as_ne_bytes(&words), expected.as_slice());
+            assert_eq!(u32_slice_as_ne_bytes(&[]), []);
+        }
+
+        #[test]
+        fn select_preferred_vulkan_adapter_any_precision_ranks_discrete_gpu_first() {
+            let fp32_only = [
+                mock_adapter(0, "Cpu", false),
+                mock_adapter(1, "IntegratedGpu", false),
+                mock_adapter(2, "DiscreteGpu", false),
+            ];
+            let best_fp32 = select_preferred_vulkan_adapter_any_precision(&fp32_only)
+                .expect("should pick discrete GPU among f32-only adapters");
+            assert_eq!(best_fp32.adapter_index, 2);
+
+            let mixed_f64 = [
+                mock_adapter(0, "Cpu", true),
+                mock_adapter(1, "DiscreteGpu", true),
+            ];
+            let best_f64 = select_preferred_vulkan_adapter_any_precision(&mixed_f64)
+                .expect("should pick discrete SHADER_F64 GPU");
+            assert_eq!(best_f64.adapter_index, 1);
+            assert!(select_preferred_vulkan_adapter_any_precision(&[]).is_none());
+        }
     }
 }
