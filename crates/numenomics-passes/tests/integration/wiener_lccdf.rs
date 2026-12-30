@@ -368,3 +368,105 @@ model WienerEdge(t_max: real) {
         1e-6,
     );
 }
+
+#[test]
+fn wiener_lccdf_binary64_cancellation_regressions() {
+    // Astra R1 binary64 catastrophic-cancellation regressions at tiny u, huge |mu| where
+    // `mu * (1 - w) - 0.5 * mu^2 * u - d^2 / (2u)` previously cancelled to -262144 or +524288.
+    let src_ultra = r"
+model WienerUltra(t_max: real) {
+    alpha: positive ~ log_normal(0.0, 1.0)
+    beta: unit ~ beta(2.0, 2.0)
+    delta: real ~ normal(0.0, 1.0e25)
+    potential(alpha, beta, delta) += wiener_lccdf(t_max, alpha, 0.0, beta, delta)
+}
+";
+    let reg = ModuleRegistry::new();
+    let ultra_model = compile_source(src_ultra, &reg, Some("WienerUltra")).expect("compile");
+    check_model(&ultra_model).expect("check_model");
+    for (u_val, mu_val) in [
+        (7e-23_f64, 7.142_857_142_857_143e21_f64),
+        (3e-23_f64, 1.666_666_666_666_666_4e22_f64),
+    ] {
+        let bound_u = BoundData::new().with_reals("t_max", vec![u_val]);
+        let data_u = DataEnv::new().with_real("t_max", u_val);
+        let plan_u = compile_plan(&ultra_model, CompileOptions::default()).expect("plan");
+        let post_u = ReducedPosterior::bind(plan_u, &bound_u).expect("bind");
+        let mut ev = post_u.evaluator();
+        let q = [0.0, 0.0, mu_val];
+        let mut grad = [0.0; 3];
+        let Outcome::Finite(lp_compiled) = ev.value_grad(&q, &mut grad) else {
+            panic!("compiled eval failed at u={u_val:e}, mu={mu_val:e}");
+        };
+        let Outcome::Finite(lp_ref) = ref_unconstrained_lp(&ultra_model, &post_u, &data_u, &q)
+        else {
+            panic!("ref eval failed at u={u_val:e}, mu={mu_val:e}");
+        };
+        assert!(
+            (lp_compiled - lp_ref).abs() < 1e-10 * (1.0 + lp_ref.abs()),
+            "compiled vs ref mismatch at u={u_val:e}, mu={mu_val:e}: compiled={lp_compiled} ref={lp_ref}"
+        );
+        // Also verify standalone `numenomics_ir::wiener` value and exact forward-mode Dual
+        // derivatives match compiled reverse-mode AD to machine precision (< 1e-10 relative).
+        let ir_val = wiener_lccdf(u_val, 1.0, 0.0, 0.5, mu_val);
+        assert!(
+            ir_val.is_finite() && (ir_val - (-std::f64::consts::LN_2)).abs() < 1e-4,
+            "expected ir wiener_lccdf near -ln(2) at u={u_val:e}, mu={mu_val:e}, got {ir_val}"
+        );
+        let t_c = numenomics_ir::scalar::Dual::constant(u_val);
+        let d_alpha = numenomics_ir::wiener::wiener_lccdf_decision_time(
+            &t_c,
+            &numenomics_ir::scalar::Dual::seed(1.0, 1.0),
+            &numenomics_ir::scalar::Dual::constant(0.5),
+            &numenomics_ir::scalar::Dual::constant(mu_val),
+        )
+        .expect("dual alpha")
+        .d;
+        let d_beta = numenomics_ir::wiener::wiener_lccdf_decision_time(
+            &t_c,
+            &numenomics_ir::scalar::Dual::constant(1.0),
+            &numenomics_ir::scalar::Dual::seed(0.5, 0.25),
+            &numenomics_ir::scalar::Dual::constant(mu_val),
+        )
+        .expect("dual beta")
+        .d;
+        let d_delta = numenomics_ir::wiener::wiener_lccdf_decision_time(
+            &t_c,
+            &numenomics_ir::scalar::Dual::constant(1.0),
+            &numenomics_ir::scalar::Dual::constant(0.5),
+            &numenomics_ir::scalar::Dual::seed(mu_val, 1.0),
+        )
+        .expect("dual delta")
+        .d - mu_val / 1.0e50;
+        for (i, (&g, exact)) in grad.iter().zip([d_alpha, d_beta, d_delta]).enumerate() {
+            let rel_err = (g - exact).abs() / (1.0 + exact.abs());
+            assert!(
+                rel_err < 1e-10,
+                "exact Dual grad[{i}] mismatch at u={u_val:e}, mu={mu_val:e}: compiled={g} exact={exact} rel_err={rel_err}"
+            );
+        }
+
+        // Coordinate-scaled central FD check (at u ~ 1e-23, the IEEE-754 theoretical floor of
+        // any central FD stencil on `0.5 - mu*u` is `(ulp(0.5)/sqrt(2u))^(2/3) ~ 3e-4`).
+        let steps = [2e-13_f64, 4e-13_f64, 2e9_f64];
+        let mut dummy = [0.0; 3];
+        for (i, &h) in steps.iter().enumerate() {
+            let mut qp = q;
+            qp[i] = q[i] + h;
+            let Outcome::Finite(plus) = ev.value_grad(&qp, &mut dummy) else {
+                panic!("plus eval failed at u={u_val:e} coord {i}");
+            };
+            qp[i] = q[i] - h;
+            let Outcome::Finite(minus) = ev.value_grad(&qp, &mut dummy) else {
+                panic!("minus eval failed at u={u_val:e} coord {i}");
+            };
+            let fd = (plus - minus) / (2.0 * h);
+            let rel_err = (grad[i] - fd).abs() / (1.0 + fd.abs());
+            assert!(
+                rel_err < 2e-3,
+                "grad[{i}] FD mismatch at u={u_val:e}, mu={mu_val:e}: compiled={} fd={fd} rel_err={rel_err}",
+                grad[i]
+            );
+        }
+    }
+}

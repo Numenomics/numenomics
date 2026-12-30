@@ -405,84 +405,85 @@ pub fn wiener_log_survival_small_time<T: Real>(u: &T, w: &T, mu: &T) -> IrResult
     // Check whether the k = 0 direct term straddles z = 0 (mean trajectory w + mu*u in (0, 1)).
     let straddles_k0 = !T::is_enclosure() && (-w_v < mu_u_v && mu_u_v < 1.0 - w_v);
 
-    // Pre-pass in plain f64 to find the exact maximum exponent `c_shift <= 0` so that every
-    // shifted exponential in the sum lies in (0, 1] with zero overflow and zero underflow.
+    // Exact cancellation-free boundary exponents:
+    //   e_up0 = -(1 - w - mu*u)^2 / (2u) <= 0
+    //   e_lo0 = -(w + mu*u)^2 / (2u) <= 0
+    //   e_lo0 - e_up0 = (0.5 - w - mu*u) / u
+    //   e_up0 - e_lo0 = (mu*u + w - 0.5) / u
     // Because `ln(sum s_i exp(E_i)) = c_shift + ln(sum s_i exp(E_i - c_shift))` is algebraically
     // independent of `c_shift`, treating `c_shift` as a constant preserves exact 1st and 2nd
-    // derivatives.
+    // derivatives while avoiding `mu*(1-w) - 0.5*mu^2*u - d^2/(2u)` cancellation at tiny `u`.
+    let one_minus_w_v = 1.0 - w_v;
+    let inv_sqrt_2u_v = (0.5 / u_v).sqrt();
+    let a_up0_v = (one_minus_w_v - mu_u_v) * inv_sqrt_2u_v;
+    let a_lo0_v = (w_v + mu_u_v) * inv_sqrt_2u_v;
     let c_shift = if straddles_k0 {
         0.0
+    } else if mu_u_v >= one_minus_w_v {
+        -(a_up0_v * a_up0_v)
+    } else if mu_u_v <= -w_v {
+        -(a_lo0_v * a_lo0_v)
     } else {
-        let half_mu2_u_v = 0.5 * mu_v * mu_v * u_v;
-        let tilt_up_v = mu_v * (1.0 - w_v) - half_mu2_u_v;
-        let tilt_lo_v = -mu_v * w_v - half_mu2_u_v;
-        let inv_2u_v = 0.5 / u_v;
-        let mut e_max = f64::NEG_INFINITY;
-        for k in -max_k..=max_k {
-            let kf = f64::from(k);
-            let d_dir_up = 1.0 - w_v - 2.0 * kf;
-            let d_dir_lo = -w_v - 2.0 * kf;
-            e_max = e_max
-                .max(tilt_up_v - d_dir_up * d_dir_up * inv_2u_v)
-                .max(tilt_lo_v - d_dir_lo * d_dir_lo * inv_2u_v);
-            if d_dir_lo < mu_u_v && mu_u_v < d_dir_up {
-                e_max = e_max.max(2.0 * kf * mu_v);
-            }
-            let d_img_up = 1.0 + w_v - 2.0 * kf;
-            let d_img_lo = w_v - 2.0 * kf;
-            e_max = e_max
-                .max(tilt_up_v - d_img_up * d_img_up * inv_2u_v)
-                .max(tilt_lo_v - d_img_lo * d_img_lo * inv_2u_v);
-            if d_img_lo < mu_u_v && mu_u_v < d_img_up {
-                e_max = e_max.max(2.0 * (kf - w_v) * mu_v);
-            }
-        }
-        e_max.min(0.0)
+        0.0
     };
 
     let two_u = u.scale(2.0);
-    let inv_2u = two_u.recip();
+    let inv_u = u.recip();
     let inv_sqrt_2u = two_u.sqrt().recip();
     let mu_u = mu.clone() * u.clone();
-    let half_mu2_u = mu.sq() * u.scale(0.5);
     let one_minus_w = T::cst(1.0) - w.clone();
-    let tilt_up = mu.clone() * one_minus_w.clone() - half_mu2_u.clone();
-    let tilt_lo = -(mu.clone() * w.clone()) - half_mu2_u;
+    let a_up0 = (one_minus_w.clone() - mu_u.clone()) * inv_sqrt_2u.clone();
+    let a_lo0 = (w.clone() + mu_u.clone()) * inv_sqrt_2u.clone();
+    let e_up0 = -a_up0.sq();
+    let e_lo0 = -a_lo0.sq();
+    let (e_up_shift, e_lo_shift) = if straddles_k0 || (-w_v < mu_u_v && mu_u_v < one_minus_w_v) {
+        (e_up0, e_lo0)
+    } else if mu_u_v >= one_minus_w_v {
+        let up_s = e_up0 - T::cst(c_shift);
+        let lo_s = (T::cst(0.5) - w.clone() - mu_u.clone()) * inv_u.clone() + up_s.clone();
+        (up_s, lo_s)
+    } else {
+        let lo_s = e_lo0 - T::cst(c_shift);
+        let up_s = (mu_u.clone() + w.clone() - T::cst(0.5)) * inv_u.clone() + lo_s.clone();
+        (up_s, lo_s)
+    };
 
     // Evaluates `exp(pref - c_shift) * (Phi((d1 - mu*u)/sqrt(u)) - Phi((d0 - mu*u)/sqrt(u)))`
     // using the exact k-independent erfcx factorization. When `skip_unit` is true, omits the
     // leading `+1` from the k = 0 direct straddling term so the caller can use `ln_1p`.
-    let eval_pair = |d1: T, d0: T, pref: T, skip_unit: bool| -> IrResult<T> {
-        let a1 = (d1.clone() - mu_u.clone()) * inv_sqrt_2u.clone();
-        let a0 = (d0.clone() - mu_u.clone()) * inv_sqrt_2u.clone();
-        if T::is_enclosure()
-            && ((a1.lower() < 0.0 && a1.upper() > 0.0) || (a0.lower() < 0.0 && a0.upper() > 0.0))
-        {
-            return Err(invalid(
-                "small-time Wiener survival interval straddles erfcx sign boundary",
-            ));
-        }
-        let e1 = tilt_up.clone() - d1.sq() * inv_2u.clone() - T::cst(c_shift);
-        let e0 = tilt_lo.clone() - d0.sq() * inv_2u.clone() - T::cst(c_shift);
-        if a1.value() <= 0.0 {
-            let t1 = (e1.exp() * (-a1).erfcx_nonneg()).scale(0.5);
-            let t0 = (e0.exp() * (-a0).erfcx_nonneg()).scale(0.5);
-            Ok(t1 - t0)
-        } else if a0.value() >= 0.0 {
-            let t0 = (e0.exp() * a0.erfcx_nonneg()).scale(0.5);
-            let t1 = (e1.exp() * a1.erfcx_nonneg()).scale(0.5);
-            Ok(t0 - t1)
-        } else {
-            let t1 = (e1.exp() * a1.erfcx_nonneg()).scale(0.5);
-            let t0 = (e0.exp() * (-a0).erfcx_nonneg()).scale(0.5);
-            if skip_unit {
-                Ok(-(t1 + t0))
-            } else {
-                let unit = (pref - T::cst(c_shift)).exp();
-                Ok(unit - t1 - t0)
+    let eval_pair =
+        |d1: T, d0: T, pref: T, delta_e1: T, delta_e0: T, skip_unit: bool| -> IrResult<T> {
+            let a1 = (d1 - mu_u.clone()) * inv_sqrt_2u.clone();
+            let a0 = (d0 - mu_u.clone()) * inv_sqrt_2u.clone();
+            if T::is_enclosure()
+                && ((a1.lower() < 0.0 && a1.upper() > 0.0)
+                    || (a0.lower() < 0.0 && a0.upper() > 0.0))
+            {
+                return Err(invalid(
+                    "small-time Wiener survival interval straddles erfcx sign boundary",
+                ));
             }
-        }
-    };
+            let e1 = e_up_shift.clone() - delta_e1;
+            let e0 = e_lo_shift.clone() - delta_e0;
+            if a1.value() <= 0.0 {
+                let t1 = (e1.exp() * (-a1).erfcx_nonneg()).scale(0.5);
+                let t0 = (e0.exp() * (-a0).erfcx_nonneg()).scale(0.5);
+                Ok(t1 - t0)
+            } else if a0.value() >= 0.0 {
+                let t0 = (e0.exp() * a0.erfcx_nonneg()).scale(0.5);
+                let t1 = (e1.exp() * a1.erfcx_nonneg()).scale(0.5);
+                Ok(t0 - t1)
+            } else {
+                let t1 = (e1.exp() * a1.erfcx_nonneg()).scale(0.5);
+                let t0 = (e0.exp() * (-a0).erfcx_nonneg()).scale(0.5);
+                if skip_unit {
+                    Ok(-(t1 + t0))
+                } else {
+                    let unit = (pref - T::cst(c_shift)).exp();
+                    Ok(unit - t1 - t0)
+                }
+            }
+        };
 
     let mut acc = T::cst(0.0);
     for k in -max_k..=max_k {
@@ -491,13 +492,47 @@ pub fn wiener_log_survival_small_time<T: Real>(u: &T, w: &T, mu: &T) -> IrResult
         let d_dir_up = one_minus_w.add_f(-two_k);
         let d_dir_lo = (-w.clone()).add_f(-two_k);
         let pref_dir = mu.scale(two_k);
+        let delta_e1_dir = if k == 0 {
+            T::cst(0.0)
+        } else {
+            (T::cst(kf) - one_minus_w.clone()).scale(two_k) * inv_u.clone()
+        };
+        let delta_e0_dir = if k == 0 {
+            T::cst(0.0)
+        } else {
+            (T::cst(kf) + w.clone()).scale(two_k) * inv_u.clone()
+        };
         let skip_unit = straddles_k0 && k == 0;
-        let dir = eval_pair(d_dir_up, d_dir_lo, pref_dir, skip_unit)?;
+        let dir = eval_pair(
+            d_dir_up,
+            d_dir_lo,
+            pref_dir,
+            delta_e1_dir,
+            delta_e0_dir,
+            skip_unit,
+        )?;
 
         let d_img_up = w.add_f(1.0 - two_k);
         let d_img_lo = w.add_f(-two_k);
         let pref_img = (T::cst(kf) - w.clone()) * mu.scale(2.0);
-        let img = eval_pair(d_img_up, d_img_lo, pref_img, false)?;
+        let delta_e1_img = if k == 1 {
+            T::cst(0.0)
+        } else {
+            (T::cst(kf) - w.clone()).scale(2.0 * (kf - 1.0)) * inv_u.clone()
+        };
+        let delta_e0_img = if k == 0 {
+            T::cst(0.0)
+        } else {
+            (T::cst(kf) - w.clone()).scale(two_k) * inv_u.clone()
+        };
+        let img = eval_pair(
+            d_img_up,
+            d_img_lo,
+            pref_img,
+            delta_e1_img,
+            delta_e0_img,
+            false,
+        )?;
 
         acc = acc + (dir - img);
     }

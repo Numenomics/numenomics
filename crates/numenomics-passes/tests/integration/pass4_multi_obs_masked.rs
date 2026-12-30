@@ -776,3 +776,65 @@ model masked_custom_dist[N](y: real[N], x: real[N], sig: real[N], miss: bool[N])
         "unmasked NaN in custom dist predictor must fail bind"
     );
 }
+
+#[test]
+fn nan_computed_missingness_indicator_fails_bind_instead_of_dropping() {
+    let reg = ModuleRegistry::new();
+    let cases = [
+        (
+            "nan_mi_dist",
+            r"
+model nan_mi_dist[N](y: real[N], a: real[N], b: real[N]) {
+    mu ~ normal(0.0, 2.0)
+    plate i in N {
+        observe y[i] ~ normal(mu, 1.0) | mi((a[i] / b[i]) > 0.0)
+    }
+}
+",
+        ),
+        (
+            "nan_mi_custom_dist",
+            r"
+dist custom_norm(mu: real, s: real) |val| {
+    -0.5 * ((val - mu) / s)^2 - log(s)
+}
+model nan_mi_custom_dist[N](y: real[N], a: real[N], b: real[N]) {
+    mu ~ normal(0.0, 2.0)
+    plate i in N {
+        observe y[i] ~ custom_norm(mu, 1.0) | mi((a[i] / b[i]) > 0.0)
+    }
+}
+",
+        ),
+        (
+            "nan_mi_multi_obs",
+            r"
+model nan_mi_multi_obs[N](y: real[N], a: real[N], b: real[N]) {
+    mu ~ normal(0.0, 2.0)
+    plate i in N {
+        x[i] ~ normal(mu, 1.0)
+        observe y[i] ~ normal(x[i], 1.0) | mi((a[i] / b[i]) > 0.0)
+    }
+}
+",
+        ),
+    ];
+
+    let bound = BoundData::new()
+        .with_dim("N", 1)
+        .with_reals("y", vec![1.0])
+        .with_reals("a", vec![0.0])
+        .with_reals("b", vec![0.0]);
+
+    for (name, src) in cases {
+        let model = compile_source(src, &reg, Some(name)).expect("compile");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        let err = ReducedPosterior::bind(plan, &bound).expect_err(&format!(
+            "`{name}`: NaN missingness indicator `(0/0) > 0` must fail bind instead of silently dropping"
+        ));
+        assert!(
+            err.contains("non-finite"),
+            "`{name}`: expected non-finite mi(...) error, got: {err}"
+        );
+    }
+}

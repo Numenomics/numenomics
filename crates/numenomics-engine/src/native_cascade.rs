@@ -922,7 +922,7 @@ fn dims_nonempty_static(
         model.dim(*d).is_some_and(|dim| match &dim.size {
             Size::Static(n) => *n > 0,
             Size::Dynamic(name) => {
-                data.is_none_or(|bound| bound.dim_sizes.get(name).is_some_and(|&n| n > 0))
+                data.is_some_and(|bound| bound.dim_sizes.get(name).is_some_and(|&n| n > 0))
             }
         })
     })
@@ -6623,5 +6623,41 @@ model dyn_red[N](d: positive[N]) {
             NormalizationProvenance::Exact,
             "sum(d) over dynamic N = 2 with positive data must remain Exact"
         );
+
+        // 3. Standalone `audit_normalization_provenance` (without BoundData) must NOT certify
+        //    dynamic reductions (`sum(exp(d))`, `mean(d)`) as Exact because N = 0 is possible.
+        for (name, src) in [
+            (
+                "dyn_sum_exp",
+                "model dyn_sum_exp[N](d: real[N]) {\n    x ~ normal(0.0, sum(exp(d)))\n}\n",
+            ),
+            (
+                "dyn_mean",
+                "model dyn_mean[N](d: real[N]) {\n    x ~ normal(mean(d), 1.0)\n}\n",
+            ),
+        ] {
+            let model = compile_source(src, &ModuleRegistry::new(), Some(name)).expect("compile");
+            assert_eq!(
+                audit_normalization_provenance(&model, false),
+                NormalizationProvenance::Unknown,
+                "standalone audit of `{name}` with dynamic N must downgrade to Unknown"
+            );
+            let zero_bound = BoundData::new()
+                .with_dim("N", 0)
+                .with_reals("d", Vec::new());
+            assert_eq!(
+                audit_normalization_provenance_with_data(&model, &zero_bound, false),
+                NormalizationProvenance::Unknown,
+                "bound N = 0 for `{name}` must downgrade to Unknown"
+            );
+            let pos_bound = BoundData::new()
+                .with_dim("N", 2)
+                .with_reals("d", vec![-0.5, 0.5]);
+            assert_eq!(
+                audit_normalization_provenance_with_data(&model, &pos_bound, false),
+                NormalizationProvenance::Exact,
+                "bound N = 2 for `{name}` must certify Exact"
+            );
+        }
     }
 }

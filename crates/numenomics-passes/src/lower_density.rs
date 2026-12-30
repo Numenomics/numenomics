@@ -5252,14 +5252,9 @@ impl<'a> LowerCtx<'a> {
                         is_missing: Some(is_missing),
                         ..
                     } = role
+                        && self.eval_static_missing_indicator(*is_missing)?
                     {
-                        let m = self.lower_expr(*is_missing)?;
-                        let mv = m.as_scalar()?.as_const().ok_or_else(|| {
-                            "dynamic `mi(...)` indicator is unsupported".to_owned()
-                        })?;
-                        if mv != 0.0 {
-                            continue;
-                        }
+                        continue;
                     }
                     let t = self.lower_expr(*expr)?;
                     if self.has_mi_nonfinite_data
@@ -5308,6 +5303,20 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
+    /// Evaluates a static `| mi(...)` missingness indicator, rejecting dynamic or non-finite
+    /// values (such as `NaN` from `0.0 / 0.0`) before converting to `bool`.
+    fn eval_static_missing_indicator(&mut self, is_missing: ExprId) -> Result<bool, String> {
+        let m = self.lower_expr(is_missing)?;
+        let mv = m
+            .as_scalar()?
+            .as_const()
+            .ok_or_else(|| "dynamic `mi(...)` indicator is unsupported".to_owned())?;
+        if !mv.is_finite() {
+            return Err(format!("non-finite `mi(...)` indicator value: {mv}"));
+        }
+        Ok(mv != 0.0)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn lower_dist_factor(
         &mut self,
@@ -5317,15 +5326,10 @@ impl<'a> LowerCtx<'a> {
         modifier: Option<&DistModifier>,
     ) -> Result<(), String> {
         // Handle `| mi(is_missing)` before evaluating `value_expr`.
-        if let Some(is_missing) = modifier.and_then(DistModifier::missing_indicator) {
-            let m = self.lower_expr(is_missing)?;
-            let mv = m
-                .as_scalar()?
-                .as_const()
-                .ok_or_else(|| "dynamic `mi(...)` indicator is unsupported".to_owned())?;
-            if mv != 0.0 {
-                return Ok(());
-            }
+        if let Some(is_missing) = modifier.and_then(DistModifier::missing_indicator)
+            && self.eval_static_missing_indicator(is_missing)?
+        {
+            return Ok(());
         }
 
         let val_t = self.lower_expr(value_expr)?;
@@ -6606,25 +6610,67 @@ impl<'a> LowerCtx<'a> {
 
         // --- Small-time branch (u < 0.25): k in -4..=4 reaches < 1e-30 uniformly ---
         let two_u = Expr::c(2.0) * u_small.clone();
-        let inv_2u = two_u.clone().recip();
+        let inv_u = u_small.clone().recip();
         let inv_sqrt_2u = two_u.sqrt().recip();
-        let mu_u = mu.clone() * u_small.clone();
-        let half_mu2_u = Expr::c(0.5) * mu2.clone() * u_small;
-        let tilt_up = mu.clone() * one_minus_w.clone() - half_mu2_u.clone();
-        let tilt_lo = -(mu.clone() * w.clone()) - half_mu2_u;
-        // Exact maximum exponent across all small-time terms (`0` when `-w < mu*u < 1 - w`
-        // straddles `k = 0`, else `-d0^2 / (2u)` at the nearest boundary), preventing both
-        // underflow at extreme `u -> 0, |mu| -> inf` and overflow when `k = 0` straddles.
-        let e_up0 = tilt_up.clone() - one_minus_w.clone().square() * inv_2u.clone();
-        let e_lo0 = tilt_lo.clone() - w.clone().square() * inv_2u.clone();
+        let mu_u = mu.clone() * u_small;
+
+        // Exact cancellation-free boundary exponents:
+        //   e_up0 = -(1 - w - mu*u)^2 / (2u) <= 0
+        //   e_lo0 = -(w + mu*u)^2 / (2u) <= 0
+        //   e_lo0 - e_up0 = (0.5 - w - mu*u) / u  (<= -0.5/u when mu*u >= 1 - w)
+        //   e_up0 - e_lo0 = (mu*u + w - 0.5) / u  (<= -0.5/u when mu*u <= -w)
+        // Computing boundary and shifted image exponents directly from factored squared
+        // residuals avoids catastrophic cancellation of `mu*(1-w) - 0.5*mu^2*u - d^2/(2u)`
+        // at tiny `u` and huge `|mu|`.
+        let a_up0 = (one_minus_w.clone() - mu_u.clone()) * inv_sqrt_2u.clone();
+        let a_lo0 = (w.clone() + mu_u.clone()) * inv_sqrt_2u.clone();
+        let e_up0 = -a_up0.square();
+        let e_lo0 = -a_lo0.square();
+        let e_lo_minus_up = (Expr::c(0.5) - w.clone() - mu_u.clone()) * inv_u.clone();
+        let e_up_minus_lo = (mu_u.clone() + w.clone() - Expr::c(0.5)) * inv_u.clone();
+
         let c_shift_pos = self.cond_or(
             BranchCmp::Ge,
             mu_u.clone(),
             one_minus_w.clone(),
-            e_up0,
+            e_up0.clone(),
             Expr::c(0.0),
         )?;
-        let c_shift = self.cond_or(BranchCmp::Le, mu_u.clone(), -w.clone(), e_lo0, c_shift_pos)?;
+        let c_shift = self.cond_or(
+            BranchCmp::Le,
+            mu_u.clone(),
+            -w.clone(),
+            e_lo0.clone(),
+            c_shift_pos,
+        )?;
+        let e_up_shift_pos = self.cond_or(
+            BranchCmp::Ge,
+            mu_u.clone(),
+            one_minus_w.clone(),
+            Expr::c(0.0),
+            e_up0,
+        )?;
+        let e_up_shift = self.cond_or(
+            BranchCmp::Le,
+            mu_u.clone(),
+            -w.clone(),
+            e_up_minus_lo,
+            e_up_shift_pos,
+        )?;
+        let e_lo_shift_pos = self.cond_or(
+            BranchCmp::Ge,
+            mu_u.clone(),
+            one_minus_w.clone(),
+            e_lo_minus_up,
+            e_lo0,
+        )?;
+        let e_lo_shift = self.cond_or(
+            BranchCmp::Le,
+            mu_u.clone(),
+            -w.clone(),
+            Expr::c(0.0),
+            e_lo_shift_pos,
+        )?;
 
         let mut small_terms = Vec::with_capacity(9);
         for k in -4_i32..=4 {
@@ -6633,30 +6679,56 @@ impl<'a> LowerCtx<'a> {
             let d_dir_up = one_minus_w.clone() - Expr::c(two_k);
             let d_dir_lo = -w.clone() - Expr::c(two_k);
             let pref_dir = Expr::c(two_k) * mu.clone();
+            // E1_dir(k) - e_up0 = -(d_dir_up^2 - (1-w)^2) / (2u) = -2k(k - (1-w)) / u <= 0
+            // E0_dir(k) - e_lo0 = -(d_dir_lo^2 - w^2) / (2u)     = -2k(k + w) / u <= 0
+            let delta_e1_dir = if k == 0 {
+                Expr::c(0.0)
+            } else {
+                Expr::c(two_k) * (Expr::c(kf) - one_minus_w.clone()) * inv_u.clone()
+            };
+            let delta_e0_dir = if k == 0 {
+                Expr::c(0.0)
+            } else {
+                Expr::c(two_k) * (Expr::c(kf) + w.clone()) * inv_u.clone()
+            };
             let dir = self.wiener_erfcx_pair_expr(
                 d_dir_up,
                 d_dir_lo,
                 pref_dir,
+                delta_e1_dir,
+                delta_e0_dir,
                 &mu_u,
-                &inv_2u,
                 &inv_sqrt_2u,
-                &tilt_up,
-                &tilt_lo,
+                &e_up_shift,
+                &e_lo_shift,
                 &c_shift,
             )?;
 
             let d_img_up = w.clone() + Expr::c(1.0 - two_k);
             let d_img_lo = w.clone() - Expr::c(two_k);
             let pref_img = Expr::c(2.0) * (Expr::c(kf) - w.clone()) * mu.clone();
+            // E1_img(k) - e_up0 = -(d_img_up^2 - (1-w)^2) / (2u) = -2(k - 1)(k - w) / u <= 0
+            // E0_img(k) - e_lo0 = -(d_img_lo^2 - w^2) / (2u)     = -2k(k - w) / u <= 0
+            let delta_e1_img = if k == 1 {
+                Expr::c(0.0)
+            } else {
+                Expr::c(2.0 * (kf - 1.0)) * (Expr::c(kf) - w.clone()) * inv_u.clone()
+            };
+            let delta_e0_img = if k == 0 {
+                Expr::c(0.0)
+            } else {
+                Expr::c(two_k) * (Expr::c(kf) - w.clone()) * inv_u.clone()
+            };
             let img = self.wiener_erfcx_pair_expr(
                 d_img_up,
                 d_img_lo,
                 pref_img,
+                delta_e1_img,
+                delta_e0_img,
                 &mu_u,
-                &inv_2u,
                 &inv_sqrt_2u,
-                &tilt_up,
-                &tilt_lo,
+                &e_up_shift,
+                &e_lo_shift,
                 &c_shift,
             )?;
 
@@ -6708,17 +6780,18 @@ impl<'a> LowerCtx<'a> {
         d1: Expr,
         d0: Expr,
         pref: Expr,
+        delta_e1: Expr,
+        delta_e0: Expr,
         mu_u: &Expr,
-        inv_2u: &Expr,
         inv_sqrt_2u: &Expr,
-        tilt_up: &Expr,
-        tilt_lo: &Expr,
+        e_up_shift: &Expr,
+        e_lo_shift: &Expr,
         c_shift: &Expr,
     ) -> Result<Expr, String> {
-        let a1 = (d1.clone() - mu_u.clone()) * inv_sqrt_2u.clone();
-        let a0 = (d0.clone() - mu_u.clone()) * inv_sqrt_2u.clone();
-        let e1 = tilt_up.clone() - d1.square() * inv_2u.clone() - c_shift.clone();
-        let e0 = tilt_lo.clone() - d0.square() * inv_2u.clone() - c_shift.clone();
+        let a1 = (d1 - mu_u.clone()) * inv_sqrt_2u.clone();
+        let a0 = (d0 - mu_u.clone()) * inv_sqrt_2u.clone();
+        let e1 = e_up_shift.clone() - delta_e1;
+        let e0 = e_lo_shift.clone() - delta_e0;
 
         // Match the outer `BranchCmp::Le` (`a1 <= 0.0 -> both_neg`) so `abs_a1 = -a1`
         // preserves the derivative sign at the exact boundary `a1 == 0.0`.
@@ -7954,15 +8027,10 @@ impl LowerCtx<'_> {
                 self.plate_indices.insert(obs_plate, i);
                 // CRITICAL SOUNDNESS: evaluate `| mi(mask)` FIRST and skip missing entries
                 // before ever touching `y_raw[i]` (which may be `NaN`!).
-                if let Some(mask_expr) = obs.missing_mask {
-                    let m = self.lower_expr(mask_expr)?;
-                    let mv = m
-                        .as_scalar()?
-                        .as_const()
-                        .ok_or_else(|| "dynamic `mi(...)` indicator is unsupported".to_owned())?;
-                    if mv != 0.0 {
-                        continue;
-                    }
+                if let Some(mask_expr) = obs.missing_mask
+                    && self.eval_static_missing_indicator(mask_expr)?
+                {
+                    continue;
                 }
 
                 let yi = y_raw[i];

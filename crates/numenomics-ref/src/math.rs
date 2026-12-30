@@ -806,70 +806,85 @@ fn wiener_log_survival_small_ref(u: f64, w: f64, mu: f64) -> Option<f64> {
         }
         max_k += 1;
     }
+    let one_minus_w = 1.0 - w;
     let mu_u = mu * u;
-    let half_mu2_u = 0.5 * mu * mu * u;
-    let tilt_up = mu * (1.0 - w) - half_mu2_u;
-    let tilt_lo = -mu * w - half_mu2_u;
-    let inv_2u = 0.5 / u;
-    let inv_sqrt_2u = inv_2u.sqrt();
+    let inv_u = 1.0 / u;
+    let inv_sqrt_2u = (0.5 * inv_u).sqrt();
 
-    let straddles_k0 = -w < mu_u && mu_u < 1.0 - w;
-    let c_shift = if straddles_k0 {
-        0.0
+    let straddles_k0 = -w < mu_u && mu_u < one_minus_w;
+    let a_up0 = (one_minus_w - mu_u) * inv_sqrt_2u;
+    let a_lo0 = (w + mu_u) * inv_sqrt_2u;
+    let e_up0 = -(a_up0 * a_up0);
+    let e_lo0 = -(a_lo0 * a_lo0);
+
+    let (c_shift, e_up_shift, e_lo_shift) = if straddles_k0 {
+        (0.0, e_up0, e_lo0)
+    } else if mu_u >= one_minus_w {
+        (e_up0, 0.0, (0.5 - w - mu_u) * inv_u)
     } else {
-        let mut e_max = f64::NEG_INFINITY;
-        for k in -max_k..=max_k {
-            let kf = f64::from(k);
-            let d_dir_up = 1.0 - w - 2.0 * kf;
-            let d_dir_lo = -w - 2.0 * kf;
-            e_max = e_max
-                .max(tilt_up - d_dir_up * d_dir_up * inv_2u)
-                .max(tilt_lo - d_dir_lo * d_dir_lo * inv_2u);
-            if d_dir_lo < mu_u && mu_u < d_dir_up {
-                e_max = e_max.max(2.0 * kf * mu);
-            }
-            let d_img_up = 1.0 + w - 2.0 * kf;
-            let d_img_lo = w - 2.0 * kf;
-            e_max = e_max
-                .max(tilt_up - d_img_up * d_img_up * inv_2u)
-                .max(tilt_lo - d_img_lo * d_img_lo * inv_2u);
-            if d_img_lo < mu_u && mu_u < d_img_up {
-                e_max = e_max.max(2.0 * (kf - w) * mu);
-            }
-        }
-        e_max.min(0.0)
+        (e_lo0, (mu_u + w - 0.5) * inv_u, 0.0)
     };
 
-    let eval_pair = |d1: f64, d0: f64, pref: f64, skip_unit: bool| -> f64 {
-        let a1 = (d1 - mu_u) * inv_sqrt_2u;
-        let a0 = (d0 - mu_u) * inv_sqrt_2u;
-        let e1 = tilt_up - d1 * d1 * inv_2u - c_shift;
-        let e0 = tilt_lo - d0 * d0 * inv_2u - c_shift;
-        if a1 <= 0.0 {
-            0.5 * e1.exp() * erfcx_fn(-a1) - 0.5 * e0.exp() * erfcx_fn(-a0)
-        } else if a0 >= 0.0 {
-            0.5 * e0.exp() * erfcx_fn(a0) - 0.5 * e1.exp() * erfcx_fn(a1)
-        } else {
-            let t = 0.5 * e1.exp() * erfcx_fn(a1) + 0.5 * e0.exp() * erfcx_fn(-a0);
-            if skip_unit {
-                -t
+    let eval_pair =
+        |d1: f64, d0: f64, pref: f64, delta_e1: f64, delta_e0: f64, skip_unit: bool| -> f64 {
+            let a1 = (d1 - mu_u) * inv_sqrt_2u;
+            let a0 = (d0 - mu_u) * inv_sqrt_2u;
+            let e1 = e_up_shift - delta_e1;
+            let e0 = e_lo_shift - delta_e0;
+            if a1 <= 0.0 {
+                0.5 * e1.exp() * erfcx_fn(-a1) - 0.5 * e0.exp() * erfcx_fn(-a0)
+            } else if a0 >= 0.0 {
+                0.5 * e0.exp() * erfcx_fn(a0) - 0.5 * e1.exp() * erfcx_fn(a1)
             } else {
-                (pref - c_shift).exp() - t
+                let t = 0.5 * e1.exp() * erfcx_fn(a1) + 0.5 * e0.exp() * erfcx_fn(-a0);
+                if skip_unit {
+                    -t
+                } else {
+                    (pref - c_shift).exp() - t
+                }
             }
-        }
-    };
+        };
 
     let mut acc = 0.0_f64;
     for k in -max_k..=max_k {
         let kf = f64::from(k);
         let two_k = 2.0 * kf;
+        let delta_e1_dir = if k == 0 {
+            0.0
+        } else {
+            two_k * (kf - one_minus_w) * inv_u
+        };
+        let delta_e0_dir = if k == 0 {
+            0.0
+        } else {
+            two_k * (kf + w) * inv_u
+        };
         let dir = eval_pair(
-            1.0 - w - two_k,
+            one_minus_w - two_k,
             -w - two_k,
             two_k * mu,
+            delta_e1_dir,
+            delta_e0_dir,
             straddles_k0 && k == 0,
         );
-        let img = eval_pair(1.0 + w - two_k, w - two_k, 2.0 * (kf - w) * mu, false);
+        let delta_e1_img = if k == 1 {
+            0.0
+        } else {
+            2.0 * (kf - 1.0) * (kf - w) * inv_u
+        };
+        let delta_e0_img = if k == 0 {
+            0.0
+        } else {
+            two_k * (kf - w) * inv_u
+        };
+        let img = eval_pair(
+            1.0 + w - two_k,
+            w - two_k,
+            2.0 * (kf - w) * mu,
+            delta_e1_img,
+            delta_e0_img,
+            false,
+        );
         acc += dir - img;
     }
 
