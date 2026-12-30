@@ -2240,6 +2240,15 @@ class _PyMcTranslator:
                 stack.extend(owner.inputs)
         return found_leaf
 
+    @staticmethod
+    def _is_unary_autocast_const(var: Any) -> bool:
+        """Whether `var` is a unary non-cast op on a bare constant (PyTensor 2.x `autocast_float`)."""
+        owner = getattr(var, "owner", None)
+        if owner is None or len(owner.inputs) != 1 or _apply_of(var, "Cast") is not None:
+            return False
+        inp = owner.inputs[0]
+        return getattr(inp, "owner", None) is None and _constant_data(inp) is not None
+
     def _in_dtype(self, var: Any, node: Any) -> Any:
         """`node`, the translation of the result `var` of an operation, if its type is exact.
 
@@ -2254,10 +2263,15 @@ class _PyMcTranslator:
         value = self._constant(node)
         if dtype in ("float64", "bool") or (value is not None and _fits_dtype(value, dtype)):
             return node
-        # PyTensor 2.x promotes narrow integer literals (`int8`/`int16`) under transcendental
-        # ops like `pt.sqrt(2)` (inside PyMC 5.x `normal_lcdf`) to `float32`; preserve the
-        # exact rounded float32 constant while still rejecting explicit float32 arithmetic.
-        if value is not None and dtype.startswith("float") and self._all_int_leaves(var):
+        # PyTensor 2.x autocasts small exact literals (e.g. `2.0` -> `float32`, `2` -> `int8`),
+        # so transcendental constants like `pt.sqrt(2.0)` inside PyMC 5.x `normal_lcdf` evaluate
+        # as `float32`. Preserve the exact rounded float32 constant for implicit narrow-int ops
+        # and unary ops on bare constants, while keeping explicit float32 casts/arithmetic rejected.
+        if (
+            value is not None
+            and dtype.startswith("float")
+            and (self._all_int_leaves(var) or self._is_unary_autocast_const(var))
+        ):
             return _rounded(value, dtype)
         if value is not None or "int" not in dtype:
             raise NotImplementedError(

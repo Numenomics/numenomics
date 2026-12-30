@@ -599,7 +599,8 @@ fn mcp_sample_hint_reports_poor_convergence() {
 fn mcp_capabilities_match_what_the_server_offers() {
     let (caps, _) = call_tool("num_capabilities", &json!({}));
     let dists = caps["distributions"].as_array().expect("distributions");
-    assert_eq!(dists.len(), 52);
+    assert_eq!(dists.len(), 53);
+    assert!(dists.contains(&json!("pareto")));
     assert!(dists.contains(&json!("neg_binomial_2")));
     assert_eq!(caps["importers"], json!(["stan", "brms"]));
     assert!(caps["limits"].get("maxSummaries").is_none());

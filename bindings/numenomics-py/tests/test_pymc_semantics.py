@@ -1419,17 +1419,17 @@ class TestPotentialParetoAndOps(ModelTestCase):
             self.assertAlmostEqual(lp_num, lp_ref, places=12)
             self.assertTrue(np.allclose(g_num, g_ref, rtol=1e-11, atol=1e-11), (g_num, g_ref))
 
-        # 7. PyMC 5.x / PyTensor 2.x compatibility: `erfc` + `sqrt(int8(2))` float32-promoted
-        # integer constants (as emitted by PyMC 5.x `normal_lcdf`).
+        # 7. PyMC 5.x / PyTensor 2.x compatibility: `erfc` + `sqrt(float32(2.0))` (from
+        # PyTensor 2.x `autocast_float(2.0)`) and `sqrt(int8(2))` inside `normal_lcdf`.
         def build_pymc5_probit(constrained: bool) -> Any:
             kw: dict[str, Any] = {"default_transform": None} if constrained else {}
             with pm.Model(coords={"N": range(3)}) as m:
                 z = pm.Normal("z", 0.0, 1.0, dims="N", **kw)
-                sqrt2_i8 = pt.sqrt(pt.as_tensor(np.int8(2)))
+                sqrt2_f32 = pt.sqrt(pt.as_tensor(np.float32(2.0)))
                 lp = pt.switch(
                     pt.lt(z, -1.0),
-                    pt.log(pt.erfcx(-z / sqrt2_i8) / 2.0) - pt.sqr(z) / 2.0,
-                    pt.log1p(-pt.erfc(z / sqrt2_i8) / 2.0),
+                    pt.log(pt.erfcx(-z / sqrt2_f32) / 2.0) - pt.sqr(z) / 2.0,
+                    pt.log1p(-pt.erfc(z / sqrt2_f32) / 2.0),
                 )
                 pm.Potential("probit_pymc5", pt.sum(lp))
             return m
@@ -1448,7 +1448,7 @@ class TestPotentialParetoAndOps(ModelTestCase):
             self.assertTrue(np.allclose(g_num, g_ref, rtol=1e-11, atol=1e-11), (g_num, g_ref))
 
         # Explicit float32 cast arithmetic on int8 constants must still be rejected, while
-        # implicit narrow-int promotion (`pt.sqrt(int8(2))`) succeeds.
+        # implicit narrow-int/autocast-float unary constants (`pt.sqrt(int8(2))`, `pt.sqrt(float32(2.0))`) succeed.
         with pm.Model() as m_explicit_f32:
             z = pm.Normal("z", 0.0, 1.0)
             ratio = pt.cast(pt.as_tensor_variable(np.int8(1)), "float32") / pt.cast(
@@ -1457,6 +1457,12 @@ class TestPotentialParetoAndOps(ModelTestCase):
             pm.Potential("p_f32", z * ratio)
         with self.assertRaisesRegex(NotImplementedError, "float32"):
             from_pymc(m_explicit_f32)
+
+        with pm.Model() as m_explicit_unary_cast:
+            z = pm.Normal("z", 0.0, 1.0)
+            pm.Potential("p_f32_u", z * pt.sqrt(pt.cast(pt.as_tensor_variable(np.int8(2)), "float32")))
+        with self.assertRaisesRegex(NotImplementedError, "float32"):
+            from_pymc(m_explicit_unary_cast)
 
         with pm.Model() as m_implicit_i8:
             z = pm.Normal("z", 0.0, 1.0)
