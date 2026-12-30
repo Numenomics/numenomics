@@ -11,9 +11,9 @@ use core::f64::consts::{LN_2, PI};
 
 use crate::oracle::{
     BatchLogDensityEvaluator, CapabilitySet, DensityEvaluator, DensityOracle, DensitySemantics,
-    DerivativeSource, EvalOutcome, ExecutionAffinity, GradEvaluator, HessianEvaluator,
-    HvpEvaluator, Jet4, LocalOracle, OracleDescriptor, OracleError, OracleKind, SyncOracle,
-    TaylorJet4Evaluator,
+    DerivativeSource, EvalOutcome, ExactNormalized, ExecutionAffinity, GradEvaluator,
+    HasNormalization, HessianEvaluator, HvpEvaluator, Jet4, LocalOracle, NormalizationProvenance,
+    OracleDescriptor, OracleError, OracleKind, SyncOracle, TaylorJet4Evaluator,
 };
 use crate::special::{HALF_LN_2PI, lgamma};
 
@@ -781,5 +781,52 @@ impl GradEvaluator for NealsFunnelEvaluator {
         let n_x = (self.dim - 1) as f64;
         grad_out[0] = -v / 9.0 - 0.5 * n_x + 0.5 * sum_sq * inv_var;
         Ok(lp)
+    }
+}
+
+// ============================================================================
+// Normalization Typestate Provenance
+// ============================================================================
+
+impl HasNormalization for StandardNormal {
+    #[inline]
+    fn normalization_provenance(&self) -> NormalizationProvenance {
+        NormalizationProvenance::Exact
+    }
+}
+impl crate::norm::sealed::ExactNormalizedSealed for StandardNormal {}
+impl ExactNormalized for StandardNormal {}
+
+impl HasNormalization for CorrelatedGaussian {
+    #[inline]
+    fn normalization_provenance(&self) -> NormalizationProvenance {
+        NormalizationProvenance::Exact
+    }
+}
+impl crate::norm::sealed::ExactNormalizedSealed for CorrelatedGaussian {}
+impl ExactNormalized for CorrelatedGaussian {}
+
+impl HasNormalization for StudentT {
+    #[inline]
+    fn normalization_provenance(&self) -> NormalizationProvenance {
+        NormalizationProvenance::Exact
+    }
+}
+impl crate::norm::sealed::ExactNormalizedSealed for StudentT {}
+impl ExactNormalized for StudentT {}
+
+impl HasNormalization for NealsFunnel {
+    #[inline]
+    fn normalization_provenance(&self) -> NormalizationProvenance {
+        NormalizationProvenance::Exact
+    }
+}
+impl crate::norm::sealed::ExactNormalizedSealed for NealsFunnel {}
+impl ExactNormalized for NealsFunnel {}
+
+impl HasNormalization for Rosenbrock2D {
+    #[inline]
+    fn normalization_provenance(&self) -> NormalizationProvenance {
+        NormalizationProvenance::Unnormalized
     }
 }

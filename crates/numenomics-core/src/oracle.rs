@@ -12,6 +12,11 @@ use thiserror::Error;
 
 use crate::rng::Substream;
 
+pub use crate::norm::{
+    AbsoluteEvidence, ExactNorm, ExactNormalized, ExactProof, HasNormalization, NormGuard, NormTag,
+    NormalizationError, RelativeLogZ, TaggedLogZ, UpToConstant,
+};
+
 /// Declares which OS threads may legally invoke an Oracle's evaluator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExecutionAffinity {

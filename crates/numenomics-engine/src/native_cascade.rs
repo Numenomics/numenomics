@@ -26,7 +26,7 @@ use numenomics_cascade::cascade::engine::{
     LogZReliability, OutputContract, ScalePrior1D, SqueezeError, run_cascade_with_model,
 };
 use numenomics_cascade::target::Target;
-use numenomics_core::oracle::NormalizationProvenance;
+use numenomics_core::oracle::{ExactNorm, HasNormalization, NormGuard, NormalizationProvenance};
 use numenomics_ir::ModelGraph;
 use numenomics_model::{
     Atom, DecisionStatus, DistFamily, Dtype, ExprKind, FactorKind, Model, Outcome, Posterior, Size,
@@ -389,6 +389,13 @@ impl Target for ReducedPosteriorTarget {
 
     fn param_names(&self) -> Vec<String> {
         self.param_names.clone()
+    }
+}
+
+impl HasNormalization for ReducedPosteriorTarget {
+    #[inline]
+    fn normalization_provenance(&self) -> NormalizationProvenance {
+        self.provenance.clone()
     }
 }
 
@@ -2778,14 +2785,14 @@ impl NativeCascadeSession {
 
         let target =
             ReducedPosteriorTarget::new(Arc::clone(&self.posterior), self.provenance.clone());
+        let exact_norm_guard = NormGuard::<_, ExactNorm>::try_exact(&target).ok();
         let threads_allow_par = !matches!(cfg.threads, Some(0 | 1));
         let parallel_chains = cfg.parallel_chains.unwrap_or(threads_allow_par);
-        let output_contract =
-            if cfg.with_evidence && self.provenance == NormalizationProvenance::Exact {
-                OutputContract::IntegralEstimate
-            } else {
-                OutputContract::IndependentBatch
-            };
+        let output_contract = if cfg.with_evidence && exact_norm_guard.is_some() {
+            OutputContract::IntegralEstimate
+        } else {
+            OutputContract::IndependentBatch
+        };
 
         let model_graph = self
             .model_graph
@@ -2816,7 +2823,11 @@ impl NativeCascadeSession {
 
         let t_infer = Instant::now();
         let run_body = || -> Result<_, String> {
-            let out = run_cascade_with_model(&target, model_graph, &cascade_cfg);
+            let out = if let Some(exact_guard) = exact_norm_guard {
+                run_cascade_with_model(&exact_guard, model_graph, &cascade_cfg)
+            } else {
+                run_cascade_with_model(&target, model_graph, &cascade_cfg)
+            };
             let t_recon = Instant::now();
             let abstained = out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2;
             let (chains_constrained, draws_constrained, draws_unconstrained) = if abstained {
@@ -3000,14 +3011,14 @@ impl NativeCascadeSession {
 
         let target =
             ReducedPosteriorTarget::new(Arc::clone(&self.posterior), self.provenance.clone());
+        let exact_norm_guard = NormGuard::<_, ExactNorm>::try_exact(&target).ok();
         let threads_allow_par = !matches!(cfg.threads, Some(0 | 1));
         let parallel_chains = cfg.parallel_chains.unwrap_or(threads_allow_par);
-        let output_contract =
-            if cfg.with_evidence && self.provenance == NormalizationProvenance::Exact {
-                OutputContract::IntegralEstimate
-            } else {
-                OutputContract::IndependentBatch
-            };
+        let output_contract = if cfg.with_evidence && exact_norm_guard.is_some() {
+            OutputContract::IntegralEstimate
+        } else {
+            OutputContract::IndependentBatch
+        };
 
         let model_graph = self
             .model_graph
@@ -3038,7 +3049,11 @@ impl NativeCascadeSession {
 
         let t_infer = Instant::now();
         let run_body = || -> Result<_, String> {
-            let out = run_cascade_with_model(&target, model_graph, &cascade_cfg);
+            let out = if let Some(exact_guard) = exact_norm_guard {
+                run_cascade_with_model(&exact_guard, model_graph, &cascade_cfg)
+            } else {
+                run_cascade_with_model(&target, model_graph, &cascade_cfg)
+            };
             let t_recon = Instant::now();
             let abstained = out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2;
             let flat_draws = if abstained {
@@ -6659,5 +6674,50 @@ model dyn_red[N](d: positive[N]) {
                 "bound N = 2 for `{name}` must certify Exact"
             );
         }
+    }
+
+    #[test]
+    fn reduced_posterior_target_norm_guard_boundary_enforces_exact_vs_unknown() {
+        use numenomics_core::oracle::NormalizationError;
+
+        let src = r"
+model norm_guard_check {
+    x ~ normal(0.0, 1.0)
+    y ~ normal(x, 1.0)
+}
+";
+        let model =
+            compile_source(src, &ModuleRegistry::new(), Some("norm_guard_check")).expect("compile");
+        let plan = compile_black_box(&model).expect("compile plan");
+        let posterior = Arc::new(
+            ReducedPosterior::bind_with_stan_tp(plan, &BoundData::new(), false).expect("bind"),
+        );
+
+        let exact_target =
+            ReducedPosteriorTarget::new(Arc::clone(&posterior), NormalizationProvenance::Exact);
+        let exact_guard = NormGuard::<_, ExactNorm>::try_exact(&exact_target)
+            .expect("Exact ReducedPosteriorTarget must lift to ExactNorm");
+        assert!(exact_guard.is_exact());
+        assert_eq!(exact_guard.dim(), 2);
+
+        let unknown_target =
+            ReducedPosteriorTarget::new(Arc::clone(&posterior), NormalizationProvenance::Unknown);
+        assert_eq!(
+            NormGuard::<_, ExactNorm>::try_exact(&unknown_target).unwrap_err(),
+            NormalizationError::NotExact {
+                actual: NormalizationProvenance::Unknown,
+            }
+        );
+
+        let unnorm_target = ReducedPosteriorTarget::new(
+            Arc::clone(&posterior),
+            NormalizationProvenance::Unnormalized,
+        );
+        assert_eq!(
+            NormGuard::<_, ExactNorm>::try_exact(&unnorm_target).unwrap_err(),
+            NormalizationError::NotExact {
+                actual: NormalizationProvenance::Unnormalized,
+            }
+        );
     }
 }
