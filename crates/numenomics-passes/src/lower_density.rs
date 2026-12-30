@@ -7461,13 +7461,14 @@ impl<'a> LowerCtx<'a> {
         when_false: Expr,
     ) -> Result<Expr, String> {
         if let (Some(a), Some(b)) = (lhs.as_const(), rhs.as_const()) {
+            #[allow(clippy::float_cmp)]
             let cond = match cmp {
                 BranchCmp::Lt => a < b,
                 BranchCmp::Le => a <= b,
                 BranchCmp::Gt => a > b,
                 BranchCmp::Ge => a >= b,
-                BranchCmp::Eq => (a - b).abs() == 0.0,
-                BranchCmp::Ne => (a - b).abs() != 0.0,
+                BranchCmp::Eq => a == b,
+                BranchCmp::Ne => a != b,
             };
             return Ok(if cond { when_true } else { when_false });
         }
@@ -11708,14 +11709,15 @@ const fn invert_branch_cmp(cmp: BranchCmp) -> BranchCmp {
     }
 }
 
+#[allow(clippy::float_cmp)]
 fn eval_const_cmp(cmp: BranchCmp, a: f64, b: f64) -> bool {
     match cmp {
         BranchCmp::Lt => a < b,
         BranchCmp::Le => a <= b,
         BranchCmp::Gt => a > b,
         BranchCmp::Ge => a >= b,
-        BranchCmp::Eq => (a - b).abs() == 0.0,
-        BranchCmp::Ne => (a - b).abs() != 0.0,
+        BranchCmp::Eq => a == b,
+        BranchCmp::Ne => a != b,
     }
 }
 

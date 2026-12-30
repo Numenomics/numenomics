@@ -1537,3 +1537,259 @@ model fail_closed_const_overflow[N](x: real[N]) {
     };
     assert!(fc_lp.is_finite() && fc_g[0].is_finite());
 }
+
+#[test]
+fn ranged_plated_select_const_computed_run_parity() {
+    let reg = ModuleRegistry::new();
+
+    // P1 #1 end-to-end: 2-lane plated select whose `then` arm evaluates to `[0.0, -a]`
+    // (constant lane 0 followed immediately by computed lane 1 -> contiguous `Index::Run`
+    // spanning `[const, computed]`). Verify exact non-zero grad across all backends + FD.
+    let src = r"
+model select_const_computed_run[N](w: real[N]) {
+    a ~ flat()
+    plate i in N {
+        potential(a) += select(a > 0.0, w[i] * (-a), 0.0)
+    }
+}
+";
+    let m = compile_source(src, &reg, Some("select_const_computed_run")).expect("compile");
+    let p = compile_plan(&m, CompileOptions::default()).expect("plan");
+    let bound = BoundData::new()
+        .with_dim("N", 2)
+        .with_reals("w", vec![0.0, 1.0]);
+    let data_env = DataEnv::new()
+        .with_dim("N", 2)
+        .with_reals("w", vec![0.0, 1.0]);
+    let post = ReducedPosterior::bind(p, &bound).expect("bind");
+    let mg_cd = post
+        .build_model_graph(&bound, "num")
+        .expect("mg")
+        .compile_density()
+        .expect("mg compile_density");
+    let q = [2.5_f64];
+    let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&m, &post, &data_env, &q) else {
+        panic!("ref_lp must be finite");
+    };
+    let mut r_sc = ReducedScratch::default();
+    let mut cd_sc = numenomics_ir::DensityScratch::default();
+    let (mut g_red, mut g_cd) = ([99.0], [99.0]);
+    let Outcome::Finite(lp_red) = post.eval_value_grad(&q, &mut g_red, &mut r_sc) else {
+        panic!("ReducedPosterior must be finite");
+    };
+    let lp_cd = mg_cd.log_density_grad(&q, &mut g_cd, &mut cd_sc);
+    let h = 1e-6;
+    let Outcome::Finite(lp_p) = post.eval_value(&[q[0] + h], &mut r_sc) else {
+        panic!("fd+");
+    };
+    let Outcome::Finite(lp_m) = post.eval_value(&[q[0] - h], &mut r_sc) else {
+        panic!("fd-");
+    };
+    let fd = (lp_p - lp_m) / (2.0 * h);
+    assert!((lp_red - ref_lp).abs() <= 1e-13);
+    assert!((lp_cd - ref_lp).abs() <= 1e-13);
+    assert!((g_red[0] - (-1.0)).abs() <= 1e-13, "g_red={}", g_red[0]);
+    assert!((g_cd[0] - (-1.0)).abs() <= 1e-13, "g_cd={}", g_cd[0]);
+    assert!(
+        (g_red[0] - fd).abs() <= 1e-8,
+        "g_red={} vs fd={fd}",
+        g_red[0]
+    );
+}
+
+#[test]
+fn ranged_plated_select_nested_cond_branch_overflow_guard() {
+    let reg = ModuleRegistry::new();
+
+    // P1 #2: Outer `CondBranchBatch` containing inner plated `SelectBatch` with unchecked
+    // `Mul` (`(r * r) * r`) and `Square` (`r * r`) evaluated at `r = [1e200, -1.0]` / `[1e200, -2.0]`.
+    // Both lanes enter the outer `then` branch (which runs as a fused SoA `CondBranchBatch`),
+    // lane 1 keeps the inner reverse op live while lane 0 has `g == 0.0` and `r * r == Inf`.
+    // MUST NOT poison grad or HVP with `0.0 * Inf = NaN`!
+    for (name, inner_else, q_pt, want_lp, want_grad, want_hvp) in [
+        (
+            "nested_cb_select_mul_overflow",
+            "(r[i] * r[i]) * r[i]",
+            [1e200_f64, -1.0],
+            -1.0_f64,
+            [0.0_f64, 3.0],
+            [0.0_f64, -6.0],
+        ),
+        (
+            "nested_cb_select_square_overflow",
+            "r[i] * r[i]",
+            [1e200_f64, -2.0],
+            4.0_f64,
+            [0.0_f64, -4.0],
+            [0.0_f64, 2.0],
+        ),
+    ] {
+        let src = format!(
+            r"
+model {name}[N] {{
+    r: real[N] ~ flat()
+    plate i in N {{
+        potential(r) += select(r[i] > -100.0, select(r[i] > 0.0, 0.0, {inner_else}), 1.0 / 0.0)
+    }}
+}}
+"
+        );
+        let m = compile_source(&src, &reg, Some(name)).expect("compile");
+        let p = compile_plan(&m, CompileOptions::default()).expect("plan");
+        let bound = BoundData::new().with_dim("N", 2);
+        let data_env = DataEnv::new().with_dim("N", 2);
+        let post = ReducedPosterior::bind(p, &bound).expect("bind");
+        let cb = post
+            .direct_compiled_density()
+            .expect("cd")
+            .cond_branch_summary();
+        assert!(
+            cb.batch_count >= 1,
+            "{name}: expected fused outer CondBranchBatch, got {cb:?}"
+        );
+        let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&m, &post, &data_env, &q_pt) else {
+            panic!("{name}: RefInterpreter must be finite at {q_pt:?}");
+        };
+        let mut r_sc = ReducedScratch::default();
+        let mut grad = [99.0; 2];
+        let Outcome::Finite(lp) = post.eval_value_grad(&q_pt, &mut grad, &mut r_sc) else {
+            panic!("{name}: outer CondBranchBatch + inner SelectBatch poisoned value!");
+        };
+        assert!(
+            (lp - ref_lp).abs() <= 1e-13 && (lp - want_lp).abs() <= 1e-13,
+            "{name}: lp={lp} ref={ref_lp} want={want_lp}"
+        );
+        for d in 0..2 {
+            assert!(
+                grad[d].is_finite() && (grad[d] - want_grad[d]).abs() <= 1e-12,
+                "{name}: grad[{d}]={} vs want={}",
+                grad[d],
+                want_grad[d]
+            );
+        }
+        let mut hvp = [99.0; 2];
+        let Outcome::Finite(hlp) = post
+            .eval_hvp(&q_pt, &[1.0, 1.0], &mut hvp, &mut r_sc)
+            .expect("hvp")
+        else {
+            panic!("{name}: HVP poisoned!");
+        };
+        assert!((hlp - lp).abs() <= 1e-13);
+        for d in 0..2 {
+            assert!(
+                hvp[d].is_finite() && (hvp[d] - want_hvp[d]).abs() <= 1e-12,
+                "{name}: hvp[{d}]={} vs want={}",
+                hvp[d],
+                want_hvp[d]
+            );
+        }
+    }
+}
+
+#[test]
+fn ranged_plated_select_signed_zero_and_nan_parity() {
+    let reg = ModuleRegistry::new();
+
+    // P1 #3: Signed-zero (`+0.0` vs `-0.0`) and `NaN` comparison parity across all 6 operators
+    // (`<`, `<=`, `>`, `>=`, `==`, `!=`) with asymmetric arms across `RefInterpreter`,
+    // `ReducedPosterior`, and `ModelGraph::CompiledDensity`.
+    let ops = [
+        ("lt", "<"),
+        ("le", "<="),
+        ("gt", ">"),
+        ("ge", ">="),
+        ("eq", "=="),
+        ("ne", "!="),
+    ];
+    let zero_pairs = [
+        (0.0_f64, 0.0_f64),
+        (-0.0_f64, 0.0_f64),
+        (0.0_f64, -0.0_f64),
+        (-0.0_f64, -0.0_f64),
+    ];
+    for (op_name, op_sym) in ops {
+        let src = format!(
+            r"
+model signed_zero_{op_name}[N](rhs: real[N]) {{
+    lhs: real[N] ~ flat()
+    plate i in N {{
+        potential(lhs) += select(lhs[i] {op_sym} rhs[i], 3.0 + 2.0 * lhs[i], -7.0 - 5.0 * lhs[i])
+    }}
+}}
+"
+        );
+        let m =
+            compile_source(&src, &reg, Some(&format!("signed_zero_{op_name}"))).expect("compile");
+        let p = compile_plan(&m, CompileOptions::default()).expect("plan");
+        let rhs_vec: Vec<f64> = zero_pairs.iter().map(|&(_, b)| b).collect();
+        let lhs_vec: Vec<f64> = zero_pairs.iter().map(|&(a, _)| a).collect();
+        let bound = BoundData::new()
+            .with_dim("N", zero_pairs.len())
+            .with_reals("rhs", rhs_vec.clone());
+        let data_env = DataEnv::new()
+            .with_dim("N", zero_pairs.len())
+            .with_reals("rhs", rhs_vec);
+        let post = ReducedPosterior::bind(p, &bound).expect("bind");
+        let mg_cd = post
+            .build_model_graph(&bound, "num")
+            .expect("mg")
+            .compile_density()
+            .expect("mg compile_density");
+
+        let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&m, &post, &data_env, &lhs_vec) else {
+            panic!("signed_zero_{op_name}: RefInterpreter must be finite on signed zeros");
+        };
+        let mut r_sc = ReducedScratch::default();
+        let mut cd_sc = numenomics_ir::DensityScratch::default();
+        let mut g_red = vec![99.0; zero_pairs.len()];
+        let mut g_cd = vec![99.0; zero_pairs.len()];
+        let Outcome::Finite(lp_red) = post.eval_value_grad(&lhs_vec, &mut g_red, &mut r_sc) else {
+            panic!("signed_zero_{op_name}: ReducedPosterior must be finite on signed zeros");
+        };
+        let lp_cd = mg_cd.log_density_grad(&lhs_vec, &mut g_cd, &mut cd_sc);
+
+        // Expected IEEE-754 branch outcome for all 4 signed-zero pairs (`-0.0 == +0.0` is true).
+        let take_then = matches!(op_name, "le" | "ge" | "eq");
+        let want_lp = if take_then { 12.0 } else { -28.0 };
+        let want_g = if take_then { 2.0 } else { -5.0 };
+        assert!(
+            (ref_lp - want_lp).abs() <= 1e-13,
+            "signed_zero_{op_name}: ref_lp={ref_lp} vs want={want_lp}"
+        );
+        assert!(
+            (lp_red - ref_lp).abs() <= 1e-13,
+            "signed_zero_{op_name}: lp_red={lp_red} vs ref={ref_lp}"
+        );
+        assert!(
+            (lp_cd - ref_lp).abs() <= 1e-13,
+            "signed_zero_{op_name}: lp_cd={lp_cd} vs ref={ref_lp}"
+        );
+        for l in 0..zero_pairs.len() {
+            assert!(
+                (g_red[l] - want_g).abs() <= 1e-13 && (g_cd[l] - want_g).abs() <= 1e-13,
+                "signed_zero_{op_name}[{l}]: g_red={} g_cd={} want={want_g}",
+                g_red[l],
+                g_cd[l]
+            );
+        }
+
+        // NaN operand in condition MUST reject (non-finite) on all three backends.
+        let mut nan_lhs = lhs_vec.clone();
+        nan_lhs[1] = f64::NAN;
+        let ref_nan = ref_unconstrained_lp(&m, &post, &data_env, &nan_lhs);
+        assert!(
+            !matches!(ref_nan, Outcome::Finite(_)),
+            "signed_zero_{op_name}: RefInterpreter must reject NaN condition, got {ref_nan:?}"
+        );
+        let post_nan = post.eval_value_grad(&nan_lhs, &mut g_red, &mut r_sc);
+        assert!(
+            !matches!(post_nan, Outcome::Finite(_)),
+            "signed_zero_{op_name}: ReducedPosterior must reject NaN condition, got {post_nan:?}"
+        );
+        let cd_nan = mg_cd.log_density_grad(&nan_lhs, &mut g_cd, &mut cd_sc);
+        assert!(
+            !cd_nan.is_finite(),
+            "signed_zero_{op_name}: CompiledDensity must reject NaN condition, got {cd_nan}"
+        );
+    }
+}

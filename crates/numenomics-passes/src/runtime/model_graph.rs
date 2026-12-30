@@ -1194,13 +1194,14 @@ impl FgLowerCtx<'_> {
                 | MapOp::And
                 | MapOp::Or => {
                     if let (Some(a), Some(b)) = (elems[0].as_const(), elems[1].as_const()) {
+                        #[allow(clippy::float_cmp)]
                         let res = match op {
                             MapOp::Lt => a < b,
                             MapOp::Le => a <= b,
                             MapOp::Gt => a > b,
                             MapOp::Ge => a >= b,
-                            MapOp::Eq => (a - b).abs() == 0.0,
-                            MapOp::Ne => (a - b).abs() != 0.0,
+                            MapOp::Eq => a == b,
+                            MapOp::Ne => a != b,
                             MapOp::And => a != 0.0 && b != 0.0,
                             MapOp::Or => a != 0.0 || b != 0.0,
                             _ => unreachable!(),

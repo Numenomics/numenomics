@@ -503,7 +503,7 @@ impl Program {
     /// On exit, `adj_soa[s * k..(s + 1) * k]` holds the accumulated adjoints for slot `s`.
     #[allow(clippy::inline_always, clippy::too_many_lines)]
     #[inline(always)]
-    fn reverse_lanes<const FMA: bool>(
+    fn reverse_lanes<const FMA: bool, const HAS_SELECT: bool>(
         &self,
         k: usize,
         vals_soa: &[f64],
@@ -525,7 +525,7 @@ impl Program {
                             continue;
                         }
                         let out = &vals_soa[out_row * k..(out_row + 1) * k];
-                        self.reverse_one_op::<FMA>(
+                        self.reverse_one_op::<FMA, HAS_SELECT>(
                             step.op,
                             step.a as usize,
                             step.b as usize,
@@ -554,7 +554,7 @@ impl Program {
                         let out = &vals_soa[out_row * k..(out_row + 1) * k];
                         let aux_slice =
                             has_aux.then(|| &aux_soa[(batch.aux + j) * k..(batch.aux + j + 1) * k]);
-                        self.reverse_one_op::<FMA>(
+                        self.reverse_one_op::<FMA, HAS_SELECT>(
                             OpKind::Un(*op),
                             index_pos(a, j),
                             0,
@@ -581,11 +581,16 @@ impl Program {
                         }
                         if let Some(a_row) = self.dyn_row(index_pos(a, j)) {
                             let out = &vals_soa[out_row * k..(out_row + 1) * k];
-                            vmath::add_tanh_grad_inlined::<FMA>(
-                                &mut done_adj[a_row * k..(a_row + 1) * k],
-                                g,
-                                out,
-                            );
+                            let dst = &mut done_adj[a_row * k..(a_row + 1) * k];
+                            if HAS_SELECT && !numenomics_core::simd::all_finite(out) {
+                                for i in 0..k {
+                                    if g[i] != 0.0 {
+                                        dst[i] += g[i] * out[i].mul_add(-out[i], 1.0);
+                                    }
+                                }
+                            } else {
+                                vmath::add_tanh_grad_inlined::<FMA>(dst, g, out);
+                            }
                         }
                     }
                 }
@@ -601,18 +606,22 @@ impl Program {
                             continue;
                         }
                         if let Some(a_row) = self.dyn_row(index_pos(a, j)) {
-                            vmath::add_product_inlined::<FMA>(
-                                &mut done_adj[a_row * k..(a_row + 1) * k],
-                                g,
-                                Operand::Slice(&da_block[j * k..(j + 1) * k]),
-                            );
+                            let da = &da_block[j * k..(j + 1) * k];
+                            let dst = &mut done_adj[a_row * k..(a_row + 1) * k];
+                            if HAS_SELECT && !numenomics_core::simd::all_finite(da) {
+                                add_product_nonzero_g(dst, g, Operand::Slice(da));
+                            } else {
+                                vmath::add_product_inlined::<FMA>(dst, g, Operand::Slice(da));
+                            }
                         }
                         if let Some(b_row) = self.dyn_row(index_pos(b, j)) {
-                            vmath::add_product_inlined::<FMA>(
-                                &mut done_adj[b_row * k..(b_row + 1) * k],
-                                g,
-                                Operand::Slice(&db_block[j * k..(j + 1) * k]),
-                            );
+                            let db = &db_block[j * k..(j + 1) * k];
+                            let dst = &mut done_adj[b_row * k..(b_row + 1) * k];
+                            if HAS_SELECT && !numenomics_core::simd::all_finite(db) {
+                                add_product_nonzero_g(dst, g, Operand::Slice(db));
+                            } else {
+                                vmath::add_product_inlined::<FMA>(dst, g, Operand::Slice(db));
+                            }
                         }
                     }
                 }
@@ -626,7 +635,7 @@ impl Program {
                             continue;
                         }
                         let out = &vals_soa[out_row * k..(out_row + 1) * k];
-                        self.reverse_one_op::<FMA>(
+                        self.reverse_one_op::<FMA, HAS_SELECT>(
                             OpKind::Bin(*op),
                             index_pos(a, j),
                             index_pos(b, j),
@@ -658,7 +667,20 @@ impl Program {
                         ls.tc.clear();
                         ls.tc.resize(2 * k, 0.0);
                         let (ga, gb) = ls.tc.split_at_mut(k);
-                        vmath::hypot_grad_inlined::<FMA>(xa, xb, out, g, ga, gb);
+                        if HAS_SELECT
+                            && (!numenomics_core::simd::all_finite(xa)
+                                || !numenomics_core::simd::all_finite(xb)
+                                || !numenomics_core::simd::all_finite(out))
+                        {
+                            for i in 0..k {
+                                if g[i] != 0.0 && out[i] != 0.0 {
+                                    ga[i] = g[i] * (xa[i] / out[i]);
+                                    gb[i] = g[i] * (xb[i] / out[i]);
+                                }
+                            }
+                        } else {
+                            vmath::hypot_grad_inlined::<FMA>(xa, xb, out, g, ga, gb);
+                        }
                         if let Some(a_row) = self.dyn_row(a_pos) {
                             add_slice_inlined::<FMA>(&mut done_adj[a_row * k..(a_row + 1) * k], ga);
                         }
@@ -777,7 +799,7 @@ impl Program {
         clippy::too_many_lines
     )]
     #[inline(always)]
-    fn reverse_one_op<const FMA: bool>(
+    fn reverse_one_op<const FMA: bool, const HAS_SELECT: bool>(
         &self,
         op: OpKind,
         a_pos: usize,
@@ -801,22 +823,138 @@ impl Program {
                 let dst = &mut done_adj[a_row * k..(a_row + 1) * k];
                 let xa = &vals_soa[a_row * k..(a_row + 1) * k];
                 match uop {
-                    UnOp::Exp => vmath::add_product_inlined::<FMA>(dst, g, Operand::Slice(out)),
-                    UnOp::Neg => vmath::add_product_inlined::<FMA>(dst, g, Operand::Same(-1.0)),
-                    UnOp::Abs => vmath::add_abs_grad_inlined::<FMA>(dst, g, xa),
-                    UnOp::Square => vmath::add_square_grad_inlined::<FMA>(dst, g, xa),
-                    UnOp::Ln => vmath::add_ln_grad_inlined::<FMA>(dst, g, xa),
-                    UnOp::Log1pSq => vmath::add_log1p_sq_grad_inlined::<FMA>(dst, g, xa),
-                    UnOp::Recip => vmath::add_recip_grad_inlined::<FMA>(dst, g, out),
-                    UnOp::Sqrt => vmath::add_sqrt_grad_inlined::<FMA>(dst, g, out),
-                    UnOp::NormalLcdf => vmath::add_normal_lcdf_grad_inlined::<FMA>(dst, g, xa, out),
-                    UnOp::NormalLccdf => {
-                        vmath::add_normal_lccdf_grad_inlined::<FMA>(dst, g, xa, out);
+                    UnOp::Exp => {
+                        if HAS_SELECT && !numenomics_core::simd::all_finite(out) {
+                            add_product_nonzero_g(dst, g, Operand::Slice(out));
+                        } else {
+                            vmath::add_product_inlined::<FMA>(dst, g, Operand::Slice(out));
+                        }
                     }
-                    UnOp::Erf => vmath::add_erf_grad_inlined::<FMA>(dst, g, xa),
+                    UnOp::Neg => vmath::add_product_inlined::<FMA>(dst, g, Operand::Same(-1.0)),
+                    UnOp::Abs => {
+                        if HAS_SELECT && !numenomics_core::simd::all_finite(xa) {
+                            for i in 0..k {
+                                if g[i] != 0.0 {
+                                    let x = xa[i];
+                                    if x > 0.0 {
+                                        dst[i] += g[i];
+                                    } else if x < 0.0 {
+                                        dst[i] -= g[i];
+                                    } else if x.is_nan() {
+                                        dst[i] += f64::NAN;
+                                    }
+                                }
+                            }
+                        } else {
+                            vmath::add_abs_grad_inlined::<FMA>(dst, g, xa);
+                        }
+                    }
+                    UnOp::Square => {
+                        if HAS_SELECT && !xa.iter().all(|v| (v + v).is_finite()) {
+                            for i in 0..k {
+                                if g[i] != 0.0 {
+                                    dst[i] += g[i] * (xa[i] + xa[i]);
+                                }
+                            }
+                        } else {
+                            vmath::add_square_grad_inlined::<FMA>(dst, g, xa);
+                        }
+                    }
+                    UnOp::Ln => {
+                        if HAS_SELECT && !xa.iter().all(|&v| v != 0.0 && v.is_finite()) {
+                            for i in 0..k {
+                                if g[i] != 0.0 {
+                                    dst[i] += g[i] / xa[i];
+                                }
+                            }
+                        } else {
+                            vmath::add_ln_grad_inlined::<FMA>(dst, g, xa);
+                        }
+                    }
+                    UnOp::Log1pSq => {
+                        if HAS_SELECT && !numenomics_core::simd::all_finite(xa) {
+                            for i in 0..k {
+                                if g[i] != 0.0 {
+                                    dst[i] += g[i] * un_derivative(UnOp::Log1pSq, xa[i], out[i]);
+                                }
+                            }
+                        } else {
+                            vmath::add_log1p_sq_grad_inlined::<FMA>(dst, g, xa);
+                        }
+                    }
+                    UnOp::Recip => {
+                        if HAS_SELECT && !out.iter().all(|&v| (v * v).is_finite()) {
+                            for i in 0..k {
+                                if g[i] != 0.0 {
+                                    dst[i] -= g[i] * out[i] * out[i];
+                                }
+                            }
+                        } else {
+                            vmath::add_recip_grad_inlined::<FMA>(dst, g, out);
+                        }
+                    }
+                    UnOp::Sqrt => {
+                        if HAS_SELECT && !out.iter().all(|&v| v != 0.0 && v.is_finite()) {
+                            for i in 0..k {
+                                if g[i] != 0.0 && out[i] != 0.0 {
+                                    dst[i] += (0.5 * g[i]) / out[i];
+                                }
+                            }
+                        } else {
+                            vmath::add_sqrt_grad_inlined::<FMA>(dst, g, out);
+                        }
+                    }
+                    UnOp::NormalLcdf => {
+                        if HAS_SELECT
+                            && (!numenomics_core::simd::all_finite(xa)
+                                || !numenomics_core::simd::all_finite(out))
+                        {
+                            for i in 0..k {
+                                if g[i] != 0.0 {
+                                    dst[i] += g[i] * un_derivative(UnOp::NormalLcdf, xa[i], out[i]);
+                                }
+                            }
+                        } else {
+                            vmath::add_normal_lcdf_grad_inlined::<FMA>(dst, g, xa, out);
+                        }
+                    }
+                    UnOp::NormalLccdf => {
+                        if HAS_SELECT
+                            && (!numenomics_core::simd::all_finite(xa)
+                                || !numenomics_core::simd::all_finite(out))
+                        {
+                            for i in 0..k {
+                                if g[i] != 0.0 {
+                                    dst[i] +=
+                                        g[i] * un_derivative(UnOp::NormalLccdf, xa[i], out[i]);
+                                }
+                            }
+                        } else {
+                            vmath::add_normal_lccdf_grad_inlined::<FMA>(dst, g, xa, out);
+                        }
+                    }
+                    UnOp::Erf => {
+                        if HAS_SELECT && !numenomics_core::simd::all_finite(xa) {
+                            for i in 0..k {
+                                if g[i] != 0.0 {
+                                    dst[i] += g[i] * un_derivative(UnOp::Erf, xa[i], out[i]);
+                                }
+                            }
+                        } else {
+                            vmath::add_erf_grad_inlined::<FMA>(dst, g, xa);
+                        }
+                    }
                     UnOp::Lgamma => {
-                        // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
-                        unsafe { vmath_add_lgamma_grad_inlined::<FMA>(dst, g, xa) };
+                        if HAS_SELECT && !numenomics_core::simd::all_finite(xa) {
+                            for i in 0..k {
+                                if g[i] != 0.0 {
+                                    dst[i] += g[i] * un_derivative(UnOp::Lgamma, xa[i], out[i]);
+                                }
+                            }
+                        } else {
+                            // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                            unsafe { vmath_add_lgamma_grad_inlined::<FMA>(dst, g, xa) };
+                        }
                     }
                     UnOp::AssertPosFinite => {
                         if out.iter().any(|v| !v.is_finite()) {
@@ -832,11 +970,12 @@ impl Program {
                         }
                     }
                     UnOp::Softplus | UnOp::Sigmoid if aux_in.is_some() => {
-                        vmath::add_product_inlined::<FMA>(
-                            dst,
-                            g,
-                            Operand::Slice(aux_in.expect("checked")),
-                        );
+                        let aux_s = aux_in.expect("checked");
+                        if HAS_SELECT && !numenomics_core::simd::all_finite(aux_s) {
+                            add_product_nonzero_g(dst, g, Operand::Slice(aux_s));
+                        } else {
+                            vmath::add_product_inlined::<FMA>(dst, g, Operand::Slice(aux_s));
+                        }
                     }
                     _ => {
                         tb.clear();
@@ -853,11 +992,16 @@ impl Program {
             }
             OpKind::Tanh => {
                 if let Some(a_row) = self.dyn_row(a_pos) {
-                    vmath::add_tanh_grad_inlined::<FMA>(
-                        &mut done_adj[a_row * k..(a_row + 1) * k],
-                        g,
-                        out,
-                    );
+                    let dst = &mut done_adj[a_row * k..(a_row + 1) * k];
+                    if HAS_SELECT && !numenomics_core::simd::all_finite(out) {
+                        for i in 0..k {
+                            if g[i] != 0.0 {
+                                dst[i] += g[i] * out[i].mul_add(-out[i], 1.0);
+                            }
+                        }
+                    } else {
+                        vmath::add_tanh_grad_inlined::<FMA>(dst, g, out);
+                    }
                 }
             }
             OpKind::Bin(bop) => match bop {
@@ -883,22 +1027,47 @@ impl Program {
                 }
                 BinOp::Mul => {
                     if let Some(a_row) = self.dyn_row(a_pos) {
-                        vmath::add_product_inlined::<FMA>(
-                            &mut done_adj[a_row * k..(a_row + 1) * k],
-                            g,
-                            self.read_soa(vals_soa, k, b_pos),
-                        );
+                        let rhs = self.read_soa(vals_soa, k, b_pos);
+                        let dst = &mut done_adj[a_row * k..(a_row + 1) * k];
+                        if HAS_SELECT && !operand_all_finite(rhs) {
+                            add_product_nonzero_g(dst, g, rhs);
+                        } else {
+                            vmath::add_product_inlined::<FMA>(dst, g, rhs);
+                        }
                     }
                     if let Some(b_row) = self.dyn_row(b_pos) {
-                        vmath::add_product_inlined::<FMA>(
-                            &mut done_adj[b_row * k..(b_row + 1) * k],
-                            g,
-                            self.read_soa(vals_soa, k, a_pos),
-                        );
+                        let lhs = self.read_soa(vals_soa, k, a_pos);
+                        let dst = &mut done_adj[b_row * k..(b_row + 1) * k];
+                        if HAS_SELECT && !operand_all_finite(lhs) {
+                            add_product_nonzero_g(dst, g, lhs);
+                        } else {
+                            vmath::add_product_inlined::<FMA>(dst, g, lhs);
+                        }
                     }
                 }
                 BinOp::Div => {
                     let y = self.read_soa(vals_soa, k, b_pos);
+                    if HAS_SELECT
+                        && (!operand_all_finite(y) || !numenomics_core::simd::all_finite(out))
+                    {
+                        for i in 0..k {
+                            if g[i] == 0.0 {
+                                continue;
+                            }
+                            let yi = match y {
+                                Operand::Slice(s) => s[i],
+                                Operand::Same(c) => c,
+                            };
+                            let t = g[i] / yi;
+                            if let Some(a_row) = self.dyn_row(a_pos) {
+                                done_adj[a_row * k + i] += t;
+                            }
+                            if let Some(b_row) = self.dyn_row(b_pos) {
+                                done_adj[b_row * k + i] -= t * out[i];
+                            }
+                        }
+                        return;
+                    }
                     if let Operand::Same(yv) = y {
                         let inv_y = 1.0 / yv;
                         if inv_y.is_finite() {
@@ -941,6 +1110,38 @@ impl Program {
                     }
                     let xa = self.read_soa(vals_soa, k, a_pos);
                     let xb = self.read_soa(vals_soa, k, b_pos);
+                    if HAS_SELECT {
+                        let b_pos_finite = match xb {
+                            Operand::Same(v) => v > 0.0 && v.is_finite(),
+                            Operand::Slice(s) => s.iter().all(|&v| v > 0.0 && v.is_finite()),
+                        };
+                        if !operand_all_finite(xa)
+                            || !b_pos_finite
+                            || !numenomics_core::simd::all_finite(out)
+                        {
+                            for i in 0..k {
+                                if g[i] == 0.0 {
+                                    continue;
+                                }
+                                let ai = match xa {
+                                    Operand::Slice(s) => s[i],
+                                    Operand::Same(c) => c,
+                                };
+                                let bi = match xb {
+                                    Operand::Slice(s) => s[i],
+                                    Operand::Same(c) => c,
+                                };
+                                let (da, db) = bin_derivatives(BinOp::Log1pSqDiv, ai, bi);
+                                if let Some(ar) = a_row {
+                                    done_adj[ar * k + i] += g[i] * da;
+                                }
+                                if let Some(br) = b_row {
+                                    done_adj[br * k + i] += g[i] * db;
+                                }
+                            }
+                            return;
+                        }
+                    }
                     match (a_row, b_row) {
                         (Some(ar), None) => {
                             vmath::add_log1p_sq_div_grad_inlined::<FMA>(
@@ -1269,9 +1470,11 @@ impl CondBranch {
                 ls.else_lanes.push(l);
             } else if (0..self.n_out).any(|o| g_out[o * n_lanes + l] != 0.0) {
                 for col in &cols[2..] {
-                    if !is_constant_index(col, &constants) {
+                    if !is_constant_index(col, n_lanes, &constants) {
                         let pos = index_pos(col, l);
-                        done[pos] += f64::NAN;
+                        if !constants.contains(&pos) {
+                            done[pos] += f64::NAN;
+                        }
                     }
                 }
             }
@@ -1299,8 +1502,18 @@ impl CondBranch {
                 g_out,
                 &mut adj_soa,
             );
-            self.then_prog
-                .reverse_lanes::<FMA>(k_t, vals_soa, aux_soa, &mut adj_soa, ls);
+            if self.then_prog.has_select_batch {
+                self.then_prog
+                    .reverse_lanes::<FMA, true>(k_t, vals_soa, aux_soa, &mut adj_soa, ls);
+            } else {
+                self.then_prog.reverse_lanes::<FMA, false>(
+                    k_t,
+                    vals_soa,
+                    aux_soa,
+                    &mut adj_soa,
+                    ls,
+                );
+            }
             scatter_captured_adjoints::<FMA>(
                 &cols[2..],
                 &constants,
@@ -1324,8 +1537,18 @@ impl CondBranch {
                 g_out,
                 &mut adj_soa,
             );
-            self.else_prog
-                .reverse_lanes::<FMA>(k_e, vals_soa, aux_soa, &mut adj_soa, ls);
+            if self.else_prog.has_select_batch {
+                self.else_prog
+                    .reverse_lanes::<FMA, true>(k_e, vals_soa, aux_soa, &mut adj_soa, ls);
+            } else {
+                self.else_prog.reverse_lanes::<FMA, false>(
+                    k_e,
+                    vals_soa,
+                    aux_soa,
+                    &mut adj_soa,
+                    ls,
+                );
+            }
             scatter_captured_adjoints::<FMA>(
                 &cols[2..],
                 &constants,
@@ -1389,10 +1612,35 @@ fn operand_at(op: Operand<'_>, j: usize) -> f64 {
 }
 
 #[inline]
-fn is_constant_index(idx: &Index, constants: &core::ops::Range<usize>) -> bool {
-    match idx {
-        Index::Run(s) | Index::Same(s) => constants.contains(s),
-        Index::List(_) => false,
+fn is_constant_index(idx: &Index, len: usize, constants: &core::ops::Range<usize>) -> bool {
+    idx.is_all_constants(len, constants)
+}
+
+#[inline]
+fn operand_all_finite(op: Operand<'_>) -> bool {
+    match op {
+        Operand::Same(v) => v.is_finite(),
+        Operand::Slice(s) => numenomics_core::simd::all_finite(s),
+    }
+}
+
+#[inline]
+fn add_product_nonzero_g(dst: &mut [f64], g: &[f64], k: Operand<'_>) {
+    match k {
+        Operand::Slice(ks) => {
+            for ((d, &gi), &ki) in dst.iter_mut().zip(g).zip(ks) {
+                if gi != 0.0 {
+                    *d += gi * ki;
+                }
+            }
+        }
+        Operand::Same(kv) => {
+            for (d, &gi) in dst.iter_mut().zip(g) {
+                if gi != 0.0 {
+                    *d += gi * kv;
+                }
+            }
+        }
     }
 }
 
@@ -1525,13 +1773,13 @@ fn scatter_captured_adjoints<const FMA: bool>(
     let one = Operand::Same(1.0);
     if k == n_lanes {
         for (j, col) in cap_cols.iter().enumerate() {
-            if !is_constant_index(col, constants) {
+            if !is_constant_index(col, n_lanes, constants) {
                 col.scatter_add_inlined::<FMA>(done, &adj_soa[j * k..(j + 1) * k], one);
             }
         }
     } else {
         for (j, col) in cap_cols.iter().enumerate() {
-            if is_constant_index(col, constants) {
+            if is_constant_index(col, n_lanes, constants) {
                 continue;
             }
             let src = &adj_soa[j * k..(j + 1) * k];

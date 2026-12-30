@@ -36,14 +36,15 @@ pub(crate) enum CmpOp {
 
 impl CmpOp {
     #[inline]
+    #[allow(clippy::float_cmp)] // IEEE-754 float equality contract: -0.0 == +0.0, NaN handled by callers.
     pub(crate) fn eval(self, a: f64, b: f64) -> bool {
         match self {
             Self::Lt => a < b,
             Self::Le => a <= b,
             Self::Gt => a > b,
             Self::Ge => a >= b,
-            Self::Eq => (a - b).abs() == 0.0,
-            Self::Ne => (a - b).abs() > 0.0,
+            Self::Eq => a == b,
+            Self::Ne => a != b,
         }
     }
 
@@ -68,7 +69,7 @@ impl CmpOp {
             Self::Le => a_hi <= b_lo,
             Self::Gt => a_lo > b_hi,
             Self::Ge => a_lo >= b_hi,
-            Self::Eq => a_lo == a_hi && b_lo == b_hi && (a_lo - b_lo).abs() == 0.0,
+            Self::Eq => a_lo == a_hi && b_lo == b_hi && a_lo == b_lo,
             Self::Ne => a_hi < b_lo || a_lo > b_hi,
         }
     }

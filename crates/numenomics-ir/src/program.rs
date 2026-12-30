@@ -332,6 +332,19 @@ impl Index {
         }
     }
 
+    /// Returns `true` iff every element in this `len`-lane index falls inside `constants`.
+    #[inline]
+    pub(crate) fn is_all_constants(&self, len: usize, constants: &core::ops::Range<usize>) -> bool {
+        if len == 0 {
+            return true;
+        }
+        match self {
+            Self::Run(s) => *s >= constants.start && *s + len <= constants.end,
+            Self::Same(s) => constants.contains(s),
+            Self::List(ids) => ids.iter().all(|&id| constants.contains(&(id as usize))),
+        }
+    }
+
     /// The `n` values read; `buf` holds them if they are not contiguous.
     #[allow(clippy::inline_always)]
     #[inline(always)]
@@ -593,7 +606,7 @@ pub(crate) struct Program {
     constants: Vec<f64>,
     n_vals: usize,
     n_aux: usize,
-    has_select_batch: bool,
+    pub(crate) has_select_batch: bool,
     batches: Vec<Batch>,
 }
 
@@ -1008,10 +1021,7 @@ impl Program {
         } = scratch;
         // Constants need no adjoint.
         let constants = self.n_slots..self.n_slots + self.constants.len();
-        let active = |i: &Index| match i {
-            Index::Run(s) | Index::Same(s) => !constants.contains(s),
-            Index::List(_) => true,
-        };
+        let active = |i: &Index, len: usize| !i.is_all_constants(len, &constants);
         for batch in self.batches.iter().rev() {
             let n = batch.n;
             let (done, rest) = adj.split_at_mut(batch.out);
@@ -1132,7 +1142,24 @@ impl Program {
                     }
                 }
                 Op::Un(UnOp::NormalLccdf, a) => {
-                    if let Index::Run(s) = a {
+                    if HAS_SELECT
+                        && (!operand_all_finite(a.read(vals, n, ta))
+                            || !numenomics_core::simd::all_finite(out))
+                    {
+                        for (l, &gi) in g.iter().enumerate() {
+                            if gi != 0.0 {
+                                let pos = match a {
+                                    Index::Run(s) => *s + l,
+                                    Index::Same(i) => *i,
+                                    Index::List(ids) => ids[l] as usize,
+                                };
+                                if !constants.contains(&pos) {
+                                    done[pos] +=
+                                        gi * un_derivative(UnOp::NormalLccdf, vals[pos], out[l]);
+                                }
+                            }
+                        }
+                    } else if let Index::Run(s) = a {
                         vmath::add_normal_lccdf_grad_inlined::<FMA>(
                             &mut done[*s..*s + n],
                             g,
@@ -1148,7 +1175,20 @@ impl Program {
                     }
                 }
                 Op::Un(UnOp::Erf, a) => {
-                    if let Index::Run(s) = a {
+                    if HAS_SELECT && !operand_all_finite(a.read(vals, n, ta)) {
+                        for (l, &gi) in g.iter().enumerate() {
+                            if gi != 0.0 {
+                                let pos = match a {
+                                    Index::Run(s) => *s + l,
+                                    Index::Same(i) => *i,
+                                    Index::List(ids) => ids[l] as usize,
+                                };
+                                if !constants.contains(&pos) {
+                                    done[pos] += gi * un_derivative(UnOp::Erf, vals[pos], out[l]);
+                                }
+                            }
+                        }
+                    } else if let Index::Run(s) = a {
                         vmath::add_erf_grad_inlined::<FMA>(
                             &mut done[*s..*s + n],
                             g,
@@ -1163,7 +1203,21 @@ impl Program {
                     }
                 }
                 Op::Un(UnOp::Lgamma, a) => {
-                    if let Index::Run(s) = a {
+                    if HAS_SELECT && !operand_all_finite(a.read(vals, n, ta)) {
+                        for (l, &gi) in g.iter().enumerate() {
+                            if gi != 0.0 {
+                                let pos = match a {
+                                    Index::Run(s) => *s + l,
+                                    Index::Same(i) => *i,
+                                    Index::List(ids) => ids[l] as usize,
+                                };
+                                if !constants.contains(&pos) {
+                                    done[pos] +=
+                                        gi * un_derivative(UnOp::Lgamma, vals[pos], out[l]);
+                                }
+                            }
+                        }
+                    } else if let Index::Run(s) = a {
                         // SAFETY: `FMA == true` only inside `reverse_avx2` (`avx2,fma`).
                         unsafe {
                             vmath_add_lgamma_grad_inlined::<FMA>(
@@ -1182,7 +1236,21 @@ impl Program {
                     }
                 }
                 Op::Un(UnOp::Log1pSq, a) => {
-                    if let Index::Run(s) = a {
+                    if HAS_SELECT && !operand_all_finite(a.read(vals, n, ta)) {
+                        for (l, &gi) in g.iter().enumerate() {
+                            if gi != 0.0 {
+                                let pos = match a {
+                                    Index::Run(s) => *s + l,
+                                    Index::Same(i) => *i,
+                                    Index::List(ids) => ids[l] as usize,
+                                };
+                                if !constants.contains(&pos) {
+                                    done[pos] +=
+                                        gi * un_derivative(UnOp::Log1pSq, vals[pos], out[l]);
+                                }
+                            }
+                        }
+                    } else if let Index::Run(s) = a {
                         vmath::add_log1p_sq_grad_inlined::<FMA>(
                             &mut done[*s..*s + n],
                             g,
@@ -1261,11 +1329,16 @@ impl Program {
                 }
                 Op::Un(UnOp::Ln, a) => match a {
                     Index::Run(s) => {
-                        vmath::add_ln_grad_inlined::<FMA>(
-                            &mut done[*s..*s + n],
-                            g,
-                            &vals[*s..*s + n],
-                        );
+                        let xs = &vals[*s..*s + n];
+                        if HAS_SELECT && !xs.iter().all(|&v| v != 0.0 && v.is_finite()) {
+                            for (l, &gi) in g.iter().enumerate() {
+                                if gi != 0.0 && !constants.contains(&(*s + l)) {
+                                    done[*s + l] += gi / vals[*s + l];
+                                }
+                            }
+                        } else {
+                            vmath::add_ln_grad_inlined::<FMA>(&mut done[*s..*s + n], g, xs);
+                        }
                     }
                     Index::Same(i) => {
                         let x = vals[*i];
@@ -1288,7 +1361,15 @@ impl Program {
                 },
                 Op::Un(UnOp::Recip, a) => match a {
                     Index::Run(s) => {
-                        vmath::add_recip_grad_inlined::<FMA>(&mut done[*s..*s + n], g, out);
+                        if HAS_SELECT && !out.iter().all(|&v| (v * v).is_finite()) {
+                            for (l, (&gi, &vi)) in g.iter().zip(out).enumerate() {
+                                if gi != 0.0 && !constants.contains(&(*s + l)) {
+                                    done[*s + l] -= gi * vi * vi;
+                                }
+                            }
+                        } else {
+                            vmath::add_recip_grad_inlined::<FMA>(&mut done[*s..*s + n], g, out);
+                        }
                     }
                     Index::Same(i) => {
                         let mut sum = 0.0;
@@ -1309,7 +1390,15 @@ impl Program {
                 },
                 Op::Un(UnOp::Sqrt, a) => match a {
                     Index::Run(s) => {
-                        vmath::add_sqrt_grad_inlined::<FMA>(&mut done[*s..*s + n], g, out);
+                        if HAS_SELECT && !out.iter().all(|&v| v != 0.0 && v.is_finite()) {
+                            for (l, (&gi, &vi)) in g.iter().zip(out).enumerate() {
+                                if gi != 0.0 && vi != 0.0 && !constants.contains(&(*s + l)) {
+                                    done[*s + l] += (0.5 * gi) / vi;
+                                }
+                            }
+                        } else {
+                            vmath::add_sqrt_grad_inlined::<FMA>(&mut done[*s..*s + n], g, out);
+                        }
                     }
                     Index::Same(i) => {
                         let mut sum = 0.0;
@@ -1391,16 +1480,16 @@ impl Program {
                     }
                 }
                 Op::Bin(op @ (BinOp::Add | BinOp::Sub), a, b) => {
-                    if active(a) {
+                    if active(a, n) {
                         a.scatter_add_inlined::<FMA>(done, g, one);
                     }
-                    if active(b) {
+                    if active(b, n) {
                         let sign = if *op == BinOp::Add { 1.0 } else { -1.0 };
                         b.scatter_add_inlined::<FMA>(done, g, Operand::Same(sign));
                     }
                 }
                 Op::Bin(BinOp::Mul, a, b) => {
-                    if active(a) {
+                    if active(a, n) {
                         let kb = b.read(vals, n, ta);
                         if HAS_SELECT && !operand_all_finite(kb) {
                             scatter_add_nonzero_g(a, &constants, done, g, kb);
@@ -1408,7 +1497,7 @@ impl Program {
                             a.scatter_add_inlined::<FMA>(done, g, kb);
                         }
                     }
-                    if active(b) {
+                    if active(b, n) {
                         let ka = a.read(vals, n, ta);
                         if HAS_SELECT && !operand_all_finite(ka) {
                             scatter_add_nonzero_g(b, &constants, done, g, ka);
@@ -1419,8 +1508,45 @@ impl Program {
                 }
                 Op::Bin(BinOp::Div, a, b) => {
                     // d(x / y) = dx / y - (x / y) dy / y.
-                    let act_a = active(a);
-                    let act_b = active(b);
+                    let act_a = active(a, n);
+                    let act_b = active(b, n);
+                    if HAS_SELECT
+                        && (!operand_all_finite(b.read(vals, n, ta))
+                            || !numenomics_core::simd::all_finite(out))
+                    {
+                        let y = b.read(vals, n, ta);
+                        for (l, &gi) in g.iter().enumerate() {
+                            if gi == 0.0 {
+                                continue;
+                            }
+                            let yi = match y {
+                                Operand::Slice(s) => s[l],
+                                Operand::Same(c) => c,
+                            };
+                            let t = gi / yi;
+                            if act_a {
+                                let pa = match a {
+                                    Index::Run(s) => *s + l,
+                                    Index::Same(i) => *i,
+                                    Index::List(ids) => ids[l] as usize,
+                                };
+                                if !constants.contains(&pa) {
+                                    done[pa] += t;
+                                }
+                            }
+                            if act_b {
+                                let pb = match b {
+                                    Index::Run(s) => *s + l,
+                                    Index::Same(i) => *i,
+                                    Index::List(ids) => ids[l] as usize,
+                                };
+                                if !constants.contains(&pb) {
+                                    done[pb] -= t * out[l];
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if let Index::Same(bi) = b {
                         let inv_y = 1.0 / vals[*bi];
                         if inv_y.is_finite() {
@@ -1460,14 +1586,22 @@ impl Program {
                     tb.resize(n, 0.0);
                     let (x, y) = (a.read(vals, n, ta), b.read(vals, n, tc));
                     vmath::zip_with_inlined(|x, y| -1.0 / (y - x).exp_m1(), x, y, tb);
-                    if active(a) {
-                        a.scatter_add_inlined::<FMA>(done, g, Operand::Slice(tb));
+                    if active(a, n) {
+                        if HAS_SELECT && !numenomics_core::simd::all_finite(tb) {
+                            scatter_add_nonzero_g(a, &constants, done, g, Operand::Slice(tb));
+                        } else {
+                            a.scatter_add_inlined::<FMA>(done, g, Operand::Slice(tb));
+                        }
                     }
-                    if active(b) {
+                    if active(b, n) {
                         for t in tb.iter_mut() {
                             *t = 1.0 - *t;
                         }
-                        b.scatter_add_inlined::<FMA>(done, g, Operand::Slice(tb));
+                        if HAS_SELECT && !numenomics_core::simd::all_finite(tb) {
+                            scatter_add_nonzero_g(b, &constants, done, g, Operand::Slice(tb));
+                        } else {
+                            b.scatter_add_inlined::<FMA>(done, g, Operand::Slice(tb));
+                        }
                     }
                 }
                 Op::Bin(BinOp::LogAddExp, a, b) => {
@@ -1483,10 +1617,58 @@ impl Program {
                     }
                 }
                 Op::Bin(BinOp::Log1pSqDiv, a, b) => {
-                    let act_a = active(a);
-                    let act_b = active(b);
+                    let act_a = active(a, n);
+                    let act_b = active(b, n);
                     if !act_a && !act_b {
                         continue;
+                    }
+                    if HAS_SELECT {
+                        let xa = a.read(vals, n, ta);
+                        let xb = b.read(vals, n, tc);
+                        let b_pos_finite = match xb {
+                            Operand::Same(v) => v > 0.0 && v.is_finite(),
+                            Operand::Slice(s) => s.iter().all(|&v| v > 0.0 && v.is_finite()),
+                        };
+                        if !operand_all_finite(xa)
+                            || !b_pos_finite
+                            || !numenomics_core::simd::all_finite(out)
+                        {
+                            for (l, &gi) in g.iter().enumerate() {
+                                if gi == 0.0 {
+                                    continue;
+                                }
+                                let ai = match xa {
+                                    Operand::Slice(s) => s[l],
+                                    Operand::Same(c) => c,
+                                };
+                                let bi = match xb {
+                                    Operand::Slice(s) => s[l],
+                                    Operand::Same(c) => c,
+                                };
+                                let (da, db) = bin_derivatives(BinOp::Log1pSqDiv, ai, bi);
+                                if act_a {
+                                    let pa = match a {
+                                        Index::Run(s) => *s + l,
+                                        Index::Same(i) => *i,
+                                        Index::List(ids) => ids[l] as usize,
+                                    };
+                                    if !constants.contains(&pa) {
+                                        done[pa] += gi * da;
+                                    }
+                                }
+                                if act_b {
+                                    let pb = match b {
+                                        Index::Run(s) => *s + l,
+                                        Index::Same(i) => *i,
+                                        Index::List(ids) => ids[l] as usize,
+                                    };
+                                    if !constants.contains(&pb) {
+                                        done[pb] += gi * db;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                     }
                     if let (Index::Run(sa), Index::Same(bi)) = (a, b) {
                         let mut b_acc = 0.0_f64;
@@ -1524,8 +1706,8 @@ impl Program {
                     }
                 }
                 Op::Bin(op @ (BinOp::Max | BinOp::Min), a, b) => {
-                    let act_a = active(a);
-                    let act_b = active(b);
+                    let act_a = active(a, n);
+                    let act_b = active(b, n);
                     let (x, y) = (a.read(vals, n, ta), b.read(vals, n, tc));
                     let is_max = *op == BinOp::Max;
                     tb.resize(n, 0.0);
@@ -1704,7 +1886,7 @@ impl Program {
                                         tc,
                                     );
                                 }
-                                if active(b) {
+                                if active(b, nb) {
                                     b.scatter_add_inlined::<FMA>(done, tc, one);
                                 }
                             } else {
@@ -1743,7 +1925,7 @@ impl Program {
                                         &mut done[*sb..*sb + nb],
                                     );
                                 }
-                                if active(a) {
+                                if active(a, na) {
                                     a.scatter_add_inlined::<FMA>(done, tc, one);
                                 }
                             } else {
@@ -1769,10 +1951,10 @@ impl Program {
                             } else {
                                 map.vjp_pair(xa, xb, out, work, g, ga, gb);
                             }
-                            if map_act_a && active(a) {
+                            if map_act_a && active(a, na) {
                                 a.scatter_add_inlined::<FMA>(done, ga, one);
                             }
-                            if map_act_b && active(b) {
+                            if map_act_b && active(b, nb) {
                                 b.scatter_add_inlined::<FMA>(done, gb, one);
                             }
                         }
@@ -1804,8 +1986,8 @@ impl Program {
                     if g.iter().all(|&gi| gi == 0.0) {
                         continue;
                     }
-                    let act_t = active(then_v);
-                    let act_e = active(else_v);
+                    let act_t = active(then_v, n);
+                    let act_e = active(else_v, n);
                     if !act_t && !act_e {
                         continue;
                     }
@@ -3260,6 +3442,8 @@ impl ProgramBuilder {
                                 .collect();
                             let nw = branch.batch_work_len(n_lanes);
                             let n_out = branch.n_out * n_lanes;
+                            program.has_select_batch |= branch.then_prog.has_select_batch
+                                || branch.else_prog.has_select_batch;
                             program.push(
                                 Op::CondBranchBatch {
                                     branch: Arc::new((**branch).clone()),
@@ -3368,6 +3552,10 @@ impl ProgramBuilder {
                                     Op::Map(Arc::clone(map), row_idx)
                                 }
                             } else {
+                                if let ArrayMap::CondBranch(branch) = &**map {
+                                    program.has_select_batch |= branch.then_prog.has_select_batch
+                                        || branch.else_prog.has_select_batch;
+                                }
                                 Op::Map(Arc::clone(map), Index::new(&args))
                             };
                             program.push(op, map.n_out(), map.n_work());
@@ -4130,5 +4318,52 @@ mod tests {
         );
         let (_, vals, _) = run(&b, &bad_l, &[0.0]);
         assert!(vals.iter().all(|v| v.is_nan()));
+    }
+
+    #[test]
+    fn select_batch_index_run_spanning_const_and_computed_preserves_gradient() {
+        // Regression for P1 #1: `Index::Run` starting in the constant table and extending into
+        // computed slots (e.g. `[0.0, -x]`) MUST be classified active and propagate the computed
+        // lane's derivative without dropping it.
+        let mut b = ProgramBuilder::new(1, Vec::new());
+        let x = b.slot(0);
+        let zero = b.constant(0.0);
+        let neg_x = b.un(UnOp::Neg, x);
+        let outs = b.call(
+            ArrayMap::SelectBatch {
+                cmp: crate::array_map::CmpOp::Gt,
+                n_lanes: 2,
+            },
+            vec![
+                x, x, // lhs
+                zero, zero, // rhs
+                zero, neg_x, // then_v: [const(1), computed(2)] -> Index::Run(1)
+                zero, zero, // else_v
+            ],
+        );
+        let (prog, vals, grad) = run(&b, &outs, &[2.5]);
+        assert!(
+            prog.batches.iter().any(|bt| matches!(
+                bt.op,
+                Op::SelectBatch {
+                    then_v: Index::Run(s),
+                    ..
+                } if s == prog.n_slots && s + bt.n > prog.n_slots + prog.constants.len()
+            )),
+            "expected Op::SelectBatch with then_v as Index::Run spanning [const, computed], got {:?}",
+            prog.batches
+        );
+        assert_eq!(vals, vec![0.0, -2.5]);
+        assert!(
+            (grad[0] - (-1.0)).abs() <= 1e-14,
+            "expected grad -1.0 for [0.0, -x] run, got {}",
+            grad[0]
+        );
+
+        // Central finite difference check.
+        let h = 1e-6;
+        let f = |v: f64| run(&b, &outs, &[v]).1.iter().sum::<f64>();
+        let fd = (f(2.5 + h) - f(2.5 - h)) / (2.0 * h);
+        assert!((grad[0] - fd).abs() <= 1e-8, "grad={} vs fd={fd}", grad[0]);
     }
 }

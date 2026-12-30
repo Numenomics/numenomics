@@ -2744,13 +2744,15 @@ fn eval_binary_scalar(
 
     let fa = a.as_f64(site)?;
     let fb = b.as_f64(site)?;
+    #[allow(clippy::float_cmp)]
+    // IEEE-754 float equality contract: -0.0 == +0.0 across all backends.
     match op {
         MapOp::Lt => return Ok(Scalar::Bool(fa < fb)),
         MapOp::Le => return Ok(Scalar::Bool(fa <= fb)),
         MapOp::Gt => return Ok(Scalar::Bool(fa > fb)),
         MapOp::Ge => return Ok(Scalar::Bool(fa >= fb)),
-        MapOp::Eq => return Ok(Scalar::Bool(fa.to_bits() == fb.to_bits())),
-        MapOp::Ne => return Ok(Scalar::Bool(fa.to_bits() != fb.to_bits())),
+        MapOp::Eq => return Ok(Scalar::Bool(fa == fb)),
+        MapOp::Ne => return Ok(Scalar::Bool(fa != fb)),
         _ => {}
     }
 
