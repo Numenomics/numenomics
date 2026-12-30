@@ -178,6 +178,7 @@ The right-hand side splits at `+` and `-` when a term is a density call.
 | free of parameters | dropped as a constant, with a warning |
 | any other expression | `potential(vars) += expr`, plated if it is a vector |
 | normalized `d_lpdf(y \| ...)` inside an expression | exact closed-form `.num` expression for scalar `normal`, `std_normal`, `cauchy`, `double_exponential`, `exponential`, `lognormal`, `student_t`, `gamma`, `inv_gamma`, `beta`, and `multi_student_t_cholesky_lpdf` (via `mv_normal_chol_lpdf`), plus built-in `.num` density kernels `mv_normal_lpdf`, `mv_normal_chol_lpdf`, `mv_student_t_lpdf` for single-event multivariate forms, with domain/symmetry/Cholesky proofs preserved; `*_lupdf` and unproven domains remain `Unsupported` |
+| discrete `d_lpmf(k \| ...)` / `d_lupmf(k \| ...)` inside an expression | exact closed-form `.num` expression for scalar and 1D vectorized `poisson`, `poisson_log`, `bernoulli`, `bernoulli_logit`, `binomial`, `binomial_logit`, `neg_binomial_2`, `neg_binomial_2_log`, `categorical`, `categorical_logit`, `multinomial`, and `multinomial_logit` (matching Stan Math's exact `include_summand` rules for `*_lupmf`, cancellation-free NB2 `log1p`/`log1p_exp` forms, and guarded `0 * log(0)` boundaries), with structural simplex and domain proofs preserved |
 | `target += log_sum_exp(lps)` over a loop-built vector | `mv_normal_mix_lpdf` / `mv_student_t_mix_lpdf` for shared-covariance Gaussian/Student-t mixtures (including `vector[K] lps = log_w; for (k in 1:K) lps[k] += ...;`), or `log_sum_exp(scan_all ...)` / vectorized `log_sum_exp(...)` for general scalar component loops |
 
 Weights in data need a declaration that says so: `vector<lower=0>[N] w`.
@@ -224,7 +225,14 @@ auxiliary 1D helpers `h[1] = ...; h[t] = ...;` defined before `x[t]`) becomes
 with `T` declared `seq`, provided `x` has no other assignments, reads of `x` in
 the loop are solely `x[t - 1]`, and both `init_val` and `step` (evaluated with
 conservative `prev ∈ (-∞, +∞)`) are proven defined and satisfy any declared
-constraint on `x`. When a local residual `err` is defined elementwise as
+constraint on `x`. First-order 2D plated recurrences are lowered to vector-carry
+`scan_all` in both axis orders: outer-plate inner-time (`for (c in 1:C) { x[c, 1] = ...; for (t in 2:T) x[c, t] = step(x[c, t - 1]); }`,
+stored transposed as `[T, C]` with cross-plate reads rejected) and outer-time
+inner-channel (`state[1] = ...;` or static `state[1, 1..K] = ...;` or
+`for (k in 1:K) state[1, k] = ...;` followed by `for (t in 2:T)` updating
+`state[t]`, `for (k in 1:K) state[t, k]`, or static `state[t, 1..K]` depending
+strictly on `t - 1`). Invalid same-step, future, lag->1, cross-plate, or
+incomplete-channel dependencies fail closed with `Unsupported`. When a local residual `err` is defined elementwise as
 `y - loc` for parameter-free data `y`, a location-family likelihood
 `err ~ d(m, ...)` (for `normal`, `cauchy`, `student_t`, `double_exponential`)
 lowers identically to `observe y ~ d(loc + m, ...)`.

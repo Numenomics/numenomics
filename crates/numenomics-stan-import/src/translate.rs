@@ -24,11 +24,22 @@ pub(crate) enum Name {
         depth: usize,
         decl: Box<StanDecl>,
     },
-    /// First element `x[1]` assigned before a `for (t in 2:T)` recurrence loop.
+    /// Initial element or slice at `t = 1` assigned before a `for (t in 2:T)` recurrence loop.
     RecurrenceInit {
         ty: Ty,
         decl: Box<StanDecl>,
         init: Expr,
+        /// Which axis of `ty` is the recurrence time axis (`0` for 1D `x[t]` or 2D `x[t, k]`, `1` for 2D `x[c, t]`).
+        time_axis: usize,
+    },
+    /// Partial static-channel initialization at `t = 1` (`state[1, 1] = ...; state[1, 2] = ...;`)
+    /// before a 2D `for (t in 2:T)` recurrence loop.
+    RecurrenceInitPartial {
+        ty: Ty,
+        decl: Box<StanDecl>,
+        time_axis: usize,
+        static_len: usize,
+        elems: Vec<Option<Expr>>,
     },
     /// Element-by-element construction of a static-sized last axis (`xi[i, 1] = ...; xi[i, 2] = ...;`).
     StaticBuild {
@@ -43,6 +54,19 @@ pub(crate) enum Name {
     Accumulator,
     /// Its definition has no `.num` form; reading it reports why.
     Refused(StanImportError),
+}
+
+/// Active recurrence carry binding while translating a 1D or 2D recurrence step.
+#[derive(Debug, Clone)]
+pub(crate) struct RecurrenceCarry {
+    pub(crate) var: String,
+    pub(crate) time_var: String,
+    /// `None` for 1D scalar recurrence; `Some(axis)` (`0` or `1`) for 2D recurrence.
+    pub(crate) time_axis: Option<usize>,
+    /// For outer-plate inner-time (`for (c in 1:C) { ... for (t in 2:T) ... }`),
+    /// restricts reads of `var` strictly to the same plate variable `c`.
+    pub(crate) required_plate_var: Option<String>,
+    pub(crate) carry_expr: Expr,
 }
 
 pub(crate) struct Translator {
@@ -62,8 +86,12 @@ pub(crate) struct Translator {
     pub(crate) reads: BTreeSet<String>,
     /// What the expression being translated has to satisfy.
     pub(crate) need: Need,
-    /// Active `(var_name, loop_var, carry_expr)` while translating a 1D recurrence step.
-    pub(crate) recurrence_carry: Option<(String, String, Expr)>,
+    /// Active recurrence carry while translating a 1D or 2D recurrence step.
+    pub(crate) recurrence_carry: Option<RecurrenceCarry>,
+    /// Sibling recurrence targets already finished inside the same outer `for (c in 1:C)` loop:
+    /// maps `var_name -> (plate_var, time_axis)`. Reading a sibling target is only sound at the
+    /// exact same plate index `plate_var`.
+    pub(crate) outer_plate_siblings: BTreeMap<String, (String, usize)>,
     /// Active loop-local element values `h[t]` for earlier non-recursive helpers in a 1D recurrence.
     pub(crate) recurrence_step_helpers: BTreeMap<String, (String, Expr)>,
     /// Counter for synthetic slice comprehension plate variables (`s_0`, `s_1`, ...).
@@ -160,27 +188,76 @@ impl Translator {
                 Expr::map("select", args).map_err(at)
             }
             StanExpr::Index { base, indices } => {
-                if let StanExpr::Ident(name) = base.as_ref()
-                    && let [StanIndex::At(idx)] = indices.as_slice()
-                {
-                    if let Some((carry_var, loop_var, carry_expr)) = &self.recurrence_carry
-                        && name == carry_var
-                        && is_lag_one_expr(idx, loop_var)
+                if let StanExpr::Ident(name) = base.as_ref() {
+                    if let Some(rc) = self.recurrence_carry.clone()
+                        && rc.var == *name
                     {
-                        self.reads.insert(name.clone());
-                        return Ok(carry_expr.clone());
+                        return self.translate_recurrence_carry_index(&rc, indices, line);
                     }
-                    if let Some((loop_var, helper_expr)) = self.recurrence_step_helpers.get(name)
-                        && is_ident_expr(idx, loop_var)
+                    let sibling_ok = if let Some((req_plate, sib_time_axis)) =
+                        self.outer_plate_siblings.get(name).cloned()
                     {
-                        self.reads.insert(name.clone());
-                        return Ok(helper_expr.clone());
+                        let plate_axis = 1 - sib_time_axis;
+                        let same_plate = matches!(
+                            indices.get(plate_axis),
+                            Some(StanIndex::At(p_idx)) if is_ident_expr(p_idx, &req_plate)
+                        );
+                        if !same_plate {
+                            return refuse(
+                                format!("cross-plate recurrence dependency on {name}"),
+                                format!(
+                                    "an outer-plate recurrence may only read sibling `{name}` at the same plate index `{req_plate}`"
+                                ),
+                            )
+                            .map_err(at);
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    if sibling_ok {
+                        let mut out = self.ident_unchecked(name, line)?.into_number();
+                        let mut axis = 0;
+                        for index in indices {
+                            match index {
+                                StanIndex::All => axis += 1,
+                                StanIndex::Range { start, end } => {
+                                    out = self.slice_axis(
+                                        out,
+                                        axis,
+                                        start.as_ref(),
+                                        end.as_ref(),
+                                        line,
+                                    )?;
+                                    axis += 1;
+                                }
+                                StanIndex::At(idx) => {
+                                    let idx = self.expr(idx, line)?;
+                                    self.check_bounds(&out, &idx).map_err(at)?;
+                                    let keeps_axis = !idx.ty.is_scalar();
+                                    out = out.at(axis, idx).map_err(at)?;
+                                    axis += usize::from(keeps_axis);
+                                }
+                            }
+                        }
+                        return Ok(out);
                     }
-                    if let Some(Name::RecurrenceInit { init, .. }) = self.names.get(name)
-                        && is_literal_one_expr(idx)
-                    {
-                        self.reads.insert(name.clone());
-                        return Ok(init.clone());
+                    if let [StanIndex::At(idx)] = indices.as_slice() {
+                        if let Some((loop_var, helper_expr)) =
+                            self.recurrence_step_helpers.get(name)
+                            && is_ident_expr(idx, loop_var)
+                        {
+                            self.reads.insert(name.clone());
+                            return Ok(helper_expr.clone());
+                        }
+                        if let Some(Name::RecurrenceInit {
+                            init, time_axis: 0, ..
+                        }) = self.names.get(name)
+                            && is_literal_one_expr(idx)
+                        {
+                            self.reads.insert(name.clone());
+                            return Ok(init.clone());
+                        }
                     }
                 }
                 let mut out = self.expr(base, line)?;
@@ -220,6 +297,18 @@ impl Translator {
                     let args = self.exprs(args, line)?;
                     return functions::lpdf(dist, value, args, self.need).map_err(at);
                 }
+                if let Some(dist) = name.strip_suffix("_lpmf") {
+                    let value = self.expr(value, line)?;
+                    let args = self.exprs(args, line)?;
+                    return functions::lpmf(dist, value, args, self.need, false, &self.dims)
+                        .map_err(at);
+                }
+                if let Some(dist) = name.strip_suffix("_lupmf") {
+                    let value = self.expr(value, line)?;
+                    let args = self.exprs(args, line)?;
+                    return functions::lpmf(dist, value, args, self.need, true, &self.dims)
+                        .map_err(at);
+                }
                 if let Some(dist) = name.strip_suffix("_lccdf") {
                     let value = self.expr(value, line)?;
                     let args = self.exprs(args, line)?;
@@ -227,7 +316,7 @@ impl Translator {
                 }
                 refuse(
                     format!("{name} inside an expression"),
-                    "a density is supported as its own `target +=` term, optionally weighted, or as a scalar normalized `_lpdf` expression",
+                    "a density is supported as its own `target +=` term, optionally weighted, or as a supported `_lpdf` / `_lpmf` / `_lupmf` expression",
                 )
                 .map_err(at)
             }
@@ -238,13 +327,155 @@ impl Translator {
         exprs.iter().map(|e| self.expr(e, line)).collect()
     }
 
+    #[allow(clippy::too_many_lines)]
+    fn translate_recurrence_carry_index(
+        &mut self,
+        rc: &RecurrenceCarry,
+        indices: &[StanIndex],
+        line: usize,
+    ) -> Res<Expr> {
+        let at = |refusal: Refusal| refusal.at(line);
+        let invalid_dep = || {
+            refuse(
+                format!("invalid recurrence dependency on {}", rc.var),
+                format!(
+                    "each recurrence step may depend only on the previous time step ({} - 1)",
+                    rc.time_var
+                ),
+            )
+            .map_err(at)
+        };
+        let cross_plate = |req: &str| {
+            refuse(
+                format!("cross-plate recurrence dependency on {}", rc.var),
+                format!(
+                    "an outer-plate recurrence may only read `{}` at the same plate index `{req}` and previous step `{} - 1`",
+                    rc.var, rc.time_var
+                ),
+            )
+            .map_err(at)
+        };
+        match rc.time_axis {
+            None => {
+                if let [StanIndex::At(idx)] = indices {
+                    if is_lag_one_expr(idx, &rc.time_var) {
+                        self.reads.insert(rc.var.clone());
+                        return Ok(rc.carry_expr.clone());
+                    }
+                    if is_literal_one_expr(idx)
+                        && let Some(Name::RecurrenceInit { init, .. }) = self.names.get(&rc.var)
+                    {
+                        self.reads.insert(rc.var.clone());
+                        return Ok(init.clone());
+                    }
+                }
+                invalid_dep()
+            }
+            Some(0) => match indices {
+                [StanIndex::At(t_idx)] | [StanIndex::At(t_idx), StanIndex::All]
+                    if is_lag_one_expr(t_idx, &rc.time_var) =>
+                {
+                    if let Some(req) = &rc.required_plate_var {
+                        return cross_plate(req);
+                    }
+                    self.reads.insert(rc.var.clone());
+                    Ok(rc.carry_expr.clone())
+                }
+                [StanIndex::At(t_idx), StanIndex::At(other_idx)]
+                    if is_lag_one_expr(t_idx, &rc.time_var) =>
+                {
+                    if let Some(req) = &rc.required_plate_var
+                        && !is_ident_expr(other_idx, req)
+                    {
+                        return cross_plate(req);
+                    }
+                    self.reads.insert(rc.var.clone());
+                    let other_val = self.expr(other_idx, line)?;
+                    self.check_bounds(&rc.carry_expr, &other_val).map_err(at)?;
+                    rc.carry_expr.clone().at(0, other_val).map_err(at)
+                }
+                [StanIndex::At(t_idx), StanIndex::Range { start, end }]
+                    if is_lag_one_expr(t_idx, &rc.time_var) =>
+                {
+                    if let Some(req) = &rc.required_plate_var {
+                        return cross_plate(req);
+                    }
+                    self.reads.insert(rc.var.clone());
+                    self.slice_axis(rc.carry_expr.clone(), 0, start.as_ref(), end.as_ref(), line)
+                }
+                _ => invalid_dep(),
+            },
+            Some(1) => match indices {
+                [StanIndex::All, StanIndex::At(t_idx)] if is_lag_one_expr(t_idx, &rc.time_var) => {
+                    if let Some(req) = &rc.required_plate_var {
+                        return cross_plate(req);
+                    }
+                    self.reads.insert(rc.var.clone());
+                    Ok(rc.carry_expr.clone())
+                }
+                [StanIndex::At(other_idx), StanIndex::At(t_idx)]
+                    if is_lag_one_expr(t_idx, &rc.time_var) =>
+                {
+                    if let Some(req) = &rc.required_plate_var
+                        && !is_ident_expr(other_idx, req)
+                    {
+                        return cross_plate(req);
+                    }
+                    self.reads.insert(rc.var.clone());
+                    let other_val = self.expr(other_idx, line)?;
+                    self.check_bounds(&rc.carry_expr, &other_val).map_err(at)?;
+                    rc.carry_expr.clone().at(0, other_val).map_err(at)
+                }
+                [StanIndex::Range { start, end }, StanIndex::At(t_idx)]
+                    if is_lag_one_expr(t_idx, &rc.time_var) =>
+                {
+                    if let Some(req) = &rc.required_plate_var {
+                        return cross_plate(req);
+                    }
+                    self.reads.insert(rc.var.clone());
+                    self.slice_axis(rc.carry_expr.clone(), 0, start.as_ref(), end.as_ref(), line)
+                }
+                _ => invalid_dep(),
+            },
+            Some(_) => invalid_dep(),
+        }
+    }
+
     fn ident(&mut self, name: &str, line: usize) -> Res<Expr> {
+        if let Some((req_plate, _)) = self.outer_plate_siblings.get(name) {
+            return refuse(
+                format!("cross-plate recurrence dependency on {name}"),
+                format!(
+                    "cannot read the full container `{name}` across plates inside the same outer loop; index it at `{req_plate}`"
+                ),
+            )
+            .map_err(|r| r.at(line));
+        }
+        self.ident_unchecked(name, line)
+    }
+
+    fn ident_unchecked(&mut self, name: &str, line: usize) -> Res<Expr> {
         self.reads.insert(name.to_owned());
+        if let Some(rc) = &self.recurrence_carry
+            && rc.var == name
+        {
+            return refuse(
+                format!("invalid recurrence dependency on {name}"),
+                format!(
+                    "cannot read the full container `{name}` inside its own recurrence step; index it at `{} - 1`",
+                    rc.time_var
+                ),
+            )
+            .map_err(|r| r.at(line));
+        }
         match self.names.get(name) {
             Some(Name::Value(value)) => Ok(value.clone()),
             Some(Name::Refused(err)) => Err(err.clone()),
             Some(
-                Name::Declared { .. } | Name::RecurrenceInit { .. } | Name::StaticBuild { .. },
+                Name::Declared { .. }
+                | Name::RecurrenceInit { .. }
+                | Name::RecurrenceInitPartial { .. }
+                | Name::StaticBuild { .. },
             ) => refuse(
                 format!("{name} used before it is assigned"),
                 "assign the whole variable once, or every element in one `for` loop",
@@ -1087,6 +1318,9 @@ fn type_of(ty: &StanType, array: Vec<Dim>, sizes: &[Dim]) -> Option<Ty> {
     {
         out.tri = Tri::Cholesky;
     }
+    if ty.base == StanBaseType::Simplex {
+        out.simplex = true;
+    }
     Some(out)
 }
 
@@ -1157,6 +1391,7 @@ fn binary(op: StanBinOp, lhs: Expr, rhs: Expr, need: Need) -> Result<Expr, Refus
 pub(crate) fn assign(ty: &Ty, value: Expr) -> Result<Expr, Refusal> {
     let mut ty = ty.clone();
     ty.tri = ty.tri.max(value.ty.tri);
+    ty.simplex = value.ty.simplex;
     if matches!(value.ty.shape, Shape::Flat(..)) || matches!(value.node, Node::Flat(_)) {
         return refuse(
             "storing to_vector(matrix)",

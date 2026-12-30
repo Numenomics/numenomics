@@ -1038,9 +1038,11 @@ impl Parser {
         }
         self.expect(&TokenKind::RParen, "`)`")?;
         // Pre-2.22 Stan wrote `normal_lpdf(y, mu, sigma)` with a comma.
-        if ["_lpdf", "_lpmf", "_lcdf", "_lccdf", "_cdf"]
-            .iter()
-            .any(|suffix| name.ends_with(suffix))
+        if [
+            "_lpdf", "_lupdf", "_lpmf", "_lupmf", "_lcdf", "_lccdf", "_cdf",
+        ]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
         {
             let value = Box::new(args.remove(0));
             return Ok(StanExpr::DistCall { name, value, args });
