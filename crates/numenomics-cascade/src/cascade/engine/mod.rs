@@ -33,7 +33,7 @@
 //!     estimation with replicate MCSE (`v06_output_contract_allows_rqmc(1) == 1`).
 
 pub mod adaptive_walnuts;
-mod basin_evidence;
+pub mod basin_evidence;
 mod basin_explorers;
 pub mod bym2_transport;
 pub mod child_funnels;

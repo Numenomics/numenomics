@@ -9,12 +9,37 @@
 //!
 //! [`rescue_plan`] applies the same test to the production chains between warmup stages.
 //!
+//! # Draw-selection boundary (`Numenomics/pudding#181`)
+//!
+//! - **Pre-evaluation grouping and fresh evaluation batches:** [`Tournament::weigh`] and
+//!   [`rescue_plan`] run `align_chains` / `group_chains` strictly on pre-evaluation draws
+//!   (`group_draws` or the fixed grouping prefix in `rescue_plan`), never on the evaluation draws
+//!   scored by [`basin_evidence::log_mass`]. Whenever Stage A escalates to Stage B or any round
+//!   `round >= 1` refits pooled metrics, the previously evaluated `draws`/`levels` are promoted
+//!   into `group_draws`/`group_levels` and cleared before collecting a brand-new post-selection
+//!   evaluation batch; unchanged `rest` basins (exact same sorted explorer lane set) carry over
+//!   their cached [`LogMass`], while any stale `rest` member whose group split or merged is
+//!   promoted and refreshed with fresh evaluation draws before `log_mass` runs.
+//! - **Certified upper bounds:** multi-chain basins (`>= 2` independent chains) are weighed by
+//!   cross-chain split cross-fitting (`DependentBasinEvidence.splitChainCrossFit_from_prod_evalue`,
+//!   `upperBet_one_valid`). Single-explorer basins with a prior-phase frozen Phase-0 `scout`
+//!   Student-`t` reference are weighed under `pilotFrozen_from_prod_evalue` with an exact
+//!   Bonferroni union bound over `n_pilot_choices` pre-frozen scout references; symmetry alignment
+//!   preserves exact linear equivariance (`P L Lᵀ Pᵀ`) and fails closed (`upper = f64::INFINITY`)
+//!   if transformed Cholesky fails, with zero data-dependent diagonal fallback. Single-chain basins
+//!   without a valid frozen pilot receive `upper = f64::INFINITY` and are never dropped.
+//! - **Remaining assumptions outside `pudding#181`:** exact `MarginalSample`,
+//!   `splitChainCrossFit_from_prod_evalue`, and `pilotFrozen_from_prod_evalue` guarantees require
+//!   that chains have mixed to their basin's stationary law (past initialization and past any
+//!   transient serial correlation with their own chain's pre-evaluation grouping prefix), that
+//!   distinct chains remain mutually independent across parity folds, that the evaluated folds
+//!   satisfy the basin's weighted bridge identity (`MarginalSample.bridge`), and that each call
+//!   bounds a single decision (sequential rounds are not jointly union-bounded). Neither routine
+//!   can weigh a basin that no chain entered ([`BasinReport::undiscovered`] estimates that risk).
+//!
 //! Where the density has a [`CoordinateSymmetry`], every basin has copies of equal mass, and
 //! explorers are moved into one of them before they are compared. Otherwise the tournament would
 //! weigh each copy as if it were a basin, and leave the chains in different ones.
-//!
-//! Neither can weigh a basin that no chain ever entered. [`BasinReport::undiscovered`]
-//! estimates how likely that is.
 //!
 //! [`basin_evidence`]: super::basin_evidence
 
@@ -31,10 +56,11 @@ use super::adaptive_walnuts::{
     CascadeTargetEval, clamp_relative_scales, fit_structured_metric, mix,
 };
 use super::basin_evidence::{
-    Chain, LogMass, align_chains, assign_chains, centre, draws_to_weigh, group_chains, keeps_basin,
-    log_mass, needs_draws, negligible, settled_from,
+    Chain, LogMass, MAX_REFERENCE_DOF, align_chains, assign_chains, centre, draws_to_weigh,
+    group_chains, keeps_basin, log_mass, log_mass_frozen_t_pilot, needs_draws, negligible,
+    settled_from,
 };
-use super::coordinate_symmetry::CoordinateSymmetry;
+use super::coordinate_symmetry::{CoordinateSymmetry, SignedPermutation};
 use super::pair_search::pair_search;
 use super::scout::DiscoveredBasin;
 use super::warmup_split::WarmupWindow;
@@ -62,8 +88,8 @@ const MAX_SCOUTED: usize = 8;
 /// metric, screen, and follow.
 const APPROACH_STEPS: usize = 35;
 const SCREEN_APPROACH_STEPS: usize = 24;
-const SCREEN_SETTLE_STEPS: usize = 6;
-const SCREEN_FOLLOW_STEPS: usize = 24;
+const SCREEN_SETTLE_STEPS: usize = 16;
+const SCREEN_FOLLOW_STEPS: usize = 28;
 const FIRST_ROUND_STEPS: usize = 90;
 /// Rounds that explore basins further, each doubling the number of draws.
 const MAX_FURTHER_ROUNDS: usize = 2;
@@ -238,6 +264,124 @@ impl<T: Target + ?Sized> Target for TemperedTarget<'_, T> {
     }
 }
 
+/// Prior-phase frozen Student-`t` reference constructed strictly from Phase-0 `scout`
+/// (`DiscoveredBasin`) before any explorer chain runs (`pilotFrozen_from_prod_evalue`).
+#[derive(Clone)]
+struct ScoutPilotRef {
+    mean: Vec<f64>,
+    chol: Vec<f64>,
+}
+
+/// Binding of a pre-frozen Phase-0 scout reference to an [`Explorer`].
+///
+/// [`Self::FailedAlignment`] is fail-closed: if transforming a bound scout reference under a
+/// coordinate symmetry fails numerically, we never substitute a diagonal fallback or re-match
+/// against `scout_pilots` (`upper = f64::INFINITY`).
+#[derive(Clone)]
+enum PilotBinding {
+    Unbound,
+    Bound(ScoutPilotRef),
+    FailedAlignment,
+}
+
+impl ScoutPilotRef {
+    fn from_scouted(basin: &DiscoveredBasin, clamped_scale: &[f64]) -> Option<Self> {
+        let d = basin.mode.len();
+        if d == 0
+            || clamped_scale.len() != d
+            || !basin.mode.iter().all(|v| v.is_finite())
+            || !clamped_scale.iter().all(|v| v.is_finite() && *v > 0.0)
+        {
+            return None;
+        }
+        let chol = if let Some(local) = basin.local_chol.as_ref()
+            && local.len() == d * d
+            && local.iter().all(|v| v.is_finite())
+            && (0..d).all(|i| local[i * d + i] > 0.0)
+        {
+            local.clone()
+        } else {
+            Self::diag_chol(clamped_scale)
+        };
+        Some(Self {
+            mean: basin.mode.clone(),
+            chol,
+        })
+    }
+
+    fn diag_chol(scales: &[f64]) -> Vec<f64> {
+        let d = scales.len();
+        let mut chol = vec![0.0_f64; d * d];
+        for (i, &s) in scales.iter().enumerate() {
+            chol[i * d + i] = s;
+        }
+        chol
+    }
+
+    /// Apply exact linear equivariance `x -> P x` (`mean -> P mean`, `L Lᵀ -> P L Lᵀ Pᵀ`).
+    ///
+    /// Returns `false` (fail-closed, zero diagonal fallback) if `P L Lᵀ Pᵀ` fails numerical
+    /// Cholesky factorization or produces non-finite / non-positive diagonal entries.
+    fn apply_symmetry(&mut self, g: &SignedPermutation) -> bool {
+        let d = self.mean.len();
+        if self.chol.len() != d * d {
+            return false;
+        }
+        let new_mean = g.apply(&self.mean);
+        if !new_mean.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let mut cov = vec![0.0_f64; d * d];
+        for i in 0..d {
+            for j in 0..=i {
+                let mut sum = 0.0_f64;
+                for k in 0..=j {
+                    sum += self.chol[i * d + k] * self.chol[j * d + k];
+                }
+                cov[i * d + j] = sum;
+                cov[j * d + i] = sum;
+            }
+        }
+        let mut moved = vec![0.0_f64; d * d];
+        let mut col = vec![0.0_f64; d];
+        for j in 0..d {
+            for i in 0..d {
+                col[i] = cov[i * d + j];
+            }
+            let pcol = g.apply(&col);
+            for i in 0..d {
+                moved[i * d + j] = pcol[i];
+            }
+        }
+        let mut permuted_cov = vec![0.0_f64; d * d];
+        let mut row = vec![0.0_f64; d];
+        for i in 0..d {
+            row.copy_from_slice(&moved[i * d..(i + 1) * d]);
+            let prow = g.apply(&row);
+            permuted_cov[i * d..(i + 1) * d].copy_from_slice(&prow);
+        }
+        if numenomics_ir::linalg::cholesky_f64(&mut permuted_cov, d).is_err()
+            || !permuted_cov.iter().all(|v| v.is_finite())
+            || !(0..d).all(|i| permuted_cov[i * d + i] > 0.0)
+        {
+            return false;
+        }
+        self.mean = new_mean;
+        self.chol = permuted_cov;
+        true
+    }
+}
+
+/// Cached mass from a prior `weigh` call, keyed by the exact sorted `explorer.lane` set and
+/// `n_basins` count that produced it so splits, merges, or stricter `n_basins` Bonferroni levels
+/// never inherit a stale basin's mass.
+#[derive(Clone, Debug, PartialEq)]
+struct CachedBasinMass {
+    lanes: Vec<u64>,
+    n_basins: usize,
+    mass: Option<LogMass>,
+}
+
 /// A short chain and its draws that count.
 struct Explorer {
     lane: u64,
@@ -245,17 +389,39 @@ struct Explorer {
     /// Diagonal and log determinant of the inverse mass that its step size belongs to.
     inv_mass: Vec<f64>,
     log_det_inv_mass: f64,
+    /// Pre-evaluation draws/levels used exclusively by `align_chains` and `group_chains`,
+    /// strictly disjoint from the post-grouping evaluation draws in `draws`/`levels`.
+    group_draws: Vec<Vec<f64>>,
+    group_levels: Vec<f64>,
+    /// Post-grouping evaluation draws scored by `basin_evidence`.
     draws: Vec<Vec<f64>>,
     grads: Vec<Vec<f64>>,
-    /// Log-density of each draw.
+    /// Log-density of each evaluation draw.
     levels: Vec<f64>,
     /// How often its older half was dropped.
     cuts: u32,
     /// Dispersed starts that ended where this one did, itself included.
     starts: usize,
+    /// Optional Phase-0 scout reference frozen prior to launching this explorer.
+    scout_pilot: PilotBinding,
+    /// Cumulative coordinate symmetry applied to this explorer during `align`.
+    align_moves: Vec<SignedPermutation>,
+    /// Monotonic counter incremented each time this explorer collects a fresh post-selection
+    /// evaluation batch (enforces zero adaptive reuse across Stage A→B and rounds >= 1).
+    eval_batch_id: u64,
+    /// Cached mass from the last `weigh` call if this explorer's draws have already been weighed.
+    cached_mass: Option<CachedBasinMass>,
 }
 
 impl Explorer {
+    fn group_chain(&self) -> Chain<'_> {
+        Chain {
+            draws: &self.group_draws,
+            levels: &self.group_levels,
+            cuts: 0,
+        }
+    }
+
     fn chain(&self) -> Chain<'_> {
         Chain {
             draws: &self.draws,
@@ -264,11 +430,20 @@ impl Explorer {
         }
     }
 
-    fn forget_draws(&mut self) {
-        self.draws.clear();
+    /// Move previously evaluated draws into the pre-evaluation grouping prefix and clear
+    /// `draws`/`grads`/`levels`/`cuts` before collecting a fresh post-selection evaluation batch.
+    fn promote_draws_to_group_prefix(&mut self) {
+        if !self.draws.is_empty() && self.draws.len() == self.levels.len() {
+            self.group_draws = std::mem::take(&mut self.draws);
+            self.group_levels = std::mem::take(&mut self.levels);
+        } else {
+            self.draws.clear();
+            self.levels.clear();
+        }
         self.grads.clear();
-        self.levels.clear();
         self.cuts = 0;
+        self.eval_batch_id += 1;
+        self.cached_mass = None;
     }
 }
 
@@ -281,6 +456,8 @@ struct Tournament<'a, T: Target + Sync> {
     parallel: bool,
     nuts: NutsConfig,
     symmetry: Option<&'a CoordinateSymmetry>,
+    /// Frozen Phase-0 scout Student-`t` references built strictly before any explorer runs.
+    scout_pilots: Vec<ScoutPilotRef>,
 }
 
 impl<T: Target + Sync> Tournament<'_, T> {
@@ -321,6 +498,7 @@ impl<T: Target + Sync> Tournament<'_, T> {
         approach_steps: usize,
         settle_steps: usize,
         follow_steps: usize,
+        scout_pilot: Option<ScoutPilotRef>,
     ) -> Option<Explorer> {
         const TEMPERED_STEPS: usize = 28;
         const MIN_MOVES: usize = 4;
@@ -384,11 +562,20 @@ impl<T: Target + Sync> Tournament<'_, T> {
             state,
             inv_mass: init_metric.inv_mass_diag().to_vec(),
             log_det_inv_mass: init_metric.log_det_inv_mass(),
+            group_draws: Vec::new(),
+            group_levels: Vec::new(),
             draws: Vec::new(),
             grads: Vec::new(),
             levels: Vec::new(),
             cuts: 0,
             starts: usize::from(idx < N_DISPERSED),
+            scout_pilot: match scout_pilot {
+                Some(p) => PilotBinding::Bound(p),
+                None => PilotBinding::Unbound,
+            },
+            align_moves: Vec::new(),
+            eval_batch_id: 0,
+            cached_mass: None,
         };
         let record_from = (approach_steps / 3).min(10);
         let _ = run_pooled_warmup_window_until(
@@ -418,44 +605,96 @@ impl<T: Target + Sync> Tournament<'_, T> {
             settle_steps,
             follow_steps,
         );
-        (explorer.state.window_moves >= MIN_MOVES && explorer.draws.len() >= MIN_MOVES)
-            .then_some(explorer)
+        // Carve a fixed pre-evaluation grouping prefix from the start of the post-approach
+        // draws so `align_chains` and `group_chains` inspect only settled draws that are
+        // strictly prior to and memory-disjoint from the evaluation draws scored by `log_mass`.
+        if explorer.draws.len() >= 2 * MIN_MOVES && explorer.draws.len() == explorer.levels.len() {
+            let prefix_len = (explorer.draws.len() / 2).clamp(MIN_MOVES, 14);
+            let eval_draws = explorer.draws.split_off(prefix_len);
+            let eval_levels = explorer.levels.split_off(prefix_len);
+            if explorer.grads.len() == prefix_len + eval_draws.len() {
+                explorer.grads = explorer.grads.split_off(prefix_len);
+            }
+            explorer.group_draws = std::mem::replace(&mut explorer.draws, eval_draws);
+            explorer.group_levels = std::mem::replace(&mut explorer.levels, eval_levels);
+        }
+        (explorer.state.window_moves >= MIN_MOVES
+            && explorer.draws.len() >= MIN_MOVES
+            && !explorer.group_draws.is_empty())
+        .then_some(explorer)
     }
 
-    /// Extend a Stage-A explorer to the full first-round draw count under its already-adapted
+    /// Extend a Stage-A explorer with a fresh post-escalation batch under its already-adapted
     /// diagonal Fisher metric when Stage A escalates to Stage B.
     fn continue_first_round(&self, explorer: &mut Explorer, steps: usize) {
+        let _ = self.continue_with_current_metric(explorer, 0, 0, steps);
+    }
+
+    /// Collect `steps` fresh draws under `explorer`'s current diagonal metric after `settle`
+    /// unrecorded transitions using a round-keyed substream (`590 + round`) so refreshed stale
+    /// members never reuse earlier RNG or evaluation draws.
+    ///
+    /// Returns `true` iff every warmup window succeeded without error, budget did not exhaust,
+    /// and at least one fresh evaluation draw was recorded.
+    fn continue_with_current_metric(
+        &self,
+        explorer: &mut Explorer,
+        round: u64,
+        settle: usize,
+        steps: usize,
+    ) -> bool {
         if steps == 0 {
-            return;
+            return !explorer.draws.is_empty();
         }
         let guard = self.guard();
         let mut eval = CascadeTargetEval::new(&guard, None, &[]);
         let metric = LowRankDiagMetric::diagonal(&explorer.inv_mass);
         explorer.state.reset_adapter_after_reparam();
-        let _ = run_pooled_warmup_window_until(
-            &mut explorer.state,
-            &mut eval,
-            &metric,
-            0,
-            steps,
-            0,
-            steps,
-            0,
-            mix(self.seed, 590, explorer.lane),
-            &self.nuts,
-            |_, _| {},
-            || guard.exhausted(),
-        );
-        let (draws, grads) = explorer.state.adapter_histories();
-        let lp_hist = explorer.state.adapter_lp_hist();
-        if lp_hist.len() == draws.len() {
-            explorer.levels.extend_from_slice(lp_hist);
-        } else {
-            let levels = draws.iter().map(|x| guard.log_density(x));
-            explorer.levels.extend(levels);
+        let mut from = 0;
+        while from < settle + steps {
+            let to = if from < settle {
+                settle
+            } else {
+                (from + WINDOW_STEPS).min(settle + steps)
+            };
+            let record_from = if from < settle { to } else { from };
+            if run_pooled_warmup_window_until(
+                &mut explorer.state,
+                &mut eval,
+                &metric,
+                from,
+                to,
+                record_from,
+                to,
+                0,
+                mix(self.seed, 590 + round, explorer.lane),
+                &self.nuts,
+                |_, _| {},
+                || guard.exhausted(),
+            )
+            .is_err()
+            {
+                return false;
+            }
+            let (draws, grads) = explorer.state.adapter_histories();
+            let lp_hist = explorer.state.adapter_lp_hist();
+            if lp_hist.len() == draws.len() {
+                explorer.levels.extend_from_slice(lp_hist);
+            } else {
+                let levels = draws.iter().map(|x| guard.log_density(x));
+                explorer.levels.extend(levels);
+            }
+            explorer.draws.extend_from_slice(draws);
+            explorer.grads.extend_from_slice(grads);
+            if guard.exhausted() {
+                return false;
+            }
+            if to < settle + steps {
+                explorer.state.reset_adapter_after_reparam();
+            }
+            from = to;
         }
-        explorer.draws.extend_from_slice(draws);
-        explorer.grads.extend_from_slice(grads);
+        !explorer.draws.is_empty() && explorer.draws.len() == explorer.levels.len()
     }
 
     /// Add `steps` draws under `metric`, after `settle` steps that adapt the step size to it.
@@ -533,55 +772,202 @@ impl<T: Target + Sync> Tournament<'_, T> {
     }
 
     /// Drop the draws that an explorer made before it settled.
+    fn drop_burn_in_one(&self, explorer: &mut Explorer) {
+        let (from, cuts) = settled_from(&explorer.levels, self.target.dim());
+        explorer.draws.drain(..from);
+        explorer.grads.drain(..from);
+        explorer.levels.drain(..from);
+        explorer.cuts += cuts;
+    }
+
+    /// Drop the draws that explorers made before they settled.
     fn drop_burn_in(&self, explorers: &mut [Explorer]) {
         for explorer in explorers {
-            let (from, cuts) = settled_from(&explorer.levels, self.target.dim());
-            explorer.draws.drain(..from);
-            explorer.grads.drain(..from);
-            explorer.levels.drain(..from);
-            explorer.cuts += cuts;
+            self.drop_burn_in_one(explorer);
         }
     }
 
-    /// Move explorers of copies of one basin into the same copy.
+    /// Move explorers of copies of one basin into the same copy, using strictly pre-evaluation
+    /// `group_draws` so symmetry alignment never snoops evaluation draws.
     fn align(&self, explorers: &mut [Explorer]) {
         let Some(symmetry) = self.symmetry else {
             return;
         };
         let guard = self.guard();
-        let chains: Vec<&[Vec<f64>]> = explorers.iter().map(|e| e.draws.as_slice()).collect();
+        let chains: Vec<&[Vec<f64>]> = explorers.iter().map(|e| e.group_draws.as_slice()).collect();
         let moves = align_chains(&chains, symmetry, |x| guard.log_density(x));
         for (explorer, g) in explorers.iter_mut().zip(moves) {
             let Some(g) = g else { continue };
             explorer.state.map_coordinates(|x| g.apply(x));
-            for x in explorer.draws.iter_mut().chain(&mut explorer.grads) {
+            for x in explorer
+                .group_draws
+                .iter_mut()
+                .chain(&mut explorer.draws)
+                .chain(&mut explorer.grads)
+            {
                 *x = g.apply(x);
             }
             explorer.inv_mass = g.permute(&explorer.inv_mass);
+            if let PilotBinding::Bound(pilot) = &mut explorer.scout_pilot
+                && !pilot.apply_symmetry(&g)
+            {
+                explorer.scout_pilot = PilotBinding::FailedAlignment;
+            }
+            explorer.align_moves.push(g);
         }
     }
 
-    /// Group explorers by basin and weigh each one, with all its copies.
+    /// Select the nearest frozen Phase-0 scout Student-`t` reference for a single-explorer basin,
+    /// applying exact linear equivariance (`P L Lᵀ Pᵀ`) under that explorer's cumulative alignment
+    /// moves. Fails closed (`None` -> `upper = f64::INFINITY`) with zero diagonal fallback if the
+    /// transformed Cholesky fails numerically.
+    /// Returns `(pilot, n_pilot_choices)` for exact Bonferroni union bounding across `scout_pilots`.
+    fn match_scout_pilot(&self, explorer: &Explorer) -> Option<(ScoutPilotRef, usize)> {
+        match &explorer.scout_pilot {
+            PilotBinding::Bound(pilot) => return Some((pilot.clone(), 1)),
+            PilotBinding::FailedAlignment => return None,
+            PilotBinding::Unbound => {}
+        }
+        if self.scout_pilots.is_empty() {
+            return None;
+        }
+        let c = centre(&explorer.group_draws);
+        let mut best_idx: Option<(f64, usize)> = None;
+        for (idx, base) in self.scout_pilots.iter().enumerate() {
+            let mut mean = base.mean.clone();
+            for g in &explorer.align_moves {
+                mean = g.apply(&mean);
+            }
+            let dist_sq: f64 = c.iter().zip(&mean).map(|(a, b)| (a - b) * (a - b)).sum();
+            if dist_sq.is_finite() && best_idx.as_ref().is_none_or(|(d, _)| dist_sq < *d) {
+                best_idx = Some((dist_sq, idx));
+            }
+        }
+        let (_, idx) = best_idx?;
+        let mut candidate = self.scout_pilots[idx].clone();
+        for g in &explorer.align_moves {
+            if !candidate.apply_symmetry(g) {
+                return None;
+            }
+        }
+        Some((candidate, self.scout_pilots.len()))
+    }
+
+    /// Group explorers by basin using strictly pre-evaluation `group_draws` and weigh each basin
+    /// on strictly post-grouping evaluation draws, with all its copies.
     ///
-    /// `None` if the budget ran out before they were grouped: without a density, every explorer
-    /// seems to be in a basin of its own. If it runs out later, some basins have no mass.
-    fn weigh(&self, explorers: &[Explorer], round: u64) -> Option<Vec<Basin>> {
+    /// Cache reuse requires **exact sorted lane-set equality** across all members of a regrouped
+    /// basin AND `cached.n_basins >= n_basins` (so a split that increases `n_basins` never reuses
+    /// a looser Bonferroni bound). If any member in a non-cached group still holds already-weighed
+    /// draws (`cached_mass.is_some()`), it promotes those draws into `group_draws`, collects a
+    /// fresh post-`SETTLE_STEPS` evaluation batch, and trims burn-in before `log_mass` runs.
+    ///
+    /// Returns `(basins, refresh_evals)` where `refresh_evals` counts transition evaluations spent
+    /// refreshing stale members (charged to exploration accounting, not `weigh_evals`).
+    ///
+    /// `None` if the budget ran out before they were grouped or if any stale refresh errored or
+    /// yielded empty evaluation draws.
+    fn weigh(&self, explorers: &mut [Explorer], round: u64) -> Option<(Vec<Basin>, u64)> {
         let guard = self.guard();
-        let chains: Vec<Chain<'_>> = explorers.iter().map(Explorer::chain).collect();
-        let groups = group_chains(&chains, |x| guard.log_density(x));
+        let group_input: Vec<Chain<'_>> = explorers.iter().map(Explorer::group_chain).collect();
+        let groups = group_chains(&group_input, |x| guard.log_density(x));
         if guard.exhausted() {
             return None;
         }
+        // Release the grouping guard's pre-reserved budget lease before opening per-basin guards.
+        drop(guard);
         let n = groups.iter().max().map_or(0, |g| g + 1);
         let mut basins: Vec<Basin> = vec![Basin::default(); n];
         for (explorer, g) in groups.into_iter().enumerate() {
             basins[g].members.push(explorer);
         }
+        let mut refresh_evals = 0_u64;
         if n > 1 {
+            // Compute exact sorted lane sets and check strict cache equality + Bonferroni level
+            // (`cached.n_basins >= n`) for every group.
+            let group_lanes: Vec<Vec<u64>> = basins
+                .iter()
+                .map(|b| {
+                    let mut lanes: Vec<u64> =
+                        b.members.iter().map(|&i| explorers[i].lane).collect();
+                    lanes.sort_unstable();
+                    lanes
+                })
+                .collect();
+            let cached_hits: Vec<Option<Option<LogMass>>> = basins
+                .iter()
+                .zip(&group_lanes)
+                .map(|(b, lanes)| {
+                    let first = explorers[b.members[0]].cached_mass.as_ref()?;
+                    if first.lanes != *lanes || first.n_basins < n {
+                        return None;
+                    }
+                    b.members
+                        .iter()
+                        .all(|&i| explorers[i].cached_mass.as_ref() == Some(first))
+                        .then_some(first.mass)
+                })
+                .collect();
+
+            // Refresh any stale member (`cached_mass.is_some()`) inside a non-cached group so
+            // previously weighed evaluation draws are NEVER re-evaluated in `log_mass`.
+            let mut needs_refresh = vec![false; explorers.len()];
+            for (g, basin) in basins.iter().enumerate() {
+                if cached_hits[g].is_some() {
+                    continue;
+                }
+                for &i in &basin.members {
+                    if explorers[i].cached_mass.is_some() {
+                        needs_refresh[i] = true;
+                    }
+                }
+            }
+            if needs_refresh.iter().any(|&flag| flag) {
+                let before_refresh = self.budget.used();
+                let refresh_failed = std::sync::atomic::AtomicBool::new(false);
+                let refresh_one = |idx: usize, explorer: &mut Explorer| {
+                    if !needs_refresh[idx] {
+                        return;
+                    }
+                    let fresh_steps = explorer.draws.len().max(SCREEN_FOLLOW_STEPS);
+                    explorer.promote_draws_to_group_prefix();
+                    let ok = self.continue_with_current_metric(
+                        explorer,
+                        round + 1,
+                        SETTLE_STEPS,
+                        fresh_steps,
+                    );
+                    if ok {
+                        self.drop_burn_in_one(explorer);
+                    }
+                    if !ok || explorer.draws.is_empty() {
+                        refresh_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                };
+                if self.parallel {
+                    par_for_each_mut(explorers, refresh_one);
+                } else {
+                    for (idx, explorer) in explorers.iter_mut().enumerate() {
+                        refresh_one(idx, explorer);
+                    }
+                }
+                refresh_evals = self.budget.used().saturating_sub(before_refresh);
+                if self.spent() || refresh_failed.load(std::sync::atomic::Ordering::Relaxed) {
+                    return None;
+                }
+            }
+
             let masses = self.map(n, |g| {
+                if let Some(cached) = cached_hits[g] {
+                    return cached;
+                }
+                let members = &basins[g].members;
+                if members.iter().any(|&i| explorers[i].draws.is_empty()) {
+                    return None;
+                }
                 let guard = self.guard();
-                let members = basins[g].members.iter();
-                let chains: Vec<Chain<'_>> = members.map(|&i| explorers[i].chain()).collect();
+                let chains: Vec<Chain<'_>> =
+                    members.iter().map(|&i| explorers[i].chain()).collect();
                 let mut rng = sampling::stream(
                     self.seed,
                     PhaseDomain::Pilot,
@@ -589,23 +975,56 @@ impl<T: Target + Sync> Tournament<'_, T> {
                     StreamTag::Proposal,
                     round,
                 );
-                let mut mass = log_mass(&chains, n, |x| guard.log_density(x), &mut rng)?;
+                let mut mass = if chains.len() == 1
+                    && let Some((pilot, n_choices)) = self.match_scout_pilot(&explorers[members[0]])
+                {
+                    // Single explorer: weigh against a prior-phase frozen Phase-0 scout
+                    // Student-t reference (`pilotFrozen_from_prod_evalue`) with an exact
+                    // Bonferroni union bound over `n_choices` pre-frozen references.
+                    log_mass_frozen_t_pilot(
+                        &pilot.mean,
+                        &pilot.chol,
+                        MAX_REFERENCE_DOF,
+                        &chains,
+                        n,
+                        n_choices,
+                        |x| guard.log_density(x),
+                        &mut rng,
+                    )?
+                } else {
+                    log_mass(&chains, n, |x| guard.log_density(x), &mut rng)?
+                };
                 if let Some(symmetry) = self.symmetry {
                     // How many copies there are is an estimate, that there are no more than
                     // symmetries is not. The lower bound is one on the whole posterior, copies
                     // included, and must not be raised (`drop_orbit`, `lower_shift_unsound`).
-                    let at = centre(chains[0].draws);
+                    let at = centre(&explorers[members[0]].group_draws);
                     mass.value +=
                         symmetry.ln_copies(&at, |g| keeps_basin(g, &at, |x| guard.log_density(x)));
                     mass.upper += symmetry.ln_order();
                 }
                 (!guard.exhausted()).then_some(mass)
             });
-            for (basin, mass) in basins.iter_mut().zip(masses) {
+            for (((basin, mass), lanes), cached_hit) in basins
+                .iter_mut()
+                .zip(masses)
+                .zip(group_lanes)
+                .zip(cached_hits)
+            {
                 basin.mass = mass;
+                if cached_hit.is_none() {
+                    let entry = CachedBasinMass {
+                        lanes,
+                        n_basins: n,
+                        mass,
+                    };
+                    for &i in &basin.members {
+                        explorers[i].cached_mass = Some(entry.clone());
+                    }
+                }
             }
         }
-        Some(basins)
+        Some((basins, refresh_evals))
     }
 }
 
@@ -672,6 +1091,14 @@ pub(super) fn explore_basins<T: Target + Sync>(
     symmetry: Option<&CoordinateSymmetry>,
 ) -> (Option<BasinStarts>, BasinReport) {
     let d = target.dim();
+    let scouted = &scouted[..scouted.len().min(MAX_SCOUTED)];
+    let scout_pilots: Vec<ScoutPilotRef> = scouted
+        .iter()
+        .filter_map(|b| {
+            let clamped = clamp_relative_scales(&b.diag_scale);
+            ScoutPilotRef::from_scouted(b, &clamped)
+        })
+        .collect();
     let run = Tournament {
         target,
         seed,
@@ -688,8 +1115,8 @@ pub(super) fn explore_basins<T: Target + Sync>(
             ..NutsConfig::default()
         },
         symmetry,
+        scout_pilots,
     };
-    let scouted = &scouted[..scouted.len().min(MAX_SCOUTED)];
     let base_scales = scouted
         .first()
         .map(|b| clamp_relative_scales(&b.diag_scale));
@@ -742,11 +1169,13 @@ pub(super) fn explore_basins<T: Target + Sync>(
                 approach_steps,
                 settle_steps,
                 follow_steps,
+                None,
             )
         } else {
             let b = scouted[idx - N_DISPERSED];
             let clamped = clamp_relative_scales(&b.diag_scale);
             let local_metric = LowRankDiagMetric::from_diag_scales(&clamped);
+            let scout_pilot = ScoutPilotRef::from_scouted(b, &clamped);
             let position = (0..d)
                 .map(|j| b.mode[j] + 0.5 * clamped[j] * rng.normal_f64())
                 .collect();
@@ -759,6 +1188,7 @@ pub(super) fn explore_basins<T: Target + Sync>(
                 approach_steps,
                 settle_steps,
                 follow_steps,
+                scout_pilot,
             )
         }
     };
@@ -800,11 +1230,15 @@ pub(super) fn explore_basins<T: Target + Sync>(
         }
         let explored_a = budget.used();
         run.align(&mut explorers);
-        let Some(screen_basins) = run.weigh(&explorers, 0) else {
+        let Some((screen_basins, refresh_a)) = run.weigh(&mut explorers, 0) else {
             report.cut_short = true;
             return (None, report);
         };
-        let weigh_a = budget.used().saturating_sub(explored_a);
+        let weigh_a = budget
+            .used()
+            .saturating_sub(explored_a)
+            .saturating_sub(refresh_a);
+        let explore_a = explored_a.saturating_sub(before).saturating_add(refresh_a);
 
         let screen_masses: Vec<Option<LogMass>> = screen_basins.iter().map(|b| b.mass).collect();
         let screen_out = negligible(&screen_masses);
@@ -820,12 +1254,15 @@ pub(super) fn explore_basins<T: Target + Sync>(
             .zip(&screen_out)
             .filter_map(|(b, out)| (!out).then_some(b))
             .collect();
-        let n_dispersed_moved: usize = explorers.iter().map(|e| e.starts).sum();
+        let n_dispersed_surviving: usize = screen_surviving
+            .iter()
+            .map(|b| starts_in(&explorers, b))
+            .sum();
 
-        if screen_surviving.len() <= 1 && n_dispersed_moved >= 2 && !run.spent() {
+        if screen_surviving.len() <= 1 && n_dispersed_surviving >= 2 && !run.spent() {
             report
                 .rounds
-                .push(Round::new(&screen_basins, explored_a - before, weigh_a));
+                .push(Round::new(&screen_basins, explore_a, weigh_a));
             report.runner_up_gap = gap_to_runner_up(&screen_masses);
             report.screened = true;
             let mut starts_by_basin = screen_dropped.clone();
@@ -839,19 +1276,22 @@ pub(super) fn explore_basins<T: Target + Sync>(
         if run.spent() {
             report
                 .rounds
-                .push(Round::new(&screen_basins, explored_a - before, weigh_a));
+                .push(Round::new(&screen_basins, explore_a, weigh_a));
             (explorers, screen_basins)
         } else {
-            // Escalate unconditionally to the full explorer fleet: top up Stage-A explorers to
-            // `FIRST_ROUND_STEPS` and launch the remaining dispersed starts.
-            let extra_steps = full_follow.saturating_sub(SCREEN_FOLLOW_STEPS);
+            // Escalate unconditionally to the full explorer fleet: promote Stage-A evaluation
+            // draws into `group_draws` and collect a fresh post-escalation evaluation batch so
+            // draws that decided escalation are never reused in Stage-B `weigh`.
+            let fresh_steps = full_follow.saturating_sub(14).max(SCREEN_FOLLOW_STEPS / 2);
+            let top_up = |e: &mut Explorer| {
+                e.promote_draws_to_group_prefix();
+                run.continue_first_round(e, fresh_steps);
+            };
             if parallel {
-                par_for_each_mut(&mut explorers, |_, e| {
-                    run.continue_first_round(e, extra_steps);
-                });
+                par_for_each_mut(&mut explorers, |_, e| top_up(e));
             } else {
                 for e in &mut explorers {
-                    run.continue_first_round(e, extra_steps);
+                    top_up(e);
                 }
             }
             let stage_b = run.map(stage_b.len(), |i| {
@@ -861,14 +1301,20 @@ pub(super) fn explore_basins<T: Target + Sync>(
             report.n_explorers = N_DISPERSED + scouted.len();
             let explored_b = budget.used();
             run.align(&mut explorers);
-            let Some(basins) = run.weigh(&explorers, 0) else {
+            let Some((basins, refresh_b)) = run.weigh(&mut explorers, 0) else {
                 report.cut_short = true;
                 return (None, report);
             };
-            let weigh_b = budget.used().saturating_sub(explored_b);
+            let weigh_b = budget
+                .used()
+                .saturating_sub(explored_b)
+                .saturating_sub(refresh_b);
             report.rounds.push(Round::new(
                 &basins,
-                explored_b.saturating_sub(before).saturating_sub(weigh_a),
+                explored_b
+                    .saturating_sub(before)
+                    .saturating_sub(weigh_a)
+                    .saturating_add(refresh_b),
                 weigh_a + weigh_b,
             ));
             (explorers, basins)
@@ -886,14 +1332,19 @@ pub(super) fn explore_basins<T: Target + Sync>(
         }
         let explored = budget.used();
         run.align(&mut explorers);
-        let Some(basins) = run.weigh(&explorers, 0) else {
+        let Some((basins, refresh_evals)) = run.weigh(&mut explorers, 0) else {
             report.cut_short = true;
             return (None, report);
         };
         report.rounds.push(Round::new(
             &basins,
-            explored - before,
-            budget.used() - explored,
+            explored
+                .saturating_sub(before)
+                .saturating_add(refresh_evals),
+            budget
+                .used()
+                .saturating_sub(explored)
+                .saturating_sub(refresh_evals),
         ));
         (explorers, basins)
     };
@@ -958,18 +1409,14 @@ pub(super) fn explore_basins<T: Target + Sync>(
             for spare in members.split_off(members.len().min(EXPLORERS_PER_BASIN)) {
                 members[0].starts += spare.starts;
             }
-            if round == 1 {
-                // Those of the first round may still be on their way into the typical set.
-                for e in &mut members {
-                    e.forget_draws();
-                }
+            // Promote the prior round's evaluation draws into `group_draws` on EVERY round
+            // `round >= 1` before collecting a fresh post-metric-refit, post-settling evaluation
+            // batch (zero reuse of draws that fitted the pooled metric or decided continuation).
+            for e in &mut members {
+                e.promote_draws_to_group_prefix();
             }
             let wanted = draws_to_weigh(d, members.len()) << (round - 1);
-            let have: usize = members.iter().map(|e| e.draws.len()).sum();
-            let steps = wanted
-                .saturating_sub(have)
-                .max(wanted / 4)
-                .div_ceil(members.len());
+            let steps = wanted.div_ceil(members.len());
             jobs.extend(members.into_iter().map(|e| (e, metric.clone(), steps)));
         }
         let extend = |lane: usize, job: &mut (Explorer, LowRankDiagMetric, usize)| {
@@ -994,23 +1441,31 @@ pub(super) fn explore_basins<T: Target + Sync>(
             report.cut_short = true;
             return (last_complete, report);
         }
-        explorers = jobs.into_iter().map(|(e, _, _)| e).chain(rest).collect();
-        explorers.retain(|e| !e.draws.is_empty());
+        let mut refreshed: Vec<Explorer> = jobs.into_iter().map(|(e, _, _)| e).collect();
+        refreshed.retain(|e| !e.draws.is_empty());
+        let explored = budget.used();
+        // Only trim burn-in on newly refreshed explorers; unchanged `rest` explorers keep their
+        // already-weighed draws untouched and reuse their cached `LogMass`.
+        run.drop_burn_in(&mut refreshed);
+        explorers = refreshed.into_iter().chain(rest).collect();
         if explorers.is_empty() {
             return (None, report);
         }
-        let explored = budget.used();
-        run.drop_burn_in(&mut explorers);
         run.align(&mut explorers);
-        let Some(weighed) = run.weigh(&explorers, round as u64) else {
+        let Some((weighed, refresh_evals)) = run.weigh(&mut explorers, round as u64) else {
             report.cut_short = true;
             return (last_complete, report);
         };
         basins = weighed;
         report.rounds.push(Round::new(
             &basins,
-            explored - before,
-            budget.used() - explored,
+            explored
+                .saturating_sub(before)
+                .saturating_add(refresh_evals),
+            budget
+                .used()
+                .saturating_sub(explored)
+                .saturating_sub(refresh_evals),
         ));
     }
 
@@ -1051,13 +1506,27 @@ fn starts<T: Target + Sync>(
     let mut in_basin = vec![0_usize; basins.len()];
     let positions: Vec<Vec<f64>> = assigned
         .iter()
-        .map(|&g| {
+        .filter_map(|&g| {
             let members = &basins[g].members;
+            if members.is_empty() {
+                return None;
+            }
             let nth = in_basin[g];
             in_basin[g] += 1;
-            let draws = &explorers[members[nth % members.len()]].draws;
+            let member = members
+                .iter()
+                .cycle()
+                .skip(nth % members.len())
+                .take(members.len())
+                .map(|&idx| &explorers[idx])
+                .find(|e| !e.draws.is_empty() || !e.group_draws.is_empty())?;
+            let draws = if !member.draws.is_empty() {
+                &member.draws
+            } else {
+                &member.group_draws
+            };
             let back = (nth / members.len()) * (draws.len() / 4).max(1);
-            draws[(draws.len() - 1).saturating_sub(back)].clone()
+            draws.get((draws.len() - 1).saturating_sub(back)).cloned()
         })
         .collect();
     let empty = in_basin.iter().filter(|n| **n == 0).count();
@@ -1137,13 +1606,30 @@ pub(super) fn rescue_plan(
             Some(_) => Vec::new(),
         })
         .collect();
-    let chain = |i: usize| Chain {
-        draws: draws(i),
-        levels: &levels[i],
-        cuts: 0,
+    // Separate each chain's warmup history into a fixed pre-evaluation grouping prefix and a
+    // strictly disjoint post-grouping evaluation suffix so `group_chains` never snoops the draws
+    // scored by `log_mass`.
+    let split_idx = |len: usize| -> usize { (len / 4).clamp(1, 32).min(len) };
+    let group_chain = |i: usize| {
+        let d = draws(i);
+        let k = split_idx(d.len());
+        Chain {
+            draws: &d[..k],
+            levels: &levels[i][..k],
+            cuts: 0,
+        }
     };
-    let chains: Vec<Chain<'_>> = moving.iter().map(|&i| chain(i)).collect();
-    let groups = group_chains(&chains, &mut log_density);
+    let eval_chain = |i: usize| {
+        let d = draws(i);
+        let k = split_idx(d.len());
+        Chain {
+            draws: &d[k..],
+            levels: &levels[i][k..],
+            cuts: 0,
+        }
+    };
+    let group_chains_input: Vec<Chain<'_>> = moving.iter().map(|&i| group_chain(i)).collect();
+    let groups = group_chains(&group_chains_input, &mut log_density);
     let n = groups.iter().max().map_or(0, |g| g + 1);
     if n < 2 {
         return plan;
@@ -1157,7 +1643,7 @@ pub(super) fn rescue_plan(
     };
     let masses: Vec<Option<LogMass>> = (0..n)
         .map(|g| {
-            let chains: Vec<Chain<'_>> = members(g).into_iter().map(chain).collect();
+            let chains: Vec<Chain<'_>> = members(g).into_iter().map(eval_chain).collect();
             let mut rng = sampling::stream(
                 seed,
                 PhaseDomain::Pilot,
@@ -1529,8 +2015,15 @@ mod tests {
                 distance: 16.0,
             };
             let [ridge, round] = target.scouted().map(|b| b.mode);
-            let states = chains(&target, &[round.clone(), ridge, round], 200);
+            // Two independent chains in the trap basin satisfy `splitChainCrossFit_from_prod_evalue`,
+            // so `rescue_plan` rescues them iff the trap is provably negligible.
+            let states = chains(
+                &target,
+                &[round.clone(), ridge.clone(), ridge.clone(), round.clone()],
+                200,
+            );
             assert!(!target.in_round_basin(&states[1].theta));
+            assert!(!target.in_round_basin(&states[2].theta));
             let unit = LowRankDiagMetric::diagonal(&[1.0; 4]);
             let plan = rescue_plan(
                 &states,
@@ -1541,8 +2034,9 @@ mod tests {
                 |x| target.log_density(x),
                 || false,
             );
-            assert!(plan[0].is_none() && plan[2].is_none());
+            assert!(plan[0].is_none() && plan[3].is_none());
             assert_eq!(plan[1].is_some(), moved, "gap {gap}");
+            assert_eq!(plan[2].is_some(), moved, "gap {gap}");
             // Without a budget to weigh basins, the density reads as zero and proves nothing.
             let spent = rescue_plan(
                 &states,
@@ -1554,10 +2048,30 @@ mod tests {
                 || true,
             );
             assert!(spent.iter().all(Option::is_none));
-            if let Some((donor, x)) = &plan[1] {
-                assert_ne!(*donor, 1);
-                assert!(target.in_round_basin(x));
+            for idx in [1, 2] {
+                if let Some((donor, x)) = &plan[idx] {
+                    assert!(*donor == 0 || *donor == 3);
+                    assert!(target.in_round_basin(x));
+                }
             }
+
+            // A single uncertified chain alone in the trap (no independent pilot) must NEVER
+            // certify `negligible()`, even at `gap = 60.0`.
+            let single_states = chains(&target, &[round.clone(), ridge, round], 200);
+            assert!(!target.in_round_basin(&single_states[1].theta));
+            let single_plan = rescue_plan(
+                &single_states,
+                &unit,
+                1,
+                1,
+                0.0,
+                |x| target.log_density(x),
+                || false,
+            );
+            assert!(
+                single_plan.iter().all(Option::is_none),
+                "single uncertified chain in rescue_plan must never be dropped: {single_plan:?}"
+            );
         }
     }
 
@@ -1680,6 +2194,524 @@ mod tests {
         assert!(
             (1..=3).contains(&round_count),
             "expected both basins populated, got {round_count} of 4"
+        );
+    }
+
+    /// Regression test for Astra R2 P1 #1: aligning a pre-frozen Phase-0 `ScoutPilotRef` under a
+    /// coordinate `SignedPermutation` preserves exact linear equivariance (`P L Lᵀ Pᵀ`) with zero
+    /// data-dependent diagonal fallback, and fails closed (`false` / `None` -> `upper = +inf`) if
+    /// the transformed Cholesky fails numerically.
+    #[test]
+    fn scout_pilot_alignment_preserves_equivariance_and_fails_closed() {
+        use numenomics_core::rng::Substream;
+        let d = 4;
+        // Discover the full signed-permutation group B_4 on the isotropic standard Gaussian.
+        let mut sym_rng = Substream::new(42, PhaseDomain::Pilot, 0, 0);
+        let sym = CoordinateSymmetry::find(
+            d,
+            &[],
+            |x, g| {
+                for (gi, &xi) in g.iter_mut().zip(x) {
+                    *gi = -xi;
+                }
+                -0.5 * simd::dot(x, x)
+            },
+            &mut sym_rng,
+        )
+        .expect("discover B_4 symmetry");
+        let elements = sym.elements(512).expect("B_4 elements (|B_4| = 384)");
+        // Pick a non-trivial move that both permutes coordinates and flips signs.
+        let probe = vec![1.0, 2.0, 3.0, 4.0];
+        let g = elements
+            .into_iter()
+            .find(|m| {
+                let y = m.apply(&probe);
+                y.iter().any(|&v| v < 0.0)
+                    && y.iter()
+                        .zip(&probe)
+                        .any(|(&yi, &pi)| (yi.abs() - pi.abs()).abs() > 0.5)
+            })
+            .expect("non-trivial signed permutation");
+
+        // Build a correlated SPD covariance `Sigma = I + 10 * v v^T` with non-zero mean.
+        let v = [1.0_f64, -0.5, 0.75, -1.25];
+        let mut cov = vec![0.0_f64; d * d];
+        for i in 0..d {
+            for j in 0..d {
+                cov[i * d + j] = 10.0 * v[i] * v[j] + if i == j { 1.0 } else { 0.0 };
+            }
+        }
+        let mut chol = cov.clone();
+        numenomics_ir::linalg::cholesky_f64(&mut chol, d).expect("SPD");
+        let mean = vec![0.7, -1.3, 2.1, -0.4];
+        let mut aligned = ScoutPilotRef {
+            mean: mean.clone(),
+            chol: chol.clone(),
+        };
+        assert!(
+            aligned.apply_symmetry(&g),
+            "exact SPD signed-permutation alignment must succeed"
+        );
+        assert_eq!(aligned.mean, g.apply(&mean));
+
+        // Verify exact equivariance of quadratic form:
+        // `(g(x) - g(mean))^T (L' L'^T)^{-1} (g(x) - g(mean)) == (x - mean)^T (L L^T)^{-1} (x - mean)`.
+        for x in [
+            vec![1.5, -0.2, 0.9, 1.1],
+            vec![-2.0, 0.5, -1.0, 3.0],
+            vec![0.1, 0.2, 0.3, 0.4],
+        ] {
+            let mut z_orig: Vec<f64> = x.iter().zip(&mean).map(|(a, b)| a - b).collect();
+            crate::linalg::solve_lower(&chol, d, &mut z_orig);
+            let gx = g.apply(&x);
+            let mut z_moved: Vec<f64> = gx.iter().zip(&aligned.mean).map(|(a, b)| a - b).collect();
+            crate::linalg::solve_lower(&aligned.chol, d, &mut z_moved);
+            let q_orig = simd::dot(&z_orig, &z_orig);
+            let q_moved = simd::dot(&z_moved, &z_moved);
+            assert!(
+                (q_orig - q_moved).abs() < 1e-11 * (1.0 + q_orig.abs()),
+                "equivariance violated: orig={q_orig} vs moved={q_moved}"
+            );
+        }
+
+        // Fail-closed check: a numerically singular Cholesky MUST return `false` instead of
+        // silently substituting a diagonal fallback, and a failed binding / candidate must make
+        // `match_scout_pilot` return `None` (so single-chain weighing yields `upper = +inf`).
+        let mut singular_chol = vec![0.0_f64; d * d];
+        singular_chol[0] = 1.0; // rank-1 -> Cholesky fails
+        let mut singular = ScoutPilotRef {
+            mean: mean.clone(),
+            chol: singular_chol,
+        };
+        assert!(
+            !singular.apply_symmetry(&g),
+            "singular scout pilot must fail closed instead of falling back to diagonal"
+        );
+        // Unchanged on failure.
+        assert_eq!(singular.mean, mean);
+
+        let target = RidgeTrap {
+            d,
+            c: 1.0,
+            gap: 40.0,
+            distance: 12.0,
+        };
+        let budget = EvalBudget::new(u64::MAX);
+        let run = Tournament {
+            target: &target,
+            seed: 9,
+            budget: &budget,
+            window: WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            },
+            parallel: false,
+            nuts: NutsConfig::default(),
+            symmetry: None,
+            scout_pilots: vec![singular.clone()],
+        };
+        let unit = LowRankDiagMetric::diagonal(&vec![1.0; d]);
+        let mut explorer = run
+            .start(0, mean.clone(), false, &unit, false, 16, 4, 16, None)
+            .expect("explorer");
+        explorer.align_moves.push(g.clone());
+        assert!(
+            run.match_scout_pilot(&explorer).is_none(),
+            "dispersed explorer matching singular aligned pilot must fail closed"
+        );
+        explorer.scout_pilot = PilotBinding::FailedAlignment;
+        assert!(
+            run.match_scout_pilot(&explorer).is_none(),
+            "FailedAlignment binding must fail closed instead of matching scout_pilots"
+        );
+    }
+
+    /// Regression test for Astra R2 P1 #2: Stage A→B escalation and multi-round (`round = 1, 2`)
+    /// metric refitting must promote prior evaluation draws into `group_draws`, clear `draws`, and
+    /// collect strictly fresh post-selection evaluation draws before calling `weigh` (zero reuse).
+    #[test]
+    fn stage_escalation_and_multi_round_refit_never_reuse_evaluation_draws() {
+        let target = RidgeTrap {
+            d: 6,
+            c: 4.0,
+            gap: 0.0,
+            distance: 12.0,
+        };
+        let budget = EvalBudget::new(u64::MAX);
+        let run = Tournament {
+            target: &target,
+            seed: 17,
+            budget: &budget,
+            window: WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            },
+            parallel: false,
+            nuts: NutsConfig::default(),
+            symmetry: None,
+            scout_pilots: Vec::new(),
+        };
+        let unit = LowRankDiagMetric::diagonal(&vec![1.0; target.d]);
+        let [_, round_basin] = target.scouted();
+        let mut explorer = run
+            .start(
+                0,
+                round_basin.mode.clone(),
+                false,
+                &unit,
+                false,
+                SCREEN_APPROACH_STEPS,
+                SCREEN_SETTLE_STEPS,
+                SCREEN_FOLLOW_STEPS,
+                None,
+            )
+            .expect("stage A explorer");
+
+        let stage_a_group = explorer.group_draws.clone();
+        let stage_a_eval = explorer.draws.clone();
+        assert!(!stage_a_group.is_empty() && !stage_a_eval.is_empty());
+        assert_eq!(explorer.draws.len(), explorer.levels.len());
+        assert_eq!(explorer.draws.len(), explorer.grads.len());
+        assert_eq!(explorer.eval_batch_id, 0);
+
+        // 1. Stage A -> Stage B escalation: promote Stage-A evaluation draws and collect fresh batch.
+        explorer.promote_draws_to_group_prefix();
+        assert_eq!(explorer.group_draws, stage_a_eval);
+        assert!(explorer.draws.is_empty() && explorer.levels.is_empty());
+        assert_eq!(explorer.eval_batch_id, 1);
+        run.continue_first_round(&mut explorer, 30);
+        let stage_b_eval = explorer.draws.clone();
+        assert_eq!(stage_b_eval.len(), 30);
+        assert_eq!(explorer.draws.len(), explorer.levels.len());
+        assert_eq!(explorer.draws.len(), explorer.grads.len());
+        assert!(
+            stage_b_eval.iter().all(|x| !stage_a_eval.contains(x)),
+            "Stage B reused Stage A evaluation draws"
+        );
+
+        // 2. Round 1 metric refit: promote Stage-B draws and collect fresh Round-1 evaluation draws.
+        explorer.promote_draws_to_group_prefix();
+        assert_eq!(explorer.group_draws, stage_b_eval);
+        assert_eq!(explorer.eval_batch_id, 2);
+        run.explore(&mut explorer, 0, 1, unit.clone(), SETTLE_STEPS, 40);
+        let round1_eval = explorer.draws.clone();
+        assert_eq!(round1_eval.len(), 40);
+        assert!(
+            round1_eval.iter().all(|x| !stage_b_eval.contains(x)),
+            "Round 1 reused Stage B evaluation draws"
+        );
+
+        // 3. Round 2 metric refit: promote Round-1 draws (NOT appending onto Round 1!) and collect
+        //    strictly fresh Round-2 evaluation draws.
+        explorer.promote_draws_to_group_prefix();
+        assert_eq!(explorer.group_draws, round1_eval);
+        assert_eq!(explorer.draws.len(), 0);
+        assert_eq!(explorer.eval_batch_id, 3);
+        run.explore(&mut explorer, 0, 2, unit, SETTLE_STEPS, 40);
+        let round2_eval = explorer.draws.clone();
+        assert_eq!(round2_eval.len(), 40);
+        assert!(
+            round2_eval.iter().all(|x| !round1_eval.contains(x)),
+            "Round 2 reused Round 1 evaluation draws"
+        );
+    }
+
+    /// Regression test for Astra R3 cached-`LogMass` regrouping edge case:
+    /// 1. Splitting a cached basin into strict subsets (`{0, 1, 2}` -> `{0, 1}` + `{2}`) must
+    ///    NEVER inherit the parent basin's cached `LogMass` and must refresh stale evaluation
+    ///    draws before calling `log_mass`, while an untouched sibling basin (`{3, 4}`) preserves
+    ///    its exact cached `LogMass` without extra evaluation draws.
+    /// 2. Merging a freshly explored member into a cached `rest` basin (`{0, 1}` + fresh `3`)
+    ///    must NEVER reuse the old basin's cached `LogMass` or re-evaluate the `rest` members'
+    ///    already-weighed draws, refreshing only the stale members before calling `log_mass`.
+    #[test]
+    fn cached_mass_requires_exact_membership_and_refreshes_stale_members() {
+        let target = RidgeTrap {
+            d: 4,
+            c: 4.0,
+            gap: 0.0,
+            distance: 14.0,
+        };
+        let budget = EvalBudget::new(u64::MAX);
+        let run = Tournament {
+            target: &target,
+            seed: 23,
+            budget: &budget,
+            window: WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            },
+            parallel: false,
+            nuts: NutsConfig::default(),
+            symmetry: None,
+            scout_pilots: Vec::new(),
+        };
+        let unit = LowRankDiagMetric::diagonal(&vec![1.0; target.d]);
+        let [ridge_basin, round_basin] = target.scouted();
+        let make_explorer = |idx: usize, pos: &Vec<f64>| {
+            run.start(idx, pos.clone(), false, &unit, false, 24, 12, 40, None)
+                .expect("start explorer")
+        };
+
+        // 5 explorers: lanes 0, 1, 2 in `round`; lanes 3, 4 in `ridge`.
+        let mut explorers = vec![
+            make_explorer(0, &round_basin.mode),
+            make_explorer(1, &round_basin.mode),
+            make_explorer(2, &round_basin.mode),
+            make_explorer(3, &ridge_basin.mode),
+            make_explorer(4, &ridge_basin.mode),
+        ];
+
+        // Round 0 weigh: establishes exact cached groups `{0, 1, 2}` and `{3, 4}` at `n_basins = 2`.
+        let (b0, refresh0) = run.weigh(&mut explorers, 0).expect("round 0 weigh");
+        assert_eq!(b0.len(), 2, "expected 2 basins initially");
+        assert_eq!(refresh0, 0, "no stale refreshes in round 0");
+        let round_mass_0 = explorers[0]
+            .cached_mass
+            .as_ref()
+            .expect("cached round")
+            .clone();
+        let ridge_mass_0 = explorers[3]
+            .cached_mass
+            .as_ref()
+            .expect("cached ridge")
+            .clone();
+        assert_eq!(round_mass_0.lanes, vec![0, 1, 2]);
+        assert_eq!(round_mass_0.n_basins, 2);
+        assert_eq!(ridge_mass_0.lanes, vec![3, 4]);
+        assert_eq!(ridge_mass_0.n_basins, 2);
+        assert!(round_mass_0.mass.is_some_and(|m| m.upper.is_finite()));
+        assert!(ridge_mass_0.mass.is_some_and(|m| m.upper.is_finite()));
+
+        // Scenario A: Split `{0, 1, 2}` into `{0, 1}` and `{2}` (`n_basins` increases `2 -> 3`).
+        // Neither subset may inherit `round_mass_0`, AND untouched sibling `{3, 4}` must ALSO
+        // invalidate its `n_basins = 2` cache (looser Bonferroni bound) and refresh at `n = 3`.
+        let old_draws_0 = explorers[0].draws.clone();
+        let old_draws_1 = explorers[1].draws.clone();
+        let old_draws_2 = explorers[2].draws.clone();
+        let old_draws_3 = explorers[3].draws.clone();
+        let old_draws_4 = explorers[4].draws.clone();
+        let shifted_group = vec![vec![50.0, 50.0, 50.0, 50.0]; explorers[2].group_draws.len()];
+        let shifted_levels: Vec<f64> = shifted_group
+            .iter()
+            .map(|x| target.log_density(x))
+            .collect();
+        explorers[2].group_draws = shifted_group;
+        explorers[2].group_levels = shifted_levels;
+
+        let (b1, refresh1) = run.weigh(&mut explorers, 1).expect("round 1 split weigh");
+        assert_eq!(b1.len(), 3, "expected 3 basins after split");
+        assert!(
+            refresh1 > 0,
+            "refresh transition evals must be reported separately from weigh_evals"
+        );
+
+        let split_pair = explorers[0]
+            .cached_mass
+            .as_ref()
+            .expect("cached {0, 1}")
+            .clone();
+        let split_singleton = explorers[2]
+            .cached_mass
+            .as_ref()
+            .expect("cached {2}")
+            .clone();
+        let ridge_mass_n3 = explorers[3]
+            .cached_mass
+            .as_ref()
+            .expect("refreshed {3, 4} at n=3")
+            .clone();
+        assert_eq!(split_pair.lanes, vec![0, 1]);
+        assert_eq!(split_pair.n_basins, 3);
+        assert_eq!(split_singleton.lanes, vec![2]);
+        assert_eq!(split_singleton.n_basins, 3);
+        assert_eq!(ridge_mass_n3.lanes, vec![3, 4]);
+        assert_eq!(ridge_mass_n3.n_basins, 3);
+        assert!(
+            split_singleton
+                .mass
+                .is_some_and(|m| m.upper.is_infinite() && m.upper.is_sign_positive()),
+            "singleton split without pilot must NOT inherit parent finite upper: {split_singleton:?}"
+        );
+        for (idx, old_draws) in [
+            (0, &old_draws_0),
+            (1, &old_draws_1),
+            (2, &old_draws_2),
+            (3, &old_draws_3),
+            (4, &old_draws_4),
+        ] {
+            assert_eq!(explorers[idx].eval_batch_id, 1, "explorer {idx}");
+            assert!(
+                explorers[idx].draws.iter().all(|x| !old_draws.contains(x)),
+                "stale member {idx} draws were reused after n_basins 2->3 split"
+            );
+        }
+
+        // Scenario B: Merge fresh member 2 back into cached `{0, 1}` (`n_basins` decreases `3 -> 2`).
+        // Stale `rest` members 0 and 1 MUST refresh before weighing `{0, 1, 2}`, while untouched
+        // sibling `{3, 4}` has exact lane match AND `cached.n_basins = 3 >= 2` so it reuses its
+        // stricter cached bound with zero refreshes.
+        let rest_old_0 = explorers[0].draws.clone();
+        let rest_old_1 = explorers[1].draws.clone();
+        let ridge_draws_n3_3 = explorers[3].draws.clone();
+        let ridge_draws_n3_4 = explorers[4].draws.clone();
+        explorers[2].promote_draws_to_group_prefix();
+        explorers[2].group_draws = explorers[0].group_draws.clone();
+        explorers[2].group_levels = explorers[0].group_levels.clone();
+        run.explore(&mut explorers[2], 2, 2, unit, SETTLE_STEPS, 40);
+        let fresh_2_draws = explorers[2].draws.clone();
+        let fresh_2_batch = explorers[2].eval_batch_id;
+        assert!(explorers[2].cached_mass.is_none());
+
+        let (b2, refresh2) = run.weigh(&mut explorers, 2).expect("round 2 merge weigh");
+        assert_eq!(b2.len(), 2, "expected 2 basins after merge back");
+        assert!(refresh2 > 0, "stale rest members 0 and 1 must be refreshed");
+
+        assert_eq!(explorers[0].eval_batch_id, 2);
+        assert_eq!(explorers[1].eval_batch_id, 2);
+        assert_eq!(explorers[2].eval_batch_id, fresh_2_batch);
+        assert!(
+            explorers[0].draws.iter().all(|x| !rest_old_0.contains(x)),
+            "stale rest member 0 draws were reused after merge"
+        );
+        assert!(
+            explorers[1].draws.iter().all(|x| !rest_old_1.contains(x)),
+            "stale rest member 1 draws were reused after merge"
+        );
+        assert_eq!(explorers[2].draws, fresh_2_draws);
+        let merged_cache = explorers[0]
+            .cached_mass
+            .as_ref()
+            .expect("merged cache")
+            .clone();
+        assert_eq!(merged_cache.lanes, vec![0, 1, 2]);
+        assert_eq!(merged_cache.n_basins, 2);
+        assert_eq!(
+            explorers[2].cached_mass.as_ref().expect("lane 2 cache"),
+            &merged_cache
+        );
+        // Untouched `{3, 4}` (`n_basins = 3 >= 2`) keeps its cached mass with zero refreshes.
+        assert_eq!(explorers[3].eval_batch_id, 1);
+        assert_eq!(explorers[4].eval_batch_id, 1);
+        assert_eq!(explorers[3].draws, ridge_draws_n3_3);
+        assert_eq!(explorers[4].draws, ridge_draws_n3_4);
+        assert_eq!(
+            explorers[3].cached_mass.as_ref().expect("untouched 3"),
+            &ridge_mass_n3
+        );
+    }
+
+    /// Regression test for Astra R4 #2: failed or budget-exhausted stale refreshes must fail
+    /// closed (`weigh` returns `None`) instead of weighing empty draws, and `starts` must never
+    /// panic on unchecked indexing when an explorer has empty `draws`.
+    #[test]
+    fn failed_or_empty_refresh_fails_closed_and_starts_guards_empty_draws() {
+        let target = RidgeTrap {
+            d: 4,
+            c: 4.0,
+            gap: 0.0,
+            distance: 14.0,
+        };
+        let budget = EvalBudget::new(u64::MAX);
+        let run = Tournament {
+            target: &target,
+            seed: 29,
+            budget: &budget,
+            window: WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            },
+            parallel: false,
+            nuts: NutsConfig::default(),
+            symmetry: None,
+            scout_pilots: Vec::new(),
+        };
+        let unit = LowRankDiagMetric::diagonal(&vec![1.0; target.d]);
+        let [ridge_basin, round_basin] = target.scouted();
+        let mut explorers = vec![
+            run.start(
+                0,
+                round_basin.mode.clone(),
+                false,
+                &unit,
+                false,
+                20,
+                8,
+                28,
+                None,
+            )
+            .expect("e0"),
+            run.start(
+                1,
+                round_basin.mode.clone(),
+                false,
+                &unit,
+                false,
+                20,
+                8,
+                28,
+                None,
+            )
+            .expect("e1"),
+            run.start(
+                2,
+                ridge_basin.mode.clone(),
+                false,
+                &unit,
+                false,
+                20,
+                8,
+                28,
+                None,
+            )
+            .expect("e2"),
+        ];
+        // Establish initial cache at `n_basins = 2`.
+        let (basins0, _) = run.weigh(&mut explorers, 0).expect("initial weigh");
+        assert_eq!(basins0.len(), 2);
+
+        // Force a stale refresh (invalidate lane 0's cached lane set) under a tight budget that
+        // runs out during refresh: `weigh` MUST fail closed (`None`) instead of weighing empty
+        // draws.
+        if let Some(c) = explorers[0].cached_mass.as_mut() {
+            c.n_basins = 1; // strictly less than n=2 -> triggers stale refresh
+        }
+        let tight_stop = budget.used() + 50;
+        let tight_run = Tournament {
+            target: &target,
+            seed: 29,
+            budget: &budget,
+            window: WarmupWindow {
+                stop: tight_stop,
+                deadline: None,
+            },
+            parallel: false,
+            nuts: NutsConfig::default(),
+            symmetry: None,
+            scout_pilots: Vec::new(),
+        };
+        assert!(
+            tight_run.weigh(&mut explorers, 1).is_none(),
+            "budget-exhausted stale refresh must fail closed"
+        );
+
+        // `starts` must never panic even if an explorer's `draws` (or both `draws` and
+        // `group_draws`) are empty.
+        explorers[0].draws.clear();
+        explorers[1].draws.clear();
+        let (maybe_starts, _) = starts(&run, &explorers, &basins0, 4, true);
+        assert!(
+            maybe_starts.is_some(),
+            "starts should safely fall back to group_draws when draws is empty"
+        );
+        for e in &mut explorers {
+            e.draws.clear();
+            e.group_draws.clear();
+        }
+        let (empty_starts, _) = starts(&run, &explorers, &basins0, 4, true);
+        assert!(
+            empty_starts.is_none(),
+            "starts must return None without panicking when all draw buffers are empty"
         );
     }
 }
