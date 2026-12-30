@@ -1200,12 +1200,9 @@ struct WindowChainStat {
     evals: u64,
 }
 
-/// Mean completed warmup transitions per chain across a warmup window (`0` if empty).
-fn window_completed_per_chain(ws: &[WindowChainStat]) -> usize {
-    if ws.is_empty() {
-        return 0;
-    }
-    ws.iter().map(|w| w.stats.completed).sum::<usize>() / ws.len()
+/// Total completed warmup transitions summed across all chains in a warmup window.
+fn window_completed_transitions(ws: &[WindowChainStat]) -> usize {
+    ws.iter().map(|w| w.stats.completed).sum()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1991,8 +1988,8 @@ struct FunnelsUndone {
     windows: Vec<WindowChainStat>,
     /// Scheduled transitions per chain that the changes advanced `step_cursor` by.
     steps: usize,
-    /// Actual completed warmup transitions per chain across all re-equilibration rounds.
-    completed_steps: usize,
+    /// Actual completed warmup transitions summed across all chains and re-equilibration rounds.
+    completed_chain_transitions: usize,
     note: Option<String>,
 }
 
@@ -2046,7 +2043,7 @@ fn undo_funnels<T: Target + Sync>(
     };
     let shared = found.iter().any(|f| f.n_children() > 1);
     let mut undone: Option<FunnelsUndone> = None;
-    let mut completed_steps = 0_usize;
+    let mut completed_chain_transitions = 0_usize;
     if refit || (search_children && funnels.is_empty() && !shared) {
         // The first fit sees only what the chains reached in the original coordinates, so it is
         // followed by another.
@@ -2078,11 +2075,11 @@ fn undo_funnels<T: Target + Sync>(
             ) else {
                 break;
             };
-            completed_steps += window_completed_per_chain(&windows);
+            completed_chain_transitions += window_completed_transitions(&windows);
             undone = Some(FunnelsUndone {
                 windows,
                 steps: steps + FUNNEL_REEQUIL_STEPS,
-                completed_steps,
+                completed_chain_transitions,
                 note: Some(note),
             });
         }
@@ -2106,11 +2103,11 @@ fn undo_funnels<T: Target + Sync>(
         deadline,
         parallel,
     )?;
-    let flat_completed = window_completed_per_chain(&windows);
+    let flat_completed = window_completed_transitions(&windows);
     Some(FunnelsUndone {
         windows,
         steps: FUNNEL_REEQUIL_STEPS,
-        completed_steps: flat_completed,
+        completed_chain_transitions: flat_completed,
         note: None,
     })
 }
@@ -2655,7 +2652,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
     let warm_seed = mix(cfg.seed, 200, 0);
     let mut step_cursor = 0_usize;
-    let mut completed_warmup_transitions = 0_usize;
+    let mut total_warmup_chain_transitions = 0_usize;
     let mut n_rescues = 0_usize;
     let mut symmetry_connected = false;
     let mut stage1_metric_symmetrized = false;
@@ -2708,7 +2705,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             parallel,
         );
         step_cursor = s0;
-        completed_warmup_transitions += window_completed_per_chain(&ws0);
+        total_warmup_chain_transitions += window_completed_transitions(&ws0);
         if budget.is_aborted() {
             return aborted_output(diag);
         }
@@ -2781,7 +2778,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             parallel,
         );
         step_cursor = s1;
-        completed_warmup_transitions += window_completed_per_chain(&ws1);
+        total_warmup_chain_transitions += window_completed_transitions(&ws1);
         if budget.is_aborted() {
             return aborted_output(diag);
         }
@@ -2920,7 +2917,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     parallel,
                 );
                 step_cursor = end;
-                completed_warmup_transitions += window_completed_per_chain(&ws_rq);
+                total_warmup_chain_transitions += window_completed_transitions(&ws_rq);
                 trace::event(cfg.trace.as_ref(), "stage1_recenter", || {
                     serde_json::json!({
                         "whitened": whitened_coords.len(),
@@ -2980,7 +2977,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 if let Some((ws_cg, note)) = cg_res {
                     cg_note = Some(note);
                     step_cursor += FUNNEL_REEQUIL_STEPS;
-                    completed_warmup_transitions += window_completed_per_chain(&ws_cg);
+                    total_warmup_chain_transitions += window_completed_transitions(&ws_cg);
                     transform_installed = true;
                 }
             }
@@ -3021,7 +3018,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 });
                 if let Some(undone) = uf_res {
                     step_cursor += undone.steps;
-                    completed_warmup_transitions += undone.completed_steps;
+                    total_warmup_chain_transitions += undone.completed_chain_transitions;
                     cg_note = undone.note;
                 }
             }
@@ -3086,7 +3083,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 if let Some((ws_np, note)) = np_res {
                     cg_note = Some(note);
                     step_cursor += FUNNEL_REEQUIL_STEPS;
-                    completed_warmup_transitions += window_completed_per_chain(&ws_np);
+                    total_warmup_chain_transitions += window_completed_transitions(&ws_np);
                 }
             }
             if cfg.enable_funnel
@@ -3132,7 +3129,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 if let Some((ws_qs, note)) = qs_res {
                     cg_note = Some(note);
                     step_cursor += FUNNEL_REEQUIL_STEPS;
-                    completed_warmup_transitions += window_completed_per_chain(&ws_qs);
+                    total_warmup_chain_transitions += window_completed_transitions(&ws_qs);
                 }
             }
         }
@@ -3267,7 +3264,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 parallel,
             );
             step_cursor = probe_end;
-            completed_warmup_transitions += window_completed_per_chain(&ws2a);
+            total_warmup_chain_transitions += window_completed_transitions(&ws2a);
             if budget.is_aborted() {
                 return aborted_output(diag);
             }
@@ -3517,7 +3514,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 parallel,
             );
             step_cursor = stage2_end;
-            completed_warmup_transitions += window_completed_per_chain(&ws2b);
+            total_warmup_chain_transitions += window_completed_transitions(&ws2b);
             if budget.is_aborted() {
                 return aborted_output(diag);
             }
@@ -3628,7 +3625,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             };
             if let Some(undone) = &undone {
                 step_cursor += undone.steps;
-                completed_warmup_transitions += undone.completed_steps;
+                total_warmup_chain_transitions += undone.completed_chain_transitions;
                 cg_note = undone.note.clone().or(cg_note);
             }
             if budget.is_aborted() {
@@ -3717,7 +3714,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                         if let Some((ws_np, note)) = np_res {
                             cg_note = Some(note);
                             step_cursor += FUNNEL_REEQUIL_STEPS;
-                            completed_warmup_transitions += window_completed_per_chain(&ws_np);
+                            total_warmup_chain_transitions += window_completed_transitions(&ws_np);
                             np_s2_ws = Some(ws_np);
                         }
                     }
@@ -3768,7 +3765,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     if let Some((ws_qs, note)) = qs_res {
                         cg_note = Some(note);
                         step_cursor += FUNNEL_REEQUIL_STEPS;
-                        completed_warmup_transitions += window_completed_per_chain(&ws_qs);
+                        total_warmup_chain_transitions += window_completed_transitions(&ws_qs);
                         np_s2_ws = Some(ws_qs);
                     }
                 }
@@ -3995,7 +3992,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                         parallel,
                     );
                     step_cursor = extra_end;
-                    completed_warmup_transitions += window_completed_per_chain(&ws_extra);
+                    total_warmup_chain_transitions += window_completed_transitions(&ws_extra);
                     warmup_extra_windows += 1;
                     if budget.is_aborted() {
                         return aborted_output(diag);
@@ -4254,7 +4251,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         late_divs = states.iter().map(|s| s.late_warmup_divergences).sum();
         stage3_rough = divergences_escalate_exact(s3_divs_exact, s3_elig_exact);
         max_energy_tail_ok = u32::from(check_energy_tail_ok(&states, d));
-        completed_warmup_transitions += window_completed_per_chain(&s3_ws);
+        total_warmup_chain_transitions += window_completed_transitions(&s3_ws);
         if s2_saturated_high_d {
             s3_lp_stats = measure_window_lp_mixing(&states);
             if s2_mix_clean && let Some((rh, ess, n_lp)) = s3_lp_stats {
@@ -4340,7 +4337,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     let warmup_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
     let warmup_core_evals = budget.used();
     diag.warmup_evals = warmup_evals;
-    diag.warmup_draws_per_chain = completed_warmup_transitions;
+    diag.warmup_draws_per_chain = total_warmup_chain_transitions.checked_div(c).unwrap_or(0);
     diag.warmup_seconds = warmup_end;
     diag.kernel_warmup_evals = warmup_core_evals.saturating_sub(kernel_warm_evals_start);
     diag.kernel_warmup_seconds = (warmup_end - kernel_warm_start).max(0.0);
@@ -5643,8 +5640,8 @@ mod tests {
             out.diagnostics.warmup_draws_per_chain
         );
 
-        // 2. Tight evaluation budget that stops warmup windows early must report strictly fewer
-        //    completed transitions than the scheduled `warmup_steps = 200`.
+        // 2. Tight evaluation budget that stops warmup windows early (capped schedule is 80
+        //    steps) must report positive completion strictly below the 80-step capped schedule.
         let cfg_capped = CascadeConfig {
             max_evals: 450,
             n_chains: 2,
@@ -5678,8 +5675,9 @@ mod tests {
             diag_capped,
         );
         assert!(
-            out_capped.diagnostics.warmup_draws_per_chain < 200,
-            "budget-truncated warmup must not report unexecuted scheduled steps (got {})",
+            out_capped.diagnostics.warmup_draws_per_chain > 0
+                && out_capped.diagnostics.warmup_draws_per_chain < 80,
+            "budget-truncated warmup must report executed transitions in (0, 80) (got {})",
             out_capped.diagnostics.warmup_draws_per_chain
         );
     }
