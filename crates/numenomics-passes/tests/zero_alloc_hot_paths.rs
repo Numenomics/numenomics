@@ -651,7 +651,7 @@ model gamma_reg[N](x: real[N], y: real[N]) {
             BoundData::new()
                 .with_dim("N", n)
                 .with_reals("x", x.clone())
-                .with_reals("y", y_pos),
+                .with_reals("y", y_pos.clone()),
             vec![0.3, -0.2, 0.6],
         ),
         (
@@ -687,7 +687,7 @@ model student_t_reg[N](x: real[N], y: real[N]) {
             BoundData::new()
                 .with_dim("N", n)
                 .with_reals("x", x.clone())
-                .with_reals("y", y_real),
+                .with_reals("y", y_real.clone()),
             vec![0.2, 0.3, -0.2, 1.4],
         ),
         (
@@ -702,9 +702,57 @@ model neg_binom2_log[N](x: real[N], y: int[N]) {
 ",
             BoundData::new()
                 .with_dim("N", n)
-                .with_reals("x", x)
-                .with_ints("y", y_counts),
+                .with_reals("x", x.clone())
+                .with_ints("y", y_counts.clone()),
             vec![0.7, 0.2, 0.5],
+        ),
+        (
+            "cauchy_reg",
+            r"
+model cauchy_reg[N](x: real[N], y: real[N]) {
+    a ~ normal(0, 5)
+    b ~ normal(0, 5)
+    sigma: positive ~ exponential(1)
+    plate i in N { observe y[i] ~ cauchy(a + b * x[i], sigma) }
+}
+",
+            BoundData::new()
+                .with_dim("N", n)
+                .with_reals("x", x.clone())
+                .with_reals("y", y_real.clone()),
+            vec![0.2, 0.3, -0.2],
+        ),
+        (
+            "lognormal_reg",
+            r"
+model lognormal_reg[N](x: real[N], y: real[N]) {
+    a ~ normal(0, 5)
+    b ~ normal(0, 5)
+    sigma: positive ~ exponential(1)
+    plate i in N { observe y[i] ~ log_normal(a + b * x[i], sigma) }
+}
+",
+            BoundData::new()
+                .with_dim("N", n)
+                .with_reals("x", x.clone())
+                .with_reals("y", y_pos),
+            vec![0.1, 0.2, -0.3],
+        ),
+        (
+            "binomial_logit_reg",
+            r"
+model binomial_logit_reg[N](x: real[N], trials: int[N], y: int[N]) {
+    a ~ normal(0, 5)
+    b ~ normal(0, 5)
+    plate i in N { observe y[i] ~ binomial_logit(trials[i], a + b * x[i]) }
+}
+",
+            BoundData::new()
+                .with_dim("N", n)
+                .with_reals("x", x)
+                .with_ints("trials", vec![20_i64; n])
+                .with_ints("y", y_counts),
+            vec![-0.2, 0.4],
         ),
     ];
 
@@ -756,6 +804,222 @@ model neg_binom2_log[N](x: real[N], y: int[N]) {
             "{name}: steady-state plated eval allocated: {stats:?}"
         );
         assert_eq!(stats.bytes, 0);
+    }
+}
+
+#[test]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn chol_corr_vjp_and_radon_varying_slopes_steady_state_is_zero_alloc() {
+    // 1. Standalone `chol_corr[K] ~ lkj_corr_chol(2.0)` across K = 2, 4, 8, 32 (exact stack
+    //    buffer boundary: 0/0 allocs) plus K = 33, 64 (heap fallback boundary) verifying FD parity.
+    let lkj_src = r"
+model lkj_only[K]() {
+    l_omega: chol_corr[K] ~ lkj_corr_chol(2.0)
+}
+";
+    let lkj_model = parse_model(lkj_src, "lkj_only");
+    for k in [2_usize, 4, 8, 32] {
+        let plan = compile_plan(&lkj_model, CompileOptions::default()).expect("compile lkj");
+        let bound = BoundData::new().with_dim("K", k);
+        let posterior = ReducedPosterior::bind(plan, &bound).expect("bind lkj");
+        let dim = posterior.layout().total_dim;
+        let q_base: Vec<f64> = (0..dim).map(|i| 0.05 * (((i % 11) as f64) - 5.0)).collect();
+        let mut grad = vec![0.0_f64; dim];
+        let mut scratch = ReducedScratch::default();
+
+        for _ in 0..2 {
+            let lp = posterior
+                .eval_value_grad(&q_base, &mut grad, &mut scratch)
+                .as_finite()
+                .expect("lkj warmup eval_value_grad non-finite");
+            let lp_v = posterior
+                .eval_value(&q_base, &mut scratch)
+                .as_finite()
+                .expect("lkj warmup eval_value non-finite");
+            assert!((lp - lp_v).abs() < 1e-12, "lkj K={k}: {lp} vs {lp_v}");
+        }
+
+        let mut q = q_base.clone();
+        let (_, stats) = measure_allocs(|| {
+            let mut acc = 0.0_f64;
+            for iter in 0..20_u32 {
+                q[0] = q_base[0] + 0.01 * f64::from(iter % 5);
+                let lp = posterior
+                    .eval_value_grad(&q, &mut grad, &mut scratch)
+                    .as_finite()
+                    .expect("finite lkj lp");
+                let lp_val = posterior
+                    .eval_value(&q, &mut scratch)
+                    .as_finite()
+                    .expect("finite lkj eval_value");
+                acc += lp + lp_val + grad[0];
+            }
+            black_box(acc)
+        });
+        assert_eq!(
+            stats.count, 0,
+            "lkj_corr_chol(K={k}) chol_corr_vjp allocated in steady state: {stats:?}"
+        );
+        assert_eq!(stats.bytes, 0);
+    }
+
+    // P2.6: Verify exact `chol_corr_vjp` FD gradient parity across stack-buffer boundary (`K = 32`)
+    // and heap-fallback sizes (`K = 33`, `K = 64`), sampling representative early/middle/tail coords.
+    for k in [32_usize, 33, 64] {
+        let plan = compile_plan(&lkj_model, CompileOptions::default()).expect("compile lkj");
+        let bound = BoundData::new().with_dim("K", k);
+        let posterior = ReducedPosterior::bind(plan, &bound).expect("bind lkj");
+        let dim = posterior.layout().total_dim;
+        let q_base: Vec<f64> = (0..dim).map(|i| 0.02 * (((i % 13) as f64) - 6.0)).collect();
+        let mut grad = vec![0.0_f64; dim];
+        let mut scratch = ReducedScratch::default();
+        let _ = posterior
+            .eval_value_grad(&q_base, &mut grad, &mut scratch)
+            .as_finite()
+            .expect("finite lkj base");
+        let h = 1e-6_f64;
+        let mut g_tmp = vec![0.0_f64; dim];
+        let probe_coords = [0, 1, dim / 4, dim / 2, dim - 2, dim - 1];
+        for idx in probe_coords {
+            let mut qp = q_base.clone();
+            let mut qm = q_base.clone();
+            qp[idx] += h;
+            qm[idx] -= h;
+            let lp_p = posterior
+                .eval_value_grad(&qp, &mut g_tmp, &mut scratch)
+                .as_finite()
+                .expect("finite +h");
+            let lp_m = posterior
+                .eval_value_grad(&qm, &mut g_tmp, &mut scratch)
+                .as_finite()
+                .expect("finite -h");
+            let fd = (lp_p - lp_m) / (2.0 * h);
+            let err = (grad[idx] - fd).abs();
+            let tol = 1e-6 * fd.abs().max(1.0);
+            assert!(
+                err < tol,
+                "chol_corr_vjp FD mismatch K={k} coord={idx}: analytic={:.12} fd={:.12} err={err:.3e}",
+                grad[idx],
+                fd
+            );
+        }
+    }
+
+    // 2. Canonical `radon_varying_slopes` (`BlockDiag(K)` Pass 4 + `chol_corr[K]` bijector):
+    //    must perform strictly 0/0 steady-state allocations and preserve exact FD gradient parity.
+    let radon_src = r"
+model varying_slopes[Group, K, Obs](
+    X: real[Obs, K],
+    group: index[Group][Obs],
+    y: real[Obs]
+) {
+    mu: real[K] ~ normal(0, 5)
+    tau: positive[K] ~ half_normal(2)
+    l_omega: chol_corr[K] ~ lkj_corr_chol(2)
+    sigma: positive ~ half_normal(2)
+    l_cov = diag(tau) @ l_omega
+    plate g in Group {
+        beta[g]: real[K] ~ mv_normal_chol(mu, l_cov)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(dot(X[i], beta[group[i]]), sigma)
+    }
+}
+";
+    let radon_model = parse_model(radon_src, "varying_slopes");
+    let plan = compile_plan(&radon_model, CompileOptions::default()).expect("compile radon");
+    assert_eq!(plan.mv_eliminations.len(), 1);
+    let n_groups = 20_usize;
+    let k = 2_usize;
+    let n_obs = 200_usize;
+    let mut x_flat = Vec::with_capacity(n_obs * k);
+    let mut group_idx = Vec::with_capacity(n_obs);
+    let mut y = Vec::with_capacity(n_obs);
+    for i in 0..n_obs {
+        let g = i % n_groups;
+        let xi = ((i as f64) * 0.618_033_988_75).fract() * 2.0 - 1.0;
+        x_flat.push(1.0);
+        x_flat.push(xi);
+        group_idx.push(g);
+        y.push(1.2 + 0.3 * ((g as f64) - 9.5) * 0.1 - 0.5 * xi + 0.2 * ((i as f64) * 1.3).sin());
+    }
+    let bound = BoundData::new()
+        .with_dim("Group", n_groups)
+        .with_dim("K", k)
+        .with_dim("Obs", n_obs)
+        .with_reals("X", x_flat)
+        .with_indices("group", &group_idx)
+        .with_reals("y", y);
+    let posterior = ReducedPosterior::bind(plan, &bound).expect("bind radon");
+    let dim = posterior.layout().total_dim;
+    let q_base: Vec<f64> = (0..dim).map(|i| 0.15 * ((i as f64) - 1.5)).collect();
+    let mut grad = vec![0.0_f64; dim];
+    let mut scratch = ReducedScratch::default();
+
+    for _ in 0..2 {
+        let lp = posterior
+            .eval_value_grad(&q_base, &mut grad, &mut scratch)
+            .as_finite()
+            .expect("finite radon warmup lp");
+        let lp_v = posterior
+            .eval_value(&q_base, &mut scratch)
+            .as_finite()
+            .expect("finite radon warmup eval_value");
+        assert!((lp - lp_v).abs() < 1e-12);
+    }
+
+    let mut q = q_base.clone();
+    let (_, stats) = measure_allocs(|| {
+        let mut acc = 0.0_f64;
+        for iter in 0..50_u32 {
+            q[0] = q_base[0] + 0.01 * f64::from(iter % 5);
+            let lp = posterior
+                .eval_value_grad(&q, &mut grad, &mut scratch)
+                .as_finite()
+                .expect("finite radon steady-state lp");
+            let lp_val = posterior
+                .eval_value(&q, &mut scratch)
+                .as_finite()
+                .expect("finite radon steady-state eval_value");
+            acc += lp + lp_val + grad[0];
+        }
+        black_box(acc)
+    });
+    assert_eq!(
+        stats.count, 0,
+        "radon_varying_slopes allocated in steady state: {stats:?}"
+    );
+    assert_eq!(stats.bytes, 0);
+
+    // Exact central FD gradient parity on `radon_varying_slopes` (verifying `chol_corr_vjp`).
+    let _ = posterior
+        .eval_value_grad(&q_base, &mut grad, &mut scratch)
+        .as_finite()
+        .expect("finite radon base");
+    let h = 1e-5_f64;
+    let mut g_tmp = vec![0.0_f64; dim];
+    for idx in 0..dim {
+        let mut qp = q_base.clone();
+        let mut qm = q_base.clone();
+        qp[idx] += h;
+        qm[idx] -= h;
+        let lp_p = posterior
+            .eval_value_grad(&qp, &mut g_tmp, &mut scratch)
+            .as_finite()
+            .expect("finite +h");
+        let lp_m = posterior
+            .eval_value_grad(&qm, &mut g_tmp, &mut scratch)
+            .as_finite()
+            .expect("finite -h");
+        let fd = (lp_p - lp_m) / (2.0 * h);
+        let err = (grad[idx] - fd).abs();
+        let tol = 1e-7 * fd.abs().max(1.0);
+        assert!(
+            err < tol,
+            "radon_varying_slopes FD mismatch coord={idx}: analytic={:.12} fd={:.12} err={err:.3e}",
+            grad[idx],
+            fd
+        );
     }
 }
 

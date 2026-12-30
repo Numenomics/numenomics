@@ -624,6 +624,25 @@ fn un_derivs_1_2(op: UnOp, va: f64, vi: f64) -> (f64, f64) {
             let t = (1.0 + va).recip();
             (t, -(t * t))
         }
+        UnOp::Log1pSq => {
+            let ax = va.abs();
+            if ax > 1.0 {
+                let inv = va.recip();
+                let r2 = inv * inv;
+                let denom = 1.0 + r2;
+                let d1 = (2.0 * inv) / denom;
+                let d2 = if ax > 1e150 {
+                    (-2.0 * inv) * inv
+                } else {
+                    2.0 * (r2 - 1.0) * r2 / (denom * denom)
+                };
+                (d1, d2)
+            } else {
+                let z2 = va * va;
+                let denom = 1.0 + z2;
+                (2.0 * va / denom, 2.0 * (1.0 - z2) / (denom * denom))
+            }
+        }
         UnOp::Expm1 => {
             let e = vi + 1.0;
             (e, e)
@@ -717,6 +736,62 @@ fn bin_derivs_1_2(op: BinOp, a: f64, b: f64) -> (f64, f64, f64, f64, f64) {
         BinOp::Max | BinOp::Min => {
             let (da, db) = bin_derivatives(op, a, b);
             (da, db, 0.0, 0.0, 0.0)
+        }
+        BinOp::Log1pSqDiv => {
+            if a.is_nan() || b.is_nan() || b <= 0.0 {
+                return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+            }
+            if b == f64::INFINITY {
+                return if a.is_finite() {
+                    (0.0, 0.0, 0.0, 0.0, 0.0)
+                } else {
+                    (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN)
+                };
+            }
+            let s = b.sqrt();
+            let ax = a.abs();
+            let near_boundary = ax >= 0.5 * s && ax <= 2.0 * s;
+            let faa_near = || {
+                let biased = (s.to_bits() >> 52) & 0x7ff;
+                let scale = f64::from_bits(2046_u64.saturating_sub(biased).clamp(513, 1533) << 52);
+                let zs = a * scale;
+                let nus = (b * scale) * scale;
+                let diff = (-zs).mul_add(zs, nus);
+                let denom = zs.mul_add(zs, nus);
+                (((2.0 * diff) / (denom * denom)) * scale) * scale
+            };
+            if ax > s {
+                let r = s / a;
+                let r2 = r * r;
+                let q = 1.0 + r2;
+                let q2 = q * q;
+                let fa = (2.0 / q) / a;
+                let fb = (-1.0 / q) / b;
+                let faa = if near_boundary {
+                    faa_near()
+                } else {
+                    ((2.0 * (r2 - 1.0) / q2) / a) / a
+                };
+                let fab = (((-2.0 / q2) / a) / a) / a;
+                let fbb = (((1.0 + 2.0 * r2) / q2) / b) / b;
+                (fa, fb, faa, fab, fbb)
+            } else {
+                let t = a / s;
+                let t2 = t * t;
+                let p = 1.0 + t2;
+                let p2 = p * p;
+                let w = a / b;
+                let fa = (2.0 * w) / p;
+                let fb = -(w / p) * w;
+                let faa = if near_boundary {
+                    faa_near()
+                } else {
+                    (2.0 * (1.0 - t2) / p2) / b
+                };
+                let fab = -((2.0 * w) / p2) / b;
+                let fbb = ((w / b) * ((2.0 + t2) / p2)) * w;
+                (fa, fb, faa, fab, fbb)
+            }
         }
     }
 }

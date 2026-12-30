@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use numenomics_core::vmath::{self, Operand};
 
-use crate::array_map::{ArrayMap, CondBranch};
+use crate::array_map::{ArrayMap, CmpOp, CondBranch};
 use crate::graph::expr::{apply_bin, apply_un, bin_derivatives, un_derivative};
 use crate::graph::{BinOp, Expr, LocalTape, TNode, UnOp};
 use crate::model_graph::CompiledScalarExpr;
@@ -206,6 +206,100 @@ pub(super) unsafe fn vmath_hypot_inlined<const FMA: bool>(a: &[f64], b: &[f64], 
         return;
     }
     vmath::hypot_inlined::<FMA>(a, b, out);
+}
+
+/// Dispatch `vmath::ln1p` without crossing a `#[target_feature]` / `vzeroupper` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_ln1p_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::ln1p_avx2_slice(a, out) };
+        return;
+    }
+    vmath::ln1p_inlined(a, out);
+}
+
+/// Dispatch `vmath::log1p_sq` without crossing a `#[target_feature]` / `vzeroupper` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_log1p_sq_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::log1p_sq_avx2_slice(a, out) };
+        return;
+    }
+    vmath::log1p_sq_inlined(a, out);
+}
+
+/// Dispatch `vmath::log1p_sq_div` without crossing a `#[target_feature]` / `vzeroupper` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_log1p_sq_div_inlined<const FMA: bool>(
+    a: Operand<'_>,
+    b: Operand<'_>,
+    out: &mut [f64],
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::log1p_sq_div_avx2_slice(a, b, out) };
+        return;
+    }
+    vmath::log1p_sq_div_inlined(a, b, out);
+}
+
+/// Dispatch 4-wide AVX2 `vmath::lgamma` without crossing a `#[target_feature]` / `vzeroupper` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_lgamma_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::lgamma_avx2_slice(a, out) };
+        return;
+    }
+    vmath::lgamma_inlined::<FMA>(a, out);
+}
+
+/// Dispatch fused 4-wide AVX2 `dst[i] += g[i] * digamma(x[i])` without crossing a
+/// `#[target_feature]` / `vzeroupper` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_add_lgamma_grad_inlined<const FMA: bool>(
+    dst: &mut [f64],
+    g: &[f64],
+    x: &[f64],
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::add_lgamma_grad_avx2_slice(dst, g, x) };
+        return;
+    }
+    vmath::add_lgamma_grad_inlined::<FMA>(dst, g, x);
 }
 /// Groups of fewer equal operations are not worth a batch.
 const MIN_BATCH: usize = 4;
@@ -667,6 +761,14 @@ impl Program {
                             // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
                             unsafe { vmath_ln_inlined::<FMA>(a, out) };
                         }
+                        UnOp::Ln1p => {
+                            // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                            unsafe { vmath_ln1p_inlined::<FMA>(a, out) };
+                        }
+                        UnOp::Log1pSq => {
+                            // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                            unsafe { vmath_log1p_sq_inlined::<FMA>(a, out) };
+                        }
                         UnOp::Softplus => {
                             softplus_with_subnormal_tail::<FMA>(
                                 a,
@@ -695,7 +797,10 @@ impl Program {
                             unsafe { vmath_normal_lccdf_inlined::<FMA>(a, out) };
                         }
                         UnOp::Erf => vmath::erf_inlined::<FMA>(a, out),
-                        UnOp::Lgamma => vmath::lgamma_inlined::<FMA>(a, out),
+                        UnOp::Lgamma => {
+                            // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                            unsafe { vmath_lgamma_inlined::<FMA>(a, out) };
+                        }
                         UnOp::AssertPosFinite => vmath::zip_with_inlined(
                             |x, _| {
                                 if x > 0.0 && x.is_finite() {
@@ -762,6 +867,10 @@ impl Program {
                         ),
                         BinOp::LogAddExp | BinOp::LogDiffExp => {
                             vmath::zip_with_inlined(|x, y| apply_bin(*op, x, y), a, b, out);
+                        }
+                        BinOp::Log1pSqDiv => {
+                            // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                            unsafe { vmath_log1p_sq_div_inlined::<FMA>(a, b, out) };
                         }
                     }
                 }
@@ -964,7 +1073,26 @@ impl Program {
                 }
                 Op::Un(UnOp::Lgamma, a) => {
                     if let Index::Run(s) = a {
-                        vmath::add_lgamma_grad_inlined::<FMA>(
+                        // SAFETY: `FMA == true` only inside `reverse_avx2` (`avx2,fma`).
+                        unsafe {
+                            vmath_add_lgamma_grad_inlined::<FMA>(
+                                &mut done[*s..*s + n],
+                                g,
+                                &vals[*s..*s + n],
+                            );
+                        }
+                    } else {
+                        let x = a.slice(vals, n, ta);
+                        tb.clear();
+                        tb.resize(n, 0.0);
+                        // SAFETY: `FMA == true` only inside `reverse_avx2` (`avx2,fma`).
+                        unsafe { vmath_add_lgamma_grad_inlined::<FMA>(tb, g, x) };
+                        a.scatter_add_inlined::<FMA>(done, tb, one);
+                    }
+                }
+                Op::Un(UnOp::Log1pSq, a) => {
+                    if let Index::Run(s) = a {
+                        vmath::add_log1p_sq_grad_inlined::<FMA>(
                             &mut done[*s..*s + n],
                             g,
                             &vals[*s..*s + n],
@@ -973,7 +1101,7 @@ impl Program {
                         let x = a.slice(vals, n, ta);
                         tb.clear();
                         tb.resize(n, 0.0);
-                        vmath::add_lgamma_grad_inlined::<FMA>(tb, g, x);
+                        vmath::add_log1p_sq_grad_inlined::<FMA>(tb, g, x);
                         a.scatter_add_inlined::<FMA>(done, tb, one);
                     }
                 }
@@ -1186,6 +1314,47 @@ impl Program {
                     let (da, db) = aux[batch.aux..batch.aux + 2 * n].split_at(n);
                     a.scatter_add_inlined::<FMA>(done, g, Operand::Slice(da));
                     b.scatter_add_inlined::<FMA>(done, g, Operand::Slice(db));
+                }
+                Op::Bin(BinOp::Log1pSqDiv, a, b) => {
+                    let act_a = active(a);
+                    let act_b = active(b);
+                    if !act_a && !act_b {
+                        continue;
+                    }
+                    if let (Index::Run(sa), Index::Same(bi)) = (a, b) {
+                        let mut b_acc = 0.0_f64;
+                        vmath::add_log1p_sq_div_grad_inlined::<FMA>(
+                            act_a.then(|| &mut done[*sa..*sa + n]),
+                            None,
+                            act_b.then_some(&mut b_acc),
+                            g,
+                            Operand::Slice(&vals[*sa..*sa + n]),
+                            Operand::Same(vals[*bi]),
+                        );
+                        if act_b {
+                            done[*bi] += b_acc;
+                        }
+                    } else {
+                        let xa = a.read(vals, n, ta);
+                        let xb = b.read(vals, n, tc);
+                        tb.clear();
+                        tb.resize(2 * n, 0.0);
+                        let (da, db) = tb.split_at_mut(n);
+                        vmath::add_log1p_sq_div_grad_inlined::<FMA>(
+                            act_a.then_some(da),
+                            act_b.then_some(db),
+                            None,
+                            g,
+                            xa,
+                            xb,
+                        );
+                        if act_a {
+                            a.scatter_add_inlined::<FMA>(done, da, one);
+                        }
+                        if act_b {
+                            b.scatter_add_inlined::<FMA>(done, db, one);
+                        }
+                    }
                 }
                 Op::Bin(op @ (BinOp::Max | BinOp::Min), a, b) => {
                     let act_a = active(a);
@@ -1663,6 +1832,35 @@ impl ProgramBuilder {
         }
     }
 
+    /// Matches `{a, b} = {c * p, c * (1.0 - p)}` on the hash-consed tape ONLY when both `c` and
+    /// `p` are the exact same graph nodes (`u32` IDs), returning `Some(c)`.
+    ///
+    /// Used strictly by `Beta(a, b)` where both `a` and `b` remain guarded by positivity checks
+    /// and `-lgamma(a) - lgamma(b)`, preserving exact NaN and boundary (`p = 0` or `1`) rejection.
+    #[allow(clippy::float_cmp)]
+    pub(crate) fn match_complement_mul_sum(&self, a: u32, b: u32) -> Option<u32> {
+        let TNode::Bin(BinOp::Mul, a0, a1) = self.node(a) else {
+            return None;
+        };
+        let TNode::Bin(BinOp::Mul, b0, b1) = self.node(b) else {
+            return None;
+        };
+        let is_one_minus = |cand: u32, p: u32| -> bool {
+            matches!(
+                self.node(cand),
+                TNode::Bin(BinOp::Sub, lhs, rhs) if self.as_const(lhs) == Some(1.0) && rhs == p
+            )
+        };
+        for (ca, pa) in [(a0, a1), (a1, a0)] {
+            for (cb, pb) in [(b0, b1), (b1, b0)] {
+                if ca == cb && (is_one_minus(pb, pa) || is_one_minus(pa, pb)) {
+                    return Some(ca);
+                }
+            }
+        }
+        None
+    }
+
     /// Expression standing for a node, understood by [`Self::expr`]. Using it in place of the
     /// expression the node was built from keeps expressions small however long the
     /// computation gets.
@@ -1741,7 +1939,9 @@ impl ProgramBuilder {
                     UnOp::Neg => (-hi, -lo),
                     UnOp::Sqrt => (lo.max(0.0).sqrt(), hi.sqrt()),
                     UnOp::Square | UnOp::Abs if lo >= 0.0 => (apply_un(op, &lo), apply_un(op, &hi)),
-                    UnOp::Square | UnOp::Abs | UnOp::Exp | UnOp::Softplus => NONNEGATIVE,
+                    UnOp::Square | UnOp::Abs | UnOp::Exp | UnOp::Softplus | UnOp::Log1pSq => {
+                        NONNEGATIVE
+                    }
                     UnOp::Sigmoid => (0.0, 1.0),
                     UnOp::PowI(k) if k > 0 && lo >= 0.0 && hi <= 1.0 => (0.0, 1.0),
                     UnOp::PowI(_) | UnOp::Recip | UnOp::Ln1p if lo >= 0.0 => NONNEGATIVE,
@@ -1764,6 +1964,7 @@ impl ProgramBuilder {
                         (min, p.iter().copied().fold(f64::NEG_INFINITY, f64::max))
                     }
                     BinOp::Div if al >= 0.0 && bl >= 0.0 => NONNEGATIVE,
+                    BinOp::Log1pSqDiv if bl >= 0.0 => NONNEGATIVE,
                     BinOp::Max => (al.max(bl), ah.max(bh)),
                     BinOp::Min => (al.min(bl), ah.min(bh)),
                     _ => ANY,
@@ -1831,6 +2032,41 @@ impl ProgramBuilder {
                             let y = self.bin(BinOp::Add, one, x);
                             self.un(UnOp::Recip, y)
                         }
+                        UnOp::Log1pSq => {
+                            // Overflow-free `2 x / (1 + x^2)`: for `|x| > 1`, evaluate via
+                            // `inv = 1 / x` as `2 * inv / (1 + inv^2)` so `x = 1e200` gives
+                            // exact `2e-200` and `x = +-inf` gives `+-0.0`.
+                            let ax = self.un(UnOp::Abs, x);
+                            let mut b_then = Self::new(1, Vec::new());
+                            let tx = b_then.slot(0);
+                            let t_one = b_then.constant(1.0);
+                            let inv = b_then.un(UnOp::Recip, tx);
+                            let two_inv = b_then.bin(BinOp::Add, inv, inv);
+                            let r2 = b_then.un(UnOp::Square, inv);
+                            let denom_hi = b_then.bin(BinOp::Add, t_one, r2);
+                            let out_hi = b_then.bin(BinOp::Div, two_inv, denom_hi);
+                            let (then_prog, then_pos) = b_then.finish(&[out_hi]);
+
+                            let mut b_else = Self::new(1, Vec::new());
+                            let ex = b_else.slot(0);
+                            let e_one = b_else.constant(1.0);
+                            let two_x = b_else.bin(BinOp::Add, ex, ex);
+                            let x2 = b_else.un(UnOp::Square, ex);
+                            let denom_lo = b_else.bin(BinOp::Add, e_one, x2);
+                            let out_lo = b_else.bin(BinOp::Div, two_x, denom_lo);
+                            let (else_prog, else_pos) = b_else.finish(&[out_lo]);
+
+                            let br = CondBranch {
+                                cmp: CmpOp::Gt,
+                                n_captured: 1,
+                                n_out: 1,
+                                then_prog,
+                                then_out: vec![then_pos[out_hi as usize]],
+                                else_prog,
+                                else_out: vec![else_pos[out_lo as usize]],
+                            };
+                            self.call(ArrayMap::CondBranch(Box::new(br)), vec![ax, one, x])[0]
+                        }
                         UnOp::Expm1 => self.bin(BinOp::Add, id, one),
                         UnOp::Softplus => self.un(UnOp::Sigmoid, x),
                         UnOp::Sigmoid => {
@@ -1864,6 +2100,56 @@ impl ProgramBuilder {
                         let sb = self.un(UnOp::Sigmoid, bma);
                         parts.push((a, self.bin(BinOp::Mul, g, sa)));
                         parts.push((b, self.bin(BinOp::Mul, g, sb)));
+                    }
+                    BinOp::Log1pSqDiv => {
+                        let abs_a = self.un(UnOp::Abs, a);
+                        let sqrt_b = self.un(UnOp::Sqrt, b);
+                        let mut b_then = Self::new(3, Vec::new());
+                        let (ta, tb, ts) = (b_then.slot(0), b_then.slot(1), b_then.slot(2));
+                        let t_one = b_then.constant(1.0);
+                        let t_two = b_then.constant(2.0);
+                        let t_neg_one = b_then.constant(-1.0);
+                        let r = b_then.bin(BinOp::Div, ts, ta);
+                        let r2 = b_then.un(UnOp::Square, r);
+                        let q = b_then.bin(BinOp::Add, t_one, r2);
+                        let two_over_q = b_then.bin(BinOp::Div, t_two, q);
+                        let da_hi = b_then.bin(BinOp::Div, two_over_q, ta);
+                        let neg_one_over_q = b_then.bin(BinOp::Div, t_neg_one, q);
+                        let db_hi = b_then.bin(BinOp::Div, neg_one_over_q, tb);
+                        let (then_prog, then_pos) = b_then.finish(&[da_hi, db_hi]);
+
+                        let mut b_else = Self::new(3, Vec::new());
+                        let (ea, eb, es) = (b_else.slot(0), b_else.slot(1), b_else.slot(2));
+                        let e_one = b_else.constant(1.0);
+                        let t = b_else.bin(BinOp::Div, ea, es);
+                        let t2 = b_else.un(UnOp::Square, t);
+                        let p = b_else.bin(BinOp::Add, e_one, t2);
+                        let w = b_else.bin(BinOp::Div, ea, eb);
+                        let two_w = b_else.bin(BinOp::Add, w, w);
+                        let da_lo = b_else.bin(BinOp::Div, two_w, p);
+                        let w_over_p = b_else.bin(BinOp::Div, w, p);
+                        let neg_w_over_p = b_else.un(UnOp::Neg, w_over_p);
+                        let db_lo = b_else.bin(BinOp::Mul, neg_w_over_p, w);
+                        let (else_prog, else_pos) = b_else.finish(&[da_lo, db_lo]);
+
+                        let br = CondBranch {
+                            cmp: CmpOp::Gt,
+                            n_captured: 3,
+                            n_out: 2,
+                            then_prog,
+                            then_out: vec![then_pos[da_hi as usize], then_pos[db_hi as usize]],
+                            else_prog,
+                            else_out: vec![else_pos[da_lo as usize], else_pos[db_lo as usize]],
+                        };
+                        let outs = self.call(
+                            ArrayMap::CondBranch(Box::new(br)),
+                            vec![abs_a, sqrt_b, a, b, sqrt_b],
+                        );
+                        let nu_guard = self.un(UnOp::AssertPosFinite, b);
+                        let da = self.bin(BinOp::Add, outs[0], nu_guard);
+                        let db = self.bin(BinOp::Add, outs[1], nu_guard);
+                        parts.push((a, self.bin(BinOp::Mul, g, da)));
+                        parts.push((b, self.bin(BinOp::Mul, g, db)));
                     }
                     op => return Err(format!("no symbolic derivative of {op:?}")),
                 },

@@ -5533,6 +5533,59 @@ impl<'a> LowerCtx<'a> {
                     }
                     return Ok(());
                 }
+                DistFamily::LogNormal => {
+                    let all = [val_t, args_t.remove(0), args_t.remove(0)];
+                    let (dims, shape) = broadcast_shape(&all)?;
+                    let total: usize = shape
+                        .iter()
+                        .product::<usize>()
+                        .max(usize::from(shape.is_empty()));
+                    let fast_x = crate::logquad::is_provably_positive_expr(
+                        self.density,
+                        value_expr,
+                        &self.positive_data_vars,
+                        self.unconstrained,
+                    );
+                    let fast_sig = crate::logquad::is_provably_positive_expr(
+                        self.density,
+                        arg_exprs[1],
+                        &self.positive_data_vars,
+                        self.unconstrained,
+                    );
+                    for flat in 0..total {
+                        let x = index_broadcast(&all[0], &dims, &shape, flat)?;
+                        let mu = index_broadcast(&all[1], &dims, &shape, flat)?;
+                        let sig = index_broadcast(&all[2], &dims, &shape, flat)?;
+                        let x_pos = x.as_const().map_or(fast_x, |v| v > 0.0 && v.is_finite());
+                        let sig_pos = sig
+                            .as_const()
+                            .map_or(fast_sig, |v| v > 0.0 && v.is_finite());
+                        if x_pos
+                            && sig_pos
+                            && self.builder.is_known_nonneg(&x)?
+                            && self.builder.is_known_nonneg(&sig)?
+                        {
+                            self.builder
+                                .add_factor(&IrFactorKind::LogNormal, &[x, mu, sig])?;
+                        } else {
+                            let raw = scalar_dist_expr(
+                                DistFamily::LogNormal,
+                                x.clone(),
+                                &[mu.clone(), sig.clone()],
+                                None,
+                            )?;
+                            let guarded = self.apply_family_support_guards(
+                                DistFamily::LogNormal,
+                                &x,
+                                &[mu, sig],
+                                false,
+                                raw,
+                            )?;
+                            self.emit_modified_scalar_lp(guarded, None)?;
+                        }
+                    }
+                    return Ok(());
+                }
                 DistFamily::BernoulliLogit => {
                     let all = [val_t, args_t.remove(0)];
                     let (dims, shape) = broadcast_shape(&all)?;
@@ -5558,6 +5611,51 @@ impl<'a> LowerCtx<'a> {
                         } else {
                             let lp = y * eta.clone() - eta.softplus();
                             self.builder.add_log_density(&lp)?;
+                        }
+                    }
+                    return Ok(());
+                }
+                DistFamily::BinomialLogit => {
+                    let all = [val_t, args_t.remove(0), args_t.remove(0)];
+                    let (dims, shape) = broadcast_shape(&all)?;
+                    let total: usize = shape
+                        .iter()
+                        .product::<usize>()
+                        .max(usize::from(shape.is_empty()));
+                    for flat in 0..total {
+                        let y = index_broadcast(&all[0], &dims, &shape, flat)?;
+                        let n = index_broadcast(&all[1], &dims, &shape, flat)?;
+                        let eta = index_broadcast(&all[2], &dims, &shape, flat)?;
+                        if let (Some(yv), Some(nv)) = (y.as_const(), n.as_const())
+                            && yv.is_finite()
+                            && nv.is_finite()
+                            && yv >= 0.0
+                            && nv >= yv
+                            && yv.fract() == 0.0
+                            && nv.fract() == 0.0
+                            && nv <= 9_007_199_254_740_992.0
+                        {
+                            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                            let (yi, ni) = (yv as u64, nv as u64);
+                            self.builder.add_factor(
+                                &IrFactorKind::BinomialLogit { y: yi, n: ni },
+                                &[eta],
+                            )?;
+                        } else {
+                            let raw = scalar_dist_expr(
+                                DistFamily::BinomialLogit,
+                                y.clone(),
+                                &[n.clone(), eta.clone()],
+                                None,
+                            )?;
+                            let guarded = self.apply_family_support_guards(
+                                DistFamily::BinomialLogit,
+                                &y,
+                                &[n, eta],
+                                false,
+                                raw,
+                            )?;
+                            self.emit_modified_scalar_lp(guarded, None)?;
                         }
                     }
                     return Ok(());
@@ -6469,73 +6567,15 @@ impl<'a> LowerCtx<'a> {
         Ok(witnesses.apply(lp))
     }
 
-    /// Overflow-free `ln(1 + z^2)` (pudding `cauchy_log1p_large_z_recip`).
-    ///
-    /// Uses a fixed 2-slot `CondBranch` template (`[z, |z|]`) with zero baked data constants
-    /// so plated `Cauchy` / `HalfCauchy` observations fuse into a single `CondBranchBatch`.
-    fn lower_log1p_sq(&mut self, z: &Expr) -> Result<Expr, String> {
-        if let Some(zv) = z.as_const() {
-            let az = zv.abs();
-            let v = if az > 1e50 {
-                2.0 * az.ln() + (az.recip() * az.recip()).ln_1p()
-            } else {
-                (zv * zv).ln_1p()
-            };
-            return Ok(Expr::c(v));
-        }
-        let z = self.builder.bind(z)?;
-        let az = self.builder.bind(&z.clone().abs())?;
-        let (sz, saz) = (Expr::slot(0), Expr::slot(1));
-        let large = Expr::c(2.0) * saz.clone().ln() + saz.recip().square().apply(UnOp::Ln1p);
-        let small = sz.square().apply(UnOp::Ln1p);
-        let out = self.builder.cond_branch(
-            BranchCmp::Gt,
-            az.clone(),
-            Expr::c(1e50),
-            &[z, az],
-            &[large],
-            &[small],
-        )?;
-        Ok(out.into_iter().next().unwrap())
+    /// Branchless overflow-free `ln(1 + z^2)` via fused [`UnOp::Log1pSq`]
+    /// (pudding `cauchy_log1p_large_z_recip`).
+    fn lower_log1p_sq(z: Expr) -> Expr {
+        z.apply(UnOp::Log1pSq)
     }
 
-    /// Overflow-free `ln(1 + z^2 / nu)` for `nu > 0` (pudding `studentT_log1p_large_z_sqrt`).
-    ///
-    /// Uses a fixed 4-slot `CondBranch` template (`[z, |z|, sqrt(nu), ln(nu)]`) with zero baked
-    /// data constants so plated Student-t / Half-Student-t observations fuse into a single
-    /// `CondBranchBatch` while sharing `sqrt(nu)` and `ln(nu)` via CSE on the main tape.
-    fn lower_log1p_sq_div(&mut self, z: &Expr, nu: &Expr) -> Result<Expr, String> {
-        if let (Some(zv), Some(nuv)) = (z.as_const(), nu.as_const()) {
-            let az = zv.abs();
-            let s = nuv.sqrt();
-            let v = if az > 1e50 * s {
-                let t = s / az;
-                2.0 * az.ln() - nuv.ln() + (t * t).ln_1p()
-            } else {
-                let r = zv / s;
-                (r * r).ln_1p()
-            };
-            return Ok(Expr::c(v));
-        }
-        let z = self.builder.bind(z)?;
-        let az = self.builder.bind(&z.clone().abs())?;
-        let nu = self.builder.bind(nu)?;
-        let s = self.builder.bind(&nu.clone().sqrt())?;
-        let thresh = self.builder.bind(&(Expr::c(1e50) * s.clone()))?;
-        let ln_nu = self.builder.bind(&nu.ln())?;
-        let (sz, saz, ss, sln) = (Expr::slot(0), Expr::slot(1), Expr::slot(2), Expr::slot(3));
-        let t = ss.clone() * saz.clone().recip();
-        let large = Expr::c(2.0) * saz.ln() - sln + t.square().apply(UnOp::Ln1p);
-        let small = (sz / ss).square().apply(UnOp::Ln1p);
-        let out = self.builder.cond_branch(
-            BranchCmp::Gt,
-            az.clone(),
-            thresh,
-            &[z, az, s, ln_nu],
-            &[large],
-            &[small],
-        )?;
-        Ok(out.into_iter().next().unwrap())
+    /// Branchless overflow-free `ln(1 + z^2 / nu)` for `nu > 0` via fused [`BinOp::Log1pSqDiv`].
+    fn lower_log1p_sq_div(z: Expr, nu: Expr) -> Expr {
+        z.log1p_sq_div(nu)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -6549,12 +6589,12 @@ impl<'a> LowerCtx<'a> {
         match family {
             DistFamily::Cauchy => {
                 let z = (x - args[0].clone()) / args[1].clone();
-                let tail = self.lower_log1p_sq(&z)?;
+                let tail = Self::lower_log1p_sq(z);
                 Ok(Expr::c(-LN_PI) - args[1].clone().ln() - tail)
             }
             DistFamily::HalfCauchy => {
                 let z = x / args[0].clone();
-                let tail = self.lower_log1p_sq(&z)?;
+                let tail = Self::lower_log1p_sq(z);
                 Ok(Expr::c(LN_2 - LN_PI) - args[0].clone().ln() - tail)
             }
             DistFamily::StudentT => {
@@ -6562,7 +6602,7 @@ impl<'a> LowerCtx<'a> {
                 let half_p1 = Expr::c(0.5) * (nu.clone() + Expr::c(1.0));
                 let half_nu = Expr::c(0.5) * nu.clone();
                 let z = (x - mu) / s.clone();
-                let tail = self.lower_log1p_sq_div(&z, &nu)?;
+                let tail = Self::lower_log1p_sq_div(z, nu.clone());
                 Ok(half_p1.clone().apply(UnOp::Lgamma)
                     - half_nu.apply(UnOp::Lgamma)
                     - Expr::c(0.5 * LN_PI)
@@ -6575,7 +6615,7 @@ impl<'a> LowerCtx<'a> {
                 let half_p1 = Expr::c(0.5) * (nu.clone() + Expr::c(1.0));
                 let half_nu = Expr::c(0.5) * nu.clone();
                 let z = x / s.clone();
-                let tail = self.lower_log1p_sq_div(&z, &nu)?;
+                let tail = Self::lower_log1p_sq_div(z, nu.clone());
                 Ok(
                     Expr::c(LN_2 - 0.5 * LN_PI) + half_p1.clone().apply(UnOp::Lgamma)
                         - half_nu.apply(UnOp::Lgamma)
@@ -6709,6 +6749,27 @@ impl<'a> LowerCtx<'a> {
                 Ok(log_f0 + delta.clone() * safe_alpha.clone() * w
                     - Expr::c(0.5) * delta.square() * safe_elapsed
                     - Expr::c(2.0) * safe_alpha.ln())
+            }
+            DistFamily::Beta => {
+                let (a, b) = (args[0].clone(), args[1].clone());
+                let (ln_x, ln_1mx) = if let Some(u) = unit_u {
+                    (-(-u.clone()).softplus(), -u.softplus())
+                } else {
+                    (x.clone().ln(), (-x).apply(UnOp::Ln1p))
+                };
+                // Exact graph-node identity simplification for Beta-proportion regression
+                // `beta(kappa * p, kappa * (1 - p))`: hoists `lgamma(kappa)` outside observation
+                // plates ONLY when both `p` terms are the exact same hash-consed DAG node.
+                // Both `a` and `b` still pass through `AssertPosFinite` and `-lgamma(a) - lgamma(b)`.
+                let a_plus_b = self
+                    .builder
+                    .complement_mul_sum(&a, &b)?
+                    .unwrap_or_else(|| a.clone() + b.clone());
+                Ok(a_plus_b.apply(UnOp::Lgamma)
+                    - a.clone().apply(UnOp::Lgamma)
+                    - b.clone().apply(UnOp::Lgamma)
+                    + (a - Expr::c(1.0)) * ln_x
+                    + (b - Expr::c(1.0)) * ln_1mx)
             }
             _ => scalar_dist_expr(family, x, args, unit_u),
         }

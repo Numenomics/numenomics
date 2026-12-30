@@ -16,8 +16,10 @@ use numenomics_core::vmath::{self, Operand};
 
 use super::{
     Batch, Index, Op, OpKind, Program, ProgramBuilder, node_id, sigmoid_with_subnormal_tail,
-    softplus_with_subnormal_tail, vmath_exp_inlined, vmath_hypot_inlined, vmath_ln_inlined,
-    vmath_normal_lccdf_inlined, vmath_normal_lcdf_inlined, vmath_tanh_inlined,
+    softplus_with_subnormal_tail, vmath_add_lgamma_grad_inlined, vmath_exp_inlined,
+    vmath_hypot_inlined, vmath_lgamma_inlined, vmath_ln_inlined, vmath_ln1p_inlined,
+    vmath_log1p_sq_div_inlined, vmath_log1p_sq_inlined, vmath_normal_lccdf_inlined,
+    vmath_normal_lcdf_inlined, vmath_tanh_inlined,
 };
 use crate::array_map::{ArrayMap, CondBranch};
 use crate::graph::expr::{apply_bin, apply_un, bin_derivatives, un_derivative};
@@ -303,6 +305,14 @@ impl Program {
                         // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
                         unsafe { vmath_ln_inlined::<FMA>(a, out) };
                     }
+                    UnOp::Ln1p => {
+                        // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                        unsafe { vmath_ln1p_inlined::<FMA>(a, out) };
+                    }
+                    UnOp::Log1pSq => {
+                        // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                        unsafe { vmath_log1p_sq_inlined::<FMA>(a, out) };
+                    }
                     UnOp::NormalLcdf => {
                         // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
                         unsafe { vmath_normal_lcdf_inlined::<FMA>(a, out) };
@@ -312,7 +322,10 @@ impl Program {
                         unsafe { vmath_normal_lccdf_inlined::<FMA>(a, out) };
                     }
                     UnOp::Erf => vmath::erf_inlined::<FMA>(a, out),
-                    UnOp::Lgamma => vmath::lgamma_inlined::<FMA>(a, out),
+                    UnOp::Lgamma => {
+                        // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                        unsafe { vmath_lgamma_inlined::<FMA>(a, out) };
+                    }
                     UnOp::Softplus => {
                         if let Some(d) = aux_out {
                             softplus_with_subnormal_tail::<FMA>(a, out, d);
@@ -396,6 +409,10 @@ impl Program {
                     ),
                     BinOp::LogAddExp | BinOp::LogDiffExp => {
                         vmath::zip_with_inlined(|x, y| apply_bin(bop, x, y), a, b, out);
+                    }
+                    BinOp::Log1pSqDiv => {
+                        // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                        unsafe { vmath_log1p_sq_div_inlined::<FMA>(a, b, out) };
                     }
                 }
             }
@@ -717,6 +734,7 @@ impl Program {
                     UnOp::Abs => vmath::add_abs_grad_inlined::<FMA>(dst, g, xa),
                     UnOp::Square => vmath::add_square_grad_inlined::<FMA>(dst, g, xa),
                     UnOp::Ln => vmath::add_ln_grad_inlined::<FMA>(dst, g, xa),
+                    UnOp::Log1pSq => vmath::add_log1p_sq_grad_inlined::<FMA>(dst, g, xa),
                     UnOp::Recip => vmath::add_recip_grad_inlined::<FMA>(dst, g, out),
                     UnOp::Sqrt => vmath::add_sqrt_grad_inlined::<FMA>(dst, g, out),
                     UnOp::NormalLcdf => vmath::add_normal_lcdf_grad_inlined::<FMA>(dst, g, xa, out),
@@ -724,7 +742,10 @@ impl Program {
                         vmath::add_normal_lccdf_grad_inlined::<FMA>(dst, g, xa, out);
                     }
                     UnOp::Erf => vmath::add_erf_grad_inlined::<FMA>(dst, g, xa),
-                    UnOp::Lgamma => vmath::add_lgamma_grad_inlined::<FMA>(dst, g, xa),
+                    UnOp::Lgamma => {
+                        // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                        unsafe { vmath_add_lgamma_grad_inlined::<FMA>(dst, g, xa) };
+                    }
                     UnOp::AssertPosFinite => {
                         if out.iter().any(|v| !v.is_finite()) {
                             tb.clear();
@@ -838,6 +859,53 @@ impl Program {
                             tb,
                             Operand::Slice(out),
                         );
+                    }
+                }
+                BinOp::Log1pSqDiv => {
+                    let a_row = self.dyn_row(a_pos);
+                    let b_row = self.dyn_row(b_pos);
+                    if a_row.is_none() && b_row.is_none() {
+                        return;
+                    }
+                    let xa = self.read_soa(vals_soa, k, a_pos);
+                    let xb = self.read_soa(vals_soa, k, b_pos);
+                    match (a_row, b_row) {
+                        (Some(ar), None) => {
+                            vmath::add_log1p_sq_div_grad_inlined::<FMA>(
+                                Some(&mut done_adj[ar * k..(ar + 1) * k]),
+                                None,
+                                None,
+                                g,
+                                xa,
+                                xb,
+                            );
+                        }
+                        (None, Some(br)) => {
+                            vmath::add_log1p_sq_div_grad_inlined::<FMA>(
+                                None,
+                                Some(&mut done_adj[br * k..(br + 1) * k]),
+                                None,
+                                g,
+                                xa,
+                                xb,
+                            );
+                        }
+                        (Some(ar), Some(br)) => {
+                            tb.clear();
+                            tb.resize(2 * k, 0.0);
+                            let (da, db) = tb.split_at_mut(k);
+                            vmath::add_log1p_sq_div_grad_inlined::<FMA>(
+                                Some(da),
+                                Some(db),
+                                None,
+                                g,
+                                xa,
+                                xb,
+                            );
+                            add_slice_inlined::<FMA>(&mut done_adj[ar * k..(ar + 1) * k], da);
+                            add_slice_inlined::<FMA>(&mut done_adj[br * k..(br + 1) * k], db);
+                        }
+                        (None, None) => {}
                     }
                 }
                 BinOp::LogAddExp | BinOp::LogDiffExp | BinOp::Max | BinOp::Min => {

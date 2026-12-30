@@ -190,6 +190,15 @@ impl NativeDensityBuilder {
         self.inner.is_known_nonneg(expr)
     }
 
+    /// Matches `{a, b} = {c * p, c * (1 - p)}` on the hash-consed program DAG (exact same node
+    /// IDs for `c` and `p`), returning `Some(handle(c))` for `Beta` concentration hoisting.
+    ///
+    /// # Errors
+    /// Returns an error string if either expression fails lowering.
+    pub fn complement_mul_sum(&mut self, a: &Expr, b: &Expr) -> Result<Option<Expr>, String> {
+        self.inner.complement_mul_sum(a, b)
+    }
+
     /// Lower-triangular Cholesky decomposition `A = L L^T` on a row-packed lower triangle.
     ///
     /// # Errors

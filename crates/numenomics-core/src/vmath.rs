@@ -706,6 +706,178 @@ fn add_ln_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]) {
 }
 
 #[inline(always)]
+fn add_log1p_sq_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]) {
+    let n = dst.len().min(g.len()).min(x.len());
+    let (dst, g, x) = (&mut dst[..n], &g[..n], &x[..n]);
+    if x.iter().all(|&xi| xi.abs() <= 1e150) && !g.contains(&0.0) {
+        for i in 0..n {
+            let xi = x[i];
+            let denom = madd::<FMA>(xi, xi, 1.0);
+            let deriv = (2.0 * xi) / denom;
+            dst[i] = madd::<FMA>(g[i], deriv, dst[i]);
+        }
+        return;
+    }
+    for i in 0..n {
+        let gi = g[i];
+        if gi != 0.0 {
+            let xi = x[i];
+            let ax = xi.abs();
+            let deriv = if ax <= 1e150 {
+                (2.0 * xi) / madd::<FMA>(xi, xi, 1.0)
+            } else if xi.is_infinite() {
+                0.0
+            } else {
+                2.0 / xi
+            };
+            dst[i] = madd::<FMA>(gi, deriv, dst[i]);
+        }
+    }
+}
+
+#[inline(always)]
+fn log1p_sq_div_derivs_one(a: f64, b: f64) -> (f64, f64) {
+    if a.is_nan() || b.is_nan() || b <= 0.0 {
+        return (f64::NAN, f64::NAN);
+    }
+    if b == f64::INFINITY {
+        return if a.is_finite() {
+            (0.0, 0.0)
+        } else {
+            (f64::NAN, f64::NAN)
+        };
+    }
+    let s = b.sqrt();
+    if a.abs() > s {
+        let r = s / a;
+        let q = 1.0 + r * r;
+        ((2.0 / q) / a, (-1.0 / q) / b)
+    } else {
+        let t = a / s;
+        let p = 1.0 + t * t;
+        let w = a / b;
+        ((2.0 * w) / p, -(w / p) * w)
+    }
+}
+
+/// Inline reverse-AD accumulation for `out = ln(1 + a^2 / b)` (`b > 0`), overflow-free across the
+/// entire IEEE-754 range and auto-vectorized on the normal scalar-`b` fast path.
+#[allow(clippy::too_many_lines)]
+#[inline(always)]
+pub fn add_log1p_sq_div_grad_inlined<const FMA: bool>(
+    mut dst_a: Option<&mut [f64]>,
+    mut dst_b: Option<&mut [f64]>,
+    mut dst_b_scalar: Option<&mut f64>,
+    g: &[f64],
+    a: Operand<'_>,
+    b: Operand<'_>,
+) {
+    let n = g.len();
+    if let (Operand::Slice(zs), Operand::Same(nu)) = (a, b)
+        && (1e-140..=1e140).contains(&nu)
+        && !g.contains(&0.0)
+    {
+        let inv_nu = nu.recip();
+        if zs[..n].iter().all(|&zi| {
+            let az = zi.abs();
+            az == 0.0 || (1e-140..=1e140).contains(&az)
+        }) {
+            match (
+                dst_a.as_deref_mut(),
+                dst_b.as_deref_mut(),
+                dst_b_scalar.as_deref_mut(),
+            ) {
+                (Some(da), Some(db), None) => {
+                    for i in 0..n {
+                        let zi = zs[i];
+                        let z2 = zi * zi;
+                        let inv_d = (nu + z2).recip();
+                        let gi = g[i];
+                        let dz = (2.0 * zi) * inv_d;
+                        let dnu = -((z2 * inv_d) * inv_nu);
+                        da[i] = madd::<FMA>(gi, dz, da[i]);
+                        db[i] = madd::<FMA>(gi, dnu, db[i]);
+                    }
+                }
+                (Some(da), None, Some(db_s)) => {
+                    let mut b_acc = 0.0_f64;
+                    for i in 0..n {
+                        let zi = zs[i];
+                        let z2 = zi * zi;
+                        let inv_d = (nu + z2).recip();
+                        let gi = g[i];
+                        let dz = (2.0 * zi) * inv_d;
+                        let dnu = -((z2 * inv_d) * inv_nu);
+                        da[i] = madd::<FMA>(gi, dz, da[i]);
+                        b_acc = madd::<FMA>(gi, dnu, b_acc);
+                    }
+                    *db_s += b_acc;
+                }
+                (Some(da), None, None) => {
+                    for i in 0..n {
+                        let zi = zs[i];
+                        let z2 = zi * zi;
+                        let inv_d = (nu + z2).recip();
+                        let dz = (2.0 * zi) * inv_d;
+                        da[i] = madd::<FMA>(g[i], dz, da[i]);
+                    }
+                }
+                (None, Some(db), None) => {
+                    for i in 0..n {
+                        let zi = zs[i];
+                        let z2 = zi * zi;
+                        let inv_d = (nu + z2).recip();
+                        let dnu = -((z2 * inv_d) * inv_nu);
+                        db[i] = madd::<FMA>(g[i], dnu, db[i]);
+                    }
+                }
+                (None, None, Some(db_s)) => {
+                    let mut b_acc = 0.0_f64;
+                    for i in 0..n {
+                        let zi = zs[i];
+                        let z2 = zi * zi;
+                        let inv_d = (nu + z2).recip();
+                        let dnu = -((z2 * inv_d) * inv_nu);
+                        b_acc = madd::<FMA>(g[i], dnu, b_acc);
+                    }
+                    *db_s += b_acc;
+                }
+                _ => {}
+            }
+            return;
+        }
+    }
+
+    let mut b_acc = 0.0_f64;
+    for i in 0..n {
+        let gi = g[i];
+        if gi != 0.0 {
+            let ai = match a {
+                Operand::Slice(s) => s[i],
+                Operand::Same(v) => v,
+            };
+            let bi = match b {
+                Operand::Slice(s) => s[i],
+                Operand::Same(v) => v,
+            };
+            let (dz, dnu) = log1p_sq_div_derivs_one(ai, bi);
+            if let Some(da) = dst_a.as_deref_mut() {
+                da[i] = madd::<FMA>(gi, dz, da[i]);
+            }
+            if let Some(db) = dst_b.as_deref_mut() {
+                db[i] = madd::<FMA>(gi, dnu, db[i]);
+            }
+            if dst_b_scalar.is_some() {
+                b_acc = madd::<FMA>(gi, dnu, b_acc);
+            }
+        }
+    }
+    if let Some(db_s) = dst_b_scalar {
+        *db_s += b_acc;
+    }
+}
+
+#[inline(always)]
 fn add_recip_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], out: &[f64]) {
     let n = dst.len().min(g.len()).min(out.len());
     let (dst, g, out) = (&mut dst[..n], &g[..n], &out[..n]);
@@ -1725,6 +1897,776 @@ unsafe fn ln_avx2(x: *const f64, out: *mut f64, n: usize) {
         // SAFETY: `i < n`.
         unsafe {
             *out.add(i) = ln_one::<true>(*x.add(i));
+        }
+        i += 1;
+    }
+}
+
+/// 4-wide AVX2+FMA `ln` helper for strictly normal positive finite lanes (`MIN_POSITIVE <= x < +inf`).
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn ln_4_avx2(x: core::arch::x86_64::__m256d) -> core::arch::x86_64::__m256d {
+    use core::arch::x86_64::{
+        _mm256_add_epi64, _mm256_add_pd, _mm256_and_si256, _mm256_castpd_si256,
+        _mm256_castsi256_pd, _mm256_div_pd, _mm256_fmadd_pd, _mm256_mul_pd, _mm256_or_si256,
+        _mm256_set1_epi64x, _mm256_set1_pd, _mm256_srli_epi64, _mm256_sub_epi64, _mm256_sub_pd,
+    };
+    let sqrt_half_bits = _mm256_set1_epi64x(0x3fe6_a09e_667f_3bcd_u64.cast_signed());
+    let bias_1024 = _mm256_set1_epi64x((1024_u64 << 52).cast_signed());
+    let exp_magic_i = _mm256_set1_epi64x(0x4330_0000_0000_0000_u64.cast_signed());
+    let exp_magic_f = _mm256_set1_pd(4_503_599_627_370_496.0 + 1024.0);
+    let exp_mask = _mm256_set1_epi64x((0xfff_u64 << 52).cast_signed());
+    let one = _mm256_set1_pd(1.0);
+    let two = _mm256_set1_pd(2.0);
+    let half = _mm256_set1_pd(0.5);
+    let ln2_hi = _mm256_set1_pd(LN2_HI);
+    let ln2_lo = _mm256_set1_pd(LN2_LO);
+
+    let xi = _mm256_castpd_si256(x);
+    let off = _mm256_sub_epi64(xi, sqrt_half_bits);
+    let biased = _mm256_srli_epi64::<52>(_mm256_add_epi64(off, bias_1024));
+    let k = _mm256_sub_pd(
+        _mm256_castsi256_pd(_mm256_or_si256(biased, exp_magic_i)),
+        exp_magic_f,
+    );
+    let m = _mm256_castsi256_pd(_mm256_sub_epi64(xi, _mm256_and_si256(off, exp_mask)));
+    let f = _mm256_sub_pd(m, one);
+    let s = _mm256_div_pd(f, _mm256_add_pd(two, f));
+    let z = _mm256_mul_pd(s, s);
+    let mut p = _mm256_fmadd_pd(
+        z,
+        _mm256_set1_pd(1.479_819_860_511_658_6e-1),
+        _mm256_set1_pd(1.531_383_769_920_937_3e-1),
+    );
+    p = _mm256_fmadd_pd(z, p, _mm256_set1_pd(1.818_357_216_161_805e-1));
+    p = _mm256_fmadd_pd(z, p, _mm256_set1_pd(2.222_219_843_214_978_4e-1));
+    p = _mm256_fmadd_pd(z, p, _mm256_set1_pd(2.857_142_874_366_239e-1));
+    p = _mm256_fmadd_pd(z, p, _mm256_set1_pd(3.999_999_999_940_942e-1));
+    p = _mm256_fmadd_pd(z, p, _mm256_set1_pd(6.666_666_666_666_735e-1));
+    let hsq = _mm256_mul_pd(_mm256_mul_pd(half, f), f);
+    let r = _mm256_add_pd(
+        _mm256_mul_pd(s, _mm256_add_pd(hsq, _mm256_mul_pd(z, p))),
+        _mm256_mul_pd(k, ln2_lo),
+    );
+    _mm256_sub_pd(
+        _mm256_mul_pd(k, ln2_hi),
+        _mm256_sub_pd(_mm256_sub_pd(hsq, r), f),
+    )
+}
+
+/// 4-wide AVX2+FMA `digamma` helper for finite lanes in `[1e-10, 1e150)`.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn digamma_4_avx2(xv: core::arch::x86_64::__m256d) -> core::arch::x86_64::__m256d {
+    use core::arch::x86_64::{
+        _CMP_LT_OQ, _mm256_add_pd, _mm256_blendv_pd, _mm256_cmp_pd, _mm256_div_pd, _mm256_fmadd_pd,
+        _mm256_fnmadd_pd, _mm256_movemask_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_setzero_pd,
+        _mm256_sub_pd,
+    };
+    let half = _mm256_set1_pd(0.5);
+    let one = _mm256_set1_pd(1.0);
+    let two = _mm256_set1_pd(2.0);
+    let three = _mm256_set1_pd(3.0);
+    let four = _mm256_set1_pd(4.0);
+    let six = _mm256_set1_pd(6.0);
+    let eight = _mm256_set1_pd(8.0);
+    let ten = _mm256_set1_pd(10.0);
+    let b7 = _mm256_set1_pd(-3617.0 / 8160.0);
+    let b6 = _mm256_set1_pd(1.0 / 12.0);
+    let b5 = _mm256_set1_pd(-691.0 / 32760.0);
+    let b4 = _mm256_set1_pd(1.0 / 132.0);
+    let b3 = _mm256_set1_pd(-1.0 / 240.0);
+    let b2 = _mm256_set1_pd(1.0 / 252.0);
+    let b1 = _mm256_set1_pd(-1.0 / 120.0);
+    let b0 = _mm256_set1_pd(1.0 / 12.0);
+
+    let mut z = xv;
+    let mut acc = _mm256_setzero_pd();
+    if _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(z, ten)) != 0 {
+        // Per-lane masked 4-4-2-2 rational shifts into [10, 12): at most 4 `vdivpd`
+        // total even on heterogeneous lanes (down from 10 serial `vdivpd`s).
+        for _ in 0..2 {
+            let m4 = _mm256_cmp_pd::<_CMP_LT_OQ>(z, six);
+            if _mm256_movemask_pd(m4) != 0 {
+                let zt = _mm256_blendv_pd(one, z, m4);
+                let z1 = _mm256_add_pd(zt, one);
+                let z2 = _mm256_add_pd(zt, two);
+                let z3 = _mm256_add_pd(zt, three);
+                let p01 = _mm256_mul_pd(zt, z1);
+                let p23 = _mm256_mul_pd(z2, z3);
+                let num = _mm256_fmadd_pd(
+                    _mm256_add_pd(zt, z1),
+                    p23,
+                    _mm256_mul_pd(_mm256_add_pd(z2, z3), p01),
+                );
+                let den = _mm256_mul_pd(p01, p23);
+                acc = _mm256_blendv_pd(acc, _mm256_sub_pd(acc, _mm256_div_pd(num, den)), m4);
+                z = _mm256_blendv_pd(z, _mm256_add_pd(z, four), m4);
+            }
+        }
+        let m2a = _mm256_cmp_pd::<_CMP_LT_OQ>(z, eight);
+        if _mm256_movemask_pd(m2a) != 0 {
+            let zt = _mm256_blendv_pd(one, z, m2a);
+            let z1 = _mm256_add_pd(zt, one);
+            let step = _mm256_div_pd(_mm256_add_pd(zt, z1), _mm256_mul_pd(zt, z1));
+            acc = _mm256_blendv_pd(acc, _mm256_sub_pd(acc, step), m2a);
+            z = _mm256_blendv_pd(z, _mm256_add_pd(z, two), m2a);
+        }
+        let m2b = _mm256_cmp_pd::<_CMP_LT_OQ>(z, ten);
+        if _mm256_movemask_pd(m2b) != 0 {
+            let zt = _mm256_blendv_pd(one, z, m2b);
+            let z1 = _mm256_add_pd(zt, one);
+            let step = _mm256_div_pd(_mm256_add_pd(zt, z1), _mm256_mul_pd(zt, z1));
+            acc = _mm256_blendv_pd(acc, _mm256_sub_pd(acc, step), m2b);
+            z = _mm256_blendv_pd(z, _mm256_add_pd(z, two), m2b);
+        }
+    }
+    let inv_z = _mm256_div_pd(one, z);
+    let inv_z2 = _mm256_mul_pd(inv_z, inv_z);
+    let mut tail = _mm256_fmadd_pd(inv_z2, b7, b6);
+    tail = _mm256_fmadd_pd(inv_z2, tail, b5);
+    tail = _mm256_fmadd_pd(inv_z2, tail, b4);
+    tail = _mm256_fmadd_pd(inv_z2, tail, b3);
+    tail = _mm256_fmadd_pd(inv_z2, tail, b2);
+    tail = _mm256_fmadd_pd(inv_z2, tail, b1);
+    tail = _mm256_fmadd_pd(inv_z2, tail, b0);
+    // SAFETY: Caller guarantees `avx2,fma` and `z >= 10.0`.
+    let ln_z = unsafe { ln_4_avx2(z) };
+    _mm256_fnmadd_pd(
+        inv_z2,
+        tail,
+        _mm256_fnmadd_pd(half, inv_z, _mm256_add_pd(acc, ln_z)),
+    )
+}
+
+/// `out[i] = ln(1 + x[i])`; NaN for `x[i] < -1`.
+///
+/// Uses 4-wide AVX2+FMA Knuth `TwoSum(1, x)` + inline `msun` `ln` on `x86_64` for
+/// `x in [-0.5, 1e150)` (`< 2 eps`, preserving `-0.0` and subnormal `x`), falling back
+/// elementwise to `f64::ln_1p` on other targets and outside range.
+///
+/// # Panics
+/// Panics if the slices differ in length.
+pub fn ln1p(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+    ))]
+    if x.len() >= 4
+        && (cfg!(all(target_feature = "avx2", target_feature = "fma"))
+            || std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+    {
+        // SAFETY: Runtime or compile-time check confirmed AVX2 + FMA; slices have equal length.
+        unsafe { ln1p_avx2(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+        return;
+    }
+    ln1p_inlined(x, out);
+}
+
+/// Inline portable `out[i] = ln(1 + x[i])`.
+#[inline(always)]
+pub fn ln1p_inlined(x: &[f64], out: &mut [f64]) {
+    let n = x.len().min(out.len());
+    for i in 0..n {
+        out[i] = x[i].ln_1p();
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn ln1p_avx2(x: *const f64, out: *mut f64, n: usize) {
+    use core::arch::x86_64::{
+        _CMP_EQ_OQ, _CMP_GE_OQ, _CMP_LT_OQ, _mm256_add_pd, _mm256_and_pd, _mm256_blendv_pd,
+        _mm256_cmp_pd, _mm256_div_pd, _mm256_loadu_pd, _mm256_movemask_pd, _mm256_set1_pd,
+        _mm256_storeu_pd, _mm256_sub_pd,
+    };
+    let one = _mm256_set1_pd(1.0);
+    let neg_half = _mm256_set1_pd(-0.5);
+    let hi_lim = _mm256_set1_pd(1e150);
+    let mut i = 0_usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let xv = _mm256_loadu_pd(x.add(i));
+            let ok = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_GE_OQ>(xv, neg_half),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(xv, hi_lim),
+            );
+            if _mm256_movemask_pd(ok) == 0b1111 {
+                // Exact Knuth `TwoSum(1.0, x)`: `u + e == 1.0 + x` with zero rounding error.
+                let u = _mm256_add_pd(one, xv);
+                let v = _mm256_sub_pd(u, one);
+                let e = _mm256_add_pd(
+                    _mm256_sub_pd(one, _mm256_sub_pd(u, v)),
+                    _mm256_sub_pd(xv, v),
+                );
+                let res = _mm256_add_pd(ln_4_avx2(u), _mm256_div_pd(e, u));
+                let is_tiny = _mm256_cmp_pd::<_CMP_EQ_OQ>(u, one);
+                _mm256_storeu_pd(out.add(i), _mm256_blendv_pd(res, xv, is_tiny));
+            } else {
+                for k in 0..4 {
+                    *out.add(i + k) = (*x.add(i + k)).ln_1p();
+                }
+            }
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *out.add(i) = (*x.add(i)).ln_1p();
+        }
+        i += 1;
+    }
+}
+
+/// `out[i] = ln(1 + x[i]^2)`, overflow-free across the entire `f64` range.
+///
+/// Uses 4-wide AVX2+FMA `z2 = z*z` + Knuth `TwoSum(1, z2)` + inline `msun` `ln` on `x86_64`
+/// for `|x| < 1e150` (`< 2 eps`), falling back elementwise to [`crate::special::log1p_sq`]
+/// on other targets and for `|x| >= 1e150`.
+///
+/// # Panics
+/// Panics if the slices differ in length.
+pub fn log1p_sq(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+    ))]
+    if x.len() >= 4
+        && (cfg!(all(target_feature = "avx2", target_feature = "fma"))
+            || std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+    {
+        // SAFETY: Runtime or compile-time check confirmed AVX2 + FMA; slices have equal length.
+        unsafe { log1p_sq_avx2(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+        return;
+    }
+    log1p_sq_inlined(x, out);
+}
+
+/// Inline portable `out[i] = ln(1 + x[i]^2)`.
+#[inline(always)]
+pub fn log1p_sq_inlined(x: &[f64], out: &mut [f64]) {
+    let n = x.len().min(out.len());
+    for i in 0..n {
+        out[i] = crate::special::log1p_sq(x[i]);
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn log1p_sq_avx2(x: *const f64, out: *mut f64, n: usize) {
+    use core::arch::x86_64::{
+        _CMP_EQ_OQ, _CMP_LT_OQ, _mm256_add_pd, _mm256_and_pd, _mm256_blendv_pd,
+        _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_div_pd, _mm256_loadu_pd, _mm256_movemask_pd,
+        _mm256_mul_pd, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_storeu_pd, _mm256_sub_pd,
+    };
+    let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFF_u64.cast_signed()));
+    let one = _mm256_set1_pd(1.0);
+    let hi_lim = _mm256_set1_pd(1e150);
+    let mut i = 0_usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let xv = _mm256_loadu_pd(x.add(i));
+            let ax = _mm256_and_pd(xv, abs_mask);
+            let ok = _mm256_cmp_pd::<_CMP_LT_OQ>(ax, hi_lim);
+            if _mm256_movemask_pd(ok) == 0b1111 {
+                let z2 = _mm256_mul_pd(xv, xv);
+                let u = _mm256_add_pd(one, z2);
+                let v = _mm256_sub_pd(u, one);
+                let e = _mm256_add_pd(
+                    _mm256_sub_pd(one, _mm256_sub_pd(u, v)),
+                    _mm256_sub_pd(z2, v),
+                );
+                let res = _mm256_add_pd(ln_4_avx2(u), _mm256_div_pd(e, u));
+                let is_tiny = _mm256_cmp_pd::<_CMP_EQ_OQ>(u, one);
+                _mm256_storeu_pd(out.add(i), _mm256_blendv_pd(res, z2, is_tiny));
+            } else {
+                for k in 0..4 {
+                    *out.add(i + k) = crate::special::log1p_sq(*x.add(i + k));
+                }
+            }
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *out.add(i) = crate::special::log1p_sq(*x.add(i));
+        }
+        i += 1;
+    }
+}
+
+/// Inline portable `out[i] = ln(1 + a[i]^2 / b[i])` for `b > 0`, overflow-free across the entire
+/// IEEE-754 range.
+#[inline(always)]
+pub fn log1p_sq_div_inlined(a: Operand<'_>, b: Operand<'_>, out: &mut [f64]) {
+    let n = out.len();
+    for (i, dst) in out.iter_mut().enumerate().take(n) {
+        let ai = match a {
+            Operand::Slice(s) => s[i],
+            Operand::Same(v) => v,
+        };
+        let bi = match b {
+            Operand::Slice(s) => s[i],
+            Operand::Same(v) => v,
+        };
+        *dst = crate::special::log1p_sq_div(ai, bi);
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn log1p_sq_div_avx2_scalar_nu(z: *const f64, nu: f64, out: *mut f64, n: usize) {
+    use core::arch::x86_64::{
+        _CMP_EQ_OQ, _CMP_LT_OQ, _mm256_add_pd, _mm256_and_pd, _mm256_blendv_pd,
+        _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_div_pd, _mm256_loadu_pd, _mm256_movemask_pd,
+        _mm256_mul_pd, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_storeu_pd, _mm256_sub_pd,
+    };
+    let s = nu.sqrt();
+    let inv_s = s.recip();
+    if !(nu > 0.0 && nu.is_finite() && inv_s > 0.0 && inv_s.is_finite()) {
+        for i in 0..n {
+            // SAFETY: `i < n`.
+            unsafe {
+                *out.add(i) = crate::special::log1p_sq_div(*z.add(i), nu);
+            }
+        }
+        return;
+    }
+    let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFF_u64.cast_signed()));
+    let one = _mm256_set1_pd(1.0);
+    let vinv_s = _mm256_set1_pd(inv_s);
+    let hi_lim = _mm256_set1_pd(1e150);
+    let mut i = 0_usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let zv = _mm256_loadu_pd(z.add(i));
+            let wv = _mm256_mul_pd(zv, vinv_s);
+            let aw = _mm256_and_pd(wv, abs_mask);
+            let ok = _mm256_cmp_pd::<_CMP_LT_OQ>(aw, hi_lim);
+            if _mm256_movemask_pd(ok) == 0b1111 {
+                let w2 = _mm256_mul_pd(wv, wv);
+                let u = _mm256_add_pd(one, w2);
+                let v = _mm256_sub_pd(u, one);
+                let e = _mm256_add_pd(
+                    _mm256_sub_pd(one, _mm256_sub_pd(u, v)),
+                    _mm256_sub_pd(w2, v),
+                );
+                let res = _mm256_add_pd(ln_4_avx2(u), _mm256_div_pd(e, u));
+                let is_tiny = _mm256_cmp_pd::<_CMP_EQ_OQ>(u, one);
+                _mm256_storeu_pd(out.add(i), _mm256_blendv_pd(res, w2, is_tiny));
+            } else {
+                for k in 0..4 {
+                    *out.add(i + k) = crate::special::log1p_sq_div(*z.add(i + k), nu);
+                }
+            }
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *out.add(i) = crate::special::log1p_sq_div(*z.add(i), nu);
+        }
+        i += 1;
+    }
+}
+
+/// `out[i] = ln(1 + a[i]^2 / b[i])` for `b > 0`, overflow-free across the entire IEEE-754 range.
+pub fn log1p_sq_div(a: Operand<'_>, b: Operand<'_>, out: &mut [f64]) {
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+    ))]
+    if let (Operand::Slice(zs), Operand::Same(nu)) = (a, b)
+        && out.len() >= 4
+        && zs.len() >= out.len()
+        && (cfg!(all(target_feature = "avx2", target_feature = "fma"))
+            || std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+    {
+        // SAFETY: Runtime or compile-time check confirmed AVX2 + FMA; `zs.len() >= out.len()`.
+        unsafe { log1p_sq_div_avx2_scalar_nu(zs.as_ptr(), nu, out.as_mut_ptr(), out.len()) };
+        return;
+    }
+    log1p_sq_div_inlined(a, b, out);
+}
+
+/// `out[i] = ln |Gamma(x[i])|`.
+///
+/// Uses 4-wide AVX2+FMA per-lane masked 4-4-2-2-1 recurrence + Stirling tail on `x86_64` for
+/// `x in [1e-10, 1e150)` (excluding exact zeros `1.0`, `2.0`), falling back elementwise to
+/// [`lgamma_one`] / [`crate::special::lgamma`] on other targets and outside range.
+///
+/// # Panics
+/// Panics if the slices differ in length.
+pub fn lgamma(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+    ))]
+    if x.len() >= 4
+        && (cfg!(all(target_feature = "avx2", target_feature = "fma"))
+            || std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+    {
+        // SAFETY: Runtime or compile-time check confirmed AVX2 + FMA; slices have equal length.
+        unsafe { lgamma_avx2(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+        return;
+    }
+    lgamma_loop::<false>(x, out);
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(clippy::too_many_lines)]
+unsafe fn lgamma_avx2(x: *const f64, out: *mut f64, n: usize) {
+    use core::arch::x86_64::{
+        _CMP_EQ_OQ, _CMP_GE_OQ, _CMP_LT_OQ, _mm256_add_pd, _mm256_and_pd, _mm256_blendv_pd,
+        _mm256_cmp_pd, _mm256_div_pd, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_movemask_pd,
+        _mm256_mul_pd, _mm256_or_pd, _mm256_set1_pd, _mm256_storeu_pd, _mm256_sub_pd,
+    };
+    let lo_lim = _mm256_set1_pd(1e-10);
+    let half = _mm256_set1_pd(0.5);
+    let one = _mm256_set1_pd(1.0);
+    let two = _mm256_set1_pd(2.0);
+    let three = _mm256_set1_pd(3.0);
+    let four = _mm256_set1_pd(4.0);
+    let six = _mm256_set1_pd(6.0);
+    let eight = _mm256_set1_pd(8.0);
+    let nine = _mm256_set1_pd(9.0);
+    let ten = _mm256_set1_pd(10.0);
+    let hi_lim = _mm256_set1_pd(1e150);
+    let c_const = _mm256_set1_pd(crate::special::HALF_LN_2PI - 0.5);
+    let s6 = _mm256_set1_pd(1.0 / 156.0);
+    let s5 = _mm256_set1_pd(-691.0 / 360_360.0);
+    let s4 = _mm256_set1_pd(1.0 / 1188.0);
+    let s3 = _mm256_set1_pd(-1.0 / 1680.0);
+    let s2 = _mm256_set1_pd(1.0 / 1260.0);
+    let s1 = _mm256_set1_pd(-1.0 / 360.0);
+    let s0 = _mm256_set1_pd(1.0 / 12.0);
+
+    let mut i = 0_usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let xv = _mm256_loadu_pd(x.add(i));
+            let in_range = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_GE_OQ>(xv, lo_lim),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(xv, hi_lim),
+            );
+            let is_zero_root = _mm256_or_pd(
+                _mm256_cmp_pd::<_CMP_EQ_OQ>(xv, one),
+                _mm256_cmp_pd::<_CMP_EQ_OQ>(xv, two),
+            );
+            if _mm256_movemask_pd(in_range) == 0b1111 && _mm256_movemask_pd(is_zero_root) == 0 {
+                let mut z = xv;
+                let mut prod = one;
+                let any_lt_10 = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(z, ten)) != 0;
+                if any_lt_10 {
+                    // Unrolled per-lane masked 4-4-2-2-1 shift into [10, 12): max 4 steps even for
+                    // heterogeneous lanes (e.g. Beta(kappa*mu, kappa*(1-mu))), zero loop hazard.
+                    for _ in 0..2 {
+                        let m4 = _mm256_cmp_pd::<_CMP_LT_OQ>(z, six);
+                        if _mm256_movemask_pd(m4) != 0 {
+                            let zt = _mm256_blendv_pd(one, z, m4);
+                            let p01 = _mm256_mul_pd(zt, _mm256_add_pd(zt, one));
+                            let p23 =
+                                _mm256_mul_pd(_mm256_add_pd(zt, two), _mm256_add_pd(zt, three));
+                            let p4 = _mm256_mul_pd(p01, p23);
+                            prod = _mm256_blendv_pd(prod, _mm256_mul_pd(prod, p4), m4);
+                            z = _mm256_blendv_pd(z, _mm256_add_pd(z, four), m4);
+                        }
+                    }
+                    let m2a = _mm256_cmp_pd::<_CMP_LT_OQ>(z, eight);
+                    if _mm256_movemask_pd(m2a) != 0 {
+                        let zt = _mm256_blendv_pd(one, z, m2a);
+                        let p2 = _mm256_mul_pd(zt, _mm256_add_pd(zt, one));
+                        prod = _mm256_blendv_pd(prod, _mm256_mul_pd(prod, p2), m2a);
+                        z = _mm256_blendv_pd(z, _mm256_add_pd(z, two), m2a);
+                    }
+                    let m2b = _mm256_cmp_pd::<_CMP_LT_OQ>(z, nine);
+                    if _mm256_movemask_pd(m2b) != 0 {
+                        let zt = _mm256_blendv_pd(one, z, m2b);
+                        let p2 = _mm256_mul_pd(zt, _mm256_add_pd(zt, one));
+                        prod = _mm256_blendv_pd(prod, _mm256_mul_pd(prod, p2), m2b);
+                        z = _mm256_blendv_pd(z, _mm256_add_pd(z, two), m2b);
+                    }
+                    let m1 = _mm256_cmp_pd::<_CMP_LT_OQ>(z, ten);
+                    if _mm256_movemask_pd(m1) != 0 {
+                        prod = _mm256_blendv_pd(prod, _mm256_mul_pd(prod, z), m1);
+                        z = _mm256_blendv_pd(z, _mm256_add_pd(z, one), m1);
+                    }
+                }
+                let ln_z = ln_4_avx2(z);
+                let ln_prod = if any_lt_10 {
+                    ln_4_avx2(prod)
+                } else {
+                    core::arch::x86_64::_mm256_setzero_pd()
+                };
+                let r = _mm256_div_pd(one, z);
+                let r2 = _mm256_mul_pd(r, r);
+                let mut st = _mm256_fmadd_pd(r2, s6, s5);
+                st = _mm256_fmadd_pd(r2, st, s4);
+                st = _mm256_fmadd_pd(r2, st, s3);
+                st = _mm256_fmadd_pd(r2, st, s2);
+                st = _mm256_fmadd_pd(r2, st, s1);
+                st = _mm256_fmadd_pd(r2, st, s0);
+                let tail = _mm256_add_pd(c_const, _mm256_sub_pd(_mm256_mul_pd(r, st), ln_prod));
+                let res = _mm256_fmadd_pd(_mm256_sub_pd(z, half), _mm256_sub_pd(ln_z, one), tail);
+                _mm256_storeu_pd(out.add(i), res);
+            } else {
+                for k in 0..4 {
+                    *out.add(i + k) = lgamma_one::<true>(*x.add(i + k));
+                }
+            }
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *out.add(i) = lgamma_one::<true>(*x.add(i));
+        }
+        i += 1;
+    }
+}
+
+/// `out[i] = psi(x[i]) = d/dx ln Gamma(x[i])` for `x > 0`.
+///
+/// Uses 4-wide AVX2+FMA combined rational recurrence + 8-term Horner Bernoulli tail on `x86_64`,
+/// and a portable auto-vectorizing 4-lane recurrence + Bernoulli fast path on other targets
+/// for `x in [1e-10, 1e150)`, falling back elementwise to [`digamma_one`].
+/// Max absolute error `<= 6e-15`.
+///
+/// # Panics
+/// Panics if the slices differ in length.
+pub fn digamma(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+    ))]
+    if x.len() >= 4
+        && (cfg!(all(target_feature = "avx2", target_feature = "fma"))
+            || std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+    {
+        // SAFETY: Runtime or compile-time check confirmed AVX2 + FMA; slices have equal length.
+        unsafe { digamma_avx2(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+        return;
+    }
+    digamma_portable::<{ cfg!(target_arch = "aarch64") }>(x, out);
+}
+
+#[inline]
+fn digamma_portable<const FMA: bool>(x: &[f64], out: &mut [f64]) {
+    let (x_chunks, x_rem) = x.as_chunks::<4>();
+    let (o_chunks, o_rem) = out.as_chunks_mut::<4>();
+    for (xb, ob) in x_chunks.iter().zip(o_chunks.iter_mut()) {
+        if xb.iter().all(|&v| (1e-10..1e150).contains(&v)) {
+            let mut z = *xb;
+            let mut acc = [0.0_f64; 4];
+            if z[0] < 10.0 || z[1] < 10.0 || z[2] < 10.0 || z[3] < 10.0 {
+                // Per-lane masked 4-4-2-2 rational shifts into [10, 12): at most 4 divisions
+                // total even when lanes have heterogeneous magnitudes.
+                for _ in 0..2 {
+                    if z[0] < 6.0 || z[1] < 6.0 || z[2] < 6.0 || z[3] < 6.0 {
+                        for k in 0..4 {
+                            let need = z[k] < 6.0;
+                            let zk = if need { z[k] } else { 1.0 };
+                            let z1 = zk + 1.0;
+                            let z2 = zk + 2.0;
+                            let z3 = zk + 3.0;
+                            let p01 = zk * z1;
+                            let p23 = z2 * z3;
+                            let num = madd::<FMA>(zk + z1, p23, (z2 + z3) * p01);
+                            let step = num / (p01 * p23);
+                            acc[k] = if need { acc[k] - step } else { acc[k] };
+                            z[k] = if need { z[k] + 4.0 } else { z[k] };
+                        }
+                    }
+                }
+                if z[0] < 8.0 || z[1] < 8.0 || z[2] < 8.0 || z[3] < 8.0 {
+                    for k in 0..4 {
+                        let need = z[k] < 8.0;
+                        let zk = if need { z[k] } else { 1.0 };
+                        let z1 = zk + 1.0;
+                        let step = (zk + z1) / (zk * z1);
+                        acc[k] = if need { acc[k] - step } else { acc[k] };
+                        z[k] = if need { z[k] + 2.0 } else { z[k] };
+                    }
+                }
+                if z[0] < 10.0 || z[1] < 10.0 || z[2] < 10.0 || z[3] < 10.0 {
+                    for k in 0..4 {
+                        let need = z[k] < 10.0;
+                        let zk = if need { z[k] } else { 1.0 };
+                        let z1 = zk + 1.0;
+                        let step = (zk + z1) / (zk * z1);
+                        acc[k] = if need { acc[k] - step } else { acc[k] };
+                        z[k] = if need { z[k] + 2.0 } else { z[k] };
+                    }
+                }
+            }
+            for k in 0..4 {
+                let zk = z[k];
+                let inv_z = 1.0 / zk;
+                let inv_z2 = inv_z * inv_z;
+                let mut asym = madd::<FMA>(inv_z2, -3617.0 / 8160.0, 1.0 / 12.0);
+                asym = madd::<FMA>(inv_z2, asym, -691.0 / 32760.0);
+                asym = madd::<FMA>(inv_z2, asym, 1.0 / 132.0);
+                asym = madd::<FMA>(inv_z2, asym, -1.0 / 240.0);
+                asym = madd::<FMA>(inv_z2, asym, 1.0 / 252.0);
+                asym = madd::<FMA>(inv_z2, asym, -1.0 / 120.0);
+                asym = madd::<FMA>(inv_z2, asym, 1.0 / 12.0);
+                ob[k] = acc[k] + ln_one::<FMA>(zk) - 0.5 * inv_z - inv_z2 * asym;
+            }
+        } else {
+            for k in 0..4 {
+                ob[k] = digamma_one::<FMA>(xb[k]);
+            }
+        }
+    }
+    for (o, &v) in o_rem.iter_mut().zip(x_rem) {
+        *o = digamma_one::<FMA>(v);
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn digamma_avx2(x: *const f64, out: *mut f64, n: usize) {
+    use core::arch::x86_64::{
+        _CMP_GE_OQ, _CMP_LT_OQ, _mm256_and_pd, _mm256_cmp_pd, _mm256_loadu_pd, _mm256_movemask_pd,
+        _mm256_set1_pd, _mm256_storeu_pd,
+    };
+    let lo_lim = _mm256_set1_pd(1e-10);
+    let hi_lim = _mm256_set1_pd(1e150);
+
+    let mut i = 0_usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let xv = _mm256_loadu_pd(x.add(i));
+            let ok = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_GE_OQ>(xv, lo_lim),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(xv, hi_lim),
+            );
+            if _mm256_movemask_pd(ok) == 0b1111 {
+                _mm256_storeu_pd(out.add(i), digamma_4_avx2(xv));
+            } else {
+                for k in 0..4 {
+                    *out.add(i + k) = digamma_one::<true>(*x.add(i + k));
+                }
+            }
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *out.add(i) = digamma_one::<true>(*x.add(i));
+        }
+        i += 1;
+    }
+}
+
+/// Fused 4-wide AVX2+FMA `dst[i] += g[i] * digamma(x[i])` in YMM registers (zero temp buffer,
+/// preserving exact `g[i] == 0.0 => +0.0` even for invalid/NaN `x[i]`).
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn add_lgamma_grad_avx2(dst: *mut f64, g: *const f64, x: *const f64, n: usize) {
+    use core::arch::x86_64::{
+        _CMP_EQ_OQ, _CMP_GE_OQ, _CMP_LT_OQ, _mm256_and_pd, _mm256_blendv_pd, _mm256_cmp_pd,
+        _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_movemask_pd, _mm256_set1_pd, _mm256_setzero_pd,
+        _mm256_storeu_pd,
+    };
+    let zero = _mm256_setzero_pd();
+    let one = _mm256_set1_pd(1.0);
+    let lo_lim = _mm256_set1_pd(1e-10);
+    let hi_lim = _mm256_set1_pd(1e150);
+
+    let mut i = 0_usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let gv = _mm256_loadu_pd(g.add(i));
+            let g_zero = _mm256_cmp_pd::<_CMP_EQ_OQ>(gv, zero);
+            let zmask = _mm256_movemask_pd(g_zero);
+            if zmask == 0b1111 {
+                i += 4;
+                continue;
+            }
+            let xv = _mm256_loadu_pd(x.add(i));
+            let x_safe = _mm256_blendv_pd(xv, one, g_zero);
+            let ok = _mm256_and_pd(
+                _mm256_cmp_pd::<_CMP_GE_OQ>(x_safe, lo_lim),
+                _mm256_cmp_pd::<_CMP_LT_OQ>(x_safe, hi_lim),
+            );
+            if _mm256_movemask_pd(ok) == 0b1111 {
+                let psi = digamma_4_avx2(x_safe);
+                let dv = _mm256_loadu_pd(dst.add(i));
+                let updated = _mm256_fmadd_pd(gv, psi, dv);
+                let out_v = if zmask == 0 {
+                    updated
+                } else {
+                    _mm256_blendv_pd(updated, dv, g_zero)
+                };
+                _mm256_storeu_pd(dst.add(i), out_v);
+            } else {
+                for k in 0..4 {
+                    let gi = *g.add(i + k);
+                    if gi != 0.0 {
+                        *dst.add(i + k) =
+                            madd::<true>(gi, digamma_one::<true>(*x.add(i + k)), *dst.add(i + k));
+                    }
+                }
+            }
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            let gi = *g.add(i);
+            if gi != 0.0 {
+                *dst.add(i) = madd::<true>(gi, digamma_one::<true>(*x.add(i)), *dst.add(i));
+            }
         }
         i += 1;
     }
@@ -2779,6 +3721,118 @@ pub unsafe fn hypot_avx2_slice(a: &[f64], b: &[f64], out: &mut [f64]) {
     }
 }
 
+/// Direct AVX2+FMA `ln1p` entrypoint for callers already inside `#[target_feature(enable = "avx2,fma")]`.
+///
+/// # Safety
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+///
+/// # Panics
+/// Panics if `x.len() != out.len()`.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub unsafe fn ln1p_avx2_slice(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    if x.len() >= 4 {
+        // SAFETY: AVX2+FMA guaranteed by function precondition; lengths match.
+        unsafe { ln1p_avx2(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+    } else {
+        ln1p_inlined(x, out);
+    }
+}
+
+/// Direct AVX2+FMA `log1p_sq` entrypoint for callers already inside `#[target_feature(enable = "avx2,fma")]`.
+///
+/// # Safety
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+///
+/// # Panics
+/// Panics if `x.len() != out.len()`.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub unsafe fn log1p_sq_avx2_slice(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    if x.len() >= 4 {
+        // SAFETY: AVX2+FMA guaranteed by function precondition; lengths match.
+        unsafe { log1p_sq_avx2(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+    } else {
+        log1p_sq_inlined(x, out);
+    }
+}
+
+/// Direct AVX2+FMA `log1p_sq_div` entrypoint for callers already inside `#[target_feature(enable = "avx2,fma")]`.
+///
+/// # Safety
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub unsafe fn log1p_sq_div_avx2_slice(a: Operand<'_>, b: Operand<'_>, out: &mut [f64]) {
+    if let (Operand::Slice(zs), Operand::Same(nu)) = (a, b)
+        && out.len() >= 4
+        && zs.len() >= out.len()
+    {
+        // SAFETY: AVX2+FMA guaranteed by function precondition; `zs.len() >= out.len()`.
+        unsafe { log1p_sq_div_avx2_scalar_nu(zs.as_ptr(), nu, out.as_mut_ptr(), out.len()) };
+    } else {
+        log1p_sq_div_inlined(a, b, out);
+    }
+}
+
+/// Direct AVX2+FMA `lgamma` entrypoint for callers already inside `#[target_feature(enable = "avx2,fma")]`.
+///
+/// # Safety
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+///
+/// # Panics
+/// Panics if `x.len() != out.len()`.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub unsafe fn lgamma_avx2_slice(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    if x.len() >= 4 {
+        // SAFETY: AVX2+FMA guaranteed by function precondition; lengths match.
+        unsafe { lgamma_avx2(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+    } else {
+        lgamma_loop::<true>(x, out);
+    }
+}
+
+/// Direct AVX2+FMA `dst[i] += g[i] * digamma(x[i])` entrypoint for callers already inside
+/// `#[target_feature(enable = "avx2,fma")]` (fused in YMM registers, zero temp buffer).
+///
+/// # Safety
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub unsafe fn add_lgamma_grad_avx2_slice(dst: &mut [f64], g: &[f64], x: &[f64]) {
+    let n = dst.len().min(g.len()).min(x.len());
+    if n >= 4 {
+        // SAFETY: AVX2+FMA guaranteed by function precondition; `n` bounds all 3 pointers.
+        unsafe { add_lgamma_grad_avx2(dst.as_mut_ptr(), g.as_ptr(), x.as_ptr(), n) };
+    } else {
+        add_lgamma_grad_loop::<true>(dst, g, x);
+    }
+}
+
 /// Inline `dst[i] += g[i] * sign(x[i])`.
 #[inline(always)]
 pub fn add_abs_grad_inlined<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]) {
@@ -2795,6 +3849,12 @@ pub fn add_square_grad_inlined<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &
 #[inline(always)]
 pub fn add_ln_grad_inlined<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]) {
     add_ln_grad_loop::<FMA>(dst, g, x);
+}
+
+/// Inline `dst[i] += g[i] * (2 * x[i]) / (1 + x[i]^2)` (overflow-safe for `|x| > 1e150`).
+#[inline(always)]
+pub fn add_log1p_sq_grad_inlined<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]) {
+    add_log1p_sq_grad_loop::<FMA>(dst, g, x);
 }
 
 /// Inline `dst[i] -= g[i] * out[i]^2` (zero when `g[i] == 0`).
@@ -3786,6 +4846,341 @@ mod tests {
             }
             let ref_dot = sum_product(&a, Operand::Slice(&b));
             assert!((ab - ref_dot).abs() <= 1e-13 * (1.0 + ref_dot.abs()));
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::similar_names,
+        clippy::too_many_lines
+    )]
+    fn ln1p_log1p_sq_lgamma_digamma_avx2_and_fused_grad_parity() {
+        for n in [0_usize, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17] {
+            let xs_ln1p: Vec<f64> = (0..n).map(|i| -0.45 + (i as f64) * 0.67).collect();
+            let xs_pos: Vec<f64> = (0..n).map(|i| 0.52 + (i as f64) * 0.73).collect();
+            let mut out = vec![0.0; n];
+
+            ln1p(&xs_ln1p, &mut out);
+            for (&x, &y) in xs_ln1p.iter().zip(&out) {
+                let want = x.ln_1p();
+                assert!(
+                    (y - want).abs() <= 4.0 * f64::EPSILON * want.abs().max(1e-300),
+                    "ln1p({x}): got {y} want {want}"
+                );
+            }
+
+            lgamma(&xs_pos, &mut out);
+            for (&x, &y) in xs_pos.iter().zip(&out) {
+                let want = crate::special::lgamma(x);
+                assert!(
+                    (y - want).abs() <= 16.0 * f64::EPSILON * want.abs().max(1.0),
+                    "lgamma({x}): got {y} want {want}"
+                );
+            }
+
+            digamma(&xs_pos, &mut out);
+            for (&x, &y) in xs_pos.iter().zip(&out) {
+                let want = crate::special::digamma(x);
+                assert!(
+                    (y - want).abs() <= 16.0 * f64::EPSILON * want.abs().max(1.0),
+                    "digamma({x}): got {y} want {want}"
+                );
+            }
+
+            // Fused AVX2 `add_lgamma_grad_avx2_slice` parity (including mixed zero adjoints!).
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                let g: Vec<f64> = (0..n)
+                    .map(|i| {
+                        if i % 3 == 0 {
+                            0.0
+                        } else {
+                            -1.25 + 0.4 * (i as f64)
+                        }
+                    })
+                    .collect();
+                let mut x_mixed = xs_pos.clone();
+                for i in (0..n).step_by(3) {
+                    x_mixed[i] = if i % 2 == 0 { -1.0 } else { f64::NAN };
+                }
+                let mut dst_avx = vec![0.35_f64; n];
+                let mut dst_ref = vec![0.35_f64; n];
+                // SAFETY: AVX2+FMA detected above.
+                unsafe { add_lgamma_grad_avx2_slice(&mut dst_avx, &g, &x_mixed) };
+                add_lgamma_grad_inlined::<false>(&mut dst_ref, &g, &x_mixed);
+                for i in 0..n {
+                    assert!(
+                        (dst_avx[i] - dst_ref[i]).abs() <= 6e-15 * dst_ref[i].abs().max(1.0),
+                        "add_lgamma_grad_avx2_slice n={n} i={i}: got {} want {}",
+                        dst_avx[i],
+                        dst_ref[i]
+                    );
+                }
+            }
+        }
+        let edge_ln1p = [
+            -0.0_f64,
+            0.0,
+            1e-300,
+            -1e-16,
+            -0.99,
+            -1.0,
+            -2.0,
+            1e100,
+            1e200,
+            f64::INFINITY,
+            f64::NAN,
+            0.25,
+        ];
+        let mut out = [0.0; 12];
+        ln1p(&edge_ln1p, &mut out);
+        assert!(out[0] == 0.0 && out[0].is_sign_negative());
+        assert!(out[1] == 0.0 && out[1].is_sign_positive());
+        assert_eq!(out[2], 1e-300);
+        assert!((out[3] - (-1e-16_f64).ln_1p()).abs() <= 2e-31);
+        assert!((out[4] - (-0.99_f64).ln_1p()).abs() <= 1e-14);
+        assert_eq!(out[5], f64::NEG_INFINITY);
+        assert!(out[6].is_nan());
+        assert!((out[7] - (1e100_f64).ln_1p()).abs() <= 1e-12);
+        assert!((out[8] - (1e200_f64).ln_1p()).abs() <= 1e-12);
+        assert_eq!(out[9], f64::INFINITY);
+        assert!(out[10].is_nan());
+
+        let edge_sq = [
+            -0.0_f64,
+            0.0,
+            1e-160,
+            -1e-8,
+            0.5,
+            -3.25,
+            1e140,
+            -1e150,
+            1e200,
+            -1e300,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            1.0,
+        ];
+        let mut out_sq = [0.0; 14];
+        log1p_sq(&edge_sq, &mut out_sq);
+        assert_eq!(out_sq[0], 0.0);
+        assert_eq!(out_sq[1], 0.0);
+        assert_eq!(out_sq[2], (1e-160_f64 * 1e-160_f64).ln_1p());
+        assert!((out_sq[3] - (1e-16_f64).ln_1p()).abs() <= 1e-30);
+        assert!((out_sq[4] - 0.25_f64.ln_1p()).abs() <= 1e-15);
+        assert!((out_sq[8] - 2.0 * 1e200_f64.ln()).abs() <= 1e-12);
+        assert!((out_sq[9] - 2.0 * 1e300_f64.ln()).abs() <= 1e-12);
+        assert_eq!(out_sq[10], f64::INFINITY);
+        assert_eq!(out_sq[11], f64::INFINITY);
+        assert!(out_sq[12].is_nan());
+        assert!((out_sq[13] - core::f64::consts::LN_2).abs() <= 4.0 * f64::EPSILON);
+
+        let root_grid: Vec<f64> = (0..1000).map(|i| 0.05 + f64::from(i) * 0.012).collect();
+        let mut dg_avx = vec![0.0; root_grid.len()];
+        let mut dg_port = vec![0.0; root_grid.len()];
+        digamma(&root_grid, &mut dg_avx);
+        digamma_portable::<false>(&root_grid, &mut dg_port);
+        for i in 0..root_grid.len() {
+            let x = root_grid[i];
+            let ref_v = crate::special::digamma(x);
+            let scale = ref_v.abs().max(1.0);
+            assert!((dg_avx[i] - ref_v).abs() <= 6e-15 * scale);
+            assert!((dg_port[i] - ref_v).abs() <= 6e-15 * scale);
+        }
+        let hetero = [
+            0.05, 6.5, 1.4616, 12.3, 0.25, 1e100, 3.7, 9.5, 15.0, 20.0, 30.0, 100.0,
+        ];
+        let mut h_lg_avx = [0.0; 12];
+        let mut h_dg_avx = [0.0; 12];
+        lgamma(&hetero, &mut h_lg_avx);
+        digamma(&hetero, &mut h_dg_avx);
+        for i in 0..hetero.len() {
+            let w_lg = crate::special::lgamma(hetero[i]);
+            let w_dg = crate::special::digamma(hetero[i]);
+            assert!((h_lg_avx[i] - w_lg).abs() <= 32.0 * f64::EPSILON * w_lg.abs().max(1.0));
+            assert!((h_dg_avx[i] - w_dg).abs() <= 6e-15 * w_dg.abs().max(1.0));
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::similar_names,
+        clippy::too_many_lines
+    )]
+    fn log1p_sq_grad_no_intermediate_overflow_and_unaligned_n137_fused_parity() {
+        // P2.5 regression: compute `deriv = (2 * x) / (1 + x^2)` BEFORE multiplying by `g` so
+        // `x = 1e100, g = 1e250` yields exact `2e150` instead of overflowing `2 * x * g -> +inf`.
+        let xs = [1e100_f64, -1e100, 1e200, -0.0, 0.0];
+        let gs = [1e250_f64, 1e250, 1e250, 1e250, 1e250];
+        let mut dst_fma = [0.0_f64; 5];
+        let mut dst_nofma = [0.0_f64; 5];
+        add_log1p_sq_grad_inlined::<true>(&mut dst_fma, &gs, &xs);
+        add_log1p_sq_grad_inlined::<false>(&mut dst_nofma, &gs, &xs);
+        for dst in [&dst_fma, &dst_nofma] {
+            assert!((dst[0] - 2e150).abs() <= 4.0 * f64::EPSILON * 2e150);
+            assert!((dst[1] + 2e150).abs() <= 4.0 * f64::EPSILON * 2e150);
+            assert!((dst[2] - 2e50).abs() <= 4.0 * f64::EPSILON * 2e50);
+            assert_eq!(dst[3], 0.0);
+            assert_eq!(dst[4], 0.0);
+        }
+        // Also verify fast-path (all `|x| <= 1e150`, no `0.0` in `g`) directly!
+        let xs_fast = [1e100_f64, -1e100, 1e100, -1e100];
+        let gs_fast = [1e250_f64; 4];
+        let mut dst_fast = [0.0_f64; 4];
+        add_log1p_sq_grad_inlined::<true>(&mut dst_fast, &gs_fast, &xs_fast);
+        assert!((dst_fast[0] - 2e150).abs() <= 4.0 * f64::EPSILON * 2e150);
+        assert!((dst_fast[1] + 2e150).abs() <= 4.0 * f64::EPSILON * 2e150);
+
+        // P2.6: Explicitly offset unaligned `N = 137` (`&buf[1..138]`) across AVX2 forward &
+        // fused gradient kernels (`ln1p`, `log1p_sq`, `log1p_sq_div`, `lgamma`, `digamma`,
+        // `add_lgamma_grad_avx2_slice`, `add_log1p_sq_grad_inlined`, `add_log1p_sq_div_grad_inlined`).
+        let n = 137_usize;
+        let x_pos_buf: Vec<f64> = (0..n + 3).map(|i| 0.35 + (i as f64) * 0.17).collect();
+        let x_signed_buf: Vec<f64> = (0..n + 3).map(|i| -8.5 + (i as f64) * 0.13).collect();
+        let g_buf: Vec<f64> = (0..n + 3)
+            .map(|i| {
+                if i % 5 == 0 {
+                    0.0
+                } else {
+                    -1.7 + 0.09 * (i as f64)
+                }
+            })
+            .collect();
+
+        for offset in [1_usize, 2, 3] {
+            let xp = &x_pos_buf[offset..offset + n];
+            let xs = &x_signed_buf[offset..offset + n];
+            let g = &g_buf[offset..offset + n];
+
+            let mut out_buf = vec![0.0_f64; n + 3];
+            let out = &mut out_buf[offset..offset + n];
+            lgamma(xp, out);
+            for i in 0..n {
+                let want = crate::special::lgamma(xp[i]);
+                assert!(
+                    (out[i] - want).abs() <= 16.0 * f64::EPSILON * want.abs().max(1.0),
+                    "unaligned lgamma off={offset} i={i}"
+                );
+            }
+            digamma(xp, out);
+            for i in 0..n {
+                let want = crate::special::digamma(xp[i]);
+                assert!(
+                    (out[i] - want).abs() <= 16.0 * f64::EPSILON * want.abs().max(1.0),
+                    "unaligned digamma off={offset} i={i}"
+                );
+            }
+            log1p_sq(xs, out);
+            for i in 0..n {
+                let want = crate::special::log1p_sq(xs[i]);
+                assert!(
+                    (out[i] - want).abs() <= 8.0 * f64::EPSILON * want.abs().max(1.0),
+                    "unaligned log1p_sq off={offset} i={i}"
+                );
+            }
+
+            let nu = 4.5_f64;
+            log1p_sq_div(Operand::Slice(xs), Operand::Same(nu), out);
+            for i in 0..n {
+                let want = crate::special::log1p_sq_div(xs[i], nu);
+                assert!(
+                    (out[i] - want).abs() <= 8.0 * f64::EPSILON * want.abs().max(1.0),
+                    "unaligned log1p_sq_div off={offset} i={i}"
+                );
+            }
+
+            let mut da_buf = vec![0.25_f64; n + 3];
+            let mut db_s = 0.1_f64;
+            add_log1p_sq_div_grad_inlined::<true>(
+                Some(&mut da_buf[offset..offset + n]),
+                None,
+                Some(&mut db_s),
+                g,
+                Operand::Slice(xs),
+                Operand::Same(nu),
+            );
+            let mut ref_db = 0.1_f64;
+            for i in 0..n {
+                let (wa, wb) = log1p_sq_div_derivs_one(xs[i], nu);
+                let want_a = 0.25 + if g[i] == 0.0 { 0.0 } else { g[i] * wa };
+                if g[i] != 0.0 {
+                    ref_db += g[i] * wb;
+                }
+                assert!(
+                    (da_buf[offset + i] - want_a).abs() <= 1e-13 * want_a.abs().max(1.0),
+                    "unaligned add_log1p_sq_div_grad_a off={offset} i={i}"
+                );
+            }
+            assert!((db_s - ref_db).abs() <= 1e-12 * ref_db.abs().max(1.0));
+
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                let mut dst_avx_buf = vec![0.5_f64; n + 3];
+                let mut dst_ref_buf = vec![0.5_f64; n + 3];
+                // SAFETY: AVX2+FMA detected above; equal-length unaligned slices.
+                unsafe {
+                    add_lgamma_grad_avx2_slice(&mut dst_avx_buf[offset..offset + n], g, xp);
+                }
+                add_lgamma_grad_inlined::<false>(&mut dst_ref_buf[offset..offset + n], g, xp);
+                for i in 0..n {
+                    let got = dst_avx_buf[offset + i];
+                    let want = dst_ref_buf[offset + i];
+                    assert!(
+                        (got - want).abs() <= 6e-15 * want.abs().max(1.0),
+                        "unaligned add_lgamma_grad_avx2_slice off={offset} i={i}: got {got} want {want}"
+                    );
+                }
+            }
+        }
+
+        // Astra R2 regressions on `add_log1p_sq_div_grad_inlined`:
+        // 1) `z = 1e-250, nu = 1e-100` must NOT prematurely underflow `dnu = -1e-300` (nor `dz = 2e-150`).
+        // 2) `z = 2e150, nu = 1e300` gives exact `dz = 8e-151, dnu = -8e-301`.
+        // 3) `nu <= 0.0` (`-1.0`, `0.0`) gives `NaN` for both `da` and `db`.
+        {
+            let mut da = [0.0_f64; 1];
+            let mut db_s = 0.0_f64;
+            add_log1p_sq_div_grad_inlined::<true>(
+                Some(&mut da),
+                None,
+                Some(&mut db_s),
+                &[1.0],
+                Operand::Slice(&[1e-250]),
+                Operand::Same(1e-100),
+            );
+            assert!((da[0] - 2e-150).abs() <= 4.0 * f64::EPSILON * 2e-150);
+            assert!((db_s + 1e-300).abs() <= 4.0 * f64::EPSILON * 1e-300);
+
+            let mut da2 = [0.0_f64; 1];
+            let mut db2 = [0.0_f64; 1];
+            add_log1p_sq_div_grad_inlined::<false>(
+                Some(&mut da2),
+                Some(&mut db2),
+                None,
+                &[1.0],
+                Operand::Slice(&[2e150]),
+                Operand::Same(1e300),
+            );
+            assert!((da2[0] - 8e-151).abs() <= 4.0 * f64::EPSILON * 8e-151);
+            assert!((db2[0] + 8e-301).abs() <= 4.0 * f64::EPSILON * 8e-301);
+
+            for bad_nu in [-1.0_f64, 0.0] {
+                let mut da_bad = [0.0_f64; 1];
+                let mut db_bad = [0.0_f64; 1];
+                add_log1p_sq_div_grad_inlined::<true>(
+                    Some(&mut da_bad),
+                    Some(&mut db_bad),
+                    None,
+                    &[1.0],
+                    Operand::Slice(&[2.0]),
+                    Operand::Same(bad_nu),
+                );
+                assert!(da_bad[0].is_nan(), "da at nu={bad_nu} must be NaN");
+                assert!(db_bad[0].is_nan(), "db at nu={bad_nu} must be NaN");
+            }
         }
     }
 }

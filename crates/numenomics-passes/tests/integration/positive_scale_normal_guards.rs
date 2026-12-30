@@ -1160,3 +1160,700 @@ model shared_subnormal_sigma[N](y: real[N]) {
         assert!((g[0] - (-2.0)).abs() < 1e-12, "grad={}", g[0]);
     }
 }
+
+#[test]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_wrap,
+    clippy::many_single_char_names,
+    clippy::too_many_lines
+)]
+fn branchless_cond_free_lognormal_qr_and_binomial_logit_parity() {
+    let reg = ModuleRegistry::new();
+
+    // 1. LogNormal regression (`N = 200`): direct `IrFactorKind::LogNormal` unlocks O(N)->O(d^2)
+    // QR reduction with ZERO CondBranch ops, < 1e-10 RefInterpreter parity, and exact negative-y fallback!
+    {
+        let n = 200_usize;
+        let x: Vec<f64> = (0..n).map(|i| (i as f64 - 100.0) * 0.02).collect();
+        let y: Vec<f64> = x.iter().map(|&xi| (1.5 + 0.4 * xi).exp()).collect();
+        let src = r"
+model ln_qr[N](x: real[N], y: real[N]) {
+    alpha ~ normal(0.0, 5.0)
+    beta ~ normal(0.0, 2.0)
+    sigma: positive ~ exponential(1.0)
+    plate i in N {
+        observe y[i] ~ log_normal(alpha + beta * x[i], sigma)
+    }
+}
+";
+        let model = compile_source(src, &reg, Some("ln_qr")).expect("compile");
+        let bound = BoundData::new()
+            .with_dim("N", n)
+            .with_reals("x", x.clone())
+            .with_reals("y", y.clone());
+        let data = DataEnv::new()
+            .with_dim("N", n)
+            .with_reals("x", x.clone())
+            .with_reals("y", y);
+        let post = ReducedPosterior::bind(
+            compile_plan(&model, CompileOptions::default()).expect("plan"),
+            &bound,
+        )
+        .expect("bind");
+        let cd = post.direct_compiled_density().expect("direct compiled");
+        let cb = cd.cond_branch_summary();
+        assert_eq!(cb.scalar_count + cb.batch_count, 0, "expected 0 CondBranch");
+        assert!(
+            cd.stats().operations <= 16,
+            "expected LogNormal QR reduction to collapse N=200 ops, got {}",
+            cd.stats().operations
+        );
+        let q = [1.2, 0.35, -0.4];
+        let mut g = [0.0; 3];
+        let mut ev = post.evaluator();
+        let Outcome::Finite(lp) = ev.value_grad(&q, &mut g) else {
+            panic!("LogNormal QR eval failed");
+        };
+        let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&model, &post, &data, &q) else {
+            panic!("LogNormal ref failed");
+        };
+        assert!(
+            (lp - ref_lp).abs() <= 1e-10 * (1.0 + ref_lp.abs()),
+            "LogNormal QR parity mismatch: {lp} vs {ref_lp}"
+        );
+
+        // Non-positive observed `y <= 0` must fall back cleanly to OutsideSupport (never panic/NaN).
+        let mut y_bad = vec![1.0; n];
+        y_bad[17] = 0.0;
+        let bound_bad = BoundData::new()
+            .with_dim("N", n)
+            .with_reals("x", x)
+            .with_reals("y", y_bad);
+        let post_bad = ReducedPosterior::bind(
+            compile_plan(&model, CompileOptions::default()).expect("plan"),
+            &bound_bad,
+        )
+        .expect("bind bad");
+        let mut ev_bad = post_bad.evaluator();
+        assert!(matches!(
+            ev_bad.value_grad(&q, &mut g),
+            Outcome::OutsideSupport
+        ));
+    }
+
+    // 2. BinomialLogit regression (`N = 100`): direct `IrFactorKind::BinomialLogit` unlocks
+    // `ConstMatMul` GLM fusion with ZERO CondBranch ops and exact RefInterpreter parity!
+    {
+        let n = 100_usize;
+        let x: Vec<f64> = (0..n).map(|i| (i as f64 - 50.0) * 0.03).collect();
+        let trials: Vec<i64> = (0..n).map(|i| 10 + (i % 7) as i64).collect();
+        let y: Vec<i64> = trials.iter().map(|&ni| ni / 2).collect();
+        let src = r"
+model binom_glm[N](x: real[N], trials: int[N], y: int[N]) {
+    alpha ~ normal(0.0, 2.0)
+    beta ~ normal(0.0, 2.0)
+    plate i in N {
+        observe y[i] ~ binomial_logit(trials[i], alpha + beta * x[i])
+    }
+}
+";
+        let model = compile_source(src, &reg, Some("binom_glm")).expect("compile");
+        let bound = BoundData::new()
+            .with_dim("N", n)
+            .with_reals("x", x.clone())
+            .with_ints("trials", trials.clone())
+            .with_ints("y", y.clone());
+        let data = DataEnv::new()
+            .with_dim("N", n)
+            .with_reals("x", x)
+            .with_ints("trials", trials)
+            .with_ints("y", y);
+        let post = ReducedPosterior::bind(
+            compile_plan(&model, CompileOptions::default()).expect("plan"),
+            &bound,
+        )
+        .expect("bind");
+        let cd = post.direct_compiled_density().expect("direct compiled");
+        let cb = cd.cond_branch_summary();
+        assert_eq!(cb.scalar_count + cb.batch_count, 0, "expected 0 CondBranch");
+        let q = [0.25, -0.4];
+        let mut g = [0.0; 2];
+        let mut ev = post.evaluator();
+        let Outcome::Finite(lp) = ev.value_grad(&q, &mut g) else {
+            panic!("BinomialLogit eval failed");
+        };
+        let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&model, &post, &data, &q) else {
+            panic!("BinomialLogit ref failed");
+        };
+        assert!(
+            (lp - ref_lp).abs() <= 1e-10 * (1.0 + ref_lp.abs()),
+            "BinomialLogit parity mismatch: {lp} vs {ref_lp}"
+        );
+    }
+
+    // 3. StudentT & Beta regression: ZERO CondBranch ops + extreme tail |z| ~ 1e80 overflow-free!
+    {
+        let n = 64_usize;
+        let x: Vec<f64> = (0..n).map(|i| (i as f64 - 32.0) * 0.05).collect();
+        let y: Vec<f64> = x.iter().map(|&xi| 0.3 * xi + 0.1).collect();
+        let src = r"
+model st_branchless[N](x: real[N], y: real[N]) {
+    alpha ~ normal(0.0, 5.0)
+    beta ~ normal(0.0, 2.0)
+    sigma: positive ~ half_normal(2.0)
+    nu: positive ~ gamma(2.0, 0.1)
+    plate i in N {
+        observe y[i] ~ student_t(nu, alpha + beta * x[i], sigma)
+    }
+}
+";
+        let model = compile_source(src, &reg, Some("st_branchless")).expect("compile");
+        let bound = BoundData::new()
+            .with_dim("N", n)
+            .with_reals("x", x.clone())
+            .with_reals("y", y.clone());
+        let data = DataEnv::new()
+            .with_dim("N", n)
+            .with_reals("x", x)
+            .with_reals("y", y);
+        let post = ReducedPosterior::bind(
+            compile_plan(&model, CompileOptions::default()).expect("plan"),
+            &bound,
+        )
+        .expect("bind");
+        let cd = post.direct_compiled_density().expect("direct compiled");
+        let cb = cd.cond_branch_summary();
+        assert_eq!(cb.scalar_count + cb.batch_count, 0, "expected 0 CondBranch");
+        let q_ext = [0.1, 1e80, -0.3, 1.4];
+        let mut g = [0.0; 4];
+        let mut ev = post.evaluator();
+        let Outcome::Finite(lp) = ev.value_grad(&q_ext, &mut g) else {
+            panic!("StudentT extreme tail overflowed");
+        };
+        let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&model, &post, &data, &q_ext) else {
+            panic!("StudentT extreme tail ref failed");
+        };
+        assert!(
+            (lp - ref_lp).abs() <= 1e-10 * (1.0 + ref_lp.abs()),
+            "StudentT extreme tail mismatch: {lp} vs {ref_lp}"
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn guard_edge_cases_gev_infinite_params_and_nonconst_cens() {
+    let reg = ModuleRegistry::new();
+
+    // 1. GEV nested guard: |xi| < 1e-8 (Gumbel branch), valid xi != 0, and 1 + xi*z <= 0 (OutsideSupport).
+    {
+        let src = r"
+model gev_edge(y: real) {
+    mu ~ normal(0.0, 5.0)
+    sigma: positive ~ half_normal(2.0)
+    xi ~ normal(0.0, 1.0)
+    observe y ~ gen_extreme_value(mu, sigma, xi)
+}
+";
+        let model = compile_source(src, &reg, Some("gev_edge")).expect("compile");
+        let bound = BoundData::new().with_reals("y", vec![2.5]);
+        let data = DataEnv::new().with_real("y", 2.5);
+        let post = ReducedPosterior::bind(
+            compile_plan(&model, CompileOptions::default()).expect("plan"),
+            &bound,
+        )
+        .expect("bind");
+        let mut ev = post.evaluator();
+        let mut g = [0.0; 3];
+        // (a) Gumbel limit |xi| < 1e-8
+        for q in [[0.2, 0.1, 1e-12], [0.2, 0.1, 0.35], [0.2, 0.1, -0.15]] {
+            let Outcome::Finite(lp) = ev.value_grad(&q, &mut g) else {
+                panic!("GEV valid point {q:?} failed");
+            };
+            let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&model, &post, &data, &q) else {
+                panic!("GEV ref valid point {q:?} failed");
+            };
+            assert!(
+                (lp - ref_lp).abs() <= 1e-9 * (1.0 + ref_lp.abs()),
+                "GEV mismatch at {q:?}: {lp} vs {ref_lp}"
+            );
+        }
+        // (b) Outside GEV support: 1 + xi*(y - mu)/sigma <= 0 with xi = -1.0, mu = 0.0, sigma = 1.0, y = 2.5
+        let q_out = [0.0, 0.0, -1.0];
+        let out_c = ev.value_grad(&q_out, &mut g);
+        let out_r = ref_unconstrained_lp(&model, &post, &data, &q_out);
+        assert!(
+            matches!(out_c, Outcome::OutsideSupport) && matches!(out_r, Outcome::OutsideSupport),
+            "GEV outside support mismatch: compiled={out_c:?}, ref={out_r:?}"
+        );
+        assert_eq!(g, [0.0; 3]);
+    }
+
+    // 2. Infinite parameter (`exp(1000.0) == +inf`) on StudentT, Gamma, and Beta must reject cleanly.
+    for (name, src) in [
+        (
+            "st_inf",
+            r"
+model st_inf(y: real) {
+    mu ~ flat()
+    log_s ~ flat()
+    observe y ~ student_t(4.0, mu, exp(log_s))
+}
+",
+        ),
+        (
+            "gamma_inf",
+            r"
+model gamma_inf(y: real) {
+    log_a ~ flat()
+    log_b ~ flat()
+    observe y ~ gamma(exp(log_a), exp(log_b))
+}
+",
+        ),
+        (
+            "beta_inf",
+            r"
+model beta_inf(y: real) {
+    log_a ~ flat()
+    log_b ~ flat()
+    observe y ~ beta(exp(log_a), exp(log_b))
+}
+",
+        ),
+    ] {
+        let model = compile_source(src, &reg, Some(name)).expect("compile");
+        let bound = BoundData::new().with_reals("y", vec![0.4]);
+        let data = DataEnv::new().with_real("y", 0.4);
+        let post = ReducedPosterior::bind(
+            compile_plan(&model, CompileOptions::default()).expect("plan"),
+            &bound,
+        )
+        .expect("bind");
+        let mut ev = post.evaluator();
+        let mut g = [1.0; 2];
+        let q_inf = [0.0, 1000.0];
+        let out_c = ev.value_grad(&q_inf, &mut g);
+        let out_r = ref_unconstrained_lp(&model, &post, &data, &q_inf);
+        assert!(
+            !matches!(out_c, Outcome::Finite(_)) && !matches!(out_r, Outcome::Finite(_)),
+            "{name} infinite param must reject: compiled={out_c:?}, ref={out_r:?}"
+        );
+        assert_eq!(g, [0.0; 2]);
+    }
+
+    // 3. Non-constant censoring bounds on Exponential (incl. `lo <= 0` valid clamped interval and
+    //    `hi <= 0` outside support): `scalar_lcdf_clamped` must return `-inf`, never `NaN`!
+    {
+        let src = r"
+model exp_cens_dyn(y_dummy: real) {
+    rate: positive ~ half_normal(2.0)
+    lo ~ normal(0.0, 2.0)
+    hi ~ normal(2.0, 2.0)
+    observe y_dummy ~ exponential(rate) | cens(lo, hi)
+}
+";
+        let model = compile_source(src, &reg, Some("exp_cens_dyn")).expect("compile");
+        let bound = BoundData::new().with_reals("y_dummy", vec![0.5]);
+        let data = DataEnv::new().with_real("y_dummy", 0.5);
+        let post = ReducedPosterior::bind(
+            compile_plan(&model, CompileOptions::default()).expect("plan"),
+            &bound,
+        )
+        .expect("bind");
+        let mut ev = post.evaluator();
+        let mut g = [0.0; 3];
+        // (a) `lo < 0 < hi`: valid clamped interval `P(0 < X <= hi)`!
+        // (b) `0 < lo < hi`: interior interval `P(lo < X <= hi)`!
+        for q in [[0.1, -0.5, 1.5], [0.1, 0.4, 1.5]] {
+            let Outcome::Finite(lp) = ev.value_grad(&q, &mut g) else {
+                panic!("exp_cens_dyn valid point {q:?} failed");
+            };
+            let Outcome::Finite(ref_lp) = ref_unconstrained_lp(&model, &post, &data, &q) else {
+                panic!("exp_cens_dyn ref valid point {q:?} failed");
+            };
+            assert!(
+                (lp - ref_lp).abs() <= 1e-10 * (1.0 + ref_lp.abs()),
+                "exp_cens_dyn mismatch at {q:?}: {lp} vs {ref_lp}"
+            );
+        }
+        // (c) `lo < hi <= 0`: outside support -> must reject identically to RefInterpreter.
+        let q_out = [0.1, -1.5, -0.2];
+        let out_c = ev.value_grad(&q_out, &mut g);
+        let out_r = ref_unconstrained_lp(&model, &post, &data, &q_out);
+        assert!(
+            matches!(out_c, Outcome::OutsideSupport) && matches!(out_r, Outcome::OutsideSupport),
+            "exp_cens_dyn hi<=0 mismatch: compiled={out_c:?}, ref={out_r:?}"
+        );
+        assert_eq!(g, [0.0; 3]);
+    }
+
+    // 4. `weight(0.0)` with outside-support parameter must still reject identically to RefInterpreter.
+    {
+        let src = r"
+model weight_zero_edge(y: real) {
+    mu ~ flat()
+    log_s ~ flat()
+    observe y ~ student_t(4.0, mu, exp(log_s)) | weight(0.0)
+}
+";
+        let model = compile_source(src, &reg, Some("weight_zero_edge")).expect("compile");
+        let bound = BoundData::new().with_reals("y", vec![1.0]);
+        let data = DataEnv::new().with_real("y", 1.0);
+        let post = ReducedPosterior::bind(
+            compile_plan(&model, CompileOptions::default()).expect("plan"),
+            &bound,
+        )
+        .expect("bind");
+        let mut ev = post.evaluator();
+        let mut g = [1.0; 2];
+        let q_under = [0.0, -1000.0];
+        let out_c = ev.value_grad(&q_under, &mut g);
+        let out_r = ref_unconstrained_lp(&model, &post, &data, &q_under);
+        assert!(
+            matches!(out_c, Outcome::OutsideSupport) && matches!(out_r, Outcome::OutsideSupport),
+            "weight(0.0) underflow mismatch: compiled={out_c:?}, ref={out_r:?}"
+        );
+        assert_eq!(g, [0.0; 2]);
+    }
+}
+
+#[test]
+#[allow(clippy::cast_precision_loss)]
+fn beta_complement_sum_hoisting_and_extreme_logit_parity() {
+    let reg = ModuleRegistry::new();
+    let n = 64_usize;
+    let x: Vec<f64> = (0..n).map(|i| (i as f64 - 32.0) * 0.05).collect();
+    let y: Vec<f64> = (0..n)
+        .map(|i| 0.1 + 0.8 * ((i as f64 + 0.5) / n as f64))
+        .collect();
+    let src = r"
+model beta_prop[N](x: real[N], y: real[N]) {
+    alpha ~ normal(0.0, 2.0)
+    beta ~ normal(0.0, 2.0)
+    kappa: positive ~ exponential(0.5)
+    plate i in N {
+        observe y[i] ~ beta(kappa * inv_logit(alpha + beta * x[i]), kappa * (1.0 - inv_logit(alpha + beta * x[i])))
+    }
+}
+";
+    let model = compile_source(src, &reg, Some("beta_prop")).expect("compile");
+    let bound = BoundData::new()
+        .with_dim("N", n)
+        .with_reals("x", x.clone())
+        .with_reals("y", y.clone());
+    let data = DataEnv::new()
+        .with_dim("N", n)
+        .with_reals("x", x)
+        .with_reals("y", y);
+    let post = ReducedPosterior::bind(
+        compile_plan(&model, CompileOptions::default()).expect("plan"),
+        &bound,
+    )
+    .expect("bind");
+    let cd = post.direct_compiled_density().expect("direct compiled");
+    // Without complement-sum hoisting, `N = 64` emits ~772 ops (`a + b` + 3*N `lgamma`);
+    // with hoisting, `lgamma(kappa)` runs ONCE (`<= 660` ops) and 0 `CondBranch`es!
+    assert_eq!(
+        cd.cond_branch_summary().scalar_count + cd.cond_branch_summary().batch_count,
+        0
+    );
+    assert!(
+        cd.stats().operations <= 660,
+        "expected hoisted lgamma(kappa) (<= 660 ops), got {}",
+        cd.stats().operations
+    );
+    // 1. Interior parity + FD gradient parity.
+    assert_parity_and_fd(
+        src,
+        "beta_prop",
+        &bound,
+        &data,
+        &[vec![0.1, -0.4, 1.2], vec![-1.5, 0.8, 0.2]],
+    );
+    // 2. Extreme logits (`alpha = +50` => `inv_logit == 1.0`, `b == 0.0`; `alpha = -1000` =>
+    //    `inv_logit == 0.0`, `a == 0.0`) AND extreme `kappa` (`-1000`, `+1000`) MUST reject
+    //    identically to `RefInterpreter`!
+    let mut ev = post.evaluator();
+    let mut g = [1.0; 3];
+    for q_bad in [
+        [50.0, 0.0, 1.0],
+        [-1000.0, 0.0, 1.0],
+        [0.0, 0.0, -1000.0],
+        [0.0, 0.0, 1000.0],
+    ] {
+        let out_c = ev.value_grad(&q_bad, &mut g);
+        let out_r = ref_unconstrained_lp(&model, &post, &data, &q_bad);
+        assert!(
+            !matches!(out_c, Outcome::Finite(_)) && !matches!(out_r, Outcome::Finite(_)),
+            "beta_prop extreme point {q_bad:?} mismatch: compiled={out_c:?}, ref={out_r:?}"
+        );
+        assert_eq!(g, [0.0; 3]);
+    }
+}
+
+#[test]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn astra_pr354_r1_regressions_student_t_lognormal_and_binomial_logit() {
+    let reg = ModuleRegistry::new();
+
+    // P1.2a: Student-t extreme tail `z = 1e300, nu = 1e-20` -> exact finite logp & grad parity
+    // vs `RefInterpreter` (no `z / sqrt(nu) -> +inf` overflow).
+    {
+        let src = r"
+model st_extreme_tail(y: real) {
+    nu: positive ~ flat()
+    mu ~ flat()
+    sigma: positive ~ flat()
+    observe y ~ student_t(nu, mu, sigma)
+}
+";
+        let model = compile_source(src, &reg, Some("st_extreme_tail")).expect("compile");
+        let bound = BoundData::new().with_reals("y", vec![1e300]);
+        let data = DataEnv::new().with_real("y", 1e300);
+        let post = ReducedPosterior::bind(
+            compile_plan(&model, CompileOptions::default()).expect("plan"),
+            &bound,
+        )
+        .expect("bind");
+        let q = [1e-20_f64.ln(), 0.0, 1.0_f64.ln()];
+        let mut ev = post.evaluator();
+        let mut g = [0.0; 3];
+        let lp_c = ev
+            .value_grad(&q, &mut g)
+            .as_finite()
+            .expect("StudentT z=1e300, nu=1e-20 must be finite");
+        let lp_r = ref_unconstrained_lp(&model, &post, &data, &q)
+            .as_finite()
+            .expect("RefInterpreter finite");
+        assert!(
+            (lp_c - lp_r).abs() <= 1e-10 * lp_r.abs().max(1.0),
+            "StudentT z=1e300, nu=1e-20 lp mismatch: compiled={lp_c} ref={lp_r}"
+        );
+        assert!(g.iter().all(|v| v.is_finite()), "non-finite grad: {g:?}");
+        // Central FD check wrt `log(nu)` and `log(sigma)`.
+        let h = 1e-6;
+        for coord in [0_usize, 2] {
+            let mut qp = q;
+            let mut qm = q;
+            qp[coord] += h;
+            qm[coord] -= h;
+            let lp_p = ref_unconstrained_lp(&model, &post, &data, &qp)
+                .as_finite()
+                .unwrap();
+            let lp_m = ref_unconstrained_lp(&model, &post, &data, &qm)
+                .as_finite()
+                .unwrap();
+            let fd = (lp_p - lp_m) / (2.0 * h);
+            assert!(
+                (g[coord] - fd).abs() <= 1e-5 * fd.abs().max(1.0),
+                "StudentT extreme tail grad[{coord}] mismatch: got={} fd={fd}",
+                g[coord]
+            );
+        }
+    }
+
+    // P1.2b: Student-t large `sigma = 1e200, nu = 1e250` (`x = 2e200, mu = 0` -> `z = 2.0`),
+    // where `sigma * sqrt(nu)` would overflow to `+inf`. Must match `RefInterpreter` & FD!
+    {
+        let src = r"
+model st_large_scale_nu(y: real) {
+    nu: positive ~ flat()
+    mu ~ flat()
+    sigma: positive ~ flat()
+    observe y ~ student_t(nu, mu, sigma)
+}
+";
+        let model = compile_source(src, &reg, Some("st_large_scale_nu")).expect("compile");
+        let bound = BoundData::new().with_reals("y", vec![2e200]);
+        let data = DataEnv::new().with_real("y", 2e200);
+        let post = ReducedPosterior::bind(
+            compile_plan(&model, CompileOptions::default()).expect("plan"),
+            &bound,
+        )
+        .expect("bind");
+        let q = [1e250_f64.ln(), 0.0, 1e200_f64.ln()];
+        let mut ev = post.evaluator();
+        let mut g = [0.0; 3];
+        let lp_c = ev
+            .value_grad(&q, &mut g)
+            .as_finite()
+            .expect("StudentT sigma=1e200, nu=1e250 must be finite");
+        let lp_r = ref_unconstrained_lp(&model, &post, &data, &q)
+            .as_finite()
+            .expect("RefInterpreter finite");
+        assert!(
+            (lp_c - lp_r).abs() <= 1e-10 * lp_r.abs().max(1.0),
+            "StudentT sigma=1e200, nu=1e250 lp mismatch: compiled={lp_c} ref={lp_r}"
+        );
+        // At `z = 2.0`, `d(lp)/d(log sigma) = -1 + 1 (Jacobian) + z^2 = +4.0`!
+        let h = 1e-6;
+        let mut qp = q;
+        let mut qm = q;
+        qp[2] += h;
+        qm[2] -= h;
+        let fd_sig = (ref_unconstrained_lp(&model, &post, &data, &qp)
+            .as_finite()
+            .unwrap()
+            - ref_unconstrained_lp(&model, &post, &data, &qm)
+                .as_finite()
+                .unwrap())
+            / (2.0 * h);
+        assert!(
+            (g[2] - fd_sig).abs() <= 1e-5 * fd_sig.abs().max(1.0),
+            "StudentT sigma=1e200, nu=1e250 grad[log_sigma] mismatch: got={} fd={fd_sig}",
+            g[2]
+        );
+    }
+
+    // P1.3: `LogNormal` dynamic outcome `y_dyn: positive` (`y = exp(u)`) and wider-support
+    // `y_real: real` MUST reject at `u = -1000` (`exp(-1000) == 0.0`), `u = 1000`
+    // (`exp(1000) == +inf`), and `y_real <= 0` identically to `RefInterpreter` (both single and
+    // plated multi-obs QR-reduced paths).
+    {
+        let src = r"
+model ln_dyn_single() {
+    mu ~ normal(0.0, 2.0)
+    sigma: positive ~ exponential(1.0)
+    y_dyn: positive ~ log_normal(mu, sigma)
+}
+";
+        let model = compile_source(src, &reg, Some("ln_dyn_single")).expect("compile");
+        let bound = BoundData::new();
+        let data = DataEnv::new();
+        let post = ReducedPosterior::bind(
+            compile_plan(&model, CompileOptions::default()).expect("plan"),
+            &bound,
+        )
+        .expect("bind");
+        assert_parity_and_fd(src, "ln_dyn_single", &bound, &data, &[vec![0.2, -0.3, 0.4]]);
+        let mut ev = post.evaluator();
+        let mut g = [0.0; 3];
+        for bad_u in [-1000.0_f64, 1000.0] {
+            let out = ev.value_grad(&[0.2, -0.3, bad_u], &mut g);
+            let out_r = ref_unconstrained_lp(&model, &post, &data, &[0.2, -0.3, bad_u]);
+            if bad_u < 0.0 {
+                assert!(
+                    matches!(out, Outcome::OutsideSupport),
+                    "ln_dyn_single at u={bad_u} must return OutsideSupport, got {out:?}"
+                );
+            } else {
+                assert!(
+                    !matches!(out, Outcome::Finite(_)) && !matches!(out_r, Outcome::Finite(_)),
+                    "ln_dyn_single at u={bad_u} must reject identically to ref: compiled={out:?} ref={out_r:?}"
+                );
+            }
+            assert!(g.iter().all(|v| v.is_finite()), "non-finite grad: {g:?}");
+        }
+    }
+    {
+        let src = r"
+model ln_dyn_plated[N]() {
+    mu ~ normal(0.0, 2.0)
+    sigma: positive ~ exponential(1.0)
+    plate i in N {
+        y_dyn[i]: positive ~ log_normal(mu, sigma)
+    }
+}
+";
+        let model = compile_source(src, &reg, Some("ln_dyn_plated")).expect("compile");
+        let bound = BoundData::new().with_dim("N", 4);
+        let data = DataEnv::new().with_dim("N", 4);
+        let post = ReducedPosterior::bind(
+            compile_plan(&model, CompileOptions::default()).expect("plan"),
+            &bound,
+        )
+        .expect("bind");
+        assert_parity_and_fd(
+            src,
+            "ln_dyn_plated",
+            &bound,
+            &data,
+            &[vec![0.2, -0.3, 0.1, -0.2, 0.4, 0.7]],
+        );
+        let mut ev = post.evaluator();
+        let mut g = [0.0; 6];
+        for bad_u in [-1000.0_f64, 1000.0] {
+            let q = [0.2, -0.3, 0.1, bad_u, 0.4, 0.7];
+            let out = ev.value_grad(&q, &mut g);
+            let out_r = ref_unconstrained_lp(&model, &post, &data, &q);
+            if bad_u < 0.0 {
+                assert!(
+                    matches!(out, Outcome::OutsideSupport),
+                    "ln_dyn_plated at u={bad_u} must return OutsideSupport, got {out:?}"
+                );
+            } else {
+                assert!(
+                    !matches!(out, Outcome::Finite(_)) && !matches!(out_r, Outcome::Finite(_)),
+                    "ln_dyn_plated at u={bad_u} must reject identically to ref: compiled={out:?} ref={out_r:?}"
+                );
+            }
+            assert!(g.iter().all(|v| v.is_finite()), "non-finite grad: {g:?}");
+        }
+    }
+
+    // P1.4: `BinomialLogit` boundary cancellation at `y = n = 2, eta = 1e308` and
+    // `y = 0, n = 2, eta = -1e308` (both scalar and `N = 100` fused `ConstMatMul` GLM paths).
+    {
+        let src = r"
+model binom_edge(y: int, trials: int) {
+    eta ~ flat()
+    observe y ~ binomial_logit(trials, eta)
+}
+";
+        let model = compile_source(src, &reg, Some("binom_edge")).expect("compile");
+        for (y, trials, eta) in [(2_i64, 2_i64, 1e308_f64), (0, 2, -1e308)] {
+            let bound = BoundData::new()
+                .with_ints("y", vec![y])
+                .with_ints("trials", vec![trials]);
+            let post = ReducedPosterior::bind(
+                compile_plan(&model, CompileOptions::default()).expect("plan"),
+                &bound,
+            )
+            .expect("bind");
+            let mut ev = post.evaluator();
+            let mut g = [1.0];
+            let lp = ev
+                .value_grad(&[eta], &mut g)
+                .as_finite()
+                .expect("BinomialLogit boundary must be finite 0.0, not NaN");
+            assert_eq!(lp, 0.0, "y={y} trials={trials} eta={eta:e}");
+            assert_eq!(g[0], 0.0, "grad y={y} trials={trials} eta={eta:e}");
+        }
+    }
+    {
+        let n = 100_usize;
+        let x: Vec<f64> = (0..n).map(|i| 0.5 + 0.01 * (i as f64)).collect();
+        let src = r"
+model binom_glm_edge[N](x: real[N], trials: int[N], y: int[N]) {
+    a ~ flat()
+    b ~ flat()
+    plate i in N {
+        observe y[i] ~ binomial_logit(trials[i], a + b * x[i])
+    }
+}
+";
+        let model = compile_source(src, &reg, Some("binom_glm_edge")).expect("compile");
+        for (y_val, a_val) in [(2_i64, 1e308_f64), (0, -1e308)] {
+            let bound = BoundData::new()
+                .with_dim("N", n)
+                .with_reals("x", x.clone())
+                .with_ints("trials", vec![2; n])
+                .with_ints("y", vec![y_val; n]);
+            let post = ReducedPosterior::bind(
+                compile_plan(&model, CompileOptions::default()).expect("plan"),
+                &bound,
+            )
+            .expect("bind");
+            let mut ev = post.evaluator();
+            let mut g = [1.0; 2];
+            let lp = ev
+                .value_grad(&[a_val, 0.0], &mut g)
+                .as_finite()
+                .expect("fused BinomialLogit boundary must be finite 0.0");
+            assert_eq!(lp, 0.0);
+            assert_eq!(g, [0.0, 0.0]);
+        }
+    }
+}

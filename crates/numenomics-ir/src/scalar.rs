@@ -219,6 +219,26 @@ pub trait Real:
     fn log_sigmoid(&self) -> Self {
         -(-self.clone()).softplus()
     }
+    /// `ln(1 + x^2)`, overflow-free across the real line.
+    #[must_use]
+    fn log1p_sq(&self) -> Self {
+        self.sq().ln_1p()
+    }
+    /// `ln(1 + a^2 / b)` for `b > 0`, overflow-free across the real line.
+    #[must_use]
+    fn log1p_sq_div(a: &Self, b: &Self) -> Self {
+        (a.sq() / b.clone()).ln_1p()
+    }
+    /// `b - a^2`, using FMA on `f64` to eliminate cancellation when `a^2 ≈ b`.
+    #[must_use]
+    fn sub_sq(b: &Self, a: &Self) -> Self {
+        b.clone() - a.sq()
+    }
+    /// `b + a^2`, using FMA on `f64`.
+    #[must_use]
+    fn add_sq(b: &Self, a: &Self) -> Self {
+        b.clone() + a.sq()
+    }
     /// Branchless positive-finite domain witness: `0.0` when `x > 0` and finite, `NaN` otherwise.
     #[must_use]
     fn assert_pos_finite(&self) -> Self {
@@ -329,6 +349,22 @@ impl Real for f64 {
     #[inline]
     fn ln_1p(&self) -> Self {
         f64::ln_1p(*self)
+    }
+    #[inline]
+    fn log1p_sq(&self) -> Self {
+        special::log1p_sq(*self)
+    }
+    #[inline]
+    fn log1p_sq_div(a: &Self, b: &Self) -> Self {
+        special::log1p_sq_div(*a, *b)
+    }
+    #[inline]
+    fn sub_sq(b: &Self, a: &Self) -> Self {
+        (-*a).mul_add(*a, *b)
+    }
+    #[inline]
+    fn add_sq(b: &Self, a: &Self) -> Self {
+        a.mul_add(*a, *b)
     }
     #[inline]
     fn exp_m1(&self) -> Self {
@@ -549,6 +585,130 @@ impl<T: Real> Real for Jet2<T> {
     fn ln_1p(&self) -> Self {
         let r = self.v.add_f(1.0).recip();
         self.chain(self.v.ln_1p(), r.clone(), -r.sq())
+    }
+    fn log1p_sq(&self) -> Self {
+        let ax = self.v.value().abs();
+        let (d1, d2) = if !T::is_enclosure() && ax > 1.0 {
+            let inv = self.v.recip();
+            let r2 = inv.sq();
+            let denom = r2.add_f(1.0);
+            let d1 = inv.scale(2.0) / denom.clone();
+            let d2 = if ax > 1e150 {
+                inv.scale(-2.0) * inv
+            } else {
+                (r2.clone() - T::cst(1.0)).scale(2.0) * r2 / (denom.clone() * denom)
+            };
+            (d1, d2)
+        } else {
+            let z2 = self.v.sq();
+            let denom = z2.add_f(1.0);
+            let d1 = self.v.scale(2.0) / denom.clone();
+            let d2 = (T::cst(1.0) - z2).scale(2.0) / (denom.clone() * denom);
+            (d1, d2)
+        };
+        self.chain(self.v.log1p_sq(), d1, d2)
+    }
+    fn log1p_sq_div(a: &Self, b: &Self) -> Self {
+        let av = a.v.value();
+        let bv = b.v.value();
+        if av.is_nan() || bv.is_nan() || b.v.lower() <= 0.0 {
+            let nan = T::cst(f64::NAN);
+            return Self {
+                v: nan.clone(),
+                d: nan.clone(),
+                dd: nan,
+            };
+        }
+        if !T::is_enclosure() && bv == f64::INFINITY {
+            return if av.is_finite() {
+                Self::constant(T::cst(0.0))
+            } else {
+                let nan = T::cst(f64::NAN);
+                Self {
+                    v: nan.clone(),
+                    d: nan.clone(),
+                    dd: nan,
+                }
+            };
+        }
+        if !b.v.upper().is_finite() {
+            let nan = T::cst(f64::NAN);
+            return Self {
+                v: nan.clone(),
+                d: nan.clone(),
+                dd: nan,
+            };
+        }
+        let f0 = T::log1p_sq_div(&a.v, &b.v);
+        let (fa, fb, faa, fab, fbb) = if T::is_enclosure() {
+            let a2 = a.v.sq();
+            let s = b.v.clone() + a2.clone();
+            let inv_s = s.recip();
+            let inv_s2 = inv_s.sq();
+            let inv_b = b.v.recip();
+            let fa = a.v.scale(2.0) * inv_s.clone();
+            let fb = -(a2.clone() * inv_b.clone() * inv_s);
+            let faa = (b.v.clone() - a2.clone()).scale(2.0) * inv_s2.clone();
+            let fab = -(a.v.scale(2.0) * inv_s2.clone());
+            let fbb = a2.clone() * (b.v.scale(2.0) + a2) * inv_b.sq() * inv_s2;
+            (fa, fb, faa, fab, fbb)
+        } else {
+            let s = b.v.sqrt();
+            let sv = s.value();
+            let ax = av.abs();
+            let near_boundary = ax >= 0.5 * sv && ax <= 2.0 * sv;
+            let faa_near = || {
+                let biased = (sv.to_bits() >> 52) & 0x7ff;
+                let scale = f64::from_bits(2046_u64.saturating_sub(biased).clamp(513, 1533) << 52);
+                let zs = a.v.scale(scale);
+                let nus = b.v.scale(scale).scale(scale);
+                let diff = T::sub_sq(&nus, &zs);
+                let denom = T::add_sq(&nus, &zs);
+                (diff.scale(2.0) / denom.sq()).scale(scale).scale(scale)
+            };
+            if ax > sv {
+                let r = s / a.v.clone();
+                let r2 = r.sq();
+                let q = r2.add_f(1.0);
+                let q2 = q.sq();
+                let fa = (T::cst(2.0) / q.clone()) / a.v.clone();
+                let fb = -(T::cst(1.0) / q) / b.v.clone();
+                let faa = if near_boundary {
+                    faa_near()
+                } else {
+                    (((r2.clone() - T::cst(1.0)).scale(2.0) / q2.clone()) / a.v.clone())
+                        / a.v.clone()
+                };
+                let fab = (((T::cst(-2.0) / q2.clone()) / a.v.clone()) / a.v.clone()) / a.v.clone();
+                let fbb = (((r2.scale(2.0) + T::cst(1.0)) / q2) / b.v.clone()) / b.v.clone();
+                (fa, fb, faa, fab, fbb)
+            } else {
+                let t = a.v.clone() / s;
+                let t2 = t.sq();
+                let p = t2.add_f(1.0);
+                let p2 = p.sq();
+                let w = a.v.clone() / b.v.clone();
+                let fa = w.scale(2.0) / p.clone();
+                let fb = -(w.clone() / p) * w.clone();
+                let faa = if near_boundary {
+                    faa_near()
+                } else {
+                    ((T::cst(1.0) - t2.clone()).scale(2.0) / p2.clone()) / b.v.clone()
+                };
+                let fab = -(w.scale(2.0) / p2.clone()) / b.v.clone();
+                let fbb = ((w.clone() / b.v.clone()) * ((t2 + T::cst(2.0)) / p2)) * w;
+                (fa, fb, faa, fab, fbb)
+            }
+        };
+        Self {
+            v: f0,
+            d: fa.clone() * a.d.clone() + fb.clone() * b.d.clone(),
+            dd: fa * a.dd.clone()
+                + fb * b.dd.clone()
+                + faa * a.d.sq()
+                + (fab * a.d.clone() * b.d.clone()).scale(2.0)
+                + fbb * b.d.sq(),
+        }
     }
     fn exp_m1(&self) -> Self {
         let e = self.v.exp();
@@ -824,6 +984,70 @@ impl<T: Real> Real for Dual<T> {
     }
     fn ln_1p(&self) -> Self {
         self.chain(self.v.ln_1p(), self.v.add_f(1.0).recip())
+    }
+    fn log1p_sq(&self) -> Self {
+        let d1 = if !T::is_enclosure() && self.v.value().abs() > 1.0 {
+            let inv = self.v.recip();
+            let r2 = inv.sq();
+            inv.scale(2.0) / r2.add_f(1.0)
+        } else {
+            self.v.scale(2.0) / self.v.sq().add_f(1.0)
+        };
+        self.chain(self.v.log1p_sq(), d1)
+    }
+    fn log1p_sq_div(a: &Self, b: &Self) -> Self {
+        let av = a.v.value();
+        let bv = b.v.value();
+        if av.is_nan() || bv.is_nan() || b.v.lower() <= 0.0 {
+            let nan = T::cst(f64::NAN);
+            return Self {
+                v: nan.clone(),
+                d: nan,
+            };
+        }
+        if !T::is_enclosure() && bv == f64::INFINITY {
+            return if av.is_finite() {
+                Self::constant(T::cst(0.0))
+            } else {
+                let nan = T::cst(f64::NAN);
+                Self {
+                    v: nan.clone(),
+                    d: nan,
+                }
+            };
+        }
+        if !b.v.upper().is_finite() {
+            let nan = T::cst(f64::NAN);
+            return Self {
+                v: nan.clone(),
+                d: nan,
+            };
+        }
+        let f0 = T::log1p_sq_div(&a.v, &b.v);
+        let (fa, fb) = if T::is_enclosure() {
+            let a2 = a.v.sq();
+            let inv_s = (b.v.clone() + a2.clone()).recip();
+            (a.v.scale(2.0) * inv_s.clone(), -(a2 / b.v.clone()) * inv_s)
+        } else {
+            let s = b.v.sqrt();
+            if av.abs() > s.value() {
+                let r = s / a.v.clone();
+                let q = r.sq().add_f(1.0);
+                (
+                    (T::cst(2.0) / q.clone()) / a.v.clone(),
+                    -(T::cst(1.0) / q) / b.v.clone(),
+                )
+            } else {
+                let t = a.v.clone() / s;
+                let p = t.sq().add_f(1.0);
+                let w = a.v.clone() / b.v.clone();
+                (w.scale(2.0) / p.clone(), -(w.clone() / p) * w)
+            }
+        };
+        Self {
+            v: f0,
+            d: fa * a.d.clone() + fb * b.d.clone(),
+        }
     }
     fn exp_m1(&self) -> Self {
         self.chain(self.v.exp_m1(), self.v.exp())
