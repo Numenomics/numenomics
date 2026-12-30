@@ -213,6 +213,59 @@ fn undefined_diagnostics_survive_a_round_trip_into_loo_and_priorsense() {
 }
 
 #[test]
+fn hmm_with_unrelated_pass5_non_centered_block_computes_loo_cleanly() {
+    let src = r"
+model hmm_plus_nc[seq Time, State, Group](y: int[Time], w: int[Group]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        rate[s]: positive ~ exponential(1.0)
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ poisson(rate[z[t]])
+    }
+    m: real ~ normal(0.0, 2.0)
+    tau: positive ~ exponential(1.0)
+    plate j in Group {
+        theta[j]: real ~ normal(m, tau)
+        observe w[j] ~ poisson_log(theta[j])
+    }
+}
+";
+    let data = BoundData::new()
+        .with_dim("Time", 6)
+        .with_dim("State", 2)
+        .with_dim("Group", 4)
+        .with_ints("y", vec![4, 5, 4, 1, 0, 1])
+        .with_ints("w", vec![2, 1, 3, 0]);
+    let (model, fit, _) = fit(src, &data);
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile_plan");
+    assert_eq!(plan.hmm_marginals.len(), 1, "Pass 3 must eliminate z");
+    assert_eq!(
+        plan.non_centerings.len(),
+        1,
+        "Pass 5 must non-center unrelated theta[j]"
+    );
+    assert!(
+        plan.post_constrained
+            .state_vars
+            .iter()
+            .any(|v| v.name.starts_with("theta_z")),
+        "Pass 5 must introduce internal auxiliary theta_z in post_constrained"
+    );
+    assert!(
+        fit.param_names.iter().all(|n| !n.starts_with("theta_z")),
+        "NumFit must drop internal Pass 5 auxiliary theta_z: {:?}",
+        fit.param_names
+    );
+    let loo = compute_loo(&fit, &data).expect("compute_loo must ignore unrelated Pass 5 aux vars");
+    assert!(loo.elpd_loo.is_finite());
+    assert_eq!(loo.n_obs, 6 + 4);
+    assert_eq!(loo.pointwise_elpd.len(), 6 + 4);
+}
+
+#[test]
 fn summaries_of_older_files_are_rebuilt_from_their_draws() {
     let (_, fit, _) = fit(HMM, &hmm_data());
     let current: Value =

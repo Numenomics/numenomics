@@ -1606,3 +1606,465 @@ model masked_norm_hmm[seq Time, State](y: real[Time], is_missing: bool[Time]) {
         );
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pass3_neg_binomial_2_large_phi_1e16_matches_poisson_limit_and_fd_grads() {
+    use numenomics_core::special::lgamma;
+
+    let reg = ModuleRegistry::new();
+    let y_int = vec![0_i64, 1, 4, 7, 2, 5];
+    let t_len = y_int.len();
+    let states = 2_usize;
+    let bound = BoundData::new()
+        .with_dim("Time", t_len)
+        .with_dim("State", states)
+        .with_ints("y", y_int.clone());
+
+    let pi = vec![0.6, 0.4];
+    let trans = vec![0.8, 0.2, 0.3, 0.7];
+    let mu: Vec<f64> = vec![1.5, 6.0];
+    let eta: Vec<f64> = mu.iter().map(|&m| m.ln()).collect();
+
+    // Exact Poisson & PoissonLog baselines (flat/matching priors on pi, trans, mu/eta).
+    let pois_src = r"
+model pois_lim[seq Time, State](y: int[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        mu[s]: positive ~ exponential(0.5)
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ poisson(mu[z[t]])
+    }
+}
+";
+    let nb2_src = r"
+model nb2_lim[seq Time, State](y: int[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        mu[s]: positive ~ exponential(0.5)
+    }
+    phi: positive ~ half_normal(1e20)
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ neg_binomial_2(mu[z[t]], phi)
+    }
+}
+";
+    let pois_log_src = r"
+model pois_log_lim[seq Time, State](y: int[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        eta[s]: real ~ normal(0.0, 2.0)
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ poisson_log(eta[z[t]])
+    }
+}
+";
+    let nb2_log_src = r"
+model nb2_log_lim[seq Time, State](y: int[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        eta[s]: real ~ normal(0.0, 2.0)
+    }
+    phi: positive ~ half_normal(1e20)
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ neg_binomial_2_log(eta[z[t]], phi)
+    }
+}
+";
+
+    let build_post = |src: &str, name: &str| {
+        let model = compile_source(src, &reg, Some(name)).expect("compile");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        assert_eq!(plan.hmm_marginals.len(), 1);
+        ReducedPosterior::bind(plan, &bound).expect("bind")
+    };
+
+    let pois_post = build_post(pois_src, "pois_lim");
+    let nb2_post = build_post(nb2_src, "nb2_lim");
+    let pois_log_post = build_post(pois_log_src, "pois_log_lim");
+    let nb2_log_post = build_post(nb2_log_src, "nb2_log_lim");
+
+    // 1. Central FD check on `NegBinomial2` and `NegBinomial2Log` across the asymptotic boundary
+    //    (`phi = 2.5` direct, `phi = 1e7` and `phi = 1e8` asymptotic rising-factorial branch).
+    for &phi in &[2.5_f64, 1e7, 1e8] {
+        let mut th_nb2 = pi.clone();
+        th_nb2.extend_from_slice(&trans);
+        th_nb2.extend_from_slice(&mu);
+        th_nb2.push(phi);
+        let q_nb2 = nb2_post.inverse_transform(&th_nb2).expect("inv nb2");
+        check_central_fd_gradients(&nb2_post, &q_nb2, 1e-6, 1e-5);
+
+        let mut th_log = pi.clone();
+        th_log.extend_from_slice(&trans);
+        th_log.extend_from_slice(&eta);
+        th_log.push(phi);
+        let q_log = nb2_log_post
+            .inverse_transform(&th_log)
+            .expect("inv nb2_log");
+        check_central_fd_gradients(&nb2_log_post, &q_log, 1e-6, 1e-5);
+    }
+
+    // 2. Extreme Poisson limit `phi = 1e16`: zero cancellation in log_prob, d_mu, d_eta, AND d_phi!
+    let phi = 1e16_f64;
+    let half_norm_prior_phi = |p: f64| {
+        let s = 1e20_f64;
+        let z = p / s;
+        std::f64::consts::LN_2 - 0.5 * (2.0 * std::f64::consts::PI).ln() - s.ln() - 0.5 * z * z
+    };
+    let half_norm_d_logphi = |p: f64| {
+        let s = 1e20_f64;
+        let z = p / s;
+        // d/d(log phi) [prior(phi) + log_jac(log phi)] = -z^2 + 1.0
+        1.0 - z * z
+    };
+
+    // Exact Poisson forward-backward posterior marginals for analytical first-order d_phi check.
+    let mut pois_emit = vec![0.0_f64; t_len * states];
+    for (t, &yi) in y_int.iter().enumerate() {
+        #[allow(clippy::cast_precision_loss)]
+        let yt = yi as f64;
+        for s in 0..states {
+            pois_emit[t * states + s] = yt * mu[s].ln() - mu[s] - lgamma(yt + 1.0);
+        }
+    }
+    let gamma_pois = exact_fb_state_marginals(&pi, &trans, &pois_emit, t_len);
+    let mut expected_lik_d_logphi = 0.0_f64;
+    for (t, &yi) in y_int.iter().enumerate() {
+        #[allow(clippy::cast_precision_loss)]
+        let yt = yi as f64;
+        for s in 0..states {
+            // phi * d/d(phi) log p_NB2(y | mu, phi) = (y - (y - mu)^2) / (2 * phi) + O(phi^-2)
+            expected_lik_d_logphi += gamma_pois[t][s] * (yt - (yt - mu[s]).powi(2)) / (2.0 * phi);
+        }
+    }
+
+    // 2a. NegBinomial2 vs Poisson at phi = 1e16
+    {
+        let mut th_p = pi.clone();
+        th_p.extend_from_slice(&trans);
+        th_p.extend_from_slice(&mu);
+        let q_p = pois_post.inverse_transform(&th_p).expect("inv pois");
+        let mut eval_p = pois_post.evaluator();
+        let mut g_p = vec![0.0_f64; q_p.len()];
+        let lp_p = eval_p.value_grad(&q_p, &mut g_p).as_finite().expect("pois");
+
+        let mut th_nb = th_p;
+        th_nb.push(phi);
+        let q_nb = nb2_post.inverse_transform(&th_nb).expect("inv nb2");
+        let mut eval_nb = nb2_post.evaluator();
+        let mut g_nb = vec![0.0_f64; q_nb.len()];
+        let lp_nb = eval_nb
+            .value_grad(&q_nb, &mut g_nb)
+            .as_finite()
+            .expect("nb2 1e16");
+
+        // Subtract phi prior + LowerExp Jacobian (`ln(phi)`) to isolate marginal log-lik.
+        let nb_minus_phi_prior = lp_nb - half_norm_prior_phi(phi) - phi.ln();
+        assert_close(
+            nb_minus_phi_prior,
+            lp_p,
+            1e-11,
+            "NegBinomial2(phi=1e16) marginal log_prob vs Poisson limit",
+        );
+        for coord in 0..q_p.len() {
+            assert_close(
+                g_nb[coord],
+                g_p[coord],
+                1e-11,
+                &format!("NegBinomial2(phi=1e16) grad[{coord}] vs Poisson limit"),
+            );
+        }
+        // At `phi = 1e16`, `lik_d_logphi ~ -7e-17` is below `f64::EPSILON` relative to the `+1.0`
+        // `LowerExp` log-Jacobian, so verify `g_nb[phi]` matches `half_norm_d_logphi(phi)` to
+        // machine precision (zero cancellation blow-up) and check `lik_d_logphi` directly at
+        // `phi = 1e10` (deep inside the asymptotic branch `phi > 1e6 * (y + 1)`).
+        assert_close(
+            g_nb[q_p.len()],
+            half_norm_d_logphi(phi) + expected_lik_d_logphi,
+            1e-15,
+            "NegBinomial2(phi=1e16) d_logphi finite and exact",
+        );
+        let phi_10 = 1e10_f64;
+        let mut th_10 = pi.clone();
+        th_10.extend_from_slice(&trans);
+        th_10.extend_from_slice(&mu);
+        th_10.push(phi_10);
+        let q_10 = nb2_post.inverse_transform(&th_10).expect("inv nb2 1e10");
+        let mut g_10 = vec![0.0_f64; q_10.len()];
+        let _ = eval_nb
+            .value_grad(&q_10, &mut g_10)
+            .as_finite()
+            .expect("nb2 1e10");
+        let lik_d_logphi_10 = g_10[q_p.len()] - half_norm_d_logphi(phi_10);
+        let exp_d_logphi_10 = expected_lik_d_logphi * (phi / phi_10);
+        assert!(
+            (lik_d_logphi_10 - exp_d_logphi_10).abs() <= 1e-4 * exp_d_logphi_10.abs(),
+            "NegBinomial2(phi=1e10) lik d_logphi={lik_d_logphi_10:.6e} vs expected={exp_d_logphi_10:.6e}"
+        );
+        // FFBS must succeed cleanly at phi = 1e16!
+        let z_nb = nb2_post.reconstruct_discrete(&q_nb, 99).expect("nb2 ffbs");
+        assert_eq!(z_nb["z"].len(), t_len);
+    }
+
+    // 2b. NegBinomial2Log vs PoissonLog at phi = 1e16
+    {
+        let mut th_p = pi.clone();
+        th_p.extend_from_slice(&trans);
+        th_p.extend_from_slice(&eta);
+        let q_p = pois_log_post
+            .inverse_transform(&th_p)
+            .expect("inv pois_log");
+        let mut eval_p = pois_log_post.evaluator();
+        let mut g_p = vec![0.0_f64; q_p.len()];
+        let lp_p = eval_p
+            .value_grad(&q_p, &mut g_p)
+            .as_finite()
+            .expect("pois_log");
+
+        let mut th_nb = th_p;
+        th_nb.push(phi);
+        let q_nb = nb2_log_post.inverse_transform(&th_nb).expect("inv nb2_log");
+        let mut eval_nb = nb2_log_post.evaluator();
+        let mut g_nb = vec![0.0_f64; q_nb.len()];
+        let lp_nb = eval_nb
+            .value_grad(&q_nb, &mut g_nb)
+            .as_finite()
+            .expect("nb2_log 1e16");
+
+        let nb_minus_phi_prior = lp_nb - half_norm_prior_phi(phi) - phi.ln();
+        assert_close(
+            nb_minus_phi_prior,
+            lp_p,
+            1e-11,
+            "NegBinomial2Log(phi=1e16) marginal log_prob vs PoissonLog limit",
+        );
+        for coord in 0..q_p.len() {
+            assert_close(
+                g_nb[coord],
+                g_p[coord],
+                1e-11,
+                &format!("NegBinomial2Log(phi=1e16) grad[{coord}] vs PoissonLog limit"),
+            );
+        }
+        assert_close(
+            g_nb[q_p.len()],
+            half_norm_d_logphi(phi) + expected_lik_d_logphi,
+            1e-15,
+            "NegBinomial2Log(phi=1e16) d_logphi finite and exact",
+        );
+        let phi_10 = 1e10_f64;
+        let mut th_10 = pi;
+        th_10.extend_from_slice(&trans);
+        th_10.extend_from_slice(&eta);
+        th_10.push(phi_10);
+        let q_10 = nb2_log_post
+            .inverse_transform(&th_10)
+            .expect("inv nb2_log 1e10");
+        let mut g_10 = vec![0.0_f64; q_10.len()];
+        let _ = eval_nb
+            .value_grad(&q_10, &mut g_10)
+            .as_finite()
+            .expect("nb2_log 1e10");
+        let lik_d_logphi_10 = g_10[q_p.len()] - half_norm_d_logphi(phi_10);
+        let exp_d_logphi_10 = expected_lik_d_logphi * (phi / phi_10);
+        assert!(
+            (lik_d_logphi_10 - exp_d_logphi_10).abs() <= 1e-4 * exp_d_logphi_10.abs(),
+            "NegBinomial2Log(phi=1e10) lik d_logphi={lik_d_logphi_10:.6e} vs expected={exp_d_logphi_10:.6e}"
+        );
+        let z_nb = nb2_log_post
+            .reconstruct_discrete(&q_nb, 99)
+            .expect("nb2_log ffbs");
+        assert_eq!(z_nb["z"].len(), t_len);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn pass3_hmm_rejects_non_integer_out_of_range_and_nonfinite_mask() {
+    use numenomics_model::Outcome;
+
+    let reg = ModuleRegistry::new();
+    let assert_outside_support = |src: &str, name: &str, bound: BoundData| {
+        let model = compile_source(src, &reg, Some(name)).expect("compile");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        assert_eq!(plan.hmm_marginals.len(), 1, "[{name}] Pass 3 must fire");
+        let post = ReducedPosterior::bind(plan, &bound).expect("bind");
+        let dim = post.layout().total_dim;
+        let q = vec![0.0_f64; dim];
+        let mut grad = vec![0.0_f64; dim];
+        let mut eval = post.evaluator();
+        assert_eq!(
+            eval.value_grad(&q, &mut grad),
+            Outcome::OutsideSupport,
+            "[{name}] invalid observation must return OutsideSupport"
+        );
+        assert!(grad.iter().all(|g| g.is_finite()));
+    };
+
+    // 1. Non-integer `y` on Poisson and PoissonLog -> OutsideSupport.
+    assert_outside_support(
+        r"
+model pois_frac[seq Time, State](y: real[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        rate[s]: positive ~ exponential(1.0)
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ poisson(rate[z[t]])
+    }
+}
+",
+        "pois_frac",
+        BoundData::new()
+            .with_dim("Time", 2)
+            .with_dim("State", 2)
+            .with_reals("y", vec![2.5, 1.0]),
+    );
+    assert_outside_support(
+        r"
+model pois_log_frac[seq Time, State](y: real[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        eta[s]: real ~ normal(0.0, 2.0)
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ poisson_log(eta[z[t]])
+    }
+}
+",
+        "pois_log_frac",
+        BoundData::new()
+            .with_dim("Time", 2)
+            .with_dim("State", 2)
+            .with_reals("y", vec![1.0, 3.25]),
+    );
+
+    // 2. Non-integer `y`, non-integer `n`, and `y > n` on Binomial / BinomialLogit -> OutsideSupport.
+    let binom_src = r"
+model binom_bad[seq Time, State](y: real[Time], n: real[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        eta[s]: real ~ normal(0.0, 2.0)
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ binomial_logit(n[t], eta[z[t]])
+    }
+}
+";
+    assert_outside_support(
+        binom_src,
+        "binom_bad",
+        BoundData::new()
+            .with_dim("Time", 2)
+            .with_dim("State", 2)
+            .with_reals("y", vec![2.5, 1.0])
+            .with_reals("n", vec![5.0, 5.0]),
+    );
+    assert_outside_support(
+        binom_src,
+        "binom_bad",
+        BoundData::new()
+            .with_dim("Time", 2)
+            .with_dim("State", 2)
+            .with_reals("y", vec![2.0, 1.0])
+            .with_reals("n", vec![5.5, 5.0]),
+    );
+    assert_outside_support(
+        binom_src,
+        "binom_bad",
+        BoundData::new()
+            .with_dim("Time", 2)
+            .with_dim("State", 2)
+            .with_reals("y", vec![6.0, 1.0])
+            .with_reals("n", vec![5.0, 5.0]),
+    );
+
+    // 3. Out-of-range `y = 2` on BernoulliLogit and `y = -1` / `y = V` on Categorical -> OutsideSupport.
+    assert_outside_support(
+        r"
+model bern_bad[seq Time, State](y: int[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        eta[s]: real ~ normal(0.0, 2.0)
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ bernoulli_logit(eta[z[t]])
+    }
+}
+",
+        "bern_bad",
+        BoundData::new()
+            .with_dim("Time", 2)
+            .with_dim("State", 2)
+            .with_ints("y", vec![2, 0]),
+    );
+    assert_outside_support(
+        r"
+model cat_bad[seq Time, State, Vocab](y: int[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        emit_p[s]: simplex[Vocab] ~ dirichlet(ones(Vocab))
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ categorical(emit_p[z[t]])
+    }
+}
+",
+        "cat_bad",
+        BoundData::new()
+            .with_dim("Time", 2)
+            .with_dim("State", 2)
+            .with_dim("Vocab", 3)
+            .with_ints("y", vec![-1, 0]),
+    );
+
+    // 4. Non-finite `| mi(mask)` expression (`0.0 / 0.0`) must fail closed at bind time!
+    {
+        let bad_mask_src = r"
+model hmm_nan_mask[seq Time, State](y: real[Time], a: real[Time], b: real[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        rate[s]: positive ~ exponential(1.0)
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ poisson(rate[z[t]]) | mi((a[t] / b[t]) > 0.0)
+    }
+}
+";
+        let model = compile_source(bad_mask_src, &reg, Some("hmm_nan_mask")).expect("compile");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        assert_eq!(plan.hmm_marginals.len(), 1);
+        let bound = BoundData::new()
+            .with_dim("Time", 2)
+            .with_dim("State", 2)
+            .with_reals("y", vec![1.0, 2.0])
+            .with_reals("a", vec![0.0, 1.0])
+            .with_reals("b", vec![0.0, 1.0]);
+        assert!(
+            ReducedPosterior::bind(plan, &bound).is_err(),
+            "non-finite `| mi(0/0 > 0)` mask must fail closed at bind time"
+        );
+    }
+}

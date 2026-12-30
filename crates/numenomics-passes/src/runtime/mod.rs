@@ -25,8 +25,8 @@ use hmm::{
     hmm_forward_val_grad,
 };
 pub use hmm::{
-    hmm_pointwise_deletion_log_lik, hmm_pointwise_deletion_log_lik_for_elimination,
-    hmm_pointwise_deletion_log_lik_from_emissions,
+    HmmDeletionEvaluator, hmm_pointwise_deletion_log_lik,
+    hmm_pointwise_deletion_log_lik_for_elimination, hmm_pointwise_deletion_log_lik_from_emissions,
 };
 use logquad_mv::{
     BlockDiagMvStats, BlockDiagNcMvStats, bind_mv_block, bind_nc_mv_block, mv_block_val_grad,
