@@ -13,7 +13,11 @@
     clippy::cast_precision_loss
 )]
 
-use faer::{Mat, Side};
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::cholesky::llt::factor::{
+    LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
+};
+use faer::{Mat, Par, Spec};
 use numenomics_core::special::{sigmoid, softplus};
 use serde::{Deserialize, Serialize};
 
@@ -301,8 +305,21 @@ impl SupportTransform {
 
         let mut chol_l = vec![0.0; d * d];
         let mut log_det_l = 0.0;
-        let chol_ok = if let Ok(llt) = sigma_mat.as_ref().llt(Side::Lower) {
-            let l_ref = llt.L();
+        let mut chol_mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
+            d,
+            Par::Seq,
+            Spec::default(),
+        ));
+        let chol_ok = if cholesky_in_place(
+            sigma_mat.as_mut(),
+            LltRegularization::default(),
+            Par::Seq,
+            MemStack::new(&mut chol_mem),
+            Spec::default(),
+        )
+        .is_ok()
+        {
+            let l_ref = sigma_mat.as_ref();
             let mut valid = true;
             for i in 0..d {
                 let diag = l_ref[(i, i)];

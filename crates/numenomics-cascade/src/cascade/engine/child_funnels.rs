@@ -31,7 +31,12 @@
 //! than one nat reduced the effective sample size per gradient of that coordinate by 30%. Later
 //! fits only replace a transport that has passed, and need not pass again.
 
-use faer::linalg::solvers::DenseSolveCore;
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::lu::partial_pivoting::factor::{lu_in_place, lu_in_place_scratch};
+use faer::linalg::lu::partial_pivoting::inverse::{
+    inverse as lu_inverse, inverse_scratch as lu_inverse_scratch,
+};
+use faer::{Mat, Par, Spec};
 use numenomics_core::simd;
 use numenomics_core::special::{log_add_exp, sigmoid};
 use numenomics_core::stats;
@@ -2341,16 +2346,35 @@ fn inverse(mut a: Vec<f64>, n: usize) -> Option<Vec<f64>> {
         if !a.iter().all(|v| v.is_finite()) {
             return None;
         }
-        let mat = faer::Mat::from_fn(n, n, |i, j| a[i * n + j]);
-        let lu = mat.partial_piv_lu();
-        let u = lu.U();
+        let mut mat = faer::Mat::from_fn(n, n, |i, j| a[i * n + j]);
+        let mut perm = vec![0usize; n];
+        let mut perm_inv = vec![0usize; n];
+        let factor_req = lu_in_place_scratch::<usize, f64>(n, n, Par::Seq, Spec::default());
+        let inv_req = lu_inverse_scratch::<usize, f64>(n, Par::Seq);
+        let mut mem = MemBuffer::new(factor_req.or(inv_req));
+        let (_, row_perm) = lu_in_place(
+            mat.as_mut(),
+            &mut perm,
+            &mut perm_inv,
+            Par::Seq,
+            MemStack::new(&mut mem),
+            Spec::default(),
+        );
         for i in 0..n {
-            let piv = u[(i, i)];
+            let piv = mat[(i, i)];
             if !piv.is_finite() || piv == 0.0 {
                 return None;
             }
         }
-        let inv_mat = lu.inverse();
+        let mut inv_mat = Mat::<f64>::zeros(n, n);
+        lu_inverse(
+            inv_mat.as_mut(),
+            mat.as_ref(),
+            mat.as_ref(),
+            row_perm,
+            Par::Seq,
+            MemStack::new(&mut mem),
+        );
         let mut inv = vec![0.0; n * n];
         for i in 0..n {
             for j in 0..n {

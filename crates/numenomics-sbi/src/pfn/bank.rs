@@ -4,7 +4,12 @@ use super::{
     ResponseScale, Result, VisibleSpec, attention_keys, check_values, dimension, finite,
     gp::Column, invalid, numerical, numerics, positive, size,
 };
-use faer::{Mat, linalg::solvers::SolveLstsq};
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::qr::no_pivoting::factor::{
+    qr_in_place, qr_in_place_scratch, recommended_block_size,
+};
+use faer::linalg::qr::no_pivoting::solve::{solve_lstsq_in_place, solve_lstsq_in_place_scratch};
+use faer::{Mat, Par, Spec};
 use numenomics_core::simd::dot;
 use numenomics_core::special::{HALF_LN_2PI, lgamma, log_sum_exp, sigmoid, softplus};
 
@@ -315,10 +320,23 @@ fn solve(prior: &Prior, rows: &[Row], working: &[(f64, f64)]) -> Result<(Vec<f64
                 w.sqrt() * (z - dot(&prior.mean, &rows[i - d].x))
             }
         });
-        let qr = augmented.qr();
+        let mut augmented = augmented;
+        let (m, n) = augmented.shape();
+        let bs = recommended_block_size::<f64>(m, n).max(1);
+        let mut q_coeff = Mat::<f64>::zeros(bs, d);
+        let qr_req = qr_in_place_scratch::<f64>(m, n, bs, Par::Seq, Spec::default());
+        let lstsq_req = solve_lstsq_in_place_scratch::<f64>(m, n, bs, 1, Par::Seq);
+        let mut mem = MemBuffer::new(qr_req.or(lstsq_req));
+        qr_in_place(
+            augmented.as_mut(),
+            q_coeff.as_mut(),
+            Par::Seq,
+            MemStack::new(&mut mem),
+            Spec::default(),
+        );
         let lower = Mat::from_fn(d, d, |i, j| {
             if i >= j {
-                qr.R()[(j, i)] * qr.R()[(j, j)].signum()
+                augmented[(j, i)] * augmented[(j, j)].signum()
             } else {
                 0.
             }
@@ -326,7 +344,15 @@ fn solve(prior: &Prior, rows: &[Row], working: &[(f64, f64)]) -> Result<(Vec<f64
         if (0..d).any(|i| lower[(i, i)] <= largest.sqrt() * f64::EPSILON) {
             return Err(numerical());
         }
-        let sol_mat = qr.solve_lstsq(&response);
+        let mut sol_mat = response;
+        solve_lstsq_in_place(
+            augmented.as_ref(),
+            q_coeff.as_ref(),
+            augmented.as_ref().subrows(0, d),
+            sol_mat.as_mut(),
+            Par::Seq,
+            MemStack::new(&mut mem),
+        );
         let sol: Vec<f64> = (0..d).map(|i| sol_mat[(i, 0)]).collect();
         (sol, lower)
     };

@@ -24,9 +24,13 @@
 
 use core::f64::consts::PI;
 
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::cholesky::llt::factor::{
+    LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
+};
+use faer::linalg::cholesky::llt::solve::solve_in_place as llt_solve_in_place;
 use faer::linalg::matmul::matmul;
-use faer::linalg::solvers::Solve;
-use faer::{Accum, Mat, MatRef, Par, Side};
+use faer::{Accum, Mat, MatRef, Par, Spec};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::special::softplus;
 use numenomics_core::stats;
@@ -441,16 +445,41 @@ fn fit_cv_ridge_filtered(
         for j in 0..p {
             a[(j, j)] += reg;
         }
-        if let Ok(chol) = a.as_ref().llt(Side::Lower) {
-            chol.solve(xtt.as_ref())
+        let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
+            p,
+            Par::Seq,
+            Spec::default(),
+        ));
+        let chol_ok = cholesky_in_place(
+            a.as_mut(),
+            LltRegularization::default(),
+            Par::Seq,
+            MemStack::new(&mut mem),
+            Spec::default(),
+        )
+        .is_ok();
+        let factored = if chol_ok {
+            true
         } else {
+            a = xtx.clone();
             for j in 0..p {
-                a[(j, j)] += 1.0;
+                a[(j, j)] += reg + 1.0;
             }
-            a.as_ref()
-                .llt(Side::Lower)
-                .map_or_else(|_| Mat::zeros(p, q), |chol| chol.solve(xtt.as_ref()))
+            cholesky_in_place(
+                a.as_mut(),
+                LltRegularization::default(),
+                Par::Seq,
+                MemStack::new(&mut mem),
+                Spec::default(),
+            )
+            .is_ok()
+        };
+        if !factored {
+            return Mat::zeros(p, q);
         }
+        let mut rhs = xtt.clone();
+        llt_solve_in_place(a.as_ref(), rhs.as_mut(), Par::Seq, MemStack::new(&mut []));
+        rhs
     };
 
     let x_all = MatRef::from_row_major_slice(&x_centered, n, p);

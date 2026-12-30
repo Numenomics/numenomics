@@ -20,6 +20,7 @@ use faer::linalg::cholesky::llt::factor::{
     LltRegularization, cholesky_in_place, cholesky_in_place_scratch,
 };
 use faer::linalg::matmul::triangular::{self as faer_tri_matmul, BlockStructure};
+use faer::linalg::triangular_inverse::invert_lower_triangular;
 use faer::linalg::triangular_solve::{
     solve_lower_triangular_in_place, solve_upper_triangular_in_place,
 };
@@ -3790,18 +3791,15 @@ fn woodbury_chol_solve_vec_faer(chol_m_col: &[f64], n: usize, rhs: &mut [f64]) {
 }
 
 /// Compute `x_j^T M^{-1} x_j = ||V_{:,j}||^2` for all `j in 0..p` via ONE batched
-/// `faer::Par::Seq` TRSM `V = L_M^{-1} X`, and `diag(M^{-1})_i = ||(L_M^{-1})_{i:,i}||^2`
-/// via ONE batched `faer::Par::Seq` TRSM `L_M Y = I_N`.
+/// `faer::Par::Seq` TRSM `V = L_M^{-1} X` (`O(N^2 P)` flops, zero `O(N^3)` `L_M^{-1}` solve).
 #[allow(clippy::too_many_arguments)]
-fn woodbury_trsm_quads_and_diag_faer(
+fn woodbury_trsm_quads_faer(
     chol_m_col: &[f64],
     x_col: &[f64],
     n: usize,
     p: usize,
     work_np_col: &mut [f64],
-    l_inv_col: &mut [f64],
     x_quads_out: &mut [f64],
-    m_inv_diag_out: &mut [f64],
 ) {
     let l_ref = MatRef::from_column_major_slice(&chol_m_col[..n * n], n, n);
     work_np_col[..n * p].copy_from_slice(&x_col[..n * p]);
@@ -3814,14 +3812,29 @@ fn woodbury_trsm_quads_and_diag_faer(
         let col = &work_np_col[j * n..(j + 1) * n];
         *slot = simd::dot(col, col);
     }
+}
 
-    l_inv_col[..n * n].fill(0.0);
-    for i in 0..n {
-        l_inv_col[i * n + i] = 1.0;
-    }
-    solve_lower_triangular_in_place(
-        l_ref,
+/// Compute `x_j^T M^{-1} x_j = ||V_{:,j}||^2` for all `j in 0..p` via ONE batched
+/// `faer::Par::Seq` TRSM `V = L_M^{-1} X`, and `diag(M^{-1})_i = ||(L_M^{-1})_{i:,i}||^2`
+/// via `faer::Par::Seq` triangular inversion `invert_lower_triangular` (`(1/3) N^3` flops,
+/// zero `I_N` zero-fill) for heteroscedastic blocks (`n_obs_exprs == N`).
+#[allow(clippy::too_many_arguments)]
+fn woodbury_trsm_quads_and_diag_faer(
+    chol_m_col: &[f64],
+    x_col: &[f64],
+    n: usize,
+    p: usize,
+    work_np_col: &mut [f64],
+    l_inv_col: &mut [f64],
+    x_quads_out: &mut [f64],
+    m_inv_diag_out: &mut [f64],
+) {
+    woodbury_trsm_quads_faer(chol_m_col, x_col, n, p, work_np_col, x_quads_out);
+
+    let l_ref = MatRef::from_column_major_slice(&chol_m_col[..n * n], n, n);
+    invert_lower_triangular(
         MatMut::from_column_major_slice_mut(&mut l_inv_col[..n * n], n, n),
+        l_ref,
         Par::Seq,
     );
     for (i, slot) in m_inv_diag_out[..n].iter_mut().enumerate() {
@@ -4459,31 +4472,45 @@ impl<'a, T: Target + ?Sized> WoodburyCollapsedTarget<'a, T> {
                     grad[j] = gv;
                 }
 
-                // Single batched faer::Par::Seq TRSM for V = L_M^{-1} X (x_j^T M^{-1} x_j =
-                // ||V_{:,j}||^2) and Y = L_M^{-1} (M^{-1}_{ii} = ||Y_{i:,i}||^2).
-                woodbury_trsm_quads_and_diag_faer(
-                    &sc.chol_m_col,
-                    &self.design_x_col,
-                    n,
-                    p,
-                    &mut sc.work_np_col,
-                    &mut sc.l_inv_col,
-                    &mut sc.dg0,
-                    &mut sc.rhs,
-                );
-
-                for j in 0..p {
-                    let quad = sc.dg0[j];
-                    sc.var_seeds[j] = -0.5 * (quad - sc.d_vec[j].recip());
-                }
                 if n_obs_exprs == 1 {
-                    let inv_s2 = sc.sigma2_vec[0].recip();
-                    let mut mult_sum = 0.0;
-                    for i in 0..n {
-                        mult_sum += -0.5 * (sc.rhs[i] - inv_s2);
+                    // Homoscedastic `M = sigma^2 I_N + X D X^T`:
+                    //   sigma^2 tr(M^{-1}) = tr(M^{-1}(M - X D X^T)) = N - sum_j d_j (x_j^T M^{-1} x_j)
+                    //   => -0.5 * (tr(M^{-1}) - N / sigma^2) = +0.5 / sigma^2 * sum_j d_j ||V_{:,j}||^2.
+                    // Eliminates the O(N^3) L_M^{-1} solve completely and avoids catastrophic
+                    // cancellation between tr(M^{-1}) and N / sigma^2.
+                    woodbury_trsm_quads_faer(
+                        &sc.chol_m_col,
+                        &self.design_x_col,
+                        n,
+                        p,
+                        &mut sc.work_np_col,
+                        &mut sc.dg0,
+                    );
+                    let mut trace_xdx_minv = 0.0;
+                    for j in 0..p {
+                        let quad = sc.dg0[j];
+                        let dj = sc.d_vec[j];
+                        sc.var_seeds[j] = -0.5 * (quad - dj.recip());
+                        trace_xdx_minv += dj * quad;
                     }
-                    sc.var_seeds[p] = mult_sum;
+                    sc.var_seeds[p] = 0.5 * sc.sigma2_vec[0].recip() * trace_xdx_minv;
                 } else {
+                    // Heteroscedastic `M = diag(sigma^2) + X D X^T`: compute V = L_M^{-1} X and
+                    // diag(M^{-1}) via blocked lower-triangular inversion (`(1/3) N^3` flops).
+                    woodbury_trsm_quads_and_diag_faer(
+                        &sc.chol_m_col,
+                        &self.design_x_col,
+                        n,
+                        p,
+                        &mut sc.work_np_col,
+                        &mut sc.l_inv_col,
+                        &mut sc.dg0,
+                        &mut sc.rhs,
+                    );
+                    for j in 0..p {
+                        let quad = sc.dg0[j];
+                        sc.var_seeds[j] = -0.5 * (quad - sc.d_vec[j].recip());
+                    }
                     for i in 0..n {
                         sc.var_seeds[p + i] = -0.5 * (sc.rhs[i] - sc.sigma2_vec[i].recip());
                     }
@@ -6377,5 +6404,143 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn woodbury_trace_identity_and_triangular_inv_multi_shape_parity() {
+        // Verify exact <= 1e-12 parity between:
+        // 1. Homoscedastic O(N^2 K) trace identity `0.5 / sigma^2 * sum_j d_j ||V_{:,j}||^2`
+        //    vs explicit O(N^3) `-0.5 * sum_i (M^{-1}_{ii} - 1 / sigma^2)` across
+        //    N in {16, 64, 137, 256} and K in {2, 8, 16} (including rank-deficient X).
+        // 2. Heteroscedastic `invert_lower_triangular` `diag(M^{-1})` vs dense TRSM `L_M Y = I_N`.
+        for &n in &[16usize, 64, 137, 256] {
+            for &k in &[2usize, 8, 16] {
+                for rank_deficient in [false, true] {
+                    let mut x_col = vec![0.0; n * k];
+                    let eff_rank = if rank_deficient { (k / 2).max(1) } else { k };
+                    for j in 0..k {
+                        let src_j = j % eff_rank;
+                        for i in 0..n {
+                            x_col[j * n + i] =
+                                (((i * 19 + src_j * 37 + 5) as f64) * 0.31).sin() * 0.5;
+                        }
+                    }
+                    let d_vec: Vec<f64> = (0..k).map(|j| 0.3 + 0.25 * ((j % 5) as f64)).collect();
+                    let sigma2 = 0.73_f64;
+                    let s2_homo = vec![sigma2; n];
+                    let s2_hetero: Vec<f64> =
+                        (0..n).map(|i| 0.25 + 0.15 * ((i % 7) as f64)).collect();
+
+                    let mut work_np = vec![0.0; n * k];
+                    let mut chol_m = vec![0.0; n * n];
+                    let mut l_inv = vec![0.0; n * n];
+                    let mut l_inv_ref = vec![0.0; n * n];
+                    let mut mem = MemBuffer::new(cholesky_in_place_scratch::<f64>(
+                        n,
+                        Par::Seq,
+                        Spec::default(),
+                    ));
+
+                    // --- Homoscedastic exact trace identity vs explicit L_M^{-1} TRSM ---
+                    let ld = woodbury_factor_m_faer(
+                        &x_col,
+                        &d_vec,
+                        &s2_homo,
+                        n,
+                        k,
+                        &mut work_np,
+                        &mut chol_m,
+                        &mut mem,
+                    )
+                    .expect("homoscedastic M SPD");
+                    assert!(ld.is_finite());
+
+                    let mut quads = vec![0.0; k];
+                    woodbury_trsm_quads_faer(&chol_m, &x_col, n, k, &mut work_np, &mut quads);
+                    let fast_seed = 0.5
+                        * sigma2.recip()
+                        * d_vec
+                            .iter()
+                            .zip(&quads)
+                            .map(|(&dj, &qj)| dj * qj)
+                            .sum::<f64>();
+
+                    // Reference via explicit dense TRSM `L_M Y = I_N`.
+                    l_inv_ref.fill(0.0);
+                    for i in 0..n {
+                        l_inv_ref[i * n + i] = 1.0;
+                    }
+                    let l_ref = MatRef::from_column_major_slice(&chol_m, n, n);
+                    solve_lower_triangular_in_place(
+                        l_ref,
+                        MatMut::from_column_major_slice_mut(&mut l_inv_ref, n, n),
+                        Par::Seq,
+                    );
+                    let inv_s2 = sigma2.recip();
+                    let mut ref_seed = 0.0;
+                    for i in 0..n {
+                        let col_lower = &l_inv_ref[i * n + i..(i + 1) * n];
+                        let m_inv_ii = simd::dot(col_lower, col_lower);
+                        ref_seed += -0.5 * (m_inv_ii - inv_s2);
+                    }
+                    let diff_homo = (fast_seed - ref_seed).abs();
+                    assert!(
+                        diff_homo <= 1e-12 * (1.0 + ref_seed.abs()),
+                        "homo n={n} k={k} rank_def={rank_deficient}: fast={fast_seed} ref={ref_seed} diff={diff_homo:.3e}"
+                    );
+
+                    // --- Heteroscedastic `invert_lower_triangular` vs explicit `L_M Y = I_N` ---
+                    let ld_het = woodbury_factor_m_faer(
+                        &x_col,
+                        &d_vec,
+                        &s2_hetero,
+                        n,
+                        k,
+                        &mut work_np,
+                        &mut chol_m,
+                        &mut mem,
+                    )
+                    .expect("heteroscedastic M SPD");
+                    assert!(ld_het.is_finite());
+
+                    let mut got_q = vec![0.0; k];
+                    let mut got_diag = vec![0.0; n];
+                    // Pre-fill `l_inv` with NaN to prove `invert_lower_triangular` never reads prior upper/lower garbage.
+                    l_inv.fill(f64::NAN);
+                    woodbury_trsm_quads_and_diag_faer(
+                        &chol_m,
+                        &x_col,
+                        n,
+                        k,
+                        &mut work_np,
+                        &mut l_inv,
+                        &mut got_q,
+                        &mut got_diag,
+                    );
+
+                    l_inv_ref.fill(0.0);
+                    for i in 0..n {
+                        l_inv_ref[i * n + i] = 1.0;
+                    }
+                    let l_ref_het = MatRef::from_column_major_slice(&chol_m, n, n);
+                    solve_lower_triangular_in_place(
+                        l_ref_het,
+                        MatMut::from_column_major_slice_mut(&mut l_inv_ref, n, n),
+                        Par::Seq,
+                    );
+                    for i in 0..n {
+                        let col_lower = &l_inv_ref[i * n + i..(i + 1) * n];
+                        let ref_ii = simd::dot(col_lower, col_lower);
+                        let d_err = (got_diag[i] - ref_ii).abs();
+                        assert!(
+                            d_err <= 1e-12 * (1.0 + ref_ii.abs()),
+                            "hetero diag n={n} k={k} i={i}: got={} ref={ref_ii} diff={d_err:.3e}",
+                            got_diag[i]
+                        );
+                    }
+                }
+            }
+        }
     }
 }
