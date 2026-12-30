@@ -51,6 +51,36 @@ numenomics_ppl_sample <- function(source, data_json, model, chains, warmup, draw
   .Call(wrap__numenomics_ppl_sample, source, data_json, model, chains, warmup, draws, seed)
 }
 
+numenomics_ppl_sample_with_mode <- function(source, data_json, model, mode, chains, warmup, draws, seed) {
+  .Call(
+    wrap__numenomics_ppl_sample_with_mode, source, data_json, model, mode, chains, warmup, draws,
+    seed
+  )
+}
+
+numenomics_ppl_optimize <- function(source, data_json, model, jacobian, max_iters, grad_tol, seed) {
+  .Call(
+    wrap__numenomics_ppl_optimize, source, data_json, model, jacobian, max_iters, grad_tol, seed
+  )
+}
+
+numenomics_ppl_laplace <- function(
+  source, data_json, model, draws, max_iters, grad_tol, seed
+) {
+  .Call(
+    wrap__numenomics_ppl_laplace, source, data_json, model, draws, max_iters, grad_tol, seed
+  )
+}
+
+numenomics_ppl_pathfinder <- function(
+  source, data_json, model, paths, draws, draws_per_path, max_evals_per_path, seed
+) {
+  .Call(
+    wrap__numenomics_ppl_pathfinder, source, data_json, model, paths, draws, draws_per_path,
+    max_evals_per_path, seed
+  )
+}
+
 numenomics_ppl_sbc <- function(
   source, data_json, model, sims, chains, warmup, draws, seed, primed_bounds_json, mode
 ) {

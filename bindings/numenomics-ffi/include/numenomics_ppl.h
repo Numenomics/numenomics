@@ -123,8 +123,8 @@ int numenomics_ppl_audit(
 
 /*
  * Format, compile, replay certificates, and sample a `.num` model using the
- * certified Cascade/NUTS pipeline (`numenomics_lower::sample_posterior`),
- * returning a self-contained `numfit/v1` JSON artifact.
+ * default certified Cascade engine, returning a self-contained `numfit/v1`
+ * JSON artifact.
  *
  * - `source`: required non-NULL `.num` source text.
  * - `data_json`: nullable (defaults to `"{}"`); JSON data bindings.
@@ -143,6 +143,132 @@ int numenomics_ppl_sample(
     size_t chains,
     size_t warmup,
     size_t draws,
+    uint64_t seed,
+    char **out_json,
+    NumenomicsError **out_err
+);
+
+/*
+ * Format, compile, replay certificates, and run inference on a `.num` model
+ * under an explicit `mode` (`"cascade"` [default], `"nuts"`, `"pathfinder"`,
+ * `"laplace"`, or `"optimize"`/`"map"`), returning a `numfit/v1` JSON artifact.
+ *
+ * - `source`: required non-NULL `.num` source text.
+ * - `data_json`: nullable (defaults to `"{}"`); JSON data bindings.
+ * - `model_name`: nullable model selector.
+ * - `mode`: nullable (defaults to `"cascade"`).
+ * - `chains`: number of chains (must be >= 1).
+ * - `warmup`: target warmup/adaptation iterations per chain. For `"nuts"`, each
+ *   chain runs exactly `warmup` warmup transitions. For `"cascade"`, `warmup`
+ *   (when > 0) is forwarded as the per-chain adaptation target (`>= 200` for
+ *   `AdaptiveWalnuts`); Cascade may exit early on smooth targets, add capped
+ *   disagreement windows, or run `0` warmup chain transitions on direct
+ *   non-MCMC / frozen-IMH / constant-Hessian routes. Persisted `NumFit.warmup`
+ *   records the actual warmup transitions executed per chain (alongside
+ *   `warmup_evals`).
+ * - `draws`: draws per chain (must be >= 1).
+ * - `seed`: deterministic 64-bit RNG seed.
+ * - `out_json`: required non-NULL out-pointer receiving `numfit/v1` JSON.
+ * - `out_err`: nullable error out-pointer.
+ */
+int numenomics_ppl_sample_with_mode(
+    const char *source,
+    const char *data_json,       /* nullable -> "{}" */
+    const char *model_name,      /* nullable */
+    const char *mode,            /* nullable -> "cascade" */
+    size_t chains,
+    size_t warmup,
+    size_t draws,
+    uint64_t seed,
+    char **out_json,
+    NumenomicsError **out_err
+);
+
+/*
+ * Compute an L-BFGS MAP (`jacobian != 0`) or constrained penalized-MLE
+ * (`jacobian == 0`) point estimate over a `.num` model, preserving Pass 3/4/5
+ * conditional reconstruction and `emit` evaluation.
+ *
+ * - `source`: required non-NULL `.num` source text.
+ * - `data_json`: nullable (defaults to `"{}"`); JSON data bindings.
+ * - `model_name`: nullable model selector.
+ * - `jacobian`: non-zero includes Pass 6 support Jacobian (MAP); `0` omits it (MLE).
+ * - `max_iters`: maximum L-BFGS iterations (`0` uses default `500`).
+ * - `grad_tol`: Euclidean gradient convergence tolerance (`<= 0` uses default `1e-8`).
+ * - `seed`: deterministic 64-bit RNG seed.
+ * - `out_json`: required non-NULL out-pointer receiving serialized `OptimizeResult` JSON.
+ * - `out_err`: nullable error out-pointer.
+ */
+int numenomics_ppl_optimize(
+    const char *source,
+    const char *data_json,       /* nullable -> "{}" */
+    const char *model_name,      /* nullable */
+    int jacobian,
+    size_t max_iters,            /* 0 -> default (500) */
+    double grad_tol,             /* <= 0 -> default (1e-8) */
+    uint64_t seed,
+    char **out_json,
+    NumenomicsError **out_err
+);
+
+/*
+ * Compute a Laplace Gaussian approximation at the MAP mode using exact AD HVP
+ * (falling back to central finite differences) and draw constrained samples with
+ * Pass 3/4/5 conditional reconstruction and `emit` evaluation.
+ *
+ * Laplace unconditionally includes the Pass 6 support bijector log-Jacobian so
+ * unconstrained draws transform back to the true constrained posterior measure.
+ * `laplace_log_z` is populated only when normalization provenance is `Exact`,
+ * MAP optimization converged, and `-H(q*)` is unregularized strictly SPD.
+ *
+ * - `source`: required non-NULL `.num` source text.
+ * - `data_json`: nullable (defaults to `"{}"`); JSON data bindings.
+ * - `model_name`: nullable model selector.
+ * - `draws`: number of Gaussian draws (must be >= 1).
+ * - `max_iters`: maximum L-BFGS iterations (`0` uses default `500`).
+ * - `grad_tol`: gradient convergence tolerance (`<= 0` uses default `1e-8`).
+ * - `seed`: deterministic 64-bit RNG seed.
+ * - `out_json`: required non-NULL out-pointer receiving `numfit/v1` JSON with
+ *   `log_det_cov`, `hessian_method`, `hessian_regularized`, and (when sound)
+ *   `laplace_log_z`.
+ * - `out_err`: nullable error out-pointer.
+ */
+int numenomics_ppl_laplace(
+    const char *source,
+    const char *data_json,       /* nullable -> "{}" */
+    const char *model_name,      /* nullable */
+    size_t draws,
+    size_t max_iters,            /* 0 -> default (500) */
+    double grad_tol,             /* <= 0 -> default (1e-8) */
+    uint64_t seed,
+    char **out_json,
+    NumenomicsError **out_err
+);
+
+/*
+ * Run multi-path Pathfinder with PSIS importance resampling over a `.num` model,
+ * preserving Pass 3/4/5 conditional reconstruction and `emit` evaluation.
+ *
+ * - `source`: required non-NULL `.num` source text.
+ * - `data_json`: nullable (defaults to `"{}"`); JSON data bindings.
+ * - `model_name`: nullable model selector.
+ * - `paths`: number of independent Pathfinder paths (`0` uses default `4`).
+ * - `draws`: number of PSIS-resampled posterior draws (must be >= 1).
+ * - `draws_per_path`: candidate draws per path (`0` = automatic).
+ * - `max_evals_per_path`: target evaluation cap per path (`0` = automatic).
+ * - `seed`: deterministic 64-bit RNG seed.
+ * - `out_json`: required non-NULL out-pointer receiving `numfit/v1` JSON with
+ *   `pareto_k` and `elbo`.
+ * - `out_err`: nullable error out-pointer.
+ */
+int numenomics_ppl_pathfinder(
+    const char *source,
+    const char *data_json,       /* nullable -> "{}" */
+    const char *model_name,      /* nullable */
+    size_t paths,                /* 0 -> default (4) */
+    size_t draws,
+    size_t draws_per_path,       /* 0 -> auto */
+    size_t max_evals_per_path,   /* 0 -> auto */
     uint64_t seed,
     char **out_json,
     NumenomicsError **out_err

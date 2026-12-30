@@ -472,3 +472,49 @@ test_that("R matrix() data serializes as row-major 2D JSON arrays for PPL backen
   parsed <- jsonlite::fromJSON(payload, simplifyVector = FALSE)
   expect_equal(parsed$X, list(list(1, 2), list(3, 4), list(5, 6)))
 })
+
+test_that("Cascade default mode and fast inference helpers (optimize, laplace, pathfinder) work", {
+  m <- model({
+    N <- dim_set()
+    y[N] <- data(real())
+    mu ~ normal(0, 2)
+    for (i in N) {
+      observe(y[i] ~ normal(mu, 1))
+    }
+    emit(mu_sq = mu * mu)
+  }, name = "normal_fast_r")
+  dat <- list(dims = list(N = 4L), y = c(2.0, 3.0, 2.5, 3.5))
+
+  expect_error(sample_num(m, dat, mode = "bogus"), "invalid inference mode")
+
+  has_backend <- !is.null(numenomics:::.num_native_fn("numenomics_ppl_sample")) ||
+    !inherits(try(numenomics:::.num_find_cli(), silent = TRUE), "try-error")
+  skip_if_not(has_backend, "neither native extendr nor numenomics CLI binary available")
+
+  fit_c <- sample_num(m, dat, chains = 2L, warmup = 40L, draws = 40L, seed = 42)
+  expect_s3_class(fit_c, "numfit")
+  expect_equal(fit_c$engine, "cascade")
+
+  fit_n <- sample_num(m, dat, chains = 2L, warmup = 40L, draws = 40L, seed = 42, mode = "nuts")
+  expect_s3_class(fit_n, "numfit")
+  expect_equal(fit_n$engine, "nuts")
+
+  opt <- optimize_num(m, dat, seed = 42)
+  expect_true(isTRUE(opt$converged))
+  expect_lt(opt$grad_norm, 1e-6)
+  expect_equal(as.numeric(opt$params$mu)[[1L]], 11.0 / 4.25, tolerance = 1e-6)
+
+  lap <- laplace_num(m, dat, draws = 200L, seed = 42)
+  expect_s3_class(lap, "numfit")
+  expect_equal(lap$engine, "laplace")
+  expect_true(is.finite(lap$laplace_log_z))
+  expect_true(is.finite(lap$log_det_cov))
+  expect_true(is.character(lap$hessian_method))
+  expect_identical(lap$hessian_regularized, FALSE)
+  expect_false("jacobian" %in% names(formals(laplace_num)))
+
+  pf <- pathfinder_num(m, dat, paths = 4L, draws = 200L, seed = 42)
+  expect_s3_class(pf, "numfit")
+  expect_equal(pf$engine, "pathfinder")
+  expect_true(is.finite(pf$pareto_k))
+})

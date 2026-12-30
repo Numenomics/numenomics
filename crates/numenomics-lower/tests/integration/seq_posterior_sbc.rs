@@ -137,11 +137,14 @@ fn seq_posterior_sbc_ar1_independent_and_continuation_calibrated() {
     let report_cont = run_posterior_sbc(
         &model,
         &observed,
-        &seq_psbc_cfg(
-            1873,
-            1874,
-            SeqSbcPolicy::PrefixContinuation { horizon: Some(6) },
-        ),
+        &PosteriorSbcConfig {
+            n_sims: 48,
+            ..seq_psbc_cfg(
+                1873,
+                1874,
+                SeqSbcPolicy::PrefixContinuation { horizon: Some(6) },
+            )
+        },
     )
     .expect("AR(1) PrefixContinuation Posterior SBC");
     let text_cont = report_cont.to_text();
@@ -292,35 +295,40 @@ model seam_hmm[seq Time, State](alpha_pi: real[State], y: real[Time]) {
     )
     .expect("sample baseline");
 
-    // Verify exact brute-force posterior terminal state distribution puts >99% mass on state 1.
-    let d0 = &base_out.reconstructed_draws[0];
-    let pi0 = &d0.values["pi"];
-    let tr0 = &d0.values["trans"];
-    let mu0 = &d0.values["mu"];
-    let sig0 = d0.values["sigma"][0];
-    let mut log_end = [Vec::new(), Vec::new()];
-    for code in 0..(1usize << y_o.len()) {
-        let mut lp = 0.0;
-        let mut prev = 0usize;
-        for (t, &yt) in y_o.iter().enumerate() {
-            let s = (code >> t) & 1;
-            lp += if t == 0 {
-                pi0[s].ln()
-            } else {
-                tr0[prev * 2 + s].ln()
-            };
-            let r = (yt - mu0[s]) / sig0;
-            lp += -HALF_LN_2PI - sig0.ln() - 0.5 * r * r;
-            prev = s;
+    // Verify exact brute-force posterior terminal state distribution puts >99% mass on state 1
+    // averaged over the posterior draws.
+    let mut p_end_1_sum = 0.0_f64;
+    for draw in &base_out.reconstructed_draws {
+        let pi0 = &draw.values["pi"];
+        let tr0 = &draw.values["trans"];
+        let mu0 = &draw.values["mu"];
+        let sig0 = draw.values["sigma"][0];
+        let mut log_end = [Vec::new(), Vec::new()];
+        for code in 0..(1usize << y_o.len()) {
+            let mut lp = 0.0;
+            let mut prev = 0usize;
+            for (t, &yt) in y_o.iter().enumerate() {
+                let s = (code >> t) & 1;
+                lp += if t == 0 {
+                    pi0[s].ln()
+                } else {
+                    tr0[prev * 2 + s].ln()
+                };
+                let r = (yt - mu0[s]) / sig0;
+                lp += -HALF_LN_2PI - sig0.ln() - 0.5 * r * r;
+                prev = s;
+            }
+            log_end[prev].push(lp);
         }
-        log_end[prev].push(lp);
+        p_end_1_sum += (log_sum_exp(&log_end[1])
+            - log_sum_exp(&[log_sum_exp(&log_end[0]), log_sum_exp(&log_end[1])]))
+        .exp();
     }
-    let p_end_1 = (log_sum_exp(&log_end[1])
-        - log_sum_exp(&[log_sum_exp(&log_end[0]), log_sum_exp(&log_end[1])]))
-    .exp();
+    #[allow(clippy::cast_precision_loss)]
+    let p_end_1 = p_end_1_sum / (base_out.reconstructed_draws.len() as f64);
     assert!(
         p_end_1 > 0.99,
-        "prefix must end strongly in state 1, got P(z_{{T-1}}=1) = {p_end_1}"
+        "prefix must end strongly in state 1, got E[P(z_{{T-1}}=1)] = {p_end_1}"
     );
 
     // Deliberately WRONG procedure: simulate `y_r` restarting independently from `pi`

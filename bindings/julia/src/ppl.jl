@@ -91,6 +91,19 @@ struct NumFit
     warmup::Int
     draws_per_chain::Int
     raw_json::String
+    engine::Union{String, Nothing}
+    route::Union{String, Nothing}
+    n_evals::Union{Int, Nothing}
+    warmup_evals::Union{Int, Nothing}
+    pareto_k::Union{Float64, Nothing}
+    elbo::Union{Float64, Nothing}
+    log_det_cov::Union{Float64, Nothing}
+    laplace_log_z::Union{Float64, Nothing}
+    log_density_mode::Union{Float64, Nothing}
+    grad_norm::Union{Float64, Nothing}
+    converged::Union{Bool, Nothing}
+    hessian_method::Union{String, Nothing}
+    hessian_regularized::Union{Bool, Nothing}
 end
 
 function Base.show(io::IO, fit::NumFit)
@@ -136,7 +149,7 @@ Return sampling, compilation, and certificate diagnostics for `fit`.
 function diagnostics(fit::NumFit)::Dict{String, Any}
     rhats = Dict{String, Union{Float64, Nothing}}(s.name => s.rhat for s in fit.summaries)
     ess = Dict{String, Union{Float64, Nothing}}(s.name => s.ess_bulk for s in fit.summaries)
-    return Dict{String, Any}(
+    d = Dict{String, Any}(
         "schema_version" => fit.schema_version,
         "model_name" => fit.model_name,
         "model_hash" => fit.model_hash,
@@ -152,6 +165,20 @@ function diagnostics(fit::NumFit)::Dict{String, Any}
         "ess_bulk" => ess,
         "explain_text" => fit.explain_text,
     )
+    fit.engine !== nothing && (d["engine"] = fit.engine)
+    fit.route !== nothing && (d["route"] = fit.route)
+    fit.n_evals !== nothing && (d["n_evals"] = fit.n_evals)
+    fit.warmup_evals !== nothing && (d["warmup_evals"] = fit.warmup_evals)
+    fit.pareto_k !== nothing && (d["pareto_k"] = fit.pareto_k)
+    fit.elbo !== nothing && (d["elbo"] = fit.elbo)
+    fit.log_det_cov !== nothing && (d["log_det_cov"] = fit.log_det_cov)
+    fit.laplace_log_z !== nothing && (d["laplace_log_z"] = fit.laplace_log_z)
+    fit.log_density_mode !== nothing && (d["log_density_mode"] = fit.log_density_mode)
+    fit.grad_norm !== nothing && (d["grad_norm"] = fit.grad_norm)
+    fit.converged !== nothing && (d["converged"] = fit.converged)
+    fit.hessian_method !== nothing && (d["hessian_method"] = fit.hessian_method)
+    fit.hessian_regularized !== nothing && (d["hessian_regularized"] = fit.hessian_regularized)
+    return d
 end
 
 """
@@ -320,6 +347,10 @@ function _parse_numfit(json_str::String)::NumFit
         )
     end
 
+    _str_or_nothing(v) = v === nothing ? nothing : String(v)
+    _int_or_nothing(v) = v === nothing ? nothing : Int(v)
+    _bool_or_nothing(v) = v === nothing ? nothing : Bool(v)
+
     return NumFit(
         schema_version,
         model_name,
@@ -339,6 +370,19 @@ function _parse_numfit(json_str::String)::NumFit
         warmup,
         draws_per_chain,
         json_str,
+        _str_or_nothing(get(obj, :engine, nothing)),
+        _str_or_nothing(get(obj, :route, nothing)),
+        _int_or_nothing(get(obj, :n_evals, nothing)),
+        _int_or_nothing(get(obj, :warmup_evals, nothing)),
+        _float_or_nothing(get(obj, :pareto_k, nothing)),
+        _float_or_nothing(get(obj, :elbo, nothing)),
+        _float_or_nothing(get(obj, :log_det_cov, nothing)),
+        _float_or_nothing(get(obj, :laplace_log_z, nothing)),
+        _float_or_nothing(get(obj, :log_density_mode, nothing)),
+        _float_or_nothing(get(obj, :grad_norm, nothing)),
+        _bool_or_nothing(get(obj, :converged, nothing)),
+        _str_or_nothing(get(obj, :hessian_method, nothing)),
+        _bool_or_nothing(get(obj, :hessian_regularized, nothing)),
     )
 end
 
@@ -475,11 +519,54 @@ function audit_num(
     return _json_to_plain(JSON3.read(_ppl_take_json_string(out_ref)))
 end
 
-"""
-    sample_num(source::AbstractString, data=nothing; model=nothing, chains=4, warmup=200, draws=200, seed=42) -> NumFit
+function _resolve_sample_symbol(
+    mode_str::AbstractString;
+    resolver::Function = _try_dlsym,
+)::Tuple{Symbol, Ptr{Cvoid}}
+    ptr = resolver(:numenomics_ppl_sample_with_mode)
+    if ptr != C_NULL
+        return (:numenomics_ppl_sample_with_mode, ptr)
+    end
+    norm_mode = lowercase(strip(String(mode_str)))
+    if norm_mode == "cascade"
+        legacy_ptr = resolver(:numenomics_ppl_sample)
+        if legacy_ptr != C_NULL
+            return (:numenomics_ppl_sample, legacy_ptr)
+        end
+    end
+    error(
+        "sample_num(..., mode=$(repr(String(mode_str)))) requires libnumenomics_ffi >= 0.10.0 " *
+        "(symbol `numenomics_ppl_sample_with_mode` not found in loaded shared library). " *
+        "Rebuild `numenomics-ffi` or set ENV[\"NUMENOMICS_FFI_LIB\"] to a >= 0.10.0 library.",
+    )
+end
 
-Format, compile, verify rewrite certificates, and sample a `.num` model via Cascade/NUTS,
+function _require_v010_symbol(
+    sym::Symbol,
+    api_name::AbstractString;
+    resolver::Function = _try_dlsym,
+)::Ptr{Cvoid}
+    ptr = resolver(sym)
+    if ptr == C_NULL
+        error(
+            "$(api_name) requires libnumenomics_ffi >= 0.10.0 " *
+            "(symbol `$(sym)` not found in loaded shared library). " *
+            "Rebuild `numenomics-ffi` or set ENV[\"NUMENOMICS_FFI_LIB\"] to a >= 0.10.0 library.",
+        )
+    end
+    return ptr
+end
+
+"""
+    sample_num(source::AbstractString, data=nothing; model=nothing, chains=4, warmup=200, draws=200, seed=42, mode="cascade") -> NumFit
+
+Format, compile, verify rewrite certificates, and run inference on a `.num` model
+(`mode="cascade"` [default], `"nuts"`, `"pathfinder"`, `"laplace"`, or `"optimize"`),
 returning a structured [`NumFit`](@ref).
+
+When running against an older `libnumenomics_ffi` (`< 0.10.0`) that predates
+`numenomics_ppl_sample_with_mode`, default `mode="cascade"` falls back cleanly to
+`numenomics_ppl_sample`; explicit non-default modes raise an actionable `ErrorException`.
 """
 function sample_num(
     source::AbstractString,
@@ -489,42 +576,82 @@ function sample_num(
     warmup::Integer = 200,
     draws::Integer = 200,
     seed::Integer = 42,
+    mode::AbstractString = "cascade",
 )::NumFit
     src = String(source)
     data_str = _ppl_encode_json(data)
     m_arg = _opt_cstr(model)
+    mode_str = String(mode)
+    sym_name, sym_ptr = _resolve_sample_symbol(mode_str)
     out_ref = Ref{Ptr{Cchar}}(C_NULL)
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
-    status = if m_arg === C_NULL
-        ccall(
-            _dlsym(:numenomics_ppl_sample),
-            Cint,
-            (Cstring, Cstring, Ptr{Cchar}, Csize_t, Csize_t, Csize_t, UInt64, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
-            src,
-            data_str,
-            C_NULL,
-            Csize_t(chains),
-            Csize_t(warmup),
-            Csize_t(draws),
-            UInt64(seed),
-            out_ref,
-            err_ref,
-        )
+    status = if sym_name === :numenomics_ppl_sample_with_mode
+        if m_arg === C_NULL
+            ccall(
+                sym_ptr,
+                Cint,
+                (Cstring, Cstring, Ptr{Cchar}, Cstring, Csize_t, Csize_t, Csize_t, UInt64, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+                src,
+                data_str,
+                C_NULL,
+                mode_str,
+                Csize_t(chains),
+                Csize_t(warmup),
+                Csize_t(draws),
+                UInt64(seed),
+                out_ref,
+                err_ref,
+            )
+        else
+            ccall(
+                sym_ptr,
+                Cint,
+                (Cstring, Cstring, Cstring, Cstring, Csize_t, Csize_t, Csize_t, UInt64, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+                src,
+                data_str,
+                m_arg,
+                mode_str,
+                Csize_t(chains),
+                Csize_t(warmup),
+                Csize_t(draws),
+                UInt64(seed),
+                out_ref,
+                err_ref,
+            )
+        end
     else
-        ccall(
-            _dlsym(:numenomics_ppl_sample),
-            Cint,
-            (Cstring, Cstring, Cstring, Csize_t, Csize_t, Csize_t, UInt64, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
-            src,
-            data_str,
-            m_arg,
-            Csize_t(chains),
-            Csize_t(warmup),
-            Csize_t(draws),
-            UInt64(seed),
-            out_ref,
-            err_ref,
-        )
+        # Backwards-compatible fallback to v0.9.1 `numenomics_ppl_sample`.
+        if m_arg === C_NULL
+            ccall(
+                sym_ptr,
+                Cint,
+                (Cstring, Cstring, Ptr{Cchar}, Csize_t, Csize_t, Csize_t, UInt64, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+                src,
+                data_str,
+                C_NULL,
+                Csize_t(chains),
+                Csize_t(warmup),
+                Csize_t(draws),
+                UInt64(seed),
+                out_ref,
+                err_ref,
+            )
+        else
+            ccall(
+                sym_ptr,
+                Cint,
+                (Cstring, Cstring, Cstring, Csize_t, Csize_t, Csize_t, UInt64, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+                src,
+                data_str,
+                m_arg,
+                Csize_t(chains),
+                Csize_t(warmup),
+                Csize_t(draws),
+                UInt64(seed),
+                out_ref,
+                err_ref,
+            )
+        end
     end
     _check_status(status, err_ref)
     return _parse_numfit(_ppl_take_json_string(out_ref))
@@ -537,6 +664,194 @@ Convenience overload sampling a lowered [`TuringLoweringResult`](@ref) produced 
 """
 function sample_num(lowered::TuringLoweringResult; kwargs...)::NumFit
     return sample_num(lowered.num_source, lowered.data; model = lowered.model_name, kwargs...)
+end
+
+"""
+    optimize_num(source::AbstractString, data=nothing; model=nothing, jacobian=true, max_iters=500, grad_tol=1e-8, seed=42) -> Dict{String, Any}
+
+Compute an L-BFGS MAP (`jacobian=true`) or constrained penalized-MLE (`jacobian=false`)
+point estimate over a `.num` model, preserving Pass 3/4/5 reconstruction and `emit`s.
+Requires `libnumenomics_ffi >= 0.10.0`.
+"""
+function optimize_num(
+    source::AbstractString,
+    data = nothing;
+    model::Union{Nothing, AbstractString} = nothing,
+    jacobian::Bool = true,
+    max_iters::Integer = 500,
+    grad_tol::Real = 1e-8,
+    seed::Integer = 42,
+)::Dict{String, Any}
+    src = String(source)
+    data_str = _ppl_encode_json(data)
+    m_arg = _opt_cstr(model)
+    sym_ptr = _require_v010_symbol(:numenomics_ppl_optimize, "optimize_num")
+    out_ref = Ref{Ptr{Cchar}}(C_NULL)
+    err_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    status = if m_arg === C_NULL
+        ccall(
+            sym_ptr,
+            Cint,
+            (Cstring, Cstring, Ptr{Cchar}, Cint, Csize_t, Cdouble, UInt64, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+            src,
+            data_str,
+            C_NULL,
+            Cint(jacobian ? 1 : 0),
+            Csize_t(max_iters),
+            Cdouble(grad_tol),
+            UInt64(seed),
+            out_ref,
+            err_ref,
+        )
+    else
+        ccall(
+            sym_ptr,
+            Cint,
+            (Cstring, Cstring, Cstring, Cint, Csize_t, Cdouble, UInt64, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+            src,
+            data_str,
+            m_arg,
+            Cint(jacobian ? 1 : 0),
+            Csize_t(max_iters),
+            Cdouble(grad_tol),
+            UInt64(seed),
+            out_ref,
+            err_ref,
+        )
+    end
+    _check_status(status, err_ref)
+    return _json_to_plain(JSON3.read(_ppl_take_json_string(out_ref)))
+end
+
+function optimize_num(lowered::TuringLoweringResult; kwargs...)::Dict{String, Any}
+    return optimize_num(lowered.num_source, lowered.data; model = lowered.model_name, kwargs...)
+end
+
+"""
+    laplace_num(source::AbstractString, data=nothing; model=nothing, draws=1000, max_iters=500, grad_tol=1e-8, seed=42) -> NumFit
+
+Compute a Laplace Gaussian approximation at the MAP mode (unconditionally including the
+Pass 6 support bijector log-Jacobian) using exact AD HVP / central-FD Hessian and return a
+[`NumFit`](@ref) with `log_det_cov`, `hessian_method`, `hessian_regularized`,
+`laplace_log_z` (when sound), reconstructed Pass 3/4/5 latents, and `emit`s.
+Requires `libnumenomics_ffi >= 0.10.0`.
+"""
+function laplace_num(
+    source::AbstractString,
+    data = nothing;
+    model::Union{Nothing, AbstractString} = nothing,
+    draws::Integer = 1000,
+    max_iters::Integer = 500,
+    grad_tol::Real = 1e-8,
+    seed::Integer = 42,
+)::NumFit
+    src = String(source)
+    data_str = _ppl_encode_json(data)
+    m_arg = _opt_cstr(model)
+    sym_ptr = _require_v010_symbol(:numenomics_ppl_laplace, "laplace_num")
+    out_ref = Ref{Ptr{Cchar}}(C_NULL)
+    err_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    status = if m_arg === C_NULL
+        ccall(
+            sym_ptr,
+            Cint,
+            (Cstring, Cstring, Ptr{Cchar}, Csize_t, Csize_t, Cdouble, UInt64, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+            src,
+            data_str,
+            C_NULL,
+            Csize_t(draws),
+            Csize_t(max_iters),
+            Cdouble(grad_tol),
+            UInt64(seed),
+            out_ref,
+            err_ref,
+        )
+    else
+        ccall(
+            sym_ptr,
+            Cint,
+            (Cstring, Cstring, Cstring, Csize_t, Csize_t, Cdouble, UInt64, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+            src,
+            data_str,
+            m_arg,
+            Csize_t(draws),
+            Csize_t(max_iters),
+            Cdouble(grad_tol),
+            UInt64(seed),
+            out_ref,
+            err_ref,
+        )
+    end
+    _check_status(status, err_ref)
+    return _parse_numfit(_ppl_take_json_string(out_ref))
+end
+
+function laplace_num(lowered::TuringLoweringResult; kwargs...)::NumFit
+    return laplace_num(lowered.num_source, lowered.data; model = lowered.model_name, kwargs...)
+end
+
+"""
+    pathfinder_num(source::AbstractString, data=nothing; model=nothing, paths=4, draws=1000, draws_per_path=0, max_evals_per_path=0, seed=42) -> NumFit
+
+Run multi-path Pathfinder with PSIS resampling and return a [`NumFit`](@ref) with
+`pareto_k`, `elbo`, reconstructed Pass 3/4/5 latents, and `emit`s.
+Requires `libnumenomics_ffi >= 0.10.0`.
+"""
+function pathfinder_num(
+    source::AbstractString,
+    data = nothing;
+    model::Union{Nothing, AbstractString} = nothing,
+    paths::Integer = 4,
+    draws::Integer = 1000,
+    draws_per_path::Integer = 0,
+    max_evals_per_path::Integer = 0,
+    seed::Integer = 42,
+)::NumFit
+    src = String(source)
+    data_str = _ppl_encode_json(data)
+    m_arg = _opt_cstr(model)
+    sym_ptr = _require_v010_symbol(:numenomics_ppl_pathfinder, "pathfinder_num")
+    out_ref = Ref{Ptr{Cchar}}(C_NULL)
+    err_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    status = if m_arg === C_NULL
+        ccall(
+            sym_ptr,
+            Cint,
+            (Cstring, Cstring, Ptr{Cchar}, Csize_t, Csize_t, Csize_t, Csize_t, UInt64, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+            src,
+            data_str,
+            C_NULL,
+            Csize_t(paths),
+            Csize_t(draws),
+            Csize_t(draws_per_path),
+            Csize_t(max_evals_per_path),
+            UInt64(seed),
+            out_ref,
+            err_ref,
+        )
+    else
+        ccall(
+            sym_ptr,
+            Cint,
+            (Cstring, Cstring, Cstring, Csize_t, Csize_t, Csize_t, Csize_t, UInt64, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+            src,
+            data_str,
+            m_arg,
+            Csize_t(paths),
+            Csize_t(draws),
+            Csize_t(draws_per_path),
+            Csize_t(max_evals_per_path),
+            UInt64(seed),
+            out_ref,
+            err_ref,
+        )
+    end
+    _check_status(status, err_ref)
+    return _parse_numfit(_ppl_take_json_string(out_ref))
+end
+
+function pathfinder_num(lowered::TuringLoweringResult; kwargs...)::NumFit
+    return pathfinder_num(lowered.num_source, lowered.data; model = lowered.model_name, kwargs...)
 end
 
 """

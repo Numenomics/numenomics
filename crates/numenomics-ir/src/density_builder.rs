@@ -86,6 +86,33 @@ impl CompiledVectorMap {
         }
     }
 
+    /// Evaluate a single scalar output `output_idx` and its exact reverse-mode AD gradient
+    /// with respect to `inputs`, reusing `scratch`.
+    ///
+    /// # Panics
+    /// Panics if `output_idx >= self.out_dim()`, `inputs.len() != self.dim()`, or
+    /// `grad_out.len() != self.dim()`.
+    pub fn eval_output_value_grad_with_scratch(
+        &self,
+        output_idx: usize,
+        inputs: &[f64],
+        grad_out: &mut [f64],
+        scratch: &mut ProgramScratch,
+    ) -> f64 {
+        assert!(output_idx < self.outputs.len());
+        assert_eq!(inputs.len(), self.dim);
+        assert_eq!(grad_out.len(), self.dim);
+        self.program
+            .forward(scratch, |slots| slots.copy_from_slice(inputs));
+        let out_pos = self.outputs[output_idx] as usize;
+        let val = scratch.vals[out_pos];
+        self.program.clear_adjoints(scratch);
+        scratch.adj[out_pos] = 1.0;
+        self.program.reverse(scratch);
+        grad_out.copy_from_slice(&scratch.adj[..self.dim]);
+        val
+    }
+
     /// Evaluate the vector map at `inputs`, writing results into `out`, reusing a
     /// thread-local [`ProgramScratch`] to avoid per-call heap allocations in steady state.
     ///

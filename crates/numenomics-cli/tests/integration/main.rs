@@ -2,6 +2,7 @@
 //! LLVM codegen, linking, and target/ disk bloat across test targets).
 
 mod cli_smoke;
+mod fast_modes_cli;
 mod issue_217_regressions;
 mod issue_253_regressions;
 mod mcp_smoke;

@@ -15,11 +15,12 @@ readme.workspace = true
 
 [features]
 default = ["parallel", "faer"]
-parallel = ["numenomics-algo/parallel"]
+parallel = ["numenomics-algo/parallel", "numenomics-cascade/parallel"]
 faer = ["numenomics-passes/faer"]
 
 [dependencies]
 numenomics-algo = { version = "0.9.1", path = "../numenomics-algo", default-features = false }
+numenomics-cascade = { version = "0.9.1", path = "../numenomics-cascade", default-features = false }
 numenomics-cert = { version = "0.9.1", path = "../numenomics-cert" }
 numenomics-core = { version = "0.9.1", path = "../numenomics-core" }
 numenomics-diag = { version = "0.9.1", path = "../numenomics-diag" }

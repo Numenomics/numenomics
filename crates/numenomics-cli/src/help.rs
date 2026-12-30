@@ -72,11 +72,19 @@ const COMMANDS: &[CommandHelp] = &[
     },
     CommandHelp {
         name: "sample",
-        about: "Draw from the posterior",
-        synopsis: "<file.num> --data <data.json> [--model <name>] [--chains N] [--warmup N] [--draws N] [--seed S] [--save-fit <path.numfit>] [--json]",
+        about: "Draw from the posterior (Cascade by default)",
+        synopsis: "<file.num> --data <data.json> [--model <name>] [--engine cascade|nuts|pathfinder|laplace|optimize] [--mode cascade|nuts|pathfinder|laplace|optimize] [--chains N] [--warmup N] [--draws N] [--seed S] [--save-fit <path.numfit>] [--json]",
         options: &[
             DATA,
             MODEL,
+            (
+                "--engine <mode>",
+                "Inference engine: cascade (default), nuts, pathfinder, laplace, or optimize",
+            ),
+            (
+                "--mode <mode>",
+                "Alias for --engine (cascade, nuts, pathfinder, laplace, optimize)",
+            ),
             CHAINS,
             WARMUP,
             DRAWS,
@@ -84,6 +92,82 @@ const COMMANDS: &[CommandHelp] = &[
             (
                 "--save-fit <path.numfit>",
                 "Save all draws for loo, priorsense and predict",
+            ),
+            JSON,
+        ],
+    },
+    CommandHelp {
+        name: "optimize",
+        about: "Compute MAP / penalized-MLE point estimate via L-BFGS",
+        synopsis: "<file.num> --data <data.json> [--model <name>] [--jacobian|--no-jacobian] [--max-iters N] [--grad-tol TOL] [--seed S] [--json]",
+        options: &[
+            DATA,
+            MODEL,
+            (
+                "--jacobian",
+                "Include Pass 6 support Jacobian for unconstrained MAP mode (default)",
+            ),
+            (
+                "--no-jacobian",
+                "Omit Pass 6 support Jacobian for constrained penalized MLE",
+            ),
+            ("--max-iters <N>", "Maximum L-BFGS iterations (default 500)"),
+            (
+                "--grad-tol <TOL>",
+                "Gradient norm convergence tolerance (default 1e-8)",
+            ),
+            SEED,
+            JSON,
+        ],
+    },
+    CommandHelp {
+        name: "laplace",
+        about: "Compute Laplace Gaussian approximation at the MAP mode",
+        synopsis: "<file.num> --data <data.json> [--model <name>] [--draws N] [--max-iters N] [--grad-tol TOL] [--seed S] [--save-fit <path.numfit>] [--json]",
+        options: &[
+            DATA,
+            MODEL,
+            ("--draws <N>", "Number of Gaussian draws (default 1000)"),
+            ("--max-iters <N>", "Maximum L-BFGS iterations (default 500)"),
+            (
+                "--grad-tol <TOL>",
+                "Gradient norm convergence tolerance (default 1e-8)",
+            ),
+            SEED,
+            (
+                "--save-fit <path.numfit>",
+                "Save Laplace draws as a .numfit artifact",
+            ),
+            JSON,
+        ],
+    },
+    CommandHelp {
+        name: "pathfinder",
+        about: "Run multi-path Pathfinder with PSIS importance resampling",
+        synopsis: "<file.num> --data <data.json> [--model <name>] [--paths N] [--draws N] [--draws-per-path N] [--max-evals-per-path N] [--seed S] [--save-fit <path.numfit>] [--json]",
+        options: &[
+            DATA,
+            MODEL,
+            (
+                "--paths <N>",
+                "Number of independent Pathfinder paths (default 4)",
+            ),
+            (
+                "--draws <N>",
+                "Number of PSIS-resampled draws (default 1000)",
+            ),
+            (
+                "--draws-per-path <N>",
+                "Candidate draws per path before PSIS (default auto)",
+            ),
+            (
+                "--max-evals-per-path <N>",
+                "Evaluation budget per path (default auto)",
+            ),
+            SEED,
+            (
+                "--save-fit <path.numfit>",
+                "Save Pathfinder draws as a .numfit artifact",
             ),
             JSON,
         ],

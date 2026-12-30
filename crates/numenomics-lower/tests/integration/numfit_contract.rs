@@ -544,7 +544,28 @@ fn priorsense_scales_only_top_level_priors() {
     };
     let sensitivity = |shift: f64| -> BTreeMap<String, (f64, String)> {
         let data = data(shift);
-        let (_, fit, _) = fit(source, &data);
+        let model = compile_source(source, &ModuleRegistry::new(), None).expect("compile");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        let hash = plan.model_hash.to_hex();
+        let posterior = ReducedPosterior::bind(plan, &data).expect("bind");
+        let cfg = SampleConfig {
+            n_chains: 4,
+            n_warmup: 150,
+            n_draws: 250,
+            seed: 7,
+        };
+        let out = sample_posterior(&posterior, &cfg, &model.name).expect("sample");
+        let fit = NumFit::from_sample_result(
+            &model.name,
+            &hash,
+            source,
+            data.dim_sizes.clone(),
+            String::new(),
+            0,
+            &cfg,
+            &out,
+        )
+        .expect("numfit");
         power_scale_sensitivity(&fit, &data, 1.05)
             .expect("priorsense")
             .params

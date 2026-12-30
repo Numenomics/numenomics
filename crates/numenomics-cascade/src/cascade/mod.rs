@@ -14,6 +14,7 @@
 pub mod cgtt;
 pub mod discover;
 pub mod engine;
+pub mod fast_modes;
 pub mod harmonic_window;
 pub mod heavy_tail_probe;
 pub mod multichart_tail;
@@ -26,6 +27,10 @@ pub use cgtt::{CgttChild, CgttTarget, MultiDriverCgtt};
 pub use discover::{
     DiscoveryConfig, DiscoveryReport, discover_conditional_subspace,
     discover_conditional_subspace_with_cancel,
+};
+pub use fast_modes::{
+    InferenceMode, LaplaceConfig, LaplaceTargetOutput, OptimizeConfig, OptimizeTargetOutput,
+    PathfinderModeConfig, PathfinderModeOutput, run_laplace, run_optimize, run_pathfinder,
 };
 pub use harmonic_window::{
     AntitheticWindowKernel, FrozenDplrHarmonic, RowIntegrator, RowMhmcConfig, RowMhmcSampler,

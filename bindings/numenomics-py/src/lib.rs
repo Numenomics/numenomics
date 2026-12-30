@@ -37,11 +37,13 @@ use numenomics_engine::{
 };
 use numenomics_lower::fit::parse_json_tensor_f64;
 use numenomics_lower::{
-    DEFAULT_POWER_SCALE_ALPHA, LooResult, NumFit, PointwiseLogLik, PosteriorSbcConfig, PredictData,
-    PredictKind, SampleConfig, SbcConfig, SbcMode, audit_plan, compute_loo, loo_compare,
-    normalize_explain_dim_header, parse_bound_data_str, parse_named_loos_str,
-    power_scale_sensitivity, predict_with_kind, replay_plan_certificates, run_posterior_sbc,
-    run_sbc, sample_posterior, stacking_weights, try_count_reduced_coords, try_count_state_coords,
+    DEFAULT_POWER_SCALE_ALPHA, InferenceMode, LooResult, NumFit, PointwiseLogLik,
+    PosteriorSbcConfig, PplLaplaceOptions, PplOptimizeOptions, PplPathfinderOptions, PredictData,
+    PredictKind, SampleConfig, SbcConfig, SbcMode, attach_emits, audit_plan, compute_loo,
+    laplace_posterior, loo_compare, normalize_explain_dim_header, optimize_posterior,
+    parse_bound_data_str, parse_named_loos_str, pathfinder_posterior, power_scale_sensitivity,
+    predict_with_kind, replay_plan_certificates, run_posterior_sbc, run_sbc,
+    sample_reduced_posterior, stacking_weights, try_count_reduced_coords, try_count_state_coords,
 };
 use numenomics_model::{DecisionStatus, FactorKind, FactorRole, Model, Outcome, VarKind};
 use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
@@ -773,9 +775,10 @@ fn ppl_explain(
     serde_json::to_string(&doc).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
-/// Compile, certify, sample via Cascade NUTS, and return a serialized `numfit/v1` JSON artifact.
+/// Compile, certify, and sample/approximate a `.num` model (`mode = "cascade"` [default],
+/// `"nuts"`, `"pathfinder"`, `"laplace"`, or `"optimize"`), returning a `numfit/v1` JSON artifact.
 #[pyfunction]
-#[pyo3(signature = (source, data_json, model=None, chains=4, warmup=200, draws=200, seed=42))]
+#[pyo3(signature = (source, data_json, model=None, chains=4, warmup=200, draws=200, seed=42, mode="cascade"))]
 #[allow(clippy::too_many_arguments)]
 fn ppl_sample(
     py: Python<'_>,
@@ -786,7 +789,9 @@ fn ppl_sample(
     warmup: usize,
     draws: usize,
     seed: u64,
+    mode: &str,
 ) -> PyResult<String> {
+    let inf_mode = InferenceMode::parse(mode).map_err(PyValueError::new_err)?;
     py.detach(|| {
         let canonical = format_source(source).map_err(|e| PyValueError::new_err(e.to_string()))?;
         let m = compile_source(&canonical, &ModuleRegistry::new(), model)
@@ -805,8 +810,20 @@ fn ppl_sample(
             n_draws: draws,
             seed,
         };
-        let output =
-            sample_posterior(&posterior, &cfg, &m.name).map_err(PyRuntimeError::new_err)?;
+        let (mut output, meta) =
+            sample_reduced_posterior(&posterior, Some(&bound), &cfg, &m.name, inf_mode)
+                .map_err(PyRuntimeError::new_err)?;
+        let effective_cfg = if inf_mode == InferenceMode::Optimize {
+            SampleConfig {
+                n_chains: 1,
+                n_warmup: 0,
+                n_draws: 1,
+                seed,
+            }
+        } else {
+            cfg
+        };
+        attach_emits(&m, &bound, &effective_cfg, &mut output).map_err(PyRuntimeError::new_err)?;
         let fit = NumFit::from_sample_result(
             m.name,
             model_hash,
@@ -814,8 +831,136 @@ fn ppl_sample(
             dim_sizes,
             explain_text,
             certs.len(),
-            &cfg,
+            &effective_cfg,
             &output,
+        )
+        .map_err(PyRuntimeError::new_err)?
+        .with_engine_meta(&meta);
+        fit.to_json_string().map_err(PyRuntimeError::new_err)
+    })
+}
+
+/// Compute an L-BFGS MAP (`jacobian=True`) or constrained penalized-MLE (`jacobian=False`)
+/// point estimate, returning serialized `OptimizeResult` JSON.
+#[pyfunction]
+#[pyo3(signature = (source, data_json="{}", model=None, jacobian=true, max_iters=500, grad_tol=1e-8, seed=42))]
+#[allow(clippy::too_many_arguments)]
+fn ppl_optimize(
+    py: Python<'_>,
+    source: &str,
+    data_json: &str,
+    model: Option<&str>,
+    jacobian: bool,
+    max_iters: usize,
+    grad_tol: f64,
+    seed: u64,
+) -> PyResult<String> {
+    py.detach(|| {
+        let canonical = format_source(source).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let m = compile_source(&canonical, &ModuleRegistry::new(), model)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let bound = ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?;
+        let plan = compile_plan(&m, CompileOptions::default())
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let (certs, _) = replay_plan_certificates(&plan).map_err(PyRuntimeError::new_err)?;
+        let posterior = ReducedPosterior::bind(plan, &bound).map_err(PyValueError::new_err)?;
+        let opts = PplOptimizeOptions {
+            jacobian,
+            max_iters,
+            grad_tol,
+            seed,
+        };
+        let res = optimize_posterior(&m, &posterior, &bound, certs.len(), &opts)
+            .map_err(PyRuntimeError::new_err)?;
+        serde_json::to_string(&res).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    })
+}
+
+/// Compute a Laplace Gaussian approximation at the MAP mode (unconditionally including the
+/// Pass 6 support bijector log-Jacobian), returning a `numfit/v1` JSON artifact.
+#[pyfunction]
+#[pyo3(signature = (source, data_json="{}", model=None, draws=1000, max_iters=500, grad_tol=1e-8, seed=42))]
+#[allow(clippy::too_many_arguments)]
+fn ppl_laplace(
+    py: Python<'_>,
+    source: &str,
+    data_json: &str,
+    model: Option<&str>,
+    draws: usize,
+    max_iters: usize,
+    grad_tol: f64,
+    seed: u64,
+) -> PyResult<String> {
+    py.detach(|| {
+        let canonical = format_source(source).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let m = compile_source(&canonical, &ModuleRegistry::new(), model)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let bound = ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?;
+        let plan = compile_plan(&m, CompileOptions::default())
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let (certs, _) = replay_plan_certificates(&plan).map_err(PyRuntimeError::new_err)?;
+        let explain_text = plan.explain(&bound.dim_sizes);
+        let posterior = ReducedPosterior::bind(plan, &bound).map_err(PyValueError::new_err)?;
+        let opts = PplLaplaceOptions {
+            n_draws: draws,
+            seed,
+            max_iters,
+            grad_tol,
+        };
+        let (fit, _, _) = laplace_posterior(
+            &m,
+            &canonical,
+            &posterior,
+            &bound,
+            explain_text,
+            certs.len(),
+            &opts,
+        )
+        .map_err(PyRuntimeError::new_err)?;
+        fit.to_json_string().map_err(PyRuntimeError::new_err)
+    })
+}
+
+/// Run multi-path Pathfinder with PSIS resampling, returning a `numfit/v1` JSON artifact.
+#[pyfunction]
+#[pyo3(signature = (source, data_json="{}", model=None, paths=4, draws=1000, draws_per_path=0, max_evals_per_path=0, seed=42))]
+#[allow(clippy::too_many_arguments)]
+fn ppl_pathfinder(
+    py: Python<'_>,
+    source: &str,
+    data_json: &str,
+    model: Option<&str>,
+    paths: usize,
+    draws: usize,
+    draws_per_path: usize,
+    max_evals_per_path: usize,
+    seed: u64,
+) -> PyResult<String> {
+    py.detach(|| {
+        let canonical = format_source(source).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let m = compile_source(&canonical, &ModuleRegistry::new(), model)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let bound = ppl_parse_bound_data(data_json, &m).map_err(PyValueError::new_err)?;
+        let plan = compile_plan(&m, CompileOptions::default())
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let (certs, _) = replay_plan_certificates(&plan).map_err(PyRuntimeError::new_err)?;
+        let explain_text = plan.explain(&bound.dim_sizes);
+        let posterior = ReducedPosterior::bind(plan, &bound).map_err(PyValueError::new_err)?;
+        let opts = PplPathfinderOptions {
+            n_paths: paths,
+            n_draws: draws,
+            draws_per_path,
+            max_evals_per_path,
+            seed,
+        };
+        let (fit, _, _) = pathfinder_posterior(
+            &m,
+            &canonical,
+            &posterior,
+            &bound,
+            explain_text,
+            certs.len(),
+            &opts,
         )
         .map_err(PyRuntimeError::new_err)?;
         fit.to_json_string().map_err(PyRuntimeError::new_err)
@@ -1512,6 +1657,9 @@ fn _numenomics(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ppl_format, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_explain, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_sample, m)?)?;
+    m.add_function(wrap_pyfunction!(ppl_optimize, m)?)?;
+    m.add_function(wrap_pyfunction!(ppl_laplace, m)?)?;
+    m.add_function(wrap_pyfunction!(ppl_pathfinder, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_sbc, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_audit, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_log_density, m)?)?;

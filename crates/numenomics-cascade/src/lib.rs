@@ -79,6 +79,10 @@ pub use cascade::engine::{
     TaggedIntegralEstimate, TransportPipeline, WarmupDisagreementConfig, run_cascade,
     run_cascade_with_model,
 };
+pub use cascade::fast_modes::{
+    InferenceMode, LaplaceConfig, LaplaceTargetOutput, OptimizeConfig, OptimizeTargetOutput,
+    PathfinderModeConfig, PathfinderModeOutput, run_laplace, run_optimize, run_pathfinder,
+};
 pub use error::VNextError;
 pub use target::{
     ExactNormalizedTarget, FnTarget, GraphTarget, MixedTarget, Target, TargetNormExt, TargetNormRef,

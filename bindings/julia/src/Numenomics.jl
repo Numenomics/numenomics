@@ -58,6 +58,9 @@ export NumenomicsOracleHandle,
        explain_num,
        audit_num,
        sample_num,
+       optimize_num,
+       laplace_num,
+       pathfinder_num,
        save_numfit,
        load_numfit,
        loo_num,
@@ -240,6 +243,20 @@ function _dlsym(sym::Symbol)::Ptr{Cvoid}
         if ptr == C_NULL
             ptr = Libdl.dlsym(_lib_handle(), sym)
             _SYM_CACHE[sym] = ptr
+        end
+        return ptr
+    end
+end
+
+function _try_dlsym(sym::Symbol)::Ptr{Cvoid}
+    return lock(_LIB_LOCK) do
+        ptr = get(_SYM_CACHE, sym, C_NULL)
+        if ptr == C_NULL
+            found = Libdl.dlsym(_lib_handle(), sym; throw_error = false)
+            if found !== nothing && found != C_NULL
+                ptr = found
+                _SYM_CACHE[sym] = ptr
+            end
         end
         return ptr
     end

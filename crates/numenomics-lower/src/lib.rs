@@ -23,8 +23,10 @@ pub use audit::{
 };
 
 pub use cascade::{
-    ParamSummary, PosteriorEvalAdapter, PosteriorOracle, RNG_ABI_VERSION, SAMPLER_ABI_VERSION,
-    SampleConfig, SampleOutput, sample_posterior,
+    EngineMeta, OptimizeResult, ParamSummary, PosteriorEvalAdapter, PosteriorOracle,
+    PplLaplaceOptions, PplOptimizeOptions, PplPathfinderOptions, RNG_ABI_VERSION,
+    SAMPLER_ABI_VERSION, SampleConfig, SampleOutput, laplace_posterior, optimize_posterior,
+    pathfinder_posterior, sample_posterior, sample_posterior_with_mode, sample_reduced_posterior,
 };
 pub use effects::{
     Condition, PointwiseLogLik, PointwiseLogLikResult, PriorPredictive, PriorPredictiveSample,
@@ -42,6 +44,7 @@ pub use loo::{
     compute_loo, loo_compare, parse_loo_result_value, parse_named_loos_str, parse_named_loos_value,
     power_scale_sensitivity, stacking_weights,
 };
+pub use numenomics_cascade::{InferenceMode, LaplaceConfig, OptimizeConfig, PathfinderModeConfig};
 pub use sbc::{
     BayesFactorSbcConfig, BayesFactorSbcReport, BayesFactorSimDraw, JOINT_LOG_LIK_NAME,
     PosteriorSbcConfig, ReliabilityBin, SBC_ABI_VERSION, SbcConfig, SbcMode, SbcQuantityResult,

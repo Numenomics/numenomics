@@ -730,7 +730,10 @@ explain_num <- function(x, data = NULL, model = NULL, optimize = 6L) {
   .num_attach_import_evidence(x, res)
 }
 
-#' Sample a `.num` model via Cascade NUTS and return a persisted `numfit` object
+#' Sample or approximate a `.num` model and return a persisted `numfit` object
+#'
+#' Defaults to the full two-layer **Cascade** engine (`mode = "cascade"`), with
+#' opt-in support for `"nuts"`, `"pathfinder"`, `"laplace"`, and `"optimize"`.
 #'
 #' @param x A `numenomics_model` or a `.num` character string.
 #' @param data Named list of bound data and dimension sizes.
@@ -739,6 +742,8 @@ explain_num <- function(x, data = NULL, model = NULL, optimize = 6L) {
 #' @param warmup Warmup iterations per chain (default `200L`).
 #' @param draws Post-warmup draws per chain (default `200L`).
 #' @param seed Deterministic root PRNG seed (default `42`).
+#' @param mode Inference mode: `"cascade"` (default), `"nuts"`, `"pathfinder"`,
+#'   `"laplace"`, or `"optimize"`.
 #' @return An S3 object of class `"numfit"` (`schema_version = "numfit/v1"`).
 #' @export
 sample_num <- function(
@@ -748,12 +753,34 @@ sample_num <- function(
     chains = 4L,
     warmup = 200L,
     draws = 200L,
-    seed = 42) {
+    seed = 42,
+    mode = "cascade") {
+  mode_str <- tolower(trimws(as.character(mode)[[1L]]))
+  if (!(mode_str %in% c("cascade", "nuts", "pathfinder", "laplace", "optimize", "map"))) {
+    stop(
+      "invalid inference mode `", mode,
+      "` (expected \"cascade\", \"nuts\", \"pathfinder\", \"laplace\", or \"optimize\")",
+      call. = FALSE
+    )
+  }
   src <- .num_as_source(x)
   mname <- .num_infer_model_name(x, model)
   data_json <- .num_data_to_json(data)
+  fn_mode <- .num_native_fn("numenomics_ppl_sample_with_mode")
   fn <- .num_native_fn("numenomics_ppl_sample")
-  fit <- if (!is.null(fn)) {
+  fit <- if (!is.null(fn_mode)) {
+    raw_json <- fn_mode(
+      src,
+      data_json,
+      mname,
+      mode_str,
+      as.integer(chains),
+      as.integer(warmup),
+      as.integer(draws),
+      as.numeric(seed)
+    )
+    .num_wrap_numfit(raw_json)
+  } else if (!is.null(fn) && identical(mode_str, "cascade")) {
     raw_json <- fn(
       src,
       data_json,
@@ -774,9 +801,190 @@ sample_num <- function(
     args <- c(
       "sample", tf,
       "--data", df,
+      "--mode", mode_str,
       "--chains", as.character(as.integer(chains)),
       "--warmup", as.character(as.integer(warmup)),
       "--draws", as.character(as.integer(draws)),
+      "--seed", .num_fmt_seed(seed),
+      "--save-fit", ff
+    )
+    if (!is.null(mname)) args <- c(args, "--model", mname)
+    .num_run_cli(args)
+    load_numfit(ff)
+  }
+  .num_attach_import_evidence(x, fit)
+}
+
+#' Compute an L-BFGS MAP or constrained penalized-MLE point estimate for a `.num` model
+#'
+#' @param x A `numenomics_model` or a `.num` character string.
+#' @param data Named list of bound data and dimension sizes.
+#' @param model Optional entry model name.
+#' @param jacobian Logical; `TRUE` (default) includes the Pass 6 support Jacobian
+#'   (unconstrained MAP mode), `FALSE` computes the constrained penalized MLE.
+#' @param max_iters Maximum L-BFGS iterations (default `500L`).
+#' @param grad_tol Euclidean gradient convergence tolerance (default `1e-8`).
+#' @param seed Deterministic root PRNG seed (default `42`).
+#' @return Parsed `OptimizeResult` list with `params`, `emits`, `values`,
+#'   `log_density`, `grad_norm`, `converged`, `n_evals`, and `wall_ms`.
+#' @export
+optimize_num <- function(
+    x,
+    data,
+    model = NULL,
+    jacobian = TRUE,
+    max_iters = 500L,
+    grad_tol = 1e-8,
+    seed = 42) {
+  src <- .num_as_source(x)
+  mname <- .num_infer_model_name(x, model)
+  data_json <- .num_data_to_json(data)
+  fn <- .num_native_fn("numenomics_ppl_optimize")
+  res <- if (!is.null(fn)) {
+    .num_from_json(fn(
+      src,
+      data_json,
+      mname,
+      isTRUE(jacobian),
+      as.integer(max_iters),
+      as.numeric(grad_tol),
+      as.numeric(seed)
+    ))
+  } else {
+    tf <- tempfile(fileext = ".num")
+    df <- tempfile(fileext = ".json")
+    on.exit(unlink(c(tf, df)), add = TRUE)
+    writeLines(src, tf, useBytes = TRUE)
+    writeLines(data_json, df, useBytes = TRUE)
+    args <- c(
+      "optimize", tf,
+      "--data", df,
+      if (isTRUE(jacobian)) "--jacobian" else "--no-jacobian",
+      "--max-iters", as.character(as.integer(max_iters)),
+      "--grad-tol", format(as.numeric(grad_tol), scientific = TRUE),
+      "--seed", .num_fmt_seed(seed),
+      "--json"
+    )
+    if (!is.null(mname)) args <- c(args, "--model", mname)
+    .num_from_json(.num_run_cli(args))
+  }
+  .num_attach_import_evidence(x, res)
+}
+
+#' Compute a Laplace Gaussian approximation at the MAP mode for a `.num` model
+#'
+#' Unconditionally includes the Pass 6 support bijector log-Jacobian so draws
+#' transform back to the true constrained posterior measure.
+#'
+#' @param x A `numenomics_model` or a `.num` character string.
+#' @param data Named list of bound data and dimension sizes.
+#' @param model Optional entry model name.
+#' @param draws Number of Gaussian draws (default `1000L`).
+#' @param max_iters Maximum L-BFGS iterations for mode finding (default `500L`).
+#' @param grad_tol Euclidean gradient convergence tolerance (default `1e-8`).
+#' @param seed Deterministic root PRNG seed (default `42`).
+#' @return An S3 object of class `"numfit"` carrying `log_det_cov`,
+#'   `hessian_method`, `hessian_regularized`, `laplace_log_z` (when sound),
+#'   and reconstructed draws/emits.
+#' @export
+laplace_num <- function(
+    x,
+    data,
+    model = NULL,
+    draws = 1000L,
+    max_iters = 500L,
+    grad_tol = 1e-8,
+    seed = 42) {
+  src <- .num_as_source(x)
+  mname <- .num_infer_model_name(x, model)
+  data_json <- .num_data_to_json(data)
+  fn <- .num_native_fn("numenomics_ppl_laplace")
+  fit <- if (!is.null(fn)) {
+    raw_json <- fn(
+      src,
+      data_json,
+      mname,
+      as.integer(draws),
+      as.integer(max_iters),
+      as.numeric(grad_tol),
+      as.numeric(seed)
+    )
+    .num_wrap_numfit(raw_json)
+  } else {
+    tf <- tempfile(fileext = ".num")
+    df <- tempfile(fileext = ".json")
+    ff <- tempfile(fileext = ".numfit")
+    on.exit(unlink(c(tf, df, ff)), add = TRUE)
+    writeLines(src, tf, useBytes = TRUE)
+    writeLines(data_json, df, useBytes = TRUE)
+    args <- c(
+      "laplace", tf,
+      "--data", df,
+      "--draws", as.character(as.integer(draws)),
+      "--max-iters", as.character(as.integer(max_iters)),
+      "--grad-tol", format(as.numeric(grad_tol), scientific = TRUE),
+      "--seed", .num_fmt_seed(seed),
+      "--save-fit", ff
+    )
+    if (!is.null(mname)) args <- c(args, "--model", mname)
+    .num_run_cli(args)
+    load_numfit(ff)
+  }
+  .num_attach_import_evidence(x, fit)
+}
+
+#' Run multi-path Pathfinder with PSIS importance resampling for a `.num` model
+#'
+#' @param x A `numenomics_model` or a `.num` character string.
+#' @param data Named list of bound data and dimension sizes.
+#' @param model Optional entry model name.
+#' @param paths Number of independent Pathfinder optimization paths (default `4L`).
+#' @param draws Number of PSIS-resampled posterior draws (default `1000L`).
+#' @param draws_per_path Candidate draws per path before PSIS (`0L` = automatic).
+#' @param max_evals_per_path Target evaluation budget per path (`0L` = automatic).
+#' @param seed Deterministic root PRNG seed (default `42`).
+#' @return An S3 object of class `"numfit"` carrying `pareto_k`, `elbo`,
+#'   and reconstructed draws/emits.
+#' @export
+pathfinder_num <- function(
+    x,
+    data,
+    model = NULL,
+    paths = 4L,
+    draws = 1000L,
+    draws_per_path = 0L,
+    max_evals_per_path = 0L,
+    seed = 42) {
+  src <- .num_as_source(x)
+  mname <- .num_infer_model_name(x, model)
+  data_json <- .num_data_to_json(data)
+  fn <- .num_native_fn("numenomics_ppl_pathfinder")
+  fit <- if (!is.null(fn)) {
+    raw_json <- fn(
+      src,
+      data_json,
+      mname,
+      as.integer(paths),
+      as.integer(draws),
+      as.integer(draws_per_path),
+      as.integer(max_evals_per_path),
+      as.numeric(seed)
+    )
+    .num_wrap_numfit(raw_json)
+  } else {
+    tf <- tempfile(fileext = ".num")
+    df <- tempfile(fileext = ".json")
+    ff <- tempfile(fileext = ".numfit")
+    on.exit(unlink(c(tf, df, ff)), add = TRUE)
+    writeLines(src, tf, useBytes = TRUE)
+    writeLines(data_json, df, useBytes = TRUE)
+    args <- c(
+      "pathfinder", tf,
+      "--data", df,
+      "--paths", as.character(as.integer(paths)),
+      "--draws", as.character(as.integer(draws)),
+      "--draws-per-path", as.character(as.integer(draws_per_path)),
+      "--max-evals-per-path", as.character(as.integer(max_evals_per_path)),
       "--seed", .num_fmt_seed(seed),
       "--save-fit", ff
     )
