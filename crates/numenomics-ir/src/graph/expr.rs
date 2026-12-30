@@ -79,6 +79,8 @@ pub enum BinOp {
     Max,
     /// Elementwise minimum `min(a, b)` without cancellation.
     Min,
+    /// Overflow-free `ln(1 + a^2 / b)` for `b > 0`.
+    Log1pSqDiv,
 }
 
 /// Expression over constrained slots (builder-facing representation).
@@ -186,6 +188,11 @@ impl Expr {
     #[must_use]
     pub fn log_diff_exp(self, other: Self) -> Self {
         bin(BinOp::LogDiffExp, self, other)
+    }
+    /// Overflow-free `ln(1 + self^2 / nu)` for `nu > 0`.
+    #[must_use]
+    pub fn log1p_sq_div(self, nu: Self) -> Self {
+        bin(BinOp::Log1pSqDiv, self, nu)
     }
     /// Exact elementwise maximum `max(self, other)`.
     #[must_use]
@@ -427,7 +434,7 @@ fn fold_unary(op: UnOp, x: f64) -> Option<f64> {
 fn bin(op: BinOp, a: Expr, b: Expr) -> Expr {
     // Preserve special-function binary ops (e.g. LogAddExp / LogDiffExp) so outward interval
     // enclosures are never bypassed by point constant folding.
-    if !matches!(op, BinOp::LogAddExp | BinOp::LogDiffExp)
+    if !matches!(op, BinOp::LogAddExp | BinOp::LogDiffExp | BinOp::Log1pSqDiv)
         && let (Some(x), Some(y)) = (a.as_const(), b.as_const())
     {
         return Expr::Const(apply_bin(op, x, y));
@@ -528,7 +535,7 @@ pub(crate) fn un_derivative(op: UnOp, va: f64, vi: f64) -> f64 {
         UnOp::Atan => (1.0 + va * va).recip(),
         UnOp::Ln1p => (1.0 + va).recip(),
         UnOp::Log1pSq => {
-            if va.abs() > 1e150 {
+            if va.abs() > 1.0 {
                 let inv = va.recip();
                 (2.0 * inv) / (1.0 + inv * inv)
             } else {
@@ -597,6 +604,7 @@ pub(crate) fn apply_bin<T: Real>(op: BinOp, a: T, b: T) -> T {
         BinOp::LogDiffExp => T::log_diff_exp(&a, &b),
         BinOp::Max => T::fmax(&a, &b),
         BinOp::Min => T::fmin(&a, &b),
+        BinOp::Log1pSqDiv => T::log1p_sq_div(&a, &b),
     }
 }
 
@@ -649,6 +657,30 @@ pub(crate) fn bin_derivatives(op: BinOp, a: f64, b: f64) -> (f64, f64) {
                 (0.0, 1.0)
             } else {
                 (0.5, 0.5)
+            }
+        }
+        BinOp::Log1pSqDiv => {
+            if a.is_nan() || b.is_nan() || b <= 0.0 {
+                (f64::NAN, f64::NAN)
+            } else if b == f64::INFINITY {
+                if a.is_infinite() {
+                    (f64::NAN, f64::NAN)
+                } else {
+                    (0.0, 0.0)
+                }
+            } else {
+                let s = b.sqrt();
+                if a.abs() > s {
+                    let inv_a = a.recip();
+                    let r = s * inv_a;
+                    let q = (1.0 + r * r).recip();
+                    ((2.0 * inv_a) * q, -b.recip() * q)
+                } else {
+                    let w = a / s;
+                    let w2 = w * w;
+                    let q = (1.0 + w2).recip();
+                    ((2.0 * w / s) * q, -(w2 / b) * q)
+                }
             }
         }
     }
@@ -1461,7 +1493,11 @@ impl LocalTape {
                                     scale_acc(self, &mut ra, Some(inv), false);
                                     ra
                                 }
-                                BinOp::LogAddExp | BinOp::LogDiffExp | BinOp::Max | BinOp::Min => {
+                                BinOp::LogAddExp
+                                | BinOp::LogDiffExp
+                                | BinOp::Max
+                                | BinOp::Min
+                                | BinOp::Log1pSqDiv => {
                                     return None;
                                 }
                             }
@@ -1497,7 +1533,8 @@ impl LocalTape {
                                 | BinOp::LogAddExp
                                 | BinOp::LogDiffExp
                                 | BinOp::Max
-                                | BinOp::Min => return None,
+                                | BinOp::Min
+                                | BinOp::Log1pSqDiv => return None,
                             }
                         }
                         (true, true) => {

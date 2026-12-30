@@ -4527,6 +4527,7 @@ fn strip_assert_guards(expr: &Expr) -> Expr {
                 BinOp::LogDiffExp => sa.log_diff_exp(sb),
                 BinOp::Max => sa.fmax(sb),
                 BinOp::Min => sa.fmin(sb),
+                BinOp::Log1pSqDiv => sa.log1p_sq_div(sb),
             }
         }
     }

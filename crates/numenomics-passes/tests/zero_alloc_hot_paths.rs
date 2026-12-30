@@ -810,20 +810,20 @@ model binomial_logit_reg[N](x: real[N], trials: int[N], y: int[N]) {
 #[test]
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn chol_corr_vjp_and_radon_varying_slopes_steady_state_is_zero_alloc() {
-    // 1. Standalone `chol_corr[K] ~ lkj_corr_chol(2.0)` across K = 2, 4, 8 exercising
-    //    `chol_corr_vjp`'s inline stack buffer (zero heap allocations for K <= 32).
+    // 1. Standalone `chol_corr[K] ~ lkj_corr_chol(2.0)` across K = 2, 4, 8, 32 (exact stack
+    //    buffer boundary: 0/0 allocs) plus K = 33, 64 (heap fallback boundary) verifying FD parity.
     let lkj_src = r"
 model lkj_only[K]() {
     l_omega: chol_corr[K] ~ lkj_corr_chol(2.0)
 }
 ";
     let lkj_model = parse_model(lkj_src, "lkj_only");
-    for k in [2_usize, 4, 8] {
+    for k in [2_usize, 4, 8, 32] {
         let plan = compile_plan(&lkj_model, CompileOptions::default()).expect("compile lkj");
         let bound = BoundData::new().with_dim("K", k);
         let posterior = ReducedPosterior::bind(plan, &bound).expect("bind lkj");
         let dim = posterior.layout().total_dim;
-        let q_base: Vec<f64> = (0..dim).map(|i| 0.12 * ((i as f64) - 0.5)).collect();
+        let q_base: Vec<f64> = (0..dim).map(|i| 0.05 * (((i % 11) as f64) - 5.0)).collect();
         let mut grad = vec![0.0_f64; dim];
         let mut scratch = ReducedScratch::default();
 
@@ -842,7 +842,7 @@ model lkj_only[K]() {
         let mut q = q_base.clone();
         let (_, stats) = measure_allocs(|| {
             let mut acc = 0.0_f64;
-            for iter in 0..50_u32 {
+            for iter in 0..20_u32 {
                 q[0] = q_base[0] + 0.01 * f64::from(iter % 5);
                 let lp = posterior
                     .eval_value_grad(&q, &mut grad, &mut scratch)
@@ -861,6 +861,48 @@ model lkj_only[K]() {
             "lkj_corr_chol(K={k}) chol_corr_vjp allocated in steady state: {stats:?}"
         );
         assert_eq!(stats.bytes, 0);
+    }
+
+    // P2.6: Verify exact `chol_corr_vjp` FD gradient parity across stack-buffer boundary (`K = 32`)
+    // and heap-fallback sizes (`K = 33`, `K = 64`), sampling representative early/middle/tail coords.
+    for k in [32_usize, 33, 64] {
+        let plan = compile_plan(&lkj_model, CompileOptions::default()).expect("compile lkj");
+        let bound = BoundData::new().with_dim("K", k);
+        let posterior = ReducedPosterior::bind(plan, &bound).expect("bind lkj");
+        let dim = posterior.layout().total_dim;
+        let q_base: Vec<f64> = (0..dim).map(|i| 0.02 * (((i % 13) as f64) - 6.0)).collect();
+        let mut grad = vec![0.0_f64; dim];
+        let mut scratch = ReducedScratch::default();
+        let _ = posterior
+            .eval_value_grad(&q_base, &mut grad, &mut scratch)
+            .as_finite()
+            .expect("finite lkj base");
+        let h = 1e-6_f64;
+        let mut g_tmp = vec![0.0_f64; dim];
+        let probe_coords = [0, 1, dim / 4, dim / 2, dim - 2, dim - 1];
+        for idx in probe_coords {
+            let mut qp = q_base.clone();
+            let mut qm = q_base.clone();
+            qp[idx] += h;
+            qm[idx] -= h;
+            let lp_p = posterior
+                .eval_value_grad(&qp, &mut g_tmp, &mut scratch)
+                .as_finite()
+                .expect("finite +h");
+            let lp_m = posterior
+                .eval_value_grad(&qm, &mut g_tmp, &mut scratch)
+                .as_finite()
+                .expect("finite -h");
+            let fd = (lp_p - lp_m) / (2.0 * h);
+            let err = (grad[idx] - fd).abs();
+            let tol = 1e-6 * fd.abs().max(1.0);
+            assert!(
+                err < tol,
+                "chol_corr_vjp FD mismatch K={k} coord={idx}: analytic={:.12} fd={:.12} err={err:.3e}",
+                grad[idx],
+                fd
+            );
+        }
     }
 
     // 2. Canonical `radon_varying_slopes` (`BlockDiag(K)` Pass 4 + `chol_corr[K]` bijector):

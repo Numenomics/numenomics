@@ -713,7 +713,8 @@ fn add_log1p_sq_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]
         for i in 0..n {
             let xi = x[i];
             let denom = madd::<FMA>(xi, xi, 1.0);
-            dst[i] += (2.0 * xi * g[i]) / denom;
+            let deriv = (2.0 * xi) / denom;
+            dst[i] = madd::<FMA>(g[i], deriv, dst[i]);
         }
         return;
     }
@@ -731,6 +732,148 @@ fn add_log1p_sq_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]
             };
             dst[i] = madd::<FMA>(gi, deriv, dst[i]);
         }
+    }
+}
+
+#[inline(always)]
+fn log1p_sq_div_derivs_one(a: f64, b: f64) -> (f64, f64) {
+    if a.is_nan() || b.is_nan() || b <= 0.0 {
+        return (f64::NAN, f64::NAN);
+    }
+    if b == f64::INFINITY {
+        return if a.is_infinite() {
+            (f64::NAN, f64::NAN)
+        } else {
+            (0.0, 0.0)
+        };
+    }
+    let s = b.sqrt();
+    if a.abs() > s {
+        let inv_a = a.recip();
+        let r = s * inv_a;
+        let q = (1.0 + r * r).recip();
+        ((2.0 * inv_a) * q, -b.recip() * q)
+    } else {
+        let w = a / s;
+        let w2 = w * w;
+        let q = (1.0 + w2).recip();
+        ((2.0 * w / s) * q, -(w2 / b) * q)
+    }
+}
+
+/// Inline reverse-AD accumulation for `out = ln(1 + a^2 / b)` (`b > 0`), overflow-free across the
+/// entire IEEE-754 range and auto-vectorized on the normal scalar-`b` fast path.
+#[allow(clippy::too_many_lines)]
+#[inline(always)]
+pub fn add_log1p_sq_div_grad_inlined<const FMA: bool>(
+    mut dst_a: Option<&mut [f64]>,
+    mut dst_b: Option<&mut [f64]>,
+    mut dst_b_scalar: Option<&mut f64>,
+    g: &[f64],
+    a: Operand<'_>,
+    b: Operand<'_>,
+) {
+    let n = g.len();
+    if let (Operand::Slice(zs), Operand::Same(nu)) = (a, b)
+        && (1e-150..=1e150).contains(&nu)
+        && !g.contains(&0.0)
+    {
+        let inv_nu = nu.recip();
+        let inv_s = nu.sqrt().recip();
+        let two_inv_s = 2.0 * inv_s;
+        if zs[..n].iter().all(|&zi| (zi * inv_s).abs() <= 1e150) {
+            match (
+                dst_a.as_deref_mut(),
+                dst_b.as_deref_mut(),
+                dst_b_scalar.as_deref_mut(),
+            ) {
+                (Some(da), Some(db), None) => {
+                    for i in 0..n {
+                        let w = zs[i] * inv_s;
+                        let w2 = w * w;
+                        let inv_q = (1.0 + w2).recip();
+                        let gi = g[i];
+                        let dz = (w * inv_q) * two_inv_s;
+                        let dnu = -((w2 * inv_q) * inv_nu);
+                        da[i] = madd::<FMA>(gi, dz, da[i]);
+                        db[i] = madd::<FMA>(gi, dnu, db[i]);
+                    }
+                }
+                (Some(da), None, Some(db_s)) => {
+                    let mut b_acc = 0.0_f64;
+                    for i in 0..n {
+                        let w = zs[i] * inv_s;
+                        let w2 = w * w;
+                        let inv_q = (1.0 + w2).recip();
+                        let gi = g[i];
+                        let dz = (w * inv_q) * two_inv_s;
+                        let dnu = -((w2 * inv_q) * inv_nu);
+                        da[i] = madd::<FMA>(gi, dz, da[i]);
+                        b_acc = madd::<FMA>(gi, dnu, b_acc);
+                    }
+                    *db_s += b_acc;
+                }
+                (Some(da), None, None) => {
+                    for i in 0..n {
+                        let w = zs[i] * inv_s;
+                        let w2 = w * w;
+                        let inv_q = (1.0 + w2).recip();
+                        let dz = (w * inv_q) * two_inv_s;
+                        da[i] = madd::<FMA>(g[i], dz, da[i]);
+                    }
+                }
+                (None, Some(db), None) => {
+                    for i in 0..n {
+                        let w = zs[i] * inv_s;
+                        let w2 = w * w;
+                        let inv_q = (1.0 + w2).recip();
+                        let dnu = -((w2 * inv_q) * inv_nu);
+                        db[i] = madd::<FMA>(g[i], dnu, db[i]);
+                    }
+                }
+                (None, None, Some(db_s)) => {
+                    let mut b_acc = 0.0_f64;
+                    for i in 0..n {
+                        let w = zs[i] * inv_s;
+                        let w2 = w * w;
+                        let inv_q = (1.0 + w2).recip();
+                        let dnu = -((w2 * inv_q) * inv_nu);
+                        b_acc = madd::<FMA>(g[i], dnu, b_acc);
+                    }
+                    *db_s += b_acc;
+                }
+                _ => {}
+            }
+            return;
+        }
+    }
+
+    let mut b_acc = 0.0_f64;
+    for i in 0..n {
+        let gi = g[i];
+        if gi != 0.0 {
+            let ai = match a {
+                Operand::Slice(s) => s[i],
+                Operand::Same(v) => v,
+            };
+            let bi = match b {
+                Operand::Slice(s) => s[i],
+                Operand::Same(v) => v,
+            };
+            let (dz, dnu) = log1p_sq_div_derivs_one(ai, bi);
+            if let Some(da) = dst_a.as_deref_mut() {
+                da[i] = madd::<FMA>(gi, dz, da[i]);
+            }
+            if let Some(db) = dst_b.as_deref_mut() {
+                db[i] = madd::<FMA>(gi, dnu, db[i]);
+            }
+            if dst_b_scalar.is_some() {
+                b_acc = madd::<FMA>(gi, dnu, b_acc);
+            }
+        }
+    }
+    if let Some(db_s) = dst_b_scalar {
+        *db_s += b_acc;
     }
 }
 
@@ -2072,6 +2215,106 @@ unsafe fn log1p_sq_avx2(x: *const f64, out: *mut f64, n: usize) {
         }
         i += 1;
     }
+}
+
+/// Inline portable `out[i] = ln(1 + a[i]^2 / b[i])` for `b > 0`, overflow-free across the entire
+/// IEEE-754 range.
+#[inline(always)]
+pub fn log1p_sq_div_inlined(a: Operand<'_>, b: Operand<'_>, out: &mut [f64]) {
+    let n = out.len();
+    for (i, dst) in out.iter_mut().enumerate().take(n) {
+        let ai = match a {
+            Operand::Slice(s) => s[i],
+            Operand::Same(v) => v,
+        };
+        let bi = match b {
+            Operand::Slice(s) => s[i],
+            Operand::Same(v) => v,
+        };
+        *dst = crate::special::log1p_sq_div(ai, bi);
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn log1p_sq_div_avx2_scalar_nu(z: *const f64, nu: f64, out: *mut f64, n: usize) {
+    use core::arch::x86_64::{
+        _CMP_EQ_OQ, _CMP_LT_OQ, _mm256_add_pd, _mm256_and_pd, _mm256_blendv_pd,
+        _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_div_pd, _mm256_loadu_pd, _mm256_movemask_pd,
+        _mm256_mul_pd, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_storeu_pd, _mm256_sub_pd,
+    };
+    let s = nu.sqrt();
+    let inv_s = s.recip();
+    if !(nu > 0.0 && nu.is_finite() && inv_s > 0.0 && inv_s.is_finite()) {
+        for i in 0..n {
+            // SAFETY: `i < n`.
+            unsafe {
+                *out.add(i) = crate::special::log1p_sq_div(*z.add(i), nu);
+            }
+        }
+        return;
+    }
+    let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFF_u64.cast_signed()));
+    let one = _mm256_set1_pd(1.0);
+    let vinv_s = _mm256_set1_pd(inv_s);
+    let hi_lim = _mm256_set1_pd(1e150);
+    let mut i = 0_usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let zv = _mm256_loadu_pd(z.add(i));
+            let wv = _mm256_mul_pd(zv, vinv_s);
+            let aw = _mm256_and_pd(wv, abs_mask);
+            let ok = _mm256_cmp_pd::<_CMP_LT_OQ>(aw, hi_lim);
+            if _mm256_movemask_pd(ok) == 0b1111 {
+                let w2 = _mm256_mul_pd(wv, wv);
+                let u = _mm256_add_pd(one, w2);
+                let v = _mm256_sub_pd(u, one);
+                let e = _mm256_add_pd(
+                    _mm256_sub_pd(one, _mm256_sub_pd(u, v)),
+                    _mm256_sub_pd(w2, v),
+                );
+                let res = _mm256_add_pd(ln_4_avx2(u), _mm256_div_pd(e, u));
+                let is_tiny = _mm256_cmp_pd::<_CMP_EQ_OQ>(u, one);
+                _mm256_storeu_pd(out.add(i), _mm256_blendv_pd(res, w2, is_tiny));
+            } else {
+                for k in 0..4 {
+                    *out.add(i + k) = crate::special::log1p_sq_div(*z.add(i + k), nu);
+                }
+            }
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *out.add(i) = crate::special::log1p_sq_div(*z.add(i), nu);
+        }
+        i += 1;
+    }
+}
+
+/// `out[i] = ln(1 + a[i]^2 / b[i])` for `b > 0`, overflow-free across the entire IEEE-754 range.
+pub fn log1p_sq_div(a: Operand<'_>, b: Operand<'_>, out: &mut [f64]) {
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+    ))]
+    if let (Operand::Slice(zs), Operand::Same(nu)) = (a, b)
+        && out.len() >= 4
+        && zs.len() >= out.len()
+        && (cfg!(all(target_feature = "avx2", target_feature = "fma"))
+            || std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"))
+    {
+        // SAFETY: Runtime or compile-time check confirmed AVX2 + FMA; `zs.len() >= out.len()`.
+        unsafe { log1p_sq_div_avx2_scalar_nu(zs.as_ptr(), nu, out.as_mut_ptr(), out.len()) };
+        return;
+    }
+    log1p_sq_div_inlined(a, b, out);
 }
 
 /// `out[i] = ln |Gamma(x[i])|`.
@@ -3524,6 +3767,28 @@ pub unsafe fn log1p_sq_avx2_slice(x: &[f64], out: &mut [f64]) {
     }
 }
 
+/// Direct AVX2+FMA `log1p_sq_div` entrypoint for callers already inside `#[target_feature(enable = "avx2,fma")]`.
+///
+/// # Safety
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub unsafe fn log1p_sq_div_avx2_slice(a: Operand<'_>, b: Operand<'_>, out: &mut [f64]) {
+    if let (Operand::Slice(zs), Operand::Same(nu)) = (a, b)
+        && out.len() >= 4
+        && zs.len() >= out.len()
+    {
+        // SAFETY: AVX2+FMA guaranteed by function precondition; `zs.len() >= out.len()`.
+        unsafe { log1p_sq_div_avx2_scalar_nu(zs.as_ptr(), nu, out.as_mut_ptr(), out.len()) };
+    } else {
+        log1p_sq_div_inlined(a, b, out);
+    }
+}
+
 /// Direct AVX2+FMA `lgamma` entrypoint for callers already inside `#[target_feature(enable = "avx2,fma")]`.
 ///
 /// # Safety
@@ -4736,6 +5001,119 @@ mod tests {
             let w_dg = crate::special::digamma(hetero[i]);
             assert!((h_lg_avx[i] - w_lg).abs() <= 32.0 * f64::EPSILON * w_lg.abs().max(1.0));
             assert!((h_dg_avx[i] - w_dg).abs() <= 6e-15 * w_dg.abs().max(1.0));
+        }
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss, clippy::similar_names)]
+    fn log1p_sq_grad_no_intermediate_overflow_and_unaligned_n137_fused_parity() {
+        // P2.5 regression: compute `deriv = (2 * x) / (1 + x^2)` BEFORE multiplying by `g` so
+        // `x = 1e100, g = 1e250` yields exact `2e150` instead of overflowing `2 * x * g -> +inf`.
+        let xs = [1e100_f64, -1e100, 1e200, -0.0, 0.0];
+        let gs = [1e250_f64, 1e250, 1e250, 1e250, 1e250];
+        let mut dst_fma = [0.0_f64; 5];
+        let mut dst_nofma = [0.0_f64; 5];
+        add_log1p_sq_grad_inlined::<true>(&mut dst_fma, &gs, &xs);
+        add_log1p_sq_grad_inlined::<false>(&mut dst_nofma, &gs, &xs);
+        for dst in [&dst_fma, &dst_nofma] {
+            assert!((dst[0] - 2e150).abs() <= 4.0 * f64::EPSILON * 2e150);
+            assert!((dst[1] + 2e150).abs() <= 4.0 * f64::EPSILON * 2e150);
+            assert!((dst[2] - 2e50).abs() <= 4.0 * f64::EPSILON * 2e50);
+            assert_eq!(dst[3], 0.0);
+            assert_eq!(dst[4], 0.0);
+        }
+        // Also verify fast-path (all `|x| <= 1e150`, no `0.0` in `g`) directly!
+        let xs_fast = [1e100_f64, -1e100, 1e100, -1e100];
+        let gs_fast = [1e250_f64; 4];
+        let mut dst_fast = [0.0_f64; 4];
+        add_log1p_sq_grad_inlined::<true>(&mut dst_fast, &gs_fast, &xs_fast);
+        assert!((dst_fast[0] - 2e150).abs() <= 4.0 * f64::EPSILON * 2e150);
+        assert!((dst_fast[1] + 2e150).abs() <= 4.0 * f64::EPSILON * 2e150);
+
+        // P2.6: Explicitly offset unaligned `N = 137` (`&buf[1..138]`) across AVX2 forward &
+        // fused gradient kernels (`ln1p`, `log1p_sq`, `log1p_sq_div`, `lgamma`, `digamma`,
+        // `add_lgamma_grad_avx2_slice`, `add_log1p_sq_grad_inlined`, `add_log1p_sq_div_grad_inlined`).
+        let n = 137_usize;
+        let x_pos_buf: Vec<f64> = (0..n + 3).map(|i| 0.35 + (i as f64) * 0.17).collect();
+        let x_signed_buf: Vec<f64> = (0..n + 3).map(|i| -8.5 + (i as f64) * 0.13).collect();
+        let g_buf: Vec<f64> = (0..n + 3)
+            .map(|i| {
+                if i % 5 == 0 {
+                    0.0
+                } else {
+                    -1.7 + 0.09 * (i as f64)
+                }
+            })
+            .collect();
+
+        for offset in [1_usize, 2, 3] {
+            let xp = &x_pos_buf[offset..offset + n];
+            let xs = &x_signed_buf[offset..offset + n];
+            let g = &g_buf[offset..offset + n];
+
+            let mut out_buf = vec![0.0_f64; n + 3];
+            let out = &mut out_buf[offset..offset + n];
+            log1p_sq(xs, out);
+            for i in 0..n {
+                let want = crate::special::log1p_sq(xs[i]);
+                assert!(
+                    (out[i] - want).abs() <= 8.0 * f64::EPSILON * want.abs().max(1.0),
+                    "unaligned log1p_sq off={offset} i={i}"
+                );
+            }
+
+            let nu = 4.5_f64;
+            log1p_sq_div(Operand::Slice(xs), Operand::Same(nu), out);
+            for i in 0..n {
+                let want = crate::special::log1p_sq_div(xs[i], nu);
+                assert!(
+                    (out[i] - want).abs() <= 8.0 * f64::EPSILON * want.abs().max(1.0),
+                    "unaligned log1p_sq_div off={offset} i={i}"
+                );
+            }
+
+            let mut da_buf = vec![0.25_f64; n + 3];
+            let mut db_s = 0.1_f64;
+            add_log1p_sq_div_grad_inlined::<true>(
+                Some(&mut da_buf[offset..offset + n]),
+                None,
+                Some(&mut db_s),
+                g,
+                Operand::Slice(xs),
+                Operand::Same(nu),
+            );
+            let mut ref_db = 0.1_f64;
+            for i in 0..n {
+                let (wa, wb) = log1p_sq_div_derivs_one(xs[i], nu);
+                let want_a = 0.25 + if g[i] == 0.0 { 0.0 } else { g[i] * wa };
+                if g[i] != 0.0 {
+                    ref_db += g[i] * wb;
+                }
+                assert!(
+                    (da_buf[offset + i] - want_a).abs() <= 1e-13 * want_a.abs().max(1.0),
+                    "unaligned add_log1p_sq_div_grad_a off={offset} i={i}"
+                );
+            }
+            assert!((db_s - ref_db).abs() <= 1e-12 * ref_db.abs().max(1.0));
+
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                let mut dst_avx_buf = vec![0.5_f64; n + 3];
+                let mut dst_ref_buf = vec![0.5_f64; n + 3];
+                // SAFETY: AVX2+FMA detected above; equal-length unaligned slices.
+                unsafe {
+                    add_lgamma_grad_avx2_slice(&mut dst_avx_buf[offset..offset + n], g, xp);
+                }
+                add_lgamma_grad_inlined::<false>(&mut dst_ref_buf[offset..offset + n], g, xp);
+                for i in 0..n {
+                    let got = dst_avx_buf[offset + i];
+                    let want = dst_ref_buf[offset + i];
+                    assert!(
+                        (got - want).abs() <= 6e-15 * want.abs().max(1.0),
+                        "unaligned add_lgamma_grad_avx2_slice off={offset} i={i}: got {got} want {want}"
+                    );
+                }
+            }
         }
     }
 }

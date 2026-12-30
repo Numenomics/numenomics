@@ -93,6 +93,7 @@ impl CompiledScalarExpr {
                     BinOp::LogDiffExp => f64::log_diff_exp(&vals[a as usize], &vals[b as usize]),
                     BinOp::Max => f64::fmax(&vals[a as usize], &vals[b as usize]),
                     BinOp::Min => f64::fmin(&vals[a as usize], &vals[b as usize]),
+                    BinOp::Log1pSqDiv => f64::log1p_sq_div(&vals[a as usize], &vals[b as usize]),
                 },
             };
         }
@@ -588,7 +589,7 @@ impl RangeBound {
                     hi_open,
                 }
             }
-            BinOp::LogAddExp | BinOp::LogDiffExp => Self::UNBOUNDED,
+            BinOp::LogAddExp | BinOp::LogDiffExp | BinOp::Log1pSqDiv => Self::UNBOUNDED,
         }
     }
 }
@@ -1617,6 +1618,7 @@ fn make_bin(op: BinOp, a: Expr, b: Expr) -> Expr {
         BinOp::LogDiffExp => a.log_diff_exp(b),
         BinOp::Max => a.fmax(b),
         BinOp::Min => a.fmin(b),
+        BinOp::Log1pSqDiv => a.log1p_sq_div(b),
     }
 }
 
@@ -1685,7 +1687,7 @@ fn simplify_bin_reduced(op: BinOp, sa: Arc<Expr>, sb: Arc<Expr>) -> Arc<Expr> {
             simplify_bin_reduced(BinOp::Mul, Arc::new(Expr::Const(-c2)), Arc::clone(inner))
         }
         _ => {
-            if !matches!(op, BinOp::LogAddExp | BinOp::LogDiffExp)
+            if !matches!(op, BinOp::LogAddExp | BinOp::LogDiffExp | BinOp::Log1pSqDiv)
                 && let (Expr::Const(x), Expr::Const(y)) = (sa.as_ref(), sb.as_ref())
             {
                 let v = match op {
@@ -1695,7 +1697,7 @@ fn simplify_bin_reduced(op: BinOp, sa: Arc<Expr>, sb: Arc<Expr>) -> Arc<Expr> {
                     BinOp::Div => x / y,
                     BinOp::Max => f64::fmax(x, y),
                     BinOp::Min => f64::fmin(x, y),
-                    BinOp::LogAddExp | BinOp::LogDiffExp => unreachable!(),
+                    BinOp::LogAddExp | BinOp::LogDiffExp | BinOp::Log1pSqDiv => unreachable!(),
                 };
                 return Arc::new(Expr::Const(if v == 0.0 { 0.0 } else { v }));
             }

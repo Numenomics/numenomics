@@ -65,7 +65,7 @@ const ALL_UNOPS: [UnOp; 28] = [
     UnOp::AssertPosFinite,
 ];
 
-const ALL_BINOPS: [BinOp; 8] = [
+const ALL_BINOPS: [BinOp; 9] = [
     BinOp::Add,
     BinOp::Sub,
     BinOp::Mul,
@@ -74,6 +74,7 @@ const ALL_BINOPS: [BinOp; 8] = [
     BinOp::LogDiffExp,
     BinOp::Max,
     BinOp::Min,
+    BinOp::Log1pSqDiv,
 ];
 
 fn assert_ieee_match(got: f64, want: f64, rel_tol: f64, abs_tol: f64, ctx: &str) {
@@ -445,6 +446,7 @@ fn is_smooth_binop_pair(op: BinOp, a: f64, b: f64) -> bool {
         BinOp::Div => b != 0.0,
         BinOp::LogDiffExp => a > b,
         BinOp::Max | BinOp::Min => (a - b).abs() > 0.0,
+        BinOp::Log1pSqDiv => b > 0.0,
         _ => true,
     }
 }
@@ -460,6 +462,7 @@ fn compiled_binop(op: BinOp) -> CompiledDensity {
         BinOp::LogDiffExp => Expr::slot(0).log_diff_exp(Expr::slot(1)),
         BinOp::Max => Expr::slot(0).fmax(Expr::slot(1)),
         BinOp::Min => Expr::slot(0).fmin(Expr::slot(1)),
+        BinOp::Log1pSqDiv => Expr::slot(0).log1p_sq_div(Expr::slot(1)),
     };
     b.add_factor(&FactorKind::Expression, &[expr])
         .expect("add_factor");
@@ -538,7 +541,7 @@ fn hvp_binop_second_derivs_match_fd_across_smooth_edge_grid() {
                     {
                         continue;
                     }
-                    if matches!(op, BinOp::Div) && b.abs() <= 4.0 * h {
+                    if matches!(op, BinOp::Div | BinOp::Log1pSqDiv) && b.abs() <= 4.0 * h {
                         continue;
                     }
                     let (mut gp, mut gm) = ([0.0; 2], [0.0; 2]);

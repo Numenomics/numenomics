@@ -18,8 +18,8 @@ use super::{
     Batch, Index, Op, OpKind, Program, ProgramBuilder, node_id, sigmoid_with_subnormal_tail,
     softplus_with_subnormal_tail, vmath_add_lgamma_grad_inlined, vmath_exp_inlined,
     vmath_hypot_inlined, vmath_lgamma_inlined, vmath_ln_inlined, vmath_ln1p_inlined,
-    vmath_log1p_sq_inlined, vmath_normal_lccdf_inlined, vmath_normal_lcdf_inlined,
-    vmath_tanh_inlined,
+    vmath_log1p_sq_div_inlined, vmath_log1p_sq_inlined, vmath_normal_lccdf_inlined,
+    vmath_normal_lcdf_inlined, vmath_tanh_inlined,
 };
 use crate::array_map::{ArrayMap, CondBranch};
 use crate::graph::expr::{apply_bin, apply_un, bin_derivatives, un_derivative};
@@ -409,6 +409,10 @@ impl Program {
                     ),
                     BinOp::LogAddExp | BinOp::LogDiffExp => {
                         vmath::zip_with_inlined(|x, y| apply_bin(bop, x, y), a, b, out);
+                    }
+                    BinOp::Log1pSqDiv => {
+                        // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                        unsafe { vmath_log1p_sq_div_inlined::<FMA>(a, b, out) };
                     }
                 }
             }
@@ -855,6 +859,53 @@ impl Program {
                             tb,
                             Operand::Slice(out),
                         );
+                    }
+                }
+                BinOp::Log1pSqDiv => {
+                    let a_row = self.dyn_row(a_pos);
+                    let b_row = self.dyn_row(b_pos);
+                    if a_row.is_none() && b_row.is_none() {
+                        return;
+                    }
+                    let xa = self.read_soa(vals_soa, k, a_pos);
+                    let xb = self.read_soa(vals_soa, k, b_pos);
+                    match (a_row, b_row) {
+                        (Some(ar), None) => {
+                            vmath::add_log1p_sq_div_grad_inlined::<FMA>(
+                                Some(&mut done_adj[ar * k..(ar + 1) * k]),
+                                None,
+                                None,
+                                g,
+                                xa,
+                                xb,
+                            );
+                        }
+                        (None, Some(br)) => {
+                            vmath::add_log1p_sq_div_grad_inlined::<FMA>(
+                                None,
+                                Some(&mut done_adj[br * k..(br + 1) * k]),
+                                None,
+                                g,
+                                xa,
+                                xb,
+                            );
+                        }
+                        (Some(ar), Some(br)) => {
+                            tb.clear();
+                            tb.resize(2 * k, 0.0);
+                            let (da, db) = tb.split_at_mut(k);
+                            vmath::add_log1p_sq_div_grad_inlined::<FMA>(
+                                Some(da),
+                                Some(db),
+                                None,
+                                g,
+                                xa,
+                                xb,
+                            );
+                            add_slice_inlined::<FMA>(&mut done_adj[ar * k..(ar + 1) * k], da);
+                            add_slice_inlined::<FMA>(&mut done_adj[br * k..(br + 1) * k], db);
+                        }
+                        (None, None) => {}
                     }
                 }
                 BinOp::LogAddExp | BinOp::LogDiffExp | BinOp::Max | BinOp::Min => {

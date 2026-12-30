@@ -625,15 +625,22 @@ fn un_derivs_1_2(op: UnOp, va: f64, vi: f64) -> (f64, f64) {
             (t, -(t * t))
         }
         UnOp::Log1pSq => {
-            if va.abs() > 1e150 {
+            let ax = va.abs();
+            if ax > 1.0 {
                 let inv = va.recip();
-                let inv2 = inv * inv;
-                let t = (1.0 + inv2).recip();
-                (2.0 * inv * t, 2.0 * (inv2 - 1.0) * inv2 * t * t)
+                let r2 = inv * inv;
+                let denom = 1.0 + r2;
+                let d1 = (2.0 * inv) / denom;
+                let d2 = if ax > 1e150 {
+                    (-2.0 * inv) * inv
+                } else {
+                    2.0 * (r2 - 1.0) * r2 / (denom * denom)
+                };
+                (d1, d2)
             } else {
                 let z2 = va * va;
-                let t = (1.0 + z2).recip();
-                (2.0 * va * t, 2.0 * (1.0 - z2) * t * t)
+                let denom = 1.0 + z2;
+                (2.0 * va / denom, 2.0 * (1.0 - z2) / (denom * denom))
             }
         }
         UnOp::Expm1 => {
@@ -729,6 +736,51 @@ fn bin_derivs_1_2(op: BinOp, a: f64, b: f64) -> (f64, f64, f64, f64, f64) {
         BinOp::Max | BinOp::Min => {
             let (da, db) = bin_derivatives(op, a, b);
             (da, db, 0.0, 0.0, 0.0)
+        }
+        BinOp::Log1pSqDiv => {
+            if a.is_nan() || b.is_nan() || b <= 0.0 {
+                return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+            }
+            if b == f64::INFINITY {
+                return if a.is_infinite() {
+                    (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN)
+                } else {
+                    (0.0, 0.0, 0.0, 0.0, 0.0)
+                };
+            }
+            let ax = a.abs();
+            let s = b.sqrt();
+            let inv_b = b.recip();
+            if ax > s {
+                let inv_a = a.recip();
+                let r = s * inv_a;
+                let r2 = r * r;
+                let q = (1.0 + r2).recip();
+                let q2 = q * q;
+                let fa = (2.0 * inv_a) * q;
+                let fb = -inv_b * q;
+                let faa = if ax > 1e150 {
+                    (-2.0 * inv_a) * inv_a
+                } else {
+                    2.0 * (r2 - 1.0) * (inv_a * inv_a) * q2
+                };
+                let fab = -(((2.0 * inv_a) * inv_a) * inv_a) * q2;
+                let fbb = (inv_b * inv_b) * (1.0 + 2.0 * r2) * q2;
+                (fa, fb, faa, fab, fbb)
+            } else {
+                let w = a / s;
+                let w2 = w * w;
+                let q = (1.0 + w2).recip();
+                let q2 = q * q;
+                let w_over_s = w / s;
+                let w2_over_b = w2 * inv_b;
+                let fa = (2.0 * w_over_s) * q;
+                let fb = -w2_over_b * q;
+                let faa = (2.0 * (1.0 - w2) * inv_b) * q2;
+                let fab = -((2.0 * w_over_s) * inv_b) * q2;
+                let fbb = (w2_over_b * inv_b) * (2.0 + w2) * q2;
+                (fa, fb, faa, fab, fbb)
+            }
         }
     }
 }

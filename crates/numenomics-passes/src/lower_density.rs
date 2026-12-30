@@ -6573,10 +6573,9 @@ impl<'a> LowerCtx<'a> {
         z.apply(UnOp::Log1pSq)
     }
 
-    /// Branchless overflow-free `ln(1 + z^2 / nu)` for `nu > 0` via fused [`UnOp::Log1pSq`].
-    /// `nu.sqrt().recip()` hoists once outside plates when `nu` is scalar.
+    /// Branchless overflow-free `ln(1 + z^2 / nu)` for `nu > 0` via fused [`BinOp::Log1pSqDiv`].
     fn lower_log1p_sq_div(z: Expr, nu: Expr) -> Expr {
-        (z * nu.sqrt().recip()).apply(UnOp::Log1pSq)
+        z.log1p_sq_div(nu)
     }
 
     #[allow(clippy::too_many_lines)]

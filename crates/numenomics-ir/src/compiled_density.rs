@@ -1092,6 +1092,10 @@ impl DensityBuilder {
             }
             FactorKind::LogNormal => {
                 self.require(a[0], POSITIVE, "outcome")?;
+                // Guard against dynamic underflow/overflow (`y == 0.0` or `+inf`) even when
+                // `ln(exp(u)) -> u` folds away the `ln(y)` pole (folds to 0.0 for positive consts).
+                let chk_x = self.un(UnOp::AssertPosFinite, a[0]);
+                self.term(chk_x, 1.0);
                 let lx = self.un(UnOp::Ln, a[0]);
                 self.term(lx, -1.0);
                 let row = self.program.linearize(&[(lx, 1.0), (a[1], -1.0)]);
@@ -1108,21 +1112,21 @@ impl DensityBuilder {
                 let nu1 = self.bin(BinOp::Add, nu, one);
                 let half_nu1 = self.bin(BinOp::Mul, half, nu1);
                 let half_nu = self.bin(BinOp::Mul, half, nu);
-                for (x, op, k) in [
-                    (half_nu1, UnOp::Lgamma, 1.0),
-                    (half_nu, UnOp::Lgamma, -1.0),
-                    (nu, UnOp::Ln, -0.5),
-                    (sigma, UnOp::Ln, -1.0),
-                ] {
+                // Subtract `lgamma((nu + 1) / 2) - lgamma(nu / 2)` before entering the flat linear
+                // accumulator so large-`nu` Stirling values (`~1e252` at `nu = 1e250`) cancel
+                // immediately instead of absorbing `-0.5 * ln(nu) - ln(sigma)`.
+                let lg_half_nu1 = self.un(UnOp::Lgamma, half_nu1);
+                let lg_half_nu = self.un(UnOp::Lgamma, half_nu);
+                let lg_diff = self.bin(BinOp::Sub, lg_half_nu1, lg_half_nu);
+                *self.linear.entry(lg_diff).or_default() += 1.0;
+                for (x, op, k) in [(nu, UnOp::Ln, -0.5), (sigma, UnOp::Ln, -1.0)] {
                     let t = self.un(op, x);
                     self.term(t, k);
                 }
                 self.offset -= 0.5 * special::LN_PI;
-                let sqrt_nu = self.un(UnOp::Sqrt, nu);
-                let s_sqrt_nu = self.bin(BinOp::Mul, sigma, sqrt_nu);
                 let r = self.bin(BinOp::Sub, a[0], a[2]);
-                let w = self.bin(BinOp::Div, r, s_sqrt_nu);
-                let tail = self.un(UnOp::Log1pSq, w);
+                let z = self.bin(BinOp::Div, r, sigma);
+                let tail = self.bin(BinOp::Log1pSqDiv, z, nu);
                 let t = self.bin(BinOp::Mul, half_nu1, tail);
                 self.term(t, -1.0);
             }
@@ -1294,6 +1298,22 @@ impl DensityBuilder {
         self.logit_rows.push((eta, y, n));
     }
 
+    /// Exact cancellation-free `y eta - n softplus(eta) = -y softplus(-eta) - (n - y) softplus(eta)`,
+    /// omitting any zero-coefficient arm so boundary outcomes (`y = 0` or `y = n`) never form
+    /// `inf - inf = NaN` at extreme logits (`|eta| = 1e308`).
+    fn emit_binomial_logit_terms(&mut self, eta: u32, y: f64, n: f64) {
+        if y != 0.0 {
+            let neg_eta = self.un(UnOp::Neg, eta);
+            let sp_neg = self.un(UnOp::Softplus, neg_eta);
+            self.term(sp_neg, -y);
+        }
+        let failures = n - y;
+        if failures != 0.0 {
+            let sp_pos = self.un(UnOp::Softplus, eta);
+            self.term(sp_pos, -failures);
+        }
+    }
+
     fn lower_logit_rows(&mut self) {
         let rows = core::mem::take(&mut self.logit_rows);
         if rows.is_empty() {
@@ -1327,16 +1347,12 @@ impl DensityBuilder {
                         let c = self.program.constant(lin.c);
                         self.bin(BinOp::Add, node, c)
                     };
-                    let s = self.un(UnOp::Softplus, eta);
-                    self.term(eta, y);
-                    self.term(s, -n);
+                    self.emit_binomial_logit_terms(eta, y, n);
                 }
             } else {
                 for (idx, _) in group {
                     let (eta, y, n) = rows[idx];
-                    let s = self.un(UnOp::Softplus, eta);
-                    self.term(eta, y);
-                    self.term(s, -n);
+                    self.emit_binomial_logit_terms(eta, y, n);
                 }
             }
         }
@@ -1910,6 +1926,36 @@ impl DensityBuilder {
         let unit = core::mem::take(&mut self.unit_rows);
         if !unit.is_empty() {
             reduced.push((None, None, 0.0, reduce_rows(self.expand_products(unit))));
+        }
+
+        // Pair equal-weight opposite-sign `lgamma` terms (`+k * lgamma(a)` and `-k * lgamma(b)`)
+        // into `k * (lgamma(a) - lgamma(b))` so large Stirling values (e.g. Student-t at
+        // `nu = 1e250`) cancel before entering the flat linear dot-product accumulator.
+        let mut pos_lg: Vec<(u32, f64)> = Vec::new();
+        let mut neg_lg: Vec<(u32, f64)> = Vec::new();
+        for (&id, &k) in &self.linear {
+            if matches!(self.program.node(id), TNode::Un(UnOp::Lgamma, _)) {
+                if k > 0.0 {
+                    pos_lg.push((id, k));
+                } else if k < 0.0 {
+                    neg_lg.push((id, -k));
+                }
+            }
+        }
+        let mut used_neg = vec![false; neg_lg.len()];
+        for (pid, pk) in pos_lg {
+            if let Some(j) = neg_lg
+                .iter()
+                .enumerate()
+                .position(|(j, &(_, nk))| !used_neg[j] && nk.to_bits() == pk.to_bits())
+            {
+                let nid = neg_lg[j].0;
+                used_neg[j] = true;
+                self.linear.remove(&pid);
+                self.linear.remove(&nid);
+                let diff = self.bin(BinOp::Sub, pid, nid);
+                *self.linear.entry(diff).or_default() += pk;
+            }
         }
         self.linear.retain(|_, k| *k != 0.0);
         if !self.offset.is_finite() {
@@ -2946,5 +2992,231 @@ mod tests {
             "expected None (not Some(-inf)) when sigma^2 underflows while logp is finite, got {res:?}"
         );
         assert_eq!(hvp, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn log1p_sq_extreme_derivatives_dual_jet2_vjp_symbolic_and_hvp() {
+        use crate::program::{ProgramBuilder, ProgramScratch};
+        use crate::scalar::{Dual, Jet2, Real};
+
+        // P1.1 regression: `x = 1e100`, `x = 1e200`, `x = -1e200`, `x = +-0.0` across
+        // `f64`, `Dual`, `Jet2`, reverse-AD VJP, symbolic `ProgramBuilder::gradient`, and HVP.
+        let mut b = DensityBuilder::over_reals(1);
+        b.add_factor(
+            &FactorKind::Expression,
+            &[Expr::slot(0).apply(UnOp::Log1pSq)],
+        )
+        .unwrap();
+        let density = b.finish().unwrap();
+
+        let mut pb = ProgramBuilder::new(1, Vec::new());
+        let s0 = pb.slot(0);
+        let root = pb.un(UnOp::Log1pSq, s0);
+        let sym_d = pb.gradient(root, &[s0]).unwrap()[0].expect("non-zero symbolic deriv");
+        let (sym_prog, sym_pos) = pb.finish(&[sym_d]);
+        let mut sym_sc = ProgramScratch::default();
+
+        let mut sc = DensityScratch::default();
+        for (x, want_d1, want_d2) in [
+            (1e100_f64, 2e-100_f64, -2e-200_f64),
+            (-1e100, -2e-100, -2e-200),
+            (1e200, 2e-200, 0.0),
+            (-1e200, -2e-200, 0.0),
+            (0.0, 0.0, 2.0),
+            (-0.0, -0.0, 2.0),
+        ] {
+            let f_val = x.log1p_sq();
+            assert!(f_val.is_finite(), "f64 log1p_sq({x:e}) not finite");
+
+            let dual = Dual::seed(x, 1.0).log1p_sq();
+            assert_eq!(dual.v, f_val);
+            assert!(
+                (dual.d - want_d1).abs() <= 4.0 * f64::EPSILON * want_d1.abs(),
+                "Dual({x:e}): got {:e} want {:e}",
+                dual.d,
+                want_d1
+            );
+
+            let jet = Jet2::seed(x, 1.0).log1p_sq();
+            assert_eq!(jet.v, f_val);
+            assert!(
+                (jet.d - want_d1).abs() <= 4.0 * f64::EPSILON * want_d1.abs(),
+                "Jet2 d1({x:e}): got {:e} want {:e}",
+                jet.d,
+                want_d1
+            );
+            assert!(
+                !jet.dd.is_nan()
+                    && (jet.dd - want_d2).abs() <= 8.0 * f64::EPSILON * want_d2.abs().max(1e-300),
+                "Jet2 d2({x:e}): got {:e} want {:e}",
+                jet.dd,
+                want_d2
+            );
+
+            let mut grad = [0.0];
+            let lp = density.log_density_grad(&[x], &mut grad, &mut sc);
+            assert!((lp - f_val).abs() <= 8.0 * f64::EPSILON * f_val.abs().max(1.0));
+            assert!(
+                (grad[0] - want_d1).abs() <= 4.0 * f64::EPSILON * want_d1.abs(),
+                "VJP({x:e}): got {:e} want {:e}",
+                grad[0],
+                want_d1
+            );
+
+            sym_prog.forward(&mut sym_sc, |s| s[0] = x);
+            let sym_val = sym_sc.vals[sym_pos[sym_d as usize] as usize];
+            assert!(
+                (sym_val - want_d1).abs() <= 4.0 * f64::EPSILON * want_d1.abs(),
+                "symbolic gradient({x:e}): got {sym_val:e} want {want_d1:e}"
+            );
+
+            let mut hvp = [0.0];
+            let hlp = density
+                .log_density_hvp(&[x], &[1.0], &mut hvp, &mut sc)
+                .expect("finite HVP");
+            assert!((hlp - f_val).abs() <= 8.0 * f64::EPSILON * f_val.abs().max(1.0));
+            assert!(
+                !hvp[0].is_nan()
+                    && (hvp[0] - want_d2).abs() <= 8.0 * f64::EPSILON * want_d2.abs().max(1e-300),
+                "HVP({x:e}): got {:e} want {:e}",
+                hvp[0],
+                want_d2
+            );
+        }
+    }
+
+    #[test]
+    fn student_t_and_binomial_logit_extreme_factor_parity() {
+        use crate::scalar::{Dual, Jet2, Real};
+
+        // P1.2: `FactorKind::StudentT` at `z = 1e300, nu = 1e-20` AND `sigma = 1e200, nu = 1e250`
+        // (where `sigma * sqrt(nu)` previously overflowed to `+inf`).
+        let mut g = FactorGraph::new();
+        g.add_block("log_nu", VarType::Continuous, &[], false)
+            .unwrap();
+        g.add_block("mu", VarType::Continuous, &[], false).unwrap();
+        g.add_block("log_sigma", VarType::Continuous, &[], false)
+            .unwrap();
+        g.add_factor(
+            "t_obs",
+            FactorKind::StudentT,
+            &[
+                Expr::c(1e300),
+                Expr::slot(0).exp(),
+                Expr::slot(1),
+                Expr::slot(2).exp(),
+            ],
+        )
+        .unwrap();
+        let d_tail = CompiledDensity::compile(&g).unwrap();
+        let mut sc = DensityScratch::default();
+        let mut grad = [0.0; 3];
+        let lp = d_tail.log_density_grad(&[1e-20_f64.ln(), 0.0, 0.0], &mut grad, &mut sc);
+        let want_tail = numenomics_core::special::log1p_sq_div(1e300, 1e-20);
+        assert!((want_tail - 620.0 * 10.0_f64.ln()).abs() < 1e-9);
+        assert!(lp.is_finite(), "StudentT z=1e300, nu=1e-20 lp={lp}");
+        assert!(grad.iter().all(|v| v.is_finite()), "grad={grad:?}");
+
+        // Large `sigma = 1e200, nu = 1e250`, `x = 1e200, mu = 0` -> `z = 1.0`, exact Gaussian
+        // limit `-0.5 * (nu + 1) * ln(1 + z^2 / nu) = -0.5` and `d/dmu = +1e-200`.
+        let mut g2 = FactorGraph::new();
+        g2.add_block("log_nu", VarType::Continuous, &[], false)
+            .unwrap();
+        g2.add_block("mu", VarType::Continuous, &[], false).unwrap();
+        g2.add_block("log_sigma", VarType::Continuous, &[], false)
+            .unwrap();
+        g2.add_factor(
+            "t_big",
+            FactorKind::StudentT,
+            &[
+                Expr::c(1e200),
+                Expr::slot(0).exp(),
+                Expr::slot(1),
+                Expr::slot(2).exp(),
+            ],
+        )
+        .unwrap();
+        let d_big = CompiledDensity::compile(&g2).unwrap();
+        let lp_big =
+            d_big.log_density_grad(&[1e250_f64.ln(), 0.0, 1e200_f64.ln()], &mut grad, &mut sc);
+        let half_p1 = f64::midpoint(1e250, 1.0);
+        let want_big = special::lgamma(half_p1)
+            - special::lgamma(0.5 * 1e250)
+            - 0.5 * 1e250_f64.ln()
+            - 0.5 * special::LN_PI
+            - 1e200_f64.ln()
+            - half_p1 * special::log1p_sq_div(1.0, 1e250);
+        assert!(
+            (lp_big - want_big).abs() <= 1e-11 * want_big.abs().max(1.0),
+            "StudentT sigma=1e200, nu=1e250: got {lp_big} want {want_big}"
+        );
+        assert!(
+            (grad[1] - 1e-200).abs() <= 1e-212,
+            "d/dmu expected +1e-200, got {:e}",
+            grad[1]
+        );
+
+        // `Dual` and `Jet2` for `log1p_sq_div` at `(1e300, 1e-20)` and `(1.0, 1e250)`.
+        let d_a = Dual::log1p_sq_div(&Dual::seed(1e300, 1.0), &Dual::cst(1e-20));
+        assert!((d_a.d - 2e-300).abs() <= 4.0 * f64::EPSILON * 2e-300);
+        let d_b = Dual::log1p_sq_div(&Dual::cst(1e300), &Dual::seed(1e-20, 1.0));
+        assert!((d_b.d + 1e20).abs() <= 4.0 * f64::EPSILON * 1e20);
+        let j_a = Jet2::log1p_sq_div(&Jet2::seed(1e100, 1.0), &Jet2::cst(1.0));
+        assert!((j_a.d - 2e-100).abs() <= 4.0 * f64::EPSILON * 2e-100);
+        assert!((j_a.dd + 2e-200).abs() <= 8.0 * f64::EPSILON * 2e-200);
+
+        // P1.3: `FactorKind::LogNormal` with dynamic `y = exp(u)` MUST return `-inf`
+        // (`OutsideSupport`) at `u = -1000` (`y = 0.0`) and `u = 1000` (`y = +inf`) on BOTH
+        // single-row and multi-row QR-reduced paths, even though `ln(exp(u))` folds to `u`!
+        for n_rows in [1_usize, 4] {
+            let mut gln = FactorGraph::new();
+            gln.add_block("u", VarType::Continuous, &[], false).unwrap();
+            gln.add_block("mu", VarType::Continuous, &[], false)
+                .unwrap();
+            gln.add_block("log_sigma", VarType::Continuous, &[], false)
+                .unwrap();
+            for r in 0..n_rows {
+                gln.add_factor(
+                    format!("ln_{r}"),
+                    FactorKind::LogNormal,
+                    &[
+                        Expr::slot(0).exp(),
+                        Expr::slot(1) + Expr::c(0.25 * (r as f64)),
+                        Expr::slot(2).exp(),
+                    ],
+                )
+                .unwrap();
+            }
+            let dln = CompiledDensity::compile(&gln).unwrap();
+            let mut gln_g = [1.0; 3];
+            assert!(
+                dln.log_density_grad(&[0.3, 0.1, -0.2], &mut gln_g, &mut sc)
+                    .is_finite(),
+                "LogNormal interior must be finite (n_rows={n_rows})"
+            );
+            for bad_u in [-1000.0_f64, 1000.0] {
+                let lp_bad = dln.log_density_grad(&[bad_u, 0.1, -0.2], &mut gln_g, &mut sc);
+                assert_eq!(
+                    lp_bad,
+                    f64::NEG_INFINITY,
+                    "LogNormal y=exp({bad_u}) must reject as -inf (n_rows={n_rows}), got {lp_bad}"
+                );
+            }
+        }
+
+        // P1.4: `FactorKind::BinomialLogit` boundary cancellation at `y = n = 2, eta = 1e308`
+        // and `y = 0, n = 2, eta = -1e308` -> exact `0.0` with zero `NaN`!
+        for (y, n, eta) in [(2_u64, 2_u64, 1e308_f64), (0, 2, -1e308)] {
+            let mut gb = FactorGraph::new();
+            gb.add_block("eta", VarType::Continuous, &[], false)
+                .unwrap();
+            gb.add_factor("bin", FactorKind::BinomialLogit { y, n }, &[Expr::slot(0)])
+                .unwrap();
+            let db = CompiledDensity::compile(&gb).unwrap();
+            let mut g_eta = [1.0];
+            let lp_b = db.log_density_grad(&[eta], &mut g_eta, &mut sc);
+            assert_eq!(lp_b, 0.0, "BinomialLogit y={y} n={n} eta={eta:e}");
+            assert_eq!(g_eta[0], 0.0, "BinomialLogit grad y={y} n={n} eta={eta:e}");
+        }
     }
 }

@@ -1047,6 +1047,7 @@ fn eval_const_node(tape: &LocalTape, node: u32) -> Option<f64> {
                     BinOp::LogDiffExp => f64::log_diff_exp(&x, &y),
                     BinOp::Max => f64::fmax(&x, &y),
                     BinOp::Min => f64::fmin(&x, &y),
+                    BinOp::Log1pSqDiv => f64::log1p_sq_div(&x, &y),
                 };
                 z.is_finite().then_some(z)
             }
