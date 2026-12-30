@@ -5057,6 +5057,22 @@ mod tests {
 
             let mut out_buf = vec![0.0_f64; n + 3];
             let out = &mut out_buf[offset..offset + n];
+            lgamma(xp, out);
+            for i in 0..n {
+                let want = crate::special::lgamma(xp[i]);
+                assert!(
+                    (out[i] - want).abs() <= 16.0 * f64::EPSILON * want.abs().max(1.0),
+                    "unaligned lgamma off={offset} i={i}"
+                );
+            }
+            digamma(xp, out);
+            for i in 0..n {
+                let want = crate::special::digamma(xp[i]);
+                assert!(
+                    (out[i] - want).abs() <= 16.0 * f64::EPSILON * want.abs().max(1.0),
+                    "unaligned digamma off={offset} i={i}"
+                );
+            }
             log1p_sq(xs, out);
             for i in 0..n {
                 let want = crate::special::log1p_sq(xs[i]);
