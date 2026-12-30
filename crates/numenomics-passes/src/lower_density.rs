@@ -9741,13 +9741,14 @@ impl LowerCtx<'_> {
         Ok(Some((q_tilde_lower, b_tilde, mu_orig, tau_orig)))
     }
 
-    /// Exact whitened primal marginal log-density for a single zero-mean non-Markov `MatVecDot`
-    /// block with `P <= N` and `P >= 16`:
+    /// Exact whitened primal marginal log-density for a single non-Markov `MatVecDot` block
+    /// with `1 <= P <= N`:
     ///
-    /// Substitutes `x = tau ⊙ z` (`z ~ N(0, I_P)`) so
-    /// `Q_tilde = I_P + (1/σ²) diag(s ⊙ τ) (X^T X) diag(s ⊙ τ)`, avoiding any division by `τ_k²`
-    /// (zero ill-conditioning when `τ_k -> 0` in centered HSGP / Horseshoe!) and factoring `Q_tilde`
-    /// via blocked `faer` `Cholesky(P)` + `SolveLower(P)`.
+    /// Substitutes `x = μ + τ ⊙ z` (`z ~ N(0, I_P)`) so
+    /// `Q_tilde = I_P + (1/σ²) diag(s ⊙ τ) (X^T X) diag(s ⊙ τ)` and residual
+    /// `r = y - c - X (s ⊙ μ)` (evaluated strictly in `O(P^2)` via hoisted `G = X^T X`),
+    /// avoiding any division by `τ_k²` (exact even when `τ_k = 1e-200` with nonzero `μ`!) and
+    /// factoring `Q_tilde` via `Cholesky(P)` + `SolveLower(P)`.
     #[allow(clippy::too_many_lines)]
     fn try_lower_dynamic_block_whitened_primal_marginal(
         &mut self,
@@ -9760,24 +9761,7 @@ impl LowerCtx<'_> {
         }
         let ev = &elim.vars[0];
         let obs = &elim.obs_factors[0];
-        let prior_mean_is_zero = ev.is_non_centered
-            || self
-                .density
-                .exprs
-                .get(ev.prior_mean)
-                .is_some_and(|n| match &n.kind {
-                    ExprKind::Atom {
-                        atom: Atom::Const(Literal::Real(v)),
-                        dims,
-                    } => dims.is_empty() && *v == 0.0,
-                    ExprKind::Atom {
-                        atom: Atom::Const(Literal::Int(v)),
-                        dims,
-                    } => dims.is_empty() && *v == 0,
-                    _ => false,
-                });
         if ev.markov_prior.is_some()
-            || !prior_mean_is_zero
             || obs.missing_mask.is_some()
             || obs.terms.len() != 1
             || expr_uses_plate(self.density, obs.obs_sd, obs.obs_dim, 0)
@@ -9883,14 +9867,12 @@ impl LowerCtx<'_> {
             None => Expr::c(y_bar),
             Some(off) => self.builder.bind(&(Expr::c(y_bar) - off.clone()))?,
         };
-        let resid_sq = Expr::c(ss_y)
+        let resid_sq_0 = Expr::c(ss_y)
             + Expr::c(2.0 * sum_y_c) * delta_bar.clone()
             + Expr::c(n_f64) * delta_bar.clone() * delta_bar.clone();
-        let base_obs = Expr::c(-n_f64 * HALF_LN_2PI)
-            - Expr::c(n_f64) * sigma_b.ln()
-            - Expr::c(0.5) * w.clone() * resid_sq;
 
-        // Effective whitened scale `d[k] = (±scale) * pcs[k] * tau[k]`.
+        // Effective whitened scale `d[k] = (±scale) * pcs[k] * tau[k]` and optional prior mean
+        // shift `scaled_mu[k] = (±scale) * pcs[k] * mu[k]`.
         let is_unit_outer = term.scale.is_none() && !term.negate;
         let outer_scale = if is_unit_outer {
             Expr::c(1.0)
@@ -9927,25 +9909,39 @@ impl LowerCtx<'_> {
         };
 
         let mut d_scales = Vec::with_capacity(v_len);
+        let mut scaled_mu = Vec::with_capacity(v_len);
+        let mut has_nonzero_mu = false;
         let prev_idx = self.plate_indices.get(&ev.plate_dim).copied();
         for k in 0..v_len {
-            let mut sc = match pcs_vec.as_deref() {
+            let base_sc = match pcs_vec.as_deref() {
                 Some(pv) if is_unit_outer => pv[k].clone(),
                 Some(pv) => self.builder.bind(&(outer_scale.clone() * pv[k].clone()))?,
                 None => outer_scale.clone(),
             };
-            if !ev.is_non_centered {
+            if ev.is_non_centered {
+                d_scales.push(base_sc);
+            } else {
                 self.plate_indices.insert(ev.plate_dim, k);
+                let mu_k = self.lower_expr(ev.prior_mean)?.as_scalar()?.clone();
                 let tau_k = self.lower_expr(ev.prior_sd)?.as_scalar()?.clone();
                 let tau_b = self.builder.bind(&tau_k)?;
                 scale_guards.push(tau_b.clone().apply(UnOp::AssertPosFinite));
-                sc = if sc.as_const() == Some(1.0) {
+                if mu_k.as_const() != Some(0.0) {
+                    has_nonzero_mu = true;
+                }
+                let smu_k = if base_sc.as_const() == Some(1.0) {
+                    self.builder.bind(&mu_k)?
+                } else {
+                    self.builder.bind(&(base_sc.clone() * mu_k))?
+                };
+                scaled_mu.push(smu_k);
+                let d_k = if base_sc.as_const() == Some(1.0) {
                     tau_b
                 } else {
-                    self.builder.bind(&(sc * tau_b))?
+                    self.builder.bind(&(base_sc * tau_b))?
                 };
+                d_scales.push(d_k);
             }
-            d_scales.push(sc);
         }
         if !ev.is_non_centered {
             if let Some(old) = prev_idx {
@@ -9955,13 +9951,49 @@ impl LowerCtx<'_> {
             }
         }
 
-        // Assemble row-packed `Q_tilde = I_P + w * diag(d) G diag(d)` and `b_tilde = w * d ⊙ rhs`.
+        // Unshifted `X^T r_0` and optional `O(P^2)` shift `G (s ⊙ μ)` for nonzero `prior_mean`.
+        let mut xtr0 = Vec::with_capacity(v_len);
+        for k in 0..v_len {
+            let rhs_k = Expr::c(stat_cyc[k]) + delta_bar.clone() * Expr::c(stat_c[k]);
+            xtr0.push(self.builder.bind(&rhs_k)?);
+        }
+        let (resid_sq, xtr_shifted) = if has_nonzero_mu {
+            let mut g_full_col_major = vec![0.0_f64; v_len * v_len];
+            for r in 0..v_len {
+                let base_idx = packed_lower_idx(r, 0);
+                for c in 0..=r {
+                    let g_rc = stat_g[base_idx + c];
+                    g_full_col_major[c * v_len + r] = g_rc;
+                    g_full_col_major[r * v_len + c] = g_rc;
+                }
+            }
+            let g_mu = self
+                .builder
+                .const_mat_mul(v_len, v_len, g_full_col_major, 1, &scaled_mu)?;
+            let mut cross_terms = Vec::with_capacity(v_len);
+            let mut quad_mu_terms = Vec::with_capacity(v_len);
+            let mut shifted = Vec::with_capacity(v_len);
+            for k in 0..v_len {
+                cross_terms.push(scaled_mu[k].clone() * xtr0[k].clone());
+                quad_mu_terms.push(scaled_mu[k].clone() * g_mu[k].clone());
+                shifted.push(xtr0[k].clone() - g_mu[k].clone());
+            }
+            let r_sq =
+                resid_sq_0 - Expr::c(2.0) * sum_exprs(cross_terms) + sum_exprs(quad_mu_terms);
+            (r_sq, shifted)
+        } else {
+            (resid_sq_0, xtr0)
+        };
+        let base_obs = Expr::c(-n_f64 * HALF_LN_2PI)
+            - Expr::c(n_f64) * sigma_b.ln()
+            - Expr::c(0.5) * w.clone() * resid_sq;
+
+        // Assemble row-packed `Q_tilde = I_P + w * diag(d) G diag(d)` and `b_tilde = w * d ⊙ (X^T r)`.
         let mut w_d = Vec::with_capacity(v_len);
         let mut b_tilde = Vec::with_capacity(v_len);
         for k in 0..v_len {
             let wd_k = self.builder.bind(&(w.clone() * d_scales[k].clone()))?;
-            let rhs_k = Expr::c(stat_cyc[k]) + delta_bar.clone() * Expr::c(stat_c[k]);
-            b_tilde.push(wd_k.clone() * rhs_k);
+            b_tilde.push(wd_k.clone() * xtr_shifted[k].clone());
             w_d.push(wd_k);
         }
         let mut q_packed = Vec::with_capacity(dense_nnz);

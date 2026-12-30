@@ -2257,6 +2257,7 @@ fn dynamic_block_centered_matvec_scale_positivity_and_tiny_tau_1e_200_recovery()
         ("woodbury_zero_mu", 8_usize, 16_usize, false),
         ("whitened_primal_zero_mu", 24_usize, 16_usize, false),
         ("woodbury_nonzero_mu", 8_usize, 16_usize, true),
+        ("whitened_primal_nonzero_mu", 24_usize, 16_usize, true),
     ] {
         let src = if use_nonzero_mu {
             format!(
@@ -2417,10 +2418,11 @@ model centered_edge[P = {p}, Obs](X: real[Obs, P], y: real[Obs]) {{
             "{label}: Bayes identity mismatch at tau=1e-200: lhs={lhs}, rhs={rhs}, err={:.3e}",
             (lhs - rhs).abs()
         );
-        // For nonzero `mu0`, also check full non-zero `z_probe` Bayes identity at normal `tau`!
+        // For nonzero `mu0`, also check full non-zero `z_probe` Bayes identity & FD grad at normal `tau`!
         if use_nonzero_mu {
             let mut q_norm = q_tiny.clone();
             q_norm[3] = -0.4;
+            assert_fd_grad_parity(&post, &q_norm, 1e-9, &format!("{label}_norm_fd"));
             let Outcome::Finite(lp_norm) = eval.value_grad(&q_norm, &mut g_buf) else {
                 panic!("{label}: finite lp_norm");
             };
