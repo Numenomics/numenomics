@@ -17,6 +17,7 @@ Safety contracts:
 """
 module Numenomics
 
+using Artifacts
 using JSON3
 using Libdl
 using LinearAlgebra
@@ -26,8 +27,23 @@ import Base: summary
 export NumenomicsOracleHandle,
        NumenomicsResultHandle,
        NumenomicsReadOnlyArray,
+       NUMENOMICS_NORM_EXACT,
+       NUMENOMICS_NORM_UNNORMALIZED,
+       NUMENOMICS_NORM_UNKNOWN,
+       NUMENOMICS_CASCADE_FORCE_NUTS,
+       NUMENOMICS_CASCADE_DISABLE_FUNNEL,
+       NUMENOMICS_CASCADE_REQUEST_EVIDENCE,
+       NUMENOMICS_CASCADE_FLAG_PROGRESS,
+       NUMENOMICS_CASCADE_FLAG_DELAYED_ACCEPT,
+       NUMENOMICS_CASCADE_FLAG_NO_WALNUTS,
+       NUMENOMICS_CASCADE_FLAG_EXACT_CONSTANTS,
+       NUMENOMICS_CASCADE_FLAG_MAMS,
+       NUMENOMICS_CASCADE_FLAG_MN2,
+       NUMENOMICS_CASCADE_FLAG_NO_BDLR,
+       NUMENOMICS_CASCADE_FLAG_WARMUP_FUNNEL,
        register_logdensity_oracle,
        run_nuts,
+       run_cascade,
        run_importance,
        draws_view,
        copy_draws,
@@ -69,35 +85,147 @@ const _LIB_LOCK = ReentrantLock()
 const _LIB_HANDLE = Ref{Ptr{Cvoid}}(C_NULL)
 const _SYM_CACHE = Dict{Symbol, Ptr{Cvoid}}()
 
-function libnumenomics()::String
-    if !isempty(_LIB_PATH[])
-        return _LIB_PATH[]
-    end
-    env_path = get(ENV, "NUMENOMICS_FFI_LIB", "")
-    if !isempty(env_path)
-        _LIB_PATH[] = env_path
-        return env_path
-    end
+const _COMPILE_TIME_ARTIFACTS_TOML = Artifacts.find_artifacts_toml(@__FILE__)
+if _COMPILE_TIME_ARTIFACTS_TOML !== nothing
+    Base.include_dependency(_COMPILE_TIME_ARTIFACTS_TOML)
+end
+
+function _lib_filenames()::Vector{String}
     ext = Libdl.dlext
-    prefix = Sys.iswindows() ? "" : "lib"
-    candidate = normpath(joinpath(@__DIR__, "..", "..", "..", "target", "release", "$(prefix)numenomics_ffi.$(ext)"))
-    if isfile(candidate)
-        _LIB_PATH[] = candidate
-        return candidate
+    if Sys.iswindows()
+        return ["numenomics_ffi.$(ext)", "libnumenomics_ffi.$(ext)"]
     end
-    debug_candidate = normpath(joinpath(@__DIR__, "..", "..", "..", "target", "debug", "$(prefix)numenomics_ffi.$(ext)"))
-    if isfile(debug_candidate)
-        _LIB_PATH[] = debug_candidate
-        return debug_candidate
+    return ["libnumenomics_ffi.$(ext)"]
+end
+
+function _in_workspace_checkout()::Bool
+    repo_root = normpath(joinpath(@__DIR__, "..", "..", ".."))
+    return isfile(joinpath(repo_root, "Cargo.toml")) &&
+           isdir(joinpath(repo_root, "bindings", "numenomics-ffi"))
+end
+
+function _find_workspace_lib(attempted::Vector{String})::Union{String, Nothing}
+    repo_root = normpath(joinpath(@__DIR__, "..", "..", ".."))
+    for profile in ("dist", "release", "debug")
+        for fname in _lib_filenames()
+            candidate = joinpath(repo_root, "target", profile, fname)
+            push!(attempted, "workspace build: $(candidate)")
+            if isfile(candidate)
+                return candidate
+            end
+        end
     end
-    return "$(prefix)numenomics_ffi"
+    return nothing
+end
+
+function _find_artifacts_toml_path()::Union{String, Nothing}
+    toml = Artifacts.find_artifacts_toml(@__FILE__)
+    if toml !== nothing
+        return toml
+    end
+    pdir = pkgdir(@__MODULE__)
+    if pdir !== nothing
+        return Artifacts.find_artifacts_toml(joinpath(pdir, "Project.toml"))
+    end
+    return nothing
+end
+
+function _find_artifact_lib(attempted::Vector{String})::Union{String, Nothing}
+    artifacts_toml = _find_artifacts_toml_path()
+    if artifacts_toml === nothing
+        push!(attempted, "Artifacts.toml (not found)")
+        return nothing
+    end
+    pkg_uuid = Base.PkgId(@__MODULE__).uuid
+    art_hash = Artifacts.artifact_hash("numenomics_ffi", artifacts_toml; pkg_uuid = pkg_uuid)
+    if art_hash === nothing
+        push!(attempted, "Artifacts.toml at $(artifacts_toml) (no platform entry for `numenomics_ffi`)")
+        return nothing
+    end
+    if !Artifacts.artifact_exists(art_hash)
+        push!(
+            attempted,
+            "Artifacts.toml at $(artifacts_toml) (artifact $(art_hash) not installed; run `Pkg.instantiate()`)",
+        )
+        return nothing
+    end
+    art_dir = Artifacts.artifact_path(art_hash)
+    for fname in _lib_filenames()
+        for candidate in (joinpath(art_dir, fname), joinpath(art_dir, "lib", fname))
+            push!(attempted, "artifact `numenomics_ffi`: $(candidate)")
+            if isfile(candidate)
+                return candidate
+            end
+        end
+    end
+    return nothing
+end
+
+"""
+    libnumenomics() -> String
+
+Resolve the `libnumenomics_ffi` shared library path (thread-safely under `_LIB_LOCK`)
+using the following precedence:
+1. Explicit path set via [`set_library_path!`](@ref).
+2. Explicit dev override `ENV["NUMENOMICS_FFI_LIB"]` (throws an error if set to a missing file).
+3. Local Cargo workspace build (`target/dist`, `target/release`, `target/debug`) when running
+   inside a Numenomics source checkout.
+4. Prebuilt `Pkg.Artifacts` binary (`numenomics_ffi` in `Artifacts.toml`).
+5. System dynamic linker search (`Libdl.find_library`).
+
+Throws an `ErrorException` listing all attempted locations if no library can be located.
+"""
+function libnumenomics()::String
+    return lock(_LIB_LOCK) do
+        if !isempty(_LIB_PATH[])
+            return _LIB_PATH[]
+        end
+        env_path = get(ENV, "NUMENOMICS_FFI_LIB", "")
+        if !isempty(env_path)
+            if isfile(env_path)
+                _LIB_PATH[] = env_path
+                return env_path
+            end
+            error(
+                "ENV[\"NUMENOMICS_FFI_LIB\"] is set to $(repr(env_path)), but that file does not exist. " *
+                "Unset NUMENOMICS_FFI_LIB or point it to a built libnumenomics_ffi shared library.",
+            )
+        end
+        attempted = String[
+            "set_library_path! (not set)",
+            "ENV[\"NUMENOMICS_FFI_LIB\"] (not set)",
+        ]
+        if _in_workspace_checkout()
+            ws_lib = _find_workspace_lib(attempted)
+            if ws_lib !== nothing
+                _LIB_PATH[] = ws_lib
+                return ws_lib
+            end
+        else
+            push!(attempted, "workspace build (skipped; not inside a Numenomics source checkout)")
+        end
+        art_lib = _find_artifact_lib(attempted)
+        if art_lib !== nothing
+            _LIB_PATH[] = art_lib
+            return art_lib
+        end
+        sys_names = vcat(_lib_filenames(), [Sys.iswindows() ? "numenomics_ffi" : "libnumenomics_ffi"])
+        sys_lib = Libdl.find_library(sys_names)
+        if !isempty(sys_lib)
+            _LIB_PATH[] = sys_lib
+            return sys_lib
+        end
+        push!(attempted, "system dynamic linker (`Libdl.find_library` for $(join(sys_names, ", ")))")
+        error(
+            "Could not locate `libnumenomics_ffi` shared library. Attempted locations:\n  - " *
+            join(attempted, "\n  - ") *
+            "\nBuild locally with `cargo build --release -p numenomics-ffi`, set ENV[\"NUMENOMICS_FFI_LIB\"], " *
+            "or install via `Pkg.instantiate()` when `Artifacts.toml` is present.",
+        )
+    end
 end
 
 function _lib_handle()::Ptr{Cvoid}
-    h = _LIB_HANDLE[]
-    if h != C_NULL
-        return h
-    end
     return lock(_LIB_LOCK) do
         if _LIB_HANDLE[] == C_NULL
             _LIB_HANDLE[] = Libdl.dlopen(libnumenomics())
@@ -171,6 +299,18 @@ const NUMENOMICS_EVAL_OUTSIDE_SUPPORT = Cint(1)
 const NUMENOMICS_EVAL_DOMAIN_ERROR    = Cint(-1)
 const NUMENOMICS_EVAL_HOST_EXCEPTION  = Cint(-2)
 const NUMENOMICS_EVAL_INTERRUPTED     = Cint(-3)
+
+const NUMENOMICS_CASCADE_FORCE_NUTS          = UInt32(1) << 0
+const NUMENOMICS_CASCADE_DISABLE_FUNNEL      = UInt32(1) << 1
+const NUMENOMICS_CASCADE_REQUEST_EVIDENCE    = UInt32(1) << 2
+const NUMENOMICS_CASCADE_FLAG_PROGRESS       = UInt32(1) << 4
+const NUMENOMICS_CASCADE_FLAG_DELAYED_ACCEPT = UInt32(1) << 5
+const NUMENOMICS_CASCADE_FLAG_NO_WALNUTS     = UInt32(1) << 6
+const NUMENOMICS_CASCADE_FLAG_EXACT_CONSTANTS = UInt32(1) << 7
+const NUMENOMICS_CASCADE_FLAG_MAMS           = UInt32(1) << 8
+const NUMENOMICS_CASCADE_FLAG_MN2            = UInt32(1) << 9
+const NUMENOMICS_CASCADE_FLAG_NO_BDLR        = UInt32(1) << 10
+const NUMENOMICS_CASCADE_FLAG_WARMUP_FUNNEL  = UInt32(1) << 11
 
 struct NumenomicsOracleVTable
     struct_size::Csize_t
@@ -633,6 +773,69 @@ function run_nuts(
         _check_status(status, err_ref)
     end
     return NumenomicsResultHandle(res_ref[])
+end
+
+"""
+    run_cascade(oracle::NumenomicsOracleHandle; n_chains=4, n_warmup=200, n_draws=500, max_evals=0, seed=0, mode_flags=UInt32(0), request_evidence=false) -> NamedTuple{(:result, :summary)}
+
+Run production Cascade on a registered [`NumenomicsOracleHandle`](@ref), returning
+`(result = NumenomicsResultHandle, summary = Dict{String, Any})`.
+
+`summary` always includes `"engine"`, `"route"`, `"log_evidence"`, `"eval_count"`,
+`"n_chains"`, and `"n_draws"`. On standard Cascade HMC/NUTS routes (`"route" == "Cascade"`),
+it additionally includes `"kernel"`, `"n_divergent"`, `"log_z_se"`, and `"log_z_reliability"`
+(`"reliable"`, `"unreliable"`, or `nothing`, enforcing the v0.9.0 MCSE < 0.3 reliability gate).
+Setting `request_evidence = true` requires `oracle` to be registered with
+`normalization = NUMENOMICS_NORM_EXACT`; otherwise `numenomics_run_cascade` returns a plan
+validation error (`code = -5`).
+On MAMS routes (`NUMENOMICS_CASCADE_FLAG_MAMS`, `"route" == "MicrocanonicalMams"`),
+`"kernel"`, `"n_divergent"`, `"log_z_se"`, and `"log_z_reliability"` are omitted and
+`"log_evidence"` is `nothing`.
+"""
+function run_cascade(
+    oracle::NumenomicsOracleHandle;
+    n_chains::Integer = 4,
+    n_warmup::Integer = 200,
+    n_draws::Integer = 500,
+    max_evals::Integer = 0,
+    seed::Integer = 0,
+    mode_flags::Integer = UInt32(0),
+    request_evidence::Bool = false,
+)
+    oracle.closed && error("NumenomicsOracleHandle is closed")
+    flags = UInt32(mode_flags) | (request_evidence ? NUMENOMICS_CASCADE_REQUEST_EVIDENCE : UInt32(0))
+    res_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    json_ref = Ref{Ptr{Cchar}}(C_NULL)
+    err_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    GC.@preserve oracle begin
+        status = ccall(
+            _dlsym(:numenomics_run_cascade),
+            Cint,
+            (Ptr{Cvoid}, Csize_t, Csize_t, Csize_t, Csize_t, UInt64, UInt32, Ref{Ptr{Cvoid}}, Ref{Ptr{Cchar}}, Ref{Ptr{Cvoid}}),
+            oracle.ptr,
+            Csize_t(n_chains),
+            Csize_t(n_warmup),
+            Csize_t(n_draws),
+            Csize_t(max_evals),
+            UInt64(seed),
+            flags,
+            res_ref,
+            json_ref,
+            err_ref,
+        )
+        _check_status(status, err_ref)
+    end
+    res_handle = NumenomicsResultHandle(res_ref[])
+    summary = if json_ref[] != C_NULL
+        try
+            _json_to_plain(JSON3.read(unsafe_string(json_ref[])))
+        finally
+            ccall(_dlsym(:numenomics_string_free), Cvoid, (Ptr{Cchar},), json_ref[])
+        end
+    else
+        Dict{String, Any}()
+    end
+    return (result = res_handle, summary = summary)
 end
 
 """
