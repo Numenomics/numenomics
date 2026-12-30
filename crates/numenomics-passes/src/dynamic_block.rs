@@ -249,19 +249,19 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
         // Rule A: No active var may appear in another active var's prior_mean or prior_sd,
         // and for a first-order Markov prior `x[t] ~ normal(select(t == 0, mu0, drift + phi * x[t - 1]), sd)`
         // all hyperparameters (`mu0`, `drift`, `phi`, `sd`) must be free of every active var.
+        // Mirror Rule B1: when another active var `other` feeds `vid`'s prior hyperparameters,
+        // prune `other` (keeping it as a hyperparameter) so `vid` can still collapse.
         for &vid in &active {
             let c = &cands[cand_by_id[&vid]];
             for &other in &active {
                 if expr_uses_var(pre, c.prior_sd, other) {
                     to_remove.insert(other);
-                    to_remove.insert(vid);
                     continue;
                 }
                 match &c.markov_prior {
                     None => {
                         if expr_uses_var(pre, c.prior_mean, other) {
                             to_remove.insert(other);
-                            to_remove.insert(vid);
                         }
                     }
                     Some(mp) => {
@@ -275,7 +275,6 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
                             other != vid && expr_uses_var(pre, c.prior_mean, other);
                         if bad_hyper || cross_var_prior {
                             to_remove.insert(other);
-                            to_remove.insert(vid);
                         }
                     }
                 }
@@ -1273,7 +1272,10 @@ fn is_strictly_data_mask_dynamic(d: &Density<Constrained>, expr: ExprId, obs_pla
                 if d.state_vars.iter().any(|v| v.id == *vid) {
                     return false;
                 }
-                if d.data_vars.iter().any(|v| v.id == *vid) {
+                if d.data_vars
+                    .iter()
+                    .any(|v| v.id == *vid && matches!(v.ty.stage, Stage::Static | Stage::Data))
+                {
                     return true;
                 }
                 if visited_vars.contains(vid) {
@@ -1283,7 +1285,7 @@ fn is_strictly_data_mask_dynamic(d: &Density<Constrained>, expr: ExprId, obs_pla
                 let ok = d
                     .deterministic_vars
                     .iter()
-                    .find(|v| v.id == *vid)
+                    .find(|v| v.id == *vid && matches!(v.ty.stage, Stage::Static | Stage::Data))
                     .and_then(|v| v.init)
                     .is_some_and(|init| is_data_only(d, init, obs_plate, visited_vars));
                 visited_vars.pop();
@@ -1302,7 +1304,7 @@ fn is_strictly_data_mask_dynamic(d: &Density<Constrained>, expr: ExprId, obs_pla
         }
     }
     let mut visited = Vec::new();
-    is_data_only(d, expr, obs_plate, &mut visited)
+    is_data_only(d, expr, obs_plate, &mut visited) && expr_is_scalar_in_plate(d, expr, obs_plate, 0)
 }
 
 fn var_has_nonneg_lower(d: &Density<Constrained>, vid: VarId) -> bool {

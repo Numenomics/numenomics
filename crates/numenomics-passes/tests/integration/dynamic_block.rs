@@ -2246,3 +2246,254 @@ model nonlinear_lag[seq T](y: real[T]) {
         "tampering markov_prior.negate_coef on wrapper must be caught by replay_certificates"
     );
 }
+
+#[test]
+fn dynamic_block_centered_matvec_scale_positivity_and_tiny_tau_1e_200_recovery() {
+    let reg = ModuleRegistry::new();
+
+    // Test BOTH Woodbury dual (N = 8 < P = 16) AND whitened primal (N = 24 >= P = 16)
+    // on centered `beta[j] ~ normal(mu0, tau * lam[j])` (zero-mean AND nonzero-mean!).
+    for (label, n, p, use_nonzero_mu) in [
+        ("woodbury_zero_mu", 8_usize, 16_usize, false),
+        ("whitened_primal_zero_mu", 24_usize, 16_usize, false),
+        ("woodbury_nonzero_mu", 8_usize, 16_usize, true),
+    ] {
+        let src = if use_nonzero_mu {
+            format!(
+                r"
+module test.centered_edge_{label}
+model centered_edge[P = {p}, Obs](X: real[Obs, P], y: real[Obs]) {{
+    mu0 ~ normal(0.0, 2.0)
+    tau: positive ~ half_normal(1.0)
+    sigma: positive ~ exponential(1.0)
+    plate j in P {{
+        lam[j]: positive ~ half_normal(1.0)
+        beta[j] ~ normal(mu0, tau * lam[j])
+    }}
+    plate i in Obs {{
+        observe y[i] ~ normal(dot(X[i], beta), sigma)
+    }}
+}}
+"
+            )
+        } else {
+            format!(
+                r"
+module test.centered_edge_{label}
+model centered_edge[P = {p}, Obs](X: real[Obs, P], y: real[Obs]) {{
+    intercept ~ normal(0.0, 2.0)
+    tau: positive ~ half_normal(1.0)
+    sigma: positive ~ exponential(1.0)
+    plate j in P {{
+        lam[j]: positive ~ half_normal(1.0)
+        beta[j] ~ normal(0.0, tau * lam[j])
+    }}
+    plate i in Obs {{
+        observe y[i] ~ normal(intercept + dot(X[i], beta), sigma)
+    }}
+}}
+"
+            )
+        };
+
+        let model = compile_source(&src, &reg, None).expect(label);
+        let plan = compile_plan(&model, CompileOptions::default()).expect(label);
+        assert_eq!(plan.dynamic_block_eliminations.len(), 1, "{label}");
+        plan.replay_certificates().expect(label);
+
+        let x_mat: Vec<f64> = (0..n * p)
+            .map(|idx| 0.35 * ((idx * 7 + 3) as f64 * 0.29).sin())
+            .collect();
+        let y: Vec<f64> = (0..n)
+            .map(|i| 0.4 + 0.5 * ((i + 1) as f64 * 0.41).cos())
+            .collect();
+        let data = BoundData::new()
+            .with_dim("P", p)
+            .with_dim("Obs", n)
+            .with_reals("X", x_mat.clone())
+            .with_reals("y", y.clone());
+        let post = ReducedPosterior::bind(plan, &data).expect(label);
+        let d = post.layout().total_dim; // 3 + P
+
+        // 1. `tau = 0.0` (underflow via unconstrained q_lam0 = -1000.0 so exp(-1000) == 0.0)
+        //    MUST be rejected as `Outcome::OutsideSupport`, and reconstruction MUST return Err!
+        let mut q_zero_tau = vec![0.1; d];
+        q_zero_tau[0] = 0.3;
+        q_zero_tau[1] = -0.2;
+        q_zero_tau[2] = -0.5;
+        q_zero_tau[3] = -1000.0; // lam[0] = exp(-1000) == 0.0 -> tau * lam[0] == 0.0!
+        let mut eval = post.evaluator();
+        let mut g_buf = vec![0.0; d];
+        assert!(
+            matches!(
+                eval.value_grad(&q_zero_tau, &mut g_buf),
+                Outcome::OutsideSupport
+            ),
+            "{label}: tau == 0.0 must be rejected as Outcome::OutsideSupport"
+        );
+        assert!(
+            post.reconstruct(&q_zero_tau, 0).is_err(),
+            "{label}: reconstruct at tau == 0.0 must fail closed"
+        );
+
+        // Also test `sigma = 0.0` (unconstrained q_sigma = -1000.0 -> exp(-1000) == 0.0)!
+        let mut q_zero_sig = vec![0.1; d];
+        q_zero_sig[2] = -1000.0;
+        assert!(
+            matches!(
+                eval.value_grad(&q_zero_sig, &mut g_buf),
+                Outcome::OutsideSupport
+            ),
+            "{label}: sigma == 0.0 must be rejected as Outcome::OutsideSupport"
+        );
+
+        // 2. Valid `tau = 1e-200` (`tau^2` underflows to 0.0 in f64, yet `tau > 0` is finite!)
+        //    MUST produce finite marginal + finite gradient + exact finite whitened conditional
+        //    draw recovery matching RefInterpreter Bayes identity!
+        let mut q_tiny = vec![-0.3; d];
+        q_tiny[0] = 0.6; // intercept or mu0
+        q_tiny[1] = 0.0; // tau = 1.0
+        q_tiny[2] = -0.5; // sigma = exp(-0.5)
+        q_tiny[3] = (1e-200_f64).ln(); // lam[0] = 1e-200 -> prior_sd[0] = 1e-200!
+
+        let Outcome::Finite(lp_tiny) = eval.value_grad(&q_tiny, &mut g_buf) else {
+            panic!("{label}: tau = 1e-200 must produce Outcome::Finite");
+        };
+        assert!(lp_tiny.is_finite(), "{label}: lp must be finite");
+        assert!(
+            g_buf.iter().all(|g| g.is_finite()),
+            "{label}: all gradients at tau = 1e-200 must be finite, got {g_buf:?}"
+        );
+
+        // Whitened conditional draw recovery succeeds with all finite draws and `beta[0] ≈ mu0`!
+        let draw = post
+            .reconstruct(&q_tiny, 42)
+            .unwrap_or_else(|e| panic!("{label}: reconstruct at tau=1e-200 failed: {e}"));
+        let beta_draw = &draw.values["beta"];
+        assert!(
+            beta_draw.iter().all(|v| v.is_finite()),
+            "{label}: all drawn beta entries must be finite"
+        );
+        let expected_mu0 = if use_nonzero_mu { q_tiny[0] } else { 0.0 };
+        assert!(
+            (beta_draw[0] - expected_mu0).abs() < 1e-195,
+            "{label}: beta[0] at tau=1e-200 must stay within O(1e-200) of mu0={expected_mu0}, got {}",
+            beta_draw[0]
+        );
+
+        // Exact RefInterpreter Bayes identity at `tau = 1e-200`!
+        // Note: when `mu0 != 0` (`0.6`) and `tau = 1e-200`, `mu0 + 1e-200 * z` rounds to `mu0`
+        // in f64 (since `1e-200 < ULP(0.6)`), so RefInterpreter's `(beta[0] - mu0) / tau` sees
+        // `0.0`; setting `z_probe[0] = 0.0` avoids f64 cancellation in RefInterpreter while still
+        // checking exact log-determinant and nonzero `z_probe[1..]`!
+        let mut z_probe: Vec<f64> = (0..p).map(|k| 0.3 * ((k + 1) as f64).sin()).collect();
+        if use_nonzero_mu {
+            z_probe[0] = 0.0;
+        }
+        let (draw_vars, log_cond) = post
+            .conditional_dynamic_block_draw_log_density(&q_tiny, 0, &z_probe)
+            .unwrap_or_else(|e| panic!("{label}: conditional draw at tau=1e-200 failed: {e}"));
+        assert!(log_cond.is_finite(), "{label}: log_cond must be finite");
+        let (theta_c, log_jac) = post.forward_transform(&q_tiny).expect("forward_transform");
+        let ref_data = DataEnv::new()
+            .with_dim("P", p)
+            .with_dim("Obs", n)
+            .with_reals("X", x_mat)
+            .with_reals("y", y);
+        let mut ref_params = ParamEnv::new()
+            .with_real(if use_nonzero_mu { "mu0" } else { "intercept" }, theta_c[0])
+            .with_real("tau", theta_c[1])
+            .with_real("sigma", theta_c[2])
+            .with_reals("lam", theta_c[3..3 + p].to_vec());
+        ref_params = ref_params.with_reals(draw_vars[0].0.clone(), draw_vars[0].1.clone());
+        let lp_joint_ref = RefInterpreter::new(&model)
+            .eval_log_density(&ref_data, &ref_params)
+            .as_finite()
+            .expect("RefInterpreter finite at tau=1e-200");
+        let lhs = lp_tiny + log_cond;
+        let rhs = lp_joint_ref + log_jac;
+        assert!(
+            (lhs - rhs).abs() <= 1e-11 * (1.0 + rhs.abs()),
+            "{label}: Bayes identity mismatch at tau=1e-200: lhs={lhs}, rhs={rhs}, err={:.3e}",
+            (lhs - rhs).abs()
+        );
+        // For nonzero `mu0`, also check full non-zero `z_probe` Bayes identity at normal `tau`!
+        if use_nonzero_mu {
+            let mut q_norm = q_tiny.clone();
+            q_norm[3] = -0.4;
+            let Outcome::Finite(lp_norm) = eval.value_grad(&q_norm, &mut g_buf) else {
+                panic!("{label}: finite lp_norm");
+            };
+            let z_full: Vec<f64> = (0..p).map(|k| 0.3 * ((k + 1) as f64).sin()).collect();
+            let (dv_n, log_cond_n) = post
+                .conditional_dynamic_block_draw_log_density(&q_norm, 0, &z_full)
+                .expect("cond draw norm");
+            let (tc_n, log_jac_n) = post.forward_transform(&q_norm).expect("fwd norm");
+            let rp_n = ParamEnv::new()
+                .with_real("mu0", tc_n[0])
+                .with_real("tau", tc_n[1])
+                .with_real("sigma", tc_n[2])
+                .with_reals("lam", tc_n[3..3 + p].to_vec())
+                .with_reals(dv_n[0].0.clone(), dv_n[0].1.clone());
+            let lp_ref_n = RefInterpreter::new(&model)
+                .eval_log_density(&ref_data, &rp_n)
+                .as_finite()
+                .expect("ref norm");
+            let lhs_n = lp_norm + log_cond_n;
+            let rhs_n = lp_ref_n + log_jac_n;
+            assert!(
+                (lhs_n - rhs_n).abs() <= 1e-11 * (1.0 + rhs_n.abs()),
+                "{label}: nonzero mu0 normal-tau Bayes identity mismatch: err={:.3e}",
+                (lhs_n - rhs_n).abs()
+            );
+        }
+    }
+}
+
+#[test]
+fn dynamic_block_markov_parameters_reserved_in_pass5_non_centering() {
+    let reg = ModuleRegistry::new();
+    let src = r"
+module test.markov_pass5_reserve
+model markov_pass5_reserve[seq T, Obs](
+    obs_idx: index[T][Obs],
+    y: real[Obs],
+) {
+    mu_d ~ normal(0.0, 1.0)
+    tau_d: positive ~ half_normal(1.0)
+    sigma_innov: positive ~ exponential(1.0)
+    sigma_obs: positive ~ exponential(1.0)
+    plate t in T {
+        drift[t] ~ normal(mu_d, tau_d)
+        x[t] ~ normal(select(t == 0, 0.0, drift[t] + x[t - 1]), sigma_innov)
+    }
+    plate k in Obs {
+        observe y[k] ~ normal(x[obs_idx[k]], sigma_obs)
+    }
+}
+";
+    let model = compile_source(src, &reg, Some("markov_pass5_reserve")).expect("compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile_plan");
+    assert_eq!(plan.dynamic_block_eliminations.len(), 1);
+    assert_eq!(plan.dynamic_block_eliminations[0].vars[0].name, "x");
+    assert!(
+        !plan
+            .non_centerings
+            .iter()
+            .any(|nc| nc.centered_name == "drift"),
+        "Pass 5 must reserve Markov prior parameter `drift` referenced by certified DynamicBlock"
+    );
+    plan.replay_certificates()
+        .expect("certificates must replay cleanly");
+
+    let obs_idx: Vec<usize> = vec![0, 1, 2, 3, 6, 7, 8, 9];
+    let y: Vec<f64> = obs_idx.iter().map(|&t| 0.2 * (t as f64)).collect();
+    let data = BoundData::new()
+        .with_dim("T", 10)
+        .with_dim("Obs", obs_idx.len())
+        .with_indices("obs_idx", &obs_idx)
+        .with_reals("y", y);
+    let post = ReducedPosterior::bind(plan, &data).expect("bind");
+    let q = vec![0.1; post.layout().total_dim];
+    assert_fd_grad_parity(&post, &q, 1e-9, "markov_pass5_reserve");
+}

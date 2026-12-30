@@ -1345,6 +1345,7 @@ fn expr_plate_indices_subset(d: &Density<Constrained>, expr: ExprId, allowed_pla
 
 /// Checks that `expr` is strictly `Stage::Data` (`Bool`/`Int` typed, referencing no `state_vars`,
 /// no opaque calls, and no plate index outside `obs_plate`).
+#[allow(clippy::too_many_lines)]
 fn is_strictly_data_mask(d: &Density<Constrained>, expr: ExprId, obs_plate: DimId) -> bool {
     fn is_data_only(
         d: &Density<Constrained>,
@@ -1371,7 +1372,10 @@ fn is_strictly_data_mask(d: &Density<Constrained>, expr: ExprId, obs_plate: DimI
                 if d.state_vars.iter().any(|v| v.id == *vid) {
                     return false;
                 }
-                if d.data_vars.iter().any(|v| v.id == *vid) {
+                if d.data_vars
+                    .iter()
+                    .any(|v| v.id == *vid && matches!(v.ty.stage, Stage::Static | Stage::Data))
+                {
                     return true;
                 }
                 if visited_vars.contains(vid) {
@@ -1381,7 +1385,7 @@ fn is_strictly_data_mask(d: &Density<Constrained>, expr: ExprId, obs_plate: DimI
                 let ok = d
                     .deterministic_vars
                     .iter()
-                    .find(|v| v.id == *vid)
+                    .find(|v| v.id == *vid && matches!(v.ty.stage, Stage::Static | Stage::Data))
                     .and_then(|v| v.init)
                     .is_some_and(|init| is_data_only(d, init, obs_plate, visited_vars));
                 visited_vars.pop();
@@ -4943,9 +4947,11 @@ fn verify_dynamic_block(
                         return Err(CertError::LeakedVariableReference(ev_id));
                     }
                 }
-                if !is_strictly_data_mask(pre, mask_expr, odim) {
+                if !is_strictly_data_mask(pre, mask_expr, odim)
+                    || !dynamic_expr_is_scalar_in_plate(pre, mask_expr, Some(odim), 0)
+                {
                     return Err(CertError::InvalidObsFactor(
-                        "dynamic block missing_mask must be strictly Stage::Data (Bool/Int, no state_vars, no foreign plate indices)"
+                        "dynamic block missing_mask must be a scalar Stage::Data Bool/Int expression (no state_vars, no foreign plate indices)"
                             .into(),
                     ));
                 }
@@ -5334,6 +5340,12 @@ fn verify_dynamic_block(
         if factor_refs_var(post, marginal, ev_id) || expr_refs_var(post, w.reconstruct_expr, ev_id)
         {
             return Err(CertError::LeakedVariableReference(ev_id));
+        }
+    }
+    for &dv_id in &w.pruned_det_vars {
+        if factor_refs_var(post, marginal, dv_id) || expr_refs_var(post, w.reconstruct_expr, dv_id)
+        {
+            return Err(CertError::LeakedVariableReference(dv_id));
         }
     }
 
@@ -8902,11 +8914,153 @@ mod tests {
 
         // 5. Mutant: `is_non_centered = true` with `markov_prior` -> InvalidPriorFactor!
         {
-            let mut mw = valid_w;
+            let mut mw = valid_w.clone();
             mw.eliminated_vars[0].is_non_centered = true;
             assert!(matches!(
                 verify_certificate(&pre, &post, &seal(&pre, &post, mw)),
                 Err(CertError::InvalidPriorFactor(_))
+            ));
+        }
+
+        // 6. Mutant (P1 #2): forged `pruned_det_vars` drops a deterministic mask alias from
+        //    `post.deterministic_vars` and `scope` while leaving its `Ref` in both kernel calls
+        //    -> LeakedVariableReference(alias_id)!
+        {
+            let mut m_pre = pre.clone();
+            let alias_id = VarId(99);
+            m_pre.deterministic_vars.push(VarDecl {
+                id: alias_id,
+                name: "mask_alias".into(),
+                kind: VarKind::Deterministic,
+                ty: Ty {
+                    dtype: Dtype::Bool,
+                    dims: Vec::new(),
+                    support: Support::Real,
+                    stage: Stage::Data,
+                },
+                init: Some(miss_t),
+                span: sp,
+            });
+            let alias_ref = m_pre.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(alias_id),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            m_pre.factors[1].modifier = Some(DistModifier::Mi {
+                is_missing: alias_ref,
+            });
+
+            let mut m_post = m_pre.clone();
+            m_post.state_vars.retain(|v| v.id != x_var);
+            m_post.deterministic_vars.retain(|v| v.id != alias_id);
+            m_post.factors.clear();
+            let y_call_ref2 = m_post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(y_var),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let forged_args = vec![zero_r, sd_innov_ref, alias_ref, sd_obs_ref, y_call_ref2];
+            let forged_marg = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DYNAMIC_BLOCK_MARGINAL),
+                    args: forged_args.clone(),
+                },
+                sp,
+            );
+            let forged_recon = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DYNAMIC_BLOCK_RECONSTRUCT),
+                    args: forged_args,
+                },
+                sp,
+            );
+            m_post.factors.push(Factor {
+                id: FactorId(2),
+                plates: Vec::new(),
+                kind: FactorKind::Potential {
+                    expr: forged_marg,
+                    scope: vec![sigma_innov, sigma_obs, miss_var],
+                    role: PotentialRole::Raw,
+                },
+                modifier: None,
+                span: sp,
+            });
+            let mut mw = valid_w.clone();
+            mw.pruned_det_vars = vec![alias_id];
+            mw.obs_factors[0].missing_mask = Some(alias_ref);
+            mw.reconstruct_expr = forged_recon;
+            assert_eq!(
+                verify_certificate(&m_pre, &m_post, &seal(&m_pre, &m_post, mw)),
+                Err(CertError::LeakedVariableReference(alias_id))
+            );
+        }
+
+        // 7. Mutant (P2 #5): non-scalar unindexed vector `miss_ref` (`Bool[T]`) as `missing_mask`
+        //    -> InvalidObsFactor!
+        {
+            let mut m_pre = pre.clone();
+            m_pre.factors[1].modifier = Some(DistModifier::Mi {
+                is_missing: miss_ref,
+            });
+            let mut m_post = m_pre.clone();
+            m_post.state_vars.retain(|v| v.id != x_var);
+            m_post.factors.clear();
+            let y_call_ref2 = m_post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(y_var),
+                    dims: Vec::new(),
+                },
+                sp,
+            );
+            let args2 = vec![zero_r, sd_innov_ref, miss_ref, sd_obs_ref, y_call_ref2];
+            let marg2 = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DYNAMIC_BLOCK_MARGINAL),
+                    args: args2.clone(),
+                },
+                sp,
+            );
+            let recon2 = m_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(KERNEL_DYNAMIC_BLOCK_RECONSTRUCT),
+                    args: args2,
+                },
+                sp,
+            );
+            m_post.factors.push(Factor {
+                id: FactorId(2),
+                plates: Vec::new(),
+                kind: FactorKind::Potential {
+                    expr: marg2,
+                    scope: vec![sigma_innov, sigma_obs, miss_var],
+                    role: PotentialRole::Raw,
+                },
+                modifier: None,
+                span: sp,
+            });
+            let mut mw = valid_w.clone();
+            mw.obs_factors[0].missing_mask = Some(miss_ref);
+            mw.reconstruct_expr = recon2;
+            assert!(matches!(
+                verify_certificate(&m_pre, &m_post, &seal(&m_pre, &m_post, mw)),
+                Err(CertError::InvalidObsFactor(_))
+            ));
+        }
+
+        // 8. Mutant (P2 #5): `Stage::Param` variable in `data_vars` referenced by `missing_mask`
+        //    -> InvalidObsFactor!
+        {
+            let mut m_pre = pre.clone();
+            let mut m_post = post.clone();
+            m_pre.data_vars[1].ty.stage = Stage::Param;
+            m_post.data_vars[1].ty.stage = Stage::Param;
+            assert!(matches!(
+                verify_certificate(&m_pre, &m_post, &seal(&m_pre, &m_post, valid_w)),
+                Err(CertError::InvalidObsFactor(_))
             ));
         }
     }

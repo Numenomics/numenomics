@@ -818,6 +818,47 @@ fn compile_with_passes(
                 &gp.rewrite.explain.spans,
             );
         }
+        // Reserve Markov prior parameter and missing-mask dependencies of certified `DynamicBlock`
+        // calls in Pass 5 (non-Markov observation scale funnels such as `eta_s` in
+        // `gdsem_heteroscedastic` remain eligible for Pass 5 non-centering because
+        // `lower_density.rs` lowers them through `LowerCtx::lower_expr` after `det_topo_order`).
+        for db in &dynamic_block_eliminations {
+            let mut db_refs = Vec::new();
+            for v in &db.vars {
+                if let Some(mp) = &v.markov_prior {
+                    collect_expr_vars(&current, mp.init_mean, &mut db_refs);
+                    if let Some(drift) = mp.step_drift {
+                        collect_expr_vars(&current, drift, &mut db_refs);
+                    }
+                    if let Some(coef) = mp.step_coef {
+                        collect_expr_vars(&current, coef, &mut db_refs);
+                    }
+                    collect_expr_vars(&current, v.prior_sd, &mut db_refs);
+                }
+            }
+            for o in &db.obs_factors {
+                if let Some(mask) = o.missing_mask {
+                    collect_expr_vars(&current, mask, &mut db_refs);
+                }
+            }
+            if !db_refs.is_empty() {
+                let names = db
+                    .vars
+                    .iter()
+                    .map(|v| v.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let owner = format!("Pass 4 dynamic block `[{names}]`");
+                reserve_nc_vars(
+                    &current,
+                    &db_refs,
+                    &mut nc_done,
+                    &mut decisions,
+                    &owner,
+                    &db.rewrite.explain.spans,
+                );
+            }
+        }
         while let Some(nc) = non_center_one_with_reserved(&current, &nc_done, &reserved_names)? {
             opts.admit(&nc.rewrite, &nc.certificate)?;
             nc_done.push(nc.non_centered_var);
