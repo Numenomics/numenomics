@@ -25,6 +25,7 @@ All notable changes to Numenomics are documented in this file.
 - Eliminate `vmath`/`program.rs` `vzeroupper` thrashing, zero-alloc HMM/TCE hot paths, and bitwise RK45 target-identity gate (`#350`).
 - AVX2 `vmath::{ln1p, log1p_sq, lgamma, digamma}`, overflow-free `Log1pSq`/`Log1pSqDiv`, Beta complement hoisting, LogNormal QR, and stack-buffered `chol_corr_vjp` (`2.5–55×`, `#354`, `pudding#187`).
 - Ranged lane-masked plated `select()` lowering, `ModelGraph::compile_density()` zero-fallback path, `O(N^2)` bind fixes, and unified IEEE-754 signed-zero parity (`4.9–11.3×` Cascade, `#355`, `pudding#187`).
+- Upgraded `[profile.dist]` to fat LTO (`lto = "fat"`, `codegen-units = 1`, `opt-level = 3`, `strip = "symbols"`, `panic = "unwind"`) across native release archives and PyPI wheels (`maturin --profile dist`).
 
 ### Exact Structural Collapses & Stan Compatibility
 - Lean-backed `DynamicBlock` sparse Gaussian marginalization and Takahashi VJP (`#324`).
