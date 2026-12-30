@@ -2662,17 +2662,20 @@ fn fit_cox_recalibration(
     let ll_null = log_lik_raw(0.0, 1.0);
     let sum_m = draws.iter().filter(|d| d.true_model_is_m1).count();
 
-    // Constant-predictor edge case (e.g. identical models with log_bf == 0): slope is
-    // unidentifiable, so fit the exact 1-df intercept MLE with beta fixed at 1.0.
-    if max_abs_dev <= 0.0 {
+    // Constant-predictor edge case (e.g. identical models with log_bf == 0): check directly
+    // against `first_eta` so 1-ULP rounding in `sum(etas) / N` (e.g. N = 500, p = 0.25) never
+    // tricks a constant predictor into a 2-df fit.
+    let first_eta = etas[0];
+    let is_constant = etas.iter().all(|&e| (e - first_eta).abs() <= 0.0) || max_abs_dev <= 0.0;
+    if is_constant {
         let (alpha_hat, ll_mle) = if sum_m == 0 {
-            (-40.0 - mean_eta, 0.0)
+            (-40.0 - first_eta, 0.0)
         } else if sum_m == n_draws {
-            (40.0 - mean_eta, 0.0)
+            (40.0 - first_eta, 0.0)
         } else {
             #[allow(clippy::cast_precision_loss)]
             let emp = sum_m as f64 / n_f;
-            let a_hat = emp.ln() - (1.0 - emp).ln() - mean_eta;
+            let a_hat = emp.ln() - (1.0 - emp).ln() - first_eta;
             (a_hat, log_lik_raw(a_hat, 1.0))
         };
         let lrt = (2.0 * (ll_mle - ll_null)).max(0.0);
@@ -3558,5 +3561,32 @@ model pass1_and_4[G](y: real[G], z: real) {
                 report.calibration_slope
             );
         }
+
+        // Astra R3 catch: constant predictor N = 500, p = 0.25 (all eta == -ln(3)) has 1-ULP
+        // rounding in `sum(eta) / N`, yet must take the exact 1-df intercept-only Cox fit.
+        let const_cfg = BayesFactorSbcConfig {
+            n_sims: 500,
+            prior_prob_m1: 0.25,
+            alpha: 0.01,
+            ..BayesFactorSbcConfig::default()
+        };
+        let const_draws: Vec<BayesFactorSimDraw> = (0..500)
+            .map(|i| BayesFactorSimDraw::from_log_z(i < 140, 0.0, 0.0, 0.25))
+            .collect();
+        let const_rep = evaluate_bayes_factor_calibration("m0", "m1", &const_draws, &const_cfg)
+            .expect("constant p=0.25 Cox fit");
+        let expected_1df_p = gamma_q(0.5, 0.5 * const_rep.cox_lrt_stat);
+        assert!(const_rep.cox_converged);
+        assert!(
+            (const_rep.calibration_slope - 1.0).abs() < 1e-12,
+            "expected 1-df fixed slope 1.0, got {}",
+            const_rep.calibration_slope
+        );
+        assert!(
+            const_rep.cox_lrt_stat > 1.0 && (const_rep.cox_lrt_p - expected_1df_p).abs() < 1e-12,
+            "expected exact 1-df chi2 p-value {expected_1df_p}, got {} (LRT={})",
+            const_rep.cox_lrt_p,
+            const_rep.cox_lrt_stat
+        );
     }
 }
