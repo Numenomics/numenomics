@@ -1236,7 +1236,10 @@ model ln_qr[N](x: real[N], y: real[N]) {
         )
         .expect("bind bad");
         let mut ev_bad = post_bad.evaluator();
-        assert!(matches!(ev_bad.value_grad(&q, &mut g), Outcome::OutsideSupport));
+        assert!(matches!(
+            ev_bad.value_grad(&q, &mut g),
+            Outcome::OutsideSupport
+        ));
     }
 
     // 2. BinomialLogit regression (`N = 100`): direct `IrFactorKind::BinomialLogit` unlocks
@@ -1522,7 +1525,9 @@ fn beta_complement_sum_hoisting_and_extreme_logit_parity() {
     let reg = ModuleRegistry::new();
     let n = 64_usize;
     let x: Vec<f64> = (0..n).map(|i| (i as f64 - 32.0) * 0.05).collect();
-    let y: Vec<f64> = (0..n).map(|i| 0.1 + 0.8 * ((i as f64 + 0.5) / n as f64)).collect();
+    let y: Vec<f64> = (0..n)
+        .map(|i| 0.1 + 0.8 * ((i as f64 + 0.5) / n as f64))
+        .collect();
     let src = r"
 model beta_prop[N](x: real[N], y: real[N]) {
     alpha ~ normal(0.0, 2.0)

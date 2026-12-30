@@ -2032,9 +2032,9 @@ pub fn log1p_sq_inlined(x: &[f64], out: &mut [f64]) {
 #[inline]
 unsafe fn log1p_sq_avx2(x: *const f64, out: *mut f64, n: usize) {
     use core::arch::x86_64::{
-        _CMP_EQ_OQ, _CMP_LT_OQ, _mm256_add_pd, _mm256_and_pd, _mm256_blendv_pd, _mm256_castsi256_pd,
-        _mm256_cmp_pd, _mm256_div_pd, _mm256_loadu_pd, _mm256_movemask_pd, _mm256_mul_pd,
-        _mm256_set1_epi64x, _mm256_set1_pd, _mm256_storeu_pd, _mm256_sub_pd,
+        _CMP_EQ_OQ, _CMP_LT_OQ, _mm256_add_pd, _mm256_and_pd, _mm256_blendv_pd,
+        _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_div_pd, _mm256_loadu_pd, _mm256_movemask_pd,
+        _mm256_mul_pd, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_storeu_pd, _mm256_sub_pd,
     };
     let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFF_u64.cast_signed()));
     let one = _mm256_set1_pd(1.0);
@@ -4585,7 +4585,11 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::cast_precision_loss, clippy::similar_names, clippy::too_many_lines)]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::similar_names,
+        clippy::too_many_lines
+    )]
     fn ln1p_log1p_sq_lgamma_digamma_avx2_and_fused_grad_parity() {
         for n in [0_usize, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17] {
             let xs_ln1p: Vec<f64> = (0..n).map(|i| -0.45 + (i as f64) * 0.67).collect();
@@ -4623,7 +4627,13 @@ mod tests {
             #[cfg(all(target_arch = "x86_64", not(miri)))]
             if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
                 let g: Vec<f64> = (0..n)
-                    .map(|i| if i % 3 == 0 { 0.0 } else { -1.25 + 0.4 * (i as f64) })
+                    .map(|i| {
+                        if i % 3 == 0 {
+                            0.0
+                        } else {
+                            -1.25 + 0.4 * (i as f64)
+                        }
+                    })
                     .collect();
                 let mut x_mixed = xs_pos.clone();
                 for i in (0..n).step_by(3) {
