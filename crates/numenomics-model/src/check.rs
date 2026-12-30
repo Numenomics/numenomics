@@ -1713,7 +1713,7 @@ impl<'a> Checker<'a> {
         span: SourceSpan,
         active_plates: &[DimId],
     ) -> Ty {
-        let (args, steps) = args.split_at(family.arity().min(args.len()));
+        let (args, steps) = args.split_at(family.rng_arity().min(args.len()));
         for &a in args {
             self.infer_expr(a, active_plates, false);
         }
@@ -1731,13 +1731,13 @@ impl<'a> Checker<'a> {
             });
             n_args += usize::from(!is_step);
         }
-        if n_args != family.arity() {
+        if n_args != family.rng_arity() {
             self.err(
                 CheckErrorKind::InvalidDist,
                 span,
                 format!(
                     "`{kernel}` expects {} argument(s), got {n_args}",
-                    family.arity()
+                    family.rng_arity()
                 ),
             );
         }

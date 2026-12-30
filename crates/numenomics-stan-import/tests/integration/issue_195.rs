@@ -93,7 +93,10 @@ fn schools_cp_orders_priors_by_dependency() {
     assert!(at("tau: positive ~") < at("mu ~"));
     assert!(at("mu ~") < at("theta[i] ~"));
     assert!(at("theta[i] ~") < at("observe y[i] ~"));
-    assert!(warns(&imported, "`yrep` is omitted"));
+    assert!(
+        num.contains("emit yrep = normal_rng(theta, sigma)"),
+        "expected declarative `emit yrep = normal_rng(theta, sigma)` in\n{num}"
+    );
 
     let (y, sigma) = ([28.0, 8.0, -3.0], [15.0, 10.0, 16.0]);
     let data = DataEnv::new()

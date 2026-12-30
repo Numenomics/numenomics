@@ -2620,12 +2620,12 @@ impl<'a> Lowerer<'a> {
 
         // Generated-quantity random draws: `<dist>_rng(args...)` (legal inside `emit`)
         if let Some(family) = name.strip_suffix("_rng").and_then(DistFamily::from_name) {
-            if args.len() != family.arity() {
+            if args.len() != family.rng_arity() {
                 return Err(LowerError {
                     span,
                     message: format!(
                         "`{name}` expects {} argument(s), got {}",
-                        family.arity(),
+                        family.rng_arity(),
                         args.len()
                     ),
                 });

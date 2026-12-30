@@ -287,9 +287,21 @@ impl PriorPredictive {
                 // Refresh deterministics that may depend on previously sampled latents.
                 try_eval_deterministics(model, &mut env);
 
-                let mut arg_tensors = Vec::with_capacity(args.len());
+                let mut arg_tensors = Vec::with_capacity(args.len() + 1);
                 for &aid in args {
                     arg_tensors.push(env.eval_expr(aid).map_err(outcome_to_string)?);
+                }
+                if !latent
+                    && matches!(
+                        *family,
+                        DistFamily::Multinomial
+                            | DistFamily::MultinomialLogit
+                            | DistFamily::DirichletMultinomial
+                    )
+                    && let Some(total_n) =
+                        observed_multinomial_total(&var.name, &indices, &data.ints, &data.reals)
+                {
+                    arg_tensors.push(Tensor::scalar(Scalar::Real(total_n)));
                 }
 
                 if latent {
@@ -1279,7 +1291,7 @@ impl<'a> EffectEnv<'a> {
         let model = self.ctx.model();
         self.ctx
             .eval_expr_with_kernel(expr_id, |call_id, kernel, args, plate_indices, site| {
-                let arity = rng_family(kernel)?.arity().min(args.len());
+                let arity = rng_family(kernel)?.rng_arity().min(args.len());
                 let step_key = plate_step_key(&own_scan_steps(model, call_id, plate_indices));
                 Some(eval_rng_call(
                     call_id,
@@ -1362,10 +1374,10 @@ fn eval_rng_call(
             "`{kernel}` is only available in `emit` generated quantities"
         ))
     })?;
-    if args.len() != family.arity() {
+    if args.len() != family.rng_arity() {
         return Err(fault(format!(
             "`{kernel}` expects {} argument(s), got {}",
-            family.arity(),
+            family.rng_arity(),
             args.len()
         )));
     }
@@ -1380,15 +1392,24 @@ fn eval_rng_call(
     if family.event_rank() > 0
         || matches!(
             family,
-            DistFamily::Categorical | DistFamily::CategoricalLogit | DistFamily::OrderedLogistic
+            DistFamily::Categorical
+                | DistFamily::CategoricalLogit
+                | DistFamily::OrderedLogistic
+                | DistFamily::OrderedProbit
+                | DistFamily::OrderedSratio
+                | DistFamily::OrderedCratio
+                | DistFamily::OrderedAcat
         )
     {
         let draw = sample_dist_with_redraw(family, args, None, &mut rng, site)
             .map_err(|e| fault(e.into_message()))?;
         return Ok(if family.event_rank() == 0 {
             Tensor::from_f64(Vec::new(), Vec::new(), &draw)
+        } else if family.event_rank() == 2 {
+            let dim = draw.len().isqrt();
+            Tensor::from_f64(Vec::new(), vec![dim, dim], &draw)
         } else {
-            let dims = args.iter().rev().find_map(|a| a.dims.first().copied());
+            let dims = args.iter().find_map(|a| a.dims.first().copied());
             Tensor::from_f64(dims.into_iter().collect(), vec![draw.len()], &draw)
         });
     }
@@ -1481,6 +1502,41 @@ fn bind_data_var(
 /// Family sampled by a `<family>_rng` generated-quantity kernel name.
 pub(crate) fn rng_family(kernel: &str) -> Option<DistFamily> {
     DistFamily::from_name(kernel.strip_suffix("_rng")?)
+}
+
+/// Sums observed counts for a multinomial / Dirichlet-multinomial event from caller-supplied
+/// data arrays so PPC and template-backed prior predictive simulation preserve each event's
+/// total trial count `N`.
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn observed_multinomial_total(
+    var_name: &str,
+    indices: &[usize],
+    ints: &BTreeMap<String, Vec<i64>>,
+    reals: &BTreeMap<String, Vec<f64>>,
+) -> Option<f64> {
+    if let Some(raw) = ints.get(var_name) {
+        let mut sum = 0.0_f64;
+        for &idx in indices {
+            let v = *raw.get(idx)?;
+            if v < 0 {
+                return None;
+            }
+            sum += v as f64;
+        }
+        return Some(sum);
+    }
+    if let Some(raw) = reals.get(var_name) {
+        let mut sum = 0.0_f64;
+        for &idx in indices {
+            let v = *raw.get(idx)?;
+            if !v.is_finite() || v < 0.0 || v.fract() != 0.0 {
+                return None;
+            }
+            sum += v;
+        }
+        return Some(sum);
+    }
+    None
 }
 
 /// Converts a reconstructed draw into named constrained parameters, moving finite-support

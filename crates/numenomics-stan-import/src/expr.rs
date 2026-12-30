@@ -1413,6 +1413,11 @@ impl Expr {
         self.map_children(&mut |child| child.replace_plates(with))
     }
 
+    /// Whether this expression contains any `<family>_rng(...)` generated-quantity draw.
+    pub(crate) fn has_rng(&self) -> bool {
+        self.any(&|n| matches!(n, Node::Call(name, _) if name.ends_with("_rng")))
+    }
+
     /// Rewrites every loop-assigned container that is used whole as a vector
     /// expression (or a `scan_all` comprehension when elementwise lifting does
     /// not apply, e.g. loop-built `lps` vectors for `log_sum_exp`).
@@ -1428,41 +1433,38 @@ impl Expr {
                 {
                     return Ok(Self::new(lifted.node, ty));
                 }
-                if (body.ty.is_scalar() || (body.ty.rank() == 1 && !body.depends_on_param()))
-                    && !body.any(&|n| {
-                        matches!(n, Node::Flat(_) | Node::Cholesky(_) | Node::Comp { .. })
-                    })
-                {
-                    let clean_var = var.var.replace('#', "_c");
-                    let clean_plate = Plate {
-                        var: clean_var.clone(),
-                        dim: var.dim.clone(),
-                    };
-                    let renamed =
-                        body.replace_plates(&[(var.clone(), Self::plate(&clean_plate))])?;
-                    let init = if renamed.ty.is_scalar() {
-                        if renamed.ty.scalar == Scalar::Int {
-                            Self::int(0)
-                        } else {
-                            Self::real(0.0)
-                        }
-                    } else {
-                        Self::fill(Self::real(0.0), renamed.ty.clone())
-                    };
-                    return Ok(Self::new(
-                        Node::Scan {
-                            plate: clean_plate,
-                            init: Box::new(init),
-                            carry: format!("s_{clean_var}"),
-                            step: Box::new(renamed),
-                            select_init: false,
-                        },
-                        ty,
-                    ));
-                }
-                return Err(not_liftable());
-            } else if body.ty.is_scalar() {
+            } else if body.ty.is_scalar() && !body.has_rng() {
                 return Ok(Self::fill(body, ty));
+            }
+            if (body.ty.is_scalar() || (body.ty.rank() == 1 && !body.depends_on_param()))
+                && !body
+                    .any(&|n| matches!(n, Node::Flat(_) | Node::Cholesky(_) | Node::Comp { .. }))
+            {
+                let clean_var = var.var.replace('#', "_c");
+                let clean_plate = Plate {
+                    var: clean_var.clone(),
+                    dim: var.dim.clone(),
+                };
+                let renamed = body.replace_plates(&[(var.clone(), Self::plate(&clean_plate))])?;
+                let init = if renamed.ty.is_scalar() {
+                    if renamed.ty.scalar == Scalar::Int {
+                        Self::int(0)
+                    } else {
+                        Self::real(0.0)
+                    }
+                } else {
+                    Self::fill(Self::real(0.0), renamed.ty.clone())
+                };
+                return Ok(Self::new(
+                    Node::Scan {
+                        plate: clean_plate,
+                        init: Box::new(init),
+                        carry: format!("s_{clean_var}"),
+                        step: Box::new(renamed),
+                        select_init: false,
+                    },
+                    ty,
+                ));
             }
             return Err(not_liftable());
         }
@@ -1553,6 +1555,11 @@ impl Expr {
             Node::Neg(_) | Node::Not(_) | Node::Bin(..) | Node::Map(..) if self.ty.is_scalar() => {
                 return Ok(Self::new(self.map_children(&mut |c| c.lift(var))?.node, ty));
             }
+            Node::Call(op, args) if self.ty.is_scalar() && is_vectorizable_rng(op) => {
+                let lifted_args: Vec<Self> =
+                    args.into_iter().map(|c| c.lift(var)).collect::<Res<_>>()?;
+                Node::Call(op, lifted_args)
+            }
             Node::MatMul { lhs, rhs, .. } if self.ty.is_scalar() => {
                 let (varying, fixed) = match (lhs.mentions(&var.var), rhs.mentions(&var.var)) {
                     (true, false) => (lhs, rhs),
@@ -1576,6 +1583,28 @@ fn not_liftable() -> Refusal {
         "whole use of a loop-assigned container",
         "its elements have no vectorized `.num` form; use the container element by element, or write it as one vector expression",
     )
+}
+
+/// Whether a `<family>_rng` call takes only scalar arguments and evaluates elementwise in
+/// `.num`'s `eval_rng_call` over a shared 1D vector dimension (avoiding unnecessary `scan_all`).
+fn is_vectorizable_rng(name: &str) -> bool {
+    let Some(base) = name.strip_suffix("_rng") else {
+        return false;
+    };
+    let Some(family) = numenomics_model::DistFamily::from_name(base) else {
+        return false;
+    };
+    family.event_rank() == 0
+        && !matches!(
+            family,
+            numenomics_model::DistFamily::Categorical
+                | numenomics_model::DistFamily::CategoricalLogit
+                | numenomics_model::DistFamily::OrderedLogistic
+                | numenomics_model::DistFamily::OrderedProbit
+                | numenomics_model::DistFamily::OrderedSratio
+                | numenomics_model::DistFamily::OrderedCratio
+                | numenomics_model::DistFamily::OrderedAcat
+        )
 }
 
 fn same_dim(a: &Dim, b: &Dim) -> Res<()> {
