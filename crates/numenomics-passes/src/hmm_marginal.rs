@@ -177,10 +177,17 @@ pub fn eliminate_hmm_marginal(
             },
             span,
         );
+        let obs_ref = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(obs_var),
+                dims: Vec::new(),
+            },
+            span,
+        );
         let marg_expr = post.exprs.push(
             ExprKind::Call {
                 kernel: KernelId::new(RULE_HMM_MARGINAL),
-                args: vec![pi_ref, trans_ref, mu_ref, sigma_ref],
+                args: vec![pi_ref, trans_ref, mu_ref, sigma_ref, obs_ref],
             },
             span,
         );
@@ -189,6 +196,7 @@ pub fn eliminate_hmm_marginal(
             trans_var,
             emission_mu_var,
             emission_sigma_var,
+            obs_var,
         ];
         scope.sort_unstable();
         scope.dedup();
@@ -214,6 +222,7 @@ pub fn eliminate_hmm_marginal(
             trans_var,
             emission_mu_var,
             emission_sigma_var,
+            obs_var,
             marginal_factor: next_factor_id,
         };
 
@@ -492,7 +501,10 @@ fn extract_data_plate_gather(d: &Density<Constrained>, expr: ExprId, dim: DimId)
         return None;
     }
     let vid = extract_var_ref(d, source)?;
-    d.data_vars.iter().any(|v| v.id == vid).then_some(vid)
+    d.data_vars
+        .iter()
+        .any(|v| v.id == vid && v.ty.dtype == Dtype::Real && v.ty.dims == [dim])
+        .then_some(vid)
 }
 
 fn is_plate_gather(d: &Density<Constrained>, expr: ExprId, var: VarId, dim: DimId) -> bool {

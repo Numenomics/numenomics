@@ -12,6 +12,7 @@ mod hmm_marginal;
 mod ieee754_ref_matrix;
 mod issue_216;
 mod issue_241;
+mod issue_328;
 mod pass4_multi_obs_masked;
 mod pass4_noncentered;
 mod pass4_soundness;

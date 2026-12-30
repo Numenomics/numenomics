@@ -318,21 +318,23 @@ impl CompiledPlan {
         Ok(steps)
     }
 
-    /// Validates every executable Pass 4 wrapper field (1D centered, 1D non-centered, MV centered,
-    /// and MV non-centered — including non-centered conditional reconstruction kernel metadata)
-    /// against its certified witness and step pre-density.
+    /// Validates every executable Pass 3 HMM and Pass 4 wrapper field (HMM forward/FFBS, 1D
+    /// centered, 1D non-centered, multi-obs, MV centered, MV non-centered, dense GP, and dynamic
+    /// block — including conditional reconstruction kernel metadata) against its certified witness
+    /// and step pre-density.
     ///
     /// Called by both [`Self::replay_certificates`] and [`crate::runtime::ReducedPosterior::bind`]
     /// so untrusted wrapper tampering can never bypass certified witnesses.
     ///
     /// # Errors
-    /// Returns [`CertError`] if any Pass 4 wrapper diverges from its certified witness.
+    /// Returns [`CertError`] if any Pass 3 or Pass 4 wrapper diverges from its certified witness.
     pub fn verify_pass4_wrappers(&self) -> Result<(), CertError> {
         let mut step_pre = &self.pre_density;
         for fp in &self.fp_stabilizations {
             step_pre = &fp.rewrite.post;
         }
         for hmm in &self.hmm_marginals {
+            verify_hmm_wrapper_matches_cert(step_pre, hmm)?;
             step_pre = &hmm.rewrite.post;
         }
         for elim in &self.eliminations {
@@ -854,6 +856,92 @@ fn expected_obs_dim_and_map<'a>(
             Some(lookup_var_name(step_pre, index_map_var)?),
         )),
     }
+}
+
+fn verify_hmm_wrapper_matches_cert(
+    step_pre: &Density<Constrained>,
+    hmm: &HmmMarginalElimination,
+) -> Result<(), CertError> {
+    let CertWitness::HmmMarginal(w) = &hmm.certificate.witness else {
+        return Err(CertError::InvalidHmmMarginal(format!(
+            "HmmMarginalElimination `{}` does not carry an HmmMarginalWitness",
+            hmm.discrete_name
+        )));
+    };
+    let miss = |field: &str| {
+        CertError::InvalidHmmMarginal(format!("{field} missing from step pre-density"))
+    };
+    let discrete_name = lookup_var_name(step_pre, w.discrete_var).ok_or_else(|| {
+        CertError::InvalidEliminatedVar(w.discrete_var, "missing from step pre-density".into())
+    })?;
+    let time_dim_name = lookup_dim_name(step_pre, w.time_dim).ok_or_else(|| miss("time_dim"))?;
+    let state_dim_name = lookup_dim_name(step_pre, w.state_dim).ok_or_else(|| miss("state_dim"))?;
+    let init_probs_name =
+        lookup_var_name(step_pre, w.init_probs_var).ok_or_else(|| miss("init_probs_var"))?;
+    let trans_name = lookup_var_name(step_pre, w.trans_var).ok_or_else(|| miss("trans_var"))?;
+    let emission_mu_name =
+        lookup_var_name(step_pre, w.emission_mu_var).ok_or_else(|| miss("emission_mu_var"))?;
+    let sigma_decl = step_pre
+        .state_vars
+        .iter()
+        .chain(&step_pre.data_vars)
+        .find(|v| v.id == w.emission_sigma_var)
+        .ok_or_else(|| miss("emission_sigma_var"))?;
+    let emission_sigma_per_state = if sigma_decl.ty.dims.is_empty() {
+        false
+    } else if sigma_decl.ty.dims == [w.state_dim] {
+        true
+    } else {
+        return Err(CertError::InvalidHmmMarginal(
+            "emission_sigma_var dims do not match scalar or [state_dim]".into(),
+        ));
+    };
+    let obs_var_name = step_pre
+        .data_vars
+        .iter()
+        .find(|v| v.id == w.obs_var)
+        .map(|v| v.name.as_str())
+        .ok_or_else(|| miss("obs_var in data_vars"))?;
+    if hmm.discrete_var != w.discrete_var
+        || hmm.discrete_name != discrete_name
+        || hmm.time_dim != w.time_dim
+        || hmm.time_dim_name != time_dim_name
+        || hmm.state_dim != w.state_dim
+        || hmm.state_dim_name != state_dim_name
+        || hmm.init_probs_var != w.init_probs_var
+        || hmm.init_probs_name != init_probs_name
+        || hmm.trans_var != w.trans_var
+        || hmm.trans_name != trans_name
+        || hmm.emission_mu_var != w.emission_mu_var
+        || hmm.emission_mu_name != emission_mu_name
+        || hmm.emission_sigma_var != w.emission_sigma_var
+        || hmm.emission_sigma_name != sigma_decl.name
+        || hmm.emission_sigma_per_state != emission_sigma_per_state
+        || hmm.obs_var != w.obs_var
+        || hmm.obs_var_name != obs_var_name
+    {
+        return Err(CertError::InvalidHmmMarginal(format!(
+            "HmmMarginalElimination `{}` wrapper fields diverge from certified HmmMarginalWitness",
+            hmm.discrete_name
+        )));
+    }
+    let recon_ok = matches!(
+        &hmm.rewrite.reconstruct.kind,
+        KernelKind::ForwardBackward {
+            seq_dim,
+            state_dim,
+            eliminated,
+        } if *seq_dim == w.time_dim
+            && *state_dim == w.state_dim
+            && *eliminated == w.discrete_var
+    );
+    if !recon_ok {
+        return Err(CertError::InvalidPostFactors(format!(
+            "HmmMarginalElimination `{}` reconstruction kernel diverges from certified HMM witness",
+            hmm.discrete_name
+        )));
+    }
+    Ok(())
 }
 
 fn verify_block_diag_wrapper_matches_cert(
