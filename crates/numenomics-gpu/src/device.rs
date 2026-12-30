@@ -76,6 +76,13 @@ pub enum GpuError {
         /// Diagnostic message from `wgpu`.
         message: String,
     },
+    /// All importance or incremental log-weights are non-finite (`-inf`, `+inf`, or `NaN`),
+    /// leaving a non-finite log-sum-exp (particle or block weight extinction).
+    #[error("weight extinction: {detail}")]
+    WeightExtinction {
+        /// Human-readable description of the stage or block where extinction occurred.
+        detail: String,
+    },
 }
 
 /// Controls whether `bf16` arithmetic requires native GPU hardware support

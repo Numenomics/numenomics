@@ -4042,6 +4042,9 @@ fn relative_cess(log_potential: &[f64], delta_beta: f64) -> f64 {
     } else {
         max2
     };
+    if !lse1.is_finite() || !lse2.is_finite() {
+        return 0.0;
+    }
     // CESS / N = (sum w_i)^2 / (N * sum w_i^2) = exp(2*lse1 - lse2 - ln(N))
     (2.0 * lse1 - lse2 - n_f.ln()).exp().clamp(0.0, 1.0)
 }
@@ -4068,7 +4071,9 @@ fn choose_delta_beta(log_potential: &[f64], beta: f64, target_frac: f64) -> f64 
 /// Execute GPU-style Waste-Free Tempered SMC in coalesced SoA layout.
 ///
 /// # Errors
-/// Returns [`GpuError`] if configuration shapes or parameters are invalid.
+/// Returns [`GpuError`] if configuration shapes or parameters are invalid, or
+/// [`GpuError::WeightExtinction`] if a tempering stage produces a non-finite log-sum-exp
+/// across particle incremental weights (e.g. all `-inf` or any `NaN` / `+inf`).
 #[allow(
     clippy::too_many_lines,
     clippy::cast_precision_loss,
@@ -4188,6 +4193,13 @@ pub fn run_waste_free_tempered_smc_soa<T: SoaTarget>(
             log_w[p] = actual_db * log_pot[p];
         }
         let lse = log_sum_exp(&log_w);
+        if !lse.is_finite() {
+            return Err(GpuError::WeightExtinction {
+                detail: format!(
+                    "waste-free tempered SMC stage {stage} (beta={next_beta:.6}): non-finite log-sum-exp ({lse}) across {n} particles"
+                ),
+            });
+        }
         log_z_hat += lse - (n as f64).ln();
 
         // Normalized CDF for systematic resampling of M ancestors.
@@ -4386,7 +4398,9 @@ struct BlockSummary {
 /// `eval_block_logp(block_idx, candidate_flat_idx, proposals_soa)` returns `log p_i(x_{i,k})`.
 ///
 /// # Errors
-/// Returns [`GpuError`] on invalid shapes or parameters.
+/// Returns [`GpuError`] on invalid shapes or parameters, or [`GpuError::WeightExtinction`]
+/// if any block's candidate log-weights have a non-finite log-sum-exp (e.g. all `-inf` or
+/// any `NaN` / `+inf`).
 #[allow(
     clippy::too_many_lines,
     clippy::cast_precision_loss,
@@ -4485,12 +4499,19 @@ where
     // 3. Per-block log Z_hat_i, ESS, categorical resampling, and Rao-Blackwellized moments.
     let is_conditional = conditional_states.is_some();
     let resamp_key = Philox4x32::derive_phase_key(config.seed, PhaseDomain::Resampling);
-    let block_summaries: Vec<BlockSummary> = (0..n)
+    let block_summaries: Vec<Result<BlockSummary, GpuError>> = (0..n)
         .into_par_iter()
         .map(|block_i| {
             let base = block_i * k;
             let lw = &log_weights[base..base + k];
             let lse = log_sum_exp(lw);
+            if !lse.is_finite() {
+                return Err(GpuError::WeightExtinction {
+                    detail: format!(
+                        "batched block CSIR block {block_i}: non-finite log-sum-exp ({lse}) across {k} candidates"
+                    ),
+                });
+            }
             // In conditional mode (incumbent at slot 0), unbiased block evidence averages
             // strictly over the K - 1 fresh candidate weights (slots 1..K); categorical
             // transition resampling and Rao-Blackwellized moments still use all K candidates.
@@ -4539,15 +4560,18 @@ where
                 rb_mu[coord] = mu;
                 rb_var[coord] = var;
             }
-            BlockSummary {
+            Ok(BlockSummary {
                 log_z,
                 chosen,
                 ess,
                 rb_mu,
                 rb_var,
-            }
+            })
         })
         .collect();
+    let block_summaries: Vec<BlockSummary> = block_summaries
+        .into_iter()
+        .collect::<Result<Vec<_>, GpuError>>()?;
 
     let mut resampled_draws = SoaParticleBuffer::with_default_align(d, n)?;
     let mut rb_means = SoaParticleBuffer::with_default_align(d, n)?;
@@ -6071,5 +6095,227 @@ mod row_mhmc_soa_tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod weight_extinction_tests {
+    use super::*;
+
+    struct ConstantLogpTarget {
+        dim: usize,
+        logp: f64,
+    }
+
+    impl SoaTarget for ConstantLogpTarget {
+        fn dim(&self) -> usize {
+            self.dim
+        }
+
+        fn eval_soa(
+            &self,
+            q: &SoaParticleBuffer,
+            logp_out: &mut [f64],
+            grad_out: &mut SoaParticleBuffer,
+        ) {
+            logp_out[..q.n_particles()].fill(self.logp);
+            grad_out.raw_slice_mut().fill(0.0);
+        }
+    }
+
+    struct SingleBadParticleTarget {
+        dim: usize,
+        bad_particle: usize,
+        bad_logp: f64,
+    }
+
+    impl SoaTarget for SingleBadParticleTarget {
+        fn dim(&self) -> usize {
+            self.dim
+        }
+
+        fn eval_soa(
+            &self,
+            q: &SoaParticleBuffer,
+            logp_out: &mut [f64],
+            grad_out: &mut SoaParticleBuffer,
+        ) {
+            let n = q.n_particles();
+            for (p, lp_slot) in logp_out.iter_mut().enumerate().take(n) {
+                if p == self.bad_particle {
+                    *lp_slot = self.bad_logp;
+                } else {
+                    let mut lp = 0.0;
+                    for coord in 0..self.dim {
+                        let x = q.get(coord, p);
+                        lp -= 0.5 * x * x;
+                    }
+                    *lp_slot = lp;
+                }
+            }
+            grad_out.raw_slice_mut().fill(0.0);
+        }
+    }
+
+    fn base_csir_config(
+        n_blocks: usize,
+        n_candidates: usize,
+        block_dim: usize,
+    ) -> BlockCsirSoaConfig {
+        BlockCsirSoaConfig {
+            n_blocks,
+            n_candidates,
+            block_dim,
+            proposal_means: vec![0.0; n_blocks * block_dim],
+            proposal_stds: vec![1.0; n_blocks * block_dim],
+            seed: 42,
+            step_idx: 0,
+        }
+    }
+
+    fn base_smc_config(dim: usize) -> TemperedSmcSoaConfig {
+        TemperedSmcSoaConfig {
+            n_particles: 16,
+            n_ancestors: 4,
+            n_leapfrog: 2,
+            step_size: 0.1,
+            cess_target_fraction: 0.5,
+            max_stages: 8,
+            prior_mean: vec![0.0; dim],
+            prior_std: vec![1.0; dim],
+            seed: 42,
+        }
+    }
+
+    #[test]
+    fn block_csir_all_neg_inf_weights_fails_closed() {
+        let cfg = base_csir_config(4, 8, 2);
+        let err = run_batched_block_csir_soa(&cfg, None, |_, _, _| f64::NEG_INFINITY)
+            .expect_err("all -inf log-weights must fail closed");
+        assert!(
+            matches!(err, GpuError::WeightExtinction { ref detail } if detail.contains("block 0")),
+            "expected deterministic WeightExtinction on block 0, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn block_csir_single_extinct_block_fails_closed() {
+        let cfg = base_csir_config(4, 8, 2);
+        let err = run_batched_block_csir_soa(&cfg, None, |block_i, flat, proposals| {
+            if block_i == 2 {
+                f64::NEG_INFINITY
+            } else {
+                let x0 = proposals.get(0, flat);
+                let x1 = proposals.get(1, flat);
+                -0.5 * (x0 * x0 + x1 * x1)
+            }
+        })
+        .expect_err("single extinct block must fail closed");
+        assert!(
+            matches!(err, GpuError::WeightExtinction { ref detail } if detail.contains("block 2")),
+            "expected WeightExtinction on block 2, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn block_csir_nan_or_pos_inf_weight_fails_closed() {
+        let cfg = base_csir_config(2, 4, 1);
+        for bad in [f64::NAN, f64::INFINITY] {
+            let err = run_batched_block_csir_soa(&cfg, None, |block_i, flat, proposals| {
+                if block_i == 1 && flat == 5 {
+                    bad
+                } else {
+                    let x = proposals.get(0, flat);
+                    -0.5 * x * x
+                }
+            })
+            .expect_err("non-finite weight must fail closed");
+            assert!(
+                matches!(err, GpuError::WeightExtinction { ref detail } if detail.contains("block 1")),
+                "expected WeightExtinction on block 1 for {bad}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_csir_conditional_all_neg_inf_fails_closed() {
+        let cfg = base_csir_config(3, 4, 2);
+        let mut incumbent = SoaParticleBuffer::with_default_align(2, 3).expect("incumbent");
+        for b in 0..3 {
+            incumbent.set(0, b, 0.25);
+            incumbent.set(1, b, -0.5);
+        }
+        let err = run_batched_block_csir_soa(&cfg, Some(&incumbent), |_, _, _| f64::NEG_INFINITY)
+            .expect_err("all -inf conditional weights must fail closed");
+        assert!(
+            matches!(err, GpuError::WeightExtinction { ref detail } if detail.contains("block 0")),
+            "expected WeightExtinction on block 0, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn block_csir_conditional_finite_incumbent_all_neg_inf_fresh_stays_valid() {
+        let cfg = base_csir_config(3, 4, 2);
+        let mut incumbent = SoaParticleBuffer::with_default_align(2, 3).expect("incumbent");
+        for (b, scale) in [1.0_f64, 2.0, 3.0].into_iter().enumerate() {
+            incumbent.set(0, b, 0.25 * scale);
+            incumbent.set(1, b, -0.5 * scale);
+        }
+        let res =
+            run_batched_block_csir_soa(&cfg, Some(&incumbent), |_block_i, flat, proposals| {
+                if flat % cfg.n_candidates == 0 {
+                    let x0 = proposals.get(0, flat);
+                    let x1 = proposals.get(1, flat);
+                    -0.5 * (x0 * x0 + x1 * x1)
+                } else {
+                    f64::NEG_INFINITY
+                }
+            })
+            .expect("finite incumbent with all -inf fresh proposals should remain valid");
+        for b in 0..3 {
+            assert_eq!(res.selected_indices[b], 0);
+            assert_eq!(res.block_log_z[b], f64::NEG_INFINITY);
+            assert!((res.block_ess[b] - 1.0).abs() < 1e-12);
+            for coord in 0..2 {
+                let expected = incumbent.get(coord, b);
+                assert!((res.resampled_draws.get(coord, b) - expected).abs() < 1e-12);
+                assert!((res.rb_means.get(coord, b) - expected).abs() < 1e-12);
+                assert!(res.rb_vars.get(coord, b).is_finite());
+                assert!(res.rb_vars.get(coord, b).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn waste_free_tempered_smc_all_neg_inf_weights_fails_closed() {
+        let target = ConstantLogpTarget {
+            dim: 2,
+            logp: f64::NEG_INFINITY,
+        };
+        let cfg = base_smc_config(2);
+        let err = run_waste_free_tempered_smc_soa(&target, &cfg)
+            .expect_err("all -inf target logp must fail closed");
+        assert!(
+            matches!(err, GpuError::WeightExtinction { ref detail } if detail.contains("stage 0")),
+            "expected WeightExtinction at stage 0, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn waste_free_tempered_smc_nan_or_pos_inf_weight_fails_closed() {
+        let cfg = base_smc_config(2);
+        for bad in [f64::NAN, f64::INFINITY] {
+            let target = SingleBadParticleTarget {
+                dim: 2,
+                bad_particle: 3,
+                bad_logp: bad,
+            };
+            let err = run_waste_free_tempered_smc_soa(&target, &cfg)
+                .expect_err("non-finite target logp must fail closed");
+            assert!(
+                matches!(err, GpuError::WeightExtinction { ref detail } if detail.contains("stage 0")),
+                "expected WeightExtinction at stage 0 for {bad}, got {err:?}"
+            );
+        }
     }
 }
