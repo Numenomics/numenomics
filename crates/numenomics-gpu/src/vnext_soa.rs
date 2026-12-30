@@ -727,7 +727,7 @@ impl DoubleFloat {
     /// Dekker fast two-sum (assumes `|a| >= |b|`).
     #[inline]
     #[must_use]
-    fn quick_two_sum(a: f32, b: f32) -> Self {
+    pub fn quick_two_sum(a: f32, b: f32) -> Self {
         let s = a + b;
         let e = b - (s - a);
         Self { hi: s, lo: e }
@@ -736,7 +736,7 @@ impl DoubleFloat {
     /// Knuth error-free two-sum (no magnitude assumption).
     #[inline]
     #[must_use]
-    fn two_sum(lhs: f32, rhs: f32) -> Self {
+    pub fn two_sum(lhs: f32, rhs: f32) -> Self {
         let sum = lhs + rhs;
         let virt = sum - lhs;
         let err = (lhs - (sum - virt)) + (rhs - virt);
@@ -758,7 +758,7 @@ impl DoubleFloat {
     /// Exact error-free product of two `f32` values using Veltkamp-Dekker splitting.
     #[inline]
     #[must_use]
-    fn two_prod(lhs: f32, rhs: f32) -> Self {
+    pub fn two_prod(lhs: f32, rhs: f32) -> Self {
         let prod = lhs * rhs;
         // A split can overflow even for a finite product. Scale the
         // larger operand *and the rounded product* by an exact power of
@@ -781,6 +781,14 @@ impl DoubleFloat {
             hi: prod,
             lo: err * scale,
         }
+    }
+
+    /// Dekker double-float strict comparison `self < rhs` mirroring WGSL `df_lt`.
+    #[inline]
+    #[must_use]
+    pub fn lt(self, rhs: Self) -> bool {
+        let d = self - rhs;
+        d.hi < 0.0 || (d.hi == 0.0 && d.lo < 0.0)
     }
 }
 
@@ -902,13 +910,147 @@ pub enum ForcePrecisionMode {
 // 4. Validated Portable WGSL Mega-Kernels (SoA + Philox-4x32-10 + Dekker DF)
 // ============================================================================
 
+/// Single source of truth for the production WGSL Dekker double-float (`vec2<f32>`)
+/// definitions shared verbatim between [`PERSISTENT_CHEES_HMC_SOA_WGSL`] and
+/// [`DEKKER_DF_PROBE_WGSL`] (zero copy-paste drift).
+macro_rules! wgsl_dekker_df_defs {
+    () => {
+        r"
+// Dekker double-float (vec2<f32>: x = hi, y = lo) for exact MH energy verification.
+fn df_quick_two_sum(a: f32, b: f32) -> vec2<f32> {
+    let s = a + b;
+    let e = b - (s - a);
+    return vec2<f32>(s, e);
+}
+
+fn df_two_sum(a: f32, b: f32) -> vec2<f32> {
+    let s = a + b;
+    let v = s - a;
+    let e = (a - (s - v)) + (b - v);
+    return vec2<f32>(s, e);
+}
+
+fn df_two_prod(lhs: f32, rhs: f32) -> vec2<f32> {
+    let p = lhs * rhs;
+    var a = lhs;
+    var b = rhs;
+    var scale = 1.0f;
+    if (max(abs(lhs), abs(rhs)) >= 8.3056465e34f || abs(p) > 1.7014117e38f) {
+        scale = 8192.0f;
+        if (abs(lhs) >= abs(rhs)) {
+            a = a / scale;
+        } else {
+            b = b / scale;
+        }
+    }
+    let c_a = 4097.0f * a;
+    let a_hi = c_a - (c_a - a);
+    let a_lo = a - a_hi;
+    let c_b = 4097.0f * b;
+    let b_hi = c_b - (c_b - b);
+    let b_lo = b - b_hi;
+    let err = ((a_hi * b_hi - p / scale) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo;
+    return vec2<f32>(p, err * scale);
+}
+
+// Dekker double-float addition: internal `df_quick_two_sum(a, b)` requires `|a| >= |b|`;
+// carries an `O(2^-48)` error bound under near-cancellation.
+fn df_add(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let s = df_two_sum(a.x, b.x);
+    let t = df_two_sum(a.y, b.y);
+    let c = df_quick_two_sum(s.x, s.y + t.x);
+    return df_quick_two_sum(c.x, c.y + t.y);
+}
+
+fn df_sub(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    return df_add(a, vec2<f32>(-b.x, -b.y));
+}
+
+fn df_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let p = df_two_prod(a.x, b.x);
+    let err = p.y + (a.x * b.y + a.y * b.x);
+    return df_quick_two_sum(p.x, err);
+}
+
+// Dekker double-float strict comparison `a < b` with `O(2^-48)` error bound (never collapses to f32).
+// Exact comparison holds when `|a - b|` exceeds the `df_sub` rounding error, or on single-`f32` inputs.
+fn df_lt(a: vec2<f32>, b: vec2<f32>) -> bool {
+    let d = df_sub(a, b);
+    return (d.x < 0.0f) || (d.x == 0.0f && d.y < 0.0f);
+}
+"
+    };
+}
+
+/// Shared WGSL Dekker double-float (`vec2<f32>`) helper definitions used verbatim by both
+/// [`PERSISTENT_CHEES_HMC_SOA_WGSL`] and [`DEKKER_DF_PROBE_WGSL`].
+pub const WGSL_DEKKER_DF_DEFS: &str = wgsl_dekker_df_defs!();
+
+/// Minimal WGSL compute shader probing the exact production [`WGSL_DEKKER_DF_DEFS`]
+/// (`df_quick_two_sum`, `df_two_sum`, `df_two_prod`, `df_add`, `df_sub`, `df_mul`, `df_lt`)
+/// on runtime storage-buffer inputs so shader compilers (WGSL/SPIR-V/Metal/DXC) cannot
+/// constant-fold operands (WGSL §15.7 / Jeannerod & Zimmermann ARITH 2025, hal-04875749).
+pub const DEKKER_DF_PROBE_WGSL: &str = concat!(
+    wgsl_dekker_df_defs!(),
+    r"
+struct DfProbeCase {
+    op: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+    a_hi: f32,
+    a_lo: f32,
+    b_hi: f32,
+    b_lo: f32,
+}
+
+struct DfProbeOut {
+    hi: f32,
+    lo: f32,
+}
+
+@group(0) @binding(0) var<storage, read> cases: array<DfProbeCase>;
+@group(0) @binding(1) var<storage, read_write> outputs: array<DfProbeOut>;
+
+@compute @workgroup_size(64)
+fn dekker_df_probe(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= arrayLength(&cases)) {
+        return;
+    }
+    let c = cases[idx];
+    let a = vec2<f32>(c.a_hi, c.a_lo);
+    let b = vec2<f32>(c.b_hi, c.b_lo);
+    var res = vec2<f32>(0.0f, 0.0f);
+    if (c.op == 0u) {
+        res = df_two_sum(c.a_hi, c.b_hi);
+    } else if (c.op == 1u) {
+        res = df_two_prod(c.a_hi, c.b_hi);
+    } else if (c.op == 2u) {
+        res = df_add(a, b);
+    } else if (c.op == 3u) {
+        res = df_sub(a, b);
+    } else if (c.op == 4u) {
+        res = df_mul(a, b);
+    } else if (c.op == 5u) {
+        res = df_quick_two_sum(c.a_hi, c.b_hi);
+    } else if (c.op == 6u) {
+        let lt = df_lt(a, b);
+        res = vec2<f32>(select(0.0f, 1.0f, lt), 0.0f);
+    }
+    outputs[idx] = DfProbeOut(res.x, res.y);
+}
+"
+);
+
 /// **WGSL Mega-Kernel 1:** Persistent multi-step branchless ChEES-HMC in coalesced SoA
 /// layout (`[dim, stride]`), with counter-based `Philox-4x32-10` RNG, partial momentum
 /// refreshment, `f32` inner leapfrog forces, target-kind dispatch (diagonal anisotropic
 /// Gaussian & coupled-pair hybrid Rosenbrock), and exact Dekker double-float (`vec2<f32>`)
 /// Hamiltonian energy difference + Metropolis–Hastings comparison (no `f32` accept/reject).
 /// Zero per-step host readback, zero `var<workgroup>` arrays (Vulkan 1.3 `spirv-val` compatible).
-pub const PERSISTENT_CHEES_HMC_SOA_WGSL: &str = r"
+pub const PERSISTENT_CHEES_HMC_SOA_WGSL: &str = concat!(
+    r"
 struct HmcParams {
     n_particles: u32,
     dim: u32,
@@ -996,70 +1138,9 @@ fn halton_base2_u64(lo_in: u32, hi_in: u32) -> f32 {
     }
     return r;
 }
-
-// Dekker double-float (vec2<f32>: x = hi, y = lo) for exact MH energy verification.
-fn df_quick_two_sum(a: f32, b: f32) -> vec2<f32> {
-    let s = a + b;
-    let e = b - (s - a);
-    return vec2<f32>(s, e);
-}
-
-fn df_two_sum(a: f32, b: f32) -> vec2<f32> {
-    let s = a + b;
-    let v = s - a;
-    let e = (a - (s - v)) + (b - v);
-    return vec2<f32>(s, e);
-}
-
-fn df_two_prod(lhs: f32, rhs: f32) -> vec2<f32> {
-    let p = lhs * rhs;
-    var a = lhs;
-    var b = rhs;
-    var scale = 1.0f;
-    if (max(abs(lhs), abs(rhs)) >= 8.3056465e34f || abs(p) > 1.7014117e38f) {
-        scale = 8192.0f;
-        if (abs(lhs) >= abs(rhs)) {
-            a = a / scale;
-        } else {
-            b = b / scale;
-        }
-    }
-    let c_a = 4097.0f * a;
-    let a_hi = c_a - (c_a - a);
-    let a_lo = a - a_hi;
-    let c_b = 4097.0f * b;
-    let b_hi = c_b - (c_b - b);
-    let b_lo = b - b_hi;
-    let err = ((a_hi * b_hi - p / scale) + a_hi * b_lo + a_lo * b_hi) + a_lo * b_lo;
-    return vec2<f32>(p, err * scale);
-}
-
-// Dekker double-float addition: internal `df_quick_two_sum(a, b)` requires `|a| >= |b|`;
-// carries an `O(2^-48)` error bound under near-cancellation.
-fn df_add(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    let s = df_two_sum(a.x, b.x);
-    let t = df_two_sum(a.y, b.y);
-    let c = df_quick_two_sum(s.x, s.y + t.x);
-    return df_quick_two_sum(c.x, c.y + t.y);
-}
-
-fn df_sub(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    return df_add(a, vec2<f32>(-b.x, -b.y));
-}
-
-fn df_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    let p = df_two_prod(a.x, b.x);
-    let err = p.y + (a.x * b.y + a.y * b.x);
-    return df_quick_two_sum(p.x, err);
-}
-
-// Dekker double-float strict comparison `a < b` with `O(2^-48)` error bound (never collapses to f32).
-// Exact comparison holds when `|a - b|` exceeds the `df_sub` rounding error, or on single-`f32` inputs.
-fn df_lt(a: vec2<f32>, b: vec2<f32>) -> bool {
-    let d = df_sub(a, b);
-    return (d.x < 0.0f) || (d.x == 0.0f && d.y < 0.0f);
-}
-
+",
+    wgsl_dekker_df_defs!(),
+    r"
 fn load_q(use_prop: bool, idx: u32) -> f32 {
     if (use_prop) {
         return q_prop_soa[idx];
@@ -1235,7 +1316,8 @@ fn persistent_chees_hmc_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
     accept_counts[pid] = accepted;
     accept_counts[params.n_particles + pid] = divergent;
 }
-";
+"
+);
 
 /// **WGSL Mega-Kernel 2:** GPU-resident Waste-Free Tempered SMC step in coalesced SoA layout
 /// (batched incremental log-weight computation + systematic resampling gather).
@@ -1528,6 +1610,20 @@ pub fn validate_vnext_wgsl_shaders() -> Result<WgslValidationReport, GpuError> {
             "is_conditional",
         ],
     )?;
+    check_wgsl_balanced_and_has(
+        DEKKER_DF_PROBE_WGSL,
+        &[
+            "@compute @workgroup_size(64)",
+            "fn dekker_df_probe",
+            "fn df_quick_two_sum",
+            "fn df_two_sum",
+            "fn df_two_prod",
+            "fn df_add",
+            "fn df_sub",
+            "fn df_mul",
+            "fn df_lt",
+        ],
+    )?;
 
     let entry_points = vec![
         "persistent_chees_hmc_soa".to_owned(),
@@ -1557,6 +1653,942 @@ pub fn validate_vnext_wgsl_shaders() -> Result<WgslValidationReport, GpuError> {
         adapter_name: "CPU-static-only".to_owned(),
         entry_points,
     })
+}
+
+// ============================================================================
+// 4b. Runtime WGSL Dekker Double-Float Precision Probe (WGSL §15.7 / #320)
+// ============================================================================
+
+/// Operation code dispatched by [`DEKKER_DF_PROBE_WGSL`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum DfProbeOp {
+    /// Knuth error-free `df_two_sum(a.hi, b.hi)`.
+    TwoSum = 0,
+    /// Veltkamp-Dekker error-free `df_two_prod(a.hi, b.hi)`.
+    TwoProd = 1,
+    /// Dekker double-float addition `df_add(a, b)`.
+    Add = 2,
+    /// Dekker double-float subtraction `df_sub(a, b)`.
+    Sub = 3,
+    /// Dekker double-float multiplication `df_mul(a, b)`.
+    Mul = 4,
+    /// Dekker fast two-sum `df_quick_two_sum(a.hi, b.hi)` (requires `|a.hi| >= |b.hi|`).
+    QuickTwoSum = 5,
+    /// Dekker double-float strict comparison `df_lt(a, b)` (`1.0` if true, `0.0` if false).
+    Lt = 6,
+}
+
+/// Single runtime storage-buffer probe case for [`DEKKER_DF_PROBE_WGSL`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DfProbeCase {
+    /// Human-readable description of the adversarial operand pair.
+    pub label: String,
+    /// WGSL `df_*` operation under test.
+    pub op: DfProbeOp,
+    /// Left operand (`a.hi` used for scalar `df_two_sum`/`df_two_prod`/`df_quick_two_sum`).
+    pub a: DoubleFloat,
+    /// Right operand (`b.hi` used for scalar `df_two_sum`/`df_two_prod`/`df_quick_two_sum`).
+    pub b: DoubleFloat,
+}
+
+impl DfProbeCase {
+    /// Construct a scalar-pair probe case (`a.lo = b.lo = 0.0`).
+    #[must_use]
+    pub fn scalar(label: impl Into<String>, op: DfProbeOp, a: f32, b: f32) -> Self {
+        Self {
+            label: label.into(),
+            op,
+            a: DoubleFloat::from_f32(a),
+            b: DoubleFloat::from_f32(b),
+        }
+    }
+
+    /// Construct a double-float probe case.
+    #[must_use]
+    pub fn df(label: impl Into<String>, op: DfProbeOp, a: DoubleFloat, b: DoubleFloat) -> Self {
+        Self {
+            label: label.into(),
+            op,
+            a,
+            b,
+        }
+    }
+
+    /// Evaluate the exact Rust CPU reference for this probe case.
+    #[must_use]
+    pub fn eval_cpu_reference(&self) -> DoubleFloat {
+        match self.op {
+            DfProbeOp::TwoSum => DoubleFloat::two_sum(self.a.hi, self.b.hi),
+            DfProbeOp::TwoProd => DoubleFloat::two_prod(self.a.hi, self.b.hi),
+            DfProbeOp::Add => self.a + self.b,
+            DfProbeOp::Sub => self.a - self.b,
+            DfProbeOp::Mul => self.a * self.b,
+            DfProbeOp::QuickTwoSum => DoubleFloat::quick_two_sum(self.a.hi, self.b.hi),
+            DfProbeOp::Lt => DoubleFloat::from_f32(if self.a.lt(self.b) { 1.0 } else { 0.0 }),
+        }
+    }
+}
+
+/// Detailed diagnostic for a single failed [`DfProbeCase`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DfProbeCaseFailure {
+    /// Zero-based index into the probe corpus.
+    pub case_index: usize,
+    /// Human-readable label of the failing case.
+    pub label: String,
+    /// Operation under test.
+    pub op: DfProbeOp,
+    /// Expected `hi` from Rust CPU reference.
+    pub expected_hi: f32,
+    /// Expected `lo` error term from Rust CPU reference.
+    pub expected_lo: f32,
+    /// Actual `hi` returned by the GPU shader.
+    pub actual_hi: f32,
+    /// Actual `lo` error term returned by the GPU shader.
+    pub actual_lo: f32,
+    /// ULP distance on `hi` (`None` if non-finite mismatch).
+    pub ulps_hi: Option<u32>,
+    /// ULP distance on `lo` (`None` if non-finite mismatch).
+    pub ulps_lo: Option<u32>,
+    /// Failure explanation.
+    pub reason: String,
+}
+
+/// Structured report from probing the production WGSL Dekker `df_*` operations
+/// on a GPU adapter (WGSL §15.7 / Jeannerod & Zimmermann ARITH 2025, hal-04875749).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DfProbeReport {
+    /// Human-readable GPU/Vulkan adapter name.
+    pub adapter_name: String,
+    /// Compute backend identifier (e.g. `"Vulkan (Cpu, SwiftShader driver)"`).
+    pub backend: String,
+    /// `true` iff every adversarial probe case preserved its `hi` and `lo` Dekker error terms.
+    pub all_passed: bool,
+    /// `true` iff every probe case matched the Rust CPU reference bit-for-bit on both `hi` and `lo`.
+    pub all_bit_exact: bool,
+    /// Total number of adversarial cases executed.
+    pub cases_tested: usize,
+    /// Worst finite ULP discrepancy observed on `hi` across all cases.
+    pub max_ulps_hi: u32,
+    /// Worst finite ULP discrepancy observed on `lo` across all cases.
+    pub max_ulps_lo: u32,
+    /// Detailed list of any failing probe cases (empty when `all_passed == true`).
+    pub failures: Vec<DfProbeCaseFailure>,
+}
+
+impl DfProbeReport {
+    /// Returns `true` iff this adapter is certified safe for WGSL Dekker `df_*` MH acceptance.
+    ///
+    /// Fails closed whenever `all_passed == false`, `cases_tested == 0`, or any failure was
+    /// recorded.
+    #[must_use]
+    pub const fn is_safe_for_df_mh(&self) -> bool {
+        self.all_passed && self.cases_tested > 0 && self.failures.is_empty()
+    }
+
+    /// Enforce the fail-closed Dekker `df_*` precision guard, returning
+    /// [`GpuError::DekkerDfPrecisionLost`] if this adapter failed the probe.
+    ///
+    /// # Errors
+    /// Returns [`GpuError::DekkerDfPrecisionLost`] if `!self.is_safe_for_df_mh()`.
+    pub fn require_safe_for_df_mh(&self) -> Result<(), GpuError> {
+        if self.is_safe_for_df_mh() {
+            return Ok(());
+        }
+        let detail = if let Some(first) = self.failures.first() {
+            format!(
+                "{} of {} cases failed (max_ulps_hi={}, max_ulps_lo={}); first failure [{}]: {}",
+                self.failures.len(),
+                self.cases_tested,
+                self.max_ulps_hi,
+                self.max_ulps_lo,
+                first.label,
+                first.reason
+            )
+        } else {
+            format!(
+                "probe did not certify adapter (all_passed={}, cases_tested={})",
+                self.all_passed, self.cases_tested
+            )
+        };
+        Err(GpuError::DekkerDfPrecisionLost {
+            adapter_name: self.adapter_name.clone(),
+            detail,
+        })
+    }
+
+    /// Build a fail-closed [`DfProbeReport`] when the probe shader could not compile, execute,
+    /// or read back on an adapter.
+    #[must_use]
+    pub fn probe_execution_failed(
+        adapter_name: impl Into<String>,
+        backend: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            adapter_name: adapter_name.into(),
+            backend: backend.into(),
+            all_passed: false,
+            all_bit_exact: false,
+            cases_tested: 0,
+            max_ulps_hi: u32::MAX,
+            max_ulps_lo: u32::MAX,
+            failures: vec![DfProbeCaseFailure {
+                case_index: 0,
+                label: "probe_execution".to_owned(),
+                op: DfProbeOp::TwoSum,
+                expected_hi: 0.0,
+                expected_lo: 0.0,
+                actual_hi: f32::NAN,
+                actual_lo: f32::NAN,
+                ulps_hi: None,
+                ulps_lo: None,
+                reason: reason.into(),
+            }],
+        }
+    }
+}
+
+/// Ordered IEEE-754 `f32` key mapping finite values monotonically into `u32`
+/// (`+0.0` and `-0.0` map to the same key `0x8000_0000`).
+#[inline]
+fn ordered_f32_key(x: f32) -> u32 {
+    let bits = if x == 0.0 { 0_u32 } else { x.to_bits() };
+    if (bits & 0x8000_0000) != 0 {
+        (!bits).wrapping_add(1)
+    } else {
+        bits.wrapping_add(0x8000_0000)
+    }
+}
+
+/// Compute exact IEEE-754 `f32` ULP distance between `actual` and `expected`.
+///
+/// Treats `+0.0` and `-0.0` as `Some(0)` ULPs apart, identical infinities as `Some(0)`,
+/// and returns `None` if either operand is `NaN` or only one is infinite (or opposite infinities).
+#[must_use]
+#[allow(clippy::float_cmp)]
+pub fn f32_ulp_distance(actual: f32, expected: f32) -> Option<u32> {
+    if actual.is_nan() || expected.is_nan() {
+        return None;
+    }
+    if actual == expected {
+        return Some(0);
+    }
+    if !actual.is_finite() || !expected.is_finite() {
+        return None;
+    }
+    Some(ordered_f32_key(actual).abs_diff(ordered_f32_key(expected)))
+}
+
+/// Standard adversarial operand corpus probing WGSL `df_quick_two_sum`, `df_two_sum`,
+/// `df_two_prod`, `df_add`, `df_sub`, `df_mul`, and `df_lt` for compiler reassociation
+/// (`b - (s - a)` collapse), Veltkamp split collapse, tie-to-even rounding drift,
+/// cancellation residuals, signed zeros, and subnormal-boundary normal residuals.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn default_dekker_df_probe_cases() -> Vec<DfProbeCase> {
+    let pow2_m12 = f32::from_bits((127 - 12) << 23); // 2^-12
+    let pow2_m13 = f32::from_bits((127 - 13) << 23); // 2^-13
+    let pow2_m23 = f32::from_bits((127 - 23) << 23); // 2^-23
+    let pow2_m24 = f32::from_bits((127 - 24) << 23); // 2^-24
+    let pow2_m25 = f32::from_bits((127 - 25) << 23); // 2^-25
+    let pow2_m26 = f32::from_bits((127 - 26) << 23); // 2^-26
+    let pow2_m48 = f32::from_bits((127 - 48) << 23); // 2^-48
+    let pow2_m50 = f32::from_bits((127 - 50) << 23); // 2^-50
+    let pow2_m101 = f32::from_bits((127 - 101) << 23); // 2^-101
+    let min_normal = f32::MIN_POSITIVE; // 2^-126 (subnormal boundary, strictly normal)
+    let split_edge = f32::from_bits((f32::MAX / 4097.0).to_bits() + 1);
+
+    vec![
+        // --- df_quick_two_sum (|a| >= |b|): directly targets `b - (s - a)` ---
+        DfProbeCase::scalar(
+            "quick_two_sum: 1.0 + 2^-25",
+            DfProbeOp::QuickTwoSum,
+            1.0,
+            pow2_m25,
+        ),
+        DfProbeCase::scalar(
+            "quick_two_sum: 1.0 + 2^-24 (tie-to-even down)",
+            DfProbeOp::QuickTwoSum,
+            1.0,
+            pow2_m24,
+        ),
+        DfProbeCase::scalar(
+            "quick_two_sum: (1 + 2^-23) + 2^-24 (tie-to-even up)",
+            DfProbeOp::QuickTwoSum,
+            1.0 + pow2_m23,
+            pow2_m24,
+        ),
+        DfProbeCase::scalar(
+            "quick_two_sum: 1e7 + 1e-3",
+            DfProbeOp::QuickTwoSum,
+            1e7_f32,
+            1e-3_f32,
+        ),
+        DfProbeCase::scalar(
+            "quick_two_sum: subnormal-boundary residual 2^-101 + 2^-126",
+            DfProbeOp::QuickTwoSum,
+            pow2_m101,
+            min_normal,
+        ),
+        DfProbeCase::scalar(
+            "quick_two_sum: near-equal cancellation (1 + 2^-23) - 1",
+            DfProbeOp::QuickTwoSum,
+            1.0 + pow2_m23,
+            -1.0,
+        ),
+        DfProbeCase::scalar(
+            "quick_two_sum: signed zeros +0.0 + -0.0",
+            DfProbeOp::QuickTwoSum,
+            0.0,
+            -0.0,
+        ),
+        // --- df_two_sum (both operand orders, cancellation, non-overlapping, signed zeros) ---
+        DfProbeCase::scalar("two_sum: 1.0 + 2^-25", DfProbeOp::TwoSum, 1.0, pow2_m25),
+        DfProbeCase::scalar(
+            "two_sum: 2^-25 + 1.0 (reversed)",
+            DfProbeOp::TwoSum,
+            pow2_m25,
+            1.0,
+        ),
+        DfProbeCase::scalar(
+            "two_sum: (1 + 2^-23) + 2^-24",
+            DfProbeOp::TwoSum,
+            1.0 + pow2_m23,
+            pow2_m24,
+        ),
+        DfProbeCase::scalar("two_sum: 1e7 + 1e-3", DfProbeOp::TwoSum, 1e7_f32, 1e-3_f32),
+        DfProbeCase::scalar(
+            "two_sum: 1e-3 + 1e7 (reversed)",
+            DfProbeOp::TwoSum,
+            1e-3_f32,
+            1e7_f32,
+        ),
+        DfProbeCase::scalar(
+            "two_sum: non-overlapping exponents 1e12 + 1e-5",
+            DfProbeOp::TwoSum,
+            1e12_f32,
+            1e-5_f32,
+        ),
+        DfProbeCase::scalar(
+            "two_sum: near-equal cancellation 1.0000001 - 1.0",
+            DfProbeOp::TwoSum,
+            1.000_000_1_f32,
+            -1.0_f32,
+        ),
+        DfProbeCase::scalar(
+            "two_sum: near-equal cancellation 12345.678 - 12345.677",
+            DfProbeOp::TwoSum,
+            12_345.678_f32,
+            -12_345.677_f32,
+        ),
+        DfProbeCase::scalar(
+            "two_sum: subnormal-boundary residual 2^-101 + 2^-126",
+            DfProbeOp::TwoSum,
+            pow2_m101,
+            min_normal,
+        ),
+        DfProbeCase::scalar(
+            "two_sum: subnormal-boundary residual 2^-126 + 2^-101",
+            DfProbeOp::TwoSum,
+            min_normal,
+            pow2_m101,
+        ),
+        DfProbeCase::scalar(
+            "two_sum: signed zeros +0.0 + -0.0",
+            DfProbeOp::TwoSum,
+            0.0,
+            -0.0,
+        ),
+        DfProbeCase::scalar(
+            "two_sum: signed zeros -0.0 + -0.0",
+            DfProbeOp::TwoSum,
+            -0.0,
+            -0.0,
+        ),
+        // --- df_two_prod (Veltkamp split, dense mantissa, extreme scales, overflow guard) ---
+        DfProbeCase::scalar(
+            "two_prod: (1 + 2^-12) * (1 + 2^-13)",
+            DfProbeOp::TwoProd,
+            1.0 + pow2_m12,
+            1.0 + pow2_m13,
+        ),
+        DfProbeCase::scalar(
+            "two_prod: 1.3333333 * 1.6666667",
+            DfProbeOp::TwoProd,
+            1.333_333_3_f32,
+            1.666_666_7_f32,
+        ),
+        DfProbeCase::scalar(
+            "two_prod: pi * e",
+            DfProbeOp::TwoProd,
+            core::f32::consts::PI,
+            core::f32::consts::E,
+        ),
+        DfProbeCase::scalar(
+            "two_prod: large * small 1e18 * 1.3333333e-18",
+            DfProbeOp::TwoProd,
+            1e18_f32,
+            1.333_333_3e-18_f32,
+        ),
+        DfProbeCase::scalar(
+            "two_prod: small * large 1e-20 * 1.6666667e20",
+            DfProbeOp::TwoProd,
+            1e-20_f32,
+            1.666_666_7e20_f32,
+        ),
+        DfProbeCase::scalar(
+            "two_prod: subnormal-boundary residual 2^-50*(1+2^-12) * 2^-50*(1+2^-13)",
+            DfProbeOp::TwoProd,
+            pow2_m50 * (1.0 + pow2_m12),
+            pow2_m50 * (1.0 + pow2_m13),
+        ),
+        DfProbeCase::scalar(
+            "two_prod: overflow-guard scaling branch (MAX/4097)+1ulp * -0.812345",
+            DfProbeOp::TwoProd,
+            split_edge,
+            -0.812_345_f32,
+        ),
+        DfProbeCase::scalar(
+            "two_prod: signed zero 0.0 * -1.0",
+            DfProbeOp::TwoProd,
+            0.0,
+            -1.0,
+        ),
+        // --- df_add (full double-float cancellation & carry) ---
+        DfProbeCase::df(
+            "df_add: (1, 2^-25) + (2^-25, 2^-48)",
+            DfProbeOp::Add,
+            DoubleFloat {
+                hi: 1.0,
+                lo: pow2_m25,
+            },
+            DoubleFloat {
+                hi: pow2_m25,
+                lo: pow2_m48,
+            },
+        ),
+        DfProbeCase::df(
+            "df_add: catastrophic hi cancel (1e7, 1e-3) + (-1e7, 2e-3)",
+            DfProbeOp::Add,
+            DoubleFloat {
+                hi: 1e7_f32,
+                lo: 1e-3_f32,
+            },
+            DoubleFloat {
+                hi: -1e7_f32,
+                lo: 2e-3_f32,
+            },
+        ),
+        DfProbeCase::df(
+            "df_add: (1e6 + 0.123456789) + (-1e6 + 0.987654321)",
+            DfProbeOp::Add,
+            DoubleFloat::from_f64(1e6 + 0.123_456_789),
+            DoubleFloat::from_f64(-1e6 + 0.987_654_321),
+        ),
+        DfProbeCase::df(
+            "df_add: subnormal-boundary cancel (2^-101, 2^-126) + (-2^-101, 2^-126)",
+            DfProbeOp::Add,
+            DoubleFloat {
+                hi: pow2_m101,
+                lo: min_normal,
+            },
+            DoubleFloat {
+                hi: -pow2_m101,
+                lo: min_normal,
+            },
+        ),
+        DfProbeCase::df(
+            "df_add: signed zeros",
+            DfProbeOp::Add,
+            DoubleFloat { hi: 0.0, lo: 0.0 },
+            DoubleFloat { hi: -0.0, lo: -0.0 },
+        ),
+        // --- df_sub (MH energy difference H0 - H1 cancellation) ---
+        DfProbeCase::df(
+            "df_sub: (1, 2^-25) - (1, 0)",
+            DfProbeOp::Sub,
+            DoubleFloat {
+                hi: 1.0,
+                lo: pow2_m25,
+            },
+            DoubleFloat::from_f32(1.0),
+        ),
+        DfProbeCase::df(
+            "df_sub: (1e7, 1e-3) - (1e7, -2e-3)",
+            DfProbeOp::Sub,
+            DoubleFloat {
+                hi: 1e7_f32,
+                lo: 1e-3_f32,
+            },
+            DoubleFloat {
+                hi: 1e7_f32,
+                lo: -2e-3_f32,
+            },
+        ),
+        DfProbeCase::df(
+            "df_sub: (1, 2^-25) - (1, 2^-26)",
+            DfProbeOp::Sub,
+            DoubleFloat {
+                hi: 1.0,
+                lo: pow2_m25,
+            },
+            DoubleFloat {
+                hi: 1.0,
+                lo: pow2_m26,
+            },
+        ),
+        DfProbeCase::df(
+            "df_sub: (1e6 + 0.123456789) - (1e6 - 0.987654321)",
+            DfProbeOp::Sub,
+            DoubleFloat::from_f64(1e6 + 0.123_456_789),
+            DoubleFloat::from_f64(1e6 - 0.987_654_321),
+        ),
+        // --- df_mul (Dekker double-float products) ---
+        DfProbeCase::df(
+            "df_mul: (1 + 2^-12, 0) * (1 + 2^-13, 0)",
+            DfProbeOp::Mul,
+            DoubleFloat::from_f32(1.0 + pow2_m12),
+            DoubleFloat::from_f32(1.0 + pow2_m13),
+        ),
+        DfProbeCase::df(
+            "df_mul: 1.333333333333333 * 1.666666666666667",
+            DfProbeOp::Mul,
+            DoubleFloat::from_f64(1.333_333_333_333_333),
+            DoubleFloat::from_f64(1.666_666_666_666_667),
+        ),
+        DfProbeCase::df(
+            "df_mul: pi * e",
+            DfProbeOp::Mul,
+            DoubleFloat::from_f64(PI),
+            DoubleFloat::from_f64(core::f64::consts::E),
+        ),
+        DfProbeCase::df(
+            "df_mul: large * small (1e12 + 0.125) * (1e-12 + 1e-20)",
+            DfProbeOp::Mul,
+            DoubleFloat::from_f64(1e12 + 0.125),
+            DoubleFloat::from_f64(1e-12 + 1e-20),
+        ),
+        DfProbeCase::df(
+            "df_mul: (1, 2^-25) * (1, -2^-25)",
+            DfProbeOp::Mul,
+            DoubleFloat {
+                hi: 1.0,
+                lo: pow2_m25,
+            },
+            DoubleFloat {
+                hi: 1.0,
+                lo: -pow2_m25,
+            },
+        ),
+        // --- df_lt (MH accept predicate when hi terms are equal) ---
+        DfProbeCase::df(
+            "df_lt: (1, 0) < (1, 2^-25) == true",
+            DfProbeOp::Lt,
+            DoubleFloat::from_f32(1.0),
+            DoubleFloat {
+                hi: 1.0,
+                lo: pow2_m25,
+            },
+        ),
+        DfProbeCase::df(
+            "df_lt: (1, 2^-25) < (1, 0) == false",
+            DfProbeOp::Lt,
+            DoubleFloat {
+                hi: 1.0,
+                lo: pow2_m25,
+            },
+            DoubleFloat::from_f32(1.0),
+        ),
+        DfProbeCase::df(
+            "df_lt: (1, 2^-25) < (1, 2^-25) == false",
+            DfProbeOp::Lt,
+            DoubleFloat {
+                hi: 1.0,
+                lo: pow2_m25,
+            },
+            DoubleFloat {
+                hi: 1.0,
+                lo: pow2_m25,
+            },
+        ),
+        DfProbeCase::df(
+            "df_lt: (1e7, -1e-3) < (1e7, 1e-3) == true",
+            DfProbeOp::Lt,
+            DoubleFloat {
+                hi: 1e7_f32,
+                lo: -1e-3_f32,
+            },
+            DoubleFloat {
+                hi: 1e7_f32,
+                lo: 1e-3_f32,
+            },
+        ),
+    ]
+}
+
+/// Compare GPU-returned [`DEKKER_DF_PROBE_WGSL`] outputs against the Rust CPU [`DoubleFloat`]
+/// reference and build a fail-closed [`DfProbeReport`].
+///
+/// Tolerance policy:
+/// - `hi` must match within `0` ULPs for every operation.
+/// - `lo` must match within `0` ULPs for all error-free transforms (`df_quick_two_sum`,
+///   `df_two_sum`, `df_two_prod`), `df_add`, `df_sub`, `df_lt`, and `df_mul` with zero `lo` inputs.
+/// - For `df_mul` with non-zero input `lo` terms, allows `<= 1` ULP on `lo` (benign hardware FMA
+///   contraction of `a.x * b.y + a.y * b.x`) while still forbidding dropped non-zero error terms
+///   (`actual.lo == 0.0` when `expected.lo != 0.0`).
+#[must_use]
+pub fn evaluate_dekker_df_probe_outputs(
+    adapter_name: impl Into<String>,
+    backend: impl Into<String>,
+    cases: &[DfProbeCase],
+    outputs: &[DoubleFloat],
+) -> DfProbeReport {
+    let adapter_name = adapter_name.into();
+    let backend = backend.into();
+    if cases.is_empty() || outputs.len() != cases.len() {
+        return DfProbeReport::probe_execution_failed(
+            adapter_name,
+            backend,
+            format!(
+                "invalid probe output length: expected {} non-empty cases, got {}",
+                cases.len(),
+                outputs.len()
+            ),
+        );
+    }
+
+    let mut max_ulps_hi = 0_u32;
+    let mut max_ulps_lo = 0_u32;
+    let mut all_bit_exact = true;
+    let mut failures = Vec::new();
+
+    for (idx, (case, &actual)) in cases.iter().zip(outputs.iter()).enumerate() {
+        let expected = case.eval_cpu_reference();
+        if actual.hi.to_bits() != expected.hi.to_bits()
+            || actual.lo.to_bits() != expected.lo.to_bits()
+        {
+            all_bit_exact = false;
+        }
+        let ulps_hi = f32_ulp_distance(actual.hi, expected.hi);
+        let ulps_lo = f32_ulp_distance(actual.lo, expected.lo);
+        if let Some(u) = ulps_hi {
+            max_ulps_hi = max_ulps_hi.max(u);
+        }
+        if let Some(u) = ulps_lo {
+            max_ulps_lo = max_ulps_lo.max(u);
+        }
+
+        let max_allowed_lo_ulps =
+            u32::from(matches!(case.op, DfProbeOp::Mul) && (case.a.lo != 0.0 || case.b.lo != 0.0));
+
+        let hi_ok = ulps_hi == Some(0);
+        let lo_dropped = expected.lo != 0.0 && actual.lo == 0.0;
+        let lo_ok = !lo_dropped && ulps_lo.is_some_and(|u| u <= max_allowed_lo_ulps);
+
+        if !hi_ok || !lo_ok {
+            let reason = if lo_dropped {
+                format!(
+                    "Dekker error term `lo` dropped to 0.0 (expected lo={:e}, bits={:#010x})",
+                    expected.lo,
+                    expected.lo.to_bits()
+                )
+            } else {
+                format!(
+                    "hi/lo mismatch: expected ({:e}, {:e}) [{:#010x}, {:#010x}], got ({:e}, {:e}) [{:#010x}, {:#010x}], ulps=({ulps_hi:?}, {ulps_lo:?})",
+                    expected.hi,
+                    expected.lo,
+                    expected.hi.to_bits(),
+                    expected.lo.to_bits(),
+                    actual.hi,
+                    actual.lo,
+                    actual.hi.to_bits(),
+                    actual.lo.to_bits(),
+                )
+            };
+            failures.push(DfProbeCaseFailure {
+                case_index: idx,
+                label: case.label.clone(),
+                op: case.op,
+                expected_hi: expected.hi,
+                expected_lo: expected.lo,
+                actual_hi: actual.hi,
+                actual_lo: actual.lo,
+                ulps_hi,
+                ulps_lo,
+                reason,
+            });
+        }
+    }
+
+    DfProbeReport {
+        adapter_name,
+        backend,
+        all_passed: failures.is_empty(),
+        all_bit_exact,
+        cases_tested: cases.len(),
+        max_ulps_hi,
+        max_ulps_lo,
+        failures,
+    }
+}
+
+/// Validate Dekker DF probe case count, workgroup count, and input/output buffer byte sizes
+/// against [`crate::device::VulkanDeviceLimits`].
+///
+/// Returns `(in_bytes, out_bytes, workgroups)` where each [`DfProbeCase`] occupies 32 bytes
+/// and each output `vec2<f32>` occupies 8 bytes.
+///
+/// # Errors
+/// Returns [`GpuError::InvalidLaunchShape`] or [`GpuError::LaunchDimensionOverflow`] if
+/// `n_cases == 0`, overflows `u32`/`u64`, or exceeds `max_buffer_size`,
+/// `max_storage_buffer_binding_size`, or `max_compute_workgroups_per_dimension`.
+pub fn validate_dekker_df_probe_limits(
+    n_cases: usize,
+    limits: crate::device::VulkanDeviceLimits,
+) -> Result<(u64, u64, u32), GpuError> {
+    if n_cases == 0 {
+        return Err(GpuError::InvalidLaunchShape(
+            "Dekker DF probe requires at least one test case".to_owned(),
+        ));
+    }
+    let n_u32 = u32::try_from(n_cases).map_err(|_| GpuError::LaunchDimensionOverflow {
+        detail: format!("probe case count {n_cases} exceeds u32::MAX"),
+    })?;
+    let workgroups = n_u32.div_ceil(64);
+    if workgroups > limits.max_compute_workgroups_per_dimension {
+        return Err(GpuError::InvalidLaunchShape(format!(
+            "probe workgroup count {workgroups} exceeds max_compute_workgroups_per_dimension ({})",
+            limits.max_compute_workgroups_per_dimension
+        )));
+    }
+    let in_bytes = u64::from(n_u32).checked_mul(32).ok_or_else(|| {
+        GpuError::InvalidLaunchShape("probe input buffer byte size overflows u64".to_owned())
+    })?;
+    let out_bytes = u64::from(n_u32).checked_mul(8).ok_or_else(|| {
+        GpuError::InvalidLaunchShape("probe output buffer byte size overflows u64".to_owned())
+    })?;
+    let max_binding = limits.max_storage_buffer_binding_size;
+    if in_bytes > limits.max_buffer_size {
+        return Err(GpuError::InvalidLaunchShape(format!(
+            "probe input buffer size {in_bytes} bytes ({n_u32} cases x 32B) exceeds max_buffer_size ({} bytes)",
+            limits.max_buffer_size
+        )));
+    }
+    if in_bytes > max_binding {
+        return Err(GpuError::InvalidLaunchShape(format!(
+            "probe input buffer size {in_bytes} bytes ({n_u32} cases x 32B) exceeds max_storage_buffer_binding_size ({max_binding} bytes)"
+        )));
+    }
+    if out_bytes > limits.max_buffer_size {
+        return Err(GpuError::InvalidLaunchShape(format!(
+            "probe output buffer size {out_bytes} bytes ({n_u32} cases x 8B) exceeds max_buffer_size ({} bytes)",
+            limits.max_buffer_size
+        )));
+    }
+    if out_bytes > max_binding {
+        return Err(GpuError::InvalidLaunchShape(format!(
+            "probe output buffer size {out_bytes} bytes ({n_u32} cases x 8B) exceeds max_storage_buffer_binding_size ({max_binding} bytes)"
+        )));
+    }
+    Ok((in_bytes, out_bytes, workgroups))
+}
+
+#[cfg(feature = "vulkan")]
+fn pack_dekker_df_probe_cases(cases: &[DfProbeCase]) -> Vec<u32> {
+    let mut packed = Vec::with_capacity(cases.len() * 8);
+    for case in cases {
+        packed.extend_from_slice(&[
+            case.op as u32,
+            0,
+            0,
+            0,
+            case.a.hi.to_bits(),
+            case.a.lo.to_bits(),
+            case.b.hi.to_bits(),
+            case.b.lo.to_bits(),
+        ]);
+    }
+    packed
+}
+
+/// Run [`DEKKER_DF_PROBE_WGSL`] with custom runtime storage-buffer `cases` on an arbitrary
+/// `wgpu::Device` + `wgpu::Queue` and evaluate the readback against the Rust CPU reference.
+///
+/// Wraps shader compilation, compute pipeline creation, bind-group layout/creation, buffer
+/// allocation, command encoding, and queue submission in `wgpu` `Validation`, `OutOfMemory`,
+/// and `Internal` error scopes so device errors are returned cleanly as [`GpuError`] rather
+/// than panicking via `wgpu`'s default uncaptured error handler.
+///
+/// # Errors
+/// Returns [`GpuError::InvalidLaunchShape`] or [`GpuError::LaunchDimensionOverflow`] if `cases`
+/// is empty or exceeds device buffer, binding, or workgroup limits, or
+/// [`GpuError::VulkanComputeError`] on shader/pipeline/encode/readback failure.
+#[cfg(feature = "vulkan")]
+pub fn probe_wgsl_dekker_df_precision_cases_on_device(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    adapter_name: impl Into<String>,
+    backend: impl Into<String>,
+    cases: &[DfProbeCase],
+) -> Result<DfProbeReport, GpuError> {
+    let device_limits = crate::device::VulkanDeviceLimits::from(&device.limits());
+    let (in_bytes, out_bytes, workgroups) =
+        validate_dekker_df_probe_limits(cases.len(), device_limits)?;
+    let packed_cases = pack_dekker_df_probe_cases(cases);
+
+    let (pipeline, bind_group_layout) = crate::device::vulkan::try_compile_pipeline(
+        device,
+        "vnext-dekker-df-probe-shader",
+        "vnext-dekker-df-probe-pipeline",
+        DEKKER_DF_PROBE_WGSL,
+        "dekker_df_probe",
+    )?;
+
+    let (cases_buf, out_buf, staging_buf, bind_group) =
+        crate::device::vulkan::with_wgpu_error_scopes(
+            device,
+            "vnext-dekker-df-probe-setup",
+            || {
+                let cases_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("vnext-dekker-df-probe-cases"),
+                    size: in_bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("vnext-dekker-df-probe-out"),
+                    size: out_bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("vnext-dekker-df-probe-staging"),
+                    size: out_bytes,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("vnext-dekker-df-probe-bg"),
+                    layout: &bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: cases_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: out_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+                (cases_buf, out_buf, staging_buf, bind_group)
+            },
+        )?;
+
+    crate::device::vulkan::with_wgpu_error_scopes(
+        device,
+        "vnext-dekker-df-probe-dispatch",
+        || {
+            queue.write_buffer(
+                &cases_buf,
+                0,
+                crate::device::vulkan::u32_slice_as_ne_bytes(&packed_cases),
+            );
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vnext-dekker-df-probe-encoder"),
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("vnext-dekker-df-probe-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(workgroups, 1, 1);
+            }
+            encoder.copy_buffer_to_buffer(&out_buf, 0, &staging_buf, 0, out_bytes);
+            queue.submit(Some(encoder.finish()));
+        },
+    )?;
+
+    let gpu_outputs =
+        crate::device::vulkan::readback_staging_buffer(device, &staging_buf, out_bytes, |raw| {
+            raw.as_chunks::<8>()
+                .0
+                .iter()
+                .map(|chunk| DoubleFloat {
+                    hi: f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+                    lo: f32::from_ne_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+                })
+                .collect::<Vec<_>>()
+        })?;
+
+    Ok(evaluate_dekker_df_probe_outputs(
+        adapter_name,
+        backend,
+        cases,
+        &gpu_outputs,
+    ))
+}
+
+/// Probe the production WGSL Dekker `df_*` definitions on an arbitrary `wgpu::Device` + `wgpu::Queue`
+/// using [`default_dekker_df_probe_cases`] via runtime storage buffers.
+///
+/// # Errors
+/// Propagates device limit or readback errors from
+/// [`probe_wgsl_dekker_df_precision_cases_on_device`].
+#[cfg(feature = "vulkan")]
+pub fn probe_wgsl_dekker_df_precision_on_device(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    adapter_name: impl Into<String>,
+    backend: impl Into<String>,
+) -> Result<DfProbeReport, GpuError> {
+    let cases = default_dekker_df_probe_cases();
+    probe_wgsl_dekker_df_precision_cases_on_device(device, queue, adapter_name, backend, &cases)
+}
+
+/// Probe the production WGSL Dekker `df_*` definitions on a [`crate::device::vulkan::VulkanComputeContext`].
+///
+/// # Errors
+/// Propagates device limit or readback errors from
+/// [`probe_wgsl_dekker_df_precision_on_device`].
+#[cfg(feature = "vulkan")]
+pub fn probe_wgsl_dekker_df_precision(
+    ctx: &crate::device::vulkan::VulkanComputeContext,
+) -> Result<DfProbeReport, GpuError> {
+    let info = ctx.adapter_info();
+    let backend = format!("Vulkan ({}, {})", info.device_type, info.driver);
+    probe_wgsl_dekker_df_precision_on_device(ctx.device(), ctx.queue(), &info.name, backend)
+}
+
+/// Enumerate every available Vulkan adapter on the host and run the live WGSL Dekker `df_*`
+/// storage-buffer precision probe on each one.
+///
+/// Returns an empty `Vec` when no Vulkan adapters are present on the host.
+///
+/// # Errors
+/// Returns [`GpuError::VulkanUnavailable`] if Vulkan loader initialization panics, or
+/// [`GpuError::VulkanComputeError`] if a probed adapter fails device initialization/readback.
+#[cfg(feature = "vulkan")]
+pub fn probe_all_vulkan_adapters_dekker_df_precision() -> Result<Vec<DfProbeReport>, GpuError> {
+    let adapters = crate::device::vulkan::enumerate_vulkan_adapters()?;
+    let mut reports = Vec::with_capacity(adapters.len());
+    for info in adapters {
+        let ctx = crate::device::vulkan::get_or_init_vulkan_context(info.adapter_index)?;
+        reports.push(probe_wgsl_dekker_df_precision(&ctx)?);
+    }
+    Ok(reports)
+}
+
+/// Return the cached [`DfProbeReport`] for the default Vulkan SoA runtime adapter, if any
+/// Vulkan adapter is available on the host.
+#[cfg(feature = "vulkan")]
+#[must_use]
+pub fn default_vulkan_dekker_df_probe_report() -> Option<DfProbeReport> {
+    get_or_init_vulkan_soa_runtime().map(VulkanSoaRuntime::dekker_df_probe)
 }
 
 #[cfg(feature = "vulkan")]
@@ -2030,10 +3062,42 @@ struct VulkanSoaRuntime {
     chees_hmc: std::sync::OnceLock<VulkanCheesHmcKernel>,
     smc: std::sync::OnceLock<VulkanSmcKernel>,
     block_csir: std::sync::OnceLock<VulkanBlockCsirKernel>,
+    /// Caches only definitive `Ok(DfProbeReport)` outcomes (either pass or deterministic
+    /// adapter precision failure). Transient execution/OOM/timeout errors fail closed for the
+    /// current call without poisoning `df_probe` permanently.
+    df_probe: std::sync::OnceLock<DfProbeReport>,
+    df_probe_init_lock: std::sync::Mutex<()>,
 }
 
 #[cfg(feature = "vulkan")]
 impl VulkanSoaRuntime {
+    fn dekker_df_probe(&self) -> DfProbeReport {
+        if let Some(cached) = self.df_probe.get() {
+            return cached.clone();
+        }
+        let _init_guard = self
+            .df_probe_init_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = self.df_probe.get() {
+            return cached.clone();
+        }
+        match probe_wgsl_dekker_df_precision(&self.ctx) {
+            Ok(report) => {
+                let _ = self.df_probe.set(report.clone());
+                report
+            }
+            Err(err) => {
+                let info = self.ctx.adapter_info();
+                DfProbeReport::probe_execution_failed(
+                    info.name.clone(),
+                    format!("Vulkan ({}, {})", info.device_type, info.driver),
+                    format!("WGSL Dekker DF probe execution failed: {err}"),
+                )
+            }
+        }
+    }
+
     fn chees_hmc(&self) -> &VulkanCheesHmcKernel {
         self.chees_hmc.get_or_init(|| {
             let (pipeline, bind_group_layout) = crate::device::vulkan::compile_pipeline(
@@ -2120,6 +3184,8 @@ fn get_or_init_vulkan_soa_runtime() -> Option<&'static VulkanSoaRuntime> {
                 chees_hmc: std::sync::OnceLock::new(),
                 smc: std::sync::OnceLock::new(),
                 block_csir: std::sync::OnceLock::new(),
+                df_probe: std::sync::OnceLock::new(),
+                df_probe_init_lock: std::sync::Mutex::new(()),
             })
         })
         .as_ref()
@@ -2283,6 +3349,12 @@ fn try_run_persistent_chees_hmc_wgpu(
     let n_leapfrog_u32 = u32::try_from(config.n_leapfrog).ok()?;
 
     let runtime = get_or_init_vulkan_soa_runtime()?;
+    // Fail-closed WGSL §15.7 / Jeannerod-Zimmermann (ARITH 2025) guard (#320):
+    // refuse the GPU Dekker DF MH acceptance path and fall back to exact host `f64`
+    // MH acceptance if this adapter drops `df_*` error terms or fails the live probe.
+    if !runtime.dekker_df_probe().is_safe_for_df_mh() {
+        return None;
+    }
     let limits = runtime.ctx.limits();
     let workgroups = n_u32.div_ceil(64);
     if workgroups > limits.max_compute_workgroups_per_dimension {
@@ -7502,6 +8574,7 @@ mod weight_extinction_tests {
                 "PERSISTENT_CHEES_HMC_SOA_WGSL",
                 PERSISTENT_CHEES_HMC_SOA_WGSL,
             ),
+            ("DEKKER_DF_PROBE_WGSL", DEKKER_DF_PROBE_WGSL),
             (
                 "WASTE_FREE_TEMPERED_SMC_SOA_WGSL",
                 WASTE_FREE_TEMPERED_SMC_SOA_WGSL,
@@ -7527,6 +8600,33 @@ mod weight_extinction_tests {
                 !words.is_empty(),
                 "SPIR-V output was empty for shader {name}"
             );
+            match std::process::Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.3", "-"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    use std::io::Write;
+                    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    child
+                        .stdin
+                        .take()
+                        .expect("stdin")
+                        .write_all(&bytes)
+                        .expect("write spirv");
+                    let out = child.wait_with_output().expect("wait spirv-val");
+                    assert!(
+                        out.status.success(),
+                        "spirv-val --target-env vulkan1.3 failed for {name}:\nstdout: {}\nstderr: {}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr),
+                    );
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => panic!("failed to spawn spirv-val for {name}: {err}"),
+            }
         }
         assert!(
             PERSISTENT_CHEES_HMC_SOA_WGSL.contains("!(abs(delta_h) <= 1000.0f)"),

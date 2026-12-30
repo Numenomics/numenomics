@@ -1418,3 +1418,209 @@ fn issue_185_vulkan_device_reports_divergences_on_unstable_step_size() {
         "Vulkan WGSL kernel must report non-zero n_divergent on unstable leapfrog blowup"
     );
 }
+
+// ============================================================================
+// Issue #320: WGSL Dekker Double-Float (df_*) Runtime Shader Probe & Guard
+//             (Jeannerod & Zimmermann ARITH 2025 / WGSL §15.7)
+// ============================================================================
+
+#[test]
+fn issue_320_dekker_df_probe_shares_exact_wgsl_defs_and_fails_closed_on_lost_lo() {
+    use numenomics_gpu::device::GpuError;
+    use numenomics_gpu::vnext_soa::{
+        DEKKER_DF_PROBE_WGSL, DfProbeOp, DfProbeReport, PERSISTENT_CHEES_HMC_SOA_WGSL,
+        WGSL_DEKKER_DF_DEFS, default_dekker_df_probe_cases, evaluate_dekker_df_probe_outputs,
+        f32_ulp_distance,
+    };
+
+    // 1. Zero copy-paste drift: production mega-kernel and probe shader share verbatim df_* defs.
+    assert!(
+        PERSISTENT_CHEES_HMC_SOA_WGSL.contains(WGSL_DEKKER_DF_DEFS),
+        "PERSISTENT_CHEES_HMC_SOA_WGSL must embed WGSL_DEKKER_DF_DEFS verbatim"
+    );
+    assert!(
+        DEKKER_DF_PROBE_WGSL.contains(WGSL_DEKKER_DF_DEFS),
+        "DEKKER_DF_PROBE_WGSL must embed WGSL_DEKKER_DF_DEFS verbatim"
+    );
+
+    // 2. ULP distance helper sanity checks (including signed zero and subnormal crossing).
+    assert_eq!(f32_ulp_distance(0.0, -0.0), Some(0));
+    assert_eq!(f32_ulp_distance(1.0, 1.0_f32.next_up()), Some(1));
+    assert_eq!(f32_ulp_distance(-1.0, (-1.0_f32).next_up()), Some(1));
+    let min_sub = f32::from_bits(1);
+    assert_eq!(f32_ulp_distance(-min_sub, min_sub), Some(2));
+    assert_eq!(f32_ulp_distance(f32::NAN, 0.0), None);
+    assert_eq!(f32_ulp_distance(f32::INFINITY, f32::NEG_INFINITY), None);
+    assert_eq!(f32_ulp_distance(f32::INFINITY, f32::INFINITY), Some(0));
+
+    // 3. Adversarial corpus covers every df_* op and produces non-zero error terms `lo`.
+    let cases = default_dekker_df_probe_cases();
+    assert!(cases.len() >= 30);
+    for op in [
+        DfProbeOp::QuickTwoSum,
+        DfProbeOp::TwoSum,
+        DfProbeOp::TwoProd,
+        DfProbeOp::Add,
+        DfProbeOp::Sub,
+        DfProbeOp::Mul,
+        DfProbeOp::Lt,
+    ] {
+        assert!(
+            cases.iter().any(|c| c.op == op),
+            "probe corpus missing op {op:?}"
+        );
+    }
+    let cpu_refs: Vec<DoubleFloat> = cases
+        .iter()
+        .map(numenomics_gpu::vnext_soa::DfProbeCase::eval_cpu_reference)
+        .collect();
+    let nonzero_lo_count = cpu_refs.iter().filter(|r| r.lo != 0.0).count();
+    assert!(
+        nonzero_lo_count >= 15,
+        "expected >= 15 adversarial cases with non-zero Dekker error term lo (got {nonzero_lo_count})"
+    );
+
+    // 4. Exact reference outputs certify safe and bit-exact.
+    let ok_report = evaluate_dekker_df_probe_outputs("CPU-Reference", "CPU", &cases, &cpu_refs);
+    assert!(ok_report.all_passed);
+    assert!(ok_report.all_bit_exact);
+    assert!(ok_report.is_safe_for_df_mh());
+    assert!(ok_report.require_safe_for_df_mh().is_ok());
+    assert_eq!(ok_report.max_ulps_hi, 0);
+    assert_eq!(ok_report.max_ulps_lo, 0);
+    assert_eq!(ok_report.failures.len(), 0);
+
+    // 5. Simulated WGSL §15.7 reassociating compiler dropping Dekker `lo` -> 0.0 must fail closed.
+    let dropped_lo_outputs: Vec<DoubleFloat> = cpu_refs
+        .iter()
+        .map(|r| DoubleFloat { hi: r.hi, lo: 0.0 })
+        .collect();
+    let bad_report = evaluate_dekker_df_probe_outputs(
+        "Simulated-Reassociating-GPU",
+        "Vulkan (Simulated)",
+        &cases,
+        &dropped_lo_outputs,
+    );
+    assert!(!bad_report.all_passed);
+    assert!(!bad_report.is_safe_for_df_mh());
+    assert_eq!(bad_report.failures.len(), nonzero_lo_count);
+    let err = bad_report.require_safe_for_df_mh().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            GpuError::DekkerDfPrecisionLost {
+                ref adapter_name,
+                ref detail,
+            } if adapter_name == "Simulated-Reassociating-GPU" && detail.contains("dropped to 0.0")
+        ),
+        "expected DekkerDfPrecisionLost guard error, got: {err:?}"
+    );
+
+    // 6. Probe execution failure also fails closed.
+    let exec_fail = DfProbeReport::probe_execution_failed("BrokenGPU", "Vulkan", "pipeline error");
+    assert!(!exec_fail.is_safe_for_df_mh());
+    assert!(matches!(
+        exec_fail.require_safe_for_df_mh(),
+        Err(GpuError::DekkerDfPrecisionLost { .. })
+    ));
+}
+
+#[test]
+fn issue_320_dekker_df_probe_validates_buffer_binding_and_workgroup_limits() {
+    use numenomics_gpu::device::{GpuError, VulkanDeviceLimits};
+    use numenomics_gpu::vnext_soa::validate_dekker_df_probe_limits;
+
+    let default_limits = VulkanDeviceLimits::wgpu_default();
+    assert_eq!(
+        validate_dekker_df_probe_limits(64, default_limits),
+        Ok((64 * 32, 64 * 8, 1))
+    );
+    assert!(matches!(
+        validate_dekker_df_probe_limits(0, default_limits),
+        Err(GpuError::InvalidLaunchShape(_))
+    ));
+    let tight_buf = VulkanDeviceLimits {
+        max_buffer_size: 1024,
+        max_storage_buffer_binding_size: 4096,
+        max_compute_workgroups_per_dimension: 65_535,
+    };
+    let buf_err = validate_dekker_df_probe_limits(33, tight_buf).unwrap_err();
+    assert!(
+        matches!(buf_err, GpuError::InvalidLaunchShape(ref msg) if msg.contains("max_buffer_size")),
+        "expected max_buffer_size error, got: {buf_err:?}"
+    );
+    let tight_binding = VulkanDeviceLimits {
+        max_buffer_size: 4096,
+        max_storage_buffer_binding_size: 1024,
+        max_compute_workgroups_per_dimension: 65_535,
+    };
+    let bind_err = validate_dekker_df_probe_limits(33, tight_binding).unwrap_err();
+    assert!(
+        matches!(bind_err, GpuError::InvalidLaunchShape(ref msg) if msg.contains("max_storage_buffer_binding_size")),
+        "expected max_storage_buffer_binding_size error, got: {bind_err:?}"
+    );
+    let tight_wg = VulkanDeviceLimits {
+        max_buffer_size: 256 * 1024 * 1024,
+        max_storage_buffer_binding_size: 128 * 1024 * 1024,
+        max_compute_workgroups_per_dimension: 2,
+    };
+    let wg_err = validate_dekker_df_probe_limits(129, tight_wg).unwrap_err();
+    assert!(
+        matches!(wg_err, GpuError::InvalidLaunchShape(ref msg) if msg.contains("max_compute_workgroups_per_dimension")),
+        "expected workgroup limit error, got: {wg_err:?}"
+    );
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn issue_320_wgsl_dekker_df_shader_probe_on_all_available_adapters() {
+    use numenomics_gpu::vnext_soa::{
+        default_vulkan_dekker_df_probe_report, probe_all_vulkan_adapters_dekker_df_precision,
+    };
+
+    let reports = probe_all_vulkan_adapters_dekker_df_precision()
+        .expect("WGSL Dekker df_* probe enumeration must not error");
+    if reports.is_empty() {
+        assert!(
+            std::env::var_os("NUMENOMICS_REQUIRE_VULKAN").is_none(),
+            "Issue #320: expected at least one Vulkan/wgpu adapter when NUMENOMICS_REQUIRE_VULKAN is set"
+        );
+        eprintln!(
+            "Issue #320: skipping live WGSL df_* shader probe (zero Vulkan adapters available on host)"
+        );
+        return;
+    }
+
+    for report in &reports {
+        println!(
+            "Issue #320 WGSL df_* probe report: adapter={:?}, backend={:?}, cases={}, all_passed={}, all_bit_exact={}, max_ulps_hi={}, max_ulps_lo={}, failures={}",
+            report.adapter_name,
+            report.backend,
+            report.cases_tested,
+            report.all_passed,
+            report.all_bit_exact,
+            report.max_ulps_hi,
+            report.max_ulps_lo,
+            report.failures.len()
+        );
+        assert!(
+            report.all_passed && report.is_safe_for_df_mh(),
+            "WGSL Dekker df_* probe failed on adapter {:?} ({:?}): {:?}",
+            report.adapter_name,
+            report.backend,
+            report.failures
+        );
+        assert!(report.require_safe_for_df_mh().is_ok());
+        assert_eq!(report.max_ulps_hi, 0);
+        assert!(report.max_ulps_lo <= 1);
+    }
+
+    let cached = default_vulkan_dekker_df_probe_report()
+        .expect("default Vulkan runtime should cache a Dekker DF probe report");
+    assert!(
+        cached.is_safe_for_df_mh(),
+        "default Vulkan adapter {:?} failed cached Dekker DF guard: {:?}",
+        cached.adapter_name,
+        cached.failures
+    );
+}
