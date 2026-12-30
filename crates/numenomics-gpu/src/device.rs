@@ -83,6 +83,16 @@ pub enum GpuError {
         /// Human-readable description of the stage or block where extinction occurred.
         detail: String,
     },
+    /// WGSL Dekker double-float (`df_*`) runtime shader probe detected lost error terms
+    /// (e.g., compiler reassociation of `b - (s - a)` or broken Veltkamp split under WGSL §15.7),
+    /// degrading `df_*` toward plain `f32`.
+    #[error("WGSL Dekker double-float precision probe failed on {adapter_name}: {detail}")]
+    DekkerDfPrecisionLost {
+        /// Name of the GPU/Vulkan adapter that failed the probe.
+        adapter_name: String,
+        /// Summary of the precision failure(s).
+        detail: String,
+    },
 }
 
 /// Controls whether `bf16` arithmetic requires native GPU hardware support
@@ -1391,29 +1401,53 @@ fn coalesced_row_reduce_f64_wg256(@builtin(global_invocation_id) gid: vec3<u32>)
         decode: impl FnOnce(&[u8]) -> T,
     ) -> Result<T, GpuError> {
         let slice = staging_buf.slice(..byte_len);
-        let map_result: Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>> =
-            Arc::new(Mutex::new(None));
-        let map_result_cb = Arc::clone(&map_result);
+        let state = Arc::new((
+            Mutex::new(None::<Result<(), wgpu::BufferAsyncError>>),
+            Condvar::new(),
+        ));
+        let state_cb = Arc::clone(&state);
         slice.map_async(wgpu::MapMode::Read, move |res| {
-            if let Ok(mut slot) = map_result_cb.lock() {
+            let (lock, cvar) = &*state_cb;
+            if let Ok(mut slot) = lock.lock() {
                 *slot = Some(res);
+                cvar.notify_one();
             }
         });
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| GpuError::VulkanComputeError {
-                message: format!("device poll failed: {e}"),
-            })?;
 
-        let status = map_result
-            .lock()
-            .map_err(|_| GpuError::VulkanComputeError {
-                message: "staging buffer callback lock poisoned".to_owned(),
-            })?
-            .take()
-            .ok_or_else(|| GpuError::VulkanComputeError {
+        let (lock, cvar) = &*state;
+        let status = {
+            let mut completed = None;
+            // Drive device polling until our callback fires. Under concurrent submissions on a
+            // shared `wgpu::Device`, another thread's `device.poll` may have already dequeued our
+            // callback and still be executing it when our `poll` returns `QueueEmpty`, so wait
+            // briefly on the condvar before re-polling.
+            for _ in 0..200 {
+                device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .map_err(|e| GpuError::VulkanComputeError {
+                        message: format!("device poll failed: {e}"),
+                    })?;
+                let mut guard = lock.lock().map_err(|_| GpuError::VulkanComputeError {
+                    message: "staging buffer callback lock poisoned".to_owned(),
+                })?;
+                if let Some(res) = guard.take() {
+                    completed = Some(res);
+                    break;
+                }
+                let (mut waited, _) = cvar
+                    .wait_timeout(guard, std::time::Duration::from_millis(5))
+                    .map_err(|_| GpuError::VulkanComputeError {
+                        message: "staging buffer callback lock poisoned".to_owned(),
+                    })?;
+                if let Some(res) = waited.take() {
+                    completed = Some(res);
+                    break;
+                }
+            }
+            completed.ok_or_else(|| GpuError::VulkanComputeError {
                 message: "staging buffer map callback did not complete".to_owned(),
-            })?;
+            })?
+        };
         status.map_err(|e| GpuError::VulkanComputeError {
             message: format!("staging buffer map failed: {e}"),
         })?;
