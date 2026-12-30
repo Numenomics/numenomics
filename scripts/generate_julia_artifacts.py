@@ -260,9 +260,9 @@ def git_tree_sha1_from_tarball(tarball_path: pathlib.Path) -> str:
             parts = _normalize_tar_path(member.name)
             if not parts:
                 continue
+            all_members.append(tuple(parts))
             if member.isdir():
                 continue
-            all_members.append(tuple(parts))
             if member.issym():
                 _validate_symlink_syntax(parts, member.linkname)
                 symlinks[tuple(parts)] = member.linkname

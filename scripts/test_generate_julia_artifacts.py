@@ -281,6 +281,20 @@ class GenerateJuliaArtifactsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gja.git_tree_sha1_from_tarball(tar_path)
 
+        # (d) Directory entry traversing through a symlinked parent rejected
+        with tempfile.TemporaryDirectory() as tmp:
+            tar_path = pathlib.Path(tmp) / "dir_under_sym.tar.gz"
+            with tarfile.open(tar_path, "w:gz", format=tarfile.PAX_FORMAT) as tf:
+                s = tarfile.TarInfo(name="alias")
+                s.type = tarfile.SYMTYPE
+                s.linkname = "."
+                tf.addfile(s)
+                d = tarfile.TarInfo(name="alias/subdir")
+                d.type = tarfile.DIRTYPE
+                tf.addfile(d)
+            with self.assertRaises(ValueError):
+                gja.git_tree_sha1_from_tarball(tar_path)
+
 
 if __name__ == "__main__":
     unittest.main()
