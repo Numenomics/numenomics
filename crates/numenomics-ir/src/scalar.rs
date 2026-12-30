@@ -219,6 +219,11 @@ pub trait Real:
     fn log_sigmoid(&self) -> Self {
         -(-self.clone()).softplus()
     }
+    /// `ln(1 + x^2)`, overflow-free across the real line.
+    #[must_use]
+    fn log1p_sq(&self) -> Self {
+        self.sq().ln_1p()
+    }
     /// Branchless positive-finite domain witness: `0.0` when `x > 0` and finite, `NaN` otherwise.
     #[must_use]
     fn assert_pos_finite(&self) -> Self {
@@ -329,6 +334,10 @@ impl Real for f64 {
     #[inline]
     fn ln_1p(&self) -> Self {
         f64::ln_1p(*self)
+    }
+    #[inline]
+    fn log1p_sq(&self) -> Self {
+        special::log1p_sq(*self)
     }
     #[inline]
     fn exp_m1(&self) -> Self {
@@ -549,6 +558,13 @@ impl<T: Real> Real for Jet2<T> {
     fn ln_1p(&self) -> Self {
         let r = self.v.add_f(1.0).recip();
         self.chain(self.v.ln_1p(), r.clone(), -r.sq())
+    }
+    fn log1p_sq(&self) -> Self {
+        let z2 = self.v.sq();
+        let inv = z2.add_f(1.0).recip();
+        let d1 = self.v.scale(2.0) * inv.clone();
+        let d2 = (T::cst(1.0) - z2).scale(2.0) * inv.sq();
+        self.chain(self.v.log1p_sq(), d1, d2)
     }
     fn exp_m1(&self) -> Self {
         let e = self.v.exp();
@@ -824,6 +840,10 @@ impl<T: Real> Real for Dual<T> {
     }
     fn ln_1p(&self) -> Self {
         self.chain(self.v.ln_1p(), self.v.add_f(1.0).recip())
+    }
+    fn log1p_sq(&self) -> Self {
+        let d1 = self.v.scale(2.0) * self.v.sq().add_f(1.0).recip();
+        self.chain(self.v.log1p_sq(), d1)
     }
     fn exp_m1(&self) -> Self {
         self.chain(self.v.exp_m1(), self.v.exp())

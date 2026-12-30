@@ -624,6 +624,18 @@ fn un_derivs_1_2(op: UnOp, va: f64, vi: f64) -> (f64, f64) {
             let t = (1.0 + va).recip();
             (t, -(t * t))
         }
+        UnOp::Log1pSq => {
+            if va.abs() > 1e150 {
+                let inv = va.recip();
+                let inv2 = inv * inv;
+                let t = (1.0 + inv2).recip();
+                (2.0 * inv * t, 2.0 * (inv2 - 1.0) * inv2 * t * t)
+            } else {
+                let z2 = va * va;
+                let t = (1.0 + z2).recip();
+                (2.0 * va * t, 2.0 * (1.0 - z2) * t * t)
+            }
+        }
         UnOp::Expm1 => {
             let e = vi + 1.0;
             (e, e)

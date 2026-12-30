@@ -207,6 +207,79 @@ pub(super) unsafe fn vmath_hypot_inlined<const FMA: bool>(a: &[f64], b: &[f64], 
     }
     vmath::hypot_inlined::<FMA>(a, b, out);
 }
+
+/// Dispatch `vmath::ln1p` without crossing a `#[target_feature]` / `vzeroupper` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_ln1p_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::ln1p_avx2_slice(a, out) };
+        return;
+    }
+    vmath::ln1p_inlined(a, out);
+}
+
+/// Dispatch `vmath::log1p_sq` without crossing a `#[target_feature]` / `vzeroupper` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_log1p_sq_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::log1p_sq_avx2_slice(a, out) };
+        return;
+    }
+    vmath::log1p_sq_inlined(a, out);
+}
+
+/// Dispatch 4-wide AVX2 `vmath::lgamma` without crossing a `#[target_feature]` / `vzeroupper` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_lgamma_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::lgamma_avx2_slice(a, out) };
+        return;
+    }
+    vmath::lgamma_inlined::<FMA>(a, out);
+}
+
+/// Dispatch fused 4-wide AVX2 `dst[i] += g[i] * digamma(x[i])` without crossing a
+/// `#[target_feature]` / `vzeroupper` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_add_lgamma_grad_inlined<const FMA: bool>(
+    dst: &mut [f64],
+    g: &[f64],
+    x: &[f64],
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::add_lgamma_grad_avx2_slice(dst, g, x) };
+        return;
+    }
+    vmath::add_lgamma_grad_inlined::<FMA>(dst, g, x);
+}
 /// Groups of fewer equal operations are not worth a batch.
 const MIN_BATCH: usize = 4;
 
@@ -667,6 +740,14 @@ impl Program {
                             // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
                             unsafe { vmath_ln_inlined::<FMA>(a, out) };
                         }
+                        UnOp::Ln1p => {
+                            // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                            unsafe { vmath_ln1p_inlined::<FMA>(a, out) };
+                        }
+                        UnOp::Log1pSq => {
+                            // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                            unsafe { vmath_log1p_sq_inlined::<FMA>(a, out) };
+                        }
                         UnOp::Softplus => {
                             softplus_with_subnormal_tail::<FMA>(
                                 a,
@@ -695,7 +776,10 @@ impl Program {
                             unsafe { vmath_normal_lccdf_inlined::<FMA>(a, out) };
                         }
                         UnOp::Erf => vmath::erf_inlined::<FMA>(a, out),
-                        UnOp::Lgamma => vmath::lgamma_inlined::<FMA>(a, out),
+                        UnOp::Lgamma => {
+                            // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                            unsafe { vmath_lgamma_inlined::<FMA>(a, out) };
+                        }
                         UnOp::AssertPosFinite => vmath::zip_with_inlined(
                             |x, _| {
                                 if x > 0.0 && x.is_finite() {
@@ -964,7 +1048,26 @@ impl Program {
                 }
                 Op::Un(UnOp::Lgamma, a) => {
                     if let Index::Run(s) = a {
-                        vmath::add_lgamma_grad_inlined::<FMA>(
+                        // SAFETY: `FMA == true` only inside `reverse_avx2` (`avx2,fma`).
+                        unsafe {
+                            vmath_add_lgamma_grad_inlined::<FMA>(
+                                &mut done[*s..*s + n],
+                                g,
+                                &vals[*s..*s + n],
+                            );
+                        }
+                    } else {
+                        let x = a.slice(vals, n, ta);
+                        tb.clear();
+                        tb.resize(n, 0.0);
+                        // SAFETY: `FMA == true` only inside `reverse_avx2` (`avx2,fma`).
+                        unsafe { vmath_add_lgamma_grad_inlined::<FMA>(tb, g, x) };
+                        a.scatter_add_inlined::<FMA>(done, tb, one);
+                    }
+                }
+                Op::Un(UnOp::Log1pSq, a) => {
+                    if let Index::Run(s) = a {
+                        vmath::add_log1p_sq_grad_inlined::<FMA>(
                             &mut done[*s..*s + n],
                             g,
                             &vals[*s..*s + n],
@@ -973,7 +1076,7 @@ impl Program {
                         let x = a.slice(vals, n, ta);
                         tb.clear();
                         tb.resize(n, 0.0);
-                        vmath::add_lgamma_grad_inlined::<FMA>(tb, g, x);
+                        vmath::add_log1p_sq_grad_inlined::<FMA>(tb, g, x);
                         a.scatter_add_inlined::<FMA>(done, tb, one);
                     }
                 }
@@ -1663,6 +1766,35 @@ impl ProgramBuilder {
         }
     }
 
+    /// Matches `{a, b} = {c * p, c * (1.0 - p)}` on the hash-consed tape ONLY when both `c` and
+    /// `p` are the exact same graph nodes (`u32` IDs), returning `Some(c)`.
+    ///
+    /// Used strictly by `Beta(a, b)` where both `a` and `b` remain guarded by positivity checks
+    /// and `-lgamma(a) - lgamma(b)`, preserving exact NaN and boundary (`p = 0` or `1`) rejection.
+    #[allow(clippy::float_cmp)]
+    pub(crate) fn match_complement_mul_sum(&self, a: u32, b: u32) -> Option<u32> {
+        let TNode::Bin(BinOp::Mul, a0, a1) = self.node(a) else {
+            return None;
+        };
+        let TNode::Bin(BinOp::Mul, b0, b1) = self.node(b) else {
+            return None;
+        };
+        let is_one_minus = |cand: u32, p: u32| -> bool {
+            matches!(
+                self.node(cand),
+                TNode::Bin(BinOp::Sub, lhs, rhs) if self.as_const(lhs) == Some(1.0) && rhs == p
+            )
+        };
+        for (ca, pa) in [(a0, a1), (a1, a0)] {
+            for (cb, pb) in [(b0, b1), (b1, b0)] {
+                if ca == cb && (is_one_minus(pb, pa) || is_one_minus(pa, pb)) {
+                    return Some(ca);
+                }
+            }
+        }
+        None
+    }
+
     /// Expression standing for a node, understood by [`Self::expr`]. Using it in place of the
     /// expression the node was built from keeps expressions small however long the
     /// computation gets.
@@ -1741,7 +1873,9 @@ impl ProgramBuilder {
                     UnOp::Neg => (-hi, -lo),
                     UnOp::Sqrt => (lo.max(0.0).sqrt(), hi.sqrt()),
                     UnOp::Square | UnOp::Abs if lo >= 0.0 => (apply_un(op, &lo), apply_un(op, &hi)),
-                    UnOp::Square | UnOp::Abs | UnOp::Exp | UnOp::Softplus => NONNEGATIVE,
+                    UnOp::Square | UnOp::Abs | UnOp::Exp | UnOp::Softplus | UnOp::Log1pSq => {
+                        NONNEGATIVE
+                    }
                     UnOp::Sigmoid => (0.0, 1.0),
                     UnOp::PowI(k) if k > 0 && lo >= 0.0 && hi <= 1.0 => (0.0, 1.0),
                     UnOp::PowI(_) | UnOp::Recip | UnOp::Ln1p if lo >= 0.0 => NONNEGATIVE,
@@ -1830,6 +1964,12 @@ impl ProgramBuilder {
                         UnOp::Ln1p => {
                             let y = self.bin(BinOp::Add, one, x);
                             self.un(UnOp::Recip, y)
+                        }
+                        UnOp::Log1pSq => {
+                            let two_x = self.bin(BinOp::Add, x, x);
+                            let x2 = self.un(UnOp::Square, x);
+                            let denom = self.bin(BinOp::Add, one, x2);
+                            self.bin(BinOp::Div, two_x, denom)
                         }
                         UnOp::Expm1 => self.bin(BinOp::Add, id, one),
                         UnOp::Softplus => self.un(UnOp::Sigmoid, x),

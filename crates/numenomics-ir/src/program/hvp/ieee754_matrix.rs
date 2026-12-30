@@ -34,7 +34,7 @@ const EDGE_GRID: [f64; 23] = [
     f64::NAN,
 ];
 
-const ALL_UNOPS: [UnOp; 27] = [
+const ALL_UNOPS: [UnOp; 28] = [
     UnOp::Neg,
     UnOp::Abs,
     UnOp::Exp,
@@ -46,6 +46,7 @@ const ALL_UNOPS: [UnOp; 27] = [
     UnOp::Cos,
     UnOp::Atan,
     UnOp::Ln1p,
+    UnOp::Log1pSq,
     UnOp::Expm1,
     UnOp::Softplus,
     UnOp::Sigmoid,

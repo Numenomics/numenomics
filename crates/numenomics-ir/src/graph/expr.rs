@@ -36,6 +36,8 @@ pub enum UnOp {
     Atan,
     /// `ln(1+x)`.
     Ln1p,
+    /// Overflow-free `ln(1 + x^2)`.
+    Log1pSq,
     /// `e^x - 1`.
     Expm1,
     /// `ln(1+e^x)`.
@@ -485,6 +487,7 @@ pub(crate) fn apply_un<T: Real>(op: UnOp, x: &T) -> T {
         UnOp::Cos => x.cos(),
         UnOp::Atan => x.atan(),
         UnOp::Ln1p => x.ln_1p(),
+        UnOp::Log1pSq => x.log1p_sq(),
         UnOp::Expm1 => x.exp_m1(),
         UnOp::Softplus => x.softplus(),
         UnOp::Sigmoid => x.sigmoid(),
@@ -524,6 +527,14 @@ pub(crate) fn un_derivative(op: UnOp, va: f64, vi: f64) -> f64 {
         UnOp::Cos => -va.sin(),
         UnOp::Atan => (1.0 + va * va).recip(),
         UnOp::Ln1p => (1.0 + va).recip(),
+        UnOp::Log1pSq => {
+            if va.abs() > 1e150 {
+                let inv = va.recip();
+                (2.0 * inv) / (1.0 + inv * inv)
+            } else {
+                (2.0 * va) / (1.0 + va * va)
+            }
+        }
         UnOp::Expm1 => vi + 1.0,
         UnOp::Sigmoid => {
             // Exact for all `va`: avoids catastrophic cancellation in `1 - vi` when `va >> 1`.
@@ -572,7 +583,7 @@ pub(crate) fn un_derivative(op: UnOp, va: f64, vi: f64) -> f64 {
                 -(-0.5 * va * va - numenomics_core::special::HALF_LN_2PI - vi).exp()
             }
         }
-        UnOp::Lgamma => apply_un(op, &Dual::seed(va, 1.0)).d,
+        UnOp::Lgamma => numenomics_core::special::digamma(va),
     }
 }
 

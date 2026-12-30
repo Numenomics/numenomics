@@ -951,6 +951,21 @@ impl DensityBuilder {
         Ok(lo >= 0.0 && hi <= f64::INFINITY)
     }
 
+    /// Matches `{a, b} = {c * p, c * (1 - p)}` on the hash-consed program DAG (exact same node
+    /// IDs for `c` and `p`), returning `Some(handle(c))` for `Beta` concentration hoisting.
+    pub(crate) fn complement_mul_sum(
+        &mut self,
+        a: &Expr,
+        b: &Expr,
+    ) -> Result<Option<Expr>, String> {
+        let ida = self.program.expr(a)?;
+        let idb = self.program.expr(b)?;
+        Ok(self
+            .program
+            .match_complement_mul_sum(ida, idb)
+            .map(|c| self.program.handle(c)))
+    }
+
     fn nodes(&mut self, exprs: &[Expr]) -> Result<Vec<u32>, String> {
         exprs.iter().map(|e| self.program.expr(e)).collect()
     }
@@ -1103,9 +1118,11 @@ impl DensityBuilder {
                     self.term(t, k);
                 }
                 self.offset -= 0.5 * special::LN_PI;
-                let z2 = self.squared_z(a[0], a[2], sigma);
-                let ratio = self.bin(BinOp::Div, z2, nu);
-                let tail = self.un(UnOp::Ln1p, ratio);
+                let sqrt_nu = self.un(UnOp::Sqrt, nu);
+                let s_sqrt_nu = self.bin(BinOp::Mul, sigma, sqrt_nu);
+                let r = self.bin(BinOp::Sub, a[0], a[2]);
+                let w = self.bin(BinOp::Div, r, s_sqrt_nu);
+                let tail = self.un(UnOp::Log1pSq, w);
                 let t = self.bin(BinOp::Mul, half_nu1, tail);
                 self.term(t, -1.0);
             }
@@ -1114,8 +1131,9 @@ impl DensityBuilder {
                 self.offset -= special::LN_PI;
                 let ls = self.un(UnOp::Ln, a[2]);
                 self.term(ls, -1.0);
-                let z2 = self.squared_z(a[0], a[1], a[2]);
-                let tail = self.un(UnOp::Ln1p, z2);
+                let r = self.bin(BinOp::Sub, a[0], a[1]);
+                let z = self.bin(BinOp::Div, r, a[2]);
+                let tail = self.un(UnOp::Log1pSq, z);
                 self.term(tail, -1.0);
             }
             FactorKind::Gamma => {
@@ -1148,7 +1166,10 @@ impl DensityBuilder {
                     let t = self.bin(BinOp::Mul, m1, l);
                     self.term(t, 1.0);
                 }
-                let pq = self.bin(BinOp::Add, p, q);
+                let pq = self
+                    .program
+                    .match_complement_mul_sum(p, q)
+                    .unwrap_or_else(|| self.bin(BinOp::Add, p, q));
                 for (s, k) in [(pq, 1.0), (p, -1.0), (q, -1.0)] {
                     let t = self.un(UnOp::Lgamma, s);
                     self.term(t, k);
@@ -1319,13 +1340,6 @@ impl DensityBuilder {
                 }
             }
         }
-    }
-
-    /// `((x - mu) / sigma)^2`.
-    fn squared_z(&mut self, x: u32, mu: u32, sigma: u32) -> u32 {
-        let r = self.bin(BinOp::Sub, x, mu);
-        let z = self.bin(BinOp::Div, r, sigma);
-        self.un(UnOp::Square, z)
     }
 
     /// `alpha ln beta - ln G(alpha) + (sign alpha - 1) ln x`, shared by the gamma families.
