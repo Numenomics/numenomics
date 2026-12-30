@@ -8,7 +8,8 @@ use crate::dynamic_block::{DynamicBlockElimination, eliminate_dynamic_block_with
 use crate::fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
 use crate::hmm_marginal::{HmmMarginalElimination, eliminate_hmm_marginal};
 use crate::logquad::{
-    BlockDiagElimination, derive_bijectors, eliminate_block_diag_logquad, skipped_logquad_decisions,
+    BlockDiagElimination, collect_expr_vars, derive_bijectors, eliminate_block_diag_logquad,
+    skipped_logquad_decisions,
 };
 use crate::logquad_multi_obs::{
     MultiObsBlockDiagElimination, eliminate_multi_obs_block_diag_logquad,
@@ -725,33 +726,97 @@ fn compile_with_passes(
             .chain(model.emits.iter().map(|e| e.name.as_str()))
             .collect();
         let mut nc_done = Vec::new();
+        // Reserve every state variable bound directly by state offset in certified Pass 3 HMM
+        // and Pass 4 runtime blocks so Pass 5 never moves them into `deterministic_vars`.
+        for hmm in &hmm_marginals {
+            let hmm_refs = [
+                hmm.init_probs_var,
+                hmm.trans_var,
+                hmm.emission_mu_var,
+                hmm.emission_sigma_var,
+            ];
+            let owner = format!("Pass 3 HMM `{}`", hmm.discrete_name);
+            reserve_nc_vars(
+                &current,
+                &hmm_refs,
+                &mut nc_done,
+                &mut decisions,
+                &owner,
+                &hmm.rewrite.explain.spans,
+            );
+        }
+        for elim in &eliminations {
+            let mut refs = Vec::new();
+            collect_expr_vars(&current, elim.prior_mean, &mut refs);
+            collect_expr_vars(&current, elim.prior_sd, &mut refs);
+            collect_expr_vars(&current, elim.obs_sd, &mut refs);
+            let owner = format!("Pass 4 LogQuad `{}`", elim.eliminated_name);
+            reserve_nc_vars(
+                &current,
+                &refs,
+                &mut nc_done,
+                &mut decisions,
+                &owner,
+                &elim.rewrite.explain.spans,
+            );
+        }
+        for mv in &mv_eliminations {
+            let mut mv_refs = vec![mv.prior_mu_var, mv.obs_sigma_var];
+            if let Some(tau) = mv.prior_tau_var {
+                mv_refs.push(tau);
+            }
+            if let Some(chol) = mv.prior_chol_corr_var {
+                mv_refs.push(chol);
+            }
+            let owner = format!("Pass 4 MV block `{}`", mv.eliminated_name);
+            reserve_nc_vars(
+                &current,
+                &mv_refs,
+                &mut nc_done,
+                &mut decisions,
+                &owner,
+                &mv.rewrite.explain.spans,
+            );
+        }
+        for nc_mv in &nc_mv_eliminations {
+            let mut refs = Vec::new();
+            collect_expr_vars(&current, nc_mv.obs_sd, &mut refs);
+            for term in &nc_mv.terms {
+                if let Some(mu) = term.prior_mean {
+                    collect_expr_vars(&current, mu, &mut refs);
+                }
+                if let Some(sd) = term.prior_sd {
+                    collect_expr_vars(&current, sd, &mut refs);
+                }
+            }
+            let names = nc_mv
+                .terms
+                .iter()
+                .map(|t| t.eliminated_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let owner = format!("Pass 4 non-centered MV block `[{names}]`");
+            reserve_nc_vars(
+                &current,
+                &refs,
+                &mut nc_done,
+                &mut decisions,
+                &owner,
+                &nc_mv.rewrite.explain.spans,
+            );
+        }
         for gp in &dense_gp_eliminations {
             let mut gp_refs = Vec::new();
             collect_dense_gp_referenced_vars(&current, gp, &mut gp_refs);
-            for vid in gp_refs {
-                if !nc_done.contains(&vid) {
-                    nc_done.push(vid);
-                    if current.state_vars.iter().any(|v| {
-                        v.id == vid
-                            && v.ty.dtype == numenomics_model::Dtype::Real
-                            && v.ty.support == Support::Real
-                            && v.ty.dims.len() == 1
-                    }) && let Some(name) = lookup_var_name(&current, vid)
-                    {
-                        decisions.push(Decision {
-                            pass: 5,
-                            rule: RuleId::new("non_center_chart"),
-                            status: DecisionStatus::Skipped,
-                            reason: format!(
-                                "{name} referenced by Pass 4 dense GP `{}`; kept in state_vars",
-                                gp.eliminated_name
-                            ),
-                            spans: gp.rewrite.explain.spans.clone(),
-                            predicted_cost: None,
-                        });
-                    }
-                }
-            }
+            let owner = format!("Pass 4 dense GP `{}`", gp.eliminated_name);
+            reserve_nc_vars(
+                &current,
+                &gp_refs,
+                &mut nc_done,
+                &mut decisions,
+                &owner,
+                &gp.rewrite.explain.spans,
+            );
         }
         while let Some(nc) = non_center_one_with_reserved(&current, &nc_done, &reserved_names)? {
             opts.admit(&nc.rewrite, &nc.certificate)?;
@@ -809,6 +874,38 @@ fn compile_with_passes(
         optimize,
         coordinates,
     })
+}
+
+fn reserve_nc_vars(
+    current: &Density<Constrained>,
+    vars: &[VarId],
+    nc_done: &mut Vec<VarId>,
+    decisions: &mut Vec<Decision>,
+    owner_desc: &str,
+    spans: &[numenomics_model::SourceSpan],
+) {
+    for &vid in vars {
+        if nc_done.contains(&vid) {
+            continue;
+        }
+        nc_done.push(vid);
+        if current.state_vars.iter().any(|v| {
+            v.id == vid
+                && v.ty.dtype == numenomics_model::Dtype::Real
+                && v.ty.support == Support::Real
+                && v.ty.dims.len() == 1
+        }) && let Some(name) = lookup_var_name(current, vid)
+        {
+            decisions.push(Decision {
+                pass: 5,
+                rule: RuleId::new("non_center_chart"),
+                status: DecisionStatus::Skipped,
+                reason: format!("{name} referenced by {owner_desc}; kept in state_vars"),
+                spans: spans.to_vec(),
+                predicted_cost: None,
+            });
+        }
+    }
 }
 
 fn lookup_dim_name(density: &Density<Constrained>, dim: DimId) -> Option<&str> {
