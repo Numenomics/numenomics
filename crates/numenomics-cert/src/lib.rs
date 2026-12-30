@@ -14,11 +14,11 @@ pub mod sparse_gaussian;
 pub mod tono;
 
 pub use cert::{
-    CertWitness, DenseGpWitness, DynamicBlockLinearTermWitness, DynamicBlockObsWitness,
-    DynamicBlockTermAccess, DynamicBlockVarWitness, DynamicBlockWitness, FpRewriteSite,
-    FpStabilizeWitness, HmmMarginalWitness, KERNEL_DENSE_GP_MARGINAL, KERNEL_DENSE_GP_MATHERON,
-    KERNEL_DYNAMIC_BLOCK_MARGINAL, KERNEL_DYNAMIC_BLOCK_RECONSTRUCT, KERNEL_LOGQUAD_COND_LINEAR,
-    KERNEL_LOGQUAD_COND_PREC, KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR,
+    CertWitness, DenseGpWitness, DynamicBlockLinearTermWitness, DynamicBlockMarkovPrior,
+    DynamicBlockObsWitness, DynamicBlockTermAccess, DynamicBlockVarWitness, DynamicBlockWitness,
+    FpRewriteSite, FpStabilizeWitness, HmmMarginalWitness, KERNEL_DENSE_GP_MARGINAL,
+    KERNEL_DENSE_GP_MATHERON, KERNEL_DYNAMIC_BLOCK_MARGINAL, KERNEL_DYNAMIC_BLOCK_RECONSTRUCT,
+    KERNEL_LOGQUAD_COND_LINEAR, KERNEL_LOGQUAD_COND_PREC, KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR,
     KERNEL_LOGQUAD_MULTI_OBS_COND_PREC, KERNEL_LOGQUAD_MULTI_OBS_MARGINAL,
     KERNEL_LOGQUAD_MV_COND_LINEAR, KERNEL_LOGQUAD_MV_COND_PREC, KERNEL_LOGQUAD_NC_COND_LINEAR,
     KERNEL_LOGQUAD_NC_COND_PREC, KERNEL_LOGQUAD_NC_MV_COND_LINEAR, KERNEL_LOGQUAD_NC_MV_COND_PREC,

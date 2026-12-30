@@ -689,6 +689,46 @@ impl DenseGpWitness {
     }
 }
 
+/// First-order linear-Gaussian Markov prior structure on a 1D `DimKind::Seq` plate:
+/// `x[0] ~ normal(init_mean, prior_sd(0))` and
+/// `x[t] ~ normal(step_drift(t) + (±step_coef(t)) * x[t - 1], prior_sd(t))` for `t >= 1`.
+///
+/// The lower-bidiagonal factor `B` (`B_{t,t} = 1`, `B_{t,t-1} = -(±step_coef(t))`) has
+/// `det(B) = 1`, so `P(θ) = B^T diag(1 / prior_sd(t)^2) B` is unconditionally SPD for all
+/// strictly positive `prior_sd(t) > 0` and all finite `step_coef(t)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DynamicBlockMarkovPrior {
+    /// Initial mean expression at `t == 0` (free of all eliminated variables).
+    pub init_mean: ExprId,
+    /// Optional additive drift expression for `t >= 1` (free of all eliminated variables).
+    pub step_drift: Option<ExprId>,
+    /// Optional lag-1 AR(1) coefficient multiplying `x[t - 1]` (`None` denotes unit `1.0`).
+    pub step_coef: Option<ExprId>,
+    /// When `true`, the lag-1 term enters with a minus sign (`-(step_coef) * x[t - 1]`).
+    pub negate_coef: bool,
+}
+
+impl DynamicBlockMarkovPrior {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.init_mean.0);
+        match self.step_drift {
+            None => enc.write_tag(0),
+            Some(e) => {
+                enc.write_tag(1);
+                enc.write_u32(e.0);
+            }
+        }
+        match self.step_coef {
+            None => enc.write_tag(0),
+            Some(e) => {
+                enc.write_tag(1);
+                enc.write_u32(e.0);
+            }
+        }
+        enc.write_tag(u8::from(self.negate_coef));
+    }
+}
+
 /// One eliminated Gaussian latent variable inside a [`DynamicBlockWitness`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DynamicBlockVarWitness {
@@ -698,12 +738,16 @@ pub struct DynamicBlockVarWitness {
     pub plate_dim: Option<DimId>,
     /// Factor ID of the unmodified Gaussian prior `x ~ normal(prior_mean, prior_sd)`.
     pub prior_factor_id: FactorId,
-    /// Prior mean expression (free of all eliminated variables).
+    /// Prior mean expression (free of all eliminated variables unless `markov_prior` is `Some`).
     pub prior_mean: ExprId,
     /// Prior standard deviation expression (free of all eliminated variables, strictly positive).
     pub prior_sd: ExprId,
     /// `true` iff prior is `normal(0, 1)` (`scaledDesign_precision` applies with `P = I`).
     pub is_non_centered: bool,
+    /// Optional first-order linear-Gaussian Markov prior on a `DimKind::Seq` plate
+    /// (tridiagonal precision `P(θ) = B^T W(θ) B`).
+    #[serde(default)]
+    pub markov_prior: Option<DynamicBlockMarkovPrior>,
 }
 
 impl DynamicBlockVarWitness {
@@ -720,6 +764,13 @@ impl DynamicBlockVarWitness {
         enc.write_u32(self.prior_mean.0);
         enc.write_u32(self.prior_sd.0);
         enc.write_tag(u8::from(self.is_non_centered));
+        match &self.markov_prior {
+            None => enc.write_tag(0),
+            Some(mp) => {
+                enc.write_tag(1);
+                mp.encode_canonical(enc);
+            }
+        }
     }
 }
 
@@ -804,7 +855,8 @@ impl DynamicBlockLinearTermWitness {
 /// One Gaussian observation factor absorbed into a [`DynamicBlockWitness`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DynamicBlockObsWitness {
-    /// Factor ID of the unmodified `Observed Normal` likelihood in `pre`.
+    /// Factor ID of the `Observed Normal` likelihood in `pre` (unmodified or single `Stage::Data`
+    /// `DistModifier::Mi { is_missing }`).
     pub factor_id: FactorId,
     /// Optional observation plate dimension (`None` for a scalar observation).
     pub obs_dim: Option<DimId>,
@@ -816,6 +868,9 @@ pub struct DynamicBlockObsWitness {
     pub offset: Option<ExprId>,
     /// Additive linear terms in the eliminated variables (`>= 1`).
     pub terms: Vec<DynamicBlockLinearTermWitness>,
+    /// Optional `Stage::Data` missingness indicator expression from `DistModifier::Mi`.
+    #[serde(default)]
+    pub missing_mask: Option<ExprId>,
 }
 
 impl DynamicBlockObsWitness {
@@ -838,6 +893,13 @@ impl DynamicBlockObsWitness {
             }
         }
         enc.write_slice(&self.terms, |e, t| t.encode_canonical(e));
+        match self.missing_mask {
+            None => enc.write_tag(0),
+            Some(m) => {
+                enc.write_tag(1);
+                enc.write_u32(m.0);
+            }
+        }
     }
 }
 

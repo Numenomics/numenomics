@@ -1281,9 +1281,25 @@ impl ReducedPosterior {
         for (p, &orig_idx) in blk.perm_fwd.iter().enumerate() {
             x_orig[orig_idx] = x_perm[p];
         }
+        let mut log_jac_tau = 0.0_f64;
+        if let Some((mu_off, tau_off)) = blk.whitened_affine {
+            let mu_slice = &flat_params[mu_off..mu_off + dim];
+            let tau_slice = &flat_params[tau_off..tau_off + dim];
+            for k in 0..dim {
+                let mu_k = mu_slice[k];
+                let tau_k = tau_slice[k];
+                if !mu_k.is_finite() || !tau_k.is_finite() || tau_k <= 0.0 {
+                    return Err(format!(
+                        "dynamic block {block_idx} invalid whitened affine params at coord {k}: mu={mu_k}, tau={tau_k}"
+                    ));
+                }
+                x_orig[k] = mu_k + tau_k * x_orig[k];
+                log_jac_tau += tau_k.ln();
+            }
+        }
         let quad: f64 = z_std_normal.iter().map(|&z| z * z).sum();
         #[allow(clippy::cast_precision_loss)]
-        let log_cond = -(dim as f64) * HALF_LN_2PI + 0.5 * log_det - 0.5 * quad;
+        let log_cond = -(dim as f64) * HALF_LN_2PI + 0.5 * log_det - 0.5 * quad - log_jac_tau;
         let draws = blk
             .vars
             .iter()

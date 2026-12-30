@@ -19,23 +19,26 @@
 use crate::logquad::{collect_expr_vars, expr_uses_var, factor_uses_var, support_bounds_use_var};
 pub use numenomics_cert::RULE_DYNAMIC_BLOCK_MARGINAL;
 use numenomics_cert::{
-    CertError, CertWitness, DynamicBlockLinearTermWitness, DynamicBlockObsWitness,
-    DynamicBlockTermAccess, DynamicBlockVarWitness, DynamicBlockWitness,
+    CertError, CertWitness, DynamicBlockLinearTermWitness, DynamicBlockMarkovPrior,
+    DynamicBlockObsWitness, DynamicBlockTermAccess, DynamicBlockVarWitness, DynamicBlockWitness,
     KERNEL_DYNAMIC_BLOCK_MARGINAL, KERNEL_DYNAMIC_BLOCK_RECONSTRUCT, RewriteCertificate,
     THEOREM_DYNAMIC_BLOCK_MARGINAL, verify_certificate,
 };
 use numenomics_model::{
-    Atom, Constrained, Decision, DecisionStatus, Density, DimId, DistFamily, Dtype, Evidence,
-    ExprId, ExprKind, Factor, FactorId, FactorKind, FactorRole, Kernel, KernelId, KernelKind,
-    LinOp, Literal, MapOp, PotentialRole, Rewrite, RuleId, Size, SourceSpan, Stage, Support, VarId,
+    Atom, Constrained, Decision, DecisionStatus, Density, DimId, DimKind, DistFamily, DistModifier,
+    Dtype, Evidence, ExprId, ExprKind, Factor, FactorId, FactorKind, FactorRole, Kernel, KernelId,
+    KernelKind, LinOp, Literal, MapOp, PotentialRole, Rewrite, RuleId, Size, SourceSpan, Stage,
+    Support, VarId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Maximum total static observation count admitted on the unhoisted `O(N)` dynamic assembly path.
 const MAX_UNHOISTED_DYNAMIC_OBS: usize = 200;
 
-/// Maximum static `MatVecDot` block dimension `K` admitted without coupled multilevel shrinkage.
-const MAX_STATIC_MATVEC_DIM: usize = 16;
+/// Maximum static `MatVecDot` block dimension `K` admitted for dense HSGP / Horseshoe / mixed
+/// regression marginalization (`M <= 128`, routed to Woodbury when `N < P` and blocked `faer`
+/// Cholesky when `P <= N`).
+const MAX_STATIC_MATVEC_DIM: usize = 128;
 
 /// One eliminated conditionally Gaussian 1D plate latent variable in [`DynamicBlockElimination`].
 #[derive(Debug, Clone)]
@@ -56,6 +59,9 @@ pub struct DynamicBlockElimVar {
     pub prior_sd: ExprId,
     /// `true` iff prior is `normal(0, 1)`.
     pub is_non_centered: bool,
+    /// Optional first-order linear-Gaussian Markov prior on a `DimKind::Seq` plate
+    /// (tridiagonal precision `P(θ) = B^T W(θ) B`).
+    pub markov_prior: Option<DynamicBlockMarkovPrior>,
 }
 
 /// One linear term inside [`DynamicBlockElimObs`].
@@ -90,6 +96,8 @@ pub struct DynamicBlockElimObs {
     pub offset: Option<ExprId>,
     /// Additive linear terms in the eliminated variables.
     pub terms: Vec<DynamicBlockElimTerm>,
+    /// Optional `Stage::Data` missingness indicator expression from `DistModifier::Mi`.
+    pub missing_mask: Option<ExprId>,
 }
 
 /// Discovered and certified Pass 4 dynamic sparse Gaussian block elimination record.
@@ -109,6 +117,13 @@ pub struct DynamicBlockElimination {
     pub rewrite: Rewrite<Constrained, Constrained>,
 }
 
+struct ParsedMarkovPrior {
+    init_mean: ExprId,
+    step_drift_leaves: Vec<(bool, ExprId)>,
+    step_coef: Option<ExprId>,
+    negate_coef: bool,
+}
+
 struct CandVarInfo {
     var_id: VarId,
     name: String,
@@ -118,6 +133,7 @@ struct CandVarInfo {
     prior_mean: ExprId,
     prior_sd: ExprId,
     is_non_centered: bool,
+    markov_prior: Option<ParsedMarkovPrior>,
 }
 
 struct ParsedObsFactor {
@@ -128,6 +144,7 @@ struct ParsedObsFactor {
     obs_sd: ExprId,
     offset_leaves: Vec<(bool, ExprId)>,
     terms: Vec<ParsedLinearTerm>,
+    missing_mask: Option<ExprId>,
 }
 
 struct ParsedLinearTerm {
@@ -178,11 +195,27 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
         if !is_strictly_positive_dynamic(pre, prior_sd, 0) {
             continue;
         }
-        if expr_uses_var(pre, prior_mean, var.id) || expr_uses_var(pre, prior_sd, var.id) {
+        if expr_uses_var(pre, prior_sd, var.id) {
             continue;
         }
-        let is_non_centered =
-            is_const_real(pre, prior_mean, 0.0) && is_const_real(pre, prior_sd, 1.0);
+        let markov_prior = if expr_uses_var(pre, prior_mean, var.id) {
+            let is_seq = pre
+                .dims
+                .iter()
+                .any(|d| d.id == plate_dim && d.kind == DimKind::Seq);
+            if !is_seq {
+                continue;
+            }
+            let Some(mp) = parse_markov_prior_mean(pre, var.id, plate_dim, prior_mean) else {
+                continue;
+            };
+            Some(mp)
+        } else {
+            None
+        };
+        let is_non_centered = markov_prior.is_none()
+            && is_const_real(pre, prior_mean, 0.0)
+            && is_const_real(pre, prior_sd, 1.0);
         cands.push(CandVarInfo {
             var_id: var.id,
             name: var.name.clone(),
@@ -192,6 +225,7 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
             prior_mean,
             prior_sd,
             is_non_centered,
+            markov_prior,
         });
     }
     if cands.is_empty() {
@@ -212,21 +246,45 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
         let active_vec: Vec<VarId> = active.iter().copied().collect();
         let pruned_dets = collect_dependent_det_vars(pre, &active_vec);
 
-        // Rule A: No active var may appear in another active var's prior_mean or prior_sd.
+        // Rule A: No active var may appear in another active var's prior_mean or prior_sd,
+        // and for a first-order Markov prior `x[t] ~ normal(select(t == 0, mu0, drift + phi * x[t - 1]), sd)`
+        // all hyperparameters (`mu0`, `drift`, `phi`, `sd`) must be free of every active var.
+        // Mirror Rule B1: when another active var `other` feeds `vid`'s prior hyperparameters,
+        // prune `other` (keeping it as a hyperparameter) so `vid` can still collapse.
         for &vid in &active {
             let c = &cands[cand_by_id[&vid]];
             for &other in &active {
-                if expr_uses_var(pre, c.prior_mean, other) || expr_uses_var(pre, c.prior_sd, other)
-                {
+                if expr_uses_var(pre, c.prior_sd, other) {
                     to_remove.insert(other);
-                    to_remove.insert(vid);
+                    continue;
+                }
+                match &c.markov_prior {
+                    None => {
+                        if expr_uses_var(pre, c.prior_mean, other) {
+                            to_remove.insert(other);
+                        }
+                    }
+                    Some(mp) => {
+                        let bad_hyper = expr_uses_var(pre, mp.init_mean, other)
+                            || mp.step_coef.is_some_and(|e| expr_uses_var(pre, e, other))
+                            || mp
+                                .step_drift_leaves
+                                .iter()
+                                .any(|&(_, e)| expr_uses_var(pre, e, other));
+                        let cross_var_prior =
+                            other != vid && expr_uses_var(pre, c.prior_mean, other);
+                        if bad_hyper || cross_var_prior {
+                            to_remove.insert(other);
+                        }
+                    }
                 }
             }
         }
 
-        // Rule B: Every factor touching any active var (besides its own prior) must be an
-        // unmodified 1D Observed Normal with Stage::Data obs_var, strictly positive obs_sd free
-        // of all active vars, and purely linear mean in active vars.
+        // Rule B: Every factor touching any active var (besides its own prior) must be a
+        // 1D Observed Normal (unmodified or single Stage::Data `| mi(mask)`) with Stage::Data
+        // obs_var, strictly positive obs_sd free of all active vars, and purely linear mean in
+        // active vars.
         let active_prior_fids: BTreeSet<FactorId> = active
             .iter()
             .map(|vid| cands[cand_by_id[vid]].prior_factor_id)
@@ -244,11 +302,12 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
             if touched.is_empty() {
                 continue;
             }
-            // Rule B1 (GDSEM latent-to-scale pruning): if this is an unmodified Observed Normal
-            // whose `obs_sd` references some active var(s) (e.g. a latent scale factor `eta_s`),
-            // prune ONLY those scale-feeding vars from `active` so conditionally Gaussian
-            // location latents (e.g. `alpha`, `gamma`) in the same observation survive!
-            if factor.modifier.is_none()
+            // Rule B1 (GDSEM latent-to-scale pruning): if this is an Observed Normal (unmodified
+            // or `| mi(...)`) whose `obs_sd` references some active var(s) (e.g. a latent scale
+            // factor `eta_s`), prune ONLY those scale-feeding vars from `active` so conditionally
+            // Gaussian location latents (e.g. `alpha`, `gamma`) in the same observation survive!
+            if (factor.modifier.is_none()
+                || matches!(factor.modifier, Some(DistModifier::Mi { .. })))
                 && let FactorKind::Dist {
                     family: DistFamily::Normal,
                     args,
@@ -357,14 +416,16 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
     }
 
     // Only claim blocks with genuinely dynamic parameter-dependent precision/design structure
-    // (`DynamicBlock.lean`: dynamic `P(θ)`, dynamic design/loading multiplier `A_g(θ)`, or
-    // dynamic heteroscedastic observation precision `G_g(θ)`). Static data-only designs with
-    // scalar homoscedastic `sigma` (such as `diamonds` or static `sparse_crossed`) remain
-    // available to native `ModelGraph` Schur / `LinearGaussian` hoisting.
+    // (`DynamicBlock.lean`: dynamic `P(θ)`, tridiagonal Markov SSM prior `P(θ) = B^T W(θ) B`,
+    // dynamic design/loading multiplier `A_g(θ)`, or dynamic heteroscedastic observation
+    // precision `G_g(θ)`). Static data-only designs with scalar homoscedastic `sigma` (such as
+    // `diamonds` or static `sparse_crossed`) remain available to native `ModelGraph` Schur /
+    // `LinearGaussian` hoisting.
     let is_dynamic = comp_var_ids.iter().any(|&vid| {
         let c = &cands[cand_by_id[&vid]];
-        expr_has_plate_index(pre, c.prior_sd, c.plate_dim, 0)
-            && expr_uses_any_state_var(pre, c.prior_sd)
+        c.markov_prior.is_some()
+            || (expr_has_plate_index(pre, c.prior_sd, c.plate_dim, 0)
+                && expr_uses_any_state_var(pre, c.prior_sd))
     }) || comp_obs.iter().any(|o| {
         (expr_has_plate_index(pre, o.obs_sd, o.obs_dim, 0)
             && expr_uses_any_state_var(pre, o.obs_sd))
@@ -496,11 +557,11 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
     }
 
     // Rule B (Dense `MatVecDot` block-dimension cap):
-    // Dense `X^T X` coupling across `K` columns incurs `O(K^2)` scalar IR nodes and a dense
-    // `K × K` Cholesky per gradient step. Decline single-variable homoscedastic `MatVecDot`
-    // (Ridge/Horseshoe, solved faster by `ModelGraph` BLAS-3/SIMD) and strictly require
-    // `Size::Static(k)` with `k <= MAX_STATIC_MATVEC_DIM` (16) for any `MatVecDot` term.
-    // Dynamic-`K` `MatVecDot` blocks are refused until bind-time dim-aware fallback lands.
+    // Dense `X^T X` coupling across `K` columns incurs `O(K^2)` hoisted IR nodes and a dense
+    // Cholesky per gradient step (or `O(N^3)` Woodbury dual Cholesky when `N < K`). Strictly
+    // require `Size::Static(k)` with `k <= MAX_STATIC_MATVEC_DIM` (128) for any `MatVecDot`
+    // term so HSGP (`M = 16..128`) and `P >> N` Horseshoe collapse cleanly while dynamic/huge
+    // `K` blocks remain bounded.
     let matvec_var_ids: BTreeSet<VarId> = comp_obs
         .iter()
         .flat_map(|o| o.terms.iter())
@@ -508,25 +569,6 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
         .map(|t| t.var_id)
         .collect();
     if !matvec_var_ids.is_empty() {
-        let single_homoscedastic_matvec = comp_var_ids.len() == 1
-            && comp_obs.len() == 1
-            && !(expr_has_plate_index(pre, comp_obs[0].obs_sd, comp_obs[0].obs_dim, 0)
-                && expr_uses_any_state_var(pre, comp_obs[0].obs_sd));
-        if single_homoscedastic_matvec {
-            declines.push(Decision {
-                pass: 4,
-                rule: RuleId::new(RULE_DYNAMIC_BLOCK_MARGINAL),
-                status: DecisionStatus::Refused,
-                reason: format!(
-                    "[{}]: single-variable homoscedastic MatVecDot declined by cost gate (native ModelGraph fast path preferred)",
-                    candidate_var_names()
-                ),
-                spans: make_refusal_spans(),
-                predicted_cost: None,
-            });
-            return Ok(None);
-        }
-
         for o in &comp_obs {
             for t in &o.terms {
                 if matches!(t.access, DynamicBlockTermAccess::MatVecDot { .. }) {
@@ -616,10 +658,33 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
         let c = &cands[cand_by_id[&vid]];
         span = span.merge(c.prior_span);
         spans.push(c.prior_span);
-        collect_expr_vars(pre, c.prior_mean, &mut scope);
-        collect_expr_vars(pre, c.prior_sd, &mut scope);
-        call_args.push(c.prior_mean);
-        call_args.push(c.prior_sd);
+        let markov_prior = if let Some(mp) = &c.markov_prior {
+            let step_drift = build_offset_expr(&mut post, &mp.step_drift_leaves, c.prior_span);
+            collect_expr_vars(pre, mp.init_mean, &mut scope);
+            call_args.push(mp.init_mean);
+            if let Some(drift) = step_drift {
+                collect_expr_vars(&post, drift, &mut scope);
+                call_args.push(drift);
+            }
+            if let Some(coef) = mp.step_coef {
+                collect_expr_vars(pre, coef, &mut scope);
+                call_args.push(coef);
+            }
+            collect_expr_vars(pre, c.prior_sd, &mut scope);
+            call_args.push(c.prior_sd);
+            Some(DynamicBlockMarkovPrior {
+                init_mean: mp.init_mean,
+                step_drift,
+                step_coef: mp.step_coef,
+                negate_coef: mp.negate_coef,
+            })
+        } else {
+            collect_expr_vars(pre, c.prior_mean, &mut scope);
+            collect_expr_vars(pre, c.prior_sd, &mut scope);
+            call_args.push(c.prior_mean);
+            call_args.push(c.prior_sd);
+            None
+        };
 
         let plate_dim_name = pre
             .dims
@@ -634,6 +699,7 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
             prior_mean: c.prior_mean,
             prior_sd: c.prior_sd,
             is_non_centered: c.is_non_centered,
+            markov_prior: markov_prior.clone(),
         });
         wrapper_vars.push(DynamicBlockElimVar {
             name: c.name.clone(),
@@ -644,6 +710,7 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
             prior_mean: c.prior_mean,
             prior_sd: c.prior_sd,
             is_non_centered: c.is_non_centered,
+            markov_prior,
         });
     }
 
@@ -653,6 +720,10 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
     for obs in &comp_obs {
         span = span.merge(obs.span);
         spans.push(obs.span);
+        if let Some(mask) = obs.missing_mask {
+            collect_expr_vars(pre, mask, &mut scope);
+            call_args.push(mask);
+        }
         let offset = build_offset_expr(&mut post, &obs.offset_leaves, obs.span);
         if let Some(off) = offset {
             collect_expr_vars(&post, off, &mut scope);
@@ -717,6 +788,7 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
             obs_sd: obs.obs_sd,
             offset,
             terms: w_terms,
+            missing_mask: obs.missing_mask,
         });
         wrapper_obs.push(DynamicBlockElimObs {
             factor_id: obs.factor_id,
@@ -727,6 +799,7 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
             obs_sd: obs.obs_sd,
             offset,
             terms: e_terms,
+            missing_mask: obs.missing_mask,
         });
     }
 
@@ -961,8 +1034,277 @@ fn is_strictly_positive_dynamic(d: &Density<Constrained>, expr: ExprId, depth: u
                 && is_strictly_positive_dynamic(d, args[0], depth + 1)
                 && is_strictly_positive_dynamic(d, args[1], depth + 1)
         }
+        ExprKind::Map {
+            op: MapOp::Pow,
+            args,
+        } => args.len() == 2 && is_strictly_positive_dynamic(d, args[0], depth + 1),
+        ExprKind::Map {
+            op: MapOp::Select,
+            args,
+        } => {
+            args.len() == 3
+                && is_strictly_positive_dynamic(d, args[1], depth + 1)
+                && is_strictly_positive_dynamic(d, args[2], depth + 1)
+        }
         _ => false,
     }
+}
+
+fn parse_markov_prior_mean(
+    d: &Density<Constrained>,
+    var_id: VarId,
+    time_dim: DimId,
+    prior_mean: ExprId,
+) -> Option<ParsedMarkovPrior> {
+    let ExprKind::Map {
+        op: MapOp::Select,
+        args,
+    } = d.exprs.get(prior_mean)?.kind.clone()
+    else {
+        return None;
+    };
+    if args.len() != 3 {
+        return None;
+    }
+    let (init_branch, step_branch) = if is_time_eq_zero(d, args[0], time_dim) {
+        (args[1], args[2])
+    } else if is_time_gt_zero(d, args[0], time_dim) {
+        (args[2], args[1])
+    } else {
+        return None;
+    };
+    if expr_uses_var(d, init_branch, var_id)
+        || !expr_is_scalar_in_plate(d, init_branch, time_dim, 0)
+    {
+        return None;
+    }
+
+    let empty_pruned = BTreeSet::new();
+    let mut leaves = Vec::new();
+    decompose_additive(d, step_branch, &empty_pruned, false, &mut leaves, 0);
+
+    let mut drift_leaves = Vec::new();
+    let mut lag_term: Option<(Option<ExprId>, bool)> = None;
+    for (neg, leaf) in leaves {
+        if !expr_uses_var(d, leaf, var_id) {
+            if !expr_is_scalar_in_plate(d, leaf, time_dim, 0) {
+                return None;
+            }
+            drift_leaves.push((neg, leaf));
+            continue;
+        }
+        if lag_term.is_some() {
+            return None;
+        }
+        if is_lag_one_gather(d, leaf, var_id, time_dim) {
+            lag_term = Some((None, neg));
+        } else if let Some(ExprKind::Map {
+            op: MapOp::Mul,
+            args: margs,
+        }) = d.exprs.get(leaf).map(|n| &n.kind)
+            && margs.len() == 2
+        {
+            if is_lag_one_gather(d, margs[1], var_id, time_dim)
+                && !expr_uses_var(d, margs[0], var_id)
+                && expr_is_scalar_in_plate(d, margs[0], time_dim, 0)
+            {
+                lag_term = Some((Some(margs[0]), neg));
+            } else if is_lag_one_gather(d, margs[0], var_id, time_dim)
+                && !expr_uses_var(d, margs[1], var_id)
+                && expr_is_scalar_in_plate(d, margs[1], time_dim, 0)
+            {
+                lag_term = Some((Some(margs[1]), neg));
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+
+    let (step_coef, negate_coef) = lag_term?;
+    Some(ParsedMarkovPrior {
+        init_mean: init_branch,
+        step_drift_leaves: drift_leaves,
+        step_coef,
+        negate_coef,
+    })
+}
+
+fn is_plate_index_expr(d: &Density<Constrained>, expr: ExprId, dim: DimId) -> bool {
+    matches!(
+        d.exprs.get(expr).map(|n| &n.kind),
+        Some(ExprKind::Atom {
+            atom: Atom::PlateIndex(p),
+            ..
+        }) if *p == dim
+    )
+}
+
+fn is_int_or_real_const(d: &Density<Constrained>, expr: ExprId, target: i64) -> bool {
+    match d.exprs.get(expr).map(|n| &n.kind) {
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(v)),
+            dims,
+        }) => dims.is_empty() && *v == target,
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(v)),
+            dims,
+        }) => {
+            dims.is_empty()
+                && i32::try_from(target).is_ok_and(|iv| v.to_bits() == f64::from(iv).to_bits())
+        }
+        _ => false,
+    }
+}
+
+fn is_time_eq_zero(d: &Density<Constrained>, expr: ExprId, time_dim: DimId) -> bool {
+    let Some(ExprKind::Map { op, args }) = d.exprs.get(expr).map(|n| &n.kind) else {
+        return false;
+    };
+    if args.len() != 2 {
+        return false;
+    }
+    match op {
+        MapOp::Eq => {
+            (is_plate_index_expr(d, args[0], time_dim) && is_int_or_real_const(d, args[1], 0))
+                || (is_int_or_real_const(d, args[0], 0)
+                    && is_plate_index_expr(d, args[1], time_dim))
+        }
+        MapOp::Le => {
+            is_plate_index_expr(d, args[0], time_dim) && is_int_or_real_const(d, args[1], 0)
+        }
+        MapOp::Ge => {
+            is_int_or_real_const(d, args[0], 0) && is_plate_index_expr(d, args[1], time_dim)
+        }
+        MapOp::Lt => {
+            is_plate_index_expr(d, args[0], time_dim) && is_int_or_real_const(d, args[1], 1)
+        }
+        MapOp::Gt => {
+            is_int_or_real_const(d, args[0], 1) && is_plate_index_expr(d, args[1], time_dim)
+        }
+        _ => false,
+    }
+}
+
+fn is_time_gt_zero(d: &Density<Constrained>, expr: ExprId, time_dim: DimId) -> bool {
+    let Some(ExprKind::Map { op, args }) = d.exprs.get(expr).map(|n| &n.kind) else {
+        return false;
+    };
+    if args.len() != 2 {
+        return false;
+    }
+    match op {
+        MapOp::Gt => {
+            is_plate_index_expr(d, args[0], time_dim) && is_int_or_real_const(d, args[1], 0)
+        }
+        MapOp::Lt => {
+            is_int_or_real_const(d, args[0], 0) && is_plate_index_expr(d, args[1], time_dim)
+        }
+        MapOp::Ge => {
+            is_plate_index_expr(d, args[0], time_dim) && is_int_or_real_const(d, args[1], 1)
+        }
+        MapOp::Le => {
+            is_int_or_real_const(d, args[0], 1) && is_plate_index_expr(d, args[1], time_dim)
+        }
+        MapOp::Ne => {
+            (is_plate_index_expr(d, args[0], time_dim) && is_int_or_real_const(d, args[1], 0))
+                || (is_int_or_real_const(d, args[0], 0)
+                    && is_plate_index_expr(d, args[1], time_dim))
+        }
+        _ => false,
+    }
+}
+
+fn is_lag_one_gather(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    var_id: VarId,
+    time_dim: DimId,
+) -> bool {
+    let Some(ExprKind::Gather {
+        source,
+        dim,
+        axis: 0,
+        index,
+    }) = d.exprs.get(expr).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    if *dim != time_dim || !is_direct_var_ref(d, *source, var_id) {
+        return false;
+    }
+    let Some(ExprKind::Map {
+        op: MapOp::Sub,
+        args,
+    }) = d.exprs.get(*index).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    args.len() == 2
+        && is_plate_index_expr(d, args[0], time_dim)
+        && is_int_or_real_const(d, args[1], 1)
+}
+
+fn is_strictly_data_mask_dynamic(d: &Density<Constrained>, expr: ExprId, obs_plate: DimId) -> bool {
+    fn is_data_only(
+        d: &Density<Constrained>,
+        expr: ExprId,
+        obs_plate: DimId,
+        visited_vars: &mut Vec<VarId>,
+    ) -> bool {
+        let Some(node) = d.exprs.get(expr) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Const(_),
+                ..
+            } => true,
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(p),
+                ..
+            } => *p == obs_plate,
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if d.state_vars.iter().any(|v| v.id == *vid) {
+                    return false;
+                }
+                if d.data_vars
+                    .iter()
+                    .any(|v| v.id == *vid && matches!(v.ty.stage, Stage::Static | Stage::Data))
+                {
+                    return true;
+                }
+                if visited_vars.contains(vid) {
+                    return false;
+                }
+                visited_vars.push(*vid);
+                let ok = d
+                    .deterministic_vars
+                    .iter()
+                    .find(|v| v.id == *vid && matches!(v.ty.stage, Stage::Static | Stage::Data))
+                    .and_then(|v| v.init)
+                    .is_some_and(|init| is_data_only(d, init, obs_plate, visited_vars));
+                visited_vars.pop();
+                ok
+            }
+            ExprKind::Gather { source, index, .. } => {
+                *source < expr
+                    && *index < expr
+                    && is_data_only(d, *source, obs_plate, visited_vars)
+                    && is_data_only(d, *index, obs_plate, visited_vars)
+            }
+            ExprKind::Map { args, .. } => args
+                .iter()
+                .all(|&a| a < expr && is_data_only(d, a, obs_plate, visited_vars)),
+            _ => false,
+        }
+    }
+    let mut visited = Vec::new();
+    is_data_only(d, expr, obs_plate, &mut visited) && expr_is_scalar_in_plate(d, expr, obs_plate, 0)
 }
 
 fn var_has_nonneg_lower(d: &Density<Constrained>, vid: VarId) -> bool {
@@ -1022,10 +1364,22 @@ fn parse_obs_factor(
     cand_by_id: &BTreeMap<VarId, usize>,
     pruned_dets: &BTreeSet<VarId>,
 ) -> Option<ParsedObsFactor> {
-    if factor.modifier.is_some() || factor.plates.len() != 1 {
+    if factor.plates.len() != 1 {
         return None;
     }
     let obs_dim = factor.plates[0];
+    let missing_mask = match &factor.modifier {
+        None => None,
+        Some(DistModifier::Mi { is_missing }) => {
+            if active.iter().any(|&vid| expr_uses_var(d, *is_missing, vid))
+                || !is_strictly_data_mask_dynamic(d, *is_missing, obs_dim)
+            {
+                return None;
+            }
+            Some(*is_missing)
+        }
+        Some(_) => return None,
+    };
     let FactorKind::Dist {
         family: DistFamily::Normal,
         value,
@@ -1112,6 +1466,7 @@ fn parse_obs_factor(
         obs_sd,
         offset_leaves,
         terms,
+        missing_mask,
     })
 }
 

@@ -193,6 +193,11 @@ pub(crate) struct DynamicBlockReconBlock {
     pub(crate) q_offset: usize,
     /// Offset of `b[0..plan.dim()]` inside `map`'s output vector.
     pub(crate) b_offset: usize,
+    /// Optional `(mu_offset, tau_offset)` inside `map`'s output vector when conditional draws
+    /// are sampled in whitened coordinates `z | y, θ` and mapped via
+    /// `x[orig] = mu[orig] + tau[orig] * z[orig]` (zero division by `tau^2`, exact even when
+    /// `tau = 1e-200`).
+    pub(crate) whitened_affine: Option<(usize, usize)>,
     /// Eliminated variables in original unpermuted coordinate order: `(name, orig_offset, len)`.
     pub(crate) vars: Vec<(String, usize, usize)>,
 }
@@ -252,6 +257,20 @@ impl DynamicBlockReconEvaluator {
         }
         for (p, &orig_idx) in blk.perm_fwd.iter().enumerate() {
             x_orig_out[orig_idx] = x_perm_buf[p];
+        }
+        if let Some((mu_off, tau_off)) = blk.whitened_affine {
+            let mu_slice = &flat_params[mu_off..mu_off + dim];
+            let tau_slice = &flat_params[tau_off..tau_off + dim];
+            for k in 0..dim {
+                let mu_k = mu_slice[k];
+                let tau_k = tau_slice[k];
+                if !mu_k.is_finite() || !tau_k.is_finite() || tau_k <= 0.0 {
+                    return Err(format!(
+                        "dynamic block {block_idx} invalid whitened affine params at coord {k}: mu={mu_k}, tau={tau_k}"
+                    ));
+                }
+                x_orig_out[k] = mu_k + tau_k * x_orig_out[k];
+            }
         }
         Ok(())
     }
@@ -586,8 +605,30 @@ pub(crate) fn lower_post_constrained(
             .iter()
             .zip(&dynamic_block_plans)
         {
-            let (q_lower, linear_b, _base) =
-                db_ctx.lower_dynamic_block_system(elim, data, bound)?;
+            let (q_lower, linear_b, whitened_affine) = if let Some((q_w, b_w, mu_w, tau_w)) =
+                db_ctx.try_lower_dynamic_block_whitened_recon_system(elim, data, bound)?
+            {
+                let q_offset = out_exprs.len();
+                out_exprs.extend(q_w);
+                let b_offset = out_exprs.len();
+                out_exprs.extend(b_w);
+                let mu_offset = out_exprs.len();
+                out_exprs.extend(mu_w);
+                let tau_offset = out_exprs.len();
+                out_exprs.extend(tau_w);
+                blocks.push(DynamicBlockReconBlock {
+                    plan: Arc::clone(&bound.plan),
+                    perm_fwd: bound.perm_fwd.clone(),
+                    q_offset,
+                    b_offset,
+                    whitened_affine: Some((mu_offset, tau_offset)),
+                    vars: bound.vars.clone(),
+                });
+                continue;
+            } else {
+                let (q_l, b_l, _base) = db_ctx.lower_dynamic_block_system(elim, data, bound)?;
+                (q_l, b_l, None)
+            };
             let q_offset = out_exprs.len();
             out_exprs.extend(q_lower);
             let b_offset = out_exprs.len();
@@ -597,6 +638,7 @@ pub(crate) fn lower_post_constrained(
                 perm_fwd: bound.perm_fwd.clone(),
                 q_offset,
                 b_offset,
+                whitened_affine,
                 vars: bound.vars.clone(),
             });
         }
@@ -7766,11 +7808,26 @@ fn lit_to_f64(lit: &Literal) -> f64 {
     }
 }
 
-fn sum_exprs(exprs: Vec<Expr>) -> Expr {
-    exprs
-        .into_iter()
-        .reduce(|a, b| a + b)
-        .unwrap_or(Expr::c(0.0))
+/// Sums `exprs` using pairwise balanced binary reduction (`O(log N)` tree depth) to avoid
+/// stack overflow on recursive `Expr` traversal/drop at large `N` (e.g. `N = 7,305`) and improve
+/// floating-point summation accuracy.
+fn sum_exprs(mut exprs: Vec<Expr>) -> Expr {
+    if exprs.is_empty() {
+        return Expr::c(0.0);
+    }
+    while exprs.len() > 1 {
+        let mut next = Vec::with_capacity(exprs.len().div_ceil(2));
+        let mut iter = exprs.into_iter();
+        while let Some(a) = iter.next() {
+            if let Some(b) = iter.next() {
+                next.push(a + b);
+            } else {
+                next.push(a);
+            }
+        }
+        exprs = next;
+    }
+    exprs.pop().unwrap_or_else(|| Expr::c(0.0))
 }
 
 fn bcast_elem(t: &SymTensor, k: usize) -> Result<Expr, String> {
@@ -8460,6 +8517,117 @@ impl LowerCtx<'_> {
                 }
                 #[allow(clippy::cast_precision_loss)]
                 base_terms.push(Expr::c(-(v_len as f64) * HALF_LN_2PI));
+            } else if let Some(mp) = &ev.markov_prior {
+                if v_len == 0 {
+                    continue;
+                }
+                let prev_idx = self.plate_indices.get(&ev.plate_dim).copied();
+                // t = 0: `x[0] ~ normal(init_mean, prior_sd(0))`
+                self.plate_indices.insert(ev.plate_dim, 0);
+                let mu0 = self.lower_expr(mp.init_mean)?.as_scalar()?.clone();
+                let sd0 = self.lower_expr(ev.prior_sd)?.as_scalar()?.clone();
+                let sd0_b = self.builder.bind(&sd0)?;
+                let w0 = self
+                    .builder
+                    .bind(&(Expr::c(1.0) / (sd0_b.clone() * sd0_b.clone())))?;
+                let p0 = bound.perm_inv[v_off];
+                let d0_slot = bound
+                    .plan
+                    .find_a_slot(p0, p0)
+                    .ok_or_else(|| format!("missing diagonal slot ({p0}, {p0})"))?;
+                q_terms[d0_slot].push(w0.clone());
+                if mu0.as_const() == Some(0.0) {
+                    base_terms.push(Expr::c(-HALF_LN_2PI) - sd0_b.ln());
+                } else {
+                    let mu0_b = self.builder.bind(&mu0)?;
+                    b_terms[p0].push(mu0_b.clone() * w0.clone());
+                    base_terms.push(
+                        Expr::c(-HALF_LN_2PI)
+                            - sd0_b.ln()
+                            - Expr::c(0.5) * mu0_b.clone() * mu0_b * w0,
+                    );
+                }
+
+                // t = 1..v_len: `x[t] ~ normal(drift(t) + (±phi(t)) * x[t - 1], prior_sd(t))`
+                for t in 1..v_len {
+                    self.plate_indices.insert(ev.plate_dim, t);
+                    let sd_t = self.lower_expr(ev.prior_sd)?.as_scalar()?.clone();
+                    let step_sd_b = self.builder.bind(&sd_t)?;
+                    let w_t = self
+                        .builder
+                        .bind(&(Expr::c(1.0) / (step_sd_b.clone() * step_sd_b.clone())))?;
+                    let phi_raw = match mp.step_coef {
+                        Some(coef_expr) => self.lower_expr(coef_expr)?.as_scalar()?.clone(),
+                        None => Expr::c(1.0),
+                    };
+                    let phi_expr = if mp.negate_coef { -phi_raw } else { phi_raw };
+                    let is_unit_phi = phi_expr.as_const() == Some(1.0);
+                    let is_neg_unit_phi = phi_expr.as_const() == Some(-1.0);
+                    let p_cur = bound.perm_inv[v_off + t];
+                    let p_prev = bound.perm_inv[v_off + t - 1];
+                    let d_cur = bound
+                        .plan
+                        .find_a_slot(p_cur, p_cur)
+                        .ok_or_else(|| format!("missing diagonal slot ({p_cur}, {p_cur})"))?;
+                    let d_prev = bound
+                        .plan
+                        .find_a_slot(p_prev, p_prev)
+                        .ok_or_else(|| format!("missing diagonal slot ({p_prev}, {p_prev})"))?;
+                    let (hi, lo) = if p_cur > p_prev {
+                        (p_cur, p_prev)
+                    } else {
+                        (p_prev, p_cur)
+                    };
+                    let off_slot = bound
+                        .plan
+                        .find_a_slot(hi, lo)
+                        .ok_or_else(|| format!("missing Markov off-diag slot ({hi}, {lo})"))?;
+
+                    q_terms[d_cur].push(w_t.clone());
+                    let phi_bound = if is_unit_phi {
+                        q_terms[d_prev].push(w_t.clone());
+                        q_terms[off_slot].push(-w_t.clone());
+                        None
+                    } else if is_neg_unit_phi {
+                        q_terms[d_prev].push(w_t.clone());
+                        q_terms[off_slot].push(w_t.clone());
+                        None
+                    } else {
+                        let phi_b = self.builder.bind(&phi_expr)?;
+                        let w_phi = self.builder.bind(&(w_t.clone() * phi_b.clone()))?;
+                        q_terms[d_prev].push(w_phi.clone() * phi_b.clone());
+                        q_terms[off_slot].push(-w_phi);
+                        Some(phi_b)
+                    };
+
+                    if let Some(drift_expr) = mp.step_drift {
+                        let d_t = self.lower_expr(drift_expr)?.as_scalar()?.clone();
+                        if d_t.as_const() == Some(0.0) {
+                            base_terms.push(Expr::c(-HALF_LN_2PI) - step_sd_b.ln());
+                        } else {
+                            let d_b = self.builder.bind(&d_t)?;
+                            let w_d = self.builder.bind(&(w_t.clone() * d_b.clone()))?;
+                            b_terms[p_cur].push(w_d.clone());
+                            if is_unit_phi {
+                                b_terms[p_prev].push(-w_d.clone());
+                            } else if is_neg_unit_phi {
+                                b_terms[p_prev].push(w_d.clone());
+                            } else if let Some(ref phi_b) = phi_bound {
+                                b_terms[p_prev].push(-(w_d.clone() * phi_b.clone()));
+                            }
+                            base_terms.push(
+                                Expr::c(-HALF_LN_2PI) - step_sd_b.ln() - Expr::c(0.5) * w_d * d_b,
+                            );
+                        }
+                    } else {
+                        base_terms.push(Expr::c(-HALF_LN_2PI) - step_sd_b.ln());
+                    }
+                }
+                if let Some(old) = prev_idx {
+                    self.plate_indices.insert(ev.plate_dim, old);
+                } else {
+                    self.plate_indices.remove(&ev.plate_dim);
+                }
             } else {
                 let prev_idx = self.plate_indices.get(&ev.plate_dim).copied();
                 for k in 0..v_len {
@@ -8476,13 +8644,17 @@ impl LowerCtx<'_> {
                         .find_a_slot(p, p)
                         .ok_or_else(|| format!("missing diagonal slot ({p}, {p})"))?;
                     q_terms[diag_slot].push(inv_var.clone());
-                    let mu_b = self.builder.bind(&mu_k)?;
-                    b_terms[p].push(mu_b.clone() * inv_var.clone());
-                    base_terms.push(
-                        Expr::c(-HALF_LN_2PI)
-                            - tau_b.ln()
-                            - Expr::c(0.5) * mu_b.clone() * mu_b * inv_var,
-                    );
+                    if mu_k.as_const() == Some(0.0) {
+                        base_terms.push(Expr::c(-HALF_LN_2PI) - tau_b.ln());
+                    } else {
+                        let mu_b = self.builder.bind(&mu_k)?;
+                        b_terms[p].push(mu_b.clone() * inv_var.clone());
+                        base_terms.push(
+                            Expr::c(-HALF_LN_2PI)
+                                - tau_b.ln()
+                                - Expr::c(0.5) * mu_b.clone() * mu_b * inv_var,
+                        );
+                    }
                 }
                 if let Some(old) = prev_idx {
                     self.plate_indices.insert(ev.plate_dim, old);
@@ -8511,13 +8683,36 @@ impl LowerCtx<'_> {
                     obs.obs_dim_name
                 ));
             }
-            for (i, &yi) in y_raw.iter().enumerate() {
+            // Evaluate static `| mi(mask)` BEFORE inspecting `y_raw[i]` (100% NaN-safe).
+            let observed_indices: Vec<usize> = if let Some(mask_expr) = obs.missing_mask {
+                let prev_idx = self.plate_indices.get(&obs.obs_dim).copied();
+                let mut kept = Vec::with_capacity(obs_count);
+                for i in 0..obs_count {
+                    self.plate_indices.insert(obs.obs_dim, i);
+                    if !self.eval_static_missing_indicator(mask_expr)? {
+                        kept.push(i);
+                    }
+                }
+                if let Some(old) = prev_idx {
+                    self.plate_indices.insert(obs.obs_dim, old);
+                } else {
+                    self.plate_indices.remove(&obs.obs_dim);
+                }
+                kept
+            } else {
+                (0..obs_count).collect()
+            };
+            for &i in &observed_indices {
+                let yi = y_raw[i];
                 if !yi.is_finite() {
                     return Err(format!(
                         "non-finite observed `{}` at index {i}: {yi}",
                         obs.obs_var_name
                     ));
                 }
+            }
+            if observed_indices.is_empty() {
+                continue;
             }
 
             // Pre-lower any plate-free `per_coord_scale` vectors for `MatVecDot` terms.
@@ -8586,17 +8781,13 @@ impl LowerCtx<'_> {
                 };
 
                 #[allow(clippy::cast_precision_loss)]
-                let n_f64 = obs_count as f64;
-                let y_bar = if obs_count > 0 {
-                    y_raw.iter().sum::<f64>() / n_f64
-                } else {
-                    0.0
-                };
-                let sum_y_c: f64 = y_raw.iter().map(|&yi| yi - y_bar).sum();
-                let ss_y: f64 = y_raw
+                let n_f64 = observed_indices.len() as f64;
+                let y_bar = observed_indices.iter().map(|&i| y_raw[i]).sum::<f64>() / n_f64;
+                let sum_y_c: f64 = observed_indices.iter().map(|&i| y_raw[i] - y_bar).sum();
+                let ss_y: f64 = observed_indices
                     .iter()
-                    .map(|&yi| {
-                        let d = yi - y_bar;
+                    .map(|&i| {
+                        let d = y_raw[i] - y_bar;
                         d * d
                     })
                     .sum();
@@ -8617,19 +8808,25 @@ impl LowerCtx<'_> {
                 let mut coord_scale: Vec<Option<Expr>> = vec![None; dim];
                 for (t_idx, term) in obs.terms.iter().enumerate() {
                     let &(_, v_off, v_len) = &bound.vars[term.var_idx];
-                    let raw_scale = match term.scale {
-                        Some(s_expr) => self.lower_expr(s_expr)?.as_scalar()?.clone(),
-                        None => Expr::c(1.0),
-                    };
-                    let outer_scale = if term.negate {
-                        self.builder.bind(&(-raw_scale))?
+                    let is_unit_outer = term.scale.is_none() && !term.negate;
+                    let outer_scale = if is_unit_outer {
+                        Expr::c(1.0)
                     } else {
-                        self.builder.bind(&raw_scale)?
+                        let raw_scale = match term.scale {
+                            Some(s_expr) => self.lower_expr(s_expr)?.as_scalar()?.clone(),
+                            None => Expr::c(1.0),
+                        };
+                        if term.negate {
+                            self.builder.bind(&(-raw_scale))?
+                        } else {
+                            self.builder.bind(&raw_scale)?
+                        }
                     };
                     let pcs = per_coord_vecs[t_idx].as_deref();
                     for k in 0..v_len {
                         let p = bound.perm_inv[v_off + k];
                         let sc = match pcs {
+                            Some(pv) if is_unit_outer => pv[k].clone(),
                             Some(pv) => {
                                 self.builder.bind(&(outer_scale.clone() * pv[k].clone()))?
                             }
@@ -8639,15 +8836,17 @@ impl LowerCtx<'_> {
                     }
                 }
 
-                // Accumulate centered pure-f64 sufficient statistics over `i in 0..obs_count`:
+                // Accumulate centered pure-f64 sufficient statistics over `observed_indices`:
                 // `stat_cyc[p] = sum_i c_{i,p} * (y_i - y_bar)` avoids catastrophic cancellation
                 // for arbitrary large shifts `y + 1e8`.
                 let mut stat_c = vec![0.0_f64; dim];
                 let mut stat_cyc = vec![0.0_f64; dim];
                 let mut stat_g = vec![0.0_f64; a_nnz];
+                let is_dense_a = a_nnz == dim * (dim + 1) / 2;
+                let a_col_ptr = bound.plan.a_col_ptr();
                 let mut row_f64: Vec<(usize, f64)> = Vec::new();
-                for (i, &yi) in y_raw.iter().enumerate() {
-                    let yi_c = yi - y_bar;
+                for &i in &observed_indices {
+                    let yi_c = y_raw[i] - y_bar;
                     row_f64.clear();
                     for (t_idx, term) in obs.terms.iter().enumerate() {
                         let &(_, v_off, v_len) = &bound.vars[term.var_idx];
@@ -8673,16 +8872,24 @@ impl LowerCtx<'_> {
                     for (idx_a, &(pa, ca)) in row_f64.iter().enumerate() {
                         stat_c[pa] += ca;
                         stat_cyc[pa] += ca * yi_c;
-                        let diag_slot = bound
-                            .plan
-                            .find_a_slot(pa, pa)
-                            .ok_or_else(|| format!("missing diagonal slot ({pa}, {pa})"))?;
+                        let diag_slot = if is_dense_a {
+                            a_col_ptr[pa]
+                        } else {
+                            bound
+                                .plan
+                                .find_a_slot(pa, pa)
+                                .ok_or_else(|| format!("missing diagonal slot ({pa}, {pa})"))?
+                        };
                         stat_g[diag_slot] += ca * ca;
                         for &(pb, cb) in &row_f64[(idx_a + 1)..] {
-                            let slot = bound
-                                .plan
-                                .find_a_slot(pb, pa)
-                                .ok_or_else(|| format!("missing lower slot ({pb}, {pa})"))?;
+                            let slot = if is_dense_a {
+                                a_col_ptr[pa] + (pb - pa)
+                            } else {
+                                bound
+                                    .plan
+                                    .find_a_slot(pb, pa)
+                                    .ok_or_else(|| format!("missing lower slot ({pb}, {pa})"))?
+                            };
                             stat_g[slot] += ca * cb;
                         }
                     }
@@ -8697,13 +8904,21 @@ impl LowerCtx<'_> {
                         continue;
                     };
                     let rhs = Expr::c(stat_cyc[p]) + delta_bar.clone() * Expr::c(stat_c[p]);
-                    b_terms[p].push(w.clone() * sc.clone() * rhs);
+                    if sc.as_const() == Some(1.0) {
+                        b_terms[p].push(w.clone() * rhs);
+                    } else {
+                        b_terms[p].push(w.clone() * sc.clone() * rhs);
+                    }
                 }
                 for col in 0..dim {
                     let Some(ref sc_c) = coord_scale[col] else {
                         continue;
                     };
-                    let w_sc_c = self.builder.bind(&(w.clone() * sc_c.clone()))?;
+                    let w_sc_c = if sc_c.as_const() == Some(1.0) {
+                        w.clone()
+                    } else {
+                        self.builder.bind(&(w.clone() * sc_c.clone()))?
+                    };
                     for slot in bound.plan.a_col_ptr()[col]..bound.plan.a_col_ptr()[col + 1] {
                         let g_val = stat_g[slot];
                         if g_val == 0.0 {
@@ -8713,7 +8928,11 @@ impl LowerCtx<'_> {
                         let Some(ref sc_r) = coord_scale[row] else {
                             continue;
                         };
-                        q_terms[slot].push(w_sc_c.clone() * sc_r.clone() * Expr::c(g_val));
+                        if sc_r.as_const() == Some(1.0) {
+                            q_terms[slot].push(w_sc_c.clone() * Expr::c(g_val));
+                        } else {
+                            q_terms[slot].push(w_sc_c.clone() * sc_r.clone() * Expr::c(g_val));
+                        }
                     }
                 }
                 continue;
@@ -8750,7 +8969,8 @@ impl LowerCtx<'_> {
             {
                 let mut obs_by_group: Vec<Vec<usize>> = (0..g_count).map(|_| Vec::new()).collect();
                 let mut valid_groups = true;
-                for (i, &gv) in raw_g.iter().enumerate() {
+                for &i in &observed_indices {
+                    let gv = raw_g[i];
                     if let Some(gu) = usize::try_from(gv).ok().filter(|&v| v < g_count) {
                         obs_by_group[gu].push(i);
                     } else {
@@ -8910,7 +9130,8 @@ impl LowerCtx<'_> {
             }
 
             let prev_idx = self.plate_indices.get(&obs.obs_dim).copied();
-            for (i, &yi) in y_raw.iter().enumerate() {
+            for &i in &observed_indices {
+                let yi = y_raw[i];
                 self.plate_indices.insert(obs.obs_dim, i);
                 let sigma_i = self.lower_expr(obs.obs_sd)?.as_scalar()?.clone();
                 let sigma_b = self.builder.bind(&sigma_i)?;
@@ -9014,16 +9235,876 @@ impl LowerCtx<'_> {
         Ok((q_lower, linear_b, base))
     }
 
+    /// Exact Woodbury dual marginal log-density for a single non-Markov `MatVecDot` block with
+    /// `0 < N < P`:
+    ///
+    /// `y | θ ~ N(c + X (s ⊙ μ), Σ(θ))`,  `Σ(θ) = σ² I_N + X diag((s ⊙ τ)²) X^T`,
+    ///
+    /// evaluated in `O(N² P + N³)` using `ConstMatMul` + blocked `faer` `Cholesky(N)` + `SolveLower(N)`.
+    #[allow(clippy::too_many_lines)]
+    fn try_lower_dynamic_block_woodbury_marginal(
+        &mut self,
+        elim: &DynamicBlockElimination,
+        data: &BoundData,
+        bound: &BoundDynamicBlockPlan,
+    ) -> Result<bool, String> {
+        if elim.vars.len() != 1 || elim.obs_factors.len() != 1 {
+            return Ok(false);
+        }
+        let ev = &elim.vars[0];
+        let obs = &elim.obs_factors[0];
+        if ev.markov_prior.is_some()
+            || obs.missing_mask.is_some()
+            || obs.terms.len() != 1
+            || expr_uses_plate(self.density, obs.obs_sd, obs.obs_dim, 0)
+            || obs
+                .offset
+                .is_some_and(|off| expr_uses_plate(self.density, off, obs.obs_dim, 0))
+            || obs.terms[0]
+                .scale
+                .is_some_and(|s| expr_uses_plate(self.density, s, obs.obs_dim, 0))
+        {
+            return Ok(false);
+        }
+        let term = &obs.terms[0];
+        let DynamicBlockTermAccess::MatVecDot {
+            per_coord_scale, ..
+        } = term.access
+        else {
+            return Ok(false);
+        };
+        let obs_count = self.dim_sizes[&obs.obs_dim];
+        let &(_, _, v_len) = &bound.vars[0];
+        if obs_count == 0 || obs_count >= v_len {
+            return Ok(false);
+        }
+        let BoundDynamicTermData::MatVecDot(ref x_row_major) = bound.obs_data[0].term_data[0]
+        else {
+            return Ok(false);
+        };
+
+        let y_raw: Vec<f64> = if let Some(rv) = data.reals.get(&obs.obs_var_name) {
+            rv.clone()
+        } else if let Some(iv) = data.ints.get(&obs.obs_var_name) {
+            #[allow(clippy::cast_precision_loss)]
+            iv.iter().map(|&v| v as f64).collect()
+        } else {
+            return Err(format!("missing observed data `{}`", obs.obs_var_name));
+        };
+        if y_raw.len() != obs_count {
+            return Err(format!(
+                "observed `{}` len {} != plate dim `{}` len {obs_count}",
+                obs.obs_var_name,
+                y_raw.len(),
+                obs.obs_dim_name
+            ));
+        }
+        for (i, &yi) in y_raw.iter().enumerate() {
+            if !yi.is_finite() {
+                return Err(format!(
+                    "non-finite observed `{}` at index {i}: {yi}",
+                    obs.obs_var_name
+                ));
+            }
+        }
+
+        // Lower `sigma^2`, optional `offset`, and per-coordinate scale `s[j]`.
+        let sigma_expr = self.lower_expr(obs.obs_sd)?.as_scalar()?.clone();
+        let sigma_b = self.builder.bind(&sigma_expr)?;
+        let mut scale_guards = vec![sigma_b.clone().apply(UnOp::AssertPosFinite)];
+        let sigma2 = self.builder.bind(&(sigma_b.clone() * sigma_b))?;
+        let offset_b = match obs.offset {
+            Some(off) => {
+                let e = self.lower_expr(off)?.as_scalar()?.clone();
+                Some(self.builder.bind(&e)?)
+            }
+            None => None,
+        };
+        let is_unit_outer = term.scale.is_none() && !term.negate;
+        let outer_scale = if is_unit_outer {
+            Expr::c(1.0)
+        } else {
+            let raw_scale = match term.scale {
+                Some(s_expr) => self.lower_expr(s_expr)?.as_scalar()?.clone(),
+                None => Expr::c(1.0),
+            };
+            if term.negate {
+                self.builder.bind(&(-raw_scale))?
+            } else {
+                self.builder.bind(&raw_scale)?
+            }
+        };
+        let pcs_vec: Option<Vec<Expr>> = if let Some(pcs_expr) = per_coord_scale {
+            let tensor = self.lower_expr(pcs_expr)?;
+            if tensor.data.len() == 1 {
+                let s = self.builder.bind(&tensor.data[0])?;
+                Some(vec![s; v_len])
+            } else if tensor.data.len() == v_len {
+                let mut bound_v = Vec::with_capacity(v_len);
+                for e in &tensor.data {
+                    bound_v.push(self.builder.bind(e)?);
+                }
+                Some(bound_v)
+            } else {
+                return Err(format!(
+                    "per_coord_scale len {} != expected {v_len}",
+                    tensor.data.len()
+                ));
+            }
+        } else {
+            None
+        };
+
+        let mut scales = Vec::with_capacity(v_len);
+        for k in 0..v_len {
+            let sc = match pcs_vec.as_deref() {
+                Some(pv) if is_unit_outer => pv[k].clone(),
+                Some(pv) => self.builder.bind(&(outer_scale.clone() * pv[k].clone()))?,
+                None => outer_scale.clone(),
+            };
+            scales.push(sc);
+        }
+
+        // Prior moments `(mu_j, tau_j)` -> effective variance `v_j = (s_j * tau_j)^2` and
+        // shifted mean `s_j * mu_j`.
+        let mut var_diag = Vec::with_capacity(v_len);
+        let mut scaled_mu = Vec::with_capacity(v_len);
+        let mut has_nonzero_mu = false;
+        if ev.is_non_centered {
+            for sc in &scales {
+                var_diag.push(self.builder.bind(&(sc.clone() * sc.clone()))?);
+            }
+        } else {
+            let prev_idx = self.plate_indices.get(&ev.plate_dim).copied();
+            for (k, sc) in scales.iter().enumerate() {
+                self.plate_indices.insert(ev.plate_dim, k);
+                let mu_k = self.lower_expr(ev.prior_mean)?.as_scalar()?.clone();
+                let tau_k = self.lower_expr(ev.prior_sd)?.as_scalar()?.clone();
+                let tau_b = self.builder.bind(&tau_k)?;
+                scale_guards.push(tau_b.clone().apply(UnOp::AssertPosFinite));
+                let d_k = if sc.as_const() == Some(1.0) {
+                    tau_b
+                } else {
+                    self.builder.bind(&(sc.clone() * tau_b))?
+                };
+                var_diag.push(self.builder.bind(&(d_k.clone() * d_k))?);
+                if mu_k.as_const() != Some(0.0) {
+                    has_nonzero_mu = true;
+                }
+                scaled_mu.push(sc.clone() * mu_k);
+            }
+            if let Some(old) = prev_idx {
+                self.plate_indices.insert(ev.plate_dim, old);
+            } else {
+                self.plate_indices.remove(&ev.plate_dim);
+            }
+        }
+
+        // Transpose `X` (`N x P` row-major) into column-major (`N x P`) for `ConstMatMul`.
+        let mut x_col_major = vec![0.0_f64; obs_count * v_len];
+        for i in 0..obs_count {
+            let row_off = i * v_len;
+            for j in 0..v_len {
+                x_col_major[j * obs_count + i] = x_row_major[row_off + j];
+            }
+        }
+
+        let prior_mean_proj: Option<Vec<Expr>> = if has_nonzero_mu {
+            Some(self.builder.const_mat_mul(
+                obs_count,
+                v_len,
+                x_col_major.clone(),
+                1,
+                &scaled_mu,
+            )?)
+        } else {
+            None
+        };
+
+        let mut resid = Vec::with_capacity(obs_count);
+        for (i, &yi) in y_raw.iter().enumerate() {
+            let mut r = match &offset_b {
+                None => Expr::c(yi),
+                Some(off) => Expr::c(yi) - off.clone(),
+            };
+            if let Some(ref mp) = prior_mean_proj {
+                r = r - mp[i].clone();
+            }
+            resid.push(self.builder.bind(&r)?);
+        }
+
+        // `B = diag(v) X^T` (`P x N` column-major): column `i` has `B[j, i] = v_j * X[i, j]`.
+        let mut b_col_major = Vec::with_capacity(v_len * obs_count);
+        for i in 0..obs_count {
+            let row_off = i * v_len;
+            for (j, vj) in var_diag.iter().enumerate() {
+                let x_ij = x_row_major[row_off + j];
+                if x_ij == 0.0 {
+                    b_col_major.push(Expr::c(0.0));
+                } else {
+                    b_col_major.push(vj.clone() * Expr::c(x_ij));
+                }
+            }
+        }
+        // `C = X B = X diag(v) X^T` (`N x N` column-major, `faer` BLAS-3 GEMM + VJP).
+        let c_mat =
+            self.builder
+                .const_mat_mul(obs_count, v_len, x_col_major, obs_count, &b_col_major)?;
+
+        // Row-packed lower triangle of `Sigma = sigma^2 I_N + C`.
+        let mut sigma_packed = Vec::with_capacity(obs_count * (obs_count + 1) / 2);
+        for i in 0..obs_count {
+            for j in 0..=i {
+                let entry = c_mat[j * obs_count + i].clone();
+                if i == j {
+                    sigma_packed.push(entry + sigma2.clone());
+                } else {
+                    sigma_packed.push(entry);
+                }
+            }
+        }
+
+        let l_packed = self.builder.cholesky_op(obs_count, &sigma_packed)?;
+        let z = self.builder.solve_lower(obs_count, &l_packed, &resid)?;
+        let mut diag_lns = Vec::with_capacity(obs_count);
+        let mut quad_terms = Vec::with_capacity(obs_count);
+        for i in 0..obs_count {
+            diag_lns.push(l_packed[packed_lower_idx(i, i)].clone().ln());
+            quad_terms.push(z[i].clone() * z[i].clone());
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let lp = Expr::c(-(obs_count as f64) * HALF_LN_2PI)
+            - sum_exprs(diag_lns)
+            - Expr::c(0.5) * sum_exprs(quad_terms)
+            + sum_exprs(scale_guards);
+        self.builder.add_log_density(&lp)?;
+        Ok(true)
+    }
+
+    /// Whitened conditional reconstruction system for a single centered non-Markov `MatVecDot`
+    /// block (`x = mu + tau ⊙ z`, `z ~ N(0, I_P)`):
+    ///
+    /// Returns `Some((q_tilde_lower, b_tilde, mu_orig, tau_orig))` where
+    /// `Q_tilde = I_P + (1/σ²) diag(s ⊙ τ) G diag(s ⊙ τ)` and
+    /// `b_tilde = (1/σ²) diag(s ⊙ τ) X^T (y - c - X(s ⊙ μ))`, with zero division by `τ_k²`
+    /// (numerically exact even when `τ_k = 1e-200`).
+    #[allow(clippy::too_many_lines, clippy::type_complexity)]
+    fn try_lower_dynamic_block_whitened_recon_system(
+        &mut self,
+        elim: &DynamicBlockElimination,
+        data: &BoundData,
+        bound: &BoundDynamicBlockPlan,
+    ) -> Result<Option<(Vec<Expr>, Vec<Expr>, Vec<Expr>, Vec<Expr>)>, String> {
+        if elim.vars.len() != 1 || elim.obs_factors.len() != 1 {
+            return Ok(None);
+        }
+        let ev = &elim.vars[0];
+        let obs = &elim.obs_factors[0];
+        if ev.is_non_centered
+            || ev.markov_prior.is_some()
+            || obs.missing_mask.is_some()
+            || obs.terms.len() != 1
+            || expr_uses_plate(self.density, obs.obs_sd, obs.obs_dim, 0)
+            || obs
+                .offset
+                .is_some_and(|off| expr_uses_plate(self.density, off, obs.obs_dim, 0))
+            || obs.terms[0]
+                .scale
+                .is_some_and(|s| expr_uses_plate(self.density, s, obs.obs_dim, 0))
+        {
+            return Ok(None);
+        }
+        let term = &obs.terms[0];
+        let DynamicBlockTermAccess::MatVecDot {
+            per_coord_scale, ..
+        } = term.access
+        else {
+            return Ok(None);
+        };
+        let obs_count = self.dim_sizes[&obs.obs_dim];
+        let &(_, _, v_len) = &bound.vars[0];
+        if obs_count == 0 || v_len == 0 {
+            return Ok(None);
+        }
+        let BoundDynamicTermData::MatVecDot(ref x_row_major) = bound.obs_data[0].term_data[0]
+        else {
+            return Ok(None);
+        };
+
+        let y_raw: Vec<f64> = if let Some(rv) = data.reals.get(&obs.obs_var_name) {
+            rv.clone()
+        } else if let Some(iv) = data.ints.get(&obs.obs_var_name) {
+            #[allow(clippy::cast_precision_loss)]
+            iv.iter().map(|&v| v as f64).collect()
+        } else {
+            return Err(format!("missing observed data `{}`", obs.obs_var_name));
+        };
+        if y_raw.len() != obs_count {
+            return Err(format!(
+                "observed `{}` len {} != plate dim `{}` len {obs_count}",
+                obs.obs_var_name,
+                y_raw.len(),
+                obs.obs_dim_name
+            ));
+        }
+        for (i, &yi) in y_raw.iter().enumerate() {
+            if !yi.is_finite() {
+                return Err(format!(
+                    "non-finite observed `{}` at index {i}: {yi}",
+                    obs.obs_var_name
+                ));
+            }
+        }
+
+        let dim = bound.plan.dim();
+        let a_nnz = bound.plan.a_nnz();
+        let is_dense_a = a_nnz == dim * (dim + 1) / 2;
+        let a_col_ptr = bound.plan.a_col_ptr();
+        let a_row_idx = bound.plan.a_row_idx();
+
+        #[allow(clippy::cast_precision_loss)]
+        let n_f64 = obs_count as f64;
+        let y_bar = y_raw.iter().sum::<f64>() / n_f64;
+
+        let mut stat_c = vec![0.0_f64; dim];
+        let mut stat_cyc = vec![0.0_f64; dim];
+        let mut stat_g = vec![0.0_f64; a_nnz];
+        let mut row_f64: Vec<(usize, f64)> = Vec::with_capacity(v_len);
+        for (i, &yi) in y_raw.iter().enumerate() {
+            let yi_c = yi - y_bar;
+            row_f64.clear();
+            let row_start = i * v_len;
+            for k in 0..v_len {
+                let x_ik = x_row_major[row_start + k];
+                if x_ik != 0.0 {
+                    row_f64.push((bound.perm_inv[k], x_ik));
+                }
+            }
+            row_f64.sort_unstable_by_key(|&(p, _)| p);
+            for (idx_a, &(pa, ca)) in row_f64.iter().enumerate() {
+                stat_c[pa] += ca;
+                stat_cyc[pa] += ca * yi_c;
+                let diag_slot = if is_dense_a {
+                    a_col_ptr[pa]
+                } else {
+                    bound
+                        .plan
+                        .find_a_slot(pa, pa)
+                        .ok_or_else(|| format!("missing diagonal slot ({pa}, {pa})"))?
+                };
+                stat_g[diag_slot] += ca * ca;
+                for &(pb, cb) in &row_f64[(idx_a + 1)..] {
+                    let slot = if is_dense_a {
+                        a_col_ptr[pa] + (pb - pa)
+                    } else {
+                        bound
+                            .plan
+                            .find_a_slot(pb, pa)
+                            .ok_or_else(|| format!("missing lower slot ({pb}, {pa})"))?
+                    };
+                    stat_g[slot] += ca * cb;
+                }
+            }
+        }
+
+        let sigma_expr = self.lower_expr(obs.obs_sd)?.as_scalar()?.clone();
+        let sigma_b = self.builder.bind(&sigma_expr)?;
+        let sigma_guard = sigma_b.clone().apply(UnOp::AssertPosFinite);
+        let w = self
+            .builder
+            .bind(&(Expr::c(1.0) / (sigma_b.clone() * sigma_b) + sigma_guard))?;
+        let offset_b = match obs.offset {
+            Some(off) => {
+                let e = self.lower_expr(off)?.as_scalar()?.clone();
+                Some(self.builder.bind(&e)?)
+            }
+            None => None,
+        };
+        let delta_bar = match &offset_b {
+            None => Expr::c(y_bar),
+            Some(off) => self.builder.bind(&(Expr::c(y_bar) - off.clone()))?,
+        };
+
+        let is_unit_outer = term.scale.is_none() && !term.negate;
+        let outer_scale = if is_unit_outer {
+            Expr::c(1.0)
+        } else {
+            let raw_scale = match term.scale {
+                Some(s_expr) => self.lower_expr(s_expr)?.as_scalar()?.clone(),
+                None => Expr::c(1.0),
+            };
+            if term.negate {
+                self.builder.bind(&(-raw_scale))?
+            } else {
+                self.builder.bind(&raw_scale)?
+            }
+        };
+        let pcs_vec: Option<Vec<Expr>> = if let Some(pcs_expr) = per_coord_scale {
+            let tensor = self.lower_expr(pcs_expr)?;
+            if tensor.data.len() == 1 {
+                let s = self.builder.bind(&tensor.data[0])?;
+                Some(vec![s; v_len])
+            } else if tensor.data.len() == v_len {
+                let mut bound_v = Vec::with_capacity(v_len);
+                for e in &tensor.data {
+                    bound_v.push(self.builder.bind(e)?);
+                }
+                Some(bound_v)
+            } else {
+                return Err(format!(
+                    "per_coord_scale len {} != expected {v_len}",
+                    tensor.data.len()
+                ));
+            }
+        } else {
+            None
+        };
+
+        let mut mu_orig = Vec::with_capacity(v_len);
+        let mut tau_orig = Vec::with_capacity(v_len);
+        let mut scaled_mu = Vec::with_capacity(v_len);
+        let mut has_nonzero_mu = false;
+        let mut d_perm = vec![Expr::c(0.0); dim];
+        let prev_idx = self.plate_indices.get(&ev.plate_dim).copied();
+        for k in 0..v_len {
+            self.plate_indices.insert(ev.plate_dim, k);
+            let mu_k = self.lower_expr(ev.prior_mean)?.as_scalar()?.clone();
+            let tau_k = self.lower_expr(ev.prior_sd)?.as_scalar()?.clone();
+            let mu_b = self.builder.bind(&mu_k)?;
+            let tau_b = self.builder.bind(&tau_k)?;
+            let sc = match pcs_vec.as_deref() {
+                Some(pv) if is_unit_outer => pv[k].clone(),
+                Some(pv) => self.builder.bind(&(outer_scale.clone() * pv[k].clone()))?,
+                None => outer_scale.clone(),
+            };
+            if mu_k.as_const() != Some(0.0) {
+                has_nonzero_mu = true;
+            }
+            scaled_mu.push(sc.clone() * mu_b.clone());
+            let d_k = if sc.as_const() == Some(1.0) {
+                tau_b.clone()
+            } else {
+                self.builder.bind(&(sc * tau_b.clone()))?
+            };
+            d_perm[bound.perm_inv[k]] = d_k;
+            mu_orig.push(mu_b);
+            tau_orig.push(tau_b);
+        }
+        if let Some(old) = prev_idx {
+            self.plate_indices.insert(ev.plate_dim, old);
+        } else {
+            self.plate_indices.remove(&ev.plate_dim);
+        }
+
+        // When `prior_mean != 0`, compute `r = y - offset - X (s ⊙ μ)` and `X^T r` directly
+        // (zero catastrophic cancellation when `y ≈ X (s ⊙ μ)` at `1e8` scale!).
+        let direct_xtr: Option<Vec<Expr>> = if has_nonzero_mu {
+            let mut x_col_major = vec![0.0_f64; obs_count * v_len];
+            for i in 0..obs_count {
+                let row_off = i * v_len;
+                for j in 0..v_len {
+                    x_col_major[j * obs_count + i] = x_row_major[row_off + j];
+                }
+            }
+            let x_mu = self
+                .builder
+                .const_mat_mul(obs_count, v_len, x_col_major, 1, &scaled_mu)?;
+            let mut resid = Vec::with_capacity(obs_count);
+            for (i, &yi) in y_raw.iter().enumerate() {
+                let r = match &offset_b {
+                    None => Expr::c(yi) - x_mu[i].clone(),
+                    Some(off) => Expr::c(yi) - off.clone() - x_mu[i].clone(),
+                };
+                resid.push(self.builder.bind(&r)?);
+            }
+            // `x_row_major` (`N x P` row-major) is identical to `X^T` (`P x N` column-major).
+            Some(
+                self.builder
+                    .const_mat_mul(v_len, obs_count, x_row_major.clone(), 1, &resid)?,
+            )
+        } else {
+            None
+        };
+
+        let mut w_d = Vec::with_capacity(dim);
+        let mut b_tilde = Vec::with_capacity(dim);
+        for p in 0..dim {
+            let wd_p = self.builder.bind(&(w.clone() * d_perm[p].clone()))?;
+            let rhs_p = match &direct_xtr {
+                Some(xtr) => xtr[bound.perm_fwd[p]].clone(),
+                None => Expr::c(stat_cyc[p]) + delta_bar.clone() * Expr::c(stat_c[p]),
+            };
+            b_tilde.push(wd_p.clone() * rhs_p);
+            w_d.push(wd_p);
+        }
+
+        let mut q_tilde_lower = vec![Expr::c(0.0); a_nnz];
+        for (col, wd_c) in w_d.iter().enumerate() {
+            let start = a_col_ptr[col];
+            let end = a_col_ptr[col + 1];
+            for (slot, &row) in (start..end).zip(&a_row_idx[start..end]) {
+                let g_val = stat_g[slot];
+                let entry = if g_val == 0.0 {
+                    if row == col {
+                        Expr::c(1.0)
+                    } else {
+                        Expr::c(0.0)
+                    }
+                } else {
+                    let prod = wd_c.clone() * d_perm[row].clone() * Expr::c(g_val);
+                    if row == col {
+                        Expr::c(1.0) + prod
+                    } else {
+                        prod
+                    }
+                };
+                q_tilde_lower[slot] = entry;
+            }
+        }
+
+        Ok(Some((q_tilde_lower, b_tilde, mu_orig, tau_orig)))
+    }
+
+    /// Exact whitened primal marginal log-density for a single non-Markov `MatVecDot` block
+    /// with `1 <= P <= N`:
+    ///
+    /// Substitutes `x = μ + τ ⊙ z` (`z ~ N(0, I_P)`) so
+    /// `Q_tilde = I_P + (1/σ²) diag(s ⊙ τ) (X^T X) diag(s ⊙ τ)` and residual
+    /// `r = y - c - X (s ⊙ μ)` (evaluated strictly in `O(P^2)` via hoisted `G = X^T X`),
+    /// avoiding any division by `τ_k²` (exact even when `τ_k = 1e-200` with nonzero `μ`!) and
+    /// factoring `Q_tilde` via `Cholesky(P)` + `SolveLower(P)`.
+    #[allow(clippy::too_many_lines)]
+    fn try_lower_dynamic_block_whitened_primal_marginal(
+        &mut self,
+        elim: &DynamicBlockElimination,
+        data: &BoundData,
+        bound: &BoundDynamicBlockPlan,
+    ) -> Result<bool, String> {
+        if elim.vars.len() != 1 || elim.obs_factors.len() != 1 {
+            return Ok(false);
+        }
+        let ev = &elim.vars[0];
+        let obs = &elim.obs_factors[0];
+        if ev.markov_prior.is_some()
+            || obs.missing_mask.is_some()
+            || obs.terms.len() != 1
+            || expr_uses_plate(self.density, obs.obs_sd, obs.obs_dim, 0)
+            || obs
+                .offset
+                .is_some_and(|off| expr_uses_plate(self.density, off, obs.obs_dim, 0))
+            || obs.terms[0]
+                .scale
+                .is_some_and(|s| expr_uses_plate(self.density, s, obs.obs_dim, 0))
+        {
+            return Ok(false);
+        }
+        let term = &obs.terms[0];
+        let DynamicBlockTermAccess::MatVecDot {
+            per_coord_scale, ..
+        } = term.access
+        else {
+            return Ok(false);
+        };
+        let obs_count = self.dim_sizes[&obs.obs_dim];
+        let &(_, _, v_len) = &bound.vars[0];
+        if obs_count == 0 || v_len == 0 || obs_count < v_len {
+            return Ok(false);
+        }
+        let BoundDynamicTermData::MatVecDot(ref x_row_major) = bound.obs_data[0].term_data[0]
+        else {
+            return Ok(false);
+        };
+
+        let y_raw: Vec<f64> = if let Some(rv) = data.reals.get(&obs.obs_var_name) {
+            rv.clone()
+        } else if let Some(iv) = data.ints.get(&obs.obs_var_name) {
+            #[allow(clippy::cast_precision_loss)]
+            iv.iter().map(|&v| v as f64).collect()
+        } else {
+            return Err(format!("missing observed data `{}`", obs.obs_var_name));
+        };
+        if y_raw.len() != obs_count {
+            return Err(format!(
+                "observed `{}` len {} != plate dim `{}` len {obs_count}",
+                obs.obs_var_name,
+                y_raw.len(),
+                obs.obs_dim_name
+            ));
+        }
+        for (i, &yi) in y_raw.iter().enumerate() {
+            if !yi.is_finite() {
+                return Err(format!(
+                    "non-finite observed `{}` at index {i}: {yi}",
+                    obs.obs_var_name
+                ));
+            }
+        }
+
+        // Centered pure-f64 sufficient statistics hoisted once at bind time (`O(N * P^2)`).
+        #[allow(clippy::cast_precision_loss)]
+        let n_f64 = obs_count as f64;
+        let y_bar = y_raw.iter().sum::<f64>() / n_f64;
+        let sum_y_c: f64 = y_raw.iter().map(|&yi| yi - y_bar).sum();
+        let ss_y: f64 = y_raw
+            .iter()
+            .map(|&yi| {
+                let d = yi - y_bar;
+                d * d
+            })
+            .sum();
+
+        let mut stat_c = vec![0.0_f64; v_len];
+        let mut stat_cyc = vec![0.0_f64; v_len];
+        let dense_nnz = v_len * (v_len + 1) / 2;
+        let mut stat_g = vec![0.0_f64; dense_nnz];
+        for (i, &yi) in y_raw.iter().enumerate() {
+            let yi_c = yi - y_bar;
+            let row = &x_row_major[i * v_len..(i + 1) * v_len];
+            for r in 0..v_len {
+                let xr = row[r];
+                if xr == 0.0 {
+                    continue;
+                }
+                stat_c[r] += xr;
+                stat_cyc[r] += xr * yi_c;
+                let base_idx = packed_lower_idx(r, 0);
+                for c in 0..=r {
+                    stat_g[base_idx + c] += xr * row[c];
+                }
+            }
+        }
+
+        let sigma_expr = self.lower_expr(obs.obs_sd)?.as_scalar()?.clone();
+        let sigma_b = self.builder.bind(&sigma_expr)?;
+        let mut scale_guards = vec![sigma_b.clone().apply(UnOp::AssertPosFinite)];
+        let w = self
+            .builder
+            .bind(&(Expr::c(1.0) / (sigma_b.clone() * sigma_b.clone())))?;
+        let offset_b = match obs.offset {
+            Some(off) => {
+                let e = self.lower_expr(off)?.as_scalar()?.clone();
+                Some(self.builder.bind(&e)?)
+            }
+            None => None,
+        };
+        let delta_bar = match &offset_b {
+            None => Expr::c(y_bar),
+            Some(off) => self.builder.bind(&(Expr::c(y_bar) - off.clone()))?,
+        };
+        let resid_sq_0 = Expr::c(ss_y)
+            + Expr::c(2.0 * sum_y_c) * delta_bar.clone()
+            + Expr::c(n_f64) * delta_bar.clone() * delta_bar.clone();
+
+        // Effective whitened scale `d[k] = (±scale) * pcs[k] * tau[k]` and optional prior mean
+        // shift `scaled_mu[k] = (±scale) * pcs[k] * mu[k]`.
+        let is_unit_outer = term.scale.is_none() && !term.negate;
+        let outer_scale = if is_unit_outer {
+            Expr::c(1.0)
+        } else {
+            let raw_scale = match term.scale {
+                Some(s_expr) => self.lower_expr(s_expr)?.as_scalar()?.clone(),
+                None => Expr::c(1.0),
+            };
+            if term.negate {
+                self.builder.bind(&(-raw_scale))?
+            } else {
+                self.builder.bind(&raw_scale)?
+            }
+        };
+        let pcs_vec: Option<Vec<Expr>> = if let Some(pcs_expr) = per_coord_scale {
+            let tensor = self.lower_expr(pcs_expr)?;
+            if tensor.data.len() == 1 {
+                let s = self.builder.bind(&tensor.data[0])?;
+                Some(vec![s; v_len])
+            } else if tensor.data.len() == v_len {
+                let mut bound_v = Vec::with_capacity(v_len);
+                for e in &tensor.data {
+                    bound_v.push(self.builder.bind(e)?);
+                }
+                Some(bound_v)
+            } else {
+                return Err(format!(
+                    "per_coord_scale len {} != expected {v_len}",
+                    tensor.data.len()
+                ));
+            }
+        } else {
+            None
+        };
+
+        let mut d_scales = Vec::with_capacity(v_len);
+        let mut scaled_mu = Vec::with_capacity(v_len);
+        let mut has_nonzero_mu = false;
+        let prev_idx = self.plate_indices.get(&ev.plate_dim).copied();
+        for k in 0..v_len {
+            let base_sc = match pcs_vec.as_deref() {
+                Some(pv) if is_unit_outer => pv[k].clone(),
+                Some(pv) => self.builder.bind(&(outer_scale.clone() * pv[k].clone()))?,
+                None => outer_scale.clone(),
+            };
+            if ev.is_non_centered {
+                d_scales.push(base_sc);
+            } else {
+                self.plate_indices.insert(ev.plate_dim, k);
+                let mu_k = self.lower_expr(ev.prior_mean)?.as_scalar()?.clone();
+                let tau_k = self.lower_expr(ev.prior_sd)?.as_scalar()?.clone();
+                let tau_b = self.builder.bind(&tau_k)?;
+                scale_guards.push(tau_b.clone().apply(UnOp::AssertPosFinite));
+                if mu_k.as_const() != Some(0.0) {
+                    has_nonzero_mu = true;
+                }
+                let smu_k = if base_sc.as_const() == Some(1.0) {
+                    self.builder.bind(&mu_k)?
+                } else {
+                    self.builder.bind(&(base_sc.clone() * mu_k))?
+                };
+                scaled_mu.push(smu_k);
+                let d_k = if base_sc.as_const() == Some(1.0) {
+                    tau_b
+                } else {
+                    self.builder.bind(&(base_sc * tau_b))?
+                };
+                d_scales.push(d_k);
+            }
+        }
+        if !ev.is_non_centered {
+            if let Some(old) = prev_idx {
+                self.plate_indices.insert(ev.plate_dim, old);
+            } else {
+                self.plate_indices.remove(&ev.plate_dim);
+            }
+        }
+
+        // When `prior_mean == 0`, use the strictly `O(P^2)` centered sufficient-statistics path
+        // (zero `O(N)` IR nodes for HSGP / Horseshoe). When `prior_mean != 0`, form the exact
+        // residual `r = y - c - X (s ⊙ μ)` directly so `‖r‖² = ∑ r_i²` and `X^T r` have zero
+        // catastrophic cancellation even when `y ≈ X (s ⊙ μ)` at `1e8` scale!
+        let (resid_sq, xtr_shifted) = if has_nonzero_mu {
+            let mut x_col_major = vec![0.0_f64; obs_count * v_len];
+            for i in 0..obs_count {
+                let row_off = i * v_len;
+                for j in 0..v_len {
+                    x_col_major[j * obs_count + i] = x_row_major[row_off + j];
+                }
+            }
+            let x_mu = self
+                .builder
+                .const_mat_mul(obs_count, v_len, x_col_major, 1, &scaled_mu)?;
+            let mut resid = Vec::with_capacity(obs_count);
+            let mut sq_terms = Vec::with_capacity(obs_count);
+            for (i, &yi) in y_raw.iter().enumerate() {
+                let r = match &offset_b {
+                    None => Expr::c(yi) - x_mu[i].clone(),
+                    Some(off) => Expr::c(yi) - off.clone() - x_mu[i].clone(),
+                };
+                let r_b = self.builder.bind(&r)?;
+                sq_terms.push(r_b.clone() * r_b.clone());
+                resid.push(r_b);
+            }
+            // `x_row_major` (`N x P` row-major) is identical to `X^T` (`P x N` column-major).
+            let xtr =
+                self.builder
+                    .const_mat_mul(v_len, obs_count, x_row_major.clone(), 1, &resid)?;
+            (sum_exprs(sq_terms), xtr)
+        } else {
+            let mut xtr0 = Vec::with_capacity(v_len);
+            for k in 0..v_len {
+                let rhs_k = Expr::c(stat_cyc[k]) + delta_bar.clone() * Expr::c(stat_c[k]);
+                xtr0.push(self.builder.bind(&rhs_k)?);
+            }
+            (resid_sq_0, xtr0)
+        };
+        let base_obs = Expr::c(-n_f64 * HALF_LN_2PI)
+            - Expr::c(n_f64) * sigma_b.ln()
+            - Expr::c(0.5) * w.clone() * resid_sq;
+
+        // Assemble row-packed `Q_tilde = I_P + w * diag(d) G diag(d)` and `b_tilde = w * d ⊙ (X^T r)`.
+        let mut w_d = Vec::with_capacity(v_len);
+        let mut b_tilde = Vec::with_capacity(v_len);
+        for k in 0..v_len {
+            let wd_k = self.builder.bind(&(w.clone() * d_scales[k].clone()))?;
+            b_tilde.push(wd_k.clone() * xtr_shifted[k].clone());
+            w_d.push(wd_k);
+        }
+        let mut q_packed = Vec::with_capacity(dense_nnz);
+        for (r, d_r) in d_scales.iter().enumerate() {
+            let base_idx = packed_lower_idx(r, 0);
+            for (c, wd_c) in w_d.iter().enumerate().take(r + 1) {
+                let g_rc = stat_g[base_idx + c];
+                let entry = if g_rc == 0.0 {
+                    if r == c { Expr::c(1.0) } else { Expr::c(0.0) }
+                } else {
+                    let prod = wd_c.clone() * d_r.clone() * Expr::c(g_rc);
+                    if r == c { Expr::c(1.0) + prod } else { prod }
+                };
+                q_packed.push(entry);
+            }
+        }
+
+        let l_packed = self.builder.cholesky_op(v_len, &q_packed)?;
+        let u = self.builder.solve_lower(v_len, &l_packed, &b_tilde)?;
+        let mut diag_lns = Vec::with_capacity(v_len);
+        let mut quad_terms = Vec::with_capacity(v_len);
+        for j in 0..v_len {
+            diag_lns.push(l_packed[packed_lower_idx(j, j)].clone().ln());
+            quad_terms.push(u[j].clone() * u[j].clone());
+        }
+        let total = base_obs + Expr::c(0.5) * sum_exprs(quad_terms) - sum_exprs(diag_lns)
+            + sum_exprs(scale_guards);
+        self.builder.add_log_density(&total)?;
+        Ok(true)
+    }
+
     /// Lowers the exact marginalized log-density for a Pass 4 dynamic sparse Gaussian block
-    /// into `self.builder` via [`NativeDensityBuilder::gauss_marginal`] (exact
-    /// `DynamicBlock.dynamicBlock_logMarginal_deriv` + `TakahashiSelectedInverse` VJP).
+    /// into `self.builder`:
+    /// - Single-var homoscedastic `MatVecDot` with `N < P`: exact `N x N` Woodbury dual
+    ///   (`ConstMatMul` + `faer` `Cholesky(N)` + `SolveLower(N)`).
+    /// - Single-var zero-mean homoscedastic `MatVecDot` with `16 <= P <= N`: exact whitened
+    ///   `P x P` blocked `faer` `Cholesky(P)` + `SolveLower(P)` (zero division by `tau_k^2`).
+    /// - Dense precision blocks with `dim >= 16`: blocked `faer` `Cholesky(dim)` + `SolveLower(dim)`.
+    /// - Sparse / tridiagonal SSM / small blocks: [`NativeDensityBuilder::gauss_marginal`]
+    ///   (exact `DynamicBlock.dynamicBlock_logMarginal_deriv` + `TakahashiSelectedInverse` VJP).
     fn lower_dynamic_block_marginal(
         &mut self,
         elim: &DynamicBlockElimination,
         data: &BoundData,
         bound: &BoundDynamicBlockPlan,
     ) -> Result<(), String> {
+        if self.try_lower_dynamic_block_woodbury_marginal(elim, data, bound)? {
+            return Ok(());
+        }
+        if self.try_lower_dynamic_block_whitened_primal_marginal(elim, data, bound)? {
+            return Ok(());
+        }
         let (q_lower, linear_b, base) = self.lower_dynamic_block_system(elim, data, bound)?;
+        let dim = bound.plan.dim();
+        let dense_nnz = dim * (dim + 1) / 2;
+        if dim >= 16 && bound.plan.a_nnz() == dense_nnz {
+            let mut q_packed = vec![Expr::c(0.0); dense_nnz];
+            let a_col_ptr = bound.plan.a_col_ptr();
+            let a_row_idx = bound.plan.a_row_idx();
+            for col in 0..dim {
+                let start = a_col_ptr[col];
+                let end = a_col_ptr[col + 1];
+                for (&row, q_val) in a_row_idx[start..end].iter().zip(&q_lower[start..end]) {
+                    q_packed[packed_lower_idx(row, col)] = q_val.clone();
+                }
+            }
+            let l_packed = self.builder.cholesky_op(dim, &q_packed)?;
+            let u = self.builder.solve_lower(dim, &l_packed, &linear_b)?;
+            let mut diag_lns = Vec::with_capacity(dim);
+            let mut quad_terms = Vec::with_capacity(dim);
+            for j in 0..dim {
+                diag_lns.push(l_packed[packed_lower_idx(j, j)].clone().ln());
+                quad_terms.push(u[j].clone() * u[j].clone());
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let marg = Expr::c(0.5) * sum_exprs(quad_terms) - sum_exprs(diag_lns)
+                + Expr::c((dim as f64) * HALF_LN_2PI);
+            let total = base + marg;
+            self.builder.add_log_density(&total)?;
+            return Ok(());
+        }
         let marg = self
             .builder
             .gauss_marginal(Arc::clone(&bound.plan), &q_lower, &linear_b)?;
@@ -9116,9 +10197,46 @@ fn build_dynamic_block_plan(
         return Err("dynamic block has zero total dimension".to_owned());
     }
 
+    let dense_tri_len = total_dim * (total_dim + 1) / 2;
+    let mut seen_dense: Option<Vec<bool>> = if total_dim <= 512 {
+        Some(vec![false; dense_tri_len])
+    } else {
+        None
+    };
+    let mut seen_sparse: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut sym_pairs: Vec<(usize, usize)> = Vec::with_capacity(total_dim * 2);
+    let mut max_bw = 0usize;
+    let mut push_pair = |r: usize, c: usize| -> usize {
+        let (row, col) = if r >= c { (r, c) } else { (c, r) };
+        let inserted = if let Some(ref mut bmp) = seen_dense {
+            let idx = packed_lower_idx(row, col);
+            if bmp[idx] {
+                false
+            } else {
+                bmp[idx] = true;
+                true
+            }
+        } else {
+            seen_sparse.insert((row, col))
+        };
+        if inserted {
+            max_bw = max_bw.max(row - col);
+            sym_pairs.push((row, col));
+        }
+        sym_pairs.len()
+    };
+
     for j in 0..total_dim {
-        sym_pairs.push((j, j));
+        push_pair(j, j);
+    }
+    // First-order Markov priors couple consecutive time indices `(t, t - 1)`.
+    for (v_idx, ev) in elim.vars.iter().enumerate() {
+        if ev.markov_prior.is_some() {
+            let &(_, v_off, v_len) = &vars[v_idx];
+            for t in 1..v_len {
+                push_pair(v_off + t, v_off + t - 1);
+            }
+        }
     }
 
     let mut obs_data = Vec::with_capacity(elim.obs_factors.len());
@@ -9223,17 +10341,33 @@ fn build_dynamic_block_plan(
             }
             touched.sort_unstable();
             touched.dedup();
+            let mut is_full = false;
             for a in 0..touched.len() {
                 for b in (a + 1)..touched.len() {
-                    sym_pairs.push((touched[b], touched[a]));
+                    if push_pair(touched[b], touched[a]) == dense_tri_len {
+                        is_full = true;
+                    }
                 }
+            }
+            if is_full {
+                break;
             }
         }
         obs_data.push(BoundDynamicObsData { term_data });
     }
 
-    let (plan, perm_fwd, perm_inv) = SparseGaussianPlan::try_new_amd(total_dim, &sym_pairs)
-        .ok_or_else(|| "failed to build AMD SparseGaussianPlan for dynamic block".to_owned())?;
+    // Preserve identity ordering for:
+    // - bandwidth <= 1 (tridiagonal/diagonal SSM -> activates zero-fill O(T) canonical
+    //   `SparseGaussianPlan` Cholesky, solve, and Takahashi VJP);
+    // - complete dense cliques (`sym_pairs.len() == dense_tri_len` -> AMD is a no-op).
+    let (plan, perm_fwd, perm_inv) = if max_bw <= 1 || sym_pairs.len() == dense_tri_len {
+        let plan = SparseGaussianPlan::try_new(total_dim, &sym_pairs)
+            .ok_or_else(|| "failed to build SparseGaussianPlan for dynamic block".to_owned())?;
+        (plan, (0..total_dim).collect(), (0..total_dim).collect())
+    } else {
+        SparseGaussianPlan::try_new_amd(total_dim, &sym_pairs)
+            .ok_or_else(|| "failed to build AMD SparseGaussianPlan for dynamic block".to_owned())?
+    };
     Ok(BoundDynamicBlockPlan {
         plan: Arc::new(plan),
         perm_fwd,
