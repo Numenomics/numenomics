@@ -768,7 +768,10 @@ pub fn student_t_lccdf(x: f64, nu: f64, mu: f64, sigma: f64) -> f64 {
         if u <= 1e-4 {
             let a = nu - 0.5;
             let z = if u < 1e-200 { t * t } else { a * u.ln_1p() };
-            let mag = if nu < 1e150 {
+            // For `nu >= 1e30` and `u <= 1e-4`, Hill's correction `|corr| <= u / (48 * nu) <= 2.1e-36`,
+            // which is 20 orders of magnitude below f64 ULP (`1.0 + corr == 1.0`). Skipping it above
+            // `1e30` is exact to 0 ULPs while preventing `z^3` / `b = 48 * a^2` overflow for huge `nu`.
+            let mag = if nu < 1e30 {
                 let b = 48.0 * a * a;
                 let corr = ((((-0.4 * z - 3.3) * z - 24.0) * z - 85.5) / (0.8 * z * z + 100.0 + b)
                     + z
@@ -1003,6 +1006,35 @@ mod student_t_lccdf_tests {
             assert!(
                 (neg_above - neg_extrap).abs() < 1e-10 * (1.0 + neg_above.abs()),
                 "negative cutoff discontinuity at nu={nu:e}, t_cut={t_cut}: below={neg_below:.15}, above={neg_above:.15}, extrap={neg_extrap:.15}"
+            );
+        }
+        // Astra R3 P1: extreme huge-`nu` / large-`t` pairs where `z^3` or `b = 48*a^2` would
+        // overflow `f64::MAX` must stay finite, properly ordered, non-reversed, and match
+        // `normal_lccdf` to relative precision `~1e-10`.
+        for (nu, t_mag) in [(1e120_f64, 1e55_f64), (1e200_f64, 1e95_f64)] {
+            let pos = student_t_lccdf(t_mag, nu, 0.0, 1.0);
+            let neg = student_t_lccdf(-t_mag, nu, 0.0, 1.0);
+            let norm_pos = normal_lccdf(t_mag);
+            let norm_neg = normal_lccdf(-t_mag);
+            assert!(
+                pos.is_finite() && pos < -1e100,
+                "positive huge-nu tail invalid for nu={nu:e}, t={t_mag:e}: got {pos:e}"
+            );
+            assert!(
+                neg.is_finite() && neg <= 0.0 && neg > -1e-100,
+                "negative huge-nu tail invalid for nu={nu:e}, t=-{t_mag:e}: got {neg:e}"
+            );
+            assert!(
+                pos < neg,
+                "tail ordering reversed for nu={nu:e}, t={t_mag:e}"
+            );
+            assert!(
+                (pos - norm_pos).abs() <= 1e-10 * norm_pos.abs(),
+                "positive tail mismatch for nu={nu:e}, t={t_mag:e}: got {pos:e}, normal={norm_pos:e}"
+            );
+            assert!(
+                (neg - norm_neg).abs() <= 1e-10 * (1.0 + norm_neg.abs()),
+                "negative tail mismatch for nu={nu:e}, t=-{t_mag:e}: got {neg:e}, normal={norm_neg:e}"
             );
         }
     }
