@@ -961,3 +961,419 @@ model hmm_hybrid[seq Time, State](y: real[Time]) {
         assert!(grad.iter().all(|g| g.is_finite()));
     }
 }
+
+#[test]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn non_normal_hmm_val_grad_steady_state_is_zero_alloc_and_preserves_outside_support() {
+    let poisson_mi_src = r"
+model coal_hmm[seq Time, State](y: real[Time], is_missing: bool[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        rate[s]: positive ~ exponential(1.0)
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ poisson(rate[z[t]]) | mi(is_missing[t])
+    }
+}
+";
+    let categorical_src = r"
+model cat_hmm[seq Time, State, Vocab](y: int[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        emit_p[s]: simplex[Vocab] ~ dirichlet(ones(Vocab))
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ categorical(emit_p[z[t]])
+    }
+}
+";
+    let categorical_logit_src = r"
+model cat_logit_hmm[seq Time, State, Vocab](y: int[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        plate v in Vocab {
+            logits[s, v]: real ~ normal(0.0, 2.0)
+        }
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ categorical_logit(logits[z[t]])
+    }
+}
+";
+    let bernoulli_logit_src = r"
+model bern_logit_hmm[seq Time, State](y: int[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        eta[s]: real ~ normal(0.0, 2.0)
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ bernoulli_logit(eta[z[t]])
+    }
+}
+";
+    let gamma_src = r"
+model gamma_hmm[seq Time, State](y: real[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        alpha[s]: positive ~ exponential(1.0)
+        beta[s]: positive ~ exponential(1.0)
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ gamma(alpha[z[t]], beta[z[t]])
+    }
+}
+";
+    let nb2_log_src = r"
+model nb2_log_hmm[seq Time, State](y: int[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        eta[s]: real ~ normal(0.0, 2.0)
+    }
+    phi: positive ~ exponential(0.5)
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ neg_binomial_2_log(eta[z[t]], phi)
+    }
+}
+";
+
+    let m_pois = parse_model(poisson_mi_src, "coal_hmm");
+    let m_cat = parse_model(categorical_src, "cat_hmm");
+    let m_cat_logit = parse_model(categorical_logit_src, "cat_logit_hmm");
+    let m_bern = parse_model(bernoulli_logit_src, "bern_logit_hmm");
+    let m_gamma = parse_model(gamma_src, "gamma_hmm");
+    let m_nb2 = parse_model(nb2_log_src, "nb2_log_hmm");
+
+    let mut cases: Vec<(&str, &Model, BoundData)> = Vec::new();
+    for &(t_len, s_len) in &[(1_usize, 2_usize), (16, 2), (111, 2)] {
+        let mut y: Vec<f64> = (0..t_len).map(|t| ((t * 3 + 1) % 6) as f64).collect();
+        let mut miss = vec![0_i64; t_len];
+        if t_len >= 10 {
+            y[3] = f64::NAN;
+            miss[3] = 1;
+            y[t_len - 3] = f64::NAN;
+            miss[t_len - 3] = 1;
+        }
+        cases.push((
+            if t_len == 1 {
+                "poisson_mi_t1"
+            } else if t_len == 16 {
+                "poisson_mi_t16"
+            } else {
+                "poisson_mi_t111"
+            },
+            &m_pois,
+            BoundData::new()
+                .with_dim("Time", t_len)
+                .with_dim("State", s_len)
+                .with_reals("y", y)
+                .with_ints("is_missing", miss),
+        ));
+    }
+    for &(t_len, s_len, v_len) in &[(1_usize, 3_usize, 10_usize), (53, 3, 10)] {
+        let y: Vec<i64> = (0..t_len)
+            .map(|t| i64::try_from((t * 7 + 2) % v_len).expect("fits i64"))
+            .collect();
+        cases.push((
+            if t_len == 1 {
+                "cat_k3_v10_t1"
+            } else {
+                "cat_k3_v10_t53"
+            },
+            &m_cat,
+            BoundData::new()
+                .with_dim("Time", t_len)
+                .with_dim("State", s_len)
+                .with_dim("Vocab", v_len)
+                .with_ints("y", y),
+        ));
+    }
+    {
+        let y: Vec<i64> = (0..53_usize)
+            .map(|t| i64::try_from((t * 5 + 1) % 10).expect("fits i64"))
+            .collect();
+        cases.push((
+            "cat_logit_k3_v10_t53",
+            &m_cat_logit,
+            BoundData::new()
+                .with_dim("Time", 53)
+                .with_dim("State", 3)
+                .with_dim("Vocab", 10)
+                .with_ints("y", y),
+        ));
+    }
+    for &(t_len, s_len) in &[(1_usize, 2_usize), (200, 3)] {
+        let y: Vec<i64> = (0..t_len)
+            .map(|t| i64::try_from((t * 3 + 1) % 2).expect("fits i64"))
+            .collect();
+        cases.push((
+            if t_len == 1 {
+                "bern_logit_t1"
+            } else {
+                "bern_logit_t200_s3"
+            },
+            &m_bern,
+            BoundData::new()
+                .with_dim("Time", t_len)
+                .with_dim("State", s_len)
+                .with_ints("y", y),
+        ));
+    }
+    {
+        let y_pos: Vec<f64> = (0..53_usize)
+            .map(|t| 0.3 + 2.5 * ((t as f64) * 0.618_033_988_75).fract())
+            .collect();
+        cases.push((
+            "gamma_t53_s3",
+            &m_gamma,
+            BoundData::new()
+                .with_dim("Time", 53)
+                .with_dim("State", 3)
+                .with_reals("y", y_pos),
+        ));
+    }
+    {
+        let y_cnt: Vec<i64> = (0..53_usize)
+            .map(|t| i64::try_from((t * 5 + 2) % 9).expect("fits i64"))
+            .collect();
+        cases.push((
+            "nb2_log_t53_s3",
+            &m_nb2,
+            BoundData::new()
+                .with_dim("Time", 53)
+                .with_dim("State", 3)
+                .with_ints("y", y_cnt),
+        ));
+    }
+
+    for (label, model, bound) in cases {
+        let plan = compile_plan(model, CompileOptions::default()).expect("compile plan");
+        assert_eq!(plan.hmm_marginals.len(), 1, "{label}: Pass 3 must fire");
+        let posterior = ReducedPosterior::bind(plan, &bound).expect("bind posterior");
+        let dim = posterior.layout().total_dim;
+        let q_base: Vec<f64> = (0..dim).map(|i| 0.08 * (((i % 7) as f64) - 3.0)).collect();
+        let mut grad = vec![0.0_f64; dim];
+        let mut scratch = ReducedScratch::default();
+
+        // Warmup so `ReducedScratch.hmm` reaches high-water mark.
+        for _ in 0..2 {
+            let lp = posterior
+                .eval_value_grad(&q_base, &mut grad, &mut scratch)
+                .as_finite()
+                .expect("finite warmup non-normal HMM lp");
+            let lp_v = posterior
+                .eval_value(&q_base, &mut scratch)
+                .as_finite()
+                .expect("finite warmup non-normal HMM eval_value");
+            assert!((lp - lp_v).abs() < 1e-12, "{label}: {lp} vs {lp_v}");
+        }
+
+        // Steady-state MUST perform strictly ZERO heap allocations!
+        let mut q = q_base.clone();
+        let (_, stats) = measure_allocs(|| {
+            let mut acc = 0.0_f64;
+            for iter in 0..30_u32 {
+                q[0] = q_base[0] + 0.01 * f64::from(iter % 5);
+                let lp = posterior
+                    .eval_value_grad(&q, &mut grad, &mut scratch)
+                    .as_finite()
+                    .expect("finite steady-state non-normal HMM lp");
+                let lp_v = posterior
+                    .eval_value(&q, &mut scratch)
+                    .as_finite()
+                    .expect("finite steady-state non-normal HMM eval_value");
+                acc += lp + lp_v + grad[0];
+            }
+            black_box(acc)
+        });
+        assert_eq!(
+            stats.count, 0,
+            "{label}: steady-state non-Normal HMM eval allocated: {stats:?}"
+        );
+        assert_eq!(stats.bytes, 0);
+    }
+
+    // #345 OutsideSupport guard on T = 1 and T = 3 non-Normal HMMs (invalid unmasked obs).
+    for t_len in [1_usize, 3] {
+        let plan = compile_plan(&m_cat, CompileOptions::default()).expect("plan oos cat");
+        assert_eq!(plan.hmm_marginals.len(), 1);
+        let bound = BoundData::new()
+            .with_dim("Time", t_len)
+            .with_dim("State", 2)
+            .with_dim("Vocab", 4)
+            .with_ints("y", vec![99; t_len]);
+        let posterior = ReducedPosterior::bind(plan, &bound).expect("bind oos cat");
+        let dim = posterior.layout().total_dim;
+        let q = vec![0.0_f64; dim];
+        let mut grad = vec![0.0_f64; dim];
+        let mut scratch = ReducedScratch::default();
+        assert_eq!(
+            posterior.eval_value_grad(&q, &mut grad, &mut scratch),
+            Outcome::OutsideSupport,
+            "T={t_len} out-of-range Categorical HMM must return OutsideSupport"
+        );
+        assert!(grad.iter().all(|g| g.is_finite()));
+    }
+}
+
+#[test]
+#[ignore = "multi-shape release throughput benchmark (run with --release -- --ignored --nocapture)"]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn bench_non_normal_hmm_multi_shape_zero_alloc_throughput() {
+    use std::time::Instant;
+
+    let poisson_src = r"
+model coal_hmm[seq Time, State](y: real[Time], is_missing: bool[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        rate[s]: positive ~ exponential(1.0)
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ poisson(rate[z[t]]) | mi(is_missing[t])
+    }
+}
+";
+    let cat_src = r"
+model cat_hmm[seq Time, State, Vocab](y: int[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        emit_p[s]: simplex[Vocab] ~ dirichlet(ones(Vocab))
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ categorical(emit_p[z[t]])
+    }
+}
+";
+    let bern_src = r"
+model bern_logit_hmm[seq Time, State](y: int[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        eta[s]: real ~ normal(0.0, 2.0)
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ bernoulli_logit(eta[z[t]])
+    }
+}
+";
+
+    let m_pois = parse_model(poisson_src, "coal_hmm");
+    let m_cat = parse_model(cat_src, "cat_hmm");
+    let m_bern = parse_model(bern_src, "bern_logit_hmm");
+
+    let t_shapes = [16_usize, 53, 111, 200];
+    let s_shapes = [2_usize, 3, 5];
+    let iters = 5_000_usize;
+
+    for &(family, model) in &[
+        ("poisson_mi", &m_pois),
+        ("categorical_v10", &m_cat),
+        ("bernoulli_logit", &m_bern),
+    ] {
+        for &t_len in &t_shapes {
+            for &s_len in &s_shapes {
+                let plan = compile_plan(model, CompileOptions::default()).expect("compile plan");
+                assert_eq!(plan.hmm_marginals.len(), 1);
+                let bound = match family {
+                    "poisson_mi" => {
+                        let mut y: Vec<f64> =
+                            (0..t_len).map(|t| ((t * 3 + 1) % 6) as f64).collect();
+                        let mut miss = vec![0_i64; t_len];
+                        y[3] = f64::NAN;
+                        miss[3] = 1;
+                        y[t_len - 3] = f64::NAN;
+                        miss[t_len - 3] = 1;
+                        BoundData::new()
+                            .with_dim("Time", t_len)
+                            .with_dim("State", s_len)
+                            .with_reals("y", y)
+                            .with_ints("is_missing", miss)
+                    }
+                    "categorical_v10" => {
+                        let y: Vec<i64> = (0..t_len)
+                            .map(|t| i64::try_from((t * 7 + 2) % 10).expect("fits i64"))
+                            .collect();
+                        BoundData::new()
+                            .with_dim("Time", t_len)
+                            .with_dim("State", s_len)
+                            .with_dim("Vocab", 10)
+                            .with_ints("y", y)
+                    }
+                    _ => {
+                        let y: Vec<i64> = (0..t_len)
+                            .map(|t| i64::try_from((t * 3 + 1) % 2).expect("fits i64"))
+                            .collect();
+                        BoundData::new()
+                            .with_dim("Time", t_len)
+                            .with_dim("State", s_len)
+                            .with_ints("y", y)
+                    }
+                };
+                let posterior = ReducedPosterior::bind(plan, &bound).expect("bind posterior");
+                let dim = posterior.layout().total_dim;
+                let q: Vec<f64> = (0..dim).map(|i| 0.05 * (((i % 5) as f64) - 2.0)).collect();
+                let mut grad = vec![0.0_f64; dim];
+                let mut scratch = ReducedScratch::default();
+
+                // Warmup
+                for _ in 0..50 {
+                    black_box(
+                        posterior
+                            .eval_value_grad(&q, &mut grad, &mut scratch)
+                            .as_finite()
+                            .expect("finite warmup"),
+                    );
+                }
+
+                // Zero-alloc check
+                let (_, stats) = measure_allocs(|| {
+                    let mut acc = 0.0_f64;
+                    for _ in 0..100 {
+                        let lp = posterior
+                            .eval_value_grad(&q, &mut grad, &mut scratch)
+                            .as_finite()
+                            .expect("finite");
+                        acc += lp + grad[0];
+                    }
+                    black_box(acc)
+                });
+                assert_eq!(
+                    stats.count, 0,
+                    "{family} T={t_len} S={s_len} allocated: {stats:?}"
+                );
+
+                // Timed throughput
+                let start = Instant::now();
+                let mut acc = 0.0_f64;
+                for _ in 0..iters {
+                    let lp = posterior
+                        .eval_value_grad(black_box(&q), &mut grad, &mut scratch)
+                        .as_finite()
+                        .expect("finite");
+                    acc += lp + grad[0];
+                }
+                black_box(acc);
+                let us_per_eval = start.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+                println!(
+                    "BENCH {family:<16} T={t_len:>3} S={s_len} dim={dim:>2}: {us_per_eval:6.2} us/eval (allocs=0)"
+                );
+            }
+        }
+    }
+}

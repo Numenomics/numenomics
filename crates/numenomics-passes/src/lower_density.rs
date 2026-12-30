@@ -735,6 +735,41 @@ pub(crate) fn lower_post_constrained_peeled(
     ctx.builder.finish()
 }
 
+/// Evaluates a certified `Stage::Data` scalar missingness indicator expression over
+/// `0..plate_len` for `plate_dim` without reading masked observed values (100% NaN-safe).
+///
+/// # Errors
+/// Returns an error string if dimensions/data are missing or the mask evaluates to a non-constant
+/// or non-finite value.
+pub(crate) fn eval_static_data_mask_over_plate(
+    plan: &CompiledPlan,
+    data: &BoundData,
+    plate_dim: DimId,
+    plate_len: usize,
+    mask_expr: ExprId,
+) -> Result<Vec<bool>, String> {
+    let density = &plan.post_constrained;
+    let dim_sizes = resolve_all_dims(&plan.model, data)?;
+    let mut ctx = LowerCtx::new(density, &plan.model, &dim_sizes, data, 0, false)?;
+    let empty_nc = BTreeMap::new();
+    let det_topo_order = topo_sort_deterministic_vars(density, &plan.model, &empty_nc)?;
+    for &idx in &det_topo_order {
+        let dv = &density.deterministic_vars[idx];
+        if matches!(
+            dv.ty.stage,
+            numenomics_model::Stage::Static | numenomics_model::Stage::Data
+        ) {
+            let _ = ctx.lower_det_var(dv, &empty_nc)?;
+        }
+    }
+    let mut out = Vec::with_capacity(plate_len);
+    for t in 0..plate_len {
+        ctx.plate_indices.insert(plate_dim, t);
+        out.push(ctx.eval_static_missing_indicator(mask_expr)?);
+    }
+    Ok(out)
+}
+
 /// Compiles a pure-Rust [`EmitsEvaluator`] for deterministic `model.emits` (and, when
 /// `include_stan_tp` is `true`, scalar/1D non-SPD `deterministic_vars` matching Stan
 /// `transformed parameters`) given full original constrained continuous parameters.

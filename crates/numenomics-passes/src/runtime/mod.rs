@@ -20,10 +20,13 @@ use dense_gp::{
     dense_gp_block_val_grad, dense_gp_conditional_factor, dense_gp_conditional_moments,
     reconstruct_dense_gp_matheron, reconstruct_dense_gp_matheron_into,
 };
-pub use hmm::hmm_pointwise_deletion_log_lik;
 use hmm::{
     HmmBlock, HmmScratch, bind_hmm_blocks, ffbs_sample, ffbs_sample_with_scratch,
     hmm_forward_val_grad,
+};
+pub use hmm::{
+    hmm_pointwise_deletion_log_lik, hmm_pointwise_deletion_log_lik_for_elimination,
+    hmm_pointwise_deletion_log_lik_from_emissions,
 };
 use logquad_mv::{
     BlockDiagMvStats, BlockDiagNcMvStats, bind_mv_block, bind_nc_mv_block, mv_block_val_grad,

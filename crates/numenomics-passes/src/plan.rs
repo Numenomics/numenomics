@@ -6,7 +6,7 @@ use crate::dense_gp::{
 };
 use crate::dynamic_block::{DynamicBlockElimination, eliminate_dynamic_block_with_declines};
 use crate::fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
-use crate::hmm_marginal::{HmmMarginalElimination, eliminate_hmm_marginal};
+use crate::hmm_marginal::{HmmEmissionArgSpec, HmmMarginalElimination, eliminate_hmm_marginal};
 use crate::logquad::{
     BlockDiagElimination, collect_expr_vars, derive_bijectors, eliminate_block_diag_logquad,
     skipped_logquad_decisions,
@@ -729,12 +729,15 @@ fn compile_with_passes(
         // Reserve every state variable bound directly by state offset in certified Pass 3 HMM
         // and Pass 4 runtime blocks so Pass 5 never moves them into `deterministic_vars`.
         for hmm in &hmm_marginals {
-            let hmm_refs = [
-                hmm.init_probs_var,
-                hmm.trans_var,
-                hmm.emission_mu_var,
-                hmm.emission_sigma_var,
-            ];
+            let mut hmm_refs = vec![hmm.init_probs_var, hmm.trans_var];
+            for arg in &hmm.emission_args {
+                if let Some(vid) = arg.var() {
+                    hmm_refs.push(vid);
+                }
+            }
+            if let Some(mask) = hmm.missing_mask {
+                collect_expr_vars(&current, mask, &mut hmm_refs);
+            }
             let owner = format!("Pass 3 HMM `{}`", hmm.discrete_name);
             reserve_nc_vars(
                 &current,
@@ -996,6 +999,7 @@ fn expected_obs_dim_and_map<'a>(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn verify_hmm_wrapper_matches_cert(
     step_pre: &Density<Constrained>,
     hmm: &HmmMarginalElimination,
@@ -1017,29 +1021,60 @@ fn verify_hmm_wrapper_matches_cert(
     let init_probs_name =
         lookup_var_name(step_pre, w.init_probs_var).ok_or_else(|| miss("init_probs_var"))?;
     let trans_name = lookup_var_name(step_pre, w.trans_var).ok_or_else(|| miss("trans_var"))?;
-    let emission_mu_name =
-        lookup_var_name(step_pre, w.emission_mu_var).ok_or_else(|| miss("emission_mu_var"))?;
-    let sigma_decl = step_pre
-        .state_vars
-        .iter()
-        .chain(&step_pre.data_vars)
-        .find(|v| v.id == w.emission_sigma_var)
-        .ok_or_else(|| miss("emission_sigma_var"))?;
-    let emission_sigma_per_state = if sigma_decl.ty.dims.is_empty() {
-        false
-    } else if sigma_decl.ty.dims == [w.state_dim] {
-        true
-    } else {
-        return Err(CertError::InvalidHmmMarginal(
-            "emission_sigma_var dims do not match scalar or [state_dim]".into(),
-        ));
-    };
     let obs_var_name = step_pre
         .data_vars
         .iter()
         .find(|v| v.id == w.obs_var)
         .map(|v| v.name.as_str())
         .ok_or_else(|| miss("obs_var in data_vars"))?;
+
+    if hmm.emission_args.len() != w.emission_args.len() {
+        return Err(CertError::InvalidHmmMarginal(format!(
+            "HmmMarginalElimination `{}` emission_args length diverges from certified HmmMarginalWitness",
+            hmm.discrete_name
+        )));
+    }
+    for (spec, warg) in hmm.emission_args.iter().zip(&w.emission_args) {
+        if spec.to_witness_arg() != *warg {
+            return Err(CertError::InvalidHmmMarginal(format!(
+                "HmmMarginalElimination `{}` emission arg diverges from certified HmmMarginalWitness",
+                hmm.discrete_name
+            )));
+        }
+        match spec {
+            HmmEmissionArgSpec::Const { .. } => {}
+            HmmEmissionArgSpec::Scalar { var, name }
+            | HmmEmissionArgSpec::PerState { var, name }
+            | HmmEmissionArgSpec::PerTimeData { var, name } => {
+                let expected_name =
+                    lookup_var_name(step_pre, *var).ok_or_else(|| miss("emission_arg var"))?;
+                if name != expected_name {
+                    return Err(CertError::InvalidHmmMarginal(format!(
+                        "HmmMarginalElimination `{}` emission arg name `{name}` diverges from `{expected_name}`",
+                        hmm.discrete_name
+                    )));
+                }
+            }
+            HmmEmissionArgSpec::PerStateVec {
+                var,
+                name,
+                event_dim,
+                event_dim_name,
+            } => {
+                let expected_name =
+                    lookup_var_name(step_pre, *var).ok_or_else(|| miss("emission_arg var"))?;
+                let expected_dim = lookup_dim_name(step_pre, *event_dim)
+                    .ok_or_else(|| miss("emission_arg event_dim"))?;
+                if name != expected_name || event_dim_name != expected_dim {
+                    return Err(CertError::InvalidHmmMarginal(format!(
+                        "HmmMarginalElimination `{}` PerStateVec metadata diverges from certified witness",
+                        hmm.discrete_name
+                    )));
+                }
+            }
+        }
+    }
+
     if hmm.discrete_var != w.discrete_var
         || hmm.discrete_name != discrete_name
         || hmm.time_dim != w.time_dim
@@ -1050,13 +1085,10 @@ fn verify_hmm_wrapper_matches_cert(
         || hmm.init_probs_name != init_probs_name
         || hmm.trans_var != w.trans_var
         || hmm.trans_name != trans_name
-        || hmm.emission_mu_var != w.emission_mu_var
-        || hmm.emission_mu_name != emission_mu_name
-        || hmm.emission_sigma_var != w.emission_sigma_var
-        || hmm.emission_sigma_name != sigma_decl.name
-        || hmm.emission_sigma_per_state != emission_sigma_per_state
+        || hmm.emission_family != w.emission_family
         || hmm.obs_var != w.obs_var
         || hmm.obs_var_name != obs_var_name
+        || hmm.missing_mask != w.missing_mask
     {
         return Err(CertError::InvalidHmmMarginal(format!(
             "HmmMarginalElimination `{}` wrapper fields diverge from certified HmmMarginalWitness",

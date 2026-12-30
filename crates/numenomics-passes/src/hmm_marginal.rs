@@ -1,16 +1,92 @@
 //! Untrusted Pass 3 exact discrete marginalization for 1D `Finite(State)` HMMs
 //! over ordered `Seq` dimensions (forward algorithm + FFBS reconstruction).
+//!
+//! Backed by `NumenomicsPPL.hmm_marginal_sound` (`HmmMarginal.lean`) and
+//! `NumenomicsPPL.hmm_timeVarying_marginal_sound` (`HmmTimeVarying.lean`) for
+//! arbitrary nonnegative emissions `e : Fin T -> Fin S -> ENNReal` and optional
+//! `| mi(mask)` missing-observation masking.
 
-use crate::logquad::{expr_uses_var, is_positive_expr, support_bounds_use_var};
+use crate::dynamic_block::is_strictly_data_mask_dynamic;
+use crate::logquad::{collect_expr_vars, expr_uses_var, is_positive_expr, support_bounds_use_var};
 use numenomics_cert::{
-    CertError, CertWitness, HmmMarginalWitness, RULE_HMM_MARGINAL, RewriteCertificate,
-    THEOREM_HMM_MARGINAL, verify_certificate,
+    CertError, CertWitness, HmmEmissionArg, HmmMarginalWitness, RULE_HMM_MARGINAL,
+    RewriteCertificate, THEOREM_HMM_MARGINAL, verify_certificate,
 };
 use numenomics_model::{
-    Atom, Constrained, Decision, DecisionStatus, Density, DimId, DimKind, DistFamily, Dtype,
-    Evidence, ExprId, ExprKind, Factor, FactorId, FactorKind, FactorRole, Kernel, KernelId,
-    KernelKind, Literal, MapOp, Rewrite, RuleId, Support, VarId,
+    Atom, Constrained, Decision, DecisionStatus, Density, DimId, DimKind, DistFamily, DistModifier,
+    Dtype, Evidence, ExprId, ExprKind, Factor, FactorId, FactorKind, FactorRole, Kernel, KernelId,
+    KernelKind, Literal, MapOp, PotentialRole, Rewrite, RuleId, Stage, Support, VarId,
 };
+
+/// Resolved Pass 3 HMM emission argument descriptor mirroring [`HmmEmissionArg`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HmmEmissionArgSpec {
+    /// Constant scalar numeric literal in `pre.exprs`.
+    Const {
+        /// Expression ID of the literal in `pre.exprs`.
+        expr: ExprId,
+    },
+    /// Scalar parameter or data variable (`dims == []`).
+    Scalar {
+        /// Variable ID in `pre.state_vars` or `pre.data_vars`.
+        var: VarId,
+        /// Variable name.
+        name: String,
+    },
+    /// Per-state 1D parameter or data variable (`dims == [state_dim]`).
+    PerState {
+        /// Variable ID in `pre.state_vars` or `pre.data_vars`.
+        var: VarId,
+        /// Variable name.
+        name: String,
+    },
+    /// Per-state 2D vector parameter or data variable (`dims == [state_dim, event_dim]`).
+    PerStateVec {
+        /// Variable ID in `pre.state_vars` or `pre.data_vars`.
+        var: VarId,
+        /// Variable name.
+        name: String,
+        /// Event / vocabulary dimension ID.
+        event_dim: DimId,
+        /// Event / vocabulary dimension name.
+        event_dim_name: String,
+    },
+    /// Per-time 1D `Stage::Data` variable (`dims == [time_dim]`), e.g. Binomial trials `n[t]`.
+    PerTimeData {
+        /// Data variable ID in `pre.data_vars`.
+        var: VarId,
+        /// Variable name.
+        name: String,
+    },
+}
+
+impl HmmEmissionArgSpec {
+    /// Returns the referenced variable ID, or `None` for constant literals.
+    #[must_use]
+    pub const fn var(&self) -> Option<VarId> {
+        match *self {
+            Self::Const { .. } => None,
+            Self::Scalar { var, .. }
+            | Self::PerState { var, .. }
+            | Self::PerStateVec { var, .. }
+            | Self::PerTimeData { var, .. } => Some(var),
+        }
+    }
+
+    /// Converts this wrapper spec to its canonical certificate witness representation.
+    #[must_use]
+    pub const fn to_witness_arg(&self) -> HmmEmissionArg {
+        match *self {
+            Self::Const { expr } => HmmEmissionArg::Const(expr),
+            Self::Scalar { var, .. } => HmmEmissionArg::Scalar { var },
+            Self::PerState { var, .. } => HmmEmissionArg::PerState { var },
+            Self::PerStateVec { var, event_dim, .. } => {
+                HmmEmissionArg::PerStateVec { var, event_dim }
+            }
+            Self::PerTimeData { var, .. } => HmmEmissionArg::PerTimeData { var },
+        }
+    }
+}
 
 /// Discovered and certified Pass 3 HMM forward marginalization record.
 #[derive(Debug, Clone)]
@@ -35,24 +111,84 @@ pub struct HmmMarginalElimination {
     pub trans_name: String,
     /// Transition matrix variable ID.
     pub trans_var: VarId,
-    /// Emission mean vector variable name (e.g., `"mu"`).
-    pub emission_mu_name: String,
-    /// Emission mean vector variable ID.
-    pub emission_mu_var: VarId,
-    /// Emission standard deviation variable name (e.g., `"sigma"`).
-    pub emission_sigma_name: String,
-    /// Emission standard deviation variable ID.
-    pub emission_sigma_var: VarId,
-    /// `true` if `sigma` is indexed per state (`sigma[z[t]]`), `false` if scalar shared.
-    pub emission_sigma_per_state: bool,
+    /// Observed emission distribution family (`Normal`, `Poisson`, `Categorical`, `Bernoulli`, ...).
+    pub emission_family: DistFamily,
+    /// Certified emission parameter descriptors in distribution arity order.
+    pub emission_args: Vec<HmmEmissionArgSpec>,
     /// Observed response variable name (e.g., `"y"`).
     pub obs_var_name: String,
     /// Observed response variable ID.
     pub obs_var: VarId,
+    /// Optional scalar `Stage::Data` missingness indicator expression from `| mi(mask)`.
+    pub missing_mask: Option<ExprId>,
     /// Verified rewrite certificate.
     pub certificate: RewriteCertificate,
     /// Exact proof-carrying rewrite (`Density<Constrained> -> Density<Constrained>`).
     pub rewrite: Rewrite<Constrained, Constrained>,
+}
+
+/// Returns `true` iff `family` is supported by Pass 3 HMM emission marginalization.
+const fn is_supported_hmm_emission_family(family: DistFamily) -> bool {
+    matches!(
+        family,
+        DistFamily::Normal
+            | DistFamily::LogNormal
+            | DistFamily::Exponential
+            | DistFamily::Gamma
+            | DistFamily::StudentT
+            | DistFamily::Poisson
+            | DistFamily::PoissonLog
+            | DistFamily::Bernoulli
+            | DistFamily::BernoulliLogit
+            | DistFamily::Binomial
+            | DistFamily::BinomialLogit
+            | DistFamily::NegBinomial2
+            | DistFamily::NegBinomial2Log
+            | DistFamily::Categorical
+            | DistFamily::CategoricalLogit
+    )
+}
+
+/// Returns `true` iff `obs_dtype` is compatible with observed data under `family`.
+const fn hmm_obs_dtype_compatible(family: DistFamily, obs_dtype: Dtype) -> bool {
+    match family {
+        DistFamily::Normal
+        | DistFamily::LogNormal
+        | DistFamily::Exponential
+        | DistFamily::Gamma
+        | DistFamily::StudentT => matches!(obs_dtype, Dtype::Real),
+        DistFamily::Poisson
+        | DistFamily::PoissonLog
+        | DistFamily::Bernoulli
+        | DistFamily::BernoulliLogit
+        | DistFamily::Binomial
+        | DistFamily::BinomialLogit
+        | DistFamily::NegBinomial2
+        | DistFamily::NegBinomial2Log => matches!(obs_dtype, Dtype::Int | Dtype::Real),
+        DistFamily::Categorical | DistFamily::CategoricalLogit => matches!(obs_dtype, Dtype::Int),
+        _ => false,
+    }
+}
+
+/// Returns `true` iff argument `arg_idx` of `family` must be algebraically strictly positive.
+const fn hmm_arg_requires_positivity(family: DistFamily, arg_idx: usize) -> bool {
+    matches!(
+        (family, arg_idx),
+        (
+            DistFamily::Normal | DistFamily::LogNormal | DistFamily::NegBinomial2Log,
+            1
+        ) | (DistFamily::Exponential | DistFamily::Poisson, 0)
+            | (DistFamily::Gamma | DistFamily::NegBinomial2, 0 | 1)
+            | (DistFamily::StudentT, 0 | 2)
+    )
+}
+
+struct ParsedHmmEmission<'a> {
+    factor: &'a Factor,
+    family: DistFamily,
+    obs_var: VarId,
+    emission_args: Vec<HmmEmissionArgSpec>,
+    missing_mask: Option<ExprId>,
 }
 
 /// Attempts Pass 3 exact HMM forward discrete marginalization on `pre`.
@@ -110,23 +246,22 @@ pub fn eliminate_hmm_marginal(
             continue;
         }
 
-        // Find matching unmodified Observed Normal emission factor:
-        // `observe y[t] ~ normal(mu[z[t]], sigma)` or `normal(mu[z[t]], sigma[z[t]])`.
-        let Some((emit_factor, obs_var, emission_mu_var, emission_sigma_var, sigma_arg, per_state)) =
-            find_hmm_emission(pre, z_var.id, time_dim, state_dim)
-        else {
+        // Find matching Observed emission factor (Normal or non-Normal discrete/continuous)
+        // with optional Stage::Data `| mi(mask)` missing-observation masking.
+        let Some(parsed_emit) = find_hmm_emission(pre, z_var.id, time_dim, state_dim) else {
             continue;
         };
 
-        if !is_positive_expr(pre, sigma_arg) {
-            continue;
-        }
-
-        // Exhaustiveness: `z_var` must not appear in any other factor, modifier, or support bound.
+        // Exhaustiveness: `z_var` must not appear in support bounds, deterministic vars,
+        // or any other factor/modifier.
         if support_bounds_use_var(pre, z_var.id)
+            || pre
+                .deterministic_vars
+                .iter()
+                .any(|dv| dv.init.is_some_and(|e| expr_uses_var(pre, e, z_var.id)))
             || pre.factors.iter().any(|f| {
                 f.id != trans_factor.id
-                    && f.id != emit_factor.id
+                    && f.id != parsed_emit.factor.id
                     && factor_uses_var(pre, f, z_var.id)
             })
         {
@@ -137,7 +272,7 @@ pub fn eliminate_hmm_marginal(
         let mut post = pre.clone();
         post.state_vars.retain(|v| v.id != z_var.id);
         post.factors
-            .retain(|f| f.id != trans_factor.id && f.id != emit_factor.id);
+            .retain(|f| f.id != trans_factor.id && f.id != parsed_emit.factor.id);
 
         #[allow(clippy::cast_possible_truncation)]
         let next_factor_id = FactorId(
@@ -148,7 +283,7 @@ pub fn eliminate_hmm_marginal(
                 .map_or(0, |m| m + 1),
         );
 
-        let span = trans_factor.span.merge(emit_factor.span);
+        let span = trans_factor.span.merge(parsed_emit.factor.span);
         let pi_ref = post.exprs.push(
             ExprKind::Atom {
                 atom: Atom::Ref(init_probs_var),
@@ -163,41 +298,49 @@ pub fn eliminate_hmm_marginal(
             },
             span,
         );
-        let mu_ref = post.exprs.push(
-            ExprKind::Atom {
-                atom: Atom::Ref(emission_mu_var),
-                dims: Vec::new(),
-            },
-            span,
-        );
-        let sigma_ref = post.exprs.push(
-            ExprKind::Atom {
-                atom: Atom::Ref(emission_sigma_var),
-                dims: Vec::new(),
-            },
-            span,
-        );
+        let mut call_args = vec![pi_ref, trans_ref];
+        let mut scope = vec![init_probs_var, trans_var];
+        for arg in &parsed_emit.emission_args {
+            match *arg {
+                HmmEmissionArgSpec::Const { expr } => {
+                    call_args.push(expr);
+                }
+                HmmEmissionArgSpec::Scalar { var, .. }
+                | HmmEmissionArgSpec::PerState { var, .. }
+                | HmmEmissionArgSpec::PerStateVec { var, .. }
+                | HmmEmissionArgSpec::PerTimeData { var, .. } => {
+                    let arg_ref = post.exprs.push(
+                        ExprKind::Atom {
+                            atom: Atom::Ref(var),
+                            dims: Vec::new(),
+                        },
+                        span,
+                    );
+                    call_args.push(arg_ref);
+                    scope.push(var);
+                }
+            }
+        }
         let obs_ref = post.exprs.push(
             ExprKind::Atom {
-                atom: Atom::Ref(obs_var),
+                atom: Atom::Ref(parsed_emit.obs_var),
                 dims: Vec::new(),
             },
             span,
         );
+        call_args.push(obs_ref);
+        scope.push(parsed_emit.obs_var);
+        if let Some(mask) = parsed_emit.missing_mask {
+            call_args.push(mask);
+            collect_expr_vars(pre, mask, &mut scope);
+        }
         let marg_expr = post.exprs.push(
             ExprKind::Call {
                 kernel: KernelId::new(RULE_HMM_MARGINAL),
-                args: vec![pi_ref, trans_ref, mu_ref, sigma_ref, obs_ref],
+                args: call_args,
             },
             span,
         );
-        let mut scope = vec![
-            init_probs_var,
-            trans_var,
-            emission_mu_var,
-            emission_sigma_var,
-            obs_var,
-        ];
         scope.sort_unstable();
         scope.dedup();
         post.factors.push(Factor {
@@ -206,23 +349,29 @@ pub fn eliminate_hmm_marginal(
             kind: FactorKind::Potential {
                 expr: marg_expr,
                 scope,
-                role: numenomics_model::PotentialRole::Raw,
+                role: PotentialRole::Raw,
             },
             modifier: None,
             span,
         });
 
+        let witness_emission_args: Vec<HmmEmissionArg> = parsed_emit
+            .emission_args
+            .iter()
+            .map(HmmEmissionArgSpec::to_witness_arg)
+            .collect();
         let witness = HmmMarginalWitness {
             discrete_var: z_var.id,
             time_dim,
             state_dim,
             transition_factor: trans_factor.id,
-            emission_factor: emit_factor.id,
+            emission_factor: parsed_emit.factor.id,
+            emission_family: parsed_emit.family,
             init_probs_var,
             trans_var,
-            emission_mu_var,
-            emission_sigma_var,
-            obs_var,
+            emission_args: witness_emission_args,
+            obs_var: parsed_emit.obs_var,
+            missing_mask: parsed_emit.missing_mask,
             marginal_factor: next_factor_id,
         };
 
@@ -239,18 +388,15 @@ pub fn eliminate_hmm_marginal(
         verify_certificate(pre, &post, &cert)?;
 
         let time_dim_name = time_decl.name.clone();
-        let state_dim_name = pre
-            .dims
-            .iter()
-            .find(|d| d.id == state_dim)
-            .map_or_else(|| format!("dim_{}", state_dim.0), |d| d.name.clone());
-        let mu_name = var_name(pre, emission_mu_var);
-        let sigma_name = var_name(pre, emission_sigma_var);
+        let state_dim_name = dim_name(pre, state_dim);
         let obs_var_name = pre
             .data_vars
             .iter()
-            .find(|v| v.id == obs_var)
-            .map_or_else(|| format!("var_{}", obs_var.0), |v| v.name.clone());
+            .find(|v| v.id == parsed_emit.obs_var)
+            .map_or_else(
+                || format!("var_{}", parsed_emit.obs_var.0),
+                |v| v.name.clone(),
+            );
 
         let reconstruct = Kernel::new(KernelKind::ForwardBackward {
             seq_dim: time_dim,
@@ -259,15 +405,21 @@ pub fn eliminate_hmm_marginal(
         });
 
         let short_hash = &cert.digest.to_hex()[..6];
+        let family_label = parsed_emit.family.as_str();
+        let mask_note = if parsed_emit.missing_mask.is_some() {
+            " with | mi(mask)"
+        } else {
+            ""
+        };
         let decision = Decision {
             pass: 3,
             rule: RuleId::new(RULE_HMM_MARGINAL),
             status: DecisionStatus::Fired,
             reason: format!(
-                "{}[{time_dim_name}]: finite[{state_dim_name}] eliminated via Pass 3 exact forward algorithm; reconstructed via FFBS, cert=Proved@{short_hash}",
+                "{}[{time_dim_name}]: finite[{state_dim_name}] ({family_label}{mask_note}) eliminated via Pass 3 exact forward algorithm; reconstructed via FFBS, cert=Proved@{short_hash}",
                 z_var.name
             ),
-            spans: vec![trans_factor.span, emit_factor.span],
+            spans: vec![trans_factor.span, parsed_emit.factor.span],
             predicted_cost: Some(1.0),
         };
 
@@ -293,13 +445,11 @@ pub fn eliminate_hmm_marginal(
             init_probs_var,
             trans_name: trans_decl.name.clone(),
             trans_var,
-            emission_mu_name: mu_name,
-            emission_mu_var,
-            emission_sigma_name: sigma_name,
-            emission_sigma_var,
-            emission_sigma_per_state: per_state,
+            emission_family: parsed_emit.family,
+            emission_args: parsed_emit.emission_args,
             obs_var_name,
-            obs_var,
+            obs_var: parsed_emit.obs_var,
+            missing_mask: parsed_emit.missing_mask,
             certificate: cert,
             rewrite,
         }));
@@ -338,18 +488,31 @@ fn find_hmm_transition(
     None
 }
 
+#[allow(clippy::too_many_lines)]
 fn find_hmm_emission(
     d: &Density<Constrained>,
     z_var: VarId,
     time_dim: DimId,
     state_dim: DimId,
-) -> Option<(&Factor, VarId, VarId, VarId, ExprId, bool)> {
+) -> Option<ParsedHmmEmission<'_>> {
     for factor in &d.factors {
-        if factor.plates != [time_dim] || factor.modifier.is_some() {
+        if factor.plates != [time_dim] {
             continue;
         }
+        let missing_mask = match &factor.modifier {
+            None => None,
+            Some(DistModifier::Mi { is_missing }) => {
+                if expr_uses_var(d, *is_missing, z_var)
+                    || !is_strictly_data_mask_dynamic(d, *is_missing, time_dim)
+                {
+                    continue;
+                }
+                Some(*is_missing)
+            }
+            Some(_) => continue,
+        };
         let FactorKind::Dist {
-            family: DistFamily::Normal,
+            family,
             value,
             args,
             role: FactorRole::Observed,
@@ -357,46 +520,206 @@ fn find_hmm_emission(
         else {
             continue;
         };
-        if args.len() != 2 {
+        if !is_supported_hmm_emission_family(*family) || args.len() != family.arity() {
             continue;
         }
-        let Some(obs_var) = extract_data_plate_gather(d, *value, time_dim) else {
-            continue;
-        };
-        let Some(mu_var) = extract_state_indexed_by_z(d, args[0], z_var, time_dim, state_dim)
+        let Some((obs_var, obs_support)) = extract_data_plate_gather(d, *value, time_dim, *family)
         else {
             continue;
         };
-        if !d
-            .state_vars
-            .iter()
-            .any(|v| v.id == mu_var && v.ty.dtype == Dtype::Real && v.ty.dims == [state_dim])
-        {
-            continue;
-        }
 
-        if let Some(sigma_var) = extract_state_indexed_by_z(d, args[1], z_var, time_dim, state_dim)
-        {
-            let valid_sigma = d
-                .state_vars
-                .iter()
-                .chain(&d.data_vars)
-                .any(|v| v.id == sigma_var && v.ty.dims == [state_dim]);
-            if valid_sigma {
-                return Some((factor, obs_var, mu_var, sigma_var, args[1], true));
+        let mut parsed_args = Vec::with_capacity(args.len());
+        let mut has_state_dep = false;
+        let mut all_ok = true;
+        for (arg_idx, &arg_expr) in args.iter().enumerate() {
+            if hmm_arg_requires_positivity(*family, arg_idx) && !is_positive_expr(d, arg_expr) {
+                all_ok = false;
+                break;
             }
-        } else if let Some(sigma_var) = extract_var_ref(d, args[1]) {
-            let valid_sigma = d
-                .state_vars
-                .iter()
-                .chain(&d.data_vars)
-                .any(|v| v.id == sigma_var && v.ty.dims.is_empty());
-            if valid_sigma {
-                return Some((factor, obs_var, mu_var, sigma_var, args[1], false));
+            let Some((spec, state_dep)) = parse_hmm_emission_arg(
+                d,
+                *family,
+                obs_support,
+                arg_idx,
+                arg_expr,
+                z_var,
+                time_dim,
+                state_dim,
+            ) else {
+                all_ok = false;
+                break;
+            };
+            if spec.var() == Some(z_var) {
+                all_ok = false;
+                break;
             }
+            has_state_dep |= state_dep;
+            parsed_args.push(spec);
+        }
+        if all_ok && has_state_dep {
+            return Some(ParsedHmmEmission {
+                factor,
+                family: *family,
+                obs_var,
+                emission_args: parsed_args,
+                missing_mask,
+            });
         }
     }
     None
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn parse_hmm_emission_arg(
+    d: &Density<Constrained>,
+    family: DistFamily,
+    obs_support: &Support,
+    arg_idx: usize,
+    arg_expr: ExprId,
+    z_var: VarId,
+    time_dim: DimId,
+    state_dim: DimId,
+) -> Option<(HmmEmissionArgSpec, bool)> {
+    let is_categorical = matches!(
+        family,
+        DistFamily::Categorical | DistFamily::CategoricalLogit
+    );
+    let is_binomial_trials =
+        matches!(family, DistFamily::Binomial | DistFamily::BinomialLogit) && arg_idx == 0;
+
+    if is_categorical {
+        let var = extract_state_indexed_by_z(d, arg_expr, z_var, time_dim, state_dim)?;
+        let is_state_var = d.state_vars.iter().any(|v| v.id == var);
+        let v = d
+            .state_vars
+            .iter()
+            .chain(&d.data_vars)
+            .find(|v| v.id == var)?;
+        if !is_state_var && !matches!(v.ty.stage, Stage::Static | Stage::Data) {
+            return None;
+        }
+        if v.ty.dtype != Dtype::Real || v.ty.dims.len() != 2 || v.ty.dims[0] != state_dim {
+            return None;
+        }
+        let event_dim = v.ty.dims[1];
+        if !d.dims.iter().any(|dim| dim.id == event_dim) {
+            return None;
+        }
+        if let Support::Finite(fin_dim) = *obs_support
+            && fin_dim != event_dim
+        {
+            return None;
+        }
+        if family == DistFamily::Categorical
+            && is_state_var
+            && v.ty.support != Support::Simplex(event_dim)
+        {
+            return None;
+        }
+        return Some((
+            HmmEmissionArgSpec::PerStateVec {
+                var,
+                name: v.name.clone(),
+                event_dim,
+                event_dim_name: dim_name(d, event_dim),
+            },
+            true,
+        ));
+    }
+
+    if is_binomial_trials {
+        if is_finite_numeric_const(d, arg_expr) {
+            return Some((HmmEmissionArgSpec::Const { expr: arg_expr }, false));
+        }
+        if let Some(var) = extract_per_time_data_gather(d, arg_expr, time_dim) {
+            return Some((
+                HmmEmissionArgSpec::PerTimeData {
+                    var,
+                    name: var_name(d, var),
+                },
+                false,
+            ));
+        }
+        if let Some(var) = extract_var_ref(d, arg_expr) {
+            let v = d.data_vars.iter().find(|v| v.id == var)?;
+            if matches!(v.ty.stage, Stage::Static | Stage::Data)
+                && matches!(v.ty.dtype, Dtype::Int | Dtype::Real)
+                && v.ty.dims.is_empty()
+            {
+                return Some((
+                    HmmEmissionArgSpec::Scalar {
+                        var,
+                        name: v.name.clone(),
+                    },
+                    false,
+                ));
+            }
+        }
+        return None;
+    }
+
+    if is_finite_numeric_const(d, arg_expr) {
+        return Some((HmmEmissionArgSpec::Const { expr: arg_expr }, false));
+    }
+    if let Some(var) = extract_state_indexed_by_z(d, arg_expr, z_var, time_dim, state_dim) {
+        let is_state_var = d.state_vars.iter().any(|v| v.id == var);
+        let v = d
+            .state_vars
+            .iter()
+            .chain(&d.data_vars)
+            .find(|v| v.id == var)?;
+        if !is_state_var && !matches!(v.ty.stage, Stage::Static | Stage::Data) {
+            return None;
+        }
+        if v.ty.dtype == Dtype::Real && v.ty.dims == [state_dim] {
+            return Some((
+                HmmEmissionArgSpec::PerState {
+                    var,
+                    name: v.name.clone(),
+                },
+                true,
+            ));
+        }
+    }
+    if let Some(var) = extract_var_ref(d, arg_expr) {
+        let is_state_var = d.state_vars.iter().any(|v| v.id == var);
+        let v = d
+            .state_vars
+            .iter()
+            .chain(&d.data_vars)
+            .find(|v| v.id == var)?;
+        if !is_state_var && !matches!(v.ty.stage, Stage::Static | Stage::Data) {
+            return None;
+        }
+        if v.ty.dtype == Dtype::Real && v.ty.dims.is_empty() {
+            return Some((
+                HmmEmissionArgSpec::Scalar {
+                    var,
+                    name: v.name.clone(),
+                },
+                false,
+            ));
+        }
+    }
+    None
+}
+
+fn is_finite_numeric_const(d: &Density<Constrained>, expr: ExprId) -> bool {
+    d.exprs.get(expr).is_some_and(|node| {
+        matches!(
+            &node.kind,
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(v)),
+                dims,
+            } if dims.is_empty() && v.is_finite()
+        ) || matches!(
+            &node.kind,
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Int(_)),
+                dims,
+            } if dims.is_empty()
+        )
+    })
 }
 
 fn parse_hmm_select(
@@ -487,7 +810,12 @@ fn extract_state_indexed_by_z(
     extract_var_ref(d, source)
 }
 
-fn extract_data_plate_gather(d: &Density<Constrained>, expr: ExprId, dim: DimId) -> Option<VarId> {
+fn extract_data_plate_gather(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    dim: DimId,
+    family: DistFamily,
+) -> Option<(VarId, &Support)> {
     let ExprKind::Gather {
         source,
         dim: gdim,
@@ -503,7 +831,41 @@ fn extract_data_plate_gather(d: &Density<Constrained>, expr: ExprId, dim: DimId)
     let vid = extract_var_ref(d, source)?;
     d.data_vars
         .iter()
-        .any(|v| v.id == vid && v.ty.dtype == Dtype::Real && v.ty.dims == [dim])
+        .find(|v| {
+            v.id == vid
+                && matches!(v.ty.stage, Stage::Static | Stage::Data)
+                && v.ty.dims == [dim]
+                && hmm_obs_dtype_compatible(family, v.ty.dtype)
+        })
+        .map(|v| (v.id, &v.ty.support))
+}
+
+fn extract_per_time_data_gather(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    dim: DimId,
+) -> Option<VarId> {
+    let ExprKind::Gather {
+        source,
+        dim: gdim,
+        axis: 0,
+        index,
+    } = d.exprs.get(expr)?.kind
+    else {
+        return None;
+    };
+    if gdim != dim || !is_plate_index(d, index, dim) {
+        return None;
+    }
+    let vid = extract_var_ref(d, source)?;
+    d.data_vars
+        .iter()
+        .any(|v| {
+            v.id == vid
+                && matches!(v.ty.stage, Stage::Static | Stage::Data)
+                && matches!(v.ty.dtype, Dtype::Int | Dtype::Real)
+                && v.ty.dims == [dim]
+        })
         .then_some(vid)
 }
 
@@ -627,13 +989,12 @@ fn factor_uses_var(d: &Density<Constrained>, factor: &Factor, target: VarId) -> 
                 || expr_uses_var(d, *expr, target)
                 || matches!(
                     role,
-                    numenomics_model::PotentialRole::FlatPrior { target: v }
-                        | numenomics_model::PotentialRole::Prior { target: v, .. }
+                    PotentialRole::FlatPrior { target: v } | PotentialRole::Prior { target: v, .. }
                         if *v == target
                 )
                 || matches!(
                     role,
-                    numenomics_model::PotentialRole::Observed {
+                    PotentialRole::Observed {
                         is_missing,
                         value,
                     } if is_missing.is_some_and(|miss| expr_uses_var(d, miss, target))
@@ -641,6 +1002,13 @@ fn factor_uses_var(d: &Density<Constrained>, factor: &Factor, target: VarId) -> 
                 )
         }
     }
+}
+
+fn dim_name(d: &Density<Constrained>, dim: DimId) -> String {
+    d.dims
+        .iter()
+        .find(|decl| decl.id == dim)
+        .map_or_else(|| format!("dim_{}", dim.0), |decl| decl.name.clone())
 }
 
 fn var_name(d: &Density<Constrained>, vid: VarId) -> String {

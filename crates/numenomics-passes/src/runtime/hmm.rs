@@ -1,52 +1,147 @@
 //! Pass 3 exact HMM forward marginalization, reverse-mode AD, and FFBS reconstruction.
+//!
+//! Supports arbitrary nonnegative emission families proved in
+//! `NumenomicsPPL.HmmMarginal` (`hmm_marginal_sound`, `hmm_ffbs_factorization`) and
+//! `NumenomicsPPL.HmmTimeVarying` (`hmm_timeVarying_marginal_sound`), optional
+//! `| mi(mask)` missing-observation masking (zero-contribution, NaN-safe), and
+//! zero-allocation steady-state evaluation via [`HmmScratch`] and [`Bundle`].
 
 use super::BoundData;
+use crate::hmm_marginal::{HmmEmissionArgSpec, HmmMarginalElimination};
+use crate::lower_density::eval_static_data_mask_over_plate;
 use crate::plan::{CompiledPlan, resolve_dim_len_checked};
 use numenomics_core::hmm::{Bundle, Emissions, Form};
 use numenomics_core::rng::Substream;
-use numenomics_core::special::{HALF_LN_2PI, log_sum_exp};
-use numenomics_model::{Outcome, VarId};
+use numenomics_core::special::{HALF_LN_2PI, LN_PI, digamma, lgamma, log_sum_exp, log1p_sq_div};
+use numenomics_model::{Atom, DistFamily, Dtype, ExprKind, Literal, Outcome, VarId};
 use std::collections::BTreeMap;
 
-/// Emission scale source for a Pass 3 marginalized HMM block.
+/// Source of a scalar or per-state real emission parameter.
 #[derive(Debug, Clone)]
-pub(super) enum HmmSigmaRef {
-    /// Latent parameter in constrained state vector `theta`.
-    State { offset: usize, per_state: bool },
-    /// Observed/fixed data values.
-    Data { values: Vec<f64>, per_state: bool },
+pub(super) enum HmmParamRef {
+    /// Constant scalar literal.
+    Const(f64),
+    /// Latent scalar parameter at `theta[offset]`.
+    StateScalar { offset: usize },
+    /// Latent per-state parameter at `theta[offset + s]`.
+    StatePerState { offset: usize },
+    /// Fixed scalar data value.
+    DataScalar(f64),
+    /// Fixed per-state data vector (`values[s]`).
+    DataPerState(Vec<f64>),
 }
 
-impl HmmSigmaRef {
+impl HmmParamRef {
+    #[inline]
     fn eval(&self, theta: &[f64], state_idx: usize) -> f64 {
         match self {
-            Self::State { offset, per_state } => {
-                if *per_state {
-                    theta[*offset + state_idx]
-                } else {
-                    theta[*offset]
-                }
+            Self::Const(v) | Self::DataScalar(v) => *v,
+            Self::StateScalar { offset } => theta[*offset],
+            Self::StatePerState { offset } => theta[*offset + state_idx],
+            Self::DataPerState(values) => values[state_idx],
+        }
+    }
+
+    #[inline]
+    const fn is_state(&self) -> bool {
+        matches!(self, Self::StateScalar { .. } | Self::StatePerState { .. })
+    }
+
+    #[inline]
+    fn add_grad(&self, state_idx: usize, grad: f64, g_theta: &mut [f64]) {
+        match self {
+            Self::StateScalar { offset } => g_theta[*offset] += grad,
+            Self::StatePerState { offset } => g_theta[*offset + state_idx] += grad,
+            Self::Const(_) | Self::DataScalar(_) | Self::DataPerState(_) => {}
+        }
+    }
+}
+
+/// Source of a 2D per-state vector emission parameter (`[State, Vocab]`).
+#[derive(Debug, Clone)]
+pub(super) enum HmmVecParamRef {
+    /// Latent 2D parameter at `theta[offset + s * event_len + v]`.
+    State { offset: usize, event_len: usize },
+    /// Fixed 2D data array (`values[s * event_len + v]`).
+    Data { values: Vec<f64>, event_len: usize },
+}
+
+impl HmmVecParamRef {
+    #[inline]
+    const fn event_len(&self) -> usize {
+        match self {
+            Self::State { event_len, .. } | Self::Data { event_len, .. } => *event_len,
+        }
+    }
+
+    #[inline]
+    fn row<'a>(&'a self, theta: &'a [f64], state_idx: usize) -> &'a [f64] {
+        match self {
+            Self::State { offset, event_len } => {
+                let start = *offset + state_idx * *event_len;
+                &theta[start..start + *event_len]
             }
-            Self::Data { values, per_state } => {
-                if *per_state {
-                    values[state_idx]
-                } else {
-                    values[0]
-                }
+            Self::Data { values, event_len } => {
+                let start = state_idx * *event_len;
+                &values[start..start + *event_len]
             }
         }
     }
 
-    fn add_grad(&self, state_idx: usize, grad: f64, g_theta: &mut [f64]) {
-        if let Self::State { offset, per_state } = self {
-            let idx = if *per_state {
-                *offset + state_idx
-            } else {
-                *offset
-            };
-            g_theta[idx] += grad;
+    #[inline]
+    fn add_grad(&self, state_idx: usize, v: usize, grad: f64, g_theta: &mut [f64]) {
+        if let Self::State { offset, event_len } = self {
+            g_theta[*offset + state_idx * *event_len + v] += grad;
         }
     }
+}
+
+/// Source of Binomial / `BinomialLogit` trial counts `n` (scalar or per-time `[Time]`).
+#[derive(Debug, Clone)]
+pub(super) enum HmmTrialRef {
+    Scalar(f64),
+    PerTime(Vec<f64>),
+}
+
+impl HmmTrialRef {
+    #[inline]
+    fn eval(&self, t: usize) -> f64 {
+        match self {
+            Self::Scalar(v) => *v,
+            Self::PerTime(vals) => vals[t],
+        }
+    }
+}
+
+/// Emission representation bound to a Pass 3 HMM block.
+#[derive(Debug, Clone)]
+pub(super) enum HmmEmission {
+    /// Unmodified `Normal(mu, sigma)` using [`Bundle`]'s fused quadratic [`Emissions`] path.
+    NormalFast {
+        mu: HmmParamRef,
+        sigma: HmmParamRef,
+        y: Vec<f64>,
+    },
+    /// General emission family (non-Normal or `| mi(mask)`-masked) evaluated into
+    /// `emit_logp[t, s]` and swept via [`Bundle`] with `emissions: None`.
+    General {
+        family: DistFamily,
+        params: Vec<HmmParamRef>,
+        vec_param: Option<HmmVecParamRef>,
+        trials: Option<HmmTrialRef>,
+        /// Observed real values (0.0 in masked slots).
+        y_real: Vec<f64>,
+        /// Observed integer categories for `Categorical`/`CategoricalLogit` (0 in masked slots).
+        y_int: Vec<i64>,
+        /// Precomputed observation-only log-combinatorial constants (`lgamma(y+1)` or `log C(n, y)`).
+        y_const_log: Vec<f64>,
+        /// Precomputed `y[t].ln()` for `LogNormal` / `Gamma` (0.0 in masked slots).
+        y_ln: Vec<f64>,
+        /// Optional static missingness mask (`true` -> emit `0.0` log-lik and `0.0` grad).
+        is_missing: Option<Vec<bool>>,
+        /// `true` if any unmasked observation lies outside distribution support -> `OutsideSupport`.
+        has_invalid_unmasked_obs: bool,
+    },
 }
 
 /// Data-bound Pass 3 marginalized HMM block (`forward algorithm` + `FFBS`).
@@ -57,16 +152,14 @@ pub(super) struct HmmBlock {
     state_count: usize,
     pi_offset: usize,
     trans_offset: usize,
-    mu_offset: usize,
-    sigma: HmmSigmaRef,
-    y: Vec<f64>,
-    /// Sweeps over the transitions; `None` for a chain without any.
+    emission: HmmEmission,
+    /// Sweeps over the transitions; `None` for a chain without any (`time_len <= 1`).
     sweeps: Option<Bundle>,
 }
 
 /// One chain whose first forward variable holds the initial state and the first observation. The
 /// emission after transition `t` is `linear[s] + weight[s] * (y[t + 1] + shift[s])^2`.
-fn transition_sweeps(states: usize, y: &[f64]) -> Option<Bundle> {
+fn transition_sweeps_normal(states: usize, y: &[f64]) -> Option<Bundle> {
     let steps = y.len().checked_sub(1).filter(|&steps| steps > 0)?;
     let offset = y[1..]
         .iter()
@@ -84,6 +177,323 @@ fn transition_sweeps(states: usize, y: &[f64]) -> Option<Bundle> {
     ))
 }
 
+/// One chain taking arbitrary precomputed `emit_logp[t, s]` for `t = 1..time_len`.
+fn transition_sweeps_general(states: usize, time_len: usize) -> Option<Bundle> {
+    let steps = time_len.checked_sub(1).filter(|&steps| steps > 0)?;
+    Some(Bundle::new(states, vec![0; steps], vec![0], None))
+}
+
+#[inline]
+fn is_integer_valued(x: f64) -> bool {
+    x.is_finite() && (x - x.round()).abs() < 1e-12
+}
+
+#[inline]
+fn softplus(x: f64) -> f64 {
+    if x > 0.0 {
+        x + (-x).exp().ln_1p()
+    } else {
+        x.exp().ln_1p()
+    }
+}
+
+#[inline]
+fn sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+fn resolve_const_f64(plan: &CompiledPlan, expr: numenomics_model::ExprId) -> Result<f64, String> {
+    match plan.post_constrained.exprs.get(expr).map(|n| &n.kind) {
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(v)),
+            ..
+        }) if v.is_finite() => Ok(*v),
+        #[allow(clippy::cast_precision_loss)]
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(v)),
+            ..
+        }) => Ok(*v as f64),
+        _ => Err(format!(
+            "HMM constant emission argument at {expr:?} is not a finite numeric literal"
+        )),
+    }
+}
+
+fn bind_param_ref(
+    plan: &CompiledPlan,
+    spec: &HmmEmissionArgSpec,
+    state_count: usize,
+    var_c_offset_map: &BTreeMap<VarId, usize>,
+    data: &BoundData,
+    require_positive_data: bool,
+) -> Result<HmmParamRef, String> {
+    match spec {
+        HmmEmissionArgSpec::Const { expr } => {
+            let v = resolve_const_f64(plan, *expr)?;
+            if require_positive_data && (v <= 0.0 || !v.is_finite()) {
+                return Err(format!("HMM constant emission arg must be > 0, got {v}"));
+            }
+            Ok(HmmParamRef::Const(v))
+        }
+        HmmEmissionArgSpec::Scalar { var, name } => {
+            if let Some(&offset) = var_c_offset_map.get(var) {
+                Ok(HmmParamRef::StateScalar { offset })
+            } else {
+                let vals = data
+                    .reals
+                    .get(name)
+                    .ok_or_else(|| format!("missing HMM emission data `{name}`"))?;
+                if vals.len() != 1 {
+                    return Err(format!(
+                        "HMM scalar data `{name}` len {} != expected 1",
+                        vals.len()
+                    ));
+                }
+                let v = vals[0];
+                if !v.is_finite() || (require_positive_data && v <= 0.0) {
+                    return Err(format!(
+                        "HMM scalar data `{name}` must be strictly positive and finite"
+                    ));
+                }
+                Ok(HmmParamRef::DataScalar(v))
+            }
+        }
+        HmmEmissionArgSpec::PerState { var, name } => {
+            if let Some(&offset) = var_c_offset_map.get(var) {
+                Ok(HmmParamRef::StatePerState { offset })
+            } else {
+                let vals = data
+                    .reals
+                    .get(name)
+                    .ok_or_else(|| format!("missing HMM emission data `{name}`"))?;
+                if vals.len() != state_count {
+                    return Err(format!(
+                        "HMM per-state data `{name}` len {} != expected {state_count}",
+                        vals.len()
+                    ));
+                }
+                if vals
+                    .iter()
+                    .any(|&v| !v.is_finite() || (require_positive_data && v <= 0.0))
+                {
+                    return Err(format!(
+                        "HMM per-state data `{name}` must be strictly positive and finite"
+                    ));
+                }
+                Ok(HmmParamRef::DataPerState(vals.clone()))
+            }
+        }
+        other => Err(format!("unexpected scalar/per-state HMM arg {other:?}")),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn bind_trial_ref(
+    plan: &CompiledPlan,
+    spec: &HmmEmissionArgSpec,
+    time_len: usize,
+    is_missing: Option<&[bool]>,
+    data: &BoundData,
+) -> Result<HmmTrialRef, String> {
+    match spec {
+        HmmEmissionArgSpec::Const { expr } => {
+            Ok(HmmTrialRef::Scalar(resolve_const_f64(plan, *expr)?))
+        }
+        HmmEmissionArgSpec::Scalar { var, name } => {
+            let dtype = plan
+                .post_constrained
+                .data_vars
+                .iter()
+                .find(|v| v.id == *var)
+                .map(|v| v.ty.dtype)
+                .ok_or_else(|| format!("missing HMM trial var `{name}` in data_vars"))?;
+            let val = if dtype == Dtype::Int {
+                let vals = data
+                    .ints
+                    .get(name)
+                    .ok_or_else(|| format!("missing HMM int trial data `{name}`"))?;
+                if vals.len() != 1 {
+                    return Err(format!(
+                        "HMM scalar trial data `{name}` len {} != 1",
+                        vals.len()
+                    ));
+                }
+                #[allow(clippy::cast_precision_loss)]
+                {
+                    vals[0] as f64
+                }
+            } else {
+                let vals = data
+                    .reals
+                    .get(name)
+                    .ok_or_else(|| format!("missing HMM real trial data `{name}`"))?;
+                if vals.len() != 1 {
+                    return Err(format!(
+                        "HMM scalar trial data `{name}` len {} != 1",
+                        vals.len()
+                    ));
+                }
+                vals[0]
+            };
+            if !val.is_finite() {
+                return Err(format!("non-finite HMM scalar trial count `{name}`: {val}"));
+            }
+            Ok(HmmTrialRef::Scalar(val))
+        }
+        HmmEmissionArgSpec::PerTimeData { var, name } => {
+            let dtype = plan
+                .post_constrained
+                .data_vars
+                .iter()
+                .find(|v| v.id == *var)
+                .map(|v| v.ty.dtype)
+                .ok_or_else(|| format!("missing HMM trial var `{name}` in data_vars"))?;
+            let mut out = Vec::with_capacity(time_len);
+            if dtype == Dtype::Int {
+                let vals = data
+                    .ints
+                    .get(name)
+                    .ok_or_else(|| format!("missing HMM int trial data `{name}`"))?;
+                if vals.len() != time_len {
+                    return Err(format!(
+                        "HMM trial data `{name}` len {} != time_len {time_len}",
+                        vals.len()
+                    ));
+                }
+                for (t, &v) in vals.iter().enumerate() {
+                    if is_missing.is_some_and(|m| m[t]) {
+                        out.push(0.0);
+                    } else {
+                        #[allow(clippy::cast_precision_loss)]
+                        out.push(v as f64);
+                    }
+                }
+            } else {
+                let vals = data
+                    .reals
+                    .get(name)
+                    .ok_or_else(|| format!("missing HMM real trial data `{name}`"))?;
+                if vals.len() != time_len {
+                    return Err(format!(
+                        "HMM trial data `{name}` len {} != time_len {time_len}",
+                        vals.len()
+                    ));
+                }
+                for (t, &v) in vals.iter().enumerate() {
+                    if is_missing.is_some_and(|m| m[t]) {
+                        out.push(0.0);
+                    } else {
+                        if !v.is_finite() {
+                            return Err(format!(
+                                "non-finite HMM trial data `{name}` at index {t}: {v}"
+                            ));
+                        }
+                        out.push(v);
+                    }
+                }
+            }
+            Ok(HmmTrialRef::PerTime(out))
+        }
+        other => Err(format!("unexpected binomial trial HMM arg {other:?}")),
+    }
+}
+
+fn load_obs_real(
+    plan: &CompiledPlan,
+    obs_var: VarId,
+    obs_name: &str,
+    time_dim_name: &str,
+    time_len: usize,
+    is_missing: Option<&[bool]>,
+    data: &BoundData,
+) -> Result<Vec<f64>, String> {
+    let dtype = plan
+        .post_constrained
+        .data_vars
+        .iter()
+        .find(|v| v.id == obs_var)
+        .map(|v| v.ty.dtype)
+        .ok_or_else(|| format!("missing HMM obs var `{obs_name}` in data_vars"))?;
+    let mut out = Vec::with_capacity(time_len);
+    if dtype == Dtype::Int {
+        let ints = data
+            .ints
+            .get(obs_name)
+            .ok_or_else(|| format!("missing HMM observed int data `{obs_name}`"))?;
+        if ints.len() != time_len {
+            return Err(format!(
+                "HMM observed `{obs_name}` len {} != seq dim `{time_dim_name}` len {time_len}",
+                ints.len()
+            ));
+        }
+        for (t, &v) in ints.iter().enumerate() {
+            if is_missing.is_some_and(|m| m[t]) {
+                out.push(0.0);
+            } else {
+                #[allow(clippy::cast_precision_loss)]
+                out.push(v as f64);
+            }
+        }
+    } else {
+        let reals = data
+            .reals
+            .get(obs_name)
+            .ok_or_else(|| format!("missing HMM observed data `{obs_name}`"))?;
+        if reals.len() != time_len {
+            return Err(format!(
+                "HMM observed `{obs_name}` len {} != seq dim `{time_dim_name}` len {time_len}",
+                reals.len()
+            ));
+        }
+        for (t, &v) in reals.iter().enumerate() {
+            if is_missing.is_some_and(|m| m[t]) {
+                out.push(0.0);
+            } else {
+                if !v.is_finite() {
+                    return Err(format!(
+                        "non-finite HMM observed `{obs_name}` at index {t}: {v}"
+                    ));
+                }
+                out.push(v);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn load_obs_int(
+    obs_name: &str,
+    time_dim_name: &str,
+    time_len: usize,
+    is_missing: Option<&[bool]>,
+    data: &BoundData,
+) -> Result<Vec<i64>, String> {
+    let ints = data
+        .ints
+        .get(obs_name)
+        .ok_or_else(|| format!("missing HMM observed int data `{obs_name}`"))?;
+    if ints.len() != time_len {
+        return Err(format!(
+            "HMM observed `{obs_name}` len {} != seq dim `{time_dim_name}` len {time_len}",
+            ints.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(time_len);
+    for (t, &v) in ints.iter().enumerate() {
+        if is_missing.is_some_and(|m| m[t]) {
+            out.push(0);
+        } else {
+            out.push(v);
+        }
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) fn bind_hmm_blocks(
     plan: &CompiledPlan,
@@ -94,110 +504,308 @@ pub(super) fn bind_hmm_blocks(
     for hmm in &plan.hmm_marginals {
         let time_len = resolve_dim_len_checked(&plan.model, hmm.time_dim, &data.dim_sizes)?;
         let state_count = resolve_dim_len_checked(&plan.model, hmm.state_dim, &data.dim_sizes)?;
-        let y = data
-            .reals
-            .get(&hmm.obs_var_name)
-            .ok_or_else(|| format!("missing HMM observed data `{}`", hmm.obs_var_name))?;
-        if y.len() != time_len {
-            return Err(format!(
-                "HMM observed `{}` len {} != seq dim `{}` len {time_len}",
-                hmm.obs_var_name,
-                y.len(),
-                hmm.time_dim_name
-            ));
-        }
         if state_count == 0 {
             return Err(format!("HMM `{}` has no states", hmm.discrete_name));
         }
+
+        // CRITICAL SOUNDNESS: evaluate static `| mi(mask)` BEFORE inspecting `y[t]` (NaN-safe).
+        let is_missing = if let Some(mask_expr) = hmm.missing_mask {
+            Some(eval_static_data_mask_over_plate(
+                plan,
+                data,
+                hmm.time_dim,
+                time_len,
+                mask_expr,
+            )?)
+        } else {
+            None
+        };
+
         let pi_offset = *var_c_offset_map
             .get(&hmm.init_probs_var)
             .ok_or_else(|| format!("missing HMM init probs var `{}`", hmm.init_probs_name))?;
         let trans_offset = *var_c_offset_map
             .get(&hmm.trans_var)
             .ok_or_else(|| format!("missing HMM transition var `{}`", hmm.trans_name))?;
-        let mu_offset = *var_c_offset_map
-            .get(&hmm.emission_mu_var)
-            .ok_or_else(|| format!("missing HMM emission mu var `{}`", hmm.emission_mu_name))?;
-        let sigma = if let Some(&offset) = var_c_offset_map.get(&hmm.emission_sigma_var) {
-            HmmSigmaRef::State {
-                offset,
-                per_state: hmm.emission_sigma_per_state,
-            }
+
+        let (emission, sweeps) = if hmm.emission_family == DistFamily::Normal
+            && is_missing.is_none()
+        {
+            let y = load_obs_real(
+                plan,
+                hmm.obs_var,
+                &hmm.obs_var_name,
+                &hmm.time_dim_name,
+                time_len,
+                None,
+                data,
+            )?;
+            let mu = bind_param_ref(
+                plan,
+                &hmm.emission_args[0],
+                state_count,
+                var_c_offset_map,
+                data,
+                false,
+            )?;
+            let sigma = bind_param_ref(
+                plan,
+                &hmm.emission_args[1],
+                state_count,
+                var_c_offset_map,
+                data,
+                true,
+            )?;
+            let sweeps = transition_sweeps_normal(state_count, &y);
+            (HmmEmission::NormalFast { mu, sigma, y }, sweeps)
         } else {
-            let sigma_vals = data.reals.get(&hmm.emission_sigma_name).ok_or_else(|| {
-                format!(
-                    "missing HMM emission sigma binding `{}`",
-                    hmm.emission_sigma_name
-                )
-            })?;
-            let expected = if hmm.emission_sigma_per_state {
-                state_count
-            } else {
-                1
-            };
-            if sigma_vals.len() != expected {
-                return Err(format!(
-                    "HMM sigma data `{}` len {} != expected {expected}",
-                    hmm.emission_sigma_name,
-                    sigma_vals.len()
-                ));
+            let family = hmm.emission_family;
+            let mut params = Vec::new();
+            let mut vec_param = None;
+            let mut trials = None;
+            let mut y_real = Vec::new();
+            let mut y_int = Vec::new();
+            let mut y_const_log = Vec::new();
+            let mut y_ln = Vec::new();
+            let mut has_invalid_unmasked_obs = false;
+
+            match family {
+                DistFamily::Categorical | DistFamily::CategoricalLogit => {
+                    let HmmEmissionArgSpec::PerStateVec {
+                        var,
+                        name,
+                        event_dim,
+                        ..
+                    } = &hmm.emission_args[0]
+                    else {
+                        return Err("Categorical HMM emission requires PerStateVec arg".to_owned());
+                    };
+                    let event_len =
+                        resolve_dim_len_checked(&plan.model, *event_dim, &data.dim_sizes)?;
+                    if event_len == 0 {
+                        return Err(format!(
+                            "Categorical HMM `{}` has empty vocabulary",
+                            hmm.discrete_name
+                        ));
+                    }
+                    let vp = if let Some(&offset) = var_c_offset_map.get(var) {
+                        HmmVecParamRef::State { offset, event_len }
+                    } else {
+                        let vals = data
+                            .reals
+                            .get(name)
+                            .ok_or_else(|| format!("missing HMM emission data `{name}`"))?;
+                        if vals.len() != state_count * event_len {
+                            return Err(format!(
+                                "HMM emission `{name}` len {} != {}",
+                                vals.len(),
+                                state_count * event_len
+                            ));
+                        }
+                        HmmVecParamRef::Data {
+                            values: vals.clone(),
+                            event_len,
+                        }
+                    };
+                    y_int = load_obs_int(
+                        &hmm.obs_var_name,
+                        &hmm.time_dim_name,
+                        time_len,
+                        is_missing.as_deref(),
+                        data,
+                    )?;
+                    for (t, &k) in y_int.iter().enumerate() {
+                        if is_missing.as_deref().is_some_and(|m| m[t]) {
+                            continue;
+                        }
+                        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                        if k < 0 || (k as usize) >= event_len {
+                            has_invalid_unmasked_obs = true;
+                        }
+                    }
+                    vec_param = Some(vp);
+                }
+                DistFamily::Binomial | DistFamily::BinomialLogit => {
+                    let tr = bind_trial_ref(
+                        plan,
+                        &hmm.emission_args[0],
+                        time_len,
+                        is_missing.as_deref(),
+                        data,
+                    )?;
+                    let p_param = bind_param_ref(
+                        plan,
+                        &hmm.emission_args[1],
+                        state_count,
+                        var_c_offset_map,
+                        data,
+                        false,
+                    )?;
+                    y_real = load_obs_real(
+                        plan,
+                        hmm.obs_var,
+                        &hmm.obs_var_name,
+                        &hmm.time_dim_name,
+                        time_len,
+                        is_missing.as_deref(),
+                        data,
+                    )?;
+                    y_const_log = vec![0.0; time_len];
+                    for t in 0..time_len {
+                        if is_missing.as_deref().is_some_and(|m| m[t]) {
+                            continue;
+                        }
+                        let nt = tr.eval(t);
+                        let yt = y_real[t];
+                        if nt < 0.0 || yt < 0.0 || yt > nt {
+                            has_invalid_unmasked_obs = true;
+                        } else {
+                            y_const_log[t] =
+                                lgamma(nt + 1.0) - lgamma(yt + 1.0) - lgamma(nt - yt + 1.0);
+                        }
+                    }
+                    trials = Some(tr);
+                    params.push(p_param);
+                }
+                _ => {
+                    y_real = load_obs_real(
+                        plan,
+                        hmm.obs_var,
+                        &hmm.obs_var_name,
+                        &hmm.time_dim_name,
+                        time_len,
+                        is_missing.as_deref(),
+                        data,
+                    )?;
+                    for (idx, spec) in hmm.emission_args.iter().enumerate() {
+                        let req_pos = matches!(
+                            (family, idx),
+                            (
+                                DistFamily::Normal
+                                    | DistFamily::LogNormal
+                                    | DistFamily::NegBinomial2Log,
+                                1
+                            ) | (DistFamily::Exponential | DistFamily::Poisson, 0)
+                                | (DistFamily::Gamma | DistFamily::NegBinomial2, 0 | 1)
+                                | (DistFamily::StudentT, 0 | 2)
+                        );
+                        params.push(bind_param_ref(
+                            plan,
+                            spec,
+                            state_count,
+                            var_c_offset_map,
+                            data,
+                            req_pos,
+                        )?);
+                    }
+                    match family {
+                        DistFamily::Poisson | DistFamily::PoissonLog => {
+                            y_const_log = vec![0.0; time_len];
+                            for t in 0..time_len {
+                                if is_missing.as_deref().is_some_and(|m| m[t]) {
+                                    continue;
+                                }
+                                let yt = y_real[t];
+                                if yt < 0.0 {
+                                    has_invalid_unmasked_obs = true;
+                                } else {
+                                    y_const_log[t] = lgamma(yt + 1.0);
+                                }
+                            }
+                        }
+                        DistFamily::NegBinomial2 | DistFamily::NegBinomial2Log => {
+                            y_const_log = vec![0.0; time_len];
+                            for t in 0..time_len {
+                                if is_missing.as_deref().is_some_and(|m| m[t]) {
+                                    continue;
+                                }
+                                let yt = y_real[t];
+                                if yt < 0.0 || !is_integer_valued(yt) {
+                                    has_invalid_unmasked_obs = true;
+                                } else {
+                                    y_const_log[t] = lgamma(yt + 1.0);
+                                }
+                            }
+                        }
+                        DistFamily::Bernoulli | DistFamily::BernoulliLogit => {
+                            for (t, &yt) in y_real.iter().enumerate() {
+                                if is_missing.as_deref().is_some_and(|m| m[t]) {
+                                    continue;
+                                }
+                                if yt.abs() >= 1e-12 && (yt - 1.0).abs() >= 1e-12 {
+                                    has_invalid_unmasked_obs = true;
+                                }
+                            }
+                        }
+                        DistFamily::Exponential => {
+                            for (t, &yt) in y_real.iter().enumerate() {
+                                if is_missing.as_deref().is_some_and(|m| m[t]) {
+                                    continue;
+                                }
+                                if yt <= 0.0 {
+                                    has_invalid_unmasked_obs = true;
+                                }
+                            }
+                        }
+                        DistFamily::Gamma | DistFamily::LogNormal => {
+                            y_ln = vec![0.0; time_len];
+                            for t in 0..time_len {
+                                if is_missing.as_deref().is_some_and(|m| m[t]) {
+                                    continue;
+                                }
+                                let yt = y_real[t];
+                                if yt <= 0.0 {
+                                    has_invalid_unmasked_obs = true;
+                                } else {
+                                    y_ln[t] = yt.ln();
+                                }
+                            }
+                        }
+                        DistFamily::Normal | DistFamily::StudentT => {}
+                        _ => {
+                            return Err(format!(
+                                "unsupported Pass 3 HMM emission family `{}`",
+                                family.as_str()
+                            ));
+                        }
+                    }
+                }
             }
-            if sigma_vals.iter().any(|&v| v <= 0.0 || !v.is_finite()) {
-                return Err(format!(
-                    "HMM sigma data `{}` must be strictly positive",
-                    hmm.emission_sigma_name
-                ));
-            }
-            HmmSigmaRef::Data {
-                values: sigma_vals.clone(),
-                per_state: hmm.emission_sigma_per_state,
-            }
+
+            let sweeps = transition_sweeps_general(state_count, time_len);
+            (
+                HmmEmission::General {
+                    family,
+                    params,
+                    vec_param,
+                    trials,
+                    y_real,
+                    y_int,
+                    y_const_log,
+                    y_ln,
+                    is_missing,
+                    has_invalid_unmasked_obs,
+                },
+                sweeps,
+            )
         };
+
         hmm_blocks.push(HmmBlock {
             discrete_name: hmm.discrete_name.clone(),
             time_len,
             state_count,
             pi_offset,
             trans_offset,
-            mu_offset,
-            sigma,
-            y: y.clone(),
-            sweeps: transition_sweeps(state_count, y),
+            emission,
+            sweeps,
         });
     }
     Ok(hmm_blocks)
 }
 
-fn validate_hmm_params(hmm: &HmmBlock, theta: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
-    let states = hmm.state_count;
-    let mut log_pi = Vec::with_capacity(states);
-    for state_idx in 0..states {
-        let prob = theta[hmm.pi_offset + state_idx];
-        if prob <= 0.0 || !prob.is_finite() {
-            return None;
-        }
-        log_pi.push(prob.ln());
-    }
-    let mut log_trans = Vec::with_capacity(states * states);
-    for entry in 0..(states * states) {
-        let prob = theta[hmm.trans_offset + entry];
-        if prob <= 0.0 || !prob.is_finite() {
-            return None;
-        }
-        log_trans.push(prob.ln());
-    }
-    for state_idx in 0..states {
-        let sd = hmm.sigma.eval(theta, state_idx);
-        if sd <= 0.0 || !sd.is_finite() || !(1.0 / sd).is_finite() {
-            return None;
-        }
-    }
-    Some((log_pi, log_trans))
-}
-
 /// Reusable per-thread scratch buffers for zero-allocation steady-state
-/// [`hmm_forward_val_grad`] evaluation (covering both the [`Bundle`] fast path
-/// and the tiny-`sd` log-space fallback).
+/// [`hmm_forward_val_grad`] evaluation across both the [`Bundle`] fast paths
+/// and the tiny-`sd` log-space fallback.
 #[derive(Debug, Default, Clone)]
 pub(super) struct HmmScratch {
     args: Vec<f64>,
@@ -207,13 +815,27 @@ pub(super) struct HmmScratch {
     alpha: Vec<f64>,
     beta: Vec<f64>,
     state_buf: Vec<f64>,
+    // Per-state hoisted constants & sufficient-statistic VJP accumulators (length `S`).
+    c0: Vec<f64>,
+    c1: Vec<f64>,
+    c2: Vec<f64>,
+    c3: Vec<f64>,
+    acc0: Vec<f64>,
+    acc1: Vec<f64>,
+    acc2: Vec<f64>,
+    // Per-state-vocab buffers for Categorical / CategoricalLogit (length `S * V`).
+    vec_logp: Vec<f64>,
+    vec_prob: Vec<f64>,
+    vec_hit: Vec<f64>,
+}
+
+fn ensure_len(buf: &mut Vec<f64>, len: usize) {
+    if buf.len() < len {
+        buf.resize(len, 0.0);
+    }
 }
 
 /// Marginal log-likelihood of the observations. Adds its exact gradient to `g_theta`.
-///
-/// The sweeps over the transitions are [`Bundle`]'s. Their adjoints are expected counts: of the
-/// initial state, of each transition, and of each state after the first step, the last also
-/// weighted by the residual and its square.
 ///
 /// Steady-state evaluations with a warmed [`HmmScratch`] perform zero heap allocations.
 pub(super) fn hmm_forward_val_grad(
@@ -222,17 +844,36 @@ pub(super) fn hmm_forward_val_grad(
     g_theta: &mut [f64],
     scratch: &mut HmmScratch,
 ) -> Result<f64, Outcome> {
+    if hmm.time_len == 0 {
+        return Ok(0.0);
+    }
+    match &hmm.emission {
+        HmmEmission::NormalFast { mu, sigma, y } => {
+            hmm_forward_val_grad_normal_fast(hmm, mu, sigma, y, theta, g_theta, scratch)
+        }
+        HmmEmission::General { .. } => hmm_forward_val_grad_general(hmm, theta, g_theta, scratch),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn hmm_forward_val_grad_normal_fast(
+    hmm: &HmmBlock,
+    mu_ref: &HmmParamRef,
+    sigma_ref: &HmmParamRef,
+    y: &[f64],
+    theta: &[f64],
+    g_theta: &mut [f64],
+    scratch: &mut HmmScratch,
+) -> Result<f64, Outcome> {
     let states = hmm.state_count;
-    let Some(&y0) = hmm.y.first() else {
+    let Some(&y0) = y.first() else {
         return Ok(0.0);
     };
 
     // Layout for `Bundle`: `[initial (S), transitions (S*S), linear (S), weight (S), shift (S)]`.
     let emission = states * (1 + states);
     let n_args = emission + 3 * states;
-    if scratch.args.len() < n_args {
-        scratch.args.resize(n_args, 0.0);
-    }
+    ensure_len(&mut scratch.args, n_args);
     let args = &mut scratch.args[..n_args];
     for s in 0..states {
         let prob = theta[hmm.pi_offset + s];
@@ -250,28 +891,26 @@ pub(super) fn hmm_forward_val_grad(
     }
     let mut can_use_bundle = true;
     for s in 0..states {
-        let sd = hmm.sigma.eval(theta, s);
-        if sd <= 0.0 || !sd.is_finite() || !(1.0 / sd).is_finite() {
+        let mu = mu_ref.eval(theta, s);
+        let sd = sigma_ref.eval(theta, s);
+        if !mu.is_finite() || sd <= 0.0 || !sd.is_finite() || !(1.0 / sd).is_finite() {
             return Err(Outcome::OutsideSupport);
         }
-        // Check whether `1 / sd^2` overflows for any state (`sd < ~7.5e-155`, including
-        // `sd = 6e-155` where `-0.5 / sd^2` is still finite while `1 / sd^2` overflows to `+inf`).
-        // `Bundle` multiplies by `-0.5 / sd^2` and the VJP scales by `1 / sd^2`, which would
-        // produce `inf * 0.0 = NaN` when `y[t] == mu[s]`; fall back to a log-space sweep using
-        // `z = (y - mu) / sd`.
         if !(1.0 / (sd * sd)).is_finite() {
             can_use_bundle = false;
         }
     }
     if !can_use_bundle {
-        return hmm_forward_val_grad_unscaled_sd(hmm, theta, scratch, g_theta);
+        return hmm_forward_val_grad_unscaled_sd(
+            hmm, mu_ref, sigma_ref, y, theta, scratch, g_theta,
+        );
     }
 
     let (linear, weight, shift) = (emission, emission + states, emission + 2 * states);
     for s in 0..states {
-        let sd = hmm.sigma.eval(theta, s);
+        let sd = sigma_ref.eval(theta, s);
         let lin = -HALF_LN_2PI - sd.ln();
-        let sh = -theta[hmm.mu_offset + s];
+        let sh = -mu_ref.eval(theta, s);
         args[linear + s] = lin;
         args[weight + s] = -0.5 / (sd * sd);
         args[shift + s] = sh;
@@ -279,18 +918,14 @@ pub(super) fn hmm_forward_val_grad(
         args[s] += lin - 0.5 * z * z;
     }
 
-    if scratch.adjoint.len() < n_args {
-        scratch.adjoint.resize(n_args, 0.0);
-    }
+    ensure_len(&mut scratch.adjoint, n_args);
     let adjoint = &mut scratch.adjoint[..n_args];
     adjoint.fill(0.0);
     let args = &scratch.args[..n_args];
 
     let log_z = if let Some(sweeps) = &hmm.sweeps {
         let n_work = sweeps.n_work();
-        if scratch.work.len() < n_work {
-            scratch.work.resize(n_work, 0.0);
-        }
+        ensure_len(&mut scratch.work, n_work);
         let work = &mut scratch.work[..n_work];
         let mut out = [0.0];
         sweeps.forward(args, &mut out, work);
@@ -313,16 +948,16 @@ pub(super) fn hmm_forward_val_grad(
     for s in 0..states {
         let initial = adjoint[s];
         g_theta[hmm.pi_offset + s] += initial / theta[hmm.pi_offset + s];
-        let mu = theta[hmm.mu_offset + s];
-        let sd = hmm.sigma.eval(theta, s);
+        let mu = mu_ref.eval(theta, s);
+        let sd = sigma_ref.eval(theta, s);
         let z = (y0 - mu) / sd;
         let inv_sd2 = 1.0 / (sd * sd);
         let d_mu_0 = if z == 0.0 { 0.0 } else { initial * (z / sd) };
-        g_theta[hmm.mu_offset + s] += d_mu_0 - adjoint[shift + s];
+        mu_ref.add_grad(s, d_mu_0 - adjoint[shift + s], g_theta);
         let occupancy = initial + adjoint[linear + s];
         let z2_0 = initial * z * z;
         let d_sd = (z2_0 + adjoint[weight + s] * inv_sd2 - occupancy) / sd;
-        hmm.sigma.add_grad(s, d_sd, g_theta);
+        sigma_ref.add_grad(s, d_sd, g_theta);
     }
     for (entry, &count) in adjoint[states..emission].iter().enumerate() {
         g_theta[hmm.trans_offset + entry] += count / theta[hmm.trans_offset + entry];
@@ -335,6 +970,9 @@ pub(super) fn hmm_forward_val_grad(
 #[allow(clippy::too_many_lines)]
 fn hmm_forward_val_grad_unscaled_sd(
     hmm: &HmmBlock,
+    mu_ref: &HmmParamRef,
+    sigma_ref: &HmmParamRef,
+    y: &[f64],
     theta: &[f64],
     scratch: &mut HmmScratch,
     g_theta: &mut [f64],
@@ -354,31 +992,24 @@ fn hmm_forward_val_grad_unscaled_sd(
     let log_pi = &args[..states];
     let log_trans = &args[states..emission];
 
-    if log_emit.len() < ts {
-        log_emit.resize(ts, 0.0);
-    }
+    ensure_len(log_emit, ts);
     let log_emit = &mut log_emit[..ts];
-    for t in 0..time_len {
-        let yt = hmm.y[t];
+    for (t, &yt) in y.iter().enumerate().take(time_len) {
         for s in 0..states {
-            let mu = theta[hmm.mu_offset + s];
-            let sd = hmm.sigma.eval(theta, s);
+            let mu = mu_ref.eval(theta, s);
+            let sd = sigma_ref.eval(theta, s);
             let z = (yt - mu) / sd;
             log_emit[t * states + s] = -HALF_LN_2PI - sd.ln() - 0.5 * z * z;
         }
     }
 
-    if alpha.len() < ts {
-        alpha.resize(ts, f64::NEG_INFINITY);
-    }
+    ensure_len(alpha, ts);
     let alpha = &mut alpha[..ts];
     alpha.fill(f64::NEG_INFINITY);
     for s in 0..states {
         alpha[s] = log_pi[s] + log_emit[s];
     }
-    if state_buf.len() < states {
-        state_buf.resize(states, 0.0);
-    }
+    ensure_len(state_buf, states);
     let state_buf = &mut state_buf[..states];
     for t in 1..time_len {
         for next in 0..states {
@@ -393,9 +1024,7 @@ fn hmm_forward_val_grad_unscaled_sd(
         return Err(Outcome::OutsideSupport);
     }
 
-    if beta.len() < ts {
-        beta.resize(ts, 0.0);
-    }
+    ensure_len(beta, ts);
     let beta = &mut beta[..ts];
     beta.fill(0.0);
     for t in (0..time_len.saturating_sub(1)).rev() {
@@ -427,23 +1056,1284 @@ fn hmm_forward_val_grad_unscaled_sd(
             }
         }
     }
-    for t in 0..time_len {
-        let yt = hmm.y[t];
+    for (t, &yt) in y.iter().enumerate().take(time_len) {
         for s in 0..states {
             let gamma = (alpha[t * states + s] + beta[t * states + s] - log_z).exp();
             if gamma == 0.0 {
                 continue;
             }
-            let mu = theta[hmm.mu_offset + s];
-            let sd = hmm.sigma.eval(theta, s);
+            let mu = mu_ref.eval(theta, s);
+            let sd = sigma_ref.eval(theta, s);
             let z = (yt - mu) / sd;
             if z != 0.0 {
-                g_theta[hmm.mu_offset + s] += gamma * (z / sd);
+                mu_ref.add_grad(s, gamma * (z / sd), g_theta);
             }
-            hmm.sigma.add_grad(s, gamma * (z * z - 1.0) / sd, g_theta);
+            sigma_ref.add_grad(s, gamma * (z * z - 1.0) / sd, g_theta);
         }
     }
     Ok(log_z)
+}
+
+/// Zero-allocation forward + exact reverse-mode VJP for all general/non-Normal and
+/// `| mi(mask)`-masked HMM emissions via [`Bundle`] (`emissions: None`).
+#[allow(
+    clippy::too_many_lines,
+    clippy::many_single_char_names,
+    clippy::needless_range_loop
+)]
+fn hmm_forward_val_grad_general(
+    hmm: &HmmBlock,
+    theta: &[f64],
+    g_theta: &mut [f64],
+    scratch: &mut HmmScratch,
+) -> Result<f64, Outcome> {
+    let HmmEmission::General {
+        family,
+        params,
+        vec_param,
+        trials,
+        y_real,
+        y_int,
+        y_const_log,
+        y_ln,
+        is_missing,
+        has_invalid_unmasked_obs,
+    } = &hmm.emission
+    else {
+        unreachable!("hmm_forward_val_grad_general called on NormalFast");
+    };
+
+    if *has_invalid_unmasked_obs {
+        return Err(Outcome::OutsideSupport);
+    }
+
+    let time_len = hmm.time_len;
+    let states = hmm.state_count;
+    let emission_off = states * (1 + states);
+    let n_args = emission_off + time_len.saturating_sub(1) * states;
+
+    ensure_len(&mut scratch.args, n_args);
+    ensure_len(&mut scratch.c0, states);
+    ensure_len(&mut scratch.c1, states);
+    ensure_len(&mut scratch.c2, states);
+    ensure_len(&mut scratch.c3, states);
+
+    // 1. Validate and load `log_pi` and `log_trans`.
+    {
+        let args = &mut scratch.args[..n_args];
+        for s in 0..states {
+            let prob = theta[hmm.pi_offset + s];
+            if prob <= 0.0 || !prob.is_finite() {
+                return Err(Outcome::OutsideSupport);
+            }
+            args[s] = prob.ln();
+        }
+        for entry in 0..(states * states) {
+            let prob = theta[hmm.trans_offset + entry];
+            if prob <= 0.0 || !prob.is_finite() {
+                return Err(Outcome::OutsideSupport);
+            }
+            args[states + entry] = prob.ln();
+        }
+    }
+
+    // 2. Validate emission parameters, hoist O(S) / O(S*V) constants, and populate `emit_logp[t, s]`.
+    let mask = is_missing.as_deref();
+    let is_miss = |t: usize| mask.is_some_and(|m| m[t]);
+
+    {
+        let args = &mut scratch.args[..n_args];
+        let c0 = &mut scratch.c0[..states];
+        let c1 = &mut scratch.c1[..states];
+        let c2 = &mut scratch.c2[..states];
+        let c3 = &mut scratch.c3[..states];
+
+        // Helper closure writing `emit_logp[t, s]` into the Bundle arg layout.
+        let write_emit = |args: &mut [f64], t: usize, s: usize, lp: f64| {
+            if t == 0 {
+                args[s] += lp;
+            } else {
+                args[emission_off + (t - 1) * states + s] = lp;
+            }
+        };
+
+        match *family {
+            DistFamily::Poisson => {
+                for s in 0..states {
+                    let lam = params[0].eval(theta, s);
+                    if lam <= 0.0 || !lam.is_finite() {
+                        return Err(Outcome::OutsideSupport);
+                    }
+                    c0[s] = lam;
+                    c1[s] = lam.ln();
+                }
+                for t in 0..time_len {
+                    if is_miss(t) {
+                        if t > 0 {
+                            args[emission_off + (t - 1) * states..emission_off + t * states]
+                                .fill(0.0);
+                        }
+                        continue;
+                    }
+                    let yt = y_real[t];
+                    let lg = y_const_log[t];
+                    for s in 0..states {
+                        write_emit(args, t, s, yt * c1[s] - c0[s] - lg);
+                    }
+                }
+            }
+            DistFamily::PoissonLog => {
+                for s in 0..states {
+                    let eta = params[0].eval(theta, s);
+                    if !eta.is_finite() {
+                        return Err(Outcome::OutsideSupport);
+                    }
+                    c0[s] = eta;
+                    c1[s] = eta.exp();
+                }
+                for t in 0..time_len {
+                    if is_miss(t) {
+                        if t > 0 {
+                            args[emission_off + (t - 1) * states..emission_off + t * states]
+                                .fill(0.0);
+                        }
+                        continue;
+                    }
+                    let yt = y_real[t];
+                    let lg = y_const_log[t];
+                    for s in 0..states {
+                        let lp = yt * c0[s] - c1[s] - lg;
+                        write_emit(args, t, s, lp);
+                    }
+                }
+            }
+            DistFamily::Categorical => {
+                let vp = vec_param.as_ref().expect("categorical vec_param");
+                let v_len = vp.event_len();
+                ensure_len(&mut scratch.vec_logp, states * v_len);
+                let vec_logp = &mut scratch.vec_logp[..states * v_len];
+                for s in 0..states {
+                    let row = vp.row(theta, s);
+                    let mut sum = 0.0;
+                    for (v, &p) in row.iter().enumerate() {
+                        if p <= 0.0 || !p.is_finite() {
+                            return Err(Outcome::OutsideSupport);
+                        }
+                        sum += p;
+                        vec_logp[s * v_len + v] = p.ln();
+                    }
+                    if (sum - 1.0).abs() > 1e-6 {
+                        return Err(Outcome::OutsideSupport);
+                    }
+                }
+                for t in 0..time_len {
+                    if is_miss(t) {
+                        if t > 0 {
+                            args[emission_off + (t - 1) * states..emission_off + t * states]
+                                .fill(0.0);
+                        }
+                        continue;
+                    }
+                    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                    let k = y_int[t] as usize;
+                    for s in 0..states {
+                        write_emit(args, t, s, vec_logp[s * v_len + k]);
+                    }
+                }
+            }
+            DistFamily::CategoricalLogit => {
+                let vp = vec_param.as_ref().expect("categorical_logit vec_param");
+                let v_len = vp.event_len();
+                ensure_len(&mut scratch.vec_logp, states * v_len);
+                ensure_len(&mut scratch.vec_prob, states * v_len);
+                let vec_logp = &mut scratch.vec_logp[..states * v_len];
+                let vec_prob = &mut scratch.vec_prob[..states * v_len];
+                for s in 0..states {
+                    let row = vp.row(theta, s);
+                    if row.iter().any(|&v| !v.is_finite()) {
+                        return Err(Outcome::OutsideSupport);
+                    }
+                    let lse = log_sum_exp(row);
+                    if !lse.is_finite() {
+                        return Err(Outcome::OutsideSupport);
+                    }
+                    for (v, &logit) in row.iter().enumerate() {
+                        let lp = logit - lse;
+                        vec_logp[s * v_len + v] = lp;
+                        vec_prob[s * v_len + v] = lp.exp();
+                    }
+                }
+                for t in 0..time_len {
+                    if is_miss(t) {
+                        if t > 0 {
+                            args[emission_off + (t - 1) * states..emission_off + t * states]
+                                .fill(0.0);
+                        }
+                        continue;
+                    }
+                    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                    let k = y_int[t] as usize;
+                    for s in 0..states {
+                        write_emit(args, t, s, vec_logp[s * v_len + k]);
+                    }
+                }
+            }
+            DistFamily::Bernoulli => {
+                for s in 0..states {
+                    let p = params[0].eval(theta, s);
+                    if p <= 0.0 || p >= 1.0 || !p.is_finite() {
+                        return Err(Outcome::OutsideSupport);
+                    }
+                    c0[s] = p;
+                    c1[s] = p.ln();
+                    c2[s] = (-p).ln_1p();
+                }
+                for t in 0..time_len {
+                    if is_miss(t) {
+                        if t > 0 {
+                            args[emission_off + (t - 1) * states..emission_off + t * states]
+                                .fill(0.0);
+                        }
+                        continue;
+                    }
+                    let is_one = (y_real[t] - 1.0).abs() < 1e-12;
+                    for s in 0..states {
+                        write_emit(args, t, s, if is_one { c1[s] } else { c2[s] });
+                    }
+                }
+            }
+            DistFamily::BernoulliLogit => {
+                for s in 0..states {
+                    let eta = params[0].eval(theta, s);
+                    if !eta.is_finite() {
+                        return Err(Outcome::OutsideSupport);
+                    }
+                    c0[s] = sigmoid(eta);
+                    c1[s] = -softplus(-eta);
+                    c2[s] = -softplus(eta);
+                }
+                for t in 0..time_len {
+                    if is_miss(t) {
+                        if t > 0 {
+                            args[emission_off + (t - 1) * states..emission_off + t * states]
+                                .fill(0.0);
+                        }
+                        continue;
+                    }
+                    let is_one = (y_real[t] - 1.0).abs() < 1e-12;
+                    for s in 0..states {
+                        write_emit(args, t, s, if is_one { c1[s] } else { c2[s] });
+                    }
+                }
+            }
+            DistFamily::Binomial => {
+                let tr = trials.as_ref().expect("binomial trials");
+                for s in 0..states {
+                    let p = params[0].eval(theta, s);
+                    if p <= 0.0 || p >= 1.0 || !p.is_finite() {
+                        return Err(Outcome::OutsideSupport);
+                    }
+                    c0[s] = p;
+                    c1[s] = p.ln();
+                    c2[s] = (-p).ln_1p();
+                }
+                for t in 0..time_len {
+                    if is_miss(t) {
+                        if t > 0 {
+                            args[emission_off + (t - 1) * states..emission_off + t * states]
+                                .fill(0.0);
+                        }
+                        continue;
+                    }
+                    let yt = y_real[t];
+                    let nmy = tr.eval(t) - yt;
+                    let comb = y_const_log[t];
+                    for s in 0..states {
+                        write_emit(args, t, s, comb + yt * c1[s] + nmy * c2[s]);
+                    }
+                }
+            }
+            DistFamily::BinomialLogit => {
+                let tr = trials.as_ref().expect("binomial_logit trials");
+                for s in 0..states {
+                    let eta = params[0].eval(theta, s);
+                    if !eta.is_finite() {
+                        return Err(Outcome::OutsideSupport);
+                    }
+                    c0[s] = sigmoid(eta);
+                    c1[s] = -softplus(-eta);
+                    c2[s] = -softplus(eta);
+                }
+                for t in 0..time_len {
+                    if is_miss(t) {
+                        if t > 0 {
+                            args[emission_off + (t - 1) * states..emission_off + t * states]
+                                .fill(0.0);
+                        }
+                        continue;
+                    }
+                    let yt = y_real[t];
+                    let nmy = tr.eval(t) - yt;
+                    let comb = y_const_log[t];
+                    for s in 0..states {
+                        write_emit(args, t, s, comb + yt * c1[s] + nmy * c2[s]);
+                    }
+                }
+            }
+            DistFamily::Exponential => {
+                for s in 0..states {
+                    let rate = params[0].eval(theta, s);
+                    if rate <= 0.0 || !rate.is_finite() {
+                        return Err(Outcome::OutsideSupport);
+                    }
+                    c0[s] = rate;
+                    c1[s] = rate.ln();
+                }
+                for t in 0..time_len {
+                    if is_miss(t) {
+                        if t > 0 {
+                            args[emission_off + (t - 1) * states..emission_off + t * states]
+                                .fill(0.0);
+                        }
+                        continue;
+                    }
+                    let yt = y_real[t];
+                    for s in 0..states {
+                        write_emit(args, t, s, c1[s] - c0[s] * yt);
+                    }
+                }
+            }
+            DistFamily::Gamma => {
+                let need_digamma = params[0].is_state();
+                for s in 0..states {
+                    let a = params[0].eval(theta, s);
+                    let b = params[1].eval(theta, s);
+                    if a <= 0.0 || b <= 0.0 || !a.is_finite() || !b.is_finite() {
+                        return Err(Outcome::OutsideSupport);
+                    }
+                    let lb = b.ln();
+                    c0[s] = a;
+                    c1[s] = b;
+                    c2[s] = a * lb - lgamma(a);
+                    c3[s] = if need_digamma { lb - digamma(a) } else { 0.0 };
+                }
+                for t in 0..time_len {
+                    if is_miss(t) {
+                        if t > 0 {
+                            args[emission_off + (t - 1) * states..emission_off + t * states]
+                                .fill(0.0);
+                        }
+                        continue;
+                    }
+                    let yt = y_real[t];
+                    let lyt = y_ln[t];
+                    for s in 0..states {
+                        write_emit(args, t, s, c2[s] + (c0[s] - 1.0) * lyt - c1[s] * yt);
+                    }
+                }
+            }
+            DistFamily::Normal | DistFamily::LogNormal => {
+                let is_ln = *family == DistFamily::LogNormal;
+                for s in 0..states {
+                    let mu = params[0].eval(theta, s);
+                    let sd = params[1].eval(theta, s);
+                    if !mu.is_finite() || sd <= 0.0 || !sd.is_finite() || !(1.0 / sd).is_finite() {
+                        return Err(Outcome::OutsideSupport);
+                    }
+                    c0[s] = mu;
+                    c1[s] = sd;
+                    c2[s] = -HALF_LN_2PI - sd.ln();
+                }
+                for t in 0..time_len {
+                    if is_miss(t) {
+                        if t > 0 {
+                            args[emission_off + (t - 1) * states..emission_off + t * states]
+                                .fill(0.0);
+                        }
+                        continue;
+                    }
+                    let val = if is_ln { y_ln[t] } else { y_real[t] };
+                    let jac = if is_ln { -val } else { 0.0 };
+                    for s in 0..states {
+                        let z = (val - c0[s]) / c1[s];
+                        write_emit(args, t, s, jac + c2[s] - 0.5 * z * z);
+                    }
+                }
+            }
+            DistFamily::StudentT => {
+                let need_dof_grad = params[0].is_state();
+                for s in 0..states {
+                    let nu = params[0].eval(theta, s);
+                    let mu = params[1].eval(theta, s);
+                    let sd = params[2].eval(theta, s);
+                    if nu <= 0.0
+                        || sd <= 0.0
+                        || !nu.is_finite()
+                        || !mu.is_finite()
+                        || !sd.is_finite()
+                    {
+                        return Err(Outcome::OutsideSupport);
+                    }
+                    let half_p1 = f64::midpoint(nu, 1.0);
+                    c0[s] = nu;
+                    c1[s] = mu;
+                    c2[s] = sd;
+                    c3[s] = lgamma(half_p1)
+                        - lgamma(0.5 * nu)
+                        - f64::midpoint(nu.ln(), LN_PI)
+                        - sd.ln();
+                    if need_dof_grad {
+                        // Stash `digamma((nu+1)/2) - digamma(nu/2)` in `state_buf[s]`.
+                        ensure_len(&mut scratch.state_buf, states);
+                        scratch.state_buf[s] = digamma(half_p1) - digamma(0.5 * nu);
+                    }
+                }
+                for t in 0..time_len {
+                    if is_miss(t) {
+                        if t > 0 {
+                            args[emission_off + (t - 1) * states..emission_off + t * states]
+                                .fill(0.0);
+                        }
+                        continue;
+                    }
+                    let yt = y_real[t];
+                    for s in 0..states {
+                        let nu = c0[s];
+                        let z = (yt - c1[s]) / c2[s];
+                        let half_p1 = f64::midpoint(nu, 1.0);
+                        write_emit(args, t, s, c3[s] - half_p1 * log1p_sq_div(z, nu));
+                    }
+                }
+            }
+            DistFamily::NegBinomial2 => {
+                let need_phi_grad = params[1].is_state();
+                if need_phi_grad {
+                    ensure_len(&mut scratch.state_buf, states);
+                }
+                for s in 0..states {
+                    let mu = params[0].eval(theta, s);
+                    let phi = params[1].eval(theta, s);
+                    if mu <= 0.0 || phi <= 0.0 || !mu.is_finite() || !phi.is_finite() {
+                        return Err(Outcome::OutsideSupport);
+                    }
+                    let log_mu = mu.ln();
+                    let log_phi = phi.ln();
+                    let log_denom = (mu + phi).ln();
+                    c0[s] = mu;
+                    c1[s] = phi;
+                    c2[s] = log_mu - log_denom;
+                    c3[s] = phi * (log_phi - log_denom) - lgamma(phi);
+                    if need_phi_grad {
+                        scratch.state_buf[s] = log_phi - log_denom - digamma(phi);
+                    }
+                }
+                for t in 0..time_len {
+                    if is_miss(t) {
+                        if t > 0 {
+                            args[emission_off + (t - 1) * states..emission_off + t * states]
+                                .fill(0.0);
+                        }
+                        continue;
+                    }
+                    let yt = y_real[t];
+                    let lg = y_const_log[t];
+                    for s in 0..states {
+                        let lp = lgamma(yt + c1[s]) - lg + c3[s] + yt * c2[s];
+                        write_emit(args, t, s, lp);
+                    }
+                }
+            }
+            DistFamily::NegBinomial2Log => {
+                let need_phi_grad = params[1].is_state();
+                if need_phi_grad {
+                    ensure_len(&mut scratch.state_buf, states);
+                }
+                for s in 0..states {
+                    let eta = params[0].eval(theta, s);
+                    let phi = params[1].eval(theta, s);
+                    if !eta.is_finite() || phi <= 0.0 || !phi.is_finite() {
+                        return Err(Outcome::OutsideSupport);
+                    }
+                    let log_phi = phi.ln();
+                    let log_denom = log_sum_exp(&[eta, log_phi]);
+                    c0[s] = (eta - log_denom).exp(); // p_mu = mu / (mu + phi)
+                    c1[s] = phi;
+                    c2[s] = eta - log_denom;
+                    c3[s] = phi * (log_phi - log_denom) - lgamma(phi);
+                    if need_phi_grad {
+                        scratch.state_buf[s] = log_phi - log_denom - digamma(phi);
+                    }
+                }
+                for t in 0..time_len {
+                    if is_miss(t) {
+                        if t > 0 {
+                            args[emission_off + (t - 1) * states..emission_off + t * states]
+                                .fill(0.0);
+                        }
+                        continue;
+                    }
+                    let yt = y_real[t];
+                    let lg = y_const_log[t];
+                    for s in 0..states {
+                        let lp = lgamma(yt + c1[s]) - lg + c3[s] + yt * c2[s];
+                        write_emit(args, t, s, lp);
+                    }
+                }
+            }
+            _ => return Err(Outcome::OutsideSupport),
+        }
+    }
+
+    // 3. Forward sweep + exact VJP via `Bundle` (or T = 1 closed form), preserving #345 guards.
+    ensure_len(&mut scratch.adjoint, n_args);
+    let adjoint = &mut scratch.adjoint[..n_args];
+    adjoint.fill(0.0);
+    let args = &scratch.args[..n_args];
+
+    let log_z = if let Some(sweeps) = &hmm.sweeps {
+        let n_work = sweeps.n_work();
+        ensure_len(&mut scratch.work, n_work);
+        let work = &mut scratch.work[..n_work];
+        let mut out = [0.0];
+        sweeps.forward(args, &mut out, work);
+        if !out[0].is_finite() {
+            return Err(Outcome::OutsideSupport);
+        }
+        sweeps.vjp(args, work, &[1.0], adjoint);
+        out[0]
+    } else {
+        let log_z = log_sum_exp(&args[..states]);
+        if !log_z.is_finite() {
+            return Err(Outcome::OutsideSupport);
+        }
+        for (g, &alpha) in adjoint.iter_mut().zip(&args[..states]) {
+            *g = (alpha - log_z).exp();
+        }
+        log_z
+    };
+
+    // 4. Accumulate exact gradients for `pi` and `trans`.
+    for s in 0..states {
+        g_theta[hmm.pi_offset + s] += adjoint[s] / theta[hmm.pi_offset + s];
+    }
+    if time_len > 1 {
+        for (entry, &count) in adjoint[states..emission_off].iter().enumerate() {
+            g_theta[hmm.trans_offset + entry] += count / theta[hmm.trans_offset + entry];
+        }
+    }
+
+    // 5. Backpropagate exact emission adjoints `gamma[t, s]` into `g_theta`.
+    let gamma_at = |adj: &[f64], t: usize, s: usize| -> f64 {
+        if t == 0 {
+            adj[s]
+        } else {
+            adj[emission_off + (t - 1) * states + s]
+        }
+    };
+
+    ensure_len(&mut scratch.acc0, states);
+    ensure_len(&mut scratch.acc1, states);
+    ensure_len(&mut scratch.acc2, states);
+    let adjoint = &scratch.adjoint[..n_args];
+    let c0 = &scratch.c0[..states];
+    let c1 = &scratch.c1[..states];
+    let c2 = &scratch.c2[..states];
+    let c3 = &scratch.c3[..states];
+    let acc0 = &mut scratch.acc0[..states];
+    let acc1 = &mut scratch.acc1[..states];
+    let acc2 = &mut scratch.acc2[..states];
+
+    match *family {
+        DistFamily::Poisson => {
+            acc0.fill(0.0);
+            acc1.fill(0.0);
+            for t in 0..time_len {
+                if is_miss(t) {
+                    continue;
+                }
+                let yt = y_real[t];
+                for s in 0..states {
+                    let g = gamma_at(adjoint, t, s);
+                    acc0[s] += g;
+                    acc1[s] += g * yt;
+                }
+            }
+            for s in 0..states {
+                if acc0[s] == 0.0 {
+                    continue;
+                }
+                params[0].add_grad(s, acc1[s] / c0[s] - acc0[s], g_theta);
+            }
+        }
+        DistFamily::PoissonLog => {
+            acc0.fill(0.0);
+            acc1.fill(0.0);
+            for t in 0..time_len {
+                if is_miss(t) {
+                    continue;
+                }
+                let yt = y_real[t];
+                for s in 0..states {
+                    let g = gamma_at(adjoint, t, s);
+                    acc0[s] += g;
+                    acc1[s] += g * yt;
+                }
+            }
+            for s in 0..states {
+                if acc0[s] == 0.0 {
+                    continue;
+                }
+                params[0].add_grad(s, acc1[s] - acc0[s] * c1[s], g_theta);
+            }
+        }
+        DistFamily::Categorical => {
+            let vp = vec_param.as_ref().expect("categorical vec_param");
+            let v_len = vp.event_len();
+            ensure_len(&mut scratch.vec_hit, states * v_len);
+            let vec_hit = &mut scratch.vec_hit[..states * v_len];
+            vec_hit.fill(0.0);
+            for t in 0..time_len {
+                if is_miss(t) {
+                    continue;
+                }
+                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                let k = y_int[t] as usize;
+                for s in 0..states {
+                    vec_hit[s * v_len + k] += gamma_at(adjoint, t, s);
+                }
+            }
+            for s in 0..states {
+                let row = vp.row(theta, s);
+                for (v, &p) in row.iter().enumerate() {
+                    let hit = vec_hit[s * v_len + v];
+                    if hit != 0.0 {
+                        vp.add_grad(s, v, hit / p, g_theta);
+                    }
+                }
+            }
+        }
+        DistFamily::CategoricalLogit => {
+            let vp = vec_param.as_ref().expect("categorical_logit vec_param");
+            let v_len = vp.event_len();
+            ensure_len(&mut scratch.vec_hit, states * v_len);
+            let vec_hit = &mut scratch.vec_hit[..states * v_len];
+            let vec_prob = &scratch.vec_prob[..states * v_len];
+            acc0.fill(0.0);
+            vec_hit.fill(0.0);
+            for t in 0..time_len {
+                if is_miss(t) {
+                    continue;
+                }
+                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                let k = y_int[t] as usize;
+                for s in 0..states {
+                    let g = gamma_at(adjoint, t, s);
+                    acc0[s] += g;
+                    vec_hit[s * v_len + k] += g;
+                }
+            }
+            for s in 0..states {
+                let occ = acc0[s];
+                if occ == 0.0 {
+                    continue;
+                }
+                for v in 0..v_len {
+                    let grad = vec_hit[s * v_len + v] - occ * vec_prob[s * v_len + v];
+                    vp.add_grad(s, v, grad, g_theta);
+                }
+            }
+        }
+        DistFamily::Bernoulli => {
+            acc0.fill(0.0);
+            acc1.fill(0.0);
+            for t in 0..time_len {
+                if is_miss(t) {
+                    continue;
+                }
+                let is_one = (y_real[t] - 1.0).abs() < 1e-12;
+                for s in 0..states {
+                    let g = gamma_at(adjoint, t, s);
+                    if is_one {
+                        acc1[s] += g;
+                    } else {
+                        acc0[s] += g;
+                    }
+                }
+            }
+            for s in 0..states {
+                let p = c0[s];
+                params[0].add_grad(s, acc1[s] / p - acc0[s] / (1.0 - p), g_theta);
+            }
+        }
+        DistFamily::BernoulliLogit => {
+            acc0.fill(0.0);
+            acc1.fill(0.0);
+            for t in 0..time_len {
+                if is_miss(t) {
+                    continue;
+                }
+                let yt = y_real[t];
+                for s in 0..states {
+                    let g = gamma_at(adjoint, t, s);
+                    acc0[s] += g;
+                    acc1[s] += g * yt;
+                }
+            }
+            for s in 0..states {
+                params[0].add_grad(s, acc1[s] - acc0[s] * c0[s], g_theta);
+            }
+        }
+        DistFamily::Binomial => {
+            let tr = trials.as_ref().expect("binomial trials");
+            acc0.fill(0.0);
+            acc1.fill(0.0);
+            for t in 0..time_len {
+                if is_miss(t) {
+                    continue;
+                }
+                let yt = y_real[t];
+                let nmy = tr.eval(t) - yt;
+                for s in 0..states {
+                    let g = gamma_at(adjoint, t, s);
+                    acc1[s] += g * yt;
+                    acc0[s] += g * nmy;
+                }
+            }
+            for s in 0..states {
+                let p = c0[s];
+                params[0].add_grad(s, acc1[s] / p - acc0[s] / (1.0 - p), g_theta);
+            }
+        }
+        DistFamily::BinomialLogit => {
+            let tr = trials.as_ref().expect("binomial_logit trials");
+            acc0.fill(0.0);
+            acc1.fill(0.0);
+            for t in 0..time_len {
+                if is_miss(t) {
+                    continue;
+                }
+                let yt = y_real[t];
+                let nt = tr.eval(t);
+                for s in 0..states {
+                    let g = gamma_at(adjoint, t, s);
+                    acc1[s] += g * yt;
+                    acc0[s] += g * nt;
+                }
+            }
+            for s in 0..states {
+                params[0].add_grad(s, acc1[s] - acc0[s] * c0[s], g_theta);
+            }
+        }
+        DistFamily::Exponential => {
+            acc0.fill(0.0);
+            acc1.fill(0.0);
+            for t in 0..time_len {
+                if is_miss(t) {
+                    continue;
+                }
+                let yt = y_real[t];
+                for s in 0..states {
+                    let g = gamma_at(adjoint, t, s);
+                    acc0[s] += g;
+                    acc1[s] += g * yt;
+                }
+            }
+            for s in 0..states {
+                params[0].add_grad(s, acc0[s] / c0[s] - acc1[s], g_theta);
+            }
+        }
+        DistFamily::Gamma => {
+            acc0.fill(0.0);
+            acc1.fill(0.0);
+            acc2.fill(0.0);
+            for t in 0..time_len {
+                if is_miss(t) {
+                    continue;
+                }
+                let yt = y_real[t];
+                let lyt = y_ln[t];
+                for s in 0..states {
+                    let g = gamma_at(adjoint, t, s);
+                    acc0[s] += g;
+                    acc1[s] += g * yt;
+                    acc2[s] += g * lyt;
+                }
+            }
+            for s in 0..states {
+                if acc0[s] == 0.0 {
+                    continue;
+                }
+                params[0].add_grad(s, acc0[s] * c3[s] + acc2[s], g_theta);
+                params[1].add_grad(s, acc0[s] * (c0[s] / c1[s]) - acc1[s], g_theta);
+            }
+        }
+        DistFamily::Normal | DistFamily::LogNormal => {
+            let is_ln = *family == DistFamily::LogNormal;
+            for t in 0..time_len {
+                if is_miss(t) {
+                    continue;
+                }
+                let val = if is_ln { y_ln[t] } else { y_real[t] };
+                for s in 0..states {
+                    let g = gamma_at(adjoint, t, s);
+                    if g == 0.0 {
+                        continue;
+                    }
+                    let z = (val - c0[s]) / c1[s];
+                    if z != 0.0 {
+                        params[0].add_grad(s, g * (z / c1[s]), g_theta);
+                    }
+                    params[1].add_grad(s, g * (z * z - 1.0) / c1[s], g_theta);
+                }
+            }
+        }
+        DistFamily::StudentT => {
+            let need_dof = params[0].is_state();
+            let d_norm_buf = &scratch.state_buf;
+            for t in 0..time_len {
+                if is_miss(t) {
+                    continue;
+                }
+                let yt = y_real[t];
+                for s in 0..states {
+                    let g = gamma_at(adjoint, t, s);
+                    if g == 0.0 {
+                        continue;
+                    }
+                    let (nu, mu, sd) = (c0[s], c1[s], c2[s]);
+                    let z = (yt - mu) / sd;
+                    let s_nu = nu.sqrt();
+                    let (d_mu, d_sd, d_kernel_ratio) = if z.abs() > 1e50 * s_nu {
+                        let ratio_t = s_nu / z.abs();
+                        let denom = 1.0 + ratio_t * ratio_t;
+                        let inv_z = 1.0 / z.abs();
+                        let ratio = (1.0 - inv_z * inv_z) / denom;
+                        (((nu + 1.0) / denom) / z / sd, (nu * ratio) / sd, ratio)
+                    } else {
+                        let r = z / s_nu;
+                        let r2 = r * r;
+                        let denom = 1.0 + r2;
+                        let inv_denom = 1.0 / denom;
+                        let r2_over_denom = r2 * inv_denom;
+                        (
+                            (((nu + 1.0) / s_nu) * (r * inv_denom)) / sd,
+                            (nu * r2_over_denom - inv_denom) / sd,
+                            r2_over_denom - inv_denom / nu,
+                        )
+                    };
+                    if need_dof {
+                        let log_kernel = log1p_sq_div(z, nu);
+                        let d_dof = f64::midpoint(d_norm_buf[s], d_kernel_ratio - log_kernel);
+                        params[0].add_grad(s, g * d_dof, g_theta);
+                    }
+                    params[1].add_grad(s, g * d_mu, g_theta);
+                    params[2].add_grad(s, g * d_sd, g_theta);
+                }
+            }
+        }
+        DistFamily::NegBinomial2 => {
+            let need_phi = params[1].is_state();
+            let phi_base = &scratch.state_buf;
+            for t in 0..time_len {
+                if is_miss(t) {
+                    continue;
+                }
+                let yt = y_real[t];
+                for s in 0..states {
+                    let g = gamma_at(adjoint, t, s);
+                    if g == 0.0 {
+                        continue;
+                    }
+                    let (mu, phi) = (c0[s], c1[s]);
+                    let mu_p_phi = mu + phi;
+                    let d_mu = phi * (yt - mu) / (mu * mu_p_phi);
+                    params[0].add_grad(s, g * d_mu, g_theta);
+                    if need_phi {
+                        let d_phi = digamma(yt + phi) + phi_base[s] + 1.0 - (yt + phi) / mu_p_phi;
+                        params[1].add_grad(s, g * d_phi, g_theta);
+                    }
+                }
+            }
+        }
+        DistFamily::NegBinomial2Log => {
+            let need_phi = params[1].is_state();
+            let phi_base = &scratch.state_buf;
+            for t in 0..time_len {
+                if is_miss(t) {
+                    continue;
+                }
+                let yt = y_real[t];
+                for s in 0..states {
+                    let g = gamma_at(adjoint, t, s);
+                    if g == 0.0 {
+                        continue;
+                    }
+                    let (p_mu, phi) = (c0[s], c1[s]);
+                    let d_eta = yt - (yt + phi) * p_mu;
+                    params[0].add_grad(s, g * d_eta, g_theta);
+                    if need_phi {
+                        let d_phi =
+                            digamma(yt + phi) + phi_base[s] + p_mu - (yt / phi) * (1.0 - p_mu);
+                        params[1].add_grad(s, g * d_phi, g_theta);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    Ok(log_z)
+}
+
+/// Evaluates the exact emission log-density table `log_emit[t * states + s]` for FFBS.
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+fn eval_emission_log_table(hmm: &HmmBlock, theta: &[f64]) -> Result<Vec<f64>, String> {
+    let time_len = hmm.time_len;
+    let states = hmm.state_count;
+    let mut log_emit = vec![0.0_f64; time_len * states];
+    match &hmm.emission {
+        HmmEmission::NormalFast { mu, sigma, y } => {
+            for s in 0..states {
+                let sd = sigma.eval(theta, s);
+                let m = mu.eval(theta, s);
+                if !m.is_finite() || sd <= 0.0 || !sd.is_finite() || !(1.0 / sd).is_finite() {
+                    return Err("HMM Normal parameters outside support during FFBS".to_owned());
+                }
+            }
+            for (t, &yt) in y.iter().enumerate().take(time_len) {
+                for s in 0..states {
+                    let m = mu.eval(theta, s);
+                    let sd = sigma.eval(theta, s);
+                    let z = (yt - m) / sd;
+                    log_emit[t * states + s] = -HALF_LN_2PI - sd.ln() - 0.5 * z * z;
+                }
+            }
+        }
+        HmmEmission::General {
+            family,
+            params,
+            vec_param,
+            trials,
+            y_real,
+            y_int,
+            y_const_log,
+            y_ln,
+            is_missing,
+            has_invalid_unmasked_obs,
+        } => {
+            if *has_invalid_unmasked_obs {
+                return Err("HMM observations lie outside support during FFBS".to_owned());
+            }
+            let mask = is_missing.as_deref();
+            let is_miss = |t: usize| mask.is_some_and(|m| m[t]);
+            match *family {
+                DistFamily::Poisson => {
+                    for s in 0..states {
+                        let lam = params[0].eval(theta, s);
+                        if lam <= 0.0 || !lam.is_finite() {
+                            return Err("Poisson HMM rate outside support during FFBS".to_owned());
+                        }
+                        let log_lam = lam.ln();
+                        for t in 0..time_len {
+                            if !is_miss(t) {
+                                log_emit[t * states + s] =
+                                    y_real[t] * log_lam - lam - y_const_log[t];
+                            }
+                        }
+                    }
+                }
+                DistFamily::PoissonLog => {
+                    for s in 0..states {
+                        let eta = params[0].eval(theta, s);
+                        if !eta.is_finite() {
+                            return Err("PoissonLog HMM log_rate non-finite during FFBS".to_owned());
+                        }
+                        let exp_eta = eta.exp();
+                        for t in 0..time_len {
+                            if !is_miss(t) {
+                                log_emit[t * states + s] =
+                                    y_real[t] * eta - exp_eta - y_const_log[t];
+                            }
+                        }
+                    }
+                }
+                DistFamily::Categorical => {
+                    let vp = vec_param.as_ref().expect("categorical vec_param");
+                    for s in 0..states {
+                        let row = vp.row(theta, s);
+                        let sum: f64 = row.iter().sum();
+                        if row.iter().any(|&p| p <= 0.0 || !p.is_finite())
+                            || (sum - 1.0).abs() > 1e-6
+                        {
+                            return Err(
+                                "Categorical HMM probs outside simplex during FFBS".to_owned()
+                            );
+                        }
+                        for t in 0..time_len {
+                            if !is_miss(t) {
+                                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                                let k = y_int[t] as usize;
+                                log_emit[t * states + s] = row[k].ln();
+                            }
+                        }
+                    }
+                }
+                DistFamily::CategoricalLogit => {
+                    let vp = vec_param.as_ref().expect("categorical_logit vec_param");
+                    for s in 0..states {
+                        let row = vp.row(theta, s);
+                        if row.iter().any(|&v| !v.is_finite()) {
+                            return Err(
+                                "CategoricalLogit HMM logits non-finite during FFBS".to_owned()
+                            );
+                        }
+                        let lse = log_sum_exp(row);
+                        if !lse.is_finite() {
+                            return Err(
+                                "CategoricalLogit HMM lse non-finite during FFBS".to_owned()
+                            );
+                        }
+                        for t in 0..time_len {
+                            if !is_miss(t) {
+                                #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                                let k = y_int[t] as usize;
+                                log_emit[t * states + s] = row[k] - lse;
+                            }
+                        }
+                    }
+                }
+                DistFamily::Bernoulli => {
+                    for s in 0..states {
+                        let p = params[0].eval(theta, s);
+                        if p <= 0.0 || p >= 1.0 || !p.is_finite() {
+                            return Err("Bernoulli HMM p outside (0, 1) during FFBS".to_owned());
+                        }
+                        let lp1 = p.ln();
+                        let lp0 = (-p).ln_1p();
+                        for t in 0..time_len {
+                            if !is_miss(t) {
+                                log_emit[t * states + s] = if (y_real[t] - 1.0).abs() < 1e-12 {
+                                    lp1
+                                } else {
+                                    lp0
+                                };
+                            }
+                        }
+                    }
+                }
+                DistFamily::BernoulliLogit => {
+                    for s in 0..states {
+                        let eta = params[0].eval(theta, s);
+                        if !eta.is_finite() {
+                            return Err("BernoulliLogit HMM eta non-finite during FFBS".to_owned());
+                        }
+                        let lp1 = -softplus(-eta);
+                        let lp0 = -softplus(eta);
+                        for t in 0..time_len {
+                            if !is_miss(t) {
+                                log_emit[t * states + s] = if (y_real[t] - 1.0).abs() < 1e-12 {
+                                    lp1
+                                } else {
+                                    lp0
+                                };
+                            }
+                        }
+                    }
+                }
+                DistFamily::Binomial => {
+                    let tr = trials.as_ref().expect("binomial trials");
+                    for s in 0..states {
+                        let p = params[0].eval(theta, s);
+                        if p <= 0.0 || p >= 1.0 || !p.is_finite() {
+                            return Err("Binomial HMM p outside (0, 1) during FFBS".to_owned());
+                        }
+                        let lp1 = p.ln();
+                        let lp0 = (-p).ln_1p();
+                        for t in 0..time_len {
+                            if !is_miss(t) {
+                                let yt = y_real[t];
+                                let nmy = tr.eval(t) - yt;
+                                log_emit[t * states + s] = y_const_log[t] + yt * lp1 + nmy * lp0;
+                            }
+                        }
+                    }
+                }
+                DistFamily::BinomialLogit => {
+                    let tr = trials.as_ref().expect("binomial_logit trials");
+                    for s in 0..states {
+                        let eta = params[0].eval(theta, s);
+                        if !eta.is_finite() {
+                            return Err("BinomialLogit HMM eta non-finite during FFBS".to_owned());
+                        }
+                        let lp1 = -softplus(-eta);
+                        let lp0 = -softplus(eta);
+                        for t in 0..time_len {
+                            if !is_miss(t) {
+                                let yt = y_real[t];
+                                let nmy = tr.eval(t) - yt;
+                                log_emit[t * states + s] = y_const_log[t] + yt * lp1 + nmy * lp0;
+                            }
+                        }
+                    }
+                }
+                DistFamily::Exponential => {
+                    for s in 0..states {
+                        let rate = params[0].eval(theta, s);
+                        if rate <= 0.0 || !rate.is_finite() {
+                            return Err(
+                                "Exponential HMM rate outside support during FFBS".to_owned()
+                            );
+                        }
+                        let log_r = rate.ln();
+                        for t in 0..time_len {
+                            if !is_miss(t) {
+                                log_emit[t * states + s] = log_r - rate * y_real[t];
+                            }
+                        }
+                    }
+                }
+                DistFamily::Gamma => {
+                    for s in 0..states {
+                        let a = params[0].eval(theta, s);
+                        let b = params[1].eval(theta, s);
+                        if a <= 0.0 || b <= 0.0 || !a.is_finite() || !b.is_finite() {
+                            return Err("Gamma HMM params outside support during FFBS".to_owned());
+                        }
+                        let norm = a * b.ln() - lgamma(a);
+                        for t in 0..time_len {
+                            if !is_miss(t) {
+                                log_emit[t * states + s] =
+                                    norm + (a - 1.0) * y_ln[t] - b * y_real[t];
+                            }
+                        }
+                    }
+                }
+                DistFamily::Normal | DistFamily::LogNormal => {
+                    let is_ln = *family == DistFamily::LogNormal;
+                    for s in 0..states {
+                        let mu = params[0].eval(theta, s);
+                        let sd = params[1].eval(theta, s);
+                        if !mu.is_finite()
+                            || sd <= 0.0
+                            || !sd.is_finite()
+                            || !(1.0 / sd).is_finite()
+                        {
+                            return Err("Normal/LogNormal HMM params outside support during FFBS"
+                                .to_owned());
+                        }
+                        let norm = -HALF_LN_2PI - sd.ln();
+                        for t in 0..time_len {
+                            if !is_miss(t) {
+                                let val = if is_ln { y_ln[t] } else { y_real[t] };
+                                let jac = if is_ln { -val } else { 0.0 };
+                                let z = (val - mu) / sd;
+                                log_emit[t * states + s] = jac + norm - 0.5 * z * z;
+                            }
+                        }
+                    }
+                }
+                DistFamily::StudentT => {
+                    for s in 0..states {
+                        let nu = params[0].eval(theta, s);
+                        let mu = params[1].eval(theta, s);
+                        let sd = params[2].eval(theta, s);
+                        if nu <= 0.0
+                            || sd <= 0.0
+                            || !nu.is_finite()
+                            || !mu.is_finite()
+                            || !sd.is_finite()
+                        {
+                            return Err(
+                                "StudentT HMM params outside support during FFBS".to_owned()
+                            );
+                        }
+                        let half_p1 = f64::midpoint(nu, 1.0);
+                        let norm = lgamma(half_p1)
+                            - lgamma(0.5 * nu)
+                            - f64::midpoint(nu.ln(), LN_PI)
+                            - sd.ln();
+                        for t in 0..time_len {
+                            if !is_miss(t) {
+                                let z = (y_real[t] - mu) / sd;
+                                log_emit[t * states + s] = norm - half_p1 * log1p_sq_div(z, nu);
+                            }
+                        }
+                    }
+                }
+                DistFamily::NegBinomial2 => {
+                    for s in 0..states {
+                        let mu = params[0].eval(theta, s);
+                        let phi = params[1].eval(theta, s);
+                        if mu <= 0.0 || phi <= 0.0 || !mu.is_finite() || !phi.is_finite() {
+                            return Err(
+                                "NegBinomial2 HMM params outside support during FFBS".to_owned()
+                            );
+                        }
+                        let log_denom = (mu + phi).ln();
+                        let mu_term = mu.ln() - log_denom;
+                        let phi_term = phi * (phi.ln() - log_denom) - lgamma(phi);
+                        for t in 0..time_len {
+                            if !is_miss(t) {
+                                let yt = y_real[t];
+                                log_emit[t * states + s] =
+                                    lgamma(yt + phi) - y_const_log[t] + phi_term + yt * mu_term;
+                            }
+                        }
+                    }
+                }
+                DistFamily::NegBinomial2Log => {
+                    for s in 0..states {
+                        let eta = params[0].eval(theta, s);
+                        let phi = params[1].eval(theta, s);
+                        if !eta.is_finite() || phi <= 0.0 || !phi.is_finite() {
+                            return Err(
+                                "NegBinomial2Log HMM params outside support during FFBS".to_owned()
+                            );
+                        }
+                        let log_phi = phi.ln();
+                        let log_denom = log_sum_exp(&[eta, log_phi]);
+                        let eta_term = eta - log_denom;
+                        let phi_term = phi * (log_phi - log_denom) - lgamma(phi);
+                        for t in 0..time_len {
+                            if !is_miss(t) {
+                                let yt = y_real[t];
+                                log_emit[t * states + s] =
+                                    lgamma(yt + phi) - y_const_log[t] + phi_term + yt * eta_term;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "unsupported HMM emission family `{}` during FFBS",
+                        family.as_str()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(log_emit)
+}
+
+fn validate_hmm_pi_trans(hmm: &HmmBlock, theta: &[f64]) -> Option<(Vec<f64>, Vec<f64>)> {
+    let states = hmm.state_count;
+    let mut log_pi = Vec::with_capacity(states);
+    for state_idx in 0..states {
+        let prob = theta[hmm.pi_offset + state_idx];
+        if prob <= 0.0 || !prob.is_finite() {
+            return None;
+        }
+        log_pi.push(prob.ln());
+    }
+    let mut log_trans = Vec::with_capacity(states * states);
+    for entry in 0..(states * states) {
+        let prob = theta[hmm.trans_offset + entry];
+        if prob <= 0.0 || !prob.is_finite() {
+            return None;
+        }
+        log_trans.push(prob.ln());
+    }
+    Some((log_pi, log_trans))
 }
 
 fn sample_categorical_log_probs(log_probs: &[f64], rng: &mut Substream) -> Result<usize, String> {
@@ -518,8 +2408,9 @@ pub(super) fn ffbs_sample_with_scratch(
     if time_len == 0 {
         return Ok(());
     }
-    let (log_pi, log_trans) = validate_hmm_params(hmm, theta)
+    let (log_pi, log_trans) = validate_hmm_pi_trans(hmm, theta)
         .ok_or_else(|| "HMM parameters lie outside support during FFBS".to_owned())?;
+    let log_emit = eval_emission_log_table(hmm, theta)?;
 
     alpha_buf.clear();
     alpha_buf.resize(time_len * states, f64::NEG_INFINITY);
@@ -527,26 +2418,18 @@ pub(super) fn ffbs_sample_with_scratch(
     scratch.resize(states, 0.0_f64);
 
     for state_idx in 0..states {
-        let mu = theta[hmm.mu_offset + state_idx];
-        let sd = hmm.sigma.eval(theta, state_idx);
-        let z = (hmm.y[0] - mu) / sd;
-        alpha_buf[state_idx] = log_pi[state_idx] - HALF_LN_2PI - sd.ln() - 0.5 * z * z;
+        alpha_buf[state_idx] = log_pi[state_idx] + log_emit[state_idx];
     }
 
     for step in 1..time_len {
         let prev_off = (step - 1) * states;
         let curr_off = step * states;
-        let obs_val = hmm.y[step];
         for next_s in 0..states {
             for prev_s in 0..states {
                 scratch[prev_s] =
                     alpha_buf[prev_off + prev_s] + log_trans[prev_s * states + next_s];
             }
-            let lse = log_sum_exp(scratch);
-            let mu = theta[hmm.mu_offset + next_s];
-            let sd = hmm.sigma.eval(theta, next_s);
-            let z = (obs_val - mu) / sd;
-            alpha_buf[curr_off + next_s] = lse - HALF_LN_2PI - sd.ln() - 0.5 * z * z;
+            alpha_buf[curr_off + next_s] = log_sum_exp(scratch) + log_emit[curr_off + next_s];
         }
     }
 
@@ -569,28 +2452,22 @@ pub(super) fn ffbs_sample_with_scratch(
 }
 
 /// Exact single-sweep `O(T * S^2)` marginalized leave-one-out deletion log-likelihoods
-/// `log p(y_t | y_{-t}, theta)` for a 1D Gaussian-emission HMM.
+/// `log p(y_t | y_{-t}, theta)` for an arbitrary emission log-density table `log_emit[t * S + s]`.
 ///
 /// Implements the identity proved in `NumenomicsPPL.hmm_deletion_loo_identity` and
-/// `NumenomicsPPL.hmm_deletion_state_marginal`:
-/// ```text
-/// log p(z_t = s | y_{-t}, theta) = alpha_pred[t, s] + beta[t, s] - lse_{s'}(alpha_pred[t, s'] + beta[t, s'])
-/// log p(y_t | y_{-t}, theta)     = lse_s(log p(z_t = s | y_{-t}, theta) + log p(y_t | z_t = s, theta))
-/// ```
-/// Normalizing `alpha_pred[t, s] + beta[t, s]` before adding the local emission log-density
-/// avoids catastrophic cancellation for long sequences.
+/// `NumenomicsPPL.hmm_deletion_state_marginal`. Masked time steps (`is_missing[t] == true`) are
+/// excluded from the output vector (matching `PointwiseLogLik`).
 ///
 /// # Errors
-/// Returns an error string if dimensions mismatch, parameters are non-finite or outside
-/// support, or any resulting deletion log-likelihood is non-finite.
+/// Returns an error string if dimensions mismatch, parameters are outside support, or any
+/// resulting deletion log-likelihood is non-finite.
 #[allow(clippy::too_many_lines)]
-pub fn hmm_pointwise_deletion_log_lik(
+pub fn hmm_pointwise_deletion_log_lik_from_emissions(
     pi: &[f64],
     trans: &[f64],
-    mu: &[f64],
-    sigma: &[f64],
-    sigma_per_state: bool,
-    y: &[f64],
+    log_emit: &[f64],
+    time_len: usize,
+    is_missing: Option<&[bool]>,
 ) -> Result<Vec<f64>, String> {
     let states = pi.len();
     if states == 0 {
@@ -603,20 +2480,13 @@ pub fn hmm_pointwise_deletion_log_lik(
             states * states
         ));
     }
-    if mu.len() != states {
+    if log_emit.len() != time_len * states {
         return Err(format!(
-            "HMM emission mean length {} != states ({states})",
-            mu.len()
+            "HMM log_emit length {} != time_len * states ({})",
+            log_emit.len(),
+            time_len * states
         ));
     }
-    let expected_sigma = if sigma_per_state { states } else { 1 };
-    if sigma.len() != expected_sigma {
-        return Err(format!(
-            "HMM emission sigma length {} != expected ({expected_sigma})",
-            sigma.len()
-        ));
-    }
-    let time_len = y.len();
     if time_len == 0 {
         return Ok(Vec::new());
     }
@@ -634,31 +2504,6 @@ pub fn hmm_pointwise_deletion_log_lik(
             return Err("HMM transition probability outside support during deletion LOO".into());
         }
         log_trans.push(prob.ln());
-    }
-    for &m in mu {
-        if !m.is_finite() {
-            return Err("HMM emission mean is non-finite during deletion LOO".into());
-        }
-    }
-    for &sd in sigma {
-        if sd <= 0.0 || !sd.is_finite() || !(1.0 / sd).is_finite() {
-            return Err("HMM emission sigma outside support during deletion LOO".into());
-        }
-    }
-
-    let mut log_emit = vec![0.0_f64; time_len * states];
-    for t in 0..time_len {
-        let yt = y[t];
-        if !yt.is_finite() {
-            return Err(format!(
-                "HMM observation y[{t}] is non-finite during deletion LOO"
-            ));
-        }
-        for s in 0..states {
-            let sd = if sigma_per_state { sigma[s] } else { sigma[0] };
-            let z = (yt - mu[s]) / sd;
-            log_emit[t * states + s] = -HALF_LN_2PI - sd.ln() - 0.5 * z * z;
-        }
     }
 
     let mut alpha_pred = vec![f64::NEG_INFINITY; time_len * states];
@@ -697,6 +2542,9 @@ pub fn hmm_pointwise_deletion_log_lik(
 
     let mut del_ll = Vec::with_capacity(time_len);
     for t in 0..time_len {
+        if is_missing.is_some_and(|m| m[t]) {
+            continue;
+        }
         let off = t * states;
         for s in 0..states {
             scratch[s] = alpha_pred[off + s] + beta[off + s];
@@ -722,6 +2570,102 @@ pub fn hmm_pointwise_deletion_log_lik(
     Ok(del_ll)
 }
 
+/// Exact single-sweep `O(T * S^2)` marginalized leave-one-out deletion log-likelihoods
+/// `log p(y_t | y_{-t}, theta)` for any certified Pass 3 HMM elimination (Normal or non-Normal,
+/// with optional `| mi(mask)`).
+///
+/// # Errors
+/// Returns an error string if data/parameter bindings are missing or invalid.
+pub fn hmm_pointwise_deletion_log_lik_for_elimination(
+    plan: &CompiledPlan,
+    hmm: &HmmMarginalElimination,
+    data: &BoundData,
+    params: &BTreeMap<String, Vec<f64>>,
+) -> Result<Vec<f64>, String> {
+    let mut theta = Vec::new();
+    let mut var_c_offset_map = BTreeMap::new();
+    for v in &plan.post_constrained.state_vars {
+        let vals = params
+            .get(&v.name)
+            .ok_or_else(|| format!("missing HMM parameter `{}` for deletion LOO", v.name))?;
+        var_c_offset_map.insert(v.id, theta.len());
+        theta.extend_from_slice(vals);
+    }
+    let single_plan = CompiledPlan {
+        hmm_marginals: vec![hmm.clone()],
+        ..plan.clone()
+    };
+    let blocks = bind_hmm_blocks(&single_plan, &var_c_offset_map, data)?;
+    let block = &blocks[0];
+    let pi = &theta[block.pi_offset..block.pi_offset + block.state_count];
+    let trans =
+        &theta[block.trans_offset..block.trans_offset + block.state_count * block.state_count];
+    let log_emit = eval_emission_log_table(block, &theta)?;
+    let mask = match &block.emission {
+        HmmEmission::General { is_missing, .. } => is_missing.as_deref(),
+        HmmEmission::NormalFast { .. } => None,
+    };
+    hmm_pointwise_deletion_log_lik_from_emissions(pi, trans, &log_emit, block.time_len, mask)
+}
+
+/// Exact single-sweep `O(T * S^2)` marginalized leave-one-out deletion log-likelihoods
+/// `log p(y_t | y_{-t}, theta)` for a 1D Gaussian-emission HMM.
+///
+/// # Errors
+/// Returns an error string if dimensions mismatch, parameters are non-finite or outside
+/// support, or any resulting deletion log-likelihood is non-finite.
+pub fn hmm_pointwise_deletion_log_lik(
+    pi: &[f64],
+    trans: &[f64],
+    mu: &[f64],
+    sigma: &[f64],
+    sigma_per_state: bool,
+    y: &[f64],
+) -> Result<Vec<f64>, String> {
+    let states = pi.len();
+    if states == 0 {
+        return Err("HMM deletion LOO requires at least one state".to_owned());
+    }
+    if mu.len() != states {
+        return Err(format!(
+            "HMM emission mean length {} != states ({states})",
+            mu.len()
+        ));
+    }
+    let expected_sigma = if sigma_per_state { states } else { 1 };
+    if sigma.len() != expected_sigma {
+        return Err(format!(
+            "HMM emission sigma length {} != expected ({expected_sigma})",
+            sigma.len()
+        ));
+    }
+    for &m in mu {
+        if !m.is_finite() {
+            return Err("HMM emission mean is non-finite during deletion LOO".into());
+        }
+    }
+    for &sd in sigma {
+        if sd <= 0.0 || !sd.is_finite() || !(1.0 / sd).is_finite() {
+            return Err("HMM emission sigma outside support during deletion LOO".into());
+        }
+    }
+    let time_len = y.len();
+    let mut log_emit = vec![0.0_f64; time_len * states];
+    for (t, &yt) in y.iter().enumerate() {
+        if !yt.is_finite() {
+            return Err(format!(
+                "HMM observation y[{t}] is non-finite during deletion LOO"
+            ));
+        }
+        for s in 0..states {
+            let sd = if sigma_per_state { sigma[s] } else { sigma[0] };
+            let z = (yt - mu[s]) / sd;
+            log_emit[t * states + s] = -HALF_LN_2PI - sd.ln() - 0.5 * z * z;
+        }
+    }
+    hmm_pointwise_deletion_log_lik_from_emissions(pi, trans, &log_emit, time_len, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -729,19 +2673,21 @@ mod tests {
 
     fn make_hmm_block(y: Vec<f64>) -> HmmBlock {
         let states = 3;
+        let sweeps = transition_sweeps_normal(states, &y);
         HmmBlock {
             discrete_name: "z".to_owned(),
             time_len: y.len(),
             state_count: states,
             pi_offset: 0,
             trans_offset: states,
-            mu_offset: states + states * states,
-            sigma: HmmSigmaRef::Data {
-                values: vec![1.0],
-                per_state: false,
+            emission: HmmEmission::NormalFast {
+                mu: HmmParamRef::StatePerState {
+                    offset: states + states * states,
+                },
+                sigma: HmmParamRef::DataScalar(1.0),
+                y,
             },
-            sweeps: transition_sweeps(states, &y),
-            y,
+            sweeps,
         }
     }
 

@@ -31,7 +31,7 @@ pub use dynamic_block::{
     RULE_DYNAMIC_BLOCK_MARGINAL, eliminate_dynamic_block,
 };
 pub use fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
-pub use hmm_marginal::{HmmMarginalElimination, eliminate_hmm_marginal};
+pub use hmm_marginal::{HmmEmissionArgSpec, HmmMarginalElimination, eliminate_hmm_marginal};
 pub use logquad::{BlockDiagElimination, derive_bijectors, eliminate_block_diag_logquad};
 pub use logquad_multi_obs::{
     MultiObsBlockDiagElimination, MultiObsFactor, eliminate_multi_obs_block_diag_logquad,
@@ -45,20 +45,20 @@ pub use non_center::{NonCenterRewrite, non_center_one, non_center_one_with_reser
 pub use numenomics_cert::{
     CertError, CertWitness, DenseGpWitness, DynamicBlockLinearTermWitness, DynamicBlockMarkovPrior,
     DynamicBlockObsWitness, DynamicBlockTermAccess, DynamicBlockVarWitness, DynamicBlockWitness,
-    FpRewriteRule, FpRewriteSite, FpStabilizeWitness, HmmMarginalWitness, KERNEL_DENSE_GP_MARGINAL,
-    KERNEL_DENSE_GP_MATHERON, KERNEL_DYNAMIC_BLOCK_MARGINAL, KERNEL_DYNAMIC_BLOCK_RECONSTRUCT,
-    KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR, KERNEL_LOGQUAD_MULTI_OBS_COND_PREC,
-    KERNEL_LOGQUAD_MULTI_OBS_MARGINAL, LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness,
-    LogQuadMultiObsBlockDiagWitness, LogQuadNonCenteredBlockDiagMvWitness,
-    LogQuadNonCenteredBlockDiagWitness, MultiObsFactorWitness, NonCenterWitness,
-    NonCenteredMvTermWitness, ObsIndexSpec, RULE_FP_STABILIZE, RULE_HMM_MARGINAL,
-    RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
-    RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate,
-    THEOREM_DENSE_GP_MARGINAL, THEOREM_DYNAMIC_BLOCK_MARGINAL, THEOREM_FP_STABILIZE,
-    THEOREM_HMM_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV,
-    THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG,
-    THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER, dense_gp_positivity_obligation,
-    emit_dense_gp_positivity_cert, verify_certificate,
+    FpRewriteRule, FpRewriteSite, FpStabilizeWitness, HmmEmissionArg, HmmMarginalWitness,
+    KERNEL_DENSE_GP_MARGINAL, KERNEL_DENSE_GP_MATHERON, KERNEL_DYNAMIC_BLOCK_MARGINAL,
+    KERNEL_DYNAMIC_BLOCK_RECONSTRUCT, KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR,
+    KERNEL_LOGQUAD_MULTI_OBS_COND_PREC, KERNEL_LOGQUAD_MULTI_OBS_MARGINAL,
+    LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness, LogQuadMultiObsBlockDiagWitness,
+    LogQuadNonCenteredBlockDiagMvWitness, LogQuadNonCenteredBlockDiagWitness,
+    MultiObsFactorWitness, NonCenterWitness, NonCenteredMvTermWitness, ObsIndexSpec,
+    RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
+    RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV,
+    RULE_NON_CENTER, RewriteCertificate, THEOREM_DENSE_GP_MARGINAL, THEOREM_DYNAMIC_BLOCK_MARGINAL,
+    THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG,
+    THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
+    THEOREM_LOGQUAD_NC_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
+    dense_gp_positivity_obligation, emit_dense_gp_positivity_cert, verify_certificate,
 };
 pub use plan::{
     CompileOptions, CompiledPlan, CoordinateSpace, PassError, PlanCertificateStep,
@@ -67,6 +67,7 @@ pub use plan::{
 pub use runtime::{
     BoundData, FlatReconstructPlan, FlatUncSource, PASS5_AUX_FACT_PREFIX, Pass4CollapsedCore1D,
     Pass4CollapsedGroup, Pass4CollapsedMu, Pass4ScalePrior1D, ReconstructScratch, ReducedEvaluator,
-    ReducedPosterior, ReducedScratch, hmm_pointwise_deletion_log_lik, pass5_auxiliary_names,
-    reconstruction_seed,
+    ReducedPosterior, ReducedScratch, hmm_pointwise_deletion_log_lik,
+    hmm_pointwise_deletion_log_lik_for_elimination, hmm_pointwise_deletion_log_lik_from_emissions,
+    pass5_auxiliary_names, reconstruction_seed,
 };

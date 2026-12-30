@@ -610,23 +610,25 @@ fn gap2a_hmm_rejects_forged_marginal_factor() {
     // 4. Wrong kernel name -> rejected.
     {
         let mut forged = post.clone();
-        let args = [
-            w.init_probs_var,
-            w.trans_var,
-            w.emission_mu_var,
-            w.emission_sigma_var,
-            w.obs_var,
-        ]
-        .map(|vid| {
-            forged.exprs.push(
-                ExprKind::Atom {
-                    atom: Atom::Ref(vid),
-                    dims: Vec::new(),
-                },
-                SourceSpan::SYNTHETIC,
-            )
-        })
-        .to_vec();
+        let mut arg_vars = vec![w.init_probs_var, w.trans_var];
+        arg_vars.extend(
+            w.emission_args
+                .iter()
+                .filter_map(numenomics_passes::HmmEmissionArg::var),
+        );
+        arg_vars.push(w.obs_var);
+        let args = arg_vars
+            .into_iter()
+            .map(|vid| {
+                forged.exprs.push(
+                    ExprKind::Atom {
+                        atom: Atom::Ref(vid),
+                        dims: Vec::new(),
+                    },
+                    SourceSpan::SYNTHETIC,
+                )
+            })
+            .collect();
         let bad_call = forged.exprs.push(
             ExprKind::Call {
                 kernel: KernelId::new("forged.hmm_marginal"),
@@ -657,23 +659,25 @@ fn gap2a_hmm_rejects_forged_marginal_factor() {
     // 5. Wrong/swapped witness args (wrong obs_var in call) -> rejected.
     {
         let mut forged = post.clone();
-        let args = [
-            w.init_probs_var,
-            w.trans_var,
-            w.emission_mu_var,
-            w.emission_sigma_var,
-            y_alt_var,
-        ]
-        .map(|vid| {
-            forged.exprs.push(
-                ExprKind::Atom {
-                    atom: Atom::Ref(vid),
-                    dims: Vec::new(),
-                },
-                SourceSpan::SYNTHETIC,
-            )
-        })
-        .to_vec();
+        let mut arg_vars = vec![w.init_probs_var, w.trans_var];
+        arg_vars.extend(
+            w.emission_args
+                .iter()
+                .filter_map(numenomics_passes::HmmEmissionArg::var),
+        );
+        arg_vars.push(y_alt_var);
+        let args = arg_vars
+            .into_iter()
+            .map(|vid| {
+                forged.exprs.push(
+                    ExprKind::Atom {
+                        atom: Atom::Ref(vid),
+                        dims: Vec::new(),
+                    },
+                    SourceSpan::SYNTHETIC,
+                )
+            })
+            .collect();
         let bad_call = forged.exprs.push(
             ExprKind::Call {
                 kernel: KernelId::new(RULE_HMM_MARGINAL),
@@ -704,23 +708,25 @@ fn gap2a_hmm_rejects_forged_marginal_factor() {
     // 6. Forged witness claiming `obs_var = y_alt` (with matching call & scope) -> rejected against emission factor!
     {
         let mut forged = post.clone();
-        let args = [
-            w.init_probs_var,
-            w.trans_var,
-            w.emission_mu_var,
-            w.emission_sigma_var,
-            y_alt_var,
-        ]
-        .map(|vid| {
-            forged.exprs.push(
-                ExprKind::Atom {
-                    atom: Atom::Ref(vid),
-                    dims: Vec::new(),
-                },
-                SourceSpan::SYNTHETIC,
-            )
-        })
-        .to_vec();
+        let mut arg_vars = vec![w.init_probs_var, w.trans_var];
+        arg_vars.extend(
+            w.emission_args
+                .iter()
+                .filter_map(numenomics_passes::HmmEmissionArg::var),
+        );
+        arg_vars.push(y_alt_var);
+        let args = arg_vars
+            .iter()
+            .map(|&vid| {
+                forged.exprs.push(
+                    ExprKind::Atom {
+                        atom: Atom::Ref(vid),
+                        dims: Vec::new(),
+                    },
+                    SourceSpan::SYNTHETIC,
+                )
+            })
+            .collect();
         let alt_call = forged.exprs.push(
             ExprKind::Call {
                 kernel: KernelId::new(RULE_HMM_MARGINAL),
@@ -728,13 +734,7 @@ fn gap2a_hmm_rejects_forged_marginal_factor() {
             },
             SourceSpan::SYNTHETIC,
         );
-        let mut alt_scope = vec![
-            w.init_probs_var,
-            w.trans_var,
-            w.emission_mu_var,
-            w.emission_sigma_var,
-            y_alt_var,
-        ];
+        let mut alt_scope = arg_vars;
         alt_scope.sort_unstable();
         alt_scope.dedup();
         let mf = forged
@@ -1311,11 +1311,25 @@ fn gap4_hmm_wrapper_tampering_rejected_by_replay_and_bind() {
         assert!(ReducedPosterior::bind(bad, &bound).is_err());
     }
 
-    // 3. Flipped `emission_sigma_per_state` flag -> rejected!
+    // 3. Flipped `emission_args[1]` PerState <-> Scalar on wrapper -> rejected!
     {
         let mut bad = plan.clone();
-        bad.hmm_marginals[0].emission_sigma_per_state =
-            !bad.hmm_marginals[0].emission_sigma_per_state;
+        let flipped = match &bad.hmm_marginals[0].emission_args[1] {
+            numenomics_passes::HmmEmissionArgSpec::PerState { var, name } => {
+                numenomics_passes::HmmEmissionArgSpec::Scalar {
+                    var: *var,
+                    name: name.clone(),
+                }
+            }
+            numenomics_passes::HmmEmissionArgSpec::Scalar { var, name } => {
+                numenomics_passes::HmmEmissionArgSpec::PerState {
+                    var: *var,
+                    name: name.clone(),
+                }
+            }
+            other => panic!("expected scalar/per-state sigma arg, got {other:?}"),
+        };
+        bad.hmm_marginals[0].emission_args[1] = flipped;
         assert!(matches!(
             bad.replay_certificates(),
             Err(CertError::InvalidHmmMarginal(_))
@@ -1323,11 +1337,15 @@ fn gap4_hmm_wrapper_tampering_rejected_by_replay_and_bind() {
         assert!(ReducedPosterior::bind(bad, &bound).is_err());
     }
 
-    // 4. Swapped `init_probs_var` and `emission_mu_var` on wrapper -> rejected!
+    // 4. Swapped `init_probs_var` and first emission arg var on wrapper -> rejected!
     {
         let mut bad = plan.clone();
         let hmm = &mut bad.hmm_marginals[0];
-        std::mem::swap(&mut hmm.init_probs_var, &mut hmm.emission_mu_var);
+        if let numenomics_passes::HmmEmissionArgSpec::PerState { ref mut var, .. } =
+            hmm.emission_args[0]
+        {
+            std::mem::swap(&mut hmm.init_probs_var, var);
+        }
         assert!(matches!(
             bad.replay_certificates(),
             Err(CertError::InvalidHmmMarginal(_))

@@ -1246,7 +1246,11 @@ fn is_lag_one_gather(
         && is_int_or_real_const(d, args[1], 1)
 }
 
-fn is_strictly_data_mask_dynamic(d: &Density<Constrained>, expr: ExprId, obs_plate: DimId) -> bool {
+pub(crate) fn is_strictly_data_mask_dynamic(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    obs_plate: DimId,
+) -> bool {
     fn is_data_only(
         d: &Density<Constrained>,
         expr: ExprId,
