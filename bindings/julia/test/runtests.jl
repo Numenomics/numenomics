@@ -98,7 +98,9 @@ LogDensityProblems.logdensity_and_gradient(::_StdNormalOracle, θ) = (-0.5 * sum
 
     casc = run_cascade(oracle; n_chains = 2, n_warmup = 60, n_draws = 40, seed = 13, request_evidence = true)
     @test casc.result isa NumenomicsResultHandle
-    @test haskey(casc.summary, "route")
+    @test casc.summary["route"] == "Cascade"
+    @test haskey(casc.summary, "kernel")
+    @test haskey(casc.summary, "n_divergent")
     @test haskey(casc.summary, "log_evidence")
     @test haskey(casc.summary, "log_z_se")
     @test haskey(casc.summary, "log_z_reliability")
@@ -109,7 +111,33 @@ LogDensityProblems.logdensity_and_gradient(::_StdNormalOracle, θ) = (-0.5 * sum
     close(casc_view)
     close(casc.result)
 
+    # MAMS route omits HMC/NUTS-only fields (`kernel`, `n_divergent`, `log_z_se`, `log_z_reliability`)
+    mams = run_cascade(
+        oracle;
+        n_chains = 2,
+        n_warmup = 40,
+        n_draws = 30,
+        seed = 17,
+        mode_flags = NUMENOMICS_CASCADE_FLAG_MAMS,
+    )
+    @test mams.summary["route"] == "MicrocanonicalMams"
+    @test mams.summary["log_evidence"] === nothing
+    @test !haskey(mams.summary, "kernel")
+    @test !haskey(mams.summary, "n_divergent")
+    @test !haskey(mams.summary, "log_z_reliability")
+    close(mams.result)
     close(oracle)
+
+    # Explicit non-existent ENV["NUMENOMICS_FFI_LIB"] raises a clear error
+    saved_lib = Numenomics.libnumenomics()
+    try
+        set_library_path!("")
+        withenv("NUMENOMICS_FFI_LIB" => "/nonexistent/path/to/libnumenomics_ffi.so") do
+            @test_throws ErrorException Numenomics.libnumenomics()
+        end
+    finally
+        set_library_path!(saved_lib)
+    end
 end
 
 # ============================================================================

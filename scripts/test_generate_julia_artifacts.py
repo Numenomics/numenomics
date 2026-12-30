@@ -150,16 +150,81 @@ class GenerateJuliaArtifactsTests(unittest.TestCase):
             "aarch64-unknown-linux-gnu",
         )
 
-    def test_path_traversal_rejected(self) -> None:
+    def test_unsafe_tar_member_paths_rejected(self) -> None:
+        bad_names = [
+            "../escape.txt",
+            "foo/../../escape.txt",
+            "foo\\..\\..\\escape.txt",
+            "/etc/passwd",
+            "\\windows\\system32\\evil.dll",
+            "C:/evil.dll",
+            "C:\\evil.dll",
+            "./C:/evil.dll",
+        ]
+        for bad_name in bad_names:
+            with self.subTest(bad_name=bad_name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    bad_tar = pathlib.Path(tmp) / "bad.tar.gz"
+                    with tarfile.open(bad_tar, "w:gz") as tf:
+                        info = tarfile.TarInfo(name=bad_name)
+                        info.size = 3
+                        tf.addfile(info, io.BytesIO(b"bad"))
+                    with self.assertRaises(ValueError):
+                        gja.git_tree_sha1_from_tarball(bad_tar)
+
+    def test_unsafe_symlink_targets_rejected_and_safe_relative_accepted(self) -> None:
+        unsafe_targets = [
+            "",
+            "/etc/passwd",
+            "\\windows\\win.ini",
+            "C:/Windows/win.ini",
+            "C:\\Windows\\win.ini",
+            "../../escape",
+            "../escape",
+        ]
+        for target in unsafe_targets:
+            with self.subTest(target=target):
+                with tempfile.TemporaryDirectory() as tmp:
+                    bad_tar = pathlib.Path(tmp) / "bad_sym.tar.gz"
+                    with tarfile.open(bad_tar, "w:gz") as tf:
+                        sym = tarfile.TarInfo(name="link")
+                        sym.type = tarfile.SYMTYPE
+                        sym.linkname = target
+                        tf.addfile(sym)
+                    with self.assertRaises(ValueError):
+                        gja.git_tree_sha1_from_tarball(bad_tar)
+
+        # Safe relative symlink inside a subdirectory pointing up to sibling in archive root
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            bad_tar = root / "bad.tar.gz"
-            with tarfile.open(bad_tar, "w:gz") as tf:
-                info = tarfile.TarInfo(name="../escape.txt")
-                info.size = 3
-                tf.addfile(info, io.BytesIO(b"bad"))
-            with self.assertRaises(ValueError):
-                gja.git_tree_sha1_from_tarball(bad_tar)
+            ok_tar = root / "ok_sym.tar.gz"
+            with tarfile.open(ok_tar, "w:gz", format=tarfile.PAX_FORMAT) as tf:
+                finfo = tarfile.TarInfo(name="target.txt")
+                finfo.size = 2
+                finfo.mode = 0o644
+                tf.addfile(finfo, io.BytesIO(b"ok"))
+                sym = tarfile.TarInfo(name="sub/link")
+                sym.type = tarfile.SYMTYPE
+                sym.linkname = "../target.txt"
+                tf.addfile(sym)
+            self.assertEqual(
+                gja.git_tree_sha1_from_tarball(ok_tar),
+                _git_hash_tree(ok_tar, root / "git_ok_sym"),
+            )
+
+    def test_invalid_lib_names_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            lib = root / "libnumenomics_ffi.so"
+            lib.write_bytes(b"ffi")
+            lic = root / "LICENSE"
+            lic.write_text("Apache-2.0\n", encoding="utf-8")
+            out = root / "out.tar.gz"
+
+            for bad in ["", ".", "..", "sub/lib.so", "sub\\lib.so", "../lib.so", "C:lib.dll", "LICENSE"]:
+                with self.subTest(lib_name=bad):
+                    with self.assertRaises(ValueError):
+                        gja.package_ffi_tarball(lib, lic, out, lib_name=bad)
 
 
 if __name__ == "__main__":

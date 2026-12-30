@@ -61,18 +61,88 @@ def git_blob_sha1(data: bytes) -> bytes:
     return hashlib.sha1(header + data).digest()
 
 
+def _has_windows_drive_prefix(path: str) -> bool:
+    return len(path) >= 2 and path[0].isalpha() and path[1] == ":"
+
+
 def _normalize_tar_path(name: str) -> list[str]:
-    """Normalize a tar member path into validated relative path components."""
+    """Validate and normalize a relative tar member path into components.
+
+    Rejects NUL bytes, absolute paths (leading `/` or `\\`), Windows drive
+    prefixes (`C:...`), and any `..` traversal component.
+    """
+    if "\x00" in name:
+        raise ValueError(f"Tarball member path contains NUL byte: {name!r}")
+    if name.startswith(("/", "\\")):
+        raise ValueError(f"Absolute tarball member path is not allowed: {name!r}")
+    if _has_windows_drive_prefix(name):
+        raise ValueError(f"Drive-qualified tarball member path is not allowed: {name!r}")
+
     cleaned = name.replace("\\", "/")
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
-    cleaned = cleaned.lstrip("/")
     if not cleaned or cleaned == ".":
         return []
+    if cleaned.startswith("/"):
+        raise ValueError(f"Absolute tarball member path is not allowed: {name!r}")
+    if _has_windows_drive_prefix(cleaned):
+        raise ValueError(f"Drive-qualified tarball member path is not allowed: {name!r}")
+
     parts = [p for p in cleaned.split("/") if p and p != "."]
-    if any(p == ".." for p in parts):
-        raise ValueError(f"Tarball member escapes archive root: {name!r}")
+    for part in parts:
+        if part == ".." or _has_windows_drive_prefix(part):
+            raise ValueError(f"Tarball member escapes archive root: {name!r}")
     return parts
+
+
+def _validate_symlink_target(member_parts: list[str], linkname: str) -> None:
+    """Ensure a tar symlink target is relative and never escapes the archive root."""
+    if not linkname or "\x00" in linkname:
+        raise ValueError(
+            f"Symlink {'/'.join(member_parts)!r} has invalid target {linkname!r}"
+        )
+    if linkname.startswith(("/", "\\")):
+        raise ValueError(
+            f"Symlink {'/'.join(member_parts)!r} has absolute target {linkname!r}"
+        )
+    if _has_windows_drive_prefix(linkname):
+        raise ValueError(
+            f"Symlink {'/'.join(member_parts)!r} has drive-qualified target {linkname!r}"
+        )
+
+    depth = len(member_parts) - 1
+    for part in linkname.replace("\\", "/").split("/"):
+        if not part or part == ".":
+            continue
+        if _has_windows_drive_prefix(part):
+            raise ValueError(
+                f"Symlink {'/'.join(member_parts)!r} has drive-qualified target {linkname!r}"
+            )
+        if part == "..":
+            depth -= 1
+            if depth < 0:
+                raise ValueError(
+                    f"Symlink {'/'.join(member_parts)!r} target {linkname!r} escapes archive root"
+                )
+        else:
+            depth += 1
+
+
+def _validate_lib_name(lib_name: str) -> str:
+    """Validate that `lib_name` is a plain non-empty basename (no separators, traversal, or LICENSE)."""
+    if (
+        not lib_name
+        or lib_name in {".", ".."}
+        or "/" in lib_name
+        or "\\" in lib_name
+        or "\x00" in lib_name
+        or ".." in lib_name
+        or _has_windows_drive_prefix(lib_name)
+    ):
+        raise ValueError(f"Invalid --lib-name (must be a plain basename): {lib_name!r}")
+    if lib_name == "LICENSE":
+        raise ValueError("Invalid --lib-name: cannot be 'LICENSE'")
+    return lib_name
 
 
 def _hash_git_tree(tree: dict[str, Any]) -> bytes:
@@ -132,6 +202,7 @@ def git_tree_sha1_from_tarball(tarball_path: pathlib.Path) -> str:
             if member.isdir():
                 continue
             if member.issym():
+                _validate_symlink_target(parts, member.linkname)
                 digest = git_blob_sha1(member.linkname.encode("utf-8"))
                 _insert(parts, ("120000", digest))
             elif member.islnk():
@@ -168,7 +239,7 @@ def package_ffi_tarball(
     if not license_path.is_file():
         raise FileNotFoundError(f"LICENSE file not found: {license_path}")
 
-    dest_lib_name = lib_name or lib_path.name
+    dest_lib_name = _validate_lib_name(lib_path.name if lib_name is None else lib_name)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     members = sorted(
