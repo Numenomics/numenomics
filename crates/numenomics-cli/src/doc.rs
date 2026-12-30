@@ -27,7 +27,7 @@ theorems replayed on every compile.
 Available topics:
   overview        This guide, quickstart model, and key CLI verbs
   syntax          Blockless `.num` declarations, modifiers, Tier 2 fns, ODEs
-  distributions   All 52 built-in distributions, supports, GP kernels, ODEs
+  distributions   All 53 built-in distributions, supports, GP kernels, ODEs
   passes          Passes 0-6 rewrite pipeline and Lean 4 soundness theorems
   diagnostics     Static error codes N00-N30, N30 proofs, and fix hints
   workflow        CLI commands: check, sample, predict, loo, sbc, audit, bench
@@ -124,7 +124,7 @@ Tier 2 user-defined extensions:
         name: "distributions",
         title: "Distributions, Supports, GP Kernels & ODE Solvers",
         content: "\
-All 52 built-in `DistFamily` distributions:
+All 53 built-in `DistFamily` distributions:
 
 Continuous — unbounded (5):
   normal(mu, sigma)             student_t(nu, mu, sigma)      cauchy(loc, scale)
@@ -143,8 +143,8 @@ Continuous — positive `(0, +inf)` (11):
   log_normal(mu, sigma)         weibull(alpha, sigma)         scaled_inv_chi_square(nu, s)
   beta_prime(alpha, beta)       frechet(alpha, sigma)
 
-Continuous — positive / unit / bounded (5):
-  gompertz(eta, b)              inv_gaussian(mu, lambda)
+Continuous — positive / unit / bounded (6):
+  gompertz(eta, b)              inv_gaussian(mu, lambda)      pareto(m, alpha)
   beta(alpha, beta)             kumaraswamy(a, b)             uniform(lo, hi)
 
 Discrete — binary & binomial (6):
@@ -471,7 +471,7 @@ mod tests {
             .filter(|name| DistFamily::from_name(name).is_some())
             .collect();
         let listed = distribution_names();
-        assert_eq!(listed.len(), 52);
+        assert_eq!(listed.len(), 53);
         assert_eq!(listed.iter().copied().collect::<BTreeSet<_>>(), known);
         let topic = doc_json(Some("distributions")).expect("topic")["content"].to_string();
         assert!(topic.contains(&format!("All {} built-in", listed.len())));

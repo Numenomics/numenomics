@@ -832,11 +832,15 @@ class TestPotentialParetoAndOps(ModelTestCase):
             c = pm.Deterministic("c", a + pt.log(b))
             pm.Potential("quad", -0.25 * c**2)
             pm.Potential("lse", pm.math.logsumexp(a * x - b))
+            pm.Potential("lse_expanded", pt.log(pt.sum(pt.exp(a * x - b))))
+            u = a * x - b
+            m_u = pt.max(u)
+            pm.Potential("lse_shifted", m_u + pt.log(pt.sum(pt.exp(u - m_u))))
             pm.Potential("arr", -0.1 * (a - x) ** 2)
         source = self.num(model)
         self.assertIn("c = a + log(b)", source)
         self.assertIn("potential(a, b) += -0.25 * c ^ 2", source)
-        self.assertIn("potential(a, b) += log_sum_exp(a * x - b)", source)
+        self.assertEqual(source.count("potential(a, b) += log_sum_exp(a * x - b)"), 3)
         self.assertIn("potential(a) += -0.1 * (a - x[i]) ^ 2", source)
 
     @unittest.skipIf(pm is None, "pymc is not installed")
@@ -1412,6 +1416,34 @@ class TestPotentialParetoAndOps(ModelTestCase):
             lp_ref = float(m_mok_ref.compile_logp(jacobian=False)({"M": Mv}))
             g_ref = np.asarray(m_mok_ref.compile_dlogp(jacobian=False)({"M": Mv}), dtype=float).reshape(-1)
             lp_num, g_num = self._probe_num_bench(bench, b_mok, Mv.reshape(-1).tolist())
+            self.assertAlmostEqual(lp_num, lp_ref, places=12)
+            self.assertTrue(np.allclose(g_num, g_ref, rtol=1e-11, atol=1e-11), (g_num, g_ref))
+
+        # 7. PyMC 5.x / PyTensor 2.x compatibility: `erfc` + `sqrt(int8(2))` float32-promoted
+        # integer constants (as emitted by PyMC 5.x `normal_lcdf`).
+        def build_pymc5_probit(constrained: bool) -> Any:
+            kw: dict[str, Any] = {"default_transform": None} if constrained else {}
+            with pm.Model(coords={"N": range(3)}) as m:
+                z = pm.Normal("z", 0.0, 1.0, dims="N", **kw)
+                sqrt2_i8 = pt.sqrt(pt.as_tensor(np.int8(2)))
+                lp = pt.switch(
+                    pt.lt(z, -1.0),
+                    pt.log(pt.erfcx(-z / sqrt2_i8) / 2.0) - pt.sqr(z) / 2.0,
+                    pt.log1p(-pt.erfc(z / sqrt2_i8) / 2.0),
+                )
+                pm.Potential("probit_pymc5", pt.sum(lp))
+            return m
+
+        m_p5 = build_pymc5_probit(False)
+        m_p5_ref = build_pymc5_probit(True)
+        src_p5 = self.num(m_p5)
+        self.assertIn("erfcx(", src_p5)
+        if bench is not None:
+            b_p5 = from_pymc(m_p5, name="pymc5_probit")
+            zv = np.array([-2.5, -0.3, 1.4])
+            lp_ref = float(m_p5_ref.compile_logp(jacobian=False)({"z": zv}))
+            g_ref = np.asarray(m_p5_ref.compile_dlogp(jacobian=False)({"z": zv}), dtype=float).reshape(-1)
+            lp_num, g_num = self._probe_num_bench(bench, b_p5, zv.tolist())
             self.assertAlmostEqual(lp_num, lp_ref, places=12)
             self.assertTrue(np.allclose(g_num, g_ref, rtol=1e-11, atol=1e-11), (g_num, g_ref))
 

@@ -1506,13 +1506,32 @@ class _PyMcTranslator:
             return PyMcExpr(_REDUCE_OPS[op], (arg,), dims=red_dims)
         return self._apply(op, [self._normalize(a) for a in node.args], node)
 
+    @staticmethod
+    def _try_fold_shifted_lse(lhs: Any, rhs: Any) -> PyMcExpr | None:
+        """Fold `m + log_sum_exp(u - m)` (where `m = max(u)`) into `log_sum_exp(u)`."""
+        for m, lse in ((lhs, rhs), (rhs, lhs)):
+            if not (_is_op(m, "max") and _is_op(lse, "log_sum_exp") and m.dims == lse.dims):
+                continue
+            u = m.args[0]
+            inner = lse.args[0]
+            if _is_op(inner, "sub") and inner.args[0] == u and inner.args[1] == m:
+                return PyMcExpr("log_sum_exp", (u,), dims=lse.dims)
+            if _is_op(inner, "add"):
+                a, b = inner.args
+                if (a == u and _is_op(b, "neg") and b.args[0] == m) or (
+                    b == u and _is_op(a, "neg") and a.args[0] == m
+                ):
+                    return PyMcExpr("log_sum_exp", (u,), dims=lse.dims)
+        return None
+
     def _apply(self, op: str, args: list[Any], source: Any) -> Any:
         """Build an elementwise or matrix-product node."""
         op = _BINARY_ALIASES.get(op, op)
         if op in ("add", "mul") and len(args) >= 2:
             tree = args[0]
             for arg in args[1:]:
-                tree = _call(op, tree, arg)
+                folded = self._try_fold_shifted_lse(tree, arg) if op == "add" else None
+                tree = folded if folded is not None else _call(op, tree, arg)
             return tree
         if op == "switch" and len(args) == 3:
             return _call("select", *args)
@@ -1524,6 +1543,23 @@ class _PyMcTranslator:
             return _call("neg", *args)
         if op in ("reciprocal", "inv") and len(args) == 1:
             return _call("div", 1, *args)
+        if op == "log" and len(args) == 1:
+            # Fold PyMC 5.x expanded `log(sum(exp(u)))` into `.num`'s stable `log_sum_exp(u)`.
+            if _is_op(args[0], "sum") and _is_op(args[0].args[0], "exp"):
+                return PyMcExpr("log_sum_exp", (args[0].args[0].args[0],), dims=args[0].dims)
+        if op == "erfc" and len(args) == 1:
+            # Lower `erfc(a)` (used by PyMC 5.x `normal_lcdf`) via overflow-free `erfcx(|a|)`.
+            a = args[0]
+            c_val = self._constant(a)
+            if c_val is not None:
+                return math.erfc(c_val)
+            u = _call("select", _call("lt", a, 0), _call("neg", a), a)
+            erfc_abs = _call(
+                "mul",
+                _call("exp", _call("neg", _call("square", u))),
+                _call("erfcx", u),
+            )
+            return _call("select", _call("lt", a, 0), _call("sub", 2, erfc_abs), erfc_abs)
         if op == "softmax" and len(args) == 1:
             self._vector_dim(args[0], "the argument of `softmax`")
         if op in _UNARY_FNS and len(args) == 1:
@@ -2179,6 +2215,27 @@ class _PyMcTranslator:
             raise NotImplementedError("cannot translate an outer product")
         return self._in_dtype(var, node)
 
+    @staticmethod
+    def _all_int_leaves(var: Any) -> bool:
+        """Whether every leaf of PyTensor constant graph `var` has an integer dtype."""
+        stack = [var]
+        seen: set[int] = set()
+        found_leaf = False
+        while stack:
+            cur = stack.pop()
+            cid = id(cur)
+            if cid in seen:
+                continue
+            seen.add(cid)
+            owner = getattr(cur, "owner", None)
+            if owner is None:
+                found_leaf = True
+                if "int" not in str(getattr(cur, "dtype", "")):
+                    return False
+            else:
+                stack.extend(owner.inputs)
+        return found_leaf
+
     def _in_dtype(self, var: Any, node: Any) -> Any:
         """`node`, the translation of the result `var` of an operation, if its type is exact.
 
@@ -2193,6 +2250,11 @@ class _PyMcTranslator:
         value = self._constant(node)
         if dtype in ("float64", "bool") or (value is not None and _fits_dtype(value, dtype)):
             return node
+        # PyTensor 2.x promotes narrow integer literals (`int8`/`int16`) under transcendental
+        # ops like `pt.sqrt(2)` (inside PyMC 5.x `normal_lcdf`) to `float32`; preserve the
+        # exact rounded float32 constant while still rejecting explicit float32 arithmetic.
+        if value is not None and dtype.startswith("float") and self._all_int_leaves(var):
+            return _rounded(value, dtype)
         if value is not None or "int" not in dtype:
             raise NotImplementedError(
                 f"cannot translate {dtype} arithmetic that `.num` does in double precision; "
