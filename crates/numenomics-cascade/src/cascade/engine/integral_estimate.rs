@@ -6,10 +6,16 @@
 //! [`OutputContract::IndependentBatch`] (`tag = 0`) is always rejected before any RQMC or
 //! antithetic draw is produced.
 
+use core::marker::PhantomData;
+use core::mem::size_of;
+use core::ops::Deref;
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
-use numenomics_core::oracle::NormalizationProvenance;
+use numenomics_core::oracle::{
+    AbsoluteEvidence, ExactNorm, ExactProof, NormGuard, NormTag, NormalizationProvenance,
+    RelativeLogZ, UpToConstant,
+};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::simd;
 use numenomics_core::special::{HALF_LN_2PI, lgamma, log_add_exp, log_sum_exp, normal_quantile};
@@ -26,7 +32,7 @@ use crate::linalg;
 use crate::num::{kish_ess, normalize_log_weights, variance};
 use crate::par;
 use crate::sampling::{self, StreamTag};
-use crate::target::Target;
+use crate::target::{Target, TargetNormExt};
 use crate::tce::polish::chi2_over_nu_quantile;
 
 /// Minimum allowed defensive mixture weight in basis points (`2% = 200 bps`).
@@ -151,6 +157,144 @@ impl IntegralEstimateSummary {
         }
     }
 }
+
+/// Zero-overhead typestate wrapper around [`IntegralEstimateSummary`] carrying compile-time
+/// normalization tag `N: NormTag`.
+///
+/// - [`ExactIntegralEstimate`] (`TaggedIntegralEstimate<ExactNorm>`): structurally guarantees
+///   `is_absolute_evidence == true` and exposes [`Self::absolute_evidence`].
+/// - [`RelativeIntegralEstimate`] (`TaggedIntegralEstimate<UpToConstant>`): structurally
+///   guarantees `is_absolute_evidence == false` and exposes [`Self::relative_log_z`].
+///
+/// Calling [`ExactIntegralEstimate::absolute_evidence`] on a [`RelativeIntegralEstimate`] is
+/// rejected at compile time:
+///
+/// ```compile_fail
+/// use numenomics_cascade::cascade::engine::integral_estimate::{
+///     run_cross_fit_bridge_relative, RelativeIntegralEstimate,
+/// };
+/// use numenomics_cascade::cascade::engine::OutputContract;
+/// use numenomics_cascade::target::FnTarget;
+/// use numenomics_core::oracle::NormGuard;
+///
+/// let target = FnTarget::new(
+///     1,
+///     |x| -0.5 * x[0] * x[0],
+///     |x, g| { g[0] = -x[0]; -0.5 * x[0] * x[0] },
+/// );
+/// let chains = vec![vec![vec![0.0]; 16]; 2];
+/// let rel: RelativeIntegralEstimate = run_cross_fit_bridge_relative(
+///     NormGuard::up_to_constant(&target),
+///     &chains,
+///     OutputContract::IntegralEstimate,
+///     1,
+///     256,
+/// ).unwrap();
+/// // Compile error: no `absolute_evidence` method on `RelativeIntegralEstimate`.
+/// let _abs = rel.absolute_evidence();
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaggedIntegralEstimate<N: NormTag> {
+    summary: IntegralEstimateSummary,
+    proof: N::Proof,
+    _tag: PhantomData<N>,
+}
+
+/// Exact-normalized integral estimate (`is_absolute_evidence == true` structurally guaranteed).
+pub type ExactIntegralEstimate = TaggedIntegralEstimate<ExactNorm>;
+
+/// Relative / up-to-constant integral estimate (`is_absolute_evidence == false` structurally guaranteed).
+pub type RelativeIntegralEstimate = TaggedIntegralEstimate<UpToConstant>;
+
+impl<N: NormTag> TaggedIntegralEstimate<N> {
+    #[inline]
+    fn from_guard<T: ?Sized>(guard: NormGuard<'_, T, N>, summary: IntegralEstimateSummary) -> Self {
+        Self {
+            summary,
+            proof: guard.proof(),
+            _tag: PhantomData,
+        }
+    }
+
+    /// Borrow the underlying [`IntegralEstimateSummary`].
+    #[inline]
+    #[must_use]
+    pub const fn summary(&self) -> &IntegralEstimateSummary {
+        &self.summary
+    }
+
+    /// Unwrap into the untagged [`IntegralEstimateSummary`].
+    #[inline]
+    #[must_use]
+    pub fn into_summary(self) -> IntegralEstimateSummary {
+        self.summary
+    }
+
+    /// Compile-time constant indicating whether this estimate was produced under [`ExactNorm`].
+    #[inline]
+    #[must_use]
+    pub const fn is_exact(&self) -> bool {
+        N::IS_EXACT
+    }
+}
+
+impl<N: NormTag> Deref for TaggedIntegralEstimate<N> {
+    type Target = IntegralEstimateSummary;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.summary
+    }
+}
+
+impl ExactIntegralEstimate {
+    /// Extract the compile-time-proven [`AbsoluteEvidence`] (`TaggedLogZ<ExactNorm>`).
+    #[inline]
+    #[must_use]
+    pub const fn absolute_evidence(&self) -> AbsoluteEvidence {
+        AbsoluteEvidence::from_proof(self.proof, self.summary.log_z_hat, self.summary.log_z_mcse)
+    }
+
+    /// Extract [`AbsoluteEvidence`] iff `log_z_reliability == LogZReliability::Reliable`
+    /// (`MCSE < 0.3`).
+    #[inline]
+    #[must_use]
+    pub const fn reliable_absolute_evidence(&self) -> Option<AbsoluteEvidence> {
+        if self.summary.log_z_reliability.is_reliable() {
+            Some(self.absolute_evidence())
+        } else {
+            None
+        }
+    }
+
+    /// Soundly weaken this exact estimate into a [`RelativeIntegralEstimate`].
+    #[inline]
+    #[must_use]
+    pub fn into_relative(mut self) -> RelativeIntegralEstimate {
+        self.summary.is_absolute_evidence = false;
+        self.summary.absolute_log_z_hat = None;
+        TaggedIntegralEstimate {
+            summary: self.summary,
+            proof: (),
+            _tag: PhantomData,
+        }
+    }
+}
+
+impl RelativeIntegralEstimate {
+    /// Extract the relative log-integral estimate [`RelativeLogZ`] (`TaggedLogZ<UpToConstant>`).
+    #[inline]
+    #[must_use]
+    pub const fn relative_log_z(&self) -> RelativeLogZ {
+        RelativeLogZ::new(self.summary.log_z_hat, self.summary.log_z_mcse)
+    }
+}
+
+const _: () = {
+    assert!(size_of::<ExactProof>() == 0);
+    assert!(size_of::<ExactIntegralEstimate>() == size_of::<IntegralEstimateSummary>());
+    assert!(size_of::<RelativeIntegralEstimate>() == size_of::<IntegralEstimateSummary>());
+};
 
 /// Candidate leaf block passed to [`eval_factorized_leaf_lift`].
 #[derive(Clone, Debug)]
@@ -961,10 +1105,11 @@ fn eval_rqmc_replicate<T: Target + Sync>(
     Ok((log_z_r, rep_lw, w_r, rep_xs))
 }
 
-/// Pool per-replicate `(log_z_r, m1_r, m2_r, rep_lw)` summaries into [`IntegralEstimateSummary`].
+/// Pool per-replicate `(log_z_r, m1_r, m2_r, rep_lw)` summaries into a compile-time-tagged
+/// [`TaggedIntegralEstimate<N>`] (`is_absolute_evidence == N::IS_EXACT` statically).
 #[allow(clippy::too_many_arguments)]
-fn finalize_integral_summary(
-    normalization_provenance: NormalizationProvenance,
+fn finalize_integral_summary_tagged<T: Target + ?Sized, N: NormTag>(
+    target: NormGuard<'_, T, N>,
     moment_dim: usize,
     n_replicates: usize,
     points_per_rep: usize,
@@ -974,8 +1119,13 @@ fn finalize_integral_summary(
     rep_means: &[Vec<f64>],
     rep_m2: &[Vec<f64>],
     all_lw: &[f64],
-) -> Result<IntegralEstimateSummary, VNextError> {
-    let is_absolute_evidence = matches!(normalization_provenance, NormalizationProvenance::Exact);
+) -> Result<TaggedIntegralEstimate<N>, VNextError> {
+    let is_absolute_evidence = N::IS_EXACT;
+    let normalization_provenance = if N::IS_EXACT {
+        NormalizationProvenance::Exact
+    } else {
+        target.inner().normalization()
+    };
     let r_f = n_replicates as f64;
     let log_z_hat = log_sum_exp(rep_log_z) - r_f.ln();
     if !log_z_hat.is_finite() {
@@ -1012,43 +1162,38 @@ fn finalize_integral_summary(
         .unwrap_or(f64::NAN);
     let log_z_reliability = LogZReliability::from_mcse(log_z_mcse);
 
-    Ok(IntegralEstimateSummary {
-        normalization_provenance,
-        is_absolute_evidence,
-        log_z_reliability,
-        absolute_log_z_hat: (is_absolute_evidence && log_z_reliability.is_reliable())
-            .then_some(log_z_hat),
-        log_z_lb: None,
-        log_z_ub: None,
-        log_z_hat,
-        log_z_mcse,
-        mean_estimate,
-        mean_mcse,
-        second_moment_estimate,
-        kish_ess: ess,
-        psis_khat,
-        defensive_alpha,
-        n_replicates,
-        points_per_replicate: points_per_rep,
-        total_evals,
-    })
+    Ok(TaggedIntegralEstimate::from_guard(
+        target,
+        IntegralEstimateSummary {
+            normalization_provenance,
+            is_absolute_evidence,
+            log_z_reliability,
+            absolute_log_z_hat: (is_absolute_evidence && log_z_reliability.is_reliable())
+                .then_some(log_z_hat),
+            log_z_lb: None,
+            log_z_ub: None,
+            log_z_hat,
+            log_z_mcse,
+            mean_estimate,
+            mean_mcse,
+            second_moment_estimate,
+            kish_ess: ess,
+            psis_khat,
+            defensive_alpha,
+            n_replicates,
+            points_per_replicate: points_per_rep,
+            total_evals,
+        },
+    ))
 }
 
-/// Run the frozen two-round defensive digital-shift RQMC + antithetic integral estimator.
-///
-/// Strictly rejects [`OutputContract::IndependentBatch`] via `v06_output_contract_allows_rqmc`.
-///
-/// # Errors
-/// Returns [`VNextError::InvalidInput`] if called under [`OutputContract::IndependentBatch`] or
-/// on a zero-dimensional target, or [`VNextError::Numerical`] if proposal fitting or replicate
-/// evaluation fails to produce finite importance weights.
-pub fn run_integral_estimate<T: Target + Sync>(
-    target: &T,
+fn run_integral_estimate_tagged<T: Target + Sync + ?Sized, N: NormTag>(
+    target: NormGuard<'_, T, N>,
     pilot_draws: &[Vec<f64>],
     contract: OutputContract,
     seed: u64,
     budget: u64,
-) -> Result<IntegralEstimateSummary, VNextError> {
+) -> Result<TaggedIntegralEstimate<N>, VNextError> {
     if v06_output_contract_allows_rqmc(output_contract_tag(contract)) != 1 {
         return Err(VNextError::InvalidInput(
             "RQMC/antithetic integral estimation is forbidden under OutputContract::IndependentBatch"
@@ -1067,7 +1212,7 @@ pub fn run_integral_estimate<T: Target + Sync>(
     }
 
     let (frozen, defensive_alpha, mut total_evals) =
-        run_round1_freeze_proposal(target, pilot_draws, seed, budget)?;
+        run_round1_freeze_proposal(&target, pilot_draws, seed, budget)?;
 
     let rem_budget = budget.saturating_sub(total_evals);
     let max_pairs_per_rep = (rem_budget / ((n_replicates * 2) as u64)) as usize;
@@ -1091,7 +1236,7 @@ pub fn run_integral_estimate<T: Target + Sync>(
     let rep_results: Vec<Result<(f64, Vec<f64>, Vec<f64>, Vec<f64>), VNextError>> =
         par::par_map(n_replicates, |r| {
             let (log_z_r, rep_lw, w_r, rep_xs) =
-                eval_rqmc_replicate(target, &frozen, sobol_dirs, seed, r, pairs_per_rep)?;
+                eval_rqmc_replicate(&target, &frozen, sobol_dirs, seed, r, pairs_per_rep)?;
             let mut m1_acc = vec![0.0_f64; dim];
             let mut m2_acc = vec![0.0_f64; dim];
             for (idx, &wi) in w_r.iter().enumerate() {
@@ -1130,8 +1275,8 @@ pub fn run_integral_estimate<T: Target + Sync>(
     }
     total_evals += (n_replicates * points_per_rep) as u64;
 
-    finalize_integral_summary(
-        target.normalization(),
+    finalize_integral_summary_tagged(
+        target,
         dim,
         n_replicates,
         points_per_rep,
@@ -1144,27 +1289,51 @@ pub fn run_integral_estimate<T: Target + Sync>(
     )
 }
 
-/// Run the frozen two-round defensive digital-shift RQMC + antithetic integral estimator,
-/// mapping each sampling-space point `x` to original-coordinate conditional first and second
-/// moments `(E[z | x], E[z^2 | x])` of length `moment_dim` (e.g. exact Rao-Blackwellized
-/// moments under Schur collapse or forward-pushed draws under structural non-centering).
+/// Run the frozen two-round defensive digital-shift RQMC + antithetic integral estimator.
+///
+/// Strictly rejects [`OutputContract::IndependentBatch`] via `v06_output_contract_allows_rqmc`.
+/// Converts runtime normalization provenance ONCE at the boundary into [`ExactNorm`] or
+/// [`UpToConstant`].
 ///
 /// # Errors
 /// Returns [`VNextError::InvalidInput`] if called under [`OutputContract::IndependentBatch`] or
-/// on a zero-dimensional target/moment vector, or [`VNextError::Numerical`] if proposal fitting
-/// fails, mapped moments are non-finite, or importance weights vanish in any replicate.
-pub fn run_integral_estimate_mapped<T, F>(
+/// on a zero-dimensional target, or [`VNextError::Numerical`] if proposal fitting or replicate
+/// evaluation fails to produce finite importance weights.
+pub fn run_integral_estimate<T: Target + Sync>(
     target: &T,
+    pilot_draws: &[Vec<f64>],
+    contract: OutputContract,
+    seed: u64,
+    budget: u64,
+) -> Result<IntegralEstimateSummary, VNextError> {
+    if let Ok(exact) = target.try_exact_norm() {
+        run_integral_estimate_tagged(exact, pilot_draws, contract, seed, budget)
+            .map(ExactIntegralEstimate::into_summary)
+    } else {
+        run_integral_estimate_tagged(
+            NormGuard::up_to_constant(target),
+            pilot_draws,
+            contract,
+            seed,
+            budget,
+        )
+        .map(RelativeIntegralEstimate::into_summary)
+    }
+}
+
+fn run_integral_estimate_mapped_tagged<T, F, N>(
+    target: NormGuard<'_, T, N>,
     pilot_draws: &[Vec<f64>],
     contract: OutputContract,
     seed: u64,
     budget: u64,
     moment_dim: usize,
     map_moments: F,
-) -> Result<IntegralEstimateSummary, VNextError>
+) -> Result<TaggedIntegralEstimate<N>, VNextError>
 where
-    T: Target + Sync,
+    T: Target + Sync + ?Sized,
     F: Fn(&[f64]) -> Result<(Vec<f64>, Vec<f64>), VNextError>,
+    N: NormTag,
 {
     if v06_output_contract_allows_rqmc(output_contract_tag(contract)) != 1 {
         return Err(VNextError::InvalidInput(
@@ -1186,7 +1355,7 @@ where
 
     // ---------------- Round 1: Frozen Pilot ----------------
     let (frozen, defensive_alpha, mut total_evals) =
-        run_round1_freeze_proposal(target, pilot_draws, seed, budget)?;
+        run_round1_freeze_proposal(&target, pilot_draws, seed, budget)?;
 
     // ---------------- Round 2: Fresh Independent Digital-Shift RQMC Replicates ----------------
     let rem_budget = budget.saturating_sub(total_evals);
@@ -1210,7 +1379,7 @@ where
     // Evaluate all independent replicates in deterministic parallel order via `par::par_map`.
     let rep_evals: Vec<Result<(f64, Vec<f64>, Vec<f64>, Vec<f64>), VNextError>> =
         par::par_map(n_replicates, |r| {
-            eval_rqmc_replicate(target, &frozen, sobol_dirs, seed, r, pairs_per_rep)
+            eval_rqmc_replicate(&target, &frozen, sobol_dirs, seed, r, pairs_per_rep)
         });
 
     let mut rep_log_z = Vec::with_capacity(n_replicates);
@@ -1252,8 +1421,8 @@ where
     }
     total_evals += (n_replicates * points_per_rep) as u64;
 
-    finalize_integral_summary(
-        target.normalization(),
+    finalize_integral_summary_tagged(
+        target,
         moment_dim,
         n_replicates,
         points_per_rep,
@@ -1264,6 +1433,53 @@ where
         &rep_m2,
         &all_lw,
     )
+}
+
+/// Run the frozen two-round defensive digital-shift RQMC + antithetic integral estimator,
+/// mapping each sampling-space point `x` to original-coordinate conditional first and second
+/// moments `(E[z | x], E[z^2 | x])` of length `moment_dim` (e.g. exact Rao-Blackwellized
+/// moments under Schur collapse or forward-pushed draws under structural non-centering).
+///
+/// # Errors
+/// Returns [`VNextError::InvalidInput`] if called under [`OutputContract::IndependentBatch`] or
+/// on a zero-dimensional target/moment vector, or [`VNextError::Numerical`] if proposal fitting
+/// fails, mapped moments are non-finite, or importance weights vanish in any replicate.
+pub fn run_integral_estimate_mapped<T, F>(
+    target: &T,
+    pilot_draws: &[Vec<f64>],
+    contract: OutputContract,
+    seed: u64,
+    budget: u64,
+    moment_dim: usize,
+    map_moments: F,
+) -> Result<IntegralEstimateSummary, VNextError>
+where
+    T: Target + Sync,
+    F: Fn(&[f64]) -> Result<(Vec<f64>, Vec<f64>), VNextError>,
+{
+    if let Ok(exact) = target.try_exact_norm() {
+        run_integral_estimate_mapped_tagged(
+            exact,
+            pilot_draws,
+            contract,
+            seed,
+            budget,
+            moment_dim,
+            map_moments,
+        )
+        .map(ExactIntegralEstimate::into_summary)
+    } else {
+        run_integral_estimate_mapped_tagged(
+            NormGuard::up_to_constant(target),
+            pilot_draws,
+            contract,
+            seed,
+            budget,
+            moment_dim,
+            map_moments,
+        )
+        .map(RelativeIntegralEstimate::into_summary)
+    }
 }
 
 /// Number of independent digital-shift RQMC replicates per cross-fit bridge fold (`df = 15`).
@@ -1850,34 +2066,21 @@ fn fold_bridge_stats(
     })
 }
 
-/// Cross-fitted 2-fold optimal Meng–Wong bridge sampling + RQMC integral estimator
-/// (`CrossFitBridgeAndImhThin.lean`).
-///
-/// Splits each MCMC chain into disjoint first/second time halves `H_0` and `H_1`, fits a frozen
-/// proposal `q_f` strictly on `H_f` (upgrading to a 2-component Student-t_5 neck+mouth mixture on
-/// funnels/bimodal geometries), evaluates held-out posterior draws `H_{1-f}` and `16` independent
-/// digital-shift RQMC replicates from `q_f`, solves the unique Meng–Wong estimating equation, and
-/// computes an autocorrelation-aware, chain-validated standard error.
-///
-/// Falls back to [`run_integral_estimate_mapped`] if the supplied chains do not have enough draws
-/// per chain to form two non-empty time halves.
-///
-/// # Errors
-/// Returns [`VNextError::InvalidInput`] if called under [`OutputContract::IndependentBatch`] or on
-/// a zero-dimensional target/moment vector, or [`VNextError::Numerical`] if proposal fitting or
-/// bridge root-finding fails.
-pub fn run_cross_fit_bridge_integral_estimate_mapped<T, F>(
-    target: &T,
+/// Core cross-fitted 2-fold Meng–Wong bridge estimator parameterized by compile-time
+/// normalization tag `N: NormTag` (0 bytes, 0 runtime provenance checks in the hot loop).
+fn run_cross_fit_bridge_core<T, F, N>(
+    target: NormGuard<'_, T, N>,
     chains: &[Vec<Vec<f64>>],
     contract: OutputContract,
     seed: u64,
     budget: u64,
     moment_dim: usize,
     map_moments: F,
-) -> Result<IntegralEstimateSummary, VNextError>
+) -> Result<TaggedIntegralEstimate<N>, VNextError>
 where
-    T: Target + Sync,
+    T: Target + Sync + ?Sized,
     F: Fn(&[f64]) -> Result<(Vec<f64>, Vec<f64>), VNextError> + Sync,
+    N: NormTag,
 {
     if v06_output_contract_allows_rqmc(output_contract_tag(contract)) != 1 {
         return Err(VNextError::InvalidInput(
@@ -1899,7 +2102,7 @@ where
     let min_budget_for_bridge = (2 * BRIDGE_REPLICATES_PER_FOLD * 2 + 8) as u64;
     if valid_chains.is_empty() || total_chain_draws < 16 || budget < min_budget_for_bridge {
         let pilot: Vec<Vec<f64>> = chains.iter().flatten().cloned().collect();
-        return run_integral_estimate_mapped(
+        return run_integral_estimate_mapped_tagged(
             target,
             &pilot,
             contract,
@@ -1938,7 +2141,7 @@ where
     let max_pairs_per_rep = (rem_for_q / ((2 * n_reps_per_fold * 2) as u64)) as usize;
     if max_pairs_per_rep == 0 {
         let pilot: Vec<Vec<f64>> = chains.iter().flatten().cloned().collect();
-        return run_integral_estimate_mapped(
+        return run_integral_estimate_mapped_tagged(
             target,
             &pilot,
             contract,
@@ -2002,7 +2205,7 @@ where
         let rep_evals_res: Vec<Result<(Vec<f64>, Vec<f64>), VNextError>> =
             par::par_map(n_reps_per_fold, |r| {
                 eval_bridge_rqmc_replicate(
-                    target,
+                    &target,
                     &proposal,
                     sobol_dirs,
                     seed,
@@ -2162,34 +2365,227 @@ where
         (m1, mcse, m2)
     };
 
-    let normalization_provenance = target.normalization();
-    let is_absolute_evidence = matches!(normalization_provenance, NormalizationProvenance::Exact);
+    // Compile-time constant: `true` for `ExactNorm`, `false` for `UpToConstant`.
+    let is_absolute_evidence = N::IS_EXACT;
+    let normalization_provenance = if N::IS_EXACT {
+        NormalizationProvenance::Exact
+    } else {
+        target.inner().normalization()
+    };
     let log_z_reliability = LogZReliability::from_mcse(log_z_mcse);
     let ess = kish_ess(&normalize_log_weights(&all_lw));
     let psis_khat = compute_hz_psis(&all_lw, TiedWeightsPolicy::Undefined)
         .k_hat
         .unwrap_or(f64::NAN);
 
-    Ok(IntegralEstimateSummary {
-        normalization_provenance,
-        is_absolute_evidence,
-        log_z_reliability,
-        absolute_log_z_hat: (is_absolute_evidence && log_z_reliability.is_reliable())
-            .then_some(log_z_hat),
-        log_z_lb: None,
-        log_z_ub: None,
-        log_z_hat,
-        log_z_mcse,
-        mean_estimate,
-        mean_mcse,
-        second_moment_estimate,
-        kish_ess: ess,
-        psis_khat,
-        defensive_alpha,
-        n_replicates: 2 * n_reps_per_fold,
-        points_per_replicate: points_per_rep,
-        total_evals,
+    Ok(TaggedIntegralEstimate::from_guard(
+        target,
+        IntegralEstimateSummary {
+            normalization_provenance,
+            is_absolute_evidence,
+            log_z_reliability,
+            absolute_log_z_hat: (is_absolute_evidence && log_z_reliability.is_reliable())
+                .then_some(log_z_hat),
+            log_z_lb: None,
+            log_z_ub: None,
+            log_z_hat,
+            log_z_mcse,
+            mean_estimate,
+            mean_mcse,
+            second_moment_estimate,
+            kish_ess: ess,
+            psis_khat,
+            defensive_alpha,
+            n_replicates: 2 * n_reps_per_fold,
+            points_per_replicate: points_per_rep,
+            total_evals,
+        },
+    ))
+}
+
+/// Compile-time [`ExactNorm`]-bounded cross-fitted 2-fold Meng–Wong bridge estimator with
+/// custom moment mapping.
+///
+/// Structurally guarantees `is_absolute_evidence == true` with zero runtime normalization checks
+/// inside the bridge engine. Passing an [`UpToConstant`] guard is a compile-time error.
+///
+/// # Errors
+/// See [`run_cross_fit_bridge_integral_estimate_mapped`].
+pub fn run_cross_fit_bridge_exact_mapped<T, F>(
+    target: NormGuard<'_, T, ExactNorm>,
+    chains: &[Vec<Vec<f64>>],
+    contract: OutputContract,
+    seed: u64,
+    budget: u64,
+    moment_dim: usize,
+    map_moments: F,
+) -> Result<ExactIntegralEstimate, VNextError>
+where
+    T: Target + Sync + ?Sized,
+    F: Fn(&[f64]) -> Result<(Vec<f64>, Vec<f64>), VNextError> + Sync,
+{
+    run_cross_fit_bridge_core(
+        target,
+        chains,
+        contract,
+        seed,
+        budget,
+        moment_dim,
+        map_moments,
+    )
+}
+
+/// Compile-time [`ExactNorm`]-bounded cross-fitted 2-fold Meng–Wong bridge estimator in identity
+/// coordinates (`x`, `x^2`).
+///
+/// Structurally guarantees `is_absolute_evidence == true` and returns [`ExactIntegralEstimate`].
+/// Passing an [`UpToConstant`] target is rejected at compile time:
+///
+/// ```compile_fail
+/// use numenomics_cascade::cascade::engine::integral_estimate::run_cross_fit_bridge_exact;
+/// use numenomics_cascade::cascade::engine::OutputContract;
+/// use numenomics_cascade::target::FnTarget;
+/// use numenomics_core::oracle::NormGuard;
+///
+/// let target = FnTarget::new(
+///     2,
+///     |x| -0.5 * (x[0] * x[0] + x[1] * x[1]),
+///     |x, g| { g[0] = -x[0]; g[1] = -x[1]; -0.5 * (x[0] * x[0] + x[1] * x[1]) },
+/// );
+/// let chains = vec![vec![vec![0.0, 0.0]; 16]; 2];
+/// let up_to_const = NormGuard::up_to_constant(&target);
+/// // Compile error: expected `NormGuard<'_, _, ExactNorm>`, found `NormGuard<'_, _, UpToConstant>`.
+/// let _ = run_cross_fit_bridge_exact(up_to_const, &chains, OutputContract::IntegralEstimate, 1, 512);
+/// ```
+///
+/// # Errors
+/// See [`run_cross_fit_bridge_integral_estimate_mapped`].
+pub fn run_cross_fit_bridge_exact<T: Target + Sync + ?Sized>(
+    target: NormGuard<'_, T, ExactNorm>,
+    chains: &[Vec<Vec<f64>>],
+    contract: OutputContract,
+    seed: u64,
+    budget: u64,
+) -> Result<ExactIntegralEstimate, VNextError> {
+    let dim = target.dim();
+    run_cross_fit_bridge_exact_mapped(target, chains, contract, seed, budget, dim, |x| {
+        let m2 = x.iter().map(|v| v * v).collect();
+        Ok((x.to_vec(), m2))
     })
+}
+
+/// Relative / up-to-constant cross-fitted 2-fold Meng–Wong bridge estimator with custom moment
+/// mapping.
+///
+/// Accepts any [`NormGuard<'_, T, N>`] (both [`UpToConstant`] and [`ExactNorm`] via zero-cost
+/// weakening) and returns [`RelativeIntegralEstimate`] (`is_absolute_evidence == false`
+/// structurally guaranteed).
+///
+/// # Errors
+/// See [`run_cross_fit_bridge_integral_estimate_mapped`].
+pub fn run_cross_fit_bridge_relative_mapped<T, F, N>(
+    target: NormGuard<'_, T, N>,
+    chains: &[Vec<Vec<f64>>],
+    contract: OutputContract,
+    seed: u64,
+    budget: u64,
+    moment_dim: usize,
+    map_moments: F,
+) -> Result<RelativeIntegralEstimate, VNextError>
+where
+    T: Target + Sync + ?Sized,
+    F: Fn(&[f64]) -> Result<(Vec<f64>, Vec<f64>), VNextError> + Sync,
+    N: NormTag,
+{
+    run_cross_fit_bridge_core(
+        target.into_up_to_constant(),
+        chains,
+        contract,
+        seed,
+        budget,
+        moment_dim,
+        map_moments,
+    )
+}
+
+/// Relative / up-to-constant cross-fitted 2-fold Meng–Wong bridge estimator in identity
+/// coordinates (`x`, `x^2`).
+///
+/// Structurally guarantees `is_absolute_evidence == false` and returns
+/// [`RelativeIntegralEstimate`].
+///
+/// # Errors
+/// See [`run_cross_fit_bridge_integral_estimate_mapped`].
+pub fn run_cross_fit_bridge_relative<T: Target + Sync + ?Sized, N: NormTag>(
+    target: NormGuard<'_, T, N>,
+    chains: &[Vec<Vec<f64>>],
+    contract: OutputContract,
+    seed: u64,
+    budget: u64,
+) -> Result<RelativeIntegralEstimate, VNextError> {
+    let dim = target.dim();
+    run_cross_fit_bridge_relative_mapped(target, chains, contract, seed, budget, dim, |x| {
+        let m2 = x.iter().map(|v| v * v).collect();
+        Ok((x.to_vec(), m2))
+    })
+}
+
+/// Cross-fitted 2-fold optimal Meng–Wong bridge sampling + RQMC integral estimator
+/// (`CrossFitBridgeAndImhThin.lean`).
+///
+/// Converts runtime normalization provenance ONCE at the boundary via
+/// [`TargetNormExt::try_exact_norm`] into either [`run_cross_fit_bridge_exact_mapped`]
+/// (`ExactNorm`) or [`run_cross_fit_bridge_relative_mapped`] (`UpToConstant`).
+///
+/// Splits each MCMC chain into disjoint first/second time halves `H_0` and `H_1`, fits a frozen
+/// proposal `q_f` strictly on `H_f` (upgrading to a 2-component Student-t_5 neck+mouth mixture on
+/// funnels/bimodal geometries), evaluates held-out posterior draws `H_{1-f}` and `16` independent
+/// digital-shift RQMC replicates from `q_f`, solves the unique Meng–Wong estimating equation, and
+/// computes an autocorrelation-aware, chain-validated standard error.
+///
+/// Falls back to [`run_integral_estimate_mapped`] if the supplied chains do not have enough draws
+/// per chain to form two non-empty time halves.
+///
+/// # Errors
+/// Returns [`VNextError::InvalidInput`] if called under [`OutputContract::IndependentBatch`] or on
+/// a zero-dimensional target/moment vector, or [`VNextError::Numerical`] if proposal fitting or
+/// bridge root-finding fails.
+pub fn run_cross_fit_bridge_integral_estimate_mapped<T, F>(
+    target: &T,
+    chains: &[Vec<Vec<f64>>],
+    contract: OutputContract,
+    seed: u64,
+    budget: u64,
+    moment_dim: usize,
+    map_moments: F,
+) -> Result<IntegralEstimateSummary, VNextError>
+where
+    T: Target + Sync,
+    F: Fn(&[f64]) -> Result<(Vec<f64>, Vec<f64>), VNextError> + Sync,
+{
+    if let Ok(exact) = target.try_exact_norm() {
+        run_cross_fit_bridge_exact_mapped(
+            exact,
+            chains,
+            contract,
+            seed,
+            budget,
+            moment_dim,
+            map_moments,
+        )
+        .map(ExactIntegralEstimate::into_summary)
+    } else {
+        run_cross_fit_bridge_relative_mapped(
+            NormGuard::up_to_constant(target),
+            chains,
+            contract,
+            seed,
+            budget,
+            moment_dim,
+            map_moments,
+        )
+        .map(RelativeIntegralEstimate::into_summary)
+    }
 }
 
 /// Cross-fitted 2-fold optimal Meng–Wong bridge sampling + RQMC integral estimator in identity
@@ -2987,5 +3383,87 @@ mod tests {
             bad.absolute_log_z_hat
         );
         assert!(bad.reliable_log_z().is_none());
+    }
+
+    #[test]
+    fn norm_tag_exact_vs_relative_bridge_enforces_compile_time_provenance() {
+        use crate::target::FnTarget;
+        use numenomics_core::oracle::NormalizationError;
+
+        let make_target = |prov: NormalizationProvenance| {
+            FnTarget::new(
+                2,
+                |x| -2.0 * HALF_LN_2PI - 0.5 * (x[0] * x[0] + x[1] * x[1]),
+                |x, g| {
+                    g[0] = -x[0];
+                    g[1] = -x[1];
+                    -2.0 * HALF_LN_2PI - 0.5 * (x[0] * x[0] + x[1] * x[1])
+                },
+            )
+            .with_normalization(prov)
+        };
+
+        let mut chains = Vec::with_capacity(4);
+        for c in 0..4_u32 {
+            let mut rng = Substream::new(711, PhaseDomain::Pilot, c, 0);
+            let ch: Vec<Vec<f64>> = (0..120)
+                .map(|_| vec![rng.normal_f64(), rng.normal_f64()])
+                .collect();
+            chains.push(ch);
+        }
+
+        // Exact target succeeds through `try_exact` -> `run_cross_fit_bridge_exact`.
+        let exact_target = make_target(NormalizationProvenance::Exact);
+        let exact_guard = NormGuard::<_, ExactNorm>::try_exact(&exact_target)
+            .expect("Exact target lifts to ExactNorm");
+        let exact_est = run_cross_fit_bridge_exact(
+            exact_guard,
+            &chains,
+            OutputContract::IntegralEstimate,
+            19,
+            2_048,
+        )
+        .expect("exact bridge succeeds");
+        assert!(exact_est.is_exact());
+        assert!(exact_est.is_absolute_evidence);
+        assert_eq!(
+            exact_est.normalization_provenance,
+            NormalizationProvenance::Exact
+        );
+        let ev = exact_est.absolute_evidence();
+        assert!(ev.is_exact());
+        assert!(ev.log_z_hat().abs() < 0.05);
+        assert!(exact_est.reliable_absolute_evidence().is_some());
+
+        // Unnormalized and Unknown targets are rejected fail-closed by `try_exact` and
+        // succeed on `run_cross_fit_bridge_relative` with `is_absolute_evidence == false`.
+        for prov in [
+            NormalizationProvenance::Unnormalized,
+            NormalizationProvenance::Unknown,
+            NormalizationProvenance::KnownRelative {
+                ref_id: "base".to_owned(),
+            },
+        ] {
+            let t = make_target(prov.clone());
+            assert_eq!(
+                NormGuard::<_, ExactNorm>::try_exact(&t).unwrap_err(),
+                NormalizationError::NotExact { actual: prov }
+            );
+            let rel_est = run_cross_fit_bridge_relative(
+                NormGuard::up_to_constant(&t),
+                &chains,
+                OutputContract::IntegralEstimate,
+                19,
+                2_048,
+            )
+            .expect("relative bridge succeeds");
+            assert!(!rel_est.is_exact());
+            assert!(!rel_est.is_absolute_evidence);
+            assert!(rel_est.absolute_log_z_hat.is_none());
+            assert!(rel_est.reliable_log_z().is_none());
+            let rel_lz = rel_est.relative_log_z();
+            assert!(!rel_lz.is_exact());
+            assert!(rel_lz.log_z_hat().is_finite());
+        }
     }
 }

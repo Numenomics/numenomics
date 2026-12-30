@@ -60,7 +60,7 @@ pub mod whitebox;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use numenomics_algo::nuts::MAX_DENSE_SPD_DIM;
-use numenomics_core::oracle::NormalizationProvenance;
+use numenomics_core::oracle::{NormGuard, NormalizationProvenance};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::simd;
 use numenomics_ir::graph::{FactorGraph, FactorKind, SlotSource};
@@ -75,10 +75,7 @@ use crate::cascade::engine::adaptive_walnuts::{Stage1RecenterFn, run_adaptive_wa
 use crate::cascade::engine::compiled_target::CompiledTarget;
 use crate::cascade::engine::coordinate_symmetry::CoordinateSymmetry;
 use crate::cascade::engine::gp_collapse::{GP_CERTIFY_PROBE_EVALS, GpCollapsedTarget};
-use crate::cascade::engine::integral_estimate::{
-    output_contract_tag, run_cross_fit_bridge_integral_estimate,
-    run_cross_fit_bridge_integral_estimate_mapped,
-};
+use crate::cascade::engine::integral_estimate::output_contract_tag;
 use crate::cascade::engine::schur::{MAX_WOODBURY_P_DIM, WoodburyCollapsedTarget};
 use crate::cascade::engine::scout::{keeps_basin_for_unfold, run_parallel_scout, with_all_copies};
 use crate::cascade::heavy_tail_probe::{
@@ -92,7 +89,7 @@ use crate::cascade::plan::{
 use crate::error::VNextError;
 use crate::par::par_map;
 use crate::sampling::{self, StreamTag};
-use crate::target::{Counted, EvalCounter, Target};
+use crate::target::{Counted, EvalCounter, Target, TargetNormExt};
 
 pub use bym2_transport::{
     Bym2CalibratedParams, Bym2CalibrationOutcome, Bym2GuardedPulledTarget, MAX_PILOT_LOG_SIGMA_SD,
@@ -103,9 +100,11 @@ pub use frozen_transport::{
     FrozenTransport, FrozenTransportCoords, TransportPipeline,
 };
 pub use integral_estimate::{
-    FactorizedLeafLift, IntegralEstimateSummary,
+    ExactIntegralEstimate, FactorizedLeafLift, IntegralEstimateSummary,
     IntegralEstimateSummary as V06IntegralEstimateSummary, LOG_Z_MCSE_RELIABILITY_THRESHOLD,
-    LeafBlockCandidates, LogZReliability, eval_factorized_leaf_lift,
+    LeafBlockCandidates, LogZReliability, RelativeIntegralEstimate, TaggedIntegralEstimate,
+    eval_factorized_leaf_lift, run_cross_fit_bridge_exact, run_cross_fit_bridge_exact_mapped,
+    run_cross_fit_bridge_relative, run_cross_fit_bridge_relative_mapped,
 };
 pub use quadratic_shear::{
     MAX_QUADRATIC_SHEAR_DIM, QuadCrossTerm, QuadLinearTerm, QuadraticShearConfig,
@@ -5500,13 +5499,24 @@ fn maybe_run_integral_estimate<T: Target + Sync>(
     }
     let counter = EvalCounter::new();
     let counted = Counted::new(target, &counter);
-    let result = run_cross_fit_bridge_integral_estimate(
-        &counted,
-        chains,
-        cfg.output_contract,
-        cfg.seed,
-        ie_budget,
-    );
+    let result = match counted.try_exact_norm() {
+        Ok(exact_guard) => run_cross_fit_bridge_exact(
+            exact_guard,
+            chains,
+            cfg.output_contract,
+            cfg.seed,
+            ie_budget,
+        )
+        .map(ExactIntegralEstimate::into_summary),
+        Err(_) => run_cross_fit_bridge_relative(
+            NormGuard::up_to_constant(&counted),
+            chains,
+            cfg.output_contract,
+            cfg.seed,
+            ie_budget,
+        )
+        .map(RelativeIntegralEstimate::into_summary),
+    };
     // A failed estimate has used evaluations as well.
     diag.total_evals = diag.total_evals.saturating_add(counter.total());
     match result {
@@ -5551,8 +5561,20 @@ fn maybe_run_frozen_transport_integral_estimate<T: Target + Sync, F: FrozenDiffe
     }
     let counter = EvalCounter::new();
     let counted = Counted::new(target, &counter);
-    let pulled = FrozenPullbackTarget::new(&counted, transport);
-    let result = pulled.run_cross_fit_bridge(z_chains, cfg.output_contract, cfg.seed, ie_budget);
+    let result = match counted.try_exact_norm() {
+        Ok(exact_guard) => {
+            let pulled = FrozenPullbackTarget::from_norm_guard(exact_guard, transport);
+            pulled
+                .run_cross_fit_bridge_exact(z_chains, cfg.output_contract, cfg.seed, ie_budget)
+                .map(ExactIntegralEstimate::into_summary)
+        }
+        Err(_) => {
+            let pulled = FrozenPullbackTarget::new(&counted, transport);
+            pulled
+                .run_cross_fit_bridge_relative(z_chains, cfg.output_contract, cfg.seed, ie_budget)
+                .map(RelativeIntegralEstimate::into_summary)
+        }
+    };
     // A failed estimate has used evaluations as well.
     diag.total_evals = diag.total_evals.saturating_add(counter.total());
     match result {
@@ -5613,19 +5635,42 @@ fn maybe_run_mapped_with_frozen_transport<T: Target + Sync>(
     let orig_dim = outer_pulled.dim();
     let counter = EvalCounter::new();
     let counted = Counted::new(outer_pulled, &counter);
-    let composed = FrozenPullbackTarget::new(&counted, tf);
-    let result = composed.run_cross_fit_bridge_with_moment_map(
-        z_chains,
-        cfg.output_contract,
-        cfg.seed,
-        ie_budget,
-        orig_dim,
-        |u| {
-            let x = push_forward_outer(u);
-            let m2 = x.iter().map(|v| v * v).collect();
-            Ok((x, m2))
-        },
-    );
+    let result = match counted.try_exact_norm() {
+        Ok(exact_guard) => {
+            let composed = FrozenPullbackTarget::from_norm_guard(exact_guard, tf);
+            composed
+                .run_cross_fit_bridge_exact_with_moment_map(
+                    z_chains,
+                    cfg.output_contract,
+                    cfg.seed,
+                    ie_budget,
+                    orig_dim,
+                    |u| {
+                        let x = push_forward_outer(u);
+                        let m2 = x.iter().map(|v| v * v).collect();
+                        Ok((x, m2))
+                    },
+                )
+                .map(ExactIntegralEstimate::into_summary)
+        }
+        Err(_) => {
+            let composed = FrozenPullbackTarget::new(&counted, tf);
+            composed
+                .run_cross_fit_bridge_relative_with_moment_map(
+                    z_chains,
+                    cfg.output_contract,
+                    cfg.seed,
+                    ie_budget,
+                    orig_dim,
+                    |u| {
+                        let x = push_forward_outer(u);
+                        let m2 = x.iter().map(|v| v * v).collect();
+                        Ok((x, m2))
+                    },
+                )
+                .map(RelativeIntegralEstimate::into_summary)
+        }
+    };
     diag.total_evals = diag.total_evals.saturating_add(counter.total());
     match result {
         Ok(summary) => {
@@ -5671,19 +5716,37 @@ fn maybe_run_mapped_target_integral_estimate<T: Target + Sync>(
     }
     let orig_dim = pulled.dim();
     let counter = EvalCounter::new();
-    let result = run_cross_fit_bridge_integral_estimate_mapped(
-        &Counted::new(pulled, &counter),
-        v_chains,
-        cfg.output_contract,
-        cfg.seed,
-        ie_budget,
-        orig_dim,
-        |v| {
-            let z = push_forward(v);
-            let m2 = z.iter().map(|x| x * x).collect();
-            Ok((z, m2))
-        },
-    );
+    let counted = Counted::new(pulled, &counter);
+    let result = match counted.try_exact_norm() {
+        Ok(exact_guard) => run_cross_fit_bridge_exact_mapped(
+            exact_guard,
+            v_chains,
+            cfg.output_contract,
+            cfg.seed,
+            ie_budget,
+            orig_dim,
+            |v| {
+                let z = push_forward(v);
+                let m2 = z.iter().map(|x| x * x).collect();
+                Ok((z, m2))
+            },
+        )
+        .map(ExactIntegralEstimate::into_summary),
+        Err(_) => run_cross_fit_bridge_relative_mapped(
+            NormGuard::up_to_constant(&counted),
+            v_chains,
+            cfg.output_contract,
+            cfg.seed,
+            ie_budget,
+            orig_dim,
+            |v| {
+                let z = push_forward(v);
+                let m2 = z.iter().map(|x| x * x).collect();
+                Ok((z, m2))
+            },
+        )
+        .map(RelativeIntegralEstimate::into_summary),
+    };
     // A failed estimate has used evaluations as well.
     diag.total_evals = diag.total_evals.saturating_add(counter.total());
     match result {
@@ -5784,25 +5847,48 @@ where
     let d = peeled.dim();
     let counter = EvalCounter::new();
     let counted = Counted::new(collapsed, &counter);
-    let res = run_cross_fit_bridge_integral_estimate_mapped(
-        &counted,
-        core_chains,
-        cfg.output_contract,
-        cfg.seed,
-        ie_budget,
-        d,
-        |u_core| {
-            let (mean_u, cov_elim) = conditional_moments(u_core).ok_or_else(|| {
-                VNextError::Numerical(format!("{label} conditional moments failed"))
-            })?;
-            Ok(push_forward_conditional_moments(
-                mean_u,
-                &cov_elim,
-                elim_coords,
-                peeled,
-            ))
-        },
-    );
+    let res = match counted.try_exact_norm() {
+        Ok(exact_guard) => run_cross_fit_bridge_exact_mapped(
+            exact_guard,
+            core_chains,
+            cfg.output_contract,
+            cfg.seed,
+            ie_budget,
+            d,
+            |u_core| {
+                let (mean_u, cov_elim) = conditional_moments(u_core).ok_or_else(|| {
+                    VNextError::Numerical(format!("{label} conditional moments failed"))
+                })?;
+                Ok(push_forward_conditional_moments(
+                    mean_u,
+                    &cov_elim,
+                    elim_coords,
+                    peeled,
+                ))
+            },
+        )
+        .map(ExactIntegralEstimate::into_summary),
+        Err(_) => run_cross_fit_bridge_relative_mapped(
+            NormGuard::up_to_constant(&counted),
+            core_chains,
+            cfg.output_contract,
+            cfg.seed,
+            ie_budget,
+            d,
+            |u_core| {
+                let (mean_u, cov_elim) = conditional_moments(u_core).ok_or_else(|| {
+                    VNextError::Numerical(format!("{label} conditional moments failed"))
+                })?;
+                Ok(push_forward_conditional_moments(
+                    mean_u,
+                    &cov_elim,
+                    elim_coords,
+                    peeled,
+                ))
+            },
+        )
+        .map(RelativeIntegralEstimate::into_summary),
+    };
     let used = counter.total();
     match res {
         Ok(summary) => (Some(summary), used),

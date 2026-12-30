@@ -32,10 +32,14 @@
 
 use core::cell::RefCell;
 use core::marker::PhantomData;
+use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use numenomics_algo::transform::{AffineOperator, FrozenTransform};
-use numenomics_core::oracle::NormalizationProvenance;
+use numenomics_core::oracle::{
+    ExactNorm, ExactNormalized, HasNormalization, NormGuard, NormTag, NormalizationError,
+    NormalizationProvenance, UpToConstant,
+};
 use numenomics_core::simd;
 
 /// Process-wide monotonic identifier generator tying each [`FrozenTransport`] instance to
@@ -52,13 +56,14 @@ use crate::cascade::engine::adaptive_walnuts::ConditionalTransport;
 use crate::cascade::engine::child_funnels::ChildFunnels;
 use crate::cascade::engine::cond_gaussian::CondGaussianTransport;
 use crate::cascade::engine::integral_estimate::{
-    IntegralEstimateSummary, run_cross_fit_bridge_integral_estimate_mapped,
+    ExactIntegralEstimate, IntegralEstimateSummary, RelativeIntegralEstimate,
+    run_cross_fit_bridge_exact_mapped, run_cross_fit_bridge_relative_mapped,
 };
 use crate::cascade::engine::neck_pencil::NeckPencilTransport;
 use crate::cascade::engine::quadratic_shear::QuadraticShearTransport;
 use crate::cascade::engine::subspace_funnel::SubspaceFunnel;
 use crate::error::VNextError;
-use crate::target::Target;
+use crate::target::{Target, TargetNormExt};
 
 mod sealed {
     pub trait TransportState {}
@@ -642,7 +647,9 @@ impl FrozenTransportCoords {
     }
 }
 
-/// Exact pulled-back [`Target`] under a permanently frozen diffeomorphism `T: z -> x`:
+/// Exact pulled-back [`Target`] under a permanently frozen diffeomorphism `T: z -> x`,
+/// propagating compile-time normalization typestate `N: NormTag` ([`ExactNorm`] vs
+/// [`UpToConstant`]):
 ///
 /// `log p_Z(z) = log p(T(z)) + log|det J_T(z)|`
 ///
@@ -655,35 +662,238 @@ impl FrozenTransportCoords {
 /// - `bridge_weight_in_frozen_transport_coords`
 ///
 /// ### Compile-time guarantees
-/// Constructible **only** from a type implementing [`FrozenDiffeomorphism`] (such as
-/// [`FrozenTransport`] or [`numenomics_algo::transform::FrozenTransform`]). Both
-/// [`Target::log_density`] and [`Target::log_density_grad`] unconditionally add
-/// `log|det J_T(z)|`, so exact evidence `Z` is invariant under change of variables and
-/// omitting the Jacobian term is impossible at compile time.
-pub struct FrozenPullbackTarget<'a, T: Target + ?Sized, F: FrozenDiffeomorphism> {
-    target: &'a T,
+/// 1. Constructible **only** from a type implementing [`FrozenDiffeomorphism`] (such as
+///    [`FrozenTransport`] or [`numenomics_algo::transform::FrozenTransform`]). Both
+///    [`Target::log_density`] and [`Target::log_density_grad`] unconditionally add
+///    `log|det J_T(z)|`, so exact evidence `Z` is invariant under change of variables and
+///    omitting the Jacobian term is impossible at compile time.
+/// 2. `FrozenPullbackTarget<'a, T, F, ExactNorm>` stores a validated
+///    `NormGuard<'a, T, ExactNorm>` (0 extra bytes!) and can **only** be constructed from an
+///    [`ExactNorm`]-proven target. Calling [`Self::run_cross_fit_bridge_exact`] on a
+///    `FrozenPullbackTarget<'_, _, _, UpToConstant>` is rejected at compile time:
+///
+/// ```compile_fail
+/// use numenomics_cascade::cascade::engine::{
+///     FrozenPullbackTarget, FrozenTransport, OutputContract,
+/// };
+/// use numenomics_cascade::target::FnTarget;
+///
+/// let target = FnTarget::new(
+///     2,
+///     |x| -0.5 * (x[0] * x[0] + x[1] * x[1]),
+///     |x, g| { g[0] = -x[0]; g[1] = -x[1]; -0.5 * (x[0] * x[0] + x[1] * x[1]) },
+/// );
+/// let tf = FrozenTransport::identity(2);
+/// let pulled = FrozenPullbackTarget::new(&target, &tf); // default N = UpToConstant
+/// let z_coords = pulled.pull_back_chains(&[vec![vec![0.0, 0.0]; 16]; 2]).unwrap();
+/// // Compile error: `run_cross_fit_bridge_exact` requires `FrozenPullbackTarget<_, _, ExactNorm>`.
+/// let _ = pulled.run_cross_fit_bridge_exact(&z_coords, OutputContract::IntegralEstimate, 1, 512);
+/// ```
+///
+/// Constructing `FrozenPullbackTarget<'_, _, _, ExactNorm>` from an [`UpToConstant`]
+/// [`NormGuard`] is also a compile-time error:
+///
+/// ```compile_fail
+/// use numenomics_cascade::cascade::engine::{FrozenPullbackTarget, FrozenTransport};
+/// use numenomics_cascade::target::FnTarget;
+/// use numenomics_core::oracle::{ExactNorm, NormGuard};
+///
+/// let target = FnTarget::new(
+///     2,
+///     |x| -0.5 * (x[0] * x[0] + x[1] * x[1]),
+///     |x, g| { g[0] = -x[0]; g[1] = -x[1]; -0.5 * (x[0] * x[0] + x[1] * x[1]) },
+/// );
+/// let tf = FrozenTransport::identity(2);
+/// let rel = NormGuard::up_to_constant(&target);
+/// // Compile error: expected `NormGuard<'_, _, ExactNorm>`, found `NormGuard<'_, _, UpToConstant>`.
+/// let _pulled: FrozenPullbackTarget<'_, _, _, ExactNorm> =
+///     FrozenPullbackTarget::from_norm_guard(rel, &tf);
+/// ```
+pub struct FrozenPullbackTarget<
+    'a,
+    T: Target + ?Sized,
+    F: FrozenDiffeomorphism,
+    N: NormTag = UpToConstant,
+> {
+    target: NormGuard<'a, T, N>,
     transport: &'a F,
 }
 
-impl<T: Target + ?Sized, F: FrozenDiffeomorphism> core::fmt::Debug
-    for FrozenPullbackTarget<'_, T, F>
+impl<T: Target + ?Sized, F: FrozenDiffeomorphism> ExactNormalized
+    for FrozenPullbackTarget<'_, T, F, ExactNorm>
+{
+}
+
+impl<T: Target + ?Sized, F: FrozenDiffeomorphism, N: NormTag> HasNormalization
+    for FrozenPullbackTarget<'_, T, F, N>
+{
+    #[inline]
+    fn normalization_provenance(&self) -> NormalizationProvenance {
+        Target::normalization(self)
+    }
+}
+
+impl<T: Target + ?Sized, F: FrozenDiffeomorphism, N: NormTag> core::fmt::Debug
+    for FrozenPullbackTarget<'_, T, F, N>
 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("FrozenPullbackTarget")
             .field("dim", &self.target.dim())
             .field("is_identity", &self.transport.is_identity())
-            .field("normalization", &self.target.normalization())
+            .field("is_exact_tag", &N::IS_EXACT)
+            .field("normalization", &self.normalization())
             .finish()
     }
 }
 
-impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism> FrozenPullbackTarget<'a, T, F> {
-    /// Wrap `target` with a permanently frozen diffeomorphism `transport`.
+impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism> FrozenPullbackTarget<'a, T, F, UpToConstant> {
+    /// Wrap `target` with a permanently frozen diffeomorphism `transport` under default
+    /// [`UpToConstant`] typestate (preserves full backwards compatibility).
     ///
     /// # Panics
     /// Panics if `transport.dim() != target.dim()`.
     #[must_use]
     pub fn new(target: &'a T, transport: &'a F) -> Self {
+        Self::from_norm_guard(NormGuard::up_to_constant(target), transport)
+    }
+
+    /// Fallible constructor returning `None` on dimension mismatch.
+    #[must_use]
+    pub fn try_new(target: &'a T, transport: &'a F) -> Option<Self> {
+        Self::try_from_norm_guard(NormGuard::up_to_constant(target), transport)
+    }
+}
+
+impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism> FrozenPullbackTarget<'a, T, F, ExactNorm> {
+    /// Validate once at the runtime boundary that `target.normalization() == Exact` and wrap
+    /// `target` with `transport` under [`ExactNorm`] typestate.
+    ///
+    /// # Errors
+    /// Returns [`NormalizationError::NotExact`] if `target` does not report
+    /// [`NormalizationProvenance::Exact`].
+    ///
+    /// # Panics
+    /// Panics if `transport.dim() != target.dim()`.
+    pub fn try_exact(target: &'a T, transport: &'a F) -> Result<Self, NormalizationError> {
+        let guard = target.try_exact_norm()?;
+        Ok(Self::from_norm_guard(guard, transport))
+    }
+
+    /// Fallible constructor checking both runtime [`NormalizationProvenance::Exact`] and
+    /// dimension agreement.
+    ///
+    /// # Errors
+    /// Returns [`VNextError::InvalidInput`] on non-exact provenance or dimension mismatch.
+    pub fn try_exact_checked(target: &'a T, transport: &'a F) -> Result<Self, VNextError> {
+        if transport.dim() != target.dim() {
+            return Err(VNextError::InvalidInput(format!(
+                "FrozenPullbackTarget dimension mismatch: transport={} != target={}",
+                transport.dim(),
+                target.dim()
+            )));
+        }
+        let guard = target
+            .try_exact_norm()
+            .map_err(|err| VNextError::InvalidInput(err.to_string()))?;
+        Ok(Self {
+            target: guard,
+            transport,
+        })
+    }
+
+    /// Infallible zero-cost constructor from a compile-time-proven [`ExactNormalized`] target.
+    ///
+    /// # Panics
+    /// Panics if `transport.dim() != target.dim()`.
+    #[must_use]
+    pub fn from_exact(target: &'a T, transport: &'a F) -> Self
+    where
+        T: ExactNormalized,
+    {
+        Self::from_norm_guard(NormGuard::from_exact(target), transport)
+    }
+
+    /// Run compile-time [`ExactNorm`]-bounded cross-fitted 2-fold optimal Meng–Wong bridge
+    /// sampling + RQMC integral estimation in frozen transport `z`-coordinates, returning an
+    /// [`ExactIntegralEstimate`] (`is_absolute_evidence == true` structurally guaranteed).
+    ///
+    /// # Errors
+    /// Returns [`VNextError::InvalidInput`] on coordinate dimension mismatch, mismatched transport
+    /// instance identity, or contract violation, or propagates numerical errors from
+    /// [`run_cross_fit_bridge_exact_mapped`].
+    pub fn run_cross_fit_bridge_exact(
+        &self,
+        z_chains: &FrozenTransportCoords,
+        contract: OutputContract,
+        seed: u64,
+        budget: u64,
+    ) -> Result<ExactIntegralEstimate, VNextError>
+    where
+        T: Sync,
+    {
+        self.check_coords_match(z_chains)?;
+        let dim = self.dim();
+        run_cross_fit_bridge_exact_mapped(
+            NormGuard::from_exact(self),
+            z_chains.as_chains(),
+            contract,
+            seed,
+            budget,
+            dim,
+            |z| {
+                let x = self.push_forward_draw(z);
+                let m2 = x.iter().map(|v| v * v).collect();
+                Ok((x, m2))
+            },
+        )
+    }
+
+    /// Run compile-time [`ExactNorm`]-bounded cross-fitted bridge sampling in frozen
+    /// `z`-coordinates with a custom moment push-forward, returning [`ExactIntegralEstimate`].
+    ///
+    /// # Errors
+    /// Returns [`VNextError::InvalidInput`] on dimension mismatch, mismatched transport instance
+    /// identity, or contract violation, or propagates numerical errors from
+    /// [`run_cross_fit_bridge_exact_mapped`].
+    pub fn run_cross_fit_bridge_exact_with_moment_map<M>(
+        &self,
+        z_chains: &FrozenTransportCoords,
+        contract: OutputContract,
+        seed: u64,
+        budget: u64,
+        moment_dim: usize,
+        map_x_moments: M,
+    ) -> Result<ExactIntegralEstimate, VNextError>
+    where
+        T: Sync,
+        M: Fn(&[f64]) -> Result<(Vec<f64>, Vec<f64>), VNextError> + Sync,
+    {
+        self.check_coords_match(z_chains)?;
+        run_cross_fit_bridge_exact_mapped(
+            NormGuard::from_exact(self),
+            z_chains.as_chains(),
+            contract,
+            seed,
+            budget,
+            moment_dim,
+            |z| {
+                let x = self.push_forward_draw(z);
+                map_x_moments(&x)
+            },
+        )
+    }
+}
+
+impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism, N: NormTag>
+    FrozenPullbackTarget<'a, T, F, N>
+{
+    /// Wrap a normalization-tagged [`NormGuard<'a, T, N>`] with `transport`, preserving `N`
+    /// identically through exact change of variables `log|det J_T(z)|`.
+    ///
+    /// # Panics
+    /// Panics if `transport.dim() != target.dim()`.
+    #[must_use]
+    pub fn from_norm_guard(target: NormGuard<'a, T, N>, transport: &'a F) -> Self {
         assert_eq!(
             transport.dim(),
             target.dim(),
@@ -694,10 +904,51 @@ impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism> FrozenPullbackTarget<'a, T
         Self { target, transport }
     }
 
-    /// Fallible constructor returning `None` on dimension mismatch.
+    /// Fallible constructor preserving `N: NormTag`, returning `None` on dimension mismatch.
     #[must_use]
-    pub fn try_new(target: &'a T, transport: &'a F) -> Option<Self> {
+    pub fn try_from_norm_guard(target: NormGuard<'a, T, N>, transport: &'a F) -> Option<Self> {
         (transport.dim() == target.dim()).then_some(Self { target, transport })
+    }
+
+    /// Borrow the underlying normalization-tagged target guard.
+    #[inline]
+    #[must_use]
+    pub const fn norm_guard(&self) -> NormGuard<'a, T, N> {
+        self.target
+    }
+
+    /// Compile-time constant indicating whether this pullback target carries [`ExactNorm`].
+    #[inline]
+    #[must_use]
+    pub const fn is_exact(&self) -> bool {
+        N::IS_EXACT
+    }
+
+    /// Soundly weaken this pullback target to [`UpToConstant`] (zero cost).
+    #[inline]
+    #[must_use]
+    pub const fn into_up_to_constant(self) -> FrozenPullbackTarget<'a, T, F, UpToConstant> {
+        FrozenPullbackTarget {
+            target: self.target.into_up_to_constant(),
+            transport: self.transport,
+        }
+    }
+
+    /// Attempt to lift this pullback target to [`ExactNorm`] via a single runtime provenance
+    /// check at the boundary.
+    ///
+    /// # Errors
+    /// Returns [`NormalizationError::NotExact`] if the wrapped target does not report
+    /// [`NormalizationProvenance::Exact`].
+    #[inline]
+    pub fn try_upgrade_exact(
+        &self,
+    ) -> Result<FrozenPullbackTarget<'a, T, F, ExactNorm>, NormalizationError> {
+        let guard = self.target.inner().try_exact_norm()?;
+        Ok(FrozenPullbackTarget {
+            target: guard,
+            transport: self.transport,
+        })
     }
 
     /// Borrow the underlying frozen diffeomorphism.
@@ -711,7 +962,7 @@ impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism> FrozenPullbackTarget<'a, T
     #[inline]
     #[must_use]
     pub const fn inner(&self) -> &'a T {
-        self.target
+        self.target.inner()
     }
 
     /// Push a `z`-coordinate draw forward to original `x = T(z)` coordinates (for moment
@@ -754,29 +1005,28 @@ impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism> FrozenPullbackTarget<'a, T
         Ok(())
     }
 
-    /// Run cross-fitted 2-fold optimal Meng–Wong bridge sampling + RQMC integral estimation in
-    /// frozen transport `z`-coordinates, evaluating `log p(T(z)) + log|det J_T(z)|` (exact
-    /// `log Z` invariance) while pushing first and second moments back to original `x = T(z)`
-    /// coordinates.
+    /// Run relative / up-to-constant cross-fitted 2-fold optimal Meng–Wong bridge sampling in
+    /// frozen transport `z`-coordinates, returning [`RelativeIntegralEstimate`]
+    /// (`is_absolute_evidence == false` structurally guaranteed).
     ///
     /// # Errors
     /// Returns [`VNextError::InvalidInput`] on coordinate dimension mismatch, mismatched transport
     /// instance identity, or contract violation, or propagates numerical errors from
-    /// [`run_cross_fit_bridge_integral_estimate_mapped`].
-    pub fn run_cross_fit_bridge(
+    /// [`run_cross_fit_bridge_relative_mapped`].
+    pub fn run_cross_fit_bridge_relative(
         &self,
         z_chains: &FrozenTransportCoords,
         contract: OutputContract,
         seed: u64,
         budget: u64,
-    ) -> Result<IntegralEstimateSummary, VNextError>
+    ) -> Result<RelativeIntegralEstimate, VNextError>
     where
         T: Sync,
     {
         self.check_coords_match(z_chains)?;
         let dim = self.dim();
-        run_cross_fit_bridge_integral_estimate_mapped(
-            self,
+        run_cross_fit_bridge_relative_mapped(
+            NormGuard::up_to_constant(self),
             z_chains.as_chains(),
             contract,
             seed,
@@ -790,14 +1040,81 @@ impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism> FrozenPullbackTarget<'a, T
         )
     }
 
+    /// Run relative / up-to-constant cross-fitted bridge sampling in frozen `z`-coordinates with
+    /// a custom moment push-forward, returning [`RelativeIntegralEstimate`].
+    ///
+    /// # Errors
+    /// Returns [`VNextError::InvalidInput`] on dimension mismatch, mismatched transport instance
+    /// identity, or contract violation, or propagates numerical errors from
+    /// [`run_cross_fit_bridge_relative_mapped`].
+    pub fn run_cross_fit_bridge_relative_with_moment_map<M>(
+        &self,
+        z_chains: &FrozenTransportCoords,
+        contract: OutputContract,
+        seed: u64,
+        budget: u64,
+        moment_dim: usize,
+        map_x_moments: M,
+    ) -> Result<RelativeIntegralEstimate, VNextError>
+    where
+        T: Sync,
+        M: Fn(&[f64]) -> Result<(Vec<f64>, Vec<f64>), VNextError> + Sync,
+    {
+        self.check_coords_match(z_chains)?;
+        run_cross_fit_bridge_relative_mapped(
+            NormGuard::up_to_constant(self),
+            z_chains.as_chains(),
+            contract,
+            seed,
+            budget,
+            moment_dim,
+            |z| {
+                let x = self.push_forward_draw(z);
+                map_x_moments(&x)
+            },
+        )
+    }
+
+    /// Run cross-fitted 2-fold optimal Meng–Wong bridge sampling + RQMC integral estimation in
+    /// frozen transport `z`-coordinates, evaluating `log p(T(z)) + log|det J_T(z)|` (exact
+    /// `log Z` invariance) while pushing first and second moments back to original `x = T(z)`
+    /// coordinates.
+    ///
+    /// Routes through [`Self::try_upgrade_exact`] ONCE at the boundary into
+    /// [`FrozenPullbackTarget::run_cross_fit_bridge_exact`] (for `Exact` targets) or
+    /// [`Self::run_cross_fit_bridge_relative`] (for non-exact targets).
+    ///
+    /// # Errors
+    /// Returns [`VNextError::InvalidInput`] on coordinate dimension mismatch, mismatched transport
+    /// instance identity, or contract violation, or propagates numerical errors from the bridge
+    /// estimator.
+    pub fn run_cross_fit_bridge(
+        &self,
+        z_chains: &FrozenTransportCoords,
+        contract: OutputContract,
+        seed: u64,
+        budget: u64,
+    ) -> Result<IntegralEstimateSummary, VNextError>
+    where
+        T: Sync,
+    {
+        if let Ok(exact) = self.try_upgrade_exact() {
+            exact
+                .run_cross_fit_bridge_exact(z_chains, contract, seed, budget)
+                .map(ExactIntegralEstimate::into_summary)
+        } else {
+            self.run_cross_fit_bridge_relative(z_chains, contract, seed, budget)
+                .map(RelativeIntegralEstimate::into_summary)
+        }
+    }
+
     /// Run cross-fitted bridge sampling in frozen `z`-coordinates with a custom moment push-forward
     /// (used when composing an outer white-box diffeomorphism with an inner black-box frozen
     /// transport).
     ///
     /// # Errors
     /// Returns [`VNextError::InvalidInput`] on dimension mismatch, mismatched transport instance
-    /// identity, or contract violation, or propagates numerical errors from
-    /// [`run_cross_fit_bridge_integral_estimate_mapped`].
+    /// identity, or contract violation, or propagates numerical errors from the bridge estimator.
     pub fn run_cross_fit_bridge_with_moment_map<M>(
         &self,
         z_chains: &FrozenTransportCoords,
@@ -811,23 +1128,34 @@ impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism> FrozenPullbackTarget<'a, T
         T: Sync,
         M: Fn(&[f64]) -> Result<(Vec<f64>, Vec<f64>), VNextError> + Sync,
     {
-        self.check_coords_match(z_chains)?;
-        run_cross_fit_bridge_integral_estimate_mapped(
-            self,
-            z_chains.as_chains(),
-            contract,
-            seed,
-            budget,
-            moment_dim,
-            |z| {
-                let x = self.push_forward_draw(z);
-                map_x_moments(&x)
-            },
-        )
+        if let Ok(exact) = self.try_upgrade_exact() {
+            exact
+                .run_cross_fit_bridge_exact_with_moment_map(
+                    z_chains,
+                    contract,
+                    seed,
+                    budget,
+                    moment_dim,
+                    map_x_moments,
+                )
+                .map(ExactIntegralEstimate::into_summary)
+        } else {
+            self.run_cross_fit_bridge_relative_with_moment_map(
+                z_chains,
+                contract,
+                seed,
+                budget,
+                moment_dim,
+                map_x_moments,
+            )
+            .map(RelativeIntegralEstimate::into_summary)
+        }
     }
 }
 
-impl<T: Target + ?Sized, F: FrozenDiffeomorphism> Target for FrozenPullbackTarget<'_, T, F> {
+impl<T: Target + ?Sized, F: FrozenDiffeomorphism, N: NormTag> Target
+    for FrozenPullbackTarget<'_, T, F, N>
+{
     #[inline]
     fn dim(&self) -> usize {
         self.target.dim()
@@ -892,7 +1220,11 @@ impl<T: Target + ?Sized, F: FrozenDiffeomorphism> Target for FrozenPullbackTarge
     fn normalization(&self) -> NormalizationProvenance {
         // Exact change of variables `∫ p(T(z)) |det J_T(z)| dz = ∫ p(x) dx = Z` preserves
         // normalization provenance identically.
-        self.target.normalization()
+        if N::IS_EXACT {
+            NormalizationProvenance::Exact
+        } else {
+            self.target.inner().normalization()
+        }
     }
 
     #[inline]
@@ -900,6 +1232,27 @@ impl<T: Target + ?Sized, F: FrozenDiffeomorphism> Target for FrozenPullbackTarge
         self.target.param_names()
     }
 }
+
+// Compile-time zero-overhead layout assertions for `FrozenPullbackTarget` (0 extra bytes).
+const _: () = {
+    assert!(
+        size_of::<FrozenPullbackTarget<'_, crate::target::GraphTarget, FrozenTransport, ExactNorm>>(
+        ) == size_of::<(&crate::target::GraphTarget, &FrozenTransport)>()
+    );
+    assert!(
+        size_of::<
+            FrozenPullbackTarget<'_, crate::target::GraphTarget, FrozenTransport, UpToConstant>,
+        >() == size_of::<(&crate::target::GraphTarget, &FrozenTransport)>()
+    );
+    assert!(
+        size_of::<FrozenPullbackTarget<'_, dyn Target, FrozenTransport, ExactNorm>>()
+            == size_of::<(&dyn Target, &FrozenTransport)>()
+    );
+    assert!(
+        size_of::<FrozenPullbackTarget<'_, dyn Target, FrozenTransport, UpToConstant>>()
+            == size_of::<(&dyn Target, &FrozenTransport)>()
+    );
+};
 
 #[cfg(test)]
 mod tests {
@@ -1410,5 +1763,100 @@ mod tests {
         );
         assert_eq!(summary.log_z_reliability, LogZReliability::Reliable);
         assert_eq!(summary.absolute_log_z_hat, Some(summary.log_z_hat));
+    }
+
+    #[test]
+    fn frozen_pullback_norm_tag_propagates_exact_and_rejects_unnormalized_fail_closed() {
+        use crate::target::SyncOracleTarget;
+        use numenomics_core::golden::{Rosenbrock2D, StandardNormal};
+
+        let tf = FrozenTransport::identity(2);
+
+        // 1. Runtime Exact target -> try_exact -> FrozenPullbackTarget<..., ExactNorm> -> exact bridge.
+        let exact_fn = FnTarget::new(
+            2,
+            |x| -2.0 * HALF_LN_2PI - 0.5 * (x[0] * x[0] + x[1] * x[1]),
+            |x, g| {
+                g[0] = -x[0];
+                g[1] = -x[1];
+                -2.0 * HALF_LN_2PI - 0.5 * (x[0] * x[0] + x[1] * x[1])
+            },
+        )
+        .with_normalization(NormalizationProvenance::Exact);
+
+        let guard = NormGuard::<_, ExactNorm>::try_exact(&exact_fn)
+            .expect("Exact FnTarget lifts to ExactNorm");
+        let pulled_exact: FrozenPullbackTarget<'_, _, _, ExactNorm> =
+            FrozenPullbackTarget::from_norm_guard(guard, &tf);
+        assert!(pulled_exact.is_exact());
+        assert_eq!(pulled_exact.normalization(), NormalizationProvenance::Exact);
+
+        let mut x_chains = Vec::with_capacity(4);
+        for c in 0..4_u32 {
+            let mut rng = Substream::new(313, PhaseDomain::Pilot, c, 0);
+            let ch: Vec<Vec<f64>> = (0..120)
+                .map(|_| vec![rng.normal_f64(), rng.normal_f64()])
+                .collect();
+            x_chains.push(ch);
+        }
+        let z_coords = pulled_exact
+            .pull_back_chains(&x_chains)
+            .expect("pullback succeeds");
+
+        let exact_est = pulled_exact
+            .run_cross_fit_bridge_exact(&z_coords, OutputContract::IntegralEstimate, 42, 2_048)
+            .expect("exact bridge on ExactNorm FrozenPullbackTarget succeeds");
+        assert!(exact_est.is_exact());
+        assert!(exact_est.is_absolute_evidence);
+        assert!(exact_est.absolute_evidence().log_z_hat().abs() < 0.05);
+        assert_eq!(
+            exact_est.absolute_log_z_hat,
+            Some(exact_est.absolute_evidence().log_z_hat())
+        );
+
+        // 2. Compile-time-known exact golden target (`StandardNormal`) -> infallible `from_exact`.
+        let std_normal = SyncOracleTarget::new(StandardNormal::new(2));
+        let pulled_infallible = FrozenPullbackTarget::from_exact(&std_normal, &tf);
+        assert!(pulled_infallible.is_exact());
+        let exact_golden = pulled_infallible
+            .run_cross_fit_bridge_exact(&z_coords, OutputContract::IntegralEstimate, 42, 2_048)
+            .expect("infallible exact bridge succeeds");
+        assert!(exact_golden.is_absolute_evidence);
+        assert!(exact_golden.absolute_evidence().log_z_hat().abs() < 0.05);
+
+        // 3. Unnormalized & Unknown targets fail closed on `try_exact` and run relative bridge.
+        let unnorm = SyncOracleTarget::new(Rosenbrock2D::default());
+        assert_eq!(
+            FrozenPullbackTarget::try_exact(&unnorm, &tf).unwrap_err(),
+            NormalizationError::NotExact {
+                actual: NormalizationProvenance::Unnormalized,
+            }
+        );
+
+        let unknown = FnTarget::new(
+            2,
+            |x| -0.5 * (x[0] * x[0] + x[1] * x[1]),
+            |x, g| {
+                g[0] = -x[0];
+                g[1] = -x[1];
+                -0.5 * (x[0] * x[0] + x[1] * x[1])
+            },
+        );
+        assert_eq!(
+            FrozenPullbackTarget::try_exact(&unknown, &tf).unwrap_err(),
+            NormalizationError::NotExact {
+                actual: NormalizationProvenance::Unknown,
+            }
+        );
+        let pulled_rel = FrozenPullbackTarget::new(&unknown, &tf);
+        assert!(!pulled_rel.is_exact());
+        let rel_est = pulled_rel
+            .run_cross_fit_bridge_relative(&z_coords, OutputContract::IntegralEstimate, 42, 2_048)
+            .expect("relative bridge succeeds");
+        assert!(!rel_est.is_exact());
+        assert!(!rel_est.is_absolute_evidence);
+        assert!(rel_est.absolute_log_z_hat.is_none());
+        assert!(!rel_est.relative_log_z().is_exact());
+        assert!(rel_est.relative_log_z().log_z_hat().is_finite());
     }
 }

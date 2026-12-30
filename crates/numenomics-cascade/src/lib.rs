@@ -70,13 +70,16 @@ pub mod tce;
 pub use cascade::engine::{
     Adapting, AdaptingTransport, CascadeConfig, CascadeDiagnostics, CascadeKernel, CascadeOutput,
     CertifiedLogZEnclosure, CollapsedCoreSampleOutput, CollapsedNormalGroup,
-    CollapsedNormalHierarchy, DEFAULT_SQUEEZE_BINS, FisherDampingConfig, Frozen,
-    FrozenDiffeomorphism, FrozenPullbackTarget, FrozenTransport, FrozenTransportCoords,
+    CollapsedNormalHierarchy, DEFAULT_SQUEEZE_BINS, ExactIntegralEstimate, FisherDampingConfig,
+    Frozen, FrozenDiffeomorphism, FrozenPullbackTarget, FrozenTransport, FrozenTransportCoords,
     GaussianLocationPrior, GroupSuffBounds, LOG_Z_MCSE_RELIABILITY_THRESHOLD, LogZReliability,
     MAX_QUADRATIC_SHEAR_DIM, OutputContract, PiecewiseSqueezeEnvelope, QuadCrossTerm,
     QuadLinearTerm, QuadraticShearConfig, QuadraticShearDiagnostics, QuadraticShearTransport,
-    RawSqueezeBin, ScalePrior1D, SqueezeError, SqueezeTelemetry, TransportPipeline,
-    WarmupDisagreementConfig, run_cascade, run_cascade_with_model,
+    RawSqueezeBin, RelativeIntegralEstimate, ScalePrior1D, SqueezeError, SqueezeTelemetry,
+    TaggedIntegralEstimate, TransportPipeline, WarmupDisagreementConfig, run_cascade,
+    run_cascade_with_model,
 };
 pub use error::VNextError;
-pub use target::{FnTarget, GraphTarget, MixedTarget, Target};
+pub use target::{
+    ExactNormalizedTarget, FnTarget, GraphTarget, MixedTarget, Target, TargetNormExt,
+};

@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::oracle::{
-    CapabilitySet, CoordinateSpace, DensityOracle, ExecutionAffinity, LocalOracle,
-    NormalizationProvenance, OracleDescriptor, OracleKind, ReferenceMeasure, SimulatorOracle,
-    SyncOracle,
+    CapabilitySet, CoordinateSpace, DensityOracle, ExactNorm, ExecutionAffinity, LocalOracle,
+    NormGuard, NormalizationError, NormalizationProvenance, OracleDescriptor, OracleKind,
+    ReferenceMeasure, SimulatorOracle, SyncOracle,
 };
 
 /// Low-precision draft arithmetic format for mixed-precision verification methods.
@@ -508,11 +508,13 @@ impl InferencePlan {
 
             match self.output_request {
                 OutputRequest::AbsoluteEvidence => {
-                    if semantics.normalization != NormalizationProvenance::Exact {
+                    if let Err(err) = NormGuard::<_, ExactNorm>::try_exact_from_provenance(
+                        descriptor,
+                        semantics.normalization.clone(),
+                    ) {
                         return Err(PlanValidationError::IncompatibleDensitySemantics {
                             detail: format!(
-                                "AbsoluteEvidence requires NormalizationProvenance::Exact, got {:?}",
-                                semantics.normalization
+                                "AbsoluteEvidence requires NormalizationProvenance::Exact ({err})"
                             ),
                         });
                     }
@@ -815,7 +817,7 @@ impl<O: LocalOracle + ?Sized> PreparedRun<'_, O, NutsPlan> {
     }
 }
 
-impl<O: LocalOracle + ?Sized> PreparedRun<'_, O, InferencePlan> {
+impl<'o, O: LocalOracle + ?Sized> PreparedRun<'o, O, InferencePlan> {
     /// Verify that the bound Oracle unconditionally satisfies NUTS requirements (`Lebesgue`,
     /// `UnconstrainedEuclidean` + `includes_jacobian`, `LOG_DENSITY | GRAD`) and mint a
     /// sealed [`NutsExecutionToken`].
@@ -829,6 +831,17 @@ impl<O: LocalOracle + ?Sized> PreparedRun<'_, O, InferencePlan> {
         let descriptor = self.oracle.descriptor();
         validate_nuts_oracle_descriptor(&descriptor)?;
         Ok(NutsExecutionToken(()))
+    }
+
+    /// Validate once at the runtime boundary that the bound Oracle reports
+    /// [`NormalizationProvenance::Exact`], returning a zero-cost [`NormGuard<'o, O, ExactNorm>`]
+    /// compile-time proof for absolute-evidence paths.
+    ///
+    /// # Errors
+    /// Returns [`NormalizationError`] if the Oracle has no density semantics or its
+    /// normalization provenance is not [`NormalizationProvenance::Exact`].
+    pub fn try_exact_norm(&self) -> Result<NormGuard<'o, O, ExactNorm>, NormalizationError> {
+        NormGuard::<_, ExactNorm>::try_exact_oracle(self.oracle)
     }
 }
 
@@ -883,7 +896,7 @@ impl<O: SyncOracle + ?Sized> PreparedParallelRun<'_, O, NutsPlan> {
     }
 }
 
-impl<O: SyncOracle + ?Sized> PreparedParallelRun<'_, O, InferencePlan> {
+impl<'o, O: SyncOracle + ?Sized> PreparedParallelRun<'o, O, InferencePlan> {
     /// Verify that the bound `SyncOracle` unconditionally satisfies NUTS requirements (`Lebesgue`,
     /// `UnconstrainedEuclidean` + `includes_jacobian`, `LOG_DENSITY | GRAD`) and mint a
     /// sealed [`NutsExecutionToken`].
@@ -894,6 +907,17 @@ impl<O: SyncOracle + ?Sized> PreparedParallelRun<'_, O, InferencePlan> {
         let descriptor = self.oracle.descriptor();
         validate_nuts_oracle_descriptor(&descriptor)?;
         Ok(NutsExecutionToken(()))
+    }
+
+    /// Validate once at the runtime boundary that the bound `SyncOracle` reports
+    /// [`NormalizationProvenance::Exact`], returning a zero-cost [`NormGuard<'o, O, ExactNorm>`]
+    /// compile-time proof for absolute-evidence paths.
+    ///
+    /// # Errors
+    /// Returns [`NormalizationError`] if the Oracle has no density semantics or its
+    /// normalization provenance is not [`NormalizationProvenance::Exact`].
+    pub fn try_exact_norm(&self) -> Result<NormGuard<'o, O, ExactNorm>, NormalizationError> {
+        NormGuard::<_, ExactNorm>::try_exact_oracle(self.oracle)
     }
 }
 

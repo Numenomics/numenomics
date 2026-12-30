@@ -8,6 +8,7 @@ pub mod cert;
 pub mod dense;
 pub mod golden;
 pub mod hmm;
+pub mod norm;
 pub mod oracle;
 pub mod plan;
 pub mod result;
@@ -16,3 +17,8 @@ pub mod simd;
 pub mod special;
 pub mod stats;
 pub mod vmath;
+
+pub use norm::{
+    AbsoluteEvidence, ExactNorm, ExactNormalized, ExactProof, HasNormalization, NormGuard, NormTag,
+    NormalizationError, RelativeLogZ, TaggedLogZ, UpToConstant,
+};
