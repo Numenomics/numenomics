@@ -966,6 +966,7 @@ dependencies = [
 name = "numenomics-passes"
 version = "0.8.0"
 dependencies = [
+ "numenomics-algo",
  "numenomics-cert",
  "numenomics-core",
  "numenomics-ir",
