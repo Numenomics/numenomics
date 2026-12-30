@@ -40,7 +40,7 @@ All notable changes to Numenomics are documented in this file.
 - Portable `wgpu`/WGSL `ScratchSlotPool` pipeline/buffer caching, pre-GPU `eval_soa` skip, and zero-weight CDF hardening (`#343`).
 - `QuadraticShear` on `ConditionalTransport` and `FrozenTransport` (`5.2–19.9×` ESS/1k-evals on curved ridges, `#344`, `pudding#183`).
 
-## [0.8.1] - 2026-12-29 (`5bbc285e`)
+## [0.8.1] - 2026-12-30 (`a4f82a4e`, off `5bbc285e`)
 
 - Certified Pass 4 dense RBF GP marginalization with non-deduplicating Matheron reconstruction (`#308`, `#311`).
 - `SparseGaussian` transport, `ArrayMap::GaussTransport`, and SV tridiagonal transport (`#309`, `#314`).
