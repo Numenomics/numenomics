@@ -1302,6 +1302,10 @@ fn expr_contains_user_ode(
 }
 
 /// Outcome of checking a single support constraint on a lowered expression.
+///
+/// Runtime `AssertPosFinite` witnesses yield `0.0` (zero derivative) inside support and an
+/// internal `NaN` on violation without short-circuiting straight-line ops; public soundness
+/// relies on `CompiledDensity` rejecting non-finite objectives before reverse-mode AD or HVP.
 enum SupportWitness {
     /// Statically verified inside support at bind/lower time: emits zero runtime ops.
     Valid,
@@ -6008,19 +6012,28 @@ impl<'a> LowerCtx<'a> {
             } else if let Some(bounds) = modifier.and_then(DistModifier::trunc_bounds) {
                 let raw = self.lower_scalar_dist_expr(family, x.clone(), &a, unit_u.clone())?;
                 let norm = self.scalar_trunc_log_norm(family, &a, bounds)?;
-                let mut guarded =
-                    self.apply_family_support_guards(family, &x, &a, unit_u.is_some(), raw - norm)?;
-                let mut bound_witnesses = WitnessAccum::default();
-                if let Some(lo_e) = bounds.lo {
-                    let lo = self.lower_expr(lo_e)?.as_scalar()?.clone();
-                    bound_witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, &x, &lo)?);
+                if norm.as_const().is_some_and(|v| !v.is_finite()) {
+                    Expr::c(f64::NEG_INFINITY)
+                } else {
+                    let mut guarded = self.apply_family_support_guards(
+                        family,
+                        &x,
+                        &a,
+                        unit_u.is_some(),
+                        raw - norm,
+                    )?;
+                    let mut bound_witnesses = WitnessAccum::default();
+                    if let Some(lo_e) = bounds.lo {
+                        let lo = self.lower_expr(lo_e)?.as_scalar()?.clone();
+                        bound_witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, &x, &lo)?);
+                    }
+                    if let Some(hi_e) = bounds.hi {
+                        let hi = self.lower_expr(hi_e)?.as_scalar()?.clone();
+                        bound_witnesses.push(self.witness_outside_cmp(BranchCmp::Gt, &x, &hi)?);
+                    }
+                    guarded = bound_witnesses.apply(guarded);
+                    guarded
                 }
-                if let Some(hi_e) = bounds.hi {
-                    let hi = self.lower_expr(hi_e)?.as_scalar()?.clone();
-                    bound_witnesses.push(self.witness_outside_cmp(BranchCmp::Gt, &x, &hi)?);
-                }
-                guarded = bound_witnesses.apply(guarded);
-                guarded
             } else {
                 let raw = self.lower_scalar_dist_expr(family, x.clone(), &a, unit_u.clone())?;
                 self.apply_family_support_guards(family, &x, &a, unit_u.is_some(), raw)?
@@ -6097,6 +6110,8 @@ impl<'a> LowerCtx<'a> {
     /// Constant (`Stage::Data` / `Static`) inputs are verified once at bind/lower time with
     /// zero runtime ops; dynamic inputs emit `UnOp::AssertPosFinite` (hash-consed / CSE'd
     /// when shared across a plate and SIMD-batched when varying, never creating a `CondBranch`).
+    /// On violation, `AssertPosFinite` produces an internal `NaN` without short-circuiting
+    /// straight-line ops; `CompiledDensity` rejects non-finite objectives before reverse AD/HVP.
     fn witness_pos_finite(&mut self, x: &Expr) -> Result<SupportWitness, String> {
         if let Some(c) = x.as_const() {
             return Ok(if c > 0.0 && c.is_finite() {
@@ -6109,7 +6124,27 @@ impl<'a> LowerCtx<'a> {
         Ok(SupportWitness::Runtime(w))
     }
 
-    /// Branchless witness enforcing `lhs > rhs` (both finite).
+    /// Branchless open unit-interval witness enforcing `0.0 < x < 1.0` (both finite).
+    ///
+    /// Because `x > 0.0` is enforced alongside `1.0 - x > 0.0`, `1.0 - x` cannot overflow to
+    /// `+inf` on any valid input, keeping `Beta`/`Bernoulli`/`Binomial`/`AsymLaplace`/`Wiener`
+    /// completely branchless.
+    fn push_unit_open_witnesses(
+        &mut self,
+        x: &Expr,
+        witnesses: &mut WitnessAccum,
+    ) -> Result<(), String> {
+        witnesses.push(self.witness_pos_finite(x)?);
+        let one_minus_x = Expr::c(1.0) - x.clone();
+        witnesses.push(self.witness_pos_finite(&one_minus_x)?);
+        Ok(())
+    }
+
+    /// Witness enforcing `lhs > rhs` without false overflow rejection when `lhs - rhs = +inf`
+    /// (e.g. finite dynamic bounds `lhs = 1e308, rhs = -1e308`).
+    ///
+    /// Specializes comparisons against `0.0` to branchless `UnOp::AssertPosFinite`, and lowers
+    /// general dynamic pairs to a flat 0-capture standalone comparison (`Le -> -inf`, else `0.0`).
     fn witness_gt(&mut self, lhs: &Expr, rhs: &Expr) -> Result<SupportWitness, String> {
         if let (Some(a), Some(b)) = (lhs.as_const(), rhs.as_const()) {
             return Ok(if a.is_finite() && b.is_finite() && a > b {
@@ -6121,19 +6156,31 @@ impl<'a> LowerCtx<'a> {
         if rhs.as_const() == Some(0.0) {
             return self.witness_pos_finite(lhs);
         }
-        let diff = lhs.clone() - rhs.clone();
-        self.witness_pos_finite(&diff)
+        if lhs.as_const() == Some(0.0) {
+            return self.witness_pos_finite(&(-rhs.clone()));
+        }
+        let lb = self.builder.bind(lhs)?;
+        let rb = self.builder.bind(rhs)?;
+        let out = self.builder.cond_branch(
+            BranchCmp::Le,
+            lb,
+            rb,
+            &[],
+            &[Expr::c(f64::NEG_INFINITY)],
+            &[Expr::c(0.0)],
+        )?;
+        Ok(SupportWitness::Runtime(out.into_iter().next().unwrap()))
     }
 
     /// Support witness rejecting points where `lhs <cmp> rhs` holds (or either operand is
     /// non-finite), without wrapping the factor body inside a `CondBranch`.
     ///
     /// - Constant (`Stage::Data` / `Static`) comparisons are checked once at bind/lower time.
-    /// - Strict-positivity / strict-ordering guards (`Le`, `Ge`) lower to branchless
+    /// - Strict zero-bound guards (`x <= 0` / `x >= 0` against `0.0`) lower to branchless
     ///   `UnOp::AssertPosFinite`.
-    /// - Dynamic non-strict guards (`Lt`, `Gt`, `Eq`, `Ne`) emit a 0-capture standalone
-    ///   `CondBranch` (`-inf` vs `0.0`) whose bound operands allow automatic CSE across
-    ///   invariant plates and single-batch `CondBranchBatch` fusion across varying plates.
+    /// - Other dynamic comparisons emit a 0-capture standalone `CondBranch` (`-inf` vs `0.0`)
+    ///   whose bound operands allow automatic CSE across invariant plates and single-batch
+    ///   `CondBranchBatch` fusion across varying plates.
     fn witness_outside_cmp(
         &mut self,
         cmp: BranchCmp,
@@ -6191,8 +6238,7 @@ impl<'a> LowerCtx<'a> {
             }
             DistFamily::AsymLaplace => {
                 witnesses.push(self.witness_pos_finite(&args[1])?);
-                witnesses.push(self.witness_pos_finite(&args[2])?);
-                witnesses.push(self.witness_gt(&Expr::c(1.0), &args[2])?);
+                self.push_unit_open_witnesses(&args[2], witnesses)?;
             }
             DistFamily::VonMises => {
                 witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, &args[1], &Expr::c(0.0))?);
@@ -6204,8 +6250,7 @@ impl<'a> LowerCtx<'a> {
             DistFamily::Wiener => {
                 witnesses.push(self.witness_pos_finite(&args[0])?);
                 witnesses.push(self.witness_pos_finite(&args[1])?);
-                witnesses.push(self.witness_pos_finite(&args[2])?);
-                witnesses.push(self.witness_gt(&Expr::c(1.0), &args[2])?);
+                self.push_unit_open_witnesses(&args[2], witnesses)?;
             }
             DistFamily::HalfNormal
             | DistFamily::HalfCauchy
@@ -6214,13 +6259,11 @@ impl<'a> LowerCtx<'a> {
                 witnesses.push(self.witness_pos_finite(&args[0])?);
             }
             DistFamily::Bernoulli => {
-                witnesses.push(self.witness_pos_finite(&args[0])?);
-                witnesses.push(self.witness_gt(&Expr::c(1.0), &args[0])?);
+                self.push_unit_open_witnesses(&args[0], witnesses)?;
             }
             DistFamily::Binomial => {
                 witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, &args[0], &Expr::c(0.0))?);
-                witnesses.push(self.witness_pos_finite(&args[1])?);
-                witnesses.push(self.witness_gt(&Expr::c(1.0), &args[1])?);
+                self.push_unit_open_witnesses(&args[1], witnesses)?;
             }
             DistFamily::BinomialLogit => {
                 witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, &args[0], &Expr::c(0.0))?);
@@ -6298,8 +6341,7 @@ impl<'a> LowerCtx<'a> {
                 witnesses.push(self.witness_pos_finite(x)?);
             }
             DistFamily::Beta | DistFamily::Kumaraswamy if !has_unit_u => {
-                witnesses.push(self.witness_pos_finite(x)?);
-                witnesses.push(self.witness_gt(&Expr::c(1.0), x)?);
+                self.push_unit_open_witnesses(x, &mut witnesses)?;
             }
             DistFamily::Uniform => {
                 witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, x, &args[0])?);
@@ -7231,8 +7273,7 @@ impl<'a> LowerCtx<'a> {
             witnesses.push(self.witness_pos_finite(&args[0])?);
             // Survival convention allows `tau == 0.0` (only `tau < 0.0` is outside support).
             witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, &args[1], &Expr::c(0.0))?);
-            witnesses.push(self.witness_pos_finite(&args[2])?);
-            witnesses.push(self.witness_gt(&Expr::c(1.0), &args[2])?);
+            self.push_unit_open_witnesses(&args[2], &mut witnesses)?;
             return Ok(witnesses.apply(raw));
         }
         self.apply_family_param_guards(family, args, raw)

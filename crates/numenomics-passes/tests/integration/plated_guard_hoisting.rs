@@ -703,3 +703,229 @@ model zero_weight_guard(y: real) {
             .is_some()
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn astra_p1_dynamic_extreme_bounds_and_static_invalid_trunc_and_p2_edge_parity() {
+    let mut scratch = ReducedScratch::default();
+
+    // P1 #1: Dynamic ordered bounds `hi = 1e308, lo = -1e308` (`hi - lo = +inf` in IEEE-754)
+    // MUST NOT falsely trigger OutsideSupport in two-sided `cens(lo, hi)` or `trunc(lo, hi)`.
+    let cens_extreme_src = r"
+model cens_extreme_bounds {
+    lo ~ flat()
+    hi ~ flat()
+    x ~ normal(0, 1) | cens(lo, hi)
+}
+";
+    let (cens_model, cens_post) =
+        compile_and_bind(cens_extreme_src, "cens_extreme_bounds", &BoundData::new());
+    let q_cens = [-1e308_f64, 1e308_f64, 0.25];
+    let mut g_cens = [0.0; 3];
+    let Outcome::Finite(lp_cens) = cens_post.eval_value_grad(&q_cens, &mut g_cens, &mut scratch)
+    else {
+        panic!("cens(-1e308, 1e308) must accept finite ordered bounds");
+    };
+    let Outcome::Finite(ref_cens) =
+        ref_unconstrained_lp(&cens_model, &cens_post, &DataEnv::new(), &q_cens)
+    else {
+        panic!("RefInterpreter must accept cens(-1e308, 1e308)");
+    };
+    assert!(
+        (lp_cens - ref_cens).abs() <= 1e-12 * (1.0 + ref_cens.abs()),
+        "cens(-1e308, 1e308) mismatch: compiled={lp_cens} ref={ref_cens}"
+    );
+    // Reversed huge bounds still reject cleanly.
+    let mut g_rev = [9.0; 3];
+    assert_eq!(
+        cens_post.eval_value_grad(&[1e308, -1e308, 0.25], &mut g_rev, &mut scratch),
+        Outcome::OutsideSupport
+    );
+    assert_eq!(g_rev, [0.0; 3]);
+
+    let trunc_extreme_src = r"
+model trunc_extreme_bounds {
+    lo ~ flat()
+    hi ~ flat()
+    x ~ normal(0, 1) | trunc(lo, hi)
+}
+";
+    let (trunc_model, trunc_post) =
+        compile_and_bind(trunc_extreme_src, "trunc_extreme_bounds", &BoundData::new());
+    let q_trunc = [-1e308_f64, 1e308_f64, 0.25];
+    let mut g_trunc = [0.0; 3];
+    let Outcome::Finite(lp_trunc) =
+        trunc_post.eval_value_grad(&q_trunc, &mut g_trunc, &mut scratch)
+    else {
+        panic!("trunc(-1e308, 1e308) must accept finite ordered bounds");
+    };
+    let Outcome::Finite(ref_trunc) =
+        ref_unconstrained_lp(&trunc_model, &trunc_post, &DataEnv::new(), &q_trunc)
+    else {
+        panic!("RefInterpreter must accept trunc(-1e308, 1e308)");
+    };
+    assert!(
+        (lp_trunc - ref_trunc).abs() <= 1e-12 * (1.0 + ref_trunc.abs()),
+        "trunc(-1e308, 1e308) mismatch: compiled={lp_trunc} ref={ref_trunc}"
+    );
+
+    // P1 #2: Statically invalid truncation bounds (`trunc(1, 1)` equal and `trunc(2, 1)` reversed)
+    // on a dynamic outcome MUST compile cleanly and evaluate to `OutsideSupport` with zero grad,
+    // matching `RefInterpreter`.
+    for (name, lo_c, hi_c) in [
+        ("trunc_equal_bounds", 1.0_f64, 1.0_f64),
+        ("trunc_reversed_bounds", 2.0_f64, 1.0_f64),
+    ] {
+        let src = format!(
+            r"
+model {name} {{
+    x ~ normal(0, 1) | trunc({lo_c}, {hi_c})
+}}
+"
+        );
+        let (model, post) = compile_and_bind(&src, name, &BoundData::new());
+        for &xv in &[0.5_f64, 1.0, 1.5, 2.5] {
+            let mut g = [7.0];
+            assert_eq!(
+                post.eval_value(&[xv], &mut scratch),
+                Outcome::OutsideSupport,
+                "{name} eval_value at x={xv} must be OutsideSupport"
+            );
+            assert_eq!(
+                post.eval_value_grad(&[xv], &mut g, &mut scratch),
+                Outcome::OutsideSupport,
+                "{name} eval_value_grad at x={xv} must be OutsideSupport"
+            );
+            assert_eq!(g, [0.0]);
+            assert_eq!(
+                ref_unconstrained_lp(&model, &post, &DataEnv::new(), &[xv]),
+                Outcome::OutsideSupport,
+                "{name} RefInterpreter at x={xv} must be OutsideSupport"
+            );
+        }
+    }
+
+    // P2 #3a: Mixed-lane Cauchy (around `1e50`) and Student-t (around `1e50 * sqrt(nu)`)
+    // exercising BOTH `then` (large-tail) and `else` (small-tail) lanes inside one
+    // `CondBranchBatch`.
+    let y_mixed_cauchy = vec![0.5, -2.0, 2e50, -3e50, 1e20, 5e50];
+    assert_full_parity(
+        r"
+model mixed_lane_cauchy[N](y: real[N]) {
+    mu ~ normal(0, 2)
+    s: positive ~ exponential(1)
+    plate i in N { observe y[i] ~ cauchy(mu, s) }
+}
+",
+        "mixed_lane_cauchy",
+        &BoundData::new()
+            .with_dim("N", y_mixed_cauchy.len())
+            .with_reals("y", y_mixed_cauchy.clone()),
+        &DataEnv::new()
+            .with_dim("N", y_mixed_cauchy.len())
+            .with_reals("y", y_mixed_cauchy),
+        &[0.15, 0.0], // s = exp(0) = 1.0 -> |z| crosses 1e50
+        0,
+        1,
+    );
+
+    let y_mixed_st = vec![0.5, -1.5, 4e50, -6e50, 1e10, 8e50];
+    assert_full_parity(
+        r"
+model mixed_lane_student_t[N](y: real[N]) {
+    mu ~ normal(0, 2)
+    s: positive ~ exponential(1)
+    nu: positive ~ gamma(2, 0.5)
+    plate i in N { observe y[i] ~ student_t(nu, mu, s) }
+}
+",
+        "mixed_lane_student_t",
+        &BoundData::new()
+            .with_dim("N", y_mixed_st.len())
+            .with_reals("y", y_mixed_st.clone()),
+        &DataEnv::new()
+            .with_dim("N", y_mixed_st.len())
+            .with_reals("y", y_mixed_st),
+        &[0.2, 0.0, 1.386_294_361_119_890_6], // s=1, nu=4 -> thresh = 2e50
+        0,
+        1,
+    );
+
+    // P2 #3b: Masked invalid observations (`| mi(mask)`) with NaN and negative values in
+    // masked-out slots of plated positive/unit distributions must succeed and match ref.
+    let y_mi_pos = vec![0.8, f64::NAN, 1.7, -5.0, 0.0, 2.4];
+    let mask_mi = vec![0_i64, 1, 0, 1, 1, 0];
+    assert_full_parity(
+        r"
+model masked_invalid_gamma_exp[N](y: real[N], is_miss: bool[N]) {
+    a: positive ~ exponential(1)
+    b: positive ~ exponential(1)
+    plate i in N {
+        observe y[i] ~ gamma(a, b) | mi(is_miss[i])
+        observe y[i] ~ exponential(b) | mi(is_miss[i])
+    }
+}
+",
+        "masked_invalid_gamma_exp",
+        &BoundData::new()
+            .with_dim("N", y_mi_pos.len())
+            .with_reals("y", y_mi_pos.clone())
+            .with_ints("is_miss", mask_mi.clone()),
+        &DataEnv::new()
+            .with_dim("N", y_mi_pos.len())
+            .with_reals("y", y_mi_pos)
+            .with_ints("is_miss", mask_mi),
+        &[0.4, -0.3],
+        0,
+        0,
+    );
+
+    // P2 #3c: Truncation and censoring boundary values (`x == lo`, `x == hi` accepted;
+    // `x < lo`, `x > hi` rejected; positive-support `cens(lo <= 0, hi > 0)` accepted).
+    let trunc_bnd_src = r"
+model trunc_boundary {
+    x ~ normal(0.0, 1.0) | trunc(-1.0, 2.0)
+}
+";
+    let (tb_model, tb_post) = compile_and_bind(trunc_bnd_src, "trunc_boundary", &BoundData::new());
+    for &xv in &[-1.0_f64, 0.5, 2.0] {
+        let mut g = [0.0];
+        let Outcome::Finite(lp) = tb_post.eval_value_grad(&[xv], &mut g, &mut scratch) else {
+            panic!("trunc(-1, 2) must accept boundary/interior x={xv}");
+        };
+        let Outcome::Finite(ref_lp) =
+            ref_unconstrained_lp(&tb_model, &tb_post, &DataEnv::new(), &[xv])
+        else {
+            panic!("ref must accept trunc(-1, 2) at x={xv}");
+        };
+        assert!((lp - ref_lp).abs() <= 1e-12 * (1.0 + ref_lp.abs()));
+    }
+    for &xv in &[-1.000_001_f64, 2.000_001_f64] {
+        let mut g = [5.0];
+        assert_eq!(
+            tb_post.eval_value_grad(&[xv], &mut g, &mut scratch),
+            Outcome::OutsideSupport
+        );
+        assert_eq!(g, [0.0]);
+        assert_eq!(
+            ref_unconstrained_lp(&tb_model, &tb_post, &DataEnv::new(), &[xv]),
+            Outcome::OutsideSupport
+        );
+    }
+
+    // Positive-support censoring with `lo <= 0` and `hi > 0` matches `RefInterpreter`.
+    assert_full_parity(
+        r"
+model exp_cens_lo_nonpos(y: real) {
+    rate: positive ~ gamma(2, 1)
+    observe y ~ exponential(rate) | cens(-0.5, 1.5)
+}
+",
+        "exp_cens_lo_nonpos",
+        &BoundData::new().with_reals("y", vec![0.5]),
+        &DataEnv::new().with_reals("y", vec![0.5]),
+        &[0.3],
+        0,
+        0,
+    );
+}
