@@ -24,13 +24,13 @@ parallel = ["dep:rayon", "numenomics-algo/parallel", "numenomics-sbi/parallel"]
 
 [dependencies]
 faer.workspace = true
-numenomics-cert = { version = "0.9.0", path = "../numenomics-cert" }
-numenomics-core = { version = "0.9.0", path = "../numenomics-core" }
-numenomics-diag = { version = "0.9.0", path = "../numenomics-diag" }
-numenomics-kernels = { version = "0.9.0", path = "../numenomics-kernels" }
-numenomics-ir = { version = "0.9.0", path = "../numenomics-ir", default-features = false, features = ["faer"] }
-numenomics-algo = { version = "0.9.0", path = "../numenomics-algo", default-features = false }
-numenomics-sbi = { version = "0.9.0", path = "../numenomics-sbi" }
+numenomics-cert = { version = "0.9.1", path = "../numenomics-cert" }
+numenomics-core = { version = "0.9.1", path = "../numenomics-core" }
+numenomics-diag = { version = "0.9.1", path = "../numenomics-diag" }
+numenomics-kernels = { version = "0.9.1", path = "../numenomics-kernels" }
+numenomics-ir = { version = "0.9.1", path = "../numenomics-ir", default-features = false, features = ["faer"] }
+numenomics-algo = { version = "0.9.1", path = "../numenomics-algo", default-features = false }
+numenomics-sbi = { version = "0.9.1", path = "../numenomics-sbi" }
 rayon = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

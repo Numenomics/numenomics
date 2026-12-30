@@ -14,7 +14,7 @@ documentation.workspace = true
 readme.workspace = true
 
 [dependencies]
-numenomics-core = { version = "0.9.0", path = "../numenomics-core" }
+numenomics-core = { version = "0.9.1", path = "../numenomics-core" }
 serde.workspace = true
 thiserror.workspace = true
 
