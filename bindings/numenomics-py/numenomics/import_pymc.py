@@ -244,10 +244,23 @@ class PyMcPotential(PyMcExpr):
     """Duck-typed representation of `pm.Potential`."""
 
     expr: Any = None
+    deps: tuple[str, ...] | None = None
 
-    def __init__(self, name: str, expr: Any) -> None:
+    def __init__(
+        self,
+        name: str,
+        expr: Any,
+        *,
+        deps: tuple[str, ...] | list[str] | str | None = None,
+    ) -> None:
         super().__init__(op="potential", args=(expr,), name=name, dims=())
         self.expr = expr
+        if deps is None:
+            self.deps = None
+        elif isinstance(deps, str):
+            self.deps = (deps,)
+        else:
+            self.deps = tuple(str(d) for d in deps)
 
 
 @dataclass
@@ -496,6 +509,10 @@ def _constant_softplus(a: float) -> float:
 
 
 def _constant_erfcx(a: float) -> float:
+    if math.isnan(a):
+        return math.nan
+    if math.isinf(a):
+        return 0.0 if a > 0.0 else math.inf
     if a > 26.0:
         inv = 1.0 / (2.0 * a * a)
         acc = 1.0
@@ -504,8 +521,14 @@ def _constant_erfcx(a: float) -> float:
             term *= -(2 * k - 1) * inv
             acc += term
         return acc / (math.sqrt(math.pi) * a)
-    if a < -26.0:
-        return math.inf
+    if a < 0.0:
+        try:
+            two_exp = 2.0 * math.exp(a * a)
+        except OverflowError:
+            return math.inf
+        if math.isinf(two_exp):
+            return math.inf
+        return two_exp - _constant_erfcx(-a)
     return math.erfc(a) * math.exp(a * a)
 
 
@@ -847,7 +870,7 @@ class _PyMcTranslator:
         self.lkj_dets: set[str] = set()
         self.untranslatable: dict[str, str] = {}
         self.det_exprs: dict[str, Any] = {}
-        self.pot_exprs: list[tuple[str, Any]] = []
+        self.pot_exprs: list[tuple[str, Any, tuple[str, ...] | None]] = []
         self.sites: dict[str, _Site] = {}
         # PyMC -> valid `.num` identifier map (populated only when sanitization is needed,
         # plus identity entries for easy lookup) and extracted concrete data arrays.
@@ -1078,6 +1101,7 @@ class _PyMcTranslator:
                 self._current_target_dims = prev_target
         for idx, pot in enumerate(self.potentials):
             pot_name = str(getattr(pot, "name", None) or f"potential_{idx}")
+            explicit_deps = pot.deps if isinstance(pot, PyMcPotential) else None
             inner = pot.expr if isinstance(pot, PyMcPotential) else pot
             prev_target = self._current_target_dims
             self._current_target_dims = ()
@@ -1085,7 +1109,26 @@ class _PyMcTranslator:
                 expr = self._normalize(inner, definition=True)
             finally:
                 self._current_target_dims = prev_target
-            self.pot_exprs.append((pot_name, expr))
+            if not isinstance(pot, PyMcExpr) and self._ndim(pot) > 0:
+                unnamed = _unnamed_axes(pot, self._dims_of(expr))
+                if unnamed:
+                    shape = getattr(getattr(pot, "type", None), "shape", None)
+                    if shape is None or len(shape) != self._ndim(pot):
+                        raise NotImplementedError(
+                            f"cannot determine static shape for potential {pot_name!r}"
+                        )
+                    mult = 1
+                    for ax in sorted(unnamed):
+                        size = shape[ax]
+                        if not isinstance(size, int) or size <= 0:
+                            raise NotImplementedError(
+                                f"cannot translate potential {pot_name!r} with dynamic or empty unnamed axis"
+                            )
+                        mult *= size
+                    if mult != 1:
+                        expr = _call("mul", mult, expr)
+            self.pot_exprs.append((pot_name, expr, explicit_deps))
+        self._prune_unused_slice_dims()
         self._infer_index_types()
 
         dim_sizes_out: dict[str, int] = {}
@@ -1132,7 +1175,7 @@ class _PyMcTranslator:
     def _emit_body(self, dets: list[Any]) -> None:
         read = {n for site in self.sites.values() for n in self._site_refs(site)}
         read |= {n for expr in self.det_exprs.values() for n in _refs(expr)}
-        read |= {n for _, expr in self.pot_exprs for n in _refs(expr)}
+        read |= {n for _, expr, _ in self.pot_exprs for n in _refs(expr)}
         binds: list[str] = []
         emits: list[str] = []
         for det in dets:
@@ -1145,13 +1188,19 @@ class _PyMcTranslator:
         undefined = {str(rv.name) for rv in self.free} | set(binds)
         undefined |= {f"{name}_stds" for name in self.packed_chol}
 
+        free_names = {str(rv.name) for rv in self.free}
+        free_names |= {f"{name}_stds" for name in self.packed_chol}
+
         def flush_binds() -> None:
             progressed = True
             while progressed:
                 progressed = False
                 for name in list(binds):
-                    if undefined.isdisjoint(_refs(self.det_exprs[name])):
-                        self.out.bind(self._num_ident(name), self._render(self.det_exprs[name], ()))
+                    det_expr = self.det_exprs[name]
+                    if self._contains_raw_expr(det_expr) and not undefined.isdisjoint(free_names):
+                        continue
+                    if undefined.isdisjoint(_refs(det_expr)):
+                        self.out.bind(self._num_ident(name), self._render(det_expr, ()))
                         binds.remove(name)
                         undefined.discard(name)
                         progressed = True
@@ -1166,8 +1215,8 @@ class _PyMcTranslator:
             raise ValueError(f"deterministics {binds} depend on each other")
         for rv in self.observed:
             self._emit_observed(self.sites[str(rv.name)])
-        for pot_name, pot_expr in self.pot_exprs:
-            self._emit_potential(pot_name, pot_expr)
+        for pot_name, pot_expr, pot_deps in self.pot_exprs:
+            self._emit_potential(pot_name, pot_expr, explicit_deps=pot_deps)
         for name in emits:
             self.out.emit(self._num_ident(name), self._render(self.det_exprs[name], ()))
 
@@ -1514,6 +1563,27 @@ class _PyMcTranslator:
         rank = len(self._dims_of(base))
         if len(elems) > rank and not isinstance(base, Expr):
             raise ValueError(f"{len(elems)} indices for a value with {rank} named dims")
+        if _is_op(base, "slice_axis"):
+            cur: Any = base
+            slice_layers: dict[int, tuple[str, int, int]] = {}
+            while _is_op(cur, "slice_axis"):
+                inner_base, pos, start, stop = cur.args
+                pos_i = int(pos)
+                if pos_i not in slice_layers:
+                    slice_layers[pos_i] = (cur.dims[0], int(start), int(stop))
+                cur = inner_base
+            if slice_layers and all(
+                pos < len(elems) and _is_scalar(elems[pos]) for pos in slice_layers
+            ):
+                new_elems = list(elems)
+                for pos, (slice_dim, start, stop) in slice_layers.items():
+                    idx_val = int(new_elems[pos])
+                    if not (0 <= idx_val < stop - start):
+                        raise IndexError(
+                            f"index {idx_val} is out of bounds for dim {slice_dim!r}"
+                        )
+                    new_elems[pos] = start + idx_val
+                return self._index(cur, new_elems)
         if not _is_op(base, "index"):
             return PyMcExpr("index", (base, *elems))
         inner_base, *inner = base.args
@@ -1912,11 +1982,65 @@ class _PyMcTranslator:
 
         out: Any = base
         for pos, start_i, stop_i in slices:
-            s_dim = self._slice_dim_for(base_dims[pos], stop_i - start_i)
-            out = PyMcExpr("slice_axis", (out, pos, start_i, stop_i), dims=(s_dim,))
+            out = self._slice_axis(out, pos, start_i, stop_i)
         if any(e != _FULL_SLICE for e in elems):
             out = self._index(out, elems)
         return out
+
+    def _slice_axis(self, base: Any, pos: int, start: int, stop: int) -> PyMcExpr:
+        """Apply contiguous slice `[start:stop]` on axis `pos`, composing nested same-axis slices."""
+        base_dims = self._dims_of(base)
+        dim_name = base_dims[pos]
+        dim_size = self._coord_size(dim_name)
+        if dim_size is None:
+            raise NotImplementedError(
+                f"cannot translate partial slice on dim {dim_name!r} without a known size"
+            )
+        if not (0 <= start < stop <= dim_size):
+            raise NotImplementedError(
+                f"cannot translate out-of-range slice [{start}:{stop}] on dim {dim_name!r} (size {dim_size})"
+            )
+        if _is_op(base, "slice_axis"):
+            inner_base, inner_pos, inner_start, inner_stop = base.args
+            if int(inner_pos) == pos:
+                inner_len = int(inner_stop) - int(inner_start)
+                if not (0 <= start < stop <= inner_len):
+                    raise NotImplementedError(
+                        f"cannot translate out-of-range nested slice [{start}:{stop}] on slice of length {inner_len}"
+                    )
+                return self._slice_axis(
+                    inner_base, pos, int(inner_start) + start, int(inner_start) + stop
+                )
+            pushed = self._slice_axis(inner_base, pos, start, stop)
+            return PyMcExpr(
+                "slice_axis",
+                (pushed, int(inner_pos), int(inner_start), int(inner_stop)),
+                dims=base.dims,
+            )
+        s_dim = self._slice_dim_for(dim_name, stop - start)
+        return PyMcExpr("slice_axis", (base, pos, start, stop), dims=(s_dim,))
+
+    def _prune_unused_slice_dims(self) -> None:
+        """Drop intermediate synthetic slice dims eliminated by slice composition or folding."""
+        if not self._slice_dims:
+            return
+        used: set[str] = set()
+        for d_tuple in self.dims.values():
+            used.update(d_tuple)
+        trees: list[Any] = list(self.det_exprs.values()) + [expr for _, expr, _ in self.pot_exprs]
+        for site in self.sites.values():
+            trees += self._site_exprs(site)
+        while trees:
+            node = trees.pop()
+            if not isinstance(node, PyMcExpr):
+                continue
+            used.update(node.dims)
+            trees.extend(node.args)
+        for key, s_dim in list(self._slice_dims.items()):
+            if s_dim not in used:
+                self.coords.pop(s_dim, None)
+                self.seq_dims.discard(s_dim)
+                self._slice_dims.pop(key, None)
 
     def _try_bambi_const_index(self, base: Any, pos: int, idx_var: Any) -> PyMcExpr | None:
         """Lift a Bambi constant 1D integer group-index array when unambiguous."""
@@ -2224,7 +2348,7 @@ class _PyMcTranslator:
 
     def _infer_index_types(self) -> None:
         """Find which data indexes which dim, and which dims are indexed by position."""
-        trees = list(self.det_exprs.values()) + [expr for _, expr in self.pot_exprs]
+        trees = list(self.det_exprs.values()) + [expr for _, expr, _ in self.pot_exprs]
         for site in self.sites.values():
             trees += self._site_exprs(site)
         while trees:
@@ -2334,8 +2458,13 @@ class _PyMcTranslator:
         slice_map: dict[int, tuple[str, int]] = {}
         while _is_op(cur, "slice_axis"):
             base, pos, start, _ = cur.args
+            pos_i = int(pos)
             slice_dim = cur.dims[0]
-            slice_map[int(pos)] = (slice_dim, int(start))
+            if pos_i in slice_map:
+                outer_dim, outer_start = slice_map[pos_i]
+                slice_map[pos_i] = (outer_dim, outer_start + int(start))
+            else:
+                slice_map[pos_i] = (slice_dim, int(start))
             cur = base
         base_dims = self._dims_of(cur)
         base_expr = self._render(cur, ())
@@ -2354,15 +2483,18 @@ class _PyMcTranslator:
                         )
                     free_plates.remove(found[0])
                     idx_expr: Expr = Expr(found[0][0])
+                    # `.num` requires an integer expression (not a bare plate index of a different dim)
+                    # when indexing `seq` dim `dim` from inside a plate over `slice_dim`.
+                    elem_out: Any = (
+                        idx_expr
+                        if (start == 0 and slice_dim == dim)
+                        else (idx_expr + literal(start))
+                    )
+                elif _is_scalar(elem):
+                    elem_out = literal(int(elem) + start)
                 else:
                     idx_expr = self._render(elem, plates)
-                # `.num` requires an integer expression (not a bare plate index of a different dim)
-                # when indexing `seq` dim `dim` from inside a plate over `slice_dim`.
-                elem_out: Any = (
-                    idx_expr
-                    if (start == 0 and slice_dim == dim)
-                    else (idx_expr + literal(start))
-                )
+                    elem_out = idx_expr if start == 0 else (idx_expr + literal(start))
             elif elem == _FULL_SLICE:
                 found = [p for p in free_plates if p[1] == dim]
                 if not found:
@@ -2853,11 +2985,53 @@ class _PyMcTranslator:
             target = self._render(PyMcExpr("ref", name=data_name), plates)
             self.out.observe(target, self._dist(site, plates, event))
 
-    def _free_param_scope(self, expr: Any) -> tuple[str, ...]:
+    def _contains_raw_expr(self, node: Any, visited_dets: set[str] | None = None) -> bool:
+        """Whether `node` contains an opaque `.num` `Expr` (directly or via a deterministic)."""
+        if isinstance(node, Expr):
+            return True
+        if not isinstance(node, PyMcExpr):
+            return False
+        if visited_dets is None:
+            visited_dets = set()
+        if node.op == "ref":
+            ref = str(node.name)
+            if ref in self.det_exprs and ref not in visited_dets:
+                visited_dets.add(ref)
+                return self._contains_raw_expr(self.det_exprs[ref], visited_dets)
+            return False
+        return any(self._contains_raw_expr(a, visited_dets) for a in node.args)
+
+    def _free_param_scope(
+        self,
+        pot_name: str,
+        expr: Any,
+        explicit_deps: tuple[str, ...] | None = None,
+    ) -> tuple[str, ...]:
         """Collect all free `.num` parameter names referenced directly or transitively by `expr`."""
+        has_raw_expr = self._contains_raw_expr(expr)
+        if has_raw_expr and not explicit_deps:
+            raise ValueError(
+                f"potential {pot_name!r} contains an opaque `Expr` whose free parameter "
+                "dependencies cannot be discovered automatically; pass explicit `deps=(...)` "
+                "or construct it with `PyMcExpr`"
+            )
+        free_names = {str(rv.name) for rv in self.free}
+        lkj_parts = {
+            part
+            for name in self.packed_chol
+            for part in (f"{name}_stds", f"{name}_corr_chol")
+        }
+        queue = list(_refs(expr))
+        if explicit_deps is not None:
+            for dep in explicit_deps:
+                if dep not in free_names and dep not in self.det_exprs and dep not in lkj_parts:
+                    raise ValueError(
+                        f"potential {pot_name!r}: explicit dep {dep!r} is not a free parameter "
+                        "or deterministic of the model"
+                    )
+                queue.append(dep)
         visited_dets: set[str] = set()
         found_raw: set[str] = set()
-        queue = list(_refs(expr))
         while queue:
             ref = queue.pop()
             if ref in self.det_exprs and ref not in visited_dets:
@@ -2877,6 +3051,11 @@ class _PyMcTranslator:
                         ordered_free.append(self._num_ident(part))
             elif name in found_raw:
                 ordered_free.append(self._num_ident(name))
+        if has_raw_expr and not ordered_free:
+            raise ValueError(
+                f"potential {pot_name!r} with an opaque `Expr` must declare at least one "
+                "free parameter in `deps`"
+            )
         return tuple(ordered_free)
 
     @staticmethod
@@ -2963,17 +3142,46 @@ class _PyMcTranslator:
 
         return _rewrite(expr)
 
-    def _emit_potential(self, _name: str, expr: Any) -> None:
-        """Emit a PyMC `pm.Potential` as `.num` `potential(<scope>) += <expr>`."""
-        scope = self._free_param_scope(expr)
-        expr = self._hoist_repeated_matmuls(expr)
-        body = expr
-        unwrapped_sum = False
-        if _is_op(expr, "sum") and not expr.dims:
-            inner = expr.args[0]
+    def _unwrap_plated_sum(self, node: Any) -> tuple[Any, bool]:
+        """Unwrap a total `sum` (optionally wrapped in scalar `neg`/`mul`/`div`) that needs plating."""
+        if _is_op(node, "sum") and not node.dims:
+            inner = node.args[0]
             if self._contains_op(inner, {"slice_axis", "stack", "erfcx", "select"}):
-                body = inner
-                unwrapped_sum = True
+                return inner, True
+            return node, False
+        if _is_op(node, "neg"):
+            inner, ok = self._unwrap_plated_sum(node.args[0])
+            if ok:
+                return _call("neg", inner), True
+        if _is_op(node, "mul"):
+            lhs, rhs = node.args
+            if not self._dims_of(lhs):
+                inner, ok = self._unwrap_plated_sum(rhs)
+                if ok:
+                    return _call("mul", lhs, inner), True
+            if not self._dims_of(rhs):
+                inner, ok = self._unwrap_plated_sum(lhs)
+                if ok:
+                    return _call("mul", inner, rhs), True
+        if _is_op(node, "div"):
+            lhs, rhs = node.args
+            if not self._dims_of(rhs):
+                inner, ok = self._unwrap_plated_sum(lhs)
+                if ok:
+                    return _call("div", inner, rhs), True
+        return node, False
+
+    def _emit_potential(
+        self,
+        pot_name: str,
+        expr: Any,
+        *,
+        explicit_deps: tuple[str, ...] | None = None,
+    ) -> None:
+        """Emit a PyMC `pm.Potential` as `.num` `potential(<scope>) += <expr>`."""
+        scope = self._free_param_scope(pot_name, expr, explicit_deps=explicit_deps)
+        expr = self._hoist_repeated_matmuls(expr)
+        body, unwrapped_sum = self._unwrap_plated_sum(expr)
         body_dims = self._dims_of(body)
         if not body_dims and not unwrapped_sum:
             self.out.potential(scope, self._render(body, ()))
@@ -3057,14 +3265,25 @@ class _PyMcTranslator:
         if site.family.num == "dirichlet":
             return Simplex(event[0])
         if site.family.num == "pareto":
-            lo = Lower(self._render(site.params["m"], plates))
+            m_v = site.params["m"]
+            if self._dims_of(m_v):
+                raise NotImplementedError(
+                    f"{site.name!r}: `.num` `lower(...)` support requires a scalar lower bound `m`, "
+                    f"got plated/array dims {self._dims_of(m_v)}"
+                )
+            lo = Lower(self._render(m_v, ()))
             return lo[event] if event else lo
         if site.family.num == "uniform":
             lo_v, hi_v = site.params["lower"], site.params["upper"]
             if self._constant(lo_v) == 0 and self._constant(hi_v) == 1:
                 sup = Unit
             else:
-                sup = Interval(self._render(lo_v, plates), self._render(hi_v, plates))
+                if self._dims_of(lo_v) or self._dims_of(hi_v):
+                    raise NotImplementedError(
+                        f"{site.name!r}: `.num` `interval(lower, upper)` support requires scalar "
+                        f"bounds, got dims {self._dims_of(lo_v)} and {self._dims_of(hi_v)}"
+                    )
+                sup = Interval(self._render(lo_v, ()), self._render(hi_v, ()))
             return sup[event] if event else sup
         return Real[event] if event else site.family.support
 

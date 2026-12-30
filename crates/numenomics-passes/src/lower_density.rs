@@ -8595,6 +8595,19 @@ impl<'a> LowerCtx<'a> {
         x: &Expr,
         args: &[Expr],
     ) -> Result<Expr, String> {
+        if family == DistFamily::Pareto {
+            let m = self.builder.bind(&args[0])?;
+            let xb = self.builder.bind(x)?;
+            let x_safe = self.cond_or(
+                BranchCmp::Gt,
+                xb.clone(),
+                m.clone(),
+                xb.clone(),
+                m.clone() + Expr::c(1.0),
+            )?;
+            let raw = scalar_dist_lcdf(family, x_safe, &[m.clone(), args[1].clone()])?;
+            return self.cond_or(BranchCmp::Le, xb, m, Expr::c(f64::NEG_INFINITY), raw);
+        }
         let raw = scalar_dist_lcdf(family, x.clone(), args)?;
         if matches!(
             family,
@@ -8622,6 +8635,19 @@ impl<'a> LowerCtx<'a> {
                 args[2].clone(),
                 args[3].clone(),
             );
+        }
+        if family == DistFamily::Pareto {
+            let m = self.builder.bind(&args[0])?;
+            let xb = self.builder.bind(&x)?;
+            let x_safe = self.cond_or(
+                BranchCmp::Gt,
+                xb.clone(),
+                m.clone(),
+                xb.clone(),
+                m.clone() + Expr::c(1.0),
+            )?;
+            let raw = scalar_dist_lccdf(family, x_safe, &[m.clone(), args[1].clone()])?;
+            return self.cond_or(BranchCmp::Le, xb, m, Expr::c(0.0), raw);
         }
         let raw = scalar_dist_lccdf(family, x.clone(), args)?;
         if matches!(
@@ -8663,7 +8689,33 @@ impl<'a> LowerCtx<'a> {
                 {
                     return Err("non-finite censoring/truncation bound in modifier".to_owned());
                 }
-                let interval_lp = if matches!(
+                let interval_lp = if family == DistFamily::Pareto {
+                    let m = self.builder.bind(&args[0])?;
+                    let lo_b = self.builder.bind(&lo)?;
+                    let hi_b = self.builder.bind(&hi)?;
+                    let fallback_hi = lo_b.clone().fmax(m.clone()) + Expr::c(1.0);
+                    let hi_safe = self.cond_or(
+                        BranchCmp::Gt,
+                        hi_b.clone(),
+                        m.clone(),
+                        hi_b.clone(),
+                        fallback_hi,
+                    )?;
+                    let safe_args = [m.clone(), args[1].clone()];
+                    let l_hi_raw = scalar_dist_lcdf(family, hi_safe.clone(), &safe_args)?;
+                    let l_lo_ccdf = scalar_dist_lccdf(family, lo_b.clone(), &safe_args)?;
+                    let l_hi_ccdf = scalar_dist_lccdf(family, hi_safe, &safe_args)?;
+                    let both_above_m = l_lo_ccdf.log_diff_exp(l_hi_ccdf);
+                    let when_hi_above_m =
+                        self.cond_or(BranchCmp::Le, lo_b, m.clone(), l_hi_raw, both_above_m)?;
+                    self.cond_or(
+                        BranchCmp::Le,
+                        hi_b,
+                        m,
+                        Expr::c(f64::NEG_INFINITY),
+                        when_hi_above_m,
+                    )?
+                } else if matches!(
                     family,
                     DistFamily::Exponential | DistFamily::LogNormal | DistFamily::Weibull
                 ) {

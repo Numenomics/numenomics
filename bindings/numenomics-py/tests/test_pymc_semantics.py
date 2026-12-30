@@ -1056,6 +1056,331 @@ class TestPotentialParetoAndOps(ModelTestCase):
         self.assertAlmostEqual(lp_pr_num, lp_pr_ref, places=12)
         self.assertTrue(np.allclose(g_pr_num, g_pr_ref, rtol=1e-11, atol=1e-11), (g_pr_num, g_pr_ref))
 
+    def test_opaque_expr_in_potential_requires_explicit_deps(self) -> None:
+        from numenomics import Expr
+
+        # Raw opaque Expr without explicit deps MUST be rejected (never emit `potential()`).
+        m_missing = PyMcModel(
+            name="raw_pot_missing",
+            free_RVs=[PyMcRV("theta", "Normal", 0.0, 1.0)],
+            potentials=[PyMcPotential("p", Expr("-theta * theta"))],
+        )
+        with self.assertRaisesRegex(ValueError, "opaque `Expr`"):
+            from_pymc(m_missing)
+
+        # Empty explicit deps on raw Expr MUST also be rejected.
+        m_empty = PyMcModel(
+            name="raw_pot_empty",
+            free_RVs=[PyMcRV("theta", "Normal", 0.0, 1.0)],
+            potentials=[PyMcPotential("p", Expr("-theta * theta"), deps=())],
+        )
+        with self.assertRaisesRegex(ValueError, "opaque `Expr`"):
+            from_pymc(m_empty)
+
+        # Unknown explicit dep MUST be rejected.
+        m_unknown = PyMcModel(
+            name="raw_pot_unknown",
+            free_RVs=[PyMcRV("theta", "Normal", 0.0, 1.0)],
+            potentials=[PyMcPotential("p", Expr("-theta * theta"), deps=("nonexistent",))],
+        )
+        with self.assertRaisesRegex(ValueError, "explicit dep"):
+            from_pymc(m_unknown)
+
+        # Raw Expr nested inside PyMcExpr or hidden behind a Deterministic MUST be rejected.
+        m_nested = PyMcModel(
+            name="raw_pot_nested",
+            free_RVs=[PyMcRV("theta", "Normal", 0.0, 1.0)],
+            potentials=[PyMcPotential("p", -0.5 * Expr("theta * theta"))],
+        )
+        with self.assertRaisesRegex(ValueError, "opaque `Expr`"):
+            from_pymc(m_nested)
+
+        m_det = PyMcModel(
+            name="raw_pot_det",
+            free_RVs=[PyMcRV("theta", "Normal", 0.0, 1.0)],
+            deterministics=[PyMcDeterministic("d", Expr("-theta * theta"))],
+            potentials=[PyMcPotential("p", "d")],
+        )
+        with self.assertRaisesRegex(ValueError, "opaque `Expr`"):
+            from_pymc(m_det)
+
+        # Explicit valid deps compiles cleanly with the declared parameter scope.
+        m_ok = PyMcModel(
+            name="raw_pot_ok",
+            free_RVs=[PyMcRV("theta", "Normal", 0.0, 1.0)],
+            potentials=[PyMcPotential("p", Expr("-theta * theta"), deps=("theta",))],
+        )
+        src_ok = self.num(m_ok)
+        self.assertIn("potential(theta) += -theta * theta", src_ok)
+
+        m_det_ok = PyMcModel(
+            name="raw_pot_det_ok",
+            free_RVs=[PyMcRV("theta", "Normal", 0.0, 1.0)],
+            deterministics=[PyMcDeterministic("d", Expr("-theta * theta"))],
+            potentials=[PyMcPotential("p", "d", deps=("theta",))],
+        )
+        src_det_ok = self.num(m_det_ok)
+        self.assertIn("potential(theta) += d", src_det_ok)
+
+    def test_constant_erfcx_exact_overflow_threshold(self) -> None:
+        import math
+
+        from numenomics.import_pymc import _constant_erfcx
+
+        # Negative values above the IEEE-754 overflow threshold (~-26.6287) must stay finite and exact.
+        for x in (-26.1, -26.5, -26.62):
+            val = _constant_erfcx(x)
+            self.assertTrue(math.isfinite(val), f"expected finite erfcx({x}), got {val}")
+            expected = 2.0 * math.exp(x * x)
+            self.assertLess(abs(val - expected) / expected, 1e-14)
+        # Past IEEE-754 overflow threshold must overflow cleanly to +inf.
+        self.assertEqual(_constant_erfcx(-26.63), math.inf)
+        self.assertEqual(_constant_erfcx(-27.0), math.inf)
+        self.assertEqual(_constant_erfcx(-math.inf), math.inf)
+        self.assertEqual(_constant_erfcx(math.inf), 0.0)
+        self.assertTrue(math.isnan(_constant_erfcx(math.nan)))
+        self.assertAlmostEqual(_constant_erfcx(0.0), 1.0, places=15)
+        try:
+            from scipy.special import erfcx as scipy_erfcx
+        except ImportError:
+            scipy_erfcx = None
+        if scipy_erfcx is not None:
+            for x in (-26.1, -5.0, -0.5, 0.5, 10.0, 30.0, 100.0):
+                ref = float(scipy_erfcx(x))
+                got = _constant_erfcx(x)
+                self.assertLess(abs(got - ref) / max(abs(ref), 1e-300), 1e-13, (x, got, ref))
+
+    @staticmethod
+    def _find_num_bench() -> Any:
+        import os
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[3]
+        candidates = [
+            Path(os.environ["NUM_BENCH_BIN"]) if "NUM_BENCH_BIN" in os.environ else None,
+            repo_root / "target" / "release" / "num_bench",
+            repo_root / "target" / "debug" / "num_bench",
+        ]
+        return next((p for p in candidates if p is not None and p.is_file()), None)
+
+    @staticmethod
+    def _flatten_extracted_data(ext: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in ext.items():
+            if k == "dims" and isinstance(v, dict):
+                out.update({dk: int(dv) for dk, dv in v.items()})
+            else:
+                out[k] = v
+        return out
+
+    def _probe_num_bench(self, bench: Any, builder: Any, q: list[float]) -> tuple[float, list[float]]:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        src = builder.export_num()
+        data = self._flatten_extracted_data(getattr(builder, "extracted_data", {}))
+        with tempfile.TemporaryDirectory() as td:
+            nf, df, qf = Path(td) / "m.num", Path(td) / "d.json", Path(td) / "q.json"
+            nf.write_text(src, encoding="utf-8")
+            df.write_text(json.dumps(data), encoding="utf-8")
+            qf.write_text(json.dumps([q]), encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    str(bench),
+                    "--num-model",
+                    str(nf),
+                    "--data",
+                    str(df),
+                    "--regime",
+                    "blackbox",
+                    "--probe-parity",
+                    str(qf),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            pr = json.loads(proc.stdout)["probes"][0]
+            self.assertEqual(pr["status"], "finite", pr)
+            return float(pr["logp"]) - float(pr["log_jac"]), [float(g) for g in pr["grad"]]
+
+    def test_plated_dynamic_bounds_for_pareto_and_uniform(self) -> None:
+        # Duck-typed varying bounds m[i], lower[i], upper[i] must be rejected cleanly.
+        m_var_pareto = PyMcModel(
+            name="varying_pareto_m",
+            coords={"N": range(3)},
+            data_vars=[PyMcData("m_vec", dims="N")],
+            free_RVs=[PyMcRV("x", "Pareto", alpha=2.5, m="m_vec", dims="N")],
+        )
+        with self.assertRaisesRegex(NotImplementedError, "scalar lower bound"):
+            from_pymc(m_var_pareto)
+
+        m_var_unif_lo = PyMcModel(
+            name="varying_unif_lo",
+            coords={"N": range(3)},
+            data_vars=[PyMcData("lo_vec", dims="N")],
+            free_RVs=[PyMcRV("u", "Uniform", lower="lo_vec", upper=5.0, dims="N")],
+        )
+        with self.assertRaisesRegex(NotImplementedError, "scalar bounds"):
+            from_pymc(m_var_unif_lo)
+
+        m_var_unif_hi = PyMcModel(
+            name="varying_unif_hi",
+            coords={"N": range(3)},
+            data_vars=[PyMcData("hi_vec", dims="N")],
+            free_RVs=[PyMcRV("u", "Uniform", lower=0.0, upper="hi_vec", dims="N")],
+        )
+        with self.assertRaisesRegex(NotImplementedError, "scalar bounds"):
+            from_pymc(m_var_unif_hi)
+
+        if pm is None:
+            return
+        bench = self._find_num_bench()
+
+        with pm.Model(coords={"N": range(3)}) as m_live_var:
+            m_vec = pm.Data("m_vec", np.array([1.0, 2.0, 3.0]), dims="N")
+            pm.Pareto("x", alpha=2.5, m=m_vec, dims="N")
+        with self.assertRaisesRegex(NotImplementedError, "scalar lower bound"):
+            from_pymc(m_live_var)
+
+        with pm.Model(coords={"N": range(3)}) as m_live_unif_var:
+            lo_vec = pm.Data("lo_vec", np.array([-1.0, 0.0, 1.0]), dims="N")
+            hi_vec = pm.Data("hi_vec", np.array([2.0, 3.0, 4.0]), dims="N")
+            pm.Uniform("u", lower=lo_vec, upper=hi_vec, dims="N")
+        with self.assertRaisesRegex(NotImplementedError, "scalar bounds"):
+            from_pymc(m_live_unif_var)
+
+        def build_scalar_bound_plated(constrained: bool) -> Any:
+            kw: dict[str, Any] = {"default_transform": None} if constrained else {}
+            with pm.Model(coords={"N": range(3)}) as m:
+                m_lo = pm.Exponential("m_lo", lam=1.0, **kw)
+                pm.Pareto("x", alpha=2.5, m=m_lo, dims="N", **kw)
+                pm.Uniform("u", lower=-1.5, upper=3.5, dims="N", **kw)
+            return m
+
+        m_ok = build_scalar_bound_plated(False)
+        src_ok = self.num(m_ok)
+        self.assertIn("lower(m_lo)", src_ok)
+        self.assertIn("interval(-1.5, 3.5)", src_ok)
+
+        if bench is not None:
+            b_ok = from_pymc(m_ok, name="plated_scalar_bounds")
+            m_ref = build_scalar_bound_plated(True)
+            m_lo_v = 1.4
+            x_v = np.array([2.1, 3.0, 4.5])
+            u_v = np.array([-0.2, 0.8, 2.3])
+            lp_ref = float(m_ref.compile_logp(jacobian=False)({"m_lo": m_lo_v, "x": x_v, "u": u_v}))
+            q = [
+                float(np.log(m_lo_v)),
+                *[float(np.log(xv - m_lo_v)) for xv in x_v],
+                *[float(np.log((uv + 1.5) / (3.5 - uv))) for uv in u_v],
+            ]
+            lp_num, _ = self._probe_num_bench(bench, b_ok, q)
+            self.assertAlmostEqual(lp_num, lp_ref, places=12)
+
+    @unittest.skipIf(pm is None, "pymc is not installed")
+    def test_potential_array_multiplicity_and_nested_slices_live_parity(self) -> None:
+        bench = self._find_num_bench()
+
+        # 1. Potential array multiplicity: `-theta**2 * np.ones(10)` MUST emit 10x penalty.
+        def build_mult(shape: tuple[int, ...], constrained: bool) -> Any:
+            kw: dict[str, Any] = {"default_transform": None} if constrained else {}
+            with pm.Model() as m:
+                theta = pm.Normal("theta", 0.0, 1.0, **kw)
+                pm.Potential("p", -(theta**2) * np.ones(shape))
+            return m
+
+        for shape in ((10,), (2, 5)):
+            m_imp = build_mult(shape, False)
+            m_ref = build_mult(shape, True)
+            src_mult = self.num(m_imp)
+            self.assertIn("10", src_mult)
+            if bench is not None:
+                b_imp = from_pymc(m_imp, name="pot_mult")
+                th = 1.35
+                lp_ref = float(m_ref.compile_logp(jacobian=False)({"theta": th}))
+                g_ref = np.asarray(m_ref.compile_dlogp(jacobian=False)({"theta": th}), dtype=float).reshape(-1)
+                lp_num, g_num = self._probe_num_bench(bench, b_imp, [th])
+                self.assertAlmostEqual(lp_num, lp_ref, places=12)
+                self.assertTrue(np.allclose(g_num, g_ref, rtol=1e-11, atol=1e-11), (g_num, g_ref))
+
+        # Empty uniform potential must fail closed.
+        with pm.Model() as m_empty_pot:
+            theta = pm.Normal("theta", 0.0, 1.0)
+            pm.Potential("p_empty", -(theta**2) * np.ones(0))
+        with self.assertRaises(NotImplementedError):
+            from_pymc(m_empty_pot)
+
+        # 2. Nested same-axis slices: `x[1:][1:][0]` MUST resolve to `x[2]`, NOT `x[1]`.
+        def build_nested_idx(constrained: bool) -> Any:
+            kw: dict[str, Any] = {"default_transform": None} if constrained else {}
+            with pm.Model(coords={"T": range(6)}) as m:
+                x = pm.Normal("x", 0.0, 1.0, dims="T", **kw)
+                pm.Potential("p_idx", -0.5 * (x[1:][1:][0] ** 2))
+            return m
+
+        m_ni = build_nested_idx(False)
+        m_ni_ref = build_nested_idx(True)
+        src_ni = self.num(m_ni)
+        self.assertIn("x[2]", src_ni)
+        self.assertNotIn("x[1]", src_ni)
+        if bench is not None:
+            b_ni = from_pymc(m_ni, name="nested_slice_idx")
+            xv = np.array([0.1, -0.4, 1.7, -0.9, 0.3, 0.8])
+            lp_ref = float(m_ni_ref.compile_logp(jacobian=False)({"x": xv}))
+            g_ref = np.asarray(m_ni_ref.compile_dlogp(jacobian=False)({"x": xv}), dtype=float).reshape(-1)
+            lp_num, g_num = self._probe_num_bench(bench, b_ni, xv.tolist())
+            self.assertAlmostEqual(lp_num, lp_ref, places=12)
+            self.assertTrue(np.allclose(g_num, g_ref, rtol=1e-11, atol=1e-11), (g_num, g_ref))
+
+        # 3. Nested slice potential `pt.sum((x[1:][1:] - x[:-1][:-1]) ** 2)` matches PyMC exactly.
+        def build_nested_pot(constrained: bool) -> Any:
+            kw: dict[str, Any] = {"default_transform": None} if constrained else {}
+            with pm.Model(coords={"T": range(6)}) as m:
+                x = pm.Normal("x", 0.0, 1.0, dims="T", **kw)
+                pm.Potential("rw2", -0.5 * pt.sum((x[1:][1:] - x[:-1][:-1]) ** 2))
+            return m
+
+        m_np = build_nested_pot(False)
+        m_np_ref = build_nested_pot(True)
+        src_np = self.num(m_np)
+        self.assertNotIn("T_s5", src_np)
+        if bench is not None:
+            b_np = from_pymc(m_np, name="nested_slice_pot")
+            xv = np.array([0.1, -0.4, 1.7, -0.9, 0.3, 0.8])
+            lp_ref = float(m_np_ref.compile_logp(jacobian=False)({"x": xv}))
+            g_ref = np.asarray(m_np_ref.compile_dlogp(jacobian=False)({"x": xv}), dtype=float).reshape(-1)
+            lp_num, g_num = self._probe_num_bench(bench, b_np, xv.tolist())
+            self.assertAlmostEqual(lp_num, lp_ref, places=12)
+            self.assertTrue(np.allclose(g_num, g_ref, rtol=1e-11, atol=1e-11), (g_num, g_ref))
+
+        # 4. 2D interleaved nested slices `M[1:, :][:, 2:][1:, :][0, 0]` -> `M[2, 2]`.
+        with pm.Model(coords={"R": range(5), "C": range(5)}) as m_2d:
+            M = pm.Normal("M", 0.0, 1.0, dims=("R", "C"))
+            pm.Potential("p2d", -0.5 * (M[1:, :][:, 2:][1:, :][0, 0] ** 2))
+        src_2d = self.num(m_2d)
+        self.assertIn("M[2, 2]", src_2d)
+
+        # 5. Out-of-bounds and empty composed slices MUST be rejected cleanly.
+        with pm.Model(coords={"T": range(4)}) as m_oob_idx:
+            x = pm.Normal("x", 0.0, 1.0, dims="T")
+            pm.Potential("p_oob", x[1:][1:][2])
+        with self.assertRaises(IndexError):
+            from_pymc(m_oob_idx)
+
+        with pm.Model(coords={"T": range(4)}) as m_empty_slice:
+            x = pm.Normal("x", 0.0, 1.0, dims="T")
+            pm.Potential("p_empty_s", pt.sum(x[2:][2:]))
+        with self.assertRaises(NotImplementedError):
+            from_pymc(m_empty_slice)
+
+        with pm.Model(coords={"T": range(4)}) as m_neg_len:
+            x = pm.Normal("x", 0.0, 1.0, dims="T")
+            pm.Potential("p_neg_s", pt.sum(x[2:][:-2]))
+        with self.assertRaises(NotImplementedError):
+            from_pymc(m_neg_len)
+
 
 if __name__ == "__main__":
     unittest.main()
