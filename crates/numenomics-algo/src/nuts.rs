@@ -179,6 +179,8 @@ pub struct NutsChainOutput {
     pub energies: Vec<f64>,
     /// Count of divergent transitions during post-warmup sampling.
     pub n_divergent: u64,
+    /// Count of post-warmup transitions that hit `max_tree_depth` without U-turning.
+    pub n_max_treedepth: u64,
     /// Post-warmup transitions stopped by deterministic backward coarsening.
     pub n_walnuts_reversibility_rejects: u64,
     /// Adapted step size used during production sampling.
@@ -5464,6 +5466,7 @@ struct NutsWorkspace {
     minus: Arc<OrbitState>,
     plus: Arc<OrbitState>,
     n_walnuts_reversibility_rejects: u64,
+    hit_max_treedepth: bool,
     subdivided: bool,
     cur_sub: SubTree,
     first_stack: Vec<SubTree>,
@@ -5496,6 +5499,7 @@ impl NutsWorkspace {
             minus: Arc::clone(&origin),
             plus: Arc::clone(&origin),
             n_walnuts_reversibility_rejects: 0,
+            hit_max_treedepth: false,
             subdivided: false,
             cur_sub: SubTree::new(dim, &origin),
             first_stack: (0..max_tree_depth)
@@ -6395,6 +6399,7 @@ fn nuts_transition_with_walnuts_da<E: GradEvaluator>(
     let mut sum_alpha = 0.0_f64;
     let mut n_alpha = 0_usize;
     let mut any_divergent = false;
+    ws.hit_max_treedepth = false;
 
     // OmelyanMn2 performs 2 gradient evaluations per macro-step (vs 1 for Leapfrog), so cap
     // its effective doubling depth to `max_tree_depth - 1` (at least 1) for exact gradient-budget
@@ -6483,6 +6488,9 @@ fn nuts_transition_with_walnuts_da<E: GradEvaluator>(
 
         if !turn_ok {
             break;
+        }
+        if depth + 1 == effective_max_depth {
+            ws.hit_max_treedepth = true;
         }
     }
 
@@ -7051,6 +7059,7 @@ where
     let mut draws = Vec::with_capacity(n_draws * dim);
     let mut energies = Vec::with_capacity(n_draws);
     let mut n_divergent = 0_u64;
+    let mut n_max_treedepth = 0_u64;
     ws.n_walnuts_reversibility_rejects = 0;
 
     for step in 0..n_draws {
@@ -7069,6 +7078,9 @@ where
         if divergent {
             n_divergent += 1;
         }
+        if ws.hit_max_treedepth {
+            n_max_treedepth += 1;
+        }
         let mut hook_rng = Substream::from_phase_key(
             prod_key,
             chain_id,
@@ -7084,6 +7096,7 @@ where
         draws,
         energies,
         n_divergent,
+        n_max_treedepth,
         n_walnuts_reversibility_rejects: ws.n_walnuts_reversibility_rejects,
         final_step_size: final_eps,
         inv_mass_diag: metric.inv_mass_diag,
@@ -7552,6 +7565,7 @@ where
     let mut draws = Vec::with_capacity(n_draws * dim);
     let mut energies = Vec::with_capacity(n_draws);
     let mut n_divergent = 0_u64;
+    let mut n_max_treedepth = 0_u64;
     ws.n_walnuts_reversibility_rejects = 0;
 
     for step in 0..n_draws {
@@ -7585,6 +7599,9 @@ where
         if divergent {
             n_divergent += 1;
         }
+        if ws.hit_max_treedepth {
+            n_max_treedepth += 1;
+        }
         let mut hook_rng =
             Substream::from_phase_key(prod_key, chain_id, (step as u64) | (1_u64 << 62));
         on_post_draw(step, eval, &mut theta, &mut lp, &mut grad, &mut hook_rng)?;
@@ -7612,6 +7629,7 @@ where
             draws,
             energies,
             n_divergent,
+            n_max_treedepth,
             n_walnuts_reversibility_rejects: ws.n_walnuts_reversibility_rejects,
             final_step_size: final_eps,
             inv_mass_diag: metric.inv_mass_diag,
@@ -8948,6 +8966,7 @@ where
     let mut draws = Vec::with_capacity(n_draws * dim);
     let mut energies = Vec::with_capacity(n_draws);
     let mut n_divergent = 0_u64;
+    let mut n_max_treedepth = 0_u64;
     state.ws.n_walnuts_reversibility_rejects = 0;
 
     let mut prev_theta = state.theta.clone();
@@ -8980,6 +8999,9 @@ where
         if divergent {
             n_divergent += 1;
         }
+        if state.ws.hit_max_treedepth {
+            n_max_treedepth += 1;
+        }
         let mut hook_rng = Substream::from_phase_key(
             prod_key,
             state.chain_id,
@@ -9004,6 +9026,7 @@ where
         draws,
         energies,
         n_divergent,
+        n_max_treedepth,
         n_walnuts_reversibility_rejects: state.ws.n_walnuts_reversibility_rejects,
         final_step_size: final_eps,
         inv_mass_diag: metric.inv_mass_diag.clone(),
@@ -10931,6 +10954,7 @@ mod tests {
             draws: vec![0.0, 0.2, -0.1, 0.3],
             energies: vec![0.5, 0.6, 0.4, 0.7],
             n_divergent: 0,
+            n_max_treedepth: 0,
             n_walnuts_reversibility_rejects: rejects,
             final_step_size: 0.5,
             inv_mass_diag: vec![1.0],
@@ -13065,5 +13089,44 @@ mod tests {
         assert_eq!((wn.len(), vn.len()), (2, 2));
         let (wi, vi) = symmetric_jacobi_eigen(vec![1.0, f64::INFINITY, f64::INFINITY, 2.0], 2);
         assert_eq!((wi.len(), vi.len()), (2, 2));
+    }
+
+    #[test]
+    fn nuts_chain_tracks_real_max_treedepth_hits() {
+        let target = numenomics_core::golden::StandardNormal::new(2);
+        let plan = InferencePlan::nuts(1, 30, 40, 12345);
+        let prepared = plan
+            .prepare(&target, &ExecutionDevice::cpu())
+            .expect("prepare");
+        let token = prepared.try_nuts_token().expect("token");
+        let mut eval = target.acquire_evaluator().expect("evaluator");
+
+        let shallow_cfg = NutsConfig {
+            max_tree_depth: 1,
+            ..NutsConfig::default()
+        };
+        let shallow = run_nuts_chain(token, &mut eval, 2, 0, 30, 40, 12345, &shallow_cfg)
+            .expect("shallow nuts chain");
+        assert!(
+            shallow.n_max_treedepth > 0 && shallow.n_max_treedepth <= 40,
+            "expected max_tree_depth=1 to record treedepth hits in 1..=40, got {}",
+            shallow.n_max_treedepth
+        );
+
+        let normal = run_nuts_chain(
+            token,
+            &mut eval,
+            2,
+            0,
+            30,
+            40,
+            12345,
+            &NutsConfig::default(),
+        )
+        .expect("default nuts chain");
+        assert_eq!(
+            normal.n_max_treedepth, 0,
+            "expected StandardNormal(2) with max_tree_depth=10 to have 0 treedepth hits"
+        );
     }
 }
