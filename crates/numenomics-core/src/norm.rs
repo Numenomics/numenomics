@@ -43,7 +43,7 @@ pub(crate) mod sealed {
 ///
 /// Cannot be constructed directly via tuple-struct syntax:
 ///
-/// ```compile_fail,E0603
+/// ```compile_fail,E0423
 /// use numenomics_core::oracle::ExactProof;
 ///
 /// // Compile error: tuple struct `ExactProof` has private fields.
