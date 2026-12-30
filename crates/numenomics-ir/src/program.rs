@@ -2145,8 +2145,11 @@ impl ProgramBuilder {
                             ArrayMap::CondBranch(Box::new(br)),
                             vec![abs_a, sqrt_b, a, b, sqrt_b],
                         );
-                        parts.push((a, self.bin(BinOp::Mul, g, outs[0])));
-                        parts.push((b, self.bin(BinOp::Mul, g, outs[1])));
+                        let nu_guard = self.un(UnOp::AssertPosFinite, b);
+                        let da = self.bin(BinOp::Add, outs[0], nu_guard);
+                        let db = self.bin(BinOp::Add, outs[1], nu_guard);
+                        parts.push((a, self.bin(BinOp::Mul, g, da)));
+                        parts.push((b, self.bin(BinOp::Mul, g, db)));
                     }
                     op => return Err(format!("no symbolic derivative of {op:?}")),
                 },

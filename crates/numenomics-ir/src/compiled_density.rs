@@ -3277,6 +3277,21 @@ mod tests {
                 density.log_density_hvp(&[2.0, bad_nu], &[1.0, 0.0], &mut hvp, &mut sc),
                 Some(f64::NEG_INFINITY)
             );
+
+            // Astra R3 #1: symbolic `ProgramBuilder::gradient` MUST also return `(NaN, NaN)`
+            // for invalid `nu <= 0.0` (including `z = 2.0, nu = 0.0` and `z = 2.0, nu = -1.0`).
+            sym_prog.forward(&mut sym_sc, |s| {
+                s[0] = 2.0;
+                s[1] = bad_nu;
+            });
+            assert!(
+                sym_sc.vals[sym_pos[sym_da as usize] as usize].is_nan(),
+                "sym da at nu={bad_nu} must be NaN"
+            );
+            assert!(
+                sym_sc.vals[sym_pos[sym_db as usize] as usize].is_nan(),
+                "sym db at nu={bad_nu} must be NaN"
+            );
         }
 
         // 2. Large comparable operands (`z = 2e150, nu = 1e300` -> `r = 0.5, q = 1.25`):
@@ -3380,6 +3395,42 @@ mod tests {
             check(hlp_nu, want_v, "HVP nu lp");
             check(hvp_nu[0], want_dznu, "HVP dnuz");
             check(hvp_nu[1], want_dnunu, "HVP dnunu");
+        }
+
+        // Astra R3 #2: `dzz` boundary cancellation near `|z| == sqrt(nu)` (exact power-of-2
+        // scaling + FMA `mul_add` recovers exact binary64 curvature with zero cancellation).
+        for (label, z, nu, want_dzz) in [
+            (
+                "boundary_1e-75",
+                1e-75_f64,
+                1e-150_f64,
+                4.549_766_541_512_271e133_f64,
+            ),
+            (
+                "boundary_1e75",
+                1e75_f64,
+                1e150_f64,
+                6.387_801_690_973_749e-167_f64,
+            ),
+            ("boundary_1e150", 1e150_f64, 1e300_f64, 4.541_678e-317_f64),
+            ("boundary_unit", 1.0_f64, 1.0_f64, 0.0_f64),
+        ] {
+            let j_z = Jet2::log1p_sq_div(&Jet2::seed(z, 1.0), &Jet2::cst(nu));
+            let mut hvp_z = [0.0; 2];
+            density
+                .log_density_hvp(&[z, nu], &[1.0, 0.0], &mut hvp_z, &mut sc)
+                .expect("finite boundary HVP");
+            let tol = 8.0 * f64::EPSILON * want_dzz.abs().max(1e-320);
+            assert!(
+                (j_z.dd - want_dzz).abs() <= tol,
+                "{label} Jet2 dzz: got {:e} want {want_dzz:e}",
+                j_z.dd
+            );
+            assert!(
+                (hvp_z[0] - want_dzz).abs() <= tol,
+                "{label} HVP dzz: got {:e} want {want_dzz:e}",
+                hvp_z[0]
+            );
         }
     }
 }

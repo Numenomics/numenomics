@@ -229,6 +229,16 @@ pub trait Real:
     fn log1p_sq_div(a: &Self, b: &Self) -> Self {
         (a.sq() / b.clone()).ln_1p()
     }
+    /// `b - a^2`, using FMA on `f64` to eliminate cancellation when `a^2 ≈ b`.
+    #[must_use]
+    fn sub_sq(b: &Self, a: &Self) -> Self {
+        b.clone() - a.sq()
+    }
+    /// `b + a^2`, using FMA on `f64`.
+    #[must_use]
+    fn add_sq(b: &Self, a: &Self) -> Self {
+        b.clone() + a.sq()
+    }
     /// Branchless positive-finite domain witness: `0.0` when `x > 0` and finite, `NaN` otherwise.
     #[must_use]
     fn assert_pos_finite(&self) -> Self {
@@ -347,6 +357,14 @@ impl Real for f64 {
     #[inline]
     fn log1p_sq_div(a: &Self, b: &Self) -> Self {
         special::log1p_sq_div(*a, *b)
+    }
+    #[inline]
+    fn sub_sq(b: &Self, a: &Self) -> Self {
+        (-*a).mul_add(*a, *b)
+    }
+    #[inline]
+    fn add_sq(b: &Self, a: &Self) -> Self {
+        a.mul_add(*a, *b)
     }
     #[inline]
     fn exp_m1(&self) -> Self {
@@ -636,15 +654,31 @@ impl<T: Real> Real for Jet2<T> {
             (fa, fb, faa, fab, fbb)
         } else {
             let s = b.v.sqrt();
-            if av.abs() > s.value() {
+            let sv = s.value();
+            let ax = av.abs();
+            let near_boundary = ax >= 0.5 * sv && ax <= 2.0 * sv;
+            let faa_near = || {
+                let biased = (sv.to_bits() >> 52) & 0x7ff;
+                let scale = f64::from_bits(2046_u64.saturating_sub(biased).clamp(513, 1533) << 52);
+                let zs = a.v.scale(scale);
+                let nus = b.v.scale(scale).scale(scale);
+                let diff = T::sub_sq(&nus, &zs);
+                let denom = T::add_sq(&nus, &zs);
+                (diff.scale(2.0) / denom.sq()).scale(scale).scale(scale)
+            };
+            if ax > sv {
                 let r = s / a.v.clone();
                 let r2 = r.sq();
                 let q = r2.add_f(1.0);
                 let q2 = q.sq();
                 let fa = (T::cst(2.0) / q.clone()) / a.v.clone();
                 let fb = -(T::cst(1.0) / q) / b.v.clone();
-                let faa = (((r2.clone() - T::cst(1.0)).scale(2.0) / q2.clone()) / a.v.clone())
-                    / a.v.clone();
+                let faa = if near_boundary {
+                    faa_near()
+                } else {
+                    (((r2.clone() - T::cst(1.0)).scale(2.0) / q2.clone()) / a.v.clone())
+                        / a.v.clone()
+                };
                 let fab = (((T::cst(-2.0) / q2.clone()) / a.v.clone()) / a.v.clone()) / a.v.clone();
                 let fbb = (((r2.scale(2.0) + T::cst(1.0)) / q2) / b.v.clone()) / b.v.clone();
                 (fa, fb, faa, fab, fbb)
@@ -656,7 +690,11 @@ impl<T: Real> Real for Jet2<T> {
                 let w = a.v.clone() / b.v.clone();
                 let fa = w.scale(2.0) / p.clone();
                 let fb = -(w.clone() / p) * w.clone();
-                let faa = ((T::cst(1.0) - t2.clone()).scale(2.0) / p2.clone()) / b.v.clone();
+                let faa = if near_boundary {
+                    faa_near()
+                } else {
+                    ((T::cst(1.0) - t2.clone()).scale(2.0) / p2.clone()) / b.v.clone()
+                };
                 let fab = -(w.scale(2.0) / p2.clone()) / b.v.clone();
                 let fbb = ((w.clone() / b.v.clone()) * ((t2 + T::cst(2.0)) / p2)) * w;
                 (fa, fb, faa, fab, fbb)

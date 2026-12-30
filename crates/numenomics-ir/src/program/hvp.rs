@@ -749,14 +749,29 @@ fn bin_derivs_1_2(op: BinOp, a: f64, b: f64) -> (f64, f64, f64, f64, f64) {
                 };
             }
             let s = b.sqrt();
-            if a.abs() > s {
+            let ax = a.abs();
+            let near_boundary = ax >= 0.5 * s && ax <= 2.0 * s;
+            let faa_near = || {
+                let biased = (s.to_bits() >> 52) & 0x7ff;
+                let scale = f64::from_bits(2046_u64.saturating_sub(biased).clamp(513, 1533) << 52);
+                let zs = a * scale;
+                let nus = (b * scale) * scale;
+                let diff = (-zs).mul_add(zs, nus);
+                let denom = zs.mul_add(zs, nus);
+                (((2.0 * diff) / (denom * denom)) * scale) * scale
+            };
+            if ax > s {
                 let r = s / a;
                 let r2 = r * r;
                 let q = 1.0 + r2;
                 let q2 = q * q;
                 let fa = (2.0 / q) / a;
                 let fb = (-1.0 / q) / b;
-                let faa = ((2.0 * (r2 - 1.0) / q2) / a) / a;
+                let faa = if near_boundary {
+                    faa_near()
+                } else {
+                    ((2.0 * (r2 - 1.0) / q2) / a) / a
+                };
                 let fab = (((-2.0 / q2) / a) / a) / a;
                 let fbb = (((1.0 + 2.0 * r2) / q2) / b) / b;
                 (fa, fb, faa, fab, fbb)
@@ -768,7 +783,11 @@ fn bin_derivs_1_2(op: BinOp, a: f64, b: f64) -> (f64, f64, f64, f64, f64) {
                 let w = a / b;
                 let fa = (2.0 * w) / p;
                 let fb = -(w / p) * w;
-                let faa = (2.0 * (1.0 - t2) / p2) / b;
+                let faa = if near_boundary {
+                    faa_near()
+                } else {
+                    (2.0 * (1.0 - t2) / p2) / b
+                };
                 let fab = -((2.0 * w) / p2) / b;
                 let fbb = ((w / b) * ((2.0 + t2) / p2)) * w;
                 (fa, fb, faa, fab, fbb)
