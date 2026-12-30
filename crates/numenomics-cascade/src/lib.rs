@@ -68,11 +68,14 @@ pub mod target;
 pub mod tce;
 
 pub use cascade::engine::{
-    CascadeConfig, CascadeDiagnostics, CascadeKernel, CascadeOutput, CertifiedLogZEnclosure,
-    CollapsedCoreSampleOutput, CollapsedNormalGroup, CollapsedNormalHierarchy,
-    DEFAULT_SQUEEZE_BINS, FisherDampingConfig, GaussianLocationPrior, GroupSuffBounds,
+    Adapting, AdaptingTransport, CascadeConfig, CascadeDiagnostics, CascadeKernel, CascadeOutput,
+    CertifiedLogZEnclosure, CollapsedCoreSampleOutput, CollapsedNormalGroup,
+    CollapsedNormalHierarchy, DEFAULT_SQUEEZE_BINS, FisherDampingConfig, Frozen,
+    FrozenDiffeomorphism, FrozenPullbackTarget, FrozenTransport, FrozenTransportCoords,
+    GaussianLocationPrior, GroupSuffBounds, LOG_Z_MCSE_RELIABILITY_THRESHOLD, LogZReliability,
     OutputContract, PiecewiseSqueezeEnvelope, RawSqueezeBin, ScalePrior1D, SqueezeError,
-    SqueezeTelemetry, WarmupDisagreementConfig, run_cascade, run_cascade_with_model,
+    SqueezeTelemetry, TransportPipeline, WarmupDisagreementConfig, run_cascade,
+    run_cascade_with_model,
 };
 pub use error::VNextError;
 pub use target::{FnTarget, GraphTarget, MixedTarget, Target};
