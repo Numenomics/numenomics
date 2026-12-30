@@ -27,14 +27,23 @@ pub struct RhatResult {
 }
 
 /// Classic split-`Rhat` on flat row-major equal-length split chains
-/// (`m` chains of length `n`, stored contiguously as `flat[c * n..(c + 1) * n]`).
+/// (`m` chains of length `n`, stored contiguously as `flat[c * n..(c + 1) * n]`),
+/// reusing `chain_means` scratch to avoid heap allocations.
 #[allow(clippy::cast_precision_loss, clippy::float_cmp)]
-fn split_rhat_raw(flat: &[f64], m: usize, n: usize) -> f64 {
+pub(crate) fn split_rhat_raw_with_scratch(
+    flat: &[f64],
+    m: usize,
+    n: usize,
+    chain_means: &mut Vec<f64>,
+) -> f64 {
     debug_assert_eq!(flat.len(), m * n);
     let m_f = m as f64;
     let n_f = n as f64;
 
-    let mut chain_means = Vec::with_capacity(m);
+    chain_means.clear();
+    if chain_means.capacity() < m {
+        chain_means.reserve(m);
+    }
     let mut sum_vars = 0.0;
 
     for ch in flat.chunks_exact(n) {
@@ -64,6 +73,13 @@ fn split_rhat_raw(flat: &[f64], m: usize, n: usize) -> f64 {
     (var_hat / w).sqrt()
 }
 
+/// Classic split-`Rhat` on flat row-major equal-length split chains
+/// (`m` chains of length `n`, stored contiguously as `flat[c * n..(c + 1) * n]`).
+fn split_rhat_raw(flat: &[f64], m: usize, n: usize) -> f64 {
+    let mut chain_means = Vec::with_capacity(m);
+    split_rhat_raw_with_scratch(flat, m, n, &mut chain_means)
+}
+
 /// Compute scale-invariant uncapped rank-normalized split-`Rhat` across `chains`.
 ///
 /// Each element of `chains` is one chain of draws for a single parameter. All chains
@@ -86,7 +102,7 @@ pub fn rank_split_rhat_and_bulk_ess(chains: &[&[f64]]) -> (RhatResult, f64) {
 }
 
 /// Result for chains that have no finite `Rhat`.
-fn undefined(status: RhatStatus) -> RhatResult {
+pub(crate) fn undefined(status: RhatStatus) -> RhatResult {
     let value = if status == RhatStatus::DivergentConstantChains {
         f64::INFINITY
     } else {

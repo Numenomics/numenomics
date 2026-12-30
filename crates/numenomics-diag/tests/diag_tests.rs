@@ -7,6 +7,7 @@ use numenomics_diag::psis::{
 };
 use numenomics_diag::rhat::{rank_split_rhat, rank_split_rhat_and_bulk_ess};
 use numenomics_diag::straggler::{StragglerError, compute_straggler_telemetry};
+use numenomics_diag::{DiagnosticWorkspace, ParamDiagnostics};
 
 fn gen_iid_normal_chains(n_chains: usize, n_draws: usize, seed: u64) -> Vec<Vec<f64>> {
     (0..n_chains)
@@ -650,4 +651,256 @@ fn paper14_algorithm1_sol_regressions_small_s_shift_invariance_creg_and_zeta_dom
         z_large_s.is_finite() && (z_large_s - 1.0).abs() < 1e-12,
         "expected zeta(1e30, 1) == 1.0, got {z_large_s:e}"
     );
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn reference_param_diagnostics(chains: &[&[f64]]) -> ParamDiagnostics {
+    let rhat = rank_split_rhat(chains);
+    let ess = bulk_tail_ess(chains);
+    let total_draws: usize = chains.iter().map(|c| c.len()).sum();
+    let mcse = if ess.ess_bulk > 0.0 && ess.ess_bulk.is_finite() && total_draws > 0 {
+        let total_n = total_draws as f64;
+        let mut sum = 0.0;
+        for &ch in chains {
+            for &x in ch {
+                sum += x;
+            }
+        }
+        let mean = sum / total_n;
+        let var = if total_draws > 1 {
+            let mut sum_sq = 0.0;
+            for &ch in chains {
+                for &x in ch {
+                    sum_sq += (x - mean) * (x - mean);
+                }
+            }
+            sum_sq / (total_n - 1.0)
+        } else {
+            0.0
+        };
+        var.sqrt() / ess.ess_bulk.sqrt()
+    } else {
+        f64::NAN
+    };
+    ParamDiagnostics {
+        rhat,
+        ess_bulk: ess.ess_bulk,
+        ess_tail: ess.ess_tail,
+        mcse,
+    }
+}
+
+fn assert_param_diag_exact_eq(got: ParamDiagnostics, want: ParamDiagnostics, ctx: &str) {
+    assert_eq!(got.rhat.status, want.rhat.status, "{ctx}: status mismatch");
+    for (label, a, b) in [
+        ("rhat.value", got.rhat.value, want.rhat.value),
+        ("rhat.rhat_bulk", got.rhat.rhat_bulk, want.rhat.rhat_bulk),
+        (
+            "rhat.rhat_folded",
+            got.rhat.rhat_folded,
+            want.rhat.rhat_folded,
+        ),
+        ("ess_bulk", got.ess_bulk, want.ess_bulk),
+        ("ess_tail", got.ess_tail, want.ess_tail),
+        ("mcse", got.mcse, want.mcse),
+    ] {
+        if a.is_nan() || b.is_nan() {
+            assert!(a.is_nan() && b.is_nan(), "{ctx} ({label}): {a} vs {b}");
+        } else {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{ctx} ({label}): bit mismatch {a:.17e} vs {b:.17e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn diagnostic_workspace_exact_parity_across_even_odd_ties_and_extreme_scales() {
+    let mut ws = DiagnosticWorkspace::default();
+
+    // 1. All R `posterior` golden configs (even, odd, antithetic, single-chain, tied, short).
+    let configs = [
+        (4, 200, 0.00, 0.0),
+        (4, 201, 0.90, 0.0),
+        (4, 200, -0.70, 0.0),
+        (2, 1_000, 0.50, 0.0),
+        (1, 64, 0.30, 0.0),
+        (4, 200, 0.50, 4.0),
+        (4, 25, 0.99, 0.0),
+        // Extra even & odd edge lengths, including n < 3 (len = 4, 5) and prime lengths.
+        (1, 4, 0.1, 0.0),
+        (1, 5, 0.1, 0.0),
+        (2, 6, 0.4, 0.0),
+        (2, 7, 0.4, 0.0),
+        (3, 8, -0.3, 0.0),
+        (3, 9, -0.3, 0.0),
+        (4, 51, 0.7, 2.0),
+        (4, 100, 0.2, 8.0),
+        (4, 101, 0.2, 8.0),
+        (6, 257, 0.6, 0.0),
+    ];
+
+    for (m, n, phi, grid) in configs {
+        let chains = lehmer_ar1(m, n, phi, grid);
+        let refs: Vec<&[f64]> = chains.iter().map(Vec::as_slice).collect();
+        let flat: Vec<f64> = chains.iter().flatten().copied().collect();
+
+        let want = reference_param_diagnostics(&refs);
+        let got_slices = ws.compute(&refs);
+        let got_contig = ws.compute_contiguous(&flat, m, n);
+
+        let ctx = format!("m={m}, n={n}, phi={phi}, grid={grid}");
+        assert_param_diag_exact_eq(got_slices, want, &format!("slices {ctx}"));
+        assert_param_diag_exact_eq(got_contig, want, &format!("contig {ctx}"));
+    }
+
+    // 2. Scale invariance down to 1e-200 (both even and odd lengths).
+    for n in [250, 251] {
+        let chains = gen_iid_normal_chains(4, n, 42);
+        let scaled: Vec<Vec<f64>> = chains
+            .iter()
+            .map(|ch| ch.iter().map(|&x| x * 1e-200).collect())
+            .collect();
+        let refs: Vec<&[f64]> = scaled.iter().map(Vec::as_slice).collect();
+        let flat: Vec<f64> = scaled.iter().flatten().copied().collect();
+        let want = reference_param_diagnostics(&refs);
+        assert_param_diag_exact_eq(ws.compute(&refs), want, &format!("scaled 1e-200 n={n}"));
+        assert_param_diag_exact_eq(
+            ws.compute_contiguous(&flat, 4, n),
+            want,
+            &format!("scaled contig 1e-200 n={n}"),
+        );
+    }
+
+    // 3. Extreme finite ±f64::MAX draws (folded subtraction must not overflow).
+    let extreme_c1 = vec![
+        -f64::MAX,
+        -0.5 * f64::MAX,
+        -0.25 * f64::MAX,
+        f64::MAX,
+        -f64::MAX,
+        -0.5 * f64::MAX,
+        -0.25 * f64::MAX,
+        f64::MAX,
+    ];
+    let extreme_c2 = vec![
+        -0.5 * f64::MAX,
+        -f64::MAX,
+        f64::MAX,
+        -0.25 * f64::MAX,
+        -0.5 * f64::MAX,
+        -f64::MAX,
+        f64::MAX,
+        -0.25 * f64::MAX,
+    ];
+    let extreme_refs: [&[f64]; 2] = [&extreme_c1, &extreme_c2];
+    let want_extreme = reference_param_diagnostics(&extreme_refs);
+    assert_param_diag_exact_eq(ws.compute(&extreme_refs), want_extreme, "extreme f64::MAX");
+
+    // 4. Odd-length chains where only the dropped middle draws differ (split draws all constant).
+    let mid_only_c1 = vec![3.0, 3.0, 3.0, 9.0, 3.0, 3.0, 3.0];
+    let mid_only_c2 = vec![3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0];
+    let mid_refs: [&[f64]; 2] = [&mid_only_c1, &mid_only_c2];
+    assert_param_diag_exact_eq(
+        ws.compute(&mid_refs),
+        reference_param_diagnostics(&mid_refs),
+        "odd dropped-middle-only variation",
+    );
+
+    // 5. Odd-length chains where each half-chain is a distinct constant.
+    let step_c1 = vec![1.0, 1.0, 1.0, 9.0, 2.0, 2.0, 2.0];
+    let step_c2 = vec![1.0, 1.0, 1.0, 8.0, 2.0, 2.0, 2.0];
+    let step_refs: [&[f64]; 2] = [&step_c1, &step_c2];
+    assert_param_diag_exact_eq(
+        ws.compute(&step_refs),
+        reference_param_diagnostics(&step_refs),
+        "odd constant half-chains",
+    );
+}
+
+#[test]
+fn diagnostic_workspace_degenerate_constant_and_nonfinite_inputs() {
+    let mut ws = DiagnosticWorkspace::new(4, 100);
+
+    // Empty & too-short chains.
+    let empty: [&[f64]; 0] = [];
+    assert_param_diag_exact_eq(
+        ws.compute(&empty),
+        reference_param_diagnostics(&empty),
+        "empty chains",
+    );
+    let short = vec![1.0, 2.0, 3.0];
+    assert_param_diag_exact_eq(
+        ws.compute(&[short.as_slice(), short.as_slice()]),
+        reference_param_diagnostics(&[short.as_slice(), short.as_slice()]),
+        "short len=3",
+    );
+
+    // Mismatched lengths.
+    let a4 = vec![1.0, 2.0, 3.0, 4.0];
+    let a5 = vec![1.0, 2.0, 3.0, 4.0, 5.0];
+    assert_param_diag_exact_eq(
+        ws.compute(&[a4.as_slice(), a5.as_slice()]),
+        reference_param_diagnostics(&[a4.as_slice(), a5.as_slice()]),
+        "mismatched chain lengths",
+    );
+
+    // Contiguous dimension mismatch / zero chains / short draws.
+    assert_eq!(
+        ws.compute_contiguous(&a4, 0, 4).rhat.status,
+        RhatStatus::InsufficientDraws
+    );
+    assert_eq!(
+        ws.compute_contiguous(&a4, 2, 4).rhat.status,
+        RhatStatus::InsufficientDraws
+    );
+    assert_eq!(
+        ws.compute_contiguous(&short, 1, 3).rhat.status,
+        RhatStatus::InsufficientDraws
+    );
+
+    // Constant chains: identical and divergent.
+    let c_one = vec![5.0; 100];
+    let c_two = vec![6.0; 100];
+    let identical: [&[f64]; 2] = [&c_one, &c_one];
+    assert_param_diag_exact_eq(
+        ws.compute(&identical),
+        reference_param_diagnostics(&identical),
+        "identical constant chains",
+    );
+    let divergent: [&[f64]; 2] = [&c_one, &c_two];
+    assert_param_diag_exact_eq(
+        ws.compute(&divergent),
+        reference_param_diagnostics(&divergent),
+        "divergent constant chains",
+    );
+    let single_const: [&[f64]; 1] = [&c_one];
+    assert_param_diag_exact_eq(
+        ws.compute(&single_const),
+        reference_param_diagnostics(&single_const),
+        "single constant chain",
+    );
+
+    // NaN, +Inf, -Inf at start, odd dropped middle, and end.
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for (n, pos) in [(20, 0), (20, 19), (21, 10)] {
+            let mut chains = gen_iid_normal_chains(4, n, 99);
+            chains[1][pos] = bad;
+            let refs: Vec<&[f64]> = chains.iter().map(Vec::as_slice).collect();
+            let flat: Vec<f64> = chains.iter().flatten().copied().collect();
+            let want = reference_param_diagnostics(&refs);
+            assert_param_diag_exact_eq(
+                ws.compute(&refs),
+                want,
+                &format!("bad={bad} n={n} pos={pos}"),
+            );
+            assert_param_diag_exact_eq(
+                ws.compute_contiguous(&flat, 4, n),
+                want,
+                &format!("contig bad={bad} n={n} pos={pos}"),
+            );
+        }
+    }
 }

@@ -12,6 +12,9 @@ pub mod psis;
 pub mod rhat;
 mod split;
 pub mod straggler;
+pub mod workspace;
+
+pub use workspace::{DiagnosticWorkspace, ParamDiagnostics};
 
 /// Average-rank (midrank) Blom normal scores `Phi^{-1}((r - 3/8) / (N + 1/4))` of the values in
 /// `flat`, and their two middle order statistics (see [`median_pair`](numenomics_core::stats::median_pair)). The scores depend only on

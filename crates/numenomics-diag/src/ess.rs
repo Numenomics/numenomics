@@ -22,7 +22,8 @@ pub struct EssResult {
 }
 
 /// Radix-2 FFT of one fixed power-of-two length, with its tables computed once.
-struct Fft {
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Fft {
     bit_rev: Vec<usize>,
     /// Forward twiddles of every stage in turn: stage `len` takes `len / 2` entries.
     twiddles: Vec<(f64, f64)>,
@@ -30,7 +31,7 @@ struct Fft {
 
 impl Fft {
     #[allow(clippy::cast_precision_loss)]
-    fn new(len: usize) -> Self {
+    pub(crate) fn new(len: usize) -> Self {
         debug_assert!(len.is_power_of_two());
         let mut bit_rev = vec![0; len];
         for i in 1..len {
@@ -49,8 +50,12 @@ impl Fft {
         Self { bit_rev, twiddles }
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.bit_rev.len()
+    }
+
     /// In-place forward transform.
-    fn forward(&self, re: &mut [f64], im: &mut [f64]) {
+    pub(crate) fn forward(&self, re: &mut [f64], im: &mut [f64]) {
         let n = self.bit_rev.len();
         for (i, &j) in self.bit_rev.iter().enumerate() {
             if i < j {
@@ -83,85 +88,144 @@ impl Fft {
     }
 }
 
+/// Reusable FFT plan and scratch buffers for zero-allocation split-chain ESS evaluation.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EssScratch {
+    fft: Fft,
+    power: Vec<f64>,
+    re: Vec<f64>,
+    im: Vec<f64>,
+    pub(crate) means: Vec<f64>,
+}
+
+impl EssScratch {
+    /// Ensure the cached FFT plan and scratch buffers cover `m` split chains of length `n`.
+    pub(crate) fn prepare(&mut self, m: usize, n: usize) {
+        self.means.clear();
+        if self.means.capacity() < m {
+            self.means.reserve(m);
+        }
+        if n >= 3 {
+            let fft_len = (2 * n).next_power_of_two();
+            if self.fft.len() != fft_len {
+                self.fft = Fft::new(fft_len);
+            }
+            if self.power.len() != fft_len {
+                self.power.resize(fft_len, 0.0);
+            }
+            if self.re.len() != fft_len {
+                self.re.resize(fft_len, 0.0);
+            }
+            if self.im.len() != fft_len {
+                self.im.resize(fft_len, 0.0);
+            }
+        }
+    }
+
+    pub(crate) fn fft_len(&self) -> usize {
+        self.fft.len()
+    }
+
+    /// ESS of `m` chains of length `n`, already split and stored one after the other in `flat`,
+    /// reusing the cached FFT plan and scratch buffers.
+    ///
+    /// Geyer's initial monotone positive sequence with the estimator details of `posterior`.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn split_chain_ess(&mut self, flat: &[f64], m: usize, n: usize) -> f64 {
+        debug_assert_eq!(flat.len(), m * n);
+        if m == 0 || n < 3 {
+            return 0.0;
+        }
+        let (m_f, n_f) = (m as f64, n as f64);
+        let fft_len = (2 * n).next_power_of_two();
+        if self.fft.len() != fft_len
+            || self.power.len() != fft_len
+            || self.re.len() != fft_len
+            || self.im.len() != fft_len
+            || self.means.capacity() < m
+        {
+            self.prepare(m, n);
+        }
+        let len = self.fft.len();
+        self.power.fill(0.0);
+        self.means.clear();
+        // Two real chains share a transform: the autocovariances of `x + iy` have the sum of the
+        // autocovariances of `x` and `y` as their real part, and only that sum is needed.
+        for pair in flat.chunks(2 * n) {
+            self.re.fill(0.0);
+            self.im.fill(0.0);
+            for (chain, dst) in pair.chunks_exact(n).zip([&mut self.re, &mut self.im]) {
+                let mean = chain.iter().sum::<f64>() / n_f;
+                self.means.push(mean);
+                for (d, &x) in dst.iter_mut().zip(chain) {
+                    *d = x - mean;
+                }
+            }
+            self.fft.forward(&mut self.re, &mut self.im);
+            for ((p, r), i) in self.power.iter_mut().zip(&self.re).zip(&self.im) {
+                *p += r * r + i * i;
+            }
+        }
+        // Only the real part of the inverse is needed, and a forward transform gives its conjugate.
+        self.im.fill(0.0);
+        self.fft.forward(&mut self.power, &mut self.im);
+        let scale = 1.0 / (len as f64 * m_f * n_f);
+        let acov = |t: usize| self.power[t] * scale;
+
+        let within = acov(0) * n_f / (n_f - 1.0);
+        let grand_mean = self.means.iter().sum::<f64>() / m_f;
+        let between = if m > 1 {
+            self.means
+                .iter()
+                .map(|x| (x - grand_mean).powi(2))
+                .sum::<f64>()
+                / (m_f - 1.0)
+        } else {
+            0.0
+        };
+        let var_plus = acov(0) + between;
+        if !(var_plus > 0.0 && var_plus.is_finite() && within > 0.0) {
+            return 0.0;
+        }
+        let rho = |t: usize| {
+            if t == 0 {
+                1.0
+            } else {
+                1.0 - (within - acov(t)) / var_plus
+            }
+        };
+
+        // Keep pairs of lags while their sum is positive, and make those sums non-increasing. The
+        // last few lags are too noisy to use.
+        let usable = ((n - 3) / 2).max(1);
+        let (mut sum, mut smallest, mut kept) = (0.0, f64::INFINITY, 0);
+        while kept < usable {
+            let pair = rho(2 * kept) + rho(2 * kept + 1);
+            if pair <= 0.0 {
+                break;
+            }
+            smallest = pair.min(smallest);
+            sum += smallest;
+            kept += 1;
+        }
+        // The even lag after the cut lowers the variance for antithetic chains.
+        let extra = if 2 * kept < n {
+            rho(2 * kept).max(0.0)
+        } else {
+            0.0
+        };
+        let total = m_f * n_f;
+        let tau = (-1.0 + 2.0 * sum + extra).max(1.0 / total.log10());
+        total / tau
+    }
+}
+
 /// ESS of `m` chains of length `n`, already split and stored one after the other in `flat`.
 ///
 /// Geyer's initial monotone positive sequence with the estimator details of `posterior`.
-#[allow(clippy::cast_precision_loss)]
 pub(crate) fn split_chain_ess(flat: &[f64], m: usize, n: usize) -> f64 {
-    debug_assert_eq!(flat.len(), m * n);
-    if m == 0 || n < 3 {
-        return 0.0;
-    }
-    let (m_f, n_f) = (m as f64, n as f64);
-    let fft = Fft::new((2 * n).next_power_of_two());
-    let len = fft.bit_rev.len();
-    let mut power = vec![0.0; len];
-    let mut means = Vec::with_capacity(m);
-    let (mut re, mut im) = (vec![0.0; len], vec![0.0; len]);
-    // Two real chains share a transform: the autocovariances of `x + iy` have the sum of the
-    // autocovariances of `x` and `y` as their real part, and only that sum is needed.
-    for pair in flat.chunks(2 * n) {
-        re.fill(0.0);
-        im.fill(0.0);
-        for (chain, dst) in pair.chunks_exact(n).zip([&mut re, &mut im]) {
-            let mean = chain.iter().sum::<f64>() / n_f;
-            means.push(mean);
-            for (d, &x) in dst.iter_mut().zip(chain) {
-                *d = x - mean;
-            }
-        }
-        fft.forward(&mut re, &mut im);
-        for ((p, r), i) in power.iter_mut().zip(&re).zip(&im) {
-            *p += r * r + i * i;
-        }
-    }
-    // Only the real part of the inverse is needed, and a forward transform gives its conjugate.
-    im.fill(0.0);
-    fft.forward(&mut power, &mut im);
-    let scale = 1.0 / (len as f64 * m_f * n_f);
-    let acov = |t: usize| power[t] * scale;
-
-    let within = acov(0) * n_f / (n_f - 1.0);
-    let grand_mean = means.iter().sum::<f64>() / m_f;
-    let between = if m > 1 {
-        means.iter().map(|x| (x - grand_mean).powi(2)).sum::<f64>() / (m_f - 1.0)
-    } else {
-        0.0
-    };
-    let var_plus = acov(0) + between;
-    if !(var_plus > 0.0 && var_plus.is_finite() && within > 0.0) {
-        return 0.0;
-    }
-    let rho = |t: usize| {
-        if t == 0 {
-            1.0
-        } else {
-            1.0 - (within - acov(t)) / var_plus
-        }
-    };
-
-    // Keep pairs of lags while their sum is positive, and make those sums non-increasing. The
-    // last few lags are too noisy to use.
-    let usable = ((n - 3) / 2).max(1);
-    let (mut sum, mut smallest, mut kept) = (0.0, f64::INFINITY, 0);
-    while kept < usable {
-        let pair = rho(2 * kept) + rho(2 * kept + 1);
-        if pair <= 0.0 {
-            break;
-        }
-        smallest = pair.min(smallest);
-        sum += smallest;
-        kept += 1;
-    }
-    // The even lag after the cut lowers the variance for antithetic chains.
-    let extra = if 2 * kept < n {
-        rho(2 * kept).max(0.0)
-    } else {
-        0.0
-    };
-    let total = m_f * n_f;
-    let tau = (-1.0 + 2.0 * sum + extra).max(1.0 / total.log10());
-    total / tau
+    let mut scratch = EssScratch::default();
+    scratch.split_chain_ess(flat, m, n)
 }
 
 /// Rank-normalized bulk ESS. Cheaper than [`bulk_tail_ess`] when the tail ESS is not needed.

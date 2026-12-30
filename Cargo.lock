@@ -894,6 +894,7 @@ dependencies = [
  "numenomics-ref",
  "numenomics-stan-import",
  "numenomics-syntax",
+ "rayon",
  "serde",
  "serde_json",
 ]

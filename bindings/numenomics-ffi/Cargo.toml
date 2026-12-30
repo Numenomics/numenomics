@@ -28,6 +28,7 @@ numenomics-ref = { path = "../../crates/numenomics-ref" }
 numenomics-stan-import = { path = "../../crates/numenomics-stan-import" }
 numenomics-syntax = { path = "../../crates/numenomics-syntax" }
 libc.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

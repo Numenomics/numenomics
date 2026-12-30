@@ -39,12 +39,11 @@ use numenomics_core::plan::{
 use numenomics_core::result::{
     ChainDiagnostics, ChainDrawsArchive, InferenceResult, ResultPayload, RunProvenance,
 };
+use numenomics_diag::DiagnosticWorkspace;
 use numenomics_diag::cascade_audit::{
     AuditInput, AuditProbes, BasinSource, CascadeAuditCalibration, CascadeAuditConfig, N_PROBES,
     compute_probes, stein_control_variate_mean,
 };
-use numenomics_diag::ess::bulk_tail_ess;
-use numenomics_diag::rhat::rank_split_rhat;
 use numenomics_engine::cascade::target::Target;
 use numenomics_engine::cascade::{
     CascadeConfig as ProdCascadeConfig, CascadeKernel, CascadeOutput, OutputContract,
@@ -66,6 +65,7 @@ use numenomics_gpu::cascade_vulkan::{
     VulkanCascadeTarget,
 };
 use numenomics_gpu::device::probe_vulkan_adapter;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 pub mod ppl;
@@ -1894,43 +1894,34 @@ fn cascade_output_to_result(
         }
     }
 
+    let param_stride = n_draws * n_chains;
+    let param_diags: Vec<_> = (0..n_params)
+        .into_par_iter()
+        .map_init(
+            || DiagnosticWorkspace::new(n_chains, n_draws),
+            |ws, p| {
+                let param_base = p * param_stride;
+                ws.compute_contiguous(
+                    &col_major[param_base..param_base + param_stride],
+                    n_chains,
+                    n_draws,
+                )
+            },
+        )
+        .collect();
+
     let mut split_rank_rhat = Vec::with_capacity(n_params);
     let mut rhat_status = Vec::with_capacity(n_params);
     let mut ess_bulk = Vec::with_capacity(n_params);
     let mut ess_tail = Vec::with_capacity(n_params);
     let mut mcse = Vec::with_capacity(n_params);
 
-    for p in 0..n_params {
-        let param_base = p * n_draws * n_chains;
-        let chain_slices: Vec<&[f64]> = (0..n_chains)
-            .map(|c| &col_major[param_base + c * n_draws..param_base + (c + 1) * n_draws])
-            .collect();
-        let rhat = rank_split_rhat(&chain_slices);
-        let ess = bulk_tail_ess(&chain_slices);
-
-        let param_all = &col_major[param_base..param_base + n_draws * n_chains];
-        let total_n = param_all.len() as f64;
-        let mean = param_all.iter().sum::<f64>() / total_n;
-        let var = if param_all.len() > 1 {
-            param_all
-                .iter()
-                .map(|&x| (x - mean) * (x - mean))
-                .sum::<f64>()
-                / (total_n - 1.0)
-        } else {
-            0.0
-        };
-        let param_mcse = if ess.ess_bulk > 0.0 && ess.ess_bulk.is_finite() {
-            var.sqrt() / ess.ess_bulk.sqrt()
-        } else {
-            f64::NAN
-        };
-
-        split_rank_rhat.push(rhat.value);
-        rhat_status.push(rhat.status);
-        ess_bulk.push(ess.ess_bulk);
-        ess_tail.push(ess.ess_tail);
-        mcse.push(param_mcse);
+    for diag in param_diags {
+        split_rank_rhat.push(diag.rhat.value);
+        rhat_status.push(diag.rhat.status);
+        ess_bulk.push(diag.ess_bulk);
+        ess_tail.push(diag.ess_tail);
+        mcse.push(diag.mcse);
     }
 
     let param_names = if desc.param_names.len() == n_params {
