@@ -1,6 +1,6 @@
 Package: numenomics
 Title: Native Probabilistic Programming Language and Cascade Inference Engine
-Version: 0.8.0
+Version: 0.9.0
 Authors@R: person(
     "Maximilian", "Scholz",
     role = c("aut", "cre"),

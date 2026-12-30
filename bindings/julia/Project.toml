@@ -1,7 +1,7 @@
 name = "Numenomics"
 uuid = "b7c2d64e-8f5a-4e21-9b3e-6f1a2d4c8e90"
 authors = ["Maximilian Scholz"]
-version = "0.8.0"
+version = "0.9.0"
 
 [deps]
 JSON3 = "0f8b85d8-7281-11e9-16c2-39a750bddbf1"
