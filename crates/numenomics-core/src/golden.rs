@@ -794,6 +794,7 @@ impl HasNormalization for StandardNormal {
         NormalizationProvenance::Exact
     }
 }
+impl crate::norm::sealed::ExactNormalizedSealed for StandardNormal {}
 impl ExactNormalized for StandardNormal {}
 
 impl HasNormalization for CorrelatedGaussian {
@@ -802,6 +803,7 @@ impl HasNormalization for CorrelatedGaussian {
         NormalizationProvenance::Exact
     }
 }
+impl crate::norm::sealed::ExactNormalizedSealed for CorrelatedGaussian {}
 impl ExactNormalized for CorrelatedGaussian {}
 
 impl HasNormalization for StudentT {
@@ -810,6 +812,7 @@ impl HasNormalization for StudentT {
         NormalizationProvenance::Exact
     }
 }
+impl crate::norm::sealed::ExactNormalizedSealed for StudentT {}
 impl ExactNormalized for StudentT {}
 
 impl HasNormalization for NealsFunnel {
@@ -818,6 +821,7 @@ impl HasNormalization for NealsFunnel {
         NormalizationProvenance::Exact
     }
 }
+impl crate::norm::sealed::ExactNormalizedSealed for NealsFunnel {}
 impl ExactNormalized for NealsFunnel {}
 
 impl HasNormalization for Rosenbrock2D {

@@ -32,7 +32,7 @@ use crate::linalg;
 use crate::num::{kish_ess, normalize_log_weights, variance};
 use crate::par;
 use crate::sampling::{self, StreamTag};
-use crate::target::{Target, TargetNormExt};
+use crate::target::{Target, TargetNormRef};
 use crate::tce::polish::chi2_over_nu_quantile;
 
 /// Minimum allowed defensive mixture weight in basis points (`2% = 200 bps`).
@@ -169,7 +169,7 @@ impl IntegralEstimateSummary {
 /// Calling [`ExactIntegralEstimate::absolute_evidence`] on a [`RelativeIntegralEstimate`] is
 /// rejected at compile time:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// use numenomics_cascade::cascade::engine::integral_estimate::{
 ///     run_cross_fit_bridge_relative, RelativeIntegralEstimate,
 /// };
@@ -208,10 +208,10 @@ pub type RelativeIntegralEstimate = TaggedIntegralEstimate<UpToConstant>;
 
 impl<N: NormTag> TaggedIntegralEstimate<N> {
     #[inline]
-    fn from_guard<T: ?Sized>(guard: NormGuard<'_, T, N>, summary: IntegralEstimateSummary) -> Self {
+    fn from_proof(proof: N::Proof, summary: IntegralEstimateSummary) -> Self {
         Self {
             summary,
-            proof: guard.proof(),
+            proof,
             _tag: PhantomData,
         }
     }
@@ -1109,7 +1109,8 @@ fn eval_rqmc_replicate<T: Target + Sync>(
 /// [`TaggedIntegralEstimate<N>`] (`is_absolute_evidence == N::IS_EXACT` statically).
 #[allow(clippy::too_many_arguments)]
 fn finalize_integral_summary_tagged<T: Target + ?Sized, N: NormTag>(
-    target: NormGuard<'_, T, N>,
+    target: &T,
+    proof: N::Proof,
     moment_dim: usize,
     n_replicates: usize,
     points_per_rep: usize,
@@ -1124,7 +1125,7 @@ fn finalize_integral_summary_tagged<T: Target + ?Sized, N: NormTag>(
     let normalization_provenance = if N::IS_EXACT {
         NormalizationProvenance::Exact
     } else {
-        target.inner().normalization()
+        target.normalization()
     };
     let r_f = n_replicates as f64;
     let log_z_hat = log_sum_exp(rep_log_z) - r_f.ln();
@@ -1162,8 +1163,8 @@ fn finalize_integral_summary_tagged<T: Target + ?Sized, N: NormTag>(
         .unwrap_or(f64::NAN);
     let log_z_reliability = LogZReliability::from_mcse(log_z_mcse);
 
-    Ok(TaggedIntegralEstimate::from_guard(
-        target,
+    Ok(TaggedIntegralEstimate::from_proof(
+        proof,
         IntegralEstimateSummary {
             normalization_provenance,
             is_absolute_evidence,
@@ -1188,7 +1189,8 @@ fn finalize_integral_summary_tagged<T: Target + ?Sized, N: NormTag>(
 }
 
 fn run_integral_estimate_tagged<T: Target + Sync + ?Sized, N: NormTag>(
-    target: NormGuard<'_, T, N>,
+    target: &T,
+    proof: N::Proof,
     pilot_draws: &[Vec<f64>],
     contract: OutputContract,
     seed: u64,
@@ -1275,8 +1277,9 @@ fn run_integral_estimate_tagged<T: Target + Sync + ?Sized, N: NormTag>(
     }
     total_evals += (n_replicates * points_per_rep) as u64;
 
-    finalize_integral_summary_tagged(
+    finalize_integral_summary_tagged::<T, N>(
         target,
+        proof,
         dim,
         n_replicates,
         points_per_rep,
@@ -1306,12 +1309,21 @@ pub fn run_integral_estimate<T: Target + Sync>(
     seed: u64,
     budget: u64,
 ) -> Result<IntegralEstimateSummary, VNextError> {
-    if let Ok(exact) = target.try_exact_norm() {
-        run_integral_estimate_tagged(exact, pilot_draws, contract, seed, budget)
-            .map(ExactIntegralEstimate::into_summary)
+    let wrapped = TargetNormRef::new(target);
+    if let Ok(exact) = NormGuard::<_, ExactNorm>::try_exact(&wrapped) {
+        run_integral_estimate_tagged::<T, ExactNorm>(
+            target,
+            exact.proof(),
+            pilot_draws,
+            contract,
+            seed,
+            budget,
+        )
+        .map(ExactIntegralEstimate::into_summary)
     } else {
-        run_integral_estimate_tagged(
-            NormGuard::up_to_constant(target),
+        run_integral_estimate_tagged::<T, UpToConstant>(
+            target,
+            (),
             pilot_draws,
             contract,
             seed,
@@ -1322,7 +1334,8 @@ pub fn run_integral_estimate<T: Target + Sync>(
 }
 
 fn run_integral_estimate_mapped_tagged<T, F, N>(
-    target: NormGuard<'_, T, N>,
+    target: &T,
+    proof: N::Proof,
     pilot_draws: &[Vec<f64>],
     contract: OutputContract,
     seed: u64,
@@ -1421,8 +1434,9 @@ where
     }
     total_evals += (n_replicates * points_per_rep) as u64;
 
-    finalize_integral_summary_tagged(
+    finalize_integral_summary_tagged::<T, N>(
         target,
+        proof,
         moment_dim,
         n_replicates,
         points_per_rep,
@@ -1457,9 +1471,11 @@ where
     T: Target + Sync,
     F: Fn(&[f64]) -> Result<(Vec<f64>, Vec<f64>), VNextError>,
 {
-    if let Ok(exact) = target.try_exact_norm() {
-        run_integral_estimate_mapped_tagged(
-            exact,
+    let wrapped = TargetNormRef::new(target);
+    if let Ok(exact) = NormGuard::<_, ExactNorm>::try_exact(&wrapped) {
+        run_integral_estimate_mapped_tagged::<T, F, ExactNorm>(
+            target,
+            exact.proof(),
             pilot_draws,
             contract,
             seed,
@@ -1469,8 +1485,9 @@ where
         )
         .map(ExactIntegralEstimate::into_summary)
     } else {
-        run_integral_estimate_mapped_tagged(
-            NormGuard::up_to_constant(target),
+        run_integral_estimate_mapped_tagged::<T, F, UpToConstant>(
+            target,
+            (),
             pilot_draws,
             contract,
             seed,
@@ -2068,8 +2085,13 @@ fn fold_bridge_stats(
 
 /// Core cross-fitted 2-fold Meng–Wong bridge estimator parameterized by compile-time
 /// normalization tag `N: NormTag` (0 bytes, 0 runtime provenance checks in the hot loop).
-fn run_cross_fit_bridge_core<T, F, N>(
-    target: NormGuard<'_, T, N>,
+///
+/// Restricted to `pub(super)` so external callers must enter through [`NormGuard`]-validated
+/// public entry points (`run_cross_fit_bridge_exact*`, `run_cross_fit_bridge_relative*`, or
+/// `FrozenPullbackTarget<'_, T, F, ExactNorm>::run_cross_fit_bridge_exact*`).
+pub(super) fn run_cross_fit_bridge_core<T, F, N>(
+    target: &T,
+    proof: N::Proof,
     chains: &[Vec<Vec<f64>>],
     contract: OutputContract,
     seed: u64,
@@ -2102,8 +2124,9 @@ where
     let min_budget_for_bridge = (2 * BRIDGE_REPLICATES_PER_FOLD * 2 + 8) as u64;
     if valid_chains.is_empty() || total_chain_draws < 16 || budget < min_budget_for_bridge {
         let pilot: Vec<Vec<f64>> = chains.iter().flatten().cloned().collect();
-        return run_integral_estimate_mapped_tagged(
+        return run_integral_estimate_mapped_tagged::<T, F, N>(
             target,
+            proof,
             &pilot,
             contract,
             seed,
@@ -2141,8 +2164,9 @@ where
     let max_pairs_per_rep = (rem_for_q / ((2 * n_reps_per_fold * 2) as u64)) as usize;
     if max_pairs_per_rep == 0 {
         let pilot: Vec<Vec<f64>> = chains.iter().flatten().cloned().collect();
-        return run_integral_estimate_mapped_tagged(
+        return run_integral_estimate_mapped_tagged::<T, F, N>(
             target,
+            proof,
             &pilot,
             contract,
             seed,
@@ -2370,7 +2394,7 @@ where
     let normalization_provenance = if N::IS_EXACT {
         NormalizationProvenance::Exact
     } else {
-        target.inner().normalization()
+        target.normalization()
     };
     let log_z_reliability = LogZReliability::from_mcse(log_z_mcse);
     let ess = kish_ess(&normalize_log_weights(&all_lw));
@@ -2378,8 +2402,8 @@ where
         .k_hat
         .unwrap_or(f64::NAN);
 
-    Ok(TaggedIntegralEstimate::from_guard(
-        target,
+    Ok(TaggedIntegralEstimate::from_proof(
+        proof,
         IntegralEstimateSummary {
             normalization_provenance,
             is_absolute_evidence,
@@ -2424,8 +2448,9 @@ where
     T: Target + Sync + ?Sized,
     F: Fn(&[f64]) -> Result<(Vec<f64>, Vec<f64>), VNextError> + Sync,
 {
-    run_cross_fit_bridge_core(
-        target,
+    run_cross_fit_bridge_core::<T, F, ExactNorm>(
+        target.inner(),
+        target.proof(),
         chains,
         contract,
         seed,
@@ -2441,7 +2466,7 @@ where
 /// Structurally guarantees `is_absolute_evidence == true` and returns [`ExactIntegralEstimate`].
 /// Passing an [`UpToConstant`] target is rejected at compile time:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// use numenomics_cascade::cascade::engine::integral_estimate::run_cross_fit_bridge_exact;
 /// use numenomics_cascade::cascade::engine::OutputContract;
 /// use numenomics_cascade::target::FnTarget;
@@ -2497,8 +2522,9 @@ where
     F: Fn(&[f64]) -> Result<(Vec<f64>, Vec<f64>), VNextError> + Sync,
     N: NormTag,
 {
-    run_cross_fit_bridge_core(
-        target.into_up_to_constant(),
+    run_cross_fit_bridge_core::<T, F, UpToConstant>(
+        target.inner(),
+        (),
         chains,
         contract,
         seed,
@@ -2533,9 +2559,9 @@ pub fn run_cross_fit_bridge_relative<T: Target + Sync + ?Sized, N: NormTag>(
 /// Cross-fitted 2-fold optimal Meng–Wong bridge sampling + RQMC integral estimator
 /// (`CrossFitBridgeAndImhThin.lean`).
 ///
-/// Converts runtime normalization provenance ONCE at the boundary via
-/// [`TargetNormExt::try_exact_norm`] into either [`run_cross_fit_bridge_exact_mapped`]
-/// (`ExactNorm`) or [`run_cross_fit_bridge_relative_mapped`] (`UpToConstant`).
+/// Converts runtime normalization provenance ONCE at the boundary via [`NormGuard::try_exact`]
+/// into either [`run_cross_fit_bridge_exact_mapped`] (`ExactNorm`) or
+/// [`run_cross_fit_bridge_relative_mapped`] (`UpToConstant`).
 ///
 /// Splits each MCMC chain into disjoint first/second time halves `H_0` and `H_1`, fits a frozen
 /// proposal `q_f` strictly on `H_f` (upgrading to a 2-component Student-t_5 neck+mouth mixture on
@@ -2563,9 +2589,11 @@ where
     T: Target + Sync,
     F: Fn(&[f64]) -> Result<(Vec<f64>, Vec<f64>), VNextError> + Sync,
 {
-    if let Ok(exact) = target.try_exact_norm() {
-        run_cross_fit_bridge_exact_mapped(
-            exact,
+    let wrapped = TargetNormRef::new(target);
+    if let Ok(exact) = NormGuard::<_, ExactNorm>::try_exact(&wrapped) {
+        run_cross_fit_bridge_core::<T, F, ExactNorm>(
+            target,
+            exact.proof(),
             chains,
             contract,
             seed,
@@ -2575,8 +2603,9 @@ where
         )
         .map(ExactIntegralEstimate::into_summary)
     } else {
-        run_cross_fit_bridge_relative_mapped(
-            NormGuard::up_to_constant(target),
+        run_cross_fit_bridge_core::<T, F, UpToConstant>(
+            target,
+            (),
             chains,
             contract,
             seed,

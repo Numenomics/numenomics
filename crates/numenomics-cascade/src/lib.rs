@@ -81,5 +81,5 @@ pub use cascade::engine::{
 };
 pub use error::VNextError;
 pub use target::{
-    ExactNormalizedTarget, FnTarget, GraphTarget, MixedTarget, Target, TargetNormExt,
+    ExactNormalizedTarget, FnTarget, GraphTarget, MixedTarget, Target, TargetNormExt, TargetNormRef,
 };

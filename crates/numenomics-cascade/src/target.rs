@@ -52,20 +52,23 @@ pub trait Target: Send + Sync {
 }
 
 /// Blanket extension trait adding zero-cost normalization typestate boundary helpers to every
-/// [`Target`] (including `?Sized` / `&dyn Target`) while keeping [`Target`] `dyn`-compatible.
+/// [`Target`] while keeping [`Target`] `dyn`-compatible.
 pub trait TargetNormExt: Target {
-    /// Validate once at the runtime boundary that `self.normalization()` is
+    /// Validate once at the runtime boundary that `self.normalization_provenance()` is
     /// [`NormalizationProvenance::Exact`], returning a zero-cost compile-time
     /// [`NormGuard<'_, Self, ExactNorm>`] proof.
     ///
     /// Fails closed for `Unnormalized`, `KnownRelative`, and `Unknown`.
     ///
     /// # Errors
-    /// Returns [`NormalizationError::NotExact`] if `self.normalization()` is not
+    /// Returns [`NormalizationError::NotExact`] if `self` does not report
     /// [`NormalizationProvenance::Exact`].
     #[inline]
-    fn try_exact_norm(&self) -> Result<NormGuard<'_, Self, ExactNorm>, NormalizationError> {
-        NormGuard::<Self, ExactNorm>::try_exact_from_provenance(self, self.normalization())
+    fn try_exact_norm(&self) -> Result<NormGuard<'_, Self, ExactNorm>, NormalizationError>
+    where
+        Self: HasNormalization,
+    {
+        NormGuard::<Self, ExactNorm>::try_exact(self)
     }
 
     /// Wrap `self` as an up-to-constant target (infallible, zero cost).
@@ -77,12 +80,98 @@ pub trait TargetNormExt: Target {
 
 impl<T: Target + ?Sized> TargetNormExt for T {}
 
+/// Zero-cost `#[repr(transparent)]` adapter exposing any [`Target`] as [`HasNormalization`]
+/// for [`NormGuard::try_exact`] boundary validation without relaxing [`Target`]'s
+/// `dyn`-compatibility or requiring external `HasNormalization` impls.
+#[repr(transparent)]
+pub struct TargetNormRef<'a, T: Target + ?Sized>(&'a T);
+
+impl<T: Target + ?Sized> Clone for TargetNormRef<'_, T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: Target + ?Sized> Copy for TargetNormRef<'_, T> {}
+
+impl<T: Target + ?Sized> core::fmt::Debug for TargetNormRef<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TargetNormRef")
+            .field("dim", &self.0.dim())
+            .field("normalization", &self.0.normalization())
+            .finish()
+    }
+}
+
+impl<'a, T: Target + ?Sized> TargetNormRef<'a, T> {
+    /// Wrap `&'a T` so its [`Target::normalization`] feeds [`NormGuard::try_exact`] directly.
+    #[inline]
+    #[must_use]
+    pub const fn new(target: &'a T) -> Self {
+        Self(target)
+    }
+
+    /// Borrow the underlying target reference.
+    #[inline]
+    #[must_use]
+    pub const fn inner(&self) -> &'a T {
+        self.0
+    }
+}
+
+impl<T: Target + ?Sized> HasNormalization for TargetNormRef<'_, T> {
+    #[inline]
+    fn normalization_provenance(&self) -> NormalizationProvenance {
+        self.0.normalization()
+    }
+}
+
+impl<T: Target + ?Sized> Target for TargetNormRef<'_, T> {
+    #[inline]
+    fn dim(&self) -> usize {
+        self.0.dim()
+    }
+    #[inline]
+    fn log_density(&self, x: &[f64]) -> f64 {
+        self.0.log_density(x)
+    }
+    #[inline]
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        self.0.log_density_grad(x, grad)
+    }
+    #[inline]
+    fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
+        self.0.log_density_hvp(x, v, hvp_out)
+    }
+    #[inline]
+    fn normalization(&self) -> NormalizationProvenance {
+        self.0.normalization()
+    }
+    #[inline]
+    fn param_names(&self) -> Vec<String> {
+        self.0.param_names()
+    }
+}
+
+const _: () = {
+    assert!(
+        core::mem::size_of::<TargetNormRef<'_, GraphTarget>>()
+            == core::mem::size_of::<&GraphTarget>()
+    );
+    assert!(
+        core::mem::size_of::<TargetNormRef<'_, dyn Target>>()
+            == core::mem::size_of::<&dyn Target>()
+    );
+};
+
 /// Compile-time marker trait for [`Target`]s whose log-density is structurally guaranteed
 /// to include all normalizing constants (`NormalizationProvenance::Exact`).
 ///
-/// Automatically implemented for every [`Target`] that implements [`ExactNormalized`],
-/// including `NormGuard<'_, T, ExactNorm>`, `FrozenPullbackTarget<'_, T, F, ExactNorm>`,
-/// and `SyncOracleTarget<O>` when `O: ExactNormalized`.
+/// Automatically implemented for every [`Target`] that implements the sealed
+/// [`ExactNormalized`] trait (such as `NormGuard<'_, T, ExactNorm>`). External targets
+/// enter exact paths by implementing [`HasNormalization`] and validating once at the boundary
+/// via [`NormGuard::try_exact`].
 pub trait ExactNormalizedTarget: Target + ExactNormalized {}
 
 impl<T: Target + ExactNormalized + ?Sized> ExactNormalizedTarget for T {}
@@ -341,8 +430,6 @@ impl<T: Target + ?Sized> HasNormalization for Counted<'_, T> {
         self.inner.normalization()
     }
 }
-
-impl<T: ExactNormalized + ?Sized> ExactNormalized for Counted<'_, T> {}
 
 /// Closure-backed target (opaque models and tests).
 pub struct FnTarget<F, G> {
@@ -794,8 +881,6 @@ impl<O: SyncOracle> HasNormalization for SyncOracleTarget<O> {
     }
 }
 
-impl<O: SyncOracle + ExactNormalized> ExactNormalized for SyncOracleTarget<O> {}
-
 /// Adapter from a `numenomics-core` [`SyncOracle`] whose worker evaluator implements
 /// [`GradEvaluator`] + [`HvpEvaluator`] to a [`Target`] with metered Hessian-vector products.
 pub struct SyncHvpOracleTarget<O: SyncOracle> {
@@ -867,8 +952,6 @@ impl<O: SyncOracle> HasNormalization for SyncHvpOracleTarget<O> {
         self.inner.normalization.clone()
     }
 }
-
-impl<O: SyncOracle + ExactNormalized> ExactNormalized for SyncHvpOracleTarget<O> {}
 
 /// Fixed-discrete view of a [`MixedTarget`] as a continuous [`Target`].
 pub struct Conditioned<'a> {

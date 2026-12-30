@@ -57,13 +57,14 @@ use crate::cascade::engine::child_funnels::ChildFunnels;
 use crate::cascade::engine::cond_gaussian::CondGaussianTransport;
 use crate::cascade::engine::integral_estimate::{
     ExactIntegralEstimate, IntegralEstimateSummary, RelativeIntegralEstimate,
-    run_cross_fit_bridge_exact_mapped, run_cross_fit_bridge_relative_mapped,
+    run_cross_fit_bridge_core, run_cross_fit_bridge_exact_mapped,
+    run_cross_fit_bridge_relative_mapped,
 };
 use crate::cascade::engine::neck_pencil::NeckPencilTransport;
 use crate::cascade::engine::quadratic_shear::QuadraticShearTransport;
 use crate::cascade::engine::subspace_funnel::SubspaceFunnel;
 use crate::error::VNextError;
-use crate::target::{Target, TargetNormExt};
+use crate::target::Target;
 
 mod sealed {
     pub trait TransportState {}
@@ -672,7 +673,7 @@ impl FrozenTransportCoords {
 ///    [`ExactNorm`]-proven target. Calling [`Self::run_cross_fit_bridge_exact`] on a
 ///    `FrozenPullbackTarget<'_, _, _, UpToConstant>` is rejected at compile time:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0599
 /// use numenomics_cascade::cascade::engine::{
 ///     FrozenPullbackTarget, FrozenTransport, OutputContract,
 /// };
@@ -685,7 +686,8 @@ impl FrozenTransportCoords {
 /// );
 /// let tf = FrozenTransport::identity(2);
 /// let pulled = FrozenPullbackTarget::new(&target, &tf); // default N = UpToConstant
-/// let z_coords = pulled.pull_back_chains(&[vec![vec![0.0, 0.0]; 16]; 2]).unwrap();
+/// let x_chains = vec![vec![vec![0.0, 0.0]; 16]; 2];
+/// let z_coords = pulled.pull_back_chains(&x_chains).unwrap();
 /// // Compile error: `run_cross_fit_bridge_exact` requires `FrozenPullbackTarget<_, _, ExactNorm>`.
 /// let _ = pulled.run_cross_fit_bridge_exact(&z_coords, OutputContract::IntegralEstimate, 1, 512);
 /// ```
@@ -693,7 +695,7 @@ impl FrozenTransportCoords {
 /// Constructing `FrozenPullbackTarget<'_, _, _, ExactNorm>` from an [`UpToConstant`]
 /// [`NormGuard`] is also a compile-time error:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// use numenomics_cascade::cascade::engine::{FrozenPullbackTarget, FrozenTransport};
 /// use numenomics_cascade::target::FnTarget;
 /// use numenomics_core::oracle::{ExactNorm, NormGuard};
@@ -717,11 +719,6 @@ pub struct FrozenPullbackTarget<
 > {
     target: NormGuard<'a, T, N>,
     transport: &'a F,
-}
-
-impl<T: Target + ?Sized, F: FrozenDiffeomorphism> ExactNormalized
-    for FrozenPullbackTarget<'_, T, F, ExactNorm>
-{
 }
 
 impl<T: Target + ?Sized, F: FrozenDiffeomorphism, N: NormTag> HasNormalization
@@ -765,8 +762,8 @@ impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism> FrozenPullbackTarget<'a, T
 }
 
 impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism> FrozenPullbackTarget<'a, T, F, ExactNorm> {
-    /// Validate once at the runtime boundary that `target.normalization() == Exact` and wrap
-    /// `target` with `transport` under [`ExactNorm`] typestate.
+    /// Validate once at the runtime boundary that `target.normalization_provenance() == Exact`
+    /// and wrap `target` with `transport` under [`ExactNorm`] typestate.
     ///
     /// # Errors
     /// Returns [`NormalizationError::NotExact`] if `target` does not report
@@ -774,8 +771,11 @@ impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism> FrozenPullbackTarget<'a, T
     ///
     /// # Panics
     /// Panics if `transport.dim() != target.dim()`.
-    pub fn try_exact(target: &'a T, transport: &'a F) -> Result<Self, NormalizationError> {
-        let guard = target.try_exact_norm()?;
+    pub fn try_exact(target: &'a T, transport: &'a F) -> Result<Self, NormalizationError>
+    where
+        T: HasNormalization,
+    {
+        let guard = NormGuard::<T, ExactNorm>::try_exact(target)?;
         Ok(Self::from_norm_guard(guard, transport))
     }
 
@@ -784,7 +784,10 @@ impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism> FrozenPullbackTarget<'a, T
     ///
     /// # Errors
     /// Returns [`VNextError::InvalidInput`] on non-exact provenance or dimension mismatch.
-    pub fn try_exact_checked(target: &'a T, transport: &'a F) -> Result<Self, VNextError> {
+    pub fn try_exact_checked(target: &'a T, transport: &'a F) -> Result<Self, VNextError>
+    where
+        T: HasNormalization,
+    {
         if transport.dim() != target.dim() {
             return Err(VNextError::InvalidInput(format!(
                 "FrozenPullbackTarget dimension mismatch: transport={} != target={}",
@@ -792,8 +795,7 @@ impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism> FrozenPullbackTarget<'a, T
                 target.dim()
             )));
         }
-        let guard = target
-            .try_exact_norm()
+        let guard = NormGuard::<T, ExactNorm>::try_exact(target)
             .map_err(|err| VNextError::InvalidInput(err.to_string()))?;
         Ok(Self {
             target: guard,
@@ -833,8 +835,9 @@ impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism> FrozenPullbackTarget<'a, T
     {
         self.check_coords_match(z_chains)?;
         let dim = self.dim();
-        run_cross_fit_bridge_exact_mapped(
-            NormGuard::from_exact(self),
+        run_cross_fit_bridge_core::<Self, _, ExactNorm>(
+            self,
+            self.target.proof(),
             z_chains.as_chains(),
             contract,
             seed,
@@ -869,8 +872,9 @@ impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism> FrozenPullbackTarget<'a, T
         M: Fn(&[f64]) -> Result<(Vec<f64>, Vec<f64>), VNextError> + Sync,
     {
         self.check_coords_match(z_chains)?;
-        run_cross_fit_bridge_exact_mapped(
-            NormGuard::from_exact(self),
+        run_cross_fit_bridge_core::<Self, _, ExactNorm>(
+            self,
+            self.target.proof(),
             z_chains.as_chains(),
             contract,
             seed,
@@ -943,8 +947,11 @@ impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism, N: NormTag>
     #[inline]
     pub fn try_upgrade_exact(
         &self,
-    ) -> Result<FrozenPullbackTarget<'a, T, F, ExactNorm>, NormalizationError> {
-        let guard = self.target.inner().try_exact_norm()?;
+    ) -> Result<FrozenPullbackTarget<'a, T, F, ExactNorm>, NormalizationError>
+    where
+        T: HasNormalization,
+    {
+        let guard = NormGuard::<T, ExactNorm>::try_exact(self.target.inner())?;
         Ok(FrozenPullbackTarget {
             target: guard,
             transport: self.transport,
@@ -1098,10 +1105,23 @@ impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism, N: NormTag>
     where
         T: Sync,
     {
-        if let Ok(exact) = self.try_upgrade_exact() {
-            exact
-                .run_cross_fit_bridge_exact(z_chains, contract, seed, budget)
-                .map(ExactIntegralEstimate::into_summary)
+        self.check_coords_match(z_chains)?;
+        let dim = self.dim();
+        if let Ok(exact_self) = NormGuard::<_, ExactNorm>::try_exact(self) {
+            run_cross_fit_bridge_exact_mapped(
+                exact_self,
+                z_chains.as_chains(),
+                contract,
+                seed,
+                budget,
+                dim,
+                |z| {
+                    let x = self.push_forward_draw(z);
+                    let m2 = x.iter().map(|v| v * v).collect();
+                    Ok((x, m2))
+                },
+            )
+            .map(ExactIntegralEstimate::into_summary)
         } else {
             self.run_cross_fit_bridge_relative(z_chains, contract, seed, budget)
                 .map(RelativeIntegralEstimate::into_summary)
@@ -1128,17 +1148,21 @@ impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism, N: NormTag>
         T: Sync,
         M: Fn(&[f64]) -> Result<(Vec<f64>, Vec<f64>), VNextError> + Sync,
     {
-        if let Ok(exact) = self.try_upgrade_exact() {
-            exact
-                .run_cross_fit_bridge_exact_with_moment_map(
-                    z_chains,
-                    contract,
-                    seed,
-                    budget,
-                    moment_dim,
-                    map_x_moments,
-                )
-                .map(ExactIntegralEstimate::into_summary)
+        self.check_coords_match(z_chains)?;
+        if let Ok(exact_self) = NormGuard::<_, ExactNorm>::try_exact(self) {
+            run_cross_fit_bridge_exact_mapped(
+                exact_self,
+                z_chains.as_chains(),
+                contract,
+                seed,
+                budget,
+                moment_dim,
+                |z| {
+                    let x = self.push_forward_draw(z);
+                    map_x_moments(&x)
+                },
+            )
+            .map(ExactIntegralEstimate::into_summary)
         } else {
             self.run_cross_fit_bridge_relative_with_moment_map(
                 z_chains,
@@ -1814,13 +1838,14 @@ mod tests {
             Some(exact_est.absolute_evidence().log_z_hat())
         );
 
-        // 2. Compile-time-known exact golden target (`StandardNormal`) -> infallible `from_exact`.
+        // 2. Audited exact golden oracle (`StandardNormal`) via `SyncOracleTarget` boundary check.
         let std_normal = SyncOracleTarget::new(StandardNormal::new(2));
-        let pulled_infallible = FrozenPullbackTarget::from_exact(&std_normal, &tf);
-        assert!(pulled_infallible.is_exact());
-        let exact_golden = pulled_infallible
+        let pulled_golden = FrozenPullbackTarget::try_exact(&std_normal, &tf)
+            .expect("StandardNormal SyncOracleTarget lifts to ExactNorm");
+        assert!(pulled_golden.is_exact());
+        let exact_golden = pulled_golden
             .run_cross_fit_bridge_exact(&z_coords, OutputContract::IntegralEstimate, 42, 2_048)
-            .expect("infallible exact bridge succeeds");
+            .expect("exact bridge on StandardNormal succeeds");
         assert!(exact_golden.is_absolute_evidence);
         assert!(exact_golden.absolute_evidence().log_z_hat().abs() < 0.05);
 

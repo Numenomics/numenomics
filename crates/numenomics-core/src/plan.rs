@@ -508,10 +508,7 @@ impl InferencePlan {
 
             match self.output_request {
                 OutputRequest::AbsoluteEvidence => {
-                    if let Err(err) = NormGuard::<_, ExactNorm>::try_exact_from_provenance(
-                        descriptor,
-                        semantics.normalization.clone(),
-                    ) {
+                    if let Err(err) = NormGuard::<_, ExactNorm>::try_exact(descriptor) {
                         return Err(PlanValidationError::IncompatibleDensitySemantics {
                             detail: format!(
                                 "AbsoluteEvidence requires NormalizationProvenance::Exact ({err})"

@@ -60,7 +60,7 @@ pub mod whitebox;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use numenomics_algo::nuts::MAX_DENSE_SPD_DIM;
-use numenomics_core::oracle::{NormGuard, NormalizationProvenance};
+use numenomics_core::oracle::{ExactNorm, NormGuard, NormalizationProvenance};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::simd;
 use numenomics_ir::graph::{FactorGraph, FactorKind, SlotSource};
@@ -89,7 +89,7 @@ use crate::cascade::plan::{
 use crate::error::VNextError;
 use crate::par::par_map;
 use crate::sampling::{self, StreamTag};
-use crate::target::{Counted, EvalCounter, Target, TargetNormExt};
+use crate::target::{Counted, EvalCounter, Target};
 
 pub use bym2_transport::{
     Bym2CalibratedParams, Bym2CalibrationOutcome, Bym2GuardedPulledTarget, MAX_PILOT_LOG_SIGMA_SD,
@@ -5499,7 +5499,7 @@ fn maybe_run_integral_estimate<T: Target + Sync>(
     }
     let counter = EvalCounter::new();
     let counted = Counted::new(target, &counter);
-    let result = match counted.try_exact_norm() {
+    let result = match NormGuard::<_, ExactNorm>::try_exact(&counted) {
         Ok(exact_guard) => run_cross_fit_bridge_exact(
             exact_guard,
             chains,
@@ -5561,7 +5561,7 @@ fn maybe_run_frozen_transport_integral_estimate<T: Target + Sync, F: FrozenDiffe
     }
     let counter = EvalCounter::new();
     let counted = Counted::new(target, &counter);
-    let result = match counted.try_exact_norm() {
+    let result = match NormGuard::<_, ExactNorm>::try_exact(&counted) {
         Ok(exact_guard) => {
             let pulled = FrozenPullbackTarget::from_norm_guard(exact_guard, transport);
             pulled
@@ -5635,7 +5635,7 @@ fn maybe_run_mapped_with_frozen_transport<T: Target + Sync>(
     let orig_dim = outer_pulled.dim();
     let counter = EvalCounter::new();
     let counted = Counted::new(outer_pulled, &counter);
-    let result = match counted.try_exact_norm() {
+    let result = match NormGuard::<_, ExactNorm>::try_exact(&counted) {
         Ok(exact_guard) => {
             let composed = FrozenPullbackTarget::from_norm_guard(exact_guard, tf);
             composed
@@ -5717,7 +5717,7 @@ fn maybe_run_mapped_target_integral_estimate<T: Target + Sync>(
     let orig_dim = pulled.dim();
     let counter = EvalCounter::new();
     let counted = Counted::new(pulled, &counter);
-    let result = match counted.try_exact_norm() {
+    let result = match NormGuard::<_, ExactNorm>::try_exact(&counted) {
         Ok(exact_guard) => run_cross_fit_bridge_exact_mapped(
             exact_guard,
             v_chains,
@@ -5847,7 +5847,7 @@ where
     let d = peeled.dim();
     let counter = EvalCounter::new();
     let counted = Counted::new(collapsed, &counter);
-    let res = match counted.try_exact_norm() {
+    let res = match NormGuard::<_, ExactNorm>::try_exact(&counted) {
         Ok(exact_guard) => run_cross_fit_bridge_exact_mapped(
             exact_guard,
             core_chains,

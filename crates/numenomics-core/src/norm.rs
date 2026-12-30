@@ -24,15 +24,45 @@ use thiserror::Error;
 
 use crate::oracle::{DensitySemantics, LocalOracle, NormalizationProvenance, OracleDescriptor};
 
-mod sealed {
+pub(crate) mod sealed {
+    /// Unnameable private token ensuring `mint_proof` can never be invoked outside
+    /// `numenomics_core::norm`, even via a generic `N: NormTag` supertrait bound.
+    #[derive(Clone, Copy, Debug)]
+    pub struct ProofMintToken(pub(super) ());
+
     pub trait NormSealed {
         type Proof: Copy + core::fmt::Debug + Send + Sync + 'static;
-        fn mint_proof() -> Self::Proof;
+        fn mint_proof(_token: ProofMintToken) -> Self::Proof;
     }
+
+    pub trait ExactNormalizedSealed {}
 }
 
 /// Unforgeable zero-sized proof witness minted exclusively from a validated
 /// [`NormGuard<'_, T, ExactNorm>`].
+///
+/// Cannot be constructed directly via tuple-struct syntax:
+///
+/// ```compile_fail,E0603
+/// use numenomics_core::oracle::ExactProof;
+///
+/// // Compile error: tuple struct `ExactProof` has private fields.
+/// let _forged = ExactProof(());
+/// ```
+///
+/// Nor can generic code mint `N::Proof` through the [`NormTag`] supertrait without holding a
+/// validated [`NormGuard`]:
+///
+/// ```compile_fail,E0061
+/// use numenomics_core::oracle::{ExactNorm, ExactProof, NormTag};
+///
+/// fn forge<N: NormTag>() -> N::Proof {
+///     // Compile error: `mint_proof` requires a module-private token unconstructible outside `norm`.
+///     N::mint_proof()
+/// }
+///
+/// let _forged: ExactProof = forge::<ExactNorm>();
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ExactProof(());
 
@@ -42,7 +72,7 @@ pub struct ExactProof(());
 ///
 /// External crates cannot implement `NormTag`:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// use numenomics_core::oracle::NormTag;
 ///
 /// #[derive(Clone, Copy)]
@@ -68,7 +98,7 @@ impl sealed::NormSealed for ExactNorm {
     type Proof = ExactProof;
 
     #[inline]
-    fn mint_proof() -> Self::Proof {
+    fn mint_proof(_token: sealed::ProofMintToken) -> Self::Proof {
         ExactProof(())
     }
 }
@@ -89,7 +119,7 @@ impl sealed::NormSealed for UpToConstant {
     type Proof = ();
 
     #[inline]
-    fn mint_proof() -> Self::Proof {}
+    fn mint_proof(_token: sealed::ProofMintToken) -> Self::Proof {}
 }
 
 impl NormTag for UpToConstant {
@@ -157,14 +187,33 @@ impl HasNormalization for OracleDescriptor {
     }
 }
 
-/// Compile-time marker trait for targets whose log-density is structurally guaranteed
-/// to include all normalizing constants (`NormalizationProvenance::Exact`).
+/// Sealed compile-time marker trait for audited targets inside `numenomics-core` whose
+/// log-density is structurally guaranteed to include all normalizing constants
+/// (`NormalizationProvenance::Exact`).
 ///
-/// Unlocks the infallible, zero-cost [`NormGuard::from_exact`] constructor without
-/// any runtime provenance check. Unnormalized targets such as
-/// [`crate::golden::Rosenbrock2D`] intentionally do **not** implement this trait:
+/// Unlocks the infallible, zero-cost [`NormGuard::from_exact`] constructor without any
+/// runtime provenance check. External crates cannot implement `ExactNormalized` (and must
+/// instead validate once at the boundary via [`HasNormalization`] + [`NormGuard::try_exact`]):
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
+/// use numenomics_core::oracle::{ExactNormalized, HasNormalization, NormalizationProvenance};
+///
+/// struct DummyTarget;
+///
+/// impl HasNormalization for DummyTarget {
+///     fn normalization_provenance(&self) -> NormalizationProvenance {
+///         NormalizationProvenance::Unknown
+///     }
+/// }
+///
+/// // Compile error: `ExactNormalized` is sealed and cannot be implemented outside `numenomics-core`.
+/// impl ExactNormalized for DummyTarget {}
+/// ```
+///
+/// Unnormalized built-in targets such as [`crate::golden::Rosenbrock2D`] intentionally do
+/// **not** implement this trait:
+///
+/// ```compile_fail,E0277
 /// use numenomics_core::golden::Rosenbrock2D;
 /// use numenomics_core::oracle::{ExactNorm, NormGuard};
 ///
@@ -172,10 +221,13 @@ impl HasNormalization for OracleDescriptor {
 /// // Compile error: `Rosenbrock2D` is unnormalized and does not implement `ExactNormalized`.
 /// let _guard: NormGuard<'_, _, ExactNorm> = NormGuard::from_exact(&target);
 /// ```
-pub trait ExactNormalized {}
+pub trait ExactNormalized: HasNormalization + sealed::ExactNormalizedSealed {}
 
+impl<T: ExactNormalized + ?Sized> sealed::ExactNormalizedSealed for &T {}
 impl<T: ExactNormalized + ?Sized> ExactNormalized for &T {}
+impl<T: ExactNormalized + ?Sized> sealed::ExactNormalizedSealed for Arc<T> {}
 impl<T: ExactNormalized + ?Sized> ExactNormalized for Arc<T> {}
+impl<T: ExactNormalized + ?Sized> sealed::ExactNormalizedSealed for Box<T> {}
 impl<T: ExactNormalized + ?Sized> ExactNormalized for Box<T> {}
 
 /// Zero-cost typestate wrapper pairing a borrowed target `&'a T` with a compile-time
@@ -185,7 +237,7 @@ impl<T: ExactNormalized + ?Sized> ExactNormalized for Box<T> {}
 /// adding 0 bytes and 0 instructions on the hot evaluation path. Fields are private so
 /// `NormGuard<_, ExactNorm>` can never be forged via struct literals:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// use core::marker::PhantomData;
 /// use numenomics_core::oracle::{ExactNorm, NormGuard};
 ///
@@ -195,6 +247,19 @@ impl<T: ExactNormalized + ?Sized> ExactNormalized for Box<T> {}
 ///     target: &unit,
 ///     _tag: PhantomData::<ExactNorm>,
 /// };
+/// ```
+///
+/// Raw provenance injection is also forbidden from outside `numenomics-core`:
+///
+/// ```compile_fail,E0624
+/// use numenomics_core::oracle::{ExactNorm, NormGuard, NormalizationProvenance};
+///
+/// let unit = ();
+/// // Compile error: `try_exact_from_provenance` is private and cannot be called externally.
+/// let _forged = NormGuard::<_, ExactNorm>::try_exact_from_provenance(
+///     &unit,
+///     NormalizationProvenance::Exact,
+/// );
 /// ```
 #[repr(transparent)]
 pub struct NormGuard<'a, T: ?Sized, N: NormTag = UpToConstant> {
@@ -220,7 +285,8 @@ impl<T: ?Sized, N: NormTag> fmt::Debug for NormGuard<'_, T, N> {
     }
 }
 
-impl<T: ?Sized> ExactNormalized for NormGuard<'_, T, ExactNorm> {}
+impl<T: HasNormalization + ?Sized> sealed::ExactNormalizedSealed for NormGuard<'_, T, ExactNorm> {}
+impl<T: HasNormalization + ?Sized> ExactNormalized for NormGuard<'_, T, ExactNorm> {}
 
 impl<T: HasNormalization + ?Sized, N: NormTag> HasNormalization for NormGuard<'_, T, N> {
     #[inline]
@@ -252,7 +318,7 @@ impl<'a, T: ?Sized, N: NormTag> NormGuard<'a, T, N> {
     #[inline]
     #[must_use]
     pub fn proof(&self) -> N::Proof {
-        N::mint_proof()
+        N::mint_proof(sealed::ProofMintToken(()))
     }
 
     /// Soundly weaken any normalization proof to [`UpToConstant`] (zero cost).
@@ -318,16 +384,10 @@ impl<'a, T: ?Sized> NormGuard<'a, T, ExactNorm> {
         }
     }
 
-    /// Fallible runtime boundary constructor checking an explicit [`NormalizationProvenance`]
-    /// reported by a target trait (such as `numenomics_cascade::Target::normalization`).
-    ///
-    /// Fails closed for any provenance other than [`NormalizationProvenance::Exact`].
-    ///
-    /// # Errors
-    /// Returns [`NormalizationError::NotExact`] if `provenance` is not
-    /// [`NormalizationProvenance::Exact`].
+    /// Module-private constructor checking an explicit [`NormalizationProvenance`] obtained
+    /// strictly from `target` itself (via [`HasNormalization`] or [`LocalOracle`]).
     #[inline]
-    pub fn try_exact_from_provenance(
+    fn try_exact_from_provenance(
         target: &'a T,
         provenance: NormalizationProvenance,
     ) -> Result<Self, NormalizationError> {
@@ -360,7 +420,7 @@ impl<'a, T: ?Sized> NormGuard<'a, T, ExactNorm> {
 /// (`TaggedLogZ<UpToConstant>`) are distinct types at compile time so callers cannot
 /// accidentally pass a relative log-integral where absolute marginal evidence is required:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// use numenomics_core::oracle::{AbsoluteEvidence, RelativeLogZ};
 ///
 /// fn require_absolute(_ev: AbsoluteEvidence) {}
