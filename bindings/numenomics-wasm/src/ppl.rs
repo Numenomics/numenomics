@@ -1308,6 +1308,87 @@ fn build_decision_list(plan: &CompiledPlan) -> Vec<DecisionJson> {
         .collect()
 }
 
+/// Enumerates all public parameter variables `(name, len)` present in `first` in deterministic
+/// display order for both [`build_summaries`] and [`build_chain_draws`]:
+///
+/// 1. Surviving constrained state variables (`plan.post_constrained.state_vars`), excluding
+///    internal Pass 5 non-centering auxiliaries and any non-public variables.
+/// 2. Reconstructed variables in exact pass order: Pass 3 HMM marginals, all Pass 4 elimination
+///    families (`eliminations`, `multi_obs_eliminations`, `mv_eliminations`, `nc_mv_eliminations`,
+///    `dense_gp_eliminations`, and every variable in each `dynamic_block_eliminations` block),
+///    and Pass 5 non-centered original variables.
+/// 3. Defensive fallback over any remaining original model parameters in
+///    `plan.pre_density.state_vars` present in `first.values`, so future Pass 3/4 rewrites never
+///    silently drop public parameters while never leaking Pass 5 auxiliaries or `emit` aliases.
+fn ordered_public_params<'a>(plan: &'a CompiledPlan, first: &Draw) -> Vec<(&'a str, usize)> {
+    let nc_z_names: BTreeSet<&str> = plan
+        .non_centerings
+        .iter()
+        .map(|nc| nc.non_centered_name.as_str())
+        .collect();
+
+    let mut ordered = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut push_if_public = |name: &'a str| {
+        if nc_z_names.contains(name) || !is_public_fit_quantity(&plan.model, name) {
+            return;
+        }
+        if let Some(vals) = first.values.get(name)
+            && seen.insert(name)
+        {
+            ordered.push((name, vals.len()));
+        }
+    };
+
+    // 1. Leading hyperparameters / surviving state variables (skip raw Pass 5 auxiliaries).
+    for var in &plan.post_constrained.state_vars {
+        push_if_public(var.name.as_str());
+    }
+
+    // 2. Reconstructed eliminated (Pass 3 FFBS HMM, all Pass 4 families) and Pass 5 centered vars.
+    let reconstructed_names = plan
+        .hmm_marginals
+        .iter()
+        .map(|h| h.discrete_name.as_str())
+        .chain(plan.eliminations.iter().map(|e| e.eliminated_name.as_str()))
+        .chain(
+            plan.multi_obs_eliminations
+                .iter()
+                .map(|e| e.eliminated_name.as_str()),
+        )
+        .chain(
+            plan.mv_eliminations
+                .iter()
+                .map(|m| m.eliminated_name.as_str()),
+        )
+        .chain(
+            plan.nc_mv_eliminations
+                .iter()
+                .flat_map(|nc_mv| nc_mv.terms.iter().map(|t| t.eliminated_name.as_str())),
+        )
+        .chain(
+            plan.dense_gp_eliminations
+                .iter()
+                .map(|gp| gp.eliminated_name.as_str()),
+        )
+        .chain(
+            plan.dynamic_block_eliminations
+                .iter()
+                .flat_map(|db| db.vars.iter().map(|v| v.name.as_str())),
+        )
+        .chain(plan.non_centerings.iter().map(|n| n.centered_name.as_str()));
+    for name in reconstructed_names {
+        push_if_public(name);
+    }
+
+    // 3. Fallback for any remaining original model parameter reconstructed into `draw`.
+    for var in &plan.pre_density.state_vars {
+        push_if_public(var.name.as_str());
+    }
+
+    ordered
+}
+
 fn build_summaries(
     posterior: &ReducedPosterior,
     draws: &[Draw],
@@ -1318,65 +1399,22 @@ fn build_summaries(
     let Some(first) = draws.first() else {
         return Vec::new();
     };
-    let plan = posterior.plan();
-    let nc_z_names: BTreeSet<&str> = plan
-        .non_centerings
-        .iter()
-        .map(|nc| nc.non_centered_name.as_str())
-        .collect();
     let cap_vectors = orig_dim > LARGE_MODEL_THRESHOLD;
     let total = draws.len();
     let mut chain_buf = vec![0.0_f64; total];
     let mut summaries = Vec::new();
-    let mut seen_vars: BTreeSet<&str> = BTreeSet::new();
 
-    // 1. Leading hyperparameters / surviving state variables (skip raw `*_z` in favor of centered name).
-    for var in &plan.post_constrained.state_vars {
-        if nc_z_names.contains(var.name.as_str()) {
-            continue;
-        }
-        seen_vars.insert(var.name.as_str());
-        if let Some(vals) = first.values.get(&var.name) {
-            push_var_summaries(
-                &var.name,
-                vals.len(),
-                cap_vectors,
-                draws,
-                n_chains,
-                n_draws,
-                &mut chain_buf,
-                &mut summaries,
-            );
-        }
-    }
-
-    // 2. Reconstructed eliminated (Pass 3 FFBS HMM, Pass 4 `LogQuad` 1D/MV) and Pass 5 non-centered variables.
-    let reconstructed_names = plan
-        .hmm_marginals
-        .iter()
-        .map(|h| h.discrete_name.as_str())
-        .chain(plan.eliminations.iter().map(|e| e.eliminated_name.as_str()))
-        .chain(
-            plan.mv_eliminations
-                .iter()
-                .map(|m| m.eliminated_name.as_str()),
-        )
-        .chain(plan.non_centerings.iter().map(|n| n.centered_name.as_str()));
-    for name in reconstructed_names {
-        if seen_vars.insert(name)
-            && let Some(vals) = first.values.get(name)
-        {
-            push_var_summaries(
-                name,
-                vals.len(),
-                cap_vectors,
-                draws,
-                n_chains,
-                n_draws,
-                &mut chain_buf,
-                &mut summaries,
-            );
-        }
+    for (name, len) in ordered_public_params(posterior.plan(), first) {
+        push_var_summaries(
+            name,
+            len,
+            cap_vectors,
+            draws,
+            n_chains,
+            n_draws,
+            &mut chain_buf,
+            &mut summaries,
+        );
     }
 
     summaries
@@ -1498,45 +1536,7 @@ fn build_chain_draws(
     let Some(first) = draws.first() else {
         return (Vec::new(), false, 0);
     };
-    let plan = posterior.plan();
-    let nc_z_names: BTreeSet<&str> = plan
-        .non_centerings
-        .iter()
-        .map(|nc| nc.non_centered_name.as_str())
-        .collect();
-
-    let mut ordered_vars: Vec<(&str, usize)> = Vec::new();
-    let mut seen_vars: BTreeSet<&str> = BTreeSet::new();
-
-    for var in &plan.post_constrained.state_vars {
-        if nc_z_names.contains(var.name.as_str()) {
-            continue;
-        }
-        if seen_vars.insert(var.name.as_str())
-            && let Some(vals) = first.values.get(&var.name)
-        {
-            ordered_vars.push((var.name.as_str(), vals.len()));
-        }
-    }
-
-    let reconstructed_names = plan
-        .hmm_marginals
-        .iter()
-        .map(|h| h.discrete_name.as_str())
-        .chain(plan.eliminations.iter().map(|e| e.eliminated_name.as_str()))
-        .chain(
-            plan.mv_eliminations
-                .iter()
-                .map(|m| m.eliminated_name.as_str()),
-        )
-        .chain(plan.non_centerings.iter().map(|n| n.centered_name.as_str()));
-    for name in reconstructed_names {
-        if seen_vars.insert(name)
-            && let Some(vals) = first.values.get(name)
-        {
-            ordered_vars.push((name, vals.len()));
-        }
-    }
+    let ordered_vars = ordered_public_params(posterior.plan(), first);
 
     let total_params: usize = ordered_vars.iter().map(|(_, len)| *len).sum();
     let max_draws_per_chain =
@@ -3419,5 +3419,414 @@ model indirect_obs[N](p: index[N][N], y: real[N]) {
         let x_chains = v8["chain_draws"][0]["chains"].as_array().expect("x chains");
         assert_eq!(x_chains.len(), 8);
         assert_eq!(x_chains[0].as_array().expect("chain 0").len(), 125);
+    }
+
+    fn assert_all_params_present_and_finite(v: &Value, expected_params: &[String], label: &str) {
+        let orig_dim = v["orig_dim"].as_u64().expect("orig_dim");
+        assert_eq!(
+            orig_dim,
+            expected_params.len() as u64,
+            "{label}: orig_dim mismatch"
+        );
+        assert_eq!(
+            v["chain_draws_total_params"].as_u64(),
+            Some(orig_dim),
+            "{label}: chain_draws_total_params mismatch"
+        );
+
+        let summaries = v["summaries"].as_array().expect("summaries");
+        let traces = v["chain_draws"].as_array().expect("chain_draws");
+        assert_eq!(
+            summaries.len(),
+            expected_params.len(),
+            "{label}: summaries count mismatch: {summaries:?}"
+        );
+        assert_eq!(
+            traces.len(),
+            expected_params.len(),
+            "{label}: chain_draws count mismatch"
+        );
+
+        let summary_names: Vec<&str> = summaries
+            .iter()
+            .map(|s| s["name"].as_str().expect("summary name"))
+            .collect();
+        let trace_names: Vec<&str> = traces
+            .iter()
+            .map(|t| t["name"].as_str().expect("trace name"))
+            .collect();
+        assert_eq!(
+            summary_names, trace_names,
+            "{label}: summary and trace ordering diverged"
+        );
+
+        for name in expected_params {
+            let summary = summaries
+                .iter()
+                .find(|s| s["name"].as_str() == Some(name.as_str()))
+                .unwrap_or_else(|| {
+                    panic!("{label}: missing `{name}` in summaries: {summary_names:?}")
+                });
+            assert!(
+                summary["mean"].as_f64().is_some_and(f64::is_finite),
+                "{label}: non-finite mean for `{name}`: {summary}"
+            );
+            assert!(
+                summary["sd"]
+                    .as_f64()
+                    .is_some_and(|sd| sd.is_finite() && sd >= 0.0),
+                "{label}: invalid sd for `{name}`: {summary}"
+            );
+
+            let trace = traces
+                .iter()
+                .find(|t| t["name"].as_str() == Some(name.as_str()))
+                .unwrap_or_else(|| panic!("{label}: missing `{name}` in chain_draws"));
+            let chains = trace["chains"].as_array().expect("trace chains");
+            assert!(!chains.is_empty(), "{label}: empty chains for `{name}`");
+            for chain in chains {
+                let vals = chain.as_array().expect("chain draws");
+                assert!(!vals.is_empty(), "{label}: empty draw vec for `{name}`");
+                assert!(
+                    vals.iter().all(|x| x.as_f64().is_some_and(f64::is_finite)),
+                    "{label}: non-finite trace draw for `{name}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wasm_ppl_pass4_dynamic_block_dense_gp_multi_obs_nc_mv_and_pass5_hygiene() {
+        let reg = ModuleRegistry::new();
+
+        // 1a. Pass 4 `dynamic_block_eliminations`: HSGP (`MatVecDot`, M=6 -> 10D -> 4D).
+        let hsgp_src = r"
+model hsgp_m6[M = 6, Obs](Phi: real[Obs, M], omega: real[M], y: real[Obs]) {
+    intercept ~ normal(0.0, 2.0)
+    alpha: positive ~ half_normal(1.0)
+    ell: positive ~ inv_gamma(3.0, 1.0)
+    sigma: positive ~ exponential(1.0)
+    spd_sqrt = alpha * sqrt(sqrt(2.0 * 3.141592653589793) * ell * exp(-0.5 * (ell * omega) * (ell * omega)))
+    plate m in M { z[m] ~ normal(0.0, 1.0) }
+    beta = spd_sqrt * z
+    plate i in Obs { observe y[i] ~ normal(intercept + dot(Phi[i], beta), sigma) }
+}
+";
+        let m_hsgp = compile_source(hsgp_src, &reg, Some("hsgp_m6")).expect("compile hsgp");
+        let p_hsgp = compile_plan(&m_hsgp, CompileOptions::default()).expect("plan hsgp");
+        assert_eq!(p_hsgp.dynamic_block_eliminations.len(), 1);
+        let l_bound = 1.5_f64;
+        let omega: Vec<f64> = (1..=6)
+            .map(|k| f64::from(k) * std::f64::consts::PI / (2.0 * l_bound))
+            .collect();
+        let norm = (1.0 / l_bound).sqrt();
+        let mut phi = Vec::with_capacity(12 * 6);
+        let mut y_hsgp = Vec::with_capacity(12);
+        for i in 0..12 {
+            let x_i = -1.0 + 2.0 * f64::from(i) / 11.0;
+            for &w in &omega {
+                phi.push(norm * (w * (x_i + l_bound)).sin());
+            }
+            y_hsgp.push(0.4 + 0.8 * (2.0 * x_i).sin());
+        }
+        let hsgp_data = serde_json::json!({
+            "dims": { "M": 6, "Obs": 12 },
+            "Phi": phi,
+            "omega": omega,
+            "y": y_hsgp,
+        })
+        .to_string();
+        let hsgp_v = json(
+            &sample_num_json(hsgp_src, &hsgp_data, Some("hsgp_m6"), 2, 30, 30, 42, None)
+                .expect("sample hsgp"),
+        );
+        assert_eq!(hsgp_v["reduced_dim"], 4);
+        let mut hsgp_expected = vec![
+            "intercept".to_owned(),
+            "alpha".to_owned(),
+            "ell".to_owned(),
+            "sigma".to_owned(),
+        ];
+        hsgp_expected.extend((0..6).map(|k| format!("z[{k}]")));
+        assert_all_params_present_and_finite(&hsgp_v, &hsgp_expected, "dynamic_block_hsgp");
+
+        // 1b. Pass 4 `dynamic_block_eliminations`: multi-variable block (`alpha` + `gamma`)
+        //     AND tridiagonal Gaussian SSM (`brownian_mm`, T=6 -> 8D -> 2D).
+        let gdsem_src = r"
+model gdsem_small[G1, G2, Obs](
+    g1: index[G1][Obs],
+    g2: index[G2][Obs],
+    y: real[Obs],
+) {
+    mu_a ~ normal(0.0, 2.0)
+    tau_a: positive ~ half_normal(1.5)
+    tau_g2: positive ~ half_normal(1.0)
+    mu_s ~ normal(-0.3, 0.8)
+    tau_s: positive ~ half_normal(0.5)
+    plate j in G1 {
+        eta_s[j] ~ normal(mu_s, tau_s)
+        alpha[j] ~ normal(mu_a, tau_a)
+    }
+    plate m in G2 {
+        gamma[m] ~ normal(0.0, tau_g2)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(alpha[g1[i]] + gamma[g2[i]], exp(eta_s[g1[i]]))
+    }
+}
+";
+        let m_gdsem = compile_source(gdsem_src, &reg, Some("gdsem_small")).expect("compile gdsem");
+        let p_gdsem = compile_plan(&m_gdsem, CompileOptions::default()).expect("plan gdsem");
+        assert_eq!(p_gdsem.dynamic_block_eliminations.len(), 1);
+        assert_eq!(p_gdsem.dynamic_block_eliminations[0].vars.len(), 2);
+        let gdsem_data = r#"{
+            "dims": { "G1": 3, "G2": 2, "Obs": 12 },
+            "g1": [0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2],
+            "g2": [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1],
+            "y": [0.2, -0.1, 0.5, 0.4, -0.3, 0.6, 0.1, -0.2, 0.4, 0.3, -0.1, 0.5]
+        }"#;
+        let gdsem_v = json(
+            &sample_num_json(
+                gdsem_src,
+                gdsem_data,
+                Some("gdsem_small"),
+                2,
+                30,
+                30,
+                43,
+                None,
+            )
+            .expect("sample gdsem"),
+        );
+        assert_eq!(gdsem_v["reduced_dim"], 8);
+        let mut gdsem_expected = vec![
+            "mu_a".to_owned(),
+            "tau_a".to_owned(),
+            "tau_g2".to_owned(),
+            "mu_s".to_owned(),
+            "tau_s".to_owned(),
+        ];
+        gdsem_expected.extend((0..3).map(|k| format!("eta_s[{k}]")));
+        gdsem_expected.extend((0..3).map(|k| format!("alpha[{k}]")));
+        gdsem_expected.extend((0..2).map(|k| format!("gamma[{k}]")));
+        assert_all_params_present_and_finite(&gdsem_v, &gdsem_expected, "dynamic_block_multivar");
+
+        let ssm_src = r"
+model brownian_ssm[seq T, Obs](obs_idx: index[T][Obs], y: real[Obs]) {
+    sigma_innov: positive ~ log_normal(0.0, 1.0)
+    sigma_obs: positive ~ log_normal(0.0, 1.0)
+    plate t in T {
+        x[t] ~ normal(select(t == 0, 0.0, x[t - 1]), sigma_innov)
+    }
+    plate k in Obs {
+        observe y[k] ~ normal(x[obs_idx[k]], sigma_obs)
+    }
+}
+";
+        let m_ssm = compile_source(ssm_src, &reg, Some("brownian_ssm")).expect("compile ssm");
+        let p_ssm = compile_plan(&m_ssm, CompileOptions::default()).expect("plan ssm");
+        assert_eq!(p_ssm.dynamic_block_eliminations.len(), 1);
+        let ssm_data = r#"{
+            "dims": { "T": 6, "Obs": 4 },
+            "obs_idx": [0, 1, 4, 5],
+            "y": [0.1, 0.4, 0.9, 1.1]
+        }"#;
+        let ssm_v = json(
+            &sample_num_json(ssm_src, ssm_data, Some("brownian_ssm"), 2, 30, 30, 44, None)
+                .expect("sample ssm"),
+        );
+        assert_eq!(ssm_v["reduced_dim"], 2);
+        let mut ssm_expected = vec!["sigma_innov".to_owned(), "sigma_obs".to_owned()];
+        ssm_expected.extend((0..6).map(|k| format!("x[{k}]")));
+        assert_all_params_present_and_finite(&ssm_v, &ssm_expected, "dynamic_block_ssm");
+
+        // 2. Pass 4 `dense_gp_eliminations`: centered RBF GP (N=8 -> 11D -> 3D).
+        let gp_src = r"
+model gp_rbf_small[N](x: real[N], y: real[N]) {
+    alpha: positive ~ half_normal(2.0)
+    ell: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = rbf(x, alpha, ell) + diag(1e-6, N)
+    f: real[N] ~ mv_normal(zeros(N), k_cov)
+    plate i in N {
+        observe y[i] ~ normal(f[i], sigma)
+    }
+}
+";
+        let m_gp = compile_source(gp_src, &reg, Some("gp_rbf_small")).expect("compile gp");
+        let p_gp = compile_plan(&m_gp, CompileOptions::default()).expect("plan gp");
+        assert_eq!(p_gp.dense_gp_eliminations.len(), 1);
+        let gp_data = r#"{
+            "dims": { "N": 8 },
+            "x": [-3.5, -2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 3.5],
+            "y": [-1.1, -0.8, -0.4, 0.1, 0.5, 0.9, 1.0, 0.7]
+        }"#;
+        let gp_v = json(
+            &sample_num_json(gp_src, gp_data, Some("gp_rbf_small"), 2, 30, 30, 45, None)
+                .expect("sample dense_gp"),
+        );
+        assert_eq!(gp_v["reduced_dim"], 3);
+        let mut gp_expected = vec!["alpha".to_owned(), "ell".to_owned(), "sigma".to_owned()];
+        gp_expected.extend((0..8).map(|k| format!("f[{k}]")));
+        assert_all_params_present_and_finite(&gp_v, &gp_expected, "dense_gp");
+
+        // 3. Pass 4 `multi_obs_eliminations`: measurement error with `| mi(x_missing)` (N=4 -> 9D -> 5D).
+        let multi_obs_src = r"
+model exposure_small[N](
+    x_meas: real[N],
+    se: positive[N],
+    x_missing: bool[N],
+    y: real[N]
+) {
+    mu_x ~ normal(0.0, 3.0)
+    sigma_x: positive ~ half_normal(2.0)
+    alpha ~ normal(0.0, 5.0)
+    beta_exp ~ normal(0.0, 2.0)
+    sigma_y: positive ~ half_normal(2.0)
+    plate i in N {
+        x_true[i] ~ normal(mu_x, sigma_x)
+        observe x_meas[i] ~ normal(x_true[i], se[i]) | mi(x_missing[i])
+        observe y[i] ~ normal(alpha + beta_exp * x_true[i], sigma_y)
+    }
+}
+";
+        let m_mo =
+            compile_source(multi_obs_src, &reg, Some("exposure_small")).expect("compile multi_obs");
+        let p_mo = compile_plan(&m_mo, CompileOptions::default()).expect("plan multi_obs");
+        assert_eq!(p_mo.multi_obs_eliminations.len(), 1);
+        let multi_obs_data = r#"{
+            "dims": { "N": 4 },
+            "x_meas": [0.5, 0.0, 1.4, -0.6],
+            "se": [0.2, 0.2, 0.2, 0.2],
+            "x_missing": [false, true, false, false],
+            "y": [1.1, 0.4, 2.3, -0.5]
+        }"#;
+        let mo_v = json(
+            &sample_num_json(
+                multi_obs_src,
+                multi_obs_data,
+                Some("exposure_small"),
+                2,
+                30,
+                30,
+                46,
+                None,
+            )
+            .expect("sample multi_obs"),
+        );
+        assert_eq!(mo_v["reduced_dim"], 5);
+        let mut mo_expected = vec![
+            "mu_x".to_owned(),
+            "sigma_x".to_owned(),
+            "alpha".to_owned(),
+            "beta_exp".to_owned(),
+            "sigma_y".to_owned(),
+        ];
+        mo_expected.extend((0..4).map(|k| format!("x_true[{k}]")));
+        assert_all_params_present_and_finite(&mo_v, &mo_expected, "multi_obs");
+
+        // 4. Pass 4 `nc_mv_eliminations`: non-centered varying intercept & slope (J=4 -> 13D -> 5D).
+        let nc_mv_src = r"
+model radon_vis_nc_small[N, J](
+    county_idx: index[J][N],
+    floor_measure: real[N],
+    log_radon: real[N]
+) {
+    sigma_y: positive ~ half_normal(1)
+    sigma_beta: positive ~ half_normal(1)
+    sigma_alpha: positive ~ half_normal(1)
+    mu_alpha ~ normal(0, 10)
+    mu_beta ~ normal(0, 10)
+    plate i in J {
+        alpha_raw[i] ~ normal(0, 1)
+    }
+    alpha = mu_alpha + sigma_alpha * alpha_raw
+    plate i in J {
+        beta_raw[i] ~ normal(0, 1)
+    }
+    beta = mu_beta + sigma_beta * beta_raw
+    plate n in N {
+        observe log_radon[n] ~ normal(alpha[county_idx[n]] + floor_measure[n] * beta[county_idx[n]], sigma_y)
+    }
+}
+";
+        let m_ncmv =
+            compile_source(nc_mv_src, &reg, Some("radon_vis_nc_small")).expect("compile nc_mv");
+        let p_ncmv = compile_plan(&m_ncmv, CompileOptions::default()).expect("plan nc_mv");
+        assert_eq!(p_ncmv.nc_mv_eliminations.len(), 1);
+        let nc_mv_data = r#"{
+            "dims": { "J": 4, "N": 12 },
+            "county_idx": [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3],
+            "floor_measure": [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+            "log_radon": [1.4, 0.8, 1.5, 0.9, 1.6, 0.7, 1.2, 0.6, 1.3, 0.5, 1.1, 0.4]
+        }"#;
+        let ncmv_v = json(
+            &sample_num_json(
+                nc_mv_src,
+                nc_mv_data,
+                Some("radon_vis_nc_small"),
+                2,
+                30,
+                30,
+                47,
+                None,
+            )
+            .expect("sample nc_mv"),
+        );
+        assert_eq!(ncmv_v["reduced_dim"], 5);
+        let mut ncmv_expected = vec![
+            "sigma_y".to_owned(),
+            "sigma_beta".to_owned(),
+            "sigma_alpha".to_owned(),
+            "mu_alpha".to_owned(),
+            "mu_beta".to_owned(),
+        ];
+        ncmv_expected.extend((0..4).map(|k| format!("alpha_raw[{k}]")));
+        ncmv_expected.extend((0..4).map(|k| format!("beta_raw[{k}]")));
+        assert_all_params_present_and_finite(&ncmv_v, &ncmv_expected, "nc_mv");
+
+        // 5. Pass 5 non-centering auxiliary hygiene: user `theta_z` kept, internal `theta_z_1` never leaked.
+        let p5_src = r"
+model pass5_hygiene[J](y: real[J], sigma: positive[J]) {
+    mu ~ normal(0.0, 5.0)
+    tau: positive ~ half_normal(5.0)
+    plate j in J {
+        theta[j] ~ normal(mu, tau)
+        theta_z[j] ~ normal(3.0, 0.1)
+        observe y[j] ~ normal(theta[j] + theta_z[j], sigma[j])
+    }
+}
+";
+        let m_p5 = compile_source(p5_src, &reg, Some("pass5_hygiene")).expect("compile p5");
+        let p_p5 = compile_plan(&m_p5, CompileOptions::default()).expect("plan p5");
+        assert_eq!(p_p5.non_centerings.len(), 1);
+        let aux_name = &p_p5.non_centerings[0].non_centered_name;
+        assert_eq!(aux_name, "theta_z_1");
+        let p5_data = r#"{
+            "dims": { "J": 4 },
+            "y": [3.8, 2.5, 4.1, 3.2],
+            "sigma": [0.5, 0.6, 0.4, 0.7]
+        }"#;
+        let p5_v = json(
+            &sample_num_json(p5_src, p5_data, Some("pass5_hygiene"), 2, 30, 30, 48, None)
+                .expect("sample p5"),
+        );
+        let mut p5_expected = vec!["mu".to_owned(), "tau".to_owned()];
+        p5_expected.extend((0..4).map(|k| format!("theta_z[{k}]")));
+        p5_expected.extend((0..4).map(|k| format!("theta[{k}]")));
+        assert_all_params_present_and_finite(&p5_v, &p5_expected, "pass5_hygiene");
+        for field in ["summaries", "chain_draws"] {
+            assert!(
+                !p5_v[field]
+                    .as_array()
+                    .expect(field)
+                    .iter()
+                    .any(|entry| entry["name"]
+                        .as_str()
+                        .is_some_and(|n| n.starts_with(aux_name))),
+                "internal Pass 5 auxiliary `{aux_name}` leaked into `{field}`"
+            );
+        }
     }
 }

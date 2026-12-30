@@ -4,7 +4,8 @@ name: Release
 #   1. Verifies unified ecosystem version via `scripts/bump_version.py --check`
 #   2. Verifies workspace crates.io packaging via `scripts/publish_crates.py --dry-run`
 #   3. Builds native dist archives (`numenomics`, `numenomics-lsp`, `numenomics-worker`,
-#      `numenomics-stan-worker`, `libnumenomics_ffi`, `include/numenomics.h`) matching
+#      `numenomics-stan-worker`, `libnumenomics_ffi`, `include/numenomics.h`,
+#      `include/numenomics_ppl.h`) matching
 #      `[package.metadata.binstall]` for Linux x86_64/aarch64, macOS arm64, Windows x86_64
 #   4. Builds Python cp310-abi3 wheels + standalone sdist (verified with `twine check --strict`)
 #   5. Builds self-contained R source & binary packages via `scripts/stage_r_package.py`
@@ -154,6 +155,7 @@ jobs:
           cp "target/dist/numenomics-stan-worker${EXE_EXT}" "${stage}/bin/"
           cp "target/dist/${LIB_NAME}" "${stage}/lib/"
           cp "bindings/numenomics-ffi/include/numenomics.h" "${stage}/include/"
+          cp "bindings/numenomics-ffi/include/numenomics_ppl.h" "${stage}/include/"
           cp LICENSE README.md "${stage}/"
           mkdir -p artifacts
           if [[ "${ARCHIVE}" == "tar.gz" ]]; then
@@ -389,6 +391,7 @@ jobs:
           cp target/dist/numenomics-stan-worker "${stage}/bin/"
           cp target/dist/libnumenomics_ffi.dylib "${stage}/lib/"
           cp bindings/numenomics-ffi/include/numenomics.h "${stage}/include/"
+          cp bindings/numenomics-ffi/include/numenomics_ppl.h "${stage}/include/"
           cp LICENSE README.md "${stage}/"
           mkdir -p artifacts-native
           tar -czf "artifacts-native/${pkg_name}.tar.gz" -C dist "${pkg_name}"
@@ -571,7 +574,7 @@ jobs:
           - **R (R-universe):** \`install.packages("numenomics", repos = c("https://numenomics.r-universe.dev", "https://cloud.r-project.org"))\`
 
           ### Included assets
-          - **Native CLI, LSP, workers & C/Julia FFI** (\`numenomics-${VERSION_TAG}-<target>.{tar.gz,zip}\`): \`numenomics\`, \`numenomics-lsp\`, \`numenomics-worker\`, \`numenomics-stan-worker\`, \`libnumenomics_ffi\`, \`include/numenomics.h\`
+          - **Native CLI, LSP, workers & C/Julia FFI** (\`numenomics-${VERSION_TAG}-<target>.{tar.gz,zip}\`): \`numenomics\`, \`numenomics-lsp\`, \`numenomics-worker\`, \`numenomics-stan-worker\`, \`libnumenomics_ffi\`, \`include/numenomics.h\`, \`include/numenomics_ppl.h\`
           - **Python wheels & sdist** (\`numenomics-${VERSION}-*.whl\`, \`numenomics-${VERSION}.tar.gz\`)
           - **R source & binary packages** (\`numenomics_${VERSION}.tar.gz\`, \`numenomics-${VERSION_TAG}-r-<platform>.{tar.gz,tgz,zip}\`)
           - **Checksums**: \`SHA256SUMS.txt\`
