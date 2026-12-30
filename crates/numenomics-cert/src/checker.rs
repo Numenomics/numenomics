@@ -29,8 +29,8 @@ use crate::tono::{
 };
 use numenomics_model::{
     Atom, Constrained, Density, DimId, DimKind, DistFamily, DistModifier, Dtype, ExprId, ExprKind,
-    Factor, FactorKind, FactorRole, GpKernel, LinOp, Literal, MapOp, Stage, Support, VarId,
-    VarKind,
+    Factor, FactorKind, FactorRole, GpKernel, LinOp, Literal, MapOp, PotentialRole, Stage, Support,
+    VarId, VarKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -487,6 +487,116 @@ fn ensure_frame_preserved(
     Ok(())
 }
 
+/// Recursively collects every `VarId` referenced by `expr` in `d`, descending transitively
+/// through `deterministic_vars` and `user_odes` (matching `numenomics_passes::logquad::collect_expr_vars`).
+fn collect_expr_vars(d: &Density<Constrained>, expr: ExprId, out: &mut Vec<VarId>) {
+    let mut visited = BTreeSet::new();
+    collect_expr_vars_inner(d, expr, out, &mut visited);
+}
+
+fn collect_expr_vars_inner(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    out: &mut Vec<VarId>,
+    visited: &mut BTreeSet<VarId>,
+) {
+    let Some(node) = d.exprs.get(expr) else {
+        return;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => {
+            out.push(*vid);
+            if !visited.insert(*vid) {
+                return;
+            }
+            if let Some(init) = d
+                .deterministic_vars
+                .iter()
+                .find(|v| v.id == *vid)
+                .and_then(|v| v.init)
+            {
+                collect_expr_vars_inner(d, init, out, visited);
+            }
+        }
+        ExprKind::Atom { .. } => {}
+        ExprKind::Map { args, .. } => {
+            for &a in args {
+                collect_expr_vars_inner(d, a, out, visited);
+            }
+        }
+        ExprKind::Call { kernel, args } => {
+            for &a in args {
+                collect_expr_vars_inner(d, a, out, visited);
+            }
+            if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                && let Some(ode) = d.user_ode(ode_id)
+            {
+                collect_expr_vars_inner(d, ode.rhs, out, visited);
+            }
+        }
+        ExprKind::Reduce { arg, .. } => collect_expr_vars_inner(d, *arg, out, visited),
+        ExprKind::Gather { source, index, .. } => {
+            collect_expr_vars_inner(d, *source, out, visited);
+            collect_expr_vars_inner(d, *index, out, visited);
+        }
+        ExprKind::Contract { inputs, .. } => {
+            for &(e, _) in inputs {
+                collect_expr_vars_inner(d, e, out, visited);
+            }
+        }
+        ExprKind::LinOp(op) => {
+            let mut exprs = Vec::new();
+            op.collect_exprs(&mut exprs);
+            for e in exprs {
+                collect_expr_vars_inner(d, e, out, visited);
+            }
+        }
+        ExprKind::Scan { init, body, .. } => {
+            collect_expr_vars_inner(d, *init, out, visited);
+            collect_expr_vars_inner(d, *body, out, visited);
+        }
+    }
+}
+
+/// Validates the shell of a Pass 3/4 marginal factor:
+/// - unmodified (`modifier.is_none()`) with empty `plates`;
+/// - `FactorKind::Potential` with `role == PotentialRole::Raw`;
+/// - exact sorted, deduplicated `scope` matching `expected_scope`.
+///
+/// Returns the marginal potential's `ExprId` for kernel-call verification.
+fn extract_raw_marginal_potential(
+    marginal: &Factor,
+    mut expected_scope: Vec<VarId>,
+    label: &str,
+) -> Result<ExprId, CertError> {
+    if !marginal.plates.is_empty() || marginal.modifier.is_some() {
+        return Err(CertError::InvalidPostFactors(format!(
+            "{label} marginal factor must be unmodified with empty plates"
+        )));
+    }
+    let FactorKind::Potential { expr, scope, role } = &marginal.kind else {
+        return Err(CertError::InvalidPostFactors(format!(
+            "{label} marginal factor must be a Potential"
+        )));
+    };
+    if *role != PotentialRole::Raw {
+        return Err(CertError::InvalidPostFactors(format!(
+            "{label} marginal factor must have PotentialRole::Raw"
+        )));
+    }
+    expected_scope.sort_unstable();
+    expected_scope.dedup();
+    if *scope != expected_scope {
+        return Err(CertError::InvalidPostFactors(format!(
+            "{label} marginal factor scope does not match certified variables"
+        )));
+    }
+    Ok(*expr)
+}
+
 /// Checks that `post.exprs` extends `pre.exprs` with bit-identical `Literal::Real` values
 /// (rejecting signed-zero `+0.0` vs `-0.0` or NaN-payload tampering) and that every appended
 /// suffix node references only strictly preceding operands (no forward refs or unreachable cycles).
@@ -704,20 +814,12 @@ fn verify_logquad_block_diag(
     let marginal = find_factor(&post.factors, w.marginal_factor_id).ok_or_else(|| {
         CertError::InvalidPostFactors("marginal_factor_id not found in post.factors".into())
     })?;
-    if !marginal.plates.is_empty() || marginal.modifier.is_some() {
-        return Err(CertError::InvalidPostFactors(
-            "marginal factor must be unmodified with empty plates".into(),
-        ));
-    }
-    let FactorKind::Potential {
-        expr: marg_expr, ..
-    } = &marginal.kind
-    else {
-        return Err(CertError::InvalidPostFactors(
-            "marginal factor must be a Potential".into(),
-        ));
-    };
-    let valid_marginal_call = post.exprs.get(*marg_expr).is_some_and(|node| {
+    let mut expected_scope = Vec::new();
+    collect_expr_vars(pre, w.prior_mean, &mut expected_scope);
+    collect_expr_vars(pre, w.prior_sd, &mut expected_scope);
+    collect_expr_vars(pre, w.obs_sd, &mut expected_scope);
+    let marg_expr = extract_raw_marginal_potential(marginal, expected_scope, "centered 1D")?;
+    let valid_marginal_call = post.exprs.get(marg_expr).is_some_and(|node| {
         matches!(
             &node.kind,
             ExprKind::Call { kernel, args }
@@ -991,21 +1093,24 @@ fn verify_logquad_multi_obs_block_diag(
     let marginal = find_factor(&post.factors, w.marginal_factor_id).ok_or_else(|| {
         CertError::InvalidPostFactors("marginal_factor_id not found in post.factors".into())
     })?;
-    if !marginal.plates.is_empty() || marginal.modifier.is_some() {
-        return Err(CertError::InvalidPostFactors(
-            "marginal factor must be unmodified with empty plates".into(),
-        ));
+    let mut expected_scope = Vec::new();
+    collect_expr_vars(pre, w.prior_mean, &mut expected_scope);
+    collect_expr_vars(pre, w.prior_sd, &mut expected_scope);
+    for obs_w in &w.obs_factors {
+        if let Some(off) = obs_w.offset {
+            collect_expr_vars(post, off, &mut expected_scope);
+        }
+        if let Some(s) = obs_w.slope {
+            collect_expr_vars(pre, s, &mut expected_scope);
+        }
+        collect_expr_vars(pre, obs_w.obs_sd, &mut expected_scope);
+        if let Some(mask) = obs_w.missing_mask {
+            collect_expr_vars(pre, mask, &mut expected_scope);
+        }
     }
-    let FactorKind::Potential {
-        expr: marg_expr, ..
-    } = &marginal.kind
-    else {
-        return Err(CertError::InvalidPostFactors(
-            "marginal factor must be a Potential".into(),
-        ));
-    };
+    let marg_expr = extract_raw_marginal_potential(marginal, expected_scope, "multi-obs")?;
 
-    verify_multi_obs_marginal_and_reconstruct_exprs(post, *marg_expr, w)?;
+    verify_multi_obs_marginal_and_reconstruct_exprs(post, marg_expr, w)?;
     if factor_refs_var(post, marginal, w.eliminated_var) {
         return Err(CertError::LeakedVariableReference(w.eliminated_var));
     }
@@ -1763,27 +1868,19 @@ fn verify_logquad_nc_block_diag(
     let marginal = find_factor(&post.factors, w.marginal_factor_id).ok_or_else(|| {
         CertError::InvalidPostFactors("marginal_factor_id not found in post.factors".into())
     })?;
-    if !marginal.plates.is_empty() || marginal.modifier.is_some() {
-        return Err(CertError::InvalidPostFactors(
-            "marginal factor must be unmodified with empty plates".into(),
-        ));
-    }
-    let FactorKind::Potential {
-        expr: marg_expr, ..
-    } = &marginal.kind
-    else {
-        return Err(CertError::InvalidPostFactors(
-            "marginal factor must be a Potential".into(),
-        ));
-    };
+    let mut expected_scope = Vec::new();
+    collect_expr_vars(pre, w.obs_sd, &mut expected_scope);
     let mut expected_args = vec![w.obs_sd];
     if let Some(mu) = w.prior_mean {
+        collect_expr_vars(pre, mu, &mut expected_scope);
         expected_args.push(mu);
     }
     if let Some(tau) = w.prior_sd {
+        collect_expr_vars(pre, tau, &mut expected_scope);
         expected_args.push(tau);
     }
-    let valid_marginal_call = post.exprs.get(*marg_expr).is_some_and(|node| {
+    let marg_expr = extract_raw_marginal_potential(marginal, expected_scope, "non-centered 1D")?;
+    let valid_marginal_call = post.exprs.get(marg_expr).is_some_and(|node| {
         matches!(
             &node.kind,
             ExprKind::Call { kernel, args }
@@ -2254,29 +2351,21 @@ fn verify_logquad_nc_block_diag_mv(
     let marginal = find_factor(&post.factors, w.marginal_factor_id).ok_or_else(|| {
         CertError::InvalidPostFactors("marginal_factor_id not found in post.factors".into())
     })?;
-    if !marginal.plates.is_empty() || marginal.modifier.is_some() {
-        return Err(CertError::InvalidPostFactors(
-            "marginal factor must be unmodified with empty plates".into(),
-        ));
-    }
-    let FactorKind::Potential {
-        expr: marg_expr, ..
-    } = &marginal.kind
-    else {
-        return Err(CertError::InvalidPostFactors(
-            "marginal factor must be a Potential".into(),
-        ));
-    };
+    let mut expected_scope = Vec::new();
+    collect_expr_vars(pre, w.obs_sd, &mut expected_scope);
     let mut expected_args = vec![w.obs_sd];
     for term in &w.terms {
         if let Some(mu) = term.prior_mean {
+            collect_expr_vars(pre, mu, &mut expected_scope);
             expected_args.push(mu);
         }
         if let Some(tau) = term.prior_sd {
+            collect_expr_vars(pre, tau, &mut expected_scope);
             expected_args.push(tau);
         }
     }
-    let valid_marginal_call = post.exprs.get(*marg_expr).is_some_and(|node| {
+    let marg_expr = extract_raw_marginal_potential(marginal, expected_scope, "non-centered MV")?;
+    let valid_marginal_call = post.exprs.get(marg_expr).is_some_and(|node| {
         matches!(
             &node.kind,
             ExprKind::Call { kernel, args }
@@ -2733,19 +2822,6 @@ fn verify_hmm_marginal(
     let marginal = find_factor(&post.factors, w.marginal_factor).ok_or_else(|| {
         CertError::InvalidPostFactors("marginal_factor not found in post.factors".into())
     })?;
-    if !marginal.plates.is_empty() || marginal.modifier.is_some() {
-        return Err(CertError::InvalidPostFactors(
-            "HMM marginal_factor must be unmodified with empty plates".into(),
-        ));
-    }
-    let FactorKind::Potential {
-        expr: marg_expr, ..
-    } = &marginal.kind
-    else {
-        return Err(CertError::InvalidPostFactors(
-            "HMM marginal_factor must be a Potential".into(),
-        ));
-    };
     let expected_marg_vars = [
         w.init_probs_var,
         w.trans_var,
@@ -2753,7 +2829,8 @@ fn verify_hmm_marginal(
         w.emission_sigma_var,
         w.obs_var,
     ];
-    let valid_marginal_call = post.exprs.get(*marg_expr).is_some_and(|node| {
+    let marg_expr = extract_raw_marginal_potential(marginal, expected_marg_vars.to_vec(), "HMM")?;
+    let valid_marginal_call = post.exprs.get(marg_expr).is_some_and(|node| {
         matches!(
             &node.kind,
             ExprKind::Call { kernel, args }
@@ -2919,19 +2996,6 @@ fn verify_logquad_block_diag_mv(
     let marginal = find_factor(&post.factors, w.marginal_factor).ok_or_else(|| {
         CertError::InvalidPostFactors("marginal_factor not found in post.factors".into())
     })?;
-    if !marginal.plates.is_empty() || marginal.modifier.is_some() {
-        return Err(CertError::InvalidPostFactors(
-            "multivariate BlockDiag marginal_factor must be unmodified with empty plates".into(),
-        ));
-    }
-    let FactorKind::Potential {
-        expr: marg_expr, ..
-    } = &marginal.kind
-    else {
-        return Err(CertError::InvalidPostFactors(
-            "multivariate BlockDiag marginal_factor must be a Potential".into(),
-        ));
-    };
     let mut expected_marg_vars = vec![w.prior_mu_var, w.obs_sigma_var];
     if let Some(tau_id) = w.prior_tau_var {
         expected_marg_vars.push(tau_id);
@@ -2939,7 +3003,12 @@ fn verify_logquad_block_diag_mv(
     if let Some(chol_id) = w.prior_chol_corr_var {
         expected_marg_vars.push(chol_id);
     }
-    let valid_marginal_call = post.exprs.get(*marg_expr).is_some_and(|node| {
+    let marg_expr = extract_raw_marginal_potential(
+        marginal,
+        expected_marg_vars.clone(),
+        "multivariate BlockDiag",
+    )?;
+    let valid_marginal_call = post.exprs.get(marg_expr).is_some_and(|node| {
         matches!(
             &node.kind,
             ExprKind::Call { kernel, args }
@@ -4595,19 +4664,16 @@ fn verify_dense_gp(
     let marginal = find_factor(&post.factors, w.marginal_factor_id).ok_or_else(|| {
         CertError::InvalidPostFactors("marginal_factor_id not found in post.factors".into())
     })?;
-    if !marginal.plates.is_empty() || marginal.modifier.is_some() {
-        return Err(CertError::InvalidPostFactors(
-            "dense GP marginal factor must be unmodified with empty plates".into(),
-        ));
-    }
-    let FactorKind::Potential {
-        expr: marg_expr, ..
-    } = &marginal.kind
-    else {
-        return Err(CertError::InvalidPostFactors(
-            "dense GP marginal factor must be a Potential".into(),
-        ));
-    };
+    let mut expected_scope = Vec::new();
+    collect_expr_vars(pre, w.prior_mean, &mut expected_scope);
+    collect_expr_vars(pre, w.inputs_expr, &mut expected_scope);
+    collect_expr_vars(pre, w.amplitude_expr, &mut expected_scope);
+    collect_expr_vars(pre, w.lengthscale_expr, &mut expected_scope);
+    collect_expr_vars(pre, w.jitter_expr, &mut expected_scope);
+    collect_expr_vars(pre, w.obs_sd, &mut expected_scope);
+    expected_scope.push(w.obs_var);
+    expected_scope.retain(|&v| v != w.eliminated_var);
+    let marg_expr = extract_raw_marginal_potential(marginal, expected_scope, "dense GP")?;
 
     // 10. Contract Point 4: Both marginal and Matheron reconstruction calls MUST keep
     //     `jitter_expr` and `obs_sd` strictly separate and identical to witness fields!
@@ -4628,7 +4694,7 @@ fn verify_dense_gp(
             )
         })
     };
-    if !check_dense_gp_call(*marg_expr, KERNEL_DENSE_GP_MARGINAL) {
+    if !check_dense_gp_call(marg_expr, KERNEL_DENSE_GP_MARGINAL) {
         return Err(CertError::InvalidPostFactors(format!(
             "marginal potential must call `{KERNEL_DENSE_GP_MARGINAL}` with canonical un-folded witness args"
         )));
@@ -5119,32 +5185,25 @@ fn verify_dynamic_block(
     let marginal = find_factor(&post.factors, w.marginal_factor_id).ok_or_else(|| {
         CertError::InvalidPostFactors("marginal_factor_id not found in post.factors".into())
     })?;
-    if !marginal.plates.is_empty() || marginal.modifier.is_some() {
-        return Err(CertError::InvalidPostFactors(
-            "dynamic block marginal factor must be unmodified with empty plates".into(),
-        ));
-    }
-    let FactorKind::Potential {
-        expr: marg_expr, ..
-    } = &marginal.kind
-    else {
-        return Err(CertError::InvalidPostFactors(
-            "dynamic block marginal factor must be a Potential".into(),
-        ));
-    };
+    let mut expected_scope = Vec::new();
     let mut expected_args = Vec::new();
     for ev in &w.eliminated_vars {
+        collect_expr_vars(pre, ev.prior_mean, &mut expected_scope);
+        collect_expr_vars(pre, ev.prior_sd, &mut expected_scope);
         expected_args.push(ExpectedDynamicCallArg::ExactExpr(ev.prior_mean));
         expected_args.push(ExpectedDynamicCallArg::ExactExpr(ev.prior_sd));
     }
     for obs in &w.obs_factors {
         if let Some(off) = obs.offset {
+            collect_expr_vars(post, off, &mut expected_scope);
             expected_args.push(ExpectedDynamicCallArg::ExactExpr(off));
         }
+        collect_expr_vars(pre, obs.obs_sd, &mut expected_scope);
         expected_args.push(ExpectedDynamicCallArg::ExactExpr(obs.obs_sd));
         expected_args.push(ExpectedDynamicCallArg::ObsVarRef(obs.obs_var));
         for term in &obs.terms {
             if let Some(s) = term.scale {
+                collect_expr_vars(pre, s, &mut expected_scope);
                 expected_args.push(ExpectedDynamicCallArg::ExactExpr(s));
             }
             if let DynamicBlockTermAccess::MatVecDot {
@@ -5152,10 +5211,13 @@ fn verify_dynamic_block(
                 ..
             } = term.access
             {
+                collect_expr_vars(pre, pcs, &mut expected_scope);
                 expected_args.push(ExpectedDynamicCallArg::ExactExpr(pcs));
             }
         }
     }
+    expected_scope.retain(|vid| !elim_var_set.contains(vid) && !pruned_det_set.contains(vid));
+    let marg_expr = extract_raw_marginal_potential(marginal, expected_scope, "dynamic block")?;
 
     let check_dynamic_call = |expr_id: ExprId, expected_kernel: &str| {
         post.exprs.get(expr_id).is_some_and(|node| {
@@ -5173,7 +5235,7 @@ fn verify_dynamic_block(
                 })
         })
     };
-    if !check_dynamic_call(*marg_expr, KERNEL_DYNAMIC_BLOCK_MARGINAL) {
+    if !check_dynamic_call(marg_expr, KERNEL_DYNAMIC_BLOCK_MARGINAL) {
         return Err(CertError::InvalidPostFactors(format!(
             "marginal potential must call `{KERNEL_DYNAMIC_BLOCK_MARGINAL}` with canonical witness args"
         )));
@@ -7749,12 +7811,9 @@ mod tests {
                 .factors
                 .iter_mut()
                 .find(|f| f.id == w.marginal_factor_id)
+                && let FactorKind::Potential { expr, .. } = &mut f.kind
             {
-                f.kind = FactorKind::Potential {
-                    expr: folded_marg,
-                    scope: Vec::new(),
-                    role: PotentialRole::Raw,
-                };
+                *expr = folded_marg;
             }
             assert!(matches!(
                 verify_certificate(&pre, &m_post, &seal_dense_gp(&pre, &m_post, w.clone())),

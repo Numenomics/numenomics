@@ -17,6 +17,7 @@ Before dispatching to any rule-specific witness verifier, `verify_certificate(pr
 Across **all ten** witness kinds, the verifier also enforces:
 
 - **Frame & Expression Preservation (`ensure_frame_preserved`)**: Every verifier enforces identical `dims`, `data_vars`, and `user_odes`, exact `deterministic_vars` preservation/pruning/binding semantics, and bit-identical pre-existing `post.exprs` nodes with acyclic topological suffix operands (`ensure_exprs_preserved`).
+- **Marginal Potential Shell (`extract_raw_marginal_potential`)**: Every Pass 3/4 marginal factor must be an unmodified (`modifier.is_none()`), empty-plate `FactorKind::Potential` with `role == PotentialRole::Raw` and exact sorted, deduplicated `scope` matching the certified variables, calling its canonical kernel with exact witness arguments.
 - **Fresh Replacement IDs (`CertError::InvalidPostFactors` / `CertError::InvalidFpStabilize`)**: Elimination and chart-transform witnesses introduce a fresh marginal or replacement factor ID (`marginal_factor_id`, `std_prior_factor_id`, or `marginal_factor`) not already present in `pre.factors`; `fp_stabilize` introduces fresh expression IDs strictly beyond `pre.exprs.len()`.
 - **Surviving Structure Preservation**: Every factor in `pre.factors` outside the eliminated/replaced factor IDs appears unchanged in `post.factors`.
 

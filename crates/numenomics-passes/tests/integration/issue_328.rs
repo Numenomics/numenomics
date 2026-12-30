@@ -18,8 +18,8 @@ use numenomics_cert::{
 };
 use numenomics_model::{
     Atom, Constrained, Density, Dim, DimId, DimKind, DistModifier, Dtype, ExprId, ExprKind,
-    ExprStore, FactorKind, KernelId, KernelKind, Literal, PotentialRole, Size, SourceSpan, Stage,
-    Support, Ty, UserOdeDef, VarDecl, VarId, VarKind,
+    ExprStore, FactorId, FactorKind, KernelId, KernelKind, Literal, PotentialRole, Size,
+    SourceSpan, Stage, Support, Ty, UserOdeDef, VarDecl, VarId, VarKind,
 };
 use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
 use numenomics_syntax::{ModuleRegistry, compile_source};
@@ -220,17 +220,35 @@ fn forged_dummy_var(id: VarId, name: &str, kind: VarKind, stage: Stage) -> VarDe
     }
 }
 
+fn assert_frame_err(
+    label: &str,
+    field: &str,
+    res: Result<(), CertError>,
+    expected_needle: &str,
+    extract_msg: fn(&CertError) -> Option<&str>,
+) {
+    let err = res.expect_err(&format!("{label}: tampered {field} must be rejected"));
+    let msg = extract_msg(&err).unwrap_or_else(|| {
+        panic!("{label}: tampered {field} returned unexpected CertError variant: {err:?}")
+    });
+    assert!(
+        msg.contains(expected_needle),
+        "{label}: tampered {field} error `{msg}` did not mention `{expected_needle}`"
+    );
+}
+
 fn assert_frame_tampering_rejected(
     label: &str,
     pre: &Density<Constrained>,
     post: &Density<Constrained>,
     cert: &RewriteCertificate,
+    extract_msg: fn(&CertError) -> Option<&str>,
 ) {
     // Baseline must verify cleanly.
     verify_certificate(pre, post, cert)
         .unwrap_or_else(|e| panic!("{label}: clean certificate must verify: {e}"));
 
-    // 1. Tampered `post.dims` (re-sealed) must be rejected.
+    // 1. Tampered `post.dims` (re-sealed) must be rejected with the exact frame error.
     let mut bad_dims = post.clone();
     bad_dims.dims.push(Dim {
         id: DimId(9_999),
@@ -240,12 +258,15 @@ fn assert_frame_tampering_rejected(
         span: SourceSpan::SYNTHETIC,
     });
     let cert_dims = reseal(pre, &bad_dims, cert, cert.witness.clone());
-    assert!(
-        verify_certificate(pre, &bad_dims, &cert_dims).is_err(),
-        "{label}: tampered post.dims must be rejected"
+    assert_frame_err(
+        label,
+        "post.dims",
+        verify_certificate(pre, &bad_dims, &cert_dims),
+        "post.dims",
+        extract_msg,
     );
 
-    // 2. Tampered `post.data_vars` (re-sealed) must be rejected.
+    // 2. Tampered `post.data_vars` (re-sealed) must be rejected with the exact frame error.
     let mut bad_data = post.clone();
     bad_data.data_vars.push(forged_dummy_var(
         VarId(9_998),
@@ -254,12 +275,15 @@ fn assert_frame_tampering_rejected(
         Stage::Data,
     ));
     let cert_data = reseal(pre, &bad_data, cert, cert.witness.clone());
-    assert!(
-        verify_certificate(pre, &bad_data, &cert_data).is_err(),
-        "{label}: tampered post.data_vars must be rejected"
+    assert_frame_err(
+        label,
+        "post.data_vars",
+        verify_certificate(pre, &bad_data, &cert_data),
+        "post.data_vars",
+        extract_msg,
     );
 
-    // 3. Tampered `post.deterministic_vars` (re-sealed) must be rejected.
+    // 3. Tampered `post.deterministic_vars` (re-sealed) must be rejected with the exact frame error.
     let mut bad_det = post.clone();
     bad_det.deterministic_vars.push(forged_dummy_var(
         VarId(9_997),
@@ -268,12 +292,15 @@ fn assert_frame_tampering_rejected(
         Stage::Param,
     ));
     let cert_det = reseal(pre, &bad_det, cert, cert.witness.clone());
-    assert!(
-        verify_certificate(pre, &bad_det, &cert_det).is_err(),
-        "{label}: tampered post.deterministic_vars must be rejected"
+    assert_frame_err(
+        label,
+        "post.deterministic_vars",
+        verify_certificate(pre, &bad_det, &cert_det),
+        "deterministic",
+        extract_msg,
     );
 
-    // 4. Tampered `post.user_odes` (re-sealed) must be rejected.
+    // 4. Tampered `post.user_odes` (re-sealed) must be rejected with the exact frame error.
     let mut bad_ode = post.clone();
     let state_dim = pre.dims.first().map_or(DimId(0), |d| d.id);
     bad_ode.user_odes.push(UserOdeDef {
@@ -286,10 +313,146 @@ fn assert_frame_tampering_rejected(
         span: SourceSpan::SYNTHETIC,
     });
     let cert_ode = reseal(pre, &bad_ode, cert, cert.witness.clone());
-    assert!(
-        verify_certificate(pre, &bad_ode, &cert_ode).is_err(),
-        "{label}: tampered post.user_odes must be rejected"
+    assert_frame_err(
+        label,
+        "post.user_odes",
+        verify_certificate(pre, &bad_ode, &cert_ode),
+        "post.user_odes",
+        extract_msg,
     );
+}
+
+fn assert_marginal_role_and_scope_tampering_rejected(
+    label: &str,
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    cert: &RewriteCertificate,
+    marginal_factor_id: FactorId,
+) {
+    // Baseline must verify cleanly.
+    verify_certificate(pre, post, cert)
+        .unwrap_or_else(|e| panic!("{label}: clean certificate must verify: {e}"));
+
+    // 1. Forged `PotentialRole::Observed { is_missing: Some(true), value: None }` -> rejected.
+    {
+        let mut forged = post.clone();
+        let true_expr = forged.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Bool(true)),
+                dims: Vec::new(),
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let mf = forged
+            .factors
+            .iter_mut()
+            .find(|f| f.id == marginal_factor_id)
+            .expect("marginal factor");
+        let FactorKind::Potential { role, .. } = &mut mf.kind else {
+            panic!("{label}: expected Potential marginal factor");
+        };
+        *role = PotentialRole::Observed {
+            is_missing: Some(true_expr),
+            value: None,
+        };
+        let cert_f = reseal(pre, &forged, cert, cert.witness.clone());
+        match verify_certificate(pre, &forged, &cert_f) {
+            Err(CertError::InvalidPostFactors(msg)) if msg.contains("PotentialRole::Raw") => {}
+            other => panic!(
+                "{label}: forged Observed role must fail with PotentialRole::Raw error, got {other:?}"
+            ),
+        }
+    }
+
+    // 2. Forged `PotentialRole::FlatPrior` -> rejected.
+    {
+        let mut forged = post.clone();
+        let mf = forged
+            .factors
+            .iter_mut()
+            .find(|f| f.id == marginal_factor_id)
+            .expect("marginal factor");
+        let FactorKind::Potential { role, .. } = &mut mf.kind else {
+            panic!("{label}: expected Potential marginal factor");
+        };
+        *role = PotentialRole::FlatPrior { target: VarId(0) };
+        let cert_f = reseal(pre, &forged, cert, cert.witness.clone());
+        match verify_certificate(pre, &forged, &cert_f) {
+            Err(CertError::InvalidPostFactors(msg)) if msg.contains("PotentialRole::Raw") => {}
+            other => panic!(
+                "{label}: forged FlatPrior role must fail with PotentialRole::Raw error, got {other:?}"
+            ),
+        }
+    }
+
+    // 3. Tampered `scope` with an extra variable -> rejected.
+    {
+        let mut forged = post.clone();
+        let mf = forged
+            .factors
+            .iter_mut()
+            .find(|f| f.id == marginal_factor_id)
+            .expect("marginal factor");
+        let FactorKind::Potential { scope, .. } = &mut mf.kind else {
+            panic!("{label}: expected Potential marginal factor");
+        };
+        scope.push(VarId(99_999));
+        let cert_f = reseal(pre, &forged, cert, cert.witness.clone());
+        match verify_certificate(pre, &forged, &cert_f) {
+            Err(CertError::InvalidPostFactors(msg)) if msg.contains("scope") => {}
+            other => {
+                panic!("{label}: extra scope var must fail with scope error, got {other:?}")
+            }
+        }
+    }
+
+    // 4. Cleared `scope` (missing certified variables) -> rejected.
+    {
+        let mut forged = post.clone();
+        let mf = forged
+            .factors
+            .iter_mut()
+            .find(|f| f.id == marginal_factor_id)
+            .expect("marginal factor");
+        let FactorKind::Potential { scope, .. } = &mut mf.kind else {
+            panic!("{label}: expected Potential marginal factor");
+        };
+        assert!(
+            !scope.is_empty(),
+            "{label}: expected non-empty certified scope"
+        );
+        scope.clear();
+        let cert_f = reseal(pre, &forged, cert, cert.witness.clone());
+        match verify_certificate(pre, &forged, &cert_f) {
+            Err(CertError::InvalidPostFactors(msg)) if msg.contains("scope") => {}
+            other => {
+                panic!("{label}: cleared scope must fail with scope error, got {other:?}")
+            }
+        }
+    }
+
+    // 5. Unsorted/reversed `scope` (when >= 2 vars) -> rejected.
+    {
+        let mut forged = post.clone();
+        let mf = forged
+            .factors
+            .iter_mut()
+            .find(|f| f.id == marginal_factor_id)
+            .expect("marginal factor");
+        let FactorKind::Potential { scope, .. } = &mut mf.kind else {
+            panic!("{label}: expected Potential marginal factor");
+        };
+        if scope.len() >= 2 {
+            scope.reverse();
+            let cert_f = reseal(pre, &forged, cert, cert.witness.clone());
+            match verify_certificate(pre, &forged, &cert_f) {
+                Err(CertError::InvalidPostFactors(msg)) if msg.contains("scope") => {}
+                other => {
+                    panic!("{label}: reversed scope must fail with scope error, got {other:?}")
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -476,11 +639,9 @@ fn gap2a_hmm_rejects_forged_marginal_factor() {
             .iter_mut()
             .find(|f| f.id == w.marginal_factor)
             .expect("marginal factor");
-        mf.kind = FactorKind::Potential {
-            expr: bad_call,
-            scope: Vec::new(),
-            role: PotentialRole::Raw,
-        };
+        if let FactorKind::Potential { expr, .. } = &mut mf.kind {
+            *expr = bad_call;
+        }
         let cert = reseal(
             pre,
             &forged,
@@ -489,7 +650,7 @@ fn gap2a_hmm_rejects_forged_marginal_factor() {
         );
         assert!(matches!(
             verify_certificate(pre, &forged, &cert),
-            Err(CertError::InvalidPostFactors(_))
+            Err(CertError::InvalidPostFactors(msg)) if msg.contains("must call")
         ));
     }
 
@@ -525,11 +686,9 @@ fn gap2a_hmm_rejects_forged_marginal_factor() {
             .iter_mut()
             .find(|f| f.id == w.marginal_factor)
             .expect("marginal factor");
-        mf.kind = FactorKind::Potential {
-            expr: bad_call,
-            scope: Vec::new(),
-            role: PotentialRole::Raw,
-        };
+        if let FactorKind::Potential { expr, .. } = &mut mf.kind {
+            *expr = bad_call;
+        }
         let cert = reseal(
             pre,
             &forged,
@@ -538,11 +697,11 @@ fn gap2a_hmm_rejects_forged_marginal_factor() {
         );
         assert!(matches!(
             verify_certificate(pre, &forged, &cert),
-            Err(CertError::InvalidPostFactors(_))
+            Err(CertError::InvalidPostFactors(msg)) if msg.contains("must call")
         ));
     }
 
-    // 6. Forged witness claiming `obs_var = y_alt` (with matching call) -> rejected against emission factor!
+    // 6. Forged witness claiming `obs_var = y_alt` (with matching call & scope) -> rejected against emission factor!
     {
         let mut forged = post.clone();
         let args = [
@@ -569,6 +728,15 @@ fn gap2a_hmm_rejects_forged_marginal_factor() {
             },
             SourceSpan::SYNTHETIC,
         );
+        let mut alt_scope = vec![
+            w.init_probs_var,
+            w.trans_var,
+            w.emission_mu_var,
+            w.emission_sigma_var,
+            y_alt_var,
+        ];
+        alt_scope.sort_unstable();
+        alt_scope.dedup();
         let mf = forged
             .factors
             .iter_mut()
@@ -576,7 +744,7 @@ fn gap2a_hmm_rejects_forged_marginal_factor() {
             .expect("marginal factor");
         mf.kind = FactorKind::Potential {
             expr: alt_call,
-            scope: Vec::new(),
+            scope: alt_scope,
             role: PotentialRole::Raw,
         };
         let mut bad_w = w.clone();
@@ -721,11 +889,9 @@ fn gap2b_mv_block_diag_rejects_forged_marginal_factor() {
             .iter_mut()
             .find(|f| f.id == w.marginal_factor)
             .expect("marginal factor");
-        mf.kind = FactorKind::Potential {
-            expr: bad_call,
-            scope: Vec::new(),
-            role: PotentialRole::Raw,
-        };
+        if let FactorKind::Potential { expr, .. } = &mut mf.kind {
+            *expr = bad_call;
+        }
         let cert = reseal(
             pre,
             &forged,
@@ -734,7 +900,7 @@ fn gap2b_mv_block_diag_rejects_forged_marginal_factor() {
         );
         assert!(matches!(
             verify_certificate(pre, &forged, &cert),
-            Err(CertError::InvalidPostFactors(_))
+            Err(CertError::InvalidPostFactors(msg)) if msg.contains("must call")
         ));
     }
 
@@ -772,11 +938,9 @@ fn gap2b_mv_block_diag_rejects_forged_marginal_factor() {
             .iter_mut()
             .find(|f| f.id == w.marginal_factor)
             .expect("marginal factor");
-        mf.kind = FactorKind::Potential {
-            expr: bad_call,
-            scope: Vec::new(),
-            role: PotentialRole::Raw,
-        };
+        if let FactorKind::Potential { expr, .. } = &mut mf.kind {
+            *expr = bad_call;
+        }
         let cert = reseal(
             pre,
             &forged,
@@ -785,7 +949,7 @@ fn gap2b_mv_block_diag_rejects_forged_marginal_factor() {
         );
         assert!(matches!(
             verify_certificate(pre, &forged, &cert),
-            Err(CertError::InvalidPostFactors(_))
+            Err(CertError::InvalidPostFactors(msg)) if msg.contains("must call")
         ));
     }
 }
@@ -802,6 +966,10 @@ fn gap3_all_pass_verifiers_reject_tampered_frame_fields() {
             &plan.pre_density,
             &step.rewrite.post,
             &step.certificate,
+            |e| match e {
+                CertError::InvalidFpStabilize(m) => Some(m.as_str()),
+                _ => None,
+            },
         );
     }
 
@@ -815,6 +983,10 @@ fn gap3_all_pass_verifiers_reject_tampered_frame_fields() {
             &plan.pre_density,
             &step.rewrite.post,
             &step.certificate,
+            |e| match e {
+                CertError::InvalidHmmMarginal(m) => Some(m.as_str()),
+                _ => None,
+            },
         );
     }
 
@@ -832,6 +1004,10 @@ fn gap3_all_pass_verifiers_reject_tampered_frame_fields() {
             &plan.pre_density,
             &step.rewrite.post,
             &step.certificate,
+            |e| match e {
+                CertError::InvalidPostFactors(m) => Some(m.as_str()),
+                _ => None,
+            },
         );
     }
 
@@ -845,6 +1021,10 @@ fn gap3_all_pass_verifiers_reject_tampered_frame_fields() {
             &plan.pre_density,
             &step.rewrite.post,
             &step.certificate,
+            |e| match e {
+                CertError::InvalidPostFactors(m) => Some(m.as_str()),
+                _ => None,
+            },
         );
     }
 
@@ -858,6 +1038,10 @@ fn gap3_all_pass_verifiers_reject_tampered_frame_fields() {
             &plan.pre_density,
             &step.rewrite.post,
             &step.certificate,
+            |e| match e {
+                CertError::InvalidBlockDiagMv(m) => Some(m.as_str()),
+                _ => None,
+            },
         );
     }
 
@@ -875,6 +1059,10 @@ fn gap3_all_pass_verifiers_reject_tampered_frame_fields() {
             &plan.pre_density,
             &step.rewrite.post,
             &step.certificate,
+            |e| match e {
+                CertError::InvalidPostFactors(m) => Some(m.as_str()),
+                _ => None,
+            },
         );
     }
 
@@ -888,6 +1076,10 @@ fn gap3_all_pass_verifiers_reject_tampered_frame_fields() {
             &plan.pre_density,
             &step.rewrite.post,
             &step.certificate,
+            |e| match e {
+                CertError::InvalidPostFactors(m) => Some(m.as_str()),
+                _ => None,
+            },
         );
     }
 
@@ -901,6 +1093,10 @@ fn gap3_all_pass_verifiers_reject_tampered_frame_fields() {
             &plan.pre_density,
             &step.rewrite.post,
             &step.certificate,
+            |e| match e {
+                CertError::InvalidDenseGp(m) => Some(m.as_str()),
+                _ => None,
+            },
         );
     }
 
@@ -914,6 +1110,10 @@ fn gap3_all_pass_verifiers_reject_tampered_frame_fields() {
             &plan.pre_density,
             &step.rewrite.post,
             &step.certificate,
+            |e| match e {
+                CertError::InvalidDynamicBlock(m) => Some(m.as_str()),
+                _ => None,
+            },
         );
     }
 
@@ -927,6 +1127,141 @@ fn gap3_all_pass_verifiers_reject_tampered_frame_fields() {
             &plan.pre_density,
             &step.rewrite.post,
             &step.certificate,
+            |e| match e {
+                CertError::InvalidNonCenter(m) => Some(m.as_str()),
+                _ => None,
+            },
+        );
+    }
+}
+
+#[test]
+fn gap5_all_marginal_verifiers_reject_tampered_role_and_scope() {
+    // 1. Pass 3: HmmMarginal
+    {
+        let plan = compile_and_plan(HMM_TWO_OBS_NUM, "hmm_two_obs");
+        let step = &plan.hmm_marginals[0];
+        let CertWitness::HmmMarginal(w) = &step.certificate.witness else {
+            panic!("expected HmmMarginalWitness");
+        };
+        assert_marginal_role_and_scope_tampering_rejected(
+            "Pass 3 HmmMarginal",
+            &plan.pre_density,
+            &step.rewrite.post,
+            &step.certificate,
+            w.marginal_factor,
+        );
+    }
+
+    // 2. Pass 4: Centered 1D LogQuadBlockDiag
+    {
+        let plan = compile_and_plan(CENTERED_1D_NUM, "c1d");
+        let step = &plan.eliminations[0];
+        let CertWitness::LogQuadBlockDiag(w) = &step.certificate.witness else {
+            panic!("expected LogQuadBlockDiagWitness");
+        };
+        assert_marginal_role_and_scope_tampering_rejected(
+            "Pass 4 Centered 1D",
+            &plan.pre_density,
+            &step.rewrite.post,
+            &step.certificate,
+            w.marginal_factor_id,
+        );
+    }
+
+    // 3. Pass 4: Multi-Obs 1D LogQuadMultiObsBlockDiag
+    {
+        let plan = compile_and_plan(MULTI_OBS_1D_NUM, "multi_obs");
+        let step = &plan.multi_obs_eliminations[0];
+        let CertWitness::LogQuadMultiObsBlockDiag(w) = &step.certificate.witness else {
+            panic!("expected LogQuadMultiObsBlockDiagWitness");
+        };
+        assert_marginal_role_and_scope_tampering_rejected(
+            "Pass 4 MultiObs 1D",
+            &plan.pre_density,
+            &step.rewrite.post,
+            &step.certificate,
+            w.marginal_factor_id,
+        );
+    }
+
+    // 4. Pass 4: Centered MV LogQuadBlockDiagMv
+    {
+        let plan = compile_and_plan(MV_CENTERED_NUM, "mv_centered");
+        let step = &plan.mv_eliminations[0];
+        let CertWitness::LogQuadBlockDiagMv(w) = &step.certificate.witness else {
+            panic!("expected LogQuadBlockDiagMvWitness");
+        };
+        assert_marginal_role_and_scope_tampering_rejected(
+            "Pass 4 Centered MV",
+            &plan.pre_density,
+            &step.rewrite.post,
+            &step.certificate,
+            w.marginal_factor,
+        );
+    }
+
+    // 5. Pass 4: Non-Centered 1D LogQuadNonCenteredBlockDiag
+    {
+        let plan = compile_and_plan(NC_1D_NUM, "nc1d");
+        let step = &plan.eliminations[0];
+        let CertWitness::LogQuadNonCenteredBlockDiag(w) = &step.certificate.witness else {
+            panic!("expected LogQuadNonCenteredBlockDiagWitness");
+        };
+        assert_marginal_role_and_scope_tampering_rejected(
+            "Pass 4 Non-Centered 1D",
+            &plan.pre_density,
+            &step.rewrite.post,
+            &step.certificate,
+            w.marginal_factor_id,
+        );
+    }
+
+    // 6. Pass 4: Non-Centered MV LogQuadNonCenteredBlockDiagMv
+    {
+        let plan = compile_and_plan(NC_MV_NUM, "ncmv");
+        let step = &plan.nc_mv_eliminations[0];
+        let CertWitness::LogQuadNonCenteredBlockDiagMv(w) = &step.certificate.witness else {
+            panic!("expected LogQuadNonCenteredBlockDiagMvWitness");
+        };
+        assert_marginal_role_and_scope_tampering_rejected(
+            "Pass 4 Non-Centered MV",
+            &plan.pre_density,
+            &step.rewrite.post,
+            &step.certificate,
+            w.marginal_factor_id,
+        );
+    }
+
+    // 7. Pass 4: DenseGp
+    {
+        let plan = compile_and_plan(DENSE_GP_NUM, "gp_rbf_centered");
+        let step = &plan.dense_gp_eliminations[0];
+        let CertWitness::DenseGp(w) = &step.certificate.witness else {
+            panic!("expected DenseGpWitness");
+        };
+        assert_marginal_role_and_scope_tampering_rejected(
+            "Pass 4 DenseGp",
+            &plan.pre_density,
+            &step.rewrite.post,
+            &step.certificate,
+            w.marginal_factor_id,
+        );
+    }
+
+    // 8. Pass 4: DynamicBlock
+    {
+        let plan = compile_and_plan(DYNAMIC_BLOCK_NUM, "dyn_block");
+        let step = &plan.dynamic_block_eliminations[0];
+        let CertWitness::DynamicBlock(w) = &step.certificate.witness else {
+            panic!("expected DynamicBlockWitness");
+        };
+        assert_marginal_role_and_scope_tampering_rejected(
+            "Pass 4 DynamicBlock",
+            &plan.pre_density,
+            &step.rewrite.post,
+            &step.certificate,
+            w.marginal_factor_id,
         );
     }
 }

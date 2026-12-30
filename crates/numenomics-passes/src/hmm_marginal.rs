@@ -196,6 +196,7 @@ pub fn eliminate_hmm_marginal(
             trans_var,
             emission_mu_var,
             emission_sigma_var,
+            obs_var,
         ];
         scope.sort_unstable();
         scope.dedup();
