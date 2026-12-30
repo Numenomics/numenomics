@@ -1371,10 +1371,11 @@ fn issue_185_mixed_mode_is_particle_local_and_wgsl_tracks_divergences() {
         res_b.executed_on_device
     );
 
-    // 2. Verify WGSL source includes divergence guard and dual-section stats writeout.
+    // 2. Verify WGSL source includes symmetric divergence guard and dual-section stats writeout.
     let wgsl = numenomics_gpu::vnext_soa::PERSISTENT_CHEES_HMC_SOA_WGSL;
     assert!(wgsl.contains("var divergent: u32 = 0u;"));
-    assert!(wgsl.contains("delta_h > 1000.0f"));
+    assert!(wgsl.contains("!(abs(delta_h) <= 1000.0f)"));
+    assert!(!wgsl.contains("(delta_h > 1000.0f)"));
     assert!(wgsl.contains("accept_counts[params.n_particles + pid] = divergent;"));
     assert_eq!(numenomics_gpu::vnext_soa::MH_ACCEPT_COUNTER_LANE, u32::MAX);
 }
