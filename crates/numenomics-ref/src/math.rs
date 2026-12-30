@@ -372,7 +372,8 @@ pub fn scalar_dist_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
         | DistFamily::InvGaussian
         | DistFamily::GenExtremeValue
         | DistFamily::VonMises
-        | DistFamily::Wiener => return scalar_dist_ext_logp(family, x, args, site),
+        | DistFamily::Wiener
+        | DistFamily::Pareto => return scalar_dist_ext_logp(family, x, args, site),
         _ => {
             return Outcome::Fault {
                 site,
@@ -541,6 +542,13 @@ fn scalar_dist_ext_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
             let ld = d.ln();
             let z = (ld - mu) / sigma;
             -ld - 0.5 * (2.0 * PI).ln() - sigma.ln() - 0.5 * z * z
+        }
+        DistFamily::Pareto => {
+            let (m, alpha) = (args[0], args[1]);
+            if x <= m || m <= 0.0 || alpha <= 0.0 {
+                return Outcome::OutsideSupport;
+            }
+            alpha.ln() + alpha * m.ln() - (alpha + 1.0) * x.ln()
         }
         DistFamily::ExGaussian => {
             let (mu, sigma, beta) = (args[0], args[1], args[2]);
@@ -2090,6 +2098,14 @@ fn scalar_dist_lcdf_lccdf(
                 ))
             }
         }
+        DistFamily::Pareto if args[0] > 0.0 && args[1] > 0.0 => {
+            if x <= args[0] {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else {
+                let lccdf = args[1] * (args[0].ln() - x.ln());
+                Ok((log1mexp_neg(-lccdf), lccdf))
+            }
+        }
         DistFamily::GenExtremeValue if args[1] > 0.0 => {
             let z = (x - args[0]) / args[1];
             let xi = args[2];
@@ -2139,7 +2155,8 @@ fn scalar_dist_lcdf_lccdf(
         | DistFamily::Gompertz
         | DistFamily::ShiftedLogNormal
         | DistFamily::GenExtremeValue
-        | DistFamily::Wiener => Err(Outcome::OutsideSupport),
+        | DistFamily::Wiener
+        | DistFamily::Pareto => Err(Outcome::OutsideSupport),
         other => Err(Outcome::Fault {
             site,
             kind: FaultKind::UnsupportedOperation,

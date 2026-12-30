@@ -15,6 +15,7 @@ from numenomics.import_pymc import (
     PyMcDeterministic,
     PyMcExpr,
     PyMcModel,
+    PyMcPotential,
     PyMcRV,
     from_pymc,
 )
@@ -365,8 +366,6 @@ class TestNothingIsDropped(ModelTestCase):
         def model(*rvs: Any, **fields: Any) -> PyMcModel:
             return PyMcModel(name="m", coords={"Obs": 3, "K": 2}, data=[X], rvs=rvs, **fields)
 
-        with_potential = model()
-        with_potential.potentials = [E("neg", (1,))]  # type: ignore[attr-defined]
         cases = [
             (model(PyMcRV("a", "Normal", "nope", 1)), ValueError, "'nope'"),
             (model(PyMcRV("a", "Normal", 0, 1, dims="Nope")), ValueError, "'Nope'"),
@@ -375,11 +374,12 @@ class TestNothingIsDropped(ModelTestCase):
             (model(PyMcRV("a", "SkewNormal", 0, 1, 2)), NotImplementedError, "SkewNormal"),
             (model(PyMcRV("a", "Normal", E("erf", ("x",)), 1)), NotImplementedError, "erf"),
             (model(PyMcRV("a", "Normal", "x", 1, dims="K")), ValueError, "dims"),
-            (with_potential, NotImplementedError, "Potential"),
             (model(PyMcRV("a", "Poisson", 0)), ValueError, "strict interior"),
             (model(PyMcRV("a", "NegativeBinomial", 0, 1)), ValueError, "strict interior"),
             (model(PyMcRV("a", "Bernoulli", 1)), ValueError, "strict interior"),
             (model(PyMcRV("a", "Binomial", 3, 0.0)), ValueError, "strict interior"),
+            (model(PyMcRV("a", "Pareto", alpha=0.0, m=1.0)), ValueError, "strictly positive"),
+            (model(PyMcRV("a", "Pareto", alpha=1.5, m=0.0)), ValueError, "strictly positive"),
             (model(PyMcRV("a", "Categorical", 0.5)), ValueError, "named dim"),
         ]
         for bad, error, message in cases:
@@ -769,8 +769,705 @@ class TestLivePyMc(ModelTestCase):
             pm.Dirichlet("d", np.ones(2), dims="K")
             pm.Beta("e", 2, 2)
         source = self.num(model)
-        self.assertIn("a ~ uniform(0, upper)", source)
-        self.assertIn("b ~ uniform(0, 1)", source)
+        self.assertIn("a: interval(0, upper) ~ uniform(0, upper)", source)
+        self.assertIn("b: unit ~ uniform(0, 1)", source)
+
+
+class TestPotentialParetoAndOps(ModelTestCase):
+    def test_duck_typed_potential_scalar_array_and_transitive_scope(self) -> None:
+        a = PyMcRV("a", "Normal", 0.0, 1.0)
+        b = PyMcRV("b", "Exponential", 1.0)
+        d = PyMcDeterministic("d", a + b)
+        p_scalar = PyMcPotential("p_scalar", -0.5 * (d**2))
+        p_array = PyMcPotential("p_array", a * X)
+        model = PyMcModel(
+            name="pot_demo",
+            coords={"Obs": 4},
+            data=[X],
+            rvs=[a, b, d, p_scalar, p_array],
+        )
+        source = self.num(model)
+        self.assertIn("d = a + b", source)
+        self.assertIn("potential(a, b) += -0.5 * d ^ 2", source)
+        self.assertIn("plate i in Obs {\n        potential(a) += a * x[i]\n    }", source)
+
+    def test_duck_typed_pareto_parameter_order_and_lower_support(self) -> None:
+        # PyMC signature is Pareto(alpha, m); `.num` signature is pareto(m, alpha) with lower(m).
+        model_pos = PyMcModel(
+            name="pareto_pos",
+            rvs=[PyMcRV("kappa", "Pareto", 1.5, 2.5)],
+        )
+        src_pos = self.num(model_pos)
+        self.assertIn("kappa: lower(2.5) ~ pareto(2.5, 1.5)", src_pos)
+
+        model_kw = PyMcModel(
+            name="pareto_kw",
+            rvs=[PyMcRV("kappa", "Pareto", alpha=3.2, m=1.25)],
+        )
+        src_kw = self.num(model_kw)
+        self.assertIn("kappa: lower(1.25) ~ pareto(1.25, 3.2)", src_kw)
+
+    def test_duck_typed_reductions(self) -> None:
+        model = PyMcModel(
+            name="red_demo",
+            coords={"T": 6},
+            rvs=[
+                PyMcRV("u", "Normal", 0.0, 1.0, dims="T"),
+                PyMcDeterministic("u_centered", E("sub", ("u", E("mean", ("u",)))), dims="T"),
+                PyMcPotential("p_lse", E("logsumexp", ("u",))),
+                PyMcPotential("p_sum", E("sum", ("u",))),
+            ],
+        )
+        source = self.num(model)
+        self.assertIn("u_centered = u - mean(u)", source)
+        self.assertIn("potential(u) += log_sum_exp(u)", source)
+        self.assertIn("potential(u) += sum(u)", source)
+
+    @unittest.skipIf(pm is None, "pymc is not installed")
+    def test_live_potential_scalar_and_logsumexp_and_array(self) -> None:
+        with pm.Model(coords={"Obs": range(4)}) as model:
+            x = pm.Data("x", np.array([1.0, 2.0, 3.0, 4.0]), dims="Obs")
+            a = pm.Normal("a", 0.0, 1.0)
+            b = pm.Exponential("b", 1.0)
+            c = pm.Deterministic("c", a + pt.log(b))
+            pm.Potential("quad", -0.25 * c**2)
+            pm.Potential("lse", pm.math.logsumexp(a * x - b))
+            pm.Potential("lse_expanded", pt.log(pt.sum(pt.exp(a * x - b))))
+            u = a * x - b
+            m_u = pt.max(u)
+            pm.Potential("lse_shifted", m_u + pt.log(pt.sum(pt.exp(u - m_u))))
+            pm.Potential("arr", -0.1 * (a - x) ** 2)
+        source = self.num(model)
+        self.assertIn("c = a + log(b)", source)
+        self.assertIn("potential(a, b) += -0.25 * c ^ 2", source)
+        self.assertEqual(source.count("potential(a, b) += log_sum_exp(a * x - b)"), 3)
+        self.assertIn("potential(a) += -0.1 * (a - x[i]) ^ 2", source)
+
+    @unittest.skipIf(pm is None, "pymc is not installed")
+    def test_live_pareto_and_mean_and_cholesky_and_lkj_and_erfcx(self) -> None:
+        # 1. Pareto(alpha=1.5, m=2.0) -> lower(2) ~ pareto(2, 1.5)
+        with pm.Model() as m_pareto:
+            pm.Pareto("kappa", alpha=1.5, m=2.0)
+        src_p = self.num(m_pareto)
+        self.assertIn("kappa: lower(2) ~ pareto(2, 1.5)", src_p)
+
+        # 2. pt.mean / pt.sum general reductions
+        with pm.Model(coords={"T": range(6), "N": range(4)}) as m_mean:
+            idx = pm.Data("idx", np.array([0, 1, 2, 3]), dims="N")
+            a = pm.Normal("a", 0.0, 1.0, dims="T")
+            centered = a - pt.mean(a)
+            pm.Poisson("y", mu=pt.exp(centered[idx] + pt.sum(a) * 0.1), observed=np.ones(4, int), dims="N")
+        src_m = self.num(m_mean)
+        self.assertIn("mean(a)", src_m)
+        self.assertIn("sum(a)", src_m)
+
+        # 3. pt.linalg.cholesky(K) inside MvNormal(chol=L) -> mv_normal(mu, K)
+        with pm.Model(coords={"N": range(3)}) as m_chol:
+            dmat = pm.Data("dmat", np.abs(np.subtract.outer([0.0, 1.0, 2.0], [0.0, 1.0, 2.0])), dims=("N", "N"))
+            eye = pm.Data("eye", np.eye(3), dims=("N", "N"))
+            amp = pm.LogNormal("amp", 0.0, 0.5)
+            K = (amp * amp) * pt.exp(-dmat) + 1e-4 * eye
+            L = pt.linalg.cholesky(K)
+            pm.MvNormal("f", mu=np.zeros(3), chol=L, dims="N")
+        src_c = self.num(m_chol)
+        self.assertIn("f: real[N] ~ mv_normal(zeros(N),", src_c)
+
+        # Upper-triangular Cholesky must still be rejected (L @ L.T != K).
+        with pm.Model(coords={"N": range(3)}) as m_upper:
+            eye = pm.Data("eye", np.eye(3), dims=("N", "N"))
+            L_up = pt.linalg.cholesky(eye, lower=False)
+            pm.MvNormal("f", mu=np.zeros(3), chol=L_up, dims="N")
+        with self.assertRaises(NotImplementedError):
+            from_pymc(m_upper)
+
+        # 4. LKJCholeskyCov dim inference without coords + (chol @ z.T).T
+        with pm.Model() as m_lkj:
+            chol, _, _ = pm.LKJCholeskyCov("chol", n=2, eta=2.0, sd_dist=pm.HalfNormal.dist(1.0), compute_corr=True)
+            z = pm.Normal("z", 0.0, 1.0, shape=(4, 2))
+            v = pt.dot(chol, z.T).T
+            dept = np.array([0, 1, 2, 3, 0, 1])
+            pm.Normal("y", mu=v[dept, 0] + v[dept, 1], sigma=1.0, observed=np.zeros(6))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            src_l = self.num(m_lkj)
+        self.assertIn("chol_corr_chol: chol_corr[chol_dim] ~ lkj_corr_chol(2)", src_l)
+        self.assertIn("(chol @ z[", src_l)
+
+        # 5. Probit Potential via pm.logcdf (Erfcx)
+        with pm.Model() as m_probit:
+            w = pm.Normal("weights", 0.0, 1.0, shape=3)
+            X_mat = np.array([[1.0, -0.5, 0.2], [-0.3, 0.8, 1.1], [0.4, 0.2, -0.9], [0.0, -1.0, 0.5]])
+            y_bin = np.array([1.0, 0.0, 1.0, 0.0])
+            eta = pt.dot(X_mat, w)
+            std_norm = pm.Normal.dist(0.0, 1.0)
+            pm.Potential("probit", pt.sum(y_bin * pm.logcdf(std_norm, eta) + (1.0 - y_bin) * pm.logcdf(std_norm, -eta)))
+        src_pr = self.num(m_probit)
+        self.assertIn("erfcx(", src_pr)
+        self.assertIn("potential(weights) +=", src_pr)
+
+        # 6. Random-walk sliced potential (`locs[:-1]`, `locs[1:]`)
+        with pm.Model() as m_rw:
+            s = pm.LogNormal("s", 0.0, 1.0)
+            locs = pm.Normal("locs", 0.0, s, shape=5)
+            pm.Potential(
+                "rw",
+                pt.sum(
+                    pm.logp(pm.Normal.dist(mu=locs[:-1], sigma=s), locs[1:])
+                    - pm.logp(pm.Normal.dist(mu=0.0, sigma=s), locs[1:])
+                ),
+            )
+        src_rw = self.num(m_rw)
+        self.assertIn("potential(s, locs) +=", src_rw)
+        self.assertIn("locs[i + 1]", src_rw)
+        self.assertIn("locs[i + 0]", src_rw)
+
+    @unittest.skipIf(pm is None, "pymc is not installed")
+    def test_live_logp_grad_parity_against_pymc_oracle(self) -> None:
+        """Verify exact constrained logp + gradient parity against PyMC when `num_bench` is built."""
+        import os
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[3]
+        candidates = [
+            Path(os.environ["NUM_BENCH_BIN"]) if "NUM_BENCH_BIN" in os.environ else None,
+            repo_root / "target" / "release" / "num_bench",
+            repo_root / "target" / "debug" / "num_bench",
+        ]
+        bench = next((p for p in candidates if p is not None and p.is_file()), None)
+        if bench is None:
+            self.skipTest("num_bench binary not built")
+
+        def flatten_data(ext: dict[str, Any]) -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            for k, v in ext.items():
+                if k == "dims" and isinstance(v, dict):
+                    out.update({dk: int(dv) for dk, dv in v.items()})
+                else:
+                    out[k] = v
+            return out
+
+        def probe_num(builder: Any, q: list[float]) -> tuple[float, list[float]]:
+            src = builder.export_num()
+            data = flatten_data(getattr(builder, "extracted_data", {}))
+            with tempfile.TemporaryDirectory() as td:
+                nf = Path(td) / "model.num"
+                df = Path(td) / "data.json"
+                qf = Path(td) / "probes.json"
+                nf.write_text(src, encoding="utf-8")
+                df.write_text(json.dumps(data), encoding="utf-8")
+                qf.write_text(json.dumps([q]), encoding="utf-8")
+                proc = subprocess.run(
+                    [
+                        str(bench),
+                        "--num-model",
+                        str(nf),
+                        "--data",
+                        str(df),
+                        "--regime",
+                        "blackbox",
+                        "--probe-parity",
+                        str(qf),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                rep = json.loads(proc.stdout)
+                pr = rep["probes"][0]
+                self.assertEqual(pr["status"], "finite", pr)
+                return float(pr["logp"]) - float(pr["log_jac"]), [float(g) for g in pr["grad"]]
+
+        # 1. Pareto(alpha=1.5, m=2.0) + Uniform(0, 1) + Beta-Binomial
+        def build_baseball(constrained: bool) -> Any:
+            kw: dict[str, Any] = {"default_transform": None} if constrained else {}
+            with pm.Model(coords={"N": range(3)}) as m:
+                n_d = pm.Data("n", np.array([20, 30, 40], dtype=np.int64), dims="N")
+                mv = pm.Uniform("m", 0.0, 1.0, **kw)
+                kap = pm.Pareto("kappa", alpha=1.5, m=2.0, **kw)
+                phi = pm.Beta("phi", alpha=mv * kap, beta=(1.0 - mv) * kap, dims="N", **kw)
+                pm.Binomial("hits", n=n_d, p=phi, observed=np.array([5, 10, 15], dtype=np.int64), dims="N")
+            return m
+
+        m_imp = build_baseball(False)
+        m_ref = build_baseball(True)
+        b_imp = from_pymc(m_imp, name="baseball_pareto")
+        # Constrained point: m=0.35, kappa=3.5 (lower=2.0 -> u=log(1.5)), phi=[0.25, 0.35, 0.45]
+        th_m, th_k, th_p = 0.35, 3.5, np.array([0.25, 0.35, 0.45])
+        pt_dict = {"m": th_m, "kappa": th_k, "phi": th_p}
+        lp_ref = float(m_ref.compile_logp(jacobian=False)(pt_dict))
+        g_ref = np.asarray(m_ref.compile_dlogp(jacobian=False)(pt_dict), dtype=float).reshape(-1)
+        u_m = float(np.log(th_m / (1.0 - th_m)))
+        u_k = float(np.log(th_k - 2.0))
+        u_p = [float(np.log(p / (1.0 - p))) for p in th_p]
+        lp_num, g_unc = probe_num(b_imp, [u_m, u_k, *u_p])
+        # Pull back unconstrained grad via bijector derivatives:
+        # d(m)/d(u_m) = m(1-m), d(kappa)/d(u_k) = kappa - 2.0, d(phi)/d(u_p) = phi(1-phi)
+        # Note: num_bench grad includes d(log_jac)/du, so subtract d(log_jac)/du before dividing!
+        g_num = np.array(
+            [
+                (g_unc[0] - (1.0 - 2.0 * th_m)) / (th_m * (1.0 - th_m)),
+                (g_unc[1] - 1.0) / (th_k - 2.0),
+                *[(g_unc[2 + i] - (1.0 - 2.0 * th_p[i])) / (th_p[i] * (1.0 - th_p[i])) for i in range(3)],
+            ]
+        )
+        self.assertAlmostEqual(lp_num, lp_ref, places=12)
+        self.assertTrue(np.allclose(g_num, g_ref, rtol=1e-11, atol=1e-11), (g_num, g_ref))
+
+        # 2. Multi-parameter pm.Potential (LogSumExp + quadratic)
+        def build_pot(constrained: bool) -> Any:
+            kw: dict[str, Any] = {"default_transform": None} if constrained else {}
+            with pm.Model() as m:
+                r1 = pm.Exponential("r1", lam=1.0, **kw)
+                r2 = pm.Exponential("r2", lam=1.0, **kw)
+                c1 = np.array([1.0, 2.0, 3.0, 4.0])
+                c2 = np.array([4.0, 3.0, 2.0, 1.0])
+                pm.Potential("mix", pm.math.logsumexp(c1 * pt.log(r1) - c2 * r2))
+            return m
+
+        mp_imp = build_pot(False)
+        mp_ref = build_pot(True)
+        bp_imp = from_pymc(mp_imp, name="pot_lse")
+        r1_v, r2_v = 1.7, 0.8
+        lp_p_ref = float(mp_ref.compile_logp(jacobian=False)({"r1": r1_v, "r2": r2_v}))
+        g_p_ref = np.asarray(mp_ref.compile_dlogp(jacobian=False)({"r1": r1_v, "r2": r2_v}), dtype=float).reshape(-1)
+        lp_p_num, g_p_unc = probe_num(bp_imp, [float(np.log(r1_v)), float(np.log(r2_v))])
+        g_p_num = np.array([(g_p_unc[0] - 1.0) / r1_v, (g_p_unc[1] - 1.0) / r2_v])
+        self.assertAlmostEqual(lp_p_num, lp_p_ref, places=12)
+        self.assertTrue(np.allclose(g_p_num, g_p_ref, rtol=1e-11, atol=1e-11), (g_p_num, g_p_ref))
+
+        # 3. Probit Potential via pm.logcdf (Erfcx)
+        X_pr = np.array([[0.7, -0.4, 0.3], [-1.2, 0.5, 0.9], [0.2, 1.1, -0.8], [-0.5, -0.3, 0.6]])
+        y_pr = np.array([1.0, 0.0, 1.0, 0.0])
+
+        def build_probit(constrained: bool) -> Any:
+            kw: dict[str, Any] = {"default_transform": None} if constrained else {}
+            with pm.Model() as m:
+                w = pm.Normal("w", 0.0, 1.0, shape=3, **kw)
+                eta = pt.dot(X_pr, w)
+                sn = pm.Normal.dist(0.0, 1.0)
+                pm.Potential("probit", pt.sum(y_pr * pm.logcdf(sn, eta) + (1.0 - y_pr) * pm.logcdf(sn, -eta)))
+            return m
+
+        mpr_imp = build_probit(False)
+        mpr_ref = build_probit(True)
+        bpr_imp = from_pymc(mpr_imp, name="probit_erfcx")
+        w_v = np.array([0.4, -0.7, 0.25])
+        lp_pr_ref = float(mpr_ref.compile_logp(jacobian=False)({"w": w_v}))
+        g_pr_ref = np.asarray(mpr_ref.compile_dlogp(jacobian=False)({"w": w_v}), dtype=float).reshape(-1)
+        lp_pr_num, g_pr_num = probe_num(bpr_imp, w_v.tolist())
+        self.assertAlmostEqual(lp_pr_num, lp_pr_ref, places=12)
+        self.assertTrue(np.allclose(g_pr_num, g_pr_ref, rtol=1e-11, atol=1e-11), (g_pr_num, g_pr_ref))
+
+    def test_opaque_expr_in_potential_requires_explicit_deps(self) -> None:
+        from numenomics import Expr
+
+        # Raw opaque Expr without explicit deps MUST be rejected (never emit `potential()`).
+        m_missing = PyMcModel(
+            name="raw_pot_missing",
+            free_RVs=[PyMcRV("theta", "Normal", 0.0, 1.0)],
+            potentials=[PyMcPotential("p", Expr("-theta * theta"))],
+        )
+        with self.assertRaisesRegex(ValueError, "opaque `Expr`"):
+            from_pymc(m_missing)
+
+        # Empty explicit deps on raw Expr MUST also be rejected.
+        m_empty = PyMcModel(
+            name="raw_pot_empty",
+            free_RVs=[PyMcRV("theta", "Normal", 0.0, 1.0)],
+            potentials=[PyMcPotential("p", Expr("-theta * theta"), deps=())],
+        )
+        with self.assertRaisesRegex(ValueError, "opaque `Expr`"):
+            from_pymc(m_empty)
+
+        # Unknown explicit dep MUST be rejected.
+        m_unknown = PyMcModel(
+            name="raw_pot_unknown",
+            free_RVs=[PyMcRV("theta", "Normal", 0.0, 1.0)],
+            potentials=[PyMcPotential("p", Expr("-theta * theta"), deps=("nonexistent",))],
+        )
+        with self.assertRaisesRegex(ValueError, "explicit dep"):
+            from_pymc(m_unknown)
+
+        # Raw Expr nested inside PyMcExpr or hidden behind a Deterministic MUST be rejected.
+        m_nested = PyMcModel(
+            name="raw_pot_nested",
+            free_RVs=[PyMcRV("theta", "Normal", 0.0, 1.0)],
+            potentials=[PyMcPotential("p", -0.5 * Expr("theta * theta"))],
+        )
+        with self.assertRaisesRegex(ValueError, "opaque `Expr`"):
+            from_pymc(m_nested)
+
+        m_det = PyMcModel(
+            name="raw_pot_det",
+            free_RVs=[PyMcRV("theta", "Normal", 0.0, 1.0)],
+            deterministics=[PyMcDeterministic("d", Expr("-theta * theta"))],
+            potentials=[PyMcPotential("p", "d")],
+        )
+        with self.assertRaisesRegex(ValueError, "opaque `Expr`"):
+            from_pymc(m_det)
+
+        # Explicit valid deps compiles cleanly with the declared parameter scope.
+        m_ok = PyMcModel(
+            name="raw_pot_ok",
+            free_RVs=[PyMcRV("theta", "Normal", 0.0, 1.0)],
+            potentials=[PyMcPotential("p", Expr("-theta * theta"), deps=("theta",))],
+        )
+        src_ok = self.num(m_ok)
+        self.assertIn("potential(theta) += -theta * theta", src_ok)
+
+        m_det_ok = PyMcModel(
+            name="raw_pot_det_ok",
+            free_RVs=[PyMcRV("theta", "Normal", 0.0, 1.0)],
+            deterministics=[PyMcDeterministic("d", Expr("-theta * theta"))],
+            potentials=[PyMcPotential("p", "d", deps=("theta",))],
+        )
+        src_det_ok = self.num(m_det_ok)
+        self.assertIn("potential(theta) += d", src_det_ok)
+
+    def test_constant_erfcx_exact_overflow_threshold(self) -> None:
+        import math
+
+        from numenomics.import_pymc import _constant_erfcx
+
+        # Negative values above the IEEE-754 overflow threshold (~-26.6287) must stay finite and exact.
+        for x in (-26.1, -26.5, -26.62):
+            val = _constant_erfcx(x)
+            self.assertTrue(math.isfinite(val), f"expected finite erfcx({x}), got {val}")
+            expected = 2.0 * math.exp(x * x)
+            self.assertLess(abs(val - expected) / expected, 1e-14)
+        # Past IEEE-754 overflow threshold must overflow cleanly to +inf.
+        self.assertEqual(_constant_erfcx(-26.63), math.inf)
+        self.assertEqual(_constant_erfcx(-27.0), math.inf)
+        self.assertEqual(_constant_erfcx(-math.inf), math.inf)
+        self.assertEqual(_constant_erfcx(math.inf), 0.0)
+        self.assertTrue(math.isnan(_constant_erfcx(math.nan)))
+        self.assertAlmostEqual(_constant_erfcx(0.0), 1.0, places=15)
+        try:
+            from scipy.special import erfcx as scipy_erfcx
+        except ImportError:
+            scipy_erfcx = None
+        if scipy_erfcx is not None:
+            for x in (-26.1, -5.0, -0.5, 0.5, 10.0, 30.0, 100.0):
+                ref = float(scipy_erfcx(x))
+                got = _constant_erfcx(x)
+                self.assertLess(abs(got - ref) / max(abs(ref), 1e-300), 1e-13, (x, got, ref))
+
+    @staticmethod
+    def _find_num_bench() -> Any:
+        import os
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[3]
+        candidates = [
+            Path(os.environ["NUM_BENCH_BIN"]) if "NUM_BENCH_BIN" in os.environ else None,
+            repo_root / "target" / "release" / "num_bench",
+            repo_root / "target" / "debug" / "num_bench",
+        ]
+        return next((p for p in candidates if p is not None and p.is_file()), None)
+
+    @staticmethod
+    def _flatten_extracted_data(ext: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in ext.items():
+            if k == "dims" and isinstance(v, dict):
+                out.update({dk: int(dv) for dk, dv in v.items()})
+            else:
+                out[k] = v
+        return out
+
+    def _probe_num_bench(self, bench: Any, builder: Any, q: list[float]) -> tuple[float, list[float]]:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        src = builder.export_num()
+        data = self._flatten_extracted_data(getattr(builder, "extracted_data", {}))
+        with tempfile.TemporaryDirectory() as td:
+            nf, df, qf = Path(td) / "m.num", Path(td) / "d.json", Path(td) / "q.json"
+            nf.write_text(src, encoding="utf-8")
+            df.write_text(json.dumps(data), encoding="utf-8")
+            qf.write_text(json.dumps([q]), encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    str(bench),
+                    "--num-model",
+                    str(nf),
+                    "--data",
+                    str(df),
+                    "--regime",
+                    "blackbox",
+                    "--probe-parity",
+                    str(qf),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            pr = json.loads(proc.stdout)["probes"][0]
+            self.assertEqual(pr["status"], "finite", pr)
+            return float(pr["logp"]) - float(pr["log_jac"]), [float(g) for g in pr["grad"]]
+
+    def test_plated_dynamic_bounds_for_pareto_and_uniform(self) -> None:
+        # Duck-typed varying bounds m[i], lower[i], upper[i] must be rejected cleanly.
+        m_var_pareto = PyMcModel(
+            name="varying_pareto_m",
+            coords={"N": range(3)},
+            data_vars=[PyMcData("m_vec", dims="N")],
+            free_RVs=[PyMcRV("x", "Pareto", alpha=2.5, m="m_vec", dims="N")],
+        )
+        with self.assertRaisesRegex(NotImplementedError, "scalar lower bound"):
+            from_pymc(m_var_pareto)
+
+        m_var_unif_lo = PyMcModel(
+            name="varying_unif_lo",
+            coords={"N": range(3)},
+            data_vars=[PyMcData("lo_vec", dims="N")],
+            free_RVs=[PyMcRV("u", "Uniform", lower="lo_vec", upper=5.0, dims="N")],
+        )
+        with self.assertRaisesRegex(NotImplementedError, "scalar bounds"):
+            from_pymc(m_var_unif_lo)
+
+        m_var_unif_hi = PyMcModel(
+            name="varying_unif_hi",
+            coords={"N": range(3)},
+            data_vars=[PyMcData("hi_vec", dims="N")],
+            free_RVs=[PyMcRV("u", "Uniform", lower=0.0, upper="hi_vec", dims="N")],
+        )
+        with self.assertRaisesRegex(NotImplementedError, "scalar bounds"):
+            from_pymc(m_var_unif_hi)
+
+        if pm is None:
+            return
+        bench = self._find_num_bench()
+
+        with pm.Model(coords={"N": range(3)}) as m_live_var:
+            m_vec = pm.Data("m_vec", np.array([1.0, 2.0, 3.0]), dims="N")
+            pm.Pareto("x", alpha=2.5, m=m_vec, dims="N")
+        with self.assertRaisesRegex(NotImplementedError, "scalar lower bound"):
+            from_pymc(m_live_var)
+
+        with pm.Model(coords={"N": range(3)}) as m_live_unif_var:
+            lo_vec = pm.Data("lo_vec", np.array([-1.0, 0.0, 1.0]), dims="N")
+            hi_vec = pm.Data("hi_vec", np.array([2.0, 3.0, 4.0]), dims="N")
+            pm.Uniform("u", lower=lo_vec, upper=hi_vec, dims="N")
+        with self.assertRaisesRegex(NotImplementedError, "scalar bounds"):
+            from_pymc(m_live_unif_var)
+
+        def build_scalar_bound_plated(constrained: bool) -> Any:
+            kw: dict[str, Any] = {"default_transform": None} if constrained else {}
+            with pm.Model(coords={"N": range(3)}) as m:
+                m_lo = pm.Exponential("m_lo", lam=1.0, **kw)
+                pm.Pareto("x", alpha=2.5, m=m_lo, dims="N", **kw)
+                pm.Uniform("u", lower=-1.5, upper=3.5, dims="N", **kw)
+            return m
+
+        m_ok = build_scalar_bound_plated(False)
+        src_ok = self.num(m_ok)
+        self.assertIn("lower(m_lo)", src_ok)
+        self.assertIn("interval(-1.5, 3.5)", src_ok)
+
+        if bench is not None:
+            b_ok = from_pymc(m_ok, name="plated_scalar_bounds")
+            m_ref = build_scalar_bound_plated(True)
+            m_lo_v = 1.4
+            x_v = np.array([2.1, 3.0, 4.5])
+            u_v = np.array([-0.2, 0.8, 2.3])
+            lp_ref = float(m_ref.compile_logp(jacobian=False)({"m_lo": m_lo_v, "x": x_v, "u": u_v}))
+            q = [
+                float(np.log(m_lo_v)),
+                *[float(np.log(xv - m_lo_v)) for xv in x_v],
+                *[float(np.log((uv + 1.5) / (3.5 - uv))) for uv in u_v],
+            ]
+            lp_num, _ = self._probe_num_bench(bench, b_ok, q)
+            self.assertAlmostEqual(lp_num, lp_ref, places=12)
+
+    @unittest.skipIf(pm is None, "pymc is not installed")
+    def test_potential_array_multiplicity_and_nested_slices_live_parity(self) -> None:
+        bench = self._find_num_bench()
+
+        # 1. Potential array multiplicity: `-theta**2 * np.ones(10)` MUST emit 10x penalty.
+        def build_mult(shape: tuple[int, ...], constrained: bool) -> Any:
+            kw: dict[str, Any] = {"default_transform": None} if constrained else {}
+            with pm.Model() as m:
+                theta = pm.Normal("theta", 0.0, 1.0, **kw)
+                pm.Potential("p", -(theta**2) * np.ones(shape))
+            return m
+
+        for shape in ((10,), (2, 5)):
+            m_imp = build_mult(shape, False)
+            m_ref = build_mult(shape, True)
+            src_mult = self.num(m_imp)
+            self.assertIn("10", src_mult)
+            if bench is not None:
+                b_imp = from_pymc(m_imp, name="pot_mult")
+                th = 1.35
+                lp_ref = float(m_ref.compile_logp(jacobian=False)({"theta": th}))
+                g_ref = np.asarray(m_ref.compile_dlogp(jacobian=False)({"theta": th}), dtype=float).reshape(-1)
+                lp_num, g_num = self._probe_num_bench(bench, b_imp, [th])
+                self.assertAlmostEqual(lp_num, lp_ref, places=12)
+                self.assertTrue(np.allclose(g_num, g_ref, rtol=1e-11, atol=1e-11), (g_num, g_ref))
+
+        # Empty uniform potential must fail closed.
+        with pm.Model() as m_empty_pot:
+            theta = pm.Normal("theta", 0.0, 1.0)
+            pm.Potential("p_empty", -(theta**2) * np.ones(0))
+        with self.assertRaises(NotImplementedError):
+            from_pymc(m_empty_pot)
+
+        # 2. Nested same-axis slices: `x[1:][1:][0]` MUST resolve to `x[2]`, NOT `x[1]`.
+        def build_nested_idx(constrained: bool) -> Any:
+            kw: dict[str, Any] = {"default_transform": None} if constrained else {}
+            with pm.Model(coords={"T": range(6)}) as m:
+                x = pm.Normal("x", 0.0, 1.0, dims="T", **kw)
+                pm.Potential("p_idx", -0.5 * (x[1:][1:][0] ** 2))
+            return m
+
+        m_ni = build_nested_idx(False)
+        m_ni_ref = build_nested_idx(True)
+        src_ni = self.num(m_ni)
+        self.assertIn("x[2]", src_ni)
+        self.assertNotIn("x[1]", src_ni)
+        if bench is not None:
+            b_ni = from_pymc(m_ni, name="nested_slice_idx")
+            xv = np.array([0.1, -0.4, 1.7, -0.9, 0.3, 0.8])
+            lp_ref = float(m_ni_ref.compile_logp(jacobian=False)({"x": xv}))
+            g_ref = np.asarray(m_ni_ref.compile_dlogp(jacobian=False)({"x": xv}), dtype=float).reshape(-1)
+            lp_num, g_num = self._probe_num_bench(bench, b_ni, xv.tolist())
+            self.assertAlmostEqual(lp_num, lp_ref, places=12)
+            self.assertTrue(np.allclose(g_num, g_ref, rtol=1e-11, atol=1e-11), (g_num, g_ref))
+
+        # 3. Nested slice potential `pt.sum((x[1:][1:] - x[:-1][:-1]) ** 2)` matches PyMC exactly.
+        def build_nested_pot(constrained: bool) -> Any:
+            kw: dict[str, Any] = {"default_transform": None} if constrained else {}
+            with pm.Model(coords={"T": range(6)}) as m:
+                x = pm.Normal("x", 0.0, 1.0, dims="T", **kw)
+                pm.Potential("rw2", -0.5 * pt.sum((x[1:][1:] - x[:-1][:-1]) ** 2))
+            return m
+
+        m_np = build_nested_pot(False)
+        m_np_ref = build_nested_pot(True)
+        src_np = self.num(m_np)
+        self.assertNotIn("T_s5", src_np)
+        if bench is not None:
+            b_np = from_pymc(m_np, name="nested_slice_pot")
+            xv = np.array([0.1, -0.4, 1.7, -0.9, 0.3, 0.8])
+            lp_ref = float(m_np_ref.compile_logp(jacobian=False)({"x": xv}))
+            g_ref = np.asarray(m_np_ref.compile_dlogp(jacobian=False)({"x": xv}), dtype=float).reshape(-1)
+            lp_num, g_num = self._probe_num_bench(bench, b_np, xv.tolist())
+            self.assertAlmostEqual(lp_num, lp_ref, places=12)
+            self.assertTrue(np.allclose(g_num, g_ref, rtol=1e-11, atol=1e-11), (g_num, g_ref))
+
+        # 4. 2D interleaved nested slices `M[1:, :][:, 2:][1:, :][0, 0]` -> `M[2, 2]`.
+        with pm.Model(coords={"R": range(5), "C": range(5)}) as m_2d:
+            M = pm.Normal("M", 0.0, 1.0, dims=("R", "C"))
+            pm.Potential("p2d", -0.5 * (M[1:, :][:, 2:][1:, :][0, 0] ** 2))
+        src_2d = self.num(m_2d)
+        self.assertIn("M[2, 2]", src_2d)
+
+        # 5. Out-of-bounds and empty composed slices MUST be rejected cleanly.
+        with pm.Model(coords={"T": range(4)}) as m_oob_idx:
+            x = pm.Normal("x", 0.0, 1.0, dims="T")
+            pm.Potential("p_oob", x[1:][1:][2])
+        with self.assertRaises(IndexError):
+            from_pymc(m_oob_idx)
+
+        with pm.Model(coords={"T": range(4)}) as m_empty_slice:
+            x = pm.Normal("x", 0.0, 1.0, dims="T")
+            pm.Potential("p_empty_s", pt.sum(x[2:][2:]))
+        with self.assertRaises(NotImplementedError):
+            from_pymc(m_empty_slice)
+
+        with pm.Model(coords={"T": range(4)}) as m_neg_len:
+            x = pm.Normal("x", 0.0, 1.0, dims="T")
+            pm.Potential("p_neg_s", pt.sum(x[2:][:-2]))
+        with self.assertRaises(NotImplementedError):
+            from_pymc(m_neg_len)
+
+        # 6. Mixed scalar + slice indexing on a 2D sliced matrix validates each scalar index
+        # against its own sliced axis extent (`M[1:3, 1:3]` has shape 2x2).
+        with pm.Model(coords={"R": range(5), "C": range(5)}) as m_mixed_oob_row:
+            M = pm.Normal("M", 0.0, 1.0, dims=("R", "C"))
+            pm.Potential("p_row_oob", pt.sum(M[1:3, 1:3][2, :]))
+        with self.assertRaises(IndexError):
+            from_pymc(m_mixed_oob_row)
+
+        with pm.Model(coords={"R": range(5), "C": range(5)}) as m_mixed_oob_col:
+            M = pm.Normal("M", 0.0, 1.0, dims=("R", "C"))
+            pm.Potential("p_col_oob", pt.sum(M[1:3, 1:3][:, 2]))
+        with self.assertRaises(IndexError):
+            from_pymc(m_mixed_oob_col)
+
+        def build_mixed_ok(constrained: bool) -> Any:
+            kw: dict[str, Any] = {"default_transform": None} if constrained else {}
+            with pm.Model(coords={"R": range(5), "C": range(5)}) as m:
+                M = pm.Normal("M", 0.0, 1.0, dims=("R", "C"), **kw)
+                pm.Potential("p_mixed_ok", -0.5 * pt.sum(M[1:3, 1:3][1, :] ** 2))
+            return m
+
+        m_mok = build_mixed_ok(False)
+        m_mok_ref = build_mixed_ok(True)
+        src_mok = self.num(m_mok)
+        self.assertIn("M[2, i + 1]", src_mok)
+        if bench is not None:
+            b_mok = from_pymc(m_mok, name="mixed_slice_ok")
+            Mv = np.arange(25, dtype=float).reshape(5, 5) * 0.1 - 1.0
+            lp_ref = float(m_mok_ref.compile_logp(jacobian=False)({"M": Mv}))
+            g_ref = np.asarray(m_mok_ref.compile_dlogp(jacobian=False)({"M": Mv}), dtype=float).reshape(-1)
+            lp_num, g_num = self._probe_num_bench(bench, b_mok, Mv.reshape(-1).tolist())
+            self.assertAlmostEqual(lp_num, lp_ref, places=12)
+            self.assertTrue(np.allclose(g_num, g_ref, rtol=1e-11, atol=1e-11), (g_num, g_ref))
+
+        # 7. PyMC 5.x / PyTensor 2.x compatibility: `erfc` + `sqrt(float32(2.0))` (from
+        # PyTensor 2.x `autocast_float(2.0)`) and `sqrt(int8(2))` inside `normal_lcdf`.
+        def build_pymc5_probit(constrained: bool) -> Any:
+            kw: dict[str, Any] = {"default_transform": None} if constrained else {}
+            with pm.Model(coords={"N": range(3)}) as m:
+                z = pm.Normal("z", 0.0, 1.0, dims="N", **kw)
+                sqrt2_f32 = pt.sqrt(pt.as_tensor(np.float32(2.0)))
+                lp = pt.switch(
+                    pt.lt(z, -1.0),
+                    pt.log(pt.erfcx(-z / sqrt2_f32) / 2.0) - pt.sqr(z) / 2.0,
+                    pt.log1p(-pt.erfc(z / sqrt2_f32) / 2.0),
+                )
+                pm.Potential("probit_pymc5", pt.sum(lp))
+            return m
+
+        m_p5 = build_pymc5_probit(False)
+        m_p5_ref = build_pymc5_probit(True)
+        src_p5 = self.num(m_p5)
+        self.assertIn("erfcx(", src_p5)
+        if bench is not None:
+            b_p5 = from_pymc(m_p5, name="pymc5_probit")
+            zv = np.array([-2.5, -0.3, 1.4])
+            lp_ref = float(m_p5_ref.compile_logp(jacobian=False)({"z": zv}))
+            g_ref = np.asarray(m_p5_ref.compile_dlogp(jacobian=False)({"z": zv}), dtype=float).reshape(-1)
+            lp_num, g_num = self._probe_num_bench(bench, b_p5, zv.tolist())
+            self.assertAlmostEqual(lp_num, lp_ref, places=12)
+            self.assertTrue(np.allclose(g_num, g_ref, rtol=1e-11, atol=1e-11), (g_num, g_ref))
+
+        # Explicit float32 cast arithmetic on int8 constants must still be rejected, while
+        # implicit narrow-int/autocast-float unary constants (`pt.sqrt(int8(2))`, `pt.sqrt(float32(2.0))`) succeed.
+        with pm.Model() as m_explicit_f32:
+            z = pm.Normal("z", 0.0, 1.0)
+            ratio = pt.cast(pt.as_tensor_variable(np.int8(1)), "float32") / pt.cast(
+                pt.as_tensor_variable(np.int8(3)), "float32"
+            )
+            pm.Potential("p_f32", z * ratio)
+        with self.assertRaisesRegex(NotImplementedError, "float32"):
+            from_pymc(m_explicit_f32)
+
+        with pm.Model() as m_explicit_unary_cast:
+            z = pm.Normal("z", 0.0, 1.0)
+            pm.Potential("p_f32_u", z * pt.sqrt(pt.cast(pt.as_tensor_variable(np.int8(2)), "float32")))
+        with self.assertRaisesRegex(NotImplementedError, "float32"):
+            from_pymc(m_explicit_unary_cast)
+
+        with pm.Model() as m_implicit_i8:
+            z = pm.Normal("z", 0.0, 1.0)
+            pm.Potential("p_i8", z * pt.sqrt(pt.as_tensor_variable(np.int8(2))))
+        self.num(m_implicit_i8)
 
 
 if __name__ == "__main__":

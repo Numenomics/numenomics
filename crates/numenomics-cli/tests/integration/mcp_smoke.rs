@@ -235,7 +235,7 @@ fn mcp_tool_search_and_deferred_dispatch() {
         caps["compiler"]["passes"].as_array().expect("passes").len(),
         7
     );
-    assert_eq!(caps["distributions"].as_array().expect("dists").len(), 52);
+    assert_eq!(caps["distributions"].as_array().expect("dists").len(), 53);
     assert_eq!(caps["importers"], json!(["stan", "brms"]));
     assert!(caps["next"].is_string());
 }

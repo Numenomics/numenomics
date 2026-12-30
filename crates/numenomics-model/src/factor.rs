@@ -131,6 +131,8 @@ pub enum DistFamily {
     OrderedAcat,
     /// `wiener(alpha, tau, beta, delta)` upper-boundary Wiener first-passage time on `(tau, +∞)`
     Wiener,
+    /// `pareto(m, alpha)` Type-I Pareto on `(m, +∞)` with scale/minimum `m > 0` and shape `alpha > 0`
+    Pareto,
 }
 
 impl DistFamily {
@@ -190,6 +192,7 @@ impl DistFamily {
             Self::OrderedCratio => "ordered_cratio",
             Self::OrderedAcat => "ordered_acat",
             Self::Wiener => "wiener",
+            Self::Pareto => "pareto",
         }
     }
 
@@ -249,6 +252,7 @@ impl DistFamily {
             "ordered_cratio" => Some(Self::OrderedCratio),
             "ordered_acat" => Some(Self::OrderedAcat),
             "wiener" => Some(Self::Wiener),
+            "pareto" => Some(Self::Pareto),
             _ => None,
         }
     }
@@ -299,7 +303,8 @@ impl DistFamily {
             | Self::VonMises
             | Self::OrderedSratio
             | Self::OrderedCratio
-            | Self::OrderedAcat => 2,
+            | Self::OrderedAcat
+            | Self::Pareto => 2,
             Self::StudentT
             | Self::BetaBinomial
             | Self::BetaBinomialLogit
@@ -410,6 +415,7 @@ impl DistFamily {
             Self::OrderedCratio => 49,
             Self::OrderedAcat => 50,
             Self::Wiener => 51,
+            Self::Pareto => 52,
         };
         enc.write_tag(tag);
     }

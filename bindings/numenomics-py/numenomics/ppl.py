@@ -317,6 +317,10 @@ def Uniform(lo: Any, hi: Any) -> Dist:
     return Dist("uniform", (lo, hi))
 
 
+def Pareto(m: Any, alpha: Any) -> Dist:
+    return Dist("pareto", (m, alpha))
+
+
 def BernoulliLogit(eta: Any) -> Dist:
     return Dist("bernoulli_logit", (eta,))
 
@@ -464,6 +468,13 @@ class ModelBuilder:
 
     def observe(self, value: Any, dist: Dist) -> None:
         self._stack[-1].append(f"observe {_fmt_num(value)} ~ {dist.render()}")
+
+    def potential(self, scope: tuple[str, ...] | list[str], expr: Any) -> None:
+        if scope:
+            vars_str = ", ".join(str(v) for v in scope)
+            self._stack[-1].append(f"potential({vars_str}) += {_fmt_num(expr)}")
+        else:
+            self._stack[-1].append(f"potential() += {_fmt_num(expr)}")
 
     def emit(self, name: str, expr: Any) -> None:
         self._stack[-1].append(f"emit {name} = {_fmt_num(expr)}")

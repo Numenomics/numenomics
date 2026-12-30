@@ -71,6 +71,7 @@ const fn has_strictly_positive_support(family: DistFamily) -> bool {
             | DistFamily::Weibull
             | DistFamily::Frechet
             | DistFamily::Gompertz
+            | DistFamily::Pareto
     )
 }
 
@@ -217,6 +218,17 @@ pub(crate) fn sample_dist_checked(
         }
         DistFamily::LogNormal => {
             vec![(finite(0, "location")? + positive(1, "scale")? * rng.normal_f64()).exp()]
+        }
+        DistFamily::Pareto => {
+            let (m, alpha) = (positive(0, "scale")?, positive(1, "shape")?);
+            let u = rng.uniform_f64();
+            let x = m * (-u.ln() / alpha).exp();
+            if !x.is_finite() || x <= m {
+                return Err(SampleError::Numerical(format!(
+                    "`pareto` drew boundary value {x} (outside open ({m}, +inf))"
+                )));
+            }
+            vec![x]
         }
         DistFamily::Bernoulli => vec![sample_binomial(1.0, probability(0)?, rng)],
         DistFamily::BernoulliLogit => {
@@ -1443,6 +1455,48 @@ mod tests {
                 SourceSpan::SYNTHETIC,
             ),
             InversionResult::Unreachable
+        );
+    }
+
+    #[test]
+    fn pareto_draws_respect_open_support_and_exact_moments() {
+        assert!(draw(DistFamily::Pareto, &[0.0, 2.0]).is_err());
+        assert!(draw(DistFamily::Pareto, &[1.0, 0.0]).is_err());
+        assert!(draw(DistFamily::Pareto, &[-1.0, 2.0]).is_err());
+
+        let m = 2.5_f64;
+        let alpha = 3.5_f64;
+        let mut rng = Substream::new(365, PhaseDomain::Production, 0, 0);
+        let args = [
+            Tensor::scalar(Scalar::Real(m)),
+            Tensor::scalar(Scalar::Real(alpha)),
+        ];
+        let n = 20_000_u32;
+        let mut samples = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let x = sample_dist(
+                DistFamily::Pareto,
+                &args,
+                None,
+                &mut rng,
+                SourceSpan::SYNTHETIC,
+            )
+            .expect("pareto draw")[0];
+            assert!(x.is_finite() && x > m, "draw out of open ({m}, +inf): {x}");
+            samples.push(x);
+        }
+        let mean = samples.iter().sum::<f64>() / f64::from(n);
+        let expected_mean = alpha * m / (alpha - 1.0);
+        assert!(
+            (mean - expected_mean).abs() < 0.05,
+            "pareto mean={mean} expected={expected_mean}"
+        );
+        samples.sort_by(f64::total_cmp);
+        let median = samples[(n / 2) as usize];
+        let expected_median = m * 2.0_f64.powf(1.0 / alpha);
+        assert!(
+            (median - expected_median).abs() < 0.04,
+            "pareto median={median} expected={expected_median}"
         );
     }
 }

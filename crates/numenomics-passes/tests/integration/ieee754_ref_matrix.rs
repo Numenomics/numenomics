@@ -365,9 +365,9 @@ fn unary_map_ops_ref_vs_compiled_edge_matrix() {
         let plan_raw = compile_black_box(&model).expect("plan_raw");
         let bound = BoundData::new();
         let Ok(post_opt) = ReducedPosterior::bind(plan_opt, &bound) else {
-            // Explicitly unsupported in CompiledDensity lowering (e.g. Erfcx, LogBesselI0).
+            // Explicitly unsupported in CompiledDensity lowering (e.g. LogBesselI0).
             assert!(
-                matches!(op, MapOp::Erfcx | MapOp::LogBesselI0),
+                matches!(op, MapOp::LogBesselI0),
                 "unexpected bind failure for {op:?}"
             );
             continue;
@@ -661,5 +661,171 @@ fn log_mix_subnormal_weight_no_cancellation_regression() {
             (cv - expected).abs() <= 1e-10 * expected.abs(),
             "compiled log_mix({p:e}, {a}, {b})={cv:e} vs expected={expected:e}"
         );
+    }
+}
+
+#[test]
+fn erfcx_compiled_grad_and_hvp_exact_across_origin_and_tails() {
+    let model = build_unary_model(MapOp::Erfcx);
+    let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+    let post = ReducedPosterior::bind(plan, &BoundData::new()).expect("bind");
+    let mut ev = post.evaluator();
+    let mut rsc = ReducedScratch::default();
+    let inv_sqrt_pi = std::f64::consts::FRAC_2_SQRT_PI * 0.5;
+
+    let asym_pos = |x: f64| -> (f64, f64, f64) {
+        let inv_2x2 = 1.0 / (2.0 * x * x);
+        let mut s_f = 0.0;
+        let mut s_d1 = 0.0;
+        let mut s_d2 = 0.0;
+        let mut dfact_prev = 1.0; // (2k - 1)!! with (-1)!! = 1
+        let mut pow = 1.0;
+        for k in 0..12_u32 {
+            let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+            let dfact_cur = dfact_prev * f64::from(2 * k + 1); // (2k + 1)!!
+            s_f += sign * dfact_prev * pow;
+            s_d1 += sign * dfact_cur * pow;
+            s_d2 += sign * f64::from(k + 1) * dfact_cur * pow;
+            dfact_prev = dfact_cur;
+            pow *= inv_2x2;
+        }
+        (
+            inv_sqrt_pi * s_f / x,
+            -inv_sqrt_pi * s_d1 / (x * x),
+            2.0 * inv_sqrt_pi * s_d2 / (x * x * x),
+        )
+    };
+
+    let f_neg20 = numenomics_core::special::erfcx(-20.0);
+    let d1_neg20 = -40.0 * f_neg20 - std::f64::consts::FRAC_2_SQRT_PI;
+    let d2_neg20 = 2.0 * f_neg20 - 40.0 * d1_neg20;
+    let (f_pos20, d1_pos20, d2_pos20) = asym_pos(20.0);
+    let (f_pos100, d1_pos100, d2_pos100) = asym_pos(100.0);
+
+    let cases = [
+        (0.0_f64, 1.0_f64, -std::f64::consts::FRAC_2_SQRT_PI, 2.0_f64),
+        (-20.0, f_neg20, d1_neg20, d2_neg20),
+        (20.0, f_pos20, d1_pos20, d2_pos20),
+        (100.0, f_pos100, d1_pos100, d2_pos100),
+    ];
+
+    for (x, exp_val, exp_g, exp_h) in cases {
+        let mut grad = [0.0_f64];
+        let mut hvp = [0.0_f64];
+        let Outcome::Finite(val) = ev.value_grad(&[x], &mut grad) else {
+            panic!("expected Finite value_grad at x={x}");
+        };
+        let Some(Outcome::Finite(val_h)) = post.eval_hvp(&[x], &[1.0], &mut hvp, &mut rsc) else {
+            panic!("expected Finite eval_hvp at x={x}");
+        };
+        assert!(val.is_finite() && val_h.is_finite(), "non-finite at x={x}");
+        assert!(
+            (val - exp_val).abs() <= 1e-12 * exp_val.abs().max(1.0),
+            "erfcx({x}) val={val:e} expected={exp_val:e}"
+        );
+        assert!(
+            (grad[0] - exp_g).abs() <= 1e-11 * exp_g.abs().max(1.0),
+            "erfcx'({x}) grad={:e} expected={exp_g:e}",
+            grad[0]
+        );
+        assert!(
+            (hvp[0] - exp_h).abs() <= 1e-10 * exp_h.abs().max(1.0),
+            "erfcx''({x}) hvp={:e} expected={exp_h:e}",
+            hvp[0]
+        );
+    }
+}
+
+#[test]
+fn pareto_censoring_and_truncation_clamp_at_lower_bound_m() {
+    use numenomics_syntax::{ModuleRegistry, lower_file, parse_file};
+
+    let cases: [(&str, Option<f64>); 9] = [
+        // Right censoring: lo <= m gives log S(lo) = 0.0; lo > m gives alpha*(ln m - ln lo)
+        (
+            "model m() { a: positive ~ exponential(1)\n observe 1.0 ~ pareto(2.0, 3.0) | cens(1.0, _) }",
+            Some(0.0),
+        ),
+        (
+            "model m() { a: positive ~ exponential(1)\n observe 2.0 ~ pareto(2.0, 3.0) | cens(2.0, _) }",
+            Some(0.0),
+        ),
+        (
+            "model m() { a: positive ~ exponential(1)\n observe 4.0 ~ pareto(2.0, 3.0) | cens(4.0, _) }",
+            Some(3.0 * (2.0_f64.ln() - 4.0_f64.ln())),
+        ),
+        // Left censoring: hi <= m is OutsideSupport; hi > m gives log(1 - (m/hi)^alpha)
+        (
+            "model m() { a: positive ~ exponential(1)\n observe 1.0 ~ pareto(2.0, 3.0) | cens(_, 1.0) }",
+            None,
+        ),
+        (
+            "model m() { a: positive ~ exponential(1)\n observe 2.0 ~ pareto(2.0, 3.0) | cens(_, 2.0) }",
+            None,
+        ),
+        (
+            "model m() { a: positive ~ exponential(1)\n observe 4.0 ~ pareto(2.0, 3.0) | cens(_, 4.0) }",
+            Some((1.0 - (2.0_f64 / 4.0).powf(3.0)).ln()),
+        ),
+        // Interval censoring crossing m (lo < m < hi) gives log F(hi) without NaN;
+        // interval entirely below m (hi <= m) gives OutsideSupport; interval above m gives log(S(lo) - S(hi))
+        (
+            "model m() { a: positive ~ exponential(1)\n observe 3.0 ~ pareto(2.0, 3.0) | cens(1.0, 4.0) }",
+            Some((1.0 - (2.0_f64 / 4.0).powf(3.0)).ln()),
+        ),
+        (
+            "model m() { a: positive ~ exponential(1)\n observe 1.5 ~ pareto(2.0, 3.0) | cens(0.5, 2.0) }",
+            None,
+        ),
+        (
+            "model m() { a: positive ~ exponential(1)\n observe 4.0 ~ pareto(2.0, 3.0) | trunc(1.0, 5.0) }",
+            Some(
+                3.0_f64.ln() + 3.0 * 2.0_f64.ln()
+                    - 4.0 * 4.0_f64.ln()
+                    - (1.0 - (2.0_f64 / 5.0).powf(3.0)).ln(),
+            ),
+        ),
+    ];
+
+    for (idx, (src, expected_obs)) in cases.iter().enumerate() {
+        let ast = parse_file(src, numenomics_model::FileId(0)).expect("parse");
+        let model = lower_file(&ast, &ModuleRegistry::new(), None).expect("lower");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("plan");
+        let post = ReducedPosterior::bind(plan, &BoundData::new()).expect("bind");
+        let mut ev = post.evaluator();
+        let mut grad = [0.0_f64];
+        // Evaluate at a = 1.0 (u = 0.0 -> log_jac = 0.0, prior = -1.0)
+        let ref_out = RefInterpreter::new(&model).eval_log_density(
+            &DataEnv::new(),
+            &ParamEnv {
+                reals: BTreeMap::from([("a".to_owned(), vec![1.0])]),
+                discrete: BTreeMap::new(),
+            },
+        );
+        let comp_out = ev.value_grad(&[0.0], &mut grad);
+        if let Some(obs_lp) = expected_obs {
+            let want = -1.0 + obs_lp;
+            let Outcome::Finite(rv) = ref_out else {
+                panic!("case {idx}: expected Finite ref, got {ref_out:?}");
+            };
+            let Outcome::Finite(cv) = comp_out else {
+                panic!("case {idx}: expected Finite compiled, got {comp_out:?}");
+            };
+            assert!(
+                (rv - want).abs() <= 1e-12,
+                "case {idx}: ref={rv} want={want}"
+            );
+            assert!(
+                (cv - want).abs() <= 1e-12,
+                "case {idx}: compiled={cv} want={want}"
+            );
+            assert!(
+                (cv - rv).abs() <= 1e-12,
+                "case {idx}: compiled={cv} != ref={rv}"
+            );
+        } else {
+            assert_eq!(ref_out, Outcome::OutsideSupport, "case {idx} ref");
+            assert_eq!(comp_out, Outcome::OutsideSupport, "case {idx} compiled");
+        }
     }
 }
