@@ -1275,12 +1275,14 @@ fn smc_systematic_resample_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (aid >= params.n_ancestors) {
         return;
     }
-    let u = (params.u0 + f32(aid)) / f32(params.n_ancestors);
+    // Clamp below 1.0f in binary32 and require strict `u < cdf[idx]` (advance while
+    // `cdf[mid] <= u`) so `u == 0.0` or trailing `-inf` slots can never be selected (#333).
+    let u = min((params.u0 + f32(aid)) / f32(params.n_ancestors), 0.99999994f);
     var lo: u32 = 0u;
     var hi: u32 = params.n_particles - 1u;
     while (lo < hi) {
         let mid = (lo + hi) >> 1u;
-        if (cdf[mid] < u) {
+        if (cdf[mid] <= u) {
             lo = mid + 1u;
         } else {
             hi = mid;
@@ -1366,21 +1368,30 @@ fn batched_block_csir_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // 3. Categorical transition resampling over all K candidates.
+    //    Track `last_finite` and require strict `threshold < acc` only on finite positive-weight
+    //    slots so `u == 0.0` or CDF rounding can never select a `-inf` candidate (#333).
     var chosen: u32 = 0u;
     if (sum_w > 0.0f) {
         let threshold = uniform_draws[bid] * sum_w;
         var acc: f32 = 0.0f;
-        chosen = k_count - 1u;
+        var last_finite: u32 = 0u;
         var picked: bool = false;
         for (var k: u32 = 0u; k < k_count; k = k + 1u) {
             let lw = log_weights[base + k];
             if (lw >= neg_max_f32) {
-                acc = acc + exp(lw - max_lw);
+                let w = exp(lw - max_lw);
+                if (w > 0.0f) {
+                    last_finite = k;
+                    acc = acc + w;
+                    if (!picked && threshold < acc) {
+                        chosen = k;
+                        picked = true;
+                    }
+                }
             }
-            if (!picked && acc >= threshold) {
-                chosen = k;
-                picked = true;
-            }
+        }
+        if (!picked) {
+            chosen = last_finite;
         }
     }
     out_selected_idx[bid] = chosen;
@@ -1500,29 +1511,14 @@ pub fn validate_vnext_wgsl_shaders() -> Result<WgslValidationReport, GpuError> {
 
     #[cfg(feature = "vulkan")]
     {
-        if let Some((adapter_name, device, _queue)) = get_or_init_vulkan_soa_device() {
-            compile_and_verify_wgsl(
-                device,
-                "vnext-chees-hmc-soa",
-                PERSISTENT_CHEES_HMC_SOA_WGSL,
-                &["persistent_chees_hmc_soa"],
-            );
-            compile_and_verify_wgsl(
-                device,
-                "vnext-smc-soa",
-                WASTE_FREE_TEMPERED_SMC_SOA_WGSL,
-                &["smc_log_weights_soa", "smc_systematic_resample_soa"],
-            );
-            compile_and_verify_wgsl(
-                device,
-                "vnext-block-csir-soa",
-                BATCHED_BLOCK_CSIR_SOA_WGSL,
-                &["batched_block_csir_soa"],
-            );
+        if let Some(runtime) = get_or_init_vulkan_soa_runtime() {
+            let _ = runtime.chees_hmc();
+            let _ = runtime.smc();
+            let _ = runtime.block_csir();
             return Ok(WgslValidationReport {
                 static_checks_passed: true,
                 wgpu_compiled: true,
-                adapter_name: adapter_name.clone(),
+                adapter_name: runtime.ctx.adapter_info().name.clone(),
                 entry_points,
             });
         }
@@ -1537,136 +1533,489 @@ pub fn validate_vnext_wgsl_shaders() -> Result<WgslValidationReport, GpuError> {
 }
 
 #[cfg(feature = "vulkan")]
-fn compile_and_verify_wgsl(device: &wgpu::Device, label: &str, src: &str, entry_points: &[&str]) {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(src.into()),
-    });
-    for &ep in entry_points {
-        let _pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(ep),
-            layout: None,
-            module: &module,
-            entry_point: Some(ep),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-    }
+const VULKAN_SOA_SCRATCH_SLOTS: usize = 8;
+
+#[cfg(feature = "vulkan")]
+struct SizedGpuBuffer {
+    buffer: wgpu::Buffer,
+    capacity: u64,
 }
 
 #[cfg(feature = "vulkan")]
-fn get_or_init_vulkan_soa_device() -> Option<&'static (String, wgpu::Device, wgpu::Queue)> {
-    static DEVICE: std::sync::OnceLock<Option<(String, wgpu::Device, wgpu::Queue)>> =
-        std::sync::OnceLock::new();
-    DEVICE
-        .get_or_init(|| try_create_any_vulkan_device().ok())
-        .as_ref()
-}
-
-#[cfg(feature = "vulkan")]
-fn try_create_any_vulkan_device() -> Result<(String, wgpu::Device, wgpu::Queue), GpuError> {
-    use std::future::Future;
-    use std::pin::pin;
-    use std::sync::{Arc, Condvar, Mutex};
-    use std::task::{Context, Poll, Wake, Waker};
-
-    struct SimpleWaker {
-        lock: Mutex<bool>,
-        cv: Condvar,
-    }
-    impl Wake for SimpleWaker {
-        fn wake(self: Arc<Self>) {
-            if let Ok(mut ready) = self.lock.lock() {
-                *ready = true;
-                self.cv.notify_one();
-            }
-        }
-    }
-    fn block_on<F: Future>(fut: F) -> F::Output {
-        let state = Arc::new(SimpleWaker {
-            lock: Mutex::new(false),
-            cv: Condvar::new(),
-        });
-        let waker = Waker::from(Arc::clone(&state));
-        let mut cx = Context::from_waker(&waker);
-        let mut fut = pin!(fut);
-        loop {
-            if let Poll::Ready(val) = fut.as_mut().poll(&mut cx) {
-                return val;
-            }
-            if let Ok(mut ready) = state.lock.lock() {
-                while !*ready {
-                    ready = match state.cv.wait(ready) {
-                        Ok(g) => g,
-                        Err(e) => e.into_inner(),
-                    };
-                }
-                *ready = false;
-            }
-        }
-    }
-
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN,
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    });
-    let adapters = block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
-    let adapter = adapters
-        .into_iter()
-        .next()
-        .ok_or_else(|| GpuError::VulkanUnavailable {
-            message: "no Vulkan adapter available".to_owned(),
-        })?;
-    let name = adapter.get_info().name;
-    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("numenomics-cascade-soa-compute"),
-        required_features: wgpu::Features::empty(),
-        required_limits: wgpu::Limits::default(),
-        ..wgpu::DeviceDescriptor::default()
-    }))
-    .map_err(|e| GpuError::VulkanComputeError {
-        message: format!("request_device failed: {e}"),
-    })?;
-    Ok((name, device, queue))
-}
-
-#[cfg(feature = "vulkan")]
-fn create_buffer_with_bytes(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+fn require_gpu_buffer<'a>(
+    slot: Option<&'a SizedGpuBuffer>,
     label: &str,
-    bytes: &[u8],
+) -> Result<&'a wgpu::Buffer, GpuError> {
+    slot.map(|b| &b.buffer)
+        .ok_or_else(|| GpuError::VulkanComputeError {
+            message: format!("{label} buffer uninitialized"),
+        })
+}
+
+#[cfg(feature = "vulkan")]
+fn ensure_gpu_buffer(
+    slot: &mut Option<SizedGpuBuffer>,
+    device: &wgpu::Device,
+    label: &str,
+    min_bytes: u64,
+    max_bytes: u64,
     usage: wgpu::BufferUsages,
-) -> wgpu::Buffer {
-    let size = (bytes.len().max(4) as u64).next_multiple_of(4);
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size,
-        usage: usage | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    if !bytes.is_empty() {
-        queue.write_buffer(&buf, 0, bytes);
+) -> Result<bool, GpuError> {
+    let required = min_bytes.max(4).next_multiple_of(4);
+    if required > max_bytes {
+        return Err(GpuError::InvalidLaunchShape(format!(
+            "{label} buffer size {required} bytes exceeds device limit ({max_bytes} bytes)"
+        )));
     }
-    buf
+    let needs_alloc = slot.as_ref().is_none_or(|b| b.capacity < required);
+    if needs_alloc {
+        let prev_cap = slot.as_ref().map_or(0, |b| b.capacity);
+        let grown = required
+            .max(prev_cap.saturating_mul(2))
+            .min(max_bytes)
+            .max(16)
+            .next_multiple_of(4);
+        let capacity = if grown > max_bytes { required } else { grown };
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: capacity,
+            usage,
+            mapped_at_creation: false,
+        });
+        *slot = Some(SizedGpuBuffer { buffer, capacity });
+    }
+    Ok(needs_alloc)
 }
 
 #[cfg(feature = "vulkan")]
-fn f32_slice_as_bytes(slice: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(core::mem::size_of_val(slice));
-    for &v in slice {
-        out.extend_from_slice(&v.to_ne_bytes());
-    }
-    out
+#[derive(Default)]
+struct CheesHmcGpuScratchSlot {
+    params_buf: Option<SizedGpuBuffer>,
+    q_buf: Option<SizedGpuBuffer>,
+    p_buf: Option<SizedGpuBuffer>,
+    mean_buf: Option<SizedGpuBuffer>,
+    inv_var_buf: Option<SizedGpuBuffer>,
+    inv_mass_buf: Option<SizedGpuBuffer>,
+    accept_buf: Option<SizedGpuBuffer>,
+    q_prop_buf: Option<SizedGpuBuffer>,
+    p_prop_buf: Option<SizedGpuBuffer>,
+    q_staging: Option<SizedGpuBuffer>,
+    p_staging: Option<SizedGpuBuffer>,
+    accept_staging: Option<SizedGpuBuffer>,
+    bind_group: Option<wgpu::BindGroup>,
+    q_host: Vec<f32>,
+    p_host: Vec<f32>,
+    mean_host: Vec<f32>,
+    inv_var_host: Vec<f32>,
+    inv_mass_host: Vec<f32>,
+    accept_host: Vec<u32>,
+    alloc_count: usize,
 }
 
 #[cfg(feature = "vulkan")]
-fn u32_slice_as_bytes(slice: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(core::mem::size_of_val(slice));
-    for &v in slice {
-        out.extend_from_slice(&v.to_ne_bytes());
+impl CheesHmcGpuScratchSlot {
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn ensure_buffers(
+        &mut self,
+        device: &wgpu::Device,
+        limits: crate::device::VulkanDeviceLimits,
+        q_bytes: u64,
+        p_bytes: u64,
+        dim_bytes: u64,
+        accept_bytes: u64,
+    ) -> Result<(), GpuError> {
+        let max_storage = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
+        let max_buf = limits.max_buffer_size;
+
+        let mut bound_reallocated = false;
+
+        let mut grow_bound = |slot: &mut Option<SizedGpuBuffer>,
+                              label: &str,
+                              min_bytes: u64,
+                              max_bytes: u64,
+                              usage: wgpu::BufferUsages|
+         -> Result<(), GpuError> {
+            if ensure_gpu_buffer(slot, device, label, min_bytes, max_bytes, usage)? {
+                bound_reallocated = true;
+                self.alloc_count += 1;
+            }
+            Ok(())
+        };
+
+        grow_bound(
+            &mut self.params_buf,
+            "hmc-params",
+            64,
+            max_buf,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        )?;
+        grow_bound(
+            &mut self.q_buf,
+            "hmc-q-soa",
+            q_bytes,
+            max_storage,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        )?;
+        grow_bound(
+            &mut self.p_buf,
+            "hmc-p-soa",
+            p_bytes,
+            max_storage,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        )?;
+        grow_bound(
+            &mut self.mean_buf,
+            "hmc-target-mean",
+            dim_bytes,
+            max_storage,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        )?;
+        grow_bound(
+            &mut self.inv_var_buf,
+            "hmc-target-inv-var",
+            dim_bytes,
+            max_storage,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        )?;
+        grow_bound(
+            &mut self.inv_mass_buf,
+            "hmc-inv-mass",
+            dim_bytes,
+            max_storage,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        )?;
+        grow_bound(
+            &mut self.accept_buf,
+            "hmc-accept-counts",
+            accept_bytes,
+            max_storage,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        )?;
+        grow_bound(
+            &mut self.q_prop_buf,
+            "hmc-q-prop-soa",
+            q_bytes,
+            max_storage,
+            wgpu::BufferUsages::STORAGE,
+        )?;
+        grow_bound(
+            &mut self.p_prop_buf,
+            "hmc-p-prop-soa",
+            p_bytes,
+            max_storage,
+            wgpu::BufferUsages::STORAGE,
+        )?;
+
+        if ensure_gpu_buffer(
+            &mut self.q_staging,
+            device,
+            "hmc-q-staging",
+            q_bytes,
+            max_buf,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        )? {
+            self.alloc_count += 1;
+        }
+        if ensure_gpu_buffer(
+            &mut self.p_staging,
+            device,
+            "hmc-p-staging",
+            p_bytes,
+            max_buf,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        )? {
+            self.alloc_count += 1;
+        }
+        if ensure_gpu_buffer(
+            &mut self.accept_staging,
+            device,
+            "hmc-accept-staging",
+            accept_bytes,
+            max_buf,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        )? {
+            self.alloc_count += 1;
+        }
+
+        if bound_reallocated {
+            self.bind_group = None;
+        }
+        Ok(())
     }
-    out
+}
+
+#[cfg(feature = "vulkan")]
+#[derive(Default)]
+struct BlockCsirGpuScratchSlot {
+    params_buf: Option<SizedGpuBuffer>,
+    prop_buf: Option<SizedGpuBuffer>,
+    lw_buf: Option<SizedGpuBuffer>,
+    u_buf: Option<SizedGpuBuffer>,
+    out_log_z: Option<SizedGpuBuffer>,
+    out_sel: Option<SizedGpuBuffer>,
+    out_rb: Option<SizedGpuBuffer>,
+    st_log_z: Option<SizedGpuBuffer>,
+    st_sel: Option<SizedGpuBuffer>,
+    st_rb: Option<SizedGpuBuffer>,
+    bind_group: Option<wgpu::BindGroup>,
+    prop_host: Vec<f32>,
+    lw_host: Vec<f32>,
+    u_host: Vec<f32>,
+    alloc_count: usize,
+}
+
+#[cfg(feature = "vulkan")]
+impl BlockCsirGpuScratchSlot {
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_buffers(
+        &mut self,
+        device: &wgpu::Device,
+        limits: crate::device::VulkanDeviceLimits,
+        prop_bytes: u64,
+        lw_bytes: u64,
+        u_bytes: u64,
+        log_z_bytes: u64,
+        sel_bytes: u64,
+        rb_bytes: u64,
+    ) -> Result<(), GpuError> {
+        let max_storage = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
+        let max_buf = limits.max_buffer_size;
+
+        let mut bound_reallocated = false;
+        let mut grow_bound = |slot: &mut Option<SizedGpuBuffer>,
+                              label: &str,
+                              min_bytes: u64,
+                              max_bytes: u64,
+                              usage: wgpu::BufferUsages|
+         -> Result<(), GpuError> {
+            if ensure_gpu_buffer(slot, device, label, min_bytes, max_bytes, usage)? {
+                bound_reallocated = true;
+                self.alloc_count += 1;
+            }
+            Ok(())
+        };
+
+        grow_bound(
+            &mut self.params_buf,
+            "csir-params",
+            32,
+            max_buf,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        )?;
+        grow_bound(
+            &mut self.prop_buf,
+            "csir-proposals",
+            prop_bytes,
+            max_storage,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        )?;
+        grow_bound(
+            &mut self.lw_buf,
+            "csir-log-weights",
+            lw_bytes,
+            max_storage,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        )?;
+        grow_bound(
+            &mut self.u_buf,
+            "csir-uniforms",
+            u_bytes,
+            max_storage,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        )?;
+        grow_bound(
+            &mut self.out_log_z,
+            "csir-out-log-z",
+            log_z_bytes,
+            max_storage,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        )?;
+        grow_bound(
+            &mut self.out_sel,
+            "csir-out-sel",
+            sel_bytes,
+            max_storage,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        )?;
+        grow_bound(
+            &mut self.out_rb,
+            "csir-out-rb",
+            rb_bytes,
+            max_storage,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        )?;
+
+        if ensure_gpu_buffer(
+            &mut self.st_log_z,
+            device,
+            "csir-st-log-z",
+            log_z_bytes,
+            max_buf,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        )? {
+            self.alloc_count += 1;
+        }
+        if ensure_gpu_buffer(
+            &mut self.st_sel,
+            device,
+            "csir-st-sel",
+            sel_bytes,
+            max_buf,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        )? {
+            self.alloc_count += 1;
+        }
+        if ensure_gpu_buffer(
+            &mut self.st_rb,
+            device,
+            "csir-st-rb",
+            rb_bytes,
+            max_buf,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        )? {
+            self.alloc_count += 1;
+        }
+
+        if bound_reallocated {
+            self.bind_group = None;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "vulkan")]
+struct VulkanCheesHmcKernel {
+    pipeline: wgpu::ComputePipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    scratch_pool: ScratchSlotPool<CheesHmcGpuScratchSlot>,
+}
+
+#[cfg(feature = "vulkan")]
+struct VulkanSmcKernel {
+    _log_weights_pipeline: wgpu::ComputePipeline,
+    _log_weights_layout: wgpu::BindGroupLayout,
+    _resample_pipeline: wgpu::ComputePipeline,
+    _resample_layout: wgpu::BindGroupLayout,
+}
+
+#[cfg(feature = "vulkan")]
+struct VulkanBlockCsirKernel {
+    pipeline: wgpu::ComputePipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    scratch_pool: ScratchSlotPool<BlockCsirGpuScratchSlot>,
+}
+
+/// Process-wide SoA Vulkan compute runtime bound to the shared discrete-GPU-ranked
+/// [`crate::device::vulkan::VulkanComputeContext`], caching each compiled WGSL
+/// `ComputePipeline` + `BindGroupLayout` in its own `OnceLock` and pooling reusable
+/// GPU storage/staging buffers via [`ScratchSlotPool`].
+#[cfg(feature = "vulkan")]
+struct VulkanSoaRuntime {
+    ctx: std::sync::Arc<crate::device::vulkan::VulkanComputeContext>,
+    chees_hmc: std::sync::OnceLock<VulkanCheesHmcKernel>,
+    smc: std::sync::OnceLock<VulkanSmcKernel>,
+    block_csir: std::sync::OnceLock<VulkanBlockCsirKernel>,
+}
+
+#[cfg(feature = "vulkan")]
+impl VulkanSoaRuntime {
+    fn chees_hmc(&self) -> &VulkanCheesHmcKernel {
+        self.chees_hmc.get_or_init(|| {
+            let (pipeline, bind_group_layout) = crate::device::vulkan::compile_pipeline(
+                self.ctx.device(),
+                "vnext-chees-hmc-soa",
+                "vnext-chees-hmc-soa-pipeline",
+                PERSISTENT_CHEES_HMC_SOA_WGSL,
+                "persistent_chees_hmc_soa",
+            );
+            VulkanCheesHmcKernel {
+                pipeline,
+                bind_group_layout,
+                scratch_pool: ScratchSlotPool::new(VULKAN_SOA_SCRATCH_SLOTS, |_| {
+                    CheesHmcGpuScratchSlot::default()
+                }),
+            }
+        })
+    }
+
+    fn smc(&self) -> &VulkanSmcKernel {
+        self.smc.get_or_init(|| {
+            let device = self.ctx.device();
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("vnext-smc-soa"),
+                source: wgpu::ShaderSource::Wgsl(WASTE_FREE_TEMPERED_SMC_SOA_WGSL.into()),
+            });
+            let log_weights_pipeline =
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("vnext-smc-log-weights-soa-pipeline"),
+                    layout: None,
+                    module: &module,
+                    entry_point: Some("smc_log_weights_soa"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                });
+            let log_weights_layout = log_weights_pipeline.get_bind_group_layout(0);
+            let resample_pipeline =
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("vnext-smc-resample-soa-pipeline"),
+                    layout: None,
+                    module: &module,
+                    entry_point: Some("smc_systematic_resample_soa"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    cache: None,
+                });
+            let resample_layout = resample_pipeline.get_bind_group_layout(0);
+            VulkanSmcKernel {
+                _log_weights_pipeline: log_weights_pipeline,
+                _log_weights_layout: log_weights_layout,
+                _resample_pipeline: resample_pipeline,
+                _resample_layout: resample_layout,
+            }
+        })
+    }
+
+    fn block_csir(&self) -> &VulkanBlockCsirKernel {
+        self.block_csir.get_or_init(|| {
+            let (pipeline, bind_group_layout) = crate::device::vulkan::compile_pipeline(
+                self.ctx.device(),
+                "vnext-block-csir-soa",
+                "vnext-block-csir-soa-pipeline",
+                BATCHED_BLOCK_CSIR_SOA_WGSL,
+                "batched_block_csir_soa",
+            );
+            VulkanBlockCsirKernel {
+                pipeline,
+                bind_group_layout,
+                scratch_pool: ScratchSlotPool::new(VULKAN_SOA_SCRATCH_SLOTS, |_| {
+                    BlockCsirGpuScratchSlot::default()
+                }),
+            }
+        })
+    }
+}
+
+#[cfg(feature = "vulkan")]
+fn get_or_init_vulkan_soa_runtime() -> Option<&'static VulkanSoaRuntime> {
+    static RUNTIME: std::sync::OnceLock<Option<VulkanSoaRuntime>> = std::sync::OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            let ctx = crate::device::vulkan::get_or_init_default_vulkan_context().ok()?;
+            Some(VulkanSoaRuntime {
+                ctx,
+                chees_hmc: std::sync::OnceLock::new(),
+                smc: std::sync::OnceLock::new(),
+                block_csir: std::sync::OnceLock::new(),
+            })
+        })
+        .as_ref()
 }
 
 #[cfg(feature = "vulkan")]
@@ -1795,7 +2144,8 @@ fn f32_device_quantization_safe(
 }
 
 /// Execute [`PERSISTENT_CHEES_HMC_SOA_WGSL`] directly on a real Vulkan `wgpu` device,
-/// reading back `q`, `momentum`, and `accept_counts`.
+/// reusing the cached compute pipeline, bind-group layout, and lock-free [`ScratchSlotPool`]
+/// buffers, and reading back `q`, `momentum`, and `accept_counts`.
 #[cfg(feature = "vulkan")]
 #[allow(
     clippy::too_many_lines,
@@ -1809,7 +2159,6 @@ fn try_run_persistent_chees_hmc_wgpu(
     momentum: &mut SoaParticleBuffer,
     inv_mass: &[f64],
     config: &CheesHmcSoaConfig,
-    pred_roundoff_err: f64,
 ) -> Option<Result<CheesHmcSoaResult, GpuError>> {
     if !f32_device_quantization_safe(spec, inv_mass, config) {
         return None;
@@ -1819,190 +2168,220 @@ fn try_run_persistent_chees_hmc_wgpu(
     if d == 0 || n == 0 || d.div_ceil(2) >= MH_ACCEPT_COUNTER_LANE as usize {
         return None;
     }
-    let (_adapter_name, device, queue) = get_or_init_vulkan_soa_device()?;
-
     let stride = q.stride();
+    let n_u32 = u32::try_from(n).ok()?;
+    let d_u32 = u32::try_from(d).ok()?;
+    let stride_u32 = u32::try_from(stride).ok()?;
+    let n_steps_u32 = u32::try_from(config.n_steps).ok()?;
+    let n_leapfrog_u32 = u32::try_from(config.n_leapfrog).ok()?;
+
+    let runtime = get_or_init_vulkan_soa_runtime()?;
+    let limits = runtime.ctx.limits();
+    let workgroups = n_u32.div_ceil(64);
+    if workgroups > limits.max_compute_workgroups_per_dimension {
+        return None;
+    }
+
+    let q_elems = q.raw_slice().len();
+    let p_elems = momentum.raw_slice().len();
+    let q_bytes = u64::try_from(q_elems.checked_mul(4)?).ok()?;
+    let p_bytes = u64::try_from(p_elems.checked_mul(4)?).ok()?;
+    let dim_bytes = u64::try_from(d.checked_mul(4)?).ok()?;
+    let accept_elems = n.checked_mul(2)?;
+    let accept_bytes = u64::try_from(accept_elems.checked_mul(4)?).ok()?;
+
+    let device = runtime.ctx.device();
+    let queue = runtime.ctx.queue();
+    let kernel = runtime.chees_hmc();
+
+    let mut slot_guard = kernel
+        .scratch_pool
+        .acquire_or_overflow(CheesHmcGpuScratchSlot::default);
+    if slot_guard
+        .ensure_buffers(device, limits, q_bytes, p_bytes, dim_bytes, accept_bytes)
+        .is_err()
+    {
+        return None;
+    }
+
     let phase_key = Philox4x32::derive_phase_key(config.seed, PhaseDomain::Production);
     let rho = config.momentum_persistence as f32;
     let sqrt_one_minus_rho2 =
         (1.0 - config.momentum_persistence * config.momentum_persistence).sqrt() as f32;
 
-    let (target_kind, param_a, param_b, mean_f32, inv_var_f32) = match spec {
-        GpuSoaTargetSpec::AnisotropicGaussian { mean, inv_var } => (
-            0_u32,
-            0.0_f32,
-            0.0_f32,
-            mean.iter().map(|&v| v as f32).collect(),
-            inv_var.iter().map(|&v| v as f32).collect(),
-        ),
-        GpuSoaTargetSpec::Rosenbrock { a, b } => (
-            1_u32,
-            *a as f32,
-            *b as f32,
-            vec![0.0_f32; d.max(1)],
-            vec![1.0_f32; d.max(1)],
-        ),
+    let slot = &mut *slot_guard;
+    let (target_kind, param_a, param_b) = match spec {
+        GpuSoaTargetSpec::AnisotropicGaussian { mean, inv_var } => {
+            slot.mean_host.clear();
+            slot.mean_host.extend(mean.iter().map(|&v| v as f32));
+            slot.inv_var_host.clear();
+            slot.inv_var_host.extend(inv_var.iter().map(|&v| v as f32));
+            (0_u32, 0.0_f32, 0.0_f32)
+        }
+        GpuSoaTargetSpec::Rosenbrock { a, b } => {
+            slot.mean_host.resize(d, 0.0_f32);
+            slot.mean_host.fill(0.0_f32);
+            slot.inv_var_host.resize(d, 1.0_f32);
+            slot.inv_var_host.fill(1.0_f32);
+            (1_u32, *a as f32, *b as f32)
+        }
     };
-    let inv_mass_f32: Vec<f32> = inv_mass.iter().map(|&v| v as f32).collect();
+    slot.inv_mass_host.clear();
+    slot.inv_mass_host
+        .extend(inv_mass.iter().map(|&v| v as f32));
+    slot.q_host.resize(q_elems, 0.0_f32);
+    q.write_f32_soa_into(&mut slot.q_host);
+    slot.p_host.resize(p_elems, 0.0_f32);
+    momentum.write_f32_soa_into(&mut slot.p_host);
+    slot.accept_host.resize(accept_elems, 0_u32);
 
     // Pack HmcParams (16 x 4 = 64 bytes) matching WGSL struct layout exactly,
     // including both 32-bit words of the 64-bit `step_offset` (`S26`).
     let step_offset_lo = config.step_offset as u32;
     let step_offset_hi = (config.step_offset >> 32) as u32;
-    let mut uniform_bytes = Vec::with_capacity(64);
-    uniform_bytes.extend_from_slice(&(n as u32).to_ne_bytes());
-    uniform_bytes.extend_from_slice(&(d as u32).to_ne_bytes());
-    uniform_bytes.extend_from_slice(&(stride as u32).to_ne_bytes());
-    uniform_bytes.extend_from_slice(&(config.n_steps as u32).to_ne_bytes());
-    uniform_bytes.extend_from_slice(&(config.n_leapfrog as u32).to_ne_bytes());
-    uniform_bytes.extend_from_slice(&phase_key[0].to_ne_bytes());
-    uniform_bytes.extend_from_slice(&phase_key[1].to_ne_bytes());
-    uniform_bytes.extend_from_slice(&step_offset_lo.to_ne_bytes());
-    uniform_bytes.extend_from_slice(&(config.step_size as f32).to_ne_bytes());
-    uniform_bytes.extend_from_slice(&rho.to_ne_bytes());
-    uniform_bytes.extend_from_slice(&sqrt_one_minus_rho2.to_ne_bytes());
-    uniform_bytes.extend_from_slice(&u32::from(config.halton_jitter).to_ne_bytes());
-    uniform_bytes.extend_from_slice(&target_kind.to_ne_bytes());
-    uniform_bytes.extend_from_slice(&param_a.to_ne_bytes());
-    uniform_bytes.extend_from_slice(&param_b.to_ne_bytes());
-    uniform_bytes.extend_from_slice(&step_offset_hi.to_ne_bytes());
+    let uniform_words: [u32; 16] = [
+        n_u32,
+        d_u32,
+        stride_u32,
+        n_steps_u32,
+        n_leapfrog_u32,
+        phase_key[0],
+        phase_key[1],
+        step_offset_lo,
+        (config.step_size as f32).to_bits(),
+        rho.to_bits(),
+        sqrt_one_minus_rho2.to_bits(),
+        u32::from(config.halton_jitter),
+        target_kind,
+        param_a.to_bits(),
+        param_b.to_bits(),
+        step_offset_hi,
+    ];
 
-    let q_bytes = f32_slice_as_bytes(&q.to_f32_soa());
-    let p_bytes = f32_slice_as_bytes(&momentum.to_f32_soa());
-    // Dual-section stats buffer: [0..n] = accept counts, [n..2*n] = divergence counts.
-    let zero_stats = vec![0_u32; 2 * n];
-    let accept_bytes = u32_slice_as_bytes(&zero_stats);
+    let params_buf = match require_gpu_buffer(slot.params_buf.as_ref(), "hmc-params") {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    let q_buf = match require_gpu_buffer(slot.q_buf.as_ref(), "hmc-q-soa") {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    let p_buf = match require_gpu_buffer(slot.p_buf.as_ref(), "hmc-p-soa") {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    let mean_buf = match require_gpu_buffer(slot.mean_buf.as_ref(), "hmc-target-mean") {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    let inv_var_buf = match require_gpu_buffer(slot.inv_var_buf.as_ref(), "hmc-target-inv-var") {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    let inv_mass_buf = match require_gpu_buffer(slot.inv_mass_buf.as_ref(), "hmc-inv-mass") {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    let accept_buf = match require_gpu_buffer(slot.accept_buf.as_ref(), "hmc-accept-counts") {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    let q_prop_buf = match require_gpu_buffer(slot.q_prop_buf.as_ref(), "hmc-q-prop-soa") {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    let p_prop_buf = match require_gpu_buffer(slot.p_prop_buf.as_ref(), "hmc-p-prop-soa") {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    let q_staging = match require_gpu_buffer(slot.q_staging.as_ref(), "hmc-q-staging") {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    let p_staging = match require_gpu_buffer(slot.p_staging.as_ref(), "hmc-p-staging") {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    let accept_staging =
+        match require_gpu_buffer(slot.accept_staging.as_ref(), "hmc-accept-staging") {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
 
-    let (pipeline, bind_group_layout) = crate::device::vulkan::compile_pipeline(
-        device,
-        "vnext-chees-hmc-soa",
-        "vnext-chees-hmc-soa-pipeline",
-        PERSISTENT_CHEES_HMC_SOA_WGSL,
-        "persistent_chees_hmc_soa",
+    queue.write_buffer(
+        params_buf,
+        0,
+        crate::device::vulkan::u32_slice_as_ne_bytes(&uniform_words),
+    );
+    queue.write_buffer(
+        q_buf,
+        0,
+        crate::device::vulkan::f32_slice_as_ne_bytes(&slot.q_host),
+    );
+    queue.write_buffer(
+        p_buf,
+        0,
+        crate::device::vulkan::f32_slice_as_ne_bytes(&slot.p_host),
+    );
+    queue.write_buffer(
+        mean_buf,
+        0,
+        crate::device::vulkan::f32_slice_as_ne_bytes(&slot.mean_host),
+    );
+    queue.write_buffer(
+        inv_var_buf,
+        0,
+        crate::device::vulkan::f32_slice_as_ne_bytes(&slot.inv_var_host),
+    );
+    queue.write_buffer(
+        inv_mass_buf,
+        0,
+        crate::device::vulkan::f32_slice_as_ne_bytes(&slot.inv_mass_host),
     );
 
-    let params_buf = create_buffer_with_bytes(
-        device,
-        queue,
-        "hmc-params",
-        &uniform_bytes,
-        wgpu::BufferUsages::UNIFORM,
-    );
-    let q_buf = create_buffer_with_bytes(
-        device,
-        queue,
-        "hmc-q-soa",
-        &q_bytes,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-    );
-    let p_buf = create_buffer_with_bytes(
-        device,
-        queue,
-        "hmc-p-soa",
-        &p_bytes,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-    );
-    let mean_buf = create_buffer_with_bytes(
-        device,
-        queue,
-        "hmc-target-mean",
-        &f32_slice_as_bytes(&mean_f32),
-        wgpu::BufferUsages::STORAGE,
-    );
-    let inv_var_buf = create_buffer_with_bytes(
-        device,
-        queue,
-        "hmc-target-inv-var",
-        &f32_slice_as_bytes(&inv_var_f32),
-        wgpu::BufferUsages::STORAGE,
-    );
-    let inv_mass_buf = create_buffer_with_bytes(
-        device,
-        queue,
-        "hmc-inv-mass",
-        &f32_slice_as_bytes(&inv_mass_f32),
-        wgpu::BufferUsages::STORAGE,
-    );
-    let accept_buf = create_buffer_with_bytes(
-        device,
-        queue,
-        "hmc-accept-counts",
-        &accept_bytes,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-    );
-    let q_prop_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("hmc-q-prop-soa"),
-        size: q_bytes.len() as u64,
-        usage: wgpu::BufferUsages::STORAGE,
-        mapped_at_creation: false,
-    });
-    let p_prop_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("hmc-p-prop-soa"),
-        size: p_bytes.len() as u64,
-        usage: wgpu::BufferUsages::STORAGE,
-        mapped_at_creation: false,
-    });
-
-    let q_staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("hmc-q-staging"),
-        size: q_bytes.len() as u64,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let p_staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("hmc-p-staging"),
-        size: p_bytes.len() as u64,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let accept_staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("hmc-accept-staging"),
-        size: accept_bytes.len() as u64,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("hmc-bind-group"),
-        layout: &bind_group_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: params_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: q_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: p_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: mean_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: inv_var_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: inv_mass_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: accept_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 7,
-                resource: q_prop_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 8,
-                resource: p_prop_buf.as_entire_binding(),
-            },
-        ],
+    let bind_group = slot.bind_group.get_or_insert_with(|| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hmc-bind-group"),
+            layout: &kernel.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: q_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: p_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: mean_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: inv_var_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: inv_mass_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: accept_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: q_prop_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: p_prop_buf.as_entire_binding(),
+                },
+            ],
+        })
     });
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2013,59 +2392,55 @@ fn try_run_persistent_chees_hmc_wgpu(
             label: Some("hmc-compute-pass"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        let workgroups = (n as u32).div_ceil(64);
+        pass.set_pipeline(&kernel.pipeline);
+        pass.set_bind_group(0, &*bind_group, &[]);
         pass.dispatch_workgroups(workgroups, 1, 1);
     }
-    encoder.copy_buffer_to_buffer(&q_buf, 0, &q_staging, 0, q_bytes.len() as u64);
-    encoder.copy_buffer_to_buffer(&p_buf, 0, &p_staging, 0, p_bytes.len() as u64);
-    encoder.copy_buffer_to_buffer(
-        &accept_buf,
-        0,
-        &accept_staging,
-        0,
-        accept_bytes.len() as u64,
-    );
+    encoder.copy_buffer_to_buffer(q_buf, 0, q_staging, 0, q_bytes);
+    encoder.copy_buffer_to_buffer(p_buf, 0, p_staging, 0, p_bytes);
+    encoder.copy_buffer_to_buffer(accept_buf, 0, accept_staging, 0, accept_bytes);
     queue.submit(Some(encoder.finish()));
 
-    let q_out = match crate::device::vulkan::readback_staging_buffer(
-        device,
-        &q_staging,
-        q_bytes.len() as u64,
-        bytes_to_f32_vec,
-    ) {
-        Ok(v) => v,
-        Err(e) => return Some(Err(e)),
-    };
-    let p_out = match crate::device::vulkan::readback_staging_buffer(
-        device,
-        &p_staging,
-        p_bytes.len() as u64,
-        bytes_to_f32_vec,
-    ) {
-        Ok(v) => v,
-        Err(e) => return Some(Err(e)),
-    };
-    let accept_out = match crate::device::vulkan::readback_staging_buffer(
-        device,
-        &accept_staging,
-        accept_bytes.len() as u64,
-        bytes_to_u32_vec,
-    ) {
-        Ok(v) => v,
-        Err(e) => return Some(Err(e)),
-    };
-
-    for (dst, &src) in q.raw_slice_mut().iter_mut().zip(&q_out) {
-        *dst = f64::from(src);
+    if let Err(e) =
+        crate::device::vulkan::readback_staging_buffer(device, q_staging, q_bytes, |raw| {
+            for (dst, &chunk) in slot.q_host.iter_mut().zip(raw.as_chunks::<4>().0) {
+                *dst = f32::from_ne_bytes(chunk);
+            }
+        })
+    {
+        return Some(Err(e));
     }
-    for (dst, &src) in momentum.raw_slice_mut().iter_mut().zip(&p_out) {
-        *dst = f64::from(src);
+    if let Err(e) =
+        crate::device::vulkan::readback_staging_buffer(device, p_staging, p_bytes, |raw| {
+            for (dst, &chunk) in slot.p_host.iter_mut().zip(raw.as_chunks::<4>().0) {
+                *dst = f32::from_ne_bytes(chunk);
+            }
+        })
+    {
+        return Some(Err(e));
+    }
+    if let Err(e) = crate::device::vulkan::readback_staging_buffer(
+        device,
+        accept_staging,
+        accept_bytes,
+        |raw| {
+            for (dst, &chunk) in slot.accept_host.iter_mut().zip(raw.as_chunks::<4>().0) {
+                *dst = u32::from_ne_bytes(chunk);
+            }
+        },
+    ) {
+        return Some(Err(e));
     }
 
-    let accept_counts: Vec<usize> = accept_out[..n].iter().map(|&c| c as usize).collect();
-    let n_divergent: usize = accept_out[n..2 * n].iter().map(|&c| c as usize).sum();
+    for (dst, &src) in q.raw_slice_mut().iter_mut().zip(&slot.q_host) {
+        *dst = f64::from(src);
+    }
+    for (dst, &src) in momentum.raw_slice_mut().iter_mut().zip(&slot.p_host) {
+        *dst = f64::from(src);
+    }
+
+    let accept_counts: Vec<usize> = slot.accept_host[..n].iter().map(|&c| c as usize).collect();
+    let n_divergent: usize = slot.accept_host[n..2 * n].iter().map(|&c| c as usize).sum();
     let total_accepts: usize = accept_counts.iter().sum();
     let denom = (n * config.n_steps).max(1) as f64;
     let mut total_grad_evals = 0_usize;
@@ -2088,7 +2463,7 @@ fn try_run_persistent_chees_hmc_wgpu(
         n_divergent,
         used_f32_forces: true,
         executed_on_device: true,
-        predicted_f32_roundoff_err: pred_roundoff_err,
+        predicted_f32_roundoff_err: 0.0,
         final_means: q.coord_means(),
         final_vars: q.coord_vars(),
         total_grad_evals,
@@ -2096,10 +2471,12 @@ fn try_run_persistent_chees_hmc_wgpu(
 }
 
 /// Execute [`BATCHED_BLOCK_CSIR_SOA_WGSL`] directly on a real Vulkan `wgpu` device for
-/// per-block evidence reduction, categorical resampling, and Rao-Blackwellized means.
+/// per-block evidence reduction, categorical resampling, and Rao-Blackwellized means,
+/// reusing the cached compute pipeline, bind-group layout, and lock-free [`ScratchSlotPool`].
 ///
 /// # Errors
-/// Returns [`GpuError::VulkanUnavailable`] if no Vulkan adapter is present or
+/// Returns [`GpuError::VulkanUnavailable`] if no Vulkan adapter is present,
+/// [`GpuError::InvalidLaunchShape`] or [`GpuError::ShapeMismatch`] on invalid launch inputs, or
 /// [`GpuError::VulkanComputeError`] on device readback failure.
 #[cfg(feature = "vulkan")]
 #[allow(
@@ -2115,137 +2492,188 @@ pub fn run_batched_block_csir_wgpu_reduction(
     n_candidates: usize,
     is_conditional: bool,
 ) -> Result<(Vec<f32>, Vec<u32>, Vec<f32>), GpuError> {
-    let (_adapter_name, device, queue) =
-        get_or_init_vulkan_soa_device().ok_or_else(|| GpuError::VulkanUnavailable {
-            message: "no Vulkan adapter available".to_owned(),
-        })?;
+    if n_blocks == 0 || n_candidates == 0 {
+        return Err(GpuError::InvalidLaunchShape(format!(
+            "Block CSIR Vulkan reduction requires n_blocks >= 1 and n_candidates >= 1 (got N={n_blocks}, K={n_candidates})"
+        )));
+    }
+    let total_candidates =
+        n_blocks
+            .checked_mul(n_candidates)
+            .ok_or_else(|| GpuError::LaunchDimensionOverflow {
+                detail: format!("n_blocks * n_candidates ({n_blocks} * {n_candidates}) overflows"),
+            })?;
+    if proposals_soa.n_particles() != total_candidates {
+        return Err(GpuError::ShapeMismatch {
+            expected: total_candidates,
+            actual: proposals_soa.n_particles(),
+        });
+    }
+    if log_weights.len() != total_candidates {
+        return Err(GpuError::ShapeMismatch {
+            expected: total_candidates,
+            actual: log_weights.len(),
+        });
+    }
+    if uniform_draws.len() != n_blocks {
+        return Err(GpuError::ShapeMismatch {
+            expected: n_blocks,
+            actual: uniform_draws.len(),
+        });
+    }
+
+    let runtime = get_or_init_vulkan_soa_runtime().ok_or_else(|| GpuError::VulkanUnavailable {
+        message: "no Vulkan adapter available".to_owned(),
+    })?;
+    let limits = runtime.ctx.limits();
     let d = proposals_soa.dim();
     let stride = proposals_soa.stride();
-    let mut uniform_bytes = Vec::with_capacity(32);
-    uniform_bytes.extend_from_slice(&(n_blocks as u32).to_ne_bytes());
-    uniform_bytes.extend_from_slice(&(n_candidates as u32).to_ne_bytes());
-    uniform_bytes.extend_from_slice(&(d as u32).to_ne_bytes());
-    uniform_bytes.extend_from_slice(&(stride as u32).to_ne_bytes());
-    uniform_bytes.extend_from_slice(&u32::from(is_conditional).to_ne_bytes());
-    uniform_bytes.extend_from_slice(&0_u32.to_ne_bytes());
-    uniform_bytes.extend_from_slice(&0_u32.to_ne_bytes());
-    uniform_bytes.extend_from_slice(&0_u32.to_ne_bytes());
+    let n_blocks_u32 = u32::try_from(n_blocks).map_err(|_| GpuError::LaunchDimensionOverflow {
+        detail: format!("n_blocks={n_blocks} exceeds u32::MAX"),
+    })?;
+    let n_candidates_u32 =
+        u32::try_from(n_candidates).map_err(|_| GpuError::LaunchDimensionOverflow {
+            detail: format!("n_candidates={n_candidates} exceeds u32::MAX"),
+        })?;
+    let d_u32 = u32::try_from(d).map_err(|_| GpuError::LaunchDimensionOverflow {
+        detail: format!("block_dim={d} exceeds u32::MAX"),
+    })?;
+    let stride_u32 = u32::try_from(stride).map_err(|_| GpuError::LaunchDimensionOverflow {
+        detail: format!("stride={stride} exceeds u32::MAX"),
+    })?;
+    let workgroups = n_blocks_u32.div_ceil(64);
+    if workgroups > limits.max_compute_workgroups_per_dimension {
+        return Err(GpuError::InvalidLaunchShape(format!(
+            "CSIR workgroup count {workgroups} exceeds max_compute_workgroups_per_dimension ({})",
+            limits.max_compute_workgroups_per_dimension
+        )));
+    }
 
-    let lw_f32: Vec<f32> = log_weights.iter().map(|&v| v as f32).collect();
-    let u_f32: Vec<f32> = uniform_draws.iter().map(|&v| v as f32).collect();
+    let prop_elems = proposals_soa.raw_slice().len();
+    let prop_bytes = (prop_elems as u64).checked_mul(4).ok_or_else(|| {
+        GpuError::InvalidLaunchShape("proposals buffer byte size overflows u64".to_owned())
+    })?;
+    let lw_bytes = (log_weights.len() as u64).checked_mul(4).ok_or_else(|| {
+        GpuError::InvalidLaunchShape("log_weights buffer byte size overflows u64".to_owned())
+    })?;
+    let u_bytes = (uniform_draws.len() as u64).checked_mul(4).ok_or_else(|| {
+        GpuError::InvalidLaunchShape("uniform_draws buffer byte size overflows u64".to_owned())
+    })?;
+    let log_z_bytes = (n_blocks as u64).checked_mul(4).ok_or_else(|| {
+        GpuError::InvalidLaunchShape("out_log_z buffer byte size overflows u64".to_owned())
+    })?;
+    let sel_bytes = log_z_bytes;
+    let rb_bytes = (d as u64)
+        .checked_mul(n_blocks as u64)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| {
+            GpuError::InvalidLaunchShape("out_rb buffer byte size overflows u64".to_owned())
+        })?;
 
-    let (pipeline, bind_group_layout) = crate::device::vulkan::compile_pipeline(
+    let device = runtime.ctx.device();
+    let queue = runtime.ctx.queue();
+    let kernel = runtime.block_csir();
+
+    let mut slot_guard = kernel
+        .scratch_pool
+        .acquire_or_overflow(BlockCsirGpuScratchSlot::default);
+    slot_guard.ensure_buffers(
         device,
-        "vnext-block-csir-soa",
-        "vnext-block-csir-soa-pipeline",
-        BATCHED_BLOCK_CSIR_SOA_WGSL,
-        "batched_block_csir_soa",
+        limits,
+        prop_bytes,
+        lw_bytes,
+        u_bytes,
+        log_z_bytes,
+        sel_bytes,
+        rb_bytes,
+    )?;
+
+    let slot = &mut *slot_guard;
+    slot.prop_host.resize(prop_elems, 0.0_f32);
+    proposals_soa.write_f32_soa_into(&mut slot.prop_host);
+    slot.lw_host.clear();
+    slot.lw_host.extend(log_weights.iter().map(|&v| v as f32));
+    slot.u_host.clear();
+    slot.u_host.extend(uniform_draws.iter().map(|&v| v as f32));
+
+    let uniform_words: [u32; 8] = [
+        n_blocks_u32,
+        n_candidates_u32,
+        d_u32,
+        stride_u32,
+        u32::from(is_conditional),
+        0,
+        0,
+        0,
+    ];
+
+    let params_buf = require_gpu_buffer(slot.params_buf.as_ref(), "csir-params")?;
+    let prop_buf = require_gpu_buffer(slot.prop_buf.as_ref(), "csir-proposals")?;
+    let lw_buf = require_gpu_buffer(slot.lw_buf.as_ref(), "csir-log-weights")?;
+    let u_buf = require_gpu_buffer(slot.u_buf.as_ref(), "csir-uniforms")?;
+    let out_log_z = require_gpu_buffer(slot.out_log_z.as_ref(), "csir-out-log-z")?;
+    let out_sel = require_gpu_buffer(slot.out_sel.as_ref(), "csir-out-sel")?;
+    let out_rb = require_gpu_buffer(slot.out_rb.as_ref(), "csir-out-rb")?;
+    let st_log_z = require_gpu_buffer(slot.st_log_z.as_ref(), "csir-st-log-z")?;
+    let st_sel = require_gpu_buffer(slot.st_sel.as_ref(), "csir-st-sel")?;
+    let st_rb = require_gpu_buffer(slot.st_rb.as_ref(), "csir-st-rb")?;
+
+    queue.write_buffer(
+        params_buf,
+        0,
+        crate::device::vulkan::u32_slice_as_ne_bytes(&uniform_words),
+    );
+    queue.write_buffer(
+        prop_buf,
+        0,
+        crate::device::vulkan::f32_slice_as_ne_bytes(&slot.prop_host),
+    );
+    queue.write_buffer(
+        lw_buf,
+        0,
+        crate::device::vulkan::f32_slice_as_ne_bytes(&slot.lw_host),
+    );
+    queue.write_buffer(
+        u_buf,
+        0,
+        crate::device::vulkan::f32_slice_as_ne_bytes(&slot.u_host),
     );
 
-    let params_buf = create_buffer_with_bytes(
-        device,
-        queue,
-        "csir-params",
-        &uniform_bytes,
-        wgpu::BufferUsages::UNIFORM,
-    );
-    let prop_buf = create_buffer_with_bytes(
-        device,
-        queue,
-        "csir-proposals",
-        &f32_slice_as_bytes(&proposals_soa.to_f32_soa()),
-        wgpu::BufferUsages::STORAGE,
-    );
-    let lw_buf = create_buffer_with_bytes(
-        device,
-        queue,
-        "csir-log-weights",
-        &f32_slice_as_bytes(&lw_f32),
-        wgpu::BufferUsages::STORAGE,
-    );
-    let u_buf = create_buffer_with_bytes(
-        device,
-        queue,
-        "csir-uniforms",
-        &f32_slice_as_bytes(&u_f32),
-        wgpu::BufferUsages::STORAGE,
-    );
-
-    let log_z_bytes = (n_blocks * 4) as u64;
-    let sel_bytes = (n_blocks * 4) as u64;
-    let rb_bytes = (d * n_blocks * 4) as u64;
-
-    let out_log_z = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("csir-out-log-z"),
-        size: log_z_bytes,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let out_sel = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("csir-out-sel"),
-        size: sel_bytes,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let out_rb = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("csir-out-rb"),
-        size: rb_bytes,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-
-    let st_log_z = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("csir-st-log-z"),
-        size: log_z_bytes,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let st_sel = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("csir-st-sel"),
-        size: sel_bytes,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let st_rb = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("csir-st-rb"),
-        size: rb_bytes,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("csir-bind-group"),
-        layout: &bind_group_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: params_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: prop_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: lw_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: u_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: out_log_z.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: out_sel.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: out_rb.as_entire_binding(),
-            },
-        ],
+    let bind_group = slot.bind_group.get_or_insert_with(|| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("csir-bind-group"),
+            layout: &kernel.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: prop_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: lw_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: u_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: out_log_z.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: out_sel.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: out_rb.as_entire_binding(),
+                },
+            ],
+        })
     });
 
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2256,29 +2684,29 @@ pub fn run_batched_block_csir_wgpu_reduction(
             label: Some("csir-pass"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups((n_blocks as u32).div_ceil(64), 1, 1);
+        pass.set_pipeline(&kernel.pipeline);
+        pass.set_bind_group(0, &*bind_group, &[]);
+        pass.dispatch_workgroups(workgroups, 1, 1);
     }
-    encoder.copy_buffer_to_buffer(&out_log_z, 0, &st_log_z, 0, log_z_bytes);
-    encoder.copy_buffer_to_buffer(&out_sel, 0, &st_sel, 0, sel_bytes);
-    encoder.copy_buffer_to_buffer(&out_rb, 0, &st_rb, 0, rb_bytes);
+    encoder.copy_buffer_to_buffer(out_log_z, 0, st_log_z, 0, log_z_bytes);
+    encoder.copy_buffer_to_buffer(out_sel, 0, st_sel, 0, sel_bytes);
+    encoder.copy_buffer_to_buffer(out_rb, 0, st_rb, 0, rb_bytes);
     queue.submit(Some(encoder.finish()));
 
     let log_z_vec = crate::device::vulkan::readback_staging_buffer(
         device,
-        &st_log_z,
+        st_log_z,
         log_z_bytes,
         bytes_to_f32_vec,
     )?;
     let sel_vec = crate::device::vulkan::readback_staging_buffer(
         device,
-        &st_sel,
+        st_sel,
         sel_bytes,
         bytes_to_u32_vec,
     )?;
     let rb_vec =
-        crate::device::vulkan::readback_staging_buffer(device, &st_rb, rb_bytes, bytes_to_f32_vec)?;
+        crate::device::vulkan::readback_staging_buffer(device, st_rb, rb_bytes, bytes_to_f32_vec)?;
     Ok((log_z_vec, sel_vec, rb_vec))
 }
 
@@ -2910,7 +3338,8 @@ pub struct CheesHmcSoaResult {
     pub used_f32_forces: bool,
     /// Whether the kernel executed on a real Vulkan `wgpu` device (vs. CPU SoA host fallback).
     pub executed_on_device: bool,
-    /// Predicted `f32` roundoff energy error evaluated by the §4 gate.
+    /// Predicted `f32` roundoff energy error evaluated by the §4 gate (`0.0` when the
+    /// pre-GPU CPU gradient pass is skipped on the direct Vulkan device fast path).
     pub predicted_f32_roundoff_err: f64,
     /// Final per-coordinate ensemble means across all particles.
     pub final_means: Vec<f64>,
@@ -3439,6 +3868,21 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
     }
 
     let inv_mass = validate_inv_mass_diag(&config.inv_mass_diag, d)?;
+
+    #[cfg(feature = "vulkan")]
+    if allow_device_path
+        && matches!(
+            config.force_precision,
+            ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh
+        )
+        && let Some(spec) = target.gpu_target_spec()
+        && f32_device_quantization_safe(&spec, &inv_mass, config)
+        && let Some(device_res) =
+            try_run_persistent_chees_hmc_wgpu(&spec, q, momentum, &inv_mass, config)
+    {
+        return device_res;
+    }
+
     let sqrt_mass: Vec<f64> = inv_mass.iter().map(|&im| (1.0 / im).sqrt()).collect();
 
     let align = q.warp_align();
@@ -3454,26 +3898,6 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
     let grad_rms = (grad_sq_sum / ((d * n) as f64)).sqrt().max(1e-12);
     let pred_roundoff_err =
         estimate_f32_roundoff_energy_err(d, config.n_leapfrog, config.step_size, grad_rms);
-
-    #[cfg(feature = "vulkan")]
-    if allow_device_path
-        && matches!(
-            config.force_precision,
-            ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh
-        )
-        && let Some(spec) = target.gpu_target_spec()
-        && f32_device_quantization_safe(&spec, &inv_mass, config)
-        && let Some(device_res) = try_run_persistent_chees_hmc_wgpu(
-            &spec,
-            q,
-            momentum,
-            &inv_mass,
-            config,
-            pred_roundoff_err,
-        )
-    {
-        return device_res;
-    }
 
     let phase_key = Philox4x32::derive_phase_key(config.seed, PhaseDomain::Production);
 
@@ -4068,6 +4492,79 @@ fn choose_delta_beta(log_potential: &[f64], beta: f64, target_frac: f64) -> f64 
     lo.max(1e-6_f64.min(remaining))
 }
 
+/// Systematic resampling over `log_w` with finite `lse = log_sum_exp(log_w)`.
+///
+/// Tracks `last_finite_idx` over finite positive-weight slots, clamps `cdf[last_finite_idx] = 1.0`,
+/// and advances `cursor` while `cursor < last_finite_idx && (!log_w[cursor].is_finite() || cdf[cursor] <= u)`
+/// (strict `u < cdf`), ensuring neither `u == 0.0` nor CDF rounding below `1.0` can ever select a
+/// `-inf` (zero-weight) particle (`#333`).
+#[allow(clippy::cast_precision_loss)]
+fn systematic_resample_from_log_weights(
+    log_w: &[f64],
+    lse: f64,
+    u0: f64,
+    cdf: &mut [f64],
+    ancestor_idx: &mut [usize],
+) {
+    let n = log_w.len();
+    let m = ancestor_idx.len();
+    let mut acc = 0.0_f64;
+    let mut last_finite_idx = 0_usize;
+    let mut found_positive = false;
+    for p in 0..n {
+        if log_w[p].is_finite() {
+            let w = (log_w[p] - lse).exp();
+            if w > 0.0 {
+                acc += w;
+                last_finite_idx = p;
+                found_positive = true;
+            }
+        }
+        cdf[p] = acc;
+    }
+    debug_assert!(
+        found_positive,
+        "finite LSE guarantees at least one positive weight"
+    );
+    cdf[last_finite_idx] = 1.0;
+
+    let mut cursor = 0_usize;
+    for (a, slot) in ancestor_idx.iter_mut().enumerate() {
+        let u = (u0 + (a as f64)) / (m as f64);
+        while cursor < last_finite_idx && (!log_w[cursor].is_finite() || cdf[cursor] <= u) {
+            cursor += 1;
+        }
+        *slot = cursor;
+    }
+}
+
+/// Categorical draw from normalized weights `norm_w` paired with raw `log_w` for `u in [0, 1)`.
+///
+/// Tracks `last_finite_idx`, skips `-inf` / zero-weight slots, and tests strict `u < cdf`
+/// so neither `u == 0.0` with candidate `0` at `-inf` nor CDF rounding `< 1.0` with
+/// candidate `K - 1` at `-inf` can ever select a `-inf` slot (`#333`).
+fn select_categorical_from_weights(log_w: &[f64], norm_w: &[f64], u: f64) -> usize {
+    let mut last_finite_idx = 0_usize;
+    let mut found_positive = false;
+    let mut cdf = 0.0_f64;
+    for (j, (&lw, &w)) in log_w.iter().zip(norm_w.iter()).enumerate() {
+        if !lw.is_finite() || w <= 0.0 {
+            continue;
+        }
+        last_finite_idx = j;
+        found_positive = true;
+        cdf += w;
+        if u < cdf {
+            return j;
+        }
+    }
+    debug_assert!(
+        found_positive,
+        "finite LSE guarantees at least one positive weight"
+    );
+    last_finite_idx
+}
+
 /// Execute GPU-style Waste-Free Tempered SMC in coalesced SoA layout.
 ///
 /// # Errors
@@ -4202,24 +4699,12 @@ pub fn run_waste_free_tempered_smc_soa<T: SoaTarget>(
         }
         log_z_hat += lse - (n as f64).ln();
 
-        // Normalized CDF for systematic resampling of M ancestors.
-        let mut acc = 0.0;
-        for p in 0..n {
-            acc += (log_w[p] - lse).exp();
-            cdf[p] = acc;
-        }
-        cdf[n - 1] = 1.0;
-
+        // Normalized CDF + systematic resampling of M ancestors: skip `-inf`/zero-weight
+        // slots with strict `u < cdf` and bound `cursor <= last_finite_idx` so `u == 0.0`
+        // or CDF rounding can never select a `-inf` particle (#333).
         let mut rng = Substream::from_phase_key(resamp_key, 0, stage as u64);
         let u0 = rng.uniform_f64_half_open();
-        let mut cursor = 0_usize;
-        for (a, slot) in ancestor_idx.iter_mut().enumerate() {
-            let u = (u0 + (a as f64)) / (m as f64);
-            while cursor + 1 < n && cdf[cursor] < u {
-                cursor += 1;
-            }
-            *slot = cursor;
-        }
+        systematic_resample_from_log_weights(&log_w, lse, u0, &mut cdf, &mut ancestor_idx);
         // Coalesced `coord`-outer gather of resampled ancestors.
         for coord in 0..d {
             let src = particles.coord_slice(coord);
@@ -4531,18 +5016,12 @@ where
             }
             let ess = if sum_w2 > 0.0 { 1.0 / sum_w2 } else { 0.0 };
 
-            // Categorical resampling draw.
+            // Categorical resampling draw: track `last_finite_idx`, skip `-inf`/zero-weight
+            // slots, and check strict `u < cdf` so neither `u == 0.0` nor CDF rounding can
+            // ever select a `-inf` candidate (#333).
             let mut rng = Substream::from_phase_key(resamp_key, block_i as u32, config.step_idx);
             let u = rng.uniform_f64_half_open();
-            let mut cdf = 0.0;
-            let mut chosen = k - 1;
-            for (j, &w) in norm_w.iter().enumerate() {
-                cdf += w;
-                if u <= cdf {
-                    chosen = j;
-                    break;
-                }
-            }
+            let chosen = select_categorical_from_weights(lw, &norm_w, u);
 
             // Rao-Blackwellized posterior mean & variance across all K candidates.
             let mut rb_mu = vec![0.0; d];
@@ -6315,6 +6794,350 @@ mod weight_extinction_tests {
             assert!(
                 matches!(err, GpuError::WeightExtinction { ref detail } if detail.contains("stage 0")),
                 "expected WeightExtinction at stage 0 for {bad}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn csir_cdf_selection_u_zero_skips_neg_inf_candidate_zero() {
+        // Candidate 0 is -inf (zero weight); strict `u < cdf` must skip it even at u == 0.0.
+        let log_w = [f64::NEG_INFINITY, 0.0, 0.0];
+        let norm_w = [0.0, 0.5, 0.5];
+        assert_eq!(select_categorical_from_weights(&log_w, &norm_w, 0.0), 1);
+
+        // Multiple leading -inf candidates must all be skipped at u == 0.0.
+        let log_w_multi = [f64::NEG_INFINITY, f64::NEG_INFINITY, 0.0, f64::NEG_INFINITY];
+        let norm_w_multi = [0.0, 0.0, 1.0, 0.0];
+        assert_eq!(
+            select_categorical_from_weights(&log_w_multi, &norm_w_multi, 0.0),
+            2
+        );
+    }
+
+    #[test]
+    fn csir_cdf_selection_cdf_rounding_never_selects_neg_inf_last_candidate() {
+        // Simulate floating-point CDF rounding where normalized weights sum to < 1.0
+        // and candidate K - 1 has log-weight -inf.
+        let log_w = [0.0, 0.0, f64::NEG_INFINITY];
+        let norm_w = [0.5 - 1e-16, 0.5 - 1e-16, 0.0];
+        let sum: f64 = norm_w.iter().sum();
+        assert!(sum < 1.0, "test precondition: rounded CDF sum < 1.0");
+        let u_in_rounding_gap = f64::midpoint(sum, 1.0);
+        assert!(u_in_rounding_gap > sum && u_in_rounding_gap < 1.0);
+        assert_eq!(
+            select_categorical_from_weights(&log_w, &norm_w, u_in_rounding_gap),
+            1,
+            "must fall back to last_finite_idx (1), never -inf candidate K-1 (2)"
+        );
+        // Also verify interior -inf candidate is skipped when u hits exact boundary.
+        let log_w_mid = [0.0, f64::NEG_INFINITY, 0.0];
+        let norm_w_mid = [0.5, 0.0, 0.5];
+        assert_eq!(
+            select_categorical_from_weights(&log_w_mid, &norm_w_mid, 0.5),
+            2
+        );
+    }
+
+    #[test]
+    fn smc_systematic_resampling_u_zero_and_tail_neg_inf_never_selected() {
+        // Particle 0 and particle N - 1 are both -inf; neither u0 == 0.0 nor u near 1.0
+        // may ever select a -inf particle.
+        let log_w = [
+            f64::NEG_INFINITY,
+            0.0,
+            f64::NEG_INFINITY,
+            0.0,
+            f64::NEG_INFINITY,
+        ];
+        let lse = log_sum_exp(&log_w);
+        let mut cdf = vec![0.0; log_w.len()];
+        let mut ancestors = vec![0_usize; 4];
+
+        // u0 == 0.0 -> u = [0.0, 0.25, 0.5, 0.75]
+        systematic_resample_from_log_weights(&log_w, lse, 0.0, &mut cdf, &mut ancestors);
+        assert_eq!(ancestors, vec![1, 1, 3, 3]);
+        assert!(ancestors.iter().all(|&idx| log_w[idx].is_finite()));
+
+        // u0 very close to 1.0 -> last u = (1 - 1e-16 + 3) / 4 = 1 - 2.5e-17
+        let u0_near_one = 1.0 - f64::EPSILON;
+        systematic_resample_from_log_weights(&log_w, lse, u0_near_one, &mut cdf, &mut ancestors);
+        assert!(
+            ancestors.iter().all(|&idx| log_w[idx].is_finite()),
+            "selected -inf ancestor near u=1.0: {ancestors:?}"
+        );
+        assert_eq!(*ancestors.last().expect("non-empty"), 3);
+
+        // Real f64 LSE rounding case: 3 equal finite weights (1/3 each) + trailing -inf.
+        let log_w_thirds = [0.0, 0.0, 0.0, f64::NEG_INFINITY];
+        let lse_thirds = log_sum_exp(&log_w_thirds);
+        let mut cdf_thirds = vec![0.0; 4];
+        let mut anc_thirds = vec![0_usize; 1];
+        systematic_resample_from_log_weights(
+            &log_w_thirds,
+            lse_thirds,
+            1.0 - f64::EPSILON,
+            &mut cdf_thirds,
+            &mut anc_thirds,
+        );
+        assert_eq!(anc_thirds, vec![2]);
+    }
+
+    #[test]
+    fn block_csir_end_to_end_never_selects_neg_inf_boundary_candidates() {
+        let mut cfg = base_csir_config(64, 4, 1);
+        for seed in 0..8_u64 {
+            cfg.seed = seed;
+            let res = run_batched_block_csir_soa(&cfg, None, |_block_i, flat, _props| {
+                let k = flat % 4;
+                if k == 0 || k == 3 {
+                    f64::NEG_INFINITY
+                } else {
+                    0.0
+                }
+            })
+            .expect("CSIR with finite middle candidates must succeed");
+            for (b, &sel) in res.selected_indices.iter().enumerate() {
+                assert!(
+                    sel == 1 || sel == 2,
+                    "seed={seed} block={b} selected -inf candidate {sel}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    struct CountingGaussian {
+        inner: AnisotropicGaussianTarget,
+        eval_calls: core::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(feature = "vulkan")]
+    impl SoaTarget for CountingGaussian {
+        fn dim(&self) -> usize {
+            self.inner.dim()
+        }
+
+        fn eval_soa(
+            &self,
+            q: &SoaParticleBuffer,
+            logp_out: &mut [f64],
+            grad_out: &mut SoaParticleBuffer,
+        ) {
+            self.eval_calls
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            self.inner.eval_soa(q, logp_out, grad_out);
+        }
+
+        fn gpu_target_spec(&self) -> Option<GpuSoaTargetSpec> {
+            self.inner.gpu_target_spec()
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_soa_pipeline_cache_scratch_pool_and_skip_pre_gpu_eval_soa() {
+        use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let report = validate_vnext_wgsl_shaders().expect("WGSL shaders must validate");
+        if !report.wgpu_compiled {
+            return;
+        }
+
+        // 1. Verify VulkanSoaRuntime shares the exact same VulkanComputeContext device as
+        //    `device::vulkan::get_or_init_default_vulkan_context()`.
+        let runtime = get_or_init_vulkan_soa_runtime().expect("runtime initialized");
+        let shared_ctx = crate::device::vulkan::get_or_init_default_vulkan_context()
+            .expect("default vulkan context");
+        assert!(
+            std::sync::Arc::ptr_eq(&runtime.ctx, &shared_ctx),
+            "vnext_soa must share the discrete-GPU-ranked VulkanComputeContext"
+        );
+
+        // 2. Verify skipping wasted pre-GPU CPU `target.eval_soa` on the Vulkan GPU fast path.
+        let target = CountingGaussian {
+            inner: AnisotropicGaussianTarget {
+                mean: vec![0.5, -0.25],
+                inv_var: vec![1.0, 2.0],
+            },
+            eval_calls: AtomicUsize::new(0),
+        };
+        let cfg = CheesHmcSoaConfig {
+            n_steps: 4,
+            n_leapfrog: 4,
+            step_size: 0.1,
+            momentum_persistence: 0.0,
+            halton_jitter: false,
+            inv_mass_diag: Vec::new(),
+            force_precision: ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh,
+            seed: 99,
+            step_offset: 0,
+        };
+        let mut q = SoaParticleBuffer::with_default_align(2, 64).expect("q");
+        let mut p = SoaParticleBuffer::with_default_align(2, 64).expect("p");
+
+        let res1 = run_persistent_chees_hmc_soa(&target, &mut q, &mut p, &cfg)
+            .expect("first GPU HMC call");
+        assert!(res1.executed_on_device);
+        assert_eq!(
+            target.eval_calls.load(AtomicOrdering::Relaxed),
+            0,
+            "pre-GPU CPU target.eval_soa must be skipped on the Vulkan GPU fast path"
+        );
+
+        let checkouts_after_1 = runtime.chees_hmc().scratch_pool.stats().total_checkouts;
+        let res2 = run_persistent_chees_hmc_soa(&target, &mut q, &mut p, &cfg)
+            .expect("second GPU HMC call");
+        assert!(res2.executed_on_device);
+        assert_eq!(target.eval_calls.load(AtomicOrdering::Relaxed), 0);
+        assert!(runtime.chees_hmc().scratch_pool.stats().total_checkouts > checkouts_after_1);
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_soa_scratch_slots_reuse_buffers_and_wgsl_csir_skips_neg_inf() {
+        let report = validate_vnext_wgsl_shaders().expect("WGSL shaders must validate");
+        if !report.wgpu_compiled {
+            return;
+        }
+        let runtime = get_or_init_vulkan_soa_runtime().expect("runtime initialized");
+
+        // 1. Steady-state ScratchSlotPool buffer reuse & geometric growth.
+        let mut hmc_slot = CheesHmcGpuScratchSlot::default();
+        hmc_slot
+            .ensure_buffers(
+                runtime.ctx.device(),
+                runtime.ctx.limits(),
+                512,
+                512,
+                16,
+                512,
+            )
+            .expect("initial HMC slot alloc");
+        let initial_hmc_allocs = hmc_slot.alloc_count;
+        assert_eq!(initial_hmc_allocs, 12);
+        hmc_slot
+            .ensure_buffers(
+                runtime.ctx.device(),
+                runtime.ctx.limits(),
+                512,
+                512,
+                16,
+                512,
+            )
+            .expect("steady-state HMC slot reuse");
+        assert_eq!(
+            hmc_slot.alloc_count, initial_hmc_allocs,
+            "steady-state HMC dispatch must perform zero GPU buffer reallocations"
+        );
+        hmc_slot
+            .ensure_buffers(
+                runtime.ctx.device(),
+                runtime.ctx.limits(),
+                700,
+                700,
+                16,
+                512,
+            )
+            .expect("geometric HMC slot growth");
+        assert!(
+            hmc_slot.q_buf.as_ref().expect("q_buf").capacity >= 1024,
+            "HMC scratch buffers must grow geometrically (>= 2x)"
+        );
+
+        let mut csir_slot = BlockCsirGpuScratchSlot::default();
+        csir_slot
+            .ensure_buffers(
+                runtime.ctx.device(),
+                runtime.ctx.limits(),
+                256,
+                256,
+                64,
+                64,
+                64,
+                64,
+            )
+            .expect("initial CSIR slot alloc");
+        let initial_csir_allocs = csir_slot.alloc_count;
+        assert_eq!(initial_csir_allocs, 10);
+        csir_slot
+            .ensure_buffers(
+                runtime.ctx.device(),
+                runtime.ctx.limits(),
+                256,
+                256,
+                64,
+                64,
+                64,
+                64,
+            )
+            .expect("steady-state CSIR slot reuse");
+        assert_eq!(
+            csir_slot.alloc_count, initial_csir_allocs,
+            "steady-state CSIR dispatch must perform zero GPU buffer reallocations"
+        );
+
+        // 2. WGSL CSIR resampling never selects -inf at u == 0.0 or u near 1.0 (#333).
+        let mut props = SoaParticleBuffer::with_default_align(1, 2 * 4).expect("props");
+        for i in 0_u32..8 {
+            props.set(0, i as usize, f64::from(i));
+        }
+        let lw = [
+            f64::NEG_INFINITY,
+            0.0,
+            0.0,
+            f64::NEG_INFINITY,
+            0.0,
+            0.0,
+            0.0,
+            f64::NEG_INFINITY,
+        ];
+        let uniforms = [0.0_f64, f64::from(1.0_f32 - f32::EPSILON / 2.0)];
+        let (_lz, sel, _rb) =
+            run_batched_block_csir_wgpu_reduction(&props, &lw, &uniforms, 2, 4, false)
+                .expect("WGSL CSIR zero-weight CDF edge cases");
+        assert_eq!(sel[0], 1, "WGSL CSIR u==0.0 must skip -inf candidate 0");
+        assert_eq!(
+            sel[1], 2,
+            "WGSL CSIR u near 1.0 must fall back to last_finite (2), never -inf K-1 (3)"
+        );
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vnext_soa_wgsl_shaders_parse_validate_and_compile_to_spirv() {
+        use wgpu::naga::back::spv;
+        use wgpu::naga::front::wgsl;
+        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        for (name, src) in [
+            (
+                "PERSISTENT_CHEES_HMC_SOA_WGSL",
+                PERSISTENT_CHEES_HMC_SOA_WGSL,
+            ),
+            (
+                "WASTE_FREE_TEMPERED_SMC_SOA_WGSL",
+                WASTE_FREE_TEMPERED_SMC_SOA_WGSL,
+            ),
+            ("BATCHED_BLOCK_CSIR_SOA_WGSL", BATCHED_BLOCK_CSIR_SOA_WGSL),
+        ] {
+            let module = wgsl::parse_str(src).unwrap_or_else(|err| {
+                panic!("WGSL parse failed for {name}: {}", err.emit_to_string(src))
+            });
+            let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
+                .validate(&module)
+                .unwrap_or_else(|err| panic!("Naga validation failed for {name}: {err:?}"));
+            let spv_options = spv::Options {
+                lang_version: (1, 3),
+                flags: spv::WriterFlags::ADJUST_COORDINATE_SPACE
+                    | spv::WriterFlags::FORCE_POINT_SIZE,
+                zero_initialize_workgroup_memory: spv::ZeroInitializeWorkgroupMemoryMode::Polyfill,
+                ..spv::Options::default()
+            };
+            let words = spv::write_vec(&module, &info, &spv_options, None)
+                .unwrap_or_else(|err| panic!("SPIR-V codegen failed for {name}: {err:?}"));
+            assert!(
+                !words.is_empty(),
+                "SPIR-V output was empty for shader {name}"
             );
         }
     }
