@@ -124,6 +124,7 @@ LogDensityProblems.logdensity_and_gradient(::_StdNormalOracle, θ) = (-0.5 * sum
     @test mams.summary["log_evidence"] === nothing
     @test !haskey(mams.summary, "kernel")
     @test !haskey(mams.summary, "n_divergent")
+    @test !haskey(mams.summary, "log_z_se")
     @test !haskey(mams.summary, "log_z_reliability")
     close(mams.result)
     close(oracle)

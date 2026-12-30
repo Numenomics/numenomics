@@ -221,10 +221,65 @@ class GenerateJuliaArtifactsTests(unittest.TestCase):
             lic.write_text("Apache-2.0\n", encoding="utf-8")
             out = root / "out.tar.gz"
 
-            for bad in ["", ".", "..", "sub/lib.so", "sub\\lib.so", "../lib.so", "C:lib.dll", "LICENSE"]:
+            for bad in ["", ".", "..", "sub/lib.so", "sub\\lib.so", "../lib.so", "C:lib.dll", "LICENSE", "lib\x00.so"]:
                 with self.subTest(lib_name=bad):
                     with self.assertRaises(ValueError):
                         gja.package_ffi_tarball(lib, lic, out, lib_name=bad)
+
+    def test_chained_symlink_escape_cycle_and_nul_rejected(self) -> None:
+        # (a) Chained symlink escape: `alias -> .` followed by `link -> alias/../outside`
+        with tempfile.TemporaryDirectory() as tmp:
+            tar_path = pathlib.Path(tmp) / "chained_escape.tar.gz"
+            with tarfile.open(tar_path, "w:gz", format=tarfile.PAX_FORMAT) as tf:
+                s1 = tarfile.TarInfo(name="alias")
+                s1.type = tarfile.SYMTYPE
+                s1.linkname = "."
+                tf.addfile(s1)
+                s2 = tarfile.TarInfo(name="link")
+                s2.type = tarfile.SYMTYPE
+                s2.linkname = "alias/../outside"
+                tf.addfile(s2)
+            with self.assertRaises(ValueError):
+                gja.git_tree_sha1_from_tarball(tar_path)
+
+        # (b) Symlink cycle (`a -> b`, `b -> a`) and self-cycle (`self -> self`)
+        for pairs in [[("a", "b"), ("b", "a")], [("self", "self")], [("grow", "grow/sub")]]:
+            with self.subTest(cycle=pairs):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tar_path = pathlib.Path(tmp) / "cycle.tar.gz"
+                    with tarfile.open(tar_path, "w:gz", format=tarfile.PAX_FORMAT) as tf:
+                        for name, target in pairs:
+                            s = tarfile.TarInfo(name=name)
+                            s.type = tarfile.SYMTYPE
+                            s.linkname = target
+                            tf.addfile(s)
+                    with self.assertRaises(ValueError):
+                        gja.git_tree_sha1_from_tarball(tar_path)
+
+        # (c) NUL byte in member path or symlink target (tested directly & via PAX headers)
+        with self.assertRaises(ValueError):
+            gja._normalize_tar_path("bad\x00name.so")
+        with self.assertRaises(ValueError):
+            gja._validate_symlink_syntax(["link"], "target\x00evil")
+        with tempfile.TemporaryDirectory() as tmp:
+            tar_path = pathlib.Path(tmp) / "nul_sym.tar.gz"
+            with tarfile.open(tar_path, "w:gz", format=tarfile.PAX_FORMAT) as tf:
+                s = tarfile.TarInfo(name="link")
+                s.type = tarfile.SYMTYPE
+                s.linkname = "foo"
+                s.pax_headers = {"linkpath": "foo\x00bar"}
+                tf.addfile(s)
+            with self.assertRaises(ValueError):
+                gja.git_tree_sha1_from_tarball(tar_path)
+        with tempfile.TemporaryDirectory() as tmp:
+            tar_path = pathlib.Path(tmp) / "nul_path.tar.gz"
+            with tarfile.open(tar_path, "w:gz", format=tarfile.PAX_FORMAT) as tf:
+                info = tarfile.TarInfo(name="bad")
+                info.size = 3
+                info.pax_headers = {"path": "bad\x00name.so"}
+                tf.addfile(info, io.BytesIO(b"bad"))
+            with self.assertRaises(ValueError):
+                gja.git_tree_sha1_from_tarball(tar_path)
 
 
 if __name__ == "__main__":

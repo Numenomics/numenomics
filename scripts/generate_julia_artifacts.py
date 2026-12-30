@@ -95,8 +95,11 @@ def _normalize_tar_path(name: str) -> list[str]:
     return parts
 
 
-def _validate_symlink_target(member_parts: list[str], linkname: str) -> None:
-    """Ensure a tar symlink target is relative and never escapes the archive root."""
+MAX_SYMLINK_HOPS = 40
+
+
+def _validate_symlink_syntax(member_parts: tuple[str, ...] | list[str], linkname: str) -> None:
+    """Validate basic safety properties of a tar symlink target string."""
     if not linkname or "\x00" in linkname:
         raise ValueError(
             f"Symlink {'/'.join(member_parts)!r} has invalid target {linkname!r}"
@@ -109,23 +112,79 @@ def _validate_symlink_target(member_parts: list[str], linkname: str) -> None:
         raise ValueError(
             f"Symlink {'/'.join(member_parts)!r} has drive-qualified target {linkname!r}"
         )
-
-    depth = len(member_parts) - 1
     for part in linkname.replace("\\", "/").split("/"):
-        if not part or part == ".":
-            continue
         if _has_windows_drive_prefix(part):
             raise ValueError(
                 f"Symlink {'/'.join(member_parts)!r} has drive-qualified target {linkname!r}"
             )
-        if part == "..":
-            depth -= 1
-            if depth < 0:
+
+
+def _validate_archive_symlinks(
+    symlinks: dict[tuple[str, ...], str],
+    all_members: list[tuple[str, ...]],
+) -> None:
+    """Iteratively resolve all archive symlinks (and member parent paths) within the archive root.
+
+    Rejects chained symlink escapes (e.g. `alias -> .` followed by `link -> alias/../outside`),
+    symlink cycles, excessive indirection (`> MAX_SYMLINK_HOPS`), and members traversing through
+    symlinked parent directories that escape the archive root.
+    """
+
+    def _resolve(origin: tuple[str, ...], start_dir: list[str], linkname: str) -> None:
+        _validate_symlink_syntax(origin, linkname)
+        resolved: list[str] = []
+        pending: list[str] = list(start_dir) + [
+            p for p in linkname.replace("\\", "/").split("/") if p and p != "."
+        ]
+        hops = 0
+        seen_states: set[tuple[tuple[str, ...], tuple[str, ...]]] = set()
+
+        while pending:
+            state = (tuple(resolved), tuple(pending))
+            if state in seen_states:
                 raise ValueError(
-                    f"Symlink {'/'.join(member_parts)!r} target {linkname!r} escapes archive root"
+                    f"Symlink cycle detected while resolving {'/'.join(origin)!r} -> {linkname!r}"
                 )
-        else:
-            depth += 1
+            seen_states.add(state)
+
+            part = pending.pop(0)
+            if not part or part == ".":
+                continue
+            if _has_windows_drive_prefix(part):
+                raise ValueError(
+                    f"Symlink {'/'.join(origin)!r} target {linkname!r} has drive-qualified component"
+                )
+            if part == "..":
+                if not resolved:
+                    raise ValueError(
+                        f"Symlink {'/'.join(origin)!r} target {linkname!r} escapes archive root"
+                    )
+                resolved.pop()
+                continue
+
+            resolved.append(part)
+            cur = tuple(resolved)
+            if cur in symlinks:
+                hops += 1
+                if hops > MAX_SYMLINK_HOPS:
+                    raise ValueError(
+                        f"Symlink chain/cycle exceeded {MAX_SYMLINK_HOPS} hops for {'/'.join(origin)!r}"
+                    )
+                target = symlinks[cur]
+                _validate_symlink_syntax(cur, target)
+                resolved.pop()
+                target_parts = [p for p in target.replace("\\", "/").split("/") if p and p != "."]
+                pending = target_parts + pending
+
+    for member_parts, linkname in symlinks.items():
+        _resolve(member_parts, list(member_parts[:-1]), linkname)
+
+    for member_parts in all_members:
+        for i in range(1, len(member_parts)):
+            if member_parts[:i] in symlinks:
+                raise ValueError(
+                    f"Tarball member {'/'.join(member_parts)!r} traverses symlink {'/'.join(member_parts[:i])!r}"
+                )
 
 
 def _validate_lib_name(lib_name: str) -> str:
@@ -180,6 +239,8 @@ def git_tree_sha1_from_tarball(tarball_path: pathlib.Path) -> str:
     """
     root: dict[str, Any] = {}
     recorded_files: dict[tuple[str, ...], tuple[str, bytes]] = {}
+    symlinks: dict[tuple[str, ...], str] = {}
+    all_members: list[tuple[str, ...]] = []
 
     def _insert(parts: list[str], leaf: tuple[str, bytes]) -> None:
         node = root
@@ -201,8 +262,10 @@ def git_tree_sha1_from_tarball(tarball_path: pathlib.Path) -> str:
                 continue
             if member.isdir():
                 continue
+            all_members.append(tuple(parts))
             if member.issym():
-                _validate_symlink_target(parts, member.linkname)
+                _validate_symlink_syntax(parts, member.linkname)
+                symlinks[tuple(parts)] = member.linkname
                 digest = git_blob_sha1(member.linkname.encode("utf-8"))
                 _insert(parts, ("120000", digest))
             elif member.islnk():
@@ -223,6 +286,9 @@ def git_tree_sha1_from_tarball(tarball_path: pathlib.Path) -> str:
                 raise ValueError(
                     f"Unsupported tar member type for {member.name!r}: {member.type!r}"
                 )
+
+    if symlinks:
+        _validate_archive_symlinks(symlinks, all_members)
 
     return _hash_git_tree(root).hex()
 
