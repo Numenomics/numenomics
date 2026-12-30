@@ -1250,9 +1250,20 @@ pub(crate) fn lpmf(
 /// expansion `k * log(phi) + k*(k - 1)/(2*phi) - k*(k - 1)*(2*k - 1)/(12*phi^2)` has remainder
 /// `< (k/12) * (k/phi)^3 < 1e-19 * k` (below f64 precision) and exact derivative wrt `phi`.
 fn nb2_binom_coeff(k: &Expr, phi: &Expr) -> Res<Expr> {
-    let g_k_phi = Expr::map1("lgamma", Expr::bin(BinOp::Add, k.clone(), phi.clone())?);
+    let needs_safe_phi = !(phi.range().is_positive() || (k.ty.is_scalar() && phi.ty.is_scalar()));
+    let phi_pos = if needs_safe_phi {
+        // `fmax(phi, 1e-120)` proves `lo >= 1e-120 > 0` and `square(lo) >= 1e-240 > 0` in `range.rs`,
+        // allowing vectorized `select` over `log`/`lgamma`/`/` even for `data { real phi; }`.
+        let eps = Expr::real(1e-120);
+        let gt_eps = Expr::bin(BinOp::Gt, phi.clone(), eps.clone())?;
+        Expr::map("select", vec![gt_eps, phi.clone(), eps])?
+    } else {
+        phi.clone()
+    };
+
+    let g_k_phi = Expr::map1("lgamma", Expr::bin(BinOp::Add, k.clone(), phi_pos.clone())?);
     let g_k1 = Expr::map1("lgamma", Expr::bin(BinOp::Add, k.clone(), Expr::int(1))?);
-    let g_phi = Expr::map1("lgamma", phi.clone());
+    let g_phi = Expr::map1("lgamma", phi_pos.clone());
     let exact_rising = Expr::bin(BinOp::Sub, g_k_phi, g_phi)?;
 
     let k_minus_1 = Expr::bin(BinOp::Sub, k.clone(), Expr::real(1.0))?;
@@ -1262,11 +1273,11 @@ fn nb2_binom_coeff(k: &Expr, phi: &Expr) -> Res<Expr> {
         Expr::bin(BinOp::Mul, Expr::real(2.0), k.clone())?,
         Expr::real(1.0),
     )?;
-    let term0 = Expr::bin(BinOp::Mul, k.clone(), Expr::map1("log", phi.clone()))?;
+    let term0 = Expr::bin(BinOp::Mul, k.clone(), Expr::map1("log", phi_pos.clone()))?;
     let term1 = Expr::bin(
         BinOp::Div,
         k_km1.clone(),
-        Expr::bin(BinOp::Mul, Expr::real(2.0), phi.clone())?,
+        Expr::bin(BinOp::Mul, Expr::real(2.0), phi_pos.clone())?,
     )?;
     let term2 = Expr::bin(
         BinOp::Div,
@@ -1274,26 +1285,26 @@ fn nb2_binom_coeff(k: &Expr, phi: &Expr) -> Res<Expr> {
         Expr::bin(
             BinOp::Mul,
             Expr::real(12.0),
-            Expr::map1("square", phi.clone()),
+            Expr::map1("square", phi_pos.clone()),
         )?,
     )?;
     let asymp_rising = Expr::bin(BinOp::Sub, Expr::bin(BinOp::Add, term0, term1)?, term2)?;
 
-    let is_scalar = k.ty.is_scalar() && phi.ty.is_scalar();
-    let rising = if is_scalar
-        || (asymp_rising.is_defined(Need::Num) && exact_rising.is_defined(Need::Num))
-    {
-        let thresh = Expr::bin(
-            BinOp::Mul,
-            Expr::real(1e6),
-            Expr::bin(BinOp::Add, k.clone(), Expr::real(1.0))?,
-        )?;
-        let use_asymp = Expr::bin(BinOp::Gt, phi.clone(), thresh)?;
-        Expr::map("select", vec![use_asymp, asymp_rising, exact_rising])?
+    let thresh = Expr::bin(
+        BinOp::Mul,
+        Expr::real(1e6),
+        Expr::bin(BinOp::Add, k.clone(), Expr::real(1.0))?,
+    )?;
+    let use_asymp = Expr::bin(BinOp::Gt, phi_pos, thresh)?;
+    let rising = Expr::map("select", vec![use_asymp, asymp_rising, exact_rising])?;
+    let binom = Expr::bin(BinOp::Sub, rising, g_k1)?;
+    if needs_safe_phi {
+        // Preserve runtime `phi > 0` domain fault outside the vector `select`.
+        let phi_guard = Expr::bin(BinOp::Mul, Expr::real(0.0), Expr::map1("log", phi.clone()))?;
+        Expr::bin(BinOp::Add, binom, phi_guard)
     } else {
-        exact_rising
-    };
-    Expr::bin(BinOp::Sub, rising, g_k1)
+        Ok(binom)
+    }
 }
 
 fn const_int_elems(e: &Expr) -> Option<Vec<i32>> {

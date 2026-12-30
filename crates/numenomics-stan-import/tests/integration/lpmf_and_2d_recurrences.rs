@@ -2226,6 +2226,76 @@ model {
         exact_val,
         Some(&exact_grad),
     );
+
+    // R3: Vectorized counts `k = [0, 1, 3]` with unconstrained `data { real phi; }` at `phi = 1e16`
+    // must ALSO take the asymptotic rising-factorial branch without falling back to `lgamma(k + phi) - lgamma(phi)`!
+    let stan_vec_data_phi = r"
+data {
+  array[3] int<lower=0> k;
+  real phi;
+}
+parameters {
+  real<lower=0> mu;
+  real eta;
+}
+model {
+  mu ~ exponential(1);
+  eta ~ std_normal();
+  real lp_nb = neg_binomial_2_lpmf(k | mu, phi)
+    + neg_binomial_2_log_lpmf(k | eta, phi);
+  target += lp_nb;
+}
+";
+    let phi_1e16 = 1e16_f64;
+    let ref_vec = DataEnv::new()
+        .with_ints("k", vec![0, 1, 3])
+        .with_real("phi", phi_1e16);
+    let bound_vec = BoundData::new()
+        .with_ints("k", vec![0, 1, 3])
+        .with_reals("phi", vec![phi_1e16]);
+    let exact_vec_val = |q: &[f64]| -> f64 {
+        let (log_mu, eta) = (q[0], q[1]);
+        let mu = log_mu.exp();
+        let exp_eta = eta.exp();
+        (-mu + log_mu)
+            + normal_lpdf(eta, 0.0, 1.0)
+            + poisson_lpmf_ref(0, mu)
+            + poisson_lpmf_ref(1, mu)
+            + poisson_lpmf_ref(3, mu)
+            + poisson_lpmf_ref(0, exp_eta)
+            + poisson_lpmf_ref(1, exp_eta)
+            + poisson_lpmf_ref(3, exp_eta)
+    };
+    let exact_vec_grad = |q: &[f64]| -> Vec<f64> {
+        let (log_mu, eta) = (q[0], q[1]);
+        let mu = log_mu.exp();
+        let exp_eta = eta.exp();
+        let g_log_mu = (1.0 - mu)
+            + (0.0 - phi_1e16 * mu / (mu + phi_1e16))
+            + (1.0 - (1.0 + phi_1e16) * mu / (mu + phi_1e16))
+            + (3.0 - (3.0 + phi_1e16) * mu / (mu + phi_1e16));
+        let g_eta = (-eta)
+            + (0.0 - phi_1e16 * exp_eta / (exp_eta + phi_1e16))
+            + (1.0 - (1.0 + phi_1e16) * exp_eta / (exp_eta + phi_1e16))
+            + (3.0 - (3.0 + phi_1e16) * exp_eta / (exp_eta + phi_1e16));
+        vec![g_log_mu, g_eta]
+    };
+    assert_exact_parity(
+        stan_vec_data_phi,
+        &ref_vec,
+        &bound_vec,
+        &[vec![0.0, 0.0], vec![0.4, -0.3]],
+        |q| {
+            (
+                ParamEnv::new()
+                    .with_reals("mu", vec![q[0].exp()])
+                    .with_reals("eta", vec![q[1]]),
+                q[0],
+            )
+        },
+        exact_vec_val,
+        Some(&exact_vec_grad),
+    );
 }
 
 #[test]
