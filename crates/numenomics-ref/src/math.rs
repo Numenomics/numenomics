@@ -2349,6 +2349,15 @@ pub fn qr_thin_ref(
             message: "qr_thin input contains non-finite values".into(),
         });
     }
+    let max_entry = a.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    if max_entry == 0.0 {
+        return Err(Outcome::Fault {
+            site,
+            kind: FaultKind::DomainError,
+            message: "qr_thin requires a full-column-rank matrix".into(),
+        });
+    }
+    let rank_tol = 1e-13 * max_entry;
     let mut q = vec![0.0; nrows * ncols];
     let mut r = vec![0.0; ncols * ncols];
     let mut col = vec![0.0; nrows];
@@ -2383,37 +2392,17 @@ pub fn qr_thin_ref(
                     .sum::<f64>()
                     .sqrt()
         };
+        if norm <= rank_tol {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DomainError,
+                message: "qr_thin requires a full-column-rank matrix".into(),
+            });
+        }
         r[j * ncols + j] = norm;
-        if norm > 0.0 {
-            let inv_norm = 1.0 / norm;
-            for i in 0..nrows {
-                q[i * ncols + j] = col[i] * inv_norm;
-            }
-        } else {
-            // Rank-deficient column: pick an orthonormal basis vector orthogonal to prior columns.
-            for basis in 0..nrows {
-                col.fill(0.0);
-                col[basis] = 1.0;
-                for _ in 0..2 {
-                    for k in 0..j {
-                        let mut dot = 0.0;
-                        for i in 0..nrows {
-                            dot += q[i * ncols + k] * col[i];
-                        }
-                        for i in 0..nrows {
-                            col[i] -= dot * q[i * ncols + k];
-                        }
-                    }
-                }
-                let basis_len = col.iter().map(|x| x * x).sum::<f64>().sqrt();
-                if basis_len > 1e-12 {
-                    let inv_len = 1.0 / basis_len;
-                    for i in 0..nrows {
-                        q[i * ncols + j] = col[i] * inv_len;
-                    }
-                    break;
-                }
-            }
+        let inv_norm = 1.0 / norm;
+        for i in 0..nrows {
+            q[i * ncols + j] = col[i] * inv_norm;
         }
     }
     if !q.iter().all(|x| x.is_finite()) || !r.iter().all(|x| x.is_finite()) {

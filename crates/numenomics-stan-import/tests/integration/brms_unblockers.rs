@@ -138,7 +138,6 @@ data {
   vector[N] Y;
   int<lower=1> K;
   matrix[N, K] X;
-  int<lower=1> Kc;
   int<lower=1> N_1;
   int<lower=1> M_1;
   array[N] int<lower=1> J_1;
@@ -147,6 +146,7 @@ data {
   int prior_only;
 }
 transformed data {
+  int Kc = K - 1;
   matrix[N, Kc] Xc;
   vector[Kc] means_X;
   for (i in 2:K) {
@@ -377,10 +377,10 @@ data {
   vector[N] Y;
   int<lower=1> K;
   matrix[N, K] X;
-  int<lower=1> Kc;
   int prior_only;
 }
 transformed data {
+  int Kc = K - 1;
   matrix[N, Kc] Xc;
   vector[Kc] means_X;
   matrix[N, Kc] XQ;
@@ -422,10 +422,10 @@ data {
   vector[N] Y;
   int<lower=1> K;
   matrix[N, K] X;
-  int<lower=1> Kc;
   int prior_only;
 }
 transformed data {
+  int Kc = K - 1;
   matrix[N, Kc] Xc;
   vector[Kc] means_X;
   for (i in 2:K) {
@@ -1095,4 +1095,375 @@ model {
     refused(
         "data { int K; } parameters { matrix[K, K] A; } transformed parameters { matrix[K, K] Ai = inverse(A); } model { to_vector(A) ~ std_normal(); target += sum(Ai); }",
     );
+}
+
+/// Astra R1 P1 #1: Consumption-site `if` guard MUST gate expanded `lprior` / accumulator terms
+/// (both unconditional accumulation consumed inside `if (flag)` and nested accumulation+consumption guards).
+#[test]
+fn astra_r1_guarded_accumulator_consumption_gates_all_terms() {
+    let stan = r"
+data {
+  int flag;
+  int flag_obs;
+  real y;
+}
+parameters {
+  real b;
+  real<lower=0> sigma;
+}
+transformed parameters {
+  real lprior = 0;
+  lprior += normal_lpdf(b | 0, 1);
+  lprior += student_t_lpdf(sigma | 3, 0, 2.5) - 1 * student_t_lccdf(0 | 3, 0, 2.5);
+}
+model {
+  real llik = 0;
+  if (flag_obs) {
+    llik += normal_lpdf(y | b, sigma);
+  }
+  if (flag) {
+    target += lprior;
+    target += llik;
+  }
+}
+";
+    let imported = import(stan);
+    let y_val = 1.3;
+    let b_val = 0.7;
+    let sigma_val = 1.4;
+
+    for (flag, flag_obs) in [(0_i64, 0_i64), (0, 1), (1, 0), (1, 1)] {
+        let ref_data = DataEnv::new()
+            .with_ints("flag", vec![flag])
+            .with_ints("flag_obs", vec![flag_obs])
+            .with_real("y", y_val);
+        let bound_data = BoundData::new()
+            .with_ints("flag", vec![flag])
+            .with_ints("flag_obs", vec![flag_obs])
+            .with_reals("y", vec![y_val]);
+
+        let exact_constrained = |bv: f64, sv: f64| -> f64 {
+            let mut lp = 0.0;
+            if flag != 0 {
+                lp += normal_lpdf(bv, 0.0, 1.0) + student_t_lpdf(sv, 3.0, 0.0, 2.5) + LN_2;
+                if flag_obs != 0 {
+                    lp += normal_lpdf(y_val, bv, sv);
+                }
+            }
+            lp
+        };
+
+        let params = ParamEnv::new()
+            .with_real("b", b_val)
+            .with_real("sigma", sigma_val);
+        let ref_lp = log_density(&imported, &ref_data, &params);
+        let exp_lp = exact_constrained(b_val, sigma_val);
+        assert!(
+            (ref_lp - exp_lp).abs() < 1e-12 * (1.0 + exp_lp.abs()),
+            "flag={flag} flag_obs={flag_obs}: Ref ({ref_lp:.15}) != exact ({exp_lp:.15})\n{}",
+            imported.num_source
+        );
+
+        let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+        let post = ReducedPosterior::bind(plan, &bound_data).unwrap();
+        let mut imap = std::collections::BTreeMap::new();
+        for v in &post.layout().vars {
+            imap.insert(v.name.as_str(), v.offset);
+        }
+        let mut q = vec![0.0; 2];
+        q[imap["b"]] = b_val;
+        q[imap["sigma"]] = sigma_val.ln();
+        verify_compiled_exact_and_fd(
+            &imported,
+            &bound_data,
+            &q,
+            |qv| {
+                let bv = qv[imap["b"]];
+                let ls = qv[imap["sigma"]];
+                exact_constrained(bv, ls.exp()) + ls
+            },
+            1e-12,
+        );
+    }
+}
+
+/// Astra R1 P1 #2: Truncated normalizer rewrite must NOT fire on vectorized hyperparameters
+/// (where `normal_lccdf(0 | mu_vec, 1)` already sums over `M`, so `- M * normal_lccdf(...)`
+/// subtracts `M^2` terms rather than `M`).
+#[test]
+fn astra_r1_vectorized_hyperparam_normalizer_is_not_misrewritten() {
+    // Parameter vectorized `mu_vec` must be refused cleanly rather than collapsed to single `| trunc(0, _)`.
+    refused(
+        r"
+data { int<lower=1> M; }
+parameters {
+  vector[M] mu_vec;
+  vector<lower=0>[M] x;
+}
+model {
+  mu_vec ~ std_normal();
+  target += normal_lpdf(x | mu_vec, 1) - M * normal_lccdf(0 | mu_vec, 1);
+}
+",
+    );
+    // Data vectorized `mu_vec` must NOT be rewritten to `| trunc(0, _)` (it is a data constant).
+    let imported = import(
+        r"
+data { int<lower=1> M; vector[M] mu_vec; }
+parameters { vector<lower=0>[M] x; }
+model {
+  target += normal_lpdf(x | mu_vec, 1) - M * normal_lccdf(0 | mu_vec, 1);
+}
+",
+    );
+    assert!(
+        !imported.num_source.contains("| trunc("),
+        "vectorized data `mu_vec` must not be mis-rewritten to `| trunc(0, _)`: \n{}",
+        imported.num_source
+    );
+}
+
+/// Astra R1 P1 #3: Shifted `for (i in start:end)` loop must verify destination dimension equals
+/// `end - start + 1` (never invent an extra `K`-th assignment on `vector[K] v; for (i in 2:K)`).
+#[test]
+fn astra_r1_shifted_loop_rejects_mismatched_destination_dim() {
+    // Mismatched `vector[K]` with `for (i in 2:K)` leaves `v[K]` unassigned in Stan -> must refuse!
+    refused(
+        r"
+data { int<lower=2> K; }
+transformed data {
+  vector[K] v;
+  for (i in 2:K) v[i - 1] = i;
+}
+parameters { real a; }
+model { a ~ normal(sum(v), 1); }
+",
+    );
+    // Unproven independent data dim `Kc` (not proven equal to `K - 1`) -> must refuse!
+    refused(
+        r"
+data { int<lower=2> K; int<lower=1> Kc; }
+transformed data {
+  vector[Kc] v;
+  for (i in 2:K) v[i - 1] = i;
+}
+parameters { real a; }
+model { a ~ normal(sum(v), 1); }
+",
+    );
+    // Proven `int Kc = K - 1;` matches `2:K` length -> accepted and exact!
+    let ok = import(
+        r"
+data { int<lower=2> K; }
+transformed data {
+  int Kc = K - 1;
+  vector[Kc] v;
+  for (i in 2:K) v[i - 1] = i;
+}
+parameters { real a; }
+model { a ~ normal(sum(v), 1); }
+",
+    );
+    let data = DataEnv::new().with_dim("K", 4).with_dim("Kc", 3);
+    // v = [2, 3, 4], sum(v) = 9
+    let lp = log_density(&ok, &data, &ParamEnv::new().with_real("a", 9.0));
+    let expected = normal_lpdf(9.0, 9.0, 1.0);
+    assert!((lp - expected).abs() < 1e-12);
+}
+
+/// Astra R1 P1 #4: Tail-stable dynamic Cauchy `lcdf` & `lccdf` in `CompiledDensity` at
+/// `z = ±1e20`, `±1.0`, and `0.0` (value AND AD gradient parity, zero `-inf` cancellation!).
+#[test]
+fn astra_r1_cauchy_dynamic_lcdf_and_lccdf_tail_stability_and_grad() {
+    let lccdf_stan = r"
+data { real x; }
+parameters { real mu; }
+model { target += cauchy_lccdf(x | mu, 1.0); }
+";
+    let lcdf_stan = r"
+data { real x; }
+parameters { real mu; }
+model { target += cauchy_lcdf(x | mu, 1.0); }
+";
+    let imp_lccdf = import(lccdf_stan);
+    let imp_lcdf = import(lcdf_stan);
+
+    let plan_cc = compile_plan(&imp_lccdf.model, CompileOptions::default()).unwrap();
+    let plan_c = compile_plan(&imp_lcdf.model, CompileOptions::default()).unwrap();
+    let bound = BoundData::new().with_reals("x", vec![0.0]);
+    let post_cc = ReducedPosterior::bind(plan_cc, &bound).unwrap();
+    let post_c = ReducedPosterior::bind(plan_c, &bound).unwrap();
+    let mut scratch = ReducedScratch::default();
+
+    // With x = 0 and scale = 1, standardized z = (x - mu) / 1 = -mu.
+    // So mu = -z gives standardized argument z for both lccdf(z) and lcdf(z).
+    for z in [-1e20_f64, -1.0, 0.0, 1.0, 1e20] {
+        let mu = -z;
+        // Exact Cauchy tail values & exact derivatives w.r.t. mu = -z:
+        // d/dmu log S(x | mu, 1) = d/dmu log F(mu - x) = f(z) / S(z) > 0
+        // d/dmu log F(x | mu, 1) = d/dmu log F(x - mu) = -f(z) / F(z) < 0
+        let (exp_lccdf, exp_grad_cc) = if z > 1.0 {
+            let s = (1.0 / z).atan() / PI;
+            let f_over_s = (1.0 / (PI * (1.0 + z * z))) / s;
+            // At z = 1e20, 1 + z^2 = z^2, s = 1/(pi*z), so f / s = 1 / z = 1e-20.
+            let grad = if z.abs() > 1e8 { 1.0 / z } else { f_over_s };
+            (s.ln(), grad)
+        } else if z < -1.0 {
+            let tail = (-1.0 / z).atan() / PI;
+            let lccdf = (-tail).ln_1p();
+            let s = 1.0 - tail;
+            let grad = if z.abs() > 1e8 {
+                1.0 / (PI * z * z)
+            } else {
+                1.0 / (PI * (1.0 + z * z) * s)
+            };
+            (lccdf, grad)
+        } else {
+            let s = 0.5 - z.atan() / PI;
+            let grad = 1.0 / (PI * (1.0 + z * z) * s);
+            (s.ln(), grad)
+        };
+
+        let (exp_lcdf, exp_grad_c) = if z < -1.0 {
+            let f_val = (-1.0 / z).atan() / PI;
+            let grad = if z.abs() > 1e8 {
+                1.0 / z // negative since z < 0
+            } else {
+                -1.0 / (PI * (1.0 + z * z) * f_val)
+            };
+            (f_val.ln(), grad)
+        } else if z > 1.0 {
+            let tail = (1.0 / z).atan() / PI;
+            let lcdf = (-tail).ln_1p();
+            let f_val = 1.0 - tail;
+            let grad = if z.abs() > 1e8 {
+                -1.0 / (PI * z * z)
+            } else {
+                -1.0 / (PI * (1.0 + z * z) * f_val)
+            };
+            (lcdf, grad)
+        } else {
+            let f_val = 0.5 + z.atan() / PI;
+            let grad = -1.0 / (PI * (1.0 + z * z) * f_val);
+            (f_val.ln(), grad)
+        };
+
+        let mut g_cc = [0.0];
+        let Outcome::Finite(val_cc) = post_cc.eval_value_grad(&[mu], &mut g_cc, &mut scratch)
+        else {
+            panic!("cauchy_lccdf failed at z={z:e}");
+        };
+        assert!(
+            (val_cc - exp_lccdf).abs() <= 1e-12 * (1.0 + exp_lccdf.abs()),
+            "cauchy_lccdf at z={z:e}: got {val_cc:.15}, expected {exp_lccdf:.15}"
+        );
+        assert!(
+            (g_cc[0] - exp_grad_cc).abs() <= 1e-11 * exp_grad_cc.abs(),
+            "cauchy_lccdf AD grad at z={z:e}: got {:e}, expected {:e}",
+            g_cc[0],
+            exp_grad_cc
+        );
+
+        let mut g_c = [0.0];
+        let Outcome::Finite(val_c) = post_c.eval_value_grad(&[mu], &mut g_c, &mut scratch) else {
+            panic!("cauchy_lcdf failed at z={z:e}");
+        };
+        assert!(
+            (val_c - exp_lcdf).abs() <= 1e-12 * (1.0 + exp_lcdf.abs()),
+            "cauchy_lcdf at z={z:e}: got {val_c:.15}, expected {exp_lcdf:.15}"
+        );
+        assert!(
+            (g_c[0] - exp_grad_c).abs() <= 1e-11 * exp_grad_c.abs(),
+            "cauchy_lcdf AD grad at z={z:e}: got {:e}, expected {:e}",
+            g_c[0],
+            exp_grad_c
+        );
+
+        // Relative finite-difference check on all points including z = ±1e20!
+        let h = 1e-6 * mu.abs().max(1.0);
+        if let (Outcome::Finite(p), Outcome::Finite(m)) = (
+            post_cc.eval_value(&[mu + h], &mut scratch),
+            post_cc.eval_value(&[mu - h], &mut scratch),
+        ) {
+            let fd = (p - m) / (2.0 * h);
+            assert!(
+                (g_cc[0] - fd).abs() <= 1e-5 * fd.abs(),
+                "cauchy_lccdf FD at z={z:e}: AD={:e}, FD={:e}",
+                g_cc[0],
+                fd
+            );
+        }
+        if let (Outcome::Finite(p), Outcome::Finite(m)) = (
+            post_c.eval_value(&[mu + h], &mut scratch),
+            post_c.eval_value(&[mu - h], &mut scratch),
+        ) {
+            let fd = (p - m) / (2.0 * h);
+            assert!(
+                (g_c[0] - fd).abs() <= 1e-5 * fd.abs(),
+                "cauchy_lcdf FD at z={z:e}: AD={:e}, FD={:e}",
+                g_c[0],
+                fd
+            );
+        }
+    }
+}
+
+/// Astra R1 P2 #5: `dense.rs` (`qr_thin_row_major` / `CompiledDensity`) and `math.rs`
+/// (`qr_thin_ref` / `RefInterpreter`) agree identically on rank-deficient matrices (`[[0, 0], [1, 0]]`).
+#[test]
+fn astra_r1_rank_deficient_qr_agrees_across_dense_ref_and_compiled() {
+    let qr_stan = r"
+data {
+  int<lower=1> N;
+  int<lower=1> K;
+  matrix[N, K] X;
+  vector[N] y;
+}
+transformed data {
+  matrix[N, K] Q = qr_thin_Q(X);
+  matrix[K, K] R = qr_thin_R(X);
+}
+parameters {
+  vector[K] b;
+}
+model {
+  b ~ std_normal();
+  y ~ normal(Q * (R * b), 1.0);
+}
+";
+    let imported = import(qr_stan);
+    for rank_def in [
+        [0.0, 0.0, 1.0, 0.0],
+        [1.0, 2.0, 2.0, 4.0],
+        [0.0, 0.0, 0.0, 0.0],
+    ] {
+        // 1. dense.rs rejects rank-deficient matrix
+        assert!(qr_thin_row_major(2, 2, &rank_def).is_err());
+
+        // 2. RefInterpreter (`math.rs`) rejects rank-deficient matrix with Fault
+        let ref_data = DataEnv::new()
+            .with_dim("N", 2)
+            .with_dim("K", 2)
+            .with_reals("X", rank_def.to_vec())
+            .with_reals("y", vec![0.5, -0.5]);
+        let params = ParamEnv::new().with_reals("b", vec![0.2, -0.3]);
+        let ref_out = numenomics_ref::RefInterpreter::new(&imported.model)
+            .eval_log_density(&ref_data, &params);
+        assert!(
+            matches!(ref_out, Outcome::Fault { .. }),
+            "expected RefInterpreter Fault for rank-deficient QR {rank_def:?}, got {ref_out:?}"
+        );
+
+        // 3. CompiledDensity (`dense.rs`) rejects rank-deficient matrix at bind() time
+        let bound = BoundData::new()
+            .with_dim("N", 2)
+            .with_dim("K", 2)
+            .with_reals("X", rank_def.to_vec())
+            .with_reals("y", vec![0.5, -0.5]);
+        let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+        assert!(
+            ReducedPosterior::bind(plan, &bound).is_err(),
+            "expected CompiledDensity bind error for rank-deficient QR {rank_def:?}"
+        );
+    }
 }

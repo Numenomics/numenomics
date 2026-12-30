@@ -1098,10 +1098,15 @@ impl Emitter {
         if body.is_empty() || start_val < 2 {
             return Ok(false);
         }
-        let Ok(_end_dim) = self.scope.dims.resolve(end) else {
+        let shift = start_val - 1;
+        let Some(end_form) = self.scope.dims.form_of(end) else {
             return Ok(false);
         };
-        let shift = start_val - 1;
+        let Some(expected_len_form) =
+            end_form.add_scaled(&crate::dims::LinearForm::constant(shift), -1)
+        else {
+            return Ok(false);
+        };
         let is_var_minus_shift = |expr: &StanExpr| -> bool {
             matches!(
                 strip_parens(expr),
@@ -1173,6 +1178,12 @@ impl Emitter {
         let Some(target_dim) = common_dim else {
             return Ok(false);
         };
+        let Some(target_form) = self.scope.dims.dim_form(&target_dim) else {
+            return Ok(false);
+        };
+        if target_form != expected_len_form {
+            return Ok(false);
+        }
         self.check_recurrence_loop_var(var, line)?;
 
         let mut shifted_var = format!("{var}_0");
@@ -3544,6 +3555,14 @@ impl Emitter {
                 ("student_t", [nu, loc, scale]) => (Some(nu), loc, scale),
                 _ => continue,
             };
+            // Restrict strictly to scalar hyperparameters so vectorized `d_lccdf(0 | vec, ...)`
+            // (which sums over the vector and is then multiplied by `k`) is never mis-rewritten.
+            if !loc.ty.is_scalar()
+                || !scale.ty.is_scalar()
+                || nu_opt.is_some_and(|nu| !nu.ty.is_scalar())
+            {
+                continue;
+            }
             if !scale.is_valid_scale(self.scope.need)
                 || nu_opt.is_some_and(|nu| !nu.is_valid_scale(self.scope.need))
             {
@@ -3700,27 +3719,189 @@ impl Emitter {
     }
 
     fn expand_accumulator(&mut self, name: &str, negative: bool, line: usize) -> Res<Vec<Leaf>> {
+        let at = |r: Refusal| r.at(line);
         if negative || !self.loops.is_empty() {
             return refuse(
                 format!("scaled or repeated accumulator {name}"),
                 "add the accumulator to `target` once, outside loops",
             )
-            .map_err(|r| r.at(line));
+            .map_err(at);
         }
-        let accumulator = self.accumulated.entry(name.to_owned()).or_default();
-        let declares = |leaf: &Leaf| leaf.defines().is_some();
-        if accumulator.terms[..accumulator.counted]
-            .iter()
-            .any(declares)
+        let guard = self.active_guard().map_err(at)?;
+        let terms = {
+            let accumulator = self.accumulated.entry(name.to_owned()).or_default();
+            let declares = |leaf: &Leaf| leaf.defines().is_some();
+            if accumulator.terms[..accumulator.counted]
+                .iter()
+                .any(declares)
+            {
+                return refuse(
+                    format!("prior in {name} counted twice"),
+                    "`.num` declares each parameter with one prior; add the accumulator to `target` once",
+                )
+                .map_err(at);
+            }
+            accumulator.counted = accumulator.terms.len();
+            accumulator.terms.clone()
+        };
+        let Some(guard) = guard else {
+            return Ok(terms);
+        };
+        let mut out = Vec::with_capacity(terms.len());
+        for leaf in terms {
+            out.extend(self.gate_accumulated_leaf(leaf, &guard, line)?);
+        }
+        Ok(out)
+    }
+
+    /// Applies an active consumption-site `if` guard to a leaf expanded from an accumulator
+    /// (e.g. `lprior += ...; if (flag) target += lprior;`).
+    fn gate_accumulated_leaf(&mut self, leaf: Leaf, guard: &Expr, line: usize) -> Res<Vec<Leaf>> {
+        let at = |r: Refusal| r.at(line);
+        match leaf.kind {
+            LeafKind::Observe {
+                value,
+                category,
+                mut density,
+            } => {
+                let skip = guard.clone().simplify_not();
+                density.mi = Some(combine_mi(density.mi, skip).map_err(at)?);
+                if let Some(mi) = &density.mi {
+                    self.facts.check(mi).map_err(at)?;
+                }
+                Ok(vec![Leaf {
+                    kind: LeafKind::Observe {
+                        value,
+                        category,
+                        density,
+                    },
+                    ..leaf
+                }])
+            }
+            LeafKind::Potential(value) => {
+                let gated =
+                    Expr::map("select", vec![guard.clone(), value, Expr::real(0.0)]).map_err(at)?;
+                self.facts.check(&gated).map_err(at)?;
+                Ok(vec![Leaf {
+                    kind: LeafKind::Potential(gated),
+                    ..leaf
+                }])
+            }
+            LeafKind::Latent {
+                name,
+                target,
+                support,
+                density: Some(density),
+            } => {
+                let lp_expr = self.density_to_lpdf_expr(target, &density).map_err(at)?;
+                let gated = Expr::map("select", vec![guard.clone(), lp_expr, Expr::real(0.0)])
+                    .map_err(at)?;
+                self.facts.check(&gated).map_err(at)?;
+
+                // Declare the parameter unconditionally with `flat()` (0.0 log-density when
+                // the consumption guard is false), and attach the guarded prior as a potential.
+                let param = self
+                    .params
+                    .iter()
+                    .find(|p| p.name == name)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Refusal::new(
+                            format!("conditional prior on {name} in accumulator"),
+                            "move the prior inside the `if` block directly",
+                        )
+                        .at(line)
+                    })?;
+                let flat_target = Expr::new(
+                    Node::Var {
+                        name: param.name.clone(),
+                        kind: VarKind::Param,
+                        range: param.support.range(),
+                    },
+                    param.ty.clone(),
+                );
+                let array_of_intrinsic = matches!(
+                    param.support,
+                    Support::Simplex(_) | Support::Ordered(_) | Support::CholeskyCorr(_)
+                ) && !param.ty.array.is_empty();
+                let (flat_target, flat_frames) = if array_of_intrinsic {
+                    let frames = self.batch_frames(&param.ty.array, param.line)?;
+                    (flat_target.at_plates(&plates(&frames)).map_err(at)?, frames)
+                } else {
+                    (flat_target, Vec::new())
+                };
+                self.facts.check(&flat_target).map_err(at)?;
+                self.facts.dims.extend(param.ty.dims());
+                let flat_leaf = Leaf {
+                    line: param.line,
+                    frames: flat_frames,
+                    kind: LeafKind::Latent {
+                        name,
+                        target: flat_target,
+                        support,
+                        density: None,
+                    },
+                };
+                let pot_leaf = Leaf {
+                    line: leaf.line,
+                    frames: leaf.frames,
+                    kind: LeafKind::Potential(gated),
+                };
+                Ok(vec![flat_leaf, pot_leaf])
+            }
+            other => Ok(vec![Leaf {
+                kind: other,
+                ..leaf
+            }]),
+        }
+    }
+
+    /// Converts a declarative `Density` into its exact normalized `.num` log-density expression
+    /// when gating a prior expanded from an accumulator inside a conditional `if` block.
+    fn density_to_lpdf_expr(&self, target: Expr, density: &Density) -> Result<Expr, Refusal> {
+        if density.mi.is_some()
+            || matches!(density.modifier, Modifier::Trunc(..) | Modifier::Cens(..))
         {
             return refuse(
-                format!("prior in {name} counted twice"),
-                "`.num` declares each parameter with one prior; add the accumulator to `target` once",
-            )
-            .map_err(|r| r.at(line));
+                "truncated or censored prior in conditionally consumed accumulator",
+                "put the conditional prior inside the `if` block directly or apply it unconditionally",
+            );
         }
-        accumulator.counted = accumulator.terms.len();
-        Ok(accumulator.terms.clone())
+        let (stan_dist, lpdf_args, half_offset) = match (density.family, density.args.as_slice()) {
+            (DistFamily::Normal, args) => ("normal", args.to_vec(), false),
+            (DistFamily::HalfNormal, [s]) => ("normal", vec![Expr::int(0), s.clone()], true),
+            (DistFamily::Cauchy, args) => ("cauchy", args.to_vec(), false),
+            (DistFamily::HalfCauchy, [s]) => ("cauchy", vec![Expr::int(0), s.clone()], true),
+            (DistFamily::StudentT, args) => ("student_t", args.to_vec(), false),
+            (DistFamily::HalfStudentT, [nu, s]) => {
+                ("student_t", vec![nu.clone(), Expr::int(0), s.clone()], true)
+            }
+            (DistFamily::Laplace, args) => ("double_exponential", args.to_vec(), false),
+            (DistFamily::Exponential, args) => ("exponential", args.to_vec(), false),
+            (DistFamily::LogNormal, args) => ("lognormal", args.to_vec(), false),
+            (DistFamily::Gamma, args) => ("gamma", args.to_vec(), false),
+            (DistFamily::InvGamma, args) => ("inv_gamma", args.to_vec(), false),
+            (DistFamily::Beta, args) => ("beta", args.to_vec(), false),
+            (DistFamily::MvNormal, args) => ("multi_normal", args.to_vec(), false),
+            (DistFamily::MvNormalChol, args) => ("multi_normal_cholesky", args.to_vec(), false),
+            _ => {
+                return refuse(
+                    format!(
+                        "conditional `{}` prior in accumulator",
+                        density.family.as_str()
+                    ),
+                    "apply this prior unconditionally or write its log density directly in `target +=`",
+                );
+            }
+        };
+        let mut lp = crate::functions::lpdf(stan_dist, target, lpdf_args, self.scope.need)?;
+        if half_offset {
+            lp = Expr::bin(BinOp::Add, lp, Expr::real(std::f64::consts::LN_2))?;
+        }
+        if let Modifier::Weight(w) = &density.modifier {
+            lp = Expr::bin(BinOp::Mul, w.clone(), lp)?;
+        }
+        Ok(lp)
     }
 
     /// Every accumulated term must reach `target`, and every definition that

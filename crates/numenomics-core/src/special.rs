@@ -757,25 +757,77 @@ pub fn student_t_lccdf(x: f64, nu: f64, mu: f64, sigma: f64) -> f64 {
     if t == 0.0 {
         return -std::f64::consts::LN_2;
     }
+    let abs_t = t.abs();
+    // Huge-`nu` Cornish-Fisher normal asymptotic expansion when `t^2 / nu` is small,
+    // avoiding `lgamma((nu+1)/2) - lgamma(nu/2)` catastrophic cancellation.
+    if nu >= 1e8 && abs_t < 1e4 {
+        let t2 = t * t;
+        let z = t
+            * (1.0 - (t2 + 1.0) / (4.0 * nu)
+                + (13.0 * t2 * t2 + 8.0 * t2 + 3.0) / (96.0 * nu * nu));
+        return normal_lccdf(z);
+    }
     let a = 0.5 * nu;
     let b = 0.5;
-    let (px, py) = if t.abs() > 1e150 {
-        let ratio = (nu.sqrt() / t).powi(2);
-        (ratio, 1.0)
+    // Compute `px = nu / (nu + t^2)` and log-space `log_x`, `log_complement` without squaring
+    // `t` or `1/t` into overflow or underflow (handles extreme tails like `t = ±1e200` cleanly).
+    let ln_s = abs_t.ln() - 0.5 * nu.ln();
+    let (px, py, log_x, log_complement) = if ln_s > 20.0 {
+        let inv_s2 = if ln_s > 170.0 {
+            0.0
+        } else {
+            (-2.0 * ln_s).exp()
+        };
+        let ln1p_inv = inv_s2.ln_1p();
+        let log_x = -2.0 * ln_s - ln1p_inv;
+        let log_complement = -ln1p_inv;
+        (
+            inv_s2 / (1.0 + inv_s2),
+            1.0 / (1.0 + inv_s2),
+            log_x,
+            log_complement,
+        )
+    } else if ln_s < -20.0 {
+        let u = (2.0 * ln_s).exp();
+        let ln1p_u = u.ln_1p();
+        let log_x = -ln1p_u;
+        let log_complement = 2.0 * ln_s - ln1p_u;
+        (1.0 / (1.0 + u), u / (1.0 + u), log_x, log_complement)
     } else {
-        let u = (t * t) / nu;
-        (1.0 / (1.0 + u), u / (1.0 + u))
+        let u = (t / nu.sqrt()).powi(2);
+        let ln1p_u = u.ln_1p();
+        (1.0 / (1.0 + u), u / (1.0 + u), -ln1p_u, u.ln() - ln1p_u)
     };
+    // Exact Stirling ratio for `lgamma(a + 0.5) - lgamma(a)` at large `a` to avoid cancellation.
+    let ln_gamma_ratio = if a >= 1e4 {
+        let inv_a = 1.0 / a;
+        let inv_a2 = inv_a * inv_a;
+        0.5 * a.ln() - 0.125 * inv_a + (1.0 / 192.0) * inv_a * inv_a2
+            - (1.0 / 640.0) * inv_a * inv_a2 * inv_a2
+    } else {
+        lgamma(a + b) - lgamma(a)
+    };
+    let ln_beta_inv = ln_gamma_ratio - 0.5 * std::f64::consts::PI.ln();
     if t > 0.0 {
         let ln_ibeta = if px < (a + 1.0) / (a + b + 2.0) {
-            let ln_kernel = lgamma(a + b) - lgamma(a) - lgamma(b) + a * px.ln() + b * py.ln();
+            let ln_kernel = ln_beta_inv + a * log_x + b * log_complement;
             ln_kernel + (beta_fraction(a, b, px) / a).ln()
         } else {
-            beta_inc(a, b, px, py).ln()
+            let ln_comp =
+                ln_beta_inv + a * log_x + b * log_complement + (beta_fraction(b, a, py) / b).ln();
+            (-ln_comp.exp()).ln_1p()
         };
         -std::f64::consts::LN_2 + ln_ibeta
     } else {
-        (-0.5 * beta_inc(a, b, px, py)).ln_1p()
+        let ibeta = if px < (a + 1.0) / (a + b + 2.0) {
+            let ln_kernel = ln_beta_inv + a * log_x + b * log_complement;
+            (ln_kernel + (beta_fraction(a, b, px) / a).ln()).exp()
+        } else {
+            let ln_comp =
+                ln_beta_inv + a * log_x + b * log_complement + (beta_fraction(b, a, py) / b).ln();
+            (1.0 - ln_comp.exp()).max(0.0)
+        };
+        (-0.5 * ibeta).ln_1p()
     }
 }
 
@@ -871,5 +923,36 @@ mod student_t_lccdf_tests {
                 "nu=3 x={x} mu={mu} sigma={sigma}: got {got}, expected {expected}"
             );
         }
+        // Extreme upper tail (nu=1, t=1e200): exact Cauchy log(1 / (pi * 1e200)) ≈ -461.661748.
+        let extreme_hi = student_t_lccdf(1e200, 1.0, 0.0, 1.0);
+        let expected_hi = -200.0 * 10.0_f64.ln() - std::f64::consts::PI.ln();
+        assert!(extreme_hi.is_finite(), "expected finite, got {extreme_hi}");
+        assert!(
+            (extreme_hi - expected_hi).abs() < 1e-11,
+            "extreme upper tail: got {extreme_hi}, expected {expected_hi}"
+        );
+        // Extreme lower tail (nu=1, t=-1e200): finite and ~ -1 / (pi * 1e200) (within f64 of 0).
+        let extreme_lo = student_t_lccdf(-1e200, 1.0, 0.0, 1.0);
+        assert!(extreme_lo.is_finite(), "expected finite, got {extreme_lo}");
+        assert!(
+            extreme_lo <= 0.0 && extreme_lo > -1e-199,
+            "extreme lower tail out of bounds: {extreme_lo}"
+        );
+        // Huge nu (nu=1e12, t=±5.0): matches normal_lccdf(±5.0) without lgamma cancellation.
+        for t in [5.0_f64, -5.0_f64] {
+            let got = student_t_lccdf(t, 1e12, 0.0, 1.0);
+            let norm = normal_lccdf(t);
+            assert!(got.is_finite(), "huge nu t={t}: got {got}");
+            assert!(
+                (got - norm).abs() < 1e-8 * (1.0 + norm.abs()),
+                "huge nu t={t}: got {got}, normal_lccdf={norm}"
+            );
+        }
+        // Huge nu with large t (nu=1e12, t=1e6): finite via Stirling ratio.
+        let huge_nu_large_t = student_t_lccdf(1e6, 1e12, 0.0, 1.0);
+        assert!(
+            huge_nu_large_t.is_finite() && huge_nu_large_t < 0.0,
+            "huge nu large t: got {huge_nu_large_t}"
+        );
     }
 }

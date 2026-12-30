@@ -262,16 +262,32 @@ fn implicit_ql<const FMA: bool>(d: &mut [f64], e: &mut [f64], v: &mut [f64]) -> 
     true
 }
 
+/// Applies a Householder reflection `I - beta * v * v'` to columns `k..ncols` of a row-major
+/// `nrows x ncols` matrix starting at row `k`.
+fn apply_householder_cols(mat: &mut [f64], ncols: usize, k: usize, v: &[f64], beta: f64) {
+    let len = v.len();
+    for j in k..ncols {
+        let mut d = 0.0_f64;
+        for i in 0..len {
+            d += v[i] * mat[(k + i) * ncols + j];
+        }
+        let scale = beta * d;
+        for i in 0..len {
+            mat[(k + i) * ncols + j] -= scale * v[i];
+        }
+    }
+}
+
 /// Thin Householder QR decomposition `A = Q R` of a row-major `nrows x ncols` matrix
-/// (`nrows >= ncols >= 1`) with canonical non-negative `R` diagonal (matching Stan Math's
+/// (`nrows >= ncols >= 1`) with canonical strictly-positive `R` diagonal (matching Stan Math's
 /// `qr_thin_Q` / `qr_thin_R` sign convention).
 ///
 /// Returns `(Q, R)` in row-major layout where `Q` has shape `nrows x ncols` (`Q' Q = I`)
-/// and `R` has shape `ncols x ncols` (upper triangular with `R[j, j] >= 0`).
+/// and `R` has shape `ncols x ncols` (upper triangular with `R[j, j] > 0`).
 ///
 /// # Errors
-/// Returns an error if `nrows < ncols`, `ncols == 0`, `a.len() != nrows * ncols`, or any
-/// entry is non-finite.
+/// Returns an error if `nrows < ncols`, `ncols == 0`, `a.len() != nrows * ncols`, any
+/// entry is non-finite, or `a` is rank-deficient.
 pub fn qr_thin_row_major(
     nrows: usize,
     ncols: usize,
@@ -322,18 +338,7 @@ pub fn qr_thin_row_major(
             continue;
         }
         let beta = 2.0 / v_norm_sq;
-
-        // Apply `I - beta * v * v'` to trailing columns `j in k..ncols`.
-        for j in k..ncols {
-            let mut d = 0.0_f64;
-            for i in 0..len {
-                d += v[i] * r[(k + i) * ncols + j];
-            }
-            let scale = beta * d;
-            for i in 0..len {
-                r[(k + i) * ncols + j] -= scale * v[i];
-            }
-        }
+        apply_householder_cols(&mut r, ncols, k, &v, beta);
         r[k * ncols + k] = alpha_scaled * max_abs;
         for i in 1..len {
             r[(k + i) * ncols + k] = 0.0;
@@ -348,23 +353,18 @@ pub fn qr_thin_row_major(
     }
     for k in (0..ncols).rev() {
         let (ref v, beta) = reflectors[k];
-        if beta == 0.0 {
-            continue;
-        }
-        let len = nrows - k;
-        for j in k..ncols {
-            let mut d = 0.0_f64;
-            for i in 0..len {
-                d += v[i] * q[(k + i) * ncols + j];
-            }
-            let scale = beta * d;
-            for i in 0..len {
-                q[(k + i) * ncols + j] -= scale * v[i];
-            }
+        if beta != 0.0 {
+            apply_householder_cols(&mut q, ncols, k, v, beta);
         }
     }
 
-    // Extract upper-triangular `R` (`ncols x ncols`) and enforce canonical `R[j, j] >= 0`.
+    // Extract upper-triangular `R` (`ncols x ncols`) and enforce canonical `R[j, j] > 0`.
+    // Reject rank-deficient matrices consistently (thin QR is only unique for full column rank).
+    let max_entry = a.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    if max_entry == 0.0 {
+        return Err("qr_thin requires a full-column-rank matrix");
+    }
+    let rank_tol = 1e-13 * max_entry;
     let mut r_thin = vec![0.0; ncols * ncols];
     for i in 0..ncols {
         for j in i..ncols {
@@ -372,6 +372,9 @@ pub fn qr_thin_row_major(
         }
     }
     for j in 0..ncols {
+        if r_thin[j * ncols + j].abs() <= rank_tol {
+            return Err("qr_thin requires a full-column-rank matrix");
+        }
         if r_thin[j * ncols + j] < 0.0 {
             for c in j..ncols {
                 r_thin[j * ncols + c] = -r_thin[j * ncols + c];
@@ -631,8 +634,11 @@ mod tests {
                 }
             }
         }
-        // Reject nrows < ncols and singular matrices.
+        // Reject nrows < ncols, rank-deficient QR matrices, and singular inverse matrices.
         assert!(qr_thin_row_major(2, 3, &[1.0; 6]).is_err());
+        assert!(qr_thin_row_major(2, 2, &[0.0, 0.0, 1.0, 0.0]).is_err());
+        assert!(qr_thin_row_major(2, 2, &[0.0, 0.0, 0.0, 0.0]).is_err());
+        assert!(qr_thin_row_major(2, 2, &[1.0, 2.0, 2.0, 4.0]).is_err());
         assert!(matrix_inverse_row_major(2, &[1.0, 2.0, 2.0, 4.0]).is_err());
     }
 }

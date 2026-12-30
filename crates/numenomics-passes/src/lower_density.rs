@@ -8725,12 +8725,42 @@ impl<'a> LowerCtx<'a> {
         self.builder.bind(&lp)
     }
 
+    /// Tail-stable `log F_Cauchy(z)` via reciprocal symmetry `atan(u) + atan(1/u) = pi / 2`:
+    /// - `|z| <= 1`: `log(0.5 + atan(z) / pi)` (no cancellation, `F(z) in [1/4, 3/4]`)
+    /// - `z < -1`: `log(atan(-1 / z)) - log(pi)` (vanishing tail, no underflow or cancellation)
+    /// - `z > 1`: `log1p(-atan(1 / z) / pi)` (near-1 tail, no cancellation)
+    ///
+    /// Guarded with `cond_or` so each branch only executes in its own domain (no untaken
+    /// `1/0` or `log(0)` evaluation or AD adjoint contamination).
+    fn cauchy_lcdf_expr(&mut self, z: &Expr) -> Result<Expr, String> {
+        let z = self.builder.bind(z)?;
+        let inv_pi = Expr::c(1.0 / PI);
+        let mid = (Expr::c(0.5) + z.clone().apply(UnOp::Atan) * inv_pi.clone()).ln();
+        let neg_tail = (-z.clone()).apply(UnOp::Recip).apply(UnOp::Atan).ln() - Expr::c(PI.ln());
+        let pos_tail =
+            (-(z.clone().apply(UnOp::Recip).apply(UnOp::Atan) * inv_pi)).apply(UnOp::Ln1p);
+        let mid_only = self.cond_or(
+            BranchCmp::Gt,
+            z.clone().abs(),
+            Expr::c(1.0),
+            Expr::c(0.0),
+            mid,
+        )?;
+        let neg_or_mid =
+            self.cond_or(BranchCmp::Lt, z.clone(), Expr::c(-1.0), neg_tail, mid_only)?;
+        self.cond_or(BranchCmp::Gt, z, Expr::c(1.0), pos_tail, neg_or_mid)
+    }
+
     fn scalar_lcdf_clamped(
         &mut self,
         family: DistFamily,
         x: &Expr,
         args: &[Expr],
     ) -> Result<Expr, String> {
+        if family == DistFamily::Cauchy {
+            let z = (x.clone() - args[0].clone()) / args[1].clone();
+            return self.cauchy_lcdf_expr(&z);
+        }
         if family == DistFamily::Pareto {
             let m = self.builder.bind(&args[0])?;
             let xb = self.builder.bind(x)?;
@@ -8763,6 +8793,10 @@ impl<'a> LowerCtx<'a> {
         x: Expr,
         args: &[Expr],
     ) -> Result<Expr, String> {
+        if family == DistFamily::Cauchy {
+            let neg_z = (args[0].clone() - x) / args[1].clone();
+            return self.cauchy_lcdf_expr(&neg_z);
+        }
         if family == DistFamily::Wiener {
             return self.wiener_lccdf_expr(
                 x,
@@ -8864,8 +8898,8 @@ impl<'a> LowerCtx<'a> {
                     w.push(self.witness_pos_finite(&hi)?);
                     w.apply(with_lo_clamp)
                 } else {
-                    let l_hi = scalar_dist_lcdf(family, hi.clone(), args)?;
-                    let l_lo = scalar_dist_lcdf(family, lo.clone(), args)?;
+                    let l_hi = self.scalar_lcdf_clamped(family, &hi, args)?;
+                    let l_lo = self.scalar_lcdf_clamped(family, &lo, args)?;
                     l_hi.log_diff_exp(l_lo)
                 };
                 let mut w = WitnessAccum::default();
@@ -9218,14 +9252,6 @@ fn scalar_dist_expr(
 fn scalar_dist_lcdf(family: DistFamily, x: Expr, args: &[Expr]) -> Result<Expr, String> {
     match family {
         DistFamily::Normal => Ok(((x - args[0].clone()) / args[1].clone()).normal_lcdf()),
-        DistFamily::Cauchy => {
-            let z = (x - args[0].clone()) / args[1].clone();
-            if let Some(zv) = z.as_const() {
-                Ok(Expr::c((1.0_f64.atan2(-zv) / PI).ln()))
-            } else {
-                Ok((Expr::c(0.5) + z.apply(UnOp::Atan) / Expr::c(PI)).ln())
-            }
-        }
         DistFamily::LogNormal => Ok(((x.ln() - args[0].clone()) / args[1].clone()).normal_lcdf()),
         DistFamily::ShiftedLogNormal => {
             Ok((((x - args[2].clone()).ln() - args[0].clone()) / args[1].clone()).normal_lcdf())
@@ -9262,14 +9288,6 @@ fn scalar_dist_lcdf(family: DistFamily, x: Expr, args: &[Expr]) -> Result<Expr, 
 fn scalar_dist_lccdf(family: DistFamily, x: Expr, args: &[Expr]) -> Result<Expr, String> {
     match family {
         DistFamily::Normal => Ok(((x - args[0].clone()) / args[1].clone()).normal_lccdf()),
-        DistFamily::Cauchy => {
-            let z = (x - args[0].clone()) / args[1].clone();
-            if let Some(zv) = z.as_const() {
-                Ok(Expr::c((1.0_f64.atan2(zv) / PI).ln()))
-            } else {
-                Ok((Expr::c(0.5) + (-z).apply(UnOp::Atan) / Expr::c(PI)).ln())
-            }
-        }
         DistFamily::LogNormal => Ok(((x.ln() - args[0].clone()) / args[1].clone()).normal_lccdf()),
         DistFamily::ShiftedLogNormal => {
             Ok((((x - args[2].clone()).ln() - args[0].clone()) / args[1].clone()).normal_lccdf())
