@@ -1301,6 +1301,48 @@ fn expr_contains_user_ode(
     false
 }
 
+/// Outcome of checking a single support constraint on a lowered expression.
+///
+/// Runtime `AssertPosFinite` witnesses yield `0.0` (zero derivative) inside support and an
+/// internal `NaN` on violation without short-circuiting straight-line ops; public soundness
+/// relies on `CompiledDensity` rejecting non-finite objectives before reverse-mode AD or HVP.
+enum SupportWitness {
+    /// Statically verified inside support at bind/lower time: emits zero runtime ops.
+    Valid,
+    /// Statically violated at bind/lower time: factor is `-inf` (`OutsideSupport`) everywhere.
+    OutsideSupport,
+    /// Runtime additive witness (`0.0` with zero derivative inside support; `NaN` or `-inf`
+    /// outside support), keeping the factor body flat on the main tape for CSE & SIMD batching.
+    Runtime(Expr),
+}
+
+/// Accumulates static and branchless runtime support witnesses for one distribution factor.
+#[derive(Default)]
+struct WitnessAccum {
+    outside: bool,
+    terms: Vec<Expr>,
+}
+
+impl WitnessAccum {
+    fn push(&mut self, witness: SupportWitness) {
+        match witness {
+            SupportWitness::Valid => {}
+            SupportWitness::OutsideSupport => self.outside = true,
+            SupportWitness::Runtime(e) => self.terms.push(e),
+        }
+    }
+
+    fn apply(self, lp: Expr) -> Expr {
+        if self.outside || lp.as_const().is_some_and(|v| !v.is_finite()) {
+            Expr::c(f64::NEG_INFINITY)
+        } else if self.terms.is_empty() {
+            lp
+        } else {
+            lp + sum_exprs(self.terms)
+        }
+    }
+}
+
 struct LowerCtx<'a> {
     density: &'a Density<numenomics_model::Constrained>,
     model: &'a Model,
@@ -5518,15 +5560,31 @@ impl<'a> LowerCtx<'a> {
                     ));
                 }
                 let rows = val_t.data.len() / k;
-                // Build Dirichlet log-density without pre-binding `lgamma` outside the support
-                // guards so dynamic `alpha <= 0` or off-simplex `x` cleanly return `-inf`.
-                let sum_alpha = sum_exprs(alpha.data.clone());
-                let lg_sum = sum_alpha.apply(UnOp::Lgamma);
-                let lg_a: Vec<Expr> = alpha
-                    .data
-                    .iter()
-                    .map(|a| a.clone().apply(UnOp::Lgamma))
-                    .collect();
+                let mut witnesses = WitnessAccum::default();
+                for a in &alpha.data {
+                    witnesses.push(self.witness_pos_finite(a)?);
+                }
+                for r in 0..rows {
+                    let row_slice = &val_t.data[r * k..(r + 1) * k];
+                    let row_sum = sum_exprs(row_slice.to_vec());
+                    witnesses.push(self.witness_outside_cmp(
+                        BranchCmp::Gt,
+                        &(row_sum - Expr::c(1.0)).abs(),
+                        &Expr::c(1e-6),
+                    )?);
+                    for x in row_slice {
+                        witnesses.push(self.witness_pos_finite(x)?);
+                    }
+                }
+                if witnesses.outside {
+                    return self.emit_modified_scalar_lp(Expr::c(f64::NEG_INFINITY), modifier);
+                }
+                let sum_alpha = self.builder.bind(&sum_exprs(alpha.data.clone()))?;
+                let lg_sum = self.builder.bind(&sum_alpha.apply(UnOp::Lgamma))?;
+                let mut lg_a = Vec::with_capacity(k);
+                for a in &alpha.data {
+                    lg_a.push(self.builder.bind(&a.clone().apply(UnOp::Lgamma))?);
+                }
                 let mut terms = Vec::with_capacity(rows * (k + 1));
                 for r in 0..rows {
                     terms.push(lg_sum.clone());
@@ -5537,24 +5595,7 @@ impl<'a> LowerCtx<'a> {
                         );
                     }
                 }
-                let mut lp = sum_exprs(terms);
-                for a in &alpha.data {
-                    lp = self.guard_outside_neg_inf(BranchCmp::Le, a.clone(), Expr::c(0.0), lp)?;
-                }
-                for r in 0..rows {
-                    let row_slice = &val_t.data[r * k..(r + 1) * k];
-                    let row_sum = sum_exprs(row_slice.to_vec());
-                    lp = self.guard_outside_neg_inf(
-                        BranchCmp::Gt,
-                        (row_sum - Expr::c(1.0)).abs(),
-                        Expr::c(1e-6),
-                        lp,
-                    )?;
-                    for x in row_slice {
-                        lp =
-                            self.guard_outside_neg_inf(BranchCmp::Le, x.clone(), Expr::c(0.0), lp)?;
-                    }
-                }
+                let lp = witnesses.apply(sum_exprs(terms));
                 return self.emit_modified_scalar_lp(lp, modifier);
             }
             DistFamily::LkjCorrChol => {
@@ -5566,10 +5607,39 @@ impl<'a> LowerCtx<'a> {
                         val_t.data.len()
                     ));
                 }
+                let mut witnesses = WitnessAccum::default();
+                witnesses.push(self.witness_pos_finite(&eta)?);
+                // Match `numenomics-ref::math::lkj_corr_chol_logp` support checks on every row
+                // (including row 0): positive diagonal, zero upper triangle, and unit row norms.
+                for row in 0..n {
+                    let diag = &val_t.data[row * n + row];
+                    witnesses.push(self.witness_pos_finite(diag)?);
+                    for col in (row + 1)..n {
+                        let upper = &val_t.data[row * n + col];
+                        witnesses.push(self.witness_outside_cmp(
+                            BranchCmp::Gt,
+                            &upper.clone().abs(),
+                            &Expr::c(1e-6),
+                        )?);
+                    }
+                    let row_norm_sq = sum_exprs(
+                        (0..=row)
+                            .map(|col| val_t.data[row * n + col].clone().square())
+                            .collect(),
+                    );
+                    witnesses.push(self.witness_outside_cmp(
+                        BranchCmp::Gt,
+                        &(row_norm_sq - Expr::c(1.0)).abs(),
+                        &Expr::c(1e-6),
+                    )?);
+                }
+                if witnesses.outside {
+                    return self.emit_modified_scalar_lp(Expr::c(f64::NEG_INFINITY), modifier);
+                }
                 let mut terms = Vec::new();
                 #[allow(clippy::cast_precision_loss)]
                 let half_km1_plus_eta = Expr::c(0.5 * ((n - 1) as f64)) + eta.clone();
-                let lg_denom = half_km1_plus_eta.apply(UnOp::Lgamma);
+                let lg_denom = self.builder.bind(&half_km1_plus_eta.apply(UnOp::Lgamma))?;
                 for row in 1..n {
                     let diag = val_t.data[row * n + row].clone();
                     #[allow(clippy::cast_precision_loss)]
@@ -5582,34 +5652,7 @@ impl<'a> LowerCtx<'a> {
                     let exponent = Expr::c(k_minus_row - 2.0) + Expr::c(2.0) * eta.clone();
                     terms.push(exponent * diag.ln() - log_norm);
                 }
-                let mut lp = sum_exprs(terms);
-                lp = self.guard_outside_neg_inf(BranchCmp::Le, eta, Expr::c(0.0), lp)?;
-                // Match `numenomics-ref::math::lkj_corr_chol_logp` support checks on every row
-                // (including row 0): positive diagonal, zero upper triangle, and unit row norms.
-                for row in 0..n {
-                    let diag = val_t.data[row * n + row].clone();
-                    lp = self.guard_outside_neg_inf(BranchCmp::Le, diag, Expr::c(0.0), lp)?;
-                    for col in (row + 1)..n {
-                        let upper = val_t.data[row * n + col].clone();
-                        lp = self.guard_outside_neg_inf(
-                            BranchCmp::Gt,
-                            upper.abs(),
-                            Expr::c(1e-6),
-                            lp,
-                        )?;
-                    }
-                    let row_norm_sq = sum_exprs(
-                        (0..=row)
-                            .map(|col| val_t.data[row * n + col].clone().square())
-                            .collect(),
-                    );
-                    lp = self.guard_outside_neg_inf(
-                        BranchCmp::Gt,
-                        (row_norm_sq - Expr::c(1.0)).abs(),
-                        Expr::c(1e-6),
-                        lp,
-                    )?;
-                }
+                let lp = witnesses.apply(sum_exprs(terms));
                 return self.emit_modified_scalar_lp(lp, modifier);
             }
             DistFamily::OrderedLogistic => {
@@ -5688,17 +5731,17 @@ impl<'a> LowerCtx<'a> {
                         probs.len()
                     ));
                 }
-                let mut lp = probs[k].clone().ln();
+                let mut witnesses = WitnessAccum::default();
                 let sum_p = sum_exprs(probs.clone());
-                lp = self.guard_outside_neg_inf(
+                witnesses.push(self.witness_outside_cmp(
                     BranchCmp::Gt,
-                    (sum_p - Expr::c(1.0)).abs(),
-                    Expr::c(1e-6),
-                    lp,
-                )?;
+                    &(sum_p - Expr::c(1.0)).abs(),
+                    &Expr::c(1e-6),
+                )?);
                 for p in probs {
-                    lp = self.guard_outside_neg_inf(BranchCmp::Le, p.clone(), Expr::c(0.0), lp)?;
+                    witnesses.push(self.witness_pos_finite(p)?);
                 }
+                let lp = witnesses.apply(probs[k].clone().ln());
                 return self.emit_modified_scalar_lp(lp, modifier);
             }
             DistFamily::CategoricalLogit => {
@@ -5763,23 +5806,17 @@ impl<'a> LowerCtx<'a> {
                     Expr::c(f64::NEG_INFINITY)
                 } else {
                     terms.push(Expr::c(lgamma(total_n + 1.0)));
-                    let mut acc = sum_exprs(terms);
+                    let mut witnesses = WitnessAccum::default();
                     let sum_p = sum_exprs(probs.clone());
-                    acc = self.guard_outside_neg_inf(
+                    witnesses.push(self.witness_outside_cmp(
                         BranchCmp::Gt,
-                        (sum_p - Expr::c(1.0)).abs(),
-                        Expr::c(1e-6),
-                        acc,
-                    )?;
+                        &(sum_p - Expr::c(1.0)).abs(),
+                        &Expr::c(1e-6),
+                    )?);
                     for p in probs {
-                        acc = self.guard_outside_neg_inf(
-                            BranchCmp::Le,
-                            p.clone(),
-                            Expr::c(0.0),
-                            acc,
-                        )?;
+                        witnesses.push(self.witness_pos_finite(p)?);
                     }
-                    acc
+                    witnesses.apply(sum_exprs(terms))
                 };
                 return self.emit_modified_scalar_lp(lp, modifier);
             }
@@ -5869,16 +5906,11 @@ impl<'a> LowerCtx<'a> {
                         Expr::c(lgamma(total_n + 1.0)) + sum_a.clone().apply(UnOp::Lgamma)
                             - (Expr::c(total_n) + sum_a).apply(UnOp::Lgamma),
                     );
-                    let mut acc = sum_exprs(terms);
+                    let mut witnesses = WitnessAccum::default();
                     for a in alpha {
-                        acc = self.guard_outside_neg_inf(
-                            BranchCmp::Le,
-                            a.clone(),
-                            Expr::c(0.0),
-                            acc,
-                        )?;
+                        witnesses.push(self.witness_pos_finite(a)?);
                     }
-                    acc
+                    witnesses.apply(sum_exprs(terms))
                 };
                 return self.emit_modified_scalar_lp(lp, modifier);
             }
@@ -5980,17 +6012,28 @@ impl<'a> LowerCtx<'a> {
             } else if let Some(bounds) = modifier.and_then(DistModifier::trunc_bounds) {
                 let raw = self.lower_scalar_dist_expr(family, x.clone(), &a, unit_u.clone())?;
                 let norm = self.scalar_trunc_log_norm(family, &a, bounds)?;
-                let mut guarded =
-                    self.apply_family_support_guards(family, &x, &a, unit_u.is_some(), raw - norm)?;
-                if let Some(lo_e) = bounds.lo {
-                    let lo = self.lower_expr(lo_e)?.as_scalar()?.clone();
-                    guarded = self.guard_outside_neg_inf(BranchCmp::Lt, x.clone(), lo, guarded)?;
+                if norm.as_const().is_some_and(|v| !v.is_finite()) {
+                    Expr::c(f64::NEG_INFINITY)
+                } else {
+                    let mut guarded = self.apply_family_support_guards(
+                        family,
+                        &x,
+                        &a,
+                        unit_u.is_some(),
+                        raw - norm,
+                    )?;
+                    let mut bound_witnesses = WitnessAccum::default();
+                    if let Some(lo_e) = bounds.lo {
+                        let lo = self.lower_expr(lo_e)?.as_scalar()?.clone();
+                        bound_witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, &x, &lo)?);
+                    }
+                    if let Some(hi_e) = bounds.hi {
+                        let hi = self.lower_expr(hi_e)?.as_scalar()?.clone();
+                        bound_witnesses.push(self.witness_outside_cmp(BranchCmp::Gt, &x, &hi)?);
+                    }
+                    guarded = bound_witnesses.apply(guarded);
+                    guarded
                 }
-                if let Some(hi_e) = bounds.hi {
-                    let hi = self.lower_expr(hi_e)?.as_scalar()?.clone();
-                    guarded = self.guard_outside_neg_inf(BranchCmp::Gt, x.clone(), hi, guarded)?;
-                }
-                guarded
             } else {
                 let raw = self.lower_scalar_dist_expr(family, x.clone(), &a, unit_u.clone())?;
                 self.apply_family_support_guards(family, &x, &a, unit_u.is_some(), raw)?
@@ -6062,13 +6105,139 @@ impl<'a> LowerCtx<'a> {
         self.cond_or(cmp, lhs, rhs, Expr::c(f64::NEG_INFINITY), valid)
     }
 
+    /// Branchless witness enforcing `x > 0.0 && x.is_finite()`.
+    ///
+    /// Constant (`Stage::Data` / `Static`) inputs are verified once at bind/lower time with
+    /// zero runtime ops; dynamic inputs emit `UnOp::AssertPosFinite` (hash-consed / CSE'd
+    /// when shared across a plate and SIMD-batched when varying, never creating a `CondBranch`).
+    /// On violation, `AssertPosFinite` produces an internal `NaN` without short-circuiting
+    /// straight-line ops; `CompiledDensity` rejects non-finite objectives before reverse AD/HVP.
+    fn witness_pos_finite(&mut self, x: &Expr) -> Result<SupportWitness, String> {
+        if let Some(c) = x.as_const() {
+            return Ok(if c > 0.0 && c.is_finite() {
+                SupportWitness::Valid
+            } else {
+                SupportWitness::OutsideSupport
+            });
+        }
+        let w = self.builder.bind(&x.clone().apply(UnOp::AssertPosFinite))?;
+        Ok(SupportWitness::Runtime(w))
+    }
+
+    /// Branchless open unit-interval witness enforcing `0.0 < x < 1.0` (both finite).
+    ///
+    /// Because `x > 0.0` is enforced alongside `1.0 - x > 0.0`, `1.0 - x` cannot overflow to
+    /// `+inf` on any valid input, keeping `Beta`/`Bernoulli`/`Binomial`/`AsymLaplace`/`Wiener`
+    /// completely branchless.
+    fn push_unit_open_witnesses(
+        &mut self,
+        x: &Expr,
+        witnesses: &mut WitnessAccum,
+    ) -> Result<(), String> {
+        witnesses.push(self.witness_pos_finite(x)?);
+        let one_minus_x = Expr::c(1.0) - x.clone();
+        witnesses.push(self.witness_pos_finite(&one_minus_x)?);
+        Ok(())
+    }
+
+    /// Witness enforcing `lhs > rhs` with both operands finite, without false overflow rejection
+    /// when `lhs - rhs = +inf` (e.g. finite dynamic bounds `lhs = 1e308, rhs = -1e308`).
+    ///
+    /// Specializes comparisons against `0.0` to branchless `UnOp::AssertPosFinite`, and lowers
+    /// general dynamic pairs to a flat 0-capture standalone comparison (`Le -> -inf`, else `0.0`)
+    /// paired with branchless `assert_finite_expr` checks on any dynamic operand so `(+inf,
+    /// finite)`, `(finite, -inf)`, `(+inf, -inf)`, and `NaN` all fail closed identically to
+    /// `RefInterpreter`.
+    fn witness_gt(&mut self, lhs: &Expr, rhs: &Expr) -> Result<SupportWitness, String> {
+        if let (Some(a), Some(b)) = (lhs.as_const(), rhs.as_const()) {
+            return Ok(if a.is_finite() && b.is_finite() && a > b {
+                SupportWitness::Valid
+            } else {
+                SupportWitness::OutsideSupport
+            });
+        }
+        if lhs.as_const().is_some_and(|a| !a.is_finite())
+            || rhs.as_const().is_some_and(|b| !b.is_finite())
+        {
+            return Ok(SupportWitness::OutsideSupport);
+        }
+        if rhs.as_const() == Some(0.0) {
+            return self.witness_pos_finite(lhs);
+        }
+        if lhs.as_const() == Some(0.0) {
+            return self.witness_pos_finite(&(-rhs.clone()));
+        }
+        let lb = self.builder.bind(lhs)?;
+        let rb = self.builder.bind(rhs)?;
+        let out = self.builder.cond_branch(
+            BranchCmp::Le,
+            lb.clone(),
+            rb.clone(),
+            &[],
+            &[Expr::c(f64::NEG_INFINITY)],
+            &[Expr::c(0.0)],
+        )?;
+        let mut witness = out.into_iter().next().unwrap();
+        if lb.as_const().is_none() {
+            let fin_l = self.builder.bind(&assert_finite_expr(lb))?;
+            witness = witness + fin_l;
+        }
+        if rb.as_const().is_none() {
+            let fin_r = self.builder.bind(&assert_finite_expr(rb))?;
+            witness = witness + fin_r;
+        }
+        Ok(SupportWitness::Runtime(witness))
+    }
+
+    /// Support witness rejecting points where `lhs <cmp> rhs` holds (or either operand is
+    /// non-finite), without wrapping the factor body inside a `CondBranch`.
+    ///
+    /// - Constant (`Stage::Data` / `Static`) comparisons are checked once at bind/lower time.
+    /// - Strict zero-bound guards (`x <= 0` / `x >= 0` against `0.0`) lower to branchless
+    ///   `UnOp::AssertPosFinite`.
+    /// - Other dynamic comparisons emit a 0-capture standalone `CondBranch` (`-inf` vs `0.0`)
+    ///   whose bound operands allow automatic CSE across invariant plates and single-batch
+    ///   `CondBranchBatch` fusion across varying plates.
+    fn witness_outside_cmp(
+        &mut self,
+        cmp: BranchCmp,
+        lhs: &Expr,
+        rhs: &Expr,
+    ) -> Result<SupportWitness, String> {
+        if let (Some(a), Some(b)) = (lhs.as_const(), rhs.as_const()) {
+            let outside = !a.is_finite() || !b.is_finite() || eval_const_cmp(cmp, a, b);
+            return Ok(if outside {
+                SupportWitness::OutsideSupport
+            } else {
+                SupportWitness::Valid
+            });
+        }
+        match cmp {
+            BranchCmp::Le => self.witness_gt(lhs, rhs),
+            BranchCmp::Ge => self.witness_gt(rhs, lhs),
+            BranchCmp::Lt | BranchCmp::Gt | BranchCmp::Eq | BranchCmp::Ne => {
+                let lb = self.builder.bind(lhs)?;
+                let rb = self.builder.bind(rhs)?;
+                let out = self.builder.cond_branch(
+                    cmp,
+                    lb,
+                    rb,
+                    &[],
+                    &[Expr::c(f64::NEG_INFINITY)],
+                    &[Expr::c(0.0)],
+                )?;
+                Ok(SupportWitness::Runtime(out.into_iter().next().unwrap()))
+            }
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
-    fn apply_family_param_guards(
+    fn collect_family_param_witnesses(
         &mut self,
         family: DistFamily,
         args: &[Expr],
-        mut lp: Expr,
-    ) -> Result<Expr, String> {
+        witnesses: &mut WitnessAccum,
+    ) -> Result<(), String> {
         match family {
             DistFamily::Normal
             | DistFamily::Cauchy
@@ -6078,81 +6247,52 @@ impl<'a> LowerCtx<'a> {
             | DistFamily::SkewNormal
             | DistFamily::ShiftedLogNormal
             | DistFamily::GenExtremeValue => {
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Le, args[1].clone(), Expr::c(0.0), lp)?;
+                witnesses.push(self.witness_pos_finite(&args[1])?);
             }
             DistFamily::ExGaussian => {
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Le, args[1].clone(), Expr::c(0.0), lp)?;
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Le, args[2].clone(), Expr::c(0.0), lp)?;
+                witnesses.push(self.witness_pos_finite(&args[1])?);
+                witnesses.push(self.witness_pos_finite(&args[2])?);
             }
             DistFamily::AsymLaplace => {
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Le, args[1].clone(), Expr::c(0.0), lp)?;
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Le, args[2].clone(), Expr::c(0.0), lp)?;
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Ge, args[2].clone(), Expr::c(1.0), lp)?;
+                witnesses.push(self.witness_pos_finite(&args[1])?);
+                self.push_unit_open_witnesses(&args[2], witnesses)?;
             }
             DistFamily::VonMises => {
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Lt, args[1].clone(), Expr::c(0.0), lp)?;
+                witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, &args[1], &Expr::c(0.0))?);
             }
             DistFamily::BetaBinomialLogit => {
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Lt, args[0].clone(), Expr::c(0.0), lp)?;
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Le, args[2].clone(), Expr::c(0.0), lp)?;
+                witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, &args[0], &Expr::c(0.0))?);
+                witnesses.push(self.witness_pos_finite(&args[2])?);
             }
             DistFamily::Wiener => {
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Le, args[0].clone(), Expr::c(0.0), lp)?;
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Le, args[1].clone(), Expr::c(0.0), lp)?;
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Le, args[2].clone(), Expr::c(0.0), lp)?;
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Ge, args[2].clone(), Expr::c(1.0), lp)?;
+                witnesses.push(self.witness_pos_finite(&args[0])?);
+                witnesses.push(self.witness_pos_finite(&args[1])?);
+                self.push_unit_open_witnesses(&args[2], witnesses)?;
             }
             DistFamily::HalfNormal
             | DistFamily::HalfCauchy
             | DistFamily::Exponential
             | DistFamily::Poisson => {
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Le, args[0].clone(), Expr::c(0.0), lp)?;
+                witnesses.push(self.witness_pos_finite(&args[0])?);
             }
             DistFamily::Bernoulli => {
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Le, args[0].clone(), Expr::c(0.0), lp)?;
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Ge, args[0].clone(), Expr::c(1.0), lp)?;
+                self.push_unit_open_witnesses(&args[0], witnesses)?;
             }
             DistFamily::Binomial => {
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Lt, args[0].clone(), Expr::c(0.0), lp)?;
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Le, args[1].clone(), Expr::c(0.0), lp)?;
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Ge, args[1].clone(), Expr::c(1.0), lp)?;
+                witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, &args[0], &Expr::c(0.0))?);
+                self.push_unit_open_witnesses(&args[1], witnesses)?;
             }
             DistFamily::BinomialLogit => {
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Lt, args[0].clone(), Expr::c(0.0), lp)?;
+                witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, &args[0], &Expr::c(0.0))?);
             }
             DistFamily::BetaBinomial => {
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Lt, args[0].clone(), Expr::c(0.0), lp)?;
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Le, args[1].clone(), Expr::c(0.0), lp)?;
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Le, args[2].clone(), Expr::c(0.0), lp)?;
+                witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, &args[0], &Expr::c(0.0))?);
+                witnesses.push(self.witness_pos_finite(&args[1])?);
+                witnesses.push(self.witness_pos_finite(&args[2])?);
             }
             DistFamily::StudentT => {
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Le, args[0].clone(), Expr::c(0.0), lp)?;
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Le, args[2].clone(), Expr::c(0.0), lp)?;
+                witnesses.push(self.witness_pos_finite(&args[0])?);
+                witnesses.push(self.witness_pos_finite(&args[2])?);
             }
             DistFamily::HalfStudentT
             | DistFamily::Beta
@@ -6166,22 +6306,26 @@ impl<'a> LowerCtx<'a> {
             | DistFamily::Frechet
             | DistFamily::Gompertz
             | DistFamily::InvGaussian => {
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Le, args[0].clone(), Expr::c(0.0), lp)?;
-                lp =
-                    self.guard_outside_neg_inf(BranchCmp::Le, args[1].clone(), Expr::c(0.0), lp)?;
+                witnesses.push(self.witness_pos_finite(&args[0])?);
+                witnesses.push(self.witness_pos_finite(&args[1])?);
             }
             DistFamily::Uniform => {
-                lp = self.guard_outside_neg_inf(
-                    BranchCmp::Le,
-                    args[1].clone(),
-                    args[0].clone(),
-                    lp,
-                )?;
+                witnesses.push(self.witness_gt(&args[1], &args[0])?);
             }
             _ => {}
         }
-        Ok(lp)
+        Ok(())
+    }
+
+    fn apply_family_param_guards(
+        &mut self,
+        family: DistFamily,
+        args: &[Expr],
+        lp: Expr,
+    ) -> Result<Expr, String> {
+        let mut witnesses = WitnessAccum::default();
+        self.collect_family_param_witnesses(family, args, &mut witnesses)?;
+        Ok(witnesses.apply(lp))
     }
 
     fn apply_family_support_guards(
@@ -6190,9 +6334,10 @@ impl<'a> LowerCtx<'a> {
         x: &Expr,
         args: &[Expr],
         has_unit_u: bool,
-        mut lp: Expr,
+        lp: Expr,
     ) -> Result<Expr, String> {
-        lp = self.apply_family_param_guards(family, args, lp)?;
+        let mut witnesses = WitnessAccum::default();
+        self.collect_family_param_witnesses(family, args, &mut witnesses)?;
 
         // Guard value `x` against family support so out-of-support observations or
         // wider-support parameters always evaluate to `-inf` (`OutsideSupport`).
@@ -6210,63 +6355,110 @@ impl<'a> LowerCtx<'a> {
             | DistFamily::Frechet
             | DistFamily::Gompertz
             | DistFamily::InvGaussian => {
-                lp = self.guard_outside_neg_inf(BranchCmp::Le, x.clone(), Expr::c(0.0), lp)?;
+                witnesses.push(self.witness_pos_finite(x)?);
             }
             DistFamily::Beta | DistFamily::Kumaraswamy if !has_unit_u => {
-                lp = self.guard_outside_neg_inf(BranchCmp::Le, x.clone(), Expr::c(0.0), lp)?;
-                lp = self.guard_outside_neg_inf(BranchCmp::Ge, x.clone(), Expr::c(1.0), lp)?;
+                self.push_unit_open_witnesses(x, &mut witnesses)?;
             }
             DistFamily::Uniform => {
-                lp = self.guard_outside_neg_inf(BranchCmp::Lt, x.clone(), args[0].clone(), lp)?;
-                lp = self.guard_outside_neg_inf(BranchCmp::Gt, x.clone(), args[1].clone(), lp)?;
+                witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, x, &args[0])?);
+                witnesses.push(self.witness_outside_cmp(BranchCmp::Gt, x, &args[1])?);
             }
             DistFamily::ShiftedLogNormal => {
-                lp = self.guard_outside_neg_inf(BranchCmp::Le, x.clone(), args[2].clone(), lp)?;
+                witnesses.push(self.witness_gt(x, &args[2])?);
             }
             DistFamily::Wiener => {
-                lp = self.guard_outside_neg_inf(BranchCmp::Le, x.clone(), args[1].clone(), lp)?;
+                witnesses.push(self.witness_gt(x, &args[1])?);
             }
             DistFamily::Bernoulli | DistFamily::BernoulliLogit => {
-                lp = self.guard_outside_neg_inf(BranchCmp::Lt, x.clone(), Expr::c(0.0), lp)?;
-                lp = self.guard_outside_neg_inf(BranchCmp::Gt, x.clone(), Expr::c(1.0), lp)?;
+                witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, x, &Expr::c(0.0))?);
+                witnesses.push(self.witness_outside_cmp(BranchCmp::Gt, x, &Expr::c(1.0))?);
             }
             DistFamily::Binomial
             | DistFamily::BinomialLogit
             | DistFamily::BetaBinomial
             | DistFamily::BetaBinomialLogit => {
-                lp = self.guard_outside_neg_inf(BranchCmp::Lt, x.clone(), Expr::c(0.0), lp)?;
-                lp = self.guard_outside_neg_inf(BranchCmp::Gt, x.clone(), args[0].clone(), lp)?;
+                witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, x, &Expr::c(0.0))?);
+                witnesses.push(self.witness_outside_cmp(BranchCmp::Gt, x, &args[0])?);
             }
             DistFamily::Poisson
             | DistFamily::PoissonLog
             | DistFamily::NegBinomial2
             | DistFamily::NegBinomial2Log => {
-                lp = self.guard_outside_neg_inf(BranchCmp::Lt, x.clone(), Expr::c(0.0), lp)?;
+                witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, x, &Expr::c(0.0))?);
             }
             _ => {}
         }
-        Ok(lp)
+        Ok(witnesses.apply(lp))
     }
 
     /// Overflow-free `ln(1 + z^2)` (pudding `cauchy_log1p_large_z_recip`).
-    fn lower_log1p_sq(&mut self, z: Expr) -> Result<Expr, String> {
-        let az = z.clone().abs();
-        let inv = az.clone().recip();
-        let large = Expr::c(2.0) * az.clone().ln() + inv.square().apply(UnOp::Ln1p);
-        let small = z.square().apply(UnOp::Ln1p);
-        self.cond_or(BranchCmp::Gt, az, Expr::c(1e50), large, small)
+    ///
+    /// Uses a fixed 2-slot `CondBranch` template (`[z, |z|]`) with zero baked data constants
+    /// so plated `Cauchy` / `HalfCauchy` observations fuse into a single `CondBranchBatch`.
+    fn lower_log1p_sq(&mut self, z: &Expr) -> Result<Expr, String> {
+        if let Some(zv) = z.as_const() {
+            let az = zv.abs();
+            let v = if az > 1e50 {
+                2.0 * az.ln() + (az.recip() * az.recip()).ln_1p()
+            } else {
+                (zv * zv).ln_1p()
+            };
+            return Ok(Expr::c(v));
+        }
+        let z = self.builder.bind(z)?;
+        let az = self.builder.bind(&z.clone().abs())?;
+        let (sz, saz) = (Expr::slot(0), Expr::slot(1));
+        let large = Expr::c(2.0) * saz.clone().ln() + saz.recip().square().apply(UnOp::Ln1p);
+        let small = sz.square().apply(UnOp::Ln1p);
+        let out = self.builder.cond_branch(
+            BranchCmp::Gt,
+            az.clone(),
+            Expr::c(1e50),
+            &[z, az],
+            &[large],
+            &[small],
+        )?;
+        Ok(out.into_iter().next().unwrap())
     }
 
     /// Overflow-free `ln(1 + z^2 / nu)` for `nu > 0` (pudding `studentT_log1p_large_z_sqrt`).
-    fn lower_log1p_sq_div(&mut self, z: Expr, nu: Expr) -> Result<Expr, String> {
-        let az = z.clone().abs();
-        let s = nu.clone().sqrt();
-        let thresh = Expr::c(1e50) * s.clone();
-        let t = s.clone() * az.clone().recip();
-        let large = Expr::c(2.0) * az.clone().ln() - nu.ln() + t.square().apply(UnOp::Ln1p);
-        let r = z / s;
-        let small = r.square().apply(UnOp::Ln1p);
-        self.cond_or(BranchCmp::Gt, az, thresh, large, small)
+    ///
+    /// Uses a fixed 4-slot `CondBranch` template (`[z, |z|, sqrt(nu), ln(nu)]`) with zero baked
+    /// data constants so plated Student-t / Half-Student-t observations fuse into a single
+    /// `CondBranchBatch` while sharing `sqrt(nu)` and `ln(nu)` via CSE on the main tape.
+    fn lower_log1p_sq_div(&mut self, z: &Expr, nu: &Expr) -> Result<Expr, String> {
+        if let (Some(zv), Some(nuv)) = (z.as_const(), nu.as_const()) {
+            let az = zv.abs();
+            let s = nuv.sqrt();
+            let v = if az > 1e50 * s {
+                let t = s / az;
+                2.0 * az.ln() - nuv.ln() + (t * t).ln_1p()
+            } else {
+                let r = zv / s;
+                (r * r).ln_1p()
+            };
+            return Ok(Expr::c(v));
+        }
+        let z = self.builder.bind(z)?;
+        let az = self.builder.bind(&z.clone().abs())?;
+        let nu = self.builder.bind(nu)?;
+        let s = self.builder.bind(&nu.clone().sqrt())?;
+        let thresh = self.builder.bind(&(Expr::c(1e50) * s.clone()))?;
+        let ln_nu = self.builder.bind(&nu.ln())?;
+        let (sz, saz, ss, sln) = (Expr::slot(0), Expr::slot(1), Expr::slot(2), Expr::slot(3));
+        let t = ss.clone() * saz.clone().recip();
+        let large = Expr::c(2.0) * saz.ln() - sln + t.square().apply(UnOp::Ln1p);
+        let small = (sz / ss).square().apply(UnOp::Ln1p);
+        let out = self.builder.cond_branch(
+            BranchCmp::Gt,
+            az.clone(),
+            thresh,
+            &[z, az, s, ln_nu],
+            &[large],
+            &[small],
+        )?;
+        Ok(out.into_iter().next().unwrap())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -6280,12 +6472,12 @@ impl<'a> LowerCtx<'a> {
         match family {
             DistFamily::Cauchy => {
                 let z = (x - args[0].clone()) / args[1].clone();
-                let tail = self.lower_log1p_sq(z)?;
+                let tail = self.lower_log1p_sq(&z)?;
                 Ok(Expr::c(-LN_PI) - args[1].clone().ln() - tail)
             }
             DistFamily::HalfCauchy => {
                 let z = x / args[0].clone();
-                let tail = self.lower_log1p_sq(z)?;
+                let tail = self.lower_log1p_sq(&z)?;
                 Ok(Expr::c(LN_2 - LN_PI) - args[0].clone().ln() - tail)
             }
             DistFamily::StudentT => {
@@ -6293,7 +6485,7 @@ impl<'a> LowerCtx<'a> {
                 let half_p1 = Expr::c(0.5) * (nu.clone() + Expr::c(1.0));
                 let half_nu = Expr::c(0.5) * nu.clone();
                 let z = (x - mu) / s.clone();
-                let tail = self.lower_log1p_sq_div(z, nu.clone())?;
+                let tail = self.lower_log1p_sq_div(&z, &nu)?;
                 Ok(half_p1.clone().apply(UnOp::Lgamma)
                     - half_nu.apply(UnOp::Lgamma)
                     - Expr::c(0.5 * LN_PI)
@@ -6306,7 +6498,7 @@ impl<'a> LowerCtx<'a> {
                 let half_p1 = Expr::c(0.5) * (nu.clone() + Expr::c(1.0));
                 let half_nu = Expr::c(0.5) * nu.clone();
                 let z = x / s.clone();
-                let tail = self.lower_log1p_sq_div(z, nu.clone())?;
+                let tail = self.lower_log1p_sq_div(&z, &nu)?;
                 Ok(
                     Expr::c(LN_2 - 0.5 * LN_PI) + half_p1.clone().apply(UnOp::Lgamma)
                         - half_nu.apply(UnOp::Lgamma)
@@ -6331,9 +6523,11 @@ impl<'a> LowerCtx<'a> {
                     Expr::c(1.0),
                     beta,
                 )?;
-                let z = (x - mu) / safe_sigma.clone();
-                let k = safe_sigma / safe_beta.clone();
-                let u = (k.clone() - z.clone()) * Expr::c(FRAC_1_SQRT_2);
+                let z = self.builder.bind(&((x - mu) / safe_sigma.clone()))?;
+                let k = self.builder.bind(&(safe_sigma / safe_beta.clone()))?;
+                let u = self
+                    .builder
+                    .bind(&((k.clone() - z.clone()) * Expr::c(FRAC_1_SQRT_2)))?;
                 let u_nonneg = self.cond_or(
                     BranchCmp::Lt,
                     u.clone(),
@@ -6359,12 +6553,12 @@ impl<'a> LowerCtx<'a> {
                     Expr::c(1.0),
                     sigma,
                 )?;
-                let z = (x - mu) / safe_sigma.clone();
+                let z = self.builder.bind(&((x - mu) / safe_sigma.clone()))?;
                 let ez = (-z.clone()).exp();
                 let z2 = z.clone().square();
                 let gumbel_lp = -safe_sigma.clone().ln() - z.clone() - ez.clone()
                     + xi.clone() * (Expr::c(0.5) * z2.clone() - z.clone() - Expr::c(0.5) * z2 * ez);
-                let xi_abs = xi.clone().abs();
+                let xi_abs = self.builder.bind(&xi.clone().abs())?;
                 let xi_nz = self.cond_or(
                     BranchCmp::Lt,
                     xi_abs.clone(),
@@ -6430,8 +6624,10 @@ impl<'a> LowerCtx<'a> {
                     Expr::c(0.5),
                     beta_pos,
                 )?;
-                let t_star = safe_elapsed.clone() / safe_alpha.clone().square();
-                let w = Expr::c(1.0) - safe_beta;
+                let t_star = self
+                    .builder
+                    .bind(&(safe_elapsed.clone() / safe_alpha.clone().square()))?;
+                let w = self.builder.bind(&(Expr::c(1.0) - safe_beta))?;
                 let log_f0 = self.wiener_f0_log_expr(t_star, w.clone())?;
                 Ok(log_f0 + delta.clone() * safe_alpha.clone() * w
                     - Expr::c(0.5) * delta.square() * safe_elapsed
@@ -6928,18 +7124,32 @@ impl<'a> LowerCtx<'a> {
             if self.has_mi_nonfinite_data && expr_contains_nonfinite_const(&w) {
                 return Err("non-finite weight in distribution modifier".to_owned());
             }
-            let lp = self.builder.bind(&lp)?;
-            let ninf = Expr::c(f64::NEG_INFINITY);
-            // Guard `-inf` ahead of `w * lp` so constant/data `w == 0` cannot fold
-            // away support/parameter guards inside `lp` (use `Le`, not `Eq`, since
-            // `-inf - -inf` is NaN).
-            let weighted =
-                self.guard_outside_neg_inf(BranchCmp::Le, lp.clone(), ninf, w.clone() * lp)?;
-            self.guard_outside_neg_inf(BranchCmp::Lt, w, Expr::c(0.0), weighted)?
+            if let Some(wv) = w.as_const() {
+                if !wv.is_finite() || wv < 0.0 {
+                    Expr::c(f64::NEG_INFINITY)
+                } else if wv > 0.0 {
+                    // Finite `w > 0` preserves `-inf` and `NaN` (`AssertPosFinite`) identically.
+                    w * lp
+                } else {
+                    // Constant `w == 0`: preserve support/parameter guards inside `lp`.
+                    let lp = self.builder.bind(&lp)?;
+                    let ninf = Expr::c(f64::NEG_INFINITY);
+                    self.guard_outside_neg_inf(BranchCmp::Le, lp.clone(), ninf, w * lp)?
+                }
+            } else {
+                let lp = self.builder.bind(&lp)?;
+                let ninf = Expr::c(f64::NEG_INFINITY);
+                // Guard `-inf` ahead of `w * lp` so dynamic `w == 0` cannot fold
+                // away support/parameter guards inside `lp` (use `Le`, not `Eq`, since
+                // `-inf - -inf` is NaN).
+                let weighted =
+                    self.guard_outside_neg_inf(BranchCmp::Le, lp.clone(), ninf, w.clone() * lp)?;
+                self.guard_outside_neg_inf(BranchCmp::Lt, w, Expr::c(0.0), weighted)?
+            }
         } else {
             lp
         };
-        if final_lp.as_const() == Some(f64::NEG_INFINITY) {
+        if final_lp.as_const().is_some_and(|v| !v.is_finite()) {
             self.always_outside_support = true;
             return Ok(());
         }
@@ -6981,7 +7191,7 @@ impl<'a> LowerCtx<'a> {
     fn scalar_lcdf_clamped(
         &mut self,
         family: DistFamily,
-        x: Expr,
+        x: &Expr,
         args: &[Expr],
     ) -> Result<Expr, String> {
         let raw = scalar_dist_lcdf(family, x.clone(), args)?;
@@ -6989,7 +7199,9 @@ impl<'a> LowerCtx<'a> {
             family,
             DistFamily::Exponential | DistFamily::LogNormal | DistFamily::Weibull
         ) {
-            self.guard_outside_neg_inf(BranchCmp::Le, x, Expr::c(0.0), raw)
+            let mut witnesses = WitnessAccum::default();
+            witnesses.push(self.witness_pos_finite(x)?);
+            Ok(witnesses.apply(raw))
         } else {
             Ok(raw)
         }
@@ -7040,7 +7252,7 @@ impl<'a> LowerCtx<'a> {
                 if self.has_mi_nonfinite_data && expr_contains_nonfinite_const(&hi) {
                     return Err("non-finite censoring/truncation bound in modifier".to_owned());
                 }
-                self.scalar_lcdf_clamped(family, hi, args)?
+                self.scalar_lcdf_clamped(family, &hi, args)?
             }
             (Some(lo_e), Some(hi_e)) => {
                 let lo = self.lower_expr(lo_e)?.as_scalar()?.clone();
@@ -7054,34 +7266,32 @@ impl<'a> LowerCtx<'a> {
                     family,
                     DistFamily::Exponential | DistFamily::LogNormal | DistFamily::Weibull
                 ) {
-                    let l_hi = self.scalar_lcdf_clamped(family, hi.clone(), args)?;
+                    let l_hi = self.scalar_lcdf_clamped(family, &hi, args)?;
                     let l_lo_raw = scalar_dist_lcdf(family, lo.clone(), args)?;
                     let both_pos = l_hi.clone().log_diff_exp(l_lo_raw);
                     let with_lo_clamp =
                         self.cond_or(BranchCmp::Le, lo.clone(), Expr::c(0.0), l_hi, both_pos)?;
-                    self.guard_outside_neg_inf(
-                        BranchCmp::Le,
-                        hi.clone(),
-                        Expr::c(0.0),
-                        with_lo_clamp,
-                    )?
+                    let mut w = WitnessAccum::default();
+                    w.push(self.witness_pos_finite(&hi)?);
+                    w.apply(with_lo_clamp)
                 } else {
                     let l_hi = scalar_dist_lcdf(family, hi.clone(), args)?;
                     let l_lo = scalar_dist_lcdf(family, lo.clone(), args)?;
                     l_hi.log_diff_exp(l_lo)
                 };
-                self.guard_outside_neg_inf(BranchCmp::Le, hi, lo, interval_lp)?
+                let mut w = WitnessAccum::default();
+                w.push(self.witness_gt(&hi, &lo)?);
+                w.apply(interval_lp)
             }
             (None, None) => return Err("empty censoring bounds".into()),
         };
         if family == DistFamily::Wiener {
-            let mut lp = raw;
-            lp = self.guard_outside_neg_inf(BranchCmp::Le, args[0].clone(), Expr::c(0.0), lp)?;
+            let mut witnesses = WitnessAccum::default();
+            witnesses.push(self.witness_pos_finite(&args[0])?);
             // Survival convention allows `tau == 0.0` (only `tau < 0.0` is outside support).
-            lp = self.guard_outside_neg_inf(BranchCmp::Lt, args[1].clone(), Expr::c(0.0), lp)?;
-            lp = self.guard_outside_neg_inf(BranchCmp::Le, args[2].clone(), Expr::c(0.0), lp)?;
-            lp = self.guard_outside_neg_inf(BranchCmp::Ge, args[2].clone(), Expr::c(1.0), lp)?;
-            return Ok(lp);
+            witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, &args[1], &Expr::c(0.0))?);
+            self.push_unit_open_witnesses(&args[2], &mut witnesses)?;
+            return Ok(witnesses.apply(raw));
         }
         self.apply_family_param_guards(family, args, raw)
     }

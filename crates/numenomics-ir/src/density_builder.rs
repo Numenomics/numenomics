@@ -84,13 +84,24 @@ impl CompiledVectorMap {
         }
     }
 
-    /// Evaluate the vector map at `inputs`, writing results into `out`.
+    /// Evaluate the vector map at `inputs`, writing results into `out`, reusing a
+    /// thread-local [`ProgramScratch`] to avoid per-call heap allocations in steady state.
     ///
     /// # Panics
     /// Panics if `inputs.len() != self.dim()` or `out.len() != self.out_dim()`.
     pub fn eval(&self, inputs: &[f64], out: &mut [f64]) {
-        let mut scratch = ProgramScratch::default();
-        self.eval_with_scratch(inputs, out, &mut scratch);
+        thread_local! {
+            static EVAL_SCRATCH: core::cell::RefCell<ProgramScratch> =
+                core::cell::RefCell::new(ProgramScratch::default());
+        }
+        EVAL_SCRATCH.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                self.eval_with_scratch(inputs, out, &mut guard);
+            } else {
+                let mut fallback = ProgramScratch::default();
+                self.eval_with_scratch(inputs, out, &mut fallback);
+            }
+        });
     }
 }
 

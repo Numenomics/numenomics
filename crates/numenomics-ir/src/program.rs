@@ -1337,9 +1337,26 @@ impl ProgramBuilder {
     }
 
     /// Apply `map`; returns one node per output.
+    ///
+    /// When every argument is a compile-time constant (`Stage::Data` / `Static`), evaluates
+    /// `map` once at lower time and returns constant nodes so pure data-stage array maps
+    /// (e.g. `Cholesky`, `SolveLower`, `Eigen`, `MatMul`, `ConstMatMul`, `Hypot`,
+    /// `LogSumExpRows`, `CondBranch`, `Rk45`) are never recomputed on every leapfrog step.
     pub(crate) fn call(&mut self, map: ArrayMap, args: Vec<u32>) -> Vec<u32> {
         debug_assert_eq!(args.len(), map.n_in());
         let n_out = map.n_out();
+        if !args.is_empty() && args.iter().all(|&id| self.as_const(id).is_some()) {
+            let inputs: Vec<f64> = args
+                .iter()
+                .map(|&id| self.as_const(id).expect("checked constant"))
+                .collect();
+            let mut out = vec![0.0; n_out];
+            let mut work = vec![0.0; map.n_work()];
+            map.forward_mode::<false>(&inputs, &mut out, &mut work);
+            if out.iter().all(|v| v.is_finite()) {
+                return out.into_iter().map(|v| self.constant(v)).collect();
+            }
+        }
         let same = |c: &&Call| c.args == args && *c.map == map;
         let first = if let Some(c) = self.calls.iter().find(same) {
             c.first
@@ -3152,5 +3169,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stage_data_const_array_map_calls_fold_at_compile_time() {
+        // 1. Constant Cholesky + SolveLower fold completely into `TNode::Const` with zero
+        //    runtime `ArrayMap` calls (`calls_len() == 0`) and exact numerical values.
+        let mut b = ProgramBuilder::new(1, Vec::new());
+        // 2x2 SPD matrix [[4.0, 2.0], [2.0, 5.0]] -> L = [[2.0, 0.0], [1.0, 2.0]].
+        let a_packed = vec![b.constant(4.0), b.constant(2.0), b.constant(5.0)];
+        let l_packed = b.call(ArrayMap::Cholesky { n: 2 }, a_packed);
+        assert_eq!(b.calls_len(), 0, "constant Cholesky must fold at call time");
+        assert!((b.as_const(l_packed[0]).unwrap() - 2.0).abs() < 1e-14);
+        assert!((b.as_const(l_packed[1]).unwrap() - 1.0).abs() < 1e-14);
+        assert!((b.as_const(l_packed[2]).unwrap() - 2.0).abs() < 1e-14);
+
+        let mut solve_args = l_packed;
+        solve_args.push(b.constant(4.0));
+        solve_args.push(b.constant(6.0));
+        let sol = b.call(ArrayMap::SolveLower { n: 2 }, solve_args);
+        assert_eq!(
+            b.calls_len(),
+            0,
+            "constant SolveLower must fold at call time"
+        );
+        // L * [2.0, 2.0]^T = [4.0, 2.0 + 4.0]^T = [4.0, 6.0]^T.
+        assert!((b.as_const(sol[0]).unwrap() - 2.0).abs() < 1e-14);
+        assert!((b.as_const(sol[1]).unwrap() - 2.0).abs() < 1e-14);
+
+        // 2. Constant Hypot folds to exact 5.0.
+        let h_args = vec![b.constant(3.0), b.constant(4.0)];
+        let h = b.call(ArrayMap::Hypot, h_args);
+        assert_eq!(b.calls_len(), 0);
+        assert!((b.as_const(h[0]).unwrap() - 5.0).abs() < 1e-14);
+
+        // 3. Non-SPD constant Cholesky produces non-finite outputs, so folding is skipped and
+        //    runtime evaluation cleanly surfaces NaN / OutsideSupport.
+        let bad_packed = vec![b.constant(-1.0), b.constant(0.0), b.constant(1.0)];
+        let bad_l = b.call(ArrayMap::Cholesky { n: 2 }, bad_packed);
+        assert_eq!(
+            b.calls_len(),
+            1,
+            "non-finite constant Cholesky must stay on tape for OutsideSupport parity"
+        );
+        let (_, vals, _) = run(&b, &bad_l, &[0.0]);
+        assert!(vals.iter().all(|v| v.is_nan()));
     }
 }
