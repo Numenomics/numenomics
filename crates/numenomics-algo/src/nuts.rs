@@ -28,7 +28,10 @@ use numenomics_core::rng::{PhaseDomain, Philox4x32, Substream};
 use numenomics_core::simd;
 use numenomics_core::special::log_add_exp;
 use numenomics_core::stats;
+use numenomics_diag::DiagnosticWorkspace;
+#[cfg(test)]
 use numenomics_diag::ess::bulk_tail_ess;
+#[cfg(test)]
 use numenomics_diag::rhat::rank_split_rhat;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -9095,54 +9098,38 @@ pub fn assemble_nuts_result(
         }
     }
 
-    // Compute per-parameter rank-split-Rhat, bulk/tail ESS, and MCSE (parallelized across params).
-    let compute_param_diag = |p: usize| {
-        let param_base = p * n_draws * n_chains;
-        let chain_slices: Vec<&[f64]> = (0..n_chains)
-            .map(|c| {
-                let start = param_base + c * n_draws;
-                &col_major[start..start + n_draws]
-            })
-            .collect();
-
-        let rhat = rank_split_rhat(&chain_slices);
-        let ess = bulk_tail_ess(&chain_slices);
-
-        // Compute pooled sample standard deviation for MCSE = sd / sqrt(ess_bulk).
-        let param_all = &col_major[param_base..param_base + n_draws * n_chains];
-        let total_n = param_all.len() as f64;
-        let mean = param_all.iter().sum::<f64>() / total_n;
-        let var = if param_all.len() > 1 {
-            param_all
-                .iter()
-                .map(|&x| (x - mean) * (x - mean))
-                .sum::<f64>()
-                / (total_n - 1.0)
-        } else {
-            0.0
-        };
-        let param_mcse = if ess.ess_bulk > 0.0 && ess.ess_bulk.is_finite() {
-            var.sqrt() / ess.ess_bulk.sqrt()
-        } else {
-            f64::NAN
-        };
-
-        (
-            rhat.value,
-            rhat.status,
-            ess.ess_bulk,
-            ess.ess_tail,
-            param_mcse,
-        )
-    };
-
+    // Compute per-parameter rank-split-Rhat, bulk/tail ESS, and MCSE (parallelized across params,
+    // reusing one DiagnosticWorkspace per worker thread for zero steady-state allocations).
+    let param_stride = n_draws * n_chains;
     #[cfg(feature = "parallel")]
     let param_diags: Vec<_> = (0..n_params)
         .into_par_iter()
-        .map(compute_param_diag)
+        .map_init(
+            || DiagnosticWorkspace::new(n_chains, n_draws),
+            |ws, p| {
+                let param_base = p * param_stride;
+                ws.compute_contiguous(
+                    &col_major[param_base..param_base + param_stride],
+                    n_chains,
+                    n_draws,
+                )
+            },
+        )
         .collect();
     #[cfg(not(feature = "parallel"))]
-    let param_diags: Vec<_> = (0..n_params).map(compute_param_diag).collect();
+    let param_diags: Vec<_> = {
+        let mut ws = DiagnosticWorkspace::new(n_chains, n_draws);
+        (0..n_params)
+            .map(|p| {
+                let param_base = p * param_stride;
+                ws.compute_contiguous(
+                    &col_major[param_base..param_base + param_stride],
+                    n_chains,
+                    n_draws,
+                )
+            })
+            .collect()
+    };
 
     let mut split_rank_rhat = Vec::with_capacity(n_params);
     let mut rhat_status = Vec::with_capacity(n_params);
@@ -9150,12 +9137,12 @@ pub fn assemble_nuts_result(
     let mut ess_tail = Vec::with_capacity(n_params);
     let mut mcse = Vec::with_capacity(n_params);
 
-    for (rhat_val, status, bulk, tail, param_mcse) in param_diags {
-        split_rank_rhat.push(rhat_val);
-        rhat_status.push(status);
-        ess_bulk.push(bulk);
-        ess_tail.push(tail);
-        mcse.push(param_mcse);
+    for diag in param_diags {
+        split_rank_rhat.push(diag.rhat.value);
+        rhat_status.push(diag.rhat.status);
+        ess_bulk.push(diag.ess_bulk);
+        ess_tail.push(diag.ess_tail);
+        mcse.push(diag.mcse);
     }
 
     let e_bfmi: Vec<f64> = chains.iter().map(|c| compute_e_bfmi(&c.energies)).collect();
