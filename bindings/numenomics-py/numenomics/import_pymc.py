@@ -2233,6 +2233,10 @@ class _PyMcTranslator:
                 if "int" not in str(getattr(cur, "dtype", "")):
                     return False
             else:
+                if _apply_of(cur, "Cast") is not None and str(getattr(cur, "dtype", "")).startswith(
+                    "float"
+                ):
+                    return False
                 stack.extend(owner.inputs)
         return found_leaf
 
