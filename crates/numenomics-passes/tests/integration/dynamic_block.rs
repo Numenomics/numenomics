@@ -2499,3 +2499,126 @@ model markov_pass5_reserve[seq T, Obs](
     let q = vec![0.1; post.layout().total_dim];
     assert_fd_grad_parity(&post, &q, 1e-9, "markov_pass5_reserve");
 }
+
+#[test]
+fn dynamic_block_whitened_primal_nonzero_mu_survives_1e8_cancellation() {
+    // Regression test for catastrophic cancellation in nonzero-`mu0` whitened primal residual:
+    // N = 24, P = 16, X[:, 0] = 1e8 (others 0), mu0[0] = 1.0 (others 0), y_i = 1e8 + 1.0,
+    // sigma = 1.0, tiny tau = 1e-200.
+    // Exact residual is r_i = (1e8 + 1.0) - 1e8 * 1.0 = 1.0 => ||r||^2 = 24.0
+    // (an expanded `||y||^2 - 2 m^T X^T y + m^T G m` cancels to 0.0 -> log-density error of 12!).
+    let reg = ModuleRegistry::new();
+    let (n, p) = (24_usize, 16_usize);
+    let src = r"
+module test.whitened_primal_cancel_1e8
+model whitened_primal_cancel_1e8[P = 16, Obs](
+    X: real[Obs, P],
+    mu_mask: real[P],
+    y: real[Obs],
+) {
+    mu0 ~ normal(0.0, 2.0)
+    tau: positive ~ half_normal(1.0)
+    sigma: positive ~ exponential(1.0)
+    plate j in P {
+        lam[j]: positive ~ half_normal(1.0)
+        beta[j] ~ normal(mu0 * mu_mask[j], tau * lam[j])
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(dot(X[i], beta), sigma)
+    }
+}
+";
+    let model = compile_source(src, &reg, Some("whitened_primal_cancel_1e8")).expect("compile");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile_plan");
+    assert_eq!(plan.dynamic_block_eliminations.len(), 1);
+    plan.replay_certificates().expect("cert replay");
+
+    let mut x_mat = vec![0.0_f64; n * p];
+    for i in 0..n {
+        x_mat[i * p] = 1e8;
+    }
+    let mut mu_mask = vec![0.0_f64; p];
+    mu_mask[0] = 1.0;
+    let y = vec![1e8 + 1.0; n];
+
+    let data = BoundData::new()
+        .with_dim("P", p)
+        .with_dim("Obs", n)
+        .with_reals("X", x_mat)
+        .with_reals("mu_mask", mu_mask)
+        .with_reals("y", y);
+    let post = ReducedPosterior::bind(plan, &data).expect("bind");
+
+    // Probe at mu0 = 1.0, tau = 1e-200, sigma = 1.0, lam[j] = 1.0 (unconstrained: [1.0, ln(1e-200), 0.0, 0.0...]).
+    let mut q = vec![0.0_f64; 3 + p];
+    q[0] = 1.0;
+    q[1] = (1e-200_f64).ln();
+    q[2] = 0.0;
+    let mut eval = post.evaluator();
+    let mut grad = vec![0.0; q.len()];
+    let Outcome::Finite(got_lp) = eval.value_grad(&q, &mut grad) else {
+        panic!("expected finite lp at 1e8 shift + tau=1e-200");
+    };
+
+    // Analytic marginal log-density:
+    // Exact residual r_i = 1.0 => ||r||^2 = 24.0 => log_lik = -12 * ln(2*pi) - 0.5 * 24.0.
+    // Priors + log_jac(q[1] + q[2] + sum q[3..]):
+    // - mu0 ~ normal(0, 2): -0.5*ln(2*pi) - ln(2) - 0.125
+    // - tau ~ half_normal(1): 0.5*ln(2/pi) - 0.5*tau^2 + ln(tau)
+    // - sigma ~ exponential(1): -1.0 + 0.0
+    // - lam[j] = 1.0 ~ half_normal(1): P * (0.5*ln(2/pi) - 0.5 + 0.0)
+    let half_ln_2pi = 0.5 * (2.0 * std::f64::consts::PI).ln();
+    let half_ln_2_over_pi = 0.5 * (2.0 / std::f64::consts::PI).ln();
+    let analytic_log_lik = -(n as f64) * half_ln_2pi - 0.5 * (n as f64);
+    let expected_prior_jac = (-half_ln_2pi - 2.0_f64.ln() - 0.125)
+        + (half_ln_2_over_pi + q[1])
+        + (-1.0)
+        + (p as f64) * (half_ln_2_over_pi - 0.5);
+    let expected_lp = analytic_log_lik + expected_prior_jac;
+    assert!(
+        (got_lp - expected_lp).abs() <= 1e-10 * (1.0 + expected_lp.abs()),
+        "1e8 cancellation mismatch: got={got_lp}, expected={expected_lp}, err={:.3e}",
+        (got_lp - expected_lp).abs()
+    );
+
+    // Exact analytic gradients at (mu0=1, tau=1e-200, sigma=1, lam=1):
+    // - d/d(mu0): -mu0/4 + sum_i (1e8 * r_i) / sigma^2 = -0.25 + 24e8
+    // - d/d(q_tau): 1.0 - tau^2 + O(1e-384) = 1.0
+    // - d/d(q_sigma): -sigma + 1 - N + ||r||^2 / sigma^2 = -1 + 1 - 24 + 24 = 0.0
+    // - d/d(q_lam[j]): 1.0 - lam[j]^2 + O(1e-384) = 0.0
+    let exp_g0 = -0.25 + (n as f64) * 1e8;
+    let exp_g1 = 1.0_f64;
+    let exp_g2 = 0.0_f64;
+    assert!(
+        (grad[0] - exp_g0).abs() <= 1e-10 * (1.0 + exp_g0.abs()),
+        "grad[0] mismatch: got={}, expected={exp_g0}, err={:.3e}",
+        grad[0],
+        (grad[0] - exp_g0).abs()
+    );
+    assert!(
+        (grad[1] - exp_g1).abs() <= 1e-10,
+        "grad[1] mismatch: got={}, expected={exp_g1}",
+        grad[1]
+    );
+    assert!(
+        (grad[2] - exp_g2).abs() <= 1e-10,
+        "grad[2] mismatch: got={}, expected={exp_g2}",
+        grad[2]
+    );
+    for (j, &gj) in grad[3..].iter().enumerate() {
+        assert!(
+            gj.abs() <= 1e-10,
+            "grad[lam[{j}]] mismatch: got={gj}, expected=0.0"
+        );
+    }
+
+    // Whitened conditional reconstruction also succeeds cleanly with exact finite mode `[1.0, 0, ...]`!
+    let (mode_vars, log_cond) = post
+        .conditional_dynamic_block_draw_log_density(&q, 0, &vec![0.0; p])
+        .expect("whitened recon at 1e8 + tau=1e-200");
+    assert!(log_cond.is_finite());
+    assert!((mode_vars[0].1[0] - 1.0).abs() < 1e-12);
+    for &v in &mode_vars[0].1[1..] {
+        assert!(v.abs() < 1e-195, "expected ~0 for inactive coords, got {v}");
+    }
+}

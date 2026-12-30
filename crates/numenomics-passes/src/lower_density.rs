@@ -9681,8 +9681,9 @@ impl LowerCtx<'_> {
             self.plate_indices.remove(&ev.plate_dim);
         }
 
-        // Optional `X^T (X (s ⊙ μ))` shift when `prior_mean != 0`.
-        let xt_prior_shift: Option<Vec<Expr>> = if has_nonzero_mu {
+        // When `prior_mean != 0`, compute `r = y - offset - X (s ⊙ μ)` and `X^T r` directly
+        // (zero catastrophic cancellation when `y ≈ X (s ⊙ μ)` at `1e8` scale!).
+        let direct_xtr: Option<Vec<Expr>> = if has_nonzero_mu {
             let mut x_col_major = vec![0.0_f64; obs_count * v_len];
             for i in 0..obs_count {
                 let row_off = i * v_len;
@@ -9693,10 +9694,18 @@ impl LowerCtx<'_> {
             let x_mu = self
                 .builder
                 .const_mat_mul(obs_count, v_len, x_col_major, 1, &scaled_mu)?;
+            let mut resid = Vec::with_capacity(obs_count);
+            for (i, &yi) in y_raw.iter().enumerate() {
+                let r = match &offset_b {
+                    None => Expr::c(yi) - x_mu[i].clone(),
+                    Some(off) => Expr::c(yi) - off.clone() - x_mu[i].clone(),
+                };
+                resid.push(self.builder.bind(&r)?);
+            }
             // `x_row_major` (`N x P` row-major) is identical to `X^T` (`P x N` column-major).
             Some(
                 self.builder
-                    .const_mat_mul(v_len, obs_count, x_row_major.clone(), 1, &x_mu)?,
+                    .const_mat_mul(v_len, obs_count, x_row_major.clone(), 1, &resid)?,
             )
         } else {
             None
@@ -9706,10 +9715,10 @@ impl LowerCtx<'_> {
         let mut b_tilde = Vec::with_capacity(dim);
         for p in 0..dim {
             let wd_p = self.builder.bind(&(w.clone() * d_perm[p].clone()))?;
-            let mut rhs_p = Expr::c(stat_cyc[p]) + delta_bar.clone() * Expr::c(stat_c[p]);
-            if let Some(ref xts) = xt_prior_shift {
-                rhs_p = rhs_p - xts[bound.perm_fwd[p]].clone();
-            }
+            let rhs_p = match &direct_xtr {
+                Some(xtr) => xtr[bound.perm_fwd[p]].clone(),
+                None => Expr::c(stat_cyc[p]) + delta_bar.clone() * Expr::c(stat_c[p]),
+            };
             b_tilde.push(wd_p.clone() * rhs_p);
             w_d.push(wd_p);
         }
@@ -9951,37 +9960,43 @@ impl LowerCtx<'_> {
             }
         }
 
-        // Unshifted `X^T r_0` and optional `O(P^2)` shift `G (s ⊙ μ)` for nonzero `prior_mean`.
-        let mut xtr0 = Vec::with_capacity(v_len);
-        for k in 0..v_len {
-            let rhs_k = Expr::c(stat_cyc[k]) + delta_bar.clone() * Expr::c(stat_c[k]);
-            xtr0.push(self.builder.bind(&rhs_k)?);
-        }
+        // When `prior_mean == 0`, use the strictly `O(P^2)` centered sufficient-statistics path
+        // (zero `O(N)` IR nodes for HSGP / Horseshoe). When `prior_mean != 0`, form the exact
+        // residual `r = y - c - X (s ⊙ μ)` directly so `‖r‖² = ∑ r_i²` and `X^T r` have zero
+        // catastrophic cancellation even when `y ≈ X (s ⊙ μ)` at `1e8` scale!
         let (resid_sq, xtr_shifted) = if has_nonzero_mu {
-            let mut g_full_col_major = vec![0.0_f64; v_len * v_len];
-            for r in 0..v_len {
-                let base_idx = packed_lower_idx(r, 0);
-                for c in 0..=r {
-                    let g_rc = stat_g[base_idx + c];
-                    g_full_col_major[c * v_len + r] = g_rc;
-                    g_full_col_major[r * v_len + c] = g_rc;
+            let mut x_col_major = vec![0.0_f64; obs_count * v_len];
+            for i in 0..obs_count {
+                let row_off = i * v_len;
+                for j in 0..v_len {
+                    x_col_major[j * obs_count + i] = x_row_major[row_off + j];
                 }
             }
-            let g_mu = self
+            let x_mu = self
                 .builder
-                .const_mat_mul(v_len, v_len, g_full_col_major, 1, &scaled_mu)?;
-            let mut cross_terms = Vec::with_capacity(v_len);
-            let mut quad_mu_terms = Vec::with_capacity(v_len);
-            let mut shifted = Vec::with_capacity(v_len);
-            for k in 0..v_len {
-                cross_terms.push(scaled_mu[k].clone() * xtr0[k].clone());
-                quad_mu_terms.push(scaled_mu[k].clone() * g_mu[k].clone());
-                shifted.push(xtr0[k].clone() - g_mu[k].clone());
+                .const_mat_mul(obs_count, v_len, x_col_major, 1, &scaled_mu)?;
+            let mut resid = Vec::with_capacity(obs_count);
+            let mut sq_terms = Vec::with_capacity(obs_count);
+            for (i, &yi) in y_raw.iter().enumerate() {
+                let r = match &offset_b {
+                    None => Expr::c(yi) - x_mu[i].clone(),
+                    Some(off) => Expr::c(yi) - off.clone() - x_mu[i].clone(),
+                };
+                let r_b = self.builder.bind(&r)?;
+                sq_terms.push(r_b.clone() * r_b.clone());
+                resid.push(r_b);
             }
-            let r_sq =
-                resid_sq_0 - Expr::c(2.0) * sum_exprs(cross_terms) + sum_exprs(quad_mu_terms);
-            (r_sq, shifted)
+            // `x_row_major` (`N x P` row-major) is identical to `X^T` (`P x N` column-major).
+            let xtr =
+                self.builder
+                    .const_mat_mul(v_len, obs_count, x_row_major.clone(), 1, &resid)?;
+            (sum_exprs(sq_terms), xtr)
         } else {
+            let mut xtr0 = Vec::with_capacity(v_len);
+            for k in 0..v_len {
+                let rhs_k = Expr::c(stat_cyc[k]) + delta_bar.clone() * Expr::c(stat_c[k]);
+                xtr0.push(self.builder.bind(&rhs_k)?);
+            }
             (resid_sq_0, xtr0)
         };
         let base_obs = Expr::c(-n_f64 * HALF_LN_2PI)
