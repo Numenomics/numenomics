@@ -46,8 +46,8 @@ use numenomics_diag::cascade_audit::{
 };
 use numenomics_engine::cascade::target::Target;
 use numenomics_engine::cascade::{
-    CascadeConfig as ProdCascadeConfig, CascadeKernel, CascadeOutput, OutputContract,
-    run_cascade as run_prod_cascade,
+    CascadeConfig as ProdCascadeConfig, CascadeKernel, CascadeOutput, LogZReliability,
+    OutputContract, run_cascade as run_prod_cascade,
 };
 use numenomics_engine::prism::{
     ObservationSchema, ParamSupport, Prism, PrismArtifact, PrismConfig,
@@ -2034,15 +2034,34 @@ fn mams_cascade_summary(
 }
 
 fn prod_cascade_summary(out: &CascadeOutput) -> serde_json::Value {
-    let log_evidence = out
-        .integral_estimate
-        .as_ref()
-        .and_then(|est| est.absolute_log_z_hat.or(Some(est.log_z_hat)));
+    let (log_evidence, log_z_se, log_z_reliability) = match out.integral_estimate.as_ref() {
+        Some(est) => {
+            let reliability = match est.log_z_reliability {
+                LogZReliability::Reliable => "reliable",
+                LogZReliability::Unreliable => "unreliable",
+            };
+            // Issue #317: withhold `log_evidence` (`null`) whenever `log_z_reliability` is
+            // `Unreliable` (`MCSE >= 0.3` or non-finite). For exact-normalized targets delegate
+            // strictly to `est.reliable_log_z()`; for relative integrals publish only when reliable.
+            let log_ev = if est.is_absolute_evidence {
+                est.reliable_log_z()
+            } else if est.log_z_reliability.is_reliable() {
+                Some(est.log_z_hat)
+            } else {
+                None
+            };
+            let se = est.log_z_mcse.is_finite().then_some(est.log_z_mcse);
+            (log_ev, se, Some(reliability))
+        }
+        None => (None, None, None),
+    };
     serde_json::json!({
         "engine": "cascade-0.8",
         "route": "Cascade",
         "kernel": out.diagnostics.kernel,
         "log_evidence": log_evidence,
+        "log_z_se": log_z_se,
+        "log_z_reliability": log_z_reliability,
         "eval_count": out.diagnostics.total_evals,
         "n_chains": out.n_chains(),
         "n_draws": out.draws_per_chain(),
@@ -5981,5 +6000,97 @@ pub unsafe extern "C" fn numenomics_prism_free(model: *mut NumenomicsPrismModel)
         unsafe {
             drop(Box::from_raw(model));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numenomics_engine::cascade::{CascadeDiagnostics, IntegralEstimateSummary};
+
+    fn sample_output(integral_estimate: Option<IntegralEstimateSummary>) -> CascadeOutput {
+        CascadeOutput {
+            chains: vec![vec![vec![0.0]; 4]; 2],
+            log_weights: None,
+            integral_estimate,
+            abstained: false,
+            abstain_reason: None,
+            diagnostics: CascadeDiagnostics::default(),
+        }
+    }
+
+    fn sample_ie(
+        provenance: NormalizationProvenance,
+        log_z_hat: f64,
+        log_z_mcse: f64,
+    ) -> IntegralEstimateSummary {
+        let is_absolute_evidence = matches!(provenance, NormalizationProvenance::Exact);
+        let log_z_reliability = LogZReliability::from_mcse(log_z_mcse);
+        IntegralEstimateSummary {
+            normalization_provenance: provenance,
+            is_absolute_evidence,
+            log_z_reliability,
+            absolute_log_z_hat: (is_absolute_evidence && log_z_reliability.is_reliable())
+                .then_some(log_z_hat),
+            log_z_lb: None,
+            log_z_ub: None,
+            log_z_hat,
+            log_z_mcse,
+            mean_estimate: vec![0.0],
+            mean_mcse: vec![0.01],
+            second_moment_estimate: vec![1.0],
+            kish_ess: 100.0,
+            psis_khat: 0.1,
+            defensive_alpha: 0.1,
+            n_replicates: 8,
+            points_per_replicate: 32,
+            total_evals: 256,
+        }
+    }
+
+    #[test]
+    fn prod_cascade_summary_enforces_mcse_gate_and_emits_reliability() {
+        // 1. Exact target with MCSE >= 0.3 -> log_evidence MUST be null and status "unreliable".
+        let unreliable_exact =
+            sample_output(Some(sample_ie(NormalizationProvenance::Exact, -4.2, 0.35)));
+        let json = prod_cascade_summary(&unreliable_exact);
+        assert!(
+            json["log_evidence"].is_null(),
+            "unreliable exact estimate must withhold log_evidence: {json}"
+        );
+        assert_eq!(json["log_z_reliability"], serde_json::json!("unreliable"));
+        assert_eq!(json["log_z_se"], serde_json::json!(0.35));
+
+        // 2. Relative target with MCSE >= 0.3 -> also withheld (null) and "unreliable".
+        let unreliable_rel = sample_output(Some(sample_ie(
+            NormalizationProvenance::Unknown,
+            -4.2,
+            0.40,
+        )));
+        let json_rel = prod_cascade_summary(&unreliable_rel);
+        assert!(
+            json_rel["log_evidence"].is_null(),
+            "unreliable relative estimate must withhold log_evidence: {json_rel}"
+        );
+        assert_eq!(
+            json_rel["log_z_reliability"],
+            serde_json::json!("unreliable")
+        );
+        assert_eq!(json_rel["log_z_se"], serde_json::json!(0.40));
+
+        // 3. Exact target with MCSE < 0.3 -> published log_evidence and status "reliable".
+        let reliable_exact =
+            sample_output(Some(sample_ie(NormalizationProvenance::Exact, -1.25, 0.02)));
+        let json_ok = prod_cascade_summary(&reliable_exact);
+        assert_eq!(json_ok["log_evidence"], serde_json::json!(-1.25));
+        assert_eq!(json_ok["log_z_reliability"], serde_json::json!("reliable"));
+        assert_eq!(json_ok["log_z_se"], serde_json::json!(0.02));
+
+        // 4. Absent integral estimate -> all three fields null.
+        let none_out = sample_output(None);
+        let json_none = prod_cascade_summary(&none_out);
+        assert!(json_none["log_evidence"].is_null());
+        assert!(json_none["log_z_se"].is_null());
+        assert!(json_none["log_z_reliability"].is_null());
     }
 }

@@ -23,7 +23,7 @@ use std::time::Instant;
 use numenomics_cascade::cascade::engine::{
     CascadeConfig, CascadeDiagnostics, CascadeKernel, CollapsedNormalGroup,
     CollapsedNormalHierarchy, DEFAULT_SQUEEZE_BINS, GaussianLocationPrior, GroupSuffBounds,
-    OutputContract, ScalePrior1D, SqueezeError, run_cascade_with_model,
+    LogZReliability, OutputContract, ScalePrior1D, SqueezeError, run_cascade_with_model,
 };
 use numenomics_cascade::target::Target;
 use numenomics_core::oracle::NormalizationProvenance;
@@ -161,6 +161,10 @@ pub struct BenchOutput {
     pub reconstruct_s: f64,
     /// Monte Carlo standard error of `log_z` (when estimated via `IntegralEstimate`; `0.0` in 0-D).
     pub log_z_se: Option<f64>,
+    /// Typed reliability status of `log_z` gated by `MCSE < 0.3` (issue #317; when `Unreliable`,
+    /// `log_z` is withheld as `None` while `log_z_se` remains reported for diagnostics).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_z_reliability: Option<LogZReliability>,
     /// Evaluation counter provenance (`"native_engine_counter"` or `"exact_0d_analytic"`).
     pub evals_source: String,
 }
@@ -2857,17 +2861,20 @@ impl NativeCascadeSession {
             .diagnostics
             .kernel
             .map_or_else(|| "Abstained".to_owned(), |k| format!("{k:?}"));
-        let (log_z, log_z_lb, log_z_ub, log_z_se) = match &out.integral_estimate {
+        let (log_z, log_z_lb, log_z_ub, log_z_se, log_z_reliability) = match &out.integral_estimate
+        {
             Some(ie) if ie.is_absolute_evidence => (
-                ie.absolute_log_z_hat,
+                ie.reliable_log_z(),
                 ie.log_z_lb,
                 ie.log_z_ub,
                 Some(ie.log_z_mcse),
+                Some(ie.log_z_reliability),
             ),
             _ => (
                 None,
                 out.diagnostics.log_z_lb,
                 out.diagnostics.log_z_ub,
+                None,
                 None,
             ),
         };
@@ -2905,6 +2912,7 @@ impl NativeCascadeSession {
             compile_s: self.compile_s,
             reconstruct_s,
             log_z_se,
+            log_z_reliability,
             evals_source: evals_source.clone(),
         };
 
@@ -2925,6 +2933,7 @@ impl NativeCascadeSession {
                 log_z_lb: bench.log_z_lb,
                 log_z_ub: bench.log_z_ub,
                 log_z_se: bench.log_z_se,
+                log_z_reliability: bench.log_z_reliability,
             },
             &evals_source,
             out.abstain_reason.as_deref(),
@@ -3056,17 +3065,20 @@ impl NativeCascadeSession {
         }
 
         let n_faults = target.faults();
-        let (log_z, log_z_lb, log_z_ub, log_z_se) = match &out.integral_estimate {
+        let (log_z, log_z_lb, log_z_ub, log_z_se, log_z_reliability) = match &out.integral_estimate
+        {
             Some(ie) if ie.is_absolute_evidence => (
-                ie.absolute_log_z_hat,
+                ie.reliable_log_z(),
                 ie.log_z_lb,
                 ie.log_z_ub,
                 Some(ie.log_z_mcse),
+                Some(ie.log_z_reliability),
             ),
             _ => (
                 None,
                 out.diagnostics.log_z_lb,
                 out.diagnostics.log_z_ub,
+                None,
                 None,
             ),
         };
@@ -3093,6 +3105,7 @@ impl NativeCascadeSession {
                 log_z_lb,
                 log_z_ub,
                 log_z_se,
+                log_z_reliability,
             },
             evals_source,
             out.abstain_reason.as_deref(),
@@ -3323,9 +3336,11 @@ impl NativeCascadeSession {
         // Zero Monte Carlo SE for exact 0-D analytic evaluation (asserted by
         // `zero_dim_exact_elimination_returns_analytic_log_z_and_draws`); `log_z_lb`/`log_z_ub`
         // stay `None` because 0-D does not compute outward-rounded interval bounds.
-        let (log_z, log_z_se) = match (logp, &self.provenance) {
-            (Some(v), NormalizationProvenance::Exact) => (Some(v), Some(0.0)),
-            _ => (None, None),
+        let (log_z, log_z_se, log_z_reliability) = match (logp, &self.provenance) {
+            (Some(v), NormalizationProvenance::Exact) => {
+                (Some(v), Some(0.0), Some(LogZReliability::Reliable))
+            }
+            _ => (None, None, None),
         };
         let evals_source = "exact_0d_analytic".to_owned();
         let diag = CascadeDiagnostics {
@@ -3375,6 +3390,7 @@ impl NativeCascadeSession {
             compile_s: self.compile_s,
             reconstruct_s,
             log_z_se,
+            log_z_reliability,
             evals_source: evals_source.clone(),
         };
 
@@ -3395,6 +3411,7 @@ impl NativeCascadeSession {
                 log_z_lb: bench.log_z_lb,
                 log_z_ub: bench.log_z_ub,
                 log_z_se: bench.log_z_se,
+                log_z_reliability: bench.log_z_reliability,
             },
             &evals_source,
             abstain_reason.as_deref(),
@@ -3455,9 +3472,11 @@ impl NativeCascadeSession {
         // Zero Monte Carlo SE for exact 0-D analytic evaluation (asserted by
         // `zero_dim_exact_elimination_returns_analytic_log_z_and_draws`); `log_z_lb`/`log_z_ub`
         // stay `None` because 0-D does not compute outward-rounded interval bounds.
-        let (log_z, log_z_se) = match (logp, &self.provenance) {
-            (Some(v), NormalizationProvenance::Exact) => (Some(v), Some(0.0)),
-            _ => (None, None),
+        let (log_z, log_z_se, log_z_reliability) = match (logp, &self.provenance) {
+            (Some(v), NormalizationProvenance::Exact) => {
+                (Some(v), Some(0.0), Some(LogZReliability::Reliable))
+            }
+            _ => (None, None, None),
         };
         let ret_chains = if abstained { 0 } else { n_chains };
         let ret_draws = if abstained { 0 } else { draws_per_chain };
@@ -3495,6 +3514,7 @@ impl NativeCascadeSession {
                 log_z_lb: None,
                 log_z_ub: None,
                 log_z_se,
+                log_z_reliability,
             },
             evals_source,
             abstain_reason.as_deref(),
@@ -3692,15 +3712,22 @@ impl NativeCascadeSession {
         let warmup_evals = probe_evals.saturating_add(tel.setup_evals);
         let total_evals = warmup_evals.saturating_add(tel.n_full_evals);
         let exact_norm = self.provenance == NormalizationProvenance::Exact;
-        let (log_z, log_z_lb, log_z_ub, log_z_se) = if exact_norm {
+        let (log_z, log_z_lb, log_z_ub, log_z_se, log_z_reliability) = if exact_norm {
+            let se = 0.5 * (enc.log_z_ub - enc.log_z_lb).max(0.0);
+            let rel = LogZReliability::from_mcse(se);
             (
-                enc.log_z_point,
+                if rel.is_reliable() {
+                    enc.log_z_point
+                } else {
+                    None
+                },
                 Some(enc.log_z_lb),
                 Some(enc.log_z_ub),
-                Some(0.5 * (enc.log_z_ub - enc.log_z_lb).max(0.0)),
+                Some(se),
+                Some(rel),
             )
         } else {
-            (None, None, None, None)
+            (None, None, None, None, None)
         };
         let evals_source = "exact_1d_squeeze_rejection".to_owned();
         let output_contract = if cfg.with_evidence && exact_norm {
@@ -3784,6 +3811,7 @@ impl NativeCascadeSession {
             compile_s: self.compile_s,
             reconstruct_s,
             log_z_se,
+            log_z_reliability,
             evals_source: evals_source.clone(),
         };
 
@@ -3804,6 +3832,7 @@ impl NativeCascadeSession {
                 log_z_lb: bench.log_z_lb,
                 log_z_ub: bench.log_z_ub,
                 log_z_se: bench.log_z_se,
+                log_z_reliability: bench.log_z_reliability,
             },
             &evals_source,
             None,
@@ -3916,15 +3945,22 @@ impl NativeCascadeSession {
         let warmup_evals = probe_evals.saturating_add(tel.setup_evals);
         let total_evals = warmup_evals.saturating_add(tel.n_full_evals);
         let exact_norm = self.provenance == NormalizationProvenance::Exact;
-        let (log_z, log_z_lb, log_z_ub, log_z_se) = if exact_norm {
+        let (log_z, log_z_lb, log_z_ub, log_z_se, log_z_reliability) = if exact_norm {
+            let se = 0.5 * (enc.log_z_ub - enc.log_z_lb).max(0.0);
+            let rel = LogZReliability::from_mcse(se);
             (
-                enc.log_z_point,
+                if rel.is_reliable() {
+                    enc.log_z_point
+                } else {
+                    None
+                },
                 Some(enc.log_z_lb),
                 Some(enc.log_z_ub),
-                Some(0.5 * (enc.log_z_ub - enc.log_z_lb).max(0.0)),
+                Some(se),
+                Some(rel),
             )
         } else {
-            (None, None, None, None)
+            (None, None, None, None, None)
         };
         let evals_source = "exact_1d_squeeze_rejection";
         let output_contract = if cfg.with_evidence && exact_norm {
@@ -3996,6 +4032,7 @@ impl NativeCascadeSession {
                 log_z_lb,
                 log_z_ub,
                 log_z_se,
+                log_z_reliability,
             },
             evals_source,
             None,
@@ -4086,6 +4123,12 @@ impl NativeCascadeSession {
         }
         if let Some(se) = meta.log_z_se {
             obj.insert("log_z_se".to_owned(), Value::from(se));
+        }
+        if let Some(rel) = meta.log_z_reliability {
+            obj.insert(
+                "log_z_reliability".to_owned(),
+                Value::String(format!("{rel:?}")),
+            );
         }
         if !self.import_warnings.is_empty() {
             obj.insert(
@@ -4193,6 +4236,7 @@ struct WorkerDiagMeta<'a> {
     log_z_lb: Option<f64>,
     log_z_ub: Option<f64>,
     log_z_se: Option<f64>,
+    log_z_reliability: Option<LogZReliability>,
 }
 
 fn verify_all_plan_certificates(plan: &CompiledPlan) -> Result<usize, String> {

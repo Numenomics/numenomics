@@ -31,12 +31,50 @@ use crate::tce::polish::chi2_over_nu_quantile;
 
 /// Minimum allowed defensive mixture weight in basis points (`2% = 200 bps`).
 pub const MIN_DEFENSIVE_ALPHA_BPS: u32 = 200;
+/// Maximum bridge/RQMC Monte Carlo standard error (`MCSE < 0.3`) for a published absolute
+/// `log Z` estimate to be classified [`LogZReliability::Reliable`] (Micaletto & Vehtari,
+/// arXiv:2508.14487; issue #317).
+///
+/// Estimates with `!mcse.is_finite() || mcse < 0.0 || mcse >= 0.3` are classified
+/// [`LogZReliability::Unreliable`] and withhold [`IntegralEstimateSummary::absolute_log_z_hat`].
+pub const LOG_Z_MCSE_RELIABILITY_THRESHOLD: f64 = 0.3;
 /// Degrees of freedom for the defensive heavy-tail Student-t component.
 const DEFENSIVE_DF: f64 = 3.0;
 /// Scale inflation multiplier for the defensive Student-t component.
 const DEFENSIVE_SCALE: f64 = 2.5;
 /// Number of independent digital-shift RQMC replicates in Round 2.
 pub const DEFAULT_N_REPLICATES: usize = 8;
+
+/// Typed reliability classification for a published `log Z` estimate gated by
+/// [`LOG_Z_MCSE_RELIABILITY_THRESHOLD`] (`MCSE < 0.3`, issue #317).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LogZReliability {
+    /// Finite non-negative `log_z_mcse < 0.3`: absolute `log Z` passes the reliability gate.
+    Reliable,
+    /// Non-finite, negative, or `log_z_mcse >= 0.3`: absolute `log Z` is withheld (`None`).
+    #[default]
+    Unreliable,
+}
+
+impl LogZReliability {
+    /// Classify a `log_z_mcse` value against [`LOG_Z_MCSE_RELIABILITY_THRESHOLD`] (`< 0.3`).
+    #[inline]
+    #[must_use]
+    pub fn from_mcse(log_z_mcse: f64) -> Self {
+        if log_z_mcse.is_finite() && (0.0..LOG_Z_MCSE_RELIABILITY_THRESHOLD).contains(&log_z_mcse) {
+            Self::Reliable
+        } else {
+            Self::Unreliable
+        }
+    }
+
+    /// Returns `true` iff this status is [`Self::Reliable`].
+    #[inline]
+    #[must_use]
+    pub const fn is_reliable(self) -> bool {
+        matches!(self, Self::Reliable)
+    }
+}
 
 /// Numeric contract tag passed to `v06_output_contract_allows_rqmc`.
 #[must_use]
@@ -53,9 +91,14 @@ pub struct IntegralEstimateSummary {
     /// Target normalization provenance reported by the wrapped [`Target`].
     pub normalization_provenance: NormalizationProvenance,
     /// `true` iff `normalization_provenance == NormalizationProvenance::Exact` and
-    /// `log_z_hat` is an absolute log-evidence estimate rather than a relative/unnormalized integral.
+    /// `log_z_hat` is on an absolute log-evidence scale rather than a relative/unnormalized integral.
     pub is_absolute_evidence: bool,
-    /// Absolute log-evidence estimate (`Some(log_z_hat)` iff `is_absolute_evidence == true`).
+    /// Reliability classification gated by [`LOG_Z_MCSE_RELIABILITY_THRESHOLD`] (`MCSE < 0.3`,
+    /// issue #317). When [`LogZReliability::Unreliable`], [`Self::absolute_log_z_hat`] is withheld.
+    #[serde(default)]
+    pub log_z_reliability: LogZReliability,
+    /// Published absolute log-evidence estimate (`Some(log_z_hat)` iff
+    /// `is_absolute_evidence && log_z_reliability == LogZReliability::Reliable`).
     pub absolute_log_z_hat: Option<f64>,
     /// Certified zero-slack lower bound `log Z_lb <= log Z_full` when proven by 1D collapsed-core
     /// outward-rounded enclosure (`CollapsedCoreEvidence.enclosure_sound`), `None` otherwise.
@@ -92,6 +135,21 @@ pub struct IntegralEstimateSummary {
     pub points_per_replicate: usize,
     /// Total target evaluations consumed across Round 1 and Round 2.
     pub total_evals: u64,
+}
+
+impl IntegralEstimateSummary {
+    /// Returns the published absolute `log Z` estimate iff target normalization is
+    /// [`NormalizationProvenance::Exact`] and `log_z_reliability == LogZReliability::Reliable`
+    /// (`MCSE < 0.3`).
+    #[inline]
+    #[must_use]
+    pub const fn reliable_log_z(&self) -> Option<f64> {
+        if self.is_absolute_evidence && self.log_z_reliability.is_reliable() {
+            self.absolute_log_z_hat
+        } else {
+            None
+        }
+    }
 }
 
 /// Candidate leaf block passed to [`eval_factorized_leaf_lift`].
@@ -952,11 +1010,14 @@ fn finalize_integral_summary(
     let psis_khat = compute_hz_psis(all_lw, TiedWeightsPolicy::Undefined)
         .k_hat
         .unwrap_or(f64::NAN);
+    let log_z_reliability = LogZReliability::from_mcse(log_z_mcse);
 
     Ok(IntegralEstimateSummary {
         normalization_provenance,
         is_absolute_evidence,
-        absolute_log_z_hat: is_absolute_evidence.then_some(log_z_hat),
+        log_z_reliability,
+        absolute_log_z_hat: (is_absolute_evidence && log_z_reliability.is_reliable())
+            .then_some(log_z_hat),
         log_z_lb: None,
         log_z_ub: None,
         log_z_hat,
@@ -2103,6 +2164,7 @@ where
 
     let normalization_provenance = target.normalization();
     let is_absolute_evidence = matches!(normalization_provenance, NormalizationProvenance::Exact);
+    let log_z_reliability = LogZReliability::from_mcse(log_z_mcse);
     let ess = kish_ess(&normalize_log_weights(&all_lw));
     let psis_khat = compute_hz_psis(&all_lw, TiedWeightsPolicy::Undefined)
         .k_hat
@@ -2111,7 +2173,9 @@ where
     Ok(IntegralEstimateSummary {
         normalization_provenance,
         is_absolute_evidence,
-        absolute_log_z_hat: is_absolute_evidence.then_some(log_z_hat),
+        log_z_reliability,
+        absolute_log_z_hat: (is_absolute_evidence && log_z_reliability.is_reliable())
+            .then_some(log_z_hat),
         log_z_lb: None,
         log_z_ub: None,
         log_z_hat,
@@ -2800,5 +2864,128 @@ mod tests {
             stats.v2_rqmc,
             stats_mod.v2_rqmc
         );
+    }
+
+    #[test]
+    fn log_z_reliability_mcse_gate_boundaries_and_withholding() {
+        // Strict `< 0.3` boundary check (issue #317).
+        assert_eq!(LogZReliability::from_mcse(0.0), LogZReliability::Reliable);
+        assert_eq!(
+            LogZReliability::from_mcse(0.2999),
+            LogZReliability::Reliable
+        );
+        assert_eq!(
+            LogZReliability::from_mcse(LOG_Z_MCSE_RELIABILITY_THRESHOLD),
+            LogZReliability::Unreliable
+        );
+        assert_eq!(
+            LogZReliability::from_mcse(0.307),
+            LogZReliability::Unreliable
+        );
+        assert_eq!(
+            LogZReliability::from_mcse(-1e-6),
+            LogZReliability::Unreliable
+        );
+        assert_eq!(
+            LogZReliability::from_mcse(f64::NAN),
+            LogZReliability::Unreliable
+        );
+        assert_eq!(
+            LogZReliability::from_mcse(f64::INFINITY),
+            LogZReliability::Unreliable
+        );
+        assert_eq!(
+            LogZReliability::from_mcse(f64::NEG_INFINITY),
+            LogZReliability::Unreliable
+        );
+
+        // Well-mixed exact 4D Gaussian -> MCSE << 0.3 -> Reliable + published absolute_log_z_hat.
+        struct ExactWrapper(CorrelatedGaussian4D);
+        impl Target for ExactWrapper {
+            fn dim(&self) -> usize {
+                self.0.dim()
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                self.0.log_density(x)
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                self.0.log_density_grad(x, grad)
+            }
+            fn normalization(&self) -> NormalizationProvenance {
+                NormalizationProvenance::Exact
+            }
+        }
+        let target = ExactWrapper(CorrelatedGaussian4D::new());
+        let mut good_chains = Vec::with_capacity(4);
+        for c in 0..4_u32 {
+            let mut rng = Substream::new(101, PhaseDomain::Pilot, c, 0);
+            let mut ch = Vec::with_capacity(200);
+            for _ in 0..200 {
+                let z = [
+                    rng.normal_f64(),
+                    rng.normal_f64(),
+                    rng.normal_f64(),
+                    rng.normal_f64(),
+                ];
+                let delta = linalg::mul_lower(&target.0.chol, 4, &z);
+                ch.push((0..4).map(|j| target.0.mu[j] + delta[j]).collect());
+            }
+            good_chains.push(ch);
+        }
+        let good = run_cross_fit_bridge_integral_estimate(
+            &target,
+            &good_chains,
+            OutputContract::IntegralEstimate,
+            42,
+            4_096,
+        )
+        .expect("well-mixed Gaussian bridge succeeds");
+        assert!(good.is_absolute_evidence);
+        assert!(
+            good.log_z_mcse < LOG_Z_MCSE_RELIABILITY_THRESHOLD,
+            "expected MCSE < 0.3, got {}",
+            good.log_z_mcse
+        );
+        assert_eq!(good.log_z_reliability, LogZReliability::Reliable);
+        assert_eq!(good.absolute_log_z_hat, Some(good.log_z_hat));
+        assert_eq!(good.reliable_log_z(), Some(good.log_z_hat));
+
+        // Severely drifted/non-stationary chains on the same Exact target trigger the fold-discrepancy
+        // guard (`log_z_mcse >= 0.3`), which MUST classify as `Unreliable` and withhold `absolute_log_z_hat`.
+        let mut bad_chains = Vec::with_capacity(4);
+        for c in 0..4_u32 {
+            let mut rng = Substream::new(202, PhaseDomain::Pilot, c, 0);
+            let mut ch = Vec::with_capacity(80);
+            // First half stuck far in the tail (+8 sigma), second half near the mode -> huge fold discrepancy.
+            for t in 0..80 {
+                let shift = if t < 40 { 8.0 } else { 0.0 };
+                let x: Vec<f64> = (0..4)
+                    .map(|j| target.0.mu[j] + shift + 0.25 * rng.normal_f64())
+                    .collect();
+                ch.push(x);
+            }
+            bad_chains.push(ch);
+        }
+        let bad = run_cross_fit_bridge_integral_estimate(
+            &target,
+            &bad_chains,
+            OutputContract::IntegralEstimate,
+            42,
+            1_024,
+        )
+        .expect("bridge returns summary with honest large MCSE");
+        assert!(bad.is_absolute_evidence);
+        assert!(
+            bad.log_z_mcse >= LOG_Z_MCSE_RELIABILITY_THRESHOLD,
+            "expected large MCSE >= 0.3 on drifted chains, got {}",
+            bad.log_z_mcse
+        );
+        assert_eq!(bad.log_z_reliability, LogZReliability::Unreliable);
+        assert!(
+            bad.absolute_log_z_hat.is_none(),
+            "absolute_log_z_hat must be withheld when MCSE >= 0.3, got {:?}",
+            bad.absolute_log_z_hat
+        );
+        assert!(bad.reliable_log_z().is_none());
     }
 }

@@ -41,6 +41,7 @@ mod compiled_target;
 pub mod cond_gaussian;
 mod coordinate_symmetry;
 pub mod fisher_damping;
+pub mod frozen_transport;
 pub mod gp_collapse;
 pub(crate) mod group_whitening;
 pub mod integral_estimate;
@@ -96,10 +97,14 @@ pub use bym2_transport::{
     Bym2CalibratedParams, Bym2CalibrationOutcome, Bym2GuardedPulledTarget, MAX_PILOT_LOG_SIGMA_SD,
 };
 pub use fisher_damping::{FisherDampingConfig, WarmupDisagreementConfig};
+pub use frozen_transport::{
+    Adapting, AdaptingTransport, Frozen, FrozenDiffeomorphism, FrozenPullbackTarget,
+    FrozenTransport, FrozenTransportCoords, TransportPipeline,
+};
 pub use integral_estimate::{
     FactorizedLeafLift, IntegralEstimateSummary,
-    IntegralEstimateSummary as V06IntegralEstimateSummary, LeafBlockCandidates,
-    eval_factorized_leaf_lift,
+    IntegralEstimateSummary as V06IntegralEstimateSummary, LOG_Z_MCSE_RELIABILITY_THRESHOLD,
+    LeafBlockCandidates, LogZReliability, eval_factorized_leaf_lift,
 };
 pub use schur::{
     SchurCollapseSpec, SchurCollapseSpec as V06SchurCollapseSpec, SchurCollapsedTarget,
@@ -1118,6 +1123,47 @@ fn invariant_rhat(symmetry: &CoordinateSymmetry, chains: &[Vec<Vec<f64>>]) -> f6
     invariants.iter().map(|f| rhat(&**f)).fold(0.0, f64::max)
 }
 
+/// Internal result returned by [`run_cascade_core`] / [`run_cascade_core_mut`], preserving any
+/// permanently frozen warmup transport and its `z`-space production chains for frozen-coordinate
+/// `BridgeLogZ` estimation.
+struct CascadeCoreOutput {
+    chains: Vec<Vec<Vec<f64>>>,
+    log_weights: Option<Vec<f64>>,
+    abstain_reason: Option<String>,
+    diagnostics: CascadeDiagnostics,
+    frozen_transport: Option<FrozenTransport>,
+    frozen_z_chains: Option<FrozenTransportCoords>,
+}
+
+impl CascadeCoreOutput {
+    fn aborted(abstain_reason: Option<String>, diagnostics: CascadeDiagnostics) -> Self {
+        Self {
+            chains: Vec::new(),
+            log_weights: None,
+            abstain_reason,
+            diagnostics,
+            frozen_transport: None,
+            frozen_z_chains: None,
+        }
+    }
+
+    fn into_tuple(
+        self,
+    ) -> (
+        Vec<Vec<Vec<f64>>>,
+        Option<Vec<f64>>,
+        Option<String>,
+        CascadeDiagnostics,
+    ) {
+        (
+            self.chains,
+            self.log_weights,
+            self.abstain_reason,
+            self.diagnostics,
+        )
+    }
+}
+
 /// Core Layer-1 execution on an already-prepared (possibly peeled / non-centered / Schur-collapsed)
 /// target `work_target`.
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
@@ -1128,12 +1174,7 @@ fn run_cascade_core<T: Target + Sync>(
     inner_counter: Option<&EvalCounter>,
     clock: Stopwatch,
     diag: CascadeDiagnostics,
-) -> (
-    Vec<Vec<Vec<f64>>>,
-    Option<Vec<f64>>,
-    Option<String>,
-    CascadeDiagnostics,
-) {
+) -> CascadeCoreOutput {
     let mut wrapped = RefTarget(work_target);
     run_cascade_core_mut(
         &mut wrapped,
@@ -1161,12 +1202,7 @@ fn run_cascade_core_mut<T: Target + Sync>(
     plate_blocks: Option<&[Vec<usize>]>,
     stage1_recenter: Option<Stage1RecenterFn<T>>,
     diag: CascadeDiagnostics,
-) -> (
-    Vec<Vec<Vec<f64>>>,
-    Option<Vec<f64>>,
-    Option<String>,
-    CascadeDiagnostics,
-) {
+) -> CascadeCoreOutput {
     if !cfg.parallel_chains {
         return crate::par::with_serial_execution(|| {
             run_cascade_core_mut_impl(
@@ -1207,12 +1243,7 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
     plate_blocks: Option<&[Vec<usize>]>,
     stage1_recenter: Option<Stage1RecenterFn<T>>,
     mut diag: CascadeDiagnostics,
-) -> (
-    Vec<Vec<Vec<f64>>>,
-    Option<Vec<f64>>,
-    Option<String>,
-    CascadeDiagnostics,
-) {
+) -> CascadeCoreOutput {
     // For a run that starts over.
     let blank = diag.clone();
     let d = work_target.dim();
@@ -1259,9 +1290,7 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
         diag.warmup_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
         diag.total_evals = diag.warmup_evals;
         diag.total_seconds = clock.elapsed();
-        return (
-            Vec::new(),
-            None,
+        return CascadeCoreOutput::aborted(
             Some("aborted by fail-closed target guard".to_owned()),
             diag,
         );
@@ -1358,9 +1387,7 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
         diag.warmup_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
         diag.total_evals = diag.warmup_evals;
         diag.total_seconds = clock.elapsed();
-        return (
-            Vec::new(),
-            None,
+        return CascadeCoreOutput::aborted(
             Some("aborted by fail-closed target guard".to_owned()),
             diag,
         );
@@ -1434,9 +1461,7 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
         diag.warmup_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
         diag.total_evals = diag.warmup_evals;
         diag.total_seconds = clock.elapsed();
-        return (
-            Vec::new(),
-            None,
+        return CascadeCoreOutput::aborted(
             Some("aborted by fail-closed target guard".to_owned()),
             diag,
         );
@@ -1552,131 +1577,148 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
         None
     };
 
-    let (mut chains, log_weights, abstain_reason, refuted, mut diag) =
-        if let Some((chains, lw, abstain)) = imh_out {
-            (chains, lw, abstain, false, diag)
-        } else if matches!(
-            selected,
-            CascadeKernel::RowMhmc | CascadeKernel::MultiChartBridge
-        ) {
-            let pre_kernel_evals = budget.used();
-            let rem_evals = if budget_cap == u64::MAX {
-                0
-            } else {
-                let rem = budget.remaining();
-                if rem == 0 {
-                    // Never forward `0` to `cascade::plan` when capped (`plan` treats `0` as uncapped).
-                    diag.kernel = Some(selected);
-                    diag.warmup_evals =
-                        inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
-                    diag.total_evals =
-                        inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
-                    diag.total_seconds = clock.elapsed();
-                    return (
-                        Vec::new(),
-                        None,
-                        Some("evaluation budget exhausted during Phase-0 scout".to_owned()),
-                        diag,
-                    );
-                }
-                rem as usize
-            };
-            let rem_secs = deadline.map(|dl| dl.remaining().max(0.05));
-            let plan_cfg = PlanRunConfig {
-                max_evals: rem_evals,
-                max_seconds: rem_secs,
-                n_chains: c,
-                draws_per_chain: n,
-                warmup_frac,
-                seed: cfg.seed,
-                require_coupled_burnin: false,
-                parallel_chains: cfg.parallel_chains,
-                enable_cgtt: true,
-                force_kernel: Some(match selected {
-                    CascadeKernel::RowMhmc => PlanCascadeKernel::RowMhmc,
-                    CascadeKernel::MultiChartBridge => PlanCascadeKernel::MultiChartBridge,
-                    CascadeKernel::AdaptiveWalnuts
-                    | CascadeKernel::FrozenStudentImh
-                    | CascadeKernel::SqueezeRejection1D => {
-                        unreachable!()
-                    }
-                }),
-            };
-            // Direct scout.basins -> MultiChartBridge / RowMhmc handoff (bypasses redundant `find_basins()`).
-            let seeded = if selected == CascadeKernel::MultiChartBridge {
-                charts.as_slice()
-            } else if selected == CascadeKernel::RowMhmc && !scout.basins.is_empty() {
-                &scout.basins[..1]
-            } else {
-                &[]
-            };
-            let (out, _plan) =
-                run_cascade_with_seeded_basins_and_plan(&*work_target, &plan_cfg, seeded);
-            // The kernel kept its own count; what follows must see what is left.
-            budget.add(out.diagnostics.total_evals);
-            diag.kernel = Some(selected);
-            diag.step_size = out.diagnostics.step_size;
-            diag.thin = out.diagnostics.thin;
-            diag.n_divergent = out.diagnostics.n_divergent;
-            diag.warmup_evals = inner_counter.map_or_else(
-                || pre_kernel_evals + out.diagnostics.warmup_evals,
-                |ic| {
-                    let total = ic.total();
-                    let frac = if out.diagnostics.total_evals > 0 {
-                        (out.diagnostics.warmup_evals as f64) / (out.diagnostics.total_evals as f64)
-                    } else {
-                        warmup_frac
-                    };
-                    ((total as f64) * frac).round().min(total as f64) as u64
-                },
-            );
-            diag.kernel_warmup_evals = out.diagnostics.kernel_warmup_evals;
-            diag.sampling_evals = out.diagnostics.sampling_evals;
-            diag.total_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
-            diag.total_seconds = clock.elapsed();
-            diag.warmup_seconds = out.diagnostics.warmup_seconds;
-            diag.sampling_seconds = (diag.total_seconds - diag.warmup_seconds).max(0.0);
-            diag.n_chains = out.diagnostics.n_chains;
-            diag.draws_per_chain = out.diagnostics.draws_per_chain;
-            diag.notes.extend(out.diagnostics.notes);
-            (out.chains, out.log_weights, out.abstain_reason, false, diag)
+    let (
+        mut chains,
+        log_weights,
+        abstain_reason,
+        refuted,
+        mut diag,
+        frozen_transport,
+        mut frozen_z_chains,
+    ) = if let Some((chains, lw, abstain)) = imh_out {
+        (chains, lw, abstain, false, diag, None, None)
+    } else if matches!(
+        selected,
+        CascadeKernel::RowMhmc | CascadeKernel::MultiChartBridge
+    ) {
+        let pre_kernel_evals = budget.used();
+        let rem_evals = if budget_cap == u64::MAX {
+            0
         } else {
-            let sym_plate_blocks = if plate_blocks.is_none() {
-                symmetry
-                    .as_ref()
-                    .and_then(|sym| select_symmetry_plate_blocks(sym, d))
-            } else {
-                None
-            };
-            let effective_plate_blocks = plate_blocks.or(sym_plate_blocks.as_deref());
-            let aw = run_adaptive_walnuts_mut(
-                work_target,
-                cfg,
-                &scout.basins,
-                &scout.pruned,
-                budget,
-                inner_counter,
-                clock,
-                deadline,
-                warm_deadline,
-                warm_stop,
-                effective_plate_blocks,
-                stage1_recenter,
-                symmetry.as_ref(),
-                diag,
-            );
-            let refuted = aw.symmetry_refuted;
-            (aw.chains, None, aw.abstain_reason, refuted, aw.diagnostics)
+            let rem = budget.remaining();
+            if rem == 0 {
+                // Never forward `0` to `cascade::plan` when capped (`plan` treats `0` as uncapped).
+                diag.kernel = Some(selected);
+                diag.warmup_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
+                diag.total_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
+                diag.total_seconds = clock.elapsed();
+                return CascadeCoreOutput::aborted(
+                    Some("evaluation budget exhausted during Phase-0 scout".to_owned()),
+                    diag,
+                );
+            }
+            rem as usize
         };
+        let rem_secs = deadline.map(|dl| dl.remaining().max(0.05));
+        let plan_cfg = PlanRunConfig {
+            max_evals: rem_evals,
+            max_seconds: rem_secs,
+            n_chains: c,
+            draws_per_chain: n,
+            warmup_frac,
+            seed: cfg.seed,
+            require_coupled_burnin: false,
+            parallel_chains: cfg.parallel_chains,
+            enable_cgtt: true,
+            force_kernel: Some(match selected {
+                CascadeKernel::RowMhmc => PlanCascadeKernel::RowMhmc,
+                CascadeKernel::MultiChartBridge => PlanCascadeKernel::MultiChartBridge,
+                CascadeKernel::AdaptiveWalnuts
+                | CascadeKernel::FrozenStudentImh
+                | CascadeKernel::SqueezeRejection1D => {
+                    unreachable!()
+                }
+            }),
+        };
+        // Direct scout.basins -> MultiChartBridge / RowMhmc handoff (bypasses redundant `find_basins()`).
+        let seeded = if selected == CascadeKernel::MultiChartBridge {
+            charts.as_slice()
+        } else if selected == CascadeKernel::RowMhmc && !scout.basins.is_empty() {
+            &scout.basins[..1]
+        } else {
+            &[]
+        };
+        let (out, _plan) =
+            run_cascade_with_seeded_basins_and_plan(&*work_target, &plan_cfg, seeded);
+        // The kernel kept its own count; what follows must see what is left.
+        budget.add(out.diagnostics.total_evals);
+        diag.kernel = Some(selected);
+        diag.step_size = out.diagnostics.step_size;
+        diag.thin = out.diagnostics.thin;
+        diag.n_divergent = out.diagnostics.n_divergent;
+        diag.warmup_evals = inner_counter.map_or_else(
+            || pre_kernel_evals + out.diagnostics.warmup_evals,
+            |ic| {
+                let total = ic.total();
+                let frac = if out.diagnostics.total_evals > 0 {
+                    (out.diagnostics.warmup_evals as f64) / (out.diagnostics.total_evals as f64)
+                } else {
+                    warmup_frac
+                };
+                ((total as f64) * frac).round().min(total as f64) as u64
+            },
+        );
+        diag.kernel_warmup_evals = out.diagnostics.kernel_warmup_evals;
+        diag.sampling_evals = out.diagnostics.sampling_evals;
+        diag.total_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
+        diag.total_seconds = clock.elapsed();
+        diag.warmup_seconds = out.diagnostics.warmup_seconds;
+        diag.sampling_seconds = (diag.total_seconds - diag.warmup_seconds).max(0.0);
+        diag.n_chains = out.diagnostics.n_chains;
+        diag.draws_per_chain = out.diagnostics.draws_per_chain;
+        diag.notes.extend(out.diagnostics.notes);
+        (
+            out.chains,
+            out.log_weights,
+            out.abstain_reason,
+            false,
+            diag,
+            None,
+            None,
+        )
+    } else {
+        let sym_plate_blocks = if plate_blocks.is_none() {
+            symmetry
+                .as_ref()
+                .and_then(|sym| select_symmetry_plate_blocks(sym, d))
+        } else {
+            None
+        };
+        let effective_plate_blocks = plate_blocks.or(sym_plate_blocks.as_deref());
+        let aw = run_adaptive_walnuts_mut(
+            work_target,
+            cfg,
+            &scout.basins,
+            &scout.pruned,
+            budget,
+            inner_counter,
+            clock,
+            deadline,
+            warm_deadline,
+            warm_stop,
+            effective_plate_blocks,
+            stage1_recenter,
+            symmetry.as_ref(),
+            diag,
+        );
+        let refuted = aw.symmetry_refuted;
+        (
+            aw.chains,
+            None,
+            aw.abstain_reason,
+            refuted,
+            aw.diagnostics,
+            aw.frozen_transport,
+            aw.frozen_z_chains,
+        )
+    };
 
     if budget.is_aborted() {
         diag.total_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
         diag.sampling_evals = diag.total_evals.saturating_sub(diag.warmup_evals);
         diag.total_seconds = clock.elapsed();
         diag.sampling_seconds = (diag.total_seconds - diag.warmup_seconds).max(0.0);
-        return (
-            Vec::new(),
-            None,
+        return CascadeCoreOutput::aborted(
             abstain_reason.or_else(|| Some("aborted by fail-closed target guard".to_owned())),
             diag,
         );
@@ -1730,6 +1772,15 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
                 diag,
             );
         }
+        // Symmetry spread modified `chains` in `x`-space, so pull the spread draws back through
+        // `T^{-1}` to keep `frozen_z_chains` strictly aligned with the spread `x`-chains.
+        if let Some(ref tf) = frozen_transport {
+            frozen_z_chains = if cfg.output_contract == OutputContract::IntegralEstimate {
+                tf.pull_back_chains(&chains)
+            } else {
+                None
+            };
+        }
         diag.notes.push(note);
         let evals = total() - before;
         diag.total_evals += evals;
@@ -1738,7 +1789,14 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
         diag.total_seconds += seconds;
         diag.sampling_seconds += seconds;
     }
-    (chains, log_weights, abstain_reason, diag)
+    CascadeCoreOutput {
+        chains,
+        log_weights,
+        abstain_reason,
+        diagnostics: diag,
+        frozen_transport,
+        frozen_z_chains,
+    }
 }
 
 /// Returns `true` iff `basin.mode` lies close enough to the origin that every signed permutation
@@ -3754,7 +3812,7 @@ fn try_run_stage0_gaussian_collapse(
                         fast_path_tags.join(",")
                     ));
                     let reduced_target = Stage0ReducedTarget { graph: red };
-                    run_cascade_core(&reduced_target, cfg, &budget, None, clock, diag)
+                    run_cascade_core(&reduced_target, cfg, &budget, None, clock, diag).into_tuple()
                 }
             }
         } else {
@@ -3777,7 +3835,7 @@ fn try_run_stage0_gaussian_collapse(
                 fast_path_tags.join(",")
             ));
             let reduced_target = Stage0ReducedTarget { graph: red };
-            run_cascade_core(&reduced_target, cfg, &budget, None, clock, diag)
+            run_cascade_core(&reduced_target, cfg, &budget, None, clock, diag).into_tuple()
         }
     } else {
         if cfg.output_contract != OutputContract::IndependentBatch {
@@ -3807,7 +3865,7 @@ fn try_run_stage0_gaussian_collapse(
             fast_path_tags.join(",")
         ));
         let reduced_target = Stage0ReducedTarget { graph: red };
-        run_cascade_core(&reduced_target, cfg, &budget, None, clock, diag)
+        run_cascade_core(&reduced_target, cfg, &budget, None, clock, diag).into_tuple()
     };
     let spent_so_far = budget.used().max(diag.total_evals);
     if abstain_reason.is_some() || red_chains.is_empty() || red_chains.iter().any(|ch| ch.len() < 2)
@@ -3935,10 +3993,13 @@ fn try_run_stage0_gaussian_collapse(
             mean_mcse[j] = (var / nf).sqrt();
         }
         let log_z_mcse = 0.5 * (log_z_ub - log_z_lb).max(0.0);
+        let log_z_reliability = LogZReliability::from_mcse(log_z_mcse);
         Some(IntegralEstimateSummary {
             normalization_provenance: compiled.normalization(),
             is_absolute_evidence: exact_norm,
-            absolute_log_z_hat: exact_norm.then_some(log_z_hat),
+            log_z_reliability,
+            absolute_log_z_hat: (exact_norm && log_z_reliability.is_reliable())
+                .then_some(log_z_hat),
             log_z_lb: exact_norm.then_some(log_z_lb),
             log_z_ub: exact_norm.then_some(log_z_ub),
             log_z_hat,
@@ -4359,19 +4420,21 @@ fn collapsed_core_cap(
 fn format_integral_estimate_note(tag: Option<&str>, summary: &IntegralEstimateSummary) -> String {
     match tag {
         Some(t) => format!(
-            "IntegralEstimate ({t}) RQMC+antithetic: logZ={:.3}±{:.3} abs={} kish={:.1} khat={:.3} alpha={:.3}",
+            "IntegralEstimate ({t}) RQMC+antithetic: logZ={:.3}±{:.3} abs={} status={:?} kish={:.1} khat={:.3} alpha={:.3}",
             summary.log_z_hat,
             summary.log_z_mcse,
             summary.is_absolute_evidence,
+            summary.log_z_reliability,
             summary.kish_ess,
             summary.psis_khat,
             summary.defensive_alpha
         ),
         None => format!(
-            "IntegralEstimate RQMC+antithetic: logZ={:.3}±{:.3} abs={} kish={:.1} khat={:.3} alpha={:.3}",
+            "IntegralEstimate RQMC+antithetic: logZ={:.3}±{:.3} abs={} status={:?} kish={:.1} khat={:.3} alpha={:.3}",
             summary.log_z_hat,
             summary.log_z_mcse,
             summary.is_absolute_evidence,
+            summary.log_z_reliability,
             summary.kish_ess,
             summary.psis_khat,
             summary.defensive_alpha
@@ -4568,7 +4631,8 @@ fn run_on_target<T: Target + Sync>(
                                 Some(&inner_counter),
                                 clock,
                                 schur_diag,
-                            );
+                            )
+                            .into_tuple();
                         let core_faults = inner_counter.n_faults().saturating_sub(pre_schur_faults);
                         if schur.stationarity_failures() > 0
                             || schur.recovery_failures() > 0
@@ -4797,7 +4861,8 @@ fn run_on_target<T: Target + Sync>(
                                         Some(&inner_counter),
                                         clock,
                                         wb_diag,
-                                    );
+                                    )
+                                    .into_tuple();
                                 let core_faults =
                                     inner_counter.n_faults().saturating_sub(pre_wb_faults);
                                 if wb_target.stationarity_failures() > 0
@@ -4989,7 +5054,8 @@ fn run_on_target<T: Target + Sync>(
                                         None,
                                         clock,
                                         gp_diag,
-                                    );
+                                    )
+                                    .into_tuple();
                                 let marginal_evals = gp_budget.used();
                                 if gp_target.recovery_failures() > 0 {
                                     diag.notes.push(format!(
@@ -5130,29 +5196,31 @@ fn run_on_target<T: Target + Sync>(
                 sv_spec.parameterization,
                 sv_pulled.certificate().theorem,
             ));
-            let (u_chains, log_weights, abstain_reason, mut diag) =
-                run_cascade_core(&sv_pulled, cfg, &budget, None, clock, diag);
+            let core = run_cascade_core(&sv_pulled, cfg, &budget, None, clock, diag);
+            let mut diag = core.diagnostics;
             let ie_rem = if cfg.max_evals == 0 {
                 DEFAULT_INTEGRAL_ESTIMATE_BUDGET
             } else {
                 budget.remaining()
             };
-            let integral_estimate = maybe_run_mapped_target_integral_estimate(
+            let integral_estimate = maybe_run_mapped_with_frozen_transport(
                 &sv_pulled,
                 |u| sv_pulled.push_forward_draw(u),
-                &u_chains,
+                &core.chains,
+                core.frozen_transport.as_ref(),
+                core.frozen_z_chains.as_ref(),
                 cfg,
                 ie_rem,
                 &mut diag,
             );
-            let chains = sv_pulled.push_forward_chains(u_chains);
-            let abstained = abstain_reason.is_some() || chains.is_empty();
+            let chains = sv_pulled.push_forward_chains(core.chains);
+            let abstained = core.abstain_reason.is_some() || chains.is_empty();
             return CascadeOutput {
                 chains,
-                log_weights,
+                log_weights: core.log_weights,
                 integral_estimate,
                 abstained,
-                abstain_reason,
+                abstain_reason: core.abstain_reason,
                 diagnostics: diag,
             };
         }
@@ -5192,29 +5260,32 @@ fn run_on_target<T: Target + Sync>(
                         pilot_evals,
                         bym2_pulled.theorem(),
                     ));
-                    let (u_chains, log_weights, abstain_reason, mut diag) =
+                    let core =
                         run_cascade_core(bym2_pulled.as_ref(), cfg, &budget, None, clock, diag);
+                    let mut diag = core.diagnostics;
                     let ie_rem = if cfg.max_evals == 0 {
                         DEFAULT_INTEGRAL_ESTIMATE_BUDGET
                     } else {
                         budget.remaining()
                     };
-                    let integral_estimate = maybe_run_mapped_target_integral_estimate(
+                    let integral_estimate = maybe_run_mapped_with_frozen_transport(
                         bym2_pulled.as_ref(),
                         |u| bym2_pulled.push_forward_draw(u),
-                        &u_chains,
+                        &core.chains,
+                        core.frozen_transport.as_ref(),
+                        core.frozen_z_chains.as_ref(),
                         cfg,
                         ie_rem,
                         &mut diag,
                     );
-                    let chains = bym2_pulled.push_forward_chains(u_chains);
-                    let abstained = abstain_reason.is_some() || chains.is_empty();
+                    let chains = bym2_pulled.push_forward_chains(core.chains);
+                    let abstained = core.abstain_reason.is_some() || chains.is_empty();
                     return CascadeOutput {
                         chains,
-                        log_weights,
+                        log_weights: core.log_weights,
                         integral_estimate,
                         abstained,
-                        abstain_reason,
+                        abstain_reason: core.abstain_reason,
                         diagnostics: diag,
                     };
                 }
@@ -5265,7 +5336,7 @@ fn run_on_target<T: Target + Sync>(
                 } else {
                     None
                 };
-            let (v_chains, log_weights, abstain_reason, mut diag) = run_cascade_core_mut(
+            let core = run_cascade_core_mut(
                 &mut pulled,
                 cfg,
                 &budget,
@@ -5275,6 +5346,7 @@ fn run_on_target<T: Target + Sync>(
                 recenter,
                 diag,
             );
+            let mut diag = core.diagnostics;
             diag.whitebox_group_whitened = pulled.n_whitened_children();
             if diag.whitebox_group_whitened > 0 {
                 diag.notes.push(format!(
@@ -5288,16 +5360,24 @@ fn run_on_target<T: Target + Sync>(
             } else {
                 budget.remaining()
             };
-            let integral_estimate =
-                maybe_run_mapped_integral_estimate(&pulled, &v_chains, cfg, ie_rem, &mut diag);
-            let chains = pulled.push_forward_chains(v_chains);
-            let abstained = abstain_reason.is_some() || chains.is_empty();
+            let integral_estimate = maybe_run_mapped_with_frozen_transport(
+                &pulled,
+                |v| pulled.push_forward_draw(v),
+                &core.chains,
+                core.frozen_transport.as_ref(),
+                core.frozen_z_chains.as_ref(),
+                cfg,
+                ie_rem,
+                &mut diag,
+            );
+            let chains = pulled.push_forward_chains(core.chains);
+            let abstained = core.abstain_reason.is_some() || chains.is_empty();
             return CascadeOutput {
                 chains,
-                log_weights,
+                log_weights: core.log_weights,
                 integral_estimate,
                 abstained,
-                abstain_reason,
+                abstain_reason: core.abstain_reason,
                 diagnostics: diag,
             };
         }
@@ -5307,7 +5387,7 @@ fn run_on_target<T: Target + Sync>(
         );
         if uniform_plates.is_some() {
             let mut wrapped = RefTarget(target);
-            let (chains, log_weights, abstain_reason, mut diag) = run_cascade_core_mut(
+            let core = run_cascade_core_mut(
                 &mut wrapped,
                 cfg,
                 &budget,
@@ -5317,41 +5397,60 @@ fn run_on_target<T: Target + Sync>(
                 None,
                 diag,
             );
+            let mut diag = core.diagnostics;
             let ie_rem = if cfg.max_evals == 0 {
                 DEFAULT_INTEGRAL_ESTIMATE_BUDGET
             } else {
                 budget.remaining()
             };
-            let integral_estimate =
-                maybe_run_integral_estimate(target, &chains, cfg, ie_rem, &mut diag);
-            let abstained = abstain_reason.is_some() || chains.is_empty();
+            let integral_estimate = if let (Some(tf), Some(z_chains)) = (
+                core.frozen_transport.as_ref(),
+                core.frozen_z_chains.as_ref(),
+            ) {
+                maybe_run_frozen_transport_integral_estimate(
+                    target, tf, z_chains, cfg, ie_rem, &mut diag,
+                )
+            } else {
+                maybe_run_integral_estimate(target, &core.chains, cfg, ie_rem, &mut diag)
+            };
+            let abstained = core.abstain_reason.is_some() || core.chains.is_empty();
             return CascadeOutput {
-                chains,
-                log_weights,
+                chains: core.chains,
+                log_weights: core.log_weights,
                 integral_estimate,
                 abstained,
-                abstain_reason,
+                abstain_reason: core.abstain_reason,
                 diagnostics: diag,
             };
         }
     }
 
     // Layer-1 Black-Box fallback (no ModelGraph or no certified white-box passes).
-    let (chains, log_weights, abstain_reason, mut diag) =
-        run_cascade_core(target, cfg, &budget, None, clock, diag);
+    // When Adaptive-WALNUTS fitted and froze a warmup transport, evaluate `BridgeLogZ` in those
+    // frozen `z`-coordinates via `FrozenPullbackTarget` (preserving exact `log Z` via mandatory
+    // `+ log|det J_T(z)|` while dramatically cutting bridge variance on warped geometries).
+    let core = run_cascade_core(target, cfg, &budget, None, clock, diag);
+    let mut diag = core.diagnostics;
     let ie_rem = if cfg.max_evals == 0 {
         DEFAULT_INTEGRAL_ESTIMATE_BUDGET
     } else {
         budget.remaining()
     };
-    let integral_estimate = maybe_run_integral_estimate(target, &chains, cfg, ie_rem, &mut diag);
-    let abstained = abstain_reason.is_some() || chains.is_empty();
+    let integral_estimate = if let (Some(tf), Some(z_chains)) = (
+        core.frozen_transport.as_ref(),
+        core.frozen_z_chains.as_ref(),
+    ) {
+        maybe_run_frozen_transport_integral_estimate(target, tf, z_chains, cfg, ie_rem, &mut diag)
+    } else {
+        maybe_run_integral_estimate(target, &core.chains, cfg, ie_rem, &mut diag)
+    };
+    let abstained = core.abstain_reason.is_some() || core.chains.is_empty();
     CascadeOutput {
-        chains,
-        log_weights,
+        chains: core.chains,
+        log_weights: core.log_weights,
         integral_estimate,
         abstained,
-        abstain_reason,
+        abstain_reason: core.abstain_reason,
         diagnostics: diag,
     }
 }
@@ -5410,23 +5509,124 @@ fn maybe_run_integral_estimate<T: Target + Sync>(
     }
 }
 
-/// Run `IntegralEstimate` on a non-collapsed `StructuralPulledTarget`, mapping moments back
-/// into original `z` coordinates.
-fn maybe_run_mapped_integral_estimate<T: Target + Sync>(
-    pulled: &StructuralPulledTarget<'_, T>,
-    v_chains: &[Vec<Vec<f64>>],
+/// Run `IntegralEstimate` in permanently frozen transport `z`-coordinates via
+/// [`FrozenPullbackTarget`] (`log p_Z(z) = log p(T(z)) + log|det J_T(z)|`), preserving exact
+/// `log Z` while mapping moments back to original `x = T(z)` coordinates.
+fn maybe_run_frozen_transport_integral_estimate<T: Target + Sync, F: FrozenDiffeomorphism>(
+    target: &T,
+    transport: &F,
+    z_chains: &FrozenTransportCoords,
     cfg: &CascadeConfig,
     rem_budget: u64,
     diag: &mut CascadeDiagnostics,
 ) -> Option<IntegralEstimateSummary> {
-    maybe_run_mapped_target_integral_estimate(
-        pulled,
-        |v| pulled.push_forward_draw(v),
-        v_chains,
-        cfg,
-        rem_budget,
-        diag,
-    )
+    if v06_output_contract_allows_rqmc(output_contract_tag(cfg.output_contract)) != 1 {
+        return None;
+    }
+    if z_chains.total_draws() < 8 {
+        return None;
+    }
+    let ie_budget = if cfg.max_evals == 0 {
+        DEFAULT_INTEGRAL_ESTIMATE_BUDGET
+    } else {
+        rem_budget.min(DEFAULT_INTEGRAL_ESTIMATE_BUDGET)
+    };
+    if ie_budget < 32 {
+        diag.notes
+            .push("IntegralEstimate skipped: insufficient remaining budget".to_owned());
+        return None;
+    }
+    let counter = EvalCounter::new();
+    let counted = Counted::new(target, &counter);
+    let pulled = FrozenPullbackTarget::new(&counted, transport);
+    let result = pulled.run_cross_fit_bridge(z_chains, cfg.output_contract, cfg.seed, ie_budget);
+    // A failed estimate has used evaluations as well.
+    diag.total_evals = diag.total_evals.saturating_add(counter.total());
+    match result {
+        Ok(summary) => {
+            diag.notes.push(format_integral_estimate_note(
+                Some("frozen-transport"),
+                &summary,
+            ));
+            Some(summary)
+        }
+        Err(err) => {
+            diag.notes.push(format!("IntegralEstimate skipped: {err}"));
+            None
+        }
+    }
+}
+
+/// Run `IntegralEstimate` on an outer diffeomorphism-wrapped target, composing any inner frozen
+/// black-box transport `T_bb` (`z -> u`) when `Adaptive-WALNUTS` fitted one on top of the outer
+/// white-box target (`u -> x`).
+#[allow(clippy::too_many_arguments)]
+fn maybe_run_mapped_with_frozen_transport<T: Target + Sync>(
+    outer_pulled: &T,
+    push_forward_outer: impl Fn(&[f64]) -> Vec<f64> + Sync,
+    u_chains: &[Vec<Vec<f64>>],
+    inner_transport: Option<&FrozenTransport>,
+    inner_z_chains: Option<&FrozenTransportCoords>,
+    cfg: &CascadeConfig,
+    rem_budget: u64,
+    diag: &mut CascadeDiagnostics,
+) -> Option<IntegralEstimateSummary> {
+    let Some((tf, z_chains)) = inner_transport.zip(inner_z_chains) else {
+        return maybe_run_mapped_target_integral_estimate(
+            outer_pulled,
+            push_forward_outer,
+            u_chains,
+            cfg,
+            rem_budget,
+            diag,
+        );
+    };
+    if v06_output_contract_allows_rqmc(output_contract_tag(cfg.output_contract)) != 1 {
+        return None;
+    }
+    if z_chains.total_draws() < 8 {
+        return None;
+    }
+    let ie_budget = if cfg.max_evals == 0 {
+        DEFAULT_INTEGRAL_ESTIMATE_BUDGET
+    } else {
+        rem_budget.min(DEFAULT_INTEGRAL_ESTIMATE_BUDGET)
+    };
+    if ie_budget < 32 {
+        diag.notes
+            .push("IntegralEstimate skipped: insufficient remaining budget".to_owned());
+        return None;
+    }
+    let orig_dim = outer_pulled.dim();
+    let counter = EvalCounter::new();
+    let counted = Counted::new(outer_pulled, &counter);
+    let composed = FrozenPullbackTarget::new(&counted, tf);
+    let result = composed.run_cross_fit_bridge_with_moment_map(
+        z_chains,
+        cfg.output_contract,
+        cfg.seed,
+        ie_budget,
+        orig_dim,
+        |u| {
+            let x = push_forward_outer(u);
+            let m2 = x.iter().map(|v| v * v).collect();
+            Ok((x, m2))
+        },
+    );
+    diag.total_evals = diag.total_evals.saturating_add(counter.total());
+    match result {
+        Ok(summary) => {
+            diag.notes.push(format_integral_estimate_note(
+                Some("orig-coord+frozen-transport"),
+                &summary,
+            ));
+            Some(summary)
+        }
+        Err(err) => {
+            diag.notes.push(format!("IntegralEstimate skipped: {err}"));
+            None
+        }
+    }
 }
 
 /// Run `IntegralEstimate` on any diffeomorphism-wrapped target, mapping moments back into
@@ -8058,7 +8258,7 @@ mod tests {
             ..CascadeDiagnostics::default()
         };
         let (chains, lw, abstain_reason, _out_diag) =
-            run_cascade_core(&guarded, &cfg, &budget, None, Stopwatch::start(), diag);
+            run_cascade_core(&guarded, &cfg, &budget, None, Stopwatch::start(), diag).into_tuple();
 
         assert!(
             budget.is_aborted(),
@@ -8564,6 +8764,95 @@ mod tests {
                     && n.contains("has no pre-hoisted fast path")),
             "expected Stage-0 decline reason in diagnostics.notes, got {:?}",
             out.diagnostics.notes
+        );
+    }
+
+    #[test]
+    fn symmetry_spread_repulls_frozen_z_chains_with_exact_roundtrip() {
+        use numenomics_core::special::HALF_LN_2PI;
+
+        struct SymmetricNealFunnel10D;
+        impl Target for SymmetricNealFunnel10D {
+            fn dim(&self) -> usize {
+                10
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let v = x[0];
+                let lp_v = -HALF_LN_2PI - 3.0_f64.ln() - 0.5 * (v / 3.0).powi(2);
+                let inv_var = (-v).exp();
+                let sq: f64 = x[1..].iter().map(|xi| xi * xi).sum();
+                let lp_x = -9.0 * HALF_LN_2PI - 4.5 * v - 0.5 * sq * inv_var;
+                lp_v + lp_x
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let v = x[0];
+                let inv_var = (-v).exp();
+                let sq: f64 = x[1..].iter().map(|xi| xi * xi).sum();
+                grad[0] = -v / 9.0 - 4.5 + 0.5 * sq * inv_var;
+                for j in 1..10 {
+                    grad[j] = -x[j] * inv_var;
+                }
+                self.log_density(x)
+            }
+            fn normalization(&self) -> NormalizationProvenance {
+                NormalizationProvenance::Exact
+            }
+        }
+
+        let target = SymmetricNealFunnel10D;
+        let cfg = CascadeConfig {
+            n_chains: 4,
+            draws_per_chain: 80,
+            seed: 11,
+            parallel_chains: true,
+            enable_symmetry: true,
+            output_contract: OutputContract::IntegralEstimate,
+            ..CascadeConfig::default()
+        };
+        let budget = EvalBudget::new(u64::MAX);
+        let diag = CascadeDiagnostics {
+            dim: target.dim(),
+            output_contract: cfg.output_contract,
+            requested_draws_per_chain: cfg.draws_per_chain,
+            ..CascadeDiagnostics::default()
+        };
+        let core = run_cascade_core(&target, &cfg, &budget, None, Stopwatch::start(), diag);
+        assert!(
+            core.abstain_reason.is_none(),
+            "abstained: {:?}",
+            core.abstain_reason
+        );
+        assert!(
+            core.diagnostics.symmetry_spread,
+            "expected CoordinateSymmetry::spread to fire on symmetric 10D Neal funnel"
+        );
+        let tf = core
+            .frozen_transport
+            .as_ref()
+            .expect("expected active frozen transport on 10D Neal funnel");
+        assert!(!tf.is_identity());
+        let z_coords = core
+            .frozen_z_chains
+            .as_ref()
+            .expect("expected T^-1 re-pulled frozen_z_chains after symmetry spread");
+        assert_eq!(z_coords.transport_id(), Some(tf.transport_id()));
+        assert_eq!(z_coords.as_chains().len(), core.chains.len());
+
+        // Verify every spread x-draw matches T(z) to numerical precision.
+        let mut max_rel_err = 0.0_f64;
+        for (x_ch, z_ch) in core.chains.iter().zip(z_coords.as_chains()) {
+            assert_eq!(x_ch.len(), z_ch.len());
+            for (x, z) in x_ch.iter().zip(z_ch) {
+                let x_hat = tf.push_forward_draw(z);
+                for (&xi, &xhi) in x.iter().zip(&x_hat) {
+                    let rel = (xhi - xi).abs() / (1.0 + xi.abs());
+                    max_rel_err = max_rel_err.max(rel);
+                }
+            }
+        }
+        assert!(
+            max_rel_err < 1e-9,
+            "symmetry-spread T^-1 re-pull mismatch: max_rel_err={max_rel_err:.3e}"
         );
     }
 }

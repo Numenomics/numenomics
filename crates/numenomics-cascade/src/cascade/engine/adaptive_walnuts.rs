@@ -49,13 +49,18 @@ use crate::cascade::engine::fisher_damping::{
     FisherDampingConfig, fit_whitened_fisher_damped_metric, measure_warmup_disagreement,
     warmup_disagrees,
 };
+use crate::cascade::engine::frozen_transport::{
+    AdaptingTransport, FrozenDiffeomorphism, FrozenTransport, FrozenTransportCoords,
+    unflatten_funnels,
+};
 use crate::cascade::engine::neck_pencil::{self, NeckPencilTransport};
 use crate::cascade::engine::scout::{DiscoveredBasin, reaches_a_mode};
 use crate::cascade::engine::subspace_funnel::SubspaceFunnel;
 use crate::cascade::engine::trace;
 use crate::cascade::engine::warmup_split::{RunLeft, WarmupWindow};
 use crate::cascade::engine::{
-    CascadeConfig, CascadeDiagnostics, CascadeKernel, MAX_DENSE_TRANSPORT_DIM, RefTarget,
+    CascadeConfig, CascadeDiagnostics, CascadeKernel, MAX_DENSE_TRANSPORT_DIM, OutputContract,
+    RefTarget,
 };
 use crate::cascade::plan::{BudgetedTarget, Deadline, EvalBudget, Stopwatch};
 use crate::par::{par_for_each_mut, par_map};
@@ -78,6 +83,13 @@ pub struct AdaptiveWalnutsOutput {
     pub abstain_reason: Option<String>,
     /// True if draws of the warmup refute the symmetry. There are no chains then.
     pub symmetry_refuted: bool,
+    /// Permanently frozen warmup transport (`T_cg o T_0 o ... o T_{m-1}`), kept alive for
+    /// frozen-coordinate `BridgeLogZ` (`None` when identity or on abort/abstention).
+    pub frozen_transport: Option<FrozenTransport>,
+    /// Production draws certified to reside in `frozen_transport`'s `z`-coordinates
+    /// (populated when `frozen_transport` is `Some` and `OutputContract::IntegralEstimate` is
+    /// active so `BridgeLogZ` evaluates directly in `z`-space without extra inverse work).
+    pub frozen_z_chains: Option<FrozenTransportCoords>,
 }
 
 /// Optional Stage-1 white-box partial non-centering hook invoked with exclusive `&mut T`
@@ -99,7 +111,7 @@ pub(super) enum ConditionalTransport {
 }
 
 impl ConditionalTransport {
-    fn forward_into(&self, u: &[f64], x: &mut [f64]) -> f64 {
+    pub(super) fn forward_into(&self, u: &[f64], x: &mut [f64]) -> f64 {
         match self {
             Self::OneDriver(t) => t.forward_into(u, x),
             Self::ManyChildren(t) => t.forward_into(u, x),
@@ -107,7 +119,7 @@ impl ConditionalTransport {
         }
     }
 
-    fn inverse(&self, x: &[f64]) -> Vec<f64> {
+    pub(super) fn inverse(&self, x: &[f64]) -> Vec<f64> {
         match self {
             Self::OneDriver(t) => t.inverse(x),
             Self::ManyChildren(t) => t.inverse(x),
@@ -115,7 +127,7 @@ impl ConditionalTransport {
         }
     }
 
-    fn pullback_grad_into(&self, u: &[f64], grad_x: &[f64], grad_u: &mut [f64]) {
+    pub(super) fn pullback_grad_into(&self, u: &[f64], grad_x: &[f64], grad_u: &mut [f64]) {
         match self {
             Self::OneDriver(t) => t.pullback_grad_into(u, grad_x, grad_u),
             Self::ManyChildren(t) => t.pullback_grad_into(u, grad_x, grad_u),
@@ -2281,6 +2293,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             diagnostics: d_out,
             abstain_reason: Some("aborted by fail-closed target guard".to_owned()),
             symmetry_refuted: false,
+            frozen_transport: None,
+            frozen_z_chains: None,
         }
     };
     if budget.is_aborted() {
@@ -2482,6 +2496,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     diagnostics: diag,
                     abstain_reason: Some(format!("Adaptive-WALNUTS chain init failed: {reason}")),
                     symmetry_refuted: false,
+                    frozen_transport: None,
+                    frozen_z_chains: None,
                 };
             }
         }
@@ -2632,6 +2648,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     diagnostics: diag,
                     abstain_reason: None,
                     symmetry_refuted: true,
+                    frozen_transport: None,
+                    frozen_z_chains: None,
                 };
             }
             if cond_gaussian.is_none() && funnels.is_empty() {
@@ -4104,6 +4122,14 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     }
 
     // ------------------------------------------------------------------------
+    // Freeze Warmup Transport (`Adapting -> Frozen`) Before Production Sampling
+    // ------------------------------------------------------------------------
+    // Consumes `cond_gaussian` and `funnels` into a permanently immutable `FrozenTransport`,
+    // making any post-warmup mutation impossible at compile time and keeping the transport
+    // alive for frozen-coordinate `BridgeLogZ` estimation.
+    let frozen_transport = AdaptingTransport::from_parts(d, cond_gaussian, funnels).freeze();
+
+    // ------------------------------------------------------------------------
     // Frozen Production Sampling (strictly pi-invariant, zero adaptation!)
     // ------------------------------------------------------------------------
     trace::event(cfg.trace.as_ref(), "production_frozen_metric", || {
@@ -4129,7 +4155,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
     let prod_outputs: Vec<Result<numenomics_algo::nuts::NutsChainOutput, String>> = {
         let t_ref = &*target;
-        let cg_ref = cond_gaussian.as_ref();
+        let cg_ref = frozen_transport.cond_gaussian();
+        let funnels_ref = frozen_transport.funnels();
         let mut results: Vec<Option<Result<numenomics_algo::nuts::NutsChainOutput, String>>> =
             (0..c).map(|_| None).collect();
         let mut items: Vec<(
@@ -4144,7 +4171,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         )| {
             let guard =
                 BudgetedTarget::new(t_ref, budget, u64::MAX, per_chain_prod_allowance, deadline);
-            let mut eval = CascadeTargetEval::new(&guard, cg_ref, &funnels);
+            let mut eval = CascadeTargetEval::new(&guard, cg_ref, funnels_ref);
             let res = run_pooled_production_until(
                 pair.0,
                 &mut eval,
@@ -4174,7 +4201,14 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             .collect()
     };
 
+    let capture_z_chains =
+        !frozen_transport.is_identity() && cfg.output_contract == OutputContract::IntegralEstimate;
     let mut chains: Vec<Vec<Vec<f64>>> = Vec::with_capacity(c);
+    let mut z_chains: Vec<Vec<Vec<f64>>> = if capture_z_chains {
+        Vec::with_capacity(c)
+    } else {
+        Vec::new()
+    };
     let mut min_len = usize::MAX;
     let mut total_divs = 0_u64;
     let mut total_rev_rejects = 0_u64;
@@ -4190,6 +4224,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 diagnostics: diag,
                 abstain_reason: Some("Adaptive-WALNUTS production chain error".to_owned()),
                 symmetry_refuted: false,
+                frozen_transport: None,
+                frozen_z_chains: None,
             };
         };
         total_divs += ch.n_divergent;
@@ -4197,16 +4233,25 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         let got = ch.draws.len() / d;
         min_len = min_len.min(got);
         let mut chain_draws = Vec::with_capacity(got);
-        let mut points = vec![vec![0.0_f64; d]; funnels.len()];
+        let mut chain_z_draws = if capture_z_chains {
+            Vec::with_capacity(got)
+        } else {
+            Vec::new()
+        };
+        let funnels_ref = frozen_transport.funnels();
+        let mut points = vec![vec![0.0_f64; d]; funnels_ref.len()];
         let mut cg_out = vec![0.0_f64; d];
         for w in ch.draws.chunks_exact(d) {
-            let y = if funnels.is_empty() {
+            if capture_z_chains {
+                chain_z_draws.push(w.to_vec());
+            }
+            let y = if funnels_ref.is_empty() {
                 w
             } else {
-                let _ = unflatten(&funnels, w, &mut points);
+                let _ = unflatten_funnels(funnels_ref, w, &mut points);
                 points[0].as_slice()
             };
-            if let Some(ref cg) = cond_gaussian {
+            if let Some(cg) = frozen_transport.cond_gaussian() {
                 let _ = cg.forward_into(y, &mut cg_out);
                 chain_draws.push(cg_out.clone());
             } else {
@@ -4214,6 +4259,9 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             }
         }
         chains.push(chain_draws);
+        if capture_z_chains {
+            z_chains.push(chain_z_draws);
+        }
     }
 
     if min_len < 2 || min_len == usize::MAX {
@@ -4226,9 +4274,14 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             diagnostics: diag,
             abstain_reason: Some("fewer than 2 completed draws per chain".to_owned()),
             symmetry_refuted: false,
+            frozen_transport: None,
+            frozen_z_chains: None,
         };
     }
     for ch in &mut chains {
+        ch.truncate(min_len);
+    }
+    for ch in &mut z_chains {
         ch.truncate(min_len);
     }
 
@@ -4268,11 +4321,24 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         diag.warmup_extra_windows,
     ));
 
+    let (frozen_transport_out, frozen_z_chains_out) = if frozen_transport.is_identity() {
+        (None, None)
+    } else {
+        let tagged = if capture_z_chains {
+            frozen_transport.tag_z_chains(z_chains)
+        } else {
+            None
+        };
+        (Some(frozen_transport), tagged)
+    };
+
     AdaptiveWalnutsOutput {
         chains,
         diagnostics: diag,
         abstain_reason: None,
         symmetry_refuted: false,
+        frozen_transport: frozen_transport_out,
+        frozen_z_chains: frozen_z_chains_out,
     }
 }
 
