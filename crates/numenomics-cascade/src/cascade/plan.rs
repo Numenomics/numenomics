@@ -4417,7 +4417,9 @@ fn sample_plan(
                     last[k] = seg.final_theta;
                     let run = &mut runs[k];
                     run.n_divergent += seg.chain.n_divergent;
-                    run.n_max_treedepth += seg.chain.n_max_treedepth;
+                    run.n_max_treedepth = run
+                        .n_max_treedepth
+                        .saturating_add(seg.chain.n_max_treedepth);
                     run.n_walnuts_reversibility_rejects +=
                         seg.chain.n_walnuts_reversibility_rejects;
                     for (i, q) in seg.chain.draws.chunks_exact(ctx.d()).enumerate() {
@@ -4701,7 +4703,10 @@ fn run_fitted(
     diag.total_evals = budget.used();
     diag.total_seconds = clock.elapsed();
     diag.n_divergent = runs.iter().map(|r| r.n_divergent).sum();
-    diag.n_max_treedepth = runs.iter().map(|r| r.n_max_treedepth).sum();
+    diag.n_max_treedepth = runs
+        .iter()
+        .map(|r| r.n_max_treedepth)
+        .fold(0_u64, u64::saturating_add);
     diag.n_walnuts_reversibility_rejects =
         runs.iter().map(|r| r.n_walnuts_reversibility_rejects).sum();
     if let PlanKernel::Bridge { charts, .. } = &plan.kernel {

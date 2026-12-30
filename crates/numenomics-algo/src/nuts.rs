@@ -7079,7 +7079,7 @@ where
             n_divergent += 1;
         }
         if ws.hit_max_treedepth {
-            n_max_treedepth += 1;
+            n_max_treedepth = n_max_treedepth.saturating_add(1);
         }
         let mut hook_rng = Substream::from_phase_key(
             prod_key,
@@ -7600,7 +7600,7 @@ where
             n_divergent += 1;
         }
         if ws.hit_max_treedepth {
-            n_max_treedepth += 1;
+            n_max_treedepth = n_max_treedepth.saturating_add(1);
         }
         let mut hook_rng =
             Substream::from_phase_key(prod_key, chain_id, (step as u64) | (1_u64 << 62));
@@ -9000,7 +9000,7 @@ where
             n_divergent += 1;
         }
         if state.ws.hit_max_treedepth {
-            n_max_treedepth += 1;
+            n_max_treedepth = n_max_treedepth.saturating_add(1);
         }
         let mut hook_rng = Substream::from_phase_key(
             prod_key,

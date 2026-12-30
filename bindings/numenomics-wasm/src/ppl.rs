@@ -3008,6 +3008,19 @@ fn build_in_memory_fit_from_flat(
         chains: 1,
         warmup,
         draws_per_chain: thinned_len,
+        engine: None,
+        route: None,
+        n_evals: None,
+        warmup_evals: None,
+        pareto_k: None,
+        elbo: None,
+        log_det_cov: None,
+        laplace_log_z: None,
+        log_density_mode: None,
+        grad_norm: None,
+        converged: None,
+        hessian_method: None,
+        hessian_regularized: None,
     }
 }
 
@@ -3140,7 +3153,6 @@ fn identify_support_violation(
     params: &ParamEnv,
     outcome: Outcome,
 ) -> String {
-    let mut spd_candidate: Option<&str> = None;
     for var in &model.vars {
         if var.kind != VarKind::Param {
             continue;
@@ -3247,8 +3259,17 @@ fn identify_support_violation(
                     );
                 }
             }
-            Support::Spd(_) => {
-                spd_candidate.get_or_insert(var.name.as_str());
+            Support::Spd(dim) => {
+                if let (Some(vals), Ok(k)) = (
+                    params.reals.get(&var.name),
+                    resolve_required_dim_len(model, dim, bound),
+                ) && k > 0
+                    && vals
+                        .chunks_exact(k * k)
+                        .any(|chunk| numenomics_ref::math::cholesky_lower(k, chunk).is_none())
+                {
+                    return format!("parameter `{}` violates declared SPD support", var.name);
+                }
             }
             Support::CholCorr(dim) => {
                 if let (Some(vals), Ok(k)) = (
@@ -3279,9 +3300,6 @@ fn identify_support_violation(
                 }
             }
         }
-    }
-    if let Some(name) = spd_candidate {
-        return format!("parameter `{name}` violates declared SPD support");
     }
     format!(
         "draw violates declared parameter support: {}",
@@ -6783,6 +6801,50 @@ model finite_obs[S = 2, Obs](y: real[Obs]) {
         assert!(
             finite_err.contains("`z`") && finite_err.contains("draw 2"),
             "expected finite support violation on `z` draw 2; got: {finite_err}"
+        );
+    }
+
+    #[test]
+    fn wasm_ppl_compute_predictive_checks_identifies_second_invalid_spd_param() {
+        let two_spd_src = r"
+dist spd_prior() |m| {
+    return 0.0 * sum(m)
+}
+
+model two_spd[K = 2](y: real[K]) {
+    sigma1: spd[K] ~ spd_prior()
+    sigma2: spd[K] ~ spd_prior()
+    observe y ~ mv_normal(zeros(K), sigma1)
+}
+";
+        let two_spd_data = r#"{ "y": [0.2, -0.3] }"#;
+        let fit_json = serde_json::json!({
+            "n_chains": 1,
+            "n_draws": 4,
+            "param_names": [
+                "sigma1[0]", "sigma1[1]", "sigma1[2]", "sigma1[3]",
+                "sigma2[0]", "sigma2[1]", "sigma2[2]", "sigma2[3]",
+            ],
+        })
+        .to_string();
+
+        // Draw 0, 1, 3: both sigma1 and sigma2 are valid I_2.
+        // Draw 2: sigma1 is valid I_2, sigma2 is non-PD [[1, 2], [2, 1]].
+        let draws: Vec<f64> = [
+            [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 1.0, 2.0, 0.5, 0.5, 2.0],
+            [1.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 1.0], // sigma2 non-PD
+            [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0],
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        let err = compute_predictive_checks_json(two_spd_src, two_spd_data, &fit_json, &draws, 7)
+            .unwrap_err();
+        assert!(
+            err.contains("`sigma2`") && !err.contains("`sigma1`") && err.contains("draw 2"),
+            "expected SPD violation to name `sigma2` (not `sigma1`) at draw 2; got: {err}"
         );
     }
 }

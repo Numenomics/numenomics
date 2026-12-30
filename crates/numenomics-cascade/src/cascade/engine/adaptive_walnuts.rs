@@ -4489,7 +4489,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             };
         };
         total_divs += ch.n_divergent;
-        total_max_treedepth += ch.n_max_treedepth;
+        total_max_treedepth = total_max_treedepth.saturating_add(ch.n_max_treedepth);
         total_rev_rejects += ch.n_walnuts_reversibility_rejects;
         let got = ch.draws.len() / d;
         min_len = min_len.min(got);
