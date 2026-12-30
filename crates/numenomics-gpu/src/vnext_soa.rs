@@ -1202,13 +1202,13 @@ fn persistent_chees_hmc_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         let h1 = df_add(eval_potential_df(pid, true), kin1);
 
-        // 3. Exact Dekker double-float Metropolis-Hastings accept/reject + divergence guard
-        //    (matches CPU `CHEES_DIVERGENCE_ENERGY_THRESHOLD = 1000.0`).
+        // 3. Exact Dekker double-float Metropolis-Hastings accept/reject + symmetric divergence guard
+        //    (`|delta_h| > 1000.0` for detailed balance; matches CPU `CHEES_DIVERGENCE_ENERGY_THRESHOLD = 1000.0`).
         let dh_df = df_sub(h0, h1);
         let h1_finite = (h1.x == h1.x) && (h1.y == h1.y) && (abs(h1.x) < 3.4e38f);
         let dh_finite = (dh_df.x == dh_df.x) && (dh_df.y == dh_df.y) && (abs(dh_df.x) < 3.4e38f);
         let delta_h = -(dh_df.x + dh_df.y);
-        let is_div = !h1_finite || !dh_finite || !(delta_h == delta_h) || (delta_h > 1000.0f);
+        let is_div = !h1_finite || !dh_finite || !(abs(delta_h) <= 1000.0f);
         if (is_div) {
             divergent = divergent + 1u;
         }
@@ -3424,9 +3424,26 @@ impl Default for CheesHmcSoaConfig {
     }
 }
 
-/// Hamiltonian energy error threshold above which a ChEES-HMC transition is classified
-/// as a divergence (matching Stan / Numenomics NUTS `max_delta_h`).
+/// Symmetric Hamiltonian energy error threshold (`|Delta H| > threshold`) above which a
+/// ChEES-HMC transition is classified as a divergence and rejected (preserving detailed
+/// balance; matching Stan / Numenomics `MAX_ENERGY_ERROR`).
 const CHEES_DIVERGENCE_ENERGY_THRESHOLD: f64 = 1000.0;
+
+/// Returns `true` when a ChEES-HMC transition must be rejected as divergent: either the
+/// energy change, proposed log-density, or proposed kinetic energy is non-finite, or
+/// `|Delta H| > CHEES_DIVERGENCE_ENERGY_THRESHOLD`.
+///
+/// The symmetric `|Delta H|` guard (rather than one-sided `Delta H > 1000.0`) is required
+/// for exact detailed balance: accepting `Delta H < -1000.0` while rejecting its
+/// time-reversed transition (`Delta H_rev = -Delta H > 1000.0`) violates reversibility.
+#[inline]
+fn is_chees_transition_divergent(log_alpha: f64, lp_prop: f64, kin_prop: f64) -> bool {
+    let delta_h = -log_alpha;
+    !delta_h.is_finite()
+        || !lp_prop.is_finite()
+        || !kin_prop.is_finite()
+        || delta_h.abs() > CHEES_DIVERGENCE_ENERGY_THRESHOLD
+}
 
 /// Exact 23-bit midpoint open-interval uniform map matching WGSL `u32_to_open_uniform`:
 /// `u = ((w >> 9) + 0.5) * 2^-23 = (2 * (w / 512) + 1) * 2^-24`, strictly inside `(0, 1)`.
@@ -3449,7 +3466,7 @@ pub struct CheesHmcSoaResult {
     /// Per-particle acceptance counts (`len == n_particles`).
     pub accept_counts: Vec<usize>,
     /// Number of divergent transitions (non-finite proposed energy/kinetic energy or
-    /// `Delta H > 1000.0`) across all particles and steps.
+    /// `|Delta H| > 1000.0`) across all particles and steps.
     pub n_divergent: usize,
     /// Whether mixed `f32` inner forces + Dekker [`DoubleFloat`] MH verification was active.
     pub used_f32_forces: bool,
@@ -3880,10 +3897,7 @@ fn run_chees_hmc_fp64_chunk_serial<T: SoaTarget>(
         for p in 0..chunk_n {
             let u = draw_mh_accept_uniform_f64(phase_key, (p_start + p) as u32, step_id);
             let log_alpha = (-lp_cur[p] + kin_cur[p]) - (-lp_prop[p] + kin_prop[p]);
-            let is_div = !log_alpha.is_finite()
-                || !lp_prop[p].is_finite()
-                || !kin_prop[p].is_finite()
-                || (-log_alpha) > CHEES_DIVERGENCE_ENERGY_THRESHOLD;
+            let is_div = is_chees_transition_divergent(log_alpha, lp_prop[p], kin_prop[p]);
             if is_div {
                 n_divergent += 1;
             }
@@ -4343,10 +4357,7 @@ fn run_persistent_chees_hmc_soa_with_snapshots<T: SoaTarget>(
         for p in 0..n {
             let u = draw_mh_accept_uniform_f64(phase_key, p as u32, step_id);
             let log_alpha = (-lp_cur[p] + kin_cur[p]) - (-lp_prop[p] + kin_prop[p]);
-            let is_div = !log_alpha.is_finite()
-                || !lp_prop[p].is_finite()
-                || !kin_prop[p].is_finite()
-                || (-log_alpha) > CHEES_DIVERGENCE_ENERGY_THRESHOLD;
+            let is_div = is_chees_transition_divergent(log_alpha, lp_prop[p], kin_prop[p]);
             if is_div {
                 n_divergent += 1;
             }
@@ -7517,5 +7528,220 @@ mod weight_extinction_tests {
                 "SPIR-V output was empty for shader {name}"
             );
         }
+        assert!(
+            PERSISTENT_CHEES_HMC_SOA_WGSL.contains("!(abs(delta_h) <= 1000.0f)"),
+            "WGSL HMC kernel must use symmetric |delta_h| <= 1000.0f guard"
+        );
+        assert!(
+            !PERSISTENT_CHEES_HMC_SOA_WGSL.contains("(delta_h > 1000.0f)"),
+            "WGSL HMC kernel must not use asymmetric (delta_h > 1000.0f) guard"
+        );
+    }
+}
+
+#[cfg(test)]
+mod symmetric_divergence_tests {
+    use super::*;
+
+    /// Zero-gradient step target: `logp(q) = 0.0` when `|q[0]| < radius`, else `jump_lp`.
+    /// Because `grad == 0` everywhere, leapfrog preserves kinetic energy exactly (`kin_prop == kin_cur`),
+    /// so every step exiting `|q[0]| < radius` has exact `Delta H = -jump_lp`.
+    struct ZeroGradStepLogpTarget {
+        dim: usize,
+        radius: f64,
+        jump_lp: f64,
+    }
+
+    impl SoaTarget for ZeroGradStepLogpTarget {
+        fn dim(&self) -> usize {
+            self.dim
+        }
+
+        fn eval_soa(
+            &self,
+            q: &SoaParticleBuffer,
+            logp_out: &mut [f64],
+            grad_out: &mut SoaParticleBuffer,
+        ) {
+            let n = q.n_particles();
+            let q0 = q.coord_slice(0);
+            for p in 0..n {
+                logp_out[p] = if q0[p].abs() < self.radius {
+                    0.0
+                } else {
+                    self.jump_lp
+                };
+            }
+            grad_out.raw_slice_mut().fill(0.0);
+        }
+    }
+
+    #[test]
+    fn chees_divergence_guard_is_symmetric_and_rejects_non_finite() {
+        // Exact boundary |Delta H| == 1000.0 is allowed; strictly beyond is divergent on BOTH sides.
+        assert!(!is_chees_transition_divergent(0.0, 0.0, 1.0));
+        assert!(!is_chees_transition_divergent(1000.0, 1000.0, 1.0));
+        assert!(!is_chees_transition_divergent(-1000.0, -1000.0, 1.0));
+
+        // Symmetric rejection for Delta H = -1500.0 (log_alpha = +1500.0) and Delta H = +1500.0.
+        assert!(is_chees_transition_divergent(1500.0, 1500.0, 1.0));
+        assert!(is_chees_transition_divergent(-1500.0, -1500.0, 1.0));
+        assert!(is_chees_transition_divergent(1000.001, 1000.001, 1.0));
+        assert!(is_chees_transition_divergent(-1000.001, -1000.001, 1.0));
+
+        // Non-finite log_alpha, lp_prop, or kin_prop are always divergent.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(is_chees_transition_divergent(bad, 0.0, 1.0));
+            assert!(is_chees_transition_divergent(0.0, bad, 1.0));
+            assert!(is_chees_transition_divergent(0.0, 0.0, bad));
+        }
+
+        // WGSL shader source enforces the same symmetric + NaN/Inf-safe guard.
+        assert!(PERSISTENT_CHEES_HMC_SOA_WGSL.contains("!(abs(delta_h) <= 1000.0f)"));
+        assert!(!PERSISTENT_CHEES_HMC_SOA_WGSL.contains("(delta_h > 1000.0f)"));
+    }
+
+    #[test]
+    fn chees_hmc_soa_rejects_negative_delta_h_symmetrically_on_serial_and_chunk_paths() {
+        // Test both the serial/mixed path (small N) and the parallel FP64 chunk path
+        // (N >= 64 and N * D * n_steps * n_leapfrog >= 131_072).
+        for &(dim, n_particles, n_leapfrog, force_precision) in &[
+            (2_usize, 8_usize, 1_usize, ForcePrecisionMode::Fp64),
+            (
+                2_usize,
+                8_usize,
+                1_usize,
+                ForcePrecisionMode::MixedFp32ForcesDoubleFloatMh,
+            ),
+            (64_usize, 64_usize, 32_usize, ForcePrecisionMode::Fp64),
+        ] {
+            let cfg = CheesHmcSoaConfig {
+                n_steps: 1,
+                n_leapfrog,
+                step_size: 1.0,
+                momentum_persistence: 0.0,
+                halton_jitter: false,
+                inv_mass_diag: Vec::new(),
+                force_precision,
+                seed: 2026_0401,
+                step_offset: 0,
+            };
+
+            // Case 1: Delta H = -1500.0 (log_alpha = +1500.0) -> must be rejected as divergent.
+            let target_neg_dh = ZeroGradStepLogpTarget {
+                dim,
+                radius: 1e-12,
+                jump_lp: 1500.0,
+            };
+            let mut q_neg = SoaParticleBuffer::with_default_align(dim, n_particles).expect("q_neg");
+            let mut p_neg = SoaParticleBuffer::with_default_align(dim, n_particles).expect("p_neg");
+            let res_neg =
+                run_persistent_chees_hmc_soa(&target_neg_dh, &mut q_neg, &mut p_neg, &cfg)
+                    .expect("neg delta_h run");
+
+            // Case 2: Delta H = +1500.0 (log_alpha = -1500.0) -> must match rejection identically.
+            let target_pos_dh = ZeroGradStepLogpTarget {
+                dim,
+                radius: 1e-12,
+                jump_lp: -1500.0,
+            };
+            let mut q_pos = SoaParticleBuffer::with_default_align(dim, n_particles).expect("q_pos");
+            let mut p_pos = SoaParticleBuffer::with_default_align(dim, n_particles).expect("p_pos");
+            let res_pos =
+                run_persistent_chees_hmc_soa(&target_pos_dh, &mut q_pos, &mut p_pos, &cfg)
+                    .expect("pos delta_h run");
+
+            assert_eq!(res_neg.n_divergent, n_particles);
+            assert_eq!(res_pos.n_divergent, n_particles);
+            assert_eq!(res_neg.accept_counts, vec![0; n_particles]);
+            assert_eq!(res_pos.accept_counts, vec![0; n_particles]);
+            assert_eq!(res_neg.accept_rate, 0.0);
+            assert_eq!(res_pos.accept_rate, 0.0);
+
+            // Old state q == 0.0 must be preserved and post-reject momentum must match bit-for-bit.
+            for coord in 0..dim {
+                assert!(
+                    q_neg.coord_slice(coord).iter().all(|&v| v == 0.0),
+                    "divergent Delta H = -1500.0 must keep old q"
+                );
+                assert_eq!(q_neg.coord_slice(coord), q_pos.coord_slice(coord));
+                assert_eq!(p_neg.coord_slice(coord), p_pos.coord_slice(coord));
+            }
+
+            // Control: Delta H = -500.0 (|Delta H| <= 1000.0) is accepted normally.
+            let target_ok = ZeroGradStepLogpTarget {
+                dim,
+                radius: 1e-12,
+                jump_lp: 500.0,
+            };
+            let mut q_ok = SoaParticleBuffer::with_default_align(dim, n_particles).expect("q_ok");
+            let mut p_ok = SoaParticleBuffer::with_default_align(dim, n_particles).expect("p_ok");
+            let res_ok = run_persistent_chees_hmc_soa(&target_ok, &mut q_ok, &mut p_ok, &cfg)
+                .expect("ok delta_h run");
+            assert_eq!(res_ok.n_divergent, 0);
+            assert_eq!(res_ok.accept_counts, vec![1; n_particles]);
+            assert!(q_ok.coord_slice(0).iter().all(|&v| v.abs() >= 1e-12));
+        }
+    }
+
+    #[test]
+    fn waste_free_tempered_smc_soa_rejects_negative_delta_h_symmetrically() {
+        // Tight prior around 0 keeps all initial particles inside `|q[0]| < 1e-2` where
+        // `logp = 0.0`. With `cess_target_fraction = 0.1`, SMC jumps directly to `beta = 1.0`
+        // in one stage so the HMC mutation sees exact `grad == 0` and `Delta H = -jump_lp`.
+        let smc_cfg = TemperedSmcSoaConfig {
+            n_particles: 16,
+            n_ancestors: 8,
+            n_leapfrog: 1,
+            step_size: 1.0,
+            cess_target_fraction: 0.1,
+            max_stages: 4,
+            prior_mean: vec![0.0],
+            prior_std: vec![1e-6],
+            seed: 2026_0402,
+        };
+
+        // Case 1: Delta H = -1500.0 -> rejected symmetrically, preserving old states.
+        let target_neg_dh = ZeroGradStepLogpTarget {
+            dim: 1,
+            radius: 1e-2,
+            jump_lp: 1500.0,
+        };
+        let smc_neg = run_waste_free_tempered_smc_soa(&target_neg_dh, &smc_cfg)
+            .expect("tempered SMC negative dH");
+        assert_eq!(smc_neg.betas, vec![0.0, 1.0]);
+        assert_eq!(
+            smc_neg.mean_accept_rate, 0.0,
+            "tempered SMC HMC mutation must reject Delta H = -1500.0"
+        );
+        assert!(
+            smc_neg
+                .particles
+                .coord_slice(0)
+                .iter()
+                .all(|&v| v.abs() < 1e-2),
+            "rejected Delta H = -1500.0 proposals must preserve old particle states"
+        );
+
+        // Case 2: Control Delta H = -500.0 -> accepted normally (proves rejection above is the guard).
+        let target_ok = ZeroGradStepLogpTarget {
+            dim: 1,
+            radius: 1e-2,
+            jump_lp: 500.0,
+        };
+        let smc_ok =
+            run_waste_free_tempered_smc_soa(&target_ok, &smc_cfg).expect("tempered SMC ok dH");
+        assert_eq!(smc_ok.betas, vec![0.0, 1.0]);
+        assert_eq!(
+            smc_ok.mean_accept_rate, 1.0,
+            "control Delta H = -500.0 must be accepted in tempered SMC mutation"
+        );
+        // Slots 8..16 are the mutated descendants after slot 0..8 ancestors.
+        assert!(
+            smc_ok.particles.coord_slice(0)[8..]
+                .iter()
+                .all(|&v| v.abs() >= 1e-2),
+            "accepted Delta H = -500.0 descendants must advance outside the initial ball"
+        );
     }
 }
