@@ -8,7 +8,8 @@
 //!   `bridge_in_frozen_transport_coords`, and `bridge_weight_in_frozen_transport_coords`),
 //! - **`Numenomics/pudding#183`** (`ShearTransport.lean`: `TriangularQuadLinearShear`,
 //!   `det_fderiv_apply = 1`, `log_abs_det_fderiv_apply = 0`, `MeasurePreserving`, and
-//!   `bridge_in_frozen_transport_{tri,shear}_comp_run` / `bridge_in_frozen_transport_run_comp_{tri,shear}`).
+//!   `bridge_in_frozen_transport_triShear_comp_run` / `bridge_in_frozen_transport_run_comp_triShear`
+//!   / `bridge_in_frozen_transport_shear_comp_run` / `bridge_in_frozen_transport_comp_shear`).
 //!
 //! ### Compile-time correctness invariants
 //! 1. **Frozen-only pullback**: [`TransportPipeline<Adapting>`] ([`AdaptingTransport`]) permits

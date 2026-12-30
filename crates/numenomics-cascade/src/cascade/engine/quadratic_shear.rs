@@ -23,16 +23,25 @@
 //!
 //! ### Formal verification (`Numenomics/pudding#183`)
 //! Machine-checked in Lean 4 in **`Numenomics/pudding#183`**
-//! (`lean/src/Cascade/Transforms/ShearTransport.lean`):
+//! (`lean/src/Cascade/Transforms/ShearTransport.lean`, namespace
+//! `Cascade.Transforms.ShearTransport`):
 //! - `TriangularQuadLinearShear.det_fderiv_apply`: `(fderiv ℝ sh.apply z).det = 1`
 //! - `TriangularQuadLinearShear.log_abs_det_fderiv_apply`: `Real.log |(fderiv ℝ sh.apply z).det| = 0`
-//! - `TriangularQuadLinearShear.measurePreserving_apply`: `MeasurePreserving sh.apply volume volume`
-//! - `QuadraticShear.measurePreserving_apply`: `MeasurePreserving sh.apply volume volume`
-//! - `bridge_in_frozen_transport_tri_comp_run` / `bridge_in_frozen_transport_run_comp_tri`
-//! - `bridge_in_frozen_transport_shear_comp_run` / `bridge_in_frozen_transport_run_comp_shear`
+//! - `TriangularQuadLinearShear.apply_inverse` / `TriangularQuadLinearShear.inverse_apply`
+//! - `TriangularQuadLinearShear.measurePreserving_apply` / `TriangularQuadLinearShear.measurePreserving_inverse`
+//! - `QuadraticShear.log_abs_det_fderiv` / `QuadraticShear.measurePreserving_apply`
+//! - `bridge_in_frozen_transport_triShear_comp_run` / `bridge_in_frozen_transport_run_comp_triShear`
+//! - `bridge_in_frozen_transport_shear_comp_run` / `bridge_in_frozen_transport_comp_shear`
 //!
-//! When `center = 0`, `Q = I_d`, and `cross_terms` is empty, [`QuadraticShearTransport`]
-//! reduces literally to `TriangularQuadLinearShear` (`x_j = z_j + Σ_{k<j}(a z_k^2 + b z_k)`).
+//! **Scope note:** `ShearTransport.lean` formally proves the standard-coordinate triangular
+//! quad-linear core (`TriangularQuadLinearShear`), the origin-centered orthonormal-frame
+//! diagonal-quadratic `Cascade.QuadraticShear`, and their compositions with `GroupWhitening`
+//! (`run ∘ sh` and `sh ∘ run`). [`QuadraticShearTransport`] extends that core directly with a
+//! translation center `center` (Lebesgue measure preserving), orthonormal frame conjugation `Q`
+//! (`Q^T Q = I_r`, preserving `det(I_d + Q D_v delta(v) Q^T) = det(I_r + D_v delta(v)) = 1`),
+//! and strictly lower-triangular cross-product terms (`0 <= p < q < child < r`, keeping
+//! `D_v delta(v)` strictly lower-triangular with unit determinant). When `center = 0`,
+//! `Q = I_d`, and `cross_terms` is empty, it reduces literally to `TriangularQuadLinearShear`.
 //!
 //! ### Black-box discovery & conservative stop rule
 //! 1. **Zero-eval Gaussian pre-screen**: ordinary least squares of warmup gradients `G` on
@@ -68,11 +77,35 @@ const SHEAR_STACK_CAP: usize = 64;
 /// Default maximum ambient dimension for black-box quadratic shear discovery.
 pub const MAX_QUADRATIC_SHEAR_DIM: usize = 48;
 
+/// Maximum accepted input Gram error `‖Q^T Q - I‖_∞` before two-pass Modified Gram-Schmidt
+/// re-orthonormalization in [`QuadraticShearTransport::from_basis`].
+const INPUT_GRAM_MAX_ERR: f64 = 1e-5;
+
+/// Strict post-orthonormalization Gram tolerance `‖Q^T Q - I‖_∞` enforced by
+/// [`QuadraticShearTransport::validate`].
+const STRICT_GRAM_MAX_ERR: f64 = 1e-12;
+
 #[derive(Default)]
 struct ShearScratch {
     v: Vec<f64>,
     aux: Vec<f64>,
     adj: Vec<f64>,
+}
+
+impl ShearScratch {
+    /// Ensure all three thread-local scratch buffers have length at least `r`.
+    #[inline]
+    fn ensure_len(&mut self, r: usize) {
+        if self.v.len() < r {
+            self.v.resize(r, 0.0);
+        }
+        if self.aux.len() < r {
+            self.aux.resize(r, 0.0);
+        }
+        if self.adj.len() < r {
+            self.adj.resize(r, 0.0);
+        }
+    }
 }
 
 thread_local! {
@@ -243,17 +276,55 @@ impl QuadraticShearTransport {
     /// Construct a general orthonormal-frame strictly-lower-triangular quadratic+linear shear
     /// centered at `center`.
     ///
+    /// Input frames within `‖Q^T Q - I‖_∞ <= 1e-5` are re-orthonormalized via two-pass Modified
+    /// Gram-Schmidt so the stored frame satisfies `‖Q^T Q - I‖_∞ <= 1e-12` (and `gram_err *
+    /// Σ|lin| <= 1e-6`), preventing near-orthogonal frames with large linear shear terms from
+    /// creating singular maps.
+    ///
     /// # Errors
-    /// Returns an error string if dimensions mismatch, `basis` is not orthonormal (`1e-6`),
-    /// any term violates strict lower-triangularity (`parent < child < r` or `p < q < child < r`),
-    /// or any entry is non-finite.
+    /// Returns an error string if dimensions mismatch, `basis` is not nearly orthonormal
+    /// (`> 1e-5`) or cannot be orthonormalized to `1e-12`, any term violates strict
+    /// lower-triangularity (`parent < child < r` or `p < q < child < r`), or any entry is
+    /// non-finite.
     pub fn from_basis(
         dim: usize,
         center: Vec<f64>,
-        basis: Vec<Vec<f64>>,
+        mut basis: Vec<Vec<f64>>,
         mut quad_lin_terms: Vec<QuadLinearTerm>,
         mut cross_terms: Vec<QuadCrossTerm>,
     ) -> Result<Self, String> {
+        let r = basis.len();
+        if r > dim {
+            return Err(format!("quadratic shear basis rank {r} exceeds dim {dim}"));
+        }
+        for (col, q) in basis.iter().enumerate() {
+            if q.len() != dim {
+                return Err(format!(
+                    "quadratic shear basis column {col} len {} != dim {dim}",
+                    q.len()
+                ));
+            }
+            if !simd::all_finite(q) {
+                return Err(format!(
+                    "quadratic shear basis column {col} contains non-finite entry"
+                ));
+            }
+        }
+        // Reject grossly non-orthonormal or linearly dependent inputs rather than silently
+        // rotating them, then re-orthonormalize accepted frames via two-pass Modified Gram-Schmidt.
+        for i in 0..r {
+            for j in i..r {
+                let g = dot(&basis[i], &basis[j]);
+                let expected = if i == j { 1.0 } else { 0.0 };
+                if !g.is_finite() || (g - expected).abs() > INPUT_GRAM_MAX_ERR {
+                    return Err(format!(
+                        "quadratic shear input basis not orthonormal at ({i}, {j}): dot={g}"
+                    ));
+                }
+            }
+        }
+        reorthonormalize_mgs2(&mut basis)?;
+
         quad_lin_terms.sort_by_key(|t| (t.child, t.parent));
         cross_terms.sort_by_key(|t| (t.child, t.p, t.q));
         let shear = Self {
@@ -401,17 +472,21 @@ impl QuadraticShearTransport {
                 ));
             }
         }
+        let mut max_gram_err = 0.0_f64;
         for i in 0..r {
             for j in i..r {
                 let g = dot(&self.basis[i], &self.basis[j]);
                 let expected = if i == j { 1.0 } else { 0.0 };
-                if !g.is_finite() || (g - expected).abs() > 1e-6 {
+                let err = (g - expected).abs();
+                if !g.is_finite() || err > STRICT_GRAM_MAX_ERR {
                     return Err(format!(
-                        "quadratic shear basis not orthonormal at ({i}, {j}): dot={g}"
+                        "quadratic shear basis not orthonormal at ({i}, {j}): dot={g} (err={err:.2e} > {STRICT_GRAM_MAX_ERR:.0e})"
                     ));
                 }
+                max_gram_err = max_gram_err.max(err);
             }
         }
+        let mut lin_l1 = 0.0_f64;
         for t in &self.quad_lin_terms {
             if t.child >= r {
                 return Err(format!(
@@ -431,6 +506,12 @@ impl QuadraticShearTransport {
                     t.child, t.parent
                 ));
             }
+            lin_l1 += t.lin.abs();
+        }
+        if !lin_l1.is_finite() || max_gram_err * lin_l1 > 1e-6 {
+            return Err(format!(
+                "quadratic shear basis gram error {max_gram_err:.2e} * linear norm {lin_l1:.2e} exceeds 1e-6"
+            ));
         }
         for t in &self.cross_terms {
             if t.child >= r {
@@ -495,10 +576,7 @@ impl QuadraticShearTransport {
         } else {
             SHEAR_SCRATCH.with(|cell| {
                 let mut sc = cell.borrow_mut();
-                if sc.v.len() < r {
-                    sc.v.resize(r, 0.0);
-                    sc.aux.resize(r, 0.0);
-                }
+                sc.ensure_len(r);
                 let ShearScratch { v, aux, .. } = &mut *sc;
                 eval_with(&mut v[..r], &mut aux[..r]);
             });
@@ -514,47 +592,69 @@ impl QuadraticShearTransport {
         x
     }
 
+    /// Exact forward-substitution inverse `x -> z = T^{-1}(x)` written into `z_out`
+    /// (`Numenomics/pudding#183`: `TriangularQuadLinearShear.inverse_apply` & `apply_inverse`).
+    ///
+    /// Zero heap allocations when `basis.len() <= 64`.
+    pub fn inverse_into(&self, x: &[f64], z_out: &mut [f64]) {
+        z_out.copy_from_slice(x);
+        if self.is_identity() {
+            return;
+        }
+        let r = self.basis.len();
+        let mut eval_with = |y: &mut [f64], v: &mut [f64]| {
+            for (col, q) in self.basis.iter().enumerate() {
+                let mut acc = 0.0;
+                for ((&qi, &xi), &ci) in q.iter().zip(x.iter()).zip(self.center.iter()) {
+                    acc += qi * (xi - ci);
+                }
+                y[col] = acc;
+            }
+            v.copy_from_slice(y);
+            let mut ql_idx = 0;
+            let mut cr_idx = 0;
+            for c in 0..r {
+                let mut s = 0.0;
+                while ql_idx < self.quad_lin_terms.len() && self.quad_lin_terms[ql_idx].child == c {
+                    let t = self.quad_lin_terms[ql_idx];
+                    let vp = v[t.parent];
+                    s += t.quad * vp * vp + t.lin * vp;
+                    ql_idx += 1;
+                }
+                while cr_idx < self.cross_terms.len() && self.cross_terms[cr_idx].child == c {
+                    let t = self.cross_terms[cr_idx];
+                    s += t.coeff * v[t.p] * v[t.q];
+                    cr_idx += 1;
+                }
+                v[c] = y[c] - s;
+            }
+            for (col, q) in self.basis.iter().enumerate() {
+                let diff = v[col] - y[col];
+                if diff != 0.0 {
+                    simd::axpy(z_out, diff, q);
+                }
+            }
+        };
+        if r <= SHEAR_STACK_CAP {
+            let mut y = [0.0_f64; SHEAR_STACK_CAP];
+            let mut v = [0.0_f64; SHEAR_STACK_CAP];
+            eval_with(&mut y[..r], &mut v[..r]);
+        } else {
+            SHEAR_SCRATCH.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                sc.ensure_len(r);
+                let ShearScratch { v, aux, .. } = &mut *sc;
+                eval_with(&mut aux[..r], &mut v[..r]);
+            });
+        }
+    }
+
     /// Exact forward-substitution inverse `x -> z = T^{-1}(x)`
     /// (`Numenomics/pudding#183`: `TriangularQuadLinearShear.inverse_apply` & `apply_inverse`).
     #[must_use]
     pub fn inverse(&self, x: &[f64]) -> Vec<f64> {
-        if self.is_identity() {
-            return x.to_vec();
-        }
-        let r = self.basis.len();
-        let mut y = vec![0.0_f64; r];
-        for (col, q) in self.basis.iter().enumerate() {
-            let mut acc = 0.0;
-            for ((&qi, &xi), &ci) in q.iter().zip(x.iter()).zip(self.center.iter()) {
-                acc += qi * (xi - ci);
-            }
-            y[col] = acc;
-        }
-        let mut v = y.clone();
-        let mut ql_idx = 0;
-        let mut cr_idx = 0;
-        for c in 0..r {
-            let mut s = 0.0;
-            while ql_idx < self.quad_lin_terms.len() && self.quad_lin_terms[ql_idx].child == c {
-                let t = self.quad_lin_terms[ql_idx];
-                let vp = v[t.parent];
-                s += t.quad * vp * vp + t.lin * vp;
-                ql_idx += 1;
-            }
-            while cr_idx < self.cross_terms.len() && self.cross_terms[cr_idx].child == c {
-                let t = self.cross_terms[cr_idx];
-                s += t.coeff * v[t.p] * v[t.q];
-                cr_idx += 1;
-            }
-            v[c] = y[c] - s;
-        }
-        let mut z = x.to_vec();
-        for (col, q) in self.basis.iter().enumerate() {
-            let diff = v[col] - y[col];
-            if diff != 0.0 {
-                simd::axpy(&mut z, diff, q);
-            }
-        }
+        let mut z = vec![0.0_f64; self.dim];
+        self.inverse_into(x, &mut z);
         z
     }
 
@@ -609,11 +709,7 @@ impl QuadraticShearTransport {
         } else {
             SHEAR_SCRATCH.with(|cell| {
                 let mut sc = cell.borrow_mut();
-                if sc.v.len() < r {
-                    sc.v.resize(r, 0.0);
-                    sc.aux.resize(r, 0.0);
-                    sc.adj.resize(r, 0.0);
-                }
+                sc.ensure_len(r);
                 let ShearScratch { v, aux, adj } = &mut *sc;
                 eval_with(&mut v[..r], &mut aux[..r], &mut adj[..r]);
             });
@@ -680,8 +776,12 @@ impl QuadraticShearTransport {
                 gs.push(g.as_slice());
             }
         }
-        if xs.len() < 16 {
-            return reject(&mut diag, "fewer than 16 finite warmup draws");
+        let min_draws = (2 * d + 8).max(16);
+        if xs.len() < min_draws {
+            return reject(
+                &mut diag,
+                format!("fewer than {min_draws} finite warmup draws for dim {d}"),
+            );
         }
 
         // Step 0: ZERO-EVAL held-out affine-score pre-screen on warmup draws.
@@ -1279,12 +1379,46 @@ impl QuadraticShearTransport {
     }
 }
 
+/// Two-pass Modified Gram-Schmidt re-orthonormalization.
+///
+/// Rejects linearly dependent or ill-conditioned frames whose residual norm collapses below
+/// `1e-10`.
+fn reorthonormalize_mgs2(basis: &mut [Vec<f64>]) -> Result<(), String> {
+    let r = basis.len();
+    for i in 0..r {
+        for _pass in 0..2 {
+            for j in 0..i {
+                let proj = dot(&basis[j], &basis[i]);
+                if !proj.is_finite() {
+                    return Err(format!("non-finite Gram projection at ({j}, {i})"));
+                }
+                let (left, right) = basis.split_at_mut(i);
+                simd::axpy(&mut right[0], -proj, &left[j]);
+            }
+            let nrm = dot(&basis[i], &basis[i]).sqrt();
+            if !nrm.is_finite() || nrm <= 1e-10 {
+                return Err(format!(
+                    "quadratic shear basis column {i} is linearly dependent (residual norm={nrm:.2e})"
+                ));
+            }
+            let inv_nrm = 1.0 / nrm;
+            for v in &mut basis[i] {
+                *v *= inv_nrm;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Cross-validated affine-score nonlinearity on `(xs, gs)`:
 /// fits `G ≈ b + W^T (X - mean_X)` on even indices and evaluates relative residual on odd indices.
-/// Returns `(rho_frob, rho_coord_rms)` in `[0, ∞)` (identically `~0` for any Gaussian).
+/// Returns `None` if the training design is underdetermined (`n_tr < (d + 4).max(8)`) or
+/// rank-deficient / poorly conditioned (`lam_min(C_tr) <= 1e-6 * lam_max(C_tr)`), preventing
+/// unobserved directions on affine (Gaussian) targets from inflating held-out residuals.
+/// Otherwise returns `(rho_frob, rho_coord_rms)` in `[0, ∞)` (identically `~0` for any Gaussian).
 fn heldout_score_nonlinearity(xs: &[&[f64]], gs: &[&[f64]], d: usize) -> Option<(f64, f64)> {
     let n = xs.len();
-    if n < 16 || gs.len() != n || d == 0 {
+    if n < (2 * d + 8).max(16) || gs.len() != n || d == 0 {
         return None;
     }
     let mut tr_x: Vec<&[f64]> = Vec::with_capacity(n.div_ceil(2));
@@ -1302,11 +1436,12 @@ fn heldout_score_nonlinearity(xs: &[&[f64]], gs: &[&[f64]], d: usize) -> Option<
     }
     let n_tr = tr_x.len();
     let n_te = te_x.len();
-    if n_tr < 8 || n_te < 8 {
+    if n_tr < (d + 4).max(8) || n_te < 8 {
         return None;
     }
 
-    // Center & standardize X on train split.
+    // Center & standardize X on train split. Reject rank-deficient coordinates where the
+    // training split has negligible spread.
     let mut x_mean = vec![0.0_f64; d];
     let mut g_mean = vec![0.0_f64; d];
     for (x, g) in tr_x.iter().zip(tr_g.iter()) {
@@ -1328,11 +1463,21 @@ fn heldout_score_nonlinearity(xs: &[&[f64]], gs: &[&[f64]], d: usize) -> Option<
             x_std[j] += dj * dj;
         }
     }
+    let mut max_std = 0.0_f64;
     for s in &mut x_std {
-        *s = (*s * inv_tr).sqrt().max(1e-12);
+        *s = (*s * inv_tr).sqrt();
+        if !s.is_finite() {
+            return None;
+        }
+        max_std = max_std.max(*s);
+    }
+    if max_std <= 1e-12 || x_std.iter().any(|&s| s <= 1e-12 || s <= 1e-8 * max_std) {
+        return None;
     }
 
-    // Normal equations `(U^T U + ridge * I) W = U^T G_c` (`d x d` SPD system).
+    // Normal equations `U^T U W = U^T G_c` (`d x d` system). First verify that the
+    // unregularized standardized training correlation matrix `C_tr = (1/n_tr) U^T U` is full-rank
+    // and well-conditioned so OLS recovers every direction cleanly on any affine-score target.
     let mut xtx = vec![0.0_f64; d * d];
     let mut xtg = vec![0.0_f64; d * d]; // row-major: xtg[i * d + k] = sum_n u_{n,i} dg_{n,k}
     let mut u_row = vec![0.0_f64; d];
@@ -1355,12 +1500,20 @@ fn heldout_score_nonlinearity(xs: &[&[f64]], gs: &[&[f64]], d: usize) -> Option<
         }
     }
 
-    let ridge_scale = if n_tr <= d + 4 { 1e-4 } else { 1e-10 };
-    let trace_avg = (0..d).map(|i| xtx[i * d + i]).sum::<f64>() / (d as f64);
-    let ridge = (ridge_scale * trace_avg).max(1e-12);
-    for i in 0..d {
-        xtx[i * d + i] += ridge;
+    let corr_eigs = linalg::sym_eigvals(&xtx, d);
+    let mut lam_min = f64::INFINITY;
+    let mut lam_max = 0.0_f64;
+    for &ev in &corr_eigs {
+        if !ev.is_finite() {
+            return None;
+        }
+        lam_min = lam_min.min(ev);
+        lam_max = lam_max.max(ev);
     }
+    if lam_max <= 1e-12 || lam_min <= 1e-6 * lam_max {
+        return None;
+    }
+
     cholesky_f64(&mut xtx, d).ok()?;
     let chol = xtx;
 
@@ -1719,5 +1872,221 @@ mod tests {
             f_found.is_none(),
             "Neal's funnel must NEVER activate QuadraticShearTransport (got diag={f_diag:?})"
         );
+    }
+
+    #[test]
+    fn from_basis_reorthonormalizes_nearly_orthonormal_frame_and_stays_nonsingular_under_large_lin()
+    {
+        // Astra P1 #1 regression: `q0 = (1, 0)`, `q1 = (2^-20, 1)`, `lin = -2^20` previously
+        // passed a 1e-6 Gram tolerance and collapsed `x0 = 0` everywhere (`det = 0`).
+        let eps = 2.0_f64.powi(-20);
+        let lin = -(2.0_f64.powi(20));
+        let shear = QuadraticShearTransport::from_basis(
+            2,
+            vec![0.0, 0.0],
+            vec![vec![1.0, 0.0], vec![eps, 1.0]],
+            vec![QuadLinearTerm {
+                child: 1,
+                parent: 0,
+                quad: 0.25,
+                lin,
+            }],
+            Vec::new(),
+        )
+        .expect("nearly orthonormal frame must be re-orthonormalized cleanly");
+
+        // Stored basis MUST satisfy strict `‖Q^T Q - I‖_∞ <= 1e-12`.
+        let q = shear.basis();
+        assert!((dot(&q[0], &q[0]) - 1.0).abs() <= 1e-12);
+        assert!((dot(&q[1], &q[1]) - 1.0).abs() <= 1e-12);
+        assert!(dot(&q[0], &q[1]).abs() <= 1e-12);
+
+        // Verify strict non-singularity and exact roundtrip under `lin = -2^20`.
+        let z = vec![1.5, -2.3];
+        let mut x = vec![0.0; 2];
+        let log_det = shear.forward_into(&z, &mut x);
+        assert_eq!(log_det, 0.0);
+        assert!(
+            (x[0] - z[0]).abs() < 1e-12,
+            "x[0] must remain non-singular (got {} vs z[0]={})",
+            x[0],
+            z[0]
+        );
+        let mut z_rt = vec![0.0; 2];
+        shear.inverse_into(&x, &mut z_rt);
+        for j in 0..2 {
+            assert!(
+                (z_rt[j] - z[j]).abs() < 1e-9,
+                "inverse roundtrip mismatch at {j}: {} vs {}",
+                z_rt[j],
+                z[j]
+            );
+        }
+        let x_rt = shear.forward(&z_rt);
+        for j in 0..2 {
+            assert!(
+                (x_rt[j] - x[j]).abs() <= 1e-12 * (1.0 + x[j].abs()),
+                "forward roundtrip mismatch at {j}: {} vs {}",
+                x_rt[j],
+                x[j]
+            );
+        }
+
+        // Grossly non-orthogonal or linearly dependent frames MUST be rejected.
+        assert!(
+            QuadraticShearTransport::from_basis(
+                2,
+                vec![0.0, 0.0],
+                vec![vec![1.0, 0.0], vec![0.1, 1.0]],
+                vec![QuadLinearTerm {
+                    child: 1,
+                    parent: 0,
+                    quad: 0.5,
+                    lin: 0.0,
+                }],
+                Vec::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            QuadraticShearTransport::from_basis(
+                2,
+                vec![0.0, 0.0],
+                vec![vec![1.0, 0.0], vec![1.0, 0.0]],
+                vec![QuadLinearTerm {
+                    child: 1,
+                    parent: 0,
+                    quad: 0.5,
+                    lin: 0.0,
+                }],
+                Vec::new(),
+            )
+            .is_err()
+        );
+
+        // Un-orthonormalized struct violating `STRICT_GRAM_MAX_ERR` MUST fail `validate()`.
+        let mut bad = shear;
+        bad.basis[1] = vec![eps, 1.0];
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn rank_gt_64_fresh_thread_forward_inverse_and_pullback_do_not_panic() {
+        // Astra P1 #2 regression: fresh thread calling `forward_into` -> `inverse_into` ->
+        // `pullback_grad_into` at rank 65 (> SHEAR_STACK_CAP = 64) previously panicked when
+        // `adj` was left empty because `v.len() >= r`.
+        let handle = std::thread::spawn(|| {
+            let d = 65;
+            let mut terms = Vec::new();
+            for j in 1..d {
+                terms.push(QuadLinearTerm {
+                    child: j,
+                    parent: j - 1,
+                    quad: if j % 2 == 0 { 0.02 } else { -0.015 },
+                    lin: 0.05,
+                });
+            }
+            let shear = QuadraticShearTransport::from_triangular_quad_linear(d, terms)
+                .expect("valid rank-65 TriangularQuadLinearShear");
+            let z: Vec<f64> = (0..d).map(|i| ((i as f64) * 0.13).sin() * 0.5).collect();
+            let mut x = vec![0.0; d];
+            assert_eq!(shear.forward_into(&z, &mut x), 0.0);
+
+            let mut z_rt = vec![0.0; d];
+            shear.inverse_into(&x, &mut z_rt);
+            for j in 0..d {
+                assert!(
+                    (z_rt[j] - z[j]).abs() < 1e-12,
+                    "rank-65 inverse_into mismatch at {j}: {} vs {}",
+                    z_rt[j],
+                    z[j]
+                );
+            }
+
+            let grad_x: Vec<f64> = x.iter().map(|&xi| -xi).collect();
+            let mut grad_z = vec![0.0; d];
+            shear.pullback_grad_into(&z, &grad_x, &mut grad_z);
+
+            // Spot-check FD gradient parity on rank-65 pullback.
+            let log_p = |p: &[f64]| -0.5 * dot(p, p);
+            let eps = 1e-6;
+            for j in [0_usize, 1, 32, 63, 64] {
+                let mut zp = z.clone();
+                let mut zm = z.clone();
+                zp[j] += eps;
+                zm[j] -= eps;
+                let fd = (log_p(&shear.forward(&zp)) - log_p(&shear.forward(&zm))) / (2.0 * eps);
+                assert!(
+                    (grad_z[j] - fd).abs() < 1e-7 * (1.0 + fd.abs()),
+                    "rank-65 pullback_grad_into mismatch at {j}: {} vs fd {fd}",
+                    grad_z[j]
+                );
+            }
+        });
+        handle
+            .join()
+            .expect("rank-65 fresh-thread evaluation must not panic");
+    }
+
+    #[test]
+    fn discover_zero_eval_on_rank_deficient_alternating_2d_gaussian() {
+        // Astra P1 #3 regression: 2D standard Gaussian with alternating training `(±1, 0)` (even)
+        // and held-out `(0, ±1)` (odd) must reject in the pre-screen with 0 target evaluations.
+        let eval_std_gauss = |x: &[f64]| -> (f64, Vec<f64>) {
+            (-0.5 * (x[0] * x[0] + x[1] * x[1]), vec![-x[0], -x[1]])
+        };
+        let mut xs = Vec::with_capacity(24);
+        let mut gs = Vec::with_capacity(24);
+        for k in 0..12 {
+            let s = if k % 2 == 0 { 1.0 } else { -1.0 };
+            let x_tr = vec![s, 0.0];
+            let (_, g_tr) = eval_std_gauss(&x_tr);
+            xs.push(x_tr);
+            gs.push(g_tr);
+
+            let x_te = vec![0.0, s];
+            let (_, g_te) = eval_std_gauss(&x_te);
+            xs.push(x_te);
+            gs.push(g_te);
+        }
+        let mut calls = 0_usize;
+        let (found, diag) = QuadraticShearTransport::discover_and_fit(&xs, &gs, &mut |x| {
+            calls += 1;
+            Some(eval_std_gauss(x))
+        });
+        assert!(found.is_none());
+        assert_eq!(
+            calls, 0,
+            "rank-deficient alternating 2D Gaussian must spend 0 target evals, spent {calls}"
+        );
+        assert_eq!(diag.probes_used, 0);
+
+        // Also check rotated rank-deficient 2D Gaussian: training on `(t, t)`, held-out on `(t, -t)`.
+        let mut xs_rot = Vec::with_capacity(24);
+        let mut gs_rot = Vec::with_capacity(24);
+        for k in 0..12 {
+            let t = if k % 2 == 0 { 1.0 } else { -1.0 };
+            let x_tr = vec![t, t];
+            let (_, g_tr) = eval_std_gauss(&x_tr);
+            xs_rot.push(x_tr);
+            gs_rot.push(g_tr);
+
+            let x_te = vec![t, -t];
+            let (_, g_te) = eval_std_gauss(&x_te);
+            xs_rot.push(x_te);
+            gs_rot.push(g_te);
+        }
+        let mut calls_rot = 0_usize;
+        let (found_rot, diag_rot) =
+            QuadraticShearTransport::discover_and_fit(&xs_rot, &gs_rot, &mut |x| {
+                calls_rot += 1;
+                Some(eval_std_gauss(x))
+            });
+        assert!(found_rot.is_none());
+        assert_eq!(
+            calls_rot, 0,
+            "rotated rank-deficient 2D Gaussian must spend 0 target evals, spent {calls_rot}"
+        );
+        assert_eq!(diag_rot.probes_used, 0);
     }
 }
