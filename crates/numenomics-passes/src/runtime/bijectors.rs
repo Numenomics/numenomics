@@ -632,20 +632,26 @@ fn chol_corr_inverse(dim: usize, mat: &[f64], u_out: &mut [f64]) -> Result<(), S
 /// Reverse sweep through the running product `s_c`. Nothing is divided by the diagonal or by a
 /// prefix, so rows with a vanishing diagonal keep finite gradients.
 fn chol_corr_vjp(jac: f64, dim: usize, u: &[f64], grad_mat: &[f64], grad_u_out: &mut [f64]) {
-    let mut prefixes = Vec::with_capacity(dim);
+    let mut stack_prefixes = [(0.0_f64, 0.0_f64); 32];
+    let mut heap_prefixes = Vec::new();
+    let prefixes_storage: &mut [(f64, f64)] = if dim <= stack_prefixes.len() {
+        &mut stack_prefixes[..dim]
+    } else {
+        heap_prefixes.resize(dim, (0.0, 0.0));
+        &mut heap_prefixes
+    };
     let mut u_offset = 0usize;
     for row in 1..dim {
         let u_row = &u[u_offset..u_offset + row];
-        prefixes.clear();
         let mut sqrt_rem = 1.0_f64;
-        for &u_val in u_row {
+        for (col, &u_val) in u_row.iter().enumerate() {
             let sech_u = sech(u_val);
-            prefixes.push((sqrt_rem, sech_u));
+            prefixes_storage[col] = (sqrt_rem, sech_u);
             sqrt_rem *= sech_u;
         }
         // Adjoint of `s_(col + 1)`.
         let mut grad_s = grad_mat[row * dim + row];
-        for (col, &(s_c, sech_u)) in prefixes.iter().enumerate().rev() {
+        for (col, &(s_c, sech_u)) in prefixes_storage[..row].iter().enumerate().rev() {
             let z_val = u_row[col].tanh();
             let grad_entry = grad_mat[row * dim + col];
             grad_u_out[u_offset + col] = grad_entry * s_c * sech_u * sech_u
