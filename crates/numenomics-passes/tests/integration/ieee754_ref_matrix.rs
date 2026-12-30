@@ -365,9 +365,9 @@ fn unary_map_ops_ref_vs_compiled_edge_matrix() {
         let plan_raw = compile_black_box(&model).expect("plan_raw");
         let bound = BoundData::new();
         let Ok(post_opt) = ReducedPosterior::bind(plan_opt, &bound) else {
-            // Explicitly unsupported in CompiledDensity lowering (e.g. Erfcx, LogBesselI0).
+            // Explicitly unsupported in CompiledDensity lowering (e.g. LogBesselI0).
             assert!(
-                matches!(op, MapOp::Erfcx | MapOp::LogBesselI0),
+                matches!(op, MapOp::LogBesselI0),
                 "unexpected bind failure for {op:?}"
             );
             continue;

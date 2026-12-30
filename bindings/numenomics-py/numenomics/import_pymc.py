@@ -59,6 +59,8 @@ from .ppl import (
     Expr,
     Index,
     Int,
+    Interval,
+    Lower,
     ModelBuilder,
     Positive,
     Real,
@@ -238,12 +240,23 @@ class PyMcDeterministic(PyMcExpr):
 
 
 @dataclass
+class PyMcPotential(PyMcExpr):
+    """Duck-typed representation of `pm.Potential`."""
+
+    expr: Any = None
+
+    def __init__(self, name: str, expr: Any) -> None:
+        super().__init__(op="potential", args=(expr,), name=name, dims=())
+        self.expr = expr
+
+
+@dataclass
 class PyMcModel:
     """Lightweight duck-typed `pymc.Model` container for testing without PyMC.
 
     `data` and `rvs` are shorthands. `data` extends `data_vars`. `rvs` takes the
-    variables in declaration order and sorts them into free RVs, observed RVs and
-    deterministics.
+    variables in declaration order and sorts them into free RVs, observed RVs,
+    deterministics, and potentials.
     """
 
     name: str = "pymc_model"
@@ -252,6 +265,7 @@ class PyMcModel:
     free_RVs: list[Any] = field(default_factory=list)
     observed_RVs: list[Any] = field(default_factory=list)
     deterministics: list[Any] = field(default_factory=list)
+    potentials: list[Any] = field(default_factory=list)
     named_vars_to_dims: dict[str, tuple[str, ...]] = field(default_factory=dict)
     rvs_to_values: dict[Any, Any] = field(default_factory=dict)
     data: InitVar[Any] = None
@@ -262,14 +276,19 @@ class PyMcModel:
         self.free_RVs = list(self.free_RVs)
         self.observed_RVs = list(self.observed_RVs)
         self.deterministics = list(self.deterministics)
+        self.potentials = list(self.potentials)
         for var in rvs or ():
             if isinstance(var, PyMcDeterministic):
                 self.deterministics.append(var)
+            elif isinstance(var, PyMcPotential):
+                self.potentials.append(var)
             elif isinstance(var, PyMcRV):
                 is_free = var.observed is None or var.observed is False
                 (self.free_RVs if is_free else self.observed_RVs).append(var)
             else:
-                raise TypeError(f"`rvs` expects PyMcRV or PyMcDeterministic, got {var!r}")
+                raise TypeError(
+                    f"`rvs` expects PyMcRV, PyMcDeterministic, or PyMcPotential, got {var!r}"
+                )
 
 
 # ============================================================================
@@ -307,6 +326,7 @@ _FAMILIES: dict[str, _Family] = {
     "laplace": _Family("laplace", ("mu", "b")),
     "beta": _Family("beta", ("alpha", "beta"), support=Unit),
     "uniform": _Family("uniform", ("lower", "upper"), {"lower": 0, "upper": 1}),
+    "pareto": _Family("pareto", ("alpha", "m"), support=Positive),
     "bernoulli": _Family("bernoulli", ("p",), discrete=True),
     "poisson": _Family("poisson", ("mu",), discrete=True),
     "negativebinomial": _Family("neg_binomial_2", ("mu", "alpha"), discrete=True),
@@ -419,6 +439,17 @@ _UNARY_FNS: dict[str, str] = {
     "softplus": "softplus",
     "log1pexp": "softplus",
     "softmax": "softmax",
+    "erfcx": "erfcx",
+}
+
+_REDUCE_OPS: dict[str, str] = {
+    "sum": "sum",
+    "mean": "mean",
+    "prod": "prod",
+    "max": "max",
+    "min": "min",
+    "logsumexp": "log_sum_exp",
+    "log_sum_exp": "log_sum_exp",
 }
 
 
@@ -464,6 +495,20 @@ def _constant_softplus(a: float) -> float:
     return a + math.log1p(math.exp(-a)) if a > 0 else math.log1p(math.exp(a))
 
 
+def _constant_erfcx(a: float) -> float:
+    if a > 26.0:
+        inv = 1.0 / (2.0 * a * a)
+        acc = 1.0
+        term = 1.0
+        for k in range(1, 10):
+            term *= -(2 * k - 1) * inv
+            acc += term
+        return acc / (math.sqrt(math.pi) * a)
+    if a < -26.0:
+        return math.inf
+    return math.erfc(a) * math.exp(a * a)
+
+
 # Every op on a constant, with the IEEE results that PyTensor gives where `math` raises.
 # `softmax` never has a constant argument.
 _CONSTANT_FNS: dict[str, Any] = {
@@ -480,6 +525,7 @@ _CONSTANT_FNS: dict[str, Any] = {
     "sigmoid": _constant_sigmoid,
     "logit": _constant_logit,
     "softplus": _constant_softplus,
+    "erfcx": _constant_erfcx,
 }
 _CONSTANT_OPS: dict[str, Any] = {
     **_BINARY_OPS,
@@ -563,8 +609,12 @@ def _apply_of(var: Any, op_name: str) -> list[Any] | None:
     if owner is None:
         return None
     op = getattr(owner.op, "core_op", owner.op)
-    op = getattr(op, "scalar_op", op)
-    return list(owner.inputs) if type(op).__name__ == op_name else None
+    if type(op).__name__ == op_name:
+        return list(owner.inputs)
+    scalar_op = getattr(op, "scalar_op", None)
+    if scalar_op is not None and type(scalar_op).__name__ == op_name:
+        return list(owner.inputs)
+    return None
 
 
 def _strip_views(var: Any) -> Any:
@@ -584,16 +634,43 @@ def _strip_new_axes(var: Any) -> Any:
     return var
 
 
+def _transpose_2d(var: Any) -> Any | None:
+    """`M` when `var` is the 2D transpose of `M` (`MatrixTranspose` or `DimShuffle{(1, 0)}`)."""
+    mt = _apply_of(var, "MatrixTranspose")
+    if mt is not None and getattr(mt[0], "ndim", None) == 2:
+        return mt[0]
+    ds = _apply_of(var, "DimShuffle")
+    if ds is not None and tuple(var.owner.op.new_order) == (1, 0):
+        return ds[0]
+    return None
+
+
+def _dot_or_matmul_inputs(var: Any) -> list[Any] | None:
+    """Inputs of `var` if it is a PyTensor `Dot` or `Matmul`."""
+    return _apply_of(var, "Dot") or _apply_of(var, "Matmul")
+
+
+def _cholesky_input(var: Any) -> Any | None:
+    """`K` when `var` is a lower-triangular `Cholesky(K)` (with or without `Blockwise`)."""
+    owner = getattr(var, "owner", None)
+    if owner is None:
+        return None
+    op = getattr(owner.op, "core_op", owner.op)
+    if type(op).__name__ == "Cholesky" and getattr(op, "lower", True):
+        return owner.inputs[0]
+    return None
+
+
 def _gram_factor(cov: Any) -> Any | None:
     """`C` when `cov` is the graph `C @ C.T`, which `pm.MvNormal(chol=C)` builds."""
-    inputs = _apply_of(_strip_new_axes(cov), "Dot")
+    inputs = _dot_or_matmul_inputs(_strip_new_axes(cov))
     if inputs is None:
         return None
     lhs, rhs = (_strip_new_axes(i) for i in inputs)
-    transposed = _apply_of(rhs, "DimShuffle")
-    if transposed is None or tuple(rhs.owner.op.new_order) != (1, 0):
+    transposed = _transpose_2d(rhs)
+    if transposed is None:
         return None
-    return lhs if _strip_new_axes(transposed[0]) is lhs else None
+    return lhs if _strip_new_axes(transposed) is lhs else None
 
 
 def _is_zero_matrix(var: Any, n: int) -> bool:
@@ -754,8 +831,7 @@ class _PyMcTranslator:
         self.free = list(getattr(pm_model, "free_RVs", None) or [])
         self.observed = list(getattr(pm_model, "observed_RVs", None) or [])
         self.dets = list(getattr(pm_model, "deterministics", None) or [])
-        if getattr(pm_model, "potentials", None):
-            raise NotImplementedError("`pm.Potential` terms are not supported by from_pymc()")
+        self.potentials = list(getattr(pm_model, "potentials", None) or [])
 
         # Model variables by name, and the dims of everything that has a `.num` name.
         self.registry: dict[str, Any] = {}
@@ -771,6 +847,7 @@ class _PyMcTranslator:
         self.lkj_dets: set[str] = set()
         self.untranslatable: dict[str, str] = {}
         self.det_exprs: dict[str, Any] = {}
+        self.pot_exprs: list[tuple[str, Any]] = []
         self.sites: dict[str, _Site] = {}
         # PyMC -> valid `.num` identifier map (populated only when sanitization is needed,
         # plus identity entries for easy lookup) and extracted concrete data arrays.
@@ -781,6 +858,11 @@ class _PyMcTranslator:
         self._lifted_const_cache: dict[tuple[Any, ...], str] = {}
         self._lifted_const_arrays: dict[str, Any] = {}
         self._current_target_dims: tuple[str, ...] = ()
+        self._synth_dim_counter = 0
+        self._slice_dims: dict[tuple[str, int], str] = {}
+        self._stack_dims: set[str] = set()
+        self._synth_stack_dims: set[str] = set()
+        self._lkj_contracted_axes: dict[tuple[str, int], str] = {}
 
     def _num_ident(self, raw_name: str) -> str:
         """Return a valid `.num` identifier for `raw_name`, keeping valid names unchanged."""
@@ -882,6 +964,84 @@ class _PyMcTranslator:
         hint = raw_name if isinstance(raw_name, str) and raw_name else "const"
         return self._lift_const_data(lifted_arr, target_dims, is_int=is_int, hint=hint)
 
+    def _synth_dim(self, size: int, hint: str = "dim", *, seq: bool = False) -> str:
+        """Create and register a fresh synthetic coordinate dimension of known `size`."""
+        clean = re.sub(r"[^A-Za-z0-9_]", "_", hint).strip("_") or "dim"
+        if clean[0].isdigit() or clean in _PYMC_NUM_KEYWORDS:
+            clean = f"d_{clean}"
+        candidate = clean
+        while candidate in self.coords or candidate in self.dims or candidate in self.used_num_names:
+            self._synth_dim_counter += 1
+            candidate = f"{clean}_{self._synth_dim_counter}"
+        self.coords[candidate] = range(int(size))
+        self._num_ident(candidate)
+        if seq:
+            self.seq_dims.add(candidate)
+        return candidate
+
+    def _slice_dim_for(self, base_dim: str, length: int) -> str:
+        """Return (or create) the `seq` dim representing a contiguous slice of `base_dim`."""
+        key = (base_dim, int(length))
+        existing = self._slice_dims.get(key)
+        if existing is not None:
+            return existing
+        self.seq_dims.add(base_dim)
+        dim = self._synth_dim(length, f"{base_dim}_s{length}", seq=True)
+        self._slice_dims[key] = dim
+        return dim
+
+    def _static_shape(self, var: Any) -> tuple[int, ...] | None:
+        """Return static positive integer shape of a PyTensor var, or `None` if unknown."""
+        var_type = getattr(var, "type", None)
+        shape = getattr(var_type, "shape", None)
+        if shape is None or len(shape) != self._ndim(var):
+            return None
+        if all(isinstance(s, int) and s > 0 for s in shape):
+            return tuple(int(s) for s in shape)
+        return None
+
+    def _prescan_lkj_contractions(self) -> None:
+        """Record `(rv_name, axis) -> lkj_dim` when an LKJ factor contracts with an unnamed RV."""
+        if not self.packed_chol:
+            return
+        roots: list[Any] = [
+            v
+            for v in (*self.observed, *self.dets, *self.potentials)
+            if not isinstance(v, PyMcExpr) and getattr(v, "owner", None) is not None
+        ]
+        visited: set[int] = set()
+        stack = list(roots)
+        while stack:
+            node = stack.pop()
+            nid = id(node)
+            if nid in visited:
+                continue
+            visited.add(nid)
+            owner = getattr(node, "owner", None)
+            if owner is None:
+                continue
+            dot_in = _dot_or_matmul_inputs(node)
+            if dot_in is not None:
+                lhs, rhs = (_strip_new_axes(i) for i in dot_in)
+                lhs_lkj = self._lkj_name(lhs)
+                rhs_lkj = self._lkj_name(rhs)
+                if lhs_lkj is not None:
+                    dim = self.dims[lhs_lkj][0]
+                    rhs_t = _transpose_2d(rhs)
+                    if rhs_t is not None and getattr(rhs_t, "name", None) in self.registry:
+                        self._lkj_contracted_axes[(str(rhs_t.name), 1)] = dim
+                    elif getattr(rhs, "name", None) in self.registry:
+                        ax = 0 if self._ndim(rhs) == 1 else max(0, self._ndim(rhs) - 2)
+                        self._lkj_contracted_axes[(str(rhs.name), ax)] = dim
+                if rhs_lkj is not None:
+                    dim = self.dims[rhs_lkj][0]
+                    lhs_t = _transpose_2d(lhs)
+                    if lhs_t is not None and getattr(lhs_t, "name", None) in self.registry:
+                        self._lkj_contracted_axes[(str(lhs_t.name), 0)] = dim
+                    elif getattr(lhs, "name", None) in self.registry:
+                        self._lkj_contracted_axes[(str(lhs.name), self._ndim(lhs) - 1)] = dim
+            stack.extend(owner.inputs)
+
     # ---------------------------------------------------------------- driver
 
     def translate(self) -> ModelBuilder:
@@ -916,6 +1076,16 @@ class _PyMcTranslator:
                 self.sites[str(rv.name)] = self._site(rv)
             finally:
                 self._current_target_dims = prev_target
+        for idx, pot in enumerate(self.potentials):
+            pot_name = str(getattr(pot, "name", None) or f"potential_{idx}")
+            inner = pot.expr if isinstance(pot, PyMcPotential) else pot
+            prev_target = self._current_target_dims
+            self._current_target_dims = ()
+            try:
+                expr = self._normalize(inner, definition=True)
+            finally:
+                self._current_target_dims = prev_target
+            self.pot_exprs.append((pot_name, expr))
         self._infer_index_types()
 
         dim_sizes_out: dict[str, int] = {}
@@ -962,6 +1132,7 @@ class _PyMcTranslator:
     def _emit_body(self, dets: list[Any]) -> None:
         read = {n for site in self.sites.values() for n in self._site_refs(site)}
         read |= {n for expr in self.det_exprs.values() for n in _refs(expr)}
+        read |= {n for _, expr in self.pot_exprs for n in _refs(expr)}
         binds: list[str] = []
         emits: list[str] = []
         for det in dets:
@@ -995,6 +1166,8 @@ class _PyMcTranslator:
             raise ValueError(f"deterministics {binds} depend on each other")
         for rv in self.observed:
             self._emit_observed(self.sites[str(rv.name)])
+        for pot_name, pot_expr in self.pot_exprs:
+            self._emit_potential(pot_name, pot_expr)
         for name in emits:
             self.out.emit(self._num_ident(name), self._render(self.det_exprs[name], ()))
 
@@ -1039,6 +1212,7 @@ class _PyMcTranslator:
 
     def _register_rvs(self) -> None:
         """Record the dims of all random variables."""
+        # First pass: register LKJ factors so we can pre-scan contractions with unnamed RVs.
         for rv in self.free:
             name = str(rv.name)
             dims = self._declared_dims(rv)
@@ -1049,9 +1223,25 @@ class _PyMcTranslator:
                 if not isinstance(rv, PyMcExpr):
                     self.packed_chol.add(name)
                     self._register_lkj_dets(name, dim)
+        self._prescan_lkj_contractions()
+        for rv in self.free:
+            name = str(rv.name)
+            if self._rv_key(rv) in ("lkjcholeskycov", "lkjcorrchol"):
                 continue
+            dims = self._declared_dims(rv)
             if self._ndim(rv) > len(dims):
-                raise ValueError(f"random variable {name!r} is an array; give it `dims=`")
+                shape = None if isinstance(rv, PyMcExpr) else self._static_shape(rv)
+                if not dims and shape is not None:
+                    synth: list[str] = []
+                    for ax, sz in enumerate(shape):
+                        contracted = self._lkj_contracted_axes.get((name, ax))
+                        if contracted is not None and self._coord_size(contracted) == sz:
+                            synth.append(contracted)
+                        else:
+                            synth.append(self._synth_dim(sz, f"{name}_d{ax}"))
+                    dims = tuple(synth)
+                else:
+                    raise ValueError(f"random variable {name!r} is an array; give it `dims=`")
             self.dims[name] = dims
         for rv in self.observed:
             self._register_observed(rv)
@@ -1123,7 +1313,14 @@ class _PyMcTranslator:
                 self._declare_data(data_name, target, dims)
             else:
                 if self._ndim(rv) > len(dims):
-                    raise ValueError(f"observed variable {name!r} is an array; give it `dims=`")
+                    shape = self._static_shape(rv)
+                    if not dims and shape is not None:
+                        dims = tuple(
+                            self._synth_dim(sz, f"{data_name}_d{ax}")
+                            for ax, sz in enumerate(shape)
+                        )
+                    else:
+                        raise ValueError(f"observed variable {name!r} is an array; give it `dims=`")
                 family = _FAMILIES.get(self._rv_key(rv))
                 self.data_types[data_name] = Int if family and family.discrete else Real
             self.dims[data_name] = dims
@@ -1176,6 +1373,8 @@ class _PyMcTranslator:
                 if self._rv_key(v).startswith("mvnormal") and self._declared_dims(v)
             }
             found = [d for d in found if d in used]
+        if len(found) == 0 and size is not None and not isinstance(rv, PyMcExpr):
+            return self._synth_dim(int(size), f"{rv.name}_dim")
         if len(found) != 1:
             raise ValueError(
                 f"cannot tell which dim {rv.name!r} (n={size}) ranges over; "
@@ -1249,6 +1448,13 @@ class _PyMcTranslator:
         if op == "index":
             base, *elems = node.args
             return self._index(self._normalize(base), [self._index_elem(e) for e in elems])
+        if op in _REDUCE_OPS:
+            arg = self._normalize(node.args[0])
+            red_dims = node.dims
+            for dim in red_dims:
+                if dim not in self.coords:
+                    raise ValueError(f"dim {dim!r} of `{op}` is not in the model coords")
+            return PyMcExpr(_REDUCE_OPS[op], (arg,), dims=red_dims)
         return self._apply(op, [self._normalize(a) for a in node.args], node)
 
     def _apply(self, op: str, args: list[Any], source: Any) -> Any:
@@ -1338,12 +1544,20 @@ class _PyMcTranslator:
         lkj_name = self._lkj_name(_row_norm_factor(var))
         if lkj_name is not None:
             return self._ref(f"{lkj_name}_stds")
+        if cls == "matrixtranspose":
+            row_mm = self._try_transposed_dot(var)
+            if row_mm is not None:
+                return row_mm
+            raise NotImplementedError("cannot translate a transposed array")
         if cls == "dimshuffle":
             kept = [axis for axis in op.new_order if axis != "x"]
             if kept != sorted(kept):
+                row_mm = self._try_transposed_dot(var)
+                if row_mm is not None:
+                    return row_mm
                 raise NotImplementedError("cannot translate a transposed array")
             array, removed = _squeezed(var)
-            if removed and _apply_of(array, "Dot") is not None:
+            if removed and _dot_or_matmul_inputs(array) is not None:
                 bambi_dot = self._try_bambi_design_dot(array, removed)
                 if bambi_dot is not None:
                     return bambi_dot
@@ -1366,7 +1580,11 @@ class _PyMcTranslator:
                 return self._normalize(inputs[0])
             if scalar == "second":  # broadcasts input 1 to the shape of input 0
                 return self._normalize(inputs[1])
-            args = [self._normalize(i) for i in inputs]
+            if scalar in ("truediv", "true_div") and len(inputs) == 2:
+                mean_node = self._try_normalize_mean(var, inputs[0], inputs[1])
+                if mean_node is not None:
+                    return self._in_dtype(var, mean_node)
+            args = self._normalize_elemwise_inputs(inputs)
             node = self._apply(scalar, args, var)
             aligned = self._align([(i, self._dims_of(a)) for i, a in zip(inputs, args)])
             if aligned != self._dims_of(node):
@@ -1394,54 +1612,311 @@ class _PyMcTranslator:
                 raise NotImplementedError("only `diag` of a vector on the main diagonal is supported")
             self._vector_dim(arg, "the argument of `diag`")
             return _call("diag", arg)
-        if cls == "dot":
+        if cls in ("dot", "matmul"):
             bambi_dot = self._try_bambi_design_dot(var, set())
             if bambi_dot is not None:
                 return bambi_dot
             return self._normalize_product(var, set())
-        if cls == "sum":
-            return self._in_dtype(var, self._normalize_sum(op, inputs[0]))
+        if cls in ("sum", "prod", "max", "min", "logsumexp"):
+            return self._in_dtype(var, self._normalize_reduce(op, inputs[0], _REDUCE_OPS[cls]))
+        if cls == "join":
+            stacked = self._try_normalize_stack(op, inputs, var)
+            if stacked is not None:
+                return stacked
+            raise NotImplementedError(f"unsupported PyMC expression node: {op} in {var!r}")
         if cls in ("subtensor", "advancedsubtensor"):
-            idx_list = getattr(op, "idx_list", None)
-            if idx_list is None:
-                idx_list = tuple(range(len(inputs) - 1))
-            base = self._normalize(inputs[0])
-            self._require_named_axes(inputs[0], base)
-            elems = []
-            arrays: list[int] = []
-            next_input = 1
-            for pos, entry in enumerate(idx_list):
-                if isinstance(entry, int):
-                    idx_var = inputs[1 + entry]
-                    is_position = True
-                elif isinstance(entry, slice):
-                    idx_var = entry
-                    is_position = False
-                else:
-                    # PyTensor >= 2.38 stores Type objects (e.g. ScalarType(int64)) in `idx_list`.
-                    idx_var = inputs[next_input]
-                    next_input += 1
-                    is_position = True
-                bambi_idx = (
-                    self._try_bambi_const_index(base, pos, idx_var)
-                    if is_position and cls == "advancedsubtensor"
-                    else None
-                )
-                if bambi_idx is not None:
-                    elem = bambi_idx
-                    arrays.append(pos)
-                else:
-                    elem = self._index_elem(idx_var)
-                    if is_position:
-                        self._require_named_axes(idx_var, elem)
-                        if cls == "advancedsubtensor":
-                            arrays.append(pos)
-                elems.append(elem)
-            # NumPy moves the axis of array indices that a slice separates to the front.
-            if arrays and arrays != list(range(arrays[0], arrays[-1] + 1)):
-                raise NotImplementedError("cannot translate array indices separated by a slice")
-            return self._index(base, elems)
+            return self._normalize_subtensor(op, inputs, cls)
         raise NotImplementedError(f"unsupported PyMC expression node: {op} in {var!r}")
+
+    def _try_transposed_dot(self, var: Any) -> PyMcExpr | None:
+        """Recognize `(A @ B.T).T` (`MatrixTranspose(Dot/Matmul(A, MatrixTranspose(B)))`)."""
+        inner = _transpose_2d(var)
+        if inner is None:
+            return None
+        dot_in = _dot_or_matmul_inputs(_strip_new_axes(inner))
+        if dot_in is None:
+            return None
+        lhs_var, rhs_var = (_strip_new_axes(i) for i in dot_in)
+        rhs_orig = _transpose_2d(rhs_var)
+        if rhs_orig is None:
+            return None
+        lhs_node = self._normalize(lhs_var)
+        rhs_node = self._normalize(rhs_orig)
+        ld, rd = self._dims_of(lhs_node), self._dims_of(rhs_node)
+        if len(ld) != 2 or len(rd) != 2 or ld[-1] != rd[-1]:
+            return None
+        return PyMcExpr("row_matmul", (lhs_node, rhs_node))
+
+    @staticmethod
+    def _replace_dim(node: Any, old_dim: str, new_dim: str) -> Any:
+        """Replace synthetic dim `old_dim` with `new_dim` in a normalized subtree."""
+        if not isinstance(node, PyMcExpr):
+            return node
+        new_dims = tuple(new_dim if d == old_dim else d for d in node.dims)
+        new_args = tuple(_PyMcTranslator._replace_dim(a, old_dim, new_dim) for a in node.args)
+        return PyMcExpr(node.op, new_args, name=node.name, dims=new_dims)
+
+    def _normalize_elemwise_inputs(self, inputs: list[Any]) -> list[Any]:
+        """Normalize elemwise operands, sharing sibling dims with constants and synthetic stacks."""
+        results: list[Any] = [None] * len(inputs)
+        deferred: list[int] = []
+        sibling_dims: tuple[str, ...] = ()
+        for idx, inp in enumerate(inputs):
+            cdata = _constant_data(inp)
+            is_nonuniform_const = (
+                cdata is not None
+                and getattr(cdata, "ndim", 0) >= 1
+                and len(set(cdata.reshape(-1).tolist())) > 1
+            )
+            if is_nonuniform_const:
+                deferred.append(idx)
+                continue
+            node = self._normalize(inp)
+            results[idx] = node
+            nd = self._dims_of(node)
+            if len(nd) > len(sibling_dims):
+                sibling_dims = nd
+        prev_target = self._current_target_dims
+        if deferred and not prev_target and sibling_dims:
+            self._current_target_dims = sibling_dims
+        try:
+            for idx in deferred:
+                results[idx] = self._normalize(inputs[idx])
+        finally:
+            self._current_target_dims = prev_target
+        # Unify any synthetic stack dim with a non-synthetic sibling dim of the same size at the
+        # same right-aligned axis position (e.g., `prev + h * pt.stack([...], axis=1)`).
+        known_axis_dims: dict[int, str] = {}
+        for inp, node in zip(inputs, results):
+            for axis, dim in _axis_names(inp, self._dims_of(node)).items():
+                if dim not in self._synth_stack_dims:
+                    known_axis_dims.setdefault(axis, dim)
+        for idx, (inp, node) in enumerate(zip(inputs, results)):
+            for axis, dim in list(_axis_names(inp, self._dims_of(node)).items()):
+                target = known_axis_dims.get(axis)
+                if (
+                    dim in self._synth_stack_dims
+                    and target is not None
+                    and target != dim
+                    and self._coord_size(dim) == self._coord_size(target)
+                ):
+                    node = self._replace_dim(node, dim, target)
+                    results[idx] = node
+                    self.coords.pop(dim, None)
+                    self._synth_stack_dims.discard(dim)
+                    self._stack_dims.discard(dim)
+                    self._stack_dims.add(target)
+                    self.seq_dims.add(target)
+        return results
+
+    def _try_normalize_mean(self, var: Any, num_var: Any, denom_var: Any) -> Any | None:
+        """Recognize PyTensor's `pt.mean(x, axis=...)` (`Sum(x, axis) / size(x, axis)`)."""
+        sum_var = _strip_new_axes(num_var)
+        sum_inputs = _apply_of(sum_var, "Sum")
+        if sum_inputs is None:
+            return None
+        arg = sum_inputs[0]
+        sum_op = sum_var.owner.op
+        raw_axis = getattr(sum_op, "axis", None)
+        if raw_axis is None:
+            norm_axes = tuple(range(arg.ndim))
+        elif isinstance(raw_axis, int):
+            norm_axes = (raw_axis % arg.ndim,)
+        else:
+            norm_axes = tuple(a % arg.ndim for a in raw_axis)
+        if not self._is_axis_size_divisor(denom_var, arg, norm_axes):
+            return None
+        return self._normalize_reduce(sum_op, arg, "mean")
+
+    def _is_axis_size_divisor(self, denom: Any, arg: Any, axes: tuple[int, ...]) -> bool:
+        """Whether `denom` computes the element count of `arg` along `axes`."""
+        cur = _strip_new_axes(denom)
+        while True:
+            cast_in = _apply_of(cur, "Cast")
+            if cast_in is not None:
+                cur = _strip_new_axes(cast_in[0])
+                continue
+            if getattr(cur, "owner", None) is not None and type(cur.owner.op).__name__.lower() in _IDENTITY_OPS:
+                cur = _strip_new_axes(cur.owner.inputs[0])
+                continue
+            break
+        # Case 1: Single-axis `Shape(arg)[ax]` (or `Cast(Shape(arg))[ax]`)
+        sub_in = _apply_of(cur, "Subtensor")
+        if sub_in is not None and len(axes) == 1:
+            base = _strip_new_axes(sub_in[0])
+            while (cast_in := _apply_of(base, "Cast")) is not None:
+                base = _strip_new_axes(cast_in[0])
+            shape_in = _apply_of(base, "Shape")
+            if shape_in is not None and shape_in[0] is arg and len(sub_in) == 2:
+                idx_val = _constant_data(sub_in[1])
+                if idx_val is not None and int(idx_val) % arg.ndim == axes[0]:
+                    return True
+        # Case 2: Multi-axis `Prod(Shape(arg))` (when summing all axes) or `Prod(Subtensor(Shape(arg), ...))`
+        prod_in = _apply_of(cur, "Prod")
+        if prod_in is not None:
+            inner = _strip_new_axes(prod_in[0])
+            while (cast_in := _apply_of(inner, "Cast")) is not None:
+                inner = _strip_new_axes(cast_in[0])
+            shape_in = _apply_of(inner, "Shape")
+            if shape_in is not None and shape_in[0] is arg and len(axes) == arg.ndim:
+                return True
+            mv_in = _apply_of(inner, "MakeVector")
+            if mv_in is not None and len(mv_in) == len(axes):
+                if all(self._is_axis_size_divisor(el, arg, (ax,)) for el, ax in zip(mv_in, axes)):
+                    return True
+        # Case 3: Constant-folded integer/float equal to product of static axis sizes
+        cval = _constant_data(cur)
+        if cval is not None and getattr(cval, "ndim", 0) == 0:
+            shape = getattr(getattr(arg, "type", None), "shape", None)
+            if shape is not None and all(isinstance(shape[a], int) and shape[a] > 0 for a in axes):
+                expected = math.prod(int(shape[a]) for a in axes)
+                if float(cval) == float(expected):
+                    return True
+        return False
+
+    def _try_normalize_stack(self, op: Any, inputs: list[Any], var: Any) -> PyMcExpr | None:
+        """Recognize small static `pt.stack([e0, ..., ek-1], axis=ax)` (`Join` of `ExpandDims`)."""
+        if hasattr(op, "axis"):
+            axis = int(op.axis)
+            pieces = inputs
+        else:
+            axis_val = _constant_data(inputs[0])
+            if axis_val is None:
+                return None
+            axis = int(axis_val)
+            pieces = inputs[1:]
+        if not (1 <= len(pieces) <= 16):
+            return None
+        axis = axis % var.ndim
+        items: list[Any] = []
+        for piece in pieces:
+            ds_in = _apply_of(piece, "DimShuffle")
+            if ds_in is None:
+                return None
+            order = list(piece.owner.op.new_order)
+            if axis >= len(order) or order[axis] != "x":
+                return None
+            rest = [ax for i, ax in enumerate(order) if i != axis]
+            if rest != list(range(ds_in[0].ndim)):
+                return None
+            items.append(self._normalize(ds_in[0]))
+        first_dims = self._dims_of(items[0])
+        if any(self._dims_of(it) != first_dims for it in items[1:]):
+            return None
+        # Reuse a matching seq dim of size len(items) if unambiguous, else synthesize one.
+        k = len(items)
+        stack_dim: str | None = None
+        if axis < len(self._current_target_dims) and self._coord_size(self._current_target_dims[axis]) == k:
+            stack_dim = self._current_target_dims[axis]
+        if stack_dim is None:
+            stack_dim = self._synth_dim(k, f"stack_{k}", seq=True)
+            self._synth_stack_dims.add(stack_dim)
+        else:
+            self.seq_dims.add(stack_dim)
+        self._stack_dims.add(stack_dim)
+        return PyMcExpr("stack", (axis, *items), dims=(stack_dim,))
+
+    def _normalize_subtensor(self, op: Any, inputs: list[Any], cls: str) -> Any:
+        """Normalize PyTensor `Subtensor` / `AdvancedSubtensor`, including contiguous slices."""
+        idx_list = getattr(op, "idx_list", None)
+        if idx_list is None:
+            idx_list = tuple(range(len(inputs) - 1))
+        base = self._normalize(inputs[0])
+        self._require_named_axes(inputs[0], base)
+        base_dims = self._dims_of(base)
+        elems: list[Any] = []
+        slices: list[tuple[int, int, int]] = []  # (axis_pos, start, stop)
+        arrays: list[int] = []
+        next_input = 1
+
+        def _take_bound(slot: Any) -> Any:
+            nonlocal next_input
+            if slot is None:
+                return None
+            if isinstance(slot, int):
+                return inputs[1 + slot]
+            val = inputs[next_input]
+            next_input += 1
+            return val
+
+        for pos, entry in enumerate(idx_list):
+            if isinstance(entry, slice):
+                start_v = _take_bound(entry.start)
+                stop_v = _take_bound(entry.stop)
+                step_v = _take_bound(entry.step)
+                if start_v is None and stop_v is None and step_v is None:
+                    elems.append(_FULL_SLICE)
+                    continue
+                # Contiguous slice with known static bounds on a dim of known size.
+                if step_v is not None:
+                    step_c = _constant_data(step_v)
+                    if step_c is None or int(step_c) != 1:
+                        raise NotImplementedError(f"cannot translate non-unit slice step {step_c!r}")
+                if pos >= len(base_dims):
+                    raise ValueError(f"slice at axis {pos} exceeds dims {base_dims}")
+                dim_name = base_dims[pos]
+                dim_size = self._coord_size(dim_name)
+                if dim_size is None:
+                    raise NotImplementedError(
+                        f"cannot translate partial slice on dim {dim_name!r} without a known size"
+                    )
+                start_i = 0
+                if start_v is not None:
+                    sc = _constant_data(start_v)
+                    if sc is None:
+                        raise NotImplementedError("cannot translate symbolic slice start")
+                    start_i = int(sc)
+                    if start_i < 0:
+                        start_i += dim_size
+                stop_i = dim_size
+                if stop_v is not None:
+                    ec = _constant_data(stop_v)
+                    if ec is None:
+                        raise NotImplementedError("cannot translate symbolic slice stop")
+                    stop_i = int(ec)
+                    if stop_i < 0:
+                        stop_i += dim_size
+                if not (0 <= start_i < stop_i <= dim_size):
+                    raise NotImplementedError(
+                        f"cannot translate out-of-range slice [{start_i}:{stop_i}] on dim {dim_name!r} (size {dim_size})"
+                    )
+                if start_i == 0 and stop_i == dim_size:
+                    elems.append(_FULL_SLICE)
+                else:
+                    slices.append((pos, start_i, stop_i))
+                    elems.append(_FULL_SLICE)
+                continue
+            if isinstance(entry, int):
+                idx_var = inputs[1 + entry]
+            else:
+                idx_var = inputs[next_input]
+                next_input += 1
+            bambi_idx = (
+                self._try_bambi_const_index(base, pos, idx_var)
+                if cls == "advancedsubtensor"
+                else None
+            )
+            if bambi_idx is not None:
+                elem = bambi_idx
+                arrays.append(pos)
+            else:
+                elem = self._index_elem(idx_var)
+                self._require_named_axes(idx_var, elem)
+                if cls == "advancedsubtensor":
+                    arrays.append(pos)
+            elems.append(elem)
+
+        # NumPy moves the axis of array indices that a slice separates to the front.
+        if arrays and arrays != list(range(arrays[0], arrays[-1] + 1)):
+            raise NotImplementedError("cannot translate array indices separated by a slice")
+
+        out: Any = base
+        for pos, start_i, stop_i in slices:
+            s_dim = self._slice_dim_for(base_dims[pos], stop_i - start_i)
+            out = PyMcExpr("slice_axis", (out, pos, start_i, stop_i), dims=(s_dim,))
+        if any(e != _FULL_SLICE for e in elems):
+            out = self._index(out, elems)
+        return out
 
     def _try_bambi_const_index(self, base: Any, pos: int, idx_var: Any) -> PyMcExpr | None:
         """Lift a Bambi constant 1D integer group-index array when unambiguous."""
@@ -1487,18 +1962,30 @@ class _PyMcTranslator:
             (d for d in self._current_target_dims if self._coord_size(d) == n_rows),
             None,
         )
+        synth_obs_dim: str | None = None
         if obs_dim is None:
-            return None
+            if not self._current_target_dims:
+                synth_obs_dim = self._synth_dim(n_rows, f"obs_{n_rows}")
+                obs_dim = synth_obs_dim
+            else:
+                return None
         # Unwrap outer ExpandDims{axis=1} on rhs
         rhs_inner = _strip_new_axes(rhs)
         # Collect 1D pieces (either a single scalar/1D var, `Join(axis=0, ...)`, or `MakeVector(...)`)
         join_inputs = _apply_of(rhs_inner, "Join")
         make_vec_inputs = _apply_of(rhs_inner, "MakeVector")
         if join_inputs is not None:
-            axis_val = _constant_data(join_inputs[0])
+            join_op = rhs_inner.owner.op
+            if hasattr(join_op, "axis"):
+                axis_val = join_op.axis
+                raw_pieces = join_inputs
+            else:
+                axis_val = _constant_data(join_inputs[0])
+                raw_pieces = join_inputs[1:]
             if axis_val is None or int(axis_val) != 0:
+                if synth_obs_dim is not None:
+                    self.coords.pop(synth_obs_dim, None)
                 return None
-            raw_pieces = join_inputs[1:]
         elif make_vec_inputs is not None:
             raw_pieces = make_vec_inputs
         else:
@@ -1512,6 +1999,8 @@ class _PyMcTranslator:
             p_dims = self._dims_of(p_node)
             if not p_dims:
                 if col_cursor >= n_cols:
+                    if synth_obs_dim is not None:
+                        self.coords.pop(synth_obs_dim, None)
                     return None
                 col_vec = x_const[:, col_cursor]
                 col_cursor += 1
@@ -1520,6 +2009,8 @@ class _PyMcTranslator:
             elif len(p_dims) == 1:
                 p_size = self._coord_size(p_dims[0])
                 if p_size is None or col_cursor + p_size > n_cols:
+                    if synth_obs_dim is not None:
+                        self.coords.pop(synth_obs_dim, None)
                     return None
                 block = x_const[:, col_cursor : col_cursor + p_size]
                 col_cursor += p_size
@@ -1528,8 +2019,12 @@ class _PyMcTranslator:
                 )
                 terms.append(_call("matmul", block_ref, p_node))
             else:
+                if synth_obs_dim is not None:
+                    self.coords.pop(synth_obs_dim, None)
                 return None
         if col_cursor != n_cols or not terms:
+            if synth_obs_dim is not None:
+                self.coords.pop(synth_obs_dim, None)
             return None
         acc = terms[0]
         for t in terms[1:]:
@@ -1594,16 +2089,57 @@ class _PyMcTranslator:
                     )
         return tuple(names[axis] for axis in sorted(names))
 
-    def _normalize_sum(self, op: Any, arg: Any) -> Any:
-        """`(a * b).sum(axis=-1)` is a row-wise inner product. Other sums have no translation."""
-        node = self._normalize(arg)
-        if tuple(op.axis or ()) == (arg.ndim - 1,) and _is_op(node, "mul"):
+    def _normalize_reduce(self, op: Any, arg: Any, reduce_name: str) -> Any:
+        """Lower PyTensor reductions (`Sum`, `Mean`, `LogSumExp`, `Prod`, `Max`, `Min`)."""
+        raw_axis = getattr(op, "axis", None)
+        if raw_axis is None:
+            norm_axes = tuple(range(arg.ndim))
+        elif isinstance(raw_axis, int):
+            norm_axes = (raw_axis % arg.ndim,)
+        else:
+            norm_axes = tuple(a % arg.ndim for a in raw_axis)
+
+        # If reducing a 1D expression in an untargeted context (e.g., `pm.Potential` with
+        # raw constant arrays), offer a provisional dim that is dropped if unused.
+        provisional_dim: str | None = None
+        prev_target = self._current_target_dims
+        if not prev_target and arg.ndim == 1:
+            shape = self._static_shape(arg)
+            if shape is not None:
+                provisional_dim = self._synth_dim(shape[0], f"red_{shape[0]}")
+                self._current_target_dims = (provisional_dim,)
+        try:
+            node = self._normalize(arg)
+        finally:
+            self._current_target_dims = prev_target
+        if provisional_dim is not None and provisional_dim not in self._dims_of(node):
+            self.coords.pop(provisional_dim, None)
+
+        # Preserve row-wise inner-product fusion `(a * b).sum(axis=-1)` -> `dot(a, b)`.
+        if reduce_name == "sum" and norm_axes == (arg.ndim - 1,) and _is_op(node, "mul"):
             lhs, rhs = node.args
             ld, rd = self._dims_of(lhs), self._dims_of(rhs)
             if ld and rd and ld[-1] == rd[-1]:
                 self._require_last_axis(arg, node)
                 return self._product("dot", lhs, rhs)
-        raise NotImplementedError("only sums of the form `(a * b).sum(axis=-1)` are supported")
+
+        node_dims = self._dims_of(node)
+        axis_map = _axis_names(arg, node_dims)
+        neg_axes = [a - arg.ndim for a in norm_axes]
+        if any(na not in axis_map for na in neg_axes):
+            raise NotImplementedError("cannot translate a reduction over an unnamed axis")
+        red_dims = tuple(axis_map[na] for na in neg_axes)
+        if not red_dims:
+            return node
+        # Reject ambiguous partial reductions over one copy of a repeated dim.
+        for d in set(red_dims):
+            if node_dims.count(d) > red_dims.count(d):
+                raise NotImplementedError(
+                    f"cannot translate partial reduction over repeated dim {d!r}"
+                )
+        if len(red_dims) == len(node_dims):
+            return PyMcExpr(reduce_name, (node,), dims=())
+        return PyMcExpr(reduce_name, (node,), dims=red_dims)
 
     # ---------------------------------------------------------- named dims
 
@@ -1619,6 +2155,23 @@ class _PyMcTranslator:
                 return node.dims * 2
             arg_dims = self._dims_of(node.args[0])
             return (*arg_dims, *arg_dims[-1:])
+        if node.op == "slice_axis":
+            base, pos, _, _ = node.args
+            base_dims = list(self._dims_of(base))
+            base_dims[int(pos)] = node.dims[0]
+            return tuple(base_dims)
+        if node.op == "stack":
+            axis = int(node.args[0])
+            item_dims = self._dims_of(node.args[1])
+            return (*item_dims[:axis], node.dims[0], *item_dims[axis:])
+        if node.op == "row_matmul":
+            lhs, rhs = node.args
+            ld, rd = self._dims_of(lhs), self._dims_of(rhs)
+            return (*rd[:-1], *ld[:-1])
+        if node.op in ("sum", "mean", "prod", "max", "min", "log_sum_exp"):
+            if not node.dims:
+                return ()
+            return tuple(d for d in self._dims_of(node.args[0]) if d not in node.dims)
         if node.op == "index":
             base, *elems = node.args
             out: list[str] = []
@@ -1671,7 +2224,7 @@ class _PyMcTranslator:
 
     def _infer_index_types(self) -> None:
         """Find which data indexes which dim, and which dims are indexed by position."""
-        trees = list(self.det_exprs.values())
+        trees = list(self.det_exprs.values()) + [expr for _, expr in self.pot_exprs]
         for site in self.sites.values():
             trees += self._site_exprs(site)
         while trees:
@@ -1707,11 +2260,41 @@ class _PyMcTranslator:
             return self._render_indexed(
                 Expr(self._num_ident(node.name)), self._dims_of(node), [], plates
             )
+        if node.op == "slice_axis":
+            return self._render_slice(node, [], plates)
+        if node.op == "row_matmul":
+            return self._render_row_matmul(node, [], plates)
+        if node.op == "stack":
+            raise NotImplementedError("cannot translate `stack` outside a summed or indexed context")
         if node.op == "index":
             base, *elems = node.args
+            if _is_op(base, "slice_axis"):
+                return self._render_slice(base, elems, plates)
+            if _is_op(base, "row_matmul"):
+                return self._render_row_matmul(base, elems, plates)
+            if _is_op(base, "stack"):
+                axis = int(base.args[0])
+                if axis < len(elems) and _is_scalar(elems[axis]):
+                    chosen = base.args[1 + int(elems[axis])]
+                    rest = elems[:axis] + elems[axis + 1 :]
+                    return self._render(
+                        self._index(chosen, rest) if any(e != _FULL_SLICE for e in rest) else chosen,
+                        plates,
+                    )
+                raise NotImplementedError("cannot index a `stack` with a non-constant index")
             return self._render_indexed(
                 self._render(base, ()), self._dims_of(base), elems, plates
             )
+        if node.op in ("sum", "mean", "prod", "max", "min", "log_sum_exp"):
+            inner_node = node.args[0]
+            node_dims = self._dims_of(inner_node)
+            red_dims = node.dims if node.dims else node_dims
+            inner_plates = tuple(p for p in plates if p[1] not in red_dims)
+            inner = self._render(inner_node, inner_plates)
+            if node.dims:
+                dim_args = ", ".join(self._num_ident(d) for d in node.dims)
+                return Expr(f"{node.op}({inner.render()}, {dim_args})")
+            return Expr(f"{node.op}({inner.render()})")
         if node.op == "select":
             c, t, f = (self._render(a, plates) for a in node.args)
             plate_dims = {d for _, d in plates}
@@ -1724,7 +2307,9 @@ class _PyMcTranslator:
             rest = [d for d in node.dims if d not in {dim for _, dim in plates}]
             if not rest:
                 return Expr("0" if node.op == "zeros" else "1")
-            return (zeros if node.op == "zeros" else ones)(*rest)
+            return (zeros if node.op == "zeros" else ones)(
+                *(self._num_ident(d) for d in rest)
+            )
         if node.op == "neg":
             return -self._render(node.args[0], plates)
         if node.op in _BINARY_OPS:
@@ -1733,7 +2318,7 @@ class _PyMcTranslator:
         if node.op == "diag":
             arg = node.args[0]
             if node.dims:
-                return diag(self._render(arg, plates), node.dims[0])
+                return diag(self._render(arg, plates), self._num_ident(node.dims[0]))
             return diag(self._render_along(arg, -1, plates))
         if node.op in ("matmul", "dot"):
             return self._render_product(node, plates)
@@ -1742,6 +2327,84 @@ class _PyMcTranslator:
         else:
             inner = self._render(node.args[0], plates)
         return Expr(f"{node.op}({inner.render()})")
+
+    def _render_slice(self, node: PyMcExpr, elems: list[Any], plates: _Plates) -> Expr:
+        """Render a `slice_axis` node inside enclosing plates over its slice dim(s)."""
+        cur: Any = node
+        slice_map: dict[int, tuple[str, int]] = {}
+        while _is_op(cur, "slice_axis"):
+            base, pos, start, _ = cur.args
+            slice_dim = cur.dims[0]
+            slice_map[int(pos)] = (slice_dim, int(start))
+            cur = base
+        base_dims = self._dims_of(cur)
+        base_expr = self._render(cur, ())
+        free_plates = list(plates)
+        out: list[Any] = []
+        skipped = False
+        for pos, dim in enumerate(base_dims):
+            elem = elems[pos] if pos < len(elems) else _FULL_SLICE
+            if pos in slice_map:
+                slice_dim, start = slice_map[pos]
+                if elem == _FULL_SLICE:
+                    found = [p for p in free_plates if p[1] == slice_dim]
+                    if not found:
+                        raise NotImplementedError(
+                            f"cannot translate partial slice on {dim!r} outside a plated or summed context"
+                        )
+                    free_plates.remove(found[0])
+                    idx_expr: Expr = Expr(found[0][0])
+                else:
+                    idx_expr = self._render(elem, plates)
+                # `.num` requires an integer expression (not a bare plate index of a different dim)
+                # when indexing `seq` dim `dim` from inside a plate over `slice_dim`.
+                elem_out: Any = (
+                    idx_expr
+                    if (start == 0 and slice_dim == dim)
+                    else (idx_expr + literal(start))
+                )
+            elif elem == _FULL_SLICE:
+                found = [p for p in free_plates if p[1] == dim]
+                if not found:
+                    skipped = True
+                    continue
+                free_plates.remove(found[0])
+                elem_out = Expr(found[0][0])
+            else:
+                elem_out = self._render(elem, plates)
+            if skipped:
+                raise NotImplementedError(
+                    f"`.num` cannot index dim {dim!r} of `{base_expr.render()}` "
+                    "and keep an earlier dim whole"
+                )
+            out.append(elem_out)
+        return base_expr[tuple(out)] if out else base_expr
+
+    def _render_row_matmul(self, node: PyMcExpr, elems: list[Any], plates: _Plates) -> Expr:
+        """Render `(A @ B.T).T` indexed at `(row_idx, col_idx)` as `(A @ B[row_idx])[col_idx]`."""
+        lhs, rhs = node.args
+        ld, rd = self._dims_of(lhs), self._dims_of(rhs)
+        row_dim, col_dim = rd[0], ld[0]
+        row_elem = elems[0] if len(elems) > 0 else _FULL_SLICE
+        col_elem = elems[1] if len(elems) > 1 else _FULL_SLICE
+        if row_elem == _FULL_SLICE:
+            found_row = [p for p in plates if p[1] == row_dim]
+            if not found_row:
+                raise NotImplementedError(
+                    "cannot translate `(A @ B.T).T` without indexing or plating its leading dim"
+                )
+            row_idx_expr: Any = Expr(found_row[0][0])
+        else:
+            row_idx_expr = self._render(row_elem, plates)
+        lhs_expr = self._render(lhs, ())
+        rhs_row_expr = self._render(rhs, ())[row_idx_expr]
+        vec_expr = lhs_expr @ rhs_row_expr
+        if col_elem == _FULL_SLICE:
+            found_col = [p for p in plates if p[1] == col_dim]
+            if found_col:
+                return vec_expr[Expr(found_col[0][0])]
+            return vec_expr
+        return vec_expr[self._render(col_elem, plates)]
 
     def _render_product(self, node: PyMcExpr, plates: _Plates) -> Expr:
         lhs, rhs = node.args
@@ -1871,6 +2534,10 @@ class _PyMcTranslator:
         if key == "mvnormal":
             chol = _gram_factor(values[1])
             if chol is not None:
+                chol_base = _cholesky_input(_strip_new_axes(chol))
+                if chol_base is not None:
+                    params = {"mu": self._normalize(values[0]), "cov": self._normalize(chol_base)}
+                    return self._make_site(name, key, family, params, None, None, None)
                 params = {"mu": self._normalize(values[0]), "chol": self._normalize(chol)}
                 return self._make_site(name, key, family, params, None, None, None)
         # PyMC lowers `Exponential(lam)` and `Gamma(alpha, beta)` via `scale = Reciprocal(rate)`.
@@ -1893,8 +2560,12 @@ class _PyMcTranslator:
                 and int(cdata.shape[0]) == self._coord_size(self.dims[name][0])
                 and len(set(cdata.reshape(-1).tolist())) > 1
             ):
+                dtype_kind = getattr(getattr(cdata, "dtype", None), "kind", "")
                 params[n] = self._lift_const_data(
-                    cdata, self.dims[name], is_int=False, hint=f"{name}_{n}"
+                    cdata,
+                    self.dims[name],
+                    is_int=dtype_kind in ("i", "u"),
+                    hint=f"{name}_{n}",
                 )
             else:
                 params[n] = self._normalize(v)
@@ -2000,11 +2671,19 @@ class _PyMcTranslator:
                             f"{name!r}: `{family.num}` has strict interior support and needs "
                             f"0 < {param} < {upper} for every element, got {bad[0]}"
                         )
+        # Validate strictly positive Pareto parameters (`alpha > 0` and `m > 0`).
+        if family.num == "pareto":
+            for p_name in ("alpha", "m"):
+                val = self._constant(params[p_name])
+                if val is not None and not (math.isfinite(val) and val > 0.0):
+                    raise ValueError(
+                        f"{name!r}: `pareto` requires strictly positive `{p_name}`, got {val}"
+                    )
         # Check positivity for lifted constant parameter arrays on positive-parameter families too.
         for p_name, p_node in params.items():
             if not _is_op(p_node, "ref") or str(p_node.name) not in self._lifted_const_arrays:
                 continue
-            if p_name in ("sigma", "beta", "alpha", "lam", "nu", "b", "a") and family.num in (
+            if p_name in ("sigma", "beta", "alpha", "lam", "nu", "b", "a", "m") and family.num in (
                 "normal",
                 "half_normal",
                 "exponential",
@@ -2018,6 +2697,7 @@ class _PyMcTranslator:
                 "weibull",
                 "laplace",
                 "beta",
+                "pareto",
                 "dirichlet",
                 "neg_binomial_2",
                 "neg_binomial_2_log",
@@ -2154,7 +2834,7 @@ class _PyMcTranslator:
             return
         batch, event = self._split_dims(site)
         plates = self._plates_for(batch)
-        support = self._support(site, event)
+        support = self._support(site, event, plates)
         with ExitStack() as stack:
             index = tuple(
                 stack.enter_context(self.out.plate(var, self._num_ident(dim)))
@@ -2172,6 +2852,153 @@ class _PyMcTranslator:
                 stack.enter_context(self.out.plate(var, self._num_ident(dim)))
             target = self._render(PyMcExpr("ref", name=data_name), plates)
             self.out.observe(target, self._dist(site, plates, event))
+
+    def _free_param_scope(self, expr: Any) -> tuple[str, ...]:
+        """Collect all free `.num` parameter names referenced directly or transitively by `expr`."""
+        visited_dets: set[str] = set()
+        found_raw: set[str] = set()
+        queue = list(_refs(expr))
+        while queue:
+            ref = queue.pop()
+            if ref in self.det_exprs and ref not in visited_dets:
+                visited_dets.add(ref)
+                queue.extend(_refs(self.det_exprs[ref]))
+            elif ref in self.packed_chol:
+                found_raw.add(f"{ref}_stds")
+                found_raw.add(f"{ref}_corr_chol")
+            else:
+                found_raw.add(ref)
+        ordered_free: list[str] = []
+        for rv in self.free:
+            name = str(rv.name)
+            if name in self.packed_chol:
+                for part in (f"{name}_stds", f"{name}_corr_chol"):
+                    if part in found_raw:
+                        ordered_free.append(self._num_ident(part))
+            elif name in found_raw:
+                ordered_free.append(self._num_ident(name))
+        return tuple(ordered_free)
+
+    @staticmethod
+    def _contains_op(node: Any, ops: set[str]) -> bool:
+        if not isinstance(node, PyMcExpr):
+            return False
+        if node.op in ops:
+            return True
+        return any(_PyMcTranslator._contains_op(a, ops) for a in node.args)
+
+    def _substitute_dim_index(self, node: Any, target_dim: str, idx: int) -> Any:
+        """Specialize `node` along `target_dim` to static literal index `idx`."""
+        if not isinstance(node, PyMcExpr):
+            return node
+        if node.op == "stack" and node.dims and node.dims[0] == target_dim:
+            return node.args[1 + idx]
+        dims = self._dims_of(node)
+        if target_dim not in dims:
+            return node
+        if node.op in ("ref", "slice_axis", "index", "row_matmul"):
+            self.seq_dims.add(target_dim)
+            pos = dims.index(target_dim)
+            elems: list[Any] = [_FULL_SLICE] * len(dims)
+            elems[pos] = idx
+            return self._index(node, elems)
+        if node.op in ("zeros", "ones"):
+            rest = tuple(d for d in node.dims if d != target_dim)
+            return PyMcExpr(node.op, dims=rest) if rest else int(node.op == "ones")
+        if node.op == "stack":
+            axis = int(node.args[0])
+            new_items = [self._substitute_dim_index(a, target_dim, idx) for a in node.args[1:]]
+            return PyMcExpr("stack", (axis, *new_items), dims=node.dims)
+        new_args = tuple(self._substitute_dim_index(a, target_dim, idx) for a in node.args)
+        return PyMcExpr(node.op, new_args, name=node.name, dims=node.dims)
+
+    def _hoist_repeated_matmuls(self, expr: Any) -> Any:
+        """Bind any `matmul` subexpression occurring >= 2 times in `expr` to a `.num` local."""
+        counts: dict[str, int] = {}
+        nodes: dict[str, PyMcExpr] = {}
+
+        def _count(node: Any) -> None:
+            if not isinstance(node, PyMcExpr):
+                return
+            if node.op == "matmul":
+                key = repr(node)
+                counts[key] = counts.get(key, 0) + 1
+                nodes[key] = node
+                return
+            for a in node.args:
+                _count(a)
+
+        _count(expr)
+        repl: dict[str, PyMcExpr] = {}
+        for key, cnt in counts.items():
+            if cnt < 2:
+                continue
+            mat_node = nodes[key]
+            self._lifted_const_counter += 1
+            raw = f"lin_{self._lifted_const_counter}"
+            while raw in self.dims or raw in self.used_num_names:
+                self._lifted_const_counter += 1
+                raw = f"lin_{self._lifted_const_counter}"
+            name = self._num_ident(raw)
+            self.dims[name] = self._dims_of(mat_node)
+            self.det_exprs[name] = mat_node
+            self.out.bind(name, self._render(mat_node, ()))
+            repl[key] = PyMcExpr("ref", name=name)
+        if not repl:
+            return expr
+
+        def _rewrite(node: Any) -> Any:
+            if not isinstance(node, PyMcExpr):
+                return node
+            if node.op == "matmul":
+                r = repl.get(repr(node))
+                if r is not None:
+                    return r
+            return PyMcExpr(
+                node.op,
+                tuple(_rewrite(a) for a in node.args),
+                name=node.name,
+                dims=node.dims,
+            )
+
+        return _rewrite(expr)
+
+    def _emit_potential(self, _name: str, expr: Any) -> None:
+        """Emit a PyMC `pm.Potential` as `.num` `potential(<scope>) += <expr>`."""
+        scope = self._free_param_scope(expr)
+        expr = self._hoist_repeated_matmuls(expr)
+        body = expr
+        unwrapped_sum = False
+        if _is_op(expr, "sum") and not expr.dims:
+            inner = expr.args[0]
+            if self._contains_op(inner, {"slice_axis", "stack", "erfcx", "select"}):
+                body = inner
+                unwrapped_sum = True
+        body_dims = self._dims_of(body)
+        if not body_dims and not unwrapped_sum:
+            self.out.potential(scope, self._render(body, ()))
+            return
+        # Unroll any static `stack` dims into explicit sums, and plate over remaining dims.
+        stack_dims = [d for d in body_dims if d in self._stack_dims]
+        plate_dims = tuple(d for d in body_dims if d not in self._stack_dims)
+        terms: list[Any] = [body]
+        for sdim in stack_dims:
+            size = self._coord_size(sdim)
+            if size is None:
+                raise NotImplementedError(f"cannot unroll stack dim {sdim!r} without known size")
+            next_terms: list[Any] = []
+            for term in terms:
+                for k in range(size):
+                    next_terms.append(self._substitute_dim_index(term, sdim, k))
+            terms = next_terms
+        summed = terms[0]
+        for term in terms[1:]:
+            summed = _call("add", summed, term)
+        plates = self._plates_for(plate_dims)
+        with ExitStack() as stack:
+            for var, dim in plates:
+                stack.enter_context(self.out.plate(var, self._num_ident(dim)))
+            self.out.potential(scope, self._render(summed, plates))
 
     def _emit_lkj(self, site: _Site) -> None:
         dim = self.dims[site.name][0]
@@ -2219,7 +3046,9 @@ class _PyMcTranslator:
                 return (), dims[-rank:]
         raise ValueError(f"{site.name!r} is a vector; give it `dims=`")
 
-    def _support(self, site: _Site, event: tuple[str, ...]) -> TypeSpec | None:
+    def _support(
+        self, site: _Site, event: tuple[str, ...], plates: _Plates = ()
+    ) -> TypeSpec | None:
         if site.support is not None:
             support = _SUPPORT_CONSTRUCTORS.get(site.support.lower())
             if support is None:
@@ -2227,11 +3056,23 @@ class _PyMcTranslator:
             return support[event] if event else support
         if site.family.num == "dirichlet":
             return Simplex(event[0])
+        if site.family.num == "pareto":
+            lo = Lower(self._render(site.params["m"], plates))
+            return lo[event] if event else lo
+        if site.family.num == "uniform":
+            lo_v, hi_v = site.params["lower"], site.params["upper"]
+            if self._constant(lo_v) == 0 and self._constant(hi_v) == 1:
+                sup = Unit
+            else:
+                sup = Interval(self._render(lo_v, plates), self._render(hi_v, plates))
+            return sup[event] if event else sup
         return Real[event] if event else site.family.support
 
     def _dist(self, site: _Site, plates: _Plates, event: tuple[str, ...]) -> Dist:
         num = site.family.num
         args = [site.params[p] for p in site.family.params]
+        if num == "pareto":
+            args = [site.params["m"], site.params["alpha"]]
         if num in _LINKS:
             inverse_link, pos, link_family = _LINKS[num]
             if _is_op(args[pos], inverse_link):

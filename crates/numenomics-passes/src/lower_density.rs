@@ -2165,6 +2165,7 @@ impl<'a> LowerCtx<'a> {
                     x.clone().apply(UnOp::AssertPosFinite) + x.apply(UnOp::Lgamma)
                 }
                 MapOp::NormalCdf => elems[0].clone().normal_lcdf().exp(),
+                MapOp::Erfcx => self.erfcx_expr(&elems[0])?,
                 MapOp::PhiApprox => {
                     let x = elems[0].clone();
                     let arg = Expr::c(0.07056) * x.clone().powi(3) + Expr::c(1.5976) * x;
@@ -3833,6 +3834,7 @@ impl<'a> LowerCtx<'a> {
                         | MapOp::Expm1
                         | MapOp::Logit
                         | MapOp::Lgamma
+                        | MapOp::Erfcx
                 ) {
                     return false;
                 }
@@ -3963,6 +3965,10 @@ impl<'a> LowerCtx<'a> {
                             } else {
                                 0.0 // masked to 1.0 -> lgamma(1.0) = 0.0
                             }
+                        }
+                        MapOp::Erfcx => {
+                            let e = numenomics_core::special::erfcx(av[0]);
+                            if e.is_finite() { e } else { 1.0 }
                         }
                         _ => return false,
                     };
@@ -4357,6 +4363,19 @@ impl<'a> LowerCtx<'a> {
                                 |c| c > 0.0 && c.is_finite() && lgamma(c).is_finite(),
                             )?;
                         }
+                        MapOp::Erfcx => {
+                            evaluated[0] = self.mask_tensor_for_select(
+                                &evaluated[0],
+                                cmp,
+                                lhs_t,
+                                rhs_t,
+                                cond_dims,
+                                cond_shape,
+                                active_on_then,
+                                0.0,
+                                |c| c.is_finite() && numenomics_core::special::erfcx(c).is_finite(),
+                            )?;
+                        }
                         _ => {}
                     }
                     let (out_dims, out_shape) = broadcast_shape(&evaluated)?;
@@ -4445,6 +4464,7 @@ impl<'a> LowerCtx<'a> {
                                 x.clone().apply(UnOp::AssertPosFinite) + x.apply(UnOp::Lgamma)
                             }
                             MapOp::NormalCdf => elems[0].clone().normal_lcdf().exp(),
+                            MapOp::Erfcx => self.erfcx_expr(&elems[0])?,
                             MapOp::Add => elems[0].clone() + elems[1].clone(),
                             MapOp::Sub => elems[0].clone() - elems[1].clone(),
                             MapOp::Mul => elems[0].clone() * elems[1].clone(),
@@ -7693,7 +7713,8 @@ impl<'a> LowerCtx<'a> {
             | DistFamily::Kumaraswamy
             | DistFamily::Frechet
             | DistFamily::Gompertz
-            | DistFamily::InvGaussian => {
+            | DistFamily::InvGaussian
+            | DistFamily::Pareto => {
                 witnesses.push(self.witness_pos_finite(&args[0])?);
                 witnesses.push(self.witness_pos_finite(&args[1])?);
             }
@@ -7757,6 +7778,9 @@ impl<'a> LowerCtx<'a> {
             }
             DistFamily::Wiener => {
                 witnesses.push(self.witness_gt(x, &args[1])?);
+            }
+            DistFamily::Pareto => {
+                witnesses.push(self.witness_gt(x, &args[0])?);
             }
             DistFamily::Bernoulli | DistFamily::BernoulliLogit => {
                 witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, x, &Expr::c(0.0))?);
@@ -7865,7 +7889,7 @@ impl<'a> LowerCtx<'a> {
                     Expr::c(0.0),
                     u.clone(),
                 )?;
-                let ln_erfcx = self.log_erfcx_nonneg_expr(u_nonneg)?;
+                let ln_erfcx = self.log_erfcx_nonneg_expr(&u_nonneg)?;
                 let pos_lp = -(Expr::c(2.0) * safe_beta.clone()).ln()
                     - Expr::c(0.5) * z.clone().square()
                     + ln_erfcx;
@@ -8357,8 +8381,8 @@ impl<'a> LowerCtx<'a> {
             a0.clone(),
         )?;
 
-        let ln_erfcx_a1 = self.log_erfcx_nonneg_expr(abs_a1)?;
-        let ln_erfcx_a0 = self.log_erfcx_nonneg_expr(abs_a0)?;
+        let ln_erfcx_a1 = self.log_erfcx_nonneg_expr(&abs_a1)?;
+        let ln_erfcx_a0 = self.log_erfcx_nonneg_expr(&abs_a0)?;
 
         let t1 = Expr::c(0.5) * (e1 + ln_erfcx_a1).exp();
         let t0 = Expr::c(0.5) * (e0 + ln_erfcx_a0).exp();
@@ -8373,7 +8397,7 @@ impl<'a> LowerCtx<'a> {
     }
 
     /// Minimax rational approximation for `ln(erfcx(u))` on `u >= 0` (max error `< 1e-15`).
-    fn log_erfcx_nonneg_expr(&mut self, u: Expr) -> Result<Expr, String> {
+    fn log_erfcx_nonneg_expr(&mut self, u: &Expr) -> Result<Expr, String> {
         const ERFCX_A_P: [f64; 9] = [
             1.0,
             1.644_894_167_916_815_6,
@@ -8421,10 +8445,36 @@ impl<'a> LowerCtx<'a> {
             acc
         };
 
+        let u = self.builder.bind(u)?;
         let small_lp = (horner(&ERFCX_A_P, &u) / horner(&ERFCX_A_Q, &u)).ln();
-        let s = Expr::c(1.0) / u.clone().square();
+        let s = (Expr::c(1.0) / u.clone()).square();
         let large_lp = (horner(&ERFCX_B_P, &s) / horner(&ERFCX_B_Q, &s)).ln() - u.clone().ln();
         self.cond_or(BranchCmp::Lt, u, Expr::c(4.0), small_lp, large_lp)
+    }
+
+    /// Evaluates full-domain `erfcx(x) = exp(x^2) * erfc(x)` with exact AD (`< 1e-15`).
+    fn erfcx_expr(&mut self, x: &Expr) -> Result<Expr, String> {
+        let x = self.builder.bind(x)?;
+        // Guard branch inputs with `cond_or` (not `fmax`, whose tie subgradient 0.5 at x=0
+        // would halve first/second derivatives at the origin).
+        let u_pos = self.cond_or(
+            BranchCmp::Ge,
+            x.clone(),
+            Expr::c(0.0),
+            x.clone(),
+            Expr::c(0.0),
+        )?;
+        let pos_val = self.log_erfcx_nonneg_expr(&u_pos)?.exp();
+        let u_neg = self.cond_or(
+            BranchCmp::Lt,
+            x.clone(),
+            Expr::c(0.0),
+            -x.clone(),
+            Expr::c(0.0),
+        )?;
+        let neg_erfcx_abs = self.log_erfcx_nonneg_expr(&u_neg)?.exp();
+        let neg_val = Expr::c(2.0) * x.clone().square().exp() - neg_erfcx_abs;
+        self.cond_or(BranchCmp::Ge, x, Expr::c(0.0), pos_val, neg_val)
     }
 
     /// Evaluates `ln I_0(kappa)` for `kappa >= 0` with full AD accuracy (`< 1e-14`).
@@ -8966,6 +9016,10 @@ fn scalar_dist_expr(
             let rho = u.clone() * (p.clone() - Expr::c(0.5)) + Expr::c(0.5) * u.abs();
             Ok(p.clone().ln() + (-p).apply(UnOp::Ln1p) - sigma.clone().ln() - rho / sigma)
         }
+        DistFamily::Pareto => {
+            let (m, alpha) = (args[0].clone(), args[1].clone());
+            Ok(alpha.clone().ln() + alpha.clone() * m.ln() - (alpha + Expr::c(1.0)) * x.ln())
+        }
         other => Err(format!(
             "DistFamily `{}` is not yet supported in CompiledDensity lowering",
             other.as_str()
@@ -8998,6 +9052,10 @@ fn scalar_dist_lcdf(family: DistFamily, x: Expr, args: &[Expr]) -> Result<Expr, 
             let neg_u = -(eta * (b * x).apply(UnOp::Expm1));
             Ok(Expr::c(0.0).log_diff_exp(neg_u))
         }
+        DistFamily::Pareto => {
+            let (m, alpha) = (args[0].clone(), args[1].clone());
+            Ok(Expr::c(0.0).log_diff_exp(alpha * (m.ln() - x.ln())))
+        }
         other => Err(format!(
             "lcdf for `{}` is not yet supported in CompiledDensity lowering",
             other.as_str()
@@ -9025,6 +9083,10 @@ fn scalar_dist_lccdf(family: DistFamily, x: Expr, args: &[Expr]) -> Result<Expr,
         DistFamily::Gompertz => {
             let (eta, b) = (args[0].clone(), args[1].clone());
             Ok(-(eta * (b * x).apply(UnOp::Expm1)))
+        }
+        DistFamily::Pareto => {
+            let (m, alpha) = (args[0].clone(), args[1].clone());
+            Ok(alpha * (m.ln() - x.ln()))
         }
         other => Err(format!(
             "lccdf for `{}` is not yet supported in CompiledDensity lowering",

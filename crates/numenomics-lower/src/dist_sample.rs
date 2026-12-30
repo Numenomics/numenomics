@@ -71,6 +71,7 @@ const fn has_strictly_positive_support(family: DistFamily) -> bool {
             | DistFamily::Weibull
             | DistFamily::Frechet
             | DistFamily::Gompertz
+            | DistFamily::Pareto
     )
 }
 
@@ -217,6 +218,17 @@ pub(crate) fn sample_dist_checked(
         }
         DistFamily::LogNormal => {
             vec![(finite(0, "location")? + positive(1, "scale")? * rng.normal_f64()).exp()]
+        }
+        DistFamily::Pareto => {
+            let (m, alpha) = (positive(0, "scale")?, positive(1, "shape")?);
+            let u = (1.0 - rng.uniform_f64_half_open()).max(1e-15);
+            let x = m * (-u.ln() / alpha).exp();
+            if !x.is_finite() || x <= m {
+                return Err(SampleError::Numerical(format!(
+                    "`pareto` drew boundary value {x} (outside open ({m}, +inf))"
+                )));
+            }
+            vec![x]
         }
         DistFamily::Bernoulli => vec![sample_binomial(1.0, probability(0)?, rng)],
         DistFamily::BernoulliLogit => {
