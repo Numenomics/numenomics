@@ -38,21 +38,20 @@ model plate_select_512[N] {
         .expect("expected direct CompiledDensity");
     let summary = cd.cond_branch_summary();
     assert_eq!(
-        summary.batch_count, 1,
-        "expected exactly 1 fused CondBranchBatch for N={n}, got {summary:?}"
-    );
-    assert_eq!(
-        summary.max_batch_lanes, n,
-        "expected CondBranchBatch to fuse all {n} lanes, got {summary:?}"
+        summary.batch_count, 0,
+        "expected total-safe plated select to eliminate CondBranchBatch for N={n}, got {summary:?}"
     );
     assert_eq!(
         summary.scalar_count, 0,
         "expected 0 unfused scalar CondBranch ops, got {summary:?}"
     );
     assert!(
-        summary.max_captured <= 2,
-        "CondBranch capture count must be O(1) (<= 2), got {}",
-        summary.max_captured
+        summary.select_batch_count >= 1,
+        "expected ranged SelectBatch lowering for N={n}, got {summary:?}"
+    );
+    assert!(
+        summary.max_select_lanes >= n,
+        "expected SelectBatch to fuse at least {n} lanes, got {summary:?}"
     );
 
     // Verify numerical parity (value, grad, and exact HVP) on a mixed-sign 512-dim vector.
@@ -553,23 +552,38 @@ model vec_select_expand_1024[N] {
         let summary = cd.cond_branch_summary();
         let total_ops = cd.stats().operations + summary.total_branch_operations;
 
-        assert_eq!(
-            summary.batch_count, 1,
-            "{name}: expected 1 fused CondBranchBatch, got {summary:?}"
-        );
-        assert_eq!(
-            summary.max_batch_lanes, n,
-            "{name}: expected {n} fused lanes, got {summary:?}"
-        );
-        assert_eq!(
-            summary.scalar_count, 0,
-            "{name}: expected 0 unfused scalar branches, got {summary:?}"
-        );
-        assert!(
-            summary.max_captured <= 2,
-            "{name}: expected O(1) captures (<= 2), got {}",
-            summary.max_captured
-        );
+        if name == "vec_select_sum_1024" {
+            assert_eq!(
+                summary.batch_count, 1,
+                "{name}: expected 1 fused CondBranchBatch (Reduce fails closed), got {summary:?}"
+            );
+            assert_eq!(
+                summary.max_batch_lanes, n,
+                "{name}: expected {n} fused lanes, got {summary:?}"
+            );
+            assert_eq!(
+                summary.scalar_count, 0,
+                "{name}: expected 0 unfused scalar branches, got {summary:?}"
+            );
+            assert!(
+                summary.max_captured <= 2,
+                "{name}: expected O(1) captures (<= 2), got {}",
+                summary.max_captured
+            );
+        } else {
+            assert_eq!(
+                summary.batch_count, 0,
+                "{name}: expected total-safe vector select to eliminate CondBranchBatch, got {summary:?}"
+            );
+            assert_eq!(
+                summary.scalar_count, 0,
+                "{name}: expected 0 unfused scalar branches, got {summary:?}"
+            );
+            assert!(
+                summary.select_batch_count >= 1 && summary.max_select_lanes == n,
+                "{name}: expected ranged SelectBatch with {n} lanes, got {summary:?}"
+            );
+        }
         assert!(
             total_ops < 10 * n,
             "{name}: expected O(N) ops (< {}), got {total_ops}",

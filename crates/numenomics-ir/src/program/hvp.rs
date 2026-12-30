@@ -48,7 +48,9 @@ impl Program {
     /// Returns `true` iff every operation in this program supports exact forward-over-reverse HVP.
     pub(crate) fn supports_hvp(&self) -> bool {
         self.batches.iter().all(|b| match &b.op {
-            Op::Un(..) | Op::Tanh(..) | Op::Bin(..) | Op::Steps(..) => true,
+            Op::Un(..) | Op::Tanh(..) | Op::Bin(..) | Op::Steps(..) | Op::SelectBatch { .. } => {
+                true
+            }
             Op::CondBranchBatch { branch, .. } => {
                 branch.then_prog.supports_hvp() && branch.else_prog.supports_hvp()
             }
@@ -207,6 +209,30 @@ impl Program {
                     let out = &mut rest_v[..n];
                     let d_out = &mut rest_dv[..n];
                     array_map_forward_pair_hvp(map, xa, dxa, xb, dxb, out, d_out);
+                }
+                Op::SelectBatch {
+                    cmp,
+                    lhs,
+                    rhs,
+                    then_v,
+                    else_v,
+                } => {
+                    for l in 0..n {
+                        let av = sc.vals[index_pos(lhs, l)];
+                        let bv = sc.vals[index_pos(rhs, l)];
+                        if av.is_nan() || bv.is_nan() {
+                            sc.vals[out_s + l] = f64::NAN;
+                            sc.d_vals[out_s + l] = f64::NAN;
+                        } else if cmp.eval(av, bv) {
+                            let it = index_pos(then_v, l);
+                            sc.vals[out_s + l] = sc.vals[it];
+                            sc.d_vals[out_s + l] = sc.d_vals[it];
+                        } else {
+                            let ie = index_pos(else_v, l);
+                            sc.vals[out_s + l] = sc.vals[ie];
+                            sc.d_vals[out_s + l] = sc.d_vals[ie];
+                        }
+                    }
                 }
                 Op::CondBranchBatch {
                     branch,
@@ -463,6 +489,39 @@ impl Program {
                     scatter_add_slice(b, &mut sc.adj, gb);
                     scatter_add_slice(b, &mut sc.d_adj, dgb);
                 }
+                Op::SelectBatch {
+                    cmp,
+                    lhs,
+                    rhs,
+                    then_v,
+                    else_v,
+                } => {
+                    for l in 0..n {
+                        let g = sc.adj[out_s + l];
+                        let dg = sc.d_adj[out_s + l];
+                        if g == 0.0 && dg == 0.0 {
+                            continue;
+                        }
+                        let av = sc.vals[index_pos(lhs, l)];
+                        let bv = sc.vals[index_pos(rhs, l)];
+                        if av.is_nan() || bv.is_nan() {
+                            let it = index_pos(then_v, l);
+                            let ie = index_pos(else_v, l);
+                            sc.adj[it] += f64::NAN;
+                            sc.d_adj[it] += f64::NAN;
+                            sc.adj[ie] += f64::NAN;
+                            sc.d_adj[ie] += f64::NAN;
+                        } else if cmp.eval(av, bv) {
+                            let it = index_pos(then_v, l);
+                            sc.adj[it] += g;
+                            sc.d_adj[it] += dg;
+                        } else {
+                            let ie = index_pos(else_v, l);
+                            sc.adj[ie] += g;
+                            sc.d_adj[ie] += dg;
+                        }
+                    }
+                }
                 Op::CondBranchBatch {
                     branch,
                     cols,
@@ -517,6 +576,7 @@ fn array_map_supports_hvp(map: &ArrayMap) -> bool {
         | ArrayMap::LogSumExpRows { .. }
         | ArrayMap::Hypot
         | ArrayMap::HypotBatch { .. }
+        | ArrayMap::SelectBatch { .. }
         | ArrayMap::Recurrence { .. }
         | ArrayMap::LowerSelfTranspose { .. } => true,
         ArrayMap::CondBranch(br) => br.then_prog.supports_hvp() && br.else_prog.supports_hvp(),
@@ -1056,6 +1116,23 @@ fn array_map_forward_hvp(
             }
             branch_frames.push(frame);
         }
+        ArrayMap::SelectBatch { cmp, n_lanes } => {
+            let n = *n_lanes;
+            for l in 0..n {
+                let av = x[l];
+                let bv = x[n + l];
+                if av.is_nan() || bv.is_nan() {
+                    out[l] = f64::NAN;
+                    d_out[l] = f64::NAN;
+                } else if cmp.eval(av, bv) {
+                    out[l] = x[2 * n + l];
+                    d_out[l] = dx[2 * n + l];
+                } else {
+                    out[l] = x[3 * n + l];
+                    d_out[l] = dx[3 * n + l];
+                }
+            }
+        }
         ArrayMap::CondBranchBatch { branch, n_lanes } => {
             let n_cap = branch.n_captured;
             let n_out = branch.n_out;
@@ -1279,6 +1356,30 @@ fn array_map_vjp_hvp(
                 &mut g_in[2..],
                 &mut dg_in[2..],
             );
+        }
+        ArrayMap::SelectBatch { cmp, n_lanes } => {
+            let n = *n_lanes;
+            for l in 0..n {
+                let g = g_out[l];
+                let dg = dg_out[l];
+                if g == 0.0 && dg == 0.0 {
+                    continue;
+                }
+                let av = x[l];
+                let bv = x[n + l];
+                if av.is_nan() || bv.is_nan() {
+                    g_in[2 * n + l] += f64::NAN;
+                    dg_in[2 * n + l] += f64::NAN;
+                    g_in[3 * n + l] += f64::NAN;
+                    dg_in[3 * n + l] += f64::NAN;
+                } else if cmp.eval(av, bv) {
+                    g_in[2 * n + l] += g;
+                    dg_in[2 * n + l] += dg;
+                } else {
+                    g_in[3 * n + l] += g;
+                    dg_in[3 * n + l] += dg;
+                }
+            }
         }
         ArrayMap::CondBranchBatch { branch, n_lanes } => {
             let n_cap = branch.n_captured;

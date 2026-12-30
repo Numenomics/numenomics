@@ -17,6 +17,8 @@
 use core::fmt::Debug;
 use core::ops::{Add, Div, Mul, Neg, Sub};
 
+use crate::array_map::CmpOp;
+use crate::density_builder::BranchCmp;
 use crate::error::{IrError, IrResult};
 use crate::graph::OpaqueDensity;
 use crate::wiener;
@@ -127,6 +129,20 @@ pub trait Real:
             b.clone()
         } else {
             (a.clone() + b.clone()).scale(0.5)
+        }
+    }
+    /// Piecewise-constant comparison select `if cmp(lhs, rhs) { then_v } else { else_v }`,
+    /// returning `NaN` (or sound interval hull for enclosures) when either operand is `NaN` or
+    /// the interval comparison is undecided.
+    #[must_use]
+    fn select_cmp(cmp: BranchCmp, lhs: &Self, rhs: &Self, then_v: &Self, else_v: &Self) -> Self {
+        let (av, bv) = (lhs.value(), rhs.value());
+        if av.is_nan() || bv.is_nan() {
+            Self::cst(f64::NAN)
+        } else if CmpOp::from(cmp).eval(av, bv) {
+            then_v.clone()
+        } else {
+            else_v.clone()
         }
     }
     /// Stable `ln (e^a + e^b)` handling `-inf` endpoints and extreme separation cleanly.
@@ -802,6 +818,23 @@ impl<T: Real> Real for Jet2<T> {
     fn opaque_eval(leaf: &dyn OpaqueDensity, label: &str, args: &[Self]) -> IrResult<Self> {
         jet_opaque(leaf, label, args)
     }
+    fn select_cmp(cmp: BranchCmp, lhs: &Self, rhs: &Self, then_v: &Self, else_v: &Self) -> Self {
+        if !T::is_enclosure() {
+            let (av, bv) = (lhs.value(), rhs.value());
+            return if av.is_nan() || bv.is_nan() {
+                Self::cst(f64::NAN)
+            } else if CmpOp::from(cmp).eval(av, bv) {
+                then_v.clone()
+            } else {
+                else_v.clone()
+            };
+        }
+        Self {
+            v: T::select_cmp(cmp, &lhs.v, &rhs.v, &then_v.v, &else_v.v),
+            d: T::select_cmp(cmp, &lhs.v, &rhs.v, &then_v.d, &else_v.d),
+            dd: T::select_cmp(cmp, &lhs.v, &rhs.v, &then_v.dd, &else_v.dd),
+        }
+    }
 }
 
 /// Dispatch helper so `Jet2<f64>` can call the leaf's gradient / HVP while other jet bases
@@ -1133,6 +1166,22 @@ impl<T: Real> Real for Dual<T> {
             v: T::cst(f),
             d: T::cst(d),
         })
+    }
+    fn select_cmp(cmp: BranchCmp, lhs: &Self, rhs: &Self, then_v: &Self, else_v: &Self) -> Self {
+        if !T::is_enclosure() {
+            let (av, bv) = (lhs.value(), rhs.value());
+            return if av.is_nan() || bv.is_nan() {
+                Self::cst(f64::NAN)
+            } else if CmpOp::from(cmp).eval(av, bv) {
+                then_v.clone()
+            } else {
+                else_v.clone()
+            };
+        }
+        Self {
+            v: T::select_cmp(cmp, &lhs.v, &rhs.v, &then_v.v, &else_v.v),
+            d: T::select_cmp(cmp, &lhs.v, &rhs.v, &then_v.d, &else_v.d),
+        }
     }
 }
 

@@ -74,6 +74,19 @@ impl Program {
                     Op::CondBranchBatch { cols, n_lanes, .. } => {
                         cols.iter().map(|c| read(c, *n_lanes)).sum()
                     }
+                    Op::SelectBatch {
+                        lhs,
+                        rhs,
+                        then_v,
+                        else_v,
+                        ..
+                    } => {
+                        cycles::VECTOR * n as f64
+                            + read(lhs, n)
+                            + read(rhs, n)
+                            + read(then_v, n)
+                            + read(else_v, n)
+                    }
                 }
         };
         self.batches.iter().map(batch).sum()
@@ -127,14 +140,8 @@ impl ProgramBuilder {
             TNode::Bin(BinOp::Div, _, b) => self.as_const(b).is_some(),
             _ => false,
         };
-        let operands = |id: usize| -> Vec<u32> {
-            match nodes[id] {
-                TNode::Un(_, a) => vec![a],
-                TNode::Bin(_, a, b) => vec![a, b],
-                node => self.operands(node).to_vec(),
-            }
-        };
         let (mut live, mut top) = (vec![false; nodes.len()], vec![false; nodes.len()]);
+        let mut call_live = vec![false; self.calls.len()];
         for &r in roots {
             live[r as usize] = true;
             top[r as usize] = true;
@@ -142,9 +149,29 @@ impl ProgramBuilder {
         for i in (0..nodes.len()).rev() {
             if live[i] {
                 let inner = linear(i);
-                for a in operands(i) {
-                    live[a as usize] = true;
-                    top[a as usize] |= !inner;
+                match nodes[i] {
+                    TNode::Un(_, a) => {
+                        live[a as usize] = true;
+                        top[a as usize] |= !inner;
+                    }
+                    TNode::Bin(_, a, b) => {
+                        live[a as usize] = true;
+                        top[a as usize] |= !inner;
+                        live[b as usize] = true;
+                        top[b as usize] |= !inner;
+                    }
+                    TNode::Slot(s) => {
+                        if let Some(c) = self.call_index(s)
+                            && !call_live[c]
+                        {
+                            call_live[c] = true;
+                            for &a in &self.calls[c].args {
+                                live[a as usize] = true;
+                                top[a as usize] = true;
+                            }
+                        }
+                    }
+                    TNode::Const(_) | TNode::Hole => {}
                 }
             }
         }
@@ -152,19 +179,36 @@ impl ProgramBuilder {
         // candidates of equal rank do not depend on each other.
         let mut width = vec![1_usize; nodes.len()];
         let mut rank = vec![0_u32; nodes.len()];
+        let mut call_rank: Vec<Option<u32>> = vec![None; self.calls.len()];
         let mut groups: BTreeMap<(u32, usize), Vec<(u32, super::Row)>> = BTreeMap::new();
         for i in 0..nodes.len() {
             if !live[i] {
                 continue;
             }
-            let args = operands(i);
-            rank[i] = args.iter().map(|&a| rank[a as usize]).max().unwrap_or(0);
+            rank[i] = match nodes[i] {
+                TNode::Un(_, a) => rank[a as usize],
+                TNode::Bin(_, a, b) => rank[a as usize].max(rank[b as usize]),
+                TNode::Slot(s) => match self.call_index(s) {
+                    None => 0,
+                    Some(c) => *call_rank[c].get_or_insert_with(|| {
+                        self.calls[c]
+                            .args
+                            .iter()
+                            .map(|&a| rank[a as usize])
+                            .max()
+                            .unwrap_or(0)
+                    }),
+                },
+                TNode::Const(_) | TNode::Hole => 0,
+            };
             if self.as_const(node_id(i)).is_some() {
                 width[i] = 0;
             } else if linear(i) {
-                width[i] = args
-                    .iter()
-                    .fold(0, |w, &a| w.saturating_add(width[a as usize]));
+                width[i] = match nodes[i] {
+                    TNode::Un(_, a) => width[a as usize],
+                    TNode::Bin(_, a, b) => width[a as usize].saturating_add(width[b as usize]),
+                    _ => 1,
+                };
                 if top[i] && TERMS.contains(&width[i]) {
                     let row = self.linearize(&[(node_id(i), 1.0)]);
                     if TERMS.contains(&row.terms.len()) {

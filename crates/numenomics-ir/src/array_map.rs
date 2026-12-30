@@ -23,8 +23,8 @@ use crate::sparse_rows::SparseRows;
 #[cfg(feature = "faer")]
 const CHOLESKY_FAER_MIN_DIM: usize = 16;
 
-/// Comparison operator for [`CondBranch`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Comparison operator for [`CondBranch`] and [`ArrayMap::SelectBatch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum CmpOp {
     Lt,
     Le,
@@ -36,14 +36,15 @@ pub(crate) enum CmpOp {
 
 impl CmpOp {
     #[inline]
+    #[allow(clippy::float_cmp)] // IEEE-754 float equality contract: -0.0 == +0.0, NaN handled by callers.
     pub(crate) fn eval(self, a: f64, b: f64) -> bool {
         match self {
             Self::Lt => a < b,
             Self::Le => a <= b,
             Self::Gt => a > b,
             Self::Ge => a >= b,
-            Self::Eq => (a - b).abs() == 0.0,
-            Self::Ne => (a - b).abs() > 0.0,
+            Self::Eq => a == b,
+            Self::Ne => a != b,
         }
     }
 
@@ -56,6 +57,28 @@ impl CmpOp {
             Self::Eq => Self::Ne,
             Self::Ne => Self::Eq,
         }
+    }
+
+    /// Returns `true` iff `self.eval(a, b)` is guaranteed true for every `a in [a_lo, a_hi]`
+    /// and `b in [b_lo, b_hi]` (assuming finite/non-NaN endpoints).
+    #[inline]
+    #[allow(clippy::float_cmp)] // Point-interval equality intentionally checks exact endpoint equality.
+    pub(crate) fn definitely_true(self, a_lo: f64, a_hi: f64, b_lo: f64, b_hi: f64) -> bool {
+        match self {
+            Self::Lt => a_hi < b_lo,
+            Self::Le => a_hi <= b_lo,
+            Self::Gt => a_lo > b_hi,
+            Self::Ge => a_lo >= b_hi,
+            Self::Eq => a_lo == a_hi && b_lo == b_hi && a_lo == b_lo,
+            Self::Ne => a_hi < b_lo || a_lo > b_hi,
+        }
+    }
+
+    /// Returns `true` iff `self.eval(a, b)` is guaranteed false for every `a in [a_lo, a_hi]`
+    /// and `b in [b_lo, b_hi]` (assuming finite/non-NaN endpoints).
+    #[inline]
+    pub(crate) fn definitely_false(self, a_lo: f64, a_hi: f64, b_lo: f64, b_hi: f64) -> bool {
+        self.invert().definitely_true(a_lo, a_hi, b_lo, b_hi)
     }
 }
 
@@ -186,6 +209,11 @@ pub(crate) enum ArrayMap {
         branch: Box<CondBranch>,
         n_lanes: usize,
     },
+    /// Lane-vectorized straight-line masked select over `n_lanes` lanes in `SoA` layout:
+    /// inputs `[lhs[0..n], rhs[0..n], then_v[0..n], else_v[0..n]]`, outputs `[out[0..n]]`.
+    /// Only emitted when both branch values are proven non-faulting and overflow-safe on
+    /// untaken lanes; `NaN` condition operands produce `NaN` outputs and adjoints.
+    SelectBatch { cmp: CmpOp, n_lanes: usize },
     /// Eigenvalues (ascending), then eigenvectors by column, of a packed symmetric matrix.
     ///
     /// The derivative couples each pair of eigenvectors by a difference divided by their
@@ -245,6 +273,7 @@ impl ArrayMap {
             Self::HypotBatch { n } => 2 * *n,
             Self::CondBranch(br) => 2 + br.n_captured,
             Self::CondBranchBatch { branch, n_lanes } => (2 + branch.n_captured) * *n_lanes,
+            Self::SelectBatch { n_lanes, .. } => 4 * *n_lanes,
             Self::MatMul { r, k, c, .. } => (*r + *c) * *k,
             Self::ConstMatMul { m, c } => m.cols * *c,
             Self::Recurrence { n } => *n + 2,
@@ -266,6 +295,7 @@ impl ArrayMap {
             Self::Hypot | Self::FusedDenseMlp(_) | Self::GaussMarginal(_) => 1,
             Self::CondBranch(br) => br.n_out,
             Self::CondBranchBatch { branch, n_lanes } => branch.n_out * *n_lanes,
+            Self::SelectBatch { n_lanes, .. } => *n_lanes,
             Self::Eigen { n } => *n * (*n + 1),
             Self::MatMul { r, c, .. } => *r * *c,
             Self::ConstMatMul { m, c } => m.rows * *c,
@@ -462,6 +492,25 @@ impl ArrayMap {
                 branch.forward_batch_flat(*n_lanes, x, out, work);
                 true
             }
+            Self::SelectBatch { cmp, n_lanes } => {
+                let n = *n_lanes;
+                let lhs = &x[0..n];
+                let rhs = &x[n..2 * n];
+                let then_v = &x[2 * n..3 * n];
+                let else_v = &x[3 * n..4 * n];
+                for l in 0..n {
+                    let a = lhs[l];
+                    let b = rhs[l];
+                    out[l] = if a.is_nan() || b.is_nan() {
+                        f64::NAN
+                    } else if cmp.eval(a, b) {
+                        then_v[l]
+                    } else {
+                        else_v[l]
+                    };
+                }
+                true
+            }
             Self::Eigen { n } => {
                 let (w, v) = out.split_at_mut(*n);
                 let (full, work) = work.split_at_mut(n * n);
@@ -644,6 +693,29 @@ impl ArrayMap {
             }
             Self::CondBranchBatch { branch, n_lanes } => {
                 branch.vjp_batch_flat(*n_lanes, work, g_out, g_in);
+            }
+            Self::SelectBatch { cmp, n_lanes } => {
+                let n = *n_lanes;
+                let lhs = &x[0..n];
+                let rhs = &x[n..2 * n];
+                let (_, rest) = g_in.split_at_mut(2 * n);
+                let (g_then, g_else) = rest.split_at_mut(n);
+                for l in 0..n {
+                    let g = g_out[l];
+                    if g == 0.0 {
+                        continue;
+                    }
+                    let a = lhs[l];
+                    let b = rhs[l];
+                    if a.is_nan() || b.is_nan() {
+                        g_then[l] += f64::NAN;
+                        g_else[l] += f64::NAN;
+                    } else if cmp.eval(a, b) {
+                        g_then[l] += g;
+                    } else {
+                        g_else[l] += g;
+                    }
+                }
             }
             Self::Eigen { n } => eigen_vjp(*n, out, work, g_out, g_in),
             Self::LowerSelfTranspose { n } => {

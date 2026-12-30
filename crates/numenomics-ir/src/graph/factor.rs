@@ -4,6 +4,7 @@ use super::expr::SlotSource;
 use super::{
     FactorKind, FactorNode, LinearGaussianSpec, MvnPrecSpec, NoiseKind, OffsetKind, PrecisionKind,
 };
+use crate::array_map::CmpOp;
 use crate::error::{IrError, IrResult};
 use crate::scalar::{Dual, Real};
 use crate::wiener::{self, Boundary};
@@ -59,6 +60,7 @@ const fn has_analytic_reverse(kind: &FactorKind) -> bool {
             | FactorKind::Categorical { .. }
             | FactorKind::OrderedLogistic { .. }
             | FactorKind::OrderedProbit { .. }
+            | FactorKind::SelectExpression { .. }
     )
 }
 
@@ -261,6 +263,20 @@ fn analytic_reverse_args(node: &FactorNode, scale: f64, vals: &[f64], adj: &mut 
                     adj[args[k] as usize] -= scale * g_hi;
                 }
                 lp
+            }
+        }
+        FactorKind::SelectExpression { cmp } => {
+            let (av, bv) = (a(0), a(1));
+            if av.is_nan() || bv.is_nan() {
+                adj[args[2] as usize] += f64::NAN;
+                adj[args[3] as usize] += f64::NAN;
+                f64::NAN
+            } else if CmpOp::from(*cmp).eval(av, bv) {
+                adj[args[2] as usize] += scale;
+                a(2)
+            } else {
+                adj[args[3] as usize] += scale;
+                a(3)
             }
         }
         FactorKind::OrderedProbit { k, n_cat } => {
@@ -833,6 +849,7 @@ pub(crate) fn log_density_from_vals<T: Real>(
             ));
         }
         FactorKind::Expression => a(0),
+        FactorKind::SelectExpression { cmp } => T::select_cmp(*cmp, &a(0), &a(1), &a(2), &a(3)),
         FactorKind::GaussianMarginal(_)
         | FactorKind::DiscreteMarginal(_)
         | FactorKind::OrderedPrefixMarginal(_) => {

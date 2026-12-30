@@ -2463,12 +2463,23 @@ model plate_select_1024[N]() {
         plate_bind_elapsed.as_millis() < 2_000,
         "1024-element plate select bind was quadratic: {plate_bind_elapsed:?}"
     );
-    let dbg_str = format!("{plate_post:?}");
-    assert!(
-        dbg_str.contains("n_captured: 1"),
-        "expected O(1) captured slot per CondBranch (n_captured: 1), got: {}",
-        &dbg_str[..dbg_str.len().min(600)]
+    let cd = plate_post
+        .direct_compiled_density()
+        .expect("expected direct CompiledDensity for plate_select_1024");
+    let summary = cd.cond_branch_summary();
+    assert_eq!(
+        summary.scalar_count, 0,
+        "plate_select_1024 must emit 0 scalar CondBranches, got {summary:?}"
     );
+    assert_eq!(
+        summary.batch_count, 0,
+        "plate_select_1024 should lower to ranged SelectBatch with 0 CondBranchBatches, got {summary:?}"
+    );
+    assert!(
+        summary.select_batch_count >= 1 && summary.max_select_lanes >= n,
+        "plate_select_1024 should fuse all {n} lanes into SelectBatch, got {summary:?}"
+    );
+    let dbg_str = format!("{plate_post:?}");
     assert!(
         !dbg_str.contains("n_captured: 1024"),
         "CondBranch must NOT capture all 1024 elements of `x`"
