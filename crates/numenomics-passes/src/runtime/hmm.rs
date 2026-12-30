@@ -195,66 +195,109 @@ fn validate_hmm_params(hmm: &HmmBlock, theta: &[f64]) -> Option<(Vec<f64>, Vec<f
     Some((log_pi, log_trans))
 }
 
+/// Reusable per-thread scratch buffers for zero-allocation steady-state
+/// [`hmm_forward_val_grad`] evaluation (covering both the [`Bundle`] fast path
+/// and the tiny-`sd` log-space fallback).
+#[derive(Debug, Default, Clone)]
+pub(super) struct HmmScratch {
+    args: Vec<f64>,
+    adjoint: Vec<f64>,
+    work: Vec<f64>,
+    log_emit: Vec<f64>,
+    alpha: Vec<f64>,
+    beta: Vec<f64>,
+    state_buf: Vec<f64>,
+}
+
 /// Marginal log-likelihood of the observations. Adds its exact gradient to `g_theta`.
 ///
 /// The sweeps over the transitions are [`Bundle`]'s. Their adjoints are expected counts: of the
 /// initial state, of each transition, and of each state after the first step, the last also
 /// weighted by the residual and its square.
+///
+/// Steady-state evaluations with a warmed [`HmmScratch`] perform zero heap allocations.
 pub(super) fn hmm_forward_val_grad(
     hmm: &HmmBlock,
     theta: &[f64],
     g_theta: &mut [f64],
+    scratch: &mut HmmScratch,
 ) -> Result<f64, Outcome> {
     let states = hmm.state_count;
     let Some(&y0) = hmm.y.first() else {
         return Ok(0.0);
     };
-    let Some((log_pi, log_trans)) = validate_hmm_params(hmm, theta) else {
-        return Err(Outcome::OutsideSupport);
-    };
 
-    // Check whether `1 / sd^2` overflows for any state (`sd < ~7.5e-155`, including `sd = 6e-155`
-    // where `-0.5 / sd^2` is still finite while `1 / sd^2` overflows to `+inf`).
-    // `Bundle` multiplies by `-0.5 / sd^2` and the VJP scales by `1 / sd^2`, which would produce
-    // `inf * 0.0 = NaN` when `y[t] == mu[s]`; fall back to a log-space sweep using `z = (y - mu) / sd`.
-    let can_use_bundle = (0..states).all(|s| {
-        let sd = hmm.sigma.eval(theta, s);
-        (1.0 / (sd * sd)).is_finite()
-    });
-    if !can_use_bundle {
-        return hmm_forward_val_grad_unscaled_sd(hmm, theta, &log_pi, &log_trans, g_theta);
-    }
-
-    // `[initial, transitions, linear, weight, shift]`, as `Bundle` takes them.
-    let mut args = log_pi;
-    args.extend_from_slice(&log_trans);
-    for s in 0..states {
-        args.push(-HALF_LN_2PI - hmm.sigma.eval(theta, s).ln());
-    }
-    for s in 0..states {
-        let sd = hmm.sigma.eval(theta, s);
-        args.push(-0.5 / (sd * sd));
-    }
-    for s in 0..states {
-        args.push(-theta[hmm.mu_offset + s]);
-    }
+    // Layout for `Bundle`: `[initial (S), transitions (S*S), linear (S), weight (S), shift (S)]`.
     let emission = states * (1 + states);
+    let n_args = emission + 3 * states;
+    if scratch.args.len() < n_args {
+        scratch.args.resize(n_args, 0.0);
+    }
+    let args = &mut scratch.args[..n_args];
+    for s in 0..states {
+        let prob = theta[hmm.pi_offset + s];
+        if prob <= 0.0 || !prob.is_finite() {
+            return Err(Outcome::OutsideSupport);
+        }
+        args[s] = prob.ln();
+    }
+    for entry in 0..(states * states) {
+        let prob = theta[hmm.trans_offset + entry];
+        if prob <= 0.0 || !prob.is_finite() {
+            return Err(Outcome::OutsideSupport);
+        }
+        args[states + entry] = prob.ln();
+    }
+    let mut can_use_bundle = true;
+    for s in 0..states {
+        let sd = hmm.sigma.eval(theta, s);
+        if sd <= 0.0 || !sd.is_finite() || !(1.0 / sd).is_finite() {
+            return Err(Outcome::OutsideSupport);
+        }
+        // Check whether `1 / sd^2` overflows for any state (`sd < ~7.5e-155`, including
+        // `sd = 6e-155` where `-0.5 / sd^2` is still finite while `1 / sd^2` overflows to `+inf`).
+        // `Bundle` multiplies by `-0.5 / sd^2` and the VJP scales by `1 / sd^2`, which would
+        // produce `inf * 0.0 = NaN` when `y[t] == mu[s]`; fall back to a log-space sweep using
+        // `z = (y - mu) / sd`.
+        if !(1.0 / (sd * sd)).is_finite() {
+            can_use_bundle = false;
+        }
+    }
+    if !can_use_bundle {
+        return hmm_forward_val_grad_unscaled_sd(hmm, theta, scratch, g_theta);
+    }
+
     let (linear, weight, shift) = (emission, emission + states, emission + 2 * states);
     for s in 0..states {
         let sd = hmm.sigma.eval(theta, s);
-        let z = (y0 + args[shift + s]) / sd;
-        args[s] += args[linear + s] - 0.5 * z * z;
+        let lin = -HALF_LN_2PI - sd.ln();
+        let sh = -theta[hmm.mu_offset + s];
+        args[linear + s] = lin;
+        args[weight + s] = -0.5 / (sd * sd);
+        args[shift + s] = sh;
+        let z = (y0 + sh) / sd;
+        args[s] += lin - 0.5 * z * z;
     }
 
-    let mut adjoint = vec![0.0_f64; args.len()];
+    if scratch.adjoint.len() < n_args {
+        scratch.adjoint.resize(n_args, 0.0);
+    }
+    let adjoint = &mut scratch.adjoint[..n_args];
+    adjoint.fill(0.0);
+    let args = &scratch.args[..n_args];
+
     let log_z = if let Some(sweeps) = &hmm.sweeps {
+        let n_work = sweeps.n_work();
+        if scratch.work.len() < n_work {
+            scratch.work.resize(n_work, 0.0);
+        }
+        let work = &mut scratch.work[..n_work];
         let mut out = [0.0];
-        let mut work = vec![0.0; sweeps.n_work()];
-        sweeps.forward(&args, &mut out, &mut work);
+        sweeps.forward(args, &mut out, work);
         if !out[0].is_finite() {
             return Err(Outcome::OutsideSupport);
         }
-        sweeps.vjp(&args, &mut work, &[1.0], &mut adjoint);
+        sweeps.vjp(args, work, &[1.0], adjoint);
         out[0]
     } else {
         let log_z = log_sum_exp(&args[..states]);
@@ -293,13 +336,28 @@ pub(super) fn hmm_forward_val_grad(
 fn hmm_forward_val_grad_unscaled_sd(
     hmm: &HmmBlock,
     theta: &[f64],
-    log_pi: &[f64],
-    log_trans: &[f64],
+    scratch: &mut HmmScratch,
     g_theta: &mut [f64],
 ) -> Result<f64, Outcome> {
     let time_len = hmm.time_len;
     let states = hmm.state_count;
-    let mut log_emit = vec![0.0_f64; time_len * states];
+    let emission = states * (1 + states);
+    let ts = time_len * states;
+    let HmmScratch {
+        args,
+        log_emit,
+        alpha,
+        beta,
+        state_buf,
+        ..
+    } = scratch;
+    let log_pi = &args[..states];
+    let log_trans = &args[states..emission];
+
+    if log_emit.len() < ts {
+        log_emit.resize(ts, 0.0);
+    }
+    let log_emit = &mut log_emit[..ts];
     for t in 0..time_len {
         let yt = hmm.y[t];
         for s in 0..states {
@@ -310,17 +368,24 @@ fn hmm_forward_val_grad_unscaled_sd(
         }
     }
 
-    let mut alpha = vec![f64::NEG_INFINITY; time_len * states];
+    if alpha.len() < ts {
+        alpha.resize(ts, f64::NEG_INFINITY);
+    }
+    let alpha = &mut alpha[..ts];
+    alpha.fill(f64::NEG_INFINITY);
     for s in 0..states {
         alpha[s] = log_pi[s] + log_emit[s];
     }
-    let mut scratch = vec![0.0_f64; states];
+    if state_buf.len() < states {
+        state_buf.resize(states, 0.0);
+    }
+    let state_buf = &mut state_buf[..states];
     for t in 1..time_len {
         for next in 0..states {
             for prev in 0..states {
-                scratch[prev] = alpha[(t - 1) * states + prev] + log_trans[prev * states + next];
+                state_buf[prev] = alpha[(t - 1) * states + prev] + log_trans[prev * states + next];
             }
-            alpha[t * states + next] = log_sum_exp(&scratch) + log_emit[t * states + next];
+            alpha[t * states + next] = log_sum_exp(state_buf) + log_emit[t * states + next];
         }
     }
     let log_z = log_sum_exp(&alpha[(time_len - 1) * states..time_len * states]);
@@ -328,15 +393,19 @@ fn hmm_forward_val_grad_unscaled_sd(
         return Err(Outcome::OutsideSupport);
     }
 
-    let mut beta = vec![0.0_f64; time_len * states];
+    if beta.len() < ts {
+        beta.resize(ts, 0.0);
+    }
+    let beta = &mut beta[..ts];
+    beta.fill(0.0);
     for t in (0..time_len.saturating_sub(1)).rev() {
         for prev in 0..states {
             for next in 0..states {
-                scratch[next] = log_trans[prev * states + next]
+                state_buf[next] = log_trans[prev * states + next]
                     + log_emit[(t + 1) * states + next]
                     + beta[(t + 1) * states + next];
             }
-            beta[t * states + prev] = log_sum_exp(&scratch);
+            beta[t * states + prev] = log_sum_exp(state_buf);
         }
     }
 
@@ -704,7 +773,8 @@ mod tests {
         for y in [vec![1e200], vec![1e200, 1e200]] {
             let hmm = make_hmm_block(y);
             let mut g_theta = vec![0.0_f64; theta.len()];
-            let res = hmm_forward_val_grad(&hmm, &theta, &mut g_theta);
+            let mut scratch = HmmScratch::default();
+            let res = hmm_forward_val_grad(&hmm, &theta, &mut g_theta, &mut scratch);
             assert!(
                 matches!(res, Err(Outcome::OutsideSupport)),
                 "T={} zero-density HMM must return OutsideSupport, got {res:?}",

@@ -1103,4 +1103,73 @@ model sir_data_dom[seq Time, seq State = 3, seq Param = 3](
         Outcome::OutsideSupport
     );
     assert_eq!(g_sd, [0.0]);
+
+    // 5. Value-only path (`eval_value` -> `GRAD = false` -> `Rk45::solve_value_only`) preserves
+    //    exact `OutsideSupport` domain-violation parity AND matches `eval_value_grad` on interior
+    //    points within ODE solver tolerance across SIR and 1D/2D Michaelis-Menten.
+    let mut scratch = numenomics_passes::ReducedScratch::default();
+    for bad_n in [0.0, -5.0] {
+        assert_eq!(
+            p_sir.eval_value(&[1.5, 0.4, bad_n], &mut scratch),
+            Outcome::OutsideSupport,
+            "SIR value-only N={bad_n} must return OutsideSupport"
+        );
+    }
+    let mut g_sir_val = [0.0; 3];
+    let Outcome::Finite(lp_sir_g) =
+        p_sir.eval_value_grad(&[1.5, 0.4, 100.0], &mut g_sir_val, &mut scratch)
+    else {
+        panic!("SIR interior value_grad finite");
+    };
+    let Outcome::Finite(lp_sir_v) = p_sir.eval_value(&[1.5, 0.4, 100.0], &mut scratch) else {
+        panic!("SIR interior value-only finite");
+    };
+    assert!(
+        (lp_sir_v - lp_sir_g).abs() < 1e-6 * (1.0 + lp_sir_g.abs()),
+        "SIR value-only vs value_grad parity: {lp_sir_v:.12} vs {lp_sir_g:.12}"
+    );
+
+    for bad_km in [-1.0, -2.5] {
+        assert_eq!(
+            p_mm2.eval_value(&[1.2, bad_km, 2.5], &mut scratch),
+            Outcome::OutsideSupport,
+            "2-state MM value-only K_m={bad_km} must return OutsideSupport"
+        );
+        assert_eq!(
+            p_mm1.eval_value(&[1.2, bad_km, 2.5, 10.0], &mut scratch),
+            Outcome::OutsideSupport,
+            "1-state MM value-only K_m={bad_km} must return OutsideSupport"
+        );
+    }
+    let mut g_mm2_val = [0.0; 3];
+    let Outcome::Finite(lp_mm2_g) =
+        p_mm2.eval_value_grad(&[1.2, 5.0, 2.5], &mut g_mm2_val, &mut scratch)
+    else {
+        panic!("2-state MM interior value_grad finite");
+    };
+    let Outcome::Finite(lp_mm2_v) = p_mm2.eval_value(&[1.2, 5.0, 2.5], &mut scratch) else {
+        panic!("2-state MM interior value-only finite");
+    };
+    assert!(
+        (lp_mm2_v - lp_mm2_g).abs() < 1e-6 * (1.0 + lp_mm2_g.abs()),
+        "2-state MM value-only vs value_grad parity: {lp_mm2_v:.12} vs {lp_mm2_g:.12}"
+    );
+    let mut g_mm1_val = [0.0; 4];
+    let Outcome::Finite(lp_mm1_g) =
+        p_mm1.eval_value_grad(&[1.2, 5.0, 2.5, 10.0], &mut g_mm1_val, &mut scratch)
+    else {
+        panic!("1-state MM interior value_grad finite");
+    };
+    let Outcome::Finite(lp_mm1_v) = p_mm1.eval_value(&[1.2, 5.0, 2.5, 10.0], &mut scratch) else {
+        panic!("1-state MM interior value-only finite");
+    };
+    assert!(
+        (lp_mm1_v - lp_mm1_g).abs() < 1e-6 * (1.0 + lp_mm1_g.abs()),
+        "1-state MM value-only vs value_grad parity: {lp_mm1_v:.12} vs {lp_mm1_g:.12}"
+    );
+    assert_eq!(
+        p_sd.eval_value(&[0.0], &mut scratch),
+        Outcome::OutsideSupport,
+        "data-constant SIR value-only must return OutsideSupport"
+    );
 }

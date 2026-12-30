@@ -271,44 +271,56 @@ pub(crate) fn normal_lcdf_one<const FMA: bool>(x: f64) -> f64 {
 
 #[inline(always)]
 fn erfc_loop<const FMA: bool>(x: &[f64], out: &mut [f64]) {
-    for (o, &xi) in out.iter_mut().zip(x) {
-        *o = erfc_one::<FMA>(xi);
+    let n = out.len().min(x.len());
+    let (x, out) = (&x[..n], &mut out[..n]);
+    for i in 0..n {
+        out[i] = erfc_one::<FMA>(x[i]);
     }
 }
 
 #[inline(always)]
 fn erf_loop<const FMA: bool>(x: &[f64], out: &mut [f64]) {
-    for (o, &xi) in out.iter_mut().zip(x) {
-        *o = erf_one::<FMA>(xi);
+    let n = out.len().min(x.len());
+    let (x, out) = (&x[..n], &mut out[..n]);
+    for i in 0..n {
+        out[i] = erf_one::<FMA>(x[i]);
     }
 }
 
 #[inline(always)]
 fn normal_lcdf_loop<const FMA: bool>(x: &[f64], out: &mut [f64]) {
-    for (o, &xi) in out.iter_mut().zip(x) {
-        *o = normal_lcdf_one::<FMA>(xi);
+    let n = out.len().min(x.len());
+    let (x, out) = (&x[..n], &mut out[..n]);
+    for i in 0..n {
+        out[i] = normal_lcdf_one::<FMA>(x[i]);
     }
 }
 
 #[inline(always)]
 fn normal_lccdf_loop<const FMA: bool>(x: &[f64], out: &mut [f64]) {
-    for (o, &xi) in out.iter_mut().zip(x) {
-        *o = normal_lcdf_one::<FMA>(-xi);
+    let n = out.len().min(x.len());
+    let (x, out) = (&x[..n], &mut out[..n]);
+    for i in 0..n {
+        out[i] = normal_lcdf_one::<FMA>(-x[i]);
     }
 }
 
 /// `d/dx ln Phi(x) = phi(x) / Phi(x)` given `vi = ln Phi(x)`.
 #[inline(always)]
 fn add_normal_lcdf_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64], out: &[f64]) {
-    for (((d, &gi), &xi), &vi) in dst.iter_mut().zip(g).zip(x).zip(out) {
+    let n = dst.len().min(g.len()).min(x.len()).min(out.len());
+    let (dst, g, x, out) = (&mut dst[..n], &g[..n], &x[..n], &out[..n]);
+    for i in 0..n {
+        let gi = g[i];
         if gi != 0.0 {
+            let xi = x[i];
             let r = if xi < -1e4 {
                 -xi - 1.0 / xi
             } else {
-                let arg = madd::<FMA>(-0.5 * xi, xi, -HALF_LN_2PI - vi);
+                let arg = madd::<FMA>(-0.5 * xi, xi, -HALF_LN_2PI - out[i]);
                 exp_one::<FMA>(arg)
             };
-            *d = madd::<FMA>(gi, r, *d);
+            dst[i] = madd::<FMA>(gi, r, dst[i]);
         }
     }
 }
@@ -316,32 +328,147 @@ fn add_normal_lcdf_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f
 /// `d/dx ln(1 - Phi(x)) = -phi(x) / (1 - Phi(x))` given `vi = ln(1 - Phi(x))`.
 #[inline(always)]
 fn add_normal_lccdf_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64], out: &[f64]) {
-    for (((d, &gi), &xi), &vi) in dst.iter_mut().zip(g).zip(x).zip(out) {
+    let n = dst.len().min(g.len()).min(x.len()).min(out.len());
+    let (dst, g, x, out) = (&mut dst[..n], &g[..n], &x[..n], &out[..n]);
+    for i in 0..n {
+        let gi = g[i];
         if gi != 0.0 {
+            let xi = x[i];
             let r = if xi > 1e4 {
                 xi + 1.0 / xi
             } else {
-                let arg = madd::<FMA>(-0.5 * xi, xi, -HALF_LN_2PI - vi);
+                let arg = madd::<FMA>(-0.5 * xi, xi, -HALF_LN_2PI - out[i]);
                 exp_one::<FMA>(arg)
             };
-            *d = madd::<FMA>(-gi, r, *d);
+            dst[i] = madd::<FMA>(-gi, r, dst[i]);
         }
     }
 }
 
 #[inline(always)]
 fn add_erf_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]) {
-    for ((d, &gi), &xi) in dst.iter_mut().zip(g).zip(x) {
+    let n = dst.len().min(g.len()).min(x.len());
+    let (dst, g, x) = (&mut dst[..n], &g[..n], &x[..n]);
+    for i in 0..n {
+        let gi = g[i];
         if gi != 0.0 {
+            let xi = x[i];
             let deriv = core::f64::consts::FRAC_2_SQRT_PI * exp_one::<FMA>(-(xi * xi));
-            *d = madd::<FMA>(gi, deriv, *d);
+            dst[i] = madd::<FMA>(gi, deriv, dst[i]);
+        }
+    }
+}
+
+/// Stirling correction `ln Gamma(z) - [(z - 1/2) ln z - z + ln(2 pi) / 2]` for `z >= 10`.
+#[inline(always)]
+fn stirling_tail_one<const FMA: bool>(z: f64) -> f64 {
+    let r = 1.0 / z;
+    let r2 = r * r;
+    let mut p = madd::<FMA>(r2, 1.0 / 156.0, -691.0 / 360_360.0);
+    p = madd::<FMA>(r2, p, 1.0 / 1188.0);
+    p = madd::<FMA>(r2, p, -1.0 / 1680.0);
+    p = madd::<FMA>(r2, p, 1.0 / 1260.0);
+    p = madd::<FMA>(r2, p, -1.0 / 360.0);
+    p = madd::<FMA>(r2, p, 1.0 / 12.0);
+    r * p
+}
+
+#[cold]
+#[inline(never)]
+fn lgamma_cold_fallback(x: f64) -> f64 {
+    crate::special::lgamma(x)
+}
+
+/// Fast `ln |Gamma(x)|` using `ln_one::<FMA>` and FMA Stirling series for `x >= 0.5`.
+#[inline(always)]
+fn lgamma_one<const FMA: bool>(x: f64) -> f64 {
+    if !(0.5..f64::INFINITY).contains(&x) {
+        return lgamma_cold_fallback(x);
+    }
+    if (x - 1.0).abs() == 0.0 || (x - 2.0).abs() == 0.0 {
+        return 0.0;
+    }
+    let mut z = x;
+    let mut product = 1.0;
+    while z < 10.0 {
+        product *= z;
+        z += 1.0;
+    }
+    let shift = if (product - 1.0).abs() == 0.0 {
+        0.0
+    } else {
+        ln_one::<FMA>(product)
+    };
+    madd::<FMA>(z - 0.5, ln_one::<FMA>(z) - 1.0, HALF_LN_2PI - 0.5) + stirling_tail_one::<FMA>(z)
+        - shift
+}
+
+/// Fast `digamma(x) = d/dx ln Gamma(x)` for `x > 0` using `ln_one::<FMA>` and a single
+/// division + FMA Horner series in `1 / z^2` (`B_{2k} / (2k)` for `k = 1..=8`).
+#[inline(always)]
+pub(crate) fn digamma_one<const FMA: bool>(x: f64) -> f64 {
+    // Coefficients `B_{2k} / (2k)` for `k = 1..=8`.
+    const C1: f64 = 1.0 / 12.0;
+    const C2: f64 = -1.0 / 120.0;
+    const C3: f64 = 1.0 / 252.0;
+    const C4: f64 = -1.0 / 240.0;
+    const C5: f64 = 1.0 / 132.0;
+    const C6: f64 = -691.0 / 32_760.0;
+    const C7: f64 = 1.0 / 12.0;
+    const C8: f64 = -3617.0 / 8160.0;
+
+    if x.is_nan() || x <= 0.0 {
+        return f64::NAN;
+    }
+    if x == f64::INFINITY {
+        return f64::INFINITY;
+    }
+    let mut z = x;
+    let mut acc = 0.0;
+    while z < 16.0 {
+        acc -= 1.0 / z;
+        z += 1.0;
+    }
+    let inv_z = 1.0 / z;
+    let r2 = inv_z * inv_z;
+    let mut p = madd::<FMA>(r2, C8, C7);
+    p = madd::<FMA>(r2, p, C6);
+    p = madd::<FMA>(r2, p, C5);
+    p = madd::<FMA>(r2, p, C4);
+    p = madd::<FMA>(r2, p, C3);
+    p = madd::<FMA>(r2, p, C2);
+    p = madd::<FMA>(r2, p, C1);
+    let asym = madd::<FMA>(-r2, p, madd::<FMA>(-0.5, inv_z, ln_one::<FMA>(z)));
+    asym + acc
+}
+
+#[inline(always)]
+fn lgamma_loop<const FMA: bool>(x: &[f64], out: &mut [f64]) {
+    let n = out.len().min(x.len());
+    let (x, out) = (&x[..n], &mut out[..n]);
+    for i in 0..n {
+        out[i] = lgamma_one::<FMA>(x[i]);
+    }
+}
+
+#[inline(always)]
+fn add_lgamma_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]) {
+    let n = dst.len().min(g.len()).min(x.len());
+    let (dst, g, x) = (&mut dst[..n], &g[..n], &x[..n]);
+    for i in 0..n {
+        let gi = g[i];
+        if gi != 0.0 {
+            dst[i] = madd::<FMA>(gi, digamma_one::<FMA>(x[i]), dst[i]);
         }
     }
 }
 
 #[inline(always)]
 fn add_abs_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]) {
-    for ((d, &gi), &xi) in dst.iter_mut().zip(g).zip(x) {
+    let n = dst.len().min(g.len()).min(x.len());
+    let (dst, g, x) = (&mut dst[..n], &g[..n], &x[..n]);
+    for i in 0..n {
+        let xi = x[i];
         let sign = if xi > 0.0 {
             1.0
         } else if xi < 0.0 {
@@ -351,7 +478,7 @@ fn add_abs_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]) {
         } else {
             f64::NAN
         };
-        *d = madd::<FMA>(gi, sign, *d);
+        dst[i] = madd::<FMA>(g[i], sign, dst[i]);
     }
 }
 
@@ -367,8 +494,10 @@ fn hypot_one<const FMA: bool>(a: f64, b: f64) -> f64 {
 
 #[inline(always)]
 fn hypot_loop<const FMA: bool>(a: &[f64], b: &[f64], out: &mut [f64]) {
-    for ((o, &ai), &bi) in out.iter_mut().zip(a).zip(b) {
-        *o = hypot_one::<FMA>(ai, bi);
+    let n = out.len().min(a.len()).min(b.len());
+    let (a, b, out) = (&a[..n], &b[..n], &mut out[..n]);
+    for i in 0..n {
+        out[i] = hypot_one::<FMA>(a[i], b[i]);
     }
 }
 
@@ -381,14 +510,33 @@ fn hypot_grad_loop<const FMA: bool>(
     ga: &mut [f64],
     gb: &mut [f64],
 ) {
-    for (((((&ai, &bi), &oi), &gi), da), db) in a.iter().zip(b).zip(out).zip(g).zip(ga).zip(gb) {
+    let n = a
+        .len()
+        .min(b.len())
+        .min(out.len())
+        .min(g.len())
+        .min(ga.len())
+        .min(gb.len());
+    let (a, b, out, g, ga, gb) = (
+        &a[..n],
+        &b[..n],
+        &out[..n],
+        &g[..n],
+        &mut ga[..n],
+        &mut gb[..n],
+    );
+    for i in 0..n {
+        let gi = g[i];
         if gi == 0.0 {
             continue;
         }
+        let ai = a[i];
+        let bi = b[i];
+        let oi = out[i];
         if oi > 1e-150 && oi < 1e150 {
             let s = gi / oi;
-            *da = madd::<FMA>(s, ai, *da);
-            *db = madd::<FMA>(s, bi, *db);
+            ga[i] = madd::<FMA>(s, ai, ga[i]);
+            gb[i] = madd::<FMA>(s, bi, gb[i]);
         } else {
             let m = fmax_nan(ai.abs(), bi.abs());
             if m == 0.0 {
@@ -397,11 +545,11 @@ fn hypot_grad_loop<const FMA: bool>(
             if m.is_finite() {
                 let (sa, sb) = (ai / m, bi / m);
                 let sh = sa.hypot(sb);
-                *da = madd::<FMA>(gi, sa / sh, *da);
-                *db = madd::<FMA>(gi, sb / sh, *db);
+                ga[i] = madd::<FMA>(gi, sa / sh, ga[i]);
+                gb[i] = madd::<FMA>(gi, sb / sh, gb[i]);
             } else {
-                *da += f64::NAN;
-                *db += f64::NAN;
+                ga[i] += f64::NAN;
+                gb[i] += f64::NAN;
             }
         }
     }
@@ -444,15 +592,19 @@ pub(crate) fn ln_one<const FMA: bool>(x: f64) -> f64 {
 
 #[inline(always)]
 fn ln_loop<const FMA: bool>(x: &[f64], out: &mut [f64]) {
-    for (o, &xi) in out.iter_mut().zip(x) {
-        *o = ln_one::<FMA>(xi);
+    let n = out.len().min(x.len());
+    let (x, out) = (&x[..n], &mut out[..n]);
+    for i in 0..n {
+        out[i] = ln_one::<FMA>(x[i]);
     }
 }
 
 #[inline(always)]
 pub(crate) fn exp_loop<const FMA: bool>(x: &[f64], out: &mut [f64]) {
-    for (o, &xi) in out.iter_mut().zip(x) {
-        *o = exp_one::<FMA>(xi);
+    let n = out.len().min(x.len());
+    let (x, out) = (&x[..n], &mut out[..n]);
+    for i in 0..n {
+        out[i] = exp_one::<FMA>(x[i]);
     }
 }
 
@@ -514,63 +666,85 @@ fn tanh_one<const FMA: bool>(x: f64) -> f64 {
 
 #[inline(always)]
 fn tanh_loop<const FMA: bool>(x: &[f64], out: &mut [f64]) {
-    for (o, &xi) in out.iter_mut().zip(x) {
-        *o = tanh_one::<FMA>(xi);
+    let n = out.len().min(x.len());
+    let (x, out) = (&x[..n], &mut out[..n]);
+    for i in 0..n {
+        out[i] = tanh_one::<FMA>(x[i]);
     }
 }
 
 #[inline(always)]
 fn add_tanh_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], out: &[f64]) {
-    for ((d, &gi), &ti) in dst.iter_mut().zip(g).zip(out) {
+    let n = dst.len().min(g.len()).min(out.len());
+    let (dst, g, out) = (&mut dst[..n], &g[..n], &out[..n]);
+    for i in 0..n {
+        let ti = out[i];
         let deriv = madd::<FMA>(-ti, ti, 1.0);
-        *d = madd::<FMA>(gi, deriv, *d);
+        dst[i] = madd::<FMA>(g[i], deriv, dst[i]);
     }
 }
 
 #[inline(always)]
 fn add_square_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]) {
-    for ((d, &gi), &xi) in dst.iter_mut().zip(g).zip(x) {
-        *d = madd::<FMA>(gi, xi + xi, *d);
+    let n = dst.len().min(g.len()).min(x.len());
+    let (dst, g, x) = (&mut dst[..n], &g[..n], &x[..n]);
+    for i in 0..n {
+        let xi = x[i];
+        dst[i] = madd::<FMA>(g[i], xi + xi, dst[i]);
     }
 }
 
 #[inline(always)]
 fn add_ln_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]) {
-    for ((d, &gi), &xi) in dst.iter_mut().zip(g).zip(x) {
-        let term = if gi == 0.0 { 0.0 } else { gi / xi };
-        *d += term;
+    let n = dst.len().min(g.len()).min(x.len());
+    let (dst, g, x) = (&mut dst[..n], &g[..n], &x[..n]);
+    for i in 0..n {
+        let gi = g[i];
+        let term = if gi == 0.0 { 0.0 } else { gi / x[i] };
+        dst[i] += term;
     }
 }
 
 #[inline(always)]
 fn add_recip_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], out: &[f64]) {
-    for ((d, &gi), &vi) in dst.iter_mut().zip(g).zip(out) {
+    let n = dst.len().min(g.len()).min(out.len());
+    let (dst, g, out) = (&mut dst[..n], &g[..n], &out[..n]);
+    for i in 0..n {
+        let gi = g[i];
+        let vi = out[i];
         let sq = vi * vi;
         let term = if gi == 0.0 { 0.0 } else { -(gi * sq) };
-        *d += term;
+        dst[i] += term;
     }
 }
 
 #[inline(always)]
 fn add_sqrt_grad_loop<const FMA: bool>(dst: &mut [f64], g: &[f64], out: &[f64]) {
-    for ((d, &gi), &vi) in dst.iter_mut().zip(g).zip(out) {
+    let n = dst.len().min(g.len()).min(out.len());
+    let (dst, g, out) = (&mut dst[..n], &g[..n], &out[..n]);
+    for i in 0..n {
+        let gi = g[i];
+        let vi = out[i];
         let term = if gi == 0.0 || (vi == 0.0 && !gi.is_nan()) {
             0.0
         } else {
             (0.5 * gi) / vi
         };
-        *d += term;
+        dst[i] += term;
     }
 }
 
 #[inline(always)]
 fn sigmoid_loop<const FMA: bool>(x: &[f64], out: &mut [f64], deriv: &mut [f64]) {
-    for ((o, d), &xi) in out.iter_mut().zip(deriv).zip(x) {
+    let n = x.len().min(out.len()).min(deriv.len());
+    let (x, out, deriv) = (&x[..n], &mut out[..n], &mut deriv[..n]);
+    for i in 0..n {
+        let xi = x[i];
         let e = exp_one::<FMA>(-xi.abs());
         let inv = 1.0 / (1.0 + e);
         let e_inv = e * inv;
-        *o = if xi > 0.0 { inv } else { e_inv };
-        *d = e_inv * inv;
+        out[i] = if xi > 0.0 { inv } else { e_inv };
+        deriv[i] = e_inv * inv;
     }
 }
 
@@ -579,18 +753,25 @@ fn sigmoid_loop<const FMA: bool>(x: &[f64], out: &mut [f64], deriv: &mut [f64]) 
 #[inline(always)]
 fn softplus_loop<const FMA: bool>(x: &[f64], out: &mut [f64], sigmoid: &mut [f64]) {
     const BLOCK: usize = 256;
-    let blocks = out.chunks_mut(BLOCK).zip(sigmoid.chunks_mut(BLOCK));
-    for ((out, sigmoid), x) in blocks.zip(x.chunks(BLOCK)) {
-        for (e, &xi) in sigmoid.iter_mut().zip(x) {
-            *e = exp_one::<FMA>(-xi.abs());
+    let n = x.len().min(out.len()).min(sigmoid.len());
+    let mut off = 0_usize;
+    while off < n {
+        let len = (n - off).min(BLOCK);
+        let xb = &x[off..off + len];
+        let ob = &mut out[off..off + len];
+        let sb = &mut sigmoid[off..off + len];
+        for i in 0..len {
+            sb[i] = exp_one::<FMA>(-xb[i].abs());
         }
-        for ((o, s), &xi) in out.iter_mut().zip(sigmoid).zip(x) {
-            let e = *s;
+        for i in 0..len {
+            let xi = xb[i];
+            let e = sb[i];
             let tail = ln_1p_unit::<FMA>(e);
             let inv = 1.0 / (1.0 + e);
-            *o = if xi > 0.0 { xi + tail } else { tail };
-            *s = if xi > 0.0 { inv } else { e * inv };
+            ob[i] = if xi > 0.0 { xi + tail } else { tail };
+            sb[i] = if xi > 0.0 { inv } else { e * inv };
         }
+        off += len;
     }
 }
 
@@ -602,7 +783,16 @@ fn log_add_exp_loop<const FMA: bool>(
     da: &mut [f64],
     db: &mut [f64],
 ) {
-    for ((((o, da), db), &ai), &bi) in out.iter_mut().zip(da).zip(db).zip(a).zip(b) {
+    let n = a
+        .len()
+        .min(b.len())
+        .min(out.len())
+        .min(da.len())
+        .min(db.len());
+    let (a, b, out, da, db) = (&a[..n], &b[..n], &mut out[..n], &mut da[..n], &mut db[..n]);
+    for i in 0..n {
+        let ai = a[i];
+        let bi = b[i];
         let a_wins = ai > bi;
         let hi = if a_wins { ai } else { bi };
         let lo = if a_wins { bi } else { ai };
@@ -617,13 +807,13 @@ fn log_add_exp_loop<const FMA: bool>(
         let sum = hi + ln_1p_unit::<FMA>(e);
         // Covers `lo = hi = +inf`, where `lo - hi` is NaN while `log_add_exp(+inf, +inf) = +inf`
         // (and its partials `da, db` remain NaN, matching scalar IR).
-        *o = if hi == f64::INFINITY && lo == f64::INFINITY {
+        out[i] = if hi == f64::INFINITY && lo == f64::INFINITY {
             f64::INFINITY
         } else {
             sum
         };
-        *da = if a_wins { inv } else { e * inv };
-        *db = if a_wins { e * inv } else { inv };
+        da[i] = if a_wins { inv } else { e * inv };
+        db[i] = if a_wins { e * inv } else { inv };
     }
 }
 
@@ -692,6 +882,7 @@ pub fn exp(x: &[f64], out: &mut [f64]) {
     any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
 ))]
 #[target_feature(enable = "avx2,fma")]
+#[inline]
 #[allow(clippy::too_many_lines, clippy::similar_names)]
 unsafe fn exp_avx2(x: *const f64, out: *mut f64, n: usize) {
     use core::arch::x86_64::{
@@ -884,7 +1075,7 @@ pub fn normal_lcdf(x: &[f64], out: &mut [f64]) {
     if x.len() >= 8 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
     {
         // SAFETY: Runtime check confirmed AVX2 + FMA; `x` and `out` have equal length.
-        unsafe { normal_lcdf_avx2(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+        unsafe { normal_lcdf_avx2::<false>(x.as_ptr(), out.as_mut_ptr(), x.len()) };
         return;
     }
     #[cfg(target_arch = "x86_64")]
@@ -902,10 +1093,33 @@ pub fn normal_lcdf(x: &[f64], out: &mut [f64]) {
     normal_lcdf_loop::<false>(x, out);
 }
 
-dispatch!(
-    /// `out[i] = ln(1 - Phi(x[i])) = ln Phi(-x[i])`.
-    normal_lccdf, normal_lccdf_loop, (x: &[f64], out: &mut [f64])
-);
+/// `out[i] = ln(1 - Phi(x[i])) = ln Phi(-x[i])`, accurate to `< 1e-13` relative error.
+///
+/// # Panics
+/// Panics if the slices differ in length.
+pub fn normal_lccdf(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if x.len() >= 8 && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+    {
+        // SAFETY: Runtime check confirmed AVX2 + FMA; `x` and `out` have equal length.
+        unsafe { normal_lcdf_avx2::<true>(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2,fma")]
+        fn wide(x: &[f64], out: &mut [f64]) {
+            normal_lccdf_loop::<true>(x, out);
+        }
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA were just detected on this CPU.
+            unsafe { wide(x, out) };
+            return;
+        }
+    }
+    normal_lccdf_loop::<false>(x, out);
+}
 dispatch!(
     /// `dst[i] += g[i] * phi(x[i]) / Phi(x[i])`, given `out[i] = ln Phi(x[i])`.
     add_normal_lcdf_grad, add_normal_lcdf_grad_loop,
@@ -969,6 +1183,7 @@ dispatch!(
 /// magnitudes, infinities, or NaNs falls back elementwise to [`hypot_one`].
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[target_feature(enable = "avx2,fma")]
+#[inline]
 unsafe fn hypot_avx2(a: *const f64, b: *const f64, out: *mut f64, n: usize) {
     use core::arch::x86_64::{
         _CMP_EQ_OQ, _CMP_GE_OQ, _CMP_LE_OQ, _CMP_UNORD_Q, _mm256_and_pd, _mm256_blendv_pd,
@@ -1049,15 +1264,16 @@ unsafe fn hypot_avx2(a: *const f64, b: *const f64, out: *mut f64, n: usize) {
 /// lane outside `|x| < 5.656` or non-finite falls back elementwise to [`normal_lcdf_one`].
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[target_feature(enable = "avx2,fma")]
+#[inline]
 #[allow(clippy::too_many_lines, clippy::similar_names)]
-unsafe fn normal_lcdf_avx2(x: *const f64, out: *mut f64, n: usize) {
+unsafe fn normal_lcdf_avx2<const NEG: bool>(x: *const f64, out: *mut f64, n: usize) {
     use core::arch::x86_64::{
         __m256d, _CMP_GE_OQ, _CMP_GT_OQ, _CMP_LT_OQ, _mm256_add_epi64, _mm256_add_pd,
         _mm256_and_pd, _mm256_and_si256, _mm256_blendv_pd, _mm256_castpd_si256,
         _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_div_pd, _mm256_fmadd_pd, _mm256_fmsub_pd,
         _mm256_fnmadd_pd, _mm256_loadu_pd, _mm256_movemask_pd, _mm256_mul_pd, _mm256_or_si256,
         _mm256_set1_epi64x, _mm256_set1_pd, _mm256_slli_epi64, _mm256_srli_epi64, _mm256_storeu_pd,
-        _mm256_sub_epi64, _mm256_sub_pd,
+        _mm256_sub_epi64, _mm256_sub_pd, _mm256_xor_pd,
     };
 
     #[target_feature(enable = "avx2,fma")]
@@ -1151,6 +1367,7 @@ unsafe fn normal_lcdf_avx2(x: *const f64, out: *mut f64, n: usize) {
     }
 
     let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFF_FFFF_FFFF_FFFF_u64.cast_signed()));
+    let sign_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(i64::MIN));
     let inv_sqrt2 = _mm256_set1_pd(core::f64::consts::FRAC_1_SQRT_2);
     let four = _mm256_set1_pd(4.0);
     let zero = _mm256_set1_pd(0.0);
@@ -1186,8 +1403,12 @@ unsafe fn normal_lcdf_avx2(x: *const f64, out: *mut f64, n: usize) {
     while i + 8 <= n {
         // SAFETY: `i + 8 <= n`, so loads/stores at `i..i+8` are in bounds.
         unsafe {
-            let x0 = _mm256_loadu_pd(x.add(i));
-            let x1 = _mm256_loadu_pd(x.add(i + 4));
+            let mut x0 = _mm256_loadu_pd(x.add(i));
+            let mut x1 = _mm256_loadu_pd(x.add(i + 4));
+            if NEG {
+                x0 = _mm256_xor_pd(x0, sign_mask);
+                x1 = _mm256_xor_pd(x1, sign_mask);
+            }
             let z0 = _mm256_mul_pd(_mm256_and_pd(x0, abs_mask), inv_sqrt2);
             let z1 = _mm256_mul_pd(_mm256_and_pd(x1, abs_mask), inv_sqrt2);
             let ok0 = _mm256_cmp_pd::<_CMP_LT_OQ>(z0, four);
@@ -1328,7 +1549,8 @@ unsafe fn normal_lcdf_avx2(x: *const f64, out: *mut f64, n: usize) {
                 _mm256_storeu_pd(out.add(i + 4), res1);
             } else {
                 for k in 0..8 {
-                    *out.add(i + k) = normal_lcdf_one::<true>(*x.add(i + k));
+                    let xi = *x.add(i + k);
+                    *out.add(i + k) = normal_lcdf_one::<true>(if NEG { -xi } else { xi });
                 }
             }
         }
@@ -1337,7 +1559,8 @@ unsafe fn normal_lcdf_avx2(x: *const f64, out: *mut f64, n: usize) {
     while i < n {
         // SAFETY: `i < n`.
         unsafe {
-            *out.add(i) = normal_lcdf_one::<true>(*x.add(i));
+            let xi = *x.add(i);
+            *out.add(i) = normal_lcdf_one::<true>(if NEG { -xi } else { xi });
         }
         i += 1;
     }
@@ -1387,6 +1610,7 @@ pub fn ln(x: &[f64], out: &mut [f64]) {
     any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
 ))]
 #[target_feature(enable = "avx2,fma")]
+#[inline]
 #[allow(clippy::too_many_lines)]
 unsafe fn ln_avx2(x: *const f64, out: *mut f64, n: usize) {
     use core::arch::x86_64::{
@@ -1517,6 +1741,7 @@ unsafe fn ln_avx2(x: *const f64, out: *mut f64, n: usize) {
     any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
 ))]
 #[target_feature(enable = "avx2,fma")]
+#[inline]
 #[allow(clippy::too_many_lines, clippy::similar_names)]
 unsafe fn tanh_avx2(x: *const f64, out: *mut f64, n: usize) {
     use core::arch::x86_64::{
@@ -2243,13 +2468,15 @@ pub fn zip_with_inlined(f: impl Fn(f64, f64) -> f64, a: Operand, b: Operand, out
             }
         }
         (Operand::Slice(a), Operand::Same(b)) => {
-            for (o, &a) in out.iter_mut().zip(&a[..n]) {
-                *o = f(a, b);
+            let a = &a[..n];
+            for i in 0..n {
+                out[i] = f(a[i], b);
             }
         }
         (Operand::Same(a), Operand::Slice(b)) => {
-            for (o, &b) in out.iter_mut().zip(&b[..n]) {
-                *o = f(a, b);
+            let b = &b[..n];
+            for i in 0..n {
+                out[i] = f(a, b[i]);
             }
         }
         (Operand::Same(a), Operand::Same(b)) => out.fill(f(a, b)),
@@ -2262,10 +2489,293 @@ pub fn add_product_inlined<const FMA: bool>(dst: &mut [f64], x: &[f64], k: Opera
     match k {
         Operand::Slice(k) => add_product_loop::<FMA>(dst, x, k),
         Operand::Same(k) => {
-            for (d, &xi) in dst.iter_mut().zip(x) {
-                *d = madd::<FMA>(xi, k, *d);
+            let n = dst.len().min(x.len());
+            let (dst, x) = (&mut dst[..n], &x[..n]);
+            for i in 0..n {
+                dst[i] = madd::<FMA>(x[i], k, dst[i]);
             }
         }
+    }
+}
+
+/// Inline `out[i] = exp(x[i])` for callers already compiled under a target-feature dispatch.
+#[inline(always)]
+pub fn exp_inlined<const FMA: bool>(x: &[f64], out: &mut [f64]) {
+    exp_loop::<FMA>(x, out);
+}
+
+/// Inline `out[i] = ln(x[i])` for callers already compiled under a target-feature dispatch.
+#[inline(always)]
+pub fn ln_inlined<const FMA: bool>(x: &[f64], out: &mut [f64]) {
+    ln_loop::<FMA>(x, out);
+}
+
+/// Inline `out[i] = tanh(x[i])` for callers already compiled under a target-feature dispatch.
+#[inline(always)]
+pub fn tanh_inlined<const FMA: bool>(x: &[f64], out: &mut [f64]) {
+    tanh_loop::<FMA>(x, out);
+}
+
+/// Inline `out[i] = ln(1 + exp(x[i]))` and `sigmoid[i] = 1 / (1 + exp(-x[i]))`.
+#[inline(always)]
+pub fn softplus_inlined<const FMA: bool>(x: &[f64], out: &mut [f64], sigmoid: &mut [f64]) {
+    softplus_loop::<FMA>(x, out, sigmoid);
+}
+
+/// Inline `out[i] = 1 / (1 + exp(-x[i]))` and its derivative `deriv[i]`.
+#[inline(always)]
+pub fn sigmoid_inlined<const FMA: bool>(x: &[f64], out: &mut [f64], deriv: &mut [f64]) {
+    sigmoid_loop::<FMA>(x, out, deriv);
+}
+
+/// Inline `out[i] = ln(exp(a[i]) + exp(b[i]))` and its partials `da`, `db`.
+#[inline(always)]
+pub fn log_add_exp_inlined<const FMA: bool>(
+    a: &[f64],
+    b: &[f64],
+    out: &mut [f64],
+    da: &mut [f64],
+    db: &mut [f64],
+) {
+    log_add_exp_loop::<FMA>(a, b, out, da, db);
+}
+
+/// Inline `out[i] = erf(x[i])`.
+#[inline(always)]
+pub fn erf_inlined<const FMA: bool>(x: &[f64], out: &mut [f64]) {
+    erf_loop::<FMA>(x, out);
+}
+
+/// Inline `out[i] = ln Phi(x[i])`.
+#[inline(always)]
+pub fn normal_lcdf_inlined<const FMA: bool>(x: &[f64], out: &mut [f64]) {
+    normal_lcdf_loop::<FMA>(x, out);
+}
+
+/// Inline `out[i] = ln(1 - Phi(x[i]))`.
+#[inline(always)]
+pub fn normal_lccdf_inlined<const FMA: bool>(x: &[f64], out: &mut [f64]) {
+    normal_lccdf_loop::<FMA>(x, out);
+}
+
+/// Inline `out[i] = ln |Gamma(x[i])|`.
+#[inline(always)]
+pub fn lgamma_inlined<const FMA: bool>(x: &[f64], out: &mut [f64]) {
+    lgamma_loop::<FMA>(x, out);
+}
+
+/// Inline `dst[i] += g[i] * digamma(x[i])` (zero when `g[i] == 0`).
+#[inline(always)]
+pub fn add_lgamma_grad_inlined<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]) {
+    add_lgamma_grad_loop::<FMA>(dst, g, x);
+}
+
+/// Inline `dst[i] += g[i] * phi(x[i]) / Phi(x[i])`.
+#[inline(always)]
+pub fn add_normal_lcdf_grad_inlined<const FMA: bool>(
+    dst: &mut [f64],
+    g: &[f64],
+    x: &[f64],
+    out: &[f64],
+) {
+    add_normal_lcdf_grad_loop::<FMA>(dst, g, x, out);
+}
+
+/// Inline `dst[i] -= g[i] * phi(x[i]) / (1 - Phi(x[i]))`.
+#[inline(always)]
+pub fn add_normal_lccdf_grad_inlined<const FMA: bool>(
+    dst: &mut [f64],
+    g: &[f64],
+    x: &[f64],
+    out: &[f64],
+) {
+    add_normal_lccdf_grad_loop::<FMA>(dst, g, x, out);
+}
+
+/// Inline `dst[i] += g[i] * (2 / sqrt(pi)) * exp(-x[i]^2)`.
+#[inline(always)]
+pub fn add_erf_grad_inlined<const FMA: bool>(dst: &mut [f64], g: &[f64], x: &[f64]) {
+    add_erf_grad_loop::<FMA>(dst, g, x);
+}
+
+/// Inline `sum_i x[i] * k[i]` for callers already compiled under a target-feature dispatch.
+#[inline(always)]
+#[must_use]
+pub fn sum_product_inlined<const FMA: bool>(x: &[f64], k: Operand) -> f64 {
+    match k {
+        Operand::Slice(k) => {
+            let n = x.len().min(k.len());
+            let (x, k) = (&x[..n], &k[..n]);
+            let mut s0 = 0.0_f64;
+            let mut s1 = 0.0_f64;
+            let mut s2 = 0.0_f64;
+            let mut s3 = 0.0_f64;
+            let mut i = 0_usize;
+            while i + 4 <= n {
+                s0 = madd::<FMA>(x[i], k[i], s0);
+                s1 = madd::<FMA>(x[i + 1], k[i + 1], s1);
+                s2 = madd::<FMA>(x[i + 2], k[i + 2], s2);
+                s3 = madd::<FMA>(x[i + 3], k[i + 3], s3);
+                i += 4;
+            }
+            let mut tail = 0.0_f64;
+            while i < n {
+                tail = madd::<FMA>(x[i], k[i], tail);
+                i += 1;
+            }
+            ((s0 + s1) + (s2 + s3)) + tail
+        }
+        Operand::Same(k) => {
+            let n = x.len();
+            let mut s0 = 0.0_f64;
+            let mut s1 = 0.0_f64;
+            let mut s2 = 0.0_f64;
+            let mut s3 = 0.0_f64;
+            let mut i = 0_usize;
+            while i + 4 <= n {
+                s0 += x[i];
+                s1 += x[i + 1];
+                s2 += x[i + 2];
+                s3 += x[i + 3];
+                i += 4;
+            }
+            let mut tail = 0.0_f64;
+            while i < n {
+                tail += x[i];
+                i += 1;
+            }
+            k * (((s0 + s1) + (s2 + s3)) + tail)
+        }
+    }
+}
+
+/// Direct AVX2+FMA `exp` entrypoint for callers already inside `#[target_feature(enable = "avx2,fma")]`.
+///
+/// # Safety
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+///
+/// # Panics
+/// Panics if `x.len() != out.len()`.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub unsafe fn exp_avx2_slice(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    if x.len() >= 8 {
+        // SAFETY: AVX2+FMA guaranteed by function precondition; lengths match.
+        unsafe { exp_avx2(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+    } else {
+        exp_loop::<true>(x, out);
+    }
+}
+
+/// Direct AVX2+FMA `ln` entrypoint for callers already inside `#[target_feature(enable = "avx2,fma")]`.
+///
+/// # Safety
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+///
+/// # Panics
+/// Panics if `x.len() != out.len()`.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub unsafe fn ln_avx2_slice(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    if x.len() >= 8 {
+        // SAFETY: AVX2+FMA guaranteed by function precondition; lengths match.
+        unsafe { ln_avx2(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+    } else {
+        ln_loop::<true>(x, out);
+    }
+}
+
+/// Direct AVX2+FMA `tanh` entrypoint for callers already inside `#[target_feature(enable = "avx2,fma")]`.
+///
+/// # Safety
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+///
+/// # Panics
+/// Panics if `x.len() != out.len()`.
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub unsafe fn tanh_avx2_slice(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    if x.len() >= 8 {
+        // SAFETY: AVX2+FMA guaranteed by function precondition; lengths match.
+        unsafe { tanh_avx2(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+    } else {
+        tanh_loop::<true>(x, out);
+    }
+}
+
+/// Direct AVX2+FMA `normal_lcdf` entrypoint for callers already inside `#[target_feature(enable = "avx2,fma")]`.
+///
+/// # Safety
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+///
+/// # Panics
+/// Panics if `x.len() != out.len()`.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub unsafe fn normal_lcdf_avx2_slice(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    if x.len() >= 8 {
+        // SAFETY: AVX2+FMA guaranteed by function precondition; lengths match.
+        unsafe { normal_lcdf_avx2::<false>(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+    } else {
+        normal_lcdf_loop::<true>(x, out);
+    }
+}
+
+/// Direct AVX2+FMA `normal_lccdf` entrypoint for callers already inside `#[target_feature(enable = "avx2,fma")]`.
+///
+/// # Safety
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+///
+/// # Panics
+/// Panics if `x.len() != out.len()`.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub unsafe fn normal_lccdf_avx2_slice(x: &[f64], out: &mut [f64]) {
+    assert_eq!(x.len(), out.len());
+    if x.len() >= 8 {
+        // SAFETY: AVX2+FMA guaranteed by function precondition; lengths match.
+        unsafe { normal_lcdf_avx2::<true>(x.as_ptr(), out.as_mut_ptr(), x.len()) };
+    } else {
+        normal_lccdf_loop::<true>(x, out);
+    }
+}
+
+/// Direct AVX2+FMA `hypot` entrypoint for callers already inside `#[target_feature(enable = "avx2,fma")]`.
+///
+/// # Safety
+/// Caller must ensure the current CPU supports `avx2` and `fma`.
+///
+/// # Panics
+/// Panics if `a.len() != b.len()` or `a.len() != out.len()`.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub unsafe fn hypot_avx2_slice(a: &[f64], b: &[f64], out: &mut [f64]) {
+    assert_eq!(a.len(), b.len());
+    assert_eq!(a.len(), out.len());
+    if a.len() >= 8 {
+        // SAFETY: AVX2+FMA guaranteed by function precondition; lengths match.
+        unsafe { hypot_avx2(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), a.len()) };
+    } else {
+        hypot_loop::<true>(a, b, out);
     }
 }
 
@@ -2386,8 +2896,10 @@ pub fn add_product(dst: &mut [f64], x: &[f64], k: Operand) {
 
 #[inline(always)]
 fn add_product_loop<const FMA: bool>(dst: &mut [f64], x: &[f64], k: &[f64]) {
-    for ((d, &x), &k) in dst.iter_mut().zip(x).zip(k) {
-        *d = madd::<FMA>(x, k, *d);
+    let n = dst.len().min(x.len()).min(k.len());
+    let (dst, x, k) = (&mut dst[..n], &x[..n], &k[..n]);
+    for i in 0..n {
+        dst[i] = madd::<FMA>(x[i], k[i], dst[i]);
     }
 }
 
@@ -3201,5 +3713,79 @@ mod tests {
         assert_eq!(out_ln[3], f64::NEG_INFINITY);
         assert!(out_ln[4].is_nan() && out_ln[6].is_nan());
         assert_eq!(out_ln[5], f64::INFINITY);
+    }
+
+    #[test]
+    fn normal_lccdf_lgamma_and_sum_product_inlined_parity() {
+        let mut xs: Vec<f64> = (-120..=120).map(|i| f64::from(i) * 0.25).collect();
+        xs.extend([
+            -40.0,
+            -8.0,
+            -0.0,
+            0.0,
+            8.0,
+            40.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ]);
+        let mut fast = vec![0.0; xs.len()];
+        let mut port = vec![0.0; xs.len()];
+        normal_lccdf(&xs, &mut fast);
+        normal_lccdf_inlined::<false>(&xs, &mut port);
+        for ((&x, &f), &p) in xs.iter().zip(&fast).zip(&port) {
+            if x.is_nan() {
+                assert!(f.is_nan() && p.is_nan());
+            } else if f.is_infinite() || p.is_infinite() {
+                assert_eq!(f.to_bits(), p.to_bits(), "x={x}");
+            } else {
+                assert!(
+                    (f - p).abs() <= 1e-13 * (1.0 + p.abs()),
+                    "normal_lccdf x={x}: fast={f:e} port={p:e}"
+                );
+            }
+        }
+
+        let pos: Vec<f64> = [
+            0.05, 0.25, 0.5, 0.99, 1.0, 1.5, 2.0, 3.5, 9.9, 10.0, 15.5, 16.0, 25.0, 100.0, 1e6,
+        ]
+        .to_vec();
+        let mut lg_out = vec![0.0; pos.len()];
+        lgamma_inlined::<false>(&pos, &mut lg_out);
+        for (&x, &got) in pos.iter().zip(&lg_out) {
+            let want = crate::special::lgamma(x);
+            assert!(
+                (got - want).abs() <= 1e-13 * (1.0 + want.abs()),
+                "lgamma_inlined x={x}: got={got:e} want={want:e}"
+            );
+        }
+        let g = vec![1.5_f64; pos.len()];
+        let mut dst = vec![0.25_f64; pos.len()];
+        add_lgamma_grad_inlined::<false>(&mut dst, &g, &pos);
+        for ((&x, &gi), &d) in pos.iter().zip(&g).zip(&dst) {
+            let want = 0.25 + gi * crate::special::digamma(x);
+            assert!(
+                (d - want).abs() <= 1e-13 * (1.0 + want.abs()),
+                "add_lgamma_grad_inlined x={x}: got={d:e} want={want:e}"
+            );
+        }
+
+        // Exact symmetry and oddness of `sum_product_inlined`.
+        for n in [0_usize, 1, 3, 4, 7, 13, 32] {
+            #[allow(clippy::cast_precision_loss)]
+            let a: Vec<f64> = (0..n).map(|i| 0.3 * (i as f64) - 1.2).collect();
+            #[allow(clippy::cast_precision_loss)]
+            let b: Vec<f64> = (0..n).map(|i| -0.7 * (i as f64) + 2.1).collect();
+            let ab = sum_product_inlined::<false>(&a, Operand::Slice(&b));
+            let ba = sum_product_inlined::<false>(&b, Operand::Slice(&a));
+            assert_eq!(ab.to_bits(), ba.to_bits(), "symmetry n={n}");
+            let neg_a: Vec<f64> = a.iter().map(|&v| -v).collect();
+            let nab = sum_product_inlined::<false>(&neg_a, Operand::Slice(&b));
+            if ab != 0.0 {
+                assert_eq!(nab.to_bits(), (-ab).to_bits(), "oddness n={n}");
+            }
+            let ref_dot = sum_product(&a, Operand::Slice(&b));
+            assert!((ab - ref_dot).abs() <= 1e-13 * (1.0 + ref_dot.abs()));
+        }
     }
 }

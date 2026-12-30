@@ -30,32 +30,182 @@ use crate::model_graph::CompiledScalarExpr;
 /// Shortest stretch of contiguous or repeated operands that is run as its own batch.
 const MIN_STRETCH: usize = 16;
 
-/// Batched `softplus` + `sigmoid` derivative that preserves subnormal outputs below
-/// `vmath::EXP_MIN` (`-708`), matching `special::softplus_and_sigmoid` and `RefInterpreter`.
-#[inline]
-pub(super) fn softplus_with_subnormal_tail(a: &[f64], out: &mut [f64], sig: &mut [f64]) {
-    vmath::softplus(a, out, sig);
-    for ((&xi, oi), si) in a.iter().zip(out.iter_mut()).zip(sig.iter_mut()) {
+/// Cold subnormal tail fixup for `softplus` when any element satisfies `x < -700`.
+#[cold]
+#[inline(never)]
+fn softplus_subnormal_fixup(a: &[f64], out: &mut [f64], sig: &mut [f64]) {
+    let n = a.len().min(out.len()).min(sig.len());
+    for i in 0..n {
+        let xi = a[i];
         if xi < -700.0 {
             let (v, d) = numenomics_core::special::softplus_and_sigmoid(xi);
-            *oi = v;
-            *si = d;
+            out[i] = v;
+            sig[i] = d;
+        }
+    }
+}
+
+/// Batched `softplus` + `sigmoid` derivative that preserves subnormal outputs below
+/// `vmath::EXP_MIN` (`-708`), matching `special::softplus_and_sigmoid` and `RefInterpreter`.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) fn softplus_with_subnormal_tail<const FMA: bool>(
+    a: &[f64],
+    out: &mut [f64],
+    sig: &mut [f64],
+) {
+    vmath::softplus_inlined::<FMA>(a, out, sig);
+    let n = a.len().min(out.len()).min(sig.len());
+    let mut any_tail = false;
+    for &xi in &a[..n] {
+        if xi < -700.0 {
+            any_tail = true;
+            break;
+        }
+    }
+    if any_tail {
+        softplus_subnormal_fixup(a, out, sig);
+    }
+}
+
+/// Cold subnormal tail fixup for `sigmoid` when any element satisfies `x < -700`.
+#[cold]
+#[inline(never)]
+fn sigmoid_subnormal_fixup(a: &[f64], out: &mut [f64], deriv: &mut [f64]) {
+    let n = a.len().min(out.len()).min(deriv.len());
+    for i in 0..n {
+        let xi = a[i];
+        if xi < -700.0 {
+            let e = xi.exp();
+            out[i] = e;
+            deriv[i] = e;
         }
     }
 }
 
 /// Batched `sigmoid` + derivative that preserves subnormal outputs below `vmath::EXP_MIN`
 /// (`-708`), matching `special::sigmoid` and `RefInterpreter`.
-#[inline]
-pub(super) fn sigmoid_with_subnormal_tail(a: &[f64], out: &mut [f64], deriv: &mut [f64]) {
-    vmath::sigmoid(a, out, deriv);
-    for ((&xi, oi), di) in a.iter().zip(out.iter_mut()).zip(deriv.iter_mut()) {
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) fn sigmoid_with_subnormal_tail<const FMA: bool>(
+    a: &[f64],
+    out: &mut [f64],
+    deriv: &mut [f64],
+) {
+    vmath::sigmoid_inlined::<FMA>(a, out, deriv);
+    let n = a.len().min(out.len()).min(deriv.len());
+    let mut any_tail = false;
+    for &xi in &a[..n] {
         if xi < -700.0 {
-            let e = xi.exp();
-            *oi = e;
-            *di = e;
+            any_tail = true;
+            break;
         }
     }
+    if any_tail {
+        sigmoid_subnormal_fixup(a, out, deriv);
+    }
+}
+
+/// Dispatch `vmath::exp` without crossing a `#[target_feature]` / `vzeroupper` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_exp_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::exp_avx2_slice(a, out) };
+        return;
+    }
+    vmath::exp_inlined::<FMA>(a, out);
+}
+
+/// Dispatch `vmath::ln` without crossing a `#[target_feature]` / `vzeroupper` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_ln_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::ln_avx2_slice(a, out) };
+        return;
+    }
+    vmath::ln_inlined::<FMA>(a, out);
+}
+
+/// Dispatch `vmath::tanh` without crossing a `#[target_feature]` / `vzeroupper` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_tanh_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::tanh_avx2_slice(a, out) };
+        return;
+    }
+    vmath::tanh_inlined::<FMA>(a, out);
+}
+
+/// Dispatch `vmath::normal_lcdf` without crossing a `#[target_feature]` / `vzeroupper` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_normal_lcdf_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::normal_lcdf_avx2_slice(a, out) };
+        return;
+    }
+    vmath::normal_lcdf_inlined::<FMA>(a, out);
+}
+
+/// Dispatch `vmath::normal_lccdf` without crossing a `#[target_feature]` / `vzeroupper` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_normal_lccdf_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::normal_lccdf_avx2_slice(a, out) };
+        return;
+    }
+    vmath::normal_lccdf_inlined::<FMA>(a, out);
+}
+
+/// Dispatch `vmath::hypot` without crossing a `#[target_feature]` / `vzeroupper` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_hypot_inlined<const FMA: bool>(a: &[f64], b: &[f64], out: &mut [f64]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::hypot_avx2_slice(a, b, out) };
+        return;
+    }
+    vmath::hypot_inlined::<FMA>(a, b, out);
 }
 /// Groups of fewer equal operations are not worth a batch.
 const MIN_BATCH: usize = 4;
@@ -89,6 +239,8 @@ impl Index {
     }
 
     /// The `n` values read; `buf` holds them if they are not contiguous.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn read<'a>(&self, vals: &'a [f64], n: usize, buf: &'a mut Vec<f64>) -> Operand<'a> {
         match self {
             Self::Run(s) => Operand::Slice(&vals[*s..*s + n]),
@@ -102,6 +254,8 @@ impl Index {
     }
 
     /// The `n` values read, as a slice.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn slice<'a>(&self, vals: &'a [f64], n: usize, buf: &'a mut Vec<f64>) -> &'a [f64] {
         if let Self::Same(i) = self {
             buf.clear();
@@ -148,7 +302,7 @@ impl Index {
     ) {
         match self {
             Self::Run(s) => vmath::add_product_inlined::<FMA>(&mut adj[*s..*s + g.len()], g, k),
-            Self::Same(i) => adj[*i] += vmath::sum_product(g, k),
+            Self::Same(i) => adj[*i] += vmath::sum_product_inlined::<FMA>(g, k),
             Self::List(ids) => match k {
                 Operand::Slice(k) => {
                     for ((&i, &g), &k) in ids.iter().zip(g).zip(k) {
@@ -505,26 +659,43 @@ impl Program {
                     let a = a.slice(done, n, ta);
                     let (x, none) = (Operand::Slice(a), Operand::Same(0.0));
                     match op {
-                        UnOp::Exp => vmath::exp(a, out),
-                        UnOp::Ln => vmath::ln(a, out),
+                        UnOp::Exp => {
+                            // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                            unsafe { vmath_exp_inlined::<FMA>(a, out) };
+                        }
+                        UnOp::Ln => {
+                            // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                            unsafe { vmath_ln_inlined::<FMA>(a, out) };
+                        }
                         UnOp::Softplus => {
-                            softplus_with_subnormal_tail(
+                            softplus_with_subnormal_tail::<FMA>(
                                 a,
                                 out,
                                 &mut aux[batch.aux..batch.aux + n],
                             );
                         }
                         UnOp::Sigmoid => {
-                            sigmoid_with_subnormal_tail(a, out, &mut aux[batch.aux..batch.aux + n]);
+                            sigmoid_with_subnormal_tail::<FMA>(
+                                a,
+                                out,
+                                &mut aux[batch.aux..batch.aux + n],
+                            );
                         }
                         UnOp::Neg => vmath::zip_with_inlined(|x, _| -x, x, none, out),
                         UnOp::Abs => vmath::zip_with_inlined(|x, _| x.abs(), x, none, out),
                         UnOp::Square => vmath::zip_with_inlined(|x, _| x * x, x, none, out),
                         UnOp::Sqrt => vmath::zip_with_inlined(|x, _| x.sqrt(), x, none, out),
                         UnOp::Recip => vmath::zip_with_inlined(|x, _| 1.0 / x, x, none, out),
-                        UnOp::NormalLcdf => vmath::normal_lcdf(a, out),
-                        UnOp::NormalLccdf => vmath::normal_lccdf(a, out),
-                        UnOp::Erf => vmath::erf(a, out),
+                        UnOp::NormalLcdf => {
+                            // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                            unsafe { vmath_normal_lcdf_inlined::<FMA>(a, out) };
+                        }
+                        UnOp::NormalLccdf => {
+                            // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                            unsafe { vmath_normal_lccdf_inlined::<FMA>(a, out) };
+                        }
+                        UnOp::Erf => vmath::erf_inlined::<FMA>(a, out),
+                        UnOp::Lgamma => vmath::lgamma_inlined::<FMA>(a, out),
                         UnOp::AssertPosFinite => vmath::zip_with_inlined(
                             |x, _| {
                                 if x > 0.0 && x.is_finite() {
@@ -546,12 +717,13 @@ impl Program {
                 }
                 Op::Tanh(a) => {
                     let a = a.slice(done, n, ta);
-                    vmath::tanh(a, out);
+                    // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                    unsafe { vmath_tanh_inlined::<FMA>(a, out) };
                 }
                 Op::Bin(BinOp::LogAddExp, a, b) => {
                     let (a, b) = (a.slice(done, n, ta), b.slice(done, n, tb));
                     let (da, db) = aux[batch.aux..batch.aux + 2 * n].split_at_mut(n);
-                    vmath::log_add_exp(a, b, out, da, db);
+                    vmath::log_add_exp_inlined::<FMA>(a, b, out, da, db);
                 }
                 Op::Bin(op, a, b) => {
                     let (a, b) = (a.read(done, n, ta), b.read(done, n, tb));
@@ -612,7 +784,8 @@ impl Program {
                     let xa = a.slice(done, na, ta);
                     let xb = b.slice(done, nb, tb);
                     if matches!(**map, ArrayMap::HypotBatch { .. }) {
-                        vmath::hypot_inlined::<FMA>(xa, xb, out);
+                        // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                        unsafe { vmath_hypot_inlined::<FMA>(xa, xb, out) };
                     } else {
                         map.forward_pair(
                             xa,
@@ -726,7 +899,7 @@ impl Program {
                         } else {
                             f64::NAN
                         };
-                        done[*i] += vmath::sum_product(g, Operand::Same(s));
+                        done[*i] += vmath::sum_product_inlined::<FMA>(g, Operand::Same(s));
                     }
                     Index::List(ids) => {
                         for (&i, &gi) in ids.iter().zip(&*g) {
@@ -744,7 +917,7 @@ impl Program {
                 },
                 Op::Un(UnOp::NormalLcdf, a) => {
                     if let Index::Run(s) = a {
-                        vmath::add_normal_lcdf_grad(
+                        vmath::add_normal_lcdf_grad_inlined::<FMA>(
                             &mut done[*s..*s + n],
                             g,
                             &vals[*s..*s + n],
@@ -754,13 +927,13 @@ impl Program {
                         let x = a.slice(vals, n, ta);
                         tb.clear();
                         tb.resize(n, 0.0);
-                        vmath::add_normal_lcdf_grad(tb, g, x, out);
+                        vmath::add_normal_lcdf_grad_inlined::<FMA>(tb, g, x, out);
                         a.scatter_add_inlined::<FMA>(done, tb, one);
                     }
                 }
                 Op::Un(UnOp::NormalLccdf, a) => {
                     if let Index::Run(s) = a {
-                        vmath::add_normal_lccdf_grad(
+                        vmath::add_normal_lccdf_grad_inlined::<FMA>(
                             &mut done[*s..*s + n],
                             g,
                             &vals[*s..*s + n],
@@ -770,18 +943,37 @@ impl Program {
                         let x = a.slice(vals, n, ta);
                         tb.clear();
                         tb.resize(n, 0.0);
-                        vmath::add_normal_lccdf_grad(tb, g, x, out);
+                        vmath::add_normal_lccdf_grad_inlined::<FMA>(tb, g, x, out);
                         a.scatter_add_inlined::<FMA>(done, tb, one);
                     }
                 }
                 Op::Un(UnOp::Erf, a) => {
                     if let Index::Run(s) = a {
-                        vmath::add_erf_grad(&mut done[*s..*s + n], g, &vals[*s..*s + n]);
+                        vmath::add_erf_grad_inlined::<FMA>(
+                            &mut done[*s..*s + n],
+                            g,
+                            &vals[*s..*s + n],
+                        );
                     } else {
                         let x = a.slice(vals, n, ta);
                         tb.clear();
                         tb.resize(n, 0.0);
-                        vmath::add_erf_grad(tb, g, x);
+                        vmath::add_erf_grad_inlined::<FMA>(tb, g, x);
+                        a.scatter_add_inlined::<FMA>(done, tb, one);
+                    }
+                }
+                Op::Un(UnOp::Lgamma, a) => {
+                    if let Index::Run(s) = a {
+                        vmath::add_lgamma_grad_inlined::<FMA>(
+                            &mut done[*s..*s + n],
+                            g,
+                            &vals[*s..*s + n],
+                        );
+                    } else {
+                        let x = a.slice(vals, n, ta);
+                        tb.clear();
+                        tb.resize(n, 0.0);
+                        vmath::add_lgamma_grad_inlined::<FMA>(tb, g, x);
                         a.scatter_add_inlined::<FMA>(done, tb, one);
                     }
                 }
@@ -794,7 +986,10 @@ impl Program {
                         );
                     }
                     Index::Same(i) => {
-                        done[*i] += vmath::sum_product(g, Operand::Same(vals[*i] + vals[*i]));
+                        done[*i] += vmath::sum_product_inlined::<FMA>(
+                            g,
+                            Operand::Same(vals[*i] + vals[*i]),
+                        );
                     }
                     Index::List(ids) => {
                         for (&i, &gi) in ids.iter().zip(&*g) {
@@ -945,7 +1140,9 @@ impl Program {
                                 a.scatter_add_inlined::<FMA>(done, g, Operand::Same(inv_y));
                             }
                             if act_b {
-                                done[*bi] -= vmath::sum_product(g, Operand::Slice(out)) * inv_y;
+                                done[*bi] -=
+                                    vmath::sum_product_inlined::<FMA>(g, Operand::Slice(out))
+                                        * inv_y;
                             }
                             continue;
                         }

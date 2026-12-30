@@ -9,6 +9,10 @@
 //! 2. Steady-state NUTS and WALNUTS transitions (`nuts_transition`, `leapfrog_step_in_place`,
 //!    `omelyan_mn2_step_in_place`) on both synthetic quadratic targets and end-to-end
 //!    `ReducedPosterior` (`DenseGpBlock`) targets.
+//! 3. Plated non-Normal & `Stage::Data` compiled density evaluations.
+//! 4. Pass 3 marginalized HMM (`hmm_forward_val_grad` via `ReducedPosterior::eval_value_grad`
+//!    and `eval_value`) across `T = 1`, `T > 1`, specialized & hybrid general-lowered paths,
+//!    and tiny-`sd` unscaled fallback, preserving `#345` `OutsideSupport` guards.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -752,5 +756,208 @@ model neg_binom2_log[N](x: real[N], y: int[N]) {
             "{name}: steady-state plated eval allocated: {stats:?}"
         );
         assert_eq!(stats.bytes, 0);
+    }
+}
+
+#[test]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn hmm_forward_val_grad_steady_state_is_zero_alloc_and_preserves_outside_support() {
+    let specialized_src = r"
+model hmm_spec[seq Time, State](y: real[Time]) {
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        mu[s]: real ~ normal(0.0, 5.0)
+        sigma[s]: positive ~ exponential(1.0)
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ normal(mu[z[t]], sigma[z[t]])
+    }
+}
+";
+    // Adding a Student-t prior routes through `bind_general` (`compiled_general = Some`),
+    // exercising `eval_pass34_blocks` on the general-lowered hybrid path as well.
+    let hybrid_src = r"
+model hmm_hybrid[seq Time, State](y: real[Time]) {
+    extra: real ~ student_t(4.0, 0.0, 1.0)
+    pi: simplex[State] ~ dirichlet(ones(State))
+    plate s in State {
+        trans[s]: simplex[State] ~ dirichlet(ones(State))
+        mu[s]: real ~ normal(0.0, 5.0)
+        sigma[s]: positive ~ exponential(1.0)
+    }
+    plate t in Time {
+        z[t]: finite[State] ~ categorical(select(t == 0, pi, trans[z[t - 1]]))
+        observe y[t] ~ normal(mu[z[t]], sigma[z[t]])
+    }
+}
+";
+    let m_spec = parse_model(specialized_src, "hmm_spec");
+    let m_hyb = parse_model(hybrid_src, "hmm_hybrid");
+
+    // Cover T = 1 (single-step non-Bundle path), small, prime, and medium shapes across both
+    // specialized and hybrid general-lowered paths.
+    let cases = [
+        ("spec_t1_s2", &m_spec, 1_usize, 2_usize),
+        ("spec_t16_s2", &m_spec, 16, 2),
+        ("spec_t53_s3", &m_spec, 53, 3),
+        ("spec_t200_s4", &m_spec, 200, 4),
+        ("hybrid_t1_s2", &m_hyb, 1, 2),
+        ("hybrid_t53_s3", &m_hyb, 53, 3),
+    ];
+
+    for (label, model, t_len, s_len) in cases {
+        let plan = compile_plan(model, CompileOptions::default()).expect("compile HMM plan");
+        assert_eq!(plan.hmm_marginals.len(), 1, "{label}: expected 1 HMM block");
+        let y: Vec<f64> = (0..t_len)
+            .map(|t| (t as f64 * 0.37).sin() * 2.0 + ((t % s_len) as f64) - 0.5)
+            .collect();
+        let bound = BoundData::new()
+            .with_dim("Time", t_len)
+            .with_dim("State", s_len)
+            .with_reals("y", y);
+        let posterior = ReducedPosterior::bind(plan, &bound).expect("bind HMM posterior");
+        let dim = posterior.layout().total_dim;
+        let q_base: Vec<f64> = (0..dim).map(|i| 0.1 * ((i as f64) - 1.0)).collect();
+        let mut grad = vec![0.0_f64; dim];
+        let mut scratch = ReducedScratch::default();
+
+        // Warmup so `ReducedScratch.hmm` reaches high-water mark.
+        for _ in 0..2 {
+            let lp = posterior
+                .eval_value_grad(&q_base, &mut grad, &mut scratch)
+                .as_finite()
+                .expect("finite warmup HMM lp");
+            let lp_v = posterior
+                .eval_value(&q_base, &mut scratch)
+                .as_finite()
+                .expect("finite warmup HMM eval_value");
+            assert!((lp - lp_v).abs() < 1e-12, "{label}: {lp} vs {lp_v}");
+        }
+
+        // Steady-state HMM evaluation MUST perform strictly ZERO heap allocations.
+        let mut q = q_base.clone();
+        let (_, stats) = measure_allocs(|| {
+            let mut acc = 0.0_f64;
+            for iter in 0..30_u32 {
+                q[0] = q_base[0] + 0.01 * f64::from(iter % 5);
+                let lp = posterior
+                    .eval_value_grad(&q, &mut grad, &mut scratch)
+                    .as_finite()
+                    .expect("finite steady-state HMM lp");
+                let lp_v = posterior
+                    .eval_value(&q, &mut scratch)
+                    .as_finite()
+                    .expect("finite steady-state HMM eval_value");
+                acc += lp + lp_v + grad[0];
+            }
+            black_box(acc)
+        });
+        assert_eq!(
+            stats.count, 0,
+            "{label}: steady-state HMM eval allocated: {stats:?}"
+        );
+        assert_eq!(stats.bytes, 0);
+
+        // Exact central finite-difference gradient parity (< 1e-7).
+        let _ = posterior
+            .eval_value_grad(&q_base, &mut grad, &mut scratch)
+            .as_finite()
+            .expect("finite base HMM lp");
+        let h = 1e-5_f64;
+        let mut g_tmp = vec![0.0_f64; dim];
+        for idx in 0..dim {
+            let mut qp = q_base.clone();
+            let mut qm = q_base.clone();
+            qp[idx] += h;
+            qm[idx] -= h;
+            let lp_p = posterior
+                .eval_value_grad(&qp, &mut g_tmp, &mut scratch)
+                .as_finite()
+                .expect("finite +h");
+            let lp_m = posterior
+                .eval_value_grad(&qm, &mut g_tmp, &mut scratch)
+                .as_finite()
+                .expect("finite -h");
+            let fd = (lp_p - lp_m) / (2.0 * h);
+            let err = (grad[idx] - fd).abs();
+            let tol = 1e-7 * fd.abs().max(1.0);
+            assert!(
+                err < tol,
+                "{label} FD mismatch coord={idx}: analytic={:.12} fd={:.12} err={err:.3e}",
+                grad[idx],
+                fd
+            );
+        }
+    }
+
+    // Also verify the tiny-sd unscaled fallback (`sd = 6e-155` -> `1/sd^2 = inf`) is zero-alloc
+    // in steady state, and that #345's non-finite `log_z` -> `OutsideSupport` guards hold on
+    // both `T = 1` and `T > 1`.
+    {
+        // Tiny-sd unscaled fallback (`y[t] == mu[s] == 0.0`, `sigma[s] = 6e-155`).
+        let plan = compile_plan(&m_spec, CompileOptions::default()).expect("plan tiny_sd");
+        assert_eq!(plan.hmm_marginals.len(), 1);
+        let bound = BoundData::new()
+            .with_dim("Time", 4)
+            .with_dim("State", 2)
+            .with_reals("y", vec![0.0; 4]);
+        let posterior = ReducedPosterior::bind(plan, &bound).expect("bind tiny_sd");
+        let dim = posterior.layout().total_dim;
+        let mut q = vec![0.0_f64; dim];
+        // Set `sigma[0..2]` unconstrained coordinates (`LowerExp(0)`) to `ln(6e-155)`.
+        let sigma_slot = posterior
+            .layout()
+            .vars
+            .iter()
+            .find(|s| s.name == "sigma")
+            .expect("sigma slot");
+        for i in 0..sigma_slot.len {
+            q[sigma_slot.offset + i] = 6e-155_f64.ln();
+        }
+        let mut grad = vec![0.0_f64; dim];
+        let mut scratch = ReducedScratch::default();
+        assert!(
+            posterior
+                .eval_value_grad(&q, &mut grad, &mut scratch)
+                .as_finite()
+                .is_some(),
+            "tiny-sd fallback must return finite lp when y == mu"
+        );
+        let ((), stats) = measure_allocs(|| {
+            for _ in 0..10 {
+                let lp = posterior
+                    .eval_value_grad(&q, &mut grad, &mut scratch)
+                    .as_finite()
+                    .expect("finite tiny_sd");
+                black_box(lp);
+            }
+        });
+        assert_eq!(
+            stats.count, 0,
+            "tiny-sd HMM fallback allocated in steady state: {stats:?}"
+        );
+    }
+
+    // #345 OutsideSupport guard on T = 1 and T = 3 zero-density observations.
+    for t_len in [1_usize, 3] {
+        let plan = compile_plan(&m_spec, CompileOptions::default()).expect("plan oos");
+        assert_eq!(plan.hmm_marginals.len(), 1);
+        let bound = BoundData::new()
+            .with_dim("Time", t_len)
+            .with_dim("State", 2)
+            .with_reals("y", vec![1e200; t_len]);
+        let posterior = ReducedPosterior::bind(plan, &bound).expect("bind oos");
+        let dim = posterior.layout().total_dim;
+        let q = vec![0.0_f64; dim];
+        let mut grad = vec![0.0_f64; dim];
+        let mut scratch = ReducedScratch::default();
+        assert_eq!(
+            posterior.eval_value_grad(&q, &mut grad, &mut scratch),
+            Outcome::OutsideSupport,
+            "T={t_len} zero-density HMM must return OutsideSupport"
+        );
+        assert!(grad.iter().all(|g| g.is_finite()));
     }
 }

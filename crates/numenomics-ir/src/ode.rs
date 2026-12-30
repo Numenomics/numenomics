@@ -186,7 +186,7 @@ impl<'a> Coupled<'a> {
         let n = self.ode.n_states;
         self.scratch.program.vals[0] = t;
         self.scratch.program.vals[1..=n].copy_from_slice(&x[..n]);
-        self.ode.rhs.run(&mut self.scratch.program);
+        self.ode.rhs.run_mode::<false>(&mut self.scratch.program);
         let vals = &self.scratch.program.vals;
         for (d, &p) in dx[..n].iter_mut().zip(&self.ode.derivatives) {
             *d = vals[p as usize];
@@ -287,7 +287,6 @@ impl Rk45 {
     /// variational sensitivity system; Lean `IrDiscreteAndJetIdentities.coupled_ode_state_eq_decoupled`).
     ///
     /// Writes `z(ts)` to `out`; `work` must have length at least [`Self::n_work_value_only`].
-    #[allow(dead_code)]
     pub(crate) fn solve_value_only(&self, arg: &[f64], out: &mut [f64], work: &mut [f64]) -> bool {
         if !self.validate_params() || arg.iter().any(|x| !x.is_finite()) {
             return false;
