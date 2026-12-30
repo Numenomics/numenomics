@@ -467,7 +467,7 @@ fn audit_normalization_provenance_impl(
     let verified_data = data.map_or_else(BTreeSet::new, |bound| {
         collect_verified_data_vars(model, bound)
     });
-    let mut ctx = ProvenanceCtx::new(model, &det_init, verified_data, data.is_some());
+    let mut ctx = ProvenanceCtx::new(model, &det_init, verified_data, data);
 
     let mut prior_counts: BTreeMap<VarId, usize> = BTreeMap::new();
     let mut deps: BTreeMap<VarId, BTreeSet<VarId>> = BTreeMap::new();
@@ -841,8 +841,8 @@ fn check_dim_fibers(
     if k == 0 {
         return false;
     }
-    let inner_stride: usize = shape[ax + 1..].iter().product::<usize>().max(1);
-    let outer_count: usize = shape[..ax].iter().product::<usize>().max(1);
+    let inner_stride: usize = shape[ax + 1..].iter().product();
+    let outer_count: usize = shape[..ax].iter().product();
     let mut fiber = vec![0.0_f64; k];
     for outer in 0..outer_count {
         for inner in 0..inner_stride {
@@ -913,11 +913,18 @@ fn is_valid_spd(k: usize, m: &[f64]) -> bool {
     true
 }
 
-fn dims_nonempty_static(model: &Model, dims: &[numenomics_model::DimId]) -> bool {
+fn dims_nonempty_static(
+    model: &Model,
+    dims: &[numenomics_model::DimId],
+    data: Option<&BoundData>,
+) -> bool {
     dims.iter().all(|d| {
-        model
-            .dim(*d)
-            .is_some_and(|dim| !matches!(dim.size, Size::Static(0)))
+        model.dim(*d).is_some_and(|dim| match &dim.size {
+            Size::Static(n) => *n > 0,
+            Size::Dynamic(name) => {
+                data.is_none_or(|bound| bound.dim_sizes.get(name).is_some_and(|&n| n > 0))
+            }
+        })
     })
 }
 
@@ -951,7 +958,7 @@ struct ProvenanceCtx<'a> {
     model: &'a Model,
     det_init: &'a BTreeMap<VarId, numenomics_model::ExprId>,
     verified_data: BTreeSet<VarId>,
-    has_bound_data: bool,
+    data: Option<&'a BoundData>,
     memo: BTreeMap<(numenomics_model::ExprId, ExprPredicate), MemoState>,
     simplex_memo: BTreeMap<numenomics_model::ExprId, SimplexMemo>,
 }
@@ -961,13 +968,13 @@ impl<'a> ProvenanceCtx<'a> {
         model: &'a Model,
         det_init: &'a BTreeMap<VarId, numenomics_model::ExprId>,
         verified_data: BTreeSet<VarId>,
-        has_bound_data: bool,
+        data: Option<&'a BoundData>,
     ) -> Self {
         Self {
             model,
             det_init,
             verified_data,
-            has_bound_data,
+            data,
             memo: BTreeMap::new(),
             simplex_memo: BTreeMap::new(),
         }
@@ -1045,7 +1052,7 @@ impl<'a> ProvenanceCtx<'a> {
                     self.model.var(*vid).is_some_and(|var| match var.kind {
                         VarKind::Param => true,
                         VarKind::Data => {
-                            !self.has_bound_data || self.verified_data.contains(&var.id)
+                            self.data.is_none() || self.verified_data.contains(&var.id)
                         }
                         VarKind::Deterministic | VarKind::Local => false,
                     })
@@ -1144,7 +1151,8 @@ impl<'a> ProvenanceCtx<'a> {
                 }
             }
             ExprKind::Reduce { arg, dims, .. } => {
-                dims_nonempty_static(self.model, dims) && self.eval_pred(*arg, ExprPredicate::Total)
+                dims_nonempty_static(self.model, dims, self.data)
+                    && self.eval_pred(*arg, ExprPredicate::Total)
             }
             ExprKind::Contract { inputs, .. } => inputs
                 .iter()
@@ -1307,7 +1315,7 @@ impl<'a> ProvenanceCtx<'a> {
                 matches!(
                     op,
                     ReduceOp::Sum | ReduceOp::Prod | ReduceOp::Max | ReduceOp::Min | ReduceOp::Mean
-                ) && dims_nonempty_static(self.model, dims)
+                ) && dims_nonempty_static(self.model, dims, self.data)
                     && self.eval_pred(*arg, ExprPredicate::Positive)
             }
             _ => false,
@@ -1437,7 +1445,7 @@ impl<'a> ProvenanceCtx<'a> {
                 matches!(
                     op,
                     ReduceOp::Sum | ReduceOp::Prod | ReduceOp::Max | ReduceOp::Min | ReduceOp::Mean
-                ) && dims_nonempty_static(self.model, dims)
+                ) && dims_nonempty_static(self.model, dims, self.data)
                     && self.eval_pred(*arg, ExprPredicate::NonNegative)
             }
             _ => false,
@@ -6557,5 +6565,63 @@ model cat_data[K](pi: simplex[K]) {
                 "logit(sigmoid(x)) saturates to 1.0 in f64 for |x| > 37 and must be Unknown"
             );
         }
+    }
+
+    #[test]
+    fn audit_provenance_handles_zero_outer_simplex_and_empty_dynamic_reductions() {
+        // 1. Direct [0, K] Simplex(K) validation must iterate 0 times without indexing empty slice.
+        let simplex_src = r"
+model zero_outer_simplex[N, K](pi: simplex[K][N]) {
+    x ~ normal(0.0, 1.0)
+}
+";
+        let simplex_model = compile_source(
+            simplex_src,
+            &ModuleRegistry::new(),
+            Some("zero_outer_simplex"),
+        )
+        .expect("compile");
+        let empty_simplex_data = BoundData::new()
+            .with_dim("N", 0)
+            .with_dim("K", 3)
+            .with_reals("pi", Vec::new());
+        let verified = collect_verified_data_vars(&simplex_model, &empty_simplex_data);
+        let pi_id = simplex_model
+            .vars
+            .iter()
+            .find(|v| v.name == "pi")
+            .expect("pi var")
+            .id;
+        assert!(
+            verified.contains(&pi_id),
+            "[0, 3] Simplex(3) must validate vacuously without panicking"
+        );
+
+        // 2. Empty dynamic reduction (`d: positive[N]` with `N = 0`) must downgrade provenance
+        // to `Unknown` at audit time instead of assuming non-empty reduction.
+        let dyn_red_src = r"
+model dyn_red[N](d: positive[N]) {
+    x ~ normal(0.0, sum(d))
+}
+";
+        let dyn_red_model =
+            compile_source(dyn_red_src, &ModuleRegistry::new(), Some("dyn_red")).expect("compile");
+        let empty_data = BoundData::new()
+            .with_dim("N", 0)
+            .with_reals("d", Vec::new());
+        assert_eq!(
+            audit_normalization_provenance_with_data(&dyn_red_model, &empty_data, false),
+            NormalizationProvenance::Unknown,
+            "sum(d) over dynamic N = 0 must downgrade to Unknown"
+        );
+
+        let nonempty_data = BoundData::new()
+            .with_dim("N", 2)
+            .with_reals("d", vec![0.5, 1.5]);
+        assert_eq!(
+            audit_normalization_provenance_with_data(&dyn_red_model, &nonempty_data, false),
+            NormalizationProvenance::Exact,
+            "sum(d) over dynamic N = 2 with positive data must remain Exact"
+        );
     }
 }

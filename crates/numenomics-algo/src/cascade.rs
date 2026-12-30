@@ -2338,6 +2338,15 @@ pub fn init_smc_prod_particle<E: GradEvaluator>(
 
 /// Shared incremental reweight, extinction check, and chart-sorted systematic resampling routine
 /// parameterized by `n_ancestors` (used by both standard and waste-free `M = N, P = 3` SMC).
+///
+/// # Fail-fast semantics & completion-conditioning bias
+/// Returning `Err(OracleError::DomainError)` on extinction (`Z_hat = 0`, all incremental weights
+/// zero/non-finite) or total production particle collapse (`n_ancestors >= 8` collapsing to
+/// `<= 1` distinct ancestor) is intentional fail-fast behavior so degenerate runs are never
+/// silently reported as valid evidence estimates. Callers executing repeated SMC runs **must not**
+/// discard failed runs and average `Z_hat` (or `log Z_hat`) over surviving runs alone without
+/// accounting for `completion_conditioning_biased`: conditioning on survival biases the marginal
+/// likelihood estimator upward whenever extinction/collapse probability is non-negligible.
 #[allow(clippy::too_many_arguments, clippy::cast_precision_loss)]
 fn smc_reweight_and_select_ancestors(
     pool: &[SmcParticle],
@@ -2437,7 +2446,11 @@ fn smc_reweight_and_select_ancestors(
 /// chart-sorted systematic resampling for `STAGE_SMC_PROD` step `step_idx`.
 ///
 /// # Errors
-/// Returns [`OracleError::DomainError`] if all particles have zero / non-finite incremental weight.
+/// Returns [`OracleError::DomainError`] if all particles have zero / non-finite incremental
+/// weight (extinction, `Z_hat = 0`) or if production resampling collapses `n_ancestors >= 8`
+/// to `<= 1` distinct ancestor. This fail-fast `Err` is intentional; callers must not average
+/// surviving runs while dropping failed runs without accounting for
+/// `completion_conditioning_biased`.
 pub fn smc_prod_reweight_and_resample(
     particles: &mut [SmcParticle],
     q0: &DefensiveMixture<'_>,

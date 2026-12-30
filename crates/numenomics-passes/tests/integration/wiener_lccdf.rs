@@ -324,3 +324,47 @@ model WienerTrunc(y: real) {
         "expected RefInterpreter Fault on wiener | trunc, got {out:?}"
     );
 }
+
+#[test]
+fn wiener_lccdf_a1_zero_boundary_and_extreme_c_shift_parity_and_fd() {
+    let src = r"
+model WienerEdge(t_max: real) {
+    alpha: positive ~ log_normal(0.0, 1.0)
+    beta: unit ~ beta(2.0, 2.0)
+    delta: real ~ normal(0.0, 10000.0)
+    potential(alpha, beta, delta) += wiener_lccdf(t_max, alpha, 0.0, beta, delta)
+}
+";
+    // 1. Exact `a1 == 0.0` sign-flip boundary: u = 0.125, w = 0.5, mu = 4.0
+    //    (alpha = 1.0 => log(alpha) = 0.0; beta = 0.5 => logit(beta) = 0.0; delta = 4.0),
+    //    plus symmetric `a0 == 0.0` boundary (mu = -4.0).
+    let bound_boundary = BoundData::new().with_reals("t_max", vec![0.125]);
+    let data_boundary = DataEnv::new().with_real("t_max", 0.125);
+    assert_parity_and_fd(
+        src,
+        "WienerEdge",
+        &bound_boundary,
+        &data_boundary,
+        &[vec![0.0, 0.0, 4.0], vec![0.0, 0.0, -4.0]],
+        1e-11,
+        1e-7,
+    );
+
+    // 2. Extreme small-time / large-drift c_shift underflow regime:
+    //    u = 1e-4, w = 0.5, mu = +1e4 and mu = -1e4 (and straddling mu = 0.0).
+    let bound_extreme = BoundData::new().with_reals("t_max", vec![1e-4]);
+    let data_extreme = DataEnv::new().with_real("t_max", 1e-4);
+    assert_parity_and_fd(
+        src,
+        "WienerEdge",
+        &bound_extreme,
+        &data_extreme,
+        &[
+            vec![0.0, 0.0, 1e4],
+            vec![0.0, 0.0, -1e4],
+            vec![0.0, 0.0, 0.0],
+        ],
+        1e-10,
+        1e-6,
+    );
+}
