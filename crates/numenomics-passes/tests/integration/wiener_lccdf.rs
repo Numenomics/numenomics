@@ -384,9 +384,10 @@ model WienerUltra(t_max: real) {
     let reg = ModuleRegistry::new();
     let ultra_model = compile_source(src_ultra, &reg, Some("WienerUltra")).expect("compile");
     check_model(&ultra_model).expect("check_model");
-    for (u_val, mu_val) in [
-        (7e-23_f64, 7.142_857_142_857_143e21_f64),
-        (3e-23_f64, 1.666_666_666_666_666_4e22_f64),
+    for (u_val, mu_val, expect_near_neg_ln2) in [
+        (1.8e-22_f64, 6.944_444_444_444_444e21_f64, false),
+        (7e-23_f64, 7.142_857_142_857_143e21_f64, true),
+        (3e-23_f64, 1.666_666_666_666_666_4e22_f64, true),
     ] {
         let bound_u = BoundData::new().with_reals("t_max", vec![u_val]);
         let data_u = DataEnv::new().with_real("t_max", u_val);
@@ -409,10 +410,13 @@ model WienerUltra(t_max: real) {
         // Also verify standalone `numenomics_ir::wiener` value and exact forward-mode Dual
         // derivatives match compiled reverse-mode AD to machine precision (< 1e-10 relative).
         let ir_val = wiener_lccdf(u_val, 1.0, 0.0, 0.5, mu_val);
-        assert!(
-            ir_val.is_finite() && (ir_val - (-std::f64::consts::LN_2)).abs() < 1e-4,
-            "expected ir wiener_lccdf near -ln(2) at u={u_val:e}, mu={mu_val:e}, got {ir_val}"
-        );
+        assert!(ir_val.is_finite() && ir_val <= 0.0);
+        if expect_near_neg_ln2 {
+            assert!(
+                (ir_val - (-std::f64::consts::LN_2)).abs() < 1e-4,
+                "expected ir wiener_lccdf near -ln(2) at u={u_val:e}, mu={mu_val:e}, got {ir_val}"
+            );
+        }
         let t_c = numenomics_ir::scalar::Dual::constant(u_val);
         let d_alpha = numenomics_ir::wiener::wiener_lccdf_decision_time(
             &t_c,
@@ -446,9 +450,14 @@ model WienerUltra(t_max: real) {
             );
         }
 
-        // Coordinate-scaled central FD check (at u ~ 1e-23, the IEEE-754 theoretical floor of
-        // any central FD stencil on `0.5 - mu*u` is `(ulp(0.5)/sqrt(2u))^(2/3) ~ 3e-4`).
-        let steps = [2e-13_f64, 4e-13_f64, 2e9_f64];
+        // Coordinate-scaled central FD check (at a1 ~ 0 with u ~ 1e-23, the IEEE-754 floor of
+        // any central FD stencil on `0.5 - mu*u` is `(ulp(0.5)/sqrt(2u))^(2/3) ~ 3e-4`; away
+        // from the boundary at u = 1.8e-22, mu*u = 1.25, central FD matches to < 1e-6).
+        let (steps, fd_tol) = if expect_near_neg_ln2 {
+            ([2e-13_f64, 4e-13_f64, 2e9_f64], 2e-3_f64)
+        } else {
+            ([1e-6_f64, 1e-6_f64, 1e15_f64], 1e-6_f64)
+        };
         let mut dummy = [0.0; 3];
         for (i, &h) in steps.iter().enumerate() {
             let mut qp = q;
@@ -463,7 +472,7 @@ model WienerUltra(t_max: real) {
             let fd = (plus - minus) / (2.0 * h);
             let rel_err = (grad[i] - fd).abs() / (1.0 + fd.abs());
             assert!(
-                rel_err < 2e-3,
+                rel_err < fd_tol,
                 "grad[{i}] FD mismatch at u={u_val:e}, mu={mu_val:e}: compiled={} fd={fd} rel_err={rel_err}",
                 grad[i]
             );

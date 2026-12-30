@@ -809,7 +809,7 @@ fn wiener_log_survival_small_ref(u: f64, w: f64, mu: f64) -> Option<f64> {
     let one_minus_w = 1.0 - w;
     let mu_u = mu * u;
     let inv_u = 1.0 / u;
-    let inv_sqrt_2u = (0.5 * inv_u).sqrt();
+    let inv_sqrt_2u = 1.0 / (2.0 * u).sqrt();
 
     let straddles_k0 = -w < mu_u && mu_u < one_minus_w;
     let a_up0 = (one_minus_w - mu_u) * inv_sqrt_2u;
@@ -2301,5 +2301,39 @@ pub fn scalar_dist_cens_logp(
             message: format!("non-finite censored log-density in `{}`", family.as_str()),
         },
         Err(o) => o,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wiener_lccdf_logp_binary64_cancellation_regressions() {
+        let site = SourceSpan::SYNTHETIC;
+        // Astra R2 non-straddling 1-ULP case (u = 1.8e-22, w = 0.5, mu = 6.944444444444444e21)
+        // plus Astra R1 boundary/straddle cases.
+        for (u, mu, expect_near_neg_ln2) in [
+            (1.8e-22_f64, 6.944_444_444_444_444e21_f64, false),
+            (7e-23_f64, 7.142_857_142_857_143e21_f64, true),
+            (3e-23_f64, 1.666_666_666_666_666_4e22_f64, true),
+        ] {
+            let Outcome::Finite(val) = wiener_lccdf_logp(u, 1.0, 0.0, 0.5, mu, site) else {
+                panic!("expected Finite wiener_lccdf_logp at u={u:e}, mu={mu:e}");
+            };
+            assert!(val.is_finite() && val <= 0.0);
+            if expect_near_neg_ln2 {
+                assert!(
+                    (val - (-std::f64::consts::LN_2)).abs() < 1e-4,
+                    "expected ~ -ln(2) at u={u:e}, mu={mu:e}, got {val}"
+                );
+            } else {
+                let expected_dominant = -((0.5 - mu * u) / (2.0 * u).sqrt()).powi(2);
+                assert!(
+                    (val - expected_dominant).abs() < 1e6,
+                    "expected ~ {expected_dominant:e} at u={u:e}, mu={mu:e}, got {val:e}"
+                );
+            }
+        }
     }
 }
