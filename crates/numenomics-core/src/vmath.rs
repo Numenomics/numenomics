@@ -741,23 +741,22 @@ fn log1p_sq_div_derivs_one(a: f64, b: f64) -> (f64, f64) {
         return (f64::NAN, f64::NAN);
     }
     if b == f64::INFINITY {
-        return if a.is_infinite() {
-            (f64::NAN, f64::NAN)
-        } else {
+        return if a.is_finite() {
             (0.0, 0.0)
+        } else {
+            (f64::NAN, f64::NAN)
         };
     }
     let s = b.sqrt();
     if a.abs() > s {
-        let inv_a = a.recip();
-        let r = s * inv_a;
-        let q = (1.0 + r * r).recip();
-        ((2.0 * inv_a) * q, -b.recip() * q)
+        let r = s / a;
+        let q = 1.0 + r * r;
+        ((2.0 / q) / a, (-1.0 / q) / b)
     } else {
-        let w = a / s;
-        let w2 = w * w;
-        let q = (1.0 + w2).recip();
-        ((2.0 * w / s) * q, -(w2 / b) * q)
+        let t = a / s;
+        let p = 1.0 + t * t;
+        let w = a / b;
+        ((2.0 * w) / p, -(w / p) * w)
     }
 }
 
@@ -775,13 +774,14 @@ pub fn add_log1p_sq_div_grad_inlined<const FMA: bool>(
 ) {
     let n = g.len();
     if let (Operand::Slice(zs), Operand::Same(nu)) = (a, b)
-        && (1e-150..=1e150).contains(&nu)
+        && (1e-140..=1e140).contains(&nu)
         && !g.contains(&0.0)
     {
         let inv_nu = nu.recip();
-        let inv_s = nu.sqrt().recip();
-        let two_inv_s = 2.0 * inv_s;
-        if zs[..n].iter().all(|&zi| (zi * inv_s).abs() <= 1e150) {
+        if zs[..n].iter().all(|&zi| {
+            let az = zi.abs();
+            az == 0.0 || (1e-140..=1e140).contains(&az)
+        }) {
             match (
                 dst_a.as_deref_mut(),
                 dst_b.as_deref_mut(),
@@ -789,12 +789,12 @@ pub fn add_log1p_sq_div_grad_inlined<const FMA: bool>(
             ) {
                 (Some(da), Some(db), None) => {
                     for i in 0..n {
-                        let w = zs[i] * inv_s;
-                        let w2 = w * w;
-                        let inv_q = (1.0 + w2).recip();
+                        let zi = zs[i];
+                        let z2 = zi * zi;
+                        let inv_d = (nu + z2).recip();
                         let gi = g[i];
-                        let dz = (w * inv_q) * two_inv_s;
-                        let dnu = -((w2 * inv_q) * inv_nu);
+                        let dz = (2.0 * zi) * inv_d;
+                        let dnu = -((z2 * inv_d) * inv_nu);
                         da[i] = madd::<FMA>(gi, dz, da[i]);
                         db[i] = madd::<FMA>(gi, dnu, db[i]);
                     }
@@ -802,12 +802,12 @@ pub fn add_log1p_sq_div_grad_inlined<const FMA: bool>(
                 (Some(da), None, Some(db_s)) => {
                     let mut b_acc = 0.0_f64;
                     for i in 0..n {
-                        let w = zs[i] * inv_s;
-                        let w2 = w * w;
-                        let inv_q = (1.0 + w2).recip();
+                        let zi = zs[i];
+                        let z2 = zi * zi;
+                        let inv_d = (nu + z2).recip();
                         let gi = g[i];
-                        let dz = (w * inv_q) * two_inv_s;
-                        let dnu = -((w2 * inv_q) * inv_nu);
+                        let dz = (2.0 * zi) * inv_d;
+                        let dnu = -((z2 * inv_d) * inv_nu);
                         da[i] = madd::<FMA>(gi, dz, da[i]);
                         b_acc = madd::<FMA>(gi, dnu, b_acc);
                     }
@@ -815,29 +815,29 @@ pub fn add_log1p_sq_div_grad_inlined<const FMA: bool>(
                 }
                 (Some(da), None, None) => {
                     for i in 0..n {
-                        let w = zs[i] * inv_s;
-                        let w2 = w * w;
-                        let inv_q = (1.0 + w2).recip();
-                        let dz = (w * inv_q) * two_inv_s;
+                        let zi = zs[i];
+                        let z2 = zi * zi;
+                        let inv_d = (nu + z2).recip();
+                        let dz = (2.0 * zi) * inv_d;
                         da[i] = madd::<FMA>(g[i], dz, da[i]);
                     }
                 }
                 (None, Some(db), None) => {
                     for i in 0..n {
-                        let w = zs[i] * inv_s;
-                        let w2 = w * w;
-                        let inv_q = (1.0 + w2).recip();
-                        let dnu = -((w2 * inv_q) * inv_nu);
+                        let zi = zs[i];
+                        let z2 = zi * zi;
+                        let inv_d = (nu + z2).recip();
+                        let dnu = -((z2 * inv_d) * inv_nu);
                         db[i] = madd::<FMA>(g[i], dnu, db[i]);
                     }
                 }
                 (None, None, Some(db_s)) => {
                     let mut b_acc = 0.0_f64;
                     for i in 0..n {
-                        let w = zs[i] * inv_s;
-                        let w2 = w * w;
-                        let inv_q = (1.0 + w2).recip();
-                        let dnu = -((w2 * inv_q) * inv_nu);
+                        let zi = zs[i];
+                        let z2 = zi * zi;
+                        let inv_d = (nu + z2).recip();
+                        let dnu = -((z2 * inv_d) * inv_nu);
                         b_acc = madd::<FMA>(g[i], dnu, b_acc);
                     }
                     *db_s += b_acc;
@@ -5005,7 +5005,11 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::cast_precision_loss, clippy::similar_names)]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::similar_names,
+        clippy::too_many_lines
+    )]
     fn log1p_sq_grad_no_intermediate_overflow_and_unaligned_n137_fused_parity() {
         // P2.5 regression: compute `deriv = (2 * x) / (1 + x^2)` BEFORE multiplying by `g` so
         // `x = 1e100, g = 1e250` yields exact `2e150` instead of overflowing `2 * x * g -> +inf`.
@@ -5113,6 +5117,53 @@ mod tests {
                         "unaligned add_lgamma_grad_avx2_slice off={offset} i={i}: got {got} want {want}"
                     );
                 }
+            }
+        }
+
+        // Astra R2 regressions on `add_log1p_sq_div_grad_inlined`:
+        // 1) `z = 1e-250, nu = 1e-100` must NOT prematurely underflow `dnu = -1e-300` (nor `dz = 2e-150`).
+        // 2) `z = 2e150, nu = 1e300` gives exact `dz = 8e-151, dnu = -8e-301`.
+        // 3) `nu <= 0.0` (`-1.0`, `0.0`) gives `NaN` for both `da` and `db`.
+        {
+            let mut da = [0.0_f64; 1];
+            let mut db_s = 0.0_f64;
+            add_log1p_sq_div_grad_inlined::<true>(
+                Some(&mut da),
+                None,
+                Some(&mut db_s),
+                &[1.0],
+                Operand::Slice(&[1e-250]),
+                Operand::Same(1e-100),
+            );
+            assert!((da[0] - 2e-150).abs() <= 4.0 * f64::EPSILON * 2e-150);
+            assert!((db_s + 1e-300).abs() <= 4.0 * f64::EPSILON * 1e-300);
+
+            let mut da2 = [0.0_f64; 1];
+            let mut db2 = [0.0_f64; 1];
+            add_log1p_sq_div_grad_inlined::<false>(
+                Some(&mut da2),
+                Some(&mut db2),
+                None,
+                &[1.0],
+                Operand::Slice(&[2e150]),
+                Operand::Same(1e300),
+            );
+            assert!((da2[0] - 8e-151).abs() <= 4.0 * f64::EPSILON * 8e-151);
+            assert!((db2[0] + 8e-301).abs() <= 4.0 * f64::EPSILON * 8e-301);
+
+            for bad_nu in [-1.0_f64, 0.0] {
+                let mut da_bad = [0.0_f64; 1];
+                let mut db_bad = [0.0_f64; 1];
+                add_log1p_sq_div_grad_inlined::<true>(
+                    Some(&mut da_bad),
+                    Some(&mut db_bad),
+                    None,
+                    &[1.0],
+                    Operand::Slice(&[2.0]),
+                    Operand::Same(bad_nu),
+                );
+                assert!(da_bad[0].is_nan(), "da at nu={bad_nu} must be NaN");
+                assert!(db_bad[0].is_nan(), "db at nu={bad_nu} must be NaN");
             }
         }
     }

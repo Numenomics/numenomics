@@ -742,43 +742,35 @@ fn bin_derivs_1_2(op: BinOp, a: f64, b: f64) -> (f64, f64, f64, f64, f64) {
                 return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
             }
             if b == f64::INFINITY {
-                return if a.is_infinite() {
-                    (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN)
-                } else {
+                return if a.is_finite() {
                     (0.0, 0.0, 0.0, 0.0, 0.0)
+                } else {
+                    (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN)
                 };
             }
-            let ax = a.abs();
             let s = b.sqrt();
-            let inv_b = b.recip();
-            if ax > s {
-                let inv_a = a.recip();
-                let r = s * inv_a;
+            if a.abs() > s {
+                let r = s / a;
                 let r2 = r * r;
-                let q = (1.0 + r2).recip();
+                let q = 1.0 + r2;
                 let q2 = q * q;
-                let fa = (2.0 * inv_a) * q;
-                let fb = -inv_b * q;
-                let faa = if ax > 1e150 {
-                    (-2.0 * inv_a) * inv_a
-                } else {
-                    2.0 * (r2 - 1.0) * (inv_a * inv_a) * q2
-                };
-                let fab = -(((2.0 * inv_a) * inv_a) * inv_a) * q2;
-                let fbb = (inv_b * inv_b) * (1.0 + 2.0 * r2) * q2;
+                let fa = (2.0 / q) / a;
+                let fb = (-1.0 / q) / b;
+                let faa = ((2.0 * (r2 - 1.0) / q2) / a) / a;
+                let fab = (((-2.0 / q2) / a) / a) / a;
+                let fbb = (((1.0 + 2.0 * r2) / q2) / b) / b;
                 (fa, fb, faa, fab, fbb)
             } else {
-                let w = a / s;
-                let w2 = w * w;
-                let q = (1.0 + w2).recip();
-                let q2 = q * q;
-                let w_over_s = w / s;
-                let w2_over_b = w2 * inv_b;
-                let fa = (2.0 * w_over_s) * q;
-                let fb = -w2_over_b * q;
-                let faa = (2.0 * (1.0 - w2) * inv_b) * q2;
-                let fab = -((2.0 * w_over_s) * inv_b) * q2;
-                let fbb = (w2_over_b * inv_b) * (2.0 + w2) * q2;
+                let t = a / s;
+                let t2 = t * t;
+                let p = 1.0 + t2;
+                let p2 = p * p;
+                let w = a / b;
+                let fa = (2.0 * w) / p;
+                let fb = -(w / p) * w;
+                let faa = (2.0 * (1.0 - t2) / p2) / b;
+                let fab = -((2.0 * w) / p2) / b;
+                let fbb = ((w / b) * ((2.0 + t2) / p2)) * w;
                 (fa, fb, faa, fab, fbb)
             }
         }

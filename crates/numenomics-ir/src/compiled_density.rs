@@ -3219,4 +3219,167 @@ mod tests {
             assert_eq!(g_eta[0], 0.0, "BinomialLogit grad y={y} n={n} eta={eta:e}");
         }
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn log1p_sq_div_astra_r2_invalid_domain_large_comparable_and_tiny_underflow_parity() {
+        use crate::graph::expr::bin_derivatives;
+        use crate::program::{ProgramBuilder, ProgramScratch};
+        use crate::scalar::{Dual, Jet2, Real};
+
+        let mut b = DensityBuilder::over_reals(2);
+        b.add_factor(
+            &FactorKind::Expression,
+            &[Expr::slot(0).log1p_sq_div(Expr::slot(1))],
+        )
+        .unwrap();
+        let density = b.finish().unwrap();
+
+        let mut pb = ProgramBuilder::new(2, Vec::new());
+        let (s0, s1) = (pb.slot(0), pb.slot(1));
+        let root = pb.bin(BinOp::Log1pSqDiv, s0, s1);
+        let sym_g = pb.gradient(root, &[s0, s1]).unwrap();
+        let sym_da = sym_g[0].expect("sym da");
+        let sym_db = sym_g[1].expect("sym db");
+        let (sym_prog, sym_pos) = pb.finish(&[sym_da, sym_db]);
+        let mut sym_sc = ProgramScratch::default();
+        let mut sc = DensityScratch::default();
+
+        // 1. Invalid domain (`nu <= 0.0`, `z = 2.0`): `NaN` value AND `NaN` derivatives across
+        //    `Dual`, `Jet2`, `bin_derivatives`, VJP, and HVP!
+        for bad_nu in [-1.0_f64, 0.0] {
+            let da_d = Dual::log1p_sq_div(&Dual::seed(2.0, 1.0), &Dual::cst(bad_nu));
+            let db_d = Dual::log1p_sq_div(&Dual::cst(2.0), &Dual::seed(bad_nu, 1.0));
+            assert!(da_d.v.is_nan() && da_d.d.is_nan(), "Dual da nu={bad_nu}");
+            assert!(db_d.v.is_nan() && db_d.d.is_nan(), "Dual db nu={bad_nu}");
+
+            let da_j = Jet2::log1p_sq_div(&Jet2::seed(2.0, 1.0), &Jet2::cst(bad_nu));
+            let db_j = Jet2::log1p_sq_div(&Jet2::cst(2.0), &Jet2::seed(bad_nu, 1.0));
+            assert!(
+                da_j.v.is_nan() && da_j.d.is_nan() && da_j.dd.is_nan(),
+                "Jet2 da nu={bad_nu}"
+            );
+            assert!(
+                db_j.v.is_nan() && db_j.d.is_nan() && db_j.dd.is_nan(),
+                "Jet2 db nu={bad_nu}"
+            );
+
+            let (ba, bb) = bin_derivatives(BinOp::Log1pSqDiv, 2.0, bad_nu);
+            assert!(ba.is_nan() && bb.is_nan());
+
+            let mut grad = [1.0; 2];
+            assert_eq!(
+                density.log_density_grad(&[2.0, bad_nu], &mut grad, &mut sc),
+                f64::NEG_INFINITY
+            );
+            let mut hvp = [1.0; 2];
+            assert_eq!(
+                density.log_density_hvp(&[2.0, bad_nu], &[1.0, 0.0], &mut hvp, &mut sc),
+                Some(f64::NEG_INFINITY)
+            );
+        }
+
+        // 2. Large comparable operands (`z = 2e150, nu = 1e300` -> `r = 0.5, q = 1.25`):
+        //    exact `dzz = -2.4e-301` (not `-5e-301`!), `dz = 8e-151`, `dnu = -8e-301`, plus
+        //    `z = 2e50, nu = 1e100` where `dznu = -1.6e-151` and `dnunu = 9.6e-201` are normal.
+        // 3. Tiny `z = 1e-250, nu = 1e-100`: exact `dz = 2e-150`, `dnu = -1e-300`, `dzz = 2e100`,
+        //    `dznu = -2e-50`, `dnunu = 2e-200` (zero premature underflow!).
+        let exact_cases = [
+            (
+                "large_comparable_1e300",
+                2e150_f64,
+                1e300_f64,
+                5.0_f64.ln(),
+                8e-151_f64,
+                -8e-301_f64,
+                -2.4e-301_f64,
+                0.0_f64,
+                0.0_f64,
+            ),
+            (
+                "large_comparable_1e100",
+                2e50_f64,
+                1e100_f64,
+                5.0_f64.ln(),
+                8e-51_f64,
+                -8e-101_f64,
+                -2.4e-101_f64,
+                -1.6e-151_f64,
+                9.6e-201_f64,
+            ),
+            (
+                "tiny_no_premature_underflow",
+                1e-250_f64,
+                1e-100_f64,
+                0.0_f64,
+                2e-150_f64,
+                -1e-300_f64,
+                2e100_f64,
+                -2e-50_f64,
+                2e-200_f64,
+            ),
+        ];
+
+        for (label, z, nu, want_v, want_dz, want_dnu, want_dzz, want_dznu, want_dnunu) in
+            exact_cases
+        {
+            let check = |got: f64, want: f64, what: &str| {
+                assert!(
+                    !got.is_nan()
+                        && (got - want).abs() <= 16.0 * f64::EPSILON * want.abs().max(1e-320),
+                    "{label} {what}: got {got:e} want {want:e}"
+                );
+            };
+
+            let d_z = Dual::log1p_sq_div(&Dual::seed(z, 1.0), &Dual::cst(nu));
+            let d_nu = Dual::log1p_sq_div(&Dual::cst(z), &Dual::seed(nu, 1.0));
+            check(d_z.v, want_v, "Dual v");
+            check(d_z.d, want_dz, "Dual dz");
+            check(d_nu.d, want_dnu, "Dual dnu");
+
+            let j_z = Jet2::log1p_sq_div(&Jet2::seed(z, 1.0), &Jet2::cst(nu));
+            let j_nu = Jet2::log1p_sq_div(&Jet2::cst(z), &Jet2::seed(nu, 1.0));
+            check(j_z.d, want_dz, "Jet2 dz");
+            check(j_z.dd, want_dzz, "Jet2 dzz");
+            check(j_nu.d, want_dnu, "Jet2 dnu");
+            check(j_nu.dd, want_dnunu, "Jet2 dnunu");
+
+            let mut grad = [0.0; 2];
+            let lp = density.log_density_grad(&[z, nu], &mut grad, &mut sc);
+            check(lp, want_v, "VJP lp");
+            check(grad[0], want_dz, "VJP dz");
+            check(grad[1], want_dnu, "VJP dnu");
+
+            sym_prog.forward(&mut sym_sc, |s| {
+                s[0] = z;
+                s[1] = nu;
+            });
+            check(
+                sym_sc.vals[sym_pos[sym_da as usize] as usize],
+                want_dz,
+                "sym dz",
+            );
+            check(
+                sym_sc.vals[sym_pos[sym_db as usize] as usize],
+                want_dnu,
+                "sym dnu",
+            );
+
+            let mut hvp_z = [0.0; 2];
+            let hlp_z = density
+                .log_density_hvp(&[z, nu], &[1.0, 0.0], &mut hvp_z, &mut sc)
+                .expect("finite HVP along z");
+            check(hlp_z, want_v, "HVP z lp");
+            check(hvp_z[0], want_dzz, "HVP dzz");
+            check(hvp_z[1], want_dznu, "HVP dznu");
+
+            let mut hvp_nu = [0.0; 2];
+            let hlp_nu = density
+                .log_density_hvp(&[z, nu], &[0.0, 1.0], &mut hvp_nu, &mut sc)
+                .expect("finite HVP along nu");
+            check(hlp_nu, want_v, "HVP nu lp");
+            check(hvp_nu[0], want_dznu, "HVP dnuz");
+            check(hvp_nu[1], want_dnunu, "HVP dnunu");
+        }
+    }
 }

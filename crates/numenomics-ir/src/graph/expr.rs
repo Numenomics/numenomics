@@ -663,23 +663,22 @@ pub(crate) fn bin_derivatives(op: BinOp, a: f64, b: f64) -> (f64, f64) {
             if a.is_nan() || b.is_nan() || b <= 0.0 {
                 (f64::NAN, f64::NAN)
             } else if b == f64::INFINITY {
-                if a.is_infinite() {
-                    (f64::NAN, f64::NAN)
-                } else {
+                if a.is_finite() {
                     (0.0, 0.0)
+                } else {
+                    (f64::NAN, f64::NAN)
                 }
             } else {
                 let s = b.sqrt();
                 if a.abs() > s {
-                    let inv_a = a.recip();
-                    let r = s * inv_a;
-                    let q = (1.0 + r * r).recip();
-                    ((2.0 * inv_a) * q, -b.recip() * q)
+                    let r = s / a;
+                    let q = 1.0 + r * r;
+                    ((2.0 / q) / a, (-1.0 / q) / b)
                 } else {
-                    let w = a / s;
-                    let w2 = w * w;
-                    let q = (1.0 + w2).recip();
-                    ((2.0 * w / s) * q, -(w2 / b) * q)
+                    let t = a / s;
+                    let p = 1.0 + t * t;
+                    let w = a / b;
+                    ((2.0 * w) / p, -(w / p) * w)
                 }
             }
         }
