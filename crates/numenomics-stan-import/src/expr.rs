@@ -1444,6 +1444,28 @@ impl Expr {
                 if subs.iter().all(Option::is_none) {
                     return Ok(Self::new(base.node, ty));
                 }
+                // After removing `axis`, any remaining `Some(other)` after a `None` must be
+                // a typed plate index of a distinct dimension (otherwise `.num` refuses it
+                // as an ambiguous column index, so let `lift_comps` fall back to `scan_all`).
+                let base_dims = base.ty.dims();
+                let mut has_none_before = false;
+                for (i, s) in subs.iter().enumerate() {
+                    match s {
+                        None => has_none_before = true,
+                        Some(other) if has_none_before => {
+                            let ok = matches!(
+                                &other.node,
+                                Node::Plate(p)
+                                    if base_dims.get(i) == Some(&p.dim)
+                                        && base_dims[..i].iter().all(|d| *d != p.dim)
+                            );
+                            if !ok {
+                                return Err(not_liftable());
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
                 Node::Index { base, subs }
             }
             // Only a scalar `select` skips the branch it does not take.

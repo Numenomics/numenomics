@@ -15,7 +15,7 @@ use crate::order::topological;
 use crate::range::{Need, Range};
 use crate::refusal::{Refusal, refuse};
 use crate::render::{BoundLocal, Facts, Renderer, lag};
-use crate::translate::{Name, Translator, assign};
+use crate::translate::{Name, RecurrenceCarry, Translator, assign};
 use numenomics_model::DistFamily;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -759,7 +759,7 @@ impl Emitter {
                 end,
                 body,
                 line,
-            } => self.for_loop(var, start, end, body, *line),
+            } => self.for_loop(var, start, end, body, *line, rest),
             StanStmt::Unsupported {
                 construct,
                 hint,
@@ -783,6 +783,7 @@ impl Emitter {
         end: &StanExpr,
         body: &[StanStmt],
         line: usize,
+        rest: &[StanStmt],
     ) -> Res<()> {
         let at = |r: Refusal| r.at(line);
         if is_two(start)
@@ -790,6 +791,14 @@ impl Emitter {
             && self.try_recurrence_loop(var, end, body, line)?
         {
             return Ok(());
+        }
+        if is_one(start) && self.loops.is_empty() {
+            if self.try_outer_plate_recurrence_loop(var, end, body, line)? {
+                return Ok(());
+            }
+            if self.try_recurrence_init_loop(var, end, body, line, rest)? {
+                return Ok(());
+            }
         }
         if !is_one(start) {
             return refuse(
@@ -867,6 +876,12 @@ impl Emitter {
             return Ok(false);
         };
 
+        // Try 2D outer-time recurrence (`state[t] = ...`, `for (k in 1:K) state[t, k] = ...`,
+        // or static `state[t, 1] = ...; state[t, 2] = ...;`).
+        if self.try_2d_time_recurrence_loop(var, &dim, body, line)? {
+            return Ok(true);
+        }
+
         // Every statement in the loop must be `target[var] = value` for a distinct
         // `Name::RecurrenceInit` 1D variable declared over `dim`.
         let mut entries: Vec<RecurrenceEntry<'_>> = Vec::new();
@@ -890,7 +905,13 @@ impl Emitter {
             if !seen_targets.insert(target.as_str()) {
                 return Ok(false);
             }
-            let Some(Name::RecurrenceInit { ty, decl, init }) = self.scope.names.get(target) else {
+            let Some(Name::RecurrenceInit {
+                ty,
+                decl,
+                init,
+                time_axis: 0,
+            }) = self.scope.names.get(target)
+            else {
                 return Ok(false);
             };
             if ty.dims() != [dim.clone()] {
@@ -966,7 +987,13 @@ impl Emitter {
                 },
                 state_el_ty.clone(),
             );
-            this.scope.recurrence_carry = Some((state_var.clone(), var.to_owned(), carry_expr));
+            this.scope.recurrence_carry = Some(RecurrenceCarry {
+                var: state_var.clone(),
+                time_var: var.to_owned(),
+                time_axis: None,
+                required_plate_var: None,
+                carry_expr,
+            });
             this.scope.recurrence_step_helpers.clear();
             let mut state_step = None;
             for entry in &entries {
@@ -1131,6 +1158,930 @@ impl Emitter {
         Ok(true)
     }
 
+    fn check_recurrence_loop_var(&self, var: &str, line: usize) -> Res<()> {
+        let at = |r: Refusal| r.at(line);
+        check_name(var).map_err(at)?;
+        if self.globals.contains(var) || self.is_loop_var(var) {
+            return Err(redeclared(var, line));
+        }
+        if self.scope.dims.is_alias(var) || self.leaves.iter().any(|l| l.defines() == Some(var)) {
+            return refuse(
+                format!("loop variable named like the variable {var}"),
+                "`.num` has one scope for both; rename one of them",
+            )
+            .map_err(at);
+        }
+        Ok(())
+    }
+
+    fn fresh_carry_name(&mut self, state_var: &str) -> String {
+        let mut carry_name = format!("prev_{state_var}");
+        while self.idents.contains(&carry_name) || self.globals.contains(&carry_name) {
+            carry_name.push('_');
+        }
+        self.idents.insert(carry_name.clone());
+        carry_name
+    }
+
+    /// Translates straight-line local `StanStmt::Decl` bindings (with initializers) inside
+    /// a recurrence body, returning saved shadowed entries to restore after the pass.
+    fn bind_recurrence_locals(&mut self, decls: &[&StanDecl]) -> Res<Vec<(String, Option<Name>)>> {
+        let mut saved = Vec::with_capacity(decls.len());
+        for decl in decls {
+            let Some(init_expr) = &decl.init else {
+                self.restore_names(saved);
+                return refuse(
+                    format!("uninitialized local `{}` in recurrence", decl.name),
+                    "initialize local variables in a recurrence step when declaring them",
+                )
+                .map_err(|r| r.at(decl.line));
+            };
+            let ty = match self.scope.declared_type(decl) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.restore_names(saved);
+                    return Err(e);
+                }
+            };
+            let val = match self
+                .scope
+                .expr(init_expr, decl.line)
+                .and_then(|v| assign(&ty, v).map_err(|r| r.at(decl.line)))
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    self.restore_names(saved);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = self.enforced_range(decl, &val) {
+                self.restore_names(saved);
+                return Err(e);
+            }
+            let prev = self.scope.names.insert(decl.name.clone(), Name::Value(val));
+            saved.push((decl.name.clone(), prev));
+        }
+        Ok(saved)
+    }
+
+    fn restore_names(&mut self, saved: Vec<(String, Option<Name>)>) {
+        for (name, prev) in saved.into_iter().rev() {
+            match prev {
+                Some(v) => {
+                    self.scope.names.insert(name, v);
+                }
+                None => {
+                    self.scope.names.remove(&name);
+                }
+            }
+        }
+    }
+
+    /// Finalizes a 2D recurrence into a vector-carry `Node::Scan` over `time_plate`
+    /// (with carry dim `other_dim`), wrapping in `Node::Transpose` when `time_axis == 1`.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_2d_recurrence(
+        &mut self,
+        state_var: &str,
+        state_line: usize,
+        state_ty: Ty,
+        state_decl: &StanDecl,
+        time_axis: usize,
+        time_plate: Plate,
+        other_dim: Dim,
+        carry_name: String,
+        init_expr: Expr,
+        step_expr: Expr,
+    ) -> Res<()> {
+        let at = |r: Refusal| r.at(state_line);
+        let init_lifted = match init_expr.lift_comps().map_err(at) {
+            Ok(v) => v,
+            Err(err) => return self.refuse_name(state_var, err),
+        };
+        let step_lifted = match step_expr.lift_comps().map_err(at) {
+            Ok(v) => v,
+            Err(err) => return self.refuse_name(state_var, err),
+        };
+        let init_range = self.enforced_range(state_decl, &init_lifted);
+        let step_range = init_range.and_then(|ir| {
+            let sr = self.enforced_range(state_decl, &step_lifted)?;
+            Ok(ir.join(sr))
+        });
+        let scan_range = match step_range {
+            Ok(r) => r,
+            Err(err) => return self.refuse_name(state_var, err),
+        };
+        if !init_lifted.is_defined(Need::EveryDraw) || !step_lifted.is_defined(Need::EveryDraw) {
+            return self.refuse_name(
+                state_var,
+                Refusal::new(
+                    format!("recurrence {state_var} that may be undefined"),
+                    "both the initial value and recurrence step must be defined for every draw",
+                )
+                .at(state_line),
+            );
+        }
+        let scan_ty = Ty::matrix(time_plate.dim.clone(), other_dim);
+        let scan_expr = Expr::new(
+            Node::Scan {
+                plate: time_plate,
+                init: Box::new(init_lifted),
+                carry: carry_name,
+                step: Box::new(step_lifted),
+                select_init: true,
+            },
+            scan_ty,
+        );
+        let bound_expr = if time_axis == 1 {
+            Expr::new(Node::Transpose(Box::new(scan_expr)), state_ty)
+        } else {
+            Expr::new(scan_expr.node, state_ty)
+        };
+        self.bind(state_var, bound_expr, scan_range, state_line);
+        Ok(())
+    }
+
+    /// Lowers a 2D outer-time recurrence `for (t in 2:T) { ... }` whose body updates a single
+    /// initialized 2D variable via whole-slice assignment (`state[t] = ...`), an inner channel
+    /// loop (`for (k in 1:K) state[t, k] = ...`), or static channel assignments (`state[t, 1] = ...; ...`).
+    #[allow(clippy::too_many_lines)]
+    fn try_2d_time_recurrence_loop(
+        &mut self,
+        var: &str,
+        time_dim: &Dim,
+        body: &[StanStmt],
+        line: usize,
+    ) -> Res<bool> {
+        enum Body2D<'a> {
+            WholeSlice {
+                locals: Vec<&'a StanDecl>,
+                value: &'a StanExpr,
+                assign_line: usize,
+            },
+            InnerLoop {
+                outer_locals: Vec<&'a StanDecl>,
+                inner_var: &'a str,
+                inner_end: &'a StanExpr,
+                inner_line: usize,
+                inner_locals: Vec<&'a StanDecl>,
+                value: &'a StanExpr,
+                assign_line: usize,
+            },
+            StaticSlots {
+                locals: Vec<&'a StanDecl>,
+                slots: Vec<(usize, &'a StanExpr, usize)>,
+            },
+        }
+
+        // Split leading straight-line local declarations from the update statement(s).
+        let mut outer_locals = Vec::new();
+        let mut idx = 0;
+        while idx < body.len() {
+            if let StanStmt::Decl(d) = &body[idx] {
+                outer_locals.push(d);
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        let updates = &body[idx..];
+        if updates.is_empty() {
+            return Ok(false);
+        }
+
+        // Identify the single target variable name referenced by the updates.
+        let target_name: &str = match updates {
+            [StanStmt::Assign { target, .. }] => target.as_str(),
+            [StanStmt::For { body: ibody, .. }] => {
+                let Some(StanStmt::Assign { target, .. }) =
+                    ibody.iter().find(|s| matches!(s, StanStmt::Assign { .. }))
+                else {
+                    return Ok(false);
+                };
+                target.as_str()
+            }
+            _ => {
+                let Some(StanStmt::Assign { target, .. }) = updates.first() else {
+                    return Ok(false);
+                };
+                if !updates
+                    .iter()
+                    .all(|s| matches!(s, StanStmt::Assign { target: t, .. } if t == target))
+                {
+                    return Ok(false);
+                }
+                target.as_str()
+            }
+        };
+
+        // Fail closed cleanly if static channel initialization at `t = 1` was incomplete.
+        if let Some(Name::RecurrenceInitPartial { .. }) = self.scope.names.get(target_name) {
+            return refuse(
+                format!("incomplete recurrence initialization for {target_name}"),
+                "initialize every channel at `t = 1` before the recurrence loop",
+            )
+            .map_err(|r| r.at(line));
+        }
+
+        let Some(Name::RecurrenceInit {
+            ty: state_ty,
+            decl: state_decl,
+            init: state_init,
+            time_axis,
+        }) = self.scope.names.get(target_name).cloned()
+        else {
+            return Ok(false);
+        };
+        let dims = state_ty.dims();
+        if dims.len() != 2 || dims[time_axis] != *time_dim {
+            return Ok(false);
+        }
+        let other_dim = dims[1 - time_axis].clone();
+        let state_var = target_name.to_owned();
+
+        // Parse the body shape.
+        let parsed = match updates {
+            [
+                StanStmt::Assign {
+                    target,
+                    indices,
+                    value,
+                    line: aline,
+                },
+            ] if target == target_name
+                && matches_2d_whole_slice_at_var(indices, var, time_axis) =>
+            {
+                Body2D::WholeSlice {
+                    locals: outer_locals,
+                    value,
+                    assign_line: *aline,
+                }
+            }
+            [
+                StanStmt::For {
+                    var: ivar,
+                    start: istart,
+                    end: iend,
+                    body: ibody,
+                    line: inner_loop_line,
+                },
+            ] if is_one(istart) => {
+                let mut inner_locals = Vec::new();
+                let mut j = 0;
+                while j < ibody.len() {
+                    if let StanStmt::Decl(d) = &ibody[j] {
+                        inner_locals.push(d);
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let [
+                    StanStmt::Assign {
+                        target,
+                        indices,
+                        value,
+                        line: aline,
+                    },
+                ] = &ibody[j..]
+                else {
+                    return Ok(false);
+                };
+                if target != target_name || !matches_2d_elem_at_vars(indices, var, ivar, time_axis)
+                {
+                    return Ok(false);
+                }
+                Body2D::InnerLoop {
+                    outer_locals,
+                    inner_var: ivar.as_str(),
+                    inner_end: iend,
+                    inner_line: *inner_loop_line,
+                    inner_locals,
+                    value,
+                    assign_line: *aline,
+                }
+            }
+            _ => {
+                // Static channel assignments: `state[t, 1] = ...; state[t, 2] = ...; ...`
+                let Some(static_len) = self.scope.dims.static_size(&other_dim) else {
+                    return Ok(false);
+                };
+                let mut slots = Vec::with_capacity(updates.len());
+                let mut seen = vec![false; static_len];
+                for stmt in updates {
+                    let StanStmt::Assign {
+                        target,
+                        indices,
+                        value,
+                        line: aline,
+                    } = stmt
+                    else {
+                        return Ok(false);
+                    };
+                    if target != target_name {
+                        return Ok(false);
+                    }
+                    let Some(one_based) = extract_2d_static_slot_at_var(indices, var, time_axis)
+                    else {
+                        return Ok(false);
+                    };
+                    let Some(slot) = usize::try_from(one_based - 1)
+                        .ok()
+                        .filter(|&s| s < static_len)
+                    else {
+                        return refuse(
+                            format!("out-of-bounds channel index in recurrence {state_var}"),
+                            "channel index exceeds the declared static size",
+                        )
+                        .map_err(|r| r.at(*aline));
+                    };
+                    if seen[slot] {
+                        return refuse(
+                            format!("duplicate channel assignment in recurrence {state_var}"),
+                            "assign each static channel at most once per recurrence step",
+                        )
+                        .map_err(|r| r.at(*aline));
+                    }
+                    seen[slot] = true;
+                    slots.push((slot, value, *aline));
+                }
+                if !seen.iter().all(|&s| s) {
+                    return refuse(
+                        format!("incomplete channel recurrence for {state_var}"),
+                        "assign every static channel once inside the recurrence loop",
+                    )
+                    .map_err(|r| r.at(line));
+                }
+                Body2D::StaticSlots {
+                    locals: outer_locals,
+                    slots,
+                }
+            }
+        };
+
+        self.check_recurrence_loop_var(var, line)?;
+        let time_plate = Plate {
+            var: var.to_owned(),
+            dim: time_dim.clone(),
+        };
+        let carry_name = self.fresh_carry_name(&state_var);
+        let carry_ty = Ty::vector(other_dim.clone());
+        let elem_ty = state_ty.first_removed().first_removed();
+
+        let shadowed_t = self
+            .scope
+            .names
+            .insert(var.to_owned(), Name::Value(Expr::plate(&time_plate)));
+
+        let translate_pass = |this: &mut Self, carry_param: bool| -> Res<(Expr, usize)> {
+            let carry_expr = Expr::new(
+                Node::Var {
+                    name: carry_name.clone(),
+                    kind: VarKind::Carry { param: carry_param },
+                    range: Range::ALL,
+                },
+                carry_ty.clone(),
+            );
+            this.scope.recurrence_carry = Some(RecurrenceCarry {
+                var: state_var.clone(),
+                time_var: var.to_owned(),
+                time_axis: Some(time_axis),
+                required_plate_var: None,
+                carry_expr,
+            });
+            let res = match &parsed {
+                Body2D::WholeSlice {
+                    locals,
+                    value,
+                    assign_line,
+                } => {
+                    let saved_locals = this.bind_recurrence_locals(locals)?;
+                    let r = this
+                        .scope
+                        .expr(value, *assign_line)
+                        .and_then(|v| assign(&carry_ty, v).map_err(|e| e.at(*assign_line)))
+                        .map(|v| (v, *assign_line));
+                    this.restore_names(saved_locals);
+                    r
+                }
+                Body2D::InnerLoop {
+                    outer_locals,
+                    inner_var,
+                    inner_end,
+                    inner_line,
+                    inner_locals,
+                    value,
+                    assign_line,
+                } => {
+                    if *inner_var == var {
+                        return Err(redeclared(inner_var, *inner_line));
+                    }
+                    this.check_recurrence_loop_var(inner_var, *inner_line)?;
+                    let idim = this
+                        .scope
+                        .dims
+                        .resolve(inner_end)
+                        .map_err(|r| r.at(*inner_line))?;
+                    if idim != other_dim {
+                        return refuse(
+                            "loop over a different size",
+                            "the inner recurrence loop must run over the variable's channel dimension",
+                        )
+                        .map_err(|r| r.at(*inner_line));
+                    }
+                    let inner_plate = Plate {
+                        var: (*inner_var).to_owned(),
+                        dim: idim,
+                    };
+                    let saved_outer = this.bind_recurrence_locals(outer_locals)?;
+                    let prev_inner = this.scope.names.insert(
+                        (*inner_var).to_owned(),
+                        Name::Value(Expr::plate(&inner_plate)),
+                    );
+                    let r = (|| {
+                        let saved_inner = this.bind_recurrence_locals(inner_locals)?;
+                        let body_res = this
+                            .scope
+                            .expr(value, *assign_line)
+                            .and_then(|v| assign(&elem_ty, v).map_err(|e| e.at(*assign_line)));
+                        this.restore_names(saved_inner);
+                        let body = body_res?;
+                        let mut fresh = this.new_frame(inner_plate.clone());
+                        let _ = write!(fresh.plate.var, "#{}", fresh.id);
+                        let renamed = body
+                            .replace_plates(&[(inner_plate.clone(), Expr::plate(&fresh.plate))])
+                            .map_err(|e| e.at(*assign_line))?;
+                        let comp = Expr::new(
+                            Node::Comp {
+                                vars: vec![fresh.plate],
+                                body: Box::new(renamed),
+                            },
+                            carry_ty.clone(),
+                        );
+                        Ok((comp, *assign_line))
+                    })();
+                    this.restore_names(vec![((*inner_var).to_owned(), prev_inner)]);
+                    this.restore_names(saved_outer);
+                    r
+                }
+                Body2D::StaticSlots { locals, slots } => {
+                    let saved_locals = this.bind_recurrence_locals(locals)?;
+                    let r = (|| {
+                        let mut ordered = vec![None; slots.len()];
+                        let mut first_line = line;
+                        for (i, &(slot, value, aline)) in slots.iter().enumerate() {
+                            if i == 0 {
+                                first_line = aline;
+                            }
+                            let raw = this.scope.expr(value, aline)?;
+                            let val = assign(&elem_ty, raw).map_err(|e| e.at(aline))?;
+                            ordered[slot] = Some(val);
+                        }
+                        let elems: Vec<Expr> = ordered.into_iter().flatten().collect();
+                        Ok((Expr::new(Node::VecLit(elems), carry_ty.clone()), first_line))
+                    })();
+                    this.restore_names(saved_locals);
+                    r
+                }
+            };
+            this.scope.recurrence_carry = None;
+            res
+        };
+
+        let step_result = translate_pass(self, false).and_then(|(step, aline)| {
+            if state_init.depends_on_param() || step.depends_on_param() {
+                translate_pass(self, true)
+            } else {
+                Ok((step, aline))
+            }
+        });
+        match shadowed_t {
+            Some(previous) => self.scope.names.insert(var.to_owned(), previous),
+            None => self.scope.names.remove(var),
+        };
+        let (state_step, state_line) = match step_result {
+            Ok(pair) => pair,
+            Err(err) => return self.refuse_name(&state_var, err).map(|()| true),
+        };
+        self.finish_2d_recurrence(
+            &state_var,
+            state_line,
+            state_ty,
+            &state_decl,
+            time_axis,
+            time_plate,
+            other_dim,
+            carry_name,
+            state_init,
+            state_step,
+        )?;
+        Ok(true)
+    }
+
+    /// Lowers an outer-plate, inner-time 2D recurrence:
+    /// `for (c in 1:C) { x[c, 1] = init_c; for (t in 2:T) x[c, t] = step(x[c, t - 1]); }`
+    /// (and symmetric `x[1, c]` / `x[t, c]`, or separated init followed by `for (c in 1:C) for (t in 2:T) ...`).
+    #[allow(clippy::too_many_lines)]
+    fn try_outer_plate_recurrence_loop(
+        &mut self,
+        plate_var: &str,
+        plate_end: &StanExpr,
+        body: &[StanStmt],
+        line: usize,
+    ) -> Res<bool> {
+        struct OuterTarget<'a> {
+            name: &'a str,
+            time_axis: usize,
+            time_var: &'a str,
+            time_end: &'a StanExpr,
+            time_line: usize,
+            init_rhs: Option<(&'a StanExpr, usize)>,
+            inner_locals: Vec<&'a StanDecl>,
+            step_rhs: &'a StanExpr,
+            step_line: usize,
+        }
+        if !body
+            .iter()
+            .any(|s| matches!(s, StanStmt::For { start, .. } if is_two(start)))
+        {
+            return Ok(false);
+        }
+        let Ok(other_dim) = self.scope.dims.resolve(plate_end) else {
+            return Ok(false);
+        };
+
+        // Partition body into optional leading local decls, optional `t = 1` init assigns,
+        // and one or more `for (t in 2:T)` recurrence loops.
+
+        let mut outer_locals: Vec<&StanDecl> = Vec::new();
+        let mut inits: BTreeMap<&str, (usize, &StanExpr, usize)> = BTreeMap::new();
+        let mut targets: Vec<OuterTarget<'_>> = Vec::new();
+        let mut seen_step_targets: BTreeSet<&str> = BTreeSet::new();
+
+        for stmt in body {
+            match stmt {
+                StanStmt::Decl(d) if targets.is_empty() && inits.is_empty() => {
+                    outer_locals.push(d);
+                }
+                StanStmt::Assign {
+                    target,
+                    indices,
+                    value,
+                    line: aline,
+                } if targets.is_empty() => {
+                    let Some(time_axis) = match_2d_init_at_plate(indices, plate_var) else {
+                        return Ok(false);
+                    };
+                    if inits
+                        .insert(target.as_str(), (time_axis, value, *aline))
+                        .is_some()
+                    {
+                        return Ok(false);
+                    }
+                }
+                StanStmt::For {
+                    var: tvar,
+                    start: tstart,
+                    end: tend,
+                    body: tbody,
+                    line: tline,
+                } if is_two(tstart) => {
+                    let mut inner_locals = Vec::new();
+                    let mut j = 0;
+                    while j < tbody.len() {
+                        if let StanStmt::Decl(d) = &tbody[j] {
+                            inner_locals.push(d);
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let [
+                        StanStmt::Assign {
+                            target,
+                            indices,
+                            value,
+                            line: sline,
+                        },
+                    ] = &tbody[j..]
+                    else {
+                        return Ok(false);
+                    };
+                    let Some(time_axis) = match_2d_step_at_plate_and_time(indices, plate_var, tvar)
+                    else {
+                        return Ok(false);
+                    };
+                    if !seen_step_targets.insert(target.as_str()) {
+                        return Ok(false);
+                    }
+                    let init_rhs = match inits.remove(target.as_str()) {
+                        Some((init_axis, init_e, init_l)) if init_axis == time_axis => {
+                            Some((init_e, init_l))
+                        }
+                        Some(_) => return Ok(false),
+                        None => None,
+                    };
+                    targets.push(OuterTarget {
+                        name: target.as_str(),
+                        time_axis,
+                        time_var: tvar.as_str(),
+                        time_end: tend,
+                        time_line: *tline,
+                        init_rhs,
+                        inner_locals,
+                        step_rhs: value,
+                        step_line: *sline,
+                    });
+                }
+                _ => return Ok(false),
+            }
+        }
+
+        if targets.is_empty() || !inits.is_empty() {
+            return Ok(false);
+        }
+
+        // Verify every target is a matching 2D `Declared` (if initialized inline) or `RecurrenceInit`.
+        for t in &targets {
+            match (t.init_rhs.is_some(), self.scope.names.get(t.name)) {
+                (true, Some(Name::Declared { ty, depth: 0, .. }))
+                    if ty.dims().len() == 2 && ty.dims()[1 - t.time_axis] == other_dim => {}
+                (
+                    false,
+                    Some(Name::RecurrenceInit {
+                        ty, time_axis: ta, ..
+                    }),
+                ) if *ta == t.time_axis
+                    && ty.dims().len() == 2
+                    && ty.dims()[1 - t.time_axis] == other_dim => {}
+                _ => return Ok(false),
+            }
+        }
+
+        self.check_recurrence_loop_var(plate_var, line)?;
+        let outer_plate = Plate {
+            var: plate_var.to_owned(),
+            dim: other_dim.clone(),
+        };
+        let carry_ty = Ty::vector(other_dim.clone());
+
+        for t in targets {
+            if t.time_var == plate_var {
+                return Err(redeclared(t.time_var, t.time_line));
+            }
+            self.check_recurrence_loop_var(t.time_var, t.time_line)?;
+            let time_dim = self
+                .scope
+                .dims
+                .resolve(t.time_end)
+                .map_err(|r| r.at(t.time_line))?;
+            let (state_ty, state_decl, pre_init) = match self.scope.names.get(t.name).cloned() {
+                Some(Name::Declared { ty, decl, .. }) => (ty, decl, None),
+                Some(Name::RecurrenceInit { ty, decl, init, .. }) => (ty, decl, Some(init)),
+                _ => unreachable!("verified above"),
+            };
+            if state_ty.dims()[t.time_axis] != time_dim {
+                return refuse(
+                    "loop over a different size",
+                    "the recurrence loop must run over the variable's declared time dimension",
+                )
+                .map_err(|r| r.at(t.time_line));
+            }
+            let state_var = t.name.to_owned();
+            let elem_ty = state_ty.first_removed().first_removed();
+            let time_plate = Plate {
+                var: t.time_var.to_owned(),
+                dim: time_dim,
+            };
+            let carry_name = self.fresh_carry_name(&state_var);
+
+            let shadowed_c = self
+                .scope
+                .names
+                .insert(plate_var.to_owned(), Name::Value(Expr::plate(&outer_plate)));
+
+            // Translate init expression (over `outer_plate`) if initialized inside this loop.
+            let init_res: Res<Expr> = match (pre_init, t.init_rhs) {
+                (Some(init), None) => Ok(init),
+                (None, Some((init_e, init_l))) => {
+                    let saved_outer = self.bind_recurrence_locals(&outer_locals)?;
+                    let r = self
+                        .scope
+                        .expr(init_e, init_l)
+                        .and_then(|v| assign(&elem_ty, v).map_err(|e| e.at(init_l)))
+                        .and_then(|body| {
+                            let mut fresh = self.new_frame(outer_plate.clone());
+                            let _ = write!(fresh.plate.var, "#{}", fresh.id);
+                            let renamed = body
+                                .replace_plates(&[(outer_plate.clone(), Expr::plate(&fresh.plate))])
+                                .map_err(|e| e.at(init_l))?;
+                            Ok(Expr::new(
+                                Node::Comp {
+                                    vars: vec![fresh.plate],
+                                    body: Box::new(renamed),
+                                },
+                                carry_ty.clone(),
+                            ))
+                        });
+                    self.restore_names(saved_outer);
+                    r
+                }
+                _ => unreachable!("verified above"),
+            };
+
+            let state_init = match init_res {
+                Ok(v) => v,
+                Err(err) => {
+                    self.restore_names(vec![(plate_var.to_owned(), shadowed_c)]);
+                    return self.refuse_name(&state_var, err).map(|()| true);
+                }
+            };
+
+            let shadowed_t = self
+                .scope
+                .names
+                .insert(t.time_var.to_owned(), Name::Value(Expr::plate(&time_plate)));
+
+            let translate_pass = |this: &mut Self, carry_param: bool| -> Res<Expr> {
+                let carry_expr = Expr::new(
+                    Node::Var {
+                        name: carry_name.clone(),
+                        kind: VarKind::Carry { param: carry_param },
+                        range: Range::ALL,
+                    },
+                    carry_ty.clone(),
+                );
+                this.scope.recurrence_carry = Some(RecurrenceCarry {
+                    var: state_var.clone(),
+                    time_var: t.time_var.to_owned(),
+                    time_axis: Some(t.time_axis),
+                    required_plate_var: Some(plate_var.to_owned()),
+                    carry_expr,
+                });
+                let saved_outer = match this.bind_recurrence_locals(&outer_locals) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        this.scope.recurrence_carry = None;
+                        return Err(e);
+                    }
+                };
+                let r = (|| {
+                    let saved_inner = this.bind_recurrence_locals(&t.inner_locals)?;
+                    let step_res = this
+                        .scope
+                        .expr(t.step_rhs, t.step_line)
+                        .and_then(|v| assign(&elem_ty, v).map_err(|e| e.at(t.step_line)));
+                    this.restore_names(saved_inner);
+                    let body = step_res?;
+                    let mut fresh = this.new_frame(outer_plate.clone());
+                    let _ = write!(fresh.plate.var, "#{}", fresh.id);
+                    let renamed = body
+                        .replace_plates(&[(outer_plate.clone(), Expr::plate(&fresh.plate))])
+                        .map_err(|e| e.at(t.step_line))?;
+                    Ok(Expr::new(
+                        Node::Comp {
+                            vars: vec![fresh.plate],
+                            body: Box::new(renamed),
+                        },
+                        carry_ty.clone(),
+                    ))
+                })();
+                this.restore_names(saved_outer);
+                this.scope.recurrence_carry = None;
+                r
+            };
+
+            let step_result = translate_pass(self, false).and_then(|step| {
+                if state_init.depends_on_param() || step.depends_on_param() {
+                    translate_pass(self, true)
+                } else {
+                    Ok(step)
+                }
+            });
+
+            self.restore_names(vec![
+                (plate_var.to_owned(), shadowed_c),
+                (t.time_var.to_owned(), shadowed_t),
+            ]);
+
+            let state_step = match step_result {
+                Ok(s) => s,
+                Err(err) => return self.refuse_name(&state_var, err).map(|()| true),
+            };
+            self.finish_2d_recurrence(
+                &state_var,
+                t.step_line,
+                state_ty,
+                &state_decl,
+                t.time_axis,
+                time_plate,
+                other_dim.clone(),
+                carry_name,
+                state_init,
+                state_step,
+            )?;
+        }
+        Ok(true)
+    }
+
+    /// Lowers a standalone `for (c in 1:C) { x[c, 1] = ...; }` (or `x[1, k] = ...`)
+    /// initialization loop preceding a 2D recurrence loop in `rest`.
+    fn try_recurrence_init_loop(
+        &mut self,
+        plate_var: &str,
+        plate_end: &StanExpr,
+        body: &[StanStmt],
+        line: usize,
+        rest: &[StanStmt],
+    ) -> Res<bool> {
+        if body.is_empty() {
+            return Ok(false);
+        }
+        let Ok(other_dim) = self.scope.dims.resolve(plate_end) else {
+            return Ok(false);
+        };
+        let mut entries = Vec::with_capacity(body.len());
+        let mut seen = BTreeSet::new();
+        for stmt in body {
+            let StanStmt::Assign {
+                target,
+                indices,
+                value,
+                line: aline,
+            } = stmt
+            else {
+                return Ok(false);
+            };
+            let Some(time_axis) = match_2d_init_at_plate(indices, plate_var) else {
+                return Ok(false);
+            };
+            if !seen.insert(target.as_str()) {
+                return Ok(false);
+            }
+            if has_2d_recurrence_loop_for(target, rest) != Some(time_axis) {
+                return Ok(false);
+            }
+            let Some(Name::Declared { ty, depth: 0, decl }) = self.scope.names.get(target).cloned()
+            else {
+                return Ok(false);
+            };
+            if ty.dims().len() != 2 || ty.dims()[1 - time_axis] != other_dim {
+                return Ok(false);
+            }
+            entries.push((target.clone(), ty, decl, time_axis, value, *aline));
+        }
+        self.check_recurrence_loop_var(plate_var, line)?;
+        let plate = Plate {
+            var: plate_var.to_owned(),
+            dim: other_dim.clone(),
+        };
+        let carry_ty = Ty::vector(other_dim);
+        let shadowed = self
+            .scope
+            .names
+            .insert(plate_var.to_owned(), Name::Value(Expr::plate(&plate)));
+        for (target, ty, decl, time_axis, value, aline) in entries {
+            let elem_ty = ty.first_removed().first_removed();
+            let res = self
+                .scope
+                .expr(value, aline)
+                .and_then(|v| assign(&elem_ty, v).map_err(|e| e.at(aline)))
+                .and_then(|body| {
+                    let mut fresh = self.new_frame(plate.clone());
+                    let _ = write!(fresh.plate.var, "#{}", fresh.id);
+                    let renamed = body
+                        .replace_plates(&[(plate.clone(), Expr::plate(&fresh.plate))])
+                        .map_err(|e| e.at(aline))?;
+                    Ok(Expr::new(
+                        Node::Comp {
+                            vars: vec![fresh.plate],
+                            body: Box::new(renamed),
+                        },
+                        carry_ty.clone(),
+                    ))
+                });
+            match res {
+                Ok(init) => {
+                    self.scope.names.insert(
+                        target,
+                        Name::RecurrenceInit {
+                            ty,
+                            decl,
+                            init,
+                            time_axis,
+                        },
+                    );
+                }
+                Err(err) => {
+                    self.restore_names(vec![(plate_var.to_owned(), shadowed)]);
+                    return self.refuse_name(&target, err).map(|()| true);
+                }
+            }
+        }
+        self.restore_names(vec![(plate_var.to_owned(), shadowed)]);
+        Ok(true)
+    }
+
     fn is_loop_var(&self, name: &str) -> bool {
         self.loops.iter().any(|f| f.plate.var == name)
     }
@@ -1186,12 +2137,15 @@ impl Emitter {
             }
             return Ok(());
         }
-        let is_recurrence = writes.assigned == 2
+        let is_recurrence = writes.assigned >= 2
             && writes.accumulated == 0
+            && writes.index_accumulated == 0
+            && !has_unsupported_writes(name, rest)
             && decl.init.is_none()
             && self.loops.is_empty()
             && is_recurrence_in_rest(name, rest);
-        let static_build_len = if decl.init.is_none()
+        let static_build_len = if !is_recurrence
+            && decl.init.is_none()
             && writes.accumulated == 0
             && writes.assigned >= 2
             && !has_unsupported_writes(name, rest)
@@ -1307,12 +2261,141 @@ impl Emitter {
                 .and_then(|v| assign(&ty.first_removed(), v).map_err(|r| r.at(line)));
             match res {
                 Ok(init) => {
-                    self.scope
-                        .names
-                        .insert(target.to_owned(), Name::RecurrenceInit { ty, decl, init });
+                    self.scope.names.insert(
+                        target.to_owned(),
+                        Name::RecurrenceInit {
+                            ty,
+                            decl,
+                            init,
+                            time_axis: 0,
+                        },
+                    );
                     return Ok(());
                 }
                 Err(err) => return self.refuse_name(target, err),
+            }
+        }
+        // 2D recurrence whole-slice initialization at `t = 1`:
+        // `state[1] = init_vec;`, `state[1, :] = init_vec;`, or `adstock[:, 1] = init_vec;`.
+        if self.loops.is_empty()
+            && let Some(time_axis) = match_2d_whole_slice_init(indices)
+            && has_2d_recurrence_loop_for(target, rest) == Some(time_axis)
+            && let Some(Name::Declared { ty, depth: 0, decl }) =
+                self.scope.names.get(target).cloned()
+            && ty.dims().len() == 2
+        {
+            let other_dim = ty.dims()[1 - time_axis].clone();
+            let carry_ty = Ty::vector(other_dim);
+            let res = self
+                .scope
+                .expr(value, line)
+                .and_then(|v| assign(&carry_ty, v).map_err(|r| r.at(line)));
+            match res {
+                Ok(init) => {
+                    self.scope.names.insert(
+                        target.to_owned(),
+                        Name::RecurrenceInit {
+                            ty,
+                            decl,
+                            init,
+                            time_axis,
+                        },
+                    );
+                    return Ok(());
+                }
+                Err(err) => return self.refuse_name(target, err),
+            }
+        }
+        // 2D recurrence static-channel initialization at `t = 1`:
+        // `state[1, 1] = x0; state[1, 2] = y0; state[1, 3] = z0;` (or `[k, 1]`).
+        if self.loops.is_empty() {
+            let partial_state = match self.scope.names.get(target).cloned() {
+                Some(Name::RecurrenceInitPartial {
+                    ty,
+                    decl,
+                    time_axis,
+                    static_len,
+                    elems,
+                }) => Some((ty, decl, time_axis, static_len, elems)),
+                Some(Name::Declared { ty, depth: 0, decl })
+                    if ty.dims().len() == 2
+                        && let Some(time_axis) = has_2d_recurrence_loop_for(target, rest)
+                        && let Some(static_len) =
+                            self.scope.dims.static_size(&ty.dims()[1 - time_axis])
+                        && extract_2d_static_init_slot(indices, time_axis).is_some() =>
+                {
+                    Some((ty, decl, time_axis, static_len, vec![None; static_len]))
+                }
+                _ => None,
+            };
+            if let Some((ty, decl, time_axis, static_len, mut elems)) = partial_state {
+                let at = |r: Refusal| r.at(line);
+                let res: Res<Option<Expr>> = (|| {
+                    let Some(one_based) = extract_2d_static_init_slot(indices, time_axis) else {
+                        return refuse(
+                            format!("invalid recurrence initialization of {target}"),
+                            "initialize every static channel at `t = 1` with a literal 1-based index",
+                        )
+                        .map_err(at);
+                    };
+                    let Some(slot) = usize::try_from(one_based - 1)
+                        .ok()
+                        .filter(|&s| s < static_len)
+                    else {
+                        return refuse(
+                            "out-of-bounds static index",
+                            "channel index exceeds the declared static size",
+                        )
+                        .map_err(at);
+                    };
+                    if elems[slot].is_some() {
+                        return refuse(
+                            format!("reassignment of {target}"),
+                            "each static channel must be initialized at most once at `t = 1`",
+                        )
+                        .map_err(at);
+                    }
+                    let elem_ty = ty.first_removed().first_removed();
+                    let raw = self.scope.expr(value, line)?;
+                    let val = assign(&elem_ty, raw).map_err(at)?;
+                    elems[slot] = Some(val);
+                    if elems.iter().all(Option::is_some) {
+                        let other_dim = ty.dims()[1 - time_axis].clone();
+                        let all_elems: Vec<Expr> = elems.into_iter().flatten().collect();
+                        Ok(Some(Expr::new(
+                            Node::VecLit(all_elems),
+                            Ty::vector(other_dim),
+                        )))
+                    } else {
+                        self.scope.names.insert(
+                            target.to_owned(),
+                            Name::RecurrenceInitPartial {
+                                ty: ty.clone(),
+                                decl: decl.clone(),
+                                time_axis,
+                                static_len,
+                                elems,
+                            },
+                        );
+                        Ok(None)
+                    }
+                })();
+                return match res {
+                    Ok(Some(init)) => {
+                        self.scope.names.insert(
+                            target.to_owned(),
+                            Name::RecurrenceInit {
+                                ty,
+                                decl,
+                                init,
+                                time_axis,
+                            },
+                        );
+                        Ok(())
+                    }
+                    Ok(None) => Ok(()),
+                    Err(err) => self.refuse_name(target, err),
+                };
             }
         }
         if let Some(Name::StaticBuild {
@@ -3968,20 +5051,319 @@ fn is_static_element_build(name: &str, k: usize, stmts: &[StanStmt]) -> bool {
         && (1..=i64::try_from(k).expect("k fits i64")).all(|i| seen.contains(&i))
 }
 
+fn match_2d_init_at_plate(indices: &[StanIndex], plate_var: &str) -> Option<usize> {
+    match indices {
+        [StanIndex::At(a), StanIndex::At(b)]
+            if matches!(strip_parens(a), StanExpr::Ident(id) if id == plate_var) && is_one(b) =>
+        {
+            Some(1)
+        }
+        [StanIndex::At(a), StanIndex::At(b)]
+            if is_one(a) && matches!(strip_parens(b), StanExpr::Ident(id) if id == plate_var) =>
+        {
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
+fn match_2d_step_at_plate_and_time(
+    indices: &[StanIndex],
+    plate_var: &str,
+    time_var: &str,
+) -> Option<usize> {
+    match indices {
+        [StanIndex::At(a), StanIndex::At(b)]
+            if matches!(strip_parens(a), StanExpr::Ident(id) if id == plate_var)
+                && matches!(strip_parens(b), StanExpr::Ident(id) if id == time_var) =>
+        {
+            Some(1)
+        }
+        [StanIndex::At(a), StanIndex::At(b)]
+            if matches!(strip_parens(a), StanExpr::Ident(id) if id == time_var)
+                && matches!(strip_parens(b), StanExpr::Ident(id) if id == plate_var) =>
+        {
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
+fn match_2d_whole_slice_init(indices: &[StanIndex]) -> Option<usize> {
+    match indices {
+        [StanIndex::At(a)] | [StanIndex::At(a), StanIndex::All] if is_one(a) => Some(0),
+        [StanIndex::All, StanIndex::At(b)] if is_one(b) => Some(1),
+        _ => None,
+    }
+}
+
+fn matches_2d_whole_slice_at_var(indices: &[StanIndex], time_var: &str, time_axis: usize) -> bool {
+    match (time_axis, indices) {
+        (0, [StanIndex::At(a)] | [StanIndex::At(a), StanIndex::All]) => {
+            matches!(strip_parens(a), StanExpr::Ident(id) if id == time_var)
+        }
+        (1, [StanIndex::All, StanIndex::At(b)]) => {
+            matches!(strip_parens(b), StanExpr::Ident(id) if id == time_var)
+        }
+        _ => false,
+    }
+}
+
+fn matches_2d_elem_at_vars(
+    indices: &[StanIndex],
+    time_var: &str,
+    other_var: &str,
+    time_axis: usize,
+) -> bool {
+    match (time_axis, indices) {
+        (0, [StanIndex::At(a), StanIndex::At(b)]) => {
+            matches!(strip_parens(a), StanExpr::Ident(id) if id == time_var)
+                && matches!(strip_parens(b), StanExpr::Ident(id) if id == other_var)
+        }
+        (1, [StanIndex::At(a), StanIndex::At(b)]) => {
+            matches!(strip_parens(a), StanExpr::Ident(id) if id == other_var)
+                && matches!(strip_parens(b), StanExpr::Ident(id) if id == time_var)
+        }
+        _ => false,
+    }
+}
+
+fn extract_2d_static_init_slot(indices: &[StanIndex], time_axis: usize) -> Option<i64> {
+    match (time_axis, indices) {
+        (0, [StanIndex::At(a), StanIndex::At(b)]) if is_one(a) => literal_int_index(b),
+        (1, [StanIndex::At(a), StanIndex::At(b)]) if is_one(b) => literal_int_index(a),
+        _ => None,
+    }
+}
+
+fn extract_2d_static_slot_at_var(
+    indices: &[StanIndex],
+    time_var: &str,
+    time_axis: usize,
+) -> Option<i64> {
+    match (time_axis, indices) {
+        (0, [StanIndex::At(a), StanIndex::At(b)]) if matches!(strip_parens(a), StanExpr::Ident(id) if id == time_var) => {
+            literal_int_index(b)
+        }
+        (1, [StanIndex::At(a), StanIndex::At(b)]) if matches!(strip_parens(b), StanExpr::Ident(id) if id == time_var) => {
+            literal_int_index(a)
+        }
+        _ => None,
+    }
+}
+
+/// If `stmt` is a 2D recurrence loop updating `name`, returns its `time_axis` (`0` or `1`).
+fn recurrence_2d_loop_axis(name: &str, stmt: &StanStmt) -> Option<usize> {
+    let StanStmt::For {
+        var, start, body, ..
+    } = stmt
+    else {
+        return None;
+    };
+    if is_two(start) {
+        let mut saw_axis: Option<usize> = None;
+        for s in body {
+            match s {
+                StanStmt::Assign {
+                    target, indices, ..
+                } if target == name => {
+                    let axis = if matches_2d_whole_slice_at_var(indices, var, 0)
+                        || extract_2d_static_slot_at_var(indices, var, 0).is_some()
+                    {
+                        0
+                    } else if matches_2d_whole_slice_at_var(indices, var, 1)
+                        || extract_2d_static_slot_at_var(indices, var, 1).is_some()
+                    {
+                        1
+                    } else {
+                        return None;
+                    };
+                    if let Some(prev) = saw_axis
+                        && prev != axis
+                    {
+                        return None;
+                    }
+                    saw_axis = Some(axis);
+                }
+                StanStmt::For {
+                    var: ivar,
+                    start: istart,
+                    body: ibody,
+                    ..
+                } if is_one(istart) => {
+                    for is in ibody {
+                        if let StanStmt::Assign {
+                            target, indices, ..
+                        } = is
+                            && target == name
+                        {
+                            let axis = if matches_2d_elem_at_vars(indices, var, ivar, 0) {
+                                0
+                            } else if matches_2d_elem_at_vars(indices, var, ivar, 1) {
+                                1
+                            } else {
+                                return None;
+                            };
+                            if let Some(prev) = saw_axis
+                                && prev != axis
+                            {
+                                return None;
+                            }
+                            saw_axis = Some(axis);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        return saw_axis;
+    }
+    if is_one(start) {
+        let mut saw_axis: Option<usize> = None;
+        for s in body {
+            if let StanStmt::For {
+                var: tvar,
+                start: tstart,
+                body: tbody,
+                ..
+            } = s
+                && is_two(tstart)
+            {
+                for ts in tbody {
+                    if let StanStmt::Assign {
+                        target, indices, ..
+                    } = ts
+                        && target == name
+                    {
+                        let axis = match_2d_step_at_plate_and_time(indices, var, tvar)?;
+                        if let Some(prev) = saw_axis
+                            && prev != axis
+                        {
+                            return None;
+                        }
+                        saw_axis = Some(axis);
+                    }
+                }
+            }
+        }
+        return saw_axis;
+    }
+    None
+}
+
+fn has_2d_recurrence_loop_for(name: &str, rest: &[StanStmt]) -> Option<usize> {
+    rest.iter()
+        .find_map(|stmt| recurrence_2d_loop_axis(name, stmt))
+}
+
+#[allow(clippy::too_many_lines)]
 fn is_recurrence_in_rest(name: &str, rest: &[StanStmt]) -> bool {
+    // 1. Existing 1D recurrence: `name[1] = ...` followed by `for (t in 2:T) name[t] = ...`
+    //    with no other writes to `name`.
     for (idx, stmt) in rest.iter().enumerate() {
+        let w = Writes::of(name, std::slice::from_ref(stmt));
+        if w.total() == 0 {
+            continue;
+        }
+        // 1D init followed by 1D recurrence loop (exactly 2 total writes).
         if let StanStmt::Assign {
             target, indices, ..
         } = stmt
             && target == name
             && let [StanIndex::At(i)] = indices.as_slice()
             && is_one(i)
+            && Writes::of(name, &rest[idx + 1..]).total() == 1
+            && has_recurrence_loop_for(name, &rest[idx + 1..])
         {
-            return has_recurrence_loop_for(name, &rest[idx + 1..]);
+            return true;
         }
-        if Writes::of(name, std::slice::from_ref(stmt)).total() > 0 {
+        // 2D combined outer-plate recurrence: single `for (c in 1:C)` containing `name[c, 1]`
+        // and `for (t in 2:T) name[c, t]` (or `[1, c]`/`[t, c]`), with no other writes to `name`.
+        if let StanStmt::For {
+            var: pvar,
+            start: pstart,
+            body: pbody,
+            ..
+        } = stmt
+            && is_one(pstart)
+            && w.assigned == 2
+            && Writes::of(name, &rest[idx + 1..]).total() == 0
+        {
+            let mut init_axis = None;
+            let mut step_axis = None;
+            for ps in pbody {
+                if let StanStmt::Assign {
+                    target, indices, ..
+                } = ps
+                    && target == name
+                {
+                    init_axis = match_2d_init_at_plate(indices, pvar);
+                } else if let StanStmt::For {
+                    var: tvar,
+                    start: tstart,
+                    body: tbody,
+                    ..
+                } = ps
+                    && is_two(tstart)
+                {
+                    for ts in tbody {
+                        if let StanStmt::Assign {
+                            target, indices, ..
+                        } = ts
+                            && target == name
+                        {
+                            step_axis = match_2d_step_at_plate_and_time(indices, pvar, tvar);
+                        }
+                    }
+                }
+            }
+            if init_axis.is_some() && init_axis == step_axis {
+                return true;
+            }
+        }
+        // 2D separated init(s) followed by a single 2D recurrence loop, with no other writes.
+        let Some(time_axis) = has_2d_recurrence_loop_for(name, &rest[idx + 1..]) else {
             return false;
+        };
+        let mut saw_loop = false;
+        for later in &rest[idx..] {
+            let lw = Writes::of(name, std::slice::from_ref(later));
+            if lw.total() == 0 {
+                continue;
+            }
+            if saw_loop {
+                return false;
+            }
+            if recurrence_2d_loop_axis(name, later) == Some(time_axis) {
+                saw_loop = true;
+                continue;
+            }
+            let valid_init = match later {
+                StanStmt::Assign {
+                    target, indices, ..
+                } if target == name => {
+                    match_2d_whole_slice_init(indices) == Some(time_axis)
+                        || extract_2d_static_init_slot(indices, time_axis).is_some()
+                }
+                StanStmt::For {
+                    var: pvar,
+                    start: pstart,
+                    body: pbody,
+                    ..
+                } if is_one(pstart) && lw.assigned == 1 => pbody.iter().any(|ps| {
+                    matches!(
+                        ps,
+                        StanStmt::Assign { target, indices, .. }
+                            if target == name && match_2d_init_at_plate(indices, pvar) == Some(time_axis)
+                    )
+                }),
+                _ => false,
+            };
+            if !valid_init {
+                return false;
+            }
         }
+        return saw_loop;
     }
     false
 }

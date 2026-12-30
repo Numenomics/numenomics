@@ -3,5 +3,6 @@
 
 mod common;
 mod issue_195;
+mod lpmf_and_2d_recurrences;
 mod soundness;
 mod stan_import_conformance;

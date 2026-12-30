@@ -25,6 +25,8 @@ pub(crate) struct Facts {
     /// Smallest value of the loop over a dimension, where a surrounding
     /// `t == 1 ? ... : ...` rules out earlier ones.
     first: BTreeMap<Dim, i64>,
+    /// Active enclosing `scan_all` dimensions (`.num` forbids nesting two scans over the same dim).
+    scan_dims: BTreeSet<Dim>,
 }
 
 /// The integer data variable behind an index expression.
@@ -215,12 +217,20 @@ impl Facts {
                 select_init,
                 ..
             } => {
+                if self.scan_dims.contains(&plate.dim) {
+                    return refuse(
+                        format!("nested scan over the same dimension {}", plate.dim),
+                        "`.num` forbids nesting two scans over the same dimension; use distinct dimension names for the two axes",
+                    );
+                }
                 self.seq.insert(plate.dim.clone());
                 self.dims.insert(plate.dim.clone());
                 self.check(init)?;
                 let first_iter = if *select_init { 2 } else { 1 };
                 let before = self.first.insert(plate.dim.clone(), first_iter);
+                self.scan_dims.insert(plate.dim.clone());
                 let result = self.check(step);
+                self.scan_dims.remove(&plate.dim);
                 match before {
                     Some(first) => self.first.insert(plate.dim.clone(), first),
                     None => self.first.remove(&plate.dim),
@@ -478,7 +488,12 @@ impl Renderer<'_> {
                 let init_s = self.value(init);
                 let step_s = self.value(step);
                 let body = if *select_init {
-                    format!("select({} == 0, {}, {})", plate.var, init_s, step_s)
+                    let init_branch = if init.ty.is_scalar() {
+                        init_s.as_str()
+                    } else {
+                        carry.as_str()
+                    };
+                    format!("select({} == 0, {}, {})", plate.var, init_branch, step_s)
                 } else {
                     step_s
                 };
