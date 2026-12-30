@@ -617,6 +617,195 @@ class TestNumPyroV010Semantics(unittest.TestCase):
         self.assert_rejected(f32_log_ndtr, (x_f32,), pattern="float32")
         self.assert_rejected(bad_binom_total_count, pattern="integer|total_count")
 
+    # --------------------------------------- Astra R1 regressions (6 P1 + 3 P2)
+
+    def test_r1_p1_1_finiteness_domain_guard_not_erased(self) -> None:
+        # P1 #1: `where((z == z) & (z != inf) & (z != -inf), x, -inf)` and `where(isfinite(z), x, -inf)`
+        # with `z = log(x)` restrict the domain to `x > 0` and MUST NOT be silently erased into `potential(x) += x`!
+        def domain_restricted_explicit():
+            x = numpyro.sample("x", dist.Normal(0.0, 1.0))
+            z = jnp.log(x)
+            cond = (z == z) & (z != jnp.inf) & (z != -jnp.inf)
+            numpyro.factor("f", jnp.where(cond, x, -jnp.inf))
+
+        def domain_restricted_isfinite():
+            x = numpyro.sample("x", dist.Normal(0.0, 1.0))
+            z = jnp.log(x)
+            numpyro.factor("f", jnp.where(jnp.isfinite(z), x, -jnp.inf))
+
+        self.assert_rejected(domain_restricted_explicit, pattern="non-finite|inf")
+        self.assert_rejected(domain_restricted_isfinite, pattern="is_finite|non-finite|inf")
+
+    def test_r1_p1_2_interleaved_nested_slices_parity(self) -> None:
+        # P1 #2: `X[1:, :][:, 1:][1:, :][0, 0]` must emit exact `X[2, 1]` (not `X[1, 1]`)!
+        def interleaved_slices():
+            X = numpyro.sample("X", dist.Normal(jnp.zeros((4, 4)), 1.0))
+            val = X[1:, :][:, 1:][1:, :][0, 0]
+            numpyro.sample("y", dist.Normal(val, 0.5), obs=jnp.array(0.3))
+
+        X1 = np.arange(16, dtype=np.float64).reshape(4, 4) * 0.1
+        X2 = -np.arange(1, 17, dtype=np.float64).reshape(4, 4) * 0.15
+        _, src = self.assert_parity(interleaved_slices, (), {}, [{"X": X1}, {"X": X2}])
+        self.assertIn("X[2, 1]", src)
+
+    def test_r1_p1_3_unsqueezed_multi_axis_singleton_slice_parity(self) -> None:
+        # P1 #3: `sum(X[1:2, 2:3])` must evaluate `X[1, 2]`, NEVER `sum(X)`!
+        def singleton_slice_sum():
+            X = numpyro.sample("X", dist.Normal(jnp.zeros((4, 4)), 1.0))
+            numpyro.sample("y", dist.Normal(jnp.sum(X[1:2, 2:3]), 0.5), obs=jnp.array(0.7))
+
+        X1 = np.arange(16, dtype=np.float64).reshape(4, 4) * 0.1
+        X2 = np.linspace(-1.0, 2.0, 16, dtype=np.float64).reshape(4, 4)
+        _, src = self.assert_parity(singleton_slice_sum, (), {}, [{"X": X1}, {"X": X2}])
+        self.assertIn("X[1, 2]", src)
+
+    def test_r1_p1_4_equal_sized_independent_broadcast_axes_parity(self) -> None:
+        # P1 #4: `sum(maximum(a[:, None] * x - b[None, :], 0))` has N^2 terms, NEVER N diagonal terms!
+        def outer_factor_unplated():
+            a = numpyro.sample("a", dist.Normal(jnp.zeros(3), 1.0))
+            b = numpyro.sample("b", dist.Normal(jnp.zeros(3), 1.0))
+            x = numpyro.sample("x", dist.Normal(0.0, 1.0))
+            numpyro.factor("f", jnp.sum(jnp.maximum(a[:, None] * x - b[None, :], 0.0)))
+
+        def outer_factor_same_plate():
+            with numpyro.plate("N", 3):
+                a = numpyro.sample("a", dist.Normal(0.0, 1.0))
+                b = numpyro.sample("b", dist.Normal(0.0, 1.0))
+            x = numpyro.sample("x", dist.Normal(0.0, 1.0))
+            numpyro.factor("f", jnp.sum(jnp.maximum(a[:, None] * x - b[None, :], 0.0)))
+
+        pts = [
+            {"a": [0.5, -0.3, 1.2], "b": [-0.2, 0.7, 0.1], "x": 0.9},
+            {"a": [-1.1, 0.4, 0.8], "b": [0.3, -0.9, 0.2], "x": -0.6},
+        ]
+        self.assert_parity(outer_factor_unplated, (), {}, pts)
+        self.assert_parity(outer_factor_same_plate, (), {}, pts)
+
+        # Unplated outer broadcast inside a distribution param must fail closed, never collapse to diagonal!
+        def unplated_outer_in_dist():
+            with numpyro.plate("N", 3):
+                a = numpyro.sample("a", dist.Normal(0.0, 1.0))
+                b = numpyro.sample("b", dist.Normal(0.0, 1.0))
+            x = numpyro.sample("x", dist.Normal(0.0, 1.0))
+            numpyro.sample(
+                "y",
+                dist.Normal(jnp.sum(jnp.maximum(a[:, None] * x - b[None, :], 0.0)), 1.0),
+                obs=jnp.array(0.0),
+            )
+
+        self.assert_rejected(unplated_outer_in_dist, pattern="broadcast|axes")
+
+    def test_r1_p1_5_unsymmetrized_and_asymmetric_cholesky_rejected(self) -> None:
+        # P1 #5: Asymmetric constant matrix `[[4, 2], [0, 4]]` with `symmetrize_input=False`
+        # (or default symmetrized `jnp.linalg.cholesky`) MUST be rejected, never silently symmetrized!
+        asym = jnp.array([[4.0, 2.0], [0.0, 4.0]], dtype=jnp.float64)
+
+        def unsym_lax_chol():
+            L = jax.lax.linalg.cholesky(asym, symmetrize_input=False)
+            numpyro.sample("u", dist.MultivariateNormal(jnp.zeros(2), scale_tril=L))
+
+        def asym_jnp_chol():
+            L = jnp.linalg.cholesky(asym)
+            numpyro.sample("u", dist.MultivariateNormal(jnp.zeros(2), scale_tril=L))
+
+        self.assert_rejected(unsym_lax_chol, pattern="symmetric")
+        self.assert_rejected(asym_jnp_chol, pattern="symmetric")
+
+    def test_r1_p1_6_symbolic_affine_pareto_scale_positivity_required(self) -> None:
+        # P1 #6: Symbolic negative/unproven `scale` in `TransformedDistribution(Exponential,
+        # [ExpTransform, AffineTransform(0, scale)])` must be rejected!
+        def neg_symbolic_scale():
+            x = numpyro.sample("x", dist.LogNormal(0.0, 1.0))
+            numpyro.sample(
+                "z",
+                dist.TransformedDistribution(
+                    dist.Exponential(1.5),
+                    [
+                        dist.transforms.ExpTransform(),
+                        dist.transforms.AffineTransform(0.0, -x),
+                    ],
+                ),
+            )
+
+        def real_symbolic_scale():
+            x = numpyro.sample("x", dist.Normal(0.0, 1.0))
+            numpyro.sample(
+                "z",
+                dist.TransformedDistribution(
+                    dist.Exponential(1.5),
+                    [
+                        dist.transforms.ExpTransform(),
+                        dist.transforms.AffineTransform(0.0, x),
+                    ],
+                ),
+            )
+
+        self.assert_rejected(neg_symbolic_scale, pattern="positive")
+        self.assert_rejected(real_symbolic_scale, pattern="positive")
+
+    def test_r1_p2_7_binomial_total_count_above_2_53_rejected(self) -> None:
+        # P2 #7: Float `total_count > 2^53` (e.g. 1e20) must be rejected cleanly instead of wrapping int64!
+        def huge_binom_const():
+            p = numpyro.sample("p", dist.Beta(2.0, 2.0))
+            n_huge = jnp.array([1e20, 4.0], dtype=jnp.float64)
+            numpyro.sample(
+                "k",
+                dist.Binomial(total_count=n_huge, probs=p, validate_args=False),
+                obs=jnp.array([2, 1]),
+            )
+
+        def huge_binom_arg(n_huge):
+            p = numpyro.sample("p", dist.Beta(2.0, 2.0))
+            numpyro.sample(
+                "k",
+                dist.Binomial(total_count=n_huge, probs=p, validate_args=False),
+                obs=jnp.array([2, 1]),
+            )
+
+        self.assert_rejected(huge_binom_const, pattern="2\\^53|integer|total_count")
+        self.assert_rejected(
+            huge_binom_arg,
+            (jnp.array([1e20, 4.0], dtype=jnp.float64),),
+            pattern="2\\^53|integer|total_count",
+        )
+
+    def test_r1_p2_8_stack_dim_inference_across_all_operands_parity(self) -> None:
+        # P2 #8: `sum(stack([ones(3), x]))` must retain `x`'s dim and evaluate `3 + sum(x)`!
+        def stack_in_factor():
+            x = numpyro.sample("x", dist.Normal(jnp.zeros(3), 1.0))
+            numpyro.factor("f", jnp.sum(jnp.stack([jnp.ones(3), x])))
+
+        def stack_in_dist():
+            x = numpyro.sample("x", dist.Normal(jnp.zeros(3), 1.0))
+            numpyro.sample("y", dist.Normal(jnp.sum(jnp.stack([jnp.ones(3), x])), 1.0), obs=jnp.array(1.5))
+
+        pts = [{"x": [0.2, -0.5, 1.1]}, {"x": [-1.3, 0.7, 0.4]}]
+        self.assert_parity(stack_in_factor, (), {}, pts)
+        self.assert_parity(stack_in_dist, (), {}, pts)
+
+    def test_r1_p2_9_cse_key_contains_no_raw_slice_objects(self) -> None:
+        # P2 #9: CSE keys must normalize `slice` to tagged tuples so Python 3.10–3.11 never fails hashing!
+        from numenomics.import_numpyro import _SymExpr, _cse_key
+
+        expr = _SymExpr(
+            "add",
+            (
+                _SymExpr("index", (_SymExpr("ref", name="X"), slice(None), 0)),
+                _SymExpr("index", (_SymExpr("ref", name="X"), slice(1, 3, None), 1)),
+            ),
+        )
+        key = _cse_key(expr)
+        # Verify hashable and recursively free of raw `slice` instances
+        self.assertIsInstance(hash(key), int)
+
+        def _assert_no_raw_slice(obj: Any) -> None:
+            self.assertNotIsInstance(obj, slice)
+            if isinstance(obj, tuple):
+                for item in obj:
+                    _assert_no_raw_slice(item)
+
+        _assert_no_raw_slice(key)
+
 
 if __name__ == "__main__":
     unittest.main()
