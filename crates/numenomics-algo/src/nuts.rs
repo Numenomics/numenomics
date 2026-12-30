@@ -6599,40 +6599,7 @@ where
     ) -> Result<(), OracleError>,
     P: FnMut(bool, bool),
 {
-    if config.max_tree_depth == 0 {
-        return Err(OracleError::DomainError {
-            message: "NutsConfig::max_tree_depth must be >= 1".to_owned(),
-        });
-    }
-    if !config.target_accept.is_finite()
-        || config.target_accept <= 0.0
-        || config.target_accept >= 1.0
-    {
-        return Err(OracleError::DomainError {
-            message: format!(
-                "NutsConfig::target_accept must lie in (0, 1), got {}",
-                config.target_accept
-            ),
-        });
-    }
-    if !config.max_delta_h.is_finite() || config.max_delta_h <= 0.0 {
-        return Err(OracleError::DomainError {
-            message: format!(
-                "NutsConfig::max_delta_h must be finite and > 0, got {}",
-                config.max_delta_h
-            ),
-        });
-    }
-    if config.enable_walnuts_microstep
-        && (!config.walnuts_delta_h.is_finite() || config.walnuts_delta_h <= 0.0)
-    {
-        return Err(OracleError::DomainError {
-            message: format!(
-                "NutsConfig::walnuts_delta_h must be finite and > 0, got {}",
-                config.walnuts_delta_h
-            ),
-        });
-    }
+    validate_nuts_config(config)?;
     let mut init_rng = Substream::new(seed, PhaseDomain::Pilot, chain_id, 0);
     let mut found_init: Option<(Vec<f64>, f64, Vec<f64>)> = None;
     for &q0 in init_candidates {
@@ -7381,40 +7348,7 @@ where
             actual: pretrained_metric.inv_mass_diag.len(),
         });
     }
-    if config.max_tree_depth == 0 {
-        return Err(OracleError::DomainError {
-            message: "NutsConfig::max_tree_depth must be >= 1".to_owned(),
-        });
-    }
-    if !config.target_accept.is_finite()
-        || config.target_accept <= 0.0
-        || config.target_accept >= 1.0
-    {
-        return Err(OracleError::DomainError {
-            message: format!(
-                "NutsConfig::target_accept must lie in (0, 1), got {}",
-                config.target_accept
-            ),
-        });
-    }
-    if !config.max_delta_h.is_finite() || config.max_delta_h <= 0.0 {
-        return Err(OracleError::DomainError {
-            message: format!(
-                "NutsConfig::max_delta_h must be finite and > 0, got {}",
-                config.max_delta_h
-            ),
-        });
-    }
-    if config.enable_walnuts_microstep
-        && (!config.walnuts_delta_h.is_finite() || config.walnuts_delta_h <= 0.0)
-    {
-        return Err(OracleError::DomainError {
-            message: format!(
-                "NutsConfig::walnuts_delta_h must be finite and > 0, got {}",
-                config.walnuts_delta_h
-            ),
-        });
-    }
+    validate_nuts_config(config)?;
 
     let mut init_rng = Substream::new(seed, PhaseDomain::Pilot, chain_id, 0);
     if !initial_theta.iter().all(|v| v.is_finite()) {
@@ -7819,6 +7753,13 @@ fn validate_nuts_config(config: &NutsConfig) -> Result<(), OracleError> {
                 "NutsConfig::walnuts_delta_h must be finite and > 0, got {}",
                 config.walnuts_delta_h
             ),
+        });
+    }
+    if let Some(eps) = config.initial_step_size
+        && (!eps.is_finite() || eps <= 0.0)
+    {
+        return Err(OracleError::DomainError {
+            message: format!("NutsConfig::initial_step_size must be finite and > 0, got {eps}"),
         });
     }
     Ok(())
@@ -10662,6 +10603,187 @@ mod tests {
             assert!((sub.minus.log_path - (-0.75 + ratio)).abs() < 1e-12);
             assert_eq!(sub.minus.log_path.to_bits(), sub.plus.log_path.to_bits());
             assert!((sub.log_sum_weight - (-0.15625 - 0.75 + ratio)).abs() < 1e-12);
+        }
+    }
+
+    /// 1D standard normal `U(q) = q² / 2` truncated to `q > -2.0` (`OutsideSupport` for `q <= -2.0`).
+    struct TruncatedStandardNormal {
+        eval_count: usize,
+    }
+
+    impl DensityEvaluator for TruncatedStandardNormal {
+        fn dim(&self) -> usize {
+            1
+        }
+        fn log_density(&mut self, x: &[f64]) -> Result<EvalOutcome<f64>, OracleError> {
+            if x[0] <= -2.0 {
+                Ok(EvalOutcome::OutsideSupport)
+            } else {
+                Ok(EvalOutcome::Finite(-0.5 * x[0] * x[0]))
+            }
+        }
+    }
+
+    impl GradEvaluator for TruncatedStandardNormal {
+        fn log_density_grad(
+            &mut self,
+            x: &[f64],
+            g: &mut [f64],
+        ) -> Result<EvalOutcome<f64>, OracleError> {
+            self.eval_count += 1;
+            if x[0] <= -2.0 {
+                Ok(EvalOutcome::OutsideSupport)
+            } else {
+                g[0] = -x[0];
+                Ok(EvalOutcome::Finite(-0.5 * x[0] * x[0]))
+            }
+        }
+    }
+
+    #[test]
+    fn walnuts_asymmetric_nonfinite_skipping_cancels_forward_and_reverse() {
+        // Regression test for #326: when the coarse k=0 trial lands OutsideSupport in one
+        // direction (q = -3 <= -2, treated as infinite energy error: c(inf) = 1, ln c = 0)
+        // while the reverse coarse trial is finite (q = +2, error = 7/8), the skipping rule
+        // produces exact forward/reverse cancellation in log_path and log_sum_weight.
+        let metric = LowRankDiagMetric::diagonal(&[1.0]);
+        let cfg = NutsConfig {
+            enable_walnuts_microstep: true,
+            walnuts_randomized: true,
+            walnuts_max_halvings: 1,
+            walnuts_delta_h: 0.25,
+            ..NutsConfig::default()
+        };
+        let eps = 2.0;
+        let expected_fwd_log_path = -0.000_543_843_114_669_f64;
+        let expected_fwd_log_w = -0.156_793_843_114_669_f64;
+        assert!((log_continue(0.875, 0.25) - expected_fwd_log_path).abs() < 1e-12);
+
+        // Call 1 (forward, dir = +1): k=0 hits q = -3 (OutsideSupport), skips to k=1 landing
+        // at (-1.5, -0.25), reverse j=0 is finite at q = +2 with error 0.875.
+        let mut eval = TruncatedStandardNormal { eval_count: 0 };
+        let mut ws = NutsWorkspace::new(1, 1);
+        let mut rng_fwd = Substream::new(1710, PhaseDomain::Production, 0, 0);
+        set_start(&mut ws, [1.0, -1.0, -1.0], -0.5, 1.0, 0.0);
+        build_tree(
+            &mut eval,
+            &metric,
+            1.0,
+            0,
+            eps,
+            1.0,
+            &cfg,
+            false,
+            &mut rng_fwd,
+            &mut ws,
+        )
+        .unwrap();
+        let fwd_log_path = ws.cur_sub.minus.log_path;
+        let fwd_log_w = ws.cur_sub.log_sum_weight;
+        assert!(ws.cur_sub.valid && !ws.cur_sub.divergent);
+        assert_eq!(ws.n_walnuts_reversibility_rejects, 0);
+        assert_eq!(eval.eval_count, 4);
+        assert!((ws.cur_sub.plus.theta[0] - (-1.5)).abs() < 1e-12);
+        assert!((ws.cur_sub.plus.p[0] - (-0.25)).abs() < 1e-12);
+        assert!((ws.cur_sub.plus.grad[0] - 1.5).abs() < 1e-12);
+        assert!((ws.cur_sub.plus.lp - (-1.125)).abs() < 1e-12);
+        assert!((ws.cur_sub.plus.h - 1.15625).abs() < 1e-12);
+        assert_eq!(fwd_log_path.to_bits(), ws.cur_sub.plus.log_path.to_bits());
+        assert!((fwd_log_path - expected_fwd_log_path).abs() < 1e-12);
+        assert!((fwd_log_w - expected_fwd_log_w).abs() < 1e-12);
+
+        // Call 2 (reverse, dir = -1): k=0 is finite at q = +2 with error 0.875 (accept prob
+        // 64/117713 ~= 0.0005437). Seed 1710's first uniform >= 0.000544 rejects k=0 and
+        // refines to k=1 returning to (1.0, -1.0), whose reverse j=0 hits OutsideSupport.
+        let mut rng_probe = Substream::new(1710, PhaseDomain::Production, 0, 0);
+        let first_u = rng_probe.uniform_f64_half_open();
+        assert!(first_u >= 0.000_544);
+        let mut eval = TruncatedStandardNormal { eval_count: 0 };
+        let mut ws = NutsWorkspace::new(1, 1);
+        let mut rng_rev = Substream::new(1710, PhaseDomain::Production, 0, 0);
+        set_start(&mut ws, [-1.5, -0.25, 1.5], -1.125, 1.15625, 0.0);
+        build_tree(
+            &mut eval,
+            &metric,
+            -1.0,
+            0,
+            eps,
+            1.15625,
+            &cfg,
+            false,
+            &mut rng_rev,
+            &mut ws,
+        )
+        .unwrap();
+        let rev_log_path = ws.cur_sub.minus.log_path;
+        let rev_log_w = ws.cur_sub.log_sum_weight;
+        assert!(ws.cur_sub.valid && !ws.cur_sub.divergent);
+        assert_eq!(ws.n_walnuts_reversibility_rejects, 0);
+        assert_eq!(eval.eval_count, 4);
+        assert!((ws.cur_sub.minus.theta[0] - 1.0).abs() < 1e-12);
+        assert!((ws.cur_sub.minus.p[0] - (-1.0)).abs() < 1e-12);
+        assert!((ws.cur_sub.minus.grad[0] - (-1.0)).abs() < 1e-12);
+        assert!((ws.cur_sub.minus.lp - (-0.5)).abs() < 1e-12);
+        assert!((ws.cur_sub.minus.h - 1.0).abs() < 1e-12);
+        assert_eq!(rev_log_path.to_bits(), ws.cur_sub.plus.log_path.to_bits());
+        assert!((rev_log_path - (-expected_fwd_log_path)).abs() < 1e-12);
+        assert!((fwd_log_path + rev_log_path).abs() < 1e-12);
+        assert!((fwd_log_w + rev_log_w).abs() < 1e-12);
+    }
+
+    #[test]
+    fn validate_nuts_config_rejects_invalid_initial_step_size() {
+        assert!(validate_nuts_config(&NutsConfig::default()).is_ok());
+        let valid_cfg = NutsConfig {
+            initial_step_size: Some(0.25),
+            ..NutsConfig::default()
+        };
+        assert!(validate_nuts_config(&valid_cfg).is_ok());
+
+        for bad_eps in [0.0, -0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let cfg = NutsConfig {
+                initial_step_size: Some(bad_eps),
+                ..NutsConfig::default()
+            };
+            let err = validate_nuts_config(&cfg).expect_err("invalid initial_step_size must fail");
+            assert!(
+                matches!(err, OracleError::DomainError { ref message } if message.contains("initial_step_size")),
+                "unexpected error for initial_step_size={bad_eps}: {err:?}"
+            );
+
+            let mut eval = DiagGaussian { prec: vec![1.0] };
+            let pooled_err = init_pooled_chain(&mut eval, 1, 0, 42, &cfg, &[&[0.0]]).unwrap_err();
+            assert!(matches!(pooled_err, OracleError::DomainError { .. }));
+
+            let hook_err = run_nuts_chain_with_progress_and_hook(
+                &mut eval,
+                1,
+                0,
+                0,
+                1,
+                42,
+                &cfg,
+                &[&[0.0]],
+                |_, _, _, _, _, _| Ok(()),
+                |_, _| {},
+            )
+            .unwrap_err();
+            assert!(matches!(hook_err, OracleError::DomainError { .. }));
+
+            let pretrained_err = run_nuts_chain_with_pretrained_metric(
+                &mut eval,
+                &[0.0],
+                LowRankDiagMetric::diagonal(&[1.0]),
+                0.5,
+                0,
+                1,
+                &cfg,
+                42,
+                0,
+                |_, _| {},
+            )
+            .unwrap_err();
+            assert!(matches!(pretrained_err, OracleError::DomainError { .. }));
         }
     }
 
