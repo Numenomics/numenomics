@@ -60,6 +60,7 @@ pub use numenomics_cert::{
     THEOREM_LOGQUAD_NC_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
     dense_gp_positivity_obligation, emit_dense_gp_positivity_cert, verify_certificate,
 };
+pub use numenomics_ir::ModelGraph;
 pub use plan::{
     CompileOptions, CompiledPlan, CoordinateSpace, PassError, PlanCertificateStep,
     compile_black_box, compile_plan,

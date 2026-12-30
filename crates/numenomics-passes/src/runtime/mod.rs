@@ -2086,6 +2086,105 @@ impl ReducedPosterior {
         res
     }
 
+    /// Evaluates log-density and exact analytic gradient using reusable `scratch`, optionally
+    /// omitting the Pass 6 support bijector log-Jacobian (`include_jacobian = false` yields the
+    /// constrained-space log-density `log p_C(T(q))` for penalized MLE optimization).
+    pub fn eval_value_grad_with_jacobian(
+        &self,
+        q: &[f64],
+        g_out: &mut [f64],
+        scratch: &mut ReducedScratch,
+        include_jacobian: bool,
+    ) -> Outcome {
+        let out = self.eval_value_grad(q, g_out, scratch);
+        if include_jacobian {
+            return out;
+        }
+        let Outcome::Finite(lp_u) = out else {
+            return out;
+        };
+        let u_dim = self.layout.total_dim;
+        if !self.storage.is_empty() {
+            let mut log_jac = 0.0_f64;
+            let mut x_tmp = vec![0.0_f64; self.constrained_dim];
+            let zeros = vec![0.0_f64; self.constrained_dim];
+            let mut g_jac = vec![0.0_f64; u_dim];
+            for st in &self.storage {
+                let u_slice = &q[st.u_offset..st.u_offset + st.u_len];
+                let x_slice = &mut x_tmp[st.c_offset..st.c_offset + st.c_len];
+                match st.bijector.forward(u_slice, x_slice) {
+                    Ok(lj) => log_jac += lj,
+                    Err(msg) => {
+                        g_out.fill(0.0);
+                        return Outcome::Fault {
+                            site: self.plan.model.span,
+                            kind: FaultKind::DomainError,
+                            message: msg,
+                        };
+                    }
+                }
+                let zero_x = &zeros[st.c_offset..st.c_offset + st.c_len];
+                let jac_u = &mut g_jac[st.u_offset..st.u_offset + st.u_len];
+                st.bijector.vjp(u_slice, zero_x, jac_u);
+            }
+            for (g, &gj) in g_out.iter_mut().zip(&g_jac) {
+                *g -= gj;
+            }
+            let lp_c = lp_u - log_jac;
+            if lp_c.is_finite() && g_out.iter().all(|g| g.is_finite()) {
+                Outcome::Finite(lp_c)
+            } else {
+                g_out.fill(0.0);
+                Outcome::Fault {
+                    site: self.plan.model.span,
+                    kind: FaultKind::NaN,
+                    message: "non-finite constrained-space density or gradient (jacobian=false)"
+                        .into(),
+                }
+            }
+        } else if let Some(lowered) = &self.compiled_general {
+            let mut out_buf = vec![0.0_f64; self.constrained_dim + 1];
+            let mut prog_scratch = ProgramScratch::default();
+            lowered
+                .forward_map
+                .eval_with_scratch(q, &mut out_buf, &mut prog_scratch);
+            let log_jac = out_buf[self.constrained_dim];
+            let cbrt_eps = f64::EPSILON.cbrt();
+            let mut qp = q.to_vec();
+            for j in 0..u_dim {
+                let h = cbrt_eps * q[j].abs().max(1.0);
+                let hi = q[j] + h;
+                let lo = q[j] - h;
+                qp[j] = hi;
+                lowered
+                    .forward_map
+                    .eval_with_scratch(&qp, &mut out_buf, &mut prog_scratch);
+                let lj_hi = out_buf[self.constrained_dim];
+                qp[j] = lo;
+                lowered
+                    .forward_map
+                    .eval_with_scratch(&qp, &mut out_buf, &mut prog_scratch);
+                let lj_lo = out_buf[self.constrained_dim];
+                qp[j] = q[j];
+                g_out[j] -= (lj_hi - lj_lo) / (hi - lo);
+            }
+            let lp_c = lp_u - log_jac;
+            if lp_c.is_finite() && g_out.iter().all(|g| g.is_finite()) {
+                Outcome::Finite(lp_c)
+            } else {
+                g_out.fill(0.0);
+                Outcome::Fault {
+                    site: self.plan.model.span,
+                    kind: FaultKind::NaN,
+                    message: "non-finite constrained-space density or gradient (jacobian=false)"
+                        .into(),
+                }
+            }
+        } else {
+            Outcome::Finite(lp_u)
+        }
+    }
+
     /// Evaluates log-density and exact analytic gradient using reusable `scratch`
     /// (zero heap allocations on the hot path once `scratch` is warmed up).
     pub fn eval_value_grad(

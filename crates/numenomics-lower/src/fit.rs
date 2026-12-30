@@ -1,7 +1,7 @@
 //! Self-contained versioned `.numfit` artifact (`numfit/v1`) and out-of-sample
 //! posterior predictive evaluation (including fresh draws for unseen `Set`-dim groups).
 
-use crate::cascade::{SampleConfig, SampleOutput, rhat_and_ess};
+use crate::cascade::{EngineMeta, SampleConfig, SampleOutput, rhat_and_ess};
 use crate::dist_sample::SampleError;
 use crate::effects::{
     EffectEnv, MAX_PRIOR_ATTEMPTS, outcome_to_string, root_var_id, sample_modified,
@@ -116,9 +116,55 @@ pub struct NumFit {
     pub warmup: usize,
     /// Number of post-warmup production draws per chain.
     pub draws_per_chain: usize,
+    /// Inference engine / mode identifier (`"cascade"`, `"nuts"`, `"pathfinder"`, `"laplace"`, `"optimize"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    /// Selected internal route or kernel (e.g. `"AdaptiveWalnuts"`, `"RowMhmc"`, `"Nuts"`, `"Laplace"`, `"MultiPathPathfinder"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    /// Total target evaluations reported by the engine (when available).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_evals: Option<u64>,
+    /// Multi-path Pathfinder PSIS Pareto `k_hat` diagnostic (when `engine == "pathfinder"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pareto_k: Option<f64>,
+    /// Best single-path ELBO (when `engine == "pathfinder"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elbo: Option<f64>,
+    /// Log-determinant `ln det(Σ)` of the Laplace covariance (when `engine == "laplace"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_det_cov: Option<f64>,
+    /// Laplace marginal log-evidence estimate `log Z_Laplace` (when `engine == "laplace"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub laplace_log_z: Option<f64>,
+    /// Target log-density at the MAP mode (for `laplace` / `optimize`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_density_mode: Option<f64>,
+    /// Euclidean gradient norm at the MAP mode (for `laplace` / `optimize`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grad_norm: Option<f64>,
+    /// Whether MAP optimization converged (for `laplace` / `optimize`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converged: Option<bool>,
 }
 
 impl NumFit {
+    /// Attaches engine/mode metadata and fast-mode diagnostics from [`EngineMeta`].
+    #[must_use]
+    pub fn with_engine_meta(mut self, meta: &EngineMeta) -> Self {
+        self.engine = Some(meta.engine.clone());
+        self.route.clone_from(&meta.route);
+        self.n_evals = meta.n_evals;
+        self.pareto_k = meta.pareto_k;
+        self.elbo = meta.elbo;
+        self.log_det_cov = meta.log_det_cov;
+        self.laplace_log_z = meta.laplace_log_z;
+        self.log_density_mode = meta.log_density_mode;
+        self.grad_norm = meta.grad_norm;
+        self.converged = meta.converged;
+        self
+    }
+
     /// Builds a [`NumFit`] artifact from a [`SampleOutput`] and model metadata.
     ///
     /// # Errors
@@ -216,6 +262,16 @@ impl NumFit {
             chains: config.n_chains,
             warmup: config.n_warmup,
             draws_per_chain: config.n_draws,
+            engine: Some("cascade".to_owned()),
+            route: None,
+            n_evals: None,
+            pareto_k: None,
+            elbo: None,
+            log_det_cov: None,
+            laplace_log_z: None,
+            log_density_mode: None,
+            grad_norm: None,
+            converged: None,
         };
         fit.refresh_summary_moments();
         Ok(fit)

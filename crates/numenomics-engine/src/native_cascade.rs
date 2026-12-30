@@ -26,6 +26,9 @@ use numenomics_cascade::cascade::engine::{
     LogZReliability, OutputContract, ScalePrior1D, SqueezeError, run_cascade_with_model,
 };
 use numenomics_cascade::target::Target;
+use numenomics_cascade::{
+    LaplaceConfig, OptimizeConfig, PathfinderModeConfig, run_laplace, run_optimize, run_pathfinder,
+};
 use numenomics_core::oracle::{ExactNorm, HasNormalization, NormGuard, NormalizationProvenance};
 use numenomics_ir::ModelGraph;
 use numenomics_model::{
@@ -280,13 +283,24 @@ pub struct ReducedPosteriorTarget {
     posterior: Arc<ReducedPosterior>,
     provenance: NormalizationProvenance,
     param_names: Vec<String>,
+    include_jacobian: bool,
     faults: AtomicU64,
 }
 
 impl ReducedPosteriorTarget {
-    /// Wraps `posterior` with audited normalization provenance.
+    /// Wraps `posterior` with audited normalization provenance (Pass 6 Jacobian included).
     #[must_use]
     pub fn new(posterior: Arc<ReducedPosterior>, provenance: NormalizationProvenance) -> Self {
+        Self::with_jacobian(posterior, provenance, true)
+    }
+
+    /// Wraps `posterior` with explicit Pass 6 Jacobian inclusion (`false` = constrained penalized MLE).
+    #[must_use]
+    pub fn with_jacobian(
+        posterior: Arc<ReducedPosterior>,
+        provenance: NormalizationProvenance,
+        include_jacobian: bool,
+    ) -> Self {
         let mut param_names = Vec::with_capacity(posterior.layout().total_dim);
         for v in &posterior.layout().vars {
             if v.len == 1 {
@@ -301,6 +315,7 @@ impl ReducedPosteriorTarget {
             posterior,
             provenance,
             param_names,
+            include_jacobian,
             faults: AtomicU64::new(0),
         }
     }
@@ -336,6 +351,10 @@ impl Target for ReducedPosteriorTarget {
     }
 
     fn log_density(&self, x: &[f64]) -> f64 {
+        if !self.include_jacobian {
+            let mut g = vec![0.0_f64; self.dim()];
+            return self.log_density_grad(x, &mut g);
+        }
         let outcome = Self::with_scratch(|scratch| self.posterior.eval_value(x, scratch));
         match outcome {
             Outcome::Finite(v) if v.is_finite() => v,
@@ -348,8 +367,10 @@ impl Target for ReducedPosteriorTarget {
     }
 
     fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
-        let outcome =
-            Self::with_scratch(|scratch| self.posterior.eval_value_grad(x, grad, scratch));
+        let outcome = Self::with_scratch(|scratch| {
+            self.posterior
+                .eval_value_grad_with_jacobian(x, grad, scratch, self.include_jacobian)
+        });
         match outcome {
             Outcome::Finite(v) if v.is_finite() && grad.iter().all(|g| g.is_finite()) => v,
             Outcome::OutsideSupport => {
@@ -365,6 +386,9 @@ impl Target for ReducedPosteriorTarget {
     }
 
     fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
+        if !self.include_jacobian {
+            return None;
+        }
         let outcome =
             Self::with_scratch(|scratch| self.posterior.eval_hvp(x, v, hvp_out, scratch))?;
         match outcome {
@@ -2375,6 +2399,83 @@ struct UnconstrainedSlot {
     expected_len: usize,
 }
 
+/// Output of [`NativeCascadeSession::optimize`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NativeOptimizeResult {
+    /// Stan-style constrained parameter and emit names.
+    pub param_names: Vec<String>,
+    /// Constrained mode values in `param_names` order (including Pass 3/4/5 reconstructions and emits).
+    pub mode_constrained: Vec<f64>,
+    /// Unconstrained mode values in original continuous parameter order.
+    pub mode_unconstrained: Vec<f64>,
+    /// Target log-density at the mode.
+    pub log_density: f64,
+    /// Euclidean gradient norm at the mode.
+    pub grad_norm: f64,
+    /// Whether L-BFGS converged within `grad_tol`.
+    pub converged: bool,
+    /// Whether the Pass 6 support bijector Jacobian was included (`true` = MAP, `false` = penalized MLE).
+    pub jacobian: bool,
+    /// Optimizer iterations taken.
+    pub iterations: usize,
+    /// Target evaluations used.
+    pub n_evals: usize,
+    /// Wall-clock milliseconds.
+    pub wall_ms: u64,
+}
+
+/// Output of [`NativeCascadeSession::laplace`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NativeLaplaceResult {
+    /// Stan-style constrained parameter and emit names.
+    pub param_names: Vec<String>,
+    /// Constrained mode values in `param_names` order.
+    pub mode_constrained: Vec<f64>,
+    /// Constrained Laplace draws `[n_draws][constrained_dim]` (including Pass 3/4/5 reconstructions and emits).
+    pub draws_constrained: Vec<Vec<f64>>,
+    /// Unconstrained Laplace draws `[n_draws][unc_dim]`.
+    pub draws_unconstrained: Vec<Vec<f64>>,
+    /// Target log-density at the MAP mode.
+    pub log_density_mode: f64,
+    /// Euclidean gradient norm at the MAP mode.
+    pub grad_norm: f64,
+    /// Whether MAP optimization converged.
+    pub converged: bool,
+    /// Log-determinant `ln det(Σ)` of the Gaussian covariance.
+    pub log_det_cov: f64,
+    /// Laplace marginal log-evidence estimate.
+    pub laplace_log_z: f64,
+    /// Hessian source (`"exact_hvp"`, `"central_fd"`, or `"exact_0d"`).
+    pub hessian_source: String,
+    /// Whether spectral regularization was required on `-H(q*)`.
+    pub hessian_regularized: bool,
+    /// Target evaluations used.
+    pub n_evals: usize,
+    /// Wall-clock milliseconds.
+    pub wall_ms: u64,
+}
+
+/// Output of [`NativeCascadeSession::pathfinder`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NativePathfinderResult {
+    /// Stan-style constrained parameter and emit names.
+    pub param_names: Vec<String>,
+    /// Constrained PSIS-resampled draws `[n_draws][constrained_dim]` (including Pass 3/4/5 reconstructions and emits).
+    pub draws_constrained: Vec<Vec<f64>>,
+    /// Unconstrained PSIS-resampled draws `[n_draws][unc_dim]`.
+    pub draws_unconstrained: Vec<Vec<f64>>,
+    /// PSIS Pareto `k_hat` diagnostic.
+    pub pareto_k: f64,
+    /// Best single-path ELBO.
+    pub elbo: f64,
+    /// Number of Pathfinder paths that succeeded.
+    pub n_paths_succeeded: usize,
+    /// Target evaluations used.
+    pub n_evals: usize,
+    /// Wall-clock milliseconds.
+    pub wall_ms: u64,
+}
+
 /// Ready-to-run self-hosted native Cascade session for one `.num` or imported `.stan` model.
 #[derive(Debug)]
 pub struct NativeCascadeSession {
@@ -2965,6 +3066,99 @@ impl NativeCascadeSession {
             abstained,
             abstain_reason: out.abstain_reason,
             worker_diagnostics,
+        })
+    }
+
+    /// Runs L-BFGS MAP (`jacobian = true`) or penalized-MLE (`jacobian = false`) optimization
+    /// over the reduced posterior and reconstructs constrained parameters and emits at the mode.
+    ///
+    /// # Errors
+    /// Returns an error string if optimization or reconstruction fails.
+    pub fn optimize(
+        &self,
+        cfg: &OptimizeConfig,
+        jacobian: bool,
+    ) -> Result<NativeOptimizeResult, String> {
+        let t0 = Instant::now();
+        let target = ReducedPosteriorTarget::with_jacobian(
+            Arc::clone(&self.posterior),
+            self.provenance.clone(),
+            jacobian,
+        );
+        let opt = run_optimize(&target, cfg).map_err(|e| e.to_string())?;
+        let chains = vec![vec![opt.mode.clone()]];
+        let (_, draws_c, draws_u) = self.reconstruct_chains_full(&chains, cfg.seed, false)?;
+        let wall_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(NativeOptimizeResult {
+            param_names: self.param_names.clone(),
+            mode_constrained: draws_c.into_iter().next().unwrap_or_default(),
+            mode_unconstrained: draws_u.into_iter().next().unwrap_or_default(),
+            log_density: opt.log_density,
+            grad_norm: opt.grad_norm,
+            converged: opt.converged,
+            jacobian,
+            iterations: opt.iterations,
+            n_evals: opt.n_evals,
+            wall_ms,
+        })
+    }
+
+    /// Runs Laplace Gaussian approximation at the MAP mode using exact AD HVP / FD Hessian
+    /// and reconstructs constrained draws (including Pass 3/4/5 latents and emits).
+    ///
+    /// # Errors
+    /// Returns an error string if optimization, Hessian factorization, or reconstruction fails.
+    pub fn laplace(&self, cfg: &LaplaceConfig) -> Result<NativeLaplaceResult, String> {
+        let t0 = Instant::now();
+        let target =
+            ReducedPosteriorTarget::new(Arc::clone(&self.posterior), self.provenance.clone());
+        let lap = run_laplace(&target, cfg).map_err(|e| e.to_string())?;
+        let mode_chains = vec![vec![lap.mode.clone()]];
+        let (_, mode_c, _) = self.reconstruct_chains_full(&mode_chains, cfg.seed, false)?;
+        let draw_chains = vec![lap.draws];
+        let (_, draws_constrained, draws_unconstrained) =
+            self.reconstruct_chains_full(&draw_chains, cfg.seed, true)?;
+        let wall_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(NativeLaplaceResult {
+            param_names: self.param_names.clone(),
+            mode_constrained: mode_c.into_iter().next().unwrap_or_default(),
+            draws_constrained,
+            draws_unconstrained,
+            log_density_mode: lap.log_density_mode,
+            grad_norm: lap.grad_norm,
+            converged: lap.converged,
+            log_det_cov: lap.log_det_cov,
+            laplace_log_z: lap.laplace_log_z,
+            hessian_source: lap.hessian_source,
+            hessian_regularized: lap.hessian_regularized,
+            n_evals: lap.n_evals,
+            wall_ms,
+        })
+    }
+
+    /// Runs multi-path Pathfinder with PSIS resampling and reconstructs constrained draws
+    /// (including Pass 3/4/5 latents and emits).
+    ///
+    /// # Errors
+    /// Returns an error string if Pathfinder, PSIS resampling, or reconstruction fails.
+    pub fn pathfinder(&self, cfg: &PathfinderModeConfig) -> Result<NativePathfinderResult, String> {
+        let t0 = Instant::now();
+        let target =
+            ReducedPosteriorTarget::new(Arc::clone(&self.posterior), self.provenance.clone());
+        let pf = run_pathfinder(&target, cfg).map_err(|e| e.to_string())?;
+        let draw_chains = vec![pf.draws];
+        let (_, draws_constrained, draws_unconstrained) =
+            self.reconstruct_chains_full(&draw_chains, cfg.seed, true)?;
+        let wall_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(NativePathfinderResult {
+            param_names: self.param_names.clone(),
+            draws_constrained,
+            draws_unconstrained,
+            pareto_k: pf.pareto_k,
+            elbo: pf.elbo,
+            n_paths_succeeded: pf.n_paths_succeeded,
+            n_evals: pf.n_evals,
+            wall_ms,
         })
     }
 

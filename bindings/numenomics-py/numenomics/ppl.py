@@ -551,17 +551,85 @@ class ModelBuilder:
         warmup: int = 200,
         draws: int = 200,
         seed: int = 42,
+        mode: str = "cascade",
     ) -> NumFit:
-        """Compile, certify, sample via Cascade NUTS, and return a persisted `NumFit`."""
-        source = self.export_num()
-        data_json = json.dumps(data)
-        native = _native_module()
-        if native is not None and hasattr(native, "ppl_sample"):
-            fit_json = native.ppl_sample(
-                source, data_json, self.name, chains, warmup, draws, seed
-            )
-            return NumFit.from_json(fit_json)
-        return _cli_sample(source, data, self.name, chains, warmup, draws, seed)
+        """Compile, certify, and sample/approximate this model (`mode='cascade'` [default],
+        `'nuts'`, `'pathfinder'`, `'laplace'`, or `'optimize'`), returning a `NumFit`."""
+        return sample_num(
+            self,
+            data,
+            model=self.name,
+            chains=chains,
+            warmup=warmup,
+            draws=draws,
+            seed=seed,
+            mode=mode,
+        )
+
+    def optimize(
+        self,
+        data: dict[str, Any],
+        *,
+        jacobian: bool = True,
+        max_iters: int = 500,
+        grad_tol: float = 1e-8,
+        seed: int = 42,
+    ) -> dict[str, Any]:
+        """Compute an L-BFGS MAP (`jacobian=True`) or constrained penalized-MLE (`jacobian=False`)
+        point estimate over this model."""
+        return optimize_num(
+            self,
+            data,
+            model=self.name,
+            jacobian=jacobian,
+            max_iters=max_iters,
+            grad_tol=grad_tol,
+            seed=seed,
+        )
+
+    def laplace(
+        self,
+        data: dict[str, Any],
+        *,
+        draws: int = 1000,
+        jacobian: bool = True,
+        max_iters: int = 500,
+        grad_tol: float = 1e-8,
+        seed: int = 42,
+    ) -> NumFit:
+        """Compute a Laplace Gaussian approximation at the MAP mode and return a `NumFit`."""
+        return laplace_num(
+            self,
+            data,
+            model=self.name,
+            draws=draws,
+            jacobian=jacobian,
+            max_iters=max_iters,
+            grad_tol=grad_tol,
+            seed=seed,
+        )
+
+    def pathfinder(
+        self,
+        data: dict[str, Any],
+        *,
+        paths: int = 4,
+        draws: int = 1000,
+        draws_per_path: int = 0,
+        max_evals_per_path: int = 0,
+        seed: int = 42,
+    ) -> NumFit:
+        """Run multi-path Pathfinder with PSIS resampling and return a `NumFit`."""
+        return pathfinder_num(
+            self,
+            data,
+            model=self.name,
+            paths=paths,
+            draws=draws,
+            draws_per_path=draws_per_path,
+            max_evals_per_path=max_evals_per_path,
+            seed=seed,
+        )
 
     def sbc(
         self,
@@ -710,6 +778,56 @@ class NumFit:
     @property
     def draws_per_chain(self) -> int:
         return int(self._payload.get("draws_per_chain", 0))
+
+    @property
+    def engine(self) -> str | None:
+        val = self._payload.get("engine")
+        return None if val is None else str(val)
+
+    @property
+    def route(self) -> str | None:
+        val = self._payload.get("route")
+        return None if val is None else str(val)
+
+    @property
+    def n_evals(self) -> int | None:
+        val = self._payload.get("n_evals")
+        return None if val is None else int(val)
+
+    @property
+    def pareto_k(self) -> float | None:
+        val = self._payload.get("pareto_k")
+        return None if val is None else float(val)
+
+    @property
+    def elbo(self) -> float | None:
+        val = self._payload.get("elbo")
+        return None if val is None else float(val)
+
+    @property
+    def log_det_cov(self) -> float | None:
+        val = self._payload.get("log_det_cov")
+        return None if val is None else float(val)
+
+    @property
+    def laplace_log_z(self) -> float | None:
+        val = self._payload.get("laplace_log_z")
+        return None if val is None else float(val)
+
+    @property
+    def log_density_mode(self) -> float | None:
+        val = self._payload.get("log_density_mode")
+        return None if val is None else float(val)
+
+    @property
+    def grad_norm(self) -> float | None:
+        val = self._payload.get("grad_norm")
+        return None if val is None else float(val)
+
+    @property
+    def converged(self) -> bool | None:
+        val = self._payload.get("converged")
+        return None if val is None else bool(val)
 
     def to_dict(self) -> dict[str, Any]:
         """Return the underlying `numfit/v1` JSON-compatible dictionary."""
@@ -950,6 +1068,8 @@ def _cli_sample(
     warmup: int,
     draws: int,
     seed: int,
+    *,
+    mode: str = "cascade",
 ) -> NumFit:
     with tempfile.TemporaryDirectory() as tmp:
         src_path = Path(tmp) / "model.num"
@@ -962,12 +1082,129 @@ def _cli_sample(
             str(src_path),
             "--data",
             str(data_path),
+            "--mode",
+            mode,
             "--chains",
             str(chains),
             "--warmup",
             str(warmup),
             "--draws",
             str(draws),
+            "--seed",
+            str(seed),
+            "--save-fit",
+            str(fit_path),
+        ]
+        if model_name:
+            args.extend(["--model", model_name])
+        _run_cli(args)
+        return NumFit.load(fit_path)
+
+
+def _cli_optimize(
+    source: str,
+    data: dict[str, Any],
+    model_name: str | None,
+    *,
+    jacobian: bool = True,
+    max_iters: int = 500,
+    grad_tol: float = 1e-8,
+    seed: int = 42,
+) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory() as tmp:
+        src_path = Path(tmp) / "model.num"
+        data_path = Path(tmp) / "data.json"
+        src_path.write_text(source, encoding="utf-8")
+        data_path.write_text(json.dumps(data), encoding="utf-8")
+        args = [
+            "optimize",
+            str(src_path),
+            "--data",
+            str(data_path),
+            "--jacobian" if jacobian else "--no-jacobian",
+            "--max-iters",
+            str(max_iters),
+            "--grad-tol",
+            str(grad_tol),
+            "--seed",
+            str(seed),
+            "--json",
+        ]
+        if model_name:
+            args.extend(["--model", model_name])
+        return json.loads(_run_cli(args))
+
+
+def _cli_laplace(
+    source: str,
+    data: dict[str, Any],
+    model_name: str | None,
+    *,
+    draws: int = 1000,
+    jacobian: bool = True,
+    max_iters: int = 500,
+    grad_tol: float = 1e-8,
+    seed: int = 42,
+) -> NumFit:
+    with tempfile.TemporaryDirectory() as tmp:
+        src_path = Path(tmp) / "model.num"
+        data_path = Path(tmp) / "data.json"
+        fit_path = Path(tmp) / "fit.numfit"
+        src_path.write_text(source, encoding="utf-8")
+        data_path.write_text(json.dumps(data), encoding="utf-8")
+        args = [
+            "laplace",
+            str(src_path),
+            "--data",
+            str(data_path),
+            "--draws",
+            str(draws),
+            "--jacobian" if jacobian else "--no-jacobian",
+            "--max-iters",
+            str(max_iters),
+            "--grad-tol",
+            str(grad_tol),
+            "--seed",
+            str(seed),
+            "--save-fit",
+            str(fit_path),
+        ]
+        if model_name:
+            args.extend(["--model", model_name])
+        _run_cli(args)
+        return NumFit.load(fit_path)
+
+
+def _cli_pathfinder(
+    source: str,
+    data: dict[str, Any],
+    model_name: str | None,
+    *,
+    paths: int = 4,
+    draws: int = 1000,
+    draws_per_path: int = 0,
+    max_evals_per_path: int = 0,
+    seed: int = 42,
+) -> NumFit:
+    with tempfile.TemporaryDirectory() as tmp:
+        src_path = Path(tmp) / "model.num"
+        data_path = Path(tmp) / "data.json"
+        fit_path = Path(tmp) / "fit.numfit"
+        src_path.write_text(source, encoding="utf-8")
+        data_path.write_text(json.dumps(data), encoding="utf-8")
+        args = [
+            "pathfinder",
+            str(src_path),
+            "--data",
+            str(data_path),
+            "--paths",
+            str(paths),
+            "--draws",
+            str(draws),
+            "--draws-per-path",
+            str(draws_per_path),
+            "--max-evals-per-path",
+            str(max_evals_per_path),
             "--seed",
             str(seed),
             "--save-fit",
@@ -1101,6 +1338,180 @@ def _cli_audit(
         if model_name:
             args.extend(["--model", model_name])
         return json.loads(_run_cli(args, allow_nonzero_json=True))
+
+
+def _as_source_and_model(
+    source_or_model: ModelBuilder | dict[str, Any] | str,
+    model_name: str | None = None,
+) -> tuple[str, str | None]:
+    if isinstance(source_or_model, ModelBuilder):
+        return source_or_model.export_num(), model_name or source_or_model.name
+    if isinstance(source_or_model, dict) and isinstance(source_or_model.get("num_source"), str):
+        inferred = source_or_model.get("model_name")
+        return source_or_model["num_source"], model_name or (
+            str(inferred) if inferred else None
+        )
+    if isinstance(source_or_model, str):
+        return source_or_model, model_name
+    raise TypeError(
+        "expected a ModelBuilder, an import_stan() dict, or a `.num` source string"
+    )
+
+
+_VALID_INFERENCE_MODES = ("cascade", "nuts", "pathfinder", "laplace", "optimize", "map")
+
+
+def sample_num(
+    source_or_model: ModelBuilder | dict[str, Any] | str,
+    data: dict[str, Any] | None = None,
+    *,
+    model: str | None = None,
+    chains: int = 4,
+    warmup: int = 200,
+    draws: int = 200,
+    seed: int = 42,
+    mode: str = "cascade",
+) -> NumFit:
+    """Compile, certify, and sample/approximate a `.num` model (`mode='cascade'` [default],
+    `'nuts'`, `'pathfinder'`, `'laplace'`, or `'optimize'`), returning a `NumFit`."""
+    norm_mode = mode.strip().lower()
+    if norm_mode not in _VALID_INFERENCE_MODES:
+        raise ValueError(
+            f"invalid inference mode {mode!r} (expected one of {_VALID_INFERENCE_MODES})"
+        )
+    source, mname = _as_source_and_model(source_or_model, model)
+    bound_data = data or {}
+    data_json = json.dumps(bound_data)
+    native = _native_module()
+    if native is not None and hasattr(native, "ppl_sample"):
+        fit_json = native.ppl_sample(
+            source, data_json, mname, chains, warmup, draws, seed, norm_mode
+        )
+        return NumFit.from_json(fit_json)
+    return _cli_sample(
+        source, bound_data, mname, chains, warmup, draws, seed, mode=norm_mode
+    )
+
+
+def optimize_num(
+    source_or_model: ModelBuilder | dict[str, Any] | str,
+    data: dict[str, Any] | None = None,
+    *,
+    model: str | None = None,
+    jacobian: bool = True,
+    max_iters: int = 500,
+    grad_tol: float = 1e-8,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Compute an L-BFGS MAP (`jacobian=True`) or constrained penalized-MLE (`jacobian=False`)
+    point estimate over a `.num` model, returning mode parameters, emits, and diagnostics."""
+    source, mname = _as_source_and_model(source_or_model, model)
+    bound_data = data or {}
+    data_json = json.dumps(bound_data)
+    native = _native_module()
+    if native is not None and hasattr(native, "ppl_optimize"):
+        return json.loads(
+            native.ppl_optimize(
+                source,
+                data_json,
+                mname,
+                bool(jacobian),
+                int(max_iters),
+                float(grad_tol),
+                int(seed),
+            )
+        )
+    return _cli_optimize(
+        source,
+        bound_data,
+        mname,
+        jacobian=jacobian,
+        max_iters=max_iters,
+        grad_tol=grad_tol,
+        seed=seed,
+    )
+
+
+def laplace_num(
+    source_or_model: ModelBuilder | dict[str, Any] | str,
+    data: dict[str, Any] | None = None,
+    *,
+    model: str | None = None,
+    draws: int = 1000,
+    jacobian: bool = True,
+    max_iters: int = 500,
+    grad_tol: float = 1e-8,
+    seed: int = 42,
+) -> NumFit:
+    """Compute a Laplace Gaussian approximation at the MAP mode and return a `NumFit`
+    carrying constrained draws, reconstructed latents, emits, `log_det_cov`, and `laplace_log_z`."""
+    source, mname = _as_source_and_model(source_or_model, model)
+    bound_data = data or {}
+    data_json = json.dumps(bound_data)
+    native = _native_module()
+    if native is not None and hasattr(native, "ppl_laplace"):
+        fit_json = native.ppl_laplace(
+            source,
+            data_json,
+            mname,
+            int(draws),
+            bool(jacobian),
+            int(max_iters),
+            float(grad_tol),
+            int(seed),
+        )
+        return NumFit.from_json(fit_json)
+    return _cli_laplace(
+        source,
+        bound_data,
+        mname,
+        draws=draws,
+        jacobian=jacobian,
+        max_iters=max_iters,
+        grad_tol=grad_tol,
+        seed=seed,
+    )
+
+
+def pathfinder_num(
+    source_or_model: ModelBuilder | dict[str, Any] | str,
+    data: dict[str, Any] | None = None,
+    *,
+    model: str | None = None,
+    paths: int = 4,
+    draws: int = 1000,
+    draws_per_path: int = 0,
+    max_evals_per_path: int = 0,
+    seed: int = 42,
+) -> NumFit:
+    """Run multi-path Pathfinder with PSIS importance resampling and return a `NumFit`
+    carrying constrained draws, reconstructed latents, emits, `pareto_k`, and `elbo`."""
+    source, mname = _as_source_and_model(source_or_model, model)
+    bound_data = data or {}
+    data_json = json.dumps(bound_data)
+    native = _native_module()
+    if native is not None and hasattr(native, "ppl_pathfinder"):
+        fit_json = native.ppl_pathfinder(
+            source,
+            data_json,
+            mname,
+            int(paths),
+            int(draws),
+            int(draws_per_path),
+            int(max_evals_per_path),
+            int(seed),
+        )
+        return NumFit.from_json(fit_json)
+    return _cli_pathfinder(
+        source,
+        bound_data,
+        mname,
+        paths=paths,
+        draws=draws,
+        draws_per_path=draws_per_path,
+        max_evals_per_path=max_evals_per_path,
+        seed=seed,
+    )
 
 
 def model(name: str = "m", module: str | None = None) -> ModelBuilder:

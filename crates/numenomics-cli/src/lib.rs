@@ -25,12 +25,13 @@ use numenomics_cert::{
     RULE_NON_CENTER, VerificationReceipt,
 };
 use numenomics_lower::{
-    AUDIT_TOL, DEFAULT_POWER_SCALE_ALPHA, LooResult, NumFit, PredictData, PredictKind,
-    SampleConfig, SbcConfig, SbcMode, attach_emits, audit_plan, compute_loo, loo_compare,
-    max_discrepancy, normalize_explain_dim_header, parse_bound_data_value, parse_loo_result_value,
-    parse_named_loos_value, power_scale_sensitivity, predict_with_kind, replay_plan_certificates,
-    sample_posterior, stacking_weights, try_count_reduced_coords, try_count_state_coords,
-    with_charts,
+    AUDIT_TOL, DEFAULT_POWER_SCALE_ALPHA, EngineMeta, InferenceMode, LooResult, NumFit,
+    PplLaplaceOptions, PplOptimizeOptions, PplPathfinderOptions, PredictData, PredictKind,
+    SampleConfig, SbcConfig, SbcMode, attach_emits, audit_plan, compute_loo, laplace_posterior,
+    loo_compare, max_discrepancy, normalize_explain_dim_header, optimize_posterior,
+    parse_bound_data_value, parse_loo_result_value, parse_named_loos_value, pathfinder_posterior,
+    power_scale_sensitivity, predict_with_kind, replay_plan_certificates, sample_reduced_posterior,
+    stacking_weights, try_count_reduced_coords, try_count_state_coords, with_charts,
 };
 use numenomics_model::{DecisionStatus, FileId, Model, VarKind, check_model};
 use numenomics_passes::{
@@ -72,6 +73,12 @@ pub enum Command {
     Bench(BenchArgs),
     /// Compile, bind, and sample posterior draws.
     Sample(SampleArgs),
+    /// Compute MAP / penalized-MLE point estimate via L-BFGS.
+    Optimize(OptimizeArgs),
+    /// Compute Laplace Gaussian approximation at the MAP mode.
+    Laplace(LaplaceArgs),
+    /// Run multi-path Pathfinder with PSIS importance resampling.
+    Pathfinder(PathfinderArgs),
     /// Compute posterior predictions (`linpred`, `epred`, or `predict`) from a `.numfit` artifact.
     Predict(PredictArgs),
     /// Compute PSIS-LOO and WAIC from a persisted `.numfit` artifact.
@@ -160,6 +167,8 @@ pub struct SampleArgs {
     pub data: PathBuf,
     /// Optional entry model name.
     pub model: Option<String>,
+    /// Inference engine / mode (`cascade` [default], `nuts`, `pathfinder`, `laplace`, `optimize`).
+    pub mode: InferenceMode,
     /// Number of Markov chains.
     pub chains: Option<usize>,
     /// Warmup iterations per chain.
@@ -168,6 +177,77 @@ pub struct SampleArgs {
     pub draws: Option<usize>,
     /// Base PRNG seed.
     pub seed: Option<u64>,
+    /// Optional path to write a self-contained `.numfit` JSON artifact.
+    pub save_fit: Option<PathBuf>,
+    /// Emit structured JSON output.
+    pub json: bool,
+}
+
+/// Arguments for `numenomics optimize`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OptimizeArgs {
+    /// Path to `.num` source file.
+    pub file: PathBuf,
+    /// Path to JSON data file.
+    pub data: PathBuf,
+    /// Optional entry model name.
+    pub model: Option<String>,
+    /// Include Pass 6 support bijector Jacobian (`true` = MAP, `false` = penalized MLE).
+    pub jacobian: bool,
+    /// Maximum L-BFGS iterations.
+    pub max_iters: usize,
+    /// Euclidean gradient norm convergence tolerance.
+    pub grad_tol: f64,
+    /// Base PRNG seed.
+    pub seed: u64,
+    /// Emit structured JSON output.
+    pub json: bool,
+}
+
+/// Arguments for `numenomics laplace`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaplaceArgs {
+    /// Path to `.num` source file.
+    pub file: PathBuf,
+    /// Path to JSON data file.
+    pub data: PathBuf,
+    /// Optional entry model name.
+    pub model: Option<String>,
+    /// Number of Gaussian draws drawn from the Laplace approximation.
+    pub draws: usize,
+    /// Include Pass 6 support bijector Jacobian (`true` by default).
+    pub jacobian: bool,
+    /// Maximum L-BFGS iterations for mode finding.
+    pub max_iters: usize,
+    /// Euclidean gradient norm convergence tolerance.
+    pub grad_tol: f64,
+    /// Base PRNG seed.
+    pub seed: u64,
+    /// Optional path to write a self-contained `.numfit` JSON artifact.
+    pub save_fit: Option<PathBuf>,
+    /// Emit structured JSON output.
+    pub json: bool,
+}
+
+/// Arguments for `numenomics pathfinder`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathfinderArgs {
+    /// Path to `.num` source file.
+    pub file: PathBuf,
+    /// Path to JSON data file.
+    pub data: PathBuf,
+    /// Optional entry model name.
+    pub model: Option<String>,
+    /// Number of independent Pathfinder optimization paths.
+    pub paths: usize,
+    /// Number of PSIS-resampled posterior draws returned.
+    pub draws: usize,
+    /// Candidate draws per path (`0` = automatic).
+    pub draws_per_path: usize,
+    /// Maximum evaluations per path (`0` = automatic).
+    pub max_evals_per_path: usize,
+    /// Base PRNG seed.
+    pub seed: u64,
     /// Optional path to write a self-contained `.numfit` JSON artifact.
     pub save_fit: Option<PathBuf>,
     /// Emit structured JSON output.
@@ -373,6 +453,9 @@ fn execute(command: Command, stdin_text: Option<&str>) -> Result<String, String>
         Command::Explain(a) => cmd_explain(&a),
         Command::Bench(a) => bench::cmd_bench(&a),
         Command::Sample(a) => cmd_sample(&a),
+        Command::Optimize(a) => cmd_optimize(&a),
+        Command::Laplace(a) => cmd_laplace(&a),
+        Command::Pathfinder(a) => cmd_pathfinder(&a),
         Command::Predict(a) => cmd_predict(&a),
         Command::Loo(a) => cmd_loo(&a),
         Command::LooCompare(a) => cmd_loo_compare(&a),
@@ -407,6 +490,9 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         "explain" => Ok(Command::Explain(parse_explain(rest)?)),
         "bench" => Ok(Command::Bench(parse_bench(rest)?)),
         "sample" => Ok(Command::Sample(parse_sample(rest)?)),
+        "optimize" | "map" => Ok(Command::Optimize(parse_optimize(rest)?)),
+        "laplace" => Ok(Command::Laplace(parse_laplace(rest)?)),
+        "pathfinder" => Ok(Command::Pathfinder(parse_pathfinder(rest)?)),
         "predict" => Ok(Command::Predict(parse_predict(rest)?)),
         "loo" => Ok(Command::Loo(parse_loo(rest)?)),
         "loo-compare" => Ok(Command::LooCompare(parse_loo_compare(rest)?)),
@@ -1398,6 +1484,29 @@ pub(crate) fn sample_model_json_with_fit(
     bound: &BoundData,
     config: &SampleConfig,
 ) -> Result<(String, numenomics_lower::SampleOutput, u128, Value, NumFit), String> {
+    let (hash, out, compile_us, doc, fit, _) =
+        sample_model_json_with_fit_mode(model, num_source, bound, config, InferenceMode::Cascade)?;
+    Ok((hash, out, compile_us, doc, fit))
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn sample_model_json_with_fit_mode(
+    model: &Model,
+    num_source: &str,
+    bound: &BoundData,
+    config: &SampleConfig,
+    mode: InferenceMode,
+) -> Result<
+    (
+        String,
+        numenomics_lower::SampleOutput,
+        u128,
+        Value,
+        NumFit,
+        EngineMeta,
+    ),
+    String,
+> {
     let t0 = Instant::now();
     let plan = compile_plan(model, CompileOptions::default()).map_err(|e| e.to_string())?;
     let model_hash_hex = plan.model_hash.to_hex();
@@ -1410,8 +1519,19 @@ pub(crate) fn sample_model_json_with_fit(
     let posterior = ReducedPosterior::bind(plan, bound)?;
     let local_compile_us = t0.elapsed().as_micros();
 
-    let mut output = sample_posterior(&posterior, config, &model.name)?;
-    let emit_warnings = attach_emits(model, bound, config, &mut output)?;
+    let (mut output, meta) =
+        sample_reduced_posterior(&posterior, Some(bound), config, &model.name, mode)?;
+    let effective_cfg = if mode == InferenceMode::Optimize {
+        SampleConfig {
+            n_chains: 1,
+            n_warmup: 0,
+            n_draws: 1,
+            seed: config.seed,
+        }
+    } else {
+        config.clone()
+    };
+    let emit_warnings = attach_emits(model, bound, &effective_cfg, &mut output)?;
     let compile_us = if output.compile_us > 0 {
         output.compile_us
     } else {
@@ -1426,27 +1546,54 @@ pub(crate) fn sample_model_json_with_fit(
         bound.dim_sizes.clone(),
         explain_text,
         certs_verified,
-        config,
+        &effective_cfg,
         &output,
-    )?;
+    )?
+    .with_engine_meta(&meta);
     let mut doc = json!({
         "ok": true,
         "model": model.name,
         "model_hash": model_hash_hex,
+        "engine": meta.engine,
+        "route": meta.route,
         "reduced_dim": output.reduced_dim,
         "full_dim": output.full_dim,
         "certificates_verified": certs_verified,
-        "n_chains": config.n_chains,
+        "n_chains": effective_cfg.n_chains,
         "total_draws": output.total_draws,
         "divergences": output.divergences,
         "compile_us": compile_us_u64,
         "sample_ms": sample_ms_u64,
         "summaries": num_fit.summaries,
     });
+    if let Some(n_evals) = meta.n_evals {
+        doc["n_evals"] = json!(n_evals);
+    }
+    if let Some(k) = meta.pareto_k {
+        doc["pareto_k"] = json!(k);
+    }
+    if let Some(elbo) = meta.elbo {
+        doc["elbo"] = json!(elbo);
+    }
+    if let Some(ldc) = meta.log_det_cov {
+        doc["log_det_cov"] = json!(ldc);
+    }
+    if let Some(lz) = meta.laplace_log_z {
+        doc["laplace_log_z"] = json!(lz);
+    }
+    if let Some(lpm) = meta.log_density_mode {
+        doc["log_density_mode"] = json!(lpm);
+    }
+    if let Some(gn) = meta.grad_norm {
+        doc["grad_norm"] = json!(gn);
+    }
+    if let Some(conv) = meta.converged {
+        doc["converged"] = json!(conv);
+    }
     if !emit_warnings.is_empty() {
         doc["emit_warnings"] = json!(emit_warnings);
     }
-    Ok((model_hash_hex, output, compile_us, doc, num_fit))
+    Ok((model_hash_hex, output, compile_us, doc, num_fit, meta))
 }
 
 /// Replays every certificate of `plan` and returns their number. A failed replay is an error:
@@ -1472,8 +1619,8 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
         seed: args.seed.unwrap_or(defaults.seed),
     };
 
-    let (model_hash_hex, output, compile_us, mut doc, num_fit) =
-        sample_model_json_with_fit(&model, &raw_src, &bound, &config)?;
+    let (model_hash_hex, output, compile_us, mut doc, num_fit, meta) =
+        sample_model_json_with_fit_mode(&model, &raw_src, &bound, &config, args.mode)?;
     if let Some(fit_path) = &args.save_fit {
         num_fit.save(fit_path)?;
         if let Some(obj) = doc.as_object_mut() {
@@ -1490,10 +1637,14 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
 
     let mut out = String::new();
     let _ = writeln!(out, "Model: {} ({})", model.name, &model_hash_hex[..12]);
+    let route_suffix = meta
+        .route
+        .as_deref()
+        .map_or_else(String::new, |r| format!(" ({r})"));
     let _ = writeln!(
         out,
-        "Dims: {} → {}  |  Draws: {}  |  Divergences: {}",
-        output.full_dim, output.reduced_dim, output.total_draws, output.divergences
+        "Engine: {}{route_suffix}  |  Dims: {} → {}  |  Draws: {}  |  Divergences: {}",
+        meta.engine, output.full_dim, output.reduced_dim, output.total_draws, output.divergences
     );
     let _ = writeln!(
         out,
@@ -1509,6 +1660,265 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
         for warning in warnings.iter().filter_map(Value::as_str) {
             let _ = writeln!(out, "warning: {warning}");
         }
+    }
+    Ok(out)
+}
+
+fn cmd_optimize(args: &OptimizeArgs) -> Result<String, String> {
+    let raw_src = read_source(&args.file)?;
+    let model = compile_text(
+        &raw_src,
+        args.model.as_deref(),
+        &args.file.display().to_string(),
+    )?;
+    let bound = load_json_data(&args.data, &model)?;
+    let plan = compile_plan(&model, CompileOptions::default()).map_err(|e| e.to_string())?;
+    let certs_verified = count_verified_certificates(&plan)?;
+    let posterior = ReducedPosterior::bind(plan, &bound)?;
+    let opts = PplOptimizeOptions {
+        jacobian: args.jacobian,
+        max_iters: args.max_iters,
+        grad_tol: args.grad_tol,
+        seed: args.seed,
+    };
+    let res = optimize_posterior(&model, &posterior, &bound, certs_verified, &opts)?;
+    if args.json {
+        let mut doc =
+            serde_json::to_value(&res).map_err(|e| format!("JSON serialization failed: {e}"))?;
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert("ok".to_owned(), Value::Bool(true));
+        }
+        return serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("JSON serialization failed: {e}"));
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Model: {} ({})",
+        res.model_name,
+        short_hex(&res.model_hash)
+    );
+    let _ = writeln!(
+        out,
+        "Engine: optimize (jacobian={})  |  Dims: {} → {}  |  Converged: {}",
+        res.jacobian, res.orig_dim, res.reduced_dim, res.converged
+    );
+    let _ = writeln!(
+        out,
+        "log_density: {:.6}  |  grad_norm: {:.3e}  |  Evals: {}  |  Wall: {} ms",
+        res.log_density, res.grad_norm, res.n_evals, res.wall_ms
+    );
+    out.push('\n');
+    let _ = writeln!(out, "{:<24} | {:>14}", "param", "mode");
+    let _ = writeln!(out, "{:-<24}-+-{:-<14}", "", "");
+    for (name, val) in res.param_names.iter().zip(&res.values).take(MAX_TABLE_ROWS) {
+        let _ = writeln!(out, "{name:<24} | {val:>14.6}");
+    }
+    let hidden = res.param_names.len().saturating_sub(MAX_TABLE_ROWS);
+    if hidden > 0 {
+        let _ = writeln!(
+            out,
+            "... ({hidden} more of {} parameters; `--json` has all)",
+            res.param_names.len()
+        );
+    }
+    for warning in &res.emit_warnings {
+        let _ = writeln!(out, "warning: {warning}");
+    }
+    Ok(out)
+}
+
+fn cmd_laplace(args: &LaplaceArgs) -> Result<String, String> {
+    let raw_src = read_source(&args.file)?;
+    let model = compile_text(
+        &raw_src,
+        args.model.as_deref(),
+        &args.file.display().to_string(),
+    )?;
+    let bound = load_json_data(&args.data, &model)?;
+    let plan = compile_plan(&model, CompileOptions::default()).map_err(|e| e.to_string())?;
+    let orig_dim =
+        try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
+    let reduced_dim = try_count_reduced_coords(&plan, &bound.dim_sizes);
+    let explain_text =
+        normalize_explain_dim_header(&plan.explain(&bound.dim_sizes), orig_dim, reduced_dim);
+    let certs_verified = count_verified_certificates(&plan)?;
+    let posterior = ReducedPosterior::bind(plan, &bound)?;
+    let opts = PplLaplaceOptions {
+        n_draws: args.draws,
+        seed: args.seed,
+        jacobian: args.jacobian,
+        max_iters: args.max_iters,
+        grad_tol: args.grad_tol,
+    };
+    let (num_fit, meta, emit_warnings) = laplace_posterior(
+        &model,
+        &raw_src,
+        &posterior,
+        &bound,
+        explain_text,
+        certs_verified,
+        &opts,
+    )?;
+    let mut doc = json!({
+        "ok": true,
+        "model": num_fit.model_name,
+        "model_hash": num_fit.model_hash,
+        "engine": meta.engine,
+        "route": meta.route,
+        "orig_dim": num_fit.orig_dim,
+        "reduced_dim": num_fit.reduced_dim,
+        "certificates_verified": certs_verified,
+        "total_draws": num_fit.draws.len(),
+        "log_density_mode": meta.log_density_mode,
+        "grad_norm": meta.grad_norm,
+        "converged": meta.converged,
+        "log_det_cov": meta.log_det_cov,
+        "laplace_log_z": meta.laplace_log_z,
+        "hessian_source": meta.hessian_source,
+        "hessian_regularized": meta.hessian_regularized,
+        "n_evals": meta.n_evals,
+        "wall_ms": meta.wall_ms,
+        "summaries": num_fit.summaries,
+    });
+    if !emit_warnings.is_empty() {
+        doc["emit_warnings"] = json!(emit_warnings);
+    }
+    if let Some(fit_path) = &args.save_fit {
+        num_fit.save(fit_path)?;
+        doc["fit_path"] = Value::String(fit_path.display().to_string());
+    }
+    if args.json {
+        return serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("JSON serialization failed: {e}"));
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Model: {} ({})",
+        num_fit.model_name,
+        short_hex(&num_fit.model_hash)
+    );
+    let _ = writeln!(
+        out,
+        "Engine: laplace ({})  |  Dims: {} → {}  |  Draws: {}",
+        meta.hessian_source.as_deref().unwrap_or("hessian"),
+        num_fit.orig_dim,
+        num_fit.reduced_dim,
+        num_fit.draws.len()
+    );
+    let _ = writeln!(
+        out,
+        "laplace_log_z: {:.6}  |  log_det_cov: {:.6}  |  grad_norm: {:.3e}  |  Wall: {} ms",
+        meta.laplace_log_z.unwrap_or(f64::NAN),
+        meta.log_det_cov.unwrap_or(f64::NAN),
+        meta.grad_norm.unwrap_or(f64::NAN),
+        meta.wall_ms
+    );
+    if let Some(fit_path) = &args.save_fit {
+        let _ = writeln!(out, "Saved fit: {}", fit_path.display());
+    }
+    out.push('\n');
+    out.push_str(&summary_table(&num_fit));
+    for warning in &emit_warnings {
+        let _ = writeln!(out, "warning: {warning}");
+    }
+    Ok(out)
+}
+
+fn cmd_pathfinder(args: &PathfinderArgs) -> Result<String, String> {
+    let raw_src = read_source(&args.file)?;
+    let model = compile_text(
+        &raw_src,
+        args.model.as_deref(),
+        &args.file.display().to_string(),
+    )?;
+    let bound = load_json_data(&args.data, &model)?;
+    let plan = compile_plan(&model, CompileOptions::default()).map_err(|e| e.to_string())?;
+    let orig_dim =
+        try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
+    let reduced_dim = try_count_reduced_coords(&plan, &bound.dim_sizes);
+    let explain_text =
+        normalize_explain_dim_header(&plan.explain(&bound.dim_sizes), orig_dim, reduced_dim);
+    let certs_verified = count_verified_certificates(&plan)?;
+    let posterior = ReducedPosterior::bind(plan, &bound)?;
+    let opts = PplPathfinderOptions {
+        n_paths: args.paths,
+        n_draws: args.draws,
+        draws_per_path: args.draws_per_path,
+        max_evals_per_path: args.max_evals_per_path,
+        seed: args.seed,
+    };
+    let (num_fit, meta, emit_warnings) = pathfinder_posterior(
+        &model,
+        &raw_src,
+        &posterior,
+        &bound,
+        explain_text,
+        certs_verified,
+        &opts,
+    )?;
+    let mut doc = json!({
+        "ok": true,
+        "model": num_fit.model_name,
+        "model_hash": num_fit.model_hash,
+        "engine": meta.engine,
+        "route": meta.route,
+        "orig_dim": num_fit.orig_dim,
+        "reduced_dim": num_fit.reduced_dim,
+        "certificates_verified": certs_verified,
+        "n_paths": args.paths,
+        "total_draws": num_fit.draws.len(),
+        "pareto_k": meta.pareto_k,
+        "elbo": meta.elbo,
+        "n_evals": meta.n_evals,
+        "wall_ms": meta.wall_ms,
+        "summaries": num_fit.summaries,
+    });
+    if !emit_warnings.is_empty() {
+        doc["emit_warnings"] = json!(emit_warnings);
+    }
+    if let Some(fit_path) = &args.save_fit {
+        num_fit.save(fit_path)?;
+        doc["fit_path"] = Value::String(fit_path.display().to_string());
+    }
+    if args.json {
+        return serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("JSON serialization failed: {e}"));
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Model: {} ({})",
+        num_fit.model_name,
+        short_hex(&num_fit.model_hash)
+    );
+    let _ = writeln!(
+        out,
+        "Engine: pathfinder (paths={})  |  Dims: {} → {}  |  Draws: {}",
+        args.paths,
+        num_fit.orig_dim,
+        num_fit.reduced_dim,
+        num_fit.draws.len()
+    );
+    let _ = writeln!(
+        out,
+        "pareto_k: {:.4}  |  elbo: {:.4}  |  Evals: {}  |  Wall: {} ms",
+        meta.pareto_k.unwrap_or(f64::NAN),
+        meta.elbo.unwrap_or(f64::NAN),
+        meta.n_evals.unwrap_or(0),
+        meta.wall_ms
+    );
+    if let Some(fit_path) = &args.save_fit {
+        let _ = writeln!(out, "Saved fit: {}", fit_path.display());
+    }
+    out.push('\n');
+    out.push_str(&summary_table(&num_fit));
+    for warning in &emit_warnings {
+        let _ = writeln!(out, "warning: {warning}");
     }
     Ok(out)
 }
@@ -2522,6 +2932,7 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
     let mut file: Option<PathBuf> = None;
     let mut data: Option<PathBuf> = None;
     let mut model: Option<String> = None;
+    let mut mode = InferenceMode::Cascade;
     let mut chains: Option<usize> = None;
     let mut warmup: Option<usize> = None;
     let mut draws: Option<usize> = None;
@@ -2539,6 +2950,10 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
             model = Some(val.to_owned());
         } else if let Some(val) = consume_flag_value(args, &mut i, "--data")? {
             data = Some(PathBuf::from(val));
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--engine")? {
+            mode = InferenceMode::parse(val)?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--mode")? {
+            mode = InferenceMode::parse(val)?;
         } else if let Some(val) = consume_flag_value(args, &mut i, "--chains")? {
             chains = Some(parse_usize_flag("--chains", val)?);
         } else if let Some(val) = consume_flag_value(args, &mut i, "--warmup")? {
@@ -2569,9 +2984,214 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
         data: data
             .ok_or_else(|| "missing required `--data <data.json>` for `sample`".to_owned())?,
         model,
+        mode,
         chains,
         warmup,
         draws,
+        seed,
+        save_fit,
+        json,
+    })
+}
+
+fn parse_optimize(args: &[String]) -> Result<OptimizeArgs, String> {
+    let defaults = PplOptimizeOptions::default();
+    let mut file: Option<PathBuf> = None;
+    let mut data: Option<PathBuf> = None;
+    let mut model: Option<String> = None;
+    let mut jacobian = defaults.jacobian;
+    let mut max_iters = defaults.max_iters;
+    let mut grad_tol = defaults.grad_tol;
+    let mut seed = defaults.seed;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--json" {
+            json = true;
+            i += 1;
+        } else if arg == "--jacobian" {
+            jacobian = true;
+            i += 1;
+        } else if arg == "--no-jacobian" {
+            jacobian = false;
+            i += 1;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
+            model = Some(val.to_owned());
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--data")? {
+            data = Some(PathBuf::from(val));
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--max-iters")? {
+            max_iters = parse_usize_flag("--max-iters", val)?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--grad-tol")? {
+            let parsed: f64 = val
+                .parse()
+                .map_err(|_| format!("invalid `--grad-tol` value `{val}`"))?;
+            if !(parsed > 0.0 && parsed.is_finite()) {
+                return Err(format!("`--grad-tol` must be finite and > 0, got {val}"));
+            }
+            grad_tol = parsed;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--seed")? {
+            seed = val
+                .parse()
+                .map_err(|_| format!("invalid `--seed` value `{val}`"))?;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `optimize`"));
+        } else if file.is_none() {
+            file = Some(PathBuf::from(arg));
+            i += 1;
+        } else {
+            return Err(format!(
+                "unexpected positional argument `{arg}` for `optimize`"
+            ));
+        }
+    }
+
+    Ok(OptimizeArgs {
+        file: file.ok_or_else(|| "missing <file.num> for `optimize`".to_owned())?,
+        data: data
+            .ok_or_else(|| "missing required `--data <data.json>` for `optimize`".to_owned())?,
+        model,
+        jacobian,
+        max_iters,
+        grad_tol,
+        seed,
+        json,
+    })
+}
+
+fn parse_laplace(args: &[String]) -> Result<LaplaceArgs, String> {
+    let defaults = PplLaplaceOptions::default();
+    let mut file: Option<PathBuf> = None;
+    let mut data: Option<PathBuf> = None;
+    let mut model: Option<String> = None;
+    let mut draws = defaults.n_draws;
+    let mut jacobian = defaults.jacobian;
+    let mut max_iters = defaults.max_iters;
+    let mut grad_tol = defaults.grad_tol;
+    let mut seed = defaults.seed;
+    let mut save_fit: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--json" {
+            json = true;
+            i += 1;
+        } else if arg == "--jacobian" {
+            jacobian = true;
+            i += 1;
+        } else if arg == "--no-jacobian" {
+            jacobian = false;
+            i += 1;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
+            model = Some(val.to_owned());
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--data")? {
+            data = Some(PathBuf::from(val));
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--draws")? {
+            draws = parse_usize_flag("--draws", val)?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--max-iters")? {
+            max_iters = parse_usize_flag("--max-iters", val)?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--grad-tol")? {
+            let parsed: f64 = val
+                .parse()
+                .map_err(|_| format!("invalid `--grad-tol` value `{val}`"))?;
+            if !(parsed > 0.0 && parsed.is_finite()) {
+                return Err(format!("`--grad-tol` must be finite and > 0, got {val}"));
+            }
+            grad_tol = parsed;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--seed")? {
+            seed = val
+                .parse()
+                .map_err(|_| format!("invalid `--seed` value `{val}`"))?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--save-fit")? {
+            save_fit = Some(PathBuf::from(val));
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `laplace`"));
+        } else if file.is_none() {
+            file = Some(PathBuf::from(arg));
+            i += 1;
+        } else {
+            return Err(format!(
+                "unexpected positional argument `{arg}` for `laplace`"
+            ));
+        }
+    }
+
+    Ok(LaplaceArgs {
+        file: file.ok_or_else(|| "missing <file.num> for `laplace`".to_owned())?,
+        data: data
+            .ok_or_else(|| "missing required `--data <data.json>` for `laplace`".to_owned())?,
+        model,
+        draws,
+        jacobian,
+        max_iters,
+        grad_tol,
+        seed,
+        save_fit,
+        json,
+    })
+}
+
+fn parse_pathfinder(args: &[String]) -> Result<PathfinderArgs, String> {
+    let defaults = PplPathfinderOptions::default();
+    let mut file: Option<PathBuf> = None;
+    let mut data: Option<PathBuf> = None;
+    let mut model: Option<String> = None;
+    let mut paths = defaults.n_paths;
+    let mut draws = defaults.n_draws;
+    let mut draws_per_path = defaults.draws_per_path;
+    let mut max_evals_per_path = defaults.max_evals_per_path;
+    let mut seed = defaults.seed;
+    let mut save_fit: Option<PathBuf> = None;
+    let mut json = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--json" {
+            json = true;
+            i += 1;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
+            model = Some(val.to_owned());
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--data")? {
+            data = Some(PathBuf::from(val));
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--paths")? {
+            paths = parse_usize_flag("--paths", val)?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--draws")? {
+            draws = parse_usize_flag("--draws", val)?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--draws-per-path")? {
+            draws_per_path = parse_usize_flag("--draws-per-path", val)?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--max-evals-per-path")? {
+            max_evals_per_path = parse_usize_flag("--max-evals-per-path", val)?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--seed")? {
+            seed = val
+                .parse()
+                .map_err(|_| format!("invalid `--seed` value `{val}`"))?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--save-fit")? {
+            save_fit = Some(PathBuf::from(val));
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `pathfinder`"));
+        } else if file.is_none() {
+            file = Some(PathBuf::from(arg));
+            i += 1;
+        } else {
+            return Err(format!(
+                "unexpected positional argument `{arg}` for `pathfinder`"
+            ));
+        }
+    }
+
+    Ok(PathfinderArgs {
+        file: file.ok_or_else(|| "missing <file.num> for `pathfinder`".to_owned())?,
+        data: data
+            .ok_or_else(|| "missing required `--data <data.json>` for `pathfinder`".to_owned())?,
+        model,
+        paths,
+        draws,
+        draws_per_path,
+        max_evals_per_path,
         seed,
         save_fit,
         json,

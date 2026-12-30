@@ -18,10 +18,12 @@ use numenomics_cert::{
     RULE_NON_CENTER,
 };
 use numenomics_lower::{
-    LooResult, NumFit, PosteriorSbcConfig, PredictData, PredictKind, SampleConfig, SbcConfig,
-    SbcMode, audit_plan, compute_loo, loo_compare, parse_bound_data_str, parse_named_loos_str,
-    power_scale_sensitivity, predict_with_kind, replay_plan_certificates, run_posterior_sbc,
-    run_sbc, sample_posterior, stacking_weights,
+    InferenceMode, LooResult, NumFit, PosteriorSbcConfig, PplLaplaceOptions, PplOptimizeOptions,
+    PplPathfinderOptions, PredictData, PredictKind, SampleConfig, SbcConfig, SbcMode, attach_emits,
+    audit_plan, compute_loo, laplace_posterior, loo_compare, optimize_posterior,
+    parse_bound_data_str, parse_named_loos_str, pathfinder_posterior, power_scale_sensitivity,
+    predict_with_kind, replay_plan_certificates, run_posterior_sbc, run_sbc,
+    sample_reduced_posterior, stacking_weights,
 };
 use numenomics_model::{DecisionStatus, DimId, Model, Outcome, Size, Support, VarDecl, VarKind};
 use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
@@ -648,7 +650,7 @@ pub unsafe extern "C" fn numenomics_ppl_audit(
     })
 }
 
-/// Compile, certify, and sample a `.num` model via `numenomics_lower::sample_posterior`,
+/// Compile, certify, and sample a `.num` model via the default Cascade engine,
 /// returning a serialized `numfit/v1` JSON artifact.
 ///
 /// # Safety
@@ -669,6 +671,46 @@ pub unsafe extern "C" fn numenomics_ppl_sample(
     out_json: *mut *mut c_char,
     out_err: *mut *mut NumenomicsError,
 ) -> c_int {
+    // SAFETY: Caller upholds all pointer contracts; `ptr::null()` selects default `"cascade"` mode.
+    unsafe {
+        numenomics_ppl_sample_with_mode(
+            source,
+            data_json,
+            model_name,
+            ptr::null(),
+            chains,
+            warmup,
+            draws,
+            seed,
+            out_json,
+            out_err,
+        )
+    }
+}
+
+/// Compile, certify, and run inference on a `.num` model under an explicit mode
+/// (`"cascade"` [default], `"nuts"`, `"pathfinder"`, `"laplace"`, or `"optimize"`),
+/// returning a serialized `numfit/v1` JSON artifact.
+///
+/// # Safety
+/// - `source` must be a valid non-null NUL-terminated UTF-8 C string.
+/// - `data_json`, `model_name`, and `mode` must be null or valid NUL-terminated UTF-8 C strings.
+/// - `out_json` must be a valid non-null writable pointer.
+/// - `out_err` must be null or a valid writable pointer.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub unsafe extern "C" fn numenomics_ppl_sample_with_mode(
+    source: *const c_char,
+    data_json: *const c_char,
+    model_name: *const c_char,
+    mode: *const c_char,
+    chains: usize,
+    warmup: usize,
+    draws: usize,
+    seed: u64,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
     clear_out_err(out_err);
     clear_out_json(out_json);
     let res = catch_unwind(AssertUnwindSafe(|| {
@@ -676,7 +718,7 @@ pub unsafe extern "C" fn numenomics_ppl_sample(
             return write_error(
                 out_err,
                 NUMENOMICS_ERR_NULL_POINTER,
-                "required `out_json` pointer is null in numenomics_ppl_sample",
+                "required `out_json` pointer is null in numenomics_ppl_sample_with_mode",
             );
         }
         if chains == 0 {
@@ -691,6 +733,252 @@ pub unsafe extern "C" fn numenomics_ppl_sample(
                 out_err,
                 NUMENOMICS_ERR_INVALID_ARG,
                 "`draws` must be >= 1 in numenomics_ppl_sample",
+            );
+        }
+        // SAFETY: Caller passes valid NUL-terminated C strings per header contract.
+        let src = match unsafe { read_required_str(source, "source") } {
+            Ok(s) => s,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        // SAFETY: `data_json` is nullable or valid NUL-terminated UTF-8.
+        let data_str = match unsafe { read_optional_str(data_json, "data_json") } {
+            Ok(s) => s.unwrap_or("{}"),
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        // SAFETY: `model_name` is nullable or valid NUL-terminated UTF-8.
+        let model = match unsafe { read_optional_str(model_name, "model_name") } {
+            Ok(m) => m,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        // SAFETY: `mode` is nullable or valid NUL-terminated UTF-8.
+        let mode_str = match unsafe { read_optional_str(mode, "mode") } {
+            Ok(m) => m.unwrap_or("cascade"),
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        let inf_mode = match InferenceMode::parse(mode_str) {
+            Ok(m) => m,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+        };
+
+        let canonical = match format_source(src) {
+            Ok(c) => c,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let m = match compile_source(&canonical, &ModuleRegistry::new(), model) {
+            Ok(m) => m,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let bound = match parse_bound_data(data_str, &m) {
+            Ok(b) => b,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+        };
+        let plan = match compile_plan(&m, CompileOptions::default()) {
+            Ok(p) => p,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e.to_string()),
+        };
+        let (certs, _) = match replay_plan_certificates(&plan) {
+            Ok(c) => c,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
+        };
+        let explain_text = plan.explain(&bound.dim_sizes);
+        let model_hash = plan.model_hash.to_hex();
+        let dim_sizes = bound.dim_sizes.clone();
+        let posterior = match ReducedPosterior::bind(plan, &bound) {
+            Ok(p) => p,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+        };
+        let cfg = SampleConfig {
+            n_chains: chains,
+            n_warmup: warmup,
+            n_draws: draws,
+            seed,
+        };
+        let (mut output, meta) =
+            match sample_reduced_posterior(&posterior, Some(&bound), &cfg, &m.name, inf_mode) {
+                Ok(pair) => pair,
+                Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
+            };
+        let effective_cfg = if inf_mode == InferenceMode::Optimize {
+            SampleConfig {
+                n_chains: 1,
+                n_warmup: 0,
+                n_draws: 1,
+                seed,
+            }
+        } else {
+            cfg
+        };
+        if let Err(e) = attach_emits(&m, &bound, &effective_cfg, &mut output) {
+            return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e);
+        }
+        let fit = match NumFit::from_sample_result(
+            m.name,
+            model_hash,
+            canonical,
+            dim_sizes,
+            explain_text,
+            certs.len(),
+            &effective_cfg,
+            &output,
+        ) {
+            Ok(f) => f.with_engine_meta(&meta),
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
+        };
+        match fit.to_json_string() {
+            Ok(s) => write_raw_json_string(s, out_json, out_err),
+            Err(e) => write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_ppl_sample_with_mode",
+        )
+    })
+}
+
+/// Compute an L-BFGS MAP (`jacobian != 0`) or constrained penalized-MLE (`jacobian == 0`)
+/// point estimate over a `.num` model, returning serialized `OptimizeResult` JSON.
+///
+/// # Safety
+/// - `source` must be a valid non-null NUL-terminated UTF-8 C string.
+/// - `data_json` and `model_name` must be null or valid NUL-terminated UTF-8 C strings.
+/// - `out_json` must be a valid non-null writable pointer.
+/// - `out_err` must be null or a valid writable pointer.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn numenomics_ppl_optimize(
+    source: *const c_char,
+    data_json: *const c_char,
+    model_name: *const c_char,
+    jacobian: c_int,
+    max_iters: usize,
+    grad_tol: f64,
+    seed: u64,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    clear_out_json(out_json);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if out_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required `out_json` pointer is null in numenomics_ppl_optimize",
+            );
+        }
+        // SAFETY: Caller passes valid NUL-terminated C strings per header contract.
+        let src = match unsafe { read_required_str(source, "source") } {
+            Ok(s) => s,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        // SAFETY: `data_json` is nullable or valid NUL-terminated UTF-8.
+        let data_str = match unsafe { read_optional_str(data_json, "data_json") } {
+            Ok(s) => s.unwrap_or("{}"),
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        // SAFETY: `model_name` is nullable or valid NUL-terminated UTF-8.
+        let model = match unsafe { read_optional_str(model_name, "model_name") } {
+            Ok(m) => m,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+
+        let canonical = match format_source(src) {
+            Ok(c) => c,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let m = match compile_source(&canonical, &ModuleRegistry::new(), model) {
+            Ok(m) => m,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let bound = match parse_bound_data(data_str, &m) {
+            Ok(b) => b,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+        };
+        let plan = match compile_plan(&m, CompileOptions::default()) {
+            Ok(p) => p,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e.to_string()),
+        };
+        let (certs, _) = match replay_plan_certificates(&plan) {
+            Ok(c) => c,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
+        };
+        let posterior = match ReducedPosterior::bind(plan, &bound) {
+            Ok(p) => p,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+        };
+        let defaults = PplOptimizeOptions::default();
+        let opts = PplOptimizeOptions {
+            jacobian: jacobian != 0,
+            max_iters: if max_iters == 0 {
+                defaults.max_iters
+            } else {
+                max_iters
+            },
+            grad_tol: if grad_tol.is_finite() && grad_tol > 0.0 {
+                grad_tol
+            } else {
+                defaults.grad_tol
+            },
+            seed,
+        };
+        let out = match optimize_posterior(&m, &posterior, &bound, certs.len(), &opts) {
+            Ok(o) => o,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
+        };
+        match serde_json::to_string(&out) {
+            Ok(s) => write_raw_json_string(s, out_json, out_err),
+            Err(e) => write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e.to_string()),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_ppl_optimize",
+        )
+    })
+}
+
+/// Compute a Laplace Gaussian approximation at the MAP mode over a `.num` model,
+/// returning a serialized `numfit/v1` JSON artifact with `laplace_log_z` and `log_det_cov`.
+///
+/// # Safety
+/// - `source` must be a valid non-null NUL-terminated UTF-8 C string.
+/// - `data_json` and `model_name` must be null or valid NUL-terminated UTF-8 C strings.
+/// - `out_json` must be a valid non-null writable pointer.
+/// - `out_err` must be null or a valid writable pointer.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn numenomics_ppl_laplace(
+    source: *const c_char,
+    data_json: *const c_char,
+    model_name: *const c_char,
+    draws: usize,
+    jacobian: c_int,
+    max_iters: usize,
+    grad_tol: f64,
+    seed: u64,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    clear_out_json(out_json);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if out_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required `out_json` pointer is null in numenomics_ppl_laplace",
+            );
+        }
+        if draws == 0 {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "`draws` must be >= 1 in numenomics_ppl_laplace",
             );
         }
         // SAFETY: Caller passes valid NUL-terminated C strings per header contract.
@@ -730,33 +1018,36 @@ pub unsafe extern "C" fn numenomics_ppl_sample(
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
         };
         let explain_text = plan.explain(&bound.dim_sizes);
-        let model_hash = plan.model_hash.to_hex();
-        let dim_sizes = bound.dim_sizes.clone();
         let posterior = match ReducedPosterior::bind(plan, &bound) {
             Ok(p) => p,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
         };
-        let cfg = SampleConfig {
-            n_chains: chains,
-            n_warmup: warmup,
+        let defaults = PplLaplaceOptions::default();
+        let opts = PplLaplaceOptions {
             n_draws: draws,
             seed,
+            jacobian: jacobian != 0,
+            max_iters: if max_iters == 0 {
+                defaults.max_iters
+            } else {
+                max_iters
+            },
+            grad_tol: if grad_tol.is_finite() && grad_tol > 0.0 {
+                grad_tol
+            } else {
+                defaults.grad_tol
+            },
         };
-        let output = match sample_posterior(&posterior, &cfg, &m.name) {
-            Ok(o) => o,
-            Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
-        };
-        let fit = match NumFit::from_sample_result(
-            m.name,
-            model_hash,
-            canonical,
-            dim_sizes,
+        let (fit, _, _) = match laplace_posterior(
+            &m,
+            &canonical,
+            &posterior,
+            &bound,
             explain_text,
             certs.len(),
-            &cfg,
-            &output,
+            &opts,
         ) {
-            Ok(f) => f,
+            Ok(res) => res,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
         };
         match fit.to_json_string() {
@@ -768,7 +1059,121 @@ pub unsafe extern "C" fn numenomics_ppl_sample(
         write_error(
             out_err,
             NUMENOMICS_ERR_PANIC,
-            "panic in numenomics_ppl_sample",
+            "panic in numenomics_ppl_laplace",
+        )
+    })
+}
+
+/// Run multi-path Pathfinder with PSIS resampling over a `.num` model, returning a
+/// serialized `numfit/v1` JSON artifact with `pareto_k` and `elbo`.
+///
+/// # Safety
+/// - `source` must be a valid non-null NUL-terminated UTF-8 C string.
+/// - `data_json` and `model_name` must be null or valid NUL-terminated UTF-8 C strings.
+/// - `out_json` must be a valid non-null writable pointer.
+/// - `out_err` must be null or a valid writable pointer.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn numenomics_ppl_pathfinder(
+    source: *const c_char,
+    data_json: *const c_char,
+    model_name: *const c_char,
+    paths: usize,
+    draws: usize,
+    draws_per_path: usize,
+    max_evals_per_path: usize,
+    seed: u64,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    clear_out_json(out_json);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if out_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required `out_json` pointer is null in numenomics_ppl_pathfinder",
+            );
+        }
+        if draws == 0 {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "`draws` must be >= 1 in numenomics_ppl_pathfinder",
+            );
+        }
+        // SAFETY: Caller passes valid NUL-terminated C strings per header contract.
+        let src = match unsafe { read_required_str(source, "source") } {
+            Ok(s) => s,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        // SAFETY: `data_json` is nullable or valid NUL-terminated UTF-8.
+        let data_str = match unsafe { read_optional_str(data_json, "data_json") } {
+            Ok(s) => s.unwrap_or("{}"),
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        // SAFETY: `model_name` is nullable or valid NUL-terminated UTF-8.
+        let model = match unsafe { read_optional_str(model_name, "model_name") } {
+            Ok(m) => m,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+
+        let canonical = match format_source(src) {
+            Ok(c) => c,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let m = match compile_source(&canonical, &ModuleRegistry::new(), model) {
+            Ok(m) => m,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
+        };
+        let bound = match parse_bound_data(data_str, &m) {
+            Ok(b) => b,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+        };
+        let plan = match compile_plan(&m, CompileOptions::default()) {
+            Ok(p) => p,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e.to_string()),
+        };
+        let (certs, _) = match replay_plan_certificates(&plan) {
+            Ok(c) => c,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
+        };
+        let explain_text = plan.explain(&bound.dim_sizes);
+        let posterior = match ReducedPosterior::bind(plan, &bound) {
+            Ok(p) => p,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
+        };
+        let defaults = PplPathfinderOptions::default();
+        let opts = PplPathfinderOptions {
+            n_paths: if paths == 0 { defaults.n_paths } else { paths },
+            n_draws: draws,
+            draws_per_path,
+            max_evals_per_path,
+            seed,
+        };
+        let (fit, _, _) = match pathfinder_posterior(
+            &m,
+            &canonical,
+            &posterior,
+            &bound,
+            explain_text,
+            certs.len(),
+            &opts,
+        ) {
+            Ok(res) => res,
+            Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
+        };
+        match fit.to_json_string() {
+            Ok(s) => write_raw_json_string(s, out_json, out_err),
+            Err(e) => write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_ppl_pathfinder",
         )
     })
 }

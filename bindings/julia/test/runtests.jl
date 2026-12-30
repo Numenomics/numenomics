@@ -1048,3 +1048,44 @@ model grouped_hier[G, N](group: index[G][N], y: real[N]) {
         primed_bounds = Dict("mu" => (-1.0, 1.0)),
     )
 end
+
+# ============================================================================
+# 6. Cascade Default & Fast Inference Modes (optimize_num, laplace_num, pathfinder_num)
+# ============================================================================
+
+@testset "6. Cascade Default & Fast Inference Modes" begin
+    norm_known = """
+    model normal_known[N](y: real[N]) {
+        mu: real ~ normal(0, 2)
+        plate i in N {
+            observe y[i] ~ normal(mu, 1)
+        }
+        emit mu_sq = mu * mu
+    }
+    """
+    data = Dict("dims" => Dict("N" => 4), "y" => [2.0, 3.0, 2.5, 3.5])
+
+    fit_c = sample_num(norm_known, data; chains = 2, warmup = 40, draws = 40, seed = 42)
+    @test fit_c.engine == "cascade"
+    @test diagnostics(fit_c)["engine"] == "cascade"
+
+    fit_n = sample_num(norm_known, data; chains = 2, warmup = 40, draws = 40, seed = 42, mode = "nuts")
+    @test fit_n.engine == "nuts"
+
+    opt = optimize_num(norm_known, data; seed = 42)
+    @test opt["engine"] == "optimize"
+    @test opt["converged"] == true
+    @test Float64(opt["grad_norm"]) < 1e-6
+    @test isapprox(Float64(opt["params"]["mu"][1]), 11.0 / 4.25; atol = 1e-6)
+
+    lap = laplace_num(norm_known, data; draws = 200, seed = 42)
+    @test lap.engine == "laplace"
+    @test lap.laplace_log_z !== nothing && isfinite(lap.laplace_log_z)
+    @test lap.log_det_cov !== nothing && isfinite(lap.log_det_cov)
+    @test size(draws(lap)) == (200, 1, length(lap.param_names))
+
+    pf = pathfinder_num(norm_known, data; paths = 4, draws = 200, seed = 42)
+    @test pf.engine == "pathfinder"
+    @test pf.pareto_k !== nothing && isfinite(pf.pareto_k)
+    @test size(draws(pf)) == (200, 1, length(pf.param_names))
+end

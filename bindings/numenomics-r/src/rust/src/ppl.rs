@@ -11,9 +11,11 @@ use numenomics_cert::{
     RULE_NON_CENTER,
 };
 use numenomics_lower::{
-    LooResult, NumFit, PosteriorSbcConfig, PredictData, PredictKind, SampleConfig, SbcConfig,
-    SbcMode, audit_plan, compute_loo, loo_compare, parse_bound_data_str, power_scale_sensitivity,
-    predict_with_kind, replay_plan_certificates, run_posterior_sbc, run_sbc, sample_posterior,
+    InferenceMode, LooResult, NumFit, PosteriorSbcConfig, PplLaplaceOptions, PplOptimizeOptions,
+    PplPathfinderOptions, PredictData, PredictKind, SampleConfig, SbcConfig, SbcMode, attach_emits,
+    audit_plan, compute_loo, laplace_posterior, loo_compare, optimize_posterior,
+    parse_bound_data_str, pathfinder_posterior, power_scale_sensitivity, predict_with_kind,
+    replay_plan_certificates, run_posterior_sbc, run_sbc, sample_reduced_posterior,
     stacking_weights,
 };
 use numenomics_model::{DecisionStatus, DimId, Model, Size, VarDecl, VarKind};
@@ -250,7 +252,7 @@ pub fn numenomics_ppl_explain(
     serde_json::to_string(&doc).map_err(|e| Error::Other(e.to_string()))
 }
 
-/// Compile, certify, sample via Cascade NUTS, and return a serialized `numfit/v1` JSON artifact.
+/// Compile, certify, sample via default Cascade engine, and return a serialized `numfit/v1` JSON artifact.
 ///
 /// # Errors
 /// Returns an `extendr_api::Error` on invalid arguments, compilation, certificate, or sampling failures.
@@ -265,6 +267,29 @@ pub fn numenomics_ppl_sample(
     draws: i32,
     seed: f64,
 ) -> extendr_api::Result<String> {
+    numenomics_ppl_sample_with_mode(
+        source, data_json, model, "cascade", chains, warmup, draws, seed,
+    )
+}
+
+/// Compile, certify, and run inference under an explicit `mode` (`"cascade"`, `"nuts"`,
+/// `"pathfinder"`, `"laplace"`, or `"optimize"`), returning a serialized `numfit/v1` JSON artifact.
+///
+/// # Errors
+/// Returns an `extendr_api::Error` on invalid arguments, compilation, certificate, or inference failures.
+#[extendr]
+#[allow(clippy::too_many_arguments)]
+pub fn numenomics_ppl_sample_with_mode(
+    source: &str,
+    data_json: &str,
+    model: Nullable<&str>,
+    mode: &str,
+    chains: i32,
+    warmup: i32,
+    draws: i32,
+    seed: f64,
+) -> extendr_api::Result<String> {
+    let inf_mode = InferenceMode::parse(mode).map_err(Error::Other)?;
     let n_chains =
         usize::try_from(chains).map_err(|_| Error::Other("chains must be >= 1".to_owned()))?;
     let n_warmup =
@@ -290,7 +315,20 @@ pub fn numenomics_ppl_sample(
         n_draws,
         seed: seed_u,
     };
-    let output = sample_posterior(&posterior, &cfg, &m.name).map_err(Error::Other)?;
+    let (mut output, meta) =
+        sample_reduced_posterior(&posterior, Some(&bound), &cfg, &m.name, inf_mode)
+            .map_err(Error::Other)?;
+    let effective_cfg = if inf_mode == InferenceMode::Optimize {
+        SampleConfig {
+            n_chains: 1,
+            n_warmup: 0,
+            n_draws: 1,
+            seed: seed_u,
+        }
+    } else {
+        cfg
+    };
+    attach_emits(&m, &bound, &effective_cfg, &mut output).map_err(Error::Other)?;
     let fit = NumFit::from_sample_result(
         m.name,
         model_hash,
@@ -298,8 +336,174 @@ pub fn numenomics_ppl_sample(
         dim_sizes,
         explain_text,
         certs.len(),
-        &cfg,
+        &effective_cfg,
         &output,
+    )
+    .map_err(Error::Other)?
+    .with_engine_meta(&meta);
+    fit.to_json_string().map_err(Error::Other)
+}
+
+/// Compute an L-BFGS MAP (`jacobian = TRUE`) or constrained penalized-MLE (`jacobian = FALSE`)
+/// point estimate, returning serialized `OptimizeResult` JSON.
+///
+/// # Errors
+/// Returns an `extendr_api::Error` on invalid arguments, compilation, or optimization failures.
+#[extendr]
+#[allow(clippy::too_many_arguments)]
+pub fn numenomics_ppl_optimize(
+    source: &str,
+    data_json: &str,
+    model: Nullable<&str>,
+    jacobian: bool,
+    max_iters: i32,
+    grad_tol: f64,
+    seed: f64,
+) -> extendr_api::Result<String> {
+    let max_it = usize::try_from(max_iters)
+        .map_err(|_| Error::Other("max_iters must be >= 0".to_owned()))?;
+    let seed_u = validate_seed(seed)?;
+    let canonical = format_source(source).map_err(|e| Error::Other(e.to_string()))?;
+    let m = compile_source(&canonical, &ModuleRegistry::new(), nullable_str(model))
+        .map_err(|e| Error::Other(e.to_string()))?;
+    let bound = ppl_parse_bound_data(data_json, &m).map_err(Error::Other)?;
+    let plan =
+        compile_plan(&m, CompileOptions::default()).map_err(|e| Error::Other(e.to_string()))?;
+    let (certs, _) = replay_plan_certificates(&plan).map_err(Error::Other)?;
+    let posterior = ReducedPosterior::bind(plan, &bound).map_err(Error::Other)?;
+    let defaults = PplOptimizeOptions::default();
+    let opts = PplOptimizeOptions {
+        jacobian,
+        max_iters: if max_it == 0 {
+            defaults.max_iters
+        } else {
+            max_it
+        },
+        grad_tol: if grad_tol.is_finite() && grad_tol > 0.0 {
+            grad_tol
+        } else {
+            defaults.grad_tol
+        },
+        seed: seed_u,
+    };
+    let res =
+        optimize_posterior(&m, &posterior, &bound, certs.len(), &opts).map_err(Error::Other)?;
+    serde_json::to_string(&res).map_err(|e| Error::Other(e.to_string()))
+}
+
+/// Compute a Laplace Gaussian approximation at the MAP mode, returning serialized `numfit/v1` JSON.
+///
+/// # Errors
+/// Returns an `extendr_api::Error` on invalid arguments, compilation, or Laplace failures.
+#[extendr]
+#[allow(clippy::too_many_arguments)]
+pub fn numenomics_ppl_laplace(
+    source: &str,
+    data_json: &str,
+    model: Nullable<&str>,
+    draws: i32,
+    jacobian: bool,
+    max_iters: i32,
+    grad_tol: f64,
+    seed: f64,
+) -> extendr_api::Result<String> {
+    let n_draws =
+        usize::try_from(draws).map_err(|_| Error::Other("draws must be >= 1".to_owned()))?;
+    let max_it = usize::try_from(max_iters)
+        .map_err(|_| Error::Other("max_iters must be >= 0".to_owned()))?;
+    let seed_u = validate_seed(seed)?;
+    let canonical = format_source(source).map_err(|e| Error::Other(e.to_string()))?;
+    let m = compile_source(&canonical, &ModuleRegistry::new(), nullable_str(model))
+        .map_err(|e| Error::Other(e.to_string()))?;
+    let bound = ppl_parse_bound_data(data_json, &m).map_err(Error::Other)?;
+    let plan =
+        compile_plan(&m, CompileOptions::default()).map_err(|e| Error::Other(e.to_string()))?;
+    let (certs, _) = replay_plan_certificates(&plan).map_err(Error::Other)?;
+    let explain_text = plan.explain(&bound.dim_sizes);
+    let posterior = ReducedPosterior::bind(plan, &bound).map_err(Error::Other)?;
+    let defaults = PplLaplaceOptions::default();
+    let opts = PplLaplaceOptions {
+        n_draws,
+        seed: seed_u,
+        jacobian,
+        max_iters: if max_it == 0 {
+            defaults.max_iters
+        } else {
+            max_it
+        },
+        grad_tol: if grad_tol.is_finite() && grad_tol > 0.0 {
+            grad_tol
+        } else {
+            defaults.grad_tol
+        },
+    };
+    let (fit, _, _) = laplace_posterior(
+        &m,
+        &canonical,
+        &posterior,
+        &bound,
+        explain_text,
+        certs.len(),
+        &opts,
+    )
+    .map_err(Error::Other)?;
+    fit.to_json_string().map_err(Error::Other)
+}
+
+/// Run multi-path Pathfinder with PSIS resampling, returning serialized `numfit/v1` JSON.
+///
+/// # Errors
+/// Returns an `extendr_api::Error` on invalid arguments, compilation, or Pathfinder failures.
+#[extendr]
+#[allow(clippy::too_many_arguments)]
+pub fn numenomics_ppl_pathfinder(
+    source: &str,
+    data_json: &str,
+    model: Nullable<&str>,
+    paths: i32,
+    draws: i32,
+    draws_per_path: i32,
+    max_evals_per_path: i32,
+    seed: f64,
+) -> extendr_api::Result<String> {
+    let n_paths =
+        usize::try_from(paths).map_err(|_| Error::Other("paths must be >= 0".to_owned()))?;
+    let n_draws =
+        usize::try_from(draws).map_err(|_| Error::Other("draws must be >= 1".to_owned()))?;
+    let dpp = usize::try_from(draws_per_path)
+        .map_err(|_| Error::Other("draws_per_path must be >= 0".to_owned()))?;
+    let mep = usize::try_from(max_evals_per_path)
+        .map_err(|_| Error::Other("max_evals_per_path must be >= 0".to_owned()))?;
+    let seed_u = validate_seed(seed)?;
+    let canonical = format_source(source).map_err(|e| Error::Other(e.to_string()))?;
+    let m = compile_source(&canonical, &ModuleRegistry::new(), nullable_str(model))
+        .map_err(|e| Error::Other(e.to_string()))?;
+    let bound = ppl_parse_bound_data(data_json, &m).map_err(Error::Other)?;
+    let plan =
+        compile_plan(&m, CompileOptions::default()).map_err(|e| Error::Other(e.to_string()))?;
+    let (certs, _) = replay_plan_certificates(&plan).map_err(Error::Other)?;
+    let explain_text = plan.explain(&bound.dim_sizes);
+    let posterior = ReducedPosterior::bind(plan, &bound).map_err(Error::Other)?;
+    let defaults = PplPathfinderOptions::default();
+    let opts = PplPathfinderOptions {
+        n_paths: if n_paths == 0 {
+            defaults.n_paths
+        } else {
+            n_paths
+        },
+        n_draws,
+        draws_per_path: dpp,
+        max_evals_per_path: mep,
+        seed: seed_u,
+    };
+    let (fit, _, _) = pathfinder_posterior(
+        &m,
+        &canonical,
+        &posterior,
+        &bound,
+        explain_text,
+        certs.len(),
+        &opts,
     )
     .map_err(Error::Other)?;
     fit.to_json_string().map_err(Error::Other)
@@ -620,6 +824,10 @@ extendr_module! {
     fn numenomics_ppl_format;
     fn numenomics_ppl_explain;
     fn numenomics_ppl_sample;
+    fn numenomics_ppl_sample_with_mode;
+    fn numenomics_ppl_optimize;
+    fn numenomics_ppl_laplace;
+    fn numenomics_ppl_pathfinder;
     fn numenomics_ppl_sbc;
     fn numenomics_ppl_audit;
     fn numenomics_ppl_import_stan;

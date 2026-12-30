@@ -1865,3 +1865,88 @@ model improper_tau_hierarchy[J](y: real[J], sigma: positive[J]) {
         "fallback reason must be recorded in diagnostics notes, got {notes_arr:?}"
     );
 }
+
+#[test]
+fn native_cascade_session_fast_modes_optimize_laplace_pathfinder() {
+    use numenomics_engine::{LaplaceConfig, OptimizeConfig, PathfinderModeConfig};
+
+    let norm_src = r"
+model norm_fast[N](y: real[N]) {
+    mu: real ~ normal(0, 2)
+    plate i in N {
+        observe y[i] ~ normal(mu, 1)
+    }
+    emit mu2 = mu * mu
+}
+";
+    let norm_data = json!({ "N": 4, "y": [2.0, 3.0, 2.5, 3.5] });
+    let sess = NativeCascadeSession::open_num_source(
+        norm_src,
+        None,
+        &norm_data,
+        CascadeRegime::FullNative,
+    )
+    .expect("open norm_fast");
+
+    let opt = sess
+        .optimize(&OptimizeConfig::default(), true)
+        .expect("optimize");
+    assert!(opt.converged);
+    assert!(opt.grad_norm < 1e-6);
+    let mu_idx = opt.param_names.iter().position(|n| n == "mu").unwrap();
+    assert!((opt.mode_constrained[mu_idx] - 11.0 / 4.25).abs() < 1e-7);
+
+    let lap = sess
+        .laplace(&LaplaceConfig {
+            n_draws: 500,
+            seed: 42,
+            ..LaplaceConfig::default()
+        })
+        .expect("laplace");
+    assert!(lap.converged);
+    assert!(lap.laplace_log_z.is_finite());
+    assert!(lap.log_det_cov.is_finite());
+    assert_eq!(lap.draws_constrained.len(), 500);
+
+    let pf = sess
+        .pathfinder(&PathfinderModeConfig {
+            n_paths: 4,
+            n_draws: 500,
+            seed: 42,
+            ..PathfinderModeConfig::default()
+        })
+        .expect("pathfinder");
+    assert!(pf.pareto_k.is_finite());
+    assert_eq!(pf.draws_constrained.len(), 500);
+
+    // Pass 4 hierarchical model via NativeCascadeSession fast modes
+    let h_sess = NativeCascadeSession::open_num_source(
+        EIGHT_SCHOOLS_CENTERED_NUM,
+        None,
+        &eight_schools_data(),
+        CascadeRegime::FullNative,
+    )
+    .expect("open eight schools");
+    let h_lap = h_sess
+        .laplace(&LaplaceConfig {
+            n_draws: 200,
+            seed: 7,
+            ..LaplaceConfig::default()
+        })
+        .expect("hier laplace");
+    assert_eq!(h_lap.draws_constrained.len(), 200);
+    assert!(h_lap.param_names.iter().any(|n| n == "theta.1"));
+    assert!(h_lap.laplace_log_z.is_finite());
+
+    let h_pf = h_sess
+        .pathfinder(&PathfinderModeConfig {
+            n_paths: 4,
+            n_draws: 200,
+            seed: 7,
+            ..PathfinderModeConfig::default()
+        })
+        .expect("hier pathfinder");
+    assert_eq!(h_pf.draws_constrained.len(), 200);
+    assert!(h_pf.param_names.iter().any(|n| n == "theta.1"));
+    assert!(h_pf.pareto_k.is_finite());
+}

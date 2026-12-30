@@ -2,7 +2,7 @@
 % Please edit documentation in R/ppl.R
 \name{sample_num}
 \alias{sample_num}
-\title{Sample a \code{.num} model via Cascade NUTS and return a persisted \code{numfit} object}
+\title{Sample or approximate a \code{.num} model and return a persisted \code{numfit} object}
 \usage{
 sample_num(
   x,
@@ -11,7 +11,8 @@ sample_num(
   chains = 4L,
   warmup = 200L,
   draws = 200L,
-  seed = 42
+  seed = 42,
+  mode = "cascade"
 )
 }
 \arguments{
@@ -28,10 +29,14 @@ sample_num(
 \item{draws}{Post-warmup draws per chain (default \code{200L}).}
 
 \item{seed}{Deterministic root PRNG seed (default \code{42}).}
+
+\item{mode}{Inference mode: \code{"cascade"} (default), \code{"nuts"}, \code{"pathfinder"},
+\code{"laplace"}, or \code{"optimize"}.}
 }
 \value{
 An S3 object of class \code{"numfit"} (\code{schema_version = "numfit/v1"}).
 }
 \description{
-Sample a \code{.num} model via Cascade NUTS and return a persisted \code{numfit} object
+Defaults to the full two-layer Cascade engine (\code{mode = "cascade"}), with
+opt-in support for \code{"nuts"}, \code{"pathfinder"}, \code{"laplace"}, and \code{"optimize"}.
 }

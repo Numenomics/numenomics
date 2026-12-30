@@ -5,9 +5,10 @@ use std::ptr;
 
 use numenomics_ffi::ppl::{
     numenomics_ppl_audit, numenomics_ppl_check, numenomics_ppl_explain, numenomics_ppl_import_stan,
-    numenomics_ppl_log_density, numenomics_ppl_loo, numenomics_ppl_loo_compare,
-    numenomics_ppl_predict, numenomics_ppl_priorsense, numenomics_ppl_sample, numenomics_ppl_sbc,
-    numenomics_ppl_string_free,
+    numenomics_ppl_laplace, numenomics_ppl_log_density, numenomics_ppl_loo,
+    numenomics_ppl_loo_compare, numenomics_ppl_optimize, numenomics_ppl_pathfinder,
+    numenomics_ppl_predict, numenomics_ppl_priorsense, numenomics_ppl_sample,
+    numenomics_ppl_sample_with_mode, numenomics_ppl_sbc, numenomics_ppl_string_free,
 };
 use numenomics_ffi::{
     NUMENOMICS_ERR_INVALID_ARG, NUMENOMICS_ERR_NULL_POINTER, NUMENOMICS_ERR_ORACLE_EVAL,
@@ -1235,4 +1236,232 @@ fn ppl_sbc_mode_bounds_and_utf8_guards() {
     };
     assert_eq!(rc, NUMENOMICS_ERR_INVALID_ARG);
     assert!(take_error(out_err).1.contains("UTF-8"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ppl_sample_defaults_to_cascade_and_fast_modes_work_over_ffi() {
+    let normal_known = CString::new(
+        r"
+model normal_known[N](y: real[N]) {
+    mu: real ~ normal(0, 2)
+    plate i in N {
+        observe y[i] ~ normal(mu, 1)
+    }
+    emit mu_sq = mu * mu
+}
+",
+    )
+    .unwrap();
+    let normal_data = CString::new(r#"{"dims":{"N":4},"y":[2.0,3.0,2.5,3.5]}"#).unwrap();
+
+    // 1. Default `numenomics_ppl_sample` runs Cascade.
+    let mut out_json: *mut c_char = ptr::null_mut();
+    let mut out_err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Valid pointers and NUL-terminated strings.
+    let rc = unsafe {
+        numenomics_ppl_sample(
+            normal_known.as_ptr(),
+            normal_data.as_ptr(),
+            ptr::null(),
+            2,
+            40,
+            60,
+            42,
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_OK);
+    let fit = take_json_string(out_json);
+    assert_eq!(fit["engine"], "cascade");
+    assert_eq!(fit["draws"].as_array().unwrap().len(), 120);
+    assert!(
+        fit["param_names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "mu_sq")
+    );
+
+    // 2. Explicit `mode = "nuts"` via `numenomics_ppl_sample_with_mode`.
+    let mode_nuts = CString::new("nuts").unwrap();
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: Valid pointers and NUL-terminated strings.
+    let rc = unsafe {
+        numenomics_ppl_sample_with_mode(
+            normal_known.as_ptr(),
+            normal_data.as_ptr(),
+            ptr::null(),
+            mode_nuts.as_ptr(),
+            2,
+            40,
+            40,
+            42,
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_OK);
+    let nuts_fit = take_json_string(out_json);
+    assert_eq!(nuts_fit["engine"], "nuts");
+    assert_eq!(nuts_fit["route"], "Nuts");
+
+    // Invalid mode is rejected cleanly.
+    let mode_bad = CString::new("bogus").unwrap();
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: Valid pointers; testing invalid mode string rejection.
+    let rc = unsafe {
+        numenomics_ppl_sample_with_mode(
+            normal_known.as_ptr(),
+            normal_data.as_ptr(),
+            ptr::null(),
+            mode_bad.as_ptr(),
+            2,
+            20,
+            20,
+            42,
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_ERR_INVALID_ARG);
+    let (code, msg) = take_error(out_err);
+    assert_eq!(code, NUMENOMICS_ERR_INVALID_ARG);
+    assert!(msg.contains("mode"));
+
+    // 3. `numenomics_ppl_optimize` finds exact analytical MAP mode (`mu* = 11 / 4.25`).
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: Valid pointers and NUL-terminated strings.
+    let rc = unsafe {
+        numenomics_ppl_optimize(
+            normal_known.as_ptr(),
+            normal_data.as_ptr(),
+            ptr::null(),
+            1,
+            500,
+            1e-8,
+            42,
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_OK);
+    let opt = take_json_string(out_json);
+    assert_eq!(opt["engine"], "optimize");
+    assert_eq!(opt["converged"], true);
+    assert!(opt["grad_norm"].as_f64().unwrap() < 1e-6);
+    assert!((opt["params"]["mu"][0].as_f64().unwrap() - 11.0 / 4.25).abs() < 1e-7);
+
+    // 4. `numenomics_ppl_laplace` on Pass 4 collapsed Eight Schools model.
+    let hier_src = CString::new(EIGHT_SCHOOLS_NUM).unwrap();
+    let hier_data =
+        CString::new(r#"{"dims":{"J":4},"y":[2.0,-1.0,4.0,1.0],"sigma":[1.0,1.0,1.0,1.0]}"#)
+            .unwrap();
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: Valid pointers and NUL-terminated strings.
+    let rc = unsafe {
+        numenomics_ppl_laplace(
+            hier_src.as_ptr(),
+            hier_data.as_ptr(),
+            ptr::null(),
+            200,
+            1,
+            500,
+            1e-8,
+            42,
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_OK);
+    let lap = take_json_string(out_json);
+    assert_eq!(lap["engine"], "laplace");
+    assert_eq!(lap["draws"].as_array().unwrap().len(), 200);
+    assert!(lap["laplace_log_z"].as_f64().unwrap().is_finite());
+    assert!(lap["log_det_cov"].as_f64().unwrap().is_finite());
+    assert!(
+        lap["param_names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "theta[0]")
+    );
+
+    // 5. `numenomics_ppl_pathfinder` on Pass 4 collapsed Eight Schools model.
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: Valid pointers and NUL-terminated strings.
+    let rc = unsafe {
+        numenomics_ppl_pathfinder(
+            hier_src.as_ptr(),
+            hier_data.as_ptr(),
+            ptr::null(),
+            4,
+            200,
+            0,
+            0,
+            42,
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_OK);
+    let pf = take_json_string(out_json);
+    assert_eq!(pf["engine"], "pathfinder");
+    assert_eq!(pf["draws"].as_array().unwrap().len(), 200);
+    assert!(pf["pareto_k"].as_f64().unwrap().is_finite());
+    assert!(
+        pf["param_names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "theta[0]")
+    );
+}
+
+#[test]
+fn ppl_c_header_and_rust_exports_are_in_100_percent_symbol_parity() {
+    use std::collections::BTreeSet;
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let rs_text = std::fs::read_to_string(manifest_dir.join("src/ppl.rs")).expect("read ppl.rs");
+    let h_text = std::fs::read_to_string(manifest_dir.join("include/numenomics_ppl.h"))
+        .expect("read numenomics_ppl.h");
+
+    let mut rs_syms = BTreeSet::new();
+    for line in rs_text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("pub unsafe extern \"C\" fn ")
+            && let Some(name) = rest.split('(').next()
+        {
+            rs_syms.insert(name.trim().to_owned());
+        }
+    }
+
+    let mut h_syms = BTreeSet::new();
+    for line in h_text.lines() {
+        let trimmed = line.trim();
+        for prefix in ["int ", "void "] {
+            if let Some(rest) = trimmed.strip_prefix(prefix)
+                && rest.starts_with("numenomics_ppl_")
+                && let Some(name) = rest.split('(').next()
+            {
+                h_syms.insert(name.trim().to_owned());
+            }
+        }
+    }
+
+    assert!(
+        rs_syms.len() >= 15,
+        "expected >= 15 numenomics_ppl_* exports, found {}",
+        rs_syms.len()
+    );
+    assert_eq!(
+        rs_syms, h_syms,
+        "numenomics_ppl.h declarations must match Rust extern \"C\" exports 100%"
+    );
 }

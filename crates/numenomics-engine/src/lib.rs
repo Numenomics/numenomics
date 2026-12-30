@@ -13,9 +13,14 @@ pub mod native_cascade;
 pub mod stan_lift;
 
 pub use native_cascade::{
-    BenchOutput, CascadeRegime, NativeCascadeSession, NativeFlatRunResult, NativeRunConfig,
-    NativeRunResult, ParityProbeResult, ReducedPosteriorTarget, audit_normalization_provenance,
+    BenchOutput, CascadeRegime, NativeCascadeSession, NativeFlatRunResult, NativeLaplaceResult,
+    NativeOptimizeResult, NativePathfinderResult, NativeRunConfig, NativeRunResult,
+    ParityProbeResult, ReducedPosteriorTarget, audit_normalization_provenance,
     load_bound_data_from_file, load_bound_data_from_value,
+};
+pub use numenomics_cascade::{
+    InferenceMode, LaplaceConfig, LaplaceTargetOutput, OptimizeConfig, OptimizeTargetOutput,
+    PathfinderModeConfig, PathfinderModeOutput, run_laplace, run_optimize, run_pathfinder,
 };
 
 pub use numenomics_algo as algo;

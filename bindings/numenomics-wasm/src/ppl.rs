@@ -2678,6 +2678,16 @@ fn build_in_memory_fit(
         chains: 1,
         warmup,
         draws_per_chain: thinned_len,
+        engine: None,
+        route: None,
+        n_evals: None,
+        pareto_k: None,
+        elbo: None,
+        log_det_cov: None,
+        laplace_log_z: None,
+        log_density_mode: None,
+        grad_norm: None,
+        converged: None,
     })
 }
 

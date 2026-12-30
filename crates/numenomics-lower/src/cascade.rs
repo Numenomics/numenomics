@@ -1,14 +1,25 @@
-//! Real multi-chain Rayon-parallel Cascade / NUTS sampling bridge for PPL posteriors.
+//! Unified Cascade, NUTS, and fast-mode (`optimize`/MAP, `laplace`, `pathfinder`)
+//! inference bridge for PPL posteriors.
 //!
-//! Adapts any [`numenomics_model::Posterior`] into a [`numenomics_core::oracle::SyncOracle`],
-//! validates it through [`InferencePlan::prepare_parallel`], runs real
-//! [`numenomics_algo::nuts::run_nuts_parallel`], reconstructs every post-warmup draw back
-//! to the original constrained model space via [`Posterior::reconstruct`], and computes
-//! rank-normalized split-`Rhat` and bulk ESS diagnostics via `numenomics-diag`.
+//! - [`sample_posterior`] runs the full two-layer **Cascade** engine by default
+//!   (`numenomics_cascade::run_cascade` / `run_cascade_with_model` with adaptive WALNUTS,
+//!   multi-mode scout/transport, and Pass 3/4/5 analytical collapse + conditional
+//!   reconstruction + `emit` evaluation).
+//! - [`sample_posterior_with_mode`] and [`sample_reduced_posterior`] expose one unified
+//!   [`InferenceMode`] selector (`cascade` [default], `nuts`, `pathfinder`, `laplace`,
+//!   `optimize`).
+//! - [`optimize_posterior`], [`laplace_posterior`], and [`pathfinder_posterior`] provide
+//!   ergonomic fast-mode entry points sharing the exact same Pass 3/4/5 `ReducedPosterior`,
+//!   conditional reconstruction, and `emit` evaluation pipeline.
 
-use crate::fit::mean_and_sd;
+use crate::emit::attach_emits;
+use crate::fit::{NumFit, mean_and_sd};
 use core::fmt;
 use numenomics_algo::nuts::{NutsConfig, run_nuts_parallel};
+use numenomics_cascade::{
+    CascadeConfig, InferenceMode, LaplaceConfig, OptimizeConfig, PathfinderModeConfig, Target,
+    run_cascade, run_cascade_with_model, run_laplace, run_optimize, run_pathfinder,
+};
 use numenomics_core::oracle::{
     CapabilitySet, DensityEvaluator, DensityOracle, DensitySemantics, DerivativeSource,
     EvalOutcome, ExecutionAffinity, GradEvaluator, LocalOracle, OracleDescriptor, OracleError,
@@ -17,16 +28,24 @@ use numenomics_core::oracle::{
 use numenomics_core::plan::{ExecutionDevice, InferencePlan};
 use numenomics_core::result::ResultPayload;
 use numenomics_diag::rhat::rank_split_rhat_and_bulk_ess;
-use numenomics_model::{Draw, Evaluator, Outcome, Posterior};
-use numenomics_passes::{pass5_auxiliary_names, reconstruction_seed};
-use std::collections::BTreeSet;
+use numenomics_model::{Draw, Evaluator, Model, Outcome, Posterior};
+use numenomics_passes::{
+    BoundData, ReducedPosterior, ReducedScratch, pass5_auxiliary_names, reconstruction_seed,
+};
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
+
+thread_local! {
+    static LOWER_REDUCED_SCRATCH: RefCell<Option<ReducedScratch>> = const { RefCell::new(None) };
+}
 
 /// Version of the draws produced by [`sample_posterior`], keyed into persistent caches.
 ///
 /// Bump it whenever a change to the sampler, its adaptation, or the reconstruction alters the draws
 /// for a fixed posterior, configuration, and seed.
-pub const SAMPLER_ABI_VERSION: u32 = 1;
+pub const SAMPLER_ABI_VERSION: u32 = 2;
 
 /// Version of the random streams behind sampling and simulation, keyed into persistent caches.
 ///
@@ -83,11 +102,11 @@ pub struct SampleOutput {
     pub full_dim: usize,
     /// Total number of post-warmup draws (`n_chains * n_draws`).
     pub total_draws: usize,
-    /// Total divergent NUTS transitions across all chains.
+    /// Total divergent transitions across all chains.
     pub divergences: usize,
-    /// Time spent validating and preparing the Cascade oracle/plan (microseconds).
+    /// Time spent validating and preparing the oracle/plan (microseconds).
     pub compile_us: u128,
-    /// Wall-clock sampling time (milliseconds).
+    /// Wall-clock inference time (milliseconds).
     pub sample_ms: u128,
     /// One summary per scalar in [`Self::reconstructed_draws`] (never truncated), computed
     /// on the constrained draws and named `name` or `name[k]`. Order: sampled scalars,
@@ -98,6 +117,175 @@ pub struct SampleOutput {
     /// Structural Pass 5 non-centering auxiliary variable names recorded by the posterior.
     pub auxiliary_names: BTreeSet<String>,
 }
+
+/// Engine and fast-mode metadata returned alongside [`SampleOutput`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EngineMeta {
+    /// Canonical inference engine/mode name (`"cascade"`, `"nuts"`, `"pathfinder"`, `"laplace"`, `"optimize"`).
+    pub engine: String,
+    /// Internal kernel / route name (e.g. `"AdaptiveWalnuts"`, `"RowMhmc"`, `"Nuts"`, `"Laplace"`, `"MultiPathPathfinder"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    /// Total target evaluations used (when reported by the engine).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_evals: Option<u64>,
+    /// PSIS Pareto `k_hat` diagnostic (populated for `pathfinder`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pareto_k: Option<f64>,
+    /// Best path ELBO (populated for `pathfinder`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elbo: Option<f64>,
+    /// Log-determinant `ln det(Σ)` of the Laplace covariance (populated for `laplace`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_det_cov: Option<f64>,
+    /// Laplace marginal log-evidence estimate `log Z_Laplace` (populated for `laplace`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub laplace_log_z: Option<f64>,
+    /// Log-density at the MAP mode (populated for `laplace` / `optimize`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_density_mode: Option<f64>,
+    /// Euclidean gradient norm at the MAP mode (populated for `laplace` / `optimize`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grad_norm: Option<f64>,
+    /// Whether MAP optimization converged (populated for `laplace` / `optimize`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converged: Option<bool>,
+    /// Hessian source (`"exact_hvp"`, `"central_fd"`, or `"exact_0d"` for `laplace`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hessian_source: Option<String>,
+    /// Whether the Laplace Hessian needed spectral SPD regularization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hessian_regularized: Option<bool>,
+    /// Wall-clock inference time in milliseconds.
+    pub wall_ms: u64,
+}
+
+/// Options for [`optimize_posterior`] (L-BFGS MAP / penalized-MLE point estimate).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PplOptimizeOptions {
+    /// Include Pass 6 support bijector log-Jacobian (`true` = unconstrained MAP posterior mode;
+    /// `false` = constrained-space penalized MLE). Defaults to `true`.
+    pub jacobian: bool,
+    /// Maximum L-BFGS iterations (default `500`).
+    pub max_iters: usize,
+    /// Gradient norm convergence tolerance (default `1e-8`).
+    pub grad_tol: f64,
+    /// Deterministic Philox root seed (default `42`).
+    pub seed: u64,
+}
+
+impl Default for PplOptimizeOptions {
+    fn default() -> Self {
+        Self {
+            jacobian: true,
+            max_iters: 500,
+            grad_tol: 1e-8,
+            seed: 42,
+        }
+    }
+}
+
+/// Options for [`laplace_posterior`] (MAP + exact HVP/FD Hessian Gaussian approximation).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PplLaplaceOptions {
+    /// Number of Gaussian draws drawn from the Laplace approximation (default `1000`).
+    pub n_draws: usize,
+    /// Deterministic Philox root seed (default `42`).
+    pub seed: u64,
+    /// Include Pass 6 support bijector log-Jacobian during MAP/Hessian evaluation (default `true`).
+    pub jacobian: bool,
+    /// Maximum L-BFGS iterations for mode finding (default `500`).
+    pub max_iters: usize,
+    /// Gradient norm convergence tolerance for mode finding (default `1e-8`).
+    pub grad_tol: f64,
+}
+
+impl Default for PplLaplaceOptions {
+    fn default() -> Self {
+        Self {
+            n_draws: 1000,
+            seed: 42,
+            jacobian: true,
+            max_iters: 500,
+            grad_tol: 1e-8,
+        }
+    }
+}
+
+/// Options for [`pathfinder_posterior`] (multi-path Pathfinder + PSIS resampling).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PplPathfinderOptions {
+    /// Number of independent Pathfinder optimization paths (default `4`).
+    pub n_paths: usize,
+    /// Number of PSIS-resampled posterior draws returned (default `1000`).
+    pub n_draws: usize,
+    /// Candidate importance draws per path (`0` = automatic).
+    pub draws_per_path: usize,
+    /// Maximum target evaluations per path (`0` = automatic).
+    pub max_evals_per_path: usize,
+    /// Deterministic Philox root seed (default `42`).
+    pub seed: u64,
+}
+
+impl Default for PplPathfinderOptions {
+    fn default() -> Self {
+        Self {
+            n_paths: 4,
+            n_draws: 1000,
+            draws_per_path: 0,
+            max_evals_per_path: 0,
+            seed: 42,
+        }
+    }
+}
+
+/// Structured output of [`optimize_posterior`] (MAP / penalized MLE).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OptimizeResult {
+    /// Model name.
+    pub model_name: String,
+    /// Full SHA-256 hex digest of the compiled `Model` IR.
+    pub model_hash: String,
+    /// Inference mode identifier (`"optimize"`).
+    pub engine: String,
+    /// Whether the Pass 6 support bijector Jacobian was included (`true` = MAP, `false` = penalized MLE).
+    pub jacobian: bool,
+    /// Original full constrained dimension.
+    pub orig_dim: usize,
+    /// Surviving reduced unconstrained dimension.
+    pub reduced_dim: usize,
+    /// Number of rewrite certificates verified via `numenomics-cert`.
+    pub certificates_verified: usize,
+    /// Objective log-density at the mode.
+    pub log_density: f64,
+    /// Euclidean gradient norm `||∇ log p(q*)||_2` at the mode.
+    pub grad_norm: f64,
+    /// `true` iff `grad_norm <= grad_tol` and finite.
+    pub converged: bool,
+    /// Optimizer iterations taken.
+    pub iterations: usize,
+    /// Target evaluations used.
+    pub n_evals: usize,
+    /// Wall-clock optimization + reconstruction time in milliseconds.
+    pub wall_ms: u64,
+    /// Ordered scalar parameter and emit names matching [`Self::values`].
+    pub param_names: Vec<String>,
+    /// Constrained mode values in [`Self::param_names`] order.
+    pub values: Vec<f64>,
+    /// Constrained parameter values keyed by variable name (including Pass 3/4/5 reconstructions).
+    pub params: BTreeMap<String, Vec<f64>>,
+    /// Evaluated `emit` generated quantities at the mode.
+    pub emits: BTreeMap<String, Vec<f64>>,
+    /// Optimal unconstrained coordinates `q*` in reduced space.
+    pub unconstrained_mode: Vec<f64>,
+    /// Non-fatal warnings for any `emit` that could not be evaluated at the mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emit_warnings: Vec<String>,
+}
+
+// ============================================================================
+// Oracle & Cascade Target Adapters
+// ============================================================================
 
 /// Adapter exposing any [`Posterior`] as a thread-safe [`SyncOracle`].
 pub struct PosteriorOracle<'a> {
@@ -249,29 +437,482 @@ fn map_outcome(outcome: Outcome) -> Result<EvalOutcome<f64>, OracleError> {
     }
 }
 
-/// Samples `posterior` via real multi-chain Rayon-parallel Cascade NUTS
-/// (`numenomics_algo::nuts::run_nuts_parallel`), reconstructs every draw back
-/// to the original constrained model space via [`Posterior::reconstruct`], and
-/// computes rank-split `R-hat` & bulk ESS diagnostics via `numenomics-diag`.
+/// Thread-safe Cascade [`Target`] adapter around any [`Posterior`].
+struct PosteriorCascadeTarget<'a> {
+    posterior: &'a dyn Posterior,
+    dim: usize,
+    param_names: Vec<String>,
+}
+
+impl<'a> PosteriorCascadeTarget<'a> {
+    fn new(posterior: &'a dyn Posterior) -> Self {
+        let layout = posterior.layout();
+        let mut param_names = Vec::with_capacity(layout.total_dim);
+        for vl in &layout.vars {
+            if vl.len == 1 {
+                param_names.push(vl.name.clone());
+            } else {
+                for k in 0..vl.len {
+                    param_names.push(format!("{}[{k}]", vl.name));
+                }
+            }
+        }
+        Self {
+            posterior,
+            dim: layout.total_dim,
+            param_names,
+        }
+    }
+}
+
+impl Target for PosteriorCascadeTarget<'_> {
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn log_density(&self, x: &[f64]) -> f64 {
+        let mut eval = self.posterior.evaluator();
+        let mut g = vec![0.0_f64; self.dim];
+        match eval.value_grad(x, &mut g) {
+            Outcome::Finite(v) if v.is_finite() => v,
+            _ => f64::NEG_INFINITY,
+        }
+    }
+
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        let mut eval = self.posterior.evaluator();
+        match eval.value_grad(x, grad) {
+            Outcome::Finite(v) if v.is_finite() && grad.iter().all(|g| g.is_finite()) => v,
+            _ => {
+                grad.fill(0.0);
+                f64::NEG_INFINITY
+            }
+        }
+    }
+
+    fn param_names(&self) -> Vec<String> {
+        self.param_names.clone()
+    }
+}
+
+/// Zero-allocation thread-safe Cascade [`Target`] adapter around [`ReducedPosterior`],
+/// supporting exact AD HVPs and optional Pass 6 Jacobian exclusion (`jacobian = false`).
+struct ReducedCascadeTarget<'a> {
+    posterior: &'a ReducedPosterior,
+    include_jacobian: bool,
+    param_names: Vec<String>,
+}
+
+impl<'a> ReducedCascadeTarget<'a> {
+    fn new(posterior: &'a ReducedPosterior, include_jacobian: bool) -> Self {
+        let layout = posterior.layout();
+        let mut param_names = Vec::with_capacity(layout.total_dim);
+        for vl in &layout.vars {
+            if vl.len == 1 {
+                param_names.push(vl.name.clone());
+            } else {
+                for k in 0..vl.len {
+                    param_names.push(format!("{}[{k}]", vl.name));
+                }
+            }
+        }
+        Self {
+            posterior,
+            include_jacobian,
+            param_names,
+        }
+    }
+
+    fn with_scratch<R>(f: impl FnOnce(&mut ReducedScratch) -> R) -> R {
+        LOWER_REDUCED_SCRATCH.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                let scratch = guard.get_or_insert_with(ReducedScratch::default);
+                f(scratch)
+            } else {
+                let mut fallback = ReducedScratch::default();
+                f(&mut fallback)
+            }
+        })
+    }
+}
+
+impl Target for ReducedCascadeTarget<'_> {
+    fn dim(&self) -> usize {
+        self.posterior.layout().total_dim
+    }
+
+    fn log_density(&self, x: &[f64]) -> f64 {
+        if self.include_jacobian {
+            let outcome = Self::with_scratch(|scratch| self.posterior.eval_value(x, scratch));
+            match outcome {
+                Outcome::Finite(v) if v.is_finite() => v,
+                _ => f64::NEG_INFINITY,
+            }
+        } else {
+            let mut g = vec![0.0_f64; self.dim()];
+            self.log_density_grad(x, &mut g)
+        }
+    }
+
+    fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        let outcome = Self::with_scratch(|scratch| {
+            self.posterior
+                .eval_value_grad_with_jacobian(x, grad, scratch, self.include_jacobian)
+        });
+        match outcome {
+            Outcome::Finite(v) if v.is_finite() && grad.iter().all(|g| g.is_finite()) => v,
+            _ => {
+                grad.fill(0.0);
+                f64::NEG_INFINITY
+            }
+        }
+    }
+
+    fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
+        if !self.include_jacobian {
+            return None;
+        }
+        let outcome =
+            Self::with_scratch(|scratch| self.posterior.eval_hvp(x, v, hvp_out, scratch))?;
+        match outcome {
+            Outcome::Finite(lp) if lp.is_finite() && hvp_out.iter().all(|h| h.is_finite()) => {
+                Some(lp)
+            }
+            Outcome::OutsideSupport | Outcome::Finite(_) | Outcome::Fault { .. } => {
+                hvp_out.fill(0.0);
+                Some(f64::NEG_INFINITY)
+            }
+        }
+    }
+
+    fn param_names(&self) -> Vec<String> {
+        self.param_names.clone()
+    }
+}
+
+// ============================================================================
+// Unified Sampling & Fast-Mode Entry Points
+// ============================================================================
+
+/// Samples `posterior` via the default two-layer **Cascade** engine, reconstructs every draw
+/// back to the original constrained model space via [`Posterior::reconstruct`], and computes
+/// rank-split `R-hat` & bulk ESS diagnostics via `numenomics-diag`.
 ///
 /// # Errors
-/// Returns an error string if configuration is invalid, plan validation fails,
-/// NUTS execution encounters a fault, or draw reconstruction fails.
-#[allow(clippy::too_many_lines)]
+/// Returns an error string if configuration is invalid, Cascade abstains, or draw
+/// reconstruction fails.
 pub fn sample_posterior(
     posterior: &dyn Posterior,
     config: &SampleConfig,
     model_name: &str,
 ) -> Result<SampleOutput, String> {
+    sample_posterior_with_mode(posterior, config, model_name, InferenceMode::Cascade)
+        .map(|(out, _)| out)
+}
+
+/// Samples or approximates `posterior` under the requested [`InferenceMode`] (`cascade` [default],
+/// `nuts`, `pathfinder`, `laplace`, or `optimize`), returning both [`SampleOutput`] and
+/// [`EngineMeta`].
+///
+/// # Errors
+/// Returns an error string if configuration is invalid, inference fails, or draw reconstruction
+/// fails.
+pub fn sample_posterior_with_mode(
+    posterior: &dyn Posterior,
+    config: &SampleConfig,
+    model_name: &str,
+    mode: InferenceMode,
+) -> Result<(SampleOutput, EngineMeta), String> {
+    let target = PosteriorCascadeTarget::new(posterior);
+    run_mode_on_target(posterior, &target, None, config, model_name, mode)
+}
+
+/// Samples or approximates a [`ReducedPosterior`] under the requested [`InferenceMode`],
+/// unlocking zero-allocation density evaluation, exact AD HVPs, and Layer-2 `ModelGraph`
+/// white-box structural passes when `data` is supplied.
+///
+/// # Errors
+/// Returns an error string if configuration is invalid, inference fails, or draw reconstruction
+/// fails.
+pub fn sample_reduced_posterior(
+    posterior: &ReducedPosterior,
+    data: Option<&BoundData>,
+    config: &SampleConfig,
+    model_name: &str,
+    mode: InferenceMode,
+) -> Result<(SampleOutput, EngineMeta), String> {
+    let target = ReducedCascadeTarget::new(posterior, true);
+    let model_graph = data
+        .and_then(|d| posterior.build_model_graph(d, "num"))
+        .filter(|mg| mg.dim == posterior.layout().total_dim);
+    run_mode_on_target(
+        posterior,
+        &target,
+        model_graph.as_ref(),
+        config,
+        model_name,
+        mode,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_mode_on_target<T: Target + Sync>(
+    posterior: &dyn Posterior,
+    target: &T,
+    model_graph: Option<&numenomics_passes::ModelGraph>,
+    config: &SampleConfig,
+    model_name: &str,
+    mode: InferenceMode,
+) -> Result<(SampleOutput, EngineMeta), String> {
     if config.n_chains == 0 || config.n_draws == 0 {
         return Err("SampleConfig requires n_chains >= 1 and n_draws >= 1".to_owned());
     }
-    let layout = posterior.layout();
-    let reduced_dim = layout.total_dim;
+    let reduced_dim = posterior.layout().total_dim;
     if reduced_dim == 0 {
-        return Err("cannot sample zero-dimensional posterior".to_owned());
+        return run_exact_zero_dim(posterior, target, config, mode);
     }
 
+    match mode {
+        InferenceMode::Cascade => {
+            let t_compile = Instant::now();
+            let cascade_draws = config.n_draws.max(2);
+            let cascade_cfg = CascadeConfig {
+                n_chains: config.n_chains,
+                draws_per_chain: cascade_draws,
+                seed: config.seed,
+                parallel_chains: cfg!(feature = "parallel") && config.n_chains > 1,
+                require_certified_lift: model_graph.is_some(),
+                ..CascadeConfig::default()
+            };
+            let compile_us = t_compile.elapsed().as_micros();
+
+            let t_sample = Instant::now();
+            let out = if let Some(mg) = model_graph {
+                run_cascade_with_model(target, Some(mg), &cascade_cfg)
+            } else {
+                run_cascade(target, &cascade_cfg)
+            };
+            let sample_ms = t_sample.elapsed().as_millis();
+
+            if out.abstained
+                || out.chains.len() != config.n_chains
+                || out.chains.iter().any(|ch| ch.len() < config.n_draws)
+            {
+                let reason = out
+                    .abstain_reason
+                    .as_deref()
+                    .unwrap_or("insufficient draws returned");
+                return Err(format!("Cascade abstained: {reason}"));
+            }
+
+            let divergences = usize::try_from(out.diagnostics.n_divergent).unwrap_or(usize::MAX);
+            let reconstructed_draws = reconstruct_chain_draws(
+                posterior,
+                &out.chains,
+                config.n_chains,
+                config.n_draws,
+                config.seed,
+            )?;
+            let output = assemble_sample_output(
+                posterior,
+                reconstructed_draws,
+                config.n_chains,
+                config.n_draws,
+                divergences,
+                compile_us,
+                sample_ms,
+            )?;
+            let route = out
+                .diagnostics
+                .kernel
+                .map_or_else(|| "Cascade".to_owned(), |k| format!("{k:?}"));
+            let meta = EngineMeta {
+                engine: "cascade".to_owned(),
+                route: Some(route),
+                n_evals: Some(out.diagnostics.total_evals),
+                pareto_k: None,
+                elbo: None,
+                log_det_cov: None,
+                laplace_log_z: None,
+                log_density_mode: None,
+                grad_norm: None,
+                converged: None,
+                hessian_source: None,
+                hessian_regularized: None,
+                wall_ms: u64::try_from(sample_ms).unwrap_or(u64::MAX),
+            };
+            Ok((output, meta))
+        }
+        InferenceMode::Nuts => run_nuts_mode(posterior, config, model_name),
+        InferenceMode::Laplace => {
+            let total_draws = config.n_chains * config.n_draws;
+            let t0 = Instant::now();
+            let lap_cfg = LaplaceConfig {
+                n_draws: total_draws,
+                seed: config.seed,
+                optimize: OptimizeConfig {
+                    seed: config.seed,
+                    ..OptimizeConfig::default()
+                },
+            };
+            let lap = run_laplace(target, &lap_cfg).map_err(|e| e.to_string())?;
+            let wall_ms_u128 = t0.elapsed().as_millis();
+            let reconstructed_draws = reconstruct_flat_draws(
+                posterior,
+                &lap.draws,
+                config.n_chains,
+                config.n_draws,
+                config.seed,
+            )?;
+            let output = assemble_sample_output(
+                posterior,
+                reconstructed_draws,
+                config.n_chains,
+                config.n_draws,
+                0,
+                0,
+                wall_ms_u128,
+            )?;
+            let meta = EngineMeta {
+                engine: "laplace".to_owned(),
+                route: Some("Laplace".to_owned()),
+                n_evals: Some(u64::try_from(lap.n_evals).unwrap_or(u64::MAX)),
+                pareto_k: None,
+                elbo: None,
+                log_det_cov: Some(lap.log_det_cov),
+                laplace_log_z: Some(lap.laplace_log_z),
+                log_density_mode: Some(lap.log_density_mode),
+                grad_norm: Some(lap.grad_norm),
+                converged: Some(lap.converged),
+                hessian_source: Some(lap.hessian_source),
+                hessian_regularized: Some(lap.hessian_regularized),
+                wall_ms: u64::try_from(wall_ms_u128).unwrap_or(u64::MAX),
+            };
+            Ok((output, meta))
+        }
+        InferenceMode::Pathfinder => {
+            let total_draws = config.n_chains * config.n_draws;
+            let t0 = Instant::now();
+            let pf_cfg = PathfinderModeConfig {
+                n_draws: total_draws,
+                seed: config.seed,
+                ..PathfinderModeConfig::default()
+            };
+            let pf = run_pathfinder(target, &pf_cfg).map_err(|e| e.to_string())?;
+            let wall_ms_u128 = t0.elapsed().as_millis();
+            let reconstructed_draws = reconstruct_flat_draws(
+                posterior,
+                &pf.draws,
+                config.n_chains,
+                config.n_draws,
+                config.seed,
+            )?;
+            let output = assemble_sample_output(
+                posterior,
+                reconstructed_draws,
+                config.n_chains,
+                config.n_draws,
+                0,
+                0,
+                wall_ms_u128,
+            )?;
+            let meta = EngineMeta {
+                engine: "pathfinder".to_owned(),
+                route: Some("MultiPathPathfinder".to_owned()),
+                n_evals: Some(u64::try_from(pf.n_evals).unwrap_or(u64::MAX)),
+                pareto_k: Some(pf.pareto_k),
+                elbo: Some(pf.elbo),
+                log_det_cov: None,
+                laplace_log_z: None,
+                log_density_mode: None,
+                grad_norm: None,
+                converged: None,
+                hessian_source: None,
+                hessian_regularized: None,
+                wall_ms: u64::try_from(wall_ms_u128).unwrap_or(u64::MAX),
+            };
+            Ok((output, meta))
+        }
+        InferenceMode::Optimize => {
+            let t0 = Instant::now();
+            let opt_cfg = OptimizeConfig {
+                seed: config.seed,
+                ..OptimizeConfig::default()
+            };
+            let opt = run_optimize(target, &opt_cfg).map_err(|e| e.to_string())?;
+            let wall_ms_u128 = t0.elapsed().as_millis();
+            let draw_seed = reconstruction_seed(config.seed, 0, 0);
+            let draw = posterior.reconstruct(&opt.mode, draw_seed)?;
+            let output = assemble_sample_output(posterior, vec![draw], 1, 1, 0, 0, wall_ms_u128)?;
+            let meta = EngineMeta {
+                engine: "optimize".to_owned(),
+                route: Some("LbfgsMap".to_owned()),
+                n_evals: Some(u64::try_from(opt.n_evals).unwrap_or(u64::MAX)),
+                pareto_k: None,
+                elbo: None,
+                log_det_cov: None,
+                laplace_log_z: None,
+                log_density_mode: Some(opt.log_density),
+                grad_norm: Some(opt.grad_norm),
+                converged: Some(opt.converged),
+                hessian_source: None,
+                hessian_regularized: None,
+                wall_ms: u64::try_from(wall_ms_u128).unwrap_or(u64::MAX),
+            };
+            Ok((output, meta))
+        }
+    }
+}
+
+fn run_exact_zero_dim(
+    posterior: &dyn Posterior,
+    target: &dyn Target,
+    config: &SampleConfig,
+    mode: InferenceMode,
+) -> Result<(SampleOutput, EngineMeta), String> {
+    let t0 = Instant::now();
+    let lp = target.log_density(&[]);
+    let (n_chains, n_draws) = if mode == InferenceMode::Optimize {
+        (1, 1)
+    } else {
+        (config.n_chains, config.n_draws)
+    };
+    let mut draws = Vec::with_capacity(n_chains * n_draws);
+    for c in 0..n_chains {
+        let c_u32 = u32::try_from(c).map_err(|e| e.to_string())?;
+        for d in 0..n_draws {
+            let draw_seed = reconstruction_seed(config.seed, c_u32, d as u64);
+            draws.push(posterior.reconstruct(&[], draw_seed)?);
+        }
+    }
+    let wall_ms_u128 = t0.elapsed().as_millis();
+    let output = assemble_sample_output(posterior, draws, n_chains, n_draws, 0, 0, wall_ms_u128)?;
+    let meta = EngineMeta {
+        engine: mode.as_str().to_owned(),
+        route: Some("Exact0D".to_owned()),
+        n_evals: Some(1),
+        pareto_k: (mode == InferenceMode::Pathfinder).then_some(0.0),
+        elbo: (mode == InferenceMode::Pathfinder).then_some(lp),
+        log_det_cov: (mode == InferenceMode::Laplace).then_some(0.0),
+        laplace_log_z: (mode == InferenceMode::Laplace).then_some(lp),
+        log_density_mode: matches!(mode, InferenceMode::Laplace | InferenceMode::Optimize)
+            .then_some(lp),
+        grad_norm: matches!(mode, InferenceMode::Laplace | InferenceMode::Optimize).then_some(0.0),
+        converged: matches!(mode, InferenceMode::Laplace | InferenceMode::Optimize)
+            .then_some(lp.is_finite()),
+        hessian_source: (mode == InferenceMode::Laplace).then(|| "exact_0d".to_owned()),
+        hessian_regularized: (mode == InferenceMode::Laplace).then_some(false),
+        wall_ms: u64::try_from(wall_ms_u128).unwrap_or(u64::MAX),
+    };
+    Ok((output, meta))
+}
+
+fn run_nuts_mode(
+    posterior: &dyn Posterior,
+    config: &SampleConfig,
+    model_name: &str,
+) -> Result<(SampleOutput, EngineMeta), String> {
+    let reduced_dim = posterior.layout().total_dim;
     let t_compile = Instant::now();
     let oracle = PosteriorOracle::new(posterior, model_name);
     let plan = InferencePlan::nuts(
@@ -300,7 +941,6 @@ pub fn sample_posterior(
     let total_draws = n_chains * n_draws;
     let divergences = usize::try_from(diagnostics.n_divergent).unwrap_or(usize::MAX);
 
-    // Reconstruct every post-warmup draw in deterministic chain-major order.
     let mut reconstructed_draws = Vec::with_capacity(total_draws);
     let mut q = vec![0.0_f64; reduced_dim];
     for c in 0..n_chains {
@@ -320,12 +960,343 @@ pub fn sample_posterior(
         }
     }
 
+    let output = assemble_sample_output(
+        posterior,
+        reconstructed_draws,
+        n_chains,
+        n_draws,
+        divergences,
+        compile_us,
+        sample_ms,
+    )?;
+    let meta = EngineMeta {
+        engine: "nuts".to_owned(),
+        route: Some("Nuts".to_owned()),
+        n_evals: None,
+        pareto_k: None,
+        elbo: None,
+        log_det_cov: None,
+        laplace_log_z: None,
+        log_density_mode: None,
+        grad_norm: None,
+        converged: None,
+        hessian_source: None,
+        hessian_regularized: None,
+        wall_ms: u64::try_from(sample_ms).unwrap_or(u64::MAX),
+    };
+    Ok((output, meta))
+}
+
+/// Computes an L-BFGS MAP (when `options.jacobian == true`) or constrained penalized-MLE
+/// (`options.jacobian == false`) point estimate on `posterior`, preserving Pass 3/4/5
+/// conditional reconstruction and `emit` evaluation.
+///
+/// # Errors
+/// Returns an error string if optimization, reconstruction, or `emit` name validation fails.
+pub fn optimize_posterior(
+    model: &Model,
+    posterior: &ReducedPosterior,
+    data: &BoundData,
+    certificates_verified: usize,
+    options: &PplOptimizeOptions,
+) -> Result<OptimizeResult, String> {
+    let t0 = Instant::now();
+    let target = ReducedCascadeTarget::new(posterior, options.jacobian);
+    let opt_cfg = OptimizeConfig {
+        max_iters: options.max_iters,
+        grad_tol: options.grad_tol,
+        seed: options.seed,
+        ..OptimizeConfig::default()
+    };
+    let opt = run_optimize(&target, &opt_cfg).map_err(|e| e.to_string())?;
+    let draw_seed = reconstruction_seed(options.seed, 0, 0);
+    let draw = posterior.reconstruct(&opt.mode, draw_seed)?;
+    let one_cfg = SampleConfig {
+        n_chains: 1,
+        n_warmup: 0,
+        n_draws: 1,
+        seed: options.seed,
+    };
+    let mut sample_out = assemble_sample_output(posterior, vec![draw], 1, 1, 0, 0, 0)?;
+    let emit_warnings = attach_emits(model, data, &one_cfg, &mut sample_out)?;
+    let wall_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let emit_names: BTreeSet<&str> = model.emits.iter().map(|e| e.name.as_str()).collect();
+    let draw_values = &sample_out.reconstructed_draws[0].values;
+
+    let mut params = BTreeMap::new();
+    let mut emits = BTreeMap::new();
+    let mut param_names = Vec::new();
+    let mut values = Vec::new();
+
+    for (name, vals) in draw_values {
+        if sample_out.auxiliary_names.contains(name.as_str()) {
+            continue;
+        }
+        if emit_names.contains(name.as_str()) {
+            emits.insert(name.clone(), vals.clone());
+        } else {
+            params.insert(name.clone(), vals.clone());
+        }
+        if vals.len() == 1 {
+            param_names.push(name.clone());
+            values.push(vals[0]);
+        } else {
+            for (k, &v) in vals.iter().enumerate() {
+                param_names.push(format!("{name}[{k}]"));
+                values.push(v);
+            }
+        }
+    }
+
+    Ok(OptimizeResult {
+        model_name: model.name.clone(),
+        model_hash: posterior.plan().model_hash.to_hex(),
+        engine: "optimize".to_owned(),
+        jacobian: options.jacobian,
+        orig_dim: sample_out.full_dim,
+        reduced_dim: sample_out.reduced_dim,
+        certificates_verified,
+        log_density: opt.log_density,
+        grad_norm: opt.grad_norm,
+        converged: opt.converged,
+        iterations: opt.iterations,
+        n_evals: opt.n_evals,
+        wall_ms,
+        param_names,
+        values,
+        params,
+        emits,
+        unconstrained_mode: opt.mode,
+        emit_warnings,
+    })
+}
+
+/// Computes a Laplace Gaussian approximation at the MAP mode (using exact AD HVP when
+/// supported, else central FD Hessian), transforms draws back to constrained space with
+/// Pass 3/4/5 conditional reconstruction and `emit` evaluation, and returns a full [`NumFit`]
+/// together with [`EngineMeta`] (`log_det_cov`, `laplace_log_z`, `grad_norm`, `converged`).
+///
+/// # Errors
+/// Returns an error string if optimization, Hessian factorization, reconstruction, or fit
+/// construction fails.
+#[allow(clippy::too_many_arguments)]
+pub fn laplace_posterior(
+    model: &Model,
+    num_source: &str,
+    posterior: &ReducedPosterior,
+    data: &BoundData,
+    explain_text: impl Into<String>,
+    certificates_verified: usize,
+    options: &PplLaplaceOptions,
+) -> Result<(NumFit, EngineMeta, Vec<String>), String> {
+    if options.n_draws == 0 {
+        return Err("PplLaplaceOptions requires n_draws >= 1".to_owned());
+    }
+    let t0 = Instant::now();
+    let target = ReducedCascadeTarget::new(posterior, options.jacobian);
+    let lap_cfg = LaplaceConfig {
+        n_draws: options.n_draws,
+        seed: options.seed,
+        optimize: OptimizeConfig {
+            max_iters: options.max_iters,
+            grad_tol: options.grad_tol,
+            seed: options.seed,
+            ..OptimizeConfig::default()
+        },
+    };
+    let lap = run_laplace(&target, &lap_cfg).map_err(|e| e.to_string())?;
+    let reconstructed_draws =
+        reconstruct_flat_draws(posterior, &lap.draws, 1, options.n_draws, options.seed)?;
+    let sample_cfg = SampleConfig {
+        n_chains: 1,
+        n_warmup: 0,
+        n_draws: options.n_draws,
+        seed: options.seed,
+    };
+    let wall_ms_u128 = t0.elapsed().as_millis();
+    let mut output = assemble_sample_output(
+        posterior,
+        reconstructed_draws,
+        1,
+        options.n_draws,
+        0,
+        0,
+        wall_ms_u128,
+    )?;
+    let emit_warnings = attach_emits(model, data, &sample_cfg, &mut output)?;
+    let wall_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let meta = EngineMeta {
+        engine: "laplace".to_owned(),
+        route: Some("Laplace".to_owned()),
+        n_evals: Some(u64::try_from(lap.n_evals).unwrap_or(u64::MAX)),
+        pareto_k: None,
+        elbo: None,
+        log_det_cov: Some(lap.log_det_cov),
+        laplace_log_z: Some(lap.laplace_log_z),
+        log_density_mode: Some(lap.log_density_mode),
+        grad_norm: Some(lap.grad_norm),
+        converged: Some(lap.converged),
+        hessian_source: Some(lap.hessian_source),
+        hessian_regularized: Some(lap.hessian_regularized),
+        wall_ms,
+    };
+    let fit = NumFit::from_sample_result(
+        &model.name,
+        posterior.plan().model_hash.to_hex(),
+        num_source,
+        data.dim_sizes.clone(),
+        explain_text,
+        certificates_verified,
+        &sample_cfg,
+        &output,
+    )?
+    .with_engine_meta(&meta);
+    Ok((fit, meta, emit_warnings))
+}
+
+/// Runs multi-path Pathfinder with PSIS resampling in unconstrained space, transforms draws
+/// back to constrained space with Pass 3/4/5 conditional reconstruction and `emit` evaluation,
+/// and returns a full [`NumFit`] together with [`EngineMeta`] (`pareto_k`, `elbo`).
+///
+/// # Errors
+/// Returns an error string if Pathfinder, PSIS resampling, reconstruction, or fit construction
+/// fails.
+#[allow(clippy::too_many_arguments)]
+pub fn pathfinder_posterior(
+    model: &Model,
+    num_source: &str,
+    posterior: &ReducedPosterior,
+    data: &BoundData,
+    explain_text: impl Into<String>,
+    certificates_verified: usize,
+    options: &PplPathfinderOptions,
+) -> Result<(NumFit, EngineMeta, Vec<String>), String> {
+    if options.n_draws == 0 {
+        return Err("PplPathfinderOptions requires n_draws >= 1".to_owned());
+    }
+    if options.n_paths == 0 {
+        return Err("PplPathfinderOptions requires n_paths >= 1".to_owned());
+    }
+    let t0 = Instant::now();
+    let target = ReducedCascadeTarget::new(posterior, true);
+    let pf_cfg = PathfinderModeConfig {
+        n_paths: options.n_paths,
+        n_draws: options.n_draws,
+        draws_per_path: options.draws_per_path,
+        max_evals_per_path: options.max_evals_per_path,
+        seed: options.seed,
+        ..PathfinderModeConfig::default()
+    };
+    let pf = run_pathfinder(&target, &pf_cfg).map_err(|e| e.to_string())?;
+    let reconstructed_draws =
+        reconstruct_flat_draws(posterior, &pf.draws, 1, options.n_draws, options.seed)?;
+    let sample_cfg = SampleConfig {
+        n_chains: 1,
+        n_warmup: 0,
+        n_draws: options.n_draws,
+        seed: options.seed,
+    };
+    let wall_ms_u128 = t0.elapsed().as_millis();
+    let mut output = assemble_sample_output(
+        posterior,
+        reconstructed_draws,
+        1,
+        options.n_draws,
+        0,
+        0,
+        wall_ms_u128,
+    )?;
+    let emit_warnings = attach_emits(model, data, &sample_cfg, &mut output)?;
+    let wall_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let meta = EngineMeta {
+        engine: "pathfinder".to_owned(),
+        route: Some("MultiPathPathfinder".to_owned()),
+        n_evals: Some(u64::try_from(pf.n_evals).unwrap_or(u64::MAX)),
+        pareto_k: Some(pf.pareto_k),
+        elbo: Some(pf.elbo),
+        log_det_cov: None,
+        laplace_log_z: None,
+        log_density_mode: None,
+        grad_norm: None,
+        converged: None,
+        hessian_source: None,
+        hessian_regularized: None,
+        wall_ms,
+    };
+    let fit = NumFit::from_sample_result(
+        &model.name,
+        posterior.plan().model_hash.to_hex(),
+        num_source,
+        data.dim_sizes.clone(),
+        explain_text,
+        certificates_verified,
+        &sample_cfg,
+        &output,
+    )?
+    .with_engine_meta(&meta);
+    Ok((fit, meta, emit_warnings))
+}
+
+// ============================================================================
+// Reconstruction & Summary Helpers
+// ============================================================================
+
+fn reconstruct_chain_draws(
+    posterior: &dyn Posterior,
+    chains: &[Vec<Vec<f64>>],
+    n_chains: usize,
+    n_draws: usize,
+    seed: u64,
+) -> Result<Vec<Draw>, String> {
+    let mut reconstructed = Vec::with_capacity(n_chains * n_draws);
+    for (c, chain) in chains.iter().take(n_chains).enumerate() {
+        let c_u32 = u32::try_from(c).map_err(|e| e.to_string())?;
+        for (d, q) in chain.iter().take(n_draws).enumerate() {
+            let draw_seed = reconstruction_seed(seed, c_u32, d as u64);
+            reconstructed.push(posterior.reconstruct(q, draw_seed)?);
+        }
+    }
+    Ok(reconstructed)
+}
+
+fn reconstruct_flat_draws(
+    posterior: &dyn Posterior,
+    flat: &[Vec<f64>],
+    n_chains: usize,
+    n_draws: usize,
+    seed: u64,
+) -> Result<Vec<Draw>, String> {
+    let total = n_chains * n_draws;
+    let mut reconstructed = Vec::with_capacity(total);
+    for (idx, q) in flat.iter().take(total).enumerate() {
+        let c = u32::try_from(idx / n_draws).map_err(|e| e.to_string())?;
+        let d = (idx % n_draws) as u64;
+        let draw_seed = reconstruction_seed(seed, c, d);
+        reconstructed.push(posterior.reconstruct(q, draw_seed)?);
+    }
+    Ok(reconstructed)
+}
+
+fn assemble_sample_output(
+    posterior: &dyn Posterior,
+    reconstructed_draws: Vec<Draw>,
+    n_chains: usize,
+    n_draws: usize,
+    divergences: usize,
+    compile_us: u128,
+    sample_ms: u128,
+) -> Result<SampleOutput, String> {
+    let reduced_dim = posterior.layout().total_dim;
+    let total_draws = reconstructed_draws.len();
     let full_dim = infer_full_dim(posterior, &reconstructed_draws, reduced_dim);
     let auxiliary_names = pass5_auxiliary_names(posterior.facts());
-
-    let names = summary_order(posterior, &reconstructed_draws[0], &auxiliary_names);
-    let summaries = summarize_draws(&names, &reconstructed_draws, n_chains, n_draws)?;
-
+    let summaries = if let Some(first) = reconstructed_draws.first() {
+        let names = summary_order(posterior, first, &auxiliary_names);
+        summarize_draws(&names, &reconstructed_draws, n_chains, n_draws)?
+    } else {
+        Vec::new()
+    };
     Ok(SampleOutput {
         reduced_dim,
         full_dim,
