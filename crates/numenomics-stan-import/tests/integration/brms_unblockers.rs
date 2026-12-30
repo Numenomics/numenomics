@@ -1466,4 +1466,45 @@ model {
             "expected CompiledDensity bind error for rank-deficient QR {rank_def:?}"
         );
     }
+
+    // Astra R2 P2: column-relative rank criterion cleanly accepts full-rank differently-scaled
+    // orthogonal columns `diag(1.0, 1e-14)` identically in `dense.rs` and `math.rs` (`Q == I`,
+    // `R == diag(1.0, 1e-14)`).
+    let diag_scaled = [1.0, 0.0, 0.0, 1e-14];
+    let (q_dense, r_dense) =
+        qr_thin_row_major(2, 2, &diag_scaled).expect("diag(1, 1e-14) is full rank in dense.rs");
+    assert_eq!(q_dense, vec![1.0, 0.0, 0.0, 1.0]);
+    assert_eq!(r_dense, vec![1.0, 0.0, 0.0, 1e-14]);
+
+    let ref_data = DataEnv::new()
+        .with_dim("N", 2)
+        .with_dim("K", 2)
+        .with_reals("X", diag_scaled.to_vec())
+        .with_reals("y", vec![0.5, -0.5]);
+    let bound_scaled = BoundData::new()
+        .with_dim("N", 2)
+        .with_dim("K", 2)
+        .with_reals("X", diag_scaled.to_vec())
+        .with_reals("y", vec![0.5, -0.5]);
+    let params = ParamEnv::new().with_reals("b", vec![0.2, -0.3]);
+    let Outcome::Finite(ref_lp) =
+        numenomics_ref::RefInterpreter::new(&imported.model).eval_log_density(&ref_data, &params)
+    else {
+        panic!("RefInterpreter should accept full-rank diag(1, 1e-14)");
+    };
+    let plan = compile_plan(&imported.model, CompileOptions::default()).unwrap();
+    let post = ReducedPosterior::bind(plan, &bound_scaled)
+        .expect("CompiledDensity should accept full-rank diag(1, 1e-14)");
+    let mut grad = [0.0; 2];
+    let mut scratch = ReducedScratch::default();
+    let Outcome::Finite(comp_lp) = post.eval_value_grad(&[0.2, -0.3], &mut grad, &mut scratch)
+    else {
+        panic!("CompiledDensity evaluation failed on diag(1, 1e-14)");
+    };
+    let expected_lp = normal_lpdf(0.2, 0.0, 1.0)
+        + normal_lpdf(-0.3, 0.0, 1.0)
+        + normal_lpdf(0.5, 0.2, 1.0)
+        + normal_lpdf(-0.5, -0.3e-14, 1.0);
+    assert!((ref_lp - expected_lp).abs() < 1e-12);
+    assert!((comp_lp - ref_lp).abs() < 1e-12);
 }

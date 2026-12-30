@@ -758,14 +758,28 @@ pub fn student_t_lccdf(x: f64, nu: f64, mu: f64, sigma: f64) -> f64 {
         return -std::f64::consts::LN_2;
     }
     let abs_t = t.abs();
-    // Huge-`nu` Cornish-Fisher normal asymptotic expansion when `t^2 / nu` is small,
-    // avoiding `lgamma((nu+1)/2) - lgamma(nu/2)` catastrophic cancellation.
-    if nu >= 1e8 && abs_t < 1e4 {
-        let t2 = t * t;
-        let z = t
-            * (1.0 - (t2 + 1.0) / (4.0 * nu)
-                + (13.0 * t2 * t2 + 8.0 * t2 + 3.0) / (96.0 * nu * nu));
-        return normal_lccdf(z);
+    // Large-`nu`, small-`t^2 / nu` Hill (1970) Algorithm 395 transformation (exact to ~1e-15
+    // across `nu >= 1e5` and `t^2 / nu <= 1e-4`, where Lentz's incomplete-beta CF loses digits
+    // to `1 - x = t^2 / (nu + t^2)` cancellation). Outside `t^2 / nu <= 1e-4`, the exact
+    // log-space incomplete-beta path with Stirling's `lgamma` ratio is full precision (~1e-15)
+    // and meets Hill smoothly to `< 1e-13` at the boundary.
+    if nu >= 1e5 && abs_t < 1e150 {
+        let u = (abs_t / nu.sqrt()).powi(2);
+        if u <= 1e-4 {
+            let a = nu - 0.5;
+            let z = if u < 1e-200 { t * t } else { a * u.ln_1p() };
+            let mag = if nu < 1e150 {
+                let b = 48.0 * a * a;
+                let corr = ((((-0.4 * z - 3.3) * z - 24.0) * z - 85.5) / (0.8 * z * z + 100.0 + b)
+                    + z
+                    + 3.0)
+                    / b;
+                (1.0 + corr) * z.sqrt()
+            } else {
+                z.sqrt()
+            };
+            return normal_lccdf(if t > 0.0 { mag } else { -mag });
+        }
     }
     let a = 0.5 * nu;
     let b = 0.5;
@@ -923,6 +937,10 @@ mod student_t_lccdf_tests {
                 "nu=3 x={x} mu={mu} sigma={sigma}: got {got}, expected {expected}"
             );
         }
+    }
+
+    #[test]
+    fn student_t_lccdf_extreme_tails_and_asymptotic_continuity() {
         // Extreme upper tail (nu=1, t=1e200): exact Cauchy log(1 / (pi * 1e200)) ≈ -461.661748.
         let extreme_hi = student_t_lccdf(1e200, 1.0, 0.0, 1.0);
         let expected_hi = -200.0 * 10.0_f64.ln() - std::f64::consts::PI.ln();
@@ -954,5 +972,38 @@ mod student_t_lccdf_tests {
             huge_nu_large_t.is_finite() && huge_nu_large_t < 0.0,
             "huge nu large t: got {huge_nu_large_t}"
         );
+        // Astra R2 P1: (nu = 1e8, t = 9999.0) has t^2 / nu ≈ 1 so normal asymptotic is invalid;
+        // exact log-space incomplete-beta gives ≈ -34.652369e6 (NOT -39.2e6 from Cornish-Fisher).
+        let mid_ratio = student_t_lccdf(9999.0, 1e8, 0.0, 1.0);
+        let expected_exact = -34_652_368.810_660_92;
+        assert!(mid_ratio.is_finite(), "nu=1e8, t=9999: got {mid_ratio}");
+        assert!(
+            (mid_ratio - expected_exact).abs() < 1e-5 * expected_exact.abs(),
+            "nu=1e8, t=9999: got {mid_ratio}, expected {expected_exact}"
+        );
+        // Continuity across the `t^2 / nu = 1e-4` handover boundary between Hill (1970) and
+        // exact log-space incomplete beta at nu = 1e5, 1e8, 1e12 (both positive and negative t).
+        for nu in [1e5_f64, 1e8_f64, 1e12_f64] {
+            let t_cut = 1e-2 * nu.sqrt();
+            let eps = 1e-7 * t_cut;
+            let below = student_t_lccdf(t_cut - eps, nu, 0.0, 1.0);
+            let above = student_t_lccdf(t_cut + eps, nu, 0.0, 1.0);
+            let mid_below = student_t_lccdf(t_cut - 2.0 * eps, nu, 0.0, 1.0);
+            // Linear extrapolation from `t_cut - 2*eps` and `t_cut - eps` to `t_cut + eps`
+            // (a step of `2*eps` beyond `t_cut - eps`).
+            let extrapolated = 3.0 * below - 2.0 * mid_below;
+            assert!(
+                (above - extrapolated).abs() < 1e-10 * (1.0 + above.abs()),
+                "cutoff discontinuity at nu={nu:e}, t_cut={t_cut}: below={below:.15}, above={above:.15}, extrap={extrapolated:.15}"
+            );
+            let neg_below = student_t_lccdf(-(t_cut - eps), nu, 0.0, 1.0);
+            let neg_above = student_t_lccdf(-(t_cut + eps), nu, 0.0, 1.0);
+            let neg_mid = student_t_lccdf(-(t_cut - 2.0 * eps), nu, 0.0, 1.0);
+            let neg_extrap = 3.0 * neg_below - 2.0 * neg_mid;
+            assert!(
+                (neg_above - neg_extrap).abs() < 1e-10 * (1.0 + neg_above.abs()),
+                "negative cutoff discontinuity at nu={nu:e}, t_cut={t_cut}: below={neg_below:.15}, above={neg_above:.15}, extrap={neg_extrap:.15}"
+            );
+        }
     }
 }

@@ -2349,21 +2349,35 @@ pub fn qr_thin_ref(
             message: "qr_thin input contains non-finite values".into(),
         });
     }
-    let max_entry = a.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-    if max_entry == 0.0 {
-        return Err(Outcome::Fault {
-            site,
-            kind: FaultKind::DomainError,
-            message: "qr_thin requires a full-column-rank matrix".into(),
-        });
-    }
-    let rank_tol = 1e-13 * max_entry;
+    let vec_two_norm = |v: &[f64]| -> f64 {
+        let max_abs = v.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+        if max_abs == 0.0 {
+            0.0
+        } else {
+            max_abs
+                * v.iter()
+                    .map(|x| {
+                        let s = x / max_abs;
+                        s * s
+                    })
+                    .sum::<f64>()
+                    .sqrt()
+        }
+    };
     let mut q = vec![0.0; nrows * ncols];
     let mut r = vec![0.0; ncols * ncols];
     let mut col = vec![0.0; nrows];
     for j in 0..ncols {
         for i in 0..nrows {
             col[i] = a[i * ncols + j];
+        }
+        let col_norm = vec_two_norm(&col);
+        if col_norm == 0.0 || !col_norm.is_finite() {
+            return Err(Outcome::Fault {
+                site,
+                kind: FaultKind::DomainError,
+                message: "qr_thin requires a full-column-rank matrix".into(),
+            });
         }
         // Two passes of Modified Gram-Schmidt for full double-precision orthogonality.
         for _ in 0..2 {
@@ -2378,21 +2392,8 @@ pub fn qr_thin_ref(
                 }
             }
         }
-        let max_abs = col.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-        let norm = if max_abs == 0.0 {
-            0.0
-        } else {
-            max_abs
-                * col
-                    .iter()
-                    .map(|x| {
-                        let s = x / max_abs;
-                        s * s
-                    })
-                    .sum::<f64>()
-                    .sqrt()
-        };
-        if norm <= rank_tol {
+        let norm = vec_two_norm(&col);
+        if !norm.is_finite() || norm <= 1e-13 * col_norm {
             return Err(Outcome::Fault {
                 site,
                 kind: FaultKind::DomainError,
@@ -2537,6 +2538,28 @@ mod tests {
                     "expected ~ {expected_dominant:e} at u={u:e}, mu={mu:e}, got {val:e}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn qr_thin_ref_column_relative_rank_and_diag_scaled() {
+        let site = SourceSpan::SYNTHETIC;
+        // Full-rank differently-scaled orthogonal columns succeed with Q == I, R == diag(1, 1e-14).
+        let (q, r) = qr_thin_ref(2, 2, &[1.0, 0.0, 0.0, 1e-14], site)
+            .expect("diag(1, 1e-14) is full column rank");
+        assert_eq!(q, vec![1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(r, vec![1.0, 0.0, 0.0, 1e-14]);
+
+        // Rank-deficient matrices are rejected identically to `numenomics-core::dense`.
+        for rank_def in [
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [1.0, 2.0, 2.0, 4.0],
+        ] {
+            assert!(
+                qr_thin_ref(2, 2, &rank_def, site).is_err(),
+                "expected rank-deficient rejection for {rank_def:?}"
+            );
         }
     }
 }

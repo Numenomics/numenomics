@@ -262,6 +262,23 @@ fn implicit_ql<const FMA: bool>(d: &mut [f64], e: &mut [f64], v: &mut [f64]) -> 
     true
 }
 
+/// Overflow/underflow-safe Euclidean 2-norm of column `j` of a row-major `nrows x ncols` matrix.
+fn col_two_norm(a: &[f64], nrows: usize, ncols: usize, j: usize) -> f64 {
+    let mut max_abs = 0.0_f64;
+    for i in 0..nrows {
+        max_abs = max_abs.max(a[i * ncols + j].abs());
+    }
+    if max_abs == 0.0 {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0_f64;
+    for i in 0..nrows {
+        let s = a[i * ncols + j] / max_abs;
+        sum_sq += s * s;
+    }
+    max_abs * sum_sq.sqrt()
+}
+
 /// Applies a Householder reflection `I - beta * v * v'` to columns `k..ncols` of a row-major
 /// `nrows x ncols` matrix starting at row `k`.
 fn apply_householder_cols(mat: &mut [f64], ncols: usize, k: usize, v: &[f64], beta: f64) {
@@ -359,12 +376,8 @@ pub fn qr_thin_row_major(
     }
 
     // Extract upper-triangular `R` (`ncols x ncols`) and enforce canonical `R[j, j] > 0`.
-    // Reject rank-deficient matrices consistently (thin QR is only unique for full column rank).
-    let max_entry = a.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-    if max_entry == 0.0 {
-        return Err("qr_thin requires a full-column-rank matrix");
-    }
-    let rank_tol = 1e-13 * max_entry;
+    // Reject rank-deficient matrices via column-relative criterion (`|R[j, j]| <= 1e-13 * ||X[:,j]||_2`)
+    // so differently-scaled orthogonal full-rank columns (e.g. `diag(1, 1e-14)`) succeed cleanly.
     let mut r_thin = vec![0.0; ncols * ncols];
     for i in 0..ncols {
         for j in i..ncols {
@@ -372,7 +385,11 @@ pub fn qr_thin_row_major(
         }
     }
     for j in 0..ncols {
-        if r_thin[j * ncols + j].abs() <= rank_tol {
+        let col_norm = col_two_norm(a, nrows, ncols, j);
+        if col_norm == 0.0
+            || !col_norm.is_finite()
+            || r_thin[j * ncols + j].abs() <= 1e-13 * col_norm
+        {
             return Err("qr_thin requires a full-column-rank matrix");
         }
         if r_thin[j * ncols + j] < 0.0 {
