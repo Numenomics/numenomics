@@ -43,6 +43,9 @@ pub use loo::{
     power_scale_sensitivity, stacking_weights,
 };
 pub use sbc::{
-    JOINT_LOG_LIK_NAME, PosteriorSbcConfig, SBC_ABI_VERSION, SbcConfig, SbcMode, SbcQuantityResult,
-    SbcReport, SeqSbcPolicy, evaluate_sbc_ranks, run_posterior_sbc, run_sbc,
+    BayesFactorSbcConfig, BayesFactorSbcReport, BayesFactorSimDraw, JOINT_LOG_LIK_NAME,
+    PosteriorSbcConfig, ReliabilityBin, SBC_ABI_VERSION, SbcConfig, SbcMode, SbcQuantityResult,
+    SbcReport, SeqSbcPolicy, evaluate_bayes_factor_calibration, evaluate_sbc_ranks,
+    run_bayes_factor_sbc, run_bayes_factor_sbc_models, run_bayes_factor_sbc_with_models,
+    run_posterior_sbc, run_sbc,
 };

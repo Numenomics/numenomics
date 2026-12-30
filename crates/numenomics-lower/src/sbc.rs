@@ -6,7 +6,10 @@
 //!   ECDF uniformity test (`log_gamma`) and mandatory derived joint `log_lik` test
 //!   quantity;
 //! - **Primed-Prior SBC (Scholz, Fazio, Aguilar — arXiv:2408.06504)** optional
-//!   parameter rejection bounds during forward prior-predictive simulation.
+//!   parameter rejection bounds during forward prior-predictive simulation;
+//! - **Binary-prediction Bayes-factor SBC (Modrák, Stroppel & Bürkner — arXiv:2508.11814)**
+//!   for validating marginal likelihood (`log Z`) and Bayes-factor estimators via
+//!   posterior model probability calibration.
 
 use crate::cascade::{SampleConfig, sample_posterior};
 use crate::effects::{
@@ -16,17 +19,20 @@ use crate::effects::{
 use crate::replicate::{ReplicatedModel, SeqContinuedDim};
 use crate::target::check_prior;
 use numenomics_core::rng::{PhaseDomain, Substream};
+use numenomics_core::special::{erfc, gamma_q, sigmoid, softplus};
 use numenomics_model::{
     Atom, DimId, DimKind, Draw, Dtype, ExprId, ExprKind, FactorKind, FactorRole, Literal, MapOp,
-    Model, PotentialRole, Size, Support, VarDecl, VarKind,
+    Model, Outcome, PotentialRole, Size, Support, VarDecl, VarKind,
 };
-use numenomics_passes::{BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan};
+use numenomics_passes::{
+    BoundData, CompileOptions, CompiledPlan, ReducedPosterior, ReducedScratch, compile_plan,
+};
 use numenomics_ref::tensor::{compute_strides, unflatten};
 use numenomics_ref::{DataEnv, EvalContext, ParamEnv};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::LN_2;
+use std::f64::consts::{FRAC_1_SQRT_2, LN_2};
 use std::fmt::{self, Write as _};
 use std::time::Instant;
 
@@ -1776,6 +1782,1269 @@ fn resolve_dim_len(model: &Model, dim_id: DimId, dim_sizes: &BTreeMap<String, us
     }
 }
 
+// ---------------------------------------------------------------------------
+// Binary-prediction Bayes-factor calibration SBC (Modrák, Stroppel & Bürkner,
+// arXiv:2508.11814)
+// ---------------------------------------------------------------------------
+
+/// Configuration for binary-prediction Bayes-factor calibration SBC
+/// (Modrák, Stroppel & Bürkner, arXiv:2508.11814).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BayesFactorSbcConfig {
+    /// Number of simulated datasets `N` (default `500`).
+    pub n_sims: usize,
+    /// Prior model probability `pi_1 = P(M = 1)` in `(0, 1)` (default `0.5`).
+    pub prior_prob_m1: f64,
+    /// Root seed for deterministic `Philox-4x32-10` simulation streams (default `42`).
+    pub seed: u64,
+    /// Family-wise significance threshold `alpha` in `(0, 1)` for the combined
+    /// binary calibration check (`passed = adjusted_p_value >= alpha`, default `0.01`).
+    pub alpha: f64,
+    /// Target number of equal-count quantile bins for reliability-bin calibration
+    /// diagnostics (default `10`).
+    pub n_reliability_bins: usize,
+    /// Fixed pass-stack optimization level in `0..=6` used by [`run_bayes_factor_sbc_models`]
+    /// (default `6`).
+    pub optimize_level: u8,
+}
+
+impl Default for BayesFactorSbcConfig {
+    fn default() -> Self {
+        Self {
+            n_sims: 500,
+            prior_prob_m1: 0.5,
+            seed: 42,
+            alpha: 0.01,
+            n_reliability_bins: 10,
+            optimize_level: 6,
+        }
+    }
+}
+
+/// Per-simulation draw and marginal-likelihood estimate recorded by Bayes-factor SBC.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BayesFactorSimDraw {
+    /// True generating model indicator `M` (`false` = `M_0`, `true` = `M_1`).
+    pub true_model_is_m1: bool,
+    /// Estimated marginal log-likelihood `log Z_0(y)`.
+    pub log_z0: f64,
+    /// Estimated marginal log-likelihood `log Z_1(y)`.
+    pub log_z1: f64,
+    /// Estimated log Bayes factor `log Z_1(y) - log Z_0(y)`.
+    pub log_bf_10: f64,
+    /// Implied posterior probability `p_1(y) = sigmoid(logit(pi_1) + log_bf_10)`.
+    pub posterior_prob_m1: f64,
+}
+
+impl BayesFactorSimDraw {
+    /// Constructs a draw from separate marginal log-likelihood estimates `(log_z0, log_z1)`.
+    #[must_use]
+    pub fn from_log_z(
+        true_model_is_m1: bool,
+        log_z0: f64,
+        log_z1: f64,
+        prior_prob_m1: f64,
+    ) -> Self {
+        let log_bf_10 = log_z1 - log_z0;
+        let eta = prior_log_odds(prior_prob_m1) + log_bf_10;
+        Self {
+            true_model_is_m1,
+            log_z0,
+            log_z1,
+            log_bf_10,
+            posterior_prob_m1: sigmoid(eta),
+        }
+    }
+
+    /// Constructs a draw directly from an estimated log Bayes factor `log_bf_10`.
+    #[must_use]
+    pub fn from_log_bf(true_model_is_m1: bool, log_bf_10: f64, prior_prob_m1: f64) -> Self {
+        Self::from_log_z(true_model_is_m1, 0.0, log_bf_10, prior_prob_m1)
+    }
+}
+
+/// One quantile-stratified reliability bin of predicted posterior probabilities `p_1(y)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReliabilityBin {
+    /// Number of simulations in this bin.
+    pub count: usize,
+    /// Minimum predicted `p_1(y)` in this bin.
+    pub min_predicted: f64,
+    /// Maximum predicted `p_1(y)` in this bin.
+    pub max_predicted: f64,
+    /// Mean predicted `p_1(y)` in this bin.
+    pub mean_predicted: f64,
+    /// Empirical frequency of `M = 1` in this bin.
+    pub empirical_rate: f64,
+    /// Exact conditional null variance `sum_{i in bin} p_i (1 - p_i)`.
+    pub expected_var: f64,
+    /// Standardized residual `(sum (M_i - p_i)) / sqrt(expected_var)`.
+    pub z_score: f64,
+}
+
+/// Complete report returned by binary-prediction Bayes-factor calibration SBC
+/// (Modrák, Stroppel & Bürkner, arXiv:2508.11814).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BayesFactorSbcReport {
+    /// Name of model `M_0`.
+    pub model_0_name: String,
+    /// Name of model `M_1`.
+    pub model_1_name: String,
+    /// Prior probability `pi_1 = P(M = 1)`.
+    pub prior_prob_m1: f64,
+    /// Number of simulation replications requested.
+    pub n_sims: usize,
+    /// Number of completed simulations included in the calibration diagnostics.
+    pub n_completed: usize,
+    /// Number of simulations that failed during data generation or `log Z` evaluation.
+    pub n_failed_sims: usize,
+    /// Empirical fraction of simulations drawn from `M_1`.
+    pub empirical_m1_rate: f64,
+    /// Mean predicted posterior model probability `mean(p_1(y))`.
+    pub mean_predicted_m1: f64,
+    /// Calibration-in-the-large mean residual `mean(M - p_1(y))` (`0` under calibration).
+    pub mean_calibration_bias: f64,
+    /// Exact conditional null variance sum `V = sum_i p_i (1 - p_i)`.
+    ///
+    /// Directly governs statistical power for additive `log Z` shifts: a shift of `delta`
+    /// nats induces `E[|mean_calibration_z|] ~= |delta| * sqrt(V)`.
+    pub effective_variance_sum: f64,
+    /// Calibration-in-the-large score z-statistic `sum(M_i - p_i) / sqrt(V)`.
+    pub mean_calibration_z: f64,
+    /// Two-sided standard-normal p-value for `mean_calibration_z`.
+    pub mean_calibration_p: f64,
+    /// Spiegelhalter (1986) exact Brier-score calibration z-statistic.
+    pub spiegelhalter_z: f64,
+    /// Two-sided standard-normal p-value for `spiegelhalter_z`.
+    pub spiegelhalter_p: f64,
+    /// Cox (1958) logistic recalibration intercept `alpha_hat` (`0.0` under calibration;
+    /// estimates `-delta` when `log Z_1` is shifted by `+delta` nats).
+    pub calibration_intercept: f64,
+    /// Cox (1958) logistic recalibration slope `beta_hat` (`1.0` under calibration;
+    /// `< 1` indicates overconfidence, `> 1` indicates underconfidence).
+    pub calibration_slope: f64,
+    /// Cox joint likelihood-ratio statistic for `H_0: (alpha, beta) = (0, 1)`.
+    pub cox_lrt_stat: f64,
+    /// Upper-tail chi-squared p-value for `cox_lrt_stat`.
+    pub cox_lrt_p: f64,
+    /// `true` iff the standardized Cox logistic recalibration optimizer converged cleanly.
+    ///
+    /// When `false`, `cox_lrt_p` is excluded from the active Bonferroni family rather than
+    /// reporting a spurious `p = 1.0`.
+    pub cox_converged: bool,
+    /// Expected Calibration Error across quantile reliability bins.
+    pub ece: f64,
+    /// Quantile-bin Pearson chi-squared calibration statistic using exact conditional
+    /// variance `sum_{i in bin} p_i (1 - p_i)` per bin.
+    pub reliability_chi2: f64,
+    /// Effective degrees of freedom for `reliability_chi2` (active bins with positive variance).
+    pub reliability_df: usize,
+    /// Upper-tail chi-squared p-value for `reliability_chi2`.
+    pub reliability_p: f64,
+    /// Observed Brier score `mean((M_i - p_i)^2)`.
+    pub brier_score: f64,
+    /// Expected Brier score under calibration `mean(p_i (1 - p_i))`.
+    pub expected_brier_score: f64,
+    /// Observed binary log-loss (cross-entropy).
+    pub log_loss: f64,
+    /// Expected binary log-loss under calibration (mean binary entropy of `p_1(y)`).
+    pub expected_log_loss: f64,
+    /// Randomized-PIT SBC `log_gamma` statistic (Modrák et al. 2025 SBC equivalence bridge).
+    pub pit_log_gamma: f64,
+    /// Bonferroni-adjusted global calibration p-value across the active primary tests
+    /// (`mean_calibration_p`, `spiegelhalter_p`, `cox_lrt_p`, `reliability_p`).
+    pub adjusted_p_value: f64,
+    /// Family-wise significance level `alpha` used for `passed`.
+    pub alpha: f64,
+    /// Total wall-clock elapsed time in milliseconds.
+    pub elapsed_ms: u64,
+    /// `true` iff zero simulations failed and `adjusted_p_value >= alpha`.
+    pub passed: bool,
+    /// Quantile-stratified reliability bins.
+    pub reliability_bins: Vec<ReliabilityBin>,
+    /// Per-simulation draws and estimated marginal likelihoods.
+    pub draws: Vec<BayesFactorSimDraw>,
+}
+
+impl BayesFactorSbcReport {
+    /// Formats a crisp aligned text summary of Bayes-factor binary calibration diagnostics.
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        let status = if self.passed { "PASS" } else { "FAIL" };
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "Bayes-Factor SBC Report: {} vs {} [{status}]",
+            self.model_0_name, self.model_1_name
+        );
+        let _ = writeln!(
+            out,
+            "  Sims: {} completed / {} requested (failed {})  |  pi_1: {:.3}  |  V=sum p(1-p): {:.2}  |  Time: {} ms",
+            self.n_completed,
+            self.n_sims,
+            self.n_failed_sims,
+            self.prior_prob_m1,
+            self.effective_variance_sum,
+            self.elapsed_ms
+        );
+        let _ = writeln!(
+            out,
+            "  Mean cal: bias={:+.4}, z={:+.3}, p={:.4e}  |  Spiegelhalter: z={:+.3}, p={:.4e}",
+            self.mean_calibration_bias,
+            self.mean_calibration_z,
+            self.mean_calibration_p,
+            self.spiegelhalter_z,
+            self.spiegelhalter_p
+        );
+        let cox_note = if self.cox_converged {
+            ""
+        } else {
+            " [unconverged]"
+        };
+        let _ = writeln!(
+            out,
+            "  Cox recal: alpha={:+.4}, beta={:.4}, LRT={:.3}, p={:.4e}{cox_note}  |  Reliability: chi2={:.3} (df={}), p={:.4e}, ECE={:.4}",
+            self.calibration_intercept,
+            self.calibration_slope,
+            self.cox_lrt_stat,
+            self.cox_lrt_p,
+            self.reliability_chi2,
+            self.reliability_df,
+            self.reliability_p,
+            self.ece
+        );
+        let _ = writeln!(
+            out,
+            "  Brier: {:.4} (exp {:.4})  |  LogLoss: {:.4} (exp {:.4})  |  PIT log_gamma: {:.3}  |  adj_p: {:.4e} (alpha={:.4})",
+            self.brier_score,
+            self.expected_brier_score,
+            self.log_loss,
+            self.expected_log_loss,
+            self.pit_log_gamma,
+            self.adjusted_p_value,
+            self.alpha
+        );
+        out
+    }
+}
+
+/// Evaluates binary-prediction Bayes-factor calibration diagnostics on precomputed draws
+/// `(M_i, log Z_0(y_i), log Z_1(y_i))` (Modrák, Stroppel & Bürkner, arXiv:2508.11814).
+///
+/// Tests calibration of `M_i ~ Bernoulli(p_1(y_i))` where
+/// `p_1(y_i) = sigmoid(logit(pi_1) + log Z_1(y_i) - log Z_0(y_i))` using four complementary
+/// proper calibration diagnostics:
+/// 1. Calibration-in-the-large score z-test `sum(M_i - p_i) / sqrt(sum p_i (1 - p_i))`
+///    (optimal power for additive `log Z` shifts);
+/// 2. Spiegelhalter (1986) exact Brier-score z-test (detects over/under-confidence even
+///    when mean bias vanishes);
+/// 3. Cox (1958) logistic recalibration intercept/slope `(alpha, beta)` and joint LRT
+///    against `(0, 1)`;
+/// 4. Quantile-stratified reliability-bin chi-squared test using exact conditional bin
+///    variances `sum p_i (1 - p_i)` plus Expected Calibration Error (ECE).
+///
+/// Also computes the randomized-PIT SBC `log_gamma` statistic to bridge directly to
+/// [`evaluate_sbc_ranks`].
+///
+/// Validates that `log_z0`, `log_z1`, and `log_z1 - log_z0` are finite for every draw,
+/// and canonicalizes `log_bf_10 = log_z1 - log_z0` and
+/// `posterior_prob_m1 = sigmoid(logit(pi_1) + log_bf_10)` in all diagnostics and in
+/// `report.draws`.
+///
+/// In sparse/low-variance regimes (`sum p_i (1 - p_i) < 50.0` for the mean score test, or
+/// `< 25.0` for asymptotic Spiegelhalter, Cox LRT, and per-bin reliability chi-squared),
+/// replaces asymptotic tails with exact Poisson-Binomial / conditional null tails and gates
+/// unsupported asymptotic chi-squared tests out of the active Bonferroni family to preserve
+/// finite-sample FWER control.
+///
+/// # Errors
+/// Returns an error string if `cfg` is invalid, `draws` is empty, or any `log_z0`, `log_z1`,
+/// or `log_z1 - log_z0` is non-finite.
+#[allow(clippy::too_many_lines)]
+pub fn evaluate_bayes_factor_calibration(
+    model_0_name: &str,
+    model_1_name: &str,
+    draws: &[BayesFactorSimDraw],
+    cfg: &BayesFactorSbcConfig,
+) -> Result<BayesFactorSbcReport, String> {
+    const MIN_EXACT_MEAN_VAR: f64 = 50.0;
+    const MIN_ASYMPTOTIC_VAR: f64 = 25.0;
+
+    validate_bf_sbc_config(cfg)?;
+    if draws.is_empty() {
+        return Err("evaluate_bayes_factor_calibration requires at least one draw".to_owned());
+    }
+
+    let prior_lo = prior_log_odds(cfg.prior_prob_m1);
+    let n = draws.len();
+    #[allow(clippy::cast_precision_loss)]
+    let n_f = n as f64;
+
+    let mut canonical_draws = Vec::with_capacity(n);
+    let mut etas = Vec::with_capacity(n);
+    let mut probs = Vec::with_capacity(n);
+    let mut vars = Vec::with_capacity(n);
+    let mut k_obs = 0usize;
+    let mut min_prob = f64::INFINITY;
+    let mut max_prob = f64::NEG_INFINITY;
+    let mut sum_m = 0.0_f64;
+    let mut sum_p = 0.0_f64;
+    let mut sum_res = 0.0_f64;
+    let mut sum_var = 0.0_f64;
+    let mut spiegel_num = 0.0_f64;
+    let mut spiegel_var = 0.0_f64;
+    let mut spiegel_third = 0.0_f64;
+    let mut brier_sum = 0.0_f64;
+    let mut log_loss_sum = 0.0_f64;
+    let mut exp_log_loss_sum = 0.0_f64;
+
+    for (idx, d) in draws.iter().enumerate() {
+        if !(d.log_z0.is_finite() && d.log_z1.is_finite()) {
+            return Err(format!(
+                "draw {idx} has non-finite marginal log-likelihoods (log_z0={}, log_z1={})",
+                d.log_z0, d.log_z1
+            ));
+        }
+        let log_bf_10 = d.log_z1 - d.log_z0;
+        if !log_bf_10.is_finite() {
+            return Err(format!(
+                "draw {idx} has non-finite log_z1 - log_z0 ({log_bf_10})"
+            ));
+        }
+        let eta = prior_lo + log_bf_10;
+        if !eta.is_finite() {
+            return Err(format!(
+                "draw {idx} has non-finite posterior log-odds ({eta})"
+            ));
+        }
+        let p1 = sigmoid(eta);
+        let p0 = sigmoid(-eta);
+        let m = if d.true_model_is_m1 {
+            k_obs += 1;
+            1.0
+        } else {
+            0.0
+        };
+        let res = m - p1;
+        let var_i = p1 * p0;
+
+        canonical_draws.push(BayesFactorSimDraw {
+            true_model_is_m1: d.true_model_is_m1,
+            log_z0: d.log_z0,
+            log_z1: d.log_z1,
+            log_bf_10,
+            posterior_prob_m1: p1,
+        });
+        etas.push(eta);
+        probs.push(p1);
+        vars.push(var_i);
+        min_prob = min_prob.min(p1);
+        max_prob = max_prob.max(p1);
+        sum_m += m;
+        sum_p += p1;
+        sum_res += res;
+        sum_var += var_i;
+
+        let weight = 1.0 - 2.0 * p1;
+        let w2_var = weight * weight * var_i;
+        spiegel_num += res * weight;
+        spiegel_var += w2_var;
+        spiegel_third += weight.abs() * w2_var * (p1 * p1 + p0 * p0);
+
+        brier_sum += res * res;
+        let loss_i = if d.true_model_is_m1 {
+            softplus(-eta)
+        } else {
+            softplus(eta)
+        };
+        log_loss_sum += loss_i;
+        exp_log_loss_sum += p1 * softplus(-eta) + p0 * softplus(eta);
+    }
+
+    let (mean_calibration_z, mean_asym_p, mean_active) = standardized_normal_test(sum_res, sum_var);
+    let exact_mean_p = if mean_active && sum_var > 0.0 && sum_var < MIN_EXACT_MEAN_VAR {
+        Some(exact_poisson_binomial_two_sided_p(&probs, k_obs))
+    } else {
+        None
+    };
+    let mean_calibration_p = exact_mean_p.unwrap_or(mean_asym_p);
+
+    let (spiegelhalter_z, spiegel_asym_p, spiegelhalter_active) =
+        standardized_normal_test(spiegel_num, spiegel_var);
+    // Scale-invariant Berry-Esseen effective sample size `V_eff = V^3 / (sum E[|X_i|^3])^2`:
+    // invariant under rescaling `w_i = 1 - 2 p_i` (so `p = 0.5 + 1e-10` still has `V_eff = N`),
+    // while flagging sparse Bernoulli regimes (`p = 2e-4, N = 500` has `V_eff ~= 0.1 < 25.0`).
+    let spiegel_v_eff = if spiegel_var > 0.0 && spiegel_third > 0.0 {
+        let ratio = (spiegel_var * spiegel_var.sqrt()) / spiegel_third;
+        ratio * ratio
+    } else {
+        0.0
+    };
+    let constant_probs = max_prob - min_prob <= 1e-15;
+    let spiegelhalter_p = if spiegelhalter_active
+        && spiegel_var > 0.0
+        && (spiegel_v_eff < MIN_ASYMPTOTIC_VAR || (constant_probs && exact_mean_p.is_some()))
+    {
+        if constant_probs {
+            // Constant p_i: Spiegelhalter's statistic is a constant multiple of `sum(M - p)`,
+            // so its exact null tail equals the exact Poisson-Binomial tail.
+            exact_mean_p.unwrap_or_else(|| exact_poisson_binomial_two_sided_p(&probs, k_obs))
+        } else {
+            spiegelhalter_conditional_mc_p(&probs, spiegel_num.abs(), cfg.seed)
+        }
+    } else {
+        spiegel_asym_p
+    };
+
+    let (
+        calibration_intercept,
+        calibration_slope,
+        cox_lrt_stat,
+        cox_lrt_p,
+        cox_converged,
+        cox_defined,
+    ) = fit_cox_recalibration(&etas, &canonical_draws);
+    // Gate asymptotic chi-squared Cox LRT in low-variance regimes (`0 < sum_var < 25`),
+    // while keeping converged exact-zero-variance violations (`sum_var == 0` with `LRT > 0`) active.
+    let cox_active = cox_defined
+        && cox_converged
+        && (sum_var >= MIN_ASYMPTOTIC_VAR || (sum_var <= 0.0 && cox_lrt_stat > 0.0));
+
+    let (reliability_bins, ece, reliability_chi2, reliability_df, reliability_p) =
+        compute_reliability_bins(
+            &canonical_draws,
+            &probs,
+            &vars,
+            cfg.n_reliability_bins,
+            MIN_ASYMPTOTIC_VAR,
+        );
+
+    let pit_log_gamma = compute_binary_pit_log_gamma(&canonical_draws, &probs, cfg.seed);
+
+    let mut active_ps = Vec::with_capacity(4);
+    if mean_active {
+        active_ps.push(mean_calibration_p);
+    }
+    if spiegelhalter_active {
+        active_ps.push(spiegelhalter_p);
+    }
+    if cox_active {
+        active_ps.push(cox_lrt_p);
+    }
+    if reliability_df > 0 {
+        active_ps.push(reliability_p);
+    }
+    let adjusted_p_value = if active_ps.is_empty() {
+        1.0
+    } else {
+        let min_p = active_ps.iter().copied().fold(1.0_f64, f64::min);
+        #[allow(clippy::cast_precision_loss)]
+        (min_p * active_ps.len() as f64).min(1.0)
+    };
+
+    let passed = adjusted_p_value.is_finite() && adjusted_p_value >= cfg.alpha;
+
+    Ok(BayesFactorSbcReport {
+        model_0_name: model_0_name.to_owned(),
+        model_1_name: model_1_name.to_owned(),
+        prior_prob_m1: cfg.prior_prob_m1,
+        n_sims: n,
+        n_completed: n,
+        n_failed_sims: 0,
+        empirical_m1_rate: sum_m / n_f,
+        mean_predicted_m1: sum_p / n_f,
+        mean_calibration_bias: sum_res / n_f,
+        effective_variance_sum: sum_var,
+        mean_calibration_z,
+        mean_calibration_p,
+        spiegelhalter_z,
+        spiegelhalter_p,
+        calibration_intercept,
+        calibration_slope,
+        cox_lrt_stat,
+        cox_lrt_p,
+        cox_converged,
+        ece,
+        reliability_chi2,
+        reliability_df,
+        reliability_p,
+        brier_score: brier_sum / n_f,
+        expected_brier_score: sum_var / n_f,
+        log_loss: log_loss_sum / n_f,
+        expected_log_loss: exp_log_loss_sum / n_f,
+        pit_log_gamma,
+        adjusted_p_value,
+        alpha: cfg.alpha,
+        elapsed_ms: 0,
+        passed,
+        reliability_bins,
+        draws: canonical_draws,
+    })
+}
+
+/// Runs binary-prediction Bayes-factor calibration SBC (Modrák, Stroppel & Bürkner,
+/// arXiv:2508.11814) against a generic data generator and `(log Z_0, log Z_1)` estimator.
+///
+/// For each replication `i = 0..cfg.n_sims`:
+/// 1. Draws `M_i ~ Bernoulli(cfg.prior_prob_m1)` deterministically from `Philox-4x32-10`;
+/// 2. Simulates `y_i ~ p(y | M_i)` via `simulate_data(is_m1, &mut rng)`;
+/// 3. Evaluates `(log_z0, log_z1) = eval_log_z(&y_i)` and computes
+///    `p_1(y_i) = sigmoid(logit(pi_1) + log_z1 - log_z0)`;
+/// 4. Tests calibration of `M` against `p_1(y)` via [`evaluate_bayes_factor_calibration`].
+///
+/// # Errors
+/// Returns an error string if `cfg` is invalid or if every simulation replication fails.
+pub fn run_bayes_factor_sbc<Y, Sim, Eval>(
+    model_0_name: &str,
+    model_1_name: &str,
+    cfg: &BayesFactorSbcConfig,
+    mut simulate_data: Sim,
+    mut eval_log_z: Eval,
+) -> Result<BayesFactorSbcReport, String>
+where
+    Sim: FnMut(bool, &mut Substream) -> Result<Y, String>,
+    Eval: FnMut(&Y) -> Result<(f64, f64), String>,
+{
+    validate_bf_sbc_config(cfg)?;
+    let started = Instant::now();
+
+    let mut draws = Vec::with_capacity(cfg.n_sims);
+    let mut n_failed_sims = 0usize;
+    let mut last_error: Option<String> = None;
+
+    for sim_idx in 0..cfg.n_sims {
+        let mut sim_rng = Substream::new(cfg.seed, PhaseDomain::Resampling, 1, sim_idx as u64);
+        let is_m1 = sim_rng.uniform_f64_half_open() < cfg.prior_prob_m1;
+        let data_seed = sim_rng.next_u64();
+        let mut data_rng = Substream::new(data_seed, PhaseDomain::Production, 0, 0);
+
+        let y = match simulate_data(is_m1, &mut data_rng) {
+            Ok(data) => data,
+            Err(msg) => {
+                n_failed_sims += 1;
+                last_error = Some(format!("sim {sim_idx} data simulation failed: {msg}"));
+                continue;
+            }
+        };
+
+        let (log_z0, log_z1) = match eval_log_z(&y) {
+            Ok((z0, z1)) if z0.is_finite() && z1.is_finite() => (z0, z1),
+            Ok((z0, z1)) => {
+                n_failed_sims += 1;
+                last_error = Some(format!(
+                    "sim {sim_idx} returned non-finite marginal log-likelihoods ({z0}, {z1})"
+                ));
+                continue;
+            }
+            Err(msg) => {
+                n_failed_sims += 1;
+                last_error = Some(format!("sim {sim_idx} log Z evaluation failed: {msg}"));
+                continue;
+            }
+        };
+
+        draws.push(BayesFactorSimDraw::from_log_z(
+            is_m1,
+            log_z0,
+            log_z1,
+            cfg.prior_prob_m1,
+        ));
+    }
+
+    if draws.is_empty() {
+        let detail = last_error.unwrap_or_else(|| "unknown error".to_owned());
+        return Err(format!(
+            "all {} Bayes-factor SBC simulations failed: {detail}",
+            cfg.n_sims
+        ));
+    }
+
+    let mut report = evaluate_bayes_factor_calibration(model_0_name, model_1_name, &draws, cfg)?;
+    report.n_sims = cfg.n_sims;
+    report.n_failed_sims = n_failed_sims;
+    report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    report.passed = n_failed_sims == 0 && report.passed;
+    Ok(report)
+}
+
+/// Runs binary-prediction Bayes-factor calibration SBC using two Numenomics PPL models
+/// for forward prior-predictive simulation (`PriorPredictive`) paired with a caller-supplied
+/// `(log Z_0, log Z_1)` estimator (e.g., Pass 3/4 exact marginal, bridge sampling, or
+/// importance sampling).
+///
+/// # Errors
+/// Returns an error string if `cfg` is invalid, either model is not prior-simulable,
+/// or every simulation replication fails.
+pub fn run_bayes_factor_sbc_with_models<Eval>(
+    model_0: &Model,
+    model_1: &Model,
+    template_data: &BoundData,
+    cfg: &BayesFactorSbcConfig,
+    eval_log_z: Eval,
+) -> Result<BayesFactorSbcReport, String>
+where
+    Eval: FnMut(&BoundData) -> Result<(f64, f64), String>,
+{
+    validate_bf_sbc_config(cfg)?;
+    check_simulable(model_0, SbcMode::Prior)?;
+    check_simulable(model_1, SbcMode::Prior)?;
+
+    let template_ref = bound_to_ref_data(template_data);
+    run_bayes_factor_sbc(
+        &model_0.name,
+        &model_1.name,
+        cfg,
+        |is_m1, rng| {
+            let model = if is_m1 { model_1 } else { model_0 };
+            let seed = rng.next_u64();
+            let pp = PriorPredictive::sample_counted(model, &template_ref, seed)
+                .map_err(|msg| format!("prior predictive failed for `{}`: {msg}", model.name))?
+                .0;
+            let (sim_bound, _) = build_sim_data(model, template_data, &template_ref, &pp.y_sim);
+            Ok(sim_bound)
+        },
+        eval_log_z,
+    )
+}
+
+/// Zero-boilerplate binary-prediction Bayes-factor calibration SBC for two compiled
+/// Numenomics PPL models whose latent parameters are completely marginalized by the
+/// certified Pass 3/4 pass stack (`reduced_dim == 0`).
+///
+/// Compiles both models with certificates verified, simulates `y ~ p(y | M)` via
+/// `PriorPredictive`, evaluates exact certified marginal `log Z_0(y)` and `log Z_1(y)`
+/// through [`ReducedPosterior::eval_value`], and runs the full binary calibration check.
+///
+/// For models with surviving uneliminated parameters (`reduced_dim > 0`), call
+/// [`run_bayes_factor_sbc_with_models`] with an approximate `log Z` estimator.
+///
+/// # Errors
+/// Returns an error string if `cfg` is invalid, compilation or certificate verification
+/// fails, either model does not reduce to `reduced_dim == 0`, or every simulation fails.
+pub fn run_bayes_factor_sbc_models(
+    model_0: &Model,
+    model_1: &Model,
+    template_data: &BoundData,
+    cfg: &BayesFactorSbcConfig,
+) -> Result<BayesFactorSbcReport, String> {
+    validate_bf_sbc_config(cfg)?;
+    let options = CompileOptions {
+        optimize: cfg.optimize_level,
+        certified: true,
+        ..CompileOptions::default()
+    };
+    let plan_0 = compile_plan(model_0, options).map_err(|e| {
+        format!(
+            "Bayes-factor SBC compile_plan for `{}` failed: {e}",
+            model_0.name
+        )
+    })?;
+    let plan_1 = compile_plan(model_1, options).map_err(|e| {
+        format!(
+            "Bayes-factor SBC compile_plan for `{}` failed: {e}",
+            model_1.name
+        )
+    })?;
+    verify_plan_certificates(&plan_0)?;
+    verify_plan_certificates(&plan_1)?;
+
+    for (model, plan) in [(model_0, &plan_0), (model_1, &plan_1)] {
+        let reduced_dim = count_state_coords(
+            &plan.post_constrained.state_vars,
+            &plan.model,
+            &template_data.dim_sizes,
+        );
+        if reduced_dim != 0 {
+            return Err(format!(
+                "model `{}` has reduced_dim={reduced_dim} after Pass 3/4 (exact marginal log Z \
+                 requires reduced_dim == 0); use `run_bayes_factor_sbc_with_models` with a \
+                 log Z estimator instead",
+                model.name
+            ));
+        }
+    }
+
+    let mut scratch_0 = ReducedScratch::default();
+    let mut scratch_1 = ReducedScratch::default();
+    run_bayes_factor_sbc_with_models(model_0, model_1, template_data, cfg, |sim_bound| {
+        let z0 = eval_exact_marginal_log_z(&plan_0, sim_bound, &mut scratch_0)?;
+        let z1 = eval_exact_marginal_log_z(&plan_1, sim_bound, &mut scratch_1)?;
+        Ok((z0, z1))
+    })
+}
+
+fn eval_exact_marginal_log_z(
+    plan: &CompiledPlan,
+    data: &BoundData,
+    scratch: &mut ReducedScratch,
+) -> Result<f64, String> {
+    let posterior = ReducedPosterior::bind(plan.clone(), data).map_err(|e| {
+        format!(
+            "ReducedPosterior::bind failed for `{}`: {e}",
+            plan.model.name
+        )
+    })?;
+    match posterior.eval_value(&[], scratch) {
+        Outcome::Finite(v) => Ok(v),
+        Outcome::OutsideSupport => Err(format!(
+            "exact marginal log Z evaluated outside support for `{}`",
+            plan.model.name
+        )),
+        Outcome::Fault { kind, message, .. } => Err(format!(
+            "exact marginal log Z fault ({kind}) for `{}`: {message}",
+            plan.model.name
+        )),
+    }
+}
+
+fn validate_bf_sbc_config(cfg: &BayesFactorSbcConfig) -> Result<(), String> {
+    if cfg.n_sims == 0 {
+        return Err("BayesFactorSbcConfig requires n_sims >= 1".to_owned());
+    }
+    if !(cfg.prior_prob_m1.is_finite() && cfg.prior_prob_m1 > 0.0 && cfg.prior_prob_m1 < 1.0) {
+        return Err(format!(
+            "BayesFactorSbcConfig requires prior_prob_m1 strictly in (0, 1), got {}",
+            cfg.prior_prob_m1
+        ));
+    }
+    if !(cfg.alpha.is_finite() && cfg.alpha > 0.0 && cfg.alpha < 1.0) {
+        return Err(format!(
+            "BayesFactorSbcConfig requires alpha strictly in (0, 1), got {}",
+            cfg.alpha
+        ));
+    }
+    if cfg.n_reliability_bins == 0 {
+        return Err("BayesFactorSbcConfig requires n_reliability_bins >= 1".to_owned());
+    }
+    if cfg.optimize_level > 6 {
+        return Err(format!(
+            "BayesFactorSbcConfig optimize_level must be in 0..=6, got {}",
+            cfg.optimize_level
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+fn prior_log_odds(prior_prob_m1: f64) -> f64 {
+    prior_prob_m1.ln() - (1.0 - prior_prob_m1).ln()
+}
+
+/// Computes `(z, two_sided_p, is_active)` for a mean-zero sum `numerator` with exact
+/// conditional variance `variance`.
+///
+/// Only treats exact zero variance (`!(variance > 0.0) || !(variance.sqrt() > 0.0)`) as
+/// degenerate so small strictly positive variances (e.g. Spiegelhalter near `p = 0.5`)
+/// compute `z = numerator / sqrt(variance)` accurately without spurious `+/-inf`.
+fn standardized_normal_test(numerator: f64, variance: f64) -> (f64, f64, bool) {
+    let sd = if variance > 0.0 { variance.sqrt() } else { 0.0 };
+    if sd > 0.0 && sd.is_finite() {
+        let z = numerator / sd;
+        let p = erfc(z.abs() * FRAC_1_SQRT_2).clamp(0.0, 1.0);
+        (z, p, true)
+    } else if numerator.abs() > 0.0 {
+        (numerator.signum() * f64::INFINITY, 0.0, true)
+    } else {
+        (0.0, 1.0, false)
+    }
+}
+
+/// Exact two-sided p-value `min(1, 2 * min(P(K <= k_obs), P(K >= k_obs)))` for
+/// `K = sum_i Bernoulli(probs[i])` via sliding-window Poisson-Binomial DP.
+fn exact_poisson_binomial_two_sided_p(probs: &[f64], k_obs: usize) -> f64 {
+    const PRUNE_TOL: f64 = 1e-300;
+    let mut offset = 0usize;
+    let mut pmf = vec![1.0_f64];
+
+    for &p1 in probs {
+        let p = p1.clamp(0.0, 1.0);
+        if p <= 0.0 {
+            continue;
+        }
+        if p >= 1.0 {
+            offset += 1;
+            continue;
+        }
+        let q = 1.0 - p;
+        pmf.push(0.0);
+        for idx in (1..pmf.len()).rev() {
+            pmf[idx] = pmf[idx] * q + pmf[idx - 1] * p;
+        }
+        pmf[0] *= q;
+
+        while pmf.len() > 1 && pmf[0] < PRUNE_TOL {
+            pmf.remove(0);
+            offset += 1;
+        }
+        while pmf.len() > 1 && *pmf.last().unwrap_or(&1.0) < PRUNE_TOL {
+            pmf.pop();
+        }
+    }
+
+    let mut lower = 0.0_f64;
+    let mut upper = 0.0_f64;
+    for (idx, &prob) in pmf.iter().enumerate() {
+        let k = offset + idx;
+        if k <= k_obs {
+            lower += prob;
+        }
+        if k >= k_obs {
+            upper += prob;
+        }
+    }
+    (2.0 * lower.min(upper)).clamp(0.0, 1.0)
+}
+
+/// Exact Phipson-Smyth conditional Monte Carlo two-sided p-value for Spiegelhalter's
+/// statistic `T = sum_i (M_i - p_i)(1 - 2 p_i)` in sparse low-effective-variance regimes.
+fn spiegelhalter_conditional_mc_p(probs: &[f64], obs_abs_stat: f64, seed: u64) -> f64 {
+    const N_MC: usize = 2_000;
+    let mut rng = Substream::new(seed, PhaseDomain::Production, 3, 0);
+    let tol = 1e-12 * obs_abs_stat.max(1.0);
+    let mut ge_count = 0usize;
+    for _ in 0..N_MC {
+        let mut stat = 0.0_f64;
+        for &p1 in probs {
+            let m = if rng.uniform_f64_half_open() < p1 {
+                1.0
+            } else {
+                0.0
+            };
+            stat += (m - p1) * (1.0 - 2.0 * p1);
+        }
+        if stat.abs() >= obs_abs_stat - tol {
+            ge_count += 1;
+        }
+    }
+    #[allow(clippy::cast_precision_loss)]
+    ((ge_count + 1) as f64 / (N_MC + 1) as f64).clamp(0.0, 1.0)
+}
+
+/// Fits Cox (1958) logistic recalibration `logit P(M=1 | eta) = alpha + beta * eta` in
+/// standardized coordinates `z_i = (eta_i - mean_eta) / scale` (`|z_i| <= 1`) via damped
+/// Newton-Raphson with trust-region step cap and monotone backtracking ascent.
+///
+/// Compares the null `(0, 1)` against the intercept-only model `(logit(mean(M)), 0)` for
+/// initialization so optimization never stalls on extreme logits and never finishes worse
+/// than the intercept-only model.
+///
+/// Returns `(alpha_hat, beta_hat, lrt_stat, lrt_p, converged, is_defined)`.
+#[allow(clippy::too_many_lines)]
+fn fit_cox_recalibration(
+    etas: &[f64],
+    draws: &[BayesFactorSimDraw],
+) -> (f64, f64, f64, f64, bool, bool) {
+    let n_draws = draws.len();
+    if n_draws == 0 {
+        return (0.0, 1.0, 0.0, 1.0, false, false);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let n_f = n_draws as f64;
+    let mean_eta = etas.iter().sum::<f64>() / n_f;
+    let max_abs_dev = etas
+        .iter()
+        .map(|&e| (e - mean_eta).abs())
+        .fold(0.0_f64, f64::max);
+
+    let log_lik_raw = |alpha: f64, beta: f64| -> f64 {
+        let mut ll = 0.0_f64;
+        for (&eta, draw) in etas.iter().zip(draws) {
+            let lin_pred = alpha + beta * eta;
+            ll -= if draw.true_model_is_m1 {
+                softplus(-lin_pred)
+            } else {
+                softplus(lin_pred)
+            };
+        }
+        ll
+    };
+
+    let ll_null = log_lik_raw(0.0, 1.0);
+    let sum_m = draws.iter().filter(|d| d.true_model_is_m1).count();
+
+    // Constant-predictor edge case (e.g. identical models with log_bf == 0): check directly
+    // against `first_eta` so 1-ULP rounding in `sum(etas) / N` (e.g. N = 500, p = 0.25) never
+    // tricks a constant predictor into a 2-df fit.
+    let first_eta = etas[0];
+    let is_constant = etas.iter().all(|&e| (e - first_eta).abs() <= 0.0) || max_abs_dev <= 0.0;
+    if is_constant {
+        let (alpha_hat, ll_mle) = if sum_m == 0 {
+            (-40.0 - first_eta, 0.0)
+        } else if sum_m == n_draws {
+            (40.0 - first_eta, 0.0)
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            let emp = sum_m as f64 / n_f;
+            let a_hat = emp.ln() - (1.0 - emp).ln() - first_eta;
+            (a_hat, log_lik_raw(a_hat, 1.0))
+        };
+        let lrt = (2.0 * (ll_mle - ll_null)).max(0.0);
+        let p_val = gamma_q(0.5, 0.5 * lrt).clamp(0.0, 1.0);
+        return (alpha_hat, 1.0, lrt, p_val, true, true);
+    }
+
+    // Standardize `z_i = (eta_i - mean_eta) / max_abs_dev` so `|z_i| <= 1` and the Hessian
+    // is scale-invariant for both extreme (`+/-1000`) and tiny (`+/-1e-8`) predictors.
+    let scale = max_abs_dev;
+    let zs: Vec<f64> = etas.iter().map(|&e| (e - mean_eta) / scale).collect();
+    let log_lik_std = |a_std: f64, b_std: f64| -> f64 {
+        let mut ll = 0.0_f64;
+        for (&z_i, draw) in zs.iter().zip(draws) {
+            let lin_pred = a_std + b_std * z_i;
+            ll -= if draw.true_model_is_m1 {
+                softplus(-lin_pred)
+            } else {
+                softplus(lin_pred)
+            };
+        }
+        ll
+    };
+
+    // Intercept-only baseline `(logit(emp), 0)` in standardized coordinates.
+    let a_int = if sum_m == 0 {
+        -35.0
+    } else if sum_m == n_draws {
+        35.0
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let emp = sum_m as f64 / n_f;
+        emp.ln() - (1.0 - emp).ln()
+    };
+    let ll_int = log_lik_std(a_int, 0.0);
+
+    // Start from whichever of null `(mean_eta, scale)` or intercept-only `(a_int, 0)` has
+    // higher log-likelihood so optimization never starts trapped in a flat saturated region.
+    let (mut a_std, mut b_std, mut ll_curr) = if ll_int > ll_null {
+        (a_int, 0.0, ll_int)
+    } else {
+        (mean_eta, scale, ll_null)
+    };
+
+    let grad_tol = 1e-7 * n_f.max(1.0);
+    let mut converged = false;
+
+    for _ in 0..80 {
+        let mut g0 = 0.0_f64;
+        let mut g1 = 0.0_f64;
+        let mut h00 = 0.0_f64;
+        let mut h01 = 0.0_f64;
+        let mut h11 = 0.0_f64;
+
+        for (&z_i, draw) in zs.iter().zip(draws) {
+            let lin_pred = a_std + b_std * z_i;
+            let q1 = sigmoid(lin_pred);
+            let q0 = sigmoid(-lin_pred);
+            let obs = if draw.true_model_is_m1 { 1.0 } else { 0.0 };
+            let resid = obs - q1;
+            let weight = q1 * q0;
+            g0 += resid;
+            g1 += resid * z_i;
+            h00 += weight;
+            h01 += weight * z_i;
+            h11 += weight * z_i * z_i;
+        }
+
+        let grad_inf = g0.abs().max(g1.abs());
+        if grad_inf <= grad_tol || ll_curr >= -1e-12 {
+            converged = true;
+            break;
+        }
+
+        // Solve `(H + ridge * I) delta = g` with Levenberg-Marquardt damping for stability.
+        let mut step_dir: Option<(f64, f64)> = None;
+        for ridge in [0.0_f64, 1e-12, 1e-9, 1e-6, 1e-3, 1.0] {
+            let d00 = h00 + ridge;
+            let d11 = h11 + ridge;
+            let det = d00 * d11 - h01 * h01;
+            if det <= 1e-24 {
+                continue;
+            }
+            let mut da = (d11 * g0 - h01 * g1) / det;
+            let mut db = (-h01 * g0 + d00 * g1) / det;
+            if !(da.is_finite() && db.is_finite()) {
+                continue;
+            }
+            // Trust-region cap on a single standardized step (no artificial box clamp on `(a, b)`).
+            let max_step = da.abs().max(db.abs());
+            if max_step > 20.0 {
+                let shrink = 20.0 / max_step;
+                da *= shrink;
+                db *= shrink;
+            }
+            if g0 * da + g1 * db > 0.0 {
+                step_dir = Some((da, db));
+                break;
+            }
+        }
+        let Some((da, db)) = step_dir else {
+            break;
+        };
+
+        let mut step = 1.0_f64;
+        let mut improved = false;
+        for _ in 0..30 {
+            let next_a = a_std + step * da;
+            let next_b = b_std + step * db;
+            let ll_next = log_lik_std(next_a, next_b);
+            if ll_next.is_finite() && ll_next >= ll_curr - 1e-14 {
+                a_std = next_a;
+                b_std = next_b;
+                ll_curr = ll_next;
+                improved = true;
+                break;
+            }
+            step *= 0.5;
+        }
+        if !improved {
+            break;
+        }
+        if (step * da.abs()).max(step * db.abs()) < 1e-10 {
+            converged = grad_inf <= 1e-4 * n_f.max(1.0) || ll_curr >= -1e-10;
+            break;
+        }
+    }
+
+    // Guarantee we never finish worse than the intercept-only model or null.
+    if ll_int > ll_curr {
+        a_std = a_int;
+        b_std = 0.0;
+        ll_curr = ll_int;
+    }
+
+    if !(a_std.is_finite() && b_std.is_finite() && ll_curr.is_finite()) {
+        return (0.0, 1.0, 0.0, 1.0, false, true);
+    }
+
+    let raw_beta = b_std / scale;
+    let beta_hat = if raw_beta.is_finite() {
+        raw_beta
+    } else {
+        raw_beta.signum() * f64::MAX
+    };
+    let raw_alpha = a_std - beta_hat * mean_eta;
+    let alpha_hat = if raw_alpha.is_finite() {
+        raw_alpha
+    } else {
+        raw_alpha.signum() * f64::MAX
+    };
+
+    let lrt = (2.0 * (ll_curr - ll_null)).max(0.0);
+    let p_val = gamma_q(1.0, 0.5 * lrt).clamp(0.0, 1.0);
+    (alpha_hat, beta_hat, lrt, p_val, converged, true)
+}
+
+fn merge_sparse_bin_ranges(
+    ranges: &mut Vec<(usize, usize)>,
+    order: &[usize],
+    vars: &[f64],
+    min_bin_var: f64,
+) {
+    let mut range_vars: Vec<f64> = ranges
+        .iter()
+        .map(|&(s, e)| order[s..e].iter().map(|&idx| vars[idx]).sum::<f64>())
+        .collect();
+    while ranges.len() > 1 {
+        let Some((min_idx, &min_v)) = range_vars
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(b.1))
+        else {
+            break;
+        };
+        if min_v >= min_bin_var {
+            break;
+        }
+        let merge_left = if min_idx == 0 {
+            false
+        } else if min_idx + 1 == ranges.len() {
+            true
+        } else {
+            range_vars[min_idx - 1] <= range_vars[min_idx + 1]
+        };
+        if merge_left {
+            ranges[min_idx - 1].1 = ranges[min_idx].1;
+            range_vars[min_idx - 1] += range_vars[min_idx];
+            ranges.remove(min_idx);
+            range_vars.remove(min_idx);
+        } else {
+            ranges[min_idx].1 = ranges[min_idx + 1].1;
+            range_vars[min_idx] += range_vars[min_idx + 1];
+            ranges.remove(min_idx + 1);
+            range_vars.remove(min_idx + 1);
+        }
+    }
+}
+
+/// Groups identical predicted probabilities into atomic runs and packs them into up to
+/// `n_bins` quantile ranges without ever splitting tied probabilities across bins.
+fn pack_tie_preserving_quantile_ranges(
+    order: &[usize],
+    probs: &[f64],
+    n_bins: usize,
+) -> Vec<(usize, usize)> {
+    let n = order.len();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut run_start = 0usize;
+    while run_start < n {
+        let p_bits = probs[order[run_start]].to_bits();
+        let mut run_end = run_start + 1;
+        while run_end < n && probs[order[run_end]].to_bits() == p_bits {
+            run_end += 1;
+        }
+        runs.push((run_start, run_end));
+        run_start = run_end;
+    }
+
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(n_bins.min(runs.len()));
+    let mut cur_start = 0usize;
+    let mut cur_end = 0usize;
+    let mut target_idx = 1usize;
+    for (r_start, r_end) in runs {
+        if cur_end == cur_start {
+            cur_start = r_start;
+        }
+        cur_end = r_end;
+        let target_end = (target_idx * n) / n_bins;
+        if cur_end >= target_end && target_idx < n_bins {
+            ranges.push((cur_start, cur_end));
+            cur_start = cur_end;
+            while target_idx < n_bins && (target_idx * n) / n_bins <= cur_end {
+                target_idx += 1;
+            }
+        }
+    }
+    if cur_end > cur_start {
+        ranges.push((cur_start, cur_end));
+    }
+    ranges
+}
+
+fn compute_reliability_bins(
+    draws: &[BayesFactorSimDraw],
+    probs: &[f64],
+    vars: &[f64],
+    target_bins: usize,
+    min_bin_var: f64,
+) -> (Vec<ReliabilityBin>, f64, f64, usize, f64) {
+    let n = draws.len();
+    let max_bins = (n / 10).max(1);
+    let n_bins = target_bins.clamp(1, max_bins);
+
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| probs[a].total_cmp(&probs[b]).then_with(|| a.cmp(&b)));
+
+    let mut ranges = pack_tie_preserving_quantile_ranges(&order, probs, n_bins);
+
+    let total_var: f64 = vars.iter().sum();
+
+    // When overall variance supports at least one asymptotic bin (`total_var >= min_bin_var`),
+    // merge contiguous under-supported bins into their lower-variance neighbor so every bin
+    // entering the asymptotic chi-squared test satisfies Cochran's `expected_var >= min_bin_var`.
+    if total_var >= min_bin_var {
+        merge_sparse_bin_ranges(&mut ranges, &order, vars, min_bin_var);
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    let n_f = n as f64;
+    let mut bins = Vec::with_capacity(ranges.len());
+    let mut ece = 0.0_f64;
+    let mut chi2 = 0.0_f64;
+    let mut active_df = 0usize;
+
+    for (start, end) in ranges {
+        let slice = &order[start..end];
+        let count = slice.len();
+        #[allow(clippy::cast_precision_loss)]
+        let count_f = count as f64;
+
+        let min_predicted = probs[slice[0]];
+        let max_predicted = probs[slice[count - 1]];
+        let mut sum_p = 0.0_f64;
+        let mut sum_m = 0.0_f64;
+        let mut expected_var = 0.0_f64;
+
+        for &idx in slice {
+            let p1 = probs[idx];
+            let m = if draws[idx].true_model_is_m1 {
+                1.0
+            } else {
+                0.0
+            };
+            sum_p += p1;
+            sum_m += m;
+            expected_var += vars[idx];
+        }
+
+        let mean_predicted = sum_p / count_f;
+        let empirical_rate = sum_m / count_f;
+        ece += (count_f / n_f) * (empirical_rate - mean_predicted).abs();
+
+        let sum_res = sum_m - sum_p;
+        let sd = if expected_var > 0.0 {
+            expected_var.sqrt()
+        } else {
+            0.0
+        };
+        let z_score = if sd > 0.0 && sd.is_finite() {
+            let z = sum_res / sd;
+            if expected_var >= min_bin_var {
+                chi2 += z * z;
+                active_df += 1;
+            }
+            z
+        } else if sum_res.abs() > 0.0 {
+            chi2 = f64::INFINITY;
+            active_df += 1;
+            sum_res.signum() * f64::INFINITY
+        } else {
+            0.0
+        };
+
+        bins.push(ReliabilityBin {
+            count,
+            min_predicted,
+            max_predicted,
+            mean_predicted,
+            empirical_rate,
+            expected_var,
+            z_score,
+        });
+    }
+
+    let reliability_p = if active_df == 0 {
+        1.0
+    } else if !chi2.is_finite() {
+        0.0
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        gamma_q(0.5 * active_df as f64, 0.5 * chi2).clamp(0.0, 1.0)
+    };
+
+    (bins, ece, chi2, active_df, reliability_p)
+}
+
+/// Randomized-PIT SBC `log_gamma` for binary predictions `M_i ~ Bernoulli(p_i)`
+/// (Modrák, Stroppel & Bürkner, arXiv:2508.11814).
+fn compute_binary_pit_log_gamma(draws: &[BayesFactorSimDraw], probs: &[f64], seed: u64) -> f64 {
+    const PIT_MAX_RANK: usize = 100;
+    let mut rng = Substream::new(seed, PhaseDomain::Production, 2, 0);
+    #[allow(clippy::cast_precision_loss)]
+    let scale = (PIT_MAX_RANK + 1) as f64;
+    let mut ranks = Vec::with_capacity(draws.len());
+    for (d, &p1) in draws.iter().zip(probs) {
+        let u_tie = rng.uniform_f64_half_open();
+        let pit = if d.true_model_is_m1 {
+            (1.0 - p1) + u_tie * p1
+        } else {
+            u_tie * (1.0 - p1)
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let rank = (pit.clamp(0.0, 1.0) * scale).floor() as usize;
+        ranks.push(rank.min(PIT_MAX_RANK));
+    }
+    evaluate_sbc_ranks("model_indicator_pit", &ranks, PIT_MAX_RANK, -6.0).log_gamma
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1835,6 +3104,489 @@ model pass1_and_4[G](y: real[G], z: real) {
         assert_eq!(
             verify_plan_certificates(&plan2).expect("replay composed"),
             2
+        );
+    }
+
+    #[test]
+    fn bayes_factor_sbc_rejects_invalid_config_and_inputs() {
+        let base = BayesFactorSbcConfig::default();
+        let draw = BayesFactorSimDraw::from_log_bf(true, 0.25, 0.5);
+
+        let bad_configs = [
+            BayesFactorSbcConfig {
+                n_sims: 0,
+                ..base.clone()
+            },
+            BayesFactorSbcConfig {
+                prior_prob_m1: 0.0,
+                ..base.clone()
+            },
+            BayesFactorSbcConfig {
+                prior_prob_m1: 1.0,
+                ..base.clone()
+            },
+            BayesFactorSbcConfig {
+                prior_prob_m1: f64::NAN,
+                ..base.clone()
+            },
+            BayesFactorSbcConfig {
+                alpha: 0.0,
+                ..base.clone()
+            },
+            BayesFactorSbcConfig {
+                alpha: 1.0,
+                ..base.clone()
+            },
+            BayesFactorSbcConfig {
+                n_reliability_bins: 0,
+                ..base.clone()
+            },
+            BayesFactorSbcConfig {
+                optimize_level: 7,
+                ..base.clone()
+            },
+        ];
+        for cfg in &bad_configs {
+            assert!(
+                evaluate_bayes_factor_calibration("m0", "m1", &[draw], cfg).is_err(),
+                "expected invalid config to error: {cfg:?}"
+            );
+        }
+        assert!(evaluate_bayes_factor_calibration("m0", "m1", &[], &base).is_err());
+
+        let nan_draw = BayesFactorSimDraw::from_log_bf(false, f64::NAN, 0.5);
+        assert!(evaluate_bayes_factor_calibration("m0", "m1", &[nan_draw], &base).is_err());
+    }
+
+    #[test]
+    fn bayes_factor_sbc_handles_constant_and_extreme_logits() {
+        let cfg = BayesFactorSbcConfig {
+            n_sims: 200,
+            seed: 17,
+            ..BayesFactorSbcConfig::default()
+        };
+        // Identical models: log_bf_10 == 0 everywhere, constant p1 = 0.5.
+        let report_const = run_bayes_factor_sbc(
+            "same_0",
+            "same_1",
+            &cfg,
+            |_is_m1, _rng| Ok(()),
+            |()| Ok((0.0, 0.0)),
+        )
+        .expect("identical models should evaluate cleanly");
+        assert!(report_const.passed, "{}", report_const.to_text());
+        assert!(report_const.calibration_slope.is_finite());
+        assert!(report_const.cox_lrt_stat.is_finite());
+        assert!(report_const.log_loss.is_finite());
+        assert!(report_const.expected_log_loss.is_finite());
+
+        // Extreme completely separable logits (+/- 1000) must stay finite without NaN.
+        let report_sep = run_bayes_factor_sbc(
+            "sep_0",
+            "sep_1",
+            &cfg,
+            |is_m1, _rng| Ok(is_m1),
+            |&is_m1| Ok(if is_m1 { (0.0, 1000.0) } else { (1000.0, 0.0) }),
+        )
+        .expect("separable models should evaluate cleanly");
+        assert!(report_sep.passed, "{}", report_sep.to_text());
+        assert!(report_sep.log_loss < 1e-12);
+        assert!(report_sep.brier_score < 1e-12);
+    }
+
+    #[test]
+    fn bayes_factor_sbc_detects_zero_mean_overconfidence_and_underconfidence() {
+        // M0: y ~ N(-0.7, 1), M1: y ~ N(+0.7, 1) -> exact log BF_10 = 1.4 * y (symmetric around 0).
+        let cfg = BayesFactorSbcConfig {
+            n_sims: 500,
+            seed: 123,
+            ..BayesFactorSbcConfig::default()
+        };
+        let sim = |is_m1: bool, rng: &mut Substream| -> Result<f64, String> {
+            let mu = if is_m1 { 0.7 } else { -0.7 };
+            Ok(mu + rng.normal_f64())
+        };
+
+        // True scale = 1.0 passes.
+        let exact = run_bayes_factor_sbc("m0", "m1", &cfg, sim, |&y| Ok((0.0, 1.4 * y)))
+            .expect("exact symmetric normal");
+        assert!(exact.passed, "{}", exact.to_text());
+
+        // Overconfident (2.5x log BF): zero mean bias, yet Spiegelhalter & Cox strongly reject!
+        let over = run_bayes_factor_sbc("m0", "m1", &cfg, sim, |&y| Ok((0.0, 2.5 * 1.4 * y)))
+            .expect("overconfident");
+        assert!(!over.passed, "overconfident must fail:\n{}", over.to_text());
+        assert!(
+            over.spiegelhalter_z > 3.5 && over.spiegelhalter_p < 1e-3,
+            "expected positive Spiegelhalter z for overconfidence:\n{}",
+            over.to_text()
+        );
+        assert!(
+            over.calibration_slope < 0.6,
+            "expected calibration_slope < 0.6, got {}",
+            over.calibration_slope
+        );
+
+        // Underconfident (0.25x log BF): zero mean bias, yet Spiegelhalter & Cox strongly reject!
+        let under = run_bayes_factor_sbc("m0", "m1", &cfg, sim, |&y| Ok((0.0, 0.25 * 1.4 * y)))
+            .expect("underconfident");
+        assert!(
+            !under.passed,
+            "underconfident must fail:\n{}",
+            under.to_text()
+        );
+        assert!(
+            under.spiegelhalter_z < -3.5 && under.spiegelhalter_p < 1e-3,
+            "expected negative Spiegelhalter z for underconfidence:\n{}",
+            under.to_text()
+        );
+        assert!(
+            under.calibration_slope > 2.0,
+            "expected calibration_slope > 2.0, got {}",
+            under.calibration_slope
+        );
+
+        // Determinism and serde round-trip.
+        let exact_again = run_bayes_factor_sbc("m0", "m1", &cfg, sim, |&y| Ok((0.0, 1.4 * y)))
+            .expect("repeat exact");
+        assert_eq!(exact.draws, exact_again.draws);
+        assert_eq!(exact.mean_calibration_z, exact_again.mean_calibration_z);
+        assert_eq!(exact.adjusted_p_value, exact_again.adjusted_p_value);
+        let json = serde_json::to_string(&exact).expect("serialize report");
+        let parsed: BayesFactorSbcReport = serde_json::from_str(&json).expect("deserialize report");
+        assert_eq!(exact, parsed);
+    }
+
+    #[test]
+    fn bayes_factor_sbc_p1_small_positive_spiegelhalter_variance_is_not_infinite() {
+        // Astra R1 P1 #1 counterexample: p = 0.5000000001, N = 500, 251 successes.
+        // True Spiegelhalter variance is ~5e-18 (> 0), numerator ~ -2e-10, true z ~ -0.08944.
+        let p_target = 0.500_000_000_1_f64;
+        let log_bf = p_target.ln() - (1.0 - p_target).ln();
+        let draws: Vec<BayesFactorSimDraw> = (0..500)
+            .map(|i| BayesFactorSimDraw::from_log_bf(i < 251, log_bf, 0.5))
+            .collect();
+        let cfg = BayesFactorSbcConfig {
+            n_sims: 500,
+            prior_prob_m1: 0.5,
+            alpha: 0.01,
+            ..BayesFactorSbcConfig::default()
+        };
+        let report = evaluate_bayes_factor_calibration("m0", "m1", &draws, &cfg)
+            .expect("small positive Spiegelhalter variance");
+        assert!(
+            report.spiegelhalter_z.is_finite() && (report.spiegelhalter_z - (-0.0894)).abs() < 0.01,
+            "expected spiegelhalter_z ~= -0.0894, got {}:\n{}",
+            report.spiegelhalter_z,
+            report.to_text()
+        );
+        assert!(
+            report.spiegelhalter_p > 0.9,
+            "expected spiegelhalter_p > 0.9, got {}:\n{}",
+            report.spiegelhalter_p,
+            report.to_text()
+        );
+        assert!(report.passed, "{}", report.to_text());
+    }
+
+    #[test]
+    fn bayes_factor_sbc_p1_sparse_regime_preserves_fwer() {
+        // Astra R1 P1 #2 counterexample: N = 500, identical models, prior = 0.0002, 1 success.
+        // Expected successes = 0.1; 1 success occurs 9.05% of the time under exact calibration
+        // and must NOT falsely reject at alpha = 0.01.
+        let cfg = BayesFactorSbcConfig {
+            n_sims: 500,
+            prior_prob_m1: 0.0002,
+            seed: 42,
+            alpha: 0.01,
+            n_reliability_bins: 10,
+            optimize_level: 6,
+        };
+        let draws: Vec<BayesFactorSimDraw> = (0..500)
+            .map(|i| BayesFactorSimDraw::from_log_z(i == 0, 0.0, 0.0, cfg.prior_prob_m1))
+            .collect();
+        let single = evaluate_bayes_factor_calibration("same_0", "same_1", &draws, &cfg)
+            .expect("sparse single-success evaluation");
+        assert!(
+            single.passed,
+            "1 success at prior=0.0002, N=500 must NOT falsely reject:\n{}",
+            single.to_text()
+        );
+        assert_eq!(single.reliability_df, 0);
+        assert!(
+            single.mean_calibration_p > 0.15,
+            "expected exact Poisson-Binomial p ~= 0.1903, got {}",
+            single.mean_calibration_p
+        );
+
+        // Empirical FWER check across 200 calibrated sparse runs at prior = 0.0002, alpha = 0.01.
+        let mut false_rejects = 0usize;
+        for seed in 1_u64..=200 {
+            let run_cfg = BayesFactorSbcConfig {
+                seed: seed * 997,
+                ..cfg.clone()
+            };
+            let rep = run_bayes_factor_sbc(
+                "same_0",
+                "same_1",
+                &run_cfg,
+                |_is_m1, _rng| Ok(()),
+                |()| Ok((0.0, 0.0)),
+            )
+            .expect("sparse calibrated run");
+            if !rep.passed {
+                false_rejects += 1;
+            }
+        }
+        assert!(
+            false_rejects <= 2,
+            "expected sparse FWER <= 1% (<= 2/200 false rejects), got {false_rejects}/200"
+        );
+
+        // Heterogeneous sparse probabilities also stay calibrated via conditional MC Spiegelhalter.
+        let hetero_draws: Vec<BayesFactorSimDraw> = (0..500)
+            .map(|i| {
+                let bf = if i % 2 == 0 { 0.0 } else { 0.5 };
+                BayesFactorSimDraw::from_log_bf(i == 0, bf, 0.0002)
+            })
+            .collect();
+        let hetero = evaluate_bayes_factor_calibration("h0", "h1", &hetero_draws, &cfg)
+            .expect("heterogeneous sparse evaluation");
+        assert!(hetero.passed, "{}", hetero.to_text());
+        assert_eq!(hetero.reliability_df, 0);
+    }
+
+    #[test]
+    fn bayes_factor_sbc_p2_scale_invariant_cox_recalibration_on_extreme_logits() {
+        // Astra R1 P2 #3 counterexample: logits = [-1000, -1000, 1000, 1000], labels = [0, 1, 0, 1].
+        // Exact optimum is (alpha, beta) = (0, 0) with LRT = 2 * (2000 - 4 ln 2) ~= 3994.4548.
+        let draws = vec![
+            BayesFactorSimDraw::from_log_bf(false, -1000.0, 0.5),
+            BayesFactorSimDraw::from_log_bf(true, -1000.0, 0.5),
+            BayesFactorSimDraw::from_log_bf(false, 1000.0, 0.5),
+            BayesFactorSimDraw::from_log_bf(true, 1000.0, 0.5),
+        ];
+        let cfg = BayesFactorSbcConfig {
+            n_sims: 4,
+            prior_prob_m1: 0.5,
+            alpha: 0.01,
+            ..BayesFactorSbcConfig::default()
+        };
+        let report = evaluate_bayes_factor_calibration("m0", "m1", &draws, &cfg)
+            .expect("extreme logits Cox recalibration");
+        let expected_lrt = 2.0 * (2000.0 - 4.0 * LN_2);
+        assert!(report.cox_converged, "{}", report.to_text());
+        assert!(
+            report.calibration_intercept.abs() < 1e-6 && report.calibration_slope.abs() < 1e-6,
+            "expected (alpha, beta) ~= (0, 0), got ({}, {}):\n{}",
+            report.calibration_intercept,
+            report.calibration_slope,
+            report.to_text()
+        );
+        assert!(
+            (report.cox_lrt_stat - expected_lrt).abs() < 1e-2,
+            "expected LRT ~= {expected_lrt:.4}, got {}:\n{}",
+            report.cox_lrt_stat,
+            report.to_text()
+        );
+        assert!(
+            report.cox_lrt_p < 1e-100,
+            "expected cox_lrt_p < 1e-100, got {}",
+            report.cox_lrt_p
+        );
+        assert!(!report.passed, "{}", report.to_text());
+    }
+
+    #[test]
+    fn bayes_factor_sbc_p2_validates_and_canonicalizes_precomputed_draws() {
+        let cfg = BayesFactorSbcConfig {
+            n_sims: 2,
+            prior_prob_m1: 0.35,
+            alpha: 0.01,
+            ..BayesFactorSbcConfig::default()
+        };
+
+        // 1. Non-finite log_z0 must be rejected even if cached log_bf_10 looks finite.
+        let bad_z0 = BayesFactorSimDraw {
+            true_model_is_m1: false,
+            log_z0: f64::NAN,
+            log_z1: 1.0,
+            log_bf_10: 1.0,
+            posterior_prob_m1: 0.73,
+        };
+        assert!(
+            evaluate_bayes_factor_calibration("m0", "m1", &[bad_z0], &cfg).is_err(),
+            "non-finite log_z0 must error"
+        );
+
+        // 2. Non-finite log_z1 and overflowing log_z1 - log_z0 must be rejected.
+        let bad_z1 = BayesFactorSimDraw {
+            true_model_is_m1: true,
+            log_z0: 0.0,
+            log_z1: f64::INFINITY,
+            log_bf_10: 0.0,
+            posterior_prob_m1: 0.5,
+        };
+        assert!(evaluate_bayes_factor_calibration("m0", "m1", &[bad_z1], &cfg).is_err());
+
+        let overflow_bf = BayesFactorSimDraw {
+            true_model_is_m1: true,
+            log_z0: -f64::MAX,
+            log_z1: f64::MAX,
+            log_bf_10: 0.0,
+            posterior_prob_m1: 0.5,
+        };
+        assert!(evaluate_bayes_factor_calibration("m0", "m1", &[overflow_bf], &cfg).is_err());
+
+        // 3. Mismatched cached log_bf_10 and posterior_prob_m1 are canonicalized from
+        //    (log_z0, log_z1, cfg.prior_prob_m1).
+        let tampered = vec![
+            BayesFactorSimDraw {
+                true_model_is_m1: true,
+                log_z0: -10.0,
+                log_z1: -8.0,
+                log_bf_10: -999.0,
+                posterior_prob_m1: 0.01,
+            },
+            BayesFactorSimDraw {
+                true_model_is_m1: false,
+                log_z0: -5.0,
+                log_z1: -6.0,
+                log_bf_10: 999.0,
+                posterior_prob_m1: 0.99,
+            },
+        ];
+        let report = evaluate_bayes_factor_calibration("m0", "m1", &tampered, &cfg)
+            .expect("canonicalize tampered draws");
+        let p0_expected = sigmoid(prior_log_odds(0.35) + 2.0);
+        let p1_expected = sigmoid(prior_log_odds(0.35) - 1.0);
+        assert!((report.draws[0].log_bf_10 - 2.0).abs() < 1e-12);
+        assert!((report.draws[1].log_bf_10 - (-1.0)).abs() < 1e-12);
+        assert!((report.draws[0].posterior_prob_m1 - p0_expected).abs() < 1e-12);
+        assert!((report.draws[1].posterior_prob_m1 - p1_expected).abs() < 1e-12);
+        assert!(
+            (report.mean_predicted_m1 - f64::midpoint(p0_expected, p1_expected)).abs() < 1e-12,
+            "diagnostics must use canonical probabilities, not stale cached values"
+        );
+    }
+
+    #[test]
+    fn bayes_factor_sbc_p1_exact_binomial_fwer_across_boundary_priors() {
+        // Astra R2 P1 #2 exact finite-sample FWER check across all K = 0..=500 at N = 500,
+        // alpha = 0.01, including the boundary regime p = 0.0102 (sum_var ~= 5.048).
+        const N: usize = 500;
+        let mut log_fact = Vec::with_capacity(N + 1);
+        log_fact.push(0.0_f64);
+        for k in 1..=N {
+            #[allow(clippy::cast_precision_loss)]
+            let next = log_fact[k - 1] + (k as f64).ln();
+            log_fact.push(next);
+        }
+
+        for p_prior in [0.0002_f64, 0.0102, 0.05, 0.055, 0.1, 0.25, 0.5] {
+            let cfg = BayesFactorSbcConfig {
+                n_sims: N,
+                prior_prob_m1: p_prior,
+                seed: 42,
+                alpha: 0.01,
+                n_reliability_bins: 10,
+                optimize_level: 6,
+            };
+            let ln_p = p_prior.ln();
+            let ln_q = (1.0 - p_prior).ln();
+            let mut exact_fwer = 0.0_f64;
+
+            for k in 0..=N {
+                #[allow(clippy::cast_precision_loss)]
+                let log_pmf = log_fact[N] - log_fact[k] - log_fact[N - k]
+                    + (k as f64) * ln_p
+                    + ((N - k) as f64) * ln_q;
+                let pmf = log_pmf.exp();
+                if pmf < 1e-15 {
+                    continue;
+                }
+                let draws: Vec<BayesFactorSimDraw> = (0..N)
+                    .map(|i| BayesFactorSimDraw::from_log_z(i < k, 0.0, 0.0, p_prior))
+                    .collect();
+                let rep = evaluate_bayes_factor_calibration("same_0", "same_1", &draws, &cfg)
+                    .expect("constant-p evaluation");
+                if !rep.passed {
+                    exact_fwer += pmf;
+                }
+            }
+
+            assert!(
+                exact_fwer <= 0.01,
+                "exact binomial FWER exceeded alpha=0.01 at p={p_prior}: {exact_fwer:.6}"
+            );
+        }
+    }
+
+    #[test]
+    fn bayes_factor_sbc_p2_scale_invariant_cox_recalibration_on_tiny_logits() {
+        // Astra R2 P2 #3 counterexample: tiny non-constant logits [-1e-8, -1e-8, 1e-8, 1e-8]
+        // with completely separable labels [0, 0, 1, 1] -> true LRT = 8 ln 2 ~= 5.545177.
+        let expected_lrt = 8.0 * LN_2;
+        let cfg = BayesFactorSbcConfig {
+            n_sims: 4,
+            prior_prob_m1: 0.5,
+            alpha: 0.01,
+            ..BayesFactorSbcConfig::default()
+        };
+
+        for scale in [1e-8_f64, 1e-310_f64] {
+            let draws = vec![
+                BayesFactorSimDraw::from_log_bf(false, -scale, 0.5),
+                BayesFactorSimDraw::from_log_bf(false, -scale, 0.5),
+                BayesFactorSimDraw::from_log_bf(true, scale, 0.5),
+                BayesFactorSimDraw::from_log_bf(true, scale, 0.5),
+            ];
+            let report = evaluate_bayes_factor_calibration("m0", "m1", &draws, &cfg)
+                .expect("tiny-logit Cox recalibration");
+            assert!(
+                report.cox_converged,
+                "scale={scale:e}: Cox should converge:\n{}",
+                report.to_text()
+            );
+            assert!(
+                (report.cox_lrt_stat - expected_lrt).abs() < 1e-3,
+                "scale={scale:e}: expected LRT ~= {expected_lrt:.6}, got {}:\n{}",
+                report.cox_lrt_stat,
+                report.to_text()
+            );
+            assert!(
+                report.calibration_intercept.is_finite() && report.calibration_slope.is_finite(),
+                "scale={scale:e}: mapped (alpha, beta) must stay finite: ({}, {})",
+                report.calibration_intercept,
+                report.calibration_slope
+            );
+        }
+
+        // Astra R3 catch: constant predictor N = 500, p = 0.25 (all eta == -ln(3)) has 1-ULP
+        // rounding in `sum(eta) / N`, yet must take the exact 1-df intercept-only Cox fit.
+        let const_cfg = BayesFactorSbcConfig {
+            n_sims: 500,
+            prior_prob_m1: 0.25,
+            alpha: 0.01,
+            ..BayesFactorSbcConfig::default()
+        };
+        let const_draws: Vec<BayesFactorSimDraw> = (0..500)
+            .map(|i| BayesFactorSimDraw::from_log_z(i < 140, 0.0, 0.0, 0.25))
+            .collect();
+        let const_rep = evaluate_bayes_factor_calibration("m0", "m1", &const_draws, &const_cfg)
+            .expect("constant p=0.25 Cox fit");
+        let expected_1df_p = gamma_q(0.5, 0.5 * const_rep.cox_lrt_stat);
+        assert!(const_rep.cox_converged);
+        assert!(
+            (const_rep.calibration_slope - 1.0).abs() < 1e-12,
+            "expected 1-df fixed slope 1.0, got {}",
+            const_rep.calibration_slope
+        );
+        assert!(
+            const_rep.cox_lrt_stat > 1.0 && (const_rep.cox_lrt_p - expected_1df_p).abs() < 1e-12,
+            "expected exact 1-df chi2 p-value {expected_1df_p}, got {} (LRT={})",
+            const_rep.cox_lrt_p,
+            const_rep.cox_lrt_stat
         );
     }
 }

@@ -1,6 +1,7 @@
 //! Consolidated integration test suite (single binary to eliminate redundant
 //! LLVM codegen, linking, and target/ disk bloat across test targets).
 
+mod bayes_factor_sbc;
 mod effects_loo_priorsense_regression;
 mod issue_216_prior_predictive;
 mod issue_217_regressions;
