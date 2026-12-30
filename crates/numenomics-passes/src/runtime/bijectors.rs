@@ -440,16 +440,19 @@ fn simplex_vjp(jac: f64, dim: usize, u: &[f64], grad_x: &[f64], grad_u_out: &mut
     if dim <= 1 {
         return;
     }
-    let mut log_rems = Vec::with_capacity(dim - 1);
+    let u_len = dim - 1;
+    // Stage `log_rem[idx]` in-place in `grad_u_out[..u_len]` (zero heap allocations),
+    // then overwrite from back to front during the reverse sweep.
     let mut log_rem = 0.0;
-    for (idx, &ui) in u.iter().enumerate() {
-        log_rems.push(log_rem);
-        log_rem -= softplus(ui - simplex_shift(dim, idx));
+    for idx in 0..u_len {
+        grad_u_out[idx] = log_rem;
+        log_rem -= softplus(u[idx] - simplex_shift(dim, idx));
     }
     let mut grad_rem = grad_x[dim - 1];
     // Number of later sticks, whose log-Jacobian terms each contain this `log(1 - stick)`.
     let mut later = 0.0;
-    for (idx, &log_rem) in log_rems.iter().enumerate().rev() {
+    for idx in (0..u_len).rev() {
+        let log_rem = grad_u_out[idx];
         let shifted = u[idx] - simplex_shift(dim, idx);
         let stick = sigmoid(shifted);
         let one_sub_stick = sigmoid(-shifted);

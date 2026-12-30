@@ -17,8 +17,8 @@
 use core::f64::consts::{FRAC_1_SQRT_2, LN_2, PI};
 
 use crate::vmath::{
-    erf_one, erfc_one, erfcx_nonneg as erfcx_nonneg_impl, exp_one, ln_1p_unit, normal_lcdf_one,
-    split_square,
+    digamma_one, erf_one, erfc_one, erfcx_nonneg as erfcx_nonneg_impl, exp_one, ln_1p_unit,
+    normal_lcdf_one, split_square,
 };
 
 /// `ln(2 pi) / 2`, correctly rounded.
@@ -544,11 +544,14 @@ pub fn polygamma(n: u32, x: f64) -> f64 {
         7.0 / 6.0,
         -3617.0 / 510.0,
     ];
+    if n == 0 {
+        return digamma_one::<false>(x);
+    }
     if x.is_nan() || x <= 0.0 || n > 6 {
         return f64::NAN;
     }
     if x == f64::INFINITY {
-        return if n == 0 { f64::INFINITY } else { 0.0 };
+        return 0.0;
     }
     let mut z = x;
     let mut acc = 0.0;
@@ -560,26 +563,15 @@ pub fn polygamma(n: u32, x: f64) -> f64 {
         acc -= sign_n * nf / z.powi((n + 1).cast_signed());
         z += 1.0;
     }
-    let asym = if n == 0 {
-        let mut s = z.ln() - 0.5 / z;
-        let z2 = z * z;
-        let mut zp = z2;
-        for (k, b) in (1_u32..).zip(&B2K) {
-            s -= b / (2.0 * f64::from(k) * zp);
-            zp *= z2;
-        }
-        s
-    } else {
-        // (-1)^(n+1) [ (n-1)!/z^n + n!/(2 z^(n+1)) + sum_k B_2k (2k+n-1)! / ((2k)! z^(2k+n)) ]
-        let ni = n.cast_signed();
-        let mut s = factorial(n - 1) / z.powi(ni) + nf / (2.0 * z.powi(ni + 1));
-        for (k, b) in (1_u32..).zip(&B2K) {
-            let num = factorial(2 * k + n - 1);
-            let den = factorial(2 * k) * z.powi((2 * k + n).cast_signed());
-            s += b * num / den;
-        }
-        -sign_n * s
-    };
+    // (-1)^(n+1) [ (n-1)!/z^n + n!/(2 z^(n+1)) + sum_k B_2k (2k+n-1)! / ((2k)! z^(2k+n)) ]
+    let ni = n.cast_signed();
+    let mut s = factorial(n - 1) / z.powi(ni) + nf / (2.0 * z.powi(ni + 1));
+    for (k, b) in (1_u32..).zip(&B2K) {
+        let num = factorial(2 * k + n - 1);
+        let den = factorial(2 * k) * z.powi((2 * k + n).cast_signed());
+        s += b * num / den;
+    }
+    let asym = -sign_n * s;
     asym + acc
 }
 

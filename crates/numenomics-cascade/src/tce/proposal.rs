@@ -11,6 +11,8 @@
 //! These are statements about the *proposal*, never estimated from draws; the empirical
 //! weight diagnostics (Kish ESS, `chi^2 -> TV`, PSIS `k_hat`) live in [`crate::num`].
 
+use core::cell::RefCell;
+
 use numenomics_core::rng::Substream;
 use numenomics_sbi::{ExternalProposalAdapter, ProposalContext};
 
@@ -19,6 +21,46 @@ use crate::linalg;
 use crate::num::{normalize_log_weights, tv_from_chi2};
 use crate::sampling;
 use numenomics_core::special::{HALF_LN_2PI, lgamma, log_sum_exp};
+
+/// Dimension / component-count threshold for zero-overhead stack scratch in hot proposal evals.
+const STACK_SCRATCH_LEN: usize = 64;
+
+std::thread_local! {
+    /// Re-entrant per-thread pool of `f64` scratch buffers for `d > 64` proposal evaluations
+    /// (supports arbitrarily nested [`MixtureProposal`]s with zero steady-state allocations).
+    static PROPOSAL_SCRATCH_POOL: RefCell<Vec<Vec<f64>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Run `f` with a length-`len` scratch slice: stack-allocated for `len <= 64`, or borrowed
+/// from a re-entrant thread-local pool for `len > 64` (0 steady-state heap allocations).
+#[inline]
+fn with_proposal_scratch<R>(len: usize, f: impl FnOnce(&mut [f64]) -> R) -> R {
+    if len <= STACK_SCRATCH_LEN {
+        let mut stack = [0.0_f64; STACK_SCRATCH_LEN];
+        return f(&mut stack[..len]);
+    }
+    struct PoolGuard(Vec<f64>);
+    impl Drop for PoolGuard {
+        fn drop(&mut self) {
+            let v = core::mem::take(&mut self.0);
+            let _ = PROPOSAL_SCRATCH_POOL.try_with(|pool| {
+                if let Ok(mut p) = pool.try_borrow_mut() {
+                    p.push(v);
+                }
+            });
+        }
+    }
+    let mut buf = PROPOSAL_SCRATCH_POOL
+        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if buf.len() < len {
+        buf.resize(len, 0.0);
+    }
+    let mut guard = PoolGuard(buf);
+    f(&mut guard.0[..len])
+}
 
 /// A normalized, exactly samplable density with a log-density gradient.
 pub trait Proposal: Send + Sync {
@@ -186,11 +228,35 @@ impl GaussianProposal {
         self.log_det_half
     }
 
+    /// `L^{-1} (x - mean)` written into `out` (zero allocation).
+    ///
+    /// # Panics
+    /// Panics if `x.len() != self.mean.len()` or `out.len() < self.mean.len()`.
+    pub fn whiten_into(&self, x: &[f64], out: &mut [f64]) {
+        let d = self.mean.len();
+        assert_eq!(
+            x.len(),
+            d,
+            "GaussianProposal::whiten_into expected x len {d}, got {}",
+            x.len()
+        );
+        assert!(
+            out.len() >= d,
+            "GaussianProposal::whiten_into expected out len >= {d}, got {}",
+            out.len()
+        );
+        let z = &mut out[..d];
+        for ((o, &xi), &mi) in z.iter_mut().zip(x).zip(&self.mean) {
+            *o = xi - mi;
+        }
+        linalg::solve_lower(&self.chol, d, z);
+    }
+
     /// `L^{-1} (x - mean)`.
     pub fn whiten(&self, x: &[f64]) -> Vec<f64> {
         let d = self.mean.len();
-        let mut z: Vec<f64> = x.iter().zip(&self.mean).map(|(a, b)| a - b).collect();
-        linalg::solve_lower(&self.chol, d, &mut z);
+        let mut z = vec![0.0; d];
+        self.whiten_into(x, &mut z);
         z
     }
 
@@ -213,19 +279,22 @@ impl Proposal for GaussianProposal {
         self.mean.iter().zip(lz).map(|(m, v)| m + v).collect()
     }
     fn log_prob(&self, x: &[f64]) -> f64 {
-        let z = self.whiten(x);
-        let q: f64 = z.iter().map(|v| v * v).sum();
-        -0.5 * q - self.log_det_half - self.mean.len() as f64 * HALF_LN_2PI
+        let d = self.mean.len();
+        with_proposal_scratch(d, |z| {
+            self.whiten_into(x, z);
+            let q: f64 = z.iter().map(|v| v * v).sum();
+            -0.5 * q - self.log_det_half - d as f64 * HALF_LN_2PI
+        })
     }
     fn log_prob_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         let d = self.mean.len();
-        let z = self.whiten(x);
-        let mut g = z.clone();
-        linalg::solve_upper_t(&self.chol, d, &mut g);
-        for (o, v) in grad.iter_mut().zip(&g) {
-            *o = -v;
+        let g = &mut grad[..d];
+        self.whiten_into(x, g);
+        let q: f64 = g.iter().map(|v| v * v).sum();
+        linalg::solve_upper_t(&self.chol, d, g);
+        for o in g.iter_mut() {
+            *o = -*o;
         }
-        let q: f64 = z.iter().map(|v| v * v).sum();
         -0.5 * q - self.log_det_half - d as f64 * HALF_LN_2PI
     }
     fn basin_centers(&self) -> Vec<Vec<f64>> {
@@ -276,21 +345,24 @@ impl Proposal for StudentTProposal {
             .collect()
     }
     fn log_prob(&self, x: &[f64]) -> f64 {
-        let z = self.core.whiten(x);
-        let q: f64 = z.iter().map(|v| v * v).sum();
-        let d = z.len() as f64;
-        self.log_norm - f64::midpoint(self.nu, d) * (q / self.nu).ln_1p()
+        let dim = self.core.mean.len();
+        with_proposal_scratch(dim, |z| {
+            self.core.whiten_into(x, z);
+            let q: f64 = z.iter().map(|v| v * v).sum();
+            let d = dim as f64;
+            self.log_norm - f64::midpoint(self.nu, d) * (q / self.nu).ln_1p()
+        })
     }
     fn log_prob_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         let dim = self.core.mean.len();
-        let z = self.core.whiten(x);
-        let q: f64 = z.iter().map(|v| v * v).sum();
+        let g = &mut grad[..dim];
+        self.core.whiten_into(x, g);
+        let q: f64 = g.iter().map(|v| v * v).sum();
         let d = dim as f64;
         let scale = (self.nu + d) / (self.nu + q);
-        let mut g = z;
-        linalg::solve_upper_t(&self.core.chol, dim, &mut g);
-        for (o, v) in grad.iter_mut().zip(&g) {
-            *o = -scale * v;
+        linalg::solve_upper_t(&self.core.chol, dim, g);
+        for o in g.iter_mut() {
+            *o *= -scale;
         }
         self.log_norm - f64::midpoint(self.nu, d) * (q / self.nu).ln_1p()
     }
@@ -478,42 +550,67 @@ impl Proposal for MixtureProposal {
         self.components[c].sample(rng)
     }
     fn log_prob(&self, x: &[f64]) -> f64 {
-        log_sum_exp(&self.log_joint(x))
+        let d = self.dim();
+        assert_eq!(
+            x.len(),
+            d,
+            "MixtureProposal::log_prob expected x len {d}, got {}",
+            x.len()
+        );
+        with_proposal_scratch(self.components.len(), |buf| {
+            for ((dst, c), lw) in buf.iter_mut().zip(&self.components).zip(&self.log_weights) {
+                *dst = c.log_prob(x) + lw;
+            }
+            log_sum_exp(buf)
+        })
     }
     fn log_prob_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
         // Streaming responsibility-weighted gradient (online log-sum-exp): one component
-        // scratch, accumulated straight into `grad`, no per-component gradient vectors.
-        let d = x.len();
-        let mut g = vec![0.0; d];
-        let mut m = f64::NEG_INFINITY;
-        let mut sum = 0.0;
-        grad[..d].fill(0.0);
-        for (c, lw) in self.components.iter().zip(&self.log_weights) {
-            let t = c.log_prob_grad(x, &mut g) + lw;
-            if !(t > f64::NEG_INFINITY) {
-                continue;
-            }
-            if t > m {
-                let r = (m - t).exp();
-                sum *= r;
-                for gi in &mut grad[..d] {
-                    *gi *= r;
+        // scratch (stack for d <= 64, re-entrant TLS pool for d > 64), accumulated straight
+        // into `grad` with zero steady-state heap allocations.
+        let d = self.dim();
+        assert_eq!(
+            x.len(),
+            d,
+            "MixtureProposal::log_prob_grad expected x len {d}, got {}",
+            x.len()
+        );
+        assert!(
+            grad.len() >= d,
+            "MixtureProposal::log_prob_grad expected grad len >= {d}, got {}",
+            grad.len()
+        );
+        with_proposal_scratch(d, |g| {
+            let mut m = f64::NEG_INFINITY;
+            let mut sum = 0.0;
+            grad[..d].fill(0.0);
+            for (c, lw) in self.components.iter().zip(&self.log_weights) {
+                let t = c.log_prob_grad(x, g) + lw;
+                if !(t > f64::NEG_INFINITY) {
+                    continue;
                 }
-                m = t;
+                if t > m {
+                    let r = (m - t).exp();
+                    sum *= r;
+                    for gi in &mut grad[..d] {
+                        *gi *= r;
+                    }
+                    m = t;
+                }
+                let e = (t - m).exp();
+                sum += e;
+                for (gi, &gc) in grad[..d].iter_mut().zip(&*g) {
+                    *gi += e * gc;
+                }
             }
-            let e = (t - m).exp();
-            sum += e;
-            for (gi, gc) in grad[..d].iter_mut().zip(&g) {
-                *gi += e * gc;
+            if !(sum > 0.0) {
+                return f64::NEG_INFINITY;
             }
-        }
-        if !(sum > 0.0) {
-            return f64::NEG_INFINITY;
-        }
-        for gi in &mut grad[..d] {
-            *gi /= sum;
-        }
-        m + sum.ln()
+            for gi in &mut grad[..d] {
+                *gi /= sum;
+            }
+            m + sum.ln()
+        })
     }
     fn basin_centers(&self) -> Vec<Vec<f64>> {
         self.components
@@ -583,17 +680,31 @@ impl<A: ExternalProposalAdapter + Send + Sync> Proposal for ExternalQ0<A> {
             .unwrap_or(f64::NEG_INFINITY)
     }
     fn log_prob_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        let d = self.dim();
+        assert_eq!(
+            x.len(),
+            d,
+            "ExternalQ0::log_prob_grad expected x len {d}, got {}",
+            x.len()
+        );
+        assert!(
+            grad.len() >= d,
+            "ExternalQ0::log_prob_grad expected grad len >= {d}, got {}",
+            grad.len()
+        );
         let f0 = self.log_prob(x);
-        let mut xp = x.to_vec();
-        for i in 0..x.len() {
-            let h = f64::EPSILON.cbrt() * x[i].abs().max(1.0);
-            xp[i] = x[i] + h;
-            let fp = self.log_prob(&xp);
-            xp[i] = x[i] - h;
-            let fm = self.log_prob(&xp);
-            xp[i] = x[i];
-            grad[i] = (fp - fm) / (2.0 * h);
-        }
+        with_proposal_scratch(d, |xp| {
+            xp.copy_from_slice(x);
+            for i in 0..d {
+                let h = f64::EPSILON.cbrt() * x[i].abs().max(1.0);
+                xp[i] = x[i] + h;
+                let fp = self.log_prob(xp);
+                xp[i] = x[i] - h;
+                let fm = self.log_prob(xp);
+                xp[i] = x[i];
+                grad[i] = (fp - fm) / (2.0 * h);
+            }
+        });
         f0
     }
 }
@@ -786,5 +897,37 @@ mod tests {
         let se = (crate::num::variance(&zs) / reps as f64).sqrt();
         assert!((m - 3.0).abs() < 4.0 * se, "{m} +- {se}");
         assert_eq!(q.n_components(), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "GaussianProposal::whiten_into expected x len 80, got 4")]
+    fn gaussian_log_prob_rejects_short_input_with_warmed_tls() {
+        let d = 80;
+        let q = GaussianProposal::isotropic(vec![0.0; d], 1.0);
+        // Warm the TLS scratch pool with a valid `d > 64` call containing non-zero values.
+        let valid = vec![3.0; d];
+        let _ = q.log_prob(&valid);
+        // Short input must panic deterministically rather than reading stale TLS entries.
+        let _ = q.log_prob(&[1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "GaussianProposal::whiten_into expected x len 8, got 3")]
+    fn gaussian_log_prob_grad_rejects_short_input_with_prefilled_grad() {
+        let q = GaussianProposal::isotropic(vec![0.0; 8], 1.0);
+        let mut grad = vec![99.0; 8];
+        let _ = q.log_prob_grad(&[1.0, 2.0, 3.0], &mut grad);
+    }
+
+    #[test]
+    #[should_panic(expected = "MixtureProposal::log_prob_grad expected x len 80, got 4")]
+    fn mixture_log_prob_grad_rejects_short_input_with_warmed_tls_and_prefilled_grad() {
+        let d = 80;
+        let q = MixtureProposal::defensive(GaussianProposal::isotropic(vec![0.0; d], 1.0), 0.1)
+            .expect("defensive mixture");
+        let valid = vec![2.5; d];
+        let mut grad = vec![42.0; d];
+        let _ = q.log_prob_grad(&valid, &mut grad);
+        let _ = q.log_prob_grad(&[1.0, 2.0, 3.0, 4.0], &mut grad);
     }
 }

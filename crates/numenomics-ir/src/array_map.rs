@@ -545,6 +545,10 @@ impl ArrayMap {
                     false
                 }
             }
+            // Always call `ode.solve` (which itself runs state-only integration when
+            // `n_sens() == 0`) so `GRAD = false` and `GRAD = true` define the exact same
+            // numerical target density and support boundary for mixed-mode callers
+            // (teleportation/IMH, MAMS, BridgeLogZ, tempered HMC).
             Self::Rk45(ode) => ode.solve(x, out, work),
             Self::SolveLower { .. }
             | Self::HypotBatch { .. }

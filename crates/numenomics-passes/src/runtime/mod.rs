@@ -21,7 +21,10 @@ use dense_gp::{
     reconstruct_dense_gp_matheron, reconstruct_dense_gp_matheron_into,
 };
 pub use hmm::hmm_pointwise_deletion_log_lik;
-use hmm::{HmmBlock, bind_hmm_blocks, ffbs_sample, ffbs_sample_with_scratch, hmm_forward_val_grad};
+use hmm::{
+    HmmBlock, HmmScratch, bind_hmm_blocks, ffbs_sample, ffbs_sample_with_scratch,
+    hmm_forward_val_grad,
+};
 use logquad_mv::{
     BlockDiagMvStats, BlockDiagNcMvStats, bind_mv_block, bind_nc_mv_block, mv_block_val_grad,
     mv_conditional_moments, nc_mv_block_val_grad, nc_mv_conditional_moments, reconstruct_mv_block,
@@ -286,6 +289,7 @@ pub struct ReducedScratch {
     cd: DensityScratch,
     forward_prog: ProgramScratch,
     dense_gp: DenseGpScratch,
+    hmm: HmmScratch,
     theta: Vec<f64>,
     g_theta: Vec<f64>,
     g_u_direct: Vec<f64>,
@@ -2042,6 +2046,7 @@ impl ReducedPosterior {
                     &scratch.theta[..self.constrained_dim],
                     &mut scratch.g_theta,
                     &mut scratch.dense_gp,
+                    &mut scratch.hmm,
                 ) {
                     Ok(extra) => lp += extra,
                     Err(o) => return o,
@@ -2127,6 +2132,7 @@ impl ReducedPosterior {
                     &scratch.theta[..self.constrained_dim],
                     &mut scratch.g_theta,
                     &mut scratch.dense_gp,
+                    &mut scratch.hmm,
                 ) {
                     Ok(extra) => lp += extra,
                     Err(o) => {
@@ -2165,10 +2171,11 @@ impl ReducedPosterior {
         theta: &[f64],
         g_theta: &mut [f64],
         dense_gp_scratch: &mut DenseGpScratch,
+        hmm_scratch: &mut HmmScratch,
     ) -> Result<f64, Outcome> {
         let mut logp = 0.0_f64;
         for hmm in &self.hmm_blocks {
-            logp += hmm_forward_val_grad(hmm, theta, g_theta)?;
+            logp += hmm_forward_val_grad(hmm, theta, g_theta, hmm_scratch)?;
         }
         for blk in &self.blocks {
             let Some((mu, tau, sigma)) = blk.hyperparameters(theta) else {
@@ -2304,8 +2311,8 @@ impl ReducedPosterior {
                     }
                     let rows = pr.c_len / dim;
                     let sum_alpha: f64 = alpha.iter().sum();
-                    let lgamma_sum_alpha = lgamma(sum_alpha);
-                    let lgamma_alphas: Vec<f64> = alpha.iter().map(|&a| lgamma(a)).collect();
+                    let log_norm =
+                        lgamma(sum_alpha) - alpha.iter().map(|&a| lgamma(a)).sum::<f64>();
                     for row in 0..rows {
                         let row_off = pr.c_offset + row * dim;
                         let x_slice = &theta[row_off..row_off + dim];
@@ -2319,11 +2326,9 @@ impl ReducedPosterior {
                         if (sum_x - 1.0).abs() > 1e-6 {
                             return Outcome::OutsideSupport;
                         }
-                        logp += lgamma_sum_alpha;
-                        for (k, ((&xi, &ai), &lg_a)) in
-                            x_slice.iter().zip(alpha).zip(&lgamma_alphas).enumerate()
-                        {
-                            logp += (ai - 1.0) * xi.ln() - lg_a;
+                        logp += log_norm;
+                        for (k, (&xi, &ai)) in x_slice.iter().zip(alpha).enumerate() {
+                            logp += (ai - 1.0) * xi.ln();
                             g_theta[row_off + k] += (ai - 1.0) / xi;
                         }
                     }
@@ -2385,7 +2390,7 @@ impl ReducedPosterior {
         }
 
         // 2c–3b. Certified Pass 3 HMM and Pass 4 1D/MV BlockDiag marginal blocks
-        match self.eval_pass34_blocks(theta, g_theta, &mut scratch.dense_gp) {
+        match self.eval_pass34_blocks(theta, g_theta, &mut scratch.dense_gp, &mut scratch.hmm) {
             Ok(extra) => logp += extra,
             Err(outcome) => return outcome,
         }

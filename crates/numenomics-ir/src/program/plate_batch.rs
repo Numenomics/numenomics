@@ -16,7 +16,8 @@ use numenomics_core::vmath::{self, Operand};
 
 use super::{
     Batch, Index, Op, OpKind, Program, ProgramBuilder, node_id, sigmoid_with_subnormal_tail,
-    softplus_with_subnormal_tail,
+    softplus_with_subnormal_tail, vmath_exp_inlined, vmath_hypot_inlined, vmath_ln_inlined,
+    vmath_normal_lccdf_inlined, vmath_normal_lcdf_inlined, vmath_tanh_inlined,
 };
 use crate::array_map::{ArrayMap, CondBranch};
 use crate::graph::expr::{apply_bin, apply_un, bin_derivatives, un_derivative};
@@ -88,7 +89,8 @@ impl Program {
     }
 
     /// Read position `pos` across `k` lanes from `vals_soa` (or `self.constants`).
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn read_soa<'a>(&self, vals_soa: &'a [f64], k: usize, pos: usize) -> Operand<'a> {
         match self.dyn_row(pos) {
             Some(row) => Operand::Slice(&vals_soa[row * k..(row + 1) * k]),
@@ -97,7 +99,8 @@ impl Program {
     }
 
     /// Read position `pos` across `k` lanes as a slice, materializing constants into `buf`.
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn slice_soa<'a>(
         &self,
         vals_soa: &'a [f64],
@@ -178,7 +181,8 @@ impl Program {
                         let (done, rest) = vals_soa.split_at_mut(out_row * k);
                         let out = &mut rest[..k];
                         let x = self.slice_soa(done, k, index_pos(a, j), &mut ls.ta);
-                        vmath::tanh(x, out);
+                        // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                        unsafe { vmath_tanh_inlined::<FMA>(x, out) };
                     }
                 }
                 Op::Bin(BinOp::LogAddExp, a, b) => {
@@ -192,7 +196,7 @@ impl Program {
                         let (da_block, db_block) = aux_soa
                             [batch.aux * k..(batch.aux + 2 * batch.n) * k]
                             .split_at_mut(batch.n * k);
-                        vmath::log_add_exp(
+                        vmath::log_add_exp_inlined::<FMA>(
                             xa,
                             xb,
                             out,
@@ -227,7 +231,8 @@ impl Program {
                         let out = &mut rest[..k];
                         let xa = self.slice_soa(done, k, index_pos(args, 0), &mut ls.ta);
                         let xb = self.slice_soa(done, k, index_pos(args, 1), &mut ls.tb);
-                        vmath::hypot_inlined::<FMA>(xa, xb, out);
+                        // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                        unsafe { vmath_hypot_inlined::<FMA>(xa, xb, out) };
                     } else {
                         self.forward_map_lanes(batch, map, args, None, k, vals_soa, aux_soa, ls);
                     }
@@ -290,25 +295,38 @@ impl Program {
                 let a = self.slice_soa(done, k, a_pos, ta);
                 let (x, none) = (Operand::Slice(a), Operand::Same(0.0));
                 match uop {
-                    UnOp::Exp => vmath::exp(a, out),
-                    UnOp::Ln => vmath::ln(a, out),
-                    UnOp::NormalLcdf => vmath::normal_lcdf(a, out),
-                    UnOp::NormalLccdf => vmath::normal_lccdf(a, out),
-                    UnOp::Erf => vmath::erf(a, out),
+                    UnOp::Exp => {
+                        // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                        unsafe { vmath_exp_inlined::<FMA>(a, out) };
+                    }
+                    UnOp::Ln => {
+                        // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                        unsafe { vmath_ln_inlined::<FMA>(a, out) };
+                    }
+                    UnOp::NormalLcdf => {
+                        // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                        unsafe { vmath_normal_lcdf_inlined::<FMA>(a, out) };
+                    }
+                    UnOp::NormalLccdf => {
+                        // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                        unsafe { vmath_normal_lccdf_inlined::<FMA>(a, out) };
+                    }
+                    UnOp::Erf => vmath::erf_inlined::<FMA>(a, out),
+                    UnOp::Lgamma => vmath::lgamma_inlined::<FMA>(a, out),
                     UnOp::Softplus => {
                         if let Some(d) = aux_out {
-                            softplus_with_subnormal_tail(a, out, d);
+                            softplus_with_subnormal_tail::<FMA>(a, out, d);
                         } else {
                             tb.resize(k, 0.0);
-                            softplus_with_subnormal_tail(a, out, tb);
+                            softplus_with_subnormal_tail::<FMA>(a, out, tb);
                         }
                     }
                     UnOp::Sigmoid => {
                         if let Some(d) = aux_out {
-                            sigmoid_with_subnormal_tail(a, out, d);
+                            sigmoid_with_subnormal_tail::<FMA>(a, out, d);
                         } else {
                             tb.resize(k, 0.0);
-                            sigmoid_with_subnormal_tail(a, out, tb);
+                            sigmoid_with_subnormal_tail::<FMA>(a, out, tb);
                         }
                     }
                     UnOp::Neg => vmath::zip_with_inlined(|v, _| -v, x, none, out),
@@ -337,7 +355,8 @@ impl Program {
             }
             OpKind::Tanh => {
                 let a = self.slice_soa(done, k, a_pos, ta);
-                vmath::tanh(a, out);
+                // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                unsafe { vmath_tanh_inlined::<FMA>(a, out) };
             }
             OpKind::Bin(bop) => {
                 let a = self.read_soa(done, k, a_pos);
@@ -700,9 +719,12 @@ impl Program {
                     UnOp::Ln => vmath::add_ln_grad_inlined::<FMA>(dst, g, xa),
                     UnOp::Recip => vmath::add_recip_grad_inlined::<FMA>(dst, g, out),
                     UnOp::Sqrt => vmath::add_sqrt_grad_inlined::<FMA>(dst, g, out),
-                    UnOp::NormalLcdf => vmath::add_normal_lcdf_grad(dst, g, xa, out),
-                    UnOp::NormalLccdf => vmath::add_normal_lccdf_grad(dst, g, xa, out),
-                    UnOp::Erf => vmath::add_erf_grad(dst, g, xa),
+                    UnOp::NormalLcdf => vmath::add_normal_lcdf_grad_inlined::<FMA>(dst, g, xa, out),
+                    UnOp::NormalLccdf => {
+                        vmath::add_normal_lccdf_grad_inlined::<FMA>(dst, g, xa, out);
+                    }
+                    UnOp::Erf => vmath::add_erf_grad_inlined::<FMA>(dst, g, xa),
+                    UnOp::Lgamma => vmath::add_lgamma_grad_inlined::<FMA>(dst, g, xa),
                     UnOp::AssertPosFinite => {
                         if out.iter().any(|v| !v.is_finite()) {
                             tb.clear();
@@ -1380,7 +1402,7 @@ fn scatter_captured_adjoints<const FMA: bool>(
                     }
                 }
                 Index::Same(i) => {
-                    done[*i] += vmath::sum_product(src, one);
+                    done[*i] += vmath::sum_product_inlined::<FMA>(src, one);
                 }
                 Index::List(ids) => {
                     for (&l, &a) in lanes.iter().zip(src) {
