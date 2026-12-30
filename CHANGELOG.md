@@ -2,7 +2,20 @@
 
 All notable changes to Numenomics are documented in this file.
 
-## [0.9.0] - 2026-12-30
+## [0.9.1] - 2026-12-30
+
+### Lockstep Lean 4 Formal Verification
+- Remains paired in lockstep with **`Numenomics/pudding` `v0.9.0`** (`5e8217f7`): **4,532 audited declarations**, 6-kernel `paranoid.yml` **18/18 green** (run `52747500498`), restricted strictly to `[propext, Classical.choice, Quot.sound]`.
+
+### Packaging & Multi-Language Bindings
+- First-class Julia `Pkg.Artifacts` packaging (`#358`, `9ba4822d`): added `bindings/julia/LICENSE`, `Artifacts` stdlib + General Registry AutoMerge `[compat]` bounds in `bindings/julia/Project.toml`, thread-safe `libnumenomics()` loading `numenomics_ffi` (`Pkg.Artifacts`) with environment and local development overrides, `run_cascade` and `NUMENOMICS_NORM_*` FFI bindings, `scripts/generate_julia_artifacts.py`, `.github/workflows/TagBot.yml`, and `.github/workflows/release.yml` per-platform `numenomics-ffi` tarball and `Artifacts.toml` generation.
+- Upgraded R `bindings/numenomics-r/src/Makevars` / `Makevars.win` and `.github/workflows/nightly.yml` to `--profile dist` (`lto = "fat"`, `codegen-units = 1`, `panic = "unwind"` in `bindings/numenomics-r/src/rust/Cargo.toml`; `#358`, `9ba4822d`).
+
+### Calibration & GPU Verification
+- Binary-prediction Bayes-factor simulation-based calibration (Modrák, Stroppel & Bürkner, arXiv:2508.11814; `#359`, `041b1846`, fixes `#318`): exact Poisson-Binomial DP, Berry-Esseen Spiegelhalter test, tie-preserving binning, scale-invariant Cox recalibration, and exact finite-sample FWER guarantees.
+- Real-device WGSL Dekker `df_*` runtime storage-buffer probe (`DEKKER_DF_PROBE_WGSL`, 45 bit-exact test cases, single-source `wgsl_dekker_df_defs!`), LIFO `wgpu` error scopes with fail-closed fallback to host `f64` MH acceptance, RAII staging unmap guard, and bounded `PollType::Wait` timeout (`#360`, `06f7afd8`, fixes `#320`).
+
+## [0.9.0] - 2026-12-30 (`ca804b87`)
 
 ### Lockstep Lean 4 Formal Verification
 - Paired in lockstep with **`Numenomics/pudding` `v0.9.0`** (`5e8217f7`, byte-identical Lean/comparator proof tree to `78f247b7`): **4,532 audited declarations**, 6-kernel `paranoid.yml` **18/18 green** (run `52747500498`), restricted strictly to `[propext, Classical.choice, Quot.sound]`.
