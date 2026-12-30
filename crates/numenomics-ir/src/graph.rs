@@ -24,6 +24,7 @@ pub use expr::{AffineForm, BinOp, Expr, LocalTape, SlotSource, TNode, UnOp};
 pub(crate) use factor::log_density_from_vals as factor_log_density_from_vals;
 pub use structure::{Coloring, CrossedPlateStructure, HessianSparsity, PlateFamily};
 
+use crate::density_builder::BranchCmp;
 use crate::error::{IrError, IrResult};
 use crate::interval::Interval;
 use crate::planner::discrete::DiscreteMarginalSpec;
@@ -427,6 +428,13 @@ pub enum FactorKind {
     OpaqueLeaf(OpaqueLeafSpec),
     /// Raw additive log-density term `[value]` (Jacobians, user terms).
     Expression,
+    /// Piecewise-constant comparison select `[lhs, rhs, then_val, else_val]` over provably
+    /// non-faulting branches; batched into [`crate::array_map::ArrayMap::SelectBatch`] in
+    /// [`crate::CompiledDensity`].
+    SelectExpression {
+        /// Comparison operator applied to `(lhs, rhs)`.
+        cmp: BranchCmp,
+    },
     /// Exact Gaussian marginal of an eliminated log-quadratic block (planner output).
     GaussianMarginal(Box<GaussianMarginalSpec>),
     /// Exact sum-product marginal of a finite discrete block (planner output).
@@ -468,6 +476,7 @@ impl FactorKind {
             Self::LogBarrier { .. } => "log_barrier",
             Self::OpaqueLeaf(_) => "opaque_leaf",
             Self::Expression => "expression",
+            Self::SelectExpression { .. } => "select_expression",
             Self::GaussianMarginal(_) => "gaussian_marginal",
             Self::DiscreteMarginal(_) => "discrete_marginal",
             Self::OrderedPrefixMarginal(_) => "ordered_prefix_marginal",
@@ -492,9 +501,10 @@ impl FactorKind {
             | Self::Expression
             | Self::Binomial { .. }
             | Self::BinomialLogit { .. } => Some(1),
-            Self::StudentT | Self::WienerFirstPassage { .. } | Self::WienerSurvival { .. } => {
-                Some(4)
-            }
+            Self::StudentT
+            | Self::WienerFirstPassage { .. }
+            | Self::WienerSurvival { .. }
+            | Self::SelectExpression { .. } => Some(4),
             Self::OrderedLogistic { n_cat, .. }
             | Self::OrderedProbit { n_cat, .. }
             | Self::Categorical { n_cat, .. }

@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, HashMap};
 use numenomics_core::simd;
 use numenomics_core::vmath::{self, Operand};
 
-use crate::array_map::{ArrayMap, ConstMatrix};
+use crate::array_map::{ArrayMap, CmpOp, ConstMatrix};
 use crate::fused_mlp::{DenseHead, FusedDenseMlp};
 use crate::graph::{
     BinOp, Expr, FactorGraph, FactorKind, LinearGaussianSpec, NoiseKind, OffsetKind, TNode, UnOp,
@@ -190,8 +190,9 @@ pub struct CompiledDensityStats {
     pub reduced_rows: usize,
 }
 
-/// Summary of conditional-branch compilation (`CondBranch` / `CondBranchBatch`) inside a
-/// [`CompiledDensity`], including capture counts and sub-program operation counts.
+/// Summary of conditional-branch compilation (`CondBranch` / `CondBranchBatch` /
+/// `SelectBatch`) inside a [`CompiledDensity`], including capture counts and sub-program
+/// operation counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CondBranchSummary {
     /// Number of fused `CondBranchBatch` operations.
@@ -204,6 +205,10 @@ pub struct CondBranchSummary {
     pub max_captured: usize,
     /// Total scalar operations inside all `then` and `else` branch sub-programs.
     pub total_branch_operations: usize,
+    /// Number of lane-vectorized straight-line `SelectBatch` operations.
+    pub select_batch_count: usize,
+    /// Maximum lane count across all `SelectBatch` operations.
+    pub max_select_lanes: usize,
 }
 
 /// Reusable buffers of [`CompiledDensity`]; one per thread. A buffer fits any density.
@@ -878,6 +883,9 @@ pub(crate) struct DensityBuilder {
     /// Deferred `binomial_logit` / `bernoulli_logit` terms `(eta, y, n)` so shared-predictor
     /// GLM rows fuse into one [`ArrayMap::ConstMatMul`].
     logit_rows: Vec<(u32, f64, f64)>,
+    /// Deferred `select_expression` rows grouped by comparison operator so plated dynamic
+    /// selects lower into one [`ArrayMap::SelectBatch`] per operator.
+    select_rows: BTreeMap<CmpOp, Vec<(u32, u32, u32, u32)>>,
     offset: f64,
     factors: usize,
 }
@@ -910,6 +918,7 @@ impl DensityBuilder {
             groups: BTreeMap::new(),
             unit_rows: Vec::new(),
             logit_rows: Vec::new(),
+            select_rows: BTreeMap::new(),
             offset: 0.0,
             factors: 0,
         }
@@ -1081,6 +1090,12 @@ impl DensityBuilder {
         self.factors += 1;
         match kind {
             FactorKind::Expression => self.term(a[0], 1.0),
+            FactorKind::SelectExpression { cmp } => {
+                self.select_rows
+                    .entry((*cmp).into())
+                    .or_default()
+                    .push((a[0], a[1], a[2], a[3]));
+            }
             FactorKind::Normal => {
                 let row = self.program.linearize(&[(a[0], 1.0), (a[1], -1.0)]);
                 self.gaussian(row, a[2])?;
@@ -1289,6 +1304,34 @@ impl DensityBuilder {
             kind => return Err(format!("kind `{}` is not compiled", kind.name())),
         }
         Ok(())
+    }
+
+    fn lower_select_rows(&mut self) {
+        for (cmp, rows) in core::mem::take(&mut self.select_rows) {
+            if rows.is_empty() {
+                continue;
+            }
+            let n_lanes = rows.len();
+            let mut args = Vec::with_capacity(4 * n_lanes);
+            for &(lhs, _, _, _) in &rows {
+                args.push(lhs);
+            }
+            for &(_, rhs, _, _) in &rows {
+                args.push(rhs);
+            }
+            for &(_, _, then_v, _) in &rows {
+                args.push(then_v);
+            }
+            for &(_, _, _, else_v) in &rows {
+                args.push(else_v);
+            }
+            let outs = self
+                .program
+                .call(ArrayMap::SelectBatch { cmp, n_lanes }, args);
+            for out in outs {
+                self.term(out, 1.0);
+            }
+        }
     }
 
     /// `y eta - n softplus(eta)`. Deferred to [`Self::lower_logit_rows`] so shared-predictor
@@ -1895,6 +1938,7 @@ impl DensityBuilder {
     pub(crate) fn finish(mut self) -> Result<CompiledDensity, String> {
         self.fuse_dense_mlp_layers();
         self.lower_logit_rows();
+        self.lower_select_rows();
         let mut gaussian_rows = self.unit_rows.len();
         let mut reduced: Vec<(Option<u32>, Option<u32>, f64, ReducedRows)> = Vec::new();
         for (sigma, g) in core::mem::take(&mut self.groups) {

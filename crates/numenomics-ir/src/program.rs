@@ -518,6 +518,15 @@ enum Op {
         cols: Vec<Index>,
         n_lanes: usize,
     },
+    /// Lane-vectorized straight-line masked select with independent per-column [`Index`]es
+    /// (`lhs`, `rhs`, `then_v`, `else_v`) over `batch.n` lanes.
+    SelectBatch {
+        cmp: CmpOp,
+        lhs: Index,
+        rhs: Index,
+        then_v: Index,
+        else_v: Index,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -563,6 +572,7 @@ pub struct ProgramScratch {
     pub(crate) ta: Vec<f64>,
     pub(crate) tb: Vec<f64>,
     tc: Vec<f64>,
+    td: Vec<f64>,
     /// Reusable lane-partitioning scratch for [`Op::CondBranchBatch`] (avoids TLS/RefCell).
     lane_scratch: plate_batch::LaneScratch,
     /// Identifier of the [`Program`] whose constants are currently loaded in `vals`.
@@ -583,6 +593,7 @@ pub(crate) struct Program {
     constants: Vec<f64>,
     n_vals: usize,
     n_aux: usize,
+    has_select_batch: bool,
     batches: Vec<Batch>,
 }
 
@@ -638,7 +649,15 @@ impl Program {
                     branch.then_prog.accum_cond_branch_summary(out);
                     branch.else_prog.accum_cond_branch_summary(out);
                 }
+                Op::SelectBatch { .. } => {
+                    out.select_batch_count += 1;
+                    out.max_select_lanes = out.max_select_lanes.max(b.n);
+                }
                 Op::Map(m, _) | Op::Map2(m, _, _) => match &**m {
+                    ArrayMap::SelectBatch { n_lanes, .. } => {
+                        out.select_batch_count += 1;
+                        out.max_select_lanes = out.max_select_lanes.max(*n_lanes);
+                    }
                     ArrayMap::CondBranch(br) => {
                         out.scalar_count += 1;
                         out.max_captured = out.max_captured.max(br.n_captured);
@@ -741,6 +760,8 @@ impl Program {
             aux,
             ta,
             tb,
+            tc,
+            td,
             lane_scratch,
             ..
         } = scratch;
@@ -919,6 +940,19 @@ impl Program {
                         lane_scratch,
                     );
                 }
+                Op::SelectBatch {
+                    cmp,
+                    lhs,
+                    rhs,
+                    then_v,
+                    else_v,
+                } => {
+                    let a = lhs.read(done, n, ta);
+                    let b = rhs.read(done, n, tb);
+                    let t = then_v.read(done, n, tc);
+                    let e = else_v.read(done, n, td);
+                    select_batch_forward_operands(*cmp, a, b, t, e, out);
+                }
             }
         }
     }
@@ -938,21 +972,30 @@ impl Program {
         #[cfg(all(target_arch = "x86_64", not(miri)))]
         {
             #[target_feature(enable = "avx2,fma")]
-            fn reverse_avx2(prog: &Program, scratch: &mut ProgramScratch) {
-                prog.reverse_impl::<true>(scratch);
+            fn reverse_avx2<const HAS_SELECT: bool>(prog: &Program, scratch: &mut ProgramScratch) {
+                prog.reverse_impl::<true, HAS_SELECT>(scratch);
             }
             if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-                // SAFETY: AVX2 and FMA were just detected on this CPU.
-                unsafe { reverse_avx2(self, scratch) };
+                if self.has_select_batch {
+                    // SAFETY: AVX2 and FMA were just detected on this CPU.
+                    unsafe { reverse_avx2::<true>(self, scratch) };
+                } else {
+                    // SAFETY: AVX2 and FMA were just detected on this CPU.
+                    unsafe { reverse_avx2::<false>(self, scratch) };
+                }
                 return;
             }
         }
-        self.reverse_impl::<false>(scratch);
+        if self.has_select_batch {
+            self.reverse_impl::<false, true>(scratch);
+        } else {
+            self.reverse_impl::<false, false>(scratch);
+        }
     }
 
     #[allow(clippy::inline_always, clippy::too_many_lines)]
     #[inline(always)]
-    fn reverse_impl<const FMA: bool>(&self, scratch: &mut ProgramScratch) {
+    fn reverse_impl<const FMA: bool, const HAS_SELECT: bool>(&self, scratch: &mut ProgramScratch) {
         let ProgramScratch {
             vals,
             adj,
@@ -977,55 +1020,103 @@ impl Program {
             let one = Operand::Same(1.0);
             match &batch.op {
                 Op::Un(UnOp::Exp, a) => {
-                    a.scatter_add_inlined::<FMA>(done, g, Operand::Slice(out));
+                    let k = Operand::Slice(out);
+                    if HAS_SELECT && !operand_all_finite(k) {
+                        scatter_add_nonzero_g(a, &constants, done, g, k);
+                    } else {
+                        a.scatter_add_inlined::<FMA>(done, g, k);
+                    }
                 }
                 Op::Un(UnOp::Softplus | UnOp::Sigmoid, a) => {
-                    a.scatter_add_inlined::<FMA>(
-                        done,
-                        g,
-                        Operand::Slice(&aux[batch.aux..batch.aux + n]),
-                    );
+                    let k = Operand::Slice(&aux[batch.aux..batch.aux + n]);
+                    if HAS_SELECT && !operand_all_finite(k) {
+                        scatter_add_nonzero_g(a, &constants, done, g, k);
+                    } else {
+                        a.scatter_add_inlined::<FMA>(done, g, k);
+                    }
                 }
                 Op::Un(UnOp::Neg, a) => {
                     a.scatter_add_inlined::<FMA>(done, g, Operand::Same(-1.0));
                 }
-                Op::Un(UnOp::Abs, a) => match a {
-                    Index::Run(s) => {
-                        vmath::add_abs_grad_inlined::<FMA>(
-                            &mut done[*s..*s + n],
-                            g,
-                            &vals[*s..*s + n],
-                        );
-                    }
-                    Index::Same(i) => {
-                        let x = vals[*i];
-                        let s = if x > 0.0 {
-                            1.0
-                        } else if x < 0.0 {
-                            -1.0
-                        } else if x == 0.0 {
-                            0.0
-                        } else {
-                            f64::NAN
-                        };
-                        done[*i] += vmath::sum_product_inlined::<FMA>(g, Operand::Same(s));
-                    }
-                    Index::List(ids) => {
-                        for (&i, &gi) in ids.iter().zip(&*g) {
-                            let i = i as usize;
-                            let x = vals[i];
-                            if x > 0.0 {
-                                done[i] += gi;
-                            } else if x < 0.0 {
-                                done[i] -= gi;
-                            } else if x.is_nan() {
-                                done[i] += gi * f64::NAN;
+                Op::Un(UnOp::Abs, a) => {
+                    if HAS_SELECT && !operand_all_finite(a.read(vals, n, ta)) {
+                        for (l, &gi) in g.iter().enumerate() {
+                            if gi == 0.0 {
+                                continue;
+                            }
+                            let pos = match a {
+                                Index::Run(s) => *s + l,
+                                Index::Same(i) => *i,
+                                Index::List(ids) => ids[l] as usize,
+                            };
+                            if !constants.contains(&pos) {
+                                let x = vals[pos];
+                                if x > 0.0 {
+                                    done[pos] += gi;
+                                } else if x < 0.0 {
+                                    done[pos] -= gi;
+                                } else if x.is_nan() {
+                                    done[pos] += f64::NAN;
+                                }
+                            }
+                        }
+                    } else {
+                        match a {
+                            Index::Run(s) => {
+                                vmath::add_abs_grad_inlined::<FMA>(
+                                    &mut done[*s..*s + n],
+                                    g,
+                                    &vals[*s..*s + n],
+                                );
+                            }
+                            Index::Same(i) => {
+                                let x = vals[*i];
+                                let s = if x > 0.0 {
+                                    1.0
+                                } else if x < 0.0 {
+                                    -1.0
+                                } else if x == 0.0 {
+                                    0.0
+                                } else {
+                                    f64::NAN
+                                };
+                                done[*i] += vmath::sum_product_inlined::<FMA>(g, Operand::Same(s));
+                            }
+                            Index::List(ids) => {
+                                for (&i, &gi) in ids.iter().zip(&*g) {
+                                    let i = i as usize;
+                                    let x = vals[i];
+                                    if x > 0.0 {
+                                        done[i] += gi;
+                                    } else if x < 0.0 {
+                                        done[i] -= gi;
+                                    } else if x.is_nan() {
+                                        done[i] += gi * f64::NAN;
+                                    }
+                                }
                             }
                         }
                     }
-                },
+                }
                 Op::Un(UnOp::NormalLcdf, a) => {
-                    if let Index::Run(s) = a {
+                    if HAS_SELECT
+                        && (!operand_all_finite(a.read(vals, n, ta))
+                            || !numenomics_core::simd::all_finite(out))
+                    {
+                        for (l, &gi) in g.iter().enumerate() {
+                            if gi != 0.0 {
+                                let pos = match a {
+                                    Index::Run(s) => *s + l,
+                                    Index::Same(i) => *i,
+                                    Index::List(ids) => ids[l] as usize,
+                                };
+                                if !constants.contains(&pos) {
+                                    done[pos] +=
+                                        gi * un_derivative(UnOp::NormalLcdf, vals[pos], out[l]);
+                                }
+                            }
+                        }
+                    } else if let Index::Run(s) = a {
                         vmath::add_normal_lcdf_grad_inlined::<FMA>(
                             &mut done[*s..*s + n],
                             g,
@@ -1105,27 +1196,69 @@ impl Program {
                         a.scatter_add_inlined::<FMA>(done, tb, one);
                     }
                 }
-                Op::Un(UnOp::Square, a) => match a {
-                    Index::Run(s) => {
-                        vmath::add_square_grad_inlined::<FMA>(
-                            &mut done[*s..*s + n],
-                            g,
-                            &vals[*s..*s + n],
-                        );
-                    }
-                    Index::Same(i) => {
-                        done[*i] += vmath::sum_product_inlined::<FMA>(
-                            g,
-                            Operand::Same(vals[*i] + vals[*i]),
-                        );
-                    }
-                    Index::List(ids) => {
-                        for (&i, &gi) in ids.iter().zip(&*g) {
-                            let i = i as usize;
-                            done[i] += gi * (vals[i] + vals[i]);
+                Op::Un(UnOp::Square, a) => {
+                    if HAS_SELECT {
+                        let xs = a.slice(vals, n, ta);
+                        if xs.iter().all(|v| (v + v).is_finite()) {
+                            match a {
+                                Index::Run(s) => {
+                                    vmath::add_square_grad_inlined::<FMA>(
+                                        &mut done[*s..*s + n],
+                                        g,
+                                        &vals[*s..*s + n],
+                                    );
+                                }
+                                Index::Same(i) => {
+                                    done[*i] += vmath::sum_product_inlined::<FMA>(
+                                        g,
+                                        Operand::Same(vals[*i] + vals[*i]),
+                                    );
+                                }
+                                Index::List(ids) => {
+                                    for (&i, &gi) in ids.iter().zip(&*g) {
+                                        let i = i as usize;
+                                        done[i] += gi * (vals[i] + vals[i]);
+                                    }
+                                }
+                            }
+                        } else {
+                            for (l, &gi) in g.iter().enumerate() {
+                                if gi != 0.0 {
+                                    let pos = match a {
+                                        Index::Run(s) => *s + l,
+                                        Index::Same(i) => *i,
+                                        Index::List(ids) => ids[l] as usize,
+                                    };
+                                    if !constants.contains(&pos) {
+                                        done[pos] += gi * (vals[pos] + vals[pos]);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        match a {
+                            Index::Run(s) => {
+                                vmath::add_square_grad_inlined::<FMA>(
+                                    &mut done[*s..*s + n],
+                                    g,
+                                    &vals[*s..*s + n],
+                                );
+                            }
+                            Index::Same(i) => {
+                                done[*i] += vmath::sum_product_inlined::<FMA>(
+                                    g,
+                                    Operand::Same(vals[*i] + vals[*i]),
+                                );
+                            }
+                            Index::List(ids) => {
+                                for (&i, &gi) in ids.iter().zip(&*g) {
+                                    let i = i as usize;
+                                    done[i] += gi * (vals[i] + vals[i]);
+                                }
+                            }
                         }
                     }
-                },
+                }
                 Op::Un(UnOp::Ln, a) => match a {
                     Index::Run(s) => {
                         vmath::add_ln_grad_inlined::<FMA>(
@@ -1223,23 +1356,40 @@ impl Program {
                     }));
                     a.scatter_add_inlined::<FMA>(done, g, Operand::Slice(tb));
                 }
-                Op::Tanh(a) => match a {
-                    Index::Run(s) => {
-                        vmath::add_tanh_grad_inlined::<FMA>(&mut done[*s..*s + n], g, out);
-                    }
-                    Index::Same(i) => {
-                        let mut sum = 0.0;
-                        for (&gi, &ti) in g.iter().zip(out) {
-                            sum += gi * ti.mul_add(-ti, 1.0);
+                Op::Tanh(a) => {
+                    if HAS_SELECT && !numenomics_core::simd::all_finite(out) {
+                        for (l, (&gi, &ti)) in g.iter().zip(out).enumerate() {
+                            if gi != 0.0 {
+                                let pos = match a {
+                                    Index::Run(s) => *s + l,
+                                    Index::Same(i) => *i,
+                                    Index::List(ids) => ids[l] as usize,
+                                };
+                                if !constants.contains(&pos) {
+                                    done[pos] += gi * ti.mul_add(-ti, 1.0);
+                                }
+                            }
                         }
-                        done[*i] += sum;
-                    }
-                    Index::List(ids) => {
-                        for ((&i, &gi), &ti) in ids.iter().zip(&*g).zip(out) {
-                            done[i as usize] += gi * ti.mul_add(-ti, 1.0);
+                    } else {
+                        match a {
+                            Index::Run(s) => {
+                                vmath::add_tanh_grad_inlined::<FMA>(&mut done[*s..*s + n], g, out);
+                            }
+                            Index::Same(i) => {
+                                let mut sum = 0.0;
+                                for (&gi, &ti) in g.iter().zip(out) {
+                                    sum += gi * ti.mul_add(-ti, 1.0);
+                                }
+                                done[*i] += sum;
+                            }
+                            Index::List(ids) => {
+                                for ((&i, &gi), &ti) in ids.iter().zip(&*g).zip(out) {
+                                    done[i as usize] += gi * ti.mul_add(-ti, 1.0);
+                                }
+                            }
                         }
                     }
-                },
+                }
                 Op::Bin(op @ (BinOp::Add | BinOp::Sub), a, b) => {
                     if active(a) {
                         a.scatter_add_inlined::<FMA>(done, g, one);
@@ -1251,10 +1401,20 @@ impl Program {
                 }
                 Op::Bin(BinOp::Mul, a, b) => {
                     if active(a) {
-                        a.scatter_add_inlined::<FMA>(done, g, b.read(vals, n, ta));
+                        let kb = b.read(vals, n, ta);
+                        if HAS_SELECT && !operand_all_finite(kb) {
+                            scatter_add_nonzero_g(a, &constants, done, g, kb);
+                        } else {
+                            a.scatter_add_inlined::<FMA>(done, g, kb);
+                        }
                     }
                     if active(b) {
-                        b.scatter_add_inlined::<FMA>(done, g, a.read(vals, n, ta));
+                        let ka = a.read(vals, n, ta);
+                        if HAS_SELECT && !operand_all_finite(ka) {
+                            scatter_add_nonzero_g(b, &constants, done, g, ka);
+                        } else {
+                            b.scatter_add_inlined::<FMA>(done, g, ka);
+                        }
                     }
                 }
                 Op::Bin(BinOp::Div, a, b) => {
@@ -1312,8 +1472,15 @@ impl Program {
                 }
                 Op::Bin(BinOp::LogAddExp, a, b) => {
                     let (da, db) = aux[batch.aux..batch.aux + 2 * n].split_at(n);
-                    a.scatter_add_inlined::<FMA>(done, g, Operand::Slice(da));
-                    b.scatter_add_inlined::<FMA>(done, g, Operand::Slice(db));
+                    let ka = Operand::Slice(da);
+                    let kb = Operand::Slice(db);
+                    if HAS_SELECT && (!operand_all_finite(ka) || !operand_all_finite(kb)) {
+                        scatter_add_nonzero_g(a, &constants, done, g, ka);
+                        scatter_add_nonzero_g(b, &constants, done, g, kb);
+                    } else {
+                        a.scatter_add_inlined::<FMA>(done, g, ka);
+                        b.scatter_add_inlined::<FMA>(done, g, kb);
+                    }
                 }
                 Op::Bin(BinOp::Log1pSqDiv, a, b) => {
                     let act_a = active(a);
@@ -1379,7 +1546,11 @@ impl Program {
                             y,
                             tb,
                         );
-                        a.scatter_add_inlined::<FMA>(done, g, Operand::Slice(tb));
+                        if HAS_SELECT && !numenomics_core::simd::all_finite(tb) {
+                            scatter_add_nonzero_g(a, &constants, done, g, Operand::Slice(tb));
+                        } else {
+                            a.scatter_add_inlined::<FMA>(done, g, Operand::Slice(tb));
+                        }
                     }
                     if act_b {
                         vmath::zip_with_inlined(
@@ -1398,7 +1569,11 @@ impl Program {
                             y,
                             tb,
                         );
-                        b.scatter_add_inlined::<FMA>(done, g, Operand::Slice(tb));
+                        if HAS_SELECT && !numenomics_core::simd::all_finite(tb) {
+                            scatter_add_nonzero_g(b, &constants, done, g, Operand::Slice(tb));
+                        } else {
+                            b.scatter_add_inlined::<FMA>(done, g, Operand::Slice(tb));
+                        }
                     }
                 }
                 Op::Steps(steps) => {
@@ -1619,6 +1794,180 @@ impl Program {
                         lane_scratch,
                     );
                 }
+                Op::SelectBatch {
+                    cmp,
+                    lhs,
+                    rhs,
+                    then_v,
+                    else_v,
+                } => {
+                    if g.iter().all(|&gi| gi == 0.0) {
+                        continue;
+                    }
+                    let act_t = active(then_v);
+                    let act_e = active(else_v);
+                    if !act_t && !act_e {
+                        continue;
+                    }
+                    let a = lhs.read(vals, n, ta);
+                    let b = rhs.read(vals, n, tb);
+                    select_batch_reverse_operands(
+                        *cmp, a, b, then_v, else_v, act_t, act_e, &constants, done, g,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn call_args_fingerprint(args: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (args.len() as u64);
+    for &a in args {
+        h ^= u64::from(a);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+fn operand_all_finite(op: Operand<'_>) -> bool {
+    match op {
+        Operand::Same(v) => v.is_finite(),
+        Operand::Slice(s) => numenomics_core::simd::all_finite(s),
+    }
+}
+
+#[inline]
+fn scatter_add_nonzero_g(
+    idx: &Index,
+    constants: &core::ops::Range<usize>,
+    done: &mut [f64],
+    g: &[f64],
+    k: Operand<'_>,
+) {
+    for (l, &gi) in g.iter().enumerate() {
+        if gi == 0.0 {
+            continue;
+        }
+        let pos = match idx {
+            Index::Run(s) => *s + l,
+            Index::Same(i) => *i,
+            Index::List(ids) => ids[l] as usize,
+        };
+        if !constants.contains(&pos) {
+            let kv = match k {
+                Operand::Slice(s) => s[l],
+                Operand::Same(c) => c,
+            };
+            done[pos] += gi * kv;
+        }
+    }
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn select_batch_forward_operands(
+    cmp: CmpOp,
+    a: Operand<'_>,
+    b: Operand<'_>,
+    t: Operand<'_>,
+    e: Operand<'_>,
+    out: &mut [f64],
+) {
+    for (l, dst) in out.iter_mut().enumerate() {
+        let av = match a {
+            Operand::Slice(s) => s[l],
+            Operand::Same(c) => c,
+        };
+        let bv = match b {
+            Operand::Slice(s) => s[l],
+            Operand::Same(c) => c,
+        };
+        let tv = match t {
+            Operand::Slice(s) => s[l],
+            Operand::Same(c) => c,
+        };
+        let ev = match e {
+            Operand::Slice(s) => s[l],
+            Operand::Same(c) => c,
+        };
+        *dst = if av.is_nan() || bv.is_nan() {
+            f64::NAN
+        } else if cmp.eval(av, bv) {
+            tv
+        } else {
+            ev
+        };
+    }
+}
+
+#[allow(clippy::inline_always, clippy::too_many_arguments)]
+#[inline(always)]
+fn select_batch_reverse_operands(
+    cmp: CmpOp,
+    a: Operand<'_>,
+    b: Operand<'_>,
+    then_v: &Index,
+    else_v: &Index,
+    act_t: bool,
+    act_e: bool,
+    constants: &core::ops::Range<usize>,
+    done: &mut [f64],
+    g: &[f64],
+) {
+    for (l, &gi) in g.iter().enumerate() {
+        if gi == 0.0 {
+            continue;
+        }
+        let av = match a {
+            Operand::Slice(s) => s[l],
+            Operand::Same(c) => c,
+        };
+        let bv = match b {
+            Operand::Slice(s) => s[l],
+            Operand::Same(c) => c,
+        };
+        if av.is_nan() || bv.is_nan() {
+            if act_t {
+                let pt = match then_v {
+                    Index::Run(s) => *s + l,
+                    Index::Same(i) => *i,
+                    Index::List(ids) => ids[l] as usize,
+                };
+                if !constants.contains(&pt) {
+                    done[pt] += f64::NAN;
+                }
+            }
+            if act_e {
+                let pe = match else_v {
+                    Index::Run(s) => *s + l,
+                    Index::Same(i) => *i,
+                    Index::List(ids) => ids[l] as usize,
+                };
+                if !constants.contains(&pe) {
+                    done[pe] += f64::NAN;
+                }
+            }
+        } else if cmp.eval(av, bv) {
+            if act_t {
+                let pt = match then_v {
+                    Index::Run(s) => *s + l,
+                    Index::Same(i) => *i,
+                    Index::List(ids) => ids[l] as usize,
+                };
+                if !constants.contains(&pt) {
+                    done[pt] += gi;
+                }
+            }
+        } else if act_e {
+            let pe = match else_v {
+                Index::Run(s) => *s + l,
+                Index::Same(i) => *i,
+                Index::List(ids) => ids[l] as usize,
+            };
+            if !constants.contains(&pe) {
+                done[pe] += gi;
             }
         }
     }
@@ -1648,6 +1997,9 @@ pub(crate) struct ProgramBuilder {
     /// Known intervals of the slots; unknown past the end.
     slot_ranges: Vec<(f64, f64)>,
     calls: Vec<Call>,
+    /// Hash-bucketed CSE index over `calls` (keyed by argument-slice fingerprint) so
+    /// plated `ArrayMap` calls deduplicate in `O(1)` instead of `O(|calls|)`.
+    call_cse: HashMap<u64, Vec<usize>>,
     /// Intervals of the first nodes; the rest is computed on demand.
     ranges: Vec<(f64, f64)>,
 }
@@ -1723,17 +2075,25 @@ impl ProgramBuilder {
                 return out.into_iter().map(|v| self.constant(v)).collect();
             }
         }
-        let same = |c: &&Call| c.args == args && *c.map == map;
-        let first = if let Some(c) = self.calls.iter().find(same) {
-            c.first
+        let key = call_args_fingerprint(&args);
+        let found = self.call_cse.get(&key).and_then(|bucket| {
+            bucket
+                .iter()
+                .copied()
+                .find(|&idx| self.calls[idx].args == args && *self.calls[idx].map == map)
+        });
+        let first = if let Some(idx) = found {
+            self.calls[idx].first
         } else {
             let last = self.calls.last();
             let first = last.map_or(self.n_slots, |c| c.first + c.map.n_out());
+            let idx = self.calls.len();
             self.calls.push(Call {
                 map: Arc::new(map),
                 args,
                 first,
             });
+            self.call_cse.entry(key).or_default().push(idx);
             first
         };
         (first..first + n_out).map(|s| self.slot(s)).collect()
@@ -2189,7 +2549,7 @@ impl ProgramBuilder {
                     stack.push(b);
                 }
                 TNode::Slot(_) => {
-                    if let Some((ci, _)) = self.call_index_of(id) {
+                    if let Some((ci, out_idx)) = self.call_index_of(id) {
                         let (map, args, _) = self.call_info(ci);
                         match map {
                             // Only the condition operands (lhs, rhs) execute unconditionally;
@@ -2198,6 +2558,12 @@ impl ProgramBuilder {
                                 stack.extend_from_slice(&args[..args.len().min(2)]);
                             }
                             ArrayMap::CondBranchBatch { .. } => {}
+                            ArrayMap::SelectBatch { n_lanes, .. } => {
+                                if out_idx < *n_lanes && *n_lanes + out_idx < args.len() {
+                                    stack.push(args[out_idx]);
+                                    stack.push(args[*n_lanes + out_idx]);
+                                }
+                            }
                             _ => stack.extend_from_slice(args),
                         }
                     }
@@ -2543,17 +2909,24 @@ impl ProgramBuilder {
     fn fuse_recurrences(&mut self) -> HashMap<u32, u32> {
         let n = node_id(self.tape.nodes.len());
         let mut depth: Vec<u32> = Vec::with_capacity(n as usize);
+        let mut call_depth: Vec<Option<u32>> = vec![None; self.calls.len()];
         for &node in &self.tape.nodes {
             let below = |id: u32| depth[id as usize];
             let d = match node {
                 TNode::Un(_, a) => 1 + below(a),
                 TNode::Bin(_, a, b) => 1 + below(a).max(below(b)),
-                _ => self
-                    .operands(node)
-                    .iter()
-                    .map(|&a| 1 + below(a))
-                    .max()
-                    .unwrap_or(0),
+                TNode::Slot(s) => match self.call_index(s) {
+                    None => 0,
+                    Some(c) => *call_depth[c].get_or_insert_with(|| {
+                        self.calls[c]
+                            .args
+                            .iter()
+                            .map(|&a| 1 + below(a))
+                            .max()
+                            .unwrap_or(0)
+                    }),
+                },
+                TNode::Const(_) | TNode::Hole => 0,
             };
             depth.push(d);
         }
@@ -2663,6 +3036,7 @@ impl ProgramBuilder {
         let mut out = Self::new(self.n_slots, self.slot_ranges.clone());
         let mut new_id = vec![u32::MAX; self.tape.nodes.len()];
         let mut outputs: Vec<Vec<u32>> = vec![Vec::new(); self.calls.len()];
+        let mut call_args_pushed = vec![false; self.calls.len()];
         let mut stack: Vec<u32> = roots.iter().rev().copied().collect();
         while let Some(&id) = stack.last() {
             if new_id[id as usize] != u32::MAX {
@@ -2682,7 +3056,18 @@ impl ProgramBuilder {
                 match node {
                     TNode::Un(_, a) => need(a),
                     TNode::Bin(_, a, b) => [a, b].into_iter().for_each(need),
-                    _ => self.operands(node).iter().copied().for_each(need),
+                    TNode::Slot(s) => {
+                        if let Some(c) = self.call_index(s)
+                            && outputs[c].is_empty()
+                            && !call_args_pushed[c]
+                        {
+                            call_args_pushed[c] = true;
+                            for &a in &self.calls[c].args {
+                                need(a);
+                            }
+                        }
+                    }
+                    TNode::Const(_) | TNode::Hole => {}
                 }
             }
             if stack.len() > waiting {
@@ -2723,6 +3108,7 @@ impl ProgramBuilder {
             .map(|i| self.match_tanh(node_id(i)))
             .collect();
         let mut needed = vec![false; nodes.len()];
+        let mut call_needed = vec![false; self.calls.len()];
         for &r in roots {
             needed[r as usize] = true;
         }
@@ -2739,8 +3125,13 @@ impl ProgramBuilder {
                         needed[b as usize] = true;
                     }
                     TNode::Slot(s) => {
-                        for &a in self.call_index(s).iter().flat_map(|&c| &self.calls[c].args) {
-                            needed[a as usize] = true;
+                        if let Some(c) = self.call_index(s)
+                            && !call_needed[c]
+                        {
+                            call_needed[c] = true;
+                            for &a in &self.calls[c].args {
+                                needed[a as usize] = true;
+                            }
                         }
                     }
                     TNode::Const(_) | TNode::Hole => {}
@@ -2749,6 +3140,7 @@ impl ProgramBuilder {
         }
         let mut position = vec![u32::MAX; nodes.len()];
         let mut level = vec![0_u32; nodes.len()];
+        let mut call_level: Vec<Option<u32>> = vec![None; self.calls.len()];
         // Groups in execution order: every operand has a smaller level.
         let mut groups: Vec<(u32, GroupKind, Vec<u32>)> = Vec::new();
         let mut group_of: HashMap<(u32, GroupKind), usize> = HashMap::new();
@@ -2764,7 +3156,11 @@ impl ProgramBuilder {
                             position[i] = node_id(s);
                             continue;
                         }
-                        Some(c) => (GroupKind::Call(c), after(&self.calls[c].args)),
+                        Some(c) => {
+                            let lv =
+                                *call_level[c].get_or_insert_with(|| after(&self.calls[c].args));
+                            (GroupKind::Call(c), lv)
+                        }
                     },
                     TNode::Const(_) => continue,
                     TNode::Hole => unreachable!("holes are refused on import"),
@@ -2826,6 +3222,7 @@ impl ProgramBuilder {
             n_vals: n_slots + constants.len(),
             constants,
             n_aux: 0,
+            has_select_batch: false,
             batches: Vec::with_capacity(groups.len()),
         };
         for (g, (_, kind, ids)) in groups.into_iter().enumerate() {
@@ -2871,6 +3268,42 @@ impl ProgramBuilder {
                                 },
                                 n_out,
                                 nw,
+                            );
+                        }
+                        ArrayMap::SelectBatch { cmp, n_lanes } => {
+                            let n = *n_lanes;
+                            let raw_cols = [
+                                args[0..n].to_vec(),
+                                args[n..2 * n].to_vec(),
+                                args[2 * n..3 * n].to_vec(),
+                                args[3 * n..4 * n].to_vec(),
+                            ];
+                            let (order, _) = arrange(&raw_cols);
+                            let mut inv_order = vec![0_usize; n];
+                            for (new_l, &old_l) in order.iter().enumerate() {
+                                inv_order[old_l] = new_l;
+                            }
+                            for &id in &ids {
+                                if let TNode::Slot(s) = nodes[id as usize] {
+                                    position[id as usize] =
+                                        node_id(program.n_vals + inv_order[s - first]);
+                                }
+                            }
+                            let perm = |col: &[u32]| {
+                                let v: Vec<u32> = order.iter().map(|&i| col[i]).collect();
+                                Index::new(&v)
+                            };
+                            program.has_select_batch = true;
+                            program.push(
+                                Op::SelectBatch {
+                                    cmp: *cmp,
+                                    lhs: perm(&raw_cols[0]),
+                                    rhs: perm(&raw_cols[1]),
+                                    then_v: perm(&raw_cols[2]),
+                                    else_v: perm(&raw_cols[3]),
+                                },
+                                n,
+                                0,
                             );
                         }
                         ArrayMap::HypotBatch { n } => {

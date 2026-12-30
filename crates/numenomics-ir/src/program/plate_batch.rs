@@ -242,6 +242,35 @@ impl Program {
                 Op::Map2(map, a, b) => {
                     self.forward_map_lanes(batch, map, a, Some(b), k, vals_soa, aux_soa, ls);
                 }
+                Op::SelectBatch {
+                    cmp,
+                    lhs,
+                    rhs,
+                    then_v,
+                    else_v,
+                } => {
+                    let n = batch.n;
+                    for j in 0..n {
+                        let out_row = self
+                            .dyn_row(batch.out + j)
+                            .expect("computed node is dynamic");
+                        let a_pos = index_pos(lhs, j);
+                        let b_pos = index_pos(rhs, j);
+                        let t_pos = index_pos(then_v, j);
+                        let e_pos = index_pos(else_v, j);
+                        for l in 0..k {
+                            let av = self.val_at(vals_soa, k, a_pos, l);
+                            let bv = self.val_at(vals_soa, k, b_pos, l);
+                            vals_soa[out_row * k + l] = if av.is_nan() || bv.is_nan() {
+                                f64::NAN
+                            } else if cmp.eval(av, bv) {
+                                self.val_at(vals_soa, k, t_pos, l)
+                            } else {
+                                self.val_at(vals_soa, k, e_pos, l)
+                            };
+                        }
+                    }
+                }
                 Op::CondBranchBatch {
                     branch,
                     cols,
@@ -654,6 +683,49 @@ impl Program {
                         adj_soa,
                         ls,
                     );
+                }
+                Op::SelectBatch {
+                    cmp,
+                    lhs,
+                    rhs,
+                    then_v,
+                    else_v,
+                } => {
+                    let n = batch.n;
+                    for j in 0..n {
+                        let out_row = self
+                            .dyn_row(batch.out + j)
+                            .expect("computed node is dynamic");
+                        let a_pos = index_pos(lhs, j);
+                        let b_pos = index_pos(rhs, j);
+                        let t_row = self.dyn_row(index_pos(then_v, j));
+                        let e_row = self.dyn_row(index_pos(else_v, j));
+                        if t_row.is_none() && e_row.is_none() {
+                            continue;
+                        }
+                        for l in 0..k {
+                            let gi = adj_soa[out_row * k + l];
+                            if gi == 0.0 {
+                                continue;
+                            }
+                            let av = self.val_at(vals_soa, k, a_pos, l);
+                            let bv = self.val_at(vals_soa, k, b_pos, l);
+                            if av.is_nan() || bv.is_nan() {
+                                if let Some(tr) = t_row {
+                                    adj_soa[tr * k + l] += f64::NAN;
+                                }
+                                if let Some(er) = e_row {
+                                    adj_soa[er * k + l] += f64::NAN;
+                                }
+                            } else if cmp.eval(av, bv) {
+                                if let Some(tr) = t_row {
+                                    adj_soa[tr * k + l] += gi;
+                                }
+                            } else if let Some(er) = e_row {
+                                adj_soa[er * k + l] += gi;
+                            }
+                        }
+                    }
                 }
                 Op::CondBranchBatch {
                     branch,
@@ -1491,10 +1563,14 @@ impl ProgramBuilder {
     /// with the same rank are mutually independent, even when their scalar operand trees have
     /// slightly different depths (as in `friends_hmetad_sdt`).
     pub(super) fn fuse_plate_maps_pass(&mut self, roots: &[u32]) -> HashMap<u32, u32> {
-        let has_fusable = self
-            .calls
-            .iter()
-            .any(|c| matches!(&*c.map, ArrayMap::Hypot | ArrayMap::CondBranch(_)));
+        let has_fusable = self.calls.iter().any(|c| {
+            matches!(
+                &*c.map,
+                ArrayMap::Hypot
+                    | ArrayMap::CondBranch(_)
+                    | ArrayMap::SelectBatch { n_lanes: 1, .. }
+            )
+        });
         if !has_fusable {
             return HashMap::new();
         }
@@ -1540,7 +1616,13 @@ impl ProgramBuilder {
             .iter()
             .enumerate()
             .map(|(c, call)| {
-                call_live[c] && matches!(&*call.map, ArrayMap::Hypot | ArrayMap::CondBranch(_))
+                call_live[c]
+                    && matches!(
+                        &*call.map,
+                        ArrayMap::Hypot
+                            | ArrayMap::CondBranch(_)
+                            | ArrayMap::SelectBatch { n_lanes: 1, .. }
+                    )
             })
             .collect();
 
@@ -1578,8 +1660,14 @@ impl ProgramBuilder {
         }
 
         let mut hypot_groups: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-        // Per rank, distinct structurally-identical CondBranch groups `(template_call, call_indices)`.
-        let mut branch_groups: BTreeMap<u32, Vec<(usize, Vec<usize>)>> = BTreeMap::new();
+        // Per `(rank, cmp)`, scalar `SelectBatch { n_lanes: 1 }` calls fused into one ranged op.
+        let mut select_groups: BTreeMap<(u32, crate::array_map::CmpOp), Vec<usize>> =
+            BTreeMap::new();
+        // Per `(rank, fingerprint)`, distinct structurally-identical CondBranch groups
+        // `(template_call, call_indices)`. Hash-bucketing avoids `O(N^2)` linear scans when `N`
+        // unfusible CondBranches sit at the same rank.
+        let mut branch_groups: BTreeMap<u32, HashMap<u64, Vec<(usize, Vec<usize>)>>> =
+            BTreeMap::new();
 
         for (c, call) in self.calls.iter().enumerate() {
             if !is_fusable_call[c] {
@@ -1590,8 +1678,16 @@ impl ProgramBuilder {
                 ArrayMap::Hypot => {
                     hypot_groups.entry(rank).or_default().push(c);
                 }
+                ArrayMap::SelectBatch { cmp, n_lanes: 1 } => {
+                    select_groups.entry((rank, *cmp)).or_default().push(c);
+                }
                 ArrayMap::CondBranch(br) => {
-                    let list = branch_groups.entry(rank).or_default();
+                    let fp = cond_branch_fingerprint(br);
+                    let list = branch_groups
+                        .entry(rank)
+                        .or_default()
+                        .entry(fp)
+                        .or_default();
                     if let Some((_, group)) = list.iter_mut().find(|(rep, _)| {
                         matches!(&*self.calls[*rep].map, ArrayMap::CondBranch(r) if r.exact_eq(br))
                     }) {
@@ -1627,36 +1723,58 @@ impl ProgramBuilder {
             }
         }
 
+        // Emit batched SelectBatch calls.
+        for ((_, cmp), group) in select_groups {
+            if group.len() < 2 {
+                continue;
+            }
+            let n_lanes = group.len();
+            let mut args = Vec::with_capacity(4 * n_lanes);
+            for col in 0..4 {
+                for &c in &group {
+                    args.push(self.calls[c].args[col]);
+                }
+            }
+            let outs = self.call(ArrayMap::SelectBatch { cmp, n_lanes }, args);
+            for (l, &c) in group.iter().enumerate() {
+                if let Some(node) = call_outs[c][0] {
+                    replaced.insert(node, outs[l]);
+                }
+            }
+        }
+
         // Emit batched CondBranch calls.
-        for (_, groups) in branch_groups {
-            for (rep, group) in groups {
-                if group.len() < 2 {
-                    continue;
-                }
-                let n_lanes = group.len();
-                let ArrayMap::CondBranch(template) = &*self.calls[rep].map else {
-                    unreachable!("branch_groups only holds CondBranch calls");
-                };
-                let branch = (**template).clone();
-                let n_cols = 2 + branch.n_captured;
-                let n_out = branch.n_out;
-                let mut args = Vec::with_capacity(n_cols * n_lanes);
-                for col in 0..n_cols {
-                    for &c in &group {
-                        args.push(self.calls[c].args[col]);
+        for (_, buckets) in branch_groups {
+            for (_, groups) in buckets {
+                for (rep, group) in groups {
+                    if group.len() < 2 {
+                        continue;
                     }
-                }
-                let outs = self.call(
-                    ArrayMap::CondBranchBatch {
-                        branch: Box::new(branch),
-                        n_lanes,
-                    },
-                    args,
-                );
-                for (l, &c) in group.iter().enumerate() {
-                    for o in 0..n_out {
-                        if let Some(node) = call_outs[c][o] {
-                            replaced.insert(node, outs[o * n_lanes + l]);
+                    let n_lanes = group.len();
+                    let ArrayMap::CondBranch(template) = &*self.calls[rep].map else {
+                        unreachable!("branch_groups only holds CondBranch calls");
+                    };
+                    let branch = (**template).clone();
+                    let n_cols = 2 + branch.n_captured;
+                    let n_out = branch.n_out;
+                    let mut args = Vec::with_capacity(n_cols * n_lanes);
+                    for col in 0..n_cols {
+                        for &c in &group {
+                            args.push(self.calls[c].args[col]);
+                        }
+                    }
+                    let outs = self.call(
+                        ArrayMap::CondBranchBatch {
+                            branch: Box::new(branch),
+                            n_lanes,
+                        },
+                        args,
+                    );
+                    for (l, &c) in group.iter().enumerate() {
+                        for o in 0..n_out {
+                            if let Some(node) = call_outs[c][o] {
+                                replaced.insert(node, outs[o * n_lanes + l]);
+                            }
                         }
                     }
                 }
@@ -1665,6 +1783,31 @@ impl ProgramBuilder {
 
         replaced
     }
+}
+
+/// Fast structural hash for bucketing `CondBranch` calls in `O(1)` before exact comparison.
+fn cond_branch_fingerprint(br: &CondBranch) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(br.cmp as u64);
+    mix(br.n_captured as u64);
+    mix(br.n_out as u64);
+    mix(br.then_prog.n_vals() as u64);
+    mix(br.then_prog.n_aux() as u64);
+    mix(br.then_prog.constants.len() as u64);
+    for &c in &br.then_prog.constants {
+        mix(c.to_bits());
+    }
+    mix(br.else_prog.n_vals() as u64);
+    mix(br.else_prog.n_aux() as u64);
+    mix(br.else_prog.constants.len() as u64);
+    for &c in &br.else_prog.constants {
+        mix(c.to_bits());
+    }
+    h
 }
 
 #[cfg(test)]

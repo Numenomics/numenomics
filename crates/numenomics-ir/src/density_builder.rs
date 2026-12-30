@@ -4,6 +4,8 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::array_map::{ArrayMap, CmpOp, CondBranch, ConstMatrix, packed};
 use crate::compiled_density::{CompiledDensity, DensityBuilder};
 use crate::graph::{Expr, FactorKind};
@@ -12,7 +14,7 @@ use crate::program::{Program, ProgramBuilder, ProgramScratch};
 use crate::sparse_gaussian::SparseGaussianPlan;
 
 /// Comparison operator for conditional branches in [`NativeDensityBuilder`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum BranchCmp {
     /// `<`
     Lt,
@@ -405,6 +407,49 @@ impl NativeDensityBuilder {
     pub fn hypot(&mut self, a: Expr, b: Expr) -> Result<Expr, String> {
         let out = self.inner.call(ArrayMap::Hypot, &[a, b])?;
         Ok(out[0].clone())
+    }
+
+    /// Lane-vectorized branchless `select(cmp(lhs[i], rhs[i]), then_vals[i], else_vals[i])`
+    /// over `n = lhs.len()` lanes.
+    ///
+    /// Callers MUST ensure both `then_vals` and `else_vals` are non-faulting and finite on
+    /// untaken lanes (e.g. via structural safety proof and input masking); whenever that cannot
+    /// be proven, fail closed to [`Self::cond_branch`] / [`Self::cond_branch_maps`].
+    ///
+    /// # Errors
+    /// Returns an error string if input slice lengths mismatch or lowering fails.
+    pub fn select_batch(
+        &mut self,
+        cmp: BranchCmp,
+        lhs: &[Expr],
+        rhs: &[Expr],
+        then_vals: &[Expr],
+        else_vals: &[Expr],
+    ) -> Result<Vec<Expr>, String> {
+        let n_lanes = lhs.len();
+        if rhs.len() != n_lanes || then_vals.len() != n_lanes || else_vals.len() != n_lanes {
+            return Err(format!(
+                "select_batch len mismatch: lhs={n_lanes}, rhs={}, then={}, else={}",
+                rhs.len(),
+                then_vals.len(),
+                else_vals.len()
+            ));
+        }
+        if n_lanes == 0 {
+            return Ok(Vec::new());
+        }
+        let mut args = Vec::with_capacity(4 * n_lanes);
+        args.extend_from_slice(lhs);
+        args.extend_from_slice(rhs);
+        args.extend_from_slice(then_vals);
+        args.extend_from_slice(else_vals);
+        self.inner.call(
+            ArrayMap::SelectBatch {
+                cmp: cmp.into(),
+                n_lanes,
+            },
+            &args,
+        )
     }
 
     /// Conditional branch executing only the active sub-program in forward and reverse mode.

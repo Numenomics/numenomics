@@ -1641,3 +1641,108 @@ model bern_logit_hmm[seq Time, State](y: int[Time]) {
         }
     }
 }
+
+#[test]
+#[allow(clippy::cast_precision_loss)]
+fn plated_dyn_select_ranged_lowering_zero_alloc_hot_path() {
+    let src = r"
+model plated_dyn_select[N](x: real[N], y: real[N]) {
+    a ~ normal(0, 2)
+    b ~ normal(0, 2)
+    log_s ~ normal(0, 1)
+    s = exp(log_s)
+    plate i in N {
+        r = (y[i] - (a + b * x[i])) / s
+        potential(a, b, log_s) += select(
+            r > 0.0,
+            -0.5 * r * r - log_s,
+            -1.5 * (log1p(exp(-r)) - 0.6931471805599453 + 0.5 * r) - 0.5 * r * r - log_s
+        )
+    }
+}
+";
+    let model = parse_model(src, "plated_dyn_select");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile plan");
+
+    for n in [32_usize, 512, 2048] {
+        let x: Vec<f64> = (0..n)
+            .map(|i| -1.5 + 3.0 * (i as f64) / ((n - 1) as f64))
+            .collect();
+        let y: Vec<f64> = (0..n)
+            .map(|i| 0.3 - 0.4 * x[i] + if i % 2 == 0 { 0.7 } else { -0.8 })
+            .collect();
+        let bound = BoundData::new()
+            .with_dim("N", n)
+            .with_reals("x", x)
+            .with_reals("y", y);
+        let posterior = ReducedPosterior::bind(plan.clone(), &bound).expect("bind posterior");
+        let mg = posterior
+            .build_model_graph(&bound, "num")
+            .expect("expected ModelGraph for plated_dyn_select");
+        let compiled = mg
+            .compile_density()
+            .expect("ModelGraph::compile_density must succeed");
+
+        let q_base = [0.25_f64, -0.35, 0.15];
+        let mut grad = [0.0_f64; 3];
+        let mut r_scratch = ReducedScratch::default();
+        let mut cd_scratch = numenomics_ir::DensityScratch::default();
+
+        // Warmup both ReducedPosterior and CompiledDensity scratches.
+        for _ in 0..4 {
+            let lp_r = posterior
+                .eval_value_grad(&q_base, &mut grad, &mut r_scratch)
+                .as_finite()
+                .expect("finite warmup red");
+            let lp_c = compiled.log_density_grad(&q_base, &mut grad, &mut cd_scratch);
+            assert!((lp_r - lp_c).abs() < 1e-12, "N={n}: {lp_r} vs {lp_c}");
+        }
+
+        // Steady-state ReducedPosterior MUST allocate 0 bytes!
+        let mut q = q_base;
+        let (_, red_stats) = measure_allocs(|| {
+            let mut acc = 0.0_f64;
+            for iter in 0..40_u32 {
+                q[0] = q_base[0] + 0.01 * f64::from(iter % 5);
+                let lp = posterior
+                    .eval_value_grad(black_box(&q), &mut grad, &mut r_scratch)
+                    .as_finite()
+                    .expect("finite red");
+                let lp_v = posterior
+                    .eval_value(black_box(&q), &mut r_scratch)
+                    .as_finite()
+                    .expect("finite red val");
+                acc += lp + lp_v + grad[0];
+            }
+            black_box(acc)
+        });
+        assert_eq!(
+            red_stats.count, 0,
+            "plated_dyn_select N={n} ReducedPosterior allocated: {red_stats:?}"
+        );
+        assert_eq!(
+            red_stats.bytes, 0,
+            "plated_dyn_select N={n} ReducedPosterior allocated bytes: {red_stats:?}"
+        );
+
+        // Steady-state ModelGraph CompiledDensity MUST allocate 0 bytes!
+        let (_, cd_stats) = measure_allocs(|| {
+            let mut acc = 0.0_f64;
+            for iter in 0..40_u32 {
+                q[0] = q_base[0] + 0.01 * f64::from(iter % 5);
+                let lp = compiled.log_density_grad(black_box(&q), &mut grad, &mut cd_scratch);
+                let lp_v = compiled.log_density(black_box(&q), &mut cd_scratch);
+                acc += lp + lp_v + grad[0];
+            }
+            black_box(acc)
+        });
+        assert_eq!(
+            cd_stats.count, 0,
+            "plated_dyn_select N={n} CompiledDensity allocated: {cd_stats:?}"
+        );
+        assert_eq!(
+            cd_stats.bytes, 0,
+            "plated_dyn_select N={n} CompiledDensity allocated bytes: {cd_stats:?}"
+        );
+    }
+}

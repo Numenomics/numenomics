@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::LN_2;
 
+use numenomics_ir::density_builder::BranchCmp;
 use numenomics_ir::graph::{
     BinOp, Expr, FactorGraph, FactorKind as IrFactorKind, LinearGaussianSpec, LocalTape, NoiseKind,
     OffsetKind, OpaqueLeafSpec, UnOp,
@@ -2119,6 +2120,9 @@ impl FgLowerCtx<'_> {
                     let branch = if cv == 0.0 { args[2] } else { args[1] };
                     return self.lower_potential_expr(branch);
                 }
+                if self.try_lower_dynamic_select_potential(args[0], args[1], args[2])? {
+                    return Ok(());
+                }
             }
             ExprKind::Call { kernel, args }
                 if matches!(
@@ -2173,6 +2177,237 @@ impl FgLowerCtx<'_> {
             self.emit_expr_factor("potential", v)?;
         }
         Ok(())
+    }
+
+    /// Lowers a dynamic `select(cmp(lhs, rhs), then_expr, else_expr)` potential into
+    /// [`IrFactorKind::SelectExpression`] when both branches are structurally non-faulting
+    /// total expressions (failing closed to `Ok(false)` -> `Opaque` whenever non-faulting
+    /// cannot be proven).
+    fn try_lower_dynamic_select_potential(
+        &mut self,
+        cond_id: ExprId,
+        then_id: ExprId,
+        else_id: ExprId,
+    ) -> Result<bool, String> {
+        let Some((cmp, lhs_id, rhs_id)) = self.extract_direct_cmp(cond_id) else {
+            return Ok(false);
+        };
+        if !self.fg_expr_is_total_safe(then_id, lhs_id, rhs_id)
+            || !self.fg_expr_is_total_safe(else_id, lhs_id, rhs_id)
+        {
+            return Ok(false);
+        }
+        let Ok(lhs_t) = self.lower_expr(lhs_id) else {
+            return Ok(false);
+        };
+        let Ok(rhs_t) = self.lower_expr(rhs_id) else {
+            return Ok(false);
+        };
+        if lhs_t.data.iter().all(|e| e.as_const().is_some())
+            && rhs_t.data.iter().all(|e| e.as_const().is_some())
+        {
+            return Ok(false);
+        }
+        let Ok(then_t) = self.lower_expr(then_id) else {
+            return Ok(false);
+        };
+        let Ok(else_t) = self.lower_expr(else_id) else {
+            return Ok(false);
+        };
+        if !lhs_t
+            .data
+            .iter()
+            .chain(&rhs_t.data)
+            .chain(&then_t.data)
+            .chain(&else_t.data)
+            .all(|v| matches!(v, FgVal::Pure(_)))
+        {
+            return Ok(false);
+        }
+        let (out_dims, out_shape) = broadcast_dims_nary(&[
+            (&lhs_t.dims, &lhs_t.shape),
+            (&rhs_t.dims, &rhs_t.shape),
+            (&then_t.dims, &then_t.shape),
+            (&else_t.dims, &else_t.shape),
+        ])?;
+        let total: usize = out_shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(out_shape.is_empty()));
+        let guard_cmp_val = |e: Expr| -> Expr {
+            if let Some(c) = e.as_const() {
+                if c.is_finite() { e } else { Expr::c(f64::NAN) }
+            } else {
+                assert_finite_expr(e.clone()) + e
+            }
+        };
+        for flat in 0..total {
+            let (FgVal::Pure(le), FgVal::Pure(re), FgVal::Pure(te), FgVal::Pure(ee)) = (
+                index_broadcast(&lhs_t, &out_dims, &out_shape, flat)?,
+                index_broadcast(&rhs_t, &out_dims, &out_shape, flat)?,
+                index_broadcast(&then_t, &out_dims, &out_shape, flat)?,
+                index_broadcast(&else_t, &out_dims, &out_shape, flat)?,
+            ) else {
+                unreachable!("verified pure above");
+            };
+            let label = self.next_label("select_potential");
+            self.fg
+                .add_factor(
+                    label,
+                    IrFactorKind::SelectExpression { cmp },
+                    &[guard_cmp_val(le), guard_cmp_val(re), te, ee],
+                )
+                .map_err(|e| format!("add SelectExpression factor: {e}"))?;
+        }
+        Ok(true)
+    }
+
+    fn extract_direct_cmp(&self, expr_id: ExprId) -> Option<(BranchCmp, ExprId, ExprId)> {
+        let map_cmp = |op: MapOp| -> Option<BranchCmp> {
+            match op {
+                MapOp::Lt => Some(BranchCmp::Lt),
+                MapOp::Le => Some(BranchCmp::Le),
+                MapOp::Gt => Some(BranchCmp::Gt),
+                MapOp::Ge => Some(BranchCmp::Ge),
+                MapOp::Eq => Some(BranchCmp::Eq),
+                MapOp::Ne => Some(BranchCmp::Ne),
+                _ => None,
+            }
+        };
+        let invert = |c: BranchCmp| -> BranchCmp {
+            match c {
+                BranchCmp::Lt => BranchCmp::Ge,
+                BranchCmp::Le => BranchCmp::Gt,
+                BranchCmp::Gt => BranchCmp::Le,
+                BranchCmp::Ge => BranchCmp::Lt,
+                BranchCmp::Eq => BranchCmp::Ne,
+                BranchCmp::Ne => BranchCmp::Eq,
+            }
+        };
+        let node = self.density.exprs.get(expr_id)?;
+        match &node.kind {
+            ExprKind::Map { op, args } if args.len() == 2 => {
+                Some((map_cmp(*op)?, args[0], args[1]))
+            }
+            ExprKind::Map {
+                op: MapOp::Not,
+                args,
+            } if args.len() == 1 => {
+                let ExprKind::Map {
+                    op: inner_op,
+                    args: inner_args,
+                } = &self.density.exprs.get(args[0])?.kind
+                else {
+                    return None;
+                };
+                if inner_args.len() != 2 {
+                    return None;
+                }
+                Some((invert(map_cmp(*inner_op)?), inner_args[0], inner_args[1]))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `true` iff `root` only uses strictly non-faulting total operations (plus
+    /// already-evaluated comparison operands `lhs_id`/`rhs_id`), finite atoms, and
+    /// statically indexed gathers so eager evaluation in `FactorKind::SelectExpression`
+    /// cannot domain-fault or inject `NaN`.
+    fn fg_expr_is_total_safe(&self, root: ExprId, lhs_id: ExprId, rhs_id: ExprId) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) || id == lhs_id || id == rhs_id {
+                continue;
+            }
+            let Some(node) = self.density.exprs.get(id) else {
+                return false;
+            };
+            match &node.kind {
+                ExprKind::Atom { atom, .. } => match atom {
+                    Atom::Const(lit) | Atom::Fill { value: lit } => {
+                        if !lit_to_f64(lit).is_finite() {
+                            return false;
+                        }
+                    }
+                    Atom::PlateIndex(d) => {
+                        if !self.plate_indices.contains_key(d) {
+                            return false;
+                        }
+                    }
+                    Atom::Ref(vid) => {
+                        let Some(t) = self.vars.get(vid) else {
+                            return false;
+                        };
+                        if !t.data.iter().all(|v| match v {
+                            FgVal::Pure(e) => e.as_const().is_none_or(f64::is_finite),
+                            FgVal::Opaque(_) => false,
+                        }) {
+                            return false;
+                        }
+                    }
+                },
+                ExprKind::Gather { source, index, .. } => {
+                    let Some(ExprKind::Atom {
+                        atom: Atom::Ref(vid),
+                        ..
+                    }) = self.density.exprs.get(*source).map(|n| &n.kind)
+                    else {
+                        return false;
+                    };
+                    if !self.vars.contains_key(vid) {
+                        return false;
+                    }
+                    // Allow plate-index or constant-data gathers only.
+                    let Some(idx_node) = self.density.exprs.get(*index) else {
+                        return false;
+                    };
+                    match &idx_node.kind {
+                        ExprKind::Atom {
+                            atom: Atom::PlateIndex(d),
+                            ..
+                        } if self.plate_indices.contains_key(d) => {}
+                        ExprKind::Atom {
+                            atom: Atom::Const(_),
+                            ..
+                        } => {}
+                        _ => return false,
+                    }
+                }
+                ExprKind::Map { op, args } => {
+                    if !matches!(
+                        op,
+                        MapOp::Neg
+                            | MapOp::Abs
+                            | MapOp::Tanh
+                            | MapOp::Sigmoid
+                            | MapOp::Softplus
+                            | MapOp::Log1pExp
+                            | MapOp::Sin
+                            | MapOp::Cos
+                            | MapOp::Atan
+                            | MapOp::TanHalfInv
+                            | MapOp::Relu
+                            | MapOp::NormalCdf
+                            | MapOp::LogAddExp
+                            | MapOp::Expand(_)
+                            | MapOp::Add
+                            | MapOp::Sub
+                            | MapOp::Mul
+                            | MapOp::Square
+                    ) {
+                        return false;
+                    }
+                    stack.extend(args.iter().copied());
+                }
+                ExprKind::Reduce { .. }
+                | ExprKind::Contract { .. }
+                | ExprKind::LinOp(_)
+                | ExprKind::Scan { .. }
+                | ExprKind::Call { .. } => return false,
+            }
+        }
+        true
     }
 
     #[allow(clippy::too_many_lines)]

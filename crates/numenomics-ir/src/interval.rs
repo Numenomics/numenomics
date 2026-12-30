@@ -568,6 +568,31 @@ impl Real for Interval {
         }
         Self::sanitize(a.lo.min(b.lo), a.hi.min(b.hi))
     }
+    fn select_cmp(
+        cmp: crate::density_builder::BranchCmp,
+        lhs: &Self,
+        rhs: &Self,
+        then_v: &Self,
+        else_v: &Self,
+    ) -> Self {
+        let cmp = crate::array_map::CmpOp::from(cmp);
+        if lhs.lo.is_nan() || lhs.hi.is_nan() || rhs.lo.is_nan() || rhs.hi.is_nan() {
+            return Self::ENTIRE;
+        }
+        if cmp.definitely_true(lhs.lo, lhs.hi, rhs.lo, rhs.hi) {
+            *then_v
+        } else if cmp.definitely_false(lhs.lo, lhs.hi, rhs.lo, rhs.hi) {
+            *else_v
+        } else if then_v.lo.is_nan()
+            || then_v.hi.is_nan()
+            || else_v.lo.is_nan()
+            || else_v.hi.is_nan()
+        {
+            Self::ENTIRE
+        } else {
+            Self::sanitize(then_v.lo.min(else_v.lo), then_v.hi.max(else_v.hi))
+        }
+    }
     fn log_add_exp(a: &Self, b: &Self) -> Self {
         Self::logsumexp(&[*a, *b])
     }
