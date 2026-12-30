@@ -437,13 +437,37 @@ fn validate_draw_inputs(
 /// Readable zero-copy by Python `pyarrow.ipc.open_file`, R `arrow::read_ipc_file`, and Julia `Arrow.Table`.
 ///
 /// # Errors
-/// Returns an error string on invalid dimensions, overflow, or mismatched buffer length.
-#[allow(clippy::too_many_lines)]
+/// Returns an error string on invalid dimensions, overflow, mismatched buffer length, or if the
+/// encoded Arrow file exceeds `SAFE_MAX_EXPORT_BYTES`.
 pub fn write_draws_arrow_ipc(
     param_names: &[String],
     flat_draws: &[f64],
     n_chains: usize,
     n_draws: usize,
+) -> Result<Vec<u8>, String> {
+    export_draws_arrow_with_limit(
+        param_names,
+        flat_draws,
+        n_chains,
+        n_draws,
+        SAFE_MAX_EXPORT_BYTES,
+    )
+}
+
+/// Encodes flat `[n_chains, n_draws, n_params]` posterior draws into an **Apache Arrow IPC File**
+/// enforcing an exact encoded byte cap (`max_bytes`) against the real schema, record batch, body,
+/// and footer byte sizes prior to allocating the output buffer.
+///
+/// # Errors
+/// Returns an error string on invalid dimensions, overflow, mismatched buffer length, or if the
+/// exact encoded Arrow IPC file exceeds `max_bytes`.
+#[allow(clippy::too_many_lines)]
+pub fn export_draws_arrow_with_limit(
+    param_names: &[String],
+    flat_draws: &[f64],
+    n_chains: usize,
+    n_draws: usize,
+    max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
     let total_rows = validate_draw_inputs(param_names, flat_draws, n_chains, n_draws)?;
     let n_params = param_names.len();
@@ -452,7 +476,11 @@ pub fn write_draws_arrow_ipc(
     let mut cols: Vec<(&str, ArrowColType)> = Vec::with_capacity(2 + n_params);
     cols.push(("chain", ArrowColType::Int32));
     cols.push(("draw", ArrowColType::Int32));
+    let mut total_name_bytes = "chain".len() + "draw".len();
     for name in param_names {
+        total_name_bytes = total_name_bytes
+            .checked_add(name.len())
+            .ok_or_else(|| "Arrow schema field name length overflow".to_owned())?;
         cols.push((name.as_str(), ArrowColType::Float64));
     }
 
@@ -480,32 +508,66 @@ pub fn write_draws_arrow_ipc(
             .checked_add(data_bytes)
             .and_then(|v| checked_align_up(v, ARROW_BUFFER_ALIGNMENT))
             .ok_or_else(|| "Arrow body size overflow".to_owned())?;
-        if next_cursor > SAFE_MAX_EXPORT_BYTES {
+        if next_cursor > max_bytes {
             return Err(format!(
-                "Arrow IPC body ({next_cursor} bytes) exceeds safe WASM export limit ({SAFE_MAX_EXPORT_BYTES} bytes)"
+                "Arrow IPC body ({next_cursor} bytes) exceeds export limit ({max_bytes} bytes)"
             ));
         }
         body_cursor = next_cursor;
     }
+
+    // Fast pre-check before building Schema + Footer FlatBuffers (field names appear in both).
+    let min_meta_and_body = total_name_bytes
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(body_cursor))
+        .ok_or_else(|| "Arrow IPC metadata size overflow".to_owned())?;
+    if min_meta_and_body > max_bytes {
+        return Err(format!(
+            "Arrow IPC output (at least {min_meta_and_body} bytes) exceeds export limit ({max_bytes} bytes)"
+        ));
+    }
+
     let body_length =
         i64::try_from(body_cursor).map_err(|_| "Arrow body size exceeds i64".to_owned())?;
 
+    // Build all FlatBuffer metadata sections up front to compute the EXACT encoded file size
+    // before allocating the final output buffer.
     let schema_fb = fb_build_schema_message(&cols);
-    let rb_fb = fb_build_record_batch_message(n_rows_i64, &nodes, &buffers, body_length);
+    let schema_msg_len = checked_align_up(schema_fb.len(), 8)
+        .and_then(|v| v.checked_add(8))
+        .ok_or_else(|| "Arrow schema message length overflow".to_owned())?;
+    let batch_offset_usize = 8usize
+        .checked_add(schema_msg_len)
+        .ok_or_else(|| "Arrow batch offset overflow".to_owned())?;
+    let batch_offset = i64::try_from(batch_offset_usize)
+        .map_err(|_| "Arrow batch offset exceeds i64".to_owned())?;
 
-    let est_size = 64usize
-        .checked_add(schema_fb.len())
-        .and_then(|v| v.checked_add(rb_fb.len()))
+    let rb_fb = fb_build_record_batch_message(n_rows_i64, &nodes, &buffers, body_length);
+    let rb_msg_len = checked_align_up(rb_fb.len(), 8)
+        .and_then(|v| v.checked_add(8))
+        .ok_or_else(|| "Arrow record-batch message length overflow".to_owned())?;
+    let meta_data_length = i32::try_from(rb_msg_len)
+        .map_err(|_| "Arrow metadata block length exceeds i32".to_owned())?;
+
+    let block = encode_block(batch_offset, meta_data_length, body_length);
+    let footer_fb = fb_build_footer(&cols, block);
+    let footer_len =
+        i32::try_from(footer_fb.len()).map_err(|_| "Arrow footer exceeds i32".to_owned())?;
+
+    // Exact total: header(8) + schema_msg + rb_msg + body + eos(8) + footer + footer_len(4) + magic(6)
+    let exact_total_len = batch_offset_usize
+        .checked_add(rb_msg_len)
         .and_then(|v| v.checked_add(body_cursor))
-        .and_then(|v| v.checked_add(512))
-        .and_then(|v| n_params.checked_mul(64).and_then(|p| v.checked_add(p)))
-        .ok_or_else(|| "Arrow IPC estimated output size overflow".to_owned())?;
-    if est_size > SAFE_MAX_EXPORT_BYTES {
+        .and_then(|v| v.checked_add(8))
+        .and_then(|v| v.checked_add(footer_fb.len()))
+        .and_then(|v| v.checked_add(10))
+        .ok_or_else(|| "Arrow IPC total output size overflow".to_owned())?;
+    if exact_total_len > max_bytes {
         return Err(format!(
-            "Arrow IPC output ({est_size} bytes) exceeds safe WASM export limit ({SAFE_MAX_EXPORT_BYTES} bytes)"
+            "Arrow IPC output ({exact_total_len} bytes) exceeds export limit ({max_bytes} bytes)"
         ));
     }
-    let mut out = Vec::with_capacity(est_size);
+    let mut out = Vec::with_capacity(exact_total_len);
 
     // 1. Magic header + 2 padding bytes (total 8 bytes).
     out.extend_from_slice(ARROW_MAGIC);
@@ -513,11 +575,11 @@ pub fn write_draws_arrow_ipc(
 
     // 2. Schema message.
     let _ = write_encapsulated_message(&mut out, &schema_fb)?;
+    debug_assert_eq!(out.len(), batch_offset_usize);
 
     // 3. RecordBatch message + columnar body.
-    let batch_offset =
-        i64::try_from(out.len()).map_err(|_| "Arrow batch offset overflow".to_owned())?;
-    let meta_data_length = write_encapsulated_message(&mut out, &rb_fb)?;
+    let written_meta_len = write_encapsulated_message(&mut out, &rb_fb)?;
+    debug_assert_eq!(written_meta_len, meta_data_length);
     let body_start = out.len();
 
     // Column 0: `chain` (Int32, 0..n_chains)
@@ -566,13 +628,10 @@ pub fn write_draws_arrow_ipc(
     out.extend_from_slice(&0u32.to_le_bytes());
 
     // 5. Footer FlatBuffer + footer length (i32) + trailing magic.
-    let block = encode_block(batch_offset, meta_data_length, body_length);
-    let footer_fb = fb_build_footer(&cols, block);
-    let footer_len =
-        i32::try_from(footer_fb.len()).map_err(|_| "Arrow footer exceeds i32".to_owned())?;
     out.extend_from_slice(&footer_fb);
     out.extend_from_slice(&footer_len.to_le_bytes());
     out.extend_from_slice(ARROW_MAGIC);
+    debug_assert_eq!(out.len(), exact_total_len);
 
     Ok(out)
 }
@@ -597,40 +656,118 @@ fn escape_csv_cell(s: &str, out: &mut String) {
     }
 }
 
+fn escaped_csv_cell_len(s: &str) -> Option<usize> {
+    if s.contains([',', '"', '\n', '\r']) {
+        let quotes = s.bytes().filter(|&b| b == b'"').count();
+        s.len().checked_add(quotes)?.checked_add(2)
+    } else {
+        Some(s.len())
+    }
+}
+
+/// Exact sum of ASCII decimal digit widths of integers `0..n` in `O(log10 n)` time.
+fn exact_decimal_digits_sum(n: usize) -> Option<usize> {
+    if n == 0 {
+        return Some(0);
+    }
+    let mut total = 1usize; // "0" has 1 digit
+    let mut start = 1usize;
+    let mut digits = 1usize;
+    while start < n {
+        let next_pow10 = start.saturating_mul(10);
+        let end = next_pow10.min(n);
+        let count = end - start;
+        total = count
+            .checked_mul(digits)
+            .and_then(|v| total.checked_add(v))?;
+        if next_pow10 <= start {
+            break;
+        }
+        start = next_pow10;
+        digits += 1;
+    }
+    Some(total)
+}
+
 /// Formats flat `[n_chains, n_draws, n_params]` posterior draws as RFC-4180 CSV (`draws.csv`).
 ///
 /// # Errors
-/// Returns an error string on invalid dimensions or mismatched buffer length.
+/// Returns an error string on invalid dimensions, mismatched buffer length, or if the output
+/// exceeds `SAFE_MAX_EXPORT_BYTES`.
 pub fn format_draws_csv(
     param_names: &[String],
     flat_draws: &[f64],
     n_chains: usize,
     n_draws: usize,
 ) -> Result<String, String> {
+    export_draws_csv_with_limit(
+        param_names,
+        flat_draws,
+        n_chains,
+        n_draws,
+        SAFE_MAX_EXPORT_BYTES,
+    )
+}
+
+/// Formats flat `[n_chains, n_draws, n_params]` posterior draws as RFC-4180 CSV enforcing a
+/// strict `max_bytes` cap both pre-flight (with exact `chain`/`draw` decimal widths) and before
+/// every row append so the buffer can never grow beyond `max_bytes`.
+///
+/// # Errors
+/// Returns an error string on invalid dimensions, overflow, mismatched buffer length, or if the
+/// CSV output exceeds `max_bytes`.
+pub fn export_draws_csv_with_limit(
+    param_names: &[String],
+    flat_draws: &[f64],
+    n_chains: usize,
+    n_draws: usize,
+    max_bytes: usize,
+) -> Result<String, String> {
     let total_rows = validate_draw_inputs(param_names, flat_draws, n_chains, n_draws)?;
     let n_params = param_names.len();
-    // Conservative lower bound: at least "0,0\n" (4 bytes) + ",0" (2 bytes) per param.
-    let min_row_bytes = n_params
+
+    // Exact header byte length: "chain,draw" + ("," + escaped_name) * n_params + "\n".
+    let mut header_len = "chain,draw\n".len();
+    for name in param_names {
+        let cell_len =
+            escaped_csv_cell_len(name).ok_or_else(|| "CSV header length overflow".to_owned())?;
+        header_len = header_len
+            .checked_add(1)
+            .and_then(|v| v.checked_add(cell_len))
+            .ok_or_else(|| "CSV header length overflow".to_owned())?;
+    }
+
+    // Exact ASCII digit bytes for `chain` and `draw` columns across all rows, plus `,` + `\n`
+    // and a guaranteed lower bound of 2 bytes (",0") per float parameter.
+    let chain_digits_total = exact_decimal_digits_sum(n_chains)
+        .and_then(|d| d.checked_mul(n_draws))
+        .ok_or_else(|| "CSV chain index byte size overflow".to_owned())?;
+    let draw_digits_total = exact_decimal_digits_sum(n_draws)
+        .and_then(|d| d.checked_mul(n_chains))
+        .ok_or_else(|| "CSV draw index byte size overflow".to_owned())?;
+    let fixed_row_bytes = n_params
         .checked_mul(2)
-        .and_then(|v| v.checked_add(4))
-        .ok_or_else(|| "CSV row size overflow".to_owned())?;
+        .and_then(|v| v.checked_add(2)) // ',' between chain & draw + '\n'
+        .ok_or_else(|| "CSV row byte size overflow".to_owned())?;
     let min_csv_bytes = total_rows
-        .checked_mul(min_row_bytes)
+        .checked_mul(fixed_row_bytes)
+        .and_then(|v| v.checked_add(chain_digits_total))
+        .and_then(|v| v.checked_add(draw_digits_total))
+        .and_then(|v| v.checked_add(header_len))
         .ok_or_else(|| "CSV output size overflow".to_owned())?;
-    if min_csv_bytes > SAFE_MAX_EXPORT_BYTES {
+    if min_csv_bytes > max_bytes {
         return Err(format!(
             "CSV output (at least {min_csv_bytes} bytes for {total_rows} rows x {n_params} params) \
-             exceeds safe WASM export limit ({SAFE_MAX_EXPORT_BYTES} bytes)"
+             exceeds export limit ({max_bytes} bytes)"
         ));
     }
-    let est_row_bytes = n_params
-        .max(1)
+
+    let est_cap = n_params
         .checked_mul(16)
-        .and_then(|v| v.checked_add(16))
-        .ok_or_else(|| "CSV estimated row size overflow".to_owned())?;
-    let est_cap = total_rows
-        .checked_mul(est_row_bytes)
-        .map_or(SAFE_MAX_EXPORT_BYTES, |b| b.min(SAFE_MAX_EXPORT_BYTES));
+        .and_then(|p| p.checked_add(16))
+        .and_then(|row_est| total_rows.checked_mul(row_est))
+        .and_then(|b| b.checked_add(header_len))
+        .map_or(max_bytes, |b| b.min(max_bytes));
     let mut out = String::with_capacity(est_cap);
     out.push_str("chain,draw");
     for name in param_names {
@@ -638,21 +775,35 @@ pub fn format_draws_csv(
         escape_csv_cell(name, &mut out);
     }
     out.push('\n');
+    debug_assert_eq!(out.len(), header_len);
 
+    let mut row_buf = String::with_capacity(n_params.saturating_mul(24).saturating_add(32));
     for c in 0..n_chains {
         for d in 0..n_draws {
-            let _ = write!(out, "{c},{d}");
+            row_buf.clear();
+            let _ = write!(row_buf, "{c},{d}");
             let row_base = (c * n_draws + d) * n_params;
             for p in 0..n_params {
                 let val = flat_draws[row_base + p];
-                out.push(',');
+                row_buf.push(',');
                 if val.is_finite() {
-                    let _ = write!(out, "{val}");
+                    let _ = write!(row_buf, "{val}");
                 } else {
-                    out.push_str("NaN");
+                    row_buf.push_str("NaN");
                 }
             }
-            out.push('\n');
+            row_buf.push('\n');
+
+            let next_len = out
+                .len()
+                .checked_add(row_buf.len())
+                .ok_or_else(|| "CSV output byte length overflow".to_owned())?;
+            if next_len > max_bytes {
+                return Err(format!(
+                    "CSV output ({next_len} bytes at chain {c}, draw {d}) exceeds export limit ({max_bytes} bytes)"
+                ));
+            }
+            out.push_str(&row_buf);
         }
     }
     Ok(out)
@@ -1304,15 +1455,61 @@ model schools[School, Obs](
         // 2 * 100_000_000 rows * (4 + 4 bytes for chain/draw) = 1.6 GiB > 1 GiB safe Arrow limit.
         let arrow_err = write_draws_arrow_ipc(&[], &[], 2, 100_000_000).unwrap_err();
         assert!(
-            arrow_err.contains("safe WASM export limit") || arrow_err.contains("overflow"),
+            arrow_err.contains("export limit") || arrow_err.contains("overflow"),
             "unexpected Arrow cap error: {arrow_err}"
         );
 
-        // 2 * 200_000_000 rows * >= 4 bytes/row = 1.6 GiB > 1 GiB safe CSV limit.
-        let csv_err = format_draws_csv(&[], &[], 2, 200_000_000).unwrap_err();
+        // 1 chain x 100_000_000 draws with 0 params = 1,088,888,901 exact CSV bytes > 1 GiB:
+        // must be rejected immediately pre-flight without allocating!
+        let csv_err = format_draws_csv(&[], &[], 1, 100_000_000).unwrap_err();
         assert!(
-            csv_err.contains("safe WASM export limit") || csv_err.contains("overflow"),
-            "unexpected CSV cap error: {csv_err}"
+            csv_err.contains("export limit") || csv_err.contains("overflow"),
+            "unexpected CSV cap error for 1x100M empty params: {csv_err}"
+        );
+
+        // Per-row CSV byte cap: floats with long decimal expansions pass pre-flight lower bound
+        // but must be rejected before growing past `max_bytes`.
+        let params = vec!["theta".to_owned()];
+        let draws = vec![
+            core::f64::consts::PI,
+            core::f64::consts::E,
+            -1.234_567_890_123_456,
+        ];
+        let full_csv =
+            export_draws_csv_with_limit(&params, &draws, 1, 3, 10_000).expect("full csv");
+        // Exact boundary succeeds; 1 byte tighter fails cleanly before growing past limit.
+        assert_eq!(
+            export_draws_csv_with_limit(&params, &draws, 1, 3, full_csv.len()).expect("exact fit"),
+            full_csv
+        );
+        let tight_csv_err =
+            export_draws_csv_with_limit(&params, &draws, 1, 3, full_csv.len() - 1).unwrap_err();
+        assert!(
+            tight_csv_err.contains("exceeds export limit"),
+            "unexpected tight CSV limit error: {tight_csv_err}"
+        );
+
+        // Arrow exact schema + footer byte accounting with long parameter names.
+        let long_params = vec!["a".repeat(2_048), "b".repeat(2_048)];
+        let small_draws = vec![1.0, 2.0];
+        let full_arrow = export_draws_arrow_with_limit(&long_params, &small_draws, 1, 1, 1_000_000)
+            .expect("full arrow");
+        assert!(
+            full_arrow.len() > 8_192,
+            "expected > 8 KiB with two 2 KiB names in schema+footer, got {}",
+            full_arrow.len()
+        );
+        // Exact encoded byte count succeeds; 1 byte smaller is rejected BEFORE allocating output.
+        let exact_arrow =
+            export_draws_arrow_with_limit(&long_params, &small_draws, 1, 1, full_arrow.len())
+                .expect("exact arrow fit");
+        assert_eq!(exact_arrow.len(), full_arrow.len());
+        let tight_arrow_err =
+            export_draws_arrow_with_limit(&long_params, &small_draws, 1, 1, full_arrow.len() - 1)
+                .unwrap_err();
+        assert!(
+            tight_arrow_err.contains("exceeds export limit"),
+            "unexpected tight Arrow limit error: {tight_arrow_err}"
         );
 
         // Checked align_up catches near-usize::MAX overflow cleanly.
