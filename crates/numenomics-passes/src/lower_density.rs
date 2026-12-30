@@ -6140,11 +6140,14 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
-    /// Witness enforcing `lhs > rhs` without false overflow rejection when `lhs - rhs = +inf`
-    /// (e.g. finite dynamic bounds `lhs = 1e308, rhs = -1e308`).
+    /// Witness enforcing `lhs > rhs` with both operands finite, without false overflow rejection
+    /// when `lhs - rhs = +inf` (e.g. finite dynamic bounds `lhs = 1e308, rhs = -1e308`).
     ///
     /// Specializes comparisons against `0.0` to branchless `UnOp::AssertPosFinite`, and lowers
-    /// general dynamic pairs to a flat 0-capture standalone comparison (`Le -> -inf`, else `0.0`).
+    /// general dynamic pairs to a flat 0-capture standalone comparison (`Le -> -inf`, else `0.0`)
+    /// paired with branchless `assert_finite_expr` checks on any dynamic operand so `(+inf,
+    /// finite)`, `(finite, -inf)`, `(+inf, -inf)`, and `NaN` all fail closed identically to
+    /// `RefInterpreter`.
     fn witness_gt(&mut self, lhs: &Expr, rhs: &Expr) -> Result<SupportWitness, String> {
         if let (Some(a), Some(b)) = (lhs.as_const(), rhs.as_const()) {
             return Ok(if a.is_finite() && b.is_finite() && a > b {
@@ -6152,6 +6155,11 @@ impl<'a> LowerCtx<'a> {
             } else {
                 SupportWitness::OutsideSupport
             });
+        }
+        if lhs.as_const().is_some_and(|a| !a.is_finite())
+            || rhs.as_const().is_some_and(|b| !b.is_finite())
+        {
+            return Ok(SupportWitness::OutsideSupport);
         }
         if rhs.as_const() == Some(0.0) {
             return self.witness_pos_finite(lhs);
@@ -6163,13 +6171,22 @@ impl<'a> LowerCtx<'a> {
         let rb = self.builder.bind(rhs)?;
         let out = self.builder.cond_branch(
             BranchCmp::Le,
-            lb,
-            rb,
+            lb.clone(),
+            rb.clone(),
             &[],
             &[Expr::c(f64::NEG_INFINITY)],
             &[Expr::c(0.0)],
         )?;
-        Ok(SupportWitness::Runtime(out.into_iter().next().unwrap()))
+        let mut witness = out.into_iter().next().unwrap();
+        if lb.as_const().is_none() {
+            let fin_l = self.builder.bind(&assert_finite_expr(lb))?;
+            witness = witness + fin_l;
+        }
+        if rb.as_const().is_none() {
+            let fin_r = self.builder.bind(&assert_finite_expr(rb))?;
+            witness = witness + fin_r;
+        }
+        Ok(SupportWitness::Runtime(witness))
     }
 
     /// Support witness rejecting points where `lhs <cmp> rhs` holds (or either operand is

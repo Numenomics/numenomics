@@ -928,4 +928,57 @@ model exp_cens_lo_nonpos(y: real) {
         0,
         0,
     );
+
+    // Astra R2 P1: General dynamic `witness_gt(lhs, rhs)` MUST reject `(+inf, finite)`,
+    // `(finite, -inf)`, and `(+inf, -inf)` while keeping `(0.0, 0.0)` rejected, `(0.0, 1.0)`
+    // smooth for value/grad/HVP at `0.0`, and `(-1e308, 1e308)` accepted without overflow.
+    let cens_inf_src = r"
+model cens_inf_witness_gt {
+    u_lo ~ flat()
+    u_hi ~ flat()
+    lo = select(u_lo < -500.0, -exp(-u_lo), u_lo)
+    hi = select(u_hi > 500.0, exp(u_hi), u_hi)
+    x ~ normal(0, 1) | cens(lo, hi)
+}
+";
+    let (_, cens_inf_post) =
+        compile_and_bind(cens_inf_src, "cens_inf_witness_gt", &BoundData::new());
+    for (label, q_bad) in [
+        ("(+inf, 0.0)", [0.0_f64, 1000.0, 0.2]),
+        ("(0.0, -inf)", [-1000.0_f64, 0.0, 0.2]),
+        ("(+inf, -inf)", [-1000.0_f64, 1000.0, 0.2]),
+        ("(0.0, 0.0)", [0.0_f64, 0.0, 0.2]),
+    ] {
+        let mut g = [9.0; 3];
+        assert_eq!(
+            cens_inf_post.eval_value(&q_bad, &mut scratch),
+            Outcome::OutsideSupport,
+            "dynamic witness_gt {label}: eval_value must reject"
+        );
+        assert_eq!(
+            cens_inf_post.eval_value_grad(&q_bad, &mut g, &mut scratch),
+            Outcome::OutsideSupport,
+            "dynamic witness_gt {label}: eval_value_grad must reject"
+        );
+        assert_eq!(g, [0.0; 3], "dynamic witness_gt {label}: grad must be zero");
+    }
+
+    // Verify `assert_finite_expr(0.0)` inside `witness_gt` is clean for value, grad, and exact
+    // HVP when an active dynamic operand sits right at `0.0` (`lo = 0.0, hi = 1.5`).
+    let trunc_zero_src = r"
+model trunc_zero_bound_hvp {
+    lo ~ normal(0, 2)
+    hi ~ normal(2, 2)
+    x ~ normal(0, 1) | trunc(lo, hi)
+}
+";
+    assert_full_parity(
+        trunc_zero_src,
+        "trunc_zero_bound_hvp",
+        &BoundData::new(),
+        &DataEnv::new(),
+        &[0.0, 1.5, 0.5],
+        3,
+        0,
+    );
 }
