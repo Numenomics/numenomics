@@ -123,7 +123,38 @@ def _to_numpy(val: Any) -> np.ndarray:
     return np.asarray(val)
 
 
-_MAX_EXACT_FLOAT64_INT = float(1 << 53)
+_MAX_EXACT_FLOAT64_INT_I = 1 << 53
+_MAX_EXACT_FLOAT64_INT = float(_MAX_EXACT_FLOAT64_INT_I)
+
+
+def _validate_nonneg_exact_int_array(arr: Any, *, context: str) -> None:
+    """Validate that `arr` contains exact non-negative integers in [0, 2^53] without float rounding."""
+    import numpy as np
+
+    a = np.asarray(arr)
+    if np.issubdtype(a.dtype, np.integer):
+        if not np.all((a >= 0) & (a <= _MAX_EXACT_FLOAT64_INT_I)):
+            raise UnsupportedNumPyroModelError(
+                f"{context} requires non-negative exact integer total_count in [0, 2^53], "
+                f"got {a.tolist()}"
+            )
+        return
+    if np.issubdtype(a.dtype, np.floating):
+        af = np.asarray(a, dtype=np.float64)
+        if not np.all(
+            np.isfinite(af)
+            & (af >= 0.0)
+            & (af <= _MAX_EXACT_FLOAT64_INT)
+            & (af == np.floor(af))
+        ):
+            raise UnsupportedNumPyroModelError(
+                f"{context} requires non-negative exact integer total_count in [0, 2^53], "
+                f"got {af.tolist()}"
+            )
+        return
+    raise UnsupportedNumPyroModelError(
+        f"{context} requires integer or integer-valued float total_count, got dtype {a.dtype}"
+    )
 
 
 def _to_json_data(arr: np.ndarray, *, is_int: bool = False) -> Any:
@@ -191,7 +222,6 @@ class _Node:
     index_norm_size: int | None = None
     gather_only_cast_error: str | None = None  # set if int64->int32 cast is valid ONLY for gather
     concat_parts: tuple[_Node, ...] | None = None  # remembers gather index concatenation
-    slice_info: tuple[_Node, tuple[tuple[int, int], ...]] | None = None  # (base, ((axis, index), ...)) before squeeze
 
 
 def _is_op(node: Any, op: str) -> bool:
@@ -1826,20 +1856,29 @@ class _NumPyroTranslator:
             new_dims: list[str | None] = [None] * len(out_shape)
             for (_, _, d), (oax, _) in zip(in_non1, out_non1):
                 new_dims[oax] = d
-            # Map each named input axis to its new output axis position (unwrapping if rank matches inner)
-            out_expr = x.expr
+            # First collapse any unnamed size-1 input axes (including singleton `slice_axis`
+            # and `axis_map`), then re-wrap `axis_map` only if `out_shape` has unnamed size-1 axes.
+            in_unnamed_s1 = tuple(
+                ax for ax, (sz, d) in enumerate(zip(x.shape, x.dims)) if sz == 1 and d is None
+            )
+            base_expr = (
+                self._squeeze_axes_expr(x.expr, len(x.shape), in_unnamed_s1)
+                if in_unnamed_s1
+                else x.expr
+            )
+            out_expr = base_expr
             if any(d is not None for d in new_dims):
-                if _is_op(x.expr, "axis_map"):
-                    inner_e, _, _ = x.expr.args
+                if _is_op(base_expr, "axis_map"):
+                    inner_e, _, _ = base_expr.args
                     named_out_pos = tuple(i for i, d in enumerate(new_dims) if d is not None)
                     if len(named_out_pos) == len(out_shape) and named_out_pos == tuple(range(len(out_shape))):
                         out_expr = inner_e
                     else:
                         out_expr = _SymExpr("axis_map", (inner_e, named_out_pos, len(out_shape)))
-                elif len(out_shape) != len(x.shape):
+                elif len(out_shape) != len(in_non1):
                     named_out_pos = tuple(i for i, d in enumerate(new_dims) if d is not None)
                     if not (len(named_out_pos) == len(out_shape) and named_out_pos == tuple(range(len(out_shape)))):
-                        out_expr = _SymExpr("axis_map", (x.expr, named_out_pos, len(out_shape)))
+                        out_expr = _SymExpr("axis_map", (base_expr, named_out_pos, len(out_shape)))
             return [_Node(out_expr, out_shape, tuple(new_dims), out_dtype)]
 
         # ---- Static iota (e.g. jnp.arange(N)) -> constant array
@@ -1957,63 +1996,37 @@ class _NumPyroTranslator:
                 if x.const_val is not None
                 else None
             )
-            if cval is not None and all(lim == st + 1 for _, st, lim in sliced_axes):
-                cnode = self._const_node(cval)
-                cnode.dims = x.dims
-                cnode.slice_info = (x, tuple((ax, st) for ax, st, _ in sliced_axes))
-                return [cnode]
             if cval is not None:
                 return [self._const_node(cval)]
-            if all(lim == st + 1 for _, st, lim in sliced_axes):
-                # Single-element slice (1D or multi-axis, e.g. `M[i, j]` or `X[1:2, 2:3]`):
-                # index the exact singleton element(s) so unsqueezed uses like `sum(X[1:2, 2:3])`
-                # NEVER drop the slice, while preserving `slice_info` for immediate `squeeze`.
-                x_lifted = self._lift_const_array(x)
-                pairs = tuple((ax, st) for ax, st, _ in sliced_axes)
-                elems_s: list[Any] = [slice(None)] * len(x_lifted.shape)
-                sliced_ax_set = {ax for ax, _ in pairs}
-                for ax, st in pairs:
-                    base_dim = x_lifted.dims[ax]
-                    if base_dim is None:
-                        raise UnsupportedNumPyroModelError(
-                            f"cannot slice unnamed axis {ax} of shape {x_lifted.shape}"
-                        )
-                    self.seq_dims.add(base_dim)
-                    elems_s[ax] = st
-                idx_expr = self._make_index_expr(x_lifted.expr, elems_s)
-                new_dims = tuple(
-                    None if i in sliced_ax_set else d for i, d in enumerate(x_lifted.dims)
-                )
-                return [
-                    _Node(
-                        expr=idx_expr,
-                        shape=out_shape,
-                        dims=new_dims,
-                        dtype=out_dtype,
-                        const_val=cval,
-                        slice_info=(x_lifted, pairs),
-                    )
-                ]
-            if len(sliced_axes) != 1:
+            is_all_singleton = all(lim == st + 1 for _, st, lim in sliced_axes)
+            if len(sliced_axes) != 1 and not is_all_singleton:
                 raise UnsupportedNumPyroModelError(
                     f"multi-axis slice {starts}:{limits} is not supported"
                 )
-            ax, st, lim = sliced_axes[0]
-            # Contiguous partial slice [st:lim] with length >= 2 along axis `ax`
+            # Keep logical axis positions intact via `slice_axis` (with empty `dims=()` for
+            # singleton slices) so chained slices across different axes (`X[1:2, :][:, 2:3]`)
+            # compose cleanly and never lose or shift axis slots before `squeeze` / `reduce_sum`.
             x = self._lift_const_array(x)
-            base_dim = x.dims[ax]
-            if base_dim is None:
-                raise UnsupportedNumPyroModelError(
-                    f"partial slice [{st}:{lim}] on unnamed axis {ax} of shape {x.shape} is not supported"
-                )
-            s_dim = self._get_or_create_slice_dim(base_dim, lim - st)
-            s_expr = self._make_slice_expr(x.expr, ax, st, lim, s_dim)
-            new_dims = tuple(s_dim if i == ax else d for i, d in enumerate(x.dims))
+            cur_expr = x.expr
+            new_dims_list = list(x.dims)
+            for ax, st, lim in sliced_axes:
+                base_dim = new_dims_list[ax]
+                if base_dim is None:
+                    raise UnsupportedNumPyroModelError(
+                        f"partial slice [{st}:{lim}] on unnamed axis {ax} of shape {x.shape} is not supported"
+                    )
+                if lim == st + 1:
+                    s_dim: str | None = None
+                    new_dims_list[ax] = None
+                else:
+                    s_dim = self._get_or_create_slice_dim(base_dim, lim - st)
+                    new_dims_list[ax] = s_dim
+                cur_expr = self._make_slice_expr(cur_expr, ax, st, lim, s_dim)
             return [
                 _Node(
-                    expr=s_expr,
+                    expr=cur_expr,
                     shape=out_shape,
-                    dims=new_dims,
+                    dims=tuple(new_dims_list),
                     dtype=out_dtype,
                 )
             ]
@@ -2021,50 +2034,16 @@ class _NumPyroTranslator:
         if prim == "squeeze":
             x = ins[0]
             sq_dims = tuple(int(d) for d in params["dimensions"])
-            if x.slice_info is not None:
-                base, pairs = x.slice_info
-                pair_axes = tuple(ax for ax, _ in pairs)
-                if sq_dims == pair_axes:
-                    if x.const_val is not None:
-                        return [self._const_node(np.squeeze(x.const_val, axis=sq_dims))]
-                    base = self._lift_const_array(base)
-                    elems: list[Any] = [slice(None)] * len(base.shape)
-                    for ax, idx_val in pairs:
-                        dim_name = base.dims[ax]
-                        if dim_name is None:
-                            raise UnsupportedNumPyroModelError(
-                                "cannot index into an unnamed axis"
-                            )
-                        self.seq_dims.add(dim_name)
-                        elems[ax] = idx_val
-                    rem_dims = tuple(d for i, d in enumerate(base.dims) if i not in pair_axes)
-                    return [
-                        _Node(
-                            expr=self._make_index_expr(base.expr, elems),
-                            shape=out_shape,
-                            dims=rem_dims,
-                            dtype=out_dtype,
-                        )
-                    ]
             if x.const_val is not None:
                 return [self._const_node(np.squeeze(x.const_val, axis=sq_dims))]
-            # Squeezing a named axis (not from slice) is forbidden unless it is unnamed.
+            # Squeezing a named axis is forbidden; singleton slices have `dims[ax] is None`.
             for ax in sq_dims:
                 if x.dims[ax] is not None:
                     raise UnsupportedNumPyroModelError(
                         f"cannot squeeze named axis {x.dims[ax]!r}"
                     )
             rem_dims = tuple(d for i, d in enumerate(x.dims) if i not in sq_dims)
-            out_expr = x.expr
-            if _is_op(x.expr, "axis_map"):
-                inner_e, old_pos, _ = x.expr.args
-                new_pos = tuple(
-                    p - sum(1 for s in sq_dims if s < p) for p in old_pos if p not in sq_dims
-                )
-                if len(new_pos) == len(out_shape) and new_pos == tuple(range(len(out_shape))):
-                    out_expr = inner_e
-                else:
-                    out_expr = _SymExpr("axis_map", (inner_e, new_pos, len(out_shape)))
+            out_expr = self._squeeze_axes_expr(x.expr, len(x.shape), sq_dims)
             return [
                 _Node(
                     expr=out_expr,
@@ -2428,12 +2407,21 @@ class _NumPyroTranslator:
                 raise UnsupportedNumPyroModelError(
                     f"reduce_sum axes {axes} out of range for shape {x.shape}"
                 )
-            # Reducing over unnamed size-1 axes (e.g. unsqueezed singleton slices `X[1:2, 2:3]`)
-            # is an exact identity on the element value!
-            real_axes = tuple(a for a in axes if not (x.dims[a] is None and x.shape[a] == 1))
+            # Reducing over unnamed size-1 axes (e.g. unsqueezed singleton slices `X[1:2, 2:3]`
+            # or `X[1:2, :][:, 2:3]`) collapses those singleton axes cleanly before reducing
+            # any remaining named axes.
+            singleton_axes = tuple(
+                a for a in axes if x.dims[a] is None and x.shape[a] == 1
+            )
+            real_axes = tuple(a for a in axes if a not in singleton_axes)
             rem_dims = tuple(d for i, d in enumerate(x.dims) if i not in axes)
+            work_expr = (
+                self._squeeze_axes_expr(x.expr, len(x.shape), singleton_axes)
+                if singleton_axes
+                else x.expr
+            )
             if not real_axes:
-                return [_Node(x.expr, out_shape, rem_dims, out_dtype)]
+                return [_Node(work_expr, out_shape, rem_dims, out_dtype)]
             red_dims = tuple(x.dims[a] for a in real_axes)
             if any(d is None for d in red_dims):
                 raise UnsupportedNumPyroModelError(
@@ -2441,18 +2429,23 @@ class _NumPyroTranslator:
                 )
             # If reducing directly over a `stack` axis, unroll the stack into an explicit sum
             # of its pieces so `sum(stack([ones(3), x]))` works in both factors and distributions!
-            if _is_op(x.expr, "stack"):
-                stack_ax = int(x.expr.args[0])
-                if stack_ax in real_axes:
-                    items = x.expr.args[1:]
+            if _is_op(work_expr, "stack"):
+                stack_ax = int(work_expr.args[0])
+                shifted_real = tuple(
+                    a - sum(1 for s in singleton_axes if s < a) for a in real_axes
+                )
+                if stack_ax in shifted_real:
+                    items = work_expr.args[1:]
                     summed_items = items[0]
                     for it in items[1:]:
                         summed_items = _SymExpr("add", (summed_items, it))
-                    rem_red_axes = tuple(a for a in real_axes if a != stack_ax)
+                    rem_red_axes = tuple(
+                        a for a, sa in zip(real_axes, shifted_real) if sa != stack_ax
+                    )
                     if not rem_red_axes:
                         return [_Node(summed_items, out_shape, rem_dims, out_dtype)]
                     rem_red_dims = tuple(str(x.dims[a]) for a in rem_red_axes)
-                    if len(rem_red_axes) == len(x.shape) - 1:
+                    if len(rem_red_axes) == len(x.shape) - len(singleton_axes) - 1:
                         return [_Node(_SymExpr("sum", (summed_items,), dims=()), out_shape, (), out_dtype)]
                     return [
                         _Node(
@@ -2463,10 +2456,10 @@ class _NumPyroTranslator:
                         )
                     ]
             if len(axes) == len(x.shape):
-                return [_Node(_SymExpr("sum", (x.expr,), dims=()), out_shape, (), out_dtype)]
+                return [_Node(_SymExpr("sum", (work_expr,), dims=()), out_shape, (), out_dtype)]
             return [
                 _Node(
-                    _SymExpr("sum", (x.expr,), dims=tuple(str(d) for d in red_dims)),
+                    _SymExpr("sum", (work_expr,), dims=tuple(str(d) for d in red_dims)),
                     out_shape,
                     rem_dims,
                     out_dtype,
@@ -3216,9 +3209,10 @@ class _NumPyroTranslator:
         return False
 
     def _make_slice_expr(
-        self, base_expr: Any, ax: int, st: int, lim: int, s_dim: str
+        self, base_expr: Any, ax: int, st: int, lim: int, s_dim: str | None
     ) -> _SymExpr:
         """Construct a `slice_axis` node, composing nested/interleaved same-axis slices with bounds checks."""
+        out_dims = (s_dim,) if s_dim is not None else ()
         if _is_op(base_expr, "slice_axis"):
             inner_base, inner_ax, inner_st, inner_lim = base_expr.args
             inner_ax_i = int(inner_ax)
@@ -3233,17 +3227,69 @@ class _NumPyroTranslator:
                 return _SymExpr(
                     "slice_axis",
                     (inner_base, ax, inner_st_i + st, inner_st_i + lim),
-                    dims=(s_dim,),
+                    dims=out_dims,
                 )
             # Push slice through distinct-axis slice so interleaved slices on the same axis
-            # (e.g. `X[1:, :][:, 1:][1:, :]`) always meet and compose additively!
+            # (e.g. `X[1:, :][:, 1:][1:, :]` or `X[1:2, :][:, 2:3]`) always meet and compose!
             pushed = self._make_slice_expr(inner_base, ax, st, lim, s_dim)
             return _SymExpr(
                 "slice_axis",
                 (pushed, inner_ax_i, inner_st_i, inner_lim_i),
                 dims=base_expr.dims,
             )
-        return _SymExpr("slice_axis", (base_expr, ax, st, lim), dims=(s_dim,))
+        return _SymExpr("slice_axis", (base_expr, ax, st, lim), dims=out_dims)
+
+    def _squeeze_axes_expr(
+        self, expr: Any, rank: int, sq_dims: tuple[int, ...]
+    ) -> Any:
+        """Collapse squeezed size-1 axes `sq_dims` through `slice_axis` or `axis_map` cleanly."""
+        if not sq_dims:
+            return expr
+        sq_set = set(sq_dims)
+        if _is_op(expr, "slice_axis"):
+            cur: Any = expr
+            slices_by_ax: dict[int, tuple[int, int, tuple[str, ...]]] = {}
+            while _is_op(cur, "slice_axis"):
+                inner_base, pos, st, lim = cur.args
+                pos_i = int(pos)
+                if pos_i not in slices_by_ax:
+                    slices_by_ax[pos_i] = (int(st), int(lim), cur.dims)
+                else:
+                    o_st, o_lim, o_dims = slices_by_ax[pos_i]
+                    slices_by_ax[pos_i] = (o_st + int(st), o_lim + int(st), o_dims)
+                cur = inner_base
+            squeezed_sliced = [ax for ax in sq_dims if ax in slices_by_ax]
+            if squeezed_sliced:
+                elems: list[Any] = [slice(None)] * rank
+                for ax in squeezed_sliced:
+                    st_i, lim_i, _ = slices_by_ax.pop(ax)
+                    if lim_i != st_i + 1:
+                        raise UnsupportedNumPyroModelError(
+                            f"cannot squeeze non-singleton slice [{st_i}:{lim_i}] on axis {ax}"
+                        )
+                    elems[ax] = st_i
+                cur = self._make_index_expr(cur, elems)
+                for old_ax, (st_i, lim_i, s_dims) in sorted(slices_by_ax.items()):
+                    new_ax = old_ax - sum(1 for s in squeezed_sliced if s < old_ax)
+                    cur = _SymExpr("slice_axis", (cur, new_ax, st_i, lim_i), dims=s_dims)
+                rem_sq = tuple(
+                    ax - sum(1 for s in squeezed_sliced if s < ax)
+                    for ax in sq_dims
+                    if ax not in squeezed_sliced
+                )
+                if rem_sq:
+                    return self._squeeze_axes_expr(cur, rank - len(squeezed_sliced), rem_sq)
+                return cur
+        if _is_op(expr, "axis_map"):
+            inner_e, old_pos, _ = expr.args
+            new_rank = rank - len(sq_set)
+            new_pos = tuple(
+                p - sum(1 for s in sq_set if s < p) for p in old_pos if p not in sq_set
+            )
+            if len(new_pos) == new_rank and new_pos == tuple(range(new_rank)):
+                return inner_e
+            return _SymExpr("axis_map", (inner_e, new_pos, new_rank))
+        return expr
 
     _IGNORED_JAXPR_PARAM_KEYS = frozenset(
         {
@@ -3917,6 +3963,25 @@ class _NumPyroTranslator:
         )
 
     def _make_index_expr(self, base: Any, elems: list[Any]) -> Any:
+        # Static indexing into `axis_map(inner, positions, out_rank)`: map elems to inner axes!
+        if _is_op(base, "axis_map"):
+            inner_e, positions, out_rank = base.args
+            if len(elems) == int(out_rank):
+                mapped_elems = [elems[p] for p in positions]
+                inner_idx = (
+                    self._make_index_expr(inner_e, mapped_elems)
+                    if any(e != slice(None) for e in mapped_elems)
+                    else inner_e
+                )
+                kept_axes = [ax for ax in range(int(out_rank)) if elems[ax] == slice(None)]
+                new_pos = tuple(
+                    kept_axes.index(p) for p in positions if elems[p] == slice(None)
+                )
+                if not new_pos or (
+                    len(new_pos) == len(kept_axes) and new_pos == tuple(range(len(kept_axes)))
+                ):
+                    return inner_idx
+                return _SymExpr("axis_map", (inner_idx, new_pos, len(kept_axes)))
         # Static indexing into `transpose(M)`: swap the two indices -> `M[j, i]`!
         if _is_op(base, "transpose") and len(elems) == 2:
             return self._make_index_expr(base.args[0], [elems[1], elems[0]])
@@ -4404,11 +4469,11 @@ class _NumPyroTranslator:
     ) -> Expr:
         """Render a `slice_axis` node inside enclosing plates or via static scalar/array offset."""
         cur: Any = node
-        slice_map: dict[int, tuple[str, int]] = {}
+        slice_map: dict[int, tuple[str | None, int]] = {}
         while _is_op(cur, "slice_axis"):
             base, pos, st, _ = cur.args
             pos_i = int(pos)
-            s_dim = str(self._resolve_dim(cur.dims[0]))
+            s_dim = str(self._resolve_dim(cur.dims[0])) if cur.dims else None
             if pos_i in slice_map:
                 outer_dim, outer_st = slice_map[pos_i]
                 slice_map[pos_i] = (outer_dim, outer_st + int(st))
@@ -4423,16 +4488,19 @@ class _NumPyroTranslator:
             if pos in slice_map:
                 slice_dim, start = slice_map[pos]
                 if elem == slice(None):
-                    idx_expr = self._pop_plate_for_dim(free_plates, slice_dim, for_arith=True)
-                    if idx_expr is None:
-                        raise UnsupportedNumPyroModelError(
-                            f"cannot translate partial slice on {dim!r} outside a plated or indexed context"
+                    if slice_dim is None:
+                        elem_out: Any = literal(start)
+                    else:
+                        idx_expr = self._pop_plate_for_dim(free_plates, slice_dim, for_arith=True)
+                        if idx_expr is None:
+                            raise UnsupportedNumPyroModelError(
+                                f"cannot translate partial slice on {dim!r} outside a plated or indexed context"
+                            )
+                        elem_out = (
+                            idx_expr
+                            if (start == 0 and slice_dim == dim)
+                            else (idx_expr + literal(start))
                         )
-                    elem_out: Any = (
-                        idx_expr
-                        if (start == 0 and slice_dim == dim)
-                        else (idx_expr + literal(start))
-                    )
                 elif _is_scalar(elem):
                     elem_out = literal(int(elem) + start)
                 else:
@@ -4441,6 +4509,21 @@ class _NumPyroTranslator:
                 shifted_elems.append(elem_out)
             else:
                 shifted_elems.append(elem)
+        while _is_op(cur, "index"):
+            inner_base, *inner_elems = cur.args
+            merged = list(inner_elems)
+            slot = 0
+            for e in shifted_elems:
+                while slot < len(merged) and merged[slot] != slice(None):
+                    slot += 1
+                if slot < len(merged):
+                    merged[slot] = e
+                    slot += 1
+                else:
+                    merged.append(e)
+            cur = inner_base
+            shifted_elems = merged
+            base_dims = self._expr_dims(cur)
         if _is_op(cur, "concat"):
             return self._render_concat(cur, shifted_elems, tuple(free_plates))
         if _is_op(cur, "row_matmul"):
@@ -4621,12 +4704,26 @@ class _NumPyroTranslator:
             d = self._expr_dims(expr.args[0])
             return (*d, *d[-1:])
         if expr.op == "slice_axis":
-            base, pos, _, _ = expr.args
-            base_dims = list(self._expr_dims(base))
-            pos_i = int(pos)
-            if pos_i < len(base_dims):
-                base_dims[pos_i] = str(self._resolve_dim(expr.dims[0]))
-            return tuple(base_dims)
+            cur_s: Any = expr
+            layer_dims: dict[int, str | None] = {}
+            while _is_op(cur_s, "slice_axis"):
+                inner_base, pos, _, _ = cur_s.args
+                pos_i = int(pos)
+                if pos_i not in layer_dims:
+                    layer_dims[pos_i] = (
+                        str(self._resolve_dim(cur_s.dims[0])) if cur_s.dims else None
+                    )
+                cur_s = inner_base
+            base_dims = self._expr_dims(cur_s)
+            out_sd: list[str] = []
+            for i, d in enumerate(base_dims):
+                if i in layer_dims:
+                    ld = layer_dims[i]
+                    if ld is not None:
+                        out_sd.append(ld)
+                else:
+                    out_sd.append(d)
+            return tuple(out_sd)
         if expr.op == "concat":
             dim = int(expr.args[0])
             cat_dim = str(self._resolve_dim(expr.dims[0]))
@@ -5220,12 +5317,22 @@ class _NumPyroTranslator:
             pos_i = int(pos)
             st_i = int(st)
             lim_i = int(lim)
+            if not expr.dims:
+                new_base = self._materialize_unplated_slices(base, plate_dims)
+                return _SymExpr("slice_axis", (new_base, pos_i, st_i, lim_i), dims=())
             s_dim = str(self._resolve_dim(expr.dims[0]))
             if s_dim in plate_dims:
                 new_base = self._materialize_unplated_slices(base, plate_dims)
                 return _SymExpr("slice_axis", (new_base, pos_i, st_i, lim_i), dims=(s_dim,))
             # Unplated `slice_axis` (e.g. `s_yr[1:]` inside `phi_sin @ (s_yr[1:] * b_sin)` or `sum(a[1:3])`)
-            if pos_i != 0 or _is_op(base, "concat") or _is_op(base, "stack") or _is_op(base, "transpose") or _is_op(base, "row_matmul"):
+            if (
+                pos_i != 0
+                or _is_op(base, "concat")
+                or _is_op(base, "stack")
+                or _is_op(base, "transpose")
+                or _is_op(base, "row_matmul")
+                or (_is_op(base, "index") and _is_op(base.args[0], "concat"))
+            ):
                 new_base = self._materialize_unplated_slices(base, plate_dims)
                 return _SymExpr("slice_axis", (new_base, pos_i, st_i, lim_i), dims=(s_dim,))
             new_base = self._materialize_unplated_slices(base, set())
@@ -5242,7 +5349,8 @@ class _NumPyroTranslator:
                     self.seq_dims.add(base_dims[pos])
             if _is_op(base, "slice_axis"):
                 # Indexed `slice_axis` uses Mode A offset shifting cleanly
-                new_base = self._materialize_unplated_slices(base, plate_dims | {str(self._resolve_dim(base.dims[0]))})
+                extra_s = {str(self._resolve_dim(base.dims[0]))} if base.dims else set()
+                new_base = self._materialize_unplated_slices(base, plate_dims | extra_s)
                 new_elems = [self._materialize_unplated_slices(e, plate_dims) for e in elems]
                 return _SymExpr("index", (new_base, *new_elems))
             new_base = self._materialize_unplated_slices(base, set())
@@ -5292,17 +5400,22 @@ class _NumPyroTranslator:
         if not isinstance(expr, _SymExpr):
             return
         if expr.op == "slice_axis":
-            base, pos, st, _ = expr.args
-            s_dim = str(self._resolve_dim(expr.dims[0]))
-            base_dims = self._expr_dims(base)
-            pos_i = int(pos)
-            if pos_i < len(base_dims):
-                b_dim = base_dims[pos_i]
-                if not (int(st) == 0 and s_dim == b_dim):
-                    self.seq_dims.add(b_dim)
-                    if s_dim in plate_dims:
-                        self.seq_dims.add(s_dim)
-            self._collect_seq_dims_for_expr(base, plate_dims)
+            cur_s: Any = expr
+            layers: list[tuple[int, str | None, int]] = []
+            while _is_op(cur_s, "slice_axis"):
+                inner_base, pos, st, _ = cur_s.args
+                s_dim = str(self._resolve_dim(cur_s.dims[0])) if cur_s.dims else None
+                layers.append((int(pos), s_dim, int(st)))
+                cur_s = inner_base
+            base_dims = self._expr_dims(cur_s)
+            for pos_i, s_dim, st_i in layers:
+                if pos_i < len(base_dims):
+                    b_dim = base_dims[pos_i]
+                    if s_dim is None or not (st_i == 0 and s_dim == b_dim):
+                        self.seq_dims.add(b_dim)
+                        if s_dim is not None and s_dim in plate_dims:
+                            self.seq_dims.add(s_dim)
+            self._collect_seq_dims_for_expr(cur_s, plate_dims)
             return
         if expr.op == "concat":
             dim, part_sizes, *parts = expr.args
@@ -5324,9 +5437,10 @@ class _NumPyroTranslator:
                 if e != slice(None) and _is_scalar(e) and pos < len(base_dims):
                     self.seq_dims.add(base_dims[pos])
             if _is_op(base, "slice_axis"):
-                s_dim = str(self._resolve_dim(base.dims[0]))
-                if s_dim in plate_dims:
-                    self.seq_dims.add(s_dim)
+                if base.dims:
+                    s_dim = str(self._resolve_dim(base.dims[0]))
+                    if s_dim in plate_dims:
+                        self.seq_dims.add(s_dim)
                 self._collect_seq_dims_for_expr(base, plate_dims)
             elif _is_op(base, "concat"):
                 self._collect_seq_dims_for_expr(base, plate_dims)
@@ -5675,20 +5789,13 @@ class _NumPyroTranslator:
                 else:
                     pnode = self._lift_const_array(pnode, force_int=is_binom_n)
             elif is_binom_n and _is_op(pnode.expr, "ref"):
-                # Ensure integer-valued float data args passed as Binomial total_count are typed `int`
+                # Validate integer/float total_count in its original dtype BEFORE any float cast
                 ref_name = str(pnode.expr.name)
                 if ref_name in self.data_types and ref_name in self.raw_data_arrays:
-                    arr_n = np.asarray(self.raw_data_arrays[ref_name], dtype=np.float64)
-                    if not np.all(
-                        np.isfinite(arr_n)
-                        & (arr_n >= 0.0)
-                        & (arr_n <= _MAX_EXACT_FLOAT64_INT)
-                        & (arr_n == np.floor(arr_n))
-                    ):
-                        raise UnsupportedNumPyroModelError(
-                            f"site {site.raw_name!r}: `{num_family}` requires non-negative exact "
-                            f"integer total_count in [0, 2^53], got {arr_n.tolist()}"
-                        )
+                    _validate_nonneg_exact_int_array(
+                        self.raw_data_arrays[ref_name],
+                        context=f"site {site.raw_name!r}: `{num_family}`",
+                    )
                     self.data_types[ref_name] = Int
             lifted_params.append(pnode)
         param_nodes = lifted_params
@@ -5765,17 +5872,10 @@ class _NumPyroTranslator:
         if num_family in ("binomial", "binomial_logit"):
             n_cval = param_nodes[0].const_val
             if n_cval is not None:
-                n_arr = np.asarray(n_cval, dtype=np.float64)
-                if not np.all(
-                    np.isfinite(n_arr)
-                    & (n_arr >= 0.0)
-                    & (n_arr <= _MAX_EXACT_FLOAT64_INT)
-                    & (n_arr == np.floor(n_arr))
-                ):
-                    raise UnsupportedNumPyroModelError(
-                        f"site {site.raw_name!r}: `{num_family}` requires non-negative exact "
-                        f"integer total_count in [0, 2^53], got {n_arr.tolist()}"
-                    )
+                _validate_nonneg_exact_int_array(
+                    n_cval,
+                    context=f"site {site.raw_name!r}: `{num_family}`",
+                )
         if num_family == "categorical":
             p_cval = param_nodes[0].const_val
             if p_cval is not None:

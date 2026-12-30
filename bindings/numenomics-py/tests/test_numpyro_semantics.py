@@ -649,15 +649,43 @@ class TestNumPyroV010Semantics(unittest.TestCase):
         self.assertIn("X[2, 1]", src)
 
     def test_r1_p1_3_unsqueezed_multi_axis_singleton_slice_parity(self) -> None:
-        # P1 #3: `sum(X[1:2, 2:3])` must evaluate `X[1, 2]`, NEVER `sum(X)`!
+        # P1 #3: `sum(X[1:2, 2:3])`, chained `sum(X[1:2, :][:, 2:3])`, and
+        # `X[1:2, :][:, 2:3][0, 0]` must all evaluate exact `X[1, 2]` on a non-symmetric matrix!
         def singleton_slice_sum():
             X = numpyro.sample("X", dist.Normal(jnp.zeros((4, 4)), 1.0))
             numpyro.sample("y", dist.Normal(jnp.sum(X[1:2, 2:3]), 0.5), obs=jnp.array(0.7))
 
-        X1 = np.arange(16, dtype=np.float64).reshape(4, 4) * 0.1
-        X2 = np.linspace(-1.0, 2.0, 16, dtype=np.float64).reshape(4, 4)
-        _, src = self.assert_parity(singleton_slice_sum, (), {}, [{"X": X1}, {"X": X2}])
-        self.assertIn("X[1, 2]", src)
+        def chained_singleton_slice_sum():
+            X = numpyro.sample("X", dist.Normal(jnp.zeros((4, 4)), 1.0))
+            numpyro.sample("y", dist.Normal(jnp.sum(X[1:2, :][:, 2:3]), 0.5), obs=jnp.array(0.7))
+
+        def chained_singleton_slice_indexed():
+            X = numpyro.sample("X", dist.Normal(jnp.zeros((4, 4)), 1.0))
+            val = X[1:2, :][:, 2:3][0, 0]
+            numpyro.sample("y", dist.Normal(val, 0.5), obs=jnp.array(0.7))
+
+        # Distinct non-symmetric entries so X[1, 2] != X[2, 1] != sum(X[1, :]) != sum(X)
+        X1 = np.array(
+            [
+                [0.11, 0.23, 0.37, 0.41],
+                [-0.53, 0.67, 1.29, -0.83],
+                [0.97, -1.13, 0.19, 0.59],
+                [-0.29, 0.71, -0.47, 0.89],
+            ],
+            dtype=np.float64,
+        )
+        X2 = np.array(
+            [
+                [-0.73, 0.17, -0.91, 0.31],
+                [0.43, -1.21, -0.61, 1.07],
+                [0.29, 0.83, -0.37, -0.59],
+                [1.19, -0.13, 0.53, -0.79],
+            ],
+            dtype=np.float64,
+        )
+        for fn in (singleton_slice_sum, chained_singleton_slice_sum, chained_singleton_slice_indexed):
+            _, src = self.assert_parity(fn, (), {}, [{"X": X1}, {"X": X2}])
+            self.assertIn("X[1, 2]", src)
 
     def test_r1_p1_4_equal_sized_independent_broadcast_axes_parity(self) -> None:
         # P1 #4: `sum(maximum(a[:, None] * x - b[None, :], 0))` has N^2 terms, NEVER N diagonal terms!
@@ -744,7 +772,8 @@ class TestNumPyroV010Semantics(unittest.TestCase):
         self.assert_rejected(real_symbolic_scale, pattern="positive")
 
     def test_r1_p2_7_binomial_total_count_above_2_53_rejected(self) -> None:
-        # P2 #7: Float `total_count > 2^53` (e.g. 1e20) must be rejected cleanly instead of wrapping int64!
+        # P2 #7: Float `total_count > 2^53` (e.g. 1e20) AND exact `int64(2^53 + 1)`
+        # must be rejected cleanly without float64 rounding or int64 wrap!
         def huge_binom_const():
             p = numpyro.sample("p", dist.Beta(2.0, 2.0))
             n_huge = jnp.array([1e20, 4.0], dtype=jnp.float64)
@@ -752,6 +781,15 @@ class TestNumPyroV010Semantics(unittest.TestCase):
                 "k",
                 dist.Binomial(total_count=n_huge, probs=p, validate_args=False),
                 obs=jnp.array([2, 1]),
+            )
+
+        def huge_binom_int64_const():
+            p = numpyro.sample("p", dist.Beta(2.0, 2.0))
+            n_huge = jnp.array([(1 << 53) + 1], dtype=jnp.int64)
+            numpyro.sample(
+                "k",
+                dist.Binomial(total_count=n_huge, probs=p, validate_args=False),
+                obs=jnp.array([2]),
             )
 
         def huge_binom_arg(n_huge):
@@ -762,10 +800,24 @@ class TestNumPyroV010Semantics(unittest.TestCase):
                 obs=jnp.array([2, 1]),
             )
 
+        def huge_binom_arg_1(n_huge):
+            p = numpyro.sample("p", dist.Beta(2.0, 2.0))
+            numpyro.sample(
+                "k",
+                dist.Binomial(total_count=n_huge, probs=p, validate_args=False),
+                obs=jnp.array([2]),
+            )
+
         self.assert_rejected(huge_binom_const, pattern="2\\^53|integer|total_count")
+        self.assert_rejected(huge_binom_int64_const, pattern="2\\^53|integer|total_count")
         self.assert_rejected(
             huge_binom_arg,
             (jnp.array([1e20, 4.0], dtype=jnp.float64),),
+            pattern="2\\^53|integer|total_count",
+        )
+        self.assert_rejected(
+            huge_binom_arg_1,
+            (np.array([(1 << 53) + 1], dtype=np.int64),),
             pattern="2\\^53|integer|total_count",
         )
 
