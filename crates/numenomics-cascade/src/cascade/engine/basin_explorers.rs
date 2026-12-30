@@ -9,12 +9,26 @@
 //!
 //! [`rescue_plan`] applies the same test to the production chains between warmup stages.
 //!
+//! # Draw-selection boundary (`Numenomics/pudding#181`)
+//!
+//! - **Pre-evaluation grouping:** both [`Tournament::weigh`] and [`rescue_plan`] run
+//!   `align_chains` / `group_chains` strictly on pre-evaluation draws (`group_draws` from
+//!   `approach_steps` / the previous round, or the fixed grouping prefix in `rescue_plan`),
+//!   never on the post-grouping evaluation draws scored by [`basin_evidence::log_mass`].
+//! - **Certified upper bounds:** multi-chain basins (`>= 2` independent chains) are weighed by
+//!   cross-chain split cross-fitting (`DependentBasinEvidence.splitChainCrossFit_from_prod_evalue`,
+//!   `upperBet_one_valid`). Single-explorer basins started from a frozen Phase-0 `scout` mode are
+//!   weighed against that prior-phase Student-`t` reference (`pilotFrozen_from_prod_evalue`),
+//!   touching zero explorer draws to fit the reference. Single-chain basins without an independent
+//!   pilot receive `upper = f64::INFINITY` and are never dropped.
+//! - **Remaining caller boundary:** exact product independence across parity folds assumes
+//!   evaluation draws have mixed past any transient correlation with their own chain's
+//!   pre-evaluation grouping prefix, and neither routine can weigh a basin that no chain entered
+//!   ([`BasinReport::undiscovered`] estimates that risk).
+//!
 //! Where the density has a [`CoordinateSymmetry`], every basin has copies of equal mass, and
 //! explorers are moved into one of them before they are compared. Otherwise the tournament would
 //! weigh each copy as if it were a basin, and leave the chains in different ones.
-//!
-//! Neither can weigh a basin that no chain ever entered. [`BasinReport::undiscovered`]
-//! estimates how likely that is.
 //!
 //! [`basin_evidence`]: super::basin_evidence
 
@@ -31,10 +45,11 @@ use super::adaptive_walnuts::{
     CascadeTargetEval, clamp_relative_scales, fit_structured_metric, mix,
 };
 use super::basin_evidence::{
-    Chain, LogMass, align_chains, assign_chains, centre, draws_to_weigh, group_chains, keeps_basin,
-    log_mass, needs_draws, negligible, settled_from,
+    Chain, LogMass, MAX_REFERENCE_DOF, align_chains, assign_chains, centre, draws_to_weigh,
+    group_chains, keeps_basin, log_mass, log_mass_frozen_t_pilot, needs_draws, negligible,
+    settled_from,
 };
-use super::coordinate_symmetry::CoordinateSymmetry;
+use super::coordinate_symmetry::{CoordinateSymmetry, SignedPermutation};
 use super::pair_search::pair_search;
 use super::scout::DiscoveredBasin;
 use super::warmup_split::WarmupWindow;
@@ -62,8 +77,8 @@ const MAX_SCOUTED: usize = 8;
 /// metric, screen, and follow.
 const APPROACH_STEPS: usize = 35;
 const SCREEN_APPROACH_STEPS: usize = 24;
-const SCREEN_SETTLE_STEPS: usize = 6;
-const SCREEN_FOLLOW_STEPS: usize = 24;
+const SCREEN_SETTLE_STEPS: usize = 16;
+const SCREEN_FOLLOW_STEPS: usize = 28;
 const FIRST_ROUND_STEPS: usize = 90;
 /// Rounds that explore basins further, each doubling the number of draws.
 const MAX_FURTHER_ROUNDS: usize = 2;
@@ -238,6 +253,93 @@ impl<T: Target + ?Sized> Target for TemperedTarget<'_, T> {
     }
 }
 
+/// Prior-phase frozen Student-`t` reference constructed strictly from Phase-0 `scout`
+/// (`DiscoveredBasin`) before any explorer chain runs (`pilotFrozen_from_prod_evalue`).
+#[derive(Clone)]
+struct ScoutPilotRef {
+    mean: Vec<f64>,
+    diag_scale: Vec<f64>,
+    chol: Vec<f64>,
+}
+
+impl ScoutPilotRef {
+    fn from_scouted(basin: &DiscoveredBasin, clamped_scale: &[f64]) -> Option<Self> {
+        let d = basin.mode.len();
+        if d == 0
+            || clamped_scale.len() != d
+            || !basin.mode.iter().all(|v| v.is_finite())
+            || !clamped_scale.iter().all(|v| v.is_finite() && *v > 0.0)
+        {
+            return None;
+        }
+        let chol = if let Some(local) = basin.local_chol.as_ref()
+            && local.len() == d * d
+            && local.iter().all(|v| v.is_finite())
+            && (0..d).all(|i| local[i * d + i] > 0.0)
+        {
+            local.clone()
+        } else {
+            Self::diag_chol(clamped_scale)
+        };
+        Some(Self {
+            mean: basin.mode.clone(),
+            diag_scale: clamped_scale.to_vec(),
+            chol,
+        })
+    }
+
+    fn diag_chol(scales: &[f64]) -> Vec<f64> {
+        let d = scales.len();
+        let mut chol = vec![0.0_f64; d * d];
+        for (i, &s) in scales.iter().enumerate() {
+            chol[i * d + i] = s;
+        }
+        chol
+    }
+
+    fn apply_symmetry(&mut self, g: &SignedPermutation) {
+        self.mean = g.apply(&self.mean);
+        self.diag_scale = g.permute(&self.diag_scale);
+        // Under a coordinate signed permutation `P`, rebuild the Cholesky factor consistently
+        // (`P L Lᵀ Pᵀ` if dense; exact permuted diagonal otherwise).
+        let d = self.mean.len();
+        let mut cov = vec![0.0_f64; d * d];
+        for i in 0..d {
+            for j in 0..=i {
+                let mut sum = 0.0_f64;
+                for k in 0..=j {
+                    sum += self.chol[i * d + k] * self.chol[j * d + k];
+                }
+                cov[i * d + j] = sum;
+                cov[j * d + i] = sum;
+            }
+        }
+        let mut moved = vec![0.0_f64; d * d];
+        let mut col = vec![0.0_f64; d];
+        for j in 0..d {
+            for i in 0..d {
+                col[i] = cov[i * d + j];
+            }
+            let pcol = g.apply(&col);
+            for i in 0..d {
+                moved[i * d + j] = pcol[i];
+            }
+        }
+        let mut permuted_cov = vec![0.0_f64; d * d];
+        let mut row = vec![0.0_f64; d];
+        for i in 0..d {
+            row.copy_from_slice(&moved[i * d..(i + 1) * d]);
+            let prow = g.apply(&row);
+            permuted_cov[i * d..(i + 1) * d].copy_from_slice(&prow);
+        }
+        if numenomics_ir::linalg::cholesky_f64(&mut permuted_cov, d).is_ok() {
+            self.chol = permuted_cov;
+        } else {
+            self.chol = Self::diag_chol(&self.diag_scale);
+        }
+    }
+}
+
 /// A short chain and its draws that count.
 struct Explorer {
     lane: u64,
@@ -245,17 +347,34 @@ struct Explorer {
     /// Diagonal and log determinant of the inverse mass that its step size belongs to.
     inv_mass: Vec<f64>,
     log_det_inv_mass: f64,
+    /// Pre-evaluation draws/levels used exclusively by `align_chains` and `group_chains`,
+    /// strictly disjoint from the post-grouping evaluation draws in `draws`/`levels`.
+    group_draws: Vec<Vec<f64>>,
+    group_levels: Vec<f64>,
+    /// Post-grouping evaluation draws scored by `basin_evidence`.
     draws: Vec<Vec<f64>>,
     grads: Vec<Vec<f64>>,
-    /// Log-density of each draw.
+    /// Log-density of each evaluation draw.
     levels: Vec<f64>,
     /// How often its older half was dropped.
     cuts: u32,
     /// Dispersed starts that ended where this one did, itself included.
     starts: usize,
+    /// Optional Phase-0 scout reference frozen prior to launching this explorer.
+    scout_pilot: Option<ScoutPilotRef>,
+    /// Cumulative coordinate symmetry applied to this explorer during `align`.
+    align_moves: Vec<SignedPermutation>,
 }
 
 impl Explorer {
+    fn group_chain(&self) -> Chain<'_> {
+        Chain {
+            draws: &self.group_draws,
+            levels: &self.group_levels,
+            cuts: 0,
+        }
+    }
+
     fn chain(&self) -> Chain<'_> {
         Chain {
             draws: &self.draws,
@@ -264,10 +383,17 @@ impl Explorer {
         }
     }
 
-    fn forget_draws(&mut self) {
-        self.draws.clear();
+    /// Move Round-0 settled draws into the pre-evaluation grouping prefix before collecting
+    /// fresh Round-1 evaluation draws after `SETTLE_STEPS`.
+    fn promote_draws_to_group_prefix(&mut self) {
+        if !self.draws.is_empty() && self.draws.len() == self.levels.len() {
+            self.group_draws = std::mem::take(&mut self.draws);
+            self.group_levels = std::mem::take(&mut self.levels);
+        } else {
+            self.draws.clear();
+            self.levels.clear();
+        }
         self.grads.clear();
-        self.levels.clear();
         self.cuts = 0;
     }
 }
@@ -281,6 +407,8 @@ struct Tournament<'a, T: Target + Sync> {
     parallel: bool,
     nuts: NutsConfig,
     symmetry: Option<&'a CoordinateSymmetry>,
+    /// Frozen Phase-0 scout Student-`t` references built strictly before any explorer runs.
+    scout_pilots: Vec<ScoutPilotRef>,
 }
 
 impl<T: Target + Sync> Tournament<'_, T> {
@@ -321,6 +449,7 @@ impl<T: Target + Sync> Tournament<'_, T> {
         approach_steps: usize,
         settle_steps: usize,
         follow_steps: usize,
+        scout_pilot: Option<ScoutPilotRef>,
     ) -> Option<Explorer> {
         const TEMPERED_STEPS: usize = 28;
         const MIN_MOVES: usize = 4;
@@ -384,11 +513,15 @@ impl<T: Target + Sync> Tournament<'_, T> {
             state,
             inv_mass: init_metric.inv_mass_diag().to_vec(),
             log_det_inv_mass: init_metric.log_det_inv_mass(),
+            group_draws: Vec::new(),
+            group_levels: Vec::new(),
             draws: Vec::new(),
             grads: Vec::new(),
             levels: Vec::new(),
             cuts: 0,
             starts: usize::from(idx < N_DISPERSED),
+            scout_pilot,
+            align_moves: Vec::new(),
         };
         let record_from = (approach_steps / 3).min(10);
         let _ = run_pooled_warmup_window_until(
@@ -418,8 +551,23 @@ impl<T: Target + Sync> Tournament<'_, T> {
             settle_steps,
             follow_steps,
         );
-        (explorer.state.window_moves >= MIN_MOVES && explorer.draws.len() >= MIN_MOVES)
-            .then_some(explorer)
+        // Carve a fixed pre-evaluation grouping prefix from the start of the post-approach
+        // draws so `align_chains` and `group_chains` inspect only settled draws that are
+        // strictly prior to and memory-disjoint from the evaluation draws scored by `log_mass`.
+        if explorer.draws.len() >= 2 * MIN_MOVES && explorer.draws.len() == explorer.levels.len() {
+            let prefix_len = (explorer.draws.len() / 2).clamp(MIN_MOVES, 14);
+            let eval_draws = explorer.draws.split_off(prefix_len);
+            let eval_levels = explorer.levels.split_off(prefix_len);
+            if explorer.grads.len() == prefix_len + eval_draws.len() {
+                explorer.grads = explorer.grads.split_off(prefix_len);
+            }
+            explorer.group_draws = std::mem::replace(&mut explorer.draws, eval_draws);
+            explorer.group_levels = std::mem::replace(&mut explorer.levels, eval_levels);
+        }
+        (explorer.state.window_moves >= MIN_MOVES
+            && explorer.draws.len() >= MIN_MOVES
+            && !explorer.group_draws.is_empty())
+        .then_some(explorer)
     }
 
     /// Extend a Stage-A explorer to the full first-round draw count under its already-adapted
@@ -543,32 +691,72 @@ impl<T: Target + Sync> Tournament<'_, T> {
         }
     }
 
-    /// Move explorers of copies of one basin into the same copy.
+    /// Move explorers of copies of one basin into the same copy, using strictly pre-evaluation
+    /// `group_draws` so symmetry alignment never snoops evaluation draws.
     fn align(&self, explorers: &mut [Explorer]) {
         let Some(symmetry) = self.symmetry else {
             return;
         };
         let guard = self.guard();
-        let chains: Vec<&[Vec<f64>]> = explorers.iter().map(|e| e.draws.as_slice()).collect();
+        let chains: Vec<&[Vec<f64>]> = explorers.iter().map(|e| e.group_draws.as_slice()).collect();
         let moves = align_chains(&chains, symmetry, |x| guard.log_density(x));
         for (explorer, g) in explorers.iter_mut().zip(moves) {
             let Some(g) = g else { continue };
             explorer.state.map_coordinates(|x| g.apply(x));
-            for x in explorer.draws.iter_mut().chain(&mut explorer.grads) {
+            for x in explorer
+                .group_draws
+                .iter_mut()
+                .chain(&mut explorer.draws)
+                .chain(&mut explorer.grads)
+            {
                 *x = g.apply(x);
             }
             explorer.inv_mass = g.permute(&explorer.inv_mass);
+            if let Some(pilot) = explorer.scout_pilot.as_mut() {
+                pilot.apply_symmetry(&g);
+            }
+            explorer.align_moves.push(g);
         }
     }
 
-    /// Group explorers by basin and weigh each one, with all its copies.
+    /// Select the nearest frozen Phase-0 scout Student-`t` reference for a single-explorer basin,
+    /// applying that explorer's cumulative alignment moves so coordinates match.
+    /// Returns `(pilot, n_pilot_choices)` for exact Bonferroni union bounding across `scout_pilots`.
+    fn match_scout_pilot(&self, explorer: &Explorer) -> Option<(ScoutPilotRef, usize)> {
+        if let Some(pilot) = explorer.scout_pilot.as_ref() {
+            return Some((pilot.clone(), 1));
+        }
+        if self.scout_pilots.is_empty() {
+            return None;
+        }
+        let c = centre(&explorer.group_draws);
+        let mut best: Option<(f64, ScoutPilotRef)> = None;
+        for base in &self.scout_pilots {
+            let mut candidate = base.clone();
+            for g in &explorer.align_moves {
+                candidate.apply_symmetry(g);
+            }
+            let dist_sq: f64 = c
+                .iter()
+                .zip(&candidate.mean)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum();
+            if dist_sq.is_finite() && best.as_ref().is_none_or(|(d, _)| dist_sq < *d) {
+                best = Some((dist_sq, candidate));
+            }
+        }
+        best.map(|(_, pilot)| (pilot, self.scout_pilots.len()))
+    }
+
+    /// Group explorers by basin using strictly pre-evaluation `group_draws` and weigh each basin
+    /// on strictly post-grouping evaluation draws, with all its copies.
     ///
     /// `None` if the budget ran out before they were grouped: without a density, every explorer
     /// seems to be in a basin of its own. If it runs out later, some basins have no mass.
     fn weigh(&self, explorers: &[Explorer], round: u64) -> Option<Vec<Basin>> {
         let guard = self.guard();
-        let chains: Vec<Chain<'_>> = explorers.iter().map(Explorer::chain).collect();
-        let groups = group_chains(&chains, |x| guard.log_density(x));
+        let group_input: Vec<Chain<'_>> = explorers.iter().map(Explorer::group_chain).collect();
+        let groups = group_chains(&group_input, |x| guard.log_density(x));
         if guard.exhausted() {
             return None;
         }
@@ -582,8 +770,9 @@ impl<T: Target + Sync> Tournament<'_, T> {
         if n > 1 {
             let masses = self.map(n, |g| {
                 let guard = self.guard();
-                let members = basins[g].members.iter();
-                let chains: Vec<Chain<'_>> = members.map(|&i| explorers[i].chain()).collect();
+                let members = &basins[g].members;
+                let chains: Vec<Chain<'_>> =
+                    members.iter().map(|&i| explorers[i].chain()).collect();
                 let mut rng = sampling::stream(
                     self.seed,
                     PhaseDomain::Pilot,
@@ -591,12 +780,30 @@ impl<T: Target + Sync> Tournament<'_, T> {
                     StreamTag::Proposal,
                     round,
                 );
-                let mut mass = log_mass(&chains, n, |x| guard.log_density(x), &mut rng)?;
+                let mut mass = if chains.len() == 1
+                    && let Some((pilot, n_choices)) = self.match_scout_pilot(&explorers[members[0]])
+                {
+                    // Single explorer: weigh against a prior-phase frozen Phase-0 scout
+                    // Student-t reference (`pilotFrozen_from_prod_evalue`) with an exact
+                    // Bonferroni union bound over `n_choices` pre-frozen references.
+                    log_mass_frozen_t_pilot(
+                        &pilot.mean,
+                        &pilot.chol,
+                        MAX_REFERENCE_DOF,
+                        &chains,
+                        n,
+                        n_choices,
+                        |x| guard.log_density(x),
+                        &mut rng,
+                    )?
+                } else {
+                    log_mass(&chains, n, |x| guard.log_density(x), &mut rng)?
+                };
                 if let Some(symmetry) = self.symmetry {
                     // How many copies there are is an estimate, that there are no more than
                     // symmetries is not. The lower bound is one on the whole posterior, copies
                     // included, and must not be raised (`drop_orbit`, `lower_shift_unsound`).
-                    let at = centre(chains[0].draws);
+                    let at = centre(&explorers[members[0]].group_draws);
                     mass.value +=
                         symmetry.ln_copies(&at, |g| keeps_basin(g, &at, |x| guard.log_density(x)));
                     mass.upper += symmetry.ln_order();
@@ -674,6 +881,14 @@ pub(super) fn explore_basins<T: Target + Sync>(
     symmetry: Option<&CoordinateSymmetry>,
 ) -> (Option<BasinStarts>, BasinReport) {
     let d = target.dim();
+    let scouted = &scouted[..scouted.len().min(MAX_SCOUTED)];
+    let scout_pilots: Vec<ScoutPilotRef> = scouted
+        .iter()
+        .filter_map(|b| {
+            let clamped = clamp_relative_scales(&b.diag_scale);
+            ScoutPilotRef::from_scouted(b, &clamped)
+        })
+        .collect();
     let run = Tournament {
         target,
         seed,
@@ -690,8 +905,8 @@ pub(super) fn explore_basins<T: Target + Sync>(
             ..NutsConfig::default()
         },
         symmetry,
+        scout_pilots,
     };
-    let scouted = &scouted[..scouted.len().min(MAX_SCOUTED)];
     let base_scales = scouted
         .first()
         .map(|b| clamp_relative_scales(&b.diag_scale));
@@ -744,11 +959,13 @@ pub(super) fn explore_basins<T: Target + Sync>(
                 approach_steps,
                 settle_steps,
                 follow_steps,
+                None,
             )
         } else {
             let b = scouted[idx - N_DISPERSED];
             let clamped = clamp_relative_scales(&b.diag_scale);
             let local_metric = LowRankDiagMetric::from_diag_scales(&clamped);
+            let scout_pilot = ScoutPilotRef::from_scouted(b, &clamped);
             let position = (0..d)
                 .map(|j| b.mode[j] + 0.5 * clamped[j] * rng.normal_f64())
                 .collect();
@@ -761,6 +978,7 @@ pub(super) fn explore_basins<T: Target + Sync>(
                 approach_steps,
                 settle_steps,
                 follow_steps,
+                scout_pilot,
             )
         }
     };
@@ -822,9 +1040,12 @@ pub(super) fn explore_basins<T: Target + Sync>(
             .zip(&screen_out)
             .filter_map(|(b, out)| (!out).then_some(b))
             .collect();
-        let n_dispersed_moved: usize = explorers.iter().map(|e| e.starts).sum();
+        let n_dispersed_surviving: usize = screen_surviving
+            .iter()
+            .map(|b| starts_in(&explorers, b))
+            .sum();
 
-        if screen_surviving.len() <= 1 && n_dispersed_moved >= 2 && !run.spent() {
+        if screen_surviving.len() <= 1 && n_dispersed_surviving >= 2 && !run.spent() {
             report
                 .rounds
                 .push(Round::new(&screen_basins, explored_a - before, weigh_a));
@@ -961,9 +1182,10 @@ pub(super) fn explore_basins<T: Target + Sync>(
                 members[0].starts += spare.starts;
             }
             if round == 1 {
-                // Those of the first round may still be on their way into the typical set.
+                // Promote Round-0 draws into the pre-evaluation grouping prefix before collecting
+                // fresh post-settling evaluation draws.
                 for e in &mut members {
-                    e.forget_draws();
+                    e.promote_draws_to_group_prefix();
                 }
             }
             let wanted = draws_to_weigh(d, members.len()) << (round - 1);
@@ -1139,13 +1361,30 @@ pub(super) fn rescue_plan(
             Some(_) => Vec::new(),
         })
         .collect();
-    let chain = |i: usize| Chain {
-        draws: draws(i),
-        levels: &levels[i],
-        cuts: 0,
+    // Separate each chain's warmup history into a fixed pre-evaluation grouping prefix and a
+    // strictly disjoint post-grouping evaluation suffix so `group_chains` never snoops the draws
+    // scored by `log_mass`.
+    let split_idx = |len: usize| -> usize { (len / 4).clamp(1, 32).min(len) };
+    let group_chain = |i: usize| {
+        let d = draws(i);
+        let k = split_idx(d.len());
+        Chain {
+            draws: &d[..k],
+            levels: &levels[i][..k],
+            cuts: 0,
+        }
     };
-    let chains: Vec<Chain<'_>> = moving.iter().map(|&i| chain(i)).collect();
-    let groups = group_chains(&chains, &mut log_density);
+    let eval_chain = |i: usize| {
+        let d = draws(i);
+        let k = split_idx(d.len());
+        Chain {
+            draws: &d[k..],
+            levels: &levels[i][k..],
+            cuts: 0,
+        }
+    };
+    let group_chains_input: Vec<Chain<'_>> = moving.iter().map(|&i| group_chain(i)).collect();
+    let groups = group_chains(&group_chains_input, &mut log_density);
     let n = groups.iter().max().map_or(0, |g| g + 1);
     if n < 2 {
         return plan;
@@ -1159,7 +1398,7 @@ pub(super) fn rescue_plan(
     };
     let masses: Vec<Option<LogMass>> = (0..n)
         .map(|g| {
-            let chains: Vec<Chain<'_>> = members(g).into_iter().map(chain).collect();
+            let chains: Vec<Chain<'_>> = members(g).into_iter().map(eval_chain).collect();
             let mut rng = sampling::stream(
                 seed,
                 PhaseDomain::Pilot,
@@ -1531,8 +1770,15 @@ mod tests {
                 distance: 16.0,
             };
             let [ridge, round] = target.scouted().map(|b| b.mode);
-            let states = chains(&target, &[round.clone(), ridge, round], 200);
+            // Two independent chains in the trap basin satisfy `splitChainCrossFit_from_prod_evalue`,
+            // so `rescue_plan` rescues them iff the trap is provably negligible.
+            let states = chains(
+                &target,
+                &[round.clone(), ridge.clone(), ridge.clone(), round.clone()],
+                200,
+            );
             assert!(!target.in_round_basin(&states[1].theta));
+            assert!(!target.in_round_basin(&states[2].theta));
             let unit = LowRankDiagMetric::diagonal(&[1.0; 4]);
             let plan = rescue_plan(
                 &states,
@@ -1543,8 +1789,9 @@ mod tests {
                 |x| target.log_density(x),
                 || false,
             );
-            assert!(plan[0].is_none() && plan[2].is_none());
+            assert!(plan[0].is_none() && plan[3].is_none());
             assert_eq!(plan[1].is_some(), moved, "gap {gap}");
+            assert_eq!(plan[2].is_some(), moved, "gap {gap}");
             // Without a budget to weigh basins, the density reads as zero and proves nothing.
             let spent = rescue_plan(
                 &states,
@@ -1556,10 +1803,30 @@ mod tests {
                 || true,
             );
             assert!(spent.iter().all(Option::is_none));
-            if let Some((donor, x)) = &plan[1] {
-                assert_ne!(*donor, 1);
-                assert!(target.in_round_basin(x));
+            for idx in [1, 2] {
+                if let Some((donor, x)) = &plan[idx] {
+                    assert!(*donor == 0 || *donor == 3);
+                    assert!(target.in_round_basin(x));
+                }
             }
+
+            // A single uncertified chain alone in the trap (no independent pilot) must NEVER
+            // certify `negligible()`, even at `gap = 60.0`.
+            let single_states = chains(&target, &[round.clone(), ridge, round], 200);
+            assert!(!target.in_round_basin(&single_states[1].theta));
+            let single_plan = rescue_plan(
+                &single_states,
+                &unit,
+                1,
+                1,
+                0.0,
+                |x| target.log_density(x),
+                || false,
+            );
+            assert!(
+                single_plan.iter().all(Option::is_none),
+                "single uncertified chain in rescue_plan must never be dropped: {single_plan:?}"
+            );
         }
     }
 
