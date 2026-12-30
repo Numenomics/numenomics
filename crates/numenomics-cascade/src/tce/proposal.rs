@@ -229,8 +229,22 @@ impl GaussianProposal {
     }
 
     /// `L^{-1} (x - mean)` written into `out` (zero allocation).
+    ///
+    /// # Panics
+    /// Panics if `x.len() != self.mean.len()` or `out.len() < self.mean.len()`.
     pub fn whiten_into(&self, x: &[f64], out: &mut [f64]) {
         let d = self.mean.len();
+        assert_eq!(
+            x.len(),
+            d,
+            "GaussianProposal::whiten_into expected x len {d}, got {}",
+            x.len()
+        );
+        assert!(
+            out.len() >= d,
+            "GaussianProposal::whiten_into expected out len >= {d}, got {}",
+            out.len()
+        );
         let z = &mut out[..d];
         for ((o, &xi), &mi) in z.iter_mut().zip(x).zip(&self.mean) {
             *o = xi - mi;
@@ -536,6 +550,13 @@ impl Proposal for MixtureProposal {
         self.components[c].sample(rng)
     }
     fn log_prob(&self, x: &[f64]) -> f64 {
+        let d = self.dim();
+        assert_eq!(
+            x.len(),
+            d,
+            "MixtureProposal::log_prob expected x len {d}, got {}",
+            x.len()
+        );
         with_proposal_scratch(self.components.len(), |buf| {
             for ((dst, c), lw) in buf.iter_mut().zip(&self.components).zip(&self.log_weights) {
                 *dst = c.log_prob(x) + lw;
@@ -547,7 +568,18 @@ impl Proposal for MixtureProposal {
         // Streaming responsibility-weighted gradient (online log-sum-exp): one component
         // scratch (stack for d <= 64, re-entrant TLS pool for d > 64), accumulated straight
         // into `grad` with zero steady-state heap allocations.
-        let d = x.len();
+        let d = self.dim();
+        assert_eq!(
+            x.len(),
+            d,
+            "MixtureProposal::log_prob_grad expected x len {d}, got {}",
+            x.len()
+        );
+        assert!(
+            grad.len() >= d,
+            "MixtureProposal::log_prob_grad expected grad len >= {d}, got {}",
+            grad.len()
+        );
         with_proposal_scratch(d, |g| {
             let mut m = f64::NEG_INFINITY;
             let mut sum = 0.0;
@@ -648,10 +680,22 @@ impl<A: ExternalProposalAdapter + Send + Sync> Proposal for ExternalQ0<A> {
             .unwrap_or(f64::NEG_INFINITY)
     }
     fn log_prob_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+        let d = self.dim();
+        assert_eq!(
+            x.len(),
+            d,
+            "ExternalQ0::log_prob_grad expected x len {d}, got {}",
+            x.len()
+        );
+        assert!(
+            grad.len() >= d,
+            "ExternalQ0::log_prob_grad expected grad len >= {d}, got {}",
+            grad.len()
+        );
         let f0 = self.log_prob(x);
-        with_proposal_scratch(x.len(), |xp| {
+        with_proposal_scratch(d, |xp| {
             xp.copy_from_slice(x);
-            for i in 0..x.len() {
+            for i in 0..d {
                 let h = f64::EPSILON.cbrt() * x[i].abs().max(1.0);
                 xp[i] = x[i] + h;
                 let fp = self.log_prob(xp);
@@ -853,5 +897,37 @@ mod tests {
         let se = (crate::num::variance(&zs) / reps as f64).sqrt();
         assert!((m - 3.0).abs() < 4.0 * se, "{m} +- {se}");
         assert_eq!(q.n_components(), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "GaussianProposal::whiten_into expected x len 80, got 4")]
+    fn gaussian_log_prob_rejects_short_input_with_warmed_tls() {
+        let d = 80;
+        let q = GaussianProposal::isotropic(vec![0.0; d], 1.0);
+        // Warm the TLS scratch pool with a valid `d > 64` call containing non-zero values.
+        let valid = vec![3.0; d];
+        let _ = q.log_prob(&valid);
+        // Short input must panic deterministically rather than reading stale TLS entries.
+        let _ = q.log_prob(&[1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "GaussianProposal::whiten_into expected x len 8, got 3")]
+    fn gaussian_log_prob_grad_rejects_short_input_with_prefilled_grad() {
+        let q = GaussianProposal::isotropic(vec![0.0; 8], 1.0);
+        let mut grad = vec![99.0; 8];
+        let _ = q.log_prob_grad(&[1.0, 2.0, 3.0], &mut grad);
+    }
+
+    #[test]
+    #[should_panic(expected = "MixtureProposal::log_prob_grad expected x len 80, got 4")]
+    fn mixture_log_prob_grad_rejects_short_input_with_warmed_tls_and_prefilled_grad() {
+        let d = 80;
+        let q = MixtureProposal::defensive(GaussianProposal::isotropic(vec![0.0; d], 1.0), 0.1)
+            .expect("defensive mixture");
+        let valid = vec![2.5; d];
+        let mut grad = vec![42.0; d];
+        let _ = q.log_prob_grad(&valid, &mut grad);
+        let _ = q.log_prob_grad(&[1.0, 2.0, 3.0, 4.0], &mut grad);
     }
 }

@@ -1104,9 +1104,9 @@ model sir_data_dom[seq Time, seq State = 3, seq Param = 3](
     );
     assert_eq!(g_sd, [0.0]);
 
-    // 5. Value-only path (`eval_value` -> `GRAD = false` -> `Rk45::solve_value_only`) preserves
-    //    exact `OutsideSupport` domain-violation parity AND matches `eval_value_grad` on interior
-    //    points within ODE solver tolerance across SIR and 1D/2D Michaelis-Menten.
+    // 5. Value-only path (`eval_value` -> `GRAD = false`) preserves exact bit-for-bit target
+    //    density identity with `eval_value_grad` (`GRAD = true`) AND exact `OutsideSupport`
+    //    domain-violation parity across SIR and 1D/2D Michaelis-Menten.
     let mut scratch = numenomics_passes::ReducedScratch::default();
     for bad_n in [0.0, -5.0] {
         assert_eq!(
@@ -1124,9 +1124,10 @@ model sir_data_dom[seq Time, seq State = 3, seq Param = 3](
     let Outcome::Finite(lp_sir_v) = p_sir.eval_value(&[1.5, 0.4, 100.0], &mut scratch) else {
         panic!("SIR interior value-only finite");
     };
-    assert!(
-        (lp_sir_v - lp_sir_g).abs() < 1e-6 * (1.0 + lp_sir_g.abs()),
-        "SIR value-only vs value_grad parity: {lp_sir_v:.12} vs {lp_sir_g:.12}"
+    assert_eq!(
+        lp_sir_v.to_bits(),
+        lp_sir_g.to_bits(),
+        "SIR value-only vs value_grad must be bit-identical: {lp_sir_v:.15} vs {lp_sir_g:.15}"
     );
 
     for bad_km in [-1.0, -2.5] {
@@ -1150,9 +1151,10 @@ model sir_data_dom[seq Time, seq State = 3, seq Param = 3](
     let Outcome::Finite(lp_mm2_v) = p_mm2.eval_value(&[1.2, 5.0, 2.5], &mut scratch) else {
         panic!("2-state MM interior value-only finite");
     };
-    assert!(
-        (lp_mm2_v - lp_mm2_g).abs() < 1e-6 * (1.0 + lp_mm2_g.abs()),
-        "2-state MM value-only vs value_grad parity: {lp_mm2_v:.12} vs {lp_mm2_g:.12}"
+    assert_eq!(
+        lp_mm2_v.to_bits(),
+        lp_mm2_g.to_bits(),
+        "2-state MM value-only vs value_grad must be bit-identical: {lp_mm2_v:.15} vs {lp_mm2_g:.15}"
     );
     let mut g_mm1_val = [0.0; 4];
     let Outcome::Finite(lp_mm1_g) =
@@ -1163,13 +1165,147 @@ model sir_data_dom[seq Time, seq State = 3, seq Param = 3](
     let Outcome::Finite(lp_mm1_v) = p_mm1.eval_value(&[1.2, 5.0, 2.5, 10.0], &mut scratch) else {
         panic!("1-state MM interior value-only finite");
     };
-    assert!(
-        (lp_mm1_v - lp_mm1_g).abs() < 1e-6 * (1.0 + lp_mm1_g.abs()),
-        "1-state MM value-only vs value_grad parity: {lp_mm1_v:.12} vs {lp_mm1_g:.12}"
+    assert_eq!(
+        lp_mm1_v.to_bits(),
+        lp_mm1_g.to_bits(),
+        "1-state MM value-only vs value_grad must be bit-identical: {lp_mm1_v:.15} vs {lp_mm1_g:.15}"
     );
     assert_eq!(
         p_sd.eval_value(&[0.0], &mut scratch),
         Outcome::OutsideSupport,
         "data-constant SIR value-only must return OutsideSupport"
+    );
+}
+
+/// Regression test for detailed-balance target identity across mixed-mode callers
+/// (`eval_value` / `GRAD=false` vs `eval_value_grad` / `GRAD=true`):
+///
+/// 1. Long-horizon `sir_3s3p` (`T = 50`) must return bit-identical log-densities in
+///    `eval_value` and `eval_value_grad` (no sensitivity-error-norm drift).
+/// 2. Near the `max_steps` failure boundary, `eval_value` and `eval_value_grad` must agree
+///    exactly on support classification (`OutsideSupport` vs `Finite(lp)` with identical bits).
+#[test]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn builtin_ode_rk45_value_only_matches_value_grad_exact_and_near_max_steps() {
+    let reg = ModuleRegistry::new();
+    let sir_t50_src = r"
+model sir_t50[seq Time, seq State = 3, seq Param = 3](
+    t0: real,
+    ts: real[Time],
+    cases: int[Time],
+    recovered_obs: real[Time]
+) {
+    y_init: positive[State] ~ log_normal(1.0, 1.0)
+    theta: positive[Param] ~ log_normal(0.0, 1.0)
+    sigma: positive ~ exponential(1.0)
+    sol = ode_rk45_sir(y_init, t0, ts, theta)
+    plate t in Time {
+        observe cases[t] ~ poisson(sol[t, 1])
+        observe recovered_obs[t] ~ normal(sol[t, 2], sigma)
+    }
+}
+";
+    let t_len = 50_usize;
+    let m_sir = compile_source(sir_t50_src, &reg, Some("sir_t50")).expect("compile sir_t50");
+    let plan = compile_plan(&m_sir, CompileOptions::default()).expect("plan sir_t50");
+    let bound = BoundData::new()
+        .with_dim("Time", t_len)
+        .with_reals("t0", vec![0.0])
+        .with_reals("ts", (1..=t_len).map(|i| 0.25 * (i as f64)).collect())
+        .with_ints(
+            "cases",
+            (0..t_len)
+                .map(|i| 3 + i64::try_from(i).expect("fits") * 2)
+                .collect(),
+        )
+        .with_reals(
+            "recovered_obs",
+            (0..t_len).map(|i| 1.0 + (i as f64) * 1.5).collect(),
+        );
+    let post = ReducedPosterior::bind(plan, &bound).expect("bind sir_t50");
+    let q = [
+        762.0_f64.ln(),
+        1.0_f64.ln(),
+        0.5_f64.ln(),
+        2.0_f64.ln(),
+        0.5_f64.ln(),
+        763.5_f64.ln(),
+        0.5_f64.ln(),
+    ];
+    let mut grad = [0.0_f64; 7];
+    let mut scratch = numenomics_passes::ReducedScratch::default();
+    let Outcome::Finite(lp_g) = post.eval_value_grad(&q, &mut grad, &mut scratch) else {
+        panic!("sir_t50 eval_value_grad must be finite");
+    };
+    let Outcome::Finite(lp_v) = post.eval_value(&q, &mut scratch) else {
+        panic!("sir_t50 eval_value must be finite");
+    };
+    assert_eq!(
+        lp_v.to_bits(),
+        lp_g.to_bits(),
+        "sir_3s3p T=50 eval_value ({lp_v:.15}) vs eval_value_grad ({lp_g:.15}) drifted by {:.3e}",
+        (lp_v - lp_g).abs()
+    );
+
+    // Support-classification parity near `max_steps`: sweep tight step budgets spanning
+    // rejection (`OutsideSupport`) and acceptance (`Finite`) on the same SIR ODE.
+    let mut saw_outside = false;
+    let mut saw_finite = false;
+    for max_steps in [1_usize, 2, 5, 10, 20, 50, 200] {
+        let src = format!(
+            r"
+model sir_cap[seq Time, seq State = 3, seq Param = 3](
+    t0: real,
+    ts: real[Time],
+    cases: int[Time],
+    recovered_obs: real[Time]
+) {{
+    y_init: positive[State] ~ log_normal(1.0, 1.0)
+    theta: positive[Param] ~ log_normal(0.0, 1.0)
+    sigma: positive ~ exponential(1.0)
+    sol = ode_rk45_sir(y_init, t0, ts, theta, 1e-6, 1e-6, {max_steps})
+    plate t in Time {{
+        observe cases[t] ~ poisson(sol[t, 1])
+        observe recovered_obs[t] ~ normal(sol[t, 2], sigma)
+    }}
+}}
+"
+        );
+        let m_cap = compile_source(&src, &reg, Some("sir_cap")).expect("compile sir_cap");
+        let p_cap = ReducedPosterior::bind(
+            compile_plan(&m_cap, CompileOptions::default()).expect("plan sir_cap"),
+            &BoundData::new()
+                .with_dim("Time", 2)
+                .with_reals("t0", vec![0.0])
+                .with_reals("ts", vec![2.0, 5.0])
+                .with_ints("cases", vec![10, 30])
+                .with_reals("recovered_obs", vec![5.0, 25.0]),
+        )
+        .expect("bind sir_cap");
+        let mut g_cap = [0.0_f64; 7];
+        let out_g = p_cap.eval_value_grad(&q, &mut g_cap, &mut scratch);
+        let out_v = p_cap.eval_value(&q, &mut scratch);
+        match (out_v, out_g) {
+            (Outcome::OutsideSupport, Outcome::OutsideSupport) => {
+                saw_outside = true;
+            }
+            (Outcome::Finite(lv), Outcome::Finite(lg)) => {
+                saw_finite = true;
+                assert_eq!(
+                    lv.to_bits(),
+                    lg.to_bits(),
+                    "max_steps={max_steps}: eval_value ({lv:.15}) != eval_value_grad ({lg:.15})"
+                );
+            }
+            (v, g) => {
+                panic!(
+                    "max_steps={max_steps}: support mismatch between eval_value ({v:?}) and eval_value_grad ({g:?})"
+                );
+            }
+        }
+    }
+    assert!(
+        saw_outside && saw_finite,
+        "max_steps sweep must cross the support boundary (saw_outside={saw_outside}, saw_finite={saw_finite})"
     );
 }

@@ -446,16 +446,14 @@ impl ArrayMap {
                         (&br.else_prog, &br.else_out)
                     };
                     with_branch_scratch(|sc| {
-                        prog.forward_mode::<GRAD>(sc, |slots| slots.copy_from_slice(&x[2..]));
+                        prog.forward(sc, |slots| slots.copy_from_slice(&x[2..]));
                         for (dst, &pos) in out.iter_mut().zip(out_pos) {
                             *dst = sc.vals[pos as usize];
                         }
-                        if GRAD {
-                            let nv = prog.n_vals();
-                            let na = prog.n_aux();
-                            work[1..=nv].copy_from_slice(&sc.vals[..nv]);
-                            work[1 + nv..1 + nv + na].copy_from_slice(&sc.aux[..na]);
-                        }
+                        let nv = prog.n_vals();
+                        let na = prog.n_aux();
+                        work[1..=nv].copy_from_slice(&sc.vals[..nv]);
+                        work[1 + nv..1 + nv + na].copy_from_slice(&sc.aux[..na]);
                     });
                     true
                 }
@@ -547,13 +545,11 @@ impl ArrayMap {
                     false
                 }
             }
-            Self::Rk45(ode) => {
-                if GRAD {
-                    ode.solve(x, out, work)
-                } else {
-                    ode.solve_value_only(x, out, work)
-                }
-            }
+            // Always call `ode.solve` (which itself runs state-only integration when
+            // `n_sens() == 0`) so `GRAD = false` and `GRAD = true` define the exact same
+            // numerical target density and support boundary for mixed-mode callers
+            // (teleportation/IMH, MAMS, BridgeLogZ, tempered HMC).
+            Self::Rk45(ode) => ode.solve(x, out, work),
             Self::SolveLower { .. }
             | Self::HypotBatch { .. }
             | Self::MatMul { .. }
