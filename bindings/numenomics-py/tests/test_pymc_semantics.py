@@ -1381,6 +1381,40 @@ class TestPotentialParetoAndOps(ModelTestCase):
         with self.assertRaises(NotImplementedError):
             from_pymc(m_neg_len)
 
+        # 6. Mixed scalar + slice indexing on a 2D sliced matrix validates each scalar index
+        # against its own sliced axis extent (`M[1:3, 1:3]` has shape 2x2).
+        with pm.Model(coords={"R": range(5), "C": range(5)}) as m_mixed_oob_row:
+            M = pm.Normal("M", 0.0, 1.0, dims=("R", "C"))
+            pm.Potential("p_row_oob", pt.sum(M[1:3, 1:3][2, :]))
+        with self.assertRaises(IndexError):
+            from_pymc(m_mixed_oob_row)
+
+        with pm.Model(coords={"R": range(5), "C": range(5)}) as m_mixed_oob_col:
+            M = pm.Normal("M", 0.0, 1.0, dims=("R", "C"))
+            pm.Potential("p_col_oob", pt.sum(M[1:3, 1:3][:, 2]))
+        with self.assertRaises(IndexError):
+            from_pymc(m_mixed_oob_col)
+
+        def build_mixed_ok(constrained: bool) -> Any:
+            kw: dict[str, Any] = {"default_transform": None} if constrained else {}
+            with pm.Model(coords={"R": range(5), "C": range(5)}) as m:
+                M = pm.Normal("M", 0.0, 1.0, dims=("R", "C"), **kw)
+                pm.Potential("p_mixed_ok", -0.5 * pt.sum(M[1:3, 1:3][1, :] ** 2))
+            return m
+
+        m_mok = build_mixed_ok(False)
+        m_mok_ref = build_mixed_ok(True)
+        src_mok = self.num(m_mok)
+        self.assertIn("M[2, i + 1]", src_mok)
+        if bench is not None:
+            b_mok = from_pymc(m_mok, name="mixed_slice_ok")
+            Mv = np.arange(25, dtype=float).reshape(5, 5) * 0.1 - 1.0
+            lp_ref = float(m_mok_ref.compile_logp(jacobian=False)({"M": Mv}))
+            g_ref = np.asarray(m_mok_ref.compile_dlogp(jacobian=False)({"M": Mv}), dtype=float).reshape(-1)
+            lp_num, g_num = self._probe_num_bench(bench, b_mok, Mv.reshape(-1).tolist())
+            self.assertAlmostEqual(lp_num, lp_ref, places=12)
+            self.assertTrue(np.allclose(g_num, g_ref, rtol=1e-11, atol=1e-11), (g_num, g_ref))
+
 
 if __name__ == "__main__":
     unittest.main()

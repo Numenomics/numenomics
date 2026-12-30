@@ -1572,17 +1572,19 @@ class _PyMcTranslator:
                 if pos_i not in slice_layers:
                     slice_layers[pos_i] = (cur.dims[0], int(start), int(stop))
                 cur = inner_base
-            if slice_layers and all(
-                pos < len(elems) and _is_scalar(elems[pos]) for pos in slice_layers
-            ):
-                new_elems = list(elems)
-                for pos, (slice_dim, start, stop) in slice_layers.items():
-                    idx_val = int(new_elems[pos])
+            for pos, (slice_dim, start, stop) in slice_layers.items():
+                if pos < len(elems) and _is_scalar(elems[pos]):
+                    idx_val = int(elems[pos])
                     if not (0 <= idx_val < stop - start):
                         raise IndexError(
                             f"index {idx_val} is out of bounds for dim {slice_dim!r}"
                         )
-                    new_elems[pos] = start + idx_val
+            if slice_layers and all(
+                pos < len(elems) and _is_scalar(elems[pos]) for pos in slice_layers
+            ):
+                new_elems = list(elems)
+                for pos, (_, start, _) in slice_layers.items():
+                    new_elems[pos] = start + int(new_elems[pos])
                 return self._index(cur, new_elems)
         if not _is_op(base, "index"):
             return PyMcExpr("index", (base, *elems))
@@ -1596,6 +1598,8 @@ class _PyMcTranslator:
                 continue
             old = inner[axis]
             inner[axis] = elem if old == _FULL_SLICE else self._index(old, [elem])
+        if _is_op(inner_base, "slice_axis"):
+            return self._index(inner_base, inner)
         return PyMcExpr("index", (inner_base, *inner))
 
     def _normalize_apply(self, var: Any) -> Any:
