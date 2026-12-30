@@ -47,6 +47,7 @@ pub(crate) mod group_whitening;
 pub mod integral_estimate;
 pub mod neck_pencil;
 mod pair_search;
+pub mod quadratic_shear;
 pub mod schur;
 pub mod scout;
 pub mod squeeze_rejection;
@@ -105,6 +106,10 @@ pub use integral_estimate::{
     FactorizedLeafLift, IntegralEstimateSummary,
     IntegralEstimateSummary as V06IntegralEstimateSummary, LOG_Z_MCSE_RELIABILITY_THRESHOLD,
     LeafBlockCandidates, LogZReliability, eval_factorized_leaf_lift,
+};
+pub use quadratic_shear::{
+    MAX_QUADRATIC_SHEAR_DIM, QuadCrossTerm, QuadLinearTerm, QuadraticShearConfig,
+    QuadraticShearDiagnostics, QuadraticShearTransport,
 };
 pub use schur::{
     SchurCollapseSpec, SchurCollapseSpec as V06SchurCollapseSpec, SchurCollapsedTarget,
@@ -197,6 +202,10 @@ pub struct CascadeConfig {
     /// Look for funnels in the warmup draws and sample in coordinates that flatten them
     /// ([`SubspaceFunnel`]).
     pub enable_funnel: bool,
+    /// Discover and freeze a volume-preserving strictly lower-triangular quadratic+linear ridge
+    /// shear ([`QuadraticShearTransport`], backed by `Numenomics/pudding#183` `ShearTransport.lean`)
+    /// during warmup when curved-ridge / antithetic-parity evidence clears the admission gate.
+    pub enable_quadratic_shear: bool,
     /// Enable regularized dense Fisher SPD metric for `d <= max_dense_dim` when `n >= 8 * d`.
     pub allow_dense_metric: bool,
     /// Maximum dimension for regularized dense Fisher SPD metric (`0` forces `BdLr`).
@@ -260,6 +269,7 @@ impl Default for CascadeConfig {
             parallel_chains_when_compiled: false,
             output_contract: OutputContract::IndependentBatch,
             enable_funnel: true,
+            enable_quadratic_shear: true,
             allow_dense_metric: true,
             max_dense_dim: 100,
             fisher_damping: FisherDampingConfig::default(),
@@ -382,6 +392,9 @@ pub struct CascadeDiagnostics {
     /// True if a black-box [`cond_gaussian::CondGaussianTransport`] activated.
     #[serde(default)]
     pub cond_gaussian_active: bool,
+    /// True if a black-box [`quadratic_shear::QuadraticShearTransport`] activated.
+    #[serde(default)]
+    pub quadratic_shear_active: bool,
     /// Number of children that a black-box [`child_funnels::ChildFunnels`] rescales, each by a
     /// scale of its own (`0` if inactive).
     #[serde(default)]

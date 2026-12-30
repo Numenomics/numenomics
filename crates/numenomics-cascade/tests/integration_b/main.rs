@@ -4,6 +4,7 @@
 mod fisher_spectral_damping;
 mod frozen_transport_bridge;
 mod heavy_tail_ablation;
+mod quadratic_shear_transport;
 mod schur_sparse_takahashi;
 mod scout_mode_loss;
 mod squeeze_rejection_1d;

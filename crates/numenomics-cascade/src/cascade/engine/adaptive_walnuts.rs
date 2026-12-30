@@ -54,6 +54,9 @@ use crate::cascade::engine::frozen_transport::{
     unflatten_funnels,
 };
 use crate::cascade::engine::neck_pencil::{self, NeckPencilTransport};
+use crate::cascade::engine::quadratic_shear::{
+    self, MAX_QUADRATIC_SHEAR_DIM, QuadraticShearTransport,
+};
 use crate::cascade::engine::scout::{DiscoveredBasin, reaches_a_mode};
 use crate::cascade::engine::subspace_funnel::SubspaceFunnel;
 use crate::cascade::engine::trace;
@@ -99,7 +102,9 @@ pub struct AdaptiveWalnutsOutput {
 pub(crate) type Stage1RecenterFn<T> =
     fn(&mut T, &mut [PooledChainState], &EvalBudget, u64, Option<Deadline>, bool) -> Vec<usize>;
 
-/// Transport that rescales Gaussian children given the coordinates that drive their precision.
+/// Transport that rescales Gaussian children given the coordinates that drive their precision,
+/// or applies a volume-preserving strictly-lower-triangular quadratic+linear ridge shear
+/// (`Numenomics/pudding#183` `ShearTransport.lean`).
 #[derive(Clone, Debug)]
 pub(super) enum ConditionalTransport {
     /// One driver shared by all other coordinates.
@@ -108,6 +113,8 @@ pub(super) enum ConditionalTransport {
     ManyChildren(Box<ChildFunnels>),
     /// Multiple scale-coupled child groups recovered via the deep-neck generalized-eigenvalue pencil.
     NeckPencil(Box<NeckPencilTransport>),
+    /// Volume-preserving (`log|det DT| == 0`) strictly lower-triangular quadratic+linear ridge shear.
+    QuadraticShear(Box<QuadraticShearTransport>),
 }
 
 impl ConditionalTransport {
@@ -116,6 +123,7 @@ impl ConditionalTransport {
             Self::OneDriver(t) => t.forward_into(u, x),
             Self::ManyChildren(t) => t.forward_into(u, x),
             Self::NeckPencil(t) => t.forward_into(u, x),
+            Self::QuadraticShear(t) => t.forward_into(u, x),
         }
     }
 
@@ -124,6 +132,7 @@ impl ConditionalTransport {
             Self::OneDriver(t) => t.inverse(x),
             Self::ManyChildren(t) => t.inverse(x),
             Self::NeckPencil(t) => t.inverse(x),
+            Self::QuadraticShear(t) => t.inverse(x),
         }
     }
 
@@ -132,12 +141,13 @@ impl ConditionalTransport {
             Self::OneDriver(t) => t.pullback_grad_into(u, grad_x, grad_u),
             Self::ManyChildren(t) => t.pullback_grad_into(u, grad_x, grad_u),
             Self::NeckPencil(t) => t.pullback_grad_into(u, grad_x, grad_u),
+            Self::QuadraticShear(t) => t.pullback_grad_into(u, grad_x, grad_u),
         }
     }
 
     fn n_children(&self) -> usize {
         match self {
-            Self::OneDriver(_) => 0,
+            Self::OneDriver(_) | Self::QuadraticShear(_) => 0,
             Self::ManyChildren(t) => t.n_children(),
             Self::NeckPencil(t) => t.n_children(),
         }
@@ -1400,6 +1410,121 @@ fn try_install_cond_gaussian<T: Target + Sync>(
     Some((ws, note))
 }
 
+/// Try to discover and install a volume-preserving black-box [`QuadraticShearTransport`]
+/// (`log|det DT| == 0`, `Numenomics/pudding#183` `ShearTransport.lean`) on curved-ridge targets.
+///
+/// Uses a zero-eval warmup OLS pre-screen so affine-score (Gaussian) targets pay zero target
+/// evaluations, then antithetic degree-3 parity separation + Hessian-normalized coefficients +
+/// held-out warmup score-linearity validation (`>= 35%` drop). On acceptance, remaps all chains
+/// all-or-nothing into `z = T^{-1}(x)` coordinates and re-equilibrates.
+#[allow(clippy::too_many_arguments)]
+fn try_install_quadratic_shear<T: Target + Sync>(
+    target: &T,
+    cond_gaussian: &mut Option<ConditionalTransport>,
+    funnels: &[SubspaceFunnel],
+    states: &mut [PooledChainState],
+    metric: &mut LowRankDiagMetric,
+    start_step: usize,
+    seed: u64,
+    round: u64,
+    config: &NutsConfig,
+    budget: &EvalBudget,
+    stop: u64,
+    per_chain_allowance: u64,
+    deadline: Option<Deadline>,
+    parallel: bool,
+    uncapped: bool,
+) -> (
+    Option<(Vec<WindowChainStat>, String)>,
+    quadratic_shear::QuadraticShearDiagnostics,
+) {
+    let d = target.dim();
+    let c = states.len();
+    let mut empty_diag = quadratic_shear::QuadraticShearDiagnostics {
+        dim: d,
+        ..Default::default()
+    };
+    if !(2..=MAX_QUADRATIC_SHEAR_DIM).contains(&d) || cond_gaussian.is_some() || !funnels.is_empty()
+    {
+        empty_diag.reject_reason = Some("pre-gate skipped".to_owned());
+        return (None, empty_diag);
+    }
+    let est_cost = quadratic_shear::estimated_probe_evals(d) + c as u64;
+    if !uncapped && stop.saturating_sub(budget.used()) < est_cost.saturating_mul(2) {
+        empty_diag.reject_reason = Some("insufficient warmup budget".to_owned());
+        return (None, empty_diag);
+    }
+    let (warmup_positions, warmup_grads) = collect_pooled_histories(states, 512);
+    if warmup_positions.len() < 16 {
+        empty_diag.reject_reason = Some("fewer than 16 warmup draws".to_owned());
+        return (None, empty_diag);
+    }
+    let guard = BudgetedTarget::new(target, budget, stop, u64::MAX, deadline);
+    let qs_cfg = quadratic_shear::QuadraticShearConfig {
+        seed: mix(seed, 208, round),
+        ..quadratic_shear::QuadraticShearConfig::default()
+    };
+    let (found, qs_diag) = QuadraticShearTransport::discover_and_fit_with_config(
+        &warmup_positions,
+        &warmup_grads,
+        &qs_cfg,
+        &mut |x| {
+            if guard.exhausted() {
+                return None;
+            }
+            let mut g = vec![0.0_f64; d];
+            let lp = guard.log_density_grad(x, &mut g);
+            if lp.is_finite() && g.iter().all(|v| v.is_finite()) {
+                Some((lp, g))
+            } else {
+                None
+            }
+        },
+    );
+    let Some(qs_t) = found else {
+        return (None, qs_diag);
+    };
+    let cg = ConditionalTransport::QuadraticShear(Box::new(qs_t));
+    let here: Vec<Vec<f64>> = states.iter().map(|s| s.theta.clone()).collect();
+    if !map_chains_into_cond_gaussian(
+        target, &cg, &here, funnels, states, budget, stop, deadline, parallel,
+    ) {
+        let mut d_fail = qs_diag;
+        d_fail.active = false;
+        d_fail.reject_reason = Some("chain remap failed".to_owned());
+        return (None, d_fail);
+    }
+    let note = format!(
+        "Black-box QuadraticShearTransport active: preds={} children={} terms={}+{} rho={:.3}->{:.3} probes={}",
+        qs_diag.n_predictors,
+        qs_diag.n_curved_children,
+        qs_diag.n_quad_lin_terms,
+        qs_diag.n_cross_terms,
+        qs_diag.rho_frob_before,
+        qs_diag.rho_frob_after,
+        qs_diag.probes_used,
+    );
+    *cond_gaussian = Some(cg);
+    let ws = settle_after_transform(
+        target,
+        cond_gaussian.as_ref(),
+        funnels,
+        states,
+        metric,
+        start_step,
+        seed,
+        35 + round,
+        mix(seed, 209, round),
+        config,
+        budget,
+        stop,
+        per_chain_allowance,
+        deadline,
+        parallel,
+    );
+    (Some((ws, note)), qs_diag)
+}
+
 /// Try to discover and install a black-box [`NeckPencilTransport`] on high-dimensional unpeeled
 /// targets (`d > 64`) where `CondGaussianTransport`, `SubspaceFunnel`, and `ChildFunnels` did not
 /// activate. Uses a cheap ~32-48 gradient pre-screen to reject non-funnel targets before taking
@@ -2432,6 +2557,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     let mut cond_gaussian: Option<ConditionalTransport> = None;
     let mut cg_note: Option<String> = None;
     let mut funnels: Vec<SubspaceFunnel> = Vec::new();
+    let mut stage1_quadratic_shear_tried = false;
     let explored = explored_metric.is_some();
     let mut metric = if let Some(m) = explored_metric {
         m
@@ -2928,6 +3054,51 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     })
                 });
                 if let Some((_ws_np, note)) = np_res {
+                    cg_note = Some(note);
+                    step_cursor += FUNNEL_REEQUIL_STEPS;
+                }
+            }
+            if cfg.enable_funnel
+                && cfg.enable_quadratic_shear
+                && cond_gaussian.is_none()
+                && funnels.is_empty()
+                && diag.whitebox_funnel_edges == 0
+                && !budget.is_aborted()
+                && (2..=MAX_QUADRATIC_SHEAR_DIM).contains(&d)
+            {
+                let qs_t0 = clock.elapsed();
+                let qs_e0 = budget.used();
+                stage1_quadratic_shear_tried = true;
+                let (qs_res, qs_diag) = try_install_quadratic_shear(
+                    &*target,
+                    &mut cond_gaussian,
+                    &funnels,
+                    &mut states,
+                    &mut metric,
+                    step_cursor,
+                    warm_seed,
+                    0,
+                    &base_cfg,
+                    budget,
+                    warm_stop,
+                    allow1,
+                    warm_deadline,
+                    parallel,
+                    uncapped,
+                );
+                trace::event(cfg.trace.as_ref(), "stage1_quadratic_shear", || {
+                    serde_json::json!({
+                        "installed": qs_res.is_some(),
+                        "evals": budget.used().saturating_sub(qs_e0),
+                        "seconds": clock.elapsed() - qs_t0,
+                        "n_predictors": qs_diag.n_predictors,
+                        "n_curved_children": qs_diag.n_curved_children,
+                        "rho_frob_before": qs_diag.rho_frob_before,
+                        "rho_frob_after": qs_diag.rho_frob_after,
+                        "reject_reason": qs_diag.reject_reason,
+                    })
+                });
+                if let Some((_ws_qs, note)) = qs_res {
                     cg_note = Some(note);
                     step_cursor += FUNNEL_REEQUIL_STEPS;
                 }
@@ -3513,6 +3684,55 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                             step_cursor += FUNNEL_REEQUIL_STEPS;
                             np_s2_ws = Some(ws_np);
                         }
+                    }
+                }
+            }
+            if cfg.enable_funnel
+                && cfg.enable_quadratic_shear
+                && cond_gaussian.is_none()
+                && funnels.is_empty()
+                && diag.whitebox_funnel_edges == 0
+                && !budget.is_aborted()
+                && (2..=MAX_QUADRATIC_SHEAR_DIM).contains(&d)
+            {
+                let s2_divs_pre: u64 = s2_ws.iter().map(|w| w.stats.divergences).sum();
+                let s2_cost_pre = mean_cost(&s2_ws);
+                if !stage1_quadratic_shear_tried || s2_divs_pre > 0 || s2_cost_pre > 32.0 {
+                    let qs2_t0 = clock.elapsed();
+                    let qs2_e0 = budget.used();
+                    let (qs_res, qs_diag) = try_install_quadratic_shear(
+                        &*target,
+                        &mut cond_gaussian,
+                        &funnels,
+                        &mut states,
+                        &mut metric,
+                        step_cursor,
+                        warm_seed,
+                        1,
+                        &base_cfg,
+                        budget,
+                        warm_stop,
+                        allow2,
+                        warm_deadline,
+                        parallel,
+                        uncapped,
+                    );
+                    trace::event(cfg.trace.as_ref(), "stage2_quadratic_shear", || {
+                        serde_json::json!({
+                            "installed": qs_res.is_some(),
+                            "evals": budget.used().saturating_sub(qs2_e0),
+                            "seconds": clock.elapsed() - qs2_t0,
+                            "n_predictors": qs_diag.n_predictors,
+                            "n_curved_children": qs_diag.n_curved_children,
+                            "rho_frob_before": qs_diag.rho_frob_before,
+                            "rho_frob_after": qs_diag.rho_frob_after,
+                            "reject_reason": qs_diag.reject_reason,
+                        })
+                    });
+                    if let Some((ws_qs, note)) = qs_res {
+                        cg_note = Some(note);
+                        step_cursor += FUNNEL_REEQUIL_STEPS;
+                        np_s2_ws = Some(ws_qs);
                     }
                 }
             }
@@ -4104,7 +4324,9 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     diag.child_funnels = cond_gaussian
         .as_ref()
         .map_or(0, ConditionalTransport::n_children);
-    diag.cond_gaussian_active = cond_gaussian.is_some() && diag.child_funnels == 0;
+    diag.cond_gaussian_active = matches!(cond_gaussian, Some(ConditionalTransport::OneDriver(_)));
+    diag.quadratic_shear_active =
+        matches!(cond_gaussian, Some(ConditionalTransport::QuadraticShear(_)));
     diag.subspace_funnel_active = !funnels.is_empty();
     if let Some(note) = cg_note {
         diag.notes.push(note);
@@ -4302,7 +4524,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         ));
     }
     diag.notes.push(format!(
-        "Adaptive-WALNUTS: dense={} plate={} blocks={} rank={} funnel={} sub={} cg={} exp={} halvings={} max_depth={} rescues={} early_exit={} smooth_disable={} sym_connected={} fisher_damping={} extra_win={}",
+        "Adaptive-WALNUTS: dense={} plate={} blocks={} rank={} funnel={} sub={} cg={} qshear={} exp={} halvings={} max_depth={} rescues={} early_exit={} smooth_disable={} sym_connected={} fisher_damping={} extra_win={}",
         diag.metric_dense,
         frozen_metric.has_plate(),
         diag.metric_num_blocks,
@@ -4310,6 +4532,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         diag.funnel_children,
         diag.subspace_funnel_active,
         diag.cond_gaussian_active,
+        diag.quadratic_shear_active,
         diag.n_basin_explorers,
         diag.walnuts_max_halvings,
         prod_cfg.max_tree_depth,
