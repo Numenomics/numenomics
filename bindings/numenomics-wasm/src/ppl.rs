@@ -1082,8 +1082,9 @@ pub fn explain_num_json(
 
     let proven = verify_all_certificates(&plan)?;
     let certificates_verified = proven.len();
-    let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
-    let reduced_dim = count_sampling_coords(&plan, &bound.dim_sizes);
+    let orig_dim =
+        checked_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes)?;
+    let reduced_dim = checked_count_sampling_coords(&plan, &bound.dim_sizes)?;
     let explain_text = with_dim_header(&plan.explain(&bound.dim_sizes), orig_dim, reduced_dim);
     let model_hash = plan.model_hash.to_hex();
     let mermaid = render_mermaid_graph(&plan, orig_dim, reduced_dim);
@@ -1196,6 +1197,7 @@ fn validate_draw_buffer_bounds(
 ///
 /// # Errors
 /// Returns an error string on invalid/overflowing counts, model compile errors, or data JSON errors.
+#[allow(clippy::too_many_lines)]
 pub fn estimate_fit_resources_json(
     source: &str,
     data_json: &str,
@@ -1228,11 +1230,13 @@ pub fn estimate_fit_resources_json(
     let bound = parse_data_json(data_json, &compiled_model)?;
     let plan =
         compile_plan(&compiled_model, CompileOptions::default()).map_err(|e| e.to_string())?;
-    let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
-    let reduced_dim = count_sampling_coords(&plan, &bound.dim_sizes);
+    let orig_dim =
+        checked_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes)?;
+    let reduced_dim = checked_count_sampling_coords(&plan, &bound.dim_sizes)?;
     let model_hash = plan.model_hash.to_hex();
 
     let param_count_u64 = u64::try_from(orig_dim).map_err(|_| "param_count overflow".to_owned())?;
+    let effective_width_u64 = param_count_u64.max(1);
     let per_chain_buffer_bytes = draws_u64
         .checked_mul(param_count_u64)
         .and_then(|c| c.checked_mul(8))
@@ -1241,12 +1245,19 @@ pub fn estimate_fit_resources_json(
         .checked_mul(param_count_u64)
         .and_then(|c| c.checked_mul(8))
         .ok_or_else(|| "total draw buffer bytes overflow".to_owned())?;
+    let bounded_buffer_bytes = total_draws
+        .checked_mul(effective_width_u64)
+        .and_then(|c| c.checked_mul(8))
+        .ok_or_else(|| "draw buffer bound bytes overflow".to_owned())?;
+    let index_cols_bytes = total_draws
+        .checked_mul(8)
+        .ok_or_else(|| "estimated Arrow index column bytes overflow".to_owned())?;
     let arrow_bundle_bytes_est = draw_buffer_bytes
-        .checked_add(total_draws.saturating_mul(8))
+        .checked_add(index_cols_bytes)
         .and_then(|b| b.checked_add(4096))
         .ok_or_else(|| "estimated Arrow bundle bytes overflow".to_owned())?;
 
-    let within_safe_bounds = draw_buffer_bytes <= SAFE_MAX_DRAW_BUFFER_BYTES as u64
+    let within_safe_bounds = bounded_buffer_bytes <= SAFE_MAX_DRAW_BUFFER_BYTES as u64
         && warmup <= SAFE_MAX_WARMUP_STEPS
         && u32::try_from(n_chains).is_ok();
     let compute_work = estimated_total_steps.saturating_mul(reduced_dim.max(1) as u64);
@@ -1255,33 +1266,35 @@ pub fn estimate_fit_resources_json(
         (
             "critical",
             Some(format!(
-                "Requested configuration ({draw_buffer_bytes} bytes) exceeds safe WASM memory or \
+                "Requested configuration ({bounded_buffer_bytes} bytes effective buffer) exceeds safe WASM memory or \
                  iteration bounds; reduce draws, chains, or parameter count."
             )),
         )
-    } else if draw_buffer_bytes >= ESTIMATE_CRITICAL_BYTES {
+    } else if bounded_buffer_bytes >= ESTIMATE_CRITICAL_BYTES {
         (
             "critical",
             Some(format!(
                 "Very large browser fit (~{} MiB draw buffer); may approach browser tab memory limits.",
-                draw_buffer_bytes / (1024 * 1024)
+                bounded_buffer_bytes / (1024 * 1024)
             )),
         )
-    } else if draw_buffer_bytes >= ESTIMATE_HIGH_BYTES || compute_work >= ESTIMATE_HIGH_WORK {
+    } else if bounded_buffer_bytes >= ESTIMATE_HIGH_BYTES || compute_work >= ESTIMATE_HIGH_WORK {
         (
             "high",
             Some(format!(
                 "Large browser workload (~{} MiB draw buffer, {estimated_total_steps} total steps \
                  in {reduced_dim}D reduced space); multi-worker execution recommended.",
-                draw_buffer_bytes / (1024 * 1024)
+                bounded_buffer_bytes / (1024 * 1024)
             )),
         )
-    } else if draw_buffer_bytes >= ESTIMATE_CAUTION_BYTES || compute_work >= ESTIMATE_CAUTION_WORK {
+    } else if bounded_buffer_bytes >= ESTIMATE_CAUTION_BYTES
+        || compute_work >= ESTIMATE_CAUTION_WORK
+    {
         (
             "caution",
             Some(format!(
                 "Moderate browser workload (~{} MiB draw buffer, {estimated_total_steps} total steps).",
-                draw_buffer_bytes / (1024 * 1024)
+                bounded_buffer_bytes / (1024 * 1024)
             )),
         )
     } else {
@@ -1343,7 +1356,8 @@ pub fn sample_num_json(
     let fp_stabilizations = plan.fp_stabilizations.len();
     let hmm_marginals = plan.hmm_marginals.len();
     let mv_eliminations = plan.mv_eliminations.len();
-    let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
+    let orig_dim =
+        checked_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes)?;
     validate_draw_buffer_bounds(n_chains, n_draws, orig_dim)?;
     let model_hash = plan.model_hash.to_hex();
     let posterior = ReducedPosterior::bind(plan, &bound)?;
@@ -1466,7 +1480,8 @@ pub fn sample_num_chain_typed(
     let fp_stabilizations = plan.fp_stabilizations.len();
     let hmm_marginals = plan.hmm_marginals.len();
     let mv_eliminations = plan.mv_eliminations.len();
-    let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
+    let orig_dim =
+        checked_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes)?;
     validate_draw_buffer_bounds(1, draws, orig_dim)?;
 
     let model_hash = plan.model_hash.to_hex();
@@ -1601,7 +1616,23 @@ pub fn combine_chain_fits_json(
         ));
     }
 
-    for (idx, m) in metas.iter().enumerate().skip(1) {
+    let mut seen_chain_indices = BTreeSet::new();
+    for (idx, m) in metas.iter().enumerate() {
+        if m.diagnostics.chain_index != m.chain_index {
+            return Err(format!(
+                "chain {idx} has inconsistent chain_index ({}) vs diagnostics.chain_index ({})",
+                m.chain_index, m.diagnostics.chain_index
+            ));
+        }
+        if !seen_chain_indices.insert(m.chain_index) {
+            return Err(format!(
+                "duplicate chain_index {} across worker chain inputs (at position {idx})",
+                m.chain_index
+            ));
+        }
+        if idx == 0 {
+            continue;
+        }
         if m.model_hash != first.model_hash {
             return Err(format!(
                 "chain {idx} model_hash `{}` does not match chain 0 `{}`",
@@ -1633,6 +1664,8 @@ pub fn combine_chain_fits_json(
         }
     }
 
+    validate_draw_buffer_bounds(n_chains, n_draws, n_params)?;
+
     let total_draws = n_chains
         .checked_mul(n_draws)
         .ok_or_else(|| "combined total_draws overflow".to_owned())?;
@@ -1643,6 +1676,19 @@ pub fn combine_chain_fits_json(
         return Err(format!(
             "flat_draws length mismatch: expected {expected_len} ({n_chains} chains x {n_draws} draws x {n_params} params), got {}",
             flat_draws.len()
+        ));
+    }
+
+    if let Some((pos, &bad)) = flat_draws.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        let chain_stride = n_draws * n_params;
+        let c = pos / chain_stride;
+        let rem = pos % chain_stride;
+        let d = rem / n_params;
+        let p = rem % n_params;
+        let param = first.param_names.get(p).map_or("?", String::as_str);
+        return Err(format!(
+            "non-finite draw value ({bad}) in chain {c} (chain_index {}), draw {d}, parameter `{param}`",
+            metas[c].chain_index
         ));
     }
 
@@ -3151,55 +3197,102 @@ fn value_as_f64(val: &Value, ctx: &str) -> Result<f64, String> {
     Ok(f)
 }
 
-fn count_state_coords(
+fn checked_count_state_coords(
     vars: &[VarDecl],
     model: &Model,
     dim_sizes: &BTreeMap<String, usize>,
-) -> usize {
+) -> Result<usize, String> {
     let mut total = 0usize;
     for v in vars {
         let mut prod = 1usize;
         for &did in &v.ty.dims {
-            prod *= resolve_dim_len(model, did, dim_sizes);
+            let extent = resolve_dim_len(model, did, dim_sizes);
+            prod = prod.checked_mul(extent).ok_or_else(|| {
+                format!(
+                    "parameter coordinate count overflow for variable `{}`",
+                    v.name
+                )
+            })?;
         }
-        total += prod;
+        total = total.checked_add(prod).ok_or_else(|| {
+            format!(
+                "total parameter coordinate count overflow at variable `{}`",
+                v.name
+            )
+        })?;
     }
-    total
+    Ok(total)
 }
 
 /// Counts the unconstrained coordinates the sampler operates on after bijectors
-/// drop redundant entries from simplexes, zero-sum vectors, and triangular matrix factors.
+/// drop redundant entries from simplexes, zero-sum vectors, and triangular matrix factors,
+/// using checked arithmetic to prevent silent overflow.
 ///
 /// Mirrors `numenomics_lower::count_reduced_coords` without depending on `numenomics-lower`,
 /// which would enable the `parallel` (Rayon) and `faer` features that this crate disables.
-fn count_sampling_coords(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>) -> usize {
+fn checked_count_sampling_coords(
+    plan: &CompiledPlan,
+    dim_sizes: &BTreeMap<String, usize>,
+) -> Result<usize, String> {
     let transformed = plan.coordinates == CoordinateSpace::Unconstrained;
     let size = |dim: &DimId| resolve_dim_len(&plan.model, *dim, dim_sizes);
-    plan.post_constrained
-        .state_vars
-        .iter()
-        .map(|v| {
-            let len = count_state_coords(std::slice::from_ref(v), &plan.model, dim_sizes);
-            let bijector = plan.bijectors.iter().find(|b| transformed && b.var == v.id);
-            // Constrained and unconstrained sizes of one transformed block.
-            let (from, to) = match bijector.map(|b| &b.bijector) {
-                Some(BijectorKind::Simplex { dim } | BijectorKind::ZeroSum { dim }) => {
-                    let k = size(dim);
-                    (k, k.saturating_sub(1))
-                }
-                Some(BijectorKind::CholCorr { dim }) => {
-                    let k = size(dim);
-                    (k * k, k * k.saturating_sub(1) / 2)
-                }
-                Some(BijectorKind::SpdChol { dim }) => {
-                    let k = size(dim);
-                    (k * k, k * (k + 1) / 2)
-                }
-                _ => (1, 1),
-            };
-            len.checked_div(from).map_or(0, |blocks| blocks * to)
-        })
-        .sum()
+    let mut total = 0usize;
+    for v in &plan.post_constrained.state_vars {
+        let len = checked_count_state_coords(std::slice::from_ref(v), &plan.model, dim_sizes)?;
+        let bijector = plan.bijectors.iter().find(|b| transformed && b.var == v.id);
+        // Constrained and unconstrained sizes of one transformed block.
+        let (from, to) = match bijector.map(|b| &b.bijector) {
+            Some(BijectorKind::Simplex { dim } | BijectorKind::ZeroSum { dim }) => {
+                let k = size(dim);
+                (k, k.saturating_sub(1))
+            }
+            Some(BijectorKind::CholCorr { dim }) => {
+                let k = size(dim);
+                let from = k
+                    .checked_mul(k)
+                    .ok_or_else(|| format!("CholCorr block size overflow for `{}`", v.name))?;
+                let to = k
+                    .checked_mul(k.saturating_sub(1))
+                    .map(|p| p / 2)
+                    .ok_or_else(|| {
+                        format!("CholCorr unconstrained size overflow for `{}`", v.name)
+                    })?;
+                (from, to)
+            }
+            Some(BijectorKind::SpdChol { dim }) => {
+                let k = size(dim);
+                let from = k
+                    .checked_mul(k)
+                    .ok_or_else(|| format!("SpdChol block size overflow for `{}`", v.name))?;
+                let to = k
+                    .checked_add(1)
+                    .and_then(|kp1| k.checked_mul(kp1))
+                    .map(|p| p / 2)
+                    .ok_or_else(|| {
+                        format!("SpdChol unconstrained size overflow for `{}`", v.name)
+                    })?;
+                (from, to)
+            }
+            _ => (1, 1),
+        };
+        let contrib = if let Some(blocks) = len.checked_div(from) {
+            blocks.checked_mul(to).ok_or_else(|| {
+                format!(
+                    "sampling coordinate count overflow for variable `{}`",
+                    v.name
+                )
+            })?
+        } else {
+            0
+        };
+        total = total.checked_add(contrib).ok_or_else(|| {
+            format!(
+                "total sampling coordinate count overflow at variable `{}`",
+                v.name
+            )
+        })?;
+    }
+    Ok(total)
 }
 
 /// Replaces the dimension counts on the first line of an `explain` report.
@@ -5044,5 +5137,124 @@ model pass5_hygiene[J](y: real[J], sigma: positive[J]) {
             combine_chain_fits_json(&flat, &serde_json::to_string(&bad_metas).expect("json"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn wasm_ppl_combine_rejects_duplicate_chain_index_mismatched_diag_nonfinite_and_unbounded_empty()
+     {
+        let make_meta =
+            |chain_index: u32, diag_chain_index: u32, n_draws: usize, params: Vec<&str>| {
+                ChainFitMetadata {
+                    model_name: "m".to_owned(),
+                    sampler: "nuts".to_owned(),
+                    model_hash: "abc".to_owned(),
+                    orig_dim: params.len(),
+                    reduced_dim: params.len(),
+                    total_params: params.len(),
+                    certificates_verified: 0,
+                    fp_stabilizations: 0,
+                    hmm_marginals: 0,
+                    mv_eliminations: 0,
+                    chain_index,
+                    warmup: Some(10),
+                    n_draws,
+                    n_params: params.len(),
+                    seed: 42,
+                    param_names: params.into_iter().map(str::to_owned).collect(),
+                    diagnostics: ChainWorkerDiagnostics {
+                        chain_index: diag_chain_index,
+                        divergences: 0,
+                        max_treedepth_hits: 0,
+                        n_evals: 100,
+                        wall_ms: Some(1.0),
+                        step_size: Some(0.5),
+                        e_bfmi: Some(0.9),
+                    },
+                }
+            };
+
+        // Finding #1a: duplicate chain_index rejected.
+        let dup_metas = vec![make_meta(0, 0, 2, vec!["x"]), make_meta(0, 0, 2, vec!["x"])];
+        let dup_err = combine_chain_fits_json(
+            &[0.1, 0.2, 0.3, 0.4],
+            &serde_json::to_string(&dup_metas).expect("json"),
+        )
+        .unwrap_err();
+        assert!(
+            dup_err.contains("duplicate chain_index 0"),
+            "unexpected dup error: {dup_err}"
+        );
+
+        // Finding #1b: inconsistent diagnostics.chain_index rejected (including on chain 0).
+        let mismatch_metas = vec![make_meta(0, 1, 2, vec!["x"]), make_meta(1, 1, 2, vec!["x"])];
+        let mismatch_err = combine_chain_fits_json(
+            &[0.1, 0.2, 0.3, 0.4],
+            &serde_json::to_string(&mismatch_metas).expect("json"),
+        )
+        .unwrap_err();
+        assert!(
+            mismatch_err.contains("inconsistent chain_index"),
+            "unexpected mismatch error: {mismatch_err}"
+        );
+
+        // Finding #2: NaN, +Inf, and -Inf draws rejected cleanly.
+        let ok_metas = vec![make_meta(0, 0, 2, vec!["x"]), make_meta(1, 1, 2, vec!["x"])];
+        let ok_metas_json = serde_json::to_string(&ok_metas).expect("json");
+        for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err =
+                combine_chain_fits_json(&[0.1, bad_val, 0.3, 0.4], &ok_metas_json).unwrap_err();
+            assert!(
+                err.contains("non-finite draw value") && err.contains("`x`"),
+                "unexpected non-finite error for {bad_val}: {err}"
+            );
+        }
+
+        // Finding #3: empty param_names with huge n_draws bounded BEFORE allocating.
+        let huge_empty_metas = vec![
+            make_meta(0, 0, 200_000_000, vec![]),
+            make_meta(1, 1, 200_000_000, vec![]),
+        ];
+        let empty_err = combine_chain_fits_json(
+            &[],
+            &serde_json::to_string(&huge_empty_metas).expect("json"),
+        )
+        .unwrap_err();
+        assert!(
+            empty_err.contains("safe WASM linear-memory limit") || empty_err.contains("overflow"),
+            "unexpected huge-empty error: {empty_err}"
+        );
+    }
+
+    #[test]
+    fn wasm_ppl_estimate_checks_coord_overflow_and_parameterless_min_width() {
+        // Finding #6a: huge 2D parameter dimensions return clean overflow error instead of wrapping.
+        let big_2d = r"
+model huge_mat[A, B]() {
+    plate i in A {
+        plate j in B {
+            x[i, j] ~ normal(0, 1)
+        }
+    }
+}
+";
+        let overflow_data = r#"{"dims":{"A":10000000000,"B":10000000000}}"#;
+        let ov_err =
+            estimate_fit_resources_json(big_2d, overflow_data, None, 1, 10, 10).unwrap_err();
+        assert!(
+            ov_err.contains("overflow"),
+            "expected coordinate overflow error, got: {ov_err}"
+        );
+
+        // Finding #6b: parameterless model (orig_dim == 0) uses min width 1 for safe bounds
+        // matching validate_draw_buffer_bounds.
+        let empty_model = "model empty() {}";
+        let est = json(
+            &estimate_fit_resources_json(empty_model, "{}", None, 2, 100_000_000, 10)
+                .expect("estimate empty"),
+        );
+        assert_eq!(est["param_count"], 0);
+        // 2 * 100_000_000 * 1 * 8 = 1.6 GiB > 1 GiB safe limit -> critical & not within_safe_bounds
+        assert_eq!(est["within_safe_bounds"], false);
+        assert_eq!(est["warning_tier"], "critical");
     }
 }

@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 use core::fmt::Write as _;
+use std::collections::BTreeSet;
 use wasm_bindgen::prelude::*;
 
 /// Apache Arrow IPC magic bytes (`ARROW1`).
@@ -32,6 +33,8 @@ const ARROW_HEADER_SCHEMA: u8 = 1;
 const ARROW_HEADER_RECORD_BATCH: u8 = 3;
 /// Recommended Arrow IPC buffer alignment in bytes.
 const ARROW_BUFFER_ALIGNMENT: usize = 64;
+/// Safe upper bound on exported Arrow/CSV/ZIP buffer allocations in `wasm32` linear memory (1 GiB).
+const SAFE_MAX_EXPORT_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Maximum ZIP archive size supported by 32-bit PKZIP headers (4 GiB - 1).
 const MAX_ZIP_BYTES: usize = u32::MAX as usize;
@@ -375,20 +378,26 @@ fn fb_build_footer(cols: &[(&str, ArrowColType)], batch_block: [u8; 24]) -> Vec<
 }
 
 #[inline]
-const fn align_up(n: usize, align: usize) -> usize {
-    (n + (align - 1)) & !(align - 1)
+fn checked_align_up(n: usize, align: usize) -> Option<usize> {
+    n.checked_add(align - 1).map(|v| v & !(align - 1))
 }
 
 fn write_encapsulated_message(out: &mut Vec<u8>, fb_bytes: &[u8]) -> Result<i32, String> {
-    let padded_len = align_up(fb_bytes.len(), 8);
+    let padded_len = checked_align_up(fb_bytes.len(), 8)
+        .ok_or_else(|| "Arrow metadata padding overflow".to_owned())?;
     let pad = padded_len - fb_bytes.len();
     let meta_size_u32 =
         u32::try_from(padded_len).map_err(|_| "Arrow metadata message exceeds u32".to_owned())?;
+    let total_meta_len = padded_len
+        .checked_add(8)
+        .ok_or_else(|| "Arrow metadata block length overflow".to_owned())?;
+    let meta_block_i32 = i32::try_from(total_meta_len)
+        .map_err(|_| "Arrow metadata block length exceeds i32".to_owned())?;
     out.extend_from_slice(&ARROW_CONTINUATION);
     out.extend_from_slice(&meta_size_u32.to_le_bytes());
     out.extend_from_slice(fb_bytes);
     out.resize(out.len() + pad, 0);
-    i32::try_from(8 + padded_len).map_err(|_| "Arrow metadata block length exceeds i32".to_owned())
+    Ok(meta_block_i32)
 }
 
 fn validate_draw_inputs(
@@ -429,6 +438,7 @@ fn validate_draw_inputs(
 ///
 /// # Errors
 /// Returns an error string on invalid dimensions, overflow, or mismatched buffer length.
+#[allow(clippy::too_many_lines)]
 pub fn write_draws_arrow_ipc(
     param_names: &[String],
     flat_draws: &[f64],
@@ -466,12 +476,16 @@ pub fn write_draws_arrow_ipc(
         let data_len_i64 = i64::try_from(data_bytes)
             .map_err(|_| "Arrow column byte size exceeds i64".to_owned())?;
         buffers.push(encode_buffer_desc(cur_i64, data_len_i64));
-        body_cursor = align_up(
-            body_cursor
-                .checked_add(data_bytes)
-                .ok_or_else(|| "Arrow body size overflow".to_owned())?,
-            ARROW_BUFFER_ALIGNMENT,
-        );
+        let next_cursor = body_cursor
+            .checked_add(data_bytes)
+            .and_then(|v| checked_align_up(v, ARROW_BUFFER_ALIGNMENT))
+            .ok_or_else(|| "Arrow body size overflow".to_owned())?;
+        if next_cursor > SAFE_MAX_EXPORT_BYTES {
+            return Err(format!(
+                "Arrow IPC body ({next_cursor} bytes) exceeds safe WASM export limit ({SAFE_MAX_EXPORT_BYTES} bytes)"
+            ));
+        }
+        body_cursor = next_cursor;
     }
     let body_length =
         i64::try_from(body_cursor).map_err(|_| "Arrow body size exceeds i64".to_owned())?;
@@ -479,7 +493,18 @@ pub fn write_draws_arrow_ipc(
     let schema_fb = fb_build_schema_message(&cols);
     let rb_fb = fb_build_record_batch_message(n_rows_i64, &nodes, &buffers, body_length);
 
-    let est_size = 64 + schema_fb.len() + rb_fb.len() + body_cursor + 512 + n_params * 64;
+    let est_size = 64usize
+        .checked_add(schema_fb.len())
+        .and_then(|v| v.checked_add(rb_fb.len()))
+        .and_then(|v| v.checked_add(body_cursor))
+        .and_then(|v| v.checked_add(512))
+        .and_then(|v| n_params.checked_mul(64).and_then(|p| v.checked_add(p)))
+        .ok_or_else(|| "Arrow IPC estimated output size overflow".to_owned())?;
+    if est_size > SAFE_MAX_EXPORT_BYTES {
+        return Err(format!(
+            "Arrow IPC output ({est_size} bytes) exceeds safe WASM export limit ({SAFE_MAX_EXPORT_BYTES} bytes)"
+        ));
+    }
     let mut out = Vec::with_capacity(est_size);
 
     // 1. Magic header + 2 padding bytes (total 8 bytes).
@@ -504,7 +529,9 @@ pub fn write_draws_arrow_ipc(
             out.extend_from_slice(&c_bytes);
         }
     }
-    let target = body_start + align_up(out.len() - body_start, ARROW_BUFFER_ALIGNMENT);
+    let target = checked_align_up(out.len() - body_start, ARROW_BUFFER_ALIGNMENT)
+        .and_then(|aligned| body_start.checked_add(aligned))
+        .ok_or_else(|| "Arrow column alignment overflow".to_owned())?;
     out.resize(target, 0);
 
     // Column 1: `draw` (Int32, 0..n_draws repeated per chain)
@@ -516,7 +543,9 @@ pub fn write_draws_arrow_ipc(
             out.extend_from_slice(&d_bytes);
         }
     }
-    let target = body_start + align_up(out.len() - body_start, ARROW_BUFFER_ALIGNMENT);
+    let target = checked_align_up(out.len() - body_start, ARROW_BUFFER_ALIGNMENT)
+        .and_then(|aligned| body_start.checked_add(aligned))
+        .ok_or_else(|| "Arrow column alignment overflow".to_owned())?;
     out.resize(target, 0);
 
     // Columns 2..2+P: parameter Float64 columns transposed from row-major [chain][draw][param].
@@ -525,7 +554,9 @@ pub fn write_draws_arrow_ipc(
             let v = flat_draws[row * n_params + p];
             out.extend_from_slice(&v.to_le_bytes());
         }
-        let target = body_start + align_up(out.len() - body_start, ARROW_BUFFER_ALIGNMENT);
+        let target = checked_align_up(out.len() - body_start, ARROW_BUFFER_ALIGNMENT)
+            .and_then(|aligned| body_start.checked_add(aligned))
+            .ok_or_else(|| "Arrow column alignment overflow".to_owned())?;
         out.resize(target, 0);
     }
     debug_assert_eq!(out.len() - body_start, body_cursor);
@@ -578,7 +609,29 @@ pub fn format_draws_csv(
 ) -> Result<String, String> {
     let total_rows = validate_draw_inputs(param_names, flat_draws, n_chains, n_draws)?;
     let n_params = param_names.len();
-    let mut out = String::with_capacity(total_rows.saturating_mul(n_params.max(1) * 16 + 16));
+    // Conservative lower bound: at least "0,0\n" (4 bytes) + ",0" (2 bytes) per param.
+    let min_row_bytes = n_params
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(4))
+        .ok_or_else(|| "CSV row size overflow".to_owned())?;
+    let min_csv_bytes = total_rows
+        .checked_mul(min_row_bytes)
+        .ok_or_else(|| "CSV output size overflow".to_owned())?;
+    if min_csv_bytes > SAFE_MAX_EXPORT_BYTES {
+        return Err(format!(
+            "CSV output (at least {min_csv_bytes} bytes for {total_rows} rows x {n_params} params) \
+             exceeds safe WASM export limit ({SAFE_MAX_EXPORT_BYTES} bytes)"
+        ));
+    }
+    let est_row_bytes = n_params
+        .max(1)
+        .checked_mul(16)
+        .and_then(|v| v.checked_add(16))
+        .ok_or_else(|| "CSV estimated row size overflow".to_owned())?;
+    let est_cap = total_rows
+        .checked_mul(est_row_bytes)
+        .map_or(SAFE_MAX_EXPORT_BYTES, |b| b.min(SAFE_MAX_EXPORT_BYTES));
+    let mut out = String::with_capacity(est_cap);
     out.push_str("chain,draw");
     for name in param_names {
         out.push(',');
@@ -630,26 +683,70 @@ struct ZipEntryMeta<'a> {
     local_header_offset: u32,
 }
 
+fn validate_zip_entry_name<'a>(name: &'a str, seen: &mut BTreeSet<&'a str>) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("ZIP entry name must not be empty".to_owned());
+    }
+    if name.bytes().any(|b| b == 0) {
+        return Err(format!(
+            "ZIP entry name `{name}` must not contain NUL bytes"
+        ));
+    }
+    if name.starts_with('/') || name.starts_with('\\') {
+        return Err(format!(
+            "ZIP entry name `{name}` must be a relative path (no leading `/` or `\\`)"
+        ));
+    }
+    let bytes = name.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(format!(
+            "ZIP entry name `{name}` must not contain a Windows drive prefix"
+        ));
+    }
+    if name.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(format!(
+            "ZIP entry name `{name}` must not contain `..` path traversal segments"
+        ));
+    }
+    if !seen.insert(name) {
+        return Err(format!("duplicate ZIP entry name `{name}`"));
+    }
+    Ok(())
+}
+
 /// Builds a standard PKZIP 2.0 (Stored, UTF-8 names, CRC-32) archive from `(filename, bytes)` pairs.
 ///
 /// # Errors
-/// Returns an error string if any filename exceeds `u16::MAX` or the archive exceeds 4 GiB.
+/// Returns an error string if any filename is invalid/unsafe/duplicate, exceeds `u16::MAX`, or
+/// the archive exceeds safe WASM / 4 GiB PKZIP bounds.
 pub fn build_zip_archive(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
-    let total_payload: usize = entries
-        .iter()
-        .try_fold(0usize, |acc, (name, data)| {
-            acc.checked_add(data.len())
-                .and_then(|s| s.checked_add(name.len() * 2 + 128))
-        })
-        .ok_or_else(|| "ZIP archive size overflow".to_owned())?;
-    if total_payload > MAX_ZIP_BYTES {
-        return Err("ZIP archive exceeds 4 GiB PKZIP 32-bit limit".to_owned());
-    }
     if entries.len() > usize::from(u16::MAX) {
         return Err("ZIP archive entry count exceeds u16::MAX".to_owned());
     }
+    let mut seen_names = BTreeSet::new();
+    for &(name, _) in entries {
+        validate_zip_entry_name(name, &mut seen_names)?;
+    }
 
-    let mut out = Vec::with_capacity(total_payload + 64);
+    let total_payload: usize = entries
+        .iter()
+        .try_fold(0usize, |acc, (name, data)| {
+            let name_overhead = name.len().checked_mul(2).and_then(|v| v.checked_add(128))?;
+            acc.checked_add(data.len())
+                .and_then(|s| s.checked_add(name_overhead))
+        })
+        .ok_or_else(|| "ZIP archive size overflow".to_owned())?;
+    let total_capacity = total_payload
+        .checked_add(64)
+        .ok_or_else(|| "ZIP archive capacity overflow".to_owned())?;
+    let zip_limit = SAFE_MAX_EXPORT_BYTES.min(MAX_ZIP_BYTES);
+    if total_capacity > zip_limit {
+        return Err(format!(
+            "ZIP archive ({total_capacity} bytes) exceeds safe export limit ({zip_limit} bytes)"
+        ));
+    }
+
+    let mut out = Vec::with_capacity(total_capacity);
     let mut metas = Vec::with_capacity(entries.len());
 
     // Local File Headers + payloads.
@@ -1200,5 +1297,61 @@ model schools[School, Obs](
         );
         let csv = std::str::from_utf8(&files["draws.csv"]).expect("csv utf8");
         assert_eq!(csv.lines().count(), 1 + 50); // header + 2*25 draws
+    }
+
+    #[test]
+    fn export_enforces_wasm_safe_caps_before_allocating_even_with_empty_params() {
+        // 2 * 100_000_000 rows * (4 + 4 bytes for chain/draw) = 1.6 GiB > 1 GiB safe Arrow limit.
+        let arrow_err = write_draws_arrow_ipc(&[], &[], 2, 100_000_000).unwrap_err();
+        assert!(
+            arrow_err.contains("safe WASM export limit") || arrow_err.contains("overflow"),
+            "unexpected Arrow cap error: {arrow_err}"
+        );
+
+        // 2 * 200_000_000 rows * >= 4 bytes/row = 1.6 GiB > 1 GiB safe CSV limit.
+        let csv_err = format_draws_csv(&[], &[], 2, 200_000_000).unwrap_err();
+        assert!(
+            csv_err.contains("safe WASM export limit") || csv_err.contains("overflow"),
+            "unexpected CSV cap error: {csv_err}"
+        );
+
+        // Checked align_up catches near-usize::MAX overflow cleanly.
+        assert_eq!(checked_align_up(usize::MAX, 64), None);
+    }
+
+    #[test]
+    fn zip_archive_rejects_unsafe_or_duplicate_entry_names() {
+        let bad_names = [
+            "",
+            "bad\0name.txt",
+            "/abs/path.txt",
+            "\\abs\\win.txt",
+            "../escape.txt",
+            "dir/../escape.txt",
+            "dir\\..\\escape.txt",
+            "..",
+            "C:foo.txt",
+            "C:\\foo.txt",
+            "d:/bar.txt",
+        ];
+        for name in bad_names {
+            let err = build_zip_archive(&[(name, b"payload")]).unwrap_err();
+            assert!(
+                !err.is_empty(),
+                "expected error for invalid ZIP entry name `{name:?}`"
+            );
+        }
+
+        // Duplicate entry names must be rejected.
+        let dup_err = build_zip_archive(&[("model.num", b"a"), ("model.num", b"b")]).unwrap_err();
+        assert!(
+            dup_err.contains("duplicate ZIP entry name"),
+            "unexpected duplicate entry error: {dup_err}"
+        );
+
+        // Safe relative nested paths are accepted.
+        let ok = build_zip_archive(&[("nested/model.num", b"ok")]).expect("valid nested path");
+        let files = parse_and_verify_zip(&ok);
+        assert_eq!(files["nested/model.num"], b"ok");
     }
 }

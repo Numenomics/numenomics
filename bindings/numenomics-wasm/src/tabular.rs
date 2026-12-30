@@ -32,6 +32,7 @@ struct TabularImportResponse {
     data_json: String,
     dims: BTreeMap<String, usize>,
     group_encodings: BTreeMap<String, Vec<String>>,
+    dim_encodings: BTreeMap<String, Vec<String>>,
     warnings: Vec<String>,
     delimiter: &'static str,
     n_rows: usize,
@@ -83,6 +84,7 @@ fn parse_delimited_table(raw: &str) -> Result<ParsedTable, String> {
 
     while chars.peek().is_some() {
         let mut fields: Vec<String> = Vec::new();
+        let mut record_had_quote = false;
         let record_start_row = row_num;
 
         loop {
@@ -102,6 +104,7 @@ fn parse_delimited_table(raw: &str) -> Result<ParsedTable, String> {
 
             if chars.peek() == Some(&'"') {
                 field.clear();
+                record_had_quote = true;
                 let _ = chars.next(); // consume opening quote
                 let mut closed = false;
                 while let Some(ch) = chars.next() {
@@ -196,11 +199,13 @@ fn parse_delimited_table(raw: &str) -> Result<ParsedTable, String> {
             }
         }
 
-        // Skip completely empty trailing/blank lines.
-        if fields.len() == 1 && fields[0].is_empty() && records.is_empty() {
+        // Skip completely empty unquoted leading/trailing blank lines,
+        // while preserving explicit quoted empty fields like `""` in single-column files.
+        if !record_had_quote && fields.len() == 1 && fields[0].is_empty() && records.is_empty() {
             continue;
         }
-        if fields.len() == 1 && fields[0].is_empty() && chars.peek().is_none() {
+        if !record_had_quote && fields.len() == 1 && fields[0].is_empty() && chars.peek().is_none()
+        {
             break;
         }
         records.push((record_start_row, fields));
@@ -546,6 +551,13 @@ fn find_prefixed_matrix_columns(headers: &[String], var_name: &str) -> Vec<(usiz
         .collect()
 }
 
+struct IndexColumnRaw<'a> {
+    var: &'a VarDecl,
+    col_name: String,
+    raw_cells: Vec<&'a str>,
+    parsed_ints: Option<Vec<i64>>,
+}
+
 /// Pure-Rust core for [`parse_tabular_for_model`]: parses CSV/TSV text directly against a `.num`
 /// model's declared data signature, returning `{ data_json, dims, group_encodings, warnings, ... }`.
 ///
@@ -586,7 +598,23 @@ pub fn parse_tabular_for_model_json(
     let mut warnings: Vec<String> = Vec::new();
 
     for &var in &data_vars {
+        let rank = var.ty.dims.len();
+        if rank > 2 {
+            return Err(format!(
+                "tabular CSV/TSV import does not support rank-{rank} data declaration `{}: {}`",
+                var.name,
+                describe_var_type(&compiled, var)
+            ));
+        }
+
         if let Some(mapped) = col_map.get(&var.name) {
+            if rank <= 1 && mapped.len() != 1 {
+                return Err(format!(
+                    "column_map_json for rank-{rank} data `{}` must specify exactly 1 column, got {}",
+                    var.name,
+                    mapped.len()
+                ));
+            }
             let mut cols = Vec::with_capacity(mapped.len());
             for name in mapped {
                 let &idx = header_index.get(name.as_str()).ok_or_else(|| {
@@ -602,7 +630,7 @@ pub fn parse_tabular_for_model_json(
             continue;
         }
 
-        match var.ty.dims.len() {
+        match rank {
             0 | 1 => {
                 if let Some(&idx) = header_index.get(var.name.as_str()) {
                     used_cols.insert(idx);
@@ -631,7 +659,7 @@ pub fn parse_tabular_for_model_json(
                     unbound_2d_vars.push(var);
                 }
             }
-            rank => {
+            _ => {
                 return Err(format!(
                     "tabular CSV/TSV import does not support rank-{rank} data declaration `{}: {}`",
                     var.name,
@@ -690,7 +718,163 @@ pub fn parse_tabular_for_model_json(
     let n_rows = table.rows.len();
     let mut dims_out: BTreeMap<String, usize> = BTreeMap::new();
     let mut group_encodings: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut dim_encodings: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut data_fields: Map<String, Value> = Map::new();
+
+    // Pre-pass for all 1D `index[Group][Obs]` columns grouped by shared codomain `DimId`:
+    // builds ONE unified sorted categorical dictionary per codomain dimension (or unified
+    // 0-based integer domain) and rejects mixing raw integer IDs with string labels for the
+    // same codomain dimension.
+    let mut index_vars_by_codomain: BTreeMap<DimId, Vec<&VarDecl>> = BTreeMap::new();
+    for &var in &data_vars {
+        if var.ty.dims.len() == 1
+            && let Dtype::Index(codomain_dim) = var.ty.dtype
+        {
+            index_vars_by_codomain
+                .entry(codomain_dim)
+                .or_default()
+                .push(var);
+        }
+    }
+
+    for (codomain_dim, vars_for_dim) in index_vars_by_codomain {
+        let dim_name = compiled
+            .dim(codomain_dim)
+            .map_or_else(|| format!("dim_{}", codomain_dim.0), |d| d.name.clone());
+
+        let mut col_raws: Vec<IndexColumnRaw<'_>> = Vec::with_capacity(vars_for_dim.len());
+        let mut first_int_col: Option<String> = None;
+        let mut first_str_col: Option<String> = None;
+
+        for &var in &vars_for_dim {
+            let cols = bound_cols_for_var.get(&var.name).ok_or_else(|| {
+                format!("internal binding error: missing columns for `{}`", var.name)
+            })?;
+            if cols.len() != 1 {
+                return Err(format!(
+                    "1D data `{}` must map to exactly 1 column, got {}",
+                    var.name,
+                    cols.len()
+                ));
+            }
+            let (col_idx, ref col_name) = cols[0];
+            let obs_dim = var.ty.dims[0];
+            record_dim(&compiled, &mut dims_out, obs_dim, n_rows, &var.name)?;
+
+            let mut raw_cells = Vec::with_capacity(n_rows);
+            for (r, row) in table.rows.iter().enumerate() {
+                let cell = row[col_idx].trim();
+                if is_missing_or_nonfinite_token(cell) {
+                    return Err(format!(
+                        "missing or non-finite group label `{cell}` at row {}, column `{col_name}`",
+                        r + 2
+                    ));
+                }
+                raw_cells.push(cell);
+            }
+            let parsed_ints: Option<Vec<i64>> =
+                raw_cells.iter().map(|c| c.parse::<i64>().ok()).collect();
+            if parsed_ints.is_some() {
+                if first_int_col.is_none() {
+                    first_int_col = Some(col_name.clone());
+                }
+            } else if first_str_col.is_none() {
+                first_str_col = Some(col_name.clone());
+            }
+            col_raws.push(IndexColumnRaw {
+                var,
+                col_name: col_name.clone(),
+                raw_cells,
+                parsed_ints,
+            });
+        }
+
+        if let (Some(int_col), Some(str_col)) = (first_int_col, first_str_col) {
+            return Err(format!(
+                "cannot mix raw integer IDs (column `{int_col}`) and categorical string labels \
+                 (column `{str_col}`) for shared index dimension `{dim_name}`; supply either \
+                 consistent string labels or consistent 0-based integer indices across all columns \
+                 targeting `{dim_name}`"
+            ));
+        }
+
+        if col_raws.iter().all(|c| c.parsed_ints.is_some()) {
+            let mut global_min = i64::MAX;
+            let mut global_max = 0_i64;
+            for col in &col_raws {
+                let Some(ints) = col.parsed_ints.as_ref() else {
+                    continue;
+                };
+                if let Some((r, &neg)) = ints.iter().enumerate().find(|(_, v)| **v < 0) {
+                    return Err(format!(
+                        "negative group index {neg} at row {}, column `{}` bound to `{}`",
+                        r + 2,
+                        col.col_name,
+                        describe_var_type(&compiled, col.var)
+                    ));
+                }
+                if let Some(&mn) = ints.iter().min() {
+                    global_min = global_min.min(mn);
+                }
+                if let Some(&mx) = ints.iter().max() {
+                    global_max = global_max.max(mx);
+                }
+            }
+            let inferred_g = usize::try_from(global_max)
+                .ok()
+                .and_then(|m| m.checked_add(1))
+                .ok_or_else(|| format!("group index overflow for index dimension `{dim_name}`"))?;
+            if global_min >= 1 {
+                warnings.push(format!(
+                    "integer group IDs for `{dim_name}` start at {global_min}; \
+                     kept verbatim as 0-based `.num` indices (inferred group dimension = {inferred_g})"
+                ));
+            }
+            record_dim(
+                &compiled,
+                &mut dims_out,
+                codomain_dim,
+                inferred_g,
+                &dim_name,
+            )?;
+            for col in col_raws {
+                if let Some(ints) = col.parsed_ints {
+                    data_fields.insert(
+                        col.var.name.clone(),
+                        Value::Array(ints.into_iter().map(Value::from).collect()),
+                    );
+                }
+            }
+        } else {
+            // Unified sorted categorical dictionary across ALL `index[Group][Obs]` columns targeting `codomain_dim`.
+            let mut unique_set: BTreeSet<String> = BTreeSet::new();
+            for col in &col_raws {
+                for &cell in &col.raw_cells {
+                    unique_set.insert(cell.to_owned());
+                }
+            }
+            let unique_sorted: Vec<String> = unique_set.into_iter().collect();
+            let mut label_to_idx: BTreeMap<&str, i64> = BTreeMap::new();
+            for (idx, lbl) in unique_sorted.iter().enumerate() {
+                let idx_i64 = i64::try_from(idx).map_err(|_| {
+                    format!("group count overflow for index dimension `{dim_name}`")
+                })?;
+                label_to_idx.insert(lbl.as_str(), idx_i64);
+            }
+            let g = unique_sorted.len();
+            record_dim(&compiled, &mut dims_out, codomain_dim, g, &dim_name)?;
+            dim_encodings.insert(dim_name, unique_sorted.clone());
+            for col in col_raws {
+                let encoded: Vec<Value> = col
+                    .raw_cells
+                    .iter()
+                    .map(|c| Value::from(label_to_idx[*c]))
+                    .collect();
+                group_encodings.insert(col.var.name.clone(), unique_sorted.clone());
+                data_fields.insert(col.var.name.clone(), Value::Array(encoded));
+            }
+        }
+    }
 
     for &var in &data_vars {
         let cols = bound_cols_for_var
@@ -776,82 +960,8 @@ pub fn parse_tabular_for_model_json(
                 record_dim(&compiled, &mut dims_out, obs_dim, n_rows, &var.name)?;
 
                 match var.ty.dtype {
-                    Dtype::Index(codomain_dim) => {
-                        // First validate no missing/NA/NaN tokens in group ID column!
-                        let mut raw_cells = Vec::with_capacity(n_rows);
-                        for (r, row) in table.rows.iter().enumerate() {
-                            let cell = row[col_idx].trim();
-                            if is_missing_or_nonfinite_token(cell) {
-                                return Err(format!(
-                                    "missing or non-finite group label `{cell}` at row {}, column `{col_name}`",
-                                    r + 2
-                                ));
-                            }
-                            raw_cells.push(cell);
-                        }
-
-                        // Check if all cells parse as integers.
-                        let parsed_ints: Option<Vec<i64>> =
-                            raw_cells.iter().map(|c| c.parse::<i64>().ok()).collect();
-
-                        if let Some(ints) = parsed_ints {
-                            if let Some((r, &neg)) = ints.iter().enumerate().find(|(_, v)| **v < 0)
-                            {
-                                return Err(format!(
-                                    "negative group index {neg} at row {}, column `{col_name}` bound to `{}`",
-                                    r + 2,
-                                    describe_var_type(&compiled, var)
-                                ));
-                            }
-                            let min_id = ints.iter().copied().min().unwrap_or(0);
-                            let max_id = ints.iter().copied().max().unwrap_or(0);
-                            let inferred_g = usize::try_from(max_id)
-                                .ok()
-                                .and_then(|m| m.checked_add(1))
-                                .ok_or_else(|| {
-                                    format!("group index overflow in column `{col_name}`")
-                                })?;
-                            if min_id >= 1 {
-                                warnings.push(format!(
-                                    "column `{col_name}` contains integer group IDs starting at {min_id}; \
-                                     kept verbatim as 0-based `.num` indices (inferred group dimension = {inferred_g})"
-                                ));
-                            }
-                            record_dim(
-                                &compiled,
-                                &mut dims_out,
-                                codomain_dim,
-                                inferred_g,
-                                &var.name,
-                            )?;
-                            data_fields.insert(
-                                var.name.clone(),
-                                Value::Array(ints.into_iter().map(Value::from).collect()),
-                            );
-                        } else {
-                            // YES: Auto-encode categorical/string column strictly for `index[Group][Obs]`.
-                            let unique_sorted: Vec<String> = raw_cells
-                                .iter()
-                                .map(|s| (*s).to_owned())
-                                .collect::<BTreeSet<_>>()
-                                .into_iter()
-                                .collect();
-                            let mut label_to_idx: BTreeMap<&str, i64> = BTreeMap::new();
-                            for (idx, lbl) in unique_sorted.iter().enumerate() {
-                                let idx_i64 = i64::try_from(idx).map_err(|_| {
-                                    format!("group count overflow in column `{col_name}`")
-                                })?;
-                                label_to_idx.insert(lbl.as_str(), idx_i64);
-                            }
-                            let encoded: Vec<Value> = raw_cells
-                                .iter()
-                                .map(|c| Value::from(label_to_idx[*c]))
-                                .collect();
-                            let g = unique_sorted.len();
-                            record_dim(&compiled, &mut dims_out, codomain_dim, g, &var.name)?;
-                            group_encodings.insert(var.name.clone(), unique_sorted);
-                            data_fields.insert(var.name.clone(), Value::Array(encoded));
-                        }
+                    Dtype::Index(_) => {
+                        // Already bound with unified shared codomain dictionary in the pre-pass above.
                     }
                     Dtype::Real => {
                         let mut vals = Vec::with_capacity(n_rows);
@@ -921,7 +1031,13 @@ pub fn parse_tabular_for_model_json(
                 }
                 data_fields.insert(var.name.clone(), Value::Array(matrix_rows));
             }
-            _ => unreachable!("rank > 2 rejected above"),
+            rank => {
+                return Err(format!(
+                    "tabular CSV/TSV import does not support rank-{rank} data declaration `{}: {}`",
+                    var.name,
+                    describe_var_type(&compiled, var)
+                ));
+            }
         }
     }
 
@@ -941,6 +1057,7 @@ pub fn parse_tabular_for_model_json(
         data_json,
         dims: dims_out,
         group_encodings,
+        dim_encodings,
         warnings,
         delimiter: if table.delimiter == '\t' { "\t" } else { "," },
         n_rows,
@@ -1173,5 +1290,112 @@ model pos[Obs](se: positive[Obs], y: real[Obs]) {
             err_ragged.contains("row 3") && err_ragged.contains("expected 2"),
             "unexpected ragged error: {err_ragged}"
         );
+    }
+
+    #[test]
+    fn tabular_shares_unified_categorical_dictionary_across_columns_with_same_codomain() {
+        let match_model = r"
+model bradley_terry[Team, Match](
+    home_team: index[Team][Match],
+    away_team: index[Team][Match],
+    y: real[Match]
+) {
+    sigma: positive ~ exponential(1)
+    plate t in Team {
+        ability[t] ~ normal(0, 2)
+    }
+    plate m in Match {
+        observe y[m] ~ normal(ability[home_team[m]] - ability[away_team[m]], sigma)
+    }
+}
+";
+        // home_team has {A, B}, away_team has {B, C} -> unified Team dictionary MUST be ["A", "B", "C"].
+        let csv = "home_team,away_team,y\nA,B,1.2\nB,C,-0.5\n";
+        let raw = parse_tabular_for_model_json(csv, match_model, Some("bradley_terry"), None)
+            .expect("shared codomain parse");
+        let v: Value = serde_json::from_str(&raw).expect("valid JSON");
+
+        assert_eq!(v["dims"]["Team"], 3);
+        assert_eq!(v["dims"]["Match"], 2);
+        let expected_dict = serde_json::json!(["A", "B", "C"]);
+        assert_eq!(v["dim_encodings"]["Team"], expected_dict);
+        assert_eq!(v["group_encodings"]["home_team"], expected_dict);
+        assert_eq!(v["group_encodings"]["away_team"], expected_dict);
+
+        let data_v: Value =
+            serde_json::from_str(v["data_json"].as_str().expect("data_json")).expect("data_json");
+        // A -> 0, B -> 1, C -> 2; "B" must get identical ID (1) in both columns!
+        assert_eq!(data_v["home_team"], serde_json::json!([0, 1]));
+        assert_eq!(data_v["away_team"], serde_json::json!([1, 2]));
+
+        // Mixing raw integer IDs and string labels for the same codomain dimension must be rejected.
+        let mixed_csv = "home_team,away_team,y\n0,B,1.2\n1,C,-0.5\n";
+        let mixed_err =
+            parse_tabular_for_model_json(mixed_csv, match_model, Some("bradley_terry"), None)
+                .unwrap_err();
+        assert!(
+            mixed_err.contains("cannot mix raw integer IDs") && mixed_err.contains("`Team`"),
+            "unexpected mixed int/string error: {mixed_err}"
+        );
+
+        // Two integer columns with disjoint maxima ([0, 1] and [1, 2]) share unified max + 1 = 3.
+        let int_csv = "home_team,away_team,y\n0,1,1.2\n1,2,-0.5\n";
+        let int_v: Value = serde_json::from_str(
+            &parse_tabular_for_model_json(int_csv, match_model, Some("bradley_terry"), None)
+                .expect("shared int codomain"),
+        )
+        .expect("json");
+        assert_eq!(int_v["dims"]["Team"], 3);
+    }
+
+    #[test]
+    fn tabular_rejects_unsupported_rank_even_with_explicit_column_map() {
+        let rank3_model = r"
+model cube[A, B, C](T: real[A, B, C]) {
+    mu ~ normal(0, 1)
+    plate a in A {
+        plate b in B {
+            plate c in C {
+                observe T[a, b, c] ~ normal(mu, 1)
+            }
+        }
+    }
+}
+";
+        let csv = "c0,c1\n1.0,2.0\n3.0,4.0\n";
+        let err = parse_tabular_for_model_json(
+            csv,
+            rank3_model,
+            Some("cube"),
+            Some(r#"{"T":["c0","c1"]}"#),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("rank-3") && err.contains("`T"),
+            "unexpected rank-3 error: {err}"
+        );
+    }
+
+    #[test]
+    fn tabular_preserves_final_quoted_empty_field_in_single_column_csv() {
+        let one_col_model = r"
+model single_y[Obs](y: real[Obs]) {
+    mu ~ normal(0, 5)
+    plate i in Obs {
+        observe y[i] ~ normal(mu, 1)
+    }
+}
+";
+        // Trailing quoted empty field `""` (both without and with trailing newline) must be caught as missing!
+        for csv in ["y\n1.0\n\"\"", "y\n1.0\n\"\"\n"] {
+            let err = parse_tabular_for_model_json(csv, one_col_model, Some("single_y"), None)
+                .unwrap_err();
+            assert!(
+                err.contains("missing or non-finite")
+                    && err.contains("row 3")
+                    && err.contains("`y`"),
+                "expected missing-value rejection for `{csv:?}`, got: {err}"
+            );
+        }
     }
 }
