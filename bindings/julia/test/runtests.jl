@@ -71,6 +71,15 @@ LogDensityProblems.capabilities(::Type{_StdNormalOracle}) = LogDensityProblems.L
 LogDensityProblems.logdensity(::_StdNormalOracle, θ) = -0.5 * sum(abs2, θ)
 LogDensityProblems.logdensity_and_gradient(::_StdNormalOracle, θ) = (-0.5 * sum(abs2, θ), -collect(Float64, θ))
 
+struct _ExactStdNormalOracle
+    dim::Int
+end
+LogDensityProblems.dimension(m::_ExactStdNormalOracle) = m.dim
+LogDensityProblems.capabilities(::Type{_ExactStdNormalOracle}) = LogDensityProblems.LogDensityOrder{1}()
+LogDensityProblems.logdensity(m::_ExactStdNormalOracle, θ) = -0.5 * sum(abs2, θ) - 0.5 * m.dim * log(2π)
+LogDensityProblems.logdensity_and_gradient(m::_ExactStdNormalOracle, θ) =
+    (-0.5 * sum(abs2, θ) - 0.5 * m.dim * log(2π), -collect(Float64, θ))
+
 @testset "1. LogDensityProblems.jl Black-Box Oracle FFI" begin
     oracle = register_logdensity_oracle(_StdNormalOracle(2))
     res = run_nuts(oracle; n_chains = 2, n_warmup = 80, n_draws = 60, seed = 7)
@@ -96,7 +105,9 @@ LogDensityProblems.logdensity_and_gradient(::_StdNormalOracle, θ) = (-0.5 * sum
     @test haskey(imp_diag, "ess_is")
     close(imp)
 
-    casc = run_cascade(oracle; n_chains = 2, n_warmup = 60, n_draws = 40, seed = 13, request_evidence = true)
+    # Cascade on default Unknown-provenance black-box oracle (sampling works;
+    # AbsoluteEvidence is refused unless NormalizationProvenance::Exact is attested).
+    casc = run_cascade(oracle; n_chains = 2, n_warmup = 60, n_draws = 40, seed = 13)
     @test casc.result isa NumenomicsResultHandle
     @test casc.summary["route"] == "Cascade"
     @test haskey(casc.summary, "kernel")
@@ -110,6 +121,40 @@ LogDensityProblems.logdensity_and_gradient(::_StdNormalOracle, θ) = (-0.5 * sum
     @test size(casc_view) == (40, 2, 2)
     close(casc_view)
     close(casc.result)
+
+    @test_throws ErrorException run_cascade(
+        oracle;
+        n_chains = 2,
+        n_warmup = 40,
+        n_draws = 30,
+        seed = 13,
+        request_evidence = true,
+    )
+
+    # Cascade with request_evidence=true succeeds on an Exact-normalized oracle
+    exact_oracle = register_logdensity_oracle(
+        _ExactStdNormalOracle(2);
+        normalization = NUMENOMICS_NORM_EXACT,
+    )
+    exact_casc = run_cascade(
+        exact_oracle;
+        n_chains = 2,
+        n_warmup = 60,
+        n_draws = 40,
+        seed = 13,
+        request_evidence = true,
+    )
+    @test exact_casc.result isa NumenomicsResultHandle
+    @test exact_casc.summary["route"] == "Cascade"
+    @test haskey(exact_casc.summary, "kernel")
+    @test haskey(exact_casc.summary, "n_divergent")
+    @test haskey(exact_casc.summary, "log_evidence")
+    @test haskey(exact_casc.summary, "log_z_se")
+    @test haskey(exact_casc.summary, "log_z_reliability")
+    @test exact_casc.summary["log_z_reliability"] === nothing ||
+          exact_casc.summary["log_z_reliability"] in ("reliable", "unreliable")
+    close(exact_casc.result)
+    close(exact_oracle)
 
     # MAMS route omits HMC/NUTS-only fields (`kernel`, `n_divergent`, `log_z_se`, `log_z_reliability`)
     mams = run_cascade(

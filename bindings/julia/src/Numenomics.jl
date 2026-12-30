@@ -27,6 +27,9 @@ import Base: summary
 export NumenomicsOracleHandle,
        NumenomicsResultHandle,
        NumenomicsReadOnlyArray,
+       NUMENOMICS_NORM_EXACT,
+       NUMENOMICS_NORM_UNNORMALIZED,
+       NUMENOMICS_NORM_UNKNOWN,
        NUMENOMICS_CASCADE_FORCE_NUTS,
        NUMENOMICS_CASCADE_DISABLE_FUNNEL,
        NUMENOMICS_CASCADE_REQUEST_EVIDENCE,
@@ -782,6 +785,9 @@ Run production Cascade on a registered [`NumenomicsOracleHandle`](@ref), returni
 `"n_chains"`, and `"n_draws"`. On standard Cascade HMC/NUTS routes (`"route" == "Cascade"`),
 it additionally includes `"kernel"`, `"n_divergent"`, `"log_z_se"`, and `"log_z_reliability"`
 (`"reliable"`, `"unreliable"`, or `nothing`, enforcing the v0.9.0 MCSE < 0.3 reliability gate).
+Setting `request_evidence = true` requires `oracle` to be registered with
+`normalization = NUMENOMICS_NORM_EXACT`; otherwise `numenomics_run_cascade` returns a plan
+validation error (`code = -5`).
 On MAMS routes (`NUMENOMICS_CASCADE_FLAG_MAMS`, `"route" == "MicrocanonicalMams"`),
 `"kernel"`, `"n_divergent"`, `"log_z_se"`, and `"log_z_reliability"` are omitted and
 `"log_evidence"` is `nothing`.
