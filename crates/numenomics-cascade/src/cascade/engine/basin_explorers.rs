@@ -572,6 +572,8 @@ impl<T: Target + Sync> Tournament<'_, T> {
         if guard.exhausted() {
             return None;
         }
+        // Release the grouping guard's pre-reserved budget lease before opening per-basin guards.
+        drop(guard);
         let n = groups.iter().max().map_or(0, |g| g + 1);
         let mut basins: Vec<Basin> = vec![Basin::default(); n];
         for (explorer, g) in groups.into_iter().enumerate() {

@@ -10,9 +10,10 @@
 //!   therefore exactly invariant under affine maps of the parameters. Scores built from
 //!   per-coordinate scales are not: for a Gaussian basin with covariance `S` they are off by
 //!   `¼ Σ_j ln(S_jj / (S⁻¹)_jj) − ½ ln det S`, tens of nats for a rotated ridge.
-//! - It is cross-fitted over time: the first half of every chain fits the reference that the
-//!   second half is weighed against, and vice versa. A chain that still drifts disagrees with
-//!   itself and reports a wide interval.
+//! - It is cross-fitted across disjoint folds: when two or more chains share a basin, disjoint
+//!   even/odd chain folds fit each other's reference (`splitChainCrossFit_from_prod_evalue`);
+//!   a single chain splits chronologically into disjoint prefix/suffix halves. A chain that has
+//!   not settled disagrees with its reference and reports a wide interval.
 //!
 //! # Error bound
 //!
@@ -29,17 +30,43 @@
 //! bound on a basin does. Every chain is judged on its own and the widest bound counts, so the
 //! chains need not have mixed: each may sample a part of the basin with an unknown share of its
 //! mass. The mean over the draws of all chains would assume those shares, and can be off by any
-//! amount if the chains disagree. `BasinEvidence.lean` in `pudding` proves the identity, the
-//! bounds under exactly these premises, and how much mass is lost by dropping basins on them.
+//! amount if the chains disagree.
 //!
-//! What remains is that the draws of a chain are counted by their effective number, as if they
-//! were that many independent ones. A chain still on its way has few, which widens the bound.
+//! # Formal grounding (`Numenomics/pudding#181`)
+//!
+//! `BasinEvidence.lean` and `DependentBasinEvidence.lean` (`Numenomics/pudding#181`) prove the
+//! bridge identity, the dependent-chain upper e-value, and the wrong-drop measure bound without
+//! assuming i.i.d. draws within a chain:
+//!
+//! - **Strict `effective = 1` (`DependentBasinEvidence.upperBet_one_valid`,
+//!   `upperTest_one_reject`, `dependent_wrong_drop_measure_le`):** dependent MCMC chains are
+//!   certified strictly at exponent `1` in both the bridge scale `ln h = z + ln(n_q)` and the
+//!   per-chain log-mean `1 / n_p`, with zero evaluation-half ESS snooping. Feeding an exponent
+//!   `> 1` into `upperBet` violates `EValue` on duplicated/dependent chains
+//!   (`upperBet_two_duplicated_fails`).
+//! - **Unmixed multi-chain protection (`unmix_one_valid`, `indepChains_unmixed_fails`):**
+//!   keeping the per-chain minimum (`min_k`) at `effective = 1` remains a valid `EValue` even
+//!   when chains sit in unequal-weight sub-basins, whereas multiplying across unmixed chains
+//!   (`upperBetIndepChains`) violates `EValue` (`159068 / 136161 > 1`).
+//! - **Disjoint reference freezing (`pilotFrozen_from_prod_evalue`,
+//!   `splitChainCrossFit_from_prod_evalue`, `frozen_reference_valid` vs
+//!   `crossfit_reference_bias_counterexample`):** fitting the reference density on the same draws
+//!   it evaluates violates `EValue` even at exponent `1` (`4200 / 3971 > 1`). Here Rust typestate
+//!   ([`PilotFrozenReference`] + [`DrawFold`] + irreflexive `DisjointFrom`) makes evaluating
+//!   [`CertifiedBridgeRatios::finish_bridge`] against the fitting fold a compile-time error:
+//!   multi-chain basins (`chains.len() >= 2`) use independent chain-parity folds
+//!   (`splitChainCrossFit_from_prod_evalue`), explicit pilot/evaluation callers use
+//!   [`log_mass_pilot_frozen`] (`pilotFrozen_from_prod_evalue`), and single-chain basins split
+//!   chronologically into disjoint slices and take the conservative max of both upper bounds.
+//!
 //! The bounds are those of one decision with given groups of chains, not of all rounds taken
 //! together, and a part of the basin that no chain entered is beyond any such statement.
 //!
 //! [`negligible`] drops a basin only if the bounds prove it negligible, by a rule verified
 //! with `cargo anneal` (`numenomics_kernels::basin_evidence`). A basin that cannot be weighed
 //! is never dropped.
+
+use core::marker::PhantomData;
 
 use numenomics_core::rng::{PhaseDomain, Philox4x32, Substream};
 use numenomics_core::simd;
@@ -79,6 +106,55 @@ const CUT: f64 = 0.1;
 
 /// Degrees of freedom above which the reference keeps no heavier tails.
 const MAX_REFERENCE_DOF: f64 = 8.0;
+
+/// Certified dependent-chain exponent (`DependentBasinEvidence.upperBet_one_valid`,
+/// `Numenomics/pudding#181`). Never estimated from evaluation draws and never raised above `1.0`.
+const CERTIFIED_EFFECTIVE_DRAWS: f64 = 1.0;
+
+/// Fixed tilt grid `b_j > 0` (`a_j = exp(-b_j) in (0, 1)`) for [`log_e_basin`] at
+/// `effective = 1.0` (`DependentBasinEvidence.upperTest_one_reject`).
+///
+/// At `effective = 1`, each tilt's log-evidence is bounded above by `b_j`, while the rejection
+/// level for `WRONG_DROP_PROBABILITY = 1e-3` is at least `ln(2 / 1e-3) - ln(0.9) ≈ 7.71` nats
+/// (`+ 2.30 * cuts`). Starting at `10.5` omits dead tilts `b <= 7.7` that can never cross the
+/// rejection threshold while spanning up to `64.0` so chains with many burn-in cuts still resolve
+/// finite upper bounds.
+const UPPER_TILTS: [f64; 6] = [10.5, 13.0, 16.0, 20.0, 30.0, 64.0];
+
+mod sealed {
+    pub trait SplitTag: Send + Sync {}
+    /// Strictly irreflexive disjointness relation between a reference-fitting fold (`Other`) and
+    /// an evaluation fold (`Self`). No tag implements `DisjointFrom<Self>`, so evaluating a
+    /// [`super::PilotFrozenReference`] on the same fold that fitted it is a compile-time error.
+    pub trait DisjointFrom<Other: SplitTag>: SplitTag {}
+}
+
+/// Fold A of a disjoint two-fold split (even-indexed chains under cross-chain split
+/// cross-fitting, or the earlier chronological half for a single chain).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FoldA;
+impl sealed::SplitTag for FoldA {}
+
+/// Fold B of a disjoint two-fold split (odd-indexed chains under cross-chain split
+/// cross-fitting, or the later chronological half for a single chain).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FoldB;
+impl sealed::SplitTag for FoldB {}
+
+/// Explicit held-out pilot fold (`DependentBasinEvidence.pilotFrozen_from_prod_evalue`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pilot;
+impl sealed::SplitTag for Pilot {}
+
+/// Explicit evaluation fold disjoint from [`Pilot`]
+/// (`DependentBasinEvidence.pilotFrozen_from_prod_evalue`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Eval;
+impl sealed::SplitTag for Eval {}
+
+impl sealed::DisjointFrom<FoldB> for FoldA {}
+impl sealed::DisjointFrom<FoldA> for FoldB {}
+impl sealed::DisjointFrom<Pilot> for Eval {}
 
 /// Draws of one chain in time order, with the log-density of each.
 #[derive(Clone, Copy, Debug)]
@@ -136,6 +212,12 @@ fn predictive_divergence(n: usize, d: usize) -> f64 {
 /// Estimate the log mass of the basin explored by `chains`, one of `n_basins` to be compared. Costs
 /// about [`REFERENCE_DRAWS`] calls of `log_density` per draw.
 ///
+/// - When `chains.len() >= 2`, uses cross-chain split cross-fitting (fixed even/odd chain folds,
+///   matching `DependentBasinEvidence.splitChainCrossFit_from_prod_evalue`) so reference fitting
+///   and evaluation use strictly independent chains.
+/// - When `chains.len() == 1`, splits the single chain chronologically into disjoint prefix/suffix
+///   slices and takes the conservative max of both upper bounds (`a.upper.max(b.upper)`).
+///
 /// `None` if the draws do not determine a reference: too few, or in a subspace.
 pub(crate) fn log_mass(
     chains: &[Chain<'_>],
@@ -144,18 +226,14 @@ pub(crate) fn log_mass(
     rng: &mut Substream,
 ) -> Option<LogMass> {
     let d = chains.iter().find_map(|c| c.draws.first())?.len();
-    let mut halves = [Half::default(), Half::default()];
-    for chain in chains {
-        let half = chain.draws.len() / 2;
-        halves[0].draws.push(&chain.draws[..half]);
-        halves[0].log_density.push(&chain.levels[..half]);
-        halves[1].draws.push(&chain.draws[half..]);
-        halves[1].log_density.push(&chain.levels[half..]);
-    }
     let cuts = chains.iter().map(|c| c.cuts).max().unwrap_or(0);
-    let [first, second] = halves;
-    let a = bridge(&first, &second, d, n_basins, cuts, &mut log_density, rng)?;
-    let b = bridge(&second, &first, d, n_basins, cuts, &mut log_density, rng)?;
+    let (fold_a, fold_b) = split_for_cross_fit(chains)?;
+    let a = PilotFrozenReference::fit(&fold_a, d)?
+        .evaluate_bridge(&fold_b, &mut log_density, rng)?
+        .finish_bridge(n_basins, cuts)?;
+    let b = PilotFrozenReference::fit(&fold_b, d)?
+        .evaluate_bridge(&fold_a, &mut log_density, rng)?
+        .finish_bridge(n_basins, cuts)?;
     Some(LogMass {
         value: 0.5 * (a.value + b.value),
         lower: a.lower.max(b.lower),
@@ -174,18 +252,14 @@ pub(crate) fn log_mass_par(
     rng: &mut Substream,
 ) -> Option<LogMass> {
     let d = chains.iter().find_map(|c| c.draws.first())?.len();
-    let mut halves = [Half::default(), Half::default()];
-    for chain in chains {
-        let half = chain.draws.len() / 2;
-        halves[0].draws.push(&chain.draws[..half]);
-        halves[0].log_density.push(&chain.levels[..half]);
-        halves[1].draws.push(&chain.draws[half..]);
-        halves[1].log_density.push(&chain.levels[half..]);
-    }
     let cuts = chains.iter().map(|c| c.cuts).max().unwrap_or(0);
-    let [first, second] = halves;
-    let a = bridge_par(&first, &second, d, n_basins, cuts, &log_density, rng)?;
-    let b = bridge_par(&second, &first, d, n_basins, cuts, &log_density, rng)?;
+    let (fold_a, fold_b) = split_for_cross_fit(chains)?;
+    let a = PilotFrozenReference::fit(&fold_a, d)?
+        .evaluate_bridge_par(&fold_b, &log_density, rng)?
+        .finish_bridge(n_basins, cuts)?;
+    let b = PilotFrozenReference::fit(&fold_b, d)?
+        .evaluate_bridge_par(&fold_a, &log_density, rng)?
+        .finish_bridge(n_basins, cuts)?;
     Some(LogMass {
         value: 0.5 * (a.value + b.value),
         lower: a.lower.max(b.lower),
@@ -193,38 +267,176 @@ pub(crate) fn log_mass_par(
     })
 }
 
-/// Draws of one time half with their log-densities, by chain.
-#[derive(Default)]
-struct Half<'a> {
-    draws: Vec<&'a [Vec<f64>]>,
-    log_density: Vec<&'a [f64]>,
+/// Weigh `eval` chains against a reference permanently frozen on a disjoint `pilot` draw set
+/// (`DependentBasinEvidence.pilotFrozen_from_prod_evalue`, `Numenomics/pudding#181`).
+///
+/// Returns `None` if `pilot` and `eval` overlap in memory, have mismatched dimensions, or cannot
+/// determine a full-rank reference density.
+#[allow(dead_code)]
+pub(crate) fn log_mass_pilot_frozen(
+    pilot: &[Chain<'_>],
+    eval: &[Chain<'_>],
+    n_basins: usize,
+    mut log_density: impl FnMut(&[f64]) -> f64,
+    rng: &mut Substream,
+) -> Option<LogMass> {
+    let d = pilot.iter().find_map(|c| c.draws.first())?.len();
+    if eval.iter().find_map(|c| c.draws.first())?.len() != d {
+        return None;
+    }
+    let cuts = eval.iter().map(|c| c.cuts).max().unwrap_or(0);
+    let (pilot_fold, eval_fold) = PilotEvalSplit::split(pilot, eval)?;
+    PilotFrozenReference::fit(&pilot_fold, d)?
+        .evaluate_bridge(&eval_fold, &mut log_density, rng)?
+        .finish_bridge(n_basins, cuts)
 }
 
-impl Half<'_> {
+/// Draws and log-densities belonging to one disjoint fold `Tag`, by chain.
+///
+/// Private fields ensure a `DrawFold` can only be produced by a certified disjoint splitter
+/// ([`split_for_cross_fit`] or [`PilotEvalSplit::split`]).
+pub(crate) struct DrawFold<'a, Tag: sealed::SplitTag> {
+    draws: Vec<&'a [Vec<f64>]>,
+    log_density: Vec<&'a [f64]>,
+    _tag: PhantomData<Tag>,
+}
+
+impl<'a, Tag: sealed::SplitTag> DrawFold<'a, Tag> {
+    fn new() -> Self {
+        Self {
+            draws: Vec::new(),
+            log_density: Vec::new(),
+            _tag: PhantomData,
+        }
+    }
+
+    fn push(&mut self, draws: &'a [Vec<f64>], log_density: &'a [f64]) {
+        self.draws.push(draws);
+        self.log_density.push(log_density);
+    }
+
     fn len(&self) -> usize {
         self.draws.iter().map(|c| c.len()).sum()
     }
 }
 
-/// Multivariate t density `t_dof(mean, L Lᵀ)`.
-struct Reference {
+/// Certified constructor pairing a held-out [`Pilot`] draw fold with a memory-disjoint [`Eval`]
+/// draw fold (`DependentBasinEvidence.pilotFrozen_from_prod_evalue`).
+pub(crate) struct PilotEvalSplit;
+
+impl PilotEvalSplit {
+    /// Pair `pilot` and `eval` into typed disjoint folds, returning `None` if either is empty,
+    /// any chain has mismatched `draws`/`levels` lengths, or any slice in `pilot` overlaps in
+    /// memory with any slice in `eval`.
+    #[allow(dead_code)]
+    pub(crate) fn split<'a>(
+        pilot: &[Chain<'a>],
+        eval: &[Chain<'a>],
+    ) -> Option<(DrawFold<'a, Pilot>, DrawFold<'a, Eval>)> {
+        let mut pilot_fold = DrawFold::<Pilot>::new();
+        for chain in pilot {
+            if chain.draws.len() != chain.levels.len() {
+                return None;
+            }
+            if !chain.draws.is_empty() {
+                pilot_fold.push(chain.draws, chain.levels);
+            }
+        }
+        let mut eval_fold = DrawFold::<Eval>::new();
+        for chain in eval {
+            if chain.draws.len() != chain.levels.len() {
+                return None;
+            }
+            if !chain.draws.is_empty() {
+                eval_fold.push(chain.draws, chain.levels);
+            }
+        }
+        if pilot_fold.len() == 0 || eval_fold.len() == 0 {
+            return None;
+        }
+        // Reject aliased or overlapping slices so evaluation draws can never leak into reference
+        // fitting even across an explicit external pilot/eval boundary.
+        for p in &pilot_fold.draws {
+            for e in &eval_fold.draws {
+                if slices_overlap(p, e) {
+                    return None;
+                }
+            }
+        }
+        Some((pilot_fold, eval_fold))
+    }
+}
+
+fn slices_overlap<T>(a: &[T], b: &[T]) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let a_lo = a.as_ptr() as usize;
+    let a_hi = a_lo.saturating_add(std::mem::size_of_val(a));
+    let b_lo = b.as_ptr() as usize;
+    let b_hi = b_lo.saturating_add(std::mem::size_of_val(b));
+    a_lo < b_hi && b_lo < a_hi
+}
+
+/// Partition `chains` into two disjoint folds (`FoldA`, `FoldB`):
+/// - For `chains.len() >= 2`: fixed data-independent chain-index parity (`i % 2 == 0` vs
+///   `i % 2 == 1`), matching `DependentBasinEvidence.splitChainCrossFit_from_prod_evalue`.
+/// - For `chains.len() == 1`: disjoint chronological halves (`[..half]` vs `[half..]`).
+fn split_for_cross_fit<'a>(
+    chains: &[Chain<'a>],
+) -> Option<(DrawFold<'a, FoldA>, DrawFold<'a, FoldB>)> {
+    if chains.is_empty() {
+        return None;
+    }
+    for chain in chains {
+        if chain.draws.len() != chain.levels.len() {
+            return None;
+        }
+    }
+    let mut fold_a = DrawFold::<FoldA>::new();
+    let mut fold_b = DrawFold::<FoldB>::new();
+    if chains.len() >= 2 {
+        for (i, chain) in chains.iter().enumerate() {
+            if i % 2 == 0 {
+                fold_a.push(chain.draws, chain.levels);
+            } else {
+                fold_b.push(chain.draws, chain.levels);
+            }
+        }
+    } else {
+        let chain = &chains[0];
+        let half = chain.draws.len() / 2;
+        fold_a.push(&chain.draws[..half], &chain.levels[..half]);
+        fold_b.push(&chain.draws[half..], &chain.levels[half..]);
+    }
+    (fold_a.len() > 0 && fold_b.len() > 0).then_some((fold_a, fold_b))
+}
+
+/// Permanently frozen multivariate-t reference density `t_dof(mean, L Lᵀ)` fitted solely on
+/// [`DrawFold<FitTag>`].
+///
+/// Exposes zero `&mut self` methods and only evaluates bridge ratios against a statically disjoint
+/// [`DrawFold<EvalTag>`] (`EvalTag: DisjointFrom<FitTag>`), preventing in-sample reference
+/// fitting (`DependentBasinEvidence.crossfit_reference_bias_counterexample`).
+pub(crate) struct PilotFrozenReference<FitTag: sealed::SplitTag> {
     mean: Vec<f64>,
     chol: Vec<f64>,
     dof: f64,
     log_norm: f64,
+    _fit_tag: PhantomData<FitTag>,
 }
 
-impl Reference {
+impl<FitTag: sealed::SplitTag> PilotFrozenReference<FitTag> {
     /// Posterior predictive of a Gaussian under the invariant prior, given the draws of
-    /// `half`: `t_{n-d}(mean, (n+1) / (n (n-d)) S)` with the scatter matrix `S`.
+    /// `fit_draws`: `t_{n-d}(mean, (n+1) / (n (n-d)) S)` with the scatter matrix `S`.
     #[allow(clippy::cast_precision_loss)]
-    fn fit(half: &Half<'_>, d: usize) -> Option<Self> {
-        let n = half.len();
+    pub(crate) fn fit(fit_draws: &DrawFold<'_, FitTag>, d: usize) -> Option<Self> {
+        let n = fit_draws.len();
         if n < d + 2 {
             return None;
         }
         let n_f = n as f64;
-        let draws = || half.draws.iter().copied().flatten();
+        let draws = || fit_draws.draws.iter().copied().flatten();
         let mut mean = vec![0.0_f64; d];
         for x in draws() {
             for (m, v) in mean.iter_mut().zip(x) {
@@ -262,6 +474,7 @@ impl Reference {
             chol,
             dof,
             log_norm,
+            _fit_tag: PhantomData,
         })
     }
 
@@ -314,6 +527,119 @@ impl Reference {
         let lq = self.draw_with_log_density_into(rng, &mut z, &mut y);
         (y, lq)
     }
+
+    /// Evaluate bridge log-ratios against a statically disjoint `eval_draws` fold and fresh
+    /// reference draws from `self`.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn evaluate_bridge<EvalTag>(
+        &self,
+        eval_draws: &DrawFold<'_, EvalTag>,
+        log_density: &mut impl FnMut(&[f64]) -> f64,
+        rng: &mut Substream,
+    ) -> Option<CertifiedBridgeRatios<FitTag, EvalTag>>
+    where
+        EvalTag: sealed::DisjointFrom<FitTag>,
+    {
+        let d = self.mean.len();
+        let own = own_log_ratios(self, eval_draws)?;
+        if own.is_empty() {
+            return None;
+        }
+        let n = eval_draws.len();
+        let n_ref = REFERENCE_DRAWS * n;
+        let draw_seed = rng.next_u64();
+        let phase_key = Philox4x32::derive_phase_key(draw_seed, PhaseDomain::Pilot);
+        // Zero-solve reference draws with reused scratch buffers (zero per-draw heap allocation).
+        let mut z_buf = vec![0.0_f64; d];
+        let mut y_buf = vec![0.0_f64; d];
+        let mut of_reference = Vec::with_capacity(n_ref);
+        for k in 0..n_ref {
+            let mut sub = Substream::from_phase_key(phase_key, 0, k as u64);
+            let log_q = self.draw_with_log_density_into(&mut sub, &mut z_buf, &mut y_buf);
+            let lp = log_density(&y_buf);
+            of_reference.push(checked_bridge_log_ratio(lp, log_q).ok()?);
+        }
+        Some(CertifiedBridgeRatios {
+            own,
+            of_reference,
+            _tags: PhantomData,
+        })
+    }
+
+    /// Parallel variant of [`Self::evaluate_bridge`] for `Sync` target closures, producing
+    /// bit-identical output.
+    #[allow(dead_code, clippy::cast_precision_loss)]
+    pub(crate) fn evaluate_bridge_par<EvalTag>(
+        &self,
+        eval_draws: &DrawFold<'_, EvalTag>,
+        log_density: &(impl Fn(&[f64]) -> f64 + Sync),
+        rng: &mut Substream,
+    ) -> Option<CertifiedBridgeRatios<FitTag, EvalTag>>
+    where
+        EvalTag: sealed::DisjointFrom<FitTag>,
+    {
+        let d = self.mean.len();
+        let own = own_log_ratios(self, eval_draws)?;
+        if own.is_empty() {
+            return None;
+        }
+        let n = eval_draws.len();
+        let n_ref = REFERENCE_DRAWS * n;
+        let draw_seed = rng.next_u64();
+        let phase_key = Philox4x32::derive_phase_key(draw_seed, PhaseDomain::Pilot);
+        let of_reference = if n_ref * d < PAR_WORK_THRESHOLD {
+            let mut z_buf = vec![0.0_f64; d];
+            let mut y_buf = vec![0.0_f64; d];
+            let mut out = Vec::with_capacity(n_ref);
+            for k in 0..n_ref {
+                let mut sub = Substream::from_phase_key(phase_key, 0, k as u64);
+                let log_q = self.draw_with_log_density_into(&mut sub, &mut z_buf, &mut y_buf);
+                let lp = log_density(&y_buf);
+                out.push(checked_bridge_log_ratio(lp, log_q).ok()?);
+            }
+            out
+        } else {
+            let n_chunks = n_ref.div_ceil(PAR_DRAW_CHUNK);
+            let chunks: Vec<Option<Vec<f64>>> = crate::par::par_map(n_chunks, |c| {
+                let lo = c * PAR_DRAW_CHUNK;
+                let hi = (lo + PAR_DRAW_CHUNK).min(n_ref);
+                let mut z_buf = vec![0.0_f64; d];
+                let mut y_buf = vec![0.0_f64; d];
+                let mut vals = Vec::with_capacity(hi - lo);
+                for k in lo..hi {
+                    let mut sub = Substream::from_phase_key(phase_key, 0, k as u64);
+                    let log_q = self.draw_with_log_density_into(&mut sub, &mut z_buf, &mut y_buf);
+                    let lp = log_density(&y_buf);
+                    vals.push(checked_bridge_log_ratio(lp, log_q).ok()?);
+                }
+                Some(vals)
+            });
+            let mut out = Vec::with_capacity(n_ref);
+            for chunk in chunks {
+                out.extend(chunk?);
+            }
+            out
+        };
+        Some(CertifiedBridgeRatios {
+            own,
+            of_reference,
+            _tags: PhantomData,
+        })
+    }
+}
+
+/// Bridge log-ratios certified to come from a frozen reference fitted on `FitTag` and evaluated
+/// solely on a statically disjoint fold `EvalTag` (`EvalTag: DisjointFrom<FitTag>`).
+///
+/// Private fields prevent calling [`Self::finish_bridge`] with uncertified or in-sample ratios.
+pub(crate) struct CertifiedBridgeRatios<FitTag, EvalTag>
+where
+    FitTag: sealed::SplitTag,
+    EvalTag: sealed::DisjointFrom<FitTag>,
+{
+    own: Vec<Vec<f64>>,
+    of_reference: Vec<f64>,
+    _tags: PhantomData<(FitTag, EvalTag)>,
 }
 
 /// Chunk size for deterministic `par_map` over reference draws so each worker reuses scratch
@@ -323,16 +649,26 @@ const PAR_DRAW_CHUNK: usize = 64;
 /// Minimum `count * d` work threshold before spawning Rayon tasks in `basin_evidence`.
 const PAR_WORK_THRESHOLD: usize = 16_384;
 
-/// Compute `ln r = lp - reference.log_density(x)` for each chain in `half`, using zero-alloc
+/// Compute `ln r = lp - reference.log_density(x)` for each chain in `eval_draws`, using zero-alloc
 /// scratch buffers and deterministic chunked parallelism when work is large enough.
 /// Returns `None` if any draw has a non-finite/invalid log-ratio.
-fn own_log_ratios(reference: &Reference, half: &Half<'_>) -> Option<Vec<Vec<f64>>> {
+fn own_log_ratios<FitTag, EvalTag>(
+    reference: &PilotFrozenReference<FitTag>,
+    eval_draws: &DrawFold<'_, EvalTag>,
+) -> Option<Vec<Vec<f64>>>
+where
+    FitTag: sealed::SplitTag,
+    EvalTag: sealed::DisjointFrom<FitTag>,
+{
     let d = reference.mean.len();
-    let total = half.len();
+    let total = eval_draws.len();
+    if total == 0 {
+        return None;
+    }
     if total * d < PAR_WORK_THRESHOLD {
         let mut z_buf = vec![0.0_f64; d];
-        let mut out = Vec::with_capacity(half.draws.len());
-        for (xs, lps) in half.draws.iter().zip(&half.log_density) {
+        let mut out = Vec::with_capacity(eval_draws.draws.len());
+        for (xs, lps) in eval_draws.draws.iter().zip(&eval_draws.log_density) {
             if xs.is_empty() {
                 continue;
             }
@@ -346,8 +682,8 @@ fn own_log_ratios(reference: &Reference, half: &Half<'_>) -> Option<Vec<Vec<f64>
         return Some(out);
     }
     let mut flat_refs: Vec<(&[f64], f64)> = Vec::with_capacity(total);
-    let mut chain_lens: Vec<usize> = Vec::with_capacity(half.draws.len());
-    for (xs, lps) in half.draws.iter().zip(&half.log_density) {
+    let mut chain_lens: Vec<usize> = Vec::with_capacity(eval_draws.draws.len());
+    for (xs, lps) in eval_draws.draws.iter().zip(&eval_draws.log_density) {
         if xs.is_empty() {
             continue;
         }
@@ -381,140 +717,57 @@ fn own_log_ratios(reference: &Reference, half: &Half<'_>) -> Option<Vec<Vec<f64>
     Some(out)
 }
 
-/// Bridge estimate of the log mass behind the draws of `half`, against the reference fitted to
-/// those of `fitted`. Half of each chain was dropped up to `cuts` times.
-#[allow(clippy::cast_precision_loss)]
-fn bridge(
-    fitted: &Half<'_>,
-    half: &Half<'_>,
-    d: usize,
-    n_basins: usize,
-    cuts: u32,
-    log_density: &mut impl FnMut(&[f64]) -> f64,
-    rng: &mut Substream,
-) -> Option<LogMass> {
-    let reference = Reference::fit(fitted, d)?;
-    let own = own_log_ratios(&reference, half)?;
-    let n = half.len();
-    let n_ref = REFERENCE_DRAWS * n;
-    let draw_seed = rng.next_u64();
-    let phase_key = Philox4x32::derive_phase_key(draw_seed, PhaseDomain::Pilot);
-    // Zero-solve reference draws with reused scratch buffers (zero per-draw heap allocation).
-    let mut z_buf = vec![0.0_f64; d];
-    let mut y_buf = vec![0.0_f64; d];
-    let mut of_reference = Vec::with_capacity(n_ref);
-    for k in 0..n_ref {
-        let mut sub = Substream::from_phase_key(phase_key, 0, k as u64);
-        let log_q = reference.draw_with_log_density_into(&mut sub, &mut z_buf, &mut y_buf);
-        let lp = log_density(&y_buf);
-        of_reference.push(checked_bridge_log_ratio(lp, log_q).ok()?);
-    }
-    finish_bridge(own, of_reference, n_basins, cuts)
-}
-
-/// Fully parallel bridge for `Sync` target closures: both zero-solve reference drawing and
-/// target `log_density` evaluation execute inside chunked [`crate::par::par_map`] with
-/// per-chunk scratch buffers, producing bit-identical output to [`bridge`].
-#[allow(dead_code, clippy::cast_precision_loss)]
-fn bridge_par(
-    fitted: &Half<'_>,
-    half: &Half<'_>,
-    d: usize,
-    n_basins: usize,
-    cuts: u32,
-    log_density: &(impl Fn(&[f64]) -> f64 + Sync),
-    rng: &mut Substream,
-) -> Option<LogMass> {
-    let reference = Reference::fit(fitted, d)?;
-    let own = own_log_ratios(&reference, half)?;
-    let n = half.len();
-    let n_ref = REFERENCE_DRAWS * n;
-    let draw_seed = rng.next_u64();
-    let phase_key = Philox4x32::derive_phase_key(draw_seed, PhaseDomain::Pilot);
-    let of_reference = if n_ref * d < PAR_WORK_THRESHOLD {
-        let mut z_buf = vec![0.0_f64; d];
-        let mut y_buf = vec![0.0_f64; d];
-        let mut out = Vec::with_capacity(n_ref);
-        for k in 0..n_ref {
-            let mut sub = Substream::from_phase_key(phase_key, 0, k as u64);
-            let log_q = reference.draw_with_log_density_into(&mut sub, &mut z_buf, &mut y_buf);
-            let lp = log_density(&y_buf);
-            out.push(checked_bridge_log_ratio(lp, log_q).ok()?);
-        }
-        out
-    } else {
-        let n_chunks = n_ref.div_ceil(PAR_DRAW_CHUNK);
-        let chunks: Vec<Option<Vec<f64>>> = crate::par::par_map(n_chunks, |c| {
-            let lo = c * PAR_DRAW_CHUNK;
-            let hi = (lo + PAR_DRAW_CHUNK).min(n_ref);
-            let mut z_buf = vec![0.0_f64; d];
-            let mut y_buf = vec![0.0_f64; d];
-            let mut vals = Vec::with_capacity(hi - lo);
-            for k in lo..hi {
-                let mut sub = Substream::from_phase_key(phase_key, 0, k as u64);
-                let log_q = reference.draw_with_log_density_into(&mut sub, &mut z_buf, &mut y_buf);
-                let lp = log_density(&y_buf);
-                vals.push(checked_bridge_log_ratio(lp, log_q).ok()?);
-            }
-            Some(vals)
-        });
-        let mut out = Vec::with_capacity(n_ref);
-        for chunk in chunks {
-            out.extend(chunk?);
-        }
-        out
-    };
-    finish_bridge(own, of_reference, n_basins, cuts)
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn finish_bridge(
-    own: Vec<Vec<f64>>,
-    of_reference: Vec<f64>,
-    n_basins: usize,
-    cuts: u32,
-) -> Option<LogMass> {
-    let pooled: Vec<f64> = own.iter().flatten().copied().collect();
-
-    // The variance is least at `c = Z n_q / n_p`, a contraction in `ln c`.
-    let balance = (REFERENCE_DRAWS as f64).ln();
-    let mean_q = |c: f64| log_mean_logistic(of_reference.iter().map(|r| r - c));
-    let mean_p = |c: f64| log_mean_logistic(pooled.iter().map(|r| c - r));
-    let mut c = finite_median(pooled.clone())? + balance;
-    for _ in 0..200 {
-        let next = c + mean_q(c) - mean_p(c) + balance;
-        if !next.is_finite() {
+impl<FitTag, EvalTag> CertifiedBridgeRatios<FitTag, EvalTag>
+where
+    FitTag: sealed::SplitTag,
+    EvalTag: sealed::DisjointFrom<FitTag>,
+{
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn finish_bridge(self, n_basins: usize, cuts: u32) -> Option<LogMass> {
+        let Self {
+            own, of_reference, ..
+        } = self;
+        if own.is_empty() || of_reference.is_empty() {
             return None;
         }
-        let done = (next - c).abs() < 1e-8;
-        c = next;
-        if done {
-            break;
-        }
-    }
+        let pooled: Vec<f64> = own.iter().flatten().copied().collect();
 
-    // The best of the lower bounds counts, over all basins and both halves, so each may fail
-    // with only a share of the probability. Of the upper ones the worse half counts.
-    let value = c + mean_q(c) - mean_p(c);
-    let level = ((4 * n_basins) as f64 / WRONG_DROP_PROBABILITY).ln();
-    let lower = last_before(value, -1.0, |z| log_e_total(&of_reference, z) < level);
-    // The draws themselves told how many to drop. Failing for the window that they chose takes
-    // failing for one of all possible windows. These share the probability, `k` cuts with a weight
-    // of `(1 - CUT) CUT^k` (`selected_window_evidence`, `geometric_levels_le`).
-    let share = (1.0 - CUT).ln() + f64::from(cuts) * CUT.ln();
-    let level = (2.0 / WRONG_DROP_PROBABILITY).ln() - share;
-    let effective = own
-        .iter()
-        .map(|rs| effective_draws(rs))
-        .fold(f64::INFINITY, f64::min);
-    let upper = last_before(value, 1.0, |z| {
-        log_e_basin(&of_reference, &own, effective, z) < level
-    });
-    Some(LogMass {
-        value,
-        lower,
-        upper,
-    })
+        // The variance is least at `c = Z n_q / n_p`, a contraction in `ln c`.
+        let balance = (REFERENCE_DRAWS as f64).ln();
+        let mean_q = |c: f64| log_mean_logistic(of_reference.iter().map(|r| r - c));
+        let mean_p = |c: f64| log_mean_logistic(pooled.iter().map(|r| c - r));
+        let mut c = finite_median(pooled.clone())? + balance;
+        for _ in 0..200 {
+            let next = c + mean_q(c) - mean_p(c) + balance;
+            if !next.is_finite() {
+                return None;
+            }
+            let done = (next - c).abs() < 1e-8;
+            c = next;
+            if done {
+                break;
+            }
+        }
+
+        // The best of the lower bounds counts, over all basins and both halves, so each may fail
+        // with only a share of the probability. Of the upper ones the worse half counts.
+        let value = c + mean_q(c) - mean_p(c);
+        let level = ((4 * n_basins) as f64 / WRONG_DROP_PROBABILITY).ln();
+        let lower = last_before(value, -1.0, |z| log_e_total(&of_reference, z) < level);
+        // The draws themselves told how many to drop. Failing for the window that they chose takes
+        // failing for one of all possible windows. These share the probability, `k` cuts with a
+        // weight of `(1 - CUT) CUT^k` (`selected_window_evidence`, `geometric_levels_le`).
+        let share = (1.0 - CUT).ln() + f64::from(cuts) * CUT.ln();
+        let level = (2.0 / WRONG_DROP_PROBABILITY).ln() - share;
+        // Strictly certified at `effective = 1.0` (`DependentBasinEvidence.upperBet_one_valid`):
+        // never estimate ESS on `own` and never inflate exponent above `1.0`.
+        let upper = last_before(value, 1.0, |z| log_e_basin(&of_reference, &own, z) < level);
+        Some(LogMass {
+            value,
+            lower,
+            upper,
+        })
+    }
 }
 
 /// Evidence against `ln Z <= z` for the mass `Z` of the whole posterior, given `ln r` at draws
@@ -542,44 +795,45 @@ fn log_e_total(of_reference: &[f64], z: f64) -> f64 {
     log_mean_exp(&evidence)
 }
 
-/// Evidence against `ln Z >= z` for the mass `Z` of a basin, given `ln r` at draws from the
-/// reference and at those of each chain in the basin, which count as `effective` ones each.
+/// Certified dependent-chain evidence against `ln Z >= z` for the mass `Z` of a basin, given
+/// `ln r` at draws from the frozen reference and at those of each chain in the basin, strictly at
+/// `effective = 1.0` (`DependentBasinEvidence.upperBet_one_valid`, `upperTest_one_reject`,
+/// `Numenomics/pudding#181`).
 ///
-/// With `s = r / h`, `ln h = z + ln(n_q / effective)`, and `b > 0`, a draw from the reference
-/// contributes the factor `(1 + s) / (1 + e^b s)` and one from the basin `(1 + s) / (e^-b + s)`. By
-/// the bridge identity, what the one gains on average the other loses, so their product is at most
-/// one on average if `Z >= exp(z)`. That holds for at least one of the chains whatever their shares
-/// of the basin, so the one with the least evidence counts. All chains have to share `effective`,
-/// or `h` would differ and the last step fail. The mean over `b` spares the choice of one.
+/// With `s = r / h`, `ln h = z + ln(n_q)` (`effective = 1`), and tilt `b > 0` (`a = e^{-b} ∈ (0, 1)`),
+/// a draw from the reference contributes `(1 + s) / (1 + e^b s)` and one from the basin contributes
+/// `(1 + s) / (e^{-b} + s)`, averaged in log-space (`scale = 1 / rs.len()`) per chain. Taking
+/// `min_k` across chains preserves `EValue` even when chains sit in unmixed unequal-weight
+/// sub-basins (`unmix_one_valid`, whereas `indepChains_unmixed_fails` refutes multiplying across
+/// chains). Averaging over the fixed tilt grid [`UPPER_TILTS`] spares the choice of one.
 /// Increases in `z`.
 #[allow(clippy::cast_precision_loss)]
-fn log_e_basin(of_reference: &[f64], own: &[Vec<f64>], effective: f64, z: f64) -> f64 {
-    const TILTS: [f64; 7] = [0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
-    let log_h = z + (of_reference.len() as f64 / effective).ln();
-    let mut ref_sums = [0.0_f64; 7];
+fn log_e_basin(of_reference: &[f64], own: &[Vec<f64>], z: f64) -> f64 {
+    let log_h = z + (of_reference.len() as f64 / CERTIFIED_EFFECTIVE_DRAWS).ln();
+    let mut ref_sums = [0.0_f64; UPPER_TILTS.len()];
     for &r in of_reference {
         let s = r - log_h;
         let l0 = log_add_exp(0.0, s);
-        for (acc, &b) in ref_sums.iter_mut().zip(&TILTS) {
+        for (acc, &b) in ref_sums.iter_mut().zip(&UPPER_TILTS) {
             *acc += l0 - log_add_exp(0.0, s + b);
         }
     }
-    let mut min_chains = [f64::INFINITY; 7];
+    let mut min_chains = [f64::INFINITY; UPPER_TILTS.len()];
     for rs in own {
-        let mut chain_sums = [0.0_f64; 7];
+        let mut chain_sums = [0.0_f64; UPPER_TILTS.len()];
         for &r in rs {
             let s = r - log_h;
             let l0 = log_add_exp(0.0, s);
-            for (acc, &b) in chain_sums.iter_mut().zip(&TILTS) {
+            for (acc, &b) in chain_sums.iter_mut().zip(&UPPER_TILTS) {
                 *acc += l0 - log_add_exp(-b, s);
             }
         }
-        let scale = effective / rs.len() as f64;
+        let scale = CERTIFIED_EFFECTIVE_DRAWS / rs.len() as f64;
         for (m, &cs) in min_chains.iter_mut().zip(&chain_sums) {
             *m = m.min(scale * cs);
         }
     }
-    let mut evidence = [0.0_f64; 7];
+    let mut evidence = [0.0_f64; UPPER_TILTS.len()];
     for ((e, r), c) in evidence.iter_mut().zip(ref_sums).zip(min_chains) {
         *e = r + c;
     }
@@ -1222,20 +1476,46 @@ mod tests {
         let d = 10;
         let (origin, l) = (vec![0.0; d], identity(d, 1.0));
         let lp = |x: &[f64]| gaussian_log_kernel(x, &origin, &l);
-        let mut drifting = gaussian(&mut rng(5), 300, &origin, &l);
-        let settled = weigh(&drifting, lp, 2);
-        for (i, x) in drifting.iter_mut().enumerate() {
+        let base = gaussian(&mut rng(5), 300, &origin, &l);
+        let settled = weigh(&base, lp, 2);
+        let truth = gaussian_log_mass(&l, d);
+
+        // Partially arrived chain (settled by the second half): under certified `effective = 1`,
+        // even `settled` carries the full conservative upper margin (~10.5 nats), and the
+        // drifting chain still contains `truth` with a strictly wider interval.
+        let mut partial_drift = base.clone();
+        for (i, x) in partial_drift.iter_mut().enumerate() {
             #[allow(clippy::cast_precision_loss)]
             let away = 12.0 * (-(i as f64) / 60.0).exp();
             x.iter_mut().for_each(|v| *v += away);
         }
-        let drifting = weigh(&drifting, lp, 2);
-        let truth = gaussian_log_mass(&l, d);
+        let partial_drift = weigh(&partial_drift, lp, 2);
         assert!(
-            drifting.lower <= truth && truth <= drifting.upper,
-            "{drifting:?}"
+            partial_drift.lower <= truth && truth <= partial_drift.upper,
+            "{partial_drift:?} vs {truth}"
         );
-        assert!(drifting.upper - drifting.lower > 3.0 * (settled.upper - settled.lower));
+        assert!(
+            partial_drift.upper - partial_drift.lower > settled.upper - settled.lower,
+            "partial_drift={partial_drift:?} vs settled={settled:?}"
+        );
+
+        // Chain still far from the basin across both halves widens its bounds dramatically.
+        let mut far_drift = base;
+        for (i, x) in far_drift.iter_mut().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let away = 12.0 * (-(i as f64) / 180.0).exp();
+            x.iter_mut().for_each(|v| *v += away);
+        }
+        let far_drift = weigh(&far_drift, lp, 2);
+        assert!(
+            far_drift.lower <= truth && truth <= far_drift.upper,
+            "{far_drift:?} vs {truth}"
+        );
+        assert!(
+            far_drift.upper - far_drift.lower > 1.5 * (settled.upper - settled.lower)
+                && far_drift.lower < settled.lower - 5.0,
+            "far_drift={far_drift:?} vs settled={settled:?} truth={truth}"
+        );
     }
 
     /// Three chains sit in a part that holds `exp(-lead)` of the mass and one in the part that
@@ -1295,7 +1575,7 @@ mod tests {
                 let at = |z: f64| {
                     (
                         log_e_total(&of_reference, z),
-                        log_e_basin(&of_reference, &own, 20.0, z),
+                        log_e_basin(&of_reference, &own, z),
                     )
                 };
                 let truth = at(0.0);
@@ -1499,11 +1779,9 @@ mod tests {
             let mean: Vec<f64> = (0..d).map(|i| -1.5 + 0.3 * i as f64).collect();
             let draws = gaussian(&mut rng(77 + d as u64), d + 20, &mean, &l);
             let levels = vec![0.0; draws.len()];
-            let half = Half {
-                draws: vec![&draws],
-                log_density: vec![&levels],
-            };
-            let reference = Reference::fit(&half, d).expect("fit reference");
+            let mut half = DrawFold::<Pilot>::new();
+            half.push(&draws, &levels);
+            let reference = PilotFrozenReference::fit(&half, d).expect("fit reference");
             let mut r = rng(999 + d as u64);
             for _ in 0..32 {
                 let (y, fast_lq) = reference.draw_with_log_density(&mut r);
@@ -1792,5 +2070,472 @@ mod tests {
             "overlapping low-ESS funnel neck excursion must not be falsely split from body"
         );
         assert!(same_level_two_sample(&neck, &body));
+    }
+
+    /// Regression test for `#330` (`Numenomics/pudding#181`,
+    /// `DependentBasinEvidence.upperBet_one_valid` / `upperBet_two_duplicated_fails`):
+    ///
+    /// 1. Duplicating a chain's draws (`k = 1, 2, 16, 256` copies) produces the exact same
+    ///    `log_e_basin` (invariant to draw replication, strictly pinned to `effective = 1.0`).
+    /// 2. A negatively-autocorrelated / alternating dependent sequence whose `bulk_ess` exceeds
+    ///    `50` cannot inflate `log_e_basin` beyond the exact Lean `upperTest Q P 1 tilt Z`
+    ///    (`effective = 1.0`) formula.
+    /// 3. Directly reproduces the Lean 4 `n = 2` duplicated-chain counterexample
+    ///    (`155382343 / 270536704 < 1` at `effective = 1` vs `822186199745 / 549755813888 > 1`
+    ///    at `effective = 2`).
+    #[test]
+    fn duplicated_and_high_ess_dependent_draws_cannot_inflate_log_e_basin() {
+        let mut r = rng(3301);
+        let of_reference: Vec<f64> = (0..120).map(|_| -0.2 + 0.8 * r.normal_f64()).collect();
+        let single = vec![-0.45_f64];
+
+        // 1. Exact replication invariance: 1, 2, 16, 256 duplicated copies give identical evidence.
+        for z in [-2.0, 0.0, 5.0, 12.0, 20.0] {
+            let e1 = log_e_basin(&of_reference, std::slice::from_ref(&single), z);
+            for mult in [2usize, 16, 256] {
+                let dup = vec![single[0]; mult];
+                let ek = log_e_basin(&of_reference, &[dup], z);
+                assert!(
+                    (ek - e1).abs() < 1e-12,
+                    "replication x{mult} inflated log_e_basin at z={z}: {ek} vs {e1}"
+                );
+            }
+        }
+
+        // 2. High-ESS-looking alternating sequence (antithetic oscillations where `bulk_ess` >> 1):
+        //    must equal the exact `effective = 1.0` Lean `upperTest Q P 1 tilt Z` value, NOT an
+        //    ESS-inflated value.
+        let high_ess_chain: Vec<f64> = (0..120)
+            .map(|i| if i % 2 == 0 { -0.8 } else { 0.2 })
+            .collect();
+        assert!(
+            effective_draws(&high_ess_chain) > 50.0,
+            "expected high apparent ESS on alternating sequence, got {}",
+            effective_draws(&high_ess_chain)
+        );
+        let z = 11.0;
+        let got = log_e_basin(&of_reference, std::slice::from_ref(&high_ess_chain), z);
+        // Independent exact Lean `upperTest Q P 1 tilt Z` computation at `effective = 1`.
+        let n_q = of_reference.len() as f64;
+        let n_p = high_ess_chain.len() as f64;
+        let cap_z = z.exp();
+        let mut expected_tilt_vals = Vec::with_capacity(UPPER_TILTS.len());
+        for &b in &UPPER_TILTS {
+            let a = (-b).exp();
+            let c = a * cap_z * n_q; // effective = 1
+            let log_q_prod: f64 = of_reference
+                .iter()
+                .map(|&lr| {
+                    let ratio = lr.exp();
+                    (1.0 - (1.0 - a) * (ratio / (ratio + c))).ln()
+                })
+                .sum();
+            let log_p_mean: f64 = high_ess_chain
+                .iter()
+                .map(|&lr| {
+                    let ratio = lr.exp();
+                    (1.0 + (1.0 / a - 1.0) * (c / (ratio + c))).ln()
+                })
+                .sum::<f64>()
+                / n_p;
+            expected_tilt_vals.push(log_q_prod + log_p_mean);
+        }
+        let expected = log_mean_exp(&expected_tilt_vals);
+        assert!(
+            (got - expected).abs() < 1e-11,
+            "log_e_basin={got} deviated from Lean upperTest(effective=1)={expected}"
+        );
+        // Also strictly bounded above by `max(UPPER_TILTS) - ln(UPPER_TILTS.len())` regardless of ESS.
+        let hard_cap = UPPER_TILTS[UPPER_TILTS.len() - 1] - (UPPER_TILTS.len() as f64).ln();
+        assert!(
+            got <= hard_cap + 1e-12,
+            "log_e_basin={got} exceeded effective=1 cap={hard_cap}"
+        );
+
+        // 3. Exact 4-point duplicated-chain witness from `DependentBasinEvidence.lean`:
+        //    `q = (1/2, 1/2)`, `p = (1/256, 255/256)`, `r = (1/128, 255/128)`, `a = 1/64`, `Z = 1`.
+        let probs_q = [0.5_f64, 0.5];
+        let probs_p = [1.0 / 256.0, 255.0 / 256.0];
+        let ratios = [1.0 / 128.0, 255.0 / 128.0];
+        let a = 1.0 / 64.0_f64;
+        let eval_expectation = |eff: f64| -> f64 {
+            let c = a * 1.0 * 1.0 / eff;
+            let mut sum = 0.0;
+            for (iq, &pq) in probs_q.iter().enumerate() {
+                let rq = ratios[iq];
+                let qf = 1.0 - (1.0 - a) * (rq / (rq + c));
+                for (ip, &pp) in probs_p.iter().enumerate() {
+                    let rp = ratios[ip];
+                    let pf = (1.0 + (1.0 / a - 1.0) * (c / (rp + c))).powf(eff);
+                    sum += pq * pp * qf * pf;
+                }
+            }
+            sum
+        };
+        let e_one = eval_expectation(1.0);
+        let e_two = eval_expectation(2.0);
+        assert!(
+            (e_one - 155_382_343.0 / 270_536_704.0).abs() < 1e-12 && e_one < 1.0,
+            "upperBet_one_duplicated_valid mismatch: {e_one}"
+        );
+        assert!(
+            (e_two - 822_186_199_745.0 / 549_755_813_888.0).abs() < 1e-12 && e_two > 1.0,
+            "upperBet_two_duplicated_fails mismatch: {e_two}"
+        );
+    }
+
+    /// Regression test for `#330` (`unmix_one_valid` vs `indepChains_unmixed_fails`):
+    ///
+    /// 1. Under a 98/2 10-sigma barrier (`ln(0.98/0.02) ≈ 3.89 << NEGLIGIBLE_GAP_NATS = 15.0`),
+    ///    neither an unmixed multi-chain basin (3 chains stuck in the 2% lobe, 1 in the 98% lobe)
+    ///    nor the 2% lobe on its own falsely triggers `negligible()`.
+    /// 2. Sticky/highly-autocorrelated chains (`AR(1)` with `phi = 0.98`, plus block-repeated
+    ///    sticky draws) in an equal-mass mode never falsely trigger `negligible()`.
+    #[test]
+    fn missed_lobe_and_sticky_chain_do_not_falsely_trigger_negligible() {
+        let d = 4;
+        let l = identity(d, 1.0);
+        let left = vec![-5.0, 0.0, 0.0, 0.0];
+        let right = vec![5.0, 0.0, 0.0, 0.0];
+        let w_left = 0.98_f64.ln();
+        let w_right = 0.02_f64.ln();
+        let lp_98_2 = |x: &[f64]| {
+            log_add_exp(
+                w_left + gaussian_log_kernel(x, &left, &l),
+                w_right + gaussian_log_kernel(x, &right, &l),
+            )
+        };
+        let truth_total = gaussian_log_mass(&l, d);
+        let truth_minor = w_right + gaussian_log_mass(&l, d);
+
+        // 1. 98/2 10-sigma barrier across 20 seeds: 0.0% false drops on both the unmixed
+        //    multi-chain basin and the minor 2% lobe.
+        let mut false_drops_unmixed = 0usize;
+        let mut false_drops_minor = 0usize;
+        for seed in 0..20_u64 {
+            let mut r = rng(3302 + seed);
+            let dom_chains = [
+                gaussian(&mut r, 100, &left, &l),
+                gaussian(&mut r, 100, &left, &l),
+            ];
+            let dom_slices: Vec<&[Vec<f64>]> = dom_chains.iter().map(Vec::as_slice).collect();
+            let dom_m = weigh_chains(&dom_slices, 2, lp_98_2, &mut rng(4000 + seed))
+                .expect("weigh dominant");
+
+            // Unmixed basin: 3 chains in the 2% lobe, 1 chain in the 98% lobe.
+            let unmixed_chains = [
+                gaussian(&mut r, 100, &left, &l),
+                gaussian(&mut r, 100, &right, &l),
+                gaussian(&mut r, 100, &right, &l),
+                gaussian(&mut r, 100, &right, &l),
+            ];
+            let unmixed_slices: Vec<&[Vec<f64>]> =
+                unmixed_chains.iter().map(Vec::as_slice).collect();
+            let unmixed_m = weigh_chains(&unmixed_slices, 2, lp_98_2, &mut rng(5000 + seed))
+                .expect("weigh unmixed");
+            assert!(
+                unmixed_m.lower <= truth_total && truth_total <= unmixed_m.upper,
+                "seed {seed}: unmixed bounds violated truth {truth_total}: {unmixed_m:?}"
+            );
+            false_drops_unmixed += usize::from(negligible(&[Some(dom_m), Some(unmixed_m)])[1]);
+
+            // Minor 2% lobe alone (true gap ~3.89 nats << 15.0): must never be dropped.
+            let minor_chains = [
+                gaussian(&mut r, 100, &right, &l),
+                gaussian(&mut r, 100, &right, &l),
+            ];
+            let minor_slices: Vec<&[Vec<f64>]> = minor_chains.iter().map(Vec::as_slice).collect();
+            let minor_m = weigh_chains(&minor_slices, 2, lp_98_2, &mut rng(6000 + seed))
+                .expect("weigh minor");
+            assert!(
+                truth_minor <= minor_m.upper,
+                "seed {seed}: minor upper violated truth {truth_minor}: {minor_m:?}"
+            );
+            false_drops_minor += usize::from(negligible(&[Some(dom_m), Some(minor_m)])[1]);
+        }
+        assert_eq!(
+            false_drops_unmixed, 0,
+            "unmixed 98/2 basin suffered false drops"
+        );
+        assert_eq!(false_drops_minor, 0, "minor 2% lobe suffered false drops");
+
+        // 2. Sticky AR(1) / block-repeated chain in an equal-mass mode (50/50 separated by 10σ):
+        //    must NEVER falsely drop even when chains barely move between transitions.
+        let lp_equal = |x: &[f64]| {
+            log_add_exp(
+                gaussian_log_kernel(x, &left, &l),
+                gaussian_log_kernel(x, &right, &l),
+            )
+        };
+        let truth_mode = gaussian_log_mass(&l, d);
+        let sticky_ar1 = |r: &mut Substream, center: &[f64], n: usize, phi: f64| -> Vec<Vec<f64>> {
+            let sd = (1.0 - phi * phi).sqrt();
+            let mut cur: Vec<f64> = (0..d).map(|_| r.normal_f64()).collect();
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                for v in &mut cur {
+                    *v = phi * *v + sd * r.normal_f64();
+                }
+                out.push(cur.iter().zip(center).map(|(c, m)| c + m).collect());
+            }
+            out
+        };
+        for seed in 0..10_u64 {
+            let mut r = rng(7000 + seed);
+            let good_chains = [
+                gaussian(&mut r, 120, &left, &l),
+                gaussian(&mut r, 120, &left, &l),
+            ];
+            let sticky_chains = [
+                sticky_ar1(&mut r, &right, 120, 0.98),
+                sticky_ar1(&mut r, &right, 120, 0.98),
+            ];
+            let good_slices: Vec<&[Vec<f64>]> = good_chains.iter().map(Vec::as_slice).collect();
+            let sticky_slices: Vec<&[Vec<f64>]> = sticky_chains.iter().map(Vec::as_slice).collect();
+            let good_m =
+                weigh_chains(&good_slices, 2, lp_equal, &mut rng(8000 + seed)).expect("weigh good");
+            if let Some(sticky_m) = weigh_chains(&sticky_slices, 2, lp_equal, &mut rng(9000 + seed))
+            {
+                assert!(
+                    truth_mode <= sticky_m.upper,
+                    "seed {seed}: sticky chain upper {sticky_m:?} below mode mass {truth_mode}"
+                );
+                assert_eq!(
+                    negligible(&[Some(good_m), Some(sticky_m)]),
+                    [false, false],
+                    "seed {seed}: sticky equal-mass mode was falsely dropped"
+                );
+            }
+        }
+    }
+
+    /// Regression test for `#330`: under strictly `effective = 1.0`, a genuinely negligible trap
+    /// basin separated from the dominant mode is still cleanly detected and dropped under BOTH
+    /// cross-chain split cross-fitting (`splitChainCrossFit_from_prod_evalue`) and explicit
+    /// pilot-frozen weighing (`pilotFrozen_from_prod_evalue`), while a non-negligible basin
+    /// (`gap < NEGLIGIBLE_GAP_NATS = 15.0`, e.g. `10^-6` mass = `13.82` nats) is retained.
+    #[test]
+    fn truly_negligible_basin_is_dropped_under_effective_one_and_pilot_frozen() {
+        for d in [4usize, 12] {
+            let l = identity(d, 1.0);
+            let mut main_mean = vec![0.0; d];
+            let mut trap_mean = vec![0.0; d];
+            main_mean[0] = 0.0;
+            trap_mean[0] = 14.0;
+
+            // Truly negligible trap: gap = 30.0 nats (`exp(-30) ≈ 9.36e-14 << exp(-15) < 3.1e-7`).
+            let gap = 30.0;
+            let lp = |x: &[f64]| {
+                log_add_exp(
+                    gaussian_log_kernel(x, &main_mean, &l),
+                    -gap + gaussian_log_kernel(x, &trap_mean, &l),
+                )
+            };
+            let n_per_chain = draws_to_weigh(d, 2) / 2;
+            for seed in 0..5_u64 {
+                let mut r = rng(3310 + 100 * d as u64 + seed);
+                // 1. Cross-chain split cross-fitting (`log_mass` with 2 independent chains).
+                let main_a = gaussian(&mut r, n_per_chain, &main_mean, &l);
+                let main_b = gaussian(&mut r, n_per_chain, &main_mean, &l);
+                let trap_a = gaussian(&mut r, n_per_chain, &trap_mean, &l);
+                let trap_b = gaussian(&mut r, n_per_chain, &trap_mean, &l);
+                let main_m = weigh_chains(&[&main_a, &main_b], 2, lp, &mut rng(3320 + seed))
+                    .expect("weigh main");
+                let trap_m = weigh_chains(&[&trap_a, &trap_b], 2, lp, &mut rng(3330 + seed))
+                    .expect("weigh trap");
+                assert!(trap_m.upper.is_finite());
+                assert_eq!(
+                    negligible(&[Some(main_m), Some(trap_m)]),
+                    [false, true],
+                    "d={d} seed={seed}: cross-chain effective=1 failed to drop -30 nat trap: main={main_m:?}, trap={trap_m:?}"
+                );
+
+                // 2. Explicit pilot-frozen weighing (`log_mass_pilot_frozen`):
+                //    independent pilot draws freeze the reference, disjoint eval draws score it.
+                let levels_of =
+                    |xs: &[Vec<f64>]| -> Vec<f64> { xs.iter().map(|x| lp(x)).collect() };
+                let (m_lp_a, m_lp_b) = (levels_of(&main_a), levels_of(&main_b));
+                let (t_lp_a, t_lp_b) = (levels_of(&trap_a), levels_of(&trap_b));
+                let main_pf = log_mass_pilot_frozen(
+                    &[Chain {
+                        draws: &main_a,
+                        levels: &m_lp_a,
+                        cuts: 0,
+                    }],
+                    &[Chain {
+                        draws: &main_b,
+                        levels: &m_lp_b,
+                        cuts: 0,
+                    }],
+                    2,
+                    lp,
+                    &mut rng(3340 + seed),
+                )
+                .expect("pilot-frozen main");
+                let trap_pf = log_mass_pilot_frozen(
+                    &[Chain {
+                        draws: &trap_a,
+                        levels: &t_lp_a,
+                        cuts: 0,
+                    }],
+                    &[Chain {
+                        draws: &trap_b,
+                        levels: &t_lp_b,
+                        cuts: 0,
+                    }],
+                    2,
+                    lp,
+                    &mut rng(3350 + seed),
+                )
+                .expect("pilot-frozen trap");
+                assert_eq!(
+                    negligible(&[Some(main_pf), Some(trap_pf)]),
+                    [false, true],
+                    "d={d} seed={seed}: pilot-frozen effective=1 failed to drop -30 nat trap: main={main_pf:?}, trap={trap_pf:?}"
+                );
+            }
+        }
+
+        // Borderline 1e-6 mass basin (`gap = ln(1e6) ≈ 13.82 < NEGLIGIBLE_GAP_NATS = 15.0`):
+        // must NOT be dropped under `NEGLIGIBLE_GAP_NATS = 15.0`.
+        let d = 4;
+        let l = identity(d, 1.0);
+        let main_mean = vec![0.0; d];
+        let border_mean = vec![14.0, 0.0, 0.0, 0.0];
+        let lp_border = |x: &[f64]| {
+            log_add_exp(
+                gaussian_log_kernel(x, &main_mean, &l),
+                (1e-6_f64).ln() + gaussian_log_kernel(x, &border_mean, &l),
+            )
+        };
+        let mut r = rng(3399);
+        let main_a = gaussian(&mut r, 120, &main_mean, &l);
+        let main_b = gaussian(&mut r, 120, &main_mean, &l);
+        let bord_a = gaussian(&mut r, 120, &border_mean, &l);
+        let bord_b = gaussian(&mut r, 120, &border_mean, &l);
+        let main_m = weigh_chains(&[&main_a, &main_b], 2, lp_border, &mut rng(3400)).unwrap();
+        let bord_m = weigh_chains(&[&bord_a, &bord_b], 2, lp_border, &mut rng(3401)).unwrap();
+        assert_eq!(
+            negligible(&[Some(main_m), Some(bord_m)]),
+            [false, false],
+            "1e-6 mass basin (< 15 nat threshold) must not be dropped"
+        );
+    }
+
+    /// Regression test for `#330` (`crossfit_reference_bias_counterexample`):
+    ///
+    /// Verifies both layers of zero-bypass reference/evaluation separation:
+    /// 1. Compile-time typestate: `PilotFrozenReference<FitTag>::evaluate_bridge` requires
+    ///    `EvalTag: sealed::DisjointFrom<FitTag>`, which is strictly irreflexive (only
+    ///    `(FoldA, FoldB)`, `(FoldB, FoldA)`, and `(Pilot, Eval)` satisfy it; no `Tag` implements
+    ///    `DisjointFrom<Self>`), and `CertifiedBridgeRatios` fields are private.
+    /// 2. Runtime anti-aliasing guard in `PilotEvalSplit::split` / `log_mass_pilot_frozen`:
+    ///    identical or overlapping slices are rejected (`None`), while disjoint slices succeed.
+    /// 3. Cross-chain `split_for_cross_fit` places mutually disjoint chains into `FoldA` and `FoldB`.
+    #[test]
+    fn typestate_prevents_in_sample_reference_evaluation() {
+        fn assert_disjoint_pair<Fit: sealed::SplitTag, EvalT: sealed::DisjointFrom<Fit>>() {}
+        assert_disjoint_pair::<FoldA, FoldB>();
+        assert_disjoint_pair::<FoldB, FoldA>();
+        assert_disjoint_pair::<Pilot, Eval>();
+
+        let d = 4;
+        let l = identity(d, 1.0);
+        let mean = vec![0.0; d];
+        let lp = |x: &[f64]| gaussian_log_kernel(x, &mean, &l);
+        let draws = gaussian(&mut rng(3501), 100, &mean, &l);
+        let levels: Vec<f64> = draws.iter().map(|x| lp(x)).collect();
+
+        // Identical slice passed as both pilot and eval must be rejected.
+        let same_chain = [Chain {
+            draws: &draws,
+            levels: &levels,
+            cuts: 0,
+        }];
+        assert!(
+            PilotEvalSplit::split(&same_chain, &same_chain).is_none(),
+            "PilotEvalSplit must reject identical slices"
+        );
+        assert!(
+            log_mass_pilot_frozen(&same_chain, &same_chain, 2, lp, &mut rng(3502)).is_none(),
+            "log_mass_pilot_frozen must reject identical slices"
+        );
+
+        // Partially overlapping slices (`0..60` vs `40..100`) must also be rejected.
+        let overlap_a = [Chain {
+            draws: &draws[..60],
+            levels: &levels[..60],
+            cuts: 0,
+        }];
+        let overlap_b = [Chain {
+            draws: &draws[40..],
+            levels: &levels[40..],
+            cuts: 0,
+        }];
+        assert!(
+            PilotEvalSplit::split(&overlap_a, &overlap_b).is_none(),
+            "PilotEvalSplit must reject overlapping slices"
+        );
+        assert!(
+            log_mass_pilot_frozen(&overlap_a, &overlap_b, 2, lp, &mut rng(3503)).is_none(),
+            "log_mass_pilot_frozen must reject overlapping slices"
+        );
+
+        // Disjoint slices (`0..50` vs `50..100`) succeed and cover the true log-mass.
+        let disjoint_a = [Chain {
+            draws: &draws[..50],
+            levels: &levels[..50],
+            cuts: 0,
+        }];
+        let disjoint_b = [Chain {
+            draws: &draws[50..],
+            levels: &levels[50..],
+            cuts: 0,
+        }];
+        let (pilot_fold, eval_fold) =
+            PilotEvalSplit::split(&disjoint_a, &disjoint_b).expect("disjoint slices accepted");
+        let frozen = PilotFrozenReference::fit(&pilot_fold, d).expect("fit pilot reference");
+        let certified = frozen
+            .evaluate_bridge(&eval_fold, &mut { lp }, &mut rng(3504))
+            .expect("evaluate disjoint bridge");
+        let m = certified.finish_bridge(2, 0).expect("finish bridge");
+        let truth = gaussian_log_mass(&l, d);
+        assert!(
+            m.lower <= truth && truth <= m.upper,
+            "disjoint pilot-frozen bounds failed: {m:?} vs {truth}"
+        );
+
+        // Cross-chain split places disjoint chains into FoldA and FoldB with zero slice overlap.
+        let c0 = gaussian(&mut rng(3510), 40, &mean, &l);
+        let c1 = gaussian(&mut rng(3511), 40, &mean, &l);
+        let c2 = gaussian(&mut rng(3512), 40, &mean, &l);
+        let l0: Vec<f64> = c0.iter().map(|x| lp(x)).collect();
+        let l1: Vec<f64> = c1.iter().map(|x| lp(x)).collect();
+        let l2: Vec<f64> = c2.iter().map(|x| lp(x)).collect();
+        let multi = [
+            Chain {
+                draws: &c0,
+                levels: &l0,
+                cuts: 0,
+            },
+            Chain {
+                draws: &c1,
+                levels: &l1,
+                cuts: 0,
+            },
+            Chain {
+                draws: &c2,
+                levels: &l2,
+                cuts: 0,
+            },
+        ];
+        let (fold_a, fold_b) = split_for_cross_fit(&multi).expect("cross-chain split");
+        assert_eq!(fold_a.draws.len(), 2);
+        assert_eq!(fold_b.draws.len(), 1);
+        for a in &fold_a.draws {
+            for b in &fold_b.draws {
+                assert!(!slices_overlap(a, b));
+            }
+        }
     }
 }
