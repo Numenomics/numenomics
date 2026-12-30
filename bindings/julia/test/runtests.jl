@@ -95,6 +95,20 @@ LogDensityProblems.logdensity_and_gradient(::_StdNormalOracle, θ) = (-0.5 * sum
     imp_diag = diagnostics_dict(imp)
     @test haskey(imp_diag, "ess_is")
     close(imp)
+
+    casc = run_cascade(oracle; n_chains = 2, n_warmup = 60, n_draws = 40, seed = 13, request_evidence = true)
+    @test casc.result isa NumenomicsResultHandle
+    @test haskey(casc.summary, "route")
+    @test haskey(casc.summary, "log_evidence")
+    @test haskey(casc.summary, "log_z_se")
+    @test haskey(casc.summary, "log_z_reliability")
+    @test casc.summary["log_z_reliability"] === nothing ||
+          casc.summary["log_z_reliability"] in ("reliable", "unreliable")
+    casc_view = draws_view(casc.result)
+    @test size(casc_view) == (40, 2, 2)
+    close(casc_view)
+    close(casc.result)
+
     close(oracle)
 end
 

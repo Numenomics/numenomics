@@ -1,6 +1,7 @@
 TARGET = x86_64-pc-windows-gnu
+CARGO_PROFILE ?= dist
 TARGET_DIR = ./rust/target
-LIBDIR = $(TARGET_DIR)/$(TARGET)/release
+LIBDIR = $(TARGET_DIR)/$(TARGET)/$(CARGO_PROFILE)
 STATLIB = $(LIBDIR)/libnumenomics_r.a
 PKG_LIBS = -L$(LIBDIR) -lnumenomics_r -lws2_32 -ladvapi32 -luserenv -lbcrypt -lntdll -lsynchronization
 # Enforce --locked only in self-contained staged tarballs (which bundle `rust/workspace`
@@ -15,7 +16,7 @@ $(SHLIB): $(STATLIB) $(OBJECTS)
 
 .PHONY: $(STATLIB)
 $(STATLIB):
-	cargo build $(CARGO_LOCKED) --release --target=$(TARGET) --manifest-path=rust/Cargo.toml --target-dir=$(TARGET_DIR) --features r-runtime
+	cargo build $(CARGO_LOCKED) --profile $(CARGO_PROFILE) --target=$(TARGET) --manifest-path=rust/Cargo.toml --target-dir=$(TARGET_DIR) --features r-runtime
 
 clean:
 	rm -Rf $(SHLIB) $(STATLIB) $(OBJECTS) $(TARGET_DIR)

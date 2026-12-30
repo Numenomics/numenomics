@@ -56,7 +56,7 @@ jobs:
             lib_name: numenomics_ffi.dll
             exe_ext: ".exe"
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,10 +65,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build CLI, LSP, workers, and C/Julia FFI library
+      - name: Build CLI, LSP, workers, and C/Julia FFI library (dist profile)
         shell: bash
         run: |
-          cargo build --locked --release \
+          cargo build --locked --profile dist \
             -p numenomics-cli --bin numenomics \
             -p numenomics-lsp --bin numenomics-lsp \
             -p numenomics-engine --bin numenomics-worker \
@@ -85,11 +85,11 @@ jobs:
           set -euo pipefail
           stage="dist/numenomics-nightly-${TARGET}"
           mkdir -p "${stage}/bin" "${stage}/lib" "${stage}/include"
-          cp "target/release/numenomics${EXE_EXT}" "${stage}/bin/"
-          cp "target/release/numenomics-lsp${EXE_EXT}" "${stage}/bin/"
-          cp "target/release/numenomics-worker${EXE_EXT}" "${stage}/bin/"
-          cp "target/release/numenomics-stan-worker${EXE_EXT}" "${stage}/bin/"
-          cp "target/release/${LIB_NAME}" "${stage}/lib/"
+          cp "target/dist/numenomics${EXE_EXT}" "${stage}/bin/"
+          cp "target/dist/numenomics-lsp${EXE_EXT}" "${stage}/bin/"
+          cp "target/dist/numenomics-worker${EXE_EXT}" "${stage}/bin/"
+          cp "target/dist/numenomics-stan-worker${EXE_EXT}" "${stage}/bin/"
+          cp "target/dist/${LIB_NAME}" "${stage}/lib/"
           cp "bindings/numenomics-ffi/include/numenomics.h" "${stage}/include/"
           cp "bindings/numenomics-ffi/include/numenomics_ppl.h" "${stage}/include/"
           cp LICENSE README.md "${stage}/"
@@ -117,19 +117,19 @@ jobs:
             platform_tag: linux-x86_64
             target: x86_64
             manylinux: auto
-            args: --release --out ../../artifacts -i python3.10
+            args: --profile dist --out ../../artifacts -i python3.10
           - os: ubuntu-24.04-arm
             platform_tag: linux-aarch64
             target: aarch64
             manylinux: auto
-            args: --release --out ../../artifacts -i python3.10
+            args: --profile dist --out ../../artifacts -i python3.10
           - os: windows-2022
             platform_tag: windows-x64
             target: x64
             manylinux: ""
-            args: --release --out ../../artifacts
+            args: --profile dist --out ../../artifacts
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -208,7 +208,7 @@ jobs:
             rust_target: x86_64-pc-windows-gnu
             build_source: "false"
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -316,10 +316,10 @@ jobs:
             staged-r-pkg/src/rust -> staged-r-pkg/src/rust/target
           shared-key: "nightly-macos-arm64"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build CLI, LSP, workers, and C/Julia FFI library
+      - name: Build CLI, LSP, workers, and C/Julia FFI library (dist profile)
         shell: bash
         run: |
-          cargo build --locked --release \
+          cargo build --locked --profile dist \
             -p numenomics-cli --bin numenomics \
             -p numenomics-lsp --bin numenomics-lsp \
             -p numenomics-engine --bin numenomics-worker \
@@ -331,11 +331,11 @@ jobs:
           set -euo pipefail
           stage="dist/numenomics-nightly-aarch64-apple-darwin"
           mkdir -p "${stage}/bin" "${stage}/lib" "${stage}/include"
-          cp target/release/numenomics "${stage}/bin/"
-          cp target/release/numenomics-lsp "${stage}/bin/"
-          cp target/release/numenomics-worker "${stage}/bin/"
-          cp target/release/numenomics-stan-worker "${stage}/bin/"
-          cp target/release/libnumenomics_ffi.dylib "${stage}/lib/"
+          cp target/dist/numenomics "${stage}/bin/"
+          cp target/dist/numenomics-lsp "${stage}/bin/"
+          cp target/dist/numenomics-worker "${stage}/bin/"
+          cp target/dist/numenomics-stan-worker "${stage}/bin/"
+          cp target/dist/libnumenomics_ffi.dylib "${stage}/lib/"
           cp bindings/numenomics-ffi/include/numenomics.h "${stage}/include/"
           cp bindings/numenomics-ffi/include/numenomics_ppl.h "${stage}/include/"
           cp LICENSE README.md "${stage}/"
@@ -351,7 +351,7 @@ jobs:
         with:
           target: aarch64
           working-directory: bindings/numenomics-py
-          args: --release --out ../../artifacts-python
+          args: --profile dist --out ../../artifacts-python
           manylinux: ""
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

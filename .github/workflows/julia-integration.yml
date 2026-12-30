@@ -6,11 +6,15 @@ on:
     paths:
       - "bindings/julia/**"
       - "bindings/numenomics-ffi/**"
+      - "scripts/generate_julia_artifacts.py"
+      - "scripts/test_generate_julia_artifacts.py"
       - ".github/workflows/julia-integration.yml"
   pull_request:
     paths:
       - "bindings/julia/**"
       - "bindings/numenomics-ffi/**"
+      - "scripts/generate_julia_artifacts.py"
+      - "scripts/test_generate_julia_artifacts.py"
       - ".github/workflows/julia-integration.yml"
   schedule:
     - cron: "17 4 * * *"
@@ -39,6 +43,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Verify Julia Artifacts generator & git-tree-sha1 parity
+        run: |
+          set -euo pipefail
+          python3 scripts/generate_julia_artifacts.py --check
+          python3 -m unittest discover -s scripts -p "test_generate_julia_artifacts.py" -v
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -57,3 +69,40 @@ jobs:
           NUMENOMICS_FFI_LIB: ${{ github.workspace }}/target/release/libnumenomics_ffi.so
         run: |
           julia --project=bindings/julia -e 'using Pkg; Pkg.test()'
+      - name: Verify Pkg.Artifacts loading path (without NUMENOMICS_FFI_LIB)
+        run: |
+          set -euo pipefail
+          unset NUMENOMICS_FFI_LIB
+          tmp_root=$(mktemp -d)
+          trap 'rm -rf "${tmp_root}"' EXIT
+          mkdir -p "${tmp_root}/tarballs"
+          cp -R bindings/julia "${tmp_root}/Numenomics"
+          version=$(python3 scripts/bump_version.py --print-version)
+          version_tag="v${version}"
+          tarball="${tmp_root}/tarballs/numenomics-ffi-${version_tag}-x86_64-unknown-linux-gnu.tar.gz"
+          python3 scripts/generate_julia_artifacts.py package \
+            --lib "${GITHUB_WORKSPACE}/target/release/libnumenomics_ffi.so" \
+            --license LICENSE \
+            --output "${tarball}"
+          python3 scripts/generate_julia_artifacts.py generate \
+            --version-tag "${version_tag}" \
+            --base-url "file://${tmp_root}/tarballs" \
+            --tarballs-dir "${tmp_root}/tarballs" \
+            --output "${tmp_root}/Numenomics/Artifacts.toml"
+          cat "${tmp_root}/Numenomics/Artifacts.toml"
+          julia --project="${tmp_root}/Numenomics" -e '
+            using Pkg, Artifacts
+            Pkg.instantiate()
+            artifacts_toml = joinpath(dirname(Base.active_project()), "Artifacts.toml")
+            Pkg.Artifacts.ensure_all_artifacts_installed(artifacts_toml)
+            using Numenomics
+            lib = Numenomics.libnumenomics()
+            println("Resolved libnumenomics via Artifacts: ", lib)
+            art_hash = Artifacts.artifact_hash("numenomics_ffi", artifacts_toml; pkg_uuid = Base.PkgId(Numenomics).uuid)
+            @assert art_hash !== nothing "expected numenomics_ffi artifact hash"
+            art_dir = Artifacts.artifact_path(art_hash)
+            @assert startswith(lib, art_dir) "expected lib inside $(art_dir), got $(lib)"
+            chk = check_num("model m() { x: real ~ normal(0, 1) }")
+            @assert chk["ok"] == true
+            Pkg.test()
+          '

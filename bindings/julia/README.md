@@ -15,14 +15,34 @@ CLI, Python, and R Bayesian workflow:
 
 ## Installation
 
-Build the Rust shared library from the repository root (or download a prebuilt release
-archive and set `ENV["NUMENOMICS_FFI_LIB"]` / `set_library_path!`):
+### From the Julia General Registry (recommended)
+
+```julia
+using Pkg
+Pkg.add("Numenomics")
+```
+
+Prebuilt `libnumenomics_ffi` binary artifacts (Linux `x86_64`/`aarch64`, macOS `aarch64`,
+and Windows `x86_64`) are downloaded automatically via `Pkg.Artifacts` when `Artifacts.toml`
+is present.
+
+### From a Git Checkout / Local Development
+
+Build the Rust shared library from the repository root (or set
+`ENV["NUMENOMICS_FFI_LIB"]` / `set_library_path!`):
 
 ```bash
 cargo build --release -p numenomics-ffi
 ```
 
-Then install or develop the Julia package:
+Library discovery order:
+1. Explicit path set via `set_library_path!(path)`
+2. Explicit dev override `ENV["NUMENOMICS_FFI_LIB"]` (if non-empty and exists)
+3. Local Cargo workspace build (`target/dist`, `target/release`, `target/debug`) when running inside a Numenomics git checkout
+4. Prebuilt `Pkg.Artifacts` binary (`numenomics_ffi` from `Artifacts.toml`)
+5. System dynamic linker fallback (`libnumenomics_ffi` / `numenomics_ffi`)
+
+Then develop or install the Julia package:
 
 ```julia
 using Pkg
@@ -82,3 +102,26 @@ cargo build --release -p numenomics-ffi
 NUMENOMICS_FFI_LIB=$PWD/target/release/libnumenomics_ffi.so \
   julia --project=bindings/julia -e 'using Pkg; Pkg.test()'
 ```
+
+## Registering a Release on the Julia General Registry
+
+Each tagged release (`vX.Y.Z`) builds standalone per-platform `numenomics-ffi-vX.Y.Z-<target>.tar.gz`
+tarballs and attaches a generated `Artifacts.toml` to the GitHub Release. To publish
+the Julia package version to the `General` registry:
+
+```bash
+# 1. Fetch the release-generated Artifacts.toml and commit it to main:
+gh release download vX.Y.Z -p Artifacts.toml -O bindings/julia/Artifacts.toml --clobber \
+  && git add bindings/julia/Artifacts.toml \
+  && git commit -m "chore(julia): update Artifacts.toml for vX.Y.Z" \
+  && git push
+```
+
+2. Trigger registration by posting a comment on that commit on GitHub:
+
+```text
+@JuliaRegistrator register subdir=bindings/julia
+```
+
+Once the General registry PR merges, `.github/workflows/TagBot.yml` automatically creates
+the subpackage tag and release notes.
