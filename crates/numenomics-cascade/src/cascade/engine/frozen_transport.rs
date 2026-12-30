@@ -28,10 +28,20 @@
 
 use core::cell::RefCell;
 use core::marker::PhantomData;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use numenomics_algo::transform::{AffineOperator, FrozenTransform};
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::simd;
+
+/// Process-wide monotonic identifier generator tying each [`FrozenTransport`] instance to
+/// [`FrozenTransportCoords`] created in its `z`-coordinates.
+static NEXT_TRANSPORT_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn alloc_transport_id() -> u64 {
+    NEXT_TRANSPORT_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 use crate::cascade::engine::OutputContract;
 use crate::cascade::engine::adaptive_walnuts::ConditionalTransport;
@@ -95,6 +105,14 @@ pub trait FrozenDiffeomorphism: Send + Sync {
     /// Coordinate dimension `d`.
     fn dim(&self) -> usize;
 
+    /// Optional per-instance identifier tying [`FrozenTransportCoords`] to this specific frozen
+    /// transport (`Some(id)` for [`FrozenTransport`]; `None` for external transforms without an
+    /// instance ID).
+    #[inline]
+    fn transport_id(&self) -> Option<u64> {
+        None
+    }
+
     /// Returns `true` iff `T(z) = z` identically (`log|det J_T(z)| = 0`).
     fn is_identity(&self) -> bool;
 
@@ -122,6 +140,7 @@ pub trait FrozenDiffeomorphism: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct TransportPipeline<S: sealed::TransportState> {
     dim: usize,
+    transport_id: u64,
     cond_gaussian: Option<ConditionalTransport>,
     funnels: Vec<SubspaceFunnel>,
     _state: PhantomData<S>,
@@ -139,6 +158,7 @@ impl TransportPipeline<Adapting> {
     pub fn new(dim: usize) -> Self {
         Self {
             dim,
+            transport_id: 0,
             cond_gaussian: None,
             funnels: Vec::new(),
             _state: PhantomData,
@@ -153,6 +173,7 @@ impl TransportPipeline<Adapting> {
     ) -> Self {
         Self {
             dim,
+            transport_id: 0,
             cond_gaussian,
             funnels,
             _state: PhantomData,
@@ -206,6 +227,7 @@ impl TransportPipeline<Adapting> {
     pub fn freeze(self) -> FrozenTransport {
         TransportPipeline {
             dim: self.dim,
+            transport_id: alloc_transport_id(),
             cond_gaussian: self.cond_gaussian,
             funnels: self.funnels,
             _state: PhantomData,
@@ -266,6 +288,13 @@ impl TransportPipeline<Frozen> {
         t.freeze()
     }
 
+    /// Unique monotonic identifier assigned when this transport was frozen.
+    #[inline]
+    #[must_use]
+    pub const fn transport_id(&self) -> u64 {
+        self.transport_id
+    }
+
     /// Borrow the frozen optional conditional transport (immutable).
     #[inline]
     pub(super) fn cond_gaussian(&self) -> Option<&ConditionalTransport> {
@@ -312,7 +341,7 @@ impl TransportPipeline<Frozen> {
         &self,
         z_chains: Vec<Vec<Vec<f64>>>,
     ) -> Option<FrozenTransportCoords> {
-        FrozenTransportCoords::from_verified_z_chains(self.dim, z_chains)
+        FrozenTransportCoords::from_verified_z_chains(self.dim, Some(self.transport_id), z_chains)
     }
 
     /// Pull original `x`-coordinate chains back into `z = T^{-1}(x)` coordinates.
@@ -358,6 +387,11 @@ impl FrozenDiffeomorphism for FrozenTransport {
     #[inline]
     fn dim(&self) -> usize {
         self.dim
+    }
+
+    #[inline]
+    fn transport_id(&self) -> Option<u64> {
+        Some(self.transport_id)
     }
 
     #[inline]
@@ -492,6 +526,7 @@ impl FrozenDiffeomorphism for FrozenTransform {
 #[derive(Clone, Debug)]
 pub struct FrozenTransportCoords {
     dim: usize,
+    transport_id: Option<u64>,
     chains: Vec<Vec<Vec<f64>>>,
 }
 
@@ -501,6 +536,14 @@ impl FrozenTransportCoords {
     #[must_use]
     pub const fn dim(&self) -> usize {
         self.dim
+    }
+
+    /// Identifier of the frozen transport instance these `z`-coordinates belong to (`None` for
+    /// external transforms without a per-instance ID).
+    #[inline]
+    #[must_use]
+    pub const fn transport_id(&self) -> Option<u64> {
+        self.transport_id
     }
 
     /// Borrow the underlying `[C][N][D]` `z`-coordinate chains.
@@ -543,12 +586,17 @@ impl FrozenTransportCoords {
         }
         Some(Self {
             dim,
+            transport_id: transport.transport_id(),
             chains: z_chains,
         })
     }
 
     /// Certify `z`-space chains already produced under a frozen transport of dimension `dim`.
-    pub(crate) fn from_verified_z_chains(dim: usize, chains: Vec<Vec<Vec<f64>>>) -> Option<Self> {
+    pub(crate) fn from_verified_z_chains(
+        dim: usize,
+        transport_id: Option<u64>,
+        chains: Vec<Vec<Vec<f64>>>,
+    ) -> Option<Self> {
         for ch in &chains {
             for z in ch {
                 if z.len() != dim || !simd::all_finite(z) {
@@ -556,7 +604,11 @@ impl FrozenTransportCoords {
                 }
             }
         }
-        Some(Self { dim, chains })
+        Some(Self {
+            dim,
+            transport_id,
+            chains,
+        })
     }
 }
 
@@ -651,14 +703,35 @@ impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism> FrozenPullbackTarget<'a, T
         FrozenTransportCoords::pull_back(self.transport, x_chains)
     }
 
+    /// Verify that `z_chains` match both the dimension and the transport instance identity of
+    /// `self` so coordinates from transport A can never be evaluated against transport B.
+    fn check_coords_match(&self, z_chains: &FrozenTransportCoords) -> Result<(), VNextError> {
+        let dim = self.dim();
+        if z_chains.dim() != dim {
+            return Err(VNextError::InvalidInput(format!(
+                "FrozenTransportCoords dim {} != FrozenPullbackTarget dim {dim}",
+                z_chains.dim()
+            )));
+        }
+        let expected_id = self.transport.transport_id();
+        if z_chains.transport_id() != expected_id {
+            return Err(VNextError::InvalidInput(format!(
+                "FrozenTransportCoords transport_id {:?} does not match FrozenPullbackTarget transport_id {:?}",
+                z_chains.transport_id(),
+                expected_id
+            )));
+        }
+        Ok(())
+    }
+
     /// Run cross-fitted 2-fold optimal Meng–Wong bridge sampling + RQMC integral estimation in
     /// frozen transport `z`-coordinates, evaluating `log p(T(z)) + log|det J_T(z)|` (exact
     /// `log Z` invariance) while pushing first and second moments back to original `x = T(z)`
     /// coordinates.
     ///
     /// # Errors
-    /// Returns [`VNextError::InvalidInput`] on coordinate dimension mismatch or contract
-    /// violation, or propagates numerical errors from
+    /// Returns [`VNextError::InvalidInput`] on coordinate dimension mismatch, mismatched transport
+    /// instance identity, or contract violation, or propagates numerical errors from
     /// [`run_cross_fit_bridge_integral_estimate_mapped`].
     pub fn run_cross_fit_bridge(
         &self,
@@ -670,13 +743,8 @@ impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism> FrozenPullbackTarget<'a, T
     where
         T: Sync,
     {
+        self.check_coords_match(z_chains)?;
         let dim = self.dim();
-        if z_chains.dim() != dim {
-            return Err(VNextError::InvalidInput(format!(
-                "FrozenTransportCoords dim {} != FrozenPullbackTarget dim {dim}",
-                z_chains.dim()
-            )));
-        }
         run_cross_fit_bridge_integral_estimate_mapped(
             self,
             z_chains.as_chains(),
@@ -697,8 +765,9 @@ impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism> FrozenPullbackTarget<'a, T
     /// transport).
     ///
     /// # Errors
-    /// Returns [`VNextError::InvalidInput`] on dimension mismatch or contract violation, or
-    /// propagates numerical errors from [`run_cross_fit_bridge_integral_estimate_mapped`].
+    /// Returns [`VNextError::InvalidInput`] on dimension mismatch, mismatched transport instance
+    /// identity, or contract violation, or propagates numerical errors from
+    /// [`run_cross_fit_bridge_integral_estimate_mapped`].
     pub fn run_cross_fit_bridge_with_moment_map<M>(
         &self,
         z_chains: &FrozenTransportCoords,
@@ -712,13 +781,7 @@ impl<'a, T: Target + ?Sized, F: FrozenDiffeomorphism> FrozenPullbackTarget<'a, T
         T: Sync,
         M: Fn(&[f64]) -> Result<(Vec<f64>, Vec<f64>), VNextError> + Sync,
     {
-        let dim = self.dim();
-        if z_chains.dim() != dim {
-            return Err(VNextError::InvalidInput(format!(
-                "FrozenTransportCoords dim {} != FrozenPullbackTarget dim {dim}",
-                z_chains.dim()
-            )));
-        }
+        self.check_coords_match(z_chains)?;
         run_cross_fit_bridge_integral_estimate_mapped(
             self,
             z_chains.as_chains(),
@@ -1049,5 +1112,77 @@ mod tests {
             .expect("valid finite 2D draws");
         assert_eq!(ok.dim(), 2);
         assert_eq!(ok.total_draws(), 1);
+        assert_eq!(ok.transport_id(), Some(tf2.transport_id()));
+    }
+
+    #[test]
+    fn frozen_transport_coords_rejects_mismatched_transport_instance() {
+        let target = FnTarget::new(
+            2,
+            |x| -0.5 * (x[0] * x[0] + x[1] * x[1]),
+            |x, g| {
+                g[0] = -x[0];
+                g[1] = -x[1];
+                -0.5 * (x[0] * x[0] + x[1] * x[1])
+            },
+        );
+        let tf_a = FrozenTransport::identity(2);
+        let tf_b = FrozenTransport::identity(2);
+        assert_ne!(
+            tf_a.transport_id(),
+            tf_b.transport_id(),
+            "independently frozen transports must receive distinct transport IDs"
+        );
+
+        let mut x_chains = Vec::with_capacity(2);
+        for c in 0..2_u32 {
+            let mut rng = Substream::new(505, PhaseDomain::Pilot, c, 0);
+            let ch: Vec<Vec<f64>> = (0..32)
+                .map(|_| vec![rng.normal_f64(), rng.normal_f64()])
+                .collect();
+            x_chains.push(ch);
+        }
+
+        let coords_a = tf_a.pull_back_chains(&x_chains).expect("coords from tf_a");
+        let pulled_a = FrozenPullbackTarget::new(&target, &tf_a);
+        let pulled_b = FrozenPullbackTarget::new(&target, &tf_b);
+
+        // Matching transport succeeds.
+        assert!(
+            pulled_a
+                .run_cross_fit_bridge(&coords_a, OutputContract::IntegralEstimate, 7, 512)
+                .is_ok()
+        );
+        // Cloned transport shares the exact same diffeomorphism identity and also succeeds.
+        let tf_a_clone = tf_a.clone();
+        let pulled_a_clone = FrozenPullbackTarget::new(&target, &tf_a_clone);
+        assert!(
+            pulled_a_clone
+                .run_cross_fit_bridge(&coords_a, OutputContract::IntegralEstimate, 7, 512)
+                .is_ok()
+        );
+        // Mismatched transport B MUST be rejected by `run_cross_fit_bridge` and
+        // `run_cross_fit_bridge_with_moment_map`.
+        let err_direct = pulled_b
+            .run_cross_fit_bridge(&coords_a, OutputContract::IntegralEstimate, 7, 512)
+            .expect_err("transport B must reject transport A's z-coords");
+        assert!(
+            matches!(err_direct, VNextError::InvalidInput(_)),
+            "expected InvalidInput, got {err_direct:?}"
+        );
+        let err_mapped = pulled_b
+            .run_cross_fit_bridge_with_moment_map(
+                &coords_a,
+                OutputContract::IntegralEstimate,
+                7,
+                512,
+                2,
+                |x| Ok((x.to_vec(), x.iter().map(|v| v * v).collect())),
+            )
+            .expect_err("transport B must reject transport A's z-coords in mapped bridge");
+        assert!(
+            matches!(err_mapped, VNextError::InvalidInput(_)),
+            "expected InvalidInput, got {err_mapped:?}"
+        );
     }
 }

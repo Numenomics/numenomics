@@ -8766,4 +8766,93 @@ mod tests {
             out.diagnostics.notes
         );
     }
+
+    #[test]
+    fn symmetry_spread_repulls_frozen_z_chains_with_exact_roundtrip() {
+        use numenomics_core::special::HALF_LN_2PI;
+
+        struct SymmetricNealFunnel10D;
+        impl Target for SymmetricNealFunnel10D {
+            fn dim(&self) -> usize {
+                10
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let v = x[0];
+                let lp_v = -HALF_LN_2PI - 3.0_f64.ln() - 0.5 * (v / 3.0).powi(2);
+                let inv_var = (-v).exp();
+                let sq: f64 = x[1..].iter().map(|xi| xi * xi).sum();
+                let lp_x = -9.0 * HALF_LN_2PI - 4.5 * v - 0.5 * sq * inv_var;
+                lp_v + lp_x
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let v = x[0];
+                let inv_var = (-v).exp();
+                let sq: f64 = x[1..].iter().map(|xi| xi * xi).sum();
+                grad[0] = -v / 9.0 - 4.5 + 0.5 * sq * inv_var;
+                for j in 1..10 {
+                    grad[j] = -x[j] * inv_var;
+                }
+                self.log_density(x)
+            }
+            fn normalization(&self) -> NormalizationProvenance {
+                NormalizationProvenance::Exact
+            }
+        }
+
+        let target = SymmetricNealFunnel10D;
+        let cfg = CascadeConfig {
+            n_chains: 4,
+            draws_per_chain: 80,
+            seed: 11,
+            parallel_chains: true,
+            enable_symmetry: true,
+            output_contract: OutputContract::IntegralEstimate,
+            ..CascadeConfig::default()
+        };
+        let budget = EvalBudget::new(u64::MAX);
+        let diag = CascadeDiagnostics {
+            dim: target.dim(),
+            output_contract: cfg.output_contract,
+            requested_draws_per_chain: cfg.draws_per_chain,
+            ..CascadeDiagnostics::default()
+        };
+        let core = run_cascade_core(&target, &cfg, &budget, None, Stopwatch::start(), diag);
+        assert!(
+            core.abstain_reason.is_none(),
+            "abstained: {:?}",
+            core.abstain_reason
+        );
+        assert!(
+            core.diagnostics.symmetry_spread,
+            "expected CoordinateSymmetry::spread to fire on symmetric 10D Neal funnel"
+        );
+        let tf = core
+            .frozen_transport
+            .as_ref()
+            .expect("expected active frozen transport on 10D Neal funnel");
+        assert!(!tf.is_identity());
+        let z_coords = core
+            .frozen_z_chains
+            .as_ref()
+            .expect("expected T^-1 re-pulled frozen_z_chains after symmetry spread");
+        assert_eq!(z_coords.transport_id(), Some(tf.transport_id()));
+        assert_eq!(z_coords.as_chains().len(), core.chains.len());
+
+        // Verify every spread x-draw matches T(z) to numerical precision.
+        let mut max_rel_err = 0.0_f64;
+        for (x_ch, z_ch) in core.chains.iter().zip(z_coords.as_chains()) {
+            assert_eq!(x_ch.len(), z_ch.len());
+            for (x, z) in x_ch.iter().zip(z_ch) {
+                let x_hat = tf.push_forward_draw(z);
+                for (&xi, &xhi) in x.iter().zip(&x_hat) {
+                    let rel = (xhi - xi).abs() / (1.0 + xi.abs());
+                    max_rel_err = max_rel_err.max(rel);
+                }
+            }
+        }
+        assert!(
+            max_rel_err < 1e-9,
+            "symmetry-spread T^-1 re-pull mismatch: max_rel_err={max_rel_err:.3e}"
+        );
+    }
 }
