@@ -2051,10 +2051,11 @@ impl BayesFactorSbcReport {
 /// `posterior_prob_m1 = sigmoid(logit(pi_1) + log_bf_10)` in all diagnostics and in
 /// `report.draws`.
 ///
-/// In sparse/low-variance regimes (`sum p_i (1 - p_i) < 5.0`), replaces invalid asymptotic
-/// normal/chi-squared tails with exact Poisson-Binomial / conditional null tails and gates
+/// In sparse/low-variance regimes (`sum p_i (1 - p_i) < 50.0` for the mean score test, or
+/// `< 25.0` for asymptotic Spiegelhalter, Cox LRT, and per-bin reliability chi-squared),
+/// replaces asymptotic tails with exact Poisson-Binomial / conditional null tails and gates
 /// unsupported asymptotic chi-squared tests out of the active Bonferroni family to preserve
-/// FWER control.
+/// finite-sample FWER control.
 ///
 /// # Errors
 /// Returns an error string if `cfg` is invalid, `draws` is empty, or any `log_z0`, `log_z1`,
@@ -2066,7 +2067,8 @@ pub fn evaluate_bayes_factor_calibration(
     draws: &[BayesFactorSimDraw],
     cfg: &BayesFactorSbcConfig,
 ) -> Result<BayesFactorSbcReport, String> {
-    const MIN_ASYMPTOTIC_VAR: f64 = 5.0;
+    const MIN_EXACT_MEAN_VAR: f64 = 50.0;
+    const MIN_ASYMPTOTIC_VAR: f64 = 25.0;
 
     validate_bf_sbc_config(cfg)?;
     if draws.is_empty() {
@@ -2160,35 +2162,39 @@ pub fn evaluate_bayes_factor_calibration(
     }
 
     let (mean_calibration_z, mean_asym_p, mean_active) = standardized_normal_test(sum_res, sum_var);
-    let mean_calibration_p = if mean_active && sum_var > 0.0 && sum_var < MIN_ASYMPTOTIC_VAR {
-        exact_poisson_binomial_two_sided_p(&probs, k_obs)
+    let exact_mean_p = if mean_active && sum_var > 0.0 && sum_var < MIN_EXACT_MEAN_VAR {
+        Some(exact_poisson_binomial_two_sided_p(&probs, k_obs))
     } else {
-        mean_asym_p
+        None
     };
+    let mean_calibration_p = exact_mean_p.unwrap_or(mean_asym_p);
 
     let (spiegelhalter_z, spiegel_asym_p, spiegelhalter_active) =
         standardized_normal_test(spiegel_num, spiegel_var);
     // Scale-invariant Berry-Esseen effective sample size `V_eff = V^3 / (sum E[|X_i|^3])^2`:
     // invariant under rescaling `w_i = 1 - 2 p_i` (so `p = 0.5 + 1e-10` still has `V_eff = N`),
-    // while flagging sparse Bernoulli regimes (`p = 2e-4, N = 500` has `V_eff ~= 0.1 < 5.0`).
+    // while flagging sparse Bernoulli regimes (`p = 2e-4, N = 500` has `V_eff ~= 0.1 < 25.0`).
     let spiegel_v_eff = if spiegel_var > 0.0 && spiegel_third > 0.0 {
         let ratio = (spiegel_var * spiegel_var.sqrt()) / spiegel_third;
         ratio * ratio
     } else {
         0.0
     };
-    let spiegelhalter_p =
-        if spiegelhalter_active && spiegel_var > 0.0 && spiegel_v_eff < MIN_ASYMPTOTIC_VAR {
-            if max_prob - min_prob <= 1e-15 {
-                // Constant p_i: Spiegelhalter's statistic is a constant multiple of `sum(M - p)`,
-                // so its exact null tail equals the exact Poisson-Binomial tail.
-                exact_poisson_binomial_two_sided_p(&probs, k_obs)
-            } else {
-                spiegelhalter_conditional_mc_p(&probs, spiegel_num.abs(), cfg.seed)
-            }
+    let constant_probs = max_prob - min_prob <= 1e-15;
+    let spiegelhalter_p = if spiegelhalter_active
+        && spiegel_var > 0.0
+        && (spiegel_v_eff < MIN_ASYMPTOTIC_VAR || (constant_probs && exact_mean_p.is_some()))
+    {
+        if constant_probs {
+            // Constant p_i: Spiegelhalter's statistic is a constant multiple of `sum(M - p)`,
+            // so its exact null tail equals the exact Poisson-Binomial tail.
+            exact_mean_p.unwrap_or_else(|| exact_poisson_binomial_two_sided_p(&probs, k_obs))
         } else {
-            spiegel_asym_p
-        };
+            spiegelhalter_conditional_mc_p(&probs, spiegel_num.abs(), cfg.seed)
+        }
+    } else {
+        spiegel_asym_p
+    };
 
     let (
         calibration_intercept,
@@ -2198,7 +2204,7 @@ pub fn evaluate_bayes_factor_calibration(
         cox_converged,
         cox_defined,
     ) = fit_cox_recalibration(&etas, &canonical_draws);
-    // Gate asymptotic chi-squared Cox LRT in low-variance regimes (`0 < sum_var < 5`),
+    // Gate asymptotic chi-squared Cox LRT in low-variance regimes (`0 < sum_var < 25`),
     // while keeping converged exact-zero-variance violations (`sum_var == 0` with `LRT > 0`) active.
     let cox_active = cox_defined
         && cox_converged
@@ -2658,7 +2664,7 @@ fn fit_cox_recalibration(
 
     // Constant-predictor edge case (e.g. identical models with log_bf == 0): slope is
     // unidentifiable, so fit the exact 1-df intercept MLE with beta fixed at 1.0.
-    if max_abs_dev <= 1e-12 {
+    if max_abs_dev <= 0.0 {
         let (alpha_hat, ll_mle) = if sum_m == 0 {
             (-40.0 - mean_eta, 0.0)
         } else if sum_m == n_draws {
@@ -2674,9 +2680,9 @@ fn fit_cox_recalibration(
         return (alpha_hat, 1.0, lrt, p_val, true, true);
     }
 
-    // Standardize `z_i = (eta_i - mean_eta) / scale` so `|z_i| <= 1` and Hessian is
-    // scale-invariant even for extreme logits (`+/-1000`).
-    let scale = max_abs_dev.max(1.0);
+    // Standardize `z_i = (eta_i - mean_eta) / max_abs_dev` so `|z_i| <= 1` and the Hessian
+    // is scale-invariant for both extreme (`+/-1000`) and tiny (`+/-1e-8`) predictors.
+    let scale = max_abs_dev;
     let zs: Vec<f64> = etas.iter().map(|&e| (e - mean_eta) / scale).collect();
     let log_lik_std = |a_std: f64, b_std: f64| -> f64 {
         let mut ll = 0.0_f64;
@@ -2802,12 +2808,22 @@ fn fit_cox_recalibration(
         ll_curr = ll_int;
     }
 
-    let beta_hat = b_std / scale;
-    let alpha_hat = a_std - beta_hat * mean_eta;
-    let finite_params = alpha_hat.is_finite() && beta_hat.is_finite() && ll_curr.is_finite();
-    if !finite_params {
+    if !(a_std.is_finite() && b_std.is_finite() && ll_curr.is_finite()) {
         return (0.0, 1.0, 0.0, 1.0, false, true);
     }
+
+    let raw_beta = b_std / scale;
+    let beta_hat = if raw_beta.is_finite() {
+        raw_beta
+    } else {
+        raw_beta.signum() * f64::MAX
+    };
+    let raw_alpha = a_std - beta_hat * mean_eta;
+    let alpha_hat = if raw_alpha.is_finite() {
+        raw_alpha
+    } else {
+        raw_alpha.signum() * f64::MAX
+    };
 
     let lrt = (2.0 * (ll_curr - ll_null)).max(0.0);
     let p_val = gamma_q(1.0, 0.5 * lrt).clamp(0.0, 1.0);
@@ -3449,5 +3465,98 @@ model pass1_and_4[G](y: real[G], z: real) {
             (report.mean_predicted_m1 - f64::midpoint(p0_expected, p1_expected)).abs() < 1e-12,
             "diagnostics must use canonical probabilities, not stale cached values"
         );
+    }
+
+    #[test]
+    fn bayes_factor_sbc_p1_exact_binomial_fwer_across_boundary_priors() {
+        // Astra R2 P1 #2 exact finite-sample FWER check across all K = 0..=500 at N = 500,
+        // alpha = 0.01, including the boundary regime p = 0.0102 (sum_var ~= 5.048).
+        const N: usize = 500;
+        let mut log_fact = Vec::with_capacity(N + 1);
+        log_fact.push(0.0_f64);
+        for k in 1..=N {
+            #[allow(clippy::cast_precision_loss)]
+            let next = log_fact[k - 1] + (k as f64).ln();
+            log_fact.push(next);
+        }
+
+        for p_prior in [0.0002_f64, 0.0102, 0.05, 0.055, 0.1, 0.25, 0.5] {
+            let cfg = BayesFactorSbcConfig {
+                n_sims: N,
+                prior_prob_m1: p_prior,
+                seed: 42,
+                alpha: 0.01,
+                n_reliability_bins: 10,
+                optimize_level: 6,
+            };
+            let ln_p = p_prior.ln();
+            let ln_q = (1.0 - p_prior).ln();
+            let mut exact_fwer = 0.0_f64;
+
+            for k in 0..=N {
+                #[allow(clippy::cast_precision_loss)]
+                let log_pmf = log_fact[N] - log_fact[k] - log_fact[N - k]
+                    + (k as f64) * ln_p
+                    + ((N - k) as f64) * ln_q;
+                let pmf = log_pmf.exp();
+                if pmf < 1e-15 {
+                    continue;
+                }
+                let draws: Vec<BayesFactorSimDraw> = (0..N)
+                    .map(|i| BayesFactorSimDraw::from_log_z(i < k, 0.0, 0.0, p_prior))
+                    .collect();
+                let rep = evaluate_bayes_factor_calibration("same_0", "same_1", &draws, &cfg)
+                    .expect("constant-p evaluation");
+                if !rep.passed {
+                    exact_fwer += pmf;
+                }
+            }
+
+            assert!(
+                exact_fwer <= 0.01,
+                "exact binomial FWER exceeded alpha=0.01 at p={p_prior}: {exact_fwer:.6}"
+            );
+        }
+    }
+
+    #[test]
+    fn bayes_factor_sbc_p2_scale_invariant_cox_recalibration_on_tiny_logits() {
+        // Astra R2 P2 #3 counterexample: tiny non-constant logits [-1e-8, -1e-8, 1e-8, 1e-8]
+        // with completely separable labels [0, 0, 1, 1] -> true LRT = 8 ln 2 ~= 5.545177.
+        let expected_lrt = 8.0 * LN_2;
+        let cfg = BayesFactorSbcConfig {
+            n_sims: 4,
+            prior_prob_m1: 0.5,
+            alpha: 0.01,
+            ..BayesFactorSbcConfig::default()
+        };
+
+        for scale in [1e-8_f64, 1e-310_f64] {
+            let draws = vec![
+                BayesFactorSimDraw::from_log_bf(false, -scale, 0.5),
+                BayesFactorSimDraw::from_log_bf(false, -scale, 0.5),
+                BayesFactorSimDraw::from_log_bf(true, scale, 0.5),
+                BayesFactorSimDraw::from_log_bf(true, scale, 0.5),
+            ];
+            let report = evaluate_bayes_factor_calibration("m0", "m1", &draws, &cfg)
+                .expect("tiny-logit Cox recalibration");
+            assert!(
+                report.cox_converged,
+                "scale={scale:e}: Cox should converge:\n{}",
+                report.to_text()
+            );
+            assert!(
+                (report.cox_lrt_stat - expected_lrt).abs() < 1e-3,
+                "scale={scale:e}: expected LRT ~= {expected_lrt:.6}, got {}:\n{}",
+                report.cox_lrt_stat,
+                report.to_text()
+            );
+            assert!(
+                report.calibration_intercept.is_finite() && report.calibration_slope.is_finite(),
+                "scale={scale:e}: mapped (alpha, beta) must stay finite: ({}, {})",
+                report.calibration_intercept,
+                report.calibration_slope
+            );
+        }
     }
 }
