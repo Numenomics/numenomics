@@ -1525,6 +1525,52 @@ fn issue_320_dekker_df_probe_shares_exact_wgsl_defs_and_fails_closed_on_lost_lo(
     ));
 }
 
+#[test]
+fn issue_320_dekker_df_probe_validates_buffer_binding_and_workgroup_limits() {
+    use numenomics_gpu::device::{GpuError, VulkanDeviceLimits};
+    use numenomics_gpu::vnext_soa::validate_dekker_df_probe_limits;
+
+    let default_limits = VulkanDeviceLimits::wgpu_default();
+    assert_eq!(
+        validate_dekker_df_probe_limits(64, default_limits),
+        Ok((64 * 32, 64 * 8, 1))
+    );
+    assert!(matches!(
+        validate_dekker_df_probe_limits(0, default_limits),
+        Err(GpuError::InvalidLaunchShape(_))
+    ));
+    let tight_buf = VulkanDeviceLimits {
+        max_buffer_size: 1024,
+        max_storage_buffer_binding_size: 4096,
+        max_compute_workgroups_per_dimension: 65_535,
+    };
+    let buf_err = validate_dekker_df_probe_limits(33, tight_buf).unwrap_err();
+    assert!(
+        matches!(buf_err, GpuError::InvalidLaunchShape(ref msg) if msg.contains("max_buffer_size")),
+        "expected max_buffer_size error, got: {buf_err:?}"
+    );
+    let tight_binding = VulkanDeviceLimits {
+        max_buffer_size: 4096,
+        max_storage_buffer_binding_size: 1024,
+        max_compute_workgroups_per_dimension: 65_535,
+    };
+    let bind_err = validate_dekker_df_probe_limits(33, tight_binding).unwrap_err();
+    assert!(
+        matches!(bind_err, GpuError::InvalidLaunchShape(ref msg) if msg.contains("max_storage_buffer_binding_size")),
+        "expected max_storage_buffer_binding_size error, got: {bind_err:?}"
+    );
+    let tight_wg = VulkanDeviceLimits {
+        max_buffer_size: 256 * 1024 * 1024,
+        max_storage_buffer_binding_size: 128 * 1024 * 1024,
+        max_compute_workgroups_per_dimension: 2,
+    };
+    let wg_err = validate_dekker_df_probe_limits(129, tight_wg).unwrap_err();
+    assert!(
+        matches!(wg_err, GpuError::InvalidLaunchShape(ref msg) if msg.contains("max_compute_workgroups_per_dimension")),
+        "expected workgroup limit error, got: {wg_err:?}"
+    );
+}
+
 #[cfg(feature = "vulkan")]
 #[test]
 fn issue_320_wgsl_dekker_df_shader_probe_on_all_available_adapters() {

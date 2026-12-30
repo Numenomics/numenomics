@@ -2334,6 +2334,67 @@ pub fn evaluate_dekker_df_probe_outputs(
     }
 }
 
+/// Validate Dekker DF probe case count, workgroup count, and input/output buffer byte sizes
+/// against [`crate::device::VulkanDeviceLimits`].
+///
+/// Returns `(in_bytes, out_bytes, workgroups)` where each [`DfProbeCase`] occupies 32 bytes
+/// and each output `vec2<f32>` occupies 8 bytes.
+///
+/// # Errors
+/// Returns [`GpuError::InvalidLaunchShape`] or [`GpuError::LaunchDimensionOverflow`] if
+/// `n_cases == 0`, overflows `u32`/`u64`, or exceeds `max_buffer_size`,
+/// `max_storage_buffer_binding_size`, or `max_compute_workgroups_per_dimension`.
+pub fn validate_dekker_df_probe_limits(
+    n_cases: usize,
+    limits: crate::device::VulkanDeviceLimits,
+) -> Result<(u64, u64, u32), GpuError> {
+    if n_cases == 0 {
+        return Err(GpuError::InvalidLaunchShape(
+            "Dekker DF probe requires at least one test case".to_owned(),
+        ));
+    }
+    let n_u32 = u32::try_from(n_cases).map_err(|_| GpuError::LaunchDimensionOverflow {
+        detail: format!("probe case count {n_cases} exceeds u32::MAX"),
+    })?;
+    let workgroups = n_u32.div_ceil(64);
+    if workgroups > limits.max_compute_workgroups_per_dimension {
+        return Err(GpuError::InvalidLaunchShape(format!(
+            "probe workgroup count {workgroups} exceeds max_compute_workgroups_per_dimension ({})",
+            limits.max_compute_workgroups_per_dimension
+        )));
+    }
+    let in_bytes = u64::from(n_u32).checked_mul(32).ok_or_else(|| {
+        GpuError::InvalidLaunchShape("probe input buffer byte size overflows u64".to_owned())
+    })?;
+    let out_bytes = u64::from(n_u32).checked_mul(8).ok_or_else(|| {
+        GpuError::InvalidLaunchShape("probe output buffer byte size overflows u64".to_owned())
+    })?;
+    let max_binding = limits.max_storage_buffer_binding_size;
+    if in_bytes > limits.max_buffer_size {
+        return Err(GpuError::InvalidLaunchShape(format!(
+            "probe input buffer size {in_bytes} bytes ({n_u32} cases x 32B) exceeds max_buffer_size ({} bytes)",
+            limits.max_buffer_size
+        )));
+    }
+    if in_bytes > max_binding {
+        return Err(GpuError::InvalidLaunchShape(format!(
+            "probe input buffer size {in_bytes} bytes ({n_u32} cases x 32B) exceeds max_storage_buffer_binding_size ({max_binding} bytes)"
+        )));
+    }
+    if out_bytes > limits.max_buffer_size {
+        return Err(GpuError::InvalidLaunchShape(format!(
+            "probe output buffer size {out_bytes} bytes ({n_u32} cases x 8B) exceeds max_buffer_size ({} bytes)",
+            limits.max_buffer_size
+        )));
+    }
+    if out_bytes > max_binding {
+        return Err(GpuError::InvalidLaunchShape(format!(
+            "probe output buffer size {out_bytes} bytes ({n_u32} cases x 8B) exceeds max_storage_buffer_binding_size ({max_binding} bytes)"
+        )));
+    }
+    Ok((in_bytes, out_bytes, workgroups))
+}
+
 #[cfg(feature = "vulkan")]
 fn pack_dekker_df_probe_cases(cases: &[DfProbeCase]) -> Vec<u32> {
     let mut packed = Vec::with_capacity(cases.len() * 8);
@@ -2355,9 +2416,15 @@ fn pack_dekker_df_probe_cases(cases: &[DfProbeCase]) -> Vec<u32> {
 /// Run [`DEKKER_DF_PROBE_WGSL`] with custom runtime storage-buffer `cases` on an arbitrary
 /// `wgpu::Device` + `wgpu::Queue` and evaluate the readback against the Rust CPU reference.
 ///
+/// Wraps shader compilation, compute pipeline creation, bind-group layout/creation, buffer
+/// allocation, command encoding, and queue submission in `wgpu` `Validation`, `OutOfMemory`,
+/// and `Internal` error scopes so device errors are returned cleanly as [`GpuError`] rather
+/// than panicking via `wgpu`'s default uncaptured error handler.
+///
 /// # Errors
-/// Returns [`GpuError::InvalidLaunchShape`] if `cases` is empty or exceeds device limits, or
-/// [`GpuError::VulkanComputeError`] on readback failure.
+/// Returns [`GpuError::InvalidLaunchShape`] or [`GpuError::LaunchDimensionOverflow`] if `cases`
+/// is empty or exceeds device buffer, binding, or workgroup limits, or
+/// [`GpuError::VulkanComputeError`] on shader/pipeline/encode/readback failure.
 #[cfg(feature = "vulkan")]
 pub fn probe_wgsl_dekker_df_precision_cases_on_device(
     device: &wgpu::Device,
@@ -2366,93 +2433,85 @@ pub fn probe_wgsl_dekker_df_precision_cases_on_device(
     backend: impl Into<String>,
     cases: &[DfProbeCase],
 ) -> Result<DfProbeReport, GpuError> {
-    if cases.is_empty() {
-        return Err(GpuError::InvalidLaunchShape(
-            "Dekker DF probe requires at least one test case".to_owned(),
-        ));
-    }
-    let n_u32 = u32::try_from(cases.len()).map_err(|_| GpuError::LaunchDimensionOverflow {
-        detail: format!("probe case count {} exceeds u32::MAX", cases.len()),
-    })?;
-    let workgroups = n_u32.div_ceil(64);
-    let limits = device.limits();
-    if workgroups > limits.max_compute_workgroups_per_dimension {
-        return Err(GpuError::InvalidLaunchShape(format!(
-            "probe workgroup count {workgroups} exceeds limit {}",
-            limits.max_compute_workgroups_per_dimension
-        )));
-    }
-
+    let device_limits = crate::device::VulkanDeviceLimits::from(&device.limits());
+    let (in_bytes, out_bytes, workgroups) =
+        validate_dekker_df_probe_limits(cases.len(), device_limits)?;
     let packed_cases = pack_dekker_df_probe_cases(cases);
-    let in_bytes = u64::try_from(packed_cases.len().saturating_mul(4)).map_err(|_| {
-        GpuError::InvalidLaunchShape("probe input byte size overflows u64".to_owned())
-    })?;
-    let out_bytes = u64::try_from(cases.len().saturating_mul(8)).map_err(|_| {
-        GpuError::InvalidLaunchShape("probe output byte size overflows u64".to_owned())
-    })?;
 
-    let (pipeline, bind_group_layout) = crate::device::vulkan::compile_pipeline(
+    let (pipeline, bind_group_layout) = crate::device::vulkan::try_compile_pipeline(
         device,
         "vnext-dekker-df-probe-shader",
         "vnext-dekker-df-probe-pipeline",
         DEKKER_DF_PROBE_WGSL,
         "dekker_df_probe",
-    );
+    )?;
 
-    let cases_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("vnext-dekker-df-probe-cases"),
-        size: in_bytes,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("vnext-dekker-df-probe-out"),
-        size: out_bytes,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("vnext-dekker-df-probe-staging"),
-        size: out_bytes,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    queue.write_buffer(
-        &cases_buf,
-        0,
-        crate::device::vulkan::u32_slice_as_ne_bytes(&packed_cases),
-    );
-
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("vnext-dekker-df-probe-bg"),
-        layout: &bind_group_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: cases_buf.as_entire_binding(),
+    let (cases_buf, out_buf, staging_buf, bind_group) =
+        crate::device::vulkan::with_wgpu_error_scopes(
+            device,
+            "vnext-dekker-df-probe-setup",
+            || {
+                let cases_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("vnext-dekker-df-probe-cases"),
+                    size: in_bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("vnext-dekker-df-probe-out"),
+                    size: out_bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("vnext-dekker-df-probe-staging"),
+                    size: out_bytes,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("vnext-dekker-df-probe-bg"),
+                    layout: &bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: cases_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: out_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+                (cases_buf, out_buf, staging_buf, bind_group)
             },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: out_buf.as_entire_binding(),
-            },
-        ],
-    });
+        )?;
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("vnext-dekker-df-probe-encoder"),
-    });
-    {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("vnext-dekker-df-probe-pass"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups(workgroups, 1, 1);
-    }
-    encoder.copy_buffer_to_buffer(&out_buf, 0, &staging_buf, 0, out_bytes);
-    queue.submit(Some(encoder.finish()));
+    crate::device::vulkan::with_wgpu_error_scopes(
+        device,
+        "vnext-dekker-df-probe-dispatch",
+        || {
+            queue.write_buffer(
+                &cases_buf,
+                0,
+                crate::device::vulkan::u32_slice_as_ne_bytes(&packed_cases),
+            );
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vnext-dekker-df-probe-encoder"),
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("vnext-dekker-df-probe-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(workgroups, 1, 1);
+            }
+            encoder.copy_buffer_to_buffer(&out_buf, 0, &staging_buf, 0, out_bytes);
+            queue.submit(Some(encoder.finish()));
+        },
+    )?;
 
     let gpu_outputs =
         crate::device::vulkan::readback_staging_buffer(device, &staging_buf, out_bytes, |raw| {
@@ -2529,7 +2588,7 @@ pub fn probe_all_vulkan_adapters_dekker_df_precision() -> Result<Vec<DfProbeRepo
 #[cfg(feature = "vulkan")]
 #[must_use]
 pub fn default_vulkan_dekker_df_probe_report() -> Option<DfProbeReport> {
-    get_or_init_vulkan_soa_runtime().map(|rt| rt.dekker_df_probe().clone())
+    get_or_init_vulkan_soa_runtime().map(VulkanSoaRuntime::dekker_df_probe)
 }
 
 #[cfg(feature = "vulkan")]
@@ -3003,24 +3062,40 @@ struct VulkanSoaRuntime {
     chees_hmc: std::sync::OnceLock<VulkanCheesHmcKernel>,
     smc: std::sync::OnceLock<VulkanSmcKernel>,
     block_csir: std::sync::OnceLock<VulkanBlockCsirKernel>,
+    /// Caches only definitive `Ok(DfProbeReport)` outcomes (either pass or deterministic
+    /// adapter precision failure). Transient execution/OOM/timeout errors fail closed for the
+    /// current call without poisoning `df_probe` permanently.
     df_probe: std::sync::OnceLock<DfProbeReport>,
+    df_probe_init_lock: std::sync::Mutex<()>,
 }
 
 #[cfg(feature = "vulkan")]
 impl VulkanSoaRuntime {
-    fn dekker_df_probe(&self) -> &DfProbeReport {
-        self.df_probe
-            .get_or_init(|| match probe_wgsl_dekker_df_precision(&self.ctx) {
-                Ok(report) => report,
-                Err(err) => {
-                    let info = self.ctx.adapter_info();
-                    DfProbeReport::probe_execution_failed(
-                        info.name.clone(),
-                        format!("Vulkan ({}, {})", info.device_type, info.driver),
-                        format!("WGSL Dekker DF probe execution failed: {err}"),
-                    )
-                }
-            })
+    fn dekker_df_probe(&self) -> DfProbeReport {
+        if let Some(cached) = self.df_probe.get() {
+            return cached.clone();
+        }
+        let _init_guard = self
+            .df_probe_init_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = self.df_probe.get() {
+            return cached.clone();
+        }
+        match probe_wgsl_dekker_df_precision(&self.ctx) {
+            Ok(report) => {
+                let _ = self.df_probe.set(report.clone());
+                report
+            }
+            Err(err) => {
+                let info = self.ctx.adapter_info();
+                DfProbeReport::probe_execution_failed(
+                    info.name.clone(),
+                    format!("Vulkan ({}, {})", info.device_type, info.driver),
+                    format!("WGSL Dekker DF probe execution failed: {err}"),
+                )
+            }
+        }
     }
 
     fn chees_hmc(&self) -> &VulkanCheesHmcKernel {
@@ -3110,6 +3185,7 @@ fn get_or_init_vulkan_soa_runtime() -> Option<&'static VulkanSoaRuntime> {
                 smc: std::sync::OnceLock::new(),
                 block_csir: std::sync::OnceLock::new(),
                 df_probe: std::sync::OnceLock::new(),
+                df_probe_init_lock: std::sync::Mutex::new(()),
             })
         })
         .as_ref()

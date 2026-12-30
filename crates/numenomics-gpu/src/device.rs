@@ -850,6 +850,7 @@ pub mod vulkan {
     use std::pin::pin;
     use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
     use std::task::{Context, Poll, Wake, Waker};
+    use std::time::{Duration, Instant};
 
     use numenomics_core::plan::ExecutionDevice;
     use serde::{Deserialize, Serialize};
@@ -1394,10 +1395,66 @@ fn coalesced_row_reduce_f64_wg256(@builtin(global_invocation_id) gid: vec3<u32>)
         })
     }
 
+    /// Default wall-clock cap for staging buffer GPU readback polling.
+    const STAGING_READBACK_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// RAII guard guaranteeing `buf.unmap()` runs on every exit path (normal return, poll/map
+    /// error, timeout, `get_mapped_range` error, or decoder unwind) once any `BufferView` has
+    /// been dropped, so pooled staging buffers are never left mapped on error.
+    struct StagingUnmapGuard<'a> {
+        buf: &'a wgpu::Buffer,
+    }
+
+    impl Drop for StagingUnmapGuard<'_> {
+        fn drop(&mut self) {
+            self.buf.unmap();
+        }
+    }
+
+    /// Execute `f` inside nested `Internal`, `OutOfMemory`, and `Validation` `wgpu` error scopes,
+    /// popping all three in LIFO order via [`block_on_std`] and converting any captured device
+    /// error into [`GpuError::VulkanComputeError`] rather than panicking via `wgpu`'s default
+    /// uncaptured error handler.
+    pub(crate) fn with_wgpu_error_scopes<T>(
+        device: &wgpu::Device,
+        stage: &str,
+        f: impl FnOnce() -> T,
+    ) -> Result<T, GpuError> {
+        let internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let value = f();
+        let val_err = block_on_std(validation_scope.pop());
+        let oom_err = block_on_std(oom_scope.pop());
+        let int_err = block_on_std(internal_scope.pop());
+        if let Some(err) = val_err.or(oom_err).or(int_err) {
+            return Err(GpuError::VulkanComputeError {
+                message: format!("{stage}: {err}"),
+            });
+        }
+        Ok(value)
+    }
+
     pub(crate) fn readback_staging_buffer<T>(
         device: &wgpu::Device,
         staging_buf: &wgpu::Buffer,
         byte_len: u64,
+        decode: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T, GpuError> {
+        readback_staging_buffer_with_timeout(
+            device,
+            staging_buf,
+            byte_len,
+            STAGING_READBACK_TIMEOUT,
+            decode,
+        )
+    }
+
+    pub(crate) fn readback_staging_buffer_with_timeout<T>(
+        device: &wgpu::Device,
+        staging_buf: &wgpu::Buffer,
+        byte_len: u64,
+        timeout: Duration,
         decode: impl FnOnce(&[u8]) -> T,
     ) -> Result<T, GpuError> {
         let slice = staging_buf.slice(..byte_len);
@@ -1413,39 +1470,69 @@ fn coalesced_row_reduce_f64_wg256(@builtin(global_invocation_id) gid: vec3<u32>)
                 cvar.notify_one();
             }
         });
+        // Constructed immediately after `map_async` and strictly before any `BufferView`,
+        // so Rust's LIFO drop order always drops `view` before calling `staging_buf.unmap()`.
+        let unmap_guard = StagingUnmapGuard { buf: staging_buf };
 
         let (lock, cvar) = &*state;
+        let deadline = Instant::now() + timeout;
         let status = {
-            let mut completed = None;
-            // Drive device polling until our callback fires. Under concurrent submissions on a
-            // shared `wgpu::Device`, another thread's `device.poll` may have already dequeued our
-            // callback and still be executing it when our `poll` returns `QueueEmpty`, so wait
-            // briefly on the condvar before re-polling.
-            for _ in 0..200 {
-                device
-                    .poll(wgpu::PollType::wait_indefinitely())
-                    .map_err(|e| GpuError::VulkanComputeError {
-                        message: format!("device poll failed: {e}"),
+            let completed = loop {
+                {
+                    let mut guard = lock.lock().map_err(|_| GpuError::VulkanComputeError {
+                        message: "staging buffer callback lock poisoned".to_owned(),
                     })?;
+                    if let Some(res) = guard.take() {
+                        break Some(res);
+                    }
+                }
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    let _ = device.poll(wgpu::PollType::Poll);
+                    let mut guard = lock.lock().map_err(|_| GpuError::VulkanComputeError {
+                        message: "staging buffer callback lock poisoned".to_owned(),
+                    })?;
+                    break guard.take();
+                };
+                let poll_slice = remaining.min(Duration::from_millis(50));
+                match device.poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(poll_slice),
+                }) {
+                    Ok(_) | Err(wgpu::PollError::Timeout) => {}
+                    Err(e) => {
+                        return Err(GpuError::VulkanComputeError {
+                            message: format!("device poll failed: {e}"),
+                        });
+                    }
+                }
                 let mut guard = lock.lock().map_err(|_| GpuError::VulkanComputeError {
                     message: "staging buffer callback lock poisoned".to_owned(),
                 })?;
                 if let Some(res) = guard.take() {
-                    completed = Some(res);
-                    break;
+                    break Some(res);
                 }
-                let (mut waited, _) = cvar
-                    .wait_timeout(guard, std::time::Duration::from_millis(5))
-                    .map_err(|_| GpuError::VulkanComputeError {
-                        message: "staging buffer callback lock poisoned".to_owned(),
+                // Under concurrent submissions on a shared `wgpu::Device`, another thread's
+                // `device.poll` may have dequeued our callback and still be invoking it; wait
+                // briefly on the condvar within the remaining wall-clock budget.
+                let wait_slice = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(5));
+                if !wait_slice.is_zero() {
+                    let (mut waited, _) = cvar.wait_timeout(guard, wait_slice).map_err(|_| {
+                        GpuError::VulkanComputeError {
+                            message: "staging buffer callback lock poisoned".to_owned(),
+                        }
                     })?;
-                if let Some(res) = waited.take() {
-                    completed = Some(res);
-                    break;
+                    if let Some(res) = waited.take() {
+                        break Some(res);
+                    }
                 }
-            }
+            };
             completed.ok_or_else(|| GpuError::VulkanComputeError {
-                message: "staging buffer map callback did not complete".to_owned(),
+                message: format!(
+                    "staging buffer map callback did not complete within {} ms",
+                    timeout.as_millis()
+                ),
             })?
         };
         status.map_err(|e| GpuError::VulkanComputeError {
@@ -1460,8 +1547,36 @@ fn coalesced_row_reduce_f64_wg256(@builtin(global_invocation_id) gid: vec3<u32>)
                 })?;
             decode(&view)
         };
-        staging_buf.unmap();
+        drop(unmap_guard);
         Ok(decoded)
+    }
+
+    pub(crate) fn try_compile_pipeline(
+        device: &wgpu::Device,
+        shader_label: &str,
+        pipeline_label: &str,
+        shader_src: &str,
+        entry_point: &str,
+    ) -> Result<(wgpu::ComputePipeline, wgpu::BindGroupLayout), GpuError> {
+        let shader = with_wgpu_error_scopes(device, shader_label, || {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(shader_label),
+                source: wgpu::ShaderSource::Wgsl(shader_src.into()),
+            })
+        })?;
+        let pipeline = with_wgpu_error_scopes(device, pipeline_label, || {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(pipeline_label),
+                layout: None,
+                module: &shader,
+                entry_point: Some(entry_point),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            })
+        })?;
+        let layout =
+            with_wgpu_error_scopes(device, pipeline_label, || pipeline.get_bind_group_layout(0))?;
+        Ok((pipeline, layout))
     }
 
     pub(crate) fn compile_pipeline(
@@ -2527,6 +2642,100 @@ fn coalesced_row_reduce_f64_wg256(@builtin(global_invocation_id) gid: vec3<u32>)
                 .expect("should pick discrete SHADER_F64 GPU");
             assert_eq!(best_f64.adapter_index, 1);
             assert!(select_preferred_vulkan_adapter_any_precision(&[]).is_none());
+        }
+
+        #[test]
+        fn try_compile_pipeline_captures_invalid_wgsl_without_panicking() {
+            let Ok(ctx) = get_or_init_default_vulkan_context() else {
+                return;
+            };
+            let err = try_compile_pipeline(
+                ctx.device(),
+                "invalid-wgsl-test",
+                "invalid-wgsl-pipeline",
+                "fn broken_shader( { not valid wgsl",
+                "broken_shader",
+            )
+            .expect_err("invalid WGSL must return VulkanComputeError inside error scopes");
+            assert!(
+                matches!(err, GpuError::VulkanComputeError { ref message } if message.contains("invalid-wgsl-test")),
+                "expected scoped VulkanComputeError for invalid WGSL, got: {err:?}"
+            );
+
+            // Missing entry point in otherwise valid WGSL must also be captured cleanly before
+            // `get_bind_group_layout` is ever called.
+            let missing_ep_err = try_compile_pipeline(
+                ctx.device(),
+                "missing-ep-shader",
+                "missing-ep-pipeline",
+                "@compute @workgroup_size(1) fn real_entry() {}",
+                "nonexistent_entry",
+            )
+            .expect_err("missing entry point must return VulkanComputeError inside error scopes");
+            assert!(
+                matches!(missing_ep_err, GpuError::VulkanComputeError { ref message } if message.contains("missing-ep-pipeline")),
+                "expected scoped VulkanComputeError for missing entry point, got: {missing_ep_err:?}"
+            );
+        }
+
+        #[test]
+        fn readback_staging_buffer_unmaps_on_decoder_panic_and_remains_reusable() {
+            let Ok(ctx) = get_or_init_default_vulkan_context() else {
+                return;
+            };
+            let device = ctx.device();
+            let queue = ctx.queue();
+            let payload_a: [u32; 4] = [0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00];
+            let payload_b: [u32; 4] = [1, 2, 3, 4];
+            let byte_len = 16_u64;
+
+            let src_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("unmap-guard-test-src"),
+                size: byte_len,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("unmap-guard-test-staging"),
+                size: byte_len,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+
+            // 1. Copy payload_a and deliberately panic inside `decode`: StagingUnmapGuard must
+            //    drop `view` first and then call `staging_buf.unmap()`.
+            queue.write_buffer(&src_buf, 0, u32_slice_as_ne_bytes(&payload_a));
+            let mut enc1 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("unmap-guard-enc-1"),
+            });
+            enc1.copy_buffer_to_buffer(&src_buf, 0, &staging_buf, 0, byte_len);
+            queue.submit(Some(enc1.finish()));
+
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = readback_staging_buffer(device, &staging_buf, byte_len, |_bytes| {
+                    panic!("simulated decoder panic");
+                });
+            }));
+            assert!(panicked.is_err(), "decoder panic must propagate");
+
+            // 2. Immediately reuse the SAME staging buffer without manual unmap: must succeed
+            //    and read back payload_b cleanly (proving the buffer was unmapped on unwind).
+            queue.write_buffer(&src_buf, 0, u32_slice_as_ne_bytes(&payload_b));
+            let mut enc2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("unmap-guard-enc-2"),
+            });
+            enc2.copy_buffer_to_buffer(&src_buf, 0, &staging_buf, 0, byte_len);
+            queue.submit(Some(enc2.finish()));
+
+            let read_back = readback_staging_buffer(device, &staging_buf, byte_len, |raw| {
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&chunk| u32::from_ne_bytes(chunk))
+                    .collect::<Vec<_>>()
+            })
+            .expect("reused staging buffer must read back cleanly after prior decoder panic");
+            assert_eq!(read_back, payload_b);
         }
     }
 }
