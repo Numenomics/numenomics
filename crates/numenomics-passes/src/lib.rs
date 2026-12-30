@@ -43,9 +43,9 @@ pub use logquad_nc::{
 };
 pub use non_center::{NonCenterRewrite, non_center_one, non_center_one_with_reserved};
 pub use numenomics_cert::{
-    CertError, CertWitness, DenseGpWitness, DynamicBlockLinearTermWitness, DynamicBlockObsWitness,
-    DynamicBlockTermAccess, DynamicBlockVarWitness, DynamicBlockWitness, FpRewriteRule,
-    FpRewriteSite, FpStabilizeWitness, HmmMarginalWitness, KERNEL_DENSE_GP_MARGINAL,
+    CertError, CertWitness, DenseGpWitness, DynamicBlockLinearTermWitness, DynamicBlockMarkovPrior,
+    DynamicBlockObsWitness, DynamicBlockTermAccess, DynamicBlockVarWitness, DynamicBlockWitness,
+    FpRewriteRule, FpRewriteSite, FpStabilizeWitness, HmmMarginalWitness, KERNEL_DENSE_GP_MARGINAL,
     KERNEL_DENSE_GP_MATHERON, KERNEL_DYNAMIC_BLOCK_MARGINAL, KERNEL_DYNAMIC_BLOCK_RECONSTRUCT,
     KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR, KERNEL_LOGQUAD_MULTI_OBS_COND_PREC,
     KERNEL_LOGQUAD_MULTI_OBS_MARGINAL, LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness,

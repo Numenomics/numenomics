@@ -1622,6 +1622,7 @@ fn verify_dynamic_block_wrapper_matches_cert(
             || v.prior_mean != wv.prior_mean
             || v.prior_sd != wv.prior_sd
             || v.is_non_centered != wv.is_non_centered
+            || v.markov_prior != wv.markov_prior
         {
             return Err(CertError::InvalidDynamicBlock(format!(
                 "DynamicBlockElimination var `{}` diverges from certified witness",
@@ -1652,6 +1653,7 @@ fn verify_dynamic_block_wrapper_matches_cert(
             || o.obs_var_name != obs_var_name
             || o.obs_sd != wo.obs_sd
             || o.offset != wo.offset
+            || o.missing_mask != wo.missing_mask
             || o.terms.len() != wo.terms.len()
         {
             return Err(CertError::InvalidDynamicBlock(format!(

@@ -16,6 +16,8 @@
 #![allow(
     clippy::cast_lossless,
     clippy::cast_precision_loss,
+    clippy::many_single_char_names,
+    clippy::too_many_arguments,
     clippy::too_many_lines
 )]
 
@@ -1008,7 +1010,7 @@ fn dynamic_block_unified_cost_gate_declines_slow_variants_with_refused_decisions
     let reg = ModuleRegistry::new();
 
     // All regression shapes that must decline with explicit `DecisionStatus::Refused`:
-    // 1. Dense mixed-effects `a + dot(X[i], beta) + u[g[i]]` (both dynamic K and static K=50)
+    // 1. Dense mixed-effects `a + dot(X[i], beta) + u[g[i]]` (both dynamic K and static K=200 > 128)
     // 2. `gdsem + b*t[i]` (dynamic Obs and static Obs=500)
     // 3. `paired v[h[i]] - v[h2[i]]` (repeated latent variable in same row)
     // 4. `gdsem` with two maps `exp(es[g[i]] + eh[h[i]])`
@@ -1069,10 +1071,10 @@ model mixed_matvec_dynamic_k[K, J, Obs](
 ",
         ),
         (
-            "mixed_matvec_static_k50",
+            "mixed_matvec_static_k200",
             r"
-module cost.mixed_matvec_static_k50
-model mixed_matvec_static_k50[K = 50, J, Obs](
+module cost.mixed_matvec_static_k200
+model mixed_matvec_static_k200[K = 200, J, Obs](
     X: real[Obs, K],
     g: index[J][Obs],
     y: real[Obs],
@@ -1204,4 +1206,1043 @@ model gdsem_two_sd_maps[G1, G2, Obs](
             "{name}: must record explicit Pass 4 Refused decision for DynamicBlock cost gate"
         );
     }
+}
+
+/// Independent pure-Rust dense Cholesky factorization of symmetric positive-definite `a`
+/// (`n x n` row-major) into lower-triangular `L` (`n x n` row-major).
+fn dense_cholesky(n: usize, a: &[f64]) -> Vec<f64> {
+    let mut l = vec![0.0_f64; n * n];
+    for i in 0..n {
+        for j in 0..=i {
+            let mut sum = a[i * n + j];
+            for k in 0..j {
+                sum -= l[i * n + k] * l[j * n + k];
+            }
+            if i == j {
+                assert!(sum > 0.0, "non-SPD matrix at diag {i}: {sum}");
+                l[i * n + j] = sum.sqrt();
+            } else {
+                l[i * n + j] = sum / l[j * n + j];
+            }
+        }
+    }
+    l
+}
+
+/// Solve `L y = b` then `L^T x = y` for lower-triangular `L` (`n x n` row-major).
+fn dense_cholesky_solve(n: usize, l: &[f64], b: &[f64]) -> Vec<f64> {
+    let mut y = vec![0.0_f64; n];
+    for i in 0..n {
+        let mut s = b[i];
+        for k in 0..i {
+            s -= l[i * n + k] * y[k];
+        }
+        y[i] = s / l[i * n + i];
+    }
+    let mut x = vec![0.0_f64; n];
+    for i in (0..n).rev() {
+        let mut s = y[i];
+        for k in (i + 1)..n {
+            s -= l[k * n + i] * x[k];
+        }
+        x[i] = s / l[i * n + i];
+    }
+    x
+}
+
+/// Independent analytic Gaussian marginal log-likelihood and exact conditional posterior
+/// `(mean, cov)` for `x ~ N(0, diag(tau^2))`, `y | x ~ N(intercept + X * (s * x), sigma^2 I)`:
+///
+/// `y ~ N(intercept, Sigma)` with `Sigma = sigma^2 I_N + X diag((s * tau)^2) X^T`.
+fn analytic_matvec_marginal_and_posterior(
+    n: usize,
+    p: usize,
+    x_row_major: &[f64],
+    y: &[f64],
+    intercept: f64,
+    sigma: f64,
+    scales: &[f64],
+    prior_sd: &[f64],
+) -> (f64, Vec<f64>, Vec<f64>) {
+    let half_ln_2pi = 0.5 * (2.0 * std::f64::consts::PI).ln();
+    // 1. Exact marginal log p(y | theta) via N x N covariance Sigma.
+    let mut cov_y = vec![0.0_f64; n * n];
+    for i in 0..n {
+        cov_y[i * n + i] = sigma * sigma;
+        for j in 0..=i {
+            let mut dot = 0.0;
+            for k in 0..p {
+                let d_k = scales[k] * prior_sd[k];
+                dot += x_row_major[i * p + k] * (d_k * d_k) * x_row_major[j * p + k];
+            }
+            cov_y[i * n + j] += dot;
+            if i != j {
+                cov_y[j * n + i] = cov_y[i * n + j];
+            }
+        }
+    }
+    let ly = dense_cholesky(n, &cov_y);
+    let resid: Vec<f64> = y.iter().map(|&yi| yi - intercept).collect();
+    let mut zy = vec![0.0_f64; n];
+    for i in 0..n {
+        let mut s = resid[i];
+        for k in 0..i {
+            s -= ly[i * n + k] * zy[k];
+        }
+        zy[i] = s / ly[i * n + i];
+    }
+    let log_det_half: f64 = (0..n).map(|i| ly[i * n + i].ln()).sum();
+    let quad: f64 = zy.iter().map(|v| v * v).sum();
+    let log_lik = -(n as f64) * half_ln_2pi - log_det_half - 0.5 * quad;
+
+    // 2. Exact conditional posterior precision Q = diag(1/tau^2) + (1/sigma^2) A^T A
+    //    and linear term b = (1/sigma^2) A^T (y - intercept) for `x | y, theta`.
+    let w = 1.0 / (sigma * sigma);
+    let mut q_mat = vec![0.0_f64; p * p];
+    let mut b_vec = vec![0.0_f64; p];
+    for k in 0..p {
+        q_mat[k * p + k] = 1.0 / (prior_sd[k] * prior_sd[k]);
+        let mut sum_r = 0.0;
+        for i in 0..n {
+            sum_r += x_row_major[i * p + k] * resid[i];
+        }
+        b_vec[k] = w * scales[k] * sum_r;
+        for l in 0..=k {
+            let mut g_kl = 0.0;
+            for i in 0..n {
+                g_kl += x_row_major[i * p + k] * x_row_major[i * p + l];
+            }
+            let contrib = w * scales[k] * scales[l] * g_kl;
+            q_mat[k * p + l] += contrib;
+            if k != l {
+                q_mat[l * p + k] += contrib;
+            }
+        }
+    }
+    let lq = dense_cholesky(p, &q_mat);
+    let post_mean = dense_cholesky_solve(p, &lq, &b_vec);
+    let mut post_cov = vec![0.0_f64; p * p];
+    for col in 0..p {
+        let mut e = vec![0.0_f64; p];
+        e[col] = 1.0;
+        let sol = dense_cholesky_solve(p, &lq, &e);
+        for row in 0..p {
+            post_cov[row * p + col] = sol[row];
+        }
+    }
+    (log_lik, post_mean, post_cov)
+}
+
+/// Independent pure-Rust exact Kalman filter + Rauch-Tung-Striebel (RTS) smoother for 1D
+/// linear-Gaussian state-space model with arbitrary missing observations:
+///
+/// `x_0 ~ N(mu0, sd_init^2)`,
+/// `x_t | x_{t-1} ~ N(drift + phi * x_{t-1}, sd_innov^2)` for `t >= 1`,
+/// `y_t | x_t ~ N(x_t, sd_obs^2)` for observed `t` (`obs_y[t] = Some(y_t)`).
+///
+/// Returns `(log_marginal, smoother_mean, smoother_var)` over all `t in 0..T`.
+fn exact_kalman_filter_and_smoother(
+    mu0: f64,
+    sd_init: f64,
+    drift: f64,
+    phi: f64,
+    sd_innov: f64,
+    sd_obs: f64,
+    obs_y: &[Option<f64>],
+) -> (f64, Vec<f64>, Vec<f64>) {
+    let t_len = obs_y.len();
+    let half_ln_2pi = 0.5 * (2.0 * std::f64::consts::PI).ln();
+    let q_var = sd_innov * sd_innov;
+    let r_var = sd_obs * sd_obs;
+
+    let mut pred_m = vec![0.0_f64; t_len];
+    let mut pred_v = vec![0.0_f64; t_len];
+    let mut filt_m = vec![0.0_f64; t_len];
+    let mut filt_v = vec![0.0_f64; t_len];
+    let mut log_marg = 0.0_f64;
+
+    for t in 0..t_len {
+        let (pm, pv) = if t == 0 {
+            (mu0, sd_init * sd_init)
+        } else {
+            (
+                drift + phi * filt_m[t - 1],
+                phi * phi * filt_v[t - 1] + q_var,
+            )
+        };
+        pred_m[t] = pm;
+        pred_v[t] = pv;
+
+        if let Some(yt) = obs_y[t] {
+            let s = pv + r_var;
+            let innov = yt - pm;
+            log_marg += -half_ln_2pi - 0.5 * s.ln() - 0.5 * (innov * innov) / s;
+            let gain = pv / s;
+            filt_m[t] = pm + gain * innov;
+            filt_v[t] = (1.0 - gain) * pv;
+        } else {
+            filt_m[t] = pm;
+            filt_v[t] = pv;
+        }
+    }
+
+    // RTS backward smoother for exact marginal mean & variance at BOTH observed and missing t.
+    let mut smooth_m = vec![0.0_f64; t_len];
+    let mut smooth_v = vec![0.0_f64; t_len];
+    smooth_m[t_len - 1] = filt_m[t_len - 1];
+    smooth_v[t_len - 1] = filt_v[t_len - 1];
+    for t in (0..(t_len - 1)).rev() {
+        let c_t = (filt_v[t] * phi) / pred_v[t + 1];
+        smooth_m[t] = filt_m[t] + c_t * (smooth_m[t + 1] - pred_m[t + 1]);
+        smooth_v[t] = filt_v[t] + c_t * c_t * (smooth_v[t + 1] - pred_v[t + 1]);
+    }
+    (log_marg, smooth_m, smooth_v)
+}
+
+fn make_hsgp_basis(n: usize, m: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    // 1D Hilbert-Space GP Dirichlet Laplacian eigenfunctions on [-L, L] with L = 1.5.
+    let l_bound = 1.5_f64;
+    let omega: Vec<f64> = (1..=m)
+        .map(|k| (k as f64) * std::f64::consts::PI / (2.0 * l_bound))
+        .collect();
+    let mut phi = vec![0.0_f64; n * m];
+    let mut y = vec![0.0_f64; n];
+    let norm = (1.0 / l_bound).sqrt();
+    for i in 0..n {
+        let x_i = -1.0 + 2.0 * (i as f64) / ((n - 1).max(1) as f64);
+        for k in 0..m {
+            phi[i * m + k] = norm * (omega[k] * (x_i + l_bound)).sin();
+        }
+        y[i] = 0.5
+            + 0.9 * (2.3 * x_i).sin()
+            + 0.35 * (4.1 * x_i).cos()
+            + 0.15 * ((i * 7 + 3) as f64 * 0.31).sin();
+    }
+    (phi, omega, y)
+}
+
+#[test]
+fn dynamic_block_hsgp_multi_shape_exact_marginal_grad_cert_and_draw_recovery() {
+    let reg = ModuleRegistry::new();
+    let shapes: [(usize, usize, bool); 6] = [
+        (16, 64, true),   // Non-centered M=16, N=64 (primal faer Cholesky)
+        (32, 137, true),  // Non-centered M=32, N=137 (USA Births scale)
+        (64, 137, true),  // Non-centered M=64, N=137
+        (128, 256, true), // Non-centered M=128, N=256 (upper static cap)
+        (64, 137, false), // Centered M=64, N=137 (`beta[m] ~ normal(0, spd_sqrt[m])`)
+        (64, 32, true),   // Non-centered M=64, N=32 (Woodbury N < M dual path!)
+    ];
+
+    for (m, n, non_centered) in shapes {
+        let src = if non_centered {
+            format!(
+                r"
+module test.hsgp_nc_{m}_{n}
+model hsgp_nc[M = {m}, Obs](
+    Phi: real[Obs, M],
+    omega: real[M],
+    y: real[Obs],
+) {{
+    intercept ~ normal(0.0, 2.0)
+    alpha: positive ~ half_normal(1.0)
+    ell: positive ~ inv_gamma(3.0, 1.0)
+    sigma: positive ~ exponential(1.0)
+
+    spd_sqrt = alpha * sqrt(sqrt(2.0 * 3.141592653589793) * ell * exp(-0.5 * (ell * omega) * (ell * omega)))
+    plate m in M {{
+        z[m] ~ normal(0.0, 1.0)
+    }}
+    beta = spd_sqrt * z
+    plate i in Obs {{
+        observe y[i] ~ normal(intercept + dot(Phi[i], beta), sigma)
+    }}
+}}
+"
+            )
+        } else {
+            format!(
+                r"
+module test.hsgp_c_{m}_{n}
+model hsgp_c[M = {m}, Obs](
+    Phi: real[Obs, M],
+    omega: real[M],
+    y: real[Obs],
+) {{
+    intercept ~ normal(0.0, 2.0)
+    alpha: positive ~ half_normal(1.0)
+    ell: positive ~ inv_gamma(3.0, 1.0)
+    sigma: positive ~ exponential(1.0)
+
+    spd_sqrt = alpha * sqrt(sqrt(2.0 * 3.141592653589793) * ell * exp(-0.5 * (ell * omega) * (ell * omega)))
+    plate m in M {{
+        beta[m] ~ normal(0.0, spd_sqrt[m])
+    }}
+    plate i in Obs {{
+        observe y[i] ~ normal(intercept + dot(Phi[i], beta), sigma)
+    }}
+}}
+"
+            )
+        };
+
+        let model = compile_source(&src, &reg, None).expect("compile hsgp");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("compile_plan hsgp");
+        assert_eq!(
+            plan.dynamic_block_eliminations.len(),
+            1,
+            "HSGP M={m}, N={n} (nc={non_centered}) must fire Pass 4 DynamicBlock"
+        );
+        plan.replay_certificates()
+            .expect("HSGP DynamicBlock certificate must verify cleanly");
+
+        let (phi, omega, y) = make_hsgp_basis(n, m);
+        let data = BoundData::new()
+            .with_dim("M", m)
+            .with_dim("Obs", n)
+            .with_reals("Phi", phi.clone())
+            .with_reals("omega", omega.clone())
+            .with_reals("y", y.clone());
+
+        let post = ReducedPosterior::bind(plan, &data).expect("bind hsgp");
+        // Collapses M + 4 -> 4 hyperparameters (intercept, alpha, ell, sigma)!
+        assert_eq!(post.layout().total_dim, 4);
+
+        let q = if non_centered {
+            vec![0.35, -0.25, -0.4, -0.6]
+        } else {
+            // Use `ell = exp(-1.2) ≈ 0.30` for centered M=64 so `spd_sqrt[63] ≈ 1e-44` stays
+            // strictly positive in IEEE-754 f64 (avoiding `exp(-1008) == 0.0` in centered prior).
+            vec![0.35, -0.25, -1.2, -0.6]
+        };
+        assert_fd_grad_parity(&post, &q, 1e-9, &format!("hsgp_M{m}_N{n}_nc{non_centered}"));
+
+        // Exact analytic Gaussian marginal parity (<= 1e-11) + posterior mean/cov parity!
+        let (theta_c, log_jac) = post.forward_transform(&q).expect("forward_transform");
+        let intercept = theta_c[0];
+        let alpha = theta_c[1];
+        let ell = theta_c[2];
+        let sigma = theta_c[3];
+
+        let spd_sqrt: Vec<f64> = omega
+            .iter()
+            .map(|&w| {
+                let lw = ell * w;
+                alpha * ((2.0 * std::f64::consts::PI).sqrt() * ell * (-0.5 * lw * lw).exp()).sqrt()
+            })
+            .collect();
+        let (scales, prior_sd) = if non_centered {
+            (spd_sqrt.clone(), vec![1.0; m])
+        } else {
+            (vec![1.0; m], spd_sqrt.clone())
+        };
+        let (analytic_ll, analytic_mean, analytic_cov) = analytic_matvec_marginal_and_posterior(
+            n, m, &phi, &y, intercept, sigma, &scales, &prior_sd,
+        );
+
+        // Prior log density for hyperparameters (matching normal(0,2), half_normal(1), inv_gamma(3,1), exp(1)):
+        let half_ln_2pi = 0.5 * (2.0 * std::f64::consts::PI).ln();
+        let lp_intercept = -half_ln_2pi - 2.0_f64.ln() - 0.5 * (intercept / 2.0).powi(2);
+        let lp_alpha = (2.0_f64 / std::f64::consts::PI).sqrt().ln() - 0.5 * alpha * alpha;
+        // inv_gamma(3, 1): -ln(Gamma(3)) + 3*ln(1) - 4*ln(ell) - 1/ell = -ln(2) - 4*ln(ell) - 1/ell
+        let lp_ell = -(2.0_f64).ln() - 4.0 * ell.ln() - 1.0 / ell;
+        let lp_sigma = -sigma;
+        let expected_lp = lp_intercept + lp_alpha + lp_ell + lp_sigma + analytic_ll + log_jac;
+
+        let mut eval = post.evaluator();
+        let mut g_tmp = vec![0.0; 4];
+        let Outcome::Finite(got_lp) = eval.value_grad(&q, &mut g_tmp) else {
+            panic!("finite hsgp lp");
+        };
+        let lp_err = (got_lp - expected_lp).abs();
+        assert!(
+            lp_err <= 1e-11 * (1.0 + expected_lp.abs()),
+            "HSGP M={m}, N={n}, nc={non_centered} analytic marginal mismatch: got={got_lp}, expected={expected_lp}, err={lp_err:.3e}"
+        );
+
+        // Exact conditional posterior mean at z = 0 (<= 1e-11) & RefInterpreter Bayes identity!
+        let dim = post.dynamic_block_dim(0).expect("dim");
+        assert_eq!(dim, m);
+        let (mode_vars, _) = post
+            .conditional_dynamic_block_draw_log_density(&q, 0, &vec![0.0; m])
+            .expect("mode draw");
+        for k in 0..m {
+            let err = (mode_vars[0].1[k] - analytic_mean[k]).abs();
+            assert!(
+                err <= 1e-10 * (1.0 + analytic_mean[k].abs()),
+                "HSGP M={m} mode[{k}] mismatch: got={}, expected={}, err={err:.3e}",
+                mode_vars[0].1[k],
+                analytic_mean[k]
+            );
+        }
+
+        // Exact Bayes identity against RefInterpreter at non-zero z!
+        let z_probe: Vec<f64> = (0..m).map(|k| 0.3 * ((k + 1) as f64).sin()).collect();
+        let (draw_vars, log_cond) = post
+            .conditional_dynamic_block_draw_log_density(&q, 0, &z_probe)
+            .expect("cond draw");
+        let ref_data = DataEnv::new()
+            .with_dim("M", m)
+            .with_dim("Obs", n)
+            .with_reals("Phi", phi)
+            .with_reals("omega", omega)
+            .with_reals("y", y);
+        let mut ref_params = ParamEnv::new()
+            .with_real("intercept", intercept)
+            .with_real("alpha", alpha)
+            .with_real("ell", ell)
+            .with_real("sigma", sigma);
+        ref_params = ref_params.with_reals(draw_vars[0].0.clone(), draw_vars[0].1.clone());
+        let lp_joint_ref = RefInterpreter::new(&model)
+            .eval_log_density(&ref_data, &ref_params)
+            .as_finite()
+            .expect("RefInterpreter hsgp");
+        let lhs = got_lp + log_cond;
+        let rhs = lp_joint_ref + log_jac;
+        assert!(
+            (lhs - rhs).abs() <= 1e-11 * (1.0 + rhs.abs()),
+            "HSGP M={m}, N={n} Bayes identity mismatch: lhs={lhs}, rhs={rhs}, err={:.3e}",
+            (lhs - rhs).abs()
+        );
+
+        // Monte Carlo covariance check on M=32, N=137 (proving conditional draw variance matches Q^{-1})!
+        if m == 32 && n == 137 && non_centered {
+            let n_mc = 4000_usize;
+            let mut mean_acc = vec![0.0_f64; m];
+            let mut sq_acc = vec![0.0_f64; m];
+            for s in 0..n_mc {
+                let draw = post
+                    .reconstruct(&q, 50_000 + s as u64)
+                    .expect("reconstruct");
+                for k in 0..m {
+                    let v = draw.values["z"][k];
+                    mean_acc[k] += v;
+                    sq_acc[k] += v * v;
+                }
+            }
+            for k in 0..m {
+                let emp_mean = mean_acc[k] / (n_mc as f64);
+                let emp_var = sq_acc[k] / (n_mc as f64) - emp_mean * emp_mean;
+                let true_var = analytic_cov[k * m + k];
+                assert!(
+                    (emp_mean - analytic_mean[k]).abs() < 0.08 * true_var.sqrt().max(0.2),
+                    "HSGP M=32 MC mean[{k}] {emp_mean} != {m_true}",
+                    m_true = analytic_mean[k]
+                );
+                assert!(
+                    (emp_var - true_var).abs() < 0.12 * true_var.max(0.2),
+                    "HSGP M=32 MC var[{k}] {emp_var} != {true_var}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn dynamic_block_horseshoe_p_gt_n_woodbury_exact_marginal_grad_cert_and_draw_recovery() {
+    let reg = ModuleRegistry::new();
+    let (n, p) = (32_usize, 96_usize);
+    let x_mat: Vec<f64> = (0..n * p)
+        .map(|idx| 0.4 * ((idx * 13 + 5) as f64 * 0.27).sin())
+        .collect();
+    let y: Vec<f64> = (0..n)
+        .map(|i| 0.6 + 1.2 * x_mat[i * p] - 0.8 * x_mat[i * p + 7] + 0.2 * ((i + 1) as f64).cos())
+        .collect();
+
+    for non_centered in [true, false] {
+        let src = if non_centered {
+            format!(
+                r"
+module test.horseshoe_nc
+model horseshoe_nc[P = {p}, Obs](X: real[Obs, P], y: real[Obs]) {{
+    intercept ~ normal(0.0, 2.0)
+    tau: positive ~ half_cauchy(1.0)
+    sigma: positive ~ exponential(1.0)
+    plate j in P {{
+        lam[j]: positive ~ half_cauchy(1.0)
+        z[j] ~ normal(0.0, 1.0)
+    }}
+    beta = (tau * lam) * z
+    plate i in Obs {{
+        observe y[i] ~ normal(intercept + dot(X[i], beta), sigma)
+    }}
+}}
+"
+            )
+        } else {
+            format!(
+                r"
+module test.horseshoe_c
+model horseshoe_c[P = {p}, Obs](X: real[Obs, P], y: real[Obs]) {{
+    intercept ~ normal(0.0, 2.0)
+    tau: positive ~ half_cauchy(1.0)
+    sigma: positive ~ exponential(1.0)
+    plate j in P {{
+        lam[j]: positive ~ half_cauchy(1.0)
+        beta[j] ~ normal(0.0, tau * lam[j])
+    }}
+    plate i in Obs {{
+        observe y[i] ~ normal(intercept + dot(X[i], beta), sigma)
+    }}
+}}
+"
+            )
+        };
+
+        let model = compile_source(&src, &reg, None).expect("compile horseshoe");
+        let plan = compile_plan(&model, CompileOptions::default()).expect("compile_plan horseshoe");
+        assert_eq!(
+            plan.dynamic_block_eliminations.len(),
+            1,
+            "Horseshoe P={p}, N={n} (nc={non_centered}) must fire Pass 4 DynamicBlock"
+        );
+        plan.replay_certificates()
+            .expect("Horseshoe DynamicBlock certificate must verify cleanly");
+
+        let data = BoundData::new()
+            .with_dim("P", p)
+            .with_dim("Obs", n)
+            .with_reals("X", x_mat.clone())
+            .with_reals("y", y.clone());
+
+        let post = ReducedPosterior::bind(plan, &data).expect("bind horseshoe");
+        // Surviving dim = intercept(1) + tau(1) + sigma(1) + lam(P=96) = 99 (eliminated P=96 weights!)
+        assert_eq!(post.layout().total_dim, 3 + p);
+
+        let q: Vec<f64> = (0..(3 + p))
+            .map(|idx| match idx {
+                0 => 0.25,
+                1 => -0.7,
+                2 => -0.5,
+                j => -0.4 + 0.5 * ((j as f64) * 0.37).sin(),
+            })
+            .collect();
+
+        // Check FD grad parity on intercept, tau, sigma, and representative lam[j] coordinates.
+        let mut eval = post.evaluator();
+        let mut grad = vec![0.0; q.len()];
+        let Outcome::Finite(lp_got) = eval.value_grad(&q, &mut grad) else {
+            panic!("finite horseshoe lp");
+        };
+        let mut q_probe = q.clone();
+        let mut g_tmp = vec![0.0; q.len()];
+        for &coord in &[0_usize, 1, 2, 3, 17, 50, 98] {
+            let eps = 1e-4;
+            let mut eval_at = |x_val: f64| -> f64 {
+                q_probe[coord] = x_val;
+                let Outcome::Finite(lp) = eval.value_grad(&q_probe, &mut g_tmp) else {
+                    panic!("finite probe");
+                };
+                q_probe[coord] = q[coord];
+                lp
+            };
+            let fm2 = eval_at(q[coord] - 2.0 * eps);
+            let fm1 = eval_at(q[coord] - eps);
+            let fp1 = eval_at(q[coord] + eps);
+            let fp2 = eval_at(q[coord] + 2.0 * eps);
+            let fd = (fm2 - 8.0 * fm1 + 8.0 * fp1 - fp2) / (12.0 * eps);
+            let err = (grad[coord] - fd).abs();
+            assert!(
+                err < 1e-9 * (1.0 + fd.abs()),
+                "Horseshoe (nc={non_centered}) grad[{coord}] mismatch: got={}, fd={fd}, err={err:.3e}",
+                grad[coord]
+            );
+        }
+
+        // Independent analytic N x N Woodbury marginal log_prob & posterior mean/cov parity!
+        let (theta_c, log_jac) = post.forward_transform(&q).expect("forward_transform");
+        let intercept = theta_c[0];
+        let tau = theta_c[1];
+        let sigma = theta_c[2];
+        let lam = &theta_c[3..3 + p];
+        let eff_sd: Vec<f64> = lam.iter().map(|&l| tau * l).collect();
+        let (scales, prior_sd) = if non_centered {
+            (eff_sd.clone(), vec![1.0; p])
+        } else {
+            (vec![1.0; p], eff_sd.clone())
+        };
+        let (analytic_ll, analytic_mean, analytic_cov) = analytic_matvec_marginal_and_posterior(
+            n, p, &x_mat, &y, intercept, sigma, &scales, &prior_sd,
+        );
+
+        // Prior log density: normal(0, 2), half_cauchy(1) for tau & lam[j], exponential(1) for sigma.
+        let half_ln_2pi = 0.5 * (2.0 * std::f64::consts::PI).ln();
+        let ln_2_over_pi = (2.0 / std::f64::consts::PI).ln();
+        let lp_intercept = -half_ln_2pi - 2.0_f64.ln() - 0.5 * (intercept / 2.0).powi(2);
+        let lp_tau = ln_2_over_pi - (1.0 + tau * tau).ln();
+        let lp_sigma = -sigma;
+        let lp_lam: f64 = lam.iter().map(|&l| ln_2_over_pi - (1.0 + l * l).ln()).sum();
+        let expected_lp = lp_intercept + lp_tau + lp_sigma + lp_lam + analytic_ll + log_jac;
+        let lp_err = (lp_got - expected_lp).abs();
+        assert!(
+            lp_err <= 1e-11 * (1.0 + expected_lp.abs()),
+            "Horseshoe (nc={non_centered}) analytic marginal mismatch: got={lp_got}, expected={expected_lp}, err={lp_err:.3e}"
+        );
+
+        // Conditional mode recovery at z = 0 matches analytic posterior mean to <= 1e-10!
+        let (mode_vars, _) = post
+            .conditional_dynamic_block_draw_log_density(&q, 0, &vec![0.0; p])
+            .expect("mode draw");
+        for j in 0..p {
+            let err = (mode_vars[0].1[j] - analytic_mean[j]).abs();
+            assert!(
+                err <= 1e-10 * (1.0 + analytic_mean[j].abs()),
+                "Horseshoe (nc={non_centered}) mode[{j}] mismatch: got={}, expected={}, err={err:.3e}",
+                mode_vars[0].1[j],
+                analytic_mean[j]
+            );
+        }
+
+        // Exact Bayes identity vs RefInterpreter!
+        let z_probe: Vec<f64> = (0..p)
+            .map(|j| 0.35 * ((j + 1) as f64 * 0.43).cos())
+            .collect();
+        let (draw_vars, log_cond) = post
+            .conditional_dynamic_block_draw_log_density(&q, 0, &z_probe)
+            .expect("cond draw");
+        let ref_data = DataEnv::new()
+            .with_dim("P", p)
+            .with_dim("Obs", n)
+            .with_reals("X", x_mat.clone())
+            .with_reals("y", y.clone());
+        let ref_params = ParamEnv::new()
+            .with_real("intercept", intercept)
+            .with_real("tau", tau)
+            .with_real("sigma", sigma)
+            .with_reals("lam", lam.to_vec())
+            .with_reals(draw_vars[0].0.clone(), draw_vars[0].1.clone());
+        let lp_joint_ref = RefInterpreter::new(&model)
+            .eval_log_density(&ref_data, &ref_params)
+            .as_finite()
+            .expect("RefInterpreter horseshoe");
+        let lhs = lp_got + log_cond;
+        let rhs = lp_joint_ref + log_jac;
+        assert!(
+            (lhs - rhs).abs() <= 1e-11 * (1.0 + rhs.abs()),
+            "Horseshoe (nc={non_centered}) Bayes identity mismatch: lhs={lhs}, rhs={rhs}, err={:.3e}",
+            (lhs - rhs).abs()
+        );
+
+        // Monte Carlo covariance check on non-centered Horseshoe!
+        if non_centered {
+            let n_mc = 3000_usize;
+            let mut mean_acc = vec![0.0_f64; p];
+            let mut sq_acc = vec![0.0_f64; p];
+            for s in 0..n_mc {
+                let draw = post
+                    .reconstruct(&q, 70_000 + s as u64)
+                    .expect("reconstruct");
+                for j in 0..p {
+                    let v = draw.values["z"][j];
+                    mean_acc[j] += v;
+                    sq_acc[j] += v * v;
+                }
+            }
+            for j in [0_usize, 1, 7, 31, 63, 95] {
+                let emp_mean = mean_acc[j] / (n_mc as f64);
+                let emp_var = sq_acc[j] / (n_mc as f64) - emp_mean * emp_mean;
+                let true_var = analytic_cov[j * p + j];
+                assert!(
+                    (emp_mean - analytic_mean[j]).abs() < 0.09 * true_var.sqrt().max(0.2),
+                    "Horseshoe MC mean[{j}] {emp_mean} != {}",
+                    analytic_mean[j]
+                );
+                assert!(
+                    (emp_var - true_var).abs() < 0.14 * true_var.max(0.2),
+                    "Horseshoe MC var[{j}] {emp_var} != {true_var}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn dynamic_block_brownian_motion_missing_middle_kalman_parity_and_smoother_recovery() {
+    let reg = ModuleRegistry::new();
+
+    // Test T = 16, 32, 64 with missing middle slices under BOTH IndexedMap and `| mi(...)` (NaN-safe)!
+    let configs: [(usize, usize, usize); 3] = [
+        (16, 5, 11),  // T=16, missing t=5..11
+        (32, 10, 20), // T=32, missing t=10..20 (BrownianMotionUnknownScalesMissingMiddle!)
+        (64, 20, 40), // T=64, missing t=20..40
+    ];
+
+    for (t_len, miss_lo, miss_hi) in configs {
+        let obs_indices: Vec<usize> = (0..t_len)
+            .filter(|&t| t < miss_lo || t >= miss_hi)
+            .collect();
+        let is_missing: Vec<i64> = (0..t_len)
+            .map(|t| i64::from(t >= miss_lo && t < miss_hi))
+            .collect();
+        let true_x: Vec<f64> = (0..t_len)
+            .map(|t| 0.35 * ((t as f64) * 0.25).sin() + 0.08 * (t as f64))
+            .collect();
+        let y_obs_only: Vec<f64> = obs_indices
+            .iter()
+            .map(|&t| true_x[t] + 0.12 * ((t * 7 + 1) as f64).cos())
+            .collect();
+        let y_with_nan: Vec<f64> = (0..t_len)
+            .map(|t| {
+                if t >= miss_lo && t < miss_hi {
+                    f64::NAN
+                } else {
+                    true_x[t] + 0.12 * ((t * 7 + 1) as f64).cos()
+                }
+            })
+            .collect();
+        let obs_y_opt: Vec<Option<f64>> = (0..t_len)
+            .map(|t| {
+                if t >= miss_lo && t < miss_hi {
+                    None
+                } else {
+                    Some(y_with_nan[t])
+                }
+            })
+            .collect();
+
+        // 1. IndexedMap encoding: `observe y[k] ~ normal(x[obs_idx[k]], sigma_obs)`
+        let src_idx = r"
+module test.brownian_idx
+model brownian_idx[seq T, Obs](
+    obs_idx: index[T][Obs],
+    y: real[Obs],
+) {
+    sigma_innov: positive ~ log_normal(0.0, 2.0)
+    sigma_obs: positive ~ log_normal(0.0, 2.0)
+    plate t in T {
+        x[t] ~ normal(select(t == 0, 0.0, x[t - 1]), select(t == 0, 1.5, sigma_innov))
+    }
+    plate k in Obs {
+        observe y[k] ~ normal(x[obs_idx[k]], sigma_obs)
+    }
+}
+";
+        // 2. Masked `| mi(is_missing)` encoding (with NaN entries in missing middle!)
+        let src_mi = r"
+module test.brownian_mi
+model brownian_mi[seq T](
+    is_missing: bool[T],
+    y: real[T] | mi(is_missing),
+) {
+    sigma_innov: positive ~ log_normal(0.0, 2.0)
+    sigma_obs: positive ~ log_normal(0.0, 2.0)
+    plate t in T {
+        x[t] ~ normal(select(t == 0, 0.0, x[t - 1]), select(t == 0, 1.5, sigma_innov))
+        observe y[t] ~ normal(x[t], sigma_obs)
+    }
+}
+";
+        for (variant, src, use_mi) in [("indexed", src_idx, false), ("mi_masked", src_mi, true)] {
+            let model = compile_source(src, &reg, None).expect(variant);
+            let plan = compile_plan(&model, CompileOptions::default()).expect(variant);
+            assert_eq!(
+                plan.dynamic_block_eliminations.len(),
+                1,
+                "Brownian {variant} T={t_len} must collapse via Pass 4 DynamicBlock"
+            );
+            assert!(
+                plan.dynamic_block_eliminations[0].vars[0]
+                    .markov_prior
+                    .is_some()
+            );
+            plan.replay_certificates()
+                .expect("Brownian DynamicBlock certificate must replay cleanly");
+
+            let data = if use_mi {
+                BoundData::new()
+                    .with_dim("T", t_len)
+                    .with_ints("is_missing", is_missing.clone())
+                    .with_reals("y", y_with_nan.clone())
+            } else {
+                BoundData::new()
+                    .with_dim("T", t_len)
+                    .with_dim("Obs", obs_indices.len())
+                    .with_indices("obs_idx", &obs_indices)
+                    .with_reals("y", y_obs_only.clone())
+            };
+
+            let post = ReducedPosterior::bind(plan, &data).expect("bind brownian");
+            let uncollapsed = ReducedPosterior::bind(compile_black_box(&model).unwrap(), &data)
+                .expect("bind uncollapsed brownian");
+            // Collapses ALL T latent states: D = (T + 2) -> 2 hyperparameters!
+            assert_eq!(uncollapsed.layout().total_dim, t_len + 2);
+            assert_eq!(post.layout().total_dim, 2);
+
+            let q = vec![-0.8, -1.1];
+            assert_fd_grad_parity(&post, &q, 1e-9, &format!("brownian_{variant}_T{t_len}"));
+
+            let (theta_c, log_jac) = post.forward_transform(&q).expect("forward_transform");
+            let sigma_innov = theta_c[0];
+            let sigma_obs = theta_c[1];
+
+            // Exact independent Kalman filter marginal + gradient + RTS smoother mean & variance!
+            let half_ln_2pi = 0.5 * (2.0 * std::f64::consts::PI).ln();
+            let lognormal_lp = |v: f64| {
+                let lv = v.ln();
+                -half_ln_2pi - 2.0_f64.ln() - lv - 0.5 * (lv / 2.0).powi(2)
+            };
+            let (kalman_ll, smooth_m, smooth_v) = exact_kalman_filter_and_smoother(
+                0.0,
+                1.5,
+                0.0,
+                1.0,
+                sigma_innov,
+                sigma_obs,
+                &obs_y_opt,
+            );
+            let expected_lp =
+                lognormal_lp(sigma_innov) + lognormal_lp(sigma_obs) + kalman_ll + log_jac;
+
+            let mut eval = post.evaluator();
+            let mut got_grad = vec![0.0; 2];
+            let Outcome::Finite(got_lp) = eval.value_grad(&q, &mut got_grad) else {
+                panic!("finite brownian lp");
+            };
+            assert!(
+                (got_lp - expected_lp).abs() <= 1e-11 * (1.0 + expected_lp.abs()),
+                "Brownian {variant} T={t_len} Kalman marginal mismatch: got={got_lp}, expected={expected_lp}, err={:.3e}",
+                (got_lp - expected_lp).abs()
+            );
+            // Exact independent forward-mode analytic Kalman filter gradient parity (<= 1e-12)!
+            let exact_kalman_grad_q = |q_in: &[f64]| -> [f64; 2] {
+                let si = q_in[0].exp();
+                let so = q_in[1].exp();
+                let q_var = si * si;
+                let r_var = so * so;
+                // Forward-mode tangent propagation wrt (q0 = ln sigma_innov, q1 = ln sigma_obs):
+                // dq_var/dq0 = 2 * q_var, dr_var/dq1 = 2 * r_var.
+                let dq = [2.0 * q_var, 0.0];
+                let dr = [0.0, 2.0 * r_var];
+                let mut fm = 0.0_f64;
+                let mut fv = 0.0_f64;
+                let mut dfm = [0.0_f64; 2];
+                let mut dfv = [0.0_f64; 2];
+                // Prior log_normal(0, 2) + log-Jacobian q: d/dq (-0.5*(q/2)^2) = -q / 4.0
+                let mut d_lp = [-q_in[0] / 4.0, -q_in[1] / 4.0];
+                for (t, obs) in obs_y_opt.iter().enumerate() {
+                    let (pm, pv, dpm, dpv) = if t == 0 {
+                        (0.0, 1.5 * 1.5, [0.0; 2], [0.0; 2])
+                    } else {
+                        (fm, fv + q_var, dfm, [dfv[0] + dq[0], dfv[1] + dq[1]])
+                    };
+                    if let Some(yt) = *obs {
+                        let s = pv + r_var;
+                        let innov = yt - pm;
+                        let inv_s = 1.0 / s;
+                        let gain = pv * inv_s;
+                        for k in 0..2 {
+                            let ds = dpv[k] + dr[k];
+                            let dinnov = -dpm[k];
+                            d_lp[k] += -0.5 * ds * inv_s - innov * dinnov * inv_s
+                                + 0.5 * innov * innov * ds * inv_s * inv_s;
+                            let dgain = (dpv[k] * s - pv * ds) * inv_s * inv_s;
+                            dfm[k] = dpm[k] + dgain * innov + gain * dinnov;
+                            dfv[k] = (1.0 - gain) * dpv[k] - dgain * pv;
+                        }
+                        fm = pm + gain * innov;
+                        fv = (1.0 - gain) * pv;
+                    } else {
+                        fm = pm;
+                        fv = pv;
+                        dfm = dpm;
+                        dfv = dpv;
+                    }
+                }
+                d_lp
+            };
+            let exact_g = exact_kalman_grad_q(&q);
+            for j in 0..2 {
+                let g_err = (got_grad[j] - exact_g[j]).abs();
+                assert!(
+                    g_err <= 1e-12 * (1.0 + exact_g[j].abs()),
+                    "Brownian {variant} T={t_len} exact Kalman grad[{j}] mismatch: got={}, expected={}, err={g_err:.3e}",
+                    got_grad[j],
+                    exact_g[j]
+                );
+            }
+
+            // Exact conditional posterior mode at z = 0 matches RTS Kalman smoother mean
+            // across BOTH observed AND missing-middle states to <= 1e-11!
+            let (mode_vars, _) = post
+                .conditional_dynamic_block_draw_log_density(&q, 0, &vec![0.0; t_len])
+                .expect("mode draw");
+            for t in 0..t_len {
+                let err = (mode_vars[0].1[t] - smooth_m[t]).abs();
+                assert!(
+                    err <= 1e-11 * (1.0 + smooth_m[t].abs()),
+                    "Brownian {variant} T={t_len} smoother mean[{t}] mismatch: got={}, expected={}, err={err:.3e}",
+                    mode_vars[0].1[t],
+                    smooth_m[t]
+                );
+            }
+
+            // Exact Bayes identity vs RefInterpreter!
+            let z_probe: Vec<f64> = (0..t_len).map(|t| 0.3 * ((t + 1) as f64).sin()).collect();
+            let (draw_vars, log_cond) = post
+                .conditional_dynamic_block_draw_log_density(&q, 0, &z_probe)
+                .expect("cond draw");
+            let ref_data = if use_mi {
+                let is_miss_bool: Vec<bool> = is_missing.iter().map(|&v| v != 0).collect();
+                DataEnv::new()
+                    .with_dim("T", t_len)
+                    .with_bools("is_missing", &is_miss_bool)
+                    .with_reals("y", y_with_nan.clone())
+            } else {
+                DataEnv::new()
+                    .with_dim("T", t_len)
+                    .with_dim("Obs", obs_indices.len())
+                    .with_indices("obs_idx", &obs_indices)
+                    .with_reals("y", y_obs_only.clone())
+            };
+            let ref_params = ParamEnv::new()
+                .with_real("sigma_innov", sigma_innov)
+                .with_real("sigma_obs", sigma_obs)
+                .with_reals("x", draw_vars[0].1.clone());
+            let lp_joint_ref = RefInterpreter::new(&model)
+                .eval_log_density(&ref_data, &ref_params)
+                .as_finite()
+                .expect("RefInterpreter brownian");
+            let lhs = got_lp + log_cond;
+            let rhs = lp_joint_ref + log_jac;
+            assert!(
+                (lhs - rhs).abs() <= 1e-11 * (1.0 + rhs.abs()),
+                "Brownian {variant} T={t_len} Bayes identity mismatch: lhs={lhs}, rhs={rhs}, err={:.3e}",
+                (lhs - rhs).abs()
+            );
+
+            // Monte Carlo smoother mean & variance recovery for BOTH observed and missing-middle
+            // states (verifying the exact Brownian-bridge uncertainty hump in t=10..20!).
+            if t_len == 32 && !use_mi {
+                let n_mc = 6000_usize;
+                let mut sum_x = vec![0.0_f64; t_len];
+                let mut sq_x = vec![0.0_f64; t_len];
+                for s in 0..n_mc {
+                    let draw = post
+                        .reconstruct(&q, 90_000 + s as u64)
+                        .expect("reconstruct");
+                    for t in 0..t_len {
+                        let v = draw.values["x"][t];
+                        sum_x[t] += v;
+                        sq_x[t] += v * v;
+                    }
+                }
+                for t in 0..t_len {
+                    let emp_mean = sum_x[t] / (n_mc as f64);
+                    let emp_var = sq_x[t] / (n_mc as f64) - emp_mean * emp_mean;
+                    assert!(
+                        (emp_mean - smooth_m[t]).abs() < 0.06 * smooth_v[t].sqrt().max(0.1),
+                        "Brownian T=32 MC mean[{t}] {emp_mean} != {}",
+                        smooth_m[t]
+                    );
+                    assert!(
+                        (emp_var - smooth_v[t]).abs() < 0.09 * smooth_v[t].max(0.05),
+                        "Brownian T=32 MC var[{t}] {emp_var} != {}",
+                        smooth_v[t]
+                    );
+                }
+                // Sanity check: middle unobserved variance must be strictly larger than observed edge variance.
+                assert!(
+                    smooth_v[15] > 2.0 * smooth_v[5],
+                    "expected Brownian-bridge variance hump in missing middle: v[15]={} vs v[5]={}",
+                    smooth_v[15],
+                    smooth_v[5]
+                );
+            }
+        }
+    }
+
+    // 3. AR(1) with drift + coefficient + `select(t > 0, drift + phi * x[t - 1], mu0)` + shared sd
+    //    (verifies full AR(1) parameterization + `t > 0` branch ordering + certificate tampering checks).
+    let ar1_src = r"
+module test.ar1_missing_middle
+model ar1_missing_middle[seq T, Obs](
+    obs_idx: index[T][Obs],
+    y: real[Obs],
+) {
+    mu0 ~ normal(0.0, 2.0)
+    drift ~ normal(0.0, 1.0)
+    phi ~ normal(0.7, 0.3)
+    sigma_innov: positive ~ exponential(1.0)
+    sigma_obs: positive ~ exponential(1.0)
+    plate t in T {
+        x[t] ~ normal(select(t > 0, drift + phi * x[t - 1], mu0), sigma_innov)
+    }
+    plate k in Obs {
+        observe y[k] ~ normal(x[obs_idx[k]], sigma_obs)
+    }
+}
+";
+    let m_ar1 = compile_source(ar1_src, &reg, Some("ar1_missing_middle")).expect("compile ar1");
+    let p_ar1 = compile_plan(&m_ar1, CompileOptions::default()).expect("plan ar1");
+    assert_eq!(p_ar1.dynamic_block_eliminations.len(), 1);
+    p_ar1.replay_certificates().expect("ar1 cert must verify");
+
+    let t_ar1 = 20_usize;
+    let obs_idx_ar1: Vec<usize> = (0..t_ar1).filter(|&t| !(7..13).contains(&t)).collect();
+    let y_ar1: Vec<f64> = obs_idx_ar1
+        .iter()
+        .map(|&t| 0.4 * ((t as f64) * 0.3).sin())
+        .collect();
+    let obs_opt_ar1: Vec<Option<f64>> = (0..t_ar1)
+        .map(|t| {
+            obs_idx_ar1
+                .iter()
+                .position(|&idx| idx == t)
+                .map(|pos| y_ar1[pos])
+        })
+        .collect();
+    let d_ar1 = BoundData::new()
+        .with_dim("T", t_ar1)
+        .with_dim("Obs", obs_idx_ar1.len())
+        .with_indices("obs_idx", &obs_idx_ar1)
+        .with_reals("y", y_ar1);
+    let post_ar1 = ReducedPosterior::bind(p_ar1.clone(), &d_ar1).expect("bind ar1");
+    assert_eq!(post_ar1.layout().total_dim, 5); // mu0, drift, phi, sigma_innov, sigma_obs
+    let q_ar1 = vec![0.3, -0.15, 0.75, -0.7, -0.9];
+    assert_fd_grad_parity(&post_ar1, &q_ar1, 1e-10, "ar1_missing_middle");
+
+    let (tc, _) = post_ar1.forward_transform(&q_ar1).expect("fwd");
+    let (_, ar1_smooth_m, _) =
+        exact_kalman_filter_and_smoother(tc[0], tc[3], tc[1], tc[2], tc[3], tc[4], &obs_opt_ar1);
+    let (ar1_mode, _) = post_ar1
+        .conditional_dynamic_block_draw_log_density(&q_ar1, 0, &vec![0.0; t_ar1])
+        .expect("ar1 mode");
+    for t in 0..t_ar1 {
+        assert!(
+            (ar1_mode[0].1[t] - ar1_smooth_m[t]).abs() <= 1e-11 * (1.0 + ar1_smooth_m[t].abs()),
+            "AR(1) smoother mean[{t}] mismatch"
+        );
+    }
+
+    // 4. Negative controls: nonlinear lag (`x[t - 1] * x[t - 1]`) and tampered Markov cert must fail closed!
+    let nonlinear_lag = r"
+module test.nonlinear_lag
+model nonlinear_lag[seq T](y: real[T]) {
+    sigma_innov: positive ~ exponential(1.0)
+    sigma_obs: positive ~ exponential(1.0)
+    plate t in T {
+        x[t] ~ normal(select(t == 0, 0.0, x[t - 1] * x[t - 1]), sigma_innov)
+        observe y[t] ~ normal(x[t], sigma_obs)
+    }
+}
+";
+    let m_nl = compile_source(nonlinear_lag, &reg, Some("nonlinear_lag")).unwrap();
+    let p_nl = compile_plan(&m_nl, CompileOptions::default()).unwrap();
+    assert!(
+        p_nl.dynamic_block_eliminations.is_empty(),
+        "nonlinear lag x[t-1]^2 must fail closed and decline DynamicBlock"
+    );
+
+    let mut p_tampered = p_ar1;
+    p_tampered.dynamic_block_eliminations[0].vars[0]
+        .markov_prior
+        .as_mut()
+        .unwrap()
+        .negate_coef = true;
+    assert!(
+        matches!(
+            p_tampered.replay_certificates(),
+            Err(CertError::InvalidDynamicBlock(_))
+        ),
+        "tampering markov_prior.negate_coef on wrapper must be caught by replay_certificates"
+    );
 }
