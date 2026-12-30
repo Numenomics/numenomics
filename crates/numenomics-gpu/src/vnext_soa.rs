@@ -1275,13 +1275,31 @@ fn smc_systematic_resample_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (aid >= params.n_ancestors) {
         return;
     }
-    // Clamp below 1.0f in binary32 and require strict `u < cdf[idx]` (advance while
-    // `cdf[mid] <= u`) so `u == 0.0` or trailing `-inf` slots can never be selected (#333).
-    let u = min((params.u0 + f32(aid)) / f32(params.n_ancestors), 0.99999994f);
+    // Find `last_positive_idx`: the first index where `cdf[idx] >= total_mass` (i.e. the
+    // last particle with strictly positive CDF increment) in O(log N), then bound both
+    // the search and fallback by `last_positive_idx` so CDF undershoot (< 1.0) or trailing
+    // zero-weight/-inf slots can never be selected (#333).
+    let total_mass = cdf[params.n_particles - 1u];
+    var lp_lo: u32 = 0u;
+    var lp_hi: u32 = params.n_particles - 1u;
+    while (lp_lo < lp_hi) {
+        let mid = lp_lo + ((lp_hi - lp_lo) >> 1u);
+        if (cdf[mid] < total_mass) {
+            lp_lo = mid + 1u;
+        } else {
+            lp_hi = mid;
+        }
+    }
+    let last_positive_idx = lp_lo;
+
+    // Require strict `u < cdf[idx]` (advance while `cdf[mid] <= u`) bounded by
+    // `last_positive_idx` so `u == 0.0` skips leading zero-weight slots and CDF undershoot
+    // falls back to `last_positive_idx`.
+    let u = ((params.u0 + f32(aid)) / f32(params.n_ancestors)) * total_mass;
     var lo: u32 = 0u;
-    var hi: u32 = params.n_particles - 1u;
+    var hi: u32 = last_positive_idx;
     while (lo < hi) {
-        let mid = (lo + hi) >> 1u;
+        let mid = lo + ((hi - lo) >> 1u);
         if (cdf[mid] <= u) {
             lo = mid + 1u;
         } else {
@@ -1330,12 +1348,18 @@ fn batched_block_csir_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
     // 1. Numerically stable max log-weight and partition sum across all K candidates
     //    for exact CSIR categorical resampling and Rao-Blackwellized moments.
     let neg_max_f32: f32 = -3.4028234e38f;
+    let pos_max_f32: f32 = 3.4028234e38f;
     var max_lw = log_weights[base];
+    var has_bad_lw: bool = !(max_lw == max_lw) || (max_lw > pos_max_f32);
     for (var k: u32 = 1u; k < k_count; k = k + 1u) {
-        max_lw = max(max_lw, log_weights[base + k]);
+        let lw = log_weights[base + k];
+        if (!(lw == lw) || (lw > pos_max_f32)) {
+            has_bad_lw = true;
+        }
+        max_lw = max(max_lw, lw);
     }
     var sum_w: f32 = 0.0f;
-    if (max_lw >= neg_max_f32) {
+    if (!has_bad_lw && max_lw >= neg_max_f32) {
         for (var k: u32 = 0u; k < k_count; k = k + 1u) {
             let lw = log_weights[base + k];
             if (lw >= neg_max_f32) {
@@ -1343,6 +1367,7 @@ fn batched_block_csir_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
+    let block_extinct: bool = has_bad_lw || !(sum_w > 0.0f) || !(sum_w == sum_w) || (sum_w > pos_max_f32);
 
     // 2. Unbiased block evidence log Z_hat_i: in conditional mode (incumbent at slot 0),
     //    average strictly over the K - 1 fresh candidates (slots 1..K); in unconditional
@@ -1368,10 +1393,12 @@ fn batched_block_csir_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // 3. Categorical transition resampling over all K candidates.
-    //    Track `last_finite` and require strict `threshold < acc` only on finite positive-weight
-    //    slots so `u == 0.0` or CDF rounding can never select a `-inf` candidate (#333).
-    var chosen: u32 = 0u;
-    if (sum_w > 0.0f) {
+    //    On block weight extinction (all -inf or any NaN/+inf), emit explicit sentinel
+    //    `0xFFFFFFFFu` so the host fails closed with `GpuError::WeightExtinction` (#333).
+    //    Otherwise track `last_finite` and require strict `threshold < acc` only on finite
+    //    positive-weight slots so `u == 0.0` or CDF rounding can never select a `-inf` slot.
+    var chosen: u32 = 0xFFFFFFFFu;
+    if (!block_extinct) {
         let threshold = uniform_draws[bid] * sum_w;
         var acc: f32 = 0.0f;
         var last_finite: u32 = 0u;
@@ -1400,7 +1427,7 @@ fn batched_block_csir_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var d: u32 = 0u; d < params.block_dim; d = d + 1u) {
         var mu: f32 = 0.0f;
         let row = d * params.stride;
-        if (sum_w > 0.0f) {
+        if (!block_extinct) {
             let inv_sum_w = 1.0f / sum_w;
             for (var k: u32 = 0u; k < k_count; k = k + 1u) {
                 let lw = log_weights[base + k];
@@ -1535,6 +1562,51 @@ pub fn validate_vnext_wgsl_shaders() -> Result<WgslValidationReport, GpuError> {
 #[cfg(feature = "vulkan")]
 const VULKAN_SOA_SCRATCH_SLOTS: usize = 8;
 
+/// Extinction sentinel emitted in `out_selected_idx[bid]` by [`BATCHED_BLOCK_CSIR_SOA_WGSL`]
+/// when a block's candidate log-weights have a non-finite log-sum-exp (all `-inf` or any
+/// `NaN` / `+inf`).
+#[cfg(feature = "vulkan")]
+const CSIR_WGSL_EXTINCTION_SENTINEL: u32 = u32::MAX;
+
+/// Fail-closed check for CSIR Vulkan readback matching CPU `run_batched_block_csir_soa`:
+/// returns `Err(GpuError::WeightExtinction)` deterministically for the lowest failing block
+/// when the GPU emits [`CSIR_WGSL_EXTINCTION_SENTINEL`] or the block's `f32` log-weights have
+/// a non-finite log-sum-exp across all `n_candidates` (all `-inf`, any `NaN`, or any `+inf`).
+///
+/// Conditional blocks with a finite incumbent (slot `0`) and all `-inf` fresh candidates
+/// (`1..K`) have a finite total log-sum-exp and remain valid (`Ok`), matching CPU S24 parity.
+#[cfg(feature = "vulkan")]
+fn validate_csir_wgpu_blocks_not_extinct(
+    lw_f32: &[f32],
+    sel_vec: &[u32],
+    n_blocks: usize,
+    n_candidates: usize,
+) -> Result<(), GpuError> {
+    for (block_i, &sel) in sel_vec.iter().enumerate().take(n_blocks) {
+        let base = block_i * n_candidates;
+        let block_lw = &lw_f32[base..base + n_candidates];
+        let mut any_finite = false;
+        let mut any_bad = false;
+        for &lw in block_lw {
+            if lw.is_nan() || (lw.is_infinite() && lw.is_sign_positive()) {
+                any_bad = true;
+                break;
+            }
+            if lw.is_finite() {
+                any_finite = true;
+            }
+        }
+        if sel == CSIR_WGSL_EXTINCTION_SENTINEL || any_bad || !any_finite {
+            return Err(GpuError::WeightExtinction {
+                detail: format!(
+                    "batched block CSIR block {block_i}: non-finite log-sum-exp across {n_candidates} candidates"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "vulkan")]
 struct SizedGpuBuffer {
     buffer: wgpu::Buffer,
@@ -1587,6 +1659,28 @@ fn ensure_gpu_buffer(
     Ok(needs_alloc)
 }
 
+/// Ensure a bind-group-referenced GPU buffer has at least `min_bytes`, invalidating the
+/// cached `bind_group` immediately on replacement so an early error on a later buffer can
+/// never leave a stale `BindGroup` behind.
+#[cfg(feature = "vulkan")]
+#[allow(clippy::too_many_arguments)]
+fn ensure_bound_gpu_buffer(
+    slot: &mut Option<SizedGpuBuffer>,
+    bind_group: &mut Option<wgpu::BindGroup>,
+    alloc_count: &mut usize,
+    device: &wgpu::Device,
+    label: &str,
+    min_bytes: u64,
+    max_bytes: u64,
+    usage: wgpu::BufferUsages,
+) -> Result<(), GpuError> {
+    if ensure_gpu_buffer(slot, device, label, min_bytes, max_bytes, usage)? {
+        *bind_group = None;
+        *alloc_count += 1;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "vulkan")]
 #[derive(Default)]
 struct CheesHmcGpuScratchSlot {
@@ -1629,30 +1723,21 @@ impl CheesHmcGpuScratchSlot {
             .min(limits.max_storage_buffer_binding_size);
         let max_buf = limits.max_buffer_size;
 
-        let mut bound_reallocated = false;
-
-        let mut grow_bound = |slot: &mut Option<SizedGpuBuffer>,
-                              label: &str,
-                              min_bytes: u64,
-                              max_bytes: u64,
-                              usage: wgpu::BufferUsages|
-         -> Result<(), GpuError> {
-            if ensure_gpu_buffer(slot, device, label, min_bytes, max_bytes, usage)? {
-                bound_reallocated = true;
-                self.alloc_count += 1;
-            }
-            Ok(())
-        };
-
-        grow_bound(
+        ensure_bound_gpu_buffer(
             &mut self.params_buf,
+            &mut self.bind_group,
+            &mut self.alloc_count,
+            device,
             "hmc-params",
             64,
             max_buf,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         )?;
-        grow_bound(
+        ensure_bound_gpu_buffer(
             &mut self.q_buf,
+            &mut self.bind_group,
+            &mut self.alloc_count,
+            device,
             "hmc-q-soa",
             q_bytes,
             max_storage,
@@ -1660,8 +1745,11 @@ impl CheesHmcGpuScratchSlot {
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
         )?;
-        grow_bound(
+        ensure_bound_gpu_buffer(
             &mut self.p_buf,
+            &mut self.bind_group,
+            &mut self.alloc_count,
+            device,
             "hmc-p-soa",
             p_bytes,
             max_storage,
@@ -1669,43 +1757,61 @@ impl CheesHmcGpuScratchSlot {
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
         )?;
-        grow_bound(
+        ensure_bound_gpu_buffer(
             &mut self.mean_buf,
+            &mut self.bind_group,
+            &mut self.alloc_count,
+            device,
             "hmc-target-mean",
             dim_bytes,
             max_storage,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         )?;
-        grow_bound(
+        ensure_bound_gpu_buffer(
             &mut self.inv_var_buf,
+            &mut self.bind_group,
+            &mut self.alloc_count,
+            device,
             "hmc-target-inv-var",
             dim_bytes,
             max_storage,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         )?;
-        grow_bound(
+        ensure_bound_gpu_buffer(
             &mut self.inv_mass_buf,
+            &mut self.bind_group,
+            &mut self.alloc_count,
+            device,
             "hmc-inv-mass",
             dim_bytes,
             max_storage,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         )?;
-        grow_bound(
+        ensure_bound_gpu_buffer(
             &mut self.accept_buf,
+            &mut self.bind_group,
+            &mut self.alloc_count,
+            device,
             "hmc-accept-counts",
             accept_bytes,
             max_storage,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         )?;
-        grow_bound(
+        ensure_bound_gpu_buffer(
             &mut self.q_prop_buf,
+            &mut self.bind_group,
+            &mut self.alloc_count,
+            device,
             "hmc-q-prop-soa",
             q_bytes,
             max_storage,
             wgpu::BufferUsages::STORAGE,
         )?;
-        grow_bound(
+        ensure_bound_gpu_buffer(
             &mut self.p_prop_buf,
+            &mut self.bind_group,
+            &mut self.alloc_count,
+            device,
             "hmc-p-prop-soa",
             p_bytes,
             max_storage,
@@ -1743,9 +1849,6 @@ impl CheesHmcGpuScratchSlot {
             self.alloc_count += 1;
         }
 
-        if bound_reallocated {
-            self.bind_group = None;
-        }
         Ok(())
     }
 }
@@ -1772,7 +1875,7 @@ struct BlockCsirGpuScratchSlot {
 
 #[cfg(feature = "vulkan")]
 impl BlockCsirGpuScratchSlot {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn ensure_buffers(
         &mut self,
         device: &wgpu::Device,
@@ -1789,64 +1892,71 @@ impl BlockCsirGpuScratchSlot {
             .min(limits.max_storage_buffer_binding_size);
         let max_buf = limits.max_buffer_size;
 
-        let mut bound_reallocated = false;
-        let mut grow_bound = |slot: &mut Option<SizedGpuBuffer>,
-                              label: &str,
-                              min_bytes: u64,
-                              max_bytes: u64,
-                              usage: wgpu::BufferUsages|
-         -> Result<(), GpuError> {
-            if ensure_gpu_buffer(slot, device, label, min_bytes, max_bytes, usage)? {
-                bound_reallocated = true;
-                self.alloc_count += 1;
-            }
-            Ok(())
-        };
-
-        grow_bound(
+        ensure_bound_gpu_buffer(
             &mut self.params_buf,
+            &mut self.bind_group,
+            &mut self.alloc_count,
+            device,
             "csir-params",
             32,
             max_buf,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         )?;
-        grow_bound(
+        ensure_bound_gpu_buffer(
             &mut self.prop_buf,
+            &mut self.bind_group,
+            &mut self.alloc_count,
+            device,
             "csir-proposals",
             prop_bytes,
             max_storage,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         )?;
-        grow_bound(
+        ensure_bound_gpu_buffer(
             &mut self.lw_buf,
+            &mut self.bind_group,
+            &mut self.alloc_count,
+            device,
             "csir-log-weights",
             lw_bytes,
             max_storage,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         )?;
-        grow_bound(
+        ensure_bound_gpu_buffer(
             &mut self.u_buf,
+            &mut self.bind_group,
+            &mut self.alloc_count,
+            device,
             "csir-uniforms",
             u_bytes,
             max_storage,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         )?;
-        grow_bound(
+        ensure_bound_gpu_buffer(
             &mut self.out_log_z,
+            &mut self.bind_group,
+            &mut self.alloc_count,
+            device,
             "csir-out-log-z",
             log_z_bytes,
             max_storage,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         )?;
-        grow_bound(
+        ensure_bound_gpu_buffer(
             &mut self.out_sel,
+            &mut self.bind_group,
+            &mut self.alloc_count,
+            device,
             "csir-out-sel",
             sel_bytes,
             max_storage,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         )?;
-        grow_bound(
+        ensure_bound_gpu_buffer(
             &mut self.out_rb,
+            &mut self.bind_group,
+            &mut self.alloc_count,
+            device,
             "csir-out-rb",
             rb_bytes,
             max_storage,
@@ -1884,9 +1994,6 @@ impl BlockCsirGpuScratchSlot {
             self.alloc_count += 1;
         }
 
-        if bound_reallocated {
-            self.bind_group = None;
-        }
         Ok(())
     }
 }
@@ -2463,7 +2570,7 @@ fn try_run_persistent_chees_hmc_wgpu(
         n_divergent,
         used_f32_forces: true,
         executed_on_device: true,
-        predicted_f32_roundoff_err: 0.0,
+        predicted_f32_roundoff_err: f64::NAN,
         final_means: q.coord_means(),
         final_vars: q.coord_vars(),
         total_grad_evals,
@@ -2476,8 +2583,10 @@ fn try_run_persistent_chees_hmc_wgpu(
 ///
 /// # Errors
 /// Returns [`GpuError::VulkanUnavailable`] if no Vulkan adapter is present,
-/// [`GpuError::InvalidLaunchShape`] or [`GpuError::ShapeMismatch`] on invalid launch inputs, or
-/// [`GpuError::VulkanComputeError`] on device readback failure.
+/// [`GpuError::InvalidLaunchShape`] or [`GpuError::ShapeMismatch`] on invalid launch inputs,
+/// [`GpuError::WeightExtinction`] if any block has a non-finite log-sum-exp across all
+/// candidates (all `-inf`, any `NaN`, or any `+inf`), or [`GpuError::VulkanComputeError`]
+/// on device readback failure.
 #[cfg(feature = "vulkan")]
 #[allow(
     clippy::cast_possible_truncation,
@@ -2535,6 +2644,13 @@ pub fn run_batched_block_csir_wgpu_reduction(
         u32::try_from(n_candidates).map_err(|_| GpuError::LaunchDimensionOverflow {
             detail: format!("n_candidates={n_candidates} exceeds u32::MAX"),
         })?;
+    if n_candidates_u32 == CSIR_WGSL_EXTINCTION_SENTINEL {
+        return Err(GpuError::LaunchDimensionOverflow {
+            detail: format!(
+                "n_candidates={n_candidates} collides with extinction sentinel ({CSIR_WGSL_EXTINCTION_SENTINEL})"
+            ),
+        });
+    }
     let d_u32 = u32::try_from(d).map_err(|_| GpuError::LaunchDimensionOverflow {
         detail: format!("block_dim={d} exceeds u32::MAX"),
     })?;
@@ -2707,6 +2823,7 @@ pub fn run_batched_block_csir_wgpu_reduction(
     )?;
     let rb_vec =
         crate::device::vulkan::readback_staging_buffer(device, st_rb, rb_bytes, bytes_to_f32_vec)?;
+    validate_csir_wgpu_blocks_not_extinct(&slot.lw_host, &sel_vec, n_blocks, n_candidates)?;
     Ok((log_z_vec, sel_vec, rb_vec))
 }
 
@@ -3338,8 +3455,9 @@ pub struct CheesHmcSoaResult {
     pub used_f32_forces: bool,
     /// Whether the kernel executed on a real Vulkan `wgpu` device (vs. CPU SoA host fallback).
     pub executed_on_device: bool,
-    /// Predicted `f32` roundoff energy error evaluated by the §4 gate (`0.0` when the
-    /// pre-GPU CPU gradient pass is skipped on the direct Vulkan device fast path).
+    /// Predicted `f32` roundoff energy error evaluated by the §4 gate (`f64::NAN` when the
+    /// pre-GPU CPU gradient pass is skipped on the direct Vulkan device fast path so callers
+    /// never mistake an unevaluated diagnostic for zero error and [`allow_f32_forces`] fails closed).
     pub predicted_f32_roundoff_err: f64,
     /// Final per-coordinate ensemble means across all particles.
     pub final_means: Vec<f64>,
@@ -6978,6 +7096,14 @@ mod weight_extinction_tests {
         let res1 = run_persistent_chees_hmc_soa(&target, &mut q, &mut p, &cfg)
             .expect("first GPU HMC call");
         assert!(res1.executed_on_device);
+        assert!(
+            res1.predicted_f32_roundoff_err.is_nan(),
+            "GPU fast path must report NaN (not fake 0.0) when pre-GPU eval_soa is skipped"
+        );
+        assert!(
+            !allow_f32_forces(res1.predicted_f32_roundoff_err, 1.0),
+            "unevaluated NaN predicted_f32_roundoff_err must fail closed under allow_f32_forces"
+        );
         assert_eq!(
             target.eval_calls.load(AtomicOrdering::Relaxed),
             0,
@@ -6994,6 +7120,7 @@ mod weight_extinction_tests {
 
     #[cfg(feature = "vulkan")]
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn vulkan_soa_scratch_slots_reuse_buffers_and_wgsl_csir_skips_neg_inf() {
         let report = validate_vnext_wgsl_shaders().expect("WGSL shaders must validate");
         if !report.wgpu_compiled {
@@ -7100,6 +7227,256 @@ mod weight_extinction_tests {
             sel[1], 2,
             "WGSL CSIR u near 1.0 must fall back to last_finite (2), never -inf K-1 (3)"
         );
+
+        // 3. WGSL CSIR all--inf block must fail closed with WeightExtinction for lowest failing block.
+        let lw_extinct = [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let extinct_err =
+            run_batched_block_csir_wgpu_reduction(&props, &lw_extinct, &[0.5, 0.5], 2, 4, false)
+                .expect_err("all--inf CSIR block must fail closed on Vulkan path");
+        assert!(
+            matches!(extinct_err, GpuError::WeightExtinction { ref detail } if detail.contains("block 1")),
+            "expected WeightExtinction on block 1, got {extinct_err:?}"
+        );
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn vulkan_scratch_slot_invalidates_bind_group_on_partial_growth_error() {
+        let report = validate_vnext_wgsl_shaders().expect("WGSL shaders must validate");
+        if !report.wgpu_compiled {
+            return;
+        }
+        let runtime = get_or_init_vulkan_soa_runtime().expect("runtime initialized");
+        let device = runtime.ctx.device();
+        let kernel = runtime.chees_hmc();
+
+        let mut hmc_slot = CheesHmcGpuScratchSlot::default();
+        hmc_slot
+            .ensure_buffers(device, runtime.ctx.limits(), 64, 64, 16, 64)
+            .expect("initial HMC slot alloc");
+        hmc_slot.bind_group = Some(
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("test-stale-bg-check"),
+                layout: &kernel.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: hmc_slot
+                            .params_buf
+                            .as_ref()
+                            .expect("params")
+                            .buffer
+                            .as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: hmc_slot
+                            .q_buf
+                            .as_ref()
+                            .expect("q")
+                            .buffer
+                            .as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: hmc_slot
+                            .p_buf
+                            .as_ref()
+                            .expect("p")
+                            .buffer
+                            .as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: hmc_slot
+                            .mean_buf
+                            .as_ref()
+                            .expect("mean")
+                            .buffer
+                            .as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: hmc_slot
+                            .inv_var_buf
+                            .as_ref()
+                            .expect("inv_var")
+                            .buffer
+                            .as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: hmc_slot
+                            .inv_mass_buf
+                            .as_ref()
+                            .expect("inv_mass")
+                            .buffer
+                            .as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: hmc_slot
+                            .accept_buf
+                            .as_ref()
+                            .expect("accept")
+                            .buffer
+                            .as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: hmc_slot
+                            .q_prop_buf
+                            .as_ref()
+                            .expect("q_prop")
+                            .buffer
+                            .as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: hmc_slot
+                            .p_prop_buf
+                            .as_ref()
+                            .expect("p_prop")
+                            .buffer
+                            .as_entire_binding(),
+                    },
+                ],
+            }),
+        );
+        // Tight limits allow `q_buf` to grow (128 <= 256) but fail on `accept_buf` (512 > 256).
+        let tight_limits = crate::device::VulkanDeviceLimits {
+            max_buffer_size: 256,
+            max_storage_buffer_binding_size: 256,
+            max_compute_workgroups_per_dimension: 65_535,
+        };
+        let err = hmc_slot
+            .ensure_buffers(device, tight_limits, 128, 64, 16, 512)
+            .expect_err("accept_bytes > 256 must fail");
+        assert!(matches!(err, GpuError::InvalidLaunchShape(_)));
+        assert!(
+            hmc_slot.bind_group.is_none(),
+            "bind_group must be invalidated immediately when q_buf is replaced before a later error"
+        );
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn csir_wgpu_readback_extinction_guard_matches_cpu_parity() {
+        // All -inf on block 1 -> deterministic WeightExtinction naming block 1.
+        let lw_extinct = [
+            0.0_f32,
+            0.0,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        let err = validate_csir_wgpu_blocks_not_extinct(
+            &lw_extinct,
+            &[
+                0,
+                CSIR_WGSL_EXTINCTION_SENTINEL,
+                CSIR_WGSL_EXTINCTION_SENTINEL,
+            ],
+            3,
+            2,
+        )
+        .expect_err("all--inf block 1 must fail closed");
+        assert!(
+            matches!(err, GpuError::WeightExtinction { ref detail } if detail.contains("block 1")),
+            "expected lowest failing block 1, got {err:?}"
+        );
+
+        // Even if GPU driver did not emit sentinel, NaN / +inf / all--inf still fail closed.
+        for bad in [f32::NAN, f32::INFINITY] {
+            let lw_bad = [0.0_f32, 0.0, 0.0, bad];
+            let err = validate_csir_wgpu_blocks_not_extinct(&lw_bad, &[0, 0], 2, 2)
+                .expect_err("NaN/+inf must fail closed");
+            assert!(
+                matches!(err, GpuError::WeightExtinction { ref detail } if detail.contains("block 1")),
+                "expected WeightExtinction on block 1 for {bad}, got {err:?}"
+            );
+        }
+
+        // GPU sentinel alone also fails closed.
+        let lw_ok = [0.0_f32, 0.0, 0.0, 0.0];
+        let err = validate_csir_wgpu_blocks_not_extinct(
+            &lw_ok,
+            &[0, CSIR_WGSL_EXTINCTION_SENTINEL],
+            2,
+            2,
+        )
+        .expect_err("GPU extinction sentinel must fail closed");
+        assert!(
+            matches!(err, GpuError::WeightExtinction { ref detail } if detail.contains("block 1"))
+        );
+
+        // Conditional finite incumbent (slot 0) + all--inf fresh slots (1..K) stays valid (Ok).
+        let lw_cond_valid = [0.0_f32, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        validate_csir_wgpu_blocks_not_extinct(&lw_cond_valid, &[0], 1, 3)
+            .expect("finite incumbent with all--inf fresh proposals must remain valid");
+    }
+
+    #[test]
+    fn wgsl_smc_last_positive_idx_algorithm_handles_cdf_undershoot() {
+        // Mirror exact O(log N) binary search from `smc_systematic_resample_soa` in f32.
+        let wgsl_resample = |cdf: &[f32], u0: f32, aid: u32, n_ancestors: u32| -> usize {
+            let n_particles = cdf.len();
+            let total_mass = cdf[n_particles - 1];
+            let mut lp_lo = 0_usize;
+            let mut lp_hi = n_particles - 1;
+            while lp_lo < lp_hi {
+                let mid = usize::midpoint(lp_lo, lp_hi);
+                if cdf[mid] < total_mass {
+                    lp_lo = mid + 1;
+                } else {
+                    lp_hi = mid;
+                }
+            }
+            let last_positive_idx = lp_lo;
+
+            #[allow(clippy::cast_precision_loss)]
+            let u = ((u0 + (aid as f32)) / (n_ancestors as f32)) * total_mass;
+            let mut lo = 0_usize;
+            let mut hi = last_positive_idx;
+            while lo < hi {
+                let mid = usize::midpoint(lo, hi);
+                if cdf[mid] <= u {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+
+        // Exact Astra counterexample: CDF undershoots 1.0 with trailing zero-weight slot.
+        let cdf_undershoot = [0.999_999_94_f32, 0.999_999_94_f32];
+        assert_eq!(wgsl_resample(&cdf_undershoot, 0.999_999_94_f32, 0, 1), 0);
+        assert_eq!(wgsl_resample(&cdf_undershoot, 0.0_f32, 0, 1), 0);
+
+        // Leading, interior, and trailing zero-weight slots with CDF undershoot.
+        let half_mass = 0.5_f32 * 0.999_999_94_f32;
+        let cdf_mixed = [
+            0.0_f32,
+            half_mass,
+            half_mass,
+            0.999_999_94_f32,
+            0.999_999_94_f32,
+        ];
+        assert_eq!(wgsl_resample(&cdf_mixed, 0.0_f32, 0, 4), 1);
+        assert_eq!(wgsl_resample(&cdf_mixed, 0.0_f32, 2, 4), 3);
+        assert_eq!(wgsl_resample(&cdf_mixed, 0.999_999_94_f32, 3, 4), 3);
     }
 
     #[cfg(feature = "vulkan")]
