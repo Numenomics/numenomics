@@ -7808,11 +7808,26 @@ fn lit_to_f64(lit: &Literal) -> f64 {
     }
 }
 
-fn sum_exprs(exprs: Vec<Expr>) -> Expr {
-    exprs
-        .into_iter()
-        .reduce(|a, b| a + b)
-        .unwrap_or(Expr::c(0.0))
+/// Sums `exprs` using pairwise balanced binary reduction (`O(log N)` tree depth) to avoid
+/// stack overflow on recursive `Expr` traversal/drop at large `N` (e.g. `N = 7,305`) and improve
+/// floating-point summation accuracy.
+fn sum_exprs(mut exprs: Vec<Expr>) -> Expr {
+    if exprs.is_empty() {
+        return Expr::c(0.0);
+    }
+    while exprs.len() > 1 {
+        let mut next = Vec::with_capacity(exprs.len().div_ceil(2));
+        let mut iter = exprs.into_iter();
+        while let Some(a) = iter.next() {
+            if let Some(b) = iter.next() {
+                next.push(a + b);
+            } else {
+                next.push(a);
+            }
+        }
+        exprs = next;
+    }
+    exprs.pop().unwrap_or_else(|| Expr::c(0.0))
 }
 
 fn bcast_elem(t: &SymTensor, k: usize) -> Result<Expr, String> {

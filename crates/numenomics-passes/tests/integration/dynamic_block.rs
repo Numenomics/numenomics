@@ -2621,4 +2621,31 @@ model whitened_primal_cancel_1e8[P = 16, Obs](
     for &v in &mode_vars[0].1[1..] {
         assert!(v.abs() < 1e-195, "expected ~0 for inactive coords, got {v}");
     }
+
+    // Large-N nonzero-mu0 check (N = 8192) proving balanced pairwise `sum_exprs` has O(log N)
+    // tree depth with zero stack overflow during lowering, evaluation, or drop!
+    let n_large = 8192_usize;
+    let mut x_large = vec![0.0_f64; n_large * p];
+    for i in 0..n_large {
+        x_large[i * p] = 0.25 * ((i % 17) as f64 - 8.0);
+    }
+    let mut mu_mask_lg = vec![0.0_f64; p];
+    mu_mask_lg[0] = 1.0;
+    let y_large: Vec<f64> = (0..n_large)
+        .map(|i| x_large[i * p] + 0.5 * ((i % 11) as f64 - 5.0))
+        .collect();
+    let d_large = BoundData::new()
+        .with_dim("P", p)
+        .with_dim("Obs", n_large)
+        .with_reals("X", x_large)
+        .with_reals("mu_mask", mu_mask_lg)
+        .with_reals("y", y_large);
+    let plan_lg = compile_plan(&model, CompileOptions::default()).expect("plan_lg");
+    let post_lg = ReducedPosterior::bind(plan_lg, &d_large).expect("bind large N=8192");
+    let mut ev_lg = post_lg.evaluator();
+    let mut g_lg = vec![0.0; q.len()];
+    assert!(matches!(
+        ev_lg.value_grad(&q, &mut g_lg),
+        Outcome::Finite(_)
+    ));
 }
