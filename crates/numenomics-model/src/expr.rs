@@ -777,6 +777,21 @@ pub const QR_THIN_Q_KERNEL: &str = "qr_thin_Q";
 pub const QR_THIN_R_KERNEL: &str = "qr_thin_R";
 /// Registered kernel name for `Stage::Data` dense square matrix inverse `inverse(A) -> real[N, N]`.
 pub const MATRIX_INVERSE_KERNEL: &str = "inverse";
+/// Registered kernel name for Stan-scaled thin-QR factor `Q_ast = sqrt(N - 1) * Q` (`real[N, P]`).
+pub const THIN_QR_Q_AST_KERNEL: &str = "thin_qr.q_ast";
+/// Registered kernel name for Stan-scaled thin-QR inverse factor `R_ast^{-1} = sqrt(N - 1) * R^{-1}` (`real[P, P]`).
+pub const THIN_QR_R_AST_INV_KERNEL: &str = "thin_qr.r_ast_inv";
+/// Registered kernel name for Stan-scaled thin-QR exact log-Jacobian `-sum_i ln |R_ast[i, i]|` (scalar).
+pub const THIN_QR_LOG_ABS_DET_INV_KERNEL: &str = "thin_qr.log_abs_det_inv";
+/// Registered kernel name for Helmert intercept-mean collapsed joint prior
+/// `N(mu_eff | mu_0, tau_0^2 + sigma^2 / K) * N(v | 0, sigma^2 I_{K-1})`.
+pub const HELMERT_COLLAPSED_PRIOR_KERNEL: &str = "helmert.intercept_mean_prior";
+/// Registered kernel name for partial-centering forward diffeomorphism
+/// `theta[g] = mu_g + sigma_g^(alpha_g) * z[g]` (`NumenomicsPPL.partialCenterFwd`).
+pub const PARTIAL_CENTER_FWD_KERNEL: &str = "partial_center.fwd";
+/// Registered kernel name for partial-centering latent prior
+/// `z[g] ~ N(0, sigma_g^(2 * (1 - alpha_g)))` (`NumenomicsPPL.partialCenter_hierarchical_sound`).
+pub const PARTIAL_CENTER_PRIOR_KERNEL: &str = "partial_center.prior";
 /// Kernel name prefix for user-defined explicit RK4(5) symbolic ODE RHS definitions.
 pub const ODE_RK45_USER_PREFIX: &str = "ode_rk45.user:";
 /// Kernel name prefix for user-defined stiff TR-BDF2 symbolic ODE RHS definitions.

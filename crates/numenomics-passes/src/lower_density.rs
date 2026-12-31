@@ -9,10 +9,11 @@
 use crate::conjugate::NonGaussianConjugateElimination;
 use crate::dynamic_block::{DynamicBlockElimination, extract_sole_obs_group_index_var};
 use crate::logquad_multi_obs::MultiObsBlockDiagElimination;
-use crate::non_center::NonCenterRewrite;
+use crate::non_center::{NonCenterRewrite, PartialCenterRewrite};
 use crate::plan::{AblatablePass, CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use crate::runtime::BoundData;
 use crate::runtime::bijectors::{UNIT_VECTOR_MIN_NORM_SQ, chol_cov_packed_len, decode_flat_coords};
+use crate::thin_qr::{ThinQrConfig, ThinQrDesignReport, ThinQrRewrite, stan_scaled_thin_qr};
 use numenomics_cert::{ConjugateFamily, ConjugateObsAccess, DynamicBlockTermAccess, ObsIndexSpec};
 use numenomics_core::dense::{matrix_inverse_row_major, qr_thin_row_major};
 use numenomics_core::special::{HALF_LN_2PI, LN_PI, lgamma};
@@ -24,10 +25,12 @@ use numenomics_ir::sparse_gaussian::{SparseGaussianPlan, SparseGaussianWorkspace
 use numenomics_ir::{CompiledDensity, ProgramScratch};
 use numenomics_model::{
     Atom, BijectorKind, Bounds, Density, DensityKernel, DimId, DistFamily, DistModifier, Dtype,
-    ExprId, ExprKind, Factor, FactorId, FactorKind, GpKernel, LinOp, Literal,
-    MATRIX_INVERSE_KERNEL, MapOp, Model, ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS,
-    ODE_RK45_DEFAULT_RTOL, ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR,
+    ExprId, ExprKind, Factor, FactorId, FactorKind, GpKernel, HELMERT_COLLAPSED_PRIOR_KERNEL,
+    LinOp, Literal, MATRIX_INVERSE_KERNEL, MapOp, Model, ODE_RK45_DEFAULT_ATOL,
+    ODE_RK45_DEFAULT_MAX_STEPS, ODE_RK45_DEFAULT_RTOL, ODE_RK45_LOTKA_VOLTERRA,
+    ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR, PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL,
     QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL, ScanOutput, Support,
+    THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL,
     VEC_LIKE_KERNEL, VarDecl, VarId, VarKind, expr_uses_plate_index, project_broadcast_flat_index,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -514,6 +517,9 @@ pub(crate) fn lower_post_constrained(
         total_unconstrained_dim,
         unconstrained,
     )?;
+    fwd_ctx
+        .builder
+        .set_opt_flags(plan.ablated_passes.program_opt_flags());
 
     // 3. Lower state variables in topological support-bound dependency order.
     let topo_order = topo_sort_state_vars(density, &plan.model)?;
@@ -550,15 +556,29 @@ pub(crate) fn lower_post_constrained(
         .iter()
         .map(|nc| (nc.centered_var, nc))
         .collect();
+    let pc_by_centered: BTreeMap<VarId, &PartialCenterRewrite> = plan
+        .partial_centerings
+        .iter()
+        .map(|pc| (pc.centered_var, pc))
+        .collect();
+    let qr_by_beta: BTreeMap<VarId, &ThinQrRewrite> = plan
+        .thin_qr_rewrites
+        .iter()
+        .map(|qr| (qr.beta_var, qr))
+        .collect();
     let det_topo_order = topo_sort_deterministic_vars(density, &plan.model, &nc_by_centered)?;
     for &idx in &det_topo_order {
         let dv = &density.deterministic_vars[idx];
-        let _ = ctx.lower_det_var(dv, &nc_by_centered)?;
+        let _ = ctx.lower_det_var(dv, &nc_by_centered, &pc_by_centered, &qr_by_beta)?;
     }
 
-    // 5b. When Pass 5 non-centerings are present, compile a direct constrained-space
-    //     reconstruction map `theta -> [centered_0..., ..., nc_log_jacobian]`.
-    let nc_recon = if plan.non_centerings.is_empty() {
+    // 5b. When Pass 5 deterministic reparameterizations (non-centerings, partial centerings,
+    //     or thin-QR) are present, compile a direct constrained-space reconstruction map
+    //     `theta -> [reconstructed_0..., ..., pass5_log_jacobian]`.
+    let nc_recon = if plan.non_centerings.is_empty()
+        && plan.partial_centerings.is_empty()
+        && plan.thin_qr_rewrites.is_empty()
+    {
         None
     } else {
         let mut nc_ctx = LowerCtx::new(
@@ -581,12 +601,38 @@ pub(crate) fn lower_post_constrained(
         let mut nc_jac_terms = Vec::new();
         for &idx in &det_topo_order {
             let dv = &density.deterministic_vars[idx];
-            if let Some(jac_terms) = nc_ctx.lower_det_var(dv, &nc_by_centered)? {
+            if let Some(jac_terms) =
+                nc_ctx.lower_det_var(dv, &nc_by_centered, &pc_by_centered, &qr_by_beta)?
+            {
                 nc_jac_terms.extend(jac_terms);
             }
         }
-        let mut slices = Vec::with_capacity(plan.non_centerings.len());
+        let mut slices = Vec::with_capacity(
+            plan.non_centerings.len() + plan.partial_centerings.len() + plan.thin_qr_rewrites.len(),
+        );
         let mut out_exprs = Vec::new();
+        for qr in &plan.thin_qr_rewrites {
+            let t = nc_ctx
+                .vars
+                .get(&qr.beta_var)
+                .ok_or_else(|| format!("missing lowered thin-QR variable `{}`", qr.beta_name))?;
+            let off = out_exprs.len();
+            let len = t.data.len();
+            out_exprs.extend(t.data.iter().cloned());
+            slices.push((qr.beta_name.clone(), off, len));
+        }
+        for pc in &plan.partial_centerings {
+            let t = nc_ctx.vars.get(&pc.centered_var).ok_or_else(|| {
+                format!(
+                    "missing lowered partial-centered variable `{}`",
+                    pc.centered_name
+                )
+            })?;
+            let off = out_exprs.len();
+            let len = t.data.len();
+            out_exprs.extend(t.data.iter().cloned());
+            slices.push((pc.centered_name.clone(), off, len));
+        }
         for nc in &plan.non_centerings {
             let t = nc_ctx.vars.get(&nc.centered_var).ok_or_else(|| {
                 format!(
@@ -628,7 +674,7 @@ pub(crate) fn lower_post_constrained(
         }
         for &idx in &det_topo_order {
             let dv = &density.deterministic_vars[idx];
-            let _ = mo_ctx.lower_det_var(dv, &nc_by_centered)?;
+            let _ = mo_ctx.lower_det_var(dv, &nc_by_centered, &pc_by_centered, &qr_by_beta)?;
         }
         let mut blocks = Vec::with_capacity(plan.multi_obs_eliminations.len());
         let mut out_exprs = Vec::new();
@@ -672,7 +718,7 @@ pub(crate) fn lower_post_constrained(
         }
         for &idx in &det_topo_order {
             let dv = &density.deterministic_vars[idx];
-            let _ = db_ctx.lower_det_var(dv, &nc_by_centered)?;
+            let _ = db_ctx.lower_det_var(dv, &nc_by_centered, &pc_by_centered, &qr_by_beta)?;
         }
         let mut blocks = Vec::with_capacity(plan.dynamic_block_eliminations.len());
         let mut out_exprs = Vec::new();
@@ -751,7 +797,7 @@ pub(crate) fn lower_post_constrained(
         }
         for &idx in &det_topo_order {
             let dv = &density.deterministic_vars[idx];
-            let _ = conj_ctx.lower_det_var(dv, &nc_by_centered)?;
+            let _ = conj_ctx.lower_det_var(dv, &nc_by_centered, &pc_by_centered, &qr_by_beta)?;
         }
         let mut blocks = Vec::with_capacity(plan.conjugate_eliminations.len());
         let mut out_exprs = Vec::new();
@@ -836,6 +882,10 @@ pub(crate) fn lower_post_constrained_peeled(
     let density = &plan.post_constrained;
     let dim_sizes = resolve_all_dims(&plan.model, data)?;
     let mut ctx = LowerCtx::new(density, &plan.model, &dim_sizes, data, dim, true)?;
+    ctx.builder
+        .set_opt_flags(plan.ablated_passes.program_opt_flags());
+    ctx.enable_batched_mv_normal = !plan.ablated_passes.contains(AblatablePass::BatchedMvNormal);
+    ctx.enable_check_elision = !plan.ablated_passes.contains(AblatablePass::CheckElision);
 
     let nc_by_centered: BTreeMap<VarId, &NonCenterRewrite> = plan
         .non_centerings
@@ -843,6 +893,8 @@ pub(crate) fn lower_post_constrained_peeled(
         .map(|nc| (nc.centered_var, nc))
         .collect();
     let det_topo_order = topo_sort_deterministic_vars(density, &plan.model, &nc_by_centered)?;
+    let empty_pc = BTreeMap::new();
+    let empty_qr = BTreeMap::new();
     for &idx in &det_topo_order {
         let dv = &density.deterministic_vars[idx];
         if dv.id == peeled_var {
@@ -852,7 +904,7 @@ pub(crate) fn lower_post_constrained_peeled(
                 .insert(dv.id, SymTensor::from_vec(dv.ty.dims.clone(), shape, slots));
             continue;
         }
-        let _ = ctx.lower_det_var(dv, &nc_by_centered)?;
+        let _ = ctx.lower_det_var(dv, &nc_by_centered, &empty_pc, &empty_qr)?;
     }
 
     for f in &density.factors {
@@ -884,6 +936,8 @@ pub(crate) fn eval_static_data_mask_over_plate(
     let dim_sizes = resolve_all_dims(&plan.model, data)?;
     let mut ctx = LowerCtx::new(density, &plan.model, &dim_sizes, data, 0, false)?;
     let empty_nc = BTreeMap::new();
+    let empty_partial = BTreeMap::new();
+    let empty_qr = BTreeMap::new();
     let det_topo_order = topo_sort_deterministic_vars(density, &plan.model, &empty_nc)?;
     for &idx in &det_topo_order {
         let dv = &density.deterministic_vars[idx];
@@ -891,7 +945,7 @@ pub(crate) fn eval_static_data_mask_over_plate(
             dv.ty.stage,
             numenomics_model::Stage::Static | numenomics_model::Stage::Data
         ) {
-            let _ = ctx.lower_det_var(dv, &empty_nc)?;
+            let _ = ctx.lower_det_var(dv, &empty_nc, &empty_partial, &empty_qr)?;
         }
     }
     let mut out = Vec::with_capacity(plate_len);
@@ -1165,6 +1219,13 @@ fn unconstrained_len_for_var(
         }
         Some(BijectorKind::Simplex { dim } | BijectorKind::ZeroSum { dim }) => {
             let k = dim_sizes[dim];
+            if matches!(bij, Some(BijectorKind::ZeroSum { .. }))
+                && k == 0
+                && c_len == 0
+                && v.ty.dims.last() == Some(dim)
+            {
+                return Ok(0);
+            }
             if k == 0 || c_len == 0 || !c_len.is_multiple_of(k) || v.ty.dims.last() != Some(dim) {
                 return Err(format!(
                     "{bij:?} `{}` invalid len {c_len} for trailing dim {k}",
@@ -1637,6 +1698,11 @@ struct LowerCtx<'a> {
     enable_batched_mv_normal: bool,
     /// Enable `AssertPosFinite` check deduplication / bijector-check elision.
     enable_check_elision: bool,
+    /// Cached Stan-scaled thin-QR decompositions keyed by the design matrix `ExprId` so
+    /// row-dot models (`dot(Q_ast[i], theta)`) and `Q_ast` / `R_ast^{-1}` / `log_abs_det_inv`
+    /// compute QR exactly once per design matrix and enforce the same rank & condition-number
+    /// checks at bind time as at compile time.
+    thin_qr_cache: BTreeMap<ExprId, (Vec<DimId>, Vec<usize>, ThinQrDesignReport)>,
     always_outside_support: bool,
 }
 
@@ -1756,17 +1822,64 @@ impl<'a> LowerCtx<'a> {
             asserted_pos_finite: BTreeSet::new(),
             enable_batched_mv_normal: true,
             enable_check_elision: true,
+            thin_qr_cache: BTreeMap::new(),
             always_outside_support: false,
         })
+    }
+
+    fn child_builder(&self, dim: usize) -> NativeDensityBuilder {
+        let mut b = NativeDensityBuilder::over_reals(dim);
+        b.set_opt_flags(self.builder.opt_flags());
+        b
+    }
+
+    fn get_or_compute_thin_qr(
+        &mut self,
+        x_expr: ExprId,
+        kernel: &str,
+    ) -> Result<&(Vec<DimId>, Vec<usize>, ThinQrDesignReport), String> {
+        if !self.thin_qr_cache.contains_key(&x_expr) {
+            let mat = self.lower_expr(x_expr)?;
+            if mat.dims.len() != 2 {
+                return Err(format!(
+                    "`{kernel}` requires a 2D matrix, got shape {:?}",
+                    mat.shape
+                ));
+            }
+            let raw: Vec<f64> = mat
+                .data
+                .iter()
+                .map(|e| {
+                    e.as_const()
+                        .ok_or_else(|| format!("`{kernel}` requires a Static or Data stage matrix"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let report = stan_scaled_thin_qr(
+                &raw,
+                mat.shape[0],
+                mat.shape[1],
+                ThinQrConfig {
+                    force: true,
+                    ..ThinQrConfig::default()
+                },
+            )
+            .map_err(|reason| format!("`{kernel}`: {reason}"))?;
+            self.thin_qr_cache
+                .insert(x_expr, (mat.dims, mat.shape, report));
+        }
+        Ok(&self.thin_qr_cache[&x_expr])
     }
 
     /// Lowers one deterministic variable into `self.vars` from its certified `dv.init`.
     /// For Pass 5 non-centered bindings, verifies `dv.init` matches the certified affine
     /// form `loc + scale * z` and returns the per-block log-Jacobian terms `∑ ln(scale_g)`.
+    #[allow(clippy::too_many_lines)]
     fn lower_det_var(
         &mut self,
         dv: &VarDecl,
         nc_by_centered: &BTreeMap<VarId, &NonCenterRewrite>,
+        pc_by_centered: &BTreeMap<VarId, &PartialCenterRewrite>,
+        qr_by_beta: &BTreeMap<VarId, &ThinQrRewrite>,
     ) -> Result<Option<Vec<Expr>>, String> {
         let init = dv
             .init
@@ -1822,6 +1935,75 @@ impl<'a> LowerCtx<'a> {
                 }
             }
             return Ok(Some(jac_terms));
+        }
+
+        if let Some(pc) = pc_by_centered.get(&dv.id) {
+            let tensor = self.lower_expr(init)?;
+            let g_len = self.dim_sizes[&pc.plate_dim];
+            if tensor.data.len() != g_len {
+                return Err(format!(
+                    "partial-centered variable `{}` lowered len {} != plate dim `{}` len {g_len}",
+                    pc.centered_name,
+                    tensor.data.len(),
+                    pc.plate_dim_name
+                ));
+            }
+            self.vars.insert(dv.id, tensor);
+
+            let scale_t = self.lower_expr(pc.scale)?;
+            if scale_t.data.len() != 1 && scale_t.data.len() != g_len {
+                return Err(format!(
+                    "partial-centered scale for `{}` len {} != 1 or {g_len}",
+                    pc.centered_name,
+                    scale_t.data.len()
+                ));
+            }
+            let mut jac_terms = Vec::new();
+            for g in 0..g_len {
+                let alpha_g = if pc.alphas.len() == 1 {
+                    pc.alphas[0]
+                } else {
+                    pc.alphas[g]
+                };
+                if alpha_g != 0.0 {
+                    let s_g = if scale_t.data.len() == 1 {
+                        scale_t.data[0].clone()
+                    } else {
+                        scale_t.data[g].clone()
+                    };
+                    jac_terms.push(Expr::c(alpha_g) * s_g.ln());
+                }
+            }
+            return Ok(Some(jac_terms));
+        }
+
+        if let Some(qr) = qr_by_beta.get(&dv.id) {
+            let tensor = self.lower_expr(init)?;
+            self.vars.insert(dv.id, tensor);
+            // Constant Jacobian `-sum_i ln |R_ast[i, i]|` for `beta = R_ast^{-1} theta`.
+            let design_t =
+                self.vars.get(&qr.design_var).cloned().ok_or_else(|| {
+                    format!("missing design matrix `{}` for thin-QR", qr.design_name)
+                })?;
+            let raw: Vec<f64> = design_t
+                .data
+                .iter()
+                .map(|e| {
+                    e.as_const().ok_or_else(|| {
+                        format!("thin-QR design `{}` must be Stage::Data", qr.design_name)
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let n = design_t.shape[0];
+            let p = design_t.shape[1];
+            let (_, r) = qr_thin_row_major(n, p, &raw).map_err(|e| format!("thin-QR: {e}"))?;
+            #[allow(clippy::cast_precision_loss)]
+            let c = ((n - 1) as f64).sqrt();
+            let mut log_det_inv = 0.0_f64;
+            for i in 0..p {
+                log_det_inv -= (r[i * p + i] / c).abs().ln();
+            }
+            return Ok(Some(vec![Expr::c(log_det_inv)]));
         }
 
         let tensor = self.lower_expr(init)?;
@@ -2004,30 +2186,35 @@ impl<'a> LowerCtx<'a> {
             }
             Some(BijectorKind::ZeroSum { dim }) => {
                 let k_dim = self.dim_sizes[dim];
-                let rows = lv.c_len / k_dim;
-                let u_row = k_dim.saturating_sub(1);
-                // Plated orthonormal Helmert matrix (`platedZeroSumFwd` in `BijectorsV010.lean`),
-                // exact isometry with `log|det J| = 0`.
-                let mut out = Vec::with_capacity(lv.c_len);
-                for r in 0..rows {
-                    let u_base = lv.u_offset + r * u_row;
-                    let mut row_out = vec![Expr::c(0.0); k_dim];
-                    for j in 0..u_row {
-                        #[allow(clippy::cast_precision_loss)]
-                        let jf = (j + 1) as f64;
-                        let u = Expr::slot(u_base + j);
-                        let pos = 1.0 / (jf * (jf + 1.0)).sqrt();
-                        let neg = -jf * pos;
-                        for slot in row_out.iter_mut().take(j + 1) {
-                            *slot = slot.clone() + Expr::c(pos) * u.clone();
+                if let Some(rows) = lv.c_len.checked_div(k_dim) {
+                    let u_row = k_dim.saturating_sub(1);
+                    // Exact O(K) suffix-sum plated orthonormal Helmert transform
+                    // (`platedZeroSumFwd` in `BijectorsV010.lean`), exact isometry with `log|det J| = 0`.
+                    let mut out = Vec::with_capacity(lv.c_len);
+                    for r in 0..rows {
+                        let u_base = lv.u_offset + r * u_row;
+                        let mut row_out = vec![Expr::c(0.0); k_dim];
+                        if k_dim > 1 {
+                            let mut suffix = Expr::c(0.0);
+                            for i in (1..k_dim).rev() {
+                                #[allow(clippy::cast_precision_loss)]
+                                let jf = i as f64;
+                                let pos = 1.0 / (jf * (jf + 1.0)).sqrt();
+                                let neg = -jf * pos;
+                                let u = Expr::slot(u_base + (i - 1));
+                                row_out[i] = self
+                                    .builder
+                                    .bind(&(suffix.clone() + Expr::c(neg) * u.clone()))?;
+                                suffix = self.builder.bind(&(suffix + Expr::c(pos) * u))?;
+                            }
+                            row_out[0] = suffix;
                         }
-                        row_out[j + 1] = row_out[j + 1].clone() + Expr::c(neg) * u;
+                        out.extend(row_out);
                     }
-                    for e in row_out {
-                        out.push(self.builder.bind(&e)?);
-                    }
+                    out
+                } else {
+                    Vec::new()
                 }
-                out
             }
             Some(BijectorKind::CholCorr { dim }) => {
                 let n = self.dim_sizes[dim];
@@ -3120,7 +3307,7 @@ impl<'a> LowerCtx<'a> {
             density: self.density,
             model: self.model,
             dim_sizes: self.dim_sizes,
-            builder: NativeDensityBuilder::over_reals(n_cap),
+            builder: self.child_builder(n_cap),
             vars: remapped_vars.clone(),
             expr_overrides: remapped_overrides.clone(),
             plate_indices: self.plate_indices.clone(),
@@ -3134,13 +3321,14 @@ impl<'a> LowerCtx<'a> {
             asserted_pos_finite: BTreeSet::new(),
             enable_batched_mv_normal: false,
             enable_check_elision: false,
+            thin_qr_cache: BTreeMap::new(),
             always_outside_support: false,
         };
         let else_ctx = Self {
             density: self.density,
             model: self.model,
             dim_sizes: self.dim_sizes,
-            builder: NativeDensityBuilder::over_reals(n_cap),
+            builder: self.child_builder(n_cap),
             vars: remapped_vars,
             expr_overrides: remapped_overrides,
             plate_indices: self.plate_indices.clone(),
@@ -3154,6 +3342,7 @@ impl<'a> LowerCtx<'a> {
             asserted_pos_finite: BTreeSet::new(),
             enable_batched_mv_normal: false,
             enable_check_elision: false,
+            thin_qr_cache: BTreeMap::new(),
             always_outside_support: false,
         };
         (captured, then_ctx, else_ctx)
@@ -3189,7 +3378,7 @@ impl<'a> LowerCtx<'a> {
                     .iter()
                     .product::<usize>()
                     .max(usize::from(shape.is_empty()));
-                branch_ctx.builder = NativeDensityBuilder::over_reals(n_cap);
+                branch_ctx.builder = branch_ctx.child_builder(n_cap);
                 Ok(SymTensor::from_vec(
                     dims,
                     shape,
@@ -5379,6 +5568,46 @@ impl<'a> LowerCtx<'a> {
                 .ok_or_else(|| format!("unresolved variable reference {vid:?}"))?;
             return gather_tensor(src, dim, axis_occ, &idx_t);
         }
+        // Fast path for row-dot Thin-QR (`Q_ast[i]` inside `plate i in N`): compute and cache
+        // `stan_scaled_thin_qr` once per design matrix and slice only the `P` entries of row `i`.
+        if !self.expr_overrides.contains_key(&source)
+            && axis_occ == 0
+            && let Some(ExprKind::Call { kernel, args }) =
+                self.density.exprs.get(source).map(|n| &n.kind)
+            && kernel.0 == THIN_QR_Q_AST_KERNEL
+            && args.len() == 1
+        {
+            let x_expr = args[0];
+            let idx_t = self.lower_expr(index)?;
+            if idx_t.dims.is_empty()
+                && let Some(raw_idx) = idx_t.data[0].as_const()
+            {
+                let (dims, shape, report) =
+                    self.get_or_compute_thin_qr(x_expr, THIN_QR_Q_AST_KERNEL)?;
+                if dims.len() == 2 && dims[0] == dim {
+                    let n = shape[0];
+                    let p = shape[1];
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    if !raw_idx.is_finite()
+                        || raw_idx < 0.0
+                        || raw_idx.fract() != 0.0
+                        || (raw_idx as usize) >= n
+                    {
+                        return Err(format!(
+                            "gather index {raw_idx} out of bounds for `{THIN_QR_Q_AST_KERNEL}` dim size {n}"
+                        ));
+                    }
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let row = raw_idx as usize;
+                    let row_slice: Vec<Expr> = report.q_ast[row * p..(row + 1) * p]
+                        .iter()
+                        .copied()
+                        .map(Expr::c)
+                        .collect();
+                    return Ok(SymTensor::from_vec(vec![dims[1]], vec![p], row_slice));
+                }
+            }
+        }
         let src = self.lower_expr(source)?;
         let idx_t = self.lower_expr(index)?;
         gather_tensor(&src, dim, axis_occ, &idx_t)
@@ -5633,6 +5862,41 @@ impl<'a> LowerCtx<'a> {
                 inputs,
                 params,
             } => self.lower_gp_kernel(*dim, *kernel, *inputs, params),
+            LinOp::Kron(a, b) => {
+                let ta = self.lower_linop(a)?;
+                let tb = self.lower_linop(b)?;
+                if ta.shape.len() != 2
+                    || ta.shape[0] != ta.shape[1]
+                    || tb.shape.len() != 2
+                    || tb.shape[0] != tb.shape[1]
+                {
+                    return Err(format!(
+                        "LinOp::Kron requires square 2D operators, got {:?} and {:?}",
+                        ta.shape, tb.shape
+                    ));
+                }
+                let n1 = ta.shape[0];
+                let n2 = tb.shape[0];
+                let n = n1 * n2;
+                let mut out = vec![Expr::c(0.0); n * n];
+                for i1 in 0..n1 {
+                    for i2 in 0..n2 {
+                        let row = (i1 * n2 + i2) * n;
+                        for j1 in 0..n1 {
+                            let a_ij = &ta.data[i1 * n1 + j1];
+                            let col_base = j1 * n2;
+                            for j2 in 0..n2 {
+                                let b_ij = &tb.data[i2 * n2 + j2];
+                                out[row + col_base + j2] =
+                                    self.builder.bind(&(a_ij.clone() * b_ij.clone()))?;
+                            }
+                        }
+                    }
+                }
+                let d1 = ta.dims[0];
+                let d2 = tb.dims[0];
+                Ok(SymTensor::from_vec(vec![d1, d2, d1, d2], vec![n, n], out))
+            }
             other => Err(format!(
                 "LinOp::{other:?} is not yet supported in CompiledDensity lowering"
             )),
@@ -5953,21 +6217,206 @@ impl<'a> LowerCtx<'a> {
                 .collect::<Result<Vec<_>, _>>()?;
             let (q, r) = qr_thin_row_major(mat.shape[0], mat.shape[1], &raw)
                 .map_err(|e| format!("`{kernel}`: {e}"))?;
-            return if kernel == QR_THIN_Q_KERNEL {
-                Ok(SymTensor::from_vec(
+            if kernel == QR_THIN_Q_KERNEL {
+                return Ok(SymTensor::from_vec(
                     mat.dims,
                     mat.shape,
                     q.into_iter().map(Expr::c).collect(),
-                ))
+                ));
+            }
+            let k_dim = mat.dims[1];
+            let k_len = mat.shape[1];
+            return Ok(SymTensor::from_vec(
+                vec![k_dim, k_dim],
+                vec![k_len, k_len],
+                r.into_iter().map(Expr::c).collect(),
+            ));
+        }
+        if kernel == THIN_QR_Q_AST_KERNEL
+            || kernel == THIN_QR_R_AST_INV_KERNEL
+            || kernel == THIN_QR_LOG_ABS_DET_INV_KERNEL
+        {
+            if args.len() != 1 {
+                return Err(format!(
+                    "`{kernel}` expects 1 matrix argument, got {}",
+                    args.len()
+                ));
+            }
+            let (dims, shape, report) = self.get_or_compute_thin_qr(args[0], kernel)?;
+            if kernel == THIN_QR_Q_AST_KERNEL {
+                return Ok(SymTensor::from_vec(
+                    dims.clone(),
+                    shape.clone(),
+                    report.q_ast.iter().copied().map(Expr::c).collect(),
+                ));
+            }
+            if kernel == THIN_QR_LOG_ABS_DET_INV_KERNEL {
+                return Ok(SymTensor::scalar(Expr::c(report.log_abs_det_inv)));
+            }
+            let k_dim = dims[1];
+            let p = shape[1];
+            return Ok(SymTensor::from_vec(
+                vec![k_dim, k_dim],
+                vec![p, p],
+                report.r_ast_inv.iter().copied().map(Expr::c).collect(),
+            ));
+        }
+        if kernel == HELMERT_COLLAPSED_PRIOR_KERNEL {
+            if args.len() != 5 && args.len() != 6 {
+                return Err(format!(
+                    "`{HELMERT_COLLAPSED_PRIOR_KERNEL}` expects 5 or 6 args, got {}",
+                    args.len()
+                ));
+            }
+            let mu_eff = self.lower_expr(args[0])?.as_scalar()?.clone();
+            let u_zs = self.lower_expr(args[1])?;
+            let mu_0 = self.lower_expr(args[2])?.as_scalar()?.clone();
+            let tau_0 = self.lower_expr(args[3])?.as_scalar()?.clone();
+            let sigma = self.lower_expr(args[4])?.as_scalar()?.clone();
+            let non_centered_zs = if args.len() == 6 {
+                let flag = self
+                    .lower_expr(args[5])?
+                    .as_scalar()?
+                    .as_const()
+                    .ok_or_else(|| {
+                        format!(
+                            "`{HELMERT_COLLAPSED_PRIOR_KERNEL}` 6th arg must be a static constant"
+                        )
+                    })?;
+                flag != 0.0
             } else {
-                let k_dim = mat.dims[1];
-                let k_len = mat.shape[1];
-                Ok(SymTensor::from_vec(
-                    vec![k_dim, k_dim],
-                    vec![k_len, k_len],
-                    r.into_iter().map(Expr::c).collect(),
-                ))
+                false
             };
+            let k = u_zs.data.len();
+            if k == 0 {
+                // Empty group dimension (`G = 0`): no group vector `u` or mean `m`;
+                // `mu_eff == mu ~ N(mu_0, tau_0^2)` identically.
+                let v_tot = self.builder.bind(&tau_0.square())?;
+                let diff = mu_eff - mu_0;
+                let lp_mu = Expr::c(-HALF_LN_2PI)
+                    - Expr::c(0.5) * v_tot.clone().ln()
+                    - Expr::c(0.5) * diff.square() / v_tot;
+                let total = self.builder.bind(&lp_mu)?;
+                return Ok(SymTensor::scalar(total));
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let k_f = k as f64;
+            let s2 = self.builder.bind(&sigma.clone().square())?;
+            let v_tot = self
+                .builder
+                .bind(&(tau_0.square() + s2.clone() * Expr::c(1.0 / k_f)))?;
+            let diff = mu_eff - mu_0;
+            let lp_mu = Expr::c(-HALF_LN_2PI)
+                - Expr::c(0.5) * v_tot.clone().ln()
+                - Expr::c(0.5) * diff.square() / v_tot;
+            if k == 1 {
+                let total = self.builder.bind(&lp_mu)?;
+                return Ok(SymTensor::scalar(total));
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let g_f = (k - 1) as f64;
+            let sum_sq = sum_exprs(u_zs.data.into_iter().map(Expr::square).collect());
+            let lp_v = if non_centered_zs {
+                Expr::c(-g_f * HALF_LN_2PI) - Expr::c(0.5) * sum_sq
+            } else {
+                Expr::c(-g_f * HALF_LN_2PI) - Expr::c(g_f) * sigma.ln() - Expr::c(0.5) * sum_sq / s2
+            };
+            let total = self.builder.bind(&(lp_mu + lp_v))?;
+            return Ok(SymTensor::scalar(total));
+        }
+        if kernel == PARTIAL_CENTER_FWD_KERNEL {
+            if args.len() < 4 {
+                return Err(format!(
+                    "`{PARTIAL_CENTER_FWD_KERNEL}` expects >= 4 args, got {}",
+                    args.len()
+                ));
+            }
+            let loc_t = self.lower_expr(args[0])?;
+            let scale_t = self.lower_expr(args[1])?;
+            let z_t = self.lower_expr(args[2])?;
+            let mut alphas = Vec::with_capacity(args.len() - 3);
+            for &a in &args[3..] {
+                let a_val =
+                    self.lower_expr(a)?.as_scalar()?.as_const().ok_or_else(|| {
+                        format!("`{PARTIAL_CENTER_FWD_KERNEL}` alpha must be const")
+                    })?;
+                alphas.push(a_val);
+            }
+            let g_len = z_t.data.len();
+            if alphas.len() != 1 && alphas.len() != g_len {
+                return Err(format!(
+                    "`{PARTIAL_CENTER_FWD_KERNEL}` alpha len {} != 1 or {g_len}",
+                    alphas.len()
+                ));
+            }
+            let mut out = Vec::with_capacity(g_len);
+            for g in 0..g_len {
+                let mu_g = bcast_elem(&loc_t, g)?;
+                let s_g = bcast_elem(&scale_t, g)?;
+                let alpha_g = if alphas.len() == 1 {
+                    alphas[0]
+                } else {
+                    alphas[g]
+                };
+                #[allow(clippy::float_cmp)]
+                let scaled_z = if alpha_g == 0.0 {
+                    z_t.data[g].clone()
+                } else if alpha_g == 1.0 {
+                    s_g * z_t.data[g].clone()
+                } else {
+                    (Expr::c(alpha_g) * s_g.ln()).exp() * z_t.data[g].clone()
+                };
+                let val = self.builder.bind(&(mu_g + scaled_z))?;
+                out.push(val);
+            }
+            return Ok(SymTensor::from_vec(z_t.dims, z_t.shape, out));
+        }
+        if kernel == PARTIAL_CENTER_PRIOR_KERNEL {
+            if args.len() < 3 {
+                return Err(format!(
+                    "`{PARTIAL_CENTER_PRIOR_KERNEL}` expects >= 3 args, got {}",
+                    args.len()
+                ));
+            }
+            let z_t = self.lower_expr(args[0])?;
+            let scale_t = self.lower_expr(args[1])?;
+            let mut alphas = Vec::with_capacity(args.len() - 2);
+            for &a in &args[2..] {
+                let a_val = self.lower_expr(a)?.as_scalar()?.as_const().ok_or_else(|| {
+                    format!("`{PARTIAL_CENTER_PRIOR_KERNEL}` alpha must be const")
+                })?;
+                alphas.push(a_val);
+            }
+            let g_len = z_t.data.len();
+            if alphas.len() != 1 && alphas.len() != g_len {
+                return Err(format!(
+                    "`{PARTIAL_CENTER_PRIOR_KERNEL}` alpha len {} != 1 or {g_len}",
+                    alphas.len()
+                ));
+            }
+            let mut terms = Vec::with_capacity(g_len);
+            for g in 0..g_len {
+                let s_g = bcast_elem(&scale_t, g)?;
+                let alpha_g = if alphas.len() == 1 {
+                    alphas[0]
+                } else {
+                    alphas[g]
+                };
+                let one_m_a = 1.0 - alpha_g;
+                let z2 = z_t.data[g].clone().square();
+                #[allow(clippy::float_cmp)]
+                let term = if one_m_a == 0.0 {
+                    Expr::c(-HALF_LN_2PI) - Expr::c(0.5) * z2
+                } else if one_m_a == 1.0 {
+                    Expr::c(-HALF_LN_2PI) - s_g.clone().ln() - Expr::c(0.5) * z2 / s_g.square()
+                } else {
+                    let ln_s = self.builder.bind(&s_g.ln())?;
+                    let inv_var = (Expr::c(-2.0 * one_m_a) * ln_s.clone()).exp();
+                    Expr::c(-HALF_LN_2PI) - Expr::c(one_m_a) * ln_s - Expr::c(0.5) * z2 * inv_var
+                };
+                terms.push(self.builder.bind(&term)?);
+            }
+            return Ok(SymTensor::scalar(sum_exprs(terms)));
         }
         if kernel == MATRIX_INVERSE_KERNEL {
             if args.len() != 1 {
@@ -6217,6 +6666,15 @@ impl<'a> LowerCtx<'a> {
             for col in (row + 1)..dim {
                 let upper = mat[row * dim + col].clone();
                 let lower_ij = mat[col * dim + row].clone();
+                if let (Some(u), Some(l)) = (upper.as_const(), lower_ij.as_const()) {
+                    if !u.is_finite()
+                        || !l.is_finite()
+                        || (u - l).abs() > MATRIX_STRUCTURE_TOL * (1.0 + u.abs().max(l.abs()))
+                    {
+                        return Ok(Expr::c(f64::NEG_INFINITY));
+                    }
+                    continue;
+                }
                 lp = self.cond_or(
                     BranchCmp::Lt,
                     upper.clone().abs(),
@@ -6256,22 +6714,13 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<Expr, String> {
         for row in 0..dim {
             let diag = mat[row * dim + row].clone();
-            lp = self.cond_or(
-                BranchCmp::Gt,
-                diag.clone(),
-                Expr::c(0.0),
-                lp,
-                Expr::c(f64::NEG_INFINITY),
-            )?;
-            lp = self.cond_or(
-                BranchCmp::Lt,
-                diag.clone(),
-                Expr::c(f64::INFINITY),
-                lp,
-                Expr::c(f64::NEG_INFINITY),
-            )?;
             for col in (row + 1)..dim {
                 let upper = mat[row * dim + col].clone();
+                // Structurally zero upper-triangle entries (e.g. from `chol_corr` / `spd_chol`)
+                // satisfy `|0| <= tol` unconditionally without emitting a `CondBranch`.
+                if upper.as_const() == Some(0.0) {
+                    continue;
+                }
                 let diag_col = mat[col * dim + col].clone();
                 lp = self.cond_or(
                     BranchCmp::Lt,
@@ -6295,6 +6744,73 @@ impl<'a> LowerCtx<'a> {
             }
         }
         Ok(lp)
+    }
+
+    /// Validates and prepares the packed lower-triangular Cholesky factor `L` for `mv_normal`
+    /// (`is_chol == false`, symmetric SPD covariance) or `mv_normal_chol` (`is_chol == true`,
+    /// lower-triangular positive-diagonal factor).
+    ///
+    /// Returns `Ok(None)` when a constant matrix statically violates symmetry, lower-triangularity,
+    /// finiteness, or positive-definiteness; otherwise returns `Ok(Some((l_packed, all_const)))`.
+    fn prepare_mv_normal_chol(
+        &mut self,
+        dim: usize,
+        mat: &[Expr],
+        is_chol: bool,
+    ) -> Result<Option<(Vec<Expr>, bool)>, String> {
+        if is_chol {
+            let mut all_c = true;
+            let mut const_mat = Vec::with_capacity(dim * dim);
+            let mut packed = Vec::with_capacity(dim * (dim + 1) / 2);
+            for row in 0..dim {
+                for col in 0..dim {
+                    if let Some(val) = mat[row * dim + col].as_const() {
+                        const_mat.push(val);
+                    } else {
+                        all_c = false;
+                    }
+                    if col <= row {
+                        packed.push(mat[row * dim + col].clone());
+                    }
+                }
+            }
+            if all_c {
+                if const_mat.iter().any(|v| !v.is_finite()) {
+                    return Ok(None);
+                }
+                for row in 0..dim {
+                    let diag_r = const_mat[row * dim + row];
+                    if diag_r <= 0.0 {
+                        return Ok(None);
+                    }
+                    for col in (row + 1)..dim {
+                        let upper = const_mat[row * dim + col];
+                        let diag_c = const_mat[col * dim + col];
+                        let diag_scale = diag_r.abs().max(diag_c.abs());
+                        if upper.abs() > MATRIX_STRUCTURE_TOL * (1.0 + diag_scale) {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+            Ok(Some((packed, all_c)))
+        } else {
+            self.cholesky_lower_packed_or_const(dim, mat)
+        }
+    }
+
+    fn guard_mv_normal_matrix(
+        &mut self,
+        dim: usize,
+        mat: &[Expr],
+        is_chol: bool,
+        lp: Expr,
+    ) -> Result<Expr, String> {
+        if is_chol {
+            self.guard_lower_triangular_chol(dim, mat, lp)
+        } else {
+            self.guard_symmetric_covariance(dim, mat, lp)
+        }
     }
 
     fn cholesky_lower_packed_or_const(
@@ -6370,55 +6886,13 @@ impl<'a> LowerCtx<'a> {
                 mat_t.data.len()
             ));
         }
-        let (l_packed, all_const) = if is_chol {
-            let mut all_c = true;
-            let mut const_mat = Vec::with_capacity(dim * dim);
-            let mut packed = Vec::with_capacity(dim * (dim + 1) / 2);
-            for row in 0..dim {
-                for col in 0..dim {
-                    if let Some(val) = mat_t.data[row * dim + col].as_const() {
-                        const_mat.push(val);
-                    } else {
-                        all_c = false;
-                    }
-                    if col <= row {
-                        packed.push(mat_t.data[row * dim + col].clone());
-                    }
-                }
-            }
-            if all_c {
-                if const_mat.iter().any(|v| !v.is_finite()) {
-                    return Ok(SymTensor::scalar(Expr::c(f64::NEG_INFINITY)));
-                }
-                for row in 0..dim {
-                    let diag_r = const_mat[row * dim + row];
-                    if diag_r <= 0.0 {
-                        return Ok(SymTensor::scalar(Expr::c(f64::NEG_INFINITY)));
-                    }
-                    for col in (row + 1)..dim {
-                        let upper = const_mat[row * dim + col];
-                        let diag_c = const_mat[col * dim + col];
-                        let diag_scale = diag_r.abs().max(diag_c.abs());
-                        if upper.abs() > MATRIX_STRUCTURE_TOL * (1.0 + diag_scale) {
-                            return Ok(SymTensor::scalar(Expr::c(f64::NEG_INFINITY)));
-                        }
-                    }
-                }
-            }
-            (packed, all_c)
-        } else {
-            let Some(res) = self.cholesky_lower_packed_or_const(dim, &mat_t.data)? else {
-                return Ok(SymTensor::scalar(Expr::c(f64::NEG_INFINITY)));
-            };
-            res
+        let Some((l_packed, all_const)) = self.prepare_mv_normal_chol(dim, &mat_t.data, is_chol)?
+        else {
+            return Ok(SymTensor::scalar(Expr::c(f64::NEG_INFINITY)));
         };
         let mut lp = self.mv_normal_chol_expr(dim, &x_t.data, &mu_t.data, &l_packed)?;
         if !all_const {
-            lp = if is_chol {
-                self.guard_lower_triangular_chol(dim, &mat_t.data, lp)?
-            } else {
-                self.guard_symmetric_covariance(dim, &mat_t.data, lp)?
-            };
+            lp = self.guard_mv_normal_matrix(dim, &mat_t.data, is_chol, lp)?;
         }
         Ok(SymTensor::scalar(self.builder.bind(&lp)?))
     }
@@ -6836,7 +7310,7 @@ impl<'a> LowerCtx<'a> {
             density: self.density,
             model: self.model,
             dim_sizes: self.dim_sizes,
-            builder: NativeDensityBuilder::over_reals(1 + n_states + n_params),
+            builder: self.child_builder(1 + n_states + n_params),
             vars: rhs_vars,
             expr_overrides: rhs_overrides,
             plate_indices: self.plate_indices.clone(),
@@ -6850,6 +7324,7 @@ impl<'a> LowerCtx<'a> {
             asserted_pos_finite: BTreeSet::new(),
             enable_batched_mv_normal: false,
             enable_check_elision: false,
+            thin_qr_cache: BTreeMap::new(),
             always_outside_support: false,
         };
         let rhs_t = rhs_ctx.lower_expr(ode_def.rhs)?;
@@ -7007,7 +7482,7 @@ impl<'a> LowerCtx<'a> {
             params_t.data.iter().any(|e| e.as_const().is_none()),
         ];
         // Slots: 0 = t, 1 = S, 2 = I, 3 = R, 4 = beta, 5 = gamma, 6 = N.
-        let rhs_builder = NativeDensityBuilder::over_reals(1 + 3 + 3);
+        let rhs_builder = self.child_builder(1 + 3 + 3);
         let s = Expr::slot(1);
         let i = Expr::slot(2);
         let beta = Expr::slot(4);
@@ -7058,7 +7533,7 @@ impl<'a> LowerCtx<'a> {
             y0_t.data.iter().any(|e| e.as_const().is_none()),
             params_t.data.iter().any(|e| e.as_const().is_none()),
         ];
-        let rhs_builder = NativeDensityBuilder::over_reals(1 + n_states + n_params);
+        let rhs_builder = self.child_builder(1 + n_states + n_params);
         let compiled_rhs = match (n_states, n_params) {
             (2, 3) => {
                 // Slots: 0 = t, 1 = D, 2 = C, 3 = k_a, 4 = K_m, 5 = V_m.
@@ -7352,16 +7827,10 @@ impl<'a> LowerCtx<'a> {
         collect_res?;
 
         let n = n_opt.expect("total >= 2 guarantees n_opt is populated");
-        let mut lower_mat = Vec::with_capacity(packed_lower_idx(n, 0));
-        for i in 0..n {
-            for j in 0..=i {
-                lower_mat.push(mat_t.data[i * n + j].clone());
-            }
-        }
-        let l_packed = if is_chol {
-            lower_mat
-        } else {
-            self.builder.cholesky_op(n, &lower_mat)?
+        let Some((l_packed, all_const)) = self.prepare_mv_normal_chol(n, &mat_t.data, is_chol)?
+        else {
+            self.always_outside_support = true;
+            return Ok(());
         };
 
         // Hoist positive-diagonal check ONCE across all `total` plate observations.
@@ -7394,7 +7863,10 @@ impl<'a> LowerCtx<'a> {
         let raw_lp = Expr::c(-0.5) * quad
             - Expr::c(total_f) * log_det
             - Expr::c(total_f * (n as f64) * HALF_LN_2PI);
-        let lp = witnesses.apply(raw_lp);
+        let mut lp = witnesses.apply(raw_lp);
+        if !all_const {
+            lp = self.guard_mv_normal_matrix(n, &mat_t.data, is_chol, lp)?;
+        }
         self.emit_modified_scalar_lp(lp, None)
     }
 
@@ -7642,31 +8114,20 @@ impl<'a> LowerCtx<'a> {
 
         // Multivariate families
         match family {
-            DistFamily::MvNormal => {
+            DistFamily::MvNormal | DistFamily::MvNormalChol => {
+                let is_chol = matches!(family, DistFamily::MvNormalChol);
                 let mu = &args_t[0];
-                let cov = &args_t[1];
+                let mat = &args_t[1];
                 let n = val_t.data.len();
-                let mut lower_cov = Vec::with_capacity(packed_lower_idx(n, 0));
-                for i in 0..n {
-                    for j in 0..=i {
-                        lower_cov.push(cov.data[i * n + j].clone());
-                    }
+                let Some((l_packed, all_const)) =
+                    self.prepare_mv_normal_chol(n, &mat.data, is_chol)?
+                else {
+                    return self.emit_modified_scalar_lp(Expr::c(f64::NEG_INFINITY), modifier);
+                };
+                let mut lp = self.mv_normal_chol_expr(n, &val_t.data, &mu.data, &l_packed)?;
+                if !all_const {
+                    lp = self.guard_mv_normal_matrix(n, &mat.data, is_chol, lp)?;
                 }
-                let l_packed = self.builder.cholesky_op(n, &lower_cov)?;
-                let lp = self.mv_normal_chol_expr(n, &val_t.data, &mu.data, &l_packed)?;
-                return self.emit_modified_scalar_lp(lp, modifier);
-            }
-            DistFamily::MvNormalChol => {
-                let mu = &args_t[0];
-                let l_mat = &args_t[1];
-                let n = val_t.data.len();
-                let mut l_packed = Vec::with_capacity(packed_lower_idx(n, 0));
-                for i in 0..n {
-                    for j in 0..=i {
-                        l_packed.push(l_mat.data[i * n + j].clone());
-                    }
-                }
-                let lp = self.mv_normal_chol_expr(n, &val_t.data, &mu.data, &l_packed)?;
                 return self.emit_modified_scalar_lp(lp, modifier);
             }
             DistFamily::MvNormalPrec => {
@@ -14294,6 +14755,219 @@ model bad_chol[N, D](y: real[N, D], L: real[D, D]) {
                 Outcome::OutsideSupport
             ),
             "batched MvNormalChol MUST reject constant L with zero diagonal"
+        );
+    }
+
+    #[test]
+    fn mv_normal_and_chol_reject_non_symmetric_and_upper_triangular_matrices() {
+        // P1 #4: Exact Astra counterexample — `N=2, D=2`, observations `[1, 0]`, zero mean,
+        // matrix `[[1, 99], [0, 1]]` MUST be rejected in both batched AND unbatched
+        // `mv_normal` and `mv_normal_chol` (for both constant data and dynamic parameters).
+        for &(dist_name, n_obs, ablate_batched) in &[
+            ("mv_normal", 2_usize, false),
+            ("mv_normal", 2_usize, true),
+            ("mv_normal", 1_usize, false),
+            ("mv_normal_chol", 2_usize, false),
+            ("mv_normal_chol", 2_usize, true),
+            ("mv_normal_chol", 1_usize, false),
+        ] {
+            let src = format!(
+                r"
+model bad_mat[N, D](y: real[N, D], M: real[D, D]) {{
+    mu: real[D] ~ normal(0, 2)
+    plate i in N {{
+        observe y[i] ~ {dist_name}(mu, M)
+    }}
+}}
+"
+            );
+            let model = compile_source(&src, &ModuleRegistry::new(), None).expect("compile");
+            let mut data = BoundData::default();
+            data.dim_sizes.insert("N".to_owned(), n_obs);
+            data.dim_sizes.insert("D".to_owned(), 2);
+            let mut y = Vec::with_capacity(n_obs * 2);
+            for _ in 0..n_obs {
+                y.extend_from_slice(&[1.0, 0.0]);
+            }
+            data.reals.insert("y".to_owned(), y);
+            data.reals.insert("M".to_owned(), vec![1.0, 99.0, 0.0, 1.0]);
+
+            let opts = if ablate_batched {
+                CompileOptions::default().with_ablated_pass(AblatablePass::BatchedMvNormal)
+            } else {
+                CompileOptions::default()
+            };
+            let plan = compile_plan(&model, opts).expect("plan");
+            let post = ReducedPosterior::bind(plan, &data).expect("bind");
+            let mut ev = post.evaluator();
+            let mut g = vec![0.0; 2];
+            assert!(
+                matches!(ev.value_grad(&[0.0, 0.0], &mut g), Outcome::OutsideSupport),
+                "{dist_name} N={n_obs} ablate_batched={ablate_batched} MUST reject [[1, 99], [0, 1]]"
+            );
+        }
+
+        // Dynamic parameter matrix `[[1, u], [0, 1]]`: rejected at `u = 99`, accepted at `u = 0`.
+        for &(dist_name, ablate_batched) in &[
+            ("mv_normal", false),
+            ("mv_normal", true),
+            ("mv_normal_chol", false),
+            ("mv_normal_chol", true),
+        ] {
+            let src = format!(
+                r"
+model dyn_mat[N, D](y: real[N, D], mu0: real[D], base: real[D, D], mask: real[D, D]) {{
+    u: real ~ normal(0, 100)
+    M: real[D, D] = base + u * mask
+    plate i in N {{
+        observe y[i] ~ {dist_name}(mu0, M)
+    }}
+}}
+"
+            );
+            let model = compile_source(&src, &ModuleRegistry::new(), None).expect("compile");
+            let mut data = BoundData::default();
+            data.dim_sizes.insert("N".to_owned(), 2);
+            data.dim_sizes.insert("D".to_owned(), 2);
+            data.reals.insert("y".to_owned(), vec![1.0, 0.0, 1.0, 0.0]);
+            data.reals.insert("mu0".to_owned(), vec![0.0, 0.0]);
+            data.reals
+                .insert("base".to_owned(), vec![1.0, 0.0, 0.0, 1.0]);
+            data.reals
+                .insert("mask".to_owned(), vec![0.0, 1.0, 0.0, 0.0]);
+            let opts = if ablate_batched {
+                CompileOptions::default().with_ablated_pass(AblatablePass::BatchedMvNormal)
+            } else {
+                CompileOptions::default()
+            };
+            let plan = compile_plan(&model, opts).expect("plan");
+            let post = ReducedPosterior::bind(plan, &data).expect("bind");
+            let mut ev = post.evaluator();
+            let mut g = [0.0];
+            assert!(
+                matches!(ev.value_grad(&[99.0], &mut g), Outcome::OutsideSupport),
+                "dynamic {dist_name} ablate_batched={ablate_batched} MUST reject u=99"
+            );
+            assert!(
+                matches!(ev.value_grad(&[0.0], &mut g), Outcome::Finite(_)),
+                "dynamic {dist_name} ablate_batched={ablate_batched} MUST accept u=0"
+            );
+        }
+    }
+
+    #[test]
+    fn ablate_pass_threads_into_peeled_and_branch_builders() {
+        // P2 #7a: Affine-peeled model (`u = L @ z + b`) MUST respect `--ablate-pass` flags
+        // inside `lower_post_constrained_peeled` (reflected in structural fingerprint).
+        let peeled_src = r"
+model peeled_ablate[K, N](L: real[K, K], b: real[K], y: real[N, K], M: real[K, K]) {
+    z: real[K] ~ flat()
+    u: real[K] = L @ z + b
+    plate i in N {
+        observe y[i] ~ mv_normal_chol(u, M)
+    }
+}
+";
+        let peeled_model =
+            compile_source(peeled_src, &ModuleRegistry::new(), None).expect("compile");
+        let mut peeled_data = BoundData::default();
+        peeled_data.dim_sizes.insert("K".to_owned(), 2);
+        peeled_data.dim_sizes.insert("N".to_owned(), 4);
+        peeled_data
+            .reals
+            .insert("L".to_owned(), vec![1.0, 0.0, 0.3, 1.0]);
+        peeled_data.reals.insert("b".to_owned(), vec![0.2, -0.1]);
+        peeled_data.reals.insert(
+            "y".to_owned(),
+            vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.2, 0.0, 0.6],
+        );
+        peeled_data
+            .reals
+            .insert("M".to_owned(), vec![1.0, 0.0, 0.2, 0.9]);
+
+        let plan_on = compile_plan(&peeled_model, CompileOptions::default()).expect("plan on");
+        let plan_off_hoist = compile_plan(
+            &peeled_model,
+            CompileOptions::default().with_ablated_pass(AblatablePass::HoistInvDiv),
+        )
+        .expect("plan off hoist");
+        let plan_off_mv = compile_plan(
+            &peeled_model,
+            CompileOptions::default().with_ablated_pass(AblatablePass::BatchedMvNormal),
+        )
+        .expect("plan off mv");
+        let post_on = ReducedPosterior::bind(plan_on, &peeled_data).expect("bind on");
+        let post_off_hoist =
+            ReducedPosterior::bind(plan_off_hoist, &peeled_data).expect("bind off hoist");
+        let post_off_mv = ReducedPosterior::bind(plan_off_mv, &peeled_data).expect("bind off mv");
+        let cd_on = post_on
+            .build_model_graph(&peeled_data, "num")
+            .expect("mg on")
+            .compile_peeled_density()
+            .expect("peeled on")
+            .expect("peeled on compiles");
+        let cd_off_hoist = post_off_hoist
+            .build_model_graph(&peeled_data, "num")
+            .expect("mg off hoist")
+            .compile_peeled_density()
+            .expect("peeled off hoist")
+            .expect("peeled off hoist compiles");
+        let cd_off_mv = post_off_mv
+            .build_model_graph(&peeled_data, "num")
+            .expect("mg off mv")
+            .compile_peeled_density()
+            .expect("peeled off mv")
+            .expect("peeled off mv compiles");
+        assert_ne!(
+            cd_on.structural_fingerprint(),
+            cd_off_hoist.structural_fingerprint(),
+            "lower_post_constrained_peeled must thread HoistInvDiv ablation"
+        );
+        assert_ne!(
+            cd_on.structural_fingerprint(),
+            cd_off_mv.structural_fingerprint(),
+            "lower_post_constrained_peeled must thread BatchedMvNormal ablation"
+        );
+
+        // P2 #7b: Branch builders (`select(...)`) MUST inherit parent `ProgramOptFlags`.
+        let branch_src = r"
+model branch_ablate[N](y: real[N]) {
+    mu ~ normal(0, 2)
+    sigma: positive ~ half_normal(2)
+    plate i in N {
+        observe y[i] ~ normal(select(mu > 0.0, mu / sigma, (mu + 1.0) / sigma), 1.0)
+    }
+}
+";
+        let branch_model =
+            compile_source(branch_src, &ModuleRegistry::new(), None).expect("compile");
+        let mut branch_data = BoundData::default();
+        branch_data.dim_sizes.insert("N".to_owned(), 6);
+        branch_data
+            .reals
+            .insert("y".to_owned(), vec![0.1, 0.2, -0.3, 0.4, -0.1, 0.5]);
+        let bplan_on = compile_plan(&branch_model, CompileOptions::default()).expect("plan on");
+        let bplan_off = compile_plan(
+            &branch_model,
+            CompileOptions::default().with_ablated_pass(AblatablePass::HoistInvDiv),
+        )
+        .expect("plan off");
+        let lowered_on = super::lower_post_constrained(
+            &bplan_on,
+            &branch_data,
+            &std::collections::BTreeSet::new(),
+        )
+        .expect("lower on");
+        let lowered_off = super::lower_post_constrained(
+            &bplan_off,
+            &branch_data,
+            &std::collections::BTreeSet::new(),
+        )
+        .expect("lower off");
+        assert_ne!(
+            lowered_on.compiled.structural_fingerprint(),
+            lowered_off.compiled.structural_fingerprint(),
+            "branch builders must inherit parent ProgramOptFlags"
         );
     }
 

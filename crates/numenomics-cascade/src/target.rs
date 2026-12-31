@@ -28,6 +28,17 @@ use numenomics_ir::graph::FactorGraph;
 use numenomics_ir::schema::VarType;
 use numenomics_ir::{CompiledDensity, DensityScratch};
 
+/// Single-threaded per-chain evaluator bypassing per-call TLS lookups, `RefCell` borrows,
+/// and `Box<dyn Any>` downcasts inside tight sampler loops.
+pub trait LocalTargetEval {
+    /// Parameter dimension `d`.
+    fn dim(&self) -> usize;
+    /// Evaluate `ln p(x)` (`-inf` outside the support or on a fault).
+    fn log_density(&mut self, x: &[f64]) -> f64;
+    /// Evaluate `ln p(x)` and write its gradient into `grad`.
+    fn log_density_grad(&mut self, x: &[f64], grad: &mut [f64]) -> f64;
+}
+
 /// Log-density target on unconstrained coordinates.
 pub trait Target: Send + Sync {
     /// Dimension `d`.
@@ -39,6 +50,12 @@ pub trait Target: Send + Sync {
     /// Optional Hessian-vector product `H(x) v` written into `hvp_out`, returning `Some(ln p(x))`
     /// when supported (`None` by default for first-order-only targets).
     fn log_density_hvp(&self, _x: &[f64], _v: &[f64], _hvp_out: &mut [f64]) -> Option<f64> {
+        None
+    }
+    /// Spawn a dedicated per-chain [`LocalTargetEval`] handle so tight sampler loops bypass
+    /// per-evaluation TLS/cache/downcast indirection. Returns `None` when `&self` is already
+    /// direct and stateless.
+    fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
         None
     }
     /// Normalization provenance of `ln p` (gates evidence claims).
@@ -145,6 +162,10 @@ impl<T: Target + ?Sized> Target for TargetNormRef<'_, T> {
         self.0.log_density_hvp(x, v, hvp_out)
     }
     #[inline]
+    fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
+        self.0.spawn_local_eval()
+    }
+    #[inline]
     fn normalization(&self) -> NormalizationProvenance {
         self.0.normalization()
     }
@@ -194,6 +215,10 @@ impl<T: Target + ?Sized, N: NormTag> Target for NormGuard<'_, T, N> {
         self.inner().log_density_hvp(x, v, hvp_out)
     }
     #[inline]
+    fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
+        self.inner().spawn_local_eval()
+    }
+    #[inline]
     fn normalization(&self) -> NormalizationProvenance {
         if N::IS_EXACT {
             NormalizationProvenance::Exact
@@ -220,6 +245,9 @@ impl<T: Target + ?Sized> Target for &T {
     fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
         (**self).log_density_hvp(x, v, hvp_out)
     }
+    fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
+        (**self).spawn_local_eval()
+    }
     fn normalization(&self) -> NormalizationProvenance {
         (**self).normalization()
     }
@@ -240,6 +268,9 @@ impl<T: Target + ?Sized> Target for Arc<T> {
     }
     fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
         (**self).log_density_hvp(x, v, hvp_out)
+    }
+    fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
+        (**self).spawn_local_eval()
     }
     fn normalization(&self) -> NormalizationProvenance {
         (**self).normalization()
@@ -410,11 +441,18 @@ impl<T: Target + ?Sized> Target for Counted<'_, T> {
         let lp = self.inner.log_density_hvp(x, v, hvp_out)?;
         // `apin#79` metering rule: 1 HVP = 2 gradient-equivalents.
         self.counter.add_grads(2);
-        if lp.is_nan() || (lp.is_finite() && hvp_out.iter().any(|h| !h.is_finite())) {
+        if lp.is_nan() || (lp.is_finite() && !numenomics_core::simd::all_finite(hvp_out)) {
             self.counter.fault();
             return Some(f64::NEG_INFINITY);
         }
         Some(lp)
+    }
+    fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
+        let inner = self.inner.spawn_local_eval()?;
+        Some(Box::new(CountedLocalEval {
+            inner,
+            counter: self.counter,
+        }))
     }
     fn normalization(&self) -> NormalizationProvenance {
         self.inner.normalization()
@@ -428,6 +466,40 @@ impl<T: Target + ?Sized> HasNormalization for Counted<'_, T> {
     #[inline]
     fn normalization_provenance(&self) -> NormalizationProvenance {
         self.inner.normalization()
+    }
+}
+
+struct CountedLocalEval<'a> {
+    inner: Box<dyn LocalTargetEval + 'a>,
+    counter: &'a EvalCounter,
+}
+
+impl LocalTargetEval for CountedLocalEval<'_> {
+    #[inline]
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+
+    #[inline]
+    fn log_density(&mut self, x: &[f64]) -> f64 {
+        self.counter.value();
+        let v = self.inner.log_density(x);
+        if v.is_nan() {
+            self.counter.fault();
+            return f64::NEG_INFINITY;
+        }
+        v
+    }
+
+    #[inline]
+    fn log_density_grad(&mut self, x: &[f64], grad: &mut [f64]) -> f64 {
+        self.counter.grad();
+        let v = self.inner.log_density_grad(x, grad);
+        if v.is_nan() || (v.is_finite() && !numenomics_core::simd::all_finite(grad)) {
+            self.counter.fault();
+            return f64::NEG_INFINITY;
+        }
+        v
     }
 }
 
@@ -631,10 +703,18 @@ impl Target for GraphTarget {
             }
         }
         let v = sanitize(&self.graph.eval_log_density_grad_mixed(x, &self.disc, grad));
-        if v.is_finite() && grad.iter().any(|g| !g.is_finite()) {
+        if v.is_finite() && !numenomics_core::simd::all_finite(grad) {
             return f64::NEG_INFINITY;
         }
         v
+    }
+    fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
+        let compiled = self.compiled.as_deref()?;
+        Some(Box::new(GraphLocalEval {
+            target: self,
+            compiled,
+            scratch: DensityScratch::default(),
+        }))
     }
     fn normalization(&self) -> NormalizationProvenance {
         if self.graph.has_opaque() {
@@ -652,6 +732,54 @@ impl HasNormalization for GraphTarget {
     #[inline]
     fn normalization_provenance(&self) -> NormalizationProvenance {
         Target::normalization(self)
+    }
+}
+
+struct GraphLocalEval<'a> {
+    target: &'a GraphTarget,
+    compiled: &'a CompiledDensity,
+    scratch: DensityScratch,
+}
+
+impl LocalTargetEval for GraphLocalEval<'_> {
+    #[inline]
+    fn dim(&self) -> usize {
+        self.compiled.dim()
+    }
+
+    #[inline]
+    fn log_density(&mut self, x: &[f64]) -> f64 {
+        if x.len() == self.compiled.dim() {
+            let lp = self.compiled.log_density(x, &mut self.scratch);
+            if lp.is_finite() {
+                return lp;
+            }
+        }
+        sanitize(
+            &self
+                .target
+                .graph
+                .eval_log_density_mixed(x, &self.target.disc),
+        )
+    }
+
+    #[inline]
+    fn log_density_grad(&mut self, x: &[f64], grad: &mut [f64]) -> f64 {
+        if x.len() == self.compiled.dim() && grad.len() == self.compiled.dim() {
+            let lp = self.compiled.log_density_grad(x, grad, &mut self.scratch);
+            if lp.is_finite() {
+                return lp;
+            }
+        }
+        let v = sanitize(&self.target.graph.eval_log_density_grad_mixed(
+            x,
+            &self.target.disc,
+            grad,
+        ));
+        if v.is_finite() && !numenomics_core::simd::all_finite(grad) {
+            return f64::NEG_INFINITY;
+        }
+        v
     }
 }
 
@@ -785,6 +913,43 @@ impl<O: SyncOracle> SyncOracleTarget<O> {
     }
 }
 
+#[inline]
+fn take_tls_oracle_evaluator(oracle_id: u64) -> Option<Box<dyn Any>> {
+    // Take any cached evaluator out of TLS so the RefCell is never held across user/oracle code.
+    // Fast-path the LIFO top slot (`cache.last()`) for O(1) zero-scan reuse in the common
+    // single-oracle case.
+    TLS_ORACLE_EVALUATORS.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else {
+            return None;
+        };
+        if cache.last().is_some_and(|(id, _)| *id == oracle_id) {
+            return cache.pop().map(|(_, ev)| ev);
+        }
+        let pos = cache.iter().position(|(id, _)| *id == oracle_id)?;
+        Some(cache.swap_remove(pos).1)
+    })
+}
+
+#[inline]
+fn return_tls_oracle_evaluator(oracle_id: u64, boxed: Box<dyn Any>) {
+    let _ = TLS_ORACLE_EVALUATORS.try_with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            if cache.is_empty() || cache.last().is_none_or(|(id, _)| *id != oracle_id) {
+                if let Some(pos) = cache.iter().position(|(id, _)| *id == oracle_id) {
+                    cache[pos].1 = boxed;
+                } else {
+                    if cache.len() >= MAX_TLS_ORACLE_CACHE {
+                        cache.remove(0);
+                    }
+                    cache.push((oracle_id, boxed));
+                }
+            } else if let Some(last) = cache.last_mut() {
+                last.1 = boxed;
+            }
+        }
+    });
+}
+
 impl<O> SyncOracleTarget<O>
 where
     O: SyncOracle,
@@ -810,41 +975,14 @@ where
     #[inline]
     fn with_eval<R>(&self, f: impl FnOnce(&mut O::WorkerEvaluator) -> R) -> Option<R> {
         let oracle_id = self.oracle_id;
-        // Take any cached evaluator out of TLS so the RefCell is never held across user/oracle code.
-        // Fast-path the LIFO top slot (`cache.last()`) for O(1) zero-scan reuse in the common
-        // single-oracle case.
-        let cached = TLS_ORACLE_EVALUATORS.with(|cell| {
-            let Ok(mut cache) = cell.try_borrow_mut() else {
-                return None;
-            };
-            if cache.last().is_some_and(|(id, _)| *id == oracle_id) {
-                return cache.pop().map(|(_, ev)| ev);
-            }
-            let pos = cache.iter().position(|(id, _)| *id == oracle_id)?;
-            Some(cache.swap_remove(pos).1)
-        });
+        let cached = take_tls_oracle_evaluator(oracle_id);
         let mut boxed: Box<dyn Any> = match cached {
             Some(b) if b.is::<O::WorkerEvaluator>() => b,
             _ => Box::new(self.oracle.spawn_worker_evaluator().ok()?),
         };
         let ev = boxed.downcast_mut::<O::WorkerEvaluator>()?;
         let r = f(ev);
-        let _ = TLS_ORACLE_EVALUATORS.try_with(|cell| {
-            if let Ok(mut cache) = cell.try_borrow_mut() {
-                if cache.is_empty() || cache.last().is_none_or(|(id, _)| *id != oracle_id) {
-                    if let Some(pos) = cache.iter().position(|(id, _)| *id == oracle_id) {
-                        cache[pos].1 = boxed;
-                    } else {
-                        if cache.len() >= MAX_TLS_ORACLE_CACHE {
-                            cache.remove(0);
-                        }
-                        cache.push((oracle_id, boxed));
-                    }
-                } else if let Some(last) = cache.last_mut() {
-                    last.1 = boxed;
-                }
-            }
-        });
+        return_tls_oracle_evaluator(oracle_id, boxed);
         Some(r)
     }
 }
@@ -869,8 +1007,72 @@ where
             _ => f64::NEG_INFINITY,
         }
     }
+    fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
+        let ev = match take_tls_oracle_evaluator(self.oracle_id) {
+            Some(b) => match b.downcast::<O::WorkerEvaluator>() {
+                Ok(ev) => ev,
+                Err(_) => Box::new(self.oracle.spawn_worker_evaluator().ok()?),
+            },
+            None => Box::new(self.oracle.spawn_worker_evaluator().ok()?),
+        };
+        Some(Box::new(SyncOracleLocalEval {
+            ev: Some(ev),
+            oracle_id: self.oracle_id,
+            dim: self.dim,
+            _not_send: core::marker::PhantomData,
+        }))
+    }
     fn normalization(&self) -> NormalizationProvenance {
         self.normalization.clone()
+    }
+}
+
+struct SyncOracleLocalEval<E: 'static> {
+    ev: Option<Box<E>>,
+    oracle_id: u64,
+    dim: usize,
+    /// Structurally `!Send + !Sync` so `Drop` always returns the evaluator to the creating
+    /// thread's [`TLS_ORACLE_EVALUATORS`] slot.
+    _not_send: core::marker::PhantomData<*const ()>,
+}
+
+impl<E: 'static> Drop for SyncOracleLocalEval<E> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        if let Some(ev) = self.ev.take() {
+            return_tls_oracle_evaluator(self.oracle_id, ev);
+        }
+    }
+}
+
+impl<E: GradEvaluator + 'static> LocalTargetEval for SyncOracleLocalEval<E> {
+    #[inline]
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    #[inline]
+    fn log_density(&mut self, x: &[f64]) -> f64 {
+        let Some(ev) = self.ev.as_deref_mut() else {
+            return f64::NEG_INFINITY;
+        };
+        match ev.log_density(x) {
+            Ok(EvalOutcome::Finite(v)) if v.is_finite() => v,
+            _ => f64::NEG_INFINITY,
+        }
+    }
+
+    #[inline]
+    fn log_density_grad(&mut self, x: &[f64], grad: &mut [f64]) -> f64 {
+        let Some(ev) = self.ev.as_deref_mut() else {
+            return f64::NEG_INFINITY;
+        };
+        match ev.log_density_grad(x, grad) {
+            Ok(EvalOutcome::Finite(v)) if v.is_finite() => v,
+            _ => f64::NEG_INFINITY,
+        }
     }
 }
 
@@ -931,7 +1133,7 @@ where
     fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
         match self.inner.with_eval(|e| e.log_density_hvp(x, v, hvp_out)) {
             Some(Ok(EvalOutcome::Finite(val)))
-                if val.is_finite() && hvp_out.iter().all(|h| h.is_finite()) =>
+                if val.is_finite() && numenomics_core::simd::all_finite(hvp_out) =>
             {
                 Some(val)
             }
@@ -940,6 +1142,9 @@ where
                 Some(f64::NEG_INFINITY)
             }
         }
+    }
+    fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
+        self.inner.spawn_local_eval()
     }
     fn normalization(&self) -> NormalizationProvenance {
         self.inner.normalization()
@@ -1021,5 +1226,139 @@ mod tests {
             assert_eq!(re_grad[0].to_bits(), want_grad[0].to_bits());
             assert_eq!(re_grad[1].to_bits(), want_grad[1].to_bits());
         });
+
+        // Dedicated `LocalTargetEval` matches `Target` bit-exactly without TLS contention.
+        let mut local = target
+            .spawn_local_eval()
+            .expect("compiled GraphTarget should spawn local eval");
+        assert_eq!(local.dim(), 2);
+        assert_eq!(local.log_density(&pt).to_bits(), want_lp.to_bits());
+        let mut loc_grad = [0.0; 2];
+        let loc_lp = local.log_density_grad(&pt, &mut loc_grad);
+        assert_eq!(loc_lp.to_bits(), want_lp.to_bits());
+        assert_eq!(loc_grad[0].to_bits(), want_grad[0].to_bits());
+        assert_eq!(loc_grad[1].to_bits(), want_grad[1].to_bits());
+    }
+
+    #[test]
+    fn sync_oracle_target_local_eval_matches_direct_target() {
+        let oracle = numenomics_core::golden::StandardNormal::new(5);
+        let target = SyncOracleTarget::new(oracle);
+        let mut local = target
+            .spawn_local_eval()
+            .expect("SyncOracleTarget should spawn local eval");
+        assert_eq!(local.dim(), 5);
+
+        let pt = [0.3, -1.2, 2.5, -0.4, 0.9];
+        let mut g_shared = [0.0; 5];
+        let mut g_local = [0.0; 5];
+        assert_eq!(
+            local.log_density(&pt).to_bits(),
+            target.log_density(&pt).to_bits()
+        );
+        assert_eq!(
+            local.log_density_grad(&pt, &mut g_local).to_bits(),
+            target.log_density_grad(&pt, &mut g_shared).to_bits()
+        );
+        assert_eq!(g_local, g_shared);
+
+        // Non-finite input produces -inf identically to `SyncOracleTarget`.
+        let bad = [0.3, f64::NAN, 1.0, 0.0, 0.0];
+        let mut g_bad_local = [1.0; 5];
+        let mut g_bad_shared = [1.0; 5];
+        let lp_bad_local = local.log_density_grad(&bad, &mut g_bad_local);
+        let lp_bad_shared = target.log_density_grad(&bad, &mut g_bad_shared);
+        assert!(lp_bad_local.is_infinite() && lp_bad_local.is_sign_negative());
+        assert_eq!(lp_bad_local.to_bits(), lp_bad_shared.to_bits());
+    }
+
+    #[test]
+    fn sync_oracle_local_eval_reuses_tls_across_multi_window_cascade() {
+        use crate::cascade::engine::{CascadeConfig, CascadeKernel, run_cascade};
+        use numenomics_core::oracle::{DensityOracle, LocalOracle, OracleDescriptor};
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingSyncOracle {
+            inner: numenomics_core::golden::StandardNormal,
+            spawns: Arc<AtomicUsize>,
+        }
+
+        impl LocalOracle for CountingSyncOracle {
+            fn descriptor(&self) -> OracleDescriptor {
+                self.inner.descriptor()
+            }
+        }
+
+        impl DensityOracle for CountingSyncOracle {
+            type Evaluator<'a> =
+                <numenomics_core::golden::StandardNormal as DensityOracle>::Evaluator<'a>;
+
+            fn acquire_evaluator(&self) -> Result<Self::Evaluator<'_>, OracleError> {
+                self.inner.acquire_evaluator()
+            }
+        }
+
+        impl SyncOracle for CountingSyncOracle {
+            type WorkerEvaluator =
+                <numenomics_core::golden::StandardNormal as SyncOracle>::WorkerEvaluator;
+
+            fn spawn_worker_evaluator(&self) -> Result<Self::WorkerEvaluator, OracleError> {
+                self.spawns.fetch_add(1, Ordering::Relaxed);
+                self.inner.spawn_worker_evaluator()
+            }
+        }
+
+        // 1. Serial multi-window Cascade run (4 chains): must reuse 1 cached TLS evaluator
+        // across all init/window/step-refresh/rescue/production stages (no 46x respawn storm).
+        let serial_spawns = Arc::new(AtomicUsize::new(0));
+        let serial_target = SyncOracleTarget::new(CountingSyncOracle {
+            inner: numenomics_core::golden::StandardNormal::new(6),
+            spawns: Arc::clone(&serial_spawns),
+        });
+        let serial_cfg = CascadeConfig {
+            n_chains: 4,
+            draws_per_chain: 40,
+            seed: 101,
+            parallel_chains: false,
+            force_kernel: Some(CascadeKernel::AdaptiveWalnuts),
+            ..CascadeConfig::default()
+        };
+        let serial_out = run_cascade(&serial_target, &serial_cfg);
+        assert!(!serial_out.abstained, "serial run abstained");
+        let n_serial = serial_spawns.load(Ordering::Relaxed);
+        assert!(
+            (1..=2).contains(&n_serial),
+            "expected <= 2 worker spawns on serial multi-window Cascade, got {n_serial}"
+        );
+
+        // 2. Parallel 4-thread multi-window Cascade run: at most 1 spawn per worker thread
+        // plus caller thread (<= 6), never per chain/window (~46).
+        #[cfg(feature = "parallel")]
+        {
+            let par_spawns = Arc::new(AtomicUsize::new(0));
+            let par_target = SyncOracleTarget::new(CountingSyncOracle {
+                inner: numenomics_core::golden::StandardNormal::new(6),
+                spawns: Arc::clone(&par_spawns),
+            });
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .expect("build 4-thread rayon pool");
+            let par_cfg = CascadeConfig {
+                n_chains: 4,
+                draws_per_chain: 40,
+                seed: 202,
+                parallel_chains: true,
+                force_kernel: Some(CascadeKernel::AdaptiveWalnuts),
+                ..CascadeConfig::default()
+            };
+            let par_out = pool.install(|| run_cascade(&par_target, &par_cfg));
+            assert!(!par_out.abstained, "parallel run abstained");
+            let n_par = par_spawns.load(Ordering::Relaxed);
+            assert!(
+                (1..=6).contains(&n_par),
+                "expected <= 6 worker spawns on 4-thread parallel multi-window Cascade, got {n_par}"
+            );
+        }
     }
 }

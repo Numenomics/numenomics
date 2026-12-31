@@ -91,7 +91,9 @@ pub(crate) fn reverse_grad(
     if node.kind.is_marginal()
         || matches!(
             node.kind,
-            FactorKind::OpaqueLeaf(_) | FactorKind::AggregatedCell(_)
+            FactorKind::OpaqueLeaf(_)
+                | FactorKind::CompiledOpaque(_)
+                | FactorKind::AggregatedCell(_)
         )
     {
         return Ok(None);
@@ -714,6 +716,17 @@ pub(crate) fn log_density_from_vals<T: Real>(
                 c(kf) * lam.ln() - lam + lk
             }
         }
+        FactorKind::PoissonLog { k } => {
+            let eta = a(0);
+            #[allow(clippy::cast_precision_loss)]
+            let kf = *k as f64;
+            let lk = c(-special::lgamma(kf + 1.0));
+            if *k == 0 {
+                -eta.exp() + lk
+            } else {
+                c(kf) * eta.clone() - eta.exp() + lk
+            }
+        }
         FactorKind::BernoulliLogit { y } => {
             let eta = a(0);
             if *y {
@@ -773,6 +786,18 @@ pub(crate) fn log_density_from_vals<T: Real>(
                     ),
                 })?;
             T::opaque_eval(h.as_ref(), &f.label, &args)?
+        }
+        FactorKind::CompiledOpaque(spec) => {
+            let args: Vec<T> = (0..f.args.len()).map(a).collect();
+            let ev = spec.eval().ok_or_else(|| IrError::SemanticsUnavailable {
+                semantics: "log_density",
+                factor: f.label.clone(),
+                reason: format!(
+                    "compiled opaque factor `{}` has no evaluator attached",
+                    spec.name
+                ),
+            })?;
+            T::opaque_eval(ev, &f.label, &args)?
         }
         FactorKind::OrderedProbit { k, n_cat } => {
             let (k, n_cat) = (*k, *n_cat);

@@ -31,9 +31,10 @@ pub use tabular_io::{
 use atomic_write::write_atomic;
 use numenomics_cert::{
     AssumedEntry, AssumptionLedger, LedgerStatus, RECEIPT_SCHEMA_VERSION, RULE_FP_STABILIZE,
-    RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
-    RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV,
-    RULE_NON_CENTER, VerificationReceipt,
+    RULE_HELMERT_COLLAPSE, RULE_HMM_MARGINAL, RULE_KRONECKER_GP_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
+    RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG,
+    RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RULE_PARTIAL_CENTER, RULE_THIN_QR,
+    VerificationReceipt,
 };
 use numenomics_lower::{
     AUDIT_TOL, DEFAULT_POWER_SCALE_ALPHA, EngineMeta, InferenceMode, LooResult, NumFit,
@@ -1285,6 +1286,25 @@ pub fn plan_to_mermaid(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>)
         prev = id;
     }
 
+    for kgp in &plan.kronecker_gp_eliminations {
+        step += 1;
+        let id = format!("P4KGP_{step}");
+        let target = escape_mermaid_label(
+            kgp.eliminated_name
+                .as_deref()
+                .unwrap_or(kgp.obs_var_name.as_str()),
+        );
+        let theorem = escape_mermaid_label(&kgp.certificate.theorem);
+        let digest_hex = kgp.certificate.digest.to_hex();
+        let short_digest = short_hex(&digest_hex);
+        let _ = writeln!(
+            out,
+            "  {id}[\"Pass 4: KroneckerGP {target}<br/>{theorem} ({short_digest})\"]"
+        );
+        let _ = writeln!(out, "  {prev} --> {id}");
+        prev = id;
+    }
+
     for db in &plan.dynamic_block_eliminations {
         step += 1;
         let id = format!("P4DB_{step}");
@@ -1316,6 +1336,51 @@ pub fn plan_to_mermaid(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>)
         let _ = writeln!(
             out,
             "  {id}[\"Pass 4: Conjugate {target}<br/>{theorem} ({short_digest})\"]"
+        );
+        let _ = writeln!(out, "  {prev} --> {id}");
+        prev = id;
+    }
+
+    for qr in &plan.thin_qr_rewrites {
+        step += 1;
+        let id = format!("P5QR_{step}");
+        let target = escape_mermaid_label(&qr.beta_name);
+        let theorem = escape_mermaid_label(&qr.certificate.theorem);
+        let digest_hex = qr.certificate.digest.to_hex();
+        let short_digest = short_hex(&digest_hex);
+        let _ = writeln!(
+            out,
+            "  {id}[\"Pass 5: ThinQR {target}<br/>{theorem} ({short_digest})\"]"
+        );
+        let _ = writeln!(out, "  {prev} --> {id}");
+        prev = id;
+    }
+
+    for hc in &plan.helmert_collapses {
+        step += 1;
+        let id = format!("P5HC_{step}");
+        let target = escape_mermaid_label(&format!("{}+{}", hc.intercept_name, hc.group_name));
+        let theorem = escape_mermaid_label(&hc.certificate.theorem);
+        let digest_hex = hc.certificate.digest.to_hex();
+        let short_digest = short_hex(&digest_hex);
+        let _ = writeln!(
+            out,
+            "  {id}[\"Pass 5: HelmertCollapse {target}<br/>{theorem} ({short_digest})\"]"
+        );
+        let _ = writeln!(out, "  {prev} --> {id}");
+        prev = id;
+    }
+
+    for pc in &plan.partial_centerings {
+        step += 1;
+        let id = format!("P5PC_{step}");
+        let target = escape_mermaid_label(&pc.centered_name);
+        let theorem = escape_mermaid_label(&pc.certificate.theorem);
+        let digest_hex = pc.certificate.digest.to_hex();
+        let short_digest = short_hex(&digest_hex);
+        let _ = writeln!(
+            out,
+            "  {id}[\"Pass 5: PartialCenter {target}<br/>{theorem} ({short_digest})\"]"
         );
         let _ = writeln!(out, "  {prev} --> {id}");
         prev = id;
@@ -1500,8 +1565,12 @@ fn collect_explain_decisions(plan: &CompiledPlan) -> Vec<Value> {
     let mut mv_iter = plan.mv_eliminations.iter();
     let mut nc_mv_iter = plan.nc_mv_eliminations.iter();
     let mut gp_iter = plan.dense_gp_eliminations.iter();
+    let mut kgp_iter = plan.kronecker_gp_eliminations.iter();
     let mut db_iter = plan.dynamic_block_eliminations.iter();
     let mut conj_iter = plan.conjugate_eliminations.iter();
+    let mut qr_iter = plan.thin_qr_rewrites.iter();
+    let mut hc_iter = plan.helmert_collapses.iter();
+    let mut pc_iter = plan.partial_centerings.iter();
     let mut nc_iter = plan.non_centerings.iter();
     plan.decisions
         .iter()
@@ -1535,6 +1604,9 @@ fn collect_explain_decisions(plan: &CompiledPlan) -> Vec<Value> {
                     (4, numenomics_passes::RULE_DENSE_GP_MARGINAL) => {
                         gp_iter.next().map(|item| item.certificate.digest.to_hex())
                     }
+                    (4, RULE_KRONECKER_GP_MARGINAL) => {
+                        kgp_iter.next().map(|item| item.certificate.digest.to_hex())
+                    }
                     (4, numenomics_passes::RULE_DYNAMIC_BLOCK_MARGINAL) => {
                         db_iter.next().map(|item| item.certificate.digest.to_hex())
                     }
@@ -1546,6 +1618,15 @@ fn collect_explain_decisions(plan: &CompiledPlan) -> Vec<Value> {
                     ) => conj_iter
                         .next()
                         .map(|item| item.certificate.digest.to_hex()),
+                    (5, RULE_THIN_QR) => {
+                        qr_iter.next().map(|item| item.certificate.digest.to_hex())
+                    }
+                    (5, RULE_HELMERT_COLLAPSE) => {
+                        hc_iter.next().map(|item| item.certificate.digest.to_hex())
+                    }
+                    (5, RULE_PARTIAL_CENTER) => {
+                        pc_iter.next().map(|item| item.certificate.digest.to_hex())
+                    }
                     (5, RULE_NON_CENTER) => {
                         nc_iter.next().map(|item| item.certificate.digest.to_hex())
                     }

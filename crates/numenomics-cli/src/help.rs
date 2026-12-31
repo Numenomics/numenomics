@@ -22,7 +22,7 @@ const DRAWS: (&str, &str) = ("--draws <N>", "Draws per chain after warmup");
 const SEED: (&str, &str) = ("--seed <S>", "Random seed");
 const ABLATE_PASS: (&str, &str) = (
     "--ablate-pass <name>",
-    "Disable a named compiler pass (repeatable; valid: fp_stabilize, hmm, logquad, dense_gp, dynamic_block, markov, conjugate, non_center, affine_peel, hoist_inv_div, sparse_rows, batched_mv_normal, check_elision)",
+    "Disable a named compiler pass (repeatable; valid: fp_stabilize, hmm, logquad, dense_gp, kronecker_gp, dynamic_block, markov, conjugate, thin_qr, helmert_collapse, partial_center, non_center, affine_peel, hoist_inv_div, sparse_rows, batched_mv_normal, check_elision)",
 );
 
 const COMMANDS: &[CommandHelp] = &[

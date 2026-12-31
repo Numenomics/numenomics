@@ -1163,17 +1163,149 @@ fn bind_missing_reals(model: &Model, data: &DataEnv, params: &ParamEnv) -> Param
     bound
 }
 
+#[allow(clippy::too_many_lines)]
 fn apply_non_centerings(
     plan: &CompiledPlan,
     data: &DataEnv,
     probe: &ThetaProbe,
     params: &mut ParamEnv,
 ) -> Result<f64, String> {
-    if plan.non_centerings.is_empty() {
+    if plan.non_centerings.is_empty()
+        && plan.partial_centerings.is_empty()
+        && plan.thin_qr_rewrites.is_empty()
+        && plan.helmert_collapses.is_empty()
+    {
         return Ok(0.0);
     }
     let mut scratch = bind_missing_reals(&plan.model, data, params);
     let mut log_jacobian = 0.0;
+
+    for qr in &plan.thin_qr_rewrites {
+        let theta = probe
+            .value(plan, qr.theta_var)
+            .ok_or_else(|| format!("no state for `{}`", qr.theta_name))?;
+        let x_vals = data
+            .reals
+            .get(&qr.design_name)
+            .ok_or_else(|| format!("missing design matrix `{}` in audit", qr.design_name))?;
+        let resolve_dim = |dim_id: numenomics_model::DimId| -> Result<usize, String> {
+            let d = plan
+                .model
+                .dim(dim_id)
+                .ok_or_else(|| format!("unknown dim {dim_id:?}"))?;
+            match &d.size {
+                numenomics_model::Size::Static(k) => Ok(*k),
+                numenomics_model::Size::Dynamic(name) => data
+                    .dim_sizes
+                    .get(name)
+                    .or_else(|| data.dim_sizes.get(&d.name))
+                    .copied()
+                    .ok_or_else(|| format!("missing dim size `{}`", d.name)),
+            }
+        };
+        let n = resolve_dim(qr.obs_dim)?;
+        let p = resolve_dim(qr.pred_dim)?;
+        let report = numenomics_passes::stan_scaled_thin_qr(
+            x_vals,
+            n,
+            p,
+            numenomics_passes::ThinQrConfig {
+                force: true,
+                ..numenomics_passes::ThinQrConfig::default()
+            },
+        )
+        .map_err(|e| format!("thin-QR audit failed for `{}`: {e}", qr.beta_name))?;
+        let beta = numenomics_passes::thin_qr_reconstruct_beta(&report.r_ast_inv, p, theta);
+        log_jacobian += report.log_abs_det_inv;
+        scratch.reals.insert(qr.beta_name.clone(), beta.clone());
+        params.reals.insert(qr.beta_name.clone(), beta);
+    }
+
+    for hc in &plan.helmert_collapses {
+        let u_zs = probe
+            .value(plan, hc.u_zs_var)
+            .ok_or_else(|| format!("no state for `{}`", hc.u_zs_name))?;
+        let k = u_zs.len();
+        if k == 0 {
+            continue;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        {
+            log_jacobian += 0.5 * (k as f64).ln();
+        }
+        if hc.non_centered_zs && k > 1 {
+            let sig_model = Model {
+                exprs: plan.post_constrained.exprs.clone(),
+                emits: vec![EmitDecl {
+                    name: "sigma".to_owned(),
+                    expr: hc.sigma,
+                    ty: Ty::scalar_real(Stage::Param),
+                    span: plan.model.span,
+                }],
+                ..plan.model.clone()
+            };
+            let vals = RefInterpreter::new(&sig_model)
+                .eval_emits(data, &scratch)
+                .map_err(|o| format!("Helmert sigma eval for `{}` failed: {o:?}", hc.group_name))?;
+            let sigma = vals["sigma"][0];
+            #[allow(clippy::cast_precision_loss)]
+            {
+                log_jacobian += ((k - 1) as f64) * sigma.ln();
+            }
+        }
+    }
+
+    for pc in &plan.partial_centerings {
+        let zeta = probe
+            .value(plan, pc.partial_var)
+            .ok_or_else(|| format!("no state for `{}`", pc.partial_name))?;
+        let affine = Model {
+            exprs: plan.post_constrained.exprs.clone(),
+            emits: [("loc", pc.loc), ("scale", pc.scale)]
+                .map(|(name, expr)| EmitDecl {
+                    name: name.to_owned(),
+                    expr,
+                    ty: Ty::scalar_real(Stage::Param),
+                    span: plan.model.span,
+                })
+                .to_vec(),
+            ..plan.model.clone()
+        };
+        let values = RefInterpreter::new(&affine)
+            .eval_emits(data, &scratch)
+            .map_err(|outcome| {
+                format!(
+                    "Reference Interpreter could not evaluate the prior of `{}`: {outcome:?}",
+                    pc.centered_name
+                )
+            })?;
+        let (loc, scale) = (&values["loc"], &values["scale"]);
+        let at = |v: &[f64], g: usize| if v.len() == 1 { v[0] } else { v[g] };
+        let mut centered = Vec::with_capacity(zeta.len());
+        for (g, &z) in zeta.iter().enumerate() {
+            let s_g = at(scale, g);
+            let alpha_g = if pc.alphas.len() == 1 {
+                pc.alphas[0]
+            } else {
+                pc.alphas[g]
+            };
+            #[allow(clippy::float_cmp)]
+            let scale_pow = if alpha_g == 0.0 {
+                1.0
+            } else if alpha_g == 1.0 {
+                s_g
+            } else {
+                s_g.powf(alpha_g)
+            };
+            centered.push(at(loc, g) + scale_pow * z);
+            log_jacobian += alpha_g * s_g.ln();
+        }
+        scratch
+            .reals
+            .insert(pc.centered_name.clone(), centered.clone());
+        params.reals.insert(pc.centered_name.clone(), centered);
+    }
+
     for nc in &plan.non_centerings {
         let zeta = probe
             .value(plan, nc.non_centered_var)
@@ -1335,6 +1467,48 @@ fn place_gaussian_latents(
         }
         log_cond += -(n as f64) * half_ln_two_pi - log_det_half - 0.5 * quad;
         params.reals.insert(gp.eliminated_name.clone(), f_draw);
+    }
+
+    for (block, kgp) in plan.kronecker_gp_eliminations.iter().enumerate() {
+        if let Some(elim_name) = &kgp.eliminated_name {
+            let (mean, cov) = posterior.conditional_kronecker_gp_moments(q, block)?;
+            let n = mean.len();
+            let chol = cholesky_lower(n, &cov).ok_or_else(|| {
+                format!("conditional covariance of Kronecker GP `{elim_name}` is not PD")
+            })?;
+            let z: Vec<f64> = (0..n).map(standardized).collect();
+            let mut f_draw = Vec::with_capacity(n);
+            let mut log_det_half = 0.0_f64;
+            let mut quad = 0.0_f64;
+            for i in 0..n {
+                let mut s = mean[i];
+                for j in 0..=i {
+                    s += chol[i * n + j] * z[j];
+                }
+                f_draw.push(s);
+                log_det_half += chol[i * n + i].ln();
+                quad += z[i] * z[i];
+            }
+            log_cond += -(n as f64) * half_ln_two_pi - log_det_half - 0.5 * quad;
+            params.reals.insert(elim_name.clone(), f_draw);
+        }
+    }
+
+    for (block, hc) in plan.helmert_collapses.iter().enumerate() {
+        let (mean_m, sd_m, mu_eff, u_zs) = posterior.conditional_helmert_moments(q, block)?;
+        if u_zs.is_empty() {
+            params.reals.insert(hc.intercept_name.clone(), vec![mu_eff]);
+            params.reals.insert(hc.group_name.clone(), Vec::new());
+            continue;
+        }
+        let r = standardized(block);
+        let m = mean_m + sd_m * r;
+        log_cond += -half_ln_two_pi - sd_m.ln() - 0.5 * r * r;
+        params
+            .reals
+            .insert(hc.intercept_name.clone(), vec![mu_eff - m]);
+        let u_vals: Vec<f64> = u_zs.into_iter().map(|v| m + v).collect();
+        params.reals.insert(hc.group_name.clone(), u_vals);
     }
 
     for (block, _db) in plan.dynamic_block_eliminations.iter().enumerate() {

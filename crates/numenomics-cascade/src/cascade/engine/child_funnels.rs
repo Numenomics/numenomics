@@ -2248,6 +2248,7 @@ fn matmul(a: &[f64], b: &[f64], rows: usize, inner: usize, cols: usize) -> Vec<f
             1.0,
             faer::Par::Seq,
         );
+        simd::vzeroupper();
         return out;
     }
     for (row, ar) in out.chunks_exact_mut(cols).zip(a.chunks_exact(inner)) {
@@ -2276,6 +2277,7 @@ fn matmul_t(a: &[f64], b: &[f64], rows: usize, inner: usize, cols: usize) -> Vec
             1.0,
             faer::Par::Seq,
         );
+        simd::vzeroupper();
         return out;
     }
     for (row, ar) in out.chunks_exact_mut(cols).zip(a.chunks_exact(inner)) {
@@ -2305,6 +2307,7 @@ fn matmul_t_sym(a: &[f64], b: &[f64], p: usize, inner: usize) -> Vec<f64> {
         1.0,
         faer::Par::Seq,
     );
+    simd::vzeroupper();
     for i in 0..p {
         for j in 0..i {
             out[j * p + i] = out[i * p + j];

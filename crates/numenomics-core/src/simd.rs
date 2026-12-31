@@ -440,6 +440,181 @@ unsafe fn dot2_avx2(u: *const f64, a: *const f64, b: *const f64, n: usize) -> (f
     (sa, sb)
 }
 
+/// Fused 2-way dot product with summed left vector `(<a + b, u>, <a + b, v>)`.
+///
+/// Eliminates intermediate `tmp[i] = a[i] + b[i]` buffer writes in NUTS U-turn checks.
+/// Strictly invariant under orbit reversal `(a, b, u, v) -> (-b, -a, -v, -u)` bit-for-bit.
+#[inline]
+#[must_use]
+pub fn dot2_sum(a: &[f64], b: &[f64], u: &[f64], v: &[f64]) -> (f64, f64) {
+    let n = a.len();
+    assert_eq!(b.len(), n);
+    assert_eq!(u.len(), n);
+    assert_eq!(v.len(), n);
+    if n < 4 {
+        let mut su = 0.0_f64;
+        let mut sv = 0.0_f64;
+        for i in 0..n {
+            let s = a[i] + b[i];
+            su += s * u[i];
+            sv += s * v[i];
+        }
+        return (su, sv);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; all four slices have length `n`.
+        return unsafe { dot2_sum_avx2(a.as_ptr(), b.as_ptr(), u.as_ptr(), v.as_ptr(), n) };
+    }
+    dot2_sum_scalar(a, b, u, v)
+}
+
+#[inline]
+fn dot2_sum_scalar(a: &[f64], b: &[f64], u: &[f64], v: &[f64]) -> (f64, f64) {
+    let mut u0 = 0.0_f64;
+    let mut u1 = 0.0_f64;
+    let mut u2 = 0.0_f64;
+    let mut u3 = 0.0_f64;
+    let mut v0 = 0.0_f64;
+    let mut v1 = 0.0_f64;
+    let mut v2 = 0.0_f64;
+    let mut v3 = 0.0_f64;
+    let (ac, ar) = a.as_chunks::<4>();
+    let (bc, br) = b.as_chunks::<4>();
+    let (uc, ur) = u.as_chunks::<4>();
+    let (vc, vr) = v.as_chunks::<4>();
+    for (((xa, xb), xu), xv) in ac.iter().zip(bc).zip(uc).zip(vc) {
+        let s0 = xa[0] + xb[0];
+        let s1 = xa[1] + xb[1];
+        let s2 = xa[2] + xb[2];
+        let s3 = xa[3] + xb[3];
+        u0 += s0 * xu[0];
+        u1 += s1 * xu[1];
+        u2 += s2 * xu[2];
+        u3 += s3 * xu[3];
+        v0 += s0 * xv[0];
+        v1 += s1 * xv[1];
+        v2 += s2 * xv[2];
+        v3 += s3 * xv[3];
+    }
+    let mut ut = 0.0_f64;
+    let mut vt = 0.0_f64;
+    for (((&ai, &bi), &ui), &vi) in ar.iter().zip(br).zip(ur).zip(vr) {
+        let s = ai + bi;
+        ut += s * ui;
+        vt += s * vi;
+    }
+    (((u0 + u1) + (u2 + u3)) + ut, ((v0 + v1) + (v2 + v3)) + vt)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn dot2_sum_avx2(
+    a: *const f64,
+    b: *const f64,
+    u: *const f64,
+    v: *const f64,
+    n: usize,
+) -> (f64, f64) {
+    let mut i = 0_usize;
+    let mut au0 = _mm256_setzero_pd();
+    let mut av0 = _mm256_setzero_pd();
+    if n >= 8 {
+        let mut au1 = _mm256_setzero_pd();
+        let mut av1 = _mm256_setzero_pd();
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n`.
+            unsafe {
+                let s0 = _mm256_add_pd(_mm256_loadu_pd(a.add(i)), _mm256_loadu_pd(b.add(i)));
+                let s1 =
+                    _mm256_add_pd(_mm256_loadu_pd(a.add(i + 4)), _mm256_loadu_pd(b.add(i + 4)));
+                au0 = _mm256_fmadd_pd(s0, _mm256_loadu_pd(u.add(i)), au0);
+                au1 = _mm256_fmadd_pd(s1, _mm256_loadu_pd(u.add(i + 4)), au1);
+                av0 = _mm256_fmadd_pd(s0, _mm256_loadu_pd(v.add(i)), av0);
+                av1 = _mm256_fmadd_pd(s1, _mm256_loadu_pd(v.add(i + 4)), av1);
+            }
+            i += 8;
+        }
+        au0 = _mm256_add_pd(au0, au1);
+        av0 = _mm256_add_pd(av0, av1);
+    }
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let s0 = _mm256_add_pd(_mm256_loadu_pd(a.add(i)), _mm256_loadu_pd(b.add(i)));
+            au0 = _mm256_fmadd_pd(s0, _mm256_loadu_pd(u.add(i)), au0);
+            av0 = _mm256_fmadd_pd(s0, _mm256_loadu_pd(v.add(i)), av0);
+        }
+        i += 4;
+    }
+    let mut su = hsum256_pd(au0);
+    let mut sv = hsum256_pd(av0);
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            let s = *a.add(i) + *b.add(i);
+            su += s * *u.add(i);
+            sv += s * *v.add(i);
+        }
+        i += 1;
+    }
+    (su, sv)
+}
+
+/// Elementwise in-place scaling `dst[i] *= scale[i]` with AVX2 acceleration.
+#[inline]
+pub fn mul_in_place(dst: &mut [f64], scale: &[f64]) {
+    let n = dst.len();
+    assert_eq!(scale.len(), n);
+    #[cfg(target_arch = "x86_64")]
+    if n >= 4 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; `dst` and `scale` have length `n`.
+        unsafe {
+            mul_in_place_avx2(dst.as_mut_ptr(), scale.as_ptr(), n);
+        }
+        return;
+    }
+    for (d, &s) in dst.iter_mut().zip(scale) {
+        *d *= s;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn mul_in_place_avx2(dst: *mut f64, scale: *const f64, n: usize) {
+    let mut i = 0_usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n`.
+        unsafe {
+            let d0 = _mm256_mul_pd(_mm256_loadu_pd(dst.add(i)), _mm256_loadu_pd(scale.add(i)));
+            let d1 = _mm256_mul_pd(
+                _mm256_loadu_pd(dst.add(i + 4)),
+                _mm256_loadu_pd(scale.add(i + 4)),
+            );
+            _mm256_storeu_pd(dst.add(i), d0);
+            _mm256_storeu_pd(dst.add(i + 4), d1);
+        }
+        i += 8;
+    }
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let d0 = _mm256_mul_pd(_mm256_loadu_pd(dst.add(i)), _mm256_loadu_pd(scale.add(i)));
+            _mm256_storeu_pd(dst.add(i), d0);
+        }
+        i += 4;
+    }
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            *dst.add(i) *= *scale.add(i);
+        }
+        i += 1;
+    }
+}
+
 /// Fused 3-way dot product `(<basis, v0>, <basis, v1>, <basis, v2>)` reading `basis` once.
 #[inline]
 #[must_use]
@@ -760,7 +935,7 @@ pub fn weighted_norm_sq(diag: &[f64], p: &[f64]) -> f64 {
     if n < 4 {
         let mut s = 0.0_f64;
         for i in 0..n {
-            s += diag[i] * (p[i] * p[i]);
+            s += p[i] * (diag[i] * p[i]);
         }
         return s;
     }
@@ -776,14 +951,14 @@ pub fn weighted_norm_sq(diag: &[f64], p: &[f64]) -> f64 {
     let (dc, dr) = diag.as_chunks::<4>();
     let (pc, pr) = p.as_chunks::<4>();
     for (xd, xp) in dc.iter().zip(pc) {
-        s0 += xd[0] * (xp[0] * xp[0]);
-        s1 += xd[1] * (xp[1] * xp[1]);
-        s2 += xd[2] * (xp[2] * xp[2]);
-        s3 += xd[3] * (xp[3] * xp[3]);
+        s0 += xp[0] * (xd[0] * xp[0]);
+        s1 += xp[1] * (xd[1] * xp[1]);
+        s2 += xp[2] * (xd[2] * xp[2]);
+        s3 += xp[3] * (xd[3] * xp[3]);
     }
     let mut tail = 0.0_f64;
     for (&di, &pi) in dr.iter().zip(pr) {
-        tail += di * (pi * pi);
+        tail += pi * (di * pi);
     }
     ((s0 + s1) + (s2 + s3)) + tail
 }
@@ -805,14 +980,14 @@ unsafe fn weighted_norm_sq_avx2(diag: *const f64, p: *const f64, n: usize) -> f6
                 let p1 = _mm256_loadu_pd(p.add(i + 4));
                 let p2 = _mm256_loadu_pd(p.add(i + 8));
                 let p3 = _mm256_loadu_pd(p.add(i + 12));
-                let p0sq = _mm256_mul_pd(p0, p0);
-                let p1sq = _mm256_mul_pd(p1, p1);
-                let p2sq = _mm256_mul_pd(p2, p2);
-                let p3sq = _mm256_mul_pd(p3, p3);
-                acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(diag.add(i)), p0sq, acc0);
-                acc1 = _mm256_fmadd_pd(_mm256_loadu_pd(diag.add(i + 4)), p1sq, acc1);
-                acc2 = _mm256_fmadd_pd(_mm256_loadu_pd(diag.add(i + 8)), p2sq, acc2);
-                acc3 = _mm256_fmadd_pd(_mm256_loadu_pd(diag.add(i + 12)), p3sq, acc3);
+                let v0 = _mm256_mul_pd(_mm256_loadu_pd(diag.add(i)), p0);
+                let v1 = _mm256_mul_pd(_mm256_loadu_pd(diag.add(i + 4)), p1);
+                let v2 = _mm256_mul_pd(_mm256_loadu_pd(diag.add(i + 8)), p2);
+                let v3 = _mm256_mul_pd(_mm256_loadu_pd(diag.add(i + 12)), p3);
+                acc0 = _mm256_fmadd_pd(p0, v0, acc0);
+                acc1 = _mm256_fmadd_pd(p1, v1, acc1);
+                acc2 = _mm256_fmadd_pd(p2, v2, acc2);
+                acc3 = _mm256_fmadd_pd(p3, v3, acc3);
             }
             i += 16;
         }
@@ -822,8 +997,8 @@ unsafe fn weighted_norm_sq_avx2(diag: *const f64, p: *const f64, n: usize) -> f6
         // SAFETY: `i + 4 <= n`.
         unsafe {
             let p0 = _mm256_loadu_pd(p.add(i));
-            let p0sq = _mm256_mul_pd(p0, p0);
-            acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(diag.add(i)), p0sq, acc0);
+            let v0 = _mm256_mul_pd(_mm256_loadu_pd(diag.add(i)), p0);
+            acc0 = _mm256_fmadd_pd(p0, v0, acc0);
         }
         i += 4;
     }
@@ -832,7 +1007,7 @@ unsafe fn weighted_norm_sq_avx2(diag: *const f64, p: *const f64, n: usize) -> f6
         // SAFETY: `i < n`.
         unsafe {
             let pi = *p.add(i);
-            sum += *diag.add(i) * (pi * pi);
+            sum += pi * (*diag.add(i) * pi);
         }
         i += 1;
     }
@@ -950,6 +1125,146 @@ unsafe fn diag_uturn_dots_avx2(
             let s = *rho.add(i) * *diag.add(i);
             sm += s * *pm.add(i);
             sp += s * *pp.add(i);
+        }
+        i += 1;
+    }
+    (sm, sp)
+}
+
+/// Fused diagonal U-turn dots with summed momentum:
+/// `(sum (a[i] + b[i]) * diag[i] * p_minus[i], sum (a[i] + b[i]) * diag[i] * p_plus[i])`.
+///
+/// Eliminates both per-state `vel` storage and intermediate `p_sum_tmp` buffers for diagonal
+/// mass matrices, while remaining bit-exact under orbit reversal
+/// `(a, b, p_minus, p_plus) -> (-b, -a, -p_plus, -p_minus)`.
+#[inline]
+#[must_use]
+pub fn diag_uturn_dots_sum(
+    a: &[f64],
+    b: &[f64],
+    p_minus: &[f64],
+    p_plus: &[f64],
+    diag: &[f64],
+) -> (f64, f64) {
+    let n = a.len();
+    assert_eq!(b.len(), n);
+    assert_eq!(p_minus.len(), n);
+    assert_eq!(p_plus.len(), n);
+    assert_eq!(diag.len(), n);
+    #[cfg(target_arch = "x86_64")]
+    if n >= 4 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; all five slices have length `n`.
+        return unsafe {
+            diag_uturn_dots_sum_avx2(
+                a.as_ptr(),
+                b.as_ptr(),
+                p_minus.as_ptr(),
+                p_plus.as_ptr(),
+                diag.as_ptr(),
+                n,
+            )
+        };
+    }
+    let mut dm0 = 0.0_f64;
+    let mut dm1 = 0.0_f64;
+    let mut dm2 = 0.0_f64;
+    let mut dm3 = 0.0_f64;
+    let mut dp0 = 0.0_f64;
+    let mut dp1 = 0.0_f64;
+    let mut dp2 = 0.0_f64;
+    let mut dp3 = 0.0_f64;
+    let (ac, ar) = a.as_chunks::<4>();
+    let (bc, br) = b.as_chunks::<4>();
+    let (pmc, pmr) = p_minus.as_chunks::<4>();
+    let (ppc, ppr) = p_plus.as_chunks::<4>();
+    let (dc, dr) = diag.as_chunks::<4>();
+    for ((((xa, xb), xpm), xpp), xd) in ac.iter().zip(bc).zip(pmc).zip(ppc).zip(dc) {
+        let r0 = xa[0] + xb[0];
+        let r1 = xa[1] + xb[1];
+        let r2 = xa[2] + xb[2];
+        let r3 = xa[3] + xb[3];
+        dm0 += r0 * (xd[0] * xpm[0]);
+        dm1 += r1 * (xd[1] * xpm[1]);
+        dm2 += r2 * (xd[2] * xpm[2]);
+        dm3 += r3 * (xd[3] * xpm[3]);
+        dp0 += r0 * (xd[0] * xpp[0]);
+        dp1 += r1 * (xd[1] * xpp[1]);
+        dp2 += r2 * (xd[2] * xpp[2]);
+        dp3 += r3 * (xd[3] * xpp[3]);
+    }
+    let mut dmt = 0.0_f64;
+    let mut dpt = 0.0_f64;
+    for ((((&ai, &bi), &pmi), &ppi), &di) in ar.iter().zip(br).zip(pmr).zip(ppr).zip(dr) {
+        let r = ai + bi;
+        dmt += r * (di * pmi);
+        dpt += r * (di * ppi);
+    }
+    (
+        ((dm0 + dm1) + (dm2 + dm3)) + dmt,
+        ((dp0 + dp1) + (dp2 + dp3)) + dpt,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn diag_uturn_dots_sum_avx2(
+    a: *const f64,
+    b: *const f64,
+    pm: *const f64,
+    pp: *const f64,
+    diag: *const f64,
+    n: usize,
+) -> (f64, f64) {
+    let mut i = 0_usize;
+    let mut dm0 = _mm256_setzero_pd();
+    let mut dp0 = _mm256_setzero_pd();
+    if n >= 8 {
+        let mut dm1 = _mm256_setzero_pd();
+        let mut dp1 = _mm256_setzero_pd();
+        while i + 8 <= n {
+            // SAFETY: `i + 8 <= n`.
+            unsafe {
+                let r0 = _mm256_add_pd(_mm256_loadu_pd(a.add(i)), _mm256_loadu_pd(b.add(i)));
+                let r1 =
+                    _mm256_add_pd(_mm256_loadu_pd(a.add(i + 4)), _mm256_loadu_pd(b.add(i + 4)));
+                let d0 = _mm256_loadu_pd(diag.add(i));
+                let d1 = _mm256_loadu_pd(diag.add(i + 4));
+                let vm0 = _mm256_mul_pd(d0, _mm256_loadu_pd(pm.add(i)));
+                let vm1 = _mm256_mul_pd(d1, _mm256_loadu_pd(pm.add(i + 4)));
+                let vp0 = _mm256_mul_pd(d0, _mm256_loadu_pd(pp.add(i)));
+                let vp1 = _mm256_mul_pd(d1, _mm256_loadu_pd(pp.add(i + 4)));
+                dm0 = _mm256_fmadd_pd(r0, vm0, dm0);
+                dm1 = _mm256_fmadd_pd(r1, vm1, dm1);
+                dp0 = _mm256_fmadd_pd(r0, vp0, dp0);
+                dp1 = _mm256_fmadd_pd(r1, vp1, dp1);
+            }
+            i += 8;
+        }
+        dm0 = _mm256_add_pd(dm0, dm1);
+        dp0 = _mm256_add_pd(dp0, dp1);
+    }
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n`.
+        unsafe {
+            let r0 = _mm256_add_pd(_mm256_loadu_pd(a.add(i)), _mm256_loadu_pd(b.add(i)));
+            let d0 = _mm256_loadu_pd(diag.add(i));
+            let vm0 = _mm256_mul_pd(d0, _mm256_loadu_pd(pm.add(i)));
+            let vp0 = _mm256_mul_pd(d0, _mm256_loadu_pd(pp.add(i)));
+            dm0 = _mm256_fmadd_pd(r0, vm0, dm0);
+            dp0 = _mm256_fmadd_pd(r0, vp0, dp0);
+        }
+        i += 4;
+    }
+    let mut sm = hsum256_pd(dm0);
+    let mut sp = hsum256_pd(dp0);
+    while i < n {
+        // SAFETY: `i < n`.
+        unsafe {
+            let r = *a.add(i) + *b.add(i);
+            let di = *diag.add(i);
+            sm += r * (di * *pm.add(i));
+            sp += r * (di * *pp.add(i));
         }
         i += 1;
     }
@@ -2752,6 +3067,86 @@ mod tests {
         assert!(!leapfrog_diag_kick_drift(
             &theta, &p, &g_bad, &m, 0.05, 0.1, &mut ph, &mut tn
         ));
+    }
+
+    #[test]
+    fn dot2_sum_diag_uturn_dots_sum_and_mul_in_place_match_and_reverse() {
+        for n in [0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 31, 64, 129, 256] {
+            let a: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.31 + 0.2).sin()).collect();
+            let b: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.53 - 0.1).cos()).collect();
+            let pm: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.19 + 0.7).sin()).collect();
+            let pp: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.41 - 0.3).cos()).collect();
+            let diag: Vec<f64> = (0..n).map(|i| 0.25 + ((i % 9) as f64) * 0.3).collect();
+            let sum_ab: Vec<f64> = a.iter().zip(&b).map(|(x, y)| x + y).collect();
+
+            // dot2_sum matches dot2(a + b, pm, pp) bit-for-bit and reverses cleanly.
+            let (dm, dp) = dot2_sum(&a, &b, &pm, &pp);
+            let (ref_m, ref_p) = dot2(&sum_ab, &pm, &pp);
+            assert_eq!(dm.to_bits(), ref_m.to_bits(), "dot2_sum m n={n}");
+            assert_eq!(dp.to_bits(), ref_p.to_bits(), "dot2_sum p n={n}");
+
+            let neg_a: Vec<f64> = a.iter().map(|&x| -x).collect();
+            let neg_b: Vec<f64> = b.iter().map(|&x| -x).collect();
+            let neg_pm: Vec<f64> = pm.iter().map(|&x| -x).collect();
+            let neg_pp: Vec<f64> = pp.iter().map(|&x| -x).collect();
+            let (rdm, rdp) = dot2_sum(&neg_b, &neg_a, &neg_pp, &neg_pm);
+            assert_eq!(rdm.to_bits(), dp.to_bits(), "dot2_sum rev m n={n}");
+            assert_eq!(rdp.to_bits(), dm.to_bits(), "dot2_sum rev p n={n}");
+
+            // diag_uturn_dots_sum matches dot2(a + b, diag * pm, diag * pp) bit-for-bit.
+            let vm: Vec<f64> = diag.iter().zip(&pm).map(|(d, p)| d * p).collect();
+            let vp: Vec<f64> = diag.iter().zip(&pp).map(|(d, p)| d * p).collect();
+            let (ddm, ddp) = diag_uturn_dots_sum(&a, &b, &pm, &pp, &diag);
+            let (dref_m, dref_p) = dot2(&sum_ab, &vm, &vp);
+            assert_eq!(
+                ddm.to_bits(),
+                dref_m.to_bits(),
+                "diag_uturn_dots_sum m n={n}"
+            );
+            assert_eq!(
+                ddp.to_bits(),
+                dref_p.to_bits(),
+                "diag_uturn_dots_sum p n={n}"
+            );
+            let (rddm, rddp) = diag_uturn_dots_sum(&neg_b, &neg_a, &neg_pp, &neg_pm, &diag);
+            assert_eq!(
+                rddm.to_bits(),
+                ddp.to_bits(),
+                "diag_uturn_dots_sum rev m n={n}"
+            );
+            assert_eq!(
+                rddp.to_bits(),
+                ddm.to_bits(),
+                "diag_uturn_dots_sum rev p n={n}"
+            );
+
+            // weighted_norm_sq(diag, pm) matches dot(pm, diag * pm) bit-for-bit.
+            assert_eq!(
+                weighted_norm_sq(&diag, &pm).to_bits(),
+                dot(&pm, &vm).to_bits(),
+                "weighted_norm_sq n={n}"
+            );
+
+            // Scalar fallback `dot2_sum_scalar` matches `(dot_scalar(a+b, u), dot_scalar(a+b, v))`.
+            let (sdm, sdp) = dot2_sum_scalar(&a, &b, &pm, &pp);
+            assert_eq!(
+                sdm.to_bits(),
+                dot_scalar(&sum_ab, &pm).to_bits(),
+                "dot2_sum_scalar m n={n}"
+            );
+            assert_eq!(
+                sdp.to_bits(),
+                dot_scalar(&sum_ab, &pp).to_bits(),
+                "dot2_sum_scalar p n={n}"
+            );
+
+            // mul_in_place matches elementwise product bit-for-bit.
+            let mut dst = a.clone();
+            mul_in_place(&mut dst, &diag);
+            for i in 0..n {
+                assert_eq!(dst[i].to_bits(), (a[i] * diag[i]).to_bits());
+            }
+        }
     }
 
     #[test]

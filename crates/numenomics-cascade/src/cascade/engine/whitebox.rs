@@ -1173,6 +1173,94 @@ impl<T: Target + ?Sized> Target for StructuralPulledTarget<'_, T> {
     }
 }
 
+/// Fail-closed structural detector for Layer-2 `ESS + ASIS` (`C3-A3`) uncollapsed
+/// latent-Gaussian GP / GMRF blocks (`NumenomicsPPL.V010EllipticalAsis`, `pudding#189`).
+///
+/// Enforces exact exclusion of:
+/// - models already collapsed or owned by [`crate::cascade::engine::gp_collapse`]
+///   (`gp_collapsed_already || gp_collapse::is_gp_collapsed_model(mg)`),
+/// - models without an uncollapsed latent Gaussian block (`mg.ess_asis_gp.is_none()`),
+/// - models with unsupported distribution modifiers (`has_unsupported_modifiers == true`),
+/// - post-peel specs whose affine peel is disabled or unavailable,
+/// - latent dimensions outside `ESS_ASIS_MIN_LATENT_DIM..=ESS_ASIS_MAX_LATENT_DIM` (`4..=512`),
+/// - hyperparameter dimensions outside `1..=ESS_ASIS_MAX_PHI_DIM` (`1..=8`),
+/// - invalid/overlapping coordinate partitions or uncompilable `phi_prior_graph`.
+///
+/// # Errors
+/// Returns an [`EssAsisDeclineReason`] describing the exact structural invariant that failed
+/// whenever the model cannot soundly be routed to `ESS + ASIS`.
+pub fn select_ess_asis_gp(
+    mg: &ModelGraph,
+    has_affine_peel: bool,
+    gp_collapsed_already: bool,
+) -> Result<
+    &numenomics_ir::EssAsisGpSpec,
+    crate::cascade::engine::elliptical_asis::EssAsisDeclineReason,
+> {
+    use crate::cascade::engine::elliptical_asis::{
+        ESS_ASIS_MAX_LATENT_DIM, ESS_ASIS_MAX_PHI_DIM, ESS_ASIS_MIN_LATENT_DIM,
+        EssAsisDeclineReason,
+    };
+    use crate::cascade::engine::gp_collapse::is_gp_collapsed_model;
+
+    if gp_collapsed_already || is_gp_collapsed_model(mg) {
+        return Err(EssAsisDeclineReason::AlreadyCollapsedByGpCollapse);
+    }
+    let Some(spec) = mg.ess_asis_gp() else {
+        return Err(EssAsisDeclineReason::NoUncollapsedLatentGaussianBlock);
+    };
+    if !mg.has_verified_ess_asis_gp() {
+        return Err(EssAsisDeclineReason::UnverifiedProvenance);
+    }
+    if spec.has_unsupported_modifiers() {
+        return Err(EssAsisDeclineReason::UnsupportedModifier);
+    }
+    if (spec.requires_affine_peel() || mg.requires_affine_peel || mg.affine_peel.is_some())
+        && !has_affine_peel
+    {
+        return Err(EssAsisDeclineReason::RequiresAffinePeelUnavailable);
+    }
+    if spec.n_latent() < ESS_ASIS_MIN_LATENT_DIM {
+        return Err(EssAsisDeclineReason::LatentDimTooSmall {
+            dim_f: spec.n_latent(),
+            min_dim: ESS_ASIS_MIN_LATENT_DIM,
+        });
+    }
+    if spec.n_latent() > ESS_ASIS_MAX_LATENT_DIM {
+        return Err(EssAsisDeclineReason::LatentDimTooLarge {
+            dim_f: spec.n_latent(),
+            max_dim: ESS_ASIS_MAX_LATENT_DIM,
+        });
+    }
+    let d_phi = spec.phi_coords().len();
+    if d_phi == 0 || d_phi > ESS_ASIS_MAX_PHI_DIM {
+        return Err(EssAsisDeclineReason::HyperDimOutOfRange {
+            dim_phi: d_phi,
+            max_dim: ESS_ASIS_MAX_PHI_DIM,
+        });
+    }
+    if !spec.is_valid_partition(mg.dim) {
+        return Err(EssAsisDeclineReason::InvalidSpecification(format!(
+            "phi_coords ({d_phi}) + latent_coords ({}) do not partition 0..{}",
+            spec.latent_coords().len(),
+            mg.dim
+        )));
+    }
+    if !spec.validate_expr_tapes() {
+        return Err(EssAsisDeclineReason::InvalidSpecification(
+            "scalar expression tape failed slot/bounds validation".to_owned(),
+        ));
+    }
+    if numenomics_ir::CompiledDensity::compile(spec.phi_prior_graph())
+        .map_or(true, |cd| cd.dim() != d_phi)
+    {
+        return Err(EssAsisDeclineReason::InvalidSpecification(
+            "phi_prior_graph failed compilation or dimension check".to_owned(),
+        ));
+    }
+    Ok(spec)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

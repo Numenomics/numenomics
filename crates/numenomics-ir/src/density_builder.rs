@@ -190,6 +190,12 @@ impl NativeDensityBuilder {
         self.inner.set_opt_flags(flags);
     }
 
+    /// Current IR optimization pass flags configured on this builder.
+    #[must_use]
+    pub const fn opt_flags(&self) -> crate::ProgramOptFlags {
+        self.inner.opt_flags()
+    }
+
     /// Memoize `expr` as a program node and return an [`Expr`] handle referencing it.
     ///
     /// # Errors

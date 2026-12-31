@@ -1,6 +1,7 @@
 //! Consolidated integration test suite (shard B of 2, paired with `integration_a`
 //! so CI `test-cascade-int-1`/`2` compile and run in parallel with minimal link overhead).
 
+mod ess_asis_uncollapsed_gp;
 mod fisher_spectral_damping;
 mod frozen_transport_bridge;
 mod heavy_tail_ablation;

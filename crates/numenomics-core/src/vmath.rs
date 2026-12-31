@@ -4509,11 +4509,11 @@ pub fn log_diff_exp(a: &[f64], b: &[f64], out: &mut [f64]) {
 #[allow(clippy::too_many_lines)]
 unsafe fn log_diff_exp_avx2(a: *const f64, b: *const f64, out: *mut f64, n: usize) {
     use core::arch::x86_64::{
-        _CMP_EQ_OQ, _CMP_GT_OQ, _CMP_LT_OQ, _mm256_add_epi64, _mm256_add_pd, _mm256_and_pd,
-        _mm256_blendv_pd, _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_div_pd,
-        _mm256_fmadd_pd, _mm256_fmsub_pd, _mm256_fnmadd_pd, _mm256_loadu_pd, _mm256_movemask_pd,
-        _mm256_mul_pd, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setzero_pd, _mm256_slli_epi64,
-        _mm256_storeu_pd, _mm256_sub_pd,
+        _CMP_EQ_OQ, _CMP_GE_OQ, _CMP_GT_OQ, _CMP_LT_OQ, _mm256_add_epi64, _mm256_add_pd,
+        _mm256_and_pd, _mm256_blendv_pd, _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmp_pd,
+        _mm256_div_pd, _mm256_fmadd_pd, _mm256_fmsub_pd, _mm256_fnmadd_pd, _mm256_loadu_pd,
+        _mm256_movemask_pd, _mm256_mul_pd, _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setzero_pd,
+        _mm256_slli_epi64, _mm256_storeu_pd, _mm256_sub_pd,
     };
 
     let zero = _mm256_setzero_pd();
@@ -4552,7 +4552,10 @@ unsafe fn log_diff_exp_avx2(a: *const f64, b: *const f64, out: *mut f64, n: usiz
                     _mm256_cmp_pd::<_CMP_LT_OQ>(bv, av),
                     _mm256_cmp_pd::<_CMP_EQ_OQ>(_mm256_sub_pd(av, av), zero),
                 ),
-                _mm256_cmp_pd::<_CMP_LT_OQ>(d, neg_tiny),
+                _mm256_and_pd(
+                    _mm256_cmp_pd::<_CMP_LT_OQ>(d, neg_tiny),
+                    _mm256_cmp_pd::<_CMP_GE_OQ>(d, exp_min),
+                ),
             );
             if _mm256_movemask_pd(ok) == 0b1111 {
                 let sh = _mm256_fmadd_pd(d, log2_e, rmagic);
@@ -4579,9 +4582,8 @@ unsafe fn log_diff_exp_avx2(a: *const f64, b: *const f64, out: *mut f64, n: usiz
                     _mm256_castpd_si256(sh),
                     bias_1022,
                 )));
-                // Far branch (`d <= -ln 2`): `e = exp(d) in [0, 0.5]`, `u1 + err1 = 1 - e` via TwoSum.
-                let e_raw = _mm256_mul_pd(_mm256_mul_pd(_mm256_add_pd(one, f), hs), two);
-                let e = _mm256_blendv_pd(e_raw, zero, _mm256_cmp_pd::<_CMP_LT_OQ>(d, exp_min));
+                // Far branch (`EXP_MIN <= d <= -ln 2`): `e = exp(d) in (0, 0.5]`, `u1 + err1 = 1 - e`.
+                let e = _mm256_mul_pd(_mm256_mul_pd(_mm256_add_pd(one, f), hs), two);
                 let neg_e = _mm256_sub_pd(zero, e);
                 let u1 = _mm256_add_pd(one, neg_e);
                 let v1 = _mm256_sub_pd(u1, one);
@@ -4781,12 +4783,14 @@ pub fn expm1(x: &[f64], out: &mut [f64]) {
 #[allow(clippy::too_many_lines, clippy::similar_names)]
 unsafe fn expm1_avx2(x: *const f64, out: *mut f64, n: usize) {
     use core::arch::x86_64::{
-        _CMP_GT_OQ, _CMP_LT_OQ, _mm256_add_epi64, _mm256_add_pd, _mm256_and_pd,
-        _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_fmadd_pd, _mm256_fmsub_pd,
-        _mm256_fnmadd_pd, _mm256_loadu_pd, _mm256_movemask_pd, _mm256_mul_pd, _mm256_set1_epi64x,
-        _mm256_set1_pd, _mm256_slli_epi64, _mm256_storeu_pd, _mm256_sub_pd,
+        _CMP_EQ_OQ, _CMP_GT_OQ, _CMP_LT_OQ, _mm256_add_epi64, _mm256_add_pd, _mm256_and_pd,
+        _mm256_blendv_pd, _mm256_castpd_si256, _mm256_castsi256_pd, _mm256_cmp_pd, _mm256_fmadd_pd,
+        _mm256_fmsub_pd, _mm256_fnmadd_pd, _mm256_loadu_pd, _mm256_movemask_pd, _mm256_mul_pd,
+        _mm256_set1_epi64x, _mm256_set1_pd, _mm256_setzero_pd, _mm256_slli_epi64, _mm256_storeu_pd,
+        _mm256_sub_pd,
     };
 
+    let zero = _mm256_setzero_pd();
     let one = _mm256_set1_pd(1.0);
     let two = _mm256_set1_pd(2.0);
     let lo_lim = _mm256_set1_pd(-37.0);
@@ -4874,11 +4878,13 @@ unsafe fn expm1_avx2(x: *const f64, out: *mut f64, n: usize) {
                 )));
                 let s0 = _mm256_mul_pd(hs0, two);
                 let s1 = _mm256_mul_pd(hs1, two);
-                _mm256_storeu_pd(out.add(i), _mm256_fmadd_pd(s0, f0, _mm256_sub_pd(s0, one)));
-                _mm256_storeu_pd(
-                    out.add(i + 4),
-                    _mm256_fmadd_pd(s1, f1, _mm256_sub_pd(s1, one)),
-                );
+                let res0 = _mm256_fmadd_pd(s0, f0, _mm256_sub_pd(s0, one));
+                let res1 = _mm256_fmadd_pd(s1, f1, _mm256_sub_pd(s1, one));
+                // Preserve IEEE-754 signed zero: `expm1(-0.0) == -0.0`.
+                let is_zero0 = _mm256_cmp_pd::<_CMP_EQ_OQ>(x0, zero);
+                let is_zero1 = _mm256_cmp_pd::<_CMP_EQ_OQ>(x1, zero);
+                _mm256_storeu_pd(out.add(i), _mm256_blendv_pd(res0, x0, is_zero0));
+                _mm256_storeu_pd(out.add(i + 4), _mm256_blendv_pd(res1, x1, is_zero1));
             } else {
                 for k in 0..8 {
                     *out.add(i + k) = (*x.add(i + k)).exp_m1();
@@ -7449,6 +7455,57 @@ mod tests {
                 512.0 * f64::EPSILON,
             );
         }
+    }
+
+    #[test]
+    fn wave1c_expm1_signed_zero_and_log_diff_exp_deep_tail() {
+        // P2 #6a: `expm1(-0.0)` MUST preserve IEEE-754 negative zero sign bit across AVX2 lanes.
+        let xs = [
+            -0.0_f64, 0.0, -0.0, 1e-12, -1e-12, -0.0, 0.5, -0.5, -0.0, 0.0, -1.0, 1.0, -0.0, 2.0,
+            -2.0, -0.0,
+        ];
+        let mut out = vec![0.0; xs.len()];
+        expm1(&xs, &mut out);
+        for (i, (&x, &got)) in xs.iter().zip(&out).enumerate() {
+            let expected = x.exp_m1();
+            if x == 0.0 {
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "expm1 signed zero mismatch at lane {i} for x={x:?} (bits={:#x})",
+                    x.to_bits()
+                );
+            } else {
+                let tol = 8.0 * f64::EPSILON * expected.abs().max(1.0);
+                assert!(
+                    (got - expected).abs() <= tol,
+                    "expm1 mismatch at lane {i}: got={got:e} expected={expected:e}"
+                );
+            }
+        }
+
+        // P2 #6b: `log_diff_exp(0.0, -708.1)` MUST NOT flush subnormal `exp(-708.1)` to 0.0.
+        let a = [0.0, 0.0, 0.0, 0.0, 1.5, 0.0, 0.0, 0.0];
+        let b = [-708.1, -710.0, -740.0, -745.0, -706.6, -708.0, -10.0, -0.5];
+        let mut lde_out = vec![0.0; a.len()];
+        log_diff_exp(&a, &b, &mut lde_out);
+        for i in 0..a.len() {
+            let expected = crate::special::log_diff_exp(a[i], b[i]);
+            let tol = 8.0 * f64::EPSILON * expected.abs();
+            assert!(
+                (lde_out[i] - expected).abs() <= tol,
+                "log_diff_exp deep tail mismatch at lane {i} (a={}, b={}): got={:e} expected={:e}",
+                a[i],
+                b[i],
+                lde_out[i],
+                expected
+            );
+        }
+        assert!(
+            lde_out[0] < 0.0 && lde_out[0].is_finite(),
+            "log_diff_exp(0.0, -708.1) must stay strictly negative (-2.99e-308), got {:e}",
+            lde_out[0]
+        );
     }
 
     #[allow(

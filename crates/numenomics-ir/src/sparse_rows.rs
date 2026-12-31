@@ -116,6 +116,72 @@ impl SparseRows {
         self.n_out
     }
 
+    /// Mix all immutable structural content of [`SparseRows`] into `h`.
+    pub(crate) fn mix_fingerprint(&self, h: &mut u64) {
+        use crate::program::fnv_mix_u64;
+        let Self {
+            n_in,
+            n_out,
+            c,
+            columns,
+            plain,
+        } = self;
+        fnv_mix_u64(h, *n_in as u64);
+        fnv_mix_u64(h, *n_out as u64);
+        match c {
+            None => fnv_mix_u64(h, 0),
+            Some(cs) => {
+                fnv_mix_u64(h, 1);
+                fnv_mix_u64(h, cs.len() as u64);
+                for &v in cs {
+                    fnv_mix_u64(h, v.to_bits());
+                }
+            }
+        }
+        fnv_mix_u64(h, columns.len() as u64);
+        for col in columns {
+            let Column { atoms, coefs } = col;
+            match atoms {
+                Atoms::One(a) => {
+                    fnv_mix_u64(h, 1);
+                    fnv_mix_u64(h, *a as u64);
+                }
+                Atoms::Stretches(st) => {
+                    fnv_mix_u64(h, 2);
+                    fnv_mix_u64(h, st.len() as u64);
+                    for &(a, end) in st {
+                        fnv_mix_u64(h, u64::from(a));
+                        fnv_mix_u64(h, u64::from(end));
+                    }
+                }
+                Atoms::Each(es) => {
+                    fnv_mix_u64(h, 3);
+                    fnv_mix_u64(h, es.len() as u64);
+                    for &e in es {
+                        fnv_mix_u64(h, u64::from(e));
+                    }
+                }
+            }
+            match coefs {
+                None => fnv_mix_u64(h, 0),
+                Some(ks) => {
+                    fnv_mix_u64(h, 1);
+                    fnv_mix_u64(h, ks.len() as u64);
+                    for &k in ks {
+                        fnv_mix_u64(h, k.to_bits());
+                    }
+                }
+            }
+        }
+        fnv_mix_u64(h, plain.len() as u64);
+        for p in plain {
+            fnv_mix_u64(h, p.len() as u64);
+            for &a in p {
+                fnv_mix_u64(h, u64::from(a));
+            }
+        }
+    }
+
     /// Estimated [`cycles`] of one forward and one reverse pass.
     pub(crate) fn cost(&self) -> f64 {
         let n = self.n_out() as f64;
@@ -544,5 +610,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sparse_rows_mix_fingerprint_covers_n_out_and_offset_option() {
+        let fp = |sr: &SparseRows| {
+            let mut h = 0xcbf2_9ce4_8422_2325_u64;
+            sr.mix_fingerprint(&mut h);
+            h
+        };
+        // Different `n_out` with zero offsets (`c: None`) and empty columns MUST produce distinct fingerprints.
+        let sr_empty_2 = SparseRows::new(4, vec![0.0; 2], Vec::new());
+        let sr_empty_3 = SparseRows::new(4, vec![0.0; 3], Vec::new());
+        assert_ne!(
+            fp(&sr_empty_2),
+            fp(&sr_empty_3),
+            "SparseRows::mix_fingerprint must hash n_out"
+        );
+
+        // `c: None` (+0.0 elided) vs `c: Some([-0.0, 0.0])` MUST produce distinct fingerprints.
+        let cols = vec![(vec![0_u32, 1_u32], vec![1.0, 1.0])];
+        let sr_none = SparseRows::new(4, vec![0.0, 0.0], cols.clone());
+        let sr_some = SparseRows::new(4, vec![-0.0, 0.0], cols);
+        assert_ne!(
+            fp(&sr_none),
+            fp(&sr_some),
+            "SparseRows::mix_fingerprint must encode Option tag for c"
+        );
     }
 }

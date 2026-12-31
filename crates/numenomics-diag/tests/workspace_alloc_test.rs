@@ -8,7 +8,7 @@ use std::time::Instant;
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_diag::DiagnosticWorkspace;
 use numenomics_diag::ess::bulk_tail_ess;
-use numenomics_diag::rhat::rank_split_rhat;
+use numenomics_diag::rhat::{rank_split_rhat, rank_split_rhat_and_bulk_ess};
 
 struct CountingAlloc;
 
@@ -141,6 +141,66 @@ fn verify_zero_steady_state_allocations_even_and_odd() {
     }
 }
 
+fn verify_rhat_and_bulk_ess_zero_alloc_and_parity() {
+    for n_draws in [1000_usize, 1001_usize] {
+        let n_chains = 4_usize;
+        let n_params = 16_usize;
+        let archive = gen_param_archive(n_params, n_chains, n_draws, 2026);
+        let stride = n_chains * n_draws;
+        let param_slices: Vec<Vec<&[f64]>> = (0..n_params)
+            .map(|p| {
+                (0..n_chains)
+                    .map(|c| {
+                        let start = p * stride + c * n_draws;
+                        &archive[start..start + n_draws]
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut ws = DiagnosticWorkspace::new(n_chains, n_draws);
+
+        let mut rhat_bulk_out = Vec::with_capacity(n_params);
+        let ((), rhat_bulk_allocs) = count_allocs(|| {
+            for p in 0..n_params {
+                rhat_bulk_out.push(ws.compute_rhat_and_bulk_ess_contiguous(
+                    &archive[p * stride..(p + 1) * stride],
+                    n_chains,
+                    n_draws,
+                ));
+            }
+        });
+        assert_eq!(
+            rhat_bulk_allocs, 0,
+            "compute_rhat_and_bulk_ess_contiguous(n_draws={n_draws}) allocated {rhat_bulk_allocs} times"
+        );
+
+        let mut rhat_only_out = Vec::with_capacity(n_params);
+        let ((), rhat_only_allocs) = count_allocs(|| {
+            for p in 0..n_params {
+                rhat_only_out.push(ws.compute_rhat_contiguous(
+                    &archive[p * stride..(p + 1) * stride],
+                    n_chains,
+                    n_draws,
+                ));
+            }
+        });
+        assert_eq!(
+            rhat_only_allocs, 0,
+            "compute_rhat_contiguous(n_draws={n_draws}) allocated {rhat_only_allocs} times"
+        );
+
+        for p in 0..n_params {
+            let (want_rh, want_bulk) = rank_split_rhat_and_bulk_ess(&param_slices[p]);
+            let want_rh_only = rank_split_rhat(&param_slices[p]);
+            let (got_rh, got_bulk) = rhat_bulk_out[p];
+            let got_rh_only = rhat_only_out[p];
+            assert_eq!(got_rh.value.to_bits(), want_rh.value.to_bits());
+            assert_eq!(got_bulk.to_bits(), want_bulk.to_bits());
+            assert_eq!(got_rh_only.value.to_bits(), want_rh_only.value.to_bits());
+        }
+    }
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn verify_microbench_p500_c4_n1000() {
     let n_params = 500_usize;
@@ -221,5 +281,6 @@ fn verify_microbench_p500_c4_n1000() {
 #[test]
 fn diagnostic_workspace_zero_alloc_and_microbench() {
     verify_zero_steady_state_allocations_even_and_odd();
+    verify_rhat_and_bulk_ess_zero_alloc_and_parity();
     verify_microbench_p500_c4_n1000();
 }

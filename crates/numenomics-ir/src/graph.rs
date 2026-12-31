@@ -24,6 +24,7 @@ pub use expr::{AffineForm, BinOp, Expr, LocalTape, SlotSource, TNode, UnOp};
 pub(crate) use factor::log_density_from_vals as factor_log_density_from_vals;
 pub use structure::{Coloring, CrossedPlateStructure, HessianSparsity, PlateFamily};
 
+use crate::compiled_density::{CompiledDensity, DensityScratch};
 use crate::density_builder::BranchCmp;
 use crate::error::{IrError, IrResult};
 use crate::interval::Interval;
@@ -314,6 +315,235 @@ pub struct OpaqueLeafSpec {
     pub handle: Option<Arc<dyn OpaqueDensity>>,
 }
 
+/// Pure, immutable, `numenomics-ir`-owned compiled sub-density evaluator (zero `dyn Trait`,
+/// zero interior mutability).
+///
+/// Evaluates `with_factor(u) - base_factor(u)` (or `with_factor(u)` when `base_factor` is
+/// `None`), where `u` is a length-`full_dim` unconstrained vector populated at
+/// `u[arg_to_slot[i]] = args[i]`.
+#[derive(Clone, Debug)]
+pub struct CompiledSubDensity {
+    with_factor: Arc<CompiledDensity>,
+    base_factor: Option<Arc<CompiledDensity>>,
+    arg_to_slot: Vec<usize>,
+    full_dim: usize,
+}
+
+impl CompiledSubDensity {
+    /// Construct a validated immutable [`CompiledSubDensity`].
+    ///
+    /// # Errors
+    /// Returns an error string if `with_factor` or `base_factor` dimensions disagree with
+    /// `full_dim`, or if any entry of `arg_to_slot` is out of bounds (`>= full_dim`).
+    pub fn try_new(
+        with_factor: Arc<CompiledDensity>,
+        base_factor: Option<Arc<CompiledDensity>>,
+        arg_to_slot: Vec<usize>,
+        full_dim: usize,
+    ) -> Result<Self, String> {
+        if with_factor.dim() != full_dim {
+            return Err(format!(
+                "CompiledSubDensity with_factor dim {} != full_dim {full_dim}",
+                with_factor.dim()
+            ));
+        }
+        if let Some(ref base) = base_factor
+            && base.dim() != full_dim
+        {
+            return Err(format!(
+                "CompiledSubDensity base_factor dim {} != full_dim {full_dim}",
+                base.dim()
+            ));
+        }
+        for &slot in &arg_to_slot {
+            if slot >= full_dim {
+                return Err(format!(
+                    "CompiledSubDensity arg slot {slot} >= full_dim {full_dim}"
+                ));
+            }
+        }
+        Ok(Self {
+            with_factor,
+            base_factor,
+            arg_to_slot,
+            full_dim,
+        })
+    }
+
+    /// Expected argument vector length (`arg_to_slot.len()`).
+    #[must_use]
+    pub fn n_args(&self) -> usize {
+        self.arg_to_slot.len()
+    }
+
+    /// Target unconstrained coordinate dimension `full_dim`.
+    #[must_use]
+    pub const fn full_dim(&self) -> usize {
+        self.full_dim
+    }
+
+    /// Mapping from argument index to slot index in `0..full_dim`.
+    #[must_use]
+    pub fn arg_to_slot(&self) -> &[usize] {
+        &self.arg_to_slot
+    }
+
+    /// Primary compiled density containing the factor.
+    #[must_use]
+    pub fn with_factor(&self) -> &CompiledDensity {
+        &self.with_factor
+    }
+
+    /// Optional baseline compiled density subtracted from `with_factor` (e.g. Jacobian-only).
+    #[must_use]
+    pub fn base_factor(&self) -> Option<&CompiledDensity> {
+        self.base_factor.as_deref()
+    }
+
+    /// Evaluate the exact sub-density at `args` using caller-owned scratch.
+    #[must_use]
+    pub fn log_density_with_scratch(&self, args: &[f64], sc: &mut DensityScratch) -> f64 {
+        if args.len() != self.arg_to_slot.len() {
+            return f64::NEG_INFINITY;
+        }
+        let mut u = vec![0.0_f64; self.full_dim];
+        for (&slot, &val) in self.arg_to_slot.iter().zip(args.iter()) {
+            if !val.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            u[slot] = val;
+        }
+        let lp_with = self.with_factor.log_density(&u, sc);
+        if !lp_with.is_finite() {
+            return f64::NEG_INFINITY;
+        }
+        let lp = if let Some(base) = &self.base_factor {
+            let lp_base = base.log_density(&u, sc);
+            if !lp_base.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            lp_with - lp_base
+        } else {
+            lp_with
+        };
+        if lp.is_finite() {
+            lp
+        } else {
+            f64::NEG_INFINITY
+        }
+    }
+
+    /// Evaluate the exact sub-density at `args`.
+    #[must_use]
+    pub fn log_density(&self, args: &[f64]) -> f64 {
+        let mut sc = DensityScratch::default();
+        self.log_density_with_scratch(args, &mut sc)
+    }
+
+    /// Deterministic 64-bit content-only structural fingerprint (zero pointer hashing).
+    #[must_use]
+    pub fn structural_fingerprint(&self) -> u64 {
+        use crate::program::fnv_mix_u64;
+        let Self {
+            with_factor,
+            base_factor,
+            arg_to_slot,
+            full_dim,
+        } = self;
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        fnv_mix_u64(&mut h, *full_dim as u64);
+        fnv_mix_u64(&mut h, arg_to_slot.len() as u64);
+        for &slot in arg_to_slot {
+            fnv_mix_u64(&mut h, slot as u64);
+        }
+        fnv_mix_u64(&mut h, with_factor.structural_fingerprint());
+        match base_factor {
+            None => fnv_mix_u64(&mut h, 0),
+            Some(base) => {
+                fnv_mix_u64(&mut h, 1);
+                fnv_mix_u64(&mut h, base.structural_fingerprint());
+            }
+        }
+        h
+    }
+}
+
+impl OpaqueDensity for CompiledSubDensity {
+    fn log_density(&self, x: &[f64]) -> f64 {
+        Self::log_density(self, x)
+    }
+
+    fn gradient(&self, x: &[f64], grad: &mut [f64]) -> Option<f64> {
+        if x.len() != self.arg_to_slot.len() || grad.len() != self.arg_to_slot.len() {
+            return None;
+        }
+        let mut u = vec![0.0_f64; self.full_dim];
+        for (&slot, &val) in self.arg_to_slot.iter().zip(x.iter()) {
+            if !val.is_finite() {
+                return None;
+            }
+            u[slot] = val;
+        }
+        let mut sc = DensityScratch::default();
+        let mut g_with = vec![0.0_f64; self.full_dim];
+        let lp_with = self.with_factor.log_density_grad(&u, &mut g_with, &mut sc);
+        if !lp_with.is_finite() {
+            return Some(f64::NEG_INFINITY);
+        }
+        let lp = if let Some(base) = &self.base_factor {
+            let mut g_base = vec![0.0_f64; self.full_dim];
+            let lp_base = base.log_density_grad(&u, &mut g_base, &mut sc);
+            if !lp_base.is_finite() {
+                return Some(f64::NEG_INFINITY);
+            }
+            for (i, &slot) in self.arg_to_slot.iter().enumerate() {
+                grad[i] = g_with[slot] - g_base[slot];
+            }
+            lp_with - lp_base
+        } else {
+            for (i, &slot) in self.arg_to_slot.iter().enumerate() {
+                grad[i] = g_with[slot];
+            }
+            lp_with
+        };
+        if lp.is_finite() && grad.iter().all(|v| v.is_finite()) {
+            Some(lp)
+        } else {
+            grad.fill(0.0);
+            Some(f64::NEG_INFINITY)
+        }
+    }
+}
+
+/// Payload of [`FactorKind::CompiledOpaque`]: an immutable compiler-lowered sub-density owned
+/// directly by `numenomics-ir` (no external `dyn OpaqueDensity`, no interior mutability).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CompiledOpaqueSpec {
+    /// Human-readable factor name (e.g. `"mv_normal"` or `"mv_normal_chol"`).
+    pub name: String,
+    /// Pure immutable compiled sub-density (`None` after deserialization, which is rejected
+    /// by evaluation and ESS+ASIS verification).
+    #[serde(skip)]
+    eval: Option<CompiledSubDensity>,
+}
+
+impl CompiledOpaqueSpec {
+    /// Create a [`CompiledOpaqueSpec`] wrapping an immutable [`CompiledSubDensity`].
+    #[must_use]
+    pub fn new(name: impl Into<String>, eval: CompiledSubDensity) -> Self {
+        Self {
+            name: name.into(),
+            eval: Some(eval),
+        }
+    }
+
+    /// Read-only access to the immutable [`CompiledSubDensity`] evaluator.
+    #[must_use]
+    pub const fn eval(&self) -> Option<&CompiledSubDensity> {
+        self.eval.as_ref()
+    }
+}
+
 /// Whitelisted factor kinds (argument layouts documented per variant).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum FactorKind {
@@ -337,6 +567,11 @@ pub enum FactorKind {
     Exponential,
     /// Observed count `k`; `[lambda]`.
     Poisson {
+        /// Observed count.
+        k: u64,
+    },
+    /// Observed count `k`; `[eta]` (log-rate parameterization `k * eta - exp(eta) - lgamma(k + 1)`).
+    PoissonLog {
         /// Observed count.
         k: u64,
     },
@@ -424,8 +659,11 @@ pub enum FactorKind {
         /// Barrier order `n`.
         n: f64,
     },
-    /// Opaque density over its explicit argument scope.
+    /// Opaque density over its explicit argument scope (external `dyn OpaqueDensity` callback).
     OpaqueLeaf(OpaqueLeafSpec),
+    /// Pure immutable `numenomics-ir`-owned compiled sub-density over its explicit argument scope
+    /// (zero external callbacks, zero interior mutability).
+    CompiledOpaque(CompiledOpaqueSpec),
     /// Raw additive log-density term `[value]` (Jacobians, user terms).
     Expression,
     /// Piecewise-constant comparison select `[lhs, rhs, then_val, else_val]` over provably
@@ -458,6 +696,7 @@ impl FactorKind {
             Self::InvGamma => "inv_gamma",
             Self::Exponential => "exponential",
             Self::Poisson { .. } => "poisson",
+            Self::PoissonLog { .. } => "poisson_log",
             Self::BernoulliLogit { .. } => "bernoulli_logit",
             Self::OrderedLogistic { .. } => "ordered_logistic",
             Self::OrderedProbit { .. } => "ordered_probit",
@@ -475,6 +714,7 @@ impl FactorKind {
             Self::FiniteDiscreteTable(_) => "finite_discrete_table",
             Self::LogBarrier { .. } => "log_barrier",
             Self::OpaqueLeaf(_) => "opaque_leaf",
+            Self::CompiledOpaque(_) => "compiled_opaque",
             Self::Expression => "expression",
             Self::SelectExpression { .. } => "select_expression",
             Self::GaussianMarginal(_) => "gaussian_marginal",
@@ -496,6 +736,7 @@ impl FactorKind {
             Self::Exponential => Some(2),
             Self::StdNormal
             | Self::Poisson { .. }
+            | Self::PoissonLog { .. }
             | Self::BernoulliLogit { .. }
             | Self::LogBarrier { .. }
             | Self::Expression
@@ -525,6 +766,7 @@ impl FactorKind {
             ),
             Self::FiniteDiscreteTable(t) => Some(t.size()),
             Self::OpaqueLeaf(_) => None,
+            Self::CompiledOpaque(s) => s.eval().map(CompiledSubDensity::n_args),
         }
     }
 
@@ -1003,12 +1245,16 @@ impl FactorGraph {
         out
     }
 
-    /// `true` if any factor in the graph is an [`FactorKind::OpaqueLeaf`].
+    /// `true` if any factor in the graph is an opaque factor ([`FactorKind::OpaqueLeaf`] or
+    /// [`FactorKind::CompiledOpaque`]).
     #[must_use]
     pub fn has_opaque(&self) -> bool {
-        self.factors
-            .iter()
-            .any(|f| matches!(f.kind, FactorKind::OpaqueLeaf(_)))
+        self.factors.iter().any(|f| {
+            matches!(
+                f.kind,
+                FactorKind::OpaqueLeaf(_) | FactorKind::CompiledOpaque(_)
+            )
+        })
     }
 
     /// Map constrained values (continuous slots) to unconstrained coordinates.

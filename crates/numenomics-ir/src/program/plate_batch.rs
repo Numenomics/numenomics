@@ -65,6 +65,8 @@ impl Program {
         self.n_slots == other.n_slots
             && self.n_vals == other.n_vals
             && self.n_aux == other.n_aux
+            && self.has_select_batch == other.has_select_batch
+            && self.hoist_inv_div == other.hoist_inv_div
             && self.constants.len() == other.constants.len()
             && self
                 .constants
@@ -432,6 +434,24 @@ impl Program {
                                     Operand::Same(0.0),
                                     out,
                                 );
+                                if inv_c.abs() > 1.0 && !numenomics_core::simd::all_finite(out) {
+                                    match a {
+                                        Operand::Slice(xs) => {
+                                            for (o, &x) in out.iter_mut().zip(xs) {
+                                                if o.is_infinite() && x.is_finite() {
+                                                    *o = x / c;
+                                                }
+                                            }
+                                        }
+                                        Operand::Same(x) => {
+                                            if x.is_finite()
+                                                && out.first().is_some_and(|o| o.is_infinite())
+                                            {
+                                                out.fill(x / c);
+                                            }
+                                        }
+                                    }
+                                }
                             } else {
                                 vmath::zip_with_inlined(|x, y| x / y, a, b, out);
                             }
@@ -1115,11 +1135,19 @@ impl Program {
                         let inv_y = 1.0 / yv;
                         if yv.is_normal() && inv_y.is_normal() {
                             if let Some(a_row) = self.dyn_row(a_pos) {
-                                vmath::add_product_inlined::<FMA>(
-                                    &mut done_adj[a_row * k..(a_row + 1) * k],
-                                    g,
-                                    Operand::Same(inv_y),
-                                );
+                                let dst = &mut done_adj[a_row * k..(a_row + 1) * k];
+                                let lim = f64::MAX / inv_y.abs();
+                                if inv_y.abs() <= 1.0
+                                    || g.iter().all(|&gi| !gi.is_finite() || gi.abs() < lim)
+                                {
+                                    vmath::add_product_inlined::<FMA>(dst, g, Operand::Same(inv_y));
+                                } else {
+                                    for (d, &gi) in dst.iter_mut().zip(g) {
+                                        if gi != 0.0 {
+                                            *d += gi / yv;
+                                        }
+                                    }
+                                }
                             }
                             return;
                         }

@@ -12,7 +12,7 @@ use std::sync::Arc;
 ///
 /// Bump it whenever a change to the pass stack alters the plan, or the reduced posterior bound from
 /// it, for an unchanged model and options.
-pub const COMPILER_ABI_VERSION: u32 = 10;
+pub const COMPILER_ABI_VERSION: u32 = 12;
 
 /// Default number of plans held by a [`PlanCache`].
 pub const DEFAULT_PLAN_CACHE_CAP: usize = 32;
@@ -145,6 +145,10 @@ fn plan_key(model: &Model, opts: CompileOptions) -> ContentHash {
         certified,
         enable_dense_gp,
         enable_dynamic_block,
+        enable_kronecker_gp,
+        enable_thin_qr,
+        enable_helmert_collapse,
+        enable_partial_centering,
         ablated,
     } = opts;
     let mut enc = CanonicalEncoder::new("numenomics.cache.plan.v1");
@@ -154,6 +158,10 @@ fn plan_key(model: &Model, opts: CompileOptions) -> ContentHash {
     enc.write_bool(certified);
     enc.write_bool(enable_dense_gp);
     enc.write_bool(enable_dynamic_block);
+    enc.write_bool(enable_kronecker_gp);
+    enc.write_bool(enable_thin_qr);
+    enc.write_bool(enable_helmert_collapse);
+    enc.write_bool(enable_partial_centering);
     enc.write_u32(ablated.bits());
     enc.write_slice(&source_fingerprint(model).0, |e, &b| e.write_tag(b));
     enc.finish_hash()
@@ -207,4 +215,72 @@ fn write_span(enc: &mut CanonicalEncoder, span: SourceSpan) {
     enc.write_u32(file_id.0);
     enc.write_u32(start);
     enc.write_u32(end);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::AblatablePass;
+    use numenomics_syntax::{ModuleRegistry, compile_source};
+
+    #[test]
+    fn compiler_abi_version_bumped_and_plan_cache_keys_ablated_passes() {
+        const {
+            assert!(
+                COMPILER_ABI_VERSION >= 12,
+                "Wave 1C must bump COMPILER_ABI_VERSION to at least 12"
+            );
+        }
+        let src = r"
+model cache_test(y: real) {
+    mu ~ normal(0, 1)
+    observe y ~ normal(mu, 1)
+}
+";
+        let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile");
+        let base_opts = CompileOptions::default();
+        let base_key = plan_key(&model, base_opts);
+
+        // Simulated prior ABI version (11) MUST yield a distinct key from current ABI (12).
+        let mut enc_old = CanonicalEncoder::new("numenomics.cache.plan.v1");
+        enc_old.write_u32(COMPILER_ABI_VERSION - 1);
+        enc_old.write_slice(&model.content_hash().0, |e, &b| e.write_tag(b));
+        enc_old.write_tag(base_opts.optimize);
+        enc_old.write_bool(base_opts.certified);
+        enc_old.write_bool(base_opts.enable_dense_gp);
+        enc_old.write_bool(base_opts.enable_dynamic_block);
+        enc_old.write_bool(base_opts.enable_kronecker_gp);
+        enc_old.write_bool(base_opts.enable_thin_qr);
+        enc_old.write_bool(base_opts.enable_helmert_collapse);
+        enc_old.write_bool(base_opts.enable_partial_centering);
+        enc_old.write_u32(base_opts.ablated.bits());
+        enc_old.write_slice(&source_fingerprint(&model).0, |e, &b| e.write_tag(b));
+        assert_ne!(
+            base_key,
+            enc_old.finish_hash(),
+            "bumping COMPILER_ABI_VERSION must invalidate cached plans"
+        );
+
+        // Every ablatable pass (including Wave 1B passes) produces a distinct cache key and miss.
+        let mut cache = PlanCache::new();
+        let p0 = cache.get_or_compile(&model, base_opts).expect("compile");
+        assert_eq!(cache.misses(), 1);
+        let _ = cache.get_or_compile(&model, base_opts).expect("hit");
+        assert_eq!(cache.hits(), 1);
+
+        for &pass in &[
+            AblatablePass::HoistInvDiv,
+            AblatablePass::BatchedMvNormal,
+            AblatablePass::KroneckerGp,
+            AblatablePass::ThinQr,
+            AblatablePass::HelmertCollapse,
+            AblatablePass::PartialCenter,
+        ] {
+            let ab_opts = base_opts.with_ablated_pass(pass);
+            assert_ne!(base_key, plan_key(&model, ab_opts));
+            let p_ab = cache.get_or_compile(&model, ab_opts).expect("compile ab");
+            assert_eq!(p_ab.ablated_passes, ab_opts.ablated);
+            assert_ne!(p0.ablated_passes, p_ab.ablated_passes);
+        }
+    }
 }

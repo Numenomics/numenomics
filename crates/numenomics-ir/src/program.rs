@@ -507,6 +507,54 @@ const MIN_CHAIN: u32 = 16;
 const ANY: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
 
 /// Positions in the value vector read by consecutive elements of a batch.
+/// FNV-1a 64-bit mixing helper for content-based structural fingerprints (zero pointer hashing).
+#[inline]
+pub(crate) fn fnv_mix_u64(h: &mut u64, v: u64) {
+    *h ^= v;
+    *h = h.wrapping_mul(0x0100_0000_01b3);
+}
+
+/// FNV-1a 64-bit byte-slice mixing helper with length + terminator separation.
+#[inline]
+pub(crate) fn fnv_mix_bytes(h: &mut u64, bytes: &[u8]) {
+    fnv_mix_u64(h, bytes.len() as u64);
+    for &b in bytes {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    fnv_mix_u64(h, 0xff);
+}
+
+/// Deterministic FNV-1a 64-bit hasher implementing [`core::hash::Hasher`] for enum discriminants.
+#[derive(Default)]
+struct Fnv64(u64);
+
+impl core::hash::Hasher for Fnv64 {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325_u64
+        } else {
+            self.0
+        };
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+}
+
+/// Mix any [`core::hash::Hash`] enum/value deterministically into `h`.
+#[inline]
+pub(crate) fn fnv_mix_hash<T: core::hash::Hash>(h: &mut u64, value: &T) {
+    let mut hasher = Fnv64(0xcbf2_9ce4_8422_2325_u64);
+    value.hash(&mut hasher);
+    fnv_mix_u64(h, core::hash::Hasher::finish(&hasher));
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Index {
     /// `start, start + 1, ...`.
@@ -518,6 +566,26 @@ pub(crate) enum Index {
 }
 
 impl Index {
+    pub(crate) fn mix_fingerprint(&self, h: &mut u64) {
+        match self {
+            Self::Run(s) => {
+                fnv_mix_u64(h, 1);
+                fnv_mix_u64(h, *s as u64);
+            }
+            Self::Same(i) => {
+                fnv_mix_u64(h, 2);
+                fnv_mix_u64(h, *i as u64);
+            }
+            Self::List(ids) => {
+                fnv_mix_u64(h, 3);
+                fnv_mix_u64(h, ids.len() as u64);
+                for &id in ids {
+                    fnv_mix_u64(h, u64::from(id));
+                }
+            }
+        }
+    }
+
     pub(crate) fn new(ids: &[u32]) -> Self {
         if ids.windows(2).all(|w| w[1] == w[0] + 1) {
             Self::Run(ids.first().map_or(0, |&i| i as usize))
@@ -869,6 +937,101 @@ impl Program {
         self.batches.iter().map(|b| b.n).sum()
     }
 
+    /// Mix all immutable structural content of this [`Program`] (ignoring runtime `id`) into `h`.
+    pub(crate) fn mix_fingerprint(&self, h: &mut u64) {
+        let Self {
+            id: _,
+            n_slots,
+            constants,
+            n_vals,
+            n_aux,
+            has_select_batch,
+            hoist_inv_div,
+            batches,
+        } = self;
+        fnv_mix_u64(h, *n_slots as u64);
+        fnv_mix_u64(h, constants.len() as u64);
+        for &c in constants {
+            fnv_mix_u64(h, c.to_bits());
+        }
+        fnv_mix_u64(h, *n_vals as u64);
+        fnv_mix_u64(h, *n_aux as u64);
+        fnv_mix_u64(h, u64::from(*has_select_batch));
+        fnv_mix_u64(h, u64::from(*hoist_inv_div));
+        fnv_mix_u64(h, batches.len() as u64);
+        for batch in batches {
+            let Batch { op, out, n, aux } = batch;
+            fnv_mix_u64(h, *out as u64);
+            fnv_mix_u64(h, *n as u64);
+            fnv_mix_u64(h, *aux as u64);
+            match op {
+                Op::Un(uop, idx) => {
+                    fnv_mix_u64(h, 1);
+                    fnv_mix_hash(h, uop);
+                    idx.mix_fingerprint(h);
+                }
+                Op::Tanh(idx) => {
+                    fnv_mix_u64(h, 2);
+                    idx.mix_fingerprint(h);
+                }
+                Op::Bin(bop, a, b) => {
+                    fnv_mix_u64(h, 3);
+                    fnv_mix_hash(h, bop);
+                    a.mix_fingerprint(h);
+                    b.mix_fingerprint(h);
+                }
+                Op::Steps(steps) => {
+                    fnv_mix_u64(h, 4);
+                    fnv_mix_u64(h, steps.len() as u64);
+                    for s in steps {
+                        let Step { op: sop, a, b } = *s;
+                        fnv_mix_hash(h, &sop);
+                        fnv_mix_u64(h, u64::from(a));
+                        fnv_mix_u64(h, u64::from(b));
+                    }
+                }
+                Op::Map(map, idx) => {
+                    fnv_mix_u64(h, 5);
+                    map.mix_fingerprint(h);
+                    idx.mix_fingerprint(h);
+                }
+                Op::Map2(map, a, b) => {
+                    fnv_mix_u64(h, 6);
+                    map.mix_fingerprint(h);
+                    a.mix_fingerprint(h);
+                    b.mix_fingerprint(h);
+                }
+                Op::CondBranchBatch {
+                    branch,
+                    cols,
+                    n_lanes,
+                } => {
+                    fnv_mix_u64(h, 7);
+                    branch.mix_fingerprint(h);
+                    fnv_mix_u64(h, *n_lanes as u64);
+                    fnv_mix_u64(h, cols.len() as u64);
+                    for col in cols {
+                        col.mix_fingerprint(h);
+                    }
+                }
+                Op::SelectBatch {
+                    cmp,
+                    lhs,
+                    rhs,
+                    then_v,
+                    else_v,
+                } => {
+                    fnv_mix_u64(h, 8);
+                    fnv_mix_u64(h, *cmp as u64);
+                    lhs.mix_fingerprint(h);
+                    rhs.mix_fingerprint(h);
+                    then_v.mix_fingerprint(h);
+                    else_v.mix_fingerprint(h);
+                }
+            }
+        }
+    }
+
     /// Recursive summary of conditional branches, fusion, captures, and branch-program ops.
     pub(crate) fn cond_branch_summary(&self) -> crate::compiled_density::CondBranchSummary {
         let mut out = crate::compiled_density::CondBranchSummary::default();
@@ -1123,6 +1286,27 @@ impl Program {
                                         Operand::Same(0.0),
                                         out,
                                     );
+                                    // Guard against `x * inv_c` overflowing to `±inf` on finite
+                                    // `x` where exact `x / c` is finite (only possible when `|c| < 1`).
+                                    if inv_c.abs() > 1.0 && !numenomics_core::simd::all_finite(out)
+                                    {
+                                        match a {
+                                            Operand::Slice(xs) => {
+                                                for (o, &x) in out.iter_mut().zip(xs) {
+                                                    if o.is_infinite() && x.is_finite() {
+                                                        *o = x / c;
+                                                    }
+                                                }
+                                            }
+                                            Operand::Same(x) => {
+                                                if x.is_finite()
+                                                    && out.first().is_some_and(|o| o.is_infinite())
+                                                {
+                                                    out.fill(x / c);
+                                                }
+                                            }
+                                        }
+                                    }
                                 } else {
                                     vmath::zip_with_inlined(|x, y| x / y, a, b, out);
                                 }
@@ -1824,13 +2008,50 @@ impl Program {
                         let yv = vals[*bi];
                         let inv_y = 1.0 / yv;
                         if yv.is_normal() && inv_y.is_normal() {
+                            let lim = f64::MAX / inv_y.abs();
+                            let safe_mul = inv_y.abs() <= 1.0
+                                || g.iter().all(|&gi| !gi.is_finite() || gi.abs() < lim);
                             if act_a {
-                                a.scatter_add_inlined::<FMA>(done, g, Operand::Same(inv_y));
+                                if safe_mul {
+                                    a.scatter_add_inlined::<FMA>(done, g, Operand::Same(inv_y));
+                                } else {
+                                    tb.resize(n, 0.0);
+                                    for (dst, &gi) in tb.iter_mut().zip(g.iter()) {
+                                        *dst = gi / yv;
+                                    }
+                                    a.scatter_add_inlined::<FMA>(done, tb, one);
+                                }
                             }
                             if act_b {
-                                done[*bi] -=
-                                    vmath::sum_product_inlined::<FMA>(g, Operand::Slice(out))
-                                        * inv_y;
+                                // Scale `g` by `inv_y` BEFORE multiplying by `out` so large
+                                // `g * out` products (e.g. `1e210 * 1e100`) do not spuriously
+                                // overflow before scaling down by `1 / c`.
+                                let mut sum = 0.0_f64;
+                                if safe_mul {
+                                    for (&gi, &oi) in g.iter().zip(out) {
+                                        sum += (gi * inv_y) * oi;
+                                    }
+                                }
+                                if !safe_mul || !sum.is_finite() {
+                                    sum = 0.0;
+                                    for (&gi, &oi) in g.iter().zip(out) {
+                                        if gi == 0.0 {
+                                            continue;
+                                        }
+                                        let mut t = gi * inv_y;
+                                        if t.is_infinite() && gi.is_finite() {
+                                            t = gi / yv;
+                                        }
+                                        let mut prod = t * oi;
+                                        if !prod.is_finite() && gi.is_finite() && oi.is_finite() {
+                                            let alt = gi * (oi / yv);
+                                            prod =
+                                                if alt.is_finite() { alt } else { (gi / yv) * oi };
+                                        }
+                                        sum += prod;
+                                    }
+                                }
+                                done[*bi] -= sum;
                             }
                             continue;
                         }
@@ -2492,6 +2713,11 @@ impl ProgramBuilder {
     /// Override IR optimization flags on this builder.
     pub(crate) fn set_opt_flags(&mut self, flags: ProgramOptFlags) {
         self.opt_flags = flags;
+    }
+
+    /// Current IR optimization flags on this builder.
+    pub(crate) const fn opt_flags(&self) -> ProgramOptFlags {
+        self.opt_flags
     }
 
     pub(crate) fn node(&self, id: u32) -> TNode {
@@ -3263,21 +3489,51 @@ impl ProgramBuilder {
             if let Some(c) = self.as_const(denom) {
                 let inv_c = 1.0 / c;
                 if c.is_normal() && inv_c.is_normal() {
-                    let inv_node = self.constant(inv_c);
-                    for (div_id, num) in uses {
-                        let mul = self.bin(BinOp::Mul, num, inv_node);
-                        replaced.insert(div_id, mul);
+                    let is_pow2 = (c.to_bits() & ((1_u64 << 52) - 1)) == 0;
+                    let safe_all = is_pow2 || c.abs() >= 1.0;
+                    let max_num = 1e300 / inv_c.abs();
+                    let eligible: Vec<(u32, u32)> = uses
+                        .into_iter()
+                        .filter(|&(_, num)| {
+                            if safe_all {
+                                return true;
+                            }
+                            let (nlo, nhi) = self.range(num);
+                            nlo.is_finite()
+                                && nhi.is_finite()
+                                && nlo.abs().max(nhi.abs()) <= max_num
+                        })
+                        .collect();
+                    if !eligible.is_empty() {
+                        let inv_node = self.constant(inv_c);
+                        for (div_id, num) in eligible {
+                            let mul = self.bin(BinOp::Mul, num, inv_node);
+                            replaced.insert(div_id, mul);
+                        }
                     }
                 }
             } else if uses.len() >= 2 {
                 let (lo, hi) = self.range(denom);
-                let safely_bounded =
-                    (lo >= 1e-140 && hi <= 1e140) || (hi <= -1e-140 && lo >= -1e140);
+                // Keep `|inv|^3 <= 1e285 << f64::MAX` so exact HVP (`2 * inv^3`) never overflows.
+                let safely_bounded = (lo >= 1e-95 && hi <= 1e95) || (hi <= -1e-95 && lo >= -1e95);
                 if safely_bounded {
-                    let inv_node = self.un(UnOp::Recip, denom);
-                    for (div_id, num) in uses {
-                        let mul = self.bin(BinOp::Mul, num, inv_node);
-                        replaced.insert(div_id, mul);
+                    let inv_le_one = lo >= 1.0 || hi <= -1.0;
+                    let eligible: Vec<(u32, u32)> = uses
+                        .into_iter()
+                        .filter(|&(_, num)| {
+                            if inv_le_one {
+                                return true;
+                            }
+                            let (nlo, nhi) = self.range(num);
+                            nlo.is_finite() && nhi.is_finite() && nlo.abs().max(nhi.abs()) <= 1e200
+                        })
+                        .collect();
+                    if eligible.len() >= 2 {
+                        let inv_node = self.un(UnOp::Recip, denom);
+                        for (div_id, num) in eligible {
+                            let mul = self.bin(BinOp::Mul, num, inv_node);
+                            replaced.insert(div_id, mul);
+                        }
                     }
                 }
             }
@@ -4896,6 +5152,176 @@ mod tests {
         }
         for j in 0..=n {
             assert!((g2_on[j] - g2_off[j]).abs() <= 1e-13 * g2_off[j].abs().max(1.0));
+        }
+    }
+
+    #[test]
+    fn hoist_inv_div_r1_review_regressions() {
+        // P1 #1: `Program::mix_fingerprint` and `Program::exact_eq` MUST distinguish `hoist_inv_div`.
+        let mut b_fp_on = ProgramBuilder::new(5, Vec::new());
+        let c_fp = b_fp_on.slot(0);
+        let r_fp: Vec<u32> = (0..4)
+            .map(|i| {
+                let xi = b_fp_on.slot(1 + i);
+                b_fp_on.bin(BinOp::Div, xi, c_fp)
+            })
+            .collect();
+        let mut b_fp_off = b_fp_on.clone();
+        b_fp_off.set_opt_flags(ProgramOptFlags {
+            hoist_inv_div: false,
+            ..ProgramOptFlags::default()
+        });
+        let (p_fp_on, _) = b_fp_on.finish(&r_fp);
+        let (p_fp_off, _) = b_fp_off.finish(&r_fp);
+        assert!(!p_fp_on.exact_eq(&p_fp_off));
+        let (mut h_on, mut h_off) = (0xcbf2_9ce4_8422_2325_u64, 0xcbf2_9ce4_8422_2325_u64);
+        p_fp_on.mix_fingerprint(&mut h_on);
+        p_fp_off.mix_fingerprint(&mut h_off);
+        assert_ne!(
+            h_on, h_off,
+            "Program::mix_fingerprint must cover hoist_inv_div"
+        );
+
+        // P1 #2: Runtime reciprocal hoisting denominator adjoint overflow regression:
+        // `c = 1e100`, `x[i] = 1e200`, `root[i] = (x[i] / c - 1e100) * 1e210` (64 roots)
+        // MUST yield finite `dc = -6.4e211`, NOT `-inf`.
+        let n_p12 = 64_usize;
+        let mut b_p12 = ProgramBuilder::new(n_p12 + 1, Vec::new());
+        let c12 = b_p12.slot(0);
+        let shift12 = b_p12.constant(1e100);
+        let scale12 = b_p12.constant(1e210);
+        let mut roots12 = Vec::with_capacity(n_p12);
+        for i in 0..n_p12 {
+            let xi = b_p12.slot(1 + i);
+            let q = b_p12.bin(BinOp::Div, xi, c12);
+            let diff = b_p12.bin(BinOp::Sub, q, shift12);
+            roots12.push(b_p12.bin(BinOp::Mul, diff, scale12));
+        }
+        let mut b_p12_off = b_p12.clone();
+        b_p12_off.set_opt_flags(ProgramOptFlags {
+            hoist_inv_div: false,
+            ..ProgramOptFlags::default()
+        });
+        let p12_on = b_p12.finish(&roots12);
+        let p12_off = b_p12_off.finish(&roots12);
+        let mut x12 = vec![1e100];
+        x12.extend(std::iter::repeat_n(1e200, n_p12));
+        let (_, _, g12_on) = run_program(p12_on, &roots12, &x12);
+        let (_, _, g12_off) = run_program(p12_off, &roots12, &x12);
+        assert!(
+            g12_on[0].is_finite(),
+            "denominator adjoint must stay finite, got {}",
+            g12_on[0]
+        );
+        let expected_dc = -6.4e211_f64;
+        assert!(
+            (g12_on[0] - expected_dc).abs() <= 1e-12 * expected_dc.abs(),
+            "dc got {:e}, expected {:e} (off={:e})",
+            g12_on[0],
+            expected_dc,
+            g12_off[0]
+        );
+
+        // P1 #3: Static reciprocal rewrite MUST NOT break exact HVP on small bounded denominators:
+        // `d = min(max(c, 1e-120), 1e-110)`, `f = x / d + y / d` at `(1e-115, 1e-120, 1e-120)`,
+        // direction `(1, 0, 0)` -> HVP w.r.t. `c` MUST be finite `4e225`, NOT `+inf`.
+        let mut b_hvp = ProgramBuilder::new(3, Vec::new());
+        let sc = b_hvp.slot(0);
+        let sx = b_hvp.slot(1);
+        let sy = b_hvp.slot(2);
+        let lo_c = b_hvp.constant(1e-120);
+        let hi_c = b_hvp.constant(1e-110);
+        let clamped_lo = b_hvp.bin(BinOp::Max, sc, lo_c);
+        let d_node = b_hvp.bin(BinOp::Min, clamped_lo, hi_c);
+        let t1 = b_hvp.bin(BinOp::Div, sx, d_node);
+        let t2 = b_hvp.bin(BinOp::Div, sy, d_node);
+        let f_node = b_hvp.bin(BinOp::Add, t1, t2);
+        let mut b_hvp_off = b_hvp.clone();
+        b_hvp_off.set_opt_flags(ProgramOptFlags {
+            hoist_inv_div: false,
+            ..ProgramOptFlags::default()
+        });
+        let (p_hvp_on, pos_hvp_on) = b_hvp.finish(&[f_node]);
+        let (p_hvp_off, pos_hvp_off) = b_hvp_off.finish(&[f_node]);
+        let mut hsc_on = hvp::HvpScratch::default();
+        let mut hsc_off = hvp::HvpScratch::default();
+        let pt = [1e-115, 1e-120, 1e-120];
+        let dir = [1.0, 0.0, 0.0];
+        p_hvp_on.forward_hvp(&mut hsc_on, |vals, d_vals| {
+            vals.copy_from_slice(&pt);
+            d_vals.copy_from_slice(&dir);
+        });
+        p_hvp_on.clear_hvp_adjoints(&mut hsc_on);
+        hsc_on.adj[pos_hvp_on[f_node as usize] as usize] = 1.0;
+        p_hvp_on.reverse_hvp(&mut hsc_on);
+
+        p_hvp_off.forward_hvp(&mut hsc_off, |vals, d_vals| {
+            vals.copy_from_slice(&pt);
+            d_vals.copy_from_slice(&dir);
+        });
+        p_hvp_off.clear_hvp_adjoints(&mut hsc_off);
+        hsc_off.adj[pos_hvp_off[f_node as usize] as usize] = 1.0;
+        p_hvp_off.reverse_hvp(&mut hsc_off);
+
+        let expected_hvp = 4e225_f64;
+        assert!(
+            hsc_on.d_adj[0].is_finite(),
+            "HVP d_adj[0] must stay finite, got {}",
+            hsc_on.d_adj[0]
+        );
+        assert!(
+            (hsc_on.d_adj[0] - expected_hvp).abs() <= 1e-12 * expected_hvp,
+            "HVP d_adj[0]={:e} vs expected {:e} (off={:e})",
+            hsc_on.d_adj[0],
+            expected_hvp,
+            hsc_off.d_adj[0]
+        );
+
+        // P2 #5: Forward `x * (1 / c)` overflow where `x / c` is finite:
+        // `x = 5.932387345045642e305`, `c = 0.0033` -> exact finite `1.7976931348623157e308`.
+        let x_edge = 5.932_387_345_045_642e305_f64;
+        let c_edge = 0.0033_f64;
+        let exact_q = x_edge / c_edge;
+        assert!(exact_q.is_finite());
+        assert!((x_edge * (1.0 / c_edge)).is_infinite());
+
+        // Dynamic divisor `c` (runtime fast path) AND compile-time constant divisor `c = 0.0033`.
+        let n_p25 = 16_usize;
+        let mut b_dyn = ProgramBuilder::new(n_p25 + 1, Vec::new());
+        let sc_dyn = b_dyn.slot(0);
+        let r_dyn: Vec<u32> = (0..n_p25)
+            .map(|i| {
+                let xi = b_dyn.slot(1 + i);
+                b_dyn.bin(BinOp::Div, xi, sc_dyn)
+            })
+            .collect();
+        let p_dyn = b_dyn.finish(&r_dyn);
+        let mut x_dyn = vec![c_edge];
+        x_dyn.extend(std::iter::repeat_n(x_edge, n_p25));
+        let (_, v_dyn, _) = run_program(p_dyn, &r_dyn, &x_dyn);
+        for (i, &vi) in v_dyn.iter().enumerate() {
+            assert!(
+                vi.is_finite() && (vi - exact_q).abs() <= 1e-13 * exact_q,
+                "dynamic hoist_inv_div lane {i} overflowed: got {vi:e}, expected {exact_q:e}"
+            );
+        }
+
+        let mut b_const = ProgramBuilder::new(n_p25, Vec::new());
+        let c_const = b_const.constant(c_edge);
+        let r_const: Vec<u32> = (0..n_p25)
+            .map(|i| {
+                let xi = b_const.slot(i);
+                b_const.bin(BinOp::Div, xi, c_const)
+            })
+            .collect();
+        let p_const = b_const.finish(&r_const);
+        let x_const = vec![x_edge; n_p25];
+        let (_, v_const, _) = run_program(p_const, &r_const, &x_const);
+        for (i, &vi) in v_const.iter().enumerate() {
+            assert!(
+                vi.is_finite() && (vi - exact_q).abs() <= 1e-13 * exact_q,
+                "constant hoist_inv_div lane {i} overflowed: got {vi:e}, expected {exact_q:e}"
+            );
         }
     }
 

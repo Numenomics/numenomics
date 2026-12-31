@@ -40,6 +40,7 @@ pub mod child_funnels;
 mod compiled_target;
 pub mod cond_gaussian;
 mod coordinate_symmetry;
+pub mod elliptical_asis;
 pub mod fisher_damping;
 pub mod frozen_transport;
 pub mod gp_collapse;
@@ -84,7 +85,7 @@ use crate::cascade::heavy_tail_probe::{
 use crate::cascade::multichart_tail::{ChartScale, StudentTComponent, StudentTMixture};
 use crate::cascade::plan::{
     BudgetedTarget, CascadeKernel as PlanCascadeKernel, CascadeRunConfig as PlanRunConfig,
-    Deadline, EvalBudget, Stopwatch, run_cascade_with_seeded_basins_and_plan,
+    Deadline, EvalBudget, LocalBudgetGuard, Stopwatch, run_cascade_with_seeded_basins_and_plan,
 };
 use crate::error::VNextError;
 use crate::par::par_map;
@@ -93,6 +94,14 @@ use crate::target::{Counted, EvalCounter, Target};
 
 pub use bym2_transport::{
     Bym2CalibratedParams, Bym2CalibrationOutcome, Bym2GuardedPulledTarget, MAX_PILOT_LOG_SIGMA_SD,
+};
+pub use elliptical_asis::{
+    ESS_ASIS_CERT_PROBE_EVALS, ESS_ASIS_MAX_LATENT_DIM, ESS_ASIS_MAX_PHI_DIM,
+    ESS_ASIS_MIN_LATENT_DIM, ESS_ASIS_MIN_WARMUP_RAM_ACCEPT, ESS_ASIS_POST_AUDIT_SPREAD_PER_CHAIN,
+    ESS_ASIS_SHARPNESS_THRESHOLD, ESS_MAX_SHRINK_ITERS, EssAsisConfig, EssAsisDeclineReason,
+    EssAsisError, EssAsisOutput, EssAsisRunOutcome, EssAsisSpecModel, GaussianPriorLatentModel,
+    WarmupSharpnessProbe, ess_asis_max_audit_evals_per_chain, run_ess_asis,
+    supports_output_request,
 };
 pub use fisher_damping::{FisherDampingConfig, WarmupDisagreementConfig};
 pub use frozen_transport::{
@@ -166,6 +175,10 @@ pub enum CascadeKernel {
     /// certified zero-slack `[log Z_lb, log Z_ub]` evidence enclosures
     /// (`Cascade.Transforms.SqueezeRejection`, `CollapsedCore`, `CollapsedCoreEvidence`).
     SqueezeRejection1D,
+    /// Layer-2 uncollapsed GP / GMRF Elliptical Slice Sampling + centered/non-centered ASIS
+    /// interweaving with warmup-only Vihola RAM on `φ` and warmup-only `mean_f_lik_evals <= 7.5`
+    /// sharpness gate (`NumenomicsPPL.V010EllipticalAsis`, `V010OmelyanSymplectic`).
+    EssAsis,
 }
 
 /// Backwards-compatible alias for [`CascadeKernel`].
@@ -237,6 +250,10 @@ pub struct CascadeConfig {
     /// Enable Stage-0 / Layer-2 Lean-backed `guarded` semi-BYM2 spatial transport
     /// (`transport.guarded_bym2`, gated by pilot `sd(log sigma) <= 0.25`).
     pub enable_bym2_transport: bool,
+    /// Enable Layer-2 `ESS + ASIS` (`C3-A3`) for structurally detected uncollapsed GP / GMRF
+    /// models (gated by warmup-only sharpness probe `mean_f_lik_evals <= 7.5`, failing closed
+    /// to standard Cascade routing).
+    pub enable_ess_asis: bool,
     /// Enable Layer-2 Pass 2 certified conditional-Gaussian Schur collapse over metered HVPs.
     pub enable_whitebox_schur: bool,
     /// Maximum CPR HVP colors admitted for metered BridgeStan Schur collapse (`1` = diagonal only).
@@ -286,6 +303,7 @@ impl Default for CascadeConfig {
             enable_group_whitening: true,
             enable_sv_transport: true,
             enable_bym2_transport: true,
+            enable_ess_asis: true,
             enable_whitebox_schur: true,
             max_schur_hvp_colors: 4,
             enable_compiled_density: true,
@@ -415,6 +433,14 @@ pub struct CascadeDiagnostics {
     /// (whether active or declined by the `> 0.25` fallback gate).
     #[serde(default)]
     pub whitebox_bym2_pilot_log_sigma_sd: Option<f64>,
+    /// True if Layer-2 `ESS + ASIS` (`C3-A3`) passed the warmup-only sharpness gate and
+    /// produced the production draws.
+    #[serde(default)]
+    pub ess_asis_active: bool,
+    /// Warmup-only sharpness probe `mean_f_lik_evals` observed during `ESS + ASIS` warmup
+    /// (populated whether `EssAsis` was frozen for production or declined by `> 7.5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ess_asis_warmup_mean_f_lik_evals: Option<f64>,
     /// True if Lean-backed 1D collapsed-core exact `TV = 0` squeeze rejection activated.
     #[serde(default)]
     pub squeeze_rejection_active: bool,
@@ -1194,6 +1220,10 @@ impl<T: Target + ?Sized> Target for RefTarget<'_, T> {
         self.0.log_density_grad(x, grad)
     }
     #[inline]
+    fn spawn_local_eval(&self) -> Option<Box<dyn crate::target::LocalTargetEval + '_>> {
+        self.0.spawn_local_eval()
+    }
+    #[inline]
     fn normalization(&self) -> NormalizationProvenance {
         self.0.normalization()
     }
@@ -1206,14 +1236,36 @@ impl<T: Target + ?Sized> Target for RefTarget<'_, T> {
 /// Largest R-hat of the functions of the draws that no symmetry changes, zero without draws.
 fn invariant_rhat(symmetry: &CoordinateSymmetry, chains: &[Vec<Vec<f64>>]) -> f64 {
     let invariants = symmetry.invariants();
-    let rhat = |f: &dyn Fn(&[f64]) -> f64| {
-        let values: Vec<Vec<f64>> = (chains.iter())
-            .map(|c| c.iter().map(|x| f(x)).collect())
-            .collect();
-        let values: Vec<&[f64]> = values.iter().map(Vec::as_slice).collect();
-        numenomics_diag::rhat::rank_split_rhat(&values).value
-    };
-    invariants.iter().map(|f| rhat(&**f)).fold(0.0, f64::max)
+    let n_chains = chains.len();
+    let n_draws = chains.first().map_or(0, Vec::len);
+    if invariants.is_empty()
+        || n_chains == 0
+        || n_draws < 4
+        || chains.iter().any(|c| c.len() != n_draws)
+    {
+        let rhat = |f: &dyn Fn(&[f64]) -> f64| {
+            let values: Vec<Vec<f64>> = (chains.iter())
+                .map(|c| c.iter().map(|x| f(x)).collect())
+                .collect();
+            let values: Vec<&[f64]> = values.iter().map(Vec::as_slice).collect();
+            numenomics_diag::rhat::rank_split_rhat(&values).value
+        };
+        return invariants.iter().map(|f| rhat(&**f)).fold(0.0, f64::max);
+    }
+    let mut ws = numenomics_diag::DiagnosticWorkspace::new(n_chains, n_draws);
+    let mut flat = Vec::with_capacity(n_chains * n_draws);
+    let mut max_rhat = 0.0_f64;
+    for inv in &invariants {
+        flat.clear();
+        for c in chains {
+            for x in c {
+                flat.push(inv(x));
+            }
+        }
+        let rh = ws.compute_rhat_contiguous(&flat, n_chains, n_draws).value;
+        max_rhat = max_rhat.max(rh);
+    }
+    max_rhat
 }
 
 /// Internal result returned by [`run_cascade_core`] / [`run_cascade_core_mut`], preserving any
@@ -1601,7 +1653,11 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
         Some(CascadeKernel::FrozenStudentImh) if frozen_imh_plan.is_some() => {
             CascadeKernel::FrozenStudentImh
         }
-        Some(CascadeKernel::FrozenStudentImh | CascadeKernel::SqueezeRejection1D) => {
+        Some(
+            CascadeKernel::FrozenStudentImh
+            | CascadeKernel::SqueezeRejection1D
+            | CascadeKernel::EssAsis,
+        ) => {
             if clean_equal_mass_multimodal {
                 CascadeKernel::MultiChartBridge
             } else {
@@ -1718,7 +1774,8 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
                 CascadeKernel::MultiChartBridge => PlanCascadeKernel::MultiChartBridge,
                 CascadeKernel::AdaptiveWalnuts
                 | CascadeKernel::FrozenStudentImh
-                | CascadeKernel::SqueezeRejection1D => {
+                | CascadeKernel::SqueezeRejection1D
+                | CascadeKernel::EssAsis => {
                     unreachable!()
                 }
             }),
@@ -2771,7 +2828,18 @@ fn run_frozen_student_imh<T: Target + Sync>(
         target_burnin.min(avail_for_burnin as usize).max(min_burnin)
     };
     let run_one_chain = |c_idx: usize| -> ImhChainRun {
-        let guard = BudgetedTarget::new(target, budget, cap, per_chain_evals, deadline);
+        let guard = LocalBudgetGuard::new(target, budget, cap, per_chain_evals, deadline);
+        let mut local_eval = target.spawn_local_eval();
+        let mut eval_lp = |pt: &[f64]| -> f64 {
+            if !guard.take() {
+                return f64::NEG_INFINITY;
+            }
+            if let Some(ev) = local_eval.as_deref_mut() {
+                ev.log_density(pt)
+            } else {
+                target.log_density(pt)
+            }
+        };
         let mut rng = sampling::stream(
             cfg.seed,
             PhaseDomain::Production,
@@ -2782,26 +2850,32 @@ fn run_frozen_student_imh<T: Target + Sync>(
         let mut chain_evals = 0_u64;
         let chain_done = |used: u64| guard.exhausted() || used >= per_chain_evals;
 
-        // Initialize chain state `(x, lp_cur, lq_cur)`.
+        // Initialize chain state `(x, lp_cur, lq_cur)` with reusable per-chain scratch buffers
+        // (zero inner-loop heap allocations for proposals and RWMH rescue moves).
         let mut x = plan.fallback_center.clone();
+        let mut x_prop = vec![0.0_f64; d];
+        let mut z_buf = vec![0.0_f64; d];
+        let mut delta_buf = vec![0.0_f64; d];
         let mut lp_cur = f64::NEG_INFINITY;
         let mut lq_cur = f64::NEG_INFINITY;
         for _ in 0..16 {
             if chain_done(chain_evals) {
                 break;
             }
-            let (cand, lq) = plan.proposal.sample_with_log_density(&mut rng);
-            let lp = guard.log_density(&cand);
+            let lq = plan
+                .proposal
+                .sample_with_log_density_into(&mut rng, &mut x_prop);
+            let lp = eval_lp(&x_prop);
             chain_evals += 1;
             if lp.is_finite() && lq.is_finite() {
-                x = cand;
+                core::mem::swap(&mut x, &mut x_prop);
                 lp_cur = lp;
                 lq_cur = lq;
                 break;
             }
         }
         if !lp_cur.is_finite() && !chain_done(chain_evals) {
-            lp_cur = guard.log_density(&x);
+            lp_cur = eval_lp(&x);
             chain_evals += 1;
             lq_cur = plan.proposal.log_density(&x);
         }
@@ -2822,15 +2896,17 @@ fn run_frozen_student_imh<T: Target + Sync>(
             if chain_done(chain_evals) {
                 break;
             }
-            let (x_prop, lq_prop) = plan.proposal.sample_with_log_density(&mut rng);
-            let lp_prop = guard.log_density(&x_prop);
+            let lq_prop = plan
+                .proposal
+                .sample_with_log_density_into(&mut rng, &mut x_prop);
+            let lp_prop = eval_lp(&x_prop);
             chain_evals += 1;
             if !lp_prop.is_finite() || !lq_prop.is_finite() {
                 continue;
             }
             let log_alpha = (lp_prop - lq_prop) - (lp_cur - lq_cur);
             if log_alpha >= 0.0 || rng.uniform_f64().ln() < log_alpha {
-                x = x_prop;
+                core::mem::swap(&mut x, &mut x_prop);
                 lp_cur = lp_prop;
                 lq_cur = lq_prop;
             }
@@ -2872,10 +2948,17 @@ fn run_frozen_student_imh<T: Target + Sync>(
                         }
                         chosen
                     };
-                    let z = sampling::std_normal_vec(&mut rng, d);
-                    let delta = crate::linalg::mul_lower(&plan.rescue_chols[rescue_idx], d, &z);
-                    let x_prop: Vec<f64> = x.iter().zip(delta).map(|(a, b)| a + b).collect();
-                    let lp_prop = guard.log_density(&x_prop);
+                    rng.fill_normal_f64(&mut z_buf);
+                    crate::linalg::mul_lower_into(
+                        &plan.rescue_chols[rescue_idx],
+                        d,
+                        &z_buf,
+                        &mut delta_buf,
+                    );
+                    for i in 0..d {
+                        x_prop[i] = x[i] + delta_buf[i];
+                    }
+                    let lp_prop = eval_lp(&x_prop);
                     chain_evals += 1;
                     if guard.exhausted() {
                         break 'draw_loop;
@@ -2885,7 +2968,7 @@ fn run_frozen_student_imh<T: Target + Sync>(
                         if log_alpha >= 0.0 || rng.uniform_f64().ln() < log_alpha {
                             let lq_prop = plan.proposal.log_density(&x_prop);
                             if lq_prop.is_finite() {
-                                x = x_prop;
+                                core::mem::swap(&mut x, &mut x_prop);
                                 lp_cur = lp_prop;
                                 lq_cur = lq_prop;
                                 rw_acc += 1;
@@ -2895,8 +2978,10 @@ fn run_frozen_student_imh<T: Target + Sync>(
                 } else {
                     // Cached Student-t IMH transition (1 log_density eval, 0 gradients).
                     imh_try += 1;
-                    let (x_prop, lq_prop) = plan.proposal.sample_with_log_density(&mut rng);
-                    let lp_prop = guard.log_density(&x_prop);
+                    let lq_prop = plan
+                        .proposal
+                        .sample_with_log_density_into(&mut rng, &mut x_prop);
+                    let lp_prop = eval_lp(&x_prop);
                     chain_evals += 1;
                     if guard.exhausted() {
                         break 'draw_loop;
@@ -2906,7 +2991,7 @@ fn run_frozen_student_imh<T: Target + Sync>(
                         prop_lws.push(lw_prop);
                         let log_alpha = lw_prop - (lp_cur - lq_cur);
                         if log_alpha >= 0.0 || rng.uniform_f64().ln() < log_alpha {
-                            x = x_prop;
+                            core::mem::swap(&mut x, &mut x_prop);
                             lp_cur = lp_prop;
                             lq_cur = lq_prop;
                             imh_acc += 1;
@@ -3331,11 +3416,20 @@ fn try_run_stage0_gaussian_collapse(
         let mut n_opaque = 0usize;
         let mut first_opaque = "";
         for f in mg.graph.factors() {
-            if let FactorKind::OpaqueLeaf(spec) = &f.kind {
-                if n_opaque == 0 {
-                    first_opaque = &spec.name;
+            match &f.kind {
+                FactorKind::OpaqueLeaf(spec) => {
+                    if n_opaque == 0 {
+                        first_opaque = &spec.name;
+                    }
+                    n_opaque += 1;
                 }
-                n_opaque += 1;
+                FactorKind::CompiledOpaque(spec) => {
+                    if n_opaque == 0 {
+                        first_opaque = &spec.name;
+                    }
+                    n_opaque += 1;
+                }
+                _ => {}
             }
         }
         return decline(
@@ -4277,22 +4371,34 @@ pub fn run_cascade_with_model<T: Target + Sync>(
     let Some((mut compiled, peeled_compiled)) = certified else {
         // If any certification ran and failed, the lift contradicted the oracle, so do not
         // trust the graph's structural certificates either. If nothing failed certification
-        // (only compilation was unsupported, e.g. opaque `scan_all`), under
-        // `require_certified_lift` retain ONLY a certified global diffeomorphism transport
-        // (`sv_transport_only_clone`, which wraps the exact oracle target rather than replacing it).
-        let global_transport_mg = if prior_checks == 0
-            && cfg.require_certified_lift
-            && ((cfg.enable_sv_transport && sv_transport_env_enabled())
-                || (cfg.enable_bym2_transport && bym2_transport_env_enabled()))
-        {
-            model_graph.and_then(ModelGraph::global_transport_only_clone)
+        // (only compilation was unsupported, e.g. opaque `scan_all` or `mv_normal`), under
+        // `require_certified_lift` retain ONLY:
+        // 1. pure global diffeomorphism transports (`global_transport_only_clone`, wrapping the
+        //    exact oracle target without replacing its density), or
+        // 2. a compiler-verified `ess_asis_gp` spec (`compiler_verified_ess_asis_only_clone`,
+        //    strictly requiring `EssAsisProvenance::CompilerVerified` structural provenance).
+        let uncompiled_certified_mg = if prior_checks == 0 && cfg.require_certified_lift {
+            let transport_mg = if (cfg.enable_sv_transport && sv_transport_env_enabled())
+                || (cfg.enable_bym2_transport && bym2_transport_env_enabled())
+            {
+                model_graph.and_then(ModelGraph::global_transport_only_clone)
+            } else {
+                None
+            };
+            transport_mg.or_else(|| {
+                if cfg.enable_ess_asis {
+                    model_graph.and_then(ModelGraph::compiler_verified_ess_asis_only_clone)
+                } else {
+                    None
+                }
+            })
         } else {
             None
         };
         let rerun_mg = if prior_checks > 0 {
             None
         } else if cfg.require_certified_lift {
-            global_transport_mg.as_ref()
+            uncompiled_certified_mg.as_ref()
         } else {
             model_graph
         };
@@ -5292,6 +5398,332 @@ fn run_on_target<T: Target + Sync>(
         let spent_in_schur = inner_counter.total();
         if spent_in_schur > 0 {
             budget.add(spent_in_schur);
+        }
+
+        // Pass 2d candidate: Layer-2 `ESS + ASIS` (`C3-A3`) for compiler-verified
+        // uncollapsed latent-Gaussian GP / GMRF blocks (standard adaptive ESS + centered/
+        // non-centered ASIS + warmup-only Vihola RAM on `φ`, gated strictly in warmup by
+        // `mean_f_lik_evals <= 7.5` per `NumenomicsPPL.V010EllipticalAsis` &
+        // `V010OmelyanSymplectic`; fails closed cleanly to standard Cascade routing).
+        if cfg.enable_ess_asis
+            && cfg.force_kernel.is_none_or(|k| k == CascadeKernel::EssAsis)
+            && mg.ess_asis_gp().is_some()
+        {
+            match whitebox::select_ess_asis_gp(mg, peeled_for_schur.has_affine_peel(), false) {
+                Ok(ea_spec) => {
+                    let probe_cost = ESS_ASIS_CERT_PROBE_EVALS;
+                    let n_chains = cfg.n_chains.max(1);
+                    let n_warmup = cfg.warmup_steps.unwrap_or(600).max(100);
+                    let ea_defaults = EssAsisConfig::default();
+                    let dep_lik_phi = ea_spec.likelihood().depends_on_phi();
+                    let audit_reserve = (n_chains as u64)
+                        .saturating_mul(ess_asis_max_audit_evals_per_chain(d, n) as u64);
+                    // Realistic expected cost per sweep per chain:
+                    // ~4 ESS contractions per `f | φ` step + centered `φ | f` MH
+                    // (1 Cholesky + optional likelihood) + non-centered `φ | ε` MH
+                    // (1 Cholesky + 1 likelihood).
+                    const EXPECTED_ESS_CONTRACTIONS_PER_STEP: u64 = 4;
+                    let phi_c_cost_per_step = 1_u64 + u64::from(dep_lik_phi);
+                    let phi_nc_cost_per_step = 2_u64;
+                    let expected_evals_per_sweep = (ea_defaults.n_sub_sweeps.max(1) as u64)
+                        .saturating_mul(
+                            (ea_defaults.n_f_steps.max(1) as u64)
+                                .saturating_mul(EXPECTED_ESS_CONTRACTIONS_PER_STEP)
+                                .saturating_add(
+                                    (ea_defaults.n_phi_centered_steps as u64)
+                                        .saturating_mul(phi_c_cost_per_step),
+                                )
+                                .saturating_add(
+                                    (ea_defaults.n_phi_noncentered_steps as u64)
+                                        .saturating_mul(phi_nc_cost_per_step),
+                                ),
+                        );
+                    let expected_ess_evals = (n_chains as u64).saturating_mul(
+                        2_u64.saturating_add(
+                            ((n_warmup.saturating_add(n)) as u64)
+                                .saturating_mul(expected_evals_per_sweep),
+                        ),
+                    );
+                    let min_required = probe_cost
+                        .saturating_add(audit_reserve)
+                        .saturating_add(expected_ess_evals);
+                    let can_afford = cfg.max_evals == 0 || budget.remaining() >= min_required;
+                    if !can_afford {
+                        diag.notes.push(format!(
+                            "Layer-2 ESS+ASIS skipped before certification: insufficient evaluation budget (remaining={}, expected_required={min_required})",
+                            budget.remaining(),
+                        ));
+                    } else {
+                        let ea_counter = EvalCounter::new();
+                        let counted_peeled = Counted::new(&peeled_for_schur, &ea_counter);
+                        if let Some(ea_model) =
+                            EssAsisSpecModel::from_model_spec(&counted_peeled, d, ea_spec)
+                        {
+                            let (verified, probe_evals, cert_anchor) =
+                                ea_model.certify_against_inner_with_anchor();
+                            let cert_spent = ea_counter.total().max(probe_evals);
+                            if cert_spent > 0 {
+                                budget.add(cert_spent);
+                            }
+                            if let Some(anchor) =
+                                cert_anchor.filter(|_| verified && ea_counter.n_faults() == 0)
+                            {
+                                let rem_for_ess = (cfg.max_evals > 0)
+                                    .then(|| budget.remaining().saturating_sub(audit_reserve));
+                                let ea_cfg = EssAsisConfig {
+                                    n_chains,
+                                    n_warmup,
+                                    n_draws: n,
+                                    seed: cfg.seed,
+                                    parallel_chains: cfg.parallel_chains,
+                                    max_evals: rem_for_ess,
+                                    deadline: clock.deadline(cfg.max_seconds),
+                                    ..ea_defaults
+                                };
+                                let prior_evals = budget.used();
+                                let t_warm_start = clock.elapsed();
+                                match run_ess_asis(&ea_model, &ea_cfg) {
+                                    EssAsisRunOutcome::Sampled(ea_out) => {
+                                        budget.add(ea_out.n_forward_evals);
+                                        // Post-sampling oracle audit on released draws (including
+                                        // extreme `||f||_inf` tail draws) before releasing chains.
+                                        let pre_audit_counter = ea_counter.total();
+                                        let pre_audit_faults = ea_counter.n_faults();
+                                        let (audit_ok, audit_evals) = ea_model
+                                            .audit_chains_against_inner(&ea_out.chains, anchor);
+                                        let audit_spent = ea_counter
+                                            .total()
+                                            .saturating_sub(pre_audit_counter)
+                                            .max(audit_evals);
+                                        if audit_spent > 0 {
+                                            budget.add(audit_spent);
+                                        }
+                                        if !audit_ok || ea_counter.n_faults() > pre_audit_faults {
+                                            let mut ea_diag = diag.clone();
+                                            ea_diag.kernel = Some(CascadeKernel::EssAsis);
+                                            ea_diag.whitebox_active = true;
+                                            ea_diag.whitebox_affine_peeled =
+                                                peeled_for_schur.has_affine_peel();
+                                            ea_diag.ess_asis_active = true;
+                                            ea_diag.ess_asis_warmup_mean_f_lik_evals =
+                                                Some(ea_out.warmup_probe.warmup_mean_f_lik_evals);
+                                            ea_diag.warmup_draws_per_chain =
+                                                ea_out.warmup_draws_per_chain;
+                                            let warm_evals = prior_evals
+                                                .saturating_add(ea_out.warmup_cholesky_evals)
+                                                .saturating_add(ea_out.warmup_lik_evals);
+                                            let total_evals = budget.used();
+                                            ea_diag.warmup_evals = warm_evals;
+                                            ea_diag.kernel_warmup_evals = ea_out
+                                                .warmup_cholesky_evals
+                                                .saturating_add(ea_out.warmup_lik_evals);
+                                            ea_diag.sampling_evals =
+                                                total_evals.saturating_sub(warm_evals);
+                                            ea_diag.total_evals = total_evals;
+                                            ea_diag.total_seconds = clock.elapsed();
+                                            ea_diag.notes.push(
+                                                "Layer-2 ESS+ASIS post-sampling oracle audit failed: sampled chains contradicted target density; discarding draws and abstaining"
+                                                    .to_owned(),
+                                            );
+                                            return CascadeOutput {
+                                                chains: Vec::new(),
+                                                log_weights: None,
+                                                integral_estimate: None,
+                                                abstained: true,
+                                                abstain_reason: Some(
+                                                    "Layer-2 ESS+ASIS post-sampling oracle audit failed"
+                                                        .to_owned(),
+                                                ),
+                                                diagnostics: ea_diag,
+                                            };
+                                        }
+
+                                        let chains =
+                                            peeled_for_schur.push_forward_chains(ea_out.chains);
+                                        let mut ea_diag = diag.clone();
+                                        ea_diag.kernel = Some(CascadeKernel::EssAsis);
+                                        ea_diag.whitebox_active = true;
+                                        ea_diag.whitebox_affine_peeled =
+                                            peeled_for_schur.has_affine_peel();
+                                        ea_diag.ess_asis_active = true;
+                                        ea_diag.ess_asis_warmup_mean_f_lik_evals =
+                                            Some(ea_out.warmup_probe.warmup_mean_f_lik_evals);
+                                        ea_diag.warmup_draws_per_chain =
+                                            ea_out.warmup_draws_per_chain;
+                                        ea_diag.n_divergent = 0;
+                                        ea_diag.n_max_treedepth = 0;
+                                        ea_diag.log_z_lb = None;
+                                        ea_diag.log_z_ub = None;
+                                        let warm_evals = prior_evals
+                                            .saturating_add(ea_out.warmup_cholesky_evals)
+                                            .saturating_add(ea_out.warmup_lik_evals);
+                                        let total_evals = budget.used();
+                                        ea_diag.warmup_evals = warm_evals;
+                                        ea_diag.kernel_warmup_evals = ea_out
+                                            .warmup_cholesky_evals
+                                            .saturating_add(ea_out.warmup_lik_evals);
+                                        ea_diag.sampling_evals =
+                                            total_evals.saturating_sub(warm_evals);
+                                        ea_diag.total_evals = total_evals;
+                                        let elapsed = clock.elapsed();
+                                        let total_steps =
+                                            (ea_out.warmup_draws_per_chain + n).max(1) as f64;
+                                        let warm_share =
+                                            (ea_out.warmup_draws_per_chain as f64) / total_steps;
+                                        ea_diag.warmup_seconds =
+                                            t_warm_start + (elapsed - t_warm_start) * warm_share;
+                                        ea_diag.kernel_warmup_seconds =
+                                            (elapsed - t_warm_start) * warm_share;
+                                        ea_diag.total_seconds = elapsed;
+                                        ea_diag.sampling_seconds =
+                                            (elapsed - ea_diag.warmup_seconds).max(0.0);
+                                        ea_diag.n_chains = chains.len();
+                                        ea_diag.draws_per_chain =
+                                            chains.first().map_or(0, Vec::len);
+                                        ea_diag.notes.push(format!(
+                                            "Layer-2 ESS+ASIS (C3-A3) active: dim_phi={} dim_f={} warmup_mean_f_lik_evals={:.3} (<= {:.1}) prod_mean_f_lik_evals={:.3} acc_c={:.2} acc_nc={:.2} decided_in_warmup={}",
+                                            ea_spec.phi_coords().len(),
+                                            ea_spec.n_latent(),
+                                            ea_out.warmup_probe.warmup_mean_f_lik_evals,
+                                            ea_out.warmup_probe.threshold,
+                                            ea_out.prod_mean_f_lik_evals,
+                                            ea_out.phi_c_accept_rate,
+                                            ea_out.phi_nc_accept_rate,
+                                            ea_out.warmup_probe.decided_in_warmup,
+                                        ));
+                                        // Never claim direct closed-form exact `log_z` from
+                                        // `EssAsis`; delegate honestly when `IntegralEstimate` is
+                                        // requested (which verifies `ExactNorm` on `target`).
+                                        let ie_rem = if cfg.max_evals == 0 {
+                                            DEFAULT_INTEGRAL_ESTIMATE_BUDGET
+                                        } else {
+                                            budget.remaining()
+                                        };
+                                        let integral_estimate = maybe_run_integral_estimate(
+                                            target,
+                                            &chains,
+                                            cfg,
+                                            ie_rem,
+                                            &mut ea_diag,
+                                        );
+                                        ea_diag.total_seconds = clock.elapsed();
+                                        return CascadeOutput {
+                                            chains,
+                                            log_weights: None,
+                                            integral_estimate,
+                                            abstained: false,
+                                            abstain_reason: None,
+                                            diagnostics: ea_diag,
+                                        };
+                                    }
+                                    EssAsisRunOutcome::DeclinedInWarmup {
+                                        reason,
+                                        warmup_probe,
+                                        warmup_evals,
+                                        warmup_draws_per_chain,
+                                    } => {
+                                        if warmup_probe.warmup_mean_f_lik_evals.is_finite() {
+                                            diag.ess_asis_warmup_mean_f_lik_evals =
+                                                Some(warmup_probe.warmup_mean_f_lik_evals);
+                                        }
+                                        if warmup_evals > 0 {
+                                            budget.add(warmup_evals);
+                                        }
+                                        let budget_or_deadline_gone = reason
+                                            == EssAsisDeclineReason::BudgetOrDeadlineExhausted
+                                            && ((cfg.max_evals > 0 && budget.remaining() == 0)
+                                                || clock
+                                                    .deadline(cfg.max_seconds)
+                                                    .is_some_and(|dl| dl.passed()));
+                                        if budget_or_deadline_gone {
+                                            diag.kernel = Some(CascadeKernel::EssAsis);
+                                            diag.warmup_draws_per_chain = warmup_draws_per_chain;
+                                            diag.warmup_evals = budget.used();
+                                            diag.kernel_warmup_evals = warmup_evals;
+                                            diag.total_evals = budget.used();
+                                            diag.total_seconds = clock.elapsed();
+                                            diag.notes.push(format!(
+                                                "Layer-2 ESS+ASIS aborted in warmup (decided_in_warmup={}): {reason}",
+                                                warmup_probe.decided_in_warmup
+                                            ));
+                                            return CascadeOutput {
+                                                chains: Vec::new(),
+                                                log_weights: None,
+                                                integral_estimate: None,
+                                                abstained: true,
+                                                abstain_reason: Some(format!(
+                                                    "Layer-2 ESS+ASIS warmup aborted: {reason}"
+                                                )),
+                                                diagnostics: diag,
+                                            };
+                                        }
+                                        diag.notes.push(format!(
+                                            "Layer-2 ESS+ASIS declined in warmup (decided_in_warmup={}, falling back to standard Cascade routing): {reason}",
+                                            warmup_probe.decided_in_warmup
+                                        ));
+                                    }
+                                    EssAsisRunOutcome::ProductionFailed {
+                                        reason,
+                                        warmup_probe,
+                                        warmup_evals,
+                                        prod_evals,
+                                        warmup_draws_per_chain,
+                                    } => {
+                                        // Warmup passed and froze the `EssAsis` route; NEVER
+                                        // silently discard production chains and re-route to
+                                        // another kernel (would introduce trajectory-conditioned
+                                        // selection bias). Abstain explicitly with full accounting.
+                                        let total_ea_evals =
+                                            warmup_evals.saturating_add(prod_evals);
+                                        if total_ea_evals > 0 {
+                                            budget.add(total_ea_evals);
+                                        }
+                                        let mut ea_diag = diag.clone();
+                                        ea_diag.kernel = Some(CascadeKernel::EssAsis);
+                                        ea_diag.whitebox_active = true;
+                                        ea_diag.whitebox_affine_peeled =
+                                            peeled_for_schur.has_affine_peel();
+                                        ea_diag.ess_asis_active = true;
+                                        if warmup_probe.warmup_mean_f_lik_evals.is_finite() {
+                                            ea_diag.ess_asis_warmup_mean_f_lik_evals =
+                                                Some(warmup_probe.warmup_mean_f_lik_evals);
+                                        }
+                                        ea_diag.warmup_draws_per_chain = warmup_draws_per_chain;
+                                        ea_diag.warmup_evals =
+                                            prior_evals.saturating_add(warmup_evals);
+                                        ea_diag.kernel_warmup_evals = warmup_evals;
+                                        ea_diag.sampling_evals = prod_evals;
+                                        ea_diag.total_evals = budget.used();
+                                        ea_diag.total_seconds = clock.elapsed();
+                                        ea_diag.notes.push(format!(
+                                            "Layer-2 ESS+ASIS aborted in production (route frozen in warmup, refusing to re-route): {reason}"
+                                        ));
+                                        return CascadeOutput {
+                                            chains: Vec::new(),
+                                            log_weights: None,
+                                            integral_estimate: None,
+                                            abstained: true,
+                                            abstain_reason: Some(format!(
+                                                "Layer-2 ESS+ASIS production failure: {reason}"
+                                            )),
+                                            diagnostics: ea_diag,
+                                        };
+                                    }
+                                }
+                            } else {
+                                diag.notes.push(format!(
+                                    "Layer-2 ESS+ASIS declined: {} (falling back to standard Cascade routing)",
+                                    EssAsisDeclineReason::CertificationProbeFailed
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(reason) => {
+                    diag.notes
+                        .push(format!("Layer-2 ESS+ASIS structurally excluded: {reason}"));
+                }
+            }
         }
 
         // Stage-0 / Layer-2 Tridiagonal Sparse-Gaussian Transport (`transport.sparse_gaussian`)

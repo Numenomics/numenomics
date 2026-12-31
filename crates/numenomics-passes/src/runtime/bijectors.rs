@@ -628,6 +628,9 @@ pub(super) fn resolve_var_bijector(
         }
         BijectorKind::ZeroSum { dim } => {
             let dim_len = resolve_dim_len_checked(&plan.model, *dim, &data.dim_sizes)?;
+            if dim_len == 0 && c_len == 0 && var.ty.dims.last() == Some(dim) {
+                return Ok(VarBijector::ZeroSum { rows: 0, dim: 0 });
+            }
             if dim_len == 0
                 || c_len == 0
                 || !c_len.is_multiple_of(dim_len)
