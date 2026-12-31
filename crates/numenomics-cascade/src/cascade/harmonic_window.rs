@@ -577,6 +577,14 @@ impl RowState {
     }
 }
 
+/// Maximum dimension for the random-origin antithetic radial-scaling window in [`RowMhmcSampler`].
+pub const ROW_RADIAL_MAX_DIM: usize = 32;
+/// Fixed state-independent probability of a radial-scaling window transition on non-Gaussian
+/// `SplitHarmonic` targets (`window_len >= 3`, `1 <= d <= ROW_RADIAL_MAX_DIM`).
+const ROW_RADIAL_PROB: f64 = 0.12;
+/// Number of geometric rungs in each random-origin radial-scaling window.
+const ROW_RADIAL_K: usize = 11;
+
 /// Summary of one [`RowMhmcSampler::transition`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RowTransition {
@@ -588,6 +596,9 @@ pub struct RowTransition {
     pub step_size: f64,
     /// Gradient evaluations spent.
     pub n_grad: usize,
+    /// `true` iff this transition was a full-step HMC orbit (excluding radial-scaling and
+    /// fine-scale `0.2 * h` sub-step transitions so warmup step-size tuning stays uncontaminated).
+    pub is_full_hmc: bool,
 }
 
 /// Antithetic random-origin windowed-orbit HMC (`ROW-MHMC`).
@@ -653,15 +664,47 @@ impl<'t> RowMhmcSampler<'t> {
         &self.config
     }
 
+    /// Whether the radial-scaling mixture transition is active for `(config, dim, is_split_harmonic)`.
+    #[inline]
+    pub(crate) const fn radial_window_active(
+        config: &RowMhmcConfig,
+        dim: usize,
+        is_split_harmonic: bool,
+    ) -> bool {
+        matches!(config.origin, WindowOrigin::Uniform)
+            && config.window_len >= 3
+            && dim >= 1
+            && dim <= ROW_RADIAL_MAX_DIM
+            && is_split_harmonic
+    }
+
+    /// Expected target gradient evaluations per transition (used for capped-budget thinning and
+    /// warmup-length planning in `cascade::plan`).
+    #[inline]
+    pub(crate) fn expected_evals_per_transition(
+        config: &RowMhmcConfig,
+        dim: usize,
+        is_split_harmonic: bool,
+    ) -> f64 {
+        let hmc_cost = config.window_len.saturating_sub(1) as f64;
+        if Self::radial_window_active(config, dim, is_split_harmonic) {
+            (1.0 - ROW_RADIAL_PROB) * hmc_cost + ROW_RADIAL_PROB * ((ROW_RADIAL_K - 1) as f64)
+        } else {
+            hmc_cost
+        }
+    }
+
     /// One `ROW-MHMC` transition, in place, using a caller-owned workspace and custom gradient
     /// evaluator (zero heap allocations per transition; bit-identical to [`Self::transition`]).
     ///
-    /// When `origin == WindowOrigin::Uniform` and `window_len >= 3` (non-Gaussian / general
-    /// targets; `window_len == 2` exact-Gaussian quarter-rotation path is untouched), mixes in a
-    /// fixed state-independent `25%` exact radial multiplicative-scaling MH move around the frozen
-    /// harmonic center `c` (`q' = c + exp(u) (q - c)`, symmetric `u`, exact Jacobian `exp(d u)`),
-    /// preserving strict `pi`-reversibility / detailed balance while eliminating radial entropic
-    /// trapping on narrow-central-mode + broad-background scale mixtures.
+    /// When `origin == WindowOrigin::Uniform`, `window_len >= 3`, `1 <= d <= ROW_RADIAL_MAX_DIM`,
+    /// and `integrator` is [`RowIntegrator::SplitHarmonic`] (non-Gaussian / general targets;
+    /// `window_len == 2` exact-Gaussian quarter-rotation and `MultiChartResidualBridge`
+    /// [`RowIntegrator::Leapfrog`] are untouched), mixes in a fixed state-independent
+    /// [`ROW_RADIAL_PROB`] (`12%`) strictly `pi`-reversible random-origin antithetic radial-scaling
+    /// window (`K = 11` geometric rungs, exact dilation Jacobian `exp(d u)`), preserving exact
+    /// detailed balance while eliminating radial entropic trapping on narrow-central-mode +
+    /// broad-background scale mixtures.
     pub(crate) fn transition_with_eval(
         &self,
         state: &mut RowState,
@@ -671,29 +714,26 @@ impl<'t> RowMhmcSampler<'t> {
     ) -> RowTransition {
         let d = state.q.len();
         let l = self.config.window_len;
-        let radial_active = self.config.origin == WindowOrigin::Uniform
-            && l >= 3
-            && d >= 1
-            && matches!(self.integrator, RowIntegrator::SplitHarmonic(_));
-        const RADIAL_K: usize = 15;
-        let buf_len = if radial_active { l.max(RADIAL_K) } else { l };
+        let radial_active = Self::radial_window_active(
+            &self.config,
+            d,
+            matches!(self.integrator, RowIntegrator::SplitHarmonic(_)),
+        );
+        let buf_len = if radial_active {
+            l.max(ROW_RADIAL_K)
+        } else {
+            l
+        };
         ws.ensure(d, buf_len, self.integrator.harmonic_rank());
 
         if let (true, RowIntegrator::SplitHarmonic(m)) = (radial_active, &self.integrator) {
-            // Fixed state-independent 25% mixture weight for a strictly `pi`-reversible
-            // random-origin antithetic radial-scaling window (`RADIAL_K = 15` geometric rungs)
-            // around the frozen harmonic center `c`: `T_du(q) = c + exp(du) * (q - c)` with exact
-            // Jacobian `exp(d * du)`. Dimension-matched log-scale step `du ~ (0.9 / sqrt(d)) *
-            // Unif(0.5, 1.5)` matches the `O(1 / sqrt(2 d))` radial shell thickness of a
-            // `d`-dimensional Gaussian while spanning multiple decades (`e^{14 du}`), and depends
-            // only on `d` (100% state-independent -> exact detailed balance). Scoped to
-            // `SplitHarmonic` (`window_len >= 3`) so `MultiChartResidualBridge`
-            // (`RowIntegrator::Leapfrog`, which has its own defensive/radial charts) and exact
-            // Gaussian `window_len == 2` quarter-rotations remain bit-identical.
-            if rng.uniform_f64() < 0.25 {
-                const K: usize = RADIAL_K;
+            if rng.uniform_f64() < ROW_RADIAL_PROB {
+                const K: usize = ROW_RADIAL_K;
                 const RADIAL_ETA: f64 = 0.9;
-                let base_du = (0.9 / (d as f64).sqrt()).clamp(0.12, 0.8);
+                // Dimension-matched log-scale step `du ~ (1.1 / sqrt(d)) * Unif(0.5, 1.5)` with
+                // no hard lower floor so acceptance scales smoothly with `1 / sqrt(d)` up to
+                // `d = ROW_RADIAL_MAX_DIM`, depending only on `d` (exact detailed balance).
+                let base_du = (1.1 / (d as f64).sqrt()).min(0.8);
                 let du = base_du * (0.5 + rng.uniform_f64());
                 let i0 = ((rng.uniform_f64() * (K as f64)) as usize).min(K - 1);
                 let mut lws = [f64::NEG_INFINITY; K];
@@ -814,6 +854,7 @@ impl<'t> RowMhmcSampler<'t> {
                         selected,
                         step_size: du,
                         n_grad,
+                        is_full_hmc: false,
                     };
                 }
                 return RowTransition {
@@ -821,11 +862,13 @@ impl<'t> RowMhmcSampler<'t> {
                     selected: i0,
                     step_size: du,
                     n_grad,
+                    is_full_hmc: false,
                 };
             }
         }
 
-        let base_h = if radial_active && self.config.step_jitter > 0.0 && rng.uniform_f64() < 0.25 {
+        let fine_hmc = radial_active && self.config.step_jitter > 0.0 && rng.uniform_f64() < 0.25;
+        let base_h = if fine_hmc {
             0.2 * self.config.step_size
         } else {
             self.config.step_size
@@ -982,6 +1025,7 @@ impl<'t> RowMhmcSampler<'t> {
             selected,
             step_size: h,
             n_grad,
+            is_full_hmc: !fine_hmc,
         }
     }
 

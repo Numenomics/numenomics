@@ -416,12 +416,21 @@ fn row_mhmc_broad_background_central_mode_exact_reference_d4_d6_d8() {
             .filter(|q| q.iter().map(|v| v * v).sum::<f64>().sqrt() < r_cut)
             .count() as f64
             / n;
-        for (c, ch) in out.chains.iter().enumerate() {
-            let ch_in = ch
-                .iter()
-                .filter(|q| q.iter().map(|v| v * v).sum::<f64>().sqrt() < r_cut)
-                .count() as f64
-                / (ch.len() as f64);
+        let chain_ins: Vec<f64> = out
+            .chains
+            .iter()
+            .map(|ch| {
+                ch.iter()
+                    .filter(|q| q.iter().map(|v| v * v).sum::<f64>().sqrt() < r_cut)
+                    .count() as f64
+                    / (ch.len() as f64)
+            })
+            .collect();
+        println!(
+            "RowMhmc d={d}: frac_in={frac_in:.4} (exact={true_frac_in:.4}) | E[r^2]={e_r2:.3} (exact={true_e_r2:.3}) | mean0={mean0:+.4} | evals={} | chain_in={chain_ins:.3?}",
+            out.diagnostics.total_evals
+        );
+        for (c, &ch_in) in chain_ins.iter().enumerate() {
             assert!(
                 (0.25..=0.75).contains(&ch_in),
                 "d={d} RowMhmc chain {c} trapped: frac_in={ch_in:.4} (expected near {true_frac_in:.4})"
@@ -439,5 +448,160 @@ fn row_mhmc_broad_background_central_mode_exact_reference_d4_d6_d8() {
             (e_r2 / true_e_r2 - 1.0).abs() < 0.15,
             "d={d} RowMhmc radial variance bias: E[r^2]={e_r2:.3} vs exact={true_e_r2:.3}"
         );
+    }
+}
+
+#[test]
+fn row_mhmc_nonzero_center_paired_difference_invariance() {
+    // P2 #1: verify strict pi-invariance of `RowMhmcSampler` (`SplitHarmonic` with radial-scaling
+    // window) on a non-zero-centered concentric scale mixture (`m.center() != 0`) via paired
+    // before/after differences with tight Monte Carlo tolerances.
+    let (sd1, sd2) = (0.2_f64, 2.0_f64);
+    for d in [4_usize, 6, 8] {
+        let center: Vec<f64> = (0..d)
+            .map(|j| if j % 2 == 0 { 3.5 } else { -2.25 } + 0.3 * (j as f64))
+            .collect();
+        let c1 = (0.5_f64).ln() - 0.5 * (d as f64) * (2.0 * std::f64::consts::PI * sd1 * sd1).ln();
+        let c2 = (0.5_f64).ln() - 0.5 * (d as f64) * (2.0 * std::f64::consts::PI * sd2 * sd2).ln();
+        let inv_v1 = (sd1 * sd1).recip();
+        let inv_v2 = (sd2 * sd2).recip();
+        let c_lp = center.clone();
+        let c_gr = center.clone();
+        let target = FnTarget::new(
+            d,
+            move |x: &[f64]| {
+                let r2: f64 = x.iter().zip(&c_lp).map(|(a, b)| (a - b).powi(2)).sum();
+                let l1 = c1 - 0.5 * inv_v1 * r2;
+                let l2 = c2 - 0.5 * inv_v2 * r2;
+                let m = l1.max(l2);
+                m + ((l1 - m).exp() + (l2 - m).exp()).ln()
+            },
+            move |x: &[f64], g: &mut [f64]| {
+                let r2: f64 = x.iter().zip(&c_gr).map(|(a, b)| (a - b).powi(2)).sum();
+                let l1 = c1 - 0.5 * inv_v1 * r2;
+                let l2 = c2 - 0.5 * inv_v2 * r2;
+                let m = l1.max(l2);
+                let e1 = (l1 - m).exp();
+                let e2 = (l2 - m).exp();
+                let s = e1 + e2;
+                let coeff = -((e1 / s) * inv_v1 + (e2 / s) * inv_v2);
+                for ((gj, &xj), &cj) in g.iter_mut().zip(x).zip(&c_gr) {
+                    *gj = coeff * (xj - cj);
+                }
+                m + s.ln()
+            },
+        );
+        let r_cut = 3.0 * sd1 * (d as f64).sqrt();
+        let true_e_r2 = 0.5 * (d as f64) * (sd1 * sd1 + sd2 * sd2);
+        let harm = FrozenDplrHarmonic::isotropic(center.clone(), 1.0 / (sd2 * sd2)).expect("harm");
+        let sampler = RowMhmcSampler::new(
+            &target,
+            RowMhmcConfig {
+                window_len: 4,
+                step_size: 1.0,
+                step_jitter: 0.3,
+                eta: 0.5,
+                origin: WindowOrigin::Uniform,
+            },
+            RowIntegrator::SplitHarmonic(harm),
+        )
+        .expect("sampler");
+
+        let n_rep = 8_000_usize;
+        let mut sums = [0.0_f64; 3];
+        let mut sqs = [0.0_f64; 3];
+        for rep in 0..n_rep {
+            let mut rng = Substream::new(2026_0399, PhaseDomain::Production, rep as u32, 0);
+            let sd = if rng.uniform_f64() < 0.5 { sd1 } else { sd2 };
+            let q0: Vec<f64> = center
+                .iter()
+                .map(|&cj| cj + sd * rng.normal_f64())
+                .collect();
+            let r2_0: f64 = q0.iter().zip(&center).map(|(a, b)| (a - b).powi(2)).sum();
+            let in_0 = if r2_0.sqrt() < r_cut { 1.0 } else { 0.0 };
+            let coord0_init = q0[0];
+            let mut st = RowState::new(&target, q0).expect("finite");
+            for t in 0..5_u64 {
+                let mut tr_rng =
+                    Substream::new(2026_0399, PhaseDomain::Production, rep as u32, t + 1);
+                sampler.transition(&mut st, &mut tr_rng);
+            }
+            let r2_1: f64 = st.q.iter().zip(&center).map(|(a, b)| (a - b).powi(2)).sum();
+            let in_1 = if r2_1.sqrt() < r_cut { 1.0 } else { 0.0 };
+            let deltas = [r2_1 - r2_0, in_1 - in_0, st.q[0] - coord0_init];
+            for k in 0..3 {
+                sums[k] += deltas[k];
+                sqs[k] += deltas[k] * deltas[k];
+            }
+        }
+        let n_f = n_rep as f64;
+        let mean_se = |k: usize| {
+            let mean = sums[k] / n_f;
+            let se = ((sqs[k] / n_f - mean * mean).max(0.0) / n_f).sqrt();
+            (mean, se)
+        };
+        let (mean_r2, se_r2) = mean_se(0);
+        let (mean_in, se_in) = mean_se(1);
+        let (mean_coord0, se_coord0) = mean_se(2);
+        assert!(
+            mean_in.abs() < 0.020 && mean_in.abs() < 3.5 * se_in.max(1e-9),
+            "d={d} nonzero-center paired frac_in drift: {mean_in:+.4} (se={se_in:.4})"
+        );
+        assert!(
+            mean_r2.abs() < 0.045 * true_e_r2 && mean_r2.abs() < 3.5 * se_r2.max(1e-9),
+            "d={d} nonzero-center paired E[r^2] drift: {mean_r2:+.4} (se={se_r2:.4}, true E[r^2]={true_e_r2:.2})"
+        );
+        assert!(
+            mean_coord0.abs() < 0.060 && mean_coord0.abs() < 3.5 * se_coord0.max(1e-9),
+            "d={d} nonzero-center paired E[x_0] drift: {mean_coord0:+.4} (se={se_coord0:.4})"
+        );
+    }
+}
+
+#[test]
+fn row_mhmc_capped_budget_delivers_full_requested_draws() {
+    use numenomics_cascade::cascade::engine::{CascadeConfig, CascadeKernel, run_cascade};
+
+    // P1 #3: capped `RowMhmc` runs on non-Gaussian scale mixtures must account for the radial
+    // window's expected evaluation cost + headroom so `max_evals = 20k, 40k, 80k, 160k` all
+    // deliver the full `1000/1000` requested draws per chain cleanly without exhausting mid-run.
+    let target = broad_background_mixture(6, 0.2, 2.0);
+    for max_evals in [20_000_usize, 40_000, 80_000, 160_000] {
+        let cfg = CascadeConfig {
+            max_evals,
+            n_chains: 4,
+            draws_per_chain: 1000,
+            seed: 42,
+            parallel_chains: false,
+            force_kernel: Some(CascadeKernel::RowMhmc),
+            ..CascadeConfig::default()
+        };
+        let out = run_cascade(&target, &cfg);
+        assert!(
+            !out.abstained,
+            "max_evals={max_evals} RowMhmc abstained: {:?}",
+            out.abstain_reason
+        );
+        assert_eq!(out.diagnostics.kernel, Some(CascadeKernel::RowMhmc));
+        assert!(
+            out.diagnostics.total_evals <= max_evals as u64,
+            "max_evals={max_evals} exceeded budget: total_evals={}",
+            out.diagnostics.total_evals
+        );
+        let min_draws = out.chains.iter().map(Vec::len).min().unwrap_or(0);
+        println!(
+            "RowMhmc capped max_evals={max_evals}: min_draws={min_draws}/1000 | thin={} | total_evals={}",
+            out.diagnostics.thin, out.diagnostics.total_evals
+        );
+        for (c, ch) in out.chains.iter().enumerate() {
+            assert_eq!(
+                ch.len(),
+                1000,
+                "max_evals={max_evals} chain {c} delivered only {}/1000 draws (thin={}, total_evals={})",
+                ch.len(),
+                out.diagnostics.thin,
+                out.diagnostics.total_evals
+            );
+        }
     }
 }
