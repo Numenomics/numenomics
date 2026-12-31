@@ -43,6 +43,15 @@ Across **all fifteen** witness kinds (covering seventeen certified rule IDs), th
 | `pass5.helmert_intercept_collapse` (`RULE_HELMERT_COLLAPSE`) | `HelmertCollapseWitness` | Scalar intercept `mu: Real` (`Normal(mu_0, tau_0)`) and group vector `u: Real[G]` (`Normal(0, sigma)`) entering strictly additively as `mu + u[...]` with no support-bound references or isolated leaks; collapses redundant group mean `m` via orthogonal Helmert zero-sum basis `mu + u = mu_eff + H v`, replacing `mu` with effective intercept `mu_eff ~ Normal(mu_0, sqrt(tau_0^2 + sigma^2 / G))` and `u` with zero-sum `v` plus exact conditional redraw `m | mu_eff`. | `NumenomicsPPL.helmert_interceptMean_collapse_fiberwise` in `V010StructuralPasses.lean` |
 | `pass5.partial_center` (`RULE_PARTIAL_CENTER`) | `PartialCenterWitness` | `centered_var: Real[plate_dim]` (`Support::Real`) with unmodified latent `Normal(loc, scale)` prior (`scale` algebraically positive, acyclic); replaced in-place by fresh `partial_var: Real[plate_dim]` with finite exponents `alpha_g in [0, 1]`, deterministic binding `centered_var[g] = loc + scale^(alpha_g) * partial_var[g]`, and exact partial-centering prior + log-Jacobian `sum_g alpha_g * ln(scale)`. | `NumenomicsPPL.partialCenter_hierarchical_sound` in `V010StructuralPasses.lean` |
 
+### 2.1 Transport Rules (`RULE_TRANSPORT_*`, 2 Constants; 19 Total `RULE_*` Constants)
+
+In addition to the 17 constrained-frame `ModelGraph` rewrite rules above (15 `CertWitness` variants), [`src/cert.rs`](../src/cert.rs) defines 2 runtime transport audit rule identifiers backed by Lean 4 measure-change theorems in `pudding/lean/src/Cascade/Transforms/`:
+
+| Rule ID (`RULE_TRANSPORT_*`) | Scope | Lean 4 Theorems (`pudding/lean/src/Cascade/Transforms/`) |
+| --- | --- | --- |
+| `transport.sparse_gaussian` (`RULE_TRANSPORT_SPARSE_GAUSSIAN`) | Sparse triangular Gaussian back-solve pushforward `(θ, u) ↦ (θ, L(θ)^{-T} (v(θ) + u))` with log-Jacobian `-∑ ln L_{ii}(θ)` and SV precision positive definiteness. | `Cascade.Transforms.SparseGaussian.map_backSolve_joint` & `svPrecision_posDef` in `SparseGaussian.lean` |
+| `transport.guarded_bym2` (`RULE_TRANSPORT_GUARDED_BYM2`) | Guarded semi-BYM2 spatial transport with rank-one soft sum-to-zero root, conditional `θ` elimination, and `Beta(1/2, 1/2)` prior warp. | `Cascade.Transforms.GuardedTransport.{map_guardedSemi_joint, precisionRoot_forward}`, `GuardedRoot.{softSum_rankOne_root, rankOne_core_inv}`, & `PriorWarps.betaHalfWarp_logJacobian` |
+
 ### Note on Algebraic Positivity
 
 `is_algebraically_positive(density, expr)` in `src/checker.rs` accepts only:
@@ -119,9 +128,14 @@ with atom coordinates `[tau, sigma, n_g, inv_tau_sq, n_g_div_sigma_sq]`:
 
 ## 5. Proved vs. Assumed Trust Boundary
 
-### Proved (Formal `SoundRewrite` + Replay-Verified Certificate)
+### Proved (Formal Lean 4 Theorems + Replay-Verified Certificates)
 
-- Measure-theoretic soundness of the seventeen certified rewrite rules (fifteen witness kinds) listed in Section 2 (`ν.bind K = μ`), proved in Lean 4 over Mathlib under `pudding/lean/src/NumenomicsPPL/` and `pudding/lean/src/Cascade/Transforms/DynamicBlock.lean`.
+Formal verification scope is distinguished explicitly by rule (`ConjugateProofScope` and theorem tags in [`src/cert.rs`](../src/cert.rs)):
+
+- **Full Measure-Theoretic `SoundRewrite` / `FiberwiseSoundRewrite` (`ν.bind K = μ`)**: Proved end-to-end in Lean 4 over Mathlib under `pudding/lean/src/NumenomicsPPL/` for `fp_stabilize`, `hmm.forward_marginal`, all five `logquad.*` rules, `pass4.dense_gp_marginal`, 1-obs-per-coordinate `pass4.conjugate_beta_binomial` (`FiberwiseProved`), scalar `plate_dim.is_none()` `pass4.conjugate_gamma_poisson` (`FiberwiseProved`), `non_center_chart`, `pass5.thin_qr`, `pass5.helmert_intercept_collapse`, and `pass5.partial_center`, plus the 2 runtime transport pushforward theorems (`transport.sparse_gaussian`, `transport.guarded_bym2`) under `Cascade/Transforms/`.
+- **Verified Lean 4 Algebraic / Component Identities + Explicit Trusted Composition**:
+  - Multi-observation / indexed `pass4.conjugate_beta_binomial` (`+trusted:binomial_product_aggregation`), plated `pass4.conjugate_gamma_poisson` (`+trusted:plate_fiberwise_composition`), and `pass4.conjugate_dirichlet_multinomial` (`+trusted:simplex_fiberwise_composition`) combine verified Lean 4 theorems with explicit trusted composition tags (`AlgebraicIdentityWithTrustedComposition`).
+  - `pass4.dynamic_block_marginal` (`Cascade.Transforms.DynamicBlock.dynamicBlock_logMarginal_deriv`, `scaledDesign_precision`, `groupedDesign_precision`, `TakahashiSelectedInverse.trace_mul_eq_sum_support`) and `pass4.kronecker_gp_marginal` (`NumenomicsPPL.kron_add_noise_quadForm`, `kron_add_noise_logDet`, `kron_add_noise_posDef`, `kron_mulVec_eq_matrix_sandwich`) prove the core analytic derivative, spectral quadratic-form/log-det, and positive-definiteness components rather than a single monolithic `SoundRewrite` wrapper.
 - Structural integrity, hash binding, non-vacuity, exhaustiveness, fresh factor IDs, and algebraic positivity side-conditions checked on every compile by `verify_certificate`.
 - Strict posterior precision side-condition (`1/tau^2 + n_g/sigma^2 > 0`) for scalar block-diagonal Gaussian elimination and strict positivity (`jitter > 0, ell > 0, sigma > 0 |- jitter + 1/ell^2 + 1/sigma^2 > 0`) for dense RBF GP elimination via overflow-checked Tono Farkas replay.
 

@@ -643,6 +643,27 @@ model dirichlet_multinomial_conjugate[Group, K = 4](y: int[Group, K]) {
             tc.name,
             tc.expected_rule
         );
+        // `plan_emit.rs` MUST NOT falsely claim `plan_validator check-structural` ran during CLI emission;
+        // instead it records the locked Core.lean schema projection honestly in `schedule.assumed`.
+        assert!(
+            !parsed
+                .schedule
+                .claimed_by_optimizer
+                .iter()
+                .chain(&parsed.schedule.proved_if_assumptions_hold)
+                .any(|s| s.contains("check-structural")),
+            "{}: schedule must not falsely claim check-structural was executed",
+            tc.name
+        );
+        assert!(
+            parsed
+                .schedule
+                .assumed
+                .iter()
+                .any(|s| s.contains("non-Gaussian conjugate eliminations")),
+            "{}: schedule.assumed must document the Core.lean conjugate projection",
+            tc.name
+        );
 
         let contract_out = run_cli(&s(&["plan", model_s, "--data", data_s, "--contract"]))
             .unwrap_or_else(|e| panic!("{}: numenomics plan --contract failed: {e}", tc.name));

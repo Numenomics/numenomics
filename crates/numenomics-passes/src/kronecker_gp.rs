@@ -189,12 +189,26 @@ struct FactorKernelSpec {
     jitter: Option<ExprId>,
 }
 
+/// Maps a supported Kronecker GP [`GpKernel`] to its wire [`numenomics_cert::GpKernelKind`].
+#[must_use]
+pub(crate) const fn map_gp_kernel_to_cert(
+    kernel: GpKernel,
+) -> Option<numenomics_cert::GpKernelKind> {
+    match kernel {
+        GpKernel::Rbf => Some(numenomics_cert::GpKernelKind::Rbf),
+        GpKernel::Periodic => Some(numenomics_cert::GpKernelKind::Periodic),
+        GpKernel::OrnsteinUhlenbeck => Some(numenomics_cert::GpKernelKind::Matern12),
+        GpKernel::Matern32 => Some(numenomics_cert::GpKernelKind::Matern32),
+        GpKernel::Matern52 => Some(numenomics_cert::GpKernelKind::Matern52),
+        GpKernel::Linear | GpKernel::WhiteNoise => None,
+    }
+}
+
 /// Shared zero-overhead production admission gate for Pass 4 separable Kronecker 2D GP
 /// factorization (`NumenomicsPlan.DiffRef.checkKroneckerGp`, `pudding@8c71b251`).
 ///
-/// Called by the offline Lean↔Rust differential checker (`check-structural`) and mirrors the
-/// 2D grid, kernel family, positivity, and periodic-axis preconditions of
-/// [`eliminate_kronecker_gp`].
+/// Called directly by [`eliminate_kronecker_gp`], runtime `bind_kronecker_gp`, and the offline
+/// Lean↔Rust differential checker (`check-structural`).
 #[inline]
 #[must_use]
 pub const fn check_kronecker_gp_production_gate(input: &numenomics_cert::KroneckerGpInput) -> bool {
@@ -267,28 +281,30 @@ pub fn eliminate_kronecker_gp(
             continue;
         };
 
-        let k1 = match extract_factor_kernel(pre, op1, dim1, Some(f_decl.id)) {
-            Ok(k) => k,
-            Err(reason) => {
-                declines_out.push(KroneckerGpDecline {
-                    target_name: f_decl.name.clone(),
-                    reason,
-                    span: prior_f.span,
-                });
-                continue;
-            }
-        };
-        let k2 = match extract_factor_kernel(pre, op2, dim2, Some(f_decl.id)) {
-            Ok(k) => k,
-            Err(reason) => {
-                declines_out.push(KroneckerGpDecline {
-                    target_name: f_decl.name.clone(),
-                    reason,
-                    span: prior_f.span,
-                });
-                continue;
-            }
-        };
+        let (k1, k1_hyper_pos, k1_period_pos) =
+            match extract_factor_kernel(pre, op1, dim1, Some(f_decl.id)) {
+                Ok(k) => k,
+                Err(reason) => {
+                    declines_out.push(KroneckerGpDecline {
+                        target_name: f_decl.name.clone(),
+                        reason,
+                        span: prior_f.span,
+                    });
+                    continue;
+                }
+            };
+        let (k2, k2_hyper_pos, k2_period_pos) =
+            match extract_factor_kernel(pre, op2, dim2, Some(f_decl.id)) {
+                Ok(k) => k,
+                Err(reason) => {
+                    declines_out.push(KroneckerGpDecline {
+                        target_name: f_decl.name.clone(),
+                        reason,
+                        span: prior_f.span,
+                    });
+                    continue;
+                }
+            };
 
         if expr_uses_var(pre, prior_mean, f_decl.id)
             || expr_has_any_plate_index(pre, prior_mean)
@@ -322,10 +338,28 @@ pub fn eliminate_kronecker_gp(
             continue;
         };
 
-        if expr_uses_var(pre, obs_sd, f_decl.id)
-            || expr_has_any_plate_index(pre, obs_sd)
-            || !is_positive_expr(pre, obs_sd)
-        {
+        let noise_positive = !expr_uses_var(pre, obs_sd, f_decl.id)
+            && !expr_has_any_plate_index(pre, obs_sd)
+            && is_positive_expr(pre, obs_sd);
+        let n1 = static_dim_or_one(pre, dim1);
+        let n2 = static_dim_or_one(pre, dim2);
+        let Some(kernel1) = map_gp_kernel_to_cert(k1.kernel) else {
+            continue;
+        };
+        let Some(kernel2) = map_gp_kernel_to_cert(k2.kernel) else {
+            continue;
+        };
+        if !check_kronecker_gp_production_gate(&numenomics_cert::KroneckerGpInput {
+            n1,
+            n2,
+            total_obs: n1.saturating_mul(n2),
+            kernel1,
+            kernel2,
+            hyperparams_positive: k1_hyper_pos && k2_hyper_pos,
+            noise_positive,
+            period_positive1: k1_period_pos,
+            period_positive2: k2_period_pos,
+        }) {
             declines_out.push(KroneckerGpDecline {
                 target_name: f_decl.name.clone(),
                 reason: KroneckerGpDeclineReason::NonPositiveHyperparameter,
@@ -439,7 +473,7 @@ pub fn eliminate_kronecker_gp(
         let LinOp::Kron(op1, op2) = kron_op else {
             unreachable!();
         };
-        let k1 = match extract_factor_kernel(pre, op1, dim1, None) {
+        let (k1, k1_hyper_pos, k1_period_pos) = match extract_factor_kernel(pre, op1, dim1, None) {
             Ok(k) => k,
             Err(reason) => {
                 declines_out.push(KroneckerGpDecline {
@@ -450,7 +484,7 @@ pub fn eliminate_kronecker_gp(
                 continue;
             }
         };
-        let k2 = match extract_factor_kernel(pre, op2, dim2, None) {
+        let (k2, k2_hyper_pos, k2_period_pos) = match extract_factor_kernel(pre, op2, dim2, None) {
             Ok(k) => k,
             Err(reason) => {
                 declines_out.push(KroneckerGpDecline {
@@ -460,10 +494,29 @@ pub fn eliminate_kronecker_gp(
                 });
                 continue;
             }
+        };
+        let noise_positive =
+            !expr_has_any_plate_index(pre, obs_sd) && is_positive_expr(pre, obs_sd);
+        let n1 = static_dim_or_one(pre, dim1);
+        let n2 = static_dim_or_one(pre, dim2);
+        let Some(kernel1) = map_gp_kernel_to_cert(k1.kernel) else {
+            continue;
+        };
+        let Some(kernel2) = map_gp_kernel_to_cert(k2.kernel) else {
+            continue;
         };
         if expr_has_any_plate_index(pre, prior_mean)
-            || expr_has_any_plate_index(pre, obs_sd)
-            || !is_positive_expr(pre, obs_sd)
+            || !check_kronecker_gp_production_gate(&numenomics_cert::KroneckerGpInput {
+                n1,
+                n2,
+                total_obs: n1.saturating_mul(n2),
+                kernel1,
+                kernel2,
+                hyperparams_positive: k1_hyper_pos && k2_hyper_pos,
+                noise_positive,
+                period_positive1: k1_period_pos,
+                period_positive2: k2_period_pos,
+            })
         {
             declines_out.push(KroneckerGpDecline {
                 target_name: obs_decl.name.clone(),
@@ -725,12 +778,22 @@ fn build_certified_kronecker_gp(
     })
 }
 
+fn static_dim_or_one(d: &Density<Constrained>, dim: DimId) -> usize {
+    d.dims
+        .iter()
+        .find(|entry| entry.id == dim)
+        .map_or(1, |entry| match entry.size {
+            numenomics_model::Size::Static(n) => n,
+            numenomics_model::Size::Dynamic(_) => 1,
+        })
+}
+
 fn extract_factor_kernel(
     d: &Density<Constrained>,
     op: &LinOp,
     expected_dim: DimId,
     eliminated_var: Option<VarId>,
-) -> Result<FactorKernelSpec, KroneckerGpDeclineReason> {
+) -> Result<(FactorKernelSpec, bool, bool), KroneckerGpDeclineReason> {
     let (kernel, inputs, params, jitter) = match op {
         LinOp::Kernel {
             dim,
@@ -764,14 +827,7 @@ fn extract_factor_kernel(
         _ => return Err(KroneckerGpDeclineReason::NonSeparableKernel),
     };
 
-    if !matches!(
-        kernel,
-        GpKernel::Rbf
-            | GpKernel::Matern32
-            | GpKernel::Matern52
-            | GpKernel::OrnsteinUhlenbeck
-            | GpKernel::Periodic
-    ) {
+    if map_gp_kernel_to_cert(kernel).is_none() {
         return Err(KroneckerGpDeclineReason::UnsupportedKernelFamily { kernel });
     }
     if params.len() != kernel.param_count() {
@@ -784,15 +840,21 @@ fn extract_factor_kernel(
         return Err(KroneckerGpDeclineReason::Non1DPeriodicInputs);
     }
 
-    for &p in &params {
-        if expr_has_any_plate_index(d, p)
-            || !is_positive_expr(d, p)
-            || eliminated_var.is_some_and(|e| expr_uses_var(d, p, e))
-        {
-            return Err(KroneckerGpDeclineReason::NonPositiveHyperparameter);
-        }
+    let param_positive = |p: ExprId| -> bool {
+        !expr_has_any_plate_index(d, p)
+            && is_positive_expr(d, p)
+            && !eliminated_var.is_some_and(|e| expr_uses_var(d, p, e))
+    };
+    let mut hyperparams_positive = true;
+    let mut period_positive = kernel != GpKernel::Periodic;
+    for (idx, &p) in params.iter().enumerate() {
         if !is_bindable_kron_scalar(d, p) {
             return Err(KroneckerGpDeclineReason::NonBindableExpression);
+        }
+        if kernel == GpKernel::Periodic && idx == 2 {
+            period_positive = param_positive(p);
+        } else if !param_positive(p) {
+            hyperparams_positive = false;
         }
     }
     if let Some(j) = jitter
@@ -801,14 +863,18 @@ fn extract_factor_kernel(
         return Err(KroneckerGpDeclineReason::InvalidJitter);
     }
 
-    Ok(FactorKernelSpec {
-        dim: expected_dim,
-        kernel,
-        inputs,
-        inputs_name,
-        params,
-        jitter,
-    })
+    Ok((
+        FactorKernelSpec {
+            dim: expected_dim,
+            kernel,
+            inputs,
+            inputs_name,
+            params,
+            jitter,
+        },
+        hyperparams_positive,
+        period_positive,
+    ))
 }
 
 fn match_direct_kron_plus_noise<'a>(

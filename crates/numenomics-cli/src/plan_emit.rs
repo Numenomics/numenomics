@@ -337,13 +337,14 @@ fn collect_expr_var_refs(model: &Model, root: ExprId, out: &mut BTreeSet<VarId>)
 }
 
 fn map_support_kind_for_plan(var: &VarDecl, conjugate_ids: &BTreeSet<VarId>) -> PlanVarSupport {
-    // Certified Pass 4 non-Gaussian conjugate eliminations (Beta-Binomial on `(0, 1)`,
-    // Gamma-Poisson on `(0, inf)`, Dirichlet-Multinomial on `Simplex(K)`) are marginalized
-    // over their natural supports (`V010StructuralPasses.lean` Section 1) and enter
-    // `inference-plan/v3` via their Pass 6 unconstrained sampling coordinate lengths.
-    // Reporting `Real` consistently across all elimination stages for certified conjugate
-    // variables matches `Core.lean`'s continuous-elimination wire schema while keeping
-    // non-conjugate bounded variables tagged `Bounded` (preserving `DRIFT_D_BOUNDED_ELIM_SUPPORT`).
+    // Locked `pudding@8c71b251` `NumenomicsPlan/Core.lean` defines only `ElimPass = {LogQuad,
+    // DenseGp, Hmm, Schur}` and requires `VarSupport::Real` on eliminated coordinates of every
+    // non-`Hmm` pass (`elimVarsSupportValid` / `DRIFT_D_BOUNDED_ELIM_SUPPORT`).
+    // Certified Pass 4 non-Gaussian conjugate eliminations (natural constrained supports `Unit`,
+    // `Positive`, `Simplex(K)`) enter `inference-plan/v3` via their Pass 6 unconstrained sampling
+    // coordinate lengths and are projected onto `Eliminate(LogQuad)` with `VarSupport::Real`
+    // while recording this projection explicitly in `schedule.assumed`; non-conjugate bounded
+    // variables stay `VarSupport::Bounded` so unsound bounded Gaussian elimination is still caught.
     if conjugate_ids.contains(&var.id) {
         return PlanVarSupport::Real;
     }
@@ -705,9 +706,10 @@ fn analyze_compiled_plan(
     }
 
     // Stage 3: Pass 5 Helmert intercept-mean collapse(s) (each eliminates 1 scalar Gaussian
-    // mean coordinate `m ~ N(0, sigma^2 / K)` via `NumenomicsPPL.helmert_interceptMean_collapse_fiberwise`
-    // whenever the group vector has at least 1 element (`K >= 1`) in unconstrained coordinates;
-    // at `K == 0` the group vector is empty and no coordinate is collapsed).
+    // mean coordinate `m ~ N(0, sigma^2 / K)` via `NumenomicsPPL.helmert_interceptMean_collapse_fiberwise`;
+    // `helmert_collapse.rs` aligns with `pudding@8c71b251` by requiring `K >= 2` whenever `K`
+    // is known at compile time, while `ZeroSum(K)` collapses 1 coordinate for any `K >= 1` if a
+    // data-less dynamic plan is later bound).
     if !compiled.helmert_collapses.is_empty()
         && compiled.coordinates == CoordinateSpace::Unconstrained
     {
@@ -922,6 +924,12 @@ fn build_schedule_metadata(
         "Data values satisfy declared supports and IEEE-754 finiteness holds along sampling trajectories".to_owned(),
         "PilotFrozen discipline discards pilot warmup draws prior to frozen production sampling".to_owned(),
     ];
+    if !analyzed.compiled.conjugate_eliminations.is_empty() {
+        assumed.push(
+            "Pass 4 non-Gaussian conjugate eliminations (natural supports Unit/Positive/Simplex) are projected onto inference-plan/v3's Eliminate(LogQuad) wire tag over Pass-6 unconstrained Real coordinate counts matching locked pudding@8c71b251 Core.lean; conjugate-specific soundness preconditions are verified by local numenomics-cert Pass 4 certificate replay recorded in rewrite_witnesses"
+                .to_owned(),
+        );
+    }
     if !analyzed.compiled.ablated_passes.is_empty() {
         assumed.push(format!(
             "Ablated compiler passes (--ablate-pass): {}",
@@ -941,12 +949,6 @@ fn build_schedule_metadata(
         ),
         "IEEE-754 floating-point rounding, SIMD/codegen parity, and finite-sample MCMC mixing quality".to_owned(),
     ];
-    if !analyzed.compiled.conjugate_eliminations.is_empty() {
-        claimed_by_optimizer.push(
-            "Pass 4 non-Gaussian conjugate eliminations are represented in inference-plan/v3 via Eliminate(LogQuad) over Pass-6 unconstrained coordinate counts (with dedicated ConjugateCollapse admission validated via check-structural and Pass 4 certificate replay)"
-                .to_owned(),
-        );
-    }
     if let Some(note) = extra_claim {
         claimed_by_optimizer.push(note);
     }

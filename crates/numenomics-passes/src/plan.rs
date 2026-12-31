@@ -7,7 +7,9 @@ use crate::dense_gp::{
 };
 use crate::dynamic_block::{DynamicBlockElimination, eliminate_dynamic_block_with_options};
 use crate::fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
-use crate::helmert_collapse::{HelmertCollapseRewrite, helmert_collapse_one_with_options};
+use crate::helmert_collapse::{
+    HelmertCollapseRewrite, helmert_collapse_one_with_data_and_centering,
+};
 use crate::hmm_marginal::{HmmEmissionArgSpec, HmmMarginalElimination, eliminate_hmm_marginal};
 use crate::kronecker_gp::{
     KroneckerGpDecline, KroneckerGpElimination, collect_kronecker_gp_referenced_vars,
@@ -1409,15 +1411,12 @@ fn compile_with_passes(
         }
         if opts.is_pass_enabled(AblatablePass::HelmertCollapse) {
             let mut hc_done = nc_done.clone();
-            while let Some(hc) = helmert_collapse_one_with_options(
+            while let Some(hc) = helmert_collapse_one_with_data_and_centering(
                 &current,
                 &hc_done,
                 &reserved_names,
-                if opts.is_pass_enabled(AblatablePass::PartialCenter) {
-                    data
-                } else {
-                    None
-                },
+                data,
+                opts.is_pass_enabled(AblatablePass::PartialCenter),
                 &mut decisions,
             )? {
                 opts.admit(&hc.rewrite, &hc.certificate)?;

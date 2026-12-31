@@ -457,6 +457,18 @@ pub fn partial_center_one_with_data(
     build_partial_center_rewrite(pre, &chosen, &alphas, reserved_names)
 }
 
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn partial_center_alpha_to_rational_gate(alpha: f64) -> (u64, u64) {
+    if !alpha.is_finite() || alpha < 0.0 {
+        (0, 0)
+    } else if alpha > 1.0 {
+        (2, 1)
+    } else {
+        const SCALE: u64 = 1_000_000;
+        ((alpha * 1_000_000.0_f64).round() as u64, SCALE)
+    }
+}
+
 /// Attempts Pass 5 continuous partial centering on one surviving hierarchical Gaussian variable
 /// in `pre` using explicit centering exponents `alphas` (length 1 for uniform scalar `alpha`,
 /// or length `G` for per-group `alpha_g`, all finite in `[0.0, 1.0]`).
@@ -470,9 +482,16 @@ pub fn partial_center_one_with_alphas(
     alphas: &[f64],
 ) -> Result<Option<PartialCenterRewrite>, CertError> {
     if alphas.is_empty()
-        || !alphas
-            .iter()
-            .all(|a| a.is_finite() && (0.0..=1.0).contains(a))
+        || !alphas.iter().all(|&a| {
+            let (alpha_num, alpha_den) = partial_center_alpha_to_rational_gate(a);
+            check_partial_centering_production_gate(&numenomics_cert::PartialCenteringInput {
+                alpha_num,
+                alpha_den,
+                gaussian_parent: true,
+                scale_positive: true,
+                support_bounds_ref_var: false,
+            })
+        })
     {
         return Err(CertError::InvalidPartialCenter(
             "partial-centering alphas must be non-empty, finite, and in [0, 1]".into(),
@@ -741,17 +760,27 @@ fn select_non_center_candidate(
             continue;
         }
         let plate_dim = var.ty.dims[0];
-        let Some((prior_factor, raw_loc, raw_scale)) = find_prior_normal(pre, var.id, plate_dim)
-        else {
+        let prior_match = find_prior_normal(pre, var.id, plate_dim);
+        let gaussian_parent = prior_match.is_some();
+        let support_bounds_ref_var = support_bounds_use_var(pre, var.id);
+        let scale_positive =
+            prior_match.is_some_and(|(_, _, raw_scale)| is_positive_expr(pre, raw_scale));
+        if !check_partial_centering_production_gate(&numenomics_cert::PartialCenteringInput {
+            alpha_num: 1,
+            alpha_den: 1,
+            gaussian_parent,
+            scale_positive,
+            support_bounds_ref_var,
+        }) {
+            continue;
+        }
+        let Some((prior_factor, raw_loc, raw_scale)) = prior_match else {
             continue;
         };
         if expr_uses_var(pre, raw_loc, var.id)
             || expr_uses_var(pre, raw_scale, var.id)
-            || support_bounds_use_var(pre, var.id)
+            || !expr_depends_on_state_var(pre, raw_scale)
         {
-            continue;
-        }
-        if !is_positive_expr(pre, raw_scale) || !expr_depends_on_state_var(pre, raw_scale) {
             continue;
         }
         if !can_vectorize_plate_expr(pre, raw_loc, plate_dim)
@@ -798,6 +827,24 @@ fn build_partial_center_rewrite(
     let plate_dim = chosen.plate_dim;
     let raw_loc = chosen.raw_loc;
     let raw_scale = chosen.raw_scale;
+
+    let gaussian_parent = find_prior_normal(pre, var.id, plate_dim).is_some();
+    let scale_positive = is_positive_expr(pre, raw_scale);
+    let support_bounds_ref_var = support_bounds_use_var(pre, var.id);
+    if alphas.is_empty()
+        || !alphas.iter().all(|&a| {
+            let (alpha_num, alpha_den) = partial_center_alpha_to_rational_gate(a);
+            check_partial_centering_production_gate(&numenomics_cert::PartialCenteringInput {
+                alpha_num,
+                alpha_den,
+                gaussian_parent,
+                scale_positive,
+                support_bounds_ref_var,
+            })
+        })
+    {
+        return Ok(None);
+    }
 
     let next_var_id = VarId(
         pre.state_vars

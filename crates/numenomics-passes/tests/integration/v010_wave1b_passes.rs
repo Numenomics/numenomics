@@ -1213,7 +1213,9 @@ model rowdot_reg[N, P](X: real[N, P], y: real[N]) {
 
 #[test]
 fn default_on_helmert_and_kronecker_r1_valid_models_and_tiny_ell_succeed() {
-    // 1. Dynamic group dimension G = 1 with default Helmert collapse!
+    // 1. Dynamic & static group dimensions G = 1 and G = 0 decline Helmert collapse cleanly
+    //    when group count is known (`n_groups >= 2`, aligned with `pudding@8c71b251`
+    //    `DiffRef.checkHelmertCollapse`), while still compiling, binding, and evaluating cleanly!
     let g1_src = r#"
 module test.r1_g1
 
@@ -1229,45 +1231,104 @@ model hier_g1[G, N](group: index[G][N], y: int[N]) {
 }
 "#;
     let g1_model = parse_model(g1_src, "hier_g1");
-    let g1_plan = compile_plan(&g1_model, CompileOptions::default()).expect("compile G=1");
-    assert_eq!(g1_plan.helmert_collapses.len(), 1);
     let g1_bound = BoundData::new()
         .with_dim("G", 1)
         .with_dim("N", 4)
         .with_indices("group", &[0, 0, 0, 0])
         .with_ints("y", vec![1, 0, 1, 1]);
-    let g1_post = ReducedPosterior::bind(g1_plan, &g1_bound).expect("bind G=1 Helmert");
-    assert_eq!(g1_post.layout().total_dim, 2); // [mu_eff, log_sigma] (0-dim ZeroSum!)
-    let (lp_g1, g_g1) = eval_val_grad(&g1_post, &[0.3, -0.2]);
-    assert!(lp_g1.is_finite() && g_g1.iter().all(|v| v.is_finite()));
-    let draw_g1 = g1_post.reconstruct(&[0.3, -0.2], 7).expect("recon G=1");
-    assert!(((draw_g1.values["mu"][0] + draw_g1.values["u"][0]) - 0.3).abs() < 1e-13);
+    let g1_data_plan = compile_plan_with_data(&g1_model, CompileOptions::default(), &g1_bound)
+        .expect("compile_plan_with_data G=1");
+    assert!(
+        g1_data_plan.helmert_collapses.is_empty(),
+        "G=1 with data MUST decline Helmert collapse (`n_groups >= 2`)"
+    );
+    assert!(
+        g1_data_plan
+            .decisions
+            .iter()
+            .any(|d| d.rule.0 == RULE_HELMERT_COLLAPSE
+                && d.status == numenomics_model::DecisionStatus::Refused
+                && d.reason.contains("group dimension size 1 < 2")),
+        "expected GroupDimTooSmall decision for G=1, got {:?}",
+        g1_data_plan.decisions
+    );
+    let g1_data_post =
+        ReducedPosterior::bind(g1_data_plan, &g1_bound).expect("bind G=1 without Helmert");
+    assert_eq!(g1_data_post.layout().total_dim, 3); // [mu, log_sigma, u_0]
+    let (lp_g1_data, grad_g1_data) = eval_val_grad(&g1_data_post, &[0.3, -0.2, 0.1]);
+    assert!(lp_g1_data.is_finite() && grad_g1_data.iter().all(|v| v.is_finite()));
 
-    // 1b. [P3 #1] Dynamic group dimension G = 0, N = 0 (empty data) with default Helmert collapse!
+    // Static G = 1 also declines Helmert collapse at compile time (even without `--data`)!
+    let static_g1_src = r#"
+module test.r1_static_g1
+
+model hier_static_g1[G = 1, N](group: index[G][N], y: int[N]) {
+    mu: real ~ normal(0.0, 5.0)
+    sigma: positive ~ half_normal(1.5)
+    plate g in G {
+        u[g]: real ~ normal(0.0, sigma)
+    }
+    plate i in N {
+        observe y[i] ~ bernoulli_logit(mu + u[group[i]])
+    }
+}
+"#;
+    let static_g1_model = parse_model(static_g1_src, "hier_static_g1");
+    let static_g1_plan =
+        compile_plan(&static_g1_model, CompileOptions::default()).expect("compile static G=1");
+    assert!(
+        static_g1_plan.helmert_collapses.is_empty(),
+        "static G=1 MUST decline Helmert collapse matching DiffRef (`n_groups >= 2`)"
+    );
+    assert!(
+        static_g1_plan
+            .decisions
+            .iter()
+            .any(|d| d.rule.0 == RULE_HELMERT_COLLAPSE
+                && d.status == numenomics_model::DecisionStatus::Refused
+                && d.reason.contains("group dimension size 1 < 2")),
+        "expected GroupDimTooSmall decision for static G=1"
+    );
+    let static_g1_bound = BoundData::new()
+        .with_dim("N", 4)
+        .with_indices("group", &[0, 0, 0, 0])
+        .with_ints("y", vec![1, 0, 1, 1]);
+    let static_g1_post =
+        ReducedPosterior::bind(static_g1_plan, &static_g1_bound).expect("bind static G=1");
+    let (lp_sg1, grad_sg1) = eval_val_grad(&static_g1_post, &[0.3, -0.2, 0.1]);
+    assert!(lp_sg1.is_finite() && grad_sg1.iter().all(|v| v.is_finite()));
+
+    // 1b. [P3 #1] Dynamic group dimension G = 0, N = 0 (empty data): declines Helmert under
+    //     `compile_plan_with_data` AND binds safely with exact parity against raw baseline!
     let g0_bound = BoundData::new()
         .with_dim("G", 0)
         .with_dim("N", 0)
         .with_indices("group", &[])
         .with_ints("y", Vec::new());
-    let g0_hc_plan = compile_plan(&g1_model, CompileOptions::default()).expect("compile G=0");
+    let g0_hc_plan = compile_plan_with_data(&g1_model, CompileOptions::default(), &g0_bound)
+        .expect("compile_plan_with_data G=0");
+    assert!(
+        g0_hc_plan.helmert_collapses.is_empty(),
+        "G=0 with data MUST decline Helmert collapse (`n_groups >= 2`)"
+    );
     let g0_raw_plan = compile_plan(
         &g1_model,
         CompileOptions::default().with_helmert_collapse(false),
     )
     .expect("compile G=0 raw");
-    let g0_hc_post = ReducedPosterior::bind(g0_hc_plan, &g0_bound).expect("bind G=0 Helmert");
+    let g0_hc_post = ReducedPosterior::bind(g0_hc_plan, &g0_bound).expect("bind G=0");
     let g0_raw_post = ReducedPosterior::bind(g0_raw_plan, &g0_bound).expect("bind G=0 raw");
     assert_eq!(g0_hc_post.layout().total_dim, 2);
     let (lp_g0_hc, g_g0_hc) = eval_val_grad(&g0_hc_post, &[0.3, -0.2]);
     let (lp_g0_raw, g_g0_raw) = eval_val_grad(&g0_raw_post, &[0.3, -0.2]);
     assert!(
         (lp_g0_hc - lp_g0_raw).abs() < 1e-13,
-        "G=0 Helmert logp mismatch: hc={lp_g0_hc} raw={lp_g0_raw}"
+        "G=0 logp mismatch: hc={lp_g0_hc} raw={lp_g0_raw}"
     );
     for k in 0..2 {
         assert!(
             (g_g0_hc[k] - g_g0_raw[k]).abs() < 1e-13,
-            "G=0 Helmert grad[{k}] mismatch: hc={} raw={}",
+            "G=0 grad[{k}] mismatch: hc={} raw={}",
             g_g0_hc[k],
             g_g0_raw[k]
         );
@@ -2261,5 +2322,193 @@ model ode_hier[N, P, seq Time, seq State = 1](
         declined_hier,
         "expected ThinQrDeclineReason::HierarchicalPrior decision for ODE-captured tau, got: {:?}",
         ode_plan.decisions
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn shared_v010_production_gates_agree_with_real_pass_admission_and_decline() {
+    use numenomics_cert::{
+        ConjugateCollapseInput, ConjugatePair, GpKernelKind, HelmertCollapseInput,
+        KroneckerGpInput, PartialCenteringInput, ThinQrInput,
+    };
+    use numenomics_passes::{
+        check_conjugate_collapse_production_gate, check_helmert_collapse_production_gate,
+        check_kronecker_gp_production_gate, check_partial_centering_production_gate,
+        check_thin_qr_production_gate,
+    };
+
+    // 1. Helmert G=1 parity: both production pass and shared DiffRef gate decline G=1,
+    //    and both admit G=2.
+    let helmert_g1_gate = check_helmert_collapse_production_gate(&HelmertCollapseInput {
+        n_groups: 1,
+        gaussian_intercept_prior: true,
+        gaussian_group_prior: true,
+        additive_with_intercept: true,
+        isolated_from_other_factors: true,
+        support_bounds_ref_group: false,
+    });
+    assert!(!helmert_g1_gate.admitted);
+    assert_eq!(helmert_g1_gate.reduced_dim, 1);
+
+    let helmert_g2_gate = check_helmert_collapse_production_gate(&HelmertCollapseInput {
+        n_groups: 2,
+        gaussian_intercept_prior: true,
+        gaussian_group_prior: true,
+        additive_with_intercept: true,
+        isolated_from_other_factors: true,
+        support_bounds_ref_group: false,
+    });
+    assert!(helmert_g2_gate.admitted);
+    assert_eq!(helmert_g2_gate.reduced_dim, 1);
+
+    let h_g1_model = parse_model(
+        r#"
+module test.gate_helmert_g1
+model gate_helmert_g1[G = 1, N](group: index[G][N], y: int[N]) {
+    mu: real ~ normal(0.0, 2.0)
+    sigma: positive ~ half_normal(1.0)
+    plate g in G { u[g]: real ~ normal(0.0, sigma) }
+    plate i in N { observe y[i] ~ bernoulli_logit(mu + u[group[i]]) }
+}
+"#,
+        "gate_helmert_g1",
+    );
+    let h_g2_model = parse_model(
+        r#"
+module test.gate_helmert_g2
+model gate_helmert_g2[G = 2, N](group: index[G][N], y: int[N]) {
+    mu: real ~ normal(0.0, 2.0)
+    sigma: positive ~ half_normal(1.0)
+    plate g in G { u[g]: real ~ normal(0.0, sigma) }
+    plate i in N { observe y[i] ~ bernoulli_logit(mu + u[group[i]]) }
+}
+"#,
+        "gate_helmert_g2",
+    );
+    assert!(
+        compile_plan(&h_g1_model, CompileOptions::default())
+            .expect("g1")
+            .helmert_collapses
+            .is_empty()
+    );
+    assert_eq!(
+        compile_plan(&h_g2_model, CompileOptions::default())
+            .expect("g2")
+            .helmert_collapses
+            .len(),
+        1
+    );
+
+    // 2. Conjugate collapse: modified observation declines in both production and shared gate.
+    let conj_mod_gate = check_conjugate_collapse_production_gate(&ConjugateCollapseInput {
+        pair: ConjugatePair::GammaPoisson,
+        group_count: 1,
+        latent_dim: 1,
+        has_factor_modifiers: true,
+        isolated_fiber: true,
+        hyperparams_positive: true,
+        obs_in_domain: true,
+        support_bounds_ref_latent: false,
+    });
+    assert!(!conj_mod_gate.admitted);
+    let conj_mod_model = parse_model(
+        r#"
+module test.gate_conj_mod
+model gate_conj_mod(y: int) {
+    a: positive ~ gamma(2.0, 1.0)
+    b: positive ~ gamma(2.0, 1.0)
+    lam: positive ~ gamma(a, b)
+    observe y ~ poisson(lam) | weight(2.0)
+}
+"#,
+        "gate_conj_mod",
+    );
+    assert!(
+        compile_plan(&conj_mod_model, CompileOptions::default())
+            .expect("conj_mod")
+            .conjugate_eliminations
+            .is_empty()
+    );
+
+    // 3. Partial centering: out-of-range alpha rejected by both shared gate and production pass.
+    assert!(!check_partial_centering_production_gate(
+        &PartialCenteringInput {
+            alpha_num: 2,
+            alpha_den: 1,
+            gaussian_parent: true,
+            scale_positive: true,
+            support_bounds_ref_var: false,
+        }
+    ));
+    let pc_model = parse_model(
+        r#"
+module test.gate_pc
+model gate_pc[G = 3](y: real[G]) {
+    mu: real ~ normal(0.0, 2.0)
+    tau: positive ~ half_normal(1.0)
+    plate g in G {
+        theta[g]: real ~ normal(mu, tau)
+        observe y[g] ~ normal(theta[g], 1.0)
+    }
+}
+"#,
+        "gate_pc",
+    );
+    let pc_pre = pc_model.to_constrained_density();
+    assert!(partial_center_one_with_alphas(&pc_pre, &[], &[], &[1.5]).is_err());
+    assert!(partial_center_one_with_alphas(&pc_pre, &[], &[], &[-0.1]).is_err());
+    assert!(
+        partial_center_one_with_alphas(&pc_pre, &[], &[], &[0.5])
+            .expect("alpha=0.5")
+            .is_some()
+    );
+
+    // 4. Thin-QR: rank-deficient & N < P designs rejected by both shared gate and production pass.
+    assert!(!check_thin_qr_production_gate(&ThinQrInput {
+        n_obs: 1,
+        n_pred: 1,
+        data_only_design: true,
+        r_nonsingular: true,
+        linear_predictor_only: true,
+        scaled_stan_qr: true,
+    }));
+    assert!(stan_scaled_thin_qr(&[1.0], 1, 1, ThinQrConfig::default()).is_err());
+
+    // 5. Kronecker GP: Periodic kernel with non-positive period rejected by both shared gate & pass.
+    assert!(!check_kronecker_gp_production_gate(&KroneckerGpInput {
+        n1: 3,
+        n2: 3,
+        total_obs: 9,
+        kernel1: GpKernelKind::Periodic,
+        kernel2: GpKernelKind::Rbf,
+        hyperparams_positive: true,
+        noise_positive: true,
+        period_positive1: false,
+        period_positive2: true,
+    }));
+    let kron_bad_period = parse_model(
+        r#"
+module test.gate_kron_period
+model gate_kron_period[N1 = 3, N2 = 3](x1: real[N1], x2: real[N2], y: real[N1, N2]) {
+    alpha: positive ~ half_normal(1.0)
+    ell: positive ~ half_normal(1.0)
+    period_raw: real ~ normal(0.0, 1.0)
+    sigma: positive ~ half_normal(1.0)
+    f: real[N1, N2] ~ mv_normal(0.0, kron(periodic(x1, alpha, ell, period_raw), rbf(x2, alpha, ell)))
+    plate i in N1 {
+        plate j in N2 {
+            observe y[i, j] ~ normal(f[i, j], sigma)
+        }
+    }
+}
+"#,
+        "gate_kron_period",
+    );
+    assert!(
+        compile_plan(&kron_bad_period, CompileOptions::default())
+            .expect("kron_bad_period")
+            .kronecker_gp_eliminations
+            .is_empty()
     );
 }
