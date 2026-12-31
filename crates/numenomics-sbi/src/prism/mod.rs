@@ -22,6 +22,7 @@ pub mod joint_deepsets;
 pub mod joint_dense;
 pub mod local_kde;
 pub mod maf_rqs;
+pub mod model_comparison;
 pub mod portfolio;
 pub mod support;
 
@@ -41,6 +42,9 @@ pub use joint_deepsets::{CountAwareDeepSets, JointSetMafRqs, JointSetMafRqsConfi
 pub use joint_dense::{DenseEmbeddingNet, JointDenseMafRqs, JointDenseMafRqsConfig};
 pub use local_kde::{LocalBankKde, LocalKdeQuery};
 pub use maf_rqs::{MAF_RQS_MAX_AUTO_DIM, MaskedAutoregressiveRqs, MaskedAutoregressiveRqsConfig};
+pub use model_comparison::{
+    ModelComparisonConfig, ModelComparisonPrediction, ModelComparisonVerdict, PrismModelComparison,
+};
 pub use portfolio::{
     ConditionedPrism, PriorShiftDraws, Prism, PrismArtifact, PrismCalibrationSummary, PrismConfig,
     PrismMember, PrismPortfolioSummary, prior_shift_resample_from_log_ratios,
