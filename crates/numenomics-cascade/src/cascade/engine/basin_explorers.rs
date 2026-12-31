@@ -56,9 +56,9 @@ use super::adaptive_walnuts::{
     CascadeTargetEval, clamp_relative_scales, fit_structured_metric, mix,
 };
 use super::basin_evidence::{
-    Chain, LogMass, MAX_REFERENCE_DOF, align_chains, assign_chains, centre, draws_to_weigh,
-    group_chains, keeps_basin, log_mass, log_mass_frozen_t_pilot, needs_draws, negligible,
-    settled_from,
+    CONNECTED_DROP_NATS, Chain, LogMass, MAX_REFERENCE_DOF, align_chains, assign_chains, centre,
+    draws_to_weigh, group_chains, is_calibrated_mass, keeps_basin, log_mass,
+    log_mass_frozen_t_pilot, needs_draws, negligible, path_height, settled_from,
 };
 use super::coordinate_symmetry::{CoordinateSymmetry, SignedPermutation};
 use super::pair_search::pair_search;
@@ -98,6 +98,13 @@ const MAX_FURTHER_ROUNDS: usize = 2;
 const EXPLORERS_PER_BASIN: usize = 2;
 /// Transitions after a change of metric that are not kept as draws.
 const SETTLE_STEPS: usize = 20;
+/// Pre-evaluation grouping prefix carved from a newly forked explorer in Rounds 1+.
+const FORK_GROUP_PREFIX_STEPS: usize = 14;
+/// Minimum moves/draws required to carve a pre-evaluation grouping prefix.
+const MIN_GROUP_PREFIX_MOVES: usize = 4;
+/// Maximum per-dimension squared whitened distance `||L⁻¹(c - μ)||² / d` permitted between an
+/// explorer's pre-evaluation centre and a Phase-0 scout pilot reference.
+const MAX_PILOT_WHITENED_DIST_SQ_PER_DIM: f64 = 16.0;
 /// Transitions per window, no more than a chain's history holds.
 const WINDOW_STEPS: usize = 128;
 
@@ -369,6 +376,35 @@ impl ScoutPilotRef {
         self.mean = new_mean;
         self.chol = permuted_cov;
         true
+    }
+
+    /// Compute `||L⁻¹(c - μ)||² / d`, failing closed (`None`) if dimensions mismatch, `L` is
+    /// absent/singular/non-positive on the diagonal, or any entry is non-finite.
+    #[allow(clippy::cast_precision_loss)]
+    fn whitened_dist_sq_per_dim(&self, c: &[f64]) -> Option<f64> {
+        let d = c.len();
+        if d == 0 || self.mean.len() != d || self.chol.len() != d * d {
+            return None;
+        }
+        if !c.iter().all(|v| v.is_finite())
+            || !self.mean.iter().all(|v| v.is_finite())
+            || !self.chol.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        for i in 0..d {
+            let diag = self.chol[i * d + i];
+            if !(diag.is_finite() && diag > 0.0) {
+                return None;
+            }
+        }
+        let mut z: Vec<f64> = c.iter().zip(&self.mean).map(|(a, b)| a - b).collect();
+        crate::linalg::solve_lower(&self.chol, d, &mut z);
+        if !z.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let dist_sq_per_dim = numenomics_core::simd::dot(&z, &z) / (d as f64);
+        dist_sq_per_dim.is_finite().then_some(dist_sq_per_dim)
     }
 }
 
@@ -817,40 +853,188 @@ impl<T: Target + Sync> Tournament<'_, T> {
         }
     }
 
-    /// Select the nearest frozen Phase-0 scout Student-`t` reference for a single-explorer basin,
-    /// applying exact linear equivariance (`P L Lᵀ Pᵀ`) under that explorer's cumulative alignment
-    /// moves. Fails closed (`None` -> `upper = f64::INFINITY`) with zero diagonal fallback if the
-    /// transformed Cholesky fails numerically.
+    /// Verify that a Phase-0 `pilot` lies in the same basin as `c` (an explorer's strictly
+    /// pre-evaluation `centre(&group_draws)`): requires BOTH a finite whitened squared distance
+    /// `||L⁻¹(c - μ)||² / d <= 16.0` AND no log-density barrier dropping more than
+    /// [`CONNECTED_DROP_NATS`] below `min(lp(c), lp(μ))` along the straight segment from `c` to
+    /// `μ`.
+    fn pilot_in_same_basin(
+        c: &[f64],
+        lp_c: f64,
+        pilot: &ScoutPilotRef,
+        mut log_density: impl FnMut(&[f64]) -> f64,
+    ) -> bool {
+        if !lp_c.is_finite() {
+            return false;
+        }
+        let Some(dist) = pilot.whitened_dist_sq_per_dim(c) else {
+            return false;
+        };
+        if dist > MAX_PILOT_WHITENED_DIST_SQ_PER_DIM {
+            return false;
+        }
+        let lp_p = log_density(&pilot.mean);
+        if !lp_p.is_finite() {
+            return false;
+        }
+        let floor = lp_c.min(lp_p) - CONNECTED_DROP_NATS;
+        path_height(c, &pilot.mean, floor, &mut log_density).is_some()
+    }
+
+    /// Select the nearest compatible frozen Phase-0 scout Student-`t` reference for a
+    /// single-explorer basin, applying exact linear equivariance (`P L Lᵀ Pᵀ`) under that
+    /// explorer's cumulative alignment moves. Fails closed (`None` -> uncertified or unweighed)
+    /// if the transformed Cholesky fails numerically, if the whitened squared distance exceeds
+    /// [`MAX_PILOT_WHITENED_DIST_SQ_PER_DIM`], or if a log-density barrier separates the explorer's
+    /// pre-evaluation centre from the pilot centre (including `Bound` explorers that migrated away
+    /// from their initial pilot).
     /// Returns `(pilot, n_pilot_choices)` for exact Bonferroni union bounding across `scout_pilots`.
-    fn match_scout_pilot(&self, explorer: &Explorer) -> Option<(ScoutPilotRef, usize)> {
+    fn match_scout_pilot_with(
+        &self,
+        explorer: &Explorer,
+        mut log_density: impl FnMut(&[f64]) -> f64,
+    ) -> Option<(ScoutPilotRef, usize)> {
+        if explorer.group_draws.is_empty() {
+            return None;
+        }
+        let c = centre(&explorer.group_draws);
         match &explorer.scout_pilot {
-            PilotBinding::Bound(pilot) => return Some((pilot.clone(), 1)),
+            PilotBinding::Bound(pilot) => {
+                // Cheap pre-filter before touching `log_density`.
+                if pilot
+                    .whitened_dist_sq_per_dim(&c)
+                    .is_none_or(|d| d > MAX_PILOT_WHITENED_DIST_SQ_PER_DIM)
+                {
+                    return None;
+                }
+                let lp_c = log_density(&c);
+                return Self::pilot_in_same_basin(&c, lp_c, pilot, &mut log_density)
+                    .then(|| (pilot.clone(), 1));
+            }
             PilotBinding::FailedAlignment => return None,
             PilotBinding::Unbound => {}
         }
         if self.scout_pilots.is_empty() {
             return None;
         }
-        let c = centre(&explorer.group_draws);
-        let mut best_idx: Option<(f64, usize)> = None;
-        for (idx, base) in self.scout_pilots.iter().enumerate() {
-            let mut mean = base.mean.clone();
+        let mut candidates: Vec<(f64, ScoutPilotRef)> = Vec::new();
+        for base in &self.scout_pilots {
+            let mut candidate = base.clone();
+            let mut aligned = true;
             for g in &explorer.align_moves {
-                mean = g.apply(&mean);
+                if !candidate.apply_symmetry(g) {
+                    aligned = false;
+                    break;
+                }
             }
-            let dist_sq: f64 = c.iter().zip(&mean).map(|(a, b)| (a - b) * (a - b)).sum();
-            if dist_sq.is_finite() && best_idx.as_ref().is_none_or(|(d, _)| dist_sq < *d) {
-                best_idx = Some((dist_sq, idx));
+            if !aligned {
+                continue;
+            }
+            if let Some(dist) = candidate.whitened_dist_sq_per_dim(&c)
+                && dist <= MAX_PILOT_WHITENED_DIST_SQ_PER_DIM
+            {
+                candidates.push((dist, candidate));
             }
         }
-        let (_, idx) = best_idx?;
-        let mut candidate = self.scout_pilots[idx].clone();
-        for g in &explorer.align_moves {
-            if !candidate.apply_symmetry(g) {
-                return None;
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_by(|(da, _), (db, _)| da.total_cmp(db));
+        let lp_c = log_density(&c);
+        if !lp_c.is_finite() {
+            return None;
+        }
+        for (_, candidate) in candidates {
+            if Self::pilot_in_same_basin(&c, lp_c, &candidate, &mut log_density) {
+                return Some((candidate, self.scout_pilots.len()));
             }
         }
-        Some((candidate, self.scout_pilots.len()))
+        None
+    }
+
+    #[cfg(test)]
+    fn match_scout_pilot(&self, explorer: &Explorer) -> Option<(ScoutPilotRef, usize)> {
+        let guard = self.guard();
+        let matched = self.match_scout_pilot_with(explorer, |x| guard.log_density(x));
+        (!guard.exhausted()).then_some(matched).flatten()
+    }
+
+    /// Fork an independent explorer inside `parent`'s basin for Rounds 1+, initialized from an
+    /// earlier pre-evaluation draw of `parent` plus a fresh metric-scaled perturbation, so a
+    /// surviving singleton basin obtains cross-chain split cross-fitting (`log_mass`) instead of
+    /// relying on a single Phase-0 pilot or remaining uncertified (`upper = +inf`).
+    ///
+    /// Sets `starts = 0` (not an independent dispersed start for Good-Turing) and leaves
+    /// `group_draws` empty so the caller carves a fresh strictly pre-evaluation grouping prefix
+    /// from the forked explorer's post-settling draws before `weigh`.
+    #[allow(clippy::cast_possible_truncation)]
+    fn fork_explorer(
+        &self,
+        parent: &Explorer,
+        fork_lane: u64,
+        round: u64,
+        metric: &LowRankDiagMetric,
+    ) -> Option<Explorer> {
+        if self.spent() {
+            return None;
+        }
+        let d = self.target.dim();
+        let anchor = parent
+            .group_draws
+            .last()
+            .or_else(|| parent.draws.last())
+            .map_or(parent.state.theta.as_slice(), Vec::as_slice);
+        if anchor.len() != d || !anchor.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let mut rng = sampling::stream(
+            self.seed,
+            PhaseDomain::Pilot,
+            20_000 + fork_lane,
+            StreamTag::Island,
+            round,
+        );
+        let mut z = vec![0.0_f64; d];
+        rng.fill_normal_f64(&mut z);
+        let mut jitter = vec![0.0_f64; d];
+        metric.apply_whiten_forward(&z, &mut jitter);
+        let position: Vec<f64> = anchor
+            .iter()
+            .zip(&jitter)
+            .map(|(&a, &j)| a + 0.12 * j)
+            .collect();
+        let guard = self.guard();
+        let mut eval = CascadeTargetEval::new(&guard, None, &[]);
+        let state = init_pooled_chain_with_metric(
+            &mut eval,
+            d,
+            fork_lane as u32,
+            mix(self.seed, 570 + round, fork_lane),
+            &self.nuts,
+            &[&position, anchor],
+            metric,
+        )
+        .ok()?;
+        if guard.exhausted() {
+            return None;
+        }
+        Some(Explorer {
+            lane: fork_lane,
+            state,
+            inv_mass: metric.inv_mass_diag().to_vec(),
+            log_det_inv_mass: metric.log_det_inv_mass(),
+            group_draws: Vec::new(),
+            group_levels: Vec::new(),
+            draws: Vec::new(),
+            grads: Vec::new(),
+            levels: Vec::new(),
+            cuts: 0,
+            starts: 0,
+            scout_pilot: PilotBinding::Unbound,
+            align_moves: parent.align_moves.clone(),
+            eval_batch_id: 0,
+            cached_mass: None,
+        })
     }
 
     /// Group explorers by basin using strictly pre-evaluation `group_draws` and weigh each basin
@@ -976,7 +1160,8 @@ impl<T: Target + Sync> Tournament<'_, T> {
                     round,
                 );
                 let mut mass = if chains.len() == 1
-                    && let Some((pilot, n_choices)) = self.match_scout_pilot(&explorers[members[0]])
+                    && let Some((pilot, n_choices)) = self
+                        .match_scout_pilot_with(&explorers[members[0]], |x| guard.log_density(x))
                 {
                     // Single explorer: weigh against a prior-phase frozen Phase-0 scout
                     // Student-t reference (`pilotFrozen_from_prod_evalue`) with an exact
@@ -1351,6 +1536,7 @@ pub(super) fn explore_basins<T: Target + Sync>(
     // Dispersed starts that ended in each basin that was dropped.
     let mut dropped: Vec<usize> = Vec::new();
     let mut last_complete: Option<BasinStarts> = None;
+    let mut next_lane: u64 = (N_DISPERSED + scouted.len()) as u64;
 
     for round in 1..=MAX_FURTHER_ROUNDS + 1 {
         let masses: Vec<Option<LogMass>> = basins.iter().map(|b| b.mass).collect();
@@ -1415,15 +1601,35 @@ pub(super) fn explore_basins<T: Target + Sync>(
             for e in &mut members {
                 e.promote_draws_to_group_prefix();
             }
+            // Fork a 2nd independent explorer in surviving singleton basins so cross-chain
+            // split cross-fitting (`log_mass`) replaces fragile single-pilot or uncertified
+            // single-chain weighing while respecting the evaluation budget.
+            if members.len() == 1 && !run.spent() {
+                let fork_lane = next_lane;
+                next_lane += 1;
+                if let Some(forked) =
+                    run.fork_explorer(&members[0], fork_lane, round as u64, &metric)
+                {
+                    members.push(forked);
+                }
+            }
             let wanted = draws_to_weigh(d, members.len()) << (round - 1);
             let steps = wanted.div_ceil(members.len());
-            jobs.extend(members.into_iter().map(|e| (e, metric.clone(), steps)));
+            jobs.extend(members.into_iter().map(|e| {
+                let extra = if e.group_draws.is_empty() {
+                    FORK_GROUP_PREFIX_STEPS
+                } else {
+                    0
+                };
+                (e, metric.clone(), steps + extra)
+            }));
         }
-        let extend = |lane: usize, job: &mut (Explorer, LowRankDiagMetric, usize)| {
+        let extend = |_idx: usize, job: &mut (Explorer, LowRankDiagMetric, usize)| {
             let (explorer, metric, steps) = job;
+            let lane = explorer.lane;
             run.explore(
                 explorer,
-                lane as u64,
+                lane,
                 round as u64,
                 metric.clone(),
                 SETTLE_STEPS,
@@ -1442,7 +1648,25 @@ pub(super) fn explore_basins<T: Target + Sync>(
             return (last_complete, report);
         }
         let mut refreshed: Vec<Explorer> = jobs.into_iter().map(|(e, _, _)| e).collect();
-        refreshed.retain(|e| !e.draws.is_empty());
+        // Carve a strictly pre-evaluation grouping prefix for any newly forked explorer before
+        // burn-in trimming and weighing so `group_draws` and `draws` remain memory-disjoint.
+        for e in &mut refreshed {
+            if e.group_draws.is_empty()
+                && e.draws.len() >= 2 * MIN_GROUP_PREFIX_MOVES
+                && e.draws.len() == e.levels.len()
+            {
+                let prefix_len =
+                    (e.draws.len() / 2).clamp(MIN_GROUP_PREFIX_MOVES, FORK_GROUP_PREFIX_STEPS);
+                let eval_draws = e.draws.split_off(prefix_len);
+                let eval_levels = e.levels.split_off(prefix_len);
+                if e.grads.len() == prefix_len + eval_draws.len() {
+                    e.grads = e.grads.split_off(prefix_len);
+                }
+                e.group_draws = std::mem::replace(&mut e.draws, eval_draws);
+                e.group_levels = std::mem::replace(&mut e.levels, eval_levels);
+            }
+        }
+        refreshed.retain(|e| !e.draws.is_empty() && !e.group_draws.is_empty());
         let explored = budget.used();
         // Only trim burn-in on newly refreshed explorers; unchanged `rest` explorers keep their
         // already-weighed draws untouched and reuse their cached `LogMass`.
@@ -1493,7 +1717,11 @@ fn starts<T: Target + Sync>(
 ) -> (Option<BasinStarts>, usize) {
     let assigned = if basins.len() == 1 {
         vec![0; n_chains]
-    } else if cut_short && basins.iter().any(|b| b.mass.is_none()) {
+    } else if cut_short
+        && basins
+            .iter()
+            .any(|b| !b.mass.is_some_and(is_calibrated_mass))
+    {
         // The basins that most explorers ended in come first, if there are too few chains.
         let mut order: Vec<usize> = (0..basins.len()).collect();
         order.sort_by_key(|&g| std::cmp::Reverse(basins[g].members.len()));
@@ -2713,5 +2941,214 @@ mod tests {
             empty_starts.is_none(),
             "starts must return None without panicking when all draw buffers are empty"
         );
+    }
+
+    /// Regression test for `#397` Part 2: `match_scout_pilot` MUST fail closed (`None`) unless
+    /// BOTH `||L⁻¹(c - μ)||² / d <= 16.0` AND no log-density barrier separates the explorer's
+    /// pre-evaluation centre from the pilot centre — for both `Unbound` dispersed explorers AND
+    /// `Bound` explorers that migrated away from their initial scout pilot.
+    #[test]
+    fn match_scout_pilot_enforces_whitened_distance_barrier_and_bound_migration() {
+        let d = 6;
+        let target = RidgeTrap {
+            d,
+            c: 4.0,
+            gap: 32.0,
+            distance: 14.0,
+        };
+        let [trap_scout, true_scout] = target.scouted();
+        let true_pilot = ScoutPilotRef {
+            mean: true_scout.mode.clone(),
+            chol: ScoutPilotRef::diag_chol(&vec![1.0; d]),
+        };
+        // A wide pilot centered at the true mode whose whitened distance reaches the trap
+        // (`||L⁻¹(c - μ)||² / d <= 16.0`) while STILL separated by a deep log-density barrier.
+        let wide_true_pilot = ScoutPilotRef {
+            mean: true_scout.mode.clone(),
+            chol: ScoutPilotRef::diag_chol(&vec![4.0; d]),
+        };
+        let budget = EvalBudget::new(u64::MAX);
+        let run_true_only = Tournament {
+            target: &target,
+            seed: 397,
+            budget: &budget,
+            window: WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            },
+            parallel: false,
+            nuts: NutsConfig::default(),
+            symmetry: None,
+            scout_pilots: vec![true_pilot.clone()],
+        };
+        let unit = LowRankDiagMetric::diagonal(&vec![1.0; d]);
+
+        // 1. Unbound explorer sitting in the `-32`-nat trap (14σ away from true mode):
+        //    MUST NOT bind to the true mode's pilot.
+        let mut trap_explorer = run_true_only
+            .start(
+                0,
+                trap_scout.mode.clone(),
+                false,
+                &unit,
+                false,
+                20,
+                8,
+                28,
+                None,
+            )
+            .expect("trap explorer");
+        assert!(
+            !target.in_round_basin(&centre(&trap_explorer.group_draws)),
+            "trap explorer unexpectedly left trap"
+        );
+        assert!(
+            run_true_only.match_scout_pilot(&trap_explorer).is_none(),
+            "Unbound trap explorer must reject distant true-mode pilot"
+        );
+
+        // 2. Wide pilot that satisfies `||L⁻¹(c - μ)||² / d <= 16.0` at the trap centre,
+        //    but is separated from the trap by a log-density barrier: MUST STILL be rejected.
+        let dist_wide = wide_true_pilot
+            .whitened_dist_sq_per_dim(&centre(&trap_explorer.group_draws))
+            .expect("finite whitened dist");
+        assert!(
+            dist_wide <= MAX_PILOT_WHITENED_DIST_SQ_PER_DIM,
+            "test setup requires wide pilot within whitened radius: {dist_wide}"
+        );
+        let run_wide_only = Tournament {
+            target: &target,
+            seed: 397,
+            budget: &budget,
+            window: WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            },
+            parallel: false,
+            nuts: NutsConfig::default(),
+            symmetry: None,
+            scout_pilots: vec![wide_true_pilot.clone()],
+        };
+        assert!(
+            run_wide_only.match_scout_pilot(&trap_explorer).is_none(),
+            "barrier-separated pilot must be rejected even within whitened radius"
+        );
+
+        // 3. `Bound` explorer that migrated away from its initial pilot (bound to `true_pilot`
+        //    or `wide_true_pilot` while sitting in the trap): MUST be rejected (no stale pilot).
+        trap_explorer.scout_pilot = PilotBinding::Bound(true_pilot.clone());
+        assert!(
+            run_true_only.match_scout_pilot(&trap_explorer).is_none(),
+            "Bound explorer that migrated away from its pilot must be rejected"
+        );
+        trap_explorer.scout_pilot = PilotBinding::Bound(wide_true_pilot);
+        assert!(
+            run_true_only.match_scout_pilot(&trap_explorer).is_none(),
+            "Bound explorer separated by a barrier from its pilot must be rejected"
+        );
+
+        // 4. Positive control: explorer genuinely in the true mode matches `true_pilot`.
+        let true_explorer = run_true_only
+            .start(
+                1,
+                true_scout.mode.clone(),
+                false,
+                &unit,
+                false,
+                20,
+                8,
+                28,
+                Some(true_pilot),
+            )
+            .expect("true explorer");
+        assert!(
+            target.in_round_basin(&centre(&true_explorer.group_draws)),
+            "true explorer unexpectedly left true mode"
+        );
+        assert!(
+            run_true_only.match_scout_pilot(&true_explorer).is_some(),
+            "same-basin Bound explorer must keep its valid scout pilot"
+        );
+    }
+
+    /// Regression test for `#397` Part 2: when a singleton explorer lands in a `-32`-nat trap
+    /// with ONLY the true mode scouted (zero scout pilot for the trap), Round 1+ MUST fork a
+    /// 2nd independent explorer in the singleton trap basin so cross-chain `log_mass` weighs and
+    /// drops the trap, routing all 4 production chains to the true mode.
+    #[test]
+    fn singleton_trap_forks_second_explorer_and_drops_trap_in_rounds() {
+        let target = RidgeTrap {
+            d: 6,
+            c: 4.0,
+            gap: 32.0,
+            distance: 14.0,
+        };
+        let [trap_scout, true_scout] = target.scouted();
+        let budget = EvalBudget::new(u64::MAX);
+        // Only the true mode is scouted (mirroring `friends_hmm_regime` where the trap was
+        // entered by a dispersed explorer with no matching scout pilot).
+        let (starts, report) = explore_basins(
+            &target,
+            1,
+            &[&true_scout],
+            1,
+            4,
+            &budget,
+            WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            },
+            false,
+            None,
+        );
+        let starts = starts.expect("starts");
+        assert_eq!(starts.positions.len(), 4);
+        for x in &starts.positions {
+            assert!(
+                target.in_round_basin(x),
+                "every chain must start in the heavy mode, not the -32 nat trap: {report}"
+            );
+        }
+
+        // Direct unit check on `fork_explorer`: produces a distinct lane, `starts == 0`
+        // (preserving Good-Turing), empty `group_draws`, and valid initialized state in the trap.
+        let run = Tournament {
+            target: &target,
+            seed: 1,
+            budget: &budget,
+            window: WarmupWindow {
+                stop: u64::MAX,
+                deadline: None,
+            },
+            parallel: false,
+            nuts: NutsConfig::default(),
+            symmetry: None,
+            scout_pilots: Vec::new(),
+        };
+        let unit = LowRankDiagMetric::diagonal(&vec![1.0; target.d]);
+        let parent = run
+            .start(
+                0,
+                trap_scout.mode.clone(),
+                false,
+                &unit,
+                false,
+                20,
+                8,
+                28,
+                None,
+            )
+            .expect("parent in trap");
+        let forked = run
+            .fork_explorer(&parent, 99, 1, &unit)
+            .expect("forked explorer");
+        assert_eq!(forked.lane, 99);
+        assert_eq!(
+            forked.starts, 0,
+            "forked explorer must not count as dispersed start"
+        );
+        assert_eq!(forked.group_draws.len(), 0);
+        assert!(matches!(forked.scout_pilot, PilotBinding::Unbound));
+        assert!(!target.in_round_basin(&forked.state.theta));
     }
 }
