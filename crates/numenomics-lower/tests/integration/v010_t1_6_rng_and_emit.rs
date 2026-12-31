@@ -490,4 +490,28 @@ model nb_huge_phi(y_nb: int, y_zinb: int, y_hnb: int) {
         (hn_pos_m - exp_pos_m).abs() < 0.05,
         "hnb huge-phi pos mean={hn_pos_m} vs {exp_pos_m}"
     );
+
+    // Astra R3 P1 regression: `mu = 1e-310, phi = 1e15` where `mu / phi` underflows to 0
+    // must keep `phi * q = mu / (1 + mu / phi)` non-zero and draw exact `1` for positive branch.
+    let src_underflow = r"
+model hnb_subnormal_mu(y_hnb: int) {
+    x ~ normal(0.0, 1.0)
+    observe y_hnb ~ hurdle_neg_binomial(0.01, 1e-310, 1e15)
+}
+";
+    let model_u = compile_source(src_underflow, &reg, Some("hnb_subnormal_mu")).expect("compile");
+    let data_u = DataEnv::new().with_ints("y_hnb", vec![1]);
+    let mut pos_count = 0usize;
+    for i in 0..200usize {
+        let draw = PriorPredictive
+            .sample(&model_u, &data_u, 31_000_000 + i as u64)
+            .unwrap_or_else(|e| panic!("subnormal-mu hurdle_nb draw {i} failed: {e}"));
+        let y = draw.y_sim["y_hnb"][0];
+        let is_one = y.to_bits() == 1.0_f64.to_bits();
+        assert!(y == 0.0 || is_one, "expected 0 or 1, got {y}");
+        if is_one {
+            pos_count += 1;
+        }
+    }
+    assert!(pos_count > 180, "expected ~99% ones, got {pos_count}/200");
 }

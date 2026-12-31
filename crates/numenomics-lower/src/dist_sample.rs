@@ -1359,12 +1359,14 @@ fn sample_zero_truncated_neg_binomial_2(
             "`hurdle_neg_binomial` zero-truncated rejection exceeded 100000 draws for mu={mu}, phi={phi}"
         )));
     }
-    // Overflow-free `q = mu / (mu + phi)`.
-    let q = if mu <= phi {
+    // Overflow- and underflow-free `q = mu / (mu + phi)` and `phi * q = mu * phi / (mu + phi)`.
+    let (q, phi_q) = if mu <= phi {
         let r = mu / phi;
-        r / (1.0 + r)
+        let inv = 1.0 / (1.0 + r);
+        (r * inv, mu * inv)
     } else {
-        1.0 / (1.0 + phi / mu)
+        let inv = 1.0 / (1.0 + phi / mu);
+        (inv, phi * inv)
     };
     if q <= 0.9 {
         // Light geometric tail (q <= 0.9): exact inverse-CDF on k >= 1.
@@ -1373,7 +1375,7 @@ fn sample_zero_truncated_neg_binomial_2(
         // underflows to 0 (neg_log_p0 < 1e-308, error << 1e-15).
         let denom_expm1 = neg_log_p0.exp_m1();
         let mut p = if denom_expm1 > 0.0 && denom_expm1.is_finite() {
-            (phi * q) / denom_expm1
+            phi_q / denom_expm1
         } else {
             let denom = -(-q).ln_1p();
             if denom > 0.0 && denom.is_finite() {
@@ -1389,7 +1391,7 @@ fn sample_zero_truncated_neg_binomial_2(
             if u <= cdf {
                 return Ok(k);
             }
-            p *= ((k + phi) / (k + 1.0)) * q;
+            p *= (k * q + phi_q) / (k + 1.0);
             k += 1.0;
             cdf += p;
             if p == 0.0 && u > cdf {
