@@ -59,6 +59,7 @@ LINT_ONLY_FILES = frozenset(
         "CHANGELOG.md",
         "scripts/extract_release_notes.py",
         "scripts/test_extract_release_notes.py",
+        ".github/scripts/test_ci_changes.py",
     }
 )
 
@@ -178,6 +179,7 @@ def compute_flags(
     direct_crates: set[str] = set()
     bindings_direct = False
     lint_direct = False
+    ppl_direct = False
     wasm_direct = False
     unknown_rust_path = False
 
@@ -190,8 +192,16 @@ def compute_flags(
             wasm_direct = True
             continue
         if path.startswith(("bindings/numenomics-py/", "bindings/numenomics-r/")):
+            # `test-ppl` runs the 3-surface `.num`/R/Python parity test in
+            # `numenomics-passes` against `bindings/numenomics-r/R/ppl.R` and
+            # `bindings/numenomics-py`.
             bindings_direct = True
+            ppl_direct = True
             continue
+        if path.startswith("bindings/numenomics-wasm/"):
+            # `test-ppl` runs the zero-unsafe gate in `numenomics-cli` against
+            # `bindings/numenomics-wasm/src/ppl.rs`.
+            ppl_direct = True
         matched = False
         for prefix, crate_name in crate_dirs:
             if path.startswith(prefix):
@@ -223,7 +233,7 @@ def compute_flags(
         "lint": has_workspace_rust or lint_direct,
         "msrv": has_workspace_rust,
         "test_workspace": bool(workspace_non_algo_cascade),
-        "test_ppl": bool(affected & PPL_CRATES),
+        "test_ppl": ppl_direct or bool(affected & PPL_CRATES),
         "test_cascade": "numenomics-cascade" in affected,
         "test_algo": "numenomics-algo" in affected,
         "wasm": wasm_direct or bool(affected & WASM_CRATES),
