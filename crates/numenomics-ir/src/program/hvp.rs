@@ -591,7 +591,19 @@ fn array_map_supports_hvp(map: &ArrayMap) -> bool {
         | ArrayMap::Hmm(_)
         | ArrayMap::GaussTransport(_)
         | ArrayMap::GaussMarginal(_)
-        | ArrayMap::Rk45(_) => false,
+        | ArrayMap::Rk45(_)
+        | ArrayMap::GammaP
+        | ArrayMap::GammaQ
+        | ArrayMap::LogGammaP
+        | ArrayMap::LogGammaQ
+        | ArrayMap::IncBeta
+        | ArrayMap::LogIncBeta
+        | ArrayMap::LogIncBetaComp
+        | ArrayMap::LogIncBetaRatio
+        | ArrayMap::StudentTLccdf
+        | ArrayMap::HalfStudentTLcdf
+        | ArrayMap::Floor
+        | ArrayMap::Ceil => false,
     }
 }
 

@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use numenomics_core::dense::{gemm_add, symmetric_eigen, transpose};
 use numenomics_core::hmm::Bundle;
+use numenomics_core::special;
 use numenomics_core::vmath::Operand;
 use numenomics_core::{simd, vmath};
 
@@ -259,6 +260,30 @@ pub(crate) enum ArrayMap {
     GaussMarginal(Arc<SparseGaussianPlan>),
     /// States at the output times, by time, of an initial value problem.
     Rk45(Box<Rk45>),
+    /// Regularized lower incomplete gamma `P(a, x)` (`[a, x] -> [P]`).
+    GammaP,
+    /// Regularized upper incomplete gamma `Q(a, x)` (`[a, x] -> [Q]`).
+    GammaQ,
+    /// Log regularized lower incomplete gamma `ln P(a, x)` (`[a, x] -> [ln P]`).
+    LogGammaP,
+    /// Log regularized upper incomplete gamma `ln Q(a, x)` (`[a, x] -> [ln Q]`).
+    LogGammaQ,
+    /// Regularized incomplete beta `I_x(a, b)` (`[a, b, x] -> [I]`).
+    IncBeta,
+    /// Log regularized incomplete beta `ln I_x(a, b)` (`[a, b, x] -> [ln I]`).
+    LogIncBeta,
+    /// Complementary log regularized incomplete beta `ln(1 - I_x(a, b))` (`[a, b, x] -> [ln(1 - I)]`).
+    LogIncBetaComp,
+    /// Cancellation-free `ln I_{u / (u + v)}(a, b)` (`[a, b, u, v] -> [ln I]`).
+    LogIncBetaRatio,
+    /// Log complementary CDF `ln P(X > x)` of `student_t(nu, mu, sigma)` (`[x, nu, mu, sigma] -> [lccdf]`).
+    StudentTLccdf,
+    /// Log CDF `ln P(X <= x)` of `half_student_t(nu, sigma)` (`[x, nu, sigma] -> [lcdf]`).
+    HalfStudentTLcdf,
+    /// Piecewise-constant integer floor `floor(x)` (`[x] -> [floor(x)]`, zero derivative a.e.).
+    Floor,
+    /// Piecewise-constant integer ceiling `ceil(x)` (`[x] -> [ceil(x)]`, zero derivative a.e.).
+    Ceil,
 }
 
 impl ArrayMap {
@@ -269,7 +294,7 @@ impl ArrayMap {
             }
             Self::SolveLower { n } => packed(*n, 0) + *n,
             Self::SolveLowerMulti { n, rhs } => packed(*n, 0) + *n * *rhs,
-            Self::Hypot => 2,
+            Self::Hypot | Self::GammaP | Self::GammaQ | Self::LogGammaP | Self::LogGammaQ => 2,
             Self::HypotBatch { n } => 2 * *n,
             Self::CondBranch(br) => 2 + br.n_captured,
             Self::CondBranchBatch { branch, n_lanes } => (2 + branch.n_captured) * *n_lanes,
@@ -284,6 +309,9 @@ impl ArrayMap {
             Self::GaussTransport(plan) => plan.a_nnz() + 2 * plan.dim(),
             Self::GaussMarginal(plan) => plan.a_nnz() + plan.dim(),
             Self::Rk45(ode) => ode.n_in(),
+            Self::IncBeta | Self::LogIncBeta | Self::LogIncBetaComp | Self::HalfStudentTLcdf => 3,
+            Self::LogIncBetaRatio | Self::StudentTLccdf => 4,
+            Self::Floor | Self::Ceil => 1,
         }
     }
 
@@ -292,7 +320,21 @@ impl ArrayMap {
             Self::Cholesky { n } | Self::LowerSelfTranspose { n } => packed(*n, 0),
             Self::SolveLower { n } | Self::Recurrence { n } | Self::HypotBatch { n } => *n,
             Self::SolveLowerMulti { n, rhs } => *n * *rhs,
-            Self::Hypot | Self::FusedDenseMlp(_) | Self::GaussMarginal(_) => 1,
+            Self::Hypot
+            | Self::FusedDenseMlp(_)
+            | Self::GaussMarginal(_)
+            | Self::GammaP
+            | Self::GammaQ
+            | Self::LogGammaP
+            | Self::LogGammaQ
+            | Self::IncBeta
+            | Self::LogIncBeta
+            | Self::LogIncBetaComp
+            | Self::LogIncBetaRatio
+            | Self::StudentTLccdf
+            | Self::HalfStudentTLcdf
+            | Self::Floor
+            | Self::Ceil => 1,
             Self::CondBranch(br) => br.n_out,
             Self::CondBranchBatch { branch, n_lanes } => branch.n_out * *n_lanes,
             Self::SelectBatch { n_lanes, .. } => *n_lanes,
@@ -336,6 +378,9 @@ impl ArrayMap {
             Self::GaussTransport(plan) => 2 * plan.l_nnz() + plan.dim(),
             Self::GaussMarginal(plan) => 2 * plan.l_nnz() + plan.dim(),
             Self::Rk45(ode) => ode.n_work(),
+            Self::GammaP | Self::GammaQ | Self::LogGammaP | Self::LogGammaQ => 2,
+            Self::IncBeta | Self::LogIncBeta | Self::LogIncBetaComp | Self::HalfStudentTLcdf => 3,
+            Self::LogIncBetaRatio | Self::StudentTLccdf => 4,
             _ => 0,
         }
     }
@@ -346,6 +391,14 @@ impl ArrayMap {
             // Diagonal entries of a Cholesky factor.
             Self::Cholesky { n } if (0..*n).any(|d| packed(d, d) == i) => (0.0, f64::INFINITY),
             Self::Hypot | Self::HypotBatch { .. } => (0.0, f64::INFINITY),
+            Self::GammaP | Self::GammaQ | Self::IncBeta => (0.0, 1.0),
+            Self::LogGammaP
+            | Self::LogGammaQ
+            | Self::LogIncBeta
+            | Self::LogIncBetaComp
+            | Self::LogIncBetaRatio
+            | Self::StudentTLccdf
+            | Self::HalfStudentTLcdf => (f64::NEG_INFINITY, 0.0),
             _ => (f64::NEG_INFINITY, f64::INFINITY),
         }
     }
@@ -599,6 +652,134 @@ impl ArrayMap {
             // numerical target density and support boundary for mixed-mode callers
             // (teleportation/IMH, MAMS, BridgeLogZ, tempered HMC).
             Self::Rk45(ode) => ode.solve(x, out, work),
+            Self::GammaP => {
+                if GRAD {
+                    let (v, da, dx) = special::gamma_p_and_grad(x[0], x[1]);
+                    out[0] = v;
+                    work[0] = da;
+                    work[1] = dx;
+                } else {
+                    out[0] = special::gamma_p(x[0], x[1]);
+                }
+                true
+            }
+            Self::GammaQ => {
+                if GRAD {
+                    let (v, da, dx) = special::gamma_q_and_grad(x[0], x[1]);
+                    out[0] = v;
+                    work[0] = da;
+                    work[1] = dx;
+                } else {
+                    out[0] = special::gamma_q(x[0], x[1]);
+                }
+                true
+            }
+            Self::LogGammaP => {
+                if GRAD {
+                    let (v, da, dx) = special::log_gamma_p_and_grad(x[0], x[1]);
+                    out[0] = v;
+                    work[0] = da;
+                    work[1] = dx;
+                } else {
+                    out[0] = special::log_gamma_p(x[0], x[1]);
+                }
+                true
+            }
+            Self::LogGammaQ => {
+                if GRAD {
+                    let (v, da, dx) = special::log_gamma_q_and_grad(x[0], x[1]);
+                    out[0] = v;
+                    work[0] = da;
+                    work[1] = dx;
+                } else {
+                    out[0] = special::log_gamma_q(x[0], x[1]);
+                }
+                true
+            }
+            Self::IncBeta => {
+                if GRAD {
+                    let (v, da, db, dx) = special::inc_beta_and_grad(x[0], x[1], x[2]);
+                    out[0] = v;
+                    work[0] = da;
+                    work[1] = db;
+                    work[2] = dx;
+                } else {
+                    out[0] = special::inc_beta(x[0], x[1], x[2]);
+                }
+                true
+            }
+            Self::LogIncBeta => {
+                if GRAD {
+                    let (v, da, db, dx) = special::log_inc_beta_and_grad(x[0], x[1], x[2]);
+                    out[0] = v;
+                    work[0] = da;
+                    work[1] = db;
+                    work[2] = dx;
+                } else {
+                    out[0] = special::log_inc_beta(x[0], x[1], x[2]);
+                }
+                true
+            }
+            Self::LogIncBetaComp => {
+                if GRAD {
+                    let (v, da, db, dx) = special::log_inc_beta_comp_and_grad(x[0], x[1], x[2]);
+                    out[0] = v;
+                    work[0] = da;
+                    work[1] = db;
+                    work[2] = dx;
+                } else {
+                    out[0] = special::log_inc_beta_comp(x[0], x[1], x[2]);
+                }
+                true
+            }
+            Self::LogIncBetaRatio => {
+                if GRAD {
+                    let (v, da, db, du, dv) =
+                        special::log_inc_beta_ratio_and_grad(x[0], x[1], x[2], x[3]);
+                    out[0] = v;
+                    work[0] = da;
+                    work[1] = db;
+                    work[2] = du;
+                    work[3] = dv;
+                } else {
+                    out[0] = special::log_inc_beta_ratio(x[0], x[1], x[2], x[3]);
+                }
+                true
+            }
+            Self::StudentTLccdf => {
+                if GRAD {
+                    let (v, dx, dnu, dmu, ds) =
+                        special::student_t_lccdf_and_grad(x[0], x[1], x[2], x[3]);
+                    out[0] = v;
+                    work[0] = dx;
+                    work[1] = dnu;
+                    work[2] = dmu;
+                    work[3] = ds;
+                } else {
+                    out[0] = special::student_t_lccdf(x[0], x[1], x[2], x[3]);
+                }
+                true
+            }
+            Self::HalfStudentTLcdf => {
+                if GRAD {
+                    let (v, dx, dnu, ds) = special::half_student_t_lcdf_and_grad(x[0], x[1], x[2]);
+                    out[0] = v;
+                    work[0] = dx;
+                    work[1] = dnu;
+                    work[2] = ds;
+                } else {
+                    out[0] = special::half_student_t_lcdf(x[0], x[1], x[2]);
+                }
+                true
+            }
+            Self::Floor => {
+                out[0] = x[0].floor();
+                true
+            }
+            Self::Ceil => {
+                out[0] = x[0].ceil();
+                true
+            }
             Self::SolveLower { .. }
             | Self::HypotBatch { .. }
             | Self::MatMul { .. }
@@ -778,6 +959,28 @@ impl ArrayMap {
                 }
             }
             Self::Rk45(ode) => ode.vjp(work, g_out, g_in),
+            Self::GammaP
+            | Self::GammaQ
+            | Self::LogGammaP
+            | Self::LogGammaQ
+            | Self::IncBeta
+            | Self::LogIncBeta
+            | Self::LogIncBetaComp
+            | Self::LogIncBetaRatio
+            | Self::StudentTLccdf
+            | Self::HalfStudentTLcdf => {
+                let g = g_out[0];
+                if g != 0.0 {
+                    for (dst, &d) in g_in.iter_mut().zip(work.iter()) {
+                        *dst += g * d;
+                    }
+                }
+            }
+            Self::Floor | Self::Ceil => {
+                if x[0].is_nan() && g_out[0] != 0.0 {
+                    g_in[0] += f64::NAN;
+                }
+            }
             Self::SolveLower { .. }
             | Self::HypotBatch { .. }
             | Self::MatMul { .. }
@@ -1546,6 +1749,16 @@ mod tests {
             (ArrayMap::ConstMatMul { m: x, c: 4 }, normals(12, 8)),
             (ArrayMap::Recurrence { n: 9 }, normals(11, 7)),
             (ArrayMap::SparseRows(Box::new(sparse)), normals(5, 12)),
+            (ArrayMap::GammaP, vec![3.2, 2.1]),
+            (ArrayMap::GammaQ, vec![3.2, 6.5]),
+            (ArrayMap::LogGammaP, vec![3.2, 2.1]),
+            (ArrayMap::LogGammaQ, vec![3.2, 6.5]),
+            (ArrayMap::IncBeta, vec![2.3, 4.1, 0.35]),
+            (ArrayMap::LogIncBeta, vec![2.3, 4.1, 0.35]),
+            (ArrayMap::LogIncBetaComp, vec![2.3, 4.1, 0.72]),
+            (ArrayMap::LogIncBetaRatio, vec![2.3, 4.1, 1.5, 3.2]),
+            (ArrayMap::StudentTLccdf, vec![1.7, 3.5, -0.4, 1.3]),
+            (ArrayMap::HalfStudentTLcdf, vec![1.7, 3.5, 1.3]),
             (
                 {
                     let plan = Arc::new(SparseGaussianPlan::tridiagonal(6).unwrap());

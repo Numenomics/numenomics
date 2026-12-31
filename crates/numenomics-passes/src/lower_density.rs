@@ -7558,13 +7558,20 @@ impl<'a> LowerCtx<'a> {
                 if norm.as_const().is_some_and(|v| !v.is_finite()) {
                     Expr::c(f64::NEG_INFINITY)
                 } else {
-                    let mut guarded = self.apply_family_support_guards(
-                        family,
-                        &x,
-                        &a,
-                        unit_u.is_some(),
-                        raw - norm,
-                    )?;
+                    let diff = if modifier.and_then(DistModifier::weight_expr).is_some() {
+                        let norm_b = self.builder.bind(&norm)?;
+                        self.cond_or(
+                            BranchCmp::Le,
+                            norm_b.clone(),
+                            Expr::c(-f64::MAX),
+                            Expr::c(f64::NEG_INFINITY),
+                            raw - norm_b,
+                        )?
+                    } else {
+                        raw - norm
+                    };
+                    let mut guarded =
+                        self.apply_family_support_guards(family, &x, &a, unit_u.is_some(), diff)?;
                     let mut bound_witnesses = WitnessAccum::default();
                     if let Some(lo_e) = bounds.lo {
                         let lo = self.lower_expr(lo_e)?.as_scalar()?.clone();
@@ -8751,52 +8758,369 @@ impl<'a> LowerCtx<'a> {
         self.cond_or(BranchCmp::Gt, z, Expr::c(1.0), pos_tail, neg_or_mid)
     }
 
+    /// Tail-stable `log F_Laplace(z)` and `log S_Laplace(z)` with `cond_or` branch isolation
+    /// so `exp(+|z|)` never overflows on untaken branches.
+    fn laplace_lcdf_expr(&mut self, z: &Expr) -> Result<Expr, String> {
+        let z = self.builder.bind(z)?;
+        let neg_half = Expr::c(-LN_2) + z.clone();
+        let pos_half = (Expr::c(-0.5) * (-z.clone()).exp()).apply(UnOp::Ln1p);
+        self.cond_or(BranchCmp::Le, z, Expr::c(0.0), neg_half, pos_half)
+    }
+
+    /// Natural support classification for support-aware CDF/CCDF clamping.
+    fn family_cdf_support(family: DistFamily, args: &[Expr]) -> Option<CdfSupport> {
+        match family {
+            DistFamily::Normal
+            | DistFamily::StudentT
+            | DistFamily::Cauchy
+            | DistFamily::Laplace => Some(CdfSupport::Unbounded),
+            DistFamily::HalfNormal
+            | DistFamily::HalfCauchy
+            | DistFamily::HalfStudentT
+            | DistFamily::Exponential
+            | DistFamily::Gamma
+            | DistFamily::InvGamma
+            | DistFamily::LogNormal
+            | DistFamily::Weibull
+            | DistFamily::Frechet
+            | DistFamily::Gompertz => Some(CdfSupport::LowerBounded(Expr::c(0.0))),
+            DistFamily::Pareto => Some(CdfSupport::LowerBounded(args[0].clone())),
+            DistFamily::ShiftedLogNormal => Some(CdfSupport::LowerBounded(args[2].clone())),
+            DistFamily::Beta => Some(CdfSupport::Bounded(Expr::c(0.0), Expr::c(1.0))),
+            DistFamily::Uniform => Some(CdfSupport::Bounded(args[0].clone(), args[1].clone())),
+            DistFamily::Poisson | DistFamily::NegBinomial2 => Some(CdfSupport::DiscreteNonNeg),
+            DistFamily::Binomial => Some(CdfSupport::DiscreteBounded(args[0].clone())),
+            _ => None,
+        }
+    }
+
+    /// Raw `log F(x)` assuming `x` is strictly inside the family's open natural support
+    /// (or for discrete families, `x` is integer `k >= 0` and for `Binomial`, `k < n`).
+    fn scalar_dist_lcdf_raw(
+        &mut self,
+        family: DistFamily,
+        x: Expr,
+        args: &[Expr],
+    ) -> Result<Expr, String> {
+        match family {
+            DistFamily::Normal => Ok(((x - args[0].clone()) / args[1].clone()).normal_lcdf()),
+            DistFamily::HalfNormal => {
+                let z = self.builder.bind(&(x / args[0].clone()))?;
+                let small = (z.clone() * Expr::c(FRAC_1_SQRT_2)).apply(UnOp::Erf).ln();
+                let large = Expr::c(0.0).log_diff_exp(Expr::c(LN_2) + (-z.clone()).normal_lcdf());
+                self.cond_or(BranchCmp::Lt, z, Expr::c(1.0), small, large)
+            }
+            DistFamily::StudentT => {
+                self.builder
+                    .student_t_lccdf(-x, args[0].clone(), -args[1].clone(), args[2].clone())
+            }
+            DistFamily::HalfStudentT => {
+                self.builder
+                    .half_student_t_lcdf(x, args[0].clone(), args[1].clone())
+            }
+            DistFamily::Cauchy => {
+                let z = (x - args[0].clone()) / args[1].clone();
+                self.cauchy_lcdf_expr(&z)
+            }
+            DistFamily::HalfCauchy => {
+                let z = self.builder.bind(&(x / args[0].clone()))?;
+                let two_over_pi = Expr::c(2.0 / PI);
+                let small = (z.clone().apply(UnOp::Atan) * two_over_pi.clone()).ln();
+                let large = (-(z.clone().apply(UnOp::Recip).apply(UnOp::Atan) * two_over_pi))
+                    .apply(UnOp::Ln1p);
+                self.cond_or(BranchCmp::Le, z, Expr::c(1.0), small, large)
+            }
+            DistFamily::Laplace => {
+                let z = (x - args[0].clone()) / args[1].clone();
+                self.laplace_lcdf_expr(&z)
+            }
+            DistFamily::Uniform => {
+                Ok(((x - args[0].clone()) / (args[1].clone() - args[0].clone())).ln())
+            }
+            DistFamily::Exponential => {
+                let neg_rx = -(args[0].clone() * x);
+                Ok(Expr::c(0.0).log_diff_exp(neg_rx))
+            }
+            DistFamily::Gamma => self
+                .builder
+                .log_gamma_p(args[0].clone(), args[1].clone() * x),
+            DistFamily::InvGamma => self
+                .builder
+                .log_gamma_q(args[0].clone(), args[1].clone() / x),
+            DistFamily::Beta => self
+                .builder
+                .log_inc_beta(args[0].clone(), args[1].clone(), x),
+            DistFamily::LogNormal => {
+                Ok(((x.ln() - args[0].clone()) / args[1].clone()).normal_lcdf())
+            }
+            DistFamily::ShiftedLogNormal => Ok((((x - args[2].clone()).ln() - args[0].clone())
+                / args[1].clone())
+            .normal_lcdf()),
+            DistFamily::Weibull => {
+                let (alpha, sigma) = (args[0].clone(), args[1].clone());
+                let neg_h = -((alpha * (x / sigma).ln()).exp());
+                Ok(Expr::c(0.0).log_diff_exp(neg_h))
+            }
+            DistFamily::Frechet => {
+                let (alpha, sigma) = (args[0].clone(), args[1].clone());
+                Ok(-((-alpha * (x / sigma).ln()).exp()))
+            }
+            DistFamily::Gompertz => {
+                let (eta, b) = (args[0].clone(), args[1].clone());
+                let neg_u = -(eta * (b * x).apply(UnOp::Expm1));
+                Ok(Expr::c(0.0).log_diff_exp(neg_u))
+            }
+            DistFamily::Pareto => {
+                let (m, alpha) = (args[0].clone(), args[1].clone());
+                Ok(Expr::c(0.0).log_diff_exp(alpha * (m.ln() - x.ln())))
+            }
+            DistFamily::Poisson => self.builder.log_gamma_q(x + Expr::c(1.0), args[0].clone()),
+            DistFamily::Binomial => self.builder.log_inc_beta_comp(
+                x.clone() + Expr::c(1.0),
+                args[0].clone() - x,
+                args[1].clone(),
+            ),
+            DistFamily::NegBinomial2 => self.builder.log_inc_beta_ratio(
+                args[1].clone(),
+                x + Expr::c(1.0),
+                args[1].clone(),
+                args[0].clone(),
+            ),
+            other => Err(format!(
+                "lcdf for `{}` is not yet supported in CompiledDensity lowering",
+                other.as_str()
+            )),
+        }
+    }
+
+    /// Raw `log(1 - F(x))` assuming `x` is strictly inside the family's open natural support
+    /// (or for discrete families, `x` is integer `k >= 0` and for `Binomial`, `k < n`).
+    fn scalar_dist_lccdf_raw(
+        &mut self,
+        family: DistFamily,
+        x: Expr,
+        args: &[Expr],
+    ) -> Result<Expr, String> {
+        match family {
+            DistFamily::Normal => Ok(((x - args[0].clone()) / args[1].clone()).normal_lccdf()),
+            DistFamily::HalfNormal => Ok(Expr::c(LN_2) + (-(x / args[0].clone())).normal_lcdf()),
+            DistFamily::StudentT => {
+                self.builder
+                    .student_t_lccdf(x, args[0].clone(), args[1].clone(), args[2].clone())
+            }
+            DistFamily::HalfStudentT => {
+                let lccdf = self.builder.student_t_lccdf(
+                    x,
+                    args[0].clone(),
+                    Expr::c(0.0),
+                    args[1].clone(),
+                )?;
+                Ok(Expr::c(LN_2) + lccdf)
+            }
+            DistFamily::Cauchy => {
+                let neg_z = (args[0].clone() - x) / args[1].clone();
+                self.cauchy_lcdf_expr(&neg_z)
+            }
+            DistFamily::HalfCauchy => {
+                let neg_z = -(x / args[0].clone());
+                let c = self.cauchy_lcdf_expr(&neg_z)?;
+                Ok(Expr::c(LN_2) + c)
+            }
+            DistFamily::Laplace => {
+                let neg_z = (args[0].clone() - x) / args[1].clone();
+                self.laplace_lcdf_expr(&neg_z)
+            }
+            DistFamily::Uniform => {
+                Ok(((args[1].clone() - x) / (args[1].clone() - args[0].clone())).ln())
+            }
+            DistFamily::Exponential => Ok(-(args[0].clone() * x)),
+            DistFamily::Gamma => self
+                .builder
+                .log_gamma_q(args[0].clone(), args[1].clone() * x),
+            DistFamily::InvGamma => self
+                .builder
+                .log_gamma_p(args[0].clone(), args[1].clone() / x),
+            DistFamily::Beta => self
+                .builder
+                .log_inc_beta_comp(args[0].clone(), args[1].clone(), x),
+            DistFamily::LogNormal => {
+                Ok(((x.ln() - args[0].clone()) / args[1].clone()).normal_lccdf())
+            }
+            DistFamily::ShiftedLogNormal => Ok((((x - args[2].clone()).ln() - args[0].clone())
+                / args[1].clone())
+            .normal_lccdf()),
+            DistFamily::Weibull => {
+                let (alpha, sigma) = (args[0].clone(), args[1].clone());
+                Ok(-((alpha * (x / sigma).ln()).exp()))
+            }
+            DistFamily::Frechet => {
+                let (alpha, sigma) = (args[0].clone(), args[1].clone());
+                let neg_u = -((-alpha * (x / sigma).ln()).exp());
+                Ok(Expr::c(0.0).log_diff_exp(neg_u))
+            }
+            DistFamily::Gompertz => {
+                let (eta, b) = (args[0].clone(), args[1].clone());
+                Ok(-(eta * (b * x).apply(UnOp::Expm1)))
+            }
+            DistFamily::Pareto => {
+                let (m, alpha) = (args[0].clone(), args[1].clone());
+                Ok(alpha * (m.ln() - x.ln()))
+            }
+            DistFamily::Poisson => self.builder.log_gamma_p(x + Expr::c(1.0), args[0].clone()),
+            DistFamily::Binomial => self.builder.log_inc_beta(
+                x.clone() + Expr::c(1.0),
+                args[0].clone() - x,
+                args[1].clone(),
+            ),
+            DistFamily::NegBinomial2 => self.builder.log_inc_beta_ratio(
+                x + Expr::c(1.0),
+                args[1].clone(),
+                args[0].clone(),
+                args[1].clone(),
+            ),
+            other => Err(format!(
+                "lccdf for `{}` is not yet supported in CompiledDensity lowering",
+                other.as_str()
+            )),
+        }
+    }
+
+    /// Evaluates support-clamped `log F(x)` without ever executing `raw_lcdf` outside support.
+    #[allow(clippy::too_many_lines)]
     fn scalar_lcdf_clamped(
         &mut self,
         family: DistFamily,
         x: &Expr,
         args: &[Expr],
     ) -> Result<Expr, String> {
-        if family == DistFamily::Cauchy {
-            let z = (x.clone() - args[0].clone()) / args[1].clone();
-            return self.cauchy_lcdf_expr(&z);
-        }
-        if family == DistFamily::Pareto {
-            let m = self.builder.bind(&args[0])?;
-            let xb = self.builder.bind(x)?;
-            let x_safe = self.cond_or(
-                BranchCmp::Gt,
-                xb.clone(),
-                m.clone(),
-                xb.clone(),
-                m.clone() + Expr::c(1.0),
-            )?;
-            let raw = scalar_dist_lcdf(family, x_safe, &[m.clone(), args[1].clone()])?;
-            return self.cond_or(BranchCmp::Le, xb, m, Expr::c(f64::NEG_INFINITY), raw);
-        }
-        let raw = scalar_dist_lcdf(family, x.clone(), args)?;
-        if matches!(
-            family,
-            DistFamily::Exponential | DistFamily::LogNormal | DistFamily::Weibull
-        ) {
-            let mut witnesses = WitnessAccum::default();
-            witnesses.push(self.witness_pos_finite(x)?);
-            Ok(witnesses.apply(raw))
-        } else {
-            Ok(raw)
+        let Some(support) = Self::family_cdf_support(family, args) else {
+            return Err(format!(
+                "lcdf for `{}` is not yet supported in CompiledDensity lowering",
+                family.as_str()
+            ));
+        };
+        let xb = self.builder.bind(x)?;
+        match support {
+            CdfSupport::Unbounded => self.scalar_dist_lcdf_raw(family, xb, args),
+            CdfSupport::LowerBounded(lo) => {
+                let lo = self.builder.bind(&lo)?;
+                let x_safe = self.cond_or(
+                    BranchCmp::Gt,
+                    xb.clone(),
+                    lo.clone(),
+                    xb.clone(),
+                    lo.clone() + Expr::c(1.0),
+                )?;
+                let raw = self.scalar_dist_lcdf_raw(family, x_safe, args)?;
+                self.cond_or(BranchCmp::Le, xb, lo, Expr::c(f64::NEG_INFINITY), raw)
+            }
+            CdfSupport::Bounded(lo, hi) => {
+                let lo = self.builder.bind(&lo)?;
+                let hi = self.builder.bind(&hi)?;
+                let hi_safe = self.cond_or(
+                    BranchCmp::Gt,
+                    hi.clone(),
+                    lo.clone(),
+                    hi.clone(),
+                    lo.clone() + Expr::c(2.0),
+                )?;
+                let mid = self
+                    .builder
+                    .bind(&(Expr::c(0.5) * (lo.clone() + hi_safe.clone())))?;
+                let x_above = self.cond_or(
+                    BranchCmp::Gt,
+                    xb.clone(),
+                    lo.clone(),
+                    xb.clone(),
+                    mid.clone(),
+                )?;
+                let x_safe = self.cond_or(
+                    BranchCmp::Lt,
+                    x_above.clone(),
+                    hi_safe.clone(),
+                    x_above,
+                    mid,
+                )?;
+                let raw_args = if family == DistFamily::Uniform {
+                    vec![lo.clone(), hi_safe]
+                } else {
+                    args.to_vec()
+                };
+                let raw = self.scalar_dist_lcdf_raw(family, x_safe, &raw_args)?;
+                let hi_clamped = self.cond_or(BranchCmp::Ge, xb.clone(), hi, Expr::c(0.0), raw)?;
+                self.cond_or(
+                    BranchCmp::Le,
+                    xb,
+                    lo,
+                    Expr::c(f64::NEG_INFINITY),
+                    hi_clamped,
+                )
+            }
+            CdfSupport::DiscreteNonNeg => {
+                let k = self.builder.floor(xb)?;
+                let k = self.builder.bind(&k)?;
+                let k_safe = self.cond_or(
+                    BranchCmp::Ge,
+                    k.clone(),
+                    Expr::c(0.0),
+                    k.clone(),
+                    Expr::c(0.0),
+                )?;
+                let raw = self.scalar_dist_lcdf_raw(family, k_safe, args)?;
+                self.cond_or(
+                    BranchCmp::Lt,
+                    k,
+                    Expr::c(0.0),
+                    Expr::c(f64::NEG_INFINITY),
+                    raw,
+                )
+            }
+            CdfSupport::DiscreteBounded(n) => {
+                let k = self.builder.floor(xb)?;
+                let k = self.builder.bind(&k)?;
+                let n = self.builder.bind(&n)?;
+                let n_safe = self.cond_or(
+                    BranchCmp::Gt,
+                    n.clone(),
+                    Expr::c(0.0),
+                    n.clone(),
+                    Expr::c(1.0),
+                )?;
+                let k_ge0 = self.cond_or(
+                    BranchCmp::Ge,
+                    k.clone(),
+                    Expr::c(0.0),
+                    k.clone(),
+                    Expr::c(0.0),
+                )?;
+                let k_safe = self.cond_or(
+                    BranchCmp::Lt,
+                    k_ge0.clone(),
+                    n_safe.clone(),
+                    k_ge0,
+                    Expr::c(0.0),
+                )?;
+                let raw = self.scalar_dist_lcdf_raw(family, k_safe, &[n_safe, args[1].clone()])?;
+                let hi_clamped = self.cond_or(BranchCmp::Ge, k.clone(), n, Expr::c(0.0), raw)?;
+                self.cond_or(
+                    BranchCmp::Lt,
+                    k,
+                    Expr::c(0.0),
+                    Expr::c(f64::NEG_INFINITY),
+                    hi_clamped,
+                )
+            }
         }
     }
 
+    /// Evaluates support-clamped `log(1 - F(x))` without ever executing `raw_lccdf` outside support.
+    #[allow(clippy::too_many_lines)]
     fn scalar_lccdf_clamped(
         &mut self,
         family: DistFamily,
         x: Expr,
         args: &[Expr],
     ) -> Result<Expr, String> {
-        if family == DistFamily::Cauchy {
-            let neg_z = (args[0].clone() - x) / args[1].clone();
-            return self.cauchy_lcdf_expr(&neg_z);
-        }
         if family == DistFamily::Wiener {
             return self.wiener_lccdf_expr(
                 x,
@@ -8806,104 +9130,400 @@ impl<'a> LowerCtx<'a> {
                 args[3].clone(),
             );
         }
-        if family == DistFamily::Pareto {
-            let m = self.builder.bind(&args[0])?;
-            let xb = self.builder.bind(&x)?;
-            let x_safe = self.cond_or(
-                BranchCmp::Gt,
-                xb.clone(),
-                m.clone(),
-                xb.clone(),
-                m.clone() + Expr::c(1.0),
-            )?;
-            let raw = scalar_dist_lccdf(family, x_safe, &[m.clone(), args[1].clone()])?;
-            return self.cond_or(BranchCmp::Le, xb, m, Expr::c(0.0), raw);
-        }
-        let raw = scalar_dist_lccdf(family, x.clone(), args)?;
-        if matches!(
-            family,
-            DistFamily::Exponential | DistFamily::LogNormal | DistFamily::Weibull
-        ) {
-            self.cond_or(BranchCmp::Le, x, Expr::c(0.0), Expr::c(0.0), raw)
-        } else {
-            Ok(raw)
+        let Some(support) = Self::family_cdf_support(family, args) else {
+            return Err(format!(
+                "lccdf for `{}` is not yet supported in CompiledDensity lowering",
+                family.as_str()
+            ));
+        };
+        let xb = self.builder.bind(&x)?;
+        match support {
+            CdfSupport::Unbounded => self.scalar_dist_lccdf_raw(family, xb, args),
+            CdfSupport::LowerBounded(lo) => {
+                let lo = self.builder.bind(&lo)?;
+                let x_safe = self.cond_or(
+                    BranchCmp::Gt,
+                    xb.clone(),
+                    lo.clone(),
+                    xb.clone(),
+                    lo.clone() + Expr::c(1.0),
+                )?;
+                let raw = self.scalar_dist_lccdf_raw(family, x_safe, args)?;
+                self.cond_or(BranchCmp::Le, xb, lo, Expr::c(0.0), raw)
+            }
+            CdfSupport::Bounded(lo, hi) => {
+                let lo = self.builder.bind(&lo)?;
+                let hi = self.builder.bind(&hi)?;
+                let hi_safe = self.cond_or(
+                    BranchCmp::Gt,
+                    hi.clone(),
+                    lo.clone(),
+                    hi.clone(),
+                    lo.clone() + Expr::c(2.0),
+                )?;
+                let mid = self
+                    .builder
+                    .bind(&(Expr::c(0.5) * (lo.clone() + hi_safe.clone())))?;
+                let x_above = self.cond_or(
+                    BranchCmp::Gt,
+                    xb.clone(),
+                    lo.clone(),
+                    xb.clone(),
+                    mid.clone(),
+                )?;
+                let x_safe = self.cond_or(
+                    BranchCmp::Lt,
+                    x_above.clone(),
+                    hi_safe.clone(),
+                    x_above,
+                    mid,
+                )?;
+                let raw_args = if family == DistFamily::Uniform {
+                    vec![lo.clone(), hi_safe]
+                } else {
+                    args.to_vec()
+                };
+                let raw = self.scalar_dist_lccdf_raw(family, x_safe, &raw_args)?;
+                let hi_clamped = self.cond_or(
+                    BranchCmp::Ge,
+                    xb.clone(),
+                    hi,
+                    Expr::c(f64::NEG_INFINITY),
+                    raw,
+                )?;
+                self.cond_or(BranchCmp::Le, xb, lo, Expr::c(0.0), hi_clamped)
+            }
+            CdfSupport::DiscreteNonNeg => {
+                let k = self.builder.floor(xb)?;
+                let k = self.builder.bind(&k)?;
+                let k_safe = self.cond_or(
+                    BranchCmp::Ge,
+                    k.clone(),
+                    Expr::c(0.0),
+                    k.clone(),
+                    Expr::c(0.0),
+                )?;
+                let raw = self.scalar_dist_lccdf_raw(family, k_safe, args)?;
+                self.cond_or(BranchCmp::Lt, k, Expr::c(0.0), Expr::c(0.0), raw)
+            }
+            CdfSupport::DiscreteBounded(n) => {
+                let k = self.builder.floor(xb)?;
+                let k = self.builder.bind(&k)?;
+                let n = self.builder.bind(&n)?;
+                let n_safe = self.cond_or(
+                    BranchCmp::Gt,
+                    n.clone(),
+                    Expr::c(0.0),
+                    n.clone(),
+                    Expr::c(1.0),
+                )?;
+                let k_ge0 = self.cond_or(
+                    BranchCmp::Ge,
+                    k.clone(),
+                    Expr::c(0.0),
+                    k.clone(),
+                    Expr::c(0.0),
+                )?;
+                let k_safe = self.cond_or(
+                    BranchCmp::Lt,
+                    k_ge0.clone(),
+                    n_safe.clone(),
+                    k_ge0,
+                    Expr::c(0.0),
+                )?;
+                let raw = self.scalar_dist_lccdf_raw(family, k_safe, &[n_safe, args[1].clone()])?;
+                let hi_clamped =
+                    self.cond_or(BranchCmp::Ge, k.clone(), n, Expr::c(f64::NEG_INFINITY), raw)?;
+                self.cond_or(BranchCmp::Lt, k, Expr::c(0.0), Expr::c(0.0), hi_clamped)
+            }
         }
     }
 
-    fn scalar_cens_logp(
+    /// Tail-switched `log(F(hi_safe) - F(lo_safe))`: uses `log_diff_exp(lccdf(lo), lccdf(hi))`
+    /// in the upper half (`lcdf(lo) > -ln 2`) and `log_diff_exp(lcdf(hi), lcdf(lo))` in the
+    /// lower half so neither deep lower nor deep upper tails suffer cancellation or underflow.
+    fn scalar_interior_interval_log_prob(
+        &mut self,
+        family: DistFamily,
+        lo_safe: Expr,
+        hi_safe: Expr,
+        args: &[Expr],
+    ) -> Result<(Expr, Expr, Expr), String> {
+        let l_lo = self.scalar_dist_lcdf_raw(family, lo_safe.clone(), args)?;
+        let l_lo = self.builder.bind(&l_lo)?;
+        let l_hi = self.scalar_dist_lcdf_raw(family, hi_safe.clone(), args)?;
+        let l_hi = self.builder.bind(&l_hi)?;
+        let u_lo = self.scalar_dist_lccdf_raw(family, lo_safe, args)?;
+        let u_lo = self.builder.bind(&u_lo)?;
+        let u_hi = self.scalar_dist_lccdf_raw(family, hi_safe, args)?;
+        let u_hi = self.builder.bind(&u_hi)?;
+        let upper_diff = u_lo.clone().log_diff_exp(u_hi);
+        let lower_diff = l_hi.clone().log_diff_exp(l_lo.clone());
+        let both = self.cond_or(BranchCmp::Gt, l_lo, Expr::c(-LN_2), upper_diff, lower_diff)?;
+        Ok((both, l_hi, u_lo))
+    }
+
+    /// Evaluates support-clamped, tail-switched `log(F(hi) - F(lo))` (for one- or two-sided bounds).
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn scalar_interval_log_prob_expr(
         &mut self,
         family: DistFamily,
         args: &[Expr],
-        bounds: &Bounds,
+        lo: Option<Expr>,
+        hi: Option<Expr>,
     ) -> Result<Expr, String> {
-        let raw = match (bounds.lo, bounds.hi) {
-            (Some(lo_e), None) => {
-                let lo = self.lower_expr(lo_e)?.as_scalar()?.clone();
-                if self.has_mi_nonfinite_data && expr_contains_nonfinite_const(&lo) {
-                    return Err("non-finite censoring/truncation bound in modifier".to_owned());
-                }
-                self.scalar_lccdf_clamped(family, lo, args)?
-            }
-            (None, Some(hi_e)) => {
-                let hi = self.lower_expr(hi_e)?.as_scalar()?.clone();
-                if self.has_mi_nonfinite_data && expr_contains_nonfinite_const(&hi) {
-                    return Err("non-finite censoring/truncation bound in modifier".to_owned());
-                }
-                self.scalar_lcdf_clamped(family, &hi, args)?
-            }
-            (Some(lo_e), Some(hi_e)) => {
-                let lo = self.lower_expr(lo_e)?.as_scalar()?.clone();
-                let hi = self.lower_expr(hi_e)?.as_scalar()?.clone();
-                if self.has_mi_nonfinite_data
-                    && (expr_contains_nonfinite_const(&lo) || expr_contains_nonfinite_const(&hi))
-                {
-                    return Err("non-finite censoring/truncation bound in modifier".to_owned());
-                }
-                let interval_lp = if family == DistFamily::Pareto {
-                    let m = self.builder.bind(&args[0])?;
-                    let lo_b = self.builder.bind(&lo)?;
-                    let hi_b = self.builder.bind(&hi)?;
-                    let fallback_hi = lo_b.clone().fmax(m.clone()) + Expr::c(1.0);
-                    let hi_safe = self.cond_or(
-                        BranchCmp::Gt,
-                        hi_b.clone(),
-                        m.clone(),
-                        hi_b.clone(),
-                        fallback_hi,
-                    )?;
-                    let safe_args = [m.clone(), args[1].clone()];
-                    let l_hi_raw = scalar_dist_lcdf(family, hi_safe.clone(), &safe_args)?;
-                    let l_lo_ccdf = scalar_dist_lccdf(family, lo_b.clone(), &safe_args)?;
-                    let l_hi_ccdf = scalar_dist_lccdf(family, hi_safe, &safe_args)?;
-                    let both_above_m = l_lo_ccdf.log_diff_exp(l_hi_ccdf);
-                    let when_hi_above_m =
-                        self.cond_or(BranchCmp::Le, lo_b, m.clone(), l_hi_raw, both_above_m)?;
-                    self.cond_or(
-                        BranchCmp::Le,
-                        hi_b,
-                        m,
-                        Expr::c(f64::NEG_INFINITY),
-                        when_hi_above_m,
-                    )?
-                } else if matches!(
-                    family,
-                    DistFamily::Exponential | DistFamily::LogNormal | DistFamily::Weibull
-                ) {
-                    let l_hi = self.scalar_lcdf_clamped(family, &hi, args)?;
-                    let l_lo_raw = scalar_dist_lcdf(family, lo.clone(), args)?;
-                    let both_pos = l_hi.clone().log_diff_exp(l_lo_raw);
-                    let with_lo_clamp =
-                        self.cond_or(BranchCmp::Le, lo.clone(), Expr::c(0.0), l_hi, both_pos)?;
-                    let mut w = WitnessAccum::default();
-                    w.push(self.witness_pos_finite(&hi)?);
-                    w.apply(with_lo_clamp)
-                } else {
-                    let l_hi = self.scalar_lcdf_clamped(family, &hi, args)?;
-                    let l_lo = self.scalar_lcdf_clamped(family, &lo, args)?;
-                    l_hi.log_diff_exp(l_lo)
+        let raw = match (lo, hi) {
+            (Some(lo), None) => self.scalar_lccdf_clamped(family, lo, args)?,
+            (None, Some(hi)) => self.scalar_lcdf_clamped(family, &hi, args)?,
+            (Some(lo), Some(hi)) => {
+                let Some(support) = Self::family_cdf_support(family, args) else {
+                    return Err(format!(
+                        "interval CDF for `{}` is not yet supported in CompiledDensity lowering",
+                        family.as_str()
+                    ));
                 };
+                let lo_b = self.builder.bind(&lo)?;
+                let hi_b = self.builder.bind(&hi)?;
+                let interval_lp = match support {
+                    CdfSupport::Unbounded => {
+                        let (both, _, _) = self.scalar_interior_interval_log_prob(
+                            family,
+                            lo_b.clone(),
+                            hi_b.clone(),
+                            args,
+                        )?;
+                        both
+                    }
+                    CdfSupport::LowerBounded(a_min) => {
+                        let a_min = self.builder.bind(&a_min)?;
+                        let lo_safe = self.cond_or(
+                            BranchCmp::Gt,
+                            lo_b.clone(),
+                            a_min.clone(),
+                            lo_b.clone(),
+                            a_min.clone() + Expr::c(1.0),
+                        )?;
+                        let hi_safe = self.cond_or(
+                            BranchCmp::Gt,
+                            hi_b.clone(),
+                            a_min.clone(),
+                            hi_b.clone(),
+                            a_min.clone() + Expr::c(2.0),
+                        )?;
+                        let (both, l_hi, _) =
+                            self.scalar_interior_interval_log_prob(family, lo_safe, hi_safe, args)?;
+                        let when_hi_above =
+                            self.cond_or(BranchCmp::Le, lo_b.clone(), a_min.clone(), l_hi, both)?;
+                        self.cond_or(
+                            BranchCmp::Le,
+                            hi_b.clone(),
+                            a_min,
+                            Expr::c(f64::NEG_INFINITY),
+                            when_hi_above,
+                        )?
+                    }
+                    CdfSupport::Bounded(a_min, a_max) => {
+                        let a_min = self.builder.bind(&a_min)?;
+                        let a_max = self.builder.bind(&a_max)?;
+                        let a_max_safe = self.cond_or(
+                            BranchCmp::Gt,
+                            a_max.clone(),
+                            a_min.clone(),
+                            a_max.clone(),
+                            a_min.clone() + Expr::c(2.0),
+                        )?;
+                        let mid = self
+                            .builder
+                            .bind(&(Expr::c(0.5) * (a_min.clone() + a_max_safe.clone())))?;
+                        let lo_gt = self.cond_or(
+                            BranchCmp::Gt,
+                            lo_b.clone(),
+                            a_min.clone(),
+                            lo_b.clone(),
+                            mid.clone(),
+                        )?;
+                        let lo_safe = self.cond_or(
+                            BranchCmp::Lt,
+                            lo_gt.clone(),
+                            a_max_safe.clone(),
+                            lo_gt,
+                            mid.clone(),
+                        )?;
+                        let hi_gt = self.cond_or(
+                            BranchCmp::Gt,
+                            hi_b.clone(),
+                            a_min.clone(),
+                            hi_b.clone(),
+                            mid.clone(),
+                        )?;
+                        let hi_safe = self.cond_or(
+                            BranchCmp::Lt,
+                            hi_gt.clone(),
+                            a_max_safe.clone(),
+                            hi_gt,
+                            mid,
+                        )?;
+                        let raw_args = if family == DistFamily::Uniform {
+                            vec![a_min.clone(), a_max_safe]
+                        } else {
+                            args.to_vec()
+                        };
+                        let (both, l_hi, u_lo) = self.scalar_interior_interval_log_prob(
+                            family, lo_safe, hi_safe, &raw_args,
+                        )?;
+                        let when_lo_below = self.cond_or(
+                            BranchCmp::Ge,
+                            hi_b.clone(),
+                            a_max.clone(),
+                            Expr::c(0.0),
+                            l_hi,
+                        )?;
+                        let when_lo_in =
+                            self.cond_or(BranchCmp::Ge, hi_b.clone(), a_max.clone(), u_lo, both)?;
+                        let when_valid = self.cond_or(
+                            BranchCmp::Le,
+                            lo_b.clone(),
+                            a_min.clone(),
+                            when_lo_below,
+                            when_lo_in,
+                        )?;
+                        let not_empty_hi = self.cond_or(
+                            BranchCmp::Le,
+                            hi_b.clone(),
+                            a_min,
+                            Expr::c(f64::NEG_INFINITY),
+                            when_valid,
+                        )?;
+                        self.cond_or(
+                            BranchCmp::Ge,
+                            lo_b.clone(),
+                            a_max,
+                            Expr::c(f64::NEG_INFINITY),
+                            not_empty_hi,
+                        )?
+                    }
+                    CdfSupport::DiscreteNonNeg => {
+                        let ka = self.builder.floor(lo_b.clone())?;
+                        let ka = self.builder.bind(&ka)?;
+                        let kb = self.builder.floor(hi_b.clone())?;
+                        let kb = self.builder.bind(&kb)?;
+                        let ka_safe = self.cond_or(
+                            BranchCmp::Ge,
+                            ka.clone(),
+                            Expr::c(0.0),
+                            ka.clone(),
+                            Expr::c(0.0),
+                        )?;
+                        let kb_safe = self.cond_or(
+                            BranchCmp::Ge,
+                            kb.clone(),
+                            Expr::c(0.0),
+                            kb.clone(),
+                            Expr::c(0.0),
+                        )?;
+                        let (both, l_hi, _) =
+                            self.scalar_interior_interval_log_prob(family, ka_safe, kb_safe, args)?;
+                        let when_kb_ge0 =
+                            self.cond_or(BranchCmp::Lt, ka.clone(), Expr::c(0.0), l_hi, both)?;
+                        let not_empty_kb = self.cond_or(
+                            BranchCmp::Lt,
+                            kb.clone(),
+                            Expr::c(0.0),
+                            Expr::c(f64::NEG_INFINITY),
+                            when_kb_ge0,
+                        )?;
+                        self.cond_or(
+                            BranchCmp::Le,
+                            kb,
+                            ka,
+                            Expr::c(f64::NEG_INFINITY),
+                            not_empty_kb,
+                        )?
+                    }
+                    CdfSupport::DiscreteBounded(n) => {
+                        let ka = self.builder.floor(lo_b.clone())?;
+                        let ka = self.builder.bind(&ka)?;
+                        let kb = self.builder.floor(hi_b.clone())?;
+                        let kb = self.builder.bind(&kb)?;
+                        let n = self.builder.bind(&n)?;
+                        let n_safe = self.cond_or(
+                            BranchCmp::Gt,
+                            n.clone(),
+                            Expr::c(0.0),
+                            n.clone(),
+                            Expr::c(1.0),
+                        )?;
+                        let ka_ge0 = self.cond_or(
+                            BranchCmp::Ge,
+                            ka.clone(),
+                            Expr::c(0.0),
+                            ka.clone(),
+                            Expr::c(0.0),
+                        )?;
+                        let ka_safe = self.cond_or(
+                            BranchCmp::Lt,
+                            ka_ge0.clone(),
+                            n_safe.clone(),
+                            ka_ge0,
+                            Expr::c(0.0),
+                        )?;
+                        let kb_ge0 = self.cond_or(
+                            BranchCmp::Ge,
+                            kb.clone(),
+                            Expr::c(0.0),
+                            kb.clone(),
+                            Expr::c(0.0),
+                        )?;
+                        let kb_safe = self.cond_or(
+                            BranchCmp::Lt,
+                            kb_ge0.clone(),
+                            n_safe.clone(),
+                            kb_ge0,
+                            Expr::c(0.0),
+                        )?;
+                        let safe_args = [n_safe, args[1].clone()];
+                        let (both, l_hi, u_lo) = self.scalar_interior_interval_log_prob(
+                            family, ka_safe, kb_safe, &safe_args,
+                        )?;
+                        let when_ka_neg =
+                            self.cond_or(BranchCmp::Ge, kb.clone(), n.clone(), Expr::c(0.0), l_hi)?;
+                        let when_ka_in =
+                            self.cond_or(BranchCmp::Ge, kb.clone(), n.clone(), u_lo, both)?;
+                        let when_valid = self.cond_or(
+                            BranchCmp::Lt,
+                            ka.clone(),
+                            Expr::c(0.0),
+                            when_ka_neg,
+                            when_ka_in,
+                        )?;
+                        let not_empty_kb = self.cond_or(
+                            BranchCmp::Lt,
+                            kb.clone(),
+                            Expr::c(0.0),
+                            Expr::c(f64::NEG_INFINITY),
+                            when_valid,
+                        )?;
+                        let not_empty_ka = self.cond_or(
+                            BranchCmp::Ge,
+                            ka.clone(),
+                            n,
+                            Expr::c(f64::NEG_INFINITY),
+                            not_empty_kb,
+                        )?;
+                        self.cond_or(
+                            BranchCmp::Le,
+                            kb,
+                            ka,
+                            Expr::c(f64::NEG_INFINITY),
+                            not_empty_ka,
+                        )?
+                    }
+                };
+                // Enforce `hi > lo` AND finiteness of both endpoints via `witness_gt(hi, lo)`
+                // (branchless `AssertPosFinite`, rejecting `(+inf, finite)`, `(finite, -inf)`,
+                // `(+inf, -inf)`, and `hi <= lo` without adding a `CondBranch`).
                 let mut w = WitnessAccum::default();
-                w.push(self.witness_gt(&hi, &lo)?);
+                w.push(self.witness_gt(&hi_b, &lo_b)?);
                 w.apply(interval_lp)
             }
             (None, None) => return Err("empty censoring bounds".into()),
@@ -8919,6 +9539,31 @@ impl<'a> LowerCtx<'a> {
         self.apply_family_param_guards(family, args, raw)
     }
 
+    fn lower_bound_scalar(&mut self, eid: ExprId) -> Result<Expr, String> {
+        let e = self.lower_expr(eid)?.as_scalar()?.clone();
+        if self.has_mi_nonfinite_data && expr_contains_nonfinite_const(&e) {
+            return Err("non-finite censoring/truncation bound in modifier".to_owned());
+        }
+        Ok(e)
+    }
+
+    fn scalar_cens_logp(
+        &mut self,
+        family: DistFamily,
+        args: &[Expr],
+        bounds: &Bounds,
+    ) -> Result<Expr, String> {
+        let lo = match bounds.lo {
+            Some(eid) => Some(self.lower_bound_scalar(eid)?),
+            None => None,
+        };
+        let hi = match bounds.hi {
+            Some(eid) => Some(self.lower_bound_scalar(eid)?),
+            None => None,
+        };
+        self.scalar_interval_log_prob_expr(family, args, lo, hi)
+    }
+
     fn scalar_trunc_log_norm(
         &mut self,
         family: DistFamily,
@@ -8930,8 +9575,39 @@ impl<'a> LowerCtx<'a> {
                 "truncation (`| trunc(...)`) is not supported for defective upper-boundary `wiener`; use right-censoring `| cens(lo, _)` or `wiener_lccdf(...)`".into(),
             );
         }
-        self.scalar_cens_logp(family, args, bounds)
+        let lo = match bounds.lo {
+            Some(eid) => {
+                let raw = self.lower_bound_scalar(eid)?;
+                if family.is_discrete() {
+                    Some(self.builder.ceil(raw)? - Expr::c(1.0))
+                } else {
+                    Some(raw)
+                }
+            }
+            None => None,
+        };
+        let hi = match bounds.hi {
+            Some(eid) => {
+                let raw = self.lower_bound_scalar(eid)?;
+                if family.is_discrete() {
+                    Some(self.builder.floor(raw)?)
+                } else {
+                    Some(raw)
+                }
+            }
+            None => None,
+        };
+        self.scalar_interval_log_prob_expr(family, args, lo, hi)
     }
+}
+
+/// Natural support geometry of a scalar distribution for CDF/CCDF boundary clamping.
+enum CdfSupport {
+    Unbounded,
+    LowerBounded(Expr),
+    Bounded(Expr, Expr),
+    DiscreteNonNeg,
+    DiscreteBounded(Expr),
 }
 
 #[allow(clippy::too_many_lines)]
@@ -9244,74 +9920,6 @@ fn scalar_dist_expr(
         }
         other => Err(format!(
             "DistFamily `{}` is not yet supported in CompiledDensity lowering",
-            other.as_str()
-        )),
-    }
-}
-
-fn scalar_dist_lcdf(family: DistFamily, x: Expr, args: &[Expr]) -> Result<Expr, String> {
-    match family {
-        DistFamily::Normal => Ok(((x - args[0].clone()) / args[1].clone()).normal_lcdf()),
-        DistFamily::LogNormal => Ok(((x.ln() - args[0].clone()) / args[1].clone()).normal_lcdf()),
-        DistFamily::ShiftedLogNormal => {
-            Ok((((x - args[2].clone()).ln() - args[0].clone()) / args[1].clone()).normal_lcdf())
-        }
-        DistFamily::Exponential => {
-            let neg_rx = -(args[0].clone() * x);
-            Ok(Expr::c(0.0).log_diff_exp(neg_rx))
-        }
-        DistFamily::Weibull => {
-            let (alpha, sigma) = (args[0].clone(), args[1].clone());
-            let neg_h = -((alpha * (x / sigma).ln()).exp());
-            Ok(Expr::c(0.0).log_diff_exp(neg_h))
-        }
-        DistFamily::Frechet => {
-            let (alpha, sigma) = (args[0].clone(), args[1].clone());
-            Ok(-((-alpha * (x / sigma).ln()).exp()))
-        }
-        DistFamily::Gompertz => {
-            let (eta, b) = (args[0].clone(), args[1].clone());
-            let neg_u = -(eta * (b * x).apply(UnOp::Expm1));
-            Ok(Expr::c(0.0).log_diff_exp(neg_u))
-        }
-        DistFamily::Pareto => {
-            let (m, alpha) = (args[0].clone(), args[1].clone());
-            Ok(Expr::c(0.0).log_diff_exp(alpha * (m.ln() - x.ln())))
-        }
-        other => Err(format!(
-            "lcdf for `{}` is not yet supported in CompiledDensity lowering",
-            other.as_str()
-        )),
-    }
-}
-
-fn scalar_dist_lccdf(family: DistFamily, x: Expr, args: &[Expr]) -> Result<Expr, String> {
-    match family {
-        DistFamily::Normal => Ok(((x - args[0].clone()) / args[1].clone()).normal_lccdf()),
-        DistFamily::LogNormal => Ok(((x.ln() - args[0].clone()) / args[1].clone()).normal_lccdf()),
-        DistFamily::ShiftedLogNormal => {
-            Ok((((x - args[2].clone()).ln() - args[0].clone()) / args[1].clone()).normal_lccdf())
-        }
-        DistFamily::Exponential => Ok(-(args[0].clone() * x)),
-        DistFamily::Weibull => {
-            let (alpha, sigma) = (args[0].clone(), args[1].clone());
-            Ok(-((alpha * (x / sigma).ln()).exp()))
-        }
-        DistFamily::Frechet => {
-            let (alpha, sigma) = (args[0].clone(), args[1].clone());
-            let neg_u = -((-alpha * (x / sigma).ln()).exp());
-            Ok(Expr::c(0.0).log_diff_exp(neg_u))
-        }
-        DistFamily::Gompertz => {
-            let (eta, b) = (args[0].clone(), args[1].clone());
-            Ok(-(eta * (b * x).apply(UnOp::Expm1)))
-        }
-        DistFamily::Pareto => {
-            let (m, alpha) = (args[0].clone(), args[1].clone());
-            Ok(alpha * (m.ln() - x.ln()))
-        }
-        other => Err(format!(
-            "lccdf for `{}` is not yet supported in CompiledDensity lowering",
             other.as_str()
         )),
     }

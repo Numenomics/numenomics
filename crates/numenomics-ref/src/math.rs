@@ -1964,26 +1964,308 @@ fn cauchy_lcdf_lccdf(x: f64, loc: f64, scale: f64) -> Result<(f64, f64), Outcome
         return Err(Outcome::OutsideSupport);
     }
     let z = (x - loc) / scale;
-    let lower_tail = if z < -1.0 {
-        (-1.0 / z).atan() / PI
+    let lower_log = if z < -1.0 {
+        (-1.0 / z).atan().ln() - PI.ln()
+    } else if z > 1.0 {
+        (-(1.0 / z).atan() / PI).ln_1p()
     } else {
-        0.5 + z.atan() / PI
+        (0.5 + z.atan() / PI).ln()
     };
-    let upper_tail = if z > 1.0 {
-        (1.0 / z).atan() / PI
+    let upper_log = if z > 1.0 {
+        (1.0 / z).atan().ln() - PI.ln()
+    } else if z < -1.0 {
+        (-(-1.0 / z).atan() / PI).ln_1p()
     } else {
-        0.5 - z.atan() / PI
+        (0.5 - z.atan() / PI).ln()
     };
-    Ok((lower_tail.ln(), upper_tail.ln()))
+    Ok((lower_log, upper_log))
 }
 
 /// Numerically stable `log(1 - exp(-u))` for `u > 0` (Mächler 2012).
 fn log1mexp_neg(u: f64) -> f64 {
-    if u > LN_2 {
+    if u <= 0.0 {
+        f64::NEG_INFINITY
+    } else if u > LN_2 {
         (-(-u).exp()).ln_1p()
     } else {
         (-(-u).exp_m1()).ln()
     }
+}
+
+/// Self-contained textbook log-space regularized incomplete gamma `(ln P(a, x), ln Q(a, x))`
+/// for `a > 0, x > 0` (series for `x < a + 1`, Lentz CF for `x >= a + 1`).
+#[allow(clippy::many_single_char_names, clippy::similar_names)]
+fn log_gamma_pq_ref(a: f64, x: f64) -> (f64, f64) {
+    const MAX_ITERS: u32 = 200_000;
+    const TINY: f64 = 1e-300;
+    if x < a + 1.0 {
+        let ln_k = a * x.ln() - x - lgamma(a + 1.0);
+        let mut denom = a;
+        let mut term = 1.0;
+        let mut sum = 1.0;
+        for _ in 0..MAX_ITERS {
+            denom += 1.0;
+            term *= x / denom;
+            sum += term;
+            if term <= sum * (0.25 * f64::EPSILON) {
+                break;
+            }
+        }
+        let ln_p = (ln_k + sum.ln()).min(0.0);
+        (ln_p, log1mexp_neg(-ln_p))
+    } else {
+        let ln_k = a * x.ln() - x - lgamma(a);
+        let mut b = x + 1.0 - a;
+        let mut inv_c = 0.0;
+        let mut d = 1.0 / b;
+        let mut h = d;
+        for i in 1..MAX_ITERS {
+            let fi = f64::from(i);
+            let num = -fi * (fi - a);
+            b += 2.0;
+            let wd = num * d + b;
+            d = 1.0 / if wd.abs() < TINY { TINY } else { wd };
+            let wc = b + num * inv_c;
+            let wc_safe = if wc.abs() < TINY { TINY } else { wc };
+            inv_c = 1.0 / wc_safe;
+            let step = d * wc_safe;
+            h *= step;
+            if (step - 1.0).abs() <= f64::EPSILON {
+                break;
+            }
+        }
+        let ln_q = (ln_k + h.ln()).min(0.0);
+        (log1mexp_neg(-ln_q), ln_q)
+    }
+}
+
+/// Textbook Lentz continued fraction for the incomplete beta function (DLMF 8.17.22).
+#[allow(clippy::many_single_char_names, clippy::similar_names)]
+fn beta_cf_ref(a: f64, b: f64, x: f64) -> f64 {
+    const MAX_ITERS: u32 = 200_000;
+    const TINY: f64 = 1e-300;
+    let nonzero = |v: f64| if v.abs() < TINY { TINY } else { v };
+    let mut c = 1.0;
+    let mut d = 1.0 / nonzero(1.0 - (a + b) * x / (a + 1.0));
+    let mut h = d;
+    for m in 1..MAX_ITERS {
+        let fm = f64::from(m);
+        let k = a + 2.0 * fm;
+        let mut step = 1.0;
+        for num in [
+            fm * (b - fm) * x / ((k - 1.0) * k),
+            -(a + fm) * (a + b + fm) * x / (k * (k + 1.0)),
+        ] {
+            d = 1.0 / nonzero(1.0 + num * d);
+            c = nonzero(1.0 + num / c);
+            step = d * c;
+            h *= step;
+        }
+        if (step - 1.0).abs() <= 2.0 * f64::EPSILON {
+            break;
+        }
+    }
+    h
+}
+
+/// Stirling correction `ln Gamma(x) - [(x - 1/2) ln x - x + ln(2 pi) / 2]` for `x >= 10`.
+fn stirling_tail_ref(x: f64) -> f64 {
+    let r = 1.0 / x;
+    let r2 = r * r;
+    r * (1.0 / 12.0
+        + r2 * (-1.0 / 360.0
+            + r2 * (1.0 / 1260.0
+                + r2 * (-1.0 / 1680.0
+                    + r2 * (1.0 / 1188.0 + r2 * (-691.0 / 360_360.0 + r2 * (1.0 / 156.0)))))))
+}
+
+/// Cancellation-free `-ln(a * B(a, b)) = ln Gamma(a + b) - ln Gamma(a + 1) - ln Gamma(b)`
+/// for `a, b > 0` (avoids catastrophic `lgamma(a + b) - lgamma(a)` cancellation when `a` or `b` is huge).
+#[allow(clippy::many_single_char_names, clippy::similar_names)]
+fn neg_ln_a_beta_ref(a: f64, b: f64) -> f64 {
+    let half_ln_2pi = 0.5 * (2.0 * PI).ln();
+    if a < 10.0 && b < 10.0 {
+        lgamma(a + b) - lgamma(a + 1.0) - lgamma(b)
+    } else if a < 10.0 {
+        let u = a / b;
+        let ln1p_u = u.ln_1p();
+        let b_u_minus_ln1p = if u < 1e-4 {
+            a * u * (0.5 - u * (1.0 / 3.0 - u * (0.25 - u * (0.2 - u / 6.0))))
+        } else {
+            a - b * ln1p_u
+        };
+        -(lgamma(a + 1.0) + b_u_minus_ln1p + 0.5 * ln1p_u - a * (a + b).ln() + stirling_tail_ref(b)
+            - stirling_tail_ref(a + b))
+    } else if b < 10.0 {
+        let u = b / a;
+        let ln1p_u = u.ln_1p();
+        let a_u_minus_ln1p = if u < 1e-4 {
+            b * u * (0.5 - u * (1.0 / 3.0 - u * (0.25 - u * (0.2 - u / 6.0))))
+        } else {
+            b - a * ln1p_u
+        };
+        -(lgamma(b) + a_u_minus_ln1p + 0.5 * ln1p_u - b * (a + b).ln() + stirling_tail_ref(a)
+            - stirling_tail_ref(a + b))
+            - a.ln()
+    } else {
+        let (p, q) = if a <= b { (a, b) } else { (b, a) };
+        let u = p / q;
+        let ln_q_over_pq = -u.ln_1p();
+        let ln_p_over_pq = (p / (p + q)).ln();
+        let ln_b = (p - 0.5) * ln_p_over_pq
+            + (q - 0.5) * ln_q_over_pq
+            + (half_ln_2pi - 0.5 * (p + q).ln())
+            + stirling_tail_ref(p)
+            + stirling_tail_ref(q)
+            - stirling_tail_ref(p + q);
+        -ln_b - a.ln()
+    }
+}
+
+/// Self-contained log-space regularized incomplete beta `(ln I_x(a, b), ln(1 - I_x(a, b)))`
+/// given cancellation-free `(x, y = 1 - x, log_x, log_y)` with `a, b > 0`.
+fn log_inc_beta_xy_ref(a: f64, b: f64, x: f64, y: f64, log_x: f64, log_y: f64) -> (f64, f64) {
+    if x < (a + 1.0) / (a + b + 2.0) {
+        let neg_ln_ab = neg_ln_a_beta_ref(a, b);
+        let ln_i = (neg_ln_ab + a * log_x + b * log_y + beta_cf_ref(a, b, x).ln()).min(0.0);
+        (ln_i, log1mexp_neg(-ln_i))
+    } else {
+        let neg_ln_ba = neg_ln_a_beta_ref(b, a);
+        let ln_c = (neg_ln_ba + a * log_x + b * log_y + beta_cf_ref(b, a, y).ln()).min(0.0);
+        (log1mexp_neg(-ln_c), ln_c)
+    }
+}
+
+/// Cancellation-free `(ln I_{u/(u+v)}(a, b), ln I_{v/(u+v)}(b, a))` for `a, b, u, v > 0`.
+#[allow(clippy::many_single_char_names, clippy::similar_names)]
+fn log_inc_beta_ratio_ref(a: f64, b: f64, u: f64, v: f64) -> (f64, f64) {
+    let (x, y, log_x, log_y) = if u <= v {
+        let r = u / v;
+        let ln1p_r = r.ln_1p();
+        let inv = 1.0 / (1.0 + r);
+        (r * inv, inv, u.ln() - v.ln() - ln1p_r, -ln1p_r)
+    } else {
+        let r = v / u;
+        let ln1p_r = r.ln_1p();
+        let inv = 1.0 / (1.0 + r);
+        (inv, r * inv, -ln1p_r, v.ln() - u.ln() - ln1p_r)
+    };
+    log_inc_beta_xy_ref(a, b, x, y, log_x, log_y)
+}
+
+/// Self-contained log-space `(lcdf, lccdf)` for `student_t(nu, mu, sigma)` (`nu > 0, sigma > 0`).
+#[allow(clippy::many_single_char_names, clippy::similar_names)]
+fn student_t_lcdf_lccdf_ref(x: f64, nu: f64, mu: f64, sigma: f64) -> (f64, f64) {
+    let t = (x - mu) / sigma;
+    if t == 0.0 {
+        return (-LN_2, -LN_2);
+    }
+    let abs_t = t.abs();
+    // Large-`nu`, small-`t^2 / nu` Hill (1970) asymptotic so huge `nu` avoids Lanczos cancellation.
+    if nu >= 1e5 && abs_t < 1e150 {
+        let u = (abs_t / nu.sqrt()).powi(2);
+        if u <= 1e-4 {
+            let a = nu - 0.5;
+            let z = if u < 1e-200 { t * t } else { a * u.ln_1p() };
+            let mag = if nu < 1e30 {
+                let b = 48.0 * a * a;
+                let corr = ((((-0.4 * z - 3.3) * z - 24.0) * z - 85.5) / (0.8 * z * z + 100.0 + b)
+                    + z
+                    + 3.0)
+                    / b;
+                (1.0 + corr) * z.sqrt()
+            } else {
+                z.sqrt()
+            };
+            let s = if t > 0.0 { mag } else { -mag };
+            return (std_normal_lcdf(s), std_normal_lcdf(-s));
+        }
+    }
+    let ln_s = abs_t.ln() - 0.5 * nu.ln();
+    let (px, py, log_x, log_y) = if ln_s > 20.0 {
+        let inv_s2 = if ln_s > 170.0 {
+            0.0
+        } else {
+            (-2.0 * ln_s).exp()
+        };
+        let ln1p_inv = inv_s2.ln_1p();
+        (
+            inv_s2 / (1.0 + inv_s2),
+            1.0 / (1.0 + inv_s2),
+            -2.0 * ln_s - ln1p_inv,
+            -ln1p_inv,
+        )
+    } else if ln_s < -20.0 {
+        let u = (2.0 * ln_s).exp();
+        let ln1p_u = u.ln_1p();
+        (1.0 / (1.0 + u), u / (1.0 + u), -ln1p_u, 2.0 * ln_s - ln1p_u)
+    } else {
+        let u = (abs_t / nu.sqrt()).powi(2);
+        let ln1p_u = u.ln_1p();
+        (1.0 / (1.0 + u), u / (1.0 + u), -ln1p_u, u.ln() - ln1p_u)
+    };
+    let (ln_ibeta, _) = log_inc_beta_xy_ref(0.5 * nu, 0.5, px, py, log_x, log_y);
+    let tail = -LN_2 + ln_ibeta;
+    let body = (-0.5 * ln_ibeta.exp().min(1.0)).ln_1p();
+    if t > 0.0 { (body, tail) } else { (tail, body) }
+}
+
+/// Self-contained log-space `(lcdf, lccdf)` for `half_student_t(nu, sigma)` (`nu > 0, sigma > 0`).
+#[allow(clippy::many_single_char_names, clippy::similar_names)]
+fn half_student_t_lcdf_lccdf_ref(x: f64, nu: f64, sigma: f64) -> (f64, f64) {
+    if x <= 0.0 {
+        return (f64::NEG_INFINITY, 0.0);
+    }
+    let z = x / sigma;
+    if nu >= 1e5 && z < 1e150 {
+        let u = (z / nu.sqrt()).powi(2);
+        if u <= 1e-4 {
+            let a = nu - 0.5;
+            let zv = if u < 1e-200 { z * z } else { a * u.ln_1p() };
+            let mag = if nu < 1e30 {
+                let b = 48.0 * a * a;
+                let corr = ((((-0.4 * zv - 3.3) * zv - 24.0) * zv - 85.5)
+                    / (0.8 * zv * zv + 100.0 + b)
+                    + zv
+                    + 3.0)
+                    / b;
+                (1.0 + corr) * zv.sqrt()
+            } else {
+                zv.sqrt()
+            };
+            let lccdf = (LN_2 + std_normal_lcdf(-mag)).min(0.0);
+            let lcdf = if mag < 0.5 {
+                erf_approx(mag * std::f64::consts::FRAC_1_SQRT_2).ln()
+            } else {
+                log1mexp_neg(-lccdf)
+            };
+            return (lcdf, lccdf);
+        }
+    }
+    let ln_s = z.ln() - 0.5 * nu.ln();
+    let (px, py, log_x, log_y) = if ln_s > 20.0 {
+        let inv_s2 = if ln_s > 170.0 {
+            0.0
+        } else {
+            (-2.0 * ln_s).exp()
+        };
+        let ln1p_inv = inv_s2.ln_1p();
+        (
+            inv_s2 / (1.0 + inv_s2),
+            1.0 / (1.0 + inv_s2),
+            -2.0 * ln_s - ln1p_inv,
+            -ln1p_inv,
+        )
+    } else if ln_s < -20.0 {
+        let u = (2.0 * ln_s).exp();
+        let ln1p_u = u.ln_1p();
+        (1.0 / (1.0 + u), u / (1.0 + u), -ln1p_u, 2.0 * ln_s - ln1p_u)
+    } else {
+        let u = (z / nu.sqrt()).powi(2);
+        let ln1p_u = u.ln_1p();
+        (1.0 / (1.0 + u), u / (1.0 + u), -ln1p_u, u.ln() - ln1p_u)
+    };
+    log_inc_beta_xy_ref(0.5, 0.5 * nu, py, px, log_y, log_x)
 }
 
 /// Evaluates `(lcdf, lccdf)` for supported scalar distribution families.
@@ -2006,6 +2288,74 @@ fn scalar_dist_lcdf_lccdf(
             normal_lcdf(x, args[0], args[1]),
             normal_lccdf(x, args[0], args[1]),
         )),
+        DistFamily::StudentT if args[0] > 0.0 && args[2] > 0.0 => {
+            Ok(student_t_lcdf_lccdf_ref(x, args[0], args[1], args[2]))
+        }
+        DistFamily::HalfStudentT if args[0] > 0.0 && args[1] > 0.0 => {
+            Ok(half_student_t_lcdf_lccdf_ref(x, args[0], args[1]))
+        }
+        DistFamily::Gamma if args[0] > 0.0 && args[1] > 0.0 => {
+            if x <= 0.0 {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else {
+                Ok(log_gamma_pq_ref(args[0], args[1] * x))
+            }
+        }
+        DistFamily::InvGamma if args[0] > 0.0 && args[1] > 0.0 => {
+            if x <= 0.0 {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else {
+                let (ln_p, ln_q) = log_gamma_pq_ref(args[0], args[1] / x);
+                Ok((ln_q, ln_p))
+            }
+        }
+        DistFamily::Beta if args[0] > 0.0 && args[1] > 0.0 => {
+            if x <= 0.0 {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else if x >= 1.0 {
+                Ok((0.0, f64::NEG_INFINITY))
+            } else {
+                Ok(log_inc_beta_xy_ref(
+                    args[0],
+                    args[1],
+                    x,
+                    1.0 - x,
+                    x.ln(),
+                    (-x).ln_1p(),
+                ))
+            }
+        }
+        DistFamily::Poisson if args[0] > 0.0 => {
+            let k = x.floor();
+            if k < 0.0 {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else {
+                let (ln_p, ln_q) = log_gamma_pq_ref(k + 1.0, args[0]);
+                Ok((ln_q, ln_p))
+            }
+        }
+        DistFamily::Binomial if args[0] >= 0.0 && args[1] > 0.0 && args[1] < 1.0 => {
+            let (n, p) = (args[0], args[1]);
+            let k = x.floor();
+            if k < 0.0 {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else if k >= n {
+                Ok((0.0, f64::NEG_INFINITY))
+            } else {
+                let (ln_i, ln_c) =
+                    log_inc_beta_xy_ref(k + 1.0, n - k, p, 1.0 - p, p.ln(), (-p).ln_1p());
+                Ok((ln_c, ln_i))
+            }
+        }
+        DistFamily::NegBinomial2 if args[0] > 0.0 && args[1] > 0.0 => {
+            let (mu, phi) = (args[0], args[1]);
+            let k = x.floor();
+            if k < 0.0 {
+                Ok((f64::NEG_INFINITY, 0.0))
+            } else {
+                Ok(log_inc_beta_ratio_ref(phi, k + 1.0, phi, mu))
+            }
+        }
         DistFamily::HalfNormal if args[0] > 0.0 => {
             if x <= 0.0 {
                 Ok((f64::NEG_INFINITY, 0.0))
@@ -2144,8 +2494,13 @@ fn scalar_dist_lcdf_lccdf(
             }
         }
         DistFamily::Normal
+        | DistFamily::StudentT
+        | DistFamily::HalfStudentT
         | DistFamily::HalfNormal
         | DistFamily::Exponential
+        | DistFamily::Gamma
+        | DistFamily::InvGamma
+        | DistFamily::Beta
         | DistFamily::LogNormal
         | DistFamily::Uniform
         | DistFamily::HalfCauchy
@@ -2156,7 +2511,10 @@ fn scalar_dist_lcdf_lccdf(
         | DistFamily::ShiftedLogNormal
         | DistFamily::GenExtremeValue
         | DistFamily::Wiener
-        | DistFamily::Pareto => Err(Outcome::OutsideSupport),
+        | DistFamily::Pareto
+        | DistFamily::Poisson
+        | DistFamily::Binomial
+        | DistFamily::NegBinomial2 => Err(Outcome::OutsideSupport),
         other => Err(Outcome::Fault {
             site,
             kind: FaultKind::UnsupportedOperation,
@@ -2277,7 +2635,14 @@ pub fn scalar_dist_trunc_logp(
             return Outcome::OutsideSupport;
         }
     }
-    let log_norm = match scalar_interval_log_prob(family, args, lo, hi, site) {
+    // For discrete distributions truncated to the closed integer interval `[lo, hi]`,
+    // `P(lo <= Y <= hi) = F(floor(hi)) - F(ceil(lo) - 1)` so the truncated PMF sums to 1.
+    let (norm_lo, norm_hi) = if family.is_discrete() {
+        (lo.map(|a| a.ceil() - 1.0), hi.map(f64::floor))
+    } else {
+        (lo, hi)
+    };
+    let log_norm = match scalar_interval_log_prob(family, args, norm_lo, norm_hi, site) {
         Ok(v) => v,
         Err(o) => return o,
     };
