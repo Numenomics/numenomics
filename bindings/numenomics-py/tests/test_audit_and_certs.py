@@ -78,6 +78,48 @@ class TestAuditAndCertificates(unittest.TestCase):
         self.assertTrue(report["passed"], report)
         self.assertLess(report["max_diff"], report["tolerance"])
 
+    def test_ppl_explain_reports_certificates_verified_structured_dim_and_v010_digests(self) -> None:
+        structured_src = """
+model structured_dims[K5, K4, K3]() {
+    p: simplex[K5] ~ dirichlet(ones(K5))
+    L: chol_corr[K4] ~ lkj_corr_chol(2.0)
+    S: spd[K3] ~ flat()
+    z: zero_sum[K5] ~ normal(0.0, 1.0)
+}
+"""
+        structured_data = {"dims": {"K5": 5, "K4": 4, "K3": 3}}
+        exp_struct = json.loads(
+            numenomics.ppl_explain(structured_src, json.dumps(structured_data))
+        )
+        self.assertEqual(exp_struct["orig_dim"], 35)
+        self.assertEqual(exp_struct["reduced_dim"], 20)
+        self.assertEqual(exp_struct["certificates_verified"], 0)
+
+        conj_src = """
+model efron_morris[N](at_bats: int[N], hits: int[N]) {
+    m: unit ~ uniform(0.0, 1.0)
+    kappa: lower(1.0) ~ flat()
+    potential(kappa) += log(1.5) - 2.5 * log(kappa)
+    plate i in N {
+        phi[i]: unit ~ beta(m * kappa, (1.0 - m) * kappa)
+        observe hits[i] ~ binomial(at_bats[i], phi[i])
+    }
+}
+"""
+        conj_data = {"dims": {"N": 4}, "at_bats": [45, 45, 45, 45], "hits": [18, 17, 16, 15]}
+        exp_conj = json.loads(numenomics.ppl_explain(conj_src, json.dumps(conj_data)))
+        self.assertEqual(exp_conj["orig_dim"], 6)
+        self.assertEqual(exp_conj["reduced_dim"], 2)
+        self.assertEqual(exp_conj["certificates_verified"], 1)
+        fired = [
+            d
+            for d in exp_conj["decisions"]
+            if d["rule"] == "pass4.conjugate_beta_binomial" and d["status"] == "fired"
+        ]
+        self.assertEqual(len(fired), 1, exp_conj["decisions"])
+        self.assertIsInstance(fired[0]["certificate_digest"], str)
+        self.assertEqual(len(fired[0]["certificate_digest"]), 64)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1088,6 +1088,55 @@ function _ppl_encode_named_loos(named_loos)::String
     end
 end
 
+function _validate_no_unseen_dim_encodings(
+    train_encodings::Dict{String, Vector{String}},
+    got_encodings::Dict{String, Vector{String}},
+    op::AbstractString,
+)
+    extra_dims = sort!(collect(setdiff(keys(got_encodings), keys(train_encodings))))
+    if !isempty(extra_dims)
+        error(
+            "$(op)() cannot encode categorical/string group labels for index dimension(s) " *
+            "$(extra_dims) without a persisted training dictionary (`dim_encodings` missing)",
+        )
+    end
+    for (dim_name, got_levels) in got_encodings
+        train_levels = train_encodings[dim_name]
+        if length(got_levels) > length(train_levels) &&
+           got_levels[1:length(train_levels)] == train_levels
+            unseen = got_levels[(length(train_levels) + 1):end]
+            error(
+                "$(op)() rejected unseen level(s) $(unseen) for index dimension `$(dim_name)` " *
+                "(training levels: $(train_levels))",
+            )
+        end
+        if got_levels != train_levels
+            error(
+                "$(op)() group encoding mismatch for index dimension `$(dim_name)` " *
+                "(expected $(train_levels), got $(got_levels))",
+            )
+        end
+    end
+    return nothing
+end
+
+function _resolve_ppl_data_for_fit(
+    fit::NumFit,
+    data,
+    op::AbstractString,
+)::String
+    if data isa TabularDataResult
+        _validate_tabular_result_for_predict(fit, data)
+        _validate_no_unseen_dim_encodings(fit.dim_encodings, data.dim_encodings, op)
+        return data.data_json
+    elseif _is_tabular_input(data)
+        res = prepare_tabular_data(data, fit)
+        _validate_no_unseen_dim_encodings(fit.dim_encodings, res.dim_encodings, op)
+        return res.data_json
+    end
+    return _ppl_encode_json(data)
+end
+
 """
     loo_num(fit::NumFit, data=nothing) -> Dict{String, Any}
 
@@ -1095,7 +1144,7 @@ Compute Hurwitz-Zeta debiased PSIS-LOO-CV and WAIC diagnostics for a [`NumFit`](
 artifact against `data`.
 """
 function loo_num(fit::NumFit, data = nothing)::Dict{String, Any}
-    data_str, _, _ = _resolve_ppl_data(fit.num_source, data; model = fit.model_name)
+    data_str = _resolve_ppl_data_for_fit(fit, data, "loo_num")
     out_ref = Ref{Ptr{Cchar}}(C_NULL)
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
     status = ccall(
@@ -1151,7 +1200,7 @@ function priorsense_num(
     data = nothing;
     alpha::Real = 1.05,
 )::Dict{String, Any}
-    data_str, _, _ = _resolve_ppl_data(fit.num_source, data; model = fit.model_name)
+    data_str = _resolve_ppl_data_for_fit(fit, data, "priorsense_num")
     out_ref = Ref{Ptr{Cchar}}(C_NULL)
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
     status = ccall(

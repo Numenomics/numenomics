@@ -312,3 +312,64 @@ model bounded[Obs](p: interval(0, 1)[Obs], y: real[Obs]) {
     "violates (support|upper bound|lower bound)"
   )
 })
+
+test_that("loo_num and priorsense_num preserve non-lexicographic dim_encodings and reject unseen levels", {
+  skip_if_not(
+    !is.null(numenomics:::.num_native_fn("numenomics_ppl_sample")) ||
+      !inherits(try(numenomics:::.num_find_cli(), silent = TRUE), "try-error"),
+    "neither native extendr nor numenomics CLI binary available"
+  )
+
+  schools_num <- "
+model schools[School, Obs](
+    school: index[School][Obs],
+    y: real[Obs]
+) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(5)
+    sigma: positive ~ exponential(1)
+    plate g in School {
+        alpha[g] ~ normal(mu, tau)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(alpha[school[i]], sigma)
+    }
+}
+"
+  # Non-lexicographic factor levels: "B" -> ID 0 (y ~ -5), "A" -> ID 1 (y ~ +5).
+  df_factor <- data.frame(
+    school = factor(c("B", "B", "B", "B", "A", "A", "A", "A"), levels = c("B", "A")),
+    y = c(-5.1, -4.9, -5.0, -5.05, 5.1, 4.9, 5.0, 5.05)
+  )
+  fit <- sample_num(schools_num, df_factor, chains = 2L, warmup = 40L, draws = 40L, seed = 42)
+  expect_equal(as.character(fit$dim_encodings$School), c("B", "A"))
+
+  # Plain character vector would sort lexicographically to ["A", "B"] if dim_encodings were dropped!
+  df_char <- data.frame(
+    school = c("A", "A", "A", "A", "B", "B", "B", "B"),
+    y = c(5.1, 4.9, 5.0, 5.05, -5.1, -4.9, -5.0, -5.05),
+    stringsAsFactors = FALSE
+  )
+  ref_list <- list(
+    dims = list(School = 2L, Obs = 8L),
+    school = c(1L, 1L, 1L, 1L, 0L, 0L, 0L, 0L),
+    y = c(5.1, 4.9, 5.0, 5.05, -5.1, -4.9, -5.0, -5.05)
+  )
+  loo_char <- loo_num(fit, df_char)
+  loo_ref <- loo_num(fit, ref_list)
+  expect_equal(loo_char$elpd_loo, loo_ref$elpd_loo, tolerance = 1e-9)
+
+  ps_char <- priorsense_num(fit, df_char)
+  ps_ref <- priorsense_num(fit, ref_list)
+  expect_equal(ps_char$lik_pareto_k_hi, ps_ref$lik_pareto_k_hi, tolerance = 1e-9)
+  expect_equal(ps_char$params$lik_sensitivity, ps_ref$params$lik_sensitivity, tolerance = 1e-9)
+
+  # Unseen level "C" must be rejected by both loo_num() and priorsense_num().
+  df_unseen <- data.frame(
+    school = c("A", "B", "C"),
+    y = c(5.0, -5.0, 0.0),
+    stringsAsFactors = FALSE
+  )
+  expect_error(loo_num(fit, df_unseen), "unseen level")
+  expect_error(priorsense_num(fit, df_unseen), "unseen level")
+})

@@ -7,25 +7,22 @@
 //! Every `extern "C"` boundary is guarded by `catch_unwind` so Rust panics never unwind
 //! into foreign runtimes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::time::Instant;
 
-use numenomics_cert::{
-    RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
-    RULE_NON_CENTER,
-};
 use numenomics_lower::{
     InferenceMode, LooResult, NumFit, PosteriorSbcConfig, PplLaplaceOptions, PplOptimizeOptions,
     PplPathfinderOptions, PredictData, PredictKind, SampleConfig, SbcConfig, SbcMode, attach_emits,
-    audit_plan, compute_loo, laplace_posterior, loo_compare, optimize_posterior,
-    parse_bound_data_str, parse_named_loos_str, pathfinder_posterior, power_scale_sensitivity,
-    predict_with_kind, replay_plan_certificates, run_posterior_sbc, run_sbc,
-    sample_reduced_posterior, stacking_weights,
+    audit_plan, compute_loo, laplace_posterior, loo_compare, normalize_explain_dim_header,
+    optimize_posterior, parse_bound_data_str, parse_named_loos_str, pathfinder_posterior,
+    power_scale_sensitivity, predict_with_kind, replay_plan_certificates, run_posterior_sbc,
+    run_sbc, sample_reduced_posterior, stacking_weights, try_count_reduced_coords,
+    try_count_state_coords,
 };
-use numenomics_model::{DecisionStatus, DimId, Model, Outcome, Size, Support, VarDecl, VarKind};
+use numenomics_model::{DecisionStatus, Model, Outcome, Support, VarKind};
 use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_stan_import::import_stan;
@@ -261,32 +258,6 @@ fn bound_to_data_env(bound: BoundData) -> DataEnv {
     }
 }
 
-fn resolve_dim_len(model: &Model, dim_id: DimId, dim_sizes: &BTreeMap<String, usize>) -> usize {
-    let Some(d) = model.dim(dim_id) else {
-        return 1;
-    };
-    match &d.size {
-        Size::Static(n) => *n,
-        Size::Dynamic(name) => dim_sizes.get(name).copied().unwrap_or(1),
-    }
-}
-
-fn count_state_coords(
-    vars: &[VarDecl],
-    model: &Model,
-    dim_sizes: &BTreeMap<String, usize>,
-) -> usize {
-    let mut total = 0usize;
-    for v in vars {
-        let mut prod = 1usize;
-        for &did in &v.ty.dims {
-            prod = prod.saturating_mul(resolve_dim_len(model, did, dim_sizes));
-        }
-        total = total.saturating_add(prod);
-    }
-    total
-}
-
 fn compile_error_json(err: &CompileError) -> Value {
     let (stage, diagnostics) = match err {
         CompileError::Parse(e) => (
@@ -500,16 +471,19 @@ pub unsafe extern "C" fn numenomics_ppl_explain(
             Ok(c) => c,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
         };
-        let explain_text = plan.explain(&dim_sizes);
-        let orig_dim = count_state_coords(&plan.pre_density.state_vars, &plan.model, &dim_sizes);
-        let reduced_dim =
-            count_state_coords(&plan.post_constrained.state_vars, &plan.model, &dim_sizes);
+        let orig_dim =
+            try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &dim_sizes);
+        let reduced_dim = try_count_reduced_coords(&plan, &dim_sizes);
+        let explain_text =
+            normalize_explain_dim_header(&plan.explain(&dim_sizes), orig_dim, reduced_dim);
 
-        let mut fp_iter = plan.fp_stabilizations.iter();
-        let mut hmm_iter = plan.hmm_marginals.iter();
-        let mut elim_iter = plan.eliminations.iter();
-        let mut mv_iter = plan.mv_eliminations.iter();
-        let mut nc_iter = plan.non_centerings.iter();
+        let mut cert_digests: BTreeMap<(u8, String), VecDeque<String>> = BTreeMap::new();
+        for step in plan.certificate_steps() {
+            cert_digests
+                .entry((step.pass, step.certificate.rule_id.clone()))
+                .or_default()
+                .push_back(step.certificate.digest.to_hex());
+        }
         let decisions: Vec<Value> = plan
             .decisions
             .iter()
@@ -521,24 +495,9 @@ pub unsafe extern "C" fn numenomics_ppl_explain(
                 };
                 let rule_str = d.rule.to_string();
                 let cert_digest = if d.status == DecisionStatus::Fired {
-                    match (d.pass, rule_str.as_str()) {
-                        (1, RULE_FP_STABILIZE) => {
-                            fp_iter.next().map(|item| item.certificate.digest.to_hex())
-                        }
-                        (3, RULE_HMM_MARGINAL) => {
-                            hmm_iter.next().map(|item| item.certificate.digest.to_hex())
-                        }
-                        (4, RULE_LOGQUAD_BLOCK_DIAG) => elim_iter
-                            .next()
-                            .map(|item| item.certificate.digest.to_hex()),
-                        (4, RULE_LOGQUAD_BLOCK_DIAG_MV) => {
-                            mv_iter.next().map(|item| item.certificate.digest.to_hex())
-                        }
-                        (5, RULE_NON_CENTER) => {
-                            nc_iter.next().map(|item| item.certificate.digest.to_hex())
-                        }
-                        _ => None,
-                    }
+                    cert_digests
+                        .get_mut(&(d.pass, rule_str.clone()))
+                        .and_then(VecDeque::pop_front)
                 } else {
                     None
                 };
@@ -1933,4 +1892,92 @@ pub unsafe extern "C" fn numenomics_ppl_bind_tabular_predict(
             "panic in numenomics_ppl_bind_tabular_predict",
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::numenomics_string_free;
+
+    fn call_explain(src: &str, data_json: &str) -> Value {
+        let c_src = CString::new(src).expect("src cstr");
+        let c_data = CString::new(data_json).expect("data cstr");
+        let mut out_json: *mut c_char = ptr::null_mut();
+        let mut out_err: *mut NumenomicsError = ptr::null_mut();
+        // SAFETY: Valid C strings and writable out pointers.
+        let rc = unsafe {
+            numenomics_ppl_explain(
+                c_src.as_ptr(),
+                c_data.as_ptr(),
+                ptr::null(),
+                6,
+                &raw mut out_json,
+                &raw mut out_err,
+            )
+        };
+        assert_eq!(rc, NUMENOMICS_OK, "explain failed with code {rc}");
+        assert!(out_err.is_null());
+        assert!(!out_json.is_null());
+        // SAFETY: `out_json` is a NUL-terminated UTF-8 string allocated by `numenomics_ppl_explain`.
+        let text = unsafe { CStr::from_ptr(out_json) }
+            .to_str()
+            .expect("utf8")
+            .to_owned();
+        // SAFETY: Freed via matching FFI destructor.
+        unsafe {
+            numenomics_string_free(out_json);
+        }
+        serde_json::from_str(&text).expect("valid explain json")
+    }
+
+    #[test]
+    fn ffi_explain_reports_unconstrained_structured_reduced_dim_and_v010_digests() {
+        let structured_src = r"
+model structured_dims[K5, K4, K3]() {
+    p: simplex[K5] ~ dirichlet(ones(K5))
+    L: chol_corr[K4] ~ lkj_corr_chol(2.0)
+    S: spd[K3] ~ flat()
+    z: zero_sum[K5] ~ normal(0.0, 1.0)
+}
+";
+        let structured_data = r#"{"dims":{"K5":5,"K4":4,"K3":3}}"#;
+        let doc = call_explain(structured_src, structured_data);
+        assert_eq!(doc["orig_dim"], 35);
+        assert_eq!(doc["reduced_dim"], 20);
+        assert_eq!(doc["certificates_verified"], 0);
+        assert!(
+            doc["explain"]
+                .as_str()
+                .unwrap_or("")
+                .contains("35 → 20 sampling dimensions"),
+            "explain header mismatch: {}",
+            doc["explain"]
+        );
+
+        let conj_src = r"
+model efron_morris[N](at_bats: int[N], hits: int[N]) {
+    m: unit ~ uniform(0.0, 1.0)
+    kappa: lower(1.0) ~ flat()
+    potential(kappa) += log(1.5) - 2.5 * log(kappa)
+    plate i in N {
+        phi[i]: unit ~ beta(m * kappa, (1.0 - m) * kappa)
+        observe hits[i] ~ binomial(at_bats[i], phi[i])
+    }
+}
+";
+        let conj_data = r#"{"dims":{"N":4},"at_bats":[45,45,45,45],"hits":[18,17,16,15]}"#;
+        let conj_doc = call_explain(conj_src, conj_data);
+        assert_eq!(conj_doc["orig_dim"], 6);
+        assert_eq!(conj_doc["reduced_dim"], 2);
+        assert_eq!(conj_doc["certificates_verified"], 1);
+        let decisions = conj_doc["decisions"].as_array().expect("decisions array");
+        let conj_decision = decisions
+            .iter()
+            .find(|d| d["rule"] == "pass4.conjugate_beta_binomial" && d["status"] == "fired")
+            .expect("expected fired pass4.conjugate_beta_binomial decision");
+        let digest = conj_decision["certificate_digest"]
+            .as_str()
+            .expect("v0.10.0 conjugate decision must emit non-null certificate_digest");
+        assert_eq!(digest.len(), 64, "expected 64-hex digest, got {digest}");
+    }
 }

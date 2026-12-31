@@ -1390,4 +1390,92 @@ Base.getindex(v::_MockCatVector, i::Int) = v.pool.levels[v.refs[i]]
         sprint(showerror, e)
     end
     @test err_extra_dim !== nothing && occursin("no persisted training group dictionary", err_extra_dim)
+
+    # 12. P1-3: `loo_num` and `priorsense_num` MUST preserve non-lexicographic `fit.dim_encodings`
+    # (`["B", "A"]`) on plain string Tables.jl inputs and reject unseen levels!
+    cat_ba = _MockCatVector(_MockCatPool(["B", "A"]), UInt32[1, 1, 1, 1, 2, 2, 2, 2])
+    ba_tbl = (
+        school = cat_ba,
+        y = [-5.1, -4.9, -5.0, -5.05, 5.1, 4.9, 5.0, 5.05],
+    )
+    ba_fit = sample_num(schools_num, ba_tbl; chains = 2, warmup = 40, draws = 40, seed = 42)
+    @test ba_fit.dim_encodings["School"] == ["B", "A"]
+
+    plain_str_tbl = (
+        school = ["A", "A", "A", "A", "B", "B", "B", "B"],
+        y = [5.1, 4.9, 5.0, 5.05, -5.1, -4.9, -5.0, -5.05],
+    )
+    ref_dict = Dict(
+        "dims" => Dict("School" => 2, "Obs" => 8),
+        "school" => [1, 1, 1, 1, 0, 0, 0, 0],
+        "y" => [5.1, 4.9, 5.0, 5.05, -5.1, -4.9, -5.0, -5.05],
+    )
+    loo_str = loo_num(ba_fit, plain_str_tbl)
+    loo_ref = loo_num(ba_fit, ref_dict)
+    @test isapprox(Float64(loo_str["elpd_loo"]), Float64(loo_ref["elpd_loo"]); atol = 1e-9)
+
+    ps_str = priorsense_num(ba_fit, plain_str_tbl)
+    ps_ref = priorsense_num(ba_fit, ref_dict)
+    @test isapprox(Float64(ps_str["lik_pareto_k_hi"]), Float64(ps_ref["lik_pareto_k_hi"]); atol = 1e-9)
+    @test isapprox(
+        Float64(ps_str["params"][1]["lik_sensitivity"]),
+        Float64(ps_ref["params"][1]["lik_sensitivity"]);
+        atol = 1e-9,
+    )
+
+    unseen_tbl = (school = ["A", "B", "C"], y = [5.0, -5.0, 0.0])
+    err_loo_unseen = try
+        loo_num(ba_fit, unseen_tbl)
+        nothing
+    catch e
+        sprint(showerror, e)
+    end
+    @test err_loo_unseen !== nothing && occursin("unseen level", err_loo_unseen)
+
+    err_ps_unseen = try
+        priorsense_num(ba_fit, unseen_tbl)
+        nothing
+    catch e
+        sprint(showerror, e)
+    end
+    @test err_ps_unseen !== nothing && occursin("unseen level", err_ps_unseen)
+
+    # 13. P1-5: `explain_num` reports unconstrained structured `reduced_dim` and v0.10.0 digests
+    structured_src = """
+    model structured_dims[K5, K4, K3]() {
+        p: simplex[K5] ~ dirichlet(ones(K5))
+        L: chol_corr[K4] ~ lkj_corr_chol(2.0)
+        S: spd[K3] ~ flat()
+        z: zero_sum[K5] ~ normal(0.0, 1.0)
+    }
+    """
+    exp_struct = explain_num(structured_src, Dict("dims" => Dict("K5" => 5, "K4" => 4, "K3" => 3)))
+    @test exp_struct["orig_dim"] == 35
+    @test exp_struct["reduced_dim"] == 20
+    @test exp_struct["certificates_verified"] == 0
+
+    conj_src = """
+    model efron_morris[N](at_bats: int[N], hits: int[N]) {
+        m: unit ~ uniform(0.0, 1.0)
+        kappa: lower(1.0) ~ flat()
+        potential(kappa) += log(1.5) - 2.5 * log(kappa)
+        plate i in N {
+            phi[i]: unit ~ beta(m * kappa, (1.0 - m) * kappa)
+            observe hits[i] ~ binomial(at_bats[i], phi[i])
+        }
+    }
+    """
+    exp_conj = explain_num(
+        conj_src,
+        Dict("dims" => Dict("N" => 4), "at_bats" => [45, 45, 45, 45], "hits" => [18, 17, 16, 15]),
+    )
+    @test exp_conj["orig_dim"] == 6
+    @test exp_conj["reduced_dim"] == 2
+    @test exp_conj["certificates_verified"] == 1
+    conj_decs = filter(
+        d -> d["rule"] == "pass4.conjugate_beta_binomial" && d["status"] == "fired",
+        exp_conj["decisions"],
+    )
+    @test length(conj_decs) == 1
+    @test conj_decs[1]["certificate_digest"] isa String && length(conj_decs[1]["certificate_digest"]) == 64
 end

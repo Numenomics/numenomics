@@ -1152,6 +1152,62 @@ posterior_sbc <- function(
   loo
 }
 
+.num_validate_no_unseen_dim_encodings <- function(train_encodings, got_encodings, op) {
+  train <- if (is.null(train_encodings)) list() else train_encodings
+  got <- if (is.null(got_encodings)) list() else got_encodings
+  for (dname in names(got)) {
+    train_lvls <- train[[dname]]
+    if (is.null(train_lvls)) {
+      stop(
+        sprintf(
+          "%s() cannot encode categorical/string group labels for index dimension `%s` without a persisted training dictionary (`dim_encodings` missing for `%s`)",
+          op, dname, dname
+        ),
+        call. = FALSE
+      )
+    }
+    expected <- as.character(train_lvls)
+    actual <- as.character(got[[dname]])
+    if (
+      length(actual) > length(expected) &&
+        identical(actual[seq_len(length(expected))], expected)
+    ) {
+      unseen <- actual[(length(expected) + 1L):length(actual)]
+      stop(
+        sprintf(
+          "%s() rejected unseen level(s) for index dimension `%s`: %s (training levels: %s)",
+          op, dname, paste(unseen, collapse = ", "), paste(expected, collapse = ", ")
+        ),
+        call. = FALSE
+      )
+    }
+    if (!identical(actual, expected)) {
+      stop(
+        sprintf(
+          "%s() group encoding mismatch for index dimension `%s` (expected %s, got %s)",
+          op, dname, paste(expected, collapse = ", "), paste(actual, collapse = ", ")
+        ),
+        call. = FALSE
+      )
+    }
+  }
+  invisible(NULL)
+}
+
+.num_resolve_data_for_fit <- function(fit, data, op) {
+  if (inherits(data, "numenomics_tabular_data")) {
+    .num_validate_tabular_result_for_predict(fit, data)
+    .num_validate_no_unseen_dim_encodings(fit$dim_encodings, data$dim_encodings, op)
+    return(data$data_json)
+  }
+  if (.num_is_tabular_data(data)) {
+    res <- .num_prepare_predict_tabular(fit, data)
+    .num_validate_no_unseen_dim_encodings(fit$dim_encodings, res$dim_encodings, op)
+    return(res$newdata_json)
+  }
+  .num_data_to_json(data)
+}
+
 #' Compute PSIS-LOO-CV diagnostics for a `numfit` artifact
 #'
 #' @param fit A `numfit` object created by [sample_num()] or [load_numfit()].
@@ -1162,8 +1218,7 @@ loo_num <- function(fit, data) {
   if (!inherits(fit, "numfit")) {
     stop("loo_num() expects a `numfit` object", call. = FALSE)
   }
-  resolved <- .num_resolve_data_for_model(data, fit$num_source, model_name = fit$model_name)
-  data_json <- resolved$data_json
+  data_json <- .num_resolve_data_for_fit(fit, data, op = "loo_num")
   fn <- .num_native_fn("numenomics_ppl_loo")
   if (!is.null(fn)) {
     return(.num_from_json(fn(.num_fit_to_json(fit), data_json)))
@@ -1220,8 +1275,7 @@ priorsense_num <- function(fit, data, alpha = 1.05) {
   if (!inherits(fit, "numfit")) {
     stop("priorsense_num() expects a `numfit` object", call. = FALSE)
   }
-  resolved <- .num_resolve_data_for_model(data, fit$num_source, model_name = fit$model_name)
-  data_json <- resolved$data_json
+  data_json <- .num_resolve_data_for_fit(fit, data, op = "priorsense_num")
   alpha_num <- as.numeric(alpha)[[1L]]
   fn <- .num_native_fn("numenomics_ppl_priorsense")
   if (!is.null(fn)) {
@@ -1316,9 +1370,12 @@ predict_numfit <- function(
   } else {
     newdata
   }
-  if (!is.null(allow_new_levels)) {
-    nd$allow_new_levels <- isTRUE(allow_new_levels)
+  effective_allow <- if (!is.null(allow_new_levels)) {
+    isTRUE(allow_new_levels)
+  } else {
+    isTRUE(nd$allow_new_levels)
   }
+  nd$allow_new_levels <- effective_allow
   fn <- .num_native_fn("numenomics_ppl_predict")
   if (!is.null(fn)) {
     return(.num_from_json(fn(
@@ -1333,10 +1390,10 @@ predict_numfit <- function(
   on.exit(unlink(c(ff, df)), add = TRUE)
   save_numfit(fit, ff)
   writeLines(.num_data_to_json(nd), df, useBytes = TRUE)
-  allow_flag <- if (identical(allow_new_levels, FALSE)) {
-    "--no-allow-new-levels"
-  } else {
+  allow_flag <- if (effective_allow) {
     "--allow-new-levels"
+  } else {
+    "--no-allow-new-levels"
   }
   args <- c(
     "predict", ff,

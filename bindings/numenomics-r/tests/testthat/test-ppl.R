@@ -518,3 +518,115 @@ test_that("Cascade default mode and fast inference helpers (optimize, laplace, p
   expect_equal(pf$engine, "pathfinder")
   expect_true(is.finite(pf$pareto_k))
 })
+
+test_that("predict_numfit(allow_new_levels = NULL) matches native and CLI fallback defaults", {
+  schools_num <- "
+model schools[School, Obs](
+    school: index[School][Obs],
+    y: real[Obs]
+) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(5)
+    sigma: positive ~ exponential(1)
+    plate g in School {
+        alpha[g] ~ normal(mu, tau)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(alpha[school[i]], sigma)
+    }
+}
+"
+  has_native <- !is.null(numenomics:::.num_native_fn("numenomics_ppl_sample"))
+  has_cli <- !inherits(try(numenomics:::.num_find_cli(), silent = TRUE), "try-error")
+  skip_if_not(has_native || has_cli, "neither native extendr nor numenomics CLI available")
+
+  train_dat <- list(
+    dims = list(School = 2L, Obs = 4L),
+    school = c(0L, 0L, 1L, 1L),
+    y = c(-4.0, -4.1, 4.0, 4.1)
+  )
+  fit <- sample_num(schools_num, train_dat, chains = 1L, warmup = 20L, draws = 20L, seed = 42)
+
+  # Unseen group index 2 with explicit newdata$allow_new_levels = FALSE AND omitted allow_new_levels
+  nd_explicit_false <- list(
+    dims = list(School = 3L, Obs = 1L),
+    school = list(2L),
+    allow_new_levels = FALSE
+  )
+  nd_omitted <- list(
+    dims = list(School = 3L, Obs = 1L),
+    school = list(2L)
+  )
+  nd_explicit_true <- list(
+    dims = list(School = 3L, Obs = 1L),
+    school = list(2L),
+    allow_new_levels = TRUE
+  )
+
+  # Active backend must reject when allow_new_levels = NULL and newdata$allow_new_levels is FALSE or omitted.
+  expect_error(predict_numfit(fit, nd_explicit_false, seed = 7, allow_new_levels = NULL))
+  expect_error(predict_numfit(fit, nd_omitted, seed = 7, allow_new_levels = NULL))
+  pred_true <- predict_numfit(fit, nd_explicit_true, seed = 7, allow_new_levels = NULL)
+  expect_equal(pred_true$n_unseen_groups_drawn, 1L)
+
+  # Also verify CLI fallback flag generation directly when native fn is mocked away.
+  captured_args <- list()
+  orig_native <- numenomics:::.num_native_fn
+  orig_cli <- numenomics:::.num_run_cli
+  testthat::local_mocked_bindings(
+    .num_native_fn = function(...) NULL,
+    .num_run_cli = function(args, ...) {
+      captured_args[[length(captured_args) + 1L]] <<- args
+      '{"kind":"predict","n_obs":1,"n_seen_groups":0,"n_unseen_groups_drawn":0,"summaries":[]}'
+    },
+    .package = "numenomics"
+  )
+  predict_numfit(fit, nd_explicit_false, seed = 7, allow_new_levels = NULL)
+  predict_numfit(fit, nd_omitted, seed = 7, allow_new_levels = NULL)
+  predict_numfit(fit, nd_explicit_true, seed = 7, allow_new_levels = NULL)
+  expect_true("--no-allow-new-levels" %in% captured_args[[1L]])
+  expect_true("--no-allow-new-levels" %in% captured_args[[2L]])
+  expect_true("--allow-new-levels" %in% captured_args[[3L]])
+})
+
+test_that("explain_num reports unconstrained structured reduced_dim, certificates_verified, and v0.10.0 digests", {
+  has_backend <- !is.null(numenomics:::.num_native_fn("numenomics_ppl_explain")) ||
+    !inherits(try(numenomics:::.num_find_cli(), silent = TRUE), "try-error")
+  skip_if_not(has_backend, "neither native extendr nor numenomics CLI available")
+
+  structured_src <- "
+model structured_dims[K5, K4, K3]() {
+    p: simplex[K5] ~ dirichlet(ones(K5))
+    L: chol_corr[K4] ~ lkj_corr_chol(2.0)
+    S: spd[K3] ~ flat()
+    z: zero_sum[K5] ~ normal(0.0, 1.0)
+}
+"
+  exp_struct <- explain_num(structured_src, list(dims = list(K5 = 5L, K4 = 4L, K3 = 3L)))
+  expect_equal(exp_struct$orig_dim, 35L)
+  expect_equal(exp_struct$reduced_dim, 20L)
+  expect_equal(exp_struct$certificates_verified, 0L)
+
+  conj_src <- "
+model efron_morris[N](at_bats: int[N], hits: int[N]) {
+    m: unit ~ uniform(0.0, 1.0)
+    kappa: lower(1.0) ~ flat()
+    potential(kappa) += log(1.5) - 2.5 * log(kappa)
+    plate i in N {
+        phi[i]: unit ~ beta(m * kappa, (1.0 - m) * kappa)
+        observe hits[i] ~ binomial(at_bats[i], phi[i])
+    }
+}
+"
+  exp_conj <- explain_num(
+    conj_src,
+    list(dims = list(N = 4L), at_bats = c(45L, 45L, 45L, 45L), hits = c(18L, 17L, 16L, 15L))
+  )
+  expect_equal(exp_conj$orig_dim, 6L)
+  expect_equal(exp_conj$reduced_dim, 2L)
+  expect_equal(exp_conj$certificates_verified, 1L)
+  dec_df <- exp_conj$decisions
+  conj_rows <- dec_df[dec_df$rule == "pass4.conjugate_beta_binomial" & dec_df$status == "fired", , drop = FALSE]
+  expect_equal(nrow(conj_rows), 1L)
+  expect_true(is.character(conj_rows$certificate_digest[[1L]]) && nchar(conj_rows$certificate_digest[[1L]]) == 64L)
+})

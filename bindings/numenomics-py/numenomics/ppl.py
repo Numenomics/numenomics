@@ -986,7 +986,7 @@ class NumFit:
 
     def loo(self, data: Any) -> dict[str, Any]:
         """Compute PSIS-LOO-CV diagnostics (native extension with CLI fallback)."""
-        bound_data, _, _ = _resolve_data_for_model(data, self.num_source, self.model_name)
+        bound_data = _resolve_data_for_fit(self, data, op="loo")
         native = _native_module()
         if native is not None and hasattr(native, "ppl_loo"):
             return json.loads(native.ppl_loo(self.to_json(), json.dumps(bound_data)))
@@ -994,7 +994,7 @@ class NumFit:
 
     def priorsense(self, data: Any, alpha: float = 1.05) -> dict[str, Any]:
         """Compute power-scaling prior sensitivity diagnostics (native extension with CLI fallback)."""
-        bound_data, _, _ = _resolve_data_for_model(data, self.num_source, self.model_name)
+        bound_data = _resolve_data_for_fit(self, data, op="priorsense")
         native = _native_module()
         if native is not None and hasattr(native, "ppl_priorsense"):
             return json.loads(
@@ -1462,6 +1462,48 @@ def _resolve_data_for_model(
         f"expected data to be a dict, TabularDataResult, or tabular DataFrame/Table, "
         f"got {type(data).__name__}"
     )
+
+
+def _validate_no_unseen_dim_encodings(
+    train_encodings: dict[str, list[str]],
+    got_encodings: dict[str, list[str]],
+    op: str,
+) -> None:
+    for dim_name, got_levels in got_encodings.items():
+        train_levels = train_encodings.get(dim_name)
+        if train_levels is None:
+            raise ValueError(
+                f"{op}() cannot encode categorical/string group labels for index dimension "
+                f"`{dim_name}` without a persisted training dictionary (`dim_encodings` missing "
+                f"for `{dim_name}`)"
+            )
+        expected = list(train_levels)
+        actual = list(got_levels)
+        if len(actual) > len(expected) and actual[: len(expected)] == expected:
+            unseen = actual[len(expected) :]
+            raise ValueError(
+                f"{op}() rejected unseen level(s) {unseen!r} for index dimension `{dim_name}` "
+                f"(training levels: {expected!r})"
+            )
+        if actual != expected:
+            raise ValueError(
+                f"{op}() group encoding mismatch for index dimension `{dim_name}` "
+                f"(expected {expected!r}, got {actual!r})"
+            )
+
+
+def _resolve_data_for_fit(fit: NumFit, data: Any, *, op: str) -> dict[str, Any]:
+    bound_data, _, dim_enc = _resolve_data_for_model(
+        data,
+        fit.num_source,
+        fit.model_name,
+        for_predict=True,
+        known_dim_encodings=fit.dim_encodings or None,
+        fit_json=fit.to_json(),
+    )
+    if dim_enc:
+        _validate_no_unseen_dim_encodings(fit.dim_encodings, dim_enc, op)
+    return bound_data
 
 
 def _attach_tabular_encodings(
