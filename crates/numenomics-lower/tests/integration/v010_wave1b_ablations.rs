@@ -678,3 +678,171 @@ model spatio_temporal_gp[N1, N2](x1: real[N1], x2: real[N2], y: real[N1, N2]) {
     );
     assert_eq!(kron_divs, 0, "Kronecker 2D GP should have zero divergences");
 }
+
+// ============================================================================
+// 4. WAVE 1C: THIN-QR ON `potential += normal_lpdf` 5-SEED ABLATION + AUDIT
+// ============================================================================
+
+#[test]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn wave1c_ablation_thin_qr_potential_normal_lpdf_5_seeds() {
+    let cases: [(&str, &str); 2] = [
+        (
+            "pot_vec_linreg",
+            r#"
+module ablation.thin_qr_pot_vec
+
+model pot_vec_linreg[N, P](X: real[N, P], y: real[N]) {
+    alpha: real ~ flat()
+    beta: real[P] ~ flat()
+    sigma: positive ~ exponential(1.0)
+    potential(alpha, beta, sigma) += normal_lpdf(alpha, 0.0, 5.0)
+        + normal_lpdf(beta, 0.0, 3.0)
+        + normal_lpdf(y, alpha + X @ beta, sigma)
+}
+"#,
+        ),
+        (
+            "pot_dot_linreg",
+            r#"
+module ablation.thin_qr_pot_dot
+
+model pot_dot_linreg[N, P](X: real[N, P], y: real[N]) {
+    alpha: real ~ normal(0.0, 5.0)
+    beta: real[P] ~ normal(0.0, 3.0)
+    sigma: positive ~ exponential(1.0)
+    plate i in N {
+        potential(alpha, beta, sigma) += normal_lpdf(y[i], alpha + dot(X[i], beta), sigma)
+    }
+}
+"#,
+        ),
+    ];
+
+    let n = 100usize;
+    let p = 8usize;
+    let rho = 0.995_f64;
+    let scale = (1.0 - rho * rho).sqrt();
+    let mut x = vec![0.0_f64; n * p];
+    let true_beta = [1.2, -0.9, 0.7, -0.5, 0.4, -0.8, 0.6, -0.3];
+    let mut y = vec![0.0_f64; n];
+    let mut rng_state = 0x5EED_CAFE_BABE_1234_u64;
+    let mut next_unit = || {
+        rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) * 2.0 - 1.0
+    };
+    for i in 0..n {
+        let t = (i as f64 + 0.5) / (n as f64);
+        let base = (2.0 * PI * t).sin() + 0.35 * (4.0 * t).cos();
+        let mut lin = 0.5;
+        for j in 0..p {
+            let jitter = f64::midpoint(next_unit(), next_unit());
+            let val = if j == 0 {
+                base
+            } else {
+                rho * base + scale * jitter
+            };
+            x[i * p + j] = val;
+            lin += val * true_beta[j];
+        }
+        y[i] = lin + 0.25 * ((i as f64) * 1.37).sin();
+    }
+    let bound = BoundData::new()
+        .with_dim("N", n)
+        .with_dim("P", p)
+        .with_reals("X", x)
+        .with_reals("y", y);
+
+    for (name, src) in cases {
+        let model = parse_model(src, name);
+        let qr_plan =
+            compile_plan_with_data(&model, CompileOptions::default(), &bound).expect("qr plan");
+        assert_eq!(
+            qr_plan.thin_qr_rewrites.len(),
+            1,
+            "{name}: expected Thin-QR to fire; plan explain:\n{}",
+            qr_plan.explain(&bound.dim_sizes)
+        );
+        let report = audit_plan(&qr_plan, &bound).expect("thin-QR potential audit_plan");
+        assert!(
+            report.passed && report.max_diff < 1e-11,
+            "{name}: Thin-QR audit failed: max_diff={:.3e}",
+            report.max_diff
+        );
+        assert!(
+            report.grad_passed && report.grad_max_diff < 1e-7,
+            "{name}: Thin-QR grad audit failed: grad_max_diff={:.3e}",
+            report.grad_max_diff
+        );
+
+        let base_plan =
+            compile_plan(&model, CompileOptions::default().with_thin_qr(false)).expect("base plan");
+        let qr_post = ReducedPosterior::bind(qr_plan, &bound).expect("bind qr");
+        let base_post = ReducedPosterior::bind(base_plan, &bound).expect("bind base");
+
+        let mut qr_ess_s_vals = Vec::new();
+        let mut base_ess_s_vals = Vec::new();
+        let mut qr_min_ess_vals = Vec::new();
+        let mut base_min_ess_vals = Vec::new();
+        let mut qr_divs = 0usize;
+        let mut base_divs = 0usize;
+        let mut max_mean_diff = 0.0_f64;
+
+        for &seed in &SEEDS {
+            let cfg = SampleConfig {
+                n_chains: 2,
+                n_warmup: 300,
+                n_draws: 400,
+                seed,
+            };
+            let qr_out = sample_posterior(&qr_post, &cfg, "thin_qr_pot").expect("sample qr");
+            let base_out = sample_posterior(&base_post, &cfg, "base_pot").expect("sample base");
+
+            let (q_min, q_es) = min_ess_and_ess_per_s(&qr_out, &["alpha", "beta", "sigma"]);
+            let (b_min, b_es) = min_ess_and_ess_per_s(&base_out, &["alpha", "beta", "sigma"]);
+            qr_min_ess_vals.push(q_min);
+            base_min_ess_vals.push(b_min);
+            qr_ess_s_vals.push(q_es);
+            base_ess_s_vals.push(b_es);
+            qr_divs += qr_out.divergences;
+            base_divs += base_out.divergences;
+
+            for j in 0..p {
+                let pname = format!("beta[{j}]");
+                let qs = summary_by_name(&qr_out, &pname);
+                let bs = summary_by_name(&base_out, &pname);
+                let z_diff = (qs.mean - bs.mean).abs() / qs.sd.max(bs.sd).max(0.1);
+                max_mean_diff = max_mean_diff.max(z_diff);
+                assert!(
+                    z_diff < 0.45,
+                    "{name} seed={seed} `{pname}` mean parity failed: qr={:.4}±{:.4} vs base={:.4}±{:.4}",
+                    qs.mean,
+                    qs.sd,
+                    bs.mean,
+                    bs.sd
+                );
+            }
+        }
+
+        let mean_qr_es = qr_ess_s_vals.iter().sum::<f64>() / (SEEDS.len() as f64);
+        let mean_base_es = base_ess_s_vals.iter().sum::<f64>() / (SEEDS.len() as f64);
+        let mean_qr_ess = qr_min_ess_vals.iter().sum::<f64>() / (SEEDS.len() as f64);
+        let mean_base_ess = base_min_ess_vals.iter().sum::<f64>() / (SEEDS.len() as f64);
+        let speedup = mean_qr_es / mean_base_es.max(1e-6);
+        eprintln!(
+            "[ABLATION 4 ({name}): Thin-QR potential += normal_lpdf (N={n}, P={p}, rho={rho}, 5 seeds)]\n  \
+             audit: max_diff={:.2e}, grad_max_diff={:.2e}\n  \
+             baseline: min_ESS={mean_base_ess:.1}, ESS/s={mean_base_es:.1}, divs={base_divs}\n  \
+             Thin-QR : min_ESS={mean_qr_ess:.1}, ESS/s={mean_qr_es:.1}, divs={qr_divs}, speedup={speedup:.2}x, max_z_diff={max_mean_diff:.3}",
+            report.max_diff, report.grad_max_diff,
+        );
+        assert_eq!(
+            qr_divs, 0,
+            "{name}: Thin-QR potential += normal_lpdf should have zero divergences"
+        );
+    }
+}

@@ -1577,3 +1577,421 @@ model tamper_qr[N, P](X: real[N, P], y: real[N]) {
     assert!(bad_qr.replay_certificates().is_err());
     assert!(ReducedPosterior::bind(bad_qr, &qr_bound).is_err());
 }
+
+// ============================================================================
+// 8. WAVE 1C: THIN-QR ON `potential += normal_lpdf` SITES + HORSESHOE CONTROLS
+// ============================================================================
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn thin_qr_potential_normal_lpdf_matvec_row_dot_sum_mul_and_combined_parity() {
+    let cases: [(&str, &str); 5] = [
+        (
+            "pot_vec_matvec",
+            r#"
+module test.thin_qr_pot_vec
+
+model pot_vec_matvec[N, P](X: real[N, P], y: real[N]) {
+    alpha: real ~ normal(0.0, 5.0)
+    beta: real[P] ~ normal(0.0, 2.5)
+    sigma: positive ~ exponential(1.0)
+    potential(alpha, beta, sigma) += normal_lpdf(y, alpha + X @ beta, sigma)
+}
+"#,
+        ),
+        (
+            "pot_plated_row_dot",
+            r#"
+module test.thin_qr_pot_dot
+
+model pot_plated_row_dot[N, P](X: real[N, P], y: real[N]) {
+    alpha: real ~ normal(0.0, 5.0)
+    beta: real[P] ~ normal(0.0, 2.5)
+    sigma: positive ~ exponential(1.0)
+    plate i in N {
+        potential(alpha, beta, sigma) += normal_lpdf(y[i], alpha + dot(X[i], beta), sigma)
+    }
+}
+"#,
+        ),
+        (
+            "pot_plated_sum_mul",
+            r#"
+module test.thin_qr_pot_row_sum
+
+model pot_plated_sum_mul[N, P](X: real[N, P], y: real[N]) {
+    alpha: real ~ normal(0.0, 5.0)
+    beta: real[P] ~ normal(0.0, 2.5)
+    sigma: positive ~ exponential(1.0)
+    plate i in N {
+        potential(alpha, beta, sigma) += normal_lpdf(y[i], alpha + sum(X[i] * beta), sigma)
+    }
+}
+"#,
+        ),
+        (
+            "pot_vec_sum_mul",
+            r#"
+module test.thin_qr_pot_vec_sum
+
+model pot_vec_sum_mul[N, P](X: real[N, P], y: real[N]) {
+    alpha: real ~ normal(0.0, 5.0)
+    beta: real[P] ~ normal(0.0, 2.5)
+    sigma: positive ~ exponential(1.0)
+    potential(alpha, beta, sigma) += normal_lpdf(y, alpha + sum(X * beta, P), sigma)
+}
+"#,
+        ),
+        (
+            "pot_combined_flat_prior",
+            r#"
+module test.thin_qr_pot_combined
+
+model pot_combined_flat_prior[N, P](X: real[N, P], y: real[N]) {
+    alpha: real ~ flat()
+    beta: real[P] ~ flat()
+    sigma: positive ~ exponential(1.0)
+    potential(alpha, beta, sigma) += normal_lpdf(alpha, 0.0, 5.0)
+        + normal_lpdf(beta, 0.0, 2.5)
+        + normal_lpdf(y, alpha + X @ beta, sigma)
+}
+"#,
+        ),
+    ];
+
+    let n = 36usize;
+    let p = 4usize;
+    let x = make_correlated_design(n, p, 0.98);
+    let true_beta = [1.4, -0.7, 0.5, -1.0];
+    let mut y = vec![0.0_f64; n];
+    for i in 0..n {
+        let mut lin = 0.6;
+        for j in 0..p {
+            lin += x[i * p + j] * true_beta[j];
+        }
+        #[allow(clippy::cast_precision_loss)]
+        {
+            y[i] = lin + 0.25 * ((i as f64) * 1.19).cos();
+        }
+    }
+    let bound = BoundData::new()
+        .with_dim("N", n)
+        .with_dim("P", p)
+        .with_reals("X", x.clone())
+        .with_reals("y", y);
+    let report = stan_scaled_thin_qr(&x, n, p, ThinQrConfig::default()).expect("stan qr");
+    assert!(report.is_ill_conditioned);
+
+    for (name, src) in cases {
+        let model = parse_model(src, name);
+        let qr_plan =
+            compile_plan_with_data(&model, CompileOptions::default(), &bound).expect("qr compile");
+        assert_eq!(
+            qr_plan.thin_qr_rewrites.len(),
+            1,
+            "{name}: expected Thin-QR to fire on potential += normal_lpdf"
+        );
+        assert_eq!(
+            qr_plan.thin_qr_rewrites[0].certificate.rule_id,
+            RULE_THIN_QR
+        );
+        assert_eq!(
+            qr_plan.thin_qr_rewrites[0].certificate.theorem,
+            THEOREM_THIN_QR
+        );
+        qr_plan
+            .replay_certificates()
+            .unwrap_or_else(|e| panic!("{name}: cert replay failed: {e}"));
+
+        let raw_plan = compile_plan(&model, CompileOptions::default().with_thin_qr(false))
+            .expect("raw compile");
+        assert!(raw_plan.thin_qr_rewrites.is_empty());
+
+        let qr_post = ReducedPosterior::bind(qr_plan, &bound).expect("bind qr");
+        let raw_post = ReducedPosterior::bind(raw_plan, &bound).expect("bind raw");
+
+        for seed_idx in 0..4 {
+            let s = f64::from(seed_idx) * 0.31 - 0.5;
+            let q_qr = vec![
+                0.3 + s,
+                0.4 - 0.5 * s,
+                -0.6 + 0.2 * s,
+                0.7 - 0.4 * s,
+                -0.3 + s,
+                -0.35,
+            ];
+            let theta = &q_qr[1..=p];
+            let beta = thin_qr_reconstruct_beta(&report.r_ast_inv, p, theta);
+            let mut q_raw = q_qr.clone();
+            q_raw[1..=p].copy_from_slice(&beta);
+
+            let (lp_qr, g_qr) = eval_val_grad(&qr_post, &q_qr);
+            let (lp_raw, g_raw) = eval_val_grad(&raw_post, &q_raw);
+
+            let expected_lp = lp_raw + report.log_abs_det_inv;
+            assert!(
+                (lp_qr - expected_lp).abs() < 1e-12,
+                "{name} probe {seed_idx}: logp diff {:.3e}",
+                (lp_qr - expected_lp).abs()
+            );
+            assert!(
+                (g_qr[0] - g_raw[0]).abs() < 1e-10,
+                "{name} probe {seed_idx}: alpha grad diff {:.3e}",
+                (g_qr[0] - g_raw[0]).abs()
+            );
+            assert!(
+                (g_qr[1 + p] - g_raw[1 + p]).abs() < 1e-10,
+                "{name} probe {seed_idx}: log_sigma grad diff {:.3e}",
+                (g_qr[1 + p] - g_raw[1 + p]).abs()
+            );
+            for k in 0..p {
+                let mut expected_gk = 0.0;
+                for i in 0..=k {
+                    expected_gk += report.r_ast_inv[i * p + k] * g_raw[1 + i];
+                }
+                assert!(
+                    (g_qr[1 + k] - expected_gk).abs() < 1e-10,
+                    "{name} probe {seed_idx} theta[{k}] grad diff {:.3e}",
+                    (g_qr[1 + k] - expected_gk).abs()
+                );
+            }
+
+            let draw = qr_post.reconstruct(&q_qr, 7).expect("reconstruct");
+            for j in 0..p {
+                assert!(
+                    (draw.values["beta"][j] - beta[j]).abs() < 1e-12,
+                    "{name}: beta[{j}] reconstruction mismatch"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn thin_qr_potential_normal_lpdf_negative_controls_horseshoe_hierarchical_rank_and_tamper() {
+    let n = 36usize;
+    let p = 4usize;
+    let x_good = make_correlated_design(n, p, 0.97);
+    let bound_good = BoundData::new()
+        .with_dim("N", n)
+        .with_dim("P", p)
+        .with_reals("X", x_good)
+        .with_reals("y", vec![0.2; n]);
+
+    // 1. Hierarchical prior written as `potential += normal_lpdf(beta, 0, tau)` MUST decline!
+    let hier_pot_src = r#"
+module test.qr_pot_hier
+
+model hier_pot[N, P](X: real[N, P], y: real[N]) {
+    alpha: real ~ normal(0.0, 5.0)
+    tau: positive ~ half_normal(2.0)
+    beta: real[P] ~ flat()
+    sigma: positive ~ exponential(1.0)
+    potential(beta, tau) += normal_lpdf(beta, 0.0, tau)
+    potential(alpha, beta, sigma) += normal_lpdf(y, alpha + X @ beta, sigma)
+}
+"#;
+    let plan_hier = compile_plan_with_data(
+        &parse_model(hier_pot_src, "hier_pot"),
+        CompileOptions::default(),
+        &bound_good,
+    )
+    .expect("compile hier_pot");
+    assert!(
+        plan_hier.thin_qr_rewrites.is_empty(),
+        "hierarchical potential += normal_lpdf(beta, 0, tau) MUST decline Thin-QR"
+    );
+
+    // 2. Combined `potential += normal_lpdf(beta, 0, tau) + normal_lpdf(y, alpha + X @ beta, sigma)`
+    //    MUST also decline via `HierarchicalPrior`!
+    let combined_hier_src = r#"
+module test.qr_pot_combined_hier
+
+model combined_hier[N, P](X: real[N, P], y: real[N]) {
+    alpha: real ~ normal(0.0, 5.0)
+    tau: positive ~ half_normal(2.0)
+    beta: real[P] ~ flat()
+    sigma: positive ~ exponential(1.0)
+    potential(alpha, beta, tau, sigma) += normal_lpdf(beta, 0.0, tau)
+        + normal_lpdf(y, alpha + X @ beta, sigma)
+}
+"#;
+    let plan_comb_hier = compile_plan_with_data(
+        &parse_model(combined_hier_src, "combined_hier"),
+        CompileOptions::default(),
+        &bound_good,
+    )
+    .expect("compile combined_hier");
+    assert!(
+        plan_comb_hier.thin_qr_rewrites.is_empty(),
+        "combined potential with hierarchical beta prior MUST decline Thin-QR"
+    );
+
+    // 3. Regularized (Finnish) Horseshoe with per-element local scales `s_j` via plated
+    //    `potential += normal_lpdf(beta[j], 0, s_j)` even when N >= P MUST decline!
+    let horseshoe_pot_src = r#"
+module test.qr_pot_horseshoe
+
+model horseshoe_pot[N, P](X: real[N, P], y: real[N]) {
+    alpha: real ~ normal(0.0, 2.0)
+    sigma: positive ~ half_normal(1.0)
+    tau: positive ~ half_cauchy(0.05)
+    c2: positive ~ inv_gamma(2.0, 8.0)
+    lambda: positive[P] ~ half_cauchy(1.0)
+    beta: real[P] ~ flat()
+    plate j in P {
+        lam_tilde = sqrt(c2 * lambda[j] * lambda[j] / (c2 + tau * tau * lambda[j] * lambda[j]))
+        s_j = tau * lam_tilde
+        potential(beta, tau, c2, lambda) += normal_lpdf(beta[j], 0.0, s_j)
+    }
+    potential(alpha, beta, sigma) += normal_lpdf(y, alpha + X @ beta, sigma)
+}
+"#;
+    let hs_model = parse_model(horseshoe_pot_src, "horseshoe_pot");
+    let plan_hs = compile_plan_with_data(&hs_model, CompileOptions::default(), &bound_good)
+        .expect("compile horseshoe_pot");
+    assert!(
+        plan_hs.thin_qr_rewrites.is_empty(),
+        "regularized horseshoe potential prior with per-element local scales MUST decline Thin-QR"
+    );
+
+    // 4. Manual quadratic regularized horseshoe (`friends_horseshoe_sparse` form) at both
+    //    N >= P and wide N < P MUST decline!
+    let horseshoe_quad_src = r#"
+module test.qr_pot_horseshoe_quad
+
+model horseshoe_quad[N, P](X: real[N, P], y: real[N]) {
+    alpha: real ~ normal(0.0, 2.0)
+    sigma: positive ~ half_normal(1.0)
+    log_tau: real ~ normal(-2.0, 1.0)
+    log_c2: real ~ normal(1.0, 1.0)
+    log_lam: real[P] ~ normal(0.0, 1.0)
+    beta: real[P] ~ flat()
+    a = 2.0 * (log_tau + log_lam)
+    lo = select(log_c2 < a, log_c2, a)
+    log_s = 0.5 * (lo - log1p_exp(-abs(log_c2 - a)))
+    scaled = beta * exp(-log_s)
+    potential(beta, log_tau, log_c2, log_lam) += -0.5 * dot(scaled, scaled) - sum(log_s)
+    potential(alpha, beta, sigma) += normal_lpdf(y, alpha + X @ beta, sigma)
+}
+"#;
+    let hs_quad_model = parse_model(horseshoe_quad_src, "horseshoe_quad");
+    let plan_hs_quad =
+        compile_plan_with_data(&hs_quad_model, CompileOptions::default(), &bound_good)
+            .expect("compile horseshoe_quad N>=P");
+    assert!(
+        plan_hs_quad.thin_qr_rewrites.is_empty(),
+        "manual quadratic regularized horseshoe MUST decline Thin-QR even for N >= P"
+    );
+    let bound_wide = BoundData::new()
+        .with_dim("N", 8)
+        .with_dim("P", 12)
+        .with_reals("X", make_correlated_design(8, 12, 0.7))
+        .with_reals("y", vec![0.1; 8]);
+    let plan_hs_wide =
+        compile_plan_with_data(&hs_quad_model, CompileOptions::default(), &bound_wide)
+            .expect("compile horseshoe_quad wide N<P");
+    assert!(
+        plan_hs_wide.thin_qr_rewrites.is_empty(),
+        "wide p > n friends_horseshoe_sparse shape MUST decline Thin-QR"
+    );
+
+    // 5. Rank-deficient N=5000 dummy design on `potential += normal_lpdf` MUST decline at compile
+    //    time AND fail cleanly at bind time when rebinding a valid Thin-QR plan!
+    let pot_src = r#"
+module test.qr_pot_rank
+
+model pot_rank[N, P](X: real[N, P], y: real[N]) {
+    alpha: real ~ normal(0.0, 5.0)
+    beta: real[P] ~ normal(0.0, 2.5)
+    sigma: positive ~ exponential(1.0)
+    potential(alpha, beta, sigma) += normal_lpdf(y, alpha + X @ beta, sigma)
+}
+"#;
+    let pot_model = parse_model(pot_src, "pot_rank");
+    let n_big = 5000usize;
+    let p_dummy = 6usize;
+    let mut x_dummy = vec![0.0_f64; n_big * p_dummy];
+    for i in 0..n_big {
+        x_dummy[i * p_dummy] = 1.0;
+        x_dummy[i * p_dummy + 1 + (i % 5)] = 1.0;
+    }
+    let bound_dummy = BoundData::new()
+        .with_dim("N", n_big)
+        .with_dim("P", p_dummy)
+        .with_reals("X", x_dummy)
+        .with_reals("y", vec![0.1; n_big]);
+    let plan_dummy = compile_plan_with_data(&pot_model, CompileOptions::default(), &bound_dummy)
+        .expect("compile dummy pot");
+    assert!(
+        plan_dummy.thin_qr_rewrites.is_empty(),
+        "rank-deficient potential += normal_lpdf design MUST decline Thin-QR"
+    );
+
+    let bound_p6 = BoundData::new()
+        .with_dim("N", 32)
+        .with_dim("P", p_dummy)
+        .with_reals("X", make_correlated_design(32, p_dummy, 0.96))
+        .with_reals("y", vec![0.1; 32]);
+    let plan_valid = compile_plan_with_data(&pot_model, CompileOptions::default(), &bound_p6)
+        .expect("compile valid pot");
+    assert_eq!(plan_valid.thin_qr_rewrites.len(), 1);
+    assert!(
+        ReducedPosterior::bind(plan_valid.clone(), &bound_dummy).is_err(),
+        "rebinding potential Thin-QR plan to rank-deficient data MUST fail at bind time"
+    );
+
+    // 6. Certificate & wrapper tamper rejection on `potential += normal_lpdf`:
+    //    (a) Tampering `rewritten_sites` in wrapper MUST fail replay AND bind!
+    let mut bad_sites = plan_valid.clone();
+    bad_sites.thin_qr_rewrites[0].rewritten_sites.clear();
+    assert!(bad_sites.replay_certificates().is_err());
+    assert!(ReducedPosterior::bind(bad_sites, &bound_p6).is_err());
+
+    //    (b) Tampering surviving `Potential` factor `scope` MUST fail `verify_certificate`!
+    let pre = pot_model.to_constrained_density();
+    let qr = &plan_valid.thin_qr_rewrites[0];
+    let mut bad_post_scope = qr.rewrite.post.clone();
+    for f in &mut bad_post_scope.factors {
+        if f.id != qr.jacobian_factor_id
+            && let numenomics_model::FactorKind::Potential { scope, .. } = &mut f.kind
+        {
+            scope.clear();
+        }
+    }
+    let bad_scope_cert = numenomics_cert::RewriteCertificate::seal(
+        RULE_THIN_QR,
+        THEOREM_THIN_QR,
+        pre.model_hash,
+        pre.content_hash(),
+        bad_post_scope.content_hash(),
+        qr.certificate.witness.clone(),
+    );
+    assert!(
+        numenomics_cert::verify_certificate(&pre, &bad_post_scope, &bad_scope_cert).is_err(),
+        "tampering surviving Potential scope MUST fail verify_thin_qr"
+    );
+
+    //    (c) Tampering Jacobian `Potential` factor `scope` MUST fail `verify_certificate`!
+    let mut bad_jac_scope = qr.rewrite.post.clone();
+    for f in &mut bad_jac_scope.factors {
+        if f.id == qr.jacobian_factor_id
+            && let numenomics_model::FactorKind::Potential { scope, .. } = &mut f.kind
+        {
+            scope.clear();
+        }
+    }
+    let bad_jac_cert = numenomics_cert::RewriteCertificate::seal(
+        RULE_THIN_QR,
+        THEOREM_THIN_QR,
+        pre.model_hash,
+        pre.content_hash(),
+        bad_jac_scope.content_hash(),
+        qr.certificate.witness.clone(),
+    );
+    assert!(
+        numenomics_cert::verify_certificate(&pre, &bad_jac_scope, &bad_jac_cert).is_err(),
+        "tampering Jacobian Potential scope MUST fail verify_thin_qr"
+    );
+}

@@ -19,7 +19,7 @@ use numenomics_core::dense::qr_thin_row_major;
 use numenomics_model::{
     Atom, Constrained, Decision, DecisionStatus, Density, DimId, DistModifier, Dtype, Evidence,
     ExprId, ExprKind, ExprStore, Factor, FactorId, FactorKind, FactorRole, Kernel, KernelId,
-    KernelKind, PotentialRole, Rewrite, RuleId, Size, SourceSpan, Stage, Support,
+    KernelKind, MapOp, PotentialRole, ReduceOp, Rewrite, RuleId, Size, SourceSpan, Stage, Support,
     THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL, VarDecl, VarId,
     VarKind,
 };
@@ -501,7 +501,7 @@ pub fn thin_qr_one_with_data(
         if already_done.contains(&cand.beta_var) {
             continue;
         }
-        if prior_depends_on_other_param(pre, cand.beta_var) {
+        if prior_depends_on_other_param(pre, &cand) {
             decisions_out.push(decline_decision(
                 &cand,
                 DecisionStatus::Skipped,
@@ -581,9 +581,12 @@ fn decline_decision(
     }
 }
 
-/// Returns `true` iff any latent prior factor on `beta_var` references another model `Param`
-/// (directly or via deterministic variables), e.g. hierarchical shrinkage `beta[j] ~ normal(0, tau)`.
-fn prior_depends_on_other_param(pre: &Density<Constrained>, beta_var: VarId) -> bool {
+/// Returns `true` iff any latent prior factor or raw `potential += ...` summand couples
+/// `cand.beta_var` (outside its certified `X @ beta` / row-dot / sum-product linear-predictor
+/// sites) with another model `Param`, e.g. hierarchical shrinkage `beta[j] ~ normal(0, tau)` or
+/// a regularized horseshoe `potential += normal_lpdf(beta[j], 0, tau * lam_tilde[j])`.
+fn prior_depends_on_other_param(pre: &Density<Constrained>, cand: &ThinQrCandidate) -> bool {
+    let beta_var = cand.beta_var;
     let param_ids: BTreeSet<VarId> = pre
         .state_vars
         .iter()
@@ -593,53 +596,13 @@ fn prior_depends_on_other_param(pre: &Density<Constrained>, beta_var: VarId) -> 
     if param_ids.is_empty() {
         return false;
     }
-    let expr_uses_other_param = |root: ExprId| -> bool {
-        let mut seen_e = BTreeSet::new();
-        let mut seen_v = BTreeSet::new();
-        let mut stack = vec![root];
-        while let Some(eid) = stack.pop() {
-            if !seen_e.insert(eid) {
-                continue;
-            }
-            let Some(node) = pre.exprs.get(eid) else {
-                continue;
-            };
-            match &node.kind {
-                ExprKind::Atom {
-                    atom: Atom::Ref(vid),
-                    ..
-                } => {
-                    if param_ids.contains(vid) {
-                        return true;
-                    }
-                    if seen_v.insert(*vid)
-                        && let Some(dv) = pre.deterministic_vars.iter().find(|v| v.id == *vid)
-                        && let Some(init) = dv.init
-                    {
-                        stack.push(init);
-                    }
-                }
-                ExprKind::Atom { .. } => {}
-                ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
-                    stack.extend(args.iter().copied());
-                }
-                ExprKind::Reduce { arg, .. } => stack.push(*arg),
-                ExprKind::Gather { source, index, .. } => {
-                    stack.push(*source);
-                    stack.push(*index);
-                }
-                ExprKind::Contract { inputs, .. } => {
-                    stack.extend(inputs.iter().map(|(e, _)| *e));
-                }
-                ExprKind::Scan { init, body, .. } => {
-                    stack.push(*init);
-                    stack.push(*body);
-                }
-                ExprKind::LinOp(lo) => lo.collect_exprs(&mut stack),
-            }
-        }
-        false
-    };
+    let site_set: BTreeSet<ExprId> = cand.sites.iter().copied().collect();
+    let empty_skip = BTreeSet::new();
+    let uses_other_param =
+        |root: ExprId| expr_reaches_var(pre, root, &empty_skip, |vid| param_ids.contains(&vid));
+    let uses_beta_outside_sites =
+        |root: ExprId| expr_reaches_var(pre, root, &site_set, |vid| vid == beta_var);
+
     for f in &pre.factors {
         match &f.kind {
             FactorKind::Dist {
@@ -648,8 +611,7 @@ fn prior_depends_on_other_param(pre: &Density<Constrained>, beta_var: VarId) -> 
                 args,
                 ..
             } => {
-                if expr_uses_var(pre, *value, beta_var)
-                    && args.iter().any(|&a| expr_uses_other_param(a))
+                if expr_uses_var(pre, *value, beta_var) && args.iter().any(|&a| uses_other_param(a))
                 {
                     return true;
                 }
@@ -658,13 +620,123 @@ fn prior_depends_on_other_param(pre: &Density<Constrained>, beta_var: VarId) -> 
                 role: PotentialRole::Prior { target, .. },
                 expr,
                 ..
-            } if *target == beta_var && expr_uses_other_param(*expr) => {
+            } if *target == beta_var && uses_other_param(*expr) => {
                 return true;
+            }
+            FactorKind::Potential {
+                role: PotentialRole::Raw,
+                expr,
+                ..
+            } => {
+                let mut summands = Vec::new();
+                let mut seen_v = BTreeSet::new();
+                collect_additive_summands(pre, *expr, &mut seen_v, &mut summands);
+                if summands
+                    .into_iter()
+                    .any(|s| uses_beta_outside_sites(s) && uses_other_param(s))
+                {
+                    return true;
+                }
             }
             _ => {}
         }
     }
     false
+}
+
+/// Walks `root` (following deterministic variable bindings) without descending into any expression
+/// in `skip_exprs`, returning `true` iff any referenced variable satisfies `pred`.
+fn expr_reaches_var(
+    pre: &Density<Constrained>,
+    root: ExprId,
+    skip_exprs: &BTreeSet<ExprId>,
+    pred: impl Fn(VarId) -> bool,
+) -> bool {
+    let mut seen_e = BTreeSet::new();
+    let mut seen_v = BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(eid) = stack.pop() {
+        if skip_exprs.contains(&eid) || !seen_e.insert(eid) {
+            continue;
+        }
+        let Some(node) = pre.exprs.get(eid) else {
+            continue;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if pred(*vid) {
+                    return true;
+                }
+                if seen_v.insert(*vid)
+                    && let Some(dv) = pre.deterministic_vars.iter().find(|v| v.id == *vid)
+                    && let Some(init) = dv.init
+                {
+                    stack.push(init);
+                }
+            }
+            ExprKind::Atom { .. } => {}
+            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+                stack.extend(args.iter().copied());
+            }
+            ExprKind::Reduce { arg, .. } => stack.push(*arg),
+            ExprKind::Gather { source, index, .. } => {
+                stack.push(*source);
+                stack.push(*index);
+            }
+            ExprKind::Contract { inputs, .. } => {
+                stack.extend(inputs.iter().map(|(e, _)| *e));
+            }
+            ExprKind::Scan { init, body, .. } => {
+                stack.push(*init);
+                stack.push(*body);
+            }
+            ExprKind::LinOp(lo) => lo.collect_exprs(&mut stack),
+        }
+    }
+    false
+}
+
+/// Flattens top-level additive log-density terms (`+`, `-`, unary `-`), following scalar
+/// deterministic aliases so combined `potential += prior + normal_lpdf(y, X @ beta, sigma)`
+/// statements evaluate prior coupling per summand without false positives on likelihood terms.
+fn collect_additive_summands(
+    pre: &Density<Constrained>,
+    eid: ExprId,
+    seen_v: &mut BTreeSet<VarId>,
+    out: &mut Vec<ExprId>,
+) {
+    let Some(node) = pre.exprs.get(eid) else {
+        out.push(eid);
+        return;
+    };
+    match &node.kind {
+        ExprKind::Map {
+            op: MapOp::Add | MapOp::Sub | MapOp::Neg,
+            args,
+        } => {
+            for &a in args {
+                collect_additive_summands(pre, a, seen_v, out);
+            }
+        }
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            dims,
+        } if dims.is_empty() => {
+            if let Some(dv) = pre.deterministic_vars.iter().find(|v| v.id == *vid)
+                && let Some(init) = dv.init
+                && seen_v.insert(*vid)
+            {
+                collect_additive_summands(pre, init, seen_v, out);
+                seen_v.remove(vid);
+            } else {
+                out.push(eid);
+            }
+        }
+        _ => out.push(eid),
+    }
 }
 
 fn resolve_dim_for_qr(
@@ -891,18 +963,13 @@ fn build_certified_thin_qr(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn match_design_beta_site(
     d: &Density<Constrained>,
     kind: &ExprKind,
     beta_var: VarId,
     pred_dim: DimId,
 ) -> Option<(VarId, DimId)> {
-    let ExprKind::Contract { inputs, output } = kind else {
-        return None;
-    };
-    if inputs.len() != 2 {
-        return None;
-    }
     let is_beta = |e: ExprId| {
         matches!(
             d.exprs.get(e).map(|n| &n.kind),
@@ -924,57 +991,94 @@ fn match_design_beta_site(
             None
         }
     };
+    let match_design_ref = |e: ExprId| -> Option<(VarId, DimId)> {
+        match d.exprs.get(e).map(|n| &n.kind) {
+            Some(ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                dims,
+            }) if dims.is_empty() => check_design_var(*vid),
+            _ => None,
+        }
+    };
+    let match_design_row = |e: ExprId| -> Option<(VarId, DimId)> {
+        match d.exprs.get(e).map(|n| &n.kind) {
+            Some(ExprKind::Gather {
+                source,
+                dim,
+                axis: 0,
+                ..
+            }) => {
+                let (dv, obs_dim) = match_design_ref(*source)?;
+                (*dim == obs_dim).then_some((dv, obs_dim))
+            }
+            _ => None,
+        }
+    };
 
-    if output.len() == 1 {
-        let out_lbl = output[0];
-        let check = |(m_e, m_lbls): &(ExprId, Vec<u8>), (v_e, v_lbls): &(ExprId, Vec<u8>)| {
-            if !is_beta(*v_e)
-                || m_lbls.len() != 2
-                || v_lbls.len() != 1
-                || m_lbls[0] != out_lbl
-                || m_lbls[1] != v_lbls[0]
-                || m_lbls[0] == m_lbls[1]
-            {
-                return None;
-            }
-            match d.exprs.get(*m_e).map(|n| &n.kind) {
-                Some(ExprKind::Atom {
-                    atom: Atom::Ref(vid),
-                    dims,
-                }) if dims.is_empty() => check_design_var(*vid),
-                _ => None,
-            }
-        };
-        return check(&inputs[0], &inputs[1]).or_else(|| check(&inputs[1], &inputs[0]));
-    }
-
-    if output.is_empty() {
-        let check = |(r_e, r_lbls): &(ExprId, Vec<u8>), (v_e, v_lbls): &(ExprId, Vec<u8>)| {
-            if !is_beta(*v_e) || r_lbls.len() != 1 || v_lbls.len() != 1 || r_lbls[0] != v_lbls[0] {
-                return None;
-            }
-            match d.exprs.get(*r_e).map(|n| &n.kind) {
-                Some(ExprKind::Gather {
-                    source,
-                    dim,
-                    axis: 0,
-                    ..
-                }) => match d.exprs.get(*source).map(|n| &n.kind) {
-                    Some(ExprKind::Atom {
-                        atom: Atom::Ref(vid),
-                        dims,
-                    }) if dims.is_empty() => {
-                        let (dv, obs_dim) = check_design_var(*vid)?;
-                        (*dim == obs_dim).then_some((dv, obs_dim))
+    match kind {
+        ExprKind::Contract { inputs, output } if inputs.len() == 2 => {
+            if output.len() == 1 {
+                let out_lbl = output[0];
+                let check = |(m_e, m_lbls): &(ExprId, Vec<u8>),
+                             (v_e, v_lbls): &(ExprId, Vec<u8>)| {
+                    if !is_beta(*v_e)
+                        || m_lbls.len() != 2
+                        || v_lbls.len() != 1
+                        || m_lbls[0] != out_lbl
+                        || m_lbls[1] != v_lbls[0]
+                        || m_lbls[0] == m_lbls[1]
+                    {
+                        return None;
                     }
-                    _ => None,
-                },
-                _ => None,
+                    match_design_ref(*m_e)
+                };
+                return check(&inputs[0], &inputs[1]).or_else(|| check(&inputs[1], &inputs[0]));
             }
-        };
-        return check(&inputs[0], &inputs[1]).or_else(|| check(&inputs[1], &inputs[0]));
+
+            if output.is_empty() {
+                let check = |(r_e, r_lbls): &(ExprId, Vec<u8>),
+                             (v_e, v_lbls): &(ExprId, Vec<u8>)| {
+                    if !is_beta(*v_e)
+                        || r_lbls.len() != 1
+                        || v_lbls.len() != 1
+                        || r_lbls[0] != v_lbls[0]
+                    {
+                        return None;
+                    }
+                    match_design_row(*r_e)
+                };
+                return check(&inputs[0], &inputs[1]).or_else(|| check(&inputs[1], &inputs[0]));
+            }
+            None
+        }
+        // Elementwise sum-product forms:
+        // - `sum(X * beta, P)` / `sum(beta * X, P)` -> `Q_ast @ theta`
+        // - `sum(X[i] * beta)` / `sum(beta * X[i])` -> `dot(Q_ast[i], theta)`
+        ExprKind::Reduce {
+            op: ReduceOp::Sum,
+            dims,
+            arg,
+        } if dims.as_slice() == [pred_dim] => {
+            let Some(ExprKind::Map {
+                op: MapOp::Mul,
+                args,
+            }) = d.exprs.get(*arg).map(|n| &n.kind)
+            else {
+                return None;
+            };
+            if args.len() != 2 {
+                return None;
+            }
+            let check = |x_e: ExprId, v_e: ExprId| -> Option<(VarId, DimId)> {
+                if !is_beta(v_e) {
+                    return None;
+                }
+                match_design_ref(x_e).or_else(|| match_design_row(x_e))
+            };
+            check(args[0], args[1]).or_else(|| check(args[1], args[0]))
+        }
+        _ => None,
     }
-    None
 }
 
 fn build_rewritten_site(
@@ -987,31 +1091,7 @@ fn build_rewritten_site(
 ) -> ExprId {
     let node = pre.exprs.get(pre_e).expect("valid site ExprId");
     let span = node.span;
-    let ExprKind::Contract { inputs, output } = &node.kind else {
-        unreachable!("matched site is always Contract");
-    };
-    if output.len() == 1 {
-        let out_lbl = output[0];
-        let contract_lbl = u8::from(out_lbl == 0);
-        exprs.push(
-            ExprKind::Contract {
-                inputs: vec![
-                    (q_ast_expr, vec![out_lbl, contract_lbl]),
-                    (theta_ref, vec![contract_lbl]),
-                ],
-                output: vec![out_lbl],
-            },
-            span,
-        )
-    } else {
-        // Row dot `dot(X[i], beta)` -> `dot(Q_ast[i], theta)`.
-        let index = inputs
-            .iter()
-            .find_map(|&(e, _)| match pre.exprs.get(e).map(|n| &n.kind) {
-                Some(ExprKind::Gather { index, .. }) => Some(*index),
-                _ => None,
-            })
-            .expect("row dot site has Gather");
+    let build_row_dot = |exprs: &mut ExprStore, index: ExprId| {
         let q_row = exprs.push(
             ExprKind::Gather {
                 source: q_ast_expr,
@@ -1028,6 +1108,67 @@ fn build_rewritten_site(
             },
             span,
         )
+    };
+    match &node.kind {
+        ExprKind::Contract { inputs, output } => {
+            if output.len() == 1 {
+                let out_lbl = output[0];
+                let contract_lbl = u8::from(out_lbl == 0);
+                exprs.push(
+                    ExprKind::Contract {
+                        inputs: vec![
+                            (q_ast_expr, vec![out_lbl, contract_lbl]),
+                            (theta_ref, vec![contract_lbl]),
+                        ],
+                        output: vec![out_lbl],
+                    },
+                    span,
+                )
+            } else {
+                // Row dot `dot(X[i], beta)` -> `dot(Q_ast[i], theta)`.
+                let index = inputs
+                    .iter()
+                    .find_map(|&(e, _)| match pre.exprs.get(e).map(|n| &n.kind) {
+                        Some(ExprKind::Gather { index, .. }) => Some(*index),
+                        _ => None,
+                    })
+                    .expect("row dot site has Gather");
+                build_row_dot(exprs, index)
+            }
+        }
+        ExprKind::Reduce {
+            op: ReduceOp::Sum,
+            arg,
+            ..
+        } => {
+            let Some(ExprKind::Map {
+                op: MapOp::Mul,
+                args,
+            }) = pre.exprs.get(*arg).map(|n| &n.kind)
+            else {
+                unreachable!("matched sum-mul site always wraps MapOp::Mul");
+            };
+            if let Some(index) =
+                args.iter()
+                    .find_map(|&e| match pre.exprs.get(e).map(|n| &n.kind) {
+                        Some(ExprKind::Gather { index, .. }) => Some(*index),
+                        _ => None,
+                    })
+            {
+                // Row sum-product `sum(X[i] * beta)` -> `dot(Q_ast[i], theta)`.
+                build_row_dot(exprs, index)
+            } else {
+                // Vectorized `sum(X * beta, P)` -> `Q_ast @ theta`.
+                exprs.push(
+                    ExprKind::Contract {
+                        inputs: vec![(q_ast_expr, vec![0, 1]), (theta_ref, vec![1])],
+                        output: vec![0],
+                    },
+                    span,
+                )
+            }
+        }
+        _ => unreachable!("matched site is always Contract or Reduce(Sum, Map(Mul, ...))"),
     }
 }
 
