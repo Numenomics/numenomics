@@ -1238,6 +1238,14 @@ fn place_gaussian_latents(
             params.reals.insert(name, values);
         }
     }
+
+    for (block, _conj) in plan.conjugate_eliminations.iter().enumerate() {
+        let seed = 0x9E37_79B9_7F4A_7C15_u64 ^ ((block as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+        let (name, values, block_log_cond) =
+            posterior.conditional_conjugate_draw_log_density(q, block, seed)?;
+        log_cond += block_log_cond;
+        params.reals.insert(name, values);
+    }
     Ok(log_cond)
 }
 
