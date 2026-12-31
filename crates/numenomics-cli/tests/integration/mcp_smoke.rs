@@ -233,7 +233,7 @@ fn mcp_tool_search_and_deferred_dispatch() {
     assert_eq!(caps["protocolVersion"], MCP_PROTOCOL_VERSION);
     assert_eq!(
         caps["compiler"]["passes"].as_array().expect("passes").len(),
-        7
+        15
     );
     assert_eq!(caps["distributions"].as_array().expect("dists").len(), 62);
     assert_eq!(caps["importers"], json!(["stan", "brms"]));
@@ -635,7 +635,8 @@ fn one_server_compiles_an_unchanged_model_once() {
         (resp["result"]["structuredContent"].clone(), counts)
     };
 
-    let explain = json!({ "source": SCHOOLS_NUM, "data": schools_data() });
+    // Data-free `num_explain` hits the shared data-independent `PlanCache`.
+    let explain = json!({ "source": SCHOOLS_NUM });
     let (mut first, counts) = call("num_explain", explain.clone());
     assert_eq!(first["plan_cached"], false);
     assert_eq!(counts, (0, 1));
@@ -655,18 +656,27 @@ fn one_server_compiles_an_unchanged_model_once() {
     );
     assert_eq!(counts, (2, 1));
 
-    // An audit replays the certificates of the same plan.
+    // Data-bound `num_explain` and `num_audit` use data-informed compilation and bypass
+    // `PlanCache` so dataset-specific passes never leak across datasets.
+    let (with_data, counts) = call(
+        "num_explain",
+        json!({ "source": SCHOOLS_NUM, "data": schools_data() }),
+    );
+    assert_eq!(with_data["plan_cached"], false);
+    assert_eq!(with_data["orig_dim"], 7);
+    assert_eq!(counts, (2, 1));
+
     let (audit, counts) = call(
         "num_audit",
         json!({ "source": SCHOOLS_NUM, "data": schools_data() }),
     );
     assert_eq!(audit["passed"], true);
-    assert_eq!(counts, (3, 1));
+    assert_eq!(counts, (2, 1));
 
     let (other, counts) = call(
         "num_explain",
         json!({ "source": SCHOOLS_NUM, "optimize": 3 }),
     );
     assert_eq!(other["optimize"], 3);
-    assert_eq!(counts, (3, 2));
+    assert_eq!(counts, (2, 2));
 }

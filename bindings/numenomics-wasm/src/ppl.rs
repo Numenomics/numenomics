@@ -39,7 +39,7 @@ use numenomics_model::{
 };
 use numenomics_passes::{
     BoundData, CompileOptions, CompiledPlan, CoordinateSpace, ReducedPosterior, ReducedScratch,
-    compile_plan, reconstruction_seed,
+    compile_plan_for_data, reconstruction_seed,
 };
 use numenomics_ref::{DataEnv, EvalContext, ParamEnv};
 use numenomics_stan_import::import_stan;
@@ -1107,13 +1107,14 @@ pub fn explain_num_json(
     let compiled_model = compile_source(source, &ModuleRegistry::new(), model)
         .map_err(|e| compile_error_message(&e))?;
     let bound = parse_data_json(data_json, &compiled_model)?;
-    let plan = compile_plan(
+    let plan = compile_plan_for_data(
         &compiled_model,
         CompileOptions {
             optimize,
             certified: true,
             ..CompileOptions::default()
         },
+        Some(&bound),
     )
     .map_err(|e| e.to_string())?;
 
@@ -1265,8 +1266,8 @@ pub fn estimate_fit_resources_json(
     let compiled_model = compile_source(source, &ModuleRegistry::new(), model)
         .map_err(|e| compile_error_message(&e))?;
     let bound = parse_data_json(data_json, &compiled_model)?;
-    let plan =
-        compile_plan(&compiled_model, CompileOptions::default()).map_err(|e| e.to_string())?;
+    let plan = compile_plan_for_data(&compiled_model, CompileOptions::default(), Some(&bound))
+        .map_err(|e| e.to_string())?;
     let orig_dim =
         checked_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes)?;
     let reduced_dim = checked_count_sampling_coords(&plan, &bound.dim_sizes)?;
@@ -1386,8 +1387,8 @@ pub fn sample_num_json(
     let compiled_model = compile_source(source, &ModuleRegistry::new(), model)
         .map_err(|e| compile_error_message(&e))?;
     let bound = parse_data_json(data_json, &compiled_model)?;
-    let plan =
-        compile_plan(&compiled_model, CompileOptions::default()).map_err(|e| e.to_string())?;
+    let plan = compile_plan_for_data(&compiled_model, CompileOptions::default(), Some(&bound))
+        .map_err(|e| e.to_string())?;
 
     let certificates_verified = verify_all_certificates(&plan)?.len();
     let fp_stabilizations = plan.fp_stabilizations.len();
@@ -1535,8 +1536,8 @@ fn sample_num_chain_typed_with_nuts_config(
     let compiled_model = compile_source(source, &ModuleRegistry::new(), model)
         .map_err(|e| compile_error_message(&e))?;
     let bound = parse_data_json(data_json, &compiled_model)?;
-    let plan =
-        compile_plan(&compiled_model, CompileOptions::default()).map_err(|e| e.to_string())?;
+    let plan = compile_plan_for_data(&compiled_model, CompileOptions::default(), Some(&bound))
+        .map_err(|e| e.to_string())?;
 
     let certificates_verified = verify_all_certificates(&plan)?.len();
     let fp_stabilizations = plan.fp_stabilizations.len();
@@ -4226,6 +4227,7 @@ fn escape_json(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use numenomics_passes::compile_plan;
 
     const SCHOOLS_NUM: &str = r"
 module demo.schools
@@ -7035,5 +7037,77 @@ model efron_morris[N](at_bats: int[N], hits: int[N]) {
             .as_str()
             .expect("expected non-null certificate_digest for pass4.conjugate_beta_binomial");
         assert_eq!(digest.len(), 64, "expected 64-hex digest, got {digest}");
+    }
+
+    #[test]
+    fn wasm_explain_and_sample_fire_data_informed_thin_qr_and_partial_center() {
+        let reg_src = r"
+model linreg_qr[N, P](X: real[N, P], y: real[N]) {
+    alpha ~ normal(0, 5)
+    beta: real[P] ~ normal(0, 2)
+    sigma: positive ~ exponential(1)
+    plate i in N { observe y[i] ~ normal(alpha + dot(X[i], beta), sigma) }
+}
+";
+        let n = 20u32;
+        let p = 3u32;
+        let mut x = Vec::with_capacity((n * p) as usize);
+        let mut y = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let base = (f64::from(i) - 10.0) / 20.0;
+            let x0 = base;
+            let x1 = base + 0.01 * (f64::from((i * 7 + 1) % 5) - 2.0);
+            let x2 = base + 0.01 * (f64::from((i * 11 + 3) % 5) - 2.0);
+            x.extend_from_slice(&[x0, x1, x2]);
+            y.push(0.5 + x0 - 0.3 * x1 + 0.05 * (f64::from(i % 3) - 1.0));
+        }
+        let reg_data =
+            serde_json::json!({ "dims": { "N": n, "P": p }, "X": x, "y": y }).to_string();
+
+        let exp_raw = explain_num_json(reg_src, &reg_data, None, 6).expect("explain thin_qr");
+        let exp_v: Value = serde_json::from_str(&exp_raw).expect("json");
+        assert!(
+            exp_v["decisions"]
+                .as_array()
+                .expect("decisions")
+                .iter()
+                .any(|d| d["rule"] == "pass5.thin_qr" && d["status"] == "fired"),
+            "expected pass5.thin_qr via WASM explain: {exp_v}"
+        );
+
+        let sample_raw = sample_num_json(reg_src, &reg_data, None, 2, 20, 20, 42, Some("nuts"))
+            .expect("sample thin_qr");
+        let sample_v: Value = serde_json::from_str(&sample_raw).expect("sample json");
+        assert!(sample_v["certificates_verified"].as_u64().unwrap_or(0) >= 1);
+        let names: Vec<&str> = sample_v["summaries"]
+            .as_array()
+            .expect("summaries")
+            .iter()
+            .filter_map(|s| s["name"].as_str())
+            .collect();
+        assert!(
+            names.contains(&"beta[0]") && names.contains(&"beta[2]"),
+            "expected reconstructed beta params in WASM sample: {names:?}"
+        );
+
+        let glmm_src = r"
+model glmm_pc[G, N](g: index[G][N], y: int[N]) {
+    mu ~ normal(0, 2)
+    tau: positive ~ half_normal(1)
+    plate j in G { u[j] ~ normal(mu, tau) }
+    plate i in N { observe y[i] ~ bernoulli_logit(u[g[i]]) }
+}
+";
+        let glmm_data = r#"{"dims":{"G":3,"N":6},"g":[0,0,1,1,2,2],"y":[1,0,1,1,0,0]}"#;
+        let gexp_raw = explain_num_json(glmm_src, glmm_data, None, 6).expect("explain glmm_pc");
+        let gexp_v: Value = serde_json::from_str(&gexp_raw).expect("json");
+        assert!(
+            gexp_v["decisions"]
+                .as_array()
+                .expect("decisions")
+                .iter()
+                .any(|d| d["rule"] == "pass5.partial_center" && d["status"] == "fired"),
+            "expected pass5.partial_center via WASM explain: {gexp_v}"
+        );
     }
 }

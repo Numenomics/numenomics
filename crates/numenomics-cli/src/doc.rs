@@ -30,8 +30,9 @@ Available topics:
   distributions   All 62 built-in distributions, supports, GP kernels, linalg, ODEs
   passes          Passes 0-6 rewrite pipeline and Lean 4 soundness theorems
   diagnostics     Static error codes N00-N30, N30 proofs, and fix hints
-  workflow        CLI commands: check, sample, predict, loo, sbc, audit, bench
-  importers       Stan / brms (`import-stan`, `brms_to_num`) and PyMC importers
+  workflow        CLI commands: check, explain, plan, sample, optimize, laplace,
+                  pathfinder, predict, loo, sbc, audit, bench
+  importers       Stan / brms, PyMC, NumPyro, and Turing.jl importers
 
 Every command has `--help`; `numenomics --version` prints the version.
 
@@ -55,8 +56,12 @@ Key CLI verbs:
   numenomics doc [topic] [--json]
   numenomics check schools.num --json
   numenomics explain schools.num --data data.json --mermaid
+  numenomics plan schools.num --data data.json --format plan|contract|rewrite-pair
   numenomics audit schools.num --data data.json --receipt --ledger num.ledger.json
   numenomics bench schools.num --data data.json --card --svg card.svg
+  numenomics optimize schools.num --data data.json
+  numenomics laplace schools.num --data data.json --draws 1000 --save-fit lap.numfit
+  numenomics pathfinder schools.num --data data.json --draws 1000 --save-fit pf.numfit
   numenomics sample schools.num --data data.json --save-fit schools.numfit
   numenomics loo schools.numfit --data data.json
   numenomics loo-compare m1.numfit m2.numfit --data data.json --names m1,m2
@@ -66,7 +71,9 @@ Key CLI verbs:
   numenomics fmt schools.num --check|--write
   numenomics bisect schools.num --data data.json
   numenomics import-stan model.stan -o schools.num --model schools
-  numenomics mcp",
+  numenomics mcp
+
+All `--data` and `--newdata` flags accept JSON, CSV, TSV, and Parquet files.",
     },
     DocTopic {
         name: "syntax",
@@ -124,7 +131,8 @@ Tier 2 user-defined extensions:
         name: "distributions",
         title: "Distributions, Supports, GP Kernels & ODE Solvers",
         content: "\
-All 62 built-in `DistFamily` distributions:
+All 62 built-in `DistFamily` distributions (all 62/62 also provide `<dist>_rng`
+random-variate generators usable inside `emit` blocks):
 
 Continuous — unbounded (7):
   normal(mu, sigma)             student_t(nu, mu, sigma)      cauchy(loc, scale)
@@ -216,9 +224,13 @@ ODE solvers:
         name: "passes",
         title: "Compiler Pass Stack (Passes 0-6) & Lean 4 Theorems",
         content: "\
-Passes run in a fixed, deterministic order (`--optimize 0..=6`, default `6`).
+Passes run in a fixed, deterministic order (`--optimize 0..=7`, default `6`).
 Untrusted rewrite passes emit compact structural certificates replayed by
 `numenomics-cert::verify_certificate` before any rewrite is marked `Proved`.
+Individual passes can be selectively disabled with repeatable `--ablate-pass <name>`
+on `explain`, `plan`, `bench`, and `sample`. Declarative `inference-plan/v3` and
+`contract-program/v3` plans can be emitted without running MCMC via `numenomics plan`
+or `--plan-json`.
 
   Pass 0  check
           Static DimId, stage, support-acyclicity, plate, and N30 guard checks.
@@ -299,14 +311,20 @@ Untrusted rewrite passes emit compact structural certificates replayed by
           Constrained -> unconstrained support bijectors with exact log-Jacobians
           (verified differentially against the zero-shared-kernel RefInterpreter).
 
-Runtime transport rules (`RULE_TRANSPORT_*`, 19 total `RULE_*` constants in `numenomics-cert`):
+Runtime transport & kernel rules:
   transport.sparse_gaussian (`RULE_TRANSPORT_SPARSE_GAUSSIAN`)
           Cascade.Transforms.SparseGaussian.map_backSolve_joint
   transport.guarded_bym2 (`RULE_TRANSPORT_GUARDED_BYM2`)
           Cascade.Transforms.GuardedTransport.map_guardedSemi_joint
+  ESS+ASIS (Elliptical Slice Sampling + Ancillarity-Sufficiency Interweaving)
+          Automatically activated in Cascade for uncollapsed Gaussian Process
+          posteriors when the sharpness gate admits, alternating centered and
+          non-centered latent GP updates with exact elliptical slice transitions.
 
-Inspect pass decisions and certificates with:
+Inspect pass decisions, plans, and certificates with:
   numenomics explain model.num --data data.json --optimize 6 --mermaid
+  numenomics explain model.num --data data.json --ablate-pass thin_qr
+  numenomics plan    model.num --data data.json --format plan|contract|rewrite-pair
   numenomics audit   model.num --data data.json --receipt --ndjson",
     },
     DocTopic {
@@ -363,34 +381,50 @@ Pass 0 and the frontend emit structured codes with 1-based `line:col` positions.
         name: "workflow",
         title: "CLI & Agent Workflow Reference",
         content: "\
-End-to-end Bayesian verification workflow (every command supports `--json`):
+End-to-end Bayesian verification workflow (every command supports `--json`;
+`--data` and `--newdata` accept JSON, CSV, TSV, and Parquet files):
 
   1. Validate & format:
        numenomics check model.num [--model M] [--json]
        numenomics fmt <file.num|dir|-> [--check|--write] [--stdin] [--json]
 
-  2. Inspect rewrites & certificates:
-       numenomics explain model.num [--data data.json] [--optimize 0..7] [--mermaid] [--json]
+  2. Inspect rewrites, emit declarative plans & ablate passes:
+       numenomics explain model.num [--data data.json|csv|tsv|parquet] [--optimize 0..7]
+                          [--ablate-pass <name>] [--mermaid] [--plan-json] [--json]
+       numenomics plan model.num [--data data.json|csv|tsv|parquet] [--optimize 0..7]
+                       [--ablate-pass <name>] [--engine cascade|nuts] [--evidence]
+                       [--format plan|contract|rewrite-pair] [--json]
 
   3. Audit proofs & differential parity:
-       numenomics audit model.num --data data.json [--receipt] [--ndjson] [--ledger path.json]
-       numenomics bisect model.num --data data.json [--json]
+       numenomics audit model.num --data data.json|csv|tsv|parquet [--receipt] [--ndjson]
+                        [--ledger path.json]
+       numenomics bisect model.num --data data.json|csv|tsv|parquet [--json]
 
   4. Benchmark certified speedup receipt:
-       numenomics bench model.num --data data.json [--iters 200] [--card] [--svg card.svg] [--json]
+       numenomics bench model.num --data data.json|csv|tsv|parquet [--ablate-pass <name>]
+                        [--iters 200] [--card] [--svg card.svg] [--json]
 
-  5. Sample posterior & persist `.numfit`:
-       numenomics sample model.num --data data.json [--chains N] [--warmup N] [--draws N]
-                         [--seed S] [--save-fit fit.numfit] [--json]
+  5. Fast approximation & full posterior sampling (persist `.numfit`):
+       numenomics optimize model.num --data data.json|csv|tsv|parquet [--jacobian|--no-jacobian]
+                           [--max-iters 500] [--grad-tol 1e-8] [--seed S] [--json]
+       numenomics laplace model.num --data data.json|csv|tsv|parquet [--draws 1000]
+                          [--seed S] [--save-fit fit.numfit] [--json]
+       numenomics pathfinder model.num --data data.json|csv|tsv|parquet [--paths 4]
+                             [--draws 1000] [--seed S] [--save-fit fit.numfit] [--json]
+       numenomics sample model.num --data data.json|csv|tsv|parquet
+                         [--engine|--mode cascade|nuts|pathfinder|laplace|optimize]
+                         [--ablate-pass <name>] [--chains N] [--warmup N] [--draws N]
+                         [--seed S] [--save-fit fit.numfit] [--plan-json] [--json]
 
   6. Posterior prediction (brms-style):
-       numenomics predict fit.numfit --newdata new.json [--kind linpred|epred|predict]
+       numenomics predict fit.numfit --newdata new.json|csv|tsv|parquet
+                          [--kind linpred|epred|predict]
                           [--allow-new-levels|--no-allow-new-levels] [--seed S] [--json]
 
   7. Calibration (Simulation-Based Calibration):
-       numenomics sbc model.num --data data.json [--mode prior|posterior] [--sims N]
-                      [--primed bounds.json] [--chains N] [--warmup N] [--draws N]
-                      [--seed S] [--cache-dir DIR] [--no-cache] [--json]
+       numenomics sbc model.num --data data.json|csv|tsv|parquet [--mode prior|posterior]
+                      [--sims N] [--primed bounds.json] [--chains N] [--warmup N]
+                      [--draws N] [--seed S] [--cache-dir DIR] [--no-cache] [--json]
        An identical earlier run is answered from disk (`$XDG_CACHE_HOME/numenomics/sbc`, else
        `~/.cache/numenomics/sbc`) and marked `(cached)` / `\"cached\": true`; `--no-cache` recomputes.
        Primed-Prior SBC (2408.06504): `--primed` (MCP `primedBounds`) takes
@@ -398,37 +432,52 @@ End-to-end Bayesian verification workflow (every command supports `--json`):
        parameters and in the fitted model alike.
 
   8. Model criticism & leave-one-out CV:
-       numenomics loo fit.numfit --data data.json [--json]
-       numenomics loo-compare m1.numfit m2.numfit --data data.json [--names m1,m2] [--json]
-       numenomics priorsense fit.numfit --data data.json [--alpha 1.05] [--json]
+       numenomics loo fit.numfit --data data.json|csv|tsv|parquet [--json]
+       numenomics loo-compare m1.numfit m2.numfit --data data.json|csv|tsv|parquet
+                              [--names m1,m2] [--json]
+       numenomics priorsense fit.numfit --data data.json|csv|tsv|parquet [--alpha 1.05] [--json]
 
   9. Serve MCP tools over stdio:
        numenomics mcp",
     },
     DocTopic {
         name: "importers",
-        title: "Stan, brms & PyMC Importers",
+        title: "Stan, brms, PyMC, NumPyro & Turing.jl Importers",
         content: "\
-Numenomics translates existing Stan, `brms`, and PyMC models into canonical `.num`
-and `ModelGraph` IR with zero C++ or `stanc` dependency. Imported models are
-tagged with `Evidence::Assumed` so downstream audits track translation provenance.
+Numenomics translates existing Stan, `brms`, PyMC, NumPyro, and Turing.jl models
+into canonical `.num` and `ModelGraph` IR with zero C++ or `stanc` dependency.
+Imported models are tagged with `Evidence::Assumed` so downstream audits track
+translation provenance.
 
 Stan / brms:
   - Rust / native API:  `numenomics_stan_import::import_stan(src, model, module)`
   - CLI:                `numenomics import-stan model.stan [-o|--out out.num] [--model M] [--module P] [--json]`
   - MCP tool:           `num_import_stan` (deferred; discover via `num_tool_search`)
-  - R helper (`brms`):  `brms_to_num(fit_or_stan_code, module_name, model_name)`
+  - R helpers (`brms`): `brms_to_num(fit_or_stan_code, ...)` and `brm_cascade(formula, data, ...)`
   - WASM helper:        `import_stan_to_num(stan_source, ...)`
+  - Translates Stan `generated quantities` blocks (including all 62/62 `<dist>_rng`
+    calls) directly into `.num` `emit` statements.
   - Recognizes `half_normal`/`half_cauchy` from constrained `T[0, ]` priors,
     varying slopes (`multi_normal_cholesky` / `diag_pre_multiply`), GLMM funnels
-    (auto-handled by Pass 4 BlockDiag / Pass 5 non-centering), `| trunc(lo, hi)`,
-    and `brms` weighted likelihoods (`target += w[n] * dist_lpdf(...)` -> `| weight(w[n])`).
+    (auto-handled by Pass 4 BlockDiag / Pass 5 partial centering & non-centering),
+    `| trunc(lo, hi)`, `| cens(lo, hi)`, `| mi(mask)`, `brms` weighted likelihoods
+    (`target += w[n] * dist_lpdf(...)` -> `| weight(w[n])`), and `brms` smooth/AR/
+    distributional formula patterns.
 
-PyMC:
-  - Python helper:      `numenomics.import_pymc.from_pymc(model, ...)`
-  - Translates PyMC graphs into `.num` so models immediately benefit from Pass 0
-    static checks, Pass 3 HMM marginalization, Pass 4 LogQuad elimination, and
-    Pass 5 non-centering.
+PyMC (Python):
+  - Helper:             `numenomics.from_pymc(model, ...)`
+  - Translates PyMC symbolic graphs into `.num` so models immediately benefit from
+    Pass 0 static checks and Pass 3/4/5 structural optimizations.
+
+NumPyro (Python / JAX):
+  - Helper:             `numenomics.from_numpyro(model, *args, **kwargs)`
+  - Two-pass exact SSA Jaxpr lowering (exact log-density parity or explicit
+    `UnsupportedNumPyroModelError`) with extracted data ready for `sample()`.
+
+Turing.jl (Julia):
+  - Helper:             `Numenomics.from_turing(model)`
+  - Sound-or-raise lowering of Turing.jl / DynamicPPL.jl models into `.num` with
+    `MCMCChains.Chains(fit)` / `to_chains(fit)` conversion.
 
 After importing:
   1. Run `numenomics check imported.num` (after `import-stan model.stan -o imported.num`) to verify Pass 0 invariants & N30 guards.

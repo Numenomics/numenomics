@@ -13,9 +13,9 @@ Managed manifests:
 
 Usage:
   python3 scripts/bump_version.py --check
-  python3 scripts/bump_version.py --check --expect 0.8.0
-  python3 scripts/bump_version.py --check --expect-tag v0.8.0
-  python3 scripts/bump_version.py bump 0.8.0
+  python3 scripts/bump_version.py --check --expect 0.10.0
+  python3 scripts/bump_version.py --check --expect-tag v0.10.0
+  python3 scripts/bump_version.py bump 0.10.0
 """
 
 from __future__ import annotations
@@ -150,7 +150,9 @@ def check_versions(root: pathlib.Path, expected: str | None = None) -> int:
             errors.append(f"{rel}: `{ver}` is not a valid SemVer version")
     for rel, ver in internal_deps:
         if not SEMVER_RE.match(ver):
-            errors.append(f"{rel}: internal dependency `{ver}` is not a valid SemVer version")
+            errors.append(
+                f"{rel}: internal dependency `{ver}` is not a valid SemVer version"
+            )
 
     if len(unique) != 1:
         errors.append(f"Version drift detected across manifests: {sorted(unique)}")
@@ -159,7 +161,9 @@ def check_versions(root: pathlib.Path, expected: str | None = None) -> int:
         if not SEMVER_RE.match(expected):
             errors.append(f"Expected version `{expected}` is not valid SemVer")
         elif unique != {expected}:
-            errors.append(f"Expected unified version `{expected}`, found {sorted(unique)}")
+            errors.append(
+                f"Expected unified version `{expected}`, found {sorted(unique)}"
+            )
 
     if errors:
         for err in errors:
@@ -225,7 +229,9 @@ def bump_versions(root: pathlib.Path, new_version: str) -> int:
             if changed:
                 manifest.write_text("".join(new_lines), encoding="utf-8")
                 rel = manifest.relative_to(root).as_posix()
-                print(f"  updated  {rel:45s} ({changed} internal dep(s) -> {new_version})")
+                print(
+                    f"  updated  {rel:45s} ({changed} internal dep(s) -> {new_version})"
+                )
 
     print(
         "\nDone. Run `cargo update --workspace` (or `cargo check --workspace`) to refresh Cargo.lock."
@@ -265,7 +271,9 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     subparsers = parser.add_subparsers(dest="command")
-    bump_parser = subparsers.add_parser("bump", help="Bump all manifests to a new SemVer version.")
+    bump_parser = subparsers.add_parser(
+        "bump", help="Bump all manifests to a new SemVer version."
+    )
     bump_parser.add_argument("version", help="Target SemVer version (e.g. 0.8.0).")
 
     args = parser.parse_args(argv)

@@ -20,7 +20,7 @@ use numenomics_lower::{
     audit_plan, compute_loo, parse_named_loos_value, power_scale_sensitivity, predict_with_kind,
 };
 use numenomics_model::{CanonicalEncoder, ContentHash, Model};
-use numenomics_passes::{BoundData, CompileOptions, PlanCache};
+use numenomics_passes::{BoundData, CompileOptions, PlanCache, compile_plan_with_data};
 use numenomics_syntax::format_source;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1235,12 +1235,12 @@ fn tool_num_explain(plans: &mut PlanCache, args: &Value) -> (Value, bool) {
         Ok(m) => m,
         Err(msg) => return (error_doc(&msg), true),
     };
-    let dim_sizes = match args.get("data") {
+    let bound = match args.get("data") {
         Some(data_val) if !data_val.is_null() => match load_json_value_data(data_val, &model) {
-            Ok(bound) => bound.dim_sizes,
+            Ok(bound) => Some(bound),
             Err(msg) => return (error_doc(&msg), true),
         },
-        _ => BTreeMap::new(),
+        _ => None,
     };
     let optimize = match optional_u64(args, "optimize") {
         Ok(Some(v)) => match u8::try_from(v) {
@@ -1252,7 +1252,7 @@ fn tool_num_explain(plans: &mut PlanCache, args: &Value) -> (Value, bool) {
     };
 
     let hits_before = plans.hits();
-    match explain_model_json(plans, &model, &dim_sizes, optimize) {
+    match explain_model_json(plans, &model, bound.as_ref(), optimize) {
         Ok((plan, _, mut doc)) => {
             let has_structural_reduction = !plan.hmm_marginals.is_empty()
                 || !plan.eliminations.is_empty()
@@ -1260,8 +1260,10 @@ fn tool_num_explain(plans: &mut PlanCache, args: &Value) -> (Value, bool) {
                 || !plan.mv_eliminations.is_empty()
                 || !plan.nc_mv_eliminations.is_empty()
                 || !plan.dense_gp_eliminations.is_empty()
+                || !plan.kronecker_gp_eliminations.is_empty()
                 || !plan.dynamic_block_eliminations.is_empty()
-                || !plan.conjugate_eliminations.is_empty();
+                || !plan.conjugate_eliminations.is_empty()
+                || !plan.helmert_collapses.is_empty();
             let next = match (
                 doc.get("orig_dim").and_then(Value::as_u64),
                 doc.get("reduced_dim").and_then(Value::as_u64),
@@ -2044,9 +2046,16 @@ fn tool_num_audit(plans: &mut PlanCache, args: &Value) -> (Value, bool) {
         }
     };
 
-    let plan = match plans.get_or_compile(&model, CompileOptions::default()) {
-        Ok(plan) => plan,
-        Err(err) => return (error_doc(&err.to_string()), true),
+    let plan = if bound.is_empty() {
+        match plans.get_or_compile(&model, CompileOptions::default()) {
+            Ok(plan) => plan,
+            Err(err) => return (error_doc(&err.to_string()), true),
+        }
+    } else {
+        match compile_plan_with_data(&model, CompileOptions::default(), &bound) {
+            Ok(plan) => Arc::new(plan),
+            Err(err) => return (error_doc(&err.to_string()), true),
+        }
     };
     match audit_plan(&plan, &bound) {
         Ok(report) => {
@@ -2122,9 +2131,17 @@ fn tool_num_capabilities() -> (Value, bool) {
                 "passes": [
                     { "pass": 0, "name": "static_check", "description": "Dim, stage, support, and N30 guard verification." },
                     { "pass": 1, "name": "normalize", "description": "Canonical ModelGraph normalization." },
+                    { "pass": 1, "name": "fp_stabilize", "description": "Certified floating-point expression stabilization rewrites." },
                     { "pass": 2, "name": "sufficient_stats", "description": "Indexed observation sufficient-statistics reduction." },
                     { "pass": 3, "name": "hmm_forward_marginal", "description": "Certified exact HMM forward discrete marginalization." },
                     { "pass": 4, "name": "logquad_block_diag", "description": "Certified Gaussian 1D, MV, non-centered, and multi-obs masked BlockDiag marginalization." },
+                    { "pass": 4, "name": "dense_gp", "description": "Certified dense RBF Gaussian Process marginalization with Matheron reconstruction." },
+                    { "pass": 4, "name": "kronecker_gp", "description": "Certified separable 2D Kronecker GP spectral marginalization." },
+                    { "pass": 4, "name": "dynamic_block", "description": "Certified dynamic sparse Gaussian block marginalization with Takahashi selected-inverse VJP." },
+                    { "pass": 4, "name": "conjugate", "description": "Certified non-Gaussian conjugate marginalization (Beta-Binomial, Gamma-Poisson, Dirichlet-Multinomial)." },
+                    { "pass": 5, "name": "thin_qr", "description": "Certified data-informed Stan-scaled thin-QR regression orthogonalization." },
+                    { "pass": 5, "name": "helmert_collapse", "description": "Certified Helmert intercept-mean collapse with fiberwise conditional redraw." },
+                    { "pass": 5, "name": "partial_center", "description": "Certified data-informed per-group continuous partial centering." },
                     { "pass": 5, "name": "non_center_chart", "description": "Certified automatic Gaussian non-centering chart selection." },
                     { "pass": 6, "name": "bijectors", "description": "Constrained-to-unconstrained support bijectors." }
                 ],

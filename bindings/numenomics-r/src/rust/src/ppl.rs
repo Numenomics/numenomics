@@ -15,7 +15,7 @@ use numenomics_lower::{
     sample_reduced_posterior, stacking_weights, try_count_reduced_coords, try_count_state_coords,
 };
 use numenomics_model::{DecisionStatus, Model, VarKind};
-use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
+use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan_for_data};
 use numenomics_stan_import::import_stan as stan_import_to_num;
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
 use serde_json::{Value, json};
@@ -134,27 +134,29 @@ fn explain_to_json(
     opt: u8,
 ) -> std::result::Result<String, String> {
     let m = compile_source(source, &ModuleRegistry::new(), model).map_err(|e| e.to_string())?;
-    let dim_sizes = if data_json.trim().is_empty() {
-        BTreeMap::new()
+    let bound = if data_json.trim().is_empty() {
+        BoundData::new()
     } else {
-        ppl_parse_bound_data(data_json, &m)?.dim_sizes
+        ppl_parse_bound_data(data_json, &m)?
     };
+    let dim_sizes = &bound.dim_sizes;
     let t0 = Instant::now();
-    let plan = compile_plan(
+    let plan = compile_plan_for_data(
         &m,
         CompileOptions {
             optimize: opt,
             certified: true,
             ..CompileOptions::default()
         },
+        Some(&bound),
     )
     .map_err(|e| e.to_string())?;
     let compile_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
     let (certs, _) = replay_plan_certificates(&plan)?;
-    let orig_dim = try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &dim_sizes);
-    let reduced_dim = try_count_reduced_coords(&plan, &dim_sizes);
+    let orig_dim = try_count_state_coords(&plan.pre_density.state_vars, &plan.model, dim_sizes);
+    let reduced_dim = try_count_reduced_coords(&plan, dim_sizes);
     let explain_text =
-        normalize_explain_dim_header(&plan.explain(&dim_sizes), orig_dim, reduced_dim);
+        normalize_explain_dim_header(&plan.explain(dim_sizes), orig_dim, reduced_dim);
     let mut cert_digests: BTreeMap<(u8, String), VecDeque<String>> = BTreeMap::new();
     for step in plan.certificate_steps() {
         cert_digests
@@ -267,8 +269,8 @@ pub fn numenomics_ppl_sample_with_mode(
     let m = compile_source(&canonical, &ModuleRegistry::new(), nullable_str(model))
         .map_err(|e| Error::Other(e.to_string()))?;
     let bound = ppl_parse_bound_data(data_json, &m).map_err(Error::Other)?;
-    let plan =
-        compile_plan(&m, CompileOptions::default()).map_err(|e| Error::Other(e.to_string()))?;
+    let plan = compile_plan_for_data(&m, CompileOptions::default(), Some(&bound))
+        .map_err(|e| Error::Other(e.to_string()))?;
     let (certs, _) = replay_plan_certificates(&plan).map_err(Error::Other)?;
     let explain_text = plan.explain(&bound.dim_sizes);
     let model_hash = plan.model_hash.to_hex();
@@ -332,8 +334,8 @@ pub fn numenomics_ppl_optimize(
     let m = compile_source(&canonical, &ModuleRegistry::new(), nullable_str(model))
         .map_err(|e| Error::Other(e.to_string()))?;
     let bound = ppl_parse_bound_data(data_json, &m).map_err(Error::Other)?;
-    let plan =
-        compile_plan(&m, CompileOptions::default()).map_err(|e| Error::Other(e.to_string()))?;
+    let plan = compile_plan_for_data(&m, CompileOptions::default(), Some(&bound))
+        .map_err(|e| Error::Other(e.to_string()))?;
     let (certs, _) = replay_plan_certificates(&plan).map_err(Error::Other)?;
     let posterior = ReducedPosterior::bind(plan, &bound).map_err(Error::Other)?;
     let defaults = PplOptimizeOptions::default();
@@ -380,8 +382,8 @@ pub fn numenomics_ppl_laplace(
     let m = compile_source(&canonical, &ModuleRegistry::new(), nullable_str(model))
         .map_err(|e| Error::Other(e.to_string()))?;
     let bound = ppl_parse_bound_data(data_json, &m).map_err(Error::Other)?;
-    let plan =
-        compile_plan(&m, CompileOptions::default()).map_err(|e| Error::Other(e.to_string()))?;
+    let plan = compile_plan_for_data(&m, CompileOptions::default(), Some(&bound))
+        .map_err(|e| Error::Other(e.to_string()))?;
     let (certs, _) = replay_plan_certificates(&plan).map_err(Error::Other)?;
     let explain_text = plan.explain(&bound.dim_sizes);
     let posterior = ReducedPosterior::bind(plan, &bound).map_err(Error::Other)?;
@@ -442,8 +444,8 @@ pub fn numenomics_ppl_pathfinder(
     let m = compile_source(&canonical, &ModuleRegistry::new(), nullable_str(model))
         .map_err(|e| Error::Other(e.to_string()))?;
     let bound = ppl_parse_bound_data(data_json, &m).map_err(Error::Other)?;
-    let plan =
-        compile_plan(&m, CompileOptions::default()).map_err(|e| Error::Other(e.to_string()))?;
+    let plan = compile_plan_for_data(&m, CompileOptions::default(), Some(&bound))
+        .map_err(|e| Error::Other(e.to_string()))?;
     let (certs, _) = replay_plan_certificates(&plan).map_err(Error::Other)?;
     let explain_text = plan.explain(&bound.dim_sizes);
     let posterior = ReducedPosterior::bind(plan, &bound).map_err(Error::Other)?;
@@ -617,8 +619,8 @@ pub fn numenomics_ppl_audit(
     let m = compile_source(source, &ModuleRegistry::new(), nullable_str(model))
         .map_err(|e| Error::Other(e.to_string()))?;
     let bound = ppl_parse_bound_data(data_json, &m).map_err(Error::Other)?;
-    let plan =
-        compile_plan(&m, CompileOptions::default()).map_err(|e| Error::Other(e.to_string()))?;
+    let plan = compile_plan_for_data(&m, CompileOptions::default(), Some(&bound))
+        .map_err(|e| Error::Other(e.to_string()))?;
     let report = audit_plan(&plan, &bound).map_err(Error::Other)?;
     serde_json::to_string(&report).map_err(|e| Error::Other(e.to_string()))
 }
@@ -871,7 +873,8 @@ mod tests {
         assert_eq!(bound.dim_sizes.get("Obs"), Some(&3));
         assert_eq!(bound.dim_sizes.get("K"), Some(&2));
 
-        let plan = compile_plan(&model, CompileOptions::default()).expect("compile plan");
+        let plan =
+            compile_plan_for_data(&model, CompileOptions::default(), None).expect("compile plan");
         let audit = audit_plan(&plan, &bound).expect("audit with 2D matrix");
         assert!(audit.passed, "audit must pass: {audit:?}");
 

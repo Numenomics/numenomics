@@ -48,9 +48,9 @@ use numenomics_cert::{
     AssumedEntry, CertWitness, ProvenRewriteEntry, UnverifiedEntry, VerificationReceipt,
 };
 use numenomics_model::{
-    Atom, BijectorKind, DimId, EmitDecl, Evidence, ExprId, ExprKind, FactorKind, Literal, Model,
-    ODE_RK45_LOTKA_VOLTERRA, Outcome, Posterior as _, Size, Stage, Support, Ty, VarDecl, VarId,
-    VarKind, is_ode_kernel, parse_user_ode_kernel,
+    Atom, BijectorKind, DimId, DistFamily, EmitDecl, Evidence, ExprId, ExprKind, FactorKind,
+    Literal, Model, ODE_RK45_LOTKA_VOLTERRA, Outcome, Posterior as _, Size, Stage, Support, Ty,
+    VarDecl, VarId, VarKind, is_ode_kernel, parse_user_ode_kernel,
 };
 use numenomics_passes::{
     BoundData, CompiledPlan, CoordinateSpace, HmmMarginalElimination, ReducedPosterior,
@@ -659,7 +659,12 @@ fn differential_audit_values(
     for probe_idx in 0..N_THETA_PROBES {
         let probe = ThetaProbe::build(plan, bound, probe_idx)?;
         let q = probe.sampling_coords(posterior)?;
-        let eval_lp = finite(evaluator.value_grad(&q, &mut grad), "reduced evaluator")?;
+        let eval_lp = finite_with_data(
+            evaluator.value_grad(&q, &mut grad),
+            "reduced evaluator",
+            &plan.model,
+            bound,
+        )?;
         if probe_idx == 0 {
             probe0 = Some(ProbeGradSnapshot {
                 q: q.clone(),
@@ -840,6 +845,107 @@ fn finite(outcome: Outcome, who: &str) -> Result<f64, String> {
         Outcome::OutsideSupport => Err(format!("{who} reported OutsideSupport at an audit probe")),
         Outcome::Fault { kind, message, .. } => Err(format!("{who} fault ({kind}): {message}")),
     }
+}
+
+fn finite_with_data(
+    outcome: Outcome,
+    who: &str,
+    model: &Model,
+    bound: &BoundData,
+) -> Result<f64, String> {
+    match outcome {
+        Outcome::Finite(v) => Ok(v),
+        Outcome::OutsideSupport => {
+            if let Some(detail) = diagnose_outside_support_data(model, bound) {
+                Err(format!(
+                    "{who} reported OutsideSupport at an audit probe ({detail})"
+                ))
+            } else {
+                Err(format!("{who} reported OutsideSupport at an audit probe"))
+            }
+        }
+        Outcome::Fault { kind, message, .. } => Err(format!("{who} fault ({kind}): {message}")),
+    }
+}
+
+fn extract_data_var_name(model: &Model, expr_id: ExprId) -> Option<&str> {
+    let expr = model.exprs.get(expr_id)?;
+    let vid = match &expr.kind {
+        ExprKind::Atom {
+            atom: Atom::Ref(v), ..
+        } => *v,
+        ExprKind::Gather { source, .. } => match &model.exprs.get(*source)?.kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(v), ..
+            } => *v,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let var = model.var(vid)?;
+    (var.kind == VarKind::Data).then_some(var.name.as_str())
+}
+
+fn diagnose_outside_support_data(model: &Model, bound: &BoundData) -> Option<String> {
+    for factor in &model.factors {
+        let FactorKind::Dist {
+            family,
+            value,
+            args,
+            ..
+        } = &factor.kind
+        else {
+            continue;
+        };
+        let pos_indices: &[usize] = match family {
+            DistFamily::Normal
+            | DistFamily::Cauchy
+            | DistFamily::Laplace
+            | DistFamily::Logistic
+            | DistFamily::Gumbel
+            | DistFamily::LogNormal => &[1],
+            DistFamily::StudentT => &[0, 2],
+            DistFamily::HalfNormal
+            | DistFamily::HalfCauchy
+            | DistFamily::Exponential
+            | DistFamily::Poisson => &[0],
+            DistFamily::HalfStudentT
+            | DistFamily::Gamma
+            | DistFamily::InvGamma
+            | DistFamily::Weibull
+            | DistFamily::Beta
+            | DistFamily::Pareto => &[0, 1],
+            _ => &[],
+        };
+        for &idx in pos_indices {
+            if let Some(&arg_id) = args.get(idx)
+                && let Some(name) = extract_data_var_name(model, arg_id)
+                && let Some(vals) = bound.reals.get(name)
+                && let Some(&bad) = vals.iter().find(|&&v| v <= 0.0 || !v.is_finite())
+            {
+                return Some(format!(
+                    "data `{name}` must be strictly positive and finite, got {bad}"
+                ));
+            }
+        }
+        if matches!(
+            family,
+            DistFamily::Poisson
+                | DistFamily::PoissonLog
+                | DistFamily::Binomial
+                | DistFamily::BinomialLogit
+                | DistFamily::NegBinomial2
+                | DistFamily::NegBinomial2Log
+        ) && let Some(name) = extract_data_var_name(model, *value)
+            && let Some(vals) = bound.ints.get(name)
+            && let Some(&bad) = vals.iter().find(|&&v| v < 0)
+        {
+            return Some(format!(
+                "data `{name}` must be a non-negative count, got {bad}"
+            ));
+        }
+    }
+    None
 }
 
 fn var_len(model: &Model, dim_sizes: &BTreeMap<String, usize>, var: &VarDecl) -> usize {

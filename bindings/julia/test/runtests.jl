@@ -1479,3 +1479,46 @@ Base.getindex(v::_MockCatVector, i::Int) = v.pool.levels[v.refs[i]]
     @test length(conj_decs) == 1
     @test conj_decs[1]["certificate_digest"] isa String && length(conj_decs[1]["certificate_digest"]) == 64
 end
+
+@testset "README.md runnable Julia examples" begin
+    readme_path = normpath(joinpath(@__DIR__, "..", "README.md"))
+    @test isfile(readme_path)
+    readme_text = read(readme_path, String)
+
+    # Extract all fenced ```julia ... ``` blocks.
+    blocks = String[]
+    in_julia = false
+    buf = IOBuffer()
+    for line in Base.split(readme_text, '\n'; keepempty = true)
+        stripped = strip(line)
+        if !in_julia
+            if stripped == "```julia"
+                in_julia = true
+                truncate(buf, 0)
+            end
+        else
+            if stripped == "```"
+                push!(blocks, String(take!(buf)))
+                in_julia = false
+            else
+                println(buf, line)
+            end
+        end
+    end
+    @test !in_julia
+
+    # Skip install-only Pkg.add blocks; execute every runnable example in an isolated sandbox.
+    runnable = filter(b -> !occursin("Pkg.add(", b), blocks)
+    @test length(runnable) >= 3
+
+    for (idx, code) in enumerate(runnable)
+        mktempdir() do tmpdir
+            cd(tmpdir) do
+                sandbox = Module(Symbol("ReadmeBlock_", idx))
+                expr = Meta.parseall(code)
+                Core.eval(sandbox, expr)
+                @test true
+            end
+        end
+    end
+end

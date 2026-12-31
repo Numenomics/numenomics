@@ -1,5 +1,8 @@
 # Astro Starlight Docs Plan (`numenomics.com/docs`)
 
+> [!NOTE]
+> **Historical Blueprint:** The Astro Starlight documentation site and interactive WebAssembly `.num` playground described here are now live at [numenomics.com](https://numenomics.com) (maintained in [`Numenomics/site`](https://github.com/Numenomics/site)).
+
 Concrete blueprint for hosting Numenomics PPL (`.num`) documentation on **Astro Starlight**, integrating cleanly with the existing Cloudflare Workers static-assets repository at `site/` (`wrangler.toml`).
 
 ---

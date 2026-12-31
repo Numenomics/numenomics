@@ -8,7 +8,6 @@ import unittest
 import numenomics
 from numenomics import ppl
 
-
 VEC_AUDIT_SRC = """
 model vec_audit[K](y: real[K]) {
     a: real[K] ~ normal(0, 2)
@@ -47,7 +46,9 @@ class TestAuditAndCertificates(unittest.TestCase):
             self.skipTest("native `numenomics._numenomics` extension is not built")
 
     def test_ppl_audit_handles_surviving_vector_param(self) -> None:
-        report = json.loads(numenomics.ppl_audit(VEC_AUDIT_SRC, json.dumps(VEC_AUDIT_DATA)))
+        report = json.loads(
+            numenomics.ppl_audit(VEC_AUDIT_SRC, json.dumps(VEC_AUDIT_DATA))
+        )
         self.assertTrue(report["passed"], report)
         self.assertLess(report["max_diff"], report["tolerance"])
         self.assertTrue(report["receipt"]["all_certificates_verified"])
@@ -58,7 +59,7 @@ class TestAuditAndCertificates(unittest.TestCase):
         self.assertLess(audit["max_diff"], audit["tolerance"])
         self.assertEqual(audit["certificates_verified"], 1)
         self.assertEqual(audit["certificates"][0]["pass"], 5)
-        self.assertEqual(audit["certificates"][0]["rule_id"], "non_center_chart")
+        self.assertEqual(audit["certificates"][0]["rule_id"], "pass5.partial_center")
 
         fit_json = numenomics.ppl_sample(
             GLMM_NC_SRC,
@@ -78,7 +79,9 @@ class TestAuditAndCertificates(unittest.TestCase):
         self.assertTrue(report["passed"], report)
         self.assertLess(report["max_diff"], report["tolerance"])
 
-    def test_ppl_explain_reports_certificates_verified_structured_dim_and_v010_digests(self) -> None:
+    def test_ppl_explain_reports_certificates_verified_structured_dim_and_v010_digests(
+        self,
+    ) -> None:
         structured_src = """
 model structured_dims[K5, K4, K3]() {
     p: simplex[K5] ~ dirichlet(ones(K5))
@@ -106,7 +109,11 @@ model efron_morris[N](at_bats: int[N], hits: int[N]) {
     }
 }
 """
-        conj_data = {"dims": {"N": 4}, "at_bats": [45, 45, 45, 45], "hits": [18, 17, 16, 15]}
+        conj_data = {
+            "dims": {"N": 4},
+            "at_bats": [45, 45, 45, 45],
+            "hits": [18, 17, 16, 15],
+        }
         exp_conj = json.loads(numenomics.ppl_explain(conj_src, json.dumps(conj_data)))
         self.assertEqual(exp_conj["orig_dim"], 6)
         self.assertEqual(exp_conj["reduced_dim"], 2)

@@ -914,6 +914,27 @@ pub fn compile_plan_with_data(
     compile_with_passes(model, opts, opts.optimize >= 6, Some(data))
 }
 
+/// Compiles `model` under `opts`, running data-informed passes via [`compile_plan_with_data`]
+/// whenever non-empty concrete `data` is supplied and falling back to data-independent
+/// [`compile_plan`] when `data` is absent or empty.
+///
+/// Plans produced with concrete `data` are dataset-specific and must not be stored in
+/// [`PlanCache`].
+///
+/// # Errors
+/// Returns [`PassError::Check`] on static model errors, or [`PassError::Cert`] if any emitted
+/// certificate fails trusted replay or, under `opts.certified`, if a rewrite is not `Proved`.
+pub fn compile_plan_for_data(
+    model: &Model,
+    opts: CompileOptions,
+    data: Option<&BoundData>,
+) -> Result<CompiledPlan, PassError> {
+    match data {
+        Some(bound) if !bound.is_empty() => compile_plan_with_data(model, opts, bound),
+        _ => compile_plan(model, opts),
+    }
+}
+
 /// Compiles `model` in pure black-box mode: Pass 0 static validation plus Pass 6
 /// support bijectors (`Constrained -> Unconstrained`) with zero Passes 1–5
 /// floating-point stabilization, structural elimination, sufficient-statistic compression,

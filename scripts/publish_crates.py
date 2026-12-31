@@ -19,7 +19,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
 import json
 import os
 import pathlib
@@ -28,6 +27,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from collections import defaultdict
 
 try:
     import tomllib
@@ -46,7 +46,9 @@ REQUIRED_CRATE_FIELDS = (
     "categories",
 )
 
-USER_AGENT = "numenomics-release-publisher/0.8 (https://github.com/Numenomics/numenomics)"
+USER_AGENT = (
+    "numenomics-release-publisher/0.10 (https://github.com/Numenomics/numenomics)"
+)
 
 
 def _sparse_index_url(crate_name: str) -> str:
@@ -83,7 +85,9 @@ def is_published_on_crates_io(crate_name: str, version: str) -> bool:
     return False
 
 
-def wait_for_sparse_index(crate_name: str, version: str, timeout_secs: int = 180) -> None:
+def wait_for_sparse_index(
+    crate_name: str, version: str, timeout_secs: int = 180
+) -> None:
     """Poll the crates.io sparse index until `crate_name@version` is visible."""
     deadline = time.monotonic() + timeout_secs
     delay = 3.0
@@ -92,7 +96,10 @@ def wait_for_sparse_index(crate_name: str, version: str, timeout_secs: int = 180
             if is_published_on_crates_io(crate_name, version):
                 return
         except urllib.error.URLError as exc:
-            print(f"  (transient index check error for {crate_name}: {exc})", file=sys.stderr)
+            print(
+                f"  (transient index check error for {crate_name}: {exc})",
+                file=sys.stderr,
+            )
         time.sleep(delay)
         delay = min(delay * 1.5, 15.0)
     raise TimeoutError(
@@ -320,7 +327,9 @@ def main(argv: list[str] | None = None) -> int:
             for err in errors:
                 print(f"ERROR: {err}", file=sys.stderr)
             return 1
-        print(f"OK: {len(ordered)} publishable crates verified with complete crates.io metadata.")
+        print(
+            f"OK: {len(ordered)} publishable crates verified with complete crates.io metadata."
+        )
         return 0
 
     if args.dry_run:

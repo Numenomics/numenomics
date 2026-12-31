@@ -55,7 +55,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "explain",
         about: "Show which rewrite passes fire, and why",
-        synopsis: "<file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--ablate-pass <name>] [--mermaid] [--plan-json] [--json]",
+        synopsis: "<file.num> [--model <name>] [--data <data.json|csv|tsv|parquet>] [--optimize <0..7>] [--ablate-pass <name>] [--mermaid] [--plan-json] [--json]",
         options: &[
             MODEL,
             DATA,
@@ -72,7 +72,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "plan",
         about: "Emit a declarative inference-plan/v3 or contract-program/v3 JSON plan (0 ns runtime cost)",
-        synopsis: "<file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--ablate-pass <name>] [--chains N] [--engine cascade|nuts] [--mode cascade|nuts] [--output-contract independent-batch|integral-estimate] [--evidence] [--kernel hmc|adaptive-walnuts|mams] [--format plan|contract|rewrite-pair] [--contract] [--rewrite-pair] [--json]",
+        synopsis: "<file.num> [--model <name>] [--data <data.json|csv|tsv|parquet>] [--optimize <0..7>] [--ablate-pass <name>] [--chains N] [--engine cascade|nuts] [--mode cascade|nuts] [--output-contract independent-batch|integral-estimate] [--evidence] [--kernel hmc|adaptive-walnuts|mams] [--format plan|contract|rewrite-pair] [--contract] [--rewrite-pair] [--json]",
         options: &[
             MODEL,
             DATA,
@@ -108,7 +108,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "bench",
         about: "Time gradients before and after the certified rewrites",
-        synopsis: "<file.num> --data <data.json> [--model <name>] [--ablate-pass <name>] [--iters N] [--card] [--svg <path>] [--json]",
+        synopsis: "<file.num> --data <data.json|csv|tsv|parquet> [--model <name>] [--ablate-pass <name>] [--iters N] [--card] [--svg <path>] [--json]",
         options: &[
             DATA,
             MODEL,
@@ -122,7 +122,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "sample",
         about: "Draw from the posterior (Cascade by default)",
-        synopsis: "<file.num> --data <data.json> [--model <name>] [--ablate-pass <name>] [--engine cascade|nuts|pathfinder|laplace|optimize] [--mode cascade|nuts|pathfinder|laplace|optimize] [--chains N] [--warmup N] [--draws N] [--seed S] [--save-fit <path.numfit>] [--plan-json] [--json]",
+        synopsis: "<file.num> --data <data.json|csv|tsv|parquet> [--model <name>] [--ablate-pass <name>] [--engine cascade|nuts|pathfinder|laplace|optimize] [--mode cascade|nuts|pathfinder|laplace|optimize] [--chains N] [--warmup N] [--draws N] [--seed S] [--save-fit <path.numfit>] [--plan-json] [--json]",
         options: &[
             DATA,
             MODEL,
@@ -153,7 +153,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "optimize",
         about: "Compute MAP / penalized-MLE point estimate via L-BFGS",
-        synopsis: "<file.num> --data <data.json> [--model <name>] [--jacobian|--no-jacobian] [--max-iters N] [--grad-tol TOL] [--seed S] [--json]",
+        synopsis: "<file.num> --data <data.json|csv|tsv|parquet> [--model <name>] [--jacobian|--no-jacobian] [--max-iters N] [--grad-tol TOL] [--seed S] [--json]",
         options: &[
             DATA,
             MODEL,
@@ -177,7 +177,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "laplace",
         about: "Compute Laplace Gaussian approximation at the MAP mode",
-        synopsis: "<file.num> --data <data.json> [--model <name>] [--draws N] [--max-iters N] [--grad-tol TOL] [--seed S] [--save-fit <path.numfit>] [--json]",
+        synopsis: "<file.num> --data <data.json|csv|tsv|parquet> [--model <name>] [--draws N] [--max-iters N] [--grad-tol TOL] [--seed S] [--save-fit <path.numfit>] [--json]",
         options: &[
             DATA,
             MODEL,
@@ -198,7 +198,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "pathfinder",
         about: "Run multi-path Pathfinder with PSIS importance resampling",
-        synopsis: "<file.num> --data <data.json> [--model <name>] [--paths N] [--draws N] [--draws-per-path N] [--max-evals-per-path N] [--seed S] [--save-fit <path.numfit>] [--json]",
+        synopsis: "<file.num> --data <data.json|csv|tsv|parquet> [--model <name>] [--paths N] [--draws N] [--draws-per-path N] [--max-evals-per-path N] [--seed S] [--save-fit <path.numfit>] [--json]",
         options: &[
             DATA,
             MODEL,
@@ -229,11 +229,11 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "predict",
         about: "Predict new data from a saved fit",
-        synopsis: "<fit.numfit> --newdata <data.json> [--kind linpred|epred|predict] [--allow-new-levels|--no-allow-new-levels] [--seed S] [--json]",
+        synopsis: "<fit.numfit> --newdata <data.json|csv|tsv|parquet> [--kind linpred|epred|predict] [--allow-new-levels|--no-allow-new-levels] [--seed S] [--json]",
         options: &[
             (
-                "--newdata <data.json>",
-                "Dimension sizes and covariates to predict at",
+                "--newdata <data.json|csv|tsv|parquet>",
+                "Dimension sizes and covariates to predict at (JSON, CSV, TSV, or Parquet)",
             ),
             ("--kind <kind>", "linpred, epred, or predict (default)"),
             (
@@ -248,13 +248,13 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "loo",
         about: "Estimate out-of-sample fit with PSIS-LOO and WAIC",
-        synopsis: "<fit.numfit> --data <data.json> [--json]",
+        synopsis: "<fit.numfit> --data <data.json|csv|tsv|parquet> [--json]",
         options: &[DATA, JSON],
     },
     CommandHelp {
         name: "loo-compare",
         about: "Compare fitted models by PSIS-LOO ELPD and stacking weights",
-        synopsis: "<fit1.numfit> <fit2.numfit>... [--data <data.json>] [--names <a,b,...>] [--loos <loos.json>] [--json]",
+        synopsis: "<fit1.numfit> <fit2.numfit>... [--data <data.json|csv|tsv|parquet>] [--names <a,b,...>] [--loos <loos.json>] [--json]",
         options: &[
             DATA,
             (
@@ -271,7 +271,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "priorsense",
         about: "Test how sensitive the posterior is to prior and likelihood",
-        synopsis: "<fit.numfit> --data <data.json> [--alpha 1.05] [--json]",
+        synopsis: "<fit.numfit> --data <data.json|csv|tsv|parquet> [--alpha 1.05] [--json]",
         options: &[
             DATA,
             (
@@ -284,7 +284,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "sbc",
         about: "Check calibration of the sampler by simulation",
-        synopsis: "<file.num> --data <data.json> [--model <name>] [--mode prior|posterior] [--primed <bounds.json>] [--sims N] [--chains N] [--warmup N] [--draws N] [--seed S] [--cache-dir <dir>] [--no-cache] [--json]",
+        synopsis: "<file.num> --data <data.json|csv|tsv|parquet> [--model <name>] [--mode prior|posterior] [--primed <bounds.json>] [--sims N] [--chains N] [--warmup N] [--draws N] [--seed S] [--cache-dir <dir>] [--no-cache] [--json]",
         options: &[
             DATA,
             MODEL,
@@ -316,7 +316,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "audit",
         about: "Replay certificates and compare densities with the reference interpreter",
-        synopsis: "<file.num> --data <data.json> [--model <name>] [--receipt] [--ndjson] [--ledger <path.json>] [--json]",
+        synopsis: "<file.num> --data <data.json|csv|tsv|parquet> [--model <name>] [--receipt] [--ndjson] [--ledger <path.json>] [--json]",
         options: &[
             DATA,
             MODEL,
@@ -332,7 +332,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "bisect",
         about: "Audit every optimization level and name the first bad pass",
-        synopsis: "<file.num> --data <data.json> [--model <name>] [--json]",
+        synopsis: "<file.num> --data <data.json|csv|tsv|parquet> [--model <name>] [--json]",
         options: &[DATA, MODEL, JSON],
     },
     CommandHelp {

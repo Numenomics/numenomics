@@ -1,16 +1,16 @@
-# Cascade versions and Rust guides
+# Cascade Engine and Rust Guides
 
-Numenomics organizes **Cascade** under the versioned `numenomics_engine::cascade` namespace. The root module always re-exports the current default release (`numenomics-cascade`), while earlier releases stay addressable under explicit version submodules (`v05`, `v02`) for reproducibility and side-by-side comparison in [Inference Atlas](https://atlas.numenomics.com) and [APIN](https://apin.numenomics.com).
+Numenomics exposes its canonical **Cascade** posterior inference engine under `numenomics_engine::cascade` (re-exporting `numenomics-cascade`). Cascade combines a two-layer adaptive MCMC architecture (Layer-1 black-box Adaptive-WALNUTS, `FrozenStudentImh`, `ESS+ASIS`, and fast approximate modes `optimize` / `laplace` / `pathfinder` + Layer-2 always-on white-box `ModelGraph` passes and compiled densities) with formal verification of its core invariants.
 
-## Versioned Cascade modules
+## Canonical Cascade Entry Points
 
-| Module | Release | Entry points | Reference |
-| :--- | :--- | :--- | :--- |
-| `numenomics_engine::cascade` | **Cascade v0.8** (default) | `run_cascade`, `run_cascade_with_model`, `CascadeConfig`, `OutputContract`, `ModelGraph` | Layer-1 Adaptive-WALNUTS + `FrozenStudentImh` heavy-tail fast path (black-box `CondGaussianTransport` + `SubspaceFunnel` + `ChildFunnels` + `NeckPencilTransport`, smooth early exit & WALNUTS disable) + Layer-2 Always-On White-Box IR (native `.num` `ReducedPosterior` or `stanc3 --debug-mir` → `ModelGraph`, exact AD HVP, Schur + Woodbury collapse, plate-shared metrics) |
-| `numenomics_engine::cascade::v05` | **Cascade v0.5** | `run_cascade`, `run_cascade_with_plan`, `fit_cascade_plan`, `CascadePlan`, `CascadeRunConfig` | [Paper 16](https://papers.numenomics.com/html/16-sota-posterior-engine.html) |
-| `numenomics_engine::cascade::v02` | **Cascade v0.2** | `run_cascade_parallel`, `run_cascade_local`, `CascadeConfig` | Discrete five-route baseline (`numenomics-algo::cascade`) |
+| API | Role | Key Types & Notes |
+| :--- | :--- | :--- |
+| `numenomics_engine::cascade::run_cascade` | Layer-1 black-box sampling | `CascadeConfig`, `OutputContract`, `FnTarget` — Adaptive-WALNUTS, `FrozenStudentImh` heavy-tail fast path, black-box `CondGaussianTransport` / `SubspaceFunnel` / `ChildFunnels` / `NeckPencilTransport`, coordinate symmetry, basin evidence, smooth early exit |
+| `numenomics_engine::cascade::run_cascade_with_model` | Layer-2 white-box + Layer-1 sampling | Accepts an optional PPL-agnostic `ModelGraph` (native `.num` `ReducedPosterior` or `stanc3 --debug-mir`), enabling exact AD HVP, Schur/Woodbury collapse, `ESS+ASIS` for uncollapsed GPs, plate-shared metrics, and compiled densities |
+| `numenomics_cascade::optimize` / `laplace` / `pathfinder` | Fast inference modes | L-BFGS MAP / penalized MLE (`OptimizeConfig`), Laplace Gaussian approximation at the MAP mode (`LaplaceConfig`), and multi-path Pathfinder with PSIS importance resampling (`PathfinderModeConfig`) |
 
-### Running Cascade v0.8 (default)
+### Running Cascade
 
 ```rust
 use numenomics_engine::cascade::target::FnTarget;
@@ -53,7 +53,7 @@ assert!(!out_wb.abstained);
 
 ### Explicit `OutputContract` separation
 
-Cascade v0.8 enforces an explicit contract boundary between sample generation and expectation estimation:
+Cascade enforces an explicit contract boundary between sample generation and expectation estimation:
 
 - **`OutputContract::IndependentBatch` (default):** returns fresh MCMC draws or exact conditional-Gaussian lifts only. Antithetic pairs and digital-shift RQMC sequences are statically forbidden (`numenomics_kernels::v06_output_contract_allows_rqmc`) so downstream callers never receive negatively correlated pairs masquerading as i.i.d. draws.
 - **`OutputContract::IntegralEstimate`:** unlocks frozen two-round defensive Student-t + Gaussian mixture importance sampling with Owen-scrambled / XOR digital-shift Sobol nets (`R_0 = 8`), antithetic pairs, and replicate MCSE reporting in `out.integral_estimate`.
@@ -69,11 +69,23 @@ When a native `.num` model (via `NativeCascadeSession` bridging compiled `Reduce
 
 A target that adds an expression the lifter cannot read keeps the structure of all its other terms: only that term becomes an opaque leaf.
 
+### Fast Inference Modes (`optimize`, `laplace`, `pathfinder`)
+
+Alongside full MCMC sampling (`cascade` and `nuts`), `numenomics-cascade` provides three fast approximate modes behind a unified `InferenceMode` enum (also available via CLI `numenomics optimize` / `laplace` / `pathfinder` / `sample --mode`, Python, R, Julia, and C FFI):
+
+- **`optimize` (`OptimizeConfig`):** L-BFGS mode finding returning the MAP estimate (with the Pass 6 support Jacobian included by default) or the constrained penalized MLE (`jacobian = false`).
+- **`laplace` (`LaplaceConfig`):** Gaussian approximation at the MAP mode (unconditionally including the Pass 6 support bijector log-Jacobian), reporting `log_det_cov`, `hessian_method`, `hessian_regularized`, and `laplace_log_z` whenever normalization provenance is `Exact`, optimization converged, and `-H(q*)` is unregularized strictly SPD.
+- **`pathfinder` (`PathfinderModeConfig`):** Multi-path L-BFGS variational trajectories with PSIS importance resampling, reporting `pareto_k` and `elbo` diagnostics alongside `numfit/v1` draws.
+
+### `ESS+ASIS` for Uncollapsed Gaussian Processes
+
+When a model contains an uncollapsed latent Gaussian Process (for example, non-Gaussian GP likelihoods such as Poisson or Bernoulli-logit GPs that cannot be marginalized analytically in Pass 4), Cascade can interleave **Elliptical Slice Sampling (ESS)** on the latent GP field with **Ancillarity-Sufficiency Interweaving (ASIS)** hyperparameter updates whenever the sharpness gate (`ess_asis_sharpness_gate_admits`) admits. This preserves exact target invariance while dramatically accelerating mixing across both data-rich and prior-dominated lengthscale/amplitude regimes.
+
 ### Compiled density
 
 A model whose source can be lowered completely is sampled on a native density instead of the caller's target (usually Stan's autodiff). `numenomics_ir::CompiledDensity` is a batched reverse-mode program in which Gaussian likelihoods are replaced by exact summaries (cell means, a triangular QR factor), so the cost of a gradient follows the number of coefficients and groups, not the number of observations.
 
-`ModelGraph::compile_density` builds it from the lifted graph, or straight from the model source where the graph is no good starting point: user functions, ordered and Cholesky-correlation parameters, matrix functions (Cholesky factors, symmetric eigendecompositions, products, `gp_exp_quad_cov`), long recurrences and `integrate_ode_rk45`. The latter repeats Stan's solver step for step, because at the tolerances models use two correct solvers differ by far more than the check below allows. Anything not covered (for example simplex and discrete parameters, or a support that cannot be proved from the structure) is refused with a reason, never approximated, and the run stays on the target.
+`ModelGraph::compile_density` builds it from the lifted graph, or straight from the model source where the graph is no good starting point: user functions, ordered and Cholesky-correlation parameters, matrix functions (Cholesky factors, symmetric eigendecompositions, products, `gp_exp_quad_cov`), compiled CDFs and special-function reverse-mode AD (including regularized incomplete beta/gamma, normal/Student-t/Cauchy/Weibull/Gamma/Beta CDFs & log-CDFs, `erfc`/`erfcx`, and `log_bessel_i0`), long recurrences, and `integrate_ode_rk45`. The latter repeats Stan's solver step for step, because at the tolerances models use two correct solvers differ by far more than the check below allows. Anything not covered (for example simplex and discrete parameters, or a support that cannot be proved from the structure) is refused with a reason, never approximated, and the run stays on the target.
 
 The target still decides what is sampled:
 
@@ -104,7 +116,7 @@ The transport then divides each child by its scale. It is installed only if it a
 
 On multimodal targets, Phase-0 `scout.basins` (including saved local Cholesky factors) are handed directly to `MultiChartBridge` via `run_cascade_with_seeded_basins_and_plan` without re-running `find_basins()`. On verified smooth targets, Anneal-verified `v06_early_warmup_exit` exits warmup early (~step 256) and `v06_walnuts_smooth_disable` disables WALNUTS micro-stepping in production.
 
-In Cascade v0.8, verified elliptical Student-t and multimodal Student-t posteriors (`d <= 96`) route to `CascadeKernel::FrozenStudentImh`: a scale-free two-radius affine radial score probe, multi-shell far-field gradient residual checks, and a held-out 96-draw pilot (`rel_ess >= 0.35`, cold IMH acceptance `>= 0.70`, `max_w / mean_w <= 5.0`, Pareto `k_hat <= 0.50`) admit a frozen `StudentTMixture` proposal before production, which then runs 1-eval cached IMH transitions interleaved with fixed-stride RWMH rescue steps.
+In Cascade, verified elliptical Student-t and multimodal Student-t posteriors (`d <= 96`) route to `CascadeKernel::FrozenStudentImh`: a scale-free two-radius affine radial score probe, multi-shell far-field gradient residual checks, and a held-out 96-draw pilot (`rel_ess >= 0.35`, cold IMH acceptance `>= 0.70`, `max_w / mean_w <= 5.0`, Pareto `k_hat <= 0.50`) admit a frozen `StudentTMixture` proposal before production, which then runs 1-eval cached IMH transitions interleaved with fixed-stride RWMH rescue steps.
 
 ### Copies of one basin
 
@@ -141,36 +153,6 @@ Under a time limit, the search may use up the warmup window but no more. The ker
 
 `numenomics-worker --trace DIR` (or `NUMENOMICS_CASCADE_TRACE=DIR`) writes the warmup draws, gradients and routing decisions of a run to `DIR`. It does not change the run.
 
-### Running Cascade v0.5 (addressable legacy release)
-
-```rust
-use numenomics_engine::cascade::target::FnTarget;
-use numenomics_engine::cascade::v05::{CascadeRunConfig, run_cascade};
-
-let target = FnTarget::new(
-    4,
-    |x| -0.5 * x.iter().map(|&xi| xi * xi).sum::<f64>(),
-    |x, grad| {
-        let mut lp = 0.0;
-        for (i, &xi) in x.iter().enumerate() {
-            lp -= 0.5 * xi * xi;
-            grad[i] = -xi;
-        }
-        lp
-    },
-);
-
-let cfg = CascadeRunConfig {
-    max_evals: 25_000,
-    n_chains: 4,
-    draws_per_chain: 500,
-    seed: 42,
-    ..CascadeRunConfig::default()
-};
-let out = run_cascade(&target, &cfg);
-assert!(!out.abstained);
-```
-
 ### Coupled burn-in diagnostics
 
 The optional `require_coupled_burnin` flag defaults to `false` in Rust and in the worker's JSON configuration. Setting it to `true` currently returns an abstention before warmup, with no draws. Cascade's production chains start from fitted states and use different transitions from the standalone coupling experiment. A bound for that experiment cannot certify the returned draws.
@@ -181,12 +163,12 @@ Older JSON reports keep the observed meeting times. Loading a saved empirical ze
 
 ### Worker CLI (`numenomics-worker`)
 
-`numenomics-worker` runs Cascade over `apin` Broker v1/v2 sockets and BridgeStan shared libraries. Use `--release` (`./target/release/numenomics-worker`) for fast local iteration, or `--profile dist` (`./target/dist/numenomics-worker`, `lto = "thin"`, `codegen-units = 1`) for official bake-off and distribution binaries:
+`numenomics-worker` runs Cascade over `apin` Broker v1/v2 sockets and BridgeStan shared libraries. Use `--release` (`./target/release/numenomics-worker`) for fast local iteration, or `--profile dist` (`./target/dist/numenomics-worker`, `lto = "fat"`, `codegen-units = 1`, `panic = "unwind"`) for official bake-off and distribution binaries. Standalone batch CLI/benchmark binaries (`numenomics`, `num_bench`) can additionally opt into `--profile dist-bin` (`panic = "abort"`, never for `numenomics-worker`, `numenomics mcp`, or FFI/Python/R shared libraries) or profile-guided optimization via [`scripts/build_pgo.py`](../scripts/build_pgo.py):
 
 ```bash
 cargo build --profile dist -p numenomics-engine --bin numenomics-worker
 
-# BridgeStan shared library (defaults to Cascade v0.8; pass `--stan-file` for Layer-2 white-box IR, or `--arm v05` for Cascade v0.5)
+# BridgeStan shared library (pass `--stan-file` for Layer-2 white-box IR)
 ./target/dist/numenomics-worker \
   --bridgestan-so path/to/model_model.so \
   --stan-file path/to/model.stan \
@@ -197,7 +179,7 @@ cargo build --profile dist -p numenomics-engine --bin numenomics-worker
   --seed 42 \
   --out draws_v2.bin
 
-# APIN broker mode (defaults to --arm cascade; pass --arm v05 for Cascade v0.5)
+# APIN broker mode
 ./target/dist/numenomics-worker --broker-fd 3 --dim 10
 ```
 
