@@ -199,6 +199,40 @@ class ExtractReleaseNotesTests(unittest.TestCase):
         sec_090 = ern.extract_changelog_section(sample, "0.9.0")
         self.assertEqual(sec_090, "- Old notes")
 
+    def test_multiline_inline_code_span_and_unclosed_backtick_behavior(self) -> None:
+        multiline_code = (
+            "# Changelog\n\n"
+            "## [1.0.0]\n"
+            "- Use `<!--\n"
+            "  draft` here.\n"
+            "## [0.9.0]\n"
+            "- Older\n"
+        )
+        sec_100 = ern.extract_changelog_section(multiline_code, "1.0.0")
+        self.assertEqual(sec_100, "- Use `<!--\n  draft` here.")
+        sec_090 = ern.extract_changelog_section(multiline_code, "0.9.0")
+        self.assertEqual(sec_090, "- Older")
+
+        # An unclosed stray backtick must NOT suppress a real HTML comment in a later paragraph.
+        unclosed_then_comment = (
+            "# Changelog\n\n"
+            "## [1.0.0]\n"
+            "- Mention a stray ` backtick in this paragraph.\n\n"
+            "<!--\n"
+            "## [0.9.0]\n"
+            "- Commented-out draft heading must still be ignored.\n"
+            "-->\n"
+            "- Second real bullet.\n"
+            "## [0.8.0]\n"
+            "- Previous real release.\n"
+        )
+        sec = ern.extract_changelog_section(unclosed_then_comment, "1.0.0")
+        self.assertIn("Mention a stray ` backtick", sec)
+        self.assertIn("Second real bullet.", sec)
+        self.assertNotIn("Previous real release.", sec)
+        with self.assertRaises(ern.ReleaseNotesError):
+            ern.extract_changelog_section(unclosed_then_comment, "0.9.0")
+
     def test_multiline_html_comment_starting_on_heading_line(self) -> None:
         comment_only_from_heading = (
             "# Changelog\n\n"

@@ -195,8 +195,39 @@ def _find_closing_backticks(line: str, start: int, tick_count: int) -> int | Non
     return None
 
 
-def _strip_html_comments_line(line: str, in_comment: bool) -> tuple[str, bool]:
-    """Strip HTML comments from `line`, tracking multiline state and ignoring inline code spans."""
+def _is_paragraph_break(line: str) -> bool:
+    """Return True if `line` terminates a CommonMark paragraph (so inline code spans cannot cross it)."""
+    return (
+        not line.strip()
+        or _match_fence_open(line) is not None
+        or bool(ATX_HEADING_RE.match(line))
+        or bool(THEMATIC_BREAK_RE.match(line))
+    )
+
+
+def _has_closing_backticks_in_paragraph(
+    lines: list[str],
+    start_idx: int,
+    tick_count: int,
+) -> bool:
+    """Return True if a matching closing run of `tick_count` backticks occurs before the next block boundary."""
+    for idx in range(start_idx, len(lines)):
+        line = lines[idx]
+        if _is_paragraph_break(line):
+            return False
+        if _find_closing_backticks(line, 0, tick_count) is not None:
+            return True
+    return False
+
+
+def _strip_html_comments_line(
+    lines: list[str],
+    line_idx: int,
+    in_comment: bool,
+    open_code_ticks: int | None = None,
+) -> tuple[str, bool, int | None]:
+    """Strip HTML comments from `lines[line_idx]`, tracking multiline comments and inline code spans."""
+    line = lines[line_idx]
     out: list[str] = []
     pos = 0
     length = len(line)
@@ -204,9 +235,19 @@ def _strip_html_comments_line(line: str, in_comment: bool) -> tuple[str, bool]:
         if in_comment:
             end = line.find("-->", pos)
             if end == -1:
-                return "".join(out), True
+                return "".join(out), True, None
             pos = end + 3
             in_comment = False
+            continue
+
+        if open_code_ticks is not None:
+            close_end = _find_closing_backticks(line, pos, open_code_ticks)
+            if close_end is None:
+                out.append(line[pos:])
+                return "".join(out), False, open_code_ticks
+            out.append(line[pos:close_end])
+            pos = close_end
+            open_code_ticks = None
             continue
 
         ch = line[pos]
@@ -224,6 +265,9 @@ def _strip_html_comments_line(line: str, in_comment: bool) -> tuple[str, bool]:
             if close_end is not None:
                 out.append(line[pos:close_end])
                 pos = close_end
+            elif _has_closing_backticks_in_paragraph(lines, line_idx + 1, tick_count):
+                out.append(line[pos:])
+                return "".join(out), False, tick_count
             else:
                 out.append(line[pos:run_end])
                 pos = run_end
@@ -237,7 +281,7 @@ def _strip_html_comments_line(line: str, in_comment: bool) -> tuple[str, bool]:
         out.append(ch)
         pos += 1
 
-    return "".join(out), in_comment
+    return "".join(out), in_comment, open_code_ticks
 
 
 def _strip_leading_comment_continuation(section_lines: list[str]) -> list[str]:
@@ -285,8 +329,9 @@ def _has_substantive_content(section_lines: list[str]) -> bool:
     """Return True iff `section_lines` contains real release content beyond empty headings/comments."""
     fence: tuple[str, int] | None = None
     in_comment = False
+    open_code_ticks: int | None = None
 
-    for line in section_lines:
+    for idx, line in enumerate(section_lines):
         if fence is not None:
             if _is_fence_close(line, fence[0], fence[1]):
                 fence = None
@@ -294,17 +339,20 @@ def _has_substantive_content(section_lines: list[str]) -> bool:
                 return True
             continue
 
-        visible, in_comment = _strip_html_comments_line(line, in_comment)
+        visible, in_comment, open_code_ticks = _strip_html_comments_line(
+            section_lines, idx, in_comment, open_code_ticks
+        )
         if not visible.strip():
             continue
 
-        opened = _match_fence_open(visible)
-        if opened is not None:
-            fence = opened
-            continue
+        if open_code_ticks is None:
+            opened = _match_fence_open(visible)
+            if opened is not None:
+                fence = opened
+                continue
 
-        if ATX_HEADING_RE.match(visible) or THEMATIC_BREAK_RE.match(visible):
-            continue
+            if ATX_HEADING_RE.match(visible) or THEMATIC_BREAK_RE.match(visible):
+                continue
 
         return True
 
@@ -325,6 +373,7 @@ def extract_changelog_section(changelog_text: str, version: str) -> str:
     match_entries: list[tuple[int, bool]] = []
     fence: tuple[str, int] | None = None
     in_comment = False
+    open_code_ticks: int | None = None
 
     for idx, line in enumerate(lines):
         if fence is not None:
@@ -332,16 +381,19 @@ def extract_changelog_section(changelog_text: str, version: str) -> str:
                 fence = None
             continue
 
-        visible, in_comment = _strip_html_comments_line(line, in_comment)
-        opened = _match_fence_open(visible)
-        if opened is not None:
-            fence = opened
-            continue
+        visible, in_comment, open_code_ticks = _strip_html_comments_line(
+            lines, idx, in_comment, open_code_ticks
+        )
+        if open_code_ticks is None:
+            opened = _match_fence_open(visible)
+            if opened is not None:
+                fence = opened
+                continue
 
-        if H2_BOUNDARY_RE.match(visible):
-            h2_indices.append(idx)
-            if heading_re.match(visible):
-                match_entries.append((idx, in_comment))
+            if H2_BOUNDARY_RE.match(visible):
+                h2_indices.append(idx)
+                if heading_re.match(visible):
+                    match_entries.append((idx, in_comment))
 
     if not match_entries:
         raise ReleaseNotesError(
