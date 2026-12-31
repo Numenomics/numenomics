@@ -2,17 +2,21 @@ name: Release
 
 # Tagged release pipeline (`v*`) and manual dry-run / TestPyPI / PyPI / crates.io dispatch:
 #   1. Verifies unified ecosystem version via `scripts/bump_version.py --check`
+#      and verifies `CHANGELOG.md` release notes via `scripts/extract_release_notes.py`
 #   2. Verifies workspace crates.io packaging via `scripts/publish_crates.py --dry-run`
 #   3. Builds native dist archives (`numenomics`, `numenomics-lsp`, `numenomics-worker`,
 #      `numenomics-stan-worker`, `libnumenomics_ffi`, `include/numenomics.h`,
 #      `include/numenomics_ppl.h`) matching `[package.metadata.binstall]` plus standalone
 #      Julia `Pkg.Artifacts` FFI tarballs (`numenomics-ffi-${VERSION_TAG}-${TARGET}.tar.gz`)
 #      for Linux x86_64/aarch64, macOS arm64, Windows x86_64
-#   4. Builds Python cp310-abi3 wheels + standalone sdist (verified with `twine check --strict`)
-#   5. Builds self-contained R source & binary packages via `scripts/stage_r_package.py`
-#   6. Publishes Python packages via OIDC Trusted Publishing (`pypa/gh-action-pypi-publish`)
-#   7. Publishes Rust crates in topological order via crates.io OIDC (`rust-lang/crates-io-auth-action`)
-#   8. Publishes the GitHub Release with `SHA256SUMS.txt` and syncs the `r-universe` branch
+#   4. Builds WebAssembly browser bundle (`numenomics-wasm-${VERSION_TAG}.tar.gz` + `.sha256`)
+#      with `wasm-pack --release --target web` (`+simd128`) and runs headless Node.js smoke test
+#   5. Builds Python cp310-abi3 wheels + standalone sdist (verified with `twine check --strict`)
+#   6. Builds self-contained R source & binary packages via `scripts/stage_r_package.py`
+#   7. Publishes Python packages via OIDC Trusted Publishing (`pypa/gh-action-pypi-publish`)
+#   8. Publishes Rust crates in topological order via crates.io OIDC (`rust-lang/crates-io-auth-action`)
+#   9. Publishes the GitHub Release (with extracted `CHANGELOG.md` notes & `SHA256SUMS.txt`)
+#      and syncs the `r-universe` branch
 on:
   push:
     tags:
@@ -74,6 +78,17 @@ jobs:
           fi
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
           echo "version_tag=${version_tag}" >> "${GITHUB_OUTPUT}"
+      - name: Verify CHANGELOG.md release notes (fail fast on versioned tags)
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          VERSION_TAG: ${{ steps.version.outputs.version_tag }}
+        run: |
+          set -euo pipefail
+          python3 -m unittest -v scripts/test_extract_release_notes.py
+          if [[ "${REF_TYPE}" == "tag" ]]; then
+            python3 scripts/extract_release_notes.py --tag "${VERSION_TAG}" --check
+          fi
       - name: One implementation per maths routine
         shell: bash
         run: python3 .github/scripts/math_routines.py
@@ -182,6 +197,71 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-${{ matrix.target }}
+          path: artifacts/*
+          if-no-files-found: error
+
+  wasm:
+    name: WebAssembly browser bundle
+    needs: [verify]
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install pinned wasm-pack
+        shell: bash
+        run: bash scripts/install_wasm_pack.sh
+      - name: Build numenomics-wasm (wasm-pack --release --target web +simd128)
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: "0"
+          RUSTFLAGS: "-C target-feature=+simd128"
+        run: |
+          set -euo pipefail
+          wasm-pack build bindings/numenomics-wasm \
+            --release \
+            --target web \
+            --out-dir ../../dist/wasm-pkg \
+            -- --locked
+      - name: Verify generated WASM bundle & run headless smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in numenomics_wasm.js numenomics_wasm_bg.wasm numenomics_wasm.d.ts numenomics_wasm_bg.wasm.d.ts package.json; do
+            test -s "dist/wasm-pkg/${f}"
+          done
+          node scripts/wasm_smoke_test.mjs dist/wasm-pkg
+      - name: Package numenomics-wasm archive and SHA-256 checksum
+        shell: bash
+        env:
+          VERSION_TAG: ${{ needs.verify.outputs.version_tag }}
+        run: |
+          set -euo pipefail
+          pkg_name="numenomics-wasm-${VERSION_TAG}"
+          stage="dist/${pkg_name}"
+          mkdir -p "${stage}" artifacts
+          cp dist/wasm-pkg/numenomics_wasm.js "${stage}/"
+          cp dist/wasm-pkg/numenomics_wasm_bg.wasm "${stage}/"
+          cp dist/wasm-pkg/numenomics_wasm.d.ts "${stage}/"
+          cp dist/wasm-pkg/numenomics_wasm_bg.wasm.d.ts "${stage}/"
+          cp dist/wasm-pkg/package.json "${stage}/"
+          cp LICENSE README.md "${stage}/"
+          tar -czf "artifacts/${pkg_name}.tar.gz" -C dist "${pkg_name}"
+          (cd artifacts && sha256sum "${pkg_name}.tar.gz" > "${pkg_name}.tar.gz.sha256")
+          cat "artifacts/${pkg_name}.tar.gz.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wasm-bundle
           path: artifacts/*
           if-no-files-found: error
 
@@ -559,7 +639,7 @@ jobs:
 
   publish-github-release:
     name: Publish GitHub Release
-    needs: [verify, native, python, python-sdist, r-package, macos-arm64, publish-pypi]
+    needs: [verify, native, wasm, python, python-sdist, r-package, macos-arm64, publish-pypi]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -568,6 +648,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -594,12 +675,23 @@ jobs:
           cd release-assets
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          VERSION_TAG: ${{ needs.verify.outputs.version_tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/extract_release_notes.py \
+            --tag "${VERSION_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --output release-notes.md
+          cat release-notes.md
       - name: Create or update GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          VERSION: ${{ needs.verify.outputs.version }}
           VERSION_TAG: ${{ needs.verify.outputs.version_tag }}
         run: |
           set -euo pipefail
@@ -607,29 +699,11 @@ jobs:
           if [[ "${VERSION_TAG}" == *-* ]]; then
             prerelease_flag=(--prerelease)
           fi
-          notes=$(cat <<EOF
-          ## Numenomics ${VERSION_TAG}
-
-          ### Quick Install
-          - **Rust (crates.io):** \`cargo add numenomics-engine@${VERSION}\`
-          - **CLI & LSP:** \`cargo binstall numenomics-cli numenomics-lsp\` or download \`numenomics-${VERSION_TAG}-<target>.{tar.gz,zip}\` below
-          - **Python (PyPI):** \`pip install numenomics==${VERSION}\` (universal \`cp310-abi3\` wheels for Python 3.10+)
-          - **R (R-universe):** \`install.packages("numenomics", repos = c("https://numenomics.r-universe.dev", "https://cloud.r-project.org"))\`
-          - **Julia (General Registry):** \`Pkg.add("Numenomics")\` (backed by \`Artifacts.toml\` and \`numenomics-ffi-${VERSION_TAG}-<target>.tar.gz\`)
-
-          ### Included assets
-          - **Native CLI, LSP, workers & C/Julia FFI** (\`numenomics-${VERSION_TAG}-<target>.{tar.gz,zip}\`): \`numenomics\`, \`numenomics-lsp\`, \`numenomics-worker\`, \`numenomics-stan-worker\`, \`libnumenomics_ffi\`, \`include/numenomics.h\`, \`include/numenomics_ppl.h\`
-          - **Julia Pkg.Artifacts FFI tarballs & manifest** (\`numenomics-ffi-${VERSION_TAG}-<target>.tar.gz\`, \`Artifacts.toml\`)
-          - **Python wheels & sdist** (\`numenomics-${VERSION}-*.whl\`, \`numenomics-${VERSION}.tar.gz\`)
-          - **R source & binary packages** (\`numenomics_${VERSION}.tar.gz\`, \`numenomics-${VERSION_TAG}-r-<platform>.{tar.gz,tgz,zip}\`)
-          - **Checksums**: \`SHA256SUMS.txt\`
-          EOF
-          )
           if gh release view "${VERSION_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release edit "${VERSION_TAG}" \
               --repo "${GITHUB_REPOSITORY}" \
               --title "Numenomics ${VERSION_TAG}" \
-              --notes "${notes}"
+              --notes-file release-notes.md
             gh release upload "${VERSION_TAG}" release-assets/* \
               --repo "${GITHUB_REPOSITORY}" \
               --clobber
@@ -637,7 +711,7 @@ jobs:
             gh release create "${VERSION_TAG}" release-assets/* \
               --repo "${GITHUB_REPOSITORY}" \
               --title "Numenomics ${VERSION_TAG}" \
-              --notes "${notes}" \
+              --notes-file release-notes.md \
               "${prerelease_flag[@]}"
           fi
 

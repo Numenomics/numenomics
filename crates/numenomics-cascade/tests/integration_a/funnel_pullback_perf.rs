@@ -2,7 +2,7 @@
 //! - `SubspaceFunnel::fit_with_deadline`
 //! - `CondGaussianTransport` (`forward_into`, `pullback_grad_into`)
 //! - `MultiDriverCgtt` & `CgttTarget` (`forward`, `pullback_grad`, `log_density_grad`)
-//! - End-to-end `run_cascade_v06` on rotated funnel, rotated hierarchy, and `sas_ar1`.
+//! - End-to-end `run_cascade` on rotated funnel, rotated hierarchy, and `sas_ar1`.
 
 #![allow(
     clippy::cast_precision_loss,
@@ -16,9 +16,9 @@
 use core::hint::black_box;
 use std::time::Instant;
 
-use numenomics_cascade::cascade::v06::cond_gaussian::CondGaussianTransport;
-use numenomics_cascade::cascade::v06::subspace_funnel::SubspaceFunnel;
-use numenomics_cascade::cascade::v06::{V06RunConfig, run_cascade_v06};
+use numenomics_cascade::cascade::engine::cond_gaussian::CondGaussianTransport;
+use numenomics_cascade::cascade::engine::subspace_funnel::SubspaceFunnel;
+use numenomics_cascade::cascade::engine::{CascadeConfig, run_cascade};
 use numenomics_cascade::cascade::{CgttChild, CgttTarget, MultiDriverCgtt};
 use numenomics_cascade::target::{FnTarget, Target};
 use numenomics_core::rng::{PhaseDomain, Substream};
@@ -592,19 +592,19 @@ fn bench_win3_all() {
         );
     }
 
-    println!("\n=== 4. End-to-End run_cascade_v06 (4 chains, 250 draws/chain, serial) ===");
+    println!("\n=== 4. End-to-End run_cascade (4 chains, 250 draws/chain, serial) ===");
     {
         let d = 60;
         let tgt = RotatedFunnelTarget::new(d, 1001);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 250,
             parallel_chains: false,
             seed: 1001,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
         let t0 = Instant::now();
-        let out = run_cascade_v06(&tgt, &cfg);
+        let out = run_cascade(&tgt, &cfg);
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         println!(
             "E2E RotatedFunnel    D=60 : {:>8.1} ms (warm={:>6.1}, samp={:>6.1}, sub_fun={}, cg={})",
@@ -618,15 +618,15 @@ fn bench_win3_all() {
     {
         let d = 60;
         let tgt = RotatedHierarchyTarget::new(d, 1002);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 250,
             parallel_chains: false,
             seed: 1002,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
         let t0 = Instant::now();
-        let out = run_cascade_v06(&tgt, &cfg);
+        let out = run_cascade(&tgt, &cfg);
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         println!(
             "E2E RotatedHierarchy D=60 : {:>8.1} ms (warm={:>6.1}, samp={:>6.1}, sub_fun={}, cg={})",
@@ -640,15 +640,15 @@ fn bench_win3_all() {
     {
         let d = 100;
         let tgt = SasAr1Target::new(d);
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 250,
             parallel_chains: false,
             seed: 1003,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
         let t0 = Instant::now();
-        let out = run_cascade_v06(&tgt, &cfg);
+        let out = run_cascade(&tgt, &cfg);
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         println!(
             "E2E sas_ar1          D=100: {:>8.1} ms (warm={:>6.1}, samp={:>6.1}, sub_fun={}, cg={})",

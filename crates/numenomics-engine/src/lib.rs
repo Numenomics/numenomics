@@ -35,12 +35,11 @@ pub use numenomics_stan as stan;
 
 /// **Cascade** posterior inference namespace.
 ///
-/// The root [`cascade`] module re-exports the current default two-layer engine
+/// Re-exports the single canonical two-layer Cascade engine
 /// ([`cascade::CascadeConfig`] / [`cascade::run_cascade`] /
-/// [`cascade::run_cascade_with_model`]) and [`cascade::target`], while earlier
-/// addressable releases live under [`cascade::v05`] and [`cascade::v02`].
+/// [`cascade::run_cascade_with_model`]) and [`cascade::target`].
 pub mod cascade {
-    /// Current default Cascade engine: Layer-1 Adaptive-WALNUTS + black-box funnel &
+    /// Canonical Cascade engine: Layer-1 Adaptive-WALNUTS + black-box funnel &
     /// conditional-Gaussian transports + ELBO Scout stacked with Layer-2 always-on white-box
     /// `ModelGraph` structural passes (Pass 0 affine peeling, Pass 1 structural non-centering
     /// & group whitening, Pass 2 certified Schur / Woodbury / GP collapse) and explicit
@@ -50,27 +49,8 @@ pub mod cascade {
     /// Target trait and adapters (`FnTarget`, `GraphTarget`, `SyncOracleTarget`,
     /// `SyncHvpOracleTarget`).
     pub use numenomics_cascade::target;
-
-    /// Cascade v0.5: two-phase CGTT + ROW-MHMC / WALNUTS-NUTS / Multi-Chart Bridge engine.
-    pub mod v05 {
-        pub use numenomics_cascade::cascade::*;
-    }
-
-    /// Cascade v0.2: discrete five-route Cascade sampler (`numenomics-algo::cascade`).
-    pub mod v02 {
-        pub use numenomics_algo::cascade::*;
-    }
 }
 
-pub use numenomics_algo::cascade::{
-    CascadeConfig, CascadeOutcome, CascadeRoute, DefensiveMixture, HighDPolicy, RoutingGate,
-    SmcParticle, SmcPlan, assemble_cascade_nuts_outcome, assemble_weighted_outcome,
-    evaluate_routing_gate, finalize_smc_particles, init_smc_prod_particle,
-    mutate_smc_prod_particle, run_cascade_bridge_local, run_cascade_local, run_cascade_parallel,
-    run_cascade_smc_local, run_flattened_mams_chain, run_flattened_nuts_chain, run_smc_pilot_local,
-    run_tier0_particle, run_tier1_particle, select_cascade_route, smc_prod_reweight_and_resample,
-    validate_cascade_run,
-};
 pub use numenomics_algo::cascade_pdmp::{
     LazyCoordState, LinearRateBound, LocalFactorOracle, SparseGaussianMrfOracle,
     SparseLogisticSubsampleOracle, SparsePrecisionCholeskyOracle, StickyZigZagConfig,

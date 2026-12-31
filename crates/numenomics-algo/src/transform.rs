@@ -8467,39 +8467,36 @@ mod tests {
             assert!((exact_st[i] - legacy_st[i]).abs() < 1e-12);
         }
 
-        // End-to-end DefensiveMixture gradient check with a non-orthonormal DPLR chart.
+        // End-to-end Gaussian quadratic-form gradient check with a non-orthonormal DPLR chart:
+        // f(z) = -0.5 * ||L^{-1}(z - shift)||^2 has grad_z f(z) = -L^{-T} L^{-1}(z - shift).
         let mut chart_scale = aff;
         chart_scale.shift.fill(0.0);
-        let tf = FrozenTransform {
-            dim: d,
-            funnel: FunnelTransform::identity(d),
-            affine: AffineWhitening::identity(d),
-            shear: QuadraticShear::identity(d),
-            charts: vec![LocalChart {
-                center: shift,
-                scale: chart_scale,
-                weight: 1.0,
-                mode_lp: -1.0,
-            }],
-            pathfinder_starts: Vec::new(),
-            mode_converged: true,
-            phase1_evals: 0,
-            phase1_nonfinite: 0,
+        let log_q = |z: &[f64]| -> f64 {
+            let mut diff = vec![0.0; d];
+            for i in 0..d {
+                diff[i] = z[i] - shift[i];
+            }
+            let eps_v = chart_scale.inverse(&diff);
+            -0.5 * eps_v.iter().map(|v| v * v).sum::<f64>() - chart_scale.log_det()
         };
-        assert_eq!(tf.validate(), Ok(()));
-        let q0 = crate::cascade::DefensiveMixture::new(&tf);
         let z_pt = [0.5, -0.8, 0.3, -1.1, 1.4, -0.2];
-        let (_lp, grad) = q0.log_density_and_grad(&z_pt);
+        let mut diff = vec![0.0; d];
+        for i in 0..d {
+            diff[i] = z_pt[i] - shift[i];
+        }
+        let eps_v = chart_scale.inverse(&diff);
+        let neg_eps: Vec<f64> = eps_v.iter().map(|&v| -v).collect();
+        let grad = chart_scale.solve_linear_transpose(&neg_eps);
         let eps = 1e-6;
         for j in 0..d {
             let mut zp = z_pt;
             let mut zm = z_pt;
             zp[j] += eps;
             zm[j] -= eps;
-            let fd = (q0.log_density(&zp) - q0.log_density(&zm)) / (2.0 * eps);
+            let fd = (log_q(&zp) - log_q(&zm)) / (2.0 * eps);
             assert!(
                 (grad[j] - fd).abs() < 1e-6,
-                "DefensiveMixture DPLR grad[{j}] mismatch: analytic={} vs fd={fd}",
+                "DPLR quadratic-form grad[{j}] mismatch: analytic={} vs fd={fd}",
                 grad[j]
             );
         }

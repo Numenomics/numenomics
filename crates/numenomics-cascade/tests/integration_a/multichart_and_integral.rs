@@ -15,10 +15,10 @@
     clippy::too_many_lines
 )]
 
-use numenomics_cascade::cascade::v06::integral_estimate::{
+use numenomics_cascade::cascade::engine::integral_estimate::{
     run_integral_estimate, run_integral_estimate_mapped,
 };
-use numenomics_cascade::cascade::v06::{DiscoveredBasin, OutputContract};
+use numenomics_cascade::cascade::engine::{DiscoveredBasin, OutputContract};
 use numenomics_cascade::cascade::{
     BridgeBuildConfig, BridgeChart, BridgeRunConfig, BridgeState, FrozenDplrHarmonic,
     MultiChartResidualBridge, RadialF2, RowIntegrator, RowMhmcConfig, RowMhmcSampler, RowState,

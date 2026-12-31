@@ -1,8 +1,8 @@
-//! Universal `BridgeStan` + optional `stanc3` MIR benchmark CLI for Cascade v0.8 vs. v0.2.
+//! Universal `BridgeStan` + optional `stanc3` MIR benchmark CLI for Cascade.
 //!
 //! Usage:
 //! ```text
-//! stan_bench --engine cascade|v02 --stan-lib model.so [--stan-data data.json] \
+//! stan_bench [--engine cascade] --stan-lib model.so [--stan-data data.json] \
 //!   [--stan-mir model.mir --stan-info model.info.json] \
 //!   [--seed 0] [--budget 5000000] [--n-chains 4] [--n-warmup 500] \
 //!   [--n-draws 1000] [--json-out out.json]
@@ -15,14 +15,11 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use numenomics_engine::cascade::target::SyncOracleTarget;
-use numenomics_engine::cascade::{
-    CascadeConfig as ProdCascadeConfig, OutputContract, run_cascade_with_model,
-};
+use numenomics_engine::cascade::{CascadeConfig, OutputContract, run_cascade_with_model};
 use numenomics_engine::stan_lift::{StanSource, lift_stan_model};
 use numenomics_engine::{
-    BridgeStanConfig, BridgeStanOracle, CascadeConfig as V02CascadeConfig, DensityEvaluator,
-    ExecutionAffinity, ExecutionDevice, InferencePlan, LocalOracle, NonThreadedPolicy,
-    ResultPayload, StanDomainAdapter, SyncOracle, run_cascade_local, run_cascade_parallel,
+    BridgeStanConfig, BridgeStanOracle, DensityEvaluator, ExecutionAffinity, LocalOracle,
+    NonThreadedPolicy, StanDomainAdapter, SyncOracle,
 };
 use serde::Serialize;
 
@@ -193,17 +190,18 @@ fn run(cli: &CliArgs) -> Result<BenchOutput, String> {
     let model_graph = lifted.map(|l| l.model);
 
     match cli.engine.as_str() {
-        "cascade" | "v08" | "v06" => {
+        "cascade" | "v08" => {
             let sampling_oracle = open_bridgestan(cli, data_json.as_deref())?;
             let target = SyncOracleTarget::new(StanDomainAdapter::new(sampling_oracle));
-            let cfg = ProdCascadeConfig {
+            let cfg = CascadeConfig {
                 max_evals: usize::try_from(cli.budget).unwrap_or(usize::MAX),
                 n_chains: cli.n_chains.max(1),
                 draws_per_chain: cli.n_draws.max(1),
+                warmup_steps: (cli.n_warmup > 0).then_some(cli.n_warmup),
                 seed: cli.seed,
                 parallel_chains: thread_safe,
                 output_contract: OutputContract::IndependentBatch,
-                ..ProdCascadeConfig::default()
+                ..CascadeConfig::default()
             };
             let t0 = Instant::now();
             let out = run_cascade_with_model(&target, model_graph.as_ref(), &cfg);
@@ -216,7 +214,7 @@ fn run(cli: &CliArgs) -> Result<BenchOutput, String> {
                 .kernel
                 .map_or_else(|| "Abstained".to_owned(), |k| format!("{k:?}"));
             Ok(BenchOutput {
-                engine: "Cascade_0.8".to_owned(),
+                engine: "Cascade".to_owned(),
                 seed: cli.seed,
                 unc_dim,
                 constrained_dim,
@@ -232,112 +230,8 @@ fn run(cli: &CliArgs) -> Result<BenchOutput, String> {
                 draws_unconstrained,
             })
         }
-        "v02" => {
-            let sampling_oracle =
-                StanDomainAdapter::new(open_bridgestan(cli, data_json.as_deref())?);
-            let device = ExecutionDevice::cpu();
-            let plan = InferencePlan::nuts(cli.n_chains, cli.n_warmup, cli.n_draws, cli.seed);
-            let cfg = V02CascadeConfig::default();
-            let t0 = Instant::now();
-            let out = if thread_safe {
-                let prep = plan
-                    .prepare_parallel(&sampling_oracle, &device)
-                    .map_err(|e| format!("v0.2 prepare_parallel: {e}"))?;
-                run_cascade_parallel(prep, &cfg)
-                    .map_err(|e| format!("v0.2 run_cascade_parallel: {e}"))?
-            } else {
-                let prep = plan
-                    .prepare(&sampling_oracle, &device)
-                    .map_err(|e| format!("v0.2 prepare: {e}"))?;
-                run_cascade_local(prep, &cfg).map_err(|e| format!("v0.2 run_cascade_local: {e}"))?
-            };
-            let wall_time_s = t0.elapsed().as_secs_f64();
-            let mut draws_unconstrained = Vec::with_capacity(cli.n_chains * cli.n_draws);
-            let mut n_divergences = 0_u64;
-            let n_evals = 0_u64;
-            match out.result.payload() {
-                ResultPayload::ChainDraws { data, diagnostics } => {
-                    n_divergences = diagnostics.n_divergent;
-                    for c in 0..cli.n_chains {
-                        for d in 0..cli.n_draws {
-                            let mut row = Vec::with_capacity(unc_dim);
-                            for p in 0..unc_dim {
-                                row.push(data.get(d, c, p).unwrap_or(f64::NAN));
-                            }
-                            draws_unconstrained.push(row);
-                        }
-                    }
-                }
-                ResultPayload::WeightedParticles { data, .. } => {
-                    let n_total = cli.n_chains * cli.n_draws;
-                    let n_p = data.n_particles;
-                    if n_p > 0 && data.n_params == unc_dim && n_total > 0 {
-                        let max_lw = data
-                            .log_weights
-                            .iter()
-                            .copied()
-                            .fold(f64::NEG_INFINITY, f64::max);
-                        if max_lw.is_finite() {
-                            let mut cdf: Vec<(usize, f64)> = Vec::with_capacity(n_p);
-                            let mut acc = 0.0_f64;
-                            for (i, &lw) in data.log_weights.iter().enumerate() {
-                                let w = if lw.is_finite() {
-                                    (lw - max_lw).exp()
-                                } else {
-                                    0.0
-                                };
-                                if w > 0.0 {
-                                    acc += w;
-                                    cdf.push((i, acc));
-                                }
-                            }
-                            if acc.is_finite() && acc > 0.0 && !cdf.is_empty() {
-                                // Deterministic SplitMix64 offset in [0, 1) for systematic resampling.
-                                let mut z = cli.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                                z ^= z >> 31;
-                                #[allow(clippy::cast_precision_loss)]
-                                let u0 = ((z >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64));
-                                let mut pos = 0usize;
-                                #[allow(clippy::cast_precision_loss)]
-                                let denom = n_total as f64;
-                                for k in 0..n_total {
-                                    #[allow(clippy::cast_precision_loss)]
-                                    let target = ((k as f64 + u0) / denom) * acc;
-                                    while pos + 1 < cdf.len() && cdf[pos].1 <= target {
-                                        pos += 1;
-                                    }
-                                    let start = cdf[pos].0 * unc_dim;
-                                    draws_unconstrained
-                                        .push(data.particles[start..start + unc_dim].to_vec());
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-            let draws_constrained = constrain_draws(&raw_oracle, &draws_unconstrained)?;
-            Ok(BenchOutput {
-                engine: "Cascade_v02".to_owned(),
-                seed: cli.seed,
-                unc_dim,
-                constrained_dim,
-                param_names,
-                mir_level,
-                route: format!("{:?}", out.route),
-                completed: true,
-                wall_time_s,
-                n_evals,
-                n_divergences,
-                log_z: None,
-                draws_constrained,
-                draws_unconstrained,
-            })
-        }
         other => Err(format!(
-            "unknown --engine '{other}' (expected cascade or v02)"
+            "unknown or removed --engine '{other}' (only 'cascade' is supported)"
         )),
     }
 }

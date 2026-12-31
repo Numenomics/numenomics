@@ -12,11 +12,8 @@
 use std::time::Instant;
 
 use numenomics_cascade::cascade::engine::{
-    CascadeConfig, CascadeKernel as EngineKernel, DiscoveredBasin, ScoutConfig, run_cascade,
+    CascadeConfig, CascadeKernel as EngineKernel, ScoutConfig, run_cascade,
     scout::run_parallel_scout,
-};
-use numenomics_cascade::cascade::plan::{
-    CascadeKernel, CascadeRunConfig, run_cascade_with_seeded_basins_and_plan,
 };
 use numenomics_cascade::target::Target;
 use numenomics_core::rng::{PhaseDomain, Substream};
@@ -381,25 +378,15 @@ fn indefinite_near_singular_hessian_falls_back_cleanly() {
         }
         lp
     });
-    let seeded = vec![DiscoveredBasin {
-        mode: vec![0.0; d],
-        diag_scale: vec![1.0; d],
-        mode_lp: 0.0,
-        elbo: 0.0,
-        weight: 1.0,
-        hit_count: 1,
-        converged: true,
-        local_chol: None,
-    }];
-    let cfg = CascadeRunConfig {
+    let cfg = CascadeConfig {
         n_chains: 2,
         draws_per_chain: 8,
         seed: 19,
         parallel_chains: false,
-        force_kernel: Some(CascadeKernel::RowMhmc),
-        ..CascadeRunConfig::default()
+        force_kernel: Some(EngineKernel::RowMhmc),
+        ..CascadeConfig::default()
     };
-    let (out, _plan) = run_cascade_with_seeded_basins_and_plan(&target, &cfg, &seeded);
+    let out = run_cascade(&target, &cfg);
     assert!(
         !out.abstained,
         "indefinite Hessian fallback should still produce finite draws: {:?}",
