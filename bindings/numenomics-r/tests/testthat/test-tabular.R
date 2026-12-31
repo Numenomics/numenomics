@@ -248,6 +248,52 @@ test_that("save_numfit and load_numfit preserve training group dictionaries for 
     predict(num_lbl_fit, data.frame(school = 99L), allow_new_levels = FALSE, seed = 7L)
   )
 
+  # B2 (>32-bit integer label): exact double 3000000000 must NOT overflow as.integer() -> NA!
+  big_id_df <- data.frame(
+    school = c("3000000000", "3000000000", "3000000000", "A", "A", "A"),
+    y = c(-5.1, -4.9, -5.0, 5.1, 4.9, 5.0),
+    stringsAsFactors = FALSE
+  )
+  big_id_fit <- sample_num(schools_num, big_id_df, chains = 2L, warmup = 40L, draws = 40L, seed = 42)
+  pred_big_id <- posterior_epred(big_id_fit, data.frame(school = 3000000000), seed = 7L)
+  expect_lt(pred_big_id$summaries$mean[[1L]], -2.0)
+
+  # B3 mixed-dimension guard: fit with categorical G + integer-indexed H MUST reject a
+  # pre-built result with matching G + extra categorical H!
+  mixed_num <- "
+model mixed_gh[G, H, Obs](
+    g: index[G][Obs],
+    h: index[H][Obs],
+    y: real[Obs]
+) {
+    sigma: positive ~ exponential(1)
+    plate gi in G {
+        a[gi] ~ normal(0, 5)
+    }
+    plate hi in H {
+        b[hi] ~ normal(0, 5)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(a[g[i]] + b[h[i]], sigma)
+    }
+}
+"
+  mixed_train <- data.frame(
+    g = c("A", "A", "B", "B"),
+    h = c(0L, 1L, 0L, 1L),
+    y = c(-5.0, -3.0, 3.0, 5.0),
+    stringsAsFactors = FALSE
+  )
+  mixed_fit <- sample_num(mixed_num, mixed_train, chains = 1L, warmup = 20L, draws = 20L, seed = 13)
+  mixed_bad_prep <- prepare_tabular_data(
+    data.frame(g = c("A", "B"), h = c("Y", "Y"), y = c(0.0, 0.0), stringsAsFactors = FALSE),
+    mixed_num
+  )
+  expect_error(
+    posterior_epred(mixed_fit, mixed_bad_prep, seed = 7L),
+    "no persisted training group dictionary"
+  )
+
   # N1: Bounded `interval(0, 1)[Obs]` model header parses cleanly in R fallback
   bounded_num <- "
 model bounded[Obs](p: interval(0, 1)[Obs], y: real[Obs]) {

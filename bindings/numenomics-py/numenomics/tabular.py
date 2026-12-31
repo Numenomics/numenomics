@@ -1691,31 +1691,32 @@ def validate_tabular_result_for_predict(
     known_dim_encodings: Mapping[str, list[str]] | None,
 ) -> TabularDataResult:
     """Verify that a pre-bound `TabularDataResult` matches the fit's training `dim_encodings`."""
-    if known_dim_encodings:
-        for dim_name, train_levels in known_dim_encodings.items():
-            expected = list(train_levels)
-            pred_levels = result.dim_encodings.get(dim_name)
-            if (
-                pred_levels is None
-                or len(pred_levels) < len(expected)
-                or list(pred_levels[: len(expected)]) != expected
-            ):
-                raise ValueError(
-                    f"TabularDataResult passed to predict() has incompatible or missing group "
-                    f"encoding for index dimension `{dim_name}` (expected training prefix "
-                    f"{expected!r}, got {pred_levels!r}); pass the DataFrame directly to "
-                    f"`fit.predict(df)` / `fit.posterior_epred(df)` or call "
-                    f"`prepare_tabular_data(df, model, known_dim_encodings=fit.dim_encodings, "
-                    f"for_predict=True)`"
-                )
-    elif result.dim_encodings:
-        dims_list = sorted(result.dim_encodings.keys())
+    known = known_dim_encodings or {}
+    extra_dims = sorted(set(result.dim_encodings.keys()) - set(known.keys()))
+    if extra_dims:
         raise ValueError(
             f"cannot predict with categorically encoded TabularDataResult for index "
-            f"dimension(s) {dims_list} because this fit has no persisted training group "
-            f"dictionary (`dim_encodings` is empty); fit from tabular data so "
-            f"`dim_encodings` is persisted, or pass explicit 0-based integer group IDs"
+            f"dimension(s) {extra_dims} because this fit has no persisted training group "
+            f"dictionary for them (`dim_encodings` keys: {sorted(known.keys())}); fit from "
+            f"tabular data so `dim_encodings` is persisted, or pass explicit 0-based "
+            f"integer group IDs"
         )
+    for dim_name, train_levels in known.items():
+        expected = list(train_levels)
+        pred_levels = result.dim_encodings.get(dim_name)
+        if (
+            pred_levels is None
+            or len(pred_levels) < len(expected)
+            or list(pred_levels[: len(expected)]) != expected
+        ):
+            raise ValueError(
+                f"TabularDataResult passed to predict() has incompatible or missing group "
+                f"encoding for index dimension `{dim_name}` (expected training prefix "
+                f"{expected!r}, got {pred_levels!r}); pass the DataFrame directly to "
+                f"`fit.predict(df)` / `fit.posterior_epred(df)` or call "
+                f"`prepare_tabular_data(df, model, known_dim_encodings=fit.dim_encodings, "
+                f"for_predict=True)`"
+            )
     return result
 
 

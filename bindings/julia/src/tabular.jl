@@ -382,29 +382,28 @@ function _validate_tabular_result_for_predict(
     fit::NumFit,
     res::TabularDataResult,
 )::String
-    if !isempty(fit.dim_encodings)
-        for (dim_name, train_levels) in fit.dim_encodings
-            pred_levels = get(res.dim_encodings, dim_name, nothing)
-            if pred_levels === nothing ||
-               length(pred_levels) < length(train_levels) ||
-               pred_levels[1:length(train_levels)] != train_levels
-                error(
-                    "TabularDataResult passed to predict_num() has incompatible or missing " *
-                    "group encoding for index dimension `$(dim_name)` (expected training prefix " *
-                    "$(train_levels), got $(pred_levels)); pass the table directly to " *
-                    "`predict_num(fit, table)` / `posterior_epred(fit, table)` or call " *
-                    "`prepare_tabular_data(table, fit)`",
-                )
-            end
-        end
-    elseif !isempty(res.dim_encodings)
-        dims_list = sort!(collect(keys(res.dim_encodings)))
+    extra_dims = sort!(collect(setdiff(keys(res.dim_encodings), keys(fit.dim_encodings))))
+    if !isempty(extra_dims)
         error(
             "cannot predict with categorically encoded TabularDataResult for index " *
-            "dimension(s) $(dims_list) because this fit has no persisted training group " *
-            "dictionary (`dim_encodings` is empty); fit from tabular data so `dim_encodings` " *
-            "is persisted, or pass explicit 0-based integer group IDs",
+            "dimension(s) $(extra_dims) because this fit has no persisted training group " *
+            "dictionary for them; fit from tabular data so `dim_encodings` is persisted, " *
+            "or pass explicit 0-based integer group IDs",
         )
+    end
+    for (dim_name, train_levels) in fit.dim_encodings
+        pred_levels = get(res.dim_encodings, dim_name, nothing)
+        if pred_levels === nothing ||
+           length(pred_levels) < length(train_levels) ||
+           pred_levels[1:length(train_levels)] != train_levels
+            error(
+                "TabularDataResult passed to predict_num() has incompatible or missing " *
+                "group encoding for index dimension `$(dim_name)` (expected training prefix " *
+                "$(train_levels), got $(pred_levels)); pass the table directly to " *
+                "`predict_num(fit, table)` / `posterior_epred(fit, table)` or call " *
+                "`prepare_tabular_data(table, fit)`",
+            )
+        end
     end
     return res.data_json
 end

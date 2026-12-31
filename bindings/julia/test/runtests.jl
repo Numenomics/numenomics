@@ -1354,4 +1354,40 @@ Base.getindex(v::_MockCatVector, i::Int) = v.pool.levels[v.refs[i]]
     pred_int_one = posterior_epred(num_lbl_fit, (school = [1],); seed = 7)
     @test Float64(pred_int_one["summaries"][1]["mean"]) < -2.0
     @test_throws ErrorException predict_num(num_lbl_fit, (school = [99],); allow_new_levels = false, seed = 7)
+
+    # 11. B3 mixed-dimension guard: fit with categorical G + integer-indexed H MUST reject a
+    # pre-built TabularDataResult with matching G + extra categorical H!
+    mixed_num = """
+    model mixed_gh[G, H, Obs](
+        g: index[G][Obs],
+        h: index[H][Obs],
+        y: real[Obs]
+    ) {
+        sigma: positive ~ exponential(1)
+        plate gi in G {
+            a[gi] ~ normal(0, 5)
+        }
+        plate hi in H {
+            b[hi] ~ normal(0, 5)
+        }
+        plate i in Obs {
+            observe y[i] ~ normal(a[g[i]] + b[h[i]], sigma)
+        }
+    }
+    """
+    mixed_train = (
+        g = ["A", "A", "B", "B"],
+        h = [0, 1, 0, 1],
+        y = [-5.0, -3.0, 3.0, 5.0],
+    )
+    mixed_fit = sample_num(mixed_num, mixed_train; chains = 1, warmup = 20, draws = 20, seed = 13)
+    @test mixed_fit.dim_encodings == Dict("G" => ["A", "B"])
+    mixed_bad_prep = prepare_tabular_data((g = ["A", "B"], h = ["Y", "Y"], y = [0.0, 0.0]), mixed_num)
+    err_extra_dim = try
+        posterior_epred(mixed_fit, mixed_bad_prep; seed = 7)
+        nothing
+    catch e
+        sprint(showerror, e)
+    end
+    @test err_extra_dim !== nothing && occursin("no persisted training group dictionary", err_extra_dim)
 end

@@ -536,15 +536,37 @@
       col <- cols[[bound_cols[[var$name]][[1L]]]]
       record_dim(var$dims[[1L]], n_rows, var$name)
       if (col$kind %in% c("int", "float")) {
-        ints <- extract_int(col, var)
         if (force_categorical) {
+          lbls <- if (col$kind == "int") {
+            as.character(col$values)
+          } else {
+            vals <- as.numeric(col$values)
+            bad <- which(!is.finite(vals) | vals != floor(vals))
+            if (length(bad) > 0L) {
+              stop(
+                "expected integer at row ", bad[[1L]], ", column `", col$name,
+                "` bound to `", var$name, "`, got non-integer float ", vals[[bad[[1L]]]],
+                call. = FALSE
+              )
+            }
+            too_big <- which(abs(vals) > 9007199254740992)
+            if (length(too_big) > 0L) {
+              stop(
+                "integer group label ", vals[[too_big[[1L]]]], " at row ", too_big[[1L]],
+                ", column `", col$name, "` exceeds exact double precision range [-2^53, 2^53]",
+                call. = FALSE
+              )
+            }
+            sprintf("%.0f", vals + 0.0)
+          }
           lbl_entries[[length(lbl_entries) + 1L]] <- list(
             var = var,
             col = col,
-            labels = as.character(ints),
+            labels = lbls,
             explicit_levels = NULL
           )
         } else {
+          ints <- extract_int(col, var)
           if (any(ints < 0L)) {
             r <- which(ints < 0L)[[1L]]
             stop("negative group index ", ints[[r]], " at row ", r, ", column `", col$name, "`", call. = FALSE)
@@ -663,32 +685,33 @@
 }
 
 .num_validate_tabular_result_for_predict <- function(fit, tab) {
-  known <- fit$dim_encodings
-  if (!is.null(known) && length(known) > 0L) {
-    for (dname in names(known)) {
-      expected <- as.character(known[[dname]])
-      pred_lvls <- if (!is.null(tab$dim_encodings)) tab$dim_encodings[[dname]] else NULL
-      if (
-        is.null(pred_lvls) ||
-          length(pred_lvls) < length(expected) ||
-          !identical(as.character(pred_lvls[seq_len(length(expected))]), expected)
-      ) {
-        stop(
-          "prepared tabular data passed to predict() has incompatible or missing group ",
-          "encoding for index dimension `", dname, "`; pass the data.frame directly to ",
-          "`predict(fit, df)` or call `prepare_tabular_data(df, fit)`",
-          call. = FALSE
-        )
-      }
-    }
-  } else if (!is.null(tab$dim_encodings) && length(tab$dim_encodings) > 0L) {
+  known <- if (is.null(fit$dim_encodings)) list() else fit$dim_encodings
+  pred_enc <- if (is.null(tab$dim_encodings)) list() else tab$dim_encodings
+  extra_dims <- setdiff(names(pred_enc), names(known))
+  if (length(extra_dims) > 0L) {
     stop(
       "cannot predict with categorically encoded tabular data result for index dimension(s) ",
-      paste(sort(names(tab$dim_encodings)), collapse = ", "),
-      " because this fit has no persisted training group dictionary (`dim_encodings` is empty); ",
+      paste(sort(extra_dims), collapse = ", "),
+      " because this fit has no persisted training group dictionary for them; ",
       "fit from tabular data so `dim_encodings` is persisted, or pass explicit 0-based integer group IDs",
       call. = FALSE
     )
+  }
+  for (dname in names(known)) {
+    expected <- as.character(known[[dname]])
+    pred_lvls <- pred_enc[[dname]]
+    if (
+      is.null(pred_lvls) ||
+        length(pred_lvls) < length(expected) ||
+        !identical(as.character(pred_lvls[seq_len(length(expected))]), expected)
+    ) {
+      stop(
+        "prepared tabular data passed to predict() has incompatible or missing group ",
+        "encoding for index dimension `", dname, "`; pass the data.frame directly to ",
+        "`predict(fit, df)` or call `prepare_tabular_data(df, fit)`",
+        call. = FALSE
+      )
+    }
   }
   tab$data
 }

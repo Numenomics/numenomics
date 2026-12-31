@@ -963,6 +963,53 @@ model lin[Obs](x: real[Obs], y: real[Obs]) {
         with self.assertRaisesRegex(ValueError, r"no persisted training group dictionary"):
             raw_fit.posterior_epred(wrong_prep, seed=7)
 
+        # Mixed-dimension B3 bypass guard: fit with categorical G + integer-indexed H MUST
+        # reject a pre-built TabularDataResult with matching G + extra categorical H!
+        mixed_num = """
+model mixed_gh[G, H, Obs](
+    g: index[G][Obs],
+    h: index[H][Obs],
+    y: real[Obs]
+) {
+    sigma: positive ~ exponential(1)
+    plate gi in G {
+        a[gi] ~ normal(0, 5)
+    }
+    plate hi in H {
+        b[hi] ~ normal(0, 5)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(a[g[i]] + b[h[i]], sigma)
+    }
+}
+"""
+        mixed_train = _FakePolarsDF(
+            [
+                ("g", ["A", "A", "B", "B"]),
+                ("h", [0, 1, 0, 1]),
+                ("y", [-5.0, -3.0, 3.0, 5.0]),
+            ]
+        )
+        mixed_fit = numenomics.sample_num(
+            mixed_num, mixed_train, chains=1, warmup=20, draws=20, seed=13
+        )
+        self.assertEqual(mixed_fit.dim_encodings, {"G": ["A", "B"]})
+
+        # Independently prepared result matches G=["A", "B"] but adds extra categorical H=["Y"]!
+        mixed_bad_prep = prepare_tabular_data(
+            _FakePolarsDF(
+                [
+                    ("g", ["A", "B"]),
+                    ("h", ["Y", "Y"]),
+                    ("y", [0.0, 0.0]),
+                ]
+            ),
+            mixed_num,
+        )
+        self.assertEqual(mixed_bad_prep.dim_encodings, {"G": ["A", "B"], "H": ["Y"]})
+        with self.assertRaisesRegex(ValueError, r"\['H'\].*no persisted training group dictionary"):
+            mixed_fit.posterior_epred(mixed_bad_prep, seed=7)
+
     def test_bounded_interval_type_and_native_predict_hook(self) -> None:
         # N1: Nested parentheses in `interval(0, 1)[Obs]` must parse cleanly in pure-Python fallback,
         # and native `ppl_bind_tabular_predict` must be invoked when available.
