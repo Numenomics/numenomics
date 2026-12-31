@@ -1389,17 +1389,42 @@ impl Program {
                     n_lanes,
                 } => {
                     let nw = branch.batch_work_len(*n_lanes);
-                    // SAFETY: `FMA == true` is only instantiated inside the runtime-checked
-                    // AVX2 + FMA runner.
-                    unsafe {
-                        branch.forward_batch_cols_with_scratch::<FMA>(
-                            cols,
-                            *n_lanes,
-                            done,
-                            out,
-                            &mut aux[batch.aux..batch.aux + nw],
-                            lane_scratch,
-                        );
+                    let work = &mut aux[batch.aux..batch.aux + nw];
+                    if let Some(fast) = cond_branch_then_fast_kind(branch)
+                        && cond_branch_all_then(
+                            branch.cmp, &cols[0], &cols[1], *n_lanes, done, ta, tb,
+                        )
+                    {
+                        if !work.is_empty() {
+                            work[0] = COND_BRANCH_ALL_THEN_FAST;
+                        }
+                        match fast {
+                            CondBranchThenFast::Const(c) => out.fill(c),
+                            CondBranchThenFast::Un(UnOp::NormalLcdf) => {
+                                let cap = cols[2].slice(done, *n_lanes, ta);
+                                // SAFETY: `FMA == true` only inside runtime-checked AVX2+FMA.
+                                unsafe { vmath_normal_lcdf_inlined::<FMA>(cap, out) };
+                            }
+                            CondBranchThenFast::Un(UnOp::NormalLccdf) => {
+                                let cap = cols[2].slice(done, *n_lanes, ta);
+                                // SAFETY: `FMA == true` only inside runtime-checked AVX2+FMA.
+                                unsafe { vmath_normal_lccdf_inlined::<FMA>(cap, out) };
+                            }
+                            CondBranchThenFast::Un(_) => unreachable!("matched by helper"),
+                        }
+                    } else {
+                        // SAFETY: `FMA == true` is only instantiated inside the runtime-checked
+                        // AVX2 + FMA runner.
+                        unsafe {
+                            branch.forward_batch_cols_with_scratch::<FMA>(
+                                cols,
+                                *n_lanes,
+                                done,
+                                out,
+                                work,
+                                lane_scratch,
+                            );
+                        }
                     }
                 }
                 Op::SelectBatch {
@@ -2483,18 +2508,99 @@ impl Program {
                     n_lanes,
                 } => {
                     let nw = branch.batch_work_len(*n_lanes);
-                    // SAFETY: `FMA == true` is only instantiated inside the runtime-checked
-                    // AVX2 + FMA runner.
-                    unsafe {
-                        branch.vjp_batch_cols_with_scratch::<FMA>(
-                            cols,
-                            *n_lanes,
-                            constants.clone(),
-                            done,
-                            &mut aux[batch.aux..batch.aux + nw],
-                            g,
-                            lane_scratch,
-                        );
+                    let work = &mut aux[batch.aux..batch.aux + nw];
+                    if !work.is_empty()
+                        && work[0].to_bits() == COND_BRANCH_ALL_THEN_FAST.to_bits()
+                        && let Some(fast) = cond_branch_then_fast_kind(branch)
+                    {
+                        match fast {
+                            CondBranchThenFast::Const(_) => {}
+                            CondBranchThenFast::Un(op @ (UnOp::NormalLcdf | UnOp::NormalLccdf)) => {
+                                if active(&cols[2], *n_lanes) {
+                                    if HAS_SELECT
+                                        && (!operand_all_finite(cols[2].read(vals, *n_lanes, ta))
+                                            || !numenomics_core::simd::all_finite(out))
+                                    {
+                                        for (l, &gi) in g.iter().enumerate() {
+                                            if gi == 0.0 {
+                                                continue;
+                                            }
+                                            let pos = match &cols[2] {
+                                                Index::Run(s) => *s + l,
+                                                Index::Same(i) => *i,
+                                                Index::List(ids) => ids[l] as usize,
+                                            };
+                                            if !constants.contains(&pos) {
+                                                done[pos] +=
+                                                    gi * un_derivative(op, vals[pos], out[l]);
+                                            }
+                                        }
+                                    } else {
+                                        match &cols[2] {
+                                            Index::Run(s) => {
+                                                let dst = &mut done[*s..*s + *n_lanes];
+                                                let xa = &vals[*s..*s + *n_lanes];
+                                                if op == UnOp::NormalLcdf {
+                                                    // SAFETY: `FMA == true` only inside AVX2+FMA.
+                                                    unsafe {
+                                                        vmath_add_normal_lcdf_grad_inlined::<FMA>(
+                                                            dst, g, xa, out,
+                                                        );
+                                                    }
+                                                } else {
+                                                    // SAFETY: `FMA == true` only inside AVX2+FMA.
+                                                    unsafe {
+                                                        vmath_add_normal_lccdf_grad_inlined::<FMA>(
+                                                            dst, g, xa, out,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            other => {
+                                                let xa = other.slice(vals, *n_lanes, ta);
+                                                tb.clear();
+                                                tb.resize(*n_lanes, 0.0);
+                                                if op == UnOp::NormalLcdf {
+                                                    // SAFETY: `FMA == true` only inside AVX2+FMA.
+                                                    unsafe {
+                                                        vmath_add_normal_lcdf_grad_inlined::<FMA>(
+                                                            tb, g, xa, out,
+                                                        );
+                                                    }
+                                                } else {
+                                                    // SAFETY: `FMA == true` only inside AVX2+FMA.
+                                                    unsafe {
+                                                        vmath_add_normal_lccdf_grad_inlined::<FMA>(
+                                                            tb, g, xa, out,
+                                                        );
+                                                    }
+                                                }
+                                                other.scatter_add_inlined::<FMA>(
+                                                    done,
+                                                    tb,
+                                                    Operand::Same(1.0),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            CondBranchThenFast::Un(_) => unreachable!("matched by helper"),
+                        }
+                    } else {
+                        // SAFETY: `FMA == true` is only instantiated inside the runtime-checked
+                        // AVX2 + FMA runner.
+                        unsafe {
+                            branch.vjp_batch_cols_with_scratch::<FMA>(
+                                cols,
+                                *n_lanes,
+                                constants.clone(),
+                                done,
+                                work,
+                                g,
+                                lane_scratch,
+                            );
+                        }
                     }
                 }
                 Op::SelectBatch {
@@ -2565,6 +2671,92 @@ fn scatter_add_nonzero_g(
             };
             done[pos] += gi * kv;
         }
+    }
+}
+
+/// Sentinel stored in `work[0]` when all lanes of an [`Op::CondBranchBatch`] took the
+/// direct zero-copy `then` fast path (distinct from `-1.0`, `0.0`, and `1.0` used by the
+/// general `SoA` lane path).
+const COND_BRANCH_ALL_THEN_FAST: f64 = 2.0;
+
+#[derive(Clone, Copy)]
+enum CondBranchThenFast {
+    Const(f64),
+    Un(UnOp),
+}
+
+/// Recognizes single-output `CondBranch`es whose `then_prog` is either a pure constant or a
+/// single `NormalLcdf` / `NormalLccdf` unary op on captured slot `0`, allowing all-`then`
+/// batches to bypass `LaneScratch` gather/scatter completely.
+#[inline]
+fn cond_branch_then_fast_kind(branch: &CondBranch) -> Option<CondBranchThenFast> {
+    if branch.n_out != 1 {
+        return None;
+    }
+    let out_pos = branch.then_out[0] as usize;
+    if branch.then_prog.batches.is_empty() {
+        let c_idx = out_pos.checked_sub(branch.then_prog.n_slots)?;
+        return branch
+            .then_prog
+            .constants
+            .get(c_idx)
+            .copied()
+            .map(CondBranchThenFast::Const);
+    }
+    if branch.n_captured == 1 && branch.then_prog.batches.len() == 1 {
+        let b0 = &branch.then_prog.batches[0];
+        if b0.out == out_pos && b0.n == 1 {
+            match &b0.op {
+                Op::Steps(steps)
+                    if steps.len() == 1
+                        && steps[0].a == 0
+                        && matches!(
+                            steps[0].op,
+                            OpKind::Un(UnOp::NormalLcdf | UnOp::NormalLccdf)
+                        ) =>
+                {
+                    if let OpKind::Un(op) = steps[0].op {
+                        return Some(CondBranchThenFast::Un(op));
+                    }
+                }
+                Op::Un(
+                    op @ (UnOp::NormalLcdf | UnOp::NormalLccdf),
+                    Index::Run(0) | Index::Same(0),
+                ) => {
+                    return Some(CondBranchThenFast::Un(*op));
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` iff every lane `0..n_lanes` has finite `(lhs, rhs)` satisfying `cmp`.
+#[inline]
+fn cond_branch_all_then(
+    cmp: CmpOp,
+    lhs_idx: &Index,
+    rhs_idx: &Index,
+    n_lanes: usize,
+    done: &[f64],
+    ta: &mut Vec<f64>,
+    tb: &mut Vec<f64>,
+) -> bool {
+    let lhs = lhs_idx.read(done, n_lanes, ta);
+    let rhs = rhs_idx.read(done, n_lanes, tb);
+    match (lhs, rhs) {
+        (Operand::Slice(a), Operand::Same(b)) => {
+            b.is_finite() && a.iter().all(|&x| x.is_finite() && cmp.eval(x, b))
+        }
+        (Operand::Same(a), Operand::Slice(b)) => {
+            a.is_finite() && b.iter().all(|&y| y.is_finite() && cmp.eval(a, y))
+        }
+        (Operand::Slice(a), Operand::Slice(b)) => a
+            .iter()
+            .zip(b)
+            .all(|(&x, &y)| x.is_finite() && y.is_finite() && cmp.eval(x, y)),
+        (Operand::Same(a), Operand::Same(b)) => a.is_finite() && b.is_finite() && cmp.eval(a, b),
     }
 }
 
@@ -3706,6 +3898,7 @@ impl ProgramBuilder {
 
     /// Find chains `x_t = a_t + b x_(t-1)`, which offer nothing to batch, and compute each by
     /// one [`ArrayMap::Recurrence`]. Returns the replacement of each `x_t`, `t >= 1`.
+    #[allow(clippy::too_many_lines)]
     fn fuse_recurrences(&mut self) -> HashMap<u32, u32> {
         let n = node_id(self.tape.nodes.len());
         let mut depth: Vec<u32> = Vec::with_capacity(n as usize);
@@ -3751,6 +3944,7 @@ impl ProgramBuilder {
             }
         }
         // Follow every chain from its last element back.
+        let mut emitted_chains: Vec<(Vec<(u32, Link)>, Vec<u32>, Vec<u32>)> = Vec::new();
         while let Some((&end, _)) = links.last_key_value() {
             let mut chain: Vec<(u32, Link)> = Vec::new();
             let mut x = end;
@@ -3779,8 +3973,61 @@ impl ProgramBuilder {
             ];
             let rows = chain.iter().map(|(_, l)| self.materialize(&l.rest));
             args.extend(rows.collect::<Vec<u32>>());
-            let out = self.call(ArrayMap::Recurrence { n: chain.len() }, args);
-            replaced.extend(chain.iter().map(|&(x, _)| x).zip(out));
+            let out = self.call(ArrayMap::Recurrence { n: chain.len() }, args.clone());
+            for (&(cx, _), &out_t) in chain.iter().zip(&out) {
+                replaced.insert(cx, out_t);
+            }
+            emitted_chains.push((chain, out, args));
+        }
+
+        // For mean-reverting recurrences `d[t] = h[t] - shift`, also rewrite `h[t] -> out_t + shift`
+        // so downstream users of `h[t]` do not recompute `shift + phi * d[t - 1] + eps[t]` a second
+        // time. Guard against cycles by refusing to rewrite any node reachable from any emitted
+        // recurrence's `args` (e.g. `x[t] = a[t] - b * x[t - 1]` where `a[t]` is an input arg) or
+        // any `shift` node itself.
+        if !emitted_chains.is_empty() {
+            let mut forbidden = vec![false; self.tape.nodes.len()];
+            let mut stack: Vec<u32> = Vec::new();
+            for (chain, _, args) in &emitted_chains {
+                stack.extend(args.iter().copied());
+                for &(cx, _) in chain {
+                    if let TNode::Bin(BinOp::Sub, _, shift) = self.node(cx) {
+                        stack.push(shift);
+                    }
+                }
+            }
+            while let Some(id) = stack.pop() {
+                if forbidden[id as usize] {
+                    continue;
+                }
+                forbidden[id as usize] = true;
+                match self.node(id) {
+                    TNode::Un(_, a) => stack.push(a),
+                    TNode::Bin(_, a, b) => {
+                        stack.push(a);
+                        stack.push(b);
+                    }
+                    TNode::Slot(s) => {
+                        if let Some(c) = self.call_index(s) {
+                            stack.extend(self.calls[c].args.iter().copied());
+                        }
+                    }
+                    TNode::Const(_) | TNode::Hole => {}
+                }
+            }
+            for (chain, out, _) in emitted_chains {
+                for (&(cx, _), &out_t) in chain.iter().zip(&out) {
+                    if let TNode::Bin(BinOp::Sub, parent, shift) = self.node(cx)
+                        && shift < parent
+                        && !forbidden[parent as usize]
+                        && !replaced.contains_key(&parent)
+                        && !replaced.contains_key(&shift)
+                    {
+                        let recon = self.bin(BinOp::Add, out_t, shift);
+                        replaced.insert(parent, recon);
+                    }
+                }
+            }
         }
         replaced
     }

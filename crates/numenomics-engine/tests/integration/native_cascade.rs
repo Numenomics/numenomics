@@ -1952,3 +1952,139 @@ model norm_fast[N](y: real[N]) {
     assert!(h_pf.param_names.iter().any(|n| n == "theta.1"));
     assert!(h_pf.pareto_k.is_finite());
 }
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    clippy::many_single_char_names
+)]
+fn probit_potential_and_scan_all_sv_activate_compiled_density_in_native_cascade() {
+    // 1. Probit potential (`normal_cdf` + `select`) must compile cleanly to L2 `CompiledDensity`
+    //    and certify `compiled_density_active = true` in `NativeCascadeSession`.
+    let probit_src = r"
+model probit_cascade_l2[N, P](X: real[N, P], y: real[N]) {
+    weights: real[P] ~ normal(0.0, 2.0)
+    eta = X @ weights
+    plate n in N {
+        z = eta[n]
+        nz = -z
+        iz2 = 1.0 / (z * z)
+        lp_pos = select(
+            z >= -20.0,
+            log(normal_cdf(z)),
+            -0.5 * z * z - log(-z) - 0.9189385332046727
+                + log1p(-1.0 * iz2 + 2.5 * iz2 * iz2)
+        )
+        lp_neg = select(
+            nz >= -20.0,
+            log(normal_cdf(nz)),
+            -0.5 * nz * nz - log(-nz) - 0.9189385332046727
+                + log1p(-1.0 * iz2 + 2.5 * iz2 * iz2)
+        )
+        potential(weights) += y[n] * lp_pos + (1.0 - y[n]) * lp_neg
+    }
+}
+";
+    let n = 30usize;
+    let p = 4usize;
+    let x: Vec<Vec<f64>> = (0..n)
+        .map(|i| {
+            (0..p)
+                .map(|j| {
+                    if j + 1 == p {
+                        1.0
+                    } else {
+                        ((i as f64) * 0.37 + (j as f64) * 0.91).sin()
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let y: Vec<f64> = (0..n).map(|i| if i % 2 == 0 { 1.0 } else { 0.0 }).collect();
+    let probit_data = json!({ "N": n, "P": p, "X": x, "y": y });
+
+    let probit_sess = NativeCascadeSession::open_num_source(
+        probit_src,
+        None,
+        &probit_data,
+        CascadeRegime::FullNative,
+    )
+    .expect("open probit_cascade_l2");
+    let probit_mg = probit_sess.model_graph().expect("probit ModelGraph");
+    assert_eq!(probit_mg.lift_level, numenomics_ir::LiftLevel::L2);
+    assert!(!probit_mg.graph.has_opaque());
+    assert!(probit_mg.compile_density().is_ok());
+    let probit_res = probit_sess
+        .run(&NativeRunConfig {
+            seed: 11,
+            n_chains: 2,
+            draws_per_chain: 80,
+            threads: Some(1),
+            ..NativeRunConfig::default()
+        })
+        .expect("run probit cascade");
+    assert!(probit_res.bench.completed);
+    assert_eq!(probit_res.bench.n_divergences, 0);
+    assert_eq!(
+        probit_res.worker_diagnostics.get("compiled_density_active"),
+        Some(&serde_json::Value::Bool(true)),
+        "probit potential must run on certified CompiledDensity: {}",
+        probit_res.worker_diagnostics
+    );
+
+    // 2. Stationary AR(1) stochastic volatility with `scan_all` (`T = 40`) must compile to L2
+    //    `CompiledDensity` AND keep `sv_tridiag_transport` active.
+    let sv_src = r"
+model sv_cascade_l2[seq T](y: real[T]) {
+    mu ~ normal(0, 2)
+    phi_unit: unit ~ beta(18, 2)
+    sigma: positive ~ exponential(2)
+    h_std: real[T] ~ normal(0, 1)
+    phi = 2 * phi_unit - 1
+    h0 = mu + h_std[0] * sigma / sqrt(4 * phi_unit * (1 - phi_unit))
+    h = scan_all t in T init h0 with |prev| {
+        select(t == 0, h0, mu + phi * (prev - mu) + h_std[t] * sigma)
+    }
+    plate t in T {
+        observe y[t] ~ normal(0, exp(0.5 * h[t]))
+    }
+}
+";
+    let t = 40usize;
+    let sv_y: Vec<f64> = (0..t).map(|i| ((i as f64) * 0.41).sin() * 1.1).collect();
+    let sv_data = json!({ "T": t, "y": sv_y });
+    let sv_sess =
+        NativeCascadeSession::open_num_source(sv_src, None, &sv_data, CascadeRegime::FullNative)
+            .expect("open sv_cascade_l2");
+    let sv_mg = sv_sess.model_graph().expect("sv ModelGraph");
+    assert_eq!(sv_mg.lift_level, numenomics_ir::LiftLevel::L2);
+    assert!(!sv_mg.graph.has_opaque());
+    assert!(sv_mg.sv_tridiag_transport.is_some());
+    assert!(sv_mg.compile_density().is_ok());
+    let sv_res = sv_sess
+        .run(&NativeRunConfig {
+            seed: 13,
+            n_chains: 2,
+            draws_per_chain: 80,
+            threads: Some(1),
+            ..NativeRunConfig::default()
+        })
+        .expect("run sv cascade");
+    assert!(sv_res.bench.completed);
+    assert_eq!(sv_res.bench.n_divergences, 0);
+    assert_eq!(
+        sv_res.worker_diagnostics.get("compiled_density_active"),
+        Some(&serde_json::Value::Bool(true)),
+        "SV scan_all must run on certified CompiledDensity: {}",
+        sv_res.worker_diagnostics
+    );
+    assert_eq!(
+        sv_res
+            .worker_diagnostics
+            .get("whitebox_sv_transport_active"),
+        Some(&serde_json::Value::Bool(true)),
+        "SV scan_all must keep sv_tridiag_transport active: {}",
+        sv_res.worker_diagnostics
+    );
+}

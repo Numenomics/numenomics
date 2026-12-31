@@ -61,6 +61,7 @@ const fn has_analytic_reverse(kind: &FactorKind) -> bool {
             | FactorKind::OrderedLogistic { .. }
             | FactorKind::OrderedProbit { .. }
             | FactorKind::SelectExpression { .. }
+            | FactorKind::CondBranchExpression(_)
     )
 }
 
@@ -280,6 +281,33 @@ fn analytic_reverse_args(node: &FactorNode, scale: f64, vals: &[f64], adj: &mut 
                 adj[args[3] as usize] += scale;
                 a(3)
             }
+        }
+        FactorKind::CondBranchExpression(spec) => {
+            let (av, bv) = (a(0), a(1));
+            if av.is_nan() || bv.is_nan() {
+                return f64::NAN;
+            }
+            let (tape, root) = if CmpOp::from(spec.cmp).eval(av, bv) {
+                (&spec.then_tape, spec.then_root)
+            } else {
+                (&spec.else_tape, spec.else_root)
+            };
+            let caps: Vec<f64> = (0..spec.n_captured).map(|j| a(2 + j)).collect();
+            let Ok(sub_vals) = tape.eval(&SliceSlotSource(&caps), None) else {
+                return f64::NAN;
+            };
+            let raw = sub_vals[root as usize];
+            let lp = spec.scale * raw;
+            if lp.is_finite() && spec.scale != 0.0 {
+                let mut sub_adj = vec![0.0_f64; sub_vals.len()];
+                sub_adj[root as usize] = scale * spec.scale;
+                let mut cap_grad = vec![0.0_f64; spec.n_captured];
+                tape.reverse_grad(&sub_vals, &mut sub_adj, &mut cap_grad);
+                for (j, &cg) in cap_grad.iter().enumerate() {
+                    adj[args[2 + j] as usize] += cg;
+                }
+            }
+            lp
         }
         FactorKind::OrderedProbit { k, n_cat } => {
             let (k, n_cat) = (*k, *n_cat);
@@ -875,6 +903,36 @@ pub(crate) fn log_density_from_vals<T: Real>(
         }
         FactorKind::Expression => a(0),
         FactorKind::SelectExpression { cmp } => T::select_cmp(*cmp, &a(0), &a(1), &a(2), &a(3)),
+        FactorKind::CondBranchExpression(spec) => {
+            let lhs = a(0);
+            let rhs = a(1);
+            let caps: Vec<T> = (0..spec.n_captured).map(|j| a(2 + j)).collect();
+            let src_caps = SliceSlotSource(&caps);
+            if T::is_enclosure() {
+                let then_vals = spec.then_tape.eval(&src_caps, None)?;
+                let else_vals = spec.else_tape.eval(&src_caps, None)?;
+                T::select_cmp(
+                    spec.cmp,
+                    &lhs,
+                    &rhs,
+                    &then_vals[spec.then_root as usize],
+                    &else_vals[spec.else_root as usize],
+                )
+                .scale(spec.scale)
+            } else {
+                let (av, bv) = (lhs.value(), rhs.value());
+                if av.is_nan() || bv.is_nan() {
+                    return Ok(T::cst(f64::NAN));
+                }
+                let (tape, root) = if CmpOp::from(spec.cmp).eval(av, bv) {
+                    (&spec.then_tape, spec.then_root)
+                } else {
+                    (&spec.else_tape, spec.else_root)
+                };
+                let sub_vals = tape.eval(&src_caps, None)?;
+                sub_vals[root as usize].clone().scale(spec.scale)
+            }
+        }
         FactorKind::GaussianMarginal(_)
         | FactorKind::DiscreteMarginal(_)
         | FactorKind::OrderedPrefixMarginal(_) => {
@@ -883,6 +941,18 @@ pub(crate) fn log_density_from_vals<T: Real>(
             ));
         }
     })
+}
+
+/// `SlotSource` backed by an evaluated slice of captured branch arguments.
+struct SliceSlotSource<'a, T>(&'a [T]);
+
+impl<T: Clone> SlotSource<T> for SliceSlotSource<'_, T> {
+    fn slot(&self, s: usize) -> T {
+        self.0[s].clone()
+    }
+    fn disc(&self, _s: usize) -> i64 {
+        0
+    }
 }
 
 /// `ln C(n, y)` (binomial coefficient, in log space).

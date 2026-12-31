@@ -515,6 +515,87 @@ impl OpaqueDensity for CompiledSubDensity {
     }
 }
 
+/// Payload of [`FactorKind::CondBranchExpression`]: short-circuiting conditional
+/// log-density contribution `scale * (if cmp(lhs, rhs) { then_expr } else { else_expr })`.
+///
+/// `FactorNode::args` layout is `[lhs, rhs, cap_0, ..., cap_{n_captured - 1}]`.
+/// Both `then_tape` and `else_tape` are pure straight-line tapes whose `TNode::Slot(j)`
+/// refers to captured scalar argument `cap_j` (`0 <= j < n_captured`).
+///
+/// Unlike [`FactorKind::SelectExpression`], only the taken arm is evaluated, so domain poles
+/// in the untaken arm (e.g. `log(-z)` or `1 / z^2` when `z >= -20`) never fault or poison
+/// reverse-mode gradients.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CondBranchFactorSpec {
+    /// Comparison operator applied to `(lhs, rhs)`.
+    pub cmp: BranchCmp,
+    /// Constant finite scalar multiplier applied to the taken arm (`1.0` when unweighted).
+    pub scale: f64,
+    /// Number of captured scalar arguments following `[lhs, rhs]` in `FactorNode::args`.
+    pub n_captured: usize,
+    /// `then` branch straight-line tape over slots `0..n_captured`.
+    pub then_tape: LocalTape,
+    /// Root node id in `then_tape`.
+    pub then_root: u32,
+    /// `else` branch straight-line tape over slots `0..n_captured`.
+    pub else_tape: LocalTape,
+    /// Root node id in `else_tape`.
+    pub else_root: u32,
+}
+
+impl CondBranchFactorSpec {
+    /// Validate tape bounds, capture slot bounds, absence of holes, and finite scale.
+    ///
+    /// # Errors
+    /// Returns [`IrError::InvalidGraph`] if any structural invariant is violated.
+    pub fn validate(&self, label: &str) -> IrResult<()> {
+        if !self.scale.is_finite() {
+            return Err(IrError::InvalidGraph(format!(
+                "factor `{label}` (cond_branch_expression) scale {} is not finite",
+                self.scale
+            )));
+        }
+        for (arm_name, tape, root) in [
+            ("then", &self.then_tape, self.then_root),
+            ("else", &self.else_tape, self.else_root),
+        ] {
+            if (root as usize) >= tape.nodes.len() {
+                return Err(IrError::InvalidGraph(format!(
+                    "factor `{label}` (cond_branch_expression) {arm_name}_root {root} >= len {}",
+                    tape.nodes.len()
+                )));
+            }
+            for (idx, node) in tape.nodes.iter().enumerate() {
+                match *node {
+                    TNode::Slot(s) if s >= self.n_captured => {
+                        return Err(IrError::InvalidGraph(format!(
+                            "factor `{label}` (cond_branch_expression) {arm_name}_tape[{idx}] reads slot {s} >= n_captured {}",
+                            self.n_captured
+                        )));
+                    }
+                    TNode::Hole => {
+                        return Err(IrError::InvalidGraph(format!(
+                            "factor `{label}` (cond_branch_expression) {arm_name}_tape[{idx}] contains unbound Hole"
+                        )));
+                    }
+                    TNode::Un(_, a) if (a as usize) >= idx => {
+                        return Err(IrError::InvalidGraph(format!(
+                            "factor `{label}` (cond_branch_expression) {arm_name}_tape[{idx}] references non-earlier node {a}"
+                        )));
+                    }
+                    TNode::Bin(_, a, b) if (a as usize) >= idx || (b as usize) >= idx => {
+                        return Err(IrError::InvalidGraph(format!(
+                            "factor `{label}` (cond_branch_expression) {arm_name}_tape[{idx}] references non-earlier node ({a}, {b})"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Payload of [`FactorKind::CompiledOpaque`]: an immutable compiler-lowered sub-density owned
 /// directly by `numenomics-ir` (no external `dyn OpaqueDensity`, no interior mutability).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -673,6 +754,10 @@ pub enum FactorKind {
         /// Comparison operator applied to `(lhs, rhs)`.
         cmp: BranchCmp,
     },
+    /// Short-circuiting conditional branch factor `[lhs, rhs, cap_0, ..., cap_{k-1}]`;
+    /// batched into [`crate::array_map::ArrayMap::CondBranchBatch`] in
+    /// [`crate::CompiledDensity`].
+    CondBranchExpression(Box<CondBranchFactorSpec>),
     /// Exact Gaussian marginal of an eliminated log-quadratic block (planner output).
     GaussianMarginal(Box<GaussianMarginalSpec>),
     /// Exact sum-product marginal of a finite discrete block (planner output).
@@ -717,6 +802,7 @@ impl FactorKind {
             Self::CompiledOpaque(_) => "compiled_opaque",
             Self::Expression => "expression",
             Self::SelectExpression { .. } => "select_expression",
+            Self::CondBranchExpression(_) => "cond_branch_expression",
             Self::GaussianMarginal(_) => "gaussian_marginal",
             Self::DiscreteMarginal(_) => "discrete_marginal",
             Self::OrderedPrefixMarginal(_) => "ordered_prefix_marginal",
@@ -767,6 +853,7 @@ impl FactorKind {
             Self::FiniteDiscreteTable(t) => Some(t.size()),
             Self::OpaqueLeaf(_) => None,
             Self::CompiledOpaque(s) => s.eval().map(CompiledSubDensity::n_args),
+            Self::CondBranchExpression(s) => Some(2 + s.n_captured),
         }
     }
 
@@ -812,6 +899,9 @@ impl FactorNode {
                 kind.name(),
                 args.len()
             )));
+        }
+        if let FactorKind::CondBranchExpression(spec) = &kind {
+            spec.validate(&label)?;
         }
         let mut tape = LocalTape::new();
         let roots = tape.push_exprs(args);
