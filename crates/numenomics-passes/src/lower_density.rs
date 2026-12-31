@@ -6,12 +6,13 @@
 //! module and never shares evaluation kernels with the independent `numenomics-ref`
 //! Reference Interpreter.
 
+use crate::conjugate::NonGaussianConjugateElimination;
 use crate::dynamic_block::{DynamicBlockElimination, extract_sole_obs_group_index_var};
 use crate::logquad_multi_obs::MultiObsBlockDiagElimination;
 use crate::non_center::NonCenterRewrite;
 use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use crate::runtime::BoundData;
-use numenomics_cert::{DynamicBlockTermAccess, ObsIndexSpec};
+use numenomics_cert::{ConjugateFamily, ConjugateObsAccess, DynamicBlockTermAccess, ObsIndexSpec};
 use numenomics_core::dense::{matrix_inverse_row_major, qr_thin_row_major};
 use numenomics_core::special::{HALF_LN_2PI, LN_PI, lgamma};
 use numenomics_ir::density_builder::{
@@ -284,6 +285,66 @@ impl DynamicBlockReconEvaluator {
     }
 }
 
+/// Precomputed data-load sufficient statistics for one Pass 4 non-Gaussian conjugate elimination.
+struct BoundConjugateStats {
+    group_count: usize,
+    event_len: usize,
+    /// Per-group (or per-(group, category)) count sums `S_{y,g}`.
+    sum_y: Vec<f64>,
+    /// Per-group auxiliary sum: failures `∑(n - y)` for Beta-Binomial, exposures `∑ e_i` for
+    /// Gamma-Poisson, unused for Dirichlet-Multinomial.
+    sum_aux: Vec<f64>,
+    /// Per-group total trials/counts `∑ n_i`.
+    sum_n: Vec<f64>,
+    /// Exact combinatorial/exposure log constant `C_g` (`ExactNorm`).
+    log_const: Vec<f64>,
+    /// True if any bound count/trial/exposure violates distribution support.
+    outside_support: bool,
+}
+
+/// One bound non-Gaussian conjugate block inside [`ConjugateReconEvaluator`].
+#[derive(Debug, Clone)]
+pub(crate) struct ConjugateReconBlock {
+    pub(crate) family: ConjugateFamily,
+    pub(crate) eliminated_name: String,
+    /// Number of independent groups `G` (`1` for an unplated scalar or simplex latent).
+    pub(crate) group_count: usize,
+    /// Number of simplex categories `K` for `DirichletMultinomial` (`1` for scalar families).
+    pub(crate) event_len: usize,
+    /// Start offset of this block's posterior parameters inside `map`'s output vector:
+    /// - `BetaBinomial`: `2 * group_count` slots (`[alpha'_0, beta'_0, ...]`)
+    /// - `GammaPoisson`: `2 * group_count` slots (`[shape'_0, rate'_0, ...]`)
+    /// - `DirichletMultinomial`: `group_count * event_len` slots (`[alpha'_{0,0}, ...]`)
+    pub(crate) param_offset: usize,
+}
+
+/// Compiled pure-Rust evaluator for Pass 4 non-Gaussian conjugate posterior parameters
+/// (`theta -> posterior Beta / Gamma / Dirichlet hyperparameters`).
+#[derive(Debug, Clone)]
+pub(crate) struct ConjugateReconEvaluator {
+    pub(crate) blocks: Vec<ConjugateReconBlock>,
+    pub(crate) map: CompiledVectorMap,
+}
+
+impl ConjugateReconEvaluator {
+    pub(crate) fn eval_flat_with_scratch(
+        &self,
+        theta: &[f64],
+        flat_out: &mut [f64],
+        scratch: &mut ProgramScratch,
+    ) -> Result<(), String> {
+        if theta.len() != self.map.dim() {
+            return Err(format!(
+                "conjugate_recon input len {} != expected {}",
+                theta.len(),
+                self.map.dim()
+            ));
+        }
+        self.map.eval_with_scratch(theta, flat_out, scratch);
+        Ok(())
+    }
+}
+
 /// Result of lowering `plan.post_constrained` (minus certified Pass 3/4/5 factors)
 /// into a batched SIMD [`CompiledDensity`].
 #[derive(Debug, Clone)]
@@ -305,6 +366,8 @@ pub(crate) struct LoweredDensity {
     pub(crate) multi_obs_recon: Option<MultiObsReconEvaluator>,
     /// Optional compiled evaluator for Pass 4 dynamic sparse Gaussian conditional sampling.
     pub(crate) dynamic_block_recon: Option<DynamicBlockReconEvaluator>,
+    /// Optional compiled evaluator for Pass 4 non-Gaussian conjugate posterior redraw parameters.
+    pub(crate) conjugate_recon: Option<ConjugateReconEvaluator>,
     pub(crate) total_u_dim: usize,
     pub(crate) total_c_dim: usize,
 }
@@ -654,6 +717,55 @@ pub(crate) fn lower_post_constrained(
         Some(DynamicBlockReconEvaluator { blocks, map })
     };
 
+    // 5e. When Pass 4 non-Gaussian conjugate eliminations are present, compute data-load
+    //     sufficient statistics once and compile a direct constrained-space posterior-parameter
+    //     map `theta -> [posterior_params...]` for exact fiberwise conditional redraws.
+    let mut bound_conjugates = Vec::with_capacity(plan.conjugate_eliminations.len());
+    for elim in &plan.conjugate_eliminations {
+        bound_conjugates.push(ctx.bind_conjugate_stats(elim, data)?);
+    }
+    let conjugate_recon = if plan.conjugate_eliminations.is_empty() {
+        None
+    } else {
+        let mut conj_ctx = LowerCtx::new(
+            density,
+            &plan.model,
+            &dim_sizes,
+            data,
+            total_constrained_dim,
+            false,
+        )?;
+        for lv in &lowered_vars {
+            let slots: Vec<Expr> = (lv.c_offset..lv.c_offset + lv.c_len)
+                .map(Expr::slot)
+                .collect();
+            conj_ctx.vars.insert(
+                lv.id,
+                SymTensor::from_vec(lv.dims.clone(), lv.shape.clone(), slots),
+            );
+        }
+        for &idx in &det_topo_order {
+            let dv = &density.deterministic_vars[idx];
+            let _ = conj_ctx.lower_det_var(dv, &nc_by_centered)?;
+        }
+        let mut blocks = Vec::with_capacity(plan.conjugate_eliminations.len());
+        let mut out_exprs = Vec::new();
+        for (elim, stats) in plan.conjugate_eliminations.iter().zip(&bound_conjugates) {
+            let param_offset = out_exprs.len();
+            let param_exprs = conj_ctx.lower_conjugate_recon_params(elim, stats)?;
+            out_exprs.extend(param_exprs);
+            blocks.push(ConjugateReconBlock {
+                family: elim.family,
+                eliminated_name: elim.eliminated_name.clone(),
+                group_count: stats.group_count,
+                event_len: stats.event_len,
+                param_offset,
+            });
+        }
+        let map = conj_ctx.builder.finish_vector_map(&out_exprs)?;
+        Some(ConjugateReconEvaluator { blocks, map })
+    };
+
     // 6. Lower EVERY surviving factor not in `claimed_factors` (strict claim-every-factor invariant).
     for f in &density.factors {
         if claimed_factors.contains(&f.id) {
@@ -678,6 +790,12 @@ pub(crate) fn lower_post_constrained(
         ctx.lower_dynamic_block_marginal(elim, data, bound)?;
     }
 
+    // 6d. Lower exact marginalized log-PMFs for every Pass 4 non-Gaussian conjugate elimination
+    //     (`NumenomicsPPL.V010StructuralPasses` Section 1, exact `ExactNorm` normalization).
+    for (elim, stats) in plan.conjugate_eliminations.iter().zip(&bound_conjugates) {
+        ctx.lower_conjugate_marginal(elim, stats)?;
+    }
+
     let always_outside_support = ctx.always_outside_support;
     let compiled = ctx.builder.finish()?;
     Ok(LoweredDensity {
@@ -688,6 +806,7 @@ pub(crate) fn lower_post_constrained(
         nc_recon,
         multi_obs_recon,
         dynamic_block_recon,
+        conjugate_recon,
         total_u_dim: total_unconstrained_dim,
         total_c_dim: total_constrained_dim,
     })
@@ -10080,6 +10199,498 @@ impl LowerCtx<'_> {
         Ok(out)
     }
 
+    /// Computes exact data-load sufficient statistics and validates all observation counts,
+    /// exposures, and `IndexMap` bounds for a Pass 4 non-Gaussian conjugate elimination.
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    fn bind_conjugate_stats(
+        &mut self,
+        elim: &NonGaussianConjugateElimination,
+        data: &BoundData,
+    ) -> Result<BoundConjugateStats, String> {
+        let group_count = match elim.plate_dim {
+            None => 1,
+            Some(pdim) => self.dim_sizes[&pdim],
+        };
+        let event_len = match elim.event_dim {
+            None => 1,
+            Some(kdim) => self.dim_sizes[&kdim],
+        };
+        if elim.family == ConjugateFamily::DirichletMultinomial && event_len == 0 {
+            return Err(format!(
+                "Dirichlet-Multinomial `{}` requires non-empty category dim K > 0",
+                elim.eliminated_name
+            ));
+        }
+
+        let mut stats = BoundConjugateStats {
+            group_count,
+            event_len,
+            sum_y: vec![0.0_f64; group_count * event_len],
+            sum_aux: vec![0.0_f64; group_count],
+            sum_n: vec![0.0_f64; group_count],
+            log_const: vec![0.0_f64; group_count],
+            outside_support: false,
+        };
+
+        for obs in &elim.obs_factors {
+            let obs_plate = match obs.access {
+                ConjugateObsAccess::Shared { obs_dim } => obs_dim,
+                ConjugateObsAccess::DirectPlate => elim.plate_dim,
+                ConjugateObsAccess::IndexedMap { obs_dim, .. } => Some(obs_dim),
+            };
+            let obs_count = match obs_plate {
+                None => 1,
+                Some(od) => self.dim_sizes[&od],
+            };
+
+            let y_raw: Vec<f64> = if let Some(iv) = data.ints.get(&obs.obs_var_name) {
+                iv.iter().map(|&v| v as f64).collect()
+            } else if let Some(rv) = data.reals.get(&obs.obs_var_name) {
+                rv.clone()
+            } else {
+                return Err(format!("missing observed data `{}`", obs.obs_var_name));
+            };
+            let expected_y_len = obs_count * event_len;
+            if y_raw.len() != expected_y_len {
+                return Err(format!(
+                    "observed `{}` len {} != expected {expected_y_len}",
+                    obs.obs_var_name,
+                    y_raw.len()
+                ));
+            }
+
+            let idx_map: Option<Vec<usize>> = if let ConjugateObsAccess::IndexedMap { .. } =
+                obs.access
+            {
+                let idx_name = obs
+                    .index_map_name
+                    .as_deref()
+                    .ok_or_else(|| "missing conjugate index map name".to_owned())?;
+                let raw_idx = data
+                    .ints
+                    .get(idx_name)
+                    .ok_or_else(|| format!("missing index map `{idx_name}`"))?;
+                if raw_idx.len() != obs_count {
+                    return Err(format!(
+                        "index map `{idx_name}` len {} != obs len {obs_count}",
+                        raw_idx.len()
+                    ));
+                }
+                let mut out_idx = Vec::with_capacity(obs_count);
+                for (i, &g) in raw_idx.iter().enumerate() {
+                    if g < 0 {
+                        return Err(format!(
+                            "index map `{idx_name}[{i}]` = {g} is negative (out of bounds for 0..{group_count})"
+                        ));
+                    }
+                    let gu = usize::try_from(g)
+                        .map_err(|_| format!("index map `{idx_name}[{i}]` = {g} out of bounds"))?;
+                    if gu >= group_count {
+                        return Err(format!(
+                            "index map `{idx_name}[{i}]` = {gu} >= group count {group_count}"
+                        ));
+                    }
+                    out_idx.push(gu);
+                }
+                Some(out_idx)
+            } else {
+                None
+            };
+
+            let prev_idx = obs_plate.and_then(|od| self.plate_indices.get(&od).copied());
+            for i in 0..obs_count {
+                if let Some(od) = obs_plate {
+                    self.plate_indices.insert(od, i);
+                }
+                let g = match &obs.access {
+                    ConjugateObsAccess::Shared { .. } => 0,
+                    ConjugateObsAccess::DirectPlate => i,
+                    ConjugateObsAccess::IndexedMap { .. } => idx_map.as_ref().unwrap()[i],
+                };
+                match elim.family {
+                    ConjugateFamily::BetaBinomial => {
+                        let yv = y_raw[i];
+                        if !yv.is_finite() || yv < 0.0 || yv.fract() != 0.0 {
+                            return Err(format!(
+                                "Beta-Binomial count `{}[{i}]` must be a non-negative integer, got {yv}",
+                                obs.obs_var_name
+                            ));
+                        }
+                        let n_expr = obs
+                            .aux_expr
+                            .ok_or_else(|| "Beta-Binomial missing trial count n".to_owned())?;
+                        let nv = self
+                            .lower_expr(n_expr)?
+                            .as_scalar()?
+                            .as_const()
+                            .ok_or_else(|| {
+                                "Beta-Binomial trial count n must be constant/data".to_owned()
+                            })?;
+                        if !nv.is_finite() || nv < 0.0 || nv.fract() != 0.0 {
+                            return Err(format!(
+                                "Beta-Binomial trial count n must be a non-negative integer, got {nv}"
+                            ));
+                        }
+                        if yv > nv {
+                            return Err(format!(
+                                "Beta-Binomial count `{}[{i}]` = {yv} exceeds trials {nv}",
+                                obs.obs_var_name
+                            ));
+                        }
+                        let y_int = if yv == 0.0 { 0.0 } else { yv };
+                        let n_int = if nv == 0.0 { 0.0 } else { nv };
+                        let f_int = n_int - y_int;
+                        stats.sum_y[g] += y_int;
+                        stats.sum_aux[g] += f_int;
+                        stats.sum_n[g] += n_int;
+                        stats.log_const[g] +=
+                            lgamma(n_int + 1.0) - lgamma(y_int + 1.0) - lgamma(f_int + 1.0);
+                    }
+                    ConjugateFamily::GammaPoisson => {
+                        let yv = y_raw[i];
+                        if !yv.is_finite() || yv < 0.0 || yv.fract() != 0.0 {
+                            return Err(format!(
+                                "Gamma-Poisson count `{}[{i}]` must be a non-negative integer, got {yv}",
+                                obs.obs_var_name
+                            ));
+                        }
+                        let ev = if let Some(exp_expr) = obs.aux_expr {
+                            let e_val = self
+                                .lower_expr(exp_expr)?
+                                .as_scalar()?
+                                .as_const()
+                                .ok_or_else(|| {
+                                    "Gamma-Poisson exposure must be constant/data".to_owned()
+                                })?;
+                            if !e_val.is_finite() {
+                                return Err(format!(
+                                    "Gamma-Poisson exposure must be finite, got {e_val}"
+                                ));
+                            }
+                            e_val
+                        } else {
+                            1.0
+                        };
+                        let y_int = if yv == 0.0 { 0.0 } else { yv };
+                        // Match `numenomics-ref` & `CompiledDensity` `DistFamily::Poisson` semantics:
+                        // `rate = e_i * lam` must be strictly positive (`e_i <= 0.0 => OutsideSupport`).
+                        if ev <= 0.0 {
+                            stats.outside_support = true;
+                        } else {
+                            stats.sum_y[g] += y_int;
+                            stats.sum_aux[g] += ev;
+                            stats.sum_n[g] += 1.0;
+                            let y_ln_e = if y_int > 0.0 { y_int * ev.ln() } else { 0.0 };
+                            stats.log_const[g] += y_ln_e - lgamma(y_int + 1.0);
+                        }
+                    }
+                    ConjugateFamily::DirichletMultinomial => {
+                        let base = i * event_len;
+                        let mut n_i = 0.0_f64;
+                        let mut sum_lgamma_yk = 0.0_f64;
+                        for k in 0..event_len {
+                            let yv = y_raw[base + k];
+                            if !yv.is_finite() || yv < 0.0 || yv.fract() != 0.0 {
+                                return Err(format!(
+                                    "Dirichlet-Multinomial count `{}[{i}, {k}]` must be a non-negative integer, got {yv}",
+                                    obs.obs_var_name
+                                ));
+                            }
+                            let y_int = if yv == 0.0 { 0.0 } else { yv };
+                            n_i += y_int;
+                            sum_lgamma_yk += lgamma(y_int + 1.0);
+                            stats.sum_y[g * event_len + k] += y_int;
+                        }
+                        stats.sum_n[g] += n_i;
+                        stats.log_const[g] += lgamma(n_i + 1.0) - sum_lgamma_yk;
+                    }
+                }
+            }
+            if let Some(od) = obs_plate {
+                if let Some(old) = prev_idx {
+                    self.plate_indices.insert(od, old);
+                } else {
+                    self.plate_indices.remove(&od);
+                }
+            }
+        }
+
+        Ok(stats)
+    }
+
+    /// Cancellation-free log rising factorial `ln Gamma(a + k) - ln Gamma(a)` for positive `a`
+    /// and an exact non-negative bind-time integer `k`.
+    ///
+    /// - `k == 0`: exact `0.0` (zero ops, zero derivative).
+    /// - `1 <= k <= 64`: exact direct sum `sum_{j=0}^{k-1} ln(a + j)` (exact in both value and
+    ///   reverse-mode AD derivative `sum_{j=0}^{k-1} 1/(a + j)` with zero cancellation even on
+    ///   concentrated priors like `a = 1e16`).
+    /// - `k > 64`: uses a 6-term normalized Faulhaber power-series expansion in `t = k / a` when
+    ///   `a > 1000 * k` (full IEEE-754 precision in value and derivative, error `< 1e-18`), and
+    ///   `lgamma(a + k) - lgamma(a)` otherwise (`a <= 1000 * k`, where cancellation is bounded).
+    fn lower_log_rising_factorial(&mut self, a: &Expr, k: f64) -> Result<Expr, String> {
+        if k == 0.0 {
+            return Ok(Expr::c(0.0));
+        }
+        if k <= 64.0 {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let ku = k as usize;
+            let mut terms = Vec::with_capacity(ku);
+            for j in 0..ku {
+                #[allow(clippy::cast_precision_loss)]
+                let term = if j == 0 {
+                    a.clone().ln()
+                } else {
+                    (a.clone() + Expr::c(j as f64)).ln()
+                };
+                terms.push(term);
+            }
+            return Ok(sum_exprs(terms));
+        }
+        // For `k > 64` and `a > 1000 * k`, `t = k / a < 1e-3`, so:
+        // `sum_{j=0}^{k-1} ln(a + j) = k * (ln(a) + sum_{m=1}^{6} (-1)^{m-1} * (c_m / m) * t^m)`
+        // where `c_m = (1 / k^{m+1}) * sum_{j=0}^{k-1} j^m` are exact normalized Faulhaber coeffs.
+        let r = 1.0 / k;
+        let omr = 1.0 - r;
+        let tmr = 2.0 - r;
+        let c1 = 0.5 * omr;
+        let c2 = omr * tmr / 6.0;
+        let c3 = 0.25 * omr * omr;
+        let c4 = omr * tmr * (3.0 - 3.0 * r - r * r) / 30.0;
+        let c5 = omr * omr * (2.0 - 2.0 * r - r * r) / 12.0;
+        let c6 = omr * tmr * (3.0 * omr * omr - 3.0 * r * r * omr + r * r * r * r) / 42.0;
+
+        let t = self.builder.bind(&(Expr::c(k) / a.clone()))?;
+        let poly = Expr::c(c1)
+            + t.clone()
+                * (Expr::c(-c2 / 2.0)
+                    + t.clone()
+                        * (Expr::c(c3 / 3.0)
+                            + t.clone()
+                                * (Expr::c(-c4 / 4.0)
+                                    + t.clone()
+                                        * (Expr::c(c5 / 5.0) + t.clone() * Expr::c(-c6 / 6.0)))));
+        let asym = Expr::c(k) * (a.clone().ln() + t * poly);
+        let direct_lgamma =
+            (a.clone() + Expr::c(k)).apply(UnOp::Lgamma) - a.clone().apply(UnOp::Lgamma);
+        self.cond_or(
+            BranchCmp::Gt,
+            a.clone(),
+            Expr::c(1e3 * k),
+            asym,
+            direct_lgamma,
+        )
+    }
+
+    /// Lowers the exact marginalized log-PMF for a Pass 4 non-Gaussian conjugate elimination
+    /// (`NumenomicsPPL.V010StructuralPasses` Section 1, exact `ExactNorm` normalization).
+    #[allow(clippy::too_many_lines)]
+    fn lower_conjugate_marginal(
+        &mut self,
+        elim: &NonGaussianConjugateElimination,
+        stats: &BoundConjugateStats,
+    ) -> Result<(), String> {
+        if stats.outside_support {
+            self.always_outside_support = true;
+            return Ok(());
+        }
+        let prev_idx = elim
+            .plate_dim
+            .and_then(|pd| self.plate_indices.get(&pd).copied());
+
+        match elim.family {
+            ConjugateFamily::BetaBinomial => {
+                let p2 = elim
+                    .prior_param2
+                    .ok_or_else(|| "Beta-Binomial missing beta hyperparameter".to_owned())?;
+                for g in 0..stats.group_count {
+                    if let Some(pd) = elim.plate_dim {
+                        self.plate_indices.insert(pd, g);
+                    }
+                    let a_raw = self.lower_expr(elim.prior_param1)?.as_scalar()?.clone();
+                    let b_raw = self.lower_expr(p2)?.as_scalar()?.clone();
+                    let a = self.builder.bind(&a_raw)?;
+                    let b = self.builder.bind(&b_raw)?;
+                    let mut witnesses = WitnessAccum::default();
+                    witnesses.push(self.witness_pos_finite(&a)?);
+                    witnesses.push(self.witness_pos_finite(&b)?);
+                    let sy = stats.sum_y[g];
+                    let sf = stats.sum_aux[g];
+                    let sn = stats.sum_n[g];
+                    let raw_lp = if sn == 0.0 {
+                        Expr::c(stats.log_const[g])
+                    } else {
+                        let ab = self.builder.bind(&(a.clone() + b.clone()))?;
+                        let num_a = self.lower_log_rising_factorial(&a, sy)?;
+                        let num_b = self.lower_log_rising_factorial(&b, sf)?;
+                        let den_ab = self.lower_log_rising_factorial(&ab, sn)?;
+                        Expr::c(stats.log_const[g]) + num_a + num_b - den_ab
+                    };
+                    let lp = witnesses.apply(raw_lp);
+                    self.builder.add_log_density(&lp)?;
+                }
+            }
+            ConjugateFamily::GammaPoisson => {
+                let p2 = elim
+                    .prior_param2
+                    .ok_or_else(|| "Gamma-Poisson missing rate hyperparameter".to_owned())?;
+                for g in 0..stats.group_count {
+                    if let Some(pd) = elim.plate_dim {
+                        self.plate_indices.insert(pd, g);
+                    }
+                    let a_raw = self.lower_expr(elim.prior_param1)?.as_scalar()?.clone();
+                    let b_raw = self.lower_expr(p2)?.as_scalar()?.clone();
+                    let a = self.builder.bind(&a_raw)?;
+                    let b = self.builder.bind(&b_raw)?;
+                    let mut witnesses = WitnessAccum::default();
+                    witnesses.push(self.witness_pos_finite(&a)?);
+                    witnesses.push(self.witness_pos_finite(&b)?);
+                    let sy = stats.sum_y[g];
+                    let se = stats.sum_aux[g];
+                    let raw_lp = if sy == 0.0 && se == 0.0 {
+                        Expr::c(stats.log_const[g])
+                    } else {
+                        let rf = self.lower_log_rising_factorial(&a, sy)?;
+                        let rate_term = if se == 0.0 {
+                            Expr::c(0.0)
+                        } else {
+                            let se_expr = Expr::c(se);
+                            let b_plus_e = self.builder.bind(&(b.clone() + se_expr.clone()))?;
+                            let log_b_plus_e = self.builder.bind(&b_plus_e.ln())?;
+                            let s_term = if sy == 0.0 {
+                                Expr::c(0.0)
+                            } else {
+                                -(Expr::c(sy) * log_b_plus_e.clone())
+                            };
+                            // Cancellation-free `a * ln(b) - a * ln(b + E)`:
+                            // - `E <= b`: `-a * ln1p(E / b)` (exact value & AD even at `a=b=1e16`).
+                            // - `E > b`: `a * (ln(b) - ln(b + E))` (overflow-free, gap >= ln 2).
+                            let small_e =
+                                -(a.clone() * (se_expr.clone() / b.clone()).apply(UnOp::Ln1p));
+                            let large_e = a.clone() * (b.clone().ln() - log_b_plus_e);
+                            let alpha_rate =
+                                self.cond_or(BranchCmp::Le, se_expr, b.clone(), small_e, large_e)?;
+                            alpha_rate + s_term
+                        };
+                        Expr::c(stats.log_const[g]) + rf + rate_term
+                    };
+                    let lp = witnesses.apply(raw_lp);
+                    self.builder.add_log_density(&lp)?;
+                }
+            }
+            ConjugateFamily::DirichletMultinomial => {
+                let k_len = stats.event_len;
+                for g in 0..stats.group_count {
+                    if let Some(pd) = elim.plate_dim {
+                        self.plate_indices.insert(pd, g);
+                    }
+                    let alpha_t = self.lower_expr(elim.prior_param1)?;
+                    if alpha_t.data.len() != k_len {
+                        return Err(format!(
+                            "Dirichlet-Multinomial `{}` alpha len {} != event_len {k_len}",
+                            elim.eliminated_name,
+                            alpha_t.data.len()
+                        ));
+                    }
+                    let mut witnesses = WitnessAccum::default();
+                    let mut bound_a = Vec::with_capacity(k_len);
+                    for a_raw in &alpha_t.data {
+                        let a = self.builder.bind(a_raw)?;
+                        witnesses.push(self.witness_pos_finite(&a)?);
+                        bound_a.push(a);
+                    }
+                    let sn = stats.sum_n[g];
+                    let raw_lp = if sn == 0.0 {
+                        Expr::c(stats.log_const[g])
+                    } else {
+                        let sum_a = self.builder.bind(&sum_exprs(bound_a.clone()))?;
+                        let mut terms = Vec::with_capacity(k_len + 2);
+                        terms.push(Expr::c(stats.log_const[g]));
+                        terms.push(-self.lower_log_rising_factorial(&sum_a, sn)?);
+                        for (k, a_k) in bound_a.into_iter().enumerate() {
+                            let sy_k = stats.sum_y[g * k_len + k];
+                            if sy_k != 0.0 {
+                                terms.push(self.lower_log_rising_factorial(&a_k, sy_k)?);
+                            }
+                        }
+                        sum_exprs(terms)
+                    };
+                    let lp = witnesses.apply(raw_lp);
+                    self.builder.add_log_density(&lp)?;
+                }
+            }
+        }
+
+        if let Some(pd) = elim.plate_dim {
+            if let Some(old) = prev_idx {
+                self.plate_indices.insert(pd, old);
+            } else {
+                self.plate_indices.remove(&pd);
+            }
+        }
+        Ok(())
+    }
+
+    /// Lowers exact posterior conditional parameters for [`ConjugateReconEvaluator`]:
+    /// - `BetaBinomial`: `[α_g + S_{y,g}, β_g + S_{f,g}]` per group `g`
+    /// - `GammaPoisson`: `[α_g + S_{y,g}, β_g + E_g]` per group `g`
+    /// - `DirichletMultinomial`: `[α_{g,0} + S_{g,0}, ..., α_{g,K-1} + S_{g,K-1}]` per group `g`
+    fn lower_conjugate_recon_params(
+        &mut self,
+        elim: &NonGaussianConjugateElimination,
+        stats: &BoundConjugateStats,
+    ) -> Result<Vec<Expr>, String> {
+        let prev_idx = elim
+            .plate_dim
+            .and_then(|pd| self.plate_indices.get(&pd).copied());
+        let mut out = Vec::new();
+        match elim.family {
+            ConjugateFamily::BetaBinomial | ConjugateFamily::GammaPoisson => {
+                let p2 = elim
+                    .prior_param2
+                    .ok_or_else(|| "missing second conjugate prior param".to_owned())?;
+                out.reserve(stats.group_count * 2);
+                for g in 0..stats.group_count {
+                    if let Some(pd) = elim.plate_dim {
+                        self.plate_indices.insert(pd, g);
+                    }
+                    let a = self.lower_expr(elim.prior_param1)?.as_scalar()?.clone();
+                    let b = self.lower_expr(p2)?.as_scalar()?.clone();
+                    out.push(a + Expr::c(stats.sum_y[g]));
+                    out.push(b + Expr::c(stats.sum_aux[g]));
+                }
+            }
+            ConjugateFamily::DirichletMultinomial => {
+                let k_len = stats.event_len;
+                out.reserve(stats.group_count * k_len);
+                for g in 0..stats.group_count {
+                    if let Some(pd) = elim.plate_dim {
+                        self.plate_indices.insert(pd, g);
+                    }
+                    let alpha_t = self.lower_expr(elim.prior_param1)?;
+                    if alpha_t.data.len() != k_len {
+                        return Err(format!(
+                            "Dirichlet-Multinomial `{}` alpha len {} != event_len {k_len}",
+                            elim.eliminated_name,
+                            alpha_t.data.len()
+                        ));
+                    }
+                    for (k, a_k) in alpha_t.data.into_iter().enumerate() {
+                        out.push(a_k + Expr::c(stats.sum_y[g * k_len + k]));
+                    }
+                }
+            }
+        }
+        if let Some(pd) = elim.plate_dim {
+            if let Some(old) = prev_idx {
+                self.plate_indices.insert(pd, old);
+            } else {
+                self.plate_indices.remove(&pd);
+            }
+        }
+        Ok(out)
+    }
+
     /// Lowers the dynamic sparse Gaussian precision `q_lower(θ)`, linear term `b(θ)`, and
     /// base scalar `base(θ)` for `elim` into `self.builder` using the precomputed AMD-ordered
     /// [`SparseGaussianPlan`].
@@ -10115,10 +10726,11 @@ impl LowerCtx<'_> {
                     continue;
                 }
                 let prev_idx = self.plate_indices.get(&ev.plate_dim).copied();
-                // t = 0: `x[0] ~ normal(init_mean, prior_sd(0))`
+                // t = 0: `x[0] ~ normal(init_mean, init_sd)`
                 self.plate_indices.insert(ev.plate_dim, 0);
                 let mu0 = self.lower_expr(mp.init_mean)?.as_scalar()?.clone();
-                let sd0 = self.lower_expr(ev.prior_sd)?.as_scalar()?.clone();
+                let sd0_expr = mp.init_sd.unwrap_or(ev.prior_sd);
+                let sd0 = self.lower_expr(sd0_expr)?.as_scalar()?.clone();
                 let sd0_b = self.builder.bind(&sd0)?;
                 let w0 = self
                     .builder

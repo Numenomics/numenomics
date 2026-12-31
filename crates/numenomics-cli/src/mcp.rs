@@ -1249,7 +1249,9 @@ fn tool_num_explain(plans: &mut PlanCache, args: &Value) -> (Value, bool) {
                 || !plan.multi_obs_eliminations.is_empty()
                 || !plan.mv_eliminations.is_empty()
                 || !plan.nc_mv_eliminations.is_empty()
-                || !plan.dense_gp_eliminations.is_empty();
+                || !plan.dense_gp_eliminations.is_empty()
+                || !plan.dynamic_block_eliminations.is_empty()
+                || !plan.conjugate_eliminations.is_empty();
             let next = match (
                 doc.get("orig_dim").and_then(Value::as_u64),
                 doc.get("reduced_dim").and_then(Value::as_u64),
