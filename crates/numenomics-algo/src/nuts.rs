@@ -8195,6 +8195,12 @@ pub struct PooledChainState {
     pub window_moves: usize,
     /// Total warmup steps executed so far on this chain.
     n_warmup_steps: usize,
+    /// Effective symplectic integrator under which `eps` / `da` were most recently tuned.
+    ///
+    /// Updated on each completed warmup transition and metric step-size refresh so
+    /// [`run_pooled_production_until`] rescales `final_eps` by `0.5x` iff warmup actually tuned
+    /// under `OmelyanMn2` and production reverts to `Leapfrog` (WALNUTS micro-stepping).
+    effective_integrator: SymplecticIntegrator,
 }
 
 impl PooledChainState {
@@ -8207,6 +8213,18 @@ impl PooledChainState {
         } else {
             self.eps
         }
+    }
+
+    /// Effective symplectic integrator under which this chain's step size was most recently tuned.
+    #[must_use]
+    pub const fn effective_integrator(&self) -> SymplecticIntegrator {
+        self.effective_integrator
+    }
+
+    /// Record the effective symplectic integrator after an explicit caller-side step-size
+    /// rescaling between warmup stages (e.g., `OmelyanMn2` <-> `Leapfrog` promotion/reversion).
+    pub fn set_effective_integrator(&mut self, integrator: SymplecticIntegrator) {
+        self.effective_integrator = integrator;
     }
 
     /// Number of paired `(theta, grad)` samples currently buffered in this chain's metric adapter.
@@ -8550,6 +8568,7 @@ pub fn init_pooled_chain_with_metric<E: GradEvaluator>(
         window_disp_sq: 0.0,
         window_moves: 0,
         n_warmup_steps: 0,
+        effective_integrator: config.integrator,
     })
 }
 
@@ -8612,7 +8631,7 @@ pub struct PooledWarmupStats {
 ///
 /// # Errors
 /// Propagates any fatal [`OracleError`] from `eval`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn run_pooled_warmup_window_stats_until<
     E: GradEvaluator,
     F: FnMut(bool, bool),
@@ -8644,6 +8663,15 @@ pub fn run_pooled_warmup_window_stats_until<
         enable_walnuts_microstep: false,
         ..config.clone()
     };
+    let walnuts_warmup_config =
+        if config.enable_walnuts_microstep && config.walnuts_max_halvings > 0 {
+            NutsConfig {
+                integrator: SymplecticIntegrator::Leapfrog,
+                ..config.clone()
+            }
+        } else {
+            config.clone()
+        };
     let early_warmup_config = NutsConfig {
         max_tree_depth: config.max_tree_depth.min(5),
         ..plain_warmup_config.clone()
@@ -8669,7 +8697,7 @@ pub fn run_pooled_warmup_window_stats_until<
         let step_cfg = if step < early_depth_end {
             &early_warmup_config
         } else if stage3_walnuts {
-            config
+            &walnuts_warmup_config
         } else {
             &plain_warmup_config
         };
@@ -8722,6 +8750,12 @@ pub fn run_pooled_warmup_window_stats_until<
         }
 
         state.eps = state.da.update(accept_stat);
+        state.effective_integrator =
+            if step_cfg.enable_walnuts_microstep && step_cfg.walnuts_max_halvings > 0 {
+                SymplecticIntegrator::Leapfrog
+            } else {
+                step_cfg.integrator
+            };
         state.n_warmup_steps += 1;
         completed += 1;
         on_step(false, divergent);
@@ -9361,6 +9395,7 @@ pub fn adjust_step_size_after_metric_update_until<E: GradEvaluator, S: FnMut() -
         } else {
             state.da.soft_recenter(refreshed_eps);
             state.eps = refreshed_eps;
+            state.effective_integrator = config.integrator;
         }
     }
     Ok(())
@@ -9500,7 +9535,7 @@ where
     let mut final_eps = state.final_step_size();
     let prod_key = Philox4x32::derive_phase_key(seed, PhaseDomain::Production);
     let prod_config = config.production_config(state.n_warmup_steps, state.late_warmup_divergences);
-    if config.integrator == SymplecticIntegrator::OmelyanMn2
+    if state.effective_integrator == SymplecticIntegrator::OmelyanMn2
         && prod_config.integrator == SymplecticIntegrator::Leapfrog
     {
         final_eps *= 0.5;
@@ -14013,5 +14048,168 @@ mod tests {
         .expect("growing first_stack must succeed without panicking");
         assert!(ws.first_stack.len() >= 6);
         assert!(accept.is_finite() && energy.is_finite() && !divergent);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pooled_chain_tracks_effective_integrator_across_walnuts_and_non_walnuts_warmup() {
+        let dim = 4;
+        let metric = LowRankDiagMetric::diagonal(&[1.0; 4]);
+
+        // Case 1: Public pooled API runs WALNUTS warmup (Stage 3: `slow_end = 0, early_depth_end = 0`)
+        // with `integrator = OmelyanMn2` + `enable_walnuts_microstep = true`. Warmup actually
+        // executes Leapfrog micro-steps and dual-averages `eps` against Leapfrog, so production
+        // MUST keep `eps` identical to `Leapfrog` (NOT halve it to 0.5x!).
+        let cfg_mn2_walnuts = NutsConfig {
+            integrator: SymplecticIntegrator::OmelyanMn2,
+            enable_walnuts_microstep: true,
+            walnuts_always_in_production: true,
+            walnuts_max_halvings: 4,
+            initial_step_size: Some(0.5),
+            ..NutsConfig::default()
+        };
+        let cfg_lf_walnuts = NutsConfig {
+            integrator: SymplecticIntegrator::Leapfrog,
+            ..cfg_mn2_walnuts.clone()
+        };
+
+        let mut eval_mn2_w = EquicorrelatedGaussian::new(dim, 0.0);
+        let mut st_mn2_w = init_pooled_chain_with_metric(
+            &mut eval_mn2_w,
+            dim,
+            0,
+            77,
+            &cfg_mn2_walnuts,
+            &[],
+            &metric,
+        )
+        .expect("init mn2 walnuts");
+        run_pooled_warmup_window(
+            &mut st_mn2_w,
+            &mut eval_mn2_w,
+            &metric,
+            0,
+            40,
+            0,
+            0,
+            0,
+            77,
+            &cfg_mn2_walnuts,
+            |_, _| {},
+        )
+        .expect("walnuts warmup mn2");
+        assert_eq!(
+            st_mn2_w.effective_integrator(),
+            SymplecticIntegrator::Leapfrog,
+            "WALNUTS warmup executes Leapfrog micro-steps and must record effective_integrator = Leapfrog"
+        );
+        let out_mn2_w = run_pooled_production(
+            &mut st_mn2_w,
+            &mut eval_mn2_w,
+            &metric,
+            20,
+            77,
+            &cfg_mn2_walnuts,
+            |_, _, _, _, _, _| Ok(()),
+            |_, _| {},
+        )
+        .expect("prod mn2 walnuts");
+
+        let mut eval_lf_w = EquicorrelatedGaussian::new(dim, 0.0);
+        let mut st_lf_w = init_pooled_chain_with_metric(
+            &mut eval_lf_w,
+            dim,
+            0,
+            77,
+            &cfg_lf_walnuts,
+            &[],
+            &metric,
+        )
+        .expect("init lf walnuts");
+        run_pooled_warmup_window(
+            &mut st_lf_w,
+            &mut eval_lf_w,
+            &metric,
+            0,
+            40,
+            0,
+            0,
+            0,
+            77,
+            &cfg_lf_walnuts,
+            |_, _| {},
+        )
+        .expect("walnuts warmup lf");
+        let out_lf_w = run_pooled_production(
+            &mut st_lf_w,
+            &mut eval_lf_w,
+            &metric,
+            20,
+            77,
+            &cfg_lf_walnuts,
+            |_, _, _, _, _, _| Ok(()),
+            |_, _| {},
+        )
+        .expect("prod lf walnuts");
+
+        assert!(
+            (out_mn2_w.final_step_size - out_lf_w.final_step_size).abs() < 1e-12,
+            "OmelyanMn2 + WALNUTS warmup -> WALNUTS production must NOT halve Leapfrog-tuned eps (mn2_w={}, lf_w={})",
+            out_mn2_w.final_step_size,
+            out_lf_w.final_step_size
+        );
+
+        // Case 2: Public pooled API runs non-WALNUTS `OmelyanMn2` warmup (`slow_end = 40`, so
+        // `stage3_walnuts` is false throughout 0..40), then hands off to WALNUTS production.
+        // Warmup genuinely tuned `eps` under `OmelyanMn2`, so production MUST rescale by 0.5x!
+        let mut eval_mn2_plain = EquicorrelatedGaussian::new(dim, 0.0);
+        let mut st_mn2_plain = init_pooled_chain_with_metric(
+            &mut eval_mn2_plain,
+            dim,
+            0,
+            88,
+            &cfg_mn2_walnuts,
+            &[],
+            &metric,
+        )
+        .expect("init mn2 plain");
+        run_pooled_warmup_window(
+            &mut st_mn2_plain,
+            &mut eval_mn2_plain,
+            &metric,
+            0,
+            40,
+            0,
+            40,
+            0,
+            88,
+            &cfg_mn2_walnuts,
+            |_, _| {},
+        )
+        .expect("non-walnuts warmup mn2");
+        assert_eq!(
+            st_mn2_plain.effective_integrator(),
+            SymplecticIntegrator::OmelyanMn2,
+            "non-WALNUTS OmelyanMn2 warmup must record effective_integrator = OmelyanMn2"
+        );
+        let tuned_mn2_eps = st_mn2_plain.final_step_size();
+        let out_mn2_to_walnuts = run_pooled_production(
+            &mut st_mn2_plain,
+            &mut eval_mn2_plain,
+            &metric,
+            20,
+            88,
+            &cfg_mn2_walnuts,
+            |_, _, _, _, _, _| Ok(()),
+            |_, _| {},
+        )
+        .expect("prod mn2 -> walnuts");
+        let ratio = out_mn2_to_walnuts.final_step_size / tuned_mn2_eps;
+        assert!(
+            (ratio - 0.5).abs() < 1e-12,
+            "non-WALNUTS OmelyanMn2 warmup -> WALNUTS production must rescale eps by 0.5x, got ratio={ratio} (tuned={}, prod={})",
+            tuned_mn2_eps,
+            out_mn2_to_walnuts.final_step_size
+        );
     }
 }

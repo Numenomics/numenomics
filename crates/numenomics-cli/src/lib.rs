@@ -2420,6 +2420,64 @@ fn cmd_loo(args: &LooArgs) -> Result<String, String> {
     Ok(loo.to_text())
 }
 
+fn load_shared_plain_json_if_applicable(path: &Path) -> Result<Option<Value>, String> {
+    if detect_data_file_kind(path)? != DataFileKind::Json {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read data file `{}`: {e}", path.display()))?;
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse JSON data `{}`: {e}", path.display()))?;
+    if TabularTable::is_tabular_json_value(&val) {
+        Ok(None)
+    } else {
+        Ok(Some(val))
+    }
+}
+
+fn validate_shared_plain_json_dim_encodings(
+    entries: &[(String, NumFit, BoundData)],
+) -> Result<(), String> {
+    let mut candidate_dims: BTreeSet<&str> = BTreeSet::new();
+    for (_, fit, bound) in entries {
+        for dim_name in fit.dim_encodings.keys() {
+            candidate_dims.insert(dim_name.as_str());
+        }
+        for dim_name in bound.dim_sizes.keys() {
+            candidate_dims.insert(dim_name.as_str());
+        }
+    }
+    for dim_name in candidate_dims {
+        let users: Vec<(&str, &NumFit)> = entries
+            .iter()
+            .filter(|(_, fit, bound)| {
+                bound.dim_sizes.contains_key(dim_name) || fit.dim_encodings.contains_key(dim_name)
+            })
+            .map(|(label, fit, _)| (label.as_str(), fit))
+            .collect();
+        if users.len() < 2 {
+            continue;
+        }
+        let first_label = users[0].0;
+        let first_enc = users[0].1.dim_encodings.get(dim_name);
+        if let Some((other_label, other_fit)) = users
+            .iter()
+            .skip(1)
+            .find(|(_, f)| f.dim_encodings.get(dim_name) != first_enc)
+        {
+            let other_enc = other_fit.dim_encodings.get(dim_name);
+            return Err(format!(
+                "`loo-compare` cannot safely evaluate fits with differing `dim_encodings` \
+                 against a shared plain integer JSON file for dimension `{dim_name}` \
+                 (`{first_label}`: {first_enc:?}, `{other_label}`: {other_enc:?}); \
+                 pass labeled tabular data (CSV, TSV, Parquet, or tabular JSON) so each fit \
+                 encodes group labels against its own training dictionary"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn cmd_loo_compare(args: &LooCompareArgs) -> Result<String, String> {
     let named_loos = if let Some(loos_path) = &args.loos {
         let raw = fs::read_to_string(loos_path).map_err(|e| {
@@ -2448,16 +2506,35 @@ fn cmd_loo_compare(args: &LooCompareArgs) -> Result<String, String> {
         let labels = resolve_compare_labels(&args.inputs, args.names.as_deref())?;
         let mut named = Vec::with_capacity(args.inputs.len());
         if let Some(data_path) = &args.data {
-            for (path, label) in args.inputs.iter().zip(labels) {
-                let fit = NumFit::load(path)?;
-                let model = compile_text(
-                    &fit.num_source,
-                    Some(&fit.model_name),
-                    &path.display().to_string(),
-                )?;
-                let bound = load_fit_bound_data(data_path, &model, &fit, "loo-compare")?;
-                let loo = compute_loo(&fit, &bound)?;
-                named.push((label, loo));
+            if let Some(plain_json) = load_shared_plain_json_if_applicable(data_path)? {
+                let mut entries = Vec::with_capacity(args.inputs.len());
+                for (path, label) in args.inputs.iter().zip(labels) {
+                    let fit = NumFit::load(path)?;
+                    let model = compile_text(
+                        &fit.num_source,
+                        Some(&fit.model_name),
+                        &path.display().to_string(),
+                    )?;
+                    let bound = parse_bound_data_value(&plain_json, &model)?;
+                    entries.push((label, fit, bound));
+                }
+                validate_shared_plain_json_dim_encodings(&entries)?;
+                for (label, fit, bound) in entries {
+                    let loo = compute_loo(&fit, &bound)?;
+                    named.push((label, loo));
+                }
+            } else {
+                for (path, label) in args.inputs.iter().zip(labels) {
+                    let fit = NumFit::load(path)?;
+                    let model = compile_text(
+                        &fit.num_source,
+                        Some(&fit.model_name),
+                        &path.display().to_string(),
+                    )?;
+                    let bound = load_fit_bound_data(data_path, &model, &fit, "loo-compare")?;
+                    let loo = compute_loo(&fit, &bound)?;
+                    named.push((label, loo));
+                }
             }
         } else {
             for (path, label) in args.inputs.iter().zip(labels) {
@@ -4656,6 +4733,81 @@ model schools[School, Obs](
             (elpd0 - elpd1).abs() < 5.0,
             "fits with opposite dim_encodings on same CSV should agree on ELPD, got {elpd0} vs {elpd1}"
         );
+
+        // Shared plain integer JSON with reversed `dim_encodings` (`["B", "A"]` vs `["A", "B"]`)
+        // MUST fail closed and advise labeled tabular input!
+        let err_json_mismatch = run_cli(&s(&[
+            "loo-compare",
+            fit_ba_path.to_str().unwrap(),
+            fit_ab_path.to_str().unwrap(),
+            "--data",
+            int_ref_path.to_str().unwrap(),
+            "--json",
+        ]))
+        .expect_err("loo-compare on shared plain JSON with reversed dim_encodings must fail");
+        let err_json_val: Value = serde_json::from_str(&err_json_mismatch).expect("error json");
+        let err_json_msg = err_json_val["error"].as_str().unwrap_or("");
+        assert!(
+            err_json_msg.contains("dim_encodings")
+                && err_json_msg.contains("School")
+                && err_json_msg.contains("CSV"),
+            "expected clear dim_encodings mismatch error advising CSV/tabular, got: {err_json_mismatch}"
+        );
+
+        // Shared plain integer JSON when one fit has categorical `dim_encodings` and another has
+        // none for shared dim `School` MUST also fail closed.
+        let fit_raw_path = dir.join("fit_raw.numfit");
+        run_cli(&s(&[
+            "sample",
+            num_path.to_str().unwrap(),
+            "--data",
+            int_ref_path.to_str().unwrap(),
+            "--chains",
+            "2",
+            "--warmup",
+            "40",
+            "--draws",
+            "40",
+            "--seed",
+            "44",
+            "--save-fit",
+            fit_raw_path.to_str().unwrap(),
+        ]))
+        .expect("sample fit_raw");
+        let err_json_missing = run_cli(&s(&[
+            "loo-compare",
+            fit_ba_path.to_str().unwrap(),
+            fit_raw_path.to_str().unwrap(),
+            "--data",
+            int_ref_path.to_str().unwrap(),
+            "--json",
+        ]))
+        .expect_err(
+            "loo-compare on shared plain JSON with missing vs categorical dim_encodings must fail",
+        );
+        let err_missing_val: Value = serde_json::from_str(&err_json_missing).expect("error json");
+        let err_missing_msg = err_missing_val["error"].as_str().unwrap_or("");
+        assert!(
+            err_missing_msg.contains("dim_encodings") && err_missing_msg.contains("School"),
+            "expected missing dim_encodings conflict error, got: {err_json_missing}"
+        );
+
+        // Compatible shared plain integer JSON (same `dim_encodings`) still succeeds!
+        let cmp_same_json: Value = serde_json::from_str(
+            &run_cli(&s(&[
+                "loo-compare",
+                fit_ba_path.to_str().unwrap(),
+                fit_ba_path.to_str().unwrap(),
+                "--names",
+                "ba_1,ba_2",
+                "--data",
+                int_ref_path.to_str().unwrap(),
+                "--json",
+            ]))
+            .expect("loo-compare on shared plain JSON with identical dim_encodings must succeed"),
+        )
+        .expect("json");
+        assert_eq!(cmp_same_json["comparison"].as_array().unwrap().len(), 2);
 
         // Unseen level `"C"` MUST be rejected by `loo`, `loo-compare`, and `priorsense`.
         let unseen_csv = dir.join("unseen.csv");

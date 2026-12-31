@@ -2915,8 +2915,6 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         ..NutsConfig::default()
     };
 
-    let mut states_integrator = base_cfg.integrator;
-
     let mut cond_gaussian: Option<ConditionalTransport> = None;
     let mut cg_note: Option<String> = None;
     let mut funnels: Vec<SubspaceFunnel> = Vec::new();
@@ -4354,11 +4352,11 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 base_cfg.walnuts_delta_h = if d > 200 { 1.60 } else { 1.25 };
                 if base_cfg.integrator == SymplecticIntegrator::OmelyanMn2 {
                     base_cfg.integrator = SymplecticIntegrator::Leapfrog;
-                    if states_integrator == SymplecticIntegrator::OmelyanMn2 {
-                        for st in &mut states {
+                    for st in &mut states {
+                        if st.effective_integrator() == SymplecticIntegrator::OmelyanMn2 {
                             st.shift_step_size_scale(0.5);
+                            st.set_effective_integrator(SymplecticIntegrator::Leapfrog);
                         }
-                        states_integrator = SymplecticIntegrator::Leapfrog;
                     }
                 }
                 for st in &mut states {
@@ -4635,11 +4633,11 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         {
             cfg3.integrator = SymplecticIntegrator::Leapfrog;
             base_cfg.integrator = SymplecticIntegrator::Leapfrog;
-            if states_integrator == SymplecticIntegrator::OmelyanMn2 {
-                for st in &mut states {
+            for st in &mut states {
+                if st.effective_integrator() == SymplecticIntegrator::OmelyanMn2 {
                     st.shift_step_size_scale(0.5);
+                    st.set_effective_integrator(SymplecticIntegrator::Leapfrog);
                 }
-                states_integrator = SymplecticIntegrator::Leapfrog;
             }
         }
         // Warmup-only kernel selection (`pudding@7693f8fb` `V010OmelyanSymplectic`):
@@ -4665,8 +4663,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             cfg3.integrator = SymplecticIntegrator::OmelyanMn2;
             for st in &mut states {
                 st.shift_step_size_scale(1.25);
+                st.set_effective_integrator(SymplecticIntegrator::OmelyanMn2);
             }
-            states_integrator = SymplecticIntegrator::OmelyanMn2;
             auto_mn2_tried = true;
         }
         let allow3 = if uncapped {
@@ -4828,13 +4826,18 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         // `Leapfrog` so both production stepping and `mn2` telemetry stay accurate.
         prod_cfg.integrator = SymplecticIntegrator::Leapfrog;
     }
-    if states_integrator == SymplecticIntegrator::OmelyanMn2
-        && prod_cfg.integrator == SymplecticIntegrator::Leapfrog
-    {
+    if prod_cfg.integrator == SymplecticIntegrator::Leapfrog {
+        let mut any_rescaled = false;
         for st in &mut states {
-            st.shift_step_size_scale(0.5);
+            if st.effective_integrator() == SymplecticIntegrator::OmelyanMn2 {
+                st.shift_step_size_scale(0.5);
+                st.set_effective_integrator(SymplecticIntegrator::Leapfrog);
+                any_rescaled = true;
+            }
         }
-        clamp_pooled_step_sizes_after_refresh(&mut states);
+        if any_rescaled {
+            clamp_pooled_step_sizes_after_refresh(&mut states);
+        }
     }
 
     let warmup_end = clock.elapsed();
