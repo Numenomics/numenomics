@@ -729,7 +729,6 @@ class TestNumPyroUnsupportedRejections(unittest.TestCase):
     def test_unsupported_distributions_rejected(self) -> None:
         cases = [
             ("Gumbel", lambda: numpyro.sample("x", dist.Gumbel(0.0, 1.0))),
-            ("Pareto", lambda: numpyro.sample("x", dist.Pareto(1.0, 2.0))),
             ("Logistic", lambda: numpyro.sample("x", dist.Logistic(0.0, 1.0))),
             ("VonMises", lambda: numpyro.sample("x", dist.VonMises(0.0, 1.0))),
             ("Folded", lambda: numpyro.sample("x", dist.FoldedDistribution(dist.Normal(1.0, 1.0)))),
@@ -886,19 +885,19 @@ class TestNumPyroUnsupportedRejections(unittest.TestCase):
             x = numpyro.sample("x", dist.Normal(0.0, 1.0).expand([3]))
             numpyro.sample("y", dist.Normal(jnp.sort(x)[0], 1.0), obs=jnp.array(0.0))
 
-        def transpose_model():
-            M = numpyro.sample("M", dist.LKJCholesky(2, 2.0))
-            numpyro.sample("y", dist.Normal(jnp.transpose(M)[0, 0], 1.0), obs=jnp.array(0.0))
+        def transpose_3d_model():
+            X = numpyro.sample("X", dist.Normal(0.0, 1.0).expand([2, 3, 4]))
+            numpyro.sample("y", dist.Normal(jnp.transpose(X, (2, 0, 1))[0, 0, 0], 1.0), obs=jnp.array(0.0))
 
-        def concat_model():
-            a = numpyro.sample("a", dist.Normal(0.0, 1.0).expand([2]))
-            b = numpyro.sample("b", dist.Normal(0.0, 1.0).expand([2]))
-            c = jnp.concatenate([a, b])
+        def concat_axis1_model():
+            a = numpyro.sample("a", dist.Normal(0.0, 1.0).expand([2, 2]))
+            b = numpyro.sample("b", dist.Normal(0.0, 1.0).expand([2, 2]))
+            c = jnp.concatenate([a, b], axis=1)
             numpyro.sample("y", dist.Normal(jnp.sum(c), 1.0), obs=jnp.array(0.0))
 
-        def partial_slice_model():
-            a = numpyro.sample("a", dist.Normal(0.0, 1.0).expand([4]))
-            numpyro.sample("y", dist.Normal(jnp.sum(a[1:3]), 1.0), obs=jnp.array(0.0))
+        def multi_axis_partial_slice_model():
+            a = numpyro.sample("a", dist.Normal(0.0, 1.0).expand([4, 4]))
+            numpyro.sample("y", dist.Normal(jnp.sum(a[1:3, 1:3]), 1.0), obs=jnp.array(0.0))
 
         def strided_slice_model():
             a = numpyro.sample("a", dist.Normal(0.0, 1.0).expand([4]))
@@ -919,9 +918,9 @@ class TestNumPyroUnsupportedRejections(unittest.TestCase):
             numpyro.sample("y", dist.Normal(D[0, 1], 1.0), obs=jnp.array(0.0))
 
         self.assert_rejected(sort_model, pattern="sort")
-        self.assert_rejected(transpose_model, pattern="transpose")
-        self.assert_rejected(concat_model, pattern="concatenate")
-        self.assert_rejected(partial_slice_model, pattern="partial slice")
+        self.assert_rejected(transpose_3d_model, pattern="transpose")
+        self.assert_rejected(concat_axis1_model, pattern="concatenate")
+        self.assert_rejected(multi_axis_partial_slice_model, pattern="multi-axis slice")
         self.assert_rejected(strided_slice_model, pattern="strided slice")
         self.assert_rejected(softmax_axis0_model, pattern="softmax.*axis")
         self.assert_rejected(diag_offset_model, pattern="offset|pad")

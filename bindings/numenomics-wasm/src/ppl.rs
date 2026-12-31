@@ -35,13 +35,13 @@ use numenomics_lower::{
 };
 use numenomics_model::{
     BijectorKind, DecisionStatus, DimId, Draw, Dtype, Evaluator, Evidence, FactorKind, FactorRole,
-    Model, Outcome, Posterior, PotentialRole, Size, Stage, VarDecl, VarKind,
+    Model, Outcome, Posterior, PotentialRole, Size, Stage, Support, VarDecl, VarKind,
 };
 use numenomics_passes::{
     BoundData, CompileOptions, CompiledPlan, CoordinateSpace, ReducedPosterior, ReducedScratch,
     compile_plan, reconstruction_seed,
 };
-use numenomics_ref::DataEnv;
+use numenomics_ref::{DataEnv, EvalContext, ParamEnv};
 use numenomics_stan_import::import_stan;
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
 use serde::{Deserialize, Serialize};
@@ -373,7 +373,7 @@ impl Sampler {
     ///
     /// For NUTS and MAMS, draws are bit-identical to chain `chain_index` of multi-chain [`Self::run`].
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn run_single_chain(
+    fn run_single_chain_with_nuts_config(
         self,
         posterior: &ReducedPosterior,
         model_name: &str,
@@ -381,6 +381,7 @@ impl Sampler {
         n_warmup: usize,
         n_draws: usize,
         seed: u64,
+        nuts_config: &NutsConfig,
     ) -> Result<SingleChainRawDraws, String> {
         let dim = posterior.layout().total_dim;
         match self {
@@ -404,7 +405,8 @@ impl Sampler {
                 Ok(SingleChainRawDraws {
                     draws: chain,
                     divergences: usize::try_from(out.diagnostics.n_divergent).unwrap_or(usize::MAX),
-                    max_treedepth_hits: 0,
+                    max_treedepth_hits: usize::try_from(out.diagnostics.n_max_treedepth)
+                        .unwrap_or(usize::MAX),
                     n_evals: target.eval_count(),
                     step_size: finite_opt(out.diagnostics.step_size),
                     e_bfmi: None,
@@ -426,7 +428,7 @@ impl Sampler {
                     n_warmup,
                     n_draws,
                     seed,
-                    &NutsConfig::default(),
+                    nuts_config,
                 )
                 .map_err(|e| e.to_string())?;
                 let mut draws = Vec::with_capacity(n_draws);
@@ -437,7 +439,7 @@ impl Sampler {
                 Ok(SingleChainRawDraws {
                     draws,
                     divergences: usize::try_from(out.n_divergent).unwrap_or(usize::MAX),
-                    max_treedepth_hits: 0,
+                    max_treedepth_hits: usize::try_from(out.n_max_treedepth).unwrap_or(usize::MAX),
                     n_evals: eval.eval_count,
                     step_size: finite_opt(out.final_step_size),
                     e_bfmi: compute_e_bfmi(&out.energies),
@@ -477,6 +479,7 @@ impl Sampler {
                 Ok(SingleChainRawDraws {
                     draws,
                     divergences: usize::try_from(out.n_divergent).unwrap_or(usize::MAX),
+                    // MAMS uses fixed microcanonical leapfrog steps with no binary tree.
                     max_treedepth_hits: 0,
                     n_evals: out.eval_count,
                     step_size: finite_opt(out.step_size),
@@ -997,6 +1000,40 @@ struct CombinedFitResponse {
     chain_draws_total_params: usize,
 }
 
+/// Fit metadata accepted by [`compute_predictive_checks_json`] / [`compute_predictive_checks`].
+///
+/// Accepts the exact JSON returned by [`combine_chain_fits_json`] (`chains`, `draws`,
+/// `param_names`, `model_name`, `model_hash`, ...) as well as compact metadata using
+/// `n_chains` / `n_draws` aliases.
+#[derive(Deserialize)]
+struct PredictiveChecksFitInput {
+    #[serde(default)]
+    model_name: Option<String>,
+    #[serde(default)]
+    model_hash: Option<String>,
+    #[serde(alias = "n_chains")]
+    chains: usize,
+    #[serde(alias = "n_draws")]
+    draws: usize,
+    param_names: Vec<String>,
+    #[serde(default)]
+    warmup: Option<usize>,
+    #[serde(default)]
+    divergences: usize,
+    #[serde(default)]
+    orig_dim: Option<usize>,
+    #[serde(default)]
+    reduced_dim: Option<usize>,
+    #[serde(default)]
+    certificates_verified: usize,
+}
+
+#[derive(Serialize)]
+struct PredictiveChecksResponse {
+    posterior_predictive: PpcPayload,
+    loo: LooPayload,
+}
+
 // ============================================================================
 // Pure-Rust Core Implementations (Testable Natively Without JS)
 // ============================================================================
@@ -1456,7 +1493,7 @@ pub fn sample_num_json(
 /// # Errors
 /// Returns an error string on invalid counts, compilation, data binding, certificate verification,
 /// sampler execution, or draw reconstruction failure.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub fn sample_num_chain_typed(
     source: &str,
     data_json: &str,
@@ -1466,6 +1503,31 @@ pub fn sample_num_chain_typed(
     draws: usize,
     seed: u64,
     sampler: Option<&str>,
+) -> Result<ChainFitTypedResult, String> {
+    sample_num_chain_typed_with_nuts_config(
+        source,
+        data_json,
+        model,
+        chain_index,
+        warmup,
+        draws,
+        seed,
+        sampler,
+        &NutsConfig::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn sample_num_chain_typed_with_nuts_config(
+    source: &str,
+    data_json: &str,
+    model: Option<&str>,
+    chain_index: u32,
+    warmup: usize,
+    draws: usize,
+    seed: u64,
+    sampler: Option<&str>,
+    nuts_config: &NutsConfig,
 ) -> Result<ChainFitTypedResult, String> {
     let sampler = Sampler::parse(sampler)?;
     validate_sampling_counts(1, warmup, draws)?;
@@ -1488,13 +1550,14 @@ pub fn sample_num_chain_typed(
     let posterior = ReducedPosterior::bind(plan, &bound)?;
     let reduced_dim = posterior.layout().total_dim;
 
-    let raw = sampler.run_single_chain(
+    let raw = sampler.run_single_chain_with_nuts_config(
         &posterior,
         &compiled_model.name,
         chain_index,
         warmup,
         draws,
         seed,
+        nuts_config,
     )?;
     let out_draws = raw.draws.len();
     if out_draws == 0 {
@@ -1740,8 +1803,20 @@ pub fn combine_chain_fits_json(
 
     for m in &metas {
         let diag = &m.diagnostics;
-        divergences = divergences.saturating_add(diag.divergences);
-        max_treedepth_hits = max_treedepth_hits.saturating_add(diag.max_treedepth_hits);
+        divergences = divergences.checked_add(diag.divergences).ok_or_else(|| {
+            format!(
+                "combined divergences overflow at chain_index {}",
+                m.chain_index
+            )
+        })?;
+        max_treedepth_hits = max_treedepth_hits
+            .checked_add(diag.max_treedepth_hits)
+            .ok_or_else(|| {
+                format!(
+                    "combined max_treedepth_hits overflow at chain_index {}",
+                    m.chain_index
+                )
+            })?;
         n_evals = n_evals.saturating_add(diag.n_evals);
         if let Some(ms) = diag.wall_ms
             && ms.is_finite()
@@ -1797,6 +1872,165 @@ pub fn combine_chain_fits_json(
         chain_draws,
         chain_draws_truncated,
         chain_draws_total_params: n_params,
+    };
+    serde_json::to_string(&resp).map_err(|e| e.to_string())
+}
+
+/// Pure-Rust core for [`compute_predictive_checks`]: computes exact posterior predictive checks
+/// (`posterior_predictive`) and PSIS-LOO/WAIC (`loo`) directly from already-combined multi-chain
+/// flat draws (`[n_chains, n_draws, n_params]`) and fit metadata JSON (accepting the exact schema
+/// returned by [`combine_chain_fits_json`] as well as `{ n_chains, n_draws, param_names }`).
+///
+/// Uses the exact same `numenomics-lower` PPC and PSIS-LOO routines, striding budgets, and RNG
+/// seeding as [`sample_num_json`], avoiding any second sampling pass or provenance divergence.
+///
+/// # Errors
+/// Returns an error string if `fit_json` is malformed, dimensions are zero/overflow/exceed safe
+/// WASM memory bounds, `flat_draws.len()` mismatches `n_chains * n_draws * param_names.len()`,
+/// any draw is non-finite (`NaN`/`±Inf`), model compilation or data binding fails, `model_hash`
+/// mismatches, or `param_names` contains missing, duplicate, or unknown parameters.
+#[allow(clippy::too_many_lines)]
+pub fn compute_predictive_checks_json(
+    source: &str,
+    data_json: &str,
+    fit_json: &str,
+    flat_draws: &[f64],
+    seed: u64,
+) -> Result<String, String> {
+    let fit_input: PredictiveChecksFitInput =
+        serde_json::from_str(fit_json).map_err(|e| format!("invalid fit metadata JSON: {e}"))?;
+    if fit_input.chains == 0 {
+        return Err("n_chains must be >= 1".to_owned());
+    }
+    if fit_input.draws == 0 {
+        return Err("n_draws must be >= 1".to_owned());
+    }
+    if fit_input.param_names.is_empty() {
+        return Err("param_names must be non-empty".to_owned());
+    }
+    let n_params = fit_input.param_names.len();
+    validate_draw_buffer_bounds(fit_input.chains, fit_input.draws, n_params)?;
+
+    let total_draws = fit_input
+        .chains
+        .checked_mul(fit_input.draws)
+        .ok_or_else(|| {
+            format!(
+                "total draw count overflow: chains ({}) * draws ({})",
+                fit_input.chains, fit_input.draws
+            )
+        })?;
+    let expected_len = total_draws.checked_mul(n_params).ok_or_else(|| {
+        format!("flat_draws length overflow: total_draws ({total_draws}) * n_params ({n_params})")
+    })?;
+    if flat_draws.len() != expected_len {
+        return Err(format!(
+            "flat_draws length mismatch: expected {expected_len} ({} chains x {} draws x {n_params} params), got {}",
+            fit_input.chains,
+            fit_input.draws,
+            flat_draws.len()
+        ));
+    }
+
+    let mut provided_index: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, name) in fit_input.param_names.iter().enumerate() {
+        if provided_index.insert(name.as_str(), idx).is_some() {
+            return Err(format!("duplicate parameter name `{name}` in fit metadata"));
+        }
+    }
+
+    if let Some((pos, &bad)) = flat_draws.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        let chain_stride = fit_input.draws * n_params;
+        let c = pos / chain_stride;
+        let rem = pos % chain_stride;
+        let d = rem / n_params;
+        let p = rem % n_params;
+        let param = fit_input.param_names.get(p).map_or("?", String::as_str);
+        return Err(format!(
+            "non-finite draw value ({bad}) in chain {c}, draw {d}, parameter `{param}`"
+        ));
+    }
+
+    let model_opt = fit_input
+        .model_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let compiled_model = compile_source(source, &ModuleRegistry::new(), model_opt)
+        .map_err(|e| compile_error_message(&e))?;
+    let mut bound = parse_data_json(data_json, &compiled_model)?;
+    populate_inferred_dynamic_dims(&compiled_model, &mut bound);
+    let model_hash = compiled_model.content_hash().to_hex();
+    if let Some(ref provided_hash) = fit_input.model_hash
+        && !provided_hash.is_empty()
+        && *provided_hash != model_hash
+    {
+        return Err(format!(
+            "fit metadata model_hash `{provided_hash}` does not match compiled model `{}` (`{model_hash}`)",
+            compiled_model.name
+        ));
+    }
+
+    let expected_param_names = expected_model_param_names(&compiled_model, &bound, n_params)?;
+    let expected_set: BTreeSet<&str> = expected_param_names.iter().map(String::as_str).collect();
+    for name in &fit_input.param_names {
+        if !expected_set.contains(name.as_str()) {
+            return Err(format!(
+                "unknown parameter `{name}` in fit metadata for model `{}`",
+                compiled_model.name
+            ));
+        }
+    }
+    let mut col_map = Vec::with_capacity(expected_param_names.len());
+    for name in &expected_param_names {
+        let Some(&col_idx) = provided_index.get(name.as_str()) else {
+            return Err(format!(
+                "missing required parameter `{name}` in fit metadata for model `{}`",
+                compiled_model.name
+            ));
+        };
+        col_map.push(col_idx);
+    }
+
+    validate_flat_draws_supports(
+        &compiled_model,
+        &bound,
+        flat_draws,
+        fit_input.chains,
+        fit_input.draws,
+        n_params,
+        &col_map,
+    )?;
+
+    let orig_dim = fit_input.orig_dim.unwrap_or(expected_param_names.len());
+    let reduced_dim = fit_input.reduced_dim.unwrap_or(orig_dim);
+    let warmup = fit_input.warmup.unwrap_or(0);
+    let make_fit = |max_draws: usize| -> Result<NumFit, String> {
+        Ok(build_in_memory_fit_from_flat(
+            source,
+            &compiled_model,
+            &model_hash,
+            &bound,
+            flat_draws,
+            total_draws,
+            n_params,
+            &expected_param_names,
+            &col_map,
+            orig_dim,
+            reduced_dim,
+            fit_input.certificates_verified,
+            warmup,
+            fit_input.divergences,
+            max_draws,
+        ))
+    };
+
+    let posterior_predictive = build_ppc_payload_with_fit(&compiled_model, &bound, seed, make_fit);
+    let loo = build_loo_payload_with_fit(&compiled_model, &bound, total_draws, make_fit);
+
+    let resp = PredictiveChecksResponse {
+        posterior_predictive,
+        loo,
     };
     serde_json::to_string(&resp).map_err(|e| e.to_string())
 }
@@ -2059,6 +2293,26 @@ pub fn combine_chain_fits(
     chain_metadata_json: &str,
 ) -> Result<String, JsValue> {
     combine_chain_fits_json(flat_draws, chain_metadata_json).map_err(|e| JsValue::from_str(&e))
+}
+
+/// Computes exact posterior predictive checks (`posterior_predictive`) and PSIS-LOO/WAIC (`loo`)
+/// directly from already-combined multi-chain flat draws (`Float64Array`, `[n_chains, n_draws, n_params]`)
+/// and combined fit metadata JSON (`fit_json`, matching [`combine_chain_fits`] output), without
+/// rerunning MCMC sampling.
+///
+/// # Errors
+/// Returns a `JsValue` error string on invalid fit metadata, dimension/length mismatch,
+/// non-finite draws, unknown/missing/duplicate parameters, or compile/data binding errors.
+#[wasm_bindgen]
+pub fn compute_predictive_checks(
+    source: &str,
+    data_json: &str,
+    fit_json: &str,
+    flat_draws: &[f64],
+    seed: u64,
+) -> Result<String, JsValue> {
+    compute_predictive_checks_json(source, data_json, fit_json, flat_draws, seed)
+        .map_err(|e| JsValue::from_str(&e))
 }
 
 // ============================================================================
@@ -2516,6 +2770,17 @@ fn summarize_chains(name: &str, flat: &[f64], n_chains: usize, n_draws: usize) -
     }
 }
 
+/// Computes the `i`-th evenly spaced index in `0..len` for `target` samples (`target >= 2`,
+/// `len >= target`, `i < target`) using `u128` intermediate arithmetic so `i * (len - 1)` never
+/// overflows 32-bit `usize` on `wasm32`.
+#[allow(clippy::cast_possible_truncation)]
+fn strided_index(i: usize, len: usize, target: usize) -> usize {
+    let num = (i as u128) * ((len - 1) as u128);
+    let den = (target - 1) as u128;
+    // Mathematically bounded in `0..=(len - 1)`, so truncation into `usize` is impossible.
+    (num / den) as usize
+}
+
 /// Returns evenly spaced indices in `0..len` of length `len.min(max_count)`.
 fn evenly_strided_indices(len: usize, max_count: usize) -> Vec<usize> {
     if len == 0 || max_count == 0 {
@@ -2528,7 +2793,7 @@ fn evenly_strided_indices(len: usize, max_count: usize) -> Vec<usize> {
         return vec![0];
     }
     (0..max_count)
-        .map(|i| i * (len - 1) / (max_count - 1))
+        .map(|i| strided_index(i, len, max_count))
         .collect()
 }
 
@@ -2694,6 +2959,453 @@ fn build_in_memory_fit(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_in_memory_fit_from_flat(
+    source: &str,
+    model: &Model,
+    model_hash: &str,
+    bound: &BoundData,
+    flat_draws: &[f64],
+    total_draws: usize,
+    n_input_params: usize,
+    canonical_param_names: &[String],
+    col_map: &[usize],
+    orig_dim: usize,
+    reduced_dim: usize,
+    certificates_verified: usize,
+    warmup: usize,
+    divergences: usize,
+    max_draws: usize,
+) -> NumFit {
+    let indices = evenly_strided_indices(total_draws, max_draws);
+    let mut draws = Vec::with_capacity(indices.len());
+    for idx in indices {
+        let row_start = idx * n_input_params;
+        let mut row = Vec::with_capacity(col_map.len());
+        for &col in col_map {
+            row.push(flat_draws[row_start + col]);
+        }
+        draws.push(row);
+    }
+
+    let thinned_len = draws.len();
+    let canonical_source = format_source(source).unwrap_or_else(|_| source.to_owned());
+    NumFit {
+        schema_version: NUMFIT_SCHEMA_VERSION.to_owned(),
+        model_name: model.name.clone(),
+        model_hash: model_hash.to_owned(),
+        num_source: canonical_source,
+        dim_sizes: bound.dim_sizes.clone(),
+        orig_dim,
+        reduced_dim,
+        explain_text: String::new(),
+        certificates_verified,
+        param_names: canonical_param_names.to_vec(),
+        draws,
+        summaries: Vec::new(),
+        summaries_from_draws: false,
+        divergences,
+        chains: 1,
+        warmup,
+        draws_per_chain: thinned_len,
+        engine: None,
+        route: None,
+        n_evals: None,
+        warmup_evals: None,
+        pareto_k: None,
+        elbo: None,
+        log_det_cov: None,
+        laplace_log_z: None,
+        log_density_mode: None,
+        grad_norm: None,
+        converged: None,
+        hessian_method: None,
+        hessian_regularized: None,
+    }
+}
+
+fn populate_inferred_dynamic_dims(model: &Model, bound: &mut BoundData) {
+    for d in &model.dims {
+        let Size::Dynamic(name) = &d.size else {
+            continue;
+        };
+        if bound.dim_sizes.contains_key(name) || bound.dim_sizes.contains_key(&d.name) {
+            continue;
+        }
+        for v in &model.vars {
+            if v.kind == VarKind::Data && v.ty.dims.as_slice() == [d.id] {
+                if let Some(reals) = bound.reals.get(&v.name) {
+                    bound.dim_sizes.insert(name.clone(), reals.len());
+                    break;
+                }
+                if let Some(ints) = bound.ints.get(&v.name) {
+                    bound.dim_sizes.insert(name.clone(), ints.len());
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn resolve_required_dim_len(
+    model: &Model,
+    dim_id: DimId,
+    bound: &BoundData,
+) -> Result<usize, String> {
+    let Some(d) = model.dim(dim_id) else {
+        return Ok(1);
+    };
+    match &d.size {
+        Size::Static(n) => Ok(*n),
+        Size::Dynamic(name) => {
+            if let Some(&n) = bound
+                .dim_sizes
+                .get(name)
+                .or_else(|| bound.dim_sizes.get(&d.name))
+            {
+                return Ok(n);
+            }
+            Err(format!("missing dimension size for `{name}` in data JSON"))
+        }
+    }
+}
+
+fn expected_model_param_names(
+    model: &Model,
+    bound: &BoundData,
+    provided_count: usize,
+) -> Result<Vec<String>, String> {
+    let mut vars_and_lens: Vec<(&str, usize)> = Vec::new();
+    let mut total_expected = 0usize;
+    for var in &model.vars {
+        if var.kind != VarKind::Param {
+            continue;
+        }
+        let mut len = 1usize;
+        for &did in &var.ty.dims {
+            let extent = resolve_required_dim_len(model, did, bound)?;
+            len = len.checked_mul(extent).ok_or_else(|| {
+                format!(
+                    "parameter coordinate count overflow for variable `{}`",
+                    var.name
+                )
+            })?;
+        }
+        total_expected = total_expected.checked_add(len).ok_or_else(|| {
+            format!(
+                "total parameter coordinate count overflow at variable `{}`",
+                var.name
+            )
+        })?;
+        vars_and_lens.push((var.name.as_str(), len));
+    }
+
+    // Protect against adversarial data dimensions causing huge allocations before rejecting.
+    let max_param_cap = SAFE_MAX_DRAW_BUFFER_BYTES / core::mem::size_of::<f64>();
+    if total_expected > max_param_cap
+        || (total_expected != provided_count && total_expected > 1_000_000)
+    {
+        return Err(format!(
+            "parameter count mismatch for model `{}`: model expects {total_expected} parameters, \
+             fit metadata provided {provided_count}",
+            model.name
+        ));
+    }
+
+    let mut names = Vec::with_capacity(total_expected);
+    for (var_name, len) in vars_and_lens {
+        if len == 1 {
+            names.push(var_name.to_owned());
+        } else {
+            for k in 0..len {
+                names.push(format!("{var_name}[{k}]"));
+            }
+        }
+    }
+    Ok(names)
+}
+
+fn format_eval_outcome(outcome: Outcome) -> String {
+    match outcome {
+        Outcome::Finite(v) => format!("finite({v})"),
+        Outcome::OutsideSupport => "outside declared parameter support".to_owned(),
+        Outcome::Fault {
+            site,
+            kind,
+            message,
+        } => format!("{kind} at {site:?}: {message}"),
+    }
+}
+
+fn param_coord_label(name: &str, len: usize, idx: usize) -> String {
+    if len == 1 {
+        name.to_owned()
+    } else {
+        format!("{name}[{idx}]")
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn identify_support_violation(
+    model: &Model,
+    bound: &BoundData,
+    ctx: &mut EvalContext<'_>,
+    params: &ParamEnv,
+    outcome: Outcome,
+) -> String {
+    for var in &model.vars {
+        if var.kind != VarKind::Param {
+            continue;
+        }
+        match var.ty.support {
+            Support::Real => {}
+            Support::Lower(lo_id) => {
+                if let (Some(vals), Ok(lo_t)) = (params.reals.get(&var.name), ctx.eval_expr(lo_id))
+                    && let Ok(lo_s) = lo_t.to_scalar(var.span)
+                    && let Ok(lo) = lo_s.as_f64(var.span)
+                    && let Some((k, &v)) = vals.iter().enumerate().find(|(_, v)| **v <= lo)
+                {
+                    let label = param_coord_label(&var.name, vals.len(), k);
+                    return format!(
+                        "parameter `{label}` violates declared lower support (value {v} <= {lo})"
+                    );
+                }
+            }
+            Support::Upper(hi_id) => {
+                if let (Some(vals), Ok(hi_t)) = (params.reals.get(&var.name), ctx.eval_expr(hi_id))
+                    && let Ok(hi_s) = hi_t.to_scalar(var.span)
+                    && let Ok(hi) = hi_s.as_f64(var.span)
+                    && let Some((k, &v)) = vals.iter().enumerate().find(|(_, v)| **v >= hi)
+                {
+                    let label = param_coord_label(&var.name, vals.len(), k);
+                    return format!(
+                        "parameter `{label}` violates declared upper support (value {v} >= {hi})"
+                    );
+                }
+            }
+            Support::Interval(lo_id, hi_id) => {
+                if let (Some(vals), Ok(lo_t), Ok(hi_t)) = (
+                    params.reals.get(&var.name),
+                    ctx.eval_expr(lo_id),
+                    ctx.eval_expr(hi_id),
+                ) && let (Ok(lo_s), Ok(hi_s)) =
+                    (lo_t.to_scalar(var.span), hi_t.to_scalar(var.span))
+                    && let (Ok(lo), Ok(hi)) = (lo_s.as_f64(var.span), hi_s.as_f64(var.span))
+                    && let Some((k, &v)) = vals
+                        .iter()
+                        .enumerate()
+                        .find(|(_, v)| **v <= lo || **v >= hi)
+                {
+                    let label = param_coord_label(&var.name, vals.len(), k);
+                    return format!(
+                        "parameter `{label}` violates declared interval support \
+                         (value {v} outside ({lo}, {hi}))"
+                    );
+                }
+            }
+            Support::Ordered(dim) => {
+                if let (Some(vals), Ok(k)) = (
+                    params.reals.get(&var.name),
+                    resolve_required_dim_len(model, dim, bound),
+                ) && k > 0
+                    && vals
+                        .chunks_exact(k)
+                        .any(|chunk| chunk.windows(2).any(|w| w[1] <= w[0]))
+                {
+                    return format!("parameter `{}` violates declared ordered support", var.name);
+                }
+            }
+            Support::Simplex(dim) => {
+                if let (Some(vals), Ok(k)) = (
+                    params.reals.get(&var.name),
+                    resolve_required_dim_len(model, dim, bound),
+                ) && k > 0
+                    && vals.chunks_exact(k).any(|chunk| {
+                        chunk.iter().any(|&v| v <= 0.0)
+                            || (chunk.iter().sum::<f64>() - 1.0).abs() > 1e-6
+                    })
+                {
+                    return format!("parameter `{}` violates declared simplex support", var.name);
+                }
+            }
+            Support::ZeroSum(dim) => {
+                if let (Some(vals), Ok(k)) = (
+                    params.reals.get(&var.name),
+                    resolve_required_dim_len(model, dim, bound),
+                ) && k > 0
+                    && vals
+                        .chunks_exact(k)
+                        .any(|chunk| chunk.iter().sum::<f64>().abs() > 1e-6)
+                {
+                    return format!(
+                        "parameter `{}` violates declared zero-sum support",
+                        var.name
+                    );
+                }
+            }
+            Support::UnitVector(dim) => {
+                if let (Some(vals), Ok(k)) = (
+                    params.reals.get(&var.name),
+                    resolve_required_dim_len(model, dim, bound),
+                ) && k > 0
+                    && vals.chunks_exact(k).any(|chunk| {
+                        let norm_sq: f64 = chunk.iter().map(|v| v * v).sum();
+                        (norm_sq - 1.0).abs() > 1e-6
+                    })
+                {
+                    return format!(
+                        "parameter `{}` violates declared unit-vector support",
+                        var.name
+                    );
+                }
+            }
+            Support::Spd(dim) => {
+                if let (Some(vals), Ok(k)) = (
+                    params.reals.get(&var.name),
+                    resolve_required_dim_len(model, dim, bound),
+                ) && k > 0
+                    && vals
+                        .chunks_exact(k * k)
+                        .any(|chunk| numenomics_ref::math::cholesky_lower(k, chunk).is_none())
+                {
+                    return format!("parameter `{}` violates declared SPD support", var.name);
+                }
+            }
+            Support::CholCorr(dim) => {
+                if let (Some(vals), Ok(k)) = (
+                    params.reals.get(&var.name),
+                    resolve_required_dim_len(model, dim, bound),
+                ) && k > 0
+                    && vals
+                        .chunks_exact(k * k)
+                        .any(|chunk| (0..k).any(|i| chunk[i * k + i] <= 0.0))
+                {
+                    return format!(
+                        "parameter `{}` violates declared chol_corr support",
+                        var.name
+                    );
+                }
+            }
+            Support::Finite(dim) => {
+                if let (Some(vals), Ok(k)) = (
+                    params.discrete.get(&var.name),
+                    resolve_required_dim_len(model, dim, bound),
+                ) && let Some((idx, &v)) = vals.iter().enumerate().find(|(_, v)| **v >= k)
+                {
+                    let label = param_coord_label(&var.name, vals.len(), idx);
+                    return format!(
+                        "parameter `{label}` violates declared finite support \
+                         (value {v} >= {k})"
+                    );
+                }
+            }
+        }
+    }
+    format!(
+        "draw violates declared parameter support: {}",
+        format_eval_outcome(outcome)
+    )
+}
+
+/// Validates every draw in `flat_draws` against the model's declared parameter supports using
+/// `numenomics_ref::EvalContext::check_supports`, guaranteeing PPC and PSIS-LOO enforce identical
+/// constrained-draw support semantics before thinning or evaluation.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn validate_flat_draws_supports(
+    model: &Model,
+    bound: &BoundData,
+    flat_draws: &[f64],
+    n_chains: usize,
+    n_draws: usize,
+    n_input_params: usize,
+    col_map: &[usize],
+) -> Result<(), String> {
+    let mut param_specs: Vec<(&VarDecl, &[usize])> = Vec::new();
+    let mut offset = 0usize;
+    for var in &model.vars {
+        if var.kind != VarKind::Param {
+            continue;
+        }
+        let mut len = 1usize;
+        for &did in &var.ty.dims {
+            let extent = resolve_required_dim_len(model, did, bound)?;
+            len = len.checked_mul(extent).ok_or_else(|| {
+                format!(
+                    "parameter coordinate count overflow for variable `{}`",
+                    var.name
+                )
+            })?;
+        }
+        let cols = col_map
+            .get(offset..offset + len)
+            .ok_or_else(|| format!("internal column map mismatch for `{}`", var.name))?;
+        offset += len;
+        param_specs.push((var, cols));
+    }
+
+    let ref_data = DataEnv {
+        dim_sizes: bound.dim_sizes.clone(),
+        reals: bound.reals.clone(),
+        ints: bound.ints.clone(),
+    };
+    let has_constrained_param = param_specs
+        .iter()
+        .any(|(var, _)| !matches!(var.ty.support, Support::Real));
+    let total_draws = n_chains * n_draws;
+    let check_limit = if has_constrained_param {
+        total_draws
+    } else {
+        total_draws.min(1)
+    };
+
+    for slot in 0..check_limit {
+        let c = slot / n_draws;
+        let d = slot % n_draws;
+        let row_start = slot * n_input_params;
+        let mut param_env = ParamEnv::new();
+
+        for &(var, cols) in &param_specs {
+            if matches!(var.ty.support, Support::Finite(_)) {
+                let mut states = Vec::with_capacity(cols.len());
+                for (k, &col) in cols.iter().enumerate() {
+                    let v = flat_draws[row_start + col];
+                    #[allow(clippy::cast_precision_loss)]
+                    let max_usize_f = usize::MAX as f64;
+                    if v < 0.0 || v.fract() != 0.0 || v >= max_usize_f {
+                        let label = param_coord_label(&var.name, cols.len(), k);
+                        return Err(format!(
+                            "parameter `{label}` violates declared finite support \
+                             (value {v}) in chain {c}, draw {d}"
+                        ));
+                    }
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    states.push(v as usize);
+                }
+                param_env.discrete.insert(var.name.clone(), states);
+            } else {
+                let mut vals = Vec::with_capacity(cols.len());
+                for &col in cols {
+                    vals.push(flat_draws[row_start + col]);
+                }
+                param_env.reals.insert(var.name.clone(), vals);
+            }
+        }
+
+        let mut ctx = EvalContext::build(model, &ref_data, &param_env).map_err(|outcome| {
+            format!(
+                "cannot evaluate model support constraints in chain {c}, draw {d}: {}",
+                format_eval_outcome(outcome)
+            )
+        })?;
+        if let Err(outcome) = ctx.check_supports() {
+            let detail = identify_support_violation(model, bound, &mut ctx, &param_env, outcome);
+            return Err(format!("{detail} in chain {c}, draw {d}"));
+        }
+    }
+
+    Ok(())
+}
+
 fn count_observed_terms(model: &Model, bound: &BoundData) -> usize {
     let mut total = 0usize;
     for factor in &model.factors {
@@ -2827,6 +3539,29 @@ fn build_ppc_payload(
     divergences: usize,
     seed: u64,
 ) -> PpcPayload {
+    build_ppc_payload_with_fit(model, bound, seed, |max_draws| {
+        build_in_memory_fit(
+            source,
+            model,
+            model_hash,
+            bound,
+            reconstructed,
+            orig_dim,
+            reduced_dim,
+            certificates_verified,
+            warmup,
+            divergences,
+            max_draws,
+        )
+    })
+}
+
+fn build_ppc_payload_with_fit(
+    model: &Model,
+    bound: &BoundData,
+    seed: u64,
+    make_fit: impl FnOnce(usize) -> Result<NumFit, String>,
+) -> PpcPayload {
     let has_dist_observed = model.factors.iter().any(|f| {
         matches!(
             f.kind,
@@ -2857,19 +3592,7 @@ fn build_ppc_payload(
         );
     }
 
-    let fit = match build_in_memory_fit(
-        source,
-        model,
-        model_hash,
-        bound,
-        reconstructed,
-        orig_dim,
-        reduced_dim,
-        certificates_verified,
-        warmup,
-        divergences,
-        MAX_PPC_DRAWS,
-    ) {
+    let fit = match make_fit(MAX_PPC_DRAWS) {
         Ok(fit) => fit,
         Err(reason) => return PpcPayload::unavailable(reason),
     };
@@ -2932,7 +3655,30 @@ fn build_loo_payload(
     warmup: usize,
     divergences: usize,
 ) -> LooPayload {
-    if reconstructed.len() < MIN_LOO_DRAWS_REQUIRED {
+    build_loo_payload_with_fit(model, bound, reconstructed.len(), |max_draws| {
+        build_in_memory_fit(
+            source,
+            model,
+            model_hash,
+            bound,
+            reconstructed,
+            orig_dim,
+            reduced_dim,
+            certificates_verified,
+            warmup,
+            divergences,
+            max_draws,
+        )
+    })
+}
+
+fn build_loo_payload_with_fit(
+    model: &Model,
+    bound: &BoundData,
+    total_draws: usize,
+    make_fit: impl FnOnce(usize) -> Result<NumFit, String>,
+) -> LooPayload {
+    if total_draws < MIN_LOO_DRAWS_REQUIRED {
         return LooPayload::unavailable(format!(
             "need at least {MIN_LOO_DRAWS_REQUIRED} posterior draws for PSIS-LOO"
         ));
@@ -2949,21 +3695,9 @@ fn build_loo_payload(
     }
     let loo_draw_budget =
         (MAX_LOO_CELLS / n_obs_est.max(1)).clamp(MIN_LOO_DRAWS_BUDGET, MAX_LOO_DRAWS);
-    let max_loo_draws = reconstructed.len().min(loo_draw_budget);
+    let max_loo_draws = total_draws.min(loo_draw_budget);
 
-    let fit = match build_in_memory_fit(
-        source,
-        model,
-        model_hash,
-        bound,
-        reconstructed,
-        orig_dim,
-        reduced_dim,
-        certificates_verified,
-        warmup,
-        divergences,
-        max_loo_draws,
-    ) {
+    let fit = match make_fit(max_loo_draws) {
         Ok(fit) => fit,
         Err(reason) => return LooPayload::unavailable(reason),
     };
@@ -5269,5 +6003,848 @@ model huge_mat[A, B]() {
         // 2 * 100_000_000 * 1 * 8 = 1.6 GiB > 1 GiB safe limit -> critical & not within_safe_bounds
         assert_eq!(est["within_safe_bounds"], false);
         assert_eq!(est["warning_tier"], "critical");
+    }
+
+    fn assert_json_floats_bit_equal(actual: &Value, expected: &Value, path: &str) {
+        match (actual, expected) {
+            (Value::Number(a), Value::Number(b)) => {
+                if let (Some(fa), Some(fb)) = (a.as_f64(), b.as_f64()) {
+                    assert_eq!(
+                        fa.to_bits(),
+                        fb.to_bits(),
+                        "float bit mismatch at {path}: {fa} vs {fb}"
+                    );
+                } else {
+                    assert_eq!(a, b, "number mismatch at {path}");
+                }
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                assert_eq!(a.len(), b.len(), "array length mismatch at {path}");
+                for (i, (va, vb)) in a.iter().zip(b.iter()).enumerate() {
+                    assert_json_floats_bit_equal(va, vb, &format!("{path}[{i}]"));
+                }
+            }
+            (Value::Object(a), Value::Object(b)) => {
+                assert_eq!(a.len(), b.len(), "object key count mismatch at {path}");
+                for (k, vb) in b {
+                    let va = a
+                        .get(k)
+                        .unwrap_or_else(|| panic!("missing key `{k}` at {path}"));
+                    assert_json_floats_bit_equal(va, vb, &format!("{path}.{k}"));
+                }
+            }
+            _ => assert_eq!(actual, expected, "value mismatch at {path}"),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wasm_ppl_compute_predictive_checks_matches_sample_num_bit_for_bit() {
+        let schools_data = r#"{
+            "dims": { "School": 8, "Obs": 8 },
+            "school": [0, 1, 2, 3, 4, 5, 6, 7],
+            "y": [28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0]
+        }"#;
+        let n_chains = 4usize;
+        let warmup = 60usize;
+        let draws = 80usize;
+        let seed = 42u64;
+
+        let multi = json(
+            &sample_num_json(
+                SCHOOLS_NUM,
+                schools_data,
+                Some("schools"),
+                n_chains,
+                warmup,
+                draws,
+                seed,
+                None,
+            )
+            .expect("multi-chain schools"),
+        );
+
+        let mut flat = Vec::new();
+        let mut metas: Vec<ChainFitMetadata> = Vec::new();
+        for c in 0..u32::try_from(n_chains).expect("u32") {
+            let mut chain_res = sample_num_chain_typed(
+                SCHOOLS_NUM,
+                schools_data,
+                Some("schools"),
+                c,
+                warmup,
+                draws,
+                seed,
+                None,
+            )
+            .expect("single worker chain");
+            metas.push(serde_json::from_str(chain_res.metadata_json_str()).expect("chain meta"));
+            flat.extend_from_slice(&chain_res.take_draws());
+        }
+        let combined_raw =
+            combine_chain_fits_json(&flat, &serde_json::to_string(&metas).expect("metas json"))
+                .expect("combine_chain_fits_json");
+
+        // 1. Direct combined fit JSON -> compute_predictive_checks_json must match sample_num bit-for-bit.
+        let pred = json(
+            &compute_predictive_checks_json(SCHOOLS_NUM, schools_data, &combined_raw, &flat, seed)
+                .expect("compute_predictive_checks_json"),
+        );
+        assert_eq!(pred["posterior_predictive"]["available"], true);
+        assert_eq!(pred["loo"]["available"], true);
+        assert_eq!(pred["loo"]["n_obs"], 8);
+        assert_json_floats_bit_equal(
+            &pred["posterior_predictive"],
+            &multi["ppc"],
+            "schools.posterior_predictive",
+        );
+        assert_json_floats_bit_equal(&pred["loo"], &multi["loo"], "schools.loo");
+
+        // 2. Reversed column permutation + minimal `{ n_chains, n_draws, param_names }` schema
+        //    must still map cleanly by exact parameter name and match bit-for-bit.
+        let combined_v = json(&combined_raw);
+        let orig_names: Vec<String> = combined_v["param_names"]
+            .as_array()
+            .expect("param_names")
+            .iter()
+            .map(|v| v.as_str().expect("str").to_owned())
+            .collect();
+        let n_params = orig_names.len();
+        let reversed_names: Vec<String> = orig_names.iter().rev().cloned().collect();
+        let total_draws = n_chains * draws;
+        let mut reversed_flat = Vec::with_capacity(flat.len());
+        for row in 0..total_draws {
+            let base = row * n_params;
+            for col in (0..n_params).rev() {
+                reversed_flat.push(flat[base + col]);
+            }
+        }
+        let alias_fit_json = serde_json::json!({
+            "n_chains": n_chains,
+            "n_draws": draws,
+            "param_names": reversed_names,
+        })
+        .to_string();
+        let pred_reordered = json(
+            &compute_predictive_checks_json(
+                SCHOOLS_NUM,
+                schools_data,
+                &alias_fit_json,
+                &reversed_flat,
+                seed,
+            )
+            .expect("compute_predictive_checks_json with permuted params"),
+        );
+        assert_json_floats_bit_equal(
+            &pred_reordered["posterior_predictive"],
+            &multi["ppc"],
+            "schools_permuted.posterior_predictive",
+        );
+        assert_json_floats_bit_equal(
+            &pred_reordered["loo"],
+            &multi["loo"],
+            "schools_permuted.loo",
+        );
+
+        // 3. Multivariate hierarchical regression (`RADON_NUM`, Pass 4 mv elimination + deterministic `l_cov`).
+        let radon_data = r#"{
+            "dims": { "Group": 6, "K": 2, "Obs": 18 },
+            "X": [
+                1.0, -1.2, 1.0,  0.1, 1.0,  1.1,
+                1.0, -0.9, 1.0,  0.2, 1.0,  1.4,
+                1.0, -1.4, 1.0, -0.1, 1.0,  0.9,
+                1.0, -0.7, 1.0,  0.3, 1.0,  1.3,
+                1.0, -1.1, 1.0,  0.0, 1.0,  1.2,
+                1.0, -1.0, 1.0,  0.4, 1.0,  1.5
+            ],
+            "group": [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5],
+            "y": [
+                2.95, 1.65, 0.78,
+                1.61, 1.16, 0.45,
+                3.21, 1.66, 0.56,
+                1.14, 0.84, 0.34,
+                3.04, 2.02, 1.19,
+                2.05, 1.31, 0.55
+            ]
+        }"#;
+        let radon_multi = json(
+            &sample_num_json(
+                RADON_NUM,
+                radon_data,
+                Some("varying_slopes"),
+                2,
+                40,
+                50,
+                99,
+                None,
+            )
+            .expect("multi radon"),
+        );
+        let mut radon_flat = Vec::new();
+        let mut radon_metas: Vec<ChainFitMetadata> = Vec::new();
+        for c in 0..2u32 {
+            let mut ch = sample_num_chain_typed(
+                RADON_NUM,
+                radon_data,
+                Some("varying_slopes"),
+                c,
+                40,
+                50,
+                99,
+                None,
+            )
+            .expect("radon worker chain");
+            radon_metas.push(serde_json::from_str(ch.metadata_json_str()).expect("meta"));
+            radon_flat.extend_from_slice(&ch.take_draws());
+        }
+        let radon_combined = combine_chain_fits_json(
+            &radon_flat,
+            &serde_json::to_string(&radon_metas).expect("radon metas"),
+        )
+        .expect("combine radon");
+        let radon_pred = json(
+            &compute_predictive_checks_json(
+                RADON_NUM,
+                radon_data,
+                &radon_combined,
+                &radon_flat,
+                99,
+            )
+            .expect("radon predictive checks"),
+        );
+        assert_eq!(radon_pred["posterior_predictive"]["available"], true);
+        assert_eq!(radon_pred["loo"]["available"], true);
+        assert_eq!(radon_pred["loo"]["n_obs"], 18);
+        assert_json_floats_bit_equal(
+            &radon_pred["posterior_predictive"],
+            &radon_multi["ppc"],
+            "radon.posterior_predictive",
+        );
+        assert_json_floats_bit_equal(&radon_pred["loo"], &radon_multi["loo"], "radon.loo");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wasm_ppl_compute_predictive_checks_strict_validation() {
+        let model_src = r"
+model linreg[Obs](x: real[Obs], y: real[Obs]) {
+    a ~ normal(0, 5)
+    b ~ normal(0, 5)
+    sigma: positive ~ exponential(1)
+    plate i in Obs {
+        observe y[i] ~ normal(a + b * x[i], sigma)
+    }
+}
+";
+        let data_json = r#"{
+            "dims": { "Obs": 4 },
+            "x": [-1.0, 0.0, 1.0, 2.0],
+            "y": [0.1, 1.2, 2.1, 2.9]
+        }"#;
+        let valid_draws = vec![
+            1.0, 1.0, 0.5, // c0 d0
+            1.1, 0.9, 0.6, // c0 d1
+            0.9, 1.1, 0.4, // c1 d0
+            1.0, 1.0, 0.5, // c1 d1
+        ];
+        let valid_fit = serde_json::json!({
+            "n_chains": 2,
+            "n_draws": 2,
+            "param_names": ["a", "b", "sigma"],
+        })
+        .to_string();
+
+        // Sanity: valid minimal input succeeds.
+        let ok = json(
+            &compute_predictive_checks_json(model_src, data_json, &valid_fit, &valid_draws, 7)
+                .expect("valid predictive checks"),
+        );
+        assert_eq!(ok["posterior_predictive"]["available"], true);
+        assert_eq!(ok["loo"]["available"], true);
+
+        // 1. Invalid JSON.
+        assert!(
+            compute_predictive_checks_json(model_src, data_json, "{bad", &valid_draws, 7)
+                .unwrap_err()
+                .contains("invalid fit metadata JSON")
+        );
+
+        // 2. n_chains == 0 and n_draws == 0.
+        let zero_chains = serde_json::json!({
+            "n_chains": 0, "n_draws": 2, "param_names": ["a", "b", "sigma"]
+        })
+        .to_string();
+        assert!(
+            compute_predictive_checks_json(model_src, data_json, &zero_chains, &[], 7)
+                .unwrap_err()
+                .contains("n_chains")
+        );
+        let zero_draws = serde_json::json!({
+            "n_chains": 2, "n_draws": 0, "param_names": ["a", "b", "sigma"]
+        })
+        .to_string();
+        assert!(
+            compute_predictive_checks_json(model_src, data_json, &zero_draws, &[], 7)
+                .unwrap_err()
+                .contains("n_draws")
+        );
+
+        // 3. Empty param_names.
+        let empty_params = serde_json::json!({
+            "n_chains": 2, "n_draws": 2, "param_names": []
+        })
+        .to_string();
+        assert!(
+            compute_predictive_checks_json(model_src, data_json, &empty_params, &[], 7)
+                .unwrap_err()
+                .contains("param_names must be non-empty")
+        );
+
+        // 4. Overflow & memory cap bounds rejected before allocation.
+        let overflow_fit = serde_json::json!({
+            "n_chains": usize::MAX, "n_draws": 2, "param_names": ["a", "b", "sigma"]
+        })
+        .to_string();
+        let ov_err = compute_predictive_checks_json(model_src, data_json, &overflow_fit, &[], 7)
+            .unwrap_err();
+        assert!(
+            ov_err.contains("overflow") || ov_err.contains("safe WASM linear-memory limit"),
+            "unexpected overflow error: {ov_err}"
+        );
+        let huge_fit = serde_json::json!({
+            "n_chains": 1000, "n_draws": 200_000_000usize, "param_names": ["a", "b", "sigma"]
+        })
+        .to_string();
+        assert!(
+            compute_predictive_checks_json(model_src, data_json, &huge_fit, &[], 7)
+                .unwrap_err()
+                .contains("safe WASM linear-memory limit")
+        );
+
+        // 5. Length mismatch (too short and too long).
+        assert!(
+            compute_predictive_checks_json(
+                model_src,
+                data_json,
+                &valid_fit,
+                &valid_draws[..valid_draws.len() - 1],
+                7,
+            )
+            .unwrap_err()
+            .contains("length mismatch")
+        );
+        let mut too_long = valid_draws.clone();
+        too_long.push(0.0);
+        assert!(
+            compute_predictive_checks_json(model_src, data_json, &valid_fit, &too_long, 7)
+                .unwrap_err()
+                .contains("length mismatch")
+        );
+
+        // 6. NaN, +Inf, -Inf rejected with clear context.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad_draws = valid_draws.clone();
+            bad_draws[4] = bad; // chain 0, draw 1, param `b`
+            let err =
+                compute_predictive_checks_json(model_src, data_json, &valid_fit, &bad_draws, 7)
+                    .unwrap_err();
+            assert!(
+                err.contains("non-finite draw value") && err.contains("`b`"),
+                "unexpected non-finite error for {bad}: {err}"
+            );
+        }
+
+        // 7. Duplicate, missing, and unknown parameter names.
+        let dup_fit = serde_json::json!({
+            "n_chains": 2, "n_draws": 2, "param_names": ["a", "a", "sigma"]
+        })
+        .to_string();
+        assert!(
+            compute_predictive_checks_json(model_src, data_json, &dup_fit, &valid_draws, 7)
+                .unwrap_err()
+                .contains("duplicate parameter name `a`")
+        );
+
+        let missing_fit = serde_json::json!({
+            "n_chains": 2, "n_draws": 2, "param_names": ["a", "b"]
+        })
+        .to_string();
+        assert!(
+            compute_predictive_checks_json(model_src, data_json, &missing_fit, &[1.0; 8], 7,)
+                .unwrap_err()
+                .contains("missing required parameter `sigma`")
+        );
+
+        let unknown_fit = serde_json::json!({
+            "n_chains": 2, "n_draws": 2, "param_names": ["a", "b", "sigma", "ghost"]
+        })
+        .to_string();
+        assert!(
+            compute_predictive_checks_json(model_src, data_json, &unknown_fit, &[1.0; 16], 7,)
+                .unwrap_err()
+                .contains("unknown parameter `ghost`")
+        );
+
+        // 8. Mismatched model_hash rejected cleanly.
+        let wrong_hash = serde_json::json!({
+            "model_hash": "0000000000000000",
+            "n_chains": 2,
+            "n_draws": 2,
+            "param_names": ["a", "b", "sigma"],
+        })
+        .to_string();
+        assert!(
+            compute_predictive_checks_json(model_src, data_json, &wrong_hash, &valid_draws, 7)
+                .unwrap_err()
+                .contains("model_hash")
+        );
+
+        // 9. Prior-only model returns graceful unavailable payloads (matching sample_num).
+        let prior_only = "model prior_only() { mu ~ normal(0, 1) }";
+        let prior_fit = serde_json::json!({
+            "n_chains": 2, "n_draws": 4, "param_names": ["mu"]
+        })
+        .to_string();
+        let prior_resp = json(
+            &compute_predictive_checks_json(prior_only, "{}", &prior_fit, &[0.1; 8], 7)
+                .expect("prior-only predictive checks"),
+        );
+        assert_eq!(prior_resp["posterior_predictive"]["available"], false);
+        assert_eq!(prior_resp["loo"]["available"], false);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wasm_ppl_real_max_treedepth_hits_propagation_and_combine_summation() {
+        // 1. Configure `max_tree_depth = 1` on a real hierarchical model so NUTS transitions
+        //    deterministically hit the treedepth cap and propagate through `sample_num_chain`
+        //    -> `combine_chain_fits_json`.
+        let schools_data = r#"{
+            "dims": { "School": 8, "Obs": 8 },
+            "school": [0, 1, 2, 3, 4, 5, 6, 7],
+            "y": [28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0]
+        }"#;
+        let shallow_cfg = NutsConfig {
+            max_tree_depth: 1,
+            ..NutsConfig::default()
+        };
+        let n_chains = 3u32;
+        let draws = 25usize;
+        let mut flat = Vec::new();
+        let mut metas: Vec<ChainFitMetadata> = Vec::new();
+        let mut expected_hits = 0usize;
+
+        for c in 0..n_chains {
+            let mut ch = sample_num_chain_typed_with_nuts_config(
+                SCHOOLS_NUM,
+                schools_data,
+                Some("schools"),
+                c,
+                30,
+                draws,
+                123,
+                None,
+                &shallow_cfg,
+            )
+            .expect("shallow treedepth chain");
+            let meta: ChainFitMetadata =
+                serde_json::from_str(ch.metadata_json_str()).expect("chain meta");
+            assert!(
+                meta.diagnostics.max_treedepth_hits > 0,
+                "expected chain {c} with max_tree_depth=1 to hit max treedepth, got 0"
+            );
+            assert!(
+                meta.diagnostics.max_treedepth_hits <= draws,
+                "max_treedepth_hits ({}) exceeded draws ({draws})",
+                meta.diagnostics.max_treedepth_hits
+            );
+            expected_hits += meta.diagnostics.max_treedepth_hits;
+            metas.push(meta);
+            flat.extend_from_slice(&ch.take_draws());
+        }
+
+        let combined = json(
+            &combine_chain_fits_json(&flat, &serde_json::to_string(&metas).expect("metas json"))
+                .expect("combine shallow chains"),
+        );
+        assert_eq!(
+            combined["max_treedepth_hits"].as_u64(),
+            Some(expected_hits as u64),
+            "combined max_treedepth_hits must equal sum of per-chain hits"
+        );
+        assert!(expected_hits > 0);
+        for c in 0..usize::try_from(n_chains).expect("usize") {
+            assert_eq!(
+                combined["per_chain"][c]["max_treedepth_hits"].as_u64(),
+                Some(metas[c].diagnostics.max_treedepth_hits as u64)
+            );
+        }
+
+        // 2. Arbitrary per-chain `max_treedepth_hits` summation and checked overflow in combine.
+        let make_meta = |chain_index: u32, hits: usize, divs: usize| ChainFitMetadata {
+            model_name: "m".to_owned(),
+            sampler: "nuts".to_owned(),
+            model_hash: "abc".to_owned(),
+            orig_dim: 1,
+            reduced_dim: 1,
+            total_params: 1,
+            certificates_verified: 0,
+            fp_stabilizations: 0,
+            hmm_marginals: 0,
+            mv_eliminations: 0,
+            chain_index,
+            warmup: Some(10),
+            n_draws: 2,
+            n_params: 1,
+            seed: 42,
+            param_names: vec!["x".to_owned()],
+            diagnostics: ChainWorkerDiagnostics {
+                chain_index,
+                divergences: divs,
+                max_treedepth_hits: hits,
+                n_evals: 50,
+                wall_ms: Some(1.0),
+                step_size: Some(0.5),
+                e_bfmi: Some(0.9),
+            },
+        };
+
+        let arb_metas = vec![make_meta(0, 7, 1), make_meta(1, 13, 2), make_meta(2, 5, 0)];
+        let arb_combined = json(
+            &combine_chain_fits_json(
+                &[0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+                &serde_json::to_string(&arb_metas).expect("arb metas"),
+            )
+            .expect("combine arbitrary hits"),
+        );
+        assert_eq!(arb_combined["max_treedepth_hits"], 25);
+        assert_eq!(arb_combined["divergences"], 3);
+
+        let overflow_hits = vec![make_meta(0, usize::MAX, 0), make_meta(1, 1, 0)];
+        let ov_hits_err = combine_chain_fits_json(
+            &[0.1, 0.2, 0.3, 0.4],
+            &serde_json::to_string(&overflow_hits).expect("overflow hits"),
+        )
+        .unwrap_err();
+        assert!(
+            ov_hits_err.contains("max_treedepth_hits overflow"),
+            "expected max_treedepth_hits overflow error, got: {ov_hits_err}"
+        );
+
+        let overflow_divs = vec![make_meta(0, 0, usize::MAX), make_meta(1, 0, 1)];
+        let ov_divs_err = combine_chain_fits_json(
+            &[0.1, 0.2, 0.3, 0.4],
+            &serde_json::to_string(&overflow_divs).expect("overflow divs"),
+        )
+        .unwrap_err();
+        assert!(
+            ov_divs_err.contains("divergences overflow"),
+            "expected divergences overflow error, got: {ov_divs_err}"
+        );
+    }
+
+    #[test]
+    fn wasm_ppl_evenly_strided_indices_large_len_u128_no_overflow() {
+        // On 32-bit wasm32, `i * (len - 1)` overflows `u32::MAX` (`4_294_967_295`) when
+        // `len = 15_000_000` and `target = 400` (`399 * 14_999_999 = 5_984_999_601`).
+        let len = 15_000_000usize;
+        let target = 400usize;
+        let indices = evenly_strided_indices(len, target);
+        assert_eq!(indices.len(), target);
+        assert_eq!(indices[0], 0);
+        assert_eq!(indices[target - 1], len - 1);
+        for (i, &got) in indices.iter().enumerate() {
+            let expected =
+                usize::try_from(((i as u128) * ((len - 1) as u128)) / ((target - 1) as u128))
+                    .expect("fits in usize");
+            assert_eq!(got, expected, "mismatch at index {i}");
+        }
+        assert!(
+            indices.windows(2).all(|w| w[0] < w[1]),
+            "strided indices must be strictly monotonically increasing"
+        );
+
+        // Also check max 1 GiB draw count (`134_217_728` draws, `target = 400`).
+        let huge_len = SAFE_MAX_DRAW_BUFFER_BYTES / core::mem::size_of::<f64>();
+        assert_eq!(strided_index(0, huge_len, target), 0);
+        assert_eq!(strided_index(target - 1, huge_len, target), huge_len - 1);
+    }
+
+    #[test]
+    fn wasm_ppl_cascade_and_mams_treedepth_diagnostics() {
+        let clean_src = r"
+model clean_gauss() {
+    x ~ normal(0, 1)
+    y ~ normal(0, 1)
+}
+";
+        // MAMS legitimately reports 0 treedepth hits.
+        let mams_ch = sample_num_chain_typed(clean_src, "{}", None, 0, 30, 30, 7, Some("mams"))
+            .expect("mams chain");
+        let mams_meta: ChainFitMetadata =
+            serde_json::from_str(mams_ch.metadata_json_str()).expect("mams meta");
+        assert_eq!(mams_meta.diagnostics.max_treedepth_hits, 0);
+
+        // Clean Cascade run reports 0 treedepth hits and propagates cleanly through combine.
+        let mut clean_flat = Vec::new();
+        let mut clean_metas = Vec::new();
+        for c in 0..2u32 {
+            let mut ch =
+                sample_num_chain_typed(clean_src, "{}", None, c, 30, 30, 11, Some("cascade"))
+                    .expect("clean cascade chain");
+            clean_metas.push(
+                serde_json::from_str::<ChainFitMetadata>(ch.metadata_json_str())
+                    .expect("cascade meta"),
+            );
+            clean_flat.extend_from_slice(&ch.take_draws());
+        }
+        assert_eq!(clean_metas[0].diagnostics.max_treedepth_hits, 0);
+        assert_eq!(clean_metas[1].diagnostics.max_treedepth_hits, 0);
+        let clean_combined = json(
+            &combine_chain_fits_json(
+                &clean_flat,
+                &serde_json::to_string(&clean_metas).expect("metas json"),
+            )
+            .expect("combine clean cascade"),
+        );
+        assert_eq!(clean_combined["max_treedepth_hits"], 0);
+
+        // Thin rotationally-symmetric 2D ring (radius R=100, radial thickness sigma=0.005):
+        // global covariance is isotropic so neither affine whitening nor quadratic-shear/funnel
+        // transport can straighten the ring, and half-circumference (pi*R ≈ 314) far exceeds
+        // a 2^10-step orbit at radial step size ~0.005, guaranteeing Adaptive-WALNUTS hits
+        // `max_tree_depth` and propagates `CascadeDiagnostics.n_max_treedepth` into
+        // `ChainWorkerDiagnostics.max_treedepth_hits`.
+        let ring_src = r"
+model thin_ring(z: real) {
+    x ~ normal(0.0, 200.0)
+    y ~ normal(0.0, 200.0)
+    observe z ~ normal(sqrt(x * x + y * y + 1e-6) - 100.0, 0.005)
+}
+";
+        let ring_data = r#"{ "z": 0.0 }"#;
+        let mut ring_flat = Vec::new();
+        let mut ring_metas = Vec::new();
+        let mut expected_hits = 0usize;
+        for c in 0..2u32 {
+            let mut ch =
+                sample_num_chain_typed(ring_src, ring_data, None, c, 0, 10, 19, Some("cascade"))
+                    .expect("ring cascade chain");
+            let meta: ChainFitMetadata =
+                serde_json::from_str(ch.metadata_json_str()).expect("ring meta");
+            assert_eq!(meta.reduced_dim, 2);
+            assert_eq!(meta.certificates_verified, 0);
+            expected_hits += meta.diagnostics.max_treedepth_hits;
+            ring_metas.push(meta);
+            ring_flat.extend_from_slice(&ch.take_draws());
+        }
+        assert!(
+            expected_hits > 0,
+            "expected Cascade on thin_ring to propagate real max_treedepth_hits > 0; metas={ring_metas:?}"
+        );
+        let ring_combined = json(
+            &combine_chain_fits_json(
+                &ring_flat,
+                &serde_json::to_string(&ring_metas).expect("ring metas json"),
+            )
+            .expect("combine ring cascade"),
+        );
+        assert_eq!(
+            ring_combined["max_treedepth_hits"].as_u64(),
+            Some(expected_hits as u64)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wasm_ppl_compute_predictive_checks_rejects_constrained_support_violations() {
+        // 1. Positive parameter used as Normal mean: PPC alone would happily evaluate
+        //    `normal(-2.5, 1.0)`, whereas LOO rejects it via `check_supports()`.
+        //    `compute_predictive_checks_json` must reject it up front with chain/draw/param context.
+        let pos_mean_src = r"
+model pos_mean[Obs](y: real[Obs]) {
+    mu: positive ~ half_normal(5.0)
+    plate i in Obs {
+        observe y[i] ~ normal(mu, 1.0)
+    }
+}
+";
+        let pos_mean_data = r#"{ "dims": { "Obs": 4 }, "y": [1.1, 1.5, 0.9, 1.3] }"#;
+        let fit_2x4 = serde_json::json!({
+            "n_chains": 2,
+            "n_draws": 4,
+            "param_names": ["mu"],
+        })
+        .to_string();
+
+        // Valid positive draws succeed.
+        let ok = json(
+            &compute_predictive_checks_json(
+                pos_mean_src,
+                pos_mean_data,
+                &fit_2x4,
+                &[1.0, 1.2, 1.1, 1.3, 0.9, 1.4, 1.0, 1.2],
+                42,
+            )
+            .expect("valid positive draws"),
+        );
+        assert_eq!(ok["posterior_predictive"]["available"], true);
+        assert_eq!(ok["loo"]["available"], true);
+
+        // Negative draw at chain 1, draw 2 (slot 6) is rejected cleanly.
+        let bad_neg = [1.0, 1.2, 1.1, 1.3, 0.9, 1.4, -2.5, 1.2];
+        let neg_err =
+            compute_predictive_checks_json(pos_mean_src, pos_mean_data, &fit_2x4, &bad_neg, 42)
+                .unwrap_err();
+        assert!(
+            neg_err.contains("`mu`") && neg_err.contains("chain 1") && neg_err.contains("draw 2"),
+            "expected error identifying `mu`, chain 1, draw 2; got: {neg_err}"
+        );
+
+        // Zero draw for strictly positive scale is also rejected.
+        let bad_zero = [1.0, 0.0, 1.1, 1.3, 0.9, 1.4, 1.0, 1.2];
+        let zero_err =
+            compute_predictive_checks_json(pos_mean_src, pos_mean_data, &fit_2x4, &bad_zero, 42)
+                .unwrap_err();
+        assert!(
+            zero_err.contains("`mu`")
+                && zero_err.contains("chain 0")
+                && zero_err.contains("draw 1"),
+            "expected error identifying `mu`, chain 0, draw 1; got: {zero_err}"
+        );
+
+        // 2. Violation at an un-thinned draw index (when total_draws > MAX_PPC_DRAWS = 200)
+        //    must still be caught because support validation runs across ALL draws before thinning.
+        let n_chains = 1usize;
+        let n_draws = 250usize;
+        let mut many_draws = vec![1.2_f64; n_chains * n_draws];
+        // Pick an index strictly NOT in `evenly_strided_indices(250, 200)`.
+        let thinned = evenly_strided_indices(n_draws, MAX_PPC_DRAWS);
+        let skipped_idx = (0..n_draws)
+            .find(|idx| !thinned.contains(idx))
+            .expect("must have at least one skipped draw when 250 > 200");
+        many_draws[skipped_idx] = -0.5;
+        let many_draws_fit = serde_json::json!({
+            "n_chains": n_chains,
+            "n_draws": n_draws,
+            "param_names": ["mu"],
+        })
+        .to_string();
+        let skipped_err = compute_predictive_checks_json(
+            pos_mean_src,
+            pos_mean_data,
+            &many_draws_fit,
+            &many_draws,
+            42,
+        )
+        .unwrap_err();
+        assert!(
+            skipped_err.contains("`mu`") && skipped_err.contains(&format!("draw {skipped_idx}")),
+            "expected violation at skipped draw {skipped_idx} to be caught before thinning; got: {skipped_err}"
+        );
+
+        // 3. Simplex and finite discrete support violations are also rejected cleanly.
+        let simplex_src = r"
+model simplex_obs[K = 2](y: real[K]) {
+    p: simplex[K] ~ dirichlet(ones(K))
+    plate k in K {
+        observe y[k] ~ normal(p[k], 1.0)
+    }
+}
+";
+        let simplex_data = r#"{ "y": [0.4, 0.6] }"#;
+        let simplex_fit = serde_json::json!({
+            "n_chains": 1,
+            "n_draws": 4,
+            "param_names": ["p[0]", "p[1]"],
+        })
+        .to_string();
+        let bad_simplex = [0.4, 0.6, 0.5, 0.5, 0.8, 0.7, 0.3, 0.7]; // draw 2 sums to 1.5
+        let simplex_err = compute_predictive_checks_json(
+            simplex_src,
+            simplex_data,
+            &simplex_fit,
+            &bad_simplex,
+            7,
+        )
+        .unwrap_err();
+        assert!(
+            simplex_err.contains("`p`") && simplex_err.contains("draw 2"),
+            "expected simplex violation on `p` draw 2; got: {simplex_err}"
+        );
+
+        let finite_src = r"
+model finite_obs[S = 2, Obs](y: real[Obs]) {
+    pi: simplex[S] ~ dirichlet(ones(S))
+    z: finite[S] ~ categorical(pi)
+    plate i in Obs {
+        observe y[i] ~ normal(0.0, 1.0)
+    }
+}
+";
+        let finite_data = r#"{ "dims": { "Obs": 2 }, "y": [0.1, -0.1] }"#;
+        let finite_fit = serde_json::json!({
+            "n_chains": 1,
+            "n_draws": 4,
+            "param_names": ["pi[0]", "pi[1]", "z"],
+        })
+        .to_string();
+        let bad_finite = [
+            0.5, 0.5, 0.0, // draw 0
+            0.5, 0.5, 1.0, // draw 1
+            0.5, 0.5, -1.0, // draw 2 (invalid finite state)
+            0.5, 0.5, 0.0, // draw 3
+        ];
+        let finite_err =
+            compute_predictive_checks_json(finite_src, finite_data, &finite_fit, &bad_finite, 7)
+                .unwrap_err();
+        assert!(
+            finite_err.contains("`z`") && finite_err.contains("draw 2"),
+            "expected finite support violation on `z` draw 2; got: {finite_err}"
+        );
+    }
+
+    #[test]
+    fn wasm_ppl_compute_predictive_checks_identifies_second_invalid_spd_param() {
+        let two_spd_src = r"
+dist spd_prior() |m| {
+    return 0.0 * sum(m)
+}
+
+model two_spd[K = 2](y: real[K]) {
+    sigma1: spd[K] ~ spd_prior()
+    sigma2: spd[K] ~ spd_prior()
+    observe y ~ mv_normal(zeros(K), sigma1)
+}
+";
+        let two_spd_data = r#"{ "y": [0.2, -0.3] }"#;
+        let fit_json = serde_json::json!({
+            "n_chains": 1,
+            "n_draws": 4,
+            "param_names": [
+                "sigma1[0]", "sigma1[1]", "sigma1[2]", "sigma1[3]",
+                "sigma2[0]", "sigma2[1]", "sigma2[2]", "sigma2[3]",
+            ],
+        })
+        .to_string();
+
+        // Draw 0, 1, 3: both sigma1 and sigma2 are valid I_2.
+        // Draw 2: sigma1 is valid I_2, sigma2 is non-PD [[1, 2], [2, 1]].
+        let draws: Vec<f64> = [
+            [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 1.0, 2.0, 0.5, 0.5, 2.0],
+            [1.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 1.0], // sigma2 non-PD
+            [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0],
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        let err = compute_predictive_checks_json(two_spd_src, two_spd_data, &fit_json, &draws, 7)
+            .unwrap_err();
+        assert!(
+            err.contains("`sigma2`") && !err.contains("`sigma1`") && err.contains("draw 2"),
+            "expected SPD violation to name `sigma2` (not `sigma1`) at draw 2; got: {err}"
+        );
     }
 }

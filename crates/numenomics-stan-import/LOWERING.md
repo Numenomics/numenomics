@@ -290,9 +290,35 @@ be defined for every draw: NaN violates every constraint, so
 
 ## 9. Generated quantities
 
-They cannot change the posterior. Each one becomes `emit name = expr`. If it has
-no `.num` form (`*_rng`, `log_lik` density loops, user-defined functions), it is
-omitted with a warning that names it.
+They cannot change the posterior. Declarative `generated quantities` are lifted
+cleanly onto top-level `.num` `emit name = expr` declarations:
+
+- **Derived deterministic quantities & summaries**: scalar, vector, and matrix
+  expressions (e.g. `real diff = mu[1] - mu[2];`, `vector[N] y_hat = X * beta;`,
+  `corr_matrix[D] Omega = multiply_lower_tri_self_transpose(L_Omega);`).
+- **Pointwise `log_lik` loops**: `for (n in 1:N) log_lik[n] = d_lpdf(y[n] | ...);`
+  and `d_lpmf(y[n] | ...)` across supported continuous, discrete, GLM, and
+  multivariate families lift elementwise to vectorized `.num` `emit` expressions
+  (or `scan_all` when indexing requires it) without introducing unnecessary
+  `seq` dimensions.
+- **Declarative `*_rng` posterior predictive quantities**: built-in Stan
+  `<dist>_rng(...)` calls inside `generated quantities` (including vectorized
+  forms and `for (n in 1:N) y_rep[n] = d_rng(...);`) lift onto `.num`'s
+  Philox-keyed `emit ... = <family>_rng(...)` (vectorized directly for
+  scalar-event families and via step-independent `scan_all` for non-vectorized
+  or parameter-free draws; 1-based categorical/ordered draws add `+ 1` to match
+  Stan).
+- **Block-scope isolation**: `model {}` local variables are pruned before
+  lowering `generated quantities`, and any `model {}` binding sharing a name
+  with a `generated quantities` `emit` is disambiguated so `.num` never
+  collides.
+- **Fail-closed boundaries**: stateful imperative loops (`while`, mutable
+  cross-iteration accumulators outside supported recurrences, parameter-dependent
+  `if`), impure/custom user-defined `_rng` functions, unsupported `*_lpdf`/
+  `*_lpmf` families, and reuse of a random `*_rng` generated quantity across
+  multiple `emit`s (which would silently decouple draws) are omitted with an
+  explicit warning naming the quantity and reason; the posterior and all other
+  `emit`s remain intact.
 
 ## 10. Always `Unsupported`
 

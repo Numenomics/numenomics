@@ -15,6 +15,7 @@ mod pass4_multi_obs_audit;
 mod pass5_hygiene_end_to_end;
 mod posterior_sbc;
 mod prior_sbc;
+mod rng_53_and_ppc;
 mod sampling_and_effects;
 mod sbc_certified_passes;
 mod seq_posterior_sbc;
