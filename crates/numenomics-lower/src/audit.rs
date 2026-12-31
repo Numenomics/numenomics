@@ -44,7 +44,9 @@
 
 use crate::any_reachable;
 use crate::effects::operands;
-use numenomics_cert::{AssumedEntry, ProvenRewriteEntry, UnverifiedEntry, VerificationReceipt};
+use numenomics_cert::{
+    AssumedEntry, CertWitness, ProvenRewriteEntry, UnverifiedEntry, VerificationReceipt,
+};
 use numenomics_model::{
     Atom, BijectorKind, DimId, EmitDecl, Evidence, ExprId, ExprKind, FactorKind, Literal, Model,
     ODE_RK45_LOTKA_VOLTERRA, Outcome, Posterior as _, Size, Stage, Support, Ty, VarDecl, VarId,
@@ -302,6 +304,15 @@ pub fn replay_plan_certificates(
                     "pass {} rewrite `{}` marked Assumed",
                     step.pass, cert.rule_id
                 ),
+            });
+        }
+        if let CertWitness::NonGaussianConjugate(w) = &cert.witness
+            && let Some(note) = w.trusted_composition_note()
+        {
+            assumed.push(AssumedEntry {
+                key: format!("{}:{target}:trusted_composition", cert.rule_id),
+                by: "numenomics-passes/conjugate".to_owned(),
+                reason: note.to_owned(),
             });
         }
         replayed.push(VerifiedCertificate {

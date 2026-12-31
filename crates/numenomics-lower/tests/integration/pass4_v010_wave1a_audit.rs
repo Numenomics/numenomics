@@ -14,7 +14,8 @@
 use numenomics_cert::{
     RULE_CONJUGATE_BETA_BINOMIAL, RULE_CONJUGATE_DIRICHLET_MULTINOMIAL,
     RULE_CONJUGATE_GAMMA_POISSON, RULE_DYNAMIC_BLOCK_MARGINAL, THEOREM_CONJUGATE_BETA_BINOMIAL,
-    THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL, THEOREM_CONJUGATE_GAMMA_POISSON,
+    THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED, THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL,
+    THEOREM_CONJUGATE_GAMMA_POISSON,
 };
 use numenomics_lower::{SampleConfig, audit_plan, sample_posterior};
 use numenomics_model::{Outcome, Posterior};
@@ -234,8 +235,12 @@ fn wave1a_all_four_targets_pass_exact_bayes_identity_audit_plan() {
         rep_bb.passed,
         "v09_efron_morris_baseball audit_plan failed: {rep_bb:#?}"
     );
+    assert!(
+        rep_bb.receipt.assumed.is_empty(),
+        "1-obs-per-latent Beta-Binomial must have zero trusted composition assumptions"
+    );
 
-    // 2. Gamma-Poisson with exposure (`e_i >= 0`, including `e_0 = 0, y_0 = 0`)
+    // 2. Gamma-Poisson with exposure (`e_i > 0`)
     let m_gp = compile_source(GAMMA_POISSON_EXPOSURE_NUM, &reg, None).unwrap();
     let p_gp = compile_plan(&m_gp, CompileOptions::default()).unwrap();
     assert_eq!(p_gp.conjugate_eliminations.len(), 1);
@@ -251,6 +256,10 @@ fn wave1a_all_four_targets_pass_exact_bayes_identity_audit_plan() {
     assert!(
         rep_gp.passed,
         "gamma_poisson_exposure audit_plan failed: {rep_gp:#?}"
+    );
+    assert!(
+        rep_gp.receipt.assumed.is_empty(),
+        "Gamma-Poisson must have zero trusted composition assumptions"
     );
 
     // 3. Dirichlet-Multinomial (K=4, G=3: 13D -> 4D)
@@ -269,6 +278,11 @@ fn wave1a_all_four_targets_pass_exact_bayes_identity_audit_plan() {
     assert!(
         rep_dm.passed,
         "dirichlet_multinomial_hier audit_plan failed: {rep_dm:#?}"
+    );
+    assert_eq!(
+        rep_dm.receipt.assumed.len(),
+        1,
+        "Dirichlet-Multinomial receipt must explicitly record trusted simplex fiberwise composition"
     );
 
     // 4. Markov potential += normal_lpdf Lift: v09_brownian_motion_missing (32D -> 2D)
@@ -451,6 +465,121 @@ fn bench_v010_wave1a_ablation() {
              mean: {mean_u:>8.1} -> {mean_c:>8.1}",
             post_u.layout().total_dim,
             post_c.layout().total_dim,
+        );
+    }
+}
+
+#[test]
+fn astra_r1_audit_plan_parity_for_concentrated_priors_invalid_counts_and_receipt_scopes() {
+    let reg = ModuleRegistry::new();
+
+    // 1. Shared 2-obs Beta-Binomial: exact `audit_plan` parity AND explicit trusted-composition
+    //    receipt entry (never raw `betaBinom_plate_fiberwise_sound` without aggregation scope).
+    let shared_2obs_bb = r"
+model shared_2obs_bb_audit(n1: int, y1: int, n2: int, y2: int) {
+    a: positive ~ gamma(2.0, 1.0)
+    b: positive ~ gamma(2.0, 1.0)
+    p: unit ~ beta(a, b)
+    observe y1 ~ binomial(n1, p)
+    observe y2 ~ binomial(n2, p)
+}
+";
+    let m_s2 = compile_source(shared_2obs_bb, &reg, None).unwrap();
+    let p_s2 = compile_plan(&m_s2, CompileOptions::default()).unwrap();
+    assert_eq!(
+        p_s2.conjugate_eliminations[0].certificate.theorem,
+        THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED
+    );
+    let mut bd_s2 = BoundData::default();
+    bd_s2.ints.insert("n1".to_owned(), vec![10]);
+    bd_s2.ints.insert("y1".to_owned(), vec![4]);
+    bd_s2.ints.insert("n2".to_owned(), vec![8]);
+    bd_s2.ints.insert("y2".to_owned(), vec![5]);
+    let rep_s2 = audit_plan(&p_s2, &bd_s2).unwrap();
+    assert!(
+        rep_s2.passed,
+        "shared 2-obs BB audit_plan failed: {rep_s2:#?}"
+    );
+    assert_eq!(
+        rep_s2.receipt.assumed.len(),
+        1,
+        "shared 2-obs BB receipt must surface trusted binomial product aggregation assumption"
+    );
+
+    // 2. Concentrated-prior `audit_plan` parity: Beta(2, 1e4+), Gamma(1e4+, 1e4+), Dirichlet(1, 1e4+)
+    //    (strongly concentrated while staying within `RefInterpreter`'s `lgamma` precision for the
+    //    `1e-10` `audit_plan` tolerance; extreme `1e16` cancellation tests live in
+    //    `pass4_conjugate_and_markov::astra_r1_p1_concentrated_priors_no_cancellation_and_exact_fd_grads`).
+    let bb_conc = r"
+model bb_conc_audit(y: int) {
+    scale: lower(1e4) ~ gamma(2.0, 1e-4)
+    p: unit ~ beta(2.0, scale)
+    observe y ~ binomial(1, p)
+}
+";
+    let m_bbc = compile_source(bb_conc, &reg, None).unwrap();
+    let p_bbc = compile_plan(&m_bbc, CompileOptions::default()).unwrap();
+    let mut bd_bbc = BoundData::default();
+    bd_bbc.ints.insert("y".to_owned(), vec![1]);
+    let rep_bbc = audit_plan(&p_bbc, &bd_bbc).unwrap();
+    assert!(
+        rep_bbc.passed,
+        "concentrated BB audit_plan failed: {rep_bbc:#?}"
+    );
+
+    let gp_conc = r"
+model gp_conc_audit(y: int) {
+    k: lower(1e4) ~ gamma(2.0, 1e-4)
+    lam: positive ~ gamma(k, k)
+    observe y ~ poisson(lam)
+}
+";
+    let m_gpc = compile_source(gp_conc, &reg, None).unwrap();
+    let p_gpc = compile_plan(&m_gpc, CompileOptions::default()).unwrap();
+    let mut bd_gpc = BoundData::default();
+    bd_gpc.ints.insert("y".to_owned(), vec![0]);
+    let rep_gpc = audit_plan(&p_gpc, &bd_gpc).unwrap();
+    assert!(
+        rep_gpc.passed,
+        "concentrated GP audit_plan failed: {rep_gpc:#?}"
+    );
+
+    let dm_conc = r"
+model dm_conc_audit[K = 2](y: int[K]) {
+    s: lower(1e4) ~ gamma(2.0, 1e-4)
+    p: simplex[K] ~ dirichlet(vec_like(y, 1.0, s))
+    observe y ~ multinomial(p)
+}
+";
+    let m_dmc = compile_source(dm_conc, &reg, None).unwrap();
+    let p_dmc = compile_plan(&m_dmc, CompileOptions::default()).unwrap();
+    let mut bd_dmc = BoundData::default();
+    bd_dmc.ints.insert("y".to_owned(), vec![1, 0]);
+    let rep_dmc = audit_plan(&p_dmc, &bd_dmc).unwrap();
+    assert!(
+        rep_dmc.passed,
+        "concentrated DM audit_plan failed: {rep_dmc:#?}"
+    );
+
+    // 3. Invalid negative fractional count `-1e-10` MUST fail `audit_plan` at bind time
+    //    (never silently rounding to 0 and tripping Reference Interpreter OutsideSupport).
+    let gp_real = r"
+model gp_real_audit(y: real) {
+    a: positive ~ gamma(2.0, 1.0)
+    b: positive ~ gamma(2.0, 1.0)
+    lam: positive ~ gamma(a, b)
+    observe y ~ poisson(lam)
+}
+";
+    let m_gpr = compile_source(gp_real, &reg, None).unwrap();
+    let p_gpr = compile_plan(&m_gpr, CompileOptions::default()).unwrap();
+    for bad_y in [-1e-10, 0.5, -1.0] {
+        let mut bd = BoundData::default();
+        bd.reals.insert("y".to_owned(), vec![bad_y]);
+        let err = audit_plan(&p_gpr, &bd).unwrap_err();
+        assert!(
+            err.contains("non-negative integer"),
+            "expected bind-time non-negative integer rejection for y={bad_y}, got: {err}"
         );
     }
 }

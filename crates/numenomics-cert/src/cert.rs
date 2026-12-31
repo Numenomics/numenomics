@@ -193,8 +193,16 @@ pub const KERNEL_DYNAMIC_BLOCK_RECONSTRUCT: &str = "dynamic_block.sparse_reconst
 pub const RULE_CONJUGATE_BETA_BINOMIAL: &str = "pass4.conjugate_beta_binomial";
 
 /// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/V010StructuralPasses.lean`
-/// (`betaBinom_plate_fiberwise_sound`).
+/// (`betaBinom_plate_fiberwise_sound`, line 487) for strictly one Binomial observation per
+/// independent Beta coordinate.
 pub const THEOREM_CONJUGATE_BETA_BINOMIAL: &str = "NumenomicsPPL.betaBinom_plate_fiberwise_sound";
+
+/// Honest receipt theorem tag for multi-observation / shared / indexed Beta–Binomial elimination:
+/// cites `NumenomicsPPL.betaBinom_plate_fiberwise_sound` (`pudding@7693f8fb`) together with an
+/// explicit trusted composition tag for the product-of-choose-constants sufficient-statistic
+/// aggregation across multiple Binomial observations sharing a Beta coordinate.
+pub const THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED: &str =
+    "NumenomicsPPL.betaBinom_plate_fiberwise_sound+trusted:binomial_product_aggregation";
 
 /// Canonical marginal potential kernel for Pass 4 Beta–Binomial elimination.
 pub const KERNEL_CONJUGATE_BETA_BINOMIAL_MARGINAL: &str = "conjugate.beta_binomial_marginal";
@@ -222,10 +230,17 @@ pub const KERNEL_CONJUGATE_GAMMA_POISSON_RECONSTRUCT: &str = "conjugate.gamma_po
 /// (`pudding@7693f8fb`: `NumenomicsPPL/V010StructuralPasses.lean` Section 1.3).
 pub const RULE_CONJUGATE_DIRICHLET_MULTINOMIAL: &str = "pass4.conjugate_dirichlet_multinomial";
 
-/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/V010StructuralPasses.lean`
-/// (`dirichletMultinom_logDensity_factorization`).
-pub const THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL: &str =
+/// Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/V010StructuralPasses.lean`
+/// (`dirichletMultinom_logDensity_factorization`, line 1022) for the pointwise log-density
+/// factorization identity.
+pub const THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY: &str =
     "NumenomicsPPL.dirichletMultinom_logDensity_factorization";
+
+/// Honest receipt theorem tag for Pass 4 Dirichlet–Multinomial elimination: cites the verified
+/// Lean 4 pointwise log-density identity `NumenomicsPPL.dirichletMultinom_logDensity_factorization`
+/// (`pudding@7693f8fb`) together with an explicit trusted composition tag for simplex fiberwise
+/// kernel normalization and multi-observation/plate lifting.
+pub const THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL: &str = "NumenomicsPPL.dirichletMultinom_logDensity_factorization+trusted:simplex_fiberwise_composition";
 
 /// Canonical marginal potential kernel for Pass 4 Dirichlet–Multinomial elimination.
 pub const KERNEL_CONJUGATE_DIRICHLET_MULTINOMIAL_MARGINAL: &str =
@@ -1095,6 +1110,20 @@ pub enum ConjugateFamily {
     DirichletMultinomial,
 }
 
+/// Proof-receipt scope distinguishing 1-for-1 Lean-proved fiberwise soundness from a verified
+/// Lean 4 algebraic identity composed with an explicit trusted aggregation/lifting step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConjugateProofScope {
+    /// Proved 1-for-1 as a `FiberwiseSoundRewrite` in `pudding@7693f8fb`
+    /// (`betaBinom_plate_fiberwise_sound` for 1 Binomial obs per independent Beta coordinate, or
+    /// `gammaPoisson_prod_fiberwise_sound` for Gamma–Poisson).
+    FiberwiseProved,
+    /// Backed by a verified Lean 4 theorem in `pudding@7693f8fb` plus an explicit trusted
+    /// composition step (multi-observation Binomial product-of-choose-constants aggregation, or
+    /// Dirichlet–Multinomial simplex fiberwise kernel normalization / plate lifting).
+    AlgebraicIdentityWithTrustedComposition,
+}
+
 impl ConjugateFamily {
     /// Canonical Pass 4 rule ID for this conjugate family.
     #[must_use]
@@ -1106,13 +1135,18 @@ impl ConjugateFamily {
         }
     }
 
-    /// Canonical Lean 4 theorem name in `pudding@7693f8fb`.
+    /// Underlying Lean 4 theorem name in `pudding@7693f8fb` (`V010StructuralPasses.lean`).
+    ///
+    /// Callers sealing or verifying a certificate MUST use
+    /// [`NonGaussianConjugateWitness::expected_theorem`] rather than this base name so that
+    /// multi-observation Beta–Binomial and Dirichlet–Multinomial receipts include their explicit
+    /// trusted composition scope tag.
     #[must_use]
-    pub const fn theorem(self) -> &'static str {
+    pub const fn lean_base_theorem(self) -> &'static str {
         match self {
             Self::BetaBinomial => THEOREM_CONJUGATE_BETA_BINOMIAL,
             Self::GammaPoisson => THEOREM_CONJUGATE_GAMMA_POISSON,
-            Self::DirichletMultinomial => THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL,
+            Self::DirichletMultinomial => THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY,
         }
     }
 
@@ -1255,6 +1289,86 @@ pub struct NonGaussianConjugateWitness {
 }
 
 impl NonGaussianConjugateWitness {
+    /// Returns `true` iff this witness has strictly one observation factor with a 1-to-1
+    /// correspondence per independent latent coordinate (`Shared { obs_dim: None }` for a scalar
+    /// latent, or `DirectPlate` for a plated latent).
+    ///
+    /// Only 1-obs-per-coordinate Beta–Binomial matches `NumenomicsPPL.betaBinom_plate_fiberwise_sound`
+    /// (`V010StructuralPasses.lean:487`) directly without multi-observation Binomial
+    /// product-of-choose-constants aggregation.
+    #[must_use]
+    pub fn is_one_obs_per_latent(&self) -> bool {
+        if self.obs_factors.len() != 1 {
+            return false;
+        }
+        matches!(
+            (self.plate_dim, &self.obs_factors[0].access),
+            (None, ConjugateObsAccess::Shared { obs_dim: None })
+                | (Some(_), ConjugateObsAccess::DirectPlate)
+        )
+    }
+
+    /// Honest proof-receipt scope for this conjugate elimination.
+    #[must_use]
+    pub fn proof_scope(&self) -> ConjugateProofScope {
+        match self.family {
+            ConjugateFamily::BetaBinomial => {
+                if self.is_one_obs_per_latent() {
+                    ConjugateProofScope::FiberwiseProved
+                } else {
+                    ConjugateProofScope::AlgebraicIdentityWithTrustedComposition
+                }
+            }
+            ConjugateFamily::GammaPoisson => ConjugateProofScope::FiberwiseProved,
+            ConjugateFamily::DirichletMultinomial => {
+                ConjugateProofScope::AlgebraicIdentityWithTrustedComposition
+            }
+        }
+    }
+
+    /// Exact theorem / receipt identifier required by [`crate::verify_certificate`] for this
+    /// witness shape.
+    #[must_use]
+    pub fn expected_theorem(&self) -> &'static str {
+        match self.family {
+            ConjugateFamily::BetaBinomial => {
+                if self.is_one_obs_per_latent() {
+                    THEOREM_CONJUGATE_BETA_BINOMIAL
+                } else {
+                    THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED
+                }
+            }
+            ConjugateFamily::GammaPoisson => THEOREM_CONJUGATE_GAMMA_POISSON,
+            ConjugateFamily::DirichletMultinomial => THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL,
+        }
+    }
+
+    /// Returns a human-readable trusted-composition rationale when [`Self::proof_scope`] is
+    /// [`ConjugateProofScope::AlgebraicIdentityWithTrustedComposition`], or `None` when the
+    /// rewrite is proved 1-for-1 in Lean 4.
+    #[must_use]
+    pub fn trusted_composition_note(&self) -> Option<&'static str> {
+        match (self.family, self.proof_scope()) {
+            (
+                ConjugateFamily::BetaBinomial,
+                ConjugateProofScope::AlgebraicIdentityWithTrustedComposition,
+            ) => Some(
+                "Multi-observation/shared Beta-Binomial composes NumenomicsPPL.betaBinom_plate_fiberwise_sound with trusted product-of-choose-constants sufficient-statistic aggregation",
+            ),
+            (
+                ConjugateFamily::DirichletMultinomial,
+                ConjugateProofScope::AlgebraicIdentityWithTrustedComposition,
+            ) => Some(
+                "Dirichlet-Multinomial composes pointwise NumenomicsPPL.dirichletMultinom_logDensity_factorization with trusted simplex fiberwise kernel normalization and plate/multi-observation lifting",
+            ),
+            (_, ConjugateProofScope::FiberwiseProved)
+            | (
+                ConjugateFamily::GammaPoisson,
+                ConjugateProofScope::AlgebraicIdentityWithTrustedComposition,
+            ) => None,
+        }
+    }
+
     pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
         self.family.encode_canonical(enc);
         enc.write_u32(self.eliminated_var.0);

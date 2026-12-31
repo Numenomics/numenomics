@@ -20,9 +20,12 @@
 )]
 
 use numenomics_cert::{
-    ConjugateFamily, RULE_CONJUGATE_BETA_BINOMIAL, RULE_CONJUGATE_DIRICHLET_MULTINOMIAL,
-    RULE_CONJUGATE_GAMMA_POISSON, RULE_DYNAMIC_BLOCK_MARGINAL, THEOREM_CONJUGATE_BETA_BINOMIAL,
-    THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL, THEOREM_CONJUGATE_GAMMA_POISSON,
+    CertError, CertWitness, ConjugateFamily, ConjugateProofScope, RULE_CONJUGATE_BETA_BINOMIAL,
+    RULE_CONJUGATE_DIRICHLET_MULTINOMIAL, RULE_CONJUGATE_GAMMA_POISSON,
+    RULE_DYNAMIC_BLOCK_MARGINAL, RewriteCertificate, THEOREM_CONJUGATE_BETA_BINOMIAL,
+    THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED, THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL,
+    THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY, THEOREM_CONJUGATE_GAMMA_POISSON,
+    verify_certificate,
 };
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::special::{HALF_LN_2PI, lgamma};
@@ -31,6 +34,7 @@ use numenomics_passes::{
     BoundData, CompileOptions, ReconstructScratch, ReducedPosterior,
     audit_normalization_provenance_with_data, compile_black_box, compile_plan,
 };
+use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_syntax::{ModuleRegistry, compile_source};
 
 const EFRON_MORRIS_NUM: &str = r"
@@ -906,5 +910,390 @@ model extra_use_markov[seq T = 10](y: real[T], c: int[T]) {
     assert!(
         p9.dynamic_block_eliminations.is_empty(),
         "extra non-Gaussian factor touching Markov chain must refuse lift"
+    );
+}
+
+#[test]
+fn astra_r1_p1_non_negative_integer_support_guards() {
+    let reg = ModuleRegistry::new();
+
+    // 1. Beta-Binomial with real-typed count/trial data: `-1e-10`, `0.5`, `-1.0`, `n < y`, non-int `n`.
+    let bb_src = r"
+model bb_support(n: real, y: real) {
+    a: positive ~ gamma(2.0, 1.0)
+    b: positive ~ gamma(2.0, 1.0)
+    p: unit ~ beta(a, b)
+    observe y ~ binomial(n, p)
+}
+";
+    let m_bb = compile_source(bb_src, &reg, None).unwrap();
+    let p_bb_c = compile_plan(&m_bb, CompileOptions::default()).unwrap();
+    let p_bb_u = compile_black_box(&m_bb).unwrap();
+    assert_eq!(p_bb_c.conjugate_eliminations.len(), 1);
+
+    for (label, n_val, y_val, expect_ref_outside) in [
+        ("y=-1e-10", 5.0, -1e-10, true),
+        ("y=0.5", 5.0, 0.5, false),
+        ("y=-1.0", 5.0, -1.0, true),
+        ("n<y", 2.0, 3.0, true),
+        ("non-int n=2.5", 2.5, 1.0, false),
+        ("neg-frac n=-1e-10", -1e-10, 0.0, true),
+    ] {
+        let mut bd = BoundData::default();
+        bd.reals.insert("n".to_owned(), vec![n_val]);
+        bd.reals.insert("y".to_owned(), vec![y_val]);
+
+        assert!(
+            ReducedPosterior::bind(p_bb_c.clone(), &bd).is_err(),
+            "Beta-Binomial collapsed bind MUST reject {label} (n={n_val}, y={y_val})"
+        );
+        if matches!(label, "y=-1e-10" | "y=0.5" | "y=-1.0" | "n<y") {
+            assert!(
+                ReducedPosterior::bind(p_bb_u.clone(), &bd).is_err(),
+                "Beta-Binomial uncollapsed bind also rejects {label}"
+            );
+        }
+        if expect_ref_outside {
+            let ref_data = DataEnv::new().with_real("n", n_val).with_real("y", y_val);
+            let ref_params = ParamEnv::new()
+                .with_real("a", 2.0)
+                .with_real("b", 2.0)
+                .with_real("p", 0.5);
+            let out = RefInterpreter::new(&m_bb).eval_log_density(&ref_data, &ref_params);
+            assert!(
+                matches!(out, Outcome::OutsideSupport),
+                "Beta-Binomial RefInterpreter for {label} must be OutsideSupport, got {out:?}"
+            );
+        }
+    }
+
+    // 2. Gamma-Poisson: `-1e-10`, `0.5`, `-1.0`.
+    let gp_src = r"
+model gp_support(y: real) {
+    a: positive ~ gamma(2.0, 1.0)
+    b: positive ~ gamma(2.0, 1.0)
+    lam: positive ~ gamma(a, b)
+    observe y ~ poisson(lam)
+}
+";
+    let m_gp = compile_source(gp_src, &reg, None).unwrap();
+    let p_gp_c = compile_plan(&m_gp, CompileOptions::default()).unwrap();
+    let p_gp_u = compile_black_box(&m_gp).unwrap();
+    assert_eq!(p_gp_c.conjugate_eliminations.len(), 1);
+
+    for (label, y_val, expect_ref_outside) in [
+        ("y=-1e-10", -1e-10, true),
+        ("y=0.5", 0.5, false),
+        ("y=-1.0", -1.0, true),
+    ] {
+        let mut bd = BoundData::default();
+        bd.reals.insert("y".to_owned(), vec![y_val]);
+
+        assert!(
+            ReducedPosterior::bind(p_gp_c.clone(), &bd).is_err(),
+            "Gamma-Poisson collapsed bind MUST reject {label} (y={y_val})"
+        );
+        assert!(
+            ReducedPosterior::bind(p_gp_u.clone(), &bd).is_err(),
+            "Gamma-Poisson uncollapsed bind also rejects {label}"
+        );
+        if expect_ref_outside {
+            let ref_data = DataEnv::new().with_real("y", y_val);
+            let ref_params = ParamEnv::new()
+                .with_real("a", 2.0)
+                .with_real("b", 2.0)
+                .with_real("lam", 1.0);
+            let out = RefInterpreter::new(&m_gp).eval_log_density(&ref_data, &ref_params);
+            assert!(
+                matches!(out, Outcome::OutsideSupport),
+                "Gamma-Poisson RefInterpreter for {label} must be OutsideSupport, got {out:?}"
+            );
+        }
+    }
+
+    // 3. Dirichlet-Multinomial: `-1e-10`, `0.5`, `-1.0`.
+    let dm_src = r"
+model dm_support[K = 3](y: int[K]) {
+    a: positive[K] ~ gamma(2.0, 1.0)
+    p: simplex[K] ~ dirichlet(a)
+    observe y ~ multinomial(p)
+}
+";
+    let m_dm = compile_source(dm_src, &reg, None).unwrap();
+    let p_dm_c = compile_plan(&m_dm, CompileOptions::default()).unwrap();
+    assert_eq!(p_dm_c.conjugate_eliminations.len(), 1);
+
+    for (label, y_vals) in [
+        ("y=-1e-10", vec![-1e-10, 1.0, 2.0]),
+        ("y=0.5", vec![0.5, 1.0, 2.0]),
+        ("y=-1.0", vec![-1.0, 1.0, 2.0]),
+    ] {
+        let mut bd = BoundData::default();
+        bd.reals.insert("y".to_owned(), y_vals);
+        assert!(
+            ReducedPosterior::bind(p_dm_c.clone(), &bd).is_err(),
+            "Dirichlet-Multinomial collapsed bind MUST reject {label}"
+        );
+    }
+    let mut bd_neg_int = BoundData::default();
+    bd_neg_int.ints.insert("y".to_owned(), vec![-1, 2, 1]);
+    assert!(
+        ReducedPosterior::bind(p_dm_c, &bd_neg_int).is_err(),
+        "Dirichlet-Multinomial collapsed bind MUST reject integer -1"
+    );
+    let ref_data = DataEnv::new().with_ints("y", vec![-1, 2, 1]);
+    let ref_params = ParamEnv::new()
+        .with_reals("a", vec![2.0, 2.0, 2.0])
+        .with_reals("p", vec![0.2, 0.3, 0.5]);
+    assert!(matches!(
+        RefInterpreter::new(&m_dm).eval_log_density(&ref_data, &ref_params),
+        Outcome::OutsideSupport
+    ));
+}
+
+#[test]
+fn astra_r1_p1_concentrated_priors_no_cancellation_and_exact_fd_grads() {
+    let reg = ModuleRegistry::new();
+    let eval_vg = |post: &ReducedPosterior, q: &[f64]| -> (f64, Vec<f64>) {
+        let mut ev = post.evaluator();
+        let mut g = vec![0.0; q.len()];
+        let Outcome::Finite(lp) = ev.value_grad(q, &mut g) else {
+            panic!("expected finite log-density at q={q:?}");
+        };
+        (lp, g)
+    };
+
+    // 1. Concentrated Beta-Binomial: Beta(a=2, b=1e16), Binomial(1, p), y=1 and y=0.
+    let bb_src = r"
+model bb_conc(n: int, y: int) {
+    a: positive ~ flat()
+    b: positive ~ flat()
+    p: unit ~ beta(a, b)
+    observe y ~ binomial(n, p)
+}
+";
+    let m_bb = compile_source(bb_src, &reg, None).unwrap();
+    let p_bb = compile_plan(&m_bb, CompileOptions::default()).unwrap();
+    assert_eq!(p_bb.conjugate_eliminations.len(), 1);
+
+    let (a_val, b_val) = (2.0_f64, 1e16_f64);
+    let q_bb = [a_val.ln(), b_val.ln()];
+    let mut bd1 = BoundData::default();
+    bd1.ints.insert("n".to_owned(), vec![1]);
+    bd1.ints.insert("y".to_owned(), vec![1]);
+    let post_bb1 = ReducedPosterior::bind(p_bb.clone(), &bd1).unwrap();
+    let (lp1, g1) = eval_vg(&post_bb1, &q_bb);
+    // Target = log P(y=1 | a, b) + log|J(a, b)| = ln(a) - ln(a + b) + ln(a) + ln(b).
+    let expected_lp1 = a_val.ln() - (a_val + b_val).ln() + a_val.ln() + b_val.ln();
+    assert!(
+        (lp1 - expected_lp1).abs() < 1e-11,
+        "Beta(2, 1e16) Bin(1) y=1 cancellation regression: lp={lp1}, expected={expected_lp1}"
+    );
+    // Exact marginal log-PMF (subtracting Jacobian ln(a)+ln(b)): ln(2) - ln(2+1e16) = -36.148214307...
+    let marg1 = lp1 - a_val.ln() - b_val.ln();
+    assert!(
+        (marg1 - (2.0_f64.ln() - (2.0_f64 + 1e16_f64).ln())).abs() < 1e-12,
+        "expected -36.14821430734479, got {marg1}"
+    );
+    // Analytic unconstrained grads:
+    // d/d(ln a) = a * (1/a - 1/(a+b)) + 1 = 2 - a/(a+b)
+    // d/d(ln b) = b * (-1/(a+b)) + 1 = a/(a+b)
+    let exp_ga = 2.0 - a_val / (a_val + b_val);
+    let exp_gb = a_val / (a_val + b_val);
+    assert!(
+        (g1[0] - exp_ga).abs() < 1e-12 && (g1[1] - exp_gb).abs() < 1e-12,
+        "Beta(2, 1e16) exact AD grad mismatch: g={g1:?}, expected=[{exp_ga}, {exp_gb}]"
+    );
+    assert_fd_grad_parity(&post_bb1, &q_bb, 1e-7, "Beta(2, 1e16) Bin(1) y=1");
+
+    // Also test large n = 100 > 64 on concentrated Beta(1e16, 1e16), y = 50 (Faulhaber branch!).
+    let mut bd100 = BoundData::default();
+    bd100.ints.insert("n".to_owned(), vec![100]);
+    bd100.ints.insert("y".to_owned(), vec![50]);
+    let post_bb100 = ReducedPosterior::bind(p_bb, &bd100).unwrap();
+    let q_big = [(1e16_f64).ln(), (1e16_f64).ln()];
+    let (lp100, _g100) = eval_vg(&post_bb100, &q_big);
+    // At a=b=1e16, p is concentrated at 0.5, so BetaBinomial(100, 1e16, 1e16) -> Binomial(100, 0.5).
+    let binom_half = lgamma(101.0) - 2.0 * lgamma(51.0) - 100.0 * 2.0_f64.ln();
+    let marg100 = lp100 - 2.0 * (1e16_f64).ln();
+    assert!(
+        (marg100 - binom_half).abs() < 1e-10,
+        "Beta(1e16, 1e16) Bin(100) y=50 Faulhaber branch mismatch: got={marg100}, expected={binom_half}"
+    );
+    assert_fd_grad_parity(&post_bb100, &q_big, 1e-6, "Beta(1e16, 1e16) Bin(100) y=50");
+
+    // 2. Concentrated Gamma-Poisson: Gamma(1e16, 1e16), Poisson(lam), y=0 -> marginal = -1.0!
+    let gp_src = r"
+model gp_conc(y: int) {
+    a: positive ~ flat()
+    b: positive ~ flat()
+    lam: positive ~ gamma(a, b)
+    observe y ~ poisson(lam)
+}
+";
+    let m_gp = compile_source(gp_src, &reg, None).unwrap();
+    let p_gp = compile_plan(&m_gp, CompileOptions::default()).unwrap();
+    assert_eq!(p_gp.conjugate_eliminations.len(), 1);
+
+    let mut bd_gp0 = BoundData::default();
+    bd_gp0.ints.insert("y".to_owned(), vec![0]);
+    let post_gp0 = ReducedPosterior::bind(p_gp.clone(), &bd_gp0).unwrap();
+    let (lp_gp0, g_gp0) = eval_vg(&post_gp0, &q_big);
+    let marg_gp0 = lp_gp0 - 2.0 * (1e16_f64).ln();
+    assert!(
+        (marg_gp0 - (-1.0)).abs() < 1e-12,
+        "Gamma(1e16, 1e16) Pois y=0 cancellation regression: expected -1.0, got {marg_gp0}"
+    );
+    // Analytic unconstrained grads of `(-a * ln1p(1/b) + ln a + ln b)`:
+    // d/d(ln a) = -a * ln1p(1/b) + 1 = -1.0 + 1.0 = 0.0
+    // d/d(ln b) = a / (b + 1) + 1 = 1.0 + 1.0 = 2.0
+    assert!(
+        g_gp0[0].abs() < 1e-12 && (g_gp0[1] - 2.0).abs() < 1e-12,
+        "Gamma(1e16, 1e16) exact AD grad mismatch: g={g_gp0:?}, expected=[0.0, 2.0]"
+    );
+    assert_fd_grad_parity(&post_gp0, &q_big, 1e-7, "Gamma(1e16, 1e16) Pois y=0");
+
+    // Also test large-E branch (`E > b`, tiny `b = 1e-12`) AND large-y (`y = 100 > 64`) on Gamma(1e16, 1e16).
+    let q_tiny_b = [(2.0_f64).ln(), (1e-12_f64).ln()];
+    let (lp_tb, _g_tb) = eval_vg(&post_gp0, &q_tiny_b);
+    let exp_tb = 2.0 * ((1e-12_f64).ln() - (1.0 + 1e-12_f64).ln()) + q_tiny_b[0] + q_tiny_b[1];
+    assert!(
+        (lp_tb - exp_tb).abs() < 1e-11,
+        "Gamma(2, 1e-12) large-E branch mismatch: got={lp_tb}, expected={exp_tb}"
+    );
+    assert_fd_grad_parity(&post_gp0, &q_tiny_b, 1e-7, "Gamma(2, 1e-12) large-E branch");
+
+    let mut bd_gp100 = BoundData::default();
+    bd_gp100.ints.insert("y".to_owned(), vec![100]);
+    let post_gp100 = ReducedPosterior::bind(p_gp, &bd_gp100).unwrap();
+    let (lp_gp100, _g_gp100) = eval_vg(&post_gp100, &q_big);
+    let marg_gp100 = lp_gp100 - 2.0 * (1e16_f64).ln();
+    let pois1_100 = -1.0 - lgamma(101.0);
+    assert!(
+        (marg_gp100 - pois1_100).abs() < 1e-10,
+        "Gamma(1e16, 1e16) Pois y=100 mismatch: got={marg_gp100}, expected={pois1_100}"
+    );
+    assert_fd_grad_parity(&post_gp100, &q_big, 1e-6, "Gamma(1e16, 1e16) Pois y=100");
+
+    // 3. Concentrated Dirichlet-Multinomial: Dirichlet(1, 1e16), Multinom(1), y = [1, 0].
+    let dm_src = r"
+model dm_conc[K = 2](y: int[K]) {
+    a: positive[K] ~ flat()
+    p: simplex[K] ~ dirichlet(a)
+    observe y ~ multinomial(p)
+}
+";
+    let m_dm = compile_source(dm_src, &reg, None).unwrap();
+    let p_dm = compile_plan(&m_dm, CompileOptions::default()).unwrap();
+    assert_eq!(p_dm.conjugate_eliminations.len(), 1);
+
+    let mut bd_dm = BoundData::default();
+    bd_dm.ints.insert("y".to_owned(), vec![1, 0]);
+    let post_dm = ReducedPosterior::bind(p_dm, &bd_dm).unwrap();
+    let q_dm = [1.0_f64.ln(), (1e16_f64).ln()];
+    let (lp_dm, _g_dm) = eval_vg(&post_dm, &q_dm);
+    let marg_dm = lp_dm - q_dm[0] - q_dm[1];
+    let exp_marg_dm = 1.0_f64.ln() - (1.0_f64 + 1e16_f64).ln();
+    assert!(
+        (marg_dm - exp_marg_dm).abs() < 1e-12,
+        "Dirichlet(1, 1e16) Multinom([1,0]) cancellation regression: got={marg_dm}, expected={exp_marg_dm}"
+    );
+    assert_fd_grad_parity(&post_dm, &q_dm, 1e-7, "Dirichlet(1, 1e16) Multinom([1,0])");
+}
+
+#[test]
+fn astra_r1_p2_honest_conjugate_proof_receipt_scope() {
+    let reg = ModuleRegistry::new();
+
+    // 1. 1-obs-per-independent-Beta-coordinate (`v09_efron_morris_baseball`):
+    //    matches `NumenomicsPPL.betaBinom_plate_fiberwise_sound` 1-for-1!
+    let m_em = compile_source(EFRON_MORRIS_NUM, &reg, None).unwrap();
+    let p_em = compile_plan(&m_em, CompileOptions::default()).unwrap();
+    let c_em = &p_em.conjugate_eliminations[0];
+    assert_eq!(c_em.certificate.theorem, THEOREM_CONJUGATE_BETA_BINOMIAL);
+    assert!(c_em.rewrite.explain.reason.contains("scope=LeanFiberwise"));
+    let CertWitness::NonGaussianConjugate(w_em) = &c_em.certificate.witness else {
+        panic!("expected NonGaussianConjugate witness");
+    };
+    assert_eq!(w_em.proof_scope(), ConjugateProofScope::FiberwiseProved);
+    assert!(w_em.trusted_composition_note().is_none());
+
+    // 2. Shared 2-observation Beta latent: MUST NOT emit raw `betaBinom_plate_fiberwise_sound`!
+    let shared_2obs_bb = r"
+model shared_2obs_bb(n1: int, y1: int, n2: int, y2: int) {
+    a: positive ~ gamma(2.0, 1.0)
+    b: positive ~ gamma(2.0, 1.0)
+    p: unit ~ beta(a, b)
+    observe y1 ~ binomial(n1, p)
+    observe y2 ~ binomial(n2, p)
+}
+";
+    let m_s2 = compile_source(shared_2obs_bb, &reg, None).unwrap();
+    let p_s2 = compile_plan(&m_s2, CompileOptions::default()).unwrap();
+    assert_eq!(p_s2.conjugate_eliminations.len(), 1);
+    let c_s2 = &p_s2.conjugate_eliminations[0];
+    assert_ne!(
+        c_s2.certificate.theorem, THEOREM_CONJUGATE_BETA_BINOMIAL,
+        "shared 2-obs Beta latent MUST NOT claim raw betaBinom_plate_fiberwise_sound"
+    );
+    assert_eq!(
+        c_s2.certificate.theorem,
+        THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED
+    );
+    assert!(
+        c_s2.rewrite
+            .explain
+            .reason
+            .contains("scope=LeanIdentity+TrustedComposition")
+    );
+    let CertWitness::NonGaussianConjugate(w_s2) = &c_s2.certificate.witness else {
+        panic!("expected NonGaussianConjugate witness");
+    };
+    assert_eq!(
+        w_s2.proof_scope(),
+        ConjugateProofScope::AlgebraicIdentityWithTrustedComposition
+    );
+    assert!(w_s2.trusted_composition_note().is_some());
+
+    // Tampered certificate claiming raw `betaBinom_plate_fiberwise_sound` on the shared 2-obs
+    // witness MUST be rejected by `verify_certificate`!
+    let overstated_cert = RewriteCertificate::seal(
+        RULE_CONJUGATE_BETA_BINOMIAL,
+        THEOREM_CONJUGATE_BETA_BINOMIAL,
+        p_s2.pre_density.model_hash,
+        p_s2.pre_density.content_hash(),
+        c_s2.rewrite.post.content_hash(),
+        c_s2.certificate.witness.clone(),
+    );
+    assert!(matches!(
+        verify_certificate(&p_s2.pre_density, &c_s2.rewrite.post, &overstated_cert),
+        Err(CertError::UnknownTheorem { .. })
+    ));
+
+    // 3. Dirichlet-Multinomial: MUST carry explicit trusted simplex fiberwise composition tag
+    //    (never raw `dirichletMultinom_logDensity_factorization`-only!).
+    let dm_src = r"
+model dm_receipt[K = 3](y: int[K]) {
+    a: positive[K] ~ gamma(2.0, 1.0)
+    p: simplex[K] ~ dirichlet(a)
+    observe y ~ multinomial(p)
+}
+";
+    let m_dm = compile_source(dm_src, &reg, None).unwrap();
+    let p_dm = compile_plan(&m_dm, CompileOptions::default()).unwrap();
+    let c_dm = &p_dm.conjugate_eliminations[0];
+    assert_ne!(
+        c_dm.certificate.theorem,
+        THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY
+    );
+    assert_eq!(
+        c_dm.certificate.theorem,
+        THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL
+    );
+    assert!(
+        c_dm.rewrite
+            .explain
+            .reason
+            .contains("scope=LeanIdentity+TrustedComposition")
     );
 }

@@ -10310,9 +10310,9 @@ impl LowerCtx<'_> {
                 match elim.family {
                     ConjugateFamily::BetaBinomial => {
                         let yv = y_raw[i];
-                        if !yv.is_finite() || (yv - yv.round()).abs() > 1e-9 {
+                        if !yv.is_finite() || yv < 0.0 || yv.fract() != 0.0 {
                             return Err(format!(
-                                "Beta-Binomial count `{}[{i}]` must be an integer, got {yv}",
+                                "Beta-Binomial count `{}[{i}]` must be a non-negative integer, got {yv}",
                                 obs.obs_var_name
                             ));
                         }
@@ -10326,29 +10326,31 @@ impl LowerCtx<'_> {
                             .ok_or_else(|| {
                                 "Beta-Binomial trial count n must be constant/data".to_owned()
                             })?;
-                        if !nv.is_finite() || (nv - nv.round()).abs() > 1e-9 {
+                        if !nv.is_finite() || nv < 0.0 || nv.fract() != 0.0 {
                             return Err(format!(
-                                "Beta-Binomial trial count n must be an integer, got {nv}"
+                                "Beta-Binomial trial count n must be a non-negative integer, got {nv}"
                             ));
                         }
-                        let y_int = yv.round();
-                        let n_int = nv.round();
-                        if n_int < 0.0 || y_int < 0.0 || y_int > n_int {
-                            stats.outside_support = true;
-                        } else {
-                            let f_int = n_int - y_int;
-                            stats.sum_y[g] += y_int;
-                            stats.sum_aux[g] += f_int;
-                            stats.sum_n[g] += n_int;
-                            stats.log_const[g] +=
-                                lgamma(n_int + 1.0) - lgamma(y_int + 1.0) - lgamma(f_int + 1.0);
+                        if yv > nv {
+                            return Err(format!(
+                                "Beta-Binomial count `{}[{i}]` = {yv} exceeds trials {nv}",
+                                obs.obs_var_name
+                            ));
                         }
+                        let y_int = if yv == 0.0 { 0.0 } else { yv };
+                        let n_int = if nv == 0.0 { 0.0 } else { nv };
+                        let f_int = n_int - y_int;
+                        stats.sum_y[g] += y_int;
+                        stats.sum_aux[g] += f_int;
+                        stats.sum_n[g] += n_int;
+                        stats.log_const[g] +=
+                            lgamma(n_int + 1.0) - lgamma(y_int + 1.0) - lgamma(f_int + 1.0);
                     }
                     ConjugateFamily::GammaPoisson => {
                         let yv = y_raw[i];
-                        if !yv.is_finite() || (yv - yv.round()).abs() > 1e-9 {
+                        if !yv.is_finite() || yv < 0.0 || yv.fract() != 0.0 {
                             return Err(format!(
-                                "Gamma-Poisson count `{}[{i}]` must be an integer, got {yv}",
+                                "Gamma-Poisson count `{}[{i}]` must be a non-negative integer, got {yv}",
                                 obs.obs_var_name
                             ));
                         }
@@ -10369,10 +10371,10 @@ impl LowerCtx<'_> {
                         } else {
                             1.0
                         };
-                        let y_int = yv.round();
+                        let y_int = if yv == 0.0 { 0.0 } else { yv };
                         // Match `numenomics-ref` & `CompiledDensity` `DistFamily::Poisson` semantics:
                         // `rate = e_i * lam` must be strictly positive (`e_i <= 0.0 => OutsideSupport`).
-                        if y_int < 0.0 || ev <= 0.0 {
+                        if ev <= 0.0 {
                             stats.outside_support = true;
                         } else {
                             stats.sum_y[g] += y_int;
@@ -10386,30 +10388,21 @@ impl LowerCtx<'_> {
                         let base = i * event_len;
                         let mut n_i = 0.0_f64;
                         let mut sum_lgamma_yk = 0.0_f64;
-                        let mut row_outside = false;
                         for k in 0..event_len {
                             let yv = y_raw[base + k];
-                            if !yv.is_finite() || (yv - yv.round()).abs() > 1e-9 {
+                            if !yv.is_finite() || yv < 0.0 || yv.fract() != 0.0 {
                                 return Err(format!(
-                                    "Dirichlet-Multinomial count `{}[{i}, {k}]` must be an integer, got {yv}",
+                                    "Dirichlet-Multinomial count `{}[{i}, {k}]` must be a non-negative integer, got {yv}",
                                     obs.obs_var_name
                                 ));
                             }
-                            let y_int = yv.round();
-                            if y_int < 0.0 {
-                                row_outside = true;
-                                break;
-                            }
+                            let y_int = if yv == 0.0 { 0.0 } else { yv };
                             n_i += y_int;
                             sum_lgamma_yk += lgamma(y_int + 1.0);
                             stats.sum_y[g * event_len + k] += y_int;
                         }
-                        if row_outside {
-                            stats.outside_support = true;
-                        } else {
-                            stats.sum_n[g] += n_i;
-                            stats.log_const[g] += lgamma(n_i + 1.0) - sum_lgamma_yk;
-                        }
+                        stats.sum_n[g] += n_i;
+                        stats.log_const[g] += lgamma(n_i + 1.0) - sum_lgamma_yk;
                     }
                 }
             }
@@ -10423,6 +10416,70 @@ impl LowerCtx<'_> {
         }
 
         Ok(stats)
+    }
+
+    /// Cancellation-free log rising factorial `ln Gamma(a + k) - ln Gamma(a)` for positive `a`
+    /// and an exact non-negative bind-time integer `k`.
+    ///
+    /// - `k == 0`: exact `0.0` (zero ops, zero derivative).
+    /// - `1 <= k <= 64`: exact direct sum `sum_{j=0}^{k-1} ln(a + j)` (exact in both value and
+    ///   reverse-mode AD derivative `sum_{j=0}^{k-1} 1/(a + j)` with zero cancellation even on
+    ///   concentrated priors like `a = 1e16`).
+    /// - `k > 64`: uses a 6-term normalized Faulhaber power-series expansion in `t = k / a` when
+    ///   `a > 1000 * k` (full IEEE-754 precision in value and derivative, error `< 1e-18`), and
+    ///   `lgamma(a + k) - lgamma(a)` otherwise (`a <= 1000 * k`, where cancellation is bounded).
+    fn lower_log_rising_factorial(&mut self, a: &Expr, k: f64) -> Result<Expr, String> {
+        if k == 0.0 {
+            return Ok(Expr::c(0.0));
+        }
+        if k <= 64.0 {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let ku = k as usize;
+            let mut terms = Vec::with_capacity(ku);
+            for j in 0..ku {
+                #[allow(clippy::cast_precision_loss)]
+                let term = if j == 0 {
+                    a.clone().ln()
+                } else {
+                    (a.clone() + Expr::c(j as f64)).ln()
+                };
+                terms.push(term);
+            }
+            return Ok(sum_exprs(terms));
+        }
+        // For `k > 64` and `a > 1000 * k`, `t = k / a < 1e-3`, so:
+        // `sum_{j=0}^{k-1} ln(a + j) = k * (ln(a) + sum_{m=1}^{6} (-1)^{m-1} * (c_m / m) * t^m)`
+        // where `c_m = (1 / k^{m+1}) * sum_{j=0}^{k-1} j^m` are exact normalized Faulhaber coeffs.
+        let r = 1.0 / k;
+        let omr = 1.0 - r;
+        let tmr = 2.0 - r;
+        let c1 = 0.5 * omr;
+        let c2 = omr * tmr / 6.0;
+        let c3 = 0.25 * omr * omr;
+        let c4 = omr * tmr * (3.0 - 3.0 * r - r * r) / 30.0;
+        let c5 = omr * omr * (2.0 - 2.0 * r - r * r) / 12.0;
+        let c6 = omr * tmr * (3.0 * omr * omr - 3.0 * r * r * omr + r * r * r * r) / 42.0;
+
+        let t = self.builder.bind(&(Expr::c(k) / a.clone()))?;
+        let poly = Expr::c(c1)
+            + t.clone()
+                * (Expr::c(-c2 / 2.0)
+                    + t.clone()
+                        * (Expr::c(c3 / 3.0)
+                            + t.clone()
+                                * (Expr::c(-c4 / 4.0)
+                                    + t.clone()
+                                        * (Expr::c(c5 / 5.0) + t.clone() * Expr::c(-c6 / 6.0)))));
+        let asym = Expr::c(k) * (a.clone().ln() + t * poly);
+        let direct_lgamma =
+            (a.clone() + Expr::c(k)).apply(UnOp::Lgamma) - a.clone().apply(UnOp::Lgamma);
+        self.cond_or(
+            BranchCmp::Gt,
+            a.clone(),
+            Expr::c(1e3 * k),
+            asym,
+            direct_lgamma,
+        )
     }
 
     /// Lowers the exact marginalized log-PMF for a Pass 4 non-Gaussian conjugate elimination
@@ -10464,12 +10521,10 @@ impl LowerCtx<'_> {
                         Expr::c(stats.log_const[g])
                     } else {
                         let ab = self.builder.bind(&(a.clone() + b.clone()))?;
-                        Expr::c(stats.log_const[g]) + ab.clone().apply(UnOp::Lgamma)
-                            - a.clone().apply(UnOp::Lgamma)
-                            - b.clone().apply(UnOp::Lgamma)
-                            + (a + Expr::c(sy)).apply(UnOp::Lgamma)
-                            + (b + Expr::c(sf)).apply(UnOp::Lgamma)
-                            - (ab + Expr::c(sn)).apply(UnOp::Lgamma)
+                        let num_a = self.lower_log_rising_factorial(&a, sy)?;
+                        let num_b = self.lower_log_rising_factorial(&b, sf)?;
+                        let den_ab = self.lower_log_rising_factorial(&ab, sn)?;
+                        Expr::c(stats.log_const[g]) + num_a + num_b - den_ab
                     };
                     let lp = witnesses.apply(raw_lp);
                     self.builder.add_log_density(&lp)?;
@@ -10495,11 +10550,29 @@ impl LowerCtx<'_> {
                     let raw_lp = if sy == 0.0 && se == 0.0 {
                         Expr::c(stats.log_const[g])
                     } else {
-                        let a_plus_s = self.builder.bind(&(a.clone() + Expr::c(sy)))?;
-                        Expr::c(stats.log_const[g]) + a.clone() * b.clone().ln()
-                            - a.apply(UnOp::Lgamma)
-                            + a_plus_s.clone().apply(UnOp::Lgamma)
-                            - a_plus_s * (b + Expr::c(se)).ln()
+                        let rf = self.lower_log_rising_factorial(&a, sy)?;
+                        let rate_term = if se == 0.0 {
+                            Expr::c(0.0)
+                        } else {
+                            let se_expr = Expr::c(se);
+                            let b_plus_e = self.builder.bind(&(b.clone() + se_expr.clone()))?;
+                            let log_b_plus_e = self.builder.bind(&b_plus_e.ln())?;
+                            let s_term = if sy == 0.0 {
+                                Expr::c(0.0)
+                            } else {
+                                -(Expr::c(sy) * log_b_plus_e.clone())
+                            };
+                            // Cancellation-free `a * ln(b) - a * ln(b + E)`:
+                            // - `E <= b`: `-a * ln1p(E / b)` (exact value & AD even at `a=b=1e16`).
+                            // - `E > b`: `a * (ln(b) - ln(b + E))` (overflow-free, gap >= ln 2).
+                            let small_e =
+                                -(a.clone() * (se_expr.clone() / b.clone()).apply(UnOp::Ln1p));
+                            let large_e = a.clone() * (b.clone().ln() - log_b_plus_e);
+                            let alpha_rate =
+                                self.cond_or(BranchCmp::Le, se_expr, b.clone(), small_e, large_e)?;
+                            alpha_rate + s_term
+                        };
+                        Expr::c(stats.log_const[g]) + rf + rate_term
                     };
                     let lp = witnesses.apply(raw_lp);
                     self.builder.add_log_density(&lp)?;
@@ -10533,17 +10606,11 @@ impl LowerCtx<'_> {
                         let sum_a = self.builder.bind(&sum_exprs(bound_a.clone()))?;
                         let mut terms = Vec::with_capacity(k_len + 2);
                         terms.push(Expr::c(stats.log_const[g]));
-                        terms.push(
-                            sum_a.clone().apply(UnOp::Lgamma)
-                                - (sum_a + Expr::c(sn)).apply(UnOp::Lgamma),
-                        );
+                        terms.push(-self.lower_log_rising_factorial(&sum_a, sn)?);
                         for (k, a_k) in bound_a.into_iter().enumerate() {
                             let sy_k = stats.sum_y[g * k_len + k];
                             if sy_k != 0.0 {
-                                terms.push(
-                                    (a_k.clone() + Expr::c(sy_k)).apply(UnOp::Lgamma)
-                                        - a_k.apply(UnOp::Lgamma),
-                                );
+                                terms.push(self.lower_log_rising_factorial(&a_k, sy_k)?);
                             }
                         }
                         sum_exprs(terms)

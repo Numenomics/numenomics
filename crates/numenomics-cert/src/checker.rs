@@ -283,7 +283,7 @@ pub fn verify_certificate(
             verify_dynamic_block(pre, post, w)
         }
         CertWitness::NonGaussianConjugate(w) => {
-            if cert.rule_id != w.family.rule_id() || cert.theorem != w.family.theorem() {
+            if cert.rule_id != w.family.rule_id() || cert.theorem != w.expected_theorem() {
                 return Err(CertError::UnknownTheorem {
                     rule: cert.rule_id.clone(),
                     theorem: cert.theorem.clone(),
@@ -11489,8 +11489,9 @@ mod tests {
     fn red_team_non_gaussian_conjugate_mutants_always_rejected() {
         use crate::cert::{
             ConjugateFamily, ConjugateObsAccess, ConjugateObsWitness, NonGaussianConjugateWitness,
-            RULE_CONJUGATE_BETA_BINOMIAL, THEOREM_CONJUGATE_BETA_BINOMIAL,
-            THEOREM_CONJUGATE_GAMMA_POISSON,
+            RULE_CONJUGATE_BETA_BINOMIAL, RULE_CONJUGATE_DIRICHLET_MULTINOMIAL,
+            THEOREM_CONJUGATE_BETA_BINOMIAL, THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED,
+            THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY, THEOREM_CONJUGATE_GAMMA_POISSON,
         };
         use numenomics_model::{KernelId, Model, Size, Ty};
 
@@ -11829,7 +11830,7 @@ mod tests {
         ));
 
         // 5. Mutant: tampered reconstruct_expr pointing to marg_expr -> InvalidPostFactors!
-        let mut bad_recon = valid_w;
+        let mut bad_recon = valid_w.clone();
         bad_recon.reconstruct_expr = marg_expr;
         assert!(matches!(
             verify_certificate(
@@ -11844,6 +11845,49 @@ mod tests {
                 )
             ),
             Err(CertError::InvalidPostFactors(_))
+        ));
+
+        // 6. Mutant: multi-observation Beta-Binomial claiming raw 1-obs-per-latent
+        //    `betaBinom_plate_fiberwise_sound` instead of the aggregated receipt tag -> UnknownTheorem!
+        let mut multi_obs_w = valid_w.clone();
+        let dup_obs = multi_obs_w.obs_factors[0].clone();
+        multi_obs_w.obs_factors.push(dup_obs);
+        assert_eq!(
+            multi_obs_w.expected_theorem(),
+            THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED
+        );
+        assert!(matches!(
+            verify_certificate(
+                &pre,
+                &post,
+                &seal(
+                    &pre,
+                    &post,
+                    RULE_CONJUGATE_BETA_BINOMIAL,
+                    THEOREM_CONJUGATE_BETA_BINOMIAL,
+                    multi_obs_w
+                )
+            ),
+            Err(CertError::UnknownTheorem { .. })
+        ));
+
+        // 7. Mutant: Dirichlet-Multinomial claiming raw pointwise identity without the
+        //    explicit trusted simplex fiberwise composition tag -> UnknownTheorem!
+        let mut dm_w = valid_w;
+        dm_w.family = ConjugateFamily::DirichletMultinomial;
+        assert!(matches!(
+            verify_certificate(
+                &pre,
+                &post,
+                &seal(
+                    &pre,
+                    &post,
+                    RULE_CONJUGATE_DIRICHLET_MULTINOMIAL,
+                    THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY,
+                    dm_w
+                )
+            ),
+            Err(CertError::UnknownTheorem { .. })
         ));
     }
 }

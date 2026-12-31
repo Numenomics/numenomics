@@ -18,10 +18,12 @@
 use crate::logquad::{collect_expr_vars, expr_uses_var, factor_uses_var, support_bounds_use_var};
 use numenomics_cert::{CertError, CertWitness, RewriteCertificate, verify_certificate};
 pub use numenomics_cert::{
-    ConjugateFamily, ConjugateObsAccess, ConjugateObsWitness, NonGaussianConjugateWitness,
-    RULE_CONJUGATE_BETA_BINOMIAL, RULE_CONJUGATE_DIRICHLET_MULTINOMIAL,
-    RULE_CONJUGATE_GAMMA_POISSON, THEOREM_CONJUGATE_BETA_BINOMIAL,
-    THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL, THEOREM_CONJUGATE_GAMMA_POISSON,
+    ConjugateFamily, ConjugateObsAccess, ConjugateObsWitness, ConjugateProofScope,
+    NonGaussianConjugateWitness, RULE_CONJUGATE_BETA_BINOMIAL,
+    RULE_CONJUGATE_DIRICHLET_MULTINOMIAL, RULE_CONJUGATE_GAMMA_POISSON,
+    THEOREM_CONJUGATE_BETA_BINOMIAL, THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED,
+    THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL, THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY,
+    THEOREM_CONJUGATE_GAMMA_POISSON,
 };
 use numenomics_model::{
     Atom, Constrained, Decision, DecisionStatus, Density, DimId, DistFamily, Dtype, Evidence,
@@ -335,9 +337,12 @@ pub fn eliminate_non_gaussian_conjugate(
             reconstruct_expr,
         };
 
+        let theorem = witness.expected_theorem();
+        let proof_scope = witness.proof_scope();
+
         let certificate = RewriteCertificate::seal(
             family.rule_id(),
-            family.theorem(),
+            theorem,
             pre.model_hash,
             pre.content_hash(),
             post.content_hash(),
@@ -363,6 +368,12 @@ pub fn eliminate_non_gaussian_conjugate(
             ConjugateFamily::GammaPoisson => "Gamma-Poisson (NegBin)",
             ConjugateFamily::DirichletMultinomial => "Dirichlet-Multinomial",
         };
+        let scope_label = match proof_scope {
+            ConjugateProofScope::FiberwiseProved => "LeanFiberwise",
+            ConjugateProofScope::AlgebraicIdentityWithTrustedComposition => {
+                "LeanIdentity+TrustedComposition"
+            }
+        };
 
         let reconstruct = Kernel::new(KernelKind::ConjugateConditional {
             eliminated: var.id,
@@ -375,7 +386,7 @@ pub fn eliminate_non_gaussian_conjugate(
             reconstruct,
             rule: RuleId::new(family.rule_id()),
             evidence: Evidence::Proved {
-                theorem: family.theorem().to_owned(),
+                theorem: theorem.to_owned(),
                 witness_hash: certificate.digest,
             },
             explain: Decision {
@@ -383,7 +394,7 @@ pub fn eliminate_non_gaussian_conjugate(
                 rule: RuleId::new(family.rule_id()),
                 status: DecisionStatus::Fired,
                 reason: format!(
-                    "{}{shape_desc}, conjugate={family_label}, obs={}, cert=Proved@{short_hash}",
+                    "{}{shape_desc}, conjugate={family_label}, obs={}, scope={scope_label}, cert=Proved@{short_hash}",
                     var.name,
                     wrapper_obs.len()
                 ),

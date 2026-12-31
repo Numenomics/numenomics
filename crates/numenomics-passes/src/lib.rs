@@ -24,10 +24,12 @@ pub mod runtime;
 pub use cache::{COMPILER_ABI_VERSION, DEFAULT_PLAN_CACHE_CAP, PlanCache};
 pub use conjugate::{
     ConjugateFamily, ConjugateObsAccess, ConjugateObsFactor, ConjugateObsWitness,
-    NonGaussianConjugateElimination, NonGaussianConjugateWitness, RULE_CONJUGATE_BETA_BINOMIAL,
-    RULE_CONJUGATE_DIRICHLET_MULTINOMIAL, RULE_CONJUGATE_GAMMA_POISSON,
-    THEOREM_CONJUGATE_BETA_BINOMIAL, THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL,
-    THEOREM_CONJUGATE_GAMMA_POISSON, eliminate_non_gaussian_conjugate,
+    ConjugateProofScope, NonGaussianConjugateElimination, NonGaussianConjugateWitness,
+    RULE_CONJUGATE_BETA_BINOMIAL, RULE_CONJUGATE_DIRICHLET_MULTINOMIAL,
+    RULE_CONJUGATE_GAMMA_POISSON, THEOREM_CONJUGATE_BETA_BINOMIAL,
+    THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED, THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL,
+    THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY, THEOREM_CONJUGATE_GAMMA_POISSON,
+    eliminate_non_gaussian_conjugate,
 };
 pub use dense_gp::{
     DenseGpAnalysis, DenseGpCertDecline, DenseGpCertDeclineReason, DenseGpDecline,
