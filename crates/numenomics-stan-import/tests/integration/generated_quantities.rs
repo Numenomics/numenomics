@@ -708,12 +708,14 @@ generated quantities {
     );
 }
 
-/// Astra R1 P1 #2: GQ `lpdf` / `lpmf` support checks must NOT silently emit finite densities
-/// outside support (`uniform_lpdf(2 | 0, 1)`, `pareto_lpdf(0.5 | 2.0, 3.0)`, etc. must fault
-/// with `FaultKind::Infinity` representing `-inf`).
+/// Astra R1/R2 P1 #2: GQ `lpdf` / `lpmf` support checks must NOT emit finite densities outside
+/// support AND must cleanly evaluate to exact `f64::NEG_INFINITY` without aborting `eval_emits`
+/// (preserving sibling emits and matching in-support densities to `<= 1e-12`), while NEVER
+/// weakening density evaluation (`eval_log_density`) or masking `NaN` / unexpected `+inf`.
 #[test]
-fn astra_r1_p1_gq_lpdf_out_of_support_returns_neg_inf_fault() {
+fn astra_r1_p1_gq_lpdf_out_of_support_evaluates_to_neg_inf() {
     use numenomics_model::FaultKind;
+    use numenomics_syntax::{ModuleRegistry, compile_source};
 
     for (label, gq_expr) in [
         ("uniform_oob", "uniform_lpdf(2.0 | 0.0, 1.0)"),
@@ -731,29 +733,36 @@ model {{
 }}
 generated quantities {{
   real ll = {gq_expr};
+  real sibling = mu + 3.0;
 }}
 "
         );
         let imported = import(&stan);
-        let res = RefInterpreter::new(&imported.model)
-            .eval_emits(&DataEnv::new(), &ParamEnv::new().with_real("mu", 0.0));
-        match res {
-            Err(Outcome::Fault {
-                kind: FaultKind::Infinity,
-                ..
-            }) => {}
-            other => panic!(
-                "{label}: expected FaultKind::Infinity (-inf) for `{gq_expr}`, got {other:?}\n{}",
-                imported.num_source
-            ),
-        }
+        let emits = RefInterpreter::new(&imported.model)
+            .eval_emits(&DataEnv::new(), &ParamEnv::new().with_real("mu", 1.25))
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{label}: out-of-support `{gq_expr}` must evaluate to -inf without aborting emit, got {err:?}\n{}",
+                    imported.num_source
+                )
+            });
+        assert_eq!(
+            emits["ll"],
+            vec![f64::NEG_INFINITY],
+            "{label}: expected exact -inf for `{gq_expr}`, got {:?}",
+            emits["ll"]
+        );
+        assert_close_slice(&emits["sibling"], &[4.25], 1e-12, label);
     }
 
-    // In-support values for the exact same unannotated `uniform_lpdf` / `pareto_lpdf` evaluate cleanly.
-    let stan_ok = r"
+    // In-support and out-of-support runtime data values for `uniform_lpdf` and `pareto_lpdf`,
+    // including mixed per-observation `log_lik` vectors.
+    let stan_runtime = r"
 data {
   real x_u;
   real x_p;
+  int<lower=1> N;
+  vector[N] y_u;
 }
 parameters {
   real mu;
@@ -764,27 +773,83 @@ model {
 generated quantities {
   real ll_u = uniform_lpdf(x_u | 0.0, 1.0);
   real ll_p = pareto_lpdf(x_p | 2.0, 3.0);
+  vector[N] log_lik;
+  for (n in 1:N) {
+    log_lik[n] = uniform_lpdf(y_u[n] | 0.0, 1.0);
+  }
 }
 ";
-    let imp_ok = import(stan_ok);
-    let data_in = DataEnv::new().with_real("x_u", 0.4).with_real("x_p", 3.5);
+    let imp_rt = import(stan_runtime);
     let params = ParamEnv::new().with_real("mu", 0.0);
+
+    let data_in = DataEnv::new()
+        .with_real("x_u", 0.4)
+        .with_real("x_p", 3.5)
+        .with_dim("N", 3)
+        .with_reals("y_u", vec![0.2, 2.0, 0.8]);
+    let emits_in = RefInterpreter::new(&imp_rt.model)
+        .eval_emits(&data_in, &params)
+        .expect("mixed in/out-of-support GQ emits must succeed");
+    assert_close_slice(&emits_in["ll_u"], &[0.0], 1e-12, "uniform_in");
     assert_close_slice(
-        &eval_emit_vec(&imp_ok, &data_in, &params, "ll_u"),
-        &[0.0],
-        1e-12,
-        "uniform_in",
-    );
-    assert_close_slice(
-        &eval_emit_vec(&imp_ok, &data_in, &params, "ll_p"),
+        &emits_in["ll_p"],
         &[exact_scalar_logp(DistFamily::Pareto, 3.5, &[2.0, 3.0])],
         1e-12,
         "pareto_in",
     );
-    // Out-of-support runtime data values trigger `-inf` (`FaultKind::Infinity`).
-    let data_oob = DataEnv::new().with_real("x_u", 2.0).with_real("x_p", 0.5);
+    assert_eq!(emits_in["log_lik"].len(), 3);
+    assert!((emits_in["log_lik"][0] - 0.0).abs() <= 1e-12);
+    assert_eq!(emits_in["log_lik"][1], f64::NEG_INFINITY);
+    assert!((emits_in["log_lik"][2] - 0.0).abs() <= 1e-12);
+
+    let data_oob = DataEnv::new()
+        .with_real("x_u", 2.0)
+        .with_real("x_p", 0.5)
+        .with_dim("N", 3)
+        .with_reals("y_u", vec![-0.1, 0.5, 1.5]);
+    let emits_oob = RefInterpreter::new(&imp_rt.model)
+        .eval_emits(&data_oob, &params)
+        .expect("out-of-support runtime GQ emits must evaluate to -inf cleanly");
+    assert_eq!(emits_oob["ll_u"], vec![f64::NEG_INFINITY]);
+    assert_eq!(emits_oob["ll_p"], vec![f64::NEG_INFINITY]);
+    assert_eq!(emits_oob["log_lik"][0], f64::NEG_INFINITY);
+    assert!((emits_oob["log_lik"][1] - 0.0).abs() <= 1e-12);
+    assert_eq!(emits_oob["log_lik"][2], f64::NEG_INFINITY);
+
+    // Density evaluation MUST NOT allow `log_diff_exp(0.0, 0.0)` to slip through as finite,
+    // and unexpected `+inf` / finite overflow inside `emit` MUST still fault.
+    let density_model = compile_source(
+        r"
+model density_strict() {
+    mu ~ normal(0, 1)
+    potential(mu) += log_diff_exp(0.0, 0.0)
+}
+",
+        &ModuleRegistry::new(),
+        None,
+    )
+    .expect("compile density_strict");
     assert!(matches!(
-        RefInterpreter::new(&imp_ok.model).eval_emits(&data_oob, &params),
+        RefInterpreter::new(&density_model).eval_log_density(&DataEnv::new(), &params),
+        Outcome::Fault {
+            kind: FaultKind::Infinity,
+            ..
+        }
+    ));
+
+    let pos_inf_emit = compile_source(
+        r"
+model emit_overflow() {
+    mu ~ normal(0, 1)
+    emit bad = exp(1000.0 + 0.0 * mu)
+}
+",
+        &ModuleRegistry::new(),
+        None,
+    )
+    .expect("compile emit_overflow");
+    assert!(matches!(
+        RefInterpreter::new(&pos_inf_emit).eval_emits(&DataEnv::new(), &params),
         Err(Outcome::Fault {
             kind: FaultKind::Infinity,
             ..

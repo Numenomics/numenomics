@@ -1286,6 +1286,10 @@ impl<'a> EffectEnv<'a> {
         })
     }
 
+    pub(crate) const fn set_allow_log_zero(&mut self, allow: bool) {
+        self.ctx.set_allow_log_zero(allow);
+    }
+
     pub(crate) fn eval_expr(&mut self, expr_id: ExprId) -> Result<Tensor, Outcome> {
         let seed = self.rng_seed;
         let model = self.ctx.model();

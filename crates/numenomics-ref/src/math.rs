@@ -1779,8 +1779,24 @@ pub fn tan_half_inv(x: f64) -> f64 {
 ///
 /// # Errors
 /// Returns [`Outcome::OutsideSupport`] if `p` is outside `[0, 1]` or [`Outcome::Fault`] on non-finite values.
-#[allow(clippy::float_cmp)]
 pub fn log_mix(p: f64, lp1: f64, lp2: f64, site: SourceSpan) -> Result<f64, Outcome> {
+    log_mix_with_opts(p, lp1, lp2, site, false)
+}
+
+/// Evaluates `log(p * exp(lp1) + (1 - p) * exp(lp2))`, optionally permitting exact
+/// `-inf` propagation from `-inf` inputs during `emit` evaluation.
+///
+/// # Errors
+/// Returns [`Outcome::OutsideSupport`] if `p` is outside `[0, 1]`, or [`Outcome::Fault`]
+/// on `NaN` or unexpected infinity.
+#[allow(clippy::float_cmp)]
+pub(crate) fn log_mix_with_opts(
+    p: f64,
+    lp1: f64,
+    lp2: f64,
+    site: SourceSpan,
+    allow_log_zero: bool,
+) -> Result<f64, Outcome> {
     if !p.is_finite() || lp1.is_nan() || lp2.is_nan() {
         return Err(Outcome::Fault {
             site,
@@ -1798,7 +1814,11 @@ pub fn log_mix(p: f64, lp1: f64, lp2: f64, site: SourceSpan) -> Result<f64, Outc
     } else {
         log_sum_exp(&[p.ln() + lp1, (-p).ln_1p() + lp2])
     };
-    if res.is_finite() {
+    if res.is_finite()
+        || (allow_log_zero
+            && res == f64::NEG_INFINITY
+            && (lp1 == f64::NEG_INFINITY || lp2 == f64::NEG_INFINITY))
+    {
         Ok(res)
     } else {
         Err(Outcome::Fault {

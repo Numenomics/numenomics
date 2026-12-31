@@ -177,11 +177,11 @@ pub(crate) fn sample_dist_checked(
                 finite(1, "location")?,
                 positive(2, "scale")?,
             );
-            vec![mu + sigma * sample_student_t(nu, rng)]
+            vec![mu + sigma * sample_student_t(nu, rng)?]
         }
         DistFamily::HalfStudentT => {
             let (nu, sigma) = (positive(0, "degrees of freedom")?, positive(1, "scale")?);
-            vec![(sigma * sample_student_t(nu, rng)).abs()]
+            vec![(sigma * sample_student_t(nu, rng)?).abs()]
         }
         DistFamily::Cauchy => {
             vec![finite(0, "location")? + positive(1, "scale")? * sample_cauchy(rng)]
@@ -197,25 +197,25 @@ pub(crate) fn sample_dist_checked(
                 positive(0, "shape")?,
                 positive(1, "rate")?,
                 rng,
-            )]
+            )?]
         }
         DistFamily::InvGamma => {
-            let gamma = sample_gamma(positive(0, "shape")?, positive(1, "scale")?, rng);
+            let gamma = sample_gamma(positive(0, "shape")?, positive(1, "scale")?, rng)?;
             vec![1.0 / gamma.max(1e-300)]
         }
         DistFamily::ScaledInvChiSquare => {
             let (nu, s) = (positive(0, "degrees of freedom")?, positive(1, "scale")?);
-            let gamma = sample_gamma(0.5 * nu, 1.0, rng);
+            let gamma = sample_gamma(0.5 * nu, 1.0, rng)?;
             vec![(0.5 * nu * s * s) / gamma]
         }
         DistFamily::Beta => {
-            let x = sample_gamma(positive(0, "first shape")?, 1.0, rng);
-            let y = sample_gamma(positive(1, "second shape")?, 1.0, rng);
+            let x = sample_gamma(positive(0, "first shape")?, 1.0, rng)?;
+            let y = sample_gamma(positive(1, "second shape")?, 1.0, rng)?;
             vec![x / (x + y)]
         }
         DistFamily::BetaPrime => {
-            let x = sample_gamma(positive(0, "first shape")?, 1.0, rng);
-            let y = sample_gamma(positive(1, "second shape")?, 1.0, rng);
+            let x = sample_gamma(positive(0, "first shape")?, 1.0, rng)?;
+            let y = sample_gamma(positive(1, "second shape")?, 1.0, rng)?;
             vec![x / y]
         }
         DistFamily::Kumaraswamy => {
@@ -378,8 +378,8 @@ pub(crate) fn sample_dist_checked(
             if n == 0.0 {
                 vec![0.0]
             } else {
-                let x = sample_gamma(alpha, 1.0, rng);
-                let y = sample_gamma(beta, 1.0, rng);
+                let x = sample_gamma(alpha, 1.0, rng)?;
+                let y = sample_gamma(beta, 1.0, rng)?;
                 let sum = x + y;
                 if !sum.is_finite() || sum <= 0.0 {
                     return Err(SampleError::Numerical(
@@ -406,8 +406,8 @@ pub(crate) fn sample_dist_checked(
             if n == 0.0 {
                 vec![0.0]
             } else {
-                let x = sample_gamma(alpha, 1.0, rng);
-                let y = sample_gamma(beta, 1.0, rng);
+                let x = sample_gamma(alpha, 1.0, rng)?;
+                let y = sample_gamma(beta, 1.0, rng)?;
                 let sum = x + y;
                 if !sum.is_finite() || sum <= 0.0 {
                     return Err(SampleError::Numerical(
@@ -586,7 +586,10 @@ pub(crate) fn sample_dist_checked(
                         .to_owned(),
                 )
             })?;
-            let mut probs: Vec<f64> = alphas.iter().map(|&a| sample_gamma(a, 1.0, rng)).collect();
+            let mut probs: Vec<f64> = alphas
+                .iter()
+                .map(|&a| sample_gamma(a, 1.0, rng))
+                .collect::<Result<Vec<_>, _>>()?;
             let sum: f64 = probs.iter().sum();
             if !sum.is_finite() || sum <= 0.0 {
                 return Err(SampleError::Numerical(
@@ -605,7 +608,10 @@ pub(crate) fn sample_dist_checked(
                     "`dirichlet` needs finite concentrations > 0, got {alphas:?}"
                 )));
             }
-            let mut gs: Vec<f64> = alphas.iter().map(|&a| sample_gamma(a, 1.0, rng)).collect();
+            let mut gs: Vec<f64> = alphas
+                .iter()
+                .map(|&a| sample_gamma(a, 1.0, rng))
+                .collect::<Result<Vec<_>, _>>()?;
             let sum: f64 = gs.iter().sum();
             for v in &mut gs {
                 *v /= sum;
@@ -893,10 +899,10 @@ fn bracket_downward(start: f64, below: &impl Fn(f64) -> bool) -> Option<(f64, f6
     None
 }
 
-fn sample_student_t(nu: f64, rng: &mut Substream) -> f64 {
+fn sample_student_t(nu: f64, rng: &mut Substream) -> Result<f64, SampleError> {
     let z = rng.normal_f64();
-    let g = sample_gamma(0.5 * nu, 0.5, rng);
-    z / (g / nu).sqrt()
+    let g = sample_gamma(0.5 * nu, 0.5, rng)?;
+    Ok(z / (g / nu).sqrt())
 }
 
 fn sample_cauchy(rng: &mut Substream) -> f64 {
@@ -992,8 +998,8 @@ fn sample_lkj_corr_chol(dim: usize, eta: f64, rng: &mut Substream) -> Result<Vec
         let shape_a = 0.5 * (row as f64);
         #[allow(clippy::cast_precision_loss)]
         let shape_b = 0.5 * ((dim - 1 - row) as f64) + eta;
-        let gamma_a = sample_gamma(shape_a, 1.0, rng);
-        let gamma_b = sample_gamma(shape_b, 1.0, rng);
+        let gamma_a = sample_gamma(shape_a, 1.0, rng).map_err(SampleError::into_message)?;
+        let gamma_b = sample_gamma(shape_b, 1.0, rng).map_err(SampleError::into_message)?;
         let gamma_sum = gamma_a + gamma_b;
         let sq_radius = if gamma_sum > 0.0 {
             (gamma_a / gamma_sum).clamp(0.0, 1.0 - 1e-15)
@@ -1130,17 +1136,23 @@ fn sample_mv_normal_chol(
     Ok(out)
 }
 
-/// Marsaglia-Tsang sampler for `Gamma(shape, rate)`.
+/// Marsaglia-Tsang sampler for `Gamma(shape, rate)` with bounded rejection iterations.
 #[allow(clippy::many_single_char_names)]
-fn sample_gamma(shape: f64, rate: f64, rng: &mut Substream) -> f64 {
+fn sample_gamma(shape: f64, rate: f64, rng: &mut Substream) -> Result<f64, SampleError> {
+    const MAX_GAMMA_ITERS: usize = 100_000;
+    if !shape.is_finite() || shape <= 0.0 || !rate.is_finite() || rate <= 0.0 {
+        return Err(SampleError::Invalid(format!(
+            "`gamma` requires finite shape > 0 and rate > 0, got ({shape}, {rate})"
+        )));
+    }
     if shape < 1.0 {
-        let g = sample_gamma(shape + 1.0, 1.0, rng);
+        let g = sample_gamma(shape + 1.0, 1.0, rng)?;
         let u = rng.uniform_f64_half_open().max(1e-300);
-        return g * u.powf(1.0 / shape) / rate;
+        return Ok(g * u.powf(1.0 / shape) / rate);
     }
     let d = shape - 1.0 / 3.0;
     let c = 1.0 / (9.0 * d).sqrt();
-    loop {
+    for _ in 0..MAX_GAMMA_ITERS {
         let x = rng.normal_f64();
         let v = (1.0 + c * x).powi(3);
         if v <= 0.0 {
@@ -1149,12 +1161,15 @@ fn sample_gamma(shape: f64, rate: f64, rng: &mut Substream) -> f64 {
         let u = rng.uniform_f64_half_open();
         let x2 = x * x;
         if u < 1.0 - 0.0331 * x2 * x2 {
-            return d * v / rate;
+            return Ok(d * v / rate);
         }
         if u.ln() < 0.5 * x2 + d * (1.0 - v + v.ln()) {
-            return d * v / rate;
+            return Ok(d * v / rate);
         }
     }
+    Err(SampleError::Numerical(format!(
+        "`gamma` rejection sampler exceeded {MAX_GAMMA_ITERS} iterations for shape={shape}"
+    )))
 }
 
 /// Largest count whose neighbours are all exact in `f64`.
@@ -1162,8 +1177,9 @@ const MAX_COUNT: f64 = 9_007_199_254_740_992.0;
 
 /// Exact sampler for `Poisson(rate)`: multiplication of uniforms below rate 10, otherwise
 /// the transformed rejection algorithm PTRS (Hörmann 1993, "The transformed rejection
-/// method for generating Poisson random variables").
+/// method for generating Poisson random variables"), with bounded iterations.
 fn sample_poisson(rate: f64, rng: &mut Substream) -> Result<f64, String> {
+    const MAX_POISSON_ITERS: usize = 100_000;
     if !(0.0..=MAX_COUNT).contains(&rate) {
         return Err(format!(
             "a Poisson draw needs a rate in [0, 2^53], got {rate}"
@@ -1173,17 +1189,22 @@ fn sample_poisson(rate: f64, rng: &mut Substream) -> Result<f64, String> {
         let limit = (-rate).exp();
         let mut count = 0.0;
         let mut product = rng.uniform_f64_half_open();
-        while product > limit {
+        for _ in 0..MAX_POISSON_ITERS {
+            if product <= limit {
+                return Ok(count);
+            }
             count += 1.0;
             product *= rng.uniform_f64_half_open();
         }
-        return Ok(count);
+        return Err(format!(
+            "`poisson` small-rate sampler exceeded {MAX_POISSON_ITERS} iterations for rate={rate}"
+        ));
     }
     let b = 0.931 + 2.53 * rate.sqrt();
     let a = -0.059 + 0.024_83 * b;
     let inv_alpha = 1.1239 + 1.1328 / (b - 3.4);
     let v_r = 0.9277 - 3.6224 / (b - 2.0);
-    loop {
+    for _ in 0..MAX_POISSON_ITERS {
         let u = rng.uniform_f64_half_open() - 0.5;
         let v = rng.uniform_f64_half_open();
         let us = 0.5 - u.abs();
@@ -1198,6 +1219,9 @@ fn sample_poisson(rate: f64, rng: &mut Substream) -> Result<f64, String> {
             return Ok(count);
         }
     }
+    Err(format!(
+        "`poisson` PTRS rejection sampler exceeded {MAX_POISSON_ITERS} iterations for rate={rate}"
+    ))
 }
 
 /// Zero-cancellation Poisson deviance `k * ln(k / rate) + rate - k` (Loader 2000 `bd0`).
@@ -1215,7 +1239,7 @@ fn poisson_deviance(count: f64, rate: f64) -> f64 {
         let mut s = diff * v;
         let mut ej = 2.0 * count * v;
         let mut denom = 1.0;
-        loop {
+        for _ in 0..64 {
             ej *= v2;
             denom += 2.0;
             let next = s + ej / denom;
@@ -1224,6 +1248,7 @@ fn poisson_deviance(count: f64, rate: f64) -> f64 {
             }
             s = next;
         }
+        return s;
     }
     count * (count / rate).ln() + rate - count
 }
@@ -1251,7 +1276,8 @@ fn sample_neg_binomial_2(mu: f64, phi: f64, rng: &mut Substream) -> Result<f64, 
     if mu == 0.0 {
         return Ok(0.0);
     }
-    sample_poisson(sample_gamma(phi, phi / mu, rng), rng)
+    let lambda = sample_gamma(phi, phi / mu, rng).map_err(SampleError::into_message)?;
+    sample_poisson(lambda, rng)
 }
 
 /// Exact conditional-binomial decomposition for `Multinomial(probs, n)`.
@@ -1340,20 +1366,39 @@ fn sample_inv_gaussian(mu: f64, lambda: f64, rng: &mut Substream) -> f64 {
     }
 }
 
+/// Wraps `mu + delta` onto `[-pi, pi]` without overflowing `mu + pi` for huge finite `mu`.
+fn wrap_angle_pi(mu: f64, delta: f64) -> Result<f64, SampleError> {
+    if !mu.is_finite() || !delta.is_finite() {
+        return Err(SampleError::Invalid(format!(
+            "`von_mises` requires finite angle terms, got mu={mu}, delta={delta}"
+        )));
+    }
+    let two_pi = 2.0 * PI;
+    let mu_mod = mu.rem_euclid(two_pi);
+    let delta_mod = delta.rem_euclid(two_pi);
+    let wrapped = (mu_mod + delta_mod + PI).rem_euclid(two_pi) - PI;
+    Ok(wrapped.clamp(-PI, PI))
+}
+
 /// Exact Best & Fisher (1979) wrapped-Cauchy rejection sampler for `VonMises(mu, kappa)`
-/// returning values in `[mu - pi, mu + pi]`, with cancellation-free small-`kappa`,
+/// returning values wrapped onto `[-pi, pi]`, with cancellation-free small-`kappa`,
 /// overflow-safe large-`kappa` (`kappa > 1e8`), and bounded rejection loops.
 fn sample_von_mises(mu: f64, kappa: f64, rng: &mut Substream) -> Result<f64, SampleError> {
     const MAX_VON_MISES_ITERS: usize = 100_000;
+    if !mu.is_finite() {
+        return Err(SampleError::Invalid(format!(
+            "`von_mises` requires finite location mu, got {mu}"
+        )));
+    }
     if kappa == 0.0 {
-        return Ok(mu + (2.0 * rng.uniform_f64_half_open() - 1.0) * PI);
+        return wrap_angle_pi(mu, (2.0 * rng.uniform_f64_half_open() - 1.0) * PI);
     }
     if kappa < 1e-4 {
         // Exact uniform rejection (`acceptance rate > 99.98%`) avoids `r -> inf` as `kappa -> 0`.
         for _ in 0..MAX_VON_MISES_ITERS {
             let delta = (2.0 * rng.uniform_f64_half_open() - 1.0) * PI;
             if rng.uniform_f64().ln() <= kappa * (delta.cos() - 1.0) {
-                return Ok(mu + delta);
+                return wrap_angle_pi(mu, delta);
             }
         }
         return Err(SampleError::Numerical(
@@ -1362,12 +1407,10 @@ fn sample_von_mises(mu: f64, kappa: f64, rng: &mut Substream) -> Result<f64, Sam
     }
     if kappa > 1e8 {
         // Overflow-safe high-concentration asymptotic normal branch (`TV distance < 1/(4*kappa) < 2.5e-9`):
-        // avoids `2.0 * kappa` overflow for huge finite `kappa` up to `f64::MAX`.
-        let mut delta = rng.normal_f64() / kappa.sqrt();
-        if delta.abs() > PI {
-            delta = (delta + PI).rem_euclid(2.0 * PI) - PI;
-        }
-        return Ok(mu + delta);
+        // avoids `2.0 * kappa` overflow for huge finite `kappa` up to `f64::MAX`, wrapping `mu + delta`
+        // onto `[-pi, pi]`.
+        let delta = rng.normal_f64() / kappa.sqrt();
+        return wrap_angle_pi(mu, delta);
     }
     let hyp = (2.0 * kappa).hypot(1.0);
     let tau = 1.0 + hyp;
@@ -1399,7 +1442,7 @@ fn sample_von_mises(mu: f64, kappa: f64, rng: &mut Substream) -> Result<f64, Sam
             } else {
                 theta
             };
-            return Ok(mu + delta);
+            return wrap_angle_pi(mu, delta);
         }
     }
     Err(SampleError::Numerical(
@@ -1408,24 +1451,42 @@ fn sample_von_mises(mu: f64, kappa: f64, rng: &mut Substream) -> Result<f64, Sam
 }
 
 /// Exact sampler for `Z ~ Normal(0, 1) | Z >= a` (`a >= 0`) via Robert (1995) optimal
-/// exponential proposal for `a > 0.5` and direct half-normal rejection for `a <= 0.5`.
-fn sample_trunc_half_normal(a: f64, rng: &mut Substream) -> f64 {
+/// exponential proposal for `a > 0.5` and direct half-normal rejection for `a <= 0.5`,
+/// with explicit iteration bounds on both rejection loops.
+fn sample_trunc_half_normal(a: f64, rng: &mut Substream) -> Result<f64, SampleError> {
+    const MAX_TRUNC_HALF_NORMAL_ITERS: usize = 100_000;
+    if !a.is_finite() || a < 0.0 {
+        return Err(SampleError::Invalid(format!(
+            "`sample_trunc_half_normal` requires finite a >= 0, got {a}"
+        )));
+    }
     if a <= 0.5 {
-        loop {
+        for _ in 0..MAX_TRUNC_HALF_NORMAL_ITERS {
             let z = rng.normal_f64().abs();
             if z >= a {
-                return z;
+                return Ok(z);
             }
         }
+        return Err(SampleError::Invalid(format!(
+            "`sample_trunc_half_normal` exceeded {MAX_TRUNC_HALF_NORMAL_ITERS} iterations for a={a}"
+        )));
     }
-    let lambda = f64::midpoint(a, (a * a + 4.0).sqrt());
-    loop {
+    let lambda = f64::midpoint(a, a.hypot(2.0));
+    if !lambda.is_finite() || lambda <= 0.0 {
+        return Err(SampleError::Invalid(format!(
+            "`sample_trunc_half_normal` overflowed proposal rate for a={a}"
+        )));
+    }
+    for _ in 0..MAX_TRUNC_HALF_NORMAL_ITERS {
         let z = a - rng.uniform_f64().ln() / lambda;
         let diff = z - lambda;
-        if rng.uniform_f64().ln() <= -0.5 * diff * diff {
-            return z;
+        if z.is_finite() && diff.is_finite() && rng.uniform_f64().ln() <= -0.5 * diff * diff {
+            return Ok(z);
         }
     }
+    Err(SampleError::Invalid(format!(
+        "`sample_trunc_half_normal` exceeded {MAX_TRUNC_HALF_NORMAL_ITERS} iterations for a={a}"
+    )))
 }
 
 /// Evaluates `ln f_0(t_star | w)` (Navarro & Fuss 2009 zero-drift unit-boundary density at
@@ -1582,7 +1643,7 @@ fn sample_wiener(
                 };
                 draw
             } else {
-                let z = sample_trunc_half_normal(w / sqrt_tc, rng);
+                let z = sample_trunc_half_normal(w / sqrt_tc, rng)?;
                 (w * w) / (z * z)
             };
             let Some(log_density) = wiener_f0_log(t, w) else {
@@ -2606,8 +2667,8 @@ mod tests {
             let draws = sample_n(F::VonMises, &[mu, kappa], 118 + idx as u64);
             for &x in &draws {
                 assert!(
-                    x >= mu - PI - 1e-12 && x <= mu + PI + 1e-12,
-                    "von_mises({mu}, {kappa}) draw {x} outside [mu-pi, mu+pi]"
+                    (-PI..=PI).contains(&x),
+                    "von_mises({mu}, {kappa}) draw {x} outside [-pi, pi]"
                 );
             }
             #[allow(clippy::cast_precision_loss)]
@@ -3064,6 +3125,32 @@ mod tests {
             );
         }
 
+        // Astra R2 P1 #5: `mu = 4.0, kappa = 1e308` must wrap `mu + delta` into `[-pi, pi]`
+        // near `4.0 - 2*pi` rather than returning `4.0` outside `[-pi, pi]`.
+        let args_wrapped = [
+            Tensor::scalar(Scalar::Real(4.0)),
+            Tensor::scalar(Scalar::Real(1e308)),
+        ];
+        let expected_wrapped = 4.0 - 2.0 * PI;
+        for _ in 0..100 {
+            let x = sample_dist(
+                DistFamily::VonMises,
+                &args_wrapped,
+                None,
+                &mut rng,
+                SourceSpan::SYNTHETIC,
+            )
+            .expect("von_mises(4.0, 1e308) must succeed")[0];
+            assert!(
+                x.is_finite() && (-PI..=PI).contains(&x),
+                "von_mises(4.0, 1e308) drew {x} outside [-pi, pi]"
+            );
+            assert!(
+                (x - expected_wrapped).abs() < 1e-12,
+                "von_mises(4.0, 1e308) drew {x}, expected near {expected_wrapped}"
+            );
+        }
+
         let mu = -1.2_f64;
         let kappa = 1e12_f64;
         let args_1e12 = [
@@ -3081,11 +3168,33 @@ mod tests {
                     SourceSpan::SYNTHETIC,
                 )
                 .expect("von_mises(-1.2, 1e12)")[0];
-                assert!(x.is_finite() && (x - mu).abs() <= PI);
+                assert!(x.is_finite() && (-PI..=PI).contains(&x));
                 x
             })
             .collect();
         assert_mean_var(&draws, mu, 1.0 / kappa, 0.06, "von_mises_1e12");
+    }
+
+    /// Astra R2 P2 #6: `sample_trunc_half_normal` validates bounds and caps rejection loops.
+    #[test]
+    fn astra_r2_p2_trunc_half_normal_bounded_and_valid() {
+        let mut rng = Substream::new(602, PhaseDomain::Production, 0, 0);
+        for &a in &[0.0_f64, 0.25, 0.5, 2.0, 10.0] {
+            for _ in 0..200 {
+                let z = sample_trunc_half_normal(a, &mut rng)
+                    .unwrap_or_else(|e| panic!("a={a} failed: {e:?}"));
+                assert!(z.is_finite() && z >= a, "a={a}: drew z={z}");
+            }
+        }
+        for &bad_a in &[-1.0_f64, f64::NAN, f64::INFINITY] {
+            assert!(
+                matches!(
+                    sample_trunc_half_normal(bad_a, &mut rng),
+                    Err(SampleError::Invalid(_))
+                ),
+                "bad_a={bad_a} must fail with Invalid"
+            );
+        }
     }
 
     /// Astra R1 P2 #6: `wiener` with unrepresentably tiny `beta` (`1e-20`, where `1 - beta == 1`)
