@@ -8,11 +8,14 @@ Runs a 4-stage PGO build using rustc's bundled `llvm-profdata` (matching LLVM ve
                  high-D regression, plus `check`, `explain`, `bench`, `optimize`, `laplace`).
   3. Merge:      combine `.profraw` files via `llvm-profdata merge`.
   4. Optimize:   rebuild target binary(s) with `-Cprofile-use=<merged.profdata>` under
-                 `--profile dist-bin` (or `--profile dist` / `--profile release`).
+                 `--profile dist` (default, `panic = "unwind"`, safe for `numenomics mcp`
+                 and `stan_lift` `catch_unwind` isolation) or opt-in `--profile dist-bin`
+                 (`panic = "abort"`, standalone batch CLI only).
 
 Usage:
   python3 scripts/build_pgo.py
-  python3 scripts/build_pgo.py --profile dist-bin --out-copy /tmp/numenomics-pgo
+  python3 scripts/build_pgo.py --profile dist --out-copy /tmp/numenomics-pgo
+  python3 scripts/build_pgo.py --profile dist-bin --out-copy /tmp/numenomics-batch-pgo
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ import json
 import math
 import os
 import random
+import shlex
 import shutil
 import subprocess
 import sys
@@ -29,6 +33,39 @@ import tempfile
 from pathlib import Path
 
 TRAIN_SEEDS = [701, 702]
+ENCODED_RUSTFLAGS_SEP = "\x1f"
+
+
+def build_encoded_rustflags_env(
+    base_env: dict[str, str], extra_flags: list[str]
+) -> dict[str, str]:
+    """Append rustc flags via `CARGO_ENCODED_RUSTFLAGS` (safe with spaces & existing flags).
+
+    Cargo ignores `RUSTFLAGS` whenever `CARGO_ENCODED_RUSTFLAGS` is set, and splits
+    `RUSTFLAGS` on whitespace (breaking profile paths that contain spaces). This helper
+    preserves existing flags from `CARGO_ENCODED_RUSTFLAGS` (matching Cargo precedence)
+    or falls back to `shlex.split(RUSTFLAGS)`, appends `extra_flags` as individual
+    `\\x1f`-delimited arguments, and removes `RUSTFLAGS` from the returned env.
+    """
+    env = base_env.copy()
+    existing_encoded = env.get("CARGO_ENCODED_RUSTFLAGS")
+    if existing_encoded is not None:
+        flags = (
+            existing_encoded.split(ENCODED_RUSTFLAGS_SEP) if existing_encoded else []
+        )
+    else:
+        existing_plain = env.get("RUSTFLAGS", "").strip()
+        flags = shlex.split(existing_plain) if existing_plain else []
+    flags.extend(extra_flags)
+    env["CARGO_ENCODED_RUSTFLAGS"] = ENCODED_RUSTFLAGS_SEP.join(flags)
+    env.pop("RUSTFLAGS", None)
+    return env
+
+
+def prepare_pgo_run_dir(pgo_base_dir: Path) -> Path:
+    """Create a unique script-owned run directory inside `pgo_base_dir` without wiping it."""
+    pgo_base_dir.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix="numenomics-pgo-run-", dir=pgo_base_dir))
 
 
 def find_llvm_profdata() -> Path:
@@ -391,12 +428,18 @@ def profile_subdir(profile: str) -> str:
     return "release" if profile == "release" else profile
 
 
-def main() -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Build PGO-optimized Numenomics native binary"
     )
     ap.add_argument(
-        "--profile", default="dist-bin", help="Final Cargo profile (default: dist-bin)"
+        "--profile",
+        default="dist",
+        help=(
+            "Final Cargo profile (default: dist, panic=unwind, safe for `numenomics mcp` "
+            "and `stan_lift`; pass `--profile dist-bin` explicitly for smaller standalone "
+            "batch-CLI binaries with panic=abort)"
+        ),
     )
     ap.add_argument(
         "--instrument-profile",
@@ -418,7 +461,7 @@ def main() -> int:
         "--pgo-dir",
         type=Path,
         default=None,
-        help="Directory for .profraw and merged.profdata",
+        help="Parent directory for a unique script-owned PGO run subdirectory",
     )
     ap.add_argument(
         "--target-dir",
@@ -435,113 +478,119 @@ def main() -> int:
     ap.add_argument(
         "--keep-pgo-dir",
         action="store_true",
-        help="Keep raw .profraw files after build",
+        help="Keep the script-owned PGO run subdirectory (.profraw + merged.profdata) after build",
     )
-    args = ap.parse_args()
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
 
     repo_root = Path(__file__).resolve().parent.parent
     llvm_profdata = find_llvm_profdata()
     print(f"Using llvm-profdata: {llvm_profdata}", flush=True)
 
     target_dir = (args.target_dir or (repo_root / "target" / "pgo-build")).resolve()
-    pgo_dir = (args.pgo_dir or (target_dir / "profdata")).resolve()
-    if pgo_dir.exists():
-        shutil.rmtree(pgo_dir)
-    pgo_dir.mkdir(parents=True, exist_ok=True)
-    merged = pgo_dir / "merged.profdata"
+    pgo_base_dir = (args.pgo_dir or (target_dir / "profdata")).resolve()
+    run_dir = prepare_pgo_run_dir(pgo_base_dir)
+    merged = run_dir / "merged.profdata"
 
     base_env = os.environ.copy()
     base_env["CARGO_INCREMENTAL"] = "0"
     base_env["CARGO_TARGET_DIR"] = str(target_dir)
-    prev_rustflags = base_env.get("RUSTFLAGS", "").strip()
 
-    def with_rustflags(extra: str) -> dict[str, str]:
-        env = base_env.copy()
-        env["RUSTFLAGS"] = (
-            f"{prev_rustflags} {extra}".strip() if prev_rustflags else extra
-        )
-        return env
-
-    # Stage 1: Instrumented build
-    print("\n=== Stage 1/4: Building PGO-instrumented binary ===", flush=True)
-    inst_env = with_rustflags(f"-Cprofile-generate={pgo_dir}")
-    run_cmd(
-        [
-            "cargo",
-            "build",
-            "--locked",
-            "--profile",
-            args.instrument_profile,
-            "-p",
-            args.package,
-            "--bin",
-            args.bin_name,
-        ],
-        inst_env,
-        repo_root,
-    )
     ext = ".exe" if os.name == "nt" else ""
-    inst_bin = (
-        target_dir / profile_subdir(args.instrument_profile) / f"{args.bin_name}{ext}"
-    )
+    try:
+        # Stage 1: Instrumented build
+        print("\n=== Stage 1/4: Building PGO-instrumented binary ===", flush=True)
+        inst_env = build_encoded_rustflags_env(
+            base_env, [f"-Cprofile-generate={run_dir}"]
+        )
+        run_cmd(
+            [
+                "cargo",
+                "build",
+                "--locked",
+                "--profile",
+                args.instrument_profile,
+                "-p",
+                args.package,
+                "--bin",
+                args.bin_name,
+            ],
+            inst_env,
+            repo_root,
+        )
+        inst_bin = (
+            target_dir
+            / profile_subdir(args.instrument_profile)
+            / f"{args.bin_name}{ext}"
+        )
 
-    # Stage 2: Execute representative training workloads
-    print(
-        "\n=== Stage 2/4: Running representative PPL + Cascade + NUTS training corpus ===",
-        flush=True,
-    )
-    with tempfile.TemporaryDirectory(prefix="numenomics-pgo-corpus-") as tmp:
-        corpus = write_training_corpus(Path(tmp))
-        train_env = base_env.copy()
-        train_env["LLVM_PROFILE_FILE"] = str(pgo_dir / "default_%m_%p.profraw")
-        run_training_workloads(inst_bin, corpus, train_env, repo_root)
+        # Stage 2: Execute representative training workloads
+        print(
+            "\n=== Stage 2/4: Running representative PPL + Cascade + NUTS training corpus ===",
+            flush=True,
+        )
+        with tempfile.TemporaryDirectory(prefix="numenomics-pgo-corpus-") as tmp:
+            corpus = write_training_corpus(Path(tmp))
+            train_env = base_env.copy()
+            train_env["LLVM_PROFILE_FILE"] = str(run_dir / "default_%m_%p.profraw")
+            run_training_workloads(inst_bin, corpus, train_env, repo_root)
 
-    profraws = sorted(pgo_dir.glob("*.profraw"))
-    if not profraws:
-        raise RuntimeError(f"No .profraw files generated in {pgo_dir}")
-    print(f"Collected {len(profraws)} .profraw profile files", flush=True)
+        profraws = sorted(run_dir.glob("*.profraw"))
+        if not profraws:
+            raise RuntimeError(f"No .profraw files generated in {run_dir}")
+        print(f"Collected {len(profraws)} .profraw profile files", flush=True)
 
-    # Stage 3: Merge profiles
-    print("\n=== Stage 3/4: Merging LLVM profile data ===", flush=True)
-    run_cmd(
-        [str(llvm_profdata), "merge", "-o", str(merged), *[str(p) for p in profraws]],
-        base_env,
-        repo_root,
-    )
+        # Stage 3: Merge profiles
+        print("\n=== Stage 3/4: Merging LLVM profile data ===", flush=True)
+        run_cmd(
+            [
+                str(llvm_profdata),
+                "merge",
+                "-o",
+                str(merged),
+                *[str(p) for p in profraws],
+            ],
+            base_env,
+            repo_root,
+        )
 
-    # Stage 4: PGO-optimized final build
-    print(
-        f"\n=== Stage 4/4: Building PGO-optimized binary (--profile {args.profile}) ===",
-        flush=True,
-    )
-    opt_env = with_rustflags(f"-Cprofile-use={merged}")
-    run_cmd(
-        [
-            "cargo",
-            "build",
-            "--locked",
-            "--profile",
-            args.profile,
-            "-p",
-            args.package,
-            "--bin",
-            args.bin_name,
-        ],
-        opt_env,
-        repo_root,
-    )
-    final_bin = target_dir / profile_subdir(args.profile) / f"{args.bin_name}{ext}"
-    size_mib = final_bin.stat().st_size / (1024 * 1024)
-    print(f"\nBuilt PGO binary: {final_bin} ({size_mib:.3f} MiB)", flush=True)
+        # Stage 4: PGO-optimized final build
+        print(
+            f"\n=== Stage 4/4: Building PGO-optimized binary (--profile {args.profile}) ===",
+            flush=True,
+        )
+        opt_env = build_encoded_rustflags_env(base_env, [f"-Cprofile-use={merged}"])
+        run_cmd(
+            [
+                "cargo",
+                "build",
+                "--locked",
+                "--profile",
+                args.profile,
+                "-p",
+                args.package,
+                "--bin",
+                args.bin_name,
+            ],
+            opt_env,
+            repo_root,
+        )
+        final_bin = target_dir / profile_subdir(args.profile) / f"{args.bin_name}{ext}"
+        size_mib = final_bin.stat().st_size / (1024 * 1024)
+        print(f"\nBuilt PGO binary: {final_bin} ({size_mib:.3f} MiB)", flush=True)
 
-    if args.out_copy:
-        args.out_copy.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(final_bin, args.out_copy)
-        print(f"Copied PGO binary to: {args.out_copy}", flush=True)
-
-    if not args.keep_pgo_dir:
-        for p in profraws:
-            p.unlink(missing_ok=True)
+        if args.out_copy:
+            args.out_copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(final_bin, args.out_copy)
+            print(f"Copied PGO binary to: {args.out_copy}", flush=True)
+    finally:
+        if args.keep_pgo_dir:
+            print(f"Kept PGO run directory: {run_dir}", flush=True)
+        else:
+            shutil.rmtree(run_dir, ignore_errors=True)
 
     return 0
 

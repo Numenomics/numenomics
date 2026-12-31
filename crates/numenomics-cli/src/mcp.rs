@@ -492,11 +492,17 @@ fn write_fit_artifact(fit_path: &str, num_fit: &NumFit) -> Result<usize, String>
     Ok(bytes.len())
 }
 
+const MCP_ABORT_PROFILE_ERROR: &str = "numenomics mcp requires a `panic = \"unwind\"` build (e.g. `--profile dist` or `--profile release`) so background sampling jobs are isolated via `catch_unwind`; this binary was built with `panic = \"abort\"` (e.g. `--profile dist-bin`).";
+
 /// Runs the line-delimited JSON-RPC 2.0 MCP server over stdin/stdout.
 ///
 /// # Errors
-/// Returns an error string on stdin read or stdout write/flush failures.
+/// Returns an error string if the binary was built with `panic = "abort"`, or on stdin
+/// read or stdout write/flush failures.
 pub fn serve_mcp_stdio() -> Result<(), String> {
+    if cfg!(panic = "abort") {
+        return Err(MCP_ABORT_PROFILE_ERROR.to_owned());
+    }
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = stdin.lock();
@@ -510,8 +516,12 @@ pub fn serve_mcp_stdio() -> Result<(), String> {
 /// alive rather than aborting the server process.
 ///
 /// # Errors
-/// Returns an error string on underlying I/O read/write/flush failures.
+/// Returns an error string if the binary was built with `panic = "abort"`, or on
+/// underlying I/O read/write/flush failures.
 pub fn serve_mcp_io<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<(), String> {
+    if cfg!(panic = "abort") {
+        return Err(MCP_ABORT_PROFILE_ERROR.to_owned());
+    }
     let mut server = McpServer::new();
     let mut buf = Vec::new();
 

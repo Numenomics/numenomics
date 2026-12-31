@@ -3471,4 +3471,63 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn dense_rows_accumulate_matches_hvp_under_cancellation() {
+        for (p, cancel_col) in [(4_usize, 1_usize), (8, 4)] {
+            let mut r = vec![0.0_f64; p * p];
+            r[0] = 1e16;
+            r[cancel_col] = -1e16;
+            let mut q = vec![0.0_f64; p];
+            q[0] = 1.0;
+            let dense = DenseRows {
+                atoms: Index::Run(0),
+                r,
+                q,
+            };
+            let vals = vec![1.0_f64; p];
+            let d_vals = vec![0.0_f64; p];
+            let prec = 1.0;
+
+            let mut adj_grad = vec![0.0_f64; p];
+            let mut z = Vec::new();
+            let mut back = Vec::new();
+            let rss_grad = dense.accumulate::<true>(prec, &vals, &mut adj_grad, &mut z, &mut back);
+
+            let mut adj_nograd = vec![0.0_f64; p];
+            let rss_nograd =
+                dense.accumulate::<false>(prec, &vals, &mut adj_nograd, &mut z, &mut back);
+
+            let mut adj_hvp = vec![0.0_f64; p];
+            let mut d_adj_hvp = vec![0.0_f64; p];
+            let mut dz = Vec::new();
+            let mut d_back = Vec::new();
+            let (rss_hvp, d_rss_hvp) = dense.accumulate_hvp(
+                prec,
+                0.0,
+                &vals,
+                &d_vals,
+                &mut adj_hvp,
+                &mut d_adj_hvp,
+                &mut z,
+                &mut back,
+                &mut dz,
+                &mut d_back,
+            );
+
+            assert_eq!(rss_grad.to_bits(), 1.0_f64.to_bits(), "p={p}");
+            assert_eq!(rss_nograd.to_bits(), rss_hvp.to_bits(), "p={p}");
+            assert_eq!(rss_grad.to_bits(), rss_hvp.to_bits(), "p={p}");
+            assert_eq!(d_rss_hvp.to_bits(), 0.0_f64.to_bits(), "p={p}");
+            for j in 0..p {
+                assert_eq!(
+                    adj_grad[j].to_bits(),
+                    adj_hvp[j].to_bits(),
+                    "p={p}, j={j}: grad={} hvp={}",
+                    adj_grad[j],
+                    adj_hvp[j]
+                );
+            }
+        }
+    }
 }

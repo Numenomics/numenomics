@@ -1174,12 +1174,33 @@ unsafe fn gemv_row_major_accum_strided_avx2(
     }
 }
 
+#[inline]
+fn strided_required_len(rows: usize, cols: usize, stride: usize) -> usize {
+    if rows == 0 {
+        return 0;
+    }
+    (rows - 1)
+        .checked_mul(stride)
+        .and_then(|off| off.checked_add(cols))
+        .expect("gemv_t_accum_strided: (rows - 1) * stride + cols overflowed usize")
+}
+
+#[inline]
+fn upper_tri_required_len(p: usize) -> usize {
+    p.checked_mul(p)
+        .expect("upper_tri_residual_rss_grad: p * p overflowed usize")
+}
+
 /// Accumulating transposed row-major GEMV: `y[0..cols] += sum_{r=0..rows} coeff[r] * A[r, 0..cols]`
 /// where row `r` starts at `a[r * stride]`.
 ///
 /// On `x86_64` with AVX2 + FMA, executes the entire 4-row-batched accumulation inside a single
 /// `#[target_feature(enable = "avx2,fma")]` region (eliminating per-4-row dispatch and `vzeroupper`
 /// crossings).
+///
+/// # Panics
+/// Panics if `stride < cols`, `(rows - 1) * stride + cols` overflows `usize`, or any slice is too
+/// short for the requested dimensions.
 #[inline]
 pub fn gemv_t_accum_strided(
     a: &[f64],
@@ -1190,7 +1211,8 @@ pub fn gemv_t_accum_strided(
     y: &mut [f64],
 ) {
     assert!(stride >= cols);
-    assert!(rows == 0 || a.len() >= (rows - 1) * stride + cols);
+    let required = strided_required_len(rows, cols, stride);
+    assert!(a.len() >= required);
     assert!(coeff.len() >= rows);
     assert!(y.len() >= cols);
     let y = &mut y[..cols];
@@ -1284,6 +1306,10 @@ unsafe fn gemv_t_accum_strided_avx2(
 ///
 /// Executes inside a single 4-row-unrolled AVX2 + FMA region on `x86_64`, reusing `z` loads across
 /// 4 rows of `R` and fusing the `-prec * res` backprop via 4-way `axpy4_avx2`.
+///
+/// # Panics
+/// Panics if `q.len() * q.len()` overflows `usize`, or if `r`, `z`, or (when `GRAD`) `back` are
+/// too short.
 #[inline]
 #[must_use]
 pub fn upper_tri_residual_rss_grad<const GRAD: bool>(
@@ -1294,7 +1320,8 @@ pub fn upper_tri_residual_rss_grad<const GRAD: bool>(
     back: &mut [f64],
 ) -> f64 {
     let p = q.len();
-    assert!(r.len() >= p * p);
+    let required_r = upper_tri_required_len(p);
+    assert!(r.len() >= required_r);
     assert!(z.len() >= p);
     if GRAD {
         assert!(back.len() >= p);
@@ -1372,10 +1399,13 @@ unsafe fn upper_tri_residual_rss_grad_avx2<const GRAD: bool>(
             let r23 = *r2.add(i + 3);
             let r33 = *r3.add(i + 3);
 
-            let mut s0 = *q.add(i) + r00 * zi0 + r01 * zi1 + r02 * zi2 + r03 * zi3;
-            let mut s1 = *q.add(i + 1) + r11 * zi1 + r12 * zi2 + r13 * zi3;
-            let mut s2 = *q.add(i + 2) + r22 * zi2 + r23 * zi3;
-            let mut s3 = *q.add(i + 3) + r33 * zi3;
+            // Accumulate the full row dot product `R[i, i..p] · z[i..p]` BEFORE adding `q[i]`
+            // so large cancelling terms in `R * z` cannot wipe out a small `q[i]` (matching the
+            // portable scalar loop and `DenseRows::accumulate_hvp` reduction order).
+            let mut d0 = r00 * zi0 + r01 * zi1 + r02 * zi2 + r03 * zi3;
+            let mut d1 = r11 * zi1 + r12 * zi2 + r13 * zi3;
+            let mut d2 = r22 * zi2 + r23 * zi3;
+            let mut d3 = r33 * zi3;
 
             let mut j = i + 4;
             let mut a0 = _mm256_setzero_pd();
@@ -1413,18 +1443,22 @@ unsafe fn upper_tri_residual_rss_grad_avx2<const GRAD: bool>(
                 a3 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(j)), z0, a3);
                 j += 4;
             }
-            s0 += hsum256_pd(a0);
-            s1 += hsum256_pd(a1);
-            s2 += hsum256_pd(a2);
-            s3 += hsum256_pd(a3);
+            d0 += hsum256_pd(a0);
+            d1 += hsum256_pd(a1);
+            d2 += hsum256_pd(a2);
+            d3 += hsum256_pd(a3);
             while j < p {
                 let zj = *z.add(j);
-                s0 += *r0.add(j) * zj;
-                s1 += *r1.add(j) * zj;
-                s2 += *r2.add(j) * zj;
-                s3 += *r3.add(j) * zj;
+                d0 += *r0.add(j) * zj;
+                d1 += *r1.add(j) * zj;
+                d2 += *r2.add(j) * zj;
+                d3 += *r3.add(j) * zj;
                 j += 1;
             }
+            let s0 = *q.add(i) + d0;
+            let s1 = *q.add(i + 1) + d1;
+            let s2 = *q.add(i + 2) + d2;
+            let s3 = *q.add(i + 3) + d3;
             total += (s0 * s0 + s1 * s1) + (s2 * s2 + s3 * s3);
 
             if GRAD {
@@ -2758,6 +2792,57 @@ mod tests {
                 for j in 0..p {
                     let expected = 0.5 + (0..p).map(|i| q[i] * r[i * p + j]).sum::<f64>();
                     assert!((y_got[j] - expected).abs() <= 1e-11 * (1.0 + expected.abs()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "overflowed")]
+    fn gemv_t_accum_strided_rejects_stride_add_overflow() {
+        let a = [0.0_f64; 16];
+        let coeff = [1.0_f64; 2];
+        let mut y = [0.0_f64; 4];
+        gemv_t_accum_strided(&a, 2, 4, usize::MAX, &coeff, &mut y);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflowed")]
+    fn gemv_t_accum_strided_rejects_row_mul_overflow() {
+        let a = [0.0_f64; 16];
+        let mut y = [0.0_f64; 4];
+        gemv_t_accum_strided(&a, usize::MAX / 2 + 1, 4, 4, &[], &mut y);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflowed")]
+    fn upper_tri_residual_rss_grad_rejects_dim_sq_overflow() {
+        let _ = upper_tri_required_len(1_usize << (usize::BITS / 2));
+    }
+
+    #[test]
+    fn upper_tri_residual_rss_grad_preserves_small_q_under_rz_cancellation() {
+        // Adversarial cancellation: large R * z terms cancel to 0, leaving q[0] = 1.0 intact.
+        for (p, cancel_col) in [(4_usize, 1_usize), (5, 4), (8, 4), (12, 8)] {
+            let mut r = vec![0.0_f64; p * p];
+            r[0] = 1e16;
+            r[cancel_col] = -1e16;
+            let mut q = vec![0.0_f64; p];
+            q[0] = 1.0;
+            let z = vec![1.0_f64; p];
+            let prec = 1.0;
+
+            let mut back = vec![0.0_f64; p];
+            let rss_grad = upper_tri_residual_rss_grad::<true>(&r, &q, &z, prec, &mut back);
+            let rss_nograd = upper_tri_residual_rss_grad::<false>(&r, &q, &z, prec, &mut []);
+
+            assert_eq!(rss_grad.to_bits(), 1.0_f64.to_bits(), "p={p}");
+            assert_eq!(rss_nograd.to_bits(), 1.0_f64.to_bits(), "p={p}");
+            assert_eq!(back[0].to_bits(), (-1e16_f64).to_bits(), "p={p}");
+            assert_eq!(back[cancel_col].to_bits(), (1e16_f64).to_bits(), "p={p}");
+            for (j, &bj) in back.iter().enumerate() {
+                if j != 0 && j != cancel_col {
+                    assert_eq!(bj.to_bits(), 0.0_f64.to_bits(), "p={p}, j={j}");
                 }
             }
         }
