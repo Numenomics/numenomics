@@ -1,0 +1,122 @@
+name: Pudding Lean<->Rust Diff Fuzz
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/numenomics-kernels/**"
+      - "crates/numenomics-core/**"
+      - "crates/numenomics-cert/**"
+      - "crates/numenomics-passes/**"
+      - "crates/numenomics-algo/**"
+      - "crates/numenomics-cascade/**"
+      - "crates/numenomics-lower/**"
+      - "crates/numenomics-cli/**"
+      - "scripts/run_pudding_diff_fuzz.py"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/pudding-diff-fuzz.yml"
+  pull_request:
+    paths:
+      - "crates/numenomics-kernels/**"
+      - "crates/numenomics-core/**"
+      - "crates/numenomics-cert/**"
+      - "crates/numenomics-passes/**"
+      - "crates/numenomics-algo/**"
+      - "crates/numenomics-cascade/**"
+      - "crates/numenomics-lower/**"
+      - "crates/numenomics-cli/**"
+      - "scripts/run_pudding_diff_fuzz.py"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/pudding-diff-fuzz.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: pudding-diff-fuzz-${{ github.event_name == 'push' && 'main' || github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: "-D warnings"
+  PUDDING_COMMIT: "7693f8fb54c0c33fd9b522668e22d3805ab8a59d"
+
+jobs:
+  pudding-diff-fuzz:
+    name: Lean<->Rust plan_validator & DiffRef Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout pinned Numenomics/pudding@7693f8fb
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Numenomics/pudding
+          ref: 7693f8fb54c0c33fd9b522668e22d3805ab8a59d
+          path: .pudding
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "pudding-diff-fuzz"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cache Lean elan toolchain & pinned plan_validator build
+        id: cache-lean
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.elan
+            .pudding/lean/.lake/packages
+            .pudding/lean/.lake/build
+          key: pudding-plan-validator-${{ runner.os }}-${{ runner.arch }}-7693f8fb54c0c33fd9b522668e22d3805ab8a59d
+
+      - name: Install elan if not cached
+        run: |
+          set -euo pipefail
+          if [ ! -x "${HOME}/.elan/bin/lake" ]; then
+            curl -fsSL \
+              -o "${RUNNER_TEMP}/elan-init.sh" \
+              "https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh"
+            sh "${RUNNER_TEMP}/elan-init.sh" -y --default-toolchain none
+          fi
+          echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
+          (cd .pudding/lean && "${HOME}/.elan/bin/lake" --version)
+
+      - name: Build pinned pudding plan_validator (zero Mathlib build)
+        working-directory: .pudding/lean
+        run: |
+          set -euo pipefail
+          if [ ! -x ".lake/build/bin/plan_validator" ]; then
+            lake build plan_validator
+          fi
+          bash test_plan_validator/run_tests.sh
+
+      - name: Build Rust differential fuzzing corpus generator
+        run: >-
+          cargo build --locked
+          -p numenomics-cli
+          --example pudding_diff_fuzz
+
+      - name: Run Layer-2 Lean<->Rust differential fuzzing & --plan-json gate
+        run: >-
+          python3 scripts/run_pudding_diff_fuzz.py
+          --plan-validator .pudding/lean/.lake/build/bin/plan_validator
+          --generator-bin target/debug/examples/pudding_diff_fuzz

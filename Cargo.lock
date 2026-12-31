@@ -822,8 +822,10 @@ dependencies = [
 name = "numenomics-cli"
 version = "0.9.1"
 dependencies = [
+ "numenomics-algo",
  "numenomics-cert",
  "numenomics-core",
+ "numenomics-kernels",
  "numenomics-lower",
  "numenomics-model",
  "numenomics-passes",
