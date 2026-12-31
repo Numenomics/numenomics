@@ -209,12 +209,22 @@ impl SubspaceFunnel {
                 }
             }
         }
-        // Re-orthonormalize constructor directions to full precision.
+        // Re-orthonormalize constructor directions to full precision and canonicalize child
+        // signs (largest-magnitude entry positive) so orientation is deterministic across seeds.
         let mut normed: Vec<Vec<f64>> = Vec::with_capacity(directions.len());
-        for a in directions {
+        for (idx, a) in directions.into_iter().enumerate() {
             let mut v = a.clone();
             if !orthonormalize(&mut v, &normed) {
                 return None;
+            }
+            if idx > 0 {
+                if let Some(&dom) = v.iter().max_by(|x, y| x.abs().total_cmp(&y.abs()))
+                    && dom < 0.0
+                {
+                    for entry in &mut v {
+                        *entry = -*entry;
+                    }
+                }
             }
             normed.push(v);
         }
@@ -311,6 +321,29 @@ impl SubspaceFunnel {
             }
             simd::gemv_t_accum_strided(&self.children_flat, r_len, d, d, gz, grad_w);
         });
+    }
+
+    /// Fast `O(n d)` zero-eval score/position dispersion screen on pooled chain histories.
+    /// Returns `true` iff any coordinate or standardized score norm exhibits heavy funnel/ridge
+    /// dispersion warranting black-box funnel transport probes.
+    #[must_use]
+    pub(super) fn has_funnel_signal_histories(chains: &[(&[Vec<f64>], &[Vec<f64>])]) -> bool {
+        let Some(first) = chains.iter().find_map(|(p, _)| p.first()) else {
+            return false;
+        };
+        let d = first.len();
+        if !(2..=super::MAX_DENSE_TRANSPORT_DIM).contains(&d) {
+            return false;
+        }
+        let mut draws = Draws::new(d);
+        for (positions, grads) in chains {
+            let len = positions.len().min(grads.len());
+            for (p, g) in positions.iter().zip(*grads).take(len) {
+                draws.push(p, g);
+            }
+        }
+        draws.subsample_uniform_in_place(MAX_FIT_TRAIN_DRAWS.max(8 * d));
+        has_funnel_signal(&draws)
     }
 
     /// Fit from warmup draws and their gradients, given per chain in the order they were made.
@@ -2018,14 +2051,10 @@ fn shared_log_scale(
     }
     let plain = weighted_scatter(&white, q, &vec![0.0; q], |_| 1.0);
     let (values, vectors) = linalg::sym_eig(&plain, q);
-    let top = (0..q).max_by(|&a, &b| values[a].total_cmp(&values[b]))?;
-    let top: Vec<f64> = (0..q).map(|i| vectors[i * q + top]).collect();
-    let start: Vec<f64> = white
-        .chunks_exact(q)
-        .map(|row| -dot(row, &top).abs().max(1e-300).ln())
-        .collect();
-    let (mut slopes, _) = Regression::on(&draws.x)?.fit_huber(&start);
+    let mut eig_order: Vec<usize> = (0..q).collect();
+    eig_order.sort_by(|&a, &b| values[b].total_cmp(&values[a]));
 
+    let reg = Regression::on(&draws.x)?;
     let eval_slopes = |slopes: &[f64], cutoff: Option<f64>| -> Option<TopPairState> {
         let raw_phi = combination(slopes, &draws.x, n);
         if raw_phi.iter().any(|p| !p.is_finite()) {
@@ -2037,32 +2066,73 @@ fn shared_log_scale(
             .collect();
         ctx.eval_top(&phi, cutoff)
     };
-    let mut state = eval_slopes(&slopes, None)?;
-    for _ in 0..MAX_ROUNDS {
+
+    // Multi-start over the top `min(4, q)` score-dispersion eigenvectors of `plain` to eliminate
+    // seed-dependent local-minimum jitter when child eigenvalues are near-degenerate or a
+    // non-child direction has comparable bulk dispersion.
+    let n_starts = q.min(4);
+    let mut ranked_starts: Vec<(f64, Vec<f64>, TopPairState)> = Vec::with_capacity(n_starts);
+    for &eig_idx in eig_order.iter().take(n_starts) {
         if deadline.is_some_and(|dl| dl.passed()) {
             return None;
         }
-        // Down to rounding there is nothing more to learn.
-        if state.residual_norm < f64::EPSILON.sqrt() {
-            break;
+        let dir: Vec<f64> = (0..q).map(|i| vectors[i * q + eig_idx]).collect();
+        let start_y: Vec<f64> = white
+            .chunks_exact(q)
+            .map(|row| -dot(row, &dir).abs().max(1e-300).ln())
+            .collect();
+        let (cand_slopes, _) = reg.fit_huber(&start_y);
+        if let Some(st) = eval_slopes(&cand_slopes, None) {
+            ranked_starts.push((st.residual_norm, cand_slopes, st));
         }
-        let Some(mut step) = ctx.step_from_state(&state) else {
-            break;
-        };
-        let target = state.residual_norm * (1.0 - TOLERANCE);
-        let better = (0..MAX_HALVINGS).find_map(|_| {
-            let next: Vec<f64> = slopes.iter().zip(&step).map(|(a, b)| a + b).collect();
-            step.iter_mut().for_each(|s| *s /= 2.0);
-            let next_state = eval_slopes(&next, Some(target))?;
-            (next_state.residual_norm < target).then_some((next, next_state))
-        });
-        let Some((next_slopes, next_state)) = better else {
-            break;
-        };
-        slopes = next_slopes;
-        state = next_state;
     }
-    Some(slopes)
+    if ranked_starts.is_empty() {
+        return None;
+    }
+    ranked_starts.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let run_gn = |mut slopes: Vec<f64>, mut state: TopPairState| -> Option<(Vec<f64>, f64)> {
+        for _ in 0..MAX_ROUNDS {
+            if deadline.is_some_and(|dl| dl.passed()) {
+                return None;
+            }
+            // Down to rounding there is nothing more to learn.
+            if state.residual_norm < f64::EPSILON.sqrt() {
+                break;
+            }
+            let Some(mut step) = ctx.step_from_state(&state) else {
+                break;
+            };
+            let target = state.residual_norm * (1.0 - TOLERANCE);
+            let better = (0..MAX_HALVINGS).find_map(|_| {
+                let next: Vec<f64> = slopes.iter().zip(&step).map(|(a, b)| a + b).collect();
+                step.iter_mut().for_each(|s| *s /= 2.0);
+                let next_state = eval_slopes(&next, Some(target))?;
+                (next_state.residual_norm < target).then_some((next, next_state))
+            });
+            let Some((next_slopes, next_state)) = better else {
+                break;
+            };
+            slopes = next_slopes;
+            state = next_state;
+        }
+        Some((slopes, state.residual_norm))
+    };
+
+    let mut iter = ranked_starts.into_iter();
+    let (_, best_s0, best_st0) = iter.next()?;
+    let (mut best_slopes, mut best_res) = run_gn(best_s0, best_st0)?;
+    // If the first GN start did not converge tightly, try the second-best eigenvector start.
+    if best_res >= 0.25
+        && let Some((_, s1, st1)) = iter.next()
+        && let Some((slopes1, res1)) = run_gn(s1, st1)
+        && res1 < best_res
+    {
+        best_slopes = slopes1;
+        best_res = res1;
+    }
+    let _ = best_res;
+    Some(best_slopes)
 }
 
 /// `ln(|x| / |s|) / 2`, computed in log space (`0.5 * (ln|x| - ln|s|)`) to avoid overflow/underflow.

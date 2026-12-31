@@ -2070,13 +2070,30 @@ fn recover_driver_from_cluster(
         .map(|j| (0..d).map(|i| q_mat[(i, j)]).collect())
         .collect();
 
+    // Use two deterministic orthogonal balanced combinations of `Q_B` columns first (falling back
+    // to random directions only if a deterministic direction is numerically degenerate `qe <= 0`
+    // after deflation), while remaining strictly fail-closed on non-Gaussianity or leakage.
     let mut estimates: Vec<(Vec<f64>, f64)> = Vec::with_capacity(2);
-    for _probe in 0..2 {
-        // Random unit vector in span(Q_B).
+    for probe in 0..4_usize {
+        if estimates.len() >= 2 {
+            break;
+        }
         let mut e = vec![0.0_f64; d];
-        for col in &q_cols {
-            let z = rng.normal_f64();
-            simd::axpy(&mut e, z, col);
+        if probe < 2 {
+            let inv_sqrt_c = (c as f64).sqrt().recip();
+            for (col_idx, col) in q_cols.iter().enumerate() {
+                let sign = if probe == 0 || col_idx % 2 == 0 {
+                    1.0_f64
+                } else {
+                    -1.0_f64
+                };
+                simd::axpy(&mut e, sign * inv_sqrt_c, col);
+            }
+        } else {
+            for col in &q_cols {
+                let z = rng.normal_f64();
+                simd::axpy(&mut e, z, col);
+            }
         }
         // Deflate against already-discovered drivers within span(Q_B) when dimension permits,
         // avoiding second-difference leakage from deeper orthogonal drivers.
@@ -2098,7 +2115,7 @@ fn recover_driver_from_cluster(
         let h1_e = linalg::matvec(h1, d, d, &e);
         let qe = -simd::dot(&e, &h1_e);
         if !qe.is_finite() || qe <= 1e-12 {
-            return None;
+            continue;
         }
         let inv_sqrt_qe = 1.0 / qe.sqrt();
         for v in &mut e {
@@ -2147,6 +2164,10 @@ fn recover_driver_from_cluster(
         }
         let parity_err = ratio.ln().abs();
         estimates.push((a_est, parity_err));
+    }
+
+    if estimates.len() < 2 {
+        return None;
     }
 
     // Two-probe consistency check.
@@ -2655,15 +2676,27 @@ fn verify_block_unseen_and_prior_frac(
             }
         };
 
-    // 2. Random child direction inside span(C_k).
-    let mut covec_rand = vec![0.0_f64; d];
+    // 2. Deterministic balanced child direction inside span(C_k) (with random fallback if
+    //    degenerate) to eliminate seed jitter in unseen curvature verification.
+    let mut covec_det = vec![0.0_f64; d];
     for r_i in 0..block.rank {
-        let coeff = rng.normal_f64();
+        let sign = if r_i % 2 == 0 { 1.0_f64 } else { -1.0_f64 };
         let row = &block.c_mat[r_i * d..(r_i + 1) * d];
-        simd::axpy(&mut covec_rand, coeff, row);
+        simd::axpy(&mut covec_det, sign, row);
     }
-    let Some((dir_rand, c_rand_sq)) = make_child_dir(&covec_rand) else {
-        return Err("degenerate random child dir".to_owned());
+    let (dir_rand, c_rand_sq) = if let Some(pair) = make_child_dir(&covec_det) {
+        pair
+    } else {
+        let mut covec_rand = vec![0.0_f64; d];
+        for r_i in 0..block.rank {
+            let coeff = rng.normal_f64();
+            let row = &block.c_mat[r_i * d..(r_i + 1) * d];
+            simd::axpy(&mut covec_rand, coeff, row);
+        }
+        let Some(pair) = make_child_dir(&covec_rand) else {
+            return Err("degenerate random child dir".to_owned());
+        };
+        pair
     };
 
     // 3. Unseen neck-depth check at `z0 + s_chk * v` (`s_neck ± 0.5`).

@@ -1411,7 +1411,10 @@ fn mams_transition<E: GradEvaluator>(
         } => {
             let log_alpha = (lp_prop - *lp_cur) + log_jac;
             let delta_e = -log_alpha;
-            if !log_alpha.is_finite() || delta_e > MAX_DELTA_E {
+            // Symmetric divergence guard `|Delta H| <= B`
+            // (`pudding@7693f8fb` `V010MamsGuard.symGuardAccept_mams_detailed_balance`):
+            // a one-sided `Delta H <= B` guard breaks detailed balance whenever `Delta H < -B`.
+            if !log_alpha.is_finite() || delta_e.abs() > MAX_DELTA_E {
                 (0.0, false, true)
             } else {
                 let prob = if log_alpha >= 0.0 {
@@ -4104,5 +4107,102 @@ mod tests {
                 "dim={dim} near-antiparallel delta=36 kick must return NaN, got {log_j_near}"
             );
         }
+    }
+
+    /// Verify symmetric `|Delta H| <= MAX_DELTA_E` divergence guard
+    /// (`pudding@7693f8fb` `V010MamsGuard.symGuardAccept_mams_detailed_balance`):
+    /// on an exact time-reversed pair `(x0, u0) <-> (x1, -u1)` with `|Delta H| > MAX_DELTA_E`,
+    /// BOTH `Delta H < -MAX_DELTA_E` and `Delta H > +MAX_DELTA_E` must be rejected as divergent.
+    #[test]
+    fn symmetric_divergence_guard_rejects_both_signs_of_large_delta_e() {
+        let mut target = DiagGaussianEval {
+            means: vec![0.0],
+            stds: vec![1.0],
+        };
+        let metric = LowRankDiagMetric::diagonal(&[1.0]);
+        let mut ws = MamsWorkspace::new(1);
+        let mut eval_count = 0_u64;
+
+        // Exact 1-step leapfrog pair on N(0, 1) with eps = 1.0 from (x0 = 200, u0 = 0):
+        // p_half = -100, x1 = 100, p1 = -150 -> lp1 - lp0 = +15000, log_jac = -11250
+        // => delta_e_fwd = -3750 < -MAX_DELTA_E; exact time-reverse (x1 = 100, u1_rev = +150)
+        // maps back to (x0 = 200, u0 = 0) with delta_e_rev = +3750 > +MAX_DELTA_E.
+        let x0 = [200.0_f64];
+        let u0 = [0.0_f64];
+        let lp0 = -20_000.0_f64;
+        ws.theta_cur.copy_from_slice(&x0);
+        ws.x_cur.copy_from_slice(&x0);
+        ws.grad_cur.copy_from_slice(&[-200.0]);
+        ws.u_cur.copy_from_slice(&u0);
+        let outcome = integrate_leapfrog_1d(&mut target, &metric, 1.0, 1, &mut ws, &mut eval_count)
+            .expect("1D trajectory integrates");
+        let (lp1, log_jac_fwd) = match outcome {
+            TrajectoryOutcome::Valid {
+                lp_prop, log_jac, ..
+            } => (lp_prop, log_jac),
+            other => panic!("expected Valid trajectory, got {other:?}"),
+        };
+        let delta_e_fwd = -((lp1 - lp0) + log_jac_fwd);
+        assert!(
+            delta_e_fwd < -MAX_DELTA_E,
+            "expected large negative forward delta_e < -{MAX_DELTA_E}, got {delta_e_fwd}"
+        );
+        let x1 = ws.theta_prop.clone();
+        let g1 = ws.grad_prop.clone();
+        let u1_rev: Vec<f64> = ws.u_prop.iter().map(|&v| -v).collect();
+
+        // Forward direction (`delta_e < -MAX_DELTA_E`): must reject as divergent.
+        let mut rng = Substream::new(2026_0901, PhaseDomain::Production, 0, 0);
+        ws.theta_cur.copy_from_slice(&x0);
+        ws.x_cur.copy_from_slice(&x0);
+        ws.grad_cur.copy_from_slice(&[-200.0]);
+        ws.u_cur.copy_from_slice(&u0);
+        let mut lp_cur_fwd = lp0;
+        let (prob_neg, acc_neg, div_neg) = mams_transition(
+            &mut target,
+            &mut lp_cur_fwd,
+            &metric,
+            1.0,
+            1,
+            0.0,
+            false,
+            false,
+            &mut rng,
+            &mut ws,
+            &mut eval_count,
+        )
+        .expect("mams_transition forward succeeds");
+        assert!(
+            div_neg && !acc_neg && prob_neg == 0.0,
+            "symmetric guard must reject negative delta_e={delta_e_fwd} (prob={prob_neg}, acc={acc_neg}, div={div_neg})"
+        );
+        assert_eq!(ws.theta_cur, x0);
+
+        // Reverse direction (`delta_e = -delta_e_fwd > +MAX_DELTA_E`): must also reject as divergent.
+        ws.theta_cur.copy_from_slice(&x1);
+        ws.x_cur.copy_from_slice(&x1);
+        ws.grad_cur.copy_from_slice(&g1);
+        ws.u_cur.copy_from_slice(&u1_rev);
+        let mut lp_cur_rev = lp1;
+        let (prob_pos, acc_pos, div_pos) = mams_transition(
+            &mut target,
+            &mut lp_cur_rev,
+            &metric,
+            1.0,
+            1,
+            0.0,
+            false,
+            false,
+            &mut rng,
+            &mut ws,
+            &mut eval_count,
+        )
+        .expect("mams_transition reverse succeeds");
+        assert!(
+            div_pos && !acc_pos && prob_pos == 0.0,
+            "symmetric guard must reject positive delta_e={} (prob={prob_pos}, acc={acc_pos}, div={div_pos})",
+            -delta_e_fwd
+        );
+        assert_eq!(ws.theta_cur, x1);
     }
 }
