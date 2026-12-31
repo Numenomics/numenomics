@@ -48,6 +48,8 @@ SEMVER_RE = re.compile(
 H2_BOUNDARY_RE = re.compile(r"^ {0,3}##(?:\s+|$)")
 ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:\s+.*)?$")
 THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$")
+LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d{1,9}[.)])(?:\s+|$)")
+BLOCKQUOTE_RE = re.compile(r"^ {0,3}>")
 FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 LINK_REF_RE = re.compile(r"^\[[^\]]+\]:\s+\S+")
 
@@ -202,6 +204,8 @@ def _is_paragraph_break(line: str) -> bool:
         or _match_fence_open(line) is not None
         or bool(ATX_HEADING_RE.match(line))
         or bool(THEMATIC_BREAK_RE.match(line))
+        or bool(LIST_ITEM_RE.match(line))
+        or bool(BLOCKQUOTE_RE.match(line))
     )
 
 
@@ -262,10 +266,15 @@ def _strip_html_comments_line(
                 run_end += 1
             tick_count = run_end - pos
             close_end = _find_closing_backticks(line, run_end, tick_count)
+            # ATX headings are single-line CommonMark blocks; backticks on a heading
+            # line must never look ahead into subsequent lines.
+            on_atx_heading = bool(ATX_HEADING_RE.match("".join(out)))
             if close_end is not None:
                 out.append(line[pos:close_end])
                 pos = close_end
-            elif _has_closing_backticks_in_paragraph(lines, line_idx + 1, tick_count):
+            elif not on_atx_heading and _has_closing_backticks_in_paragraph(
+                lines, line_idx + 1, tick_count
+            ):
                 out.append(line[pos:])
                 return "".join(out), False, tick_count
             else:

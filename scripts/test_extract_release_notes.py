@@ -233,6 +233,50 @@ class ExtractReleaseNotesTests(unittest.TestCase):
         with self.assertRaises(ern.ReleaseNotesError):
             ern.extract_changelog_section(unclosed_then_comment, "0.9.0")
 
+    def test_atx_heading_list_item_and_blockquote_isolate_stray_backticks(self) -> None:
+        # 1. Stray backtick on an ATX heading line must not span into the next line.
+        heading_stray_tick = (
+            "# Changelog\n\n"
+            "## [1.0.0] — `foo\n"
+            "<!--\n"
+            "## [0.9.0]\n"
+            "- Hidden ` backtick inside comment\n"
+            "-->\n"
+            "- Real release note.\n"
+            "## [0.8.0]\n"
+            "- Older release.\n"
+        )
+        sec_heading = ern.extract_changelog_section(heading_stray_tick, "1.0.0")
+        self.assertIn("- Real release note.", sec_heading)
+        self.assertNotIn("Older release.", sec_heading)
+        with self.assertRaises(ern.ReleaseNotesError):
+            ern.extract_changelog_section(heading_stray_tick, "0.9.0")
+
+        # 2. Stray backtick in one list item must not span across a new list item or blockquote.
+        list_and_quote_boundary = (
+            "# Changelog\n\n"
+            "## [1.0.0]\n"
+            "- First item with stray ` backtick\n"
+            "- Second item <!--\n"
+            "## [0.9.0]\n"
+            "- Hidden ` backtick inside list comment\n"
+            "-->\n"
+            "1. Ordered item with stray ` backtick\n"
+            "> Blockquote <!--\n"
+            "## [0.8.5]\n"
+            "- Hidden ` backtick inside blockquote comment\n"
+            "-->\n"
+            "## [0.8.0]\n"
+            "- Older release.\n"
+        )
+        sec_list = ern.extract_changelog_section(list_and_quote_boundary, "1.0.0")
+        self.assertIn("First item with stray ` backtick", sec_list)
+        self.assertNotIn("Older release.", sec_list)
+        with self.assertRaises(ern.ReleaseNotesError):
+            ern.extract_changelog_section(list_and_quote_boundary, "0.9.0")
+        with self.assertRaises(ern.ReleaseNotesError):
+            ern.extract_changelog_section(list_and_quote_boundary, "0.8.5")
+
     def test_multiline_html_comment_starting_on_heading_line(self) -> None:
         comment_only_from_heading = (
             "# Changelog\n\n"
