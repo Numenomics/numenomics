@@ -436,6 +436,178 @@ impl NativeDensityBuilder {
         Ok(out[0].clone())
     }
 
+    /// Regularized lower incomplete gamma `P(a, x)` with exact reverse-mode AD.
+    ///
+    /// # Errors
+    /// Returns an error string if lowering fails.
+    pub fn gamma_p(&mut self, a: Expr, x: Expr) -> Result<Expr, String> {
+        if let (Some(av), Some(xv)) = (a.as_const(), x.as_const()) {
+            return Ok(Expr::c(numenomics_core::special::gamma_p(av, xv)));
+        }
+        let out = self.inner.call(ArrayMap::GammaP, &[a, x])?;
+        Ok(out[0].clone())
+    }
+
+    /// Regularized upper incomplete gamma `Q(a, x)` with exact reverse-mode AD.
+    ///
+    /// # Errors
+    /// Returns an error string if lowering fails.
+    pub fn gamma_q(&mut self, a: Expr, x: Expr) -> Result<Expr, String> {
+        if let (Some(av), Some(xv)) = (a.as_const(), x.as_const()) {
+            return Ok(Expr::c(numenomics_core::special::gamma_q(av, xv)));
+        }
+        let out = self.inner.call(ArrayMap::GammaQ, &[a, x])?;
+        Ok(out[0].clone())
+    }
+
+    /// Log regularized lower incomplete gamma `ln P(a, x)` with exact reverse-mode AD.
+    ///
+    /// # Errors
+    /// Returns an error string if lowering fails.
+    pub fn log_gamma_p(&mut self, a: Expr, x: Expr) -> Result<Expr, String> {
+        if let (Some(av), Some(xv)) = (a.as_const(), x.as_const()) {
+            return Ok(Expr::c(numenomics_core::special::log_gamma_p(av, xv)));
+        }
+        let out = self.inner.call(ArrayMap::LogGammaP, &[a, x])?;
+        Ok(out[0].clone())
+    }
+
+    /// Log regularized upper incomplete gamma `ln Q(a, x)` with exact reverse-mode AD.
+    ///
+    /// # Errors
+    /// Returns an error string if lowering fails.
+    pub fn log_gamma_q(&mut self, a: Expr, x: Expr) -> Result<Expr, String> {
+        if let (Some(av), Some(xv)) = (a.as_const(), x.as_const()) {
+            return Ok(Expr::c(numenomics_core::special::log_gamma_q(av, xv)));
+        }
+        let out = self.inner.call(ArrayMap::LogGammaQ, &[a, x])?;
+        Ok(out[0].clone())
+    }
+
+    /// Regularized incomplete beta `I_x(a, b)` with exact reverse-mode AD.
+    ///
+    /// # Errors
+    /// Returns an error string if lowering fails.
+    pub fn inc_beta(&mut self, a: Expr, b: Expr, x: Expr) -> Result<Expr, String> {
+        if let (Some(av), Some(bv), Some(xv)) = (a.as_const(), b.as_const(), x.as_const()) {
+            return Ok(Expr::c(numenomics_core::special::inc_beta(av, bv, xv)));
+        }
+        let out = self.inner.call(ArrayMap::IncBeta, &[a, b, x])?;
+        Ok(out[0].clone())
+    }
+
+    /// Log regularized incomplete beta `ln I_x(a, b)` with exact reverse-mode AD.
+    ///
+    /// # Errors
+    /// Returns an error string if lowering fails.
+    pub fn log_inc_beta(&mut self, a: Expr, b: Expr, x: Expr) -> Result<Expr, String> {
+        if let (Some(av), Some(bv), Some(xv)) = (a.as_const(), b.as_const(), x.as_const()) {
+            return Ok(Expr::c(numenomics_core::special::log_inc_beta(av, bv, xv)));
+        }
+        let out = self.inner.call(ArrayMap::LogIncBeta, &[a, b, x])?;
+        Ok(out[0].clone())
+    }
+
+    /// Complementary log regularized incomplete beta `ln(1 - I_x(a, b))` with exact reverse-mode AD.
+    ///
+    /// # Errors
+    /// Returns an error string if lowering fails.
+    pub fn log_inc_beta_comp(&mut self, a: Expr, b: Expr, x: Expr) -> Result<Expr, String> {
+        if let (Some(av), Some(bv), Some(xv)) = (a.as_const(), b.as_const(), x.as_const()) {
+            return Ok(Expr::c(numenomics_core::special::log_inc_beta_comp(
+                av, bv, xv,
+            )));
+        }
+        let out = self.inner.call(ArrayMap::LogIncBetaComp, &[a, b, x])?;
+        Ok(out[0].clone())
+    }
+
+    /// Cancellation-free `ln I_{u / (u + v)}(a, b)` with exact reverse-mode AD.
+    ///
+    /// # Errors
+    /// Returns an error string if lowering fails.
+    pub fn log_inc_beta_ratio(
+        &mut self,
+        a: Expr,
+        b: Expr,
+        u: Expr,
+        v: Expr,
+    ) -> Result<Expr, String> {
+        if let (Some(av), Some(bv), Some(uv), Some(vv)) =
+            (a.as_const(), b.as_const(), u.as_const(), v.as_const())
+        {
+            return Ok(Expr::c(numenomics_core::special::log_inc_beta_ratio(
+                av, bv, uv, vv,
+            )));
+        }
+        let out = self.inner.call(ArrayMap::LogIncBetaRatio, &[a, b, u, v])?;
+        Ok(out[0].clone())
+    }
+
+    /// Log complementary CDF `ln P(X > x)` of `student_t(nu, mu, sigma)` with exact reverse-mode AD.
+    ///
+    /// # Errors
+    /// Returns an error string if lowering fails.
+    pub fn student_t_lccdf(
+        &mut self,
+        x: Expr,
+        nu: Expr,
+        mu: Expr,
+        sigma: Expr,
+    ) -> Result<Expr, String> {
+        if let (Some(xv), Some(nuv), Some(muv), Some(sv)) =
+            (x.as_const(), nu.as_const(), mu.as_const(), sigma.as_const())
+        {
+            return Ok(Expr::c(numenomics_core::special::student_t_lccdf(
+                xv, nuv, muv, sv,
+            )));
+        }
+        let out = self
+            .inner
+            .call(ArrayMap::StudentTLccdf, &[x, nu, mu, sigma])?;
+        Ok(out[0].clone())
+    }
+
+    /// Log CDF `ln P(X <= x)` of `half_student_t(nu, sigma)` with exact reverse-mode AD.
+    ///
+    /// # Errors
+    /// Returns an error string if lowering fails.
+    pub fn half_student_t_lcdf(&mut self, x: Expr, nu: Expr, sigma: Expr) -> Result<Expr, String> {
+        if let (Some(xv), Some(nuv), Some(sv)) = (x.as_const(), nu.as_const(), sigma.as_const()) {
+            return Ok(Expr::c(numenomics_core::special::half_student_t_lcdf(
+                xv, nuv, sv,
+            )));
+        }
+        let out = self
+            .inner
+            .call(ArrayMap::HalfStudentTLcdf, &[x, nu, sigma])?;
+        Ok(out[0].clone())
+    }
+
+    /// Piecewise-constant integer floor `floor(x)` (constant-folded when `x` is constant).
+    ///
+    /// # Errors
+    /// Returns an error string if lowering fails.
+    pub fn floor(&mut self, x: Expr) -> Result<Expr, String> {
+        if let Some(xv) = x.as_const() {
+            return Ok(Expr::c(xv.floor()));
+        }
+        let out = self.inner.call(ArrayMap::Floor, &[x])?;
+        Ok(out[0].clone())
+    }
+
+    /// Piecewise-constant integer ceiling `ceil(x)` (constant-folded when `x` is constant).
+    ///
+    /// # Errors
+    /// Returns an error string if lowering fails.
+    pub fn ceil(&mut self, x: Expr) -> Result<Expr, String> {
+        if let Some(xv) = x.as_const() {
+            return Ok(Expr::c(xv.ceil()));
+        }
+        let out = self.inner.call(ArrayMap::Ceil, &[x])?;
+        Ok(out[0].clone())
+    }
+
     /// Lane-vectorized branchless `select(cmp(lhs[i], rhs[i]), then_vals[i], else_vals[i])`
     /// over `n = lhs.len()` lanes.
     ///

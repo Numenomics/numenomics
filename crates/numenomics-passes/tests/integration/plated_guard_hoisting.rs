@@ -972,13 +972,15 @@ model trunc_zero_bound_hvp {
     x ~ normal(0, 1) | trunc(lo, hi)
 }
 ";
+    // 4 scalar CondBranches: `x < lo`, `x > hi`, dynamic `witness_gt(hi, lo)`, plus the
+    // deep-tail upper/lower `log_diff_exp` switch (`lcdf(lo) > -ln 2`).
     assert_full_parity(
         trunc_zero_src,
         "trunc_zero_bound_hvp",
         &BoundData::new(),
         &DataEnv::new(),
         &[0.0, 1.5, 0.5],
-        3,
+        4,
         0,
     );
 }
