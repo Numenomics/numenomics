@@ -802,9 +802,22 @@ fn expr_uses_only_combined_sum(d: &Density<Constrained>, e: ExprId, mu: VarId, u
     };
     match &node.kind {
         ExprKind::Atom { .. } => true,
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+        ExprKind::Map { args, .. } => args
             .iter()
             .all(|&a| expr_uses_only_combined_sum(d, a, mu, u)),
+        ExprKind::Call { kernel, args } => {
+            // `HelmertCollapse` preserves `user_odes` verbatim without rewriting `ode.rhs`, so
+            // any reference to `mu` or `u` inside a called user ODE RHS would leave a dangling
+            // variable reference (or leak standalone `mu`/`u`).
+            if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                && let Some(ode) = d.user_ode(ode_id)
+                && (expr_uses_var(d, ode.rhs, mu) || expr_uses_var(d, ode.rhs, u))
+            {
+                return false;
+            }
+            args.iter()
+                .all(|&a| expr_uses_only_combined_sum(d, a, mu, u))
+        }
         ExprKind::Reduce { arg, .. } => expr_uses_only_combined_sum(d, *arg, mu, u),
         ExprKind::Gather { source, index, .. } => {
             expr_uses_only_combined_sum(d, *source, mu, u)
@@ -889,6 +902,11 @@ fn all_uses_are_combined_sum(
     mu_prior_id: FactorId,
     u_prior_id: FactorId,
 ) -> bool {
+    for ode in &d.user_odes {
+        if expr_uses_var(d, ode.rhs, mu) || expr_uses_var(d, ode.rhs, u) {
+            return false;
+        }
+    }
     for dv in &d.deterministic_vars {
         if let Some(init) = dv.init
             && !expr_uses_only_combined_sum(d, init, mu, u)

@@ -846,3 +846,202 @@ model pot_dot_linreg[N, P](X: real[N, P], y: real[N]) {
         );
     }
 }
+
+#[test]
+fn hostile_gate_shard2_end_to_end_audit_plan_regressions() {
+    // P0-1: `nested_pc[H, J]` hierarchical model with plate-indexed `loc = v[h[j]]` and `scale = tau_u[h[j]]`.
+    let nested_src = r#"
+module test.nested_pc_audit
+
+model nested_pc[H, J, N](
+    h: index[H][J],
+    j_idx: index[J][N],
+    y: int[N],
+) {
+    mu: real ~ normal(0.0, 3.0)
+    tau_v: positive ~ half_normal(1.5)
+    plate k in H {
+        v[k]: real ~ normal(mu, tau_v)
+        tau_u[k]: positive ~ half_normal(1.0)
+    }
+    plate j in J {
+        u[j]: real ~ normal(v[h[j]], tau_u[h[j]])
+    }
+    plate i in N {
+        observe y[i] ~ bernoulli_logit(u[j_idx[i]])
+    }
+}
+"#;
+    let nested_model = parse_model(nested_src, "nested_pc");
+    let nested_bound = BoundData::new()
+        .with_dim("H", 3)
+        .with_dim("J", 6)
+        .with_dim("N", 12)
+        .with_indices("h", &[0, 0, 1, 1, 2, 2])
+        .with_indices("j_idx", &[0, 0, 1, 2, 2, 3, 4, 4, 5, 5, 0, 3])
+        .with_ints("y", vec![1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 1]);
+    let nested_plan =
+        compile_plan_with_data(&nested_model, CompileOptions::default(), &nested_bound)
+            .expect("compile nested_pc");
+    assert!(
+        nested_plan
+            .partial_centerings
+            .iter()
+            .any(|pc| pc.centered_name == "u")
+    );
+    nested_plan
+        .replay_certificates()
+        .expect("nested_pc replay_certificates");
+    let _nested_post =
+        ReducedPosterior::bind(nested_plan.clone(), &nested_bound).expect("bind nested_pc");
+    let nested_audit = audit_plan(&nested_plan, &nested_bound).expect("audit nested_pc");
+    assert!(
+        nested_audit.passed && nested_audit.grad_passed,
+        "nested_pc audit_plan failed: {nested_audit:#?}"
+    );
+
+    // P0-2 (1): HelmertCollapse + NonGaussianConjugate
+    let conj_src = r#"
+module test.hc_conj_audit
+
+model hc_conj[G](y: int[G]) {
+    mu: real ~ normal(0.0, 2.0)
+    tau: positive ~ half_normal(1.0)
+    plate g in G {
+        u[g]: real ~ normal(0.0, tau)
+        lam[g]: positive ~ gamma(exp(mu + u[g]), 1.0)
+        observe y[g] ~ poisson(lam[g])
+    }
+}
+"#;
+    let conj_model = parse_model(conj_src, "hc_conj");
+    let conj_bound = BoundData::new()
+        .with_dim("G", 4)
+        .with_ints("y", vec![2, 5, 1, 3]);
+    let conj_plan = compile_plan(&conj_model, CompileOptions::default()).expect("compile hc_conj");
+    assert_eq!(conj_plan.conjugate_eliminations.len(), 1);
+    assert!(conj_plan.helmert_collapses.is_empty());
+    conj_plan.replay_certificates().expect("replay hc_conj");
+    let _conj_post = ReducedPosterior::bind(conj_plan.clone(), &conj_bound).expect("bind hc_conj");
+    let conj_audit = audit_plan(&conj_plan, &conj_bound).expect("audit hc_conj");
+    assert!(
+        conj_audit.passed && conj_audit.grad_passed,
+        "hc_conj audit_plan failed: {conj_audit:#?}"
+    );
+
+    // P0-2 (2): HelmertCollapse + MultiObs
+    let mo_src = r#"
+module test.hc_mo_audit
+
+model hc_multi_obs[G](y1: real[G], y2: real[G]) {
+    mu: real ~ normal(0.0, 2.0)
+    tau: positive ~ half_normal(1.0)
+    plate g in G {
+        u[g]: real ~ normal(0.0, tau)
+        x[g]: real ~ normal(mu + u[g], 1.0)
+        observe y1[g] ~ normal(x[g], 0.5)
+        observe y2[g] ~ normal(x[g], 0.7)
+    }
+}
+"#;
+    let mo_model = parse_model(mo_src, "hc_multi_obs");
+    let mo_bound = BoundData::new()
+        .with_dim("G", 4)
+        .with_reals("y1", vec![0.4, -0.2, 1.1, 0.3])
+        .with_reals("y2", vec![0.6, -0.1, 0.9, 0.5]);
+    let mo_plan = compile_plan(&mo_model, CompileOptions::default()).expect("compile hc_multi_obs");
+    assert_eq!(mo_plan.multi_obs_eliminations.len(), 1);
+    assert!(mo_plan.helmert_collapses.is_empty());
+    mo_plan.replay_certificates().expect("replay hc_multi_obs");
+    let _mo_post = ReducedPosterior::bind(mo_plan.clone(), &mo_bound).expect("bind hc_multi_obs");
+    let mo_audit = audit_plan(&mo_plan, &mo_bound).expect("audit hc_multi_obs");
+    assert!(
+        mo_audit.passed && mo_audit.grad_passed,
+        "hc_multi_obs audit_plan failed: {mo_audit:#?}"
+    );
+
+    // P0-2 (3): HelmertCollapse + heteroscedastic DynamicBlock
+    let db_src = r#"
+module test.hc_db_audit
+
+model hc_dyn_block[G1, G2, Obs](
+    g1: index[G1][Obs],
+    g2: index[G2][Obs],
+    y: real[Obs],
+) {
+    mu_a: real ~ normal(0.0, 2.0)
+    tau_a: positive ~ half_normal(1.5)
+    tau_g2: positive ~ half_normal(1.0)
+    mu_s: real ~ normal(-0.2, 1.0)
+    tau_s: positive ~ half_normal(1.0)
+    plate j in G1 {
+        u_s[j]: real ~ normal(0.0, tau_s)
+        alpha[j]: real ~ normal(mu_a, tau_a)
+    }
+    plate m in G2 {
+        gamma[m]: real ~ normal(0.0, tau_g2)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(alpha[g1[i]] + gamma[g2[i]], exp(mu_s + u_s[g1[i]]))
+    }
+}
+"#;
+    let db_model = parse_model(db_src, "hc_dyn_block");
+    let db_bound = BoundData::new()
+        .with_dim("G1", 4)
+        .with_dim("G2", 3)
+        .with_dim("Obs", 8)
+        .with_indices("g1", &[0, 1, 2, 3, 0, 1, 2, 3])
+        .with_indices("g2", &[0, 1, 2, 0, 1, 2, 0, 1])
+        .with_reals("y", vec![0.1, -0.3, 0.4, 0.2, -0.1, 0.5, 0.0, -0.2]);
+    let db_plan = compile_plan(&db_model, CompileOptions::default()).expect("compile hc_dyn_block");
+    assert_eq!(db_plan.dynamic_block_eliminations.len(), 1);
+    assert!(db_plan.helmert_collapses.is_empty());
+    db_plan.replay_certificates().expect("replay hc_dyn_block");
+    let _db_post = ReducedPosterior::bind(db_plan.clone(), &db_bound).expect("bind hc_dyn_block");
+    let db_audit = audit_plan(&db_plan, &db_bound).expect("audit hc_dyn_block");
+    assert!(
+        db_audit.passed && db_audit.grad_passed,
+        "hc_dyn_block audit_plan failed: {db_audit:#?}"
+    );
+
+    // P0-3: `helmert_ode` model where ODE RHS captures standalone `mu`.
+    let ode_src = r#"
+module test.helmert_ode_audit
+
+model helmert_ode[G, seq Time, seq State = 1](
+    y: real[G],
+    y0: real[State],
+    ts: real[Time],
+) {
+    mu: real ~ normal(0.0, 2.0)
+    sigma: positive ~ half_normal(1.0)
+    plate g in G {
+        u[g]: real ~ normal(0.0, sigma)
+    }
+    sol = ode_rk45(y0, 0.0, ts) with |t, z| {
+        vec_like(z, -exp(mu) * z[0])
+    }
+    plate g in G {
+        observe y[g] ~ normal(mu + u[g] + sol[0, 0], 1.0)
+    }
+}
+"#;
+    let ode_model = parse_model(ode_src, "helmert_ode");
+    let ode_bound = BoundData::new()
+        .with_dim("G", 4)
+        .with_dim("Time", 2)
+        .with_reals("y", vec![0.2, -0.1, 0.5, 0.3])
+        .with_reals("y0", vec![1.0])
+        .with_reals("ts", vec![0.5, 1.0]);
+    let ode_plan =
+        compile_plan(&ode_model, CompileOptions::default()).expect("compile helmert_ode");
+    assert!(ode_plan.helmert_collapses.is_empty());
+    ode_plan.replay_certificates().expect("replay helmert_ode");
+    let _ode_post = ReducedPosterior::bind(ode_plan.clone(), &ode_bound).expect("bind helmert_ode");
+    let ode_audit = audit_plan(&ode_plan, &ode_bound).expect("audit helmert_ode");
+    assert!(
+        ode_audit.passed && ode_audit.grad_passed,
+        "helmert_ode audit_plan failed: {ode_audit:#?}"
+    );
+}

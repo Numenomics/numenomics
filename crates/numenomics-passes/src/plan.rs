@@ -32,8 +32,8 @@ use crate::non_center::{
 use crate::runtime::BoundData;
 use crate::thin_qr::{ThinQrConfig, ThinQrRewrite, thin_qr_one_with_data};
 use numenomics_cert::{
-    CertError, CertWitness, ConjugateFamily, ConjugateObsAccess, ObsIndexSpec, RewriteCertificate,
-    verify_certificate,
+    CertError, CertWitness, ConjugateFamily, ConjugateObsAccess, DynamicBlockTermAccess,
+    ObsIndexSpec, RewriteCertificate, verify_certificate,
 };
 use numenomics_model::{
     Atom, BijectorKind, BijectorTerm, CheckError, Constrained, ContentHash, Decision,
@@ -1237,6 +1237,8 @@ fn compile_with_passes(
             for arg in &hmm.emission_args {
                 if let Some(vid) = arg.var() {
                     hmm_refs.push(vid);
+                } else if let crate::hmm_marginal::HmmEmissionArgSpec::Const { expr } = *arg {
+                    collect_expr_vars(&current, expr, &mut hmm_refs);
                 }
             }
             if let Some(mask) = hmm.missing_mask {
@@ -1258,6 +1260,32 @@ fn compile_with_passes(
             collect_expr_vars(&current, elim.prior_sd, &mut refs);
             collect_expr_vars(&current, elim.obs_sd, &mut refs);
             let owner = format!("Pass 4 LogQuad `{}`", elim.eliminated_name);
+            reserve_nc_vars(
+                &current,
+                &refs,
+                &mut nc_done,
+                &mut decisions,
+                &owner,
+                &elim.rewrite.explain.spans,
+            );
+        }
+        for elim in &multi_obs_eliminations {
+            let mut refs = Vec::new();
+            collect_expr_vars(&current, elim.prior_mean, &mut refs);
+            collect_expr_vars(&current, elim.prior_sd, &mut refs);
+            for obs in &elim.obs_factors {
+                if let Some(off) = obs.offset {
+                    collect_expr_vars(&current, off, &mut refs);
+                }
+                if let Some(sl) = obs.slope {
+                    collect_expr_vars(&current, sl, &mut refs);
+                }
+                collect_expr_vars(&current, obs.obs_sd, &mut refs);
+                if let Some(mask) = obs.missing_mask {
+                    collect_expr_vars(&current, mask, &mut refs);
+                }
+            }
+            let owner = format!("Pass 4 LogQuad MultiObs `{}`", elim.eliminated_name);
             reserve_nc_vars(
                 &current,
                 &refs,
@@ -1328,6 +1356,14 @@ fn compile_with_passes(
         for kgp in &kronecker_gp_eliminations {
             let mut kgp_refs = Vec::new();
             collect_kronecker_gp_referenced_vars(&current, kgp, &mut kgp_refs);
+            collect_expr_vars(&current, kgp.inputs1, &mut kgp_refs);
+            collect_expr_vars(&current, kgp.inputs2, &mut kgp_refs);
+            if let Some(j1) = kgp.jitter1 {
+                collect_expr_vars(&current, j1, &mut kgp_refs);
+            }
+            if let Some(j2) = kgp.jitter2 {
+                collect_expr_vars(&current, j2, &mut kgp_refs);
+            }
             let owner = format!(
                 "Pass 4 Kronecker GP `{}`",
                 kgp.eliminated_name
@@ -1343,33 +1379,80 @@ fn compile_with_passes(
                 &kgp.rewrite.explain.spans,
             );
         }
+        for conj in &conjugate_eliminations {
+            let mut conj_refs = Vec::new();
+            collect_expr_vars(&current, conj.prior_param1, &mut conj_refs);
+            if let Some(p2) = conj.prior_param2 {
+                collect_expr_vars(&current, p2, &mut conj_refs);
+            }
+            for obs in &conj.obs_factors {
+                if let Some(aux) = obs.aux_expr {
+                    collect_expr_vars(&current, aux, &mut conj_refs);
+                }
+            }
+            let owner = format!("Pass 4 conjugate `{}`", conj.eliminated_name);
+            reserve_nc_vars(
+                &current,
+                &conj_refs,
+                &mut nc_done,
+                &mut decisions,
+                &owner,
+                &conj.rewrite.explain.spans,
+            );
+        }
         // Reserve Markov prior parameter and missing-mask dependencies of certified `DynamicBlock`
-        // calls in Pass 5 (non-Markov observation scale funnels such as `eta_s` in
-        // `gdsem_heteroscedastic` remain eligible for Pass 5 non-centering because
-        // `lower_density.rs` lowers them through `LowerCtx::lower_expr` after `det_topo_order`).
+        // calls in `nc_done` (non-Markov observation scale funnels such as `eta_s` in
+        // `gdsem_heteroscedastic` remain eligible for Pass 5 non-centering/partial-centering
+        // because they preserve the original `VarId` in `deterministic_vars` and `lower_density.rs`
+        // lowers them through `LowerCtx::lower_expr` after `det_topo_order`).
+        //
+        // HOWEVER, `HelmertCollapse` deletes its collapsed `(mu, u)` `VarId`s completely without
+        // preserving them in `deterministic_vars`, so ALL variables referenced by ANY stored
+        // `ExprId` of `dynamic_block_eliminations` MUST be reserved from `HelmertCollapse` (and
+        // `ThinQr`) via `db_all_refs`.
+        let mut db_all_refs = Vec::new();
         for db in &dynamic_block_eliminations {
-            let mut db_refs = Vec::new();
+            let mut db_nc_refs = Vec::new();
             for v in &db.vars {
+                collect_expr_vars(&current, v.prior_mean, &mut db_all_refs);
+                collect_expr_vars(&current, v.prior_sd, &mut db_all_refs);
                 if let Some(mp) = &v.markov_prior {
-                    collect_expr_vars(&current, mp.init_mean, &mut db_refs);
+                    collect_expr_vars(&current, mp.init_mean, &mut db_nc_refs);
                     if let Some(drift) = mp.step_drift {
-                        collect_expr_vars(&current, drift, &mut db_refs);
+                        collect_expr_vars(&current, drift, &mut db_nc_refs);
                     }
                     if let Some(coef) = mp.step_coef {
-                        collect_expr_vars(&current, coef, &mut db_refs);
+                        collect_expr_vars(&current, coef, &mut db_nc_refs);
                     }
-                    collect_expr_vars(&current, v.prior_sd, &mut db_refs);
+                    collect_expr_vars(&current, v.prior_sd, &mut db_nc_refs);
                     if let Some(sd0) = mp.init_sd {
-                        collect_expr_vars(&current, sd0, &mut db_refs);
+                        collect_expr_vars(&current, sd0, &mut db_nc_refs);
                     }
                 }
             }
             for o in &db.obs_factors {
+                collect_expr_vars(&current, o.obs_sd, &mut db_all_refs);
+                if let Some(off) = o.offset {
+                    collect_expr_vars(&current, off, &mut db_all_refs);
+                }
                 if let Some(mask) = o.missing_mask {
-                    collect_expr_vars(&current, mask, &mut db_refs);
+                    collect_expr_vars(&current, mask, &mut db_nc_refs);
+                }
+                for t in &o.terms {
+                    if let Some(sc) = t.scale {
+                        collect_expr_vars(&current, sc, &mut db_all_refs);
+                    }
+                    if let DynamicBlockTermAccess::MatVecDot {
+                        per_coord_scale: Some(pcs),
+                        ..
+                    } = t.access
+                    {
+                        collect_expr_vars(&current, pcs, &mut db_all_refs);
+                    }
                 }
             }
-            if !db_refs.is_empty() {
+            db_all_refs.extend_from_slice(&db_nc_refs);
+            if !db_nc_refs.is_empty() {
                 let names = db
                     .vars
                     .iter()
@@ -1379,7 +1462,7 @@ fn compile_with_passes(
                 let owner = format!("Pass 4 dynamic block `[{names}]`");
                 reserve_nc_vars(
                     &current,
-                    &db_refs,
+                    &db_nc_refs,
                     &mut nc_done,
                     &mut decisions,
                     &owner,
@@ -1391,6 +1474,11 @@ fn compile_with_passes(
             && let Some(bound_data) = data
         {
             let mut qr_done = nc_done.clone();
+            for &vid in &db_all_refs {
+                if !qr_done.contains(&vid) {
+                    qr_done.push(vid);
+                }
+            }
             while let Some(qr) = thin_qr_one_with_data(
                 &current,
                 bound_data,
@@ -1409,6 +1497,11 @@ fn compile_with_passes(
         }
         if opts.is_pass_enabled(AblatablePass::HelmertCollapse) {
             let mut hc_done = nc_done.clone();
+            for &vid in &db_all_refs {
+                if !hc_done.contains(&vid) {
+                    hc_done.push(vid);
+                }
+            }
             while let Some(hc) = helmert_collapse_one_with_options(
                 &current,
                 &hc_done,
@@ -2512,8 +2605,6 @@ fn verify_partial_center_wrapper_matches_cert(
         || pc.plate_dim_name != plate_dim_name
         || pc.prior_factor_id != w.prior_factor_id
         || pc.partial_prior_factor_id != w.partial_prior_factor_id
-        || pc.loc != w.loc
-        || pc.scale != w.scale
         || wrapper_alpha_bits != w.alpha_bits
     {
         return Err(CertError::InvalidPartialCenter(format!(
@@ -2527,20 +2618,67 @@ fn verify_partial_center_wrapper_matches_cert(
             && v.name == pc.partial_name
             && v.ty.dims.as_slice() == [pc.plate_dim]
     });
-    let det_ok = post.deterministic_vars.last().is_some_and(|dv| {
-        dv.id == pc.centered_var
-            && dv.name == pc.centered_name
-            && dv.ty.dims.as_slice() == [pc.plate_dim]
-    });
-    if !z_ok || !det_ok {
+    let Some(binding) = post.deterministic_vars.last() else {
         return Err(CertError::InvalidPartialCenter(format!(
-            "PartialCenterRewrite `{}` post state/deterministic bindings diverge from witness",
+            "PartialCenterRewrite `{}` missing certified deterministic binding in post",
+            pc.centered_name
+        )));
+    };
+    let det_meta_ok = binding.id == pc.centered_var
+        && binding.name == pc.centered_name
+        && binding.ty.dims.as_slice() == [pc.plate_dim];
+    let Some(init) = binding.init else {
+        return Err(CertError::InvalidPartialCenter(format!(
+            "PartialCenterRewrite `{}` deterministic binding missing init",
+            pc.centered_name
+        )));
+    };
+    // `w.loc`/`w.scale` are the raw pre-lifting expressions in `step_pre.exprs`, whereas
+    // `pc.loc`/`pc.scale` are the vectorized plate-free expressions in `post.exprs`.
+    // `verify_certificate` already proved that `binding.init` calls
+    // `partial_center.fwd(post_loc, post_scale, partial_var, alpha...)` with valid plate-free
+    // liftings of `(w.loc, w.scale)`, so checking exact equality against `binding.init` pins
+    // `pc.loc`/`pc.scale` to the certified post expressions while allowing plate-indexed priors.
+    let init_ok = matches!(
+        post.exprs.get(init).map(|n| &n.kind),
+        Some(ExprKind::Call { kernel, args })
+            if kernel.0 == numenomics_model::PARTIAL_CENTER_FWD_KERNEL
+                && args.len() == 3 + w.alpha_bits.len()
+                && args[0] == pc.loc
+                && args[1] == pc.scale
+                && matches!(
+                    post.exprs.get(args[2]).map(|n| &n.kind),
+                    Some(ExprKind::Atom {
+                        atom: Atom::Ref(vid),
+                        dims,
+                    }) if *vid == pc.partial_var && dims.is_empty()
+                )
+                && args[3..]
+                    .iter()
+                    .zip(&w.alpha_bits)
+                    .all(|(&e, &bits)| matches!(
+                        post.exprs.get(e).map(|n| &n.kind),
+                        Some(ExprKind::Atom {
+                            atom: Atom::Const(Literal::Real(v)),
+                            dims,
+                        }) if dims.is_empty() && v.to_bits() == bits
+                    ))
+    );
+    let recon_ok = matches!(
+        &pc.rewrite.reconstruct.kind,
+        KernelKind::Deterministic { bindings }
+            if bindings.as_slice() == [(pc.centered_var, init)]
+    );
+    if !z_ok || !det_meta_ok || !init_ok || !recon_ok {
+        return Err(CertError::InvalidPartialCenter(format!(
+            "PartialCenterRewrite `{}` post state/deterministic bindings or reconstruct kernel diverge from witness",
             pc.centered_name
         )));
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn verify_dynamic_block_wrapper_matches_cert(
     step_pre: &Density<Constrained>,
     db: &DynamicBlockElimination,
@@ -2634,6 +2772,24 @@ fn verify_dynamic_block_wrapper_matches_cert(
                 ));
             }
         }
+    }
+    let expected_elim: Vec<VarId> = w.eliminated_vars.iter().map(|v| v.var_id).collect();
+    let expected_first_dim = db.vars.first().map(|v| v.plate_dim);
+    let recon_ok = matches!(
+        &db.rewrite.reconstruct.kind,
+        KernelKind::GaussianConditional {
+            eliminated,
+            precision: LinOp::Diag { dim, diag },
+            linear,
+        } if *eliminated == expected_elim
+            && Some(*dim) == expected_first_dim
+            && *diag == w.reconstruct_expr
+            && *linear == w.reconstruct_expr
+    );
+    if !recon_ok {
+        return Err(CertError::InvalidDynamicBlock(
+            "DynamicBlockElimination reconstruct kernel diverges from certified witness".into(),
+        ));
     }
     Ok(())
 }
