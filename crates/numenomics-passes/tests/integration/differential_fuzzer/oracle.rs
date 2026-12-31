@@ -480,6 +480,7 @@ fn const_bound_value(model: &Model, expr: ExprId) -> Option<f64> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_finite_probe_params(model: &Model, bound: &BoundData, real_val: f64) -> ParamEnv {
     let dim_sizes: BTreeMap<_, _> = model
         .dims
@@ -545,6 +546,18 @@ fn build_finite_probe_params(model: &Model, bound: &BoundData, real_val: f64) ->
                 }
                 reals.insert(v.name.clone(), vals);
             }
+            Support::PositiveOrdered(d) => {
+                let k = dim_sizes.get(&d).copied().unwrap_or(1).max(1);
+                let rows = len / k;
+                let mut vals = Vec::with_capacity(len);
+                let base = real_val.abs() + 0.5;
+                for _ in 0..rows {
+                    for j in 0..k {
+                        vals.push(base + 0.2 * f64::from(u32::try_from(j).unwrap_or(0)));
+                    }
+                }
+                reals.insert(v.name.clone(), vals);
+            }
             Support::Simplex(d) => {
                 let k = dim_sizes.get(&d).copied().unwrap_or(1).max(1);
                 #[allow(clippy::cast_precision_loss)]
@@ -565,9 +578,24 @@ fn build_finite_probe_params(model: &Model, bound: &BoundData, real_val: f64) ->
             }
             Support::CholCorr(d) | Support::Spd(d) => {
                 let n = dim_sizes.get(&d).copied().unwrap_or(1).max(1);
-                let mut vals = vec![0.0; n * n];
-                for i in 0..n {
-                    vals[i * n + i] = 1.0;
+                let count = len / (n * n).max(1);
+                let mut vals = vec![0.0; len];
+                for b in 0..count {
+                    for i in 0..n {
+                        vals[b * n * n + i * n + i] = 1.0;
+                    }
+                }
+                reals.insert(v.name.clone(), vals);
+            }
+            Support::CholCov(r, c) => {
+                let m = dim_sizes.get(&r).copied().unwrap_or(1).max(1);
+                let n = dim_sizes.get(&c).copied().unwrap_or(1).max(1);
+                let count = len / (m * n).max(1);
+                let mut vals = vec![0.0; len];
+                for b in 0..count {
+                    for i in 0..m.min(n) {
+                        vals[b * m * n + i * n + i] = 1.0;
+                    }
                 }
                 reals.insert(v.name.clone(), vals);
             }

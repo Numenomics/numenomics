@@ -15,11 +15,17 @@ mod help;
 pub mod mcp;
 pub mod plan_emit;
 mod sbc_cache;
+pub mod tabular_io;
 
 pub use bench::BenchArgs;
 pub use plan_emit::{
     PlanEmitOptions, PlanOutputFormat, emit_contract_program, emit_declarative_plan,
     emit_rewrite_pair,
+};
+pub use tabular_io::{
+    DataFileKind, LoadedModelData, detect_data_file_kind, load_model_data_file,
+    load_model_data_with_encodings, load_predict_data_file, load_table_file,
+    load_tabular_data_file, read_parquet_table,
 };
 
 use atomic_write::write_atomic;
@@ -32,13 +38,12 @@ use numenomics_cert::{
 };
 use numenomics_lower::{
     AUDIT_TOL, DEFAULT_POWER_SCALE_ALPHA, EngineMeta, InferenceMode, LooResult, NumFit,
-    OutputContract, PplLaplaceOptions, PplOptimizeOptions, PplPathfinderOptions, PredictData,
-    PredictKind, SampleConfig, SbcConfig, SbcMode, attach_emits, audit_plan, compute_loo,
-    laplace_posterior, loo_compare, max_discrepancy, normalize_explain_dim_header,
-    optimize_posterior, parse_bound_data_value, parse_loo_result_value, parse_named_loos_value,
-    pathfinder_posterior, power_scale_sensitivity, predict_with_kind, replay_plan_certificates,
-    sample_reduced_posterior, stacking_weights, try_count_reduced_coords, try_count_state_coords,
-    with_charts,
+    OutputContract, PplLaplaceOptions, PplOptimizeOptions, PplPathfinderOptions, PredictKind,
+    SampleConfig, SbcConfig, SbcMode, attach_emits, audit_plan, compute_loo, laplace_posterior,
+    loo_compare, max_discrepancy, normalize_explain_dim_header, optimize_posterior,
+    parse_bound_data_value, parse_loo_result_value, parse_named_loos_value, pathfinder_posterior,
+    power_scale_sensitivity, predict_with_kind, replay_plan_certificates, sample_reduced_posterior,
+    stacking_weights, try_count_reduced_coords, try_count_state_coords, with_charts,
 };
 use numenomics_model::{DecisionStatus, FileId, Model, VarKind, check_model};
 use numenomics_passes::{
@@ -573,11 +578,7 @@ fn unknown_subcommand(name: &str) -> String {
 /// Returns an error string if the file cannot be read, JSON is malformed, or a
 /// value does not match the expected type.
 pub fn load_json_data(path: &Path, model: &Model) -> Result<BoundData, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read data file `{}`: {e}", path.display()))?;
-    let val: Value = serde_json::from_str(&raw)
-        .map_err(|e| format!("failed to parse JSON data `{}`: {e}", path.display()))?;
-    load_json_value_data(&val, model)
+    load_model_data_file(path, model)
 }
 
 /// Loads bound data from an in-memory JSON value matching the declarations in `model`.
@@ -1861,7 +1862,8 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
         .data
         .as_ref()
         .ok_or_else(|| "missing required `--data <data.json>` for `sample`".to_owned())?;
-    let bound = load_json_data(data_path, &model)?;
+    let loaded = load_model_data_with_encodings(data_path, &model)?;
+    let bound = loaded.bound;
 
     let defaults = SampleConfig::default();
     let config = SampleConfig {
@@ -1873,6 +1875,13 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
 
     let (model_hash_hex, output, compile_us, mut doc, num_fit, meta) =
         sample_model_json_with_fit_mode(&model, &raw_src, &bound, &config, args.mode)?;
+    let num_fit = num_fit.with_tabular_encodings(loaded.group_encodings, loaded.dim_encodings);
+    if !num_fit.group_encodings.is_empty()
+        && let Some(obj) = doc.as_object_mut()
+    {
+        obj.insert("group_encodings".to_owned(), json!(num_fit.group_encodings));
+        obj.insert("dim_encodings".to_owned(), json!(num_fit.dim_encodings));
+    }
     if let Some(fit_path) = &args.save_fit {
         num_fit.save(fit_path)?;
         if let Some(obj) = doc.as_object_mut() {
@@ -1988,7 +1997,8 @@ fn cmd_laplace(args: &LaplaceArgs) -> Result<String, String> {
         args.model.as_deref(),
         &args.file.display().to_string(),
     )?;
-    let bound = load_json_data(&args.data, &model)?;
+    let loaded = load_model_data_with_encodings(&args.data, &model)?;
+    let bound = loaded.bound;
     let plan = compile_plan(&model, CompileOptions::default()).map_err(|e| e.to_string())?;
     let orig_dim =
         try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
@@ -2012,6 +2022,7 @@ fn cmd_laplace(args: &LaplaceArgs) -> Result<String, String> {
         certs_verified,
         &opts,
     )?;
+    let num_fit = num_fit.with_tabular_encodings(loaded.group_encodings, loaded.dim_encodings);
     let mut doc = json!({
         "ok": true,
         "model": num_fit.model_name,
@@ -2088,7 +2099,8 @@ fn cmd_pathfinder(args: &PathfinderArgs) -> Result<String, String> {
         args.model.as_deref(),
         &args.file.display().to_string(),
     )?;
-    let bound = load_json_data(&args.data, &model)?;
+    let loaded = load_model_data_with_encodings(&args.data, &model)?;
+    let bound = loaded.bound;
     let plan = compile_plan(&model, CompileOptions::default()).map_err(|e| e.to_string())?;
     let orig_dim =
         try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
@@ -2113,6 +2125,7 @@ fn cmd_pathfinder(args: &PathfinderArgs) -> Result<String, String> {
         certs_verified,
         &opts,
     )?;
+    let num_fit = num_fit.with_tabular_encodings(loaded.group_encodings, loaded.dim_encodings);
     let mut doc = json!({
         "ok": true,
         "model": num_fit.model_name,
@@ -2218,19 +2231,8 @@ fn cmd_predict(args: &PredictArgs) -> Result<String, String> {
         Some(&fit.model_name),
         &args.fit.display().to_string(),
     )?;
-    let raw = fs::read_to_string(&args.newdata).map_err(|e| {
-        format!(
-            "failed to read newdata file `{}`: {e}",
-            args.newdata.display()
-        )
-    })?;
-    let val: Value = serde_json::from_str(&raw).map_err(|e| {
-        format!(
-            "failed to parse JSON newdata `{}`: {e}",
-            args.newdata.display()
-        )
-    })?;
-    let mut newdata = PredictData::from_json_value(&val, &model)?;
+    let known_encodings = (!fit.dim_encodings.is_empty()).then_some(&fit.dim_encodings);
+    let mut newdata = load_predict_data_file(&args.newdata, &model, known_encodings)?;
     newdata.allow_new_levels = args.allow_new_levels;
     let pred = predict_with_kind(&fit, &newdata, args.kind, args.seed)?;
     if args.json {

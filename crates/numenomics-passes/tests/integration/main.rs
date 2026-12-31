@@ -2,6 +2,7 @@
 //! LLVM codegen, linking, and target/ disk bloat across test targets).
 
 mod builtin_ode_rk45;
+mod compiled_cdfs_parity;
 mod dense_gp;
 mod differential_fuzzer;
 mod dynamic_block;
@@ -25,6 +26,7 @@ mod plated_guard_hoisting;
 mod positive_scale_normal_guards;
 mod runtime_soundness;
 mod user_ode_rk45;
+mod v010_t1_5_bijectors;
 mod v010_wave1b_passes;
 mod varying_slopes;
 mod wave3_stability_and_opts;

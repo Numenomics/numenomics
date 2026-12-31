@@ -118,6 +118,17 @@ incremental = false
 strip = "symbols"
 panic = "unwind"
 
+# Explicit opt-in profile for standalone batch CLI / benchmark binaries (`numenomics`
+# batch subcommands, `num_bench`). Drops unwind tables (`panic = "abort"`) for smaller
+# binaries (-10.6% vs `dist`, -52.5% vs `release`) and tighter hot loops, which disables
+# `std::panic::catch_unwind` isolation (`numenomics mcp` refuses to start under
+# `panic = "abort"`). NEVER use for `cdylib`/`staticlib` FFI, Python, or R shared
+# libraries, `numenomics mcp`, or `stan_lift` / `numenomics-worker` servers — use
+# `--profile dist` (`panic = "unwind"`) for all of those.
+[profile.dist-bin]
+inherits = "dist"
+panic = "abort"
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_debug_implementations = "warn"

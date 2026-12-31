@@ -80,6 +80,8 @@ impl StanType {
                 StanBaseType::Simplex
                     | StanBaseType::Ordered
                     | StanBaseType::PositiveOrdered
+                    | StanBaseType::SumToZeroVector
+                    | StanBaseType::UnitVector
                     | StanBaseType::CholeskyFactorCorr
                     | StanBaseType::CovMatrix
                     | StanBaseType::CorrMatrix
@@ -103,6 +105,8 @@ pub(crate) enum StanBaseType {
     Simplex,
     Ordered,
     PositiveOrdered,
+    SumToZeroVector,
+    UnitVector,
     CholeskyFactorCorr,
     CovMatrix,
     CorrMatrix,

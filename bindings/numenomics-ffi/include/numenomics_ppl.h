@@ -444,6 +444,45 @@ int numenomics_ppl_sbc(
     NumenomicsError **out_err
 );
 
+/*
+ * Bind a typed columnar tabular JSON payload (`{"__numenomics_tabular__": true, ...}`)
+ * directly against a `.num` model's declared data signature.
+ *
+ * Strictly encodes categorical/string columns ONLY for `index[Group][Obs]` hierarchical
+ * group declarations (deterministic 0-based `0..G-1` indices + `group_encodings` /
+ * `dim_encodings` metadata) and rejects automatic contrast coding for continuous or
+ * design-matrix predictors.
+ *
+ * - `source`: required non-NULL `.num` source text.
+ * - `tabular_json`: required non-NULL typed columnar JSON payload.
+ * - `model_name`: nullable model selector.
+ * - `column_map_json`: nullable JSON object mapping model variable names to column name(s).
+ * - `out_json`: required non-NULL out-pointer receiving `TabularImportResult` JSON
+ *   (`data_json`, `dims`, `group_encodings`, `dim_encodings`, `warnings`, `n_rows`, `columns`).
+ * - `out_err`: nullable error out-pointer.
+ */
+int numenomics_ppl_bind_tabular(
+    const char *source,
+    const char *tabular_json,
+    const char *model_name,         /* nullable */
+    const char *column_map_json,    /* nullable */
+    char **out_json,
+    NumenomicsError **out_err
+);
+
+/*
+ * Bind a typed columnar tabular JSON payload as out-of-sample `newdata` against a
+ * persisted `numfit/v1` artifact and optional training `known_dim_encodings` JSON.
+ */
+int numenomics_ppl_bind_tabular_predict(
+    const char *fit_json,
+    const char *tabular_json,
+    const char *column_map_json,        /* nullable */
+    const char *known_encodings_json,   /* nullable */
+    char **out_json,
+    NumenomicsError **out_err
+);
+
 #ifdef __cplusplus
 }
 #endif

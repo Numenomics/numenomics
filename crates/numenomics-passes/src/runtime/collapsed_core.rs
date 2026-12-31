@@ -147,8 +147,8 @@ impl ReducedPosterior {
         let mut tau_slot: Option<(usize, usize)> = None;
         let mut mu_slot: Option<(usize, usize)> = None;
         for st in &self.storage {
-            match st.bijector {
-                VarBijector::LowerExp(0.0) => {
+            match &st.bijector {
+                VarBijector::LowerExp(lo) if lo.as_scalar() == Some(0.0) => {
                     if tau_slot.is_some() {
                         return None;
                     }

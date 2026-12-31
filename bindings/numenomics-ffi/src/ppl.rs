@@ -1808,3 +1808,129 @@ pub unsafe extern "C" fn numenomics_ppl_sbc(
         write_error(out_err, NUMENOMICS_ERR_PANIC, "panic in numenomics_ppl_sbc")
     })
 }
+
+/// Bind a typed columnar tabular JSON payload (`{"__numenomics_tabular__": true, ...}`)
+/// against a `.num` model's declared data signature via `numenomics_lower::bind_tabular_payload_json`.
+///
+/// # Safety
+/// - `source` and `tabular_json` must be valid non-null NUL-terminated UTF-8 C strings.
+/// - `model_name` and `column_map_json` must be null or valid NUL-terminated UTF-8 C strings.
+/// - `out_json` must be a valid non-null writable pointer.
+/// - `out_err` must be null or a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_ppl_bind_tabular(
+    source: *const c_char,
+    tabular_json: *const c_char,
+    model_name: *const c_char,
+    column_map_json: *const c_char,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    clear_out_json(out_json);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if out_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required `out_json` pointer is null in numenomics_ppl_bind_tabular",
+            );
+        }
+        // SAFETY: Caller passes valid NUL-terminated C strings per header contract.
+        let src = match unsafe { read_required_str(source, "source") } {
+            Ok(s) => s,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        // SAFETY: Caller passes valid NUL-terminated C string per header contract.
+        let payload = match unsafe { read_required_str(tabular_json, "tabular_json") } {
+            Ok(s) => s,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        // SAFETY: `model_name` is nullable or valid NUL-terminated UTF-8.
+        let model = match unsafe { read_optional_str(model_name, "model_name") } {
+            Ok(m) => m,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        // SAFETY: `column_map_json` is nullable or valid NUL-terminated UTF-8.
+        let col_map = match unsafe { read_optional_str(column_map_json, "column_map_json") } {
+            Ok(c) => c,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+
+        match numenomics_lower::bind_tabular_payload_json(payload, src, model, col_map) {
+            Ok(s) => write_raw_json_string(s, out_json, out_err),
+            Err(msg) => write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, msg),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_ppl_bind_tabular",
+        )
+    })
+}
+
+/// Bind a typed columnar tabular JSON payload as out-of-sample `newdata` against a `numfit/v1`
+/// JSON artifact and optional training `known_encodings_json`.
+///
+/// # Safety
+/// - `fit_json` and `tabular_json` must be valid non-null NUL-terminated UTF-8 C strings.
+/// - `column_map_json` and `known_encodings_json` must be null or valid NUL-terminated UTF-8 C strings.
+/// - `out_json` must be a valid non-null writable pointer.
+/// - `out_err` must be null or a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_ppl_bind_tabular_predict(
+    fit_json: *const c_char,
+    tabular_json: *const c_char,
+    column_map_json: *const c_char,
+    known_encodings_json: *const c_char,
+    out_json: *mut *mut c_char,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    clear_out_json(out_json);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if out_json.is_null() {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required `out_json` pointer is null in numenomics_ppl_bind_tabular_predict",
+            );
+        }
+        // SAFETY: Caller passes valid NUL-terminated C strings per header contract.
+        let fit_str = match unsafe { read_required_str(fit_json, "fit_json") } {
+            Ok(s) => s,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        // SAFETY: Caller passes valid NUL-terminated C string per header contract.
+        let payload = match unsafe { read_required_str(tabular_json, "tabular_json") } {
+            Ok(s) => s,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        // SAFETY: `column_map_json` is nullable or valid NUL-terminated UTF-8.
+        let col_map = match unsafe { read_optional_str(column_map_json, "column_map_json") } {
+            Ok(c) => c,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+        // SAFETY: `known_encodings_json` is nullable or valid NUL-terminated UTF-8.
+        let known = match unsafe { read_optional_str(known_encodings_json, "known_encodings_json") }
+        {
+            Ok(k) => k,
+            Err((code, msg)) => return write_error(out_err, code, msg),
+        };
+
+        match numenomics_lower::bind_tabular_predict_payload_json(fit_str, payload, col_map, known)
+        {
+            Ok(s) => write_raw_json_string(s, out_json, out_err),
+            Err(msg) => write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, msg),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_ppl_bind_tabular_predict",
+        )
+    })
+}

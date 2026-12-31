@@ -2237,7 +2237,10 @@ pub fn run_parallel_scout<T: Target + Sync + ?Sized>(target: &T, cfg: ScoutConfi
             {
                 (cmass, cchol.clone())
             } else if cluster.converged
-                && (compute_all_laplace || (d <= 32 && affordable && n_raw_clusters == 1))
+                && (compute_all_laplace
+                    || (n_raw_clusters == 1
+                        && ((d <= 32 && affordable)
+                            || (d <= 96 && 2 * d <= (cfg.n_starts * cfg.max_evals_per_start) / 4))))
             {
                 let (m, l, ev_l) =
                     laplace_log_mass(target, &cluster.mode, &refined_scale, cluster.mode_lp);

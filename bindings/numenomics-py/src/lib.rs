@@ -1666,6 +1666,37 @@ fn run_callback_nuts<'py>(
     chain_draws_result_to_py(py, &result)
 }
 
+/// Bind a typed columnar tabular JSON payload against a `.num` model's declared data signature.
+#[pyfunction]
+#[pyo3(signature = (tabular_json, source, model=None, column_map_json=None))]
+fn ppl_bind_tabular(
+    tabular_json: &str,
+    source: &str,
+    model: Option<&str>,
+    column_map_json: Option<&str>,
+) -> PyResult<String> {
+    numenomics_lower::bind_tabular_payload_json(tabular_json, source, model, column_map_json)
+        .map_err(PyValueError::new_err)
+}
+
+/// Bind a typed columnar tabular JSON payload as out-of-sample `newdata` for `predict`.
+#[pyfunction]
+#[pyo3(signature = (fit_json, tabular_json, column_map_json=None, known_encodings_json=None))]
+fn ppl_bind_tabular_predict(
+    fit_json: &str,
+    tabular_json: &str,
+    column_map_json: Option<&str>,
+    known_encodings_json: Option<&str>,
+) -> PyResult<String> {
+    numenomics_lower::bind_tabular_predict_payload_json(
+        fit_json,
+        tabular_json,
+        column_map_json,
+        known_encodings_json,
+    )
+    .map_err(PyValueError::new_err)
+}
+
 #[pymodule]
 fn _numenomics(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_nuts_golden, m)?)?;
@@ -1690,5 +1721,7 @@ fn _numenomics(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ppl_loo, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_loo_compare, m)?)?;
     m.add_function(wrap_pyfunction!(ppl_priorsense, m)?)?;
+    m.add_function(wrap_pyfunction!(ppl_bind_tabular, m)?)?;
+    m.add_function(wrap_pyfunction!(ppl_bind_tabular_predict, m)?)?;
     Ok(())
 }

@@ -3072,6 +3072,8 @@ fn build_in_memory_fit(
         converged: None,
         hessian_method: None,
         hessian_regularized: None,
+        group_encodings: BTreeMap::new(),
+        dim_encodings: BTreeMap::new(),
     })
 }
 
@@ -3137,6 +3139,8 @@ fn build_in_memory_fit_from_flat(
         converged: None,
         hessian_method: None,
         hessian_regularized: None,
+        group_encodings: BTreeMap::new(),
+        dim_encodings: BTreeMap::new(),
     }
 }
 
@@ -3331,6 +3335,22 @@ fn identify_support_violation(
                     return format!("parameter `{}` violates declared ordered support", var.name);
                 }
             }
+            Support::PositiveOrdered(dim) => {
+                if let (Some(vals), Ok(k)) = (
+                    params.reals.get(&var.name),
+                    resolve_required_dim_len(model, dim, bound),
+                ) && k > 0
+                    && vals.chunks_exact(k).any(|chunk| {
+                        chunk.first().is_some_and(|&v| v <= 0.0)
+                            || chunk.windows(2).any(|w| w[1] <= w[0])
+                    })
+                {
+                    return format!(
+                        "parameter `{}` violates declared positive_ordered support",
+                        var.name
+                    );
+                }
+            }
             Support::Simplex(dim) => {
                 if let (Some(vals), Ok(k)) = (
                     params.reals.get(&var.name),
@@ -3398,6 +3418,29 @@ fn identify_support_violation(
                 {
                     return format!(
                         "parameter `{}` violates declared chol_corr support",
+                        var.name
+                    );
+                }
+            }
+            Support::CholCov(rows_dim, cols_dim) => {
+                if let (Some(vals), Ok(m), Ok(n)) = (
+                    params.reals.get(&var.name),
+                    resolve_required_dim_len(model, rows_dim, bound),
+                    resolve_required_dim_len(model, cols_dim, bound),
+                ) && m > 0
+                    && n > 0
+                    && (n > m
+                        || vals.chunks_exact(m * n).any(|chunk| {
+                            (0..m).any(|i| {
+                                (0..n).any(|j| {
+                                    let v = chunk[i * n + j];
+                                    (i < j && v.abs() > 1e-6) || (i == j && v <= 0.0)
+                                })
+                            })
+                        }))
+                {
+                    return format!(
+                        "parameter `{}` violates declared chol_cov support",
                         var.name
                     );
                 }
@@ -4122,18 +4165,33 @@ fn checked_count_sampling_coords(
                     })?;
                 (from, to)
             }
-            Some(BijectorKind::SpdChol { dim }) => {
-                let k = size(dim);
-                let from = k
-                    .checked_mul(k)
+            Some(BijectorKind::SpdChol { rows, cols }) => {
+                let m = size(rows);
+                let n = size(cols);
+                let from = m
+                    .checked_mul(n)
                     .ok_or_else(|| format!("SpdChol block size overflow for `{}`", v.name))?;
-                let to = k
-                    .checked_add(1)
-                    .and_then(|kp1| k.checked_mul(kp1))
+                let upper = n
+                    .checked_mul(n.saturating_sub(1))
                     .map(|p| p / 2)
                     .ok_or_else(|| {
                         format!("SpdChol unconstrained size overflow for `{}`", v.name)
                     })?;
+                let to = from
+                    .checked_sub(upper)
+                    .ok_or_else(|| format!("SpdChol requires rows >= cols for `{}`", v.name))?;
+                (from, to)
+            }
+            Some(BijectorKind::Spd { dim }) => {
+                let k = size(dim);
+                let from = k
+                    .checked_mul(k)
+                    .ok_or_else(|| format!("Spd block size overflow for `{}`", v.name))?;
+                let to = k
+                    .checked_add(1)
+                    .and_then(|kp1| k.checked_mul(kp1))
+                    .map(|p| p / 2)
+                    .ok_or_else(|| format!("Spd unconstrained size overflow for `{}`", v.name))?;
                 (from, to)
             }
             _ => (1, 1),

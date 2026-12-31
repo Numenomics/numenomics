@@ -901,6 +901,10 @@ impl<'a> Lowerer<'a> {
                         "use a matrix-valued Cholesky correlation prior such as `lkj_corr_chol(eta)`"
                             .to_owned()
                     }
+                    Some(Support::CholCov(_, _)) => {
+                        "use `flat()` with a `potential(...)` or a matrix-valued distribution instead of scalar implicit plate lifting"
+                            .to_owned()
+                    }
                     Some(Support::Spd(_)) => {
                         "use a matrix-valued SPD distribution instead of scalar implicit plate lifting"
                             .to_owned()
@@ -1447,6 +1451,7 @@ impl<'a> Lowerer<'a> {
         Ok((ret, members))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn lower_type_expr(
         &mut self,
         ty: &TypeExpr,
@@ -1508,6 +1513,10 @@ impl<'a> Lowerer<'a> {
                 let did = lookup_dim(scope, d, ty.span)?;
                 (Dtype::Real, Support::Ordered(did), vec![did])
             }
+            SupportSpec::PositiveOrdered(d) => {
+                let did = lookup_dim(scope, d, ty.span)?;
+                (Dtype::Real, Support::PositiveOrdered(did), vec![did])
+            }
             SupportSpec::Simplex(d) => {
                 let did = lookup_dim(scope, d, ty.span)?;
                 (Dtype::Real, Support::Simplex(did), vec![did])
@@ -1519,6 +1528,11 @@ impl<'a> Lowerer<'a> {
             SupportSpec::CholCorr(d) => {
                 let did = lookup_dim(scope, d, ty.span)?;
                 (Dtype::Real, Support::CholCorr(did), vec![did, did])
+            }
+            SupportSpec::CholCov(r, c) => {
+                let rid = lookup_dim(scope, r, ty.span)?;
+                let cid = lookup_dim(scope, c, ty.span)?;
+                (Dtype::Real, Support::CholCov(rid, cid), vec![rid, cid])
             }
             SupportSpec::Spd(d) => {
                 let did = lookup_dim(scope, d, ty.span)?;
@@ -3555,9 +3569,24 @@ impl<'a> Lowerer<'a> {
         let out_support = match &source.ty.support {
             Support::Simplex(sd)
             | Support::Ordered(sd)
+            | Support::PositiveOrdered(sd)
             | Support::ZeroSum(sd)
             | Support::UnitVector(sd)
                 if out_dims.contains(sd) =>
+            {
+                source.ty.support.clone()
+            }
+            Support::CholCorr(sd) | Support::Spd(sd)
+                if out_dims.len() >= 2
+                    && out_dims[out_dims.len() - 2] == *sd
+                    && out_dims[out_dims.len() - 1] == *sd =>
+            {
+                source.ty.support.clone()
+            }
+            Support::CholCov(r, c)
+                if out_dims.len() >= 2
+                    && out_dims[out_dims.len() - 2] == *r
+                    && out_dims[out_dims.len() - 1] == *c =>
             {
                 source.ty.support.clone()
             }

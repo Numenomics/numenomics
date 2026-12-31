@@ -597,6 +597,7 @@ fn is_valid_chol(d: &Density<Constrained>, vid: VarId, feature_dim: DimId) -> bo
             && v.ty.dtype == Dtype::Real
             && v.ty.dims == [feature_dim, feature_dim]
             && (v.ty.support == Support::CholCorr(feature_dim)
+                || v.ty.support == Support::CholCov(feature_dim, feature_dim)
                 || v.ty.support == Support::Spd(feature_dim))
     })
 }

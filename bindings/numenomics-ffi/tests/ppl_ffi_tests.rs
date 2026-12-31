@@ -1466,3 +1466,77 @@ fn ppl_c_header_and_rust_exports_are_in_100_percent_symbol_parity() {
         "numenomics_ppl.h declarations must match Rust extern \"C\" exports 100%"
     );
 }
+
+#[test]
+fn ppl_bind_tabular_and_predict_c_abi() {
+    let c_src = CString::new(GROUPED_HIER_NUM).unwrap();
+    let payload = serde_json::json!({
+        "__numenomics_tabular__": true,
+        "format": "dataframe",
+        "n_rows": 4,
+        "columns": [
+            {"name": "group", "kind": "str", "values": ["West", "East", "West", "East"]},
+            {"name": "y", "kind": "float", "values": [1.0, 1.2, -1.0, -0.8]}
+        ]
+    })
+    .to_string();
+    let c_payload = CString::new(payload).unwrap();
+
+    let mut out_json: *mut c_char = ptr::null_mut();
+    let mut out_err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Valid C strings and non-null out_json.
+    let rc = unsafe {
+        numenomics_ffi::ppl::numenomics_ppl_bind_tabular(
+            c_src.as_ptr(),
+            c_payload.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc, NUMENOMICS_OK);
+    assert!(out_err.is_null());
+    let bound_res = take_json_string(out_json);
+    assert_eq!(bound_res["dims"]["G"], 2);
+    assert_eq!(bound_res["dims"]["N"], 4);
+    assert_eq!(
+        bound_res["group_encodings"]["group"],
+        serde_json::json!(["East", "West"])
+    );
+
+    let data_json_str = bound_res["data_json"].as_str().unwrap();
+    let fit_json = sample_fit_json(GROUPED_HIER_NUM, data_json_str, 2, 30, 30, 303);
+    let c_fit = CString::new(fit_json).unwrap();
+    let pred_payload = serde_json::json!({
+        "__numenomics_tabular__": true,
+        "format": "dataframe",
+        "n_rows": 2,
+        "columns": [
+            {"name": "group", "kind": "str", "values": ["West", "North"]}
+        ]
+    })
+    .to_string();
+    let c_pred_payload = CString::new(pred_payload).unwrap();
+    let c_known = CString::new(r#"{"G":["East","West"]}"#).unwrap();
+
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: Valid C strings and non-null out_json.
+    let rc_pred = unsafe {
+        numenomics_ffi::ppl::numenomics_ppl_bind_tabular_predict(
+            c_fit.as_ptr(),
+            c_pred_payload.as_ptr(),
+            ptr::null(),
+            c_known.as_ptr(),
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc_pred, NUMENOMICS_OK);
+    assert!(out_err.is_null());
+    let pred_res = take_json_string(out_json);
+    let nd_v: Value = serde_json::from_str(pred_res["newdata_json"].as_str().unwrap()).unwrap();
+    assert_eq!(nd_v["group"], serde_json::json!([1, 2]));
+    assert_eq!(nd_v["dims"]["G"], 3);
+}
