@@ -3339,11 +3339,20 @@ fn try_run_stage0_gaussian_collapse(
         let mut n_opaque = 0usize;
         let mut first_opaque = "";
         for f in mg.graph.factors() {
-            if let FactorKind::OpaqueLeaf(spec) = &f.kind {
-                if n_opaque == 0 {
-                    first_opaque = &spec.name;
+            match &f.kind {
+                FactorKind::OpaqueLeaf(spec) => {
+                    if n_opaque == 0 {
+                        first_opaque = &spec.name;
+                    }
+                    n_opaque += 1;
                 }
-                n_opaque += 1;
+                FactorKind::CompiledOpaque(spec) => {
+                    if n_opaque == 0 {
+                        first_opaque = &spec.name;
+                    }
+                    n_opaque += 1;
+                }
+                _ => {}
             }
         }
         return decline(

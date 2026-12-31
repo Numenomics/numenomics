@@ -422,6 +422,49 @@ pub struct SparseGaussianPlan {
 }
 
 impl SparseGaussianPlan {
+    /// Mix all immutable structural content of [`SparseGaussianPlan`] into `h`.
+    pub(crate) fn mix_fingerprint(&self, h: &mut u64) {
+        use crate::program::fnv_mix_u64;
+        let Self {
+            dim,
+            etree,
+            a_col_ptr,
+            a_row_idx,
+            l_col_ptr,
+            l_row_idx,
+            a_to_l_pos,
+            a_is_offdiag,
+            l_row_ptr,
+            l_row_col,
+            l_row_pos,
+            max_lower_bandwidth,
+            is_tridiagonal_canonical,
+        } = self;
+        fnv_mix_u64(h, *dim as u64);
+        for slice in [
+            etree.as_slice(),
+            a_col_ptr.as_slice(),
+            a_row_idx.as_slice(),
+            l_col_ptr.as_slice(),
+            l_row_idx.as_slice(),
+            a_to_l_pos.as_slice(),
+            l_row_ptr.as_slice(),
+            l_row_col.as_slice(),
+            l_row_pos.as_slice(),
+        ] {
+            fnv_mix_u64(h, slice.len() as u64);
+            for &v in slice {
+                fnv_mix_u64(h, v as u64);
+            }
+        }
+        fnv_mix_u64(h, a_is_offdiag.len() as u64);
+        for &b in a_is_offdiag {
+            fnv_mix_u64(h, u64::from(b));
+        }
+        fnv_mix_u64(h, *max_lower_bandwidth as u64);
+        fnv_mix_u64(h, u64::from(*is_tridiagonal_canonical));
+    }
+
     /// Build a symbolic elimination tree and lower-triangular CSC Cholesky pattern from
     /// symmetric support pairs `(r, c)` in `0..dim`.
     ///

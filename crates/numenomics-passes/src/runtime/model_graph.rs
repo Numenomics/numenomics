@@ -13,18 +13,17 @@ use std::f64::consts::LN_2;
 use std::sync::Arc;
 
 use numenomics_core::dense::{matrix_inverse_row_major, qr_thin_row_major};
-use numenomics_core::special::lgamma;
 use numenomics_ir::density_builder::BranchCmp;
 use numenomics_ir::graph::{
-    BinOp, Expr, FactorGraph, FactorKind as IrFactorKind, LinearGaussianSpec, LocalTape, NoiseKind,
-    OffsetKind, OpaqueDensity, OpaqueLeafSpec, TNode, UnOp,
+    BinOp, CompiledOpaqueSpec, CompiledSubDensity, Expr, FactorGraph, FactorKind as IrFactorKind,
+    LinearGaussianSpec, LocalTape, NoiseKind, OffsetKind, OpaqueLeafSpec, TNode, UnOp,
 };
 use numenomics_ir::schema::VarType;
 use numenomics_ir::sparse_gaussian::{fit_sv_laplace_obs_quadratic, is_graph_connected};
 use numenomics_ir::{
     AffinePeel, Bym2GuardedTransportSpec, Bym2LikelihoodSpec, CompiledDensity, CompiledScalarExpr,
-    DensityScratch, EssAsisGpSpec, EssAsisKernelSpec, EssAsisLikelihoodSpec, EssAsisPriorParam,
-    ModelGraph, SvLatentParam, SvTridiagTransportSpec, TapeScratch,
+    EssAsisGpSpec, EssAsisKernelSpec, EssAsisLikelihoodSpec, EssAsisPriorParam, ModelGraph,
+    SvLatentParam, SvTridiagTransportSpec, TapeScratch,
 };
 use numenomics_model::{
     Atom, BijectorKind, Density, DensityKernel, DimId, DistFamily, DistModifier, Dtype, ExprId,
@@ -659,68 +658,6 @@ fn expr_references_var(
         }
     }
     false
-}
-
-/// Exact `OpaqueDensity` evaluator for `PoissonLog(y | eta) = y * eta - exp(eta) - lgamma(y + 1)`.
-#[derive(Debug)]
-struct PoissonLogOpaque {
-    y: f64,
-    neg_lgamma_yp1: f64,
-}
-
-impl OpaqueDensity for PoissonLogOpaque {
-    fn log_density(&self, x: &[f64]) -> f64 {
-        let Some(&eta) = x.first() else {
-            return f64::NEG_INFINITY;
-        };
-        if !eta.is_finite() || eta > 500.0 {
-            return f64::NEG_INFINITY;
-        }
-        let lp = self.y * eta - eta.exp() + self.neg_lgamma_yp1;
-        if lp.is_finite() {
-            lp
-        } else {
-            f64::NEG_INFINITY
-        }
-    }
-}
-
-/// Independent `OpaqueDensity` evaluator for a single `Density<Constrained>` factor (such as
-/// `MvNormal` or `MvNormalChol`) lowered directly by `lower_post_constrained`.
-///
-/// Evaluates `log p_factor(u) = log p_{factor + jac}(u) - log p_{jac}(u)` so all block
-/// bijector Jacobians cancel identically and `numenomics-ir` can verify semantic parity of
-/// `EssAsisGpSpec` directly against the independently compiled AST factor.
-#[derive(Debug)]
-struct CompiledFactorOpaque {
-    with_factor: CompiledDensity,
-    jac_only: CompiledDensity,
-    arg_to_slot: Vec<usize>,
-    full_dim: usize,
-}
-
-impl OpaqueDensity for CompiledFactorOpaque {
-    fn log_density(&self, x: &[f64]) -> f64 {
-        if x.len() != self.arg_to_slot.len() {
-            return f64::NEG_INFINITY;
-        }
-        let mut u = vec![0.0_f64; self.full_dim];
-        for (&slot, &val) in self.arg_to_slot.iter().zip(x.iter()) {
-            if !val.is_finite() || slot >= self.full_dim {
-                return f64::NEG_INFINITY;
-            }
-            u[slot] = val;
-        }
-        let mut sc = DensityScratch::default();
-        let lp_with = self.with_factor.log_density(&u, &mut sc);
-        let lp_jac = self.jac_only.log_density(&u, &mut sc);
-        let lp = lp_with - lp_jac;
-        if lp.is_finite() {
-            lp
-        } else {
-            f64::NEG_INFINITY
-        }
-    }
 }
 
 struct FgLowerCtx<'a> {
@@ -3017,23 +2954,17 @@ impl FgLowerCtx<'_> {
                 for flat in 0..total {
                     let y = index_broadcast(&all[0], &dims, &shape, flat)?;
                     let eta = index_broadcast(&all[1], &dims, &shape, flat)?;
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     if let (Some(yv), FgVal::Pure(ee)) = (y.as_const(), &eta)
                         && yv.is_finite()
                         && yv >= 0.0
                         && yv.fract() == 0.0
                     {
                         let label = self.next_label("poisson_log");
-                        let handle: Arc<dyn OpaqueDensity> = Arc::new(PoissonLogOpaque {
-                            y: yv,
-                            neg_lgamma_yp1: -lgamma(yv + 1.0),
-                        });
                         self.fg
                             .add_factor(
                                 label,
-                                IrFactorKind::OpaqueLeaf(OpaqueLeafSpec {
-                                    name: "poisson_log".to_owned(),
-                                    handle: Some(handle),
-                                }),
+                                IrFactorKind::PoissonLog { k: yv as u64 },
                                 std::slice::from_ref(ee),
                             )
                             .map_err(|e| format!("add PoissonLog factor: {e}"))?;
@@ -3108,39 +3039,45 @@ impl FgLowerCtx<'_> {
                     self.density.factors.iter().map(|f| f.id).collect();
                 let mut all_except = all_ids.clone();
                 all_except.remove(&factor_id);
-                let handle: Option<Arc<dyn OpaqueDensity>> =
-                    if let (Some(plan), Some(data)) = (self.plan, self.data) {
-                        match (
-                            lower_post_constrained(plan, data, &all_except),
-                            lower_post_constrained(plan, data, &all_ids),
-                        ) {
-                            (Ok(with_f), Ok(jac_only))
-                                if with_f.compiled.dim() == self.expected_dim
-                                    && jac_only.compiled.dim() == self.expected_dim =>
-                            {
-                                Some(Arc::new(CompiledFactorOpaque {
-                                    with_factor: with_f.compiled,
-                                    jac_only: jac_only.compiled,
-                                    arg_to_slot,
-                                    full_dim: self.expected_dim,
-                                }))
-                            }
-                            _ => None,
+                let compiled_sub = if let (Some(plan), Some(data)) = (self.plan, self.data) {
+                    match (
+                        lower_post_constrained(plan, data, &all_except),
+                        lower_post_constrained(plan, data, &all_ids),
+                    ) {
+                        (Ok(with_f), Ok(jac_only))
+                            if with_f.compiled.dim() == self.expected_dim
+                                && jac_only.compiled.dim() == self.expected_dim =>
+                        {
+                            CompiledSubDensity::try_new(
+                                Arc::new(with_f.compiled),
+                                Some(Arc::new(jac_only.compiled)),
+                                arg_to_slot,
+                                self.expected_dim,
+                            )
+                            .ok()
                         }
-                    } else {
-                        None
-                    };
-                let label = self.next_label("opaque");
-                self.fg
-                    .add_factor(
-                        label,
-                        IrFactorKind::OpaqueLeaf(OpaqueLeafSpec {
-                            name: family.as_str().to_owned(),
-                            handle,
-                        }),
-                        &args,
-                    )
-                    .map_err(|e| format!("opaque factor `{}`: {e}", family.as_str()))?;
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(sub) = compiled_sub {
+                    let label = self.next_label("compiled_opaque");
+                    self.fg
+                        .add_factor(
+                            label,
+                            IrFactorKind::CompiledOpaque(CompiledOpaqueSpec::new(
+                                family.as_str(),
+                                sub,
+                            )),
+                            &args,
+                        )
+                        .map_err(|e| {
+                            format!("compiled opaque factor `{}`: {e}", family.as_str())
+                        })?;
+                } else {
+                    self.emit_opaque_deps(family.as_str(), &deps)?;
+                }
                 Ok(())
             }
             _ => {
@@ -5556,7 +5493,10 @@ fn build_phi_prior_graph(
         if f.scope.iter().any(|c| latent_set.contains(c)) {
             continue;
         }
-        if matches!(f.kind, IrFactorKind::OpaqueLeaf(_)) {
+        if matches!(
+            f.kind,
+            IrFactorKind::OpaqueLeaf(_) | IrFactorKind::CompiledOpaque(_)
+        ) {
             return None;
         }
         let mut mapped_args = Vec::with_capacity(f.args.len());

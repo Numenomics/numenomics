@@ -16,8 +16,8 @@ use crate::compiled_density::{CompiledDensity, DensityScratch};
 use crate::error::IrResult;
 use crate::graph::expr::apply_un;
 use crate::graph::{
-    BinOp, Expr, FactorGraph, FactorKind, FactorNode, LocalTape, OpaqueLeafSpec, Plate,
-    PrecisionKind, TNode, UnOp, VarBlock,
+    BinOp, CompiledSubDensity, Expr, FactorGraph, FactorKind, FactorNode, LocalTape,
+    OpaqueLeafSpec, Plate, PrecisionKind, TNode, UnOp, VarBlock,
 };
 use crate::linalg::cholesky_f64;
 use crate::scalar::Real;
@@ -1886,16 +1886,22 @@ impl ModelGraph {
         self.ess_asis_gp = Some(spec);
     }
 
-    /// Deterministic 64-bit structural fingerprint of this [`ModelGraph`]'s coordinate space,
-    /// peel/collapse flags, variable blocks (including `VarBlock.ty`), plates, and exact
-    /// `FactorGraph` factor list (including `OpaqueLeaf` callback pointer identity).
+    /// Deterministic 64-bit content-only structural fingerprint of this [`ModelGraph`]'s
+    /// coordinate space, peel/collapse flags, variable blocks (including `VarBlock.ty`), plates,
+    /// and exact `FactorGraph` factor list (including full immutable content hashes of
+    /// [`FactorKind::CompiledOpaque`] sub-densities — zero pointer-address hashing).
     ///
     /// Uses exhaustive destructuring on [`ModelGraph`], [`AffinePeel`], [`VarBlock`],
-    /// [`VarType`], [`SupportConstraint`], [`Plate`], [`FactorNode`], [`FactorKind`], and
-    /// [`OpaqueLeafSpec`] so adding any future field causes a compile error unless explicitly
-    /// accounted for. Any post-verification mutation of `self.graph`, `self.dim`,
-    /// `self.affine_peel`, `self.requires_affine_peel`, `self.uncollapsed_gp`, `VarBlock.ty`,
-    /// or an `OpaqueLeaf` callback immediately changes this fingerprint and invalidates
+    /// [`VarType`], [`SupportConstraint`], [`Plate`], [`FactorNode`], [`FactorKind`],
+    /// [`OpaqueLeafSpec`], and [`CompiledOpaqueSpec`] so adding any future field causes a compile
+    /// error unless explicitly accounted for. Any post-verification mutation of `self.graph`,
+    /// `self.dim`, `self.affine_peel`, `self.requires_affine_peel`, `self.uncollapsed_gp`,
+    /// `VarBlock.ty`, or any factor payload immediately changes this fingerprint and invalidates
+    /// [`Self::has_verified_ess_asis_gp`].
+    ///
+    /// Note: external [`FactorKind::OpaqueLeaf`] callbacks (`Arc<dyn OpaqueDensity>`) cannot be
+    /// content-fingerprinted (they could carry interior mutability) and are therefore
+    /// unconditionally rejected by [`Self::verify_and_attach_ess_asis_gp`] and
     /// [`Self::has_verified_ess_asis_gp`].
     #[must_use]
     pub fn structural_fingerprint(&self) -> u64 {
@@ -2103,18 +2109,28 @@ impl ModelGraph {
                     } = op;
                     mix_u64(&mut h, 1);
                     mix_bytes(&mut h, op_name.as_bytes());
-                    match handle {
+                    // External `Arc<dyn OpaqueDensity>` callbacks cannot be content-hashed
+                    // (and are strictly rejected by `verify_and_attach_ess_asis_gp` /
+                    // `has_verified_ess_asis_gp`); never hash pointer addresses.
+                    mix_u64(&mut h, u64::from(handle.is_some()));
+                }
+                FactorKind::CompiledOpaque(op) => {
+                    mix_u64(&mut h, 12);
+                    mix_bytes(&mut h, op.name.as_bytes());
+                    match op.eval() {
                         None => mix_u64(&mut h, 0),
-                        Some(arc) => {
+                        Some(ev) => {
                             mix_u64(&mut h, 1);
-                            // Hash data pointer identity of `Arc<dyn OpaqueDensity>` so swapping
-                            // an opaque callback immediately invalidates the fingerprint.
-                            mix_u64(&mut h, (Arc::as_ptr(arc).cast::<()>() as usize) as u64);
+                            mix_u64(&mut h, ev.structural_fingerprint());
                         }
                     }
                 }
                 FactorKind::Poisson { k } => {
                     mix_u64(&mut h, 2);
+                    mix_u64(&mut h, *k);
+                }
+                FactorKind::PoissonLog { k } => {
+                    mix_u64(&mut h, 13);
                     mix_u64(&mut h, *k);
                 }
                 FactorKind::BernoulliLogit { y } => {
@@ -2218,12 +2234,18 @@ impl ModelGraph {
 
     /// Returns `true` iff this [`ModelGraph`] carries an [`EssAsisGpSpec`] with
     /// [`EssAsisProvenance::CompilerVerified`] whose bound structural fingerprint still
-    /// matches [`Self::structural_fingerprint`] (and the graph is unpeeled & uncollapsed).
+    /// matches [`Self::structural_fingerprint`], is unpeeled & uncollapsed, and contains
+    /// zero external [`FactorKind::OpaqueLeaf`] callbacks.
     #[must_use]
     pub fn has_verified_ess_asis_gp(&self) -> bool {
         self.affine_peel.is_none()
             && !self.requires_affine_peel
             && self.uncollapsed_gp.is_none()
+            && !self
+                .graph
+                .factors()
+                .iter()
+                .any(|f| matches!(f.kind, FactorKind::OpaqueLeaf(_)))
             && self.ess_asis_gp.as_ref().is_some_and(|spec| {
                 spec.is_compiler_verified()
                     && !spec.requires_affine_peel
@@ -2234,17 +2256,22 @@ impl ModelGraph {
     /// Structurally AND semantically verify a candidate [`EssAsisGpSpec`] against `self.graph`
     /// and attach it bound to [`Self::structural_fingerprint`]:
     /// 1. Rejects peeled (`affine_peel.is_some()` / `requires_affine_peel`), collapsed
-    ///    (`uncollapsed_gp.is_some()`), empty, or modifier-bearing graphs.
+    ///    (`uncollapsed_gp.is_some()`), empty, modifier-bearing, or external-callback-bearing
+    ///    graphs (ANY [`FactorKind::OpaqueLeaf`] is unconditionally rejected so external
+    ///    `dyn OpaqueDensity` callbacks with potential interior mutability can never enter a
+    ///    verified ESS+ASIS graph).
     /// 2. Verifies valid coordinate partition, expression tape slot/root bounds, and bit-for-bit
     ///    `phi_prior_graph` parity against every non-latent factor of `self.graph`.
-    /// 3. Verifies exclusive structural coverage of latent-touching factors (unique GP prior
-    ///    `OpaqueLeaf` with live evaluator handle + exact matching likelihood factors, verifying
-    ///    non-opaque observation constants such as `BernoulliLogit.y` and `BinomialLogit.(y,n)`,
-    ///    with zero extra potentials).
+    /// 3. Verifies exclusive structural coverage of latent-touching factors: exactly one pure
+    ///    immutable [`FactorKind::CompiledOpaque`] GP prior (`mv_normal` or `mv_normal_chol`)
+    ///    owned by `numenomics-ir`, plus exact observation likelihood factors (`PoissonLog`,
+    ///    `BernoulliLogit`, `BinomialLogit`, `StudentT`, `Normal`, etc.) verifying observation
+    ///    constants (`k`, `y`, `n`), with zero extra potentials.
     /// 4. Verifies exact **multi-scale numerical equivalence** (offset-independent centered
     ///    tolerance `1e-9`) between `spec`'s joint density and `self.graph`'s direct evaluation
-    ///    (non-opaque factors + `OpaqueLeaf` handles + block bijector Jacobians) across small
-    ///    (`|f| <= 0.45`), medium (`|f| ~ 2.5`), wide (`|f| ~ 12.0`), and per-coordinate probes.
+    ///    (compiled non-opaque factors + immutable [`CompiledSubDensity`] evaluators + block
+    ///    bijector Jacobians) across small (`|f| <= 0.45`), medium (`|f| ~ 2.5`), wide
+    ///    (`|f| ~ 12.0`), and per-coordinate probes.
     ///
     /// # Errors
     /// Returns a human-readable structural or semantic rejection reason if ANY check fails;
@@ -2267,6 +2294,17 @@ impl ModelGraph {
         }
         if self.graph.factors().is_empty() {
             return Err("FactorGraph has no factors to structurally verify".into());
+        }
+        if let Some(op_f) = self
+            .graph
+            .factors()
+            .iter()
+            .find(|f| matches!(f.kind, FactorKind::OpaqueLeaf(_)))
+        {
+            return Err(format!(
+                "ModelGraph contains external OpaqueLeaf factor `{}`; verified ESS+ASIS accepts only pure immutable numenomics-ir factors",
+                op_f.label
+            ));
         }
         if spec.has_unsupported_modifiers {
             return Err("spec reports unsupported distribution modifiers".into());
@@ -2322,7 +2360,10 @@ impl ModelGraph {
             .iter()
             .zip(spec.phi_prior_graph.factors().iter())
         {
-            if matches!(gf.kind, FactorKind::OpaqueLeaf(_)) {
+            if matches!(
+                gf.kind,
+                FactorKind::OpaqueLeaf(_) | FactorKind::CompiledOpaque(_)
+            ) {
                 return Err(format!(
                     "non-latent factor `{}` is opaque and cannot be verified",
                     gf.label
@@ -2348,12 +2389,12 @@ impl ModelGraph {
         }
 
         // 2. Verify ALL latent-touching factors consist strictly of:
-        //    - exactly ONE GP prior factor (`mv_normal` or `mv_normal_chol`) with a live
-        //      `OpaqueDensity` handle covering all `latent_coords`, AND
-        //    - exact observation likelihood factors matching `spec.likelihood` (with live
-        //      handles on any opaque likelihoods and exact parameter parity on non-opaque
-        //      likelihoods) covering all `latent_coords`,
-        //    with ZERO extra latent potentials or unmatched factors.
+        //    - exactly ONE pure immutable `CompiledOpaque` GP prior factor (`mv_normal` or
+        //      `mv_normal_chol`) with a live `CompiledSubDensity` covering all `latent_coords`,
+        //      AND
+        //    - exact non-opaque observation likelihood factors matching `spec.likelihood`
+        //      (verifying exact observation constants `k`, `y`, `n`) covering all `latent_coords`,
+        //    with ZERO external `OpaqueLeaf` callbacks and ZERO extra latent potentials.
         let expected_prior_opaque = match spec.prior_param {
             EssAsisPriorParam::Covariance => "mv_normal",
             EssAsisPriorParam::Cholesky => "mv_normal_chol",
@@ -2369,12 +2410,12 @@ impl ModelGraph {
                 .filter(|c| latent_set.contains(c))
                 .collect();
 
-            if let FactorKind::OpaqueLeaf(op) = &gf.kind
+            if let FactorKind::CompiledOpaque(op) = &gf.kind
                 && op.name == expected_prior_opaque
             {
-                if op.handle.is_none() {
+                if op.eval().is_none() {
                     return Err(format!(
-                        "GP prior opaque factor `{}` has no evaluator handle for semantic verification",
+                        "GP prior compiled-opaque factor `{}` has no evaluator for semantic verification",
                         gf.label
                     ));
                 }
@@ -2391,9 +2432,15 @@ impl ModelGraph {
             }
 
             let matched_lik = match &spec.likelihood {
-                EssAsisLikelihoodSpec::PoissonLog { .. } => {
-                    matches!(&gf.kind, FactorKind::OpaqueLeaf(op) if op.name == "poisson_log" && op.handle.is_some())
-                }
+                EssAsisLikelihoodSpec::PoissonLog { counts, .. } => match &gf.kind {
+                    FactorKind::PoissonLog { k } => {
+                        touched_latent.len() == 1
+                            && latent_pos
+                                .get(&touched_latent[0])
+                                .is_some_and(|&i| (*k as f64).to_bits() == counts[i].to_bits())
+                    }
+                    _ => false,
+                },
                 EssAsisLikelihoodSpec::BinomialLogit {
                     successes, trials, ..
                 } => match &gf.kind {
@@ -2403,9 +2450,6 @@ impl ModelGraph {
                                 (*y as f64).to_bits() == successes[i].to_bits()
                                     && (*n as f64).to_bits() == trials[i].to_bits()
                             })
-                    }
-                    FactorKind::OpaqueLeaf(op) => {
-                        op.name == "binomial_logit" && op.handle.is_some()
                     }
                     _ => false,
                 },
@@ -2466,7 +2510,7 @@ impl ModelGraph {
         }
 
         // 3. Multi-scale numerical semantic equivalence check between `spec` and `self.graph`
-        //    (compiled non-opaque factors + live `OpaqueLeaf` handles + block bijectors).
+        //    (compiled non-opaque factors + immutable `CompiledOpaque` evaluators + block bijectors).
         verify_ess_asis_spec_matches_factor_graph(&self.graph, &spec, &compiled_phi)?;
 
         let fp = self.structural_fingerprint();
@@ -3013,8 +3057,10 @@ fn eval_ess_asis_spec_joint(
 }
 
 /// Verify multi-scale numerical equivalence between `spec` and `graph` (compiled non-opaque
-/// factors + live `OpaqueLeaf` handles + block bijector Jacobians) across small (`|f| <= 0.45`),
-/// medium (`|f| ~ 2.5`), wide (`|f| ~ 12.0`), and per-coordinate probes.
+/// factors + pure immutable `CompiledOpaque` evaluators + block bijector Jacobians) across small
+/// (`|f| <= 0.45`), medium (`|f| ~ 2.5`), wide (`|f| ~ 12.0`), and per-coordinate probes.
+///
+/// Unconditionally rejects any external [`FactorKind::OpaqueLeaf`] factor.
 fn verify_ess_asis_spec_matches_factor_graph(
     graph: &FactorGraph,
     spec: &EssAsisGpSpec,
@@ -3034,20 +3080,29 @@ fn verify_ess_asis_spec_matches_factor_graph(
             .add_block(&b.name, b.ty.clone(), &b.shape, b.replicated)
             .map_err(|e| format!("clone block `{}`: {e}", b.name))?;
     }
-    let mut opaque_factors = Vec::new();
+    let mut compiled_opaque_factors: Vec<(&FactorNode, &CompiledSubDensity)> = Vec::new();
     for gf in graph.factors() {
-        if let FactorKind::OpaqueLeaf(op) = &gf.kind {
-            let handle = op.handle.as_ref().ok_or_else(|| {
-                format!(
-                    "opaque factor `{}` (`{}`) lacks evaluator handle",
+        match &gf.kind {
+            FactorKind::OpaqueLeaf(op) => {
+                return Err(format!(
+                    "external OpaqueLeaf `{}` (`{}`) is forbidden in verified ESS+ASIS graphs",
                     gf.label, op.name
-                )
-            })?;
-            opaque_factors.push((gf, Arc::clone(handle)));
-        } else {
-            non_opaque_fg
-                .add_compiled_factor(gf.clone())
-                .map_err(|e| format!("clone factor `{}`: {e}", gf.label))?;
+                ));
+            }
+            FactorKind::CompiledOpaque(op) => {
+                let ev = op.eval().ok_or_else(|| {
+                    format!(
+                        "compiled-opaque factor `{}` (`{}`) lacks immutable evaluator",
+                        gf.label, op.name
+                    )
+                })?;
+                compiled_opaque_factors.push((gf, ev));
+            }
+            _ => {
+                non_opaque_fg
+                    .add_compiled_factor(gf.clone())
+                    .map_err(|e| format!("clone factor `{}`: {e}", gf.label))?;
+            }
         }
     }
     let compiled_non_opaque = if non_opaque_fg.factors().is_empty() {
@@ -3060,6 +3115,7 @@ fn verify_ess_asis_spec_matches_factor_graph(
     };
 
     let mut graph_sc = DensityScratch::default();
+    let mut sub_sc = DensityScratch::default();
     let mut phi_sc = DensityScratch::default();
     let mut tape_sc = TapeScratch::default();
     let mut con_buf = vec![0.0_f64; total_con];
@@ -3085,16 +3141,19 @@ fn verify_ess_asis_spec_matches_factor_graph(
         if !lp.is_finite() {
             return Ok(f64::NEG_INFINITY);
         }
-        for (gf, handle) in &opaque_factors {
+        for &(gf, ev) in &compiled_opaque_factors {
             eval_local_tape_vals(&gf.tape, &con_buf, &mut tape_vals)?;
             arg_vals.clear();
             for &a in &gf.args {
                 let v = *tape_vals.get(a as usize).ok_or_else(|| {
-                    format!("opaque factor `{}` arg root out of bounds", gf.label)
+                    format!(
+                        "compiled-opaque factor `{}` arg root out of bounds",
+                        gf.label
+                    )
                 })?;
                 arg_vals.push(v);
             }
-            let op_lp = handle.log_density(&arg_vals);
+            let op_lp = ev.log_density_with_scratch(&arg_vals, &mut sub_sc);
             if !op_lp.is_finite() {
                 return Ok(f64::NEG_INFINITY);
             }
@@ -5083,10 +5142,13 @@ fn certify_schur_block(
     }
     touching_factors.sort_unstable();
 
-    // Check Astra §2.1: zero OpaqueLeaf factors may touch any coordinate in `elim_coords`.
-    let has_opaque_touching = touching_factors
-        .iter()
-        .any(|&fi| matches!(graph.factors()[fi].kind, FactorKind::OpaqueLeaf(_)));
+    // Check Astra §2.1: zero opaque factors may touch any coordinate in `elim_coords`.
+    let has_opaque_touching = touching_factors.iter().any(|&fi| {
+        matches!(
+            graph.factors()[fi].kind,
+            FactorKind::OpaqueLeaf(_) | FactorKind::CompiledOpaque(_)
+        )
+    });
 
     let mut has_structural_cert = true;
     let mut precision_spd_ok = true;
@@ -6754,12 +6816,18 @@ fn extract_uncollapsed_gp(
 
     for (fi, f) in graph.factors().iter().enumerate() {
         if fi == raw.opaque_factor_idx {
-            if !matches!(f.kind, FactorKind::OpaqueLeaf(_)) {
+            if !matches!(
+                f.kind,
+                FactorKind::OpaqueLeaf(_) | FactorKind::CompiledOpaque(_)
+            ) {
                 return None;
             }
             continue;
         }
-        if matches!(f.kind, FactorKind::OpaqueLeaf(_)) {
+        if matches!(
+            f.kind,
+            FactorKind::OpaqueLeaf(_) | FactorKind::CompiledOpaque(_)
+        ) {
             return None;
         }
         let touches_elim = f.scope.iter().any(|c| elim_set.contains(c));

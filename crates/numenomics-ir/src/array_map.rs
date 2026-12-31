@@ -96,6 +96,34 @@ pub(crate) struct CondBranch {
     pub(crate) else_out: Vec<u32>,
 }
 
+impl CondBranch {
+    pub(crate) fn mix_fingerprint(&self, h: &mut u64) {
+        use crate::program::fnv_mix_u64;
+        let Self {
+            cmp,
+            n_captured,
+            n_out,
+            then_prog,
+            then_out,
+            else_prog,
+            else_out,
+        } = self;
+        fnv_mix_u64(h, *cmp as u64);
+        fnv_mix_u64(h, *n_captured as u64);
+        fnv_mix_u64(h, *n_out as u64);
+        then_prog.mix_fingerprint(h);
+        fnv_mix_u64(h, then_out.len() as u64);
+        for &o in then_out {
+            fnv_mix_u64(h, u64::from(o));
+        }
+        else_prog.mix_fingerprint(h);
+        fnv_mix_u64(h, else_out.len() as u64);
+        for &o in else_out {
+            fnv_mix_u64(h, u64::from(o));
+        }
+    }
+}
+
 thread_local! {
     static BRANCH_SCRATCH: RefCell<ProgramScratch> = RefCell::new(ProgramScratch::default());
 }
@@ -184,6 +212,22 @@ impl ConstMatrix {
     pub(crate) fn data(&self) -> &[f64] {
         &self.x
     }
+
+    pub(crate) fn mix_fingerprint(&self, h: &mut u64) {
+        use crate::program::fnv_mix_u64;
+        let Self {
+            rows,
+            cols,
+            x,
+            xt: _,
+        } = self;
+        fnv_mix_u64(h, *rows as u64);
+        fnv_mix_u64(h, *cols as u64);
+        fnv_mix_u64(h, x.len() as u64);
+        for &v in x {
+            fnv_mix_u64(h, v.to_bits());
+        }
+    }
 }
 
 /// See the [module docs](self) for the storage conventions.
@@ -262,6 +306,106 @@ pub(crate) enum ArrayMap {
 }
 
 impl ArrayMap {
+    /// Mix all immutable structural content of this [`ArrayMap`] into `h` (zero pointer hashing).
+    pub(crate) fn mix_fingerprint(&self, h: &mut u64) {
+        use crate::program::{fnv_mix_bytes, fnv_mix_u64};
+        match self {
+            Self::Cholesky { n } => {
+                fnv_mix_u64(h, 1);
+                fnv_mix_u64(h, *n as u64);
+            }
+            Self::SolveLower { n } => {
+                fnv_mix_u64(h, 2);
+                fnv_mix_u64(h, *n as u64);
+            }
+            Self::SolveLowerMulti { n, rhs } => {
+                fnv_mix_u64(h, 3);
+                fnv_mix_u64(h, *n as u64);
+                fnv_mix_u64(h, *rhs as u64);
+            }
+            Self::Hypot => fnv_mix_u64(h, 4),
+            Self::HypotBatch { n } => {
+                fnv_mix_u64(h, 5);
+                fnv_mix_u64(h, *n as u64);
+            }
+            Self::CondBranch(br) => {
+                fnv_mix_u64(h, 6);
+                br.mix_fingerprint(h);
+            }
+            Self::CondBranchBatch { branch, n_lanes } => {
+                fnv_mix_u64(h, 7);
+                branch.mix_fingerprint(h);
+                fnv_mix_u64(h, *n_lanes as u64);
+            }
+            Self::SelectBatch { cmp, n_lanes } => {
+                fnv_mix_u64(h, 8);
+                fnv_mix_u64(h, *cmp as u64);
+                fnv_mix_u64(h, *n_lanes as u64);
+            }
+            Self::Eigen { n } => {
+                fnv_mix_u64(h, 9);
+                fnv_mix_u64(h, *n as u64);
+            }
+            Self::LowerSelfTranspose { n } => {
+                fnv_mix_u64(h, 10);
+                fnv_mix_u64(h, *n as u64);
+            }
+            Self::MatMul { r, k, c, active } => {
+                fnv_mix_u64(h, 11);
+                fnv_mix_u64(h, *r as u64);
+                fnv_mix_u64(h, *k as u64);
+                fnv_mix_u64(h, *c as u64);
+                fnv_mix_u64(h, u64::from(active[0]));
+                fnv_mix_u64(h, u64::from(active[1]));
+            }
+            Self::ConstMatMul { m, c } => {
+                fnv_mix_u64(h, 12);
+                m.mix_fingerprint(h);
+                fnv_mix_u64(h, *c as u64);
+            }
+            Self::Recurrence { n } => {
+                fnv_mix_u64(h, 13);
+                fnv_mix_u64(h, *n as u64);
+            }
+            Self::LogSumExpRows {
+                rows,
+                cols,
+                col_major,
+            } => {
+                fnv_mix_u64(h, 14);
+                fnv_mix_u64(h, *rows as u64);
+                fnv_mix_u64(h, *cols as u64);
+                fnv_mix_u64(h, u64::from(*col_major));
+            }
+            Self::FusedDenseMlp(mlp) => {
+                fnv_mix_u64(h, 15);
+                mlp.mix_fingerprint(h);
+            }
+            Self::SparseRows(rows) => {
+                fnv_mix_u64(h, 16);
+                rows.mix_fingerprint(h);
+            }
+            Self::Hmm(chains) => {
+                fnv_mix_u64(h, 17);
+                // `Bundle` contains only pure immutable `usize`/`Vec<u32>`/`Vec<usize>`/`f64`
+                // structures with deterministic `Debug` formatting.
+                fnv_mix_bytes(h, format!("{chains:?}").as_bytes());
+            }
+            Self::GaussTransport(plan) => {
+                fnv_mix_u64(h, 18);
+                plan.mix_fingerprint(h);
+            }
+            Self::GaussMarginal(plan) => {
+                fnv_mix_u64(h, 19);
+                plan.mix_fingerprint(h);
+            }
+            Self::Rk45(ode) => {
+                fnv_mix_u64(h, 20);
+                ode.mix_fingerprint(h);
+            }
+        }
+    }
+
     pub(crate) fn n_in(&self) -> usize {
         match self {
             Self::Cholesky { n } | Self::Eigen { n } | Self::LowerSelfTranspose { n } => {

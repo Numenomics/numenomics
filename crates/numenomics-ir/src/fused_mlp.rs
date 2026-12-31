@@ -97,6 +97,51 @@ impl FusedDenseMlp {
         }
     }
 
+    /// Mix all immutable structural content of [`FusedDenseMlp`] into `h`.
+    pub(crate) fn mix_fingerprint(&self, h_out: &mut u64) {
+        use crate::program::fnv_mix_u64;
+        let Self {
+            n,
+            d_in,
+            h,
+            c,
+            has_b1,
+            has_b2,
+            x_packed,
+            head,
+        } = self;
+        fnv_mix_u64(h_out, *n as u64);
+        fnv_mix_u64(h_out, *d_in as u64);
+        fnv_mix_u64(h_out, *h as u64);
+        fnv_mix_u64(h_out, *c as u64);
+        fnv_mix_u64(h_out, u64::from(*has_b1));
+        fnv_mix_u64(h_out, u64::from(*has_b2));
+        fnv_mix_u64(h_out, x_packed.len() as u64);
+        for &v in x_packed {
+            fnv_mix_u64(h_out, v.to_bits());
+        }
+        match head {
+            DenseHead::SoftmaxCrossEntropy { y } => {
+                fnv_mix_u64(h_out, 1);
+                fnv_mix_u64(h_out, y.len() as u64);
+                for &yi in y {
+                    fnv_mix_u64(h_out, u64::from(yi));
+                }
+            }
+            DenseHead::BinomialLogit { y, trials } => {
+                fnv_mix_u64(h_out, 2);
+                fnv_mix_u64(h_out, y.len() as u64);
+                for &yi in y {
+                    fnv_mix_u64(h_out, yi.to_bits());
+                }
+                fnv_mix_u64(h_out, trials.len() as u64);
+                for &ti in trials {
+                    fnv_mix_u64(h_out, ti.to_bits());
+                }
+            }
+        }
+    }
+
     pub(crate) const fn n_in(&self) -> usize {
         self.d_in * self.h
             + if self.has_b1 { self.h } else { 0 }

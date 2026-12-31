@@ -23,7 +23,7 @@
 )]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use numenomics_cascade::cascade::engine::elliptical_asis::{
     ESS_ASIS_CERT_PROBE_EVALS, ESS_ASIS_MIN_LATENT_DIM, ESS_ASIS_SHARPNESS_THRESHOLD,
@@ -37,13 +37,16 @@ use numenomics_cascade::{
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::special::{HALF_LN_2PI, lgamma};
 use numenomics_diag::DiagnosticWorkspace;
-use numenomics_ir::graph::{Expr, FactorGraph, FactorKind, OpaqueDensity, OpaqueLeafSpec};
+use numenomics_ir::graph::{
+    CompiledOpaqueSpec, CompiledSubDensity, Expr, FactorGraph, FactorKind, OpaqueDensity,
+    OpaqueLeafSpec,
+};
 use numenomics_ir::linalg::cholesky_f64;
 use numenomics_ir::model_graph::UncollapsedGpSpec;
 use numenomics_ir::schema::{SupportConstraint, VarType};
 use numenomics_ir::{
     AffinePeel, CompiledScalarExpr, EssAsisGpSpec, EssAsisKernelSpec, EssAsisLikelihoodSpec,
-    EssAsisPriorParam, EssAsisProvenance, ModelGraph,
+    EssAsisPriorParam, EssAsisProvenance, ModelGraph, NativeDensityBuilder,
 };
 
 const LN_2: f64 = core::f64::consts::LN_2;
@@ -52,15 +55,106 @@ const LN_2: f64 = core::f64::consts::LN_2;
 // Helper: Exact Target + ModelGraph for `v09_synthetic_lgcp`-style Poisson Matérn-3/2 GP
 // -----------------------------------------------------------------------------
 
+/// Build a pure immutable `numenomics-ir` [`CompiledSubDensity`] evaluating the Matérn-3/2 GP
+/// prior `log N(f | mean_val, K(exp(log_a), exp(log_l)))` over `u = [log_a, log_l, f_0..f_{n-1}]`.
+fn compile_matern32_gp_prior(
+    n: usize,
+    dist: &[f64],
+    jitter: f64,
+    mean_val: f64,
+) -> CompiledSubDensity {
+    let dim = 2 + n;
+    let mut b = NativeDensityBuilder::over_reals(dim);
+    let a2 = b
+        .bind(&(Expr::c(2.0) * Expr::slot(0)).exp())
+        .expect("bind a2");
+    let s3 = b
+        .bind(&(Expr::c(3.0_f64.sqrt()) * (-Expr::slot(1)).exp()))
+        .expect("bind s3");
+    let mut packed_k = Vec::with_capacity(n * (n + 1) / 2);
+    for i in 0..n {
+        for j in 0..=i {
+            let entry = if i == j {
+                a2.clone() + Expr::c(jitter)
+            } else {
+                let s = b
+                    .bind(&(Expr::c(dist[i * n + j]) * s3.clone()))
+                    .expect("bind s");
+                a2.clone() * (Expr::c(1.0) + s.clone()) * (-s).exp()
+            };
+            packed_k.push(entry);
+        }
+    }
+    let packed_l = b.cholesky_op(n, &packed_k).expect("cholesky_op");
+    let rhs: Vec<Expr> = (0..n)
+        .map(|i| Expr::slot(2 + i) - Expr::c(mean_val))
+        .collect();
+    let solved = b.solve_lower(n, &packed_l, &rhs).expect("solve_lower");
+    let mut quad = Expr::c(0.0);
+    let mut log_det_l = Expr::c(0.0);
+    for i in 0..n {
+        quad = quad + solved[i].clone() * solved[i].clone();
+        log_det_l = log_det_l + packed_l[i * (i + 1) / 2 + i].clone().ln();
+    }
+    let lp = Expr::c(-0.5) * quad - log_det_l - Expr::c((n as f64) * HALF_LN_2PI);
+    b.add_log_density(&lp).expect("add gp prior lp");
+    let compiled = Arc::new(b.finish().expect("finish matern32 prior"));
+    CompiledSubDensity::try_new(compiled, None, (0..dim).collect(), dim)
+        .expect("CompiledSubDensity")
+}
+
+/// Build a pure immutable `numenomics-ir` [`CompiledSubDensity`] evaluating the RBF GP prior
+/// `log N(f | 0, K(exp(log_a), exp(log_l)))` over `[log_a, log_l, f_0..f_{n-1}]` mapped into
+/// `full_dim = 3 + n` at slots `[0, 1, 3..3+n]`.
+fn compile_rbf_gp_prior(n: usize, sq_dist: &[f64], jitter: f64) -> CompiledSubDensity {
+    let full_dim = 3 + n;
+    let mut b = NativeDensityBuilder::over_reals(full_dim);
+    let a2 = b
+        .bind(&(Expr::c(2.0) * Expr::slot(0)).exp())
+        .expect("bind a2");
+    let inv_2l2 = b
+        .bind(&(Expr::c(0.5) * (Expr::c(-2.0) * Expr::slot(1)).exp()))
+        .expect("bind inv_2l2");
+    let mut packed_k = Vec::with_capacity(n * (n + 1) / 2);
+    for i in 0..n {
+        for j in 0..=i {
+            let entry = if i == j {
+                a2.clone() + Expr::c(jitter)
+            } else {
+                a2.clone() * (Expr::c(-sq_dist[i * n + j]) * inv_2l2.clone()).exp()
+            };
+            packed_k.push(entry);
+        }
+    }
+    let packed_l = b.cholesky_op(n, &packed_k).expect("cholesky_op");
+    let rhs: Vec<Expr> = (0..n).map(|i| Expr::slot(3 + i)).collect();
+    let solved = b.solve_lower(n, &packed_l, &rhs).expect("solve_lower");
+    let mut quad = Expr::c(0.0);
+    let mut log_det_l = Expr::c(0.0);
+    for i in 0..n {
+        quad = quad + solved[i].clone() * solved[i].clone();
+        log_det_l = log_det_l + packed_l[i * (i + 1) / 2 + i].clone().ln();
+    }
+    let lp = Expr::c(-0.5) * quad - log_det_l - Expr::c((n as f64) * HALF_LN_2PI);
+    b.add_log_density(&lp).expect("add rbf prior lp");
+    let compiled = Arc::new(b.finish().expect("finish rbf prior"));
+    let arg_to_slot: Vec<usize> = [0, 1].into_iter().chain(3..full_dim).collect();
+    CompiledSubDensity::try_new(compiled, None, arg_to_slot, full_dim).expect("CompiledSubDensity")
+}
+
+/// External `OpaqueDensity` used ONLY in Astra R4 negative tests to verify that arbitrary
+/// user-supplied `dyn OpaqueDensity` callbacks (including those with `AtomicBool` interior
+/// mutability) are unconditionally rejected by `verify_and_attach_ess_asis_gp`.
 #[derive(Debug)]
-struct Matern32PriorOpaque {
+struct AdversarialInteriorMutOpaque {
     n: usize,
     dist: Vec<f64>,
     jitter: f64,
     mean_val: f64,
+    poison: Arc<AtomicBool>,
 }
 
-impl OpaqueDensity for Matern32PriorOpaque {
+impl OpaqueDensity for AdversarialInteriorMutOpaque {
     fn log_density(&self, x: &[f64]) -> f64 {
         let log_a = x[0];
         let log_l = x[1];
@@ -92,17 +186,22 @@ impl OpaqueDensity for Matern32PriorOpaque {
         }
         let quad: f64 = work.iter().map(|v| v * v).sum();
         let log_det_l: f64 = (0..n).map(|i| cov[i * n + i].ln()).sum();
-        -0.5 * quad - log_det_l - (n as f64) * HALF_LN_2PI
+        let base = -0.5 * quad - log_det_l - (n as f64) * HALF_LN_2PI;
+        if self.poison.load(Ordering::Relaxed) {
+            base - 500.0 * x[2] * x[2]
+        } else {
+            base
+        }
     }
 }
 
 #[derive(Debug)]
-struct PoissonLogSiteOpaque {
+struct ExternalPoissonLogOpaque {
     y: f64,
     neg_lgamma_yp1: f64,
 }
 
-impl OpaqueDensity for PoissonLogSiteOpaque {
+impl OpaqueDensity for ExternalPoissonLogOpaque {
     fn log_density(&self, x: &[f64]) -> f64 {
         let eta = x[0];
         if !eta.is_finite() || eta > 500.0 {
@@ -114,45 +213,6 @@ impl OpaqueDensity for PoissonLogSiteOpaque {
         } else {
             f64::NEG_INFINITY
         }
-    }
-}
-
-#[derive(Debug)]
-struct RbfPriorOpaque {
-    n: usize,
-    sq_dist: Vec<f64>,
-    jitter: f64,
-}
-
-impl OpaqueDensity for RbfPriorOpaque {
-    fn log_density(&self, x: &[f64]) -> f64 {
-        let log_a = x[0];
-        let log_l = x[1];
-        if !log_a.is_finite() || !log_l.is_finite() || log_a.abs() > 15.0 || log_l.abs() > 15.0 {
-            return f64::NEG_INFINITY;
-        }
-        let a2 = (2.0 * log_a).exp();
-        let inv_2l2 = 0.5 * (-2.0 * log_l).exp();
-        let n = self.n;
-        let mut cov = vec![0.0_f64; n * n];
-        for i in 0..n {
-            cov[i * n + i] = a2 + self.jitter;
-            for j in 0..i {
-                let v = a2 * (-self.sq_dist[i * n + j] * inv_2l2).exp();
-                cov[i * n + j] = v;
-                cov[j * n + i] = v;
-            }
-        }
-        if cholesky_f64(&mut cov, n).is_err() {
-            return f64::NEG_INFINITY;
-        }
-        let mut work: Vec<f64> = x[2..2 + n].to_vec();
-        if !trsv_lower_in_place(&cov, n, &mut work) {
-            return f64::NEG_INFINITY;
-        }
-        let quad: f64 = work.iter().map(|v| v * v).sum();
-        let log_det_l: f64 = (0..n).map(|i| cov[i * n + i].ln()).sum();
-        -0.5 * quad - log_det_l - (n as f64) * HALF_LN_2PI
     }
 }
 
@@ -232,34 +292,22 @@ impl PoissonMatern32Target {
             )
             .expect("full ell prior");
         let mv_args: Vec<Expr> = (0..dim).map(Expr::slot).collect();
-        let mv_handle: Arc<dyn OpaqueDensity> = Arc::new(Matern32PriorOpaque {
-            n: self.n,
-            dist: self.dist.clone(),
-            jitter: self.jitter,
-            mean_val: self.mean_log_intensity,
-        });
+        let mv_sub =
+            compile_matern32_gp_prior(self.n, &self.dist, self.jitter, self.mean_log_intensity);
         full_fg
             .add_factor(
                 "gp_prior",
-                FactorKind::OpaqueLeaf(OpaqueLeafSpec {
-                    name: "mv_normal".to_owned(),
-                    handle: Some(mv_handle),
-                }),
+                FactorKind::CompiledOpaque(CompiledOpaqueSpec::new("mv_normal", mv_sub)),
                 &mv_args,
             )
             .expect("gp prior");
         for i in 0..self.n {
-            let lik_handle: Arc<dyn OpaqueDensity> = Arc::new(PoissonLogSiteOpaque {
-                y: self.counts[i],
-                neg_lgamma_yp1: -lgamma(self.counts[i] + 1.0),
-            });
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let k = self.counts[i] as u64;
             full_fg
                 .add_factor(
                     format!("lik_{i}"),
-                    FactorKind::OpaqueLeaf(OpaqueLeafSpec {
-                        name: "poisson_log".to_owned(),
-                        handle: Some(lik_handle),
-                    }),
+                    FactorKind::PoissonLog { k },
                     &[Expr::c(self.log_offset[i]) + Expr::slot(2 + i)],
                 )
                 .expect("poisson lik");
@@ -514,18 +562,11 @@ impl FriendsGpFunnelTarget {
             )
             .expect("full sigma");
         let mv_args: Vec<Expr> = [0, 1].into_iter().chain(3..dim).map(Expr::slot).collect();
-        let mv_handle: Arc<dyn OpaqueDensity> = Arc::new(RbfPriorOpaque {
-            n: self.n,
-            sq_dist: self.sq_dist.clone(),
-            jitter: self.jitter,
-        });
+        let mv_sub = compile_rbf_gp_prior(self.n, &self.sq_dist, self.jitter);
         full_fg
             .add_factor(
                 "gp_prior",
-                FactorKind::OpaqueLeaf(OpaqueLeafSpec {
-                    name: "mv_normal".to_owned(),
-                    handle: Some(mv_handle),
-                }),
+                FactorKind::CompiledOpaque(CompiledOpaqueSpec::new("mv_normal", mv_sub)),
                 &mv_args,
             )
             .expect("full gp prior");
@@ -2096,34 +2137,173 @@ fn verify_and_attach_rejects_mismatched_spec_and_fingerprint_detects_all_mutatio
     );
     assert!(!ty_mutated_mg.has_verified_ess_asis_gp());
 
-    // 6. Fingerprint detects swapping an `OpaqueLeaf` callback `Arc<dyn OpaqueDensity>` even
-    //    when the leaf name and factor arguments are identical.
-    let mut swapped_fg = FactorGraph::new();
-    swapped_fg
+    // 6. Content-only fingerprint detects ANY mutation to immutable `CompiledOpaque` content
+    //    (e.g. changing jitter inside `CompiledDensity`) OR `PoissonLog { k }`, while identical
+    //    freshly-compiled immutable graphs produce the EXACT same fingerprint (zero pointer hash!).
+    let fresh_mg = target.build_model_graph();
+    assert_eq!(
+        base_mg.structural_fingerprint(),
+        fresh_mg.structural_fingerprint(),
+        "content-only structural_fingerprint must be deterministic across distinct allocations"
+    );
+
+    let mut mutated_sub_fg = FactorGraph::new();
+    mutated_sub_fg
         .add_block("u", VarType::Continuous, &[dim], false)
         .expect("block");
     for f in base_mg.graph.factors() {
         let mut nf = f.clone();
-        if let FactorKind::OpaqueLeaf(op) = &mut nf.kind
+        if let FactorKind::CompiledOpaque(op) = &mut nf.kind
             && op.name == "mv_normal"
         {
-            op.handle = Some(Arc::new(Matern32PriorOpaque {
+            let altered = compile_matern32_gp_prior(
+                target.n,
+                &target.dist,
+                target.jitter * 10.0,
+                target.mean_log_intensity,
+            );
+            *op = CompiledOpaqueSpec::new("mv_normal", altered);
+        }
+        mutated_sub_fg.add_compiled_factor(nf).expect("add factor");
+    }
+    let mut sub_mutated_model = base_mg.clone();
+    sub_mutated_model.graph = mutated_sub_fg;
+    assert_ne!(
+        base_mg.structural_fingerprint(),
+        sub_mutated_model.structural_fingerprint(),
+        "mutating CompiledOpaque CompiledDensity constants must alter structural_fingerprint"
+    );
+    assert!(!sub_mutated_model.has_verified_ess_asis_gp());
+
+    let mut mutated_count_fg = FactorGraph::new();
+    mutated_count_fg
+        .add_block("u", VarType::Continuous, &[dim], false)
+        .expect("block");
+    for (idx, f) in base_mg.graph.factors().iter().enumerate() {
+        let mut nf = f.clone();
+        if let FactorKind::PoissonLog { k } = &mut nf.kind
+            && idx == 3
+        {
+            *k += 1;
+        }
+        mutated_count_fg
+            .add_compiled_factor(nf)
+            .expect("add factor");
+    }
+    let mut count_mutated_model = base_mg.clone();
+    count_mutated_model.graph = mutated_count_fg;
+    assert_ne!(
+        base_mg.structural_fingerprint(),
+        count_mutated_model.structural_fingerprint(),
+        "mutating PoissonLog count must alter structural_fingerprint"
+    );
+    assert!(!count_mutated_model.has_verified_ess_asis_gp());
+}
+
+#[test]
+fn verify_and_attach_strictly_rejects_external_opaque_density_callbacks() {
+    // Astra R4 regression test: ANY external `Arc<dyn OpaqueDensity>` (`FactorKind::OpaqueLeaf`)
+    // MUST be unconditionally rejected by `verify_and_attach_ess_asis_gp` and
+    // `has_verified_ess_asis_gp` — even when it has the exact `"mv_normal"`/`"poisson_log"`
+    // names and passes every numerical probe, or carries `AtomicBool` interior mutability!
+    let target = weak_lgcp_target();
+    let base_mg = target.build_model_graph();
+    let valid_spec = base_mg.ess_asis_gp().expect("verified spec").clone();
+    let dim = target.dim();
+
+    // Case A: External `Arc<dyn OpaqueDensity>` GP prior with `AtomicBool` interior mutability
+    // (initially unpoisoned so it matches `valid_spec` identically on all probes!).
+    let poison = Arc::new(AtomicBool::new(false));
+    let mut ext_prior_fg = FactorGraph::new();
+    ext_prior_fg
+        .add_block("u", VarType::Continuous, &[dim], false)
+        .expect("block");
+    for f in base_mg.graph.factors() {
+        let mut nf = f.clone();
+        if matches!(nf.kind, FactorKind::CompiledOpaque(_)) {
+            let handle: Arc<dyn OpaqueDensity> = Arc::new(AdversarialInteriorMutOpaque {
                 n: target.n,
                 dist: target.dist.clone(),
                 jitter: target.jitter,
                 mean_val: target.mean_log_intensity,
-            }));
+                poison: Arc::clone(&poison),
+            });
+            nf.kind = FactorKind::OpaqueLeaf(OpaqueLeafSpec {
+                name: "mv_normal".to_owned(),
+                handle: Some(handle),
+            });
         }
-        swapped_fg.add_compiled_factor(nf).expect("add factor");
+        ext_prior_fg.add_compiled_factor(nf).expect("add factor");
     }
-    let mut callback_swapped_model = base_mg.clone();
-    callback_swapped_model.graph = swapped_fg;
-    assert_ne!(
-        base_mg.structural_fingerprint(),
-        callback_swapped_model.structural_fingerprint(),
-        "swapping OpaqueLeaf callback Arc must alter structural_fingerprint"
+    let mut ext_prior_model = ModelGraph::from_factor_graph("ext_prior_opaque", ext_prior_fg);
+    let err = ext_prior_model
+        .verify_and_attach_ess_asis_gp(valid_spec.clone())
+        .expect_err("external Arc<dyn OpaqueDensity> GP prior must be strictly rejected");
+    assert!(
+        err.contains("OpaqueLeaf"),
+        "expected OpaqueLeaf rejection message, got: {err}"
     );
-    assert!(!callback_swapped_model.has_verified_ess_asis_gp());
+    assert!(!ext_prior_model.has_verified_ess_asis_gp());
+    // Even toggling the interior mutability flag cannot affect any verified graph.
+    poison.store(true, Ordering::Relaxed);
+    assert!(!ext_prior_model.has_verified_ess_asis_gp());
+
+    // Case B: Pure immutable `CompiledOpaque` GP prior, but one likelihood site replaced with
+    // an external `Arc<dyn OpaqueDensity>` `"poisson_log"` callback matching the exact value!
+    let mut ext_lik_fg = FactorGraph::new();
+    ext_lik_fg
+        .add_block("u", VarType::Continuous, &[dim], false)
+        .expect("block");
+    let mut replaced_lik = false;
+    for f in base_mg.graph.factors() {
+        let mut nf = f.clone();
+        if !replaced_lik && let FactorKind::PoissonLog { k } = nf.kind {
+            let y = k as f64;
+            let handle: Arc<dyn OpaqueDensity> = Arc::new(ExternalPoissonLogOpaque {
+                y,
+                neg_lgamma_yp1: -lgamma(y + 1.0),
+            });
+            nf.kind = FactorKind::OpaqueLeaf(OpaqueLeafSpec {
+                name: "poisson_log".to_owned(),
+                handle: Some(handle),
+            });
+            replaced_lik = true;
+        }
+        ext_lik_fg.add_compiled_factor(nf).expect("add factor");
+    }
+    assert!(replaced_lik);
+    let mut ext_lik_model = ModelGraph::from_factor_graph("ext_lik_opaque", ext_lik_fg);
+    let err_lik = ext_lik_model
+        .verify_and_attach_ess_asis_gp(valid_spec.clone())
+        .expect_err("external Arc<dyn OpaqueDensity> likelihood must be strictly rejected");
+    assert!(
+        err_lik.contains("OpaqueLeaf"),
+        "expected OpaqueLeaf rejection message, got: {err_lik}"
+    );
+    assert!(!ext_lik_model.has_verified_ess_asis_gp());
+
+    // Case C: Deserialized `CompiledOpaque` (`eval == None`) MUST be rejected too.
+    let mut deser_fg = FactorGraph::new();
+    deser_fg
+        .add_block("u", VarType::Continuous, &[dim], false)
+        .expect("block");
+    for f in base_mg.graph.factors() {
+        let mut nf = f.clone();
+        if matches!(nf.kind, FactorKind::CompiledOpaque(_)) {
+            let mut empty_spec = CompiledOpaqueSpec::default();
+            empty_spec.name = "mv_normal".to_owned();
+            nf.kind = FactorKind::CompiledOpaque(empty_spec);
+        }
+        deser_fg.add_compiled_factor(nf).expect("add factor");
+    }
+    let mut deser_model = ModelGraph::from_factor_graph("deser_compiled_opaque", deser_fg);
+    assert!(
+        deser_model
+            .verify_and_attach_ess_asis_gp(valid_spec)
+            .is_err(),
+        "deserialized CompiledOpaque without immutable evaluator must be rejected"
+    );
+    assert!(!deser_model.has_verified_ess_asis_gp());
 }
 
 #[test]
