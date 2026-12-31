@@ -2460,14 +2460,13 @@ impl ModelGraph {
                                 .get(&touched_latent[0])
                                 .is_some_and(|&i| *fy == (y[i].to_bits() == 1.0_f64.to_bits()))
                     }
-                    FactorKind::Expression => gf.label.starts_with("bern_logit"),
                     _ => false,
                 },
                 EssAsisLikelihoodSpec::StudentT { .. } => {
                     matches!(&gf.kind, FactorKind::StudentT)
                 }
                 EssAsisLikelihoodSpec::Normal { .. } => {
-                    matches!(&gf.kind, FactorKind::Normal | FactorKind::LinearGaussian(_))
+                    matches!(&gf.kind, FactorKind::Normal)
                 }
             };
             if !matched_lik {

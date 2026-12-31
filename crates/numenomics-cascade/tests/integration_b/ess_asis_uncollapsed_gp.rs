@@ -38,8 +38,8 @@ use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::special::{HALF_LN_2PI, lgamma};
 use numenomics_diag::DiagnosticWorkspace;
 use numenomics_ir::graph::{
-    CompiledOpaqueSpec, CompiledSubDensity, Expr, FactorGraph, FactorKind, OpaqueDensity,
-    OpaqueLeafSpec,
+    CompiledOpaqueSpec, CompiledSubDensity, Expr, FactorGraph, FactorKind, LinearGaussianSpec,
+    NoiseKind, OffsetKind, OpaqueDensity, OpaqueLeafSpec,
 };
 use numenomics_ir::linalg::cholesky_f64;
 use numenomics_ir::model_graph::UncollapsedGpSpec;
@@ -2282,17 +2282,24 @@ fn verify_and_attach_strictly_rejects_external_opaque_density_callbacks() {
     );
     assert!(!ext_lik_model.has_verified_ess_asis_gp());
 
-    // Case C: Deserialized `CompiledOpaque` (`eval == None`) MUST be rejected too.
+    // Case C: Real `serde_json::from_str` deserialized `CompiledOpaque` (`eval == None`) MUST be
+    // rejected too (both direct JSON deserialization and round-trip serialization).
     let mut deser_fg = FactorGraph::new();
     deser_fg
         .add_block("u", VarType::Continuous, &[dim], false)
         .expect("block");
     for f in base_mg.graph.factors() {
         let mut nf = f.clone();
-        if matches!(nf.kind, FactorKind::CompiledOpaque(_)) {
-            let mut empty_spec = CompiledOpaqueSpec::default();
-            empty_spec.name = "mv_normal".to_owned();
-            nf.kind = FactorKind::CompiledOpaque(empty_spec);
+        if let FactorKind::CompiledOpaque(ref orig_spec) = nf.kind {
+            let json = serde_json::to_string(orig_spec).expect("serialize CompiledOpaqueSpec");
+            let roundtrip: CompiledOpaqueSpec =
+                serde_json::from_str(&json).expect("deserialize roundtrip CompiledOpaqueSpec");
+            assert!(roundtrip.eval().is_none());
+            let from_literal: CompiledOpaqueSpec = serde_json::from_str(r#"{"name":"mv_normal"}"#)
+                .expect("deserialize literal CompiledOpaqueSpec");
+            assert!(from_literal.eval().is_none());
+            assert_eq!(roundtrip.name, from_literal.name);
+            nf.kind = FactorKind::CompiledOpaque(from_literal);
         }
         deser_fg.add_compiled_factor(nf).expect("add factor");
     }
@@ -2301,9 +2308,136 @@ fn verify_and_attach_strictly_rejects_external_opaque_density_callbacks() {
         deser_model
             .verify_and_attach_ess_asis_gp(valid_spec)
             .is_err(),
-        "deserialized CompiledOpaque without immutable evaluator must be rejected"
+        "serde_json-deserialized CompiledOpaque without immutable evaluator must be rejected"
     );
     assert!(!deser_model.has_verified_ess_asis_gp());
+}
+
+#[test]
+fn verify_and_attach_rejects_expression_bern_logit_and_linear_gaussian_factors() {
+    // Astra R5 regression test:
+    // 1. `FactorKind::Expression` labeled `"bern_logit_fake"` MUST be rejected for
+    //    `EssAsisLikelihoodSpec::BernoulliLogit` (only exact `FactorKind::BernoulliLogit` is valid).
+    // 2. `FactorKind::LinearGaussian` MUST be rejected for `EssAsisLikelihoodSpec::Normal`
+    //    (only exact `FactorKind::Normal` is valid).
+    let base_target = weak_lgcp_target();
+    let n = base_target.n;
+    let dim = 2 + n;
+    let base_mg = base_target.build_model_graph();
+    let base_spec = base_mg.ess_asis_gp().expect("verified base spec");
+
+    // 1. BernoulliLogit graph with a `FactorKind::Expression` factor labeled `"bern_logit_fake"`.
+    let y_bin: Vec<f64> = (0..n).map(|i| if i % 2 == 0 { 1.0 } else { 0.0 }).collect();
+    let mut bern_fg = FactorGraph::new();
+    bern_fg
+        .add_block("u", VarType::Continuous, &[dim], false)
+        .expect("block");
+    for f in base_mg.graph.factors() {
+        if !matches!(f.kind, FactorKind::PoissonLog { .. }) {
+            bern_fg.add_compiled_factor(f.clone()).expect("copy factor");
+        }
+    }
+    for (i, &yi) in y_bin.iter().enumerate() {
+        let eta = Expr::slot(2 + i);
+        if i == 0 {
+            // Exact BernoulliLogit expression disguised as `FactorKind::Expression` with a
+            // `"bern_logit_fake"` label — MUST be rejected!
+            let expr = Expr::c(yi) * eta.clone() - eta.softplus();
+            bern_fg
+                .add_factor("bern_logit_fake", FactorKind::Expression, &[expr])
+                .expect("add fake bern_logit expression");
+        } else {
+            bern_fg
+                .add_factor(
+                    format!("bern_lik_{i}"),
+                    FactorKind::BernoulliLogit { y: yi > 0.5 },
+                    &[eta],
+                )
+                .expect("add BernoulliLogit");
+        }
+    }
+    let bern_spec = EssAsisGpSpec::new_unverified(
+        n,
+        (2..dim).collect(),
+        vec![0, 1],
+        EssAsisPriorParam::Covariance,
+        base_spec.mean_exprs().to_vec(),
+        base_spec.kernel().clone(),
+        EssAsisLikelihoodSpec::BernoulliLogit {
+            y: y_bin,
+            offset: vec![0.0; n],
+            linear_shift_expr: None,
+        },
+        base_spec.phi_prior_graph().clone(),
+        base_spec.initial_phi().map(<[f64]>::to_vec),
+        false,
+        false,
+    );
+    let mut bern_model = ModelGraph::from_factor_graph("fake_bern_expr", bern_fg);
+    assert!(
+        bern_model.verify_and_attach_ess_asis_gp(bern_spec).is_err(),
+        "FactorKind::Expression labeled `bern_logit_fake` must be rejected by verify_and_attach_ess_asis_gp"
+    );
+    assert!(!bern_model.has_verified_ess_asis_gp());
+
+    // 2. Normal GP graph where observation likelihoods are represented as
+    //    `FactorKind::LinearGaussian` instead of `FactorKind::Normal` — MUST be rejected!
+    let y_norm: Vec<f64> = (0..n).map(|i| 0.2 * (i as f64) - 0.5).collect();
+    let mut lg_fg = FactorGraph::new();
+    lg_fg
+        .add_block("u", VarType::Continuous, &[dim], false)
+        .expect("block");
+    for f in base_mg.graph.factors() {
+        if !matches!(f.kind, FactorKind::PoissonLog { .. }) {
+            lg_fg.add_compiled_factor(f.clone()).expect("copy factor");
+        }
+    }
+    let mut design = vec![0.0_f64; n * n];
+    for i in 0..n {
+        design[i * n + i] = 1.0;
+    }
+    let lg_spec = LinearGaussianSpec {
+        n,
+        p: n,
+        design,
+        y: y_norm.clone(),
+        offset: OffsetKind::None,
+        noise: NoiseKind::SharedSigma,
+        hoisted: None,
+    };
+    let mut lg_args: Vec<Expr> = (0..n).map(|i| Expr::slot(2 + i)).collect();
+    lg_args.push(Expr::c(0.5));
+    lg_fg
+        .add_factor(
+            "lin_gauss_lik",
+            FactorKind::LinearGaussian(Box::new(lg_spec)),
+            &lg_args,
+        )
+        .expect("add LinearGaussian");
+    let norm_spec = EssAsisGpSpec::new_unverified(
+        n,
+        (2..dim).collect(),
+        vec![0, 1],
+        EssAsisPriorParam::Covariance,
+        base_spec.mean_exprs().to_vec(),
+        base_spec.kernel().clone(),
+        EssAsisLikelihoodSpec::Normal {
+            y: y_norm,
+            offset: vec![0.0; n],
+            scale_expr: CompiledScalarExpr::from_expr(&Expr::c(0.5)),
+            linear_shift_expr: None,
+        },
+        base_spec.phi_prior_graph().clone(),
+        base_spec.initial_phi().map(<[f64]>::to_vec),
+        false,
+        false,
+    );
+    let mut lg_model = ModelGraph::from_factor_graph("linear_gaussian_lik", lg_fg);
+    assert!(
+        lg_model.verify_and_attach_ess_asis_gp(norm_spec).is_err(),
+        "FactorKind::LinearGaussian must be rejected by verify_and_attach_ess_asis_gp"
+    );
+    assert!(!lg_model.has_verified_ess_asis_gp());
 }
 
 #[test]
