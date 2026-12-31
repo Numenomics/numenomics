@@ -310,11 +310,16 @@ class _PyCapsuleTableFixture:
             o_arr = (ctypes.c_char * max(1, len(outline))).from_buffer(
                 outline if outline else bytearray(1)
             )
-            bufs = (ctypes.c_void_p * 3)(
-                val_ptr, ctypes.addressof(v_arr), ctypes.addressof(o_arr)
+            # Arrow C Data Interface for `vu`: trailing buffer is int64[n_variadic] buffer sizes!
+            sizes_arr = (ctypes.c_int64 * 1)(len(outline))
+            bufs = (ctypes.c_void_p * 4)(
+                val_ptr,
+                ctypes.addressof(v_arr),
+                ctypes.addressof(o_arr),
+                ctypes.addressof(sizes_arr),
             )
-            self._keepalive.extend([views, outline, v_arr, o_arr, bufs])
-            n_bufs = 3
+            self._keepalive.extend([views, outline, v_arr, o_arr, sizes_arr, bufs])
+            n_bufs = 4
         else:
             raise ValueError(f"test fixture unsupported fmt {fmt}")
 
@@ -717,6 +722,159 @@ model lin[Obs](x: real[Obs], y: real[Obs]) {
             res = prepare_tabular_data(pat, SCHOOLS_NUM)
             self.assertEqual(res.group_encodings["school"], ["Adams", "Lincoln"])
             self.assertEqual(res.data["school"], [1, 0, 1])
+
+            # Live PyArrow struct slice + parent struct validity mask regression (P1 #3)
+            struct_arr = pa.StructArray.from_arrays(
+                [pa.array(["Adams", "Lincoln", "Zeta"]), pa.array([11.0, 22.0, 33.0])],
+                names=["school", "y"],
+            )
+            sliced = struct_arr.slice(1, 1)
+            res_slice = prepare_tabular_data(sliced, SCHOOLS_NUM)
+            self.assertEqual(res_slice.data["y"], [22.0])
+            self.assertEqual(res_slice.group_encodings["school"], ["Lincoln"])
+
+            masked = pa.StructArray.from_arrays(
+                [pa.array(["Adams", "Lincoln", "Zeta"]), pa.array([11.0, 22.0, 33.0])],
+                names=["school", "y"],
+                mask=pa.array([False, True, False]),
+            )
+            with self.assertRaisesRegex(ValueError, r"row 2"):
+                prepare_tabular_data(masked, SCHOOLS_NUM)
+
+    def test_arrow_parent_struct_slice_and_validity_mask_regression(self) -> None:
+        # P1 #3: parent struct offset/length slicing MUST compose with child arrays.
+        fixture = _PyCapsuleTableFixture(
+            [
+                ("school", "u", ["Adams", "Lincoln", "Zeta"], None),
+                ("y", "g", [11.0, 22.0, 33.0], None),
+            ]
+        )
+        # Slice parent struct to offset=1, length=1 -> must read ONLY row index 1 ("Lincoln", 22.0)!
+        fixture._root_array.offset = 1
+        fixture._root_array.length = 1
+        res = prepare_tabular_data(fixture, SCHOOLS_NUM)
+        self.assertEqual(res.n_rows, 1)
+        self.assertEqual(res.group_encodings["school"], ["Lincoln"])
+        self.assertEqual(res.data["y"], [22.0])
+
+        # P1 #3: parent struct validity bitmap [True, False, True] MUST mask child row 2 as missing!
+        masked_fixture = _PyCapsuleTableFixture(
+            [
+                ("school", "u", ["Adams", "Lincoln", "Zeta"], None),
+                ("y", "g", [11.0, 22.0, 33.0], None),
+            ]
+        )
+        parent_val_ptr, parent_nulls = masked_fixture._pack_validity([True, False, True])
+        parent_bufs = (ctypes.c_void_p * 1)(parent_val_ptr)
+        masked_fixture._keepalive.append(parent_bufs)
+        masked_fixture._root_array.buffers = parent_bufs
+        masked_fixture._root_array.null_count = parent_nulls
+        with self.assertRaisesRegex(ValueError, r"row 2"):
+            prepare_tabular_data(masked_fixture, SCHOOLS_NUM)
+
+    def test_arrow_malformed_buffers_and_bounds_raise_value_error(self) -> None:
+        # P1 #4: unchecked buffer counts, null pointers, short child lengths, and out-of-bounds views
+        # must raise crisp ValueError BEFORE any ctypes memory dereference!
+        from numenomics.tabular import _extract_via_arrow_pycapsule
+
+        # 1. null_count > 0 with null validity buffer pointer
+        f1 = _PyCapsuleTableFixture([("school", "u", ["A"], None), ("y", "g", [1.0], None)])
+        f1._root_array.children[1].contents.null_count = 1
+        with self.assertRaisesRegex(ValueError, r"null_count=1 with null validity buffer"):
+            _extract_via_arrow_pycapsule(f1)
+
+        # 2. Missing required buffer count (n_buffers < 2)
+        f2 = _PyCapsuleTableFixture([("school", "u", ["A"], None), ("y", "g", [1.0], None)])
+        f2._root_array.children[1].contents.n_buffers = 1
+        with self.assertRaisesRegex(ValueError, r"expected at least 2 buffer"):
+            _extract_via_arrow_pycapsule(f2)
+
+        # 3. Null data pointer for non-empty column (float AND bool `b`!)
+        f3 = _PyCapsuleTableFixture([("school", "u", ["A"], None), ("y", "g", [1.0], None)])
+        zero_bufs = (ctypes.c_void_p * 2)(0, 0)
+        f3._keepalive.append(zero_bufs)
+        f3._root_array.children[1].contents.buffers = zero_bufs
+        with self.assertRaisesRegex(ValueError, r"null data buffer"):
+            _extract_via_arrow_pycapsule(f3)
+
+        # 3b. Null data pointer for boolean (`b`) column must raise ValueError (NEVER decode as True!)
+        f3b = _PyCapsuleTableFixture([("school", "u", ["A"], None), ("flag", "g", [1.0], None)])
+        bool_fmt = b"b"
+        zero_bool_bufs = (ctypes.c_void_p * 2)(0, 0)
+        f3b._keepalive.extend([bool_fmt, zero_bool_bufs])
+        f3b._root_schema.children[1].contents.format = bool_fmt
+        f3b._root_array.children[1].contents.buffers = zero_bool_bufs
+        with self.assertRaisesRegex(ValueError, r"null data buffer"):
+            _extract_via_arrow_pycapsule(f3b)
+
+        # 4. Child length shorter than parent slice [offset, offset + length)
+        f4 = _PyCapsuleTableFixture(
+            [("school", "u", ["A", "B"], None), ("y", "g", [1.0, 2.0], None)]
+        )
+        f4._root_array.offset = 1
+        f4._root_array.length = 2
+        with self.assertRaisesRegex(ValueError, r"too short for parent slice"):
+            _extract_via_arrow_pycapsule(f4)
+
+        # 5. Out-of-bounds utf8_view variadic buffer index / byte range
+        f5 = _PyCapsuleTableFixture(
+            [("school", "vu", ["Long School Name Over 12 Bytes"], None), ("y", "g", [1.0], None)]
+        )
+        # Shrink variadic buffer size metadata to 4 bytes -> byte range [0, 30) exceeds 4!
+        tiny_sizes = (ctypes.c_int64 * 1)(4)
+        f5._keepalive.append(tiny_sizes)
+        f5._root_array.children[0].contents.buffers[3] = ctypes.addressof(tiny_sizes)
+        with self.assertRaisesRegex(ValueError, r"exceeds variadic buffer 0 size 4"):
+            _extract_via_arrow_pycapsule(f5)
+
+    def test_save_load_predict_preserves_training_group_encodings_and_fails_closed(
+        self,
+    ) -> None:
+        # P1 #2: Live save -> load -> predict round-trip verifying single-row "B" predicts +5, not -5!
+        import tempfile
+
+        df = _FakePolarsDF(
+            [
+                ("school", ["A", "A", "A", "A", "B", "B", "B", "B"]),
+                ("y", [-5.1, -4.9, -5.0, -5.05, 5.1, 4.9, 5.0, 5.05]),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            fit_path = Path(tmp) / "schools.numfit"
+            fit = numenomics.sample_num(
+                SCHOOLS_NUM, df, chains=2, warmup=50, draws=50, seed=42
+            )
+            self.assertEqual(fit.dim_encodings, {"School": ["A", "B"]})
+            fit.save(fit_path)
+
+            reloaded = numenomics.NumFit.load(fit_path)
+            self.assertEqual(reloaded.dim_encodings, {"School": ["A", "B"]})
+            self.assertEqual(reloaded.group_encodings, {"school": ["A", "B"]})
+
+            pred_b = reloaded.posterior_epred(_FakePolarsDF([("school", ["B"])]), seed=7)
+            self.assertGreater(pred_b["summaries"][0]["mean"], 2.0)
+
+            pred_a = reloaded.posterior_epred(_FakePolarsDF([("school", ["A"])]), seed=7)
+            self.assertLess(pred_a["summaries"][0]["mean"], -2.0)
+
+            with self.assertRaises(Exception):
+                reloaded.predict(
+                    _FakePolarsDF([("school", ["C"])]),
+                    allow_new_levels=False,
+                    seed=7,
+                )
+
+            # Fail closed when predicting categorical strings against a fit trained from raw dict (no dim_encodings)
+            raw_fit = numenomics.sample_num(
+                SCHOOLS_NUM,
+                {"dims": {"School": 2, "Obs": 4}, "school": [0, 0, 1, 1], "y": [-5.0, -4.9, 5.0, 5.1]},
+                chains=1,
+                warmup=20,
+                draws=20,
+                seed=11,
+            )
+            with self.assertRaisesRegex(ValueError, r"training group dictionary"):
+                raw_fit.predict(_FakePolarsDF([("school", ["B"])]), seed=7)
 
 
 if __name__ == "__main__":

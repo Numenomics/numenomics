@@ -1290,4 +1290,42 @@ Base.getindex(v::_MockCatVector, i::Int) = v.pool.levels[v.refs[i]]
     pred = predict_num(fit, new_tbl; allow_new_levels = true, seed = 7)
     @test pred["n_obs"] == 2
     @test pred["n_unseen_groups_drawn"] == 1
+
+    # 8. Persist -> reload -> predict round-trip preserves training group dictionaries (P1 #2)
+    sep_tbl = (
+        school = ["A", "A", "A", "A", "B", "B", "B", "B"],
+        y = [-5.1, -4.9, -5.0, -5.05, 5.1, 4.9, 5.0, 5.05],
+    )
+    sep_fit = sample_num(schools_num, sep_tbl; chains = 2, warmup = 50, draws = 50, seed = 42)
+    mktempdir() do tmpdir
+        fit_path = joinpath(tmpdir, "sep.numfit")
+        save_numfit(sep_fit, fit_path)
+        reloaded = load_numfit(fit_path)
+        @test reloaded.dim_encodings["School"] == ["A", "B"]
+        @test reloaded.group_encodings["school"] == ["A", "B"]
+
+        # Single-row "B" MUST predict group B (~+5), NOT group A (~-5)!
+        pred_b = posterior_epred(reloaded, (school = ["B"],); seed = 7)
+        @test Float64(pred_b["summaries"][1]["mean"]) > 2.0
+
+        pred_a = posterior_epred(reloaded, (school = ["A"],); seed = 7)
+        @test Float64(pred_a["summaries"][1]["mean"]) < -2.0
+
+        # Unseen "C" MUST fail when allow_new_levels = false after reload!
+        @test_throws ErrorException predict_num(reloaded, (school = ["C"],); allow_new_levels = false, seed = 7)
+    end
+
+    # 9. Fail closed when predicting categorical strings against a fit trained from raw Dict (no dim_encodings)
+    raw_fit = sample_num(
+        schools_num,
+        Dict("dims" => Dict("School" => 2, "Obs" => 4), "school" => [0, 0, 1, 1], "y" => [-5.0, -4.9, 5.0, 5.1]);
+        chains = 1, warmup = 20, draws = 20, seed = 11,
+    )
+    err_no_dict = try
+        predict_num(raw_fit, (school = ["B"],); seed = 7)
+        nothing
+    catch e
+        sprint(showerror, e)
+    end
+    @test err_no_dict !== nothing && occursin("training group dictionary", err_no_dict)
 end

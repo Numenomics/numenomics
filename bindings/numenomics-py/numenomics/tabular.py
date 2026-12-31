@@ -17,6 +17,14 @@ Strict statistical contract (matching ``numenomics-lower::tabular`` and WASM):
 - **Strict data hygiene:** Empty tables, duplicate/empty column names, missing
   values (``None``, ``NaN``, ``pd.NA``, ``Inf``), and mixed/unsupported column
   types raise crisp ``ValueError`` / ``TypeError`` diagnostics.
+- **Arrow C Data Interface trust model:** ``__arrow_c_stream__`` and
+  ``__arrow_c_array__`` expose native C pointers (``ArrowSchema*``,
+  ``ArrowArray*``, ``ArrowArrayStream*``) and therefore require trusted Arrow
+  producers (such as PyArrow, Polars, DuckDB, or nanoarrow). Before any
+  ``ctypes`` memory dereference, this reader validates all structural invariants
+  (non-negative lengths/offsets, parent/child slice coverage, parent & child
+  validity bitmaps, required buffer counts, non-null data/offsets/sizes
+  pointers, dictionary code bounds, and ``utf8_view`` variadic buffer bounds).
 """
 
 from __future__ import annotations
@@ -171,54 +179,172 @@ def _arrow_bit_is_set(bitmap_ptr: int, bit_idx: int) -> bool:
     return bool((byte_val >> (bit_idx & 7)) & 1)
 
 
+def _validate_arrow_array_header(
+    col_name: str,
+    array: _ArrowArray,
+    *,
+    required_buffers: int,
+    parent_offset: int,
+    parent_length: int | None,
+) -> tuple[int, int, int]:
+    """Validate ArrowArray structural invariants before any pointer dereference.
+
+    Returns ``(eff_offset, eff_length, validity_ptr)``.
+    """
+    arr_len = int(array.length)
+    arr_off = int(array.offset)
+    n_bufs = int(array.n_buffers)
+    null_count = int(array.null_count)
+
+    if arr_len < 0:
+        raise ValueError(f"malformed Arrow column `{col_name}`: negative length {arr_len}")
+    if arr_off < 0:
+        raise ValueError(f"malformed Arrow column `{col_name}`: negative offset {arr_off}")
+    if n_bufs < 0:
+        raise ValueError(f"malformed Arrow column `{col_name}`: negative n_buffers {n_bufs}")
+    if null_count < -1:
+        raise ValueError(
+            f"malformed Arrow column `{col_name}`: invalid null_count {null_count}"
+        )
+    if parent_offset < 0:
+        raise ValueError(
+            f"malformed Arrow column `{col_name}`: negative parent offset {parent_offset}"
+        )
+
+    if parent_length is not None:
+        if parent_length < 0:
+            raise ValueError(
+                f"malformed Arrow column `{col_name}`: negative parent length {parent_length}"
+            )
+        if parent_offset + parent_length > arr_len:
+            raise ValueError(
+                f"malformed Arrow column `{col_name}`: child length {arr_len} is too short "
+                f"for parent slice [{parent_offset}, {parent_offset + parent_length})"
+            )
+        eff_length = parent_length
+    else:
+        eff_length = arr_len
+
+    eff_offset = arr_off + parent_offset
+
+    if n_bufs < required_buffers:
+        raise ValueError(
+            f"malformed Arrow column `{col_name}`: expected at least {required_buffers} "
+            f"buffer(s), got {n_bufs}"
+        )
+    if n_bufs > 0 and not bool(array.buffers):
+        raise ValueError(
+            f"malformed Arrow column `{col_name}`: n_buffers={n_bufs} with null buffers array"
+        )
+
+    validity_ptr = int(array.buffers[0] or 0) if n_bufs >= 1 else 0
+    if null_count > 0 and validity_ptr == 0:
+        raise ValueError(
+            f"malformed Arrow column `{col_name}`: null_count={null_count} with null validity buffer"
+        )
+    return eff_offset, eff_length, validity_ptr
+
+
 def _decode_arrow_primitive_column(
-    col_name: str, schema: _ArrowSchema, array: _ArrowArray
+    col_name: str,
+    schema: _ArrowSchema,
+    array: _ArrowArray,
+    *,
+    parent_offset: int = 0,
+    parent_length: int | None = None,
+    parent_validity_ptr: int = 0,
 ) -> dict[str, Any]:
     fmt = (schema.format or b"").decode("ascii", errors="replace")
-    length = int(array.length)
-    offset = int(array.offset)
-    validity_ptr = int(array.buffers[0] or 0) if array.n_buffers >= 1 else 0
+
+    def _is_valid(i: int, child_validity_ptr: int, eff_offset: int) -> bool:
+        if parent_validity_ptr and not _arrow_bit_is_set(
+            parent_validity_ptr, parent_offset + i
+        ):
+            return False
+        if child_validity_ptr and not _arrow_bit_is_set(
+            child_validity_ptr, eff_offset + i
+        ):
+            return False
+        return True
 
     # Dictionary-encoded column (categorical / factor / Arrow dictionary)
-    if bool(schema.dictionary) and bool(array.dictionary):
+    has_schema_dict = bool(schema.dictionary)
+    has_array_dict = bool(array.dictionary)
+    if has_schema_dict != has_array_dict:
+        raise ValueError(
+            f"malformed Arrow dictionary column `{col_name}`: schema/array dictionary mismatch"
+        )
+    if has_schema_dict and has_array_dict:
         if fmt not in _ARROW_INT_CTYPES:
             raise TypeError(
                 f"unsupported Arrow dictionary index format {fmt!r} in column `{col_name}`"
             )
+        eff_offset, eff_length, validity_ptr = _validate_arrow_array_header(
+            col_name,
+            array,
+            required_buffers=2,
+            parent_offset=parent_offset,
+            parent_length=parent_length,
+        )
         dict_col = _decode_arrow_primitive_column(
-            f"{col_name}.dictionary", schema.dictionary.contents, array.dictionary.contents
+            f"{col_name}.dictionary",
+            schema.dictionary.contents,
+            array.dictionary.contents,
         )
         if dict_col["kind"] != "str":
             raise TypeError(
                 f"unsupported non-string Arrow dictionary values ({dict_col['kind']}) "
                 f"in column `{col_name}`"
             )
-        levels = [v for v in dict_col["values"]]
+        levels = list(dict_col["values"])
         if any(v is None for v in levels):
-            raise ValueError(f"categorical column `{col_name}` contains a null level in dictionary")
+            raise ValueError(
+                f"categorical column `{col_name}` contains a null level in dictionary"
+            )
         ctype = _ARROW_INT_CTYPES[fmt]
         elem_size = ctypes.sizeof(ctype)
-        data_ptr = int(array.buffers[1] or 0) if array.n_buffers >= 2 else 0
+        data_ptr = int(array.buffers[1] or 0)
+        if eff_length > 0 and data_ptr == 0:
+            raise ValueError(
+                f"malformed Arrow dictionary column `{col_name}`: null index buffer for length {eff_length}"
+            )
         codes: list[int | None] = []
-        for i in range(length):
-            idx = offset + i
-            if not _arrow_bit_is_set(validity_ptr, idx):
+        n_levels = len(levels)
+        for i in range(eff_length):
+            if not _is_valid(i, validity_ptr, eff_offset):
                 codes.append(None)
             else:
+                idx = eff_offset + i
                 code = int(ctype.from_address(data_ptr + idx * elem_size).value)
-                codes.append(None if code < 0 else code)
+                if code < 0 or code >= n_levels:
+                    raise ValueError(
+                        f"malformed Arrow dictionary column `{col_name}`: index {code} out of "
+                        f"bounds [0, {n_levels}) at row {i + 1}"
+                    )
+                codes.append(code)
         return {"name": col_name, "kind": "categorical", "levels": levels, "codes": codes}
 
     if fmt in _ARROW_INT_CTYPES:
+        eff_offset, eff_length, validity_ptr = _validate_arrow_array_header(
+            col_name,
+            array,
+            required_buffers=2,
+            parent_offset=parent_offset,
+            parent_length=parent_length,
+        )
         ctype = _ARROW_INT_CTYPES[fmt]
         elem_size = ctypes.sizeof(ctype)
-        data_ptr = int(array.buffers[1] or 0) if array.n_buffers >= 2 else 0
+        data_ptr = int(array.buffers[1] or 0)
+        if eff_length > 0 and data_ptr == 0:
+            raise ValueError(
+                f"malformed Arrow integer column `{col_name}`: null data buffer for length {eff_length}"
+            )
         vals: list[int | None] = []
-        for i in range(length):
-            idx = offset + i
-            if not _arrow_bit_is_set(validity_ptr, idx):
+        for i in range(eff_length):
+            if not _is_valid(i, validity_ptr, eff_offset):
                 vals.append(None)
             else:
+                idx = eff_offset + i
                 v = int(ctype.from_address(data_ptr + idx * elem_size).value)
                 if v > (1 << 63) - 1 or v < -(1 << 63):
                     raise ValueError(
@@ -229,64 +355,163 @@ def _decode_arrow_primitive_column(
         return {"name": col_name, "kind": "int", "values": vals}
 
     if fmt in _ARROW_FLOAT_CTYPES:
+        eff_offset, eff_length, validity_ptr = _validate_arrow_array_header(
+            col_name,
+            array,
+            required_buffers=2,
+            parent_offset=parent_offset,
+            parent_length=parent_length,
+        )
         ctype = _ARROW_FLOAT_CTYPES[fmt]
         elem_size = ctypes.sizeof(ctype)
-        data_ptr = int(array.buffers[1] or 0) if array.n_buffers >= 2 else 0
+        data_ptr = int(array.buffers[1] or 0)
+        if eff_length > 0 and data_ptr == 0:
+            raise ValueError(
+                f"malformed Arrow float column `{col_name}`: null data buffer for length {eff_length}"
+            )
         vals_f: list[float | str | None] = []
-        for i in range(length):
-            idx = offset + i
-            if not _arrow_bit_is_set(validity_ptr, idx):
+        for i in range(eff_length):
+            if not _is_valid(i, validity_ptr, eff_offset):
                 vals_f.append(None)
             else:
+                idx = eff_offset + i
                 v = float(ctype.from_address(data_ptr + idx * elem_size).value)
                 vals_f.append(_encode_float_wire(v))
         return {"name": col_name, "kind": "float", "values": vals_f}
 
     if fmt == "b":
-        data_ptr = int(array.buffers[1] or 0) if array.n_buffers >= 2 else 0
+        eff_offset, eff_length, validity_ptr = _validate_arrow_array_header(
+            col_name,
+            array,
+            required_buffers=2,
+            parent_offset=parent_offset,
+            parent_length=parent_length,
+        )
+        data_ptr = int(array.buffers[1] or 0)
+        if eff_length > 0 and data_ptr == 0:
+            raise ValueError(
+                f"malformed Arrow boolean column `{col_name}`: null data buffer for length {eff_length}"
+            )
         vals_b: list[bool | None] = []
-        for i in range(length):
-            idx = offset + i
-            if not _arrow_bit_is_set(validity_ptr, idx):
+        for i in range(eff_length):
+            if not _is_valid(i, validity_ptr, eff_offset):
                 vals_b.append(None)
             else:
+                idx = eff_offset + i
                 vals_b.append(_arrow_bit_is_set(data_ptr, idx))
         return {"name": col_name, "kind": "bool", "values": vals_b}
 
     if fmt in ("u", "U"):
+        eff_offset, eff_length, validity_ptr = _validate_arrow_array_header(
+            col_name,
+            array,
+            required_buffers=3,
+            parent_offset=parent_offset,
+            parent_length=parent_length,
+        )
         off_ctype = ctypes.c_int32 if fmt == "u" else ctypes.c_int64
         off_size = ctypes.sizeof(off_ctype)
-        offsets_ptr = int(array.buffers[1] or 0) if array.n_buffers >= 2 else 0
-        data_ptr = int(array.buffers[2] or 0) if array.n_buffers >= 3 else 0
+        offsets_ptr = int(array.buffers[1] or 0)
+        data_ptr = int(array.buffers[2] or 0)
+        if eff_length > 0 and offsets_ptr == 0:
+            raise ValueError(
+                f"malformed Arrow string column `{col_name}`: null offsets buffer for length {eff_length}"
+            )
         vals_s: list[str | None] = []
-        for i in range(length):
-            idx = offset + i
-            if not _arrow_bit_is_set(validity_ptr, idx):
+        for i in range(eff_length):
+            if not _is_valid(i, validity_ptr, eff_offset):
                 vals_s.append(None)
             else:
+                idx = eff_offset + i
                 start = int(off_ctype.from_address(offsets_ptr + idx * off_size).value)
                 end = int(off_ctype.from_address(offsets_ptr + (idx + 1) * off_size).value)
-                raw_bytes = ctypes.string_at(data_ptr + start, end - start) if end > start else b""
+                if start < 0 or end < start:
+                    raise ValueError(
+                        f"malformed Arrow string column `{col_name}`: invalid byte offsets "
+                        f"[{start}, {end}) at row {i + 1}"
+                    )
+                if end > start:
+                    if data_ptr == 0:
+                        raise ValueError(
+                            f"malformed Arrow string column `{col_name}`: null data buffer "
+                            f"for non-empty string at row {i + 1}"
+                        )
+                    raw_bytes = ctypes.string_at(data_ptr + start, end - start)
+                else:
+                    raw_bytes = b""
                 vals_s.append(raw_bytes.decode("utf-8"))
         return {"name": col_name, "kind": "str", "values": vals_s}
 
     if fmt == "vu":
-        # Arrow Binary/String View (16 bytes/elem: int32 len + 12B inline OR 4B prefix + int32 buf_idx + int32 off)
-        views_ptr = int(array.buffers[1] or 0) if array.n_buffers >= 2 else 0
+        # Arrow Binary/String View C Data Interface layout:
+        #   buffers[0]: validity bitmap (nullable)
+        #   buffers[1]: 16-byte view structs
+        #   buffers[2 .. n_buffers - 2]: variadic data buffers (count = n_buffers - 3)
+        #   buffers[n_buffers - 1]: int64 variadic buffer sizes array (length = n_buffers - 3)
+        eff_offset, eff_length, validity_ptr = _validate_arrow_array_header(
+            col_name,
+            array,
+            required_buffers=3,
+            parent_offset=parent_offset,
+            parent_length=parent_length,
+        )
+        n_bufs = int(array.n_buffers)
+        views_ptr = int(array.buffers[1] or 0)
+        if eff_length > 0 and views_ptr == 0:
+            raise ValueError(
+                f"malformed Arrow utf8_view column `{col_name}`: null views buffer for length {eff_length}"
+            )
+        n_variadic = n_bufs - 3
+        variadic_sizes: list[int] = []
+        if n_variadic > 0:
+            sizes_ptr = int(array.buffers[n_bufs - 1] or 0)
+            if sizes_ptr == 0:
+                raise ValueError(
+                    f"malformed Arrow utf8_view column `{col_name}`: null variadic buffer sizes pointer"
+                )
+            for k in range(n_variadic):
+                sz = int(ctypes.c_int64.from_address(sizes_ptr + k * 8).value)
+                if sz < 0:
+                    raise ValueError(
+                        f"malformed Arrow utf8_view column `{col_name}`: negative variadic buffer size {sz}"
+                    )
+                variadic_sizes.append(sz)
+
         vals_sv: list[str | None] = []
-        for i in range(length):
-            idx = offset + i
-            if not _arrow_bit_is_set(validity_ptr, idx):
+        for i in range(eff_length):
+            if not _is_valid(i, validity_ptr, eff_offset):
                 vals_sv.append(None)
             else:
+                idx = eff_offset + i
                 base = views_ptr + idx * 16
                 slen = int(ctypes.c_int32.from_address(base).value)
+                if slen < 0:
+                    raise ValueError(
+                        f"malformed Arrow utf8_view column `{col_name}`: negative string length "
+                        f"{slen} at row {i + 1}"
+                    )
                 if slen <= 12:
                     raw_bytes = ctypes.string_at(base + 4, slen) if slen > 0 else b""
                 else:
                     buf_idx = int(ctypes.c_int32.from_address(base + 8).value)
                     buf_off = int(ctypes.c_int32.from_address(base + 12).value)
+                    if buf_idx < 0 or buf_idx >= n_variadic:
+                        raise ValueError(
+                            f"malformed Arrow utf8_view column `{col_name}`: variadic buffer "
+                            f"index {buf_idx} out of bounds [0, {n_variadic}) at row {i + 1}"
+                        )
+                    if buf_off < 0 or buf_off + slen > variadic_sizes[buf_idx]:
+                        raise ValueError(
+                            f"malformed Arrow utf8_view column `{col_name}`: byte range "
+                            f"[{buf_off}, {buf_off + slen}) exceeds variadic buffer {buf_idx} "
+                            f"size {variadic_sizes[buf_idx]} at row {i + 1}"
+                        )
                     data_buf_ptr = int(array.buffers[2 + buf_idx] or 0)
+                    if data_buf_ptr == 0:
+                        raise ValueError(
+                            f"malformed Arrow utf8_view column `{col_name}`: null variadic data "
+                            f"buffer {buf_idx} at row {i + 1}"
+                        )
                     raw_bytes = ctypes.string_at(data_buf_ptr + buf_off, slen)
                 vals_sv.append(raw_bytes.decode("utf-8"))
         return {"name": col_name, "kind": "str", "values": vals_sv}
@@ -337,12 +562,16 @@ def _extract_from_arrow_schema_and_batches(
             f"expected struct/record-batch Arrow schema (`+s`), got `{fmt}`"
         )
     n_cols = int(schema.n_children)
-    if n_cols == 0:
+    if n_cols <= 0:
         raise ValueError("tabular input has 0 columns")
+    if not bool(schema.children):
+        raise ValueError("malformed Arrow struct schema: n_children > 0 with null children pointer")
 
     col_names: list[str] = []
     seen: set[str] = set()
     for c in range(n_cols):
+        if not bool(schema.children[c]):
+            raise ValueError(f"malformed Arrow struct schema: null child schema at column {c + 1}")
         child_schema = schema.children[c].contents
         raw_name = (child_schema.name or b"").decode("utf-8", errors="replace").strip()
         if not raw_name:
@@ -352,20 +581,68 @@ def _extract_from_arrow_schema_and_batches(
         seen.add(raw_name)
         col_names.append(raw_name)
 
-    total_rows = sum(int(b.length) for b in batches)
+    validated_batches: list[tuple[_ArrowArray, int, int, int]] = []
+    total_rows = 0
+    for b_idx, batch in enumerate(batches):
+        b_len = int(batch.length)
+        b_off = int(batch.offset)
+        b_n_children = int(batch.n_children)
+        b_n_bufs = int(batch.n_buffers)
+        b_null_count = int(batch.null_count)
+        if b_len < 0:
+            raise ValueError(f"malformed Arrow struct batch {b_idx}: negative length {b_len}")
+        if b_off < 0:
+            raise ValueError(f"malformed Arrow struct batch {b_idx}: negative offset {b_off}")
+        if b_n_children != n_cols:
+            raise ValueError(
+                f"malformed Arrow struct batch {b_idx}: expected {n_cols} children, got {b_n_children}"
+            )
+        if b_n_bufs < 0:
+            raise ValueError(f"malformed Arrow struct batch {b_idx}: negative n_buffers {b_n_bufs}")
+        if b_null_count < -1:
+            raise ValueError(
+                f"malformed Arrow struct batch {b_idx}: invalid null_count {b_null_count}"
+            )
+        if b_n_bufs > 0 and not bool(batch.buffers):
+            raise ValueError(
+                f"malformed Arrow struct batch {b_idx}: n_buffers={b_n_bufs} with null buffers array"
+            )
+        parent_validity_ptr = int(batch.buffers[0] or 0) if b_n_bufs >= 1 else 0
+        if b_null_count > 0 and parent_validity_ptr == 0:
+            raise ValueError(
+                f"malformed Arrow struct batch {b_idx}: null_count={b_null_count} with null validity buffer"
+            )
+        if b_len == 0:
+            continue
+        if not bool(batch.children):
+            raise ValueError(
+                f"malformed Arrow struct batch {b_idx}: n_children={b_n_children} with null children pointer"
+            )
+        total_rows += b_len
+        validated_batches.append((batch, b_off, b_len, parent_validity_ptr))
+
     if total_rows == 0:
         raise ValueError("tabular input has 0 data rows")
 
     columns: list[dict[str, Any]] = []
     for c in range(n_cols):
         child_schema = schema.children[c].contents
-        chunks = [
-            _decode_arrow_primitive_column(
-                col_names[c], child_schema, batch.children[c].contents
+        chunks: list[dict[str, Any]] = []
+        for batch, b_off, b_len, parent_validity_ptr in validated_batches:
+            if not bool(batch.children[c]):
+                raise ValueError(
+                    f"malformed Arrow struct batch: null child array pointer for column `{col_names[c]}`"
+                )
+            chunks.append(
+                _decode_arrow_primitive_column(
+                    col_names[c],
+                    child_schema,
+                    batch.children[c].contents,
+                    parent_offset=b_off,
+                    parent_length=b_len,
+                    parent_validity_ptr=parent_validity_ptr,
+                )
             )
-            for batch in batches
-            if int(batch.length) > 0
-        ]
         columns.append(_merge_arrow_column_chunks(chunks))
 
     return {
@@ -1255,6 +1532,13 @@ def _bind_payload_pure_python(
                 data_fields[var.name] = ints
         else:
             known_base = known_dim_encodings.get(codomain) if known_dim_encodings else None
+            if allow_missing_observed and known_base is None:
+                raise ValueError(
+                    f"cannot encode categorical/string group labels for index dimension `{codomain}` "
+                    f"during prediction without a training group dictionary (`dim_encodings` missing "
+                    f"for `{codomain}`); fit from tabular data so `dim_encodings` is persisted in "
+                    "the `.numfit` artifact, or pass explicit 0-based integer group IDs"
+                )
             if known_base is not None:
                 dictionary = list(known_base)
                 seen_lbls = set(dictionary)

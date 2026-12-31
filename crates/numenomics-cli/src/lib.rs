@@ -18,8 +18,9 @@ pub mod tabular_io;
 
 pub use bench::BenchArgs;
 pub use tabular_io::{
-    DataFileKind, detect_data_file_kind, load_model_data_file, load_predict_data_file,
-    load_table_file, load_tabular_data_file, read_parquet_table,
+    DataFileKind, LoadedModelData, detect_data_file_kind, load_model_data_file,
+    load_model_data_with_encodings, load_predict_data_file, load_table_file,
+    load_tabular_data_file, read_parquet_table,
 };
 
 use atomic_write::write_atomic;
@@ -1620,7 +1621,8 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
         args.model.as_deref(),
         &args.file.display().to_string(),
     )?;
-    let bound = load_json_data(&args.data, &model)?;
+    let loaded = load_model_data_with_encodings(&args.data, &model)?;
+    let bound = loaded.bound;
 
     let defaults = SampleConfig::default();
     let config = SampleConfig {
@@ -1632,6 +1634,13 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
 
     let (model_hash_hex, output, compile_us, mut doc, num_fit, meta) =
         sample_model_json_with_fit_mode(&model, &raw_src, &bound, &config, args.mode)?;
+    let num_fit = num_fit.with_tabular_encodings(loaded.group_encodings, loaded.dim_encodings);
+    if !num_fit.group_encodings.is_empty()
+        && let Some(obj) = doc.as_object_mut()
+    {
+        obj.insert("group_encodings".to_owned(), json!(num_fit.group_encodings));
+        obj.insert("dim_encodings".to_owned(), json!(num_fit.dim_encodings));
+    }
     if let Some(fit_path) = &args.save_fit {
         num_fit.save(fit_path)?;
         if let Some(obj) = doc.as_object_mut() {
@@ -1747,7 +1756,8 @@ fn cmd_laplace(args: &LaplaceArgs) -> Result<String, String> {
         args.model.as_deref(),
         &args.file.display().to_string(),
     )?;
-    let bound = load_json_data(&args.data, &model)?;
+    let loaded = load_model_data_with_encodings(&args.data, &model)?;
+    let bound = loaded.bound;
     let plan = compile_plan(&model, CompileOptions::default()).map_err(|e| e.to_string())?;
     let orig_dim =
         try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
@@ -1771,6 +1781,7 @@ fn cmd_laplace(args: &LaplaceArgs) -> Result<String, String> {
         certs_verified,
         &opts,
     )?;
+    let num_fit = num_fit.with_tabular_encodings(loaded.group_encodings, loaded.dim_encodings);
     let mut doc = json!({
         "ok": true,
         "model": num_fit.model_name,
@@ -1847,7 +1858,8 @@ fn cmd_pathfinder(args: &PathfinderArgs) -> Result<String, String> {
         args.model.as_deref(),
         &args.file.display().to_string(),
     )?;
-    let bound = load_json_data(&args.data, &model)?;
+    let loaded = load_model_data_with_encodings(&args.data, &model)?;
+    let bound = loaded.bound;
     let plan = compile_plan(&model, CompileOptions::default()).map_err(|e| e.to_string())?;
     let orig_dim =
         try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
@@ -1872,6 +1884,7 @@ fn cmd_pathfinder(args: &PathfinderArgs) -> Result<String, String> {
         certs_verified,
         &opts,
     )?;
+    let num_fit = num_fit.with_tabular_encodings(loaded.group_encodings, loaded.dim_encodings);
     let mut doc = json!({
         "ok": true,
         "model": num_fit.model_name,
@@ -1977,7 +1990,8 @@ fn cmd_predict(args: &PredictArgs) -> Result<String, String> {
         Some(&fit.model_name),
         &args.fit.display().to_string(),
     )?;
-    let mut newdata = load_predict_data_file(&args.newdata, &model)?;
+    let known_encodings = (!fit.dim_encodings.is_empty()).then_some(&fit.dim_encodings);
+    let mut newdata = load_predict_data_file(&args.newdata, &model, known_encodings)?;
     newdata.allow_new_levels = args.allow_new_levels;
     let pred = predict_with_kind(&fit, &newdata, args.kind, args.seed)?;
     if args.json {

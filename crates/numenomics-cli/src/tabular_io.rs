@@ -22,6 +22,22 @@ use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::record::Field;
 use serde_json::Value;
 
+/// Maximum initial per-column vector pre-allocation when reading a Parquet file.
+///
+/// Caps pre-allocation regardless of untrusted footer `num_rows` metadata so crafted
+/// headers cannot trigger panics or OOM before row decoding begins.
+pub const INITIAL_PARQUET_CAP: usize = 65_536;
+
+/// Maximum number of columns accepted in a single Parquet table.
+pub const MAX_PARQUET_COLUMNS: usize = 4_096;
+
+/// Default maximum number of rows decoded from a Parquet file.
+pub const MAX_PARQUET_ROWS: usize = 10_000_000;
+
+/// Default maximum cumulative decoded payload bytes (including decompressed strings)
+/// accepted from a single Parquet file (256 MiB).
+pub const MAX_PARQUET_DECODED_BYTES: usize = 256 * 1024 * 1024;
+
 /// Detected file format for `--data` and `--newdata` inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataFileKind {
@@ -33,6 +49,17 @@ pub enum DataFileKind {
     Tsv,
     /// Apache Parquet columnar file (`.parquet`, `.pq`, or `PAR1` magic header).
     Parquet,
+}
+
+/// Bound data together with any hierarchical group label dictionaries inferred from tabular input.
+#[derive(Debug, Clone)]
+pub struct LoadedModelData {
+    /// Bound numeric/integer arrays and dimension sizes.
+    pub bound: BoundData,
+    /// Per-column hierarchical group label dictionaries (empty for non-tabular JSON inputs).
+    pub group_encodings: BTreeMap<String, Vec<String>>,
+    /// Per-codomain-dimension unified hierarchical group label dictionaries.
+    pub dim_encodings: BTreeMap<String, Vec<String>>,
 }
 
 /// Detects the file format from path extension (falling back to `PAR1` Parquet magic bytes).
@@ -70,6 +97,36 @@ enum ParquetColAcc {
 }
 
 impl ParquetColAcc {
+    fn new_with_try_reserve(kind: &str, cap: usize) -> Result<Self, String> {
+        match kind {
+            "bool" => {
+                let mut v = Vec::new();
+                v.try_reserve(cap)
+                    .map_err(|e| format!("Parquet allocation failed for bool column: {e}"))?;
+                Ok(Self::Bool(v))
+            }
+            "int" => {
+                let mut v = Vec::new();
+                v.try_reserve(cap)
+                    .map_err(|e| format!("Parquet allocation failed for int column: {e}"))?;
+                Ok(Self::Int(v))
+            }
+            "float" => {
+                let mut v = Vec::new();
+                v.try_reserve(cap)
+                    .map_err(|e| format!("Parquet allocation failed for float column: {e}"))?;
+                Ok(Self::Float(v))
+            }
+            "str" => {
+                let mut v = Vec::new();
+                v.try_reserve(cap)
+                    .map_err(|e| format!("Parquet allocation failed for string column: {e}"))?;
+                Ok(Self::Str(v))
+            }
+            _ => unreachable!("internal Parquet column kind `{kind}`"),
+        }
+    }
+
     fn into_column_data(self) -> TabularColumnData {
         match self {
             Self::Bool(v) => TabularColumnData::Bool(v),
@@ -80,17 +137,43 @@ impl ParquetColAcc {
     }
 }
 
-/// Reads an Apache Parquet file into a typed [`TabularTable`].
+fn push_checked<T>(vec: &mut Vec<T>, val: T, col_name: &str) -> Result<(), String> {
+    if vec.len() == vec.capacity() {
+        vec.try_reserve(1).map_err(|e| {
+            format!("Parquet allocation failed while growing column `{col_name}`: {e}")
+        })?;
+    }
+    vec.push(val);
+    Ok(())
+}
+
+/// Reads an Apache Parquet file into a typed [`TabularTable`] with default safety limits
+/// ([`MAX_PARQUET_ROWS`] and [`MAX_PARQUET_DECODED_BYTES`]).
 ///
-/// Rejects nested columns, temporal/decimal/binary columns, empty tables, and duplicate column
-/// names with crisp actionable diagnostics; preserves nulls as `None` so downstream model binding
-/// reports exact row and column locations without silent coercion.
+/// Rejects nested columns, temporal/decimal/binary columns, empty tables, duplicate column
+/// names, oversized untrusted metadata, and decoded-byte budget overflows with crisp actionable
+/// diagnostics; preserves nulls as `None` so downstream model binding reports exact row and
+/// column locations without silent coercion.
 ///
 /// # Errors
 /// Returns an error string on I/O errors, corrupt Parquet metadata, unsupported types,
-/// duplicate headers, or 0-row tables.
-#[allow(clippy::too_many_lines)]
+/// duplicate headers, budget violations, row-count mismatches, or 0-row tables.
 pub fn read_parquet_table(path: &Path) -> Result<TabularTable, String> {
+    read_parquet_table_with_limits(path, MAX_PARQUET_ROWS, MAX_PARQUET_DECODED_BYTES)
+}
+
+/// Reads an Apache Parquet file into a typed [`TabularTable`] enforcing explicit `max_rows`
+/// and `max_decoded_bytes` budgets against untrusted/compressed inputs.
+///
+/// # Errors
+/// Returns an error string on I/O errors, corrupt or oversized Parquet metadata, unsupported
+/// types, duplicate headers, decoded byte/row budget exhaustion, or 0-row tables.
+#[allow(clippy::too_many_lines)]
+pub fn read_parquet_table_with_limits(
+    path: &Path,
+    max_rows: usize,
+    max_decoded_bytes: usize,
+) -> Result<TabularTable, String> {
     let file = File::open(path)
         .map_err(|e| format!("failed to open Parquet file `{}`: {e}", path.display()))?;
     let reader = SerializedFileReader::new(file)
@@ -104,8 +187,60 @@ pub fn read_parquet_table(path: &Path) -> Result<TabularTable, String> {
             path.display()
         ));
     }
+    if fields.len() > MAX_PARQUET_COLUMNS {
+        return Err(format!(
+            "tabular Parquet file `{}` has {} columns, exceeding maximum supported limit ({MAX_PARQUET_COLUMNS})",
+            path.display(),
+            fields.len()
+        ));
+    }
 
-    let expected_rows = usize::try_from(meta.num_rows()).unwrap_or(0);
+    let raw_meta_rows = meta.num_rows();
+    if raw_meta_rows < 0 {
+        return Err(format!(
+            "corrupt Parquet metadata in `{}`: negative row count {raw_meta_rows}",
+            path.display()
+        ));
+    }
+    let expected_rows = usize::try_from(raw_meta_rows).map_err(|_| {
+        format!(
+            "Parquet metadata row count {raw_meta_rows} in `{}` exceeds platform limit",
+            path.display()
+        )
+    })?;
+    if expected_rows > max_rows {
+        return Err(format!(
+            "Parquet metadata row count {expected_rows} in `{}` exceeds maximum allowed rows ({max_rows})",
+            path.display()
+        ));
+    }
+    // Check row-group sum consistency against footer `num_rows` before allocating.
+    let mut row_group_sum: u128 = 0;
+    for rg_idx in 0..reader.metadata().num_row_groups() {
+        let rg_rows = reader.metadata().row_group(rg_idx).num_rows();
+        if rg_rows < 0 {
+            return Err(format!(
+                "corrupt Parquet row group {rg_idx} in `{}`: negative row count {rg_rows}",
+                path.display()
+            ));
+        }
+        row_group_sum = row_group_sum.saturating_add(u128::try_from(rg_rows).unwrap_or(u128::MAX));
+        if row_group_sum > max_rows as u128 {
+            return Err(format!(
+                "Parquet row-group row count in `{}` exceeds maximum allowed rows ({max_rows})",
+                path.display()
+            ));
+        }
+    }
+    if row_group_sum != expected_rows as u128 {
+        return Err(format!(
+            "Parquet metadata row count mismatch in `{}`: footer declared {expected_rows}, row groups sum to {row_group_sum}",
+            path.display()
+        ));
+    }
+
+    // Cap initial per-column allocation strictly so crafted metadata cannot OOM/panic.
+    let initial_cap = expected_rows.min(INITIAL_PARQUET_CAP);
     let mut col_names = Vec::with_capacity(fields.len());
     let mut col_accs = Vec::with_capacity(fields.len());
     let mut seen = BTreeSet::new();
@@ -166,14 +301,10 @@ pub fn read_parquet_table(path: &Path) -> Result<TabularTable, String> {
             ));
         }
 
-        let acc = match field.get_physical_type() {
-            PhysicalType::BOOLEAN => ParquetColAcc::Bool(Vec::with_capacity(expected_rows)),
-            PhysicalType::INT32 | PhysicalType::INT64 => {
-                ParquetColAcc::Int(Vec::with_capacity(expected_rows))
-            }
-            PhysicalType::FLOAT | PhysicalType::DOUBLE => {
-                ParquetColAcc::Float(Vec::with_capacity(expected_rows))
-            }
+        let kind = match field.get_physical_type() {
+            PhysicalType::BOOLEAN => "bool",
+            PhysicalType::INT32 | PhysicalType::INT64 => "int",
+            PhysicalType::FLOAT | PhysicalType::DOUBLE => "float",
             PhysicalType::BYTE_ARRAY => {
                 let is_utf8 = matches!(logical, Some(LogicalType::String | LogicalType::Enum))
                     || matches!(converted, ConvertedType::UTF8 | ConvertedType::ENUM);
@@ -184,7 +315,7 @@ pub fn read_parquet_table(path: &Path) -> Result<TabularTable, String> {
                         path.display()
                     ));
                 }
-                ParquetColAcc::Str(Vec::with_capacity(expected_rows))
+                "str"
             }
             other => {
                 return Err(format!(
@@ -195,7 +326,7 @@ pub fn read_parquet_table(path: &Path) -> Result<TabularTable, String> {
         };
 
         col_names.push(name);
-        col_accs.push(acc);
+        col_accs.push(ParquetColAcc::new_with_try_reserve(kind, initial_cap)?);
     }
 
     let row_iter = reader.get_row_iter(None).map_err(|e| {
@@ -206,6 +337,19 @@ pub fn read_parquet_table(path: &Path) -> Result<TabularTable, String> {
     })?;
 
     let mut n_rows = 0usize;
+    let mut decoded_bytes = 0usize;
+
+    let mut add_bytes = |delta: usize| -> Result<(), String> {
+        decoded_bytes = decoded_bytes.saturating_add(delta);
+        if decoded_bytes > max_decoded_bytes {
+            return Err(format!(
+                "Parquet decoded payload in `{}` exceeds maximum decoded byte budget ({max_decoded_bytes} bytes)",
+                path.display()
+            ));
+        }
+        Ok(())
+    };
+
     for row_res in row_iter {
         let row = row_res.map_err(|e| {
             format!(
@@ -215,21 +359,57 @@ pub fn read_parquet_table(path: &Path) -> Result<TabularTable, String> {
             )
         })?;
         n_rows += 1;
+        if n_rows > max_rows {
+            return Err(format!(
+                "Parquet file `{}` exceeds maximum allowed rows ({max_rows})",
+                path.display()
+            ));
+        }
 
         for (col_idx, (_, cell)) in row.get_column_iter().enumerate() {
             let col_name = &col_names[col_idx];
             match (&mut col_accs[col_idx], cell) {
-                (ParquetColAcc::Bool(v), Field::Null) => v.push(None),
-                (ParquetColAcc::Bool(v), Field::Bool(b)) => v.push(Some(*b)),
+                (ParquetColAcc::Bool(v), Field::Null) => {
+                    add_bytes(std::mem::size_of::<Option<bool>>())?;
+                    push_checked(v, None, col_name)?;
+                }
+                (ParquetColAcc::Bool(v), Field::Bool(b)) => {
+                    add_bytes(std::mem::size_of::<Option<bool>>())?;
+                    push_checked(v, Some(*b), col_name)?;
+                }
 
-                (ParquetColAcc::Int(v), Field::Null) => v.push(None),
-                (ParquetColAcc::Int(v), Field::Byte(x)) => v.push(Some(i64::from(*x))),
-                (ParquetColAcc::Int(v), Field::Short(x)) => v.push(Some(i64::from(*x))),
-                (ParquetColAcc::Int(v), Field::Int(x)) => v.push(Some(i64::from(*x))),
-                (ParquetColAcc::Int(v), Field::Long(x)) => v.push(Some(*x)),
-                (ParquetColAcc::Int(v), Field::UByte(x)) => v.push(Some(i64::from(*x))),
-                (ParquetColAcc::Int(v), Field::UShort(x)) => v.push(Some(i64::from(*x))),
-                (ParquetColAcc::Int(v), Field::UInt(x)) => v.push(Some(i64::from(*x))),
+                (ParquetColAcc::Int(v), Field::Null) => {
+                    add_bytes(std::mem::size_of::<Option<i64>>())?;
+                    push_checked(v, None, col_name)?;
+                }
+                (ParquetColAcc::Int(v), Field::Byte(x)) => {
+                    add_bytes(std::mem::size_of::<Option<i64>>())?;
+                    push_checked(v, Some(i64::from(*x)), col_name)?;
+                }
+                (ParquetColAcc::Int(v), Field::Short(x)) => {
+                    add_bytes(std::mem::size_of::<Option<i64>>())?;
+                    push_checked(v, Some(i64::from(*x)), col_name)?;
+                }
+                (ParquetColAcc::Int(v), Field::Int(x)) => {
+                    add_bytes(std::mem::size_of::<Option<i64>>())?;
+                    push_checked(v, Some(i64::from(*x)), col_name)?;
+                }
+                (ParquetColAcc::Int(v), Field::Long(x)) => {
+                    add_bytes(std::mem::size_of::<Option<i64>>())?;
+                    push_checked(v, Some(*x), col_name)?;
+                }
+                (ParquetColAcc::Int(v), Field::UByte(x)) => {
+                    add_bytes(std::mem::size_of::<Option<i64>>())?;
+                    push_checked(v, Some(i64::from(*x)), col_name)?;
+                }
+                (ParquetColAcc::Int(v), Field::UShort(x)) => {
+                    add_bytes(std::mem::size_of::<Option<i64>>())?;
+                    push_checked(v, Some(i64::from(*x)), col_name)?;
+                }
+                (ParquetColAcc::Int(v), Field::UInt(x)) => {
+                    add_bytes(std::mem::size_of::<Option<i64>>())?;
+                    push_checked(v, Some(i64::from(*x)), col_name)?;
+                }
                 (ParquetColAcc::Int(v), Field::ULong(x)) => {
                     let signed = i64::try_from(*x).map_err(|_| {
                         format!(
@@ -238,15 +418,31 @@ pub fn read_parquet_table(path: &Path) -> Result<TabularTable, String> {
                             path.display()
                         )
                     })?;
-                    v.push(Some(signed));
+                    add_bytes(std::mem::size_of::<Option<i64>>())?;
+                    push_checked(v, Some(signed), col_name)?;
                 }
 
-                (ParquetColAcc::Float(v), Field::Null) => v.push(None),
-                (ParquetColAcc::Float(v), Field::Float(x)) => v.push(Some(f64::from(*x))),
-                (ParquetColAcc::Float(v), Field::Double(x)) => v.push(Some(*x)),
+                (ParquetColAcc::Float(v), Field::Null) => {
+                    add_bytes(std::mem::size_of::<Option<f64>>())?;
+                    push_checked(v, None, col_name)?;
+                }
+                (ParquetColAcc::Float(v), Field::Float(x)) => {
+                    add_bytes(std::mem::size_of::<Option<f64>>())?;
+                    push_checked(v, Some(f64::from(*x)), col_name)?;
+                }
+                (ParquetColAcc::Float(v), Field::Double(x)) => {
+                    add_bytes(std::mem::size_of::<Option<f64>>())?;
+                    push_checked(v, Some(*x), col_name)?;
+                }
 
-                (ParquetColAcc::Str(v), Field::Null) => v.push(None),
-                (ParquetColAcc::Str(v), Field::Str(s)) => v.push(Some(s.clone())),
+                (ParquetColAcc::Str(v), Field::Null) => {
+                    add_bytes(std::mem::size_of::<Option<String>>())?;
+                    push_checked(v, None, col_name)?;
+                }
+                (ParquetColAcc::Str(v), Field::Str(s)) => {
+                    add_bytes(std::mem::size_of::<Option<String>>().saturating_add(s.len()))?;
+                    push_checked(v, Some(s.clone()), col_name)?;
+                }
 
                 (_, other) => {
                     return Err(format!(
@@ -261,6 +457,12 @@ pub fn read_parquet_table(path: &Path) -> Result<TabularTable, String> {
     if n_rows == 0 {
         return Err(format!(
             "tabular Parquet file `{}` has 0 data rows",
+            path.display()
+        ));
+    }
+    if n_rows != expected_rows {
+        return Err(format!(
+            "Parquet metadata row count mismatch in `{}`: footer declared {expected_rows}, decoded {n_rows}",
             path.display()
         ));
     }
@@ -320,14 +522,23 @@ pub fn load_tabular_data_file(
     bind_tabular_to_model(&table, model, column_map)
 }
 
-/// Loads model data from JSON, CSV, TSV, or Parquet automatically based on file format.
+/// Loads model data together with any hierarchical group-encoding dictionaries inferred from
+/// tabular inputs (CSV, TSV, Parquet, or columnar wire JSON).
 ///
 /// # Errors
 /// Returns an error string if reading, parsing, or model-typed validation fails.
-pub fn load_model_data_file(path: &Path, model: &Model) -> Result<BoundData, String> {
+pub fn load_model_data_with_encodings(
+    path: &Path,
+    model: &Model,
+) -> Result<LoadedModelData, String> {
     match detect_data_file_kind(path)? {
         DataFileKind::Csv | DataFileKind::Tsv | DataFileKind::Parquet => {
-            Ok(load_tabular_data_file(path, model, None)?.bound)
+            let res = load_tabular_data_file(path, model, None)?;
+            Ok(LoadedModelData {
+                bound: res.bound,
+                group_encodings: res.group_encodings,
+                dim_encodings: res.dim_encodings,
+            })
         }
         DataFileKind::Json => {
             let raw = fs::read_to_string(path)
@@ -336,23 +547,47 @@ pub fn load_model_data_file(path: &Path, model: &Model) -> Result<BoundData, Str
                 .map_err(|e| format!("failed to parse JSON data `{}`: {e}", path.display()))?;
             if TabularTable::is_tabular_json_value(&val) {
                 let table = TabularTable::from_json_value(&val)?;
-                Ok(bind_tabular_to_model(&table, model, None)?.bound)
+                let res = bind_tabular_to_model(&table, model, None)?;
+                Ok(LoadedModelData {
+                    bound: res.bound,
+                    group_encodings: res.group_encodings,
+                    dim_encodings: res.dim_encodings,
+                })
             } else {
-                parse_bound_data_value(&val, model)
+                let bound = parse_bound_data_value(&val, model)?;
+                Ok(LoadedModelData {
+                    bound,
+                    group_encodings: BTreeMap::new(),
+                    dim_encodings: BTreeMap::new(),
+                })
             }
         }
     }
 }
 
-/// Loads `predict` `newdata` from JSON, CSV, TSV, or Parquet automatically based on file format.
+/// Loads model data from JSON, CSV, TSV, or Parquet automatically based on file format.
 ///
 /// # Errors
 /// Returns an error string if reading, parsing, or model-typed validation fails.
-pub fn load_predict_data_file(path: &Path, model: &Model) -> Result<PredictData, String> {
+pub fn load_model_data_file(path: &Path, model: &Model) -> Result<BoundData, String> {
+    Ok(load_model_data_with_encodings(path, model)?.bound)
+}
+
+/// Loads `predict` `newdata` from JSON, CSV, TSV, or Parquet automatically based on file format,
+/// using `known_dim_encodings` from the persisted fit to preserve training group IDs and fail
+/// closed when categorical group labels lack a training dictionary.
+///
+/// # Errors
+/// Returns an error string if reading, parsing, or model-typed validation fails.
+pub fn load_predict_data_file(
+    path: &Path,
+    model: &Model,
+    known_dim_encodings: Option<&BTreeMap<String, Vec<String>>>,
+) -> Result<PredictData, String> {
     match detect_data_file_kind(path)? {
         DataFileKind::Csv | DataFileKind::Tsv | DataFileKind::Parquet => {
             let table = load_table_file(path)?;
-            Ok(bind_tabular_to_predict_data(&table, model, None, None)?.newdata)
+            Ok(bind_tabular_to_predict_data(&table, model, None, known_dim_encodings)?.newdata)
         }
         DataFileKind::Json => {
             let raw = fs::read_to_string(path)
@@ -361,10 +596,134 @@ pub fn load_predict_data_file(path: &Path, model: &Model) -> Result<PredictData,
                 .map_err(|e| format!("failed to parse JSON newdata `{}`: {e}", path.display()))?;
             if TabularTable::is_tabular_json_value(&val) {
                 let table = TabularTable::from_json_value(&val)?;
-                Ok(bind_tabular_to_predict_data(&table, model, None, None)?.newdata)
+                Ok(bind_tabular_to_predict_data(&table, model, None, known_dim_encodings)?.newdata)
             } else {
                 PredictData::from_json_value(&val, model)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parquet::basic::Compression;
+    use parquet::column::writer::ColumnWriter;
+    use parquet::data_type::ByteArray;
+    use parquet::file::properties::WriterProperties;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn write_test_parquet(path: &Path, labels: &[&str], ys: &[f64]) {
+        let schema = Arc::new(
+            parse_message_type(
+                "message m { REQUIRED BYTE_ARRAY label (UTF8); REQUIRED DOUBLE y; }",
+            )
+            .expect("schema"),
+        );
+        let props = Arc::new(
+            WriterProperties::builder()
+                .set_compression(Compression::SNAPPY)
+                .build(),
+        );
+        let file = File::create(path).expect("create");
+        let mut writer = SerializedFileWriter::new(file, schema, props).expect("writer");
+        let mut rg = writer.next_row_group().expect("rg");
+        {
+            let mut cw = rg.next_column().expect("c0").expect("label");
+            if let ColumnWriter::ByteArrayColumnWriter(typed) = cw.untyped() {
+                let vals: Vec<ByteArray> = labels.iter().map(|s| ByteArray::from(*s)).collect();
+                typed.write_batch(&vals, None, None).expect("write labels");
+            }
+            cw.close().expect("close label");
+        }
+        {
+            let mut cw = rg.next_column().expect("c1").expect("y");
+            if let ColumnWriter::DoubleColumnWriter(typed) = cw.untyped() {
+                typed.write_batch(ys, None, None).expect("write y");
+            }
+            cw.close().expect("close y");
+        }
+        rg.close().expect("close rg");
+        writer.close().expect("close writer");
+    }
+
+    #[test]
+    fn parquet_enforces_row_and_decoded_byte_budgets_without_oom() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "numenomics_parquet_budget_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let pq = dir.join("budget.parquet");
+
+        // Highly compressible repetitive strings (compresses tiny under Snappy, expands in RAM).
+        let big_str = "X".repeat(2048);
+        let labels = vec![big_str.as_str(); 20];
+        let ys = vec![1.0_f64; 20];
+        write_test_parquet(&pq, &labels, &ys);
+
+        // 1. Row limit enforced BEFORE decoding all rows.
+        let err_rows = read_parquet_table_with_limits(&pq, 5, MAX_PARQUET_DECODED_BYTES)
+            .expect_err("row limit must fail");
+        assert!(
+            err_rows.contains("exceeds maximum allowed rows (5)"),
+            "unexpected row-budget error: {err_rows}"
+        );
+
+        // 2. Decoded byte budget enforced on decompressed string expansion.
+        let err_bytes = read_parquet_table_with_limits(&pq, MAX_PARQUET_ROWS, 4096)
+            .expect_err("byte budget must fail");
+        assert!(
+            err_bytes.contains("maximum decoded byte budget (4096 bytes)"),
+            "unexpected byte-budget error: {err_bytes}"
+        );
+
+        // 3. Patch footer Thrift `num_rows` varint (field 3 in FileMetaData) to huge value:
+        //    even if Parquet parses a forged huge row count, reader MUST return Err cleanly,
+        //    never panic or OOM!
+        let mut bytes = fs::read(&pq).expect("read pq");
+        let len = bytes.len();
+        let footer_len = u32::from_le_bytes(bytes[len - 8..len - 4].try_into().unwrap()) as usize;
+        let footer_start = len - 8 - footer_len;
+        // Corrupt the footer num_rows / structure or verify huge footer length fails cleanly.
+        let mut forged = bytes.clone();
+        // Flip footer length to a huge bogus value (1 GiB) -> reader rejects cleanly without OOM.
+        forged[len - 8..len - 4].copy_from_slice(&0x4000_0000_u32.to_le_bytes());
+        let forged_pq = dir.join("forged_footer.parquet");
+        fs::write(&forged_pq, &forged).expect("write forged");
+        let err_forged = read_parquet_table(&forged_pq).expect_err("forged footer must fail");
+        assert!(
+            err_forged.contains("failed to read Parquet file"),
+            "unexpected forged error: {err_forged}"
+        );
+
+        // Also forge `num_rows` inside valid Thrift FileMetaData (`field 3 = i64` encoded as
+        // compact protocol field delta + zigzag varint: 0x16 followed by zigzag(20) = 0x28).
+        if let Some(pos) = bytes[footer_start..len - 8]
+            .windows(2)
+            .position(|w| w == [0x16, 0x28])
+        {
+            // Patch zigzag(20) -> multi-byte varint? Keep exact byte length by replacing `0x28`
+            // (20) with `0x7e` (63), making footer `num_rows = 63` while row group has 20!
+            bytes[footer_start + pos + 1] = 0x7e;
+            let mismatch_pq = dir.join("mismatch_rows.parquet");
+            fs::write(&mismatch_pq, &bytes).expect("write mismatch");
+            let err_mismatch =
+                read_parquet_table(&mismatch_pq).expect_err("mismatched num_rows must fail");
+            assert!(
+                err_mismatch.contains("row count mismatch")
+                    || err_mismatch.contains("failed to read Parquet file"),
+                "unexpected mismatch error: {err_mismatch}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

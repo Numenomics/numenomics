@@ -179,3 +179,42 @@ test_that("sample_num, explain_num, audit_num, loo_num, and predict accept data.
   expect_equal(pred$n_obs, 2L)
   expect_equal(pred$n_unseen_groups_drawn, 1L)
 })
+
+test_that("save_numfit and load_numfit preserve training group dictionaries for tabular predict", {
+  train_df <- data.frame(
+    school = c("A", "A", "A", "A", "B", "B", "B", "B"),
+    y = c(-5.1, -4.9, -5.0, -5.05, 5.1, 4.9, 5.0, 5.05),
+    stringsAsFactors = FALSE
+  )
+  fit <- sample_num(schools_num, train_df, chains = 2L, warmup = 50L, draws = 50L, seed = 42)
+  tf <- tempfile(fileext = ".numfit")
+  on.exit(unlink(tf), add = TRUE)
+  save_numfit(fit, tf)
+
+  reloaded <- load_numfit(tf)
+  expect_equal(as.character(reloaded$dim_encodings$School), c("A", "B"))
+  expect_equal(as.character(reloaded$group_encodings$school), c("A", "B"))
+
+  # Single-row "B" MUST predict group B (~+5), NOT group A (~-5)!
+  pred_b <- posterior_epred(reloaded, data.frame(school = "B", stringsAsFactors = FALSE), seed = 7L)
+  expect_gt(pred_b$summaries$mean[[1L]], 2.0)
+
+  pred_a <- posterior_epred(reloaded, data.frame(school = "A", stringsAsFactors = FALSE), seed = 7L)
+  expect_lt(pred_a$summaries$mean[[1L]], -2.0)
+
+  # Unseen "C" MUST be rejected when allow_new_levels = FALSE after reload!
+  expect_error(
+    predict(reloaded, data.frame(school = "C", stringsAsFactors = FALSE), allow_new_levels = FALSE, seed = 7L)
+  )
+
+  # Fail closed when predicting categorical strings on a fit trained from raw list without dim_encodings
+  raw_fit <- sample_num(
+    schools_num,
+    list(dims = list(School = 2L, Obs = 4L), school = c(0L, 0L, 1L, 1L), y = c(-5.0, -4.9, 5.0, 5.1)),
+    chains = 1L, warmup = 20L, draws = 20L, seed = 11
+  )
+  expect_error(
+    predict(raw_fit, data.frame(school = "B", stringsAsFactors = FALSE), seed = 7L),
+    "training group dictionary"
+  )
+})

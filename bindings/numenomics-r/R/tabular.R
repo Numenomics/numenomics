@@ -525,6 +525,15 @@
       for (e in int_entries) data_fields[[e$var$name]] <- I(as.integer(e$ints))
     } else {
       known_base <- if (!is.null(known_dim_encodings)) known_dim_encodings[[cdim]] else NULL
+      if (isTRUE(allow_missing_observed) && is.null(known_base)) {
+        stop(
+          "cannot encode categorical/string group labels for index dimension `", cdim,
+          "` during prediction without a training group dictionary (`dim_encodings` missing for `",
+          cdim, "`); fit from tabular data so `dim_encodings` is persisted in the `.numfit` artifact, ",
+          "or pass explicit 0-based integer group IDs",
+          call. = FALSE
+        )
+      }
       dict <- if (!is.null(known_base)) {
         base <- as.character(known_base)
         all_lbls <- unique(unlist(lapply(lbl_entries, function(e) e$labels), use.names = FALSE))

@@ -356,6 +356,28 @@ function _parse_numfit(
     _str_or_nothing(v) = v === nothing ? nothing : String(v)
     _int_or_nothing(v) = v === nothing ? nothing : Int(v)
     _bool_or_nothing(v) = v === nothing ? nothing : Bool(v)
+    _parse_enc_dict(raw) = begin
+        out = Dict{String, Vector{String}}()
+        if raw !== nothing
+            for (k, v) in pairs(raw)
+                out[String(k)] = String[String(x) for x in v]
+            end
+        end
+        out
+    end
+
+    final_group_enc = isempty(group_encodings) ? _parse_enc_dict(get(obj, :group_encodings, nothing)) : group_encodings
+    final_dim_enc = isempty(dim_encodings) ? _parse_enc_dict(get(obj, :dim_encodings, nothing)) : dim_encodings
+
+    persisted_json = if (!isempty(group_encodings) || !isempty(dim_encodings)) &&
+                        (get(obj, :group_encodings, nothing) === nothing || get(obj, :dim_encodings, nothing) === nothing)
+        doc = _json_to_plain(obj)
+        !isempty(final_group_enc) && (doc["group_encodings"] = final_group_enc)
+        !isempty(final_dim_enc) && (doc["dim_encodings"] = final_dim_enc)
+        JSON3.write(doc)
+    else
+        json_str
+    end
 
     return NumFit(
         schema_version,
@@ -375,7 +397,7 @@ function _parse_numfit(
         chains,
         warmup,
         draws_per_chain,
-        json_str,
+        persisted_json,
         _str_or_nothing(get(obj, :engine, nothing)),
         _str_or_nothing(get(obj, :route, nothing)),
         _int_or_nothing(get(obj, :n_evals, nothing)),
@@ -389,8 +411,8 @@ function _parse_numfit(
         _bool_or_nothing(get(obj, :converged, nothing)),
         _str_or_nothing(get(obj, :hessian_method, nothing)),
         _bool_or_nothing(get(obj, :hessian_regularized, nothing)),
-        group_encodings,
-        dim_encodings,
+        final_group_enc,
+        final_dim_enc,
     )
 end
 

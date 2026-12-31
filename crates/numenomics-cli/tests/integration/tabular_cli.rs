@@ -404,3 +404,299 @@ fn cli_rejects_contrast_coding_and_missing_values_in_csv_and_parquet() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_predict_persists_training_group_dictionaries_and_fails_closed_when_missing() {
+    let dir = temp_dir("predict_dict");
+    let model_path = dir.join("schools.num");
+    fs::write(&model_path, SCHOOLS_NUM).expect("write schools model");
+
+    // Train with strong separation: group "A" around -5.0, group "B" around +5.0.
+    let train_csv = dir.join("train.csv");
+    fs::write(
+        &train_csv,
+        "school,y\nA,-5.1\nA,-4.9\nA,-5.0\nA,-5.05\nB,5.1\nB,4.9\nB,5.0\nB,5.05\n",
+    )
+    .expect("write train csv");
+
+    let fit_path = dir.join("fit.numfit");
+    run_cli(&[
+        "sample".to_owned(),
+        model_path.display().to_string(),
+        "--data".to_owned(),
+        train_csv.display().to_string(),
+        "--chains".to_owned(),
+        "2".to_owned(),
+        "--warmup".to_owned(),
+        "60".to_owned(),
+        "--draws".to_owned(),
+        "60".to_owned(),
+        "--seed".to_owned(),
+        "42".to_owned(),
+        "--save-fit".to_owned(),
+        fit_path.display().to_string(),
+    ])
+    .expect("sample train csv");
+
+    // Verify saved .numfit persisted `dim_encodings` and `group_encodings`.
+    let saved_json: Value =
+        serde_json::from_str(&fs::read_to_string(&fit_path).expect("read fit")).expect("fit json");
+    assert_eq!(
+        saved_json["dim_encodings"]["School"],
+        serde_json::json!(["A", "B"])
+    );
+    assert_eq!(
+        saved_json["group_encodings"]["school"],
+        serde_json::json!(["A", "B"])
+    );
+
+    // 1. Single-row "A" -> mean near -5.0
+    let pred_a = dir.join("pred_a.csv");
+    fs::write(&pred_a, "school\nA\n").expect("write pred_a");
+    let out_a: Value = serde_json::from_str(
+        &run_cli(&[
+            "predict".to_owned(),
+            fit_path.display().to_string(),
+            "--newdata".to_owned(),
+            pred_a.display().to_string(),
+            "--kind".to_owned(),
+            "epred".to_owned(),
+            "--json".to_owned(),
+        ])
+        .expect("predict A"),
+    )
+    .expect("json A");
+    let mean_a = out_a["summaries"][0]["mean"].as_f64().unwrap();
+    assert!(
+        mean_a < -2.0,
+        "expected group A prediction < -2, got {mean_a}"
+    );
+    assert_eq!(out_a["n_unseen_groups_drawn"], 0);
+
+    // 2. Single-row "B" -> MUST map to ID 1 (mean near +5.0), NOT ID 0!
+    let pred_b = dir.join("pred_b.csv");
+    fs::write(&pred_b, "school\nB\n").expect("write pred_b");
+    let out_b: Value = serde_json::from_str(
+        &run_cli(&[
+            "predict".to_owned(),
+            fit_path.display().to_string(),
+            "--newdata".to_owned(),
+            pred_b.display().to_string(),
+            "--kind".to_owned(),
+            "epred".to_owned(),
+            "--json".to_owned(),
+        ])
+        .expect("predict B"),
+    )
+    .expect("json B");
+    let mean_b = out_b["summaries"][0]["mean"].as_f64().unwrap();
+    assert!(
+        mean_b > 2.0,
+        "expected group B prediction > +2, got {mean_b}"
+    );
+    assert_eq!(out_b["n_unseen_groups_drawn"], 0);
+
+    // 3. Reordered [B, A] -> [+5, -5]
+    let pred_reordered = dir.join("pred_ba.csv");
+    fs::write(&pred_reordered, "school\nB\nA\n").expect("write pred_ba");
+    let out_reordered: Value = serde_json::from_str(
+        &run_cli(&[
+            "predict".to_owned(),
+            fit_path.display().to_string(),
+            "--newdata".to_owned(),
+            pred_reordered.display().to_string(),
+            "--kind".to_owned(),
+            "epred".to_owned(),
+            "--json".to_owned(),
+        ])
+        .expect("predict [B, A]"),
+    )
+    .expect("json BA");
+    assert!(out_reordered["summaries"][0]["mean"].as_f64().unwrap() > 2.0);
+    assert!(out_reordered["summaries"][1]["mean"].as_f64().unwrap() < -2.0);
+
+    // 4. Unseen "C" with `--no-allow-new-levels` MUST fail!
+    let pred_c = dir.join("pred_c.csv");
+    fs::write(&pred_c, "school\nC\n").expect("write pred_c");
+    let err_c = run_cli(&[
+        "predict".to_owned(),
+        fit_path.display().to_string(),
+        "--newdata".to_owned(),
+        pred_c.display().to_string(),
+        "--no-allow-new-levels".to_owned(),
+        "--json".to_owned(),
+    ])
+    .expect_err("unseen group C must be rejected with --no-allow-new-levels");
+    assert!(
+        err_c.contains("unseen") || err_c.contains("allow_new_levels") || err_c.contains("School"),
+        "unexpected unseen-level error: {err_c}"
+    );
+
+    // 5. Unseen "C" with `--allow-new-levels` succeeds and draws 1 unseen group!
+    let out_c: Value = serde_json::from_str(
+        &run_cli(&[
+            "predict".to_owned(),
+            fit_path.display().to_string(),
+            "--newdata".to_owned(),
+            pred_c.display().to_string(),
+            "--allow-new-levels".to_owned(),
+            "--json".to_owned(),
+        ])
+        .expect("predict C allow_new_levels"),
+    )
+    .expect("json C");
+    assert_eq!(out_c["n_unseen_groups_drawn"], 1);
+
+    // 6. Fail closed when predicting categorical strings against a raw-JSON-trained fit
+    //    (which has no persisted `dim_encodings`)!
+    let raw_json_data = dir.join("raw.json");
+    fs::write(
+        &raw_json_data,
+        r#"{"dims":{"School":2,"Obs":4},"school":[0,0,1,1],"y":[-5.0,-4.9,5.0,5.1]}"#,
+    )
+    .expect("write raw json");
+    let raw_fit_path = dir.join("raw_fit.numfit");
+    run_cli(&[
+        "sample".to_owned(),
+        model_path.display().to_string(),
+        "--data".to_owned(),
+        raw_json_data.display().to_string(),
+        "--chains".to_owned(),
+        "1".to_owned(),
+        "--warmup".to_owned(),
+        "20".to_owned(),
+        "--draws".to_owned(),
+        "20".to_owned(),
+        "--save-fit".to_owned(),
+        raw_fit_path.display().to_string(),
+    ])
+    .expect("sample raw json");
+    let err_missing_dict = run_cli(&[
+        "predict".to_owned(),
+        raw_fit_path.display().to_string(),
+        "--newdata".to_owned(),
+        pred_b.display().to_string(),
+        "--json".to_owned(),
+    ])
+    .expect_err("predict string labels without training dim_encodings must fail closed");
+    assert!(
+        err_missing_dict.contains("training group dictionary"),
+        "unexpected fail-closed error: {err_missing_dict}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_csv_numeric_looking_labels_and_bool_predictor_train_to_predict() {
+    let dir = temp_dir("p2_regressions");
+
+    // P2 #6: numeric-looking CSV labels ["1", "A"] -> predicting single-row "1" maps to ID 0 (-5), NOT ID 1 (+5)!
+    let schools_path = dir.join("schools.num");
+    fs::write(&schools_path, SCHOOLS_NUM).expect("write schools");
+    let num_lbl_train = dir.join("num_lbl_train.csv");
+    fs::write(
+        &num_lbl_train,
+        "school,y\n1,-5.1\n1,-4.9\n1,-5.0\nA,5.1\nA,4.9\nA,5.0\n",
+    )
+    .expect("write num_lbl_train");
+    let num_lbl_fit = dir.join("num_lbl.numfit");
+    run_cli(&[
+        "sample".to_owned(),
+        schools_path.display().to_string(),
+        "--data".to_owned(),
+        num_lbl_train.display().to_string(),
+        "--chains".to_owned(),
+        "2".to_owned(),
+        "--warmup".to_owned(),
+        "50".to_owned(),
+        "--draws".to_owned(),
+        "50".to_owned(),
+        "--seed".to_owned(),
+        "19".to_owned(),
+        "--save-fit".to_owned(),
+        num_lbl_fit.display().to_string(),
+    ])
+    .expect("sample num_lbl");
+
+    let pred_one = dir.join("pred_one.csv");
+    fs::write(&pred_one, "school\n1\n").expect("write pred_one");
+    let out_one: Value = serde_json::from_str(
+        &run_cli(&[
+            "predict".to_owned(),
+            num_lbl_fit.display().to_string(),
+            "--newdata".to_owned(),
+            pred_one.display().to_string(),
+            "--kind".to_owned(),
+            "epred".to_owned(),
+            "--json".to_owned(),
+        ])
+        .expect("predict numeric label 1"),
+    )
+    .expect("json one");
+    let mean_one = out_one["summaries"][0]["mean"].as_f64().unwrap();
+    assert!(
+        mean_one < -2.0,
+        "expected label \"1\" (ID 0) prediction < -2, got {mean_one}"
+    );
+
+    // P2 #5: End-to-end CSV train -> predict with `bool[Obs]` predictor column!
+    let bool_model = r"
+model bool_reg[Obs](flag: bool[Obs], y: real[Obs]) {
+    b0 ~ normal(0, 5)
+    b1 ~ normal(0, 5)
+    sigma: positive ~ exponential(1)
+    plate i in Obs {
+        observe y[i] ~ normal(select(flag[i], b1, b0), sigma)
+    }
+}
+";
+    let bool_path = dir.join("bool_reg.num");
+    fs::write(&bool_path, bool_model).expect("write bool_reg");
+    let bool_train = dir.join("bool_train.csv");
+    fs::write(
+        &bool_train,
+        "flag,y\nfalse,-4.0\nfalse,-4.1\nfalse,-3.9\ntrue,4.0\ntrue,4.1\ntrue,3.9\n",
+    )
+    .expect("write bool_train");
+    let bool_fit = dir.join("bool.numfit");
+    run_cli(&[
+        "sample".to_owned(),
+        bool_path.display().to_string(),
+        "--data".to_owned(),
+        bool_train.display().to_string(),
+        "--chains".to_owned(),
+        "2".to_owned(),
+        "--warmup".to_owned(),
+        "40".to_owned(),
+        "--draws".to_owned(),
+        "40".to_owned(),
+        "--seed".to_owned(),
+        "23".to_owned(),
+        "--save-fit".to_owned(),
+        bool_fit.display().to_string(),
+    ])
+    .expect("sample bool_reg");
+
+    let bool_pred_csv = dir.join("bool_pred.csv");
+    fs::write(&bool_pred_csv, "flag\ntrue\nfalse\n").expect("write bool_pred");
+    let out_bool: Value = serde_json::from_str(
+        &run_cli(&[
+            "predict".to_owned(),
+            bool_fit.display().to_string(),
+            "--newdata".to_owned(),
+            bool_pred_csv.display().to_string(),
+            "--kind".to_owned(),
+            "epred".to_owned(),
+            "--json".to_owned(),
+        ])
+        .expect("predict bool csv"),
+    )
+    .expect("json bool");
+    assert!(out_bool["summaries"][0]["mean"].as_f64().unwrap() > 1.5);
+    assert!(out_bool["summaries"][1]["mean"].as_f64().unwrap() < -1.5);
+
+    let _ = fs::remove_dir_all(&dir);
+}

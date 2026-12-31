@@ -1339,6 +1339,7 @@ fn prepare_index_column<'a>(
     col: &TabularColumn,
     format: TabularFormat,
     model: &Model,
+    force_categorical: bool,
 ) -> Result<IndexColumnPrepared<'a>, String> {
     let col_name = col.name.clone();
     match &col.data {
@@ -1482,8 +1483,14 @@ fn prepare_index_column<'a>(
                 }
                 raw_cells.push(cell);
             }
-            let parsed_ints: Option<Vec<i64>> =
-                raw_cells.iter().map(|c| c.parse::<i64>().ok()).collect();
+            // If a known training categorical dictionary exists for this dimension (e.g.
+            // trained on `["1", "A"]` where `"1"` -> ID 0), ALWAYS treat delimited text cells
+            // as categorical labels rather than re-inferring them as raw integer group IDs!
+            let parsed_ints: Option<Vec<i64>> = if force_categorical {
+                None
+            } else {
+                raw_cells.iter().map(|c| c.parse::<i64>().ok()).collect()
+            };
             if let Some(ints) = parsed_ints {
                 Ok(IndexColumnPrepared::Integers {
                     var,
@@ -1711,6 +1718,7 @@ fn bind_tabular_core(
         let dim_name = model
             .dim(codomain_dim)
             .map_or_else(|| format!("dim_{}", codomain_dim.0), |d| d.name.clone());
+        let has_known_dict = known_dim_encodings.is_some_and(|m| m.contains_key(&dim_name));
 
         let mut prepared = Vec::with_capacity(vars_for_dim.len());
         let mut first_int_col: Option<String> = None;
@@ -1731,7 +1739,13 @@ fn bind_tabular_core(
             let obs_dim = var.ty.dims[0];
             record_dim(model, &mut dims_out, obs_dim, n_rows, &var.name)?;
 
-            let prep = prepare_index_column(var, &table.columns[col_idx], table.format, model)?;
+            let prep = prepare_index_column(
+                var,
+                &table.columns[col_idx],
+                table.format,
+                model,
+                has_known_dict,
+            )?;
             match &prep {
                 IndexColumnPrepared::Integers { col_name, .. } => {
                     if first_int_col.is_none() {
@@ -1814,6 +1828,18 @@ fn bind_tabular_core(
             // 3. Otherwise, build ONE unified lexicographically sorted dictionary across all
             //    columns targeting `codomain_dim`.
             let known_levels = known_dim_encodings.and_then(|m| m.get(&dim_name));
+
+            // Fail closed during prediction if categorical/string group labels are supplied
+            // without a training dictionary for `dim_name`: otherwise labels would be re-indexed
+            // from 0..K-1 independently of the fitted model's random-effect coordinates!
+            if allow_missing_observed && known_levels.is_none() {
+                return Err(format!(
+                    "cannot encode categorical/string group labels for index dimension `{dim_name}` \
+                     during prediction without a training group dictionary (`dim_encodings` missing \
+                     for `{dim_name}`); fit from tabular data so `dim_encodings` is persisted in \
+                     the `.numfit` artifact, or pass explicit 0-based integer group IDs"
+                ));
+            }
 
             let dictionary: Vec<String> = if let Some(base_levels) = known_levels {
                 let mut dict = base_levels.clone();
@@ -2194,8 +2220,12 @@ pub fn bind_tabular_predict_payload_json(
     .map_err(|e| format!("failed to compile embedded .num model: {e}"))?;
     let table = TabularTable::from_json_str(payload_json)?;
     let col_map = parse_column_map(column_map_json)?;
-    let known = parse_known_encodings(known_dim_encodings_json)?;
-    let known_opt = if known.is_empty() { None } else { Some(&known) };
+    // Merge persisted training `fit.dim_encodings` with any explicit `known_dim_encodings_json`.
+    let mut merged_known = fit.dim_encodings.clone();
+    for (dim_name, levels) in parse_known_encodings(known_dim_encodings_json)? {
+        merged_known.insert(dim_name, levels);
+    }
+    let known_opt = (!merged_known.is_empty()).then_some(&merged_known);
     let res = bind_tabular_to_predict_data(&table, &compiled, Some(&col_map), known_opt)?;
     serde_json::to_string(&res).map_err(|e| e.to_string())
 }
@@ -2391,5 +2421,66 @@ model hier_reg[Group, K, Obs](
             vec!["Adams", "Lincoln", "Zeta"]
         );
         assert_eq!(res.newdata.ints["school"], vec![1, 2]);
+    }
+
+    #[test]
+    fn predict_tabular_fails_closed_without_training_dictionary_for_string_labels() {
+        let model = compile_source(SCHOOLS_MODEL, &ModuleRegistry::new(), Some("schools"))
+            .expect("compile schools");
+        let table = TabularTable {
+            format: TabularFormat::DataFrame,
+            n_rows: 1,
+            columns: vec![TabularColumn {
+                name: "school".to_owned(),
+                data: TabularColumnData::Str(vec![Some("B".to_owned())]),
+            }],
+        };
+        let err = bind_tabular_to_predict_data(&table, &model, None, None)
+            .expect_err("must fail closed without training dim_encodings");
+        assert!(
+            err.contains("training group dictionary") && err.contains("`School`"),
+            "unexpected fail-closed error: {err}"
+        );
+    }
+
+    #[test]
+    fn predict_csv_numeric_looking_label_uses_training_categorical_dictionary() {
+        let model = compile_source(SCHOOLS_MODEL, &ModuleRegistry::new(), Some("schools"))
+            .expect("compile schools");
+        // Trained on CSV with labels ["1", "A"] -> sorted dictionary ["1", "A"] ("1" => 0, "A" => 1).
+        let train_tbl = parse_delimited_table("school,y\n1,-5.0\nA,5.0\n", Some(',')).unwrap();
+        let train_res = bind_tabular_to_model(&train_tbl, &model, None).unwrap();
+        assert_eq!(train_res.dim_encodings["School"], vec!["1", "A"]);
+        assert_eq!(train_res.bound.ints["school"], vec![0, 1]);
+
+        // Predicting on a single-row CSV containing only "1" MUST resolve via the training
+        // dictionary to ID 0 (NOT integer ID 1)!
+        let pred_tbl = parse_delimited_table("school\n1\n", Some(',')).unwrap();
+        let pred_res =
+            bind_tabular_to_predict_data(&pred_tbl, &model, None, Some(&train_res.dim_encodings))
+                .expect("predict numeric-looking csv label");
+        assert_eq!(pred_res.newdata.ints["school"], vec![0]);
+        assert_eq!(pred_res.dims["School"], 2);
+    }
+
+    #[test]
+    fn predict_tabular_supports_boolean_predictors() {
+        let bool_model_src = r"
+model bool_reg[Obs](flag: bool[Obs], y: real[Obs]) {
+    b0 ~ normal(0, 5)
+    b1 ~ normal(0, 5)
+    sigma: positive ~ exponential(1)
+    plate i in Obs {
+        observe y[i] ~ normal(select(flag[i], b1, b0), sigma)
+    }
+}
+";
+        let model = compile_source(bool_model_src, &ModuleRegistry::new(), Some("bool_reg"))
+            .expect("compile bool_reg");
+        let pred_tbl = parse_delimited_table("flag\ntrue\nfalse\n", Some(',')).unwrap();
+        let pred_res = bind_tabular_to_predict_data(&pred_tbl, &model, None, None)
+            .expect("bind bool predict csv");
+        assert_eq!(pred_res.newdata.ints["flag"], vec![1, 0]);
+        assert_eq!(pred_res.dims["Obs"], 2);
     }
 }

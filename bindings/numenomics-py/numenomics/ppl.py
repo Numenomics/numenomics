@@ -732,12 +732,18 @@ class NumFit:
                 f"unsupported NumFit schema_version {version!r} (expected 'numfit/v1')"
             )
         self._payload = payload
+        raw_grp = group_encodings if group_encodings is not None else payload.get("group_encodings")
+        raw_dim = dim_encodings if dim_encodings is not None else payload.get("dim_encodings")
         self._group_encodings: dict[str, list[str]] = (
-            {k: list(v) for k, v in group_encodings.items()} if group_encodings else {}
+            {str(k): list(v) for k, v in raw_grp.items()} if isinstance(raw_grp, dict) else {}
         )
         self._dim_encodings: dict[str, list[str]] = (
-            {k: list(v) for k, v in dim_encodings.items()} if dim_encodings else {}
+            {str(k): list(v) for k, v in raw_dim.items()} if isinstance(raw_dim, dict) else {}
         )
+        if self._group_encodings:
+            self._payload["group_encodings"] = {k: list(v) for k, v in self._group_encodings.items()}
+        if self._dim_encodings:
+            self._payload["dim_encodings"] = {k: list(v) for k, v in self._dim_encodings.items()}
 
     @property
     def group_encodings(self) -> dict[str, list[str]]:
@@ -1454,9 +1460,13 @@ def _attach_tabular_encodings(
     dim_encodings: dict[str, list[str]],
 ) -> NumFit:
     if group_encodings:
-        fit._group_encodings = {k: list(v) for k, v in group_encodings.items()}
+        copied_grp = {k: list(v) for k, v in group_encodings.items()}
+        fit._group_encodings = copied_grp
+        fit._payload["group_encodings"] = {k: list(v) for k, v in copied_grp.items()}
     if dim_encodings:
-        fit._dim_encodings = {k: list(v) for k, v in dim_encodings.items()}
+        copied_dim = {k: list(v) for k, v in dim_encodings.items()}
+        fit._dim_encodings = copied_dim
+        fit._payload["dim_encodings"] = {k: list(v) for k, v in copied_dim.items()}
     return fit
 
 

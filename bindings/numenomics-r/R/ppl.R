@@ -699,11 +699,23 @@ format_num <- function(x) {
 }
 
 .num_attach_tabular_encodings <- function(fit, resolved) {
-  if (!is.null(resolved$group_encodings) && length(resolved$group_encodings) > 0L) {
-    fit$group_encodings <- resolved$group_encodings
+  has_grp <- !is.null(resolved$group_encodings) && length(resolved$group_encodings) > 0L
+  has_dim <- !is.null(resolved$dim_encodings) && length(resolved$dim_encodings) > 0L
+  if (has_grp) {
+    fit$group_encodings <- lapply(resolved$group_encodings, as.character)
   }
-  if (!is.null(resolved$dim_encodings) && length(resolved$dim_encodings) > 0L) {
-    fit$dim_encodings <- resolved$dim_encodings
+  if (has_dim) {
+    fit$dim_encodings <- lapply(resolved$dim_encodings, as.character)
+  }
+  if ((has_grp || has_dim) && !is.null(fit$raw_json) && nzchar(fit$raw_json)) {
+    doc <- jsonlite::fromJSON(fit$raw_json, simplifyVector = FALSE)
+    if (has_grp) {
+      doc$group_encodings <- lapply(fit$group_encodings, as.list)
+    }
+    if (has_dim) {
+      doc$dim_encodings <- lapply(fit$dim_encodings, as.list)
+    }
+    fit$raw_json <- as.character(.num_to_json(doc))
   }
   fit
 }
