@@ -319,9 +319,9 @@ fn broker_v2_non_abstain_4chains_80draws() {
     let mut broker = MockBroker::new(broker_sock);
     let (_tag, _ready) = broker.read_handshake();
 
-    // TAG_CMD_APPROXIMATE_V2: <QQdQII> max_draws, max_evaluations, max_seconds, seed, n_chains, flags
+    // TAG_CMD_APPROXIMATE_V2: <QQdQII> max_draws (total across chains), max_evaluations, max_seconds, seed, n_chains, flags
     let mut cmd = [0u8; 40];
-    cmd[0..8].copy_from_slice(&(80u64).to_le_bytes()); // max_draws (interpreted as draws_per_chain in v2)
+    cmd[0..8].copy_from_slice(&(320u64).to_le_bytes()); // max_draws = 4 * 80 total draws across 4 chains
     cmd[8..16].copy_from_slice(&(8000u64).to_le_bytes()); // max_evaluations
     cmd[16..24].copy_from_slice(&(30.0f64).to_le_bytes()); // max_seconds
     cmd[24..32].copy_from_slice(&(7u64).to_le_bytes()); // seed
@@ -342,6 +342,7 @@ fn broker_v2_non_abstain_4chains_80draws() {
     let flags = u32::from_le_bytes(payload[12..16].try_into().unwrap());
     assert_eq!(n_chains, 4);
     assert_eq!(draws_per_chain, 80);
+    assert!((n_chains as u64) * (draws_per_chain as u64) <= 320);
     assert_eq!(dim, 3);
     assert_ne!(
         flags & APPROX_V2_FLAG_HAS_DIAGNOSTICS_JSON,
@@ -674,7 +675,18 @@ fn broker_and_cli_modes_enforce_unified_arm_dispatch_table() {
             tag, TAG_RESP_APPROX_V2_BIN,
             "compat arm '{compat_arm}' should succeed on broker v2"
         );
-        let draws_bytes = 2 * 20 * 3 * 8;
+        let got_chains = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+        let got_dpc = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+        let got_dim = u32::from_le_bytes(payload[8..12].try_into().unwrap()) as usize;
+        assert_eq!(got_chains, 2);
+        assert_eq!(got_dpc, 10);
+        assert_eq!(got_dim, 3);
+        assert!(
+            got_chains * got_dpc <= 20,
+            "broker v2 total draws {} exceeded max_draws=20",
+            got_chains * got_dpc
+        );
+        let draws_bytes = got_chains * got_dpc * got_dim * 8;
         let diag_off = 16 + draws_bytes;
         let diag_len =
             u32::from_le_bytes(payload[diag_off..diag_off + 4].try_into().unwrap()) as usize;
@@ -743,4 +755,173 @@ fn broker_and_cli_modes_enforce_unified_arm_dispatch_table() {
             );
         }
     }
+}
+
+#[test]
+fn broker_v2_abstains_when_max_draws_below_chain_requirement() {
+    for max_draws in [0u64, 3, 4, 7] {
+        let (broker_sock, worker_sock) = UnixStream::pair().unwrap();
+        clear_cloexec(worker_sock.as_raw_fd());
+        let fd = worker_sock.as_raw_fd();
+        let fd_str = fd.to_string();
+        let mut child = spawn_worker_with_fd(&["--broker-fd", &fd_str, "--dim", "3"], fd);
+        drop(worker_sock);
+
+        let mut broker = MockBroker::new(broker_sock);
+        let (_tag, _ready) = broker.read_handshake();
+
+        let mut cmd = [0u8; 40];
+        cmd[0..8].copy_from_slice(&max_draws.to_le_bytes());
+        cmd[8..16].copy_from_slice(&(8000u64).to_le_bytes());
+        cmd[16..24].copy_from_slice(&(10.0f64).to_le_bytes());
+        cmd[24..32].copy_from_slice(&(42u64).to_le_bytes());
+        cmd[32..36].copy_from_slice(&(4u32).to_le_bytes()); // n_chains = 4
+        send_frame(&mut broker.stream, TAG_CMD_APPROXIMATE_V2, &cmd);
+
+        let (tag, payload) = broker.serve_oracle_until_response();
+        assert_eq!(tag, TAG_RESP_APPROX_V2_BIN);
+        assert_eq!(u32::from_le_bytes(payload[0..4].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(payload[4..8].try_into().unwrap()), 0);
+        let flags = u32::from_le_bytes(payload[12..16].try_into().unwrap());
+        assert_ne!(flags & APPROX_V2_FLAG_ABSTAIN, 0, "max_draws={max_draws}");
+        let reason_len = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
+        let reason = std::str::from_utf8(&payload[20..20 + reason_len]).unwrap();
+        assert!(reason.contains("max_draws"), "{reason}");
+        assert!(
+            !broker.scalar_grad_seen && !broker.batch_grad_seen,
+            "abstention on insufficient max_draws must spend 0 oracle calls"
+        );
+        drop(broker);
+        let status = child.wait().unwrap();
+        assert!(status.success(), "worker failed: {status}");
+    }
+}
+
+#[test]
+fn native_modes_enforce_require_coupled_burnin_abstention() {
+    let exe = env!("CARGO_BIN_EXE_numenomics-worker");
+    let config = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/require_coupled_burnin.json"
+    );
+    let tmp = std::env::temp_dir().join(format!(
+        "worker_native_coupled_burnin_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let num_path = tmp.join("m.num");
+    let stan_path = tmp.join("m.stan");
+    std::fs::write(&num_path, "model m { x ~ normal(0, 1); }\n").unwrap();
+    std::fs::write(
+        &stan_path,
+        "parameters { real x; } model { x ~ std_normal(); }\n",
+    )
+    .unwrap();
+
+    for (flag, model_path, tag) in [
+        ("--num-model", &num_path, "num"),
+        ("--stan-import", &stan_path, "stan"),
+    ] {
+        let out_bin = tmp.join(format!("out_{tag}.bin"));
+        let output = Command::new(exe)
+            .args([
+                flag,
+                model_path.to_str().unwrap(),
+                "--max-draws",
+                "40",
+                "--max-evals",
+                "8000",
+                "--config",
+                config,
+                "--out",
+                out_bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("spawn numenomics-worker");
+        assert!(
+            output.status.success(),
+            "{flag} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let payload = std::fs::read(&out_bin).expect("read abstention payload");
+        assert!(payload.len() >= 20);
+        let flags = u32::from_le_bytes(payload[12..16].try_into().unwrap());
+        assert_ne!(flags & APPROX_V2_FLAG_ABSTAIN, 0, "{flag} must abstain");
+        let reason_len = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
+        let reason = std::str::from_utf8(&payload[20..20 + reason_len]).unwrap();
+        assert!(reason.contains("burn-in"), "{flag}: {reason}");
+
+        let sidecar = std::fs::read_to_string(format!("{}.json", out_bin.display()))
+            .expect("read sidecar json");
+        let diag: serde_json::Value = serde_json::from_str(&sidecar).unwrap();
+        assert_eq!(diag["total_evals"], 0);
+        assert!(diag["coupled"].is_null());
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn worker_rejects_removed_enable_cgtt_true_and_accepts_false() {
+    let exe = env!("CARGO_BIN_EXE_numenomics-worker");
+    let tmp = std::env::temp_dir().join(format!("worker_enable_cgtt_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg_true = tmp.join("cgtt_true.json");
+    let cfg_false = tmp.join("cgtt_false.json");
+    std::fs::write(&cfg_true, r#"{"enable_cgtt": true}"#).unwrap();
+    std::fs::write(&cfg_false, r#"{"enable_cgtt": false}"#).unwrap();
+
+    // `enable_cgtt: true` must fail cleanly on CLI modes.
+    let output = Command::new(exe)
+        .args([
+            "--num-model",
+            "/nonexistent/m.num",
+            "--max-draws",
+            "10",
+            "--config",
+            cfg_true.to_str().unwrap(),
+            "--out",
+            tmp.join("unused.bin").to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn numenomics-worker");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("enable_cgtt") && stderr.contains("v0.10.0"),
+        "unexpected stderr: {stderr}"
+    );
+
+    // `enable_cgtt: false` must be accepted on broker v2.
+    let (broker_sock, worker_sock) = UnixStream::pair().unwrap();
+    clear_cloexec(worker_sock.as_raw_fd());
+    let fd = worker_sock.as_raw_fd();
+    let fd_str = fd.to_string();
+    let mut child = spawn_worker_with_fd(
+        &[
+            "--broker-fd",
+            &fd_str,
+            "--dim",
+            "3",
+            "--config",
+            cfg_false.to_str().unwrap(),
+        ],
+        fd,
+    );
+    drop(worker_sock);
+
+    let mut broker = MockBroker::new(broker_sock);
+    let (_tag, _ready) = broker.read_handshake();
+    let mut cmd = [0u8; 40];
+    cmd[0..8].copy_from_slice(&(20u64).to_le_bytes());
+    cmd[8..16].copy_from_slice(&(6000u64).to_le_bytes());
+    cmd[16..24].copy_from_slice(&(20.0f64).to_le_bytes());
+    cmd[24..32].copy_from_slice(&(11u64).to_le_bytes());
+    cmd[32..36].copy_from_slice(&(2u32).to_le_bytes());
+    send_frame(&mut broker.stream, TAG_CMD_APPROXIMATE_V2, &cmd);
+    let (tag, _payload) = broker.serve_oracle_until_response();
+    assert_eq!(tag, TAG_RESP_APPROX_V2_BIN);
+    drop(broker);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "worker failed: {status}");
+    let _ = std::fs::remove_dir_all(&tmp);
 }

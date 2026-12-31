@@ -31,7 +31,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::FromRawFd;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 #[cfg(unix)]
 use std::sync::{Arc, Mutex};
@@ -98,11 +98,143 @@ struct WorkerConfig {
     warmup_frac: Option<f64>,
     require_coupled_burnin: Option<bool>,
     parallel_chains: Option<bool>,
+    enable_cgtt: Option<bool>,
     force_kernel: Option<CascadeKernel>,
     scalar_gradients: Option<bool>,
 }
 
 const COUPLED_BURNIN_ABSTAIN_REASON: &str = "coupled burn-in not certified for production: Cascade uses different initial states and transitions from the coupled diagnostic";
+
+fn validate_worker_config(cfg: &WorkerConfig) -> Result<(), String> {
+    if cfg.enable_cgtt == Some(true) {
+        return Err(
+            "config field 'enable_cgtt: true' was removed in v0.10.0 along with legacy Cascade v0.5; remove it or set 'enable_cgtt: false'"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Convert broker v2's total `max_draws` budget into per-chain draws such that
+/// `n_chains * draws_per_chain <= max_draws` (matching `apin-broker::protocol::decode_approx_v2_result`).
+fn broker_v2_draws_per_chain(max_draws: u64, n_chains: usize) -> Result<usize, String> {
+    let n_chains = n_chains.max(1);
+    let max_total = usize::try_from(max_draws).unwrap_or(usize::MAX);
+    let per_chain = max_total / n_chains;
+    if per_chain == 0 {
+        return Err(format!(
+            "max_draws ({max_draws}) is smaller than n_chains ({n_chains}); cannot allocate draws across chains"
+        ));
+    }
+    if per_chain < 2 {
+        return Err(format!(
+            "max_draws ({max_draws}) divided across {n_chains} chains yields {per_chain} draw per chain (need at least 2 draws per chain)"
+        ));
+    }
+    Ok(per_chain)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cascade_config(
+    max_evals: u64,
+    max_seconds: Option<f64>,
+    n_chains: usize,
+    draws_per_chain: usize,
+    seed: u64,
+    parallel_chains: bool,
+    parallel_chains_when_compiled: bool,
+    trace: Option<Trace>,
+    cfg_file: &WorkerConfig,
+) -> CascadeConfig {
+    let default_cfg = CascadeConfig::default();
+    let max_schur_colors = env_var_alias(
+        "NUMENOMICS_CASCADE_SCHUR_MAX_COLORS",
+        "NUMENOMICS_V06_SCHUR_MAX_COLORS",
+    )
+    .and_then(|s| s.parse::<usize>().ok())
+    .unwrap_or(default_cfg.max_schur_hvp_colors);
+    CascadeConfig {
+        trace,
+        max_evals: effective_cascade_max_evals(max_evals),
+        max_seconds: max_seconds
+            .and_then(|s| (s > 0.0 && s.is_finite()).then_some((s * 0.96).max(0.05))),
+        n_chains,
+        draws_per_chain,
+        warmup_frac: cfg_file.warmup_frac.unwrap_or(0.30),
+        seed,
+        parallel_chains,
+        parallel_chains_when_compiled,
+        force_kernel: cfg_file.force_kernel,
+        enable_whitebox_peel: env_bool_alias(
+            "NUMENOMICS_CASCADE_PEEL",
+            "NUMENOMICS_V06_PEEL",
+            default_cfg.enable_whitebox_peel,
+        ),
+        enable_whitebox_funnel: env_bool_alias(
+            "NUMENOMICS_CASCADE_FUNNEL",
+            "NUMENOMICS_V06_FUNNEL",
+            default_cfg.enable_whitebox_funnel,
+        ),
+        enable_group_whitening: env_bool_alias(
+            "NUMENOMICS_CASCADE_GROUP_WHITENING",
+            "NUMENOMICS_V06_GROUP_WHITENING",
+            default_cfg.enable_group_whitening,
+        ),
+        enable_sv_transport: env_bool_alias(
+            "NUMENOMICS_CASCADE_SV_TRANSPORT",
+            "NUMENOMICS_V06_SV_TRANSPORT",
+            default_cfg.enable_sv_transport,
+        ),
+        enable_bym2_transport: env_bool_alias(
+            "NUMENOMICS_CASCADE_BYM2_TRANSPORT",
+            "NUMENOMICS_V06_BYM2_TRANSPORT",
+            default_cfg.enable_bym2_transport,
+        ),
+        enable_whitebox_schur: env_bool_alias(
+            "NUMENOMICS_CASCADE_SCHUR",
+            "NUMENOMICS_V06_SCHUR",
+            default_cfg.enable_whitebox_schur,
+        ),
+        max_schur_hvp_colors: max_schur_colors,
+        enable_compiled_density: env_bool_alias(
+            "NUMENOMICS_CASCADE_COMPILED",
+            "NUMENOMICS_V06_COMPILED",
+            default_cfg.enable_compiled_density,
+        ),
+        enable_funnel: env_bool_alias(
+            "NUMENOMICS_CASCADE_BB_FUNNEL",
+            "NUMENOMICS_V06_BB_FUNNEL",
+            default_cfg.enable_funnel,
+        ),
+        enable_symmetry: env_bool_alias(
+            "NUMENOMICS_CASCADE_SYMMETRY",
+            "NUMENOMICS_V06_SYMMETRY",
+            default_cfg.enable_symmetry,
+        ),
+        ..default_cfg
+    }
+}
+
+fn write_v2_abstention_files(
+    out_path: &Path,
+    dim: usize,
+    max_evals: u64,
+    requested_draws_per_chain: usize,
+    reason: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let diag = CascadeDiagnostics {
+        dim,
+        max_evals: effective_cascade_max_evals(max_evals) as u64,
+        requested_draws_per_chain,
+        ..CascadeDiagnostics::default()
+    };
+    let payload = encode_v2_abstain(reason, &diag).map_err(io::Error::other)?;
+    fs::write(out_path, &payload)?;
+    let sidecar = PathBuf::from(format!("{}.json", out_path.display()));
+    let pretty = serde_json::to_string_pretty(&diag)?;
+    fs::write(sidecar, pretty)?;
+    Ok(())
+}
 
 #[cfg(unix)]
 #[derive(Debug)]
@@ -1145,7 +1277,10 @@ fn load_config(path: &Option<PathBuf>) -> Result<WorkerConfig, String> {
         return Ok(WorkerConfig::default());
     };
     let bytes = fs::read(path).map_err(|e| format!("read config {}: {e}", path.display()))?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("parse config {}: {e}", path.display()))
+    let cfg: WorkerConfig = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("parse config {}: {e}", path.display()))?;
+    validate_worker_config(&cfg)?;
+    Ok(cfg)
 }
 
 /// Canonical engine selected by `numenomics-worker`.
@@ -1290,18 +1425,17 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
             let n_chains = cfg.n_chains.unwrap_or(4).max(1);
             let draws_per_chain = (max_draws as usize).div_ceil(n_chains).max(2);
-            let cascade_cfg = CascadeConfig {
-                max_evals: effective_cascade_max_evals(max_evaluations),
-                max_seconds: (max_seconds > 0.0 && max_seconds.is_finite())
-                    .then_some((max_seconds * 0.96).max(0.05)),
+            let cascade_cfg = build_cascade_config(
+                max_evaluations,
+                Some(max_seconds),
                 n_chains,
                 draws_per_chain,
-                warmup_frac: cfg.warmup_frac.unwrap_or(0.30),
                 seed,
-                parallel_chains: false,
-                force_kernel: cfg.force_kernel,
-                ..CascadeConfig::default()
-            };
+                false,
+                false,
+                None,
+                &cfg,
+            );
             let out = numenomics_engine::cascade_core::par::with_serial_execution(|| {
                 run_cascade(oracle.as_ref(), &cascade_cfg)
             });
@@ -1344,7 +1478,22 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 .n_chains
                 .unwrap_or((cmd_n_chains as usize).max(1))
                 .max(1);
-            let draws_per_chain = (max_draws as usize).max(2);
+            let draws_per_chain = match broker_v2_draws_per_chain(max_draws, n_chains) {
+                Ok(per_chain) => per_chain,
+                Err(reason) => {
+                    let diag = CascadeDiagnostics {
+                        dim,
+                        max_evals: effective_cascade_max_evals(max_evaluations) as u64,
+                        requested_draws_per_chain: (usize::try_from(max_draws)
+                            .unwrap_or(usize::MAX))
+                            / n_chains,
+                        ..CascadeDiagnostics::default()
+                    };
+                    let payload = encode_v2_abstain(&reason, &diag).map_err(io::Error::other)?;
+                    oracle.send_result_frame(TAG_RESP_APPROX_V2_BIN, &payload)?;
+                    return Ok(());
+                }
+            };
             if cfg.require_coupled_burnin.unwrap_or(false) {
                 let diag = CascadeDiagnostics {
                     dim,
@@ -1357,18 +1506,17 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 oracle.send_result_frame(TAG_RESP_APPROX_V2_BIN, &payload)?;
                 return Ok(());
             }
-            let cascade_cfg = CascadeConfig {
-                max_evals: effective_cascade_max_evals(max_evaluations),
-                max_seconds: (max_seconds > 0.0 && max_seconds.is_finite())
-                    .then_some((max_seconds * 0.96).max(0.05)),
+            let cascade_cfg = build_cascade_config(
+                max_evaluations,
+                Some(max_seconds),
                 n_chains,
                 draws_per_chain,
-                warmup_frac: cfg.warmup_frac.unwrap_or(0.30),
                 seed,
-                parallel_chains: false,
-                force_kernel: cfg.force_kernel,
-                ..CascadeConfig::default()
-            };
+                false,
+                false,
+                None,
+                &cfg,
+            );
             let out = numenomics_engine::cascade_core::par::with_serial_execution(|| {
                 run_cascade(oracle.as_ref(), &cascade_cfg)
             });
@@ -1568,6 +1716,15 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let cfg_file = load_config(&args.config)?;
     let arm_name = selected_arm(&args, &cfg_file);
     let WorkerEngine::Cascade = resolve_worker_engine(arm_name.as_deref())?;
+    if cfg_file.require_coupled_burnin.unwrap_or(false) {
+        return write_v2_abstention_files(
+            &out_path,
+            0,
+            max_evals,
+            max_draws.max(2),
+            COUPLED_BURNIN_ABSTAIN_REASON,
+        );
+    }
     let seed = args.seed.unwrap_or(0);
     let n_chains = args.n_chains.or(cfg_file.n_chains).unwrap_or(4).max(1);
 
@@ -1598,29 +1755,16 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let target = SyncHvpOracleTarget::new(oracle);
 
     if cfg_file.require_coupled_burnin.unwrap_or(false) {
-        let diag = CascadeDiagnostics {
-            dim: target.dim(),
-            max_evals: effective_cascade_max_evals(max_evals) as u64,
-            requested_draws_per_chain: max_draws.max(2),
-            ..CascadeDiagnostics::default()
-        };
-        let payload =
-            encode_v2_abstain(COUPLED_BURNIN_ABSTAIN_REASON, &diag).map_err(io::Error::other)?;
-        fs::write(&out_path, &payload)?;
-        let sidecar = PathBuf::from(format!("{}.json", out_path.display()));
-        let pretty = serde_json::to_string_pretty(&diag)?;
-        fs::write(sidecar, pretty)?;
-        return Ok(());
+        return write_v2_abstention_files(
+            &out_path,
+            target.dim(),
+            max_evals,
+            max_draws.max(2),
+            COUPLED_BURNIN_ABSTAIN_REASON,
+        );
     }
 
     let model_graph = try_extract_model_graph(&args);
-    let default_cfg = CascadeConfig::default();
-    let max_schur_colors = env_var_alias(
-        "NUMENOMICS_CASCADE_SCHUR_MAX_COLORS",
-        "NUMENOMICS_V06_SCHUR_MAX_COLORS",
-    )
-    .and_then(|s| s.parse::<usize>().ok())
-    .unwrap_or(default_cfg.max_schur_hvp_colors);
     let trace = args
         .trace
         .clone()
@@ -1629,67 +1773,17 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         })
         .map(|dir| TraceDir::create(dir).map(Trace::new))
         .transpose()?;
-    let run_cfg = CascadeConfig {
-        trace,
-        max_evals: effective_cascade_max_evals(max_evals),
-        max_seconds: args
-            .max_seconds
-            .and_then(|s| (s > 0.0 && s.is_finite()).then_some((s * 0.96).max(0.05))),
+    let run_cfg = build_cascade_config(
+        max_evals,
+        args.max_seconds,
         n_chains,
-        draws_per_chain: max_draws.max(2),
-        warmup_frac: cfg_file.warmup_frac.unwrap_or(0.30),
+        max_draws.max(2),
         seed,
         parallel_chains,
-        parallel_chains_when_compiled: par_policy.parallel_chains_when_compiled,
-        force_kernel: cfg_file.force_kernel,
-        enable_whitebox_peel: env_bool_alias(
-            "NUMENOMICS_CASCADE_PEEL",
-            "NUMENOMICS_V06_PEEL",
-            default_cfg.enable_whitebox_peel,
-        ),
-        enable_whitebox_funnel: env_bool_alias(
-            "NUMENOMICS_CASCADE_FUNNEL",
-            "NUMENOMICS_V06_FUNNEL",
-            default_cfg.enable_whitebox_funnel,
-        ),
-        enable_group_whitening: env_bool_alias(
-            "NUMENOMICS_CASCADE_GROUP_WHITENING",
-            "NUMENOMICS_V06_GROUP_WHITENING",
-            default_cfg.enable_group_whitening,
-        ),
-        enable_sv_transport: env_bool_alias(
-            "NUMENOMICS_CASCADE_SV_TRANSPORT",
-            "NUMENOMICS_V06_SV_TRANSPORT",
-            default_cfg.enable_sv_transport,
-        ),
-        enable_bym2_transport: env_bool_alias(
-            "NUMENOMICS_CASCADE_BYM2_TRANSPORT",
-            "NUMENOMICS_V06_BYM2_TRANSPORT",
-            default_cfg.enable_bym2_transport,
-        ),
-        enable_whitebox_schur: env_bool_alias(
-            "NUMENOMICS_CASCADE_SCHUR",
-            "NUMENOMICS_V06_SCHUR",
-            default_cfg.enable_whitebox_schur,
-        ),
-        max_schur_hvp_colors: max_schur_colors,
-        enable_compiled_density: env_bool_alias(
-            "NUMENOMICS_CASCADE_COMPILED",
-            "NUMENOMICS_V06_COMPILED",
-            default_cfg.enable_compiled_density,
-        ),
-        enable_funnel: env_bool_alias(
-            "NUMENOMICS_CASCADE_BB_FUNNEL",
-            "NUMENOMICS_V06_BB_FUNNEL",
-            default_cfg.enable_funnel,
-        ),
-        enable_symmetry: env_bool_alias(
-            "NUMENOMICS_CASCADE_SYMMETRY",
-            "NUMENOMICS_V06_SYMMETRY",
-            default_cfg.enable_symmetry,
-        ),
-        ..default_cfg
-    };
+        par_policy.parallel_chains_when_compiled,
+        trace,
+        &cfg_file,
+    );
     let needs_pool =
         par_policy.needs_cascade_pool(run_cfg.enable_compiled_density, model_graph.is_some());
     let out = if needs_pool && matches!(args.threads, Some(k) if k > 1) {
@@ -1718,6 +1812,15 @@ fn run_native_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let cfg_file = load_config(&args.config)?;
     let arm_name = selected_arm(&args, &cfg_file);
     let WorkerEngine::Cascade = resolve_worker_engine(arm_name.as_deref())?;
+    if cfg_file.require_coupled_burnin.unwrap_or(false) {
+        return write_v2_abstention_files(
+            &out_path,
+            0,
+            max_evals,
+            max_draws.max(2),
+            COUPLED_BURNIN_ABSTAIN_REASON,
+        );
+    }
     let seed = args.seed.unwrap_or(0);
     let n_chains = args.n_chains.or(cfg_file.n_chains).unwrap_or(4).max(1);
     let data_path = args.data.as_deref().map(PathBuf::from);
@@ -1829,8 +1932,10 @@ fn main() {
 mod tests {
     use super::{
         APPROX_V2_FLAG_HAS_DIAGNOSTICS_JSON, APPROX_V2_FLAG_HAS_LOG_WEIGHTS, Args,
-        ParallelChainPolicy, WorkerConfig, WorkerEngine, apply_cpu_affinity, encode_v2_parts,
-        parse_args, parse_cpu_affinity, resolve_bool_alias, resolve_worker_engine, selected_arm,
+        ParallelChainPolicy, WorkerConfig, WorkerEngine, apply_cpu_affinity,
+        broker_v2_draws_per_chain, build_cascade_config, encode_v2_parts, parse_args,
+        parse_cpu_affinity, resolve_bool_alias, resolve_worker_engine, selected_arm,
+        validate_worker_config,
     };
 
     fn reference_encode_v2_parts(
@@ -2059,5 +2164,71 @@ mod tests {
 
         let args_none = Args::default();
         assert_eq!(selected_arm(&args_none, &cfg).as_deref(), Some("v05"));
+    }
+
+    #[test]
+    fn broker_v2_draws_per_chain_enforces_total_budget() {
+        assert_eq!(broker_v2_draws_per_chain(320, 4).unwrap(), 80);
+        assert_eq!(broker_v2_draws_per_chain(20, 2).unwrap(), 10);
+        assert_eq!(broker_v2_draws_per_chain(21, 2).unwrap(), 10);
+        assert_eq!(broker_v2_draws_per_chain(8, 4).unwrap(), 2);
+        // `max_draws < n_chains` -> 0 draws per chain -> clean abstention error.
+        assert!(
+            broker_v2_draws_per_chain(3, 4)
+                .unwrap_err()
+                .contains("smaller than n_chains")
+        );
+        assert!(
+            broker_v2_draws_per_chain(0, 4)
+                .unwrap_err()
+                .contains("smaller than n_chains")
+        );
+        // `max_draws = 4, n_chains = 4` -> 1 draw per chain (< 2) -> abstention instead of overflowing.
+        assert!(
+            broker_v2_draws_per_chain(4, 4)
+                .unwrap_err()
+                .contains("at least 2 draws per chain")
+        );
+        assert!(
+            broker_v2_draws_per_chain(7, 4)
+                .unwrap_err()
+                .contains("at least 2 draws per chain")
+        );
+    }
+
+    #[test]
+    fn validate_worker_config_rejects_enable_cgtt_true_and_accepts_false_or_none() {
+        assert!(validate_worker_config(&WorkerConfig::default()).is_ok());
+        assert!(
+            validate_worker_config(&WorkerConfig {
+                enable_cgtt: Some(false),
+                ..WorkerConfig::default()
+            })
+            .is_ok()
+        );
+        let err = validate_worker_config(&WorkerConfig {
+            enable_cgtt: Some(true),
+            ..WorkerConfig::default()
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("enable_cgtt") && err.contains("v0.10.0"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn build_cascade_config_matches_between_broker_and_bridgestan() {
+        let wf = WorkerConfig {
+            warmup_frac: Some(0.25),
+            ..WorkerConfig::default()
+        };
+        let broker_cfg = build_cascade_config(5000, Some(10.0), 4, 80, 7, false, false, None, &wf);
+        let bs_cfg = build_cascade_config(5000, Some(10.0), 4, 80, 7, false, false, None, &wf);
+        assert_eq!(broker_cfg.max_evals, bs_cfg.max_evals);
+        assert_eq!(broker_cfg.max_seconds, bs_cfg.max_seconds);
+        assert_eq!(broker_cfg.enable_funnel, bs_cfg.enable_funnel);
+        assert_eq!(broker_cfg.enable_symmetry, bs_cfg.enable_symmetry);
+        assert_eq!(broker_cfg.warmup_frac, 0.25);
     }
 }

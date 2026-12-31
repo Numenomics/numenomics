@@ -5123,4 +5123,94 @@ mod tests {
             out.diagnostics.n_max_treedepth
         );
     }
+
+    #[test]
+    fn indefinite_hessian_seeded_zero_basin_uses_spectral_fallback() {
+        let d = 4;
+        // Locally indefinite at x[0] = 0: d^2/dx0^2 (0.25 x0^2 - 0.25 x0^4) = +0.5 > 0,
+        // so the negative Hessian has eigenvalue -0.5 -> direct Cholesky MUST fail and fall back
+        // to `sym_eig` + `eig_rebuild` inside `try_exact_hessian_whitening`.
+        let target = FnTarget::new(
+            d,
+            |x: &[f64]| {
+                let mut lp = 0.25 * x[0] * x[0] - 0.25 * x[0].powi(4);
+                for &xj in &x[1..] {
+                    lp -= 0.5 * xj * xj;
+                }
+                lp
+            },
+            |x: &[f64], g: &mut [f64]| {
+                let mut lp = 0.25 * x[0] * x[0] - 0.25 * x[0].powi(4);
+                g[0] = 0.5 * x[0] - x[0].powi(3);
+                for j in 1..x.len() {
+                    lp -= 0.5 * x[j] * x[j];
+                    g[j] = -x[j];
+                }
+                lp
+            },
+        );
+        // 1. Directly confirm the negative Hessian at x0 = 0 is indefinite (Cholesky fails)
+        //    and that `try_exact_hessian_whitening` recovers a finite SPD factor via `sym_eig`.
+        let budget = EvalBudget::new(20_000);
+        let clock = Stopwatch::start();
+        let cfg = CascadeRunConfig {
+            n_chains: 2,
+            draws_per_chain: 8,
+            seed: 19,
+            parallel_chains: false,
+            force_kernel: Some(CascadeKernel::RowMhmc),
+            ..CascadeRunConfig::default()
+        };
+        let ctx = Ctx {
+            target: &target,
+            cfg: &cfg,
+            budget: &budget,
+            warm_stop: 10_000,
+            warm_deadline: None,
+            deadline: None,
+            clock: &clock,
+        };
+        let x0 = vec![0.0; d];
+        let scale = vec![1.0; d];
+        let guard = ctx.warm_guard(2 * d as u64 + 2);
+        let (_lp0, _g0, mut p_raw) = local_curvature(&guard, &x0, &scale).expect("local curvature");
+        assert!(
+            numenomics_ir::linalg::cholesky_f64(&mut p_raw, d).is_err(),
+            "negative Hessian at x0=0 must be indefinite so spectral fallback is exercised"
+        );
+        let mut diag = CascadeDiagnostics::default();
+        let (center, chol) =
+            try_exact_hessian_whitening(&ctx, &x0, &scale, &mut diag).expect("spectral fallback");
+        assert!(center.iter().all(|v| v.is_finite()));
+        assert!(chol.iter().all(|v| v.is_finite()));
+        assert!(
+            diag.notes
+                .iter()
+                .any(|n| n.contains("row exact hessian cholesky whitening")),
+            "expected whitening note, got {:?}",
+            diag.notes
+        );
+
+        // 2. End-to-end seeded zero-basin `RowMhmc` run succeeds with finite draws.
+        let seeded = vec![DiscoveredBasin {
+            mode: vec![0.0; d],
+            diag_scale: vec![1.0; d],
+            mode_lp: 0.0,
+            elbo: 0.0,
+            weight: 1.0,
+            hit_count: 1,
+            converged: true,
+            local_chol: None,
+        }];
+        let (out, _plan) = run_cascade_with_seeded_basins_and_plan(&target, &cfg, &seeded);
+        assert!(
+            !out.abstained,
+            "indefinite Hessian spectral fallback should produce finite draws: {:?}",
+            out.abstain_reason
+        );
+        assert!(
+            out.chains.iter().flatten().flatten().all(|v| v.is_finite()),
+            "all draws must be finite after spectral fallback"
+        );
+    }
 }
