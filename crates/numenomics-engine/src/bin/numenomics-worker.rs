@@ -37,10 +37,10 @@ use std::process;
 use std::sync::{Arc, Mutex};
 
 use numenomics_engine::cascade::target::{SyncHvpOracleTarget, Target};
-use numenomics_engine::cascade::v05::{
-    CascadeKernel, CascadeRunConfig, CascadeRunOutput, run_cascade as run_cascade_v05,
+use numenomics_engine::cascade::{
+    CascadeConfig, CascadeDiagnostics, CascadeKernel, CascadeOutput, Trace, TraceSink, run_cascade,
+    run_cascade_with_model,
 };
-use numenomics_engine::cascade::{CascadeConfig, Trace, TraceSink, run_cascade_with_model};
 use numenomics_engine::core::oracle::{ExecutionAffinity, LocalOracle};
 use numenomics_engine::ir::ModelGraph;
 use numenomics_engine::native_cascade::{CascadeRegime, NativeCascadeSession, NativeRunConfig};
@@ -98,10 +98,11 @@ struct WorkerConfig {
     warmup_frac: Option<f64>,
     require_coupled_burnin: Option<bool>,
     parallel_chains: Option<bool>,
-    enable_cgtt: Option<bool>,
     force_kernel: Option<CascadeKernel>,
     scalar_gradients: Option<bool>,
 }
+
+const COUPLED_BURNIN_ABSTAIN_REASON: &str = "coupled burn-in not certified for production: Cascade uses different initial states and transitions from the coupled diagnostic";
 
 #[cfg(unix)]
 #[derive(Debug)]
@@ -829,16 +830,24 @@ fn encode_v2_parts(
     Ok(payload)
 }
 
-fn encode_v2_non_abstain(out: &CascadeRunOutput, dim: usize) -> Result<Vec<u8>, String> {
-    let draws = out.flat_draws();
-    encode_v2_parts(
-        out.n_chains(),
-        out.draws_per_chain(),
-        dim,
-        &draws,
-        out.log_weights.as_deref(),
-        &out.diagnostics,
-    )
+fn encode_v2_output(out: &CascadeOutput, dim: usize) -> Result<Vec<u8>, String> {
+    if out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2 {
+        let reason = out
+            .abstain_reason
+            .clone()
+            .unwrap_or_else(|| "cascade abstained".to_string());
+        encode_v2_abstain(&reason, &out.diagnostics)
+    } else {
+        let draws = out.flat_draws();
+        encode_v2_parts(
+            out.n_chains(),
+            out.draws_per_chain(),
+            dim,
+            &draws,
+            out.log_weights.as_deref(),
+            &out.diagnostics,
+        )
+    }
 }
 
 fn encode_v2_abstain(reason: &str, diagnostics: &impl serde::Serialize) -> Result<Vec<u8>, String> {
@@ -1139,12 +1148,22 @@ fn load_config(path: &Option<PathBuf>) -> Result<WorkerConfig, String> {
     serde_json::from_slice(&bytes).map_err(|e| format!("parse config {}: {e}", path.display()))
 }
 
-#[cfg(unix)]
-fn selected_arm(args: &Args, cfg: &WorkerConfig) -> String {
+/// Canonical engine selected by `numenomics-worker`.
+///
+/// Every entry mode (`--broker-fd` v1 & v2, `--bridgestan-so`, and `--num-model`/`--stan-import`)
+/// validates `--arm` / `config.arm` / `NUMENOMICS_CASCADE_ARM` through [`resolve_worker_engine`]
+/// so all worker modes share a single dispatch table and can never diverge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerEngine {
+    /// The single canonical two-layer Cascade engine (`run_cascade` / `run_cascade_with_model`).
+    Cascade,
+}
+
+fn selected_arm(args: &Args, cfg: &WorkerConfig) -> Option<String> {
     args.arm
         .clone()
         .or_else(|| cfg.arm.clone())
-        .unwrap_or_else(|| "cascade".to_string())
+        .or_else(|| env::var("NUMENOMICS_CASCADE_ARM").ok())
 }
 
 fn removed_legacy_arm_error(arm: &str) -> Option<String> {
@@ -1179,10 +1198,26 @@ fn removed_legacy_arm_error(arm: &str) -> Option<String> {
             | "warp"
     ) {
         Some(format!(
-            "legacy arm '{arm}' was removed in v0.8.0; use 'cascade' (default) or 'v05'"
+            "legacy arm '{arm}' was removed in v0.8.0; use 'cascade' (default)"
         ))
     } else {
         None
+    }
+}
+
+fn resolve_worker_engine(arm: Option<&str>) -> Result<WorkerEngine, String> {
+    match arm {
+        None | Some("cascade" | "v08" | "v0.8" | "sota" | "adaptive_walnuts") => {
+            Ok(WorkerEngine::Cascade)
+        }
+        Some(
+            arm @ ("v05" | "cascade_v05" | "v0.5" | "v02" | "cascade_v02" | "v0.2" | "v06"
+            | "cascade_v06" | "v0.6" | "v07" | "v0.7"),
+        ) => Err(format!(
+            "legacy arm '{arm}' was removed in v0.10.0; only the single canonical 'cascade' engine is supported"
+        )),
+        Some(arm) => Err(removed_legacy_arm_error(arm)
+            .unwrap_or_else(|| format!("unknown arm '{arm}'; use 'cascade' (default)"))),
     }
 }
 
@@ -1237,50 +1272,52 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     oracle.send_result_frame(TAG_RESP_ERR, b"expected 32-byte approximate command");
                 return Ok(());
             }
+            let WorkerEngine::Cascade = match resolve_worker_engine(arm.as_deref()) {
+                Ok(engine) => engine,
+                Err(err_msg) => {
+                    oracle.send_result_frame(TAG_RESP_ERR, err_msg.as_bytes())?;
+                    return Ok(());
+                }
+            };
+            if cfg.require_coupled_burnin.unwrap_or(false) {
+                oracle.send_result_frame(TAG_RESP_ERR, COUPLED_BURNIN_ABSTAIN_REASON.as_bytes())?;
+                return Ok(());
+            }
             let max_draws = u64::from_le_bytes(cmd[0..8].try_into().unwrap());
             let max_evaluations = u64::from_le_bytes(cmd[8..16].try_into().unwrap());
             let max_seconds = f64::from_le_bytes(cmd[16..24].try_into().unwrap());
             let seed = u64::from_le_bytes(cmd[24..32].try_into().unwrap());
 
-            if matches!(
-                arm.as_str(),
-                "cascade" | "v05" | "cascade_v05" | "v06" | "cascade_v06" | "v08" | "sota"
-            ) {
-                let n_chains = cfg.n_chains.unwrap_or(4).max(1);
-                let draws_per_chain = (max_draws as usize).div_ceil(n_chains).max(2);
-                let cascade_cfg = CascadeRunConfig {
-                    max_evals: effective_cascade_max_evals(max_evaluations),
-                    max_seconds: (max_seconds > 0.0 && max_seconds.is_finite())
-                        .then_some((max_seconds * 0.96).max(0.05)),
-                    n_chains,
-                    draws_per_chain,
-                    warmup_frac: cfg.warmup_frac.unwrap_or(0.25),
-                    seed,
-                    require_coupled_burnin: cfg.require_coupled_burnin.unwrap_or(false),
-                    parallel_chains: false,
-                    enable_cgtt: cfg.enable_cgtt.unwrap_or(true),
-                    force_kernel: cfg.force_kernel,
-                };
-                let out = run_cascade_v05(oracle.as_ref(), &cascade_cfg);
-                let total = out.n_chains() * out.draws_per_chain();
-                if out.abstained || total < 2 {
-                    let reason = out
-                        .abstain_reason
-                        .clone()
-                        .unwrap_or_else(|| "cascade abstained".to_string());
-                    oracle.send_result_frame(TAG_RESP_ERR, reason.as_bytes())?;
-                    return Ok(());
-                }
-                let flat = out.flat_draws();
-                let payload = encode_approx_v1_flat(&flat, total, dim, max_draws as usize)
-                    .map_err(|e| io::Error::other(e))?;
-                oracle.send_result_frame(TAG_RESP_APPROX_BIN, &payload)?;
+            let n_chains = cfg.n_chains.unwrap_or(4).max(1);
+            let draws_per_chain = (max_draws as usize).div_ceil(n_chains).max(2);
+            let cascade_cfg = CascadeConfig {
+                max_evals: effective_cascade_max_evals(max_evaluations),
+                max_seconds: (max_seconds > 0.0 && max_seconds.is_finite())
+                    .then_some((max_seconds * 0.96).max(0.05)),
+                n_chains,
+                draws_per_chain,
+                warmup_frac: cfg.warmup_frac.unwrap_or(0.30),
+                seed,
+                parallel_chains: false,
+                force_kernel: cfg.force_kernel,
+                ..CascadeConfig::default()
+            };
+            let out = numenomics_engine::cascade_core::par::with_serial_execution(|| {
+                run_cascade(oracle.as_ref(), &cascade_cfg)
+            });
+            let total = out.n_chains() * out.draws_per_chain();
+            if out.abstained || total < 2 {
+                let reason = out
+                    .abstain_reason
+                    .clone()
+                    .unwrap_or_else(|| "cascade abstained".to_string());
+                oracle.send_result_frame(TAG_RESP_ERR, reason.as_bytes())?;
                 return Ok(());
             }
-
-            let err_msg =
-                removed_legacy_arm_error(&arm).unwrap_or_else(|| format!("unknown arm: {arm}"));
-            oracle.send_result_frame(TAG_RESP_ERR, err_msg.as_bytes())?;
+            let flat = out.flat_draws();
+            let payload = encode_approx_v1_flat(&flat, total, dim, max_draws as usize)
+                .map_err(io::Error::other)?;
+            oracle.send_result_frame(TAG_RESP_APPROX_BIN, &payload)?;
             Ok(())
         }
         TAG_CMD_APPROXIMATE_V2 => {
@@ -1289,6 +1326,13 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                     .send_result_frame(TAG_RESP_ERR, b"expected 40-byte approximate v2 command");
                 return Ok(());
             }
+            let WorkerEngine::Cascade = match resolve_worker_engine(arm.as_deref()) {
+                Ok(engine) => engine,
+                Err(err_msg) => {
+                    oracle.send_result_frame(TAG_RESP_ERR, err_msg.as_bytes())?;
+                    return Ok(());
+                }
+            };
             let max_draws = u64::from_le_bytes(cmd[0..8].try_into().unwrap());
             let max_evaluations = u64::from_le_bytes(cmd[8..16].try_into().unwrap());
             let max_seconds = f64::from_le_bytes(cmd[16..24].try_into().unwrap());
@@ -1301,29 +1345,34 @@ fn run_broker_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or((cmd_n_chains as usize).max(1))
                 .max(1);
             let draws_per_chain = (max_draws as usize).max(2);
-            let cascade_cfg = CascadeRunConfig {
+            if cfg.require_coupled_burnin.unwrap_or(false) {
+                let diag = CascadeDiagnostics {
+                    dim,
+                    max_evals: effective_cascade_max_evals(max_evaluations) as u64,
+                    requested_draws_per_chain: draws_per_chain,
+                    ..CascadeDiagnostics::default()
+                };
+                let payload = encode_v2_abstain(COUPLED_BURNIN_ABSTAIN_REASON, &diag)
+                    .map_err(io::Error::other)?;
+                oracle.send_result_frame(TAG_RESP_APPROX_V2_BIN, &payload)?;
+                return Ok(());
+            }
+            let cascade_cfg = CascadeConfig {
                 max_evals: effective_cascade_max_evals(max_evaluations),
                 max_seconds: (max_seconds > 0.0 && max_seconds.is_finite())
                     .then_some((max_seconds * 0.96).max(0.05)),
                 n_chains,
                 draws_per_chain,
-                warmup_frac: cfg.warmup_frac.unwrap_or(0.25),
+                warmup_frac: cfg.warmup_frac.unwrap_or(0.30),
                 seed,
-                require_coupled_burnin: cfg.require_coupled_burnin.unwrap_or(false),
                 parallel_chains: false,
-                enable_cgtt: cfg.enable_cgtt.unwrap_or(true),
                 force_kernel: cfg.force_kernel,
+                ..CascadeConfig::default()
             };
-            let out = run_cascade_v05(oracle.as_ref(), &cascade_cfg);
-            let payload = if out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2 {
-                let reason = out
-                    .abstain_reason
-                    .clone()
-                    .unwrap_or_else(|| "cascade abstained".to_string());
-                encode_v2_abstain(&reason, &out.diagnostics).map_err(|e| io::Error::other(e))?
-            } else {
-                encode_v2_non_abstain(&out, dim).map_err(|e| io::Error::other(e))?
-            };
+            let out = numenomics_engine::cascade_core::par::with_serial_execution(|| {
+                run_cascade(oracle.as_ref(), &cascade_cfg)
+            });
+            let payload = encode_v2_output(&out, dim).map_err(io::Error::other)?;
             oracle.send_result_frame(TAG_RESP_APPROX_V2_BIN, &payload)?;
             Ok(())
         }
@@ -1517,6 +1566,8 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let max_evals = args.max_evals.ok_or("missing --max-evals")?;
     let out_path = args.out.clone().ok_or("missing --out")?;
     let cfg_file = load_config(&args.config)?;
+    let arm_name = selected_arm(&args, &cfg_file);
+    let WorkerEngine::Cascade = resolve_worker_engine(arm_name.as_deref())?;
     let seed = args.seed.unwrap_or(0);
     let n_chains = args.n_chains.or(cfg_file.n_chains).unwrap_or(4).max(1);
 
@@ -1544,200 +1595,129 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         allow_compiled_parallel,
     );
     let parallel_chains = par_policy.parallel_chains;
+    let target = SyncHvpOracleTarget::new(oracle);
 
-    let v05_cfg = CascadeRunConfig {
+    if cfg_file.require_coupled_burnin.unwrap_or(false) {
+        let diag = CascadeDiagnostics {
+            dim: target.dim(),
+            max_evals: effective_cascade_max_evals(max_evals) as u64,
+            requested_draws_per_chain: max_draws.max(2),
+            ..CascadeDiagnostics::default()
+        };
+        let payload =
+            encode_v2_abstain(COUPLED_BURNIN_ABSTAIN_REASON, &diag).map_err(io::Error::other)?;
+        fs::write(&out_path, &payload)?;
+        let sidecar = PathBuf::from(format!("{}.json", out_path.display()));
+        let pretty = serde_json::to_string_pretty(&diag)?;
+        fs::write(sidecar, pretty)?;
+        return Ok(());
+    }
+
+    let model_graph = try_extract_model_graph(&args);
+    let default_cfg = CascadeConfig::default();
+    let max_schur_colors = env_var_alias(
+        "NUMENOMICS_CASCADE_SCHUR_MAX_COLORS",
+        "NUMENOMICS_V06_SCHUR_MAX_COLORS",
+    )
+    .and_then(|s| s.parse::<usize>().ok())
+    .unwrap_or(default_cfg.max_schur_hvp_colors);
+    let trace = args
+        .trace
+        .clone()
+        .or_else(|| {
+            env_os_alias("NUMENOMICS_CASCADE_TRACE", "NUMENOMICS_V06_TRACE").map(PathBuf::from)
+        })
+        .map(|dir| TraceDir::create(dir).map(Trace::new))
+        .transpose()?;
+    let run_cfg = CascadeConfig {
+        trace,
         max_evals: effective_cascade_max_evals(max_evals),
         max_seconds: args
             .max_seconds
             .and_then(|s| (s > 0.0 && s.is_finite()).then_some((s * 0.96).max(0.05))),
         n_chains,
         draws_per_chain: max_draws.max(2),
-        warmup_frac: cfg_file.warmup_frac.unwrap_or(0.25),
+        warmup_frac: cfg_file.warmup_frac.unwrap_or(0.30),
         seed,
-        require_coupled_burnin: cfg_file.require_coupled_burnin.unwrap_or(false),
         parallel_chains,
-        enable_cgtt: cfg_file.enable_cgtt.unwrap_or(true),
+        parallel_chains_when_compiled: par_policy.parallel_chains_when_compiled,
         force_kernel: cfg_file.force_kernel,
+        enable_whitebox_peel: env_bool_alias(
+            "NUMENOMICS_CASCADE_PEEL",
+            "NUMENOMICS_V06_PEEL",
+            default_cfg.enable_whitebox_peel,
+        ),
+        enable_whitebox_funnel: env_bool_alias(
+            "NUMENOMICS_CASCADE_FUNNEL",
+            "NUMENOMICS_V06_FUNNEL",
+            default_cfg.enable_whitebox_funnel,
+        ),
+        enable_group_whitening: env_bool_alias(
+            "NUMENOMICS_CASCADE_GROUP_WHITENING",
+            "NUMENOMICS_V06_GROUP_WHITENING",
+            default_cfg.enable_group_whitening,
+        ),
+        enable_sv_transport: env_bool_alias(
+            "NUMENOMICS_CASCADE_SV_TRANSPORT",
+            "NUMENOMICS_V06_SV_TRANSPORT",
+            default_cfg.enable_sv_transport,
+        ),
+        enable_bym2_transport: env_bool_alias(
+            "NUMENOMICS_CASCADE_BYM2_TRANSPORT",
+            "NUMENOMICS_V06_BYM2_TRANSPORT",
+            default_cfg.enable_bym2_transport,
+        ),
+        enable_whitebox_schur: env_bool_alias(
+            "NUMENOMICS_CASCADE_SCHUR",
+            "NUMENOMICS_V06_SCHUR",
+            default_cfg.enable_whitebox_schur,
+        ),
+        max_schur_hvp_colors: max_schur_colors,
+        enable_compiled_density: env_bool_alias(
+            "NUMENOMICS_CASCADE_COMPILED",
+            "NUMENOMICS_V06_COMPILED",
+            default_cfg.enable_compiled_density,
+        ),
+        enable_funnel: env_bool_alias(
+            "NUMENOMICS_CASCADE_BB_FUNNEL",
+            "NUMENOMICS_V06_BB_FUNNEL",
+            default_cfg.enable_funnel,
+        ),
+        enable_symmetry: env_bool_alias(
+            "NUMENOMICS_CASCADE_SYMMETRY",
+            "NUMENOMICS_V06_SYMMETRY",
+            default_cfg.enable_symmetry,
+        ),
+        ..default_cfg
     };
-
-    let target = SyncHvpOracleTarget::new(oracle);
-    let arm_name = args
-        .arm
-        .clone()
-        .or_else(|| cfg_file.arm.clone())
-        .or_else(|| env::var("NUMENOMICS_CASCADE_ARM").ok());
-    if let Some(arm) = arm_name.as_deref()
-        && let Some(msg) = removed_legacy_arm_error(arm)
-    {
-        return Err(msg.into());
-    }
-    let use_v05 = matches!(arm_name.as_deref(), Some("v05" | "cascade_v05" | "v0.5"));
-    let use_default_cascade = !use_v05
-        && matches!(
-            arm_name.as_deref(),
-            None | Some(
-                "cascade"
-                    | "adaptive_walnuts"
-                    | "v08"
-                    | "v0.8"
-                    | "v07"
-                    | "v0.7"
-                    | "v06"
-                    | "cascade_v06"
-                    | "v0.6"
-            )
-        );
-
-    if use_default_cascade {
-        let model_graph = try_extract_model_graph(&args);
-        let default_cfg = CascadeConfig::default();
-        let max_schur_colors = env_var_alias(
-            "NUMENOMICS_CASCADE_SCHUR_MAX_COLORS",
-            "NUMENOMICS_V06_SCHUR_MAX_COLORS",
-        )
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(default_cfg.max_schur_hvp_colors);
-        let trace = args
-            .trace
-            .clone()
-            .or_else(|| {
-                env_os_alias("NUMENOMICS_CASCADE_TRACE", "NUMENOMICS_V06_TRACE").map(PathBuf::from)
-            })
-            .map(|dir| TraceDir::create(dir).map(Trace::new))
-            .transpose()?;
-        let run_cfg = CascadeConfig {
-            trace,
-            max_evals: effective_cascade_max_evals(max_evals),
-            max_seconds: args
-                .max_seconds
-                .and_then(|s| (s > 0.0 && s.is_finite()).then_some((s * 0.96).max(0.05))),
-            n_chains,
-            draws_per_chain: max_draws.max(2),
-            warmup_frac: cfg_file.warmup_frac.unwrap_or(0.30),
-            seed,
-            parallel_chains,
-            parallel_chains_when_compiled: par_policy.parallel_chains_when_compiled,
-            enable_whitebox_peel: env_bool_alias(
-                "NUMENOMICS_CASCADE_PEEL",
-                "NUMENOMICS_V06_PEEL",
-                default_cfg.enable_whitebox_peel,
-            ),
-            enable_whitebox_funnel: env_bool_alias(
-                "NUMENOMICS_CASCADE_FUNNEL",
-                "NUMENOMICS_V06_FUNNEL",
-                default_cfg.enable_whitebox_funnel,
-            ),
-            enable_group_whitening: env_bool_alias(
-                "NUMENOMICS_CASCADE_GROUP_WHITENING",
-                "NUMENOMICS_V06_GROUP_WHITENING",
-                default_cfg.enable_group_whitening,
-            ),
-            enable_sv_transport: env_bool_alias(
-                "NUMENOMICS_CASCADE_SV_TRANSPORT",
-                "NUMENOMICS_V06_SV_TRANSPORT",
-                default_cfg.enable_sv_transport,
-            ),
-            enable_bym2_transport: env_bool_alias(
-                "NUMENOMICS_CASCADE_BYM2_TRANSPORT",
-                "NUMENOMICS_V06_BYM2_TRANSPORT",
-                default_cfg.enable_bym2_transport,
-            ),
-            enable_whitebox_schur: env_bool_alias(
-                "NUMENOMICS_CASCADE_SCHUR",
-                "NUMENOMICS_V06_SCHUR",
-                default_cfg.enable_whitebox_schur,
-            ),
-            max_schur_hvp_colors: max_schur_colors,
-            enable_compiled_density: env_bool_alias(
-                "NUMENOMICS_CASCADE_COMPILED",
-                "NUMENOMICS_V06_COMPILED",
-                default_cfg.enable_compiled_density,
-            ),
-            enable_funnel: env_bool_alias(
-                "NUMENOMICS_CASCADE_BB_FUNNEL",
-                "NUMENOMICS_V06_BB_FUNNEL",
-                default_cfg.enable_funnel,
-            ),
-            enable_symmetry: env_bool_alias(
-                "NUMENOMICS_CASCADE_SYMMETRY",
-                "NUMENOMICS_V06_SYMMETRY",
-                default_cfg.enable_symmetry,
-            ),
-            ..default_cfg
-        };
-        let needs_pool =
-            par_policy.needs_cascade_pool(run_cfg.enable_compiled_density, model_graph.is_some());
-        let out = if needs_pool && matches!(args.threads, Some(k) if k > 1) {
-            let k = args.threads.unwrap();
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(k).build()?;
-            pool.install(|| run_cascade_with_model(&target, model_graph.as_ref(), &run_cfg))
-        } else if !needs_pool {
-            numenomics_engine::cascade_core::par::with_serial_execution(|| {
-                run_cascade_with_model(&target, model_graph.as_ref(), &run_cfg)
-            })
-        } else {
-            run_cascade_with_model(&target, model_graph.as_ref(), &run_cfg)
-        };
-        let payload = if out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2 {
-            let reason = out
-                .abstain_reason
-                .clone()
-                .unwrap_or_else(|| "cascade abstained".to_string());
-            encode_v2_abstain(&reason, &out.diagnostics).map_err(io::Error::other)?
-        } else {
-            let dim = target.dim();
-            let draws = out.flat_draws();
-            encode_v2_parts(
-                out.n_chains(),
-                out.draws_per_chain(),
-                dim,
-                &draws,
-                out.log_weights.as_deref(),
-                &out.diagnostics,
-            )
-            .map_err(io::Error::other)?
-        };
-        fs::write(&out_path, &payload)?;
-        let sidecar = PathBuf::from(format!("{}.json", out_path.display()));
-        let pretty = serde_json::to_string_pretty(&out.diagnostics)?;
-        fs::write(sidecar, pretty)?;
-        return Ok(());
-    }
-
-    let out = if parallel_chains && matches!(args.threads, Some(k) if k > 1) {
+    let needs_pool =
+        par_policy.needs_cascade_pool(run_cfg.enable_compiled_density, model_graph.is_some());
+    let out = if needs_pool && matches!(args.threads, Some(k) if k > 1) {
         let k = args.threads.unwrap();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(k).build()?;
-        pool.install(|| run_cascade_v05(&target, &v05_cfg))
-    } else if !parallel_chains {
+        pool.install(|| run_cascade_with_model(&target, model_graph.as_ref(), &run_cfg))
+    } else if !needs_pool {
         numenomics_engine::cascade_core::par::with_serial_execution(|| {
-            run_cascade_v05(&target, &v05_cfg)
+            run_cascade_with_model(&target, model_graph.as_ref(), &run_cfg)
         })
     } else {
-        run_cascade_v05(&target, &v05_cfg)
+        run_cascade_with_model(&target, model_graph.as_ref(), &run_cfg)
     };
-
-    let payload = if out.abstained || out.n_chains() == 0 || out.draws_per_chain() < 2 {
-        let reason = out
-            .abstain_reason
-            .clone()
-            .unwrap_or_else(|| "cascade abstained".to_string());
-        encode_v2_abstain(&reason, &out.diagnostics).map_err(|e| io::Error::other(e))?
-    } else {
-        let dim = target.dim();
-        encode_v2_non_abstain(&out, dim).map_err(|e| io::Error::other(e))?
-    };
-
+    let payload = encode_v2_output(&out, target.dim()).map_err(io::Error::other)?;
     fs::write(&out_path, &payload)?;
     let sidecar = PathBuf::from(format!("{}.json", out_path.display()));
     let pretty = serde_json::to_string_pretty(&out.diagnostics)?;
     fs::write(sidecar, pretty)?;
     Ok(())
 }
+
 fn run_native_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let max_draws = args.max_draws.ok_or("missing --max-draws")? as usize;
     let max_evals = args.max_evals.unwrap_or(0);
     let out_path = args.out.clone().ok_or("missing --out")?;
     let cfg_file = load_config(&args.config)?;
+    let arm_name = selected_arm(&args, &cfg_file);
+    let WorkerEngine::Cascade = resolve_worker_engine(arm_name.as_deref())?;
     let seed = args.seed.unwrap_or(0);
     let n_chains = args.n_chains.or(cfg_file.n_chains).unwrap_or(4).max(1);
     let data_path = args.data.as_deref().map(PathBuf::from);
@@ -1783,7 +1763,7 @@ fn run_native_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         threads: args.threads,
         parallel_chains: cfg_file.parallel_chains,
         with_evidence: args.with_evidence,
-        force_kernel: None,
+        force_kernel: cfg_file.force_kernel,
     };
 
     let res = session.run_flat(&run_cfg).map_err(io::Error::other)?;
@@ -1848,8 +1828,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        APPROX_V2_FLAG_HAS_DIAGNOSTICS_JSON, APPROX_V2_FLAG_HAS_LOG_WEIGHTS, ParallelChainPolicy,
-        apply_cpu_affinity, encode_v2_parts, parse_args, parse_cpu_affinity, resolve_bool_alias,
+        APPROX_V2_FLAG_HAS_DIAGNOSTICS_JSON, APPROX_V2_FLAG_HAS_LOG_WEIGHTS, Args,
+        ParallelChainPolicy, WorkerConfig, WorkerEngine, apply_cpu_affinity, encode_v2_parts,
+        parse_args, parse_cpu_affinity, resolve_bool_alias, resolve_worker_engine, selected_arm,
     };
 
     fn reference_encode_v2_parts(
@@ -2007,5 +1988,76 @@ mod tests {
         assert!(resolve_bool_alias(Some("invalid"), Some("true"), false));
         assert!(!resolve_bool_alias(None, None, false));
         assert!(resolve_bool_alias(None, None, true));
+    }
+
+    #[test]
+    fn arm_dispatch_table_accepts_canonical_and_compat_arms_and_rejects_removed_versions() {
+        for accepted in [
+            None,
+            Some("cascade"),
+            Some("v08"),
+            Some("v0.8"),
+            Some("sota"),
+            Some("adaptive_walnuts"),
+        ] {
+            assert_eq!(
+                resolve_worker_engine(accepted),
+                Ok(WorkerEngine::Cascade),
+                "expected arm {accepted:?} to dispatch to canonical Cascade"
+            );
+        }
+
+        for removed_v010 in [
+            "v05",
+            "cascade_v05",
+            "v0.5",
+            "v02",
+            "cascade_v02",
+            "v0.2",
+            "v06",
+            "cascade_v06",
+            "v0.6",
+            "v07",
+            "v0.7",
+        ] {
+            let err = resolve_worker_engine(Some(removed_v010))
+                .expect_err(&format!("legacy arm '{removed_v010}' must be rejected"));
+            assert!(
+                err.contains("removed in v0.10.0") && err.contains("cascade"),
+                "unexpected error for '{removed_v010}': {err}"
+            );
+        }
+
+        for removed_v08 in ["v03", "pooled", "refresh", "warp"] {
+            let err = resolve_worker_engine(Some(removed_v08))
+                .expect_err(&format!("legacy arm '{removed_v08}' must be rejected"));
+            assert!(
+                err.contains("removed in v0.8.0") && !err.contains("v05"),
+                "unexpected error for '{removed_v08}': {err}"
+            );
+        }
+
+        let unknown = resolve_worker_engine(Some("mystery_engine"))
+            .expect_err("unknown arm must be rejected");
+        assert!(
+            unknown.contains("unknown arm"),
+            "unexpected unknown-arm error: {unknown}"
+        );
+    }
+
+    #[test]
+    fn selected_arm_prefers_cli_flag_over_config() {
+        let args = Args {
+            arm: Some("v08".to_string()),
+            ..Args::default()
+        };
+        let cfg = WorkerConfig {
+            arm: Some("v05".to_string()),
+            ..WorkerConfig::default()
+        };
+        assert_eq!(selected_arm(&args, &cfg).as_deref(), Some("v08"));
+
+        let args_none = Args::default();
+        assert_eq!(selected_arm(&args_none, &cfg).as_deref(), Some("v05"));
     }
 }

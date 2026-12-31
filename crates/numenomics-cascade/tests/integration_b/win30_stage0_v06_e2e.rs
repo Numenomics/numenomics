@@ -10,7 +10,7 @@
 
 use std::time::Instant;
 
-use numenomics_cascade::cascade::engine::{V06RunConfig, run_cascade_v06_with_model};
+use numenomics_cascade::cascade::engine::{CascadeConfig, run_cascade_with_model};
 use numenomics_cascade::target::Target;
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::rng::{PhaseDomain, Substream};
@@ -404,14 +404,14 @@ fn assert_stage0_model_parity(name: &str, graph: &FactorGraph, expected_fp: &str
     let target = FactorGraphTarget {
         graph: graph.clone(),
     };
-    let cfg_stage0 = V06RunConfig {
+    let cfg_stage0 = CascadeConfig {
         n_chains: 4,
         draws_per_chain: 200,
         seed: 42,
         parallel_chains: true,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out_stage0 = run_cascade_v06_with_model(&target, Some(&mg), &cfg_stage0);
+    let out_stage0 = run_cascade_with_model(&target, Some(&mg), &cfg_stage0);
     assert!(
         !out_stage0.abstained,
         "{name}: Stage-0 abstained: {:?}",
@@ -448,11 +448,11 @@ fn assert_stage0_model_parity(name: &str, graph: &FactorGraph, expected_fp: &str
     );
 
     // Compare posterior mean/sd against uncollapsed v06 baseline (`enable_whitebox_schur = false`).
-    let cfg_base = V06RunConfig {
+    let cfg_base = CascadeConfig {
         enable_whitebox_schur: false,
         ..cfg_stage0
     };
-    let out_base = run_cascade_v06_with_model(&target, Some(&mg), &cfg_base);
+    let out_base = run_cascade_with_model(&target, Some(&mg), &cfg_base);
     assert!(!out_base.abstained, "{name}: baseline abstained");
     assert!(!has_stage0_note(&out_base.diagnostics.notes));
 
@@ -701,14 +701,14 @@ fn stage0_v06_e2e_parity_pilots() {
     let target = FactorGraphTarget {
         graph: graph.clone(),
     };
-    let cfg_stage0 = V06RunConfig {
+    let cfg_stage0 = CascadeConfig {
         n_chains: 4,
         draws_per_chain: 120,
         seed: 42,
         parallel_chains: true,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out_stage0 = run_cascade_v06_with_model(&target, Some(&mg), &cfg_stage0);
+    let out_stage0 = run_cascade_with_model(&target, Some(&mg), &cfg_stage0);
     assert!(
         !out_stage0.abstained,
         "pilots: Stage-0 abstained: {:?}",
@@ -752,13 +752,13 @@ fn stage0_v06_e2e_parity_pilots() {
     }
 
     // Confirm `enable_whitebox_schur = false` cleanly disables Stage-0 collapse on pilots.
-    let cfg_base = V06RunConfig {
+    let cfg_base = CascadeConfig {
         n_chains: 2,
         draws_per_chain: 40,
         enable_whitebox_schur: false,
         ..cfg_stage0
     };
-    let out_base = run_cascade_v06_with_model(&target, Some(&mg), &cfg_base);
+    let out_base = run_cascade_with_model(&target, Some(&mg), &cfg_base);
     assert!(!out_base.abstained, "pilots: baseline abstained");
     assert!(!has_stage0_note(&out_base.diagnostics.notes));
 }
@@ -768,14 +768,14 @@ fn non_collapsible_logistic_and_funnel_bypass_stage0_cleanly() {
     let graph = build_logistic_regression(24, 5, 202);
     let mg = ModelGraph::from_factor_graph("test", graph.clone());
     let target = FactorGraphTarget { graph };
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 4,
         draws_per_chain: 120,
         seed: 7,
         parallel_chains: true,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06_with_model(&target, Some(&mg), &cfg);
+    let out = run_cascade_with_model(&target, Some(&mg), &cfg);
     assert!(!out.abstained);
     assert_eq!(out.diagnostics.whitebox_schur_eliminated, 0);
     assert!(!has_stage0_note(&out.diagnostics.notes));
@@ -787,7 +787,7 @@ fn non_collapsible_logistic_and_funnel_bypass_stage0_cleanly() {
     let funnel = build_neals_funnel(3);
     let mg_f = ModelGraph::from_factor_graph("test", funnel.clone());
     let target_f = FactorGraphTarget { graph: funnel };
-    let out_f = run_cascade_v06_with_model(&target_f, Some(&mg_f), &cfg);
+    let out_f = run_cascade_with_model(&target_f, Some(&mg_f), &cfg);
     assert!(!out_f.abstained);
     assert!(!has_stage0_note(&out_f.diagnostics.notes));
 }
@@ -797,19 +797,19 @@ fn stage0_serial_vs_parallel_backsample_bit_identical() {
     let graph = build_accel_gp(24, 6, 303);
     let mg = ModelGraph::from_factor_graph("test", graph.clone());
     let target = FactorGraphTarget { graph };
-    let cfg_serial = V06RunConfig {
+    let cfg_serial = CascadeConfig {
         n_chains: 2,
         draws_per_chain: 60,
         seed: 99,
         parallel_chains: false,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let cfg_par = V06RunConfig {
+    let cfg_par = CascadeConfig {
         parallel_chains: true,
         ..cfg_serial.clone()
     };
-    let out_serial = run_cascade_v06_with_model(&target, Some(&mg), &cfg_serial);
-    let out_par = run_cascade_v06_with_model(&target, Some(&mg), &cfg_par);
+    let out_serial = run_cascade_with_model(&target, Some(&mg), &cfg_serial);
+    let out_par = run_cascade_with_model(&target, Some(&mg), &cfg_par);
     assert!(has_stage0_note(&out_serial.diagnostics.notes));
     assert!(has_stage0_note(&out_par.diagnostics.notes));
     assert_eq!(out_serial.chains.len(), out_par.chains.len());
@@ -835,14 +835,14 @@ fn stage0_kill_switch_env_var_disables_collapse() {
         let graph = build_accel_gp(24, 6, 404);
         let mg = ModelGraph::from_factor_graph("test", graph.clone());
         let target = FactorGraphTarget { graph };
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 40,
             seed: 12,
             parallel_chains: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06_with_model(&target, Some(&mg), &cfg);
+        let out = run_cascade_with_model(&target, Some(&mg), &cfg);
         assert!(!out.abstained);
         assert!(
             !has_stage0_note(&out.diagnostics.notes),
@@ -934,26 +934,26 @@ fn bench_win30_release_suite() {
     for (name, graph) in &models {
         let mg = ModelGraph::from_factor_graph("bench", graph.clone());
         let target = ReverseAdOracle::from_graph(graph);
-        let cfg_after = V06RunConfig {
+        let cfg_after = CascadeConfig {
             n_chains: 4,
             draws_per_chain: 500,
             seed: 42,
             parallel_chains: true,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let cfg_before = V06RunConfig {
+        let cfg_before = CascadeConfig {
             enable_whitebox_schur: false,
             ..cfg_after.clone()
         };
 
         let t_b = Instant::now();
-        let out_b = run_cascade_v06_with_model(&target, Some(&mg), &cfg_before);
+        let out_b = run_cascade_with_model(&target, Some(&mg), &cfg_before);
         let wall_b = t_b.elapsed().as_secs_f64() * 1e3;
         let (ess_b, rhat_b) = min_bulk_ess_and_max_rhat(&out_b.chains);
         let rate_b = ess_b / (wall_b * 1e-3);
 
         let t_a = Instant::now();
-        let out_a = run_cascade_v06_with_model(&target, Some(&mg), &cfg_after);
+        let out_a = run_cascade_with_model(&target, Some(&mg), &cfg_after);
         let wall_a = t_a.elapsed().as_secs_f64() * 1e3;
         let (ess_a, rhat_a) = min_bulk_ess_and_max_rhat(&out_a.chains);
         let rate_a = ess_a / (wall_a * 1e-3);
@@ -1153,14 +1153,14 @@ fn p0_3_stage0_declines_separate_source_density_with_inconsistent_graph() {
     let target = FactorGraphTarget {
         graph: good_graph.clone(),
     };
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 2,
         draws_per_chain: 40,
         seed: 42,
         parallel_chains: false,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06_with_model(&target, Some(&mg), &cfg);
+    let out = run_cascade_with_model(&target, Some(&mg), &cfg);
     assert!(
         !out.abstained,
         "fallback should succeed: {:?}",
@@ -1270,7 +1270,7 @@ fn strict_certified_lift_withholds_inconsistent_graph_transforms_and_samples_cle
     let target = FactorGraphTarget {
         graph: good_graph.clone(),
     };
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 2,
         draws_per_chain: 40,
         seed: 42,
@@ -1278,9 +1278,9 @@ fn strict_certified_lift_withholds_inconsistent_graph_transforms_and_samples_cle
         require_certified_lift: true,
         enable_whitebox_funnel: true,
         enable_whitebox_schur: true,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06_with_model(&target, Some(&mg), &cfg);
+    let out = run_cascade_with_model(&target, Some(&mg), &cfg);
     assert!(
         !out.abstained,
         "inconsistent graph under require_certified_lift must still sample cleanly: {:?}",
@@ -1324,14 +1324,14 @@ fn p0_3_stage0_huge_1e8_constant_offset_parity() {
         graph: graph.clone(),
         offset: 1.0e8,
     };
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 2,
         draws_per_chain: 40,
         seed: 55,
         parallel_chains: false,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
-    let out = run_cascade_v06_with_model(&target, Some(&mg), &cfg);
+    let out = run_cascade_with_model(&target, Some(&mg), &cfg);
     assert!(
         !out.abstained,
         "exact 1e8 constant offset should still succeed: {:?}",
@@ -1355,15 +1355,15 @@ fn p1_7_stage0_finite_eval_budget_strictly_respected() {
     // Test tight finite `max_evals` caps (including caps too small for Stage-0 reduced core to
     // finish, which trigger Stage-0 decline + fallback or clean abstention).
     for cap in [120usize, 180, 260, 450, 900] {
-        let cfg = V06RunConfig {
+        let cfg = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 40,
             max_evals: cap,
             seed: 42,
             parallel_chains: false,
-            ..V06RunConfig::default()
+            ..CascadeConfig::default()
         };
-        let out = run_cascade_v06_with_model(&target, Some(&mg), &cfg);
+        let out = run_cascade_with_model(&target, Some(&mg), &cfg);
         assert!(
             out.diagnostics.total_evals <= cap as u64,
             "cap={cap}: total_evals={} exceeded finite budget!",
@@ -1377,16 +1377,16 @@ fn p1_8_stage0_respects_wall_clock_deadline() {
     let graph = build_accel_gp(24, 6, 904);
     let mg = ModelGraph::from_factor_graph("test", graph.clone());
     let target = FactorGraphTarget { graph };
-    let cfg = V06RunConfig {
+    let cfg = CascadeConfig {
         n_chains: 2,
         draws_per_chain: 60,
         max_seconds: Some(1.0e-9),
         seed: 42,
         parallel_chains: false,
-        ..V06RunConfig::default()
+        ..CascadeConfig::default()
     };
     let t0 = Instant::now();
-    let out = run_cascade_v06_with_model(&target, Some(&mg), &cfg);
+    let out = run_cascade_with_model(&target, Some(&mg), &cfg);
     let elapsed = t0.elapsed().as_secs_f64();
     assert!(
         elapsed < 2.0,

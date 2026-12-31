@@ -374,7 +374,12 @@ fn broker_v2_non_abstain_4chains_80draws() {
     let diag_json = std::str::from_utf8(&payload[diag_len_off + 4..]).expect("diagnostics utf8");
     let diag: serde_json::Value = serde_json::from_str(diag_json).expect("diagnostics json");
     assert_eq!(
-        diag["cgtt_declined_at_stage0"],
+        diag["cascade_version"],
+        serde_json::json!("0.8.0"),
+        "broker v2 must dispatch to canonical Cascade; diag: {diag_json}"
+    );
+    assert_eq!(
+        diag["constant_hessian"],
         serde_json::json!(true),
         "diag: {diag_json}"
     );
@@ -591,4 +596,151 @@ fn broker_budget_exhausted_triggers_clean_error_frame() {
     drop(broker);
     let status = child.wait().unwrap();
     assert!(!status.success());
+}
+
+#[test]
+fn broker_and_cli_modes_enforce_unified_arm_dispatch_table() {
+    // 1. Removed v0.10.0 legacy arms MUST be rejected identically on BOTH broker v1 and broker v2.
+    for version in [TAG_CMD_APPROXIMATE, TAG_CMD_APPROXIMATE_V2] {
+        for removed_arm in ["v05", "cascade_v05", "v0.5", "v02", "v06"] {
+            let (broker_sock, worker_sock) = UnixStream::pair().unwrap();
+            clear_cloexec(worker_sock.as_raw_fd());
+            let fd = worker_sock.as_raw_fd();
+            let fd_str = fd.to_string();
+            let mut child = spawn_worker_with_fd(
+                &["--broker-fd", &fd_str, "--dim", "3", "--arm", removed_arm],
+                fd,
+            );
+            drop(worker_sock);
+
+            let mut broker = MockBroker::new(broker_sock);
+            let (_tag, _ready) = broker.read_handshake();
+
+            let mut cmd = [0u8; 40];
+            cmd[0..8].copy_from_slice(&(64u64).to_le_bytes());
+            cmd[8..16].copy_from_slice(&(2000u64).to_le_bytes());
+            cmd[16..24].copy_from_slice(&(10.0f64).to_le_bytes());
+            cmd[24..32].copy_from_slice(&(123u64).to_le_bytes());
+            cmd[32..36].copy_from_slice(&(2u32).to_le_bytes());
+            let len = if version == TAG_CMD_APPROXIMATE {
+                32
+            } else {
+                40
+            };
+            send_frame(&mut broker.stream, version, &cmd[..len]);
+
+            let (tag, payload) = broker.serve_oracle_until_response();
+            assert_eq!(
+                tag, TAG_RESP_ERR,
+                "broker version={version} arm='{removed_arm}' must return TAG_RESP_ERR"
+            );
+            let msg = String::from_utf8_lossy(&payload);
+            assert!(
+                msg.contains("removed in v0.10.0") && msg.contains("cascade"),
+                "unexpected rejection message for broker version={version} arm='{removed_arm}': {msg}"
+            );
+            drop(broker);
+            let status = child.wait().unwrap();
+            assert!(status.success(), "worker exited abnormally: {status}");
+        }
+    }
+
+    // 2. Compatible arms (`cascade`, `v08`, `sota`) on broker v2 all route to the single canonical
+    //    Cascade engine (`cascade_version == "0.8.0"`).
+    for compat_arm in ["cascade", "v08", "sota"] {
+        let (broker_sock, worker_sock) = UnixStream::pair().unwrap();
+        clear_cloexec(worker_sock.as_raw_fd());
+        let fd = worker_sock.as_raw_fd();
+        let fd_str = fd.to_string();
+        let mut child = spawn_worker_with_fd(
+            &["--broker-fd", &fd_str, "--dim", "3", "--arm", compat_arm],
+            fd,
+        );
+        drop(worker_sock);
+
+        let mut broker = MockBroker::new(broker_sock);
+        let (_tag, _ready) = broker.read_handshake();
+
+        let mut cmd = [0u8; 40];
+        cmd[0..8].copy_from_slice(&(20u64).to_le_bytes());
+        cmd[8..16].copy_from_slice(&(6000u64).to_le_bytes());
+        cmd[16..24].copy_from_slice(&(20.0f64).to_le_bytes());
+        cmd[24..32].copy_from_slice(&(17u64).to_le_bytes());
+        cmd[32..36].copy_from_slice(&(2u32).to_le_bytes());
+        send_frame(&mut broker.stream, TAG_CMD_APPROXIMATE_V2, &cmd);
+
+        let (tag, payload) = broker.serve_oracle_until_response();
+        assert_eq!(
+            tag, TAG_RESP_APPROX_V2_BIN,
+            "compat arm '{compat_arm}' should succeed on broker v2"
+        );
+        let draws_bytes = 2 * 20 * 3 * 8;
+        let diag_off = 16 + draws_bytes;
+        let diag_len =
+            u32::from_le_bytes(payload[diag_off..diag_off + 4].try_into().unwrap()) as usize;
+        let diag_json =
+            std::str::from_utf8(&payload[diag_off + 4..diag_off + 4 + diag_len]).unwrap();
+        let diag: serde_json::Value = serde_json::from_str(diag_json).unwrap();
+        assert_eq!(diag["cascade_version"], serde_json::json!("0.8.0"));
+        assert!(diag.get("cgtt_declined_at_stage0").is_none());
+
+        drop(broker);
+        let status = child.wait().unwrap();
+        assert!(
+            status.success(),
+            "worker failed for arm '{compat_arm}': {status}"
+        );
+    }
+
+    // 3. `--bridgestan-so`, `--num-model`, and `--stan-import` CLI modes MUST reject removed arms
+    //    with the exact same v0.10.0 error before touching model loading.
+    let exe = env!("CARGO_BIN_EXE_numenomics-worker");
+    let cli_modes: &[&[&str]] = &[
+        &[
+            "--bridgestan-so",
+            "/nonexistent/model.so",
+            "--max-draws",
+            "10",
+            "--max-evals",
+            "1000",
+            "--out",
+            "/tmp/unused_arm_check.bin",
+        ],
+        &[
+            "--num-model",
+            "/nonexistent/model.num",
+            "--max-draws",
+            "10",
+            "--out",
+            "/tmp/unused_arm_check.bin",
+        ],
+        &[
+            "--stan-import",
+            "/nonexistent/model.stan",
+            "--max-draws",
+            "10",
+            "--out",
+            "/tmp/unused_arm_check.bin",
+        ],
+    ];
+    for base_args in cli_modes {
+        for removed_arm in ["v05", "cascade_v05", "v0.5", "v02", "v06"] {
+            let output = Command::new(exe)
+                .args(*base_args)
+                .args(["--arm", removed_arm])
+                .output()
+                .expect("spawn numenomics-worker");
+            assert!(
+                !output.status.success(),
+                "CLI mode {:?} must reject removed arm '{removed_arm}'",
+                base_args[0]
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("removed in v0.10.0") && stderr.contains("cascade"),
+                "CLI mode {:?} arm '{removed_arm}' unexpected stderr: {stderr}",
+                base_args[0]
+            );
+        }
+    }
 }

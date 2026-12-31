@@ -10,7 +10,6 @@
 
 mod math;
 
-pub mod cascade;
 pub mod cascade_opt;
 pub mod cascade_pde;
 pub mod cascade_pdmp;

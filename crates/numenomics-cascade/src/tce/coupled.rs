@@ -687,7 +687,7 @@ where
 /// Observed meeting times and an optional minorization coefficient for the frozen
 /// marginal. A missing time counts as censored, including an invalid starting draw.
 /// Redrawing would change the initial law and may never succeed.
-pub(crate) fn coupled_meeting_times(
+pub fn coupled_meeting_times(
     target: &dyn Target,
     pi0: &dyn Proposal,
     mut cfg: CoupledConfig,
