@@ -2288,19 +2288,46 @@ fn eval_dist_epred(
             let theta = sarg(0)?;
             let lambda = sarg(1)?;
             let one_minus_p0 = -(-lambda).exp_m1();
-            Ok(vec![(1.0 - theta) * lambda / one_minus_p0])
+            let cond_mean = if one_minus_p0 == 0.0 {
+                1.0
+            } else {
+                lambda / one_minus_p0
+            };
+            Ok(vec![(1.0 - theta) * cond_mean])
         }
         DistFamily::HurdleNegBinomial => {
             let theta = sarg(0)?;
             let mu = sarg(1)?;
             let phi = sarg(2)?;
-            let one_minus_p0 = -(-phi * (mu / phi).ln_1p()).exp_m1();
-            Ok(vec![(1.0 - theta) * mu / one_minus_p0])
+            // Overflow- and underflow-free `-ln p(0) = phi * ln(1 + mu / phi)`.
+            // When `phi >> mu` (`mu / phi < 1e-16`), use the exact Poisson limit `neg_log_p0 = mu`
+            // so `mu / phi` underflowing to `0.0` never causes `0 / 0 = NaN`.
+            let neg_log_p0 = if mu <= phi {
+                let r = mu / phi;
+                if r < 1e-16 { mu } else { phi * r.ln_1p() }
+            } else {
+                phi * (mu.ln() - phi.ln() + (phi / mu).ln_1p())
+            };
+            let one_minus_p0 = -(-neg_log_p0).exp_m1();
+            let cond_mean = if one_minus_p0 == 0.0 {
+                1.0
+            } else {
+                mu / one_minus_p0
+            };
+            Ok(vec![(1.0 - theta) * cond_mean])
         }
         DistFamily::BinomialLogit => Ok(vec![sarg(0)? * sigmoid(sarg(1)?)]),
         DistFamily::Binomial => Ok(vec![sarg(0)? * sarg(1)?]),
         DistFamily::PoissonLog | DistFamily::NegBinomial2Log => Ok(vec![sarg(0)?.exp()]),
-        DistFamily::StudentT => Ok(vec![sarg(1)?]),
+        DistFamily::StudentT => {
+            let nu = sarg(0)?;
+            if !(nu.is_finite() && nu > 1.0) {
+                return Err(format!(
+                    "epred for student_t is undefined when degrees of freedom nu <= 1 (got {nu})"
+                ));
+            }
+            Ok(vec![sarg(1)?])
+        }
         DistFamily::LogNormal => {
             let mu = sarg(0)?;
             let sigma = sarg(1)?;
@@ -2326,7 +2353,16 @@ fn eval_dist_epred(
         DistFamily::MvNormal | DistFamily::MvNormalChol | DistFamily::MvNormalPrec => {
             mv_location(args, site)
         }
-        DistFamily::MvStudentT | DistFamily::MvStudentTChol => mv_location(&args[1..], site),
+        DistFamily::MvStudentT | DistFamily::MvStudentTChol => {
+            let nu = sarg(0)?;
+            if !(nu.is_finite() && nu > 1.0) {
+                return Err(format!(
+                    "epred for {} is undefined when degrees of freedom nu <= 1 (got {nu})",
+                    family.as_str()
+                ));
+            }
+            mv_location(&args[1..], site)
+        }
         other => Err(format!(
             "epred does not yet support distribution {}",
             other.as_str()
@@ -2344,4 +2380,115 @@ fn mv_location(args: &[Tensor], site: SourceSpan) -> Result<Vec<f64>, String> {
         mean = vec![mean[0]; scale.shape.first().copied().unwrap_or(1)];
     }
     Ok(mean)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::similar_names)]
+    fn hostile_gate_p2_epred_student_t_undefined_mean_and_hurdle_nb_underflow() {
+        let s = |v: f64| Tensor::scalar(Scalar::Real(v));
+        let vec_t = |xs: &[f64]| Tensor::from_f64(vec![DimId(0)], vec![xs.len()], xs);
+        let eye2 = Tensor::from_f64(vec![DimId(0), DimId(1)], vec![2, 2], &[1.0, 0.0, 0.0, 1.0]);
+        let sp = SourceSpan::SYNTHETIC;
+
+        // 1. StudentT / MvStudentT / MvStudentTChol must fail closed in `epred` when nu <= 1.0
+        //    (undefined mean), while `linpred` still extracts location `mu` at nu = 0.5.
+        for bad_nu in [1.0, 0.5, 0.0, -2.0, f64::NAN] {
+            assert!(
+                eval_dist_epred(DistFamily::StudentT, &[s(bad_nu), s(2.5), s(1.0)], sp).is_err(),
+                "StudentT epred must fail for nu={bad_nu}"
+            );
+            for fam in [DistFamily::MvStudentT, DistFamily::MvStudentTChol] {
+                assert!(
+                    eval_dist_epred(fam, &[s(bad_nu), vec_t(&[1.0, -2.0]), eye2.clone()], sp)
+                        .is_err(),
+                    "{fam:?} epred must fail for nu={bad_nu}"
+                );
+            }
+        }
+        assert_eq!(
+            eval_dist_linpred(DistFamily::StudentT, &[s(0.5), s(2.5), s(1.0)], sp).unwrap(),
+            vec![2.5]
+        );
+        for fam in [DistFamily::MvStudentT, DistFamily::MvStudentTChol] {
+            assert_eq!(
+                eval_dist_linpred(fam, &[s(0.5), vec_t(&[1.0, -2.0]), eye2.clone()], sp).unwrap(),
+                vec![1.0, -2.0]
+            );
+        }
+        assert_eq!(
+            eval_dist_epred(DistFamily::StudentT, &[s(1.5), s(2.5), s(1.0)], sp).unwrap(),
+            vec![2.5]
+        );
+        assert_eq!(
+            eval_dist_epred(
+                DistFamily::MvStudentT,
+                &[s(3.0), vec_t(&[1.0, -2.0]), eye2.clone()],
+                sp
+            )
+            .unwrap(),
+            vec![1.0, -2.0]
+        );
+        assert_eq!(
+            eval_dist_epred(
+                DistFamily::MvStudentTChol,
+                &[s(3.0), vec_t(&[1.0, -2.0]), eye2],
+                sp
+            )
+            .unwrap(),
+            vec![1.0, -2.0]
+        );
+
+        // 2. HurdleNegBinomial with `phi >> mu` must not underflow `one_minus_p0` to `0/0 = NaN`.
+        //    Exact Poisson hurdle limit when `phi -> +inf`: `(1 - theta) * mu / (1 - exp(-mu))`.
+        let theta = 0.25;
+        let expected_pois_1 = (1.0 - theta) * 1.0 / -(-1.0_f64).exp_m1();
+        let epred_huge_phi = eval_dist_epred(
+            DistFamily::HurdleNegBinomial,
+            &[s(theta), s(1.0), s(1e308)],
+            sp,
+        )
+        .unwrap()[0];
+        assert!(
+            epred_huge_phi.is_finite() && (epred_huge_phi - expected_pois_1).abs() < 1e-12,
+            "HurdleNegBinomial(0.25, 1.0, 1e308) = {epred_huge_phi}, expected {expected_pois_1}"
+        );
+
+        let epred_tiny_mu = eval_dist_epred(
+            DistFamily::HurdleNegBinomial,
+            &[s(theta), s(1e-20), s(1e10)],
+            sp,
+        )
+        .unwrap()[0];
+        assert!(
+            epred_tiny_mu.is_finite() && (epred_tiny_mu - (1.0 - theta)).abs() < 1e-12,
+            "HurdleNegBinomial(0.25, 1e-20, 1e10) = {epred_tiny_mu}, expected {}",
+            1.0 - theta
+        );
+
+        let epred_subnormal_mu = eval_dist_epred(
+            DistFamily::HurdleNegBinomial,
+            &[s(theta), s(1e-320), s(1.0)],
+            sp,
+        )
+        .unwrap()[0];
+        assert!(
+            epred_subnormal_mu.is_finite() && (epred_subnormal_mu - (1.0 - theta)).abs() < 1e-12,
+            "HurdleNegBinomial(0.25, 1e-320, 1.0) = {epred_subnormal_mu}"
+        );
+
+        let epred_huge_mu = eval_dist_epred(
+            DistFamily::HurdleNegBinomial,
+            &[s(theta), s(1e10), s(1e-5)],
+            sp,
+        )
+        .unwrap()[0];
+        assert!(
+            epred_huge_mu.is_finite() && epred_huge_mu > 0.0,
+            "HurdleNegBinomial(0.25, 1e10, 1e-5) = {epred_huge_mu}"
+        );
+    }
 }

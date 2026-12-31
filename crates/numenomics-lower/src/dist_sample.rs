@@ -1011,16 +1011,213 @@ fn kumaraswamy_icdf(u: f64, a: f64, b: f64) -> f64 {
         .clamp(f64::MIN_POSITIVE, 1.0_f64.next_down())
 }
 
-fn sample_binomial(trials: f64, p: f64, rng: &mut Substream) -> f64 {
-    let mut done = 0.0;
-    let mut successes = 0.0;
-    while done < trials {
-        done += 1.0;
-        if rng.uniform_f64_half_open() < p {
-            successes += 1.0;
+/// Exact Stirling correction `delta(k) = ln(k!) - (k + 0.5) ln(k) + k - 0.5 ln(2 pi)` for `k >= 1`.
+fn stirling_correction(k: f64) -> f64 {
+    if k < 20.0 {
+        return lgamma(k + 1.0) - (k + 0.5) * k.ln() + k - HALF_LN_2PI;
+    }
+    let inv = 1.0 / k;
+    let inv2 = inv * inv;
+    inv * (1.0 / 12.0
+        - inv2 * (1.0 / 360.0 - inv2 * (1.0 / 1260.0 - inv2 * (1.0 / 1680.0 - inv2 / 1188.0))))
+}
+
+/// Cancellation-free exact `ln(P(X = y) / P(X = m))` for `X ~ Binomial(n, r)` (`q = 1 - r`)
+/// using Loader's (2000) deviance decomposition (`poisson_deviance`) and `stirling_correction`,
+/// maintaining full binary64 precision up to `n = MAX_COUNT = 2^53`.
+#[allow(clippy::many_single_char_names)]
+fn binomial_ln_pmf_ratio(n: f64, r: f64, q: f64, m: f64, y: f64) -> f64 {
+    let nr = n * r;
+    let nq = n * q;
+    if y > 0.0 && y < n {
+        return (poisson_deviance(m, nr) - poisson_deviance(y, nr))
+            + (poisson_deviance(n - m, nq) - poisson_deviance(n - y, nq))
+            + f64::midpoint((m / y).ln(), ((n - m) / (n - y)).ln())
+            + (stirling_correction(m) - stirling_correction(y))
+            + (stirling_correction(n - m) - stirling_correction(n - y));
+    }
+    let ln_pmf_y = if y <= 0.0 {
+        n * (-r).ln_1p()
+    } else {
+        n * r.ln()
+    };
+    let ln_pmf_m = -poisson_deviance(m, nr) - poisson_deviance(n - m, nq)
+        + 0.5 * (n.ln() - m.ln() - (n - m).ln())
+        - HALF_LN_2PI
+        + stirling_correction(n)
+        - stirling_correction(m)
+        - stirling_correction(n - m);
+    ln_pmf_y - ln_pmf_m
+}
+
+/// BTPE log-space acceptance test for `|cand - m| > 20`.
+///
+/// The Kachitvichyanukul & Schmeiser (1988) squeeze bounds are only guaranteed valid when
+/// `20 < |cand - m| < npq / 2 - 1`; outside that interval, falls straight through to the
+/// exact cancellation-free Loader log-PMF ratio [`binomial_ln_pmf_ratio`].
+#[allow(clippy::many_single_char_names)]
+fn btpe_accept_log_v(trials: f64, r: f64, q: f64, npq: f64, m: f64, cand: f64, log_v: f64) -> bool {
+    let k = (cand - m).abs();
+    if k > 20.0 && k < npq * 0.5 - 1.0 {
+        let rho = (k / npq) * ((k * (k / 3.0 + 0.625) + 1.0 / 6.0) / npq + 0.5);
+        let t = -(k * k) / (2.0 * npq);
+        if log_v < t - rho {
+            return true;
+        }
+        if log_v > t + rho {
+            return false;
         }
     }
-    successes
+    log_v <= binomial_ln_pmf_ratio(trials, r, q, m, cand)
+}
+
+/// Exact `O(1)` expected-time sampler for `Binomial(trials, p)` up to `trials <= MAX_COUNT (2^53)`:
+/// - `trials * min(p, 1 - p) < 10`: exact inverse-CDF (`BINV`) using `exp(n * ln_1p(-r))`.
+/// - `trials * min(p, 1 - p) >= 10`: exact BTPE (Kachitvichyanukul & Schmeiser 1988) with
+///   Loader's cancellation-free log-PMF ratio fallback.
+#[allow(
+    clippy::many_single_char_names,
+    clippy::too_many_lines,
+    clippy::similar_names
+)]
+fn sample_binomial(trials: f64, p: f64, rng: &mut Substream) -> f64 {
+    if trials <= 0.0 || p <= 0.0 {
+        return 0.0;
+    }
+    if p >= 1.0 {
+        return trials;
+    }
+    if trials <= 1.0 {
+        return if rng.uniform_f64_half_open() < p {
+            1.0
+        } else {
+            0.0
+        };
+    }
+
+    let flipped = p > 0.5;
+    let r = if flipped { 1.0 - p } else { p };
+    let q = 1.0 - r;
+    let np = trials * r;
+
+    let y = if np < 10.0 {
+        // BINV: exact sequential inverse-CDF search (O(1) expected iterations for np < 10).
+        let p0 = (trials * (-r).ln_1p()).exp();
+        let s = r / q;
+        let k_limit = trials.min(110.0);
+        let mut draw = 0.0;
+        for _ in 0..1_000 {
+            let mut prob = p0;
+            let mut u = rng.uniform_f64_half_open();
+            let mut k = 0.0_f64;
+            while u > prob && k < k_limit {
+                u -= prob;
+                prob *= ((trials - k) / (k + 1.0)) * s;
+                k += 1.0;
+                if prob == 0.0 {
+                    break;
+                }
+            }
+            if u <= prob || k >= trials {
+                draw = k;
+                break;
+            }
+        }
+        draw
+    } else {
+        // BTPE (Kachitvichyanukul & Schmeiser 1988): O(1) expected time for all np >= 10.
+        let npq = np * q;
+        let fm = np + r;
+        let m = fm.floor();
+        let p1 = (2.195 * npq.sqrt() - 4.6 * q).floor() + 0.5;
+        let xm = m + 0.5;
+        let xl = xm - p1;
+        let xr = xm + p1;
+        let c = 0.134 + 20.5 / (15.3 + m);
+        let a_l = (fm - xl) / (fm - xl * r);
+        let lambda_l = a_l * (1.0 + 0.5 * a_l);
+        let a_r = (xr - fm) / (xr * q);
+        let lambda_r = a_r * (1.0 + 0.5 * a_r);
+        let p2 = p1 * (1.0 + 2.0 * c);
+        let p3 = p2 + c / lambda_l;
+        let p4 = p3 + c / lambda_r;
+        let s = r / q;
+
+        loop {
+            let u = rng.uniform_f64_half_open() * p4;
+            let mut v = rng.uniform_f64_half_open();
+            let cand = if u <= p1 {
+                // Region 1: triangular center — immediate accept.
+                break (xm - p1 * v + u).floor();
+            } else if u <= p2 {
+                // Region 2: parallelograms.
+                let x = xl + (u - p1) / c;
+                v = v * c + 1.0 - (m - x + 0.5).abs() / p1;
+                if v > 1.0 {
+                    continue;
+                }
+                x.floor()
+            } else if u <= p3 {
+                // Region 3: left exponential tail.
+                if v <= 0.0 {
+                    continue;
+                }
+                let y_left = (xl + v.ln() / lambda_l).floor();
+                if y_left < 0.0 {
+                    continue;
+                }
+                v *= (u - p2) * lambda_l;
+                y_left
+            } else {
+                // Region 4: right exponential tail.
+                if v <= 0.0 {
+                    continue;
+                }
+                let y_right = (xr - v.ln() / lambda_r).floor();
+                if y_right > trials {
+                    continue;
+                }
+                v *= (u - p3) * lambda_r;
+                y_right
+            };
+
+            let k = (cand - m).abs();
+            if k <= 20.0 {
+                let mut f = 1.0;
+                if m < cand {
+                    let mut i = m;
+                    while i < cand {
+                        f *= ((trials - i) / (i + 1.0)) * s;
+                        i += 1.0;
+                    }
+                    if v <= f {
+                        break cand;
+                    }
+                } else if m > cand {
+                    let mut i = cand;
+                    while i < m {
+                        f *= ((trials - i) / (i + 1.0)) * s;
+                        i += 1.0;
+                    }
+                    if v * f <= 1.0 {
+                        break cand;
+                    }
+                } else if v <= 1.0 {
+                    break cand;
+                }
+                continue;
+            }
+
+            if v <= 0.0 {
+                break cand;
+            }
+            if btpe_accept_log_v(trials, r, q, npq, m, cand, v.ln()) {
+                break cand;
+            }
+        }
+    };
+
+    if flipped { trials - y } else { y }
 }
 
 /// Index drawn with the given probabilities, which sum to 1 up to rounding.
@@ -1174,8 +1371,11 @@ fn check_cholesky_factor(chol: &[f64]) -> Result<(), String> {
     Ok(())
 }
 
-/// Dimension of a square matrix of finite entries in row-major order.
+/// Dimension of a non-empty square matrix of finite entries in row-major order.
 fn square_dim(what: &str, matrix: &[f64]) -> Result<usize, String> {
+    if matrix.is_empty() {
+        return Err(format!("needs a non-empty square {what}, got 0 entries"));
+    }
     let k = matrix.len().isqrt();
     if k * k != matrix.len() {
         return Err(format!(
@@ -1195,12 +1395,18 @@ fn sample_mv_normal_chol(
     chol: &[f64],
     rng: &mut Substream,
 ) -> Result<Vec<f64>, String> {
+    if mu.is_empty() {
+        return Err("location vector must be non-empty".to_owned());
+    }
+    if let Some(bad) = mu.iter().find(|v| !v.is_finite()) {
+        return Err(format!("needs a finite location vector, got {bad}"));
+    }
     let d = if mu.len() == 1 {
         chol.len().isqrt()
     } else {
         mu.len()
     };
-    if chol.len() != d * d {
+    if d == 0 || chol.len() != d * d {
         return Err(format!(
             "Cholesky factor expected len {}, got {}",
             d * d,
@@ -1229,12 +1435,22 @@ fn sample_mv_student_t_chol(
     chol: &[f64],
     rng: &mut Substream,
 ) -> Result<Vec<f64>, SampleError> {
+    if mu.is_empty() {
+        return Err(SampleError::Invalid(
+            "location vector must be non-empty".to_owned(),
+        ));
+    }
+    if let Some(bad) = mu.iter().find(|v| !v.is_finite()) {
+        return Err(SampleError::Invalid(format!(
+            "needs a finite location vector, got {bad}"
+        )));
+    }
     let d = if mu.len() == 1 {
         chol.len().isqrt()
     } else {
         mu.len()
     };
-    if chol.len() != d * d {
+    if d == 0 || chol.len() != d * d {
         return Err(SampleError::Invalid(format!(
             "Cholesky factor expected len {}, got {}",
             d * d,
@@ -1652,28 +1868,45 @@ fn sample_neg_binomial_2(mu: f64, phi: f64, rng: &mut Substream) -> Result<f64, 
     sample_poisson(mu * unit_g, rng)
 }
 
-/// Exact conditional-binomial decomposition for `Multinomial(probs, n)`.
+/// Exact conditional-binomial decomposition for `Multinomial(probs, n)` using suffix sums
+/// to avoid catastrophic cancellation in remaining probability mass.
 fn sample_multinomial(probs: &[f64], n: f64, rng: &mut Substream) -> Vec<f64> {
     let k = probs.len();
     let mut counts = vec![0.0_f64; k];
     if k == 0 || n == 0.0 {
         return counts;
     }
+    let mut suffix_probs = vec![0.0_f64; k];
+    let mut acc = 0.0_f64;
+    for i in (0..k).rev() {
+        acc += probs[i].max(0.0);
+        suffix_probs[i] = acc;
+    }
     let mut remaining = n;
-    let mut rem_prob: f64 = probs.iter().sum();
     for i in 0..k - 1 {
         if remaining <= 0.0 {
             break;
         }
         let pi = probs[i];
+        let rem_prob = suffix_probs[i];
         if rem_prob <= 0.0 || pi <= 0.0 {
             continue;
         }
-        let p_cond = (pi / rem_prob).clamp(0.0, 1.0);
-        let c = sample_binomial(remaining, p_cond, rng);
-        counts[i] = c;
-        remaining -= c;
-        rem_prob -= pi;
+        let tail_prob = suffix_probs[i + 1];
+        if pi > tail_prob {
+            // When the current category dominates the remaining suffix, draw the complementary
+            // tail count so `pi / (pi + tail_prob)` rounding up to `1.0` cannot erase ultra-rare
+            // tail categories at large `n` (e.g. `n = 2^53`).
+            let p_tail = (tail_prob / rem_prob).clamp(0.0, 1.0);
+            let rem_next = sample_binomial(remaining, p_tail, rng);
+            counts[i] = remaining - rem_next;
+            remaining = rem_next;
+        } else {
+            let p_cond = (pi / rem_prob).clamp(0.0, 1.0);
+            let c = sample_binomial(remaining, p_cond, rng);
+            counts[i] = c;
+            remaining -= c;
+        }
     }
     counts[k - 1] = remaining.max(0.0);
     counts
@@ -1686,12 +1919,18 @@ fn sample_mv_normal_prec_chol(
     chol: &[f64],
     rng: &mut Substream,
 ) -> Result<Vec<f64>, String> {
+    if mu.is_empty() {
+        return Err("location vector must be non-empty".to_owned());
+    }
+    if let Some(bad) = mu.iter().find(|v| !v.is_finite()) {
+        return Err(format!("needs a finite location vector, got {bad}"));
+    }
     let d = if mu.len() == 1 {
         chol.len().isqrt()
     } else {
         mu.len()
     };
-    if chol.len() != d * d {
+    if d == 0 || chol.len() != d * d {
         return Err(format!(
             "precision Cholesky factor expected len {}, got {}",
             d * d,
@@ -3794,5 +4033,231 @@ mod tests {
             .is_err(),
             "overflowing ordered_acat cumulative logits must return error"
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "too many draws")]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::float_cmp,
+        clippy::similar_names,
+        clippy::too_many_lines
+    )]
+    fn hostile_gate_p1_3_binomial_btpe_and_multinomial_accuracy_and_speed() {
+        const N_DRAWS: usize = 30_000;
+
+        // 1. Statistical accuracy across BINV (< 10), BTPE boundary (= 10), flipped (p > 0.5),
+        //    medium, and huge N = 1e9 (including rare-event p = 1e-8 and p = 1 - 1e-8).
+        let cases: &[(f64, f64, &str)] = &[
+            (20.0, 0.2, "binv_small"),
+            (25.0, 0.85, "binv_flipped"),
+            (20.0, 0.5, "btpe_boundary_10"),
+            (100.0, 0.8, "btpe_flipped"),
+            (500.0, 0.37, "btpe_medium"),
+            (1_000_000_000.0, 0.5, "btpe_1e9_half"),
+            (1_000_000_000.0, 1e-8, "btpe_1e9_rare"),
+            (1_000_000_000.0, 1.0 - 1e-8, "btpe_1e9_rare_flipped"),
+            (1_000_000_000.0, 5e-9, "binv_1e9_rare"),
+        ];
+        for (idx, &(n, p, label)) in cases.iter().enumerate() {
+            let mut rng = Substream::new(900 + idx as u64, PhaseDomain::Production, 0, 0);
+            let draws: Vec<f64> = (0..N_DRAWS)
+                .map(|_| {
+                    let x = sample_binomial(n, p, &mut rng);
+                    assert!(
+                        x.is_finite() && x.fract() == 0.0 && (0.0..=n).contains(&x),
+                        "{label}: out-of-range draw {x} for Binomial({n}, {p})"
+                    );
+                    x
+                })
+                .collect();
+            let expected_mean = n * p;
+            let expected_var = n * p * (1.0 - p);
+            assert_mean_var(&draws, expected_mean, expected_var, 0.06, label);
+        }
+
+        // 2. Extreme count N = MAX_COUNT = 2^53: exact finite integer draws within tight z-band.
+        let mut rng_max = Substream::new(950, PhaseDomain::Production, 0, 0);
+        let n_max = MAX_COUNT;
+        let sd_max = (n_max * 0.25).sqrt();
+        for _ in 0..256 {
+            let x = sample_binomial(n_max, 0.5, &mut rng_max);
+            assert!(
+                x.is_finite() && x.fract() == 0.0 && (0.0..=n_max).contains(&x),
+                "MAX_COUNT draw invalid: {x}"
+            );
+            assert!(
+                (x - 0.5 * n_max).abs() < 10.0 * sd_max,
+                "MAX_COUNT draw {x} too far from mean {}",
+                0.5 * n_max
+            );
+        }
+
+        // 3. Performance regression: 1,000 draws of Binomial(1e9, 0.5) MUST complete in milliseconds
+        //    (microseconds per draw), never hanging in an O(N) loop!
+        let mut rng_perf = Substream::new(951, PhaseDomain::Production, 0, 0);
+        let start = std::time::Instant::now();
+        let mut acc = 0.0_f64;
+        for _ in 0..1_000 {
+            acc += sample_binomial(1_000_000_000.0, 0.5, &mut rng_perf);
+        }
+        let elapsed = start.elapsed();
+        assert!(acc > 0.0);
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "1,000 draws of Binomial(1e9, 0.5) took {elapsed:?} (expected << 1s)"
+        );
+
+        // 4. Multinomial with N = 1_000_000_000 across K = 5 categories: instantaneous + accurate.
+        let probs = [0.05, 0.15, 0.35, 0.449_999_99, 1e-8];
+        let mut rng_mn = Substream::new(952, PhaseDomain::Production, 0, 0);
+        let mn_start = std::time::Instant::now();
+        let mut sums = [0.0_f64; 5];
+        let n_mn_draws = 5_000usize;
+        let n_trials = 1_000_000_000.0_f64;
+        for _ in 0..n_mn_draws {
+            let counts = sample_multinomial(&probs, n_trials, &mut rng_mn);
+            assert_eq!(counts.len(), 5);
+            let total: f64 = counts.iter().sum();
+            assert_eq!(total, n_trials, "multinomial counts must sum exactly to N");
+            for (i, &c) in counts.iter().enumerate() {
+                assert!(c.is_finite() && c >= 0.0 && c.fract() == 0.0);
+                sums[i] += c;
+            }
+        }
+        let mn_elapsed = mn_start.elapsed();
+        assert!(
+            mn_elapsed < std::time::Duration::from_secs(2),
+            "5,000 draws of Multinomial(1e9, K=5) took {mn_elapsed:?}"
+        );
+        for (i, &p) in probs.iter().enumerate() {
+            let emp_mean = sums[i] / (n_mn_draws as f64);
+            let exp_mean = n_trials * p;
+            let se = (n_trials * p * (1.0 - p) / (n_mn_draws as f64)).sqrt();
+            assert!(
+                (emp_mean - exp_mean).abs() < 6.0 * se.max(1.0),
+                "multinomial cat {i}: emp_mean={emp_mean}, exp_mean={exp_mean}, se={se}"
+            );
+        }
+
+        // 5. [Astra R1 P1 #1] BTPE squeeze domain restriction: at (n=1000, p=0.03, m=30, cand=0),
+        //    k = 30 >= npq/2 - 1 = 13.55; log_v = -27.564892 lies below the invalid squeeze
+        //    t - rho = -27.277666 yet above the exact log-PMF ratio (-27.852120) and MUST be rejected.
+        let n_sq = 1_000.0;
+        let r_sq = 0.03;
+        let q_sq = 1.0 - r_sq;
+        let npq_sq = n_sq * r_sq * q_sq;
+        let exact_ratio = binomial_ln_pmf_ratio(n_sq, r_sq, q_sq, 30.0, 0.0);
+        assert!(
+            (exact_ratio - (-27.852_120)).abs() < 1e-4,
+            "unexpected exact log-PMF ratio: {exact_ratio}"
+        );
+        assert!(
+            !btpe_accept_log_v(n_sq, r_sq, q_sq, npq_sq, 30.0, 0.0, -27.564_892),
+            "BTPE must reject (n=1000, p=0.03, m=30, cand=0, log_v=-27.564892) outside squeeze domain"
+        );
+        assert!(
+            btpe_accept_log_v(n_sq, r_sq, q_sq, npq_sq, 30.0, 0.0, exact_ratio - 1e-6),
+            "BTPE must accept log_v strictly below exact log-PMF ratio"
+        );
+
+        // 6. [Astra R1 P1 #2] Dominant-category multinomial tail preservation at n = 2^53:
+        //    category 2 has prob 2^-54 (expected count 0.5, P(c2 > 0) ≈ 39.35%) and must NOT
+        //    be erased by `0.5 / (0.5 + 2^-54)` rounding to 1.0.
+        let dom_probs = [
+            0.499_999_999_999_999_94_f64,
+            0.5_f64,
+            5.551_115_123_125_783e-17,
+        ];
+        let n_max_mn = MAX_COUNT;
+        let mut rng_dom = Substream::new(953, PhaseDomain::Production, 0, 0);
+        let mut nonzero_cat2 = 0usize;
+        let mut sum_cat2 = 0.0_f64;
+        let draws_dom = 2_000usize;
+        for _ in 0..draws_dom {
+            let counts = sample_multinomial(&dom_probs, n_max_mn, &mut rng_dom);
+            assert_eq!(counts.iter().sum::<f64>(), n_max_mn);
+            if counts[2] > 0.0 {
+                nonzero_cat2 += 1;
+                sum_cat2 += counts[2];
+            }
+        }
+        let emp_mean_cat2 = sum_cat2 / (draws_dom as f64);
+        let emp_pos_frac = (nonzero_cat2 as f64) / (draws_dom as f64);
+        assert!(
+            nonzero_cat2 > 500 && (emp_mean_cat2 - 0.5).abs() < 0.08,
+            "dominant-category multinomial erased rare tail cat 2: nonzero={nonzero_cat2}/{draws_dom} (frac={emp_pos_frac:.3}), mean={emp_mean_cat2:.4}"
+        );
+    }
+
+    #[test]
+    fn hostile_gate_p2_mv_nonfinite_mu_and_empty_matrix_fail_as_invalid() {
+        let mut rng = Substream::new(960, PhaseDomain::Production, 0, 0);
+        let vec_t = |xs: &[f64]| Tensor::from_f64(vec![DimId(0)], vec![xs.len()], xs);
+        let mat_t =
+            |k: usize, xs: &[f64]| Tensor::from_f64(vec![DimId(0), DimId(1)], vec![k, k], xs);
+        let eye2 = mat_t(2, &[1.0, 0.0, 0.0, 1.0]);
+        let empty_mat = mat_t(0, &[]);
+
+        // Empty k == 0 matrix rejected up front by square_dim / covariance_factor / check_cholesky_factor.
+        assert!(square_dim("matrix", &[]).is_err());
+        assert!(covariance_factor(&[]).is_err());
+        assert!(check_cholesky_factor(&[]).is_err());
+        assert!(matches!(
+            sample_dist_checked(
+                DistFamily::MvNormal,
+                &[vec_t(&[]), empty_mat.clone()],
+                None,
+                &mut rng,
+                SourceSpan::SYNTHETIC,
+            ),
+            Err(SampleError::Invalid(_))
+        ));
+
+        // Non-finite `mu` rejected immediately as `SampleError::Invalid` (zero wasted retries).
+        for bad_mu in [
+            vec_t(&[f64::NAN, 0.0]),
+            vec_t(&[f64::INFINITY, 0.0]),
+            vec_t(&[0.0, f64::NEG_INFINITY]),
+        ] {
+            for fam in [
+                DistFamily::MvNormal,
+                DistFamily::MvNormalChol,
+                DistFamily::MvNormalPrec,
+            ] {
+                assert!(
+                    matches!(
+                        sample_dist_checked(
+                            fam,
+                            &[bad_mu.clone(), eye2.clone()],
+                            None,
+                            &mut rng,
+                            SourceSpan::SYNTHETIC,
+                        ),
+                        Err(SampleError::Invalid(_))
+                    ),
+                    "{fam:?} must reject non-finite mu as SampleError::Invalid"
+                );
+            }
+            for fam in [DistFamily::MvStudentT, DistFamily::MvStudentTChol] {
+                assert!(
+                    matches!(
+                        sample_dist_checked(
+                            fam,
+                            &[
+                                Tensor::scalar(Scalar::Real(4.0)),
+                                bad_mu.clone(),
+                                eye2.clone()
+                            ],
+                            None,
+                            &mut rng,
+                            SourceSpan::SYNTHETIC,
+                        ),
+                        Err(SampleError::Invalid(_))
+                    ),
+                    "{fam:?} must reject non-finite mu as SampleError::Invalid"
+                );
+            }
+        }
     }
 }

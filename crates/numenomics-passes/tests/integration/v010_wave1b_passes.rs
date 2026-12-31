@@ -2361,6 +2361,304 @@ model ode_hier[N, P, seq Time, seq State = 1](
     );
 }
 
+// ============================================================================
+// 9. HOSTILE GATE SHARD 2 REGRESSIONS (P0-1, P0-2, P0-3, P0-4)
+// ============================================================================
+
+#[test]
+fn hostile_gate_p0_1_nested_partial_center_plate_indexed_loc_and_scale_and_tamper_controls() {
+    // Shard 2's nested hierarchical model `nested_pc[H, J]` with plate-indexed `loc = v[h[j]]`
+    // and plate-indexed `scale = tau_u[h[j]]` so `vectorize_plate_expr` creates fresh `ExprId`s
+    // distinct from BOTH `w.loc` and `w.scale`.
+    let src = r#"
+module test.nested_pc
+
+model nested_pc[H, J, N](
+    h: index[H][J],
+    j_idx: index[J][N],
+    y: int[N],
+) {
+    mu: real ~ normal(0.0, 3.0)
+    tau_v: positive ~ half_normal(1.5)
+    plate k in H {
+        v[k]: real ~ normal(mu, tau_v)
+        tau_u[k]: positive ~ half_normal(1.0)
+    }
+    plate j in J {
+        u[j]: real ~ normal(v[h[j]], tau_u[h[j]])
+    }
+    plate i in N {
+        observe y[i] ~ bernoulli_logit(u[j_idx[i]])
+    }
+}
+"#;
+    let model = parse_model(src, "nested_pc");
+    let h_map = [0_usize, 0, 1, 1, 2, 2];
+    let j_map = [0_usize, 0, 1, 2, 2, 3, 4, 4, 5, 5, 0, 3];
+    let y = vec![1_i64, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 1];
+    let bound = BoundData::new()
+        .with_dim("H", 3)
+        .with_dim("J", 6)
+        .with_dim("N", y.len())
+        .with_indices("h", &h_map)
+        .with_indices("j_idx", &j_map)
+        .with_ints("y", y);
+
+    let plan =
+        compile_plan_with_data(&model, CompileOptions::default(), &bound).expect("compile nested");
+    assert!(
+        plan.partial_centerings
+            .iter()
+            .any(|pc| pc.centered_name == "u"),
+        "expected PartialCenter on plate-indexed child `u`, got {:?}",
+        plan.partial_centerings
+            .iter()
+            .map(|p| &p.centered_name)
+            .collect::<Vec<_>>()
+    );
+    plan.replay_certificates()
+        .expect("nested_pc replay_certificates must pass");
+    let post = ReducedPosterior::bind(plan.clone(), &bound).expect("bind nested_pc");
+    let q = vec![0.1_f64; post.layout().total_dim];
+    let (lp, grad) = eval_val_grad(&post, &q);
+    assert!(lp.is_finite() && grad.iter().all(|g| g.is_finite()));
+
+    // Tamper controls on PartialCenterRewrite: mutating `loc`, `scale`, or `reconstruct` MUST fail!
+    let u_idx = plan
+        .partial_centerings
+        .iter()
+        .position(|pc| pc.centered_name == "u")
+        .expect("u pc");
+    let mut bad_loc = plan.clone();
+    bad_loc.partial_centerings[u_idx].loc = numenomics_model::ExprId(0);
+    assert!(bad_loc.replay_certificates().is_err());
+
+    let mut bad_scale = plan.clone();
+    bad_scale.partial_centerings[u_idx].scale = numenomics_model::ExprId(0);
+    assert!(bad_scale.replay_certificates().is_err());
+
+    let mut bad_recon = plan;
+    bad_recon.partial_centerings[u_idx].rewrite.reconstruct = numenomics_model::Kernel::identity();
+    assert!(bad_recon.replay_certificates().is_err());
+}
+
+#[test]
+fn hostile_gate_p0_2_helmert_plus_pass4_conjugate_multi_obs_and_dynamic_block() {
+    // 1. HelmertCollapse + NonGaussianConjugate (Gamma-Poisson)
+    let conj_src = r#"
+module test.hc_conj
+
+model hc_conj[G](y: int[G]) {
+    mu: real ~ normal(0.0, 2.0)
+    tau: positive ~ half_normal(1.0)
+    plate g in G {
+        u[g]: real ~ normal(0.0, tau)
+        lam[g]: positive ~ gamma(exp(mu + u[g]), 1.0)
+        observe y[g] ~ poisson(lam[g])
+    }
+}
+"#;
+    let conj_model = parse_model(conj_src, "hc_conj");
+    let conj_bound = BoundData::new()
+        .with_dim("G", 4)
+        .with_ints("y", vec![2, 5, 1, 3]);
+    let conj_plan = compile_plan(&conj_model, CompileOptions::default()).expect("compile hc_conj");
+    assert_eq!(conj_plan.conjugate_eliminations.len(), 1);
+    assert!(
+        conj_plan.helmert_collapses.is_empty(),
+        "HelmertCollapse must not collapse (mu, u) referenced by Pass 4 Conjugate"
+    );
+    conj_plan.replay_certificates().expect("replay hc_conj");
+    let conj_post = ReducedPosterior::bind(conj_plan, &conj_bound).expect("bind hc_conj");
+    let (lp, g) = eval_val_grad(&conj_post, &vec![0.1; conj_post.layout().total_dim]);
+    assert!(lp.is_finite() && g.iter().all(|v| v.is_finite()));
+
+    // 2. HelmertCollapse + MultiObs
+    let mo_src = r#"
+module test.hc_multi_obs
+
+model hc_multi_obs[G](y1: real[G], y2: real[G]) {
+    mu: real ~ normal(0.0, 2.0)
+    tau: positive ~ half_normal(1.0)
+    plate g in G {
+        u[g]: real ~ normal(0.0, tau)
+        x[g]: real ~ normal(mu + u[g], 1.0)
+        observe y1[g] ~ normal(x[g], 0.5)
+        observe y2[g] ~ normal(x[g], 0.7)
+    }
+}
+"#;
+    let mo_model = parse_model(mo_src, "hc_multi_obs");
+    let mo_bound = BoundData::new()
+        .with_dim("G", 4)
+        .with_reals("y1", vec![0.4, -0.2, 1.1, 0.3])
+        .with_reals("y2", vec![0.6, -0.1, 0.9, 0.5]);
+    let mo_plan = compile_plan(&mo_model, CompileOptions::default()).expect("compile hc_multi_obs");
+    assert_eq!(mo_plan.multi_obs_eliminations.len(), 1);
+    assert!(
+        mo_plan.helmert_collapses.is_empty(),
+        "HelmertCollapse must not collapse (mu, u) referenced by Pass 4 MultiObs"
+    );
+    mo_plan.replay_certificates().expect("replay hc_multi_obs");
+    let mo_post = ReducedPosterior::bind(mo_plan, &mo_bound).expect("bind hc_multi_obs");
+    let (lp, g) = eval_val_grad(&mo_post, &vec![0.1; mo_post.layout().total_dim]);
+    assert!(lp.is_finite() && g.iter().all(|v| v.is_finite()));
+
+    // 3. HelmertCollapse + heteroscedastic DynamicBlock
+    let db_src = r#"
+module test.hc_dyn_block
+
+model hc_dyn_block[G1, G2, Obs](
+    g1: index[G1][Obs],
+    g2: index[G2][Obs],
+    y: real[Obs],
+) {
+    mu_a: real ~ normal(0.0, 2.0)
+    tau_a: positive ~ half_normal(1.5)
+    tau_g2: positive ~ half_normal(1.0)
+    mu_s: real ~ normal(-0.2, 1.0)
+    tau_s: positive ~ half_normal(1.0)
+    plate j in G1 {
+        u_s[j]: real ~ normal(0.0, tau_s)
+        alpha[j]: real ~ normal(mu_a, tau_a)
+    }
+    plate m in G2 {
+        gamma[m]: real ~ normal(0.0, tau_g2)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(alpha[g1[i]] + gamma[g2[i]], exp(mu_s + u_s[g1[i]]))
+    }
+}
+"#;
+    let db_model = parse_model(db_src, "hc_dyn_block");
+    let db_bound = BoundData::new()
+        .with_dim("G1", 4)
+        .with_dim("G2", 3)
+        .with_dim("Obs", 8)
+        .with_indices("g1", &[0, 1, 2, 3, 0, 1, 2, 3])
+        .with_indices("g2", &[0, 1, 2, 0, 1, 2, 0, 1])
+        .with_reals("y", vec![0.1, -0.3, 0.4, 0.2, -0.1, 0.5, 0.0, -0.2]);
+    let db_plan = compile_plan(&db_model, CompileOptions::default()).expect("compile hc_dyn_block");
+    assert_eq!(db_plan.dynamic_block_eliminations.len(), 1);
+    assert!(
+        db_plan.helmert_collapses.is_empty(),
+        "HelmertCollapse must not collapse (mu_s, u_s) referenced by Pass 4 DynamicBlock"
+    );
+    db_plan.replay_certificates().expect("replay hc_dyn_block");
+
+    // [P0-4] Mutating DynamicBlock `rewrite.reconstruct` to `Kernel::identity()` MUST be rejected!
+    let mut forged_db = db_plan.clone();
+    forged_db.dynamic_block_eliminations[0].rewrite.reconstruct =
+        numenomics_model::Kernel::identity();
+    assert!(
+        forged_db.replay_certificates().is_err(),
+        "verify_dynamic_block_wrapper_matches_cert MUST reject mutated Kernel::identity() reconstruct"
+    );
+    assert!(ReducedPosterior::bind(forged_db, &db_bound).is_err());
+
+    let db_post = ReducedPosterior::bind(db_plan, &db_bound).expect("bind hc_dyn_block");
+    let (lp, g) = eval_val_grad(&db_post, &vec![0.1; db_post.layout().total_dim]);
+    assert!(lp.is_finite() && g.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn hostile_gate_p0_3_helmert_ode_rhs_capture_declines_unsound_collapse() {
+    let src = r#"
+module test.helmert_ode
+
+model helmert_ode[G, seq Time, seq State = 1](
+    y: real[G],
+    y0: real[State],
+    ts: real[Time],
+) {
+    mu: real ~ normal(0.0, 2.0)
+    sigma: positive ~ half_normal(1.0)
+    plate g in G {
+        u[g]: real ~ normal(0.0, sigma)
+    }
+    sol = ode_rk45(y0, 0.0, ts) with |t, z| {
+        vec_like(z, -exp(mu) * z[0])
+    }
+    plate g in G {
+        observe y[g] ~ normal(mu + u[g] + sol[0, 0], 1.0)
+    }
+}
+"#;
+    let model = parse_model(src, "helmert_ode");
+    let bound = BoundData::new()
+        .with_dim("G", 4)
+        .with_dim("Time", 2)
+        .with_reals("y", vec![0.2, -0.1, 0.5, 0.3])
+        .with_reals("y0", vec![1.0])
+        .with_reals("ts", vec![0.5, 1.0]);
+
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile helmert_ode");
+    assert!(
+        plan.helmert_collapses.is_empty(),
+        "HelmertCollapse MUST decline when ode_rk45 RHS captures standalone `mu`"
+    );
+    plan.replay_certificates().expect("replay helmert_ode");
+    let post = ReducedPosterior::bind(plan, &bound).expect("bind helmert_ode");
+    let (lp, g) = eval_val_grad(&post, &vec![0.1; post.layout().total_dim]);
+    assert!(lp.is_finite() && g.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn astra_r1_p1_3_helmert_surviving_potential_scope_rewritten_and_verified() {
+    let src = r#"
+module test.helmert_surviving_potential
+
+model helmert_pot[G](y: real[G]) {
+    mu: real ~ normal(0.0, 2.0)
+    sigma: positive ~ half_normal(1.0)
+    plate g in G {
+        u[g]: real ~ normal(0.0, sigma)
+    }
+    plate g in G {
+        potential(mu, u) += normal_lpdf(y[g], mu + u[g], 1.0)
+    }
+}
+"#;
+    let model = parse_model(src, "helmert_pot");
+    let bound = BoundData::new()
+        .with_dim("G", 4)
+        .with_reals("y", vec![0.3, -0.4, 0.8, 0.1]);
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile helmert_pot");
+    assert_eq!(plan.helmert_collapses.len(), 1);
+    let hc = &plan.helmert_collapses[0];
+    assert!(hc.non_centered_zs);
+    // Surviving potential factor scope must exclude deleted (mu, u) and include (mu_eff, u_zs, sigma).
+    let sigma_var = plan
+        .post_constrained
+        .state_vars
+        .iter()
+        .find(|v| v.name == "sigma")
+        .expect("sigma state var")
+        .id;
+    let surviving_pot = plan
+        .post_constrained
+        .factors
+        .iter()
+        .find(|f| {
+            f.id != hc.collapsed_prior_factor
+                && matches!(f.kind, numenomics_model::FactorKind::Potential { .. })
+        })
+        .expect("surviving potential factor");
+    let numenomics_model::FactorKind::Potential { scope, .. } = &surviving_pot.kind else {
+        unreachable!();
+    };
+    assert!(!scope.contains(&hc.intercept_var));
+    assert!(!scope.contains(&hc.group_var));
+    assert!(scope.contains(&hc.mu_eff_var));
+    assert!(scope.contains(&hc.u_zs_var));
+    assert!(scope.contains(&sigma_var));
+    plan.replay_certificates()
+        .expect("helmert surviving potential replay_certificates must pass");
+    let post = ReducedPosterior::bind(plan, &bound).expect("bind helmert_pot");
+    let (lp, g) = eval_val_grad(&post, &vec![0.1; post.layout().total_dim]);
+    assert!(lp.is_finite() && g.iter().all(|v| v.is_finite()));
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn shared_v010_production_gates_agree_with_real_pass_admission_and_decline() {

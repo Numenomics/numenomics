@@ -1024,39 +1024,6 @@ impl ReducedPosterior {
         for gp in &plan.dense_gp_eliminations {
             dense_gp_blocks.push(bind_dense_gp_block(gp, &plan, &var_c_offset_map, data)?);
         }
-        let mut kronecker_gp_blocks = Vec::with_capacity(plan.kronecker_gp_eliminations.len());
-        for kgp in &plan.kronecker_gp_eliminations {
-            kronecker_gp_blocks.push(bind_kronecker_gp_block(
-                kgp,
-                &plan,
-                &var_c_offset_map,
-                data,
-            )?);
-        }
-        let mut helmert_blocks = Vec::with_capacity(plan.helmert_collapses.len());
-        for hc in &plan.helmert_collapses {
-            let group_len = resolve_dim_len_checked(&plan.model, hc.plate_dim, &data.dim_sizes)?;
-            let &mu_eff_offset = var_c_offset_map
-                .get(&hc.mu_eff_var)
-                .ok_or_else(|| format!("missing state offset for `{}`", hc.mu_eff_name))?;
-            let &u_zs_offset = var_c_offset_map
-                .get(&hc.u_zs_var)
-                .ok_or_else(|| format!("missing state offset for `{}`", hc.u_zs_name))?;
-            let mu_0 = resolve_scalar_expr(&plan, hc.mu_0, &var_c_offset_map, data)?;
-            let tau_0 = resolve_scalar_expr(&plan, hc.tau_0, &var_c_offset_map, data)?;
-            let sigma = resolve_scalar_expr(&plan, hc.sigma, &var_c_offset_map, data)?;
-            helmert_blocks.push(HelmertBlock {
-                intercept_name: hc.intercept_name.clone(),
-                group_name: hc.group_name.clone(),
-                group_len,
-                mu_eff_offset,
-                u_zs_offset,
-                mu_0,
-                tau_0,
-                sigma,
-                non_centered_zs: hc.non_centered_zs,
-            });
-        }
 
         let facts = build_posterior_facts(&plan, data);
 

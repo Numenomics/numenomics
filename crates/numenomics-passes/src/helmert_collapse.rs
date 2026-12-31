@@ -547,6 +547,42 @@ fn build_certified_helmert_collapse(
             &mut memo,
         );
     }
+    // Recompute canonical `Potential.scope` for every surviving `Potential` factor whose
+    // expression or pre-rewrite scope touched `mu` or `u`, removing deleted `VarId`s and adding
+    // `mu_eff`, `u_zs`, and (when non-centered) `sigma`.
+    let mut updated_scopes: Vec<(FactorId, Vec<VarId>)> = Vec::new();
+    for f in &post.factors {
+        if let FactorKind::Potential { expr, scope, .. } = &f.kind {
+            let pre_expr =
+                pre.factors
+                    .iter()
+                    .find(|pf| pf.id == f.id)
+                    .and_then(|pf| match &pf.kind {
+                        FactorKind::Potential { expr: pe, .. } => Some(*pe),
+                        _ => None,
+                    });
+            let touches_collapsed = pre_expr.is_some_and(|pe| {
+                expr_uses_var(pre, pe, mu_decl.id) || expr_uses_var(pre, pe, u_decl.id)
+            }) || scope.contains(&mu_decl.id)
+                || scope.contains(&u_decl.id);
+            if touches_collapsed {
+                let mut new_scope = Vec::new();
+                crate::logquad::collect_expr_vars(&post, *expr, &mut new_scope);
+                new_scope.sort_unstable();
+                new_scope.dedup();
+                updated_scopes.push((f.id, new_scope));
+            }
+        }
+    }
+    for (fid, new_scope) in updated_scopes {
+        if let Some(Factor {
+            kind: FactorKind::Potential { scope, .. },
+            ..
+        }) = post.factors.iter_mut().find(|f| f.id == fid)
+        {
+            *scope = new_scope;
+        }
+    }
 
     let mut prior_args = vec![mu_eff_ref, u_zs_ref, mu_0, tau_0, sigma];
     if non_centered_zs {
@@ -856,9 +892,22 @@ fn expr_uses_only_combined_sum(d: &Density<Constrained>, e: ExprId, mu: VarId, u
     };
     match &node.kind {
         ExprKind::Atom { .. } => true,
-        ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => args
+        ExprKind::Map { args, .. } => args
             .iter()
             .all(|&a| expr_uses_only_combined_sum(d, a, mu, u)),
+        ExprKind::Call { kernel, args } => {
+            // `HelmertCollapse` preserves `user_odes` verbatim without rewriting `ode.rhs`, so
+            // any reference to `mu` or `u` inside a called user ODE RHS would leave a dangling
+            // variable reference (or leak standalone `mu`/`u`).
+            if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                && let Some(ode) = d.user_ode(ode_id)
+                && (expr_uses_var(d, ode.rhs, mu) || expr_uses_var(d, ode.rhs, u))
+            {
+                return false;
+            }
+            args.iter()
+                .all(|&a| expr_uses_only_combined_sum(d, a, mu, u))
+        }
         ExprKind::Reduce { arg, .. } => expr_uses_only_combined_sum(d, *arg, mu, u),
         ExprKind::Gather { source, index, .. } => {
             expr_uses_only_combined_sum(d, *source, mu, u)
@@ -943,6 +992,11 @@ fn all_uses_are_combined_sum(
     mu_prior_id: FactorId,
     u_prior_id: FactorId,
 ) -> bool {
+    for ode in &d.user_odes {
+        if expr_uses_var(d, ode.rhs, mu) || expr_uses_var(d, ode.rhs, u) {
+            return false;
+        }
+    }
     for dv in &d.deterministic_vars {
         if let Some(init) = dv.init
             && !expr_uses_only_combined_sum(d, init, mu, u)
@@ -963,7 +1017,21 @@ fn all_uses_are_combined_sum(
         };
         let ok = match &f.kind {
             FactorKind::Dist { value, args, .. } => check(*value) && args.iter().all(|&a| check(a)),
-            FactorKind::Potential { expr, .. } => check(*expr),
+            FactorKind::Potential { expr, role, .. } => {
+                let role_leaks = match role {
+                    PotentialRole::FlatPrior { target } | PotentialRole::Prior { target, .. } => {
+                        *target == mu || *target == u
+                    }
+                    PotentialRole::Observed { is_missing, value } => {
+                        is_missing
+                            .is_some_and(|m| expr_uses_var(d, m, mu) || expr_uses_var(d, m, u))
+                            || value
+                                .is_some_and(|v| expr_uses_var(d, v, mu) || expr_uses_var(d, v, u))
+                    }
+                    PotentialRole::Raw => false,
+                };
+                !role_leaks && check(*expr)
+            }
             _ => !expr_uses_var_in_factor(d, f, mu) && !expr_uses_var_in_factor(d, f, u),
         };
         if !ok {

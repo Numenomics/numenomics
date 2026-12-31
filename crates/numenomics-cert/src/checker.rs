@@ -6698,24 +6698,7 @@ fn verify_non_gaussian_conjugate(
     w: &NonGaussianConjugateWitness,
 ) -> Result<(), CertError> {
     let invalid = |msg: String| CertError::InvalidConjugate(msg);
-    if pre.dims != post.dims
-        || pre.data_vars != post.data_vars
-        || pre.deterministic_vars != post.deterministic_vars
-    {
-        return Err(invalid(
-            "non-Gaussian conjugate rewrite must preserve dims, data_vars, and deterministic_vars"
-                .into(),
-        ));
-    }
-    if pre.exprs.len() > post.exprs.len()
-        || !(0..pre.exprs.len()).all(|i| {
-            #[allow(clippy::cast_possible_truncation)]
-            let eid = ExprId(i as u32);
-            pre.exprs.get(eid) == post.exprs.get(eid)
-        })
-    {
-        return Err(invalid("post.exprs must extend pre.exprs verbatim".into()));
-    }
+    ensure_frame_preserved(pre, post, FrameDetVars::Unchanged, invalid)?;
     if w.obs_factors.is_empty() {
         return Err(invalid(
             "non-Gaussian conjugate witness requires at least one observation factor".into(),
@@ -8898,6 +8881,34 @@ fn exprs_match_helmert_sum(
     u_zs: VarId,
     scale_opt: Option<ExprId>,
 ) -> bool {
+    let mut visited_odes = Vec::new();
+    exprs_match_helmert_sum_inner(
+        pre,
+        post,
+        pre_e,
+        post_e,
+        mu,
+        u,
+        mu_eff,
+        u_zs,
+        scale_opt,
+        &mut visited_odes,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn exprs_match_helmert_sum_inner(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    pre_e: ExprId,
+    post_e: ExprId,
+    mu: VarId,
+    u: VarId,
+    mu_eff: VarId,
+    u_zs: VarId,
+    scale_opt: Option<ExprId>,
+    visited_odes: &mut Vec<u32>,
+) -> bool {
     let is_u_use =
         |d: &Density<Constrained>, e: ExprId, target: VarId| -> Option<Option<(DimId, ExprId)>> {
             if is_direct_var_ref(d, e, target) {
@@ -8956,7 +8967,7 @@ fn exprs_match_helmert_sum(
         && a2.len() == 2
     {
         // Check `mu + u[idx] -> mu_eff + [sigma *] u_zs[idx]` (and commuted operand orders).
-        let check_pair = |m1: ExprId, u1: ExprId, m2: ExprId, u2: ExprId| -> bool {
+        let mut check_pair = |m1: ExprId, u1: ExprId, m2: ExprId, u2: ExprId| -> bool {
             if !is_direct_var_ref(pre, m1, mu) || !is_direct_var_ref(post, m2, mu_eff) {
                 return false;
             }
@@ -8967,8 +8978,17 @@ fn exprs_match_helmert_sum(
                 (Some(None), Some(None)) => true,
                 (Some(Some((d1, i1))), Some(Some((d2, i2)))) => {
                     d1 == d2
-                        && exprs_match_helmert_sum(
-                            pre, post, i1, i2, mu, u, mu_eff, u_zs, scale_opt,
+                        && exprs_match_helmert_sum_inner(
+                            pre,
+                            post,
+                            i1,
+                            i2,
+                            mu,
+                            u,
+                            mu_eff,
+                            u_zs,
+                            scale_opt,
+                            visited_odes,
                         )
                 }
                 _ => false,
@@ -8996,9 +9016,46 @@ fn exprs_match_helmert_sum(
     let Some(pairs) = zip_expr_children(&pre_n.kind, &post_n.kind) else {
         return false;
     };
-    pairs
-        .into_iter()
-        .all(|(a, b)| exprs_match_helmert_sum(pre, post, a, b, mu, u, mu_eff, u_zs, scale_opt))
+    if let ExprKind::Call { kernel, .. } = &pre_n.kind
+        && let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+    {
+        let (Some(pre_ode), Some(post_ode)) = (pre.user_ode(ode_id), post.user_ode(ode_id)) else {
+            return false;
+        };
+        if !visited_odes.contains(&ode_id) {
+            visited_odes.push(ode_id);
+            let rhs_ok = exprs_match_helmert_sum_inner(
+                pre,
+                post,
+                pre_ode.rhs,
+                post_ode.rhs,
+                mu,
+                u,
+                mu_eff,
+                u_zs,
+                scale_opt,
+                visited_odes,
+            );
+            visited_odes.pop();
+            if !rhs_ok {
+                return false;
+            }
+        }
+    }
+    pairs.into_iter().all(|(a, b)| {
+        exprs_match_helmert_sum_inner(
+            pre,
+            post,
+            a,
+            b,
+            mu,
+            u,
+            mu_eff,
+            u_zs,
+            scale_opt,
+            visited_odes,
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9043,12 +9100,43 @@ fn factors_match_helmert_sum(
         }
         (
             FactorKind::Potential {
-                expr: e1, role: r1, ..
+                expr: e1,
+                scope: s1,
+                role: r1,
             },
             FactorKind::Potential {
-                expr: e2, role: r2, ..
+                expr: e2,
+                scope: s2,
+                role: r2,
             },
-        ) => r1 == r2 && check(*e1, *e2),
+        ) => {
+            let role_leaks = matches!(
+                r1,
+                PotentialRole::FlatPrior { target } | PotentialRole::Prior { target, .. }
+                    if *target == mu || *target == u
+            ) || matches!(
+                r1,
+                PotentialRole::Observed { is_missing, value }
+                    if is_missing.is_some_and(|m| expr_refs_var(pre, m, mu) || expr_refs_var(pre, m, u))
+                        || value.is_some_and(|v| expr_refs_var(pre, v, mu) || expr_refs_var(pre, v, u))
+            );
+            if role_leaks || r1 != r2 || !check(*e1, *e2) {
+                return false;
+            }
+            let touches_collapsed = expr_refs_var(pre, *e1, mu)
+                || expr_refs_var(pre, *e1, u)
+                || s1.contains(&mu)
+                || s1.contains(&u);
+            if touches_collapsed {
+                let mut expected_scope = Vec::new();
+                collect_expr_vars(post, *e2, &mut expected_scope);
+                expected_scope.sort_unstable();
+                expected_scope.dedup();
+                *s2 == expected_scope
+            } else {
+                s1 == s2
+            }
+        }
         _ => pre_f == post_f && !factor_refs_var(pre, pre_f, mu) && !factor_refs_var(pre, pre_f, u),
     }
 }
@@ -9183,8 +9271,8 @@ fn verify_helmert_collapse(
     if post.state_vars.len() != pre.state_vars.len() {
         return Err(CertError::SurvivingStateMismatch);
     }
-    let mut saw_mu_eff = false;
-    let mut saw_u_zs = false;
+    let mut mu_eff_name: Option<&str> = None;
+    let mut u_zs_name: Option<&str> = None;
     let pre_names: BTreeSet<&str> = pre
         .state_vars
         .iter()
@@ -9198,19 +9286,23 @@ fn verify_helmert_collapse(
                 || post_v.kind != VarKind::Param
                 || post_v.ty.dtype != Dtype::Real
                 || post_v.ty.support != Support::Real
+                || post_v.ty.stage != Stage::Param
                 || !post_v.ty.dims.is_empty()
+                || post_v.init.is_some()
                 || post_v.name.trim().is_empty()
                 || pre_names.contains(post_v.name.as_str())
             {
                 return Err(invalid("invalid mu_eff replacement state variable".into()));
             }
-            saw_mu_eff = true;
+            mu_eff_name = Some(post_v.name.as_str());
         } else if pre_v.id == w.group_var {
             if post_v.id != w.u_zs_var
                 || post_v.kind != VarKind::Param
                 || post_v.ty.dtype != Dtype::Real
                 || post_v.ty.support != Support::ZeroSum(w.plate_dim)
+                || post_v.ty.stage != Stage::Param
                 || post_v.ty.dims.as_slice() != [w.plate_dim]
+                || post_v.init.is_some()
                 || post_v.name.trim().is_empty()
                 || pre_names.contains(post_v.name.as_str())
             {
@@ -9219,16 +9311,39 @@ fn verify_helmert_collapse(
                         .into(),
                 ));
             }
-            saw_u_zs = true;
+            u_zs_name = Some(post_v.name.as_str());
         } else if pre_v != post_v {
             return Err(CertError::SurvivingStateMismatch);
         }
     }
-    if !saw_mu_eff || !saw_u_zs {
+    let (Some(mu_eff_name), Some(u_zs_name)) = (mu_eff_name, u_zs_name) else {
         return Err(CertError::SurvivingStateMismatch);
+    };
+    if mu_eff_name == u_zs_name {
+        return Err(invalid(format!(
+            "mu_eff and u_zs must have distinct names, got duplicate `{mu_eff_name}`"
+        )));
     }
 
-    // 6. Verify deterministic variables and surviving factors ONLY use `mu` and `u` via `mu + u[...]`.
+    // 6. Verify user ODEs, deterministic variables, and surviving factors never leak deleted
+    //    `mu` or `u`, and only use them via combined `mu + u[...]`.
+    for ode in &pre.user_odes {
+        if expr_refs_var(pre, ode.rhs, w.intercept_var) || expr_refs_var(pre, ode.rhs, w.group_var)
+        {
+            return Err(invalid(
+                "user ODE RHS references collapsed intercept or group variable".into(),
+            ));
+        }
+    }
+    for ode in &post.user_odes {
+        if expr_refs_var(post, ode.rhs, w.intercept_var)
+            || expr_refs_var(post, ode.rhs, w.group_var)
+        {
+            return Err(invalid(
+                "post user ODE RHS references deleted intercept or group variable".into(),
+            ));
+        }
+    }
     if post.deterministic_vars.len() != pre.deterministic_vars.len() {
         return Err(invalid(
             "deterministic_vars count must be preserved by Helmert collapse".into(),
@@ -9304,36 +9419,28 @@ fn verify_helmert_collapse(
     let collapsed_f = find_factor(&post.factors, w.collapsed_prior_factor).ok_or_else(|| {
         CertError::InvalidPostFactors("collapsed_prior_factor not found in post.factors".into())
     })?;
-    match &collapsed_f.kind {
-        FactorKind::Potential {
-            expr,
-            role: PotentialRole::Raw,
-            ..
-        } if collapsed_f.plates.is_empty() && collapsed_f.modifier.is_none() => {
-            let valid_call = matches!(
-                post.exprs.get(*expr).map(|n| &n.kind),
-                Some(ExprKind::Call { kernel, args })
-                    if kernel.0 == HELMERT_COLLAPSED_PRIOR_KERNEL
-                        && ((w.non_centered_zs && args.len() == 6 && is_const_real_val(post, args[5], 1.0))
-                            || (!w.non_centered_zs && args.len() == 5))
-                        && is_direct_var_ref(post, args[0], w.mu_eff_var)
-                        && is_direct_var_ref(post, args[1], w.u_zs_var)
-                        && args[2] == w.mu_0
-                        && args[3] == w.tau_0
-                        && args[4] == w.sigma
-            );
-            if !valid_call {
-                return Err(invalid(
-                    "collapsed_prior_factor must call helmert.intercept_mean_prior(mu_eff, u_zs, mu_0, tau_0, sigma)"
-                        .into(),
-                ));
-            }
-        }
-        _ => {
-            return Err(invalid(
-                "collapsed_prior_factor must be unmodified plate-free Potential".into(),
-            ));
-        }
+    let mut expected_scope = vec![w.mu_eff_var, w.u_zs_var];
+    collect_expr_vars(pre, w.mu_0, &mut expected_scope);
+    collect_expr_vars(pre, w.tau_0, &mut expected_scope);
+    collect_expr_vars(pre, w.sigma, &mut expected_scope);
+    let expr = extract_raw_marginal_potential(collapsed_f, expected_scope, "Helmert collapse")?;
+    let valid_call = matches!(
+        post.exprs.get(expr).map(|n| &n.kind),
+        Some(ExprKind::Call { kernel, args })
+            if kernel.0 == HELMERT_COLLAPSED_PRIOR_KERNEL
+                && ((w.non_centered_zs && args.len() == 6 && is_const_real_val(post, args[5], 1.0))
+                    || (!w.non_centered_zs && args.len() == 5))
+                && is_direct_var_ref(post, args[0], w.mu_eff_var)
+                && is_direct_var_ref(post, args[1], w.u_zs_var)
+                && args[2] == w.mu_0
+                && args[3] == w.tau_0
+                && args[4] == w.sigma
+    );
+    if !valid_call {
+        return Err(invalid(
+            "collapsed_prior_factor must call helmert.intercept_mean_prior(mu_eff, u_zs, mu_0, tau_0, sigma)"
+                .into(),
+        ));
     }
 
     Ok(())
@@ -9363,9 +9470,24 @@ fn verify_partial_center(
 ) -> Result<(), CertError> {
     let invalid = |msg: String| CertError::InvalidPartialCenter(msg);
 
-    // 1. Validate `alpha_bits` in `[0.0, 1.0]`.
+    // 1. Validate `alpha_bits` in `[0.0, 1.0]` and length compatibility with static `plate_dim`.
     if w.alpha_bits.is_empty() {
         return Err(invalid("alpha_bits must be non-empty".into()));
+    }
+    let plate_decl = pre
+        .dims
+        .iter()
+        .find(|d| d.id == w.plate_dim)
+        .ok_or_else(|| invalid("plate_dim not found in pre.dims".into()))?;
+    if let numenomics_model::Size::Static(n) = plate_decl.size
+        && w.alpha_bits.len() != 1
+        && w.alpha_bits.len() != n
+    {
+        return Err(invalid(format!(
+            "alpha_bits length {} does not match static plate_dim `{}` size {n} (expected 1 or {n})",
+            w.alpha_bits.len(),
+            plate_decl.name
+        )));
     }
     for &bits in &w.alpha_bits {
         let a = f64::from_bits(bits);
@@ -9445,9 +9567,12 @@ fn verify_partial_center(
     for (pre_v, post_v) in pre.state_vars.iter().zip(&post.state_vars) {
         if pre_v.id == w.centered_var {
             if post_v.id != w.partial_var
+                || post_v.kind != VarKind::Param
                 || post_v.ty.dtype != Dtype::Real
                 || post_v.ty.support != Support::Real
+                || post_v.ty.stage != Stage::Param
                 || post_v.ty.dims.as_slice() != [w.plate_dim]
+                || post_v.init.is_some()
                 || post_v.name.trim().is_empty()
                 || pre
                     .state_vars
@@ -9542,33 +9667,23 @@ fn verify_partial_center(
     let partial_prior = find_factor(&post.factors, w.partial_prior_factor_id).ok_or_else(|| {
         CertError::InvalidPostFactors("partial_prior_factor_id not found in post.factors".into())
     })?;
-    match &partial_prior.kind {
-        FactorKind::Potential {
-            expr,
-            role: PotentialRole::Raw,
-            ..
-        } if partial_prior.plates.is_empty() && partial_prior.modifier.is_none() => {
-            let valid = matches!(
-                post.exprs.get(*expr).map(|n| &n.kind),
-                Some(ExprKind::Call { kernel, args })
-                    if kernel.0 == PARTIAL_CENTER_PRIOR_KERNEL
-                        && args.len() == 2 + w.alpha_bits.len()
-                        && is_direct_var_ref(post, args[0], w.partial_var)
-                        && args[1] == post_scale
-                        && check_alpha_const_args(post, &args[2..], &w.alpha_bits)
-            );
-            if !valid {
-                return Err(invalid(
-                    "partial_prior_factor must call partial_center.prior(partial_var, scale, alpha...)"
-                        .into(),
-                ));
-            }
-        }
-        _ => {
-            return Err(invalid(
-                "partial_prior_factor must be unmodified plate-free Potential".into(),
-            ));
-        }
+    let mut expected_scope = vec![w.partial_var];
+    collect_expr_vars(post, post_scale, &mut expected_scope);
+    let expr = extract_raw_marginal_potential(partial_prior, expected_scope, "partial centering")?;
+    let valid = matches!(
+        post.exprs.get(expr).map(|n| &n.kind),
+        Some(ExprKind::Call { kernel, args })
+            if kernel.0 == PARTIAL_CENTER_PRIOR_KERNEL
+                && args.len() == 2 + w.alpha_bits.len()
+                && is_direct_var_ref(post, args[0], w.partial_var)
+                && args[1] == post_scale
+                && check_alpha_const_args(post, &args[2..], &w.alpha_bits)
+    );
+    if !valid {
+        return Err(invalid(
+            "partial_prior_factor must call partial_center.prior(partial_var, scale, alpha...)"
+                .into(),
+        ));
     }
 
     Ok(())
@@ -10023,22 +10138,30 @@ fn verify_kronecker_gp(
     let marg = find_factor(&post.factors, w.marginal_factor_id).ok_or_else(|| {
         CertError::InvalidPostFactors("marginal_factor_id not found in post.factors".into())
     })?;
-    match &marg.kind {
-        FactorKind::Potential {
-            expr,
-            scope,
-            role: PotentialRole::Raw,
-        } if marg.plates.is_empty()
-            && marg.modifier.is_none()
-            && scope.contains(&w.obs_var)
-            && w.eliminated_var.is_none_or(|ev| !scope.contains(&ev))
-            && kronecker_gp_call_args_match(post, *expr, KERNEL_KRONECKER_GP_MARGINAL, w) => {}
-        _ => {
-            return Err(invalid(
-                "marginal_factor_id must be unmodified plate-free Potential calling kronecker_gp.marginal with exact witness arguments"
-                    .into(),
-            ));
-        }
+    let mut expected_scope = Vec::new();
+    collect_expr_vars(pre, w.prior_mean, &mut expected_scope);
+    collect_expr_vars(pre, w.inputs1, &mut expected_scope);
+    collect_expr_vars(pre, w.inputs2, &mut expected_scope);
+    for &p in w.params1.iter().chain(&w.params2) {
+        collect_expr_vars(pre, p, &mut expected_scope);
+    }
+    if let Some(j1) = w.jitter1 {
+        collect_expr_vars(pre, j1, &mut expected_scope);
+    }
+    if let Some(j2) = w.jitter2 {
+        collect_expr_vars(pre, j2, &mut expected_scope);
+    }
+    collect_expr_vars(pre, w.obs_sd, &mut expected_scope);
+    expected_scope.push(w.obs_var);
+    if let Some(elim_var) = w.eliminated_var {
+        expected_scope.retain(|&v| v != elim_var);
+    }
+    let marg_expr = extract_raw_marginal_potential(marg, expected_scope, "Kronecker GP")?;
+    if !kronecker_gp_call_args_match(post, marg_expr, KERNEL_KRONECKER_GP_MARGINAL, w) {
+        return Err(invalid(
+            "marginal_factor_id must be unmodified plate-free Potential calling kronecker_gp.marginal with exact witness arguments"
+                .into(),
+        ));
     }
 
     Ok(())
@@ -13803,7 +13926,7 @@ mod tests {
         // 8. Mutant: plated Gamma-Poisson (`plate_dim.is_some()`) claiming raw scalar
         //    `gammaPoisson_prod_fiberwise_sound` without `+trusted:plate_fiberwise_composition`
         //    -> UnknownTheorem!
-        let mut plated_gp_w = valid_w;
+        let mut plated_gp_w = valid_w.clone();
         plated_gp_w.family = ConjugateFamily::GammaPoisson;
         assert!(plated_gp_w.plate_dim.is_some());
         assert_eq!(
@@ -13824,5 +13947,943 @@ mod tests {
             ),
             Err(CertError::UnknownTheorem { .. })
         ));
+
+        // 9. [Hostile Gate P0-4] Mutant: tampered `post.user_odes` -> REJECTED!
+        let mut ode_post = post.clone();
+        ode_post.user_odes.push(numenomics_model::UserOdeDef {
+            id: 0,
+            time_var: VarId(99),
+            state_var: VarId(98),
+            state_dim: g_dim,
+            rhs: zero,
+            stiff: false,
+            span: sp,
+        });
+        assert!(
+            verify_certificate(
+                &pre,
+                &ode_post,
+                &seal(
+                    &pre,
+                    &ode_post,
+                    RULE_CONJUGATE_BETA_BINOMIAL,
+                    THEOREM_CONJUGATE_BETA_BINOMIAL,
+                    valid_w.clone()
+                )
+            )
+            .is_err(),
+            "verify_non_gaussian_conjugate MUST reject altered post.user_odes"
+        );
+
+        // 10. [Hostile Gate P0-4] Mutant: signed-zero `+0.0` -> `-0.0` mutation in `post.exprs` -> REJECTED!
+        let mut neg_zero_post = post.clone();
+        let mut rebuilt = numenomics_model::ExprStore::default();
+        for (idx, node) in post.exprs.nodes().iter().enumerate() {
+            if idx == zero.0 as usize {
+                rebuilt.push(
+                    ExprKind::Atom {
+                        atom: Atom::Const(Literal::Real(-0.0)),
+                        dims: vec![],
+                    },
+                    node.span,
+                );
+            } else {
+                rebuilt.push(node.kind.clone(), node.span);
+            }
+        }
+        neg_zero_post.exprs = rebuilt;
+        assert!(
+            verify_certificate(
+                &pre,
+                &neg_zero_post,
+                &seal(
+                    &pre,
+                    &neg_zero_post,
+                    RULE_CONJUGATE_BETA_BINOMIAL,
+                    THEOREM_CONJUGATE_BETA_BINOMIAL,
+                    valid_w.clone()
+                )
+            )
+            .is_err(),
+            "verify_non_gaussian_conjugate MUST reject bit-level +0.0 vs -0.0 mutation in post.exprs"
+        );
+
+        // 11. [Hostile Gate P0-4] Mutant: cyclic / forward-ref appended expression in `post.exprs` -> REJECTED!
+        let mut cyclic_post = post.clone();
+        #[allow(clippy::cast_possible_truncation)]
+        let self_id = ExprId(cyclic_post.exprs.len() as u32);
+        cyclic_post.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Neg,
+                args: vec![self_id],
+            },
+            sp,
+        );
+        assert!(
+            verify_certificate(
+                &pre,
+                &cyclic_post,
+                &seal(
+                    &pre,
+                    &cyclic_post,
+                    RULE_CONJUGATE_BETA_BINOMIAL,
+                    THEOREM_CONJUGATE_BETA_BINOMIAL,
+                    valid_w
+                )
+            )
+            .is_err(),
+            "verify_non_gaussian_conjugate MUST reject forward-ref/cyclic post.exprs suffix"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn hostile_gate_p0_3_p0_4_p1_2_cert_verifier_tamper_controls() {
+        use numenomics_model::{KernelId, Model, Size, Ty, UserOdeDef, VarDecl};
+
+        let sp = SourceSpan::SYNTHETIC;
+
+        // ---- A. HelmertCollapse: ODE capture bypass (P0-3), duplicate names (P0-4), bad scope (P0-4) ----
+        let mut hc_model = Model::new("hc_tamper_test", None, sp);
+        let g_dim = hc_model.add_dim("G", Size::Static(4), DimKind::Set, sp);
+        let t_dim = hc_model.add_dim("T", Size::Static(2), DimKind::Seq, sp);
+        let zero = hc_model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(0.0)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let one = hc_model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(1.0)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let two = hc_model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(2.0)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let mu_var = hc_model.add_var(
+            "mu",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![],
+                support: Support::Real,
+                stage: Stage::Param,
+            },
+            None,
+            sp,
+        );
+        let sigma_var = hc_model.add_var(
+            "sigma",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![],
+                support: Support::Lower(zero),
+                stage: Stage::Param,
+            },
+            None,
+            sp,
+        );
+        let u_var = hc_model.add_var(
+            "u",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![g_dim],
+                support: Support::Real,
+                stage: Stage::Param,
+            },
+            None,
+            sp,
+        );
+        let y_var = hc_model.add_var(
+            "y",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![g_dim],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            sp,
+        );
+        let mu_eff_var = VarId(10);
+        let u_zs_var = VarId(11);
+        let ode_t_var = VarId(20);
+        let ode_z_var = VarId(21);
+
+        let mu_ref = hc_model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(mu_var),
+                dims: vec![],
+            },
+            sp,
+        );
+        let sigma_ref = hc_model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(sigma_var),
+                dims: vec![],
+            },
+            sp,
+        );
+        let u_ref = hc_model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(u_var),
+                dims: vec![],
+            },
+            sp,
+        );
+        let y_ref = hc_model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(y_var),
+                dims: vec![],
+            },
+            sp,
+        );
+        let g_idx = hc_model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(g_dim),
+                dims: vec![],
+            },
+            sp,
+        );
+        let u_g = hc_model.exprs.push(
+            ExprKind::Gather {
+                source: u_ref,
+                dim: g_dim,
+                axis: 0,
+                index: g_idx,
+            },
+            sp,
+        );
+        let y_g = hc_model.exprs.push(
+            ExprKind::Gather {
+                source: y_ref,
+                dim: g_dim,
+                axis: 0,
+                index: g_idx,
+            },
+            sp,
+        );
+        let mu_plus_u_g = hc_model.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Add,
+                args: vec![mu_ref, u_g],
+            },
+            sp,
+        );
+        // An ODE RHS that captures standalone `mu`!
+        let ode_rhs_captures_mu = hc_model.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Mul,
+                args: vec![mu_ref, one],
+            },
+            sp,
+        );
+        let ode_call_expr = hc_model.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new("ode.user_rk45.0"),
+                args: vec![one],
+            },
+            sp,
+        );
+        hc_model.factors = vec![
+            Factor {
+                id: FactorId(0),
+                plates: vec![],
+                kind: FactorKind::Dist {
+                    family: DistFamily::Normal,
+                    value: mu_ref,
+                    args: vec![zero, two],
+                    role: FactorRole::Latent,
+                },
+                modifier: None,
+                span: sp,
+            },
+            Factor {
+                id: FactorId(1),
+                plates: vec![g_dim],
+                kind: FactorKind::Dist {
+                    family: DistFamily::Normal,
+                    value: u_g,
+                    args: vec![zero, sigma_ref],
+                    role: FactorRole::Latent,
+                },
+                modifier: None,
+                span: sp,
+            },
+            Factor {
+                id: FactorId(2),
+                plates: vec![g_dim],
+                kind: FactorKind::Dist {
+                    family: DistFamily::Normal,
+                    value: y_g,
+                    args: vec![mu_plus_u_g, one],
+                    role: FactorRole::Observed,
+                },
+                modifier: None,
+                span: sp,
+            },
+        ];
+        let base_pre = hc_model.to_constrained_density();
+
+        let mut valid_hc_post = base_pre.clone();
+        valid_hc_post.state_vars[0] = VarDecl {
+            id: mu_eff_var,
+            name: "mu_eff".into(),
+            kind: VarKind::Param,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: vec![],
+                support: Support::Real,
+                stage: Stage::Param,
+            },
+            init: None,
+            span: sp,
+        };
+        valid_hc_post.state_vars[2] = VarDecl {
+            id: u_zs_var,
+            name: "u_zs".into(),
+            kind: VarKind::Param,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: vec![g_dim],
+                support: Support::ZeroSum(g_dim),
+                stage: Stage::Param,
+            },
+            init: None,
+            span: sp,
+        };
+        let mu_eff_ref = valid_hc_post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(mu_eff_var),
+                dims: vec![],
+            },
+            sp,
+        );
+        let u_zs_ref = valid_hc_post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(u_zs_var),
+                dims: vec![],
+            },
+            sp,
+        );
+        let u_zs_g = valid_hc_post.exprs.push(
+            ExprKind::Gather {
+                source: u_zs_ref,
+                dim: g_dim,
+                axis: 0,
+                index: g_idx,
+            },
+            sp,
+        );
+        let mu_eff_plus_u_zs = valid_hc_post.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Add,
+                args: vec![mu_eff_ref, u_zs_g],
+            },
+            sp,
+        );
+        let collapsed_expr = valid_hc_post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(HELMERT_COLLAPSED_PRIOR_KERNEL),
+                args: vec![mu_eff_ref, u_zs_ref, zero, two, sigma_ref],
+            },
+            sp,
+        );
+        valid_hc_post.factors = vec![
+            Factor {
+                id: FactorId(2),
+                plates: vec![g_dim],
+                kind: FactorKind::Dist {
+                    family: DistFamily::Normal,
+                    value: y_g,
+                    args: vec![mu_eff_plus_u_zs, one],
+                    role: FactorRole::Observed,
+                },
+                modifier: None,
+                span: sp,
+            },
+            Factor {
+                id: FactorId(3),
+                plates: vec![],
+                kind: FactorKind::Potential {
+                    expr: collapsed_expr,
+                    scope: vec![sigma_var, mu_eff_var, u_zs_var],
+                    role: PotentialRole::Raw,
+                },
+                modifier: None,
+                span: sp,
+            },
+        ];
+
+        let hc_w = HelmertCollapseWitness {
+            intercept_var: mu_var,
+            group_var: u_var,
+            plate_dim: g_dim,
+            mu_eff_var,
+            u_zs_var,
+            intercept_prior_factor: FactorId(0),
+            group_prior_factor: FactorId(1),
+            mu_0: zero,
+            tau_0: two,
+            sigma: sigma_ref,
+            collapsed_prior_factor: FactorId(3),
+            non_centered_zs: false,
+        };
+        let seal_hc = |pr: &Density<Constrained>, po: &Density<Constrained>| {
+            RewriteCertificate::seal(
+                RULE_HELMERT_COLLAPSE,
+                THEOREM_HELMERT_COLLAPSE,
+                pr.model_hash,
+                pr.content_hash(),
+                po.content_hash(),
+                CertWitness::HelmertCollapse(hc_w.clone()),
+            )
+        };
+
+        // Control: valid Helmert collapse passes.
+        verify_certificate(
+            &base_pre,
+            &valid_hc_post,
+            &seal_hc(&base_pre, &valid_hc_post),
+        )
+        .expect("valid HelmertCollapse must pass");
+
+        // Mutant A1 [P0-3]: ODE RHS captures standalone `mu`, called from surviving factor -> REJECTED!
+        let mut ode_pre = base_pre.clone();
+        ode_pre.user_odes.push(UserOdeDef {
+            id: 0,
+            time_var: ode_t_var,
+            state_var: ode_z_var,
+            state_dim: t_dim,
+            rhs: ode_rhs_captures_mu,
+            stiff: false,
+            span: sp,
+        });
+        ode_pre.factors.push(Factor {
+            id: FactorId(9),
+            plates: vec![],
+            kind: FactorKind::Potential {
+                expr: ode_call_expr,
+                scope: vec![mu_var],
+                role: PotentialRole::Raw,
+            },
+            modifier: None,
+            span: sp,
+        });
+        let mut ode_post = valid_hc_post.clone();
+        ode_post.user_odes = ode_pre.user_odes.clone();
+        ode_post.factors.push(Factor {
+            id: FactorId(9),
+            plates: vec![],
+            kind: FactorKind::Potential {
+                expr: ode_call_expr,
+                scope: vec![mu_var],
+                role: PotentialRole::Raw,
+            },
+            modifier: None,
+            span: sp,
+        });
+        assert!(
+            verify_certificate(&ode_pre, &ode_post, &seal_hc(&ode_pre, &ode_post)).is_err(),
+            "verify_helmert_collapse MUST reject forged certificate when user ODE RHS captures mu"
+        );
+
+        // Mutant A2 [P0-4]: duplicate `mu_eff.name == u_zs.name` -> REJECTED!
+        let mut dup_name_post = valid_hc_post.clone();
+        dup_name_post.state_vars[2].name = "mu_eff".into();
+        assert!(
+            verify_certificate(
+                &base_pre,
+                &dup_name_post,
+                &seal_hc(&base_pre, &dup_name_post)
+            )
+            .is_err(),
+            "verify_helmert_collapse MUST reject duplicate mu_eff.name == u_zs.name"
+        );
+
+        // Mutant A3 [P0-4]: non-canonical Potential.scope on `collapsed_prior_factor` -> REJECTED!
+        let mut bad_scope_post = valid_hc_post.clone();
+        if let FactorKind::Potential { scope, .. } = &mut bad_scope_post.factors[1].kind {
+            *scope = vec![mu_eff_var]; // omitted sigma_var and u_zs_var
+        }
+        assert!(
+            verify_certificate(
+                &base_pre,
+                &bad_scope_post,
+                &seal_hc(&base_pre, &bad_scope_post)
+            )
+            .is_err(),
+            "verify_helmert_collapse MUST reject non-canonical collapsed_prior_factor scope"
+        );
+
+        // Mutant A4 [Astra R1 P1 #3]: stale or forged surviving Potential.scope -> REJECTED!
+        let mut pot_pre = base_pre.clone();
+        pot_pre.factors.push(Factor {
+            id: FactorId(8),
+            plates: vec![g_dim],
+            kind: FactorKind::Potential {
+                expr: mu_plus_u_g,
+                scope: vec![mu_var, u_var],
+                role: PotentialRole::Raw,
+            },
+            modifier: None,
+            span: sp,
+        });
+        let mut pot_post_ok = valid_hc_post.clone();
+        pot_post_ok.factors.push(Factor {
+            id: FactorId(8),
+            plates: vec![g_dim],
+            kind: FactorKind::Potential {
+                expr: mu_eff_plus_u_zs,
+                scope: vec![mu_eff_var, u_zs_var],
+                role: PotentialRole::Raw,
+            },
+            modifier: None,
+            span: sp,
+        });
+        verify_certificate(&pot_pre, &pot_post_ok, &seal_hc(&pot_pre, &pot_post_ok))
+            .expect("surviving Potential with rewritten canonical scope must pass");
+        let mut pot_post_stale = pot_post_ok.clone();
+        if let FactorKind::Potential { scope, .. } = &mut pot_post_stale.factors[2].kind {
+            *scope = vec![mu_var, u_var]; // stale pre-collapse scope!
+        }
+        assert!(
+            verify_certificate(
+                &pot_pre,
+                &pot_post_stale,
+                &seal_hc(&pot_pre, &pot_post_stale)
+            )
+            .is_err(),
+            "verify_helmert_collapse MUST reject stale surviving Potential.scope"
+        );
+        let mut pot_post_forged = pot_post_ok;
+        if let FactorKind::Potential { scope, .. } = &mut pot_post_forged.factors[2].kind {
+            *scope = vec![mu_eff_var]; // missing u_zs_var
+        }
+        assert!(
+            verify_certificate(
+                &pot_pre,
+                &pot_post_forged,
+                &seal_hc(&pot_pre, &pot_post_forged)
+            )
+            .is_err(),
+            "verify_helmert_collapse MUST reject forged surviving Potential.scope"
+        );
+
+        // Mutant A5 [Astra R1 P2 #4]: replacement state decl metadata (kind/stage/init) -> REJECTED!
+        let mut bad_hc_kind = valid_hc_post.clone();
+        bad_hc_kind.state_vars[0].kind = VarKind::Deterministic;
+        assert!(
+            verify_certificate(&base_pre, &bad_hc_kind, &seal_hc(&base_pre, &bad_hc_kind)).is_err(),
+            "verify_helmert_collapse MUST reject non-Param mu_eff"
+        );
+        let mut bad_hc_stage = valid_hc_post.clone();
+        bad_hc_stage.state_vars[2].ty.stage = Stage::Data;
+        assert!(
+            verify_certificate(&base_pre, &bad_hc_stage, &seal_hc(&base_pre, &bad_hc_stage))
+                .is_err(),
+            "verify_helmert_collapse MUST reject Stage::Data u_zs"
+        );
+        let mut bad_hc_init = valid_hc_post.clone();
+        bad_hc_init.state_vars[0].init = Some(zero);
+        assert!(
+            verify_certificate(&base_pre, &bad_hc_init, &seal_hc(&base_pre, &bad_hc_init)).is_err(),
+            "verify_helmert_collapse MUST reject non-None init on mu_eff"
+        );
+
+        // ---- B. PartialCenter [P0-4]: alpha_bits.len() != 1 && != static plate_dim size ----
+        let pc_var = VarId(12);
+        let build_pc = |alphas: &[f64]| {
+            let mut pc_post = base_pre.clone();
+            pc_post.state_vars[2] = VarDecl {
+                id: pc_var,
+                name: "u_pc".into(),
+                kind: VarKind::Param,
+                ty: base_pre.state_vars[2].ty.clone(),
+                init: None,
+                span: sp,
+            };
+            let z_ref = pc_post.exprs.push(
+                ExprKind::Atom {
+                    atom: Atom::Ref(pc_var),
+                    dims: vec![],
+                },
+                sp,
+            );
+            let mut a_exprs = Vec::new();
+            let mut a_bits = Vec::new();
+            for &a in alphas {
+                a_bits.push(a.to_bits());
+                a_exprs.push(pc_post.exprs.push(
+                    ExprKind::Atom {
+                        atom: Atom::Const(Literal::Real(a)),
+                        dims: vec![],
+                    },
+                    sp,
+                ));
+            }
+            let mut fwd_args = vec![zero, sigma_ref, z_ref];
+            fwd_args.extend_from_slice(&a_exprs);
+            let fwd_init = pc_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(PARTIAL_CENTER_FWD_KERNEL),
+                    args: fwd_args,
+                },
+                sp,
+            );
+            let mut det = base_pre.state_vars[2].clone();
+            det.kind = VarKind::Deterministic;
+            det.init = Some(fwd_init);
+            pc_post.deterministic_vars.push(det);
+
+            let mut prior_args = vec![z_ref, sigma_ref];
+            prior_args.extend_from_slice(&a_exprs);
+            let prior_e = pc_post.exprs.push(
+                ExprKind::Call {
+                    kernel: KernelId::new(PARTIAL_CENTER_PRIOR_KERNEL),
+                    args: prior_args,
+                },
+                sp,
+            );
+            pc_post.factors.retain(|f| f.id != FactorId(1));
+            pc_post.factors.push(Factor {
+                id: FactorId(4),
+                plates: vec![],
+                kind: FactorKind::Potential {
+                    expr: prior_e,
+                    scope: vec![sigma_var, pc_var],
+                    role: PotentialRole::Raw,
+                },
+                modifier: None,
+                span: sp,
+            });
+            let w = PartialCenterWitness {
+                centered_var: u_var,
+                partial_var: pc_var,
+                plate_dim: g_dim,
+                prior_factor_id: FactorId(1),
+                partial_prior_factor_id: FactorId(4),
+                loc: zero,
+                scale: sigma_ref,
+                alpha_bits: a_bits,
+            };
+            let cert = RewriteCertificate::seal(
+                RULE_PARTIAL_CENTER,
+                THEOREM_PARTIAL_CENTER,
+                base_pre.model_hash,
+                base_pre.content_hash(),
+                pc_post.content_hash(),
+                CertWitness::PartialCenter(w),
+            );
+            (pc_post, cert)
+        };
+
+        // Valid lengths for static plate_dim size 4: 1 (uniform) and 4 (per-group).
+        let (pc_ok1, cert_ok1) = build_pc(&[0.5]);
+        verify_certificate(&base_pre, &pc_ok1, &cert_ok1).expect("alpha len 1 valid");
+        let (pc_ok4, cert_ok4) = build_pc(&[0.1, 0.3, 0.7, 0.9]);
+        verify_certificate(&base_pre, &pc_ok4, &cert_ok4).expect("alpha len 4 valid");
+
+        // Invalid lengths for static plate_dim size 4: 2 and 5 -> REJECTED!
+        let (pc_bad2, cert_bad2) = build_pc(&[0.2, 0.8]);
+        assert!(
+            verify_certificate(&base_pre, &pc_bad2, &cert_bad2).is_err(),
+            "verify_partial_center MUST reject alpha_bits.len()=2 for static plate_dim size 4"
+        );
+        let (pc_bad5, cert_bad5) = build_pc(&[0.1, 0.2, 0.3, 0.4, 0.5]);
+        assert!(
+            verify_certificate(&base_pre, &pc_bad5, &cert_bad5).is_err(),
+            "verify_partial_center MUST reject alpha_bits.len()=5 for static plate_dim size 4"
+        );
+
+        // [Astra R1 P2 #4] PartialCenter replacement state decl metadata (kind/stage/init) -> REJECTED!
+        let reseal_pc = |po: &Density<Constrained>, base_cert: &RewriteCertificate| {
+            RewriteCertificate::seal(
+                RULE_PARTIAL_CENTER,
+                THEOREM_PARTIAL_CENTER,
+                base_pre.model_hash,
+                base_pre.content_hash(),
+                po.content_hash(),
+                base_cert.witness.clone(),
+            )
+        };
+        let mut pc_bad_kind = pc_ok1.clone();
+        pc_bad_kind.state_vars[2].kind = VarKind::Deterministic;
+        assert!(
+            verify_certificate(&base_pre, &pc_bad_kind, &reseal_pc(&pc_bad_kind, &cert_ok1))
+                .is_err(),
+            "verify_partial_center MUST reject non-Param partial_var"
+        );
+        let mut pc_bad_stage = pc_ok1.clone();
+        pc_bad_stage.state_vars[2].ty.stage = Stage::Data;
+        assert!(
+            verify_certificate(
+                &base_pre,
+                &pc_bad_stage,
+                &reseal_pc(&pc_bad_stage, &cert_ok1)
+            )
+            .is_err(),
+            "verify_partial_center MUST reject Stage::Data partial_var"
+        );
+        let mut pc_bad_init = pc_ok1.clone();
+        pc_bad_init.state_vars[2].init = Some(zero);
+        assert!(
+            verify_certificate(&base_pre, &pc_bad_init, &reseal_pc(&pc_bad_init, &cert_ok1))
+                .is_err(),
+            "verify_partial_center MUST reject non-None init on partial_var"
+        );
+
+        // ---- C. Kronecker GP [P1-2]: non-canonical Potential.scope -> REJECTED! ----
+        let mut kmodel = Model::new("kgp_scope_test", None, sp);
+        let d1 = kmodel.add_dim("N1", Size::Static(3), DimKind::Set, sp);
+        let d2 = kmodel.add_dim("N2", Size::Static(3), DimKind::Set, sp);
+        let k_zero = kmodel.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(0.0)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let k_one = kmodel.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(1.0)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let pos_ty = Ty {
+            dtype: Dtype::Real,
+            dims: vec![],
+            support: Support::Lower(k_zero),
+            stage: Stage::Param,
+        };
+        let alpha1 = kmodel.add_var("alpha1", VarKind::Param, pos_ty.clone(), None, sp);
+        let ell1 = kmodel.add_var("ell1", VarKind::Param, pos_ty.clone(), None, sp);
+        let alpha2 = kmodel.add_var("alpha2", VarKind::Param, pos_ty.clone(), None, sp);
+        let ell2 = kmodel.add_var("ell2", VarKind::Param, pos_ty.clone(), None, sp);
+        let obs_sd_v = kmodel.add_var("sigma", VarKind::Param, pos_ty, None, sp);
+        let x1_v = kmodel.add_var(
+            "x1",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![d1],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            sp,
+        );
+        let x2_v = kmodel.add_var(
+            "x2",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![d2],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            sp,
+        );
+        let y_grid_v = kmodel.add_var(
+            "y",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![d1, d2],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            sp,
+        );
+        let a1_e = kmodel.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(alpha1),
+                dims: vec![],
+            },
+            sp,
+        );
+        let l1_e = kmodel.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(ell1),
+                dims: vec![],
+            },
+            sp,
+        );
+        let a2_e = kmodel.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(alpha2),
+                dims: vec![],
+            },
+            sp,
+        );
+        let l2_e = kmodel.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(ell2),
+                dims: vec![],
+            },
+            sp,
+        );
+        let sd_e = kmodel.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(obs_sd_v),
+                dims: vec![],
+            },
+            sp,
+        );
+        let sd2_e = kmodel.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Mul,
+                args: vec![sd_e, sd_e],
+            },
+            sp,
+        );
+        let x1_e = kmodel.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(x1_v),
+                dims: vec![],
+            },
+            sp,
+        );
+        let x2_e = kmodel.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(x2_v),
+                dims: vec![],
+            },
+            sp,
+        );
+        let y_e = kmodel.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(y_grid_v),
+                dims: vec![],
+            },
+            sp,
+        );
+        let cov_e = kmodel.exprs.push(
+            ExprKind::LinOp(LinOp::Sum(vec![
+                LinOp::Kron(
+                    Box::new(LinOp::Kernel {
+                        dim: d1,
+                        kernel: GpKernel::Rbf,
+                        inputs: x1_e,
+                        params: vec![a1_e, l1_e],
+                    }),
+                    Box::new(LinOp::Kernel {
+                        dim: d2,
+                        kernel: GpKernel::Rbf,
+                        inputs: x2_e,
+                        params: vec![a2_e, l2_e],
+                    }),
+                ),
+                LinOp::Kron(
+                    Box::new(LinOp::Diag {
+                        dim: d1,
+                        diag: sd2_e,
+                    }),
+                    Box::new(LinOp::Diag {
+                        dim: d2,
+                        diag: k_one,
+                    }),
+                ),
+            ])),
+            sp,
+        );
+        kmodel.factors = vec![Factor {
+            id: FactorId(0),
+            plates: vec![],
+            kind: FactorKind::Dist {
+                family: DistFamily::MvNormal,
+                value: y_e,
+                args: vec![k_zero, cov_e],
+                role: FactorRole::Observed,
+            },
+            modifier: None,
+            span: sp,
+        }];
+        let kgp_pre = kmodel.to_constrained_density();
+        let mut kgp_post = kgp_pre.clone();
+        let marg_call = kgp_post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(KERNEL_KRONECKER_GP_MARGINAL),
+                args: vec![k_zero, x1_e, x2_e, y_e, sd_e, a1_e, l1_e, a2_e, l2_e],
+            },
+            sp,
+        );
+        kgp_post.factors = vec![Factor {
+            id: FactorId(1),
+            plates: vec![],
+            kind: FactorKind::Potential {
+                expr: marg_call,
+                scope: vec![alpha1, ell1, alpha2, ell2, obs_sd_v, x1_v, x2_v, y_grid_v],
+                role: PotentialRole::Raw,
+            },
+            modifier: None,
+            span: sp,
+        }];
+        let kgp_w = KroneckerGpWitness {
+            eliminated_var: None,
+            dim1: d1,
+            dim2: d2,
+            prior_factor_id: None,
+            obs_factor_id: FactorId(0),
+            prior_mean: k_zero,
+            kernel1: GpKernel::Rbf,
+            inputs1: x1_e,
+            params1: vec![a1_e, l1_e],
+            jitter1: None,
+            kernel2: GpKernel::Rbf,
+            inputs2: x2_e,
+            params2: vec![a2_e, l2_e],
+            jitter2: None,
+            obs_var: y_grid_v,
+            obs_sd: sd_e,
+            marginal_factor_id: FactorId(1),
+            reconstruct_expr: None,
+        };
+        let seal_kgp = |po: &Density<Constrained>| {
+            RewriteCertificate::seal(
+                RULE_KRONECKER_GP_MARGINAL,
+                THEOREM_KRONECKER_GP_MARGINAL,
+                kgp_pre.model_hash,
+                kgp_pre.content_hash(),
+                po.content_hash(),
+                CertWitness::KroneckerGp(kgp_w.clone()),
+            )
+        };
+        verify_certificate(&kgp_pre, &kgp_post, &seal_kgp(&kgp_post))
+            .expect("canonical Kronecker GP scope must pass");
+
+        // Mutant C1 [P1-2]: subset scope (only `y_grid_v`, omitting hyperparameters) -> REJECTED!
+        let mut kgp_subset = kgp_post.clone();
+        if let FactorKind::Potential { scope, .. } = &mut kgp_subset.factors[0].kind {
+            *scope = vec![y_grid_v];
+        }
+        assert!(
+            verify_certificate(&kgp_pre, &kgp_subset, &seal_kgp(&kgp_subset)).is_err(),
+            "verify_kronecker_gp MUST reject permissive subset Potential.scope"
+        );
+
+        // Mutant C2 [P1-2]: extra bogus variable in scope -> REJECTED!
+        let mut kgp_extra = kgp_post;
+        if let FactorKind::Potential { scope, .. } = &mut kgp_extra.factors[0].kind {
+            scope.push(VarId(999));
+        }
+        assert!(
+            verify_certificate(&kgp_pre, &kgp_extra, &seal_kgp(&kgp_extra)).is_err(),
+            "verify_kronecker_gp MUST reject extra variable in Potential.scope"
+        );
     }
 }
