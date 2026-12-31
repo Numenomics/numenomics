@@ -573,7 +573,29 @@ impl ArrayMap {
                         full[j + n * i] = x[packed(i, j)];
                     }
                 }
-                symmetric_eigen(full, w, v, &mut work[..2 * n])
+                let ok = symmetric_eigen(full, w, v, &mut work[..2 * n]);
+                if ok {
+                    // Canonical deterministic column-sign convention (shared with `numenomics-ref`):
+                    // for each eigenvector column j, pick the smallest row index i whose |v[i, j]|
+                    // is within 1e-12 relative tolerance of max_r |v[r, j]|, and negate the column
+                    // if v[i, j] < 0.0. For repeated eigenvalues, eigenvectors span a rotationally
+                    // non-unique subspace so sign canonicalization alone does not fix basis rotation.
+                    for j in 0..*n {
+                        let col = &mut v[j * *n..(j + 1) * *n];
+                        let max_abs = col.iter().fold(0.0_f64, |acc, &val| acc.max(val.abs()));
+                        if max_abs > 0.0 {
+                            let thresh = max_abs * (1.0 - 1e-12);
+                            if let Some(&pivot) = col.iter().find(|&&val| val.abs() >= thresh)
+                                && pivot < 0.0
+                            {
+                                for entry in col.iter_mut() {
+                                    *entry = -*entry;
+                                }
+                            }
+                        }
+                    }
+                }
+                ok
             }
             Self::LowerSelfTranspose { n } => {
                 for i in 0..*n {

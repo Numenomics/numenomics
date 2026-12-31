@@ -2,7 +2,11 @@
 //! and 4th-order central FD AD gradient parity round-trip tests covering all newly mapped T1.6
 //! distributions and T1.7 linalg/array builtins.
 
-#![allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+#![allow(
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    clippy::many_single_char_names
+)]
 
 use numenomics_model::{Outcome, Posterior, check_model};
 use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
@@ -365,4 +369,143 @@ model {
         .with_reals("B", b_mat)
         .with_reals("t_grid", t_grid);
     assert_stan_audit_parity(stan, "stan_t1_7_linalg", &bound, &data_env);
+}
+
+#[test]
+fn stan_astra_r1_regressions_neg_binomial_int_div_mdivide_neg_diag_and_exp_mod_normal_tail() {
+    let reg = ModuleRegistry::new();
+
+    // [P1 #2] Stan `neg_binomial(3, 2)` (integer literals AND integer data variables) must
+    // promote to real division (mu = 1.5, NOT truncated integer 1) in `~`, `_lpmf`, and `_rng`!
+    let stan_nb = r"
+data {
+  int<lower=0> y;
+  int<lower=1> a;
+  int<lower=1> b;
+}
+parameters {
+  real x;
+}
+model {
+  x ~ std_normal();
+  y ~ neg_binomial(3, 2);
+  y ~ neg_binomial(a, b);
+  target += neg_binomial_lpmf(y | 3, 2);
+  target += neg_binomial_lpmf(y | a, b);
+}
+generated quantities {
+  int z_lit = neg_binomial_rng(3, 2);
+  int z_var = neg_binomial_rng(a, b);
+}
+";
+    let imported = import_stan(stan_nb, "nb_int_div", Some("test.nb_int_div")).expect("import");
+    assert!(
+        !imported.num_source.contains("neg_binomial_2(1, 3)")
+            && !imported.num_source.contains("neg_binomial_2_rng(1, 3)"),
+        "integer division regression in imported .num:\n{}",
+        imported.num_source
+    );
+    let bound_nb = BoundData::new()
+        .with_ints("y", vec![2])
+        .with_ints("a", vec![3])
+        .with_ints("b", vec![2]);
+    let data_nb = DataEnv::new()
+        .with_ints("y", vec![2])
+        .with_ints("a", vec![3])
+        .with_ints("b", vec![2]);
+    assert_stan_audit_parity(stan_nb, "nb_int_div", &bound_nb, &data_nb);
+
+    // Check exact log-density matches 4 * NB2(y=2 | mu=1.5, phi=3.0) + std_normal(0.0).
+    let model_nb = compile_source(&imported.num_source, &reg, Some("nb_int_div")).expect("compile");
+    let plan_nb = compile_plan(&model_nb, CompileOptions::default()).expect("plan");
+    let post_nb = ReducedPosterior::bind(plan_nb, &bound_nb).expect("bind");
+    let mut ev_nb = post_nb.evaluator();
+    let mut g_nb = [0.0];
+    let Outcome::Finite(lp_nb) = ev_nb.value_grad(&[0.0], &mut g_nb) else {
+        panic!("nb_int_div must be finite");
+    };
+    let site = numenomics_model::SourceSpan::SYNTHETIC;
+    let Outcome::Finite(nb_single) = numenomics_ref::math::scalar_dist_logp(
+        numenomics_model::DistFamily::NegBinomial2,
+        2.0,
+        &[1.5, 3.0],
+        site,
+    ) else {
+        panic!("nb2 ref");
+    };
+    let expected_lp = -0.5 * (2.0 * std::f64::consts::PI).ln() + 4.0 * nb_single;
+    assert!(
+        (lp_nb - expected_lp).abs() < 1e-12,
+        "neg_binomial(3, 2) lp={lp_nb} vs expected NB2(1.5, 3)={expected_lp}"
+    );
+
+    // [P2 #6] Stan `mdivide_left_tri_low([[-2]], [4]) == [-2]` with negative diagonal.
+    let stan_mdiv = r"
+data {
+  int<lower=1> D;
+  matrix[D, D] L;
+  vector[D] b;
+}
+parameters {
+  real x;
+}
+model {
+  x ~ std_normal();
+  vector[D] u = mdivide_left_tri_low(L, b);
+  target += x * u[1];
+}
+";
+    let bound_mdiv = BoundData::new()
+        .with_dim("D", 1)
+        .with_reals("L", vec![-2.0])
+        .with_reals("b", vec![4.0]);
+    let data_mdiv = DataEnv::new()
+        .with_dim("D", 1)
+        .with_reals("L", vec![-2.0])
+        .with_reals("b", vec![4.0]);
+    assert_stan_audit_parity(stan_mdiv, "mdiv_neg", &bound_mdiv, &data_mdiv);
+
+    // [P2 #7] Expression-level `exp_mod_normal_lpdf(50 | 0, 1, 1)` right-tail stability:
+    // must evaluate to finite -49.5 (no erfcx(-34.65) overflow to +inf/NaN).
+    let stan_emn = r"
+data {
+  real x_obs;
+}
+parameters {
+  real mu;
+  real<lower=0> sigma;
+  real<lower=0> lambda;
+}
+model {
+  mu ~ std_normal();
+  sigma ~ exponential(1.0);
+  lambda ~ exponential(1.0);
+  target += exp_mod_normal_lpdf(x_obs | mu, sigma, lambda);
+  target += exp_mod_normal_lpdf(50 | 0, 1, 1);
+}
+";
+    let imported_emn =
+        import_stan(stan_emn, "emn_tail", Some("test.emn_tail")).expect("import emn");
+    let model_emn =
+        compile_source(&imported_emn.num_source, &reg, Some("emn_tail")).expect("compile");
+    let bound_emn = BoundData::new().with_reals("x_obs", vec![50.0]);
+    let data_emn = DataEnv::new().with_real("x_obs", 50.0);
+    assert_stan_audit_parity(stan_emn, "emn_tail", &bound_emn, &data_emn);
+
+    // Check exact value at mu=0, sigma=1 (unconstrained 0), lambda=1 (unconstrained 0):
+    // exp_mod_normal_lpdf(50 | 0, 1, 1) == -49.5 (to 1e-10).
+    let plan_emn = compile_plan(&model_emn, CompileOptions::default()).expect("plan");
+    let post_emn = ReducedPosterior::bind(plan_emn, &bound_emn).expect("bind");
+    let mut ev_emn = post_emn.evaluator();
+    let mut g_emn = [0.0; 3];
+    let Outcome::Finite(lp_emn) = ev_emn.value_grad(&[0.0, 0.0, 0.0], &mut g_emn) else {
+        panic!("exp_mod_normal_lpdf(50 | 0, 1, 1) must be finite");
+    };
+    // Prior at (0, 1, 1): std_normal(0) + exp(1; 1) + exp(1; 1) + log-Jacobians(0 + 0)
+    // = -0.5*ln(2*pi) - 2.0, plus two copies of exp_mod_normal_lpdf(50 | 0, 1, 1) = 2 * (-49.5).
+    let expected_emn = -0.5 * (2.0 * std::f64::consts::PI).ln() - 2.0 + 2.0 * (-49.5);
+    assert!(
+        (lp_emn - expected_emn).abs() < 1e-9,
+        "exp_mod_normal_lpdf right-tail lp={lp_emn} vs expected={expected_emn}"
+    );
 }

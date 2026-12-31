@@ -1287,7 +1287,11 @@ fn sample_zero_truncated_poisson(lambda: f64, rng: &mut Substream) -> Result<f64
     }
     // Exact inverse-CDF on k >= 1: p(1 | k >= 1) = lambda / expm1(lambda) > 0.582 for lambda < 1.
     let u = rng.uniform_f64_half_open();
-    let mut p = lambda / lambda.exp_m1();
+    let mut p = if lambda < 1e-15 {
+        1.0
+    } else {
+        lambda / lambda.exp_m1()
+    };
     let mut cdf = p;
     let mut k = 1.0_f64;
     for _ in 0..1_000 {
@@ -1298,10 +1302,24 @@ fn sample_zero_truncated_poisson(lambda: f64, rng: &mut Substream) -> Result<f64
         p *= lambda / k;
         cdf += p;
     }
-    Ok(k)
+    Err(SampleError::Numerical(format!(
+        "`hurdle_poisson` zero-truncated inverse-CDF exceeded 1000 terms for lambda={lambda}"
+    )))
 }
 
 /// Exact zero-truncated Negative-Binomial-2 sampler on `{1, 2, ...}` for `mu > 0, phi > 0`.
+///
+/// Covers the entire `(mu, phi) in (0, +inf)^2` parameter space in O(1) expected time with
+/// zero tail truncation:
+/// 1. When `p(0) <= 0.9` (`-ln p(0) >= -ln(0.9)`): plain rejection on `NB2(mu, phi)`
+///    (acceptance rate >= 10%, expected <= 10 trials, exact for arbitrarily heavy tails).
+/// 2. When `p(0) > 0.9` and `q = mu / (mu + phi) <= 0.9`: exact inverse-CDF on `k >= 1`
+///    (exponentially decaying geometric tail `q^k <= 0.9^k`).
+/// 3. When `p(0) > 0.9` and `q > 0.9` (which guarantees `phi < 0.05 < 1` and
+///    `beta = phi / mu < 1/9 < 1`): exact 3-region Gamma-mixture rejection for
+///    `lambda | (Y >= 1) ~ lambda^(phi-1) (1 - exp(-lambda)) exp(-beta * lambda)`
+///    (uniform acceptance rate >= 23%), followed by exact `ZeroTruncatedPoisson(lambda)`.
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
 fn sample_zero_truncated_neg_binomial_2(
     mu: f64,
     phi: f64,
@@ -1313,40 +1331,99 @@ fn sample_zero_truncated_neg_binomial_2(
         )));
     }
     let neg_log_p0 = phi * (mu / phi).ln_1p();
-    if neg_log_p0 >= std::f64::consts::LN_2 {
-        for _ in 0..10_000 {
+    // -ln(0.9) = 0.10536051565782628: whenever p(0) <= 0.9, plain NB2 rejection accepts >= 10%.
+    let neg_ln_09 = -(0.9_f64.ln());
+    if neg_log_p0 >= neg_ln_09 {
+        for _ in 0..100_000 {
             let k = sample_neg_binomial_2(mu, phi, rng).map_err(SampleError::Numerical)?;
             if k >= 1.0 {
                 return Ok(k);
             }
         }
         return Err(SampleError::Numerical(format!(
-            "`hurdle_neg_binomial` zero-truncated rejection exceeded 10000 draws for mu={mu}, phi={phi}"
+            "`hurdle_neg_binomial` zero-truncated rejection exceeded 100000 draws for mu={mu}, phi={phi}"
         )));
     }
-    // Exact inverse-CDF on k >= 1:
-    //   p(0) = exp(-neg_log_p0), 1 - p(0) = -expm1(-neg_log_p0),
-    //   p(1) = phi * (mu / (mu + phi)) * p(0),
-    //   p(k + 1) = p(k) * ((k + phi) / (k + 1)) * (mu / (mu + phi)).
-    let one_minus_p0 = -(-neg_log_p0).exp_m1();
-    if !(one_minus_p0.is_finite() && one_minus_p0 > 0.0) {
-        return Ok(1.0);
-    }
     let q = mu / (mu + phi);
-    let p0 = (-neg_log_p0).exp();
-    let mut p = (phi * q * p0) / one_minus_p0;
-    let u = rng.uniform_f64_half_open();
-    let mut cdf = p;
-    let mut k = 1.0_f64;
-    for _ in 0..100_000 {
-        if u <= cdf {
-            return Ok(k);
+    if q <= 0.9 {
+        // Light geometric tail (q <= 0.9): exact inverse-CDF converges rapidly.
+        //   p(1 | k >= 1) = phi * q * p(0) / (1 - p(0)),
+        //   with exact phi -> 0+ / q -> 0+ limit q / (-ln(1 - q)).
+        let mut p = if neg_log_p0 < 1e-12 {
+            let denom = -(-q).ln_1p();
+            if denom > 0.0 && denom.is_finite() {
+                q / denom
+            } else {
+                1.0
+            }
+        } else {
+            let one_minus_p0 = -(-neg_log_p0).exp_m1();
+            (phi * q * (-neg_log_p0).exp()) / one_minus_p0
+        };
+        let u = rng.uniform_f64_half_open();
+        let mut cdf = p;
+        let mut k = 1.0_f64;
+        for _ in 0..100_000 {
+            if u <= cdf {
+                return Ok(k);
+            }
+            p *= ((k + phi) / (k + 1.0)) * q;
+            k += 1.0;
+            cdf += p;
+            if p == 0.0 && u > cdf {
+                break;
+            }
         }
-        p *= ((k + phi) / (k + 1.0)) * q;
-        k += 1.0;
-        cdf += p;
+        return Err(SampleError::Numerical(format!(
+            "`hurdle_neg_binomial` zero-truncated inverse-CDF did not converge for mu={mu}, phi={phi}"
+        )));
     }
-    Ok(k)
+    // Heavy tail with p(0) > 0.9 and q > 0.9 => beta = phi/mu < 1/9 < 1 and phi < 0.05 < 1.
+    // Sample exact conditional Gamma rate lambda | (Y >= 1) using exact 3-piece majorizing
+    // envelope h(lam) >= g(lam) = lam^(phi-1) * (1 - exp(-lam)) * exp(-beta * lam):
+    //   R1: lam in (0, 1],       h1(lam) = lam^phi
+    //   R2: lam in (1, 1/beta],  h2(lam) = lam^(phi-1)
+    //   R3: lam in (1/beta, inf), h3(lam) = beta^(1-phi) * exp(-beta * lam)
+    let beta = phi / mu;
+    let log_inv_beta = -beta.ln();
+    let x = phi * log_inv_beta;
+    let a1 = 1.0 / (phi + 1.0);
+    let a2 = if x < 1e-12 {
+        log_inv_beta
+    } else {
+        x.exp_m1() / phi
+    };
+    let a3 = x.exp() * (-1.0_f64).exp();
+    let total = a1 + a2 + a3;
+    for _ in 0..100_000 {
+        let w = rng.uniform_f64_half_open() * total;
+        let (lam, accept_prob) = if w < a1 {
+            let u = rng.uniform_f64();
+            let lam = u.powf(1.0 / (phi + 1.0));
+            let ratio = (-(-lam).exp_m1() / lam) * (-beta * lam).exp();
+            (lam, ratio)
+        } else if w < a1 + a2 {
+            let u = rng.uniform_f64();
+            let lam = if x < 1e-12 {
+                (u * log_inv_beta).exp()
+            } else {
+                ((u * x.exp_m1()).ln_1p() / phi).exp()
+            };
+            let ratio = (-(-lam).exp_m1()) * (-beta * lam).exp();
+            (lam, ratio)
+        } else {
+            let e = -rng.uniform_f64().ln();
+            let lam = (1.0 + e) / beta;
+            let ratio = (-(-lam).exp_m1()) * (1.0 + e).powf(phi - 1.0);
+            (lam, ratio)
+        };
+        if rng.uniform_f64_half_open() <= accept_prob {
+            return sample_zero_truncated_poisson(lam, rng);
+        }
+    }
+    Err(SampleError::Numerical(format!(
+        "`hurdle_neg_binomial` zero-truncated Gamma-mixture rejection exceeded 100000 draws for mu={mu}, phi={phi}"
+    )))
 }
 
 /// Marsaglia-Tsang sampler for `Gamma(shape, rate)` with bounded rejection iterations.

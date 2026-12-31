@@ -1,7 +1,11 @@
 //! Empirical moment/KS parity tests, `audit_plan` checks, and end-to-end `emit` / `predict`
 //! verification for all v0.10.0 T1.6 distribution families.
 
-#![allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+#![allow(
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    clippy::many_single_char_names
+)]
 
 use numenomics_lower::{
     NumFit, PredictData, PredictKind, PriorPredictive, SampleConfig, attach_emits, audit_plan,
@@ -309,4 +313,99 @@ model hurdle_ppc[N, D](y: int[N], mu_v: real[D], L_mat: real[D, D]) {
         assert_eq!(preds.len(), 1);
         assert!(preds[0].draws.iter().flatten().all(|v| v.is_finite()));
     }
+}
+
+#[test]
+fn t1_6_hurdle_neg_binomial_heavy_tail_and_tiny_mean_regressions() {
+    // Regression for Astra P1 #1:
+    // 1. Heavy-tail moderate-p(0) regime (mu=1e6, phi=0.01 => p(0) ~= 0.8318):
+    //    must NOT truncate at 100001 and must produce heavy-tail draws well past 100001.
+    // 2. Tiny-mean light-tail regime (mu=1e-6, phi=1.0 => p(0) ~= 0.999999):
+    //    positive draws must stay exact near 1.0 without stalling.
+    // 3. Heavy-tail high-p(0) regime (mu=1e4, phi=0.005 => p(0) ~= 0.930 > 0.9, q > 0.9):
+    //    exact 3-region Gamma-mixture branch must reproduce heavy tail without truncation.
+    let src = r"
+model hnb_reg(y_heavy: int, y_tiny: int, y_ultra: int) {
+    x ~ normal(0.0, 1.0)
+    observe y_heavy ~ hurdle_neg_binomial(0.05, 1000000.0, 0.01)
+    observe y_tiny ~ hurdle_neg_binomial(0.2, 0.000001, 1.0)
+    observe y_ultra ~ hurdle_neg_binomial(0.05, 10000.0, 0.005)
+}
+";
+    let reg = ModuleRegistry::new();
+    let model = compile_source(src, &reg, Some("hnb_reg")).expect("compile");
+    let data = DataEnv::new()
+        .with_ints("y_heavy", vec![1])
+        .with_ints("y_tiny", vec![1])
+        .with_ints("y_ultra", vec![1]);
+
+    let n = 2_000usize;
+    let mut heavy_pos = Vec::with_capacity(n);
+    let mut tiny_pos = Vec::with_capacity(n);
+    let mut ultra_pos = Vec::with_capacity(n);
+    for i in 0..n {
+        let draw = PriorPredictive
+            .sample(&model, &data, 9_900_000 + i as u64)
+            .unwrap_or_else(|e| panic!("draw {i} failed: {e}"));
+        let h = draw.y_sim["y_heavy"][0];
+        let t = draw.y_sim["y_tiny"][0];
+        let u = draw.y_sim["y_ultra"][0];
+        if h > 0.0 {
+            heavy_pos.push(h);
+        }
+        if t > 0.0 {
+            tiny_pos.push(t);
+        }
+        if u > 0.0 {
+            ultra_pos.push(u);
+        }
+    }
+
+    // 1. mu=1e6, phi=0.01: zero artificial spike at 100001, >20% of positive draws exceed 100001!
+    let at_100001 = heavy_pos
+        .iter()
+        .filter(|&&v| (v - 100_001.0).abs() < 0.5)
+        .count();
+    let above_100001 = heavy_pos.iter().filter(|&&v| v > 100_001.0).count();
+    assert!(
+        at_100001 <= 2,
+        "artificial truncation spike at 100001: {at_100001} / {}",
+        heavy_pos.len()
+    );
+    assert!(
+        above_100001 as f64 / heavy_pos.len() as f64 > 0.20,
+        "expected >20% of positive draws above 100001, got {above_100001} / {}",
+        heavy_pos.len()
+    );
+
+    // 2. mu=1e-6, phi=1.0: positive draws concentrated at 1.0.
+    assert!(tiny_pos.len() > 100, "tiny_pos len={}", tiny_pos.len());
+    assert!(tiny_pos.iter().all(|&v| v >= 1.0 && v.fract() == 0.0));
+    let tiny_mean = tiny_pos.iter().sum::<f64>() / tiny_pos.len() as f64;
+    assert!(
+        (tiny_mean - 1.0).abs() < 0.02,
+        "tiny hurdle NB positive mean={tiny_mean}"
+    );
+
+    // 3. mu=1e4, phi=0.005 (Branch C: p(0) > 0.9, q > 0.9): exact heavy tail above 100_001!
+    let ultra_above_100k = ultra_pos.iter().filter(|&&v| v > 100_001.0).count();
+    let ultra_at_100001 = ultra_pos
+        .iter()
+        .filter(|&&v| (v - 100_001.0).abs() < 0.5)
+        .count();
+    assert!(
+        ultra_at_100001 <= 2,
+        "ultra branch spike at 100001: {ultra_at_100001}"
+    );
+    assert!(
+        ultra_above_100k > 50,
+        "expected heavy tail draws > 100001 in Branch C, got {ultra_above_100k} / {}",
+        ultra_pos.len()
+    );
+    // Theoretical E[Y | Y >= 1] = mu / (1 - p(0)) ~= 1e4 / (1 - exp(-0.005 * ln(1 + 2e6))) ~= 142,870.
+    let ultra_mean = ultra_pos.iter().sum::<f64>() / ultra_pos.len() as f64;
+    assert!(
+        ultra_mean > 60_000.0 && ultra_mean < 300_000.0,
+        "Branch C positive mean={ultra_mean} out of expected heavy-tail range"
+    );
 }

@@ -4275,7 +4275,7 @@ impl Emitter {
                     )
                     .map_err(at);
                 }
-                let mu = Expr::bin(BinOp::Div, alpha.clone(), beta).map_err(at)?;
+                let mu = Expr::real_div(alpha.clone(), beta).map_err(at)?;
                 args = vec![mu, alpha];
                 "neg_binomial_2"
             }

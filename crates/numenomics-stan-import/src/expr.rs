@@ -611,6 +611,31 @@ impl Expr {
         )
     }
 
+    /// Promote an integer expression to real so subsequent division performs exact real
+    /// division rather than Stan's truncating integer division.
+    pub(crate) fn into_real(self) -> Res<Self> {
+        if self.ty.scalar == Scalar::Real {
+            return Ok(self);
+        }
+        if let Node::Int(k) = self.node {
+            #[allow(clippy::cast_precision_loss)]
+            return Ok(Self::real(k as f64));
+        }
+        Self::bin(BinOp::Mul, Self::real(1.0), self)
+    }
+
+    /// Exact real division `lhs / rhs` that promotes integer operands to real first (used for
+    /// Stan distribution reparameterizations and density formulas where Stan promotes ints to real).
+    pub(crate) fn real_div(lhs: Self, rhs: Self) -> Res<Self> {
+        let lhs = lhs.into_real()?;
+        let rhs = if matches!(rhs.node, Node::Int(_)) {
+            rhs.into_real()?
+        } else {
+            rhs
+        };
+        Self::bin(BinOp::Div, lhs, rhs)
+    }
+
     /// Elementwise binary operation with scalar broadcasting.
     pub(crate) fn bin(op: BinOp, lhs: Self, rhs: Self) -> Res<Self> {
         let ints = lhs.ty.scalar != Scalar::Real && rhs.ty.scalar != Scalar::Real;

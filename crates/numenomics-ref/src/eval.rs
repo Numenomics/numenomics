@@ -3439,9 +3439,10 @@ fn eval_linalg_kernel(
             let b = args[1].to_f64_vec(site)?;
             check_all_finite_vec(&l, name, site)?;
             check_all_finite_vec(&b, name, site)?;
-            // Require strictly positive diagonal `L_ii > 0` (upper triangle ignored, matching ArrayMap::SolveLower).
+            // General lower-triangular solve requires finite nonzero diagonal `L_ii != 0`
+            // (upper triangle ignored, matching `ArrayMap::SolveLower` and Stan `mdivide_left_tri_low`).
             for i in 0..n {
-                if l[i * n + i] <= 0.0 || !l[i * n + i].is_finite() {
+                if l[i * n + i] == 0.0 || !l[i * n + i].is_finite() {
                     return Err(Outcome::OutsideSupport);
                 }
             }

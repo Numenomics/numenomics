@@ -6551,14 +6551,16 @@ impl<'a> LowerCtx<'a> {
                         let entry = l_mat.data[i * n + j].clone();
                         if i == j {
                             if let Some(cv) = entry.as_const() {
-                                if !(cv > 0.0 && cv.is_finite()) {
+                                if !(cv != 0.0 && cv.is_finite()) {
                                     const_bad = true;
                                 }
                                 l_packed.push(entry);
                             } else {
-                                let guarded = self
-                                    .builder
-                                    .bind(&(entry.clone() + entry.apply(UnOp::AssertPosFinite)))?;
+                                // General lower-triangular solve allows negative nonzero diagonals;
+                                // `|L_ii| > 0 && finite` rejects zero, NaN, and +/-inf branchlessly.
+                                let guarded = self.builder.bind(
+                                    &(entry.clone() + entry.abs().apply(UnOp::AssertPosFinite)),
+                                )?;
                                 l_packed.push(guarded);
                             }
                         } else {
@@ -6827,6 +6829,144 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    /// Cancellation-free `ln(x / m)` for Pareto `x >= m > 0`: uses `ln1p((x - m) / m)` when
+    /// `x < 2 * m` and `ln(x) - ln(m)` otherwise.
+    fn pareto_log_ratio_expr(&mut self, x: &Expr, m: &Expr) -> Result<Expr, String> {
+        if let (Some(xv), Some(mv)) = (x.as_const(), m.as_const()) {
+            let val = if xv < 2.0 * mv {
+                ((xv - mv) / mv).ln_1p()
+            } else {
+                xv.ln() - mv.ln()
+            };
+            return Ok(Expr::c(val));
+        }
+        let near = ((x.clone() - m.clone()) / m.clone()).apply(UnOp::Ln1p);
+        let far = x.clone().ln() - m.clone().ln();
+        self.cond_or(
+            BranchCmp::Lt,
+            x.clone(),
+            Expr::c(2.0) * m.clone(),
+            near,
+            far,
+        )
+    }
+
+    /// Cancellation-free multivariate Student-t log normalizing constant
+    /// `ln Gamma((nu + d)/2) - ln Gamma(nu/2) - (d/2) * ln(nu * pi)` for `nu > 0, d >= 1`.
+    fn mv_student_t_log_norm_const_expr(&mut self, nu: &Expr, dim: usize) -> Result<Expr, String> {
+        #[allow(clippy::cast_precision_loss)]
+        let d_f = dim as f64;
+        let base = Expr::c(-0.5 * d_f * (2.0 * PI).ln());
+        let m = dim / 2;
+        if dim.is_multiple_of(2) {
+            if m <= 1 {
+                return Ok(base);
+            }
+            let terms: Vec<Expr> = (1..m)
+                .map(|k| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let num = (2 * k) as f64;
+                    (Expr::c(num) / nu.clone()).apply(UnOp::Ln1p)
+                })
+                .collect();
+            return Ok(base + sum_exprs(terms));
+        }
+        let stirling_r1 = |nu_e: &Expr| -> Expr {
+            let t = Expr::c(2.0) / nu_e.clone();
+            let t2 = t.clone().square();
+            t * (Expr::c(-0.125)
+                + t2.clone()
+                    * (Expr::c(1.0 / 192.0)
+                        + t2.clone() * (Expr::c(-1.0 / 640.0) + t2 * Expr::c(17.0 / 14336.0))))
+        };
+        let direct_r1 = |nu_e: &Expr| -> Expr {
+            let half_nu = Expr::c(0.5) * nu_e.clone();
+            (half_nu.clone() + Expr::c(0.5)).apply(UnOp::Lgamma)
+                - half_nu.clone().apply(UnOp::Lgamma)
+                - Expr::c(0.5) * half_nu.ln()
+        };
+        let r1 = if let Some(nu_c) = nu.as_const() {
+            if nu_c >= 100.0 {
+                stirling_r1(nu)
+            } else {
+                direct_r1(nu)
+            }
+        } else {
+            self.cond_or(
+                BranchCmp::Ge,
+                nu.clone(),
+                Expr::c(100.0),
+                stirling_r1(nu),
+                direct_r1(nu),
+            )?
+        };
+        let mut terms = Vec::with_capacity(m + 1);
+        terms.push(r1);
+        for k in 0..m {
+            #[allow(clippy::cast_precision_loss)]
+            let num = (2 * k + 1) as f64;
+            terms.push((Expr::c(num) / nu.clone()).apply(UnOp::Ln1p));
+        }
+        Ok(base + sum_exprs(terms))
+    }
+
+    /// Overflow-free `ln(1 + ||w||_2^2 / nu)` for `nu > 0` by scaling `w` by `max_i |w_i|`.
+    fn mv_student_t_log1p_quad_div_expr(
+        &mut self,
+        whitened: &[Expr],
+        nu: &Expr,
+    ) -> Result<Expr, String> {
+        if whitened.len() == 1 {
+            return Ok(Self::lower_log1p_sq_div(whitened[0].clone(), nu.clone()));
+        }
+        let mut max_abs = whitened[0].clone().abs();
+        for w in &whitened[1..] {
+            max_abs = max_abs.fmax(w.clone().abs());
+        }
+        let max_abs = self.builder.bind(&max_abs)?;
+        let direct = (sum_exprs(whitened.iter().map(|w| w.clone().square()).collect())
+            / nu.clone())
+        .apply(UnOp::Ln1p);
+        if max_abs.as_const().is_some_and(|m| m <= 1e100)
+            && nu.as_const().is_some_and(|v| v >= 1e-100)
+        {
+            return Ok(direct);
+        }
+        let m_pos = self.cond_or(
+            BranchCmp::Gt,
+            max_abs.clone(),
+            Expr::c(0.0),
+            max_abs.clone(),
+            Expr::c(1.0),
+        )?;
+        let scaled_sq = self.builder.bind(&sum_exprs(
+            whitened
+                .iter()
+                .map(|w| (w.clone() / m_pos.clone()).square())
+                .collect(),
+        ))?;
+        let t = self.builder.bind(&(nu.clone().sqrt() / m_pos.clone()))?;
+        let t_large = (scaled_sq.clone() / t.clone().square()).apply(UnOp::Ln1p);
+        let t_small = Expr::c(2.0) * m_pos.ln() + scaled_sq.clone().ln() - nu.clone().ln()
+            + (t.clone().square() / scaled_sq).apply(UnOp::Ln1p);
+        let scaled_pos = self.cond_or(BranchCmp::Gt, t, Expr::c(1e-50), t_large, t_small)?;
+        let scaled = self.cond_or(
+            BranchCmp::Gt,
+            max_abs.clone(),
+            Expr::c(0.0),
+            scaled_pos,
+            Expr::c(0.0),
+        )?;
+        let when_m_small = self.cond_or(
+            BranchCmp::Ge,
+            nu.clone(),
+            Expr::c(1e-100),
+            direct,
+            scaled.clone(),
+        )?;
+        self.cond_or(BranchCmp::Le, max_abs, Expr::c(1e100), when_m_small, scaled)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn lower_mv_student_t_expr(
         &mut self,
@@ -6910,9 +7050,6 @@ impl<'a> LowerCtx<'a> {
             })
             .collect();
         let whitened = self.builder.solve_lower(dim, &l_packed, &diff)?;
-        let quad = self
-            .builder
-            .bind(&sum_exprs(whitened.into_iter().map(Expr::square).collect()))?;
         let log_det = sum_exprs(
             (0..dim)
                 .map(|i| l_packed[packed_lower_idx(i, i)].clone().ln())
@@ -6931,13 +7068,10 @@ impl<'a> LowerCtx<'a> {
                 Expr::c(1.0),
             )?
         };
-        let half_nu = Expr::c(0.5) * safe_nu.clone();
         let half_nu_p_d = Expr::c(0.5) * (safe_nu.clone() + Expr::c(d_f));
-        let mut lp = half_nu_p_d.clone().apply(UnOp::Lgamma)
-            - half_nu.apply(UnOp::Lgamma)
-            - Expr::c(0.5 * d_f) * (safe_nu.clone() * Expr::c(PI)).ln()
-            - log_det
-            - half_nu_p_d * (quad / safe_nu).apply(UnOp::Ln1p);
+        let log_norm = self.mv_student_t_log_norm_const_expr(&safe_nu, dim)?;
+        let log1p_term = self.mv_student_t_log1p_quad_div_expr(&whitened, &safe_nu)?;
+        let mut lp = log_norm - log_det - half_nu_p_d * log1p_term;
         lp = self.cond_or(
             BranchCmp::Gt,
             nu.clone(),
@@ -7067,16 +7201,22 @@ impl<'a> LowerCtx<'a> {
         ))?;
         #[allow(clippy::cast_precision_loss)]
         let d_f = dim as f64;
-        let half_nu = Expr::c(0.5) * nu.clone();
+        let safe_nu = if nu.as_const().is_some() {
+            nu.clone()
+        } else {
+            self.cond_or(
+                BranchCmp::Gt,
+                nu.clone(),
+                Expr::c(0.0),
+                nu.clone(),
+                Expr::c(1.0),
+            )?
+        };
         let half_nu_p_d = self
             .builder
-            .bind(&(Expr::c(0.5) * (nu.clone() + Expr::c(d_f))))?;
-        let const_part = self.builder.bind(
-            &(half_nu_p_d.clone().apply(UnOp::Lgamma)
-                - half_nu.apply(UnOp::Lgamma)
-                - Expr::c(0.5 * d_f) * (nu.clone() * Expr::c(PI)).ln()
-                - log_det),
-        )?;
+            .bind(&(Expr::c(0.5) * (safe_nu.clone() + Expr::c(d_f))))?;
+        let log_norm = self.mv_student_t_log_norm_const_expr(&safe_nu, dim)?;
+        let const_part = self.builder.bind(&(log_norm - log_det))?;
         let mut lps = Vec::with_capacity(n_comp);
         for comp in 0..n_comp {
             let mu_c = &mu_t.data[comp * dim..(comp + 1) * dim];
@@ -7087,11 +7227,8 @@ impl<'a> LowerCtx<'a> {
                 .map(|(xi, mi)| xi.clone() - mi.clone())
                 .collect();
             let whitened = self.builder.solve_lower(dim, &l_packed, &diff)?;
-            let quad = self
-                .builder
-                .bind(&sum_exprs(whitened.into_iter().map(Expr::square).collect()))?;
-            let comp_lp =
-                const_part.clone() - half_nu_p_d.clone() * (quad / nu.clone()).apply(UnOp::Ln1p);
+            let log1p_term = self.mv_student_t_log1p_quad_div_expr(&whitened, &safe_nu)?;
+            let comp_lp = const_part.clone() - half_nu_p_d.clone() * log1p_term;
             lps.push(self.builder.bind(&(lw_t.data[comp].clone() + comp_lp))?);
         }
         let lse = self.builder.log_sum_exp_rows(1, n_comp, false, &lps)?;
@@ -8877,12 +9014,22 @@ impl<'a> LowerCtx<'a> {
             DistFamily::Poisson
             | DistFamily::PoissonLog
             | DistFamily::NegBinomial2
-            | DistFamily::NegBinomial2Log
-            | DistFamily::ZeroInflatedPoisson
+            | DistFamily::NegBinomial2Log => {
+                witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, x, &Expr::c(0.0))?);
+            }
+            DistFamily::ZeroInflatedPoisson
             | DistFamily::ZeroInflatedNegBinomial
             | DistFamily::HurdlePoisson
             | DistFamily::HurdleNegBinomial => {
-                witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, x, &Expr::c(0.0))?);
+                if let Some(yv) = x.as_const() {
+                    if !(yv.is_finite() && yv >= 0.0 && yv.fract() == 0.0) {
+                        witnesses.push(SupportWitness::OutsideSupport);
+                    }
+                } else {
+                    witnesses.push(self.witness_outside_cmp(BranchCmp::Lt, x, &Expr::c(0.0))?);
+                    let fl = self.builder.floor(x.clone())?;
+                    witnesses.push(self.witness_outside_cmp(BranchCmp::Gt, x, &fl)?);
+                }
             }
             _ => {}
         }
@@ -9108,14 +9255,19 @@ impl<'a> LowerCtx<'a> {
                     + (alpha - Expr::c(1.0)) * ln_x
                     + (beta - Expr::c(1.0)) * ln_1mx)
             }
+            DistFamily::Pareto => {
+                let (m, alpha) = (args[0].clone(), args[1].clone());
+                let log_ratio = self.pareto_log_ratio_expr(&x, &m)?;
+                Ok(alpha.clone().ln() - m.ln() - (alpha + Expr::c(1.0)) * log_ratio)
+            }
             DistFamily::Gumbel => {
                 let (mu, beta) = (args[0].clone(), args[1].clone());
                 let z = self.builder.bind(&((x - mu) / beta.clone()))?;
                 let body = -(z.clone() + (-z.clone()).exp()) - beta.ln();
                 self.cond_or(
-                    BranchCmp::Gt,
+                    BranchCmp::Ge,
                     z,
-                    Expr::c(-709.0),
+                    Expr::c(-f64::MAX.ln()),
                     body,
                     Expr::c(f64::NEG_INFINITY),
                 )
@@ -9901,9 +10053,9 @@ impl<'a> LowerCtx<'a> {
                     .builder
                     .bind(&((x - args[0].clone()) / args[1].clone()))?;
                 self.cond_or(
-                    BranchCmp::Gt,
+                    BranchCmp::Ge,
                     z.clone(),
-                    Expr::c(-709.0),
+                    Expr::c(-f64::MAX.ln()),
                     -(-z).exp(),
                     Expr::c(f64::NEG_INFINITY),
                 )
@@ -9972,7 +10124,8 @@ impl<'a> LowerCtx<'a> {
             }
             DistFamily::Pareto => {
                 let (m, alpha) = (args[0].clone(), args[1].clone());
-                Ok(Expr::c(0.0).log_diff_exp(alpha * (m.ln() - x.ln())))
+                let log_ratio = self.pareto_log_ratio_expr(&x, &m)?;
+                Ok(Expr::c(0.0).log_diff_exp(-(alpha * log_ratio)))
             }
             DistFamily::Poisson => self.builder.log_gamma_q(x + Expr::c(1.0), args[0].clone()),
             DistFamily::Binomial => self.builder.log_inc_beta_comp(
@@ -10060,7 +10213,13 @@ impl<'a> LowerCtx<'a> {
                 let mid = Expr::c(0.0).log_diff_exp(-(-z.clone()).exp());
                 let mid_or_hi =
                     self.cond_or(BranchCmp::Ge, z.clone(), Expr::c(37.0), -z.clone(), mid)?;
-                self.cond_or(BranchCmp::Le, z, Expr::c(-709.0), Expr::c(0.0), mid_or_hi)
+                self.cond_or(
+                    BranchCmp::Lt,
+                    z,
+                    Expr::c(-f64::MAX.ln()),
+                    Expr::c(0.0),
+                    mid_or_hi,
+                )
             }
             DistFamily::ZeroInflatedPoisson => {
                 let (theta, lambda) = (args[0].clone(), args[1].clone());
@@ -10117,7 +10276,8 @@ impl<'a> LowerCtx<'a> {
             }
             DistFamily::Pareto => {
                 let (m, alpha) = (args[0].clone(), args[1].clone());
-                Ok(alpha * (m.ln() - x.ln()))
+                let log_ratio = self.pareto_log_ratio_expr(&x, &m)?;
+                Ok(-(alpha * log_ratio))
             }
             DistFamily::Poisson => self.builder.log_gamma_p(x + Expr::c(1.0), args[0].clone()),
             DistFamily::Binomial => self.builder.log_inc_beta(

@@ -609,12 +609,12 @@ pub(crate) fn cdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need) -> Res<E
         }
         "logistic" => {
             let [mu, s] = take(&name, args)?;
-            let z = Expr::bin(BinOp::Div, Expr::bin(BinOp::Sub, x, mu)?, s)?;
+            let z = Expr::real_div(Expr::bin(BinOp::Sub, x, mu)?, s)?;
             Ok(Expr::map1("sigmoid", z))
         }
         "gumbel" => {
             let [mu, beta] = take(&name, args)?;
-            let z = Expr::bin(BinOp::Div, Expr::bin(BinOp::Sub, x, mu)?, beta)?;
+            let z = Expr::real_div(Expr::bin(BinOp::Sub, x, mu)?, beta)?;
             Ok(Expr::map1(
                 "exp",
                 Expr::neg(Expr::map1("exp", Expr::neg(z))),
@@ -623,12 +623,22 @@ pub(crate) fn cdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need) -> Res<E
         "pareto" => {
             let [m, alpha] = take(&name, args)?;
             let cond = Expr::bin(BinOp::Le, x.clone(), m.clone())?;
-            let ratio = Expr::bin(BinOp::Div, m, x)?;
-            let cdf_val = Expr::bin(
-                BinOp::Sub,
-                Expr::real(1.0),
-                Expr::bin(BinOp::Pow, ratio, alpha)?,
+            let x_gt_m = Expr::bin(BinOp::Gt, x.clone(), m.clone())?;
+            let x_lt_2m = Expr::bin(
+                BinOp::Lt,
+                x.clone(),
+                Expr::bin(BinOp::Mul, Expr::real(2.0), m.clone())?,
             )?;
+            let delta = Expr::real_div(Expr::bin(BinOp::Sub, x.clone(), m.clone())?, m.clone())?;
+            let safe_delta = Expr::map("select", vec![x_gt_m.clone(), delta, Expr::real(0.0)])?;
+            let near = Expr::map1("log1p", safe_delta);
+            let safe_x = Expr::map("select", vec![x_gt_m, x, m.clone()])?;
+            let far = Expr::bin(BinOp::Sub, Expr::map1("log", safe_x), Expr::map1("log", m))?;
+            let log_ratio = Expr::map("select", vec![x_lt_2m, near, far])?;
+            let cdf_val = Expr::neg(Expr::map1(
+                "expm1",
+                Expr::neg(Expr::bin(BinOp::Mul, alpha, log_ratio)?),
+            ));
             Expr::map("select", vec![cond, Expr::real(0.0), cdf_val])
         }
         _ => refuse(
@@ -725,7 +735,7 @@ pub(crate) fn rng_call(name: &str, args: Vec<Expr>) -> Res<Expr> {
     }
     if name == "neg_binomial_rng" {
         let [alpha, beta] = take(name, args)?;
-        let mu = Expr::bin(BinOp::Div, alpha.clone(), beta)?;
+        let mu = Expr::real_div(alpha.clone(), beta)?;
         let out_ty = scalar_or_shared_vec_ty(name, &[&mu, &alpha], Scalar::Int)?;
         return Ok(Expr::new(
             Node::Call("neg_binomial_2_rng", vec![mu, alpha]),
@@ -1318,7 +1328,7 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need, in_gq: 
             }
             let az = Expr::map1(
                 "abs",
-                Expr::bin(BinOp::Div, Expr::bin(BinOp::Sub, x, mu)?, s.clone())?,
+                Expr::real_div(Expr::bin(BinOp::Sub, x, mu)?, s.clone())?,
             );
             let head = Expr::bin(BinOp::Sub, Expr::neg(Expr::map1("log", s)), az.clone())?;
             let tail = Expr::bin(
@@ -1333,7 +1343,7 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need, in_gq: 
             if !beta.is_valid_scale(need) {
                 return invalid_domain();
             }
-            let z = Expr::bin(BinOp::Div, Expr::bin(BinOp::Sub, x, mu)?, beta.clone())?;
+            let z = Expr::real_div(Expr::bin(BinOp::Sub, x, mu)?, beta.clone())?;
             let sum_z = Expr::bin(BinOp::Add, z.clone(), Expr::map1("exp", Expr::neg(z)))?;
             Expr::bin(BinOp::Sub, Expr::neg(sum_z), Expr::map1("log", beta))
         }
@@ -1357,7 +1367,7 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need, in_gq: 
             if !omega.is_valid_scale(need) {
                 return invalid_domain();
             }
-            let z = Expr::bin(BinOp::Div, Expr::bin(BinOp::Sub, x, xi)?, omega.clone())?;
+            let z = Expr::real_div(Expr::bin(BinOp::Sub, x, xi)?, omega.clone())?;
             let norm_head = Expr::bin(
                 BinOp::Sub,
                 Expr::bin(BinOp::Sub, ln_2, half_ln_2pi)?,
@@ -1386,23 +1396,45 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need, in_gq: 
             if !sigma.is_valid_scale(need) || !lambda.is_valid_scale(need) {
                 return invalid_domain();
             }
-            // exp_mod_normal(x | mu, sigma, lambda) = exgaussian(x | mu, sigma, 1/lambda):
-            //   ln(lambda/2) - 0.5*z^2 + ln(erfcx((k - z)/sqrt(2)))
-            //   where z = (x - mu)/sigma, k = sigma * lambda.
-            let z = Expr::bin(BinOp::Div, Expr::bin(BinOp::Sub, x, mu)?, sigma.clone())?;
+            // Sign-dependent tail-stable ex-Gaussian / exp_mod_normal formulation
+            // (`z = (x - mu) / sigma`, `k = sigma * lambda`, `u = (k - z) / sqrt(2)`):
+            //   u >= 0: ln(lambda) - ln(2) - 0.5*z^2 + ln(erfcx(u))
+            //   u <  0: ln(lambda) + k*(0.5*k - z) + ln(Phi(z - k))  (Phi(z - k) > 0.5, overflow-free)
+            let z = Expr::real_div(Expr::bin(BinOp::Sub, x, mu)?, sigma.clone())?;
             let k = Expr::bin(BinOp::Mul, sigma, lambda.clone())?;
             let u = Expr::bin(
                 BinOp::Mul,
-                Expr::bin(BinOp::Sub, k, z.clone())?,
+                Expr::bin(BinOp::Sub, k.clone(), z.clone())?,
                 Expr::real(std::f64::consts::FRAC_1_SQRT_2),
             )?;
-            let head = Expr::bin(BinOp::Sub, Expr::map1("log", lambda), ln_2)?;
-            let quad = Expr::bin(BinOp::Mul, Expr::real(0.5), Expr::map1("square", z))?;
-            Expr::bin(
+            let u_ge_0 = Expr::bin(BinOp::Ge, u.clone(), Expr::real(0.0))?;
+            let u_nonneg = Expr::map("select", vec![u_ge_0.clone(), u, Expr::real(0.0)])?;
+            let log_lam = Expr::map1("log", lambda);
+            let pos_head = Expr::bin(BinOp::Sub, log_lam.clone(), ln_2)?;
+            let quad = Expr::bin(BinOp::Mul, Expr::real(0.5), Expr::map1("square", z.clone()))?;
+            let pos_lp = Expr::bin(
                 BinOp::Add,
-                Expr::bin(BinOp::Sub, head, quad)?,
-                Expr::map1("log", Expr::map1("erfcx", u)),
-            )
+                Expr::bin(BinOp::Sub, pos_head, quad)?,
+                Expr::map1("log", Expr::map1("erfcx", u_nonneg)),
+            )?;
+            let z_minus_k = Expr::bin(BinOp::Sub, z.clone(), k.clone())?;
+            let z_minus_k_pos =
+                Expr::map("select", vec![u_ge_0.clone(), Expr::real(0.0), z_minus_k])?;
+            let half_k_minus_z = Expr::bin(
+                BinOp::Sub,
+                Expr::bin(BinOp::Mul, Expr::real(0.5), k.clone())?,
+                z,
+            )?;
+            let neg_lp = Expr::bin(
+                BinOp::Add,
+                Expr::bin(
+                    BinOp::Add,
+                    log_lam,
+                    Expr::bin(BinOp::Mul, k, half_k_minus_z)?,
+                )?,
+                Expr::map1("log", Expr::map1("Phi", z_minus_k_pos)),
+            )?;
+            Expr::map("select", vec![u_ge_0, pos_lp, neg_lp])
         }
         "weibull" => {
             let [alpha, sigma] = take(&name, args)?;
@@ -1413,7 +1445,7 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need, in_gq: 
             if !proven && !in_gq {
                 return invalid_domain();
             }
-            let r = Expr::bin(BinOp::Div, x.clone(), sigma.clone())?;
+            let r = Expr::real_div(x.clone(), sigma.clone())?;
             let head = Expr::bin(
                 BinOp::Sub,
                 Expr::map1("log", alpha.clone()),
@@ -1441,7 +1473,7 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need, in_gq: 
             if !proven && !in_gq {
                 return invalid_domain();
             }
-            let r = Expr::bin(BinOp::Div, x.clone(), sigma.clone())?;
+            let r = Expr::real_div(x.clone(), sigma.clone())?;
             let head = Expr::bin(
                 BinOp::Sub,
                 Expr::map1("log", alpha.clone()),
@@ -1469,18 +1501,32 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need, in_gq: 
             if !proven && !in_gq {
                 return invalid_domain();
             }
-            let t1 = Expr::map1("log", alpha.clone());
-            let t2 = Expr::bin(BinOp::Mul, alpha.clone(), Expr::map1("log", m.clone()))?;
-            let t3 = Expr::bin(
-                BinOp::Mul,
-                Expr::bin(BinOp::Add, alpha, Expr::int(1))?,
-                Expr::map1("log", x.clone()),
+            // Cancellation-free `ln(alpha) - ln(m) - (alpha + 1) * ln(x / m)` using
+            // `log1p((x - m) / m)` when `x < 2 * m`.
+            let x_ge_m = Expr::bin(BinOp::Ge, x.clone(), m.clone())?;
+            let x_lt_2m = Expr::bin(
+                BinOp::Lt,
+                x.clone(),
+                Expr::bin(BinOp::Mul, Expr::real(2.0), m.clone())?,
             )?;
-            let density = Expr::bin(BinOp::Sub, Expr::bin(BinOp::Add, t1, t2)?, t3)?;
+            let delta = Expr::real_div(Expr::bin(BinOp::Sub, x.clone(), m.clone())?, m.clone())?;
+            let safe_delta = Expr::map("select", vec![x_ge_m.clone(), delta, Expr::real(0.0)])?;
+            let near = Expr::map1("log1p", safe_delta);
+            let safe_x = Expr::map("select", vec![x_ge_m.clone(), x, m.clone()])?;
+            let log_m = Expr::map1("log", m);
+            let far = Expr::bin(BinOp::Sub, Expr::map1("log", safe_x), log_m.clone())?;
+            let log_ratio = Expr::map("select", vec![x_lt_2m, near, far])?;
+            let head = Expr::bin(BinOp::Sub, Expr::map1("log", alpha.clone()), log_m)?;
+            let tail = Expr::bin(
+                BinOp::Mul,
+                Expr::bin(BinOp::Add, alpha, Expr::real(1.0))?,
+                log_ratio,
+            )?;
+            let density = Expr::bin(BinOp::Sub, head, tail)?;
             if proven {
                 Ok(density)
             } else {
-                guard_gq_support(Expr::bin(BinOp::Ge, x, m)?, density)
+                guard_gq_support(x_ge_m, density)
             }
         }
         "uniform" => {
@@ -1576,7 +1622,7 @@ pub(crate) fn lpmf(
                     "Stan rejects `beta <= 0` in `neg_binomial`; declare it with `<lower=0>`",
                 );
             }
-            let mu = Expr::bin(BinOp::Div, alpha.clone(), beta)?;
+            let mu = Expr::real_div(alpha.clone(), beta)?;
             return lpmf(
                 "neg_binomial_2",
                 x,
