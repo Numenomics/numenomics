@@ -251,7 +251,7 @@ pub struct CascadeConfig {
     pub enable_bym2_transport: bool,
     /// Enable Layer-2 `ESS + ASIS` (`C3-A3`) for structurally detected uncollapsed GP / GMRF
     /// models (gated by warmup-only sharpness probe `mean_f_lik_evals <= 7.5`, failing closed
-    /// to `AdaptiveWalnuts`).
+    /// to standard Cascade routing).
     pub enable_ess_asis: bool,
     /// Enable Layer-2 Pass 2 certified conditional-Gaussian Schur collapse over metered HVPs.
     pub enable_whitebox_schur: bool,
@@ -4216,23 +4216,34 @@ pub fn run_cascade_with_model<T: Target + Sync>(
     let Some((mut compiled, peeled_compiled)) = certified else {
         // If any certification ran and failed, the lift contradicted the oracle, so do not
         // trust the graph's structural certificates either. If nothing failed certification
-        // (only compilation was unsupported, e.g. opaque `scan_all`), under
-        // `require_certified_lift` retain ONLY a certified global diffeomorphism transport
-        // (`sv_transport_only_clone`, which wraps the exact oracle target rather than replacing it).
-        let global_transport_mg = if prior_checks == 0
-            && cfg.require_certified_lift
-            && ((cfg.enable_sv_transport && sv_transport_env_enabled())
+        // (only compilation was unsupported, e.g. opaque `scan_all` or `mv_normal`), under
+        // `require_certified_lift` retain ONLY:
+        // 1. pure global diffeomorphism transports (`global_transport_only_clone`, wrapping the
+        //    exact oracle target without replacing its density), or
+        // 2. a compiler-verified `ess_asis_gp` spec (`compiler_verified_ess_asis_only_clone`,
+        //    strictly requiring `EssAsisProvenance::CompilerVerified` structural provenance).
+        let uncompiled_certified_mg = if prior_checks == 0 && cfg.require_certified_lift {
+            let transport_mg = if (cfg.enable_sv_transport && sv_transport_env_enabled())
                 || (cfg.enable_bym2_transport && bym2_transport_env_enabled())
-                || cfg.enable_ess_asis)
-        {
-            model_graph.and_then(ModelGraph::global_transport_only_clone)
+            {
+                model_graph.and_then(ModelGraph::global_transport_only_clone)
+            } else {
+                None
+            };
+            transport_mg.or_else(|| {
+                if cfg.enable_ess_asis {
+                    model_graph.and_then(ModelGraph::compiler_verified_ess_asis_only_clone)
+                } else {
+                    None
+                }
+            })
         } else {
             None
         };
         let rerun_mg = if prior_checks > 0 {
             None
         } else if cfg.require_certified_lift {
-            global_transport_mg.as_ref()
+            uncompiled_certified_mg.as_ref()
         } else {
             model_graph
         };
@@ -5234,11 +5245,11 @@ fn run_on_target<T: Target + Sync>(
             budget.add(spent_in_schur);
         }
 
-        // Pass 2d candidate: Layer-2 `ESS + ASIS` (`C3-A3`) for structurally detected
+        // Pass 2d candidate: Layer-2 `ESS + ASIS` (`C3-A3`) for compiler-verified
         // uncollapsed latent-Gaussian GP / GMRF blocks (standard adaptive ESS + centered/
         // non-centered ASIS + warmup-only Vihola RAM on `φ`, gated strictly in warmup by
         // `mean_f_lik_evals <= 7.5` per `NumenomicsPPL.V010EllipticalAsis` &
-        // `V010OmelyanSymplectic`; fails closed cleanly to `AdaptiveWalnuts`).
+        // `V010OmelyanSymplectic`; fails closed cleanly to standard Cascade routing).
         if cfg.enable_ess_asis
             && cfg.force_kernel.is_none_or(|k| k == CascadeKernel::EssAsis)
             && mg.ess_asis_gp.is_some()
@@ -5246,13 +5257,22 @@ fn run_on_target<T: Target + Sync>(
             match whitebox::select_ess_asis_gp(mg, peeled_for_schur.has_affine_peel(), false) {
                 Ok(ea_spec) => {
                     let probe_cost = ESS_ASIS_CERT_PROBE_EVALS;
-                    let can_afford =
-                        cfg.max_evals == 0 || budget.remaining() >= probe_cost.saturating_add(64);
+                    let n_chains = cfg.n_chains.max(1);
+                    let n_warmup = cfg.warmup_steps.unwrap_or(600).max(100);
+                    let ea_defaults = EssAsisConfig::default();
+                    let min_evals_per_sweep = (ea_defaults.n_sub_sweeps.max(1) as u64)
+                        .saturating_mul(ea_defaults.n_f_steps.max(1) as u64);
+                    let min_ess_evals = (n_chains as u64).saturating_mul(2_u64.saturating_add(
+                        ((n_warmup.saturating_add(n)) as u64).saturating_mul(min_evals_per_sweep),
+                    ));
+                    let can_afford = cfg.max_evals == 0
+                        || budget.remaining() >= probe_cost.saturating_add(min_ess_evals);
                     if !can_afford {
-                        diag.notes.push(
-                            "Layer-2 ESS+ASIS skipped before certification: insufficient evaluation budget"
-                                .to_owned(),
-                        );
+                        diag.notes.push(format!(
+                            "Layer-2 ESS+ASIS skipped before certification: insufficient evaluation budget (remaining={}, min_required={})",
+                            budget.remaining(),
+                            probe_cost.saturating_add(min_ess_evals),
+                        ));
                     } else {
                         let ea_counter = EvalCounter::new();
                         let counted_peeled = Counted::new(&peeled_for_schur, &ea_counter);
@@ -5266,20 +5286,22 @@ fn run_on_target<T: Target + Sync>(
                             }
                             if !verified || ea_counter.n_faults() > 0 {
                                 diag.notes.push(format!(
-                                    "Layer-2 ESS+ASIS declined: {} (falling back to AdaptiveWalnuts)",
+                                    "Layer-2 ESS+ASIS declined: {} (falling back to standard Cascade routing)",
                                     EssAsisDeclineReason::CertificationProbeFailed
                                 ));
                             } else {
-                                let n_warmup = cfg.warmup_steps.unwrap_or(600).max(100);
+                                let rem_for_ess = (cfg.max_evals > 0).then(|| budget.remaining());
                                 let ea_cfg = EssAsisConfig {
-                                    n_chains: cfg.n_chains.max(1),
+                                    n_chains,
                                     n_warmup,
                                     n_draws: n,
                                     seed: cfg.seed,
                                     parallel_chains: cfg.parallel_chains,
+                                    max_evals: rem_for_ess,
                                     deadline: clock.deadline(cfg.max_seconds),
-                                    ..EssAsisConfig::default()
+                                    ..ea_defaults
                                 };
+                                let prior_evals = budget.used();
                                 let t_warm_start = clock.elapsed();
                                 match run_ess_asis(&ea_model, &ea_cfg) {
                                     EssAsisRunOutcome::Sampled(ea_out) => {
@@ -5299,12 +5321,11 @@ fn run_on_target<T: Target + Sync>(
                                         ea_diag.n_max_treedepth = 0;
                                         ea_diag.log_z_lb = None;
                                         ea_diag.log_z_ub = None;
-                                        let warm_evals = cert_spent
+                                        budget.add(ea_out.n_forward_evals);
+                                        let warm_evals = prior_evals
                                             .saturating_add(ea_out.warmup_cholesky_evals)
                                             .saturating_add(ea_out.warmup_lik_evals);
-                                        let total_evals =
-                                            cert_spent.saturating_add(ea_out.n_forward_evals);
-                                        budget.add(ea_out.n_forward_evals);
+                                        let total_evals = budget.used();
                                         ea_diag.warmup_evals = warm_evals;
                                         ea_diag.kernel_warmup_evals = ea_out
                                             .warmup_cholesky_evals
@@ -5363,11 +5384,11 @@ fn run_on_target<T: Target + Sync>(
                                             diagnostics: ea_diag,
                                         };
                                     }
-                                    EssAsisRunOutcome::Declined {
+                                    EssAsisRunOutcome::DeclinedInWarmup {
                                         reason,
                                         warmup_probe,
                                         warmup_evals,
-                                        ..
+                                        warmup_draws_per_chain,
                                     } => {
                                         if warmup_probe.warmup_mean_f_lik_evals.is_finite() {
                                             diag.ess_asis_warmup_mean_f_lik_evals =
@@ -5376,10 +5397,85 @@ fn run_on_target<T: Target + Sync>(
                                         if warmup_evals > 0 {
                                             budget.add(warmup_evals);
                                         }
+                                        let budget_or_deadline_gone = reason
+                                            == EssAsisDeclineReason::BudgetOrDeadlineExhausted
+                                            && ((cfg.max_evals > 0 && budget.remaining() == 0)
+                                                || clock
+                                                    .deadline(cfg.max_seconds)
+                                                    .is_some_and(|dl| dl.passed()));
+                                        if budget_or_deadline_gone {
+                                            diag.kernel = Some(CascadeKernel::EssAsis);
+                                            diag.warmup_draws_per_chain = warmup_draws_per_chain;
+                                            diag.warmup_evals = budget.used();
+                                            diag.kernel_warmup_evals = warmup_evals;
+                                            diag.total_evals = budget.used();
+                                            diag.total_seconds = clock.elapsed();
+                                            diag.notes.push(format!(
+                                                "Layer-2 ESS+ASIS aborted in warmup (decided_in_warmup={}): {reason}",
+                                                warmup_probe.decided_in_warmup
+                                            ));
+                                            return CascadeOutput {
+                                                chains: Vec::new(),
+                                                log_weights: None,
+                                                integral_estimate: None,
+                                                abstained: true,
+                                                abstain_reason: Some(format!(
+                                                    "Layer-2 ESS+ASIS warmup aborted: {reason}"
+                                                )),
+                                                diagnostics: diag,
+                                            };
+                                        }
                                         diag.notes.push(format!(
-                                            "Layer-2 ESS+ASIS declined in warmup (decided_in_warmup={}, falling back to AdaptiveWalnuts): {reason}",
+                                            "Layer-2 ESS+ASIS declined in warmup (decided_in_warmup={}, falling back to standard Cascade routing): {reason}",
                                             warmup_probe.decided_in_warmup
                                         ));
+                                    }
+                                    EssAsisRunOutcome::ProductionFailed {
+                                        reason,
+                                        warmup_probe,
+                                        warmup_evals,
+                                        prod_evals,
+                                        warmup_draws_per_chain,
+                                    } => {
+                                        // Warmup passed and froze the `EssAsis` route; NEVER
+                                        // silently discard production chains and re-route to
+                                        // another kernel (would introduce trajectory-conditioned
+                                        // selection bias). Abstain explicitly with full accounting.
+                                        let total_ea_evals =
+                                            warmup_evals.saturating_add(prod_evals);
+                                        if total_ea_evals > 0 {
+                                            budget.add(total_ea_evals);
+                                        }
+                                        let mut ea_diag = diag.clone();
+                                        ea_diag.kernel = Some(CascadeKernel::EssAsis);
+                                        ea_diag.whitebox_active = true;
+                                        ea_diag.whitebox_affine_peeled =
+                                            peeled_for_schur.has_affine_peel();
+                                        ea_diag.ess_asis_active = true;
+                                        if warmup_probe.warmup_mean_f_lik_evals.is_finite() {
+                                            ea_diag.ess_asis_warmup_mean_f_lik_evals =
+                                                Some(warmup_probe.warmup_mean_f_lik_evals);
+                                        }
+                                        ea_diag.warmup_draws_per_chain = warmup_draws_per_chain;
+                                        ea_diag.warmup_evals =
+                                            prior_evals.saturating_add(warmup_evals);
+                                        ea_diag.kernel_warmup_evals = warmup_evals;
+                                        ea_diag.sampling_evals = prod_evals;
+                                        ea_diag.total_evals = budget.used();
+                                        ea_diag.total_seconds = clock.elapsed();
+                                        ea_diag.notes.push(format!(
+                                            "Layer-2 ESS+ASIS aborted in production (route frozen in warmup, refusing to re-route): {reason}"
+                                        ));
+                                        return CascadeOutput {
+                                            chains: Vec::new(),
+                                            log_weights: None,
+                                            integral_estimate: None,
+                                            abstained: true,
+                                            abstain_reason: Some(format!(
+                                                "Layer-2 ESS+ASIS production failure: {reason}"
+                                            )),
+                                            diagnostics: ea_diag,
+                                        };
                                     }
                                 }
                             }

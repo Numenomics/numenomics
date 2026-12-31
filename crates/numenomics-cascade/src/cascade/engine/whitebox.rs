@@ -1209,6 +1209,9 @@ pub fn select_ess_asis_gp(
     let Some(spec) = mg.ess_asis_gp.as_ref() else {
         return Err(EssAsisDeclineReason::NoUncollapsedLatentGaussianBlock);
     };
+    if !spec.is_compiler_verified() {
+        return Err(EssAsisDeclineReason::UnverifiedProvenance);
+    }
     if spec.has_unsupported_modifiers {
         return Err(EssAsisDeclineReason::UnsupportedModifier);
     }
@@ -1242,6 +1245,11 @@ pub fn select_ess_asis_gp(
             spec.latent_coords.len(),
             mg.dim
         )));
+    }
+    if !spec.validate_expr_tapes() {
+        return Err(EssAsisDeclineReason::InvalidSpecification(
+            "scalar expression tape failed slot/bounds validation".to_owned(),
+        ));
     }
     if numenomics_ir::CompiledDensity::compile(&spec.phi_prior_graph)
         .map_or(true, |cd| cd.dim() != d_phi)

@@ -4641,7 +4641,7 @@ impl FgLowerCtx<'_> {
                 continue;
             };
 
-            let spec = EssAsisGpSpec {
+            let spec = EssAsisGpSpec::from_compiler_lift(
                 n_latent,
                 latent_coords,
                 phi_coords,
@@ -4650,11 +4650,11 @@ impl FgLowerCtx<'_> {
                 kernel,
                 likelihood,
                 phi_prior_graph,
-                initial_phi: None,
-                has_unsupported_modifiers: false,
-                requires_affine_peel: false,
-            };
-            if spec.is_valid_partition(expected_dim) {
+                None,
+                false,
+                false,
+            );
+            if spec.is_valid_partition(expected_dim) && spec.validate_expr_tapes() {
                 return Some(spec);
             }
         }

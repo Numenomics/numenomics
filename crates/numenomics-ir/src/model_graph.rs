@@ -61,6 +61,39 @@ impl CompiledScalarExpr {
         Self { tape, root, deps }
     }
 
+    /// Validate that this compiled tape is well-formed (non-empty, in-bounds `root`,
+    /// acyclic topologically ordered operand indices, no `Hole` nodes) and that every
+    /// `Slot(s)` index (and every `deps` entry) is strictly `< max_slots`.
+    #[must_use]
+    pub fn validate_slots(&self, max_slots: usize) -> bool {
+        let n = self.tape.nodes.len();
+        if n == 0 || (self.root as usize) >= n {
+            return false;
+        }
+        for (i, node) in self.tape.nodes.iter().enumerate() {
+            match *node {
+                TNode::Const(_) => {}
+                TNode::Slot(s) => {
+                    if s >= max_slots {
+                        return false;
+                    }
+                }
+                TNode::Hole => return false,
+                TNode::Un(_, a) => {
+                    if (a as usize) >= i {
+                        return false;
+                    }
+                }
+                TNode::Bin(_, a, b) => {
+                    if (a as usize) >= i || (b as usize) >= i {
+                        return false;
+                    }
+                }
+            }
+        }
+        self.deps.iter().all(|&s| s < max_slots)
+    }
+
     /// Evaluate the scalar value at unconstrained point `u`.
     #[inline]
     pub fn eval_val(&self, u: &[f64], scratch: &mut TapeScratch) -> f64 {
@@ -1187,6 +1220,22 @@ impl EssAsisLikelihoodSpec {
     }
 }
 
+/// Structural provenance of an [`EssAsisGpSpec`], gating whether density replacement
+/// (`EssAsisSpecModel`) is permitted during Cascade Layer-2 `ESS + ASIS`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EssAsisProvenance {
+    /// Externally supplied, manually constructed, or deserialized without compiler structural
+    /// verification. Local probe checks alone cannot rule out extra potentials outside probe
+    /// support, so unverified specs are NEVER permitted to replace the outer target density.
+    #[default]
+    Unverified,
+    /// Structurally extracted directly from the exact compiled model IR by a trusted compiler
+    /// lift (e.g. `numenomics-passes::runtime::model_graph::build_model_graph`), proving
+    /// complete factor coverage (unique Gaussian latent prior + unique observed likelihood +
+    /// compiled non-opaque `phi_prior_graph` + zero modifiers).
+    CompilerVerified,
+}
+
 /// Structural specification for an uncollapsed latent-Gaussian GP / GMRF block eligible for
 /// Cascade Layer-2 `ESS + ASIS` (`C3-A3`: standard adaptive Elliptical Slice Sampling on
 /// `f | φ, y` + centered/non-centered ASIS interweaving + warmup-only Vihola RAM on `φ`,
@@ -1222,9 +1271,92 @@ pub struct EssAsisGpSpec {
     /// `true` iff coordinates and expressions are bound to the post-affine-peel frame.
     #[serde(default)]
     pub requires_affine_peel: bool,
+    /// Non-serialized structural provenance; deserialized specs always default to
+    /// [`EssAsisProvenance::Unverified`].
+    #[serde(skip)]
+    provenance: EssAsisProvenance,
 }
 
 impl EssAsisGpSpec {
+    /// Construct an externally supplied / unverified [`EssAsisGpSpec`].
+    ///
+    /// Carries [`EssAsisProvenance::Unverified`] and is declined before density replacement.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn new_unverified(
+        n_latent: usize,
+        latent_coords: Vec<usize>,
+        phi_coords: Vec<usize>,
+        prior_param: EssAsisPriorParam,
+        mean_exprs: Vec<CompiledScalarExpr>,
+        kernel: EssAsisKernelSpec,
+        likelihood: EssAsisLikelihoodSpec,
+        phi_prior_graph: FactorGraph,
+        initial_phi: Option<Vec<f64>>,
+        has_unsupported_modifiers: bool,
+        requires_affine_peel: bool,
+    ) -> Self {
+        Self {
+            n_latent,
+            latent_coords,
+            phi_coords,
+            prior_param,
+            mean_exprs,
+            kernel,
+            likelihood,
+            phi_prior_graph,
+            initial_phi,
+            has_unsupported_modifiers,
+            requires_affine_peel,
+            provenance: EssAsisProvenance::Unverified,
+        }
+    }
+
+    /// Construct a compiler-verified [`EssAsisGpSpec`] minted directly by a structural
+    /// compiler lift that has verified complete factor coverage of the exact target model.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn from_compiler_lift(
+        n_latent: usize,
+        latent_coords: Vec<usize>,
+        phi_coords: Vec<usize>,
+        prior_param: EssAsisPriorParam,
+        mean_exprs: Vec<CompiledScalarExpr>,
+        kernel: EssAsisKernelSpec,
+        likelihood: EssAsisLikelihoodSpec,
+        phi_prior_graph: FactorGraph,
+        initial_phi: Option<Vec<f64>>,
+        has_unsupported_modifiers: bool,
+        requires_affine_peel: bool,
+    ) -> Self {
+        Self {
+            n_latent,
+            latent_coords,
+            phi_coords,
+            prior_param,
+            mean_exprs,
+            kernel,
+            likelihood,
+            phi_prior_graph,
+            initial_phi,
+            has_unsupported_modifiers,
+            requires_affine_peel,
+            provenance: EssAsisProvenance::CompilerVerified,
+        }
+    }
+
+    /// Structural provenance of this specification.
+    #[must_use]
+    pub const fn provenance(&self) -> EssAsisProvenance {
+        self.provenance
+    }
+
+    /// Returns `true` iff this specification carries [`EssAsisProvenance::CompilerVerified`].
+    #[must_use]
+    pub const fn is_compiler_verified(&self) -> bool {
+        matches!(self.provenance, EssAsisProvenance::CompilerVerified)
+    }
+
     /// Verify that `latent_coords` and `phi_coords` form a disjoint, complete partition of
     /// `0..total_dim` and that `mean_exprs.len() == n_latent`.
     #[must_use]
@@ -1243,6 +1375,79 @@ impl EssAsisGpSpec {
             seen[idx] = true;
         }
         seen.iter().all(|&s| s)
+    }
+
+    /// Validate EVERY scalar expression tape in `mean_exprs`, `kernel`, and `likelihood`
+    /// against `d_phi = self.phi_coords.len()`, ensuring no out-of-bounds slot index,
+    /// invalid tape root, malformed operand reference, or `Hole` node can panic during
+    /// evaluation.
+    #[must_use]
+    pub fn validate_expr_tapes(&self) -> bool {
+        let d_phi = self.phi_coords.len();
+        if self.mean_exprs.len() != self.n_latent {
+            return false;
+        }
+        if !self.mean_exprs.iter().all(|e| e.validate_slots(d_phi)) {
+            return false;
+        }
+        let kernel_ok = match &self.kernel {
+            EssAsisKernelSpec::Rbf {
+                amplitude_expr,
+                length_scale_expr,
+                ..
+            }
+            | EssAsisKernelSpec::Matern32 {
+                amplitude_expr,
+                length_scale_expr,
+                ..
+            }
+            | EssAsisKernelSpec::Matern52 {
+                amplitude_expr,
+                length_scale_expr,
+                ..
+            } => amplitude_expr.validate_slots(d_phi) && length_scale_expr.validate_slots(d_phi),
+            EssAsisKernelSpec::ScaledBaseMatrix { scale_expr, .. } => {
+                scale_expr.validate_slots(d_phi)
+            }
+        };
+        if !kernel_ok {
+            return false;
+        }
+        match &self.likelihood {
+            EssAsisLikelihoodSpec::PoissonLog {
+                linear_shift_expr, ..
+            }
+            | EssAsisLikelihoodSpec::BernoulliLogit {
+                linear_shift_expr, ..
+            }
+            | EssAsisLikelihoodSpec::BinomialLogit {
+                linear_shift_expr, ..
+            } => linear_shift_expr
+                .as_ref()
+                .is_none_or(|e| e.validate_slots(d_phi)),
+            EssAsisLikelihoodSpec::StudentT {
+                df_expr,
+                scale_expr,
+                linear_shift_expr,
+                ..
+            } => {
+                df_expr.validate_slots(d_phi)
+                    && scale_expr.validate_slots(d_phi)
+                    && linear_shift_expr
+                        .as_ref()
+                        .is_none_or(|e| e.validate_slots(d_phi))
+            }
+            EssAsisLikelihoodSpec::Normal {
+                scale_expr,
+                linear_shift_expr,
+                ..
+            } => {
+                scale_expr.validate_slots(d_phi)
+                    && linear_shift_expr
+                        .as_ref()
+                        .is_none_or(|e| e.validate_slots(d_phi))
+            }
+        }
     }
 }
 
@@ -1541,13 +1746,12 @@ impl ModelGraph {
     }
 
     /// Return a clone retaining ONLY certified global diffeomorphism transports
-    /// ([`Self::sv_tridiag_transport`] and/or [`Self::bym2_guarded_transport`]) and
-    /// oracle-certified uncollapsed GP specs ([`Self::ess_asis_gp`]), with all unverified
-    /// graph-derived collapse/peel/funnel certificates stripped.
+    /// ([`Self::sv_tridiag_transport`] and/or [`Self::bym2_guarded_transport`]), with all
+    /// graph-derived collapse/peel/funnel/density-replacement certificates stripped.
     ///
     /// Safe under `require_certified_lift` when `graph` contains opaque leaves because
-    /// transports wrap the exact oracle target and `ess_asis_gp` certifies its joint
-    /// log-density against the exact oracle target at runtime probe points before sampling.
+    /// global diffeomorphism transports wrap the exact oracle target rather than replacing
+    /// its log-density. Never retains [`Self::ess_asis_gp`] (which replaces density evaluation).
     #[must_use]
     pub fn global_transport_only_clone(&self) -> Option<Self> {
         if self.requires_affine_peel {
@@ -1563,12 +1767,7 @@ impl ModelGraph {
             .as_ref()
             .filter(|b| !b.requires_affine_peel)
             .cloned();
-        let ea = self
-            .ess_asis_gp
-            .as_ref()
-            .filter(|e| !e.requires_affine_peel)
-            .cloned();
-        if sv.is_none() && bym2.is_none() && ea.is_none() {
+        if sv.is_none() && bym2.is_none() {
             return None;
         }
         let mut stripped = self.clone();
@@ -1580,7 +1779,36 @@ impl ModelGraph {
         stripped.uncollapsed_gp = None;
         stripped.sv_tridiag_transport = sv;
         stripped.bym2_guarded_transport = bym2;
-        stripped.ess_asis_gp = ea;
+        stripped.ess_asis_gp = None;
+        Some(stripped)
+    }
+
+    /// Return a clone retaining ONLY a compiler-verified [`Self::ess_asis_gp`] specification
+    /// ([`EssAsisProvenance::CompilerVerified`]), with all other unverified graph-derived
+    /// certificates stripped.
+    ///
+    /// Returns `None` when `ess_asis_gp` is absent, requires an affine peel, or lacks
+    /// [`EssAsisProvenance::CompilerVerified`] structural provenance.
+    #[must_use]
+    pub fn compiler_verified_ess_asis_only_clone(&self) -> Option<Self> {
+        if self.requires_affine_peel {
+            return None;
+        }
+        let ea = self
+            .ess_asis_gp
+            .as_ref()
+            .filter(|e| !e.requires_affine_peel && e.is_compiler_verified())
+            .cloned()?;
+        let mut stripped = self.clone();
+        stripped.affine_peel = None;
+        stripped.requires_affine_peel = false;
+        stripped.funnel_edges.clear();
+        stripped.schur_blocks.clear();
+        stripped.woodbury_blocks.clear();
+        stripped.uncollapsed_gp = None;
+        stripped.sv_tridiag_transport = None;
+        stripped.bym2_guarded_transport = None;
+        stripped.ess_asis_gp = Some(ea);
         Some(stripped)
     }
 

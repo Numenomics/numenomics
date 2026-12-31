@@ -13,7 +13,7 @@
 //!    [`FrozenRamProposal`] factors before production draws begin.
 //! 4. **Fail-closed warmup-only sharpness gate** (`mean_f_lik_evals <= 7.5`), strictly
 //!    decided and frozen during warmup (`decided_in_warmup == true`); sharp/strong-data
-//!    posteriors fail closed cleanly to standard `AdaptiveWalnuts`.
+//!    posteriors fail closed cleanly to standard Cascade routing (e.g. `AdaptiveWalnuts`).
 //!
 //! ### Formal Lean 4 Provenance (`Numenomics/pudding@7693f8fb54c0c33fd9b522668e22d3805ab8a59d`)
 //! - **`NumenomicsPPL/V010EllipticalAsis.lean` (`pudding#189`)**:
@@ -37,6 +37,7 @@
 use core::cell::RefCell;
 use core::f64::consts::PI;
 use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 
 use numenomics_core::plan::OutputRequest;
@@ -126,9 +127,13 @@ pub enum EssAsisDeclineReason {
         max_dim: usize,
     },
     /// `phi_coords` and `latent_coords` do not form a valid disjoint partition of `0..dim`, or
-    /// `phi_prior_graph` failed validation/compilation.
+    /// `phi_prior_graph` failed validation/compilation, or a scalar expression tape has an
+    /// out-of-bounds slot index.
     InvalidSpecification(String),
-    /// Runtime 4-probe exact log-density parity check against `Target` failed.
+    /// Specification lacks compiler-verified structural provenance required before replacing
+    /// the outer target's log-density evaluation.
+    UnverifiedProvenance,
+    /// Runtime 4-probe offset-independent log-density parity check against `Target` failed.
     CertificationProbeFailed,
     /// Warmup sharpness probe exceeded threshold (`mean_f_lik_evals > threshold` or non-finite).
     WarmupSharpnessGateExceeded {
@@ -178,6 +183,10 @@ impl fmt::Display for EssAsisDeclineReason {
                 write!(f, "hyperparameter dim_phi={dim_phi} outside 1..={max_dim}")
             }
             Self::InvalidSpecification(msg) => write!(f, "invalid ESS+ASIS spec: {msg}"),
+            Self::UnverifiedProvenance => write!(
+                f,
+                "ESS+ASIS spec lacks compiler-verified structural provenance for density replacement"
+            ),
             Self::CertificationProbeFailed => {
                 write!(f, "4-probe runtime log-density certification failed")
             }
@@ -214,6 +223,8 @@ pub enum EssAsisError {
     BracketExhausted,
     /// Non-finite state or log-density encountered.
     NonFiniteState,
+    /// Shared evaluation allowance (`max_evals`) exhausted before completion.
+    BudgetExhausted,
     /// Wall-clock deadline expired.
     DeadlineExpired,
 }
@@ -245,6 +256,10 @@ pub struct EssAsisConfig {
     pub seed: u64,
     /// Run chains in parallel on Rayon when `true` (`n_chains > 1`).
     pub parallel_chains: bool,
+    /// Optional hard cap on total forward evaluations (Cholesky + likelihood, summed across
+    /// all chains across warmup and production, including failed bracket contractions).
+    /// `None` means uncapped.
+    pub max_evals: Option<u64>,
     /// Optional wall-clock deadline checked cleanly between sweeps.
     pub deadline: Option<Deadline>,
 }
@@ -263,6 +278,7 @@ impl Default for EssAsisConfig {
             max_shrink_iters: ESS_MAX_SHRINK_ITERS,
             seed: 0,
             parallel_chains: true,
+            max_evals: None,
             deadline: None,
         }
     }
@@ -372,24 +388,91 @@ impl EssAsisOutput {
     }
 }
 
-/// Outcome of [`run_ess_asis`]: either completed production chains from the frozen `EssAsis`
-/// route, or a fail-closed decline (with zero state corruption) for clean fallback to
-/// `AdaptiveWalnuts`.
+/// Outcome of [`run_ess_asis`]:
+/// - [`Self::Sampled`]: warmup sharpness gate passed and all frozen production draws completed.
+/// - [`Self::DeclinedInWarmup`]: declined before freezing the production route (safe for
+///   Cascade to fall back to standard routing with zero post-warmup selection bias).
+/// - [`Self::ProductionFailed`]: warmup passed and the `EssAsis` route was frozen, but a
+///   production chain subsequently failed (`EssBracketExhausted`, `NonFiniteState`, or
+///   `BudgetOrDeadlineExhausted`); callers MUST abstain rather than silently re-routing.
 #[derive(Clone, Debug)]
 pub enum EssAsisRunOutcome {
     /// Warmup sharpness gate passed and production draws completed cleanly.
     Sampled(EssAsisOutput),
-    /// Warmup gate, numerical health check, or bounded ESS contraction cap declined cleanly.
-    Declined {
+    /// Declined strictly before or during warmup (prior to freezing the production route).
+    DeclinedInWarmup {
         /// Exact fail-closed reason.
         reason: EssAsisDeclineReason,
-        /// Warmup probe summary (`decided_in_warmup == true`).
+        /// Warmup probe summary (`decided_in_warmup == true`, `passed == false`).
         warmup_probe: WarmupSharpnessProbe,
         /// Forward evaluations spent before declining.
         warmup_evals: u64,
         /// Warmup sweeps attempted per chain.
         warmup_draws_per_chain: usize,
     },
+    /// Warmup passed and the `EssAsis` route was frozen, but production sampling aborted.
+    ///
+    /// Callers MUST NOT discard production chains and re-route to another sampler (which
+    /// would introduce trajectory-conditioned selection bias).
+    ProductionFailed {
+        /// Exact production failure reason.
+        reason: EssAsisDeclineReason,
+        /// Warmup probe summary (`decided_in_warmup == true`, `passed == true`).
+        warmup_probe: WarmupSharpnessProbe,
+        /// Forward evaluations spent during warmup (summed across chains).
+        warmup_evals: u64,
+        /// Forward evaluations spent during production before aborting (summed across chains).
+        prod_evals: u64,
+        /// Warmup sweeps completed per chain.
+        warmup_draws_per_chain: usize,
+    },
+}
+
+/// Shared lock-free atomic hard evaluation allowance across all chains (warmup + production).
+struct EvalAllowance {
+    used: AtomicU64,
+    cap: u64,
+}
+
+impl EvalAllowance {
+    const fn new(max_evals: Option<u64>) -> Self {
+        Self {
+            used: AtomicU64::new(0),
+            cap: match max_evals {
+                Some(c) => c,
+                None => u64::MAX,
+            },
+        }
+    }
+
+    #[inline]
+    fn try_charge(&self, n: u64) -> bool {
+        if self.cap == u64::MAX {
+            self.used.fetch_add(n, Ordering::Relaxed);
+            return true;
+        }
+        let mut cur = self.used.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(n) else {
+                return false;
+            };
+            if next > self.cap {
+                return false;
+            }
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn is_exhausted(&self) -> bool {
+        self.cap != u64::MAX && self.used.load(Ordering::Acquire) >= self.cap
+    }
 }
 
 /// Triangular matrix-vector product `out = L * x` where `L` is row-major `n × n` lower triangular.
@@ -653,9 +736,9 @@ struct ChainProdResult {
 /// Single bounded standard Murray–Adams–MacKay (2010) Elliptical Slice Sampling transition
 /// (`NumenomicsPPL.V010EllipticalAsis.essShrink_shift_equivariance`).
 ///
-/// Returns the number of likelihood evaluations performed on success, or
-/// [`EssAsisError::BracketExhausted`] if `max_shrink_iters` contractions fail to find an
-/// acceptable point on the slice.
+/// Charges `allowance` BEFORE every likelihood evaluation and increments `n_lik` immediately
+/// so ALL bracket contractions (including failed contractions prior to
+/// [`EssAsisError::BracketExhausted`] or [`EssAsisError::BudgetExhausted`]) are accounted for.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn ess_step_bounded<M: GaussianPriorLatentModel>(
@@ -668,6 +751,8 @@ fn ess_step_bounded<M: GaussianPriorLatentModel>(
     ws: &mut ChainWorkspace,
     rng: &mut Substream,
     max_shrink_iters: usize,
+    n_lik: &mut u64,
+    allowance: &EvalAllowance,
 ) -> Result<u64, EssAsisError> {
     let n = f.len();
     for i in 0..n {
@@ -686,12 +771,16 @@ fn ess_step_bounded<M: GaussianPriorLatentModel>(
     let mut lik_evals = 0_u64;
 
     for _ in 0..max_shrink_iters {
+        if !allowance.try_charge(1) {
+            return Err(EssAsisError::BudgetExhausted);
+        }
+        *n_lik += 1;
+        lik_evals += 1;
         let (s, c) = theta.sin_cos();
         for i in 0..n {
             ws.f_prop[i] = mu[i] + ws.delta[i] * c + ws.nu[i] * s;
         }
         let ell_prop = model.log_likelihood(phi, &ws.f_prop);
-        lik_evals += 1;
         if ell_prop.is_finite() && ell_prop > log_y {
             f.copy_from_slice(&ws.f_prop);
             *ell = ell_prop;
@@ -714,6 +803,7 @@ fn run_chain_warmup<M: GaussianPriorLatentModel>(
     model: &M,
     cfg: &EssAsisConfig,
     chain_id: usize,
+    allowance: &EvalAllowance,
 ) -> ChainWarmupResult {
     let d_phi = model.phi_dim();
     let n = model.latent_dim();
@@ -768,12 +858,55 @@ fn run_chain_warmup<M: GaussianPriorLatentModel>(
     for p in &mut phi {
         *p += 0.15 * rng.normal_f64();
     }
-    n_cholesky += 1;
-    let init_ok = model.log_prior_phi(&phi).is_finite() && model.prior_chol(&phi, &mut l_cur);
+    let init_ok = if model.log_prior_phi(&phi).is_finite() {
+        if !allowance.try_charge(1) {
+            return fail(
+                EssAsisError::BudgetExhausted,
+                n_cholesky,
+                n_lik,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
+        }
+        n_cholesky += 1;
+        model.prior_chol(&phi, &mut l_cur)
+    } else {
+        false
+    };
     if !init_ok {
         model.initial_phi(&mut phi);
+        if !model.log_prior_phi(&phi).is_finite() {
+            return fail(
+                EssAsisError::InvalidModel("initial_phi produced non-SPD covariance or -inf prior"),
+                n_cholesky,
+                n_lik,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
+        }
+        if !allowance.try_charge(1) {
+            return fail(
+                EssAsisError::BudgetExhausted,
+                n_cholesky,
+                n_lik,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
+        }
         n_cholesky += 1;
-        if !model.log_prior_phi(&phi).is_finite() || !model.prior_chol(&phi, &mut l_cur) {
+        if !model.prior_chol(&phi, &mut l_cur) {
             return fail(
                 EssAsisError::InvalidModel("initial_phi produced non-SPD covariance or -inf prior"),
                 n_cholesky,
@@ -794,8 +927,21 @@ fn run_chain_warmup<M: GaussianPriorLatentModel>(
         f[i] = mu[i] + 0.1 * ws.nu[i];
     }
     let mut lp_prior_phi = model.log_prior_phi(&phi);
-    let mut ell = model.log_likelihood(&phi, &f);
+    if !allowance.try_charge(1) {
+        return fail(
+            EssAsisError::BudgetExhausted,
+            n_cholesky,
+            n_lik,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        );
+    }
     n_lik += 1;
+    let mut ell = model.log_likelihood(&phi, &f);
     if !lp_prior_phi.is_finite() || !ell.is_finite() || !simd::all_finite(&mu) {
         return fail(
             EssAsisError::NonFiniteState,
@@ -818,6 +964,19 @@ fn run_chain_warmup<M: GaussianPriorLatentModel>(
     let n_sub = cfg.n_sub_sweeps.max(1);
 
     for sweep in 0..cfg.n_warmup {
+        if allowance.is_exhausted() {
+            return fail(
+                EssAsisError::BudgetExhausted,
+                n_cholesky,
+                n_lik,
+                probe_f_steps,
+                probe_f_lik_evals,
+                probe_phi_c_acc,
+                probe_phi_c_steps,
+                probe_phi_nc_acc,
+                probe_phi_nc_steps,
+            );
+        }
         if let Some(dl) = cfg.deadline
             && dl.passed()
         {
@@ -844,9 +1003,9 @@ fn run_chain_warmup<M: GaussianPriorLatentModel>(
             for _ in 0..cfg.n_f_steps {
                 match ess_step_bounded(
                     model, &phi, &mu, &l_cur, &mut f, &mut ell, &mut ws, &mut rng, max_shrink,
+                    &mut n_lik, allowance,
                 ) {
                     Ok(evals) => {
-                        n_lik += evals;
                         if in_probe {
                             probe_f_steps += 1;
                             probe_f_lik_evals += evals;
@@ -887,17 +1046,56 @@ fn run_chain_warmup<M: GaussianPriorLatentModel>(
                 lp_prior_phi + lp_f_given_phi + if dep_lik_phi { ell } else { 0.0 };
 
             for _ in 0..cfg.n_phi_centered_steps {
+                if allowance.is_exhausted() {
+                    return fail(
+                        EssAsisError::BudgetExhausted,
+                        n_cholesky,
+                        n_lik,
+                        probe_f_steps,
+                        probe_f_lik_evals,
+                        probe_phi_c_acc,
+                        probe_phi_c_steps,
+                        probe_phi_nc_acc,
+                        probe_phi_nc_steps,
+                    );
+                }
                 rng.fill_normal_f64(&mut ws.u_phi);
                 ram_c.propose(&phi, &ws.u_phi, &mut ws.phi_prop);
                 let lp_prior_prop = model.log_prior_phi(&ws.phi_prop);
                 let mut alpha = 0.0;
                 if lp_prior_prop.is_finite() {
+                    if !allowance.try_charge(1) {
+                        return fail(
+                            EssAsisError::BudgetExhausted,
+                            n_cholesky,
+                            n_lik,
+                            probe_f_steps,
+                            probe_f_lik_evals,
+                            probe_phi_c_acc,
+                            probe_phi_c_steps,
+                            probe_phi_nc_acc,
+                            probe_phi_nc_steps,
+                        );
+                    }
                     n_cholesky += 1;
                     if model.prior_chol(&ws.phi_prop, &mut ws.l_prop) {
                         model.prior_mean(&ws.phi_prop, &mut ws.mu_prop);
                         let lp_f_prop =
                             mvn_logpdf_from_chol(&f, &ws.mu_prop, &ws.l_prop, n, &mut ws.work_n);
                         let ell_prop = if dep_lik_phi {
+                            if !allowance.try_charge(1) {
+                                return fail(
+                                    EssAsisError::BudgetExhausted,
+                                    n_cholesky,
+                                    n_lik,
+                                    probe_f_steps,
+                                    probe_f_lik_evals,
+                                    probe_phi_c_acc,
+                                    probe_phi_c_steps,
+                                    probe_phi_nc_acc,
+                                    probe_phi_nc_steps,
+                                );
+                            }
                             n_lik += 1;
                             model.log_likelihood(&ws.phi_prop, &f)
                         } else {
@@ -950,11 +1148,37 @@ fn run_chain_warmup<M: GaussianPriorLatentModel>(
             let mut log_target_nc = lp_prior_phi + ell;
 
             for _ in 0..cfg.n_phi_noncentered_steps {
+                if allowance.is_exhausted() {
+                    return fail(
+                        EssAsisError::BudgetExhausted,
+                        n_cholesky,
+                        n_lik,
+                        probe_f_steps,
+                        probe_f_lik_evals,
+                        probe_phi_c_acc,
+                        probe_phi_c_steps,
+                        probe_phi_nc_acc,
+                        probe_phi_nc_steps,
+                    );
+                }
                 rng.fill_normal_f64(&mut ws.u_phi);
                 ram_nc.propose(&phi, &ws.u_phi, &mut ws.phi_prop);
                 let lp_prior_prop = model.log_prior_phi(&ws.phi_prop);
                 let mut alpha = 0.0;
                 if lp_prior_prop.is_finite() {
+                    if !allowance.try_charge(1) {
+                        return fail(
+                            EssAsisError::BudgetExhausted,
+                            n_cholesky,
+                            n_lik,
+                            probe_f_steps,
+                            probe_f_lik_evals,
+                            probe_phi_c_acc,
+                            probe_phi_c_steps,
+                            probe_phi_nc_acc,
+                            probe_phi_nc_steps,
+                        );
+                    }
                     n_cholesky += 1;
                     if model.prior_chol(&ws.phi_prop, &mut ws.l_prop) {
                         model.prior_mean(&ws.phi_prop, &mut ws.mu_prop);
@@ -962,8 +1186,21 @@ fn run_chain_warmup<M: GaussianPriorLatentModel>(
                         for i in 0..n {
                             ws.f_prop[i] += ws.mu_prop[i];
                         }
-                        let ell_prop = model.log_likelihood(&ws.phi_prop, &ws.f_prop);
+                        if !allowance.try_charge(1) {
+                            return fail(
+                                EssAsisError::BudgetExhausted,
+                                n_cholesky,
+                                n_lik,
+                                probe_f_steps,
+                                probe_f_lik_evals,
+                                probe_phi_c_acc,
+                                probe_phi_c_steps,
+                                probe_phi_nc_acc,
+                                probe_phi_nc_steps,
+                            );
+                        }
                         n_lik += 1;
+                        let ell_prop = model.log_likelihood(&ws.phi_prop, &ws.f_prop);
                         let log_target_prop = lp_prior_prop + ell_prop;
                         if log_target_prop.is_finite() {
                             let log_acc = log_target_prop - log_target_nc;
@@ -1049,6 +1286,7 @@ fn run_chain_production<M: GaussianPriorLatentModel>(
     cfg: &EssAsisConfig,
     chain_id: usize,
     mut st: FrozenChainState,
+    allowance: &EvalAllowance,
 ) -> ChainProdResult {
     let d_phi = model.phi_dim();
     let n = model.latent_dim();
@@ -1078,6 +1316,19 @@ fn run_chain_production<M: GaussianPriorLatentModel>(
     let mut phi_nc_steps = 0_u64;
 
     for _draw in 0..cfg.n_draws {
+        if allowance.is_exhausted() {
+            return ChainProdResult {
+                draws: Err(EssAsisError::BudgetExhausted),
+                n_cholesky,
+                n_lik,
+                f_steps,
+                f_lik_prod,
+                phi_c_acc,
+                phi_c_steps,
+                phi_nc_acc,
+                phi_nc_steps,
+            };
+        }
         if let Some(dl) = cfg.deadline
             && dl.passed()
         {
@@ -1106,9 +1357,10 @@ fn run_chain_production<M: GaussianPriorLatentModel>(
                     &mut st.ws,
                     &mut rng,
                     max_shrink,
+                    &mut n_lik,
+                    allowance,
                 ) {
                     Ok(evals) => {
-                        n_lik += evals;
                         f_steps += 1;
                         f_lik_prod += evals;
                     }
@@ -1135,10 +1387,36 @@ fn run_chain_production<M: GaussianPriorLatentModel>(
                 st.lp_prior_phi + lp_f_given_phi + if dep_lik_phi { st.ell } else { 0.0 };
 
             for _ in 0..cfg.n_phi_centered_steps {
+                if allowance.is_exhausted() {
+                    return ChainProdResult {
+                        draws: Err(EssAsisError::BudgetExhausted),
+                        n_cholesky,
+                        n_lik,
+                        f_steps,
+                        f_lik_prod,
+                        phi_c_acc,
+                        phi_c_steps,
+                        phi_nc_acc,
+                        phi_nc_steps,
+                    };
+                }
                 rng.fill_normal_f64(&mut st.ws.u_phi);
                 ram_c.propose(&st.phi, &st.ws.u_phi, &mut st.ws.phi_prop);
                 let lp_prior_prop = model.log_prior_phi(&st.ws.phi_prop);
                 if lp_prior_prop.is_finite() {
+                    if !allowance.try_charge(1) {
+                        return ChainProdResult {
+                            draws: Err(EssAsisError::BudgetExhausted),
+                            n_cholesky,
+                            n_lik,
+                            f_steps,
+                            f_lik_prod,
+                            phi_c_acc,
+                            phi_c_steps,
+                            phi_nc_acc,
+                            phi_nc_steps,
+                        };
+                    }
                     n_cholesky += 1;
                     if model.prior_chol(&st.ws.phi_prop, &mut st.ws.l_prop) {
                         model.prior_mean(&st.ws.phi_prop, &mut st.ws.mu_prop);
@@ -1150,6 +1428,19 @@ fn run_chain_production<M: GaussianPriorLatentModel>(
                             &mut st.ws.work_n,
                         );
                         let ell_prop = if dep_lik_phi {
+                            if !allowance.try_charge(1) {
+                                return ChainProdResult {
+                                    draws: Err(EssAsisError::BudgetExhausted),
+                                    n_cholesky,
+                                    n_lik,
+                                    f_steps,
+                                    f_lik_prod,
+                                    phi_c_acc,
+                                    phi_c_steps,
+                                    phi_nc_acc,
+                                    phi_nc_steps,
+                                };
+                            }
                             n_lik += 1;
                             model.log_likelihood(&st.ws.phi_prop, &st.f)
                         } else {
@@ -1194,10 +1485,36 @@ fn run_chain_production<M: GaussianPriorLatentModel>(
             let mut log_target_nc = st.lp_prior_phi + st.ell;
 
             for _ in 0..cfg.n_phi_noncentered_steps {
+                if allowance.is_exhausted() {
+                    return ChainProdResult {
+                        draws: Err(EssAsisError::BudgetExhausted),
+                        n_cholesky,
+                        n_lik,
+                        f_steps,
+                        f_lik_prod,
+                        phi_c_acc,
+                        phi_c_steps,
+                        phi_nc_acc,
+                        phi_nc_steps,
+                    };
+                }
                 rng.fill_normal_f64(&mut st.ws.u_phi);
                 ram_nc.propose(&st.phi, &st.ws.u_phi, &mut st.ws.phi_prop);
                 let lp_prior_prop = model.log_prior_phi(&st.ws.phi_prop);
                 if lp_prior_prop.is_finite() {
+                    if !allowance.try_charge(1) {
+                        return ChainProdResult {
+                            draws: Err(EssAsisError::BudgetExhausted),
+                            n_cholesky,
+                            n_lik,
+                            f_steps,
+                            f_lik_prod,
+                            phi_c_acc,
+                            phi_c_steps,
+                            phi_nc_acc,
+                            phi_nc_steps,
+                        };
+                    }
                     n_cholesky += 1;
                     if model.prior_chol(&st.ws.phi_prop, &mut st.ws.l_prop) {
                         model.prior_mean(&st.ws.phi_prop, &mut st.ws.mu_prop);
@@ -1205,8 +1522,21 @@ fn run_chain_production<M: GaussianPriorLatentModel>(
                         for i in 0..n {
                             st.ws.f_prop[i] += st.ws.mu_prop[i];
                         }
-                        let ell_prop = model.log_likelihood(&st.ws.phi_prop, &st.ws.f_prop);
+                        if !allowance.try_charge(1) {
+                            return ChainProdResult {
+                                draws: Err(EssAsisError::BudgetExhausted),
+                                n_cholesky,
+                                n_lik,
+                                f_steps,
+                                f_lik_prod,
+                                phi_c_acc,
+                                phi_c_steps,
+                                phi_nc_acc,
+                                phi_nc_steps,
+                            };
+                        }
                         n_lik += 1;
+                        let ell_prop = model.log_likelihood(&st.ws.phi_prop, &st.ws.f_prop);
                         let log_target_prop = lp_prior_prop + ell_prop;
                         if log_target_prop.is_finite() {
                             let log_acc = log_target_prop - log_target_nc;
@@ -1279,7 +1609,7 @@ pub fn run_ess_asis<M: GaussianPriorLatentModel>(
     };
 
     if n < ESS_ASIS_MIN_LATENT_DIM {
-        return EssAsisRunOutcome::Declined {
+        return EssAsisRunOutcome::DeclinedInWarmup {
             reason: EssAsisDeclineReason::LatentDimTooSmall {
                 dim_f: n,
                 min_dim: ESS_ASIS_MIN_LATENT_DIM,
@@ -1290,7 +1620,7 @@ pub fn run_ess_asis<M: GaussianPriorLatentModel>(
         };
     }
     if n > ESS_ASIS_MAX_LATENT_DIM {
-        return EssAsisRunOutcome::Declined {
+        return EssAsisRunOutcome::DeclinedInWarmup {
             reason: EssAsisDeclineReason::LatentDimTooLarge {
                 dim_f: n,
                 max_dim: ESS_ASIS_MAX_LATENT_DIM,
@@ -1301,7 +1631,7 @@ pub fn run_ess_asis<M: GaussianPriorLatentModel>(
         };
     }
     if d_phi == 0 || d_phi > ESS_ASIS_MAX_PHI_DIM {
-        return EssAsisRunOutcome::Declined {
+        return EssAsisRunOutcome::DeclinedInWarmup {
             reason: EssAsisDeclineReason::HyperDimOutOfRange {
                 dim_phi: d_phi,
                 max_dim: ESS_ASIS_MAX_PHI_DIM,
@@ -1312,7 +1642,7 @@ pub fn run_ess_asis<M: GaussianPriorLatentModel>(
         };
     }
     if cfg.n_warmup == 0 || cfg.n_draws == 0 {
-        return EssAsisRunOutcome::Declined {
+        return EssAsisRunOutcome::DeclinedInWarmup {
             reason: EssAsisDeclineReason::InvalidSpecification(
                 "n_warmup and n_draws must be >= 1".to_owned(),
             ),
@@ -1322,14 +1652,18 @@ pub fn run_ess_asis<M: GaussianPriorLatentModel>(
         };
     }
 
+    let allowance = EvalAllowance::new(cfg.max_evals);
+
     // -------------------------------------------------------------------------
     // Phase 1: Warmup + Vihola RAM adaptation + sharpness probe (decided_in_warmup = true)
     // -------------------------------------------------------------------------
     let warmup_results: Vec<ChainWarmupResult> = if cfg.parallel_chains && n_chains > 1 {
-        par_map(n_chains, |cid| run_chain_warmup(model, cfg, cid))
+        par_map(n_chains, |cid| {
+            run_chain_warmup(model, cfg, cid, &allowance)
+        })
     } else {
         (0..n_chains)
-            .map(|cid| run_chain_warmup(model, cfg, cid))
+            .map(|cid| run_chain_warmup(model, cfg, cid, &allowance))
             .collect()
     };
 
@@ -1392,13 +1726,15 @@ pub fn run_ess_asis<M: GaussianPriorLatentModel>(
     if let Some(err) = first_err {
         let reason = match err {
             EssAsisError::BracketExhausted => EssAsisDeclineReason::EssBracketExhausted,
-            EssAsisError::DeadlineExpired => EssAsisDeclineReason::BudgetOrDeadlineExhausted,
+            EssAsisError::BudgetExhausted | EssAsisError::DeadlineExpired => {
+                EssAsisDeclineReason::BudgetOrDeadlineExhausted
+            }
             EssAsisError::InvalidModel(msg) => EssAsisDeclineReason::NumericalFailure(msg.into()),
             EssAsisError::NonFiniteState => {
                 EssAsisDeclineReason::NumericalFailure("non-finite state during warmup".to_owned())
             }
         };
-        return EssAsisRunOutcome::Declined {
+        return EssAsisRunOutcome::DeclinedInWarmup {
             reason,
             warmup_probe,
             warmup_evals: warm_evals,
@@ -1408,7 +1744,7 @@ pub fn run_ess_asis<M: GaussianPriorLatentModel>(
 
     // Fail-closed sharpness gate (`V010OmelyanSymplectic.essAsisSharpnessGate_invariant`).
     if !warmup_mean_f_lik_evals.is_finite() || warmup_mean_f_lik_evals > cfg.sharpness_threshold {
-        return EssAsisRunOutcome::Declined {
+        return EssAsisRunOutcome::DeclinedInWarmup {
             reason: EssAsisDeclineReason::WarmupSharpnessGateExceeded {
                 mean_f_lik_evals: warmup_mean_f_lik_evals,
                 threshold: cfg.sharpness_threshold,
@@ -1425,7 +1761,7 @@ pub fn run_ess_asis<M: GaussianPriorLatentModel>(
         && warmup_phi_c_accept_rate.max(warmup_phi_nc_accept_rate)
             >= ESS_ASIS_MIN_WARMUP_RAM_ACCEPT;
     if !ram_healthy {
-        return EssAsisRunOutcome::Declined {
+        return EssAsisRunOutcome::DeclinedInWarmup {
             reason: EssAsisDeclineReason::WarmupRamUnhealthy {
                 phi_c_accept_rate: warmup_phi_c_accept_rate,
                 phi_nc_accept_rate: warmup_phi_nc_accept_rate,
@@ -1472,13 +1808,13 @@ pub fn run_ess_asis<M: GaussianPriorLatentModel>(
                 .expect("state cell")
                 .take()
                 .expect("chain state once");
-            run_chain_production(model, cfg, cid, st)
+            run_chain_production(model, cfg, cid, st, &allowance)
         })
     } else {
         frozen_states
             .into_iter()
             .enumerate()
-            .map(|(cid, st)| run_chain_production(model, cfg, cid, st))
+            .map(|(cid, st)| run_chain_production(model, cfg, cid, st, &allowance))
             .collect()
     };
 
@@ -1515,16 +1851,19 @@ pub fn run_ess_asis<M: GaussianPriorLatentModel>(
     if let Some(err) = prod_err {
         let reason = match err {
             EssAsisError::BracketExhausted => EssAsisDeclineReason::EssBracketExhausted,
-            EssAsisError::DeadlineExpired => EssAsisDeclineReason::BudgetOrDeadlineExhausted,
+            EssAsisError::BudgetExhausted | EssAsisError::DeadlineExpired => {
+                EssAsisDeclineReason::BudgetOrDeadlineExhausted
+            }
             EssAsisError::InvalidModel(msg) => EssAsisDeclineReason::NumericalFailure(msg.into()),
             EssAsisError::NonFiniteState => EssAsisDeclineReason::NumericalFailure(
                 "non-finite state during production".to_owned(),
             ),
         };
-        return EssAsisRunOutcome::Declined {
+        return EssAsisRunOutcome::ProductionFailed {
             reason,
             warmup_probe,
-            warmup_evals: warm_evals + prod_chol + prod_lik,
+            warmup_evals: warm_evals,
+            prod_evals: prod_chol + prod_lik,
             warmup_draws_per_chain: cfg.n_warmup,
         };
     }
@@ -1620,17 +1959,23 @@ impl<T: Target + ?Sized> fmt::Debug for EssAsisSpecModel<'_, T> {
 }
 
 impl<'a, T: Target + ?Sized> EssAsisSpecModel<'a, T> {
-    /// Construct from a validated [`EssAsisGpSpec`], compiling `phi_prior_graph` and
-    /// deduplicating pairwise distances.
+    /// Construct from a compiler-verified and tape-validated [`EssAsisGpSpec`], compiling
+    /// `phi_prior_graph` and deduplicating pairwise distances.
+    ///
+    /// Returns `None` if the spec lacks [`numenomics_ir::EssAsisProvenance::CompilerVerified`],
+    /// fails partition or scalar expression tape slot/bounds validation, or contains invalid
+    /// kernel/likelihood geometry.
     #[must_use]
     pub fn from_model_spec(inner: &'a T, total_dim: usize, spec: &EssAsisGpSpec) -> Option<Self> {
         let n = spec.n_latent;
         let d_phi = spec.phi_coords.len();
-        if !(ESS_ASIS_MIN_LATENT_DIM..=ESS_ASIS_MAX_LATENT_DIM).contains(&n)
+        if !spec.is_compiler_verified()
+            || !(ESS_ASIS_MIN_LATENT_DIM..=ESS_ASIS_MAX_LATENT_DIM).contains(&n)
             || d_phi == 0
             || d_phi > ESS_ASIS_MAX_PHI_DIM
             || spec.has_unsupported_modifiers
             || !spec.is_valid_partition(total_dim)
+            || !spec.validate_expr_tapes()
         {
             return None;
         }
@@ -1812,12 +2157,14 @@ impl<'a, T: Target + ?Sized> EssAsisSpecModel<'a, T> {
         lp_phi + lp_f + ell
     }
 
-    /// Fail-closed 4-probe runtime joint-density certification against `self.inner`:
+    /// Fail-closed 4-probe runtime joint-density parity check against `self.inner`
+    /// (defense-in-depth atop compiler-verified structural provenance):
     ///
     /// Evaluates 4 deterministic spread points `(phi_0, f_0)`, `(phi_0, f_1)`, `(phi_1, f_2)`,
-    /// `(phi_1, f_3)` varying both `φ` and `f` independently, verifying that
-    /// `Δ_k = log p_inner(x_k) - log p_model(φ_k, f_k)` is finite and constant across all 4
-    /// probes to `< 1e-9` relative tolerance.
+    /// `(phi_1, f_3)` varying both `φ` and `f` independently, verifying that centered density
+    /// differences `(spec(x_k) - spec(x_0)) - (oracle(x_k) - oracle(x_0))` agree within an
+    /// **offset-independent** tolerance (`1e-9 * max(1, |d_spec|, |d_oracle|)`) so an arbitrary
+    /// additive constant on `oracle` (e.g. `+1e12`) can never widen the tolerance.
     pub fn certify_against_inner(&self) -> (bool, u64) {
         let d_phi = self.spec.phi_coords.len();
         let n = self.spec.n_latent;
@@ -1848,8 +2195,8 @@ impl<'a, T: Target + ?Sized> EssAsisSpecModel<'a, T> {
         ];
 
         let mut x = vec![0.0_f64; self.total_dim];
-        let mut deltas = [0.0_f64; 4];
-        let mut max_lp_abs = 1.0_f64;
+        let mut lp_inners = [0.0_f64; 4];
+        let mut lp_models = [0.0_f64; 4];
         let mut evals = 0_u64;
 
         for k in 0..4 {
@@ -1862,15 +2209,24 @@ impl<'a, T: Target + ?Sized> EssAsisSpecModel<'a, T> {
             if !lp_inner.is_finite() || !lp_model.is_finite() {
                 return (false, evals);
             }
-            max_lp_abs = max_lp_abs.max(lp_inner.abs()).max(lp_model.abs());
-            deltas[k] = lp_inner - lp_model;
+            lp_inners[k] = lp_inner;
+            lp_models[k] = lp_model;
         }
 
-        let d_min = deltas.iter().copied().fold(f64::INFINITY, f64::min);
-        let d_max = deltas.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let ok =
-            d_min.is_finite() && d_max.is_finite() && (d_max - d_min) <= CERT_REL_TOL * max_lp_abs;
-        (ok, evals)
+        for k in 1..4 {
+            let d_spec = lp_models[k] - lp_models[0];
+            let d_oracle = lp_inners[k] - lp_inners[0];
+            let diff_err = (d_spec - d_oracle).abs();
+            let scale = 1.0_f64.max(d_spec.abs()).max(d_oracle.abs());
+            if !d_spec.is_finite()
+                || !d_oracle.is_finite()
+                || !diff_err.is_finite()
+                || diff_err > CERT_REL_TOL * scale
+            {
+                return (false, evals);
+            }
+        }
+        (true, evals)
     }
 }
 
@@ -2340,7 +2696,7 @@ mod tests {
         };
         // Even with a tiny ball where `initial_f` might miss, it must fail closed cleanly.
         match run_ess_asis(&model, &cfg) {
-            EssAsisRunOutcome::Declined {
+            EssAsisRunOutcome::DeclinedInWarmup {
                 reason:
                     EssAsisDeclineReason::EssBracketExhausted
                     | EssAsisDeclineReason::NumericalFailure(_),
@@ -2431,13 +2787,15 @@ mod tests {
         };
         let out_short = match run_ess_asis(&model, &cfg_short) {
             EssAsisRunOutcome::Sampled(o) => o,
-            other @ EssAsisRunOutcome::Declined { .. } => {
+            other @ (EssAsisRunOutcome::DeclinedInWarmup { .. }
+            | EssAsisRunOutcome::ProductionFailed { .. }) => {
                 panic!("expected Sampled for short run, got {other:?}")
             }
         };
         let out_long = match run_ess_asis(&model, &cfg_long) {
             EssAsisRunOutcome::Sampled(o) => o,
-            other @ EssAsisRunOutcome::Declined { .. } => {
+            other @ (EssAsisRunOutcome::DeclinedInWarmup { .. }
+            | EssAsisRunOutcome::ProductionFailed { .. }) => {
                 panic!("expected Sampled for long run, got {other:?}")
             }
         };
@@ -2456,5 +2814,200 @@ mod tests {
         }
         assert!(out_long.exact_log_z().is_none());
         assert_eq!(out_long.n_grad_evals, 0);
+    }
+
+    struct CountingModel<M> {
+        inner: M,
+        chol_calls: AtomicU64,
+        lik_calls: AtomicU64,
+    }
+
+    impl<M> CountingModel<M> {
+        fn new(inner: M) -> Self {
+            Self {
+                inner,
+                chol_calls: AtomicU64::new(0),
+                lik_calls: AtomicU64::new(0),
+            }
+        }
+
+        fn total_calls(&self) -> u64 {
+            self.chol_calls.load(Ordering::Acquire) + self.lik_calls.load(Ordering::Acquire)
+        }
+    }
+
+    impl<M: GaussianPriorLatentModel> GaussianPriorLatentModel for CountingModel<M> {
+        fn phi_dim(&self) -> usize {
+            self.inner.phi_dim()
+        }
+        fn latent_dim(&self) -> usize {
+            self.inner.latent_dim()
+        }
+        fn initial_phi(&self, out: &mut [f64]) {
+            self.inner.initial_phi(out);
+        }
+        fn log_prior_phi(&self, phi: &[f64]) -> f64 {
+            self.inner.log_prior_phi(phi)
+        }
+        fn prior_mean(&self, phi: &[f64], out: &mut [f64]) {
+            self.inner.prior_mean(phi, out);
+        }
+        fn prior_cov(&self, phi: &[f64], out: &mut [f64]) -> bool {
+            self.inner.prior_cov(phi, out)
+        }
+        fn prior_chol(&self, phi: &[f64], out: &mut [f64]) -> bool {
+            self.chol_calls.fetch_add(1, Ordering::AcqRel);
+            self.inner.prior_chol(phi, out)
+        }
+        fn log_likelihood(&self, phi: &[f64], f: &[f64]) -> f64 {
+            self.lik_calls.fetch_add(1, Ordering::AcqRel);
+            self.inner.log_likelihood(phi, f)
+        }
+        fn likelihood_depends_on_phi(&self) -> bool {
+            self.inner.likelihood_depends_on_phi()
+        }
+        fn to_reported_params(&self, phi: &[f64], f: &[f64], out: &mut [f64]) {
+            self.inner.to_reported_params(phi, f, out);
+        }
+    }
+
+    #[test]
+    fn ess_asis_enforces_hard_eval_budget_in_serial_and_parallel() {
+        for parallel in [false, true] {
+            for cap in [68_u64, 120, 250] {
+                let model = CountingModel::new(SimpleGaussianTestModel {
+                    n: 6,
+                    y: vec![0.3, -0.5, 0.8, -0.2, 0.1, -0.4],
+                });
+                let cfg = EssAsisConfig {
+                    n_chains: 4,
+                    n_warmup: 100,
+                    n_draws: 100,
+                    seed: 42,
+                    parallel_chains: parallel,
+                    max_evals: Some(cap),
+                    ..EssAsisConfig::default()
+                };
+                match run_ess_asis(&model, &cfg) {
+                    EssAsisRunOutcome::DeclinedInWarmup {
+                        reason: EssAsisDeclineReason::BudgetOrDeadlineExhausted,
+                        warmup_evals,
+                        ..
+                    } => {
+                        let actual = model.total_calls();
+                        assert!(
+                            actual <= cap,
+                            "parallel={parallel} cap={cap}: actual evals {actual} exceeded cap"
+                        );
+                        assert_eq!(warmup_evals, actual);
+                    }
+                    other => panic!(
+                        "parallel={parallel} cap={cap}: expected BudgetOrDeadlineExhausted decline, got {other:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Passes warmup cleanly, then returns `-inf` on all subsequent likelihood calls so
+    /// production ESS hits `BracketExhausted` after `max_shrink_iters` contractions.
+    struct ProductionExhaustingModel {
+        inner: SimpleGaussianTestModel,
+        lik_calls: AtomicU64,
+        chol_calls: AtomicU64,
+        fail_after_lik_calls: u64,
+    }
+
+    impl GaussianPriorLatentModel for ProductionExhaustingModel {
+        fn phi_dim(&self) -> usize {
+            self.inner.phi_dim()
+        }
+        fn latent_dim(&self) -> usize {
+            self.inner.latent_dim()
+        }
+        fn initial_phi(&self, out: &mut [f64]) {
+            self.inner.initial_phi(out);
+        }
+        fn log_prior_phi(&self, phi: &[f64]) -> f64 {
+            self.inner.log_prior_phi(phi)
+        }
+        fn prior_mean(&self, phi: &[f64], out: &mut [f64]) {
+            self.inner.prior_mean(phi, out);
+        }
+        fn prior_cov(&self, phi: &[f64], out: &mut [f64]) -> bool {
+            self.inner.prior_cov(phi, out)
+        }
+        fn prior_chol(&self, phi: &[f64], out: &mut [f64]) -> bool {
+            self.chol_calls.fetch_add(1, Ordering::AcqRel);
+            self.inner.prior_chol(phi, out)
+        }
+        fn log_likelihood(&self, phi: &[f64], f: &[f64]) -> f64 {
+            let n = self.lik_calls.fetch_add(1, Ordering::AcqRel);
+            if n >= self.fail_after_lik_calls {
+                f64::NEG_INFINITY
+            } else {
+                self.inner.log_likelihood(phi, f)
+            }
+        }
+        fn likelihood_depends_on_phi(&self) -> bool {
+            self.inner.likelihood_depends_on_phi()
+        }
+        fn to_reported_params(&self, phi: &[f64], f: &[f64], out: &mut [f64]) {
+            self.inner.to_reported_params(phi, f, out);
+        }
+    }
+
+    #[test]
+    fn production_bracket_exhausted_returns_production_failed_and_accounts_all_contractions() {
+        let base = SimpleGaussianTestModel {
+            n: 6,
+            y: vec![0.3, -0.5, 0.8, -0.2, 0.1, -0.4],
+        };
+        let base_cfg = EssAsisConfig {
+            n_chains: 1,
+            n_warmup: 60,
+            n_draws: 20,
+            max_shrink_iters: 24,
+            seed: 99,
+            parallel_chains: false,
+            ..EssAsisConfig::default()
+        };
+        // First measure exact warmup likelihood calls on the unperturbed model.
+        let warmup_lik_exact = match run_ess_asis(&base, &base_cfg) {
+            EssAsisRunOutcome::Sampled(o) => o.warmup_lik_evals,
+            other => panic!("expected baseline Sampled, got {other:?}"),
+        };
+
+        // Now trigger `-inf` right as production begins so ESS hits `BracketExhausted`.
+        let model = ProductionExhaustingModel {
+            inner: base,
+            lik_calls: AtomicU64::new(0),
+            chol_calls: AtomicU64::new(0),
+            fail_after_lik_calls: warmup_lik_exact,
+        };
+        match run_ess_asis(&model, &base_cfg) {
+            EssAsisRunOutcome::ProductionFailed {
+                reason: EssAsisDeclineReason::EssBracketExhausted,
+                warmup_probe,
+                warmup_evals,
+                prod_evals,
+                ..
+            } => {
+                assert!(warmup_probe.decided_in_warmup);
+                assert!(warmup_probe.passed);
+                assert!(
+                    prod_evals >= 24,
+                    "all 24 failed bracket contraction evals must be charged, got {prod_evals}"
+                );
+                let actual = model.lik_calls.load(Ordering::Acquire)
+                    + model.chol_calls.load(Ordering::Acquire);
+                assert_eq!(
+                    warmup_evals + prod_evals,
+                    actual,
+                    "total accounted evals must exactly match actual model evaluations"
+                );
+            }
+            other => panic!("expected ProductionFailed(EssBracketExhausted), got {other:?}"),
+        }
     }
 }
