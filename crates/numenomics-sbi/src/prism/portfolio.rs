@@ -969,17 +969,24 @@ fn fit_portfolio_candidate(
     }
     let defensive_floor = config.defensive_prior_floor.clamp(1e-6, 0.1);
 
-    // Budget-adaptive neural width & epochs when omitted.
+    // Budget-adaptive neural width, depth, regularization & epochs when omitted.
     let default_hidden = if n_tr < 160 {
         32
-    } else if n_tr < 600 {
+    } else if n_tr < 1000 {
+        48
+    } else if n_tr <= 3000 {
         64
-    } else if n_tr <= 2500 {
+    } else if n_tr <= 10_000 {
         96
     } else {
         128
     };
     let hidden_dim = config.hidden_dim.unwrap_or(default_hidden);
+    let eff_weight_decay = if config.hidden_dim.is_none() && n_tr < 1200 {
+        config.weight_decay.max(5e-3)
+    } else {
+        config.weight_decay
+    };
     let default_epochs = if n_tr < 160 {
         35
     } else if n_tr < 600 {
@@ -1003,7 +1010,7 @@ fn fit_portfolio_candidate(
             max_epochs,
             batch_size: config.batch_size,
             learning_rate: config.learning_rate,
-            weight_decay: config.weight_decay,
+            weight_decay: eff_weight_decay,
             seed: config.seed.wrapping_add(101),
         };
         Some(
@@ -1013,8 +1020,16 @@ fn fit_portfolio_candidate(
         )
     };
 
-    let flow_blocks = if n_tr < 160 && config.hidden_dim.is_none() {
-        config.flow_blocks.clamp(1, 3)
+    let flow_blocks = if config.hidden_dim.is_none() {
+        if n_tr < 160 {
+            config.flow_blocks.clamp(1, 3)
+        } else if n_tr < 1200 {
+            config.flow_blocks.clamp(1, 4)
+        } else if n_tr < 4000 {
+            config.flow_blocks.clamp(1, 6)
+        } else {
+            config.flow_blocks.max(1)
+        }
     } else {
         config.flow_blocks.max(1)
     };
@@ -1032,7 +1047,7 @@ fn fit_portfolio_candidate(
             max_epochs,
             batch_size: config.batch_size,
             learning_rate: config.learning_rate,
-            weight_decay: config.weight_decay,
+            weight_decay: eff_weight_decay,
             seed: config.seed.wrapping_add(202),
         };
         Some(
@@ -1055,7 +1070,7 @@ fn fit_portfolio_candidate(
             max_epochs,
             batch_size: config.batch_size,
             learning_rate: config.learning_rate,
-            weight_decay: config.weight_decay,
+            weight_decay: eff_weight_decay,
             seed: config.seed.wrapping_add(257),
         };
         Some(
@@ -1069,12 +1084,12 @@ fn fit_portfolio_candidate(
         if !config.enable_cm_rqs {
             return None;
         }
-        let cm_charts = if n_tr < 160 && config.hidden_dim.is_none() {
+        let cm_charts = if config.hidden_dim.is_none() && n_tr < 1200 {
             config.cm_charts.clamp(2, 4)
         } else {
             config.cm_charts.clamp(1, 8)
         };
-        let cm_res_blocks = if n_tr < 160 && config.hidden_dim.is_none() {
+        let cm_res_blocks = if config.hidden_dim.is_none() && n_tr < 1200 {
             config.cm_residual_blocks.clamp(1, 2)
         } else {
             config.cm_residual_blocks.max(1)
@@ -1089,7 +1104,7 @@ fn fit_portfolio_candidate(
             max_epochs,
             batch_size: config.batch_size,
             learning_rate: config.learning_rate,
-            weight_decay: config.weight_decay,
+            weight_decay: eff_weight_decay,
             seed: config.seed.wrapping_add(303),
         };
         Some(
@@ -1180,9 +1195,10 @@ fn fit_portfolio_candidate(
         ));
     }
 
-    // 50 monotone EM steps on Selection split with defensive floor & < 1e-3 pruning,
-    // followed by Energy-Score-aligned convex simplex refinement bounded within 0.05 nats of NLL_opt.
-    let (w_nll, nll_opt) = em_stack_selection(&sel_lps, prior_idx, defensive_floor, 1e-3);
+    // 50 monotone EM steps on Selection split with defensive floor & < 1e-2 pruning (drops
+    // negligible <1% multi-MB neural heads cleanly without harming held-out NLL), followed by
+    // Energy-Score-aligned convex simplex refinement bounded within 0.05 nats of NLL_opt.
+    let (w_nll, nll_opt) = em_stack_selection(&sel_lps, prior_idx, defensive_floor, 1e-2);
     let em_sel_lps = eval_stacked_sel_lps(&sel_lps, &w_nll);
     let (raw_weights, stacked_selection_nll, selection_energy_score) =
         refine_weights_energy_constrained(

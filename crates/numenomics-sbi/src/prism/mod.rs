@@ -1727,4 +1727,81 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn sparse_sis_recovers_exact_signal_under_heavy_tailed_distractors() {
+        // 8 continuous signal coordinates embedded at permuted indices inside 100D with 92 heavy-tailed
+        // Student-t(2)-like distractors (Cauchy/t2 ratio z / sqrt(chi2_2 / 2)).
+        let n_train = 640;
+        let d_y = 100;
+        let d_theta = 4;
+        let signal_cols = [5_usize, 17, 29, 41, 53, 67, 79, 91];
+        let mut rng = Substream::new(2026_1231, PhaseDomain::Pilot, 81, 0);
+        let mut train_y = vec![0.0; n_train * d_y];
+        let mut train_u = vec![0.0; n_train * d_theta];
+        for i in 0..n_train {
+            let mut u = [0.0; 4];
+            for g in 0..d_theta {
+                u[g] = rng.normal_f64();
+                train_u[i * d_theta + g] = u[g];
+            }
+            for j in 0..d_y {
+                // Heavy-tailed Student-t(2) distractor: N(0,1) / sqrt(Exp(1))
+                let exp1 = (-rng.uniform_f64().clamp(1e-12, 1.0 - 1e-12).ln()).max(1e-6);
+                train_y[i * d_y + j] = rng.normal_f64() / exp1.sqrt();
+            }
+            for (k, &col) in signal_cols.iter().enumerate() {
+                let g = k / 2;
+                let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+                train_y[i * d_y + col] = sign * u[g] + 0.35 * rng.normal_f64();
+            }
+        }
+        let enc = PrismEncoder::fit_dense(&train_y, n_train, d_y, &train_u, d_theta)
+            .expect("fit dense with distractors");
+        assert_eq!(
+            enc.dense_active_cols(),
+            &signal_cols,
+            "robust marginal SIS must isolate the exact 8 signal coords without Student-t(2) false positives"
+        );
+    }
+
+    #[test]
+    fn discrete_xor_24bit_retains_all_12_parity_pairs() {
+        let n_train = 750;
+        let d_y = 24;
+        let d_theta = 4;
+        let mut rng = Substream::new(2026_1231, PhaseDomain::Pilot, 82, 0);
+        let mut train_y = vec![0.0; n_train * d_y];
+        let mut train_u = vec![0.0; n_train * d_theta];
+        for i in 0..n_train {
+            let mut u = [0.0; 4];
+            for g in 0..d_theta {
+                u[g] = rng.normal_f64();
+                train_u[i * d_theta + g] = u[g];
+            }
+            for k in 0..12 {
+                let g = k % d_theta;
+                let a = if rng.uniform_f64() < 0.5 { -1.0 } else { 1.0 };
+                let p_pos = 1.0 / (1.0 + (-2.2 * u[g]).exp());
+                let s = if rng.uniform_f64() < p_pos { 1.0 } else { -1.0 };
+                train_y[i * d_y + 2 * k] = a;
+                train_y[i * d_y + 2 * k + 1] = a * s;
+            }
+        }
+        let (enc, _) = PrismEncoder::fit_dense_discrete_interaction_with_train_summaries(
+            &train_y, n_train, d_y, &train_u, d_theta,
+        )
+        .expect("fit xor interaction")
+        .expect("xor pairs should clear screening");
+        let pairs = enc.dense_explicit_pairs();
+        assert_eq!(pairs.len(), 12, "expected all 12 XOR pairs, got {pairs:?}");
+        for k in 0..12 {
+            assert!(
+                pairs.contains(&(2 * k, 2 * k + 1)),
+                "missing XOR pair ({}, {}) in {pairs:?}",
+                2 * k,
+                2 * k + 1
+            );
+        }
+    }
 }

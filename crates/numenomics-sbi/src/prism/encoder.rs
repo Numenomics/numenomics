@@ -47,7 +47,9 @@ const SET_RF_DIM: usize = 32;
 pub(crate) const DENSE_COMPRESS_THRESHOLD: usize = 16;
 /// Maximum number of screened discrete pairwise interaction products `z_a * z_b` kept by the
 /// discrete interaction candidate encoder.
-const MAX_DISCRETE_INTERACTION_PAIRS: usize = 8;
+const MAX_DISCRETE_INTERACTION_PAIRS: usize = 24;
+/// Maximum number of sparse active dense coordinates selected by robust marginal SIS (`d_y > 16`).
+const MAX_DENSE_SPARSE_ACTIVE_COLS: usize = 16;
 /// Maximum number of active discrete columns screened exhaustively for pairwise interactions.
 const MAX_DISCRETE_SCREEN_COLS: usize = 128;
 /// Harmonic DFT frequencies extracted per sequence channel.
@@ -179,6 +181,11 @@ pub struct PrismEncoder {
     /// Dense primary coordinate indices `0..dim` used to form pairwise cross-products `z_a * z_b`.
     #[serde(default)]
     dense_interaction_cols: Vec<usize>,
+    /// Optional sparse active coordinate subset `S` (`1 <= |S| <= 16`, sorted ascending) selected
+    /// by train-only robust marginal Sure Independence Screening on high-D dense inputs (`d_y > 16`).
+    /// When empty, all `0..dim` coordinates are extracted as before.
+    #[serde(default)]
+    dense_active_cols: Vec<usize>,
     /// Explicit screened dense coordinate pairs `(a, b)` used to form pairwise cross-products
     /// `z_a * z_b` (used by the discrete pairwise-interaction candidate encoder).
     #[serde(default)]
@@ -769,6 +776,123 @@ fn fit_cv_ridge_filtered(
     }
 }
 
+/// Train-only robust marginal Sure Independence Screening (SIS) for high-D continuous/mixed dense
+/// observations (`d_y > 16`). Scores every coordinate `j` using median/IQR-damped
+/// `[zr_j, signed_log1p(zr_j), ln(1 + zr_j^2)]` against standardized `(u, u^2 - 1)` targets —
+/// immune to infinite-variance heavy-tailed distractors (e.g. Student-t(2)) and free of `p/n`
+/// joint-ridge dilution. Returns a sorted sparse active subset `S` ONLY when
+/// `1 <= |S| <= MAX_DENSE_SPARSE_ACTIVE_COLS` and `2 * |S| <= d_y`; otherwise returns empty so
+/// genuinely dense tasks (e.g. Darcy tomography) remain on the full-dimensional ridge path.
+fn screen_dense_sparse_active_cols(
+    train_y: &[f64],
+    n_train: usize,
+    d_y: usize,
+    stats: &ColumnStats,
+    train_u: &[f64],
+    d_theta: usize,
+) -> Vec<usize> {
+    if n_train < 64 || d_y <= DENSE_COMPRESS_THRESHOLD {
+        return Vec::new();
+    }
+    let inv_n = 1.0 / (n_train as f64);
+    let (raw_targets, t_dim) = build_moment_targets(train_u, n_train, d_theta, false, false);
+    let mut t_cols: Vec<Vec<f64>> = Vec::with_capacity(t_dim);
+    for c in 0..t_dim {
+        let mut mean_c = 0.0;
+        for i in 0..n_train {
+            mean_c += raw_targets[i * t_dim + c];
+        }
+        mean_c *= inv_n;
+        let mut col = vec![0.0; n_train];
+        let mut norm_sq = 0.0;
+        for i in 0..n_train {
+            let v = raw_targets[i * t_dim + c] - mean_c;
+            col[i] = v;
+            norm_sq += v * v;
+        }
+        if norm_sq > 1e-12 {
+            let inv_norm = 1.0 / norm_sq.sqrt();
+            for v in &mut col {
+                *v *= inv_norm;
+            }
+            t_cols.push(col);
+        }
+    }
+    if t_cols.is_empty() {
+        return Vec::new();
+    }
+
+    let n_tests = (3 * d_y * t_cols.len()).max(2) as f64;
+    let f_crit = 2.0 * (n_tests.ln() + 2.5);
+    let df = (n_train.saturating_sub(2)).max(1) as f64;
+    let r2_thresh = (f_crit / (f_crit + df)).max(0.015);
+
+    let mut f0 = vec![0.0; n_train];
+    let mut f1 = vec![0.0; n_train];
+    let mut f2 = vec![0.0; n_train];
+
+    let max_r2_against_targets = |buf: &mut [f64]| -> f64 {
+        let mean = buf.iter().sum::<f64>() * inv_n;
+        let mut norm_sq = 0.0;
+        for v in buf.iter_mut() {
+            *v -= mean;
+            norm_sq += (*v) * (*v);
+        }
+        if norm_sq <= 1e-12 {
+            return 0.0;
+        }
+        let inv_norm = 1.0 / norm_sq.sqrt();
+        for v in buf.iter_mut() {
+            *v *= inv_norm;
+        }
+        let mut best = 0.0_f64;
+        for tc in &t_cols {
+            let mut dot = 0.0;
+            for i in 0..n_train {
+                dot += buf[i] * tc[i];
+            }
+            let r2 = (dot * dot).clamp(0.0, 1.0);
+            if r2 > best {
+                best = r2;
+            }
+        }
+        best
+    };
+
+    let mut scored: Vec<(usize, f64)> = Vec::new();
+    for j in 0..d_y {
+        let med_j = stats.med[j];
+        let sc_j = stats.rob_scale[j];
+        let is_disc = stats.is_discrete[j];
+        for i in 0..n_train {
+            let zr = smooth_tail_damp((train_y[i * d_y + j] - med_j) / sc_j);
+            f0[i] = zr;
+            if !is_disc {
+                f1[i] = signed_log1p(zr);
+                f2[i] = (zr * zr).ln_1p();
+            }
+        }
+        let mut r2 = max_r2_against_targets(&mut f0);
+        if !is_disc {
+            r2 = r2.max(max_r2_against_targets(&mut f1));
+            r2 = r2.max(max_r2_against_targets(&mut f2));
+        }
+        if r2 >= r2_thresh {
+            scored.push((j, r2));
+        }
+    }
+
+    if scored.is_empty()
+        || scored.len() > MAX_DENSE_SPARSE_ACTIVE_COLS
+        || scored.len() * 2 > d_y
+    {
+        return Vec::new();
+    }
+    let mut active: Vec<usize> = scored.into_iter().map(|(j, _)| j).collect();
+    active.sort_unstable();
+    active
+}
+
 /// Screen train-only centered discrete pairwise products `z_a * z_b` directly against
 /// standardized posterior-moment targets of `train_u`, returning up to `max_pairs` non-collinear
 /// pairs `(a, b)` (`a < b`) that clear the multiple-testing threshold.
@@ -991,12 +1115,13 @@ impl PrismEncoder {
 
         let mut enc = Self {
             schema,
-            elem_med: stats.med,
-            elem_scale: stats.rob_scale,
-            elem_mean: stats.mean,
-            elem_std: stats.std,
-            col_is_discrete: stats.is_discrete,
+            elem_med: stats.med.clone(),
+            elem_scale: stats.rob_scale.clone(),
+            elem_mean: stats.mean.clone(),
+            elem_std: stats.std.clone(),
+            col_is_discrete: stats.is_discrete.clone(),
             dense_interaction_cols: Vec::new(),
+            dense_active_cols: Vec::new(),
             dense_explicit_pairs: Vec::new(),
             dense_v2: true,
             set_v2: false,
@@ -1010,12 +1135,58 @@ impl PrismEncoder {
             out_sd: Vec::new(),
         };
 
-        // Determine pairwise interaction columns (strictly on train split):
+        // Determine sparse active subset (robust marginal SIS) & pairwise interaction columns
+        // strictly on train split:
         // - For 2 <= d_y <= 12 with >= 2 continuous columns: include all pairs z_a * z_b.
-        // - For d_y > 12 with >= 2 continuous columns and n_train >= 64: run Stage-1 primary
-        //   CV ridge to identify top-10 informative continuous coordinates and form their pairs.
+        // - For d_y > 16 with >= 2 continuous columns and n_train >= 64: run robust marginal SIS
+        //   first; if a sparse active subset `S` (1 <= |S| <= 16, 2|S| <= d_y) clears the
+        //   multiple-testing threshold, restrict extraction, pairs, and CV ridge strictly to `S`
+        //   (eliminating heavy-tailed Student-t(2) distractors and p/n ridge dilution).
+        // - Otherwise for d_y > 12: run Stage-1 primary CV ridge to pick top-10 continuous coords.
         if n_cont >= 2 && (2..=12).contains(&d_y) {
             enc.dense_interaction_cols = (0..d_y).filter(|&j| !enc.col_is_discrete[j]).collect();
+        } else if n_cont >= 2 && d_y > DENSE_COMPRESS_THRESHOLD && n_train >= 64 {
+            let sparse_active =
+                screen_dense_sparse_active_cols(train_y, n_train, d_y, &stats, train_u, d_theta);
+            if sparse_active.is_empty() {
+                let prim_dim = enc.dense_raw_dim();
+                let mut prim_feats = vec![0.0; n_train * prim_dim];
+                for i in 0..n_train {
+                    enc.extract_dense_raw(
+                        &train_y[i * d_y..(i + 1) * d_y],
+                        &mut prim_feats[i * prim_dim..(i + 1) * prim_dim],
+                    );
+                }
+                let (t1, q1) = build_moment_targets(train_u, n_train, d_theta, false, false);
+                let stage1 = fit_cv_ridge_filtered(
+                    &prim_feats, n_train, prim_dim, &t1, q1, d_theta, 0.01, 0.02,
+                );
+                let mut coord_imp = vec![0.0; d_y];
+                let mut nl_off = d_y;
+                for j in 0..d_y {
+                    coord_imp[j] += stage1.importance[j];
+                    if !enc.col_is_discrete[j] {
+                        coord_imp[j] += stage1.importance[nl_off] + stage1.importance[nl_off + 1];
+                        nl_off += 2;
+                    }
+                }
+                let mut cont_cols: Vec<usize> =
+                    (0..d_y).filter(|&j| !enc.col_is_discrete[j]).collect();
+                cont_cols.sort_by(|&a, &b| coord_imp[b].total_cmp(&coord_imp[a]));
+                cont_cols.truncate(10);
+                cont_cols.sort_unstable();
+                enc.dense_interaction_cols = cont_cols;
+            } else {
+                enc.dense_active_cols = sparse_active;
+                let mut cont_active: Vec<usize> = enc
+                    .dense_active_cols
+                    .iter()
+                    .copied()
+                    .filter(|&j| !enc.col_is_discrete[j])
+                    .collect();
+                cont_active.truncate(10);
+                enc.dense_interaction_cols = cont_active;
+            }
         } else if n_cont >= 2 && d_y > 12 && n_train >= 64 {
             let prim_dim = enc.dense_raw_dim();
             let mut prim_feats = vec![0.0; n_train * prim_dim];
@@ -1054,7 +1225,29 @@ impl PrismEncoder {
         }
 
         let mut ridge_r2 = Vec::new();
-        let oof_preds = if d_y > DENSE_COMPRESS_THRESHOLD {
+        let oof_preds = if !enc.dense_active_cols.is_empty() {
+            // Sparse active regime (`1 <= |S| <= 16` out of `d_y > 16`): retain all `|S|` active
+            // coordinates directly plus top nonlinear/interaction features & clean CV ridge.
+            let n_act = enc.dense_active_cols.len();
+            let (targets, t_dim) =
+                build_moment_targets(train_u, n_train, d_theta, d_theta <= 8, false);
+            let fit = fit_cv_ridge_filtered(
+                &raw_feats, n_train, raw_dim, &targets, t_dim, d_theta, 0.008, 0.02,
+            );
+            let mut kept: Vec<usize> = (0..n_act).collect();
+            enc.direct_linear_prefix = n_act;
+            if raw_dim > n_act {
+                let mut extra: Vec<usize> = (n_act..raw_dim).collect();
+                extra.sort_by(|&a, &b| fit.importance[b].total_cmp(&fit.importance[a]));
+                extra.truncate(10);
+                extra.sort_unstable();
+                kept.extend(extra);
+            }
+            enc.ridge = Some(fit.projector);
+            enc.kept_raw_indices = kept;
+            ridge_r2 = fit.kept_col_r2;
+            Some(fit.oof_preds)
+        } else if d_y > DENSE_COMPRESS_THRESHOLD {
             let (targets, t_dim) =
                 build_moment_targets(train_u, n_train, d_theta, d_theta <= 10, all_discrete);
             let fit = fit_cv_ridge_filtered(
@@ -1214,6 +1407,7 @@ impl PrismEncoder {
             elem_std: stats.std,
             col_is_discrete: stats.is_discrete,
             dense_interaction_cols: Vec::new(),
+            dense_active_cols: Vec::new(),
             dense_explicit_pairs: selected_pairs,
             dense_v2: true,
             set_v2: false,
@@ -1362,6 +1556,7 @@ impl PrismEncoder {
             elem_std: stats.std,
             col_is_discrete: stats.is_discrete,
             dense_interaction_cols: Vec::new(),
+            dense_active_cols: Vec::new(),
             dense_explicit_pairs: Vec::new(),
             dense_v2: false,
             set_v2: matches!(schema, ObservationSchema::ExchangeableSet { .. }),
@@ -1508,6 +1703,12 @@ impl PrismEncoder {
         &self.dense_explicit_pairs
     }
 
+    /// Sparse active coordinate subset selected by train-only robust marginal SIS (`d_y > 16`).
+    #[must_use]
+    pub fn dense_active_cols(&self) -> &[usize] {
+        &self.dense_active_cols
+    }
+
     /// Indices of raw features retained directly alongside any CV-ridge projections.
     #[must_use]
     pub fn kept_raw_indices(&self) -> &[usize] {
@@ -1584,9 +1785,18 @@ impl PrismEncoder {
         if !self.dense_v2 {
             return 3 * dim;
         }
-        let n_cont = self.col_is_discrete.iter().filter(|&&d| !d).count();
         let m_int = self.dense_interaction_cols.len();
         let n_pairs = m_int * (m_int.saturating_sub(1)) / 2 + self.dense_explicit_pairs.len();
+        if !self.dense_active_cols.is_empty() {
+            let n_act = self.dense_active_cols.len();
+            let n_cont_act = self
+                .dense_active_cols
+                .iter()
+                .filter(|&&j| !self.col_is_discrete.get(j).copied().unwrap_or(false))
+                .count();
+            return n_act + 2 * n_cont_act + n_pairs;
+        }
+        let n_cont = self.col_is_discrete.iter().filter(|&&d| !d).count();
         dim + 2 * n_cont + n_pairs
     }
 
@@ -1599,6 +1809,57 @@ impl PrismEncoder {
                 out[dim + j] = signed_log1p(z);
                 out[2 * dim + j] = (z * z).ln_1p();
             }
+            return;
+        }
+        if !self.dense_active_cols.is_empty() {
+            let n_act = self.dense_active_cols.len();
+            for (k, &j) in self.dense_active_cols.iter().enumerate() {
+                let mean_j = self
+                    .elem_mean
+                    .get(j)
+                    .copied()
+                    .unwrap_or_else(|| self.elem_med[j]);
+                let std_j = self
+                    .elem_std
+                    .get(j)
+                    .copied()
+                    .unwrap_or_else(|| self.elem_scale[j]);
+                // Fall back to robust median/IQR standardization on heavy-tailed coordinates
+                out[k] = if std_j > 2.5 * self.elem_scale[j] {
+                    smooth_tail_damp((y[j] - self.elem_med[j]) / self.elem_scale[j])
+                } else {
+                    smooth_linear_damp((y[j] - mean_j) / std_j)
+                };
+            }
+            let mut pos = n_act;
+            for &j in &self.dense_active_cols {
+                if !self.col_is_discrete.get(j).copied().unwrap_or(false) {
+                    let zr = smooth_tail_damp((y[j] - self.elem_med[j]) / self.elem_scale[j]);
+                    out[pos] = signed_log1p(zr);
+                    out[pos + 1] = (zr * zr).ln_1p();
+                    pos += 2;
+                }
+            }
+            let m_int = self.dense_interaction_cols.len();
+            for ia in 0..m_int {
+                let ca = self.dense_interaction_cols[ia];
+                let ka = self
+                    .dense_active_cols
+                    .binary_search(&ca)
+                    .expect("dense_interaction_cols must be subset of dense_active_cols");
+                let za = out[ka];
+                for ib in (ia + 1)..m_int {
+                    let cb = self.dense_interaction_cols[ib];
+                    let kb = self
+                        .dense_active_cols
+                        .binary_search(&cb)
+                        .expect("dense_interaction_cols must be subset of dense_active_cols");
+                    let zb = out[kb];
+                    out[pos] = smooth_linear_damp(za * zb);
+                    pos += 1;
+                }
+            }
+            debug_assert_eq!(pos, out.len());
             return;
         }
         for j in 0..dim {
