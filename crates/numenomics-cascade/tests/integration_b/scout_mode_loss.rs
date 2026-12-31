@@ -401,3 +401,70 @@ fn asymmetric_96_4_20d_mixture_never_certifies_constant_hessian_and_keeps_minori
         );
     }
 }
+
+#[test]
+fn broad_background_concentric_mixture_d4_d6_d8_never_certifies_constant_hessian() {
+    // Regression for #397: concentric narrow-central-mode + broad-background Gaussian scale
+    // mixtures (`0.5 N(0, 0.2^2 I_d) + 0.5 N(0, sd2^2 I_d)`) have crossover radius
+    // `sqrt(2 d ln(sd2 / 0.2))` exceeding `6.0` local SDs at `d = 6..8` when `sd2 = 5.0`.
+    // Phase-0 `probe_constant_hessian` must reject `constant_hessian` across `d = 4, 6, 8` and
+    // never silently auto-route into single-scale `RowMhmc`.
+    for d in [4_usize, 6, 8] {
+        for sd2 in [2.0_f64, 5.0] {
+            let sd1 = 0.2_f64;
+            let c1 =
+                (0.5_f64).ln() - 0.5 * (d as f64) * (2.0 * std::f64::consts::PI * sd1 * sd1).ln();
+            let c2 =
+                (0.5_f64).ln() - 0.5 * (d as f64) * (2.0 * std::f64::consts::PI * sd2 * sd2).ln();
+            let inv_v1 = (sd1 * sd1).recip();
+            let inv_v2 = (sd2 * sd2).recip();
+            let target = FnTarget::new(
+                d,
+                move |x: &[f64]| {
+                    let r2: f64 = x.iter().map(|v| v * v).sum();
+                    let l1 = c1 - 0.5 * inv_v1 * r2;
+                    let l2 = c2 - 0.5 * inv_v2 * r2;
+                    let m = l1.max(l2);
+                    m + ((l1 - m).exp() + (l2 - m).exp()).ln()
+                },
+                move |x: &[f64], g: &mut [f64]| {
+                    let r2: f64 = x.iter().map(|v| v * v).sum();
+                    let l1 = c1 - 0.5 * inv_v1 * r2;
+                    let l2 = c2 - 0.5 * inv_v2 * r2;
+                    let m = l1.max(l2);
+                    let e1 = (l1 - m).exp();
+                    let e2 = (l2 - m).exp();
+                    let s = e1 + e2;
+                    let coeff = -((e1 / s) * inv_v1 + (e2 / s) * inv_v2);
+                    for (gj, &xj) in g.iter_mut().zip(x) {
+                        *gj = coeff * xj;
+                    }
+                    m + s.ln()
+                },
+            );
+            for seed in 1_u64..=4 {
+                let scfg = ScoutConfig::for_dim(d, 0, seed, false);
+                let report = run_parallel_scout(&target, scfg);
+                assert!(
+                    !report.constant_hessian,
+                    "d={d} sd2={sd2} seed={seed}: broad-background mixture falsely certified constant_hessian=true"
+                );
+            }
+            let out = run_cascade(
+                &target,
+                &CascadeConfig {
+                    n_chains: 2,
+                    draws_per_chain: 20,
+                    seed: 42,
+                    parallel_chains: false,
+                    ..CascadeConfig::default()
+                },
+            );
+            assert_ne!(
+                out.diagnostics.kernel,
+                Some(CascadeKernel::RowMhmc),
+                "d={d} sd2={sd2}: broad-background mixture must not auto-route to RowMhmc"
+            );
+        }
+    }
+}

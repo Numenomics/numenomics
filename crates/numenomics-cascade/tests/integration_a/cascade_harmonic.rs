@@ -269,3 +269,175 @@ fn row_mhmc_with_split_harmonic_on_gaussian_moves() {
         assert!((mean - m.center()[i]).abs() < 0.15, "mean[{i}] = {mean}");
     }
 }
+
+/// Exact CDF of `chi^2_d(x)` for even `d = 2k`: `1 - exp(-x/2) * sum_{m=0}^{k-1} (x/2)^m / m!`.
+fn chi2_even_cdf(d: usize, x: f64) -> f64 {
+    assert!(d > 0 && d % 2 == 0);
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let half = 0.5 * x;
+    let mut term = 1.0_f64;
+    let mut sum = 1.0_f64;
+    for m in 1..(d / 2) {
+        term *= half / (m as f64);
+        sum += term;
+    }
+    (1.0 - (-half).exp() * sum).clamp(0.0, 1.0)
+}
+
+/// Concentric narrow-central-mode + broad-background Gaussian mixture:
+/// `0.5 * N(0, sd1^2 I_d) + 0.5 * N(0, sd2^2 I_d)`.
+fn broad_background_mixture(d: usize, sd1: f64, sd2: f64) -> impl Target {
+    let c1 = (0.5_f64).ln() - 0.5 * (d as f64) * (2.0 * std::f64::consts::PI * sd1 * sd1).ln();
+    let c2 = (0.5_f64).ln() - 0.5 * (d as f64) * (2.0 * std::f64::consts::PI * sd2 * sd2).ln();
+    let inv_v1 = (sd1 * sd1).recip();
+    let inv_v2 = (sd2 * sd2).recip();
+    FnTarget::new(
+        d,
+        move |x: &[f64]| {
+            let r2: f64 = x.iter().map(|v| v * v).sum();
+            let l1 = c1 - 0.5 * inv_v1 * r2;
+            let l2 = c2 - 0.5 * inv_v2 * r2;
+            let m = l1.max(l2);
+            m + ((l1 - m).exp() + (l2 - m).exp()).ln()
+        },
+        move |x: &[f64], g: &mut [f64]| {
+            let r2: f64 = x.iter().map(|v| v * v).sum();
+            let l1 = c1 - 0.5 * inv_v1 * r2;
+            let l2 = c2 - 0.5 * inv_v2 * r2;
+            let m = l1.max(l2);
+            let e1 = (l1 - m).exp();
+            let e2 = (l2 - m).exp();
+            let s = e1 + e2;
+            let w1 = e1 / s;
+            let w2 = e2 / s;
+            let coeff = -(w1 * inv_v1 + w2 * inv_v2);
+            for (gj, &xj) in g.iter_mut().zip(x) {
+                *gj = coeff * xj;
+            }
+            m + s.ln()
+        },
+    )
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn row_mhmc_broad_background_central_mode_exact_reference_d4_d6_d8() {
+    use numenomics_cascade::cascade::engine::{CascadeConfig, CascadeKernel, run_cascade};
+
+    // 1. Exact pi-invariance check of `RowMhmcSampler` (SplitHarmonic with the random-origin
+    //    antithetic radial-scaling window) initialized at exact draws from
+    //    `0.5 N(0, 0.2^2 I_d) + 0.5 N(0, 2.0^2 I_d)` for `d = 4, 6, 8`.
+    let (sd1, sd2) = (0.2_f64, 2.0_f64);
+    for d in [4_usize, 6, 8] {
+        let target = broad_background_mixture(d, sd1, sd2);
+        let r_cut = 3.0 * sd1 * (d as f64).sqrt();
+        let true_frac_in = 0.5 * chi2_even_cdf(d, (r_cut / sd1).powi(2))
+            + 0.5 * chi2_even_cdf(d, (r_cut / sd2).powi(2));
+        let true_e_r2 = 0.5 * (d as f64) * (sd1 * sd1 + sd2 * sd2);
+
+        let harm = FrozenDplrHarmonic::isotropic(vec![0.0; d], 1.0 / (sd2 * sd2)).expect("harm");
+        let sampler = RowMhmcSampler::new(
+            &target,
+            RowMhmcConfig {
+                window_len: 4,
+                step_size: 1.0,
+                step_jitter: 0.3,
+                eta: 0.5,
+                origin: WindowOrigin::Uniform,
+            },
+            RowIntegrator::SplitHarmonic(harm),
+        )
+        .expect("sampler");
+
+        let n_rep = 1200_usize;
+        let mut in_k = 0_usize;
+        let mut sum_r2 = 0.0_f64;
+        for rep in 0..n_rep {
+            let mut rng = Substream::new(2026_0397, PhaseDomain::Production, rep as u32, 0);
+            let sd = if rng.uniform_f64() < 0.5 { sd1 } else { sd2 };
+            let q0: Vec<f64> = (0..d).map(|_| sd * rng.normal_f64()).collect();
+            let mut st = RowState::new(&target, q0).expect("finite");
+            for t in 0..8_u64 {
+                let mut tr_rng =
+                    Substream::new(2026_0397, PhaseDomain::Production, rep as u32, t + 1);
+                sampler.transition(&mut st, &mut tr_rng);
+            }
+            let r2: f64 = st.q.iter().map(|v| v * v).sum();
+            sum_r2 += r2;
+            if r2.sqrt() < r_cut {
+                in_k += 1;
+            }
+        }
+        let emp_frac_in = (in_k as f64) / (n_rep as f64);
+        let emp_e_r2 = sum_r2 / (n_rep as f64);
+        assert!(
+            (emp_frac_in - true_frac_in).abs() < 0.05,
+            "d={d} RowMhmcSampler invariance drift: emp_frac_in={emp_frac_in:.4} vs true={true_frac_in:.4}"
+        );
+        assert!(
+            (emp_e_r2 / true_e_r2 - 1.0).abs() < 0.12,
+            "d={d} RowMhmcSampler invariance drift: emp_e_r2={emp_e_r2:.3} vs true={true_e_r2:.3}"
+        );
+
+        // 2. End-to-end `run_cascade` with `force_kernel: Some(RowMhmc)`: must NOT trap chains
+        //    inside the narrow central mode (`frac_in == 1.0` regression on pre-fix main) and must
+        //    recover exact central-mode mass, radial second moment, and zero marginal mean.
+        let cfg = CascadeConfig {
+            n_chains: 4,
+            draws_per_chain: 800,
+            seed: 42,
+            parallel_chains: false,
+            force_kernel: Some(CascadeKernel::RowMhmc),
+            ..CascadeConfig::default()
+        };
+        let out = run_cascade(&target, &cfg);
+        assert!(
+            !out.abstained,
+            "d={d} RowMhmc abstained: {:?}",
+            out.abstain_reason
+        );
+        assert_eq!(out.diagnostics.kernel, Some(CascadeKernel::RowMhmc));
+        assert!(
+            !out.diagnostics.constant_hessian,
+            "d={d} broad-background mixture must not certify constant_hessian"
+        );
+        let draws: Vec<&Vec<f64>> = out.chains.iter().flat_map(|c| c.iter()).collect();
+        let n = draws.len() as f64;
+        let mean0 = draws.iter().map(|q| q[0]).sum::<f64>() / n;
+        let e_r2 = draws
+            .iter()
+            .map(|q| q.iter().map(|v| v * v).sum::<f64>())
+            .sum::<f64>()
+            / n;
+        let frac_in = draws
+            .iter()
+            .filter(|q| q.iter().map(|v| v * v).sum::<f64>().sqrt() < r_cut)
+            .count() as f64
+            / n;
+        for (c, ch) in out.chains.iter().enumerate() {
+            let ch_in = ch
+                .iter()
+                .filter(|q| q.iter().map(|v| v * v).sum::<f64>().sqrt() < r_cut)
+                .count() as f64
+                / (ch.len() as f64);
+            assert!(
+                (0.25..=0.75).contains(&ch_in),
+                "d={d} RowMhmc chain {c} trapped: frac_in={ch_in:.4} (expected near {true_frac_in:.4})"
+            );
+        }
+        assert!(
+            mean0.abs() < 0.25,
+            "d={d} RowMhmc mean0={mean0:.4} far from 0"
+        );
+        assert!(
+            (frac_in - true_frac_in).abs() < 0.08,
+            "d={d} RowMhmc central-mode bias: frac_in={frac_in:.4} vs exact={true_frac_in:.4}"
+        );
+        assert!(
+            (e_r2 / true_e_r2 - 1.0).abs() < 0.15,
+            "d={d} RowMhmc radial variance bias: E[r^2]={e_r2:.3} vs exact={true_e_r2:.3}"
+        );
+    }
+}

@@ -655,6 +655,13 @@ impl<'t> RowMhmcSampler<'t> {
 
     /// One `ROW-MHMC` transition, in place, using a caller-owned workspace and custom gradient
     /// evaluator (zero heap allocations per transition; bit-identical to [`Self::transition`]).
+    ///
+    /// When `origin == WindowOrigin::Uniform` and `window_len >= 3` (non-Gaussian / general
+    /// targets; `window_len == 2` exact-Gaussian quarter-rotation path is untouched), mixes in a
+    /// fixed state-independent `25%` exact radial multiplicative-scaling MH move around the frozen
+    /// harmonic center `c` (`q' = c + exp(u) (q - c)`, symmetric `u`, exact Jacobian `exp(d u)`),
+    /// preserving strict `pi`-reversibility / detailed balance while eliminating radial entropic
+    /// trapping on narrow-central-mode + broad-background scale mixtures.
     pub(crate) fn transition_with_eval(
         &self,
         state: &mut RowState,
@@ -664,10 +671,166 @@ impl<'t> RowMhmcSampler<'t> {
     ) -> RowTransition {
         let d = state.q.len();
         let l = self.config.window_len;
-        ws.ensure(d, l, self.integrator.harmonic_rank());
+        let radial_active = self.config.origin == WindowOrigin::Uniform
+            && l >= 3
+            && d >= 1
+            && matches!(self.integrator, RowIntegrator::SplitHarmonic(_));
+        const RADIAL_K: usize = 15;
+        let buf_len = if radial_active { l.max(RADIAL_K) } else { l };
+        ws.ensure(d, buf_len, self.integrator.harmonic_rank());
 
-        let h = self.config.step_size
-            * (1.0 + self.config.step_jitter * (2.0 * rng.uniform_f64() - 1.0));
+        if let (true, RowIntegrator::SplitHarmonic(m)) = (radial_active, &self.integrator) {
+            // Fixed state-independent 25% mixture weight for a strictly `pi`-reversible
+            // random-origin antithetic radial-scaling window (`RADIAL_K = 15` geometric rungs)
+            // around the frozen harmonic center `c`: `T_du(q) = c + exp(du) * (q - c)` with exact
+            // Jacobian `exp(d * du)`. Dimension-matched log-scale step `du ~ (0.9 / sqrt(d)) *
+            // Unif(0.5, 1.5)` matches the `O(1 / sqrt(2 d))` radial shell thickness of a
+            // `d`-dimensional Gaussian while spanning multiple decades (`e^{14 du}`), and depends
+            // only on `d` (100% state-independent -> exact detailed balance). Scoped to
+            // `SplitHarmonic` (`window_len >= 3`) so `MultiChartResidualBridge`
+            // (`RowIntegrator::Leapfrog`, which has its own defensive/radial charts) and exact
+            // Gaussian `window_len == 2` quarter-rotations remain bit-identical.
+            if rng.uniform_f64() < 0.25 {
+                const K: usize = RADIAL_K;
+                const RADIAL_ETA: f64 = 0.9;
+                let base_du = (0.9 / (d as f64).sqrt()).clamp(0.12, 0.8);
+                let du = base_du * (0.5 + rng.uniform_f64());
+                let i0 = ((rng.uniform_f64() * (K as f64)) as usize).min(K - 1);
+                let mut lws = [f64::NEG_INFINITY; K];
+                let mut us = [0.0_f64; K];
+                ws.lps[..K].fill(f64::NEG_INFINITY);
+                ws.qs[i0 * d..(i0 + 1) * d].copy_from_slice(&state.q);
+                ws.grads[i0 * d..(i0 + 1) * d].copy_from_slice(&state.grad);
+                ws.lps[i0] = state.lp;
+                lws[i0] = state.lp;
+                let mut n_grad = 0_usize;
+                // State-independent 50/50 choice between the frozen harmonic center `m.center()`
+                // and the latent coordinate origin `0` (the mode anchor in `LatentGeometry`,
+                // immune to noisy sample-mean drift in `fit_dplr` on broad-background mixtures).
+                let c_slice = m.center();
+                let use_origin = rng.uniform_f64() < 0.5;
+
+                for k in 0..K {
+                    if k == i0 {
+                        continue;
+                    }
+                    let u_k = ((k as isize) - (i0 as isize)) as f64 * du;
+                    us[k] = u_k;
+                    let scale = u_k.exp();
+                    if use_origin {
+                        for j in 0..d {
+                            ws.q_cur[j] = scale * state.q[j];
+                        }
+                    } else {
+                        for j in 0..d {
+                            ws.q_cur[j] = c_slice[j] + scale * (state.q[j] - c_slice[j]);
+                        }
+                    }
+                    if !ws.q_cur[..d].iter().all(|v| v.is_finite()) {
+                        continue;
+                    }
+                    let lp_k = eval_grad(&ws.q_cur[..d], &mut ws.g_cur[..d]);
+                    n_grad += 1;
+                    if lp_k.is_finite() && ws.g_cur[..d].iter().all(|g| g.is_finite()) {
+                        let lw = lp_k + (d as f64) * u_k;
+                        if lw.is_finite() {
+                            ws.qs[k * d..(k + 1) * d].copy_from_slice(&ws.q_cur[..d]);
+                            ws.grads[k * d..(k + 1) * d].copy_from_slice(&ws.g_cur[..d]);
+                            ws.lps[k] = lp_k;
+                            lws[k] = lw;
+                        }
+                    }
+                }
+
+                let max_lw = lws.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let mut w = [0.0_f64; K];
+                let mut sum_w = 0.0_f64;
+                if max_lw.is_finite() {
+                    for k in 0..K {
+                        if lws[k].is_finite() {
+                            let wk = (lws[k] - max_lw).exp();
+                            w[k] = wk;
+                            sum_w += wk;
+                        }
+                    }
+                }
+                if sum_w > 0.0 && sum_w.is_finite() {
+                    for wk in &mut w {
+                        *wk /= sum_w;
+                    }
+                    // Orbit-invariant bounded 1D log-radius features `f_k in [-1, 1]` with
+                    // `sum_k w_k f_k = 0`: depends only on `u_k - bar_u` (invariant under origin
+                    // relabeling `u_k -> u_k + const`!).
+                    let bar_u: f64 = w.iter().zip(&us).map(|(&wk, &uk)| wk * uk).sum();
+                    let mut feat = [0.0_f64; K];
+                    let mut max_abs = 0.0_f64;
+                    for k in 0..K {
+                        if w[k] > 0.0 {
+                            feat[k] = us[k] - bar_u;
+                            max_abs = max_abs.max(feat[k].abs());
+                        }
+                    }
+                    if max_abs > 1e-15 {
+                        for f in &mut feat {
+                            *f /= max_abs;
+                        }
+                    } else {
+                        feat.fill(0.0);
+                    }
+                    let fi0 = feat[i0];
+                    let mut row = [0.0_f64; K];
+                    let mut total = 0.0_f64;
+                    for k in 0..K {
+                        let pk = (w[k] * (1.0 - RADIAL_ETA * fi0 * feat[k])).max(0.0);
+                        row[k] = pk;
+                        total += pk;
+                    }
+                    let mut selected = i0;
+                    if total > 0.0 && total.is_finite() {
+                        let target_mass = rng.uniform_f64() * total;
+                        let mut acc = 0.0_f64;
+                        for (k, &pk) in row.iter().enumerate() {
+                            acc += pk;
+                            if pk > 0.0 && acc >= target_mass {
+                                selected = k;
+                                break;
+                            }
+                            if pk > 0.0 {
+                                selected = k;
+                            }
+                        }
+                    }
+                    if selected != i0 {
+                        state
+                            .q
+                            .copy_from_slice(&ws.qs[selected * d..(selected + 1) * d]);
+                        state
+                            .grad
+                            .copy_from_slice(&ws.grads[selected * d..(selected + 1) * d]);
+                        state.lp = ws.lps[selected];
+                    }
+                    return RowTransition {
+                        origin: i0,
+                        selected,
+                        step_size: du,
+                        n_grad,
+                    };
+                }
+                return RowTransition {
+                    origin: i0,
+                    selected: i0,
+                    step_size: du,
+                    n_grad,
+                };
+            }
+        }
+
+        let base_h = if radial_active && self.config.step_jitter > 0.0 && rng.uniform_f64() < 0.25 {
+            0.2 * self.config.step_size
+        } else {
+            self.config.step_size
+        };
+        let h = base_h * (1.0 + self.config.step_jitter * (2.0 * rng.uniform_f64() - 1.0));
         rng.fill_normal_f64(&mut ws.p0[..d]);
         let i0 = match self.config.origin {
             WindowOrigin::Uniform => ((rng.uniform_f64() * l as f64) as usize).min(l - 1),

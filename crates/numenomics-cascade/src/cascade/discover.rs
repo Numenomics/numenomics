@@ -1050,13 +1050,22 @@ pub fn discover_conditional_subspace_with_cancel<F: Fn() -> bool>(
         base_hv.push(ctr.hvp(x0, v, eps0)?);
     }
     let base_norm = base_hv.iter().map(|h| norm(h)).fold(0.0_f64, f64::max);
+    // Probe three multi-scale offset radii (exact same 32 gradient evaluations) scaled by the
+    // local inverse-curvature scale `1 / sqrt(base_norm)` so narrow-central-mode + broad-background
+    // mixtures whose crossover exceeds `cfg.stage0_offset` never falsely certify a constant Hessian.
+    let local_scale = if base_norm.is_finite() && base_norm > 0.0 {
+        base_norm.sqrt().recip().clamp(1e-3, 1e3)
+    } else {
+        cfg.stage0_offset
+    };
+    let offset_radii = [
+        cfg.stage0_offset,
+        (cfg.stage0_offset * 4.0).max(6.0 * local_scale),
+        (cfg.stage0_offset * 12.0).max(16.0 * local_scale),
+    ];
     let mut variation = 0.0_f64;
-    for off in &offsets {
-        let xa: Vec<f64> = x0
-            .iter()
-            .zip(off)
-            .map(|(a, b)| a + cfg.stage0_offset * b)
-            .collect();
+    for (off, radius) in offsets.iter().zip(offset_radii) {
+        let xa: Vec<f64> = x0.iter().zip(off).map(|(a, b)| a + radius * b).collect();
         let eps = fd_scale(&xa, cfg.fd_step);
         for (v, hb) in probes.iter().zip(&base_hv) {
             let hv = ctr.hvp(&xa, v, eps)?;

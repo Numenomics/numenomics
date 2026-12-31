@@ -1761,9 +1761,16 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
             }),
         };
         // Direct scout.basins -> MultiChartBridge / RowMhmc handoff (bypasses redundant `find_basins()`).
+        // Only hand a single scout mode directly into `RowMhmc`'s exact-Hessian Gaussian fast path
+        // when Phase-0 scouting actually certified `scout.constant_hessian`; forcing `RowMhmc` on a
+        // non-Gaussian target (such as a narrow-mode + broad-background mixture) must NOT assume
+        // exact global Gaussianity from the narrow central mode's local Hessian.
         let seeded = if selected == CascadeKernel::MultiChartBridge {
             charts.as_slice()
-        } else if selected == CascadeKernel::RowMhmc && !scout.basins.is_empty() {
+        } else if selected == CascadeKernel::RowMhmc
+            && scout.constant_hessian
+            && !scout.basins.is_empty()
+        {
             &scout.basins[..1]
         } else {
             &[]

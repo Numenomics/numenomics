@@ -1445,6 +1445,238 @@ fn align_states(
     }
 }
 
+/// Detect and schedule warmup-only rescues for strict-minority chains trapped in a
+/// vanishing-volume, high-density singularity neck (e.g., Heywood zero-variance collapse in
+/// factor analysis / SEM where `sigma -> 0` drives point `log p` sharply upward while local
+/// curvature blows up, step size collapses, and posterior volume vanishes).
+///
+/// Strictly warmup-only (before metric/step-size freeze), zero extra target evaluations, and
+/// fail-closed on multimodal targets (`!is_unimodal_scout`), small chain counts (`C < 3`), and
+/// genuine equal-mass narrow modes or funnels (where `median(lp) + log_vol_g` does not collapse
+/// below the bulk majority).
+#[allow(clippy::cast_precision_loss)]
+fn augment_plan_with_collapsed_singularity_rescues(
+    states: &[PooledChainState],
+    metric: &LowRankDiagMetric,
+    plan: &mut [Option<(usize, Vec<f64>)>],
+    is_unimodal_scout: bool,
+    seed: u64,
+    barrier_idx: u64,
+) {
+    let c = states.len();
+    let d = metric.dim();
+    if !is_unimodal_scout || c < 3 || d < 4 {
+        return;
+    }
+
+    let median_val = |xs: &mut [f64]| -> Option<f64> {
+        if xs.is_empty() {
+            return None;
+        }
+        xs.sort_by(f64::total_cmp);
+        let mid = xs.len() / 2;
+        Some(if xs.len().is_multiple_of(2) {
+            0.5 * (xs[mid - 1] + xs[mid])
+        } else {
+            xs[mid]
+        })
+    };
+
+    let mut eps_vals = vec![f64::NAN; c];
+    let mut med_lps = vec![f64::NAN; c];
+    let mut log_vol_gs = vec![f64::NAN; c];
+    let mut rms_wgs = vec![f64::NAN; c];
+    let mut wg_buf = vec![0.0_f64; d];
+
+    for (i, st) in states.iter().enumerate() {
+        if plan[i].is_some() {
+            continue;
+        }
+        let eps_i = if st.eps.is_finite() && st.eps > 0.0 {
+            st.final_step_size().min(st.eps)
+        } else {
+            st.final_step_size()
+        };
+        if !(eps_i.is_finite() && eps_i > 0.0) {
+            continue;
+        }
+        let mut lps: Vec<f64> = st
+            .window_lps
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .collect();
+        let med_lp = median_val(&mut lps)
+            .or_else(|| st.lp.is_finite().then_some(st.lp))
+            .unwrap_or(f64::NAN);
+        if !med_lp.is_finite() {
+            continue;
+        }
+        let (pos, grads) = st.adapter_histories();
+        let (log_vol_g, rms_wg) = if pos.len() >= 16 && grads.len() == pos.len() {
+            let n = grads.len();
+            let inv_n = 1.0 / (n as f64);
+            let inv_nm1 = 1.0 / ((n - 1) as f64);
+            let mut lvg = 0.0_f64;
+            for j in 0..d {
+                let mean_g = grads.iter().map(|g| g[j]).sum::<f64>() * inv_n;
+                let var_g = grads.iter().map(|g| (g[j] - mean_g).powi(2)).sum::<f64>() * inv_nm1;
+                lvg -= 0.5 * var_g.max(1e-30).ln();
+            }
+            let mut wg_sq_sum = 0.0_f64;
+            for g in grads {
+                metric.apply_whiten_force(g, &mut wg_buf);
+                wg_sq_sum += simd::dot(&wg_buf, &wg_buf);
+            }
+            (lvg, (wg_sq_sum * inv_n).sqrt())
+        } else {
+            // Stage-3 fallback (adapter histories empty): use instantaneous whitened gradient norm.
+            metric.apply_whiten_force(&st.grad, &mut wg_buf);
+            let wg = simd::dot(&wg_buf, &wg_buf).sqrt();
+            (f64::NAN, wg)
+        };
+        if !rms_wg.is_finite() {
+            continue;
+        }
+        eps_vals[i] = eps_i;
+        med_lps[i] = med_lp;
+        log_vol_gs[i] = log_vol_g;
+        rms_wgs[i] = rms_wg;
+    }
+
+    let mut valid_eps: Vec<f64> = eps_vals.iter().copied().filter(|v| v.is_finite()).collect();
+    let mut valid_lps: Vec<f64> = med_lps.iter().copied().filter(|v| v.is_finite()).collect();
+    let mut valid_wgs: Vec<f64> = rms_wgs.iter().copied().filter(|v| v.is_finite()).collect();
+    if valid_eps.len() < 3 || valid_lps.len() < 3 || valid_wgs.len() < 3 {
+        return;
+    }
+    let Some(ref_eps) = median_val(&mut valid_eps) else {
+        return;
+    };
+    let Some(ref_lp) = median_val(&mut valid_lps) else {
+        return;
+    };
+    let Some(ref_wg) = median_val(&mut valid_wgs) else {
+        return;
+    };
+    let mut valid_lvg: Vec<f64> = log_vol_gs
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect();
+    let ref_lvg = (valid_lvg.len() >= 3)
+        .then(|| median_val(&mut valid_lvg))
+        .flatten();
+
+    let lp_surge_thresh = 20.0_f64.max(0.25 * (d as f64));
+    let mut flagged = Vec::new();
+    let mut donors = Vec::new();
+    for i in 0..c {
+        if plan[i].is_some() || !eps_vals[i].is_finite() {
+            continue;
+        }
+        let eps_ratio = eps_vals[i] / ref_eps.max(1e-12);
+        let lp_surge = med_lps[i] - ref_lp;
+        let wg_ratio = rms_wgs[i] / ref_wg.max(1e-12);
+
+        let collapsed = if let Some(r_lvg) = ref_lvg
+            && log_vol_gs[i].is_finite()
+        {
+            let vol_drop = r_lvg - log_vol_gs[i];
+            // Require local curvature volume to collapse at least proportionally to the
+            // point-density surge (`vol_drop >= 0.85 * lp_surge`), preventing false rescues of
+            // genuine high-mass narrow modes while catching vanishing-volume Heywood necks even
+            // when the bulk posterior has strong coordinate correlations.
+            eps_ratio <= 0.40
+                && lp_surge >= lp_surge_thresh
+                && vol_drop >= lp_surge_thresh
+                && vol_drop >= 0.85 * lp_surge
+                && wg_ratio >= 1.5
+        } else {
+            // Stage-3 fallback without full history: require extreme 5x step-size collapse,
+            // runaway elevated log-density, and 3x whitened gradient blow-up.
+            eps_ratio <= 0.20 && lp_surge >= lp_surge_thresh && wg_ratio >= 3.0
+        };
+
+        if collapsed {
+            flagged.push(i);
+        } else if eps_ratio >= 0.50 && states[i].window_moves >= 3 {
+            donors.push(i);
+        }
+    }
+
+    if flagged.is_empty() || donors.len() < 2 || flagged.len() >= donors.len() {
+        return;
+    }
+
+    let mut z = vec![0.0_f64; d];
+    let mut jitter = vec![0.0_f64; d];
+    for idx in flagged {
+        let donor_idx = donors[(idx + (barrier_idx as usize)) % donors.len()];
+        let donor_theta = &states[donor_idx].theta;
+        let mut rng = numenomics_core::rng::Substream::new(
+            seed ^ 0x5349_4E47_5245_5343_u64,
+            PhaseDomain::Pilot,
+            states[idx].chain_id,
+            barrier_idx,
+        );
+        rng.fill_normal_f64(&mut z);
+        metric.apply_whiten_forward(&z, &mut jitter);
+        let mut proposed: Vec<f64> = donor_theta
+            .iter()
+            .zip(&jitter)
+            .map(|(t, j)| t + 0.15 * j)
+            .collect();
+        if !proposed.iter().all(|v| v.is_finite()) {
+            proposed.clone_from(donor_theta);
+        }
+        plan[idx] = Some((donor_idx, proposed));
+    }
+}
+
+/// Post-Stage-3 step-size safety clamp: cap excessively large outlier step sizes down to
+/// `3.0 * median_eps`, while NEVER forcing a converged Stage-3 chain's step size UP past its
+/// own adapted stability limit right before production (which would otherwise cause 100%
+/// immediate divergences and freeze the chain across all production draws).
+fn clamp_post_stage3_step_sizes_upper(states: &mut [PooledChainState]) {
+    if states.len() < 2 {
+        return;
+    }
+    let mut log_eps: Vec<f64> = states
+        .iter()
+        .filter_map(|s| {
+            let e = s.final_step_size();
+            (e.is_finite() && e > 0.0).then(|| e.ln())
+        })
+        .collect();
+    if log_eps.len() < 2 {
+        return;
+    }
+    log_eps.sort_by(f64::total_cmp);
+    let mid = log_eps.len() / 2;
+    let median_eps = if log_eps.len().is_multiple_of(2) {
+        (0.5 * (log_eps[mid - 1] + log_eps[mid])).exp()
+    } else {
+        log_eps[mid].exp()
+    };
+    if !median_eps.is_finite() || median_eps <= 0.0 {
+        return;
+    }
+    let hi = (3.0 * median_eps).clamp(1e-7, 10.0);
+    for st in states.iter_mut() {
+        let eps_i = if st.eps.is_finite() && st.eps > 0.0 {
+            st.final_step_size().min(st.eps)
+        } else {
+            st.final_step_size()
+        };
+        if !eps_i.is_finite() || eps_i <= 0.0 {
+            st.soft_recenter_step_size(median_eps.clamp(1e-7, 10.0));
+        } else if eps_i > hi {
+            st.soft_recenter_step_size(hi);
+        }
+    }
+}
+
 fn execute_rescue_plan<T: Target + Sync>(
     target: &T,
     cond_gaussian: Option<&ConditionalTransport>,
@@ -3168,7 +3400,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             align_states(&mut states, symmetry, |x| guard.log_density(x));
         }
 
-        let rplan = {
+        let mut rplan = {
             let guard = LocalBudgetGuard::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
             let mut eval = CascadeTargetEval::with_guard(&guard, cond_gaussian.as_ref(), &funnels);
             rescue_plan(
@@ -3181,6 +3413,14 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 || guard.exhausted(),
             )
         };
+        augment_plan_with_collapsed_singularity_rescues(
+            &states,
+            &metric,
+            &mut rplan,
+            basins.len() <= 1,
+            warm_seed,
+            1,
+        );
         n_rescues += execute_rescue_plan(
             &*target,
             cond_gaussian.as_ref(),
@@ -3940,7 +4180,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 }
             }
 
-            let rplan2 = {
+            let mut rplan2 = {
                 let guard =
                     LocalBudgetGuard::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
                 let mut eval =
@@ -3955,6 +4195,14 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     || guard.exhausted(),
                 )
             };
+            augment_plan_with_collapsed_singularity_rescues(
+                &states,
+                &metric,
+                &mut rplan2,
+                basins.len() <= 1,
+                warm_seed,
+                2,
+            );
             n_rescues += execute_rescue_plan(
                 &*target,
                 cond_gaussian.as_ref(),
@@ -4729,9 +4977,65 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 s3_ess_ok = rh <= 1.03 && ess >= 0.12 * (n_lp as f64);
             }
         }
+        // Stage-3 onset collapsed-singularity rescue (strictly warmup-only, before production
+        // freeze): if a strict minority chain fell into a vanishing-volume singularity neck during
+        // Stage 3 itself, relocate it to a healthy donor and run a brief warmup-only step-size
+        // re-equilibration under the frozen metric so it enters production unfrozen and mixed.
+        if !budget.is_aborted() {
+            let mut rplan3: Vec<Option<(usize, Vec<f64>)>> = vec![None; states.len()];
+            augment_plan_with_collapsed_singularity_rescues(
+                &states,
+                &frozen_metric,
+                &mut rplan3,
+                basins.len() <= 1,
+                warm_seed,
+                3,
+            );
+            let s3_rescued = execute_rescue_plan(
+                &*target,
+                cond_gaussian.as_ref(),
+                &funnels,
+                &mut states,
+                &rplan3,
+                budget,
+                warm_stop,
+                warm_deadline,
+                parallel,
+            );
+            if s3_rescued > 0 && !budget.is_aborted() {
+                n_rescues += s3_rescued;
+                let reequil_len = 40_usize;
+                let reequil_end = stage3_end + reequil_len;
+                let allow_re = if uncapped {
+                    u64::MAX
+                } else {
+                    warm_stop.saturating_sub(budget.used()) / (c as u64).max(1)
+                };
+                let re_ws = run_window_across_chains(
+                    &*target,
+                    cond_gaussian.as_ref(),
+                    &funnels,
+                    &mut states,
+                    &frozen_metric,
+                    stage3_end,
+                    reequil_end,
+                    stage3_end,
+                    stage3_end,
+                    stage3_end,
+                    warm_seed,
+                    &cfg3,
+                    budget,
+                    warm_stop,
+                    allow_re,
+                    warm_deadline,
+                    parallel,
+                );
+                total_warmup_chain_transitions += window_completed_transitions(&re_ws);
+            }
+        }
     }
 
-    clamp_pooled_step_sizes_after_refresh(&mut states);
+    clamp_post_stage3_step_sizes_upper(&mut states);
 
     // Bounded WALNUTS production policy (formally verified caps via `v06_effective_halving_cap`
     // and smooth disable via `v06_walnuts_smooth_disable`!).
@@ -4836,7 +5140,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             }
         }
         if any_rescaled {
-            clamp_pooled_step_sizes_after_refresh(&mut states);
+            clamp_post_stage3_step_sizes_upper(&mut states);
         }
     }
 
@@ -6390,5 +6694,183 @@ mod tests {
             "expected finite positive rescaled step_size, got {}",
             out.diagnostics.step_size
         );
+    }
+
+    #[test]
+    fn collapsed_singularity_rescue_catches_heywood_neck_and_guards_multimodal_and_dominant_modes()
+    {
+        // Synthetic `d = 24` Heywood/zero-variance singularity setup matching the exact
+        // `pdb_gdsem_heteroscedastic` seed-0 failure mode: 3 healthy chains exploring a unit-scale
+        // bulk (`sd = 1.0`, `lp ≈ -100`) and 1 minority chain trapped in a vanishing-volume
+        // singularity neck (`sd = 0.025`, `grad_sd = 40.0`, `vol_drop ≈ 24 * ln(40) = 88.5 nats`,
+        // `lp_surge = +80 nats`, `eps` collapsed > 5x).
+        struct ShiftedIsoTarget {
+            dim: usize,
+            prec: f64,
+            offset_lp: f64,
+        }
+        impl Target for ShiftedIsoTarget {
+            fn dim(&self) -> usize {
+                self.dim
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                self.offset_lp - 0.5 * self.prec * x.iter().map(|v| v * v).sum::<f64>()
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                for (g, &v) in grad.iter_mut().zip(x) {
+                    *g = -self.prec * v;
+                }
+                self.log_density(x)
+            }
+        }
+
+        let d = 24_usize;
+        let metric = LowRankDiagMetric::diagonal(&vec![1.0; d]);
+        let cfg = NutsConfig::default();
+
+        let make_chain = |chain_id: u32, prec: f64, offset_lp: f64| {
+            let target = ShiftedIsoTarget {
+                dim: d,
+                prec,
+                offset_lp,
+            };
+            let mut eval = CascadeTargetEval::new(&target, None, &[]);
+            let init = vec![0.1 / prec.sqrt(); d];
+            let starts: [&[f64]; 1] = [&init];
+            let mut st =
+                init_pooled_chain_with_metric(&mut eval, d, chain_id, 777, &cfg, &starts, &metric)
+                    .expect("init chain");
+            let _ = run_pooled_warmup_window_stats_until(
+                &mut st,
+                &mut eval,
+                &metric,
+                0,
+                32,
+                0,
+                32,
+                0,
+                777,
+                &cfg,
+                |_, _| {},
+                || false,
+            )
+            .expect("warmup window");
+            st
+        };
+
+        // 1. Heywood singularity neck: `lp_surge ≈ +80` nats, `vol_drop ≈ 24 * ln(40) ≈ +88.5`
+        //    nats (`vol_drop >= 0.85 * lp_surge`), `eps` collapsed ~40x, `wg_ratio ~ 40x`.
+        let states = vec![
+            make_chain(0, 1.0, -100.0),
+            make_chain(1, 1.0, -100.0),
+            make_chain(2, 1600.0, -20.0),
+            make_chain(3, 1.0, -100.0),
+        ];
+        let mut plan: Vec<Option<(usize, Vec<f64>)>> = vec![None; 4];
+        augment_plan_with_collapsed_singularity_rescues(&states, &metric, &mut plan, true, 123, 1);
+        assert!(
+            plan[2].is_some(),
+            "collapsed Heywood neck chain 2 must be scheduled for rescue"
+        );
+        assert!(
+            plan[0].is_none() && plan[1].is_none() && plan[3].is_none(),
+            "healthy bulk chains must never be rescued"
+        );
+        let (donor, _) = plan[2].as_ref().unwrap();
+        assert_ne!(*donor, 2, "donor must be a healthy bulk chain");
+
+        // 2. Multimodal scout guard (`is_unimodal_scout == false`): must fail closed (0 rescues).
+        let mut multi_plan: Vec<Option<(usize, Vec<f64>)>> = vec![None; 4];
+        augment_plan_with_collapsed_singularity_rescues(
+            &states,
+            &metric,
+            &mut multi_plan,
+            false,
+            123,
+            1,
+        );
+        assert!(
+            multi_plan.iter().all(Option::is_none),
+            "multimodal scout targets must never trigger collapsed-singularity rescue"
+        );
+
+        // 3. Genuine high-mass narrow mode (`lp_surge ≈ +200` nats, `vol_drop ≈ 24 * ln(10) ≈ 55`
+        //    nats < `0.85 * 200`): must NOT be rescued because it carries dominant posterior mass.
+        let dom_states = vec![
+            make_chain(0, 1.0, -200.0),
+            make_chain(1, 1.0, -200.0),
+            make_chain(2, 100.0, 0.0),
+            make_chain(3, 1.0, -200.0),
+        ];
+        let mut dom_plan: Vec<Option<(usize, Vec<f64>)>> = vec![None; 4];
+        augment_plan_with_collapsed_singularity_rescues(
+            &dom_states,
+            &metric,
+            &mut dom_plan,
+            true,
+            123,
+            1,
+        );
+        assert!(
+            dom_plan.iter().all(Option::is_none),
+            "dominant high-mass narrow mode must never be rescued"
+        );
+    }
+
+    #[test]
+    fn post_stage3_step_size_clamp_caps_upper_outliers_without_forcing_collapsed_chain_upward() {
+        struct IsoTarget4;
+        impl Target for IsoTarget4 {
+            fn dim(&self) -> usize {
+                4
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                for (g, &v) in grad.iter_mut().zip(x) {
+                    *g = -v;
+                }
+                self.log_density(x)
+            }
+        }
+
+        let target = IsoTarget4;
+        let metric = LowRankDiagMetric::diagonal(&[1.0; 4]);
+        let cfg = NutsConfig::default();
+        let init = [0.0_f64; 4];
+        let starts: [&[f64]; 1] = [&init];
+        let eps_list = [0.26, 0.28, 0.004, 1.50];
+        let mut states: Vec<PooledChainState> = eps_list
+            .iter()
+            .enumerate()
+            .map(|(i, &eps)| {
+                let mut eval = CascadeTargetEval::new(&target, None, &[]);
+                let mut st = init_pooled_chain_with_metric(
+                    &mut eval, 4, i as u32, 99, &cfg, &starts, &metric,
+                )
+                .expect("init");
+                st.soft_recenter_step_size(eps);
+                st.eps = eps;
+                st
+            })
+            .collect();
+
+        clamp_post_stage3_step_sizes_upper(&mut states);
+        // Collapsed chain 2 (`eps = 0.004`) MUST NOT be forced upward into 100% divergence.
+        assert!(
+            (states[2].final_step_size() - 0.004).abs() < 1e-12,
+            "post-Stage-3 clamp must never force a small converged step size upward: got {}",
+            states[2].final_step_size()
+        );
+        // Upper outlier chain 3 (`eps = 1.50`) is safely capped down to `3.0 * median_eps`.
+        assert!(
+            states[3].final_step_size() <= 3.0 * 0.28 + 1e-9,
+            "upper outlier must be capped down: got {}",
+            states[3].final_step_size()
+        );
+        // Healthy chains 0 and 1 remain untouched.
+        assert!((states[0].final_step_size() - 0.26).abs() < 1e-12);
+        assert!((states[1].final_step_size() - 0.28).abs() < 1e-12);
     }
 }
