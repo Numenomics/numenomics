@@ -1468,7 +1468,10 @@ fn is_strictly_unimodal_scout(
 /// Exact local Laplace log-evidence proxy at `x` using central-difference Hessian `-H(x)`:
 /// - When `-H(x)` is positive definite (`cholesky_f64` succeeds), returns the exact Gaussian
 ///   log-mass `lp(x) + 0.5 * g(x)^T (-H)^{-1} g(x) - 0.5 * ln det(-H)` (exact to numerical
-///   precision for any correlated Gaussian at any offset `x`).
+///   precision for any correlated Gaussian at any offset `x`). When `cap_newton_quad` is `true`
+///   (used for the donor), caps `g^T (-H)^{-1} g` at `2 * d` so non-quadratic donor curvature can
+///   never inflate donor mass; when `false` (used for the candidate), leaves the Newton correction
+///   uncapped so off-mode candidate starts never understate candidate mass.
 /// - When `-H(x)` has a few indefinite directions (e.g. heteroscedastic SEM curvature), returns
 ///   the positive-spectrum regularized Laplace proxy `lp(x) - 0.5 * sum_j ln(max(eig_j, floor))`.
 #[allow(clippy::cast_precision_loss)]
@@ -1477,6 +1480,7 @@ fn local_laplace_log_mass(
     exhausted: &dyn Fn() -> bool,
     x: &[f64],
     scales: &[f64],
+    cap_newton_quad: bool,
 ) -> Option<f64> {
     let d = x.len();
     if d == 0 || d > COLLAPSED_LAPLACE_MAX_DIM || exhausted() {
@@ -1522,12 +1526,17 @@ fn local_laplace_log_mass(
     if numenomics_ir::linalg::cholesky_f64(&mut chol, d).is_ok() {
         let log_det_p: f64 = (0..d).map(|i| 2.0 * chol[i * d + i].ln()).sum();
         let delta = crate::linalg::chol_solve(&chol, d, &g0);
-        let quad = g0
+        let raw_quad = g0
             .iter()
             .zip(&delta)
             .map(|(a, b)| a * b)
             .sum::<f64>()
-            .clamp(0.0, 2.0 * (d as f64));
+            .max(0.0);
+        let quad = if cap_newton_quad {
+            raw_quad.min(2.0 * (d as f64))
+        } else {
+            raw_quad
+        };
         let log_z = lp0 + 0.5 * quad - 0.5 * log_det_p;
         log_z.is_finite().then_some(log_z)
     } else {
@@ -1563,8 +1572,8 @@ fn local_laplace_log_mass(
 /// - small chain counts (`C < 3`) or low dimensions (`d < 4`), and
 /// - equal-mass narrow modes, Neal's funnel necks, or heavier narrow modes (requires an actual
 ///   local log-mass deficit `log Z_donor - log Z_cand >= 10.0` nats, verified via exact local
-///   Hessian Laplace when `eval_grad` is supplied and `d <= 320`, or strict diagonal
-///   `vol_drop - lp_surge >= 10.0` fallback otherwise).
+///   Hessian Laplace when `eval_grad` is supplied and `d <= 320`; fails closed when exact local
+///   Laplace is unavailable).
 #[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
 fn augment_plan_with_collapsed_singularity_rescues(
     states: &[PooledChainState],
@@ -1640,14 +1649,26 @@ fn augment_plan_with_collapsed_singularity_rescues(
 
         let n = grads.len();
         let inv_n = 1.0 / (n as f64);
-        let inv_nm1 = 1.0 / ((n - 1) as f64);
+        // Evaluate local Laplace at the settled second-half mean (`tail_n >= 8`) so early
+        // off-mode burn-in transients do not pull the evaluation point off the local mode or
+        // inflate finite-difference scales.
+        let tail_start = n / 2;
+        let tail_pos = &pos[tail_start..];
+        let tail_grads = &grads[tail_start..];
+        let tail_n = tail_grads.len();
+        let inv_tail_n = 1.0 / (tail_n as f64);
+        let inv_tail_nm1 = 1.0 / ((tail_n - 1) as f64);
         let mut lvg = 0.0_f64;
         let mut mean = vec![0.0_f64; d];
         let mut scales = vec![0.0_f64; d];
         for j in 0..d {
-            let mean_x = pos.iter().map(|p| p[j]).sum::<f64>() * inv_n;
-            let mean_g = grads.iter().map(|g| g[j]).sum::<f64>() * inv_n;
-            let var_g = grads.iter().map(|g| (g[j] - mean_g).powi(2)).sum::<f64>() * inv_nm1;
+            let mean_x = tail_pos.iter().map(|p| p[j]).sum::<f64>() * inv_tail_n;
+            let mean_g = tail_grads.iter().map(|g| g[j]).sum::<f64>() * inv_tail_n;
+            let var_g = tail_grads
+                .iter()
+                .map(|g| (g[j] - mean_g).powi(2))
+                .sum::<f64>()
+                * inv_tail_nm1;
             let vg = var_g.max(1e-30);
             mean[j] = mean_x;
             scales[j] = vg.sqrt().recip();
@@ -1714,7 +1735,7 @@ fn augment_plan_with_collapsed_singularity_rescues(
             && wg_ratio >= 1.5;
 
         if pre_flagged {
-            candidates.push((i, lp_surge, diag_vol_drop));
+            candidates.push(i);
         } else if eps_ratio >= 0.50 && states[i].window_moves >= 3 {
             donors.push(i);
         }
@@ -1725,9 +1746,11 @@ fn augment_plan_with_collapsed_singularity_rescues(
     }
 
     // Strict mass-deficit verification: NEVER rescue an equal-mass narrow mode, Neal's funnel
-    // neck, or heavier narrow mode. Compute exact local Laplace `log Z` at a healthy donor's mean
-    // vs each candidate's mean when `eval_grad` is available and `d <= COLLAPSED_LAPLACE_MAX_DIM`,
-    // falling back strictly to `diag_vol_drop - lp_surge >= COLLAPSED_SINGULARITY_MASS_DEFICIT_NATS`.
+    // neck, or heavier narrow mode. Compute exact local Laplace `log Z` at a healthy donor's
+    // settled mean (with `2 * d` Newton cap so non-quadratic donor curvature cannot inflate donor
+    // mass) vs each candidate's settled mean (uncapped Newton correction so off-mode candidate
+    // starts never understate candidate mass). Fail closed whenever exact local Laplace is
+    // unavailable (`eval_grad == None`, `d > 320`, budget exhausted, or non-finite Hessian).
     let donor_ref_idx = donors
         .iter()
         .copied()
@@ -1737,29 +1760,30 @@ fn augment_plan_with_collapsed_singularity_rescues(
                 .total_cmp(&(med_lps[b] - ref_lp).abs())
         })
         .unwrap_or(donors[0]);
-    let donor_laplace_z = if let (Some(eval_fn), Some(d_mean), Some(d_scales)) = (
+    let Some(donor_z) = (if let (Some(eval_fn), Some(d_mean), Some(d_scales)) = (
         eval_grad.as_deref_mut(),
         chain_means[donor_ref_idx].as_deref(),
         chain_scales[donor_ref_idx].as_deref(),
     ) {
-        local_laplace_log_mass(eval_fn, exhausted, d_mean, d_scales)
+        local_laplace_log_mass(eval_fn, exhausted, d_mean, d_scales, true)
     } else {
         None
+    }) else {
+        return;
     };
 
     let mut flagged = Vec::new();
-    for (idx, lp_surge, diag_vol_drop) in candidates {
-        let confirmed_deficit = if let (Some(donor_z), Some(eval_fn), Some(c_mean), Some(c_scales)) = (
-            donor_laplace_z,
+    for idx in candidates {
+        let confirmed_deficit = if let (Some(eval_fn), Some(c_mean), Some(c_scales)) = (
             eval_grad.as_deref_mut(),
             chain_means[idx].as_deref(),
             chain_scales[idx].as_deref(),
         ) && let Some(cand_z) =
-            local_laplace_log_mass(eval_fn, exhausted, c_mean, c_scales)
+            local_laplace_log_mass(eval_fn, exhausted, c_mean, c_scales, false)
         {
             (donor_z - cand_z) >= COLLAPSED_SINGULARITY_MASS_DEFICIT_NATS
         } else {
-            (diag_vol_drop - lp_surge) >= COLLAPSED_SINGULARITY_MASS_DEFICIT_NATS
+            false
         };
         if confirmed_deficit {
             flagged.push(idx);
@@ -5120,6 +5144,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             warm_deadline,
             parallel,
         );
+        step_cursor = stage3_end;
 
         if budget.is_aborted() {
             return aborted_output(diag);
@@ -5179,7 +5204,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             && !budget.is_aborted()
             && !warm_deadline.is_some_and(|dl| dl.passed())
         {
-            let re_start = s3.max(step_cursor);
+            let re_start = step_cursor;
             let re_end = re_start + 40;
             let re_cfg = base_cfg.clone();
             let allow_re = if uncapped {
@@ -6956,6 +6981,7 @@ mod tests {
                           prec: f64,
                           offset_lp: f64,
                           center_shift: f64,
+                          init_scale_k: f64,
                           clear_adapter: bool| {
             let target = ShiftedIsoTarget {
                 dim: d,
@@ -6965,7 +6991,7 @@ mod tests {
             };
             let metric = LowRankDiagMetric::diagonal(&vec![1.0; d]);
             let mut eval = CascadeTargetEval::new(&target, None, &[]);
-            let mut init = vec![0.1 / prec.sqrt(); d];
+            let mut init = vec![init_scale_k / prec.sqrt(); d];
             init[0] += center_shift;
             let starts: [&[f64]; 1] = [&init];
             let mut st =
@@ -7026,17 +7052,18 @@ mod tests {
 
         // 1. Genuine Heywood singularity neck (`d = 24`, `prec = 1600`, `vol_drop = 88.53` nats,
         //    `lp_surge = +68.53` nats -> exact mass deficit `log Z_bulk - log Z_neck = +20.0` nats
-        //    `>= 10.0`): MUST be rescued (both with exact Laplace `eval_grad` and diagonal fallback).
+        //    `>= 10.0`): MUST be rescued with exact Laplace `eval_grad`, and MUST fail closed when
+        //    exact Laplace is unavailable (`eval_grad = None`).
         let d24 = 24_usize;
         let metric24 = LowRankDiagMetric::diagonal(&vec![1.0; d24]);
         let prec_neck = 1600.0_f64;
         let vol_drop_24 = 0.5 * (d24 as f64) * prec_neck.ln(); // 88.53 nats
         let offset_deficit = vol_drop_24 - 20.0; // log(M_narrow/M_bulk) = -20.0 nats
         let states_heywood = vec![
-            make_chain(d24, 0, 1.0, 0.0, 0.0, false),
-            make_chain(d24, 1, 1.0, 0.0, 0.0, false),
-            make_chain(d24, 2, prec_neck, offset_deficit, 100.0, false),
-            make_chain(d24, 3, 1.0, 0.0, 0.0, false),
+            make_chain(d24, 0, 1.0, 0.0, 0.0, 0.1, false),
+            make_chain(d24, 1, 1.0, 0.0, 0.0, 0.1, false),
+            make_chain(d24, 2, prec_neck, offset_deficit, 100.0, 0.1, false),
+            make_chain(d24, 3, 1.0, 0.0, 0.0, 0.1, false),
         ];
         let mut plan_laplace: Vec<Option<(usize, Vec<f64>)>> = vec![None; 4];
         let mut eval_heywood = make_two_well_eval(prec_neck, offset_deficit);
@@ -7061,12 +7088,12 @@ mod tests {
         let (donor, _) = plan_laplace[2].as_ref().unwrap();
         assert_ne!(*donor, 2, "donor must be a healthy bulk chain");
 
-        // Diagonal fallback (`eval_grad = None`) also rescues genuine 20-nat deficit.
-        let mut plan_diag: Vec<Option<(usize, Vec<f64>)>> = vec![None; 4];
+        // Fallback path (`eval_grad = None`) MUST fail closed (never rely on transient diagonal var_g).
+        let mut plan_no_eval: Vec<Option<(usize, Vec<f64>)>> = vec![None; 4];
         augment_plan_with_collapsed_singularity_rescues(
             &states_heywood,
             &metric24,
-            &mut plan_diag,
+            &mut plan_no_eval,
             true,
             123,
             1,
@@ -7074,8 +7101,8 @@ mod tests {
             &|| false,
         );
         assert!(
-            plan_diag[2].is_some(),
-            "diagonal fallback must rescue genuine 20-nat Heywood mass deficit"
+            plan_no_eval.iter().all(Option::is_none),
+            "missing exact Laplace evaluator must fail closed (0 rescues)"
         );
 
         // 2. Multimodal scout guard (`is_unimodal_scout == false`): must fail closed (0 rescues).
@@ -7095,10 +7122,11 @@ mod tests {
             "multimodal scout targets must never trigger collapsed-singularity rescue"
         );
 
-        // 3. Opus R1 adversarial suite: equal-mass narrow mode (`log(M_narrow/M_bulk) = 0`),
+        // 3. Opus R1/R2 adversarial suite: equal-mass narrow mode (`log(M_narrow/M_bulk) = 0`),
         //    3,000x heavier narrow mode (`+8` at `d = 24`), `e^20` heavier mode (`+20` at `d = 48`),
-        //    and `+145`-nat dominant mode (`+145` at `d = 24`) must NEVER be rescued at Barrier 1/2
-        //    (with exact Laplace OR diagonal fallback) AND must NEVER be rescued at Stage 3 (empty
+        //    and `+145`-nat dominant mode (`+145` at `d = 24`), across near-mode (`k = 0.1`) AND
+        //    off-mode / bulk-scale starts (`k = 20, 40`), must NEVER be rescued at Barrier 1/2
+        //    (with exact Laplace OR fallback `None`) AND must NEVER be rescued at Stage 3 (empty
         //    adapter histories)!
         let opus_cases: [(usize, f64, f64, &str); 4] = [
             (24, 1600.0, 0.0, "equal-mass narrow mode (Delta = 0)"),
@@ -7116,68 +7144,70 @@ mod tests {
             let vol_drop = 0.5 * (d as f64) * narrow_prec.ln();
             let narrow_offset = vol_drop + log_mass_ratio;
 
-            // Barrier 1/2 (full adapter histories):
-            let states_b = vec![
-                make_chain(d, 0, 1.0, 0.0, 0.0, false),
-                make_chain(d, 1, 1.0, 0.0, 0.0, false),
-                make_chain(d, 2, narrow_prec, narrow_offset, 100.0, false),
-                make_chain(d, 3, 1.0, 0.0, 0.0, false),
-            ];
-            let mut eval_case = make_two_well_eval(narrow_prec, narrow_offset);
-            let mut plan_b_laplace: Vec<Option<(usize, Vec<f64>)>> = vec![None; 4];
-            augment_plan_with_collapsed_singularity_rescues(
-                &states_b,
-                &metric,
-                &mut plan_b_laplace,
-                true,
-                123,
-                1,
-                Some(&mut eval_case),
-                &|| false,
-            );
-            assert!(
-                plan_b_laplace.iter().all(Option::is_none),
-                "Barrier 1/2 Laplace must NEVER rescue {label}"
-            );
+            for init_k in [0.1_f64, 20.0, 40.0] {
+                // Barrier 1/2 (full adapter histories):
+                let states_b = vec![
+                    make_chain(d, 0, 1.0, 0.0, 0.0, 0.1, false),
+                    make_chain(d, 1, 1.0, 0.0, 0.0, 0.1, false),
+                    make_chain(d, 2, narrow_prec, narrow_offset, 100.0, init_k, false),
+                    make_chain(d, 3, 1.0, 0.0, 0.0, 0.1, false),
+                ];
+                let mut eval_case = make_two_well_eval(narrow_prec, narrow_offset);
+                let mut plan_b_laplace: Vec<Option<(usize, Vec<f64>)>> = vec![None; 4];
+                augment_plan_with_collapsed_singularity_rescues(
+                    &states_b,
+                    &metric,
+                    &mut plan_b_laplace,
+                    true,
+                    123,
+                    1,
+                    Some(&mut eval_case),
+                    &|| false,
+                );
+                assert!(
+                    plan_b_laplace.iter().all(Option::is_none),
+                    "Barrier 1/2 Laplace must NEVER rescue {label} at init_k={init_k}"
+                );
 
-            let mut plan_b_diag: Vec<Option<(usize, Vec<f64>)>> = vec![None; 4];
-            augment_plan_with_collapsed_singularity_rescues(
-                &states_b,
-                &metric,
-                &mut plan_b_diag,
-                true,
-                123,
-                1,
-                None,
-                &|| false,
-            );
-            assert!(
-                plan_b_diag.iter().all(Option::is_none),
-                "Barrier 1/2 diagonal fallback must NEVER rescue {label}"
-            );
+                let mut plan_b_fallback: Vec<Option<(usize, Vec<f64>)>> = vec![None; 4];
+                augment_plan_with_collapsed_singularity_rescues(
+                    &states_b,
+                    &metric,
+                    &mut plan_b_fallback,
+                    true,
+                    123,
+                    1,
+                    None,
+                    &|| false,
+                );
+                assert!(
+                    plan_b_fallback.iter().all(Option::is_none),
+                    "Barrier 1/2 fallback (eval_grad=None) must NEVER rescue {label} at init_k={init_k}"
+                );
 
-            // Stage 3 (empty adapter histories after `reset_adapter_after_reparam()`):
-            let states_s3 = vec![
-                make_chain(d, 0, 1.0, 0.0, 0.0, true),
-                make_chain(d, 1, 1.0, 0.0, 0.0, true),
-                make_chain(d, 2, narrow_prec, narrow_offset, 100.0, true),
-                make_chain(d, 3, 1.0, 0.0, 0.0, true),
-            ];
-            let mut plan_s3: Vec<Option<(usize, Vec<f64>)>> = vec![None; 4];
-            augment_plan_with_collapsed_singularity_rescues(
-                &states_s3,
-                &metric,
-                &mut plan_s3,
-                true,
-                123,
-                3,
-                Some(&mut eval_case),
-                &|| false,
-            );
-            assert!(
-                plan_s3.iter().all(Option::is_none),
-                "Stage 3 (empty adapter histories) must fail closed on {label}"
-            );
+                // Stage 3 (empty adapter histories after `reset_adapter_after_reparam()`):
+                let states_s3 = vec![
+                    make_chain(d, 0, 1.0, 0.0, 0.0, 0.1, true),
+                    make_chain(d, 1, 1.0, 0.0, 0.0, 0.1, true),
+                    make_chain(d, 2, narrow_prec, narrow_offset, 100.0, init_k, true),
+                    make_chain(d, 3, 1.0, 0.0, 0.0, 0.1, true),
+                ];
+                let mut plan_s3: Vec<Option<(usize, Vec<f64>)>> = vec![None; 4];
+                augment_plan_with_collapsed_singularity_rescues(
+                    &states_s3,
+                    &metric,
+                    &mut plan_s3,
+                    true,
+                    123,
+                    3,
+                    Some(&mut eval_case),
+                    &|| false,
+                );
+                assert!(
+                    plan_s3.iter().all(Option::is_none),
+                    "Stage 3 (empty adapter histories) must fail closed on {label} at init_k={init_k}"
+                );
+            }
         }
     }
 
