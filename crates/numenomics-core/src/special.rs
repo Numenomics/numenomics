@@ -1552,8 +1552,11 @@ pub fn beta_inc(a: f64, b: f64, x: f64, y: f64) -> f64 {
     if y <= 0.0 {
         return 1.0;
     }
-    let log_x = x.ln();
-    let log_y = y.ln();
+    let (log_x, log_y) = if x <= y {
+        (x.ln(), (-x).ln_1p())
+    } else {
+        ((-y).ln_1p(), y.ln())
+    };
     if beta_lower_branch(a, b, x, y) {
         let ln_i = neg_ln_a_beta(a, b) + a * log_x + b * log_y + beta_fraction(a, b, x, y).ln();
         fmin_nan(ln_i.exp(), 1.0)
@@ -2604,24 +2607,24 @@ fn beta_fraction(a: f64, b: f64, x: f64, y: f64) -> f64 {
     let mut f = lentz_nonzero(b0);
     let mut c = f;
     let mut d = 0.0;
-    let x_sq = x * x;
     let mut converged = false;
     for m in 1..MAX_TERMS {
         let fn_ = f64::from(m);
         let k = a + 2.0 * fn_;
         let inv_k = 1.0 / k;
         let inv_kp1 = 1.0 / (k + 1.0);
-        // Overflow-safe ratio form of `a_m = -d_{2m-1} * d_{2m}` (valid up to `1e300`).
+        // Overflow-safe ratio form of `a_m = -d_{2m-1} * d_{2m}` (valid up to `1e300`):
+        // distribute `x` onto each `b`-sized factor rather than squaring `x` so `b^2 * x^2`
+        // never forms `inf * 0 = NaN` for `b >= 1e155`.
         let am = if m == 1 {
             let ap1 = a + 1.0;
-            (((a + b) / ap1) * ((b - 1.0) / (a + 2.0)) / ap1) * x_sq
+            (((a + b) / ap1) * x) * (((b - 1.0) / (a + 2.0)) * x) / ap1
         } else {
             let km1 = k - 1.0;
-            (((a + fn_ - 1.0) / (k - 2.0))
-                * ((a + b + fn_ - 1.0) / km1)
+            ((a + fn_ - 1.0) / (k - 2.0))
+                * (((a + b + fn_ - 1.0) / km1) * x)
                 * (fn_ / km1)
-                * ((b - fn_) * inv_k))
-                * x_sq
+                * ((b - fn_) * inv_k * x)
         };
         // Cancellation-free `1 + d_{2m+1}` using exact `y = 1 - x` and `lam = a * y - b * x`.
         let one_plus_d2mp1 = ((a * inv_k) * (2.0 * fn_ + 1.0)
@@ -2747,7 +2750,6 @@ fn beta_fraction_and_grad(a: f64, b: f64, x: f64, y: f64) -> (f64, f64, f64) {
     let mut d_ln_f_b = b0.db / b0.v;
     let mut c = b0;
     let mut d = BetaDual::c(0.0);
-    let x_sq = x * x;
     let apb = ad.add(bd);
     let mut converged = false;
 
@@ -2758,19 +2760,19 @@ fn beta_fraction_and_grad(a: f64, b: f64, x: f64, y: f64) -> (f64, f64, f64) {
         let inv_k = k.recip();
         let inv_kp1 = k.add(BetaDual::c(1.0)).recip();
         let b_minus_m = bd.sub(fd);
+        // Distribute `x` onto each `b`-sized factor so `b >= 1e155` never forms `inf * 0 = NaN`.
         let am = if m == 1 {
             apb.div(ap1)
-                .mul(b_minus_m.div(ad.add(BetaDual::c(2.0))))
+                .scale(x)
+                .mul(b_minus_m.div(ad.add(BetaDual::c(2.0))).scale(x))
                 .div(ap1)
-                .scale(x_sq)
         } else {
             let km1 = k.sub(BetaDual::c(1.0));
             ad.add(BetaDual::c(fn_ - 1.0))
                 .div(k.sub(BetaDual::c(2.0)))
-                .mul(apb.add(BetaDual::c(fn_ - 1.0)).div(km1))
+                .mul(apb.add(BetaDual::c(fn_ - 1.0)).div(km1).scale(x))
                 .mul(fd.div(km1))
-                .mul(b_minus_m.mul(inv_k))
-                .scale(x_sq)
+                .mul(b_minus_m.mul(inv_k).scale(x))
         };
         let a_plus_m_over_k = ad.add(fd).mul(inv_k);
         let one_plus_d2mp1 = ad
@@ -3728,6 +3730,76 @@ mod student_t_lccdf_tests {
                 (rm_da - da_g).abs() < 1e-6 * da_g.abs().max(1.0),
                 "R5 mirrored da mismatch: {rm_da:e} vs {da_g:e}"
             );
+        }
+    }
+
+    #[test]
+    fn opus_r6_p1_beta_fraction_no_overflow_at_extreme_b() {
+        // Opus R6 P1: for `b >= 1e155` and `x = 1e-2 / b`, `b^2 * x^2` must not form `inf * 0 = NaN`
+        // in `beta_fraction` / `beta_fraction_and_grad`. As `b -> inf` with `z = b * x = 1e-2`,
+        // `I_x(a, b) -> P(a, z)` and `ln(1 - I_x(a, b)) -> ln Q(a, z)` to `O(1 / b)`.
+        let z = 1e-2_f64;
+        for &a in &[0.5_f64, 1.0, 2.0] {
+            let (expected_lp, expected_dlp_da, expected_dlp_dz) = log_gamma_p_and_grad(a, z);
+            let (expected_lq, expected_dlq_da, expected_dlq_dz) = log_gamma_q_and_grad(a, z);
+            let expected_p = expected_lp.exp();
+            for &b in &[1e155_f64, 1e200, 1e300] {
+                let x = z / b;
+                let y = 1.0 - x;
+                let lp = log_inc_beta(a, b, x);
+                let lq = log_inc_beta_comp(a, b, x);
+                let (lqg, da, db, dx) = log_inc_beta_comp_and_grad(a, b, x);
+                let (lpg, p_da, p_db, p_dx) = log_inc_beta_and_grad(a, b, x);
+                let bi = beta_inc(a, b, x, y);
+                let rm = log_inc_beta_ratio(b, a, y, x);
+                let (rmg, rm_db, rm_da, rm_du, rm_dv) = log_inc_beta_ratio_and_grad(b, a, y, x);
+
+                assert!(
+                    lp.is_finite() && (lp - expected_lp).abs() < 1e-12,
+                    "log_inc_beta({a}, {b:e}, {x:e}) = {lp:.15}, expected {expected_lp:.15}"
+                );
+                assert!(
+                    lq.is_finite() && (lq - expected_lq).abs() < 1e-12,
+                    "log_inc_beta_comp({a}, {b:e}, {x:e}) = {lq:.15}, expected {expected_lq:.15}"
+                );
+                assert!(
+                    bi.is_finite() && (bi - expected_p).abs() < 1e-12,
+                    "beta_inc({a}, {b:e}, {x:e}) = {bi:.15}, expected {expected_p:.15}"
+                );
+                assert!((lqg - lq).abs() < 1e-13 && (lpg - lp).abs() < 1e-13);
+                assert!(
+                    da.is_finite()
+                        && db.is_finite()
+                        && dx.is_finite()
+                        && (da - expected_dlq_da).abs() < 1e-11 * expected_dlq_da.abs().max(1.0)
+                        && ((dx / b) - expected_dlq_dz).abs()
+                            < 1e-11 * expected_dlq_dz.abs().max(1.0),
+                    "comp grad ({a}, {b:e}, {x:e}): da={da:e} (exp {expected_dlq_da:e}), dx/b={:e} (exp {expected_dlq_dz:e})",
+                    dx / b
+                );
+                assert!(
+                    p_da.is_finite()
+                        && p_db.is_finite()
+                        && p_dx.is_finite()
+                        && (p_da - expected_dlp_da).abs() < 1e-11 * expected_dlp_da.abs().max(1.0)
+                        && ((p_dx / b) - expected_dlp_dz).abs()
+                            < 1e-11 * expected_dlp_dz.abs().max(1.0),
+                    "direct grad ({a}, {b:e}, {x:e}): da={p_da:e}, dx/b={:e}",
+                    p_dx / b
+                );
+                assert!(
+                    rm.is_finite() && (rm - expected_lq).abs() < 1e-12 && (rmg - rm).abs() < 1e-13,
+                    "mirrored ratio ({a}, {b:e}, {x:e}): rm={rm:.15}, expected {expected_lq:.15}"
+                );
+                assert!(
+                    rm_db.is_finite()
+                        && rm_da.is_finite()
+                        && rm_du.is_finite()
+                        && rm_dv.is_finite()
+                        && (rm_da - expected_dlq_da).abs() < 1e-11 * expected_dlq_da.abs().max(1.0),
+                    "mirrored ratio grad ({a}, {b:e}, {x:e}): rm_da={rm_da:e}, rm_db={rm_db:e}"
+                );
+            }
         }
     }
 }
