@@ -1229,59 +1229,65 @@ model chol_upper[seq D]() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn neg_binomial_zinb_hnb_extreme_phi_over_mu_compiled_ref_parity() {
-    // Regression for P2-3: `phi = 1e200, mu = 1e-200` overflows `phi / mu > f64::MAX`.
-    // Verify CompiledDensity and RefInterpreter both return matching finite log-densities.
+    // Regression for Astra P1 #1 & P1 #2:
+    // 1. At `x = 1, phi = 1e200, mu = 1e-200`, both CompiledDensity and RefInterpreter must
+    //    match the TRUE analytic Poisson-limit log probabilities (no `lgamma(x+phi)-lgamma(phi)`
+    //    cancellation and no `phi/mu` overflow):
+    //      NB2:       ln(1e-200)          = -460.51701859880916
+    //      ZINB:      ln(0.7) + ln(1e-200)= -460.8736935427479
+    //      Hurdle NB: ln(0.7)             = -0.35667494393873245
+    //    Note: `q = [ln(mu), ln(phi)]` has `log_jac = ln(mu) + ln(phi) = 0.0`.
     let reg = ModuleRegistry::new();
+    let mu = 1e-200_f64;
+    let phi = 1e200_f64;
+    let theta = 0.3_f64;
+    let expected_nb = mu.ln();
+    let expected_zinb = (-theta).ln_1p() + mu.ln();
+    let expected_hurdle = (-theta).ln_1p();
+
     let models = [
         (
             "nb2_extreme",
             r"
-model nb2_extreme(y: real, mu_in: real, phi_in: real) {
+model nb2_extreme(y: real) {
     mu: positive ~ flat()
     phi: positive ~ flat()
     observe y ~ neg_binomial_2(mu, phi)
-    potential(mu, phi) += 0.0 * (mu_in + phi_in)
 }
 ",
+            expected_nb,
         ),
         (
             "zinb_extreme",
             r"
-model zinb_extreme(y: real, mu_in: real, phi_in: real) {
+model zinb_extreme(y: real) {
     mu: positive ~ flat()
     phi: positive ~ flat()
     observe y ~ zero_inflated_neg_binomial(0.3, mu, phi)
-    potential(mu, phi) += 0.0 * (mu_in + phi_in)
 }
 ",
+            expected_zinb,
         ),
         (
             "hnb_extreme",
             r"
-model hnb_extreme(y: real, mu_in: real, phi_in: real) {
+model hnb_extreme(y: real) {
     mu: positive ~ flat()
     phi: positive ~ flat()
     observe y ~ hurdle_neg_binomial(0.3, mu, phi)
-    potential(mu, phi) += 0.0 * (mu_in + phi_in)
 }
 ",
+            expected_hurdle,
         ),
     ];
 
-    let mu = 1e-200_f64;
-    let phi = 1e200_f64;
     let q = [mu.ln(), phi.ln()];
-    let bound = BoundData::new()
-        .with_reals("y", vec![1.0])
-        .with_reals("mu_in", vec![mu])
-        .with_reals("phi_in", vec![phi]);
-    let data = DataEnv::new()
-        .with_real("y", 1.0)
-        .with_real("mu_in", mu)
-        .with_real("phi_in", phi);
+    let bound = BoundData::new().with_reals("y", vec![1.0]);
+    let data = DataEnv::new().with_real("y", 1.0);
 
-    for (name, src) in models {
+    for (name, src, expected) in models {
         let m = compile_source(src, &reg, Some(name)).expect("compile");
         let p = ReducedPosterior::bind(
             compile_plan(&m, CompileOptions::default()).expect("plan"),
@@ -1297,12 +1303,74 @@ model hnb_extreme(y: real, mu_in: real, phi_in: real) {
             panic!("{name}: RefInterpreter must be finite at phi=1e200, mu=1e-200");
         };
         assert!(
-            (c_lp - r_lp).abs() <= 1e-9 * (1.0 + r_lp.abs()),
-            "{name}: compiled={c_lp} vs ref={r_lp}"
+            (c_lp - expected).abs() <= 1e-11,
+            "{name}: compiled={c_lp} vs true analytic={expected}"
+        );
+        assert!(
+            (r_lp - expected).abs() <= 1e-11,
+            "{name}: ref={r_lp} vs true analytic={expected}"
         );
         assert!(
             g.iter().all(|v| v.is_finite()),
             "{name}: gradients must remain finite at phi=1e200, mu=1e-200, got {g:?}"
         );
     }
+
+    // 2. Finite-difference gradient + Ref parity at moderate & large `phi` (`phi = 1e12`):
+    //    `(x = 1, mu = 1.5, phi = 1e12)`, `(x = 3, mu = 1.5, phi = 1e12)`, and
+    //    `(x = 1, mu = 1e-6, phi = 1e12)`.
+    for (name, src, _) in models {
+        for &(y_val, mu_val, phi_val) in &[
+            (1.0_f64, 1.5_f64, 1e12_f64),
+            (3.0, 1.5, 1e12),
+            (1.0, 1e-6, 1e12),
+            (2.0, 1.5, 5.0),
+        ] {
+            let b = BoundData::new().with_reals("y", vec![y_val]);
+            let d = DataEnv::new().with_real("y", y_val);
+            assert_compiled_ref_and_ad_parity(
+                src,
+                name,
+                &b,
+                &d,
+                &[vec![mu_val.ln(), phi_val.ln()]],
+                1e-4,
+                1e-6,
+            );
+        }
+    }
+
+    // 3. Astra P1 #2: plain `NegBinomial2` at `x = 0, mu = 1.0, phi = 1e20` MUST evaluate to
+    //    `-1.0` (not `0.0`) with exact AD gradient `-1.0` w.r.t. `mu`!
+    let nb2_zero_src = r"
+model nb2_zero_large_phi(y: real, phi: real) {
+    mu ~ flat()
+    observe y ~ neg_binomial_2(mu, phi)
+}
+";
+    let m_z = compile_source(nb2_zero_src, &reg, Some("nb2_zero_large_phi")).expect("compile");
+    let b_z = BoundData::new()
+        .with_reals("y", vec![0.0])
+        .with_reals("phi", vec![1e20]);
+    let d_z = DataEnv::new().with_real("y", 0.0).with_real("phi", 1e20);
+    let p_z = ReducedPosterior::bind(
+        compile_plan(&m_z, CompileOptions::default()).expect("plan"),
+        &b_z,
+    )
+    .expect("bind");
+    let mut ev_z = p_z.evaluator();
+    let mut g_z = [0.0; 1];
+    let Outcome::Finite(c_z) = ev_z.value_grad(&[1.0], &mut g_z) else {
+        panic!("nb2(0 | 1.0, 1e20) compiled must be finite");
+    };
+    let Outcome::Finite(r_z) = ref_unconstrained_lp(&m_z, &p_z, &d_z, &[1.0]) else {
+        panic!("nb2(0 | 1.0, 1e20) ref must be finite");
+    };
+    assert!((c_z - (-1.0)).abs() < 1e-13, "compiled nb2 zero={c_z}");
+    assert!((r_z - (-1.0)).abs() < 1e-13, "ref nb2 zero={r_z}");
+    assert!(
+        (g_z[0] - (-1.0)).abs() < 1e-13,
+        "compiled nb2 zero grad_mu={} (expected -1.0)",
+        g_z[0]
+    );
 }

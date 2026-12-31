@@ -3,14 +3,14 @@
 use crate::env::{DataEnv, ParamEnv};
 use crate::math::{
     cauchit_inv, check_symmetric_covariance, cholesky_lower, cloglog_inv, dirichlet_logp,
-    dirichlet_multinomial_logp, erfcx_fn, lgamma, lkj_corr_chol_logp, log_add_exp, log_bessel_i0,
-    log_diff_exp, log_mix_with_opts, log_sum_exp, matrix_inverse_ref, multinomial_logit_logp,
-    multinomial_logp, mv_normal_chol_logp, mv_normal_logp, mv_normal_mix_logp, mv_normal_prec_logp,
-    mv_student_t_chol_logp, mv_student_t_logp, mv_student_t_mix_logp, ordered_acat_logp,
-    ordered_cratio_logp, ordered_logistic_logp, ordered_probit_logp, ordered_sratio_logp,
-    phi_approx, qr_thin_ref, scalar_dist_cens_logp, scalar_dist_logp, scalar_dist_trunc_logp,
-    sigmoid, softplus, solve_lower, std_normal_lcdf, symmetric_eigen_jacobi, tan_half_inv,
-    wiener_lccdf_logp,
+    dirichlet_multinomial_logp, erfcx_fn, is_valid_chol_corr_matrix, is_valid_spd_matrix, lgamma,
+    lkj_corr_chol_logp, log_add_exp, log_bessel_i0, log_diff_exp, log_mix_with_opts, log_sum_exp,
+    matrix_inverse_ref, multinomial_logit_logp, multinomial_logp, mv_normal_chol_logp,
+    mv_normal_logp, mv_normal_mix_logp, mv_normal_prec_logp, mv_student_t_chol_logp,
+    mv_student_t_logp, mv_student_t_mix_logp, ordered_acat_logp, ordered_cratio_logp,
+    ordered_logistic_logp, ordered_probit_logp, ordered_sratio_logp, phi_approx, qr_thin_ref,
+    scalar_dist_cens_logp, scalar_dist_logp, scalar_dist_trunc_logp, sigmoid, softplus,
+    solve_lower, std_normal_lcdf, symmetric_eigen_jacobi, tan_half_inv, wiener_lccdf_logp,
 };
 use crate::tensor::{
     Scalar, Tensor, axis_positions, combine_broadcast_dims, combine_broadcast_dims_nary,
@@ -813,20 +813,7 @@ impl<'a> EvalContext<'a> {
                     }
                     let vals = tensor.to_f64_vec(var.span)?;
                     for chunk in vals.chunks_exact(k * k) {
-                        if chunk.iter().any(|v| !v.is_finite()) {
-                            return Err(Outcome::OutsideSupport);
-                        }
-                        for i in 0..k {
-                            for j in (i + 1)..k {
-                                let a = chunk[i * k + j];
-                                let b = chunk[j * k + i];
-                                let scale = 1.0 + a.abs().max(b.abs());
-                                if (a - b).abs() > 1e-6 * scale {
-                                    return Err(Outcome::OutsideSupport);
-                                }
-                            }
-                        }
-                        if cholesky_lower(k, chunk).is_none() {
+                        if !is_valid_spd_matrix(k, chunk) {
                             return Err(Outcome::OutsideSupport);
                         }
                     }
@@ -838,17 +825,8 @@ impl<'a> EvalContext<'a> {
                     }
                     let vals = tensor.to_f64_vec(var.span)?;
                     for chunk in vals.chunks_exact(k * k) {
-                        for (i, row) in chunk.chunks_exact(k).enumerate() {
-                            if row.iter().any(|v| !v.is_finite())
-                                || row[i] <= 0.0
-                                || row[i + 1..].iter().any(|&v| v.abs() > 1e-6)
-                            {
-                                return Err(Outcome::OutsideSupport);
-                            }
-                            let norm_sq: f64 = row.iter().map(|v| v * v).sum();
-                            if !norm_sq.is_finite() || (norm_sq - 1.0).abs() > 1e-6 {
-                                return Err(Outcome::OutsideSupport);
-                            }
+                        if !is_valid_chol_corr_matrix(k, chunk) {
+                            return Err(Outcome::OutsideSupport);
                         }
                     }
                 }

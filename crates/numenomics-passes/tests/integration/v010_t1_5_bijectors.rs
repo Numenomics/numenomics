@@ -1394,3 +1394,66 @@ model m[G, R, C]() {
         .expect("RefInterpreter plated_chol_cov G=0");
     assert_close(compiled_cc, ref_cc, 1e-12, "plated_chol_cov parity");
 }
+
+#[test]
+fn chol_corr_and_spd_boundary_tolerances_agree_between_ref_and_bijectors() {
+    // Astra P1 #3: CholCorr row length `1.00000075` (`|norm - 1| = 7.5e-7 <= 1e-6`,
+    // `|norm^2 - 1| = 1.5e-6 > 1e-6`) must be accepted identically by both `RefInterpreter`
+    // and `VarBijector::CholCorr` (`inverse_transform`), while `1.000002` is rejected by both.
+    let cc_src = r"
+model cc_tol[K]() {
+    L: chol_corr[K] ~ lkj_corr_chol(2.0)
+}
+";
+    let (m_cc, p_cc) = compile_and_bind(cc_src, &BoundData::new().with_dim("K", 2));
+    let data = DataEnv::new().with_dim("K", 2);
+
+    let s_ok = 1.000_000_75_f64;
+    let l_border_ok = vec![1.0, 0.0, 0.6 * s_ok, 0.8 * s_ok];
+    assert!(
+        p_cc.inverse_transform(&l_border_ok).is_ok(),
+        "bijector must accept CholCorr row norm 1.00000075"
+    );
+    assert!(
+        RefInterpreter::new(&m_cc)
+            .eval_log_density(&data, &ParamEnv::new().with_reals("L", l_border_ok))
+            .as_finite()
+            .is_some(),
+        "RefInterpreter must accept CholCorr row norm 1.00000075"
+    );
+
+    let s_bad = 1.000_002_f64;
+    let l_border_bad = vec![1.0, 0.0, 0.6 * s_bad, 0.8 * s_bad];
+    assert!(
+        p_cc.inverse_transform(&l_border_bad).is_err(),
+        "bijector must reject CholCorr row norm 1.000002"
+    );
+    assert_eq!(
+        RefInterpreter::new(&m_cc)
+            .eval_log_density(&data, &ParamEnv::new().with_reals("L", l_border_bad)),
+        numenomics_model::Outcome::OutsideSupport,
+        "RefInterpreter must reject CholCorr row norm 1.000002"
+    );
+
+    // SPD: nearly-symmetric matrix whose symmetrized midpoint is PD (even though the raw
+    // lower triangle alone has pivot < 0) must agree across `RefInterpreter` and `VarBijector::Spd`.
+    let spd_src = r"
+model spd_tol[K]() {
+    S: spd[K] ~ flat()
+    potential(S) += -0.1 * sum(S * S)
+}
+";
+    let (m_spd, p_spd) = compile_and_bind(spd_src, &BoundData::new().with_dim("K", 2));
+    let near_sym_spd = vec![1.0, 0.999_999_5, 1.000_000_4, 1.0];
+    assert!(
+        p_spd.inverse_transform(&near_sym_spd).is_ok(),
+        "bijector must accept nearly-symmetric SPD whose midpoint is PD"
+    );
+    assert!(
+        RefInterpreter::new(&m_spd)
+            .eval_log_density(&data, &ParamEnv::new().with_reals("S", near_sym_spd))
+            .as_finite()
+            .is_some(),
+        "RefInterpreter must accept nearly-symmetric SPD whose midpoint is PD"
+    );
+}

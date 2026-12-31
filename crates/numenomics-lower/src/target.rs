@@ -7,11 +7,11 @@ use numenomics_model::{
     Atom, DimId, DistFamily, DistModifier, Dtype, ExprId, ExprKind, Factor, FactorKind, FaultKind,
     Model, Outcome, Support, VarDecl, expr_uses_plate_index, project_broadcast_flat_index,
 };
-use numenomics_ref::math::cholesky_lower;
+use numenomics_ref::math::{MATRIX_SUPPORT_TOL, is_valid_chol_corr_matrix, is_valid_spd_matrix};
 use numenomics_ref::tensor::{Tensor, compute_strides, unflatten};
 
 /// Tolerance of the equality constraints, as in `numenomics-ref`.
-const CONSTRAINT_TOL: f64 = 1e-6;
+const CONSTRAINT_TOL: f64 = MATRIX_SUPPORT_TOL;
 
 /// Elements of a variable selected by the left side of `~`, as a strided view.
 ///
@@ -392,11 +392,11 @@ pub(crate) fn check_support(
             ),
         });
     }
-    if values.is_empty() {
-        return Ok(());
-    }
     let bounds = var.ty.support.bound_exprs();
     if !bounds.is_empty() {
+        if values.is_empty() {
+            return Ok(());
+        }
         let shape = var_shape(&var.ty.dims, env.dim_sizes());
         let strides = compute_strides(&shape);
         let prepared = PreparedSupportBounds::prepare(env, &var.ty.support)?;
@@ -416,15 +416,18 @@ pub(crate) fn check_support(
         if m == 0 || n == 0 || n > m {
             return Err(Outcome::OutsideSupport);
         }
-        let near = |x: f64, y: f64| (x - y).abs() <= CONSTRAINT_TOL;
+        if values.is_empty() {
+            return Ok(());
+        }
+        let near = |x: f64, y: f64| x.is_finite() && (x - y).abs() <= CONSTRAINT_TOL;
         let ok = values.chunks_exact(m * n).all(|mat| {
             (0..m).all(|i| {
                 (0..n).all(|j| {
                     let v = mat[i * n + j];
                     match i.cmp(&j) {
                         std::cmp::Ordering::Less => near(v, 0.0),
-                        std::cmp::Ordering::Equal => v > 0.0,
-                        std::cmp::Ordering::Greater => true,
+                        std::cmp::Ordering::Equal => v.is_finite() && v > 0.0,
+                        std::cmp::Ordering::Greater => v.is_finite(),
                     }
                 })
             })
@@ -447,8 +450,17 @@ pub(crate) fn check_support(
         _ => return Ok(()),
     };
     let k = env.dim_sizes()[&dim];
+    if matches!(var.ty.support, Support::ZeroSum(_)) && k == 0 {
+        return Ok(());
+    }
+    if matches!(var.ty.support, Support::Finite(_)) && values.is_empty() {
+        return Ok(());
+    }
     if k == 0 {
         return Err(Outcome::OutsideSupport);
+    }
+    if values.is_empty() {
+        return Ok(());
     }
     let mut events = values.chunks(k.pow(axes));
     if events.all(|event| is_inside(&var.ty.support, k, event)) {
@@ -470,15 +482,8 @@ fn is_inside(support: &Support, k: usize, x: &[f64]) -> bool {
         Support::Simplex(_) => x.iter().all(|&v| v > 0.0) && near(x.iter().sum(), 1.0),
         Support::ZeroSum(_) => near(x.iter().sum(), 0.0),
         Support::UnitVector(_) => near(sum_of_squares(x), 1.0),
-        Support::CholCorr(_) => x.chunks(k).enumerate().all(|(i, row)| {
-            row[i] > 0.0
-                && row[i + 1..].iter().all(|&v| near(v, 0.0))
-                && near(sum_of_squares(row), 1.0)
-        }),
-        Support::Spd(_) => {
-            (0..x.len()).all(|i| near(x[i], x[(i % k) * k + i / k]))
-                && cholesky_lower(k, x).is_some()
-        }
+        Support::CholCorr(_) => is_valid_chol_corr_matrix(k, x),
+        Support::Spd(_) => is_valid_spd_matrix(k, x),
         Support::Finite(_) => {
             #[allow(clippy::cast_precision_loss)]
             let states = k as f64;
@@ -669,6 +674,133 @@ mod tests {
                 (499.5, f64::INFINITY),
                 (999.5, f64::INFINITY)
             ]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn check_support_validates_zero_event_dims_and_shared_matrix_tolerances() {
+        type SupportCtor = fn(DimId) -> Support;
+        let s = SourceSpan::SYNTHETIC;
+        let check_var =
+            |dims_spec: &[usize], make_support: &dyn Fn(&[DimId]) -> Support, vals: &[f64]| {
+                let mut m = Model::new("empty_dim_target", None, s);
+                let mut dim_ids = Vec::new();
+                let mut dim_sizes = BTreeMap::new();
+                for (idx, &len) in dims_spec.iter().enumerate() {
+                    let d = m.add_dim(
+                        format!("D{idx}"),
+                        Size::Dynamic(format!("D{idx}")),
+                        DimKind::Set,
+                        s,
+                    );
+                    dim_ids.push(d);
+                    dim_sizes.insert(d, len);
+                }
+                let support = make_support(&dim_ids);
+                let var_dims = match support {
+                    Support::CholCorr(d) | Support::Spd(d) => {
+                        let mut v = dim_ids[..dim_ids.len() - 1].to_vec();
+                        v.push(d);
+                        v.push(d);
+                        v
+                    }
+                    _ => dim_ids.clone(),
+                };
+                let vid = m.add_var(
+                    "x",
+                    VarKind::Param,
+                    Ty {
+                        dtype: Dtype::Real,
+                        dims: var_dims,
+                        support,
+                        stage: Stage::Param,
+                    },
+                    None,
+                    s,
+                );
+                let decl = m.var(vid).expect("var").clone();
+                let mut env = EffectEnv::new(&m, dim_sizes, BTreeMap::new());
+                check_support(&mut env, &decl, vals)
+            };
+
+        // 1. Required non-zero event dims must be rejected even when `values` is empty.
+        let reject_zero: &[(&str, SupportCtor)] = &[
+            ("ordered", Support::Ordered),
+            ("positive_ordered", Support::PositiveOrdered),
+            ("simplex", Support::Simplex),
+            ("unit_vector", Support::UnitVector),
+            ("spd", Support::Spd),
+            ("chol_corr", Support::CholCorr),
+        ];
+        for &(label, ctor) in reject_zero {
+            let res = check_var(&[0], &|ds| ctor(ds[0]), &[]);
+            assert_eq!(
+                res,
+                Err(Outcome::OutsideSupport),
+                "target::check_support must reject {label}(0), got {res:?}"
+            );
+            // Empty leading plate `G = 0, K = 3` MUST be accepted.
+            let plated_ok = check_var(&[0, 3], &|ds| ctor(ds[1]), &[]);
+            assert_eq!(
+                plated_ok,
+                Ok(()),
+                "target::check_support must accept plated {label} with G=0, K=3"
+            );
+        }
+
+        // `CholCov(0, 0)` and invalid `CholCov(2, 3)` (even under `G = 0`) must be rejected;
+        // plated `CholCov(3, 2)` under `G = 0` must be accepted.
+        assert_eq!(
+            check_var(&[0, 0], &|ds| Support::CholCov(ds[0], ds[1]), &[]),
+            Err(Outcome::OutsideSupport)
+        );
+        assert_eq!(
+            check_var(&[0, 2, 3], &|ds| Support::CholCov(ds[1], ds[2]), &[]),
+            Err(Outcome::OutsideSupport)
+        );
+        assert_eq!(
+            check_var(&[0, 3, 2], &|ds| Support::CholCov(ds[1], ds[2]), &[]),
+            Ok(())
+        );
+
+        // `ZeroSum(0)` and plated `ZeroSum` with `G = 0, K = 3` must both be accepted.
+        assert_eq!(check_var(&[0], &|ds| Support::ZeroSum(ds[0]), &[]), Ok(()));
+        assert_eq!(
+            check_var(&[0, 3], &|ds| Support::ZeroSum(ds[1]), &[]),
+            Ok(())
+        );
+
+        // 2. Shared `CholCorr` & `Spd` boundary tolerances match `eval.rs` and `bijectors.rs`.
+        let s_ok = 1.000_000_75_f64;
+        assert_eq!(
+            check_var(
+                &[2],
+                &|ds| Support::CholCorr(ds[0]),
+                &[1.0, 0.0, 0.6 * s_ok, 0.8 * s_ok]
+            ),
+            Ok(())
+        );
+        let s_bad = 1.000_002_f64;
+        assert_eq!(
+            check_var(
+                &[2],
+                &|ds| Support::CholCorr(ds[0]),
+                &[1.0, 0.0, 0.6 * s_bad, 0.8 * s_bad]
+            ),
+            Err(Outcome::OutsideSupport)
+        );
+        assert_eq!(
+            check_var(
+                &[2],
+                &|ds| Support::Spd(ds[0]),
+                &[1.0, 0.999_999_5, 1.000_000_4, 1.0]
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_var(&[2], &|ds| Support::Spd(ds[0]), &[2e8, 1e8 + 5.0, 1e8, 2e8]),
+            Ok(())
         );
     }
 }

@@ -1376,11 +1376,11 @@ fn chol_corr_inverse(dim: usize, mat: &[f64], u_out: &mut [f64]) -> Result<(), S
     if dim == 0 {
         return Err("CholCorr requires dim >= 1".into());
     }
-    if (mat[0] - 1.0).abs() > 1e-6 {
+    if !mat[0].is_finite() || (mat[0] - 1.0).abs() > 1e-6 {
         return Err(format!("CholCorr inverse: L[0,0]={} != 1.0", mat[0]));
     }
     for (col, &entry) in mat.iter().enumerate().take(dim).skip(1) {
-        if entry.abs() > 1e-6 {
+        if !entry.is_finite() || entry.abs() > 1e-6 {
             return Err(format!(
                 "CholCorr inverse: non-zero upper-triangular entry at (0, {col})"
             ));
@@ -1395,7 +1395,8 @@ fn chol_corr_inverse(dim: usize, mat: &[f64], u_out: &mut [f64]) -> Result<(), S
             ));
         }
         for col in (row + 1)..dim {
-            if mat[row * dim + col].abs() > 1e-6 {
+            let v = mat[row * dim + col];
+            if !v.is_finite() || v.abs() > 1e-6 {
                 return Err(format!(
                     "CholCorr inverse: non-zero upper-triangular entry at ({row}, {col})"
                 ));

@@ -10012,20 +10012,30 @@ impl<'a> LowerCtx<'a> {
                     - (x.clone() + Expr::c(1.0)).apply(UnOp::Lgamma);
                 self.cond_or(BranchCmp::Le, x, Expr::c(0.0), zero_lp, pos_lp)
             }
+            DistFamily::NegBinomial2 => {
+                if let Some(yv) = x.as_const()
+                    && (!yv.is_finite() || yv < 0.0 || yv.fract() != 0.0)
+                {
+                    return Err(format!(
+                        "neg_binomial_2 observation must be a non-negative integer, got {yv}"
+                    ));
+                }
+                let (mu, phi) = (args[0].clone(), args[1].clone());
+                let log_p0 = self.lower_nb2_log_p0(mu.clone(), phi.clone())?;
+                self.lower_nb2_log_pmf_with_log_p0(x, mu, phi, log_p0)
+            }
             DistFamily::ZeroInflatedNegBinomial => {
                 let (theta, mu, phi) = (args[0].clone(), args[1].clone(), args[2].clone());
                 let log_1m_theta = self.builder.bind(&(-theta.clone()).apply(UnOp::Ln1p))?;
                 let log_p0 = self.lower_nb2_log_p0(mu.clone(), phi.clone())?;
-                let log1p_phi_over_mu = self.lower_log1p_ratio(phi.clone(), mu)?;
                 let zero_lp = theta
                     .ln()
                     .log_add_exp(log_1m_theta.clone() + log_p0.clone());
-                let pos_lp = ((x.clone() + phi.clone()).apply(UnOp::Lgamma)
-                    - phi.apply(UnOp::Lgamma))
-                    - (x.clone() + Expr::c(1.0)).apply(UnOp::Lgamma)
-                    + log_1m_theta
-                    - x.clone() * log1p_phi_over_mu
-                    + log_p0;
+                if x.as_const().is_some_and(|xv| xv <= 0.0) {
+                    return Ok(zero_lp);
+                }
+                let nb2_lp = self.lower_nb2_log_pmf_with_log_p0(x.clone(), mu, phi, log_p0)?;
+                let pos_lp = log_1m_theta + nb2_lp;
                 self.cond_or(BranchCmp::Le, x, Expr::c(0.0), zero_lp, pos_lp)
             }
             DistFamily::HurdlePoisson => {
@@ -10041,16 +10051,13 @@ impl<'a> LowerCtx<'a> {
             DistFamily::HurdleNegBinomial => {
                 let (theta, mu, phi) = (args[0].clone(), args[1].clone(), args[2].clone());
                 let zero_lp = theta.clone().ln();
+                if x.as_const().is_some_and(|xv| xv <= 0.0) {
+                    return Ok(zero_lp);
+                }
                 let log_p0 = self.lower_nb2_log_p0(mu.clone(), phi.clone())?;
-                let log1p_phi_over_mu = self.lower_log1p_ratio(phi.clone(), mu)?;
                 let log_1m_p0 = Expr::c(0.0).log_diff_exp(log_p0.clone());
-                let pos_lp = ((x.clone() + phi.clone()).apply(UnOp::Lgamma)
-                    - phi.apply(UnOp::Lgamma))
-                    - (x.clone() + Expr::c(1.0)).apply(UnOp::Lgamma)
-                    + (-theta).apply(UnOp::Ln1p)
-                    - x.clone() * log1p_phi_over_mu
-                    + log_p0
-                    - log_1m_p0;
+                let nb2_lp = self.lower_nb2_log_pmf_with_log_p0(x.clone(), mu, phi, log_p0)?;
+                let pos_lp = (-theta).apply(UnOp::Ln1p) + (nb2_lp - log_1m_p0);
                 self.cond_or(BranchCmp::Le, x, Expr::c(0.0), zero_lp, pos_lp)
             }
             _ => scalar_dist_expr(family, x, args, unit_u),
@@ -10065,11 +10072,69 @@ impl<'a> LowerCtx<'a> {
         self.cond_or(BranchCmp::Gt, num, den, gt_branch, le_branch)
     }
 
+    /// Overflow- and cancellation-free `ln(mu * phi / (mu + phi))` for `mu > 0, phi > 0`.
+    fn lower_log_harmonic_sum(&mut self, mu: Expr, phi: Expr) -> Result<Expr, String> {
+        let gt_branch = phi.clone().ln() - (phi.clone() / mu.clone()).apply(UnOp::Ln1p);
+        let le_branch = mu.clone().ln() - (mu.clone() / phi.clone()).apply(UnOp::Ln1p);
+        self.cond_or(BranchCmp::Gt, mu, phi, gt_branch, le_branch)
+    }
+
     /// Overflow- and underflow-safe `log P(Y = 0) = -phi * ln(1 + mu / phi)` for `NegBinomial2`.
     fn lower_nb2_log_p0(&mut self, mu: Expr, phi: Expr) -> Result<Expr, String> {
         let general = self.lower_log1p_ratio(mu.clone(), phi.clone())?;
         let threshold = self.builder.bind(&(Expr::c(1e-16) * phi.clone()))?;
         self.cond_or(BranchCmp::Le, mu.clone(), threshold, -mu, -phi * general)
+    }
+
+    /// Asymptotic rising-factorial residual `lgamma(x + phi) - lgamma(phi) - x * ln(phi)`
+    /// for `phi > 1e5 * max(x, 1)` (3-term expansion, `< 1e-15` error, zero `phi^2` overflow).
+    fn nb2_rising_factorial_asym(x: &Expr, phi: &Expr) -> Expr {
+        let a = (x.clone() - Expr::c(1.0)) / phi.clone();
+        let t1 = Expr::c(0.5) * x.clone() * a.clone();
+        let x_over_phi = x.clone() / phi.clone();
+        let c2 = (Expr::c(2.0) * x_over_phi.clone() - Expr::c(1.0) / phi.clone()) / Expr::c(6.0);
+        let c3 = x_over_phi * (a / Expr::c(6.0));
+        t1 * (Expr::c(1.0) - c2 + c3)
+    }
+
+    /// Overflow- and cancellation-free `NegBinomial2` log-PMF given precomputed `log_p0`.
+    fn lower_nb2_log_pmf_with_log_p0(
+        &mut self,
+        x: Expr,
+        mu: Expr,
+        phi: Expr,
+        log_p0: Expr,
+    ) -> Result<Expr, String> {
+        if let Some(xv) = x.as_const()
+            && xv == 0.0
+        {
+            return Ok(log_p0);
+        }
+        let neg_lgamma_xp1 = if let Some(xv) = x.as_const() {
+            Expr::c(-lgamma(xv + 1.0))
+        } else {
+            -(x.clone() + Expr::c(1.0)).apply(UnOp::Lgamma)
+        };
+        let log_harm = self.lower_log_harmonic_sum(mu.clone(), phi.clone())?;
+        let log1p_phi_over_mu = self.lower_log1p_ratio(phi.clone(), mu)?;
+        let rising_asym = if x.as_const().is_some_and(|xv| xv <= 1.0) {
+            Expr::c(0.0)
+        } else {
+            Self::nb2_rising_factorial_asym(&x, &phi)
+        };
+        let large_phi_lp =
+            rising_asym + neg_lgamma_xp1.clone() + x.clone() * log_harm + log_p0.clone();
+        let small_phi_lp = ((x.clone() + phi.clone()).apply(UnOp::Lgamma)
+            - phi.clone().apply(UnOp::Lgamma))
+            + neg_lgamma_xp1
+            - x.clone() * log1p_phi_over_mu
+            + log_p0;
+        let threshold = if let Some(xv) = x.as_const() {
+            Expr::c(1e5 * xv.max(1.0))
+        } else {
+            Expr::c(1e5) * x.fmax(Expr::c(1.0))
+        };
+        self.cond_or(BranchCmp::Gt, phi, threshold, large_phi_lp, small_phi_lp)
     }
 
     /// Navarro-Fuss (2009) small-time / large-time series for `ln f_0(t_star | w)`
