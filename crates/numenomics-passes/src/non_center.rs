@@ -500,7 +500,10 @@ pub fn estimate_partial_centering_alphas(
         };
         if !matches!(
             family,
-            DistFamily::Normal | DistFamily::BernoulliLogit | DistFamily::PoissonLog
+            DistFamily::Normal
+                | DistFamily::StudentT
+                | DistFamily::BernoulliLogit
+                | DistFamily::PoissonLog
         ) {
             continue;
         }
@@ -513,9 +516,14 @@ pub fn estimate_partial_centering_alphas(
         let obs_var_id = extract_simple_plate_gather_var(pre, *value, obs_plate)?;
         let obs_var_name = &pre.data_vars.iter().find(|v| v.id == obs_var_id)?.name;
 
-        // Check if linear predictor `args[0]` references `var_id[g]` or `var_id[idx[i]]`.
+        // Check if linear predictor (`args[1]` for StudentT, `args[0]` otherwise) references
+        // `var_id[g]` or `var_id[idx[i]]`.
+        let loc_arg_idx = usize::from(*family == DistFamily::StudentT);
+        let Some(&loc_arg) = args.get(loc_arg_idx) else {
+            continue;
+        };
         let Some(group_idx) = extract_group_indices_for_var(
-            pre, args[0], var_id, plate_dim, obs_plate, obs_len, g_len, data,
+            pre, loc_arg, var_id, plate_dim, obs_plate, obs_len, g_len, data,
         ) else {
             continue;
         };
@@ -532,9 +540,14 @@ pub fn estimate_partial_centering_alphas(
         }
 
         match family {
-            DistFamily::Normal => {
+            DistFamily::Normal | DistFamily::StudentT => {
                 // Try known per-observation scales `se[i]`; otherwise estimate within-group variance.
-                let known_se = args.get(1).and_then(|&sd_expr| {
+                let sd_arg_idx = if *family == DistFamily::StudentT {
+                    2
+                } else {
+                    1
+                };
+                let known_se = args.get(sd_arg_idx).and_then(|&sd_expr| {
                     extract_known_obs_scales(pre, sd_expr, obs_plate, obs_len, data)
                 });
 

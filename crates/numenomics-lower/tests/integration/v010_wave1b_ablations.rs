@@ -15,8 +15,7 @@
 use numenomics_lower::{SampleConfig, SampleOutput, audit_plan, sample_posterior};
 use numenomics_model::Model;
 use numenomics_passes::{
-    BoundData, CompileOptions, ReducedPosterior, compile_black_box, compile_plan,
-    compile_plan_with_data,
+    BoundData, CompileOptions, ReducedPosterior, compile_plan, compile_plan_with_data,
 };
 use numenomics_syntax::{ModuleRegistry, compile_source};
 use std::f64::consts::PI;
@@ -249,8 +248,13 @@ model weak_hier_intercept[G, N](group: index[G][N], y: real[N]) {
         .with_indices("group", &group)
         .with_reals("y", y);
 
-    let hc_plan = compile_plan(&h_model, CompileOptions::default()).expect("hc plan");
+    let hc_plan =
+        compile_plan_with_data(&h_model, CompileOptions::default(), &h_bound).expect("hc plan");
     assert_eq!(hc_plan.helmert_collapses.len(), 1);
+    assert!(
+        !hc_plan.helmert_collapses[0].non_centered_zs,
+        "data-informed Helmert on strong-data obs_sd=0.1 should pick centered u_zs"
+    );
     let hc_report = audit_plan(&hc_plan, &h_bound).expect("Helmert audit_plan");
     assert!(
         hc_report.passed && hc_report.max_diff < 1e-11,
@@ -264,8 +268,15 @@ model weak_hier_intercept[G, N](group: index[G][N], y: real[N]) {
     );
 
     let hc_post = ReducedPosterior::bind(hc_plan, &h_bound).expect("bind hc");
-    let h_base_post =
-        ReducedPosterior::bind(compile_black_box(&h_model).expect("bb"), &h_bound).expect("bb");
+    // Compare against the PRE-PR DEFAULT `compile_plan` (non-centering ON, Helmert OFF)!
+    let pre_pr_opts = CompileOptions::default()
+        .with_helmert_collapse(false)
+        .with_partial_centering(false);
+    let h_base_post = ReducedPosterior::bind(
+        compile_plan(&h_model, pre_pr_opts).expect("pre-pr"),
+        &h_bound,
+    )
+    .expect("pre-pr bind");
 
     let mut hc_es_vals = Vec::new();
     let mut hb_es_vals = Vec::new();
@@ -372,8 +383,12 @@ model hetero_hier[G, N](group: index[G][N], y: int[N]) {
     );
     let alphas = pc_plan.partial_centerings[0].alphas.clone();
     let pc_post = ReducedPosterior::bind(pc_plan, &pc_bound).expect("bind pc");
-    let pc_base_post =
-        ReducedPosterior::bind(compile_black_box(&pc_model).expect("bb"), &pc_bound).expect("bb");
+    // Compare against the PRE-PR DEFAULT `compile_plan` (binary alpha=1 non-centering)!
+    let pc_base_post = ReducedPosterior::bind(
+        compile_plan(&pc_model, pre_pr_opts).expect("pre-pr"),
+        &pc_bound,
+    )
+    .expect("pre-pr bind");
 
     let mut pc_es_vals = Vec::new();
     let mut pb_es_vals = Vec::new();
@@ -424,11 +439,116 @@ model hetero_hier[G, N](group: index[G][N], y: int[N]) {
     eprintln!(
         "[ABLATION 2B: Data-Informed Partial Centering (G={g_count}, alphas={alphas:.2?}, 5 seeds)]\n  \
          audit: max_diff={:.2e}, grad_max_diff={:.2e}\n  \
-         baseline (centered): min_ESS={mean_pb_ess:.1}, ESS/s={mean_pb_es:.1}, divs={pb_divs}\n  \
-         PartialCenter      : min_ESS={mean_pc_ess:.1}, ESS/s={mean_pc_es:.1}, divs={pc_divs}, speedup={:.2}x, max_z_diff={max_pc_z:.3}",
+         pre-PR default (alpha=1 NC): min_ESS={mean_pb_ess:.1}, ESS/s={mean_pb_es:.1}, divs={pb_divs}\n  \
+         PartialCenter              : min_ESS={mean_pc_ess:.1}, ESS/s={mean_pc_es:.1}, divs={pc_divs}, speedup={:.2}x, max_z_diff={max_pc_z:.3}",
         pc_report.max_diff,
         pc_report.grad_max_diff,
         mean_pc_es / mean_pb_es.max(1e-6),
+    );
+
+    // 2C. [P1 #4 regression guard] 20 groups x 3 obs sparse Bernoulli: default Helmert (with
+    // non-centered u_zs) MUST NOT regress vs pre-PR default non-centering!
+    let sparse_src = r#"
+module ablation.sparse_bernoulli
+
+model sparse_hier[G, N](group: index[G][N], y: int[N]) {
+    mu: real ~ normal(0.0, 5.0)
+    sigma: positive ~ half_normal(1.5)
+    plate g in G {
+        u[g]: real ~ normal(0.0, sigma)
+    }
+    plate i in N {
+        observe y[i] ~ bernoulli_logit(mu + u[group[i]])
+    }
+}
+"#;
+    let sp_model = parse_model(sparse_src, "sparse_hier");
+    let sp_g = 20usize;
+    let mut sp_group = Vec::new();
+    let mut sp_y = Vec::new();
+    for g in 0..sp_g {
+        for k in 0..3 {
+            sp_group.push(g);
+            sp_y.push(i64::from((g + k) % 3 == 0));
+        }
+    }
+    let sp_bound = BoundData::new()
+        .with_dim("G", sp_g)
+        .with_dim("N", sp_y.len())
+        .with_indices("group", &sp_group)
+        .with_ints("y", sp_y);
+    let sp_hc_plan = compile_plan(&sp_model, CompileOptions::default()).expect("sp hc");
+    assert_eq!(sp_hc_plan.helmert_collapses.len(), 1);
+    assert!(sp_hc_plan.helmert_collapses[0].non_centered_zs);
+    let sp_audit = audit_plan(&sp_hc_plan, &sp_bound).expect("sparse Helmert audit");
+    assert!(sp_audit.passed && sp_audit.max_diff < 1e-11);
+    let sp_hc_post = ReducedPosterior::bind(sp_hc_plan, &sp_bound).expect("bind sp hc");
+    let sp_pre_post = ReducedPosterior::bind(
+        compile_plan(&sp_model, pre_pr_opts).expect("sp pre"),
+        &sp_bound,
+    )
+    .expect("bind sp pre");
+    let mut sp_hc_ms = 0.0_f64;
+    let mut sp_pre_ms = 0.0_f64;
+    let mut sp_hc_es = Vec::new();
+    let mut sp_pre_es = Vec::new();
+    let mut sp_hc_divs = 0usize;
+    let mut sp_pre_divs = 0usize;
+    let mut sp_max_z = 0.0_f64;
+    for &seed in &SEEDS {
+        let cfg = SampleConfig {
+            n_chains: 2,
+            n_warmup: 300,
+            n_draws: 400,
+            seed,
+        };
+        let o_hc = sample_posterior(&sp_hc_post, &cfg, "sp_hc").expect("sample sp_hc");
+        let o_pre = sample_posterior(&sp_pre_post, &cfg, "sp_pre").expect("sample sp_pre");
+        sp_hc_ms += o_hc.sample_ms as f64;
+        sp_pre_ms += o_pre.sample_ms as f64;
+        let (_, es_h) = min_ess_and_ess_per_s(&o_hc, &["mu", "sigma", "u"]);
+        let (_, es_p) = min_ess_and_ess_per_s(&o_pre, &["mu", "sigma", "u"]);
+        sp_hc_es.push(es_h);
+        sp_pre_es.push(es_p);
+        sp_hc_divs += o_hc.divergences;
+        sp_pre_divs += o_pre.divergences;
+        for pname in ["mu", "sigma"] {
+            let hs = summary_by_name(&o_hc, pname);
+            let ps = summary_by_name(&o_pre, pname);
+            let z = (hs.mean - ps.mean).abs() / hs.sd.max(ps.sd).max(0.2);
+            sp_max_z = sp_max_z.max(z);
+            assert!(z < 0.55, "sparse 20x3 `{pname}` parity failed: z={z:.3}");
+        }
+    }
+    let m_sp_hc = sp_hc_es.iter().sum::<f64>() / (SEEDS.len() as f64);
+    let m_sp_pre = sp_pre_es.iter().sum::<f64>() / (SEEDS.len() as f64);
+    eprintln!(
+        "[ABLATION 2C: Sparse 20x3 Bernoulli (P1 #4 guard, 5 seeds)]\n  \
+         audit: max_diff={:.2e}, grad_max_diff={:.2e}\n  \
+         pre-PR default (NC): ESS/s={m_sp_pre:.1}, total_ms={sp_pre_ms:.0}, divs={sp_pre_divs}\n  \
+         Helmert (NC u_zs)  : ESS/s={m_sp_hc:.1}, total_ms={sp_hc_ms:.0}, divs={sp_hc_divs}, speedup={:.2}x, max_z_diff={sp_max_z:.3}",
+        sp_audit.max_diff,
+        sp_audit.grad_max_diff,
+        m_sp_hc / m_sp_pre.max(1e-6),
+    );
+    // Must not suffer the centered-funnel 15x wall-time blowup!
+    assert!(
+        sp_hc_ms < 2.0 * sp_pre_ms.max(50.0),
+        "Helmert sparse 20x3 regressed wall time: hc={sp_hc_ms:.0}ms vs pre-PR={sp_pre_ms:.0}ms"
+    );
+
+    // 2D. [P1 #2 audit] Verify `audit_plan` succeeds on dynamic G=1 Helmert!
+    let g1_bound = BoundData::new()
+        .with_dim("G", 1)
+        .with_dim("N", 4)
+        .with_indices("group", &[0, 0, 0, 0])
+        .with_ints("y", vec![1, 0, 1, 1]);
+    let g1_plan = compile_plan(&sp_model, CompileOptions::default()).expect("g1 plan");
+    let g1_audit = audit_plan(&g1_plan, &g1_bound).expect("G=1 Helmert audit_plan");
+    assert!(
+        g1_audit.passed && g1_audit.max_diff < 1e-11,
+        "G=1 Helmert audit failed: max_diff={:.3e}",
+        g1_audit.max_diff
     );
 }
 

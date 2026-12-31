@@ -71,15 +71,21 @@ fn central_fd_grad(post: &ReducedPosterior, q: &[f64], eps: f64) -> Vec<f64> {
 
 fn make_correlated_design(n: usize, p: usize, rho: f64) -> Vec<f64> {
     let mut x = vec![0.0_f64; n * p];
+    let scale = (1.0 - rho * rho).sqrt();
+    let mut rng_state = 0x5EED_CAFE_1234_5678_u64;
+    let mut next_unit = || {
+        rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) * 2.0 - 1.0
+    };
     for i in 0..n {
-        #[allow(clippy::cast_precision_loss)]
         let t = (i as f64 + 0.5) / (n as f64);
         let base = (2.0 * PI * t).sin() + 0.4 * (5.0 * t).cos();
         for j in 0..p {
-            #[allow(clippy::cast_precision_loss)]
-            let jitter = ((i * 7 + j * 13 + 3) as f64 * 0.73).sin()
-                + 0.5 * ((i * 11 + j * 5) as f64 * 0.41).cos();
-            let scale = (1.0 - rho * rho).sqrt();
+            let jitter = next_unit() + next_unit() + next_unit();
             x[i * p + j] = if j == 0 {
                 base
             } else {
@@ -397,7 +403,10 @@ model hier_intercept[G, N](group: index[G][N], y: int[N]) {
     assert_eq!(hc_post.layout().total_dim, 2 + g_count - 1);
 
     // Exact joint-vs-marginal+conditional log-density identity across multiple probes:
-    //   log p_bb(mu, log_sigma, u) + 0.5 * ln(G) == log p_hc(mu_eff, log_sigma, v) + log N(m | mean_m, sd_m)
+    // Because `sigma` is a random Param, Helmert non-centers `u_zs` (`non_centered_zs = true`):
+    //   log p_bb(mu, log_sigma, u) + 0.5 * ln(G) + (G - 1) * ln(sigma)
+    //     == log p_hc(mu_eff, log_sigma, z_v) + log N(m | mean_m, sd_m)
+    assert!(hc_post.plan().helmert_collapses[0].non_centered_zs);
     let half_ln_2pi = 0.5 * (2.0 * PI).ln();
     for probe_idx in 0..5 {
         #[allow(clippy::cast_precision_loss)]
@@ -445,7 +454,7 @@ model hier_intercept[G, N](group: index[G][N], y: int[N]) {
         let (lp_bb, _) = eval_val_grad(&bb_post, &q_bb);
 
         #[allow(clippy::cast_precision_loss)]
-        let lhs = lp_bb + 0.5 * (g_count as f64).ln();
+        let lhs = lp_bb + 0.5 * (g_count as f64).ln() + ((g_count - 1) as f64) * log_sigma;
         let rhs = lp_hc + lp_cond_m;
         assert!(
             (lhs - rhs).abs() < 1e-11,
@@ -466,6 +475,46 @@ model hier_intercept[G, N](group: index[G][N], y: int[N]) {
             );
         }
     }
+
+    // Also verify centered Helmert (`non_centered_zs = false`) when `sigma` is a constant!
+    let const_sig_src = r#"
+module test.helmert_const_sigma
+
+model hier_const_sig[G, N](group: index[G][N], y: int[N]) {
+    mu: real ~ normal(0.5, 4.0)
+    plate g in G {
+        u[g]: real ~ normal(0.0, 1.25)
+    }
+    plate i in N {
+        observe y[i] ~ bernoulli_logit(mu + u[group[i]])
+    }
+}
+"#;
+    let c_model = parse_model(const_sig_src, "hier_const_sig");
+    let c_plan = compile_plan(&c_model, CompileOptions::default()).expect("const sig hc");
+    assert_eq!(c_plan.helmert_collapses.len(), 1);
+    assert!(!c_plan.helmert_collapses[0].non_centered_zs);
+    c_plan.replay_certificates().expect("const sig cert replay");
+    let c_hc_post = ReducedPosterior::bind(c_plan, &bound).expect("bind const sig hc");
+    let c_bb_post = ReducedPosterior::bind(
+        numenomics_passes::compile_black_box(&c_model).expect("c bb"),
+        &bound,
+    )
+    .expect("bind c bb");
+    let q_c = vec![0.4, 0.2, -0.3, 0.1, -0.15, 0.25];
+    let (lp_c, _) = eval_val_grad(&c_hc_post, &q_c);
+    let (mean_m, sd_m, mu_eff_c, u_zs_c) = c_hc_post
+        .conditional_helmert_moments(&q_c, 0)
+        .expect("const sig moments");
+    let m_c = mean_m - 0.4 * sd_m;
+    let lp_cond_c = -half_ln_2pi - sd_m.ln() - 0.5 * ((m_c - mean_m) / sd_m).powi(2);
+    let mut q_cbb = vec![mu_eff_c - m_c];
+    for &uz in &u_zs_c {
+        q_cbb.push(m_c + uz);
+    }
+    let (lp_cbb, _) = eval_val_grad(&c_bb_post, &q_cbb);
+    let diff_c = (lp_cbb + 0.5 * (g_count as f64).ln() - (lp_c + lp_cond_c)).abs();
+    assert!(diff_c < 1e-11, "const-sigma Helmert diff={diff_c:.3e}");
 }
 
 #[test]
@@ -999,4 +1048,499 @@ model kron_simple[N1, N2](x1: real[N1], x2: real[N2], y: real[N1, N2]) {
     assert_eq!(p_on.kronecker_gp_eliminations.len(), 1);
     assert!(p_off.kronecker_gp_eliminations.is_empty());
     assert_eq!(cache.misses(), 2);
+}
+
+#[test]
+fn thin_qr_r1_regressions_n5000_dummy_cond_cap_hierarchical_and_row_dot_cache() {
+    // 1. [P0 #1] Exact rank-deficient intercept + 5 one-hot dummy columns at N = 5000 MUST be
+    // rejected at compile time (even with `force: true`) AND at bind time!
+    let n = 5000usize;
+    let p = 6usize;
+    let mut x_dummy = vec![0.0_f64; n * p];
+    for i in 0..n {
+        x_dummy[i * p] = 1.0; // intercept column == sum of all 5 dummy columns!
+        x_dummy[i * p + 1 + (i % 5)] = 1.0;
+    }
+    let err_forced = stan_scaled_thin_qr(
+        &x_dummy,
+        n,
+        p,
+        ThinQrConfig {
+            force: true,
+            ..ThinQrConfig::default()
+        },
+    )
+    .expect_err("N=5000 intercept + 5 dummies MUST be rejected even with force=true");
+    assert_eq!(err_forced, ThinQrDeclineReason::RankDeficient);
+
+    // Near-singular design with scaled condition number > 1e8 MUST also be rejected with force=true.
+    let mut x_near_sing = make_correlated_design(64, 3, 0.9);
+    for i in 0..64 {
+        x_near_sing[i * 3 + 2] = x_near_sing[i * 3] + 1e-10 * ((i as f64) * 0.7).sin();
+    }
+    let err_cond = stan_scaled_thin_qr(
+        &x_near_sing,
+        64,
+        3,
+        ThinQrConfig {
+            force: true,
+            ..ThinQrConfig::default()
+        },
+    )
+    .expect_err("cond_est > 1e8 MUST be rejected even with force=true");
+    assert_eq!(err_cond, ThinQrDeclineReason::RankDeficient);
+
+    let reg_src = r#"
+module test.qr_r1_dummy
+
+model linreg[N, P](X: real[N, P], y: real[N]) {
+    beta: real[P] ~ student_t(4.0, 0.0, 2.0)
+    sigma: positive ~ exponential(1.0)
+    eta = X @ beta
+    plate i in N {
+        observe y[i] ~ normal(eta[i], sigma)
+    }
+}
+"#;
+    let reg_model = parse_model(reg_src, "linreg");
+    let bound_dummy = BoundData::new()
+        .with_dim("N", n)
+        .with_dim("P", p)
+        .with_reals("X", x_dummy)
+        .with_reals("y", vec![0.25; n]);
+    let plan_dummy = compile_plan_with_data(&reg_model, CompileOptions::default(), &bound_dummy)
+        .expect("compile dummy");
+    assert!(
+        plan_dummy.thin_qr_rewrites.is_empty(),
+        "N=5000 rank-deficient dummy design MUST decline Thin-QR"
+    );
+
+    // Bind-time check: rebinding a Thin-QR plan compiled on valid data to rank-deficient data
+    // MUST fail cleanly instead of silently computing garbage R_ast^{-1}!
+    let x_good = make_correlated_design(32, p, 0.96);
+    let bound_good = BoundData::new()
+        .with_dim("N", 32)
+        .with_dim("P", p)
+        .with_reals("X", x_good)
+        .with_reals("y", vec![0.1; 32]);
+    let plan_qr = compile_plan_with_data(&reg_model, CompileOptions::default(), &bound_good)
+        .expect("compile good");
+    assert_eq!(plan_qr.thin_qr_rewrites.len(), 1);
+    let rebind_err = ReducedPosterior::bind(plan_qr, &bound_dummy);
+    assert!(
+        rebind_err.is_err(),
+        "rebinding Thin-QR plan to N=5000 rank-deficient design MUST fail at bind time"
+    );
+
+    // 2. [P2 #5] Hierarchical prior `beta[j] ~ normal(0, tau)` MUST decline Thin-QR so shrinkage
+    // and partial/non-centering are preserved.
+    let hier_src = r#"
+module test.qr_r1_hier
+
+model hier_reg[N, P](X: real[N, P], y: real[N]) {
+    tau: positive ~ half_normal(2.0)
+    plate j in P {
+        beta[j]: real ~ normal(0.0, tau)
+    }
+    sigma: positive ~ exponential(1.0)
+    eta = X @ beta
+    plate i in N {
+        observe y[i] ~ student_t(5.0, eta[i], sigma)
+    }
+}
+"#;
+    let hier_model = parse_model(hier_src, "hier_reg");
+    let plan_hier = compile_plan_with_data(&hier_model, CompileOptions::default(), &bound_good)
+        .expect("compile hier");
+    assert!(
+        plan_hier.thin_qr_rewrites.is_empty(),
+        "hierarchical beta ~ normal(0, tau) MUST decline Thin-QR"
+    );
+
+    // 3. [P2 #6] Row-dot `dot(X[i], beta)` at N=2000, P=10 caches QR once (fast bind!).
+    let row_dot_src = r#"
+module test.qr_r1_rowdot
+
+model rowdot_reg[N, P](X: real[N, P], y: real[N]) {
+    beta: real[P] ~ student_t(4.0, 0.0, 2.0)
+    sigma: positive ~ exponential(1.0)
+    plate i in N {
+        observe y[i] ~ normal(dot(X[i], beta), sigma)
+    }
+}
+"#;
+    let rd_model = parse_model(row_dot_src, "rowdot_reg");
+    let rd_n = 2000usize;
+    let rd_p = 10usize;
+    let mut rd_x = vec![0.0_f64; rd_n * rd_p];
+    let mut rng_state = 0x1234_5678_9ABC_DEF0_u64;
+    let mut next_u = || {
+        rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) * 2.0 - 1.0
+    };
+    for i in 0..rd_n {
+        let base = ((i as f64) * 0.03).sin();
+        for j in 0..rd_p {
+            rd_x[i * rd_p + j] = if j == 0 {
+                base
+            } else {
+                0.95 * base + 0.31 * next_u()
+            };
+        }
+    }
+    let rd_bound = BoundData::new()
+        .with_dim("N", rd_n)
+        .with_dim("P", rd_p)
+        .with_reals("X", rd_x)
+        .with_reals("y", vec![0.5; rd_n]);
+    let rd_plan = compile_plan_with_data(&rd_model, CompileOptions::default(), &rd_bound)
+        .expect("compile rowdot");
+    assert_eq!(rd_plan.thin_qr_rewrites.len(), 1);
+    let t0 = std::time::Instant::now();
+    let rd_post = ReducedPosterior::bind(rd_plan, &rd_bound).expect("bind rowdot");
+    let bind_ms = t0.elapsed().as_millis();
+    assert!(
+        bind_ms < 2500,
+        "row-dot Thin-QR N=2000 P=10 bind took {bind_ms}ms (QR cache failed!)"
+    );
+    let (lp_rd, g_rd) = eval_val_grad(&rd_post, &vec![0.1; rd_p + 1]);
+    assert!(lp_rd.is_finite() && g_rd.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn default_on_helmert_and_kronecker_r1_valid_models_and_tiny_ell_succeed() {
+    // 1. Dynamic group dimension G = 1 with default Helmert collapse!
+    let g1_src = r#"
+module test.r1_g1
+
+model hier_g1[G, N](group: index[G][N], y: int[N]) {
+    mu: real ~ normal(0.0, 5.0)
+    sigma: positive ~ half_normal(1.5)
+    plate g in G {
+        u[g]: real ~ normal(0.0, sigma)
+    }
+    plate i in N {
+        observe y[i] ~ bernoulli_logit(mu + u[group[i]])
+    }
+}
+"#;
+    let g1_model = parse_model(g1_src, "hier_g1");
+    let g1_plan = compile_plan(&g1_model, CompileOptions::default()).expect("compile G=1");
+    assert_eq!(g1_plan.helmert_collapses.len(), 1);
+    let g1_bound = BoundData::new()
+        .with_dim("G", 1)
+        .with_dim("N", 4)
+        .with_indices("group", &[0, 0, 0, 0])
+        .with_ints("y", vec![1, 0, 1, 1]);
+    let g1_post = ReducedPosterior::bind(g1_plan, &g1_bound).expect("bind G=1 Helmert");
+    assert_eq!(g1_post.layout().total_dim, 2); // [mu_eff, log_sigma] (0-dim ZeroSum!)
+    let (lp_g1, g_g1) = eval_val_grad(&g1_post, &[0.3, -0.2]);
+    assert!(lp_g1.is_finite() && g_g1.iter().all(|v| v.is_finite()));
+    let draw_g1 = g1_post.reconstruct(&[0.3, -0.2], 7).expect("recon G=1");
+    assert!(((draw_g1.values["mu"][0] + draw_g1.values["u"][0]) - 0.3).abs() < 1e-13);
+
+    // 2. Compound prior mean `mu ~ normal(2.0 * m0, 2.0)` declines Helmert cleanly and binds!
+    let comp_mu_src = r#"
+module test.r1_comp_mu
+
+model hier_comp_mu[G, N](m0: real, group: index[G][N], y: int[N]) {
+    mu: real ~ normal(2.0 * m0, 2.0)
+    sigma: positive ~ half_normal(1.5)
+    plate g in G {
+        u[g]: real ~ normal(0.0, sigma)
+    }
+    plate i in N {
+        observe y[i] ~ bernoulli_logit(mu + u[group[i]])
+    }
+}
+"#;
+    let cm_model = parse_model(comp_mu_src, "hier_comp_mu");
+    let cm_plan = compile_plan(&cm_model, CompileOptions::default()).expect("compile comp_mu");
+    assert!(cm_plan.helmert_collapses.is_empty());
+    let cm_bound = BoundData::new()
+        .with_dim("G", 3)
+        .with_dim("N", 3)
+        .with_reals("m0", vec![0.5])
+        .with_indices("group", &[0, 1, 2])
+        .with_ints("y", vec![1, 0, 1]);
+    let cm_post = ReducedPosterior::bind(cm_plan, &cm_bound).expect("bind comp_mu");
+    let (lp_cm, g_cm) = eval_val_grad(&cm_post, &[0.2, -0.1, 0.1, -0.2, 0.3]);
+    assert!(lp_cm.is_finite() && g_cm.iter().all(|v| v.is_finite()));
+
+    // 3. Inline `LinOp` `diag(exp(mu + u), G)` declines Helmert cleanly and binds!
+    let linop_src = r#"
+module test.r1_linop_mu_u
+
+model hier_linop[G](y: real[G]) {
+    mu: real ~ normal(0.0, 2.0)
+    sigma: positive ~ half_normal(1.0)
+    plate g in G {
+        u[g]: real ~ normal(0.0, sigma)
+    }
+    observe y ~ mv_normal(0.0, diag(exp(mu + u), G))
+}
+"#;
+    let lo_model = parse_model(linop_src, "hier_linop");
+    let lo_plan = compile_plan(&lo_model, CompileOptions::default()).expect("compile linop");
+    assert!(lo_plan.helmert_collapses.is_empty());
+    let lo_bound = BoundData::new()
+        .with_dim("G", 3)
+        .with_reals("y", vec![0.3, -0.4, 0.2]);
+    let lo_post = ReducedPosterior::bind(lo_plan, &lo_bound).expect("bind linop");
+    let (lp_lo, g_lo) = eval_val_grad(&lo_post, &[0.1, -0.2, 0.2, -0.1, 0.05]);
+    assert!(lp_lo.is_finite() && g_lo.iter().all(|v| v.is_finite()));
+
+    // 4. Kronecker GP with compound prior mean `2.0 * c` declines Kronecker cleanly and binds!
+    let kron_cm_src = r#"
+module test.r1_kron_cm
+
+model kron_cm[N1, N2](x1: real[N1], x2: real[N2], y: real[N1, N2]) {
+    c: real ~ normal(0.0, 2.0)
+    a1: positive ~ half_normal(2.0)
+    l1: positive ~ half_normal(2.0)
+    a2: positive ~ half_normal(2.0)
+    l2: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = kron(rbf(x1, a1, l1), matern32(x2, a2, l2)) + diag(sigma * sigma, N1, N2)
+    observe y ~ mv_normal(2.0 * c, k_cov)
+}
+"#;
+    let kcm_model = parse_model(kron_cm_src, "kron_cm");
+    let kcm_plan = compile_plan(&kcm_model, CompileOptions::default()).expect("compile kron_cm");
+    assert!(kcm_plan.kronecker_gp_eliminations.is_empty());
+    assert!(
+        kcm_plan
+            .kronecker_gp_declines
+            .iter()
+            .any(|d| d.reason == KroneckerGpDeclineReason::NonBindableExpression)
+    );
+    let kcm_bound = BoundData::new()
+        .with_dim("N1", 3)
+        .with_dim("N2", 3)
+        .with_reals("x1", vec![0.0, 0.5, 1.0])
+        .with_reals("x2", vec![0.0, 0.4, 0.8])
+        .with_reals("y", vec![0.1, -0.2, 0.3, 0.0, 0.2, -0.1, 0.4, -0.3, 0.1]);
+    let kcm_post = ReducedPosterior::bind(kcm_plan, &kcm_bound).expect("bind kron_cm");
+    let (lp_kcm, g_kcm) = eval_val_grad(&kcm_post, &[0.2, 0.1, 0.0, -0.1, 0.2, -0.3]);
+    assert!(lp_kcm.is_finite() && g_kcm.iter().all(|v| v.is_finite()));
+
+    // 5. [P3] Tiny Kronecker lengthscale (`log ell = -400.0`) across all 5 kernels produces
+    // finite log-density and finite gradients (zero NaN / Inf)!
+    let tiny_cases: [(&str, &str, Vec<f64>); 3] = [
+        (
+            "tiny_rbf_m32",
+            r#"
+module test.tiny_rbf_m32
+model tiny_rbf_m32[N1, N2](x1: real[N1], x2: real[N2], y: real[N1, N2]) {
+    a1: positive ~ half_normal(2.0)
+    l1: positive ~ half_normal(2.0)
+    a2: positive ~ half_normal(2.0)
+    l2: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = kron(rbf(x1, a1, l1), matern32(x2, a2, l2)) + diag(sigma * sigma, N1, N2)
+    observe y ~ mv_normal(0.0, k_cov)
+}
+"#,
+            vec![0.1, -400.0, 0.2, -400.0, -0.5],
+        ),
+        (
+            "tiny_m52_ou",
+            r#"
+module test.tiny_m52_ou
+model tiny_m52_ou[N1, N2](x1: real[N1], x2: real[N2], y: real[N1, N2]) {
+    a1: positive ~ half_normal(2.0)
+    l1: positive ~ half_normal(2.0)
+    a2: positive ~ half_normal(2.0)
+    l2: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = kron(matern52(x1, a1, l1), ou(x2, a2, l2)) + diag(sigma * sigma, N1, N2)
+    observe y ~ mv_normal(0.0, k_cov)
+}
+"#,
+            vec![0.1, -400.0, 0.2, -400.0, -0.5],
+        ),
+        (
+            "tiny_per_rbf",
+            r#"
+module test.tiny_per_rbf
+model tiny_per_rbf[N1, N2](x1: real[N1], x2: real[N2], y: real[N1, N2]) {
+    a1: positive ~ half_normal(2.0)
+    l1: positive ~ half_normal(2.0)
+    p1: positive ~ half_normal(3.0)
+    a2: positive ~ half_normal(2.0)
+    l2: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = kron(periodic(x1, a1, l1, p1), rbf(x2, a2, l2)) + diag(sigma * sigma, N1, N2)
+    observe y ~ mv_normal(0.0, k_cov)
+}
+"#,
+            vec![0.1, -400.0, 0.5, 0.2, -400.0, -0.5],
+        ),
+    ];
+    for (name, src, q_tiny) in tiny_cases {
+        let m = parse_model(src, name);
+        let plan = compile_plan(&m, CompileOptions::default()).expect("compile tiny");
+        assert_eq!(plan.kronecker_gp_eliminations.len(), 1);
+        let post = ReducedPosterior::bind(plan, &kcm_bound).expect("bind tiny");
+        let (lp, g) = eval_val_grad(&post, &q_tiny);
+        assert!(
+            lp.is_finite() && g.iter().all(|v| v.is_finite()),
+            "{name}: tiny lengthscale produced non-finite lp={lp} or grad={g:?}"
+        );
+    }
+}
+
+#[test]
+fn wave1b_certificate_and_wrapper_tamper_rejection() {
+    // 1. Kronecker GP: tampering `obs_sd`, `kernel1`, or clearing marginal call args MUST fail!
+    let kron_src = r#"
+module test.tamper_kron
+model tamper_kron[N1, N2](x1: real[N1], x2: real[N2], y: real[N1, N2]) {
+    a1: positive ~ half_normal(2.0)
+    l1: positive ~ half_normal(2.0)
+    a2: positive ~ half_normal(2.0)
+    l2: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k_cov = kron(rbf(x1, a1, l1), matern32(x2, a2, l2)) + diag(sigma * sigma, N1, N2)
+    observe y ~ mv_normal(0.0, k_cov)
+}
+"#;
+    let k_model = parse_model(kron_src, "tamper_kron");
+    let k_plan = compile_plan(&k_model, CompileOptions::default()).expect("kron");
+    let k_bound = BoundData::new()
+        .with_dim("N1", 3)
+        .with_dim("N2", 3)
+        .with_reals("x1", vec![0.0, 0.5, 1.0])
+        .with_reals("x2", vec![0.0, 0.4, 0.8])
+        .with_reals("y", vec![0.1; 9]);
+
+    let mut bad_obs_sd = k_plan.clone();
+    bad_obs_sd.kronecker_gp_eliminations[0].obs_sd =
+        bad_obs_sd.kronecker_gp_eliminations[0].params1[0];
+    assert!(bad_obs_sd.replay_certificates().is_err());
+    assert!(ReducedPosterior::bind(bad_obs_sd, &k_bound).is_err());
+
+    let mut bad_kernel = k_plan.clone();
+    bad_kernel.kronecker_gp_eliminations[0].kernel1 = numenomics_model::GpKernel::Matern52;
+    assert!(bad_kernel.replay_certificates().is_err());
+    assert!(ReducedPosterior::bind(bad_kernel, &k_bound).is_err());
+
+    // Mutant certificate with 0-arg `kronecker_gp.marginal()` MUST be rejected by `verify_certificate`!
+    {
+        let kgp = &k_plan.kronecker_gp_eliminations[0];
+        let mut m_post = kgp.rewrite.post.clone();
+        let fid = kgp.marginal_factor_id;
+        let f_mut = m_post
+            .factors
+            .iter_mut()
+            .find(|f| f.id == fid)
+            .expect("marg factor");
+        let empty_call = m_post.exprs.push(
+            numenomics_model::ExprKind::Call {
+                kernel: numenomics_model::KernelId::new(
+                    numenomics_cert::KERNEL_KRONECKER_GP_MARGINAL,
+                ),
+                args: Vec::new(),
+            },
+            f_mut.span,
+        );
+        if let numenomics_model::FactorKind::Potential { expr, .. } = &mut f_mut.kind {
+            *expr = empty_call;
+        }
+        let forged_cert = numenomics_cert::RewriteCertificate::seal(
+            RULE_KRONECKER_GP_MARGINAL,
+            THEOREM_KRONECKER_GP_MARGINAL,
+            k_plan.pre_density.model_hash,
+            k_plan.pre_density.content_hash(),
+            m_post.content_hash(),
+            kgp.certificate.witness.clone(),
+        );
+        assert!(
+            numenomics_cert::verify_certificate(&k_plan.pre_density, &m_post, &forged_cert)
+                .is_err(),
+            "0-arg kronecker_gp.marginal() MUST be rejected by verify_certificate"
+        );
+    }
+
+    // 2. Helmert Collapse: tampering `tau_0` or `non_centered_zs` MUST fail replay AND bind!
+    let hc_src = r#"
+module test.tamper_hc
+model tamper_hc[G, N](group: index[G][N], y: int[N]) {
+    mu: real ~ normal(0.0, 4.0)
+    sigma: positive ~ half_normal(1.5)
+    plate g in G {
+        u[g]: real ~ normal(0.0, sigma)
+    }
+    plate i in N {
+        observe y[i] ~ bernoulli_logit(mu + u[group[i]])
+    }
+}
+"#;
+    let hc_model = parse_model(hc_src, "tamper_hc");
+    let hc_plan = compile_plan(&hc_model, CompileOptions::default()).expect("hc");
+    let hc_bound = BoundData::new()
+        .with_dim("G", 3)
+        .with_dim("N", 3)
+        .with_indices("group", &[0, 1, 2])
+        .with_ints("y", vec![1, 0, 1]);
+    let mut bad_tau = hc_plan.clone();
+    bad_tau.helmert_collapses[0].tau_0 = bad_tau.helmert_collapses[0].mu_0;
+    assert!(bad_tau.replay_certificates().is_err());
+    assert!(ReducedPosterior::bind(bad_tau, &hc_bound).is_err());
+
+    let mut bad_nc = hc_plan.clone();
+    bad_nc.helmert_collapses[0].non_centered_zs = !bad_nc.helmert_collapses[0].non_centered_zs;
+    assert!(bad_nc.replay_certificates().is_err());
+    assert!(ReducedPosterior::bind(bad_nc, &hc_bound).is_err());
+
+    // 3. Partial Centering: tampering `alphas` MUST fail replay AND bind!
+    let pc_src = r#"
+module test.tamper_pc
+model tamper_pc[G, N](group: index[G][N], y: int[N]) {
+    mu: real ~ normal(0.0, 3.0)
+    tau: positive ~ half_normal(1.5)
+    plate g in G {
+        theta[g]: real ~ normal(mu, tau)
+    }
+    plate i in N {
+        observe y[i] ~ bernoulli_logit(theta[group[i]])
+    }
+}
+"#;
+    let pc_model = parse_model(pc_src, "tamper_pc");
+    let pc_plan =
+        compile_plan_with_data(&pc_model, CompileOptions::default(), &hc_bound).expect("pc");
+    let mut bad_alphas = pc_plan.clone();
+    bad_alphas.partial_centerings[0].alphas[0] = 0.123_456;
+    assert!(bad_alphas.replay_certificates().is_err());
+    assert!(ReducedPosterior::bind(bad_alphas, &hc_bound).is_err());
+
+    // 4. Thin-QR: tampering `design_var` MUST fail replay AND bind!
+    let qr_src = r#"
+module test.tamper_qr
+model tamper_qr[N, P](X: real[N, P], y: real[N]) {
+    beta: real[P] ~ student_t(4.0, 0.0, 2.0)
+    sigma: positive ~ exponential(1.0)
+    eta = X @ beta
+    plate i in N {
+        observe y[i] ~ normal(eta[i], sigma)
+    }
+}
+"#;
+    let qr_model = parse_model(qr_src, "tamper_qr");
+    let qr_bound = BoundData::new()
+        .with_dim("N", 24)
+        .with_dim("P", 3)
+        .with_reals("X", make_correlated_design(24, 3, 0.96))
+        .with_reals("y", vec![0.2; 24]);
+    let qr_plan =
+        compile_plan_with_data(&qr_model, CompileOptions::default(), &qr_bound).expect("qr");
+    let mut bad_qr = qr_plan.clone();
+    bad_qr.thin_qr_rewrites[0].design_var = bad_qr.thin_qr_rewrites[0].beta_var;
+    assert!(bad_qr.replay_certificates().is_err());
+    assert!(ReducedPosterior::bind(bad_qr, &qr_bound).is_err());
 }

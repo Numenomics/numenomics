@@ -152,6 +152,7 @@ impl KroneckerGpScratch {
 /// in `KroneckerGpV010.lean` (`Rbf`, `OrnsteinUhlenbeck`, `Matern32`, `Matern52`, 1D `Periodic`).
 ///
 /// Returns `false` if any hyperparameter is non-positive or non-finite.
+#[allow(clippy::too_many_lines)]
 pub fn fill_kernel_matrix(
     kernel: GpKernel,
     dist: &[f64],
@@ -171,46 +172,82 @@ pub fn fill_kernel_matrix(
 
     match kernel {
         GpKernel::Rbf => {
-            let neg_inv_2ell2 = -0.5 / (ell * ell);
             for i in 0..n {
                 out[i * n + i] = diag_val;
                 for j in 0..i {
-                    let v = a2 * (neg_inv_2ell2 * sq_dist[i * n + j]).exp();
+                    let r = dist[i * n + j];
+                    let v = if r == 0.0 {
+                        a2
+                    } else {
+                        let u = r / ell;
+                        if u > 40.0 || !u.is_finite() {
+                            0.0
+                        } else {
+                            a2 * (-0.5 * u * u).exp()
+                        }
+                    };
                     out[i * n + j] = v;
                     out[j * n + i] = v;
                 }
             }
         }
         GpKernel::OrnsteinUhlenbeck => {
-            let inv_ell = 1.0 / ell;
             for i in 0..n {
                 out[i * n + i] = diag_val;
                 for j in 0..i {
-                    let v = a2 * (-dist[i * n + j] * inv_ell).exp();
+                    let r = dist[i * n + j];
+                    let v = if r == 0.0 {
+                        a2
+                    } else {
+                        let u = r / ell;
+                        if u > 750.0 || !u.is_finite() {
+                            0.0
+                        } else {
+                            a2 * (-u).exp()
+                        }
+                    };
                     out[i * n + j] = v;
                     out[j * n + i] = v;
                 }
             }
         }
         GpKernel::Matern32 => {
-            let s3_inv_ell = 3.0_f64.sqrt() / ell;
+            let s3 = 3.0_f64.sqrt();
             for i in 0..n {
                 out[i * n + i] = diag_val;
                 for j in 0..i {
-                    let a = s3_inv_ell * dist[i * n + j];
-                    let v = a2 * (1.0 + a) * (-a).exp();
+                    let r = dist[i * n + j];
+                    let v = if r == 0.0 {
+                        a2
+                    } else {
+                        let a = s3 * (r / ell);
+                        if a > 750.0 || !a.is_finite() {
+                            0.0
+                        } else {
+                            a2 * (1.0 + a) * (-a).exp()
+                        }
+                    };
                     out[i * n + j] = v;
                     out[j * n + i] = v;
                 }
             }
         }
         GpKernel::Matern52 => {
-            let s5_inv_ell = 5.0_f64.sqrt() / ell;
+            let s5 = 5.0_f64.sqrt();
             for i in 0..n {
                 out[i * n + i] = diag_val;
                 for j in 0..i {
-                    let a = s5_inv_ell * dist[i * n + j];
-                    let v = a2 * (1.0 + a + a * a / 3.0) * (-a).exp();
+                    let r = dist[i * n + j];
+                    let v = if r == 0.0 {
+                        a2
+                    } else {
+                        let a = s5 * (r / ell);
+                        if a > 750.0 || !a.is_finite() {
+                            0.0
+                        } else {
+                            a2 * (1.0 + a + a * a / 3.0) * (-a).exp()
+                        }
+                    };
                     out[i * n + j] = v;
                     out[j * n + i] = v;
                 }
@@ -218,13 +255,26 @@ pub fn fill_kernel_matrix(
         }
         GpKernel::Periodic => {
             let period = params[2];
-            let pi_inv_p = PI / period;
-            let neg_2_inv_ell2 = -2.0 / (ell * ell);
             for i in 0..n {
                 out[i * n + i] = diag_val;
                 for j in 0..i {
-                    let s = (pi_inv_p * dist[i * n + j]).sin();
-                    let v = a2 * (neg_2_inv_ell2 * s * s).exp();
+                    let r = dist[i * n + j];
+                    let v = if r == 0.0 {
+                        a2
+                    } else {
+                        let theta = PI * (r / period);
+                        let s = theta.sin().abs();
+                        if s == 0.0 {
+                            a2
+                        } else {
+                            let u = s / ell;
+                            if u > 30.0 || !u.is_finite() {
+                                0.0
+                            } else {
+                                a2 * (-2.0 * u * u).exp()
+                            }
+                        }
+                    };
                     out[i * n + j] = v;
                     out[j * n + i] = v;
                 }
@@ -232,12 +282,14 @@ pub fn fill_kernel_matrix(
         }
         _ => return false,
     }
+    let _ = sq_dist;
     true
 }
 
 /// Contracts symmetric cotangent matrix `b` (`n x n`, representing `d log p / d K`) with exact
 /// kernel derivatives `(dK/d alpha, dK/d ell, [dK/d period])`, strictly excluding diagonal jitter.
 #[must_use]
+#[allow(clippy::many_single_char_names, clippy::too_many_lines)]
 pub fn contract_kernel_cotangent(
     kernel: GpKernel,
     dist: &[f64],
@@ -260,82 +312,133 @@ pub fn contract_kernel_cotangent(
     }
     g_alpha += 2.0 * alpha * trace_b;
 
+    let _ = sq_dist;
     match kernel {
         GpKernel::Rbf => {
-            let ell2 = ell * ell;
-            let neg_inv_2ell2 = -0.5 / ell2;
-            let inv_ell3 = 1.0 / (ell2 * ell);
             for i in 0..n {
                 for j in 0..i {
                     let bij2 = 2.0 * b[i * n + j];
-                    let sq = sq_dist[i * n + j];
-                    let r_ij = (neg_inv_2ell2 * sq).exp();
+                    let r = dist[i * n + j];
+                    if r == 0.0 {
+                        g_alpha += bij2 * (2.0 * alpha);
+                        continue;
+                    }
+                    let u = r / ell;
+                    if u > 40.0 || !u.is_finite() {
+                        continue;
+                    }
+                    let r_ij = (-0.5 * u * u).exp();
+                    let dr_dell = (r_ij * (u * u)) / ell;
+                    if dr_dell.is_finite() {
+                        g_ell += bij2 * (a2 * dr_dell);
+                    }
                     g_alpha += bij2 * (2.0 * alpha * r_ij);
-                    g_ell += bij2 * (a2 * r_ij * sq * inv_ell3);
                 }
             }
         }
         GpKernel::OrnsteinUhlenbeck => {
-            let inv_ell = 1.0 / ell;
-            let inv_ell2 = inv_ell * inv_ell;
             for i in 0..n {
                 for j in 0..i {
                     let bij2 = 2.0 * b[i * n + j];
-                    let d = dist[i * n + j];
-                    let r_ij = (-d * inv_ell).exp();
+                    let r = dist[i * n + j];
+                    if r == 0.0 {
+                        g_alpha += bij2 * (2.0 * alpha);
+                        continue;
+                    }
+                    let u = r / ell;
+                    if u > 750.0 || !u.is_finite() {
+                        continue;
+                    }
+                    let r_ij = (-u).exp();
+                    let dr_dell = (r_ij * u) / ell;
+                    if dr_dell.is_finite() {
+                        g_ell += bij2 * (a2 * dr_dell);
+                    }
                     g_alpha += bij2 * (2.0 * alpha * r_ij);
-                    g_ell += bij2 * (a2 * r_ij * d * inv_ell2);
                 }
             }
         }
         GpKernel::Matern32 => {
-            let s3_inv_ell = 3.0_f64.sqrt() / ell;
-            let inv_ell = 1.0 / ell;
+            let s3 = 3.0_f64.sqrt();
             for i in 0..n {
                 for j in 0..i {
                     let bij2 = 2.0 * b[i * n + j];
-                    let a = s3_inv_ell * dist[i * n + j];
+                    let r = dist[i * n + j];
+                    if r == 0.0 {
+                        g_alpha += bij2 * (2.0 * alpha);
+                        continue;
+                    }
+                    let a = s3 * (r / ell);
+                    if a > 750.0 || !a.is_finite() {
+                        continue;
+                    }
                     let ea = (-a).exp();
                     let r_ij = (1.0 + a) * ea;
-                    let dr_dell = (a * a * inv_ell) * ea;
+                    let dr_dell = (a * a * ea) / ell;
+                    if dr_dell.is_finite() {
+                        g_ell += bij2 * (a2 * dr_dell);
+                    }
                     g_alpha += bij2 * (2.0 * alpha * r_ij);
-                    g_ell += bij2 * (a2 * dr_dell);
                 }
             }
         }
         GpKernel::Matern52 => {
-            let s5_inv_ell = 5.0_f64.sqrt() / ell;
-            let inv_3ell = 1.0 / (3.0 * ell);
+            let s5 = 5.0_f64.sqrt();
             for i in 0..n {
                 for j in 0..i {
                     let bij2 = 2.0 * b[i * n + j];
-                    let a = s5_inv_ell * dist[i * n + j];
+                    let r = dist[i * n + j];
+                    if r == 0.0 {
+                        g_alpha += bij2 * (2.0 * alpha);
+                        continue;
+                    }
+                    let a = s5 * (r / ell);
+                    if a > 750.0 || !a.is_finite() {
+                        continue;
+                    }
                     let ea = (-a).exp();
                     let r_ij = (1.0 + a + a * a / 3.0) * ea;
-                    let dr_dell = (a * a * (1.0 + a) * inv_3ell) * ea;
+                    let dr_dell = (a * a * (1.0 + a) * ea) / (3.0 * ell);
+                    if dr_dell.is_finite() {
+                        g_ell += bij2 * (a2 * dr_dell);
+                    }
                     g_alpha += bij2 * (2.0 * alpha * r_ij);
-                    g_ell += bij2 * (a2 * dr_dell);
                 }
             }
         }
         GpKernel::Periodic => {
             let period = params[2];
-            let pi_inv_p = PI / period;
-            let ell2 = ell * ell;
-            let neg_2_inv_ell2 = -2.0 / ell2;
-            let four_inv_ell3 = 4.0 / (ell2 * ell);
-            let four_inv_ell2_p = 4.0 / (ell2 * period);
             for i in 0..n {
                 for j in 0..i {
                     let bij2 = 2.0 * b[i * n + j];
-                    let theta = pi_inv_p * dist[i * n + j];
+                    let r = dist[i * n + j];
+                    if r == 0.0 {
+                        g_alpha += bij2 * (2.0 * alpha);
+                        continue;
+                    }
+                    let theta = PI * (r / period);
+                    if !theta.is_finite() {
+                        continue;
+                    }
                     let (s, c) = theta.sin_cos();
-                    let r_ij = (neg_2_inv_ell2 * s * s).exp();
-                    let dr_dell = r_ij * (four_inv_ell3 * s * s);
-                    let dr_dp = r_ij * (four_inv_ell2_p * s * c * theta);
+                    if s == 0.0 {
+                        g_alpha += bij2 * (2.0 * alpha);
+                        continue;
+                    }
+                    let u = s.abs() / ell;
+                    if u > 30.0 || !u.is_finite() {
+                        continue;
+                    }
+                    let r_ij = (-2.0 * u * u).exp();
+                    let dr_dell = (4.0 * r_ij * u * u) / ell;
+                    let dr_dp = (4.0 * r_ij * (s / ell) * (c / ell) * theta) / period;
                     g_alpha += bij2 * (2.0 * alpha * r_ij);
-                    g_ell += bij2 * (a2 * dr_dell);
-                    g_period += bij2 * (a2 * dr_dp);
+                    if dr_dell.is_finite() {
+                        g_ell += bij2 * (a2 * dr_dell);
+                    }
+                    if dr_dp.is_finite() {
+                        g_period += bij2 * (a2 * dr_dp);
+                    }
                 }
             }
         }

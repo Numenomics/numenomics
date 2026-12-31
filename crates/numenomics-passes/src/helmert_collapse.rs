@@ -119,6 +119,9 @@ pub struct HelmertCollapseRewrite {
     pub sigma: ExprId,
     /// Fresh collapsed joint prior potential factor ID in `post.factors`.
     pub collapsed_prior_factor: FactorId,
+    /// If `true`, `u_zs` is non-centered (`u_zs_scaled = sigma * u_zs`, `u_zs ~ N_G(0, I)`),
+    /// eliminating Neal's funnel when `sigma` is a random hierarchical scale parameter.
+    pub non_centered_zs: bool,
     /// Verified rewrite certificate (`NumenomicsPPL.helmert_interceptMean_collapse_fiberwise`).
     pub certificate: RewriteCertificate,
     /// Exact proof-carrying rewrite (`Density<Constrained> -> Density<Constrained>`).
@@ -152,14 +155,33 @@ pub fn helmert_conditional_redraw_moments(
 /// Attempts Pass 5 Helmert intercept-mean collapse on one `(mu, u)` pair in `pre`.
 ///
 /// Emits a [`RewriteCertificate`] and immediately replays it through [`verify_certificate`].
+/// When `data` is supplied (`compile_plan_with_data`), uses empirical group Fisher information
+/// to choose centered (`non_centered_zs = false`) vs non-centered (`non_centered_zs = true`)
+/// zero-sum coordinates; otherwise non-centers `u_zs` whenever `sigma` depends on a `Param`
+/// so sparse hierarchical models never suffer Neal's funnel regressions.
 ///
 /// # Errors
 /// Returns [`CertError`] only if an emitted certificate fails trusted replay verification.
-#[allow(clippy::too_many_lines)]
 pub fn helmert_collapse_one_with_reserved(
     pre: &Density<Constrained>,
     already_done: &[VarId],
     reserved_names: &[&str],
+    decisions_out: &mut Vec<Decision>,
+) -> Result<Option<HelmertCollapseRewrite>, CertError> {
+    helmert_collapse_one_with_options(pre, already_done, reserved_names, None, decisions_out)
+}
+
+/// Data-informed variant of [`helmert_collapse_one_with_reserved`] used by
+/// [`crate::compile_plan_with_data`].
+///
+/// # Errors
+/// Returns [`CertError`] only if an emitted certificate fails trusted replay verification.
+#[allow(clippy::too_many_lines)]
+pub fn helmert_collapse_one_with_options(
+    pre: &Density<Constrained>,
+    already_done: &[VarId],
+    reserved_names: &[&str],
+    data: Option<&crate::runtime::BoundData>,
     decisions_out: &mut Vec<Decision>,
 ) -> Result<Option<HelmertCollapseRewrite>, CertError> {
     // Scan candidate group vectors `u: real[D]` with `u[g] ~ normal(0, sigma)`.
@@ -180,10 +202,11 @@ pub fn helmert_collapse_one_with_reserved(
             continue;
         };
 
-        // Check static size >= 2 if known.
+        // Check static size >= 1 if known (`K = 1` degenerates cleanly to 0-dim ZeroSum +
+        // `mu_eff ~ N(mu_0, tau_0^2 + sigma^2)` with exact conditional redraw `m | mu_eff`).
         if let Some(dim) = pre.dims.iter().find(|d| d.id == plate_dim)
             && let Size::Static(k) = dim.size
-            && k < 2
+            && k < 1
         {
             decisions_out.push(Decision {
                 pass: 5,
@@ -278,11 +301,13 @@ pub fn helmert_collapse_one_with_reserved(
             }
 
             // Hyperparameters `(mu_0, tau_0, sigma)` must be plate-free, independent of `(mu, u)`,
-            // and `tau_0, sigma` must be algebraically positive.
+            // directly bindable by `runtime::resolve_scalar_expr`, and `tau_0, sigma` must be
+            // algebraically positive.
             let hyper_ok = ![mu_0, tau_0, sigma].iter().any(|&e| {
                 expr_uses_var(pre, e, mu_decl.id)
                     || expr_uses_var(pre, e, u_decl.id)
                     || expr_has_any_plate_index(pre, e)
+                    || !is_bindable_scalar_expr(pre, e)
             }) && is_positive_expr(pre, tau_0)
                 && is_positive_expr(pre, sigma);
             if !hyper_ok {
@@ -320,6 +345,20 @@ pub fn helmert_collapse_one_with_reserved(
                 continue;
             }
 
+            let non_centered_zs = sigma_depends_on_param(pre, sigma)
+                && if let Some(bound) = data
+                    && let Some(alphas) = crate::non_center::estimate_partial_centering_alphas(
+                        pre, u_decl.id, plate_dim, bound,
+                    )
+                    && !alphas.is_empty()
+                {
+                    #[allow(clippy::cast_precision_loss)]
+                    let mean_alpha = alphas.iter().sum::<f64>() / (alphas.len() as f64);
+                    mean_alpha >= 0.5
+                } else {
+                    true
+                };
+
             let rewrite = build_certified_helmert_collapse(
                 pre,
                 mu_decl,
@@ -330,6 +369,7 @@ pub fn helmert_collapse_one_with_reserved(
                 mu_0,
                 tau_0,
                 sigma,
+                non_centered_zs,
                 reserved_names,
             )?;
             return Ok(Some(rewrite));
@@ -349,6 +389,7 @@ fn build_certified_helmert_collapse(
     mu_0: ExprId,
     tau_0: ExprId,
     sigma: ExprId,
+    non_centered_zs: bool,
     reserved_names: &[&str],
 ) -> Result<HelmertCollapseRewrite, CertError> {
     let max_vid = pre
@@ -418,6 +459,8 @@ fn build_certified_helmert_collapse(
         u_decl.span,
     );
 
+    let scale_opt = non_centered_zs.then_some(sigma);
+
     let mut memo = BTreeMap::new();
     for dv in &mut post.deterministic_vars {
         if let Some(init) = dv.init {
@@ -429,6 +472,7 @@ fn build_certified_helmert_collapse(
                 u_decl.id,
                 mu_eff_ref,
                 u_zs_ref,
+                scale_opt,
                 &mut memo,
             ));
         }
@@ -445,14 +489,26 @@ fn build_certified_helmert_collapse(
             u_decl.id,
             mu_eff_ref,
             u_zs_ref,
+            scale_opt,
             &mut memo,
         );
     }
 
+    let mut prior_args = vec![mu_eff_ref, u_zs_ref, mu_0, tau_0, sigma];
+    if non_centered_zs {
+        let one_e = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(1.0)),
+                dims: Vec::new(),
+            },
+            span,
+        );
+        prior_args.push(one_e);
+    }
     let collapsed_prior_expr = post.exprs.push(
         ExprKind::Call {
             kernel: KernelId::new(HELMERT_COLLAPSED_PRIOR_KERNEL),
-            args: vec![mu_eff_ref, u_zs_ref, mu_0, tau_0, sigma],
+            args: prior_args,
         },
         span,
     );
@@ -487,6 +543,7 @@ fn build_certified_helmert_collapse(
         tau_0,
         sigma,
         collapsed_prior_factor: next_factor_id,
+        non_centered_zs,
     };
 
     let cert = RewriteCertificate::seal(
@@ -513,12 +570,17 @@ fn build_certified_helmert_collapse(
         u_zs_var,
     });
     let short_hash = &cert.digest.to_hex()[..6];
+    let mode = if non_centered_zs {
+        "non-centered u_zs"
+    } else {
+        "centered u_zs"
+    };
     let decision = Decision {
         pass: 5,
         rule: RuleId::new(RULE_HELMERT_COLLAPSE),
         status: DecisionStatus::Fired,
         reason: format!(
-            "{} + {}[{plate_dim_name}] -> {mu_eff_name} + {u_zs_name} (exact m | {mu_eff_name} redraw), cert=Proved@{short_hash}",
+            "{} + {}[{plate_dim_name}] -> {mu_eff_name} + {u_zs_name} ({mode}, exact m | {mu_eff_name} redraw), cert=Proved@{short_hash}",
             mu_decl.name, u_decl.name
         ),
         spans: vec![mu_decl.span, u_decl.span],
@@ -552,9 +614,16 @@ fn build_certified_helmert_collapse(
         tau_0,
         sigma,
         collapsed_prior_factor: next_factor_id,
+        non_centered_zs,
         certificate: cert,
         rewrite,
     })
+}
+
+fn sigma_depends_on_param(d: &Density<Constrained>, sigma: ExprId) -> bool {
+    d.state_vars
+        .iter()
+        .any(|v| v.kind == VarKind::Param && expr_uses_var(d, sigma, v.id))
 }
 
 enum ScalarPriorMatch {
@@ -749,11 +818,67 @@ fn expr_uses_only_combined_sum(d: &Density<Constrained>, e: ExprId, mu: VarId, u
                 && expr_uses_only_combined_sum(d, *body, mu, u)
         }
         ExprKind::LinOp(lo) => {
+            // `rewrite_helmert_expr` leaves `LinOp` intact, so decline cleanly whenever any
+            // subexpression inside a `LinOp` references `mu` or `u`.
             let mut ch = Vec::new();
             lo.collect_exprs(&mut ch);
-            ch.into_iter()
-                .all(|c| expr_uses_only_combined_sum(d, c, mu, u))
+            !ch.into_iter()
+                .any(|c| expr_uses_var(d, c, mu) || expr_uses_var(d, c, u))
         }
+    }
+}
+
+/// Returns `true` iff `expr` can be bound directly by `runtime::priors::resolve_scalar_expr`
+/// (constant real/int, negated constant, or direct `Atom::Ref` to a scalar `Real` state or data
+/// variable). Compound expressions such as `2.0 * m0` cleanly decline instead of failing at bind.
+fn is_bindable_scalar_expr(d: &Density<Constrained>, expr: ExprId) -> bool {
+    match d.exprs.get(expr).map(|n| &n.kind) {
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(v)),
+            dims,
+        }) => dims.is_empty() && v.is_finite(),
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(_)),
+            dims,
+        }) => dims.is_empty(),
+        Some(ExprKind::Map {
+            op: MapOp::Neg,
+            args,
+        }) if args.len() == 1 => is_const_scalar_num(d, args[0]),
+        Some(ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            dims,
+        }) if dims.is_empty() => {
+            d.state_vars.iter().any(|v| {
+                v.id == *vid
+                    && v.kind == VarKind::Param
+                    && v.ty.dtype == Dtype::Real
+                    && v.ty.dims.is_empty()
+            }) || d.data_vars.iter().any(|v| {
+                v.id == *vid
+                    && matches!(v.ty.dtype, Dtype::Real | Dtype::Int)
+                    && v.ty.dims.is_empty()
+            })
+        }
+        _ => false,
+    }
+}
+
+fn is_const_scalar_num(d: &Density<Constrained>, expr: ExprId) -> bool {
+    match d.exprs.get(expr).map(|n| &n.kind) {
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(v)),
+            dims,
+        }) => dims.is_empty() && v.is_finite(),
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(_)),
+            dims,
+        }) => dims.is_empty(),
+        Some(ExprKind::Map {
+            op: MapOp::Neg,
+            args,
+        }) if args.len() == 1 => is_const_scalar_num(d, args[0]),
+        _ => false,
     }
 }
 
@@ -842,6 +967,7 @@ fn rewrite_helmert_expr(
     u: VarId,
     mu_eff_ref: ExprId,
     u_zs_ref: ExprId,
+    scale_opt: Option<ExprId>,
     memo: &mut BTreeMap<ExprId, ExprId>,
 ) -> ExprId {
     if let Some(&mapped) = memo.get(&e) {
@@ -858,12 +984,13 @@ fn rewrite_helmert_expr(
         && args.len() == 2
     {
         let map_u = |exprs: &mut ExprStore, u_expr: ExprId, memo: &mut BTreeMap<ExprId, ExprId>| {
-            match is_u_use(pre, u_expr, u)? {
-                None => Some(u_zs_ref),
+            let base = match is_u_use(pre, u_expr, u)? {
+                None => u_zs_ref,
                 Some((dim, idx)) => {
-                    let nidx =
-                        rewrite_helmert_expr(exprs, pre, idx, mu, u, mu_eff_ref, u_zs_ref, memo);
-                    Some(exprs.push(
+                    let nidx = rewrite_helmert_expr(
+                        exprs, pre, idx, mu, u, mu_eff_ref, u_zs_ref, scale_opt, memo,
+                    );
+                    exprs.push(
                         ExprKind::Gather {
                             source: u_zs_ref,
                             dim,
@@ -871,9 +998,19 @@ fn rewrite_helmert_expr(
                             index: nidx,
                         },
                         span,
-                    ))
+                    )
                 }
-            }
+            };
+            Some(match scale_opt {
+                None => base,
+                Some(sig) => exprs.push(
+                    ExprKind::Map {
+                        op: MapOp::Mul,
+                        args: vec![sig, base],
+                    },
+                    span,
+                ),
+            })
         };
         if is_ref(pre, args[0], mu)
             && let Some(new_u) = map_u(exprs, args[1], memo)
@@ -911,7 +1048,11 @@ fn rewrite_helmert_expr(
         ExprKind::Map { op, args } => {
             let new_args: Vec<ExprId> = args
                 .iter()
-                .map(|&a| rewrite_helmert_expr(exprs, pre, a, mu, u, mu_eff_ref, u_zs_ref, memo))
+                .map(|&a| {
+                    rewrite_helmert_expr(
+                        exprs, pre, a, mu, u, mu_eff_ref, u_zs_ref, scale_opt, memo,
+                    )
+                })
                 .collect();
             if new_args == *args {
                 memo.insert(e, e);
@@ -925,7 +1066,11 @@ fn rewrite_helmert_expr(
         ExprKind::Call { kernel, args } => {
             let new_args: Vec<ExprId> = args
                 .iter()
-                .map(|&a| rewrite_helmert_expr(exprs, pre, a, mu, u, mu_eff_ref, u_zs_ref, memo))
+                .map(|&a| {
+                    rewrite_helmert_expr(
+                        exprs, pre, a, mu, u, mu_eff_ref, u_zs_ref, scale_opt, memo,
+                    )
+                })
                 .collect();
             if new_args == *args {
                 memo.insert(e, e);
@@ -937,7 +1082,9 @@ fn rewrite_helmert_expr(
             }
         }
         ExprKind::Reduce { op, dims, arg } => {
-            let na = rewrite_helmert_expr(exprs, pre, *arg, mu, u, mu_eff_ref, u_zs_ref, memo);
+            let na = rewrite_helmert_expr(
+                exprs, pre, *arg, mu, u, mu_eff_ref, u_zs_ref, scale_opt, memo,
+            );
             if na == *arg {
                 memo.insert(e, e);
                 return e;
@@ -954,8 +1101,12 @@ fn rewrite_helmert_expr(
             axis,
             index,
         } => {
-            let ns = rewrite_helmert_expr(exprs, pre, *source, mu, u, mu_eff_ref, u_zs_ref, memo);
-            let ni = rewrite_helmert_expr(exprs, pre, *index, mu, u, mu_eff_ref, u_zs_ref, memo);
+            let ns = rewrite_helmert_expr(
+                exprs, pre, *source, mu, u, mu_eff_ref, u_zs_ref, scale_opt, memo,
+            );
+            let ni = rewrite_helmert_expr(
+                exprs, pre, *index, mu, u, mu_eff_ref, u_zs_ref, scale_opt, memo,
+            );
             if ns == *source && ni == *index {
                 memo.insert(e, e);
                 return e;
@@ -972,7 +1123,9 @@ fn rewrite_helmert_expr(
                 .iter()
                 .map(|(inp, lbls)| {
                     (
-                        rewrite_helmert_expr(exprs, pre, *inp, mu, u, mu_eff_ref, u_zs_ref, memo),
+                        rewrite_helmert_expr(
+                            exprs, pre, *inp, mu, u, mu_eff_ref, u_zs_ref, scale_opt, memo,
+                        ),
                         lbls.clone(),
                     )
                 })
@@ -993,8 +1146,12 @@ fn rewrite_helmert_expr(
             body,
             output,
         } => {
-            let ni = rewrite_helmert_expr(exprs, pre, *init, mu, u, mu_eff_ref, u_zs_ref, memo);
-            let nb = rewrite_helmert_expr(exprs, pre, *body, mu, u, mu_eff_ref, u_zs_ref, memo);
+            let ni = rewrite_helmert_expr(
+                exprs, pre, *init, mu, u, mu_eff_ref, u_zs_ref, scale_opt, memo,
+            );
+            let nb = rewrite_helmert_expr(
+                exprs, pre, *body, mu, u, mu_eff_ref, u_zs_ref, scale_opt, memo,
+            );
             if ni == *init && nb == *body {
                 memo.insert(e, e);
                 return e;
@@ -1022,22 +1179,29 @@ fn rewrite_helmert_factor(
     u: VarId,
     mu_eff_ref: ExprId,
     u_zs_ref: ExprId,
+    scale_opt: Option<ExprId>,
     memo: &mut BTreeMap<ExprId, ExprId>,
 ) {
     match &mut f.kind {
         FactorKind::Dist { value, args, .. } => {
-            *value = rewrite_helmert_expr(exprs, pre, *value, mu, u, mu_eff_ref, u_zs_ref, memo);
+            *value = rewrite_helmert_expr(
+                exprs, pre, *value, mu, u, mu_eff_ref, u_zs_ref, scale_opt, memo,
+            );
             for a in args {
-                *a = rewrite_helmert_expr(exprs, pre, *a, mu, u, mu_eff_ref, u_zs_ref, memo);
+                *a = rewrite_helmert_expr(
+                    exprs, pre, *a, mu, u, mu_eff_ref, u_zs_ref, scale_opt, memo,
+                );
             }
         }
         FactorKind::Potential { expr, .. } => {
-            *expr = rewrite_helmert_expr(exprs, pre, *expr, mu, u, mu_eff_ref, u_zs_ref, memo);
+            *expr = rewrite_helmert_expr(
+                exprs, pre, *expr, mu, u, mu_eff_ref, u_zs_ref, scale_opt, memo,
+            );
         }
         _ => {}
     }
     if let Some(m) = &mut f.modifier {
-        rewrite_helmert_modifier(exprs, pre, m, mu, u, mu_eff_ref, u_zs_ref, memo);
+        rewrite_helmert_modifier(exprs, pre, m, mu, u, mu_eff_ref, u_zs_ref, scale_opt, memo);
     }
 }
 
@@ -1050,23 +1214,30 @@ fn rewrite_helmert_modifier(
     u: VarId,
     mu_eff_ref: ExprId,
     u_zs_ref: ExprId,
+    scale_opt: Option<ExprId>,
     memo: &mut BTreeMap<ExprId, ExprId>,
 ) {
     match m {
         DistModifier::Trunc(b) | DistModifier::Cens(b) => {
             if let Some(l) = &mut b.lo {
-                *l = rewrite_helmert_expr(exprs, pre, *l, mu, u, mu_eff_ref, u_zs_ref, memo);
+                *l = rewrite_helmert_expr(
+                    exprs, pre, *l, mu, u, mu_eff_ref, u_zs_ref, scale_opt, memo,
+                );
             }
             if let Some(u_e) = &mut b.hi {
-                *u_e = rewrite_helmert_expr(exprs, pre, *u_e, mu, u, mu_eff_ref, u_zs_ref, memo);
+                *u_e = rewrite_helmert_expr(
+                    exprs, pre, *u_e, mu, u, mu_eff_ref, u_zs_ref, scale_opt, memo,
+                );
             }
         }
         DistModifier::Weight(e) | DistModifier::Mi { is_missing: e } => {
-            *e = rewrite_helmert_expr(exprs, pre, *e, mu, u, mu_eff_ref, u_zs_ref, memo);
+            *e = rewrite_helmert_expr(exprs, pre, *e, mu, u, mu_eff_ref, u_zs_ref, scale_opt, memo);
         }
         DistModifier::Chain(v) => {
             for item in v {
-                rewrite_helmert_modifier(exprs, pre, item, mu, u, mu_eff_ref, u_zs_ref, memo);
+                rewrite_helmert_modifier(
+                    exprs, pre, item, mu, u, mu_eff_ref, u_zs_ref, scale_opt, memo,
+                );
             }
         }
     }

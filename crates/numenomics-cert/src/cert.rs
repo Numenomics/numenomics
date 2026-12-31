@@ -1103,6 +1103,9 @@ pub struct HelmertCollapseWitness {
     pub sigma: ExprId,
     /// Fresh replacement joint collapsed prior factor in `post.factors`.
     pub collapsed_prior_factor: FactorId,
+    /// If `true`, `u_zs` is non-centered (`u_zs_scaled = sigma * u_zs`, `u_zs ~ N_G(0, I)`),
+    /// eliminating Neal's funnel when `sigma` is a random hierarchical scale parameter.
+    pub non_centered_zs: bool,
 }
 
 impl HelmertCollapseWitness {
@@ -1118,6 +1121,7 @@ impl HelmertCollapseWitness {
         enc.write_u32(self.tau_0.0);
         enc.write_u32(self.sigma.0);
         enc.write_u32(self.collapsed_prior_factor.0);
+        enc.write_tag(u8::from(self.non_centered_zs));
     }
 }
 

@@ -1116,9 +1116,30 @@ fn apply_non_centerings(
         let u_zs = probe
             .value(plan, hc.u_zs_var)
             .ok_or_else(|| format!("no state for `{}`", hc.u_zs_name))?;
+        let k = u_zs.len();
         #[allow(clippy::cast_precision_loss)]
         {
-            log_jacobian += 0.5 * (u_zs.len() as f64).ln();
+            log_jacobian += 0.5 * (k as f64).ln();
+        }
+        if hc.non_centered_zs && k > 1 {
+            let sig_model = Model {
+                exprs: plan.post_constrained.exprs.clone(),
+                emits: vec![EmitDecl {
+                    name: "sigma".to_owned(),
+                    expr: hc.sigma,
+                    ty: Ty::scalar_real(Stage::Param),
+                    span: plan.model.span,
+                }],
+                ..plan.model.clone()
+            };
+            let vals = RefInterpreter::new(&sig_model)
+                .eval_emits(data, &scratch)
+                .map_err(|o| format!("Helmert sigma eval for `{}` failed: {o:?}", hc.group_name))?;
+            let sigma = vals["sigma"][0];
+            #[allow(clippy::cast_precision_loss)]
+            {
+                log_jacobian += ((k - 1) as f64) * sigma.ln();
+            }
         }
     }
 

@@ -384,11 +384,13 @@ pub fn qr_thin_row_major(
             r_thin[i * ncols + j] = r[i * ncols + j];
         }
     }
+    #[allow(clippy::cast_precision_loss)]
+    let rel_rank_tol = (16.0 * (nrows.max(ncols) as f64) * f64::EPSILON).max(1e-13);
     for j in 0..ncols {
         let col_norm = col_two_norm(a, nrows, ncols, j);
         if col_norm == 0.0
             || !col_norm.is_finite()
-            || r_thin[j * ncols + j].abs() <= 1e-13 * col_norm
+            || r_thin[j * ncols + j].abs() <= rel_rank_tol * col_norm
         {
             return Err("qr_thin requires a full-column-rank matrix");
         }

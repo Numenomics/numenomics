@@ -15,9 +15,10 @@ use numenomics_algo::mams::{MamsConfig, run_mams_chain, run_mams_local};
 use numenomics_algo::nuts::{NutsConfig, run_nuts_chain, run_nuts_local};
 use numenomics_cascade::{CascadeConfig, Target, run_cascade};
 use numenomics_cert::{
-    ProvenRewriteEntry, RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
-    RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate, UnverifiedEntry,
-    VerificationReceipt,
+    ProvenRewriteEntry, RULE_DENSE_GP_MARGINAL, RULE_FP_STABILIZE, RULE_HELMERT_COLLAPSE,
+    RULE_HMM_MARGINAL, RULE_KRONECKER_GP_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
+    RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_NON_CENTER, RULE_PARTIAL_CENTER, RULE_THIN_QR,
+    RewriteCertificate, UnverifiedEntry, VerificationReceipt,
 };
 use numenomics_core::oracle::{
     CapabilitySet, DensityEvaluator, DensityOracle, DensitySemantics, DerivativeSource,
@@ -2408,6 +2409,7 @@ fn build_verification_receipt(
     VerificationReceipt::new(model_name, model_hash, proven, Vec::new(), unverified, true)
 }
 
+#[allow(clippy::too_many_lines)]
 fn render_mermaid_graph(plan: &CompiledPlan, orig_dim: usize, reduced_dim: usize) -> String {
     let mut out = String::from("flowchart LR\n");
     let model_label = escape_mermaid_label(&plan.model.name);
@@ -2461,6 +2463,68 @@ fn render_mermaid_graph(plan: &CompiledPlan, orig_dim: usize, reduced_dim: usize
             &format!("P4MV_{step}"),
             &title,
             &mv.certificate,
+        );
+    }
+    for gp in &plan.dense_gp_eliminations {
+        step += 1;
+        let title = format!("Pass 4: DenseGP {}", gp.eliminated_name);
+        prev = push_mermaid_cert_node(
+            &mut out,
+            &prev,
+            &format!("P4GP_{step}"),
+            &title,
+            &gp.certificate,
+        );
+    }
+    for kgp in &plan.kronecker_gp_eliminations {
+        step += 1;
+        let target = kgp
+            .eliminated_name
+            .as_deref()
+            .unwrap_or(kgp.obs_var_name.as_str());
+        let title = format!("Pass 4: KroneckerGP {target}");
+        prev = push_mermaid_cert_node(
+            &mut out,
+            &prev,
+            &format!("P4KGP_{step}"),
+            &title,
+            &kgp.certificate,
+        );
+    }
+    for qr in &plan.thin_qr_rewrites {
+        step += 1;
+        let title = format!("Pass 5: ThinQR {}", qr.beta_name);
+        prev = push_mermaid_cert_node(
+            &mut out,
+            &prev,
+            &format!("P5QR_{step}"),
+            &title,
+            &qr.certificate,
+        );
+    }
+    for hc in &plan.helmert_collapses {
+        step += 1;
+        let title = format!(
+            "Pass 5: HelmertCollapse {}+{}",
+            hc.intercept_name, hc.group_name
+        );
+        prev = push_mermaid_cert_node(
+            &mut out,
+            &prev,
+            &format!("P5HC_{step}"),
+            &title,
+            &hc.certificate,
+        );
+    }
+    for pc in &plan.partial_centerings {
+        step += 1;
+        let title = format!("Pass 5: PartialCenter {}", pc.centered_name);
+        prev = push_mermaid_cert_node(
+            &mut out,
+            &prev,
+            &format!("P5PC_{step}"),
+            &title,
+            &pc.certificate,
         );
     }
     for nc in &plan.non_centerings {
@@ -2526,6 +2590,11 @@ fn build_decision_list(plan: &CompiledPlan) -> Vec<DecisionJson> {
     let mut hmm_iter = plan.hmm_marginals.iter();
     let mut elim_iter = plan.eliminations.iter();
     let mut mv_iter = plan.mv_eliminations.iter();
+    let mut gp_iter = plan.dense_gp_eliminations.iter();
+    let mut kgp_iter = plan.kronecker_gp_eliminations.iter();
+    let mut qr_iter = plan.thin_qr_rewrites.iter();
+    let mut hc_iter = plan.helmert_collapses.iter();
+    let mut pc_iter = plan.partial_centerings.iter();
     let mut nc_iter = plan.non_centerings.iter();
     plan.decisions
         .iter()
@@ -2549,6 +2618,19 @@ fn build_decision_list(plan: &CompiledPlan) -> Vec<DecisionJson> {
                     }
                     (4, RULE_LOGQUAD_BLOCK_DIAG_MV) => {
                         mv_iter.next().map(|mv| mv.certificate.digest.to_hex())
+                    }
+                    (4, RULE_DENSE_GP_MARGINAL) => {
+                        gp_iter.next().map(|gp| gp.certificate.digest.to_hex())
+                    }
+                    (4, RULE_KRONECKER_GP_MARGINAL) => {
+                        kgp_iter.next().map(|k| k.certificate.digest.to_hex())
+                    }
+                    (5, RULE_THIN_QR) => qr_iter.next().map(|q| q.certificate.digest.to_hex()),
+                    (5, RULE_HELMERT_COLLAPSE) => {
+                        hc_iter.next().map(|h| h.certificate.digest.to_hex())
+                    }
+                    (5, RULE_PARTIAL_CENTER) => {
+                        pc_iter.next().map(|p| p.certificate.digest.to_hex())
                     }
                     (5, RULE_NON_CENTER) => nc_iter.next().map(|nc| nc.certificate.digest.to_hex()),
                     _ => None,
@@ -2581,16 +2663,34 @@ fn build_decision_list(plan: &CompiledPlan) -> Vec<DecisionJson> {
 ///    `plan.pre_density.state_vars` present in `first.values`, so future Pass 3/4 rewrites never
 ///    silently drop public parameters while never leaking Pass 5 auxiliaries or `emit` aliases.
 fn ordered_public_params<'a>(plan: &'a CompiledPlan, first: &Draw) -> Vec<(&'a str, usize)> {
-    let nc_z_names: BTreeSet<&str> = plan
+    // Filter out ALL internal Pass 5 reparameterization auxiliaries (`non_centerings`,
+    // `partial_centerings`, `thin_qr_rewrites`, and `helmert_collapses`) so internal transformed
+    // state variables never leak as public user parameters.
+    let pass5_aux_names: BTreeSet<&str> = plan
         .non_centerings
         .iter()
         .map(|nc| nc.non_centered_name.as_str())
+        .chain(
+            plan.partial_centerings
+                .iter()
+                .map(|pc| pc.partial_name.as_str()),
+        )
+        .chain(
+            plan.thin_qr_rewrites
+                .iter()
+                .map(|qr| qr.theta_name.as_str()),
+        )
+        .chain(
+            plan.helmert_collapses
+                .iter()
+                .flat_map(|hc| [hc.mu_eff_name.as_str(), hc.u_zs_name.as_str()]),
+        )
         .collect();
 
     let mut ordered = Vec::new();
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut push_if_public = |name: &'a str| {
-        if nc_z_names.contains(name) || !is_public_fit_quantity(&plan.model, name) {
+        if pass5_aux_names.contains(name) || !is_public_fit_quantity(&plan.model, name) {
             return;
         }
         if let Some(vals) = first.values.get(name)
@@ -2632,9 +2732,25 @@ fn ordered_public_params<'a>(plan: &'a CompiledPlan, first: &Draw) -> Vec<(&'a s
                 .map(|gp| gp.eliminated_name.as_str()),
         )
         .chain(
+            plan.kronecker_gp_eliminations
+                .iter()
+                .filter_map(|kgp| kgp.eliminated_name.as_deref()),
+        )
+        .chain(
             plan.dynamic_block_eliminations
                 .iter()
                 .flat_map(|db| db.vars.iter().map(|v| v.name.as_str())),
+        )
+        .chain(plan.thin_qr_rewrites.iter().map(|qr| qr.beta_name.as_str()))
+        .chain(
+            plan.helmert_collapses
+                .iter()
+                .flat_map(|hc| [hc.intercept_name.as_str(), hc.group_name.as_str()]),
+        )
+        .chain(
+            plan.partial_centerings
+                .iter()
+                .map(|pc| pc.centered_name.as_str()),
         )
         .chain(plan.non_centerings.iter().map(|n| n.centered_name.as_str()));
     for name in reconstructed_names {

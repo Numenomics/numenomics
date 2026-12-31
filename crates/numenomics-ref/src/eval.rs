@@ -1935,12 +1935,12 @@ impl<'a> EvalContext<'a> {
                             }
                         }
                     } else if kernel.0 == HELMERT_COLLAPSED_PRIOR_KERNEL {
-                        if args.len() != 5 {
+                        if args.len() != 5 && args.len() != 6 {
                             return Err(Outcome::Fault {
                                 site,
                                 kind: FaultKind::DimensionMismatch,
                                 message: format!(
-                                    "`{HELMERT_COLLAPSED_PRIOR_KERNEL}` expects 5 arguments, got {}",
+                                    "`{HELMERT_COLLAPSED_PRIOR_KERNEL}` expects 5 or 6 arguments, got {}",
                                     args.len()
                                 ),
                             });
@@ -1963,13 +1963,19 @@ impl<'a> EvalContext<'a> {
                             .eval_expr_inner(args[4], custom_kernel.as_deref_mut())?
                             .to_scalar(site)?
                             .as_f64(site)?;
+                        let non_centered_zs = args.len() == 6
+                            && self
+                                .eval_expr_inner(args[5], custom_kernel.as_deref_mut())?
+                                .to_scalar(site)?
+                                .as_f64(site)?
+                                != 0.0;
                         let k = u_zs.len();
-                        if k < 2 {
+                        if k < 1 {
                             return Err(Outcome::Fault {
                                 site,
                                 kind: FaultKind::DimensionMismatch,
                                 message: format!(
-                                    "`{HELMERT_COLLAPSED_PRIOR_KERNEL}` requires K >= 2, got {k}"
+                                    "`{HELMERT_COLLAPSED_PRIOR_KERNEL}` requires K >= 1, got {k}"
                                 ),
                             });
                         }
@@ -1978,15 +1984,24 @@ impl<'a> EvalContext<'a> {
                         }
                         #[allow(clippy::cast_precision_loss)]
                         let k_f = k as f64;
-                        #[allow(clippy::cast_precision_loss)]
-                        let g_f = (k - 1) as f64;
                         let ln_2pi = (2.0 * std::f64::consts::PI).ln();
                         let v_tot = tau_0 * tau_0 + (sigma * sigma) / k_f;
                         let lp_mu = -0.5 * (ln_2pi + v_tot.ln())
                             - 0.5 * (mu_eff - mu_0) * (mu_eff - mu_0) / v_tot;
-                        let sum_sq: f64 = u_zs.iter().map(|v| v * v).sum();
-                        let lp_v =
-                            -0.5 * g_f * ln_2pi - g_f * sigma.ln() - 0.5 * sum_sq / (sigma * sigma);
+                        let lp_v = if k == 1 {
+                            0.0
+                        } else {
+                            #[allow(clippy::cast_precision_loss)]
+                            let g_f = (k - 1) as f64;
+                            let sum_sq: f64 = u_zs.iter().map(|v| v * v).sum();
+                            if non_centered_zs {
+                                -0.5 * g_f * ln_2pi - 0.5 * sum_sq
+                            } else {
+                                -0.5 * g_f * ln_2pi
+                                    - g_f * sigma.ln()
+                                    - 0.5 * sum_sq / (sigma * sigma)
+                            }
+                        };
                         Ok(Tensor::scalar(Scalar::Real(lp_mu + lp_v)))
                     } else if kernel.0 == PARTIAL_CENTER_FWD_KERNEL {
                         if args.len() < 4 {

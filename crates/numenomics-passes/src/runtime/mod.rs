@@ -117,6 +117,7 @@ struct HelmertBlock {
     mu_0: ScalarParamRef,
     tau_0: ScalarParamRef,
     sigma: ScalarParamRef,
+    non_centered_zs: bool,
 }
 
 /// Bound concrete data for executing a [`CompiledPlan`].
@@ -590,9 +591,9 @@ impl ReducedPosterior {
         let mut helmert_blocks = Vec::with_capacity(plan.helmert_collapses.len());
         for hc in &plan.helmert_collapses {
             let group_len = resolve_dim_len_checked(&plan.model, hc.plate_dim, &data.dim_sizes)?;
-            if group_len < 2 {
+            if group_len < 1 {
                 return Err(format!(
-                    "Helmert collapse `{}` requires group dim `{}` >= 2, got {group_len}",
+                    "Helmert collapse `{}` requires group dim `{}` >= 1, got {group_len}",
                     hc.group_name, hc.plate_dim_name
                 ));
             }
@@ -614,6 +615,7 @@ impl ReducedPosterior {
                 mu_0,
                 tau_0,
                 sigma,
+                non_centered_zs: hc.non_centered_zs,
             });
         }
 
@@ -1028,9 +1030,9 @@ impl ReducedPosterior {
         let mut helmert_blocks = Vec::with_capacity(plan.helmert_collapses.len());
         for hc in &plan.helmert_collapses {
             let group_len = resolve_dim_len_checked(&plan.model, hc.plate_dim, &data.dim_sizes)?;
-            if group_len < 2 {
+            if group_len < 1 {
                 return Err(format!(
-                    "Helmert collapse `{}` requires group dim `{}` >= 2, got {group_len}",
+                    "Helmert collapse `{}` requires group dim `{}` >= 1, got {group_len}",
                     hc.group_name, hc.plate_dim_name
                 ));
             }
@@ -1052,6 +1054,7 @@ impl ReducedPosterior {
                 mu_0,
                 tau_0,
                 sigma,
+                non_centered_zs: hc.non_centered_zs,
             });
         }
 
@@ -1561,13 +1564,17 @@ impl ReducedPosterior {
             .get(block_idx)
             .ok_or_else(|| format!("Helmert block {block_idx} out of range"))?;
         let mu_eff = theta[blk.mu_eff_offset];
-        let u_zs = theta[blk.u_zs_offset..blk.u_zs_offset + blk.group_len].to_vec();
         let mu_0 = blk.mu_0.eval(&theta);
         let tau_0 = blk.tau_0.eval(&theta);
         let sigma = blk.sigma.eval(&theta);
         if !(tau_0 > 0.0 && tau_0.is_finite() && sigma > 0.0 && sigma.is_finite()) {
             return Err("Helmert collapse prior scales must be strictly positive".into());
         }
+        let scale_u = if blk.non_centered_zs { sigma } else { 1.0 };
+        let u_zs: Vec<f64> = theta[blk.u_zs_offset..blk.u_zs_offset + blk.group_len]
+            .iter()
+            .map(|&v| scale_u * v)
+            .collect();
         let (mean_m, sd_m) =
             helmert_conditional_redraw_moments(mu_eff, mu_0, tau_0, sigma, blk.group_len);
         Ok((mean_m, sd_m, mu_eff, u_zs))
@@ -2142,8 +2149,9 @@ impl ReducedPosterior {
             let m = mean_m + sd_m * rng.normal_f64();
             rest[mu_abs - plan.theta_buf_len] = mu_eff - m;
             let u_rel = u_abs - plan.theta_buf_len;
+            let scale_u = if blk.non_centered_zs { sigma } else { 1.0 };
             for g in 0..blk.group_len {
-                rest[u_rel + g] = m + theta[blk.u_zs_offset + g];
+                rest[u_rel + g] = m + scale_u * theta[blk.u_zs_offset + g];
             }
         }
 
@@ -2959,8 +2967,9 @@ impl Posterior for ReducedPosterior {
             let m = mean_m + sd_m * rng.normal_f64();
             draw.values
                 .insert(blk.intercept_name.clone(), vec![mu_eff - m]);
+            let scale_u = if blk.non_centered_zs { sigma } else { 1.0 };
             let u_vals: Vec<f64> = (0..blk.group_len)
-                .map(|g| m + theta[blk.u_zs_offset + g])
+                .map(|g| m + scale_u * theta[blk.u_zs_offset + g])
                 .collect();
             draw.values.insert(blk.group_name.clone(), u_vals);
         }

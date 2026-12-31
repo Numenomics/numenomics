@@ -7339,6 +7339,7 @@ fn exprs_match_helmert_sum(
     u: VarId,
     mu_eff: VarId,
     u_zs: VarId,
+    scale_opt: Option<ExprId>,
 ) -> bool {
     let is_u_use =
         |d: &Density<Constrained>, e: ExprId, target: VarId| -> Option<Option<(DimId, ExprId)>> {
@@ -7357,6 +7358,30 @@ fn exprs_match_helmert_sum(
             }
             None
         };
+    let unwrap_scaled_u_zs = |e: ExprId| -> Option<ExprId> {
+        match scale_opt {
+            None => Some(e),
+            Some(sig) => {
+                let ExprKind::Map {
+                    op: MapOp::Mul,
+                    args,
+                } = &post.exprs.get(e)?.kind
+                else {
+                    return None;
+                };
+                if args.len() != 2 {
+                    return None;
+                }
+                if args[0] == sig {
+                    Some(args[1])
+                } else if args[1] == sig {
+                    Some(args[0])
+                } else {
+                    None
+                }
+            }
+        }
+    };
 
     if let (
         Some(ExprKind::Map {
@@ -7373,15 +7398,21 @@ fn exprs_match_helmert_sum(
     ) && a1.len() == 2
         && a2.len() == 2
     {
-        // Check `mu + u[idx] -> mu_eff + u_zs[idx]` or `u[idx] + mu -> u_zs[idx] + mu_eff`.
+        // Check `mu + u[idx] -> mu_eff + [sigma *] u_zs[idx]` (and commuted operand orders).
         let check_pair = |m1: ExprId, u1: ExprId, m2: ExprId, u2: ExprId| -> bool {
             if !is_direct_var_ref(pre, m1, mu) || !is_direct_var_ref(post, m2, mu_eff) {
                 return false;
             }
-            match (is_u_use(pre, u1, u), is_u_use(post, u2, u_zs)) {
+            let Some(u2_inner) = unwrap_scaled_u_zs(u2) else {
+                return false;
+            };
+            match (is_u_use(pre, u1, u), is_u_use(post, u2_inner, u_zs)) {
                 (Some(None), Some(None)) => true,
                 (Some(Some((d1, i1))), Some(Some((d2, i2)))) => {
-                    d1 == d2 && exprs_match_helmert_sum(pre, post, i1, i2, mu, u, mu_eff, u_zs)
+                    d1 == d2
+                        && exprs_match_helmert_sum(
+                            pre, post, i1, i2, mu, u, mu_eff, u_zs, scale_opt,
+                        )
                 }
                 _ => false,
             }
@@ -7410,7 +7441,7 @@ fn exprs_match_helmert_sum(
     };
     pairs
         .into_iter()
-        .all(|(a, b)| exprs_match_helmert_sum(pre, post, a, b, mu, u, mu_eff, u_zs))
+        .all(|(a, b)| exprs_match_helmert_sum(pre, post, a, b, mu, u, mu_eff, u_zs, scale_opt))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7423,11 +7454,12 @@ fn factors_match_helmert_sum(
     u: VarId,
     mu_eff: VarId,
     u_zs: VarId,
+    scale_opt: Option<ExprId>,
 ) -> bool {
     if pre_f.id != post_f.id || pre_f.plates != post_f.plates {
         return false;
     }
-    let check = |a, b| exprs_match_helmert_sum(pre, post, a, b, mu, u, mu_eff, u_zs);
+    let check = |a, b| exprs_match_helmert_sum(pre, post, a, b, mu, u, mu_eff, u_zs, scale_opt);
     if !modifiers_match_with_fn(pre_f.modifier.as_ref(), post_f.modifier.as_ref(), &check) {
         return false;
     }
@@ -7645,6 +7677,7 @@ fn verify_helmert_collapse(
             "deterministic_vars count must be preserved by Helmert collapse".into(),
         ));
     }
+    let scale_opt = w.non_centered_zs.then_some(w.sigma);
     for (pre_d, post_d) in pre.deterministic_vars.iter().zip(&post.deterministic_vars) {
         if pre_d.id != post_d.id
             || pre_d.name != post_d.name
@@ -7667,6 +7700,7 @@ fn verify_helmert_collapse(
                     w.group_var,
                     w.mu_eff_var,
                     w.u_zs_var,
+                    scale_opt,
                 ) => {}
             _ => {
                 return Err(invalid(
@@ -7701,6 +7735,7 @@ fn verify_helmert_collapse(
             w.group_var,
             w.mu_eff_var,
             w.u_zs_var,
+            scale_opt,
         ) {
             return Err(invalid(format!(
                 "factor {:?} uses mu or u outside combined mu + u[...] sum",
@@ -7722,7 +7757,8 @@ fn verify_helmert_collapse(
                 post.exprs.get(*expr).map(|n| &n.kind),
                 Some(ExprKind::Call { kernel, args })
                     if kernel.0 == HELMERT_COLLAPSED_PRIOR_KERNEL
-                        && args.len() == 5
+                        && ((w.non_centered_zs && args.len() == 6 && is_const_real_val(post, args[5], 1.0))
+                            || (!w.non_centered_zs && args.len() == 5))
                         && is_direct_var_ref(post, args[0], w.mu_eff_var)
                         && is_direct_var_ref(post, args[1], w.u_zs_var)
                         && args[2] == w.mu_0
@@ -8324,12 +8360,10 @@ fn verify_kronecker_gp(
                     return Err(CertError::LeakedVariableReference(elim_var));
                 }
             }
-            if !matches!(
-                post.exprs.get(recon_expr).map(|n| &n.kind),
-                Some(ExprKind::Call { kernel, .. }) if kernel.0 == KERNEL_KRONECKER_GP_RECONSTRUCT
-            ) {
+            if !kronecker_gp_call_args_match(post, recon_expr, KERNEL_KRONECKER_GP_RECONSTRUCT, w) {
                 return Err(invalid(
-                    "reconstruct_expr must call kronecker_gp.reconstruct".into(),
+                    "reconstruct_expr must call kronecker_gp.reconstruct with exact witness arguments"
+                        .into(),
                 ));
             }
         }
@@ -8435,23 +8469,72 @@ fn verify_kronecker_gp(
     match &marg.kind {
         FactorKind::Potential {
             expr,
+            scope,
             role: PotentialRole::Raw,
-            ..
         } if marg.plates.is_empty()
             && marg.modifier.is_none()
-            && matches!(
-                post.exprs.get(*expr).map(|n| &n.kind),
-                Some(ExprKind::Call { kernel, .. }) if kernel.0 == KERNEL_KRONECKER_GP_MARGINAL
-            ) => {}
+            && scope.contains(&w.obs_var)
+            && w.eliminated_var.is_none_or(|ev| !scope.contains(&ev))
+            && kronecker_gp_call_args_match(post, *expr, KERNEL_KRONECKER_GP_MARGINAL, w) => {}
         _ => {
             return Err(invalid(
-                "marginal_factor_id must be unmodified plate-free Potential calling kronecker_gp.marginal"
+                "marginal_factor_id must be unmodified plate-free Potential calling kronecker_gp.marginal with exact witness arguments"
                     .into(),
             ));
         }
     }
 
     Ok(())
+}
+
+/// Verifies that `call_expr` in `post.exprs` invokes `expected_kernel` with the exact canonical
+/// argument sequence committed by `KroneckerGpWitness`:
+/// `[prior_mean, inputs1, inputs2, Atom::Ref(obs_var), obs_sd, ...params1, ...params2, ...j1?, ...j2?]`.
+fn kronecker_gp_call_args_match(
+    post: &Density<Constrained>,
+    call_expr: ExprId,
+    expected_kernel: &str,
+    w: &KroneckerGpWitness,
+) -> bool {
+    let Some(ExprKind::Call { kernel, args }) = post.exprs.get(call_expr).map(|n| &n.kind) else {
+        return false;
+    };
+    if kernel.0 != expected_kernel {
+        return false;
+    }
+    let p1_len = w.params1.len();
+    let p2_len = w.params2.len();
+    let j_len = usize::from(w.jitter1.is_some()) + usize::from(w.jitter2.is_some());
+    if args.len() != 5 + p1_len + p2_len + j_len {
+        return false;
+    }
+    if args[0] != w.prior_mean
+        || args[1] != w.inputs1
+        || args[2] != w.inputs2
+        || !is_direct_var_ref(post, args[3], w.obs_var)
+        || args[4] != w.obs_sd
+    {
+        return false;
+    }
+    if args[5..5 + p1_len] != w.params1[..] {
+        return false;
+    }
+    if args[5 + p1_len..5 + p1_len + p2_len] != w.params2[..] {
+        return false;
+    }
+    let mut j_idx = 5 + p1_len + p2_len;
+    if let Some(j1) = w.jitter1 {
+        if args[j_idx] != j1 {
+            return false;
+        }
+        j_idx += 1;
+    }
+    if let Some(j2) = w.jitter2
+        && args[j_idx] != j2
+    {
+        return false;
+    }
+    true
 }
 
 #[cfg(test)]

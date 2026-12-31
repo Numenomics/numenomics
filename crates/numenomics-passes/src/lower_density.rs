@@ -11,7 +11,7 @@ use crate::logquad_multi_obs::MultiObsBlockDiagElimination;
 use crate::non_center::{NonCenterRewrite, PartialCenterRewrite};
 use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use crate::runtime::BoundData;
-use crate::thin_qr::{ThinQrRewrite, invert_upper_triangular};
+use crate::thin_qr::{ThinQrConfig, ThinQrDesignReport, ThinQrRewrite, stan_scaled_thin_qr};
 use numenomics_cert::{DynamicBlockTermAccess, ObsIndexSpec};
 use numenomics_core::dense::{matrix_inverse_row_major, qr_thin_row_major};
 use numenomics_core::special::{HALF_LN_2PI, LN_PI, lgamma};
@@ -1501,6 +1501,11 @@ struct LowerCtx<'a> {
     has_mi_nonfinite_data: bool,
     /// `true` when lowering in unconstrained space (Pass 6 bijectors enforce param supports).
     unconstrained: bool,
+    /// Cached Stan-scaled thin-QR decompositions keyed by the design matrix `ExprId` so
+    /// row-dot models (`dot(Q_ast[i], theta)`) and `Q_ast` / `R_ast^{-1}` / `log_abs_det_inv`
+    /// compute QR exactly once per design matrix and enforce the same rank & condition-number
+    /// checks at bind time as at compile time.
+    thin_qr_cache: BTreeMap<ExprId, (Vec<DimId>, Vec<usize>, ThinQrDesignReport)>,
     always_outside_support: bool,
 }
 
@@ -1616,8 +1621,46 @@ impl<'a> LowerCtx<'a> {
             positive_data_vars,
             has_mi_nonfinite_data,
             unconstrained,
+            thin_qr_cache: BTreeMap::new(),
             always_outside_support: false,
         })
+    }
+
+    fn get_or_compute_thin_qr(
+        &mut self,
+        x_expr: ExprId,
+        kernel: &str,
+    ) -> Result<&(Vec<DimId>, Vec<usize>, ThinQrDesignReport), String> {
+        if !self.thin_qr_cache.contains_key(&x_expr) {
+            let mat = self.lower_expr(x_expr)?;
+            if mat.dims.len() != 2 {
+                return Err(format!(
+                    "`{kernel}` requires a 2D matrix, got shape {:?}",
+                    mat.shape
+                ));
+            }
+            let raw: Vec<f64> = mat
+                .data
+                .iter()
+                .map(|e| {
+                    e.as_const()
+                        .ok_or_else(|| format!("`{kernel}` requires a Static or Data stage matrix"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let report = stan_scaled_thin_qr(
+                &raw,
+                mat.shape[0],
+                mat.shape[1],
+                ThinQrConfig {
+                    force: true,
+                    ..ThinQrConfig::default()
+                },
+            )
+            .map_err(|reason| format!("`{kernel}`: {reason}"))?;
+            self.thin_qr_cache
+                .insert(x_expr, (mat.dims, mat.shape, report));
+        }
+        Ok(&self.thin_qr_cache[&x_expr])
     }
 
     /// Lowers one deterministic variable into `self.vars` from its certified `dv.init`.
@@ -1904,22 +1947,23 @@ impl<'a> LowerCtx<'a> {
             }
             Some(BijectorKind::ZeroSum { dim }) => {
                 let k_dim = self.dim_sizes[dim];
-                let u_len = k_dim.saturating_sub(1);
-                // Orthonormal Helmert matrix (matching runtime.rs zero_sum_forward), log|J| = 0.
+                // Exact O(K) suffix-sum orthonormal Helmert transform (bit-equivalent to the
+                // O(K^2) triangular matrix-vector product `H * u` in runtime.rs, log|J| = 0).
                 let mut out = vec![Expr::c(0.0); k_dim];
-                for j in 0..u_len {
-                    #[allow(clippy::cast_precision_loss)]
-                    let jf = (j + 1) as f64;
-                    let u = Expr::slot(lv.u_offset + j);
-                    let pos = 1.0 / (jf * (jf + 1.0)).sqrt();
-                    let neg = -jf * pos;
-                    for slot in out.iter_mut().take(j + 1) {
-                        *slot = slot.clone() + Expr::c(pos) * u.clone();
+                if k_dim > 1 {
+                    let mut suffix = Expr::c(0.0);
+                    for i in (1..k_dim).rev() {
+                        #[allow(clippy::cast_precision_loss)]
+                        let jf = i as f64;
+                        let pos = 1.0 / (jf * (jf + 1.0)).sqrt();
+                        let neg = -jf * pos;
+                        let u = Expr::slot(lv.u_offset + (i - 1));
+                        out[i] = self
+                            .builder
+                            .bind(&(suffix.clone() + Expr::c(neg) * u.clone()))?;
+                        suffix = self.builder.bind(&(suffix + Expr::c(pos) * u))?;
                     }
-                    out[j + 1] = out[j + 1].clone() + Expr::c(neg) * u;
-                }
-                for e in &mut out {
-                    *e = self.builder.bind(e)?;
+                    out[0] = suffix;
                 }
                 out
             }
@@ -2839,6 +2883,7 @@ impl<'a> LowerCtx<'a> {
             positive_data_vars: self.positive_data_vars.clone(),
             has_mi_nonfinite_data: self.has_mi_nonfinite_data,
             unconstrained: self.unconstrained,
+            thin_qr_cache: BTreeMap::new(),
             always_outside_support: false,
         };
         let else_ctx = Self {
@@ -2855,6 +2900,7 @@ impl<'a> LowerCtx<'a> {
             positive_data_vars: self.positive_data_vars.clone(),
             has_mi_nonfinite_data: self.has_mi_nonfinite_data,
             unconstrained: self.unconstrained,
+            thin_qr_cache: BTreeMap::new(),
             always_outside_support: false,
         };
         (captured, then_ctx, else_ctx)
@@ -5080,6 +5126,46 @@ impl<'a> LowerCtx<'a> {
                 .ok_or_else(|| format!("unresolved variable reference {vid:?}"))?;
             return gather_tensor(src, dim, axis_occ, &idx_t);
         }
+        // Fast path for row-dot Thin-QR (`Q_ast[i]` inside `plate i in N`): compute and cache
+        // `stan_scaled_thin_qr` once per design matrix and slice only the `P` entries of row `i`.
+        if !self.expr_overrides.contains_key(&source)
+            && axis_occ == 0
+            && let Some(ExprKind::Call { kernel, args }) =
+                self.density.exprs.get(source).map(|n| &n.kind)
+            && kernel.0 == THIN_QR_Q_AST_KERNEL
+            && args.len() == 1
+        {
+            let x_expr = args[0];
+            let idx_t = self.lower_expr(index)?;
+            if idx_t.dims.is_empty()
+                && let Some(raw_idx) = idx_t.data[0].as_const()
+            {
+                let (dims, shape, report) =
+                    self.get_or_compute_thin_qr(x_expr, THIN_QR_Q_AST_KERNEL)?;
+                if dims.len() == 2 && dims[0] == dim {
+                    let n = shape[0];
+                    let p = shape[1];
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    if !raw_idx.is_finite()
+                        || raw_idx < 0.0
+                        || raw_idx.fract() != 0.0
+                        || (raw_idx as usize) >= n
+                    {
+                        return Err(format!(
+                            "gather index {raw_idx} out of bounds for `{THIN_QR_Q_AST_KERNEL}` dim size {n}"
+                        ));
+                    }
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let row = raw_idx as usize;
+                    let row_slice: Vec<Expr> = report.q_ast[row * p..(row + 1) * p]
+                        .iter()
+                        .copied()
+                        .map(Expr::c)
+                        .collect();
+                    return Ok(SymTensor::from_vec(vec![dims[1]], vec![p], row_slice));
+                }
+            }
+        }
         let src = self.lower_expr(source)?;
         let idx_t = self.lower_expr(index)?;
         gather_tensor(&src, dim, axis_occ, &idx_t)
@@ -5665,12 +5751,7 @@ impl<'a> LowerCtx<'a> {
             }
             return Ok(SymTensor::from_vec(base.dims, base.shape, out));
         }
-        if kernel == QR_THIN_Q_KERNEL
-            || kernel == QR_THIN_R_KERNEL
-            || kernel == THIN_QR_Q_AST_KERNEL
-            || kernel == THIN_QR_R_AST_INV_KERNEL
-            || kernel == THIN_QR_LOG_ABS_DET_INV_KERNEL
-        {
+        if kernel == QR_THIN_Q_KERNEL || kernel == QR_THIN_R_KERNEL {
             if args.len() != 1 {
                 return Err(format!(
                     "`{kernel}` expects 1 matrix argument, got {}",
@@ -5701,49 +5782,47 @@ impl<'a> LowerCtx<'a> {
                     q.into_iter().map(Expr::c).collect(),
                 ));
             }
-            if kernel == QR_THIN_R_KERNEL {
-                let k_dim = mat.dims[1];
-                let k_len = mat.shape[1];
-                return Ok(SymTensor::from_vec(
-                    vec![k_dim, k_dim],
-                    vec![k_len, k_len],
-                    r.into_iter().map(Expr::c).collect(),
+            let k_dim = mat.dims[1];
+            let k_len = mat.shape[1];
+            return Ok(SymTensor::from_vec(
+                vec![k_dim, k_dim],
+                vec![k_len, k_len],
+                r.into_iter().map(Expr::c).collect(),
+            ));
+        }
+        if kernel == THIN_QR_Q_AST_KERNEL
+            || kernel == THIN_QR_R_AST_INV_KERNEL
+            || kernel == THIN_QR_LOG_ABS_DET_INV_KERNEL
+        {
+            if args.len() != 1 {
+                return Err(format!(
+                    "`{kernel}` expects 1 matrix argument, got {}",
+                    args.len()
                 ));
             }
-            if mat.shape[0] < 2 {
-                return Err(format!("`{kernel}` requires N >= 2, got {}", mat.shape[0]));
-            }
-            #[allow(clippy::cast_precision_loss)]
-            let c = ((mat.shape[0] - 1) as f64).sqrt();
-            let p = mat.shape[1];
+            let (dims, shape, report) = self.get_or_compute_thin_qr(args[0], kernel)?;
             if kernel == THIN_QR_Q_AST_KERNEL {
                 return Ok(SymTensor::from_vec(
-                    mat.dims,
-                    mat.shape,
-                    q.into_iter().map(|v| Expr::c(c * v)).collect(),
+                    dims.clone(),
+                    shape.clone(),
+                    report.q_ast.iter().copied().map(Expr::c).collect(),
                 ));
             }
-            let r_ast: Vec<f64> = r.into_iter().map(|v| v / c).collect();
             if kernel == THIN_QR_LOG_ABS_DET_INV_KERNEL {
-                let mut log_det = 0.0_f64;
-                for i in 0..p {
-                    log_det -= r_ast[i * p + i].abs().ln();
-                }
-                return Ok(SymTensor::scalar(Expr::c(log_det)));
+                return Ok(SymTensor::scalar(Expr::c(report.log_abs_det_inv)));
             }
-            let r_ast_inv =
-                invert_upper_triangular(&r_ast, p).map_err(|e| format!("`{kernel}`: {e}"))?;
-            let k_dim = mat.dims[1];
+            let k_dim = dims[1];
+            let p = shape[1];
             return Ok(SymTensor::from_vec(
                 vec![k_dim, k_dim],
                 vec![p, p],
-                r_ast_inv.into_iter().map(Expr::c).collect(),
+                report.r_ast_inv.iter().copied().map(Expr::c).collect(),
             ));
         }
         if kernel == HELMERT_COLLAPSED_PRIOR_KERNEL {
-            if args.len() != 5 {
+            if args.len() != 5 && args.len() != 6 {
                 return Err(format!(
-                    "`{HELMERT_COLLAPSED_PRIOR_KERNEL}` expects 5 args, got {}",
+                    "`{HELMERT_COLLAPSED_PRIOR_KERNEL}` expects 5 or 6 args, got {}",
                     args.len()
                 ));
             }
@@ -5752,16 +5831,28 @@ impl<'a> LowerCtx<'a> {
             let mu_0 = self.lower_expr(args[2])?.as_scalar()?.clone();
             let tau_0 = self.lower_expr(args[3])?.as_scalar()?.clone();
             let sigma = self.lower_expr(args[4])?.as_scalar()?.clone();
+            let non_centered_zs = if args.len() == 6 {
+                let flag = self
+                    .lower_expr(args[5])?
+                    .as_scalar()?
+                    .as_const()
+                    .ok_or_else(|| {
+                        format!(
+                            "`{HELMERT_COLLAPSED_PRIOR_KERNEL}` 6th arg must be a static constant"
+                        )
+                    })?;
+                flag != 0.0
+            } else {
+                false
+            };
             let k = u_zs.data.len();
-            if k < 2 {
+            if k < 1 {
                 return Err(format!(
-                    "`{HELMERT_COLLAPSED_PRIOR_KERNEL}` requires K >= 2, got {k}"
+                    "`{HELMERT_COLLAPSED_PRIOR_KERNEL}` requires K >= 1, got {k}"
                 ));
             }
             #[allow(clippy::cast_precision_loss)]
             let k_f = k as f64;
-            #[allow(clippy::cast_precision_loss)]
-            let g_f = (k - 1) as f64;
             let s2 = self.builder.bind(&sigma.clone().square())?;
             let v_tot = self
                 .builder
@@ -5770,10 +5861,18 @@ impl<'a> LowerCtx<'a> {
             let lp_mu = Expr::c(-HALF_LN_2PI)
                 - Expr::c(0.5) * v_tot.clone().ln()
                 - Expr::c(0.5) * diff.square() / v_tot;
+            if k == 1 {
+                let total = self.builder.bind(&lp_mu)?;
+                return Ok(SymTensor::scalar(total));
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let g_f = (k - 1) as f64;
             let sum_sq = sum_exprs(u_zs.data.into_iter().map(Expr::square).collect());
-            let lp_v = Expr::c(-g_f * HALF_LN_2PI)
-                - Expr::c(g_f) * sigma.ln()
-                - Expr::c(0.5) * sum_sq / s2;
+            let lp_v = if non_centered_zs {
+                Expr::c(-g_f * HALF_LN_2PI) - Expr::c(0.5) * sum_sq
+            } else {
+                Expr::c(-g_f * HALF_LN_2PI) - Expr::c(g_f) * sigma.ln() - Expr::c(0.5) * sum_sq / s2
+            };
             let total = self.builder.bind(&(lp_mu + lp_v))?;
             return Ok(SymTensor::scalar(total));
         }
@@ -6748,6 +6847,7 @@ impl<'a> LowerCtx<'a> {
             positive_data_vars: self.positive_data_vars.clone(),
             has_mi_nonfinite_data: self.has_mi_nonfinite_data,
             unconstrained: self.unconstrained,
+            thin_qr_cache: BTreeMap::new(),
             always_outside_support: false,
         };
         let rhs_t = rhs_ctx.lower_expr(ode_def.rhs)?;

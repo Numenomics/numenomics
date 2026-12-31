@@ -49,6 +49,9 @@ pub enum KroneckerGpDeclineReason {
     NonConjugateObservation,
     /// Latent 2D GP variable leaks into an uncaptured factor or support bound.
     LeakedLatentReference,
+    /// Prior mean, observation scale, or kernel hyperparameter is a compound expression not
+    /// directly bindable by the specialized Kronecker GP runtime.
+    NonBindableExpression,
 }
 
 impl fmt::Display for KroneckerGpDeclineReason {
@@ -97,6 +100,12 @@ impl fmt::Display for KroneckerGpDeclineReason {
                 write!(
                     f,
                     "latent 2D GP variable leaks into another factor or support bound"
+                )
+            }
+            Self::NonBindableExpression => {
+                write!(
+                    f,
+                    "Kronecker GP prior mean or hyperparameter is a compound expression not directly bindable"
                 )
             }
         }
@@ -268,6 +277,14 @@ pub fn eliminate_kronecker_gp(
             });
             continue;
         }
+        if !is_bindable_kron_mean(pre, prior_mean, dim1, dim2) {
+            declines_out.push(KroneckerGpDecline {
+                target_name: f_decl.name.clone(),
+                reason: KroneckerGpDeclineReason::NonBindableExpression,
+                span: prior_f.span,
+            });
+            continue;
+        }
 
         // Find unique 2D plated Gaussian observation `observe y[i, j] ~ normal(f[i, j], sigma)`.
         let Some((obs_f, obs_var, obs_var_name, obs_sd)) =
@@ -288,6 +305,14 @@ pub fn eliminate_kronecker_gp(
             declines_out.push(KroneckerGpDecline {
                 target_name: f_decl.name.clone(),
                 reason: KroneckerGpDeclineReason::NonPositiveHyperparameter,
+                span: obs_f.span,
+            });
+            continue;
+        }
+        if !is_bindable_kron_scalar(pre, obs_sd) {
+            declines_out.push(KroneckerGpDecline {
+                target_name: f_decl.name.clone(),
+                reason: KroneckerGpDeclineReason::NonBindableExpression,
                 span: obs_f.span,
             });
             continue;
@@ -419,6 +444,16 @@ pub fn eliminate_kronecker_gp(
             declines_out.push(KroneckerGpDecline {
                 target_name: obs_decl.name.clone(),
                 reason: KroneckerGpDeclineReason::NonPositiveHyperparameter,
+                span: obs_f.span,
+            });
+            continue;
+        }
+        if !is_bindable_kron_mean(pre, prior_mean, dim1, dim2)
+            || !is_bindable_kron_scalar(pre, obs_sd)
+        {
+            declines_out.push(KroneckerGpDecline {
+                target_name: obs_decl.name.clone(),
+                reason: KroneckerGpDeclineReason::NonBindableExpression,
                 span: obs_f.span,
             });
             continue;
@@ -731,6 +766,9 @@ fn extract_factor_kernel(
             || eliminated_var.is_some_and(|e| expr_uses_var(d, p, e))
         {
             return Err(KroneckerGpDeclineReason::NonPositiveHyperparameter);
+        }
+        if !is_bindable_kron_scalar(d, p) {
+            return Err(KroneckerGpDeclineReason::NonBindableExpression);
         }
     }
     if let Some(j) = jitter
@@ -1054,6 +1092,102 @@ fn expr_has_any_plate_index(d: &Density<Constrained>, expr: ExprId) -> bool {
             lo.collect_exprs(&mut ch);
             ch.into_iter().any(|e| expr_has_any_plate_index(d, e))
         }
+    }
+}
+
+/// Post-Pass-5 compile-time invariant check: returns `true` iff every expression referenced by
+/// `kgp` remains directly bindable in `final_density` (`ReducedPosterior::bind` will succeed).
+#[must_use]
+pub(crate) fn kronecker_gp_bindable_in_density(
+    final_density: &Density<Constrained>,
+    kgp: &KroneckerGpElimination,
+) -> bool {
+    is_bindable_kron_mean(final_density, kgp.prior_mean, kgp.dim1, kgp.dim2)
+        && is_bindable_kron_scalar(final_density, kgp.obs_sd)
+        && kgp
+            .params1
+            .iter()
+            .chain(&kgp.params2)
+            .all(|&p| is_bindable_kron_scalar(final_density, p))
+}
+
+fn is_bindable_kron_scalar(d: &Density<Constrained>, expr: ExprId) -> bool {
+    match d.exprs.get(expr).map(|n| &n.kind) {
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(v)),
+            dims,
+        }) => dims.is_empty() && v.is_finite(),
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(_)),
+            dims,
+        }) => dims.is_empty(),
+        Some(ExprKind::Map {
+            op: MapOp::Neg,
+            args,
+        }) if args.len() == 1 => is_const_kron_num(d, args[0]),
+        Some(ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            dims,
+        }) if dims.is_empty() => {
+            d.state_vars.iter().any(|v| {
+                v.id == *vid
+                    && v.kind == VarKind::Param
+                    && v.ty.dtype == Dtype::Real
+                    && v.ty.dims.is_empty()
+            }) || d.data_vars.iter().any(|v| {
+                v.id == *vid
+                    && matches!(v.ty.dtype, Dtype::Real | Dtype::Int)
+                    && v.ty.dims.is_empty()
+            })
+        }
+        _ => false,
+    }
+}
+
+fn is_const_kron_num(d: &Density<Constrained>, expr: ExprId) -> bool {
+    match d.exprs.get(expr).map(|n| &n.kind) {
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(v)),
+            dims,
+        }) => dims.is_empty() && v.is_finite(),
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(_)),
+            dims,
+        }) => dims.is_empty(),
+        Some(ExprKind::Map {
+            op: MapOp::Neg,
+            args,
+        }) if args.len() == 1 => is_const_kron_num(d, args[0]),
+        _ => false,
+    }
+}
+
+fn is_bindable_kron_mean(d: &Density<Constrained>, expr: ExprId, dim1: DimId, dim2: DimId) -> bool {
+    match d.exprs.get(expr).map(|n| &n.kind) {
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Real(v)),
+            ..
+        }) => v.is_finite(),
+        Some(ExprKind::Atom {
+            atom: Atom::Const(Literal::Int(_)),
+            ..
+        }) => true,
+        Some(ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            dims,
+        }) if dims.is_empty() => {
+            d.state_vars.iter().any(|v| {
+                v.id == *vid
+                    && v.kind == VarKind::Param
+                    && v.ty.dtype == Dtype::Real
+                    && (v.ty.dims.is_empty() || v.ty.dims.as_slice() == [dim1, dim2])
+            }) || d.data_vars.iter().any(|v| {
+                v.id == *vid
+                    && v.ty.dtype == Dtype::Real
+                    && (v.ty.dims.is_empty() || v.ty.dims.as_slice() == [dim1, dim2])
+            })
+        }
+        _ => false,
     }
 }
 

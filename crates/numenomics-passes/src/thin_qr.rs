@@ -9,7 +9,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::logquad::support_bounds_use_var;
+use crate::logquad::{expr_uses_var, support_bounds_use_var};
 use crate::runtime::BoundData;
 use numenomics_cert::{
     CertError, CertWitness, RULE_THIN_QR, RewriteCertificate, THEOREM_THIN_QR, ThinQrWitness,
@@ -18,13 +18,18 @@ use numenomics_cert::{
 use numenomics_core::dense::qr_thin_row_major;
 use numenomics_model::{
     Atom, Constrained, Decision, DecisionStatus, Density, DimId, DistModifier, Dtype, Evidence,
-    ExprId, ExprKind, ExprStore, Factor, FactorId, FactorKind, Kernel, KernelId, KernelKind,
-    PotentialRole, Rewrite, RuleId, Size, SourceSpan, Stage, Support,
+    ExprId, ExprKind, ExprStore, Factor, FactorId, FactorKind, FactorRole, Kernel, KernelId,
+    KernelKind, PotentialRole, Rewrite, RuleId, Size, SourceSpan, Stage, Support,
     THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL, VarDecl, VarId,
     VarKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+
+/// Hard upper bound on the column-scaled condition number `kappa(X * diag(1 / ||X[:,j]||_2))`
+/// above which Stan-scaled Thin-QR is refused as numerically rank-deficient (even when
+/// `ThinQrConfig::force == true`). Prevents catastrophic cancellation in `R_ast^{-1} * theta`.
+pub const THIN_QR_HARD_MAX_COND_EST: f64 = 1e8;
 
 /// Threshold configuration controlling when automatic Stan-scaled Thin-QR fires on a design matrix.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -76,8 +81,13 @@ pub enum ThinQrDeclineReason {
     },
     /// Design matrix contains NaN or Inf entries.
     NonFiniteDesign,
-    /// Design matrix is rank-deficient (`rank(X) < P`, violating `R.det != 0`).
+    /// Design matrix is rank-deficient (`rank(X) < P`, violating `R.det != 0`) or exceeds the
+    /// hard column-scaled condition-number cap (`> 1e8`).
     RankDeficient,
+    /// Parameter `beta` has a hierarchical prior whose parameters depend on another model
+    /// parameter (e.g. `beta[j] ~ normal(0, tau)`), so Thin-QR is declined to avoid disrupting
+    /// hierarchical shrinkage / partial centering.
+    HierarchicalPrior,
     /// Design matrix is already well-conditioned / nearly orthogonal.
     WellConditioned {
         /// Maximum absolute off-diagonal column correlation.
@@ -101,7 +111,16 @@ impl fmt::Display for ThinQrDeclineReason {
                 write!(f, "design matrix has N={n} < P={p} (wide matrix)")
             }
             Self::NonFiniteDesign => write!(f, "design matrix contains non-finite entries"),
-            Self::RankDeficient => write!(f, "design matrix is rank-deficient (det R == 0)"),
+            Self::RankDeficient => {
+                write!(
+                    f,
+                    "design matrix is rank-deficient or exceeds hard condition-number cap (>{THIN_QR_HARD_MAX_COND_EST:.0e})"
+                )
+            }
+            Self::HierarchicalPrior => write!(
+                f,
+                "parameter prior depends on another model parameter (hierarchical shrinkage); declining Thin-QR"
+            ),
             Self::WellConditioned {
                 max_abs_col_corr,
                 cond_est,
@@ -232,7 +251,11 @@ pub fn invert_upper_triangular(r: &[f64], p: usize) -> Result<Vec<f64>, &'static
 /// # Errors
 /// Returns [`ThinQrDeclineReason`] if `N < 2`, `P < 2`, `N < P`, any entry is non-finite, or
 /// `X` is rank-deficient (`det R == 0`).
-#[allow(clippy::cast_precision_loss, clippy::many_single_char_names)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::many_single_char_names,
+    clippy::too_many_lines
+)]
 pub fn stan_scaled_thin_qr(
     x: &[f64],
     n: usize,
@@ -252,7 +275,71 @@ pub fn stan_scaled_thin_qr(
         return Err(ThinQrDeclineReason::NonFiniteDesign);
     }
 
+    // Maximum absolute off-diagonal column correlation (Pearson for non-constant columns,
+    // cosine similarity when either column is constant such as an intercept column) and
+    // column 2-norms for scale-invariant rank & condition-number checks.
+    let mut max_abs_col_corr = 0.0_f64;
+    let mut col_means = vec![0.0_f64; p];
+    let mut col_stds = vec![0.0_f64; p];
+    let mut col_norms = vec![0.0_f64; p];
+    for j in 0..p {
+        let mut s = 0.0;
+        let mut sq = 0.0;
+        for i in 0..n {
+            let v = x[i * p + j];
+            s += v;
+            sq += v * v;
+        }
+        let mean = s / (n as f64);
+        col_means[j] = mean;
+        col_norms[j] = sq.sqrt();
+        if !(col_norms[j] > 0.0 && col_norms[j].is_finite()) {
+            return Err(ThinQrDeclineReason::RankDeficient);
+        }
+        let mut var = 0.0;
+        for i in 0..n {
+            let d = x[i * p + j] - mean;
+            var += d * d;
+        }
+        col_stds[j] = var.sqrt();
+    }
+
     let (q, r) = qr_thin_row_major(n, p, x).map_err(|_| ThinQrDeclineReason::RankDeficient)?;
+
+    // Scaled diagonal rank tolerance (`max(N, P) * f64::EPSILON * col_norm`, with safety factor)
+    // and column-scaled condition number `kappa(X * diag(1 / col_norm))` hard cap (`1e8`,
+    // enforced EVEN when `cfg.force == true`).
+    let rel_rank_tol = (16.0 * (n.max(p) as f64) * f64::EPSILON).max(1e-13);
+    let mut r_unit = vec![0.0_f64; p * p];
+    let mut unit_diag_min = f64::INFINITY;
+    let mut unit_diag_max = 0.0_f64;
+    for i in 0..p {
+        let diag_abs = r[i * p + i].abs();
+        if !(diag_abs > rel_rank_tol * col_norms[i] && diag_abs.is_finite()) {
+            return Err(ThinQrDeclineReason::RankDeficient);
+        }
+        for j in i..p {
+            r_unit[i * p + j] = r[i * p + j] / col_norms[j];
+        }
+        let u_diag = r_unit[i * p + i].abs();
+        unit_diag_min = unit_diag_min.min(u_diag);
+        unit_diag_max = unit_diag_max.max(u_diag);
+    }
+    let r_unit_inv =
+        invert_upper_triangular(&r_unit, p).map_err(|_| ThinQrDeclineReason::RankDeficient)?;
+    let norm_ru = r_unit.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let norm_ru_inv = r_unit_inv.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let scaled_frob_cond = (norm_ru * norm_ru_inv) / (p as f64);
+    let scaled_diag_cond = if unit_diag_min > 0.0 {
+        unit_diag_max / unit_diag_min
+    } else {
+        f64::INFINITY
+    };
+    let scaled_cond_est = scaled_frob_cond.max(scaled_diag_cond);
+    if !scaled_cond_est.is_finite() || scaled_cond_est > THIN_QR_HARD_MAX_COND_EST {
+        return Err(ThinQrDeclineReason::RankDeficient);
+    }
+
     let c = ((n - 1) as f64).sqrt();
     let q_ast: Vec<f64> = q.into_iter().map(|v| c * v).collect();
     let r_ast: Vec<f64> = r.into_iter().map(|v| v / c).collect();
@@ -283,31 +370,6 @@ pub fn stan_scaled_thin_qr(
         f64::INFINITY
     };
     let cond_est = frob_cond.max(diag_cond);
-
-    // Maximum absolute off-diagonal column correlation (Pearson for non-constant columns,
-    // cosine similarity when either column is constant such as an intercept column).
-    let mut max_abs_col_corr = 0.0_f64;
-    let mut col_means = vec![0.0_f64; p];
-    let mut col_stds = vec![0.0_f64; p];
-    let mut col_norms = vec![0.0_f64; p];
-    for j in 0..p {
-        let mut s = 0.0;
-        let mut sq = 0.0;
-        for i in 0..n {
-            let v = x[i * p + j];
-            s += v;
-            sq += v * v;
-        }
-        let mean = s / (n as f64);
-        col_means[j] = mean;
-        col_norms[j] = sq.sqrt();
-        let mut var = 0.0;
-        for i in 0..n {
-            let d = x[i * p + j] - mean;
-            var += d * d;
-        }
-        col_stds[j] = var.sqrt();
-    }
     for j1 in 0..p {
         for j2 in (j1 + 1)..p {
             let corr =
@@ -439,6 +501,14 @@ pub fn thin_qr_one_with_data(
         if already_done.contains(&cand.beta_var) {
             continue;
         }
+        if prior_depends_on_other_param(pre, cand.beta_var) {
+            decisions_out.push(decline_decision(
+                &cand,
+                DecisionStatus::Skipped,
+                &ThinQrDeclineReason::HierarchicalPrior,
+            ));
+            continue;
+        }
         let n = match resolve_dim_for_qr(pre, cand.obs_dim, data) {
             Ok(v) => v,
             Err(detail) => {
@@ -509,6 +579,92 @@ fn decline_decision(
         spans: vec![cand.span],
         predicted_cost: None,
     }
+}
+
+/// Returns `true` iff any latent prior factor on `beta_var` references another model `Param`
+/// (directly or via deterministic variables), e.g. hierarchical shrinkage `beta[j] ~ normal(0, tau)`.
+fn prior_depends_on_other_param(pre: &Density<Constrained>, beta_var: VarId) -> bool {
+    let param_ids: BTreeSet<VarId> = pre
+        .state_vars
+        .iter()
+        .filter(|v| v.kind == VarKind::Param && v.id != beta_var)
+        .map(|v| v.id)
+        .collect();
+    if param_ids.is_empty() {
+        return false;
+    }
+    let expr_uses_other_param = |root: ExprId| -> bool {
+        let mut seen_e = BTreeSet::new();
+        let mut seen_v = BTreeSet::new();
+        let mut stack = vec![root];
+        while let Some(eid) = stack.pop() {
+            if !seen_e.insert(eid) {
+                continue;
+            }
+            let Some(node) = pre.exprs.get(eid) else {
+                continue;
+            };
+            match &node.kind {
+                ExprKind::Atom {
+                    atom: Atom::Ref(vid),
+                    ..
+                } => {
+                    if param_ids.contains(vid) {
+                        return true;
+                    }
+                    if seen_v.insert(*vid)
+                        && let Some(dv) = pre.deterministic_vars.iter().find(|v| v.id == *vid)
+                        && let Some(init) = dv.init
+                    {
+                        stack.push(init);
+                    }
+                }
+                ExprKind::Atom { .. } => {}
+                ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+                    stack.extend(args.iter().copied());
+                }
+                ExprKind::Reduce { arg, .. } => stack.push(*arg),
+                ExprKind::Gather { source, index, .. } => {
+                    stack.push(*source);
+                    stack.push(*index);
+                }
+                ExprKind::Contract { inputs, .. } => {
+                    stack.extend(inputs.iter().map(|(e, _)| *e));
+                }
+                ExprKind::Scan { init, body, .. } => {
+                    stack.push(*init);
+                    stack.push(*body);
+                }
+                ExprKind::LinOp(lo) => lo.collect_exprs(&mut stack),
+            }
+        }
+        false
+    };
+    for f in &pre.factors {
+        match &f.kind {
+            FactorKind::Dist {
+                role: FactorRole::Latent,
+                value,
+                args,
+                ..
+            } => {
+                if expr_uses_var(pre, *value, beta_var)
+                    && args.iter().any(|&a| expr_uses_other_param(a))
+                {
+                    return true;
+                }
+            }
+            FactorKind::Potential {
+                role: PotentialRole::Prior { target, .. },
+                expr,
+                ..
+            } if *target == beta_var && expr_uses_other_param(*expr) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn resolve_dim_for_qr(
