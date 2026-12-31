@@ -58,7 +58,7 @@ pub(crate) fn is_reserved_model_name(name: &str) -> bool {
         || numenomics_syntax::is_builtin_callable_name(name)
 }
 
-const CDF_FAMILIES: &str = "`.num` evaluates the CDF of normal, cauchy, double_exponential, exponential, lognormal, weibull and frechet only";
+const CDF_FAMILIES: &str = "`.num` evaluates the CDF of normal, cauchy, double_exponential, logistic, gumbel, exponential, lognormal, weibull, frechet and pareto only";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Block {
@@ -3561,6 +3561,7 @@ impl Emitter {
             kind: VarKind::Binding {
                 param: value.depends_on_param(),
                 defined: value.is_defined(Need::Always),
+                symmetric: value.is_symmetric(),
             },
             range,
         };
@@ -3955,13 +3956,21 @@ impl Emitter {
                 ("student_t", vec![nu.clone(), Expr::int(0), s.clone()], true)
             }
             (DistFamily::Laplace, args) => ("double_exponential", args.to_vec(), false),
+            (DistFamily::Logistic, args) => ("logistic", args.to_vec(), false),
+            (DistFamily::Gumbel, args) => ("gumbel", args.to_vec(), false),
             (DistFamily::Exponential, args) => ("exponential", args.to_vec(), false),
             (DistFamily::LogNormal, args) => ("lognormal", args.to_vec(), false),
             (DistFamily::Gamma, args) => ("gamma", args.to_vec(), false),
             (DistFamily::InvGamma, args) => ("inv_gamma", args.to_vec(), false),
             (DistFamily::Beta, args) => ("beta", args.to_vec(), false),
+            (DistFamily::BetaProportion, args) => ("beta_proportion", args.to_vec(), false),
+            (DistFamily::Pareto, args) => ("pareto", args.to_vec(), false),
             (DistFamily::MvNormal, args) => ("multi_normal", args.to_vec(), false),
             (DistFamily::MvNormalChol, args) => ("multi_normal_cholesky", args.to_vec(), false),
+            (DistFamily::MvStudentT, args) => ("multi_student_t", args.to_vec(), false),
+            (DistFamily::MvStudentTChol, args) => {
+                ("multi_student_t_cholesky", args.to_vec(), false)
+            }
             _ => {
                 return refuse(
                     format!(
@@ -4201,6 +4210,7 @@ impl Emitter {
         }
 
         let mut args = self.scope.exprs(args, line)?;
+        let mut override_family: Option<DistFamily> = None;
         let dist = match dists::glm_base(raw_dist) {
             Some(base) if args.len() >= 3 => {
                 let rest = args.split_off(3);
@@ -4218,16 +4228,60 @@ impl Emitter {
                 args = vec![Expr::int(0), Expr::int(1)];
                 "normal"
             }
+            _ if raw_dist == "chi_square" && args.len() == 1 => {
+                let nu = args.pop().expect("1 arg");
+                let half_nu = Expr::bin(BinOp::Mul, Expr::real(0.5), nu).map_err(at)?;
+                args = vec![half_nu, Expr::real(0.5)];
+                "gamma"
+            }
+            _ if raw_dist == "inv_chi_square" && args.len() == 1 => {
+                let nu = args.pop().expect("1 arg");
+                let half_nu = Expr::bin(BinOp::Mul, Expr::real(0.5), nu).map_err(at)?;
+                args = vec![half_nu, Expr::real(0.5)];
+                "inv_gamma"
+            }
+            _ if raw_dist == "rayleigh" && args.len() == 1 => {
+                let sigma = args.pop().expect("1 arg");
+                let scale = Expr::bin(BinOp::Mul, Expr::real(std::f64::consts::SQRT_2), sigma)
+                    .map_err(at)?;
+                args = vec![Expr::real(2.0), scale];
+                "weibull"
+            }
+            _ if raw_dist == "exp_mod_normal" && args.len() == 3 => {
+                let mut it = args.into_iter();
+                let (mu, sigma, lambda) = (
+                    it.next().expect("mu"),
+                    it.next().expect("sigma"),
+                    it.next().expect("lambda"),
+                );
+                if !lambda.is_valid_scale(self.scope.need) {
+                    return refuse(
+                        "exp_mod_normal with possibly non-positive lambda",
+                        "Stan rejects `lambda <= 0`; declare it with `<lower=0>`",
+                    )
+                    .map_err(at);
+                }
+                args = vec![mu, sigma, Expr::map1("inv", lambda)];
+                override_family = Some(DistFamily::ExGaussian);
+                "exp_mod_normal"
+            }
+            _ if raw_dist == "neg_binomial" && args.len() == 2 => {
+                let mut it = args.into_iter();
+                let (alpha, beta) = (it.next().expect("alpha"), it.next().expect("beta"));
+                if !beta.is_valid_scale(self.scope.need) {
+                    return refuse(
+                        "neg_binomial with possibly non-positive beta",
+                        "Stan rejects `beta <= 0`; declare it with `<lower=0>`",
+                    )
+                    .map_err(at);
+                }
+                let mu = Expr::real_div(alpha.clone(), beta).map_err(at)?;
+                args = vec![mu, alpha];
+                "neg_binomial_2"
+            }
             _ => raw_dist,
         };
-        let Some(mut family) = dists::family(dist) else {
-            if matches!(dist, "multi_student_t" | "multi_student_t_cholesky")
-                && matches!(role, Role::Sample(None) | Role::Target(..))
-            {
-                return self
-                    .multi_student_t_factor(dist, target, args, role, line)
-                    .map(|l| vec![l]);
-            }
+        let Some(mut family) = override_family.or_else(|| dists::family(dist)) else {
             return refuse(
                 format!("distribution {raw_dist}"),
                 "`.num` has no built-in family with this parameterization; write its log density with `target +=`",
@@ -4251,6 +4305,16 @@ impl Emitter {
         {
             family = DistFamily::MvNormal;
             args[1] = (**cov).clone();
+        } else if family == DistFamily::MvStudentT
+            && let Some(factor) = cholesky_factor(&args[2])
+        {
+            family = DistFamily::MvStudentTChol;
+            args[2] = factor;
+        } else if family == DistFamily::MvStudentTChol
+            && let Node::Cholesky(cov) = &args[2].node
+        {
+            family = DistFamily::MvStudentT;
+            args[2] = (**cov).clone();
         }
 
         if matches!(family, DistFamily::MvNormal | DistFamily::MvNormalPrec)
@@ -4262,6 +4326,31 @@ impl Emitter {
         if family == DistFamily::MvNormalChol
             && args[1].depends_on_param()
             && args[1].ty.tri != Tri::Cholesky
+        {
+            return refuse(
+                format!("factor of {raw_dist}"),
+                "Stan rejects a factor with entries above the diagonal or a diagonal that is not positive; use a Cholesky factor parameter, `cholesky_decompose`, or one of them scaled by `<lower=0>` values",
+            )
+            .map_err(at);
+        }
+
+        if matches!(family, DistFamily::MvStudentT | DistFamily::MvStudentTChol)
+            && !args[0].is_valid_scale(self.scope.need)
+        {
+            return refuse(
+                format!("{raw_dist} with a possibly invalid degrees of freedom"),
+                "Stan rejects `nu <= 0`; declare it with `<lower=0>`",
+            )
+            .map_err(at);
+        }
+
+        if family == DistFamily::MvStudentT && !args[2].is_symmetric() {
+            return refuse(format!("covariance of {raw_dist}"), NOT_SYMMETRIC).map_err(at);
+        }
+
+        if family == DistFamily::MvStudentTChol
+            && args[2].depends_on_param()
+            && args[2].ty.tri != Tri::Cholesky
         {
             return refuse(
                 format!("factor of {raw_dist}"),
@@ -4599,76 +4688,6 @@ impl Emitter {
                 .map(|l| vec![l]);
         }
         self.observe(target, density, new, line).map(|l| vec![l])
-    }
-
-    /// Lowers `multi_student_t` / `multi_student_t_cholesky` (both `y ~ ...` and
-    /// `target += ..._lpdf(y | nu, mu, Sigma/L)`) to `potential(...) += ...`.
-    fn multi_student_t_factor(
-        &mut self,
-        dist: &str,
-        target: &StanExpr,
-        args: Vec<Expr>,
-        role: Role<'_>,
-        line: usize,
-    ) -> Res<Leaf> {
-        let at = |r: Refusal| r.at(line);
-        if args.len() != 3 {
-            return refuse(
-                format!("{dist} with {} argument(s)", args.len()),
-                "expected 3",
-            )
-            .map_err(at);
-        }
-        let target = self.scope.expr(target, line)?;
-        if target.any(&|n| matches!(n, Node::Slice { .. }))
-            || args
-                .iter()
-                .any(|a| a.any(&|n| matches!(n, Node::Slice { .. })))
-        {
-            return refuse(
-                format!("index range in {dist}"),
-                format!("use static or declared slice dimensions with `{dist}`"),
-            )
-            .map_err(at);
-        }
-        let Some(batch) = target.ty.rank().checked_sub(1) else {
-            return refuse(
-                format!("scalar outcome of {dist}"),
-                "this distribution needs a vector outcome",
-            )
-            .map_err(at);
-        };
-        let new = self.batch_frames(&target.ty.dims()[..batch], line)?;
-        let batch_plates = plates(&new);
-        let target = target.at_plates(&batch_plates).map_err(at)?;
-        let arg_ranks = [0usize, 1, 2];
-        let mut drawn = Vec::with_capacity(3);
-        for (index, arg) in args.into_iter().enumerate() {
-            let rank = arg_ranks[index];
-            let arg = if arg.ty.rank() == rank {
-                arg
-            } else if arg.ty.rank() == rank + batch {
-                arg.at_plates(&batch_plates).map_err(at)?
-            } else {
-                return refuse(
-                    format!("shape of argument {} of {dist}", index + 1),
-                    "arguments must match the outcome batch shape",
-                )
-                .map_err(at);
-            };
-            drawn.push(arg.lift_comps().map_err(at)?);
-        }
-        let target = target.lift_comps().map_err(at)?;
-        let mut lp_expr =
-            crate::functions::lpdf(dist, target, drawn, self.scope.need, false).map_err(at)?;
-        if let Role::Target(Some(w), _) = role {
-            lp_expr = Expr::bin(BinOp::Mul, w, lp_expr).map_err(at)?;
-        }
-        if let Some(guard) = self.active_guard().map_err(at)? {
-            lp_expr = Expr::map("select", vec![guard, lp_expr, Expr::real(0.0)]).map_err(at)?;
-        }
-        self.facts.check(&lp_expr).map_err(at)?;
-        Ok(self.leaf(new, LeafKind::Potential(lp_expr), line))
     }
 
     /// The parameter a sampling statement declares, if its target is one.
@@ -5565,7 +5584,10 @@ fn safe_sliced_dist_arg(
             DistFamily::Normal
             | DistFamily::Cauchy
             | DistFamily::Laplace
+            | DistFamily::Logistic
+            | DistFamily::Gumbel
             | DistFamily::LogNormal
+            | DistFamily::ExGaussian
             | DistFamily::VonMises
             | DistFamily::BernoulliLogit
             | DistFamily::PoissonLog
@@ -5581,12 +5603,16 @@ fn safe_sliced_dist_arg(
             DistFamily::Normal
             | DistFamily::Cauchy
             | DistFamily::Laplace
+            | DistFamily::Logistic
+            | DistFamily::Gumbel
             | DistFamily::LogNormal
+            | DistFamily::BetaProportion
             | DistFamily::SkewNormal
             | DistFamily::VonMises
             | DistFamily::NegBinomial2Log,
             1,
         )
+        | (DistFamily::ExGaussian | DistFamily::BetaBinomial, 1 | 2)
         | (DistFamily::StudentT, 0 | 2)
         | (DistFamily::Exponential | DistFamily::Poisson | DistFamily::LkjCorrChol, 0)
         | (
@@ -5595,13 +5621,15 @@ fn safe_sliced_dist_arg(
             | DistFamily::Beta
             | DistFamily::Weibull
             | DistFamily::Frechet
+            | DistFamily::Pareto
             | DistFamily::ScaledInvChiSquare
             | DistFamily::NegBinomial2,
             0 | 1,
-        )
-        | (DistFamily::BetaBinomial, 1 | 2) => Expr::real(1.0),
+        ) => Expr::real(1.0),
         // Open unit-interval probability `(0, 1)`.
-        (DistFamily::Bernoulli, 0) | (DistFamily::Binomial, 1) => Expr::real(0.5),
+        (DistFamily::Bernoulli | DistFamily::BetaProportion, 0) | (DistFamily::Binomial, 1) => {
+            Expr::real(0.5)
+        }
         // Non-negative integer trial count `n >= 0` (compatible with `x = 0` dummy).
         (DistFamily::Binomial | DistFamily::BinomialLogit | DistFamily::BetaBinomial, 0) => {
             if arg.ty.scalar == Scalar::Int {
@@ -5631,13 +5659,18 @@ fn safe_sliced_observe_value(
         DistFamily::Normal
         | DistFamily::Cauchy
         | DistFamily::Laplace
+        | DistFamily::Logistic
+        | DistFamily::Gumbel
         | DistFamily::StudentT
         | DistFamily::SkewNormal
+        | DistFamily::ExGaussian
         | DistFamily::VonMises
         | DistFamily::MvNormal
         | DistFamily::MvNormalChol
-        | DistFamily::MvNormalPrec => return Ok(value),
-        DistFamily::Beta => Expr::real(0.5),
+        | DistFamily::MvNormalPrec
+        | DistFamily::MvStudentT
+        | DistFamily::MvStudentTChol => return Ok(value),
+        DistFamily::Beta | DistFamily::BetaProportion => Expr::real(0.5),
         DistFamily::LogNormal
         | DistFamily::Exponential
         | DistFamily::Gamma
@@ -5645,6 +5678,15 @@ fn safe_sliced_observe_value(
         | DistFamily::Weibull
         | DistFamily::Frechet
         | DistFamily::ScaledInvChiSquare => Expr::real(1.0),
+        DistFamily::Pareto => {
+            if args.len() != 2 || args[0].depends_on_param() {
+                return refuse(
+                    "sliced pareto observation with parameter scale",
+                    "cannot guard masked-out observations against a parameter-dependent Pareto lower bound; pass the sliced subset as its own data array",
+                );
+            }
+            Expr::bin(BinOp::Add, args[0].clone(), Expr::real(1.0))?
+        }
         DistFamily::Bernoulli
         | DistFamily::BernoulliLogit
         | DistFamily::Binomial
@@ -5696,8 +5738,14 @@ fn repeated_plate(dim: &Dim) -> Refusal {
     )
 }
 
-/// `L` when `cov` is `L * L'` for a known Cholesky factor.
+/// `L` when `cov` is `L * L'` or `lower_self_transpose(L)` for a known Cholesky factor.
 fn cholesky_factor(cov: &Expr) -> Option<Expr> {
+    if let Node::Call("lower_self_transpose", args) = &cov.node
+        && let [lhs] = args.as_slice()
+        && lhs.ty.tri == Tri::Cholesky
+    {
+        return Some(lhs.clone());
+    }
     if let Node::MatMul { lhs, rhs, .. } = &cov.node
         && let Node::Transpose(inner) = &rhs.node
         && inner == lhs

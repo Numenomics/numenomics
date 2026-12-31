@@ -9,6 +9,8 @@ pub(crate) fn family(stan: &str) -> Option<DistFamily> {
         "multi_normal" => "mv_normal",
         "multi_normal_cholesky" => "mv_normal_chol",
         "multi_normal_prec" => "mv_normal_prec",
+        "multi_student_t" => "mv_student_t",
+        "multi_student_t_cholesky" => "mv_student_t_chol",
         "lkj_corr_cholesky" => "lkj_corr_chol",
         "double_exponential" => "laplace",
         "normal"
@@ -18,6 +20,9 @@ pub(crate) fn family(stan: &str) -> Option<DistFamily> {
         | "gamma"
         | "inv_gamma"
         | "beta"
+        | "beta_proportion"
+        | "logistic"
+        | "gumbel"
         | "uniform"
         | "weibull"
         | "frechet"
@@ -62,7 +67,8 @@ pub(crate) fn glm_base(stan: &str) -> Option<&'static str> {
 /// Rank of argument `index` for a single draw.
 pub(crate) const fn arg_rank(family: DistFamily, index: usize) -> usize {
     match (family, index) {
-        (DistFamily::MvNormal | DistFamily::MvNormalChol | DistFamily::MvNormalPrec, 1) => 2,
+        (DistFamily::MvNormal | DistFamily::MvNormalChol | DistFamily::MvNormalPrec, 1)
+        | (DistFamily::MvStudentT | DistFamily::MvStudentTChol, 2) => 2,
         (
             DistFamily::MvNormal
             | DistFamily::MvNormalChol
@@ -75,7 +81,13 @@ pub(crate) const fn arg_rank(family: DistFamily, index: usize) -> usize {
             | DistFamily::CategoricalLogit,
             _,
         )
-        | (DistFamily::OrderedLogistic | DistFamily::OrderedProbit, 1) => 1,
+        | (
+            DistFamily::MvStudentT
+            | DistFamily::MvStudentTChol
+            | DistFamily::OrderedLogistic
+            | DistFamily::OrderedProbit,
+            1,
+        ) => 1,
         _ => 0,
     }
 }
@@ -106,10 +118,13 @@ pub(crate) const fn has_cdf(family: DistFamily) -> bool {
         DistFamily::Normal
             | DistFamily::Cauchy
             | DistFamily::Laplace
+            | DistFamily::Logistic
+            | DistFamily::Gumbel
             | DistFamily::Exponential
             | DistFamily::LogNormal
             | DistFamily::Weibull
             | DistFamily::Frechet
+            | DistFamily::Pareto
     )
 }
 
@@ -117,6 +132,10 @@ pub(crate) const fn has_cdf(family: DistFamily) -> bool {
 pub(crate) const fn has_nonnegative_cdf(family: DistFamily) -> bool {
     matches!(
         family,
-        DistFamily::Exponential | DistFamily::LogNormal | DistFamily::Weibull | DistFamily::Frechet
+        DistFamily::Exponential
+            | DistFamily::LogNormal
+            | DistFamily::Weibull
+            | DistFamily::Frechet
+            | DistFamily::Pareto
     )
 }

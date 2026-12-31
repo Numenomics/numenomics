@@ -799,8 +799,11 @@ fn cli_doc_topics_and_json() {
 
     let dists = run_cli(&s(&["doc", "distributions"])).expect("doc distributions");
     assert!(
-        dists.contains("53 built-in")
+        dists.contains("62 built-in")
             && dists.contains("pareto(m, alpha)")
+            && dists.contains("mv_student_t_chol(nu, mu, L)")
+            && dists.contains("beta_proportion(mu, kappa)")
+            && dists.contains("hurdle_neg_binomial(theta, mu, phi)")
             && dists.contains("wiener(alpha, tau, beta, delta)")
             && dists.contains("chol_corr[Dim]")
             && dists.contains("matern52")

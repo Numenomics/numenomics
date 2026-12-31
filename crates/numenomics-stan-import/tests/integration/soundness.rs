@@ -1839,12 +1839,13 @@ generated quantities {
 }
 ";
     let imported = import(stan);
-    // `corr_matrix` in `generated quantities` now lowers `L_Omega * L_Omega'` cleanly via `transpose(...)`.
+    // `corr_matrix` in `generated quantities` now lowers `multiply_lower_tri_self_transpose`
+    // directly to `lower_self_transpose(L_Omega)` (`ArrayMap::LowerSelfTranspose`).
     assert!(
         imported
             .num_source
-            .contains("emit Omega = L_Omega @ transpose(L_Omega)"),
-        "expected emitted `Omega = L_Omega @ transpose(L_Omega)`, got:\n{}",
+            .contains("emit Omega = lower_self_transpose(L_Omega)"),
+        "expected emitted `Omega = lower_self_transpose(L_Omega)`, got:\n{}",
         imported.num_source
     );
     // Verify exact density at two points against closed-form 2D MVN with L = diag(1, 2), Sigma = diag(1, 4).

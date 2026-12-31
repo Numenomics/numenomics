@@ -6,10 +6,11 @@ use crate::ast::{
 };
 use numenomics_model::{
     Atom, Bounds, DensityKernel, DimId, DimKind, DistFamily, DistModifier, Dtype, ExprId, ExprKind,
-    FactorKind, FactorRole, GpKernel, IndexMap, KernelId, LinOp, Literal, MATRIX_INVERSE_KERNEL,
-    MapOp, Model, ODE_BDF_USER_PREFIX, ODE_RK45_USER_PREFIX, PotentialRole, QR_THIN_Q_KERNEL,
-    QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL, ScanOutput, Size, SourceSpan, Stage, Support, Ty,
-    VEC_LIKE_KERNEL, VarId, VarKind, is_ode_kernel, is_rk45_ode_kernel, parse_user_ode_kernel,
+    FactorKind, FactorRole, GpKernel, IndexMap, KernelId, LinOp, LinalgKernel, Literal,
+    MATRIX_INVERSE_KERNEL, MapOp, Model, ODE_BDF_USER_PREFIX, ODE_RK45_USER_PREFIX, PotentialRole,
+    QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL, ScanOutput, Size, SourceSpan,
+    Stage, Support, Ty, VEC_LIKE_KERNEL, VarId, VarKind, is_ode_kernel, is_rk45_ode_kernel,
+    parse_user_ode_kernel,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -123,6 +124,9 @@ pub(crate) fn is_builtin_expr_fn_name(name: &str) -> bool {
             | "square"
             | "inv"
             | "relu"
+            | "hypot"
+            | "floor"
+            | "ceil"
             | "transpose"
     ) || matches!(
         name,
@@ -133,6 +137,7 @@ pub(crate) fn is_builtin_expr_fn_name(name: &str) -> bool {
             | MATRIX_INVERSE_KERNEL
     ) || is_ode_kernel(name)
         || DensityKernel::from_name(name).is_some()
+        || LinalgKernel::from_name(name).is_some()
         || name
             .strip_suffix("_rng")
             .and_then(DistFamily::from_name)
@@ -2481,6 +2486,9 @@ impl<'a> Lowerer<'a> {
         if name == "log_mix" {
             return self.lower_nary_map(name, MapOp::LogMix, args, span, scope);
         }
+        if name == "hypot" {
+            return self.lower_nary_map(name, MapOp::Hypot, args, span, scope);
+        }
 
         // Unary pointwise math primitives
         if let Some(map_op) = match name {
@@ -2509,6 +2517,8 @@ impl<'a> Lowerer<'a> {
             "square" => Some(MapOp::Square),
             "inv" => Some(MapOp::Inv),
             "relu" => Some(MapOp::Relu),
+            "floor" => Some(MapOp::Floor),
+            "ceil" => Some(MapOp::Ceil),
             _ => None,
         } {
             if args.len() != 1 {
@@ -2728,6 +2738,46 @@ impl<'a> Lowerer<'a> {
                     args: arg_ids,
                 },
                 Ty::scalar_real(stage),
+                None,
+                span,
+            ));
+        }
+
+        // Registered built-in linear-algebra & array kernels (canonical source of truth: `LinalgKernel`)
+        if let Some(linalg) = LinalgKernel::from_name(name) {
+            if args.len() != linalg.arity() {
+                return Err(LowerError {
+                    span,
+                    message: format!(
+                        "`{name}` expects {} argument(s) {}, got {}",
+                        linalg.arity(),
+                        linalg.signature(),
+                        args.len()
+                    ),
+                });
+            }
+            let mut arg_ids = Vec::with_capacity(args.len());
+            let mut arg_dims_owned = Vec::with_capacity(args.len());
+            let mut stage = Stage::Static;
+            for a in args {
+                let lowered = self.lower_expr(a, scope)?;
+                stage = stage.join(lowered.ty.stage);
+                arg_ids.push(lowered.id);
+                arg_dims_owned.push(lowered.ty.dims);
+            }
+            let dim_slices: Vec<&[DimId]> = arg_dims_owned.iter().map(Vec::as_slice).collect();
+            let out_dims = linalg.infer_dims(&dim_slices).unwrap_or_default();
+            return Ok(self.push_expr(
+                ExprKind::Call {
+                    kernel: KernelId::new(linalg.as_str()),
+                    args: arg_ids,
+                },
+                Ty {
+                    dtype: Dtype::Real,
+                    dims: out_dims,
+                    support: Support::Real,
+                    stage,
+                },
                 None,
                 span,
             ));

@@ -159,6 +159,12 @@ pub enum MapOp {
     LogDiffExp,
     /// Numerically stable `ln(p * exp(lp1) + (1 - p) * exp(lp2))`.
     LogMix,
+    /// Overflow/underflow-safe Euclidean hypotenuse `hypot(a, b) = sqrt(a^2 + b^2)`.
+    Hypot,
+    /// Piecewise-constant integer floor `floor(x)`.
+    Floor,
+    /// Piecewise-constant integer ceiling `ceil(x)`.
+    Ceil,
 }
 
 impl MapOp {
@@ -193,7 +199,9 @@ impl MapOp {
             | Self::LogBesselI0
             | Self::CauchitInv
             | Self::CloglogInv
-            | Self::TanHalfInv => 1,
+            | Self::TanHalfInv
+            | Self::Floor
+            | Self::Ceil => 1,
             Self::Add
             | Self::Sub
             | Self::Mul
@@ -208,7 +216,8 @@ impl MapOp {
             | Self::And
             | Self::Or
             | Self::LogAddExp
-            | Self::LogDiffExp => 2,
+            | Self::LogDiffExp
+            | Self::Hypot => 2,
             Self::Select | Self::LogMix => 3,
         }
     }
@@ -264,6 +273,9 @@ impl MapOp {
             Self::LogDiffExp => 42,
             Self::LogMix => 43,
             Self::LogAddExp => 44,
+            Self::Hypot => 45,
+            Self::Floor => 46,
+            Self::Ceil => 47,
         };
         enc.write_tag(tag);
     }
@@ -812,6 +824,8 @@ pub enum DensityKernel {
     MvNormalCholLpdf,
     /// `mv_student_t_lpdf(x, nu, mu, Sigma)` — multivariate Student-t log-density.
     MvStudentTLpdf,
+    /// `mv_student_t_chol_lpdf(x, nu, mu, L)` — multivariate Student-t log-density with Cholesky factor `L`.
+    MvStudentTCholLpdf,
     /// `mv_normal_mix_lpdf(x, log_w, mu, Sigma)` — K-component multivariate Normal mixture log-density.
     MvNormalMixLpdf,
     /// `mv_student_t_mix_lpdf(x, log_w, nu, mu, Sigma)` — K-component multivariate Student-t mixture log-density.
@@ -827,6 +841,7 @@ impl DensityKernel {
         Self::MvNormalLpdf,
         Self::MvNormalCholLpdf,
         Self::MvStudentTLpdf,
+        Self::MvStudentTCholLpdf,
         Self::MvNormalMixLpdf,
         Self::MvStudentTMixLpdf,
         Self::WienerLccdf,
@@ -840,6 +855,7 @@ impl DensityKernel {
             Self::MvNormalLpdf => "mv_normal_lpdf",
             Self::MvNormalCholLpdf => "mv_normal_chol_lpdf",
             Self::MvStudentTLpdf => "mv_student_t_lpdf",
+            Self::MvStudentTCholLpdf => "mv_student_t_chol_lpdf",
             Self::MvNormalMixLpdf => "mv_normal_mix_lpdf",
             Self::MvStudentTMixLpdf => "mv_student_t_mix_lpdf",
             Self::WienerLccdf => "wiener_lccdf",
@@ -854,6 +870,7 @@ impl DensityKernel {
             "mv_normal_lpdf" => Some(Self::MvNormalLpdf),
             "mv_normal_chol_lpdf" => Some(Self::MvNormalCholLpdf),
             "mv_student_t_lpdf" => Some(Self::MvStudentTLpdf),
+            "mv_student_t_chol_lpdf" => Some(Self::MvStudentTCholLpdf),
             "mv_normal_mix_lpdf" => Some(Self::MvNormalMixLpdf),
             "mv_student_t_mix_lpdf" => Some(Self::MvStudentTMixLpdf),
             "wiener_lccdf" => Some(Self::WienerLccdf),
@@ -866,7 +883,7 @@ impl DensityKernel {
     pub const fn arity(self) -> usize {
         match self {
             Self::NormalLpdf | Self::MvNormalLpdf | Self::MvNormalCholLpdf => 3,
-            Self::MvStudentTLpdf | Self::MvNormalMixLpdf => 4,
+            Self::MvStudentTLpdf | Self::MvStudentTCholLpdf | Self::MvNormalMixLpdf => 4,
             Self::MvStudentTMixLpdf | Self::WienerLccdf => 5,
         }
     }
@@ -879,9 +896,304 @@ impl DensityKernel {
             Self::MvNormalLpdf => "(x, mu, Sigma)",
             Self::MvNormalCholLpdf => "(x, mu, L)",
             Self::MvStudentTLpdf => "(x, nu, mu, Sigma)",
+            Self::MvStudentTCholLpdf => "(x, nu, mu, L)",
             Self::MvNormalMixLpdf => "(x, log_w, mu, Sigma)",
             Self::MvStudentTMixLpdf => "(x, log_w, nu, mu, Sigma)",
             Self::WienerLccdf => "(y, alpha, tau, beta, delta)",
+        }
+    }
+}
+
+/// Built-in linear-algebra and structured array kernel callable via [`ExprKind::Call`].
+///
+/// Single canonical source of truth shared across `.num` lowering (`numenomics-syntax`),
+/// Pass 0 static checking (`numenomics-model::check`), reference evaluation (`numenomics-ref`),
+/// compiled density lowering (`numenomics-passes`), and `numenomics-stan-import`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LinalgKernel {
+    /// `cholesky(A)` — lower-triangular Cholesky factor `L` with `A = L L^T`.
+    Cholesky,
+    /// `solve_lower(L, b)` — lower-triangular solve `L^{-1} b` (1D vector or 2D matrix RHS).
+    SolveLower,
+    /// `lower_self_transpose(L)` — symmetric `L L^T` using lower triangle of `L`.
+    LowerSelfTranspose,
+    /// `eigenvalues_sym(A)` — ascending eigenvalues of symmetric `A`.
+    EigenvaluesSym,
+    /// `eigenvectors_sym(A)` — orthonormal eigenvectors (by column) of symmetric `A`.
+    EigenvectorsSym,
+    /// `log_determinant(A)` — `ln det(A) = 2 sum ln L_ii` for SPD `A`.
+    LogDeterminant,
+    /// `quad_form(A, B)` — `B^T A B` for square `A` and vector or matrix `B`.
+    QuadForm,
+    /// `tcrossprod(A)` — `A A^T` for 2D matrix `A`.
+    Tcrossprod,
+    /// `crossprod(A)` — `A^T A` for 2D matrix `A`.
+    Crossprod,
+    /// `diag_pre_multiply(v, M)` — `diag(v) M` for 1D `v` and 2D `M`.
+    DiagPreMultiply,
+    /// `diag_post_multiply(M, v)` — `M diag(v)` for 2D `M` and 1D `v`.
+    DiagPostMultiply,
+    /// `trace(A)` — sum of diagonal entries of square matrix `A`.
+    Trace,
+    /// `diagonal(A)` — diagonal vector of square matrix `A`.
+    Diagonal,
+    /// `cumulative_sum(x)` — 1D prefix sums of `x`.
+    CumulativeSum,
+    /// `variance(x)` — sample variance `sum((x - mean(x))^2) / max(n - 1, 1)`.
+    Variance,
+    /// `sd(x)` — sample standard deviation `sqrt(variance(x))`.
+    Sd,
+}
+
+impl LinalgKernel {
+    /// All registered built-in linalg/array kernels in canonical order.
+    pub const ALL: &'static [Self] = &[
+        Self::Cholesky,
+        Self::SolveLower,
+        Self::LowerSelfTranspose,
+        Self::EigenvaluesSym,
+        Self::EigenvectorsSym,
+        Self::LogDeterminant,
+        Self::QuadForm,
+        Self::Tcrossprod,
+        Self::Crossprod,
+        Self::DiagPreMultiply,
+        Self::DiagPostMultiply,
+        Self::Trace,
+        Self::Diagonal,
+        Self::CumulativeSum,
+        Self::Variance,
+        Self::Sd,
+    ];
+
+    /// Canonical kernel identifier string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cholesky => "cholesky",
+            Self::SolveLower => "solve_lower",
+            Self::LowerSelfTranspose => "lower_self_transpose",
+            Self::EigenvaluesSym => "eigenvalues_sym",
+            Self::EigenvectorsSym => "eigenvectors_sym",
+            Self::LogDeterminant => "log_determinant",
+            Self::QuadForm => "quad_form",
+            Self::Tcrossprod => "tcrossprod",
+            Self::Crossprod => "crossprod",
+            Self::DiagPreMultiply => "diag_pre_multiply",
+            Self::DiagPostMultiply => "diag_post_multiply",
+            Self::Trace => "trace",
+            Self::Diagonal => "diagonal",
+            Self::CumulativeSum => "cumulative_sum",
+            Self::Variance => "variance",
+            Self::Sd => "sd",
+        }
+    }
+
+    /// Resolves a kernel name to a registered [`LinalgKernel`].
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "cholesky" => Some(Self::Cholesky),
+            "solve_lower" => Some(Self::SolveLower),
+            "lower_self_transpose" => Some(Self::LowerSelfTranspose),
+            "eigenvalues_sym" => Some(Self::EigenvaluesSym),
+            "eigenvectors_sym" => Some(Self::EigenvectorsSym),
+            "log_determinant" => Some(Self::LogDeterminant),
+            "quad_form" => Some(Self::QuadForm),
+            "tcrossprod" => Some(Self::Tcrossprod),
+            "crossprod" => Some(Self::Crossprod),
+            "diag_pre_multiply" => Some(Self::DiagPreMultiply),
+            "diag_post_multiply" => Some(Self::DiagPostMultiply),
+            "trace" => Some(Self::Trace),
+            "diagonal" => Some(Self::Diagonal),
+            "cumulative_sum" => Some(Self::CumulativeSum),
+            "variance" => Some(Self::Variance),
+            "sd" => Some(Self::Sd),
+            _ => None,
+        }
+    }
+
+    /// Exact expected argument count.
+    #[must_use]
+    pub const fn arity(self) -> usize {
+        match self {
+            Self::Cholesky
+            | Self::LowerSelfTranspose
+            | Self::EigenvaluesSym
+            | Self::EigenvectorsSym
+            | Self::LogDeterminant
+            | Self::Tcrossprod
+            | Self::Crossprod
+            | Self::Trace
+            | Self::Diagonal
+            | Self::CumulativeSum
+            | Self::Variance
+            | Self::Sd => 1,
+            Self::SolveLower | Self::QuadForm | Self::DiagPreMultiply | Self::DiagPostMultiply => 2,
+        }
+    }
+
+    /// Human-readable argument signature for diagnostics.
+    #[must_use]
+    pub const fn signature(self) -> &'static str {
+        match self {
+            Self::Cholesky
+            | Self::EigenvaluesSym
+            | Self::EigenvectorsSym
+            | Self::LogDeterminant
+            | Self::Tcrossprod
+            | Self::Crossprod
+            | Self::Trace
+            | Self::Diagonal => "(A)",
+            Self::SolveLower => "(L, b)",
+            Self::LowerSelfTranspose => "(L)",
+            Self::QuadForm => "(A, B)",
+            Self::DiagPreMultiply => "(v, M)",
+            Self::DiagPostMultiply => "(M, v)",
+            Self::CumulativeSum | Self::Variance | Self::Sd => "(x)",
+        }
+    }
+
+    /// Infers output dimensions from argument dimensions, returning an actionable error string
+    /// on any rank or `DimId` mismatch.
+    ///
+    /// # Errors
+    /// Returns an error message when the argument count or tensor dimensions violate the
+    /// kernel's shape contract.
+    #[allow(clippy::too_many_lines)]
+    pub fn infer_dims(self, arg_dims: &[&[DimId]]) -> Result<Vec<DimId>, String> {
+        let name = self.as_str();
+        if arg_dims.len() != self.arity() {
+            return Err(format!(
+                "`{name}` expects {} argument(s) {}, got {}",
+                self.arity(),
+                self.signature(),
+                arg_dims.len()
+            ));
+        }
+        match self {
+            Self::Cholesky | Self::LowerSelfTranspose | Self::EigenvectorsSym => {
+                let d = arg_dims[0];
+                if d.len() == 2 && d[0] == d[1] {
+                    Ok(vec![d[0], d[0]])
+                } else {
+                    Err(format!(
+                        "`{name}` expects a square 2D matrix `[D, D]`, got dims {d:?}"
+                    ))
+                }
+            }
+            Self::EigenvaluesSym | Self::Diagonal => {
+                let d = arg_dims[0];
+                if d.len() == 2 && d[0] == d[1] {
+                    Ok(vec![d[0]])
+                } else {
+                    Err(format!(
+                        "`{name}` expects a square 2D matrix `[D, D]`, got dims {d:?}"
+                    ))
+                }
+            }
+            Self::LogDeterminant | Self::Trace => {
+                let d = arg_dims[0];
+                if d.len() == 2 && d[0] == d[1] {
+                    Ok(Vec::new())
+                } else {
+                    Err(format!(
+                        "`{name}` expects a square 2D matrix `[D, D]`, got dims {d:?}"
+                    ))
+                }
+            }
+            Self::SolveLower => {
+                let (l, b) = (arg_dims[0], arg_dims[1]);
+                if l.len() != 2 || l[0] != l[1] {
+                    return Err(format!(
+                        "`{name}` expects a square 2D matrix `L: [D, D]`, got dims {l:?}"
+                    ));
+                }
+                let d = l[0];
+                match b {
+                    [b0] if *b0 == d => Ok(vec![d]),
+                    [b0, b1] if *b0 == d => Ok(vec![d, *b1]),
+                    _ => Err(format!(
+                        "`{name}` expects `b: [{d:?}]` or `[{d:?}, C]`, got dims {b:?}"
+                    )),
+                }
+            }
+            Self::QuadForm => {
+                let (a, b) = (arg_dims[0], arg_dims[1]);
+                if a.len() != 2 || a[0] != a[1] {
+                    return Err(format!(
+                        "`{name}` expects a square 2D matrix `A: [D, D]`, got dims {a:?}"
+                    ));
+                }
+                let d = a[0];
+                match b {
+                    [b0] if *b0 == d => Ok(Vec::new()),
+                    [b0, b1] if *b0 == d => Ok(vec![*b1, *b1]),
+                    _ => Err(format!(
+                        "`{name}` expects `B: [{d:?}]` or `[{d:?}, C]`, got dims {b:?}"
+                    )),
+                }
+            }
+            Self::Tcrossprod => {
+                let a = arg_dims[0];
+                if a.len() == 2 {
+                    Ok(vec![a[0], a[0]])
+                } else {
+                    Err(format!(
+                        "`{name}` expects a 2D matrix `[R, C]`, got dims {a:?}"
+                    ))
+                }
+            }
+            Self::Crossprod => {
+                let a = arg_dims[0];
+                if a.len() == 2 {
+                    Ok(vec![a[1], a[1]])
+                } else {
+                    Err(format!(
+                        "`{name}` expects a 2D matrix `[R, C]`, got dims {a:?}"
+                    ))
+                }
+            }
+            Self::DiagPreMultiply => {
+                let (v, m) = (arg_dims[0], arg_dims[1]);
+                if v.len() == 1 && m.len() == 2 && v[0] == m[0] {
+                    Ok(vec![m[0], m[1]])
+                } else {
+                    Err(format!(
+                        "`{name}` expects `v: [R]` and `M: [R, C]` with matching `R`, got {v:?} and {m:?}"
+                    ))
+                }
+            }
+            Self::DiagPostMultiply => {
+                let (m, v) = (arg_dims[0], arg_dims[1]);
+                if m.len() == 2 && v.len() == 1 && m[1] == v[0] {
+                    Ok(vec![m[0], m[1]])
+                } else {
+                    Err(format!(
+                        "`{name}` expects `M: [R, C]` and `v: [C]` with matching `C`, got {m:?} and {v:?}"
+                    ))
+                }
+            }
+            Self::CumulativeSum => {
+                let x = arg_dims[0];
+                if x.len() == 1 {
+                    Ok(vec![x[0]])
+                } else {
+                    Err(format!(
+                        "`{name}` expects a 1D vector `[D]`, got dims {x:?}"
+                    ))
+                }
+            }
+            Self::Variance | Self::Sd => {
+                let x = arg_dims[0];
+                if x.is_empty() {
+                    Err(format!(
+                        "`{name}` expects a non-scalar vector or tensor, got scalar"
+                    ))
+                } else {
+                    Ok(Vec::new())
+                }
+            }
         }
     }
 }

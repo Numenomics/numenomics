@@ -8,8 +8,8 @@
 //! - Rejects cyclic `Support` bound dependencies and stage violations (`Static < Data < Param < Draw`).
 
 use crate::expr::{
-    Atom, DensityKernel, ExprKind, ExprStore, HELMERT_COLLAPSED_PRIOR_KERNEL, LinOp, Literal,
-    MATRIX_INVERSE_KERNEL, MapOp, PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL,
+    Atom, DensityKernel, ExprKind, ExprStore, HELMERT_COLLAPSED_PRIOR_KERNEL, LinOp, LinalgKernel,
+    Literal, MATRIX_INVERSE_KERNEL, MapOp, PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL,
     QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, SCATTER_KERNEL, ScanOutput, THIN_QR_LOG_ABS_DET_INV_KERNEL,
     THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL, VEC_LIKE_KERNEL, is_ode_kernel,
     is_rk45_ode_kernel, parse_user_ode_kernel,
@@ -1214,6 +1214,44 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+            DistFamily::MvStudentT | DistFamily::MvStudentTChol => {
+                if !arg_tys[0].dims.is_empty() {
+                    self.err(
+                        CheckErrorKind::DimMismatch,
+                        factor.span,
+                        format!(
+                            "`{}` degrees-of-freedom `nu` must be scalar within plates, got {:?}",
+                            family.as_str(),
+                            arg_tys[0].dims
+                        ),
+                    );
+                }
+                if val_ty.dims.len() == 1 {
+                    let d = val_ty.dims[0];
+                    if !arg_tys[1].dims.is_empty() && arg_tys[1].dims != [d] {
+                        self.err(
+                            CheckErrorKind::DimMismatch,
+                            factor.span,
+                            format!(
+                                "`{}` mean dims {:?} must be scalar or [{d:?}]",
+                                family.as_str(),
+                                arg_tys[1].dims
+                            ),
+                        );
+                    }
+                    if arg_tys[2].dims != [d, d] {
+                        self.err(
+                            CheckErrorKind::DimMismatch,
+                            factor.span,
+                            format!(
+                                "`{}` matrix/LinOp dims {:?} must be [{d:?}, {d:?}]",
+                                family.as_str(),
+                                arg_tys[2].dims
+                            ),
+                        );
+                    }
+                }
+            }
             DistFamily::LkjCorrChol => {
                 if !arg_tys[0].dims.is_empty() {
                     self.err(
@@ -1663,7 +1701,10 @@ impl<'a> Checker<'a> {
             | MapOp::TanHalfInv
             | MapOp::LogAddExp
             | MapOp::LogDiffExp
-            | MapOp::LogMix => {
+            | MapOp::LogMix
+            | MapOp::Hypot
+            | MapOp::Floor
+            | MapOp::Ceil => {
                 for (i, t) in arg_tys.iter().enumerate() {
                     if !is_numeric(t.dtype) {
                         self.err(
@@ -1773,6 +1814,9 @@ impl<'a> Checker<'a> {
         }
         if let Some(density) = DensityKernel::from_name(kernel) {
             return self.infer_density_kernel_call(density, &arg_tys, stage, span);
+        }
+        if let Some(linalg) = LinalgKernel::from_name(kernel) {
+            return self.infer_linalg_kernel_call(linalg, &arg_tys, stage, span);
         }
         self.err(
             CheckErrorKind::UnknownRef,
@@ -1972,7 +2016,7 @@ impl<'a> Checker<'a> {
                     );
                 }
             }
-            DensityKernel::MvStudentTLpdf => {
+            DensityKernel::MvStudentTLpdf | DensityKernel::MvStudentTCholLpdf => {
                 if !arg_tys[1].dims.is_empty() {
                     self.err(
                         CheckErrorKind::DimMismatch,
@@ -2000,7 +2044,7 @@ impl<'a> Checker<'a> {
                             CheckErrorKind::DimMismatch,
                             span,
                             format!(
-                                "`{name}` expects `Sigma` with dims [{d:?}, {d:?}], got {:?}",
+                                "`{name}` expects matrix with dims [{d:?}, {d:?}], got {:?}",
                                 arg_tys[3].dims
                             ),
                         );
@@ -2120,6 +2164,39 @@ impl<'a> Checker<'a> {
             }
         }
         Ty::scalar_real(stage)
+    }
+
+    fn infer_linalg_kernel_call(
+        &mut self,
+        linalg: LinalgKernel,
+        arg_tys: &[Ty],
+        stage: Stage,
+        span: SourceSpan,
+    ) -> Ty {
+        let name = linalg.as_str();
+        for (i, t) in arg_tys.iter().enumerate() {
+            if !matches!(t.dtype, Dtype::Real | Dtype::Int | Dtype::Index(_)) {
+                self.err(
+                    CheckErrorKind::TypeMismatch,
+                    span,
+                    format!("`{name}` argument {i} must be numeric, got {:?}", t.dtype),
+                );
+            }
+        }
+        let dim_slices: Vec<&[DimId]> = arg_tys.iter().map(|t| t.dims.as_slice()).collect();
+        let out_dims = match linalg.infer_dims(&dim_slices) {
+            Ok(dims) => dims,
+            Err(msg) => {
+                self.err(CheckErrorKind::DimMismatch, span, msg);
+                Vec::new()
+            }
+        };
+        Ty {
+            dtype: Dtype::Real,
+            dims: out_dims,
+            support: Support::Real,
+            stage,
+        }
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -3995,6 +4072,14 @@ where
             }
             if name == MATRIX_INVERSE_KERNEL && args.len() == 1 {
                 return infer_expr_dims(exprs, args[0], var_dims);
+            }
+            if let Some(linalg) = LinalgKernel::from_name(name) {
+                let mut arg_dims_owned = Vec::with_capacity(args.len());
+                for &a in args {
+                    arg_dims_owned.push(infer_expr_dims(exprs, a, var_dims)?);
+                }
+                let slices: Vec<&[DimId]> = arg_dims_owned.iter().map(Vec::as_slice).collect();
+                return linalg.infer_dims(&slices);
             }
             Ok(Vec::new())
         }

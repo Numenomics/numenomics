@@ -350,12 +350,80 @@ pub(crate) fn sample_dist_checked(
             let (m, alpha) = (positive(0, "scale")?, positive(1, "shape")?);
             let u = rng.uniform_f64();
             let x = m * (-u.ln() / alpha).exp();
-            if !x.is_finite() || x <= m {
+            if !x.is_finite() || x < m {
                 return Err(SampleError::Numerical(format!(
-                    "`pareto` drew boundary value {x} (outside open ({m}, +inf))"
+                    "`pareto` drew invalid value {x} (outside [{m}, +inf))"
                 )));
             }
             vec![x]
+        }
+        DistFamily::BetaProportion => {
+            let mu = checked(0, "mean in (0, 1)", |v| v > 0.0 && v < 1.0)?;
+            let kappa = positive(1, "precision")?;
+            let alpha = mu * kappa;
+            let beta = (1.0 - mu) * kappa;
+            if !(alpha.is_finite() && alpha > 0.0 && beta.is_finite() && beta > 0.0) {
+                return Err(SampleError::Numerical(
+                    "`beta_proportion` implied shape underflowed to 0".to_owned(),
+                ));
+            }
+            let x = sample_gamma(alpha, 1.0, rng)?;
+            let y = sample_gamma(beta, 1.0, rng)?;
+            vec![x / (x + y)]
+        }
+        DistFamily::Logistic => {
+            let (mu, s) = (finite(0, "location")?, positive(1, "scale")?);
+            let u = rng.uniform_f64();
+            vec![mu + s * (u.ln() - (-u).ln_1p())]
+        }
+        DistFamily::Gumbel => {
+            let (mu, beta) = (finite(0, "location")?, positive(1, "scale")?);
+            let u = rng.uniform_f64();
+            vec![mu - beta * (-u.ln()).ln()]
+        }
+        DistFamily::ZeroInflatedPoisson => {
+            let theta = checked(0, "zero-inflation probability in (0, 1)", |v| {
+                v > 0.0 && v < 1.0
+            })?;
+            let lambda = positive(1, "rate")?;
+            if rng.uniform_f64_half_open() < theta {
+                vec![0.0]
+            } else {
+                vec![sample_poisson(lambda, rng).map_err(SampleError::Invalid)?]
+            }
+        }
+        DistFamily::ZeroInflatedNegBinomial => {
+            let theta = checked(0, "zero-inflation probability in (0, 1)", |v| {
+                v > 0.0 && v < 1.0
+            })?;
+            let (mu, phi) = (positive(1, "mean")?, positive(2, "dispersion")?);
+            if rng.uniform_f64_half_open() < theta {
+                vec![0.0]
+            } else {
+                vec![sample_neg_binomial_2(mu, phi, rng).map_err(SampleError::Numerical)?]
+            }
+        }
+        DistFamily::HurdlePoisson => {
+            let theta = checked(0, "hurdle zero probability in (0, 1)", |v| {
+                v > 0.0 && v < 1.0
+            })?;
+            let lambda = positive(1, "rate")?;
+            if rng.uniform_f64_half_open() < theta {
+                vec![0.0]
+            } else {
+                vec![sample_zero_truncated_poisson(lambda, rng)?]
+            }
+        }
+        DistFamily::HurdleNegBinomial => {
+            let theta = checked(0, "hurdle zero probability in (0, 1)", |v| {
+                v > 0.0 && v < 1.0
+            })?;
+            let (mu, phi) = (positive(1, "mean")?, positive(2, "dispersion")?);
+            if rng.uniform_f64_half_open() < theta {
+                vec![0.0]
+            } else {
+                vec![sample_zero_truncated_neg_binomial_2(mu, phi, rng)?]
+            }
         }
         DistFamily::Bernoulli => vec![sample_binomial(1.0, probability(0)?, rng)],
         DistFamily::BernoulliLogit => {
@@ -639,6 +707,22 @@ pub(crate) fn sample_dist_checked(
                 .map_err(|e| SampleError::Invalid(format!("`mv_normal_prec` {e}")))?;
             sample_mv_normal_prec_chol(&mu, &chol, rng).map_err(SampleError::Invalid)?
         }
+        DistFamily::MvStudentT => {
+            let nu = positive(0, "degrees of freedom")?;
+            let mu = vector_arg(family, args, 1, site).map_err(SampleError::Invalid)?;
+            let cov = vector_arg(family, args, 2, site).map_err(SampleError::Invalid)?;
+            let chol = covariance_factor(&cov)
+                .map_err(|e| SampleError::Invalid(format!("`mv_student_t` {e}")))?;
+            sample_mv_student_t_chol(nu, &mu, &chol, rng)?
+        }
+        DistFamily::MvStudentTChol => {
+            let nu = positive(0, "degrees of freedom")?;
+            let mu = vector_arg(family, args, 1, site).map_err(SampleError::Invalid)?;
+            let chol = vector_arg(family, args, 2, site).map_err(SampleError::Invalid)?;
+            check_cholesky_factor(&chol)
+                .map_err(|e| SampleError::Invalid(format!("`mv_student_t_chol` {e}")))?;
+            sample_mv_student_t_chol(nu, &mu, &chol, rng)?
+        }
         DistFamily::LkjCorrChol => {
             let (dim, eta) = if let Some(shape) = event_shape {
                 let eta = sarg(0)?;
@@ -680,9 +764,12 @@ pub(crate) fn sample_dist_checked(
             family.as_str()
         )));
     }
-    if family == DistFamily::Beta && draw.iter().any(|&v| v <= 0.0 || v >= 1.0) {
+    if matches!(family, DistFamily::Beta | DistFamily::BetaProportion)
+        && draw.iter().any(|&v| v <= 0.0 || v >= 1.0)
+    {
         return Err(SampleError::Numerical(format!(
-            "`beta` drew boundary value {:?} (outside open (0, 1))",
+            "`{}` drew boundary value {:?} (outside open (0, 1))",
+            family.as_str(),
             draw[0]
         )));
     }
@@ -1136,6 +1223,234 @@ fn sample_mv_normal_chol(
     Ok(out)
 }
 
+fn sample_mv_student_t_chol(
+    nu: f64,
+    mu: &[f64],
+    chol: &[f64],
+    rng: &mut Substream,
+) -> Result<Vec<f64>, SampleError> {
+    let d = if mu.len() == 1 {
+        chol.len().isqrt()
+    } else {
+        mu.len()
+    };
+    if chol.len() != d * d {
+        return Err(SampleError::Invalid(format!(
+            "Cholesky factor expected len {}, got {}",
+            d * d,
+            chol.len()
+        )));
+    }
+    let chi2_over_nu = sample_gamma(0.5 * nu, 0.5 * nu, rng)?;
+    if !chi2_over_nu.is_finite() || chi2_over_nu <= 0.0 {
+        return Err(SampleError::Numerical(
+            "`mv_student_t` chi-square scale draw underflowed".to_owned(),
+        ));
+    }
+    let scale = 1.0 / chi2_over_nu.sqrt();
+    let z: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
+    let mut out = if mu.len() == 1 {
+        vec![mu[0]; d]
+    } else {
+        mu.to_vec()
+    };
+    for i in 0..d {
+        let mut acc = 0.0_f64;
+        for j in 0..=i {
+            acc += chol[i * d + j] * z[j];
+        }
+        out[i] += scale * acc;
+    }
+    Ok(out)
+}
+
+/// Exact zero-truncated Poisson sampler on `{1, 2, ...}` for `lambda > 0`.
+///
+/// Uses rejection sampling from `Poisson(lambda)` for `lambda >= 1.0` (acceptance rate >= 63.2%)
+/// and exact inverse-CDF iteration for `lambda < 1.0` (O(1) even as `lambda -> 0+`).
+fn sample_zero_truncated_poisson(lambda: f64, rng: &mut Substream) -> Result<f64, SampleError> {
+    if !(lambda.is_finite() && lambda > 0.0) {
+        return Err(SampleError::Invalid(format!(
+            "`hurdle_poisson` needs rate > 0, got {lambda}"
+        )));
+    }
+    if lambda >= 1.0 {
+        for _ in 0..10_000 {
+            let k = sample_poisson(lambda, rng).map_err(SampleError::Numerical)?;
+            if k >= 1.0 {
+                return Ok(k);
+            }
+        }
+        return Err(SampleError::Numerical(format!(
+            "`hurdle_poisson` zero-truncated rejection exceeded 10000 draws for lambda={lambda}"
+        )));
+    }
+    // Exact inverse-CDF on k >= 1: p(1 | k >= 1) = lambda / expm1(lambda) > 0.582 for lambda < 1.
+    let u = rng.uniform_f64_half_open();
+    let expm1_lam = lambda.exp_m1();
+    let mut p = if expm1_lam == 0.0 {
+        1.0
+    } else {
+        lambda / expm1_lam
+    };
+    let mut cdf = p;
+    let mut k = 1.0_f64;
+    for _ in 0..1_000 {
+        if u <= cdf {
+            return Ok(k);
+        }
+        k += 1.0;
+        p *= lambda / k;
+        cdf += p;
+    }
+    Err(SampleError::Numerical(format!(
+        "`hurdle_poisson` zero-truncated inverse-CDF exceeded 1000 terms for lambda={lambda}"
+    )))
+}
+
+/// Exact zero-truncated Negative-Binomial-2 sampler on `{1, 2, ...}` for `mu > 0, phi > 0`.
+///
+/// Covers the entire `(mu, phi) in (0, +inf)^2` parameter space in O(1) expected time with
+/// zero tail truncation and zero `phi / mu` overflow:
+/// 1. Poisson limit when `phi >= 1e16 && mu / phi <= 1e-16` (both `1 / phi` and `mu / phi`
+///    below machine epsilon, matching `ZeroTruncatedPoisson(mu)` to `< 1e-15` everywhere).
+/// 2. When `p(0) <= 0.9` (`-ln p(0) >= -ln(0.9)`): plain rejection on `NB2(mu, phi)`
+///    (acceptance rate >= 10%, expected <= 10 trials, exact for arbitrarily heavy tails).
+/// 3. When `p(0) > 0.9` and `q = mu / (mu + phi) <= 0.9`: exact inverse-CDF on `k >= 1`
+///    (exponentially decaying geometric tail `q^k <= 0.9^k`).
+/// 4. When `p(0) > 0.9` and `q > 0.9` (which guarantees `phi < 0.05 < 1` and
+///    `beta = phi / mu < 1/9 < 1`): exact 3-region Gamma-mixture rejection for
+///    `lambda | (Y >= 1) ~ lambda^(phi-1) (1 - exp(-lambda)) exp(-beta * lambda)`
+///    (uniform acceptance rate >= 23%), followed by exact `ZeroTruncatedPoisson(lambda)`.
+#[allow(clippy::too_many_lines, clippy::many_single_char_names)]
+fn sample_zero_truncated_neg_binomial_2(
+    mu: f64,
+    phi: f64,
+    rng: &mut Substream,
+) -> Result<f64, SampleError> {
+    if !(mu.is_finite() && mu > 0.0 && phi.is_finite() && phi > 0.0) {
+        return Err(SampleError::Invalid(format!(
+            "`hurdle_neg_binomial` needs mu > 0 and phi > 0, got ({mu}, {phi})"
+        )));
+    }
+    // Exact Poisson limit: requires BOTH `1/phi <= 1e-16` AND `mu/phi <= 1e-16` so that
+    // `p(k+1)/p(k) = (mu/(k+1)) * ((1 + k/phi) / (1 + mu/phi))` matches ZeroTruncatedPoisson(mu)
+    // to full f64 precision (< 1e-15) for every k >= 1 and avoids `phi / mu` overflow.
+    if phi >= 1e16 && mu / phi <= 1e-16 {
+        return sample_zero_truncated_poisson(mu, rng);
+    }
+    // Overflow- and cancellation-free `-ln p(0) = phi * ln(1 + mu / phi)`.
+    let neg_log_p0 = if mu <= phi {
+        let r = mu / phi;
+        if r < 1e-16 { mu } else { phi * r.ln_1p() }
+    } else {
+        phi * (mu.ln() - phi.ln() + (phi / mu).ln_1p())
+    };
+    // -ln(0.9) = 0.10536051565782628: whenever p(0) <= 0.9, plain NB2 rejection accepts >= 10%.
+    let neg_ln_09 = -(0.9_f64.ln());
+    if neg_log_p0 >= neg_ln_09 {
+        for _ in 0..100_000 {
+            let k = sample_neg_binomial_2(mu, phi, rng).map_err(SampleError::Numerical)?;
+            if k >= 1.0 {
+                return Ok(k);
+            }
+        }
+        return Err(SampleError::Numerical(format!(
+            "`hurdle_neg_binomial` zero-truncated rejection exceeded 100000 draws for mu={mu}, phi={phi}"
+        )));
+    }
+    // Overflow- and underflow-free `q = mu / (mu + phi)` and `phi * q = mu * phi / (mu + phi)`.
+    let (q, phi_q) = if mu <= phi {
+        let r = mu / phi;
+        let inv = 1.0 / (1.0 + r);
+        (r * inv, mu * inv)
+    } else {
+        let inv = 1.0 / (1.0 + phi / mu);
+        (inv, phi * inv)
+    };
+    if q <= 0.9 {
+        // Light geometric tail (q <= 0.9): exact inverse-CDF on k >= 1.
+        //   p(1 | k >= 1) = (phi * q * p(0)) / (1 - p(0)) = (phi * q) / expm1(neg_log_p0).
+        // Only fall back to the exact phi -> 0+ limit `q / (-ln(1 - q))` when `expm1(neg_log_p0)`
+        // underflows to 0 (neg_log_p0 < 1e-308, error << 1e-15).
+        let denom_expm1 = neg_log_p0.exp_m1();
+        let mut p = if denom_expm1 > 0.0 && denom_expm1.is_finite() {
+            phi_q / denom_expm1
+        } else {
+            let denom = -(-q).ln_1p();
+            if denom > 0.0 && denom.is_finite() {
+                q / denom
+            } else {
+                1.0
+            }
+        };
+        let u = rng.uniform_f64_half_open();
+        let mut cdf = p;
+        let mut k = 1.0_f64;
+        for _ in 0..100_000 {
+            if u <= cdf {
+                return Ok(k);
+            }
+            p *= (k * q + phi_q) / (k + 1.0);
+            k += 1.0;
+            cdf += p;
+            if p == 0.0 && u > cdf {
+                break;
+            }
+        }
+        return Err(SampleError::Numerical(format!(
+            "`hurdle_neg_binomial` zero-truncated inverse-CDF did not converge for mu={mu}, phi={phi}"
+        )));
+    }
+    // Heavy tail with p(0) > 0.9 and q > 0.9 => beta = phi/mu < 1/9 < 1 and phi < 0.05 < 1.
+    // Sample exact conditional Gamma rate lambda | (Y >= 1) using exact 3-piece majorizing
+    // envelope h(lam) >= g(lam) = lam^(phi-1) * (1 - exp(-lam)) * exp(-beta * lam):
+    //   R1: lam in (0, 1],       h1(lam) = lam^phi
+    //   R2: lam in (1, 1/beta],  h2(lam) = lam^(phi-1)
+    //   R3: lam in (1/beta, inf), h3(lam) = beta^(1-phi) * exp(-beta * lam)
+    let beta = phi / mu;
+    let log_inv_beta = -beta.ln();
+    let x = phi * log_inv_beta;
+    let a1 = 1.0 / (phi + 1.0);
+    // `expm1(x) / x = 1 + x/2 + ...`; only use the x -> 0 limit when x < 1e-16 (error < 0.5 ULP).
+    let a2 = if x < 1e-16 {
+        log_inv_beta
+    } else {
+        x.exp_m1() / phi
+    };
+    let a3 = x.exp() * (-1.0_f64).exp();
+    let total = a1 + a2 + a3;
+    for _ in 0..100_000 {
+        let w = rng.uniform_f64_half_open() * total;
+        let (lam, accept_prob) = if w < a1 {
+            let u = rng.uniform_f64();
+            let lam = u.powf(1.0 / (phi + 1.0));
+            let ratio = (-(-lam).exp_m1() / lam) * (-beta * lam).exp();
+            (lam, ratio)
+        } else if w < a1 + a2 {
+            let u = rng.uniform_f64();
+            let lam = if x < 1e-16 {
+                (u * log_inv_beta).exp()
+            } else {
+                ((u * x.exp_m1()).ln_1p() / phi).exp()
+            };
+            let ratio = (-(-lam).exp_m1()) * (-beta * lam).exp();
+            (lam, ratio)
+        } else {
+            let e = -rng.uniform_f64().ln();
+            let lam = (1.0 + e) / beta;
+            let ratio = (-(-lam).exp_m1()) * (1.0 + e).powf(phi - 1.0);
+            (lam, ratio)
+        };
+        if rng.uniform_f64_half_open() <= accept_prob {
+            return sample_zero_truncated_poisson(lam, rng);
+        }
+    }
+    Err(SampleError::Numerical(format!(
+        "`hurdle_neg_binomial` zero-truncated Gamma-mixture rejection exceeded 100000 draws for mu={mu}, phi={phi}"
+    )))
+}
+
 /// Marsaglia-Tsang sampler for `Gamma(shape, rate)` with bounded rejection iterations.
 #[allow(clippy::many_single_char_names)]
 fn sample_gamma(shape: f64, rate: f64, rng: &mut Substream) -> Result<f64, SampleError> {
@@ -1271,13 +1586,70 @@ fn poisson_ln_pmf(count: f64, rate: f64) -> f64 {
     -poisson_deviance(count, rate) - HALF_LN_2PI - 0.5 * count.ln() - stirling_err
 }
 
+/// Overflow-free unit-mean Gamma sampler returning `Gamma(shape, 1.0) / shape` for all
+/// finite `shape > 0` up to `f64::MAX` (never forms `rate = shape / mu` or `9 * shape`).
+#[allow(clippy::many_single_char_names)]
+fn sample_gamma_unit_mean(shape: f64, rng: &mut Substream) -> Result<f64, SampleError> {
+    const MAX_GAMMA_ITERS: usize = 100_000;
+    if !(shape.is_finite() && shape > 0.0) {
+        return Err(SampleError::Invalid(format!(
+            "`gamma` requires finite shape > 0, got {shape}"
+        )));
+    }
+    if shape <= 1e100 {
+        return Ok(sample_gamma(shape, 1.0, rng)? / shape);
+    }
+    // For huge `shape > 1e100`, Marsaglia-Tsang in scale-normalized coordinates avoids
+    // overflowing `9 * shape` while remaining exact to binary64 precision.
+    let d_over_shape = 1.0 - 1.0 / (3.0 * shape);
+    let c = 1.0 / (3.0 * shape.sqrt() * d_over_shape.sqrt());
+    for _ in 0..MAX_GAMMA_ITERS {
+        let x = rng.normal_f64();
+        let cx = c * x;
+        let base = 1.0 + cx;
+        if base <= 0.0 {
+            continue;
+        }
+        let v = base.powi(3);
+        let u = rng.uniform_f64_half_open();
+        let x2 = x * x;
+        if u < 1.0 - 0.0331 * x2 * x2 {
+            return Ok(d_over_shape * v);
+        }
+        let w = cx * (3.0 + cx * (3.0 + cx));
+        let log1p_minus_w = if w.abs() < 1e-4 {
+            -w * w * (0.5 - w * (1.0 / 3.0 - w * (0.25 - w * 0.2)))
+        } else {
+            w.ln_1p() - w
+        };
+        if u.ln() < 0.5 * x2 + (shape * d_over_shape) * log1p_minus_w {
+            return Ok(d_over_shape * v);
+        }
+    }
+    Err(SampleError::Numerical(format!(
+        "`gamma` rejection sampler exceeded {MAX_GAMMA_ITERS} iterations for shape={shape}"
+    )))
+}
+
 /// Gamma-Poisson mixture sampler for `NegBinomial2(mu, phi)`.
+///
+/// Uses the scale form `lambda = mu * (Gamma(phi, 1) / phi)` (and the exact `Poisson(mu)`
+/// limit when `phi >= 1e16 && mu / phi <= 1e-16`) so huge `phi` (e.g. `mu = 0.5, phi = 1e308`)
+/// never overflows `phi / mu`.
 fn sample_neg_binomial_2(mu: f64, phi: f64, rng: &mut Substream) -> Result<f64, String> {
+    if !(mu.is_finite() && mu >= 0.0 && phi.is_finite() && phi > 0.0) {
+        return Err(format!(
+            "`neg_binomial_2` requires finite mu >= 0 and phi > 0, got ({mu}, {phi})"
+        ));
+    }
     if mu == 0.0 {
         return Ok(0.0);
     }
-    let lambda = sample_gamma(phi, phi / mu, rng).map_err(SampleError::into_message)?;
-    sample_poisson(lambda, rng)
+    if phi >= 1e16 && mu / phi <= 1e-16 {
+        return sample_poisson(mu, rng);
+    }
+    let unit_g = sample_gamma_unit_mean(phi, rng).map_err(SampleError::into_message)?;
+    sample_poisson(mu * unit_g, rng)
 }
 
 /// Exact conditional-binomial decomposition for `Multinomial(probs, n)`.
@@ -2393,7 +2765,7 @@ mod tests {
         let vec_t = |xs: &[f64]| Tensor::from_f64(vec![DimId(0)], vec![xs.len()], xs);
         let mat2 = |xs: &[f64; 4]| Tensor::from_f64(vec![DimId(0), DimId(1)], vec![2, 2], xs);
 
-        let all_families: [F; 53] = [
+        let all_families: [F; 62] = [
             F::Normal,
             F::HalfNormal,
             F::StudentT,
@@ -2447,11 +2819,22 @@ mod tests {
             F::OrderedAcat,
             F::Wiener,
             F::Pareto,
+            F::MvStudentT,
+            F::MvStudentTChol,
+            F::BetaProportion,
+            F::Logistic,
+            F::Gumbel,
+            F::ZeroInflatedPoisson,
+            F::ZeroInflatedNegBinomial,
+            F::HurdlePoisson,
+            F::HurdleNegBinomial,
         ];
         let mut rng = Substream::new(53_000, PhaseDomain::Production, 0, 0);
         for family in all_families {
             let (args, event_shape): (Vec<Tensor>, Option<&[usize]>) = match family {
-                F::Normal | F::LogNormal | F::Laplace | F::Cauchy => (vec![s(0.5), s(1.2)], None),
+                F::Normal | F::LogNormal | F::Laplace | F::Cauchy | F::Logistic | F::Gumbel => {
+                    (vec![s(0.5), s(1.2)], None)
+                }
                 F::HalfNormal | F::HalfCauchy | F::Exponential => (vec![s(1.2)], None),
                 F::StudentT => (vec![s(5.0), s(0.5), s(1.2)], None),
                 F::HalfStudentT => (vec![s(5.0), s(1.2)], None),
@@ -2486,6 +2869,19 @@ mod tests {
                     (vec![vec_t(&[0.0, 1.0]), mat2(&[2.0, 0.4, 0.4, 1.5])], None)
                 }
                 F::MvNormalChol => (vec![vec_t(&[0.0, 1.0]), mat2(&[1.5, 0.0, 0.4, 1.2])], None),
+                F::MvStudentT => (
+                    vec![s(5.0), vec_t(&[0.0, 1.0]), mat2(&[2.0, 0.4, 0.4, 1.5])],
+                    None,
+                ),
+                F::MvStudentTChol => (
+                    vec![s(5.0), vec_t(&[0.0, 1.0]), mat2(&[1.5, 0.0, 0.4, 1.2])],
+                    None,
+                ),
+                F::BetaProportion => (vec![s(0.35), s(8.0)], None),
+                F::ZeroInflatedPoisson | F::HurdlePoisson => (vec![s(0.3), s(2.5)], None),
+                F::ZeroInflatedNegBinomial | F::HurdleNegBinomial => {
+                    (vec![s(0.3), s(4.0), s(2.0)], None)
+                }
                 F::LkjCorrChol => (vec![s(2.0)], Some(&[3, 3])),
                 F::OrderedLogistic
                 | F::OrderedProbit

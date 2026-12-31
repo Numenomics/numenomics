@@ -196,6 +196,16 @@ const fn is_provenance_normalized_family(family: DistFamily) -> bool {
             | DistFamily::LkjCorrChol
             | DistFamily::MvNormal
             | DistFamily::MvNormalChol
+            | DistFamily::MvStudentT
+            | DistFamily::MvStudentTChol
+            | DistFamily::BetaProportion
+            | DistFamily::Logistic
+            | DistFamily::Gumbel
+            | DistFamily::Pareto
+            | DistFamily::ZeroInflatedPoisson
+            | DistFamily::ZeroInflatedNegBinomial
+            | DistFamily::HurdlePoisson
+            | DistFamily::HurdleNegBinomial
             | DistFamily::Categorical
             | DistFamily::Bernoulli
             | DistFamily::BernoulliLogit
@@ -788,7 +798,9 @@ impl<'a> ProvenanceCtx<'a> {
                     | MapOp::LogBesselI0
                     | MapOp::CauchitInv
                     | MapOp::CloglogInv
-                    | MapOp::TanHalfInv => self.eval_pred(args[0], ExprPredicate::Total),
+                    | MapOp::TanHalfInv
+                    | MapOp::Floor
+                    | MapOp::Ceil => self.eval_pred(args[0], ExprPredicate::Total),
                     MapOp::Log | MapOp::Lgamma => self.eval_pred(args[0], ExprPredicate::Positive),
                     MapOp::Log1p => self.eval_pred(args[0], ExprPredicate::GtNegOne),
                     MapOp::Sqrt => self.eval_pred(args[0], ExprPredicate::NonNegative),
@@ -805,7 +817,8 @@ impl<'a> ProvenanceCtx<'a> {
                     | MapOp::Ne
                     | MapOp::And
                     | MapOp::Or
-                    | MapOp::LogAddExp => {
+                    | MapOp::LogAddExp
+                    | MapOp::Hypot => {
                         self.eval_pred(args[0], ExprPredicate::Total)
                             && self.eval_pred(args[1], ExprPredicate::Total)
                     }
@@ -1509,8 +1522,15 @@ fn prior_args_provably_in_domain(
         return false;
     }
     match family {
-        DistFamily::Normal | DistFamily::Cauchy | DistFamily::LogNormal => {
-            args.len() == 2 && ctx.eval_pred(args[1], ExprPredicate::Positive)
+        DistFamily::Normal
+        | DistFamily::Cauchy
+        | DistFamily::LogNormal
+        | DistFamily::Logistic
+        | DistFamily::Gumbel => args.len() == 2 && ctx.eval_pred(args[1], ExprPredicate::Positive),
+        DistFamily::BetaProportion => {
+            args.len() == 2
+                && ctx.eval_pred(args[0], ExprPredicate::Unit)
+                && ctx.eval_pred(args[1], ExprPredicate::Positive)
         }
         DistFamily::HalfNormal
         | DistFamily::HalfCauchy
@@ -1613,8 +1633,12 @@ fn prior_matches_declared_support(
         DistFamily::Normal
         | DistFamily::Cauchy
         | DistFamily::StudentT
+        | DistFamily::Logistic
+        | DistFamily::Gumbel
         | DistFamily::MvNormal
-        | DistFamily::MvNormalChol => matches!(support, Support::Real),
+        | DistFamily::MvNormalChol
+        | DistFamily::MvStudentT
+        | DistFamily::MvStudentTChol => matches!(support, Support::Real),
         DistFamily::HalfNormal
         | DistFamily::HalfCauchy
         | DistFamily::HalfStudentT
@@ -1625,7 +1649,7 @@ fn prior_matches_declared_support(
         | DistFamily::Weibull => {
             matches!(support, Support::Lower(lo) if expr_const_f64(model, *lo) == Some(0.0))
         }
-        DistFamily::Beta => matches!(
+        DistFamily::Beta | DistFamily::BetaProportion => matches!(
             support,
             Support::Interval(lo, hi)
                 if expr_const_f64(model, *lo) == Some(0.0)

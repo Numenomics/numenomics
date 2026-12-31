@@ -27,6 +27,7 @@ mod positive_scale_normal_guards;
 mod runtime_soundness;
 mod user_ode_rk45;
 mod v010_t1_5_bijectors;
+mod v010_t1_6_t1_7_parity;
 mod v010_wave1b_passes;
 mod varying_slopes;
 mod wave3_stability_and_opts;

@@ -863,16 +863,22 @@ model unit_and_ops[seq K](y: real) {
 fn pareto_logp_and_support_contract() {
     let site = SourceSpan::SYNTHETIC;
 
-    // pareto(m, alpha): log p(x | m, alpha) = ln(alpha) + alpha*ln(m) - (alpha+1)*ln(x) on (m, +inf)
+    // pareto(m, alpha): log p(x | m, alpha) = ln(alpha) + alpha*ln(m) - (alpha+1)*ln(x) on [m, +inf)
     let par = expect_finite(
         scalar_dist_logp(DistFamily::Pareto, 2.5, &[1.2, 1.5], site),
         "pareto",
     );
     let par_expected = 1.5_f64.ln() + 1.5 * 1.2_f64.ln() - 2.5 * 2.5_f64.ln();
     assert_close(par, par_expected, 1e-13, "pareto(1.2, 1.5) at x=2.5");
-    assert_eq!(
+    let par_boundary = expect_finite(
         scalar_dist_logp(DistFamily::Pareto, 1.2, &[1.2, 1.5], site),
-        Outcome::OutsideSupport
+        "pareto boundary",
+    );
+    assert_close(
+        par_boundary,
+        1.5_f64.ln() - 1.2_f64.ln(),
+        1e-13,
+        "pareto(1.2, 1.5) at x=1.2",
     );
     assert_eq!(
         scalar_dist_logp(DistFamily::Pareto, 0.8, &[1.2, 1.5], site),

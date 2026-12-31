@@ -198,7 +198,7 @@ impl Facts {
                 }
                 Ok(())
             }
-            Node::Transpose(inner) => self.check(inner),
+            Node::Transpose(inner) | Node::Cholesky(inner) => self.check(inner),
             Node::Call("scatter", args) if args.len() == 3 => {
                 self.check(&args[0])?;
                 let dim = args[0].ty.dims()[0].clone();
@@ -208,10 +208,6 @@ impl Facts {
             Node::Flat(_) => refuse(
                 "to_vector(matrix)",
                 "it is supported as `to_vector(Z) ~ ...` and in the arguments of such a statement",
-            ),
-            Node::Cholesky(_) => refuse(
-                "cholesky_decompose",
-                "it is supported only as the factor of `multi_normal_cholesky`; for a latent Gaussian process write `f ~ multi_normal(mu, K)`",
             ),
             Node::Scan {
                 plate,
@@ -537,7 +533,8 @@ impl Renderer<'_> {
                 ),
                 prec::ATOM,
             ),
-            Node::Flat(_) | Node::Cholesky(_) | Node::Comp { .. } | Node::Slice { .. } => {
+            Node::Cholesky(inner) => (format!("cholesky({})", self.value(inner)), prec::ATOM),
+            Node::Flat(_) | Node::Comp { .. } | Node::Slice { .. } => {
                 unreachable!("`Facts::check` refuses this node: {expr:?}")
             }
         }

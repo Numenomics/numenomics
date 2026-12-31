@@ -216,6 +216,8 @@ pub(crate) enum VarKind {
         param: bool,
         /// It is defined for all data and every draw.
         defined: bool,
+        /// It is provably symmetric for every draw.
+        symmetric: bool,
     },
     /// Carry binder inside `scan_all`.
     Carry {
@@ -609,6 +611,31 @@ impl Expr {
         )
     }
 
+    /// Promote an integer expression to real so subsequent division performs exact real
+    /// division rather than Stan's truncating integer division.
+    pub(crate) fn into_real(self) -> Res<Self> {
+        if self.ty.scalar == Scalar::Real {
+            return Ok(self);
+        }
+        if let Node::Int(k) = self.node {
+            #[allow(clippy::cast_precision_loss)]
+            return Ok(Self::real(k as f64));
+        }
+        Self::bin(BinOp::Mul, Self::real(1.0), self)
+    }
+
+    /// Exact real division `lhs / rhs` that promotes integer operands to real first (used for
+    /// Stan distribution reparameterizations and density formulas where Stan promotes ints to real).
+    pub(crate) fn real_div(lhs: Self, rhs: Self) -> Res<Self> {
+        let lhs = lhs.into_real()?;
+        let rhs = if matches!(rhs.node, Node::Int(_)) {
+            rhs.into_real()?
+        } else {
+            rhs
+        };
+        Self::bin(BinOp::Div, lhs, rhs)
+    }
+
     /// Elementwise binary operation with scalar broadcasting.
     pub(crate) fn bin(op: BinOp, lhs: Self, rhs: Self) -> Res<Self> {
         let ints = lhs.ty.scalar != Scalar::Real && rhs.ty.scalar != Scalar::Real;
@@ -791,8 +818,19 @@ impl Expr {
             return true;
         }
         match &self.node {
-            Node::Kernel(..) | Node::Diag(..) => true,
+            Node::Kernel(..)
+            | Node::Diag(..)
+            | Node::Var {
+                kind: VarKind::Binding {
+                    symmetric: true, ..
+                },
+                ..
+            }
+            | Node::Call("lower_self_transpose" | "tcrossprod" | "crossprod", _) => true,
             Node::Dense(a) => a.is_symmetric(),
+            Node::Call("quad_form", args) if args.len() == 2 && args[1].ty.dims().len() == 2 => {
+                args[0].is_symmetric()
+            }
             Node::Fill(value, _) => value.ty.is_scalar(),
             Node::Bin(_, a, b) => {
                 (a.ty.is_scalar() || a.is_symmetric()) && (b.ty.is_scalar() || b.is_symmetric())
