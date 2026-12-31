@@ -1309,7 +1309,9 @@ predict_numfit <- function(
     stop("predict_numfit() expects a `numfit` object", call. = FALSE)
   }
   kind <- match.arg(kind)
-  nd <- if (.num_is_tabular_data(newdata)) {
+  nd <- if (inherits(newdata, "numenomics_tabular_data")) {
+    .num_validate_tabular_result_for_predict(fit, newdata)
+  } else if (.num_is_tabular_data(newdata)) {
     .num_prepare_predict_tabular(fit, newdata)$data
   } else {
     newdata

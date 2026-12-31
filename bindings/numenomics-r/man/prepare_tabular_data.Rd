@@ -8,8 +8,8 @@ prepare_tabular_data(data, model, model_name = NULL, column_map = NULL)
 \arguments{
 \item{data}{A \code{data.frame} or \code{tibble}.}
 
-\item{model}{A \code{numenomics_model}, an \code{import_stan()}/\code{brms_to_num()} result,
-or a \code{.num} source string.}
+\item{model}{A \code{numenomics_model}, a \code{numfit} (for out-of-sample prediction),
+an \code{import_stan()}/\code{brms_to_num()} result, or a \code{.num} source string.}
 
 \item{model_name}{Optional entry model name.}
 
@@ -17,8 +17,8 @@ or a \code{.num} source string.}
 column name(s) in \code{data}.}
 }
 \value{
-A list with \code{data}, \code{data_json}, \code{dims}, \code{group_encodings},
-\code{dim_encodings}, \code{warnings}, \code{n_rows}, and \code{columns}.
+A \code{numenomics_tabular_data} list with \code{data}, \code{data_json}, \code{dims},
+\code{group_encodings}, \code{dim_encodings}, \code{warnings}, \code{n_rows}, and \code{columns}.
 }
 \description{
 Validates and converts an R \code{data.frame} or \code{tibble} against a \code{.num}

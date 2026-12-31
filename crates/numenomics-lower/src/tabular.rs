@@ -1344,6 +1344,24 @@ fn prepare_index_column<'a>(
     let col_name = col.name.clone();
     match &col.data {
         TabularColumnData::Int(vals) => {
+            if force_categorical {
+                let mut labels = Vec::with_capacity(vals.len());
+                for (r, &v) in vals.iter().enumerate() {
+                    let Some(i) = v else {
+                        return Err(format!(
+                            "missing or non-finite group label `null/NA` at row {}, column `{col_name}`",
+                            format.display_row(r)
+                        ));
+                    };
+                    labels.push(i.to_string());
+                }
+                return Ok(IndexColumnPrepared::Labels {
+                    var,
+                    col_name,
+                    labels,
+                    explicit_levels: None,
+                });
+            }
             let mut ints = Vec::with_capacity(vals.len());
             for (r, &v) in vals.iter().enumerate() {
                 let Some(i) = v else {
@@ -1390,6 +1408,15 @@ fn prepare_index_column<'a>(
                     ));
                 }
                 ints.push(i);
+            }
+            if force_categorical {
+                let labels = ints.into_iter().map(|i| i.to_string()).collect();
+                return Ok(IndexColumnPrepared::Labels {
+                    var,
+                    col_name,
+                    labels,
+                    explicit_levels: None,
+                });
             }
             Ok(IndexColumnPrepared::Integers {
                 var,
@@ -2482,5 +2509,106 @@ model bool_reg[Obs](flag: bool[Obs], y: real[Obs]) {
             .expect("bind bool predict csv");
         assert_eq!(pred_res.newdata.ints["flag"], vec![1, 0]);
         assert_eq!(pred_res.dims["Obs"], 2);
+    }
+
+    #[test]
+    fn predict_scalar_bool_accepts_bool_and_rejects_bool_for_scalar_int() {
+        let scalar_bool_src = r"
+model sb[Obs](flag: bool, y: real[Obs]) {
+    b0 ~ normal(0, 5)
+    b1 ~ normal(0, 5)
+    sigma: positive ~ exponential(1)
+    plate i in Obs {
+        observe y[i] ~ normal(select(flag, b1, b0), sigma)
+    }
+}
+";
+        let model = compile_source(scalar_bool_src, &ModuleRegistry::new(), Some("sb"))
+            .expect("compile sb");
+        // Tabular prediction with scalar bool column (constant across rows).
+        let pred_tbl = parse_delimited_table("flag\ntrue\ntrue\n", Some(',')).unwrap();
+        let pred_res = bind_tabular_to_predict_data(&pred_tbl, &model, None, None)
+            .expect("bind scalar bool predict csv");
+        assert_eq!(pred_res.newdata.ints["flag"], vec![1]);
+
+        // JSON PredictData with scalar bool `true` and `false`.
+        let json_true = serde_json::json!({"dims": {"Obs": 1}, "flag": true});
+        let pd_true =
+            crate::fit::PredictData::from_json_value(&json_true, &model).expect("scalar bool true");
+        assert_eq!(pd_true.ints["flag"], vec![1]);
+        let json_false = serde_json::json!({"dims": {"Obs": 1}, "flag": false});
+        let pd_false = crate::fit::PredictData::from_json_value(&json_false, &model)
+            .expect("scalar bool false");
+        assert_eq!(pd_false.ints["flag"], vec![0]);
+
+        // Scalar `int` MUST reject JSON boolean `true` (never coerce true -> 1 for int!).
+        let scalar_int_src = r"
+model si[Obs](k: int, y: real[Obs]) {
+    mu ~ normal(0, 5)
+    sigma: positive ~ exponential(1)
+    plate i in Obs {
+        observe y[i] ~ normal(mu + k, sigma)
+    }
+}
+";
+        let int_model =
+            compile_source(scalar_int_src, &ModuleRegistry::new(), Some("si")).expect("compile si");
+        let bad_int = serde_json::json!({"dims": {"Obs": 1}, "k": true});
+        crate::fit::PredictData::from_json_value(&bad_int, &int_model)
+            .expect_err("scalar int must reject JSON bool");
+    }
+
+    #[test]
+    fn predict_typed_integer_column_respects_training_categorical_dictionary() {
+        let model = compile_source(SCHOOLS_MODEL, &ModuleRegistry::new(), Some("schools"))
+            .expect("compile schools");
+        let mut known = BTreeMap::new();
+        known.insert("School".to_owned(), vec!["1".to_owned(), "A".to_owned()]);
+
+        // Typed Int64 column [1] (e.g. from pandas/Parquet/R/Julia) MUST look up "1" -> ID 0!
+        let int_tbl = TabularTable {
+            format: TabularFormat::DataFrame,
+            n_rows: 1,
+            columns: vec![TabularColumn {
+                name: "school".to_owned(),
+                data: TabularColumnData::Int(vec![Some(1)]),
+            }],
+        };
+        let res = bind_tabular_to_predict_data(&int_tbl, &model, None, Some(&known))
+            .expect("typed int lookup");
+        assert_eq!(res.newdata.ints["school"], vec![0]);
+        assert_eq!(res.dims["School"], 2);
+        assert_eq!(res.dim_encodings["School"], vec!["1", "A"]);
+
+        // Unseen typed integer [99] appends as unseen label "99" -> ID 2!
+        let unseen_tbl = TabularTable {
+            format: TabularFormat::DataFrame,
+            n_rows: 1,
+            columns: vec![TabularColumn {
+                name: "school".to_owned(),
+                data: TabularColumnData::Int(vec![Some(99)]),
+            }],
+        };
+        let unseen_res = bind_tabular_to_predict_data(&unseen_tbl, &model, None, Some(&known))
+            .expect("unseen int lookup");
+        assert_eq!(unseen_res.newdata.ints["school"], vec![2]);
+        assert_eq!(unseen_res.dims["School"], 3);
+        assert_eq!(unseen_res.dim_encodings["School"], vec!["1", "A", "99"]);
+
+        // Non-integer float [1.5] MUST still be rejected cleanly!
+        let bad_float_tbl = TabularTable {
+            format: TabularFormat::DataFrame,
+            n_rows: 1,
+            columns: vec![TabularColumn {
+                name: "school".to_owned(),
+                data: TabularColumnData::Float(vec![Some(1.5)]),
+            }],
+        };
+        let err = bind_tabular_to_predict_data(&bad_float_tbl, &model, None, Some(&known))
+            .expect_err("non-integer float must fail");
+        assert!(
+            err.contains("non-integer float"),
+            "unexpected float error: {err}"
+        );
     }
 }

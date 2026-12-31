@@ -876,6 +876,149 @@ model lin[Obs](x: real[Obs], y: real[Obs]) {
             with self.assertRaisesRegex(ValueError, r"training group dictionary"):
                 raw_fit.predict(_FakePolarsDF([("school", ["B"])]), seed=7)
 
+    def test_typed_int_column_uses_known_training_dictionary(self) -> None:
+        # B2: Training on ["1", "A"] ("1" -> ID 0, "A" -> ID 1) then predicting on an
+        # integer-typed column [1] MUST map 1 -> "1" (ID 0, mean ~ -5), NOT ID 1 (+5)!
+        train_df = _FakePolarsDF(
+            [
+                ("school", ["1", "1", "1", "1", "A", "A", "A", "A"]),
+                ("y", [-5.1, -4.9, -5.0, -5.05, 5.1, 4.9, 5.0, 5.05]),
+            ]
+        )
+        fit = numenomics.sample_num(
+            SCHOOLS_NUM, train_df, chains=2, warmup=50, draws=50, seed=42
+        )
+        self.assertEqual(fit.dim_encodings, {"School": ["1", "A"]})
+
+        # Pure-Python binding check on typed integer column [1] -> ID 0
+        pred_int_df = _FakePolarsDF([("school", [1])])
+        bound = prepare_tabular_data(
+            pred_int_df,
+            SCHOOLS_NUM,
+            known_dim_encodings=fit.dim_encodings,
+            for_predict=True,
+        )
+        self.assertEqual(bound.data["school"], [0])
+        self.assertEqual(bound.dims["School"], 2)
+
+        # End-to-end prediction on typed integer [1] -> mean < -2.0 (group "1", NOT "A"!)
+        pred_one = fit.posterior_epred(pred_int_df, seed=7)
+        self.assertLess(pred_one["summaries"][0]["mean"], -2.0)
+
+        # Unseen integer [99] MUST be treated as unseen label "99" and rejected when allow_new_levels=False
+        with self.assertRaises(Exception):
+            fit.predict(
+                _FakePolarsDF([("school", [99])]), allow_new_levels=False, seed=7
+            )
+
+        # Non-integer float [1.5] MUST still be rejected cleanly!
+        with self.assertRaisesRegex(ValueError, r"non-integer float"):
+            prepare_tabular_data(
+                _FakePolarsDF([("school", [1.5])]),
+                SCHOOLS_NUM,
+                known_dim_encodings=fit.dim_encodings,
+                for_predict=True,
+            )
+
+    def test_tabular_data_result_in_predict_cannot_bypass_fit_dim_encodings(
+        self,
+    ) -> None:
+        # B3: Passing an independently prepared TabularDataResult into predict/posterior_epred
+        # MUST NOT silently bypass fit.dim_encodings (which would map ["B"] to ID 0 = "A")!
+        train_df = _FakePolarsDF(
+            [
+                ("school", ["A", "A", "A", "A", "B", "B", "B", "B"]),
+                ("y", [-5.1, -4.9, -5.0, -5.05, 5.1, 4.9, 5.0, 5.05]),
+            ]
+        )
+        fit = numenomics.sample_num(
+            SCHOOLS_NUM, train_df, chains=2, warmup=50, draws=50, seed=42
+        )
+        df_b = _FakePolarsDF([("school", ["B"]), ("y", [0.0])])
+        wrong_prep = prepare_tabular_data(df_b, SCHOOLS_NUM)
+        self.assertEqual(wrong_prep.dim_encodings, {"School": ["B"]})
+
+        with self.assertRaisesRegex(ValueError, r"incompatible or missing group encoding"):
+            fit.posterior_epred(wrong_prep, seed=7)
+
+        # Properly prepared with fit.dim_encodings succeeds and predicts group B (> +2.0)!
+        good_prep = prepare_tabular_data(
+            _FakePolarsDF([("school", ["B"])]),
+            SCHOOLS_NUM,
+            known_dim_encodings=fit.dim_encodings,
+            for_predict=True,
+        )
+        pred_b = fit.posterior_epred(good_prep, seed=7)
+        self.assertGreater(pred_b["summaries"][0]["mean"], 2.0)
+
+        # Passing a categorically encoded TabularDataResult into a fit with no dim_encodings fails closed!
+        raw_fit = numenomics.sample_num(
+            SCHOOLS_NUM,
+            {"dims": {"School": 2, "Obs": 4}, "school": [0, 0, 1, 1], "y": [-5.0, -4.9, 5.0, 5.1]},
+            chains=1,
+            warmup=20,
+            draws=20,
+            seed=11,
+        )
+        with self.assertRaisesRegex(ValueError, r"no persisted training group dictionary"):
+            raw_fit.posterior_epred(wrong_prep, seed=7)
+
+    def test_bounded_interval_type_and_native_predict_hook(self) -> None:
+        # N1: Nested parentheses in `interval(0, 1)[Obs]` must parse cleanly in pure-Python fallback,
+        # and native `ppl_bind_tabular_predict` must be invoked when available.
+        from unittest import mock
+        from numenomics import tabular as tabular_mod
+
+        bounded_num = """
+model bounded[Obs](p: interval(0, 1)[Obs], y: real[Obs]) {
+    a ~ normal(0, 2)
+    b ~ normal(0, 2)
+    sigma: positive ~ exponential(1)
+    plate i in Obs {
+        observe y[i] ~ normal(a + b * p[i], sigma)
+    }
+}
+"""
+        ok_df = _FakePolarsDF([("p", [0.2, 0.8]), ("y", [1.0, 2.0])])
+        res = prepare_tabular_data(ok_df, bounded_num)
+        self.assertEqual(res.dims, {"Obs": 2})
+        self.assertEqual(res.data["p"], [0.2, 0.8])
+
+        bad_df = _FakePolarsDF([("p", [0.2, 1.0]), ("y", [1.0, 2.0])])
+        with self.assertRaisesRegex(ValueError, r"violates support"):
+            prepare_tabular_data(bad_df, bounded_num)
+
+        # Verify native `ppl_bind_tabular_predict` is called when `for_predict=True` and `fit_json` is passed.
+        called: list[tuple[Any, ...]] = []
+
+        class _FakeNative:
+            def ppl_bind_tabular_predict(
+                self, fit_json: str, payload_json: str, col_map_json: Any, known_json: Any
+            ) -> str:
+                called.append((fit_json, payload_json, col_map_json, known_json))
+                return json.dumps(
+                    {
+                        "newdata_json": json.dumps({"dims": {"Obs": 2}, "p": [0.2, 0.8]}),
+                        "dims": {"Obs": 2},
+                        "group_encodings": {},
+                        "dim_encodings": {},
+                        "warnings": [],
+                        "n_rows": 2,
+                        "columns": ["p"],
+                    }
+                )
+
+        pred_df = _FakePolarsDF([("p", [0.2, 0.8])])
+        with mock.patch.object(tabular_mod, "_try_native_module", return_value=_FakeNative()):
+            pred_res = prepare_tabular_data(
+                pred_df,
+                bounded_num,
+                for_predict=True,
+                fit_json='{"schema_version":"numfit/v1"}',
+            )
+        self.assertEqual(len(called), 1)
+        self.assertEqual(pred_res.data["p"], [0.2, 0.8])
+
 
 if __name__ == "__main__":
     unittest.main()

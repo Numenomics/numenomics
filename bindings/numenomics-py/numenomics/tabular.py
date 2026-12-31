@@ -993,11 +993,44 @@ def extract_tabular_payload(df: Any) -> dict[str, Any]:
 # Pure-Python `.num` Model-Typed Fallback (when `_numenomics` wheel is absent)
 # ============================================================================
 
-_MODEL_HEADER_RE = re.compile(
-    r"\bmodel\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[([^\]]*)\])?\s*\(([^)]*)\)\s*\{",
+_MODEL_HEADER_PREFIX_RE = re.compile(
+    r"\bmodel\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[([^\]]*)\])?\s*\(",
     re.DOTALL,
 )
 _OBSERVE_VAR_RE = re.compile(r"\bobserve\s+([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _find_model_headers(cleaned: str) -> list[tuple[str, str, str, int]]:
+    """Find `.num` model headers with balanced parentheses (handles `interval(0, 1)[Obs]`, etc.)."""
+    headers: list[tuple[str, str, str, int]] = []
+    pos = 0
+    n = len(cleaned)
+    while pos < n:
+        m = _MODEL_HEADER_PREFIX_RE.search(cleaned, pos)
+        if m is None:
+            break
+        depth = 1
+        i = m.end()
+        while i < n and depth > 0:
+            ch = cleaned[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            i += 1
+        if depth != 0:
+            pos = m.end()
+            continue
+        param_block = cleaned[m.end() : i - 1]
+        j = i
+        while j < n and cleaned[j].isspace():
+            j += 1
+        if j < n and cleaned[j] == "{":
+            headers.append((m.group(1), m.group(2) or "", param_block, j + 1))
+            pos = j + 1
+        else:
+            pos = i
+    return headers
 
 
 @dataclass(frozen=True)
@@ -1040,23 +1073,21 @@ def _split_top_level_commas(text: str) -> list[str]:
 def _parse_num_model_signature(
     source: str, model_name: str | None
 ) -> tuple[str, dict[str, _ParsedDim], list[_ParsedVar], set[str]]:
-    # Strip line comments (`// ...` and `# ...`).
+    # Strip line comments (`// ...`).
     cleaned = re.sub(r"//[^\n]*", "", source)
-    matches = list(_MODEL_HEADER_RE.finditer(cleaned))
+    matches = _find_model_headers(cleaned)
     if not matches:
         raise ValueError("failed to parse `.num` model header")
     chosen = matches[0]
     if model_name is not None:
-        for m in matches:
-            if m.group(1) == model_name:
-                chosen = m
+        for hdr in matches:
+            if hdr[0] == model_name:
+                chosen = hdr
                 break
         else:
             raise ValueError(f"model `{model_name}` not found in `.num` source")
 
-    mname = chosen.group(1)
-    dim_block = chosen.group(2) or ""
-    param_block = chosen.group(3) or ""
+    mname, dim_block, param_block, body_start = chosen
 
     dims: dict[str, _ParsedDim] = {}
     for entry in _split_top_level_commas(dim_block):
@@ -1081,7 +1112,7 @@ def _parse_num_model_signature(
         raw_ty = raw_ty.strip()
         vars_out.append(_parse_var_type(vname, raw_ty))
 
-    observed_vars = set(_OBSERVE_VAR_RE.findall(cleaned[chosen.end() :]))
+    observed_vars = set(_OBSERVE_VAR_RE.findall(cleaned[body_start:]))
     return mname, dims, vars_out, observed_vars
 
 
@@ -1445,6 +1476,8 @@ def _bind_payload_pure_python(
             by_codomain.setdefault(var.codomain, []).append(var)
 
     for codomain, vars_for_dim in by_codomain.items():
+        known_base = known_dim_encodings.get(codomain) if known_dim_encodings else None
+        force_categorical = known_base is not None
         int_entries: list[tuple[_ParsedVar, str, list[int]]] = []
         lbl_entries: list[tuple[_ParsedVar, str, list[str], list[str] | None]] = []
 
@@ -1473,13 +1506,16 @@ def _bind_payload_pure_python(
                         iv = int(f)
                     else:
                         iv = int(raw)
-                    if iv < 0:
+                    if not force_categorical and iv < 0:
                         raise ValueError(
                             f"negative group index {iv} at row {row_no}, column `{col_name}` "
                             f"bound to `{var.type_desc}`"
                         )
                     ints.append(iv)
-                int_entries.append((var, col_name, ints))
+                if force_categorical:
+                    lbl_entries.append((var, col_name, [str(iv) for iv in ints], None))
+                else:
+                    int_entries.append((var, col_name, ints))
             elif kind == "str":
                 labels: list[str] = []
                 for r, raw in enumerate(col["values"]):
@@ -1650,6 +1686,39 @@ def _try_native_module() -> Any | None:
         return None
 
 
+def validate_tabular_result_for_predict(
+    result: TabularDataResult,
+    known_dim_encodings: Mapping[str, list[str]] | None,
+) -> TabularDataResult:
+    """Verify that a pre-bound `TabularDataResult` matches the fit's training `dim_encodings`."""
+    if known_dim_encodings:
+        for dim_name, train_levels in known_dim_encodings.items():
+            expected = list(train_levels)
+            pred_levels = result.dim_encodings.get(dim_name)
+            if (
+                pred_levels is None
+                or len(pred_levels) < len(expected)
+                or list(pred_levels[: len(expected)]) != expected
+            ):
+                raise ValueError(
+                    f"TabularDataResult passed to predict() has incompatible or missing group "
+                    f"encoding for index dimension `{dim_name}` (expected training prefix "
+                    f"{expected!r}, got {pred_levels!r}); pass the DataFrame directly to "
+                    f"`fit.predict(df)` / `fit.posterior_epred(df)` or call "
+                    f"`prepare_tabular_data(df, model, known_dim_encodings=fit.dim_encodings, "
+                    f"for_predict=True)`"
+                )
+    elif result.dim_encodings:
+        dims_list = sorted(result.dim_encodings.keys())
+        raise ValueError(
+            f"cannot predict with categorically encoded TabularDataResult for index "
+            f"dimension(s) {dims_list} because this fit has no persisted training group "
+            f"dictionary (`dim_encodings` is empty); fit from tabular data so "
+            f"`dim_encodings` is persisted, or pass explicit 0-based integer group IDs"
+        )
+    return result
+
+
 def prepare_tabular_data(
     data: Any,
     source_or_model: Any,
@@ -1658,6 +1727,7 @@ def prepare_tabular_data(
     column_map: Mapping[str, str | list[str]] | None = None,
     known_dim_encodings: Mapping[str, list[str]] | None = None,
     for_predict: bool = False,
+    fit_json: str | None = None,
 ) -> TabularDataResult:
     """Validate and convert a tabular DataFrame/Table against a `.num` model.
 
@@ -1667,6 +1737,8 @@ def prepare_tabular_data(
     from .ppl import _as_source_and_model
 
     if isinstance(data, TabularDataResult):
+        if for_predict:
+            return validate_tabular_result_for_predict(data, known_dim_encodings)
         return data
 
     source, mname = _as_source_and_model(source_or_model, model)
@@ -1674,6 +1746,30 @@ def prepare_tabular_data(
     col_map_json = json.dumps(dict(column_map)) if column_map else None
 
     native = _try_native_module()
+    if (
+        for_predict
+        and fit_json is not None
+        and native is not None
+        and hasattr(native, "ppl_bind_tabular_predict")
+    ):
+        known_json = (
+            json.dumps({k: list(v) for k, v in known_dim_encodings.items()})
+            if known_dim_encodings
+            else None
+        )
+        raw = native.ppl_bind_tabular_predict(
+            fit_json, json.dumps(payload), col_map_json, known_json
+        )
+        doc = json.loads(raw)
+        return TabularDataResult(
+            data=json.loads(doc["newdata_json"]),
+            dims={k: int(v) for k, v in doc["dims"].items()},
+            group_encodings={k: list(v) for k, v in doc.get("group_encodings", {}).items()},
+            dim_encodings={k: list(v) for k, v in doc.get("dim_encodings", {}).items()},
+            warnings=list(doc.get("warnings", [])),
+            n_rows=int(doc["n_rows"]),
+            columns=list(doc["columns"]),
+        )
     if not for_predict and native is not None and hasattr(native, "ppl_bind_tabular"):
         raw = native.ppl_bind_tabular(json.dumps(payload), source, mname, col_map_json)
         doc = json.loads(raw)

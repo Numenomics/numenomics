@@ -375,11 +375,60 @@ function _prepare_predict_tabular(
     newdata;
     column_map = nothing,
 )::String
-    payload = _extract_tables_payload(newdata)
+    return prepare_tabular_data(newdata, fit; column_map = column_map).data_json
+end
+
+function _validate_tabular_result_for_predict(
+    fit::NumFit,
+    res::TabularDataResult,
+)::String
+    if !isempty(fit.dim_encodings)
+        for (dim_name, train_levels) in fit.dim_encodings
+            pred_levels = get(res.dim_encodings, dim_name, nothing)
+            if pred_levels === nothing ||
+               length(pred_levels) < length(train_levels) ||
+               pred_levels[1:length(train_levels)] != train_levels
+                error(
+                    "TabularDataResult passed to predict_num() has incompatible or missing " *
+                    "group encoding for index dimension `$(dim_name)` (expected training prefix " *
+                    "$(train_levels), got $(pred_levels)); pass the table directly to " *
+                    "`predict_num(fit, table)` / `posterior_epred(fit, table)` or call " *
+                    "`prepare_tabular_data(table, fit)`",
+                )
+            end
+        end
+    elseif !isempty(res.dim_encodings)
+        dims_list = sort!(collect(keys(res.dim_encodings)))
+        error(
+            "cannot predict with categorically encoded TabularDataResult for index " *
+            "dimension(s) $(dims_list) because this fit has no persisted training group " *
+            "dictionary (`dim_encodings` is empty); fit from tabular data so `dim_encodings` " *
+            "is persisted, or pass explicit 0-based integer group IDs",
+        )
+    end
+    return res.data_json
+end
+
+"""
+    prepare_tabular_data(table, fit::NumFit; column_map=nothing) -> TabularDataResult
+
+Validate and bind a `Tables.jl`-compatible `table` as out-of-sample prediction data
+against `fit`, reusing `fit.dim_encodings` so training group IDs stay aligned.
+"""
+function prepare_tabular_data(
+    table,
+    fit::NumFit;
+    column_map = nothing,
+)::TabularDataResult
+    if table isa TabularDataResult
+        _validate_tabular_result_for_predict(fit, table)
+        return table
+    end
+    payload = _extract_tables_payload(table)
     payload_json = JSON3.write(payload)
     cm_arg = _opt_cstr(_encode_optional_map(column_map))
     known_arg = isempty(fit.dim_encodings) ? C_NULL : JSON3.write(fit.dim_encodings)
-    sym_ptr = _require_v010_symbol(:numenomics_ppl_bind_tabular_predict, "predict_num (tabular)")
+    sym_ptr = _require_v010_symbol(:numenomics_ppl_bind_tabular_predict, "prepare_tabular_data(table, fit)")
     out_ref = Ref{Ptr{Cchar}}(C_NULL)
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
     status = if cm_arg === C_NULL && known_arg === C_NULL
@@ -433,7 +482,27 @@ function _prepare_predict_tabular(
     end
     _check_status(status, err_ref)
     doc = _json_to_plain(JSON3.read(_ppl_take_json_string(out_ref)))
-    return String(doc["newdata_json"])
+    newdata_json = String(doc["newdata_json"])
+    data_dict = _json_to_plain(JSON3.read(newdata_json))
+    dims = Dict{String, Int}(String(k) => Int(v) for (k, v) in doc["dims"])
+    group_enc = Dict{String, Vector{String}}(
+        String(k) => String[String(x) for x in v] for (k, v) in get(doc, "group_encodings", Dict())
+    )
+    dim_enc = Dict{String, Vector{String}}(
+        String(k) => String[String(x) for x in v] for (k, v) in get(doc, "dim_encodings", Dict())
+    )
+    warnings = String[String(w) for w in get(doc, "warnings", Any[])]
+    columns = String[String(c) for c in get(doc, "columns", Any[])]
+    return TabularDataResult(
+        data_dict,
+        newdata_json,
+        dims,
+        group_enc,
+        dim_enc,
+        warnings,
+        Int(doc["n_rows"]),
+        columns,
+    )
 end
 
 function _resolve_ppl_data(

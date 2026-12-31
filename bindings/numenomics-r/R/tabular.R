@@ -270,6 +270,56 @@
   list(name = vname, dtype = dtype, codomain = NULL, dims = vdims, lower = lo, upper = hi, type_desc = ty)
 }
 
+.num_extract_model_header_r <- function(cleaned, model_name = NULL) {
+  prefix_pat <- "\\bmodel\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?:\\[([^\\]]*)\\])?\\s*\\("
+  starts <- gregexpr(prefix_pat, cleaned, perl = TRUE)[[1L]]
+  if (length(starts) == 1L && starts[[1L]] == -1L) {
+    stop("failed to parse `.num` model header", call. = FALSE)
+  }
+  mlens <- attr(starts, "match.length")
+  nc <- nchar(cleaned)
+  headers <- list()
+  for (k in seq_along(starts)) {
+    st <- starts[[k]]
+    ln <- mlens[[k]]
+    prefix_txt <- substr(cleaned, st, st + ln - 1L)
+    cap <- regmatches(prefix_txt, regexec(prefix_pat, prefix_txt, perl = TRUE))[[1L]]
+    depth <- 1L
+    pos <- st + ln
+    while (pos <= nc && depth > 0L) {
+      ch <- substr(cleaned, pos, pos)
+      if (identical(ch, "(")) {
+        depth <- depth + 1L
+      } else if (identical(ch, ")")) {
+        depth <- depth - 1L
+      }
+      pos <- pos + 1L
+    }
+    if (depth != 0L) next
+    param_block <- if (pos - 2L >= st + ln) substr(cleaned, st + ln, pos - 2L) else ""
+    j <- pos
+    while (j <= nc && grepl("\\s", substr(cleaned, j, j))) j <- j + 1L
+    if (j <= nc && identical(substr(cleaned, j, j), "{")) {
+      headers[[length(headers) + 1L]] <- list(
+        name = cap[[2L]],
+        dim_block = cap[[3L]],
+        param_block = param_block,
+        body_start = j + 1L
+      )
+    }
+  }
+  if (length(headers) == 0L) {
+    stop("failed to parse `.num` model header", call. = FALSE)
+  }
+  if (!is.null(model_name)) {
+    for (h in headers) {
+      if (identical(h$name, model_name)) return(h)
+    }
+    stop("model `", model_name, "` not found in `.num` source", call. = FALSE)
+  }
+  headers[[1L]]
+}
+
 .num_bind_tabular_r_fallback <- function(
     payload,
     src,
@@ -278,26 +328,10 @@
     known_dim_encodings = NULL,
     allow_missing_observed = FALSE) {
   cleaned <- gsub("//[^\n]*", "", src)
-  hdr_pat <- "model\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?:\\[([^\\]]*)\\])?\\s*\\(([^)]*)\\)\\s*\\{"
-  matches <- regmatches(cleaned, gregexpr(hdr_pat, cleaned, perl = TRUE))[[1L]]
-  if (length(matches) == 0L) stop("failed to parse `.num` model header", call. = FALSE)
-  chosen <- matches[[1L]]
-  if (!is.null(model_name)) {
-    found <- NULL
-    for (mh in matches) {
-      cap <- regmatches(mh, regexec(hdr_pat, mh, perl = TRUE))[[1L]]
-      if (identical(cap[[2L]], model_name)) {
-        found <- mh
-        break
-      }
-    }
-    if (is.null(found)) stop("model `", model_name, "` not found in `.num` source", call. = FALSE)
-    chosen <- found
-  }
-  cap <- regmatches(chosen, regexec(hdr_pat, chosen, perl = TRUE))[[1L]]
-  mname <- cap[[2L]]
-  dim_block <- cap[[3L]]
-  param_block <- cap[[4L]]
+  hdr <- .num_extract_model_header_r(cleaned, model_name)
+  mname <- hdr$name
+  dim_block <- hdr$dim_block
+  param_block <- hdr$param_block
 
   static_dims <- list()
   for (entry in .num_split_top_commas(dim_block)) {
@@ -323,7 +357,8 @@
     all_vars[[length(all_vars) + 1L]] <- .num_parse_var_spec_r(vn, ty)
   }
 
-  obs_matches <- regmatches(cleaned, gregexpr("observe\\s+([A-Za-z_][A-Za-z0-9_]*)", cleaned, perl = TRUE))[[1L]]
+  body_txt <- substr(cleaned, hdr$body_start, nchar(cleaned))
+  obs_matches <- regmatches(body_txt, gregexpr("observe\\s+([A-Za-z_][A-Za-z0-9_]*)", body_txt, perl = TRUE))[[1L]]
   observed_vars <- sub("^observe\\s+", "", obs_matches)
 
   cols <- payload$columns
@@ -493,6 +528,8 @@
 
   for (cdim in names(codomains)) {
     vlist <- codomains[[cdim]]
+    known_base <- if (!is.null(known_dim_encodings)) known_dim_encodings[[cdim]] else NULL
+    force_categorical <- !is.null(known_base)
     int_entries <- list()
     lbl_entries <- list()
     for (var in vlist) {
@@ -500,11 +537,20 @@
       record_dim(var$dims[[1L]], n_rows, var$name)
       if (col$kind %in% c("int", "float")) {
         ints <- extract_int(col, var)
-        if (any(ints < 0L)) {
-          r <- which(ints < 0L)[[1L]]
-          stop("negative group index ", ints[[r]], " at row ", r, ", column `", col$name, "`", call. = FALSE)
+        if (force_categorical) {
+          lbl_entries[[length(lbl_entries) + 1L]] <- list(
+            var = var,
+            col = col,
+            labels = as.character(ints),
+            explicit_levels = NULL
+          )
+        } else {
+          if (any(ints < 0L)) {
+            r <- which(ints < 0L)[[1L]]
+            stop("negative group index ", ints[[r]], " at row ", r, ", column `", col$name, "`", call. = FALSE)
+          }
+          int_entries[[length(int_entries) + 1L]] <- list(var = var, col = col, ints = ints)
         }
-        int_entries[[length(int_entries) + 1L]] <- list(var = var, col = col, ints = ints)
       } else if (col$kind == "str") {
         lbls <- trimws(as.character(col$values))
         lbl_entries[[length(lbl_entries) + 1L]] <- list(var = var, col = col, labels = lbls, explicit_levels = NULL)
@@ -601,16 +647,50 @@
   }
 
   out_data <- c(list(dims = dims_out), data_fields)
-  list(
-    data = out_data,
-    data_json = .num_data_to_json(out_data),
-    dims = dims_out,
-    group_encodings = group_encodings,
-    dim_encodings = dim_encodings,
-    warnings = warnings,
-    n_rows = n_rows,
-    columns = headers
+  structure(
+    list(
+      data = out_data,
+      data_json = .num_data_to_json(out_data),
+      dims = dims_out,
+      group_encodings = group_encodings,
+      dim_encodings = dim_encodings,
+      warnings = warnings,
+      n_rows = n_rows,
+      columns = headers
+    ),
+    class = c("numenomics_tabular_data", "list")
   )
+}
+
+.num_validate_tabular_result_for_predict <- function(fit, tab) {
+  known <- fit$dim_encodings
+  if (!is.null(known) && length(known) > 0L) {
+    for (dname in names(known)) {
+      expected <- as.character(known[[dname]])
+      pred_lvls <- if (!is.null(tab$dim_encodings)) tab$dim_encodings[[dname]] else NULL
+      if (
+        is.null(pred_lvls) ||
+          length(pred_lvls) < length(expected) ||
+          !identical(as.character(pred_lvls[seq_len(length(expected))]), expected)
+      ) {
+        stop(
+          "prepared tabular data passed to predict() has incompatible or missing group ",
+          "encoding for index dimension `", dname, "`; pass the data.frame directly to ",
+          "`predict(fit, df)` or call `prepare_tabular_data(df, fit)`",
+          call. = FALSE
+        )
+      }
+    }
+  } else if (!is.null(tab$dim_encodings) && length(tab$dim_encodings) > 0L) {
+    stop(
+      "cannot predict with categorically encoded tabular data result for index dimension(s) ",
+      paste(sort(names(tab$dim_encodings)), collapse = ", "),
+      " because this fit has no persisted training group dictionary (`dim_encodings` is empty); ",
+      "fit from tabular data so `dim_encodings` is persisted, or pass explicit 0-based integer group IDs",
+      call. = FALSE
+    )
+  }
+  tab$data
 }
 
 #' Prepare a `data.frame` or `tibble` for a `.num` model
@@ -628,15 +708,38 @@
 #'   and unsupported column types raise actionable errors.
 #'
 #' @param data A `data.frame` or `tibble`.
-#' @param model A `numenomics_model`, an `import_stan()`/`brms_to_num()` result,
-#'   or a `.num` source string.
+#' @param model A `numenomics_model`, a `numfit` (for out-of-sample prediction),
+#'   an `import_stan()`/`brms_to_num()` result, or a `.num` source string.
 #' @param model_name Optional entry model name.
 #' @param column_map Optional named list mapping `.num` data variable names to
 #'   column name(s) in `data`.
-#' @return A list with `data`, `data_json`, `dims`, `group_encodings`,
-#'   `dim_encodings`, `warnings`, `n_rows`, and `columns`.
+#' @return A `numenomics_tabular_data` list with `data`, `data_json`, `dims`,
+#'   `group_encodings`, `dim_encodings`, `warnings`, `n_rows`, and `columns`.
 #' @export
 prepare_tabular_data <- function(data, model, model_name = NULL, column_map = NULL) {
+  if (inherits(model, "numfit")) {
+    if (inherits(data, "numenomics_tabular_data")) {
+      .num_validate_tabular_result_for_predict(model, data)
+      return(data)
+    }
+    res <- .num_prepare_predict_tabular(model, data, column_map = column_map)
+    return(structure(
+      list(
+        data = res$data,
+        data_json = res$newdata_json,
+        dims = res$dims,
+        group_encodings = res$group_encodings,
+        dim_encodings = res$dim_encodings,
+        warnings = if (is.null(res$warnings)) character(0L) else as.character(res$warnings),
+        n_rows = if (is.null(res$n_rows)) nrow(data) else as.integer(res$n_rows),
+        columns = if (is.null(res$columns)) names(data) else as.character(res$columns)
+      ),
+      class = c("numenomics_tabular_data", "list")
+    ))
+  }
+  if (inherits(data, "numenomics_tabular_data")) {
+    return(data)
+  }
   src <- .num_as_source(model)
   mname <- .num_infer_model_name(model, model_name)
   payload <- .num_df_to_tabular_payload(data)
@@ -649,15 +752,18 @@ prepare_tabular_data <- function(data, model, model_name = NULL, column_map = NU
       .num_col_map_to_json(column_map)
     )
     parsed <- .num_from_json(raw_json)
-    return(list(
-      data = .num_from_json(parsed$data_json),
-      data_json = parsed$data_json,
-      dims = parsed$dims,
-      group_encodings = if (is.null(parsed$group_encodings)) list() else parsed$group_encodings,
-      dim_encodings = if (is.null(parsed$dim_encodings)) list() else parsed$dim_encodings,
-      warnings = if (is.null(parsed$warnings)) character(0L) else as.character(parsed$warnings),
-      n_rows = as.integer(parsed$n_rows),
-      columns = as.character(parsed$columns)
+    return(structure(
+      list(
+        data = .num_from_json(parsed$data_json),
+        data_json = parsed$data_json,
+        dims = parsed$dims,
+        group_encodings = if (is.null(parsed$group_encodings)) list() else parsed$group_encodings,
+        dim_encodings = if (is.null(parsed$dim_encodings)) list() else parsed$dim_encodings,
+        warnings = if (is.null(parsed$warnings)) character(0L) else as.character(parsed$warnings),
+        n_rows = as.integer(parsed$n_rows),
+        columns = as.character(parsed$columns)
+      ),
+      class = c("numenomics_tabular_data", "list")
     ))
   }
   .num_bind_tabular_r_fallback(
@@ -687,7 +793,10 @@ prepare_tabular_data <- function(data, model, model_name = NULL, column_map = NU
       newdata_json = parsed$newdata_json,
       dims = parsed$dims,
       group_encodings = if (is.null(parsed$group_encodings)) list() else parsed$group_encodings,
-      dim_encodings = if (is.null(parsed$dim_encodings)) list() else parsed$dim_encodings
+      dim_encodings = if (is.null(parsed$dim_encodings)) list() else parsed$dim_encodings,
+      warnings = if (is.null(parsed$warnings)) character(0L) else as.character(parsed$warnings),
+      n_rows = as.integer(parsed$n_rows),
+      columns = as.character(parsed$columns)
     ))
   }
   res <- .num_bind_tabular_r_fallback(
@@ -703,11 +812,21 @@ prepare_tabular_data <- function(data, model, model_name = NULL, column_map = NU
     newdata_json = res$data_json,
     dims = res$dims,
     group_encodings = res$group_encodings,
-    dim_encodings = res$dim_encodings
+    dim_encodings = res$dim_encodings,
+    warnings = res$warnings,
+    n_rows = res$n_rows,
+    columns = res$columns
   )
 }
 
 .num_resolve_data_for_model <- function(data, model, model_name = NULL, column_map = NULL) {
+  if (inherits(data, "numenomics_tabular_data")) {
+    return(list(
+      data_json = data$data_json,
+      group_encodings = data$group_encodings,
+      dim_encodings = data$dim_encodings
+    ))
+  }
   if (.num_is_tabular_data(data)) {
     prep <- prepare_tabular_data(data, model, model_name = model_name, column_map = column_map)
     return(list(

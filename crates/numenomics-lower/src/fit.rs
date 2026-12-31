@@ -711,7 +711,12 @@ impl PredictData {
                     if is_dynamic_dim_name(model, key) && model.var_by_name(key).is_none() {
                         continue;
                     }
-                    if is_int_like {
+                    if is_bool {
+                        let v = item.as_i64().filter(|&x| x == 0 || x == 1).ok_or_else(|| {
+                            format!("expected boolean (true/false/0/1) for `{key}`, got {item}")
+                        })?;
+                        out.ints.insert(key.clone(), vec![v]);
+                    } else if is_int_like {
                         let v = item
                             .as_i64()
                             .ok_or_else(|| format!("expected integer for `{key}`, got {item}"))?;
@@ -720,7 +725,7 @@ impl PredictData {
                         out.reals.insert(key.clone(), vec![json_as_f64(item, key)?]);
                     }
                 }
-                Value::Bool(b) if is_int_like => {
+                Value::Bool(b) if is_bool => {
                     out.ints.insert(key.clone(), vec![i64::from(*b)]);
                 }
                 other => {

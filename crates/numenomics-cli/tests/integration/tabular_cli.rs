@@ -698,5 +698,122 @@ model bool_reg[Obs](flag: bool[Obs], y: real[Obs]) {
     assert!(out_bool["summaries"][0]["mean"].as_f64().unwrap() > 1.5);
     assert!(out_bool["summaries"][1]["mean"].as_f64().unwrap() < -1.5);
 
+    // B2: Predicting from a Parquet file with an Int64 `school` column `[1]` against
+    // a fit trained on `["1", "A"]` MUST map `1` -> `"1"` (ID 0, mean ~ -5), NOT ID 1 (+5)!
+    let pq_int_path = dir.join("pred_int_school.parquet");
+    let pq_schema = Arc::new(
+        parse_message_type("message schema { REQUIRED INT64 school; }").expect("parse schema"),
+    );
+    let pq_file = fs::File::create(&pq_int_path).expect("create parquet");
+    let mut pq_writer = SerializedFileWriter::new(
+        pq_file,
+        pq_schema,
+        Arc::new(WriterProperties::builder().build()),
+    )
+    .expect("parquet writer");
+    {
+        let mut rg = pq_writer.next_row_group().expect("row group");
+        let mut col = rg.next_column().expect("next col").expect("col");
+        if let ColumnWriter::Int64ColumnWriter(typed) = col.untyped() {
+            typed
+                .write_batch(&[1_i64], None, None)
+                .expect("write int64");
+        } else {
+            panic!("expected Int64ColumnWriter");
+        }
+        col.close().expect("close col");
+        rg.close().expect("close rg");
+    }
+    pq_writer.close().expect("close parquet");
+
+    let out_pq_one: Value = serde_json::from_str(
+        &run_cli(&[
+            "predict".to_owned(),
+            num_lbl_fit.display().to_string(),
+            "--newdata".to_owned(),
+            pq_int_path.display().to_string(),
+            "--kind".to_owned(),
+            "epred".to_owned(),
+            "--json".to_owned(),
+        ])
+        .expect("predict parquet int64 label 1"),
+    )
+    .expect("json pq one");
+    let mean_pq_one = out_pq_one["summaries"][0]["mean"].as_f64().unwrap();
+    assert!(
+        mean_pq_one < -2.0,
+        "expected Parquet Int64 [1] to map to label \"1\" (ID 0, < -2), got {mean_pq_one}"
+    );
+
+    // B1: Scalar `bool` data trains AND predicts cleanly via both CSV and JSON!
+    let scalar_bool_model = r"
+model sb[Obs](flag: bool, y: real[Obs]) {
+    b0 ~ normal(0, 5)
+    b1 ~ normal(0, 5)
+    sigma: positive ~ exponential(1)
+    plate i in Obs {
+        observe y[i] ~ normal(select(flag, b1, b0), sigma)
+    }
+}
+";
+    let sb_path = dir.join("sb.num");
+    fs::write(&sb_path, scalar_bool_model).expect("write sb");
+    let sb_train = dir.join("sb_train.csv");
+    fs::write(&sb_train, "flag,y\ntrue,4.0\ntrue,4.1\ntrue,3.9\n").expect("write sb_train");
+    let sb_fit = dir.join("sb.numfit");
+    run_cli(&[
+        "sample".to_owned(),
+        sb_path.display().to_string(),
+        "--data".to_owned(),
+        sb_train.display().to_string(),
+        "--chains".to_owned(),
+        "2".to_owned(),
+        "--warmup".to_owned(),
+        "40".to_owned(),
+        "--draws".to_owned(),
+        "40".to_owned(),
+        "--seed".to_owned(),
+        "29".to_owned(),
+        "--save-fit".to_owned(),
+        sb_fit.display().to_string(),
+    ])
+    .expect("sample scalar bool");
+
+    // Predict scalar bool via JSON (`flag: true`)
+    let sb_pred_json = dir.join("sb_pred.json");
+    fs::write(&sb_pred_json, r#"{"dims":{"Obs":1},"flag":true}"#).expect("write sb_pred_json");
+    let out_sb_json: Value = serde_json::from_str(
+        &run_cli(&[
+            "predict".to_owned(),
+            sb_fit.display().to_string(),
+            "--newdata".to_owned(),
+            sb_pred_json.display().to_string(),
+            "--kind".to_owned(),
+            "epred".to_owned(),
+            "--json".to_owned(),
+        ])
+        .expect("predict scalar bool json"),
+    )
+    .expect("json sb json");
+    assert!(out_sb_json["summaries"][0]["mean"].as_f64().unwrap() > 1.5);
+
+    // Predict scalar bool via CSV (`flag\ntrue\n`)
+    let sb_pred_csv = dir.join("sb_pred.csv");
+    fs::write(&sb_pred_csv, "flag\ntrue\n").expect("write sb_pred_csv");
+    let out_sb_csv: Value = serde_json::from_str(
+        &run_cli(&[
+            "predict".to_owned(),
+            sb_fit.display().to_string(),
+            "--newdata".to_owned(),
+            sb_pred_csv.display().to_string(),
+            "--kind".to_owned(),
+            "epred".to_owned(),
+            "--json".to_owned(),
+        ])
+        .expect("predict scalar bool csv"),
+    )
+    .expect("json sb csv");
+    assert!(out_sb_csv["summaries"][0]["mean"].as_f64().unwrap() > 1.5);
+
     let _ = fs::remove_dir_all(&dir);
 }

@@ -931,6 +931,7 @@ class NumFit:
             self.model_name,
             for_predict=True,
             known_dim_encodings=self._dim_encodings or None,
+            fit_json=self.to_json(),
         )
         native = _native_module()
         if native is not None and hasattr(native, "ppl_predict"):
@@ -1430,12 +1431,20 @@ def _resolve_data_for_model(
     *,
     for_predict: bool = False,
     known_dim_encodings: dict[str, list[str]] | None = None,
+    fit_json: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, list[str]], dict[str, list[str]]]:
-    from .tabular import TabularDataResult, is_tabular, prepare_tabular_data
+    from .tabular import (
+        TabularDataResult,
+        is_tabular,
+        prepare_tabular_data,
+        validate_tabular_result_for_predict,
+    )
 
     if data is None:
         return {}, {}, {}
     if isinstance(data, TabularDataResult):
+        if for_predict:
+            validate_tabular_result_for_predict(data, known_dim_encodings)
         return data.data, data.group_encodings, data.dim_encodings
     if is_tabular(data):
         res = prepare_tabular_data(
@@ -1444,6 +1453,7 @@ def _resolve_data_for_model(
             model=model_name,
             known_dim_encodings=known_dim_encodings,
             for_predict=for_predict,
+            fit_json=fit_json,
         )
         return res.data, res.group_encodings, res.dim_encodings
     if isinstance(data, dict):

@@ -1313,6 +1313,22 @@ Base.getindex(v::_MockCatVector, i::Int) = v.pool.levels[v.refs[i]]
 
         # Unseen "C" MUST fail when allow_new_levels = false after reload!
         @test_throws ErrorException predict_num(reloaded, (school = ["C"],); allow_new_levels = false, seed = 7)
+
+        # 8b. B3: Passing an independently prepared TabularDataResult into predict_num / posterior_epred
+        # MUST NOT silently bypass fit.dim_encodings!
+        wrong_prep = prepare_tabular_data((school = ["B"], y = [0.0]), schools_num)
+        err_wrong_prep = try
+            posterior_epred(reloaded, wrong_prep; seed = 7)
+            nothing
+        catch e
+            sprint(showerror, e)
+        end
+        @test err_wrong_prep !== nothing && occursin("incompatible or missing group encoding", err_wrong_prep)
+
+        # Passing `prepare_tabular_data(table, reloaded)` preserves fit.dim_encodings and predicts group B (> +2)!
+        good_prep = prepare_tabular_data((school = ["B"],), reloaded)
+        pred_good = posterior_epred(reloaded, good_prep; seed = 7)
+        @test Float64(pred_good["summaries"][1]["mean"]) > 2.0
     end
 
     # 9. Fail closed when predicting categorical strings against a fit trained from raw Dict (no dim_encodings)
@@ -1328,4 +1344,14 @@ Base.getindex(v::_MockCatVector, i::Int) = v.pool.levels[v.refs[i]]
         sprint(showerror, e)
     end
     @test err_no_dict !== nothing && occursin("training group dictionary", err_no_dict)
+
+    # 10. B2: Trained on ["1", "A"], predicting typed Int64 `[1]` maps to "1" (ID 0, < -2), NOT ID 1 (+5)!
+    num_lbl_tbl = (
+        school = ["1", "1", "1", "1", "A", "A", "A", "A"],
+        y = [-5.1, -4.9, -5.0, -5.05, 5.1, 4.9, 5.0, 5.05],
+    )
+    num_lbl_fit = sample_num(schools_num, num_lbl_tbl; chains = 2, warmup = 50, draws = 50, seed = 42)
+    pred_int_one = posterior_epred(num_lbl_fit, (school = [1],); seed = 7)
+    @test Float64(pred_int_one["summaries"][1]["mean"]) < -2.0
+    @test_throws ErrorException predict_num(num_lbl_fit, (school = [99],); allow_new_levels = false, seed = 7)
 end

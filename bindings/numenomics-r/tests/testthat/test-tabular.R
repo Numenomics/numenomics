@@ -217,4 +217,52 @@ test_that("save_numfit and load_numfit preserve training group dictionaries for 
     predict(raw_fit, data.frame(school = "B", stringsAsFactors = FALSE), seed = 7L),
     "training group dictionary"
   )
+
+  # B3: Passing an independently prepared tabular result into predict() MUST NOT bypass fit$dim_encodings
+  wrong_prep <- prepare_tabular_data(
+    data.frame(school = "B", y = 0.0, stringsAsFactors = FALSE),
+    schools_num
+  )
+  expect_error(
+    posterior_epred(reloaded, wrong_prep, seed = 7L),
+    "incompatible or missing group encoding"
+  )
+  # Passing prepare_tabular_data(df_b, reloaded) preserves fit$dim_encodings and predicts group B (> +2)
+  good_prep <- prepare_tabular_data(
+    data.frame(school = "B", stringsAsFactors = FALSE),
+    reloaded
+  )
+  pred_good <- posterior_epred(reloaded, good_prep, seed = 7L)
+  expect_gt(pred_good$summaries$mean[[1L]], 2.0)
+
+  # B2: Trained on ["1", "A"], predicting typed integer column `1L` maps to "1" (ID 0, < -2), NOT ID 1 (+5)!
+  num_lbl_df <- data.frame(
+    school = c("1", "1", "1", "1", "A", "A", "A", "A"),
+    y = c(-5.1, -4.9, -5.0, -5.05, 5.1, 4.9, 5.0, 5.05),
+    stringsAsFactors = FALSE
+  )
+  num_lbl_fit <- sample_num(schools_num, num_lbl_df, chains = 2L, warmup = 50L, draws = 50L, seed = 42)
+  pred_int_one <- posterior_epred(num_lbl_fit, data.frame(school = 1L), seed = 7L)
+  expect_lt(pred_int_one$summaries$mean[[1L]], -2.0)
+  expect_error(
+    predict(num_lbl_fit, data.frame(school = 99L), allow_new_levels = FALSE, seed = 7L)
+  )
+
+  # N1: Bounded `interval(0, 1)[Obs]` model header parses cleanly in R fallback
+  bounded_num <- "
+model bounded[Obs](p: interval(0, 1)[Obs], y: real[Obs]) {
+    a ~ normal(0, 2)
+    b ~ normal(0, 2)
+    sigma: positive ~ exponential(1)
+    plate i in Obs {
+        observe y[i] ~ normal(a + b * p[i], sigma)
+    }
+}
+"
+  b_res <- prepare_tabular_data(data.frame(p = c(0.2, 0.8), y = c(1.0, 2.0)), bounded_num)
+  expect_equal(b_res$dims$Obs, 2L)
+  expect_error(
+    prepare_tabular_data(data.frame(p = c(0.2, 1.0), y = c(1.0, 2.0)), bounded_num),
+    "violates support"
+  )
 })

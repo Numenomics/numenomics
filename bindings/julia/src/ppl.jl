@@ -1185,7 +1185,7 @@ function predict_num(
     kind::AbstractString = "predict",
 )::Dict{String, Any}
     newdata_str = if newdata isa TabularDataResult
-        newdata.data_json
+        _validate_tabular_result_for_predict(fit, newdata)
     elseif _is_tabular_input(newdata)
         _prepare_predict_tabular(fit, newdata)
     else
