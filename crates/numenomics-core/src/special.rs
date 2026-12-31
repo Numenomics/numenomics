@@ -1521,6 +1521,15 @@ fn ln_gamma_tails(a: f64, x: f64) -> Option<GammaTail> {
     }
 }
 
+/// Exact complement-aware equivalent of `x < (a + 1) / (a + b + 2)`:
+/// `(b + 1) * x < (a + 1) * y`, scaled by `max(a, b) + 1` to avoid both `a + b` cancellation
+/// (when `a >> b` and `x ≈ 1`) and overflow near `f64::MAX`.
+#[inline]
+fn beta_lower_branch(a: f64, b: f64, x: f64, y: f64) -> bool {
+    let scale = a.max(b) + 1.0;
+    ((b + 1.0) / scale) * x < ((a + 1.0) / scale) * y
+}
+
 /// Regularized incomplete beta function `I_x(a, b)`: the distribution function of a
 /// `Beta(a, b)` variable at `x`.
 ///
@@ -1545,11 +1554,11 @@ pub fn beta_inc(a: f64, b: f64, x: f64, y: f64) -> f64 {
     }
     let log_x = x.ln();
     let log_y = y.ln();
-    if x < (a + 1.0) / (a + b + 2.0) {
-        let ln_i = neg_ln_a_beta(a, b) + a * log_x + b * log_y + beta_fraction(a, b, x).ln();
+    if beta_lower_branch(a, b, x, y) {
+        let ln_i = neg_ln_a_beta(a, b) + a * log_x + b * log_y + beta_fraction(a, b, x, y).ln();
         fmin_nan(ln_i.exp(), 1.0)
     } else {
-        let ln_c = neg_ln_a_beta(b, a) + a * log_x + b * log_y + beta_fraction(b, a, y).ln();
+        let ln_c = neg_ln_a_beta(b, a) + a * log_x + b * log_y + beta_fraction(b, a, y, x).ln();
         fmax_nan(-ln_c.exp_m1(), 0.0)
     }
 }
@@ -1743,7 +1752,7 @@ fn log_inc_beta_comp_split(a: f64, b: f64, x: f64, log_x: f64, s: f64) -> f64 {
     let ln_1ms = (-s).ln_1p();
     let neg_ln_ab = neg_ln_a_beta(a, b);
     // `I_{1-s}(b, a) / a = exp(neg_ln_ab - ln(b) + a ln(s) + b ln(1 - s)) * H(b, a, 1 - s)`.
-    let h_s = beta_fraction(b, a, 1.0 - s);
+    let h_s = beta_fraction(b, a, 1.0 - s, s);
     let ln_i_s_div_a = neg_ln_ab - b.ln() + a * ln_s + b * ln_1ms + h_s.ln();
     let i_s_div_a = ln_i_s_div_a.exp();
     // `int_x^s u^{a-1} (1 - u)^{b-1} du`:
@@ -1799,7 +1808,7 @@ fn log_inc_beta_comp_split_with_grad(
     let d_neg_ln_ab_db = digamma_sum_minus(b, a);
 
     // Part 1: `p1 = I_{1-s}(b, a) / a` with exact `(da, db)` via `beta_fraction_and_grad(b, a, 1-s)`.
-    let (h_s, dh_db, dh_da) = beta_fraction_and_grad(b, a, 1.0 - s);
+    let (h_s, dh_db, dh_da) = beta_fraction_and_grad(b, a, 1.0 - s, s);
     let ln_p1 = neg_ln_ab - b.ln() + a * ln_s + b * ln_1ms + h_s.ln();
     let p1 = ln_p1.exp();
     let dp1_da = p1 * (d_neg_ln_ab_da + ln_s + dh_da);
@@ -1897,8 +1906,8 @@ fn log_inc_beta_tail(a: f64, b: f64, x: f64, y: f64, log_x: f64, log_y: f64) -> 
             return BetaTail::Direct(ln_i);
         }
     }
-    if x < (a + 1.0) / (a + b + 2.0) {
-        let h = beta_fraction(a, b, x);
+    if beta_lower_branch(a, b, x, y) {
+        let h = beta_fraction(a, b, x, y);
         let ln_i = fmin_nan(neg_ln_a_beta(a, b) + a * log_x + b * log_y + h.ln(), 0.0);
         if ln_i > -0.1 {
             // Tiny-`a` regime where `I_x(a, b) > 0.905`: evaluate the small tail `I_y(b, a)`
@@ -1906,7 +1915,7 @@ fn log_inc_beta_tail(a: f64, b: f64, x: f64, y: f64, log_x: f64, log_y: f64) -> 
             let s = ((a + 1.0) / (a + b + 2.0)).min(0.5);
             let ln_c = if x >= s {
                 fmin_nan(
-                    neg_ln_a_beta(b, a) + a * log_x + b * log_y + beta_fraction(b, a, y).ln(),
+                    neg_ln_a_beta(b, a) + a * log_x + b * log_y + beta_fraction(b, a, y, x).ln(),
                     0.0,
                 )
             } else {
@@ -1916,13 +1925,13 @@ fn log_inc_beta_tail(a: f64, b: f64, x: f64, y: f64, log_x: f64, log_y: f64) -> 
         }
         BetaTail::Direct(ln_i)
     } else {
-        let h = beta_fraction(b, a, y);
+        let h = beta_fraction(b, a, y, x);
         let ln_c = fmin_nan(neg_ln_a_beta(b, a) + a * log_x + b * log_y + h.ln(), 0.0);
         if ln_c > -0.1 {
             let s = ((b + 1.0) / (a + b + 2.0)).min(0.5);
             let ln_i = if y >= s {
                 fmin_nan(
-                    neg_ln_a_beta(a, b) + a * log_x + b * log_y + beta_fraction(a, b, x).ln(),
+                    neg_ln_a_beta(a, b) + a * log_x + b * log_y + beta_fraction(a, b, x, y).ln(),
                     0.0,
                 )
             } else {
@@ -1985,13 +1994,13 @@ fn log_inc_beta_tail_with_grad(
             };
         }
     }
-    if x < (a + 1.0) / (a + b + 2.0) {
-        let (h, d_ln_h_da, d_ln_h_db) = beta_fraction_and_grad(a, b, x);
+    if beta_lower_branch(a, b, x, y) {
+        let (h, d_ln_h_da, d_ln_h_db) = beta_fraction_and_grad(a, b, x, y);
         let ln_i = fmin_nan(neg_ln_a_beta(a, b) + a * log_x + b * log_y + h.ln(), 0.0);
         if ln_i > -0.1 {
             let s = ((a + 1.0) / (a + b + 2.0)).min(0.5);
             if x >= s {
-                let (hc, d_ln_hc_db, d_ln_hc_da) = beta_fraction_and_grad(b, a, y);
+                let (hc, d_ln_hc_db, d_ln_hc_da) = beta_fraction_and_grad(b, a, y, x);
                 let ln_c = fmin_nan(neg_ln_a_beta(b, a) + a * log_x + b * log_y + hc.ln(), 0.0);
                 let d_ln_c_db = digamma_sum_minus_plus1(b, a) + log_y + d_ln_hc_db;
                 let d_ln_c_da = digamma_sum_minus(a, b) + log_x + d_ln_hc_da;
@@ -2020,12 +2029,12 @@ fn log_inc_beta_tail_with_grad(
             inv_h: 1.0 / h,
         }
     } else {
-        let (h, d_ln_h_db, d_ln_h_da) = beta_fraction_and_grad(b, a, y);
+        let (h, d_ln_h_db, d_ln_h_da) = beta_fraction_and_grad(b, a, y, x);
         let ln_c = fmin_nan(neg_ln_a_beta(b, a) + a * log_x + b * log_y + h.ln(), 0.0);
         if ln_c > -0.1 {
             let s = ((b + 1.0) / (a + b + 2.0)).min(0.5);
             if y >= s {
-                let (hd, d_ln_hd_da, d_ln_hd_db) = beta_fraction_and_grad(a, b, x);
+                let (hd, d_ln_hd_da, d_ln_hd_db) = beta_fraction_and_grad(a, b, x, y);
                 let ln_i = fmin_nan(neg_ln_a_beta(a, b) + a * log_x + b * log_y + hd.ln(), 0.0);
                 let d_ln_i_da = digamma_sum_minus_plus1(a, b) + log_x + d_ln_hd_da;
                 let d_ln_i_db = digamma_sum_minus(b, a) + log_y + d_ln_hd_db;
@@ -2370,27 +2379,28 @@ pub fn student_t_lccdf(x: f64, nu: f64, mu: f64, sigma: f64) -> f64 {
     let (px, py, log_x, log_y) = student_t_beta_xy(abs_t, nu);
     let ln_beta_inv = ln_gamma_plus_half_ratio(a) - 0.5 * LN_PI;
     if t > 0.0 {
-        let ln_ibeta = if px < (a + 1.0) / (a + b + 2.0) {
+        let ln_ibeta = if beta_lower_branch(a, b, px, py) {
             fmin_nan(
-                ln_beta_inv + a * log_x + b * log_y + (beta_fraction(a, b, px) / a).ln(),
+                ln_beta_inv + a * log_x + b * log_y + (beta_fraction(a, b, px, py) / a).ln(),
                 0.0,
             )
         } else {
             let ln_comp = fmin_nan(
-                ln_beta_inv + a * log_x + b * log_y + (beta_fraction(b, a, py) / b).ln(),
+                ln_beta_inv + a * log_x + b * log_y + (beta_fraction(b, a, py, px) / b).ln(),
                 0.0,
             );
             ln1mexp(ln_comp)
         };
         -LN_2 + ln_ibeta
     } else {
-        let ibeta = if px < (a + 1.0) / (a + b + 2.0) {
+        let ibeta = if beta_lower_branch(a, b, px, py) {
             let ln_kernel = ln_beta_inv + a * log_x + b * log_y;
-            (ln_kernel + (beta_fraction(a, b, px) / a).ln())
+            (ln_kernel + (beta_fraction(a, b, px, py) / a).ln())
                 .exp()
                 .min(1.0)
         } else {
-            let ln_comp = ln_beta_inv + a * log_x + b * log_y + (beta_fraction(b, a, py) / b).ln();
+            let ln_comp =
+                ln_beta_inv + a * log_x + b * log_y + (beta_fraction(b, a, py, px) / b).ln();
             (-ln_comp.exp_m1()).max(0.0)
         };
         (-0.5 * ibeta).ln_1p()
@@ -2584,121 +2594,217 @@ pub fn half_student_t_lcdf_and_grad(x: f64, nu: f64, sigma: f64) -> (f64, f64, f
     (lcdf, d_x, d_nu, -z * d_x)
 }
 
-/// Continued fraction of the incomplete beta function, by Lentz's recurrence.
+/// Exact even contraction of the incomplete beta continued fraction (DLMF 8.17.22 → 8.17.23 /
+/// DiDonato–Morris TOMS 708 `BFRAC` form), taking both `x` and its exact complement `y = 1 - x`
+/// so `lambda = a * y - b * x` and `1 + d_{2n+1}` never suffer `1 - x` cancellation when `x ≈ 1`.
 /// Returns `NaN` if the iteration cap is exhausted before convergence.
-fn beta_fraction(a: f64, b: f64, x: f64) -> f64 {
-    let mut c = 1.0;
-    let mut d = 1.0 / lentz_nonzero(1.0 - (a + b) * x / (a + 1.0));
-    let mut h = d;
+fn beta_fraction(a: f64, b: f64, x: f64, y: f64) -> f64 {
+    let lam = a * y - b * x;
+    let b0 = (1.0 + lam) / (a + 1.0);
+    let mut f = lentz_nonzero(b0);
+    let mut c = f;
+    let mut d = 0.0;
+    let x_sq = x * x;
     let mut converged = false;
     for m in 1..MAX_TERMS {
-        let m = f64::from(m);
-        let k = a + 2.0 * m;
-        let mut step = 1.0;
-        for numerator in [
-            m * (b - m) * x / ((k - 1.0) * k),
-            -(a + m) * (a + b + m) * x / (k * (k + 1.0)),
-        ] {
-            d = 1.0 / lentz_nonzero(1.0 + numerator * d);
-            c = lentz_nonzero(1.0 + numerator / c);
-            step = d * c;
-            h *= step;
-        }
-        if (step - 1.0).abs() <= 2.0 * f64::EPSILON {
+        let fn_ = f64::from(m);
+        let k = a + 2.0 * fn_;
+        let inv_k = 1.0 / k;
+        let inv_kp1 = 1.0 / (k + 1.0);
+        // Overflow-safe ratio form of `a_m = -d_{2m-1} * d_{2m}` (valid up to `1e300`).
+        let am = if m == 1 {
+            let ap1 = a + 1.0;
+            (((a + b) / ap1) * ((b - 1.0) / (a + 2.0)) / ap1) * x_sq
+        } else {
+            let km1 = k - 1.0;
+            (((a + fn_ - 1.0) / (k - 2.0))
+                * ((a + b + fn_ - 1.0) / km1)
+                * (fn_ / km1)
+                * ((b - fn_) * inv_k))
+                * x_sq
+        };
+        // Cancellation-free `1 + d_{2m+1}` using exact `y = 1 - x` and `lam = a * y - b * x`.
+        let one_plus_d2mp1 = ((a * inv_k) * (2.0 * fn_ + 1.0)
+            + (fn_ * inv_k) * (3.0 * fn_ + 2.0)
+            + fn_ * ((a + fn_) * inv_k) * y
+            + ((a + fn_) * inv_k) * lam)
+            * inv_kp1;
+        let d2m = ((fn_ * inv_k) * ((b - fn_) / (k - 1.0))) * x;
+        let bm = one_plus_d2mp1 + d2m;
+
+        d = 1.0 / lentz_nonzero(bm + am * d);
+        c = lentz_nonzero(bm + am / c);
+        let delta = c * d;
+        f *= delta;
+        if (delta - 1.0).abs() <= 2.0 * f64::EPSILON {
             converged = true;
             break;
         }
     }
-    if converged { h } else { f64::NAN }
+    if converged { 1.0 / f } else { f64::NAN }
 }
 
-/// Lentz continued fraction `H(a, b, x)` together with exact log-derivatives
-/// `(H, d ln H / da, d ln H / db)` by forward-mode dual differentiation.
-/// Returns `(NaN, NaN, NaN)` if the iteration cap is exhausted before convergence.
-fn beta_fraction_and_grad(a: f64, b: f64, x: f64) -> (f64, f64, f64) {
-    let ap1 = a + 1.0;
-    let mut w0 = 1.0 - (a + b) * x / ap1;
-    let mut w0_a = (b - 1.0) * x / (ap1 * ap1);
-    let mut w0_b = -x / ap1;
-    if w0.abs() < 1e-300 {
-        w0 = 1e-300;
-        w0_a = 0.0;
-        w0_b = 0.0;
+/// Minimal 2-parameter forward-mode dual number `(v, dv/da, dv/db)` for exact differentiation
+/// of the even-contracted incomplete beta continued fraction.
+#[derive(Clone, Copy)]
+struct BetaDual {
+    v: f64,
+    da: f64,
+    db: f64,
+}
+
+impl BetaDual {
+    #[inline]
+    const fn c(v: f64) -> Self {
+        Self {
+            v,
+            da: 0.0,
+            db: 0.0,
+        }
     }
-    let mut d = 1.0 / w0;
-    let mut d_a = -w0_a * d * d;
-    let mut d_b = -w0_b * d * d;
-    let mut inv_c = 1.0;
-    let mut inv_c_a = 0.0;
-    let mut inv_c_b = 0.0;
-    let mut h = d;
-    let mut d_ln_h_a = -w0_a * d;
-    let mut d_ln_h_b = -w0_b * d;
+    #[inline]
+    fn add(self, o: Self) -> Self {
+        Self {
+            v: self.v + o.v,
+            da: self.da + o.da,
+            db: self.db + o.db,
+        }
+    }
+    #[inline]
+    fn sub(self, o: Self) -> Self {
+        Self {
+            v: self.v - o.v,
+            da: self.da - o.da,
+            db: self.db - o.db,
+        }
+    }
+    #[inline]
+    fn mul(self, o: Self) -> Self {
+        Self {
+            v: self.v * o.v,
+            da: self.da * o.v + self.v * o.da,
+            db: self.db * o.v + self.v * o.db,
+        }
+    }
+    #[inline]
+    fn scale(self, s: f64) -> Self {
+        Self {
+            v: self.v * s,
+            da: self.da * s,
+            db: self.db * s,
+        }
+    }
+    #[inline]
+    fn div(self, o: Self) -> Self {
+        let inv = 1.0 / o.v;
+        let q = self.v * inv;
+        Self {
+            v: q,
+            da: (self.da - q * o.da) * inv,
+            db: (self.db - q * o.db) * inv,
+        }
+    }
+    #[inline]
+    fn recip(self) -> Self {
+        let inv = 1.0 / self.v;
+        let neg_inv2 = -inv * inv;
+        Self {
+            v: inv,
+            da: self.da * neg_inv2,
+            db: self.db * neg_inv2,
+        }
+    }
+    #[inline]
+    fn lentz_nonzero(self) -> Self {
+        if self.v.abs() < 1e-300 {
+            Self::c(1e-300)
+        } else {
+            self
+        }
+    }
+}
+
+/// Exact even-contracted continued fraction `H(a, b, x, y)` together with exact log-derivatives
+/// `(H, d ln H / da, d ln H / db)` by forward-mode dual differentiation, using exact `y = 1 - x`
+/// and `lambda = a * y - b * x` so neither value nor gradients suffer `1 - x` cancellation.
+/// Returns `(NaN, NaN, NaN)` if the iteration cap is exhausted before convergence.
+fn beta_fraction_and_grad(a: f64, b: f64, x: f64, y: f64) -> (f64, f64, f64) {
+    let ad = BetaDual {
+        v: a,
+        da: 1.0,
+        db: 0.0,
+    };
+    let bd = BetaDual {
+        v: b,
+        da: 0.0,
+        db: 1.0,
+    };
+    let lam = ad.scale(y).sub(bd.scale(x));
+    let ap1 = ad.add(BetaDual::c(1.0));
+    let b0 = BetaDual::c(1.0).add(lam).div(ap1).lentz_nonzero();
+    let mut f = b0.v;
+    let mut d_ln_f_a = b0.da / b0.v;
+    let mut d_ln_f_b = b0.db / b0.v;
+    let mut c = b0;
+    let mut d = BetaDual::c(0.0);
+    let x_sq = x * x;
+    let apb = ad.add(bd);
     let mut converged = false;
 
     for m in 1..MAX_TERMS {
-        let m = f64::from(m);
-        let k = a + 2.0 * m;
-        let km1 = k - 1.0;
-        let kp1 = k + 1.0;
+        let fn_ = f64::from(m);
+        let fd = BetaDual::c(fn_);
+        let k = ad.add(BetaDual::c(2.0 * fn_));
+        let inv_k = k.recip();
+        let inv_kp1 = k.add(BetaDual::c(1.0)).recip();
+        let b_minus_m = bd.sub(fd);
+        let am = if m == 1 {
+            apb.div(ap1)
+                .mul(b_minus_m.div(ad.add(BetaDual::c(2.0))))
+                .div(ap1)
+                .scale(x_sq)
+        } else {
+            let km1 = k.sub(BetaDual::c(1.0));
+            ad.add(BetaDual::c(fn_ - 1.0))
+                .div(k.sub(BetaDual::c(2.0)))
+                .mul(apb.add(BetaDual::c(fn_ - 1.0)).div(km1))
+                .mul(fd.div(km1))
+                .mul(b_minus_m.mul(inv_k))
+                .scale(x_sq)
+        };
+        let a_plus_m_over_k = ad.add(fd).mul(inv_k);
+        let one_plus_d2mp1 = ad
+            .mul(inv_k)
+            .scale(2.0 * fn_ + 1.0)
+            .add(inv_k.scale(fn_ * (3.0 * fn_ + 2.0)))
+            .add(a_plus_m_over_k.scale(fn_ * y))
+            .add(a_plus_m_over_k.mul(lam))
+            .mul(inv_kp1);
+        let d2m = inv_k
+            .scale(fn_)
+            .mul(b_minus_m.div(k.sub(BetaDual::c(1.0))))
+            .scale(x);
+        let bm = one_plus_d2mp1.add(d2m);
 
-        // Even step: `num = m * (b - m) * x / ((k - 1) * k)`
-        let denom_e = km1 * k;
-        let num_e = m * (b - m) * x / denom_e;
-        let num_e_a = -num_e * (2.0 * k - 1.0) / denom_e;
-        let num_e_b = m * x / denom_e;
+        d = bm.add(am.mul(d)).lentz_nonzero().recip();
+        c = bm.add(am.div(c)).lentz_nonzero();
+        let delta = c.v * d.v;
+        let last_da = c.da / c.v + d.da / d.v;
+        let last_db = c.db / c.v + d.db / d.v;
+        f *= delta;
+        d_ln_f_a += last_da;
+        d_ln_f_b += last_db;
 
-        // Odd step: `num = -(a + m) * (a + b + m) * x / (k * (k + 1))`
-        let denom_o = k * kp1;
-        let num_o = -(a + m) * (a + b + m) * x / denom_o;
-        let num_o_a = -(2.0 * a + b + 2.0 * m) * x / denom_o - num_o * (2.0 * k + 1.0) / denom_o;
-        let num_o_b = -(a + m) * x / denom_o;
-
-        let mut step = 1.0;
-        let mut last_da = 0.0;
-        let mut last_db = 0.0;
-        for (num, num_a, num_b) in [(num_e, num_e_a, num_e_b), (num_o, num_o_a, num_o_b)] {
-            let mut wd = 1.0 + num * d;
-            let mut wd_a = num_a * d + num * d_a;
-            let mut wd_b = num_b * d + num * d_b;
-            if wd.abs() < 1e-300 {
-                wd = 1e-300;
-                wd_a = 0.0;
-                wd_b = 0.0;
-            }
-            d = 1.0 / wd;
-            d_a = -wd_a * d * d;
-            d_b = -wd_b * d * d;
-
-            let mut wc = 1.0 + num * inv_c;
-            let mut wc_a = num_a * inv_c + num * inv_c_a;
-            let mut wc_b = num_b * inv_c + num * inv_c_b;
-            if wc.abs() < 1e-300 {
-                wc = 1e-300;
-                wc_a = 0.0;
-                wc_b = 0.0;
-            }
-            inv_c = 1.0 / wc;
-            inv_c_a = -wc_a * inv_c * inv_c;
-            inv_c_b = -wc_b * inv_c * inv_c;
-
-            step = d * wc;
-            last_da = wc_a * inv_c - wd_a * d;
-            last_db = wc_b * inv_c - wd_b * d;
-            h *= step;
-            d_ln_h_a += last_da;
-            d_ln_h_b += last_db;
-        }
-        if (step - 1.0).abs() <= 2.0 * f64::EPSILON
-            && last_da.abs() <= 2.0 * f64::EPSILON * (1.0 + d_ln_h_a.abs())
-            && last_db.abs() <= 2.0 * f64::EPSILON * (1.0 + d_ln_h_b.abs())
+        if (delta - 1.0).abs() <= 2.0 * f64::EPSILON
+            && last_da.abs() <= 2.0 * f64::EPSILON * (1.0 + d_ln_f_a.abs())
+            && last_db.abs() <= 2.0 * f64::EPSILON * (1.0 + d_ln_f_b.abs())
         {
             converged = true;
             break;
         }
     }
     if converged {
-        (h, d_ln_h_a, d_ln_h_b)
+        (1.0 / f, -d_ln_f_a, -d_ln_f_b)
     } else {
         (f64::NAN, f64::NAN, f64::NAN)
     }
@@ -3570,6 +3676,57 @@ mod student_t_lccdf_tests {
                 ((dx_z / b_z) + 1.0).abs() < 1e-12,
                 "(1, {b_z:e}, {x_z:e}) dx/b = {}, expected -1.0",
                 dx_z / b_z
+            );
+        }
+    }
+
+    #[test]
+    fn opus_r5_p1_beta_fraction_even_contraction_large_a_b() {
+        // Opus R5 P1: exact complement-aware even-contraction BFRAC outside the Gamma gate
+        // (`a^2 / b > 1e-7`) for both direct `(a, b, x)` and mirrored `log_inc_beta_ratio(b, a, 1-x, x)`.
+        let r5_cases = [
+            (1e3_f64, 1e13_f64, 1.1e-10_f64, -6.850_125_f64),
+            (1e5_f64, 1e16_f64, 1.005e-11_f64, -2.862_894_f64),
+            (1e6_f64, 1e18_f64, 1.001e-12_f64, -1.841_022_f64),
+            (1e7_f64, 1e20_f64, 1.0003e-13_f64, -1.763_824_f64),
+            (1e8_f64, 1e22_f64, 1.0001e-14_f64, -1.841_022_f64),
+        ];
+        for &(ra, rb, rx, expected_ln_c) in &r5_cases {
+            let v = log_inc_beta_comp(ra, rb, rx);
+            let (vg, da_g, db_g, dx_g) = log_inc_beta_comp_and_grad(ra, rb, rx);
+            assert!(
+                v.is_finite() && (v - expected_ln_c).abs() < 1e-4,
+                "R5 ({ra:e}, {rb:e}, {rx:e}): got {v:.9}, expected {expected_ln_c:.6}"
+            );
+            assert!((vg - v).abs() < 1e-12);
+            assert!(
+                da_g.is_finite() && db_g.is_finite() && dx_g.is_finite() && dx_g < 0.0,
+                "R5 grads ({ra:e}, {rb:e}, {rx:e}): da={da_g:e}, db={db_g:e}, dx={dx_g:e}"
+            );
+            // Finite-difference check on `d/dx` to confirm zero `eps/x` derivative drift
+            // (`h = 1e-6 * rx` keeps `h * |d/dx| ~ 1e-2` so both curvature and prefactor rounding stay < 1e-5).
+            let h = rx * 1e-6;
+            let fd_dx =
+                (log_inc_beta_comp(ra, rb, rx + h) - log_inc_beta_comp(ra, rb, rx - h)) / (2.0 * h);
+            assert!(
+                (dx_g - fd_dx).abs() < 1e-4 * fd_dx.abs(),
+                "R5 d/dx FD ({ra:e}, {rb:e}, {rx:e}): analytic={dx_g:e}, fd={fd_dx:e}"
+            );
+            // Mirrored `(b, a, 1-x)` through `log_inc_beta_ratio(b, a, 1-x, x)` = `ln I_{1-x}(b, a)`.
+            let rm_v = log_inc_beta_ratio(rb, ra, 1.0 - rx, rx);
+            let (rm_vg, rm_db, rm_da, rm_du, rm_dv) =
+                log_inc_beta_ratio_and_grad(rb, ra, 1.0 - rx, rx);
+            assert!(
+                rm_v.is_finite() && (rm_v - v).abs() < 1e-7,
+                "R5 mirrored ratio ({ra:e}, {rb:e}, {rx:e}): got {rm_v:.9}, expected {v:.9}"
+            );
+            assert!((rm_vg - rm_v).abs() < 1e-12);
+            assert!(
+                rm_db.is_finite() && rm_da.is_finite() && rm_du.is_finite() && rm_dv.is_finite()
+            );
+            assert!(
+                (rm_da - da_g).abs() < 1e-6 * da_g.abs().max(1.0),
+                "R5 mirrored da mismatch: {rm_da:e} vs {da_g:e}"
             );
         }
     }
