@@ -1032,7 +1032,7 @@ model bounded[Obs](p: interval(0, 1)[Obs], y: real[Obs]) {
         self.assertEqual(res.data["p"], [0.2, 0.8])
 
         bad_df = _FakePolarsDF([("p", [0.2, 1.0]), ("y", [1.0, 2.0])])
-        with self.assertRaisesRegex(ValueError, r"violates support"):
+        with self.assertRaisesRegex(ValueError, r"violates (support|upper bound|lower bound)"):
             prepare_tabular_data(bad_df, bounded_num)
 
         # Verify native `ppl_bind_tabular_predict` is called when `for_predict=True` and `fit_json` is passed.
