@@ -216,6 +216,10 @@ pub struct PrismEncoder {
     /// Whether v2 exchangeable-set feature layout is active (`false` on deserialized v1 artifacts).
     #[serde(default)]
     set_v2: bool,
+    /// Train-discovered discrete grouping/condition key columns `(col_idx, sorted_levels)`
+    /// (`3 <= K <= 12` distinct values) for `ExchangeableSet` per-level conditional pooling.
+    #[serde(default)]
+    set_discrete_keys: Vec<(usize, Vec<f64>)>,
     /// Whether v2 sequence feature layout is active (`false` on deserialized v1 artifacts).
     #[serde(default)]
     seq_v2: bool,
@@ -1145,6 +1149,7 @@ impl PrismEncoder {
             dense_explicit_pairs: Vec::new(),
             dense_v2: true,
             set_v2: false,
+            set_discrete_keys: Vec::new(),
             seq_v2: false,
             seq_grid_len: 0,
             direct_linear_prefix: 0,
@@ -1431,6 +1436,7 @@ impl PrismEncoder {
             dense_explicit_pairs: selected_pairs,
             dense_v2: true,
             set_v2: false,
+            set_discrete_keys: Vec::new(),
             seq_v2: false,
             seq_grid_len: 0,
             direct_linear_prefix: 0,
@@ -1569,6 +1575,14 @@ impl PrismEncoder {
             | ObservationSchema::Sequence1D { .. }
             | ObservationSchema::DenseVector { .. } => None,
         };
+        let set_discrete_keys = match schema {
+            ObservationSchema::ExchangeableSet { item_dim } => {
+                discover_set_discrete_keys(&items_flat[..total_items * elem_dim], total_items, item_dim)
+            }
+            ObservationSchema::NestedSet { .. }
+            | ObservationSchema::Sequence1D { .. }
+            | ObservationSchema::DenseVector { .. } => Vec::new(),
+        };
 
         let seq_grid_len = match schema {
             ObservationSchema::Sequence1D { channels } => {
@@ -1599,6 +1613,7 @@ impl PrismEncoder {
             dense_explicit_pairs: Vec::new(),
             dense_v2: false,
             set_v2: matches!(schema, ObservationSchema::ExchangeableSet { .. }),
+            set_discrete_keys,
             seq_v2: matches!(schema, ObservationSchema::Sequence1D { .. }),
             seq_grid_len,
             direct_linear_prefix: 0,
@@ -1985,6 +2000,23 @@ impl PrismEncoder {
         }
     }
 
+    fn set_discrete_keys_feature_len(&self, item_dim: usize) -> usize {
+        if self.set_discrete_keys.is_empty() || item_dim < 2 {
+            return 0;
+        }
+        let other_dim = item_dim - 1;
+        let pair_dim = if other_dim <= 6 {
+            other_dim * (other_dim - 1) / 2
+        } else {
+            0
+        };
+        let per_level = 1 + 3 * other_dim + pair_dim;
+        self.set_discrete_keys
+            .iter()
+            .map(|(_, levels)| levels.len() * per_level)
+            .sum()
+    }
+
     /// Return `(total_raw_dim, exact_moment_prefix_len)` for ragged schemas.
     fn ragged_feature_layout(&self) -> (usize, usize) {
         match self.schema {
@@ -2013,9 +2045,12 @@ impl PrismEncoder {
                 };
                 // Per gate: frac_pos(1) + pos_stats(6*d) + neg_stats(6*d) + softplus_gated_mean(d) = 1 + 13*d
                 let gated_len = n_gates * (1 + 13 * item_dim);
+                let discrete_len = self.set_discrete_keys_feature_len(item_dim);
                 let rf_len = self.set_rf.as_ref().map_or(0, |rf| 3 * rf.out_dim);
+                // Keep direct raw-feature retention bounded to `global_len + gated_len` while
+                // feeding per-level discrete-key statistics directly into CV ridge projection.
                 let moment_len = global_len + gated_len;
-                (moment_len + rf_len, moment_len)
+                (moment_len + discrete_len + rf_len, moment_len)
             }
             ObservationSchema::NestedSet { item_dim } => {
                 let val_dim = item_dim.saturating_sub(1);
@@ -2269,6 +2304,117 @@ impl PrismEncoder {
                     out[pos + j] = soft_mean[j] * inv_gate;
                 }
                 pos += item_dim;
+            }
+        }
+
+        // Train-discovered discrete-key per-level conditional statistics (`[frac, mean, sd, min, pair_cov]`).
+        // Strictly permutation-invariant over item order with graceful zero-fill on empty/unseen levels.
+        if !self.set_discrete_keys.is_empty() && item_dim >= 2 {
+            let other_dim = item_dim - 1;
+            let pair_dim = if other_dim <= 6 {
+                other_dim * (other_dim - 1) / 2
+            } else {
+                0
+            };
+            let per_level = 1 + 3 * other_dim + pair_dim;
+            let mut other_cols = Vec::with_capacity(other_dim);
+            for (key_col, levels) in &self.set_discrete_keys {
+                let k_n = levels.len();
+                let mut min_gap = f64::INFINITY;
+                for w in levels.windows(2) {
+                    let g = (w[1] - w[0]).abs();
+                    if g > 1e-9 && g < min_gap {
+                        min_gap = g;
+                    }
+                }
+                let tol = if min_gap.is_finite() {
+                    (0.25 * min_gap).max(1e-4)
+                } else {
+                    1e-3
+                };
+
+                other_cols.clear();
+                for c in 0..item_dim {
+                    if c != *key_col {
+                        other_cols.push(c);
+                    }
+                }
+
+                let mut counts = vec![0_usize; k_n];
+                let mut sums = vec![0.0_f64; k_n * other_dim];
+                let mut sum_sqs = vec![0.0_f64; k_n * other_dim];
+                let mut mins = vec![f64::INFINITY; k_n * other_dim];
+                let mut pair_sums = vec![0.0_f64; k_n * pair_dim];
+
+                for i in 0..n_items {
+                    let kv = items[i * item_dim + *key_col];
+                    if !kv.is_finite() {
+                        continue;
+                    }
+                    let mut best_k = usize::MAX;
+                    let mut best_d = tol;
+                    for (k, &lv) in levels.iter().enumerate() {
+                        let d = (kv - lv).abs();
+                        if d <= best_d {
+                            best_d = d;
+                            best_k = k;
+                        }
+                    }
+                    if best_k == usize::MAX {
+                        continue;
+                    }
+                    counts[best_k] += 1;
+                    let zl = &z_lin[i * item_dim..(i + 1) * item_dim];
+                    let off_o = best_k * other_dim;
+                    for (oi, &c) in other_cols.iter().enumerate() {
+                        let v = zl[c];
+                        sums[off_o + oi] += v;
+                        sum_sqs[off_o + oi] += v * v;
+                        if v < mins[off_o + oi] {
+                            mins[off_o + oi] = v;
+                        }
+                    }
+                    if pair_dim > 0 {
+                        let off_p = best_k * pair_dim;
+                        let mut pi = 0;
+                        for a in 0..other_dim {
+                            let va = zl[other_cols[a]];
+                            for b in (a + 1)..other_dim {
+                                pair_sums[off_p + pi] += va * zl[other_cols[b]];
+                                pi += 1;
+                            }
+                        }
+                    }
+                }
+
+                for k in 0..k_n {
+                    let cnt = counts[k];
+                    out[pos] = (cnt as f64) * inv_n;
+                    if cnt == 0 {
+                        for j in 1..per_level {
+                            out[pos + j] = 0.0;
+                        }
+                    } else {
+                        let inv_c = 1.0 / (cnt as f64);
+                        let off_o = k * other_dim;
+                        let mut cur = pos + 1;
+                        for oi in 0..other_dim {
+                            let m = sums[off_o + oi] * inv_c;
+                            let var = (sum_sqs[off_o + oi] * inv_c - m * m).max(0.0);
+                            out[cur] = m;
+                            out[cur + 1] = var.sqrt();
+                            out[cur + 2] = mins[off_o + oi];
+                            cur += 3;
+                        }
+                        if pair_dim > 0 {
+                            let off_p = k * pair_dim;
+                            for pi in 0..pair_dim {
+                                out[cur + pi] = pair_sums[off_p + pi] * inv_c;
+                            }
+                        }
+                    }
+                    pos += per_level;
+                }
             }
         }
 
@@ -3349,4 +3495,85 @@ pub(crate) fn validate_csr_offsets(
         });
     }
     Ok(())
+}
+
+/// Discover discrete grouping/condition key columns strictly from `Train` items (`2 <= item_dim <= 8`).
+///
+/// A column qualifies when quantization at `1e-4` yields `3 <= K <= 12` distinct sorted values
+/// covering `>= 99%` of finite training rows with max single-level share `<= 95%`. Keeps at most
+/// the top `2` highest-entropy columns so per-level pooling remains compact.
+#[allow(clippy::cast_possible_truncation)]
+fn discover_set_discrete_keys(
+    items_flat: &[f64],
+    total_items: usize,
+    item_dim: usize,
+) -> Vec<(usize, Vec<f64>)> {
+    if !(2..=8).contains(&item_dim) || total_items < 32 {
+        return Vec::new();
+    }
+    let step = (total_items / 65_536).max(1);
+    let mut candidates: Vec<(f64, usize, Vec<f64>)> = Vec::new();
+
+    for col in 0..item_dim {
+        let mut counts: BTreeMap<i64, (usize, f64)> = BTreeMap::new();
+        let mut n_finite = 0_usize;
+        let mut too_many = false;
+        let mut idx = 0;
+        while idx < total_items {
+            let v = items_flat[idx * item_dim + col];
+            if v.is_finite() {
+                n_finite += 1;
+                let q = (v.clamp(-1e12, 1e12) * 1e4).round() as i64;
+                if let Some(entry) = counts.get_mut(&q) {
+                    entry.0 += 1;
+                    entry.1 += v;
+                } else {
+                    if counts.len() >= 16 {
+                        too_many = true;
+                        break;
+                    }
+                    counts.insert(q, (1, v));
+                }
+            }
+            idx += step;
+        }
+        if too_many || n_finite < 32 {
+            continue;
+        }
+        // Keep levels that appear at least twice (or >= 0.5% of sample) and verify >= 99% coverage.
+        let min_cnt = (n_finite / 200).max(2);
+        let mut kept: Vec<(usize, f64)> = counts
+            .values()
+            .filter(|&&(c, _)| c >= min_cnt)
+            .map(|&(c, s)| (c, s / (c as f64)))
+            .collect();
+        if !(3..=12).contains(&kept.len()) {
+            continue;
+        }
+        let covered: usize = kept.iter().map(|&(c, _)| c).sum();
+        if (covered as f64) < 0.99 * (n_finite as f64) {
+            continue;
+        }
+        let max_share = kept.iter().map(|&(c, _)| c).max().unwrap_or(0) as f64 / (covered as f64);
+        if max_share > 0.95 {
+            continue;
+        }
+        let mut entropy = 0.0_f64;
+        for &(c, _) in &kept {
+            let p = (c as f64) / (covered as f64);
+            entropy -= p * p.ln();
+        }
+        kept.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let levels: Vec<f64> = kept.into_iter().map(|(_, v)| v).collect();
+        candidates.push((entropy, col, levels));
+    }
+
+    // Prefer highest-entropy discrete grouping columns (e.g. uniform 8-subject ID, 6-level coherence).
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.truncate(2);
+    candidates.sort_by_key(|c| c.1);
+    candidates
+        .into_iter()
+        .map(|(_, col, levels)| (col, levels))
+        .collect()
 }

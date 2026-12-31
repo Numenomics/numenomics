@@ -2304,4 +2304,239 @@ mod tests {
                 .collect::<Vec<_>>()
         );
     }
+
+    #[test]
+    fn exchangeable_set_discrete_key_pooling_invariant_and_empty_level_safe() {
+        let mut rng = Substream::new(2026_1231, PhaseDomain::Pilot, 0x444B_4559, 0);
+        let n_sim = 64_usize;
+        let item_dim = 4_usize;
+        let d_theta = 4_usize;
+        let mut items = Vec::new();
+        let mut offsets = vec![0_usize];
+        let mut thetas = Vec::with_capacity(n_sim * d_theta);
+        for _ in 0..n_sim {
+            let mut th = [0.0_f64; 4];
+            for j in 0..4 {
+                th[j] = rng.normal_f64();
+            }
+            thetas.extend_from_slice(&th);
+            let n_obs = 40_usize;
+            for t in 0..n_obs {
+                let subj = t % 4;
+                let coh = if t % 2 == 0 { 1.0 } else { -1.0 };
+                let y = th[subj] * coh + 0.25 * rng.normal_f64();
+                let rt = 0.5 + 0.2 * th[subj].abs() + 0.1 * rng.normal_f64();
+                items.extend_from_slice(&[(2.0 * (subj as f64) / 3.0 - 1.0), coh, y, rt]);
+            }
+            offsets.push(items.len() / item_dim);
+        }
+        let enc = PrismEncoder::fit_ragged(
+            ObservationSchema::ExchangeableSet { item_dim },
+            &items,
+            &offsets,
+            &thetas,
+            d_theta,
+            42,
+        )
+        .expect("fit encoder");
+
+        // Permutation invariance on a test set AND graceful zero-fill when a subject level is missing
+        let set_a = &items[0..offsets[1] * item_dim];
+        let n_a = offsets[1];
+        let mut set_rev = Vec::with_capacity(set_a.len());
+        for i in (0..n_a).rev() {
+            set_rev.extend_from_slice(&set_a[i * item_dim..(i + 1) * item_dim]);
+        }
+        let s1 = enc.encode_ragged(set_a, n_a).expect("encode a");
+        let s2 = enc.encode_ragged(&set_rev, n_a).expect("encode rev");
+        for (a, b) in s1.iter().zip(s2.iter()) {
+            assert!((a - b).abs() < 1e-10, "discrete-key pooling broke permutation invariance: {a} vs {b}");
+        }
+        // Drop all subject-0 rows to test empty-level zero-fill safety
+        let mut set_drop = Vec::new();
+        for i in 0..n_a {
+            let row = &set_a[i * item_dim..(i + 1) * item_dim];
+            if (row[0] + 1.0).abs() > 1e-3 {
+                set_drop.extend_from_slice(row);
+            }
+        }
+        let s_drop = enc
+            .encode_ragged(&set_drop, set_drop.len() / item_dim)
+            .expect("encode drop");
+        assert!(s_drop.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    #[ignore = "inner-loop Stage 4 frontier_hierarchical_ddm_24d benchmark (run with --ignored --nocapture)"]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn bench_frontier_hierarchical_ddm_24d() {
+        use std::time::Instant;
+
+        let sim_hddm = |n_sim: usize, seed: u64| -> (Vec<f64>, Vec<usize>, Vec<f64>) {
+            let mut rng = Substream::new(seed, PhaseDomain::Pilot, 0x4844_444D, 0);
+            let loc = [1.6_f64, 0.3, -1.1, -3.0];
+            let sd = [0.8_f64, 0.3, 0.3, 0.7];
+            let cohs = [-1.0_f64, -0.5, -0.15, 0.15, 0.5, 1.0];
+            let mut items = Vec::new();
+            let mut offsets = Vec::with_capacity(n_sim + 1);
+            offsets.push(0);
+            let mut thetas = Vec::with_capacity(n_sim * 24);
+
+            for _ in 0..n_sim {
+                let mut th = [0.0_f64; 24];
+                for j in 0..4 {
+                    th[j] = loc[j] + sd[j] * rng.normal_f64();
+                    th[4 + j] = -2.5 + 2.0 * rng.uniform_f64();
+                }
+                for j in 8..24 {
+                    th[j] = rng.normal_f64();
+                }
+                thetas.extend_from_slice(&th);
+
+                let n_trials = 128 + ((rng.uniform_f64() * 193.0) as usize).min(192);
+                for _ in 0..n_trials {
+                    let subj = ((rng.uniform_f64() * 8.0) as usize).min(7);
+                    let t0 = th[8 + 2 * subj];
+                    let t1 = th[8 + 2 * subj + 1];
+                    let eff = [t0, t1, -0.6 * t0 + 0.8 * t1, -0.8 * t0 - 0.6 * t1];
+                    let speed = th[0] + th[4].exp() * eff[0];
+                    let caution = th[1] + th[5].exp() * eff[1];
+                    let delay = th[2] + th[6].exp() * eff[2];
+                    let lapse = th[3] + th[7].exp() * eff[3];
+
+                    let coh = cohs[((rng.uniform_f64() * 6.0) as usize).min(5)];
+                    let drift = speed * coh;
+                    let half_w = 0.2 + 0.9 / (1.0 + (-caution).exp());
+                    let start = 0.1 + 0.6 / (1.0 + (-delay).exp());
+                    let p_lapse = 1.0 / (1.0 + (-lapse).exp());
+                    let deadline = 1.8_f64;
+                    let dt = 0.005_f64;
+                    let sqrt_dt = dt.sqrt();
+
+                    let (mut rt, mut choice) = if rng.uniform_f64() < p_lapse {
+                        let r = 0.08 + 2.32 * rng.uniform_f64();
+                        let c = if rng.uniform_f64() < 0.5 { -1.0 } else { 1.0 };
+                        (r, c)
+                    } else {
+                        let mut ev = 0.0_f64;
+                        let mut r = deadline;
+                        let mut c = 0.0_f64;
+                        let max_steps = ((deadline - start) / dt).ceil().max(0.0) as usize;
+                        for step in 0..max_steps {
+                            ev += drift * dt + sqrt_dt * rng.normal_f64();
+                            if ev.abs() >= half_w {
+                                r = start + ((step + 1) as f64) * dt;
+                                c = if ev >= 0.0 { 1.0 } else { -1.0 };
+                                break;
+                            }
+                        }
+                        (r, c)
+                    };
+                    let censored = if rt >= deadline {
+                        choice = 0.0;
+                        rt = deadline;
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    items.extend_from_slice(&[
+                        2.0 * (subj as f64) / 7.0 - 1.0,
+                        coh,
+                        choice,
+                        rt,
+                        censored,
+                    ]);
+                }
+                offsets.push(items.len() / 5);
+            }
+            (items, offsets, thetas)
+        };
+
+        let (tr_items, tr_off, tr_th) = sim_hddm(1000, 2026_1231);
+        let (ev_items, ev_off, ev_th) = sim_hddm(24, 2026_8888);
+        let mut supports = vec![ParamSupport::Unbounded; 24];
+        for s in &mut supports[4..8] {
+            *s = ParamSupport::Bounded { lo: -2.5, hi: -0.5 };
+        }
+        let cfg = PrismConfig {
+            seed: 42,
+            ..PrismConfig::default()
+        };
+        let t0 = Instant::now();
+        let art = Prism::fit_ragged(
+            ObservationSchema::ExchangeableSet { item_dim: 5 },
+            &tr_items,
+            &tr_off,
+            &tr_th,
+            24,
+            Some(supports),
+            &cfg,
+        )
+        .expect("fit hddm24");
+        let dt = t0.elapsed().as_secs_f64();
+
+        // Compute prior-only ES baseline + Prism ES & log_q
+        let mut erng = Substream::new(2026_9999, PhaseDomain::Pilot, 910, 0);
+        let mut es_prism = 0.0;
+        let mut es_prior = 0.0;
+        let mut lq_prism = 0.0;
+        let loc = [1.6_f64, 0.3, -1.1, -3.0];
+        let sd = [0.8_f64, 0.3, 0.3, 0.7];
+        for i in 0..24 {
+            let s0 = ev_off[i] * 5;
+            let s1 = ev_off[i + 1] * 5;
+            let n_it = ev_off[i + 1] - ev_off[i];
+            let cond = art
+                .condition_ragged(&ev_items[s0..s1], n_it)
+                .expect("cond hddm");
+            let th_true = &ev_th[i * 24..(i + 1) * 24];
+            lq_prism += cond.log_prob(th_true).expect("lp hddm");
+            let (draws, _) = cond.sample(256, &mut erng).expect("samp hddm");
+            let mut prior_draws = Vec::with_capacity(256);
+            for _ in 0..256 {
+                let mut p = vec![0.0; 24];
+                for j in 0..4 {
+                    p[j] = loc[j] + sd[j] * erng.normal_f64();
+                    p[4 + j] = -2.5 + 2.0 * erng.uniform_f64();
+                }
+                for j in 8..24 {
+                    p[j] = erng.normal_f64();
+                }
+                prior_draws.push(p);
+            }
+            let calc_es = |ds: &[Vec<f64>]| -> f64 {
+                let m = ds.len();
+                let mut d_t = 0.0;
+                for r in 0..m {
+                    let sq: f64 = (0..24).map(|j| (ds[r][j] - th_true[j]).powi(2)).sum();
+                    d_t += sq.sqrt();
+                }
+                let mut d_p = 0.0;
+                for r1 in 0..m {
+                    for r2 in (r1 + 1)..m {
+                        let sq: f64 = (0..24).map(|j| (ds[r1][j] - ds[r2][j]).powi(2)).sum();
+                        d_p += 2.0 * sq.sqrt();
+                    }
+                }
+                d_t / (m as f64) - 0.5 * d_p / ((m * (m - 1)) as f64)
+            };
+            es_prism += calc_es(&draws);
+            es_prior += calc_es(&prior_draws);
+        }
+        es_prism /= 24.0;
+        es_prior /= 24.0;
+        let skill = 1.0 - es_prism / es_prior;
+        println!(
+            "[frontier_hierarchical_ddm_24d N=1000] ES={es_prism:.4} prior_ES={es_prior:.4} skill={:+.1}% log_q={:+.3} train={dt:.2}s s_dim={} cand_nlls={:?} members={:?}",
+            skill * 100.0,
+            lq_prism / 24.0,
+            art.summary().summary_dim,
+            art.summary().candidate_selection_nlls,
+            art.summary()
+                .active_members
+                .iter()
+                .zip(&art.summary().member_weights)
+                .collect::<Vec<_>>()
+        );
+    }
 }
