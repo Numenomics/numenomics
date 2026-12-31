@@ -25,7 +25,7 @@ use numenomics_cert::{
     RULE_DYNAMIC_BLOCK_MARGINAL, RewriteCertificate, THEOREM_CONJUGATE_BETA_BINOMIAL,
     THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED, THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL,
     THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY, THEOREM_CONJUGATE_GAMMA_POISSON,
-    verify_certificate,
+    THEOREM_CONJUGATE_GAMMA_POISSON_PLATED, verify_certificate,
 };
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::special::{HALF_LN_2PI, lgamma};
@@ -1296,4 +1296,43 @@ model dm_receipt[K = 3](y: int[K]) {
             .reason
             .contains("scope=LeanIdentity+TrustedComposition")
     );
+
+    // 4. Plated Gamma-Poisson (`plate_dim.is_some()`): MUST NOT emit raw scalar
+    //    `gammaPoisson_prod_fiberwise_sound`; must emit `+trusted:plate_fiberwise_composition`!
+    let plated_gp_src = r"
+model plated_gp_receipt[G = 3](y: int[G]) {
+    a: positive ~ gamma(2.0, 1.0)
+    b: positive ~ gamma(2.0, 1.0)
+    plate g in G {
+        lam[g]: positive ~ gamma(a, b)
+        observe y[g] ~ poisson(lam[g])
+    }
+}
+";
+    let m_pgp = compile_source(plated_gp_src, &reg, None).unwrap();
+    let p_pgp = compile_plan(&m_pgp, CompileOptions::default()).unwrap();
+    let c_pgp = &p_pgp.conjugate_eliminations[0];
+    assert_ne!(
+        c_pgp.certificate.theorem, THEOREM_CONJUGATE_GAMMA_POISSON,
+        "plated Gamma-Poisson MUST NOT claim raw scalar gammaPoisson_prod_fiberwise_sound"
+    );
+    assert_eq!(
+        c_pgp.certificate.theorem,
+        THEOREM_CONJUGATE_GAMMA_POISSON_PLATED
+    );
+    assert!(
+        c_pgp
+            .rewrite
+            .explain
+            .reason
+            .contains("scope=LeanIdentity+TrustedComposition")
+    );
+    let CertWitness::NonGaussianConjugate(w_pgp) = &c_pgp.certificate.witness else {
+        panic!("expected NonGaussianConjugate witness");
+    };
+    assert_eq!(
+        w_pgp.proof_scope(),
+        ConjugateProofScope::AlgebraicIdentityWithTrustedComposition
+    );
+    assert!(w_pgp.trusted_composition_note().is_some());
 }

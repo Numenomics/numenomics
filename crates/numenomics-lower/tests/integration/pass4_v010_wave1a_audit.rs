@@ -15,7 +15,7 @@ use numenomics_cert::{
     RULE_CONJUGATE_BETA_BINOMIAL, RULE_CONJUGATE_DIRICHLET_MULTINOMIAL,
     RULE_CONJUGATE_GAMMA_POISSON, RULE_DYNAMIC_BLOCK_MARGINAL, THEOREM_CONJUGATE_BETA_BINOMIAL,
     THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED, THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL,
-    THEOREM_CONJUGATE_GAMMA_POISSON,
+    THEOREM_CONJUGATE_GAMMA_POISSON, THEOREM_CONJUGATE_GAMMA_POISSON_PLATED,
 };
 use numenomics_lower::{SampleConfig, audit_plan, sample_posterior};
 use numenomics_model::{Outcome, Posterior};
@@ -582,4 +582,45 @@ model gp_real_audit(y: real) {
             "expected bind-time non-negative integer rejection for y={bad_y}, got: {err}"
         );
     }
+
+    // 4. Plated Gamma-Poisson (`plate g in G { lam[g] ~ gamma(a, b); observe y[g] ~ poisson(lam[g]) }`):
+    //    exact `audit_plan` parity AND `receipt.assumed.len() == 1` with the plate-lifting note
+    //    (whereas scalar `lam` Gamma-Poisson in `wave1a_all_four_targets_pass_exact_bayes_identity_audit_plan`
+    //    remains 1-for-1 `FiberwiseProved` with `receipt.assumed.is_empty()`).
+    let plated_gp = r"
+model plated_gp_audit[G = 4](y: int[G]) {
+    a: positive ~ gamma(2.0, 1.0)
+    b: positive ~ gamma(2.0, 1.0)
+    plate g in G {
+        lam[g]: positive ~ gamma(a, b)
+        observe y[g] ~ poisson(lam[g])
+    }
+}
+";
+    let m_pgp = compile_source(plated_gp, &reg, None).unwrap();
+    let p_pgp = compile_plan(&m_pgp, CompileOptions::default()).unwrap();
+    assert_eq!(p_pgp.conjugate_eliminations.len(), 1);
+    assert_eq!(
+        p_pgp.conjugate_eliminations[0].certificate.theorem,
+        THEOREM_CONJUGATE_GAMMA_POISSON_PLATED
+    );
+    let mut bd_pgp = BoundData::default();
+    bd_pgp.ints.insert("y".to_owned(), vec![0, 3, 1, 7]);
+    let rep_pgp = audit_plan(&p_pgp, &bd_pgp).unwrap();
+    assert!(
+        rep_pgp.passed,
+        "plated Gamma-Poisson audit_plan failed: {rep_pgp:#?}"
+    );
+    assert_eq!(
+        rep_pgp.receipt.assumed.len(),
+        1,
+        "plated Gamma-Poisson receipt must record trusted plate fiberwise lifting assumption"
+    );
+    assert!(
+        rep_pgp.receipt.assumed[0]
+            .reason
+            .contains("plate fiberwise lifting"),
+        "expected plate-lifting rationale, got: {}",
+        rep_pgp.receipt.assumed[0].reason
+    );
 }

@@ -216,8 +216,15 @@ pub const KERNEL_CONJUGATE_BETA_BINOMIAL_RECONSTRUCT: &str = "conjugate.beta_bin
 pub const RULE_CONJUGATE_GAMMA_POISSON: &str = "pass4.conjugate_gamma_poisson";
 
 /// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/V010StructuralPasses.lean`
-/// (`gammaPoisson_prod_fiberwise_sound`).
+/// (`gammaPoisson_prod_fiberwise_sound`, line 826) for `k` Poisson observations of a single scalar
+/// `λ` (`plate_dim.is_none()`).
 pub const THEOREM_CONJUGATE_GAMMA_POISSON: &str = "NumenomicsPPL.gammaPoisson_prod_fiberwise_sound";
+
+/// Honest receipt theorem tag for plated Gamma–Poisson elimination (`plate_dim.is_some()`):
+/// cites scalar `NumenomicsPPL.gammaPoisson_prod_fiberwise_sound` (`pudding@7693f8fb`) together
+/// with an explicit trusted composition tag for independent-coordinate plate fiberwise lifting.
+pub const THEOREM_CONJUGATE_GAMMA_POISSON_PLATED: &str =
+    "NumenomicsPPL.gammaPoisson_prod_fiberwise_sound+trusted:plate_fiberwise_composition";
 
 /// Canonical marginal potential kernel for Pass 4 Gamma–Poisson elimination.
 pub const KERNEL_CONJUGATE_GAMMA_POISSON_MARGINAL: &str = "conjugate.gamma_poisson_marginal";
@@ -1116,11 +1123,12 @@ pub enum ConjugateFamily {
 pub enum ConjugateProofScope {
     /// Proved 1-for-1 as a `FiberwiseSoundRewrite` in `pudding@7693f8fb`
     /// (`betaBinom_plate_fiberwise_sound` for 1 Binomial obs per independent Beta coordinate, or
-    /// `gammaPoisson_prod_fiberwise_sound` for Gamma–Poisson).
+    /// `gammaPoisson_prod_fiberwise_sound` for scalar `λ` Gamma–Poisson with `plate_dim.is_none()`).
     FiberwiseProved,
     /// Backed by a verified Lean 4 theorem in `pudding@7693f8fb` plus an explicit trusted
-    /// composition step (multi-observation Binomial product-of-choose-constants aggregation, or
-    /// Dirichlet–Multinomial simplex fiberwise kernel normalization / plate lifting).
+    /// composition step (multi-observation Binomial product-of-choose-constants aggregation,
+    /// plated Gamma–Poisson independent-coordinate lifting, or Dirichlet–Multinomial simplex
+    /// fiberwise kernel normalization / plate lifting).
     AlgebraicIdentityWithTrustedComposition,
 }
 
@@ -1319,7 +1327,13 @@ impl NonGaussianConjugateWitness {
                     ConjugateProofScope::AlgebraicIdentityWithTrustedComposition
                 }
             }
-            ConjugateFamily::GammaPoisson => ConjugateProofScope::FiberwiseProved,
+            ConjugateFamily::GammaPoisson => {
+                if self.plate_dim.is_none() {
+                    ConjugateProofScope::FiberwiseProved
+                } else {
+                    ConjugateProofScope::AlgebraicIdentityWithTrustedComposition
+                }
+            }
             ConjugateFamily::DirichletMultinomial => {
                 ConjugateProofScope::AlgebraicIdentityWithTrustedComposition
             }
@@ -1338,7 +1352,13 @@ impl NonGaussianConjugateWitness {
                     THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED
                 }
             }
-            ConjugateFamily::GammaPoisson => THEOREM_CONJUGATE_GAMMA_POISSON,
+            ConjugateFamily::GammaPoisson => {
+                if self.plate_dim.is_none() {
+                    THEOREM_CONJUGATE_GAMMA_POISSON
+                } else {
+                    THEOREM_CONJUGATE_GAMMA_POISSON_PLATED
+                }
+            }
             ConjugateFamily::DirichletMultinomial => THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL,
         }
     }
@@ -1356,16 +1376,18 @@ impl NonGaussianConjugateWitness {
                 "Multi-observation/shared Beta-Binomial composes NumenomicsPPL.betaBinom_plate_fiberwise_sound with trusted product-of-choose-constants sufficient-statistic aggregation",
             ),
             (
+                ConjugateFamily::GammaPoisson,
+                ConjugateProofScope::AlgebraicIdentityWithTrustedComposition,
+            ) => Some(
+                "Plated Gamma-Poisson composes scalar NumenomicsPPL.gammaPoisson_prod_fiberwise_sound with trusted independent-coordinate plate fiberwise lifting",
+            ),
+            (
                 ConjugateFamily::DirichletMultinomial,
                 ConjugateProofScope::AlgebraicIdentityWithTrustedComposition,
             ) => Some(
                 "Dirichlet-Multinomial composes pointwise NumenomicsPPL.dirichletMultinom_logDensity_factorization with trusted simplex fiberwise kernel normalization and plate/multi-observation lifting",
             ),
-            (_, ConjugateProofScope::FiberwiseProved)
-            | (
-                ConjugateFamily::GammaPoisson,
-                ConjugateProofScope::AlgebraicIdentityWithTrustedComposition,
-            ) => None,
+            (_, ConjugateProofScope::FiberwiseProved) => None,
         }
     }
 

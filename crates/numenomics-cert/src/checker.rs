@@ -11490,8 +11490,10 @@ mod tests {
         use crate::cert::{
             ConjugateFamily, ConjugateObsAccess, ConjugateObsWitness, NonGaussianConjugateWitness,
             RULE_CONJUGATE_BETA_BINOMIAL, RULE_CONJUGATE_DIRICHLET_MULTINOMIAL,
-            THEOREM_CONJUGATE_BETA_BINOMIAL, THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED,
+            RULE_CONJUGATE_GAMMA_POISSON, THEOREM_CONJUGATE_BETA_BINOMIAL,
+            THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED,
             THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY, THEOREM_CONJUGATE_GAMMA_POISSON,
+            THEOREM_CONJUGATE_GAMMA_POISSON_PLATED,
         };
         use numenomics_model::{KernelId, Model, Size, Ty};
 
@@ -11873,7 +11875,7 @@ mod tests {
 
         // 7. Mutant: Dirichlet-Multinomial claiming raw pointwise identity without the
         //    explicit trusted simplex fiberwise composition tag -> UnknownTheorem!
-        let mut dm_w = valid_w;
+        let mut dm_w = valid_w.clone();
         dm_w.family = ConjugateFamily::DirichletMultinomial;
         assert!(matches!(
             verify_certificate(
@@ -11885,6 +11887,31 @@ mod tests {
                     RULE_CONJUGATE_DIRICHLET_MULTINOMIAL,
                     THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY,
                     dm_w
+                )
+            ),
+            Err(CertError::UnknownTheorem { .. })
+        ));
+
+        // 8. Mutant: plated Gamma-Poisson (`plate_dim.is_some()`) claiming raw scalar
+        //    `gammaPoisson_prod_fiberwise_sound` without `+trusted:plate_fiberwise_composition`
+        //    -> UnknownTheorem!
+        let mut plated_gp_w = valid_w;
+        plated_gp_w.family = ConjugateFamily::GammaPoisson;
+        assert!(plated_gp_w.plate_dim.is_some());
+        assert_eq!(
+            plated_gp_w.expected_theorem(),
+            THEOREM_CONJUGATE_GAMMA_POISSON_PLATED
+        );
+        assert!(matches!(
+            verify_certificate(
+                &pre,
+                &post,
+                &seal(
+                    &pre,
+                    &post,
+                    RULE_CONJUGATE_GAMMA_POISSON,
+                    THEOREM_CONJUGATE_GAMMA_POISSON,
+                    plated_gp_w
                 )
             ),
             Err(CertError::UnknownTheorem { .. })

@@ -29,7 +29,7 @@ pub use conjugate::{
     RULE_CONJUGATE_GAMMA_POISSON, THEOREM_CONJUGATE_BETA_BINOMIAL,
     THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED, THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL,
     THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY, THEOREM_CONJUGATE_GAMMA_POISSON,
-    eliminate_non_gaussian_conjugate,
+    THEOREM_CONJUGATE_GAMMA_POISSON_PLATED, eliminate_non_gaussian_conjugate,
 };
 pub use dense_gp::{
     DenseGpAnalysis, DenseGpCertDecline, DenseGpCertDeclineReason, DenseGpDecline,
