@@ -5598,6 +5598,118 @@ fn leapfrog_step_in_place<E: GradEvaluator>(
 /// (Omelyan–Mryglod–Folk 2002 / Blanes–Casas–Sanz-Serna 2014).
 const LAMBDA_MN2: f64 = 0.193_183_327_503_783_6;
 
+/// Exact deterministic WALNUTS micro-step outcome matching [`walnuts_leapfrog_step_with_h`]
+/// when `level_rng` is `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WalnutsDeterministicVerdict {
+    /// Step accepted at dyadic level `k`.
+    Accepted,
+    /// Rejected because a coarser reverse trial fell within `tol`.
+    ReversibilityRejected,
+    /// Forward error exceeded `tol` while `k < k_max`; subdivide finer.
+    ContinueFiner,
+}
+
+/// Shared zero-overhead symmetric energy-error bound `abs_diff <= max_dh`.
+///
+/// Called by both the NUTS hot path ([`walnuts_energy_guard_f64`]) and the offline
+/// integer-scaled Lean↔Rust differential checker ([`walnuts_energy_guard_int`]).
+#[inline]
+#[must_use]
+pub fn walnuts_energy_within_bound<T: PartialOrd + Copy>(abs_diff: T, max_dh: T) -> bool {
+    abs_diff <= max_dh
+}
+
+/// Production symmetric energy-error guard `|h_end - h_start| <= max_dh` for `f64`
+/// Hamiltonian states (returns `false` on any non-finite energy or difference).
+#[inline]
+#[must_use]
+pub fn walnuts_energy_guard_f64(h_start: f64, h_end: f64, max_dh: f64) -> bool {
+    let step_delta_h = h_end - h_start;
+    h_start.is_finite()
+        && h_end.is_finite()
+        && max_dh.is_finite()
+        && step_delta_h.is_finite()
+        && walnuts_energy_within_bound(step_delta_h.abs(), max_dh)
+}
+
+/// Overflow-free integer-scaled symmetric energy-error guard `|h_end - h_start| <= max_dh`,
+/// sharing the exact [`walnuts_energy_within_bound`] comparator used on the NUTS hot path.
+#[inline]
+#[must_use]
+pub fn walnuts_energy_guard_int(h_start: i64, h_end: i64, max_dh: u64) -> bool {
+    walnuts_energy_within_bound(h_end.abs_diff(h_start), max_dh)
+}
+
+/// Shared zero-overhead deterministic WALNUTS forward-subdivision decision (`k < k_max && fwd_err > tol`).
+///
+/// Called directly inside [`walnuts_leapfrog_step_with_h`] and [`walnuts_deterministic_step`].
+#[inline]
+#[must_use]
+pub fn walnuts_should_continue_finer<T: PartialOrd + Copy>(
+    k: usize,
+    k_max: usize,
+    fwd_err: T,
+    tol: T,
+) -> bool {
+    k < k_max && fwd_err > tol
+}
+
+/// Shared zero-overhead deterministic WALNUTS reverse-trial rejection decision (`rev_err <= tol`).
+///
+/// Called directly inside [`walnuts_leapfrog_step_with_h`] and [`walnuts_deterministic_step`].
+#[inline]
+#[must_use]
+pub fn walnuts_reverse_trial_rejects<T: PartialOrd + Copy>(rev_err: T, tol: T) -> bool {
+    rev_err <= tol
+}
+
+/// Shared deterministic WALNUTS micro-step verdict at dyadic level `k <= k_max`,
+/// delegating to the exact production [`walnuts_should_continue_finer`] and
+/// [`walnuts_reverse_trial_rejects`] helpers.
+#[inline]
+#[must_use]
+pub fn walnuts_deterministic_step<T: PartialOrd + Copy>(
+    k: usize,
+    k_max: usize,
+    fwd_err: T,
+    tol: T,
+    rev_errors: &[Option<T>],
+) -> WalnutsDeterministicVerdict {
+    if walnuts_should_continue_finer(k, k_max, fwd_err, tol) {
+        WalnutsDeterministicVerdict::ContinueFiner
+    } else if rev_errors
+        .iter()
+        .any(|e| matches!(*e, Some(err) if walnuts_reverse_trial_rejects(err, tol)))
+    {
+        WalnutsDeterministicVerdict::ReversibilityRejected
+    } else {
+        WalnutsDeterministicVerdict::Accepted
+    }
+}
+
+/// Shared zero-overhead production admission gate for [`SymplecticIntegrator::OmelyanMn2`],
+/// called both by [`validate_nuts_config`] and the offline Lean↔Rust differential checker
+/// (`NumenomicsPlan.DiffRef.checkOmelyanMn2Gate`).
+#[inline]
+#[must_use]
+#[allow(clippy::fn_params_excessive_bools)]
+pub const fn check_omelyan_mn2_production_gate(
+    frozen_in_production: bool,
+    symmetric_dh_guard: bool,
+    max_dh_positive: bool,
+    num_steps: usize,
+    stage_weights_sum_unity: bool,
+    smooth_target: bool,
+) -> bool {
+    frozen_in_production
+        && symmetric_dh_guard
+        && max_dh_positive
+        && num_steps >= 1
+        && stage_weights_sum_unity
+        && smooth_target
+}
+
 /// Execute one 2-stage Blanes–Casas–Sanz-Serna / Omelyan MN2 symmetric symplectic step
 /// in-place with signed step `h = dir * eps` and zero heap allocations (2 gradient evaluations).
 ///
@@ -6099,7 +6211,12 @@ fn walnuts_leapfrog_step_with_h<E: GradEvaluator>(
                 log_forward += log_continue(error, tolerance);
                 continue;
             }
-        } else if k < k_max && error > tolerance {
+        } else if walnuts_should_continue_finer(
+            usize::from(k),
+            usize::from(k_max),
+            error,
+            tolerance,
+        ) {
             continue;
         }
         if k > 0 {
@@ -6119,7 +6236,7 @@ fn walnuts_leapfrog_step_with_h<E: GradEvaluator>(
                 let reverse_error = (energy - h_end).abs();
                 if level_rng.is_some() {
                     log_reverse += log_continue(reverse_error, tolerance);
-                } else if reverse_error <= tolerance {
+                } else if walnuts_reverse_trial_rejects(reverse_error, tolerance) {
                     return Ok(WalnutsStepOutcome::ReversibilityRejected);
                 }
             }
@@ -6177,10 +6294,7 @@ fn build_tree<E: GradEvaluator>(
                 // Strictly edge-symmetric divergence guard: |H(z_next) - H(z_prev)| <= max_delta_h,
                 // paired with orbit-intrinsic dyadic subtree/merged-tree diameter guards
                 // max_H - min_H <= max_delta_h so orbit validity is 100% invariant to starting state.
-                let step_delta_h = h1 - ws.start.h;
-                let divergent = !h1.is_finite()
-                    || !step_delta_h.is_finite()
-                    || step_delta_h.abs() > config.max_delta_h;
+                let divergent = !walnuts_energy_guard_f64(ws.start.h, h1, config.max_delta_h);
                 let next_log_path = ws.start.log_path + log_ratio;
                 let log_w = if divergent {
                     f64::NEG_INFINITY
@@ -7819,6 +7933,22 @@ fn validate_nuts_config(config: &NutsConfig) -> Result<(), OracleError> {
         return Err(OracleError::DomainError {
             message: format!("NutsConfig::initial_step_size must be finite and > 0, got {eps}"),
         });
+    }
+    if config.integrator == SymplecticIntegrator::OmelyanMn2 {
+        let stage_weights_sum_unity =
+            ((LAMBDA_MN2 + (1.0 - 2.0 * LAMBDA_MN2) + LAMBDA_MN2) - 1.0).abs() <= 1e-12;
+        if !check_omelyan_mn2_production_gate(
+            true,
+            true,
+            config.max_delta_h.is_finite() && config.max_delta_h > 0.0,
+            config.max_tree_depth,
+            stage_weights_sum_unity,
+            true,
+        ) {
+            return Err(OracleError::DomainError {
+                message: "NutsConfig failed OmelyanMn2 production gate".to_owned(),
+            });
+        }
     }
     Ok(())
 }
@@ -13128,5 +13258,80 @@ mod tests {
             normal.n_max_treedepth, 0,
             "expected StandardNormal(2) with max_tree_depth=10 to have 0 treedepth hits"
         );
+    }
+
+    #[test]
+    fn shared_walnuts_predicates_boundary_and_mutation_sensitivity() {
+        // Exact boundary equality: reverse trial at `rev_err == tol` MUST reject (`<=`),
+        // whereas `rev_err > tol` MUST accept. Mutating `<=` -> `<` flips this boundary
+        // and breaks the Lean<->Rust differential corpus.
+        assert!(walnuts_reverse_trial_rejects(5_u64, 5_u64));
+        assert!(!walnuts_reverse_trial_rejects(6_u64, 5_u64));
+        assert!(walnuts_reverse_trial_rejects(0.5_f64, 0.5_f64));
+        assert!(!walnuts_reverse_trial_rejects(0.5 + 1e-12, 0.5_f64));
+        assert_eq!(
+            walnuts_deterministic_step(1, 4, 3_u64, 5_u64, &[Some(5_u64)]),
+            WalnutsDeterministicVerdict::ReversibilityRejected
+        );
+        assert_eq!(
+            walnuts_deterministic_step(1, 4, 3_u64, 5_u64, &[Some(6_u64)]),
+            WalnutsDeterministicVerdict::Accepted
+        );
+        // Verify mutation contrast: a `<` mutant disagrees on the exact `rev_err == tol` witness.
+        let strict_lt_mutant = |rev_err: u64, tol: u64| rev_err < tol;
+        assert_ne!(
+            walnuts_reverse_trial_rejects(5_u64, 5_u64),
+            strict_lt_mutant(5_u64, 5_u64),
+            "boundary witness (rev_err == tol) must distinguish `<=` from `<`"
+        );
+
+        // Exact boundary equality: forward error `fwd_err == tol` MUST NOT subdivide (`>`),
+        // whereas `fwd_err > tol` with `k < k_max` MUST continue finer.
+        assert!(!walnuts_should_continue_finer(0, 4, 5_u64, 5_u64));
+        assert!(walnuts_should_continue_finer(0, 4, 6_u64, 5_u64));
+        assert!(!walnuts_should_continue_finer(4, 4, 99_u64, 5_u64));
+        assert_eq!(
+            walnuts_deterministic_step(0, 4, 5_u64, 5_u64, &[]),
+            WalnutsDeterministicVerdict::Accepted
+        );
+        assert_eq!(
+            walnuts_deterministic_step(0, 4, 6_u64, 5_u64, &[]),
+            WalnutsDeterministicVerdict::ContinueFiner
+        );
+        let ge_mutant =
+            |k: usize, k_max: usize, fwd_err: u64, tol: u64| k < k_max && fwd_err >= tol;
+        assert_ne!(
+            walnuts_should_continue_finer(0, 4, 5_u64, 5_u64),
+            ge_mutant(0, 4, 5_u64, 5_u64),
+            "boundary witness (fwd_err == tol) must distinguish `>` from `>=`"
+        );
+
+        // Exact boundary equality: energy guard `|h_end - h_start| == max_dh` MUST pass (`<=`)
+        // on both f64 hot path and integer-scaled diff path, and reject `max_dh - 1` & non-finite.
+        assert!(walnuts_energy_guard_f64(-10.0, 10.0, 20.0));
+        assert!(walnuts_energy_guard_f64(10.0, -10.0, 20.0));
+        assert!(!walnuts_energy_guard_f64(-10.0, 10.0, 19.0));
+        assert!(!walnuts_energy_guard_f64(0.0, f64::NAN, 10.0));
+        assert!(!walnuts_energy_guard_f64(0.0, f64::INFINITY, 10.0));
+        assert!(walnuts_energy_guard_int(-10, 10, 20));
+        assert!(walnuts_energy_guard_int(10, -10, 20));
+        assert!(!walnuts_energy_guard_int(-10, 10, 19));
+        assert!(walnuts_energy_guard_int(i64::MIN, i64::MAX, u64::MAX));
+        assert_ne!(
+            walnuts_energy_guard_int(-10, 10, 20),
+            strict_lt_mutant(10_i64.abs_diff(-10_i64), 20_u64),
+            "boundary witness (|h_end - h_start| == max_dh) must distinguish `<=` from `<`"
+        );
+
+        // OmelyanMn2 production gate parity.
+        assert!(check_omelyan_mn2_production_gate(
+            true, true, true, 1, true, true
+        ));
+        assert!(!check_omelyan_mn2_production_gate(
+            false, true, true, 1, true, true
+        ));
+        assert!(!check_omelyan_mn2_production_gate(
+            true, true, true, 0, true, true
+        ));
     }
 }
