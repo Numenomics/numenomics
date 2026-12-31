@@ -2969,8 +2969,12 @@ impl LowRankDiagMetric {
         }
 
         if self.blocks.is_empty() && self.basis.is_empty() {
-            rng.fill_normal_f64(out);
-            simd::mul_in_place(out, sqrt_mass);
+            // Keep scalar `rng.normal_f64()` here so diagonal NUTS momentum draws stay 100%
+            // bit-exact across AVX2+FMA and portable/non-FMA CPUs (avoiding the ~3e-15 AVX2
+            // Box-Muller shift relative to `main` that perturbs chaotic funnel warmup seeds).
+            for (dst, &sm) in out.iter_mut().zip(sqrt_mass) {
+                *dst = rng.normal_f64() * sm;
+            }
             return;
         }
 

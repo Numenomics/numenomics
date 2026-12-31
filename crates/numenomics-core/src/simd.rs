@@ -2830,6 +2830,26 @@ mod tests {
                 "diag_uturn_dots_sum rev p n={n}"
             );
 
+            // weighted_norm_sq(diag, pm) matches dot(pm, diag * pm) bit-for-bit.
+            assert_eq!(
+                weighted_norm_sq(&diag, &pm).to_bits(),
+                dot(&pm, &vm).to_bits(),
+                "weighted_norm_sq n={n}"
+            );
+
+            // Scalar fallback `dot2_sum_scalar` matches `(dot_scalar(a+b, u), dot_scalar(a+b, v))`.
+            let (sdm, sdp) = dot2_sum_scalar(&a, &b, &pm, &pp);
+            assert_eq!(
+                sdm.to_bits(),
+                dot_scalar(&sum_ab, &pm).to_bits(),
+                "dot2_sum_scalar m n={n}"
+            );
+            assert_eq!(
+                sdp.to_bits(),
+                dot_scalar(&sum_ab, &pp).to_bits(),
+                "dot2_sum_scalar p n={n}"
+            );
+
             // mul_in_place matches elementwise product bit-for-bit.
             let mut dst = a.clone();
             mul_in_place(&mut dst, &diag);
