@@ -912,6 +912,8 @@ impl PartialEq for Program {
             && self.constants == other.constants
             && self.n_vals == other.n_vals
             && self.n_aux == other.n_aux
+            && self.has_select_batch == other.has_select_batch
+            && self.hoist_inv_div == other.hoist_inv_div
             && self.batches == other.batches
     }
 }
@@ -5422,5 +5424,28 @@ mod tests {
                 base_both[2] / opt_both[2]
             );
         }
+    }
+
+    #[test]
+    fn program_partial_eq_checks_has_select_batch_and_hoist_inv_div() {
+        let mut b = ProgramBuilder::new(2, Vec::new());
+        let x = b.slot(0);
+        let y = b.slot(1);
+        let out = b.bin(BinOp::Add, x, y);
+        let (p_base, _) = b.finish(&[out]);
+
+        let mut p_select = p_base.clone();
+        p_select.has_select_batch = !p_base.has_select_batch;
+        assert_ne!(
+            p_base, p_select,
+            "Program::PartialEq must distinguish `has_select_batch`"
+        );
+
+        let mut p_hoist = p_base.clone();
+        p_hoist.hoist_inv_div = !p_base.hoist_inv_div;
+        assert_ne!(
+            p_base, p_hoist,
+            "Program::PartialEq must distinguish `hoist_inv_div`"
+        );
     }
 }

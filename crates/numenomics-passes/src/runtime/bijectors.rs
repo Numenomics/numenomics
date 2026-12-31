@@ -580,11 +580,7 @@ pub(super) fn resolve_var_bijector(
         )),
         BijectorKind::OrderedExp { dim } => {
             let dim_len = resolve_dim_len_checked(&plan.model, *dim, &data.dim_sizes)?;
-            if dim_len == 0
-                || c_len == 0
-                || !c_len.is_multiple_of(dim_len)
-                || var.ty.dims.last() != Some(dim)
-            {
+            if dim_len == 0 || !c_len.is_multiple_of(dim_len) || var.ty.dims.last() != Some(dim) {
                 return Err(format!(
                     "OrderedExp `{var_name}` constrained len {c_len} incompatible with trailing dim len {dim_len}"
                 ));
@@ -596,11 +592,7 @@ pub(super) fn resolve_var_bijector(
         }
         BijectorKind::PositiveOrdered { dim } => {
             let dim_len = resolve_dim_len_checked(&plan.model, *dim, &data.dim_sizes)?;
-            if dim_len == 0
-                || c_len == 0
-                || !c_len.is_multiple_of(dim_len)
-                || var.ty.dims.last() != Some(dim)
-            {
+            if dim_len == 0 || !c_len.is_multiple_of(dim_len) || var.ty.dims.last() != Some(dim) {
                 return Err(format!(
                     "PositiveOrdered `{var_name}` constrained len {c_len} incompatible with trailing dim len {dim_len}"
                 ));
@@ -612,13 +604,9 @@ pub(super) fn resolve_var_bijector(
         }
         BijectorKind::Simplex { dim } => {
             let dim_len = resolve_dim_len_checked(&plan.model, *dim, &data.dim_sizes)?;
-            if dim_len == 0
-                || c_len == 0
-                || !c_len.is_multiple_of(dim_len)
-                || var.ty.dims.last() != Some(dim)
-            {
+            if dim_len == 0 || !c_len.is_multiple_of(dim_len) || var.ty.dims.last() != Some(dim) {
                 return Err(format!(
-                    "Simplex `{var_name}` constrained len {c_len} is not a positive multiple of trailing dim len {dim_len}"
+                    "Simplex `{var_name}` constrained len {c_len} is not a multiple of trailing dim len {dim_len}"
                 ));
             }
             Ok(VarBijector::Simplex {
@@ -631,13 +619,9 @@ pub(super) fn resolve_var_bijector(
             if dim_len == 0 && c_len == 0 && var.ty.dims.last() == Some(dim) {
                 return Ok(VarBijector::ZeroSum { rows: 0, dim: 0 });
             }
-            if dim_len == 0
-                || c_len == 0
-                || !c_len.is_multiple_of(dim_len)
-                || var.ty.dims.last() != Some(dim)
-            {
+            if dim_len == 0 || !c_len.is_multiple_of(dim_len) || var.ty.dims.last() != Some(dim) {
                 return Err(format!(
-                    "ZeroSum `{var_name}` constrained len {c_len} is not a positive multiple of trailing dim len {dim_len}"
+                    "ZeroSum `{var_name}` constrained len {c_len} is not a multiple of trailing dim len {dim_len}"
                 ));
             }
             Ok(VarBijector::ZeroSum {
@@ -650,7 +634,6 @@ pub(super) fn resolve_var_bijector(
             let mat_len = dim_len * dim_len;
             let n = var.ty.dims.len();
             if dim_len == 0
-                || c_len == 0
                 || !c_len.is_multiple_of(mat_len)
                 || n < 2
                 || var.ty.dims[n - 2] != *dim
@@ -673,7 +656,6 @@ pub(super) fn resolve_var_bijector(
             if m == 0
                 || n == 0
                 || n > m
-                || c_len == 0
                 || !c_len.is_multiple_of(mat_len)
                 || nd < 2
                 || var.ty.dims[nd - 2] != *rows
@@ -694,7 +676,6 @@ pub(super) fn resolve_var_bijector(
             let mat_len = dim_len * dim_len;
             let n = var.ty.dims.len();
             if dim_len == 0
-                || c_len == 0
                 || !c_len.is_multiple_of(mat_len)
                 || n < 2
                 || var.ty.dims[n - 2] != *dim
@@ -711,11 +692,7 @@ pub(super) fn resolve_var_bijector(
         }
         BijectorKind::UnitVector { dim } => {
             let dim_len = resolve_dim_len_checked(&plan.model, *dim, &data.dim_sizes)?;
-            if dim_len == 0
-                || c_len == 0
-                || !c_len.is_multiple_of(dim_len)
-                || var.ty.dims.last() != Some(dim)
-            {
+            if dim_len == 0 || !c_len.is_multiple_of(dim_len) || var.ty.dims.last() != Some(dim) {
                 return Err(format!(
                     "UnitVector `{var_name}` constrained len {c_len} incompatible with trailing dim len {dim_len}"
                 ));

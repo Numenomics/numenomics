@@ -1281,7 +1281,10 @@ unsafe fn diag_uturn_dots_sum_avx2(
 /// saturating Zen 3's dual FMA pipes.
 #[inline]
 pub fn gemv_row_major(a: &[f64], rows: usize, cols: usize, x: &[f64], y: &mut [f64]) {
-    assert!(a.len() >= rows * cols);
+    let required = rows
+        .checked_mul(cols)
+        .expect("gemv_row_major: rows * cols overflowed usize");
+    assert!(a.len() >= required);
     assert!(x.len() >= cols);
     assert!(y.len() >= rows);
     #[cfg(target_arch = "x86_64")]
@@ -1307,7 +1310,8 @@ pub fn gemv_row_major_accum_strided(
     y: &mut [f64],
 ) {
     assert!(stride >= cols);
-    assert!(rows == 0 || a.len() >= (rows - 1) * stride + cols);
+    let required = strided_required_len(rows, cols, stride);
+    assert!(a.len() >= required);
     assert!(x.len() >= cols);
     assert!(y.len() >= rows);
     #[cfg(target_arch = "x86_64")]
@@ -1497,13 +1501,13 @@ fn strided_required_len(rows: usize, cols: usize, stride: usize) -> usize {
     (rows - 1)
         .checked_mul(stride)
         .and_then(|off| off.checked_add(cols))
-        .expect("gemv_t_accum_strided: (rows - 1) * stride + cols overflowed usize")
+        .expect("strided GEMV: (rows - 1) * stride + cols overflowed usize")
 }
 
 #[inline]
 fn upper_tri_required_len(p: usize) -> usize {
     p.checked_mul(p)
-        .expect("upper_tri_residual_rss_grad: p * p overflowed usize")
+        .expect("square matrix kernel: n * n overflowed usize")
 }
 
 /// Accumulating transposed row-major GEMV: `y[0..cols] += sum_{r=0..rows} coeff[r] * A[r, 0..cols]`
@@ -1826,7 +1830,8 @@ unsafe fn upper_tri_residual_rss_grad_avx2<const GRAD: bool>(
 /// across 4 rows.
 #[inline]
 pub fn upper_tri_matvec(u: &[f64], n: usize, x: &[f64], y: &mut [f64]) {
-    assert!(u.len() >= n * n);
+    let required = upper_tri_required_len(n);
+    assert!(u.len() >= required);
     assert!(x.len() >= n);
     assert!(y.len() >= n);
     #[cfg(target_arch = "x86_64")]
@@ -1935,7 +1940,8 @@ unsafe fn upper_tri_matvec_avx2(u: *const f64, n: usize, x: *const f64, y: *mut 
 #[inline]
 #[must_use]
 pub fn upper_tri_matvec_norm_sq(u: &[f64], n: usize, x: &[f64]) -> f64 {
-    assert!(u.len() >= n * n);
+    let required = upper_tri_required_len(n);
+    assert!(u.len() >= required);
     assert!(x.len() >= n);
     #[cfg(target_arch = "x86_64")]
     if n >= 8 && has_avx2_fma() {
@@ -2053,7 +2059,8 @@ pub fn upper_tri_matvec3(
     y1: &mut [f64],
     y2: &mut [f64],
 ) {
-    assert!(u.len() >= n * n);
+    let required = upper_tri_required_len(n);
+    assert!(u.len() >= required);
     assert!(x0.len() >= n && x1.len() >= n && x2.len() >= n);
     assert!(y0.len() >= n && y1.len() >= n && y2.len() >= n);
     #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -2193,7 +2200,8 @@ pub fn upper_tri_matvec2(
     y0: &mut [f64],
     y1: &mut [f64],
 ) {
-    assert!(u.len() >= n * n);
+    let required = upper_tri_required_len(n);
+    assert!(u.len() >= required);
     assert!(x0.len() >= n && x1.len() >= n);
     assert!(y0.len() >= n && y1.len() >= n);
     #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -2331,7 +2339,8 @@ unsafe fn upper_tri_matvec2_avx2(
 /// Row-major lower-triangular matvec `y[i] = sum_{j=0..=i} L[i*n + j] * x[j]`.
 #[inline]
 pub fn lower_tri_matvec(l: &[f64], n: usize, x: &[f64], y: &mut [f64]) {
-    assert!(l.len() >= n * n);
+    let required = upper_tri_required_len(n);
+    assert!(l.len() >= required);
     assert!(x.len() >= n);
     assert!(y.len() >= n);
     #[cfg(target_arch = "x86_64")]
@@ -2433,7 +2442,8 @@ unsafe fn lower_tri_matvec_avx2(l: *const f64, n: usize, x: *const f64, y: *mut 
 /// Solve lower-triangular `L x = b` in place with single-dispatch AVX2+FMA.
 #[inline]
 pub fn solve_lower_in_place(l: &[f64], n: usize, b: &mut [f64]) {
-    assert!(l.len() >= n * n);
+    let required = upper_tri_required_len(n);
+    assert!(l.len() >= required);
     assert!(b.len() >= n);
     #[cfg(target_arch = "x86_64")]
     if n >= 8 && has_avx2_fma() {
@@ -2463,7 +2473,8 @@ unsafe fn solve_lower_in_place_avx2(l: *const f64, n: usize, b: *mut f64) {
 /// Solve `L^T x = b` in place using unit-stride row-oriented AVX2+FMA `axpy` updates.
 #[inline]
 pub fn solve_upper_t_in_place(l: &[f64], n: usize, b: &mut [f64]) {
-    assert!(l.len() >= n * n);
+    let required = upper_tri_required_len(n);
+    assert!(l.len() >= required);
     assert!(b.len() >= n);
     #[cfg(target_arch = "x86_64")]
     if n >= 8 && has_avx2_fma() {
@@ -2532,7 +2543,25 @@ pub fn cholesky_packed_in_place(a: &mut [f64], n: usize) -> Result<(), (usize, f
     cholesky_rows::<true>(a, n)
 }
 
-/// Offset of row `i` in packed or full row-major storage.
+/// Checked storage length for an `n x n` lower triangle (packed or full row-major).
+#[inline]
+fn cholesky_required_len<const PACKED: bool>(n: usize) -> usize {
+    let len = if PACKED {
+        // Compute `n * (n + 1) / 2` without overflowing on `n + 1` or `n * (n + 1)`
+        // (including `n == usize::MAX`).
+        if n.is_multiple_of(2) {
+            (n / 2).checked_mul(n + 1)
+        } else {
+            n.checked_mul((n / 2) + 1)
+        }
+    } else {
+        n.checked_mul(n)
+    };
+    len.expect("cholesky: matrix storage length overflowed usize")
+}
+
+/// Offset of row `i` in packed or full row-major storage (caller must have validated `n` via
+/// [`cholesky_required_len`]).
 #[inline(always)]
 #[allow(clippy::inline_always)]
 const fn cholesky_row<const PACKED: bool>(i: usize, n: usize) -> usize {
@@ -2540,7 +2569,8 @@ const fn cholesky_row<const PACKED: bool>(i: usize, n: usize) -> usize {
 }
 
 fn cholesky_rows<const PACKED: bool>(a: &mut [f64], n: usize) -> Result<(), (usize, f64)> {
-    assert!(a.len() >= cholesky_row::<PACKED>(n, n));
+    let required = cholesky_required_len::<PACKED>(n);
+    assert!(a.len() >= required);
     #[cfg(target_arch = "x86_64")]
     if n >= 8 && has_avx2_fma() {
         // SAFETY: runtime check confirmed AVX2 + FMA; `a` holds all `n` rows.
@@ -3213,6 +3243,110 @@ mod tests {
     #[should_panic(expected = "overflowed")]
     fn upper_tri_residual_rss_grad_rejects_dim_sq_overflow() {
         let _ = upper_tri_required_len(1_usize << (usize::BITS / 2));
+    }
+
+    #[test]
+    #[should_panic(expected = "overflowed")]
+    fn cholesky_in_place_rejects_dim_sq_overflow() {
+        let _ = cholesky_in_place(&mut [], 1_usize << (usize::BITS / 2));
+    }
+
+    #[test]
+    #[should_panic(expected = "overflowed")]
+    fn cholesky_packed_in_place_rejects_usize_max_overflow() {
+        let _ = cholesky_packed_in_place(&mut [], usize::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflowed")]
+    fn cholesky_packed_in_place_rejects_even_overflow() {
+        let _ = cholesky_packed_in_place(&mut [], usize::MAX - 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflowed")]
+    fn gemv_row_major_accum_strided_rejects_mul_overflow() {
+        let a = [0.0_f64; 16];
+        let x = [0.0_f64; 4];
+        let mut y = [0.0_f64; 17];
+        // On 64-bit: `stride = 1 << 60`, `(17 - 1) * (1 << 60) = 1 << 64` wraps to 0.
+        let stride = 1_usize << (usize::BITS - 4);
+        gemv_row_major_accum_strided(&a, 17, 4, stride, &x, &mut y);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflowed")]
+    fn gemv_row_major_accum_strided_rejects_add_overflow() {
+        let a = [0.0_f64; 16];
+        let x = [0.0_f64; 4];
+        let mut y = [0.0_f64; 2];
+        // `(2 - 1) * (usize::MAX - 3) + 4` wraps to 0.
+        gemv_row_major_accum_strided(&a, 2, 4, usize::MAX - 3, &x, &mut y);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflowed")]
+    fn gemv_row_major_rejects_rows_cols_overflow() {
+        let mut y = [0.0_f64; 2];
+        gemv_row_major(&[], 2, (usize::MAX / 2) + 1, &[], &mut y);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflowed")]
+    fn upper_tri_matvec_rejects_dim_sq_overflow() {
+        upper_tri_matvec(&[], 1_usize << (usize::BITS / 2), &[], &mut []);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflowed")]
+    fn upper_tri_matvec_norm_sq_rejects_dim_sq_overflow() {
+        let _ = upper_tri_matvec_norm_sq(&[], 1_usize << (usize::BITS / 2), &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflowed")]
+    fn upper_tri_matvec2_rejects_dim_sq_overflow() {
+        upper_tri_matvec2(
+            &[],
+            1_usize << (usize::BITS / 2),
+            &[],
+            &[],
+            &mut [],
+            &mut [],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "overflowed")]
+    fn upper_tri_matvec3_rejects_dim_sq_overflow() {
+        upper_tri_matvec3(
+            &[],
+            1_usize << (usize::BITS / 2),
+            &[],
+            &[],
+            &[],
+            &mut [],
+            &mut [],
+            &mut [],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "overflowed")]
+    fn lower_tri_matvec_rejects_dim_sq_overflow() {
+        lower_tri_matvec(&[], 1_usize << (usize::BITS / 2), &[], &mut []);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflowed")]
+    fn solve_lower_in_place_rejects_dim_sq_overflow() {
+        solve_lower_in_place(&[], 1_usize << (usize::BITS / 2), &mut []);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflowed")]
+    fn solve_upper_t_in_place_rejects_dim_sq_overflow() {
+        solve_upper_t_in_place(&[], 1_usize << (usize::BITS / 2), &mut []);
     }
 
     #[test]

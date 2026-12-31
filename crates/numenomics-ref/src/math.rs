@@ -104,6 +104,24 @@ pub fn lgamma(z: f64) -> f64 {
     0.5 * (2.0 * PI).ln() + (zm1 + 0.5) * t.ln() - t + x.ln()
 }
 
+/// Overflow- and cancellation-safe `ln(1 + num / den)` for `num > 0, den > 0`.
+fn log1p_ratio(num: f64, den: f64) -> f64 {
+    if num > den {
+        num.ln() - den.ln() + (den / num).ln_1p()
+    } else {
+        (num / den).ln_1p()
+    }
+}
+
+/// Overflow- and underflow-safe `-log P(Y = 0) = phi * ln(1 + mu / phi)` for `NegBinomial2`.
+fn nb2_neg_log_p0(mu: f64, phi: f64) -> f64 {
+    if mu <= 1e-16 * phi {
+        mu
+    } else {
+        phi * log1p_ratio(mu, phi)
+    }
+}
+
 /// Textbook lower-triangular Cholesky factorization `A = L L^T` for an `n × n` row-major matrix.
 ///
 /// Returns `None` if `A` is not symmetric positive definite or contains non-finite values.
@@ -530,10 +548,10 @@ fn scalar_dist_ext_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
                     Outcome::OutsideSupport
                 };
             }
-            let denom = (mu + phi).ln();
-            lgamma(x + phi) - lgamma(x + 1.0) - lgamma(phi)
-                + x * (mu.ln() - denom)
-                + phi * (phi.ln() - denom)
+            (lgamma(x + phi) - lgamma(phi))
+                - lgamma(x + 1.0)
+                - x * log1p_ratio(phi, mu)
+                - nb2_neg_log_p0(mu, phi)
         }
         DistFamily::NegBinomial2Log => {
             let (eta, phi) = (args[0], args[1]);
@@ -542,7 +560,7 @@ fn scalar_dist_ext_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
             }
             let log_phi = phi.ln();
             let denom = log_sum_exp(&[eta, log_phi]);
-            lgamma(x + phi) - lgamma(x + 1.0) - lgamma(phi)
+            (lgamma(x + phi) - lgamma(phi)) - lgamma(x + 1.0)
                 + x * (eta - denom)
                 + phi * (log_phi - denom)
         }
@@ -695,14 +713,12 @@ fn scalar_dist_ext_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
                 return Outcome::OutsideSupport;
             }
             let log_1m_theta = (-theta).ln_1p();
-            let log_p0 = -phi * (mu / phi).ln_1p();
+            let log_p0 = -nb2_neg_log_p0(mu, phi);
             if x == 0.0 {
                 log_add_exp(theta.ln(), log_1m_theta + log_p0)
             } else {
-                log_1m_theta + lgamma(x + phi)
-                    - lgamma(x + 1.0)
-                    - lgamma(phi)
-                    - x * (phi / mu).ln_1p()
+                (lgamma(x + phi) - lgamma(phi)) - lgamma(x + 1.0) + log_1m_theta
+                    - x * log1p_ratio(phi, mu)
                     + log_p0
             }
         }
@@ -732,12 +748,10 @@ fn scalar_dist_ext_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
             if x == 0.0 {
                 theta.ln()
             } else {
-                let neg_log_p0 = phi * (mu / phi).ln_1p();
+                let neg_log_p0 = nb2_neg_log_p0(mu, phi);
                 let log_1m_p0 = log1mexp_neg(neg_log_p0);
-                (-theta).ln_1p() + lgamma(x + phi)
-                    - lgamma(x + 1.0)
-                    - lgamma(phi)
-                    - x * (phi / mu).ln_1p()
+                (lgamma(x + phi) - lgamma(phi)) - lgamma(x + 1.0) + (-theta).ln_1p()
+                    - x * log1p_ratio(phi, mu)
                     - neg_log_p0
                     - log_1m_p0
             }
@@ -2916,7 +2930,7 @@ fn scalar_dist_lcdf_lccdf(
                         &[args[1], args[2]],
                         site,
                     )?;
-                    let neg_log_p0 = args[2] * (args[1] / args[2]).ln_1p();
+                    let neg_log_p0 = nb2_neg_log_p0(args[1], args[2]);
                     let lccdf = (-args[0]).ln_1p() + p_lccdf - log1mexp_neg(neg_log_p0);
                     Ok((log1mexp_neg(-lccdf), lccdf))
                 }
@@ -3399,5 +3413,68 @@ mod tests {
                 "expected rank-deficient rejection for {rank_def:?}"
             );
         }
+    }
+
+    #[test]
+    fn neg_binomial_family_overflow_safe_extreme_phi_over_mu() {
+        let site = SourceSpan::SYNTHETIC;
+        let mu = 1e-200_f64;
+        let phi = 1e200_f64;
+        let theta = 0.3_f64;
+
+        // `phi / mu = 1e400` overflows `f64::MAX`, so naive `(phi / mu).ln_1p()` yields `+inf`.
+        let Outcome::Finite(nb_lp) =
+            scalar_dist_logp(DistFamily::NegBinomial2, 1.0, &[mu, phi], site)
+        else {
+            panic!("NegBinomial2(1 | 1e-200, 1e200) must be finite");
+        };
+        let Outcome::Finite(zinb_lp) = scalar_dist_logp(
+            DistFamily::ZeroInflatedNegBinomial,
+            1.0,
+            &[theta, mu, phi],
+            site,
+        ) else {
+            panic!("ZeroInflatedNegBinomial(1 | 0.3, 1e-200, 1e200) must be finite");
+        };
+        let Outcome::Finite(hnb_lp) =
+            scalar_dist_logp(DistFamily::HurdleNegBinomial, 1.0, &[theta, mu, phi], site)
+        else {
+            panic!("HurdleNegBinomial(1 | 0.3, 1e-200, 1e200) must be finite");
+        };
+
+        let expected_ratio_log = phi.ln() - mu.ln();
+        assert!(
+            (nb_lp - (-expected_ratio_log)).abs() < 1e-11,
+            "nb_lp={nb_lp}"
+        );
+        assert!(
+            (zinb_lp - ((-theta).ln_1p() - expected_ratio_log)).abs() < 1e-11,
+            "zinb_lp={zinb_lp}"
+        );
+        // For HurdleNegBinomial with `neg_log_p0 = mu = 1e-200`, `log_1m_p0 = ln(mu) = -460.517`,
+        // so `-log1p_ratio(phi, mu) - log_1m_p0 = -(ln(phi) - ln(mu)) - ln(mu) = -ln(phi)`.
+        assert!(
+            (hnb_lp - ((-theta).ln_1p() - phi.ln())).abs() < 1e-11,
+            "hnb_lp={hnb_lp}"
+        );
+
+        // Also guard `mu + phi` overflow in `NegBinomial2` (`f64::MAX + 1e305` overflows `f64::MAX`
+        // while `lgamma(1e305)` remains finite) and equal-huge cancellation at `1e300`.
+        let Outcome::Finite(nb_big) =
+            scalar_dist_logp(DistFamily::NegBinomial2, 0.0, &[1e300, 1e300], site)
+        else {
+            panic!("NegBinomial2(0 | 1e300, 1e300) must be finite");
+        };
+        let expected_big = -1e300 * std::f64::consts::LN_2;
+        assert!(
+            (nb_big - expected_big).abs() / expected_big.abs() < 1e-14,
+            "nb_big={nb_big:e} vs {expected_big:e}"
+        );
+        let Outcome::Finite(nb_sum_ovf) =
+            scalar_dist_logp(DistFamily::NegBinomial2, 0.0, &[f64::MAX, 1e305], site)
+        else {
+            panic!("NegBinomial2(0 | f64::MAX, 1e305) must not overflow mu + phi");
+        };
+        assert!(nb_sum_ovf.is_finite(), "nb_sum_ovf={nb_sum_ovf:e}");
     }
 }

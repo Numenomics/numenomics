@@ -1209,7 +1209,7 @@ fn unconstrained_len_for_var(
             | BijectorKind::UnitVector { dim },
         ) => {
             let k = dim_sizes[dim];
-            if k == 0 || c_len == 0 || !c_len.is_multiple_of(k) || v.ty.dims.last() != Some(dim) {
+            if k == 0 || !c_len.is_multiple_of(k) || v.ty.dims.last() != Some(dim) {
                 return Err(format!(
                     "{bij:?} `{}` invalid len {c_len} for trailing dim {k}",
                     v.name
@@ -1226,7 +1226,7 @@ fn unconstrained_len_for_var(
             {
                 return Ok(0);
             }
-            if k == 0 || c_len == 0 || !c_len.is_multiple_of(k) || v.ty.dims.last() != Some(dim) {
+            if k == 0 || !c_len.is_multiple_of(k) || v.ty.dims.last() != Some(dim) {
                 return Err(format!(
                     "{bij:?} `{}` invalid len {c_len} for trailing dim {k}",
                     v.name
@@ -1239,7 +1239,6 @@ fn unconstrained_len_for_var(
             let mat_len = k * k;
             let n = v.ty.dims.len();
             if k == 0
-                || c_len == 0
                 || !c_len.is_multiple_of(mat_len)
                 || n < 2
                 || v.ty.dims[n - 2] != *dim
@@ -1260,7 +1259,6 @@ fn unconstrained_len_for_var(
             if m == 0
                 || k == 0
                 || k > m
-                || c_len == 0
                 || !c_len.is_multiple_of(mat_len)
                 || n < 2
                 || v.ty.dims[n - 2] != *rows
@@ -1278,7 +1276,6 @@ fn unconstrained_len_for_var(
             let mat_len = k * k;
             let n = v.ty.dims.len();
             if k == 0
-                || c_len == 0
                 || !c_len.is_multiple_of(mat_len)
                 || n < 2
                 || v.ty.dims[n - 2] != *dim
@@ -7030,28 +7027,42 @@ impl<'a> LowerCtx<'a> {
                 let sym_guard = if all_const {
                     Expr::c(0.0)
                 } else {
-                    self.symmetry_nan_witness(n, &a.data)?
+                    let g = self.symmetry_nan_witness(n, &a.data)?;
+                    if g.as_const().is_some_and(f64::is_nan) {
+                        return Ok(SymTensor::from_vec(
+                            out_dims,
+                            vec![n, n],
+                            vec![Expr::c(f64::NAN); n * n],
+                        ));
+                    }
+                    if g.as_const().is_none() {
+                        self.builder.bind(&g)?
+                    } else {
+                        g
+                    }
                 };
+                let has_dynamic_guard = !all_const && sym_guard.as_const().is_none();
                 let mut out = Vec::with_capacity(n * n);
                 for i in 0..n {
                     for j in 0..n {
-                        match j.cmp(&i) {
-                            std::cmp::Ordering::Less => {
-                                out.push(l_packed[packed_lower_idx(i, j)].clone());
-                            }
-                            std::cmp::Ordering::Equal => {
-                                let d = l_packed[packed_lower_idx(i, i)].clone();
-                                let v = if all_const {
-                                    d
+                        let entry = match j.cmp(&i) {
+                            std::cmp::Ordering::Less | std::cmp::Ordering::Equal => {
+                                let v = l_packed[packed_lower_idx(i, j)].clone();
+                                if has_dynamic_guard {
+                                    self.builder.bind(&(v + sym_guard.clone()))?
                                 } else {
-                                    self.builder.bind(&(d + sym_guard.clone()))?
-                                };
-                                out.push(v);
+                                    v
+                                }
                             }
                             std::cmp::Ordering::Greater => {
-                                out.push(Expr::c(0.0));
+                                if has_dynamic_guard {
+                                    sym_guard.clone()
+                                } else {
+                                    Expr::c(0.0)
+                                }
                             }
-                        }
+                        };
+                        out.push(entry);
                     }
                 }
                 Ok(SymTensor::from_vec(out_dims, vec![n, n], out))
@@ -10004,16 +10015,16 @@ impl<'a> LowerCtx<'a> {
             DistFamily::ZeroInflatedNegBinomial => {
                 let (theta, mu, phi) = (args[0].clone(), args[1].clone(), args[2].clone());
                 let log_1m_theta = self.builder.bind(&(-theta.clone()).apply(UnOp::Ln1p))?;
-                let log_p0 = self
-                    .builder
-                    .bind(&(-phi.clone() * (mu.clone() / phi.clone()).apply(UnOp::Ln1p)))?;
+                let log_p0 = self.lower_nb2_log_p0(mu.clone(), phi.clone())?;
+                let log1p_phi_over_mu = self.lower_log1p_ratio(phi.clone(), mu)?;
                 let zero_lp = theta
                     .ln()
                     .log_add_exp(log_1m_theta.clone() + log_p0.clone());
-                let pos_lp = log_1m_theta + (x.clone() + phi.clone()).apply(UnOp::Lgamma)
+                let pos_lp = ((x.clone() + phi.clone()).apply(UnOp::Lgamma)
+                    - phi.apply(UnOp::Lgamma))
                     - (x.clone() + Expr::c(1.0)).apply(UnOp::Lgamma)
-                    - phi.clone().apply(UnOp::Lgamma)
-                    - x.clone() * (phi / mu).apply(UnOp::Ln1p)
+                    + log_1m_theta
+                    - x.clone() * log1p_phi_over_mu
                     + log_p0;
                 self.cond_or(BranchCmp::Le, x, Expr::c(0.0), zero_lp, pos_lp)
             }
@@ -10030,21 +10041,35 @@ impl<'a> LowerCtx<'a> {
             DistFamily::HurdleNegBinomial => {
                 let (theta, mu, phi) = (args[0].clone(), args[1].clone(), args[2].clone());
                 let zero_lp = theta.clone().ln();
-                let log_p0 = self
-                    .builder
-                    .bind(&(-phi.clone() * (mu.clone() / phi.clone()).apply(UnOp::Ln1p)))?;
+                let log_p0 = self.lower_nb2_log_p0(mu.clone(), phi.clone())?;
+                let log1p_phi_over_mu = self.lower_log1p_ratio(phi.clone(), mu)?;
                 let log_1m_p0 = Expr::c(0.0).log_diff_exp(log_p0.clone());
-                let pos_lp = (-theta).apply(UnOp::Ln1p)
-                    + (x.clone() + phi.clone()).apply(UnOp::Lgamma)
+                let pos_lp = ((x.clone() + phi.clone()).apply(UnOp::Lgamma)
+                    - phi.apply(UnOp::Lgamma))
                     - (x.clone() + Expr::c(1.0)).apply(UnOp::Lgamma)
-                    - phi.clone().apply(UnOp::Lgamma)
-                    - x.clone() * (phi / mu).apply(UnOp::Ln1p)
+                    + (-theta).apply(UnOp::Ln1p)
+                    - x.clone() * log1p_phi_over_mu
                     + log_p0
                     - log_1m_p0;
                 self.cond_or(BranchCmp::Le, x, Expr::c(0.0), zero_lp, pos_lp)
             }
             _ => scalar_dist_expr(family, x, args, unit_u),
         }
+    }
+
+    /// Overflow-safe, cancellation-free `ln(1 + num / den)` for `num > 0, den > 0` with exact AD.
+    fn lower_log1p_ratio(&mut self, num: Expr, den: Expr) -> Result<Expr, String> {
+        let gt_branch =
+            num.clone().ln() - den.clone().ln() + (den.clone() / num.clone()).apply(UnOp::Ln1p);
+        let le_branch = (num.clone() / den.clone()).apply(UnOp::Ln1p);
+        self.cond_or(BranchCmp::Gt, num, den, gt_branch, le_branch)
+    }
+
+    /// Overflow- and underflow-safe `log P(Y = 0) = -phi * ln(1 + mu / phi)` for `NegBinomial2`.
+    fn lower_nb2_log_p0(&mut self, mu: Expr, phi: Expr) -> Result<Expr, String> {
+        let general = self.lower_log1p_ratio(mu.clone(), phi.clone())?;
+        let threshold = self.builder.bind(&(Expr::c(1e-16) * phi.clone()))?;
+        self.cond_or(BranchCmp::Le, mu.clone(), threshold, -mu, -phi * general)
     }
 
     /// Navarro-Fuss (2009) small-time / large-time series for `ln f_0(t_star | w)`
@@ -10822,7 +10847,7 @@ impl<'a> LowerCtx<'a> {
                     mu.clone(),
                     phi.clone(),
                 )?;
-                let log_p0 = -phi.clone() * (mu / phi).apply(UnOp::Ln1p);
+                let log_p0 = self.lower_nb2_log_p0(mu, phi)?;
                 let lccdf = (-theta.clone()).apply(UnOp::Ln1p) + p_lccdf
                     - Expr::c(0.0).log_diff_exp(log_p0);
                 let pos_lcdf = Expr::c(0.0).log_diff_exp(lccdf);
@@ -10977,7 +11002,7 @@ impl<'a> LowerCtx<'a> {
                     mu.clone(),
                     phi.clone(),
                 )?;
-                let log_p0 = -phi.clone() * (mu / phi).apply(UnOp::Ln1p);
+                let log_p0 = self.lower_nb2_log_p0(mu, phi)?;
                 let pos_lccdf = log_1m_theta.clone() + p_lccdf - Expr::c(0.0).log_diff_exp(log_p0);
                 self.cond_or(BranchCmp::Le, x, Expr::c(0.0), log_1m_theta, pos_lccdf)
             }
@@ -11849,9 +11874,8 @@ fn scalar_dist_expr(
             Ok(
                 (x.clone() + phi.clone()).apply(UnOp::Lgamma) - phi.clone().apply(UnOp::Lgamma)
                     + c
-                    + phi.clone() * log_phi
-                    + x.clone() * eta
-                    - (x + phi) * log_mu_plus_phi,
+                    + x * (eta - log_mu_plus_phi.clone())
+                    + phi * (log_phi - log_mu_plus_phi),
             )
         }
         DistFamily::NegBinomial2 => {

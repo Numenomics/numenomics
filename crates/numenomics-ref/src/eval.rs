@@ -783,12 +783,12 @@ impl<'a> EvalContext<'a> {
                 Support::ZeroSum(dim) => {
                     let k = self.dim_sizes[&dim];
                     if k == 0 {
-                        return Err(Outcome::OutsideSupport);
+                        continue;
                     }
                     let vals = tensor.to_f64_vec(var.span)?;
                     for chunk in vals.chunks_exact(k) {
                         let sum: f64 = chunk.iter().sum();
-                        if sum.abs() > 1e-6 {
+                        if !sum.is_finite() || sum.abs() > 1e-6 {
                             return Err(Outcome::OutsideSupport);
                         }
                     }
@@ -813,6 +813,19 @@ impl<'a> EvalContext<'a> {
                     }
                     let vals = tensor.to_f64_vec(var.span)?;
                     for chunk in vals.chunks_exact(k * k) {
+                        if chunk.iter().any(|v| !v.is_finite()) {
+                            return Err(Outcome::OutsideSupport);
+                        }
+                        for i in 0..k {
+                            for j in (i + 1)..k {
+                                let a = chunk[i * k + j];
+                                let b = chunk[j * k + i];
+                                let scale = 1.0 + a.abs().max(b.abs());
+                                if (a - b).abs() > 1e-6 * scale {
+                                    return Err(Outcome::OutsideSupport);
+                                }
+                            }
+                        }
                         if cholesky_lower(k, chunk).is_none() {
                             return Err(Outcome::OutsideSupport);
                         }
@@ -825,8 +838,15 @@ impl<'a> EvalContext<'a> {
                     }
                     let vals = tensor.to_f64_vec(var.span)?;
                     for chunk in vals.chunks_exact(k * k) {
-                        for i in 0..k {
-                            if chunk[i * k + i] <= 0.0 {
+                        for (i, row) in chunk.chunks_exact(k).enumerate() {
+                            if row.iter().any(|v| !v.is_finite())
+                                || row[i] <= 0.0
+                                || row[i + 1..].iter().any(|&v| v.abs() > 1e-6)
+                            {
+                                return Err(Outcome::OutsideSupport);
+                            }
+                            let norm_sq: f64 = row.iter().map(|v| v * v).sum();
+                            if !norm_sq.is_finite() || (norm_sq - 1.0).abs() > 1e-6 {
                                 return Err(Outcome::OutsideSupport);
                             }
                         }

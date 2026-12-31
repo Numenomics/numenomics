@@ -1147,3 +1147,162 @@ model par_near(m: real, x: real) {
         "pareto near-m lcdf={lcdf_ref}"
     );
 }
+
+#[test]
+fn cholesky_off_diagonal_read_preserves_dynamic_symmetry_guard_parity() {
+    // Regression for P1-1: reading ONLY off-diagonal `L[1, 0]` (or upper `L[0, 1]`) from
+    // `cholesky(A)` must NOT allow DCE to drop the symmetry check on non-symmetric dynamic `A`.
+    let reg = ModuleRegistry::new();
+    let src = r"
+model chol_offdiag[seq D]() {
+    A: real[D, D] ~ flat()
+    L = cholesky(A)
+    potential(A) += -0.5 * square(L[1, 0]) - 0.5 * log(2.0 * 3.141592653589793)
+}
+";
+    let model = compile_source(src, &reg, Some("chol_offdiag")).expect("compile");
+    let bound = BoundData::new().with_dim("D", 2);
+    let data = DataEnv::new().with_dim("D", 2);
+    let post = ReducedPosterior::bind(
+        compile_plan(&model, CompileOptions::default()).expect("plan"),
+        &bound,
+    )
+    .expect("bind");
+
+    // Non-symmetric dynamic `A = [[1.0, 99.0], [0.5, 1.0]]` must return OutsideSupport in BOTH.
+    let asym_q = [1.0, 99.0, 0.5, 1.0];
+    let mut ev = post.evaluator();
+    let mut g = [0.0; 4];
+    let compiled_asym = ev.value_grad(&asym_q, &mut g);
+    let ref_asym = ref_unconstrained_lp(&model, &post, &data, &asym_q);
+    assert!(
+        matches!(compiled_asym, Outcome::OutsideSupport),
+        "CompiledDensity must reject non-symmetric A when only L[1, 0] is read, got {compiled_asym:?}"
+    );
+    assert!(
+        matches!(ref_asym, Outcome::OutsideSupport),
+        "RefInterpreter must reject non-symmetric A, got {ref_asym:?}"
+    );
+
+    // Symmetric PD control `A = [[1.0, 0.5], [0.5, 1.0]]` must agree in value and gradient.
+    let sym_q = [1.0, 0.5, 0.5, 1.0];
+    let Outcome::Finite(c_lp) = ev.value_grad(&sym_q, &mut g) else {
+        panic!("CompiledDensity must accept symmetric PD A");
+    };
+    let Outcome::Finite(r_lp) = ref_unconstrained_lp(&model, &post, &data, &sym_q) else {
+        panic!("RefInterpreter must accept symmetric PD A");
+    };
+    assert!(
+        (c_lp - r_lp).abs() < 1e-12,
+        "symmetric A parity mismatch: compiled={c_lp}, ref={r_lp}"
+    );
+    // `L[1, 0] = A[1, 0] / sqrt(A[0, 0]) = 0.5`, so `d/dA[1, 0] (-0.5 * L[1,0]^2) = -0.5`,
+    // `d/dA[0, 0] = +0.5 * 0.25 = +0.125`, and `d/dA[0, 1] = d/dA[1, 1] = 0.0`.
+    assert!((g[0] - 0.125).abs() < 1e-12, "g[0]={}", g[0]);
+    assert!(g[1].abs() < 1e-12, "g[1]={}", g[1]);
+    assert!((g[2] - (-0.5)).abs() < 1e-12, "g[2]={}", g[2]);
+    assert!(g[3].abs() < 1e-12, "g[3]={}", g[3]);
+
+    // Upper-zero read `L[0, 1]` must also retain `sym_guard` on non-symmetric dynamic `A`.
+    let src_upper = r"
+model chol_upper[seq D]() {
+    A: real[D, D] ~ flat()
+    L = cholesky(A)
+    potential(A) += -0.5 * square(L[0, 1])
+}
+";
+    let m_up = compile_source(src_upper, &reg, Some("chol_upper")).expect("compile");
+    let p_up = ReducedPosterior::bind(
+        compile_plan(&m_up, CompileOptions::default()).expect("plan"),
+        &bound,
+    )
+    .expect("bind");
+    let mut ev_up = p_up.evaluator();
+    assert!(matches!(
+        ev_up.value_grad(&asym_q, &mut g),
+        Outcome::OutsideSupport
+    ));
+    assert!(matches!(
+        ref_unconstrained_lp(&m_up, &p_up, &data, &asym_q),
+        Outcome::OutsideSupport
+    ));
+}
+
+#[test]
+fn neg_binomial_zinb_hnb_extreme_phi_over_mu_compiled_ref_parity() {
+    // Regression for P2-3: `phi = 1e200, mu = 1e-200` overflows `phi / mu > f64::MAX`.
+    // Verify CompiledDensity and RefInterpreter both return matching finite log-densities.
+    let reg = ModuleRegistry::new();
+    let models = [
+        (
+            "nb2_extreme",
+            r"
+model nb2_extreme(y: real, mu_in: real, phi_in: real) {
+    mu: positive ~ flat()
+    phi: positive ~ flat()
+    observe y ~ neg_binomial_2(mu, phi)
+    potential(mu, phi) += 0.0 * (mu_in + phi_in)
+}
+",
+        ),
+        (
+            "zinb_extreme",
+            r"
+model zinb_extreme(y: real, mu_in: real, phi_in: real) {
+    mu: positive ~ flat()
+    phi: positive ~ flat()
+    observe y ~ zero_inflated_neg_binomial(0.3, mu, phi)
+    potential(mu, phi) += 0.0 * (mu_in + phi_in)
+}
+",
+        ),
+        (
+            "hnb_extreme",
+            r"
+model hnb_extreme(y: real, mu_in: real, phi_in: real) {
+    mu: positive ~ flat()
+    phi: positive ~ flat()
+    observe y ~ hurdle_neg_binomial(0.3, mu, phi)
+    potential(mu, phi) += 0.0 * (mu_in + phi_in)
+}
+",
+        ),
+    ];
+
+    let mu = 1e-200_f64;
+    let phi = 1e200_f64;
+    let q = [mu.ln(), phi.ln()];
+    let bound = BoundData::new()
+        .with_reals("y", vec![1.0])
+        .with_reals("mu_in", vec![mu])
+        .with_reals("phi_in", vec![phi]);
+    let data = DataEnv::new()
+        .with_real("y", 1.0)
+        .with_real("mu_in", mu)
+        .with_real("phi_in", phi);
+
+    for (name, src) in models {
+        let m = compile_source(src, &reg, Some(name)).expect("compile");
+        let p = ReducedPosterior::bind(
+            compile_plan(&m, CompileOptions::default()).expect("plan"),
+            &bound,
+        )
+        .expect("bind");
+        let mut ev = p.evaluator();
+        let mut g = [0.0; 2];
+        let Outcome::Finite(c_lp) = ev.value_grad(&q, &mut g) else {
+            panic!("{name}: CompiledDensity must be finite at phi=1e200, mu=1e-200");
+        };
+        let Outcome::Finite(r_lp) = ref_unconstrained_lp(&m, &p, &data, &q) else {
+            panic!("{name}: RefInterpreter must be finite at phi=1e200, mu=1e-200");
+        };
+        assert!(
+            (c_lp - r_lp).abs() <= 1e-9 * (1.0 + r_lp.abs()),
+            "{name}: compiled={c_lp} vs ref={r_lp}"
+        );
+        assert!(
+            g.iter().all(|v| v.is_finite()),
+            "{name}: gradients must remain finite at phi=1e200, mu=1e-200, got {g:?}"
+        );
+    }
+}

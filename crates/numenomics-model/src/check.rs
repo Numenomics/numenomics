@@ -376,11 +376,13 @@ impl<'a> Checker<'a> {
                         span,
                         format!("support for `{var_name}` references unknown dim {d:?}"),
                     );
-                } else if !var_dims.contains(&d) {
+                } else if var_dims.last() != Some(&d) {
                     self.err(
                         CheckErrorKind::DimMismatch,
                         span,
-                        format!("support dim {d:?} must appear in `{var_name}` dims {var_dims:?}"),
+                        format!(
+                            "support {support:?} for `{var_name}` requires trailing dim {d:?}, got {var_dims:?}"
+                        ),
                     );
                 }
             }
@@ -391,12 +393,15 @@ impl<'a> Checker<'a> {
                         span,
                         format!("matrix support for `{var_name}` references unknown dim {d:?}"),
                     );
-                } else if var_dims.iter().filter(|&&x| x == d).count() < 2 {
+                } else if var_dims.len() < 2
+                    || var_dims[var_dims.len() - 2] != d
+                    || var_dims[var_dims.len() - 1] != d
+                {
                     self.err(
                         CheckErrorKind::DimMismatch,
                         span,
                         format!(
-                            "matrix support {support:?} for `{var_name}` requires dim {d:?} twice"
+                            "matrix support {support:?} for `{var_name}` requires trailing dims [{d:?}, {d:?}], got {var_dims:?}"
                         ),
                     );
                 }
@@ -5150,5 +5155,73 @@ mod tests {
             SourceSpan::SYNTHETIC,
         );
         check_model(&m).expect("valid Bool logical/equality ops and select bridge must pass");
+    }
+
+    #[test]
+    fn check_support_rejects_non_trailing_structured_dims_and_accepts_trailing() {
+        type SupportCtor = fn(DimId) -> Support;
+        type DimsCtor = fn(DimId, DimId) -> Vec<DimId>;
+        let s = SourceSpan::SYNTHETIC;
+        let build = |name: &str, dims_fn: DimsCtor, make_support: SupportCtor| {
+            let mut m = Model::new(name, None, s);
+            let k = m.add_dim("K", Size::Static(3), DimKind::Set, s);
+            let g = m.add_dim("G", Size::Static(2), DimKind::Set, s);
+            m.add_var(
+                "x",
+                VarKind::Param,
+                Ty {
+                    dtype: Dtype::Real,
+                    dims: dims_fn(k, g),
+                    support: make_support(k),
+                    stage: Stage::Param,
+                },
+                None,
+                s,
+            );
+            m
+        };
+
+        // 1D structured supports: `[K, G]` (non-trailing `K`) must fail; `[G, K]` must pass.
+        let vec_cases: &[(&str, SupportCtor)] = &[
+            ("zero_sum", Support::ZeroSum),
+            ("simplex", Support::Simplex),
+            ("ordered", Support::Ordered),
+            ("positive_ordered", Support::PositiveOrdered),
+            ("unit_vector", Support::UnitVector),
+        ];
+        for &(label, make_support) in vec_cases {
+            let bad = build(&format!("bad_{label}"), |k, g| vec![k, g], make_support);
+            let errs = check_model(&bad)
+                .expect_err(&format!("{label} with non-trailing [K, G] must fail"));
+            assert!(
+                errs.iter().any(|e| e.kind == CheckErrorKind::DimMismatch),
+                "{label} non-trailing: expected DimMismatch, got {errs:?}"
+            );
+            let good = build(&format!("good_{label}"), |k, g| vec![g, k], make_support);
+            check_model(&good)
+                .unwrap_or_else(|e| panic!("{label} with trailing [G, K] must pass, got {e:?}"));
+        }
+
+        // 2D matrix structured supports (`CholCorr`, `Spd`):
+        // `[K, K, G]` and `[K, G, K]` must fail; `[G, K, K]` must pass.
+        let mat_cases: &[(&str, SupportCtor)] =
+            &[("chol_corr", Support::CholCorr), ("spd", Support::Spd)];
+        for &(label, make_support) in mat_cases {
+            for (tag, dims_fn) in [
+                ("K_K_G", (|k, g| vec![k, k, g]) as DimsCtor),
+                ("K_G_K", (|k, g| vec![k, g, k]) as DimsCtor),
+            ] {
+                let bad = build(&format!("bad_{label}_{tag}"), dims_fn, make_support);
+                let errs = check_model(&bad)
+                    .expect_err(&format!("{label} with non-trailing {tag} must fail"));
+                assert!(
+                    errs.iter().any(|e| e.kind == CheckErrorKind::DimMismatch),
+                    "{label} {tag}: expected DimMismatch, got {errs:?}"
+                );
+            }
+            let good = build(&format!("good_{label}"), |k, g| vec![g, k, k], make_support);
+            check_model(&good)
+                .unwrap_or_else(|e| panic!("{label} with trailing [G, K, K] must pass, got {e:?}"));
+        }
     }
 }
