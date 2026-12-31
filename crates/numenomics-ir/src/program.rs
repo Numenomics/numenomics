@@ -3432,16 +3432,15 @@ impl ProgramBuilder {
         (program, id_map.iter().map(old_position).collect())
     }
 
-    /// Hoist loop-invariant reciprocals (`a / c -> a * (1 / c)`) when `c` is statically proven
-    /// normal, nonzero, and safely reciprocal-squareable:
-    /// - Compile-time constant `c` with `c.is_normal() && (1.0 / c).is_normal()` -> `a * (1.0 / c)`
-    /// - Dynamic node `c` dividing `>= 2` reachable `Div(_, c)` sites whose interval `self.range(c)`
-    ///   lies strictly inside `[1e-140, 1e140]` or `[-1e140, -1e-140]` -> one hoisted `Recip(c)`
-    ///   followed by `a * inv_c` (guaranteeing exact forward & reverse AD with zero overflow/underflow).
+    /// Hoist compile-time constant reciprocals (`a / c -> a * (1 / c)`) when `|c| >= 1.0` and
+    /// both `c` and `1.0 / c` are normal finite floats:
+    /// - Because `c` is constant, zero adjoint or HVP flows into `1 / c` (completely immune to
+    ///   shared-`inv` reverse-AD sum overflow and `2 * inv^3` HVP overflow).
+    /// - Because `|1 / c| <= 1.0`, `a * (1 / c)` can never overflow a finite `a`.
     ///
-    /// Dynamic divisors with unbounded/unproven range (which might take `0.0`, subnormal `1e-310`,
-    /// `1e308`, `±Inf`, or `NaN` at runtime) stay `BinOp::Div` and use the runtime-guarded
-    /// `c.is_normal() && inv_c.is_normal()` reciprocal fast path in `Program::forward`/`reverse`.
+    /// Constant divisors with `|c| < 1.0` and all dynamic loop-invariant divisors stay `BinOp::Div`
+    /// and are accelerated by the runtime-guarded overflow-safe reciprocal fast path in
+    /// `Program::forward`/`reverse` and `plate_batch.rs`.
     fn hoist_inv_div_pass(&mut self, roots: &[u32]) -> HashMap<u32, u32> {
         let n = self.tape.nodes.len();
         if !self
@@ -3488,52 +3487,11 @@ impl ProgramBuilder {
         for (denom, uses) in by_denom {
             if let Some(c) = self.as_const(denom) {
                 let inv_c = 1.0 / c;
-                if c.is_normal() && inv_c.is_normal() {
-                    let is_pow2 = (c.to_bits() & ((1_u64 << 52) - 1)) == 0;
-                    let safe_all = is_pow2 || c.abs() >= 1.0;
-                    let max_num = 1e300 / inv_c.abs();
-                    let eligible: Vec<(u32, u32)> = uses
-                        .into_iter()
-                        .filter(|&(_, num)| {
-                            if safe_all {
-                                return true;
-                            }
-                            let (nlo, nhi) = self.range(num);
-                            nlo.is_finite()
-                                && nhi.is_finite()
-                                && nlo.abs().max(nhi.abs()) <= max_num
-                        })
-                        .collect();
-                    if !eligible.is_empty() {
-                        let inv_node = self.constant(inv_c);
-                        for (div_id, num) in eligible {
-                            let mul = self.bin(BinOp::Mul, num, inv_node);
-                            replaced.insert(div_id, mul);
-                        }
-                    }
-                }
-            } else if uses.len() >= 2 {
-                let (lo, hi) = self.range(denom);
-                // Keep `|inv|^3 <= 1e285 << f64::MAX` so exact HVP (`2 * inv^3`) never overflows.
-                let safely_bounded = (lo >= 1e-95 && hi <= 1e95) || (hi <= -1e-95 && lo >= -1e95);
-                if safely_bounded {
-                    let inv_le_one = lo >= 1.0 || hi <= -1.0;
-                    let eligible: Vec<(u32, u32)> = uses
-                        .into_iter()
-                        .filter(|&(_, num)| {
-                            if inv_le_one {
-                                return true;
-                            }
-                            let (nlo, nhi) = self.range(num);
-                            nlo.is_finite() && nhi.is_finite() && nlo.abs().max(nhi.abs()) <= 1e200
-                        })
-                        .collect();
-                    if eligible.len() >= 2 {
-                        let inv_node = self.un(UnOp::Recip, denom);
-                        for (div_id, num) in eligible {
-                            let mul = self.bin(BinOp::Mul, num, inv_node);
-                            replaced.insert(div_id, mul);
-                        }
+                if c.abs() >= 1.0 && c.is_normal() && inv_c.is_normal() {
+                    let inv_node = self.constant(inv_c);
+                    for (div_id, num) in uses {
+                        let mul = self.bin(BinOp::Mul, num, inv_node);
+                        replaced.insert(div_id, mul);
                     }
                 }
             }
@@ -5108,18 +5066,14 @@ mod tests {
             }
         }
 
-        // 2. Bounded dynamic divisor `d = 1.0 + sigmoid(slot(0))` in `[1.0, 2.0]` across mixed
-        //    topological depths MUST be statically hoisted into one `Recip(d)` + `Mul`s with
-        //    exact forward & reverse AD parity (< 1e-13).
-        let mut b2_on = ProgramBuilder::new(n + 1, Vec::new());
-        let s0 = b2_on.slot(0);
-        let one = b2_on.constant(1.0);
-        let sig = b2_on.un(UnOp::Sigmoid, s0);
-        let denom = b2_on.bin(BinOp::Add, one, sig);
+        // 2. Compile-time constant divisor `c = 2.5` (`|c| >= 1.0`) MUST be statically hoisted
+        //    into `Mul(_, 1 / c)` with exact forward & reverse AD parity (< 1e-13).
+        let mut b2_on = ProgramBuilder::new(n, Vec::new());
+        let denom = b2_on.constant(2.5);
         let mut r2 = Vec::with_capacity(n);
-        let mut acc = b2_on.slot(1);
+        let mut acc = b2_on.slot(0);
         for i in 0..n {
-            let xi = b2_on.slot(1 + i);
+            let xi = b2_on.slot(i);
             let num = if i % 2 == 0 {
                 xi
             } else {
@@ -5141,18 +5095,55 @@ mod tests {
                 .batches
                 .iter()
                 .any(|bt| matches!(bt.op, Op::Bin(BinOp::Div, _, _))),
-            "bounded divisor [1, 2] should hoist all Div batches into Recip + Mul"
+            "constant divisor |c| >= 1.0 should hoist all Div batches into Mul"
         );
-        let mut x2 = vec![0.42];
-        x2.extend_from_slice(&base_xs);
-        let (_, v2_on, g2_on) = run_program(p2_on, &r2, &x2);
-        let (_, v2_off, g2_off) = run_program(p2_off, &r2, &x2);
+        let (_, v2_on, g2_on) = run_program(p2_on, &r2, &base_xs);
+        let (_, v2_off, g2_off) = run_program(p2_off, &r2, &base_xs);
         for i in 0..n {
             assert!((v2_on[i] - v2_off[i]).abs() <= 1e-13 * v2_off[i].abs().max(1.0));
         }
-        for j in 0..=n {
+        for j in 0..n {
             assert!((g2_on[j] - g2_off[j]).abs() <= 1e-13 * g2_off[j].abs().max(1.0));
         }
+
+        // 3. Astra R2 regression (P1 #3): shared-`inv` reverse-AD sum overflow on dynamic `d`:
+        //    `d = clamp(c, 1.0, 3.0)`, `f = x / d + y / d` at `(2.0, 1e308, 1e308)` MUST keep
+        //    `BinOp::Div` and yield exact finite `df/dc = -5e307`, NOT `-inf`.
+        let mut b3_on = ProgramBuilder::new(3, Vec::new());
+        let sc3 = b3_on.slot(0);
+        let sx3 = b3_on.slot(1);
+        let sy3 = b3_on.slot(2);
+        let c1 = b3_on.constant(1.0);
+        let c3 = b3_on.constant(3.0);
+        let cl_lo = b3_on.bin(BinOp::Max, sc3, c1);
+        let d3 = b3_on.bin(BinOp::Min, cl_lo, c3);
+        let q1 = b3_on.bin(BinOp::Div, sx3, d3);
+        let q2 = b3_on.bin(BinOp::Div, sy3, d3);
+        let f3 = b3_on.bin(BinOp::Add, q1, q2);
+        let mut b3_off = b3_on.clone();
+        b3_off.set_opt_flags(ProgramOptFlags {
+            hoist_inv_div: false,
+            ..ProgramOptFlags::default()
+        });
+        let p3_on = b3_on.finish(&[f3]);
+        let p3_off = b3_off.finish(&[f3]);
+        let x3 = [2.0, 1e308, 1e308];
+        let (_, v3_on, g3_on) = run_program(p3_on, &[f3], &x3);
+        let (_, v3_off, g3_off) = run_program(p3_off, &[f3], &x3);
+        assert!((v3_on[0] - v3_off[0]).abs() <= 1e-13 * v3_off[0].abs());
+        let expected_dc3 = -5e307_f64;
+        assert!(
+            g3_on[0].is_finite(),
+            "dynamic d in [1, 3] denominator grad must not overflow via shared inv, got {}",
+            g3_on[0]
+        );
+        assert!(
+            (g3_on[0] - expected_dc3).abs() <= 1e-12 * expected_dc3.abs(),
+            "dc3 got {:e}, expected {:e} (off={:e})",
+            g3_on[0],
+            expected_dc3,
+            g3_off[0]
+        );
     }
 
     #[test]
