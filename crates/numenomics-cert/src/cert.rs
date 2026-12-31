@@ -222,6 +222,76 @@ pub const KERNEL_KRONECKER_GP_MARGINAL: &str = "kronecker_gp.marginal";
 /// Canonical spectral conditional reconstruction kernel for Pass 4 separable Kronecker 2D GP.
 pub const KERNEL_KRONECKER_GP_RECONSTRUCT: &str = "kronecker_gp.reconstruct";
 
+/// Canonical rule identifier for Pass 4 exact Beta–Binomial conjugate marginalization
+/// (`pudding@7693f8fb`: `NumenomicsPPL/V010StructuralPasses.lean` Section 1.1).
+pub const RULE_CONJUGATE_BETA_BINOMIAL: &str = "pass4.conjugate_beta_binomial";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/V010StructuralPasses.lean`
+/// (`betaBinom_plate_fiberwise_sound`, line 487) for strictly one Binomial observation per
+/// independent Beta coordinate.
+pub const THEOREM_CONJUGATE_BETA_BINOMIAL: &str = "NumenomicsPPL.betaBinom_plate_fiberwise_sound";
+
+/// Honest receipt theorem tag for multi-observation / shared / indexed Beta–Binomial elimination:
+/// cites `NumenomicsPPL.betaBinom_plate_fiberwise_sound` (`pudding@7693f8fb`) together with an
+/// explicit trusted composition tag for the product-of-choose-constants sufficient-statistic
+/// aggregation across multiple Binomial observations sharing a Beta coordinate.
+pub const THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED: &str =
+    "NumenomicsPPL.betaBinom_plate_fiberwise_sound+trusted:binomial_product_aggregation";
+
+/// Canonical marginal potential kernel for Pass 4 Beta–Binomial elimination.
+pub const KERNEL_CONJUGATE_BETA_BINOMIAL_MARGINAL: &str = "conjugate.beta_binomial_marginal";
+
+/// Canonical reconstruction kernel for Pass 4 Beta–Binomial conditional redraw
+/// `p[g] | θ, y ~ Beta(α_g(θ) + ∑ y, β_g(θ) + ∑ (n - y))`.
+pub const KERNEL_CONJUGATE_BETA_BINOMIAL_RECONSTRUCT: &str = "conjugate.beta_binomial_reconstruct";
+
+/// Canonical rule identifier for Pass 4 exact Gamma–Poisson (`NegBin`) conjugate marginalization
+/// (`pudding@7693f8fb`: `NumenomicsPPL/V010StructuralPasses.lean` Section 1.2).
+pub const RULE_CONJUGATE_GAMMA_POISSON: &str = "pass4.conjugate_gamma_poisson";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/V010StructuralPasses.lean`
+/// (`gammaPoisson_prod_fiberwise_sound`, line 826) for `k` Poisson observations of a single scalar
+/// `λ` (`plate_dim.is_none()`).
+pub const THEOREM_CONJUGATE_GAMMA_POISSON: &str = "NumenomicsPPL.gammaPoisson_prod_fiberwise_sound";
+
+/// Honest receipt theorem tag for plated Gamma–Poisson elimination (`plate_dim.is_some()`):
+/// cites scalar `NumenomicsPPL.gammaPoisson_prod_fiberwise_sound` (`pudding@7693f8fb`) together
+/// with an explicit trusted composition tag for independent-coordinate plate fiberwise lifting.
+pub const THEOREM_CONJUGATE_GAMMA_POISSON_PLATED: &str =
+    "NumenomicsPPL.gammaPoisson_prod_fiberwise_sound+trusted:plate_fiberwise_composition";
+
+/// Canonical marginal potential kernel for Pass 4 Gamma–Poisson elimination.
+pub const KERNEL_CONJUGATE_GAMMA_POISSON_MARGINAL: &str = "conjugate.gamma_poisson_marginal";
+
+/// Canonical reconstruction kernel for Pass 4 Gamma–Poisson conditional redraw
+/// `λ[g] | θ, y ~ Gamma(α_g(θ) + ∑ y_i, β_g(θ) + ∑ e_i)`.
+pub const KERNEL_CONJUGATE_GAMMA_POISSON_RECONSTRUCT: &str = "conjugate.gamma_poisson_reconstruct";
+
+/// Canonical rule identifier for Pass 4 exact Dirichlet–Multinomial conjugate marginalization
+/// (`pudding@7693f8fb`: `NumenomicsPPL/V010StructuralPasses.lean` Section 1.3).
+pub const RULE_CONJUGATE_DIRICHLET_MULTINOMIAL: &str = "pass4.conjugate_dirichlet_multinomial";
+
+/// Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/V010StructuralPasses.lean`
+/// (`dirichletMultinom_logDensity_factorization`, line 1022) for the pointwise log-density
+/// factorization identity.
+pub const THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY: &str =
+    "NumenomicsPPL.dirichletMultinom_logDensity_factorization";
+
+/// Honest receipt theorem tag for Pass 4 Dirichlet–Multinomial elimination: cites the verified
+/// Lean 4 pointwise log-density identity `NumenomicsPPL.dirichletMultinom_logDensity_factorization`
+/// (`pudding@7693f8fb`) together with an explicit trusted composition tag for simplex fiberwise
+/// kernel normalization and multi-observation/plate lifting.
+pub const THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL: &str = "NumenomicsPPL.dirichletMultinom_logDensity_factorization+trusted:simplex_fiberwise_composition";
+
+/// Canonical marginal potential kernel for Pass 4 Dirichlet–Multinomial elimination.
+pub const KERNEL_CONJUGATE_DIRICHLET_MULTINOMIAL_MARGINAL: &str =
+    "conjugate.dirichlet_multinomial_marginal";
+
+/// Canonical reconstruction kernel for Pass 4 Dirichlet–Multinomial conditional redraw
+/// `p[g] | θ, y ~ Dirichlet(α_g(θ) + ∑ y)`.
+pub const KERNEL_CONJUGATE_DIRICHLET_MULTINOMIAL_RECONSTRUCT: &str =
+    "conjugate.dirichlet_multinomial_reconstruct";
+
 /// How observed data indexes into an eliminated Gaussian plate variable `alpha[plate_dim]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ObsIndexSpec {
@@ -814,6 +884,17 @@ pub struct DynamicBlockMarkovPrior {
     pub step_coef: Option<ExprId>,
     /// When `true`, the lag-1 term enters with a minus sign (`-(step_coef) * x[t - 1]`).
     pub negate_coef: bool,
+    /// Optional distinct initial standard deviation at `t == 0` (when `None`, `prior_sd` is used
+    /// at both `t == 0` and `t >= 1`).
+    #[serde(default)]
+    pub init_sd: Option<ExprId>,
+    /// Optional separate unplated `t == 0` prior factor (e.g. `x[0] ~ normal(mu0, sd0)` or
+    /// `potential += normal_lpdf(x[0], mu0, sd0)`) paired with a plated `t > 0` transition factor.
+    #[serde(default)]
+    pub init_factor_id: Option<FactorId>,
+    /// Optional zero-valued `PotentialRole::FlatPrior { target }` marker emitted by `x ~ flat()`.
+    #[serde(default)]
+    pub flat_prior_factor_id: Option<FactorId>,
 }
 
 impl DynamicBlockMarkovPrior {
@@ -834,6 +915,27 @@ impl DynamicBlockMarkovPrior {
             }
         }
         enc.write_tag(u8::from(self.negate_coef));
+        match self.init_sd {
+            None => enc.write_tag(0),
+            Some(e) => {
+                enc.write_tag(1);
+                enc.write_u32(e.0);
+            }
+        }
+        match self.init_factor_id {
+            None => enc.write_tag(0),
+            Some(f) => {
+                enc.write_tag(1);
+                enc.write_u32(f.0);
+            }
+        }
+        match self.flat_prior_factor_id {
+            None => enc.write_tag(0),
+            Some(f) => {
+                enc.write_tag(1);
+                enc.write_u32(f.0);
+            }
+        }
     }
 }
 
@@ -1266,6 +1368,318 @@ const fn gp_kernel_tag(k: numenomics_model::GpKernel) -> u8 {
     }
 }
 
+/// Non-Gaussian conjugate pair family certified by `NumenomicsPPL.V010StructuralPasses`
+/// (`pudding@7693f8fb`, Section 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConjugateFamily {
+    /// `p ~ Beta(α, β)`, `y ~ Binomial(n, p)` → exact `BetaBinomial` marginal + `Beta` redraw.
+    BetaBinomial,
+    /// `λ ~ Gamma(α, β)`, `y_i ~ Poisson(e_i * λ)` → exact `NegBin` marginal + `Gamma` redraw.
+    GammaPoisson,
+    /// `p ~ Dirichlet(α)`, `y ~ Multinomial(p)` → exact `DirichletMultinomial` marginal + `Dirichlet` redraw.
+    DirichletMultinomial,
+}
+
+/// Proof-receipt scope distinguishing 1-for-1 Lean-proved fiberwise soundness from a verified
+/// Lean 4 algebraic identity composed with an explicit trusted aggregation/lifting step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConjugateProofScope {
+    /// Proved 1-for-1 as a `FiberwiseSoundRewrite` in `pudding@7693f8fb`
+    /// (`betaBinom_plate_fiberwise_sound` for 1 Binomial obs per independent Beta coordinate, or
+    /// `gammaPoisson_prod_fiberwise_sound` for scalar `λ` Gamma–Poisson with `plate_dim.is_none()`).
+    FiberwiseProved,
+    /// Backed by a verified Lean 4 theorem in `pudding@7693f8fb` plus an explicit trusted
+    /// composition step (multi-observation Binomial product-of-choose-constants aggregation,
+    /// plated Gamma–Poisson independent-coordinate lifting, or Dirichlet–Multinomial simplex
+    /// fiberwise kernel normalization / plate lifting).
+    AlgebraicIdentityWithTrustedComposition,
+}
+
+impl ConjugateFamily {
+    /// Canonical Pass 4 rule ID for this conjugate family.
+    #[must_use]
+    pub const fn rule_id(self) -> &'static str {
+        match self {
+            Self::BetaBinomial => RULE_CONJUGATE_BETA_BINOMIAL,
+            Self::GammaPoisson => RULE_CONJUGATE_GAMMA_POISSON,
+            Self::DirichletMultinomial => RULE_CONJUGATE_DIRICHLET_MULTINOMIAL,
+        }
+    }
+
+    /// Underlying Lean 4 theorem name in `pudding@7693f8fb` (`V010StructuralPasses.lean`).
+    ///
+    /// Callers sealing or verifying a certificate MUST use
+    /// [`NonGaussianConjugateWitness::expected_theorem`] rather than this base name so that
+    /// multi-observation Beta–Binomial and Dirichlet–Multinomial receipts include their explicit
+    /// trusted composition scope tag.
+    #[must_use]
+    pub const fn lean_base_theorem(self) -> &'static str {
+        match self {
+            Self::BetaBinomial => THEOREM_CONJUGATE_BETA_BINOMIAL,
+            Self::GammaPoisson => THEOREM_CONJUGATE_GAMMA_POISSON,
+            Self::DirichletMultinomial => THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY,
+        }
+    }
+
+    /// Canonical marginal potential kernel name.
+    #[must_use]
+    pub const fn marginal_kernel(self) -> &'static str {
+        match self {
+            Self::BetaBinomial => KERNEL_CONJUGATE_BETA_BINOMIAL_MARGINAL,
+            Self::GammaPoisson => KERNEL_CONJUGATE_GAMMA_POISSON_MARGINAL,
+            Self::DirichletMultinomial => KERNEL_CONJUGATE_DIRICHLET_MULTINOMIAL_MARGINAL,
+        }
+    }
+
+    /// Canonical conditional reconstruction kernel name.
+    #[must_use]
+    pub const fn reconstruct_kernel(self) -> &'static str {
+        match self {
+            Self::BetaBinomial => KERNEL_CONJUGATE_BETA_BINOMIAL_RECONSTRUCT,
+            Self::GammaPoisson => KERNEL_CONJUGATE_GAMMA_POISSON_RECONSTRUCT,
+            Self::DirichletMultinomial => KERNEL_CONJUGATE_DIRICHLET_MULTINOMIAL_RECONSTRUCT,
+        }
+    }
+
+    /// Posterior conditional distribution family for fiberwise redraw.
+    #[must_use]
+    pub const fn posterior_dist(self) -> DistFamily {
+        match self {
+            Self::BetaBinomial => DistFamily::Beta,
+            Self::GammaPoisson => DistFamily::Gamma,
+            Self::DirichletMultinomial => DistFamily::Dirichlet,
+        }
+    }
+
+    pub(crate) fn encode_canonical(self, enc: &mut CanonicalEncoder) {
+        match self {
+            Self::BetaBinomial => enc.write_tag(0),
+            Self::GammaPoisson => enc.write_tag(1),
+            Self::DirichletMultinomial => enc.write_tag(2),
+        }
+    }
+}
+
+/// How an observed conjugate likelihood factor indexes into the eliminated latent variable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConjugateObsAccess {
+    /// Unplated latent accessed directly (`p` or `λ`), under either a single unplated observation
+    /// (`obs_dim: None`) or a plated observation (`obs_dim: Some(d)`) whose items all share the
+    /// single latent (e.g. `k`-observation `gammaPoisson_prod_fiberwise_sound`).
+    Shared {
+        /// Optional observation plate dimension.
+        obs_dim: Option<DimId>,
+    },
+    /// Direct 1-to-1 plated access `p[g]` on the latent variable's own `plate_dim`.
+    DirectPlate,
+    /// Hierarchical many-to-one access `p[index_map[i]]` via a validated `Index(plate_dim)[obs_dim]`
+    /// `Stage::Data` variable.
+    IndexedMap {
+        /// Observation plate dimension.
+        obs_dim: DimId,
+        /// Validated `Index(plate_dim)[obs_dim]` data variable.
+        index_map_var: VarId,
+    },
+}
+
+impl ConjugateObsAccess {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        match *self {
+            Self::Shared { obs_dim } => {
+                enc.write_tag(0);
+                match obs_dim {
+                    None => enc.write_tag(0),
+                    Some(d) => {
+                        enc.write_tag(1);
+                        enc.write_u32(d.0);
+                    }
+                }
+            }
+            Self::DirectPlate => enc.write_tag(1),
+            Self::IndexedMap {
+                obs_dim,
+                index_map_var,
+            } => {
+                enc.write_tag(2);
+                enc.write_u32(obs_dim.0);
+                enc.write_u32(index_map_var.0);
+            }
+        }
+    }
+}
+
+/// One absorbed conjugate observation factor inside [`NonGaussianConjugateWitness`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConjugateObsWitness {
+    /// Factor ID of the unmodified `Observed` likelihood in `pre`.
+    pub factor_id: FactorId,
+    /// Access pattern into the eliminated latent variable.
+    pub access: ConjugateObsAccess,
+    /// Observed count data variable `y` (`Stage::Data` in `pre.data_vars`).
+    pub obs_var: VarId,
+    /// For `BetaBinomial`: trial-count expression `n` (`Stage::Data`/`Static`).
+    /// For `GammaPoisson`: optional non-negative exposure expression `e` (`None` denotes `1.0`).
+    /// For `DirichletMultinomial`: `None`.
+    pub aux_expr: Option<ExprId>,
+}
+
+impl ConjugateObsWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.factor_id.0);
+        self.access.encode_canonical(enc);
+        enc.write_u32(self.obs_var.0);
+        encode_opt_expr(enc, self.aux_expr);
+    }
+}
+
+/// Witness payload for certified Pass 4 non-Gaussian conjugate marginalization
+/// (`NumenomicsPPL.V010StructuralPasses` Section 1, `pudding@7693f8fb`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NonGaussianConjugateWitness {
+    /// Conjugate pair family (`BetaBinomial`, `GammaPoisson`, or `DirichletMultinomial`).
+    pub family: ConjugateFamily,
+    /// Eliminated conjugate latent variable (`p` or `λ`).
+    pub eliminated_var: VarId,
+    /// Optional group plate dimension `G` (`None` for single scalar `Beta`/`Gamma` or single `[K]`
+    /// `Dirichlet`; `Some(G)` for plated `Beta[G]`, `Gamma[G]`, or `Dirichlet[G, K]`).
+    pub plate_dim: Option<DimId>,
+    /// For `DirichletMultinomial`: simplex category dimension `K`. `None` for scalar families.
+    pub event_dim: Option<DimId>,
+    /// Factor ID of the unmodified `Latent` conjugate prior in `pre`.
+    pub prior_factor_id: FactorId,
+    /// First prior hyperparameter expression (`α` for Beta, Gamma, or Dirichlet).
+    pub prior_param1: ExprId,
+    /// Second prior hyperparameter expression (`Some(β)` for Beta/Gamma; `None` for Dirichlet).
+    pub prior_param2: Option<ExprId>,
+    /// Absorbed conjugate observation factors (`>= 1`).
+    pub obs_factors: Vec<ConjugateObsWitness>,
+    /// Replacement exact marginal factor ID in `post.factors`.
+    pub marginal_factor_id: FactorId,
+    /// Certified expression in `post.exprs` calling the conjugate reconstruction kernel.
+    pub reconstruct_expr: ExprId,
+}
+
+impl NonGaussianConjugateWitness {
+    /// Returns `true` iff this witness has strictly one observation factor with a 1-to-1
+    /// correspondence per independent latent coordinate (`Shared { obs_dim: None }` for a scalar
+    /// latent, or `DirectPlate` for a plated latent).
+    ///
+    /// Only 1-obs-per-coordinate Beta–Binomial matches `NumenomicsPPL.betaBinom_plate_fiberwise_sound`
+    /// (`V010StructuralPasses.lean:487`) directly without multi-observation Binomial
+    /// product-of-choose-constants aggregation.
+    #[must_use]
+    pub fn is_one_obs_per_latent(&self) -> bool {
+        if self.obs_factors.len() != 1 {
+            return false;
+        }
+        matches!(
+            (self.plate_dim, &self.obs_factors[0].access),
+            (None, ConjugateObsAccess::Shared { obs_dim: None })
+                | (Some(_), ConjugateObsAccess::DirectPlate)
+        )
+    }
+
+    /// Honest proof-receipt scope for this conjugate elimination.
+    #[must_use]
+    pub fn proof_scope(&self) -> ConjugateProofScope {
+        match self.family {
+            ConjugateFamily::BetaBinomial => {
+                if self.is_one_obs_per_latent() {
+                    ConjugateProofScope::FiberwiseProved
+                } else {
+                    ConjugateProofScope::AlgebraicIdentityWithTrustedComposition
+                }
+            }
+            ConjugateFamily::GammaPoisson => {
+                if self.plate_dim.is_none() {
+                    ConjugateProofScope::FiberwiseProved
+                } else {
+                    ConjugateProofScope::AlgebraicIdentityWithTrustedComposition
+                }
+            }
+            ConjugateFamily::DirichletMultinomial => {
+                ConjugateProofScope::AlgebraicIdentityWithTrustedComposition
+            }
+        }
+    }
+
+    /// Exact theorem / receipt identifier required by [`crate::verify_certificate`] for this
+    /// witness shape.
+    #[must_use]
+    pub fn expected_theorem(&self) -> &'static str {
+        match self.family {
+            ConjugateFamily::BetaBinomial => {
+                if self.is_one_obs_per_latent() {
+                    THEOREM_CONJUGATE_BETA_BINOMIAL
+                } else {
+                    THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED
+                }
+            }
+            ConjugateFamily::GammaPoisson => {
+                if self.plate_dim.is_none() {
+                    THEOREM_CONJUGATE_GAMMA_POISSON
+                } else {
+                    THEOREM_CONJUGATE_GAMMA_POISSON_PLATED
+                }
+            }
+            ConjugateFamily::DirichletMultinomial => THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL,
+        }
+    }
+
+    /// Returns a human-readable trusted-composition rationale when [`Self::proof_scope`] is
+    /// [`ConjugateProofScope::AlgebraicIdentityWithTrustedComposition`], or `None` when the
+    /// rewrite is proved 1-for-1 in Lean 4.
+    #[must_use]
+    pub fn trusted_composition_note(&self) -> Option<&'static str> {
+        match (self.family, self.proof_scope()) {
+            (
+                ConjugateFamily::BetaBinomial,
+                ConjugateProofScope::AlgebraicIdentityWithTrustedComposition,
+            ) => Some(
+                "Multi-observation/shared Beta-Binomial composes NumenomicsPPL.betaBinom_plate_fiberwise_sound with trusted product-of-choose-constants sufficient-statistic aggregation",
+            ),
+            (
+                ConjugateFamily::GammaPoisson,
+                ConjugateProofScope::AlgebraicIdentityWithTrustedComposition,
+            ) => Some(
+                "Plated Gamma-Poisson composes scalar NumenomicsPPL.gammaPoisson_prod_fiberwise_sound with trusted independent-coordinate plate fiberwise lifting",
+            ),
+            (
+                ConjugateFamily::DirichletMultinomial,
+                ConjugateProofScope::AlgebraicIdentityWithTrustedComposition,
+            ) => Some(
+                "Dirichlet-Multinomial composes pointwise NumenomicsPPL.dirichletMultinom_logDensity_factorization with trusted simplex fiberwise kernel normalization and plate/multi-observation lifting",
+            ),
+            (_, ConjugateProofScope::FiberwiseProved) => None,
+        }
+    }
+
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        self.family.encode_canonical(enc);
+        enc.write_u32(self.eliminated_var.0);
+        match self.plate_dim {
+            None => enc.write_tag(0),
+            Some(d) => {
+                enc.write_tag(1);
+                enc.write_u32(d.0);
+            }
+        }
+        match self.event_dim {
+            None => enc.write_tag(0),
+            Some(d) => {
+                enc.write_tag(1);
+                enc.write_u32(d.0);
+            }
+        }
+        enc.write_u32(self.prior_factor_id.0);
+        enc.write_u32(self.prior_param1.0);
+        encode_opt_expr(enc, self.prior_param2);
+        enc.write_slice(&self.obs_factors, |e, o| o.encode_canonical(e));
+        enc.write_u32(self.marginal_factor_id.0);
+        enc.write_u32(self.reconstruct_expr.0);
+    }
+}
+
 /// Rule-specific structural witness carried inside a [`RewriteCertificate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CertWitness {
@@ -1295,6 +1709,9 @@ pub enum CertWitness {
     /// Dynamic conditionally Gaussian block marginalization + exact Takahashi VJP
     /// (`Cascade.Transforms.DynamicBlock.dynamicBlock_logMarginal_deriv`).
     DynamicBlock(DynamicBlockWitness),
+    /// Non-Gaussian conjugate marginalization + exact conditional redraw
+    /// (`NumenomicsPPL.V010StructuralPasses` Section 1).
+    NonGaussianConjugate(NonGaussianConjugateWitness),
     /// Automatic Stan-scaled thin-QR orthogonalization (`NumenomicsPPL.thinQR_soundRewrite`).
     ThinQr(ThinQrWitness),
     /// Helmert intercept-mean collapse (`NumenomicsPPL.helmert_interceptMean_collapse_fiberwise`).
@@ -1348,20 +1765,24 @@ impl CertWitness {
                 enc.write_tag(9);
                 w.encode_canonical(enc);
             }
-            Self::ThinQr(w) => {
+            Self::NonGaussianConjugate(w) => {
                 enc.write_tag(10);
                 w.encode_canonical(enc);
             }
-            Self::HelmertCollapse(w) => {
+            Self::ThinQr(w) => {
                 enc.write_tag(11);
                 w.encode_canonical(enc);
             }
-            Self::PartialCenter(w) => {
+            Self::HelmertCollapse(w) => {
                 enc.write_tag(12);
                 w.encode_canonical(enc);
             }
-            Self::KroneckerGp(w) => {
+            Self::PartialCenter(w) => {
                 enc.write_tag(13);
+                w.encode_canonical(enc);
+            }
+            Self::KroneckerGp(w) => {
+                enc.write_tag(14);
                 w.encode_canonical(enc);
             }
         }

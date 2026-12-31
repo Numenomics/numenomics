@@ -2721,19 +2721,62 @@ impl<'a> Lowerer<'a> {
 
         // Generated-quantity random draws: `<dist>_rng(args...)` (legal inside `emit`)
         if let Some(family) = name.strip_suffix("_rng").and_then(DistFamily::from_name) {
-            if args.len() != family.arity() {
+            if args.len() != family.rng_arity() {
                 return Err(LowerError {
                     span,
                     message: format!(
                         "`{name}` expects {} argument(s), got {}",
-                        family.arity(),
+                        family.rng_arity(),
                         args.len()
                     ),
                 });
             }
             let mut arg_ids = Vec::with_capacity(args.len() + scope.active_scans.len());
-            for a in args {
-                arg_ids.push(self.lower_expr(a, scope)?.id);
+            let mut arg_tys = Vec::with_capacity(args.len());
+            let mut lkj_dim: Option<DimId> = None;
+            for (idx, a) in args.iter().enumerate() {
+                if family == DistFamily::LkjCorrChol
+                    && idx == 0
+                    && let AstExprKind::Ident(dim_name) = &a.kind
+                    && let Some(&dim_id) = scope.dims.get(dim_name)
+                {
+                    let ones = self.push_expr(
+                        ExprKind::Atom {
+                            atom: Atom::Fill {
+                                value: Literal::Real(1.0),
+                            },
+                            dims: vec![dim_id],
+                        },
+                        Ty {
+                            dtype: Dtype::Real,
+                            dims: vec![dim_id],
+                            support: Support::Real,
+                            stage: Stage::Static,
+                        },
+                        None,
+                        a.span,
+                    );
+                    let size_expr = self.push_expr(
+                        ExprKind::Reduce {
+                            op: ReduceOp::Sum,
+                            arg: ones.id,
+                            dims: vec![dim_id],
+                        },
+                        Ty::scalar_real(Stage::Static),
+                        None,
+                        a.span,
+                    );
+                    lkj_dim = Some(dim_id);
+                    arg_ids.push(size_expr.id);
+                    arg_tys.push(size_expr.ty);
+                    continue;
+                }
+                let lowered = self.lower_expr(a, scope)?;
+                if family == DistFamily::LkjCorrChol && idx == 0 {
+                    lkj_dim = self.resolve_lkj_rng_dim(lowered.id, a.span);
+                }
+                arg_ids.push(lowered.id);
+                arg_tys.push(lowered.ty);
             }
             // Inlining shares this node with every use of the `fn` parameter or local it is
             // bound to, also inside scans of the callee. The step indices of the scans around
@@ -2755,12 +2798,29 @@ impl<'a> Lowerer<'a> {
                 );
                 arg_ids.push(step.id);
             }
+            let out_dims = if family == DistFamily::LkjCorrChol {
+                lkj_dim.map_or_else(Vec::new, |d| vec![d, d])
+            } else if family.event_rank() == 1 {
+                arg_tys
+                    .iter()
+                    .find_map(|t| t.dims.first().copied())
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let out_ty = Ty {
+                dtype: Dtype::Real,
+                dims: out_dims,
+                support: Support::Real,
+                stage: Stage::Draw,
+            };
             return Ok(self.push_expr(
                 ExprKind::Call {
                     kernel: KernelId::new(name),
                     args: arg_ids,
                 },
-                Ty::scalar_real(Stage::Draw),
+                out_ty,
                 None,
                 span,
             ));
@@ -2770,6 +2830,61 @@ impl<'a> Lowerer<'a> {
             span,
             message: format!("unknown function `{}`", callee.join(".")),
         })
+    }
+
+    /// Resolves the square matrix dimension `DimId` for `lkj_corr_chol_rng(dim_arg, eta)`
+    /// from `sum(ones(D))` or a positive integer literal (reusing a matching static dim or
+    /// synthesizing a static `Seq` dim so downstream indexing/matmul/reduction ops work).
+    fn resolve_lkj_rng_dim(&mut self, dim_arg: ExprId, span: SourceSpan) -> Option<DimId> {
+        let kind = self.model.exprs.get(dim_arg)?.kind.clone();
+        match kind {
+            ExprKind::Reduce {
+                op: ReduceOp::Sum,
+                arg,
+                dims,
+            } => {
+                if let [d] = dims.as_slice() {
+                    return Some(*d);
+                }
+                if let Some(fill) = self.model.exprs.get(arg)
+                    && let ExprKind::Atom {
+                        atom: Atom::Fill { .. },
+                        dims: fill_dims,
+                    } = &fill.kind
+                    && let [d] = fill_dims.as_slice()
+                {
+                    return Some(*d);
+                }
+                None
+            }
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Int(n)),
+                ..
+            } if n >= 1 => {
+                let target = usize::try_from(n).ok()?;
+                if let Some(d) = self
+                    .model
+                    .dims
+                    .iter()
+                    .find(|d| d.size == Size::Static(target) && d.kind == DimKind::Seq)
+                    .or_else(|| {
+                        self.model
+                            .dims
+                            .iter()
+                            .find(|d| d.size == Size::Static(target))
+                    })
+                    .map(|d| d.id)
+                {
+                    return Some(d);
+                }
+                let name = format!("__lkj_dim_{target}");
+                Some(
+                    self.model
+                        .add_dim(&name, Size::Static(target), DimKind::Seq, span),
+                )
+            }
+            _ => None,
+        }
     }
 
     fn resolve_fn(&self, callee: &[String]) -> Option<(String, &'a FnDef, &'a SourceFile)> {

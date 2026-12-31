@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
+pub mod conjugate;
 pub mod dense_gp;
 pub mod dynamic_block;
 pub mod fp_stabilize;
@@ -24,6 +25,15 @@ pub mod runtime;
 pub mod thin_qr;
 
 pub use cache::{COMPILER_ABI_VERSION, DEFAULT_PLAN_CACHE_CAP, PlanCache};
+pub use conjugate::{
+    ConjugateFamily, ConjugateObsAccess, ConjugateObsFactor, ConjugateObsWitness,
+    ConjugateProofScope, NonGaussianConjugateElimination, NonGaussianConjugateWitness,
+    RULE_CONJUGATE_BETA_BINOMIAL, RULE_CONJUGATE_DIRICHLET_MULTINOMIAL,
+    RULE_CONJUGATE_GAMMA_POISSON, THEOREM_CONJUGATE_BETA_BINOMIAL,
+    THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED, THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL,
+    THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY, THEOREM_CONJUGATE_GAMMA_POISSON,
+    THEOREM_CONJUGATE_GAMMA_POISSON_PLATED, eliminate_non_gaussian_conjugate,
+};
 pub use dense_gp::{
     DenseGpAnalysis, DenseGpCertDecline, DenseGpCertDeclineReason, DenseGpDecline,
     DenseGpDeclineReason, DenseGpElimination, DenseGpKernelSummary, DenseGpMatch, DenseGpObsIndex,
@@ -61,7 +71,10 @@ pub use numenomics_cert::{
     CertError, CertWitness, DenseGpWitness, DynamicBlockLinearTermWitness, DynamicBlockMarkovPrior,
     DynamicBlockObsWitness, DynamicBlockTermAccess, DynamicBlockVarWitness, DynamicBlockWitness,
     FpRewriteRule, FpRewriteSite, FpStabilizeWitness, HelmertCollapseWitness, HmmEmissionArg,
-    HmmMarginalWitness, KERNEL_DENSE_GP_MARGINAL, KERNEL_DENSE_GP_MATHERON,
+    HmmMarginalWitness, KERNEL_CONJUGATE_BETA_BINOMIAL_MARGINAL,
+    KERNEL_CONJUGATE_BETA_BINOMIAL_RECONSTRUCT, KERNEL_CONJUGATE_DIRICHLET_MULTINOMIAL_MARGINAL,
+    KERNEL_CONJUGATE_DIRICHLET_MULTINOMIAL_RECONSTRUCT, KERNEL_CONJUGATE_GAMMA_POISSON_MARGINAL,
+    KERNEL_CONJUGATE_GAMMA_POISSON_RECONSTRUCT, KERNEL_DENSE_GP_MARGINAL, KERNEL_DENSE_GP_MATHERON,
     KERNEL_DYNAMIC_BLOCK_MARGINAL, KERNEL_DYNAMIC_BLOCK_RECONSTRUCT, KERNEL_KRONECKER_GP_MARGINAL,
     KERNEL_KRONECKER_GP_RECONSTRUCT, KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR,
     KERNEL_LOGQUAD_MULTI_OBS_COND_PREC, KERNEL_LOGQUAD_MULTI_OBS_MARGINAL, KroneckerGpWitness,

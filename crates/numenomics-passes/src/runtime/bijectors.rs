@@ -261,9 +261,9 @@ pub(super) fn resolve_var_bijector(
         }
         BijectorKind::ZeroSum { dim } => {
             let dim_len = resolve_dim_len_checked(&plan.model, *dim, &data.dim_sizes)?;
-            if dim_len == 0 || c_len != dim_len {
+            if c_len != dim_len {
                 return Err(format!(
-                    "ZeroSum `{var_name}` constrained len {c_len} != dim len {dim_len} (must be >= 1)"
+                    "ZeroSum `{var_name}` constrained len {c_len} != dim len {dim_len}"
                 ));
             }
             Ok(VarBijector::ZeroSum { dim: dim_len })

@@ -3,8 +3,8 @@
 use crate::env::{DataEnv, ParamEnv};
 use crate::math::{
     cauchit_inv, cholesky_lower, cloglog_inv, dirichlet_logp, dirichlet_multinomial_logp, erfcx_fn,
-    lgamma, lkj_corr_chol_logp, log_add_exp, log_bessel_i0, log_diff_exp, log_mix, log_sum_exp,
-    matrix_inverse_ref, multinomial_logit_logp, multinomial_logp, mv_normal_chol_logp,
+    lgamma, lkj_corr_chol_logp, log_add_exp, log_bessel_i0, log_diff_exp, log_mix_with_opts,
+    log_sum_exp, matrix_inverse_ref, multinomial_logit_logp, multinomial_logp, mv_normal_chol_logp,
     mv_normal_logp, mv_normal_mix_logp, mv_normal_prec_logp, mv_student_t_logp,
     mv_student_t_mix_logp, ordered_acat_logp, ordered_cratio_logp, ordered_logistic_logp,
     ordered_probit_logp, ordered_sratio_logp, phi_approx, qr_thin_ref, scalar_dist_cens_logp,
@@ -258,6 +258,9 @@ impl<'a> RefInterpreter<'a> {
     ) -> Result<BTreeMap<String, Vec<f64>>, Outcome> {
         let mut ctx = EvalContext::build(self.model, data, params)?;
         ctx.eval_deterministics()?;
+        // Permit exact `log(0) = -inf` (e.g. out-of-support `*_lpdf`/`*_lpmf` guards)
+        // while evaluating `emit` generated quantities without affecting density evaluation.
+        ctx.set_allow_log_zero(true);
         let mut out = BTreeMap::new();
         for emit in &self.model.emits {
             let t = ctx.eval_expr(emit.expr)?;
@@ -415,6 +418,10 @@ pub struct EvalContext<'a> {
     /// Active per-lane coordinate slices during vectorized `select` / `&&` / `||` short-circuit
     /// evaluation (supports repeated axes like `[N, N]` by storing coordinates in axis order).
     slice_coords: BTreeMap<DimId, Vec<usize>>,
+    /// Enables exact `-inf` (`log(0)`) results from `MapOp::LogDiffExp` and `-inf` propagation
+    /// through additive/log-domain ops during `emit` evaluation only. Never set for density
+    /// evaluation (`eval_log_density` / `eval_grad_fd` / `eval_vg`).
+    allow_log_zero: bool,
 }
 
 impl<'a> EvalContext<'a> {
@@ -432,7 +439,15 @@ impl<'a> EvalContext<'a> {
             vars,
             plate_indices: BTreeMap::new(),
             slice_coords: BTreeMap::new(),
+            allow_log_zero: false,
         }
+    }
+
+    /// Controls whether exact `log(0) = -inf` values (from `log_diff_exp(a, a)` and
+    /// propagation through log-domain / additive ops) are returned as `f64::NEG_INFINITY`
+    /// instead of faulting with `FaultKind::Infinity`. Intended strictly for `emit` evaluation.
+    pub const fn set_allow_log_zero(&mut self, allow: bool) {
+        self.allow_log_zero = allow;
     }
 
     /// Reference to the immutable [`Model`] being evaluated.
@@ -673,6 +688,7 @@ impl<'a> EvalContext<'a> {
             vars,
             plate_indices: BTreeMap::new(),
             slice_coords: BTreeMap::new(),
+            allow_log_zero: false,
         })
     }
 
@@ -1582,7 +1598,7 @@ impl<'a> EvalContext<'a> {
                 for (d, c) in saved {
                     self.slice_coords.insert(d, c);
                 }
-                let reduced = res?.reduce(op, &dims, site)?;
+                let reduced = res?.reduce_with_opts(op, &dims, site, self.allow_log_zero)?;
                 Ok(slice_tensor(&reduced, &self.slice_coords))
             }
             ExprKind::Gather {
@@ -1970,21 +1986,18 @@ impl<'a> EvalContext<'a> {
                                 .as_f64(site)?
                                 != 0.0;
                         let k = u_zs.len();
-                        if k < 1 {
-                            return Err(Outcome::Fault {
-                                site,
-                                kind: FaultKind::DimensionMismatch,
-                                message: format!(
-                                    "`{HELMERT_COLLAPSED_PRIOR_KERNEL}` requires K >= 1, got {k}"
-                                ),
-                            });
-                        }
                         if !(tau_0 > 0.0 && tau_0.is_finite() && sigma > 0.0 && sigma.is_finite()) {
                             return Err(Outcome::OutsideSupport);
                         }
+                        let ln_2pi = (2.0 * std::f64::consts::PI).ln();
+                        if k == 0 {
+                            let v_tot = tau_0 * tau_0;
+                            let lp_mu = -0.5 * (ln_2pi + v_tot.ln())
+                                - 0.5 * (mu_eff - mu_0) * (mu_eff - mu_0) / v_tot;
+                            return Ok(Tensor::scalar(Scalar::Real(lp_mu)));
+                        }
                         #[allow(clippy::cast_precision_loss)]
                         let k_f = k as f64;
-                        let ln_2pi = (2.0 * std::f64::consts::PI).ln();
                         let v_tot = tau_0 * tau_0 + (sigma * sigma) / k_f;
                         let lp_mu = -0.5 * (ln_2pi + v_tot.ln())
                             - 0.5 * (mu_eff - mu_0) * (mu_eff - mu_0) / v_tot;
@@ -2609,9 +2622,16 @@ impl<'a> EvalContext<'a> {
             let p_t = self.eval_expr_inner(args[0], custom_kernel.as_deref_mut())?;
             let lp1_t = self.eval_expr_inner(args[1], custom_kernel.as_deref_mut())?;
             let lp2_t = self.eval_expr_inner(args[2], custom_kernel)?;
+            let allow_log_zero = self.allow_log_zero;
             return eval_ternary_map(&p_t, &lp1_t, &lp2_t, site, |p, lp1, lp2| {
-                log_mix(p.as_f64(site)?, lp1.as_f64(site)?, lp2.as_f64(site)?, site)
-                    .map(Scalar::Real)
+                log_mix_with_opts(
+                    p.as_f64(site)?,
+                    lp1.as_f64(site)?,
+                    lp2.as_f64(site)?,
+                    site,
+                    allow_log_zero,
+                )
+                .map(Scalar::Real)
             });
         }
 
@@ -2659,7 +2679,10 @@ impl<'a> EvalContext<'a> {
         // Binary ops
         let lhs = self.eval_expr_inner(args[0], custom_kernel.as_deref_mut())?;
         let rhs = self.eval_expr_inner(args[1], custom_kernel)?;
-        Tensor::zip_map(&lhs, &rhs, site, |a, b| eval_binary_scalar(op, a, b, site))
+        let allow_log_zero = self.allow_log_zero;
+        Tensor::zip_map(&lhs, &rhs, site, |a, b| {
+            eval_binary_scalar(op, a, b, site, allow_log_zero)
+        })
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3145,6 +3168,7 @@ fn eval_binary_scalar(
     a: Scalar,
     b: Scalar,
     site: SourceSpan,
+    allow_log_zero: bool,
 ) -> Result<Scalar, Outcome> {
     // Preserve integer arithmetic for Seq index math like `t - 1`, `t == 0`
     if let (Scalar::Int(ia), Scalar::Int(ib)) = (a, b) {
@@ -3232,6 +3256,13 @@ fn eval_binary_scalar(
     };
     if res.is_finite() {
         Ok(Scalar::Real(res))
+    } else if allow_log_zero
+        && res == f64::NEG_INFINITY
+        && (op == MapOp::LogDiffExp
+            || (matches!(op, MapOp::Add | MapOp::Sub | MapOp::Mul | MapOp::LogAddExp)
+                && (fa == f64::NEG_INFINITY || fb == f64::NEG_INFINITY)))
+    {
+        Ok(Scalar::Real(f64::NEG_INFINITY))
     } else {
         Err(Outcome::Fault {
             site,

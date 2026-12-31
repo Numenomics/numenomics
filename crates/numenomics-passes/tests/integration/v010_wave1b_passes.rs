@@ -1243,6 +1243,39 @@ model hier_g1[G, N](group: index[G][N], y: int[N]) {
     let draw_g1 = g1_post.reconstruct(&[0.3, -0.2], 7).expect("recon G=1");
     assert!(((draw_g1.values["mu"][0] + draw_g1.values["u"][0]) - 0.3).abs() < 1e-13);
 
+    // 1b. [P3 #1] Dynamic group dimension G = 0, N = 0 (empty data) with default Helmert collapse!
+    let g0_bound = BoundData::new()
+        .with_dim("G", 0)
+        .with_dim("N", 0)
+        .with_indices("group", &[])
+        .with_ints("y", Vec::new());
+    let g0_hc_plan = compile_plan(&g1_model, CompileOptions::default()).expect("compile G=0");
+    let g0_raw_plan = compile_plan(
+        &g1_model,
+        CompileOptions::default().with_helmert_collapse(false),
+    )
+    .expect("compile G=0 raw");
+    let g0_hc_post = ReducedPosterior::bind(g0_hc_plan, &g0_bound).expect("bind G=0 Helmert");
+    let g0_raw_post = ReducedPosterior::bind(g0_raw_plan, &g0_bound).expect("bind G=0 raw");
+    assert_eq!(g0_hc_post.layout().total_dim, 2);
+    let (lp_g0_hc, g_g0_hc) = eval_val_grad(&g0_hc_post, &[0.3, -0.2]);
+    let (lp_g0_raw, g_g0_raw) = eval_val_grad(&g0_raw_post, &[0.3, -0.2]);
+    assert!(
+        (lp_g0_hc - lp_g0_raw).abs() < 1e-13,
+        "G=0 Helmert logp mismatch: hc={lp_g0_hc} raw={lp_g0_raw}"
+    );
+    for k in 0..2 {
+        assert!(
+            (g_g0_hc[k] - g_g0_raw[k]).abs() < 1e-13,
+            "G=0 Helmert grad[{k}] mismatch: hc={} raw={}",
+            g_g0_hc[k],
+            g_g0_raw[k]
+        );
+    }
+    let draw_g0 = g0_hc_post.reconstruct(&[0.3, -0.2], 7).expect("recon G=0");
+    assert!((draw_g0.values["mu"][0] - 0.3).abs() < 1e-13);
+    assert_eq!(draw_g0.values["u"].len(), 0);
+
     // 2. Compound prior mean `mu ~ normal(2.0 * m0, 2.0)` declines Helmert cleanly and binds!
     let comp_mu_src = r#"
 module test.r1_comp_mu

@@ -116,6 +116,7 @@ pub(crate) fn build_native_model_graph(
         || !plan.dense_gp_eliminations.is_empty()
         || !plan.kronecker_gp_eliminations.is_empty()
         || !plan.dynamic_block_eliminations.is_empty()
+        || !plan.conjugate_eliminations.is_empty()
         || !plan.thin_qr_rewrites.is_empty()
         || !plan.helmert_collapses.is_empty()
         || !plan.partial_centerings.is_empty()
@@ -5305,7 +5306,7 @@ fn unconstrained_len_for_var(
         }
         Some(BijectorKind::ZeroSum { dim }) => {
             let k = dim_sizes[dim];
-            if k == 0 || c_len != k {
+            if c_len != k {
                 return Err(format!("ZeroSum `{}` invalid len", v.name));
             }
             Ok(k.saturating_sub(1))

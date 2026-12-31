@@ -1765,9 +1765,10 @@ impl<'a> Checker<'a> {
         span: SourceSpan,
         active_plates: &[DimId],
     ) -> Ty {
-        let (args, steps) = args.split_at(family.arity().min(args.len()));
+        let (args, steps) = args.split_at(family.rng_arity().min(args.len()));
+        let mut arg_tys = Vec::with_capacity(args.len());
         for &a in args {
-            self.infer_expr(a, active_plates, false);
+            arg_tys.push(self.infer_expr(a, active_plates, false));
         }
         let mut n_args = args.len();
         for &step in steps {
@@ -1783,17 +1784,78 @@ impl<'a> Checker<'a> {
             });
             n_args += usize::from(!is_step);
         }
-        if n_args != family.arity() {
+        if n_args != family.rng_arity() {
             self.err(
                 CheckErrorKind::InvalidDist,
                 span,
                 format!(
                     "`{kernel}` expects {} argument(s), got {n_args}",
-                    family.arity()
+                    family.rng_arity()
                 ),
             );
         }
-        Ty::scalar_real(Stage::Draw)
+        let out_dims = if family == DistFamily::LkjCorrChol {
+            args.first()
+                .and_then(|&dim_arg| self.resolve_lkj_rng_dim(dim_arg))
+                .map_or_else(Vec::new, |d| vec![d, d])
+        } else if family.event_rank() == 1 {
+            arg_tys
+                .iter()
+                .find_map(|t| t.dims.first().copied())
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ty {
+            dtype: Dtype::Real,
+            dims: out_dims,
+            support: Support::Real,
+            stage: Stage::Draw,
+        }
+    }
+
+    fn resolve_lkj_rng_dim(&self, dim_arg: ExprId) -> Option<DimId> {
+        let node = self.model.exprs.get(dim_arg)?;
+        match &node.kind {
+            ExprKind::Reduce {
+                op: crate::ReduceOp::Sum,
+                arg,
+                dims,
+            } => {
+                if let [d] = dims.as_slice() {
+                    return Some(*d);
+                }
+                if let Some(fill) = self.model.exprs.get(*arg)
+                    && let ExprKind::Atom {
+                        atom: Atom::Fill { .. },
+                        dims: fill_dims,
+                    } = &fill.kind
+                    && let [d] = fill_dims.as_slice()
+                {
+                    return Some(*d);
+                }
+                None
+            }
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Int(n)),
+                ..
+            } if *n >= 1 => {
+                let target = usize::try_from(*n).ok()?;
+                self.model
+                    .dims
+                    .iter()
+                    .find(|d| d.size == crate::Size::Static(target) && d.kind == DimKind::Seq)
+                    .or_else(|| {
+                        self.model
+                            .dims
+                            .iter()
+                            .find(|d| d.size == crate::Size::Static(target))
+                    })
+                    .map(|d| d.id)
+            }
+            _ => None,
+        }
     }
 
     #[allow(clippy::too_many_lines)]

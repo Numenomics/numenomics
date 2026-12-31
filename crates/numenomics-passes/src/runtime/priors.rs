@@ -330,7 +330,8 @@ pub(super) fn certified_marginal_kernels(
             plan.dynamic_block_eliminations
                 .iter()
                 .map(|e| &e.certificate),
-        );
+        )
+        .chain(plan.conjugate_eliminations.iter().map(|e| &e.certificate));
     for cert in certificates {
         let entry = match &cert.witness {
             CertWitness::LogQuadBlockDiag(w) => {
@@ -364,6 +365,9 @@ pub(super) fn certified_marginal_kernels(
                 w.marginal_factor_id,
                 numenomics_cert::KERNEL_DYNAMIC_BLOCK_MARGINAL,
             )),
+            CertWitness::NonGaussianConjugate(w) => {
+                Some((w.marginal_factor_id, w.family.marginal_kernel()))
+            }
             CertWitness::HmmMarginal(w) => {
                 Some((w.marginal_factor, numenomics_cert::RULE_HMM_MARGINAL))
             }

@@ -44,7 +44,10 @@ pub use loo::{
     compute_loo, loo_compare, parse_loo_result_value, parse_named_loos_str, parse_named_loos_value,
     power_scale_sensitivity, stacking_weights,
 };
-pub use numenomics_cascade::{InferenceMode, LaplaceConfig, OptimizeConfig, PathfinderModeConfig};
+pub use numenomics_cascade::{
+    CascadeConfig, InferenceMode, LaplaceConfig, OptimizeConfig, OutputContract,
+    PathfinderModeConfig, StaticWhiteboxTransport,
+};
 pub use sbc::{
     BayesFactorSbcConfig, BayesFactorSbcReport, BayesFactorSimDraw, JOINT_LOG_LIK_NAME,
     PosteriorSbcConfig, ReliabilityBin, SBC_ABI_VERSION, SbcConfig, SbcMode, SbcQuantityResult,

@@ -44,7 +44,9 @@
 
 use crate::any_reachable;
 use crate::effects::operands;
-use numenomics_cert::{AssumedEntry, ProvenRewriteEntry, UnverifiedEntry, VerificationReceipt};
+use numenomics_cert::{
+    AssumedEntry, CertWitness, ProvenRewriteEntry, UnverifiedEntry, VerificationReceipt,
+};
 use numenomics_model::{
     Atom, BijectorKind, DimId, EmitDecl, Evidence, ExprId, ExprKind, FactorKind, Literal, Model,
     ODE_RK45_LOTKA_VOLTERRA, Outcome, Posterior as _, Size, Stage, Support, Ty, VarDecl, VarId,
@@ -302,6 +304,15 @@ pub fn replay_plan_certificates(
                     "pass {} rewrite `{}` marked Assumed",
                     step.pass, cert.rule_id
                 ),
+            });
+        }
+        if let CertWitness::NonGaussianConjugate(w) = &cert.witness
+            && let Some(note) = w.trusted_composition_note()
+        {
+            assumed.push(AssumedEntry {
+                key: format!("{}:{target}:trusted_composition", cert.rule_id),
+                by: "numenomics-passes/conjugate".to_owned(),
+                reason: note.to_owned(),
             });
         }
         replayed.push(VerifiedCertificate {
@@ -1117,6 +1128,9 @@ fn apply_non_centerings(
             .value(plan, hc.u_zs_var)
             .ok_or_else(|| format!("no state for `{}`", hc.u_zs_name))?;
         let k = u_zs.len();
+        if k == 0 {
+            continue;
+        }
         #[allow(clippy::cast_precision_loss)]
         {
             log_jacobian += 0.5 * (k as f64).ln();
@@ -1384,6 +1398,11 @@ fn place_gaussian_latents(
 
     for (block, hc) in plan.helmert_collapses.iter().enumerate() {
         let (mean_m, sd_m, mu_eff, u_zs) = posterior.conditional_helmert_moments(q, block)?;
+        if u_zs.is_empty() {
+            params.reals.insert(hc.intercept_name.clone(), vec![mu_eff]);
+            params.reals.insert(hc.group_name.clone(), Vec::new());
+            continue;
+        }
         let r = standardized(block);
         let m = mean_m + sd_m * r;
         log_cond += -half_ln_two_pi - sd_m.ln() - 0.5 * r * r;
@@ -1403,6 +1422,14 @@ fn place_gaussian_latents(
         for (name, values) in var_draws {
             params.reals.insert(name, values);
         }
+    }
+
+    for (block, _conj) in plan.conjugate_eliminations.iter().enumerate() {
+        let seed = 0x9E37_79B9_7F4A_7C15_u64 ^ ((block as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+        let (name, values, block_log_cond) =
+            posterior.conditional_conjugate_draw_log_density(q, block, seed)?;
+        log_cond += block_log_cond;
+        params.reals.insert(name, values);
     }
     Ok(log_cond)
 }
