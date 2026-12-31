@@ -1736,9 +1736,6 @@ fn log_inc_beta_comp_large_b_gamma_with_grad(
 /// Because `1 - s >= (b + 1) / (a + b + 2)`, `beta_fraction(b, a, 1 - s)` converges rapidly, and
 /// because `b * s <= 1`, the binomial series for `(1 - u)^{b - 1}` on `[x, s]` has no cancellation.
 fn log_inc_beta_comp_split(a: f64, b: f64, x: f64, log_x: f64, s: f64) -> f64 {
-    if b >= 1e8 && a <= 1.0 && b * x <= 2.0 {
-        return log_inc_beta_comp_large_b_gamma(a, b, x, log_x);
-    }
     let ln_s = s.ln();
     let ln_1ms = (-s).ln_1p();
     let neg_ln_ab = neg_ln_a_beta(a, b);
@@ -1792,9 +1789,6 @@ fn log_inc_beta_comp_split_with_grad(
     log_y: f64,
     s: f64,
 ) -> (f64, f64, f64, f64) {
-    if b >= 1e8 && a <= 1.0 && b * x <= 2.0 {
-        return log_inc_beta_comp_large_b_gamma_with_grad(a, b, x, log_x, log_y);
-    }
     let ln_s = s.ln();
     let ln_1ms = (-s).ln_1p();
     let neg_ln_ab = neg_ln_a_beta(a, b);
@@ -1871,7 +1865,29 @@ fn log_inc_beta_comp_split_with_grad(
     (ln_c, d_ln_c_da, d_ln_c_db, inv_h)
 }
 
+/// Predicate for the exact `O(b^{-2})` Gamma-limit regime where `1 - x` loses precision in
+/// `beta_fraction(b, a, 1 - x)` (covers both `x < s` and `x >= s`).
+#[inline]
+fn use_large_b_gamma_beta_limit(a: f64, b: f64, x: f64) -> bool {
+    b >= 1e8 && a <= 1.0 && x > 0.0 && (b * x) * x <= 1e-6 && (b * x).is_finite()
+}
+
 fn log_inc_beta_tail(a: f64, b: f64, x: f64, y: f64, log_x: f64, log_y: f64) -> BetaTail {
+    // Dispatch the `O(b^{-2})` Gamma-limit asymptotic BEFORE the `x < s` branch so points above
+    // `s = (a + 1) / (a + b + 2)` (e.g. `a=1e-20, b=1e30, x=1.5e-30`) never pass `y = 1.0` to
+    // `beta_fraction(b, a, y)`.
+    if use_large_b_gamma_beta_limit(a, b, x) {
+        let ln_c = log_inc_beta_comp_large_b_gamma(a, b, x, log_x);
+        if ln_c < -0.05 || !ln_c.is_finite() {
+            return BetaTail::Comp(ln_c);
+        }
+    }
+    if use_large_b_gamma_beta_limit(b, a, y) {
+        let ln_i = log_inc_beta_comp_large_b_gamma(b, a, y, log_y);
+        if ln_i < -0.05 || !ln_i.is_finite() {
+            return BetaTail::Direct(ln_i);
+        }
+    }
     if x < (a + 1.0) / (a + b + 2.0) {
         let h = beta_fraction(a, b, x);
         let ln_i = fmin_nan(neg_ln_a_beta(a, b) + a * log_x + b * log_y + h.ln(), 0.0);
@@ -1936,6 +1952,30 @@ fn log_inc_beta_tail_with_grad(
     log_x: f64,
     log_y: f64,
 ) -> BetaTailGrad {
+    if use_large_b_gamma_beta_limit(a, b, x) {
+        let (ln_c, d_ln_c_da, d_ln_c_db, inv_h) =
+            log_inc_beta_comp_large_b_gamma_with_grad(a, b, x, log_x, log_y);
+        if ln_c < -0.05 || !ln_c.is_finite() {
+            return BetaTailGrad::Comp {
+                ln_c,
+                d_ln_c_da,
+                d_ln_c_db,
+                inv_h,
+            };
+        }
+    }
+    if use_large_b_gamma_beta_limit(b, a, y) {
+        let (ln_i, d_ln_i_db, d_ln_i_da, inv_h) =
+            log_inc_beta_comp_large_b_gamma_with_grad(b, a, y, log_y, log_x);
+        if ln_i < -0.05 || !ln_i.is_finite() {
+            return BetaTailGrad::Direct {
+                ln_i,
+                d_ln_i_da,
+                d_ln_i_db,
+                inv_h,
+            };
+        }
+    }
     if x < (a + 1.0) / (a + b + 2.0) {
         let (h, d_ln_h_da, d_ln_h_db) = beta_fraction_and_grad(a, b, x);
         let ln_i = fmin_nan(neg_ln_a_beta(a, b) + a * log_x + b * log_y + h.ln(), 0.0);
@@ -3441,6 +3481,37 @@ mod student_t_lccdf_tests {
         assert!(
             dx.is_finite() && (dx - expected_dx).abs() < 1e-10 * expected_dx.abs(),
             "dx = {dx:.12e}, expected ≈ {expected_dx:.12e}"
+        );
+
+        // Astra R3 P1: above the split point `s = (a + 1) / (a + b + 2) ≈ 1e-30`
+        // (`a = 1e-20, b = 1e30, x = 1.5e-30`, `z = b * x = 1.5`, `y = 1.0 - x == 1.0` in f64):
+        // E_1(1.5) = 0.10001958240270224 => ln(1e-20 * E_1(1.5)) ≈ -48.35409114798.
+        let x2 = 1.5e-30_f64;
+        let e1_15 = 0.100_019_582_402_702_24_f64;
+        let expected_lc2 = a.ln() + e1_15.ln();
+        let lc2_val = log_inc_beta_comp(a, b, x2);
+        let (lc2, da2, db2, dx2) = log_inc_beta_comp_and_grad(a, b, x2);
+        assert!(
+            lc2_val.is_finite() && (lc2_val - expected_lc2).abs() < 1e-10,
+            "log_inc_beta_comp(1e-20, 1e30, 1.5e-30) = {lc2_val:.15}, expected ≈ {expected_lc2:.15}"
+        );
+        assert!(
+            lc2.is_finite() && (lc2 - lc2_val).abs() < 1e-12,
+            "log_inc_beta_comp_and_grad above s: {lc2:.15} != {lc2_val:.15}"
+        );
+        let expected_db2 = -(-1.5_f64).exp() / (b * e1_15);
+        let expected_dx2 = -(-1.5_f64).exp() / (x2 * e1_15);
+        assert!(
+            da2.is_finite() && (da2 - expected_da).abs() < 1e-10 * expected_da,
+            "da2 = {da2:.12e}, expected ≈ {expected_da:.12e}"
+        );
+        assert!(
+            db2.is_finite() && (db2 - expected_db2).abs() < 1e-10 * expected_db2.abs(),
+            "db2 = {db2:.12e}, expected ≈ {expected_db2:.12e}"
+        );
+        assert!(
+            dx2.is_finite() && (dx2 - expected_dx2).abs() < 1e-10 * expected_dx2.abs(),
+            "dx2 = {dx2:.12e}, expected ≈ {expected_dx2:.12e}"
         );
     }
 }
