@@ -364,6 +364,7 @@ impl<'a> Checker<'a> {
                 }
             }
             Support::Ordered(d)
+            | Support::PositiveOrdered(d)
             | Support::Simplex(d)
             | Support::ZeroSum(d)
             | Support::UnitVector(d) => {
@@ -394,6 +395,28 @@ impl<'a> Checker<'a> {
                         span,
                         format!(
                             "matrix support {support:?} for `{var_name}` requires dim {d:?} twice"
+                        ),
+                    );
+                }
+            }
+            Support::CholCov(r, c) => {
+                if self.model.dim(r).is_none() || self.model.dim(c).is_none() {
+                    self.err(
+                        CheckErrorKind::UnknownRef,
+                        span,
+                        format!(
+                            "matrix support for `{var_name}` references unknown dim ({r:?}, {c:?})"
+                        ),
+                    );
+                } else if var_dims.len() < 2
+                    || var_dims[var_dims.len() - 2] != r
+                    || var_dims[var_dims.len() - 1] != c
+                {
+                    self.err(
+                        CheckErrorKind::DimMismatch,
+                        span,
+                        format!(
+                            "matrix support {support:?} for `{var_name}` requires trailing dims [{r:?}, {c:?}], got {var_dims:?}"
                         ),
                     );
                 }
@@ -439,17 +462,21 @@ impl<'a> Checker<'a> {
             );
         }
         if !ty.dims.is_empty() {
-            let names: Vec<&str> = ty
-                .dims
-                .iter()
-                .map(|&d| self.model.dim(d).map_or("?", |dim| dim.name.as_str()))
-                .collect();
-            let message = format!(
-                "support bound for `{var_name}` must be a scalar, but it still has dims [{}]; \
-                 index every one of them",
-                names.join(", ")
-            );
-            self.err(CheckErrorKind::DimMismatch, span, message);
+            let broadcast_ok =
+                combine_dims_strict(&ty.dims, var_dims).is_ok_and(|combined| combined == var_dims);
+            if !broadcast_ok {
+                let names: Vec<&str> = ty
+                    .dims
+                    .iter()
+                    .map(|&d| self.model.dim(d).map_or("?", |dim| dim.name.as_str()))
+                    .collect();
+                let message = format!(
+                    "support bound for `{var_name}` must be a scalar or broadcastable to variable dims, \
+                     but it still has dims [{}]; index every extra one of them",
+                    names.join(", ")
+                );
+                self.err(CheckErrorKind::DimMismatch, span, message);
+            }
         }
     }
 
@@ -2911,13 +2938,28 @@ impl<'a> Checker<'a> {
         out_dims.extend_from_slice(&idx_ty.dims);
         out_dims.extend_from_slice(&src_ty.dims[remove_pos + 1..]);
 
-        // Preserve element support when slicing an array of simplices / positive reals
+        // Preserve element support when slicing an array of simplices / positive reals / matrices
         let out_support = match &src_ty.support {
             Support::Simplex(sd)
             | Support::Ordered(sd)
+            | Support::PositiveOrdered(sd)
             | Support::ZeroSum(sd)
             | Support::UnitVector(sd)
                 if out_dims.contains(sd) =>
+            {
+                src_ty.support.clone()
+            }
+            Support::CholCorr(sd) | Support::Spd(sd)
+                if out_dims.len() >= 2
+                    && out_dims[out_dims.len() - 2] == *sd
+                    && out_dims[out_dims.len() - 1] == *sd =>
+            {
+                src_ty.support.clone()
+            }
+            Support::CholCov(r, c)
+                if out_dims.len() >= 2
+                    && out_dims[out_dims.len() - 2] == *r
+                    && out_dims[out_dims.len() - 1] == *c =>
             {
                 src_ty.support.clone()
             }
@@ -3342,8 +3384,20 @@ impl<'a> Checker<'a> {
             Support::Finite(d) => format!("finite[{}]", self.fmt_dim_name(*d)),
             Support::Simplex(d) => format!("simplex[{}]", self.fmt_dim_name(*d)),
             Support::Ordered(d) => format!("ordered[{}]", self.fmt_dim_name(*d)),
+            Support::PositiveOrdered(d) => format!("positive_ordered[{}]", self.fmt_dim_name(*d)),
             Support::ZeroSum(d) => format!("zero_sum[{}]", self.fmt_dim_name(*d)),
             Support::CholCorr(d) => format!("chol_corr[{}]", self.fmt_dim_name(*d)),
+            Support::CholCov(r, c) => {
+                if r == c {
+                    format!("chol_cov[{}]", self.fmt_dim_name(*r))
+                } else {
+                    format!(
+                        "chol_cov[{}, {}]",
+                        self.fmt_dim_name(*r),
+                        self.fmt_dim_name(*c)
+                    )
+                }
+            }
             Support::Spd(d) => format!("spd[{}]", self.fmt_dim_name(*d)),
             Support::UnitVector(d) => format!("unit_vector[{}]", self.fmt_dim_name(*d)),
             other => format!("{other:?}"),

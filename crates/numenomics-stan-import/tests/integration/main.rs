@@ -7,3 +7,4 @@ mod issue_195;
 mod lpmf_and_2d_recurrences;
 mod soundness;
 mod stan_import_conformance;
+mod v010_t1_5_bijectors;

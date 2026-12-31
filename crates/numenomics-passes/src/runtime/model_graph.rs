@@ -33,6 +33,9 @@ use numenomics_model::{
 use crate::lower_density::lower_post_constrained_peeled;
 use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use crate::runtime::BoundData;
+use crate::runtime::bijectors::{
+    UNIT_VECTOR_MIN_NORM_SQ, chol_cov_packed_len, decode_flat_coords, expr_uses_plate_index,
+};
 
 /// Element of a symbolic tensor lowered for `FactorGraph` construction.
 #[derive(Clone, Debug)]
@@ -735,34 +738,30 @@ impl FgLowerCtx<'_> {
                 .map(|i| FgVal::Pure(Expr::slot(i)))
                 .collect(),
             Some(BijectorKind::LowerExp { lower }) => {
-                let lo_t = self.lower_expr(*lower)?;
+                let lo_elems = self.lower_bound_for_var(*lower, &v.ty.dims, shape, c_len)?;
                 let mut out = Vec::with_capacity(c_len);
-                for k in 0..c_len {
+                for (k, lo) in lo_elems.into_iter().enumerate() {
                     let u = Expr::slot(u_offset + k);
-                    let lo = bcast_elem(&lo_t, k)?;
                     out.push(fg_bin(lo, FgVal::Pure(u.clone().exp()), |a, b| a + b));
                     jac_terms.push(FgVal::Pure(u));
                 }
                 out
             }
             Some(BijectorKind::UpperNegExp { upper }) => {
-                let hi_t = self.lower_expr(*upper)?;
+                let hi_elems = self.lower_bound_for_var(*upper, &v.ty.dims, shape, c_len)?;
                 let mut out = Vec::with_capacity(c_len);
-                for k in 0..c_len {
+                for (k, hi) in hi_elems.into_iter().enumerate() {
                     let u = Expr::slot(u_offset + k);
-                    let hi = bcast_elem(&hi_t, k)?;
                     out.push(fg_bin(hi, FgVal::Pure(u.clone().exp()), |a, b| a - b));
                     jac_terms.push(FgVal::Pure(u));
                 }
                 out
             }
             Some(BijectorKind::IntervalLogit { lower, upper }) => {
-                let lo_t = self.lower_expr(*lower)?;
-                let hi_t = self.lower_expr(*upper)?;
-                let is_pure_unit = lo_t.is_scalar()
-                    && hi_t.is_scalar()
-                    && lo_t.data[0].as_const() == Some(0.0)
-                    && hi_t.data[0].as_const() == Some(1.0);
+                let lo_elems = self.lower_bound_for_var(*lower, &v.ty.dims, shape, c_len)?;
+                let hi_elems = self.lower_bound_for_var(*upper, &v.ty.dims, shape, c_len)?;
+                let is_pure_unit = lo_elems.iter().all(|e| e.as_const() == Some(0.0))
+                    && hi_elems.iter().all(|e| e.as_const() == Some(1.0));
                 if is_pure_unit {
                     let u_data: Vec<FgVal> = (u_offset..u_offset + c_len)
                         .map(|i| FgVal::Pure(Expr::slot(i)))
@@ -773,10 +772,8 @@ impl FgLowerCtx<'_> {
                     );
                 }
                 let mut out = Vec::with_capacity(c_len);
-                for k in 0..c_len {
+                for (k, (lo, hi)) in lo_elems.into_iter().zip(hi_elems).enumerate() {
                     let u = Expr::slot(u_offset + k);
-                    let lo = bcast_elem(&lo_t, k)?;
-                    let hi = bcast_elem(&hi_t, k)?;
                     let sig = FgVal::Pure(u.clone().sigmoid());
                     let x = if is_pure_unit {
                         sig
@@ -785,7 +782,7 @@ impl FgLowerCtx<'_> {
                         jac_terms.push(fg_un(w.clone(), Expr::ln));
                         fg_bin(lo, fg_bin(w, sig, |a, b| a * b), |a, b| a + b)
                     };
-                    jac_terms.push(FgVal::Pure(-(-u.clone()).softplus() - u.softplus()));
+                    jac_terms.push(FgVal::Pure(u.clone().log_sigmoid() + (-u).log_sigmoid()));
                     out.push(x);
                 }
                 out
@@ -820,6 +817,29 @@ impl FgLowerCtx<'_> {
                 }
                 out
             }
+            Some(BijectorKind::PositiveOrdered { dim }) => {
+                let k_dim = self.dim_sizes[dim];
+                if k_dim == 0 || !c_len.is_multiple_of(k_dim) {
+                    return Err(format!("PositiveOrdered `{}` shape mismatch", v.name));
+                }
+                let rows = c_len / k_dim;
+                let mut out = Vec::with_capacity(c_len);
+                for r in 0..rows {
+                    let base = u_offset + r * k_dim;
+                    let mut acc = Expr::c(0.0);
+                    for j in 0..k_dim {
+                        let u = Expr::slot(base + j);
+                        acc = if j == 0 {
+                            u.clone().exp()
+                        } else {
+                            acc + u.clone().exp()
+                        };
+                        out.push(FgVal::Pure(acc.clone()));
+                        jac_terms.push(FgVal::Pure(u));
+                    }
+                }
+                out
+            }
             Some(BijectorKind::Simplex { dim }) => {
                 let k_dim = self.dim_sizes[dim];
                 let rows = c_len / k_dim;
@@ -839,8 +859,9 @@ impl FgLowerCtx<'_> {
                         if j > 0 {
                             jac_terms.push(FgVal::Pure(rem.clone().ln()));
                         }
-                        jac_terms
-                            .push(FgVal::Pure(-(-logit.clone()).softplus() - logit.softplus()));
+                        jac_terms.push(FgVal::Pure(
+                            logit.clone().log_sigmoid() + (-logit).log_sigmoid(),
+                        ));
                         rem = rem * omz;
                     }
                     out.push(FgVal::Pure(rem));
@@ -849,49 +870,139 @@ impl FgLowerCtx<'_> {
             }
             Some(BijectorKind::ZeroSum { dim }) => {
                 let k_dim = self.dim_sizes[dim];
+                let rows = c_len / k_dim;
                 let z_u_len = k_dim.saturating_sub(1);
-                let mut out = vec![Expr::c(0.0); k_dim];
-                for j in 0..z_u_len {
-                    #[allow(clippy::cast_precision_loss)]
-                    let jf = (j + 1) as f64;
-                    let u = Expr::slot(u_offset + j);
-                    let pos = 1.0 / (jf * (jf + 1.0)).sqrt();
-                    let neg = -jf * pos;
-                    for slot in out.iter_mut().take(j + 1) {
-                        *slot = slot.clone() + Expr::c(pos) * u.clone();
+                let mut out = Vec::with_capacity(c_len);
+                for r in 0..rows {
+                    let u_base = u_offset + r * z_u_len;
+                    let mut row_out = vec![Expr::c(0.0); k_dim];
+                    for j in 0..z_u_len {
+                        #[allow(clippy::cast_precision_loss)]
+                        let jf = (j + 1) as f64;
+                        let u = Expr::slot(u_base + j);
+                        let pos = 1.0 / (jf * (jf + 1.0)).sqrt();
+                        let neg = -jf * pos;
+                        for slot in row_out.iter_mut().take(j + 1) {
+                            *slot = slot.clone() + Expr::c(pos) * u.clone();
+                        }
+                        row_out[j + 1] = row_out[j + 1].clone() + Expr::c(neg) * u;
                     }
-                    out[j + 1] = out[j + 1].clone() + Expr::c(neg) * u;
+                    out.extend(row_out.into_iter().map(FgVal::Pure));
                 }
-                out.into_iter().map(FgVal::Pure).collect()
+                out
             }
             Some(BijectorKind::CholCorr { dim }) => {
                 let n = self.dim_sizes[dim];
-                let mut mat = vec![Expr::c(0.0); n * n];
+                let count = c_len / (n * n);
+                let mut out = Vec::with_capacity(c_len);
                 let mut u_idx = u_offset;
-                for i in 0..n {
-                    let mut half_log_scale = Expr::c(0.0);
-                    for j in 0..i {
-                        let u = Expr::slot(u_idx);
-                        u_idx += 1;
-                        let two_u = Expr::c(2.0) * u;
-                        let z = Expr::c(2.0) * two_u.clone().sigmoid() - Expr::c(1.0);
-                        let half_l =
-                            Expr::c(LN_2) + Expr::c(0.5) * two_u.clone() - two_u.softplus();
-                        mat[i * n + j] = z * half_log_scale.clone().exp();
-                        jac_terms.push(FgVal::Pure(Expr::c(2.0) * half_l.clone()));
-                        if j > 0 {
-                            jac_terms.push(FgVal::Pure(half_log_scale.clone()));
+                for _ in 0..count {
+                    let mut mat = vec![Expr::c(0.0); n * n];
+                    for i in 0..n {
+                        let mut half_log_scale = Expr::c(0.0);
+                        for j in 0..i {
+                            let u = Expr::slot(u_idx);
+                            u_idx += 1;
+                            let two_u = Expr::c(2.0) * u;
+                            let z = Expr::c(2.0) * two_u.clone().sigmoid() - Expr::c(1.0);
+                            let half_l =
+                                Expr::c(LN_2) + Expr::c(0.5) * two_u.clone() - two_u.softplus();
+                            mat[i * n + j] = z * half_log_scale.clone().exp();
+                            jac_terms.push(FgVal::Pure(Expr::c(2.0) * half_l.clone()));
+                            if j > 0 {
+                                jac_terms.push(FgVal::Pure(half_log_scale.clone()));
+                            }
+                            half_log_scale = half_log_scale + half_l;
                         }
-                        half_log_scale = half_log_scale + half_l;
+                        mat[i * n + i] = half_log_scale.exp();
                     }
-                    mat[i * n + i] = half_log_scale.exp();
+                    out.extend(mat.into_iter().map(FgVal::Pure));
                 }
-                mat.into_iter().map(FgVal::Pure).collect()
+                out
             }
-            Some(_) => {
-                let deps: BTreeSet<usize> = (u_offset..u_offset + u_len).collect();
-                jac_terms.push(FgVal::Opaque(deps.clone()));
-                vec![FgVal::Opaque(deps); c_len]
+            Some(BijectorKind::SpdChol { rows, cols }) => {
+                let m = self.dim_sizes[rows];
+                let n = self.dim_sizes[cols];
+                let count = c_len / (m * n);
+                let mut out = Vec::with_capacity(c_len);
+                let mut u_idx = u_offset;
+                for _ in 0..count {
+                    let mut mat = vec![Expr::c(0.0); m * n];
+                    for i in 0..m {
+                        let max_j = i.min(n - 1);
+                        for j in 0..=max_j {
+                            let u = Expr::slot(u_idx);
+                            u_idx += 1;
+                            if i == j {
+                                mat[i * n + j] = u.clone().exp();
+                                jac_terms.push(FgVal::Pure(u));
+                            } else {
+                                mat[i * n + j] = u;
+                            }
+                        }
+                    }
+                    out.extend(mat.into_iter().map(FgVal::Pure));
+                }
+                out
+            }
+            Some(BijectorKind::Spd { dim }) => {
+                let d = self.dim_sizes[dim];
+                let count = c_len / (d * d);
+                let mut out = Vec::with_capacity(c_len);
+                let mut u_idx = u_offset;
+                for _ in 0..count {
+                    let mut l_mat = vec![Expr::c(0.0); d * d];
+                    for i in 0..d {
+                        for j in 0..=i {
+                            let u = Expr::slot(u_idx);
+                            u_idx += 1;
+                            if i == j {
+                                l_mat[i * d + j] = u.clone().exp();
+                                #[allow(clippy::cast_precision_loss)]
+                                let weight = (d - i + 1) as f64;
+                                jac_terms.push(FgVal::Pure(Expr::c(weight) * u));
+                            } else {
+                                l_mat[i * d + j] = u;
+                            }
+                        }
+                    }
+                    #[allow(clippy::cast_precision_loss)]
+                    jac_terms.push(FgVal::Pure(Expr::c((d as f64) * LN_2)));
+                    let mut sigma = vec![Expr::c(0.0); d * d];
+                    for i in 0..d {
+                        for j in 0..=i {
+                            let dot = sum_pure_exprs(
+                                (0..=j)
+                                    .map(|k| l_mat[i * d + k].clone() * l_mat[j * d + k].clone())
+                                    .collect(),
+                            );
+                            sigma[i * d + j] = dot.clone();
+                            if i != j {
+                                sigma[j * d + i] = dot;
+                            }
+                        }
+                    }
+                    out.extend(sigma.into_iter().map(FgVal::Pure));
+                }
+                out
+            }
+            Some(BijectorKind::UnitVector { dim }) => {
+                let k_dim = self.dim_sizes[dim];
+                let rows = c_len / k_dim;
+                let mut out = Vec::with_capacity(c_len);
+                for r in 0..rows {
+                    let base = u_offset + r * k_dim;
+                    let norm_sq =
+                        sum_pure_exprs((0..k_dim).map(|j| Expr::slot(base + j).square()).collect());
+                    let guard = (norm_sq.clone() - Expr::c(UNIT_VECTOR_MIN_NORM_SQ))
+                        .apply(UnOp::AssertPosFinite);
+                    let inv_norm = norm_sq.clone().sqrt().recip();
+                    for j in 0..k_dim {
+                        out.push(FgVal::Pure(Expr::slot(base + j) * inv_norm.clone()));
+                    }
+                    jac_terms.push(FgVal::Pure(guard + Expr::c(-0.5) * norm_sq));
+                }
+                out
             }
         };
 
@@ -904,6 +1015,37 @@ impl FgLowerCtx<'_> {
             FgTensor::from_vec(v.ty.dims.clone(), shape.to_vec(), data),
         );
         Ok(())
+    }
+
+    fn lower_bound_for_var(
+        &mut self,
+        bound: ExprId,
+        var_dims: &[DimId],
+        var_shape: &[usize],
+        c_len: usize,
+    ) -> Result<Vec<FgVal>, String> {
+        if !expr_uses_plate_index(&self.density.exprs, bound) {
+            let t = self.lower_expr(bound)?;
+            let mut out = Vec::with_capacity(c_len);
+            for flat in 0..c_len {
+                let coords = decode_flat_coords(flat, var_shape);
+                out.push(project_fg_tensor_elem(&t, var_dims, &coords)?);
+            }
+            return Ok(out);
+        }
+        let saved_plates = self.plate_indices.clone();
+        let mut out = Vec::with_capacity(c_len);
+        for flat in 0..c_len {
+            let coords = decode_flat_coords(flat, var_shape);
+            self.plate_indices = saved_plates.clone();
+            for (&dim, &coord) in var_dims.iter().zip(&coords) {
+                self.plate_indices.entry(dim).or_insert(coord);
+            }
+            let t = self.lower_expr(bound)?;
+            out.push(project_fg_tensor_elem(&t, var_dims, &coords)?);
+        }
+        self.plate_indices = saved_plates;
+        Ok(out)
     }
 
     fn lower_expr(&mut self, id: ExprId) -> Result<FgTensor, String> {
@@ -5289,32 +5431,99 @@ fn unconstrained_len_for_var(
             BijectorKind::Identity
             | BijectorKind::LowerExp { .. }
             | BijectorKind::UpperNegExp { .. }
-            | BijectorKind::IntervalLogit { .. }
-            | BijectorKind::OrderedExp { .. },
+            | BijectorKind::IntervalLogit { .. },
         ) => Ok(c_len),
-        Some(BijectorKind::Simplex { dim }) => {
+        Some(
+            BijectorKind::OrderedExp { dim }
+            | BijectorKind::PositiveOrdered { dim }
+            | BijectorKind::UnitVector { dim },
+        ) => {
             let k = dim_sizes[dim];
-            if k == 0 || c_len == 0 || !c_len.is_multiple_of(k) {
-                return Err(format!("Simplex `{}` invalid len", v.name));
+            if k == 0 || c_len == 0 || !c_len.is_multiple_of(k) || v.ty.dims.last() != Some(dim) {
+                return Err(format!("{bij:?} `{}` invalid len", v.name));
+            }
+            Ok(c_len)
+        }
+        Some(BijectorKind::Simplex { dim } | BijectorKind::ZeroSum { dim }) => {
+            let k = dim_sizes[dim];
+            if k == 0 || c_len == 0 || !c_len.is_multiple_of(k) || v.ty.dims.last() != Some(dim) {
+                return Err(format!("{bij:?} `{}` invalid len", v.name));
             }
             Ok((c_len / k) * k.saturating_sub(1))
         }
-        Some(BijectorKind::ZeroSum { dim }) => {
-            let k = dim_sizes[dim];
-            if k == 0 || c_len != k {
-                return Err(format!("ZeroSum `{}` invalid len", v.name));
-            }
-            Ok(k.saturating_sub(1))
-        }
         Some(BijectorKind::CholCorr { dim }) => {
             let k = dim_sizes[dim];
-            if k == 0 || c_len != k * k {
+            let mat_len = k * k;
+            let n = v.ty.dims.len();
+            if k == 0
+                || c_len == 0
+                || !c_len.is_multiple_of(mat_len)
+                || n < 2
+                || v.ty.dims[n - 2] != *dim
+                || v.ty.dims[n - 1] != *dim
+            {
                 return Err(format!("CholCorr `{}` invalid len", v.name));
             }
-            Ok(k * k.saturating_sub(1) / 2)
+            Ok((c_len / mat_len) * (k * k.saturating_sub(1) / 2))
         }
-        Some(other) => Err(format!("unsupported bijector {other:?} on `{}`", v.name)),
+        Some(BijectorKind::SpdChol { rows, cols }) => {
+            let m = dim_sizes[rows];
+            let k = dim_sizes[cols];
+            let mat_len = m * k;
+            let n = v.ty.dims.len();
+            if m == 0
+                || k == 0
+                || k > m
+                || c_len == 0
+                || !c_len.is_multiple_of(mat_len)
+                || n < 2
+                || v.ty.dims[n - 2] != *rows
+                || v.ty.dims[n - 1] != *cols
+            {
+                return Err(format!("SpdChol `{}` invalid len", v.name));
+            }
+            Ok((c_len / mat_len) * chol_cov_packed_len(m, k))
+        }
+        Some(BijectorKind::Spd { dim }) => {
+            let k = dim_sizes[dim];
+            let mat_len = k * k;
+            let n = v.ty.dims.len();
+            if k == 0
+                || c_len == 0
+                || !c_len.is_multiple_of(mat_len)
+                || n < 2
+                || v.ty.dims[n - 2] != *dim
+                || v.ty.dims[n - 1] != *dim
+            {
+                return Err(format!("Spd `{}` invalid len", v.name));
+            }
+            Ok((c_len / mat_len) * (k * (k + 1) / 2))
+        }
     }
+}
+
+fn project_fg_tensor_elem(
+    t: &FgTensor,
+    var_dims: &[DimId],
+    var_coords: &[usize],
+) -> Result<FgVal, String> {
+    if t.dims.is_empty() && t.data.len() == 1 {
+        return Ok(t.data[0].clone());
+    }
+    let mut flat = 0usize;
+    for (&d, &sz) in t.dims.iter().zip(&t.shape) {
+        let coord = var_dims
+            .iter()
+            .zip(var_coords)
+            .find(|&(&vd, _)| vd == d)
+            .map(|(_, &c)| c)
+            .ok_or_else(|| format!("support bound dim {d:?} not present in variable dims"))?;
+        flat = flat * sz + coord;
+    }
+    t.data
+        .get(flat)
+        .cloned()
+        .ok_or_else(|| format!("support bound index {flat} out of bounds {}", t.data.len()))
 }
 
 fn topo_sort_state_vars(
@@ -5472,19 +5681,6 @@ fn collect_direct_vars(
                 collect_direct_vars(density, e, out);
             }
         }
-    }
-}
-
-fn bcast_elem(t: &FgTensor, idx: usize) -> Result<FgVal, String> {
-    if t.data.len() == 1 {
-        Ok(t.data[0].clone())
-    } else if idx < t.data.len() {
-        Ok(t.data[idx].clone())
-    } else {
-        Err(format!(
-            "broadcast index {idx} out of range for len {}",
-            t.data.len()
-        ))
     }
 }
 

@@ -87,21 +87,62 @@ enum Support {
     Interval(Expr, Expr),
     Simplex(Dim),
     Ordered(Dim),
+    PositiveOrdered(Dim),
+    ZeroSum(Dim),
+    UnitVector(Dim),
     CholeskyCorr(Dim),
+    CholeskyCov(Dim, Dim),
+    Spd(Dim),
 }
 
 impl Support {
     fn range(&self) -> Range {
         match self {
-            Self::Real | Self::Ordered(_) => Range::ALL,
-            Self::Positive => Range::POSITIVE,
+            Self::Real
+            | Self::Ordered(_)
+            | Self::ZeroSum(_)
+            | Self::CholeskyCov(_, _)
+            | Self::Spd(_) => Range::ALL,
+            Self::Positive | Self::PositiveOrdered(_) => Range::POSITIVE,
             Self::Unit => Range::UNIT,
             Self::Simplex(_) => Range::SIMPLEX,
-            Self::CholeskyCorr(_) => Range::closed(-1.0, 1.0),
+            Self::CholeskyCorr(_) | Self::UnitVector(_) => Range::closed(-1.0, 1.0),
             Self::Lower(lo) => Range::open(lo.range().lo, f64::INFINITY),
             Self::Upper(hi) => Range::open(f64::NEG_INFINITY, hi.range().hi),
             Self::Interval(lo, hi) => Range::open(lo.range().lo, hi.range().hi),
         }
+    }
+
+    const fn intrinsic_rank(&self) -> usize {
+        match self {
+            Self::Simplex(_)
+            | Self::Ordered(_)
+            | Self::PositiveOrdered(_)
+            | Self::ZeroSum(_)
+            | Self::UnitVector(_) => 1,
+            Self::CholeskyCorr(_) | Self::CholeskyCov(_, _) | Self::Spd(_) => 2,
+            Self::Real
+            | Self::Positive
+            | Self::Unit
+            | Self::Lower(_)
+            | Self::Upper(_)
+            | Self::Interval(_, _) => 0,
+        }
+    }
+
+    fn at_plates(&self, target_plates: &[Plate]) -> Result<Self, Refusal> {
+        if target_plates.is_empty() {
+            return Ok(self.clone());
+        }
+        Ok(match self {
+            Self::Lower(lo) => Self::Lower(lo.clone().at_plates(target_plates)?),
+            Self::Upper(hi) => Self::Upper(hi.clone().at_plates(target_plates)?),
+            Self::Interval(lo, hi) => Self::Interval(
+                lo.clone().at_plates(target_plates)?,
+                hi.clone().at_plates(target_plates)?,
+            ),
+            other => other.clone(),
+        })
     }
 }
 
@@ -494,7 +535,7 @@ impl Emitter {
         // Data can lie on a bound.
         match decl.ty.base {
             StanBaseType::Simplex => Range::closed(0.0, 1.0),
-            StanBaseType::CorrMatrix => Range::closed(-1.0, 1.0),
+            StanBaseType::CorrMatrix | StanBaseType::UnitVector => Range::closed(-1.0, 1.0),
             StanBaseType::PositiveOrdered => Range::NONNEGATIVE,
             _ => Range::closed(lo, hi),
         }
@@ -561,27 +602,25 @@ impl Emitter {
 
     fn support(&mut self, decl: &StanDecl, ty: &Ty) -> Res<Support> {
         let intrinsic = match &ty.shape {
-            Shape::Vector(d) | Shape::Matrix(d, _) => Some(d.clone()),
+            Shape::Vector(d) => Some((d.clone(), None)),
+            Shape::Matrix(r, c) => Some((r.clone(), Some(c.clone()))),
             _ => None,
         };
         match (decl.ty.base, intrinsic) {
-            (StanBaseType::Simplex, Some(d)) => return Ok(Support::Simplex(d)),
-            (StanBaseType::Ordered, Some(d)) => return Ok(Support::Ordered(d)),
-            (StanBaseType::CholeskyFactorCorr, Some(d)) => return Ok(Support::CholeskyCorr(d)),
-            (StanBaseType::PositiveOrdered, _) => {
-                return refuse(
-                    "positive_ordered",
-                    "`.num` has `ordered[K]` without a lower bound; model the logarithm as `ordered`",
-                )
-                .map_err(|r| r.at(decl.line));
+            (StanBaseType::Simplex, Some((d, None))) => return Ok(Support::Simplex(d)),
+            (StanBaseType::Ordered, Some((d, None))) => return Ok(Support::Ordered(d)),
+            (StanBaseType::PositiveOrdered, Some((d, None))) => {
+                return Ok(Support::PositiveOrdered(d));
             }
-            (StanBaseType::CovMatrix, _) => {
-                return refuse(
-                    "cov_matrix parameter",
-                    "`.num` has no `cov_matrix` parameter bijector; parameterize via `chol_corr` + positive scales (`diag(tau) @ L`)",
-                )
-                .map_err(|r| r.at(decl.line));
+            (StanBaseType::SumToZeroVector, Some((d, None))) => return Ok(Support::ZeroSum(d)),
+            (StanBaseType::UnitVector, Some((d, None))) => return Ok(Support::UnitVector(d)),
+            (StanBaseType::CholeskyFactorCorr, Some((d, Some(_)))) => {
+                return Ok(Support::CholeskyCorr(d));
             }
+            (StanBaseType::CholeskyFactorCov, Some((r, Some(c)))) => {
+                return Ok(Support::CholeskyCov(r, c));
+            }
+            (StanBaseType::CovMatrix, Some((d, Some(_)))) => return Ok(Support::Spd(d)),
             (StanBaseType::CorrMatrix, _) => {
                 return refuse(
                     "corr_matrix parameter",
@@ -589,24 +628,18 @@ impl Emitter {
                 )
                 .map_err(|r| r.at(decl.line));
             }
-            (StanBaseType::CholeskyFactorCov, _) => {
-                return refuse(
-                    "cholesky_factor_cov parameter",
-                    "`.num` has no `cholesky_factor_cov` parameter bijector; use `cholesky_factor_corr` with positive scales",
-                )
-                .map_err(|r| r.at(decl.line));
-            }
             _ => {}
         }
+        let target_dims = ty.dims();
         let mut bound = |bound: &Option<StanExpr>| -> Res<Option<Expr>> {
             let Some(expr) = bound else {
                 return Ok(None);
             };
             let value = self.scope.expr(expr, decl.line)?;
-            if !value.ty.is_scalar() {
+            if !value.ty.is_scalar() && value.ty.dims() != target_dims {
                 return refuse(
-                    format!("element-wise bounds on {}", decl.name),
-                    "`.num` bounds are scalar; use a unit-interval parameter and rescale it: `x = lower + (upper - lower) .* u`",
+                    format!("mismatched element-wise bounds on {}", decl.name),
+                    "element-wise bounds must be scalar or match the parameter's dimensions",
                 )
                 .map_err(|r| r.at(decl.line));
             }
@@ -686,10 +719,7 @@ impl Emitter {
             range: param.support.range(),
         };
         let target = Expr::new(node, param.ty.clone());
-        let array_of_intrinsic = matches!(
-            param.support,
-            Support::Simplex(_) | Support::Ordered(_) | Support::CholeskyCorr(_)
-        ) && !param.ty.array.is_empty();
+        let array_of_intrinsic = param.support.intrinsic_rank() > 0 && !param.ty.array.is_empty();
         let (target, frames) = if array_of_intrinsic {
             let frames = self.batch_frames(&param.ty.array, param.line)?;
             (target.at_plates(&plates(&frames)).map_err(at)?, frames)
@@ -3272,6 +3302,8 @@ impl Emitter {
             StanBaseType::Simplex => is_softmax(value),
             StanBaseType::Ordered
             | StanBaseType::PositiveOrdered
+            | StanBaseType::SumToZeroVector
+            | StanBaseType::UnitVector
             | StanBaseType::CholeskyFactorCorr
             | StanBaseType::CovMatrix
             | StanBaseType::CorrMatrix
@@ -3820,10 +3852,8 @@ impl Emitter {
                     },
                     param.ty.clone(),
                 );
-                let array_of_intrinsic = matches!(
-                    param.support,
-                    Support::Simplex(_) | Support::Ordered(_) | Support::CholeskyCorr(_)
-                ) && !param.ty.array.is_empty();
+                let array_of_intrinsic =
+                    param.support.intrinsic_rank() > 0 && !param.ty.array.is_empty();
                 let (flat_target, flat_frames) = if array_of_intrinsic {
                     let frames = self.batch_frames(&param.ty.array, param.line)?;
                     (flat_target.at_plates(&plates(&frames)).map_err(at)?, frames)
@@ -4302,13 +4332,25 @@ impl Emitter {
             };
         }
         let param = self.target_param(&target);
-        // Intrinsic vectors are declared whole; `.num` broadcasts a scalar
-        // family over them.
-        let intrinsic = param.as_ref().is_some_and(|p| {
-            matches!(p.support, Support::Simplex(_) | Support::Ordered(_))
-                && target.ty.dims().last() == p.ty.dims().last()
-        });
-        let event = family.event_rank().max(usize::from(intrinsic));
+        // Intrinsic vectors (and rectangular Cholesky factors with distinct row/col dims) are
+        // declared whole; `.num` broadcasts a scalar family over them.
+        let intrinsic_rank = param
+            .as_ref()
+            .filter(|p| match &p.support {
+                Support::Simplex(_)
+                | Support::Ordered(_)
+                | Support::PositiveOrdered(_)
+                | Support::ZeroSum(_)
+                | Support::UnitVector(_) => target.ty.dims().last() == p.ty.dims().last(),
+                Support::CholeskyCov(r, c) if r != c => {
+                    let td = target.ty.dims();
+                    let pd = p.ty.dims();
+                    td.len() >= 2 && pd.len() >= 2 && td[td.len() - 2..] == pd[pd.len() - 2..]
+                }
+                _ => false,
+            })
+            .map_or(0, |p| p.support.intrinsic_rank());
+        let event = family.event_rank().max(intrinsic_rank);
         let Some(batch) = target.ty.rank().checked_sub(event) else {
             return refuse(
                 format!("scalar outcome of {raw_dist}"),
@@ -4433,10 +4475,7 @@ impl Emitter {
             && slice_cond.is_none()
             && !matches!(density.modifier, Modifier::Cens(..))
         {
-            let is_intrinsic_param = matches!(
-                param.support,
-                Support::Simplex(_) | Support::Ordered(_) | Support::CholeskyCorr(_)
-            );
+            let is_intrinsic_param = param.support.intrinsic_rank() > 0;
             let subs: &[Option<Expr>] = match &target.node {
                 Node::Index { subs, .. } => subs,
                 _ => &[],
@@ -4615,14 +4654,20 @@ impl Emitter {
         let at = |r: Refusal| r.at(line);
         let name = &param.name;
         // An implicit prior arrives as the whole variable.
-        let event = density.family.event_rank().max(usize::from(matches!(
-            param.support,
-            Support::Simplex(_) | Support::Ordered(_)
-        )));
+        let whole = param.support.intrinsic_rank();
+        let event = density.family.event_rank().max(whole);
         let (target, implicit) = if matches!(target.node, Node::Var { .. }) {
             let batch = target.ty.rank().saturating_sub(event);
             let frames = self.batch_frames(&target.ty.dims()[..batch], line)?;
-            (target.at_plates(&plates(&frames)).map_err(at)?, frames)
+            let batch_plates = plates(&frames);
+            for (idx, arg) in density.args.iter_mut().enumerate() {
+                let rank = dists::arg_rank(density.family, idx);
+                if arg.ty.rank() == rank + batch && !batch_plates.is_empty() {
+                    let moved = std::mem::replace(arg, Expr::int(0));
+                    *arg = moved.at_plates(&batch_plates).map_err(at)?;
+                }
+            }
+            (target.at_plates(&batch_plates).map_err(at)?, frames)
         } else {
             (target, Vec::new())
         };
@@ -4668,19 +4713,24 @@ impl Emitter {
             .map_err(at);
         }
 
-        let whole = match &param.support {
-            Support::Simplex(_) | Support::Ordered(_) => 1,
-            Support::CholeskyCorr(_) => 2,
-            _ => 0,
-        };
+        let whole = param.support.intrinsic_rank();
         if leading + whole > param.ty.rank() {
             return refuse(
                 format!("prior on single elements of {name}"),
-                "`.num` declares a simplex, an ordered vector or a Cholesky factor as a whole; give it one distribution",
+                "`.num` declares a constrained vector or matrix as a whole; give it one distribution",
             )
             .map_err(at);
         }
 
+        let target_plates: Vec<Plate> = subs[..leading]
+            .iter()
+            .flatten()
+            .filter_map(|s| match &s.node {
+                Node::Plate(p) => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+        let support = param.support.at_plates(&target_plates).map_err(at)?;
         self.fold_half(param, &mut density, line);
         Self::check_truncation(&density).map_err(at)?;
         self.facts.check(&target).map_err(at)?;
@@ -4691,7 +4741,7 @@ impl Emitter {
         let kind = LeafKind::Latent {
             name: name.clone(),
             target,
-            support: Box::new(param.support.clone()),
+            support: Box::new(support),
             density: Some(density),
         };
         Ok(self.leaf(implicit, kind, line))
@@ -5145,7 +5195,18 @@ fn annotation(
     let base = match support {
         Support::Simplex(d) => return format!(": simplex[{d}]"),
         Support::Ordered(d) => return format!(": ordered[{d}]"),
+        Support::PositiveOrdered(d) => return format!(": positive_ordered[{d}]"),
+        Support::ZeroSum(d) => return format!(": zero_sum[{d}]"),
+        Support::UnitVector(d) => return format!(": unit_vector[{d}]"),
         Support::CholeskyCorr(d) => return format!(": chol_corr[{d}]"),
+        Support::CholeskyCov(r, c) => {
+            return if r == c {
+                format!(": chol_cov[{r}]")
+            } else {
+                format!(": chol_cov[{r}, {c}]")
+            };
+        }
+        Support::Spd(d) => return format!(": spd[{d}]"),
         Support::Real if dims.is_empty() && family.is_none_or(|f| f.event_rank() == 0) => {
             return String::new();
         }
@@ -5200,12 +5261,28 @@ fn data_type(decl: &StanDecl, ty: &Ty, index: Option<&Dim>) -> String {
     );
     let (base, dims) = match (&ty.shape, decl.ty.base) {
         (Shape::Vector(d), StanBaseType::Simplex) => (format!("simplex[{d}]"), ty.array.clone()),
-        (Shape::Vector(d), StanBaseType::Ordered | StanBaseType::PositiveOrdered) => {
-            (format!("ordered[{d}]"), ty.array.clone())
+        (Shape::Vector(d), StanBaseType::Ordered) => (format!("ordered[{d}]"), ty.array.clone()),
+        (Shape::Vector(d), StanBaseType::PositiveOrdered) => {
+            (format!("positive_ordered[{d}]"), ty.array.clone())
+        }
+        (Shape::Vector(d), StanBaseType::SumToZeroVector) => {
+            (format!("zero_sum[{d}]"), ty.array.clone())
+        }
+        (Shape::Vector(d), StanBaseType::UnitVector) => {
+            (format!("unit_vector[{d}]"), ty.array.clone())
         }
         (Shape::Matrix(d, _), StanBaseType::CholeskyFactorCorr) => {
             (format!("chol_corr[{d}]"), ty.array.clone())
         }
+        (Shape::Matrix(r, c), StanBaseType::CholeskyFactorCov) => {
+            let base = if r == c {
+                format!("chol_cov[{r}]")
+            } else {
+                format!("chol_cov[{r}, {c}]")
+            };
+            (base, ty.array.clone())
+        }
+        (Shape::Matrix(d, _), StanBaseType::CovMatrix) => (format!("spd[{d}]"), ty.array.clone()),
         _ => {
             let base = match (
                 index,

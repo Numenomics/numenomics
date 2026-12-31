@@ -1,7 +1,7 @@
 //! Data-load sufficient statistics, fast reduced-space evaluator (`Posterior`/`Evaluator`),
 //! and exact Gaussian conditional reconstruction kernel `K(q, seed)` for Gate 2.
 
-mod bijectors;
+pub(crate) mod bijectors;
 mod collapsed_core;
 mod dense_gp;
 mod hmm;
@@ -542,7 +542,7 @@ impl ReducedPosterior {
             let bij_res = if !unconstrained {
                 Ok(VarBijector::Identity)
             } else if let Some(&bij_kind) = bijector_map.get(&v.id) {
-                resolve_var_bijector(&plan, data, &v.name, lv.c_len, bij_kind)
+                resolve_var_bijector(&plan, data, v, lv.c_len, bij_kind)
             } else {
                 Ok(VarBijector::Identity)
             };
@@ -648,7 +648,7 @@ impl ReducedPosterior {
                 }
                 VarBijector::Identity
             } else if let Some(&bij_kind) = bijector_map.get(&v.id) {
-                resolve_var_bijector(&plan, data, &v.name, c_len, bij_kind)?
+                resolve_var_bijector(&plan, data, v, c_len, bij_kind)?
             } else if matches!(v.ty.support, Support::Real) {
                 VarBijector::Identity
             } else {
@@ -849,9 +849,9 @@ impl ReducedPosterior {
                     PriorKind::Dirichlet(alpha)
                 }
                 DistFamily::LkjCorrChol => {
-                    let VarBijector::CholCorr { dim } = st.bijector else {
+                    let VarBijector::CholCorr { count: 1, dim } = st.bijector else {
                         return Err(format!(
-                            "lkj_corr_chol factor {:?} requires CholCorr variable",
+                            "lkj_corr_chol factor {:?} requires unplated CholCorr variable",
                             f.id
                         ));
                     };
@@ -885,8 +885,9 @@ impl ReducedPosterior {
             };
             #[allow(clippy::float_cmp)]
             let is_unit_interval = matches!(
-                st.bijector,
-                VarBijector::IntervalLogit(lo, hi) if lo == 0.0 && hi == 1.0
+                &st.bijector,
+                VarBijector::IntervalLogit(lo, hi)
+                    if lo.as_scalar() == Some(0.0) && hi.as_scalar() == Some(1.0)
             );
             priors.push(PriorFactor {
                 c_offset: st.c_offset,

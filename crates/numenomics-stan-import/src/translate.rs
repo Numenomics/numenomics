@@ -1239,7 +1239,7 @@ fn coerce_fn_value(context: &str, param: StanFnParam, arg: Expr) -> Result<Expr,
             }
             arg.promote_scalar(Scalar::Real)
         }
-        StanBaseType::Vector => {
+        StanBaseType::Vector | StanBaseType::SumToZeroVector | StanBaseType::UnitVector => {
             if !matches!(arg.ty.shape, Shape::Vector(_)) {
                 return mismatch();
             }
@@ -1300,7 +1300,9 @@ fn type_of(ty: &StanType, array: Vec<Dim>, sizes: &[Dim]) -> Option<Ty> {
             StanBaseType::Vector
             | StanBaseType::Simplex
             | StanBaseType::Ordered
-            | StanBaseType::PositiveOrdered,
+            | StanBaseType::PositiveOrdered
+            | StanBaseType::SumToZeroVector
+            | StanBaseType::UnitVector,
             [d],
         ) => Shape::Vector(d.clone()),
         (StanBaseType::RowVector, [d]) => Shape::RowVector(d.clone()),
@@ -1318,12 +1320,16 @@ fn type_of(ty: &StanType, array: Vec<Dim>, sizes: &[Dim]) -> Option<Ty> {
     };
     let mut out = Ty::new(scalar, array, shape);
     if ty.base == StanBaseType::CholeskyFactorCorr
-        || (ty.base == StanBaseType::CholeskyFactorCov && sizes.len() == 1)
+        || (ty.base == StanBaseType::CholeskyFactorCov
+            && (sizes.len() == 1 || (sizes.len() == 2 && sizes[0] == sizes[1])))
     {
         out.tri = Tri::Cholesky;
     }
     if ty.base == StanBaseType::Simplex {
         out.simplex = true;
+    }
+    if matches!(ty.base, StanBaseType::CovMatrix | StanBaseType::CorrMatrix) {
+        out.symmetric = true;
     }
     Some(out)
 }

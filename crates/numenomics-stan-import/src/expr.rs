@@ -62,6 +62,8 @@ pub(crate) struct Ty {
     pub(crate) tri: Tri,
     /// Structurally proven simplex vector (declared `simplex[K]` or `softmax(...)`).
     pub(crate) simplex: bool,
+    /// Structurally proven symmetric matrix (declared `cov_matrix[D]` or `corr_matrix[D]`).
+    pub(crate) symmetric: bool,
 }
 
 impl Ty {
@@ -72,6 +74,7 @@ impl Ty {
             shape,
             tri: Tri::General,
             simplex: false,
+            symmetric: false,
         }
     }
 
@@ -138,6 +141,7 @@ impl Ty {
         }
         ty.tri = Tri::General;
         ty.simplex = false;
+        ty.symmetric = false;
         ty.shape = match (ty.shape, axis - ty.array.len(), with) {
             (Shape::Vector(_), _, Some(d)) => Shape::Vector(d.clone()),
             (Shape::RowVector(_), _, Some(d)) => Shape::RowVector(d.clone()),
@@ -568,6 +572,7 @@ impl Expr {
         ty.scalar = scalar;
         ty.tri = Tri::General;
         ty.simplex = false;
+        ty.symmetric = false;
         match arg.node {
             // Keep a transpose outermost, where products and indexing can use it.
             Node::Transpose(inner) => {
@@ -782,7 +787,7 @@ impl Expr {
 
     /// Whether Stan's symmetry check on a covariance matrix always passes.
     pub(crate) fn is_symmetric(&self) -> bool {
-        if !self.depends_on_param() {
+        if self.ty.symmetric || !self.depends_on_param() {
             return true;
         }
         match &self.node {
@@ -805,6 +810,7 @@ impl Expr {
         let mut ty = self.ty.clone();
         ty.tri = Tri::General;
         ty.simplex = false;
+        ty.symmetric = false;
         ty.shape = match ty.shape {
             Shape::Vector(d) => Shape::RowVector(d),
             Shape::RowVector(d) => Shape::Vector(d),
@@ -1483,6 +1489,7 @@ impl Expr {
         let mut ty = self.ty.clone();
         ty.tri = Tri::General;
         ty.simplex = false;
+        ty.symmetric = false;
         ty.shape = match ty.shape {
             _ if !ty.array.is_empty() => return Err(not_liftable()),
             Shape::Scalar => Shape::Vector(var.dim.clone()),

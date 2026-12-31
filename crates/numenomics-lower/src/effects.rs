@@ -345,7 +345,7 @@ impl PriorPredictive {
             let complete = drawn[&var.id].iter().all(|&d| d);
             if let Some(buf) = values.get_mut(&var.id) {
                 if prefix.is_none()
-                    && let Support::Ordered(dim) = var.ty.support
+                    && let Support::Ordered(dim) | Support::PositiveOrdered(dim) = var.ty.support
                     && complete
                     && is_exchangeable(model, factor, dim)
                 {
@@ -1200,6 +1200,7 @@ impl<'a> EffectEnv<'a> {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) const fn model(&self) -> &'a Model {
         self.ctx.model()
     }

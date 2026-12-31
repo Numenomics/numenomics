@@ -1,40 +1,119 @@
 //! Pass 6 support bijectors: forward, inverse, log|det J|, and exact VJP.
+//!
+//! All v0.10.0 Tier-1 bijectors (`PositiveOrdered`, `ZeroSum` + plated, `SpdChol` square &
+//! rectangular, composite `Spd` with exact Bartlett Jacobian, `UnitVector` radial-projection
+//! embedding, and vector-valued `LowerExp`/`UpperNegExp`/`IntervalLogit`) match
+//! `pudding/lean/src/NumenomicsPPL/BijectorsV010.lean` (`pudding@7693f8fb`) 1-for-1.
 
 use super::BoundData;
 use super::priors::const_f64;
 use crate::plan::{CompiledPlan, resolve_dim_len_checked};
-use numenomics_core::special::{sigmoid, softplus};
-use numenomics_model::BijectorKind;
+use numenomics_core::simd::cholesky_packed_in_place;
+use numenomics_core::special::{log_sigmoid, sigmoid, softplus};
+use numenomics_model::{
+    Atom, BijectorKind, DimId, ExprId, ExprKind, ExprStore, LinOp, Literal, MapOp, VarDecl,
+};
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::LN_2;
 
-/// Typed Pass 6 bijector transform for a surviving state variable.
-#[derive(Debug, Clone, Copy)]
-pub(super) enum VarBijector {
-    Identity,
-    LowerExp(f64),
-    UpperNegExp(f64),
-    IntervalLogit(f64, f64),
-    OrderedExp { dim: usize },
-    Simplex { rows: usize, dim: usize },
-    ZeroSum { dim: usize },
-    CholCorr { dim: usize },
+/// Minimum squared Euclidean norm `‖z‖₂²` accepted by the `UnitVector` radial projection
+/// (`‖z‖₂ > 1e-15`), preventing division by zero or blowup near the origin.
+pub(crate) const UNIT_VECTOR_MIN_NORM_SQ: f64 = 1e-30;
+
+/// Per-element or scalar static/data support bound values.
+#[derive(Debug, Clone)]
+pub(super) enum BoundValues {
+    Scalar(f64),
+    PerElem(Vec<f64>),
 }
 
-impl VarBijector {
-    pub(super) const fn unconstrained_len(self, constrained_len: usize) -> usize {
+impl BoundValues {
+    #[inline]
+    pub(super) const fn as_scalar(&self) -> Option<f64> {
         match self {
-            Self::Identity
-            | Self::OrderedExp { .. }
-            | Self::LowerExp(_)
-            | Self::UpperNegExp(_)
-            | Self::IntervalLogit(_, _) => constrained_len,
-            Self::Simplex { rows, dim } => rows * dim.saturating_sub(1),
-            Self::ZeroSum { dim } => dim.saturating_sub(1),
-            Self::CholCorr { dim } => dim * dim.saturating_sub(1) / 2,
+            Self::Scalar(v) => Some(*v),
+            Self::PerElem(_) => None,
         }
     }
 
-    pub(super) fn forward(self, u: &[f64], x_out: &mut [f64]) -> Result<f64, String> {
+    #[inline]
+    fn get(&self, idx: usize) -> f64 {
+        match self {
+            Self::Scalar(v) => *v,
+            Self::PerElem(v) => v[idx],
+        }
+    }
+}
+
+/// Typed Pass 6 bijector transform for a surviving state variable.
+#[derive(Debug, Clone)]
+pub(super) enum VarBijector {
+    Identity,
+    LowerExp(BoundValues),
+    UpperNegExp(BoundValues),
+    IntervalLogit(BoundValues, BoundValues),
+    OrderedExp {
+        rows: usize,
+        dim: usize,
+    },
+    PositiveOrdered {
+        rows: usize,
+        dim: usize,
+    },
+    Simplex {
+        rows: usize,
+        dim: usize,
+    },
+    ZeroSum {
+        rows: usize,
+        dim: usize,
+    },
+    CholCorr {
+        count: usize,
+        dim: usize,
+    },
+    SpdChol {
+        count: usize,
+        rows: usize,
+        cols: usize,
+    },
+    Spd {
+        count: usize,
+        dim: usize,
+    },
+    UnitVector {
+        rows: usize,
+        dim: usize,
+    },
+}
+
+/// Number of unconstrained packed lower-triangular entries in an `rows × cols` matrix (`cols ≤ rows`).
+#[inline]
+pub(crate) const fn chol_cov_packed_len(rows: usize, cols: usize) -> usize {
+    rows * cols - cols * cols.saturating_sub(1) / 2
+}
+
+impl VarBijector {
+    pub(super) const fn unconstrained_len(&self, constrained_len: usize) -> usize {
+        match *self {
+            Self::Identity
+            | Self::OrderedExp { .. }
+            | Self::PositiveOrdered { .. }
+            | Self::UnitVector { .. }
+            | Self::LowerExp(_)
+            | Self::UpperNegExp(_)
+            | Self::IntervalLogit(_, _) => constrained_len,
+            Self::Simplex { rows, dim } | Self::ZeroSum { rows, dim } => {
+                rows * dim.saturating_sub(1)
+            }
+            Self::CholCorr { count, dim } => count * (dim * dim.saturating_sub(1) / 2),
+            Self::SpdChol { count, rows, cols } => count * chol_cov_packed_len(rows, cols),
+            Self::Spd { count, dim } => count * (dim * (dim + 1) / 2),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn forward(&self, u: &[f64], x_out: &mut [f64]) -> Result<f64, String> {
         match self {
             Self::Identity => {
                 x_out.copy_from_slice(u);
@@ -42,8 +121,8 @@ impl VarBijector {
             }
             Self::LowerExp(lo) => {
                 let mut log_jac = 0.0;
-                for (&ui, xi) in u.iter().zip(x_out.iter_mut()) {
-                    *xi = lo + ui.exp();
+                for (i, (&ui, xi)) in u.iter().zip(x_out.iter_mut()).enumerate() {
+                    *xi = lo.get(i) + ui.exp();
                     if !xi.is_finite() {
                         return Err("LowerExp forward overflowed".into());
                     }
@@ -56,8 +135,8 @@ impl VarBijector {
             }
             Self::UpperNegExp(hi) => {
                 let mut log_jac = 0.0;
-                for (&ui, xi) in u.iter().zip(x_out.iter_mut()) {
-                    *xi = hi - ui.exp();
+                for (i, (&ui, xi)) in u.iter().zip(x_out.iter_mut()).enumerate() {
+                    *xi = hi.get(i) - ui.exp();
                     if !xi.is_finite() {
                         return Err("UpperNegExp forward overflowed".into());
                     }
@@ -69,110 +148,282 @@ impl VarBijector {
                 Ok(log_jac)
             }
             Self::IntervalLogit(lo, hi) => {
-                let width = hi - lo;
-                if width <= 0.0 || !width.is_finite() {
-                    return Err("interval bijector requires hi > lo".into());
-                }
-                let ln_width = width.ln();
                 let mut log_jac = 0.0;
-                for (&val, xi) in u.iter().zip(x_out.iter_mut()) {
+                for (i, (&val, xi)) in u.iter().zip(x_out.iter_mut()).enumerate() {
+                    let l = lo.get(i);
+                    let h = hi.get(i);
+                    let width = h - l;
+                    if width <= 0.0 || !width.is_finite() {
+                        return Err(format!(
+                            "interval bijector requires hi > lo at index {i} (got lo={l}, hi={h})"
+                        ));
+                    }
                     // Measure from the nearer bound, so the distance to it is never absorbed.
                     *xi = if val <= 0.0 {
-                        lo + width * sigmoid(val)
+                        l + width * sigmoid(val)
                     } else {
-                        hi - width * sigmoid(-val)
+                        h - width * sigmoid(-val)
                     };
-                    log_jac += ln_width - softplus(-val) - softplus(val);
+                    if !xi.is_finite() {
+                        return Err("IntervalLogit forward produced non-finite value".into());
+                    }
+                    // Exact branch-wise overflow-safe log-Jacobian (`vecIntervalLogitJac_log_abs_det`).
+                    log_jac += width.ln() + log_sigmoid(val) + log_sigmoid(-val);
+                }
+                if !log_jac.is_finite() {
+                    return Err("IntervalLogit forward produced non-finite log-Jacobian".into());
                 }
                 Ok(log_jac)
             }
-            Self::OrderedExp { dim } => ordered_forward(dim, u, x_out),
+            Self::OrderedExp { rows, dim } => {
+                let mut log_jac = 0.0;
+                for row in 0..*rows {
+                    log_jac += ordered_forward(
+                        *dim,
+                        &u[row * dim..(row + 1) * dim],
+                        &mut x_out[row * dim..(row + 1) * dim],
+                    )?;
+                }
+                Ok(log_jac)
+            }
+            Self::PositiveOrdered { rows, dim } => {
+                let mut log_jac = 0.0;
+                for row in 0..*rows {
+                    log_jac += positive_ordered_forward(
+                        *dim,
+                        &u[row * dim..(row + 1) * dim],
+                        &mut x_out[row * dim..(row + 1) * dim],
+                    )?;
+                }
+                Ok(log_jac)
+            }
             Self::Simplex { rows, dim } => {
                 let u_row = dim.saturating_sub(1);
                 let mut log_jac = 0.0;
-                for row in 0..rows {
+                for row in 0..*rows {
                     log_jac += simplex_forward(
-                        dim,
+                        *dim,
                         &u[row * u_row..(row + 1) * u_row],
                         &mut x_out[row * dim..(row + 1) * dim],
                     )?;
                 }
                 Ok(log_jac)
             }
-            Self::ZeroSum { dim } => {
-                zero_sum_forward(dim, u, x_out);
+            Self::ZeroSum { rows, dim } => {
+                let u_row = dim.saturating_sub(1);
+                for row in 0..*rows {
+                    zero_sum_forward(
+                        *dim,
+                        &u[row * u_row..(row + 1) * u_row],
+                        &mut x_out[row * dim..(row + 1) * dim],
+                    );
+                }
                 Ok(0.0)
             }
-            Self::CholCorr { dim } => chol_corr_forward(dim, u, x_out),
+            Self::CholCorr { count, dim } => {
+                let u_mat = dim * dim.saturating_sub(1) / 2;
+                let c_mat = dim * dim;
+                let mut log_jac = 0.0;
+                for b in 0..*count {
+                    log_jac += chol_corr_forward(
+                        *dim,
+                        &u[b * u_mat..(b + 1) * u_mat],
+                        &mut x_out[b * c_mat..(b + 1) * c_mat],
+                    )?;
+                }
+                Ok(log_jac)
+            }
+            Self::SpdChol { count, rows, cols } => {
+                let u_mat = chol_cov_packed_len(*rows, *cols);
+                let c_mat = rows * cols;
+                let mut log_jac = 0.0;
+                for b in 0..*count {
+                    log_jac += spd_chol_forward(
+                        *rows,
+                        *cols,
+                        &u[b * u_mat..(b + 1) * u_mat],
+                        &mut x_out[b * c_mat..(b + 1) * c_mat],
+                    )?;
+                }
+                Ok(log_jac)
+            }
+            Self::Spd { count, dim } => {
+                let u_mat = dim * (dim + 1) / 2;
+                let c_mat = dim * dim;
+                let mut log_jac = 0.0;
+                for b in 0..*count {
+                    log_jac += spd_forward(
+                        *dim,
+                        &u[b * u_mat..(b + 1) * u_mat],
+                        &mut x_out[b * c_mat..(b + 1) * c_mat],
+                    )?;
+                }
+                Ok(log_jac)
+            }
+            Self::UnitVector { rows, dim } => {
+                let mut log_pot = 0.0;
+                for row in 0..*rows {
+                    log_pot += unit_vector_forward(
+                        *dim,
+                        &u[row * dim..(row + 1) * dim],
+                        &mut x_out[row * dim..(row + 1) * dim],
+                    )?;
+                }
+                Ok(log_pot)
+            }
         }
     }
 
-    pub(super) fn inverse(self, x: &[f64], u_out: &mut [f64]) -> Result<(), String> {
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn inverse(&self, x: &[f64], u_out: &mut [f64]) -> Result<(), String> {
         match self {
             Self::Identity => {
                 u_out.copy_from_slice(x);
                 Ok(())
             }
             Self::LowerExp(lo) => {
-                for (&xi, ui) in x.iter().zip(u_out.iter_mut()) {
-                    let diff = xi - lo;
+                for (i, (&xi, ui)) in x.iter().zip(u_out.iter_mut()).enumerate() {
+                    let l = lo.get(i);
+                    let diff = xi - l;
                     if diff <= 0.0 || !diff.is_finite() {
-                        return Err(format!("LowerExp inverse: value {xi} <= {lo}"));
+                        return Err(format!("LowerExp inverse: value {xi} <= {l} at index {i}"));
                     }
                     *ui = diff.ln();
                 }
                 Ok(())
             }
             Self::UpperNegExp(hi) => {
-                for (&xi, ui) in x.iter().zip(u_out.iter_mut()) {
-                    let diff = hi - xi;
+                for (i, (&xi, ui)) in x.iter().zip(u_out.iter_mut()).enumerate() {
+                    let h = hi.get(i);
+                    let diff = h - xi;
                     if diff <= 0.0 || !diff.is_finite() {
-                        return Err(format!("UpperNegExp inverse: value {xi} >= {hi}"));
+                        return Err(format!(
+                            "UpperNegExp inverse: value {xi} >= {h} at index {i}"
+                        ));
                     }
                     *ui = diff.ln();
                 }
                 Ok(())
             }
             Self::IntervalLogit(lo, hi) => {
-                let width = hi - lo;
-                if width <= 0.0 || !width.is_finite() {
-                    return Err("interval bijector requires hi > lo".into());
-                }
-                for (&xi, ui) in x.iter().zip(u_out.iter_mut()) {
-                    if xi <= lo || xi >= hi || !xi.is_finite() {
+                for (i, (&xi, ui)) in x.iter().zip(u_out.iter_mut()).enumerate() {
+                    let l = lo.get(i);
+                    let h = hi.get(i);
+                    let width = h - l;
+                    if width <= 0.0 || !width.is_finite() {
                         return Err(format!(
-                            "IntervalLogit inverse: value {xi} outside ({lo}, {hi})"
+                            "interval bijector requires hi > lo at index {i} (got lo={l}, hi={h})"
                         ));
                     }
-                    *ui = (xi - lo).ln() - (hi - xi).ln();
+                    if xi <= l || xi >= h || !xi.is_finite() {
+                        return Err(format!(
+                            "IntervalLogit inverse: value {xi} outside ({l}, {h}) at index {i}"
+                        ));
+                    }
+                    *ui = (xi - l).ln() - (h - xi).ln();
                 }
                 Ok(())
             }
-            Self::OrderedExp { dim } => ordered_inverse(dim, x, u_out),
+            Self::OrderedExp { rows, dim } => {
+                for row in 0..*rows {
+                    ordered_inverse(
+                        *dim,
+                        &x[row * dim..(row + 1) * dim],
+                        &mut u_out[row * dim..(row + 1) * dim],
+                    )?;
+                }
+                Ok(())
+            }
+            Self::PositiveOrdered { rows, dim } => {
+                for row in 0..*rows {
+                    positive_ordered_inverse(
+                        *dim,
+                        &x[row * dim..(row + 1) * dim],
+                        &mut u_out[row * dim..(row + 1) * dim],
+                    )?;
+                }
+                Ok(())
+            }
             Self::Simplex { rows, dim } => {
                 let u_row = dim.saturating_sub(1);
-                for row in 0..rows {
+                for row in 0..*rows {
                     simplex_inverse(
-                        dim,
+                        *dim,
                         &x[row * dim..(row + 1) * dim],
                         &mut u_out[row * u_row..(row + 1) * u_row],
                     )?;
                 }
                 Ok(())
             }
-            Self::ZeroSum { dim } => zero_sum_inverse(dim, x, u_out),
-            Self::CholCorr { dim } => chol_corr_inverse(dim, x, u_out),
+            Self::ZeroSum { rows, dim } => {
+                let u_row = dim.saturating_sub(1);
+                for row in 0..*rows {
+                    zero_sum_inverse(
+                        *dim,
+                        &x[row * dim..(row + 1) * dim],
+                        &mut u_out[row * u_row..(row + 1) * u_row],
+                    )?;
+                }
+                Ok(())
+            }
+            Self::CholCorr { count, dim } => {
+                let u_mat = dim * dim.saturating_sub(1) / 2;
+                let c_mat = dim * dim;
+                for b in 0..*count {
+                    chol_corr_inverse(
+                        *dim,
+                        &x[b * c_mat..(b + 1) * c_mat],
+                        &mut u_out[b * u_mat..(b + 1) * u_mat],
+                    )?;
+                }
+                Ok(())
+            }
+            Self::SpdChol { count, rows, cols } => {
+                let u_mat = chol_cov_packed_len(*rows, *cols);
+                let c_mat = rows * cols;
+                for b in 0..*count {
+                    spd_chol_inverse(
+                        *rows,
+                        *cols,
+                        &x[b * c_mat..(b + 1) * c_mat],
+                        &mut u_out[b * u_mat..(b + 1) * u_mat],
+                    )?;
+                }
+                Ok(())
+            }
+            Self::Spd { count, dim } => {
+                let u_mat = dim * (dim + 1) / 2;
+                let c_mat = dim * dim;
+                for b in 0..*count {
+                    spd_inverse(
+                        *dim,
+                        &x[b * c_mat..(b + 1) * c_mat],
+                        &mut u_out[b * u_mat..(b + 1) * u_mat],
+                    )?;
+                }
+                Ok(())
+            }
+            Self::UnitVector { rows, dim } => {
+                for row in 0..*rows {
+                    unit_vector_inverse(
+                        *dim,
+                        &x[row * dim..(row + 1) * dim],
+                        &mut u_out[row * dim..(row + 1) * dim],
+                    )?;
+                }
+                Ok(())
+            }
         }
     }
 
     /// Pullback `DT(u)^T grad_x + d(log|det DT(u)|)/du`.
-    pub(super) fn vjp(self, u: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
+    pub(super) fn vjp(&self, u: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
         self.pullback(1.0, u, grad_x, grad_u_out);
     }
 
     /// Pure Jacobian pullback `DT(u)^T grad_x` WITHOUT adding `d(log|det DT(u)|)/du`
     /// (used in hybrid mode where `CompiledDensity` already includes Pass 6 bijector Jacobians).
-    pub(super) fn vjp_no_jac(self, u: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
+    pub(super) fn vjp_no_jac(&self, u: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
         if grad_x.iter().all(|&g| g == 0.0) {
             grad_u_out.fill(0.0);
             return;
@@ -181,7 +432,8 @@ impl VarBijector {
     }
 
     /// `DT(u)^T grad_x + jac * d(log|det DT(u)|)/du`.
-    fn pullback(self, jac: f64, u: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
+    #[allow(clippy::too_many_lines)]
+    fn pullback(&self, jac: f64, u: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
         match self {
             Self::Identity => {
                 grad_u_out.copy_from_slice(grad_x);
@@ -197,61 +449,174 @@ impl VarBijector {
                 }
             }
             Self::IntervalLogit(lo, hi) => {
-                let width = hi - lo;
-                for ((&ui, &gx), gu) in u.iter().zip(grad_x).zip(grad_u_out.iter_mut()) {
+                for (i, ((&ui, &gx), gu)) in
+                    u.iter().zip(grad_x).zip(grad_u_out.iter_mut()).enumerate()
+                {
+                    let width = hi.get(i) - lo.get(i);
                     *gu = gx * width * sigmoid(ui) * sigmoid(-ui) + jac * (-0.5 * ui).tanh();
                 }
             }
-            Self::OrderedExp { dim } => ordered_vjp(jac, dim, u, grad_x, grad_u_out),
+            Self::OrderedExp { rows, dim } => {
+                for row in 0..*rows {
+                    ordered_vjp(
+                        jac,
+                        *dim,
+                        &u[row * dim..(row + 1) * dim],
+                        &grad_x[row * dim..(row + 1) * dim],
+                        &mut grad_u_out[row * dim..(row + 1) * dim],
+                    );
+                }
+            }
+            Self::PositiveOrdered { rows, dim } => {
+                for row in 0..*rows {
+                    positive_ordered_vjp(
+                        jac,
+                        *dim,
+                        &u[row * dim..(row + 1) * dim],
+                        &grad_x[row * dim..(row + 1) * dim],
+                        &mut grad_u_out[row * dim..(row + 1) * dim],
+                    );
+                }
+            }
             Self::Simplex { rows, dim } => {
                 let u_row = dim.saturating_sub(1);
-                for row in 0..rows {
+                for row in 0..*rows {
                     simplex_vjp(
                         jac,
-                        dim,
+                        *dim,
                         &u[row * u_row..(row + 1) * u_row],
                         &grad_x[row * dim..(row + 1) * dim],
                         &mut grad_u_out[row * u_row..(row + 1) * u_row],
                     );
                 }
             }
-            Self::ZeroSum { dim } => zero_sum_transpose(dim, grad_x, grad_u_out),
-            Self::CholCorr { dim } => chol_corr_vjp(jac, dim, u, grad_x, grad_u_out),
+            Self::ZeroSum { rows, dim } => {
+                let u_row = dim.saturating_sub(1);
+                for row in 0..*rows {
+                    zero_sum_transpose(
+                        *dim,
+                        &grad_x[row * dim..(row + 1) * dim],
+                        &mut grad_u_out[row * u_row..(row + 1) * u_row],
+                    );
+                }
+            }
+            Self::CholCorr { count, dim } => {
+                let u_mat = dim * dim.saturating_sub(1) / 2;
+                let c_mat = dim * dim;
+                for b in 0..*count {
+                    chol_corr_vjp(
+                        jac,
+                        *dim,
+                        &u[b * u_mat..(b + 1) * u_mat],
+                        &grad_x[b * c_mat..(b + 1) * c_mat],
+                        &mut grad_u_out[b * u_mat..(b + 1) * u_mat],
+                    );
+                }
+            }
+            Self::SpdChol { count, rows, cols } => {
+                let u_mat = chol_cov_packed_len(*rows, *cols);
+                let c_mat = rows * cols;
+                for b in 0..*count {
+                    spd_chol_vjp(
+                        jac,
+                        *rows,
+                        *cols,
+                        &u[b * u_mat..(b + 1) * u_mat],
+                        &grad_x[b * c_mat..(b + 1) * c_mat],
+                        &mut grad_u_out[b * u_mat..(b + 1) * u_mat],
+                    );
+                }
+            }
+            Self::Spd { count, dim } => {
+                let u_mat = dim * (dim + 1) / 2;
+                let c_mat = dim * dim;
+                for b in 0..*count {
+                    spd_vjp(
+                        jac,
+                        *dim,
+                        &u[b * u_mat..(b + 1) * u_mat],
+                        &grad_x[b * c_mat..(b + 1) * c_mat],
+                        &mut grad_u_out[b * u_mat..(b + 1) * u_mat],
+                    );
+                }
+            }
+            Self::UnitVector { rows, dim } => {
+                for row in 0..*rows {
+                    unit_vector_vjp(
+                        jac,
+                        *dim,
+                        &u[row * dim..(row + 1) * dim],
+                        &grad_x[row * dim..(row + 1) * dim],
+                        &mut grad_u_out[row * dim..(row + 1) * dim],
+                    );
+                }
+            }
         }
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn resolve_var_bijector(
     plan: &CompiledPlan,
     data: &BoundData,
-    var_name: &str,
+    var: &VarDecl,
     c_len: usize,
     bij_kind: &BijectorKind,
 ) -> Result<VarBijector, String> {
+    let var_name = var.name.as_str();
     match bij_kind {
         BijectorKind::Identity => Ok(VarBijector::Identity),
-        BijectorKind::LowerExp { lower } => Ok(VarBijector::LowerExp(const_f64(plan, *lower)?)),
-        BijectorKind::UpperNegExp { upper } => {
-            Ok(VarBijector::UpperNegExp(const_f64(plan, *upper)?))
-        }
+        BijectorKind::LowerExp { lower } => Ok(VarBijector::LowerExp(resolve_bound_values(
+            plan, data, var, c_len, *lower,
+        )?)),
+        BijectorKind::UpperNegExp { upper } => Ok(VarBijector::UpperNegExp(resolve_bound_values(
+            plan, data, var, c_len, *upper,
+        )?)),
         BijectorKind::IntervalLogit { lower, upper } => Ok(VarBijector::IntervalLogit(
-            const_f64(plan, *lower)?,
-            const_f64(plan, *upper)?,
+            resolve_bound_values(plan, data, var, c_len, *lower)?,
+            resolve_bound_values(plan, data, var, c_len, *upper)?,
         )),
         BijectorKind::OrderedExp { dim } => {
             let dim_len = resolve_dim_len_checked(&plan.model, *dim, &data.dim_sizes)?;
-            if c_len != dim_len {
+            if dim_len == 0
+                || c_len == 0
+                || !c_len.is_multiple_of(dim_len)
+                || var.ty.dims.last() != Some(dim)
+            {
                 return Err(format!(
-                    "OrderedExp `{var_name}` constrained len {c_len} != dim len {dim_len}"
+                    "OrderedExp `{var_name}` constrained len {c_len} incompatible with trailing dim len {dim_len}"
                 ));
             }
-            Ok(VarBijector::OrderedExp { dim: dim_len })
+            Ok(VarBijector::OrderedExp {
+                rows: c_len / dim_len,
+                dim: dim_len,
+            })
+        }
+        BijectorKind::PositiveOrdered { dim } => {
+            let dim_len = resolve_dim_len_checked(&plan.model, *dim, &data.dim_sizes)?;
+            if dim_len == 0
+                || c_len == 0
+                || !c_len.is_multiple_of(dim_len)
+                || var.ty.dims.last() != Some(dim)
+            {
+                return Err(format!(
+                    "PositiveOrdered `{var_name}` constrained len {c_len} incompatible with trailing dim len {dim_len}"
+                ));
+            }
+            Ok(VarBijector::PositiveOrdered {
+                rows: c_len / dim_len,
+                dim: dim_len,
+            })
         }
         BijectorKind::Simplex { dim } => {
             let dim_len = resolve_dim_len_checked(&plan.model, *dim, &data.dim_sizes)?;
-            if dim_len == 0 || c_len == 0 || !c_len.is_multiple_of(dim_len) {
+            if dim_len == 0
+                || c_len == 0
+                || !c_len.is_multiple_of(dim_len)
+                || var.ty.dims.last() != Some(dim)
+            {
                 return Err(format!(
-                    "Simplex `{var_name}` constrained len {c_len} is not a positive multiple of dim len {dim_len}"
+                    "Simplex `{var_name}` constrained len {c_len} is not a positive multiple of trailing dim len {dim_len}"
                 ));
             }
             Ok(VarBijector::Simplex {
@@ -261,26 +626,442 @@ pub(super) fn resolve_var_bijector(
         }
         BijectorKind::ZeroSum { dim } => {
             let dim_len = resolve_dim_len_checked(&plan.model, *dim, &data.dim_sizes)?;
-            if dim_len == 0 || c_len != dim_len {
+            if dim_len == 0
+                || c_len == 0
+                || !c_len.is_multiple_of(dim_len)
+                || var.ty.dims.last() != Some(dim)
+            {
                 return Err(format!(
-                    "ZeroSum `{var_name}` constrained len {c_len} != dim len {dim_len} (must be >= 1)"
+                    "ZeroSum `{var_name}` constrained len {c_len} is not a positive multiple of trailing dim len {dim_len}"
                 ));
             }
-            Ok(VarBijector::ZeroSum { dim: dim_len })
+            Ok(VarBijector::ZeroSum {
+                rows: c_len / dim_len,
+                dim: dim_len,
+            })
         }
         BijectorKind::CholCorr { dim } => {
             let dim_len = resolve_dim_len_checked(&plan.model, *dim, &data.dim_sizes)?;
-            if dim_len == 0 || c_len != dim_len * dim_len {
+            let mat_len = dim_len * dim_len;
+            let n = var.ty.dims.len();
+            if dim_len == 0
+                || c_len == 0
+                || !c_len.is_multiple_of(mat_len)
+                || n < 2
+                || var.ty.dims[n - 2] != *dim
+                || var.ty.dims[n - 1] != *dim
+            {
                 return Err(format!(
-                    "CholCorr `{var_name}` constrained len {c_len} != {dim_len}*{dim_len}"
+                    "CholCorr `{var_name}` constrained len {c_len} incompatible with trailing {dim_len}*{dim_len}"
                 ));
             }
-            Ok(VarBijector::CholCorr { dim: dim_len })
+            Ok(VarBijector::CholCorr {
+                count: c_len / mat_len,
+                dim: dim_len,
+            })
+        }
+        BijectorKind::SpdChol { rows, cols } => {
+            let m = resolve_dim_len_checked(&plan.model, *rows, &data.dim_sizes)?;
+            let n = resolve_dim_len_checked(&plan.model, *cols, &data.dim_sizes)?;
+            let mat_len = m * n;
+            let nd = var.ty.dims.len();
+            if m == 0
+                || n == 0
+                || n > m
+                || c_len == 0
+                || !c_len.is_multiple_of(mat_len)
+                || nd < 2
+                || var.ty.dims[nd - 2] != *rows
+                || var.ty.dims[nd - 1] != *cols
+            {
+                return Err(format!(
+                    "SpdChol `{var_name}` requires rows >= cols >= 1 and trailing dims [{m}, {n}], got len {c_len}"
+                ));
+            }
+            Ok(VarBijector::SpdChol {
+                count: c_len / mat_len,
+                rows: m,
+                cols: n,
+            })
+        }
+        BijectorKind::Spd { dim } => {
+            let dim_len = resolve_dim_len_checked(&plan.model, *dim, &data.dim_sizes)?;
+            let mat_len = dim_len * dim_len;
+            let n = var.ty.dims.len();
+            if dim_len == 0
+                || c_len == 0
+                || !c_len.is_multiple_of(mat_len)
+                || n < 2
+                || var.ty.dims[n - 2] != *dim
+                || var.ty.dims[n - 1] != *dim
+            {
+                return Err(format!(
+                    "Spd `{var_name}` constrained len {c_len} incompatible with trailing {dim_len}*{dim_len}"
+                ));
+            }
+            Ok(VarBijector::Spd {
+                count: c_len / mat_len,
+                dim: dim_len,
+            })
+        }
+        BijectorKind::UnitVector { dim } => {
+            let dim_len = resolve_dim_len_checked(&plan.model, *dim, &data.dim_sizes)?;
+            if dim_len == 0
+                || c_len == 0
+                || !c_len.is_multiple_of(dim_len)
+                || var.ty.dims.last() != Some(dim)
+            {
+                return Err(format!(
+                    "UnitVector `{var_name}` constrained len {c_len} incompatible with trailing dim len {dim_len}"
+                ));
+            }
+            Ok(VarBijector::UnitVector {
+                rows: c_len / dim_len,
+                dim: dim_len,
+            })
+        }
+    }
+}
+
+/// Evaluates a static or data-stage bound expression (scalar, data vector/array broadcast by
+/// `DimId`, or plate-indexed data expression like `lo[m]`) into [`BoundValues`].
+///
+/// Returns `Err` for parameter-dependent bounds (handled by `compiled_general.forward_map`).
+fn resolve_bound_values(
+    plan: &CompiledPlan,
+    data: &BoundData,
+    var: &VarDecl,
+    c_len: usize,
+    expr: ExprId,
+) -> Result<BoundValues, String> {
+    if let Ok(v) = const_f64(plan, expr) {
+        if !v.is_finite() {
+            return Err("non-finite constant support bound".into());
+        }
+        return Ok(BoundValues::Scalar(v));
+    }
+
+    let mut dim_sizes = BTreeMap::new();
+    for d in &plan.model.dims {
+        dim_sizes.insert(
+            d.id,
+            resolve_dim_len_checked(&plan.model, d.id, &data.dim_sizes)?,
+        );
+    }
+    let var_shape: Vec<usize> = var.ty.dims.iter().map(|d| dim_sizes[d]).collect();
+
+    let mut out = Vec::with_capacity(c_len);
+    for flat in 0..c_len {
+        let coords = decode_flat_coords(flat, &var_shape);
+        let mut plate_indices = BTreeMap::new();
+        for (&dim, &coord) in var.ty.dims.iter().zip(&coords) {
+            plate_indices.entry(dim).or_insert(coord);
+        }
+        let val = eval_static_data_bound_elem(
+            plan,
+            data,
+            &dim_sizes,
+            &var.ty.dims,
+            &coords,
+            &plate_indices,
+            expr,
+        )?;
+        if !val.is_finite() {
+            return Err(format!(
+                "non-finite support bound value at element {flat} of `{}`",
+                var.name
+            ));
+        }
+        out.push(val);
+    }
+    if out.len() == 1 || out.windows(2).all(|w| w[0].to_bits() == w[1].to_bits()) {
+        Ok(BoundValues::Scalar(out[0]))
+    } else {
+        Ok(BoundValues::PerElem(out))
+    }
+}
+
+pub(crate) fn decode_flat_coords(mut flat: usize, shape: &[usize]) -> Vec<usize> {
+    let mut coords = vec![0usize; shape.len()];
+    for i in (0..shape.len()).rev() {
+        let s = shape[i].max(1);
+        coords[i] = flat % s;
+        flat /= s;
+    }
+    coords
+}
+
+/// Returns `true` if `id` transitively references any `Atom::PlateIndex(_)`.
+pub(crate) fn expr_uses_plate_index(exprs: &ExprStore, id: ExprId) -> bool {
+    fn walk(exprs: &ExprStore, id: ExprId, seen: &mut BTreeSet<ExprId>) -> bool {
+        if !seen.insert(id) {
+            return false;
+        }
+        let Some(node) = exprs.get(id) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(_),
+                ..
+            } => true,
+            ExprKind::Atom { .. } => false,
+            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+                args.iter().any(|&a| walk(exprs, a, seen))
+            }
+            ExprKind::Reduce { arg, .. } => walk(exprs, *arg, seen),
+            ExprKind::Gather { source, index, .. } => {
+                walk(exprs, *source, seen) || walk(exprs, *index, seen)
+            }
+            ExprKind::Contract { inputs, .. } => inputs.iter().any(|&(e, _)| walk(exprs, e, seen)),
+            ExprKind::Scan { init, body, .. } => {
+                walk(exprs, *init, seen) || walk(exprs, *body, seen)
+            }
+            ExprKind::LinOp(op) => linop_uses_plate_index(exprs, op, seen),
+        }
+    }
+    fn linop_uses_plate_index(exprs: &ExprStore, op: &LinOp, seen: &mut BTreeSet<ExprId>) -> bool {
+        match op {
+            LinOp::Diag { diag, .. } => walk(exprs, *diag, seen),
+            LinOp::Dense { matrix, .. } => walk(exprs, *matrix, seen),
+            LinOp::Sparse { values, .. } => walk(exprs, *values, seen),
+            LinOp::LowRank { factor, diag, .. } => {
+                walk(exprs, *factor, seen) || walk(exprs, *diag, seen)
+            }
+            LinOp::Kron(a, b) => {
+                linop_uses_plate_index(exprs, a, seen) || linop_uses_plate_index(exprs, b, seen)
+            }
+            LinOp::BlockDiag { block, .. } => linop_uses_plate_index(exprs, block, seen),
+            LinOp::Kernel { inputs, params, .. } => {
+                walk(exprs, *inputs, seen) || params.iter().any(|&e| walk(exprs, e, seen))
+            }
+            LinOp::StateSpace {
+                transition,
+                process_cov,
+                ..
+            } => walk(exprs, *transition, seen) || walk(exprs, *process_cov, seen),
+            LinOp::Sum(ops) => ops.iter().any(|o| linop_uses_plate_index(exprs, o, seen)),
+            LinOp::Scale { scalar, op } => {
+                walk(exprs, *scalar, seen) || linop_uses_plate_index(exprs, op, seen)
+            }
+            LinOp::Congruence { design, inner } => {
+                walk(exprs, *design, seen)
+                    || inner
+                        .as_deref()
+                        .is_some_and(|m| linop_uses_plate_index(exprs, m, seen))
+            }
+        }
+    }
+    walk(exprs, id, &mut BTreeSet::new())
+}
+
+#[derive(Clone)]
+struct DataTensor {
+    dims: Vec<DimId>,
+    shape: Vec<usize>,
+    data: Vec<f64>,
+}
+
+impl DataTensor {
+    fn scalar(v: f64) -> Self {
+        Self {
+            dims: Vec::new(),
+            shape: Vec::new(),
+            data: vec![v],
+        }
+    }
+
+    fn project_elem(&self, var_dims: &[DimId], var_coords: &[usize]) -> Result<f64, String> {
+        if self.dims.is_empty() && self.data.len() == 1 {
+            return Ok(self.data[0]);
+        }
+        let mut flat = 0usize;
+        for (&d, &sz) in self.dims.iter().zip(&self.shape) {
+            let coord = var_dims
+                .iter()
+                .zip(var_coords)
+                .find(|&(&vd, _)| vd == d)
+                .map(|(_, &c)| c)
+                .ok_or_else(|| format!("support bound dim {d:?} not present in variable dims"))?;
+            flat = flat * sz + coord;
+        }
+        self.data
+            .get(flat)
+            .copied()
+            .ok_or_else(|| format!("support bound flat index {flat} out of bounds"))
+    }
+}
+
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn eval_static_data_bound_tensor(
+    plan: &CompiledPlan,
+    data: &BoundData,
+    dim_sizes: &BTreeMap<DimId, usize>,
+    plate_indices: &BTreeMap<DimId, usize>,
+    expr: ExprId,
+) -> Result<DataTensor, String> {
+    let node = plan
+        .post_constrained
+        .exprs
+        .get(expr)
+        .ok_or_else(|| format!("missing bound expr {expr:?}"))?;
+    match &node.kind {
+        ExprKind::Atom { atom, .. } => match atom {
+            Atom::Const(Literal::Real(v)) => Ok(DataTensor::scalar(*v)),
+            Atom::Const(Literal::Int(v)) => Ok(DataTensor::scalar(*v as f64)),
+            Atom::PlateIndex(d) => {
+                let idx = plate_indices
+                    .get(d)
+                    .copied()
+                    .ok_or_else(|| format!("unbound plate index {d:?} in bound"))?;
+                Ok(DataTensor::scalar(idx as f64))
+            }
+            Atom::Ref(vid) => {
+                let dv = plan
+                    .post_constrained
+                    .data_vars
+                    .iter()
+                    .find(|v| v.id == *vid)
+                    .ok_or_else(|| format!("parameter-dependent bound references {vid:?}"))?;
+                let shape: Vec<usize> = dv.ty.dims.iter().map(|d| dim_sizes[d]).collect();
+                let expected: usize = shape
+                    .iter()
+                    .product::<usize>()
+                    .max(usize::from(shape.is_empty()));
+                let raw: Vec<f64> = if let Some(v) = data.reals.get(&dv.name) {
+                    v.clone()
+                } else if let Some(v) = data.ints.get(&dv.name) {
+                    v.iter().map(|&x| x as f64).collect()
+                } else {
+                    return Err(format!("missing data variable `{}` in bound", dv.name));
+                };
+                if raw.len() != expected {
+                    return Err(format!(
+                        "data bound `{}` len {} != expected {expected}",
+                        dv.name,
+                        raw.len()
+                    ));
+                }
+                Ok(DataTensor {
+                    dims: dv.ty.dims.clone(),
+                    shape,
+                    data: raw,
+                })
+            }
+            _ => Err(format!("unsupported atom {atom:?} in static support bound")),
+        },
+        ExprKind::Gather {
+            source,
+            dim,
+            axis,
+            index,
+        } => {
+            let src = eval_static_data_bound_tensor(plan, data, dim_sizes, plate_indices, *source)?;
+            let idx_t =
+                eval_static_data_bound_tensor(plan, data, dim_sizes, plate_indices, *index)?;
+            if !idx_t.dims.is_empty() || idx_t.data.len() != 1 {
+                return Err("non-scalar gather index in static support bound".into());
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let idx = idx_t.data[0] as usize;
+            let mut seen = 0usize;
+            let mut remove_pos = None;
+            for (pos, &d) in src.dims.iter().enumerate() {
+                if d == *dim {
+                    if seen == *axis {
+                        remove_pos = Some(pos);
+                        break;
+                    }
+                    seen += 1;
+                }
+            }
+            let pos = remove_pos
+                .ok_or_else(|| format!("gather axis {axis} for dim {dim:?} not found"))?;
+            let axis_len = src.shape[pos];
+            if idx >= axis_len {
+                return Err(format!("gather index {idx} >= axis len {axis_len}"));
+            }
+            let outer: usize = src.shape[..pos].iter().product();
+            let inner: usize = src.shape[pos + 1..].iter().product();
+            let mut out_data = Vec::with_capacity(outer * inner);
+            for o in 0..outer {
+                let start = (o * axis_len + idx) * inner;
+                out_data.extend_from_slice(&src.data[start..start + inner]);
+            }
+            let mut out_dims = src.dims;
+            let mut out_shape = src.shape;
+            out_dims.remove(pos);
+            out_shape.remove(pos);
+            Ok(DataTensor {
+                dims: out_dims,
+                shape: out_shape,
+                data: out_data,
+            })
+        }
+        ExprKind::Map { op, args } => {
+            let mut arg_tensors = Vec::with_capacity(args.len());
+            for &a in args {
+                arg_tensors.push(eval_static_data_bound_tensor(
+                    plan,
+                    data,
+                    dim_sizes,
+                    plate_indices,
+                    a,
+                )?);
+            }
+            let dim_lists: Vec<&[DimId]> = arg_tensors.iter().map(|t| t.dims.as_slice()).collect();
+            let out_dims = numenomics_model::combine_dims_nary(&dim_lists)?;
+            let out_shape: Vec<usize> = out_dims.iter().map(|d| dim_sizes[d]).collect();
+            let out_len: usize = out_shape
+                .iter()
+                .product::<usize>()
+                .max(usize::from(out_shape.is_empty()));
+            let mut out_data = Vec::with_capacity(out_len);
+            for flat in 0..out_len {
+                let coords = decode_flat_coords(flat, &out_shape);
+                let mut vals = Vec::with_capacity(arg_tensors.len());
+                for t in &arg_tensors {
+                    vals.push(t.project_elem(&out_dims, &coords)?);
+                }
+                let res = match op {
+                    MapOp::Neg => -vals[0],
+                    MapOp::Add => vals[0] + vals[1],
+                    MapOp::Sub => vals[0] - vals[1],
+                    MapOp::Mul => vals[0] * vals[1],
+                    MapOp::Div => vals[0] / vals[1],
+                    MapOp::Exp => vals[0].exp(),
+                    MapOp::Log => vals[0].ln(),
+                    MapOp::Sqrt => vals[0].sqrt(),
+                    MapOp::Abs => vals[0].abs(),
+                    _ => {
+                        return Err(format!("unsupported MapOp {op:?} in static support bound"));
+                    }
+                };
+                out_data.push(res);
+            }
+            Ok(DataTensor {
+                dims: out_dims,
+                shape: out_shape,
+                data: out_data,
+            })
         }
         other => Err(format!(
-            "ReducedPosterior does not yet support bijector {other:?} for `{var_name}`"
+            "unsupported expr {other:?} in static support bound"
         )),
     }
+}
+
+fn eval_static_data_bound_elem(
+    plan: &CompiledPlan,
+    data: &BoundData,
+    dim_sizes: &BTreeMap<DimId, usize>,
+    var_dims: &[DimId],
+    var_coords: &[usize],
+    plate_indices: &BTreeMap<DimId, usize>,
+    expr: ExprId,
+) -> Result<f64, String> {
+    let t = eval_static_data_bound_tensor(plan, data, dim_sizes, plate_indices, expr)?;
+    t.project_elem(var_dims, var_coords)
 }
 
 // ============================================================================
@@ -334,6 +1115,68 @@ fn ordered_inverse(dim: usize, x: &[f64], u_out: &mut [f64]) -> Result<(), Strin
         };
     }
     Ok(())
+}
+
+/// Cumulative exponential forward map (`posOrderedFwd` in `BijectorsV010.lean`):
+/// `x_k = ∑_{j ≤ k} exp(z_j)`, `log |det J| = ∑_k z_k`.
+fn positive_ordered_forward(dim: usize, u: &[f64], x_out: &mut [f64]) -> Result<f64, String> {
+    if dim == 0 {
+        return Ok(0.0);
+    }
+    let mut acc = 0.0;
+    let mut log_jac = 0.0;
+    for idx in 0..dim {
+        let step = u[idx].exp();
+        acc += step;
+        x_out[idx] = acc;
+        log_jac += u[idx];
+    }
+    if x_out.iter().take(dim).any(|v| !v.is_finite()) || !log_jac.is_finite() {
+        return Err("PositiveOrdered forward overflowed".into());
+    }
+    Ok(log_jac)
+}
+
+/// Exact inverse (`posOrderedInv` in `BijectorsV010.lean`):
+/// `z_0 = log(x_0)`, `z_k = log(x_k - x_{k-1})` for `k > 0`.
+fn positive_ordered_inverse(dim: usize, x: &[f64], u_out: &mut [f64]) -> Result<(), String> {
+    if dim == 0 {
+        return Ok(());
+    }
+    if x[0] <= 0.0 || !x[0].is_finite() {
+        return Err(format!(
+            "PositiveOrdered inverse: x[0]={} must be strictly positive and finite",
+            x[0]
+        ));
+    }
+    u_out[0] = x[0].ln();
+    for idx in 1..dim {
+        let diff = x[idx] - x[idx - 1];
+        if diff <= 0.0 || !diff.is_finite() {
+            return Err(format!(
+                "PositiveOrdered inverse: vector not strictly increasing at index {idx}"
+            ));
+        }
+        u_out[idx] = diff.ln();
+    }
+    Ok(())
+}
+
+/// Exact VJP for `PositiveOrdered`: `(J^T g)_j = exp(z_j) * ∑_{i ≥ j} g_i + jac`.
+fn positive_ordered_vjp(jac: f64, dim: usize, u: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
+    if dim == 0 {
+        return;
+    }
+    let mut suffix = CompensatedSum::default();
+    for idx in (0..dim).rev() {
+        suffix.add(grad_x[idx]);
+        let s = suffix.value();
+        grad_u_out[idx] = if s == 0.0 {
+            jac
+        } else {
+            s * u[idx].exp() + jac
+        };
+    }
 }
 
 /// Neumaier's compensated sum: large terms that cancel leave the small ones intact.
@@ -400,8 +1243,8 @@ fn simplex_forward(dim: usize, u: &[f64], x_out: &mut [f64]) -> Result<f64, Stri
     let mut log_jac = 0.0;
     for (idx, (&ui, xi)) in u.iter().zip(x_out.iter_mut()).enumerate() {
         let shifted = ui - simplex_shift(dim, idx);
-        let log_stick = -softplus(-shifted);
-        let log_one_sub = -softplus(shifted);
+        let log_stick = log_sigmoid(shifted);
+        let log_one_sub = log_sigmoid(-shifted);
         *xi = (log_rem + log_stick).exp();
         log_jac += log_rem + log_stick + log_one_sub;
         log_rem += log_one_sub;
@@ -660,5 +1503,465 @@ fn chol_corr_vjp(jac: f64, dim: usize, u: &[f64], grad_mat: &[f64], grad_u_out: 
             grad_s = grad_s * sech_u + grad_entry * z_val;
         }
         u_offset += row;
+    }
+}
+
+/// Rectangular (`rows × cols`, `cols ≤ rows`) or square (`D × D`) lower-triangular Cholesky
+/// factor parameterization (`cholFactorFwd` + `cholPackJac_log_abs_det_rect` in
+/// `BijectorsV010.lean`): `L_{ii} = exp(z_{ii})`, `L_{ij} = z_{ij}` (`j < i`), `0` (`i < j`).
+fn spd_chol_forward(
+    rows: usize,
+    cols: usize,
+    u: &[f64],
+    mat_out: &mut [f64],
+) -> Result<f64, String> {
+    if rows == 0 || cols == 0 || cols > rows {
+        return Err(format!(
+            "SpdChol requires rows >= cols >= 1 (got {rows}x{cols})"
+        ));
+    }
+    mat_out.fill(0.0);
+    let mut u_idx = 0usize;
+    let mut log_jac = 0.0;
+    for i in 0..rows {
+        let max_j = i.min(cols - 1);
+        for j in 0..=max_j {
+            let z = u[u_idx];
+            u_idx += 1;
+            if i == j {
+                let d = z.exp();
+                mat_out[i * cols + j] = d;
+                log_jac += z;
+            } else {
+                mat_out[i * cols + j] = z;
+            }
+        }
+    }
+    if mat_out.iter().any(|v| !v.is_finite()) || !log_jac.is_finite() {
+        return Err("SpdChol forward produced non-finite value".into());
+    }
+    Ok(log_jac)
+}
+
+/// Exact inverse (`cholFactorInv` in `BijectorsV010.lean`).
+fn spd_chol_inverse(
+    rows: usize,
+    cols: usize,
+    mat: &[f64],
+    u_out: &mut [f64],
+) -> Result<(), String> {
+    if rows == 0 || cols == 0 || cols > rows {
+        return Err(format!(
+            "SpdChol requires rows >= cols >= 1 (got {rows}x{cols})"
+        ));
+    }
+    let mut u_idx = 0usize;
+    for i in 0..rows {
+        for j in 0..cols {
+            let v = mat[i * cols + j];
+            if !v.is_finite() {
+                return Err(format!("SpdChol inverse: non-finite entry at ({i}, {j})"));
+            }
+            match i.cmp(&j) {
+                std::cmp::Ordering::Less => {
+                    if v.abs() > 1e-6 {
+                        return Err(format!(
+                            "SpdChol inverse: non-zero upper-triangular entry {v} at ({i}, {j})"
+                        ));
+                    }
+                }
+                std::cmp::Ordering::Equal => {
+                    if v <= 0.0 {
+                        return Err(format!(
+                            "SpdChol inverse: non-positive diagonal {v} at ({i}, {i})"
+                        ));
+                    }
+                    u_out[u_idx] = v.ln();
+                    u_idx += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    u_out[u_idx] = v;
+                    u_idx += 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Exact VJP for `SpdChol` (`L_{ii} = exp(z_{ii})`, `L_{ij} = z_{ij}`, `log|J| = ∑ z_{ii}`).
+fn spd_chol_vjp(
+    jac: f64,
+    rows: usize,
+    cols: usize,
+    u: &[f64],
+    grad_mat: &[f64],
+    grad_u_out: &mut [f64],
+) {
+    let mut u_idx = 0usize;
+    for i in 0..rows {
+        let max_j = i.min(cols - 1);
+        for j in 0..=max_j {
+            let gx = grad_mat[i * cols + j];
+            if i == j {
+                grad_u_out[u_idx] = if gx == 0.0 {
+                    jac
+                } else {
+                    gx * u[u_idx].exp() + jac
+                };
+            } else {
+                grad_u_out[u_idx] = gx;
+            }
+            u_idx += 1;
+        }
+    }
+}
+
+/// Composite SPD bijector `z ↦ L(z) L(z)ᵀ` with exact Bartlett Jacobian
+/// (`spdBijectorMap` + `spdBijectorJac_log_abs_det` in `BijectorsV010.lean`):
+/// `log |det J| = D * ln(2) + ∑_{i=0}^{D-1} (D - i + 1) * z_{ii}`.
+#[allow(clippy::cast_precision_loss)]
+fn spd_forward(dim: usize, u: &[f64], mat_out: &mut [f64]) -> Result<f64, String> {
+    if dim == 0 {
+        return Err("Spd requires dim >= 1".into());
+    }
+    let packed_len = dim * (dim + 1) / 2;
+    let mut stack_l = [0.0_f64; 136]; // fits up to dim = 16 on the stack
+    let mut heap_l = Vec::new();
+    let l_packed: &mut [f64] = if packed_len <= stack_l.len() {
+        &mut stack_l[..packed_len]
+    } else {
+        heap_l.resize(packed_len, 0.0);
+        &mut heap_l
+    };
+
+    let mut u_idx = 0usize;
+    let mut log_jac = (dim as f64) * LN_2;
+    for i in 0..dim {
+        for j in 0..=i {
+            let z = u[u_idx];
+            if i == j {
+                l_packed[u_idx] = z.exp();
+                log_jac += ((dim - i + 1) as f64) * z;
+            } else {
+                l_packed[u_idx] = z;
+            }
+            u_idx += 1;
+        }
+    }
+
+    // Σ[i, j] = Σ[j, i] = ∑_{k=0}^{j} L[i, k] * L[j, k] for j <= i.
+    for i in 0..dim {
+        let row_i = i * (i + 1) / 2;
+        for j in 0..=i {
+            let row_j = j * (j + 1) / 2;
+            let mut sum = 0.0;
+            for k in 0..=j {
+                sum += l_packed[row_i + k] * l_packed[row_j + k];
+            }
+            mat_out[i * dim + j] = sum;
+            mat_out[j * dim + i] = sum;
+        }
+    }
+
+    if mat_out.iter().any(|v| !v.is_finite()) || !log_jac.is_finite() {
+        return Err("Spd forward produced non-finite value".into());
+    }
+    Ok(log_jac)
+}
+
+/// Exact inverse of `z ↦ L(z) L(z)ᵀ` via `numenomics_core::simd::cholesky_packed_in_place`.
+fn spd_inverse(dim: usize, mat: &[f64], u_out: &mut [f64]) -> Result<(), String> {
+    if dim == 0 {
+        return Err("Spd requires dim >= 1".into());
+    }
+    for i in 0..dim {
+        for j in 0..dim {
+            let v = mat[i * dim + j];
+            if !v.is_finite() {
+                return Err(format!("Spd inverse: non-finite entry at ({i}, {j})"));
+            }
+        }
+        for j in (i + 1)..dim {
+            let a = mat[i * dim + j];
+            let b = mat[j * dim + i];
+            let scale = 1.0 + a.abs().max(b.abs());
+            if (a - b).abs() > 1e-6 * scale {
+                return Err(format!(
+                    "Spd inverse: asymmetric entries ({i},{j})={a} vs ({j},{i})={b}"
+                ));
+            }
+        }
+    }
+
+    let packed_len = dim * (dim + 1) / 2;
+    let mut packed = vec![0.0_f64; packed_len];
+    let mut idx = 0usize;
+    for i in 0..dim {
+        for j in 0..=i {
+            // Symmetrize within tolerance before Cholesky factorization.
+            packed[idx] = f64::midpoint(mat[i * dim + j], mat[j * dim + i]);
+            idx += 1;
+        }
+    }
+    cholesky_packed_in_place(&mut packed, dim).map_err(|(row, pivot)| {
+        format!("Spd inverse: not positive definite at row {row} (pivot={pivot})")
+    })?;
+
+    let mut u_idx = 0usize;
+    for i in 0..dim {
+        for j in 0..=i {
+            if i == j {
+                let diag = packed[u_idx];
+                if diag <= 0.0 || !diag.is_finite() {
+                    return Err(format!("Spd inverse: non-positive Cholesky diag at {i}"));
+                }
+                u_out[u_idx] = diag.ln();
+            } else {
+                u_out[u_idx] = packed[u_idx];
+            }
+            u_idx += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Exact VJP for composite SPD bijector `z ↦ L(z) L(z)ᵀ`:
+/// `dL_bar = (G + Gᵀ) L` on the lower triangle, chained through `L_{ii} = exp(z_{ii})`,
+/// plus Bartlett Jacobian derivative `jac * (D - i + 1)` on the diagonal.
+#[allow(clippy::cast_precision_loss)]
+fn spd_vjp(jac: f64, dim: usize, u: &[f64], grad_sigma: &[f64], grad_u_out: &mut [f64]) {
+    let packed_len = dim * (dim + 1) / 2;
+    let mut stack_l = [0.0_f64; 136];
+    let mut heap_l = Vec::new();
+    let l_packed: &mut [f64] = if packed_len <= stack_l.len() {
+        &mut stack_l[..packed_len]
+    } else {
+        heap_l.resize(packed_len, 0.0);
+        &mut heap_l
+    };
+
+    let mut idx = 0usize;
+    for i in 0..dim {
+        for j in 0..=i {
+            l_packed[idx] = if i == j { u[idx].exp() } else { u[idx] };
+            idx += 1;
+        }
+    }
+
+    let mut u_idx = 0usize;
+    for i in 0..dim {
+        for j in 0..=i {
+            // `dL_bar[i, j] = ∑_{k=j}^{D-1} (G[i, k] + G[k, i]) * L[k, j]`
+            let mut dl_ij = 0.0;
+            for k in j..dim {
+                let g_sym = grad_sigma[i * dim + k] + grad_sigma[k * dim + i];
+                let l_kj = l_packed[k * (k + 1) / 2 + j];
+                dl_ij += g_sym * l_kj;
+            }
+            if i == j {
+                let weight = (dim - i + 1) as f64;
+                grad_u_out[u_idx] = if dl_ij == 0.0 {
+                    jac * weight
+                } else {
+                    dl_ij * l_packed[u_idx] + jac * weight
+                };
+            } else {
+                grad_u_out[u_idx] = dl_ij;
+            }
+            u_idx += 1;
+        }
+    }
+}
+
+/// Radial projection embedding (`unitVecProj` + `unitVecRadialPotential` in `BijectorsV010.lean`):
+/// `x = z / ‖z‖₂`, radial potential `-0.5 * ‖z‖₂²`, guarded against `‖z‖₂² ≤ 1e-30`.
+fn unit_vector_forward(dim: usize, u: &[f64], x_out: &mut [f64]) -> Result<f64, String> {
+    if dim == 0 {
+        return Err("UnitVector requires dim >= 1".into());
+    }
+    let norm_sq: f64 = u.iter().take(dim).map(|&z| z * z).sum();
+    if !norm_sq.is_finite() || norm_sq <= UNIT_VECTOR_MIN_NORM_SQ {
+        return Err(format!(
+            "UnitVector forward: squared norm {norm_sq} must be finite and > {UNIT_VECTOR_MIN_NORM_SQ}"
+        ));
+    }
+    let inv_norm = 1.0 / norm_sq.sqrt();
+    for (xi, &ui) in x_out.iter_mut().zip(u.iter()).take(dim) {
+        *xi = ui * inv_norm;
+    }
+    Ok(-0.5 * norm_sq)
+}
+
+/// Canonical right inverse on `S^{K-1}` (`unitVecProj(x) = x` when `‖x‖₂ = 1`).
+fn unit_vector_inverse(dim: usize, x: &[f64], u_out: &mut [f64]) -> Result<(), String> {
+    if dim == 0 {
+        return Err("UnitVector requires dim >= 1".into());
+    }
+    if x.iter().take(dim).any(|v| !v.is_finite()) {
+        return Err("UnitVector inverse: non-finite entry".into());
+    }
+    let norm_sq: f64 = x.iter().take(dim).map(|&v| v * v).sum();
+    if (norm_sq - 1.0).abs() > 1e-6 {
+        return Err(format!("UnitVector inverse: squared norm {norm_sq} != 1.0"));
+    }
+    u_out[..dim].copy_from_slice(&x[..dim]);
+    Ok(())
+}
+
+/// Exact VJP of `x = z / ‖z‖₂` plus radial Gaussian potential `-0.5 * ‖z‖₂²`:
+/// `(Jᵀ g)_j - jac * z_j = (g_j - (g · x) x_j) / ‖z‖₂ - jac * z_j`.
+fn unit_vector_vjp(jac: f64, dim: usize, u: &[f64], grad_x: &[f64], grad_u_out: &mut [f64]) {
+    let norm_sq: f64 = u.iter().take(dim).map(|&z| z * z).sum();
+    if !norm_sq.is_finite() || norm_sq <= UNIT_VECTOR_MIN_NORM_SQ {
+        grad_u_out[..dim].fill(f64::NAN);
+        return;
+    }
+    let inv_norm = 1.0 / norm_sq.sqrt();
+    let mut dot_gx = 0.0;
+    for j in 0..dim {
+        dot_gx += grad_x[j] * (u[j] * inv_norm);
+    }
+    for j in 0..dim {
+        let xj = u[j] * inv_norm;
+        grad_u_out[j] = (grad_x[j] - dot_gx * xj) * inv_norm - jac * u[j];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_vjp_matches_fd(bij: &VarBijector, c_len: usize, u: &[f64], label: &str) {
+        let u_len = bij.unconstrained_len(c_len);
+        assert_eq!(u.len(), u_len, "{label}: u_len mismatch");
+
+        let mut x0 = vec![0.0; c_len];
+        let lj0 = bij.forward(u, &mut x0).expect("forward");
+
+        // Arbitrary non-symmetric upstream gradient `grad_x` to exercise every entry (including
+        // asymmetric grad matrices for `Spd`).
+        #[allow(clippy::cast_precision_loss)]
+        let grad_x: Vec<f64> = (0..c_len)
+            .map(|i| ((i as f64) * 0.91 + 0.37).sin() * 1.7)
+            .collect();
+
+        let mut gu_full = vec![0.0; u_len];
+        let mut gu_no_jac = vec![0.0; u_len];
+        bij.vjp(u, &grad_x, &mut gu_full);
+        bij.vjp_no_jac(u, &grad_x, &mut gu_no_jac);
+
+        let h = 1e-6;
+        for j in 0..u_len {
+            let mut up = u.to_vec();
+            let mut um = u.to_vec();
+            up[j] += h;
+            um[j] -= h;
+            let mut xp = vec![0.0; c_len];
+            let mut xm = vec![0.0; c_len];
+            let ljp = bij.forward(&up, &mut xp).expect("fwd+h");
+            let ljm = bij.forward(&um, &mut xm).expect("fwd-h");
+
+            let dot_p: f64 = xp.iter().zip(&grad_x).map(|(a, b)| a * b).sum();
+            let dot_m: f64 = xm.iter().zip(&grad_x).map(|(a, b)| a * b).sum();
+            let fd_no_jac = (dot_p - dot_m) / (2.0 * h);
+            let fd_full = fd_no_jac + (ljp - ljm) / (2.0 * h);
+
+            assert!(
+                (gu_no_jac[j] - fd_no_jac).abs() <= 1e-6 * (1.0 + gu_no_jac[j].abs()),
+                "{label} vjp_no_jac[{j}]: got {}, fd {fd_no_jac}",
+                gu_no_jac[j]
+            );
+            assert!(
+                (gu_full[j] - fd_full).abs() <= 1e-6 * (1.0 + gu_full[j].abs()),
+                "{label} vjp[{j}]: got {}, fd {fd_full} (lj0={lj0})",
+                gu_full[j]
+            );
+        }
+
+        // Round-trip `fwd(inv(fwd(u))) == fwd(u)`
+        let mut u_rt = vec![0.0; u_len];
+        bij.inverse(&x0, &mut u_rt).expect("inverse");
+        let mut x_rt = vec![0.0; c_len];
+        bij.forward(&u_rt, &mut x_rt).expect("fwd(inv(x))");
+        for (i, (&a, &b)) in x_rt.iter().zip(&x0).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-11 * (1.0 + b.abs()),
+                "{label} fwd(inv(x))[{i}]: {a} vs {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_var_bijector_vjp_and_roundtrip_all_t1_5_families() {
+        assert_vjp_matches_fd(
+            &VarBijector::PositiveOrdered { rows: 2, dim: 4 },
+            8,
+            &[-0.6, 0.2, -0.3, 0.8, 0.4, -0.7, 0.1, -0.2],
+            "PositiveOrdered(2x4)",
+        );
+        assert_vjp_matches_fd(
+            &VarBijector::ZeroSum { rows: 3, dim: 5 },
+            15,
+            &[
+                0.5, -0.3, 0.8, -0.4, -0.7, 0.2, 0.6, -0.1, 0.9, -0.5, 0.3, 0.4,
+            ],
+            "ZeroSum(3x5)",
+        );
+        assert_vjp_matches_fd(
+            &VarBijector::CholCorr { count: 2, dim: 4 },
+            32,
+            &[
+                0.3, -0.5, 0.4, 0.2, -0.6, 0.7, -0.2, 0.8, -0.3, 0.5, 0.1, -0.4,
+            ],
+            "CholCorr(2x4x4)",
+        );
+        assert_vjp_matches_fd(
+            &VarBijector::SpdChol {
+                count: 2,
+                rows: 4,
+                cols: 2,
+            },
+            16,
+            &[
+                0.3, -0.5, 0.2, 0.7, -0.4, 0.6, -0.1, -0.2, 0.4, 0.1, -0.8, 0.5, 0.3, -0.6,
+            ],
+            "SpdChol(2x4x2)",
+        );
+        assert_vjp_matches_fd(
+            &VarBijector::Spd { count: 2, dim: 3 },
+            18,
+            &[
+                0.2, -0.4, 0.5, 0.3, -0.6, 0.1, -0.3, 0.7, -0.2, 0.4, 0.5, -0.1,
+            ],
+            "Spd(2x3x3)",
+        );
+        assert_vjp_matches_fd(
+            &VarBijector::UnitVector { rows: 2, dim: 4 },
+            8,
+            &[0.8, -0.5, 0.3, 1.1, -0.6, 0.9, -0.4, 0.2],
+            "UnitVector(2x4)",
+        );
+        assert_vjp_matches_fd(
+            &VarBijector::LowerExp(BoundValues::PerElem(vec![-2.0, 0.0, 3.5])),
+            3,
+            &[-0.4, 0.7, -0.1],
+            "VecLowerExp",
+        );
+        assert_vjp_matches_fd(
+            &VarBijector::UpperNegExp(BoundValues::PerElem(vec![1.0, 4.0, 9.5])),
+            3,
+            &[0.3, -0.5, 0.2],
+            "VecUpperNegExp",
+        );
+        assert_vjp_matches_fd(
+            &VarBijector::IntervalLogit(
+                BoundValues::PerElem(vec![-2.0, 0.5, 3.0]),
+                BoundValues::PerElem(vec![1.0, 4.5, 10.0]),
+            ),
+            3,
+            &[-0.8, 0.3, 1.4],
+            "VecIntervalLogit",
+        );
     }
 }

@@ -409,16 +409,15 @@ model {{
 
 #[test]
 fn disc_putting_1_names_the_construct_that_blocks_it() {
-    let (construct, line, hint) = refused(&disc_putting(
+    // Vector-valued bounds on `x_mis` are supported; `append_row` is now the blocking construct.
+    let (construct, ..) = refused(&disc_putting(
         "vector<lower=x_lower,upper=x_upper>[N_mis] x_mis;",
         "append_row(x_obs, x_mis)",
         "target += 2*log(x_mis);",
     ));
-    assert_eq!(construct, "element-wise bounds on x_mis");
-    assert_eq!(line, 19);
-    assert!(hint.contains("unit-interval"), "{hint}");
+    assert!(construct.contains("append_row"), "{construct}");
 
-    // With scalar bounds, the concatenation is the next obstacle.
+    // With scalar bounds, the concatenation is also the blocking construct.
     let (construct, ..) = refused(&disc_putting(
         "vector<lower=1,upper=9>[N_mis] x_mis;",
         "append_row(x_obs, x_mis)",
@@ -1110,7 +1109,6 @@ parameters { real a; real<lower=0> s; vector[N] v; }";
         assert!(got.contains(construct), "`{model}` gave `{got}`");
     }
     for (parameters, model) in [
-        ("positive_ordered[3] a;", "a ~ normal(0, 1);"),
         ("matrix[2, 2] a;", "to_vector(a) ~ normal(0, 1);"),
         ("real plate;", "plate ~ normal(0, 1);"),
     ] {

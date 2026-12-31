@@ -689,39 +689,27 @@ impl<'a> EvalContext<'a> {
             match var.ty.support {
                 Support::Real => {}
                 Support::Lower(lo_id) => {
-                    let lo = self
-                        .eval_expr(lo_id)?
-                        .to_scalar(var.span)?
-                        .as_f64(var.span)?;
-                    for &s in &tensor.data {
+                    let lo_vals = self.eval_support_bound_per_elem(lo_id, &tensor, var.span)?;
+                    for (&s, lo) in tensor.data.iter().zip(lo_vals) {
                         if s.as_f64(var.span)? <= lo {
                             return Err(Outcome::OutsideSupport);
                         }
                     }
                 }
                 Support::Upper(hi_id) => {
-                    let hi = self
-                        .eval_expr(hi_id)?
-                        .to_scalar(var.span)?
-                        .as_f64(var.span)?;
-                    for &s in &tensor.data {
+                    let hi_vals = self.eval_support_bound_per_elem(hi_id, &tensor, var.span)?;
+                    for (&s, hi) in tensor.data.iter().zip(hi_vals) {
                         if s.as_f64(var.span)? >= hi {
                             return Err(Outcome::OutsideSupport);
                         }
                     }
                 }
                 Support::Interval(lo_id, hi_id) => {
-                    let lo = self
-                        .eval_expr(lo_id)?
-                        .to_scalar(var.span)?
-                        .as_f64(var.span)?;
-                    let hi = self
-                        .eval_expr(hi_id)?
-                        .to_scalar(var.span)?
-                        .as_f64(var.span)?;
-                    for &s in &tensor.data {
+                    let lo_vals = self.eval_support_bound_per_elem(lo_id, &tensor, var.span)?;
+                    let hi_vals = self.eval_support_bound_per_elem(hi_id, &tensor, var.span)?;
+                    for ((&s, lo), hi) in tensor.data.iter().zip(lo_vals).zip(hi_vals) {
                         let v = s.as_f64(var.span)?;
-                        if v <= lo || v >= hi {
+                        if lo >= hi || v <= lo || v >= hi {
                             return Err(Outcome::OutsideSupport);
                         }
                     }
@@ -730,6 +718,20 @@ impl<'a> EvalContext<'a> {
                     let k = self.dim_sizes[&dim];
                     let vals = tensor.to_f64_vec(var.span)?;
                     for chunk in vals.chunks_exact(k) {
+                        for w in chunk.windows(2) {
+                            if w[1] <= w[0] {
+                                return Err(Outcome::OutsideSupport);
+                            }
+                        }
+                    }
+                }
+                Support::PositiveOrdered(dim) => {
+                    let k = self.dim_sizes[&dim];
+                    let vals = tensor.to_f64_vec(var.span)?;
+                    for chunk in vals.chunks_exact(k) {
+                        if chunk.first().is_some_and(|&v| v <= 0.0) {
+                            return Err(Outcome::OutsideSupport);
+                        }
                         for w in chunk.windows(2) {
                             if w[1] <= w[0] {
                                 return Err(Outcome::OutsideSupport);
@@ -790,6 +792,27 @@ impl<'a> EvalContext<'a> {
                         }
                     }
                 }
+                Support::CholCov(rows_dim, cols_dim) => {
+                    let m = self.dim_sizes[&rows_dim];
+                    let n = self.dim_sizes[&cols_dim];
+                    if n > m {
+                        return Err(Outcome::OutsideSupport);
+                    }
+                    let vals = tensor.to_f64_vec(var.span)?;
+                    for chunk in vals.chunks_exact(m * n) {
+                        for i in 0..m {
+                            for j in 0..n {
+                                let v = chunk[i * n + j];
+                                if i < j && v.abs() > 1e-6 {
+                                    return Err(Outcome::OutsideSupport);
+                                }
+                                if i == j && v <= 0.0 {
+                                    return Err(Outcome::OutsideSupport);
+                                }
+                            }
+                        }
+                    }
+                }
                 Support::Finite(dim) => {
                     let k = self.dim_sizes[&dim];
                     for &s in &tensor.data {
@@ -803,6 +826,55 @@ impl<'a> EvalContext<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Evaluates a scalar, vector/array-broadcast, or plate-indexed support bound expression
+    /// into one `f64` per element of `var_tensor`.
+    fn eval_support_bound_per_elem(
+        &mut self,
+        bound_id: ExprId,
+        var_tensor: &Tensor,
+        span: SourceSpan,
+    ) -> Result<Vec<f64>, Outcome> {
+        let total = var_tensor.data.len();
+        let strides = compute_strides(&var_tensor.shape);
+        let saved_plates = std::mem::take(&mut self.plate_indices);
+        let mut out = Vec::with_capacity(total);
+        let result = (|| -> Result<(), Outcome> {
+            for flat in 0..total {
+                let coords = unflatten(flat, &strides, &var_tensor.shape);
+                self.plate_indices.clear();
+                for (&dim, &coord) in var_tensor.dims.iter().zip(&coords) {
+                    self.plate_indices.entry(dim).or_insert(coord);
+                }
+                let bound_t = self.eval_expr(bound_id)?;
+                let val = if bound_t.dims.is_empty() && bound_t.data.len() == 1 {
+                    bound_t.data[0].as_f64(span)?
+                } else {
+                    let mut idx = 0usize;
+                    for (&d, &sz) in bound_t.dims.iter().zip(&bound_t.shape) {
+                        let c = var_tensor
+                            .dims
+                            .iter()
+                            .zip(&coords)
+                            .find(|&(&vd, _)| vd == d)
+                            .map(|(_, &c)| c)
+                            .ok_or_else(|| Outcome::Fault {
+                                site: span,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!("support bound dim {d:?} missing from variable"),
+                            })?;
+                        idx = idx * sz + c;
+                    }
+                    bound_t.data[idx].as_f64(span)?
+                };
+                out.push(val);
+            }
+            Ok(())
+        })();
+        self.plate_indices = saved_plates;
+        result?;
+        Ok(out)
     }
 
     /// Evaluates all [`VarKind::Deterministic`] variables in declaration order.

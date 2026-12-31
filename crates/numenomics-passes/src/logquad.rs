@@ -648,7 +648,7 @@ impl PositivityCtx<'_> {
                     true
                 }
             }
-            Support::Simplex(_) => true,
+            Support::Simplex(_) | Support::PositiveOrdered(_) => true,
             _ => false,
         }
     }
@@ -1187,17 +1187,22 @@ pub fn derive_bijectors(d: &Density<Constrained>) -> Vec<numenomics_model::Bijec
     let mut out = Vec::new();
     for var in &d.state_vars {
         let kind = match var.ty.support {
-            Support::Real | Support::Finite(_) | Support::UnitVector(_) => continue,
+            Support::Real | Support::Finite(_) => continue,
             Support::Lower(lower) => numenomics_model::BijectorKind::LowerExp { lower },
             Support::Upper(upper) => numenomics_model::BijectorKind::UpperNegExp { upper },
             Support::Interval(lower, upper) => {
                 numenomics_model::BijectorKind::IntervalLogit { lower, upper }
             }
             Support::Ordered(dim) => numenomics_model::BijectorKind::OrderedExp { dim },
+            Support::PositiveOrdered(dim) => {
+                numenomics_model::BijectorKind::PositiveOrdered { dim }
+            }
             Support::Simplex(dim) => numenomics_model::BijectorKind::Simplex { dim },
             Support::ZeroSum(dim) => numenomics_model::BijectorKind::ZeroSum { dim },
             Support::CholCorr(dim) => numenomics_model::BijectorKind::CholCorr { dim },
-            Support::Spd(dim) => numenomics_model::BijectorKind::SpdChol { dim },
+            Support::CholCov(rows, cols) => numenomics_model::BijectorKind::SpdChol { rows, cols },
+            Support::Spd(dim) => numenomics_model::BijectorKind::Spd { dim },
+            Support::UnitVector(dim) => numenomics_model::BijectorKind::UnitVector { dim },
         };
         out.push(numenomics_model::BijectorTerm {
             var: var.id,

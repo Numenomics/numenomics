@@ -148,6 +148,7 @@ pub(crate) fn check_prior(var: &VarDecl, family: DistFamily) -> Result<(), Strin
     match var.ty.support {
         Support::Simplex(_) => only(DistFamily::Dirichlet, "a `simplex`"),
         Support::CholCorr(_) => only(DistFamily::LkjCorrChol, "a `chol_corr`"),
+        Support::CholCov(_, _) => refuse("a `chol_cov` factor", none),
         Support::ZeroSum(_) => refuse("a `zero_sum` vector", none),
         Support::UnitVector(_) => refuse("a `unit_vector`", none),
         Support::Spd(_) => refuse("an `spd` matrix", none),
@@ -156,6 +157,7 @@ pub(crate) fn check_prior(var: &VarDecl, family: DistFamily) -> Result<(), Strin
         | Support::Upper(_)
         | Support::Interval(..)
         | Support::Ordered(_)
+        | Support::PositiveOrdered(_)
         | Support::Finite(_) => {
             let discrete =
                 matches!(var.ty.support, Support::Finite(_)) || var.ty.dtype != Dtype::Real;
@@ -250,13 +252,33 @@ pub(crate) fn element_bounds(
     let shape = var_shape(&var.ty.dims, env.dim_sizes());
     let coords = unflatten(flat, &compute_strides(&shape), &shape);
     let outer = std::mem::take(env.plate_indices_mut());
-    for (&dim, coord) in var.ty.dims.iter().zip(coords) {
+    for (&dim, &coord) in var.ty.dims.iter().zip(&coords) {
         // Plates come before the axes of the type itself.
         env.plate_indices_mut().entry(dim).or_insert(coord);
     }
     let mut bound = |expr: ExprId| {
-        let value = env.eval_expr(expr)?.to_scalar(var.span)?;
-        let value = value.as_f64(var.span)?;
+        let tensor = env.eval_expr(expr)?;
+        let value = if tensor.dims.is_empty() && tensor.data.len() == 1 {
+            tensor.data[0].as_f64(var.span)?
+        } else {
+            let mut idx = 0usize;
+            for (&d, &sz) in tensor.dims.iter().zip(&tensor.shape) {
+                let c = var
+                    .ty
+                    .dims
+                    .iter()
+                    .zip(&coords)
+                    .find(|&(&vd, _)| vd == d)
+                    .map(|(_, &c)| c)
+                    .ok_or_else(|| Outcome::Fault {
+                        site: var.span,
+                        kind: FaultKind::DimensionMismatch,
+                        message: format!("support bound dim {d:?} missing from `{}`", var.name),
+                    })?;
+                idx = idx * sz + c;
+            }
+            tensor.data[idx].as_f64(var.span)?
+        };
         if value.is_nan() {
             return Err(Outcome::Fault {
                 site: var.span,
@@ -302,29 +324,44 @@ pub(crate) fn check_support(
     }
     let bounds = var.ty.support.bound_exprs();
     if !bounds.is_empty() {
-        let per_element = any_reachable(env.model(), &bounds, |k| {
-            matches!(
-                k,
-                ExprKind::Atom {
-                    atom: Atom::PlateIndex(_),
-                    ..
-                }
-            )
-        });
-        let mut limits = element_bounds(env, var, 0)?;
         for (flat, &v) in values.iter().enumerate() {
-            if per_element && flat > 0 {
-                limits = element_bounds(env, var, flat)?;
-            }
-            if v <= limits.0 || v >= limits.1 {
+            let limits = element_bounds(env, var, flat)?;
+            if limits.0 >= limits.1 || v <= limits.0 || v >= limits.1 {
                 return Err(Outcome::OutsideSupport);
             }
         }
         return Ok(());
     }
 
+    if let Support::CholCov(r, c) = var.ty.support {
+        let m = env.dim_sizes()[&r];
+        let n = env.dim_sizes()[&c];
+        if m == 0 || n == 0 || n > m {
+            return Err(Outcome::OutsideSupport);
+        }
+        let near = |x: f64, y: f64| (x - y).abs() <= CONSTRAINT_TOL;
+        let ok = values.chunks_exact(m * n).all(|mat| {
+            (0..m).all(|i| {
+                (0..n).all(|j| {
+                    let v = mat[i * n + j];
+                    match i.cmp(&j) {
+                        std::cmp::Ordering::Less => near(v, 0.0),
+                        std::cmp::Ordering::Equal => v > 0.0,
+                        std::cmp::Ordering::Greater => true,
+                    }
+                })
+            })
+        });
+        return if ok {
+            Ok(())
+        } else {
+            Err(Outcome::OutsideSupport)
+        };
+    }
+
     let (dim, axes) = match var.ty.support {
         Support::Ordered(d)
+        | Support::PositiveOrdered(d)
         | Support::Simplex(d)
         | Support::ZeroSum(d)
         | Support::UnitVector(d) => (d, 1),
@@ -347,6 +384,9 @@ fn is_inside(support: &Support, k: usize, x: &[f64]) -> bool {
     let sum_of_squares = |x: &[f64]| x.iter().map(|v| v * v).sum::<f64>();
     match support {
         Support::Ordered(_) => x.windows(2).all(|w| w[0] < w[1]),
+        Support::PositiveOrdered(_) => {
+            x.first().is_some_and(|&v| v > 0.0) && x.windows(2).all(|w| w[0] < w[1])
+        }
         Support::Simplex(_) => x.iter().all(|&v| v > 0.0) && near(x.iter().sum(), 1.0),
         Support::ZeroSum(_) => near(x.iter().sum(), 0.0),
         Support::UnitVector(_) => near(sum_of_squares(x), 1.0),
@@ -365,7 +405,11 @@ fn is_inside(support: &Support, k: usize, x: &[f64]) -> bool {
             x.iter()
                 .all(|v| (0.0..states).contains(v) && v.fract() == 0.0)
         }
-        Support::Real | Support::Lower(_) | Support::Upper(_) | Support::Interval(..) => true,
+        Support::CholCov(_, _)
+        | Support::Real
+        | Support::Lower(_)
+        | Support::Upper(_)
+        | Support::Interval(..) => true,
     }
 }
 
