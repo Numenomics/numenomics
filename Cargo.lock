@@ -815,6 +815,7 @@ dependencies = [
  "numenomics-kernels",
  "numenomics-model",
  "serde",
+ "serde_json",
  "thiserror 2.0.24",
 ]
 
@@ -822,8 +823,10 @@ dependencies = [
 name = "numenomics-cli"
 version = "0.9.1"
 dependencies = [
+ "numenomics-algo",
  "numenomics-cert",
  "numenomics-core",
+ "numenomics-kernels",
  "numenomics-lower",
  "numenomics-model",
  "numenomics-passes",

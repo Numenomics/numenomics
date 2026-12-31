@@ -913,6 +913,43 @@ impl<O: SyncOracle> SyncOracleTarget<O> {
     }
 }
 
+#[inline]
+fn take_tls_oracle_evaluator(oracle_id: u64) -> Option<Box<dyn Any>> {
+    // Take any cached evaluator out of TLS so the RefCell is never held across user/oracle code.
+    // Fast-path the LIFO top slot (`cache.last()`) for O(1) zero-scan reuse in the common
+    // single-oracle case.
+    TLS_ORACLE_EVALUATORS.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else {
+            return None;
+        };
+        if cache.last().is_some_and(|(id, _)| *id == oracle_id) {
+            return cache.pop().map(|(_, ev)| ev);
+        }
+        let pos = cache.iter().position(|(id, _)| *id == oracle_id)?;
+        Some(cache.swap_remove(pos).1)
+    })
+}
+
+#[inline]
+fn return_tls_oracle_evaluator(oracle_id: u64, boxed: Box<dyn Any>) {
+    let _ = TLS_ORACLE_EVALUATORS.try_with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            if cache.is_empty() || cache.last().is_none_or(|(id, _)| *id != oracle_id) {
+                if let Some(pos) = cache.iter().position(|(id, _)| *id == oracle_id) {
+                    cache[pos].1 = boxed;
+                } else {
+                    if cache.len() >= MAX_TLS_ORACLE_CACHE {
+                        cache.remove(0);
+                    }
+                    cache.push((oracle_id, boxed));
+                }
+            } else if let Some(last) = cache.last_mut() {
+                last.1 = boxed;
+            }
+        }
+    });
+}
+
 impl<O> SyncOracleTarget<O>
 where
     O: SyncOracle,
@@ -938,41 +975,14 @@ where
     #[inline]
     fn with_eval<R>(&self, f: impl FnOnce(&mut O::WorkerEvaluator) -> R) -> Option<R> {
         let oracle_id = self.oracle_id;
-        // Take any cached evaluator out of TLS so the RefCell is never held across user/oracle code.
-        // Fast-path the LIFO top slot (`cache.last()`) for O(1) zero-scan reuse in the common
-        // single-oracle case.
-        let cached = TLS_ORACLE_EVALUATORS.with(|cell| {
-            let Ok(mut cache) = cell.try_borrow_mut() else {
-                return None;
-            };
-            if cache.last().is_some_and(|(id, _)| *id == oracle_id) {
-                return cache.pop().map(|(_, ev)| ev);
-            }
-            let pos = cache.iter().position(|(id, _)| *id == oracle_id)?;
-            Some(cache.swap_remove(pos).1)
-        });
+        let cached = take_tls_oracle_evaluator(oracle_id);
         let mut boxed: Box<dyn Any> = match cached {
             Some(b) if b.is::<O::WorkerEvaluator>() => b,
             _ => Box::new(self.oracle.spawn_worker_evaluator().ok()?),
         };
         let ev = boxed.downcast_mut::<O::WorkerEvaluator>()?;
         let r = f(ev);
-        let _ = TLS_ORACLE_EVALUATORS.try_with(|cell| {
-            if let Ok(mut cache) = cell.try_borrow_mut() {
-                if cache.is_empty() || cache.last().is_none_or(|(id, _)| *id != oracle_id) {
-                    if let Some(pos) = cache.iter().position(|(id, _)| *id == oracle_id) {
-                        cache[pos].1 = boxed;
-                    } else {
-                        if cache.len() >= MAX_TLS_ORACLE_CACHE {
-                            cache.remove(0);
-                        }
-                        cache.push((oracle_id, boxed));
-                    }
-                } else if let Some(last) = cache.last_mut() {
-                    last.1 = boxed;
-                }
-            }
-        });
+        return_tls_oracle_evaluator(oracle_id, boxed);
         Some(r)
     }
 }
@@ -998,20 +1008,46 @@ where
         }
     }
     fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
-        let ev = self.oracle.spawn_worker_evaluator().ok()?;
-        Some(Box::new(SyncOracleLocalEval { ev, dim: self.dim }))
+        let ev = match take_tls_oracle_evaluator(self.oracle_id) {
+            Some(b) => match b.downcast::<O::WorkerEvaluator>() {
+                Ok(ev) => ev,
+                Err(_) => Box::new(self.oracle.spawn_worker_evaluator().ok()?),
+            },
+            None => Box::new(self.oracle.spawn_worker_evaluator().ok()?),
+        };
+        Some(Box::new(SyncOracleLocalEval {
+            ev: Some(ev),
+            oracle_id: self.oracle_id,
+            dim: self.dim,
+            _not_send: core::marker::PhantomData,
+        }))
     }
     fn normalization(&self) -> NormalizationProvenance {
         self.normalization.clone()
     }
 }
 
-struct SyncOracleLocalEval<E> {
-    ev: E,
+struct SyncOracleLocalEval<E: 'static> {
+    ev: Option<Box<E>>,
+    oracle_id: u64,
     dim: usize,
+    /// Structurally `!Send + !Sync` so `Drop` always returns the evaluator to the creating
+    /// thread's [`TLS_ORACLE_EVALUATORS`] slot.
+    _not_send: core::marker::PhantomData<*const ()>,
 }
 
-impl<E: GradEvaluator> LocalTargetEval for SyncOracleLocalEval<E> {
+impl<E: 'static> Drop for SyncOracleLocalEval<E> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        if let Some(ev) = self.ev.take() {
+            return_tls_oracle_evaluator(self.oracle_id, ev);
+        }
+    }
+}
+
+impl<E: GradEvaluator + 'static> LocalTargetEval for SyncOracleLocalEval<E> {
     #[inline]
     fn dim(&self) -> usize {
         self.dim
@@ -1019,7 +1055,10 @@ impl<E: GradEvaluator> LocalTargetEval for SyncOracleLocalEval<E> {
 
     #[inline]
     fn log_density(&mut self, x: &[f64]) -> f64 {
-        match self.ev.log_density(x) {
+        let Some(ev) = self.ev.as_deref_mut() else {
+            return f64::NEG_INFINITY;
+        };
+        match ev.log_density(x) {
             Ok(EvalOutcome::Finite(v)) if v.is_finite() => v,
             _ => f64::NEG_INFINITY,
         }
@@ -1027,7 +1066,10 @@ impl<E: GradEvaluator> LocalTargetEval for SyncOracleLocalEval<E> {
 
     #[inline]
     fn log_density_grad(&mut self, x: &[f64], grad: &mut [f64]) -> f64 {
-        match self.ev.log_density_grad(x, grad) {
+        let Some(ev) = self.ev.as_deref_mut() else {
+            return f64::NEG_INFINITY;
+        };
+        match ev.log_density_grad(x, grad) {
             Ok(EvalOutcome::Finite(v)) if v.is_finite() => v,
             _ => f64::NEG_INFINITY,
         }
@@ -1228,5 +1270,95 @@ mod tests {
         let lp_bad_shared = target.log_density_grad(&bad, &mut g_bad_shared);
         assert!(lp_bad_local.is_infinite() && lp_bad_local.is_sign_negative());
         assert_eq!(lp_bad_local.to_bits(), lp_bad_shared.to_bits());
+    }
+
+    #[test]
+    fn sync_oracle_local_eval_reuses_tls_across_multi_window_cascade() {
+        use crate::cascade::engine::{CascadeConfig, CascadeKernel, run_cascade};
+        use numenomics_core::oracle::{DensityOracle, LocalOracle, OracleDescriptor};
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingSyncOracle {
+            inner: numenomics_core::golden::StandardNormal,
+            spawns: Arc<AtomicUsize>,
+        }
+
+        impl LocalOracle for CountingSyncOracle {
+            fn descriptor(&self) -> OracleDescriptor {
+                self.inner.descriptor()
+            }
+        }
+
+        impl DensityOracle for CountingSyncOracle {
+            type Evaluator<'a> =
+                <numenomics_core::golden::StandardNormal as DensityOracle>::Evaluator<'a>;
+
+            fn acquire_evaluator(&self) -> Result<Self::Evaluator<'_>, OracleError> {
+                self.inner.acquire_evaluator()
+            }
+        }
+
+        impl SyncOracle for CountingSyncOracle {
+            type WorkerEvaluator =
+                <numenomics_core::golden::StandardNormal as SyncOracle>::WorkerEvaluator;
+
+            fn spawn_worker_evaluator(&self) -> Result<Self::WorkerEvaluator, OracleError> {
+                self.spawns.fetch_add(1, Ordering::Relaxed);
+                self.inner.spawn_worker_evaluator()
+            }
+        }
+
+        // 1. Serial multi-window Cascade run (4 chains): must reuse 1 cached TLS evaluator
+        // across all init/window/step-refresh/rescue/production stages (no 46x respawn storm).
+        let serial_spawns = Arc::new(AtomicUsize::new(0));
+        let serial_target = SyncOracleTarget::new(CountingSyncOracle {
+            inner: numenomics_core::golden::StandardNormal::new(6),
+            spawns: Arc::clone(&serial_spawns),
+        });
+        let serial_cfg = CascadeConfig {
+            n_chains: 4,
+            draws_per_chain: 40,
+            seed: 101,
+            parallel_chains: false,
+            force_kernel: Some(CascadeKernel::AdaptiveWalnuts),
+            ..CascadeConfig::default()
+        };
+        let serial_out = run_cascade(&serial_target, &serial_cfg);
+        assert!(!serial_out.abstained, "serial run abstained");
+        let n_serial = serial_spawns.load(Ordering::Relaxed);
+        assert!(
+            (1..=2).contains(&n_serial),
+            "expected <= 2 worker spawns on serial multi-window Cascade, got {n_serial}"
+        );
+
+        // 2. Parallel 4-thread multi-window Cascade run: at most 1 spawn per worker thread
+        // plus caller thread (<= 6), never per chain/window (~46).
+        #[cfg(feature = "parallel")]
+        {
+            let par_spawns = Arc::new(AtomicUsize::new(0));
+            let par_target = SyncOracleTarget::new(CountingSyncOracle {
+                inner: numenomics_core::golden::StandardNormal::new(6),
+                spawns: Arc::clone(&par_spawns),
+            });
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .expect("build 4-thread rayon pool");
+            let par_cfg = CascadeConfig {
+                n_chains: 4,
+                draws_per_chain: 40,
+                seed: 202,
+                parallel_chains: true,
+                force_kernel: Some(CascadeKernel::AdaptiveWalnuts),
+                ..CascadeConfig::default()
+            };
+            let par_out = pool.install(|| run_cascade(&par_target, &par_cfg));
+            assert!(!par_out.abstained, "parallel run abstained");
+            let n_par = par_spawns.load(Ordering::Relaxed);
+            assert!(
+                (1..=6).contains(&n_par),
+                "expected <= 6 worker spawns on 4-thread parallel multi-window Cascade, got {n_par}"
+            );
+        }
     }
 }

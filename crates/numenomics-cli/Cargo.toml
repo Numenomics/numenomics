@@ -38,5 +38,9 @@ numenomics-syntax = { version = "0.9.1", path = "../numenomics-syntax" }
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+numenomics-algo = { version = "0.9.1", path = "../numenomics-algo", default-features = false }
+numenomics-kernels = { version = "0.9.1", path = "../numenomics-kernels" }
+
 [lints]
 workspace = true

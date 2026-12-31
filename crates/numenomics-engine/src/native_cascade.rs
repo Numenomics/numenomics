@@ -47,17 +47,31 @@ thread_local! {
     static NATIVE_TARGET_SCRATCH: RefCell<Option<ReducedScratch>> = const { RefCell::new(None) };
 }
 
+/// Maximum number of distinct thread-count Rayon pools retained in [`cached_rayon_pool`].
+const MAX_CACHED_RAYON_POOLS: usize = 8;
+
 /// Return a cached, pre-warmed Rayon thread pool of size `k` so repeated `NativeCascadeSession`
 /// calls with `threads = Some(k)` avoid OS thread spawn/teardown and cold-worker wakeup stalls.
+///
+/// The cache is bounded to [`MAX_CACHED_RAYON_POOLS`] entries (LRU eviction) so long-lived
+/// embedders varying `k` do not accumulate OS threads unboundedly.
+///
+/// Note: Rayon worker threads do not survive POSIX `fork()`; embedders that fork must do so
+/// before invoking multi-threaded native Cascade sessions.
 fn cached_rayon_pool(k: usize) -> Result<Arc<rayon::ThreadPool>, String> {
-    static POOLS: OnceLock<Mutex<BTreeMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
-    let cache = POOLS.get_or_init(|| Mutex::new(BTreeMap::new()));
-    if let Some(pool) = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&k)
+    type CachedRayonPools = Mutex<Vec<(usize, Arc<rayon::ThreadPool>)>>;
+    static POOLS: OnceLock<CachedRayonPools> = OnceLock::new();
+    let cache = POOLS.get_or_init(|| Mutex::new(Vec::with_capacity(MAX_CACHED_RAYON_POOLS)));
     {
-        return Ok(Arc::clone(pool));
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = guard.iter().position(|(n, _)| *n == k) {
+            let entry = guard.remove(pos);
+            let pool = Arc::clone(&entry.1);
+            guard.push(entry);
+            return Ok(pool);
+        }
     }
     let pool = Arc::new(
         rayon::ThreadPoolBuilder::new()
@@ -67,10 +81,27 @@ fn cached_rayon_pool(k: usize) -> Result<Arc<rayon::ThreadPool>, String> {
     );
     // Pre-warm worker threads once so the first parallel stage sees zero thread-boot stall.
     pool.broadcast(|_| {});
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Ok(Arc::clone(guard.entry(k).or_insert(pool)))
+    let evicted = {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = guard.iter().position(|(n, _)| *n == k) {
+            let entry = guard.remove(pos);
+            let existing = Arc::clone(&entry.1);
+            guard.push(entry);
+            return Ok(existing);
+        }
+        let evicted = if guard.len() >= MAX_CACHED_RAYON_POOLS {
+            Some(guard.remove(0).1)
+        } else {
+            None
+        };
+        guard.push((k, Arc::clone(&pool)));
+        evicted
+    };
+    // Drop any evicted pool outside the mutex so thread teardown never blocks cache readers.
+    drop(evicted);
+    Ok(pool)
 }
 
 /// Evaluation regime separating white-box compiler wins from pure black-box Cascade.

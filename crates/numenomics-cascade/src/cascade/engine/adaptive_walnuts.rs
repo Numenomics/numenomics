@@ -40,7 +40,7 @@ use numenomics_kernels::v06_schedule::{
 use numenomics_kernels::v08_envelope::v06_cond_gauss_affordable;
 
 use crate::cascade::engine::basin_evidence::align_chains;
-use crate::cascade::engine::basin_explorers::{MAX_EXPLORED_DIM, explore_basins, rescue_plan};
+use crate::cascade::engine::basin_explorers::{explore_basins, rescue_plan};
 use crate::cascade::engine::child_funnels::{self, ChildFunnels};
 use crate::cascade::engine::cond_gaussian::CondGaussianTransport;
 #[doc(hidden)]
@@ -2606,7 +2606,10 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         clock,
         deadline,
     };
-    let scouted = if uncapped && d <= MAX_EXPLORED_DIM && !window.over(budget) {
+    let scouted = if uncapped
+        && super::CascadeConfig::basin_exploration_eligible(d)
+        && !window.over(budget)
+    {
         let guard = BudgetedTarget::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
         basins_to_weigh(basins, pruned_basins, |b| reaches_a_mode(&guard, b))
     } else {
