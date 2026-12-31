@@ -1124,3 +1124,270 @@ end
         @test occursin("0.10.0", sprint(showerror, err))
     end
 end
+
+# ============================================================================
+# 7. Tables.jl Tabular Data Inputs (Strict Hierarchical Group-IDs Only)
+# ============================================================================
+
+struct _MockCatPool
+    levels::Vector{String}
+end
+
+struct _MockCatVector <: AbstractVector{String}
+    pool::_MockCatPool
+    refs::Vector{UInt32}
+end
+
+Base.size(v::_MockCatVector) = (length(v.refs),)
+Base.getindex(v::_MockCatVector, i::Int) = v.pool.levels[v.refs[i]]
+
+@testset "7. Tables.jl Tabular Data Inputs" begin
+    schools_num = """
+    model schools[School, Obs](
+        school: index[School][Obs],
+        y: real[Obs]
+    ) {
+        mu ~ normal(0, 5)
+        tau: positive ~ half_normal(5)
+        sigma: positive ~ exponential(1)
+        plate g in School {
+            alpha[g] ~ normal(mu, tau)
+        }
+        plate i in Obs {
+            observe y[i] ~ normal(alpha[school[i]], sigma)
+        }
+    }
+    """
+
+    design_num = """
+    model hier_reg[Group, K, Obs](
+        X: real[Obs, K],
+        group: index[Group][Obs],
+        y: real[Obs]
+    ) {
+        mu: real[K] ~ normal(0, 5)
+        sigma: positive ~ half_normal(2)
+        plate g in Group {
+            alpha[g] ~ normal(0, 2)
+        }
+        plate i in Obs {
+            observe y[i] ~ normal(alpha[group[i]] + dot(X[i], mu), sigma)
+        }
+    }
+    """
+
+    bt_num = """
+    model bradley_terry[Team, Match](
+        home_team: index[Team][Match],
+        away_team: index[Team][Match],
+        y: real[Match]
+    ) {
+        sigma: positive ~ exponential(1)
+        plate t in Team {
+            ability[t] ~ normal(0, 2)
+        }
+        plate m in Match {
+            observe y[m] ~ normal(ability[home_team[m]] - ability[away_team[m]], sigma)
+        }
+    }
+    """
+
+    # 1. Column table (NamedTuple of Vectors) -> deterministic 0-based group IDs + metadata
+    col_tbl = (school = ["Lincoln", "Adams", "Lincoln", "O'Brien"], y = [12.5, 8.0, 14.0, -1.5])
+    res_col = prepare_tabular_data(col_tbl, schools_num)
+    @test res_col isa TabularDataResult
+    @test res_col.dims["School"] == 3
+    @test res_col.dims["Obs"] == 4
+    @test res_col.group_encodings["school"] == ["Adams", "Lincoln", "O'Brien"]
+    @test res_col.dim_encodings["School"] == ["Adams", "Lincoln", "O'Brien"]
+    @test res_col.data["school"] == [1, 0, 1, 2]
+    @test res_col.data["y"] == [12.5, 8.0, 14.0, -1.5]
+
+    # 2. Row table (Vector of NamedTuples) -> identical Tables.jl binding
+    row_tbl = [
+        (school = "Lincoln", y = 12.5),
+        (school = "Adams", y = 8.0),
+        (school = "Lincoln", y = 14.0),
+        (school = "O'Brien", y = -1.5),
+    ]
+    res_row = prepare_tabular_data(row_tbl, schools_num)
+    @test res_row.group_encodings == res_col.group_encodings
+    @test res_row.data["school"] == [1, 0, 1, 2]
+
+    # 3. Duck-typed CategoricalArrays vector preserves explicit level ordering
+    cat_tbl = (
+        school = _MockCatVector(_MockCatPool(["Zeta", "Alpha", "Unused"]), UInt32[1, 2, 1]),
+        y = [1.0, 2.0, 3.0],
+    )
+    res_cat = prepare_tabular_data(cat_tbl, schools_num)
+    @test res_cat.dims["School"] == 3
+    @test res_cat.group_encodings["school"] == ["Zeta", "Alpha", "Unused"]
+    @test res_cat.data["school"] == [0, 1, 0]
+
+    # 4. Shared codomain dimension builds ONE unified dictionary
+    bt_tbl = (home_team = ["A", "B"], away_team = ["B", "C"], y = [1.2, -0.5])
+    res_bt = prepare_tabular_data(bt_tbl, bt_num)
+    @test res_bt.dims["Team"] == 3
+    @test res_bt.dim_encodings["Team"] == ["A", "B", "C"]
+    @test res_bt.data["home_team"] == [0, 1]
+    @test res_bt.data["away_team"] == [1, 2]
+
+    # 5. Strictly reject automatic contrast coding for continuous / design-matrix predictors
+    lin_num = """
+    model lin[Obs](x: real[Obs], y: real[Obs]) {
+        b ~ normal(0, 2)
+        plate i in Obs { observe y[i] ~ normal(b * x[i], 1) }
+    }
+    """
+    err_lin = try
+        prepare_tabular_data((x = ["ctrl", "trt"], y = [1.0, 2.5]), lin_num)
+        nothing
+    catch e
+        sprint(showerror, e)
+    end
+    @test err_lin !== nothing && occursin("contrast coding", err_lin)
+
+    err_design = try
+        prepare_tabular_data(
+            (var"X[0]" = [1.0, 1.0], var"X[1]" = ["urban", "rural"], group = ["N", "S"], y = [1.0, 2.0]),
+            design_num,
+        )
+        nothing
+    catch e
+        sprint(showerror, e)
+    end
+    @test err_design !== nothing && occursin("contrast coding", err_design)
+
+    # 6. Strictly reject missing, nothing, NaN, Inf, empty tables, and mixed/unsupported types
+    for bad_tbl in (
+        (school = ["A", "B"], y = [1.0, missing]),
+        (school = ["A", "B"], y = [1.0, nothing]),
+        (school = ["A", "B"], y = [1.0, NaN]),
+        (school = ["A", "B"], y = [1.0, Inf]),
+        (school = String[], y = Float64[]),
+        (school = Any["A", 1], y = [1.0, 2.0]),
+    )
+        @test_throws ErrorException prepare_tabular_data(bad_tbl, schools_num)
+    end
+
+    # 7. End-to-end sample_num / explain_num / audit_num / loo_num / predict_num directly on Tables.jl inputs
+    exp_res = explain_num(schools_num, col_tbl)
+    @test exp_res["model"] == "schools"
+    aud_res = audit_num(schools_num, col_tbl)
+    @test aud_res["passed"] == true
+
+    fit = sample_num(schools_num, col_tbl; chains = 2, warmup = 30, draws = 30, seed = 42)
+    @test fit.group_encodings["school"] == ["Adams", "Lincoln", "O'Brien"]
+    @test fit.dim_encodings["School"] == ["Adams", "Lincoln", "O'Brien"]
+    @test fit.dim_sizes["School"] == 3
+    @test fit.dim_sizes["Obs"] == 4
+
+    loo = loo_num(fit, col_tbl)
+    @test length(loo["pointwise_elpd"]) == 4
+
+    # Out-of-sample predict with tabular newdata including 1 seen ("Lincoln") and 1 unseen ("Zeta")
+    new_tbl = (school = ["Lincoln", "Zeta"],)
+    pred = predict_num(fit, new_tbl; allow_new_levels = true, seed = 7)
+    @test pred["n_obs"] == 2
+    @test pred["n_unseen_groups_drawn"] == 1
+
+    # 8. Persist -> reload -> predict round-trip preserves training group dictionaries (P1 #2)
+    sep_tbl = (
+        school = ["A", "A", "A", "A", "B", "B", "B", "B"],
+        y = [-5.1, -4.9, -5.0, -5.05, 5.1, 4.9, 5.0, 5.05],
+    )
+    sep_fit = sample_num(schools_num, sep_tbl; chains = 2, warmup = 50, draws = 50, seed = 42)
+    mktempdir() do tmpdir
+        fit_path = joinpath(tmpdir, "sep.numfit")
+        save_numfit(sep_fit, fit_path)
+        reloaded = load_numfit(fit_path)
+        @test reloaded.dim_encodings["School"] == ["A", "B"]
+        @test reloaded.group_encodings["school"] == ["A", "B"]
+
+        # Single-row "B" MUST predict group B (~+5), NOT group A (~-5)!
+        pred_b = posterior_epred(reloaded, (school = ["B"],); seed = 7)
+        @test Float64(pred_b["summaries"][1]["mean"]) > 2.0
+
+        pred_a = posterior_epred(reloaded, (school = ["A"],); seed = 7)
+        @test Float64(pred_a["summaries"][1]["mean"]) < -2.0
+
+        # Unseen "C" MUST fail when allow_new_levels = false after reload!
+        @test_throws ErrorException predict_num(reloaded, (school = ["C"],); allow_new_levels = false, seed = 7)
+
+        # 8b. B3: Passing an independently prepared TabularDataResult into predict_num / posterior_epred
+        # MUST NOT silently bypass fit.dim_encodings!
+        wrong_prep = prepare_tabular_data((school = ["B"], y = [0.0]), schools_num)
+        err_wrong_prep = try
+            posterior_epred(reloaded, wrong_prep; seed = 7)
+            nothing
+        catch e
+            sprint(showerror, e)
+        end
+        @test err_wrong_prep !== nothing && occursin("incompatible or missing group encoding", err_wrong_prep)
+
+        # Passing `prepare_tabular_data(table, reloaded)` preserves fit.dim_encodings and predicts group B (> +2)!
+        good_prep = prepare_tabular_data((school = ["B"],), reloaded)
+        pred_good = posterior_epred(reloaded, good_prep; seed = 7)
+        @test Float64(pred_good["summaries"][1]["mean"]) > 2.0
+    end
+
+    # 9. Fail closed when predicting categorical strings against a fit trained from raw Dict (no dim_encodings)
+    raw_fit = sample_num(
+        schools_num,
+        Dict("dims" => Dict("School" => 2, "Obs" => 4), "school" => [0, 0, 1, 1], "y" => [-5.0, -4.9, 5.0, 5.1]);
+        chains = 1, warmup = 20, draws = 20, seed = 11,
+    )
+    err_no_dict = try
+        predict_num(raw_fit, (school = ["B"],); seed = 7)
+        nothing
+    catch e
+        sprint(showerror, e)
+    end
+    @test err_no_dict !== nothing && occursin("training group dictionary", err_no_dict)
+
+    # 10. B2: Trained on ["1", "A"], predicting typed Int64 `[1]` maps to "1" (ID 0, < -2), NOT ID 1 (+5)!
+    num_lbl_tbl = (
+        school = ["1", "1", "1", "1", "A", "A", "A", "A"],
+        y = [-5.1, -4.9, -5.0, -5.05, 5.1, 4.9, 5.0, 5.05],
+    )
+    num_lbl_fit = sample_num(schools_num, num_lbl_tbl; chains = 2, warmup = 50, draws = 50, seed = 42)
+    pred_int_one = posterior_epred(num_lbl_fit, (school = [1],); seed = 7)
+    @test Float64(pred_int_one["summaries"][1]["mean"]) < -2.0
+    @test_throws ErrorException predict_num(num_lbl_fit, (school = [99],); allow_new_levels = false, seed = 7)
+
+    # 11. B3 mixed-dimension guard: fit with categorical G + integer-indexed H MUST reject a
+    # pre-built TabularDataResult with matching G + extra categorical H!
+    mixed_num = """
+    model mixed_gh[G, H, Obs](
+        g: index[G][Obs],
+        h: index[H][Obs],
+        y: real[Obs]
+    ) {
+        sigma: positive ~ exponential(1)
+        plate gi in G {
+            a[gi] ~ normal(0, 5)
+        }
+        plate hi in H {
+            b[hi] ~ normal(0, 5)
+        }
+        plate i in Obs {
+            observe y[i] ~ normal(a[g[i]] + b[h[i]], sigma)
+        }
+    }
+    """
+    mixed_train = (
+        g = ["A", "A", "B", "B"],
+        h = [0, 1, 0, 1],
+        y = [-5.0, -3.0, 3.0, 5.0],
+    )
+    mixed_fit = sample_num(mixed_num, mixed_train; chains = 1, warmup = 20, draws = 20, seed = 13)
+    @test mixed_fit.dim_encodings == Dict("G" => ["A", "B"])
+    mixed_bad_prep = prepare_tabular_data((g = ["A", "B"], h = ["Y", "Y"], y = [0.0, 0.0]), mixed_num)
+    err_extra_dim = try
+        posterior_epred(mixed_fit, mixed_bad_prep; seed = 7)
+        nothing
+    catch e
+        sprint(showerror, e)
+    end
+    @test err_extra_dim !== nothing && occursin("no persisted training group dictionary", err_extra_dim)
+end

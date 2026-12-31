@@ -816,6 +816,48 @@ pub fn numenomics_ppl_priorsense(
     serde_json::to_string(&res).map_err(|e| Error::Other(e.to_string()))
 }
 
+/// Bind a typed columnar tabular JSON payload against a `.num` model's declared data signature.
+///
+/// # Errors
+/// Returns an `extendr_api::Error` on model compile, missing/NA/NaN, type, support,
+/// or contrast-coding validation failures.
+#[extendr]
+pub fn numenomics_ppl_bind_tabular(
+    tabular_json: &str,
+    source: &str,
+    model: Nullable<&str>,
+    column_map_json: Nullable<&str>,
+) -> extendr_api::Result<String> {
+    numenomics_lower::bind_tabular_payload_json(
+        tabular_json,
+        source,
+        nullable_str(model),
+        nullable_str(column_map_json),
+    )
+    .map_err(Error::Other)
+}
+
+/// Bind a typed columnar tabular JSON payload as out-of-sample `newdata` for `predict`.
+///
+/// # Errors
+/// Returns an `extendr_api::Error` on fit/model compile, missing/NA/NaN, type, or
+/// contrast-coding validation failures.
+#[extendr]
+pub fn numenomics_ppl_bind_tabular_predict(
+    fit_json: &str,
+    tabular_json: &str,
+    column_map_json: Nullable<&str>,
+    known_encodings_json: Nullable<&str>,
+) -> extendr_api::Result<String> {
+    numenomics_lower::bind_tabular_predict_payload_json(
+        fit_json,
+        tabular_json,
+        nullable_str(column_map_json),
+        nullable_str(known_encodings_json),
+    )
+    .map_err(Error::Other)
+}
+
 extendr_module! {
     mod ppl;
     fn numenomics_ppl_check;
@@ -833,6 +875,8 @@ extendr_module! {
     fn numenomics_ppl_loo;
     fn numenomics_ppl_loo_compare;
     fn numenomics_ppl_priorsense;
+    fn numenomics_ppl_bind_tabular;
+    fn numenomics_ppl_bind_tabular_predict;
 }
 
 #[cfg(test)]
