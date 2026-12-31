@@ -4,8 +4,8 @@
 use crate::cascade::{EngineMeta, SampleConfig, SampleOutput, rhat_and_ess};
 use crate::dist_sample::SampleError;
 use crate::effects::{
-    EffectEnv, MAX_PRIOR_ATTEMPTS, outcome_to_string, root_var_id, sample_modified,
-    sample_modified_checked, shape_len, try_eval_deterministics, var_shape,
+    EffectEnv, MAX_PRIOR_ATTEMPTS, observed_multinomial_total, outcome_to_string, root_var_id,
+    sample_modified, sample_modified_checked, shape_len, try_eval_deterministics, var_shape,
 };
 use crate::target::{Target, check_prior_event, element_bounds, is_exchangeable};
 use numenomics_core::rng::{PhaseDomain, Substream};
@@ -1227,9 +1227,24 @@ pub fn predict_with_kind(
         try_eval_deterministics(&model, &mut env);
         let mut y_draw = Vec::with_capacity(obs_total);
         for factor in &observed_factors {
-            let FactorKind::Dist { family, args, .. } = &factor.kind else {
+            let FactorKind::Dist {
+                family,
+                value,
+                args,
+                ..
+            } = &factor.kind
+            else {
                 continue;
             };
+            let is_multinomial = matches!(
+                *family,
+                DistFamily::Multinomial
+                    | DistFamily::MultinomialLogit
+                    | DistFamily::DirichletMultinomial
+            );
+            let obs_var_name = root_var_id(&model, *value)
+                .and_then(|vid| model.var(vid))
+                .map(|v| v.name.as_str());
             let plate_shape: Vec<usize> = factor.plates.iter().map(|d| dim_sizes[d]).collect();
             let total = shape_len(&plate_shape);
             let plate_strides = compute_strides(&plate_shape);
@@ -1239,9 +1254,22 @@ pub fn predict_with_kind(
                 for (&dim, &coord) in factor.plates.iter().zip(&coords) {
                     env.plate_indices_mut().insert(dim, coord);
                 }
-                let mut arg_tensors = Vec::with_capacity(args.len());
+                let mut arg_tensors = Vec::with_capacity(args.len() + 1);
                 for &aid in args {
                     arg_tensors.push(env.eval_expr(aid).map_err(outcome_to_string)?);
+                }
+                if kind == PredictKind::Predict
+                    && is_multinomial
+                    && let Some(var_name) = obs_var_name
+                    && let Ok(target) = Target::resolve(&model, *value, &mut env)
+                    && let Some(total_n) = observed_multinomial_total(
+                        var_name,
+                        &target.indices(),
+                        &newdata.ints,
+                        &newdata.reals,
+                    )
+                {
+                    arg_tensors.push(Tensor::scalar(Scalar::Real(total_n)));
                 }
                 let evaluated = match kind {
                     PredictKind::Linpred => eval_dist_linpred(*family, &arg_tensors, factor.span),

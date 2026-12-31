@@ -39,5 +39,9 @@ parquet = { version = "54", default-features = false, features = ["snap", "flate
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+numenomics-algo = { version = "0.9.1", path = "../numenomics-algo", default-features = false }
+numenomics-kernels = { version = "0.9.1", path = "../numenomics-kernels" }
+
 [lints]
 workspace = true

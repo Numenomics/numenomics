@@ -51,12 +51,51 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "explain",
         about: "Show which rewrite passes fire, and why",
-        synopsis: "<file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--mermaid] [--json]",
+        synopsis: "<file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--mermaid] [--plan-json] [--json]",
         options: &[
             MODEL,
             DATA,
             ("--optimize <0..7>", "Last pass to run (default 6)"),
             ("--mermaid", "Print a Mermaid flowchart of the rewrites"),
+            (
+                "--plan-json",
+                "Emit a Lean plan_validator inference-plan/v3 JSON document without running MCMC",
+            ),
+            JSON,
+        ],
+    },
+    CommandHelp {
+        name: "plan",
+        about: "Emit a declarative inference-plan/v3 or contract-program/v3 JSON plan (0 ns runtime cost)",
+        synopsis: "<file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--chains N] [--engine cascade|nuts] [--mode cascade|nuts] [--output-contract independent-batch|integral-estimate] [--evidence] [--kernel hmc|adaptive-walnuts|mams] [--format plan|contract|rewrite-pair] [--contract] [--rewrite-pair] [--json]",
+        options: &[
+            MODEL,
+            DATA,
+            ("--optimize <0..7>", "Last pass to run (default 6)"),
+            CHAINS,
+            (
+                "--engine <mode>",
+                "Target engine: cascade (default) or nuts",
+            ),
+            ("--mode <mode>", "Alias for --engine"),
+            (
+                "--output-contract <c>",
+                "Output contract: independent-batch (default) or integral-estimate",
+            ),
+            (
+                "--evidence",
+                "Shorthand for --output-contract integral-estimate (emits BridgeLogZ)",
+            ),
+            (
+                "--kernel <kind>",
+                "Sampler kernel tag: hmc, adaptive-walnuts (default), or mams",
+            ),
+            (
+                "--format <fmt>",
+                "Output schema: plan (default), contract, or rewrite-pair",
+            ),
+            ("--contract", "Shorthand for --format contract"),
+            ("--rewrite-pair", "Shorthand for --format rewrite-pair"),
             JSON,
         ],
     },
@@ -76,7 +115,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "sample",
         about: "Draw from the posterior (Cascade by default)",
-        synopsis: "<file.num> --data <data.json> [--model <name>] [--engine cascade|nuts|pathfinder|laplace|optimize] [--mode cascade|nuts|pathfinder|laplace|optimize] [--chains N] [--warmup N] [--draws N] [--seed S] [--save-fit <path.numfit>] [--json]",
+        synopsis: "<file.num> --data <data.json> [--model <name>] [--engine cascade|nuts|pathfinder|laplace|optimize] [--mode cascade|nuts|pathfinder|laplace|optimize] [--chains N] [--warmup N] [--draws N] [--seed S] [--save-fit <path.numfit>] [--plan-json] [--json]",
         options: &[
             DATA,
             MODEL,
@@ -95,6 +134,10 @@ const COMMANDS: &[CommandHelp] = &[
             (
                 "--save-fit <path.numfit>",
                 "Save all draws for loo, priorsense and predict",
+            ),
+            (
+                "--plan-json",
+                "Emit a Lean plan_validator inference-plan/v3 JSON document without running MCMC",
             ),
             JSON,
         ],

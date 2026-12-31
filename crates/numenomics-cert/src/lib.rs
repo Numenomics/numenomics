@@ -8,7 +8,9 @@
 
 pub mod cert;
 pub mod checker;
+pub mod diffref;
 pub mod fp;
+pub mod plan_v3;
 pub mod receipt;
 pub mod sparse_gaussian;
 pub mod tono;
@@ -39,7 +41,23 @@ pub use cert::{
     THEOREM_SV_PRECISION_POS_DEF, THEOREM_TRANSPORT_SPARSE_GAUSSIAN,
 };
 pub use checker::{CertError, ObsScaleSpec, classify_obs_scale, verify_certificate};
+pub use diffref::{
+    CertCheckBatch, CertCheckCase, CertDistFamily, CertFactor, CertModifier, CertSupportKind,
+    ConjugateCollapseInput, ConjugateCollapseVerdict, ConjugatePair,
+    ESS_ASIS_SHARPNESS_THRESHOLD_X1000, EXACT_NORM_CERT_V1_SCHEMA, EssAsisGateInput, GpKernelKind,
+    HelmertCollapseInput, HelmertCollapseVerdict, KroneckerGpInput, PartialCenteringInput,
+    RedrawFamily, SAMPLER_GATES_DIFF_V1_SCHEMA, STRUCTURAL_DIFF_V1_SCHEMA, SamplerGateDiffBatch,
+    SamplerGateDiffCase, SelectedKernel, StructuralDiffBatch, StructuralDiffCase, ThinQrInput,
+    WALNUTS_DIFF_V1_SCHEMA, WalnutsDiffBatch, WalnutsDiffCase, WalnutsStepVerdict,
+    spec_conformance,
+};
 pub use fp::FpRewriteRule;
+pub use plan_v3::{
+    CONTRACT_PROGRAM_V3_SCHEMA, ContractProgram, ContractStmt, DeclarativeInferencePlan,
+    INFERENCE_PLAN_V3_SCHEMA, PINNED_PUDDING_COMMIT, PlanBasinMode, PlanElimPass, PlanFitScheme,
+    PlanNode, PlanNormTag, PlanRewriteWitness, PlanSamplerKernel, PlanScheduleMetadata,
+    PlanVarSupport, RewritePlanPair, TransportFamily,
+};
 pub use receipt::{
     AssumedEntry, AssumptionLedger, LEDGER_SCHEMA_VERSION, LedgerEntry, LedgerStatus,
     ProvenRewriteEntry, RECEIPT_SCHEMA_VERSION, UnverifiedEntry, VerificationReceipt,

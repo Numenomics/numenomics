@@ -21,6 +21,7 @@ pub(crate) fn family(stan: &str) -> Option<DistFamily> {
         | "uniform"
         | "weibull"
         | "frechet"
+        | "pareto"
         | "skew_normal"
         | "von_mises"
         | "wiener"
