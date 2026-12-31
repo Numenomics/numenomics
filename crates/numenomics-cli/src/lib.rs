@@ -39,11 +39,12 @@ use numenomics_cert::{
 use numenomics_lower::{
     AUDIT_TOL, DEFAULT_POWER_SCALE_ALPHA, EngineMeta, InferenceMode, LooResult, NumFit,
     OutputContract, PplLaplaceOptions, PplOptimizeOptions, PplPathfinderOptions, PredictKind,
-    SampleConfig, SbcConfig, SbcMode, attach_emits, audit_plan, compute_loo, laplace_posterior,
-    loo_compare, max_discrepancy, normalize_explain_dim_header, optimize_posterior,
-    parse_bound_data_value, parse_loo_result_value, parse_named_loos_value, pathfinder_posterior,
-    power_scale_sensitivity, predict_with_kind, replay_plan_certificates, sample_reduced_posterior,
-    stacking_weights, try_count_reduced_coords, try_count_state_coords, with_charts,
+    SampleConfig, SbcConfig, SbcMode, TabularTable, attach_emits, audit_plan,
+    bind_tabular_to_predict_data, compute_loo, laplace_posterior, loo_compare, max_discrepancy,
+    normalize_explain_dim_header, optimize_posterior, parse_bound_data_str, parse_bound_data_value,
+    parse_loo_result_value, parse_named_loos_value, pathfinder_posterior, power_scale_sensitivity,
+    predict_with_kind, replay_plan_certificates, sample_reduced_posterior, stacking_weights,
+    try_count_reduced_coords, try_count_state_coords, with_charts,
 };
 use numenomics_model::{DecisionStatus, FileId, Model, VarKind, check_model};
 use numenomics_passes::{
@@ -1462,6 +1463,7 @@ pub(crate) fn explain_model_json_with_ablated(
         )
         .map_err(|e| e.to_string())?;
     let compile_us = t0.elapsed().as_micros();
+    let (certs, _) = replay_plan_certificates(&plan)?;
     let orig_dim = try_count_state_coords(&plan.pre_density.state_vars, &plan.model, dim_sizes);
     let reduced_dim = try_count_reduced_coords(&plan, dim_sizes);
     let explain_text =
@@ -1539,6 +1541,7 @@ pub(crate) fn explain_model_json_with_ablated(
         "orig_dim": orig_dim,
         "reduced_dim": reduced_dim,
         "compile_us": compile_us_u64,
+        "certificates_verified": certs.len(),
         "explain": explain_text,
         "mermaid": mermaid,
         "fp_stabilizations": fp_stabilizations,
@@ -2343,6 +2346,64 @@ fn cmd_predict(args: &PredictArgs) -> Result<String, String> {
     Ok(out)
 }
 
+fn validate_no_unseen_dim_encodings(
+    train_encodings: &BTreeMap<String, Vec<String>>,
+    got_encodings: &BTreeMap<String, Vec<String>>,
+    op: &str,
+) -> Result<(), String> {
+    for (dim_name, got_levels) in got_encodings {
+        let Some(train_levels) = train_encodings.get(dim_name) else {
+            return Err(format!(
+                "`{op}` cannot encode categorical/string group labels for index dimension \
+                 `{dim_name}` without a persisted training dictionary (`dim_encodings` missing \
+                 for `{dim_name}`)"
+            ));
+        };
+        if got_levels.len() > train_levels.len()
+            && got_levels[..train_levels.len()] == train_levels[..]
+        {
+            let unseen = &got_levels[train_levels.len()..];
+            return Err(format!(
+                "`{op}` rejected unseen level(s) {unseen:?} for index dimension `{dim_name}` \
+                 (training levels: {train_levels:?})"
+            ));
+        }
+        if got_levels != train_levels {
+            return Err(format!(
+                "`{op}` group encoding mismatch for index dimension `{dim_name}` \
+                 (expected {train_levels:?}, got {got_levels:?})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn load_fit_bound_data(
+    path: &Path,
+    model: &Model,
+    fit: &NumFit,
+    op: &str,
+) -> Result<BoundData, String> {
+    let known_encodings = (!fit.dim_encodings.is_empty()).then_some(&fit.dim_encodings);
+    let table = match detect_data_file_kind(path)? {
+        DataFileKind::Csv | DataFileKind::Tsv | DataFileKind::Parquet => load_table_file(path)?,
+        DataFileKind::Json => {
+            let raw = fs::read_to_string(path)
+                .map_err(|e| format!("failed to read data file `{}`: {e}", path.display()))?;
+            let val: Value = serde_json::from_str(&raw)
+                .map_err(|e| format!("failed to parse JSON data `{}`: {e}", path.display()))?;
+            if TabularTable::is_tabular_json_value(&val) {
+                TabularTable::from_json_value(&val)?
+            } else {
+                return parse_bound_data_value(&val, model);
+            }
+        }
+    };
+    let res = bind_tabular_to_predict_data(&table, model, None, known_encodings)?;
+    validate_no_unseen_dim_encodings(&fit.dim_encodings, &res.dim_encodings, op)?;
+    parse_bound_data_str(&res.newdata_json, model)
+}
+
 fn cmd_loo(args: &LooArgs) -> Result<String, String> {
     let fit = NumFit::load(&args.fit)?;
     let model = compile_text(
@@ -2350,7 +2411,7 @@ fn cmd_loo(args: &LooArgs) -> Result<String, String> {
         Some(&fit.model_name),
         &args.fit.display().to_string(),
     )?;
-    let bound = load_json_data(&args.data, &model)?;
+    let bound = load_fit_bound_data(&args.data, &model, &fit, "loo")?;
     let loo = compute_loo(&fit, &bound)?;
     if args.json {
         return serde_json::to_string_pretty(&loo)
@@ -2394,7 +2455,7 @@ fn cmd_loo_compare(args: &LooCompareArgs) -> Result<String, String> {
                     Some(&fit.model_name),
                     &path.display().to_string(),
                 )?;
-                let bound = load_json_data(data_path, &model)?;
+                let bound = load_fit_bound_data(data_path, &model, &fit, "loo-compare")?;
                 let loo = compute_loo(&fit, &bound)?;
                 named.push((label, loo));
             }
@@ -2540,7 +2601,7 @@ fn cmd_priorsense(args: &PriorsenseArgs) -> Result<String, String> {
         Some(&fit.model_name),
         &args.fit.display().to_string(),
     )?;
-    let bound = load_json_data(&args.data, &model)?;
+    let bound = load_fit_bound_data(&args.data, &model, &fit, "priorsense")?;
     let result = power_scale_sensitivity(&fit, &bound, args.alpha)?;
     if args.json {
         return serde_json::to_string_pretty(&result)
@@ -4392,6 +4453,245 @@ model schools[School](y: real[School]) {
             plan_abl.contains("Ablated compiler passes (--ablate-pass): logquad"),
             "plan output missing ablated pass note: {plan_abl}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cli_loo_compare_and_priorsense_preserve_non_lexicographic_dim_encodings_and_reject_unseen() {
+        let s = |args: &[&str]| -> Vec<String> { args.iter().map(|a| (*a).to_owned()).collect() };
+        let dir = std::env::temp_dir().join("numenomics_cli_dim_encodings_loo_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let src = r"
+model schools[School, Obs](
+    school: index[School][Obs],
+    y: real[Obs]
+) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(5)
+    sigma: positive ~ exponential(1)
+    plate g in School {
+        alpha[g] ~ normal(mu, tau)
+    }
+    plate i in Obs {
+        observe y[i] ~ normal(alpha[school[i]], sigma)
+    }
+}
+";
+        let num_path = dir.join("schools.num");
+        fs::write(&num_path, src).expect("write .num");
+
+        // Train fit1 with non-lexicographic factor order `["B", "A"]`:
+        // "B" -> ID 0 (y ≈ -5), "A" -> ID 1 (y ≈ +5).
+        let train_tab_ba = json!({
+            "__numenomics_tabular__": true,
+            "n_rows": 8,
+            "columns": [
+                {
+                    "name": "school",
+                    "kind": "categorical",
+                    "levels": ["B", "A"],
+                    "codes": [0, 0, 0, 0, 1, 1, 1, 1]
+                },
+                {
+                    "name": "y",
+                    "kind": "float",
+                    "values": [-5.1, -4.9, -5.0, -5.05, 5.1, 4.9, 5.0, 5.05]
+                }
+            ]
+        });
+        let train_ba_path = dir.join("train_ba.json");
+        fs::write(&train_ba_path, train_tab_ba.to_string()).expect("write train_ba");
+        let fit_ba_path = dir.join("fit_ba.numfit");
+        run_cli(&s(&[
+            "sample",
+            num_path.to_str().unwrap(),
+            "--data",
+            train_ba_path.to_str().unwrap(),
+            "--chains",
+            "2",
+            "--warmup",
+            "40",
+            "--draws",
+            "40",
+            "--seed",
+            "42",
+            "--save-fit",
+            fit_ba_path.to_str().unwrap(),
+        ]))
+        .expect("sample fit_ba");
+        let loaded_ba = NumFit::load(&fit_ba_path).expect("load fit_ba");
+        assert_eq!(
+            loaded_ba.dim_encodings.get("School"),
+            Some(&vec!["B".to_owned(), "A".to_owned()])
+        );
+
+        // Train fit2 with lexicographic factor order `["A", "B"]` on the exact same observations.
+        let train_csv_ab = dir.join("train_ab.csv");
+        fs::write(
+            &train_csv_ab,
+            "school,y\nA,5.1\nA,4.9\nA,5.0\nA,5.05\nB,-5.1\nB,-4.9\nB,-5.0\nB,-5.05\n",
+        )
+        .expect("write csv");
+        let fit_ab_path = dir.join("fit_ab.numfit");
+        run_cli(&s(&[
+            "sample",
+            num_path.to_str().unwrap(),
+            "--data",
+            train_csv_ab.to_str().unwrap(),
+            "--chains",
+            "2",
+            "--warmup",
+            "40",
+            "--draws",
+            "40",
+            "--seed",
+            "43",
+            "--save-fit",
+            fit_ab_path.to_str().unwrap(),
+        ]))
+        .expect("sample fit_ab");
+        let loaded_ab = NumFit::load(&fit_ab_path).expect("load fit_ab");
+        assert_eq!(
+            loaded_ab.dim_encodings.get("School"),
+            Some(&vec!["A".to_owned(), "B".to_owned()])
+        );
+
+        // Exact integer reference matching fit_ba's `["B", "A"]` order for `train_csv_ab` rows
+        // (rows 0..4 are "A" -> ID 1, rows 4..8 are "B" -> ID 0).
+        let int_ref_path = dir.join("ref_ba.json");
+        fs::write(
+            &int_ref_path,
+            r#"{"dims":{"School":2,"Obs":8},"school":[1,1,1,1,0,0,0,0],"y":[5.1,4.9,5.0,5.05,-5.1,-4.9,-5.0,-5.05]}"#,
+        )
+        .expect("write ref_ba");
+        let loo_ref: Value = serde_json::from_str(
+            &run_cli(&s(&[
+                "loo",
+                fit_ba_path.to_str().unwrap(),
+                "--data",
+                int_ref_path.to_str().unwrap(),
+                "--json",
+            ]))
+            .expect("loo ref"),
+        )
+        .expect("json");
+        let loo_csv: Value = serde_json::from_str(
+            &run_cli(&s(&[
+                "loo",
+                fit_ba_path.to_str().unwrap(),
+                "--data",
+                train_csv_ab.to_str().unwrap(),
+                "--json",
+            ]))
+            .expect("loo csv"),
+        )
+        .expect("json");
+        let diff =
+            (loo_csv["elpd_loo"].as_f64().unwrap() - loo_ref["elpd_loo"].as_f64().unwrap()).abs();
+        assert!(
+            diff < 1e-9,
+            "CLI loo on plain CSV must preserve fit_ba's [\"B\", \"A\"] encoding (csv={}, ref={})",
+            loo_csv["elpd_loo"],
+            loo_ref["elpd_loo"]
+        );
+
+        // `priorsense` must also preserve fit_ba's `["B", "A"]` encoding identically.
+        let ps_ref: Value = serde_json::from_str(
+            &run_cli(&s(&[
+                "priorsense",
+                fit_ba_path.to_str().unwrap(),
+                "--data",
+                int_ref_path.to_str().unwrap(),
+                "--json",
+            ]))
+            .expect("priorsense ref"),
+        )
+        .expect("json");
+        let ps_csv: Value = serde_json::from_str(
+            &run_cli(&s(&[
+                "priorsense",
+                fit_ba_path.to_str().unwrap(),
+                "--data",
+                train_csv_ab.to_str().unwrap(),
+                "--json",
+            ]))
+            .expect("priorsense csv"),
+        )
+        .expect("json");
+        assert!(
+            (ps_csv["lik_pareto_k_hi"].as_f64().unwrap()
+                - ps_ref["lik_pareto_k_hi"].as_f64().unwrap())
+            .abs()
+                < 1e-9
+                && (ps_csv["params"][0]["lik_sensitivity"].as_f64().unwrap()
+                    - ps_ref["params"][0]["lik_sensitivity"].as_f64().unwrap())
+                .abs()
+                    < 1e-9,
+            "priorsense on plain CSV must match integer reference"
+        );
+
+        // `loo-compare` across fit_ba (`["B", "A"]`) and fit_ab (`["A", "B"]`) on the same CSV
+        // encodes each fit against its own `dim_encodings` so both achieve nearly equal ELPD!
+        let cmp: Value = serde_json::from_str(
+            &run_cli(&s(&[
+                "loo-compare",
+                fit_ba_path.to_str().unwrap(),
+                fit_ab_path.to_str().unwrap(),
+                "--data",
+                train_csv_ab.to_str().unwrap(),
+                "--json",
+            ]))
+            .expect("loo-compare"),
+        )
+        .expect("json");
+        let rows = cmp["comparison"].as_array().expect("comparison rows");
+        assert_eq!(rows.len(), 2);
+        let elpd0 = rows[0]["elpd_loo"].as_f64().unwrap();
+        let elpd1 = rows[1]["elpd_loo"].as_f64().unwrap();
+        assert!(
+            (elpd0 - elpd1).abs() < 5.0,
+            "fits with opposite dim_encodings on same CSV should agree on ELPD, got {elpd0} vs {elpd1}"
+        );
+
+        // Unseen level `"C"` MUST be rejected by `loo`, `loo-compare`, and `priorsense`.
+        let unseen_csv = dir.join("unseen.csv");
+        fs::write(&unseen_csv, "school,y\nA,5.0\nB,-5.0\nC,0.0\n").expect("write unseen csv");
+        for cmd in [
+            vec![
+                "loo",
+                fit_ba_path.to_str().unwrap(),
+                "--data",
+                unseen_csv.to_str().unwrap(),
+                "--json",
+            ],
+            vec![
+                "priorsense",
+                fit_ba_path.to_str().unwrap(),
+                "--data",
+                unseen_csv.to_str().unwrap(),
+                "--json",
+            ],
+            vec![
+                "loo-compare",
+                fit_ba_path.to_str().unwrap(),
+                fit_ab_path.to_str().unwrap(),
+                "--data",
+                unseen_csv.to_str().unwrap(),
+                "--json",
+            ],
+        ] {
+            let err = run_cli(&s(&cmd)).expect_err("unseen level C must fail");
+            let err_val: Value = serde_json::from_str(&err).expect("error json");
+            let err_msg = err_val["error"].as_str().unwrap_or("");
+            assert!(
+                err_msg.contains("unseen level") && err_msg.contains("\"C\""),
+                "expected unseen level error for {cmd:?}, got: {err}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -2,23 +2,19 @@
 //! `.num` check/format/explain/sample/audit, direct Stan/`brms` import,
 //! and self-contained `.numfit` out-of-sample `predict`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
 use extendr_api::prelude::*;
-use numenomics_cert::{
-    RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
-    RULE_NON_CENTER,
-};
 use numenomics_lower::{
     InferenceMode, LooResult, NumFit, PosteriorSbcConfig, PplLaplaceOptions, PplOptimizeOptions,
     PplPathfinderOptions, PredictData, PredictKind, SampleConfig, SbcConfig, SbcMode, attach_emits,
-    audit_plan, compute_loo, laplace_posterior, loo_compare, optimize_posterior,
-    parse_bound_data_str, pathfinder_posterior, power_scale_sensitivity, predict_with_kind,
-    replay_plan_certificates, run_posterior_sbc, run_sbc, sample_reduced_posterior,
-    stacking_weights,
+    audit_plan, compute_loo, laplace_posterior, loo_compare, normalize_explain_dim_header,
+    optimize_posterior, parse_bound_data_str, pathfinder_posterior, power_scale_sensitivity,
+    predict_with_kind, replay_plan_certificates, run_posterior_sbc, run_sbc,
+    sample_reduced_posterior, stacking_weights, try_count_reduced_coords, try_count_state_coords,
 };
-use numenomics_model::{DecisionStatus, DimId, Model, Size, VarDecl, VarKind};
+use numenomics_model::{DecisionStatus, Model, VarKind};
 use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
 use numenomics_stan_import::import_stan as stan_import_to_num;
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
@@ -41,32 +37,6 @@ fn validate_seed(seed: f64) -> extendr_api::Result<u64> {
 
 fn ppl_parse_bound_data(data_json: &str, model: &Model) -> std::result::Result<BoundData, String> {
     parse_bound_data_str(data_json, model)
-}
-
-fn ppl_count_state_coords(
-    vars: &[VarDecl],
-    model: &Model,
-    dim_sizes: &BTreeMap<String, usize>,
-) -> usize {
-    let mut total = 0usize;
-    for v in vars {
-        let mut prod = 1usize;
-        for &did in &v.ty.dims {
-            prod *= ppl_resolve_dim_len(model, did, dim_sizes);
-        }
-        total += prod;
-    }
-    total
-}
-
-fn ppl_resolve_dim_len(model: &Model, dim_id: DimId, dim_sizes: &BTreeMap<String, usize>) -> usize {
-    let Some(d) = model.dim(dim_id) else {
-        return 1;
-    };
-    match &d.size {
-        Size::Static(n) => *n,
-        Size::Dynamic(name) => dim_sizes.get(name).copied().unwrap_or(1),
-    }
 }
 
 fn ppl_compile_error_json(err: &CompileError) -> Value {
@@ -157,25 +127,17 @@ pub fn numenomics_ppl_format(source: &str) -> extendr_api::Result<String> {
 ///
 /// # Errors
 /// Returns an `extendr_api::Error` if compilation, data parsing, or optimization fails.
-#[extendr]
-pub fn numenomics_ppl_explain(
+fn explain_to_json(
     source: &str,
     data_json: &str,
-    model: Nullable<&str>,
-    optimize: i32,
-) -> extendr_api::Result<String> {
-    let opt = u8::try_from(optimize)
-        .ok()
-        .filter(|&v| v <= 7)
-        .ok_or_else(|| Error::Other("optimize must be an integer in 0..=7".to_owned()))?;
-    let m = compile_source(source, &ModuleRegistry::new(), nullable_str(model))
-        .map_err(|e| Error::Other(e.to_string()))?;
+    model: Option<&str>,
+    opt: u8,
+) -> std::result::Result<String, String> {
+    let m = compile_source(source, &ModuleRegistry::new(), model).map_err(|e| e.to_string())?;
     let dim_sizes = if data_json.trim().is_empty() {
         BTreeMap::new()
     } else {
-        ppl_parse_bound_data(data_json, &m)
-            .map_err(Error::Other)?
-            .dim_sizes
+        ppl_parse_bound_data(data_json, &m)?.dim_sizes
     };
     let t0 = Instant::now();
     let plan = compile_plan(
@@ -186,17 +148,20 @@ pub fn numenomics_ppl_explain(
             ..CompileOptions::default()
         },
     )
-    .map_err(|e| Error::Other(e.to_string()))?;
+    .map_err(|e| e.to_string())?;
     let compile_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let explain_text = plan.explain(&dim_sizes);
-    let orig_dim = ppl_count_state_coords(&plan.pre_density.state_vars, &plan.model, &dim_sizes);
-    let reduced_dim =
-        ppl_count_state_coords(&plan.post_constrained.state_vars, &plan.model, &dim_sizes);
-    let mut fp_iter = plan.fp_stabilizations.iter();
-    let mut hmm_iter = plan.hmm_marginals.iter();
-    let mut elim_iter = plan.eliminations.iter();
-    let mut mv_iter = plan.mv_eliminations.iter();
-    let mut nc_iter = plan.non_centerings.iter();
+    let (certs, _) = replay_plan_certificates(&plan)?;
+    let orig_dim = try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &dim_sizes);
+    let reduced_dim = try_count_reduced_coords(&plan, &dim_sizes);
+    let explain_text =
+        normalize_explain_dim_header(&plan.explain(&dim_sizes), orig_dim, reduced_dim);
+    let mut cert_digests: BTreeMap<(u8, String), VecDeque<String>> = BTreeMap::new();
+    for step in plan.certificate_steps() {
+        cert_digests
+            .entry((step.pass, step.certificate.rule_id.clone()))
+            .or_default()
+            .push_back(step.certificate.digest.to_hex());
+    }
     let decisions: Vec<Value> = plan
         .decisions
         .iter()
@@ -208,24 +173,9 @@ pub fn numenomics_ppl_explain(
             };
             let rule_str = d.rule.to_string();
             let cert_digest = if d.status == DecisionStatus::Fired {
-                match (d.pass, rule_str.as_str()) {
-                    (1, RULE_FP_STABILIZE) => {
-                        fp_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (3, RULE_HMM_MARGINAL) => {
-                        hmm_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (4, RULE_LOGQUAD_BLOCK_DIAG) => elim_iter
-                        .next()
-                        .map(|item| item.certificate.digest.to_hex()),
-                    (4, RULE_LOGQUAD_BLOCK_DIAG_MV) => {
-                        mv_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (5, RULE_NON_CENTER) => {
-                        nc_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    _ => None,
-                }
+                cert_digests
+                    .get_mut(&(d.pass, rule_str.clone()))
+                    .and_then(VecDeque::pop_front)
             } else {
                 None
             };
@@ -246,10 +196,25 @@ pub fn numenomics_ppl_explain(
         "orig_dim": orig_dim,
         "reduced_dim": reduced_dim,
         "compile_us": compile_us,
+        "certificates_verified": certs.len(),
         "explain": explain_text,
         "decisions": decisions,
     });
-    serde_json::to_string(&doc).map_err(|e| Error::Other(e.to_string()))
+    serde_json::to_string(&doc).map_err(|e| e.to_string())
+}
+
+#[extendr]
+pub fn numenomics_ppl_explain(
+    source: &str,
+    data_json: &str,
+    model: Nullable<&str>,
+    optimize: i32,
+) -> extendr_api::Result<String> {
+    let opt = u8::try_from(optimize)
+        .ok()
+        .filter(|&v| v <= 7)
+        .ok_or_else(|| Error::Other("optimize must be an integer in 0..=7".to_owned()))?;
+    explain_to_json(source, data_json, nullable_str(model), opt).map_err(Error::Other)
 }
 
 /// Compile, certify, sample via default Cascade engine, and return a serialized `numfit/v1` JSON artifact.
@@ -917,7 +882,14 @@ mod tests {
             n_draws: 20,
             seed: 42,
         };
-        let out = sample_posterior(&post, &cfg, &model.name).expect("sample with 2D matrix");
+        let (out, _meta) = sample_reduced_posterior(
+            &post,
+            Some(&bound),
+            &cfg,
+            &model.name,
+            InferenceMode::Cascade,
+        )
+        .expect("sample with 2D matrix");
         assert_eq!(out.total_draws, 40);
 
         // Ragged 2D array must still fail closed.
@@ -931,5 +903,50 @@ mod tests {
         let err =
             ppl_parse_bound_data(wrong_shape, &model).expect_err("wrong-shape 2D matrix must fail");
         assert!(err.contains("shape"), "{err}");
+    }
+
+    #[test]
+    fn r_explain_reports_unconstrained_structured_reduced_dim_certs_and_v010_digests() {
+        let structured_src = r"
+model structured_dims[K5, K4, K3]() {
+    p: simplex[K5] ~ dirichlet(ones(K5))
+    L: chol_corr[K4] ~ lkj_corr_chol(2.0)
+    S: spd[K3] ~ flat()
+    z: zero_sum[K5] ~ normal(0.0, 1.0)
+}
+";
+        let structured_data = r#"{"dims":{"K5":5,"K4":4,"K3":3}}"#;
+        let raw = explain_to_json(structured_src, structured_data, None, 6).expect("explain");
+        let doc: Value = serde_json::from_str(&raw).expect("json");
+        assert_eq!(doc["orig_dim"], 35);
+        assert_eq!(doc["reduced_dim"], 20);
+        assert_eq!(doc["certificates_verified"], 0);
+
+        let conj_src = r"
+model efron_morris[N](at_bats: int[N], hits: int[N]) {
+    m: unit ~ uniform(0.0, 1.0)
+    kappa: lower(1.0) ~ flat()
+    potential(kappa) += log(1.5) - 2.5 * log(kappa)
+    plate i in N {
+        phi[i]: unit ~ beta(m * kappa, (1.0 - m) * kappa)
+        observe hits[i] ~ binomial(at_bats[i], phi[i])
+    }
+}
+";
+        let conj_data = r#"{"dims":{"N":4},"at_bats":[45,45,45,45],"hits":[18,17,16,15]}"#;
+        let conj_raw = explain_to_json(conj_src, conj_data, None, 6).expect("conj explain");
+        let conj_doc: Value = serde_json::from_str(&conj_raw).expect("conj json");
+        assert_eq!(conj_doc["orig_dim"], 6);
+        assert_eq!(conj_doc["reduced_dim"], 2);
+        assert_eq!(conj_doc["certificates_verified"], 1);
+        let decisions = conj_doc["decisions"].as_array().expect("decisions");
+        let conj_dec = decisions
+            .iter()
+            .find(|d| d["rule"] == "pass4.conjugate_beta_binomial" && d["status"] == "fired")
+            .expect("expected fired pass4.conjugate_beta_binomial decision");
+        let digest = conj_dec["certificate_digest"]
+            .as_str()
+            .expect("expected non-null certificate_digest");
+        assert_eq!(digest.len(), 64, "expected 64-hex digest, got {digest}");
     }
 }

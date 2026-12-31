@@ -15,11 +15,10 @@ use numenomics_algo::mams::{MamsConfig, run_mams_chain, run_mams_local};
 use numenomics_algo::nuts::{NutsConfig, run_nuts_chain, run_nuts_local};
 use numenomics_cascade::{CascadeConfig, Target, run_cascade};
 use numenomics_cert::{
-    ProvenRewriteEntry, RULE_DENSE_GP_MARGINAL, RULE_FP_STABILIZE, RULE_HELMERT_COLLAPSE,
-    RULE_HMM_MARGINAL, RULE_KRONECKER_GP_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
-    RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_NON_CENTER, RULE_PARTIAL_CENTER, RULE_THIN_QR,
-    RewriteCertificate, UnverifiedEntry, VerificationReceipt,
+    ProvenRewriteEntry, RewriteCertificate, UnverifiedEntry, VerificationReceipt,
 };
+#[cfg(test)]
+use numenomics_cert::{RULE_FP_STABILIZE, RULE_LOGQUAD_BLOCK_DIAG_MV};
 use numenomics_core::oracle::{
     CapabilitySet, DensityEvaluator, DensityOracle, DensitySemantics, DerivativeSource,
     EvalOutcome, ExecutionAffinity, GradEvaluator, LocalOracle, OracleDescriptor, OracleError,
@@ -47,7 +46,7 @@ use numenomics_stan_import::import_stan;
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use wasm_bindgen::prelude::*;
 
 /// Safe upper bound on flat `Float64` draw-buffer allocation in `wasm32` linear memory (1 GiB).
@@ -2586,16 +2585,13 @@ fn escape_mermaid_label(raw: &str) -> String {
 }
 
 fn build_decision_list(plan: &CompiledPlan) -> Vec<DecisionJson> {
-    let mut fp_iter = plan.fp_stabilizations.iter();
-    let mut hmm_iter = plan.hmm_marginals.iter();
-    let mut elim_iter = plan.eliminations.iter();
-    let mut mv_iter = plan.mv_eliminations.iter();
-    let mut gp_iter = plan.dense_gp_eliminations.iter();
-    let mut kgp_iter = plan.kronecker_gp_eliminations.iter();
-    let mut qr_iter = plan.thin_qr_rewrites.iter();
-    let mut hc_iter = plan.helmert_collapses.iter();
-    let mut pc_iter = plan.partial_centerings.iter();
-    let mut nc_iter = plan.non_centerings.iter();
+    let mut cert_digests: BTreeMap<(u8, String), VecDeque<String>> = BTreeMap::new();
+    for step in plan.certificate_steps() {
+        cert_digests
+            .entry((step.pass, step.certificate.rule_id.clone()))
+            .or_default()
+            .push_back(step.certificate.digest.to_hex());
+    }
     plan.decisions
         .iter()
         .map(|d| {
@@ -2606,35 +2602,9 @@ fn build_decision_list(plan: &CompiledPlan) -> Vec<DecisionJson> {
             };
             let rule = d.rule.to_string();
             let certificate_digest = if d.status == DecisionStatus::Fired {
-                match (d.pass, rule.as_str()) {
-                    (1, RULE_FP_STABILIZE) => {
-                        fp_iter.next().map(|fp| fp.certificate.digest.to_hex())
-                    }
-                    (3, RULE_HMM_MARGINAL) => {
-                        hmm_iter.next().map(|h| h.certificate.digest.to_hex())
-                    }
-                    (4, RULE_LOGQUAD_BLOCK_DIAG) => {
-                        elim_iter.next().map(|e| e.certificate.digest.to_hex())
-                    }
-                    (4, RULE_LOGQUAD_BLOCK_DIAG_MV) => {
-                        mv_iter.next().map(|mv| mv.certificate.digest.to_hex())
-                    }
-                    (4, RULE_DENSE_GP_MARGINAL) => {
-                        gp_iter.next().map(|gp| gp.certificate.digest.to_hex())
-                    }
-                    (4, RULE_KRONECKER_GP_MARGINAL) => {
-                        kgp_iter.next().map(|k| k.certificate.digest.to_hex())
-                    }
-                    (5, RULE_THIN_QR) => qr_iter.next().map(|q| q.certificate.digest.to_hex()),
-                    (5, RULE_HELMERT_COLLAPSE) => {
-                        hc_iter.next().map(|h| h.certificate.digest.to_hex())
-                    }
-                    (5, RULE_PARTIAL_CENTER) => {
-                        pc_iter.next().map(|p| p.certificate.digest.to_hex())
-                    }
-                    (5, RULE_NON_CENTER) => nc_iter.next().map(|nc| nc.certificate.digest.to_hex()),
-                    _ => None,
-                }
+                cert_digests
+                    .get_mut(&(d.pass, rule.clone()))
+                    .and_then(VecDeque::pop_front)
             } else {
                 None
             };
@@ -7020,5 +6990,50 @@ model two_spd[K = 2](y: real[K]) {
             err.contains("`sigma2`") && !err.contains("`sigma1`") && err.contains("draw 2"),
             "expected SPD violation to name `sigma2` (not `sigma1`) at draw 2; got: {err}"
         );
+    }
+
+    #[test]
+    fn wasm_explain_reports_structured_reduced_dim_and_v010_conjugate_digest() {
+        let structured_src = r"
+model structured_dims[K5, K4, K3]() {
+    p: simplex[K5] ~ dirichlet(ones(K5))
+    L: chol_corr[K4] ~ lkj_corr_chol(2.0)
+    S: spd[K3] ~ flat()
+    z: zero_sum[K5] ~ normal(0.0, 1.0)
+}
+";
+        let structured_data = r#"{"dims":{"K5":5,"K4":4,"K3":3}}"#;
+        let raw = explain_num_json(structured_src, structured_data, None, 6).expect("explain");
+        let v: Value = serde_json::from_str(&raw).expect("json");
+        assert_eq!(v["orig_dim"], 35);
+        assert_eq!(v["reduced_dim"], 20);
+        assert_eq!(v["certificates_verified"], 0);
+
+        let conj_src = r"
+model efron_morris[N](at_bats: int[N], hits: int[N]) {
+    m: unit ~ uniform(0.0, 1.0)
+    kappa: lower(1.0) ~ flat()
+    potential(kappa) += log(1.5) - 2.5 * log(kappa)
+    plate i in N {
+        phi[i]: unit ~ beta(m * kappa, (1.0 - m) * kappa)
+        observe hits[i] ~ binomial(at_bats[i], phi[i])
+    }
+}
+";
+        let conj_data = r#"{"dims":{"N":4},"at_bats":[45,45,45,45],"hits":[18,17,16,15]}"#;
+        let conj_raw = explain_num_json(conj_src, conj_data, None, 6).expect("conj explain");
+        let conj_v: Value = serde_json::from_str(&conj_raw).expect("conj json");
+        assert_eq!(conj_v["orig_dim"], 6);
+        assert_eq!(conj_v["reduced_dim"], 2);
+        assert_eq!(conj_v["certificates_verified"], 1);
+        let decisions = conj_v["decisions"].as_array().expect("decisions");
+        let conj_dec = decisions
+            .iter()
+            .find(|d| d["rule"] == "pass4.conjugate_beta_binomial" && d["status"] == "fired")
+            .expect("expected fired pass4.conjugate_beta_binomial decision");
+        let digest = conj_dec["certificate_digest"]
+            .as_str()
+            .expect("expected non-null certificate_digest for pass4.conjugate_beta_binomial");
+        assert_eq!(digest.len(), 64, "expected 64-hex digest, got {digest}");
     }
 }

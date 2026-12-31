@@ -160,8 +160,12 @@ fn run_bench(args: &BenchArgs) -> Result<BenchReceipt, String> {
         && opt_plan.mv_eliminations.is_empty()
         && opt_plan.nc_mv_eliminations.is_empty()
         && opt_plan.dense_gp_eliminations.is_empty()
+        && opt_plan.kronecker_gp_eliminations.is_empty()
         && opt_plan.dynamic_block_eliminations.is_empty()
-        && opt_plan.conjugate_eliminations.is_empty();
+        && opt_plan.conjugate_eliminations.is_empty()
+        && opt_plan.helmert_collapses.is_empty()
+        && opt_plan.thin_qr_rewrites.is_empty()
+        && opt_plan.partial_centerings.is_empty();
     let opt_posterior = ReducedPosterior::bind(opt_plan, &bound)?;
     let opt_probe = interior_point(&opt_posterior, &bound)?;
     let after_us = time_value_grad(&opt_posterior, &opt_probe, args.iters)?;

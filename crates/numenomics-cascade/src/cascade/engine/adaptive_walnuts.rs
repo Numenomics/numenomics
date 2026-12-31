@@ -2915,6 +2915,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         ..NutsConfig::default()
     };
 
+    let mut states_integrator = base_cfg.integrator;
+
     let mut cond_gaussian: Option<ConditionalTransport> = None;
     let mut cg_note: Option<String> = None;
     let mut funnels: Vec<SubspaceFunnel> = Vec::new();
@@ -4350,6 +4352,15 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 base_cfg.walnuts_randomized = true;
                 base_cfg.walnuts_max_halvings = if d > 200 { 2 } else { 3 };
                 base_cfg.walnuts_delta_h = if d > 200 { 1.60 } else { 1.25 };
+                if base_cfg.integrator == SymplecticIntegrator::OmelyanMn2 {
+                    base_cfg.integrator = SymplecticIntegrator::Leapfrog;
+                    if states_integrator == SymplecticIntegrator::OmelyanMn2 {
+                        for st in &mut states {
+                            st.shift_step_size_scale(0.5);
+                        }
+                        states_integrator = SymplecticIntegrator::Leapfrog;
+                    }
+                }
                 for st in &mut states {
                     st.reset_dual_averaging_for_target_accept(st.eps, base_cfg.target_accept);
                 }
@@ -4616,6 +4627,21 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 2
             };
         }
+        // WALNUTS micro-stepping runs 1-stage Leapfrog steps; if caller requested `use_omelyan_mn2`
+        // and Stage 3 activates WALNUTS, revert cleanly to Leapfrog with a 0.5x step-size rescale.
+        if cfg3.enable_walnuts_microstep
+            && cfg3.walnuts_max_halvings > 0
+            && cfg3.integrator == SymplecticIntegrator::OmelyanMn2
+        {
+            cfg3.integrator = SymplecticIntegrator::Leapfrog;
+            base_cfg.integrator = SymplecticIntegrator::Leapfrog;
+            if states_integrator == SymplecticIntegrator::OmelyanMn2 {
+                for st in &mut states {
+                    st.shift_step_size_scale(0.5);
+                }
+                states_integrator = SymplecticIntegrator::Leapfrog;
+            }
+        }
         // Warmup-only kernel selection (`pudding@7693f8fb` `V010OmelyanSymplectic`):
         // on verified-smooth, dense-whitened `d >= 64` targets with zero Stage-1/2 roughness or
         // divergences, promote Stage 3 to 2-stage `OmelyanMn2` (`lambda_c = 0.1931833275037836`)
@@ -4640,6 +4666,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             for st in &mut states {
                 st.shift_step_size_scale(1.25);
             }
+            states_integrator = SymplecticIntegrator::OmelyanMn2;
             auto_mn2_tried = true;
         }
         let allow3 = if uncapped {
@@ -4767,6 +4794,16 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         u32::from(uneven_depth),
     ) as usize;
     let mut prod_cfg = base_cfg.clone();
+    prod_cfg.max_tree_depth = prod_max_tree_depth;
+    prod_cfg.enable_walnuts_microstep = halving_cap > 0;
+    prod_cfg.walnuts_always_in_production = halving_cap > 0;
+    prod_cfg.walnuts_randomized = true;
+    prod_cfg.walnuts_max_halvings = halving_cap as u8;
+    prod_cfg.walnuts_delta_h = if !production_rough {
+        (base_dh + 0.55).min(1.75)
+    } else {
+        base_dh
+    };
     if auto_mn2_tried {
         // Wire the shared Lean<->Rust production gate (`check_omelyan_mn2_production_gate`,
         // `V010OmelyanSymplectic.lean`): `validate_nuts_config` checks config-level invariants,
@@ -4778,28 +4815,27 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             prod_cfg.max_delta_h.is_finite() && prod_cfg.max_delta_h > 0.0,
             prod_max_tree_depth,
             true,
-            smooth_disable,
+            smooth_disable && halving_cap == 0,
         );
-        if mn2_production_admitted {
-            prod_cfg.integrator = SymplecticIntegrator::OmelyanMn2;
+        prod_cfg.integrator = if mn2_production_admitted {
+            SymplecticIntegrator::OmelyanMn2
         } else {
-            prod_cfg.integrator = SymplecticIntegrator::Leapfrog;
-            for st in &mut states {
-                st.shift_step_size_scale(0.5);
-            }
-            clamp_pooled_step_sizes_after_refresh(&mut states);
-        }
+            SymplecticIntegrator::Leapfrog
+        };
+    } else if prod_cfg.enable_walnuts_microstep && prod_cfg.walnuts_max_halvings > 0 {
+        // Explicit `cfg.use_omelyan_mn2 = true` / `NUMENOMICS_CASCADE_FLAG_MN2`: WALNUTS
+        // micro-stepping runs 1-stage Leapfrog, so revert `prod_cfg.integrator` cleanly to
+        // `Leapfrog` so both production stepping and `mn2` telemetry stay accurate.
+        prod_cfg.integrator = SymplecticIntegrator::Leapfrog;
     }
-    prod_cfg.max_tree_depth = prod_max_tree_depth;
-    prod_cfg.enable_walnuts_microstep = halving_cap > 0;
-    prod_cfg.walnuts_always_in_production = halving_cap > 0;
-    prod_cfg.walnuts_randomized = true;
-    prod_cfg.walnuts_max_halvings = halving_cap as u8;
-    prod_cfg.walnuts_delta_h = if !production_rough {
-        (base_dh + 0.55).min(1.75)
-    } else {
-        base_dh
-    };
+    if states_integrator == SymplecticIntegrator::OmelyanMn2
+        && prod_cfg.integrator == SymplecticIntegrator::Leapfrog
+    {
+        for st in &mut states {
+            st.shift_step_size_scale(0.5);
+        }
+        clamp_pooled_step_sizes_after_refresh(&mut states);
+    }
 
     let warmup_end = clock.elapsed();
     let warmup_evals = inner_counter.map_or_else(|| budget.used(), EvalCounter::total);
@@ -6287,5 +6323,69 @@ mod tests {
             .map(|r| r.iter().map(|&v| 2.0 * v).collect())
             .collect();
         assert!(!whitened_stage0_matches_gaussian(&u_bad, &h_bad, d));
+    }
+
+    #[test]
+    fn cascade_use_omelyan_mn2_on_funnel_reverts_to_leapfrog_with_accurate_telemetry() {
+        struct NealFunnel6D;
+        impl Target for NealFunnel6D {
+            fn dim(&self) -> usize {
+                6
+            }
+            fn log_density(&self, x: &[f64]) -> f64 {
+                let v = x[0].clamp(-30.0, 30.0);
+                let inv_var = (-v).exp();
+                let mut lp = -0.5 * (v / 3.0).powi(2);
+                for &xi in &x[1..] {
+                    lp += -0.5 * v - 0.5 * xi * xi * inv_var;
+                }
+                lp
+            }
+            fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+                let v = x[0].clamp(-30.0, 30.0);
+                let inv_var = (-v).exp();
+                let mut sum_sq = 0.0;
+                for i in 1..x.len() {
+                    sum_sq += x[i] * x[i];
+                    grad[i] = -x[i] * inv_var;
+                }
+                grad[0] = -v / 9.0 - 0.5 * ((x.len() - 1) as f64) + 0.5 * sum_sq * inv_var;
+                self.log_density(x)
+            }
+        }
+
+        let cfg = CascadeConfig {
+            n_chains: 2,
+            draws_per_chain: 40,
+            seed: 42,
+            parallel_chains: false,
+            use_omelyan_mn2: true,
+            ..CascadeConfig::default()
+        };
+        let out = crate::run_cascade(&NealFunnel6D, &cfg);
+        assert!(
+            !out.abstained,
+            "funnel with use_omelyan_mn2 abstained: {:?}",
+            out.abstain_reason
+        );
+        let note = out
+            .diagnostics
+            .notes
+            .iter()
+            .find(|n| n.starts_with("Adaptive-WALNUTS:"))
+            .expect("expected Adaptive-WALNUTS telemetry note");
+        assert!(
+            out.diagnostics.walnuts_active,
+            "expected WALNUTS active on funnel, got note={note}"
+        );
+        assert!(
+            note.contains("mn2=false"),
+            "WALNUTS production must revert OmelyanMn2 -> Leapfrog and report mn2=false, got: {note}"
+        );
+        assert!(
+            out.diagnostics.step_size.is_finite() && out.diagnostics.step_size > 0.0,
+            "expected finite positive rescaled step_size, got {}",
+            out.diagnostics.step_size
+        );
     }
 }

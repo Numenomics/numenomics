@@ -1066,6 +1066,74 @@ model bounded[Obs](p: interval(0, 1)[Obs], y: real[Obs]) {
         self.assertEqual(len(called), 1)
         self.assertEqual(pred_res.data["p"], [0.2, 0.8])
 
+    def test_loo_and_priorsense_preserve_non_lexicographic_dim_encodings_and_reject_unseen(
+        self,
+    ) -> None:
+        from numenomics import ppl as ppl_mod
+        from numenomics import tabular as tabular_mod
+
+        fit = ppl_mod.NumFit(
+            {
+                "schema_version": "numfit/v1",
+                "model_name": "schools",
+                "model_hash": "deadbeef" * 8,
+                "num_source": SCHOOLS_NUM,
+                "orig_dim": 5,
+                "reduced_dim": 3,
+                "n_chains": 1,
+                "n_warmup": 10,
+                "n_draws": 1,
+                "param_names": ["mu", "tau", "sigma", "alpha[0]", "alpha[1]"],
+                "draws": [[0.0, 1.0, 1.0, -5.0, 5.0]],
+                "summaries": [],
+                "diagnostics": {},
+                "explain_text": "",
+                "certificates_verified": 1,
+                "dim_encodings": {"School": ["B", "A"]},
+                "group_encodings": {"school": ["B", "A"]},
+            }
+        )
+
+        # Plain string column `["A", "B", "A"]` would sort lexicographically to `A=0, B=1`
+        # if `fit.dim_encodings` (`["B", "A"]`) were dropped; must encode as `[1, 0, 1]`.
+        plain_df = _FakePolarsDF([("school", ["A", "B", "A"]), ("y", [5.0, -5.0, 4.9])])
+        seen_loo: list[dict[str, Any]] = []
+        seen_ps: list[tuple[dict[str, Any], float]] = []
+
+        class _FakeNativeLoo:
+            def ppl_loo(self, _fit_json: str, data_json: str) -> str:
+                seen_loo.append(json.loads(data_json))
+                return json.dumps({"elpd_loo": -1.5, "n_obs": 3})
+
+            def ppl_priorsense(self, _fit_json: str, data_json: str, alpha: float) -> str:
+                seen_ps.append((json.loads(data_json), alpha))
+                return json.dumps({"diagnosis": "no_conflict"})
+
+        with (
+            mock.patch.object(tabular_mod, "_try_native_module", return_value=None),
+            mock.patch.object(ppl_mod, "_native_module", return_value=_FakeNativeLoo()),
+        ):
+            fit.loo(plain_df)
+            fit.priorsense(plain_df, alpha=1.1)
+
+        self.assertEqual(len(seen_loo), 1)
+        self.assertEqual(seen_loo[0]["school"], [1, 0, 1])
+        self.assertEqual(seen_loo[0]["dims"], {"School": 2, "Obs": 3})
+        self.assertEqual(len(seen_ps), 1)
+        self.assertEqual(seen_ps[0][0]["school"], [1, 0, 1])
+        self.assertEqual(seen_ps[0][1], 1.1)
+
+        # Unseen level "C" MUST be rejected by both `loo()` and `priorsense()`.
+        unseen_df = _FakePolarsDF([("school", ["A", "C"]), ("y", [5.0, 0.0])])
+        with (
+            mock.patch.object(tabular_mod, "_try_native_module", return_value=None),
+            mock.patch.object(ppl_mod, "_native_module", return_value=_FakeNativeLoo()),
+        ):
+            with self.assertRaisesRegex(ValueError, r"unseen level.*'C'"):
+                fit.loo(unseen_df)
+            with self.assertRaisesRegex(ValueError, r"unseen level.*'C'"):
+                fit.priorsense(unseen_df)
+
 
 if __name__ == "__main__":
     unittest.main()

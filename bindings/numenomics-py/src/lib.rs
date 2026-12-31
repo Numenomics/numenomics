@@ -11,16 +11,11 @@
 //! NumPy views backed by a per-view owned `Arc<[f64]>` `PyCapsule` (never aliasing shared Rust
 //! memory through a writable NumPy array).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Instant;
 
-use numenomics_cert::{
-    RULE_DENSE_GP_MARGINAL, RULE_FP_STABILIZE, RULE_HELMERT_COLLAPSE, RULE_HMM_MARGINAL,
-    RULE_KRONECKER_GP_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
-    RULE_NON_CENTER, RULE_PARTIAL_CENTER, RULE_THIN_QR,
-};
 use numenomics_core::golden::{
     CorrelatedGaussian, NealsFunnel, Rosenbrock2D, StandardNormal, StudentT,
 };
@@ -712,20 +707,18 @@ fn ppl_explain(
     )
     .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let compile_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let (certs, _) = replay_plan_certificates(&plan).map_err(PyRuntimeError::new_err)?;
     let orig_dim = try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &dim_sizes);
     let reduced_dim = try_count_reduced_coords(&plan, &dim_sizes);
     let explain_text =
         normalize_explain_dim_header(&plan.explain(&dim_sizes), orig_dim, reduced_dim);
-    let mut fp_iter = plan.fp_stabilizations.iter();
-    let mut hmm_iter = plan.hmm_marginals.iter();
-    let mut elim_iter = plan.eliminations.iter();
-    let mut mv_iter = plan.mv_eliminations.iter();
-    let mut gp_iter = plan.dense_gp_eliminations.iter();
-    let mut kgp_iter = plan.kronecker_gp_eliminations.iter();
-    let mut qr_iter = plan.thin_qr_rewrites.iter();
-    let mut hc_iter = plan.helmert_collapses.iter();
-    let mut pc_iter = plan.partial_centerings.iter();
-    let mut nc_iter = plan.non_centerings.iter();
+    let mut cert_digests: BTreeMap<(u8, String), VecDeque<String>> = BTreeMap::new();
+    for step in plan.certificate_steps() {
+        cert_digests
+            .entry((step.pass, step.certificate.rule_id.clone()))
+            .or_default()
+            .push_back(step.certificate.digest.to_hex());
+    }
     let decisions: Vec<Value> = plan
         .decisions
         .iter()
@@ -737,39 +730,9 @@ fn ppl_explain(
             };
             let rule_str = d.rule.to_string();
             let cert_digest = if d.status == DecisionStatus::Fired {
-                match (d.pass, rule_str.as_str()) {
-                    (1, RULE_FP_STABILIZE) => {
-                        fp_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (3, RULE_HMM_MARGINAL) => {
-                        hmm_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (4, RULE_LOGQUAD_BLOCK_DIAG) => elim_iter
-                        .next()
-                        .map(|item| item.certificate.digest.to_hex()),
-                    (4, RULE_LOGQUAD_BLOCK_DIAG_MV) => {
-                        mv_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (4, RULE_DENSE_GP_MARGINAL) => {
-                        gp_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (4, RULE_KRONECKER_GP_MARGINAL) => {
-                        kgp_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (5, RULE_THIN_QR) => {
-                        qr_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (5, RULE_HELMERT_COLLAPSE) => {
-                        hc_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (5, RULE_PARTIAL_CENTER) => {
-                        pc_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    (5, RULE_NON_CENTER) => {
-                        nc_iter.next().map(|item| item.certificate.digest.to_hex())
-                    }
-                    _ => None,
-                }
+                cert_digests
+                    .get_mut(&(d.pass, rule_str.clone()))
+                    .and_then(VecDeque::pop_front)
             } else {
                 None
             };
@@ -790,6 +753,7 @@ fn ppl_explain(
         "orig_dim": orig_dim,
         "reduced_dim": reduced_dim,
         "compile_us": compile_us,
+        "certificates_verified": certs.len(),
         "explain": explain_text,
         "decisions": decisions,
     });

@@ -1400,6 +1400,19 @@ fn run_chain_production<M: GaussianPriorLatentModel>(
             // 2. Frozen centered MH on `φ | f, y`.
             let lp_f_given_phi =
                 mvn_logpdf_from_chol(&st.f, &st.mu, &st.l_cur, n, &mut st.ws.work_n);
+            if !lp_f_given_phi.is_finite() {
+                return ChainProdResult {
+                    draws: Err(EssAsisError::NonFiniteState),
+                    n_cholesky,
+                    n_lik,
+                    f_steps,
+                    f_lik_prod,
+                    phi_c_acc,
+                    phi_c_steps,
+                    phi_nc_acc,
+                    phi_nc_steps,
+                };
+            }
             let mut log_target_c =
                 st.lp_prior_phi + lp_f_given_phi + if dep_lik_phi { st.ell } else { 0.0 };
 
