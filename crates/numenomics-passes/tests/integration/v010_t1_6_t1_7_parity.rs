@@ -237,6 +237,85 @@ model mvt_bad_l[D](y: real[D]) {
             "ref must reject L_00={bad_d0}, got {r:?}"
         );
     }
+
+    // Dynamic-only bad diagonal: `L = diag([d0, 1.0])` is valid for `d0 > 0` and rejected for
+    // `d0 in [0.0, -0.5, f64::INFINITY]`.
+    let src_dyn_bad_l = r"
+model mvt_dyn_bad_l[D](y: real[D]) {
+    d0 ~ normal(0.0, 2.0)
+    L = vec_like(y, d0, 1.0)
+    L_mat = diag(L)
+    observe y ~ mv_student_t_chol(4.0, zeros(D), L_mat)
+}
+";
+    let m_dyn_bad = compile_source(src_dyn_bad_l, &reg, Some("mvt_dyn_bad_l")).unwrap();
+    let p_dyn_bad = ReducedPosterior::bind(
+        compile_plan(&m_dyn_bad, CompileOptions::default()).unwrap(),
+        &b_bad,
+    )
+    .unwrap();
+    let mut e_dyn_bad = p_dyn_bad.evaluator();
+    let mut g_ok = [0.0];
+    let c_ok = e_dyn_bad.value_grad(&[1.5], &mut g_ok);
+    let r_ok = ref_unconstrained_lp(&m_dyn_bad, &p_dyn_bad, &d_bad, &[1.5]);
+    match (c_ok, r_ok) {
+        (Outcome::Finite(vc), Outcome::Finite(vr)) => {
+            assert!(
+                (vc - vr).abs() < 1e-12,
+                "mvt_dyn_bad_l valid d0=1.5 mismatch: c={vc} vs r={vr}"
+            );
+        }
+        other => panic!("mvt_dyn_bad_l valid d0=1.5 expected Finite, got {other:?}"),
+    }
+    for bad_d0 in [0.0, -0.5, f64::INFINITY] {
+        let mut g = [0.0];
+        let c = e_dyn_bad.value_grad(&[bad_d0], &mut g);
+        if bad_d0.is_finite() {
+            assert!(
+                matches!(c, Outcome::OutsideSupport),
+                "compiled must reject dynamic L_00={bad_d0}, got {c:?}"
+            );
+            let r = ref_unconstrained_lp(&m_dyn_bad, &p_dyn_bad, &d_bad, &[bad_d0]);
+            assert!(
+                matches!(r, Outcome::OutsideSupport),
+                "ref must reject dynamic L_00={bad_d0}, got {r:?}"
+            );
+        } else {
+            assert!(
+                !matches!(c, Outcome::Finite(_)),
+                "compiled must reject non-finite dynamic L_00={bad_d0}, got {c:?}"
+            );
+        }
+    }
+
+    // Overflowing dynamic diagonal `L_00 = exp(u)` at finite `u = 1000.0` -> `+inf` on tape:
+    // MUST be rejected by `AssertPosFinite` in compiled and rejected in ref!
+    let src_dyn_inf_l = r"
+model mvt_dyn_inf_l[D](y: real[D]) {
+    u ~ normal(0.0, 2.0)
+    L = vec_like(y, exp(u), 1.0)
+    L_mat = diag(L)
+    observe y ~ mv_student_t_chol(4.0, zeros(D), L_mat)
+}
+";
+    let m_dyn_inf = compile_source(src_dyn_inf_l, &reg, Some("mvt_dyn_inf_l")).unwrap();
+    let p_dyn_inf = ReducedPosterior::bind(
+        compile_plan(&m_dyn_inf, CompileOptions::default()).unwrap(),
+        &b_bad,
+    )
+    .unwrap();
+    let mut e_dyn_inf = p_dyn_inf.evaluator();
+    let mut g_inf = [0.0];
+    let c_inf = e_dyn_inf.value_grad(&[1000.0], &mut g_inf);
+    let r_inf = ref_unconstrained_lp(&m_dyn_inf, &p_dyn_inf, &d_bad, &[1000.0]);
+    assert!(
+        matches!(c_inf, Outcome::OutsideSupport),
+        "compiled must reject overflowing dynamic L_00=exp(1000), got {c_inf:?}"
+    );
+    assert!(
+        !matches!(r_inf, Outcome::Finite(_)),
+        "ref must reject overflowing dynamic L_00=exp(1000), got {r_inf:?}"
+    );
 }
 
 #[test]

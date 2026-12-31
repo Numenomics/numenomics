@@ -7555,6 +7555,14 @@ impl<'a> LowerCtx<'a> {
             };
             res
         };
+        let mut diag_witnesses = WitnessAccum::default();
+        for i in 0..dim {
+            let diag = &l_packed[packed_lower_idx(i, i)];
+            diag_witnesses.push(self.witness_pos_finite(diag)?);
+        }
+        if diag_witnesses.outside {
+            return Ok(Expr::c(f64::NEG_INFINITY));
+        }
         let diff: Vec<Expr> = (0..dim)
             .map(|i| {
                 let mu_i = if mu_data.len() == 1 {
@@ -7609,6 +7617,7 @@ impl<'a> LowerCtx<'a> {
                 self.guard_symmetric_covariance(dim, mat_data, lp)?
             };
         }
+        lp = diag_witnesses.apply(lp);
         self.builder.bind(&lp)
     }
 
