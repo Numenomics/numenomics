@@ -21,7 +21,7 @@ use numenomics_model::{
     Atom, DimId, ExprId, ExprKind, Model, Posterior, Size, Support, VarDecl, VarId,
 };
 use numenomics_passes::{
-    BoundData, CompileOptions, CompiledPlan, CoordinateSpace, ReducedPosterior,
+    AblatedPasses, BoundData, CompileOptions, CompiledPlan, CoordinateSpace, ReducedPosterior,
     audit_normalization_provenance, audit_normalization_provenance_with_data, compile_black_box,
     compile_plan,
 };
@@ -68,6 +68,8 @@ pub struct PlanEmitOptions {
     pub output_contract: OutputContract,
     /// Optional explicit sampler kernel override.
     pub kernel: Option<PlanSamplerKernel>,
+    /// Compiler passes disabled via repeatable `--ablate-pass <name>`.
+    pub ablated: AblatedPasses,
 }
 
 impl Default for PlanEmitOptions {
@@ -78,6 +80,7 @@ impl Default for PlanEmitOptions {
             mode: InferenceMode::Cascade,
             output_contract: OutputContract::IndependentBatch,
             kernel: None,
+            ablated: AblatedPasses::EMPTY,
         }
     }
 }
@@ -834,6 +837,7 @@ fn analyze_plan(
         CompileOptions {
             optimize: opts.optimize,
             certified: true,
+            ablated: opts.ablated,
             ..CompileOptions::default()
         },
     )
@@ -872,11 +876,17 @@ fn build_schedule_metadata(
         "PASSED".to_owned()
     };
 
-    let assumed = vec![
+    let mut assumed = vec![
         "Runtime density evaluator faithfully realizes the Level-1 ModelGraph and Pass 6 support bijector Jacobians".to_owned(),
         "Data values satisfy declared supports and IEEE-754 finiteness holds along sampling trajectories".to_owned(),
         "PilotFrozen discipline discards pilot warmup draws prior to frozen production sampling".to_owned(),
     ];
+    if !analyzed.compiled.ablated_passes.is_empty() {
+        assumed.push(format!(
+            "Ablated compiler passes (--ablate-pass): {}",
+            analyzed.compiled.ablated_passes.names().join(", ")
+        ));
+    }
 
     let mut claimed_by_optimizer = vec![
         "status=UNVALIDATED: proposed inference-plan/v3 schedule pending external Lean plan_validator check-plan verification".to_owned(),

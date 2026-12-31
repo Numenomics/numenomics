@@ -95,8 +95,8 @@ pub use numenomics_cert::{
 };
 pub use numenomics_ir::ModelGraph;
 pub use plan::{
-    CompileOptions, CompiledPlan, CoordinateSpace, PassError, PlanCertificateStep,
-    compile_black_box, compile_plan, compile_plan_with_data,
+    AblatablePass, AblatedPasses, CompileOptions, CompiledPlan, CoordinateSpace, PassError,
+    PlanCertificateStep, compile_black_box, compile_plan, compile_plan_with_data,
 };
 pub use provenance::{audit_normalization_provenance, audit_normalization_provenance_with_data};
 pub use runtime::{

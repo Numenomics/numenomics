@@ -137,6 +137,109 @@ pub(super) unsafe fn vmath_log_add_exp_inlined<const FMA: bool>(
     vmath::log_add_exp_inlined::<FMA>(a, b, out, da, db);
 }
 
+/// Dispatch `vmath::add_normal_lcdf_grad` without crossing a `#[target_feature]` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_add_normal_lcdf_grad_inlined<const FMA: bool>(
+    dst: &mut [f64],
+    g: &[f64],
+    x: &[f64],
+    out: &[f64],
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::add_normal_lcdf_grad_avx2_slice(dst, g, x, out) };
+        return;
+    }
+    vmath::add_normal_lcdf_grad_inlined::<FMA>(dst, g, x, out);
+}
+
+/// Dispatch `vmath::add_normal_lccdf_grad` without crossing a `#[target_feature]` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_add_normal_lccdf_grad_inlined<const FMA: bool>(
+    dst: &mut [f64],
+    g: &[f64],
+    x: &[f64],
+    out: &[f64],
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::add_normal_lccdf_grad_avx2_slice(dst, g, x, out) };
+        return;
+    }
+    vmath::add_normal_lccdf_grad_inlined::<FMA>(dst, g, x, out);
+}
+
+/// Dispatch `vmath::log_diff_exp` without crossing a `#[target_feature]` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_log_diff_exp_inlined<const FMA: bool>(
+    a: &[f64],
+    b: &[f64],
+    out: &mut [f64],
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::log_diff_exp_avx2_slice(a, b, out) };
+        return;
+    }
+    vmath::log_diff_exp_inlined::<FMA>(a, b, out);
+}
+
+/// Dispatch `vmath::log_diff_exp_da` without crossing a `#[target_feature]` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_log_diff_exp_da_inlined<const FMA: bool>(
+    a: &[f64],
+    b: &[f64],
+    out: &mut [f64],
+) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::log_diff_exp_da_avx2_slice(a, b, out) };
+        return;
+    }
+    vmath::log_diff_exp_da_inlined::<FMA>(a, b, out);
+}
+
+/// Dispatch `vmath::expm1` without crossing a `#[target_feature]` boundary.
+///
+/// # Safety
+/// When `FMA == true` on `x86_64` (non-Miri), the caller must already be inside an
+/// `#[target_feature(enable = "avx2,fma")]` context.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(super) unsafe fn vmath_expm1_inlined<const FMA: bool>(a: &[f64], out: &mut [f64]) {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    if FMA {
+        // SAFETY: Caller guarantees `avx2,fma` when `FMA == true`.
+        unsafe { vmath::expm1_avx2_slice(a, out) };
+        return;
+    }
+    vmath::expm1_inlined(a, out);
+}
+
 /// Dispatch `vmath::erf` without crossing a `#[target_feature]` / `vzeroupper` boundary.
 ///
 /// # Safety
@@ -760,6 +863,37 @@ impl ProgramScratch {
     }
 }
 
+/// Flags controlling IR-level optimization passes in [`ProgramBuilder`] and [`Program`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProgramOptFlags {
+    /// Hoist loop-invariant reciprocals (`x / c` -> `x * (1.0 / c)`) when `c` and `1.0 / c`
+    /// are normal finite nonzero floats.
+    pub hoist_inv_div: bool,
+    /// Fuse crossed-effect linear predictors into `SparseRows`.
+    pub sparse_rows: bool,
+    /// Fuse `LogAddExp` chains into `LogSumExpRows`.
+    pub fuse_log_sum_exp: bool,
+    /// Fuse linear recurrences into `ArrayMap::Recurrence`.
+    pub fuse_recurrences: bool,
+    /// Fuse HMM forward chains.
+    pub fuse_hmm: bool,
+    /// Batch plated `Hypot` / `CondBranch` calls.
+    pub fuse_plate_maps: bool,
+}
+
+impl Default for ProgramOptFlags {
+    fn default() -> Self {
+        Self {
+            hoist_inv_div: true,
+            sparse_rows: true,
+            fuse_log_sum_exp: true,
+            fuse_recurrences: true,
+            fuse_hmm: true,
+            fuse_plate_maps: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Program {
     id: u64,
@@ -768,6 +902,7 @@ pub(crate) struct Program {
     n_vals: usize,
     n_aux: usize,
     pub(crate) has_select_batch: bool,
+    pub(crate) hoist_inv_div: bool,
     batches: Vec<Batch>,
 }
 
@@ -811,6 +946,7 @@ impl Program {
             n_vals,
             n_aux,
             has_select_batch,
+            hoist_inv_div,
             batches,
         } = self;
         fnv_mix_u64(h, *n_slots as u64);
@@ -821,6 +957,7 @@ impl Program {
         fnv_mix_u64(h, *n_vals as u64);
         fnv_mix_u64(h, *n_aux as u64);
         fnv_mix_u64(h, u64::from(*has_select_batch));
+        fnv_mix_u64(h, u64::from(*hoist_inv_div));
         fnv_mix_u64(h, batches.len() as u64);
         for batch in batches {
             let Batch { op, out, n, aux } = batch;
@@ -1092,6 +1229,10 @@ impl Program {
                             // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
                             unsafe { vmath_lgamma_inlined::<FMA>(a, out) };
                         }
+                        UnOp::Expm1 => {
+                            // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                            unsafe { vmath_expm1_inlined::<FMA>(a, out) };
+                        }
                         UnOp::AssertPosFinite => vmath::zip_with_inlined(
                             |x, _| {
                                 if x > 0.0 && x.is_finite() {
@@ -1116,6 +1257,11 @@ impl Program {
                     // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
                     unsafe { vmath_tanh_inlined::<FMA>(a, out) };
                 }
+                Op::Bin(BinOp::LogDiffExp, a, b) => {
+                    let (a, b) = (a.slice(done, n, ta), b.slice(done, n, tb));
+                    // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                    unsafe { vmath_log_diff_exp_inlined::<FMA>(a, b, out) };
+                }
                 Op::Bin(BinOp::LogAddExp, a, b) => {
                     let (a, b) = (a.slice(done, n, ta), b.slice(done, n, tb));
                     let (da, db) = aux[batch.aux..batch.aux + 2 * n].split_at_mut(n);
@@ -1128,7 +1274,46 @@ impl Program {
                         BinOp::Add => vmath::zip_with_inlined(|x, y| x + y, a, b, out),
                         BinOp::Sub => vmath::zip_with_inlined(|x, y| x - y, a, b, out),
                         BinOp::Mul => vmath::zip_with_inlined(|x, y| x * y, a, b, out),
-                        BinOp::Div => vmath::zip_with_inlined(|x, y| x / y, a, b, out),
+                        BinOp::Div => {
+                            if self.hoist_inv_div
+                                && let Operand::Same(c) = b
+                            {
+                                let inv_c = 1.0 / c;
+                                if c.is_normal() && inv_c.is_normal() {
+                                    vmath::zip_with_inlined(
+                                        |x, _| x * inv_c,
+                                        a,
+                                        Operand::Same(0.0),
+                                        out,
+                                    );
+                                    // Guard against `x * inv_c` overflowing to `±inf` on finite
+                                    // `x` where exact `x / c` is finite (only possible when `|c| < 1`).
+                                    if inv_c.abs() > 1.0 && !numenomics_core::simd::all_finite(out)
+                                    {
+                                        match a {
+                                            Operand::Slice(xs) => {
+                                                for (o, &x) in out.iter_mut().zip(xs) {
+                                                    if o.is_infinite() && x.is_finite() {
+                                                        *o = x / c;
+                                                    }
+                                                }
+                                            }
+                                            Operand::Same(x) => {
+                                                if x.is_finite()
+                                                    && out.first().is_some_and(|o| o.is_infinite())
+                                                {
+                                                    out.fill(x / c);
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    vmath::zip_with_inlined(|x, y| x / y, a, b, out);
+                                }
+                            } else {
+                                vmath::zip_with_inlined(|x, y| x / y, a, b, out);
+                            }
+                        }
                         BinOp::Max => vmath::zip_with_inlined(
                             |x, y| {
                                 if x.is_nan() || y.is_nan() {
@@ -1385,17 +1570,21 @@ impl Program {
                             }
                         }
                     } else if let Index::Run(s) = a {
-                        vmath::add_normal_lcdf_grad_inlined::<FMA>(
-                            &mut done[*s..*s + n],
-                            g,
-                            &vals[*s..*s + n],
-                            out,
-                        );
+                        // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                        unsafe {
+                            vmath_add_normal_lcdf_grad_inlined::<FMA>(
+                                &mut done[*s..*s + n],
+                                g,
+                                &vals[*s..*s + n],
+                                out,
+                            );
+                        }
                     } else {
                         let x = a.slice(vals, n, ta);
                         tb.clear();
                         tb.resize(n, 0.0);
-                        vmath::add_normal_lcdf_grad_inlined::<FMA>(tb, g, x, out);
+                        // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                        unsafe { vmath_add_normal_lcdf_grad_inlined::<FMA>(tb, g, x, out) };
                         a.scatter_add_inlined::<FMA>(done, tb, one);
                     }
                 }
@@ -1418,17 +1607,21 @@ impl Program {
                             }
                         }
                     } else if let Index::Run(s) = a {
-                        vmath::add_normal_lccdf_grad_inlined::<FMA>(
-                            &mut done[*s..*s + n],
-                            g,
-                            &vals[*s..*s + n],
-                            out,
-                        );
+                        // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                        unsafe {
+                            vmath_add_normal_lccdf_grad_inlined::<FMA>(
+                                &mut done[*s..*s + n],
+                                g,
+                                &vals[*s..*s + n],
+                                out,
+                            );
+                        }
                     } else {
                         let x = a.slice(vals, n, ta);
                         tb.clear();
                         tb.resize(n, 0.0);
-                        vmath::add_normal_lccdf_grad_inlined::<FMA>(tb, g, x, out);
+                        // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                        unsafe { vmath_add_normal_lccdf_grad_inlined::<FMA>(tb, g, x, out) };
                         a.scatter_add_inlined::<FMA>(done, tb, one);
                     }
                 }
@@ -1809,16 +2002,56 @@ impl Program {
                         }
                         continue;
                     }
-                    if let Index::Same(bi) = b {
-                        let inv_y = 1.0 / vals[*bi];
-                        if inv_y.is_finite() {
+                    if self.hoist_inv_div
+                        && let Index::Same(bi) = b
+                    {
+                        let yv = vals[*bi];
+                        let inv_y = 1.0 / yv;
+                        if yv.is_normal() && inv_y.is_normal() {
+                            let lim = f64::MAX / inv_y.abs();
+                            let safe_mul = inv_y.abs() <= 1.0
+                                || g.iter().all(|&gi| !gi.is_finite() || gi.abs() < lim);
                             if act_a {
-                                a.scatter_add_inlined::<FMA>(done, g, Operand::Same(inv_y));
+                                if safe_mul {
+                                    a.scatter_add_inlined::<FMA>(done, g, Operand::Same(inv_y));
+                                } else {
+                                    tb.resize(n, 0.0);
+                                    for (dst, &gi) in tb.iter_mut().zip(g.iter()) {
+                                        *dst = gi / yv;
+                                    }
+                                    a.scatter_add_inlined::<FMA>(done, tb, one);
+                                }
                             }
                             if act_b {
-                                done[*bi] -=
-                                    vmath::sum_product_inlined::<FMA>(g, Operand::Slice(out))
-                                        * inv_y;
+                                // Scale `g` by `inv_y` BEFORE multiplying by `out` so large
+                                // `g * out` products (e.g. `1e210 * 1e100`) do not spuriously
+                                // overflow before scaling down by `1 / c`.
+                                let mut sum = 0.0_f64;
+                                if safe_mul {
+                                    for (&gi, &oi) in g.iter().zip(out) {
+                                        sum += (gi * inv_y) * oi;
+                                    }
+                                }
+                                if !safe_mul || !sum.is_finite() {
+                                    sum = 0.0;
+                                    for (&gi, &oi) in g.iter().zip(out) {
+                                        if gi == 0.0 {
+                                            continue;
+                                        }
+                                        let mut t = gi * inv_y;
+                                        if t.is_infinite() && gi.is_finite() {
+                                            t = gi / yv;
+                                        }
+                                        let mut prod = t * oi;
+                                        if !prod.is_finite() && gi.is_finite() && oi.is_finite() {
+                                            let alt = gi * (oi / yv);
+                                            prod =
+                                                if alt.is_finite() { alt } else { (gi / yv) * oi };
+                                        }
+                                        sum += prod;
+                                    }
+                                }
+                                done[*bi] -= sum;
                             }
                             continue;
                         }
@@ -1846,8 +2079,9 @@ impl Program {
                 Op::Bin(BinOp::LogDiffExp, a, b) => {
                     // d/dx ln(e^x - e^y) = 1 / (1 - e^(y - x)).
                     tb.resize(n, 0.0);
-                    let (x, y) = (a.read(vals, n, ta), b.read(vals, n, tc));
-                    vmath::zip_with_inlined(|x, y| -1.0 / (y - x).exp_m1(), x, y, tb);
+                    let (x, y) = (a.slice(vals, n, ta), b.slice(vals, n, tc));
+                    // SAFETY: `FMA == true` only inside `run_avx2` (`avx2,fma`).
+                    unsafe { vmath_log_diff_exp_da_inlined::<FMA>(x, y, tb) };
                     if active(a, n) {
                         if HAS_SELECT && !numenomics_core::simd::all_finite(tb) {
                             scatter_add_nonzero_g(a, &constants, done, g, Operand::Slice(tb));
@@ -2461,6 +2695,8 @@ pub(crate) struct ProgramBuilder {
     call_cse: HashMap<u64, Vec<usize>>,
     /// Intervals of the first nodes; the rest is computed on demand.
     ranges: Vec<(f64, f64)>,
+    /// IR optimization pass flags.
+    pub(crate) opt_flags: ProgramOptFlags,
 }
 
 impl ProgramBuilder {
@@ -2469,8 +2705,19 @@ impl ProgramBuilder {
         Self {
             n_slots,
             slot_ranges,
+            opt_flags: ProgramOptFlags::default(),
             ..Self::default()
         }
+    }
+
+    /// Override IR optimization flags on this builder.
+    pub(crate) fn set_opt_flags(&mut self, flags: ProgramOptFlags) {
+        self.opt_flags = flags;
+    }
+
+    /// Current IR optimization flags on this builder.
+    pub(crate) const fn opt_flags(&self) -> ProgramOptFlags {
+        self.opt_flags
     }
 
     pub(crate) fn node(&self, id: u32) -> TNode {
@@ -3145,12 +3392,25 @@ impl ProgramBuilder {
         let mut id_map: Vec<u32> = (0..node_id(n)).collect();
         let mut cur_roots = roots.to_vec();
         let mut builder = self;
-        for pass in [
-            Self::fuse_recurrences_pass,
-            Self::fuse_hmm_pass,
-            Self::fuse_log_sum_exp_pass,
-            Self::fuse_plate_maps_pass,
+        for (enabled, pass) in [
+            (
+                builder.opt_flags.fuse_recurrences,
+                Self::fuse_recurrences_pass as fn(&mut Self, &[u32]) -> HashMap<u32, u32>,
+            ),
+            (builder.opt_flags.fuse_hmm, Self::fuse_hmm_pass),
+            (
+                builder.opt_flags.fuse_log_sum_exp,
+                Self::fuse_log_sum_exp_pass,
+            ),
+            (
+                builder.opt_flags.fuse_plate_maps,
+                Self::fuse_plate_maps_pass,
+            ),
+            (builder.opt_flags.hoist_inv_div, Self::hoist_inv_div_pass),
         ] {
+            if !enabled {
+                continue;
+            }
             let replaced = pass(&mut builder, &cur_roots);
             if !replaced.is_empty() {
                 let (next_builder, new_id) = builder.substituted(&cur_roots, &replaced);
@@ -3163,9 +3423,80 @@ impl ProgramBuilder {
                 builder = next_builder;
             }
         }
-        let (program, position) = builder.lay_out_fused(&cur_roots);
+        let (program, position) = if builder.opt_flags.sparse_rows {
+            builder.lay_out_fused(&cur_roots)
+        } else {
+            builder.lay_out(&cur_roots)
+        };
         let old_position = |&id: &u32| position.get(id as usize).copied().unwrap_or(u32::MAX);
         (program, id_map.iter().map(old_position).collect())
+    }
+
+    /// Hoist compile-time constant reciprocals (`a / c -> a * (1 / c)`) when `|c| >= 1.0` and
+    /// both `c` and `1.0 / c` are normal finite floats:
+    /// - Because `c` is constant, zero adjoint or HVP flows into `1 / c` (completely immune to
+    ///   shared-`inv` reverse-AD sum overflow and `2 * inv^3` HVP overflow).
+    /// - Because `|1 / c| <= 1.0`, `a * (1 / c)` can never overflow a finite `a`.
+    ///
+    /// Constant divisors with `|c| < 1.0` and all dynamic loop-invariant divisors stay `BinOp::Div`
+    /// and are accelerated by the runtime-guarded overflow-safe reciprocal fast path in
+    /// `Program::forward`/`reverse` and `plate_batch.rs`.
+    fn hoist_inv_div_pass(&mut self, roots: &[u32]) -> HashMap<u32, u32> {
+        let n = self.tape.nodes.len();
+        if !self
+            .tape
+            .nodes
+            .iter()
+            .any(|node| matches!(node, TNode::Bin(BinOp::Div, _, _)))
+        {
+            return HashMap::new();
+        }
+        let mut reachable = vec![false; n];
+        for &r in roots {
+            reachable[r as usize] = true;
+        }
+        for i in (0..n).rev() {
+            if !reachable[i] {
+                continue;
+            }
+            match self.tape.nodes[i] {
+                TNode::Un(_, a) => reachable[a as usize] = true,
+                TNode::Bin(_, a, b) => {
+                    reachable[a as usize] = true;
+                    reachable[b as usize] = true;
+                }
+                TNode::Slot(s) => {
+                    if let Some(c) = self.call_index(s) {
+                        for &a in &self.calls[c].args {
+                            reachable[a as usize] = true;
+                        }
+                    }
+                }
+                TNode::Const(_) | TNode::Hole => {}
+            }
+        }
+        let mut by_denom: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+        for i in 0..n {
+            if reachable[i]
+                && let TNode::Bin(BinOp::Div, a, b) = self.tape.nodes[i]
+            {
+                by_denom.entry(b).or_default().push((node_id(i), a));
+            }
+        }
+        let mut replaced = HashMap::new();
+        for (denom, uses) in by_denom {
+            if let Some(c) = self.as_const(denom) {
+                let inv_c = 1.0 / c;
+                if c.abs() >= 1.0 && c.is_normal() && inv_c.is_normal() {
+                    let inv_node = self.constant(inv_c);
+                    for (div_id, num) in uses {
+                        let mul = self.bin(BinOp::Mul, num, inv_node);
+                        replaced.insert(div_id, mul);
+                    }
+                }
+            }
+        }
+        replaced
     }
 
     fn fuse_recurrences_pass(&mut self, _roots: &[u32]) -> HashMap<u32, u32> {
@@ -3493,6 +3824,7 @@ impl ProgramBuilder {
     /// the new program and the new id of each node (`u32::MAX` for unused ones).
     fn substituted(&self, roots: &[u32], replaced: &HashMap<u32, u32>) -> (Self, Vec<u32>) {
         let mut out = Self::new(self.n_slots, self.slot_ranges.clone());
+        out.opt_flags = self.opt_flags;
         let mut new_id = vec![u32::MAX; self.tape.nodes.len()];
         let mut outputs: Vec<Vec<u32>> = vec![Vec::new(); self.calls.len()];
         let mut call_args_pushed = vec![false; self.calls.len()];
@@ -3682,6 +4014,7 @@ impl ProgramBuilder {
             constants,
             n_aux: 0,
             has_select_batch: false,
+            hoist_inv_div: self.opt_flags.hoist_inv_div,
             batches: Vec::with_capacity(groups.len()),
         };
         for (g, (_, kind, ids)) in groups.into_iter().enumerate() {
@@ -4642,5 +4975,452 @@ mod tests {
         let f = |v: f64| run(&b, &outs, &[v]).1.iter().sum::<f64>();
         let fd = (f(2.5 + h) - f(2.5 - h)) / (2.0 * h);
         assert!((grad[0] - fd).abs() <= 1e-8, "grad={} vs fd={fd}", grad[0]);
+    }
+
+    #[test]
+    fn hoist_inv_div_preserves_ad_and_ieee754_edge_cases() {
+        // 1. Plated division by dynamic unbounded divisor `c = slot(0)`:
+        //    must hoist at runtime when `c` and `1/c` are normal, AND preserve exact IEEE-754
+        //    semantics when `c` is `0.0`, `-0.0`, subnormal `1e-310` (`1/c = inf`!), huge `1e308`,
+        //    `±Inf`, or `NaN`.
+        let n = 64;
+        let mut b_on = ProgramBuilder::new(n + 1, Vec::new());
+        let c = b_on.slot(0);
+        let mut roots = Vec::with_capacity(n);
+        for i in 0..n {
+            let xi = b_on.slot(1 + i);
+            let q = b_on.bin(BinOp::Div, xi, c);
+            roots.push(q);
+        }
+        let mut b_off = b_on.clone();
+        b_off.set_opt_flags(ProgramOptFlags {
+            hoist_inv_div: false,
+            ..ProgramOptFlags::default()
+        });
+        let p_on = b_on.finish(&roots);
+        let p_off = b_off.finish(&roots);
+        // Unbounded dynamic divisor MUST NOT be rewritten to UnOp::Recip statically!
+        assert!(
+            !p_on
+                .0
+                .batches
+                .iter()
+                .any(|bt| matches!(bt.op, Op::Un(UnOp::Recip, _))),
+            "unbounded divisor must not be statically rewritten to Recip"
+        );
+
+        let base_xs: Vec<f64> = (0..n).map(|i| -2.0 + 0.07 * (i as f64)).collect();
+        for &c_val in &[
+            2.37,
+            -0.31,
+            1e-100,
+            1e100,
+            1e-310, // subnormal: 1/c = +inf!
+            -1e-310,
+            1e308, // huge: 1/c is subnormal!
+            0.0,
+            -0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ] {
+            let mut x = Vec::with_capacity(n + 1);
+            x.push(c_val);
+            if c_val.abs().to_bits() == 1e-310_f64.to_bits() {
+                // Subnormal numerator / subnormal denominator = finite O(1), MUST NOT become inf!
+                x.extend((0..n).map(|i| ((i as f64) + 1.0) * 1e-310));
+            } else {
+                x.extend_from_slice(&base_xs);
+            }
+            let (_, v_on, g_on) = run_program(p_on.clone(), &roots, &x);
+            let (_, v_off, g_off) = run_program(p_off.clone(), &roots, &x);
+            for i in 0..n {
+                if v_off[i].is_nan() {
+                    assert!(v_on[i].is_nan(), "c={c_val:e} row {i}: expected NaN");
+                } else if v_off[i].is_infinite() {
+                    assert_eq!(v_on[i], v_off[i], "c={c_val:e} row {i}");
+                } else {
+                    let tol = 1e-13 * v_off[i].abs().max(1.0);
+                    assert!(
+                        (v_on[i] - v_off[i]).abs() <= tol,
+                        "c={c_val:e} row {i}: on={} off={}",
+                        v_on[i],
+                        v_off[i]
+                    );
+                }
+            }
+            for j in 0..=n {
+                if g_off[j].is_nan() {
+                    assert!(g_on[j].is_nan(), "c={c_val:e} grad {j}: expected NaN");
+                } else if g_off[j].is_infinite() {
+                    assert_eq!(g_on[j], g_off[j], "c={c_val:e} grad {j}");
+                } else {
+                    let tol = 1e-13 * g_off[j].abs().max(1.0);
+                    assert!(
+                        (g_on[j] - g_off[j]).abs() <= tol,
+                        "c={c_val:e} grad {j}: on={} off={}",
+                        g_on[j],
+                        g_off[j]
+                    );
+                }
+            }
+        }
+
+        // 2. Compile-time constant divisor `c = 2.5` (`|c| >= 1.0`) MUST be statically hoisted
+        //    into `Mul(_, 1 / c)` with exact forward & reverse AD parity (< 1e-13).
+        let mut b2_on = ProgramBuilder::new(n, Vec::new());
+        let denom = b2_on.constant(2.5);
+        let mut r2 = Vec::with_capacity(n);
+        let mut acc = b2_on.slot(0);
+        for i in 0..n {
+            let xi = b2_on.slot(i);
+            let num = if i % 2 == 0 {
+                xi
+            } else {
+                acc = b2_on.bin(BinOp::Add, acc, xi);
+                acc
+            };
+            r2.push(b2_on.bin(BinOp::Div, num, denom));
+        }
+        let mut b2_off = b2_on.clone();
+        b2_off.set_opt_flags(ProgramOptFlags {
+            hoist_inv_div: false,
+            ..ProgramOptFlags::default()
+        });
+        let p2_on = b2_on.finish(&r2);
+        let p2_off = b2_off.finish(&r2);
+        assert!(
+            !p2_on
+                .0
+                .batches
+                .iter()
+                .any(|bt| matches!(bt.op, Op::Bin(BinOp::Div, _, _))),
+            "constant divisor |c| >= 1.0 should hoist all Div batches into Mul"
+        );
+        let (_, v2_on, g2_on) = run_program(p2_on, &r2, &base_xs);
+        let (_, v2_off, g2_off) = run_program(p2_off, &r2, &base_xs);
+        for i in 0..n {
+            assert!((v2_on[i] - v2_off[i]).abs() <= 1e-13 * v2_off[i].abs().max(1.0));
+        }
+        for j in 0..n {
+            assert!((g2_on[j] - g2_off[j]).abs() <= 1e-13 * g2_off[j].abs().max(1.0));
+        }
+
+        // 3. Astra R2 regression (P1 #3): shared-`inv` reverse-AD sum overflow on dynamic `d`:
+        //    `d = clamp(c, 1.0, 3.0)`, `f = x / d + y / d` at `(2.0, 1e308, 1e308)` MUST keep
+        //    `BinOp::Div` and yield exact finite `df/dc = -5e307`, NOT `-inf`.
+        let mut b3_on = ProgramBuilder::new(3, Vec::new());
+        let sc3 = b3_on.slot(0);
+        let sx3 = b3_on.slot(1);
+        let sy3 = b3_on.slot(2);
+        let c1 = b3_on.constant(1.0);
+        let c3 = b3_on.constant(3.0);
+        let cl_lo = b3_on.bin(BinOp::Max, sc3, c1);
+        let d3 = b3_on.bin(BinOp::Min, cl_lo, c3);
+        let q1 = b3_on.bin(BinOp::Div, sx3, d3);
+        let q2 = b3_on.bin(BinOp::Div, sy3, d3);
+        let f3 = b3_on.bin(BinOp::Add, q1, q2);
+        let mut b3_off = b3_on.clone();
+        b3_off.set_opt_flags(ProgramOptFlags {
+            hoist_inv_div: false,
+            ..ProgramOptFlags::default()
+        });
+        let p3_on = b3_on.finish(&[f3]);
+        let p3_off = b3_off.finish(&[f3]);
+        let x3 = [2.0, 1e308, 1e308];
+        let (_, v3_on, g3_on) = run_program(p3_on, &[f3], &x3);
+        let (_, v3_off, g3_off) = run_program(p3_off, &[f3], &x3);
+        assert!((v3_on[0] - v3_off[0]).abs() <= 1e-13 * v3_off[0].abs());
+        let expected_dc3 = -5e307_f64;
+        assert!(
+            g3_on[0].is_finite(),
+            "dynamic d in [1, 3] denominator grad must not overflow via shared inv, got {}",
+            g3_on[0]
+        );
+        assert!(
+            (g3_on[0] - expected_dc3).abs() <= 1e-12 * expected_dc3.abs(),
+            "dc3 got {:e}, expected {:e} (off={:e})",
+            g3_on[0],
+            expected_dc3,
+            g3_off[0]
+        );
+    }
+
+    #[test]
+    fn hoist_inv_div_r1_review_regressions() {
+        // P1 #1: `Program::mix_fingerprint` and `Program::exact_eq` MUST distinguish `hoist_inv_div`.
+        let mut b_fp_on = ProgramBuilder::new(5, Vec::new());
+        let c_fp = b_fp_on.slot(0);
+        let r_fp: Vec<u32> = (0..4)
+            .map(|i| {
+                let xi = b_fp_on.slot(1 + i);
+                b_fp_on.bin(BinOp::Div, xi, c_fp)
+            })
+            .collect();
+        let mut b_fp_off = b_fp_on.clone();
+        b_fp_off.set_opt_flags(ProgramOptFlags {
+            hoist_inv_div: false,
+            ..ProgramOptFlags::default()
+        });
+        let (p_fp_on, _) = b_fp_on.finish(&r_fp);
+        let (p_fp_off, _) = b_fp_off.finish(&r_fp);
+        assert!(!p_fp_on.exact_eq(&p_fp_off));
+        let (mut h_on, mut h_off) = (0xcbf2_9ce4_8422_2325_u64, 0xcbf2_9ce4_8422_2325_u64);
+        p_fp_on.mix_fingerprint(&mut h_on);
+        p_fp_off.mix_fingerprint(&mut h_off);
+        assert_ne!(
+            h_on, h_off,
+            "Program::mix_fingerprint must cover hoist_inv_div"
+        );
+
+        // P1 #2: Runtime reciprocal hoisting denominator adjoint overflow regression:
+        // `c = 1e100`, `x[i] = 1e200`, `root[i] = (x[i] / c - 1e100) * 1e210` (64 roots)
+        // MUST yield finite `dc = -6.4e211`, NOT `-inf`.
+        let n_p12 = 64_usize;
+        let mut b_p12 = ProgramBuilder::new(n_p12 + 1, Vec::new());
+        let c12 = b_p12.slot(0);
+        let shift12 = b_p12.constant(1e100);
+        let scale12 = b_p12.constant(1e210);
+        let mut roots12 = Vec::with_capacity(n_p12);
+        for i in 0..n_p12 {
+            let xi = b_p12.slot(1 + i);
+            let q = b_p12.bin(BinOp::Div, xi, c12);
+            let diff = b_p12.bin(BinOp::Sub, q, shift12);
+            roots12.push(b_p12.bin(BinOp::Mul, diff, scale12));
+        }
+        let mut b_p12_off = b_p12.clone();
+        b_p12_off.set_opt_flags(ProgramOptFlags {
+            hoist_inv_div: false,
+            ..ProgramOptFlags::default()
+        });
+        let p12_on = b_p12.finish(&roots12);
+        let p12_off = b_p12_off.finish(&roots12);
+        let mut x12 = vec![1e100];
+        x12.extend(std::iter::repeat_n(1e200, n_p12));
+        let (_, _, g12_on) = run_program(p12_on, &roots12, &x12);
+        let (_, _, g12_off) = run_program(p12_off, &roots12, &x12);
+        assert!(
+            g12_on[0].is_finite(),
+            "denominator adjoint must stay finite, got {}",
+            g12_on[0]
+        );
+        let expected_dc = -6.4e211_f64;
+        assert!(
+            (g12_on[0] - expected_dc).abs() <= 1e-12 * expected_dc.abs(),
+            "dc got {:e}, expected {:e} (off={:e})",
+            g12_on[0],
+            expected_dc,
+            g12_off[0]
+        );
+
+        // P1 #3: Static reciprocal rewrite MUST NOT break exact HVP on small bounded denominators:
+        // `d = min(max(c, 1e-120), 1e-110)`, `f = x / d + y / d` at `(1e-115, 1e-120, 1e-120)`,
+        // direction `(1, 0, 0)` -> HVP w.r.t. `c` MUST be finite `4e225`, NOT `+inf`.
+        let mut b_hvp = ProgramBuilder::new(3, Vec::new());
+        let sc = b_hvp.slot(0);
+        let sx = b_hvp.slot(1);
+        let sy = b_hvp.slot(2);
+        let lo_c = b_hvp.constant(1e-120);
+        let hi_c = b_hvp.constant(1e-110);
+        let clamped_lo = b_hvp.bin(BinOp::Max, sc, lo_c);
+        let d_node = b_hvp.bin(BinOp::Min, clamped_lo, hi_c);
+        let t1 = b_hvp.bin(BinOp::Div, sx, d_node);
+        let t2 = b_hvp.bin(BinOp::Div, sy, d_node);
+        let f_node = b_hvp.bin(BinOp::Add, t1, t2);
+        let mut b_hvp_off = b_hvp.clone();
+        b_hvp_off.set_opt_flags(ProgramOptFlags {
+            hoist_inv_div: false,
+            ..ProgramOptFlags::default()
+        });
+        let (p_hvp_on, pos_hvp_on) = b_hvp.finish(&[f_node]);
+        let (p_hvp_off, pos_hvp_off) = b_hvp_off.finish(&[f_node]);
+        let mut hsc_on = hvp::HvpScratch::default();
+        let mut hsc_off = hvp::HvpScratch::default();
+        let pt = [1e-115, 1e-120, 1e-120];
+        let dir = [1.0, 0.0, 0.0];
+        p_hvp_on.forward_hvp(&mut hsc_on, |vals, d_vals| {
+            vals.copy_from_slice(&pt);
+            d_vals.copy_from_slice(&dir);
+        });
+        p_hvp_on.clear_hvp_adjoints(&mut hsc_on);
+        hsc_on.adj[pos_hvp_on[f_node as usize] as usize] = 1.0;
+        p_hvp_on.reverse_hvp(&mut hsc_on);
+
+        p_hvp_off.forward_hvp(&mut hsc_off, |vals, d_vals| {
+            vals.copy_from_slice(&pt);
+            d_vals.copy_from_slice(&dir);
+        });
+        p_hvp_off.clear_hvp_adjoints(&mut hsc_off);
+        hsc_off.adj[pos_hvp_off[f_node as usize] as usize] = 1.0;
+        p_hvp_off.reverse_hvp(&mut hsc_off);
+
+        let expected_hvp = 4e225_f64;
+        assert!(
+            hsc_on.d_adj[0].is_finite(),
+            "HVP d_adj[0] must stay finite, got {}",
+            hsc_on.d_adj[0]
+        );
+        assert!(
+            (hsc_on.d_adj[0] - expected_hvp).abs() <= 1e-12 * expected_hvp,
+            "HVP d_adj[0]={:e} vs expected {:e} (off={:e})",
+            hsc_on.d_adj[0],
+            expected_hvp,
+            hsc_off.d_adj[0]
+        );
+
+        // P2 #5: Forward `x * (1 / c)` overflow where `x / c` is finite:
+        // `x = 5.932387345045642e305`, `c = 0.0033` -> exact finite `1.7976931348623157e308`.
+        let x_edge = 5.932_387_345_045_642e305_f64;
+        let c_edge = 0.0033_f64;
+        let exact_q = x_edge / c_edge;
+        assert!(exact_q.is_finite());
+        assert!((x_edge * (1.0 / c_edge)).is_infinite());
+
+        // Dynamic divisor `c` (runtime fast path) AND compile-time constant divisor `c = 0.0033`.
+        let n_p25 = 16_usize;
+        let mut b_dyn = ProgramBuilder::new(n_p25 + 1, Vec::new());
+        let sc_dyn = b_dyn.slot(0);
+        let r_dyn: Vec<u32> = (0..n_p25)
+            .map(|i| {
+                let xi = b_dyn.slot(1 + i);
+                b_dyn.bin(BinOp::Div, xi, sc_dyn)
+            })
+            .collect();
+        let p_dyn = b_dyn.finish(&r_dyn);
+        let mut x_dyn = vec![c_edge];
+        x_dyn.extend(std::iter::repeat_n(x_edge, n_p25));
+        let (_, v_dyn, _) = run_program(p_dyn, &r_dyn, &x_dyn);
+        for (i, &vi) in v_dyn.iter().enumerate() {
+            assert!(
+                vi.is_finite() && (vi - exact_q).abs() <= 1e-13 * exact_q,
+                "dynamic hoist_inv_div lane {i} overflowed: got {vi:e}, expected {exact_q:e}"
+            );
+        }
+
+        let mut b_const = ProgramBuilder::new(n_p25, Vec::new());
+        let c_const = b_const.constant(c_edge);
+        let r_const: Vec<u32> = (0..n_p25)
+            .map(|i| {
+                let xi = b_const.slot(i);
+                b_const.bin(BinOp::Div, xi, c_const)
+            })
+            .collect();
+        let p_const = b_const.finish(&r_const);
+        let x_const = vec![x_edge; n_p25];
+        let (_, v_const, _) = run_program(p_const, &r_const, &x_const);
+        for (i, &vi) in v_const.iter().enumerate() {
+            assert!(
+                vi.is_finite() && (vi - exact_q).abs() <= 1e-13 * exact_q,
+                "constant hoist_inv_div lane {i} overflowed: got {vi:e}, expected {exact_q:e}"
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "empirical 5-seed ablation microbenchmark; run with --release -- --ignored --nocapture"]
+    fn bench_wave1c_hoist_inv_div_ablation() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Balanced pairwise reduction (matching `CompiledDensity::add_log_density`) so the
+        // benchmark measures plated `Div` rather than an O(N) sequential `Op::Steps` chain.
+        let sum_balanced = |b: &mut ProgramBuilder, mut terms: Vec<u32>| -> u32 {
+            while terms.len() > 1 {
+                let mut next = Vec::with_capacity(terms.len().div_ceil(2));
+                for chunk in terms.chunks(2) {
+                    if chunk.len() == 2 {
+                        next.push(b.bin(BinOp::Add, chunk[0], chunk[1]));
+                    } else {
+                        next.push(chunk[0]);
+                    }
+                }
+                terms = next;
+            }
+            terms[0]
+        };
+
+        for &n in &[64_usize, 256, 1024, 4096] {
+            let mut b_on = ProgramBuilder::new(n + 1, Vec::new());
+            let sigma = b_on.slot(0);
+            let terms: Vec<u32> = (0..n)
+                .map(|i| {
+                    let xi = b_on.slot(1 + i);
+                    let z = b_on.bin(BinOp::Div, xi, sigma);
+                    b_on.un(UnOp::Square, z)
+                })
+                .collect();
+            let acc = sum_balanced(&mut b_on, terms);
+            let mut b_off = b_on.clone();
+            b_off.set_opt_flags(ProgramOptFlags {
+                hoist_inv_div: false,
+                ..ProgramOptFlags::default()
+            });
+            let (p_on, pos_on) = b_on.finish(&[acc]);
+            let (p_off, pos_off) = b_off.finish(&[acc]);
+            let root_on = pos_on[acc as usize] as usize;
+            let root_off = pos_off[acc as usize] as usize;
+            let iters = (400_000 / n).max(300);
+
+            let mut base_fwd = Vec::with_capacity(5);
+            let mut opt_fwd = Vec::with_capacity(5);
+            let mut base_both = Vec::with_capacity(5);
+            let mut opt_both = Vec::with_capacity(5);
+            let mut sc_on = ProgramScratch::default();
+            let mut sc_off = ProgramScratch::default();
+            for seed in 0..5 {
+                let mut x = vec![1.37 + 0.1 * f64::from(seed)];
+                x.extend((0..n).map(|i| -1.5 + 3.0 * (i as f64) / (n as f64)));
+
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    p_off.forward(&mut sc_off, |s| s.copy_from_slice(black_box(&x)));
+                    black_box(sc_off.vals[root_off]);
+                }
+                base_fwd.push(t0.elapsed().as_nanos() as f64 / iters as f64);
+
+                let t1 = Instant::now();
+                for _ in 0..iters {
+                    p_on.forward(&mut sc_on, |s| s.copy_from_slice(black_box(&x)));
+                    black_box(sc_on.vals[root_on]);
+                }
+                opt_fwd.push(t1.elapsed().as_nanos() as f64 / iters as f64);
+
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    p_off.forward(&mut sc_off, |s| s.copy_from_slice(black_box(&x)));
+                    p_off.clear_adjoints(&mut sc_off);
+                    sc_off.adj[root_off] = 1.0;
+                    p_off.reverse(&mut sc_off);
+                    black_box(sc_off.adj[0]);
+                }
+                base_both.push(t0.elapsed().as_nanos() as f64 / iters as f64);
+
+                let t1 = Instant::now();
+                for _ in 0..iters {
+                    p_on.forward(&mut sc_on, |s| s.copy_from_slice(black_box(&x)));
+                    p_on.clear_adjoints(&mut sc_on);
+                    sc_on.adj[root_on] = 1.0;
+                    p_on.reverse(&mut sc_on);
+                    black_box(sc_on.adj[0]);
+                }
+                opt_both.push(t1.elapsed().as_nanos() as f64 / iters as f64);
+            }
+            for v in [&mut base_fwd, &mut opt_fwd, &mut base_both, &mut opt_both] {
+                v.sort_by(f64::total_cmp);
+            }
+            println!(
+                "hoist_inv_div (fwd)      n={n:4}: base={:8.1}ns  opt={:8.1}ns  speedup={:.2}x",
+                base_fwd[2],
+                opt_fwd[2],
+                base_fwd[2] / opt_fwd[2]
+            );
+            println!(
+                "hoist_inv_div (fwd+rev)  n={n:4}: base={:8.1}ns  opt={:8.1}ns  speedup={:.2}x",
+                base_both[2],
+                opt_both[2],
+                base_both[2] / opt_both[2]
+            );
+        }
     }
 }

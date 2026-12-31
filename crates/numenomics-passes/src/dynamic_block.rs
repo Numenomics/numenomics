@@ -176,10 +176,18 @@ pub fn eliminate_dynamic_block(
 
 /// Same as [`eliminate_dynamic_block`], additionally recording an explicit `Refused` Pass 4
 /// [`Decision`] if certificate verification declines a structurally matched candidate.
-#[allow(clippy::too_many_lines, clippy::unnecessary_wraps)]
 pub(crate) fn eliminate_dynamic_block_with_declines(
     pre: &Density<Constrained>,
     declines: &mut Vec<Decision>,
+) -> Result<Option<DynamicBlockElimination>, CertError> {
+    eliminate_dynamic_block_with_options(pre, declines, true)
+}
+
+#[allow(clippy::too_many_lines, clippy::unnecessary_wraps)]
+pub(crate) fn eliminate_dynamic_block_with_options(
+    pre: &Density<Constrained>,
+    declines: &mut Vec<Decision>,
+    allow_markov: bool,
 ) -> Result<Option<DynamicBlockElimination>, CertError> {
     // 1. Collect all candidate 1D unconstrained Real state vars with unmodified Latent Normal priors.
     let mut cands: Vec<CandVarInfo> = Vec::new();
@@ -203,6 +211,9 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
                     continue;
                 }
                 let markov_prior = if expr_uses_var(pre, prior_mean, var.id) {
+                    if !allow_markov {
+                        continue;
+                    }
                     let is_seq = pre
                         .dims
                         .iter()
@@ -226,6 +237,9 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
                     markov_prior,
                 )
             } else {
+                if !allow_markov {
+                    continue;
+                }
                 let is_seq = pre
                     .dims
                     .iter()
