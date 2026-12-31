@@ -118,6 +118,16 @@ incremental = false
 strip = "symbols"
 panic = "unwind"
 
+# Standalone native binary distribution profile (`numenomics`, `numenomics-lsp`,
+# `numenomics-worker`, `num_bench`). Drops unwind tables (`panic = "abort"`) for smaller
+# binaries (-10.6% vs `dist`, -52.5% vs `release`) and tighter hot loops. NEVER use for
+# `cdylib`/`staticlib` FFI, Python, or R shared libraries (keep `--profile dist` with
+# `panic = "unwind"` for those and for long-lived MCP/Stan-lift servers that rely on
+# `catch_unwind` isolation).
+[profile.dist-bin]
+inherits = "dist"
+panic = "abort"
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_debug_implementations = "warn"

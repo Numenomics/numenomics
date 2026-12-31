@@ -1175,7 +1175,11 @@ unsafe fn gemv_row_major_accum_strided_avx2(
 }
 
 /// Accumulating transposed row-major GEMV: `y[0..cols] += sum_{r=0..rows} coeff[r] * A[r, 0..cols]`
-/// where row `r` starts at `a[r * stride]`. Uses 4-way batched `axpy4`.
+/// where row `r` starts at `a[r * stride]`.
+///
+/// On `x86_64` with AVX2 + FMA, executes the entire 4-row-batched accumulation inside a single
+/// `#[target_feature(enable = "avx2,fma")]` region (eliminating per-4-row dispatch and `vzeroupper`
+/// crossings).
 #[inline]
 pub fn gemv_t_accum_strided(
     a: &[f64],
@@ -1190,6 +1194,24 @@ pub fn gemv_t_accum_strided(
     assert!(coeff.len() >= rows);
     assert!(y.len() >= cols);
     let y = &mut y[..cols];
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+    ))]
+    if cols >= 4 && rows > 0 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; bounds verified above.
+        unsafe {
+            gemv_t_accum_strided_avx2(
+                a.as_ptr(),
+                rows,
+                cols,
+                stride,
+                coeff.as_ptr(),
+                y.as_mut_ptr(),
+            );
+        }
+        return;
+    }
     let mut r = 0_usize;
     while r + 4 <= rows {
         let s0 = &a[r * stride..r * stride + cols];
@@ -1213,6 +1235,240 @@ pub fn gemv_t_accum_strided(
         axpy(y, coeff[r], &a[r * stride..r * stride + cols]);
         r += 1;
     }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gemv_t_accum_strided_avx2(
+    a: *const f64,
+    rows: usize,
+    cols: usize,
+    stride: usize,
+    coeff: *const f64,
+    y: *mut f64,
+) {
+    let mut r = 0_usize;
+    while r + 4 <= rows {
+        // SAFETY: `r + 4 <= rows`; all 4 row slices `0..cols` and `coeff[r..r+4]` are in bounds.
+        unsafe {
+            axpy4_avx2(
+                y,
+                *coeff.add(r),
+                a.add(r * stride),
+                *coeff.add(r + 1),
+                a.add((r + 1) * stride),
+                *coeff.add(r + 2),
+                a.add((r + 2) * stride),
+                *coeff.add(r + 3),
+                a.add((r + 3) * stride),
+                cols,
+            );
+        }
+        r += 4;
+    }
+    while r < rows {
+        // SAFETY: `r < rows`; row slice `0..cols` and `coeff[r]` are in bounds.
+        unsafe {
+            axpy_avx2(y, *coeff.add(r), a.add(r * stride), cols);
+        }
+        r += 1;
+    }
+}
+
+/// Fused upper-triangular residual sum of squares and optional gradient backprop:
+/// computes `rss = sum_{i=0..p} (q[i] + sum_{j=i..p} R[i*p + j] * z[j])^2`; when `GRAD == true`,
+/// accumulates `back[j] += sum_{i<=j} (-prec * res[i]) * R[i*p + j]` into `back[0..p]`.
+///
+/// Executes inside a single 4-row-unrolled AVX2 + FMA region on `x86_64`, reusing `z` loads across
+/// 4 rows of `R` and fusing the `-prec * res` backprop via 4-way `axpy4_avx2`.
+#[inline]
+#[must_use]
+pub fn upper_tri_residual_rss_grad<const GRAD: bool>(
+    r: &[f64],
+    q: &[f64],
+    z: &[f64],
+    prec: f64,
+    back: &mut [f64],
+) -> f64 {
+    let p = q.len();
+    assert!(r.len() >= p * p);
+    assert!(z.len() >= p);
+    if GRAD {
+        assert!(back.len() >= p);
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+    ))]
+    if p >= 4 && has_avx2_fma() {
+        // SAFETY: runtime check confirmed AVX2 + FMA; bounds verified above.
+        return unsafe {
+            upper_tri_residual_rss_grad_avx2::<GRAD>(
+                r.as_ptr(),
+                q.as_ptr(),
+                z.as_ptr(),
+                p,
+                prec,
+                back.as_mut_ptr(),
+            )
+        };
+    }
+    let mut rss = 0.0_f64;
+    for (i, &qi) in q.iter().enumerate() {
+        let row = &r[i * p + i..(i + 1) * p];
+        let res = qi + dot_scalar(row, &z[i..p]);
+        rss += res * res;
+        if GRAD {
+            let c = -prec * res;
+            for (dst, &rv) in back[i..p].iter_mut().zip(row) {
+                *dst += c * rv;
+            }
+        }
+    }
+    rss
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(not(miri), all(target_feature = "avx2", target_feature = "fma"))
+))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_lines)]
+unsafe fn upper_tri_residual_rss_grad_avx2<const GRAD: bool>(
+    r: *const f64,
+    q: *const f64,
+    z: *const f64,
+    p: usize,
+    prec: f64,
+    back: *mut f64,
+) -> f64 {
+    let mut total = 0.0_f64;
+    let mut i = 0_usize;
+    while i + 4 <= p {
+        // SAFETY: `i + 4 <= p`; all row accesses stay inside `r[0..p*p]`, `q[0..p]`, `z[0..p]`,
+        // and (when `GRAD`) `back[0..p]`.
+        unsafe {
+            let r0 = r.add(i * p);
+            let r1 = r.add((i + 1) * p);
+            let r2 = r.add((i + 2) * p);
+            let r3 = r.add((i + 3) * p);
+
+            let zi0 = *z.add(i);
+            let zi1 = *z.add(i + 1);
+            let zi2 = *z.add(i + 2);
+            let zi3 = *z.add(i + 3);
+
+            let r00 = *r0.add(i);
+            let r01 = *r0.add(i + 1);
+            let r02 = *r0.add(i + 2);
+            let r03 = *r0.add(i + 3);
+            let r11 = *r1.add(i + 1);
+            let r12 = *r1.add(i + 2);
+            let r13 = *r1.add(i + 3);
+            let r22 = *r2.add(i + 2);
+            let r23 = *r2.add(i + 3);
+            let r33 = *r3.add(i + 3);
+
+            let mut s0 = *q.add(i) + r00 * zi0 + r01 * zi1 + r02 * zi2 + r03 * zi3;
+            let mut s1 = *q.add(i + 1) + r11 * zi1 + r12 * zi2 + r13 * zi3;
+            let mut s2 = *q.add(i + 2) + r22 * zi2 + r23 * zi3;
+            let mut s3 = *q.add(i + 3) + r33 * zi3;
+
+            let mut j = i + 4;
+            let mut a0 = _mm256_setzero_pd();
+            let mut a1 = _mm256_setzero_pd();
+            let mut a2 = _mm256_setzero_pd();
+            let mut a3 = _mm256_setzero_pd();
+            if j + 8 <= p {
+                let mut b0 = _mm256_setzero_pd();
+                let mut b1 = _mm256_setzero_pd();
+                let mut b2 = _mm256_setzero_pd();
+                let mut b3 = _mm256_setzero_pd();
+                while j + 8 <= p {
+                    let z0 = _mm256_loadu_pd(z.add(j));
+                    let z1 = _mm256_loadu_pd(z.add(j + 4));
+                    a0 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(j)), z0, a0);
+                    b0 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(j + 4)), z1, b0);
+                    a1 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(j)), z0, a1);
+                    b1 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(j + 4)), z1, b1);
+                    a2 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(j)), z0, a2);
+                    b2 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(j + 4)), z1, b2);
+                    a3 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(j)), z0, a3);
+                    b3 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(j + 4)), z1, b3);
+                    j += 8;
+                }
+                a0 = _mm256_add_pd(a0, b0);
+                a1 = _mm256_add_pd(a1, b1);
+                a2 = _mm256_add_pd(a2, b2);
+                a3 = _mm256_add_pd(a3, b3);
+            }
+            while j + 4 <= p {
+                let z0 = _mm256_loadu_pd(z.add(j));
+                a0 = _mm256_fmadd_pd(_mm256_loadu_pd(r0.add(j)), z0, a0);
+                a1 = _mm256_fmadd_pd(_mm256_loadu_pd(r1.add(j)), z0, a1);
+                a2 = _mm256_fmadd_pd(_mm256_loadu_pd(r2.add(j)), z0, a2);
+                a3 = _mm256_fmadd_pd(_mm256_loadu_pd(r3.add(j)), z0, a3);
+                j += 4;
+            }
+            s0 += hsum256_pd(a0);
+            s1 += hsum256_pd(a1);
+            s2 += hsum256_pd(a2);
+            s3 += hsum256_pd(a3);
+            while j < p {
+                let zj = *z.add(j);
+                s0 += *r0.add(j) * zj;
+                s1 += *r1.add(j) * zj;
+                s2 += *r2.add(j) * zj;
+                s3 += *r3.add(j) * zj;
+                j += 1;
+            }
+            total += (s0 * s0 + s1 * s1) + (s2 * s2 + s3 * s3);
+
+            if GRAD {
+                let c0 = -prec * s0;
+                let c1 = -prec * s1;
+                let c2 = -prec * s2;
+                let c3 = -prec * s3;
+                *back.add(i) += c0 * r00;
+                *back.add(i + 1) += c0 * r01 + c1 * r11;
+                *back.add(i + 2) += c0 * r02 + c1 * r12 + c2 * r22;
+                *back.add(i + 3) += c0 * r03 + c1 * r13 + c2 * r23 + c3 * r33;
+                let rem = p - (i + 4);
+                if rem > 0 {
+                    axpy4_avx2(
+                        back.add(i + 4),
+                        c0,
+                        r0.add(i + 4),
+                        c1,
+                        r1.add(i + 4),
+                        c2,
+                        r2.add(i + 4),
+                        c3,
+                        r3.add(i + 4),
+                        rem,
+                    );
+                }
+            }
+        }
+        i += 4;
+    }
+    while i < p {
+        // SAFETY: `i < p`.
+        unsafe {
+            let row = r.add(i * p + i);
+            let len = p - i;
+            let res = *q.add(i) + dot_avx2(row, z.add(i), len);
+            total += res * res;
+            if GRAD {
+                axpy_avx2(back.add(i), -prec * res, row, len);
+            }
+        }
+        i += 1;
+    }
+    total
 }
 
 /// Row-major upper-triangular matvec `y[i] = sum_{j=i..n} U[i*n + j] * x[j]`.
@@ -2462,5 +2718,48 @@ mod tests {
         assert!(!leapfrog_diag_kick_drift(
             &theta, &p, &g_bad, &m, 0.05, 0.1, &mut ph, &mut tn
         ));
+    }
+
+    #[test]
+    fn gemv_t_and_upper_tri_residual_rss_grad_match_reference() {
+        for p in [0_usize, 1, 2, 3, 4, 5, 7, 8, 13, 17, 64] {
+            let mut r = vec![0.0; p * p];
+            for i in 0..p {
+                for j in i..p {
+                    r[i * p + j] = (((i * 7 + j * 13) as f64) * 0.13).sin();
+                }
+            }
+            let q: Vec<f64> = (0..p).map(|i| ((i as f64) * 0.21).cos()).collect();
+            let z: Vec<f64> = (0..p).map(|i| ((i as f64) * 0.37).sin()).collect();
+            let prec = 1.75;
+
+            let mut back_got = vec![0.0; p];
+            let rss_got = upper_tri_residual_rss_grad::<true>(&r, &q, &z, prec, &mut back_got);
+            let rss_nograd = upper_tri_residual_rss_grad::<false>(&r, &q, &z, prec, &mut []);
+
+            let mut back_ref = vec![0.0; p];
+            let mut rss_ref = 0.0;
+            for (i, &qi) in q.iter().enumerate() {
+                let res = qi + (i..p).map(|j| r[i * p + j] * z[j]).sum::<f64>();
+                rss_ref += res * res;
+                for j in i..p {
+                    back_ref[j] += (-prec * res) * r[i * p + j];
+                }
+            }
+            assert!((rss_got - rss_ref).abs() <= 1e-11 * (1.0 + rss_ref.abs()));
+            assert!((rss_nograd - rss_ref).abs() <= 1e-11 * (1.0 + rss_ref.abs()));
+            for j in 0..p {
+                assert!((back_got[j] - back_ref[j]).abs() <= 1e-11 * (1.0 + back_ref[j].abs()));
+            }
+
+            if p > 0 {
+                let mut y_got = vec![0.5; p];
+                gemv_t_accum_strided(&r, p, p, p, &q, &mut y_got);
+                for j in 0..p {
+                    let expected = 0.5 + (0..p).map(|i| q[i] * r[i * p + j]).sum::<f64>();
+                    assert!((y_got[j] - expected).abs() <= 1e-11 * (1.0 + expected.abs()));
+                }
+            }
+        }
     }
 }

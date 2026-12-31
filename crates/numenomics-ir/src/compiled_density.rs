@@ -771,17 +771,11 @@ impl DenseRows {
     ) -> f64 {
         let p = self.q.len();
         let z = self.atoms.slice(vals, p, z);
-        back.clear();
-        back.resize(p, 0.0);
-        let mut rss = 0.0;
-        for (i, &q) in self.q.iter().enumerate() {
-            let row = &self.r[i * p + i..(i + 1) * p];
-            let res = q + simd::dot(row, &z[i..]);
-            rss += res * res;
-            if GRAD {
-                simd::axpy(&mut back[i..], -prec * res, row);
-            }
+        if GRAD {
+            back.clear();
+            back.resize(p, 0.0);
         }
+        let rss = simd::upper_tri_residual_rss_grad::<GRAD>(&self.r, &self.q, z, prec, back);
         if GRAD {
             self.atoms.scatter_add(adj, back, Operand::Same(1.0));
         }
