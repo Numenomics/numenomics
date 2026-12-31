@@ -5,7 +5,7 @@ use crate::dense_gp::{
     DenseGpAnalysis, DenseGpCertDecline, DenseGpElimination, collect_dense_gp_referenced_vars,
     dense_gp_bindable_in_density, dense_gp_decline_decisions, eliminate_dense_gp,
 };
-use crate::dynamic_block::{DynamicBlockElimination, eliminate_dynamic_block_with_declines};
+use crate::dynamic_block::{DynamicBlockElimination, eliminate_dynamic_block_with_options};
 use crate::fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
 use crate::helmert_collapse::{HelmertCollapseRewrite, helmert_collapse_one_with_options};
 use crate::hmm_marginal::{HmmEmissionArgSpec, HmmMarginalElimination, eliminate_hmm_marginal};
@@ -59,6 +59,214 @@ pub enum PassError {
     Cert(#[from] CertError),
 }
 
+/// Named compiler pass that can be individually disabled via `--ablate-pass <name>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u32)]
+pub enum AblatablePass {
+    /// Pass 1: floating-point expression stabilization (`log_sigmoid`, `log1p`, etc.).
+    FpStabilize = 1 << 0,
+    /// Pass 3: exact HMM forward discrete marginalization.
+    Hmm = 1 << 1,
+    /// Pass 4: `LogQuad` / `BlockDiag` Gaussian elimination (1D, multi-obs, MV, non-centered).
+    LogQuad = 1 << 2,
+    /// Pass 4: dense RBF Gaussian process marginalization (Matheron reconstruction).
+    DenseGp = 1 << 3,
+    /// Pass 4: dynamic sparse Gaussian block marginalization (Takahashi VJP).
+    DynamicBlock = 1 << 4,
+    /// Pass 4: Markov prior / `normal_lpdf` lifting inside dynamic sparse Gaussian blocks.
+    Markov = 1 << 5,
+    /// Pass 4: non-Gaussian conjugate elimination (Beta-Binomial, Gamma-Poisson, Dirichlet-Multinomial).
+    Conjugate = 1 << 6,
+    /// Pass 5: automatic Gaussian non-centering chart rewrite.
+    NonCenter = 1 << 7,
+    /// Pass 0: leading affine peeling (`u = A z + b`).
+    AffinePeel = 1 << 8,
+    /// IR pass: loop-invariant reciprocal hoisting (`x / c -> x * (1 / c)`).
+    HoistInvDiv = 1 << 9,
+    /// IR pass: `SparseRows` linear-predictor fusion.
+    SparseRows = 1 << 10,
+    /// Lowering pass: batched `MvNormalChol` / `MvNormal` (`SolveLowerMulti` + hoisted `log_det`).
+    BatchedMvNormal = 1 << 11,
+    /// Lowering pass: proven-in-support `AssertPosFinite` check deduplication / elision.
+    CheckElision = 1 << 12,
+    /// Pass 4: separable Kronecker 2D GP spectral marginalization.
+    KroneckerGp = 1 << 13,
+    /// Pass 5: Stan-scaled thin-QR orthogonalization.
+    ThinQr = 1 << 14,
+    /// Pass 5: Helmert intercept-mean collapse.
+    HelmertCollapse = 1 << 15,
+    /// Pass 5: data-informed continuous per-group partial centering.
+    PartialCenter = 1 << 16,
+}
+
+impl AblatablePass {
+    /// Canonical ordered list of all ablatable compiler passes (used for `--help` and errors).
+    pub const ALL: &'static [Self] = &[
+        Self::FpStabilize,
+        Self::Hmm,
+        Self::LogQuad,
+        Self::DenseGp,
+        Self::KroneckerGp,
+        Self::DynamicBlock,
+        Self::Markov,
+        Self::Conjugate,
+        Self::ThinQr,
+        Self::HelmertCollapse,
+        Self::PartialCenter,
+        Self::NonCenter,
+        Self::AffinePeel,
+        Self::HoistInvDiv,
+        Self::SparseRows,
+        Self::BatchedMvNormal,
+        Self::CheckElision,
+    ];
+
+    /// Canonical CLI flag name for this pass.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FpStabilize => "fp_stabilize",
+            Self::Hmm => "hmm",
+            Self::LogQuad => "logquad",
+            Self::DenseGp => "dense_gp",
+            Self::KroneckerGp => "kronecker_gp",
+            Self::DynamicBlock => "dynamic_block",
+            Self::Markov => "markov",
+            Self::Conjugate => "conjugate",
+            Self::ThinQr => "thin_qr",
+            Self::HelmertCollapse => "helmert_collapse",
+            Self::PartialCenter => "partial_center",
+            Self::NonCenter => "non_center",
+            Self::AffinePeel => "affine_peel",
+            Self::HoistInvDiv => "hoist_inv_div",
+            Self::SparseRows => "sparse_rows",
+            Self::BatchedMvNormal => "batched_mv_normal",
+            Self::CheckElision => "check_elision",
+        }
+    }
+
+    /// Pass number reported in `numenomics explain` diagnostics.
+    #[must_use]
+    pub const fn pass_index(self) -> u8 {
+        match self {
+            Self::AffinePeel => 0,
+            Self::FpStabilize => 1,
+            Self::Hmm => 3,
+            Self::LogQuad
+            | Self::DenseGp
+            | Self::KroneckerGp
+            | Self::DynamicBlock
+            | Self::Markov
+            | Self::Conjugate => 4,
+            Self::ThinQr | Self::HelmertCollapse | Self::PartialCenter | Self::NonCenter => 5,
+            Self::HoistInvDiv | Self::SparseRows | Self::BatchedMvNormal | Self::CheckElision => 6,
+        }
+    }
+
+    /// Comma-separated list of all valid `--ablate-pass` names.
+    #[must_use]
+    pub fn valid_names_list() -> String {
+        Self::ALL
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Parses a CLI pass name (accepting canonical `snake_case` or hyphenated forms).
+    ///
+    /// # Errors
+    /// Returns a clear error listing all valid pass names on unknown input.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+        match norm.as_str() {
+            "fp_stabilize" | "fp" => Ok(Self::FpStabilize),
+            "hmm" | "hmm_marginal" => Ok(Self::Hmm),
+            "logquad" | "block_diag" => Ok(Self::LogQuad),
+            "dense_gp" | "gp" => Ok(Self::DenseGp),
+            "kronecker_gp" | "kgp" => Ok(Self::KroneckerGp),
+            "dynamic_block" => Ok(Self::DynamicBlock),
+            "markov" => Ok(Self::Markov),
+            "conjugate" => Ok(Self::Conjugate),
+            "thin_qr" | "qr" => Ok(Self::ThinQr),
+            "helmert_collapse" | "helmert" => Ok(Self::HelmertCollapse),
+            "partial_center" | "partial_centering" => Ok(Self::PartialCenter),
+            "non_center" | "noncenter" => Ok(Self::NonCenter),
+            "affine_peel" => Ok(Self::AffinePeel),
+            "hoist_inv_div" => Ok(Self::HoistInvDiv),
+            "sparse_rows" => Ok(Self::SparseRows),
+            "batched_mv_normal" | "mv_normal_batch" => Ok(Self::BatchedMvNormal),
+            "check_elision" | "bijector_check_elision" => Ok(Self::CheckElision),
+            _ => Err(format!(
+                "unknown `--ablate-pass` name `{raw}`; valid passes: {}",
+                Self::valid_names_list()
+            )),
+        }
+    }
+}
+
+/// Bitset of compiler passes disabled via `--ablate-pass`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct AblatedPasses(u32);
+
+impl AblatedPasses {
+    /// Empty set (all passes enabled).
+    pub const EMPTY: Self = Self(0);
+
+    /// Raw bitmask for canonical cache hashing.
+    #[must_use]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Returns `true` iff no passes are ablated.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns a copy with `pass` disabled.
+    #[must_use]
+    pub const fn with(self, pass: AblatablePass) -> Self {
+        Self(self.0 | (pass as u32))
+    }
+
+    /// Disables `pass` in place.
+    pub fn insert(&mut self, pass: AblatablePass) {
+        self.0 |= pass as u32;
+    }
+
+    /// Returns `true` iff `pass` is disabled.
+    #[must_use]
+    pub const fn contains(self, pass: AblatablePass) -> bool {
+        (self.0 & (pass as u32)) != 0
+    }
+
+    /// Canonical ordered list of disabled pass names.
+    #[must_use]
+    pub fn names(self) -> Vec<&'static str> {
+        AblatablePass::ALL
+            .iter()
+            .copied()
+            .filter(|&p| self.contains(p))
+            .map(AblatablePass::as_str)
+            .collect()
+    }
+
+    /// Translates IR-level ablations into [`numenomics_ir::ProgramOptFlags`].
+    #[must_use]
+    pub const fn program_opt_flags(self) -> numenomics_ir::ProgramOptFlags {
+        numenomics_ir::ProgramOptFlags {
+            hoist_inv_div: !self.contains(AblatablePass::HoistInvDiv),
+            sparse_rows: !self.contains(AblatablePass::SparseRows),
+            fuse_log_sum_exp: true,
+            fuse_recurrences: true,
+            fuse_hmm: true,
+            fuse_plate_maps: true,
+        }
+    }
+}
+
 /// Configuration controlling the fixed pass stack prefix (`optimize = 0..=7`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
@@ -93,6 +301,8 @@ pub struct CompileOptions {
     /// (`alpha_g in [0, 1]`) when concrete data is supplied via [`compile_plan_with_data`]
     /// (`pudding@7693f8fb`, `NumenomicsPPL.partialCenter_hierarchical_sound`).
     pub enable_partial_centering: bool,
+    /// Individual compiler passes disabled via `--ablate-pass`.
+    pub ablated: AblatedPasses,
 }
 
 impl Default for CompileOptions {
@@ -106,6 +316,7 @@ impl Default for CompileOptions {
             enable_thin_qr: true,
             enable_helmert_collapse: true,
             enable_partial_centering: true,
+            ablated: AblatedPasses::EMPTY,
         }
     }
 }
@@ -151,6 +362,37 @@ impl CompileOptions {
     pub const fn with_partial_centering(mut self, enable: bool) -> Self {
         self.enable_partial_centering = enable;
         self
+    }
+
+    /// Returns a copy of these options with `pass` disabled.
+    #[must_use]
+    pub const fn with_ablated_pass(mut self, pass: AblatablePass) -> Self {
+        self.ablated = self.ablated.with(pass);
+        self
+    }
+
+    /// Returns a copy of these options with `ablated` set.
+    #[must_use]
+    pub const fn with_ablated_passes(mut self, ablated: AblatedPasses) -> Self {
+        self.ablated = ablated;
+        self
+    }
+
+    /// Returns `true` iff `pass` is enabled under these compile options.
+    #[must_use]
+    pub const fn is_pass_enabled(self, pass: AblatablePass) -> bool {
+        if self.ablated.contains(pass) {
+            return false;
+        }
+        match pass {
+            AblatablePass::DenseGp => self.enable_dense_gp,
+            AblatablePass::KroneckerGp => self.enable_kronecker_gp,
+            AblatablePass::DynamicBlock => self.enable_dynamic_block,
+            AblatablePass::ThinQr => self.enable_thin_qr,
+            AblatablePass::HelmertCollapse => self.enable_helmert_collapse,
+            AblatablePass::PartialCenter => self.enable_partial_centering,
+            _ => true,
+        }
     }
 }
 
@@ -240,6 +482,8 @@ pub struct CompiledPlan {
     pub optimize: u8,
     /// Coordinate representation exposed when binding a posterior evaluator.
     pub coordinates: CoordinateSpace,
+    /// Compiler passes disabled via `--ablate-pass`.
+    pub ablated_passes: AblatedPasses,
 }
 
 impl CompiledPlan {
@@ -585,6 +829,13 @@ impl CompiledPlan {
         } else {
             "direct"
         };
+        if !self.ablated_passes.is_empty() {
+            let _ = writeln!(
+                out,
+                "  Ablated passes: {}",
+                self.ablated_passes.names().join(", ")
+            );
+        }
         let _ = writeln!(
             out,
             "  Model hash: {} · Execution: CPU · f64 · {recon_note}",
@@ -680,6 +931,7 @@ pub fn compile_black_box(model: &Model) -> Result<CompiledPlan, PassError> {
             enable_thin_qr: false,
             enable_helmert_collapse: false,
             enable_partial_centering: false,
+            ablated: AblatedPasses::EMPTY,
         },
         true,
         None,
@@ -718,8 +970,22 @@ fn compile_with_passes(
     let mut partial_centerings = Vec::new();
     let mut non_centerings = Vec::new();
 
+    // Record explicit `Skipped` diagnostics for any user-ablated passes.
+    for &ab in AblatablePass::ALL {
+        if opts.ablated.contains(ab) {
+            decisions.push(Decision {
+                pass: ab.pass_index(),
+                rule: RuleId::new(ab.as_str()),
+                status: DecisionStatus::Skipped,
+                reason: format!("disabled by --ablate-pass {}", ab.as_str()),
+                spans: Vec::new(),
+                predicted_cost: None,
+            });
+        }
+    }
+
     // Pass 1: Floating-point expression stabilization (to fixed point).
-    if optimize >= 1 {
+    if optimize >= 1 && opts.is_pass_enabled(AblatablePass::FpStabilize) {
         for _ in 0..MAX_FP_STABILIZE_ROUNDS {
             let Some(fp) = stabilize_fp_expressions(&current)? else {
                 break;
@@ -732,7 +998,7 @@ fn compile_with_passes(
     }
 
     // Pass 3: Exact discrete marginalization (HMM forward algorithm + FFBS reconstruction)
-    if optimize >= 3 {
+    if optimize >= 3 && opts.is_pass_enabled(AblatablePass::Hmm) {
         while let Some(hmm) = eliminate_hmm_marginal(&current)? {
             opts.admit(&hmm.rewrite, &hmm.certificate)?;
             decisions.push(hmm.rewrite.explain.clone());
@@ -743,85 +1009,87 @@ fn compile_with_passes(
 
     // Pass 2 + Pass 4: sufficient statistics + BlockDiag LogQuad Gaussian elimination (1D & mv)
     if optimize >= 4 {
-        while let Some(elim) = eliminate_block_diag_logquad(&current)? {
-            opts.admit(&elim.rewrite, &elim.certificate)?;
-            if let ObsIndexSpec::IndexedMap { .. } = elim.obs_index {
+        if opts.is_pass_enabled(AblatablePass::LogQuad) {
+            while let Some(elim) = eliminate_block_diag_logquad(&current)? {
+                opts.admit(&elim.rewrite, &elim.certificate)?;
+                if let ObsIndexSpec::IndexedMap { .. } = elim.obs_index {
+                    decisions.push(Decision {
+                        pass: 2,
+                        rule: RuleId::new("sufficient_stats"),
+                        status: DecisionStatus::Fired,
+                        reason: format!(
+                            "{} → {} sufficient stats at data load",
+                            elim.obs_dim_name, elim.plate_dim_name
+                        ),
+                        spans: elim.rewrite.explain.spans.clone(),
+                        predicted_cost: Some(0.0),
+                    });
+                }
+                decisions.push(elim.rewrite.explain.clone());
+                current = elim.rewrite.post.clone();
+                eliminations.push(elim);
+            }
+            while let Some(elim) = eliminate_non_centered_block_diag_logquad(&current)? {
+                opts.admit(&elim.rewrite, &elim.certificate)?;
+                if let ObsIndexSpec::IndexedMap { .. } = elim.obs_index {
+                    decisions.push(Decision {
+                        pass: 2,
+                        rule: RuleId::new("sufficient_stats"),
+                        status: DecisionStatus::Fired,
+                        reason: format!(
+                            "{} → {} sufficient stats at data load",
+                            elim.obs_dim_name, elim.plate_dim_name
+                        ),
+                        spans: elim.rewrite.explain.spans.clone(),
+                        predicted_cost: Some(0.0),
+                    });
+                }
+                decisions.push(elim.rewrite.explain.clone());
+                current = elim.rewrite.post.clone();
+                eliminations.push(elim);
+            }
+            while let Some(elim) = eliminate_multi_obs_block_diag_logquad(&current)? {
+                opts.admit(&elim.rewrite, &elim.certificate)?;
+                decisions.push(elim.rewrite.explain.clone());
+                current = elim.rewrite.post.clone();
+                multi_obs_eliminations.push(elim);
+            }
+            while let Some(mv) = eliminate_block_diag_mv(&current)? {
+                opts.admit(&mv.rewrite, &mv.certificate)?;
                 decisions.push(Decision {
                     pass: 2,
                     rule: RuleId::new("sufficient_stats"),
                     status: DecisionStatus::Fired,
                     reason: format!(
-                        "{} → {} sufficient stats at data load",
-                        elim.obs_dim_name, elim.plate_dim_name
+                        "{} → {} k×k sufficient stats at data load",
+                        mv.obs_dim_name, mv.group_dim_name
                     ),
-                    spans: elim.rewrite.explain.spans.clone(),
+                    spans: mv.rewrite.explain.spans.clone(),
                     predicted_cost: Some(0.0),
                 });
+                decisions.push(mv.rewrite.explain.clone());
+                current = mv.rewrite.post.clone();
+                mv_eliminations.push(mv);
             }
-            decisions.push(elim.rewrite.explain.clone());
-            current = elim.rewrite.post.clone();
-            eliminations.push(elim);
-        }
-        while let Some(elim) = eliminate_non_centered_block_diag_logquad(&current)? {
-            opts.admit(&elim.rewrite, &elim.certificate)?;
-            if let ObsIndexSpec::IndexedMap { .. } = elim.obs_index {
+            while let Some(nc_mv) = eliminate_non_centered_block_diag_mv(&current)? {
+                opts.admit(&nc_mv.rewrite, &nc_mv.certificate)?;
                 decisions.push(Decision {
                     pass: 2,
                     rule: RuleId::new("sufficient_stats"),
                     status: DecisionStatus::Fired,
                     reason: format!(
-                        "{} → {} sufficient stats at data load",
-                        elim.obs_dim_name, elim.plate_dim_name
+                        "{} → {} k×k non-centered sufficient stats at data load",
+                        nc_mv.obs_dim_name, nc_mv.group_dim_name
                     ),
-                    spans: elim.rewrite.explain.spans.clone(),
+                    spans: nc_mv.rewrite.explain.spans.clone(),
                     predicted_cost: Some(0.0),
                 });
+                decisions.push(nc_mv.rewrite.explain.clone());
+                current = nc_mv.rewrite.post.clone();
+                nc_mv_eliminations.push(nc_mv);
             }
-            decisions.push(elim.rewrite.explain.clone());
-            current = elim.rewrite.post.clone();
-            eliminations.push(elim);
         }
-        while let Some(elim) = eliminate_multi_obs_block_diag_logquad(&current)? {
-            opts.admit(&elim.rewrite, &elim.certificate)?;
-            decisions.push(elim.rewrite.explain.clone());
-            current = elim.rewrite.post.clone();
-            multi_obs_eliminations.push(elim);
-        }
-        while let Some(mv) = eliminate_block_diag_mv(&current)? {
-            opts.admit(&mv.rewrite, &mv.certificate)?;
-            decisions.push(Decision {
-                pass: 2,
-                rule: RuleId::new("sufficient_stats"),
-                status: DecisionStatus::Fired,
-                reason: format!(
-                    "{} → {} k×k sufficient stats at data load",
-                    mv.obs_dim_name, mv.group_dim_name
-                ),
-                spans: mv.rewrite.explain.spans.clone(),
-                predicted_cost: Some(0.0),
-            });
-            decisions.push(mv.rewrite.explain.clone());
-            current = mv.rewrite.post.clone();
-            mv_eliminations.push(mv);
-        }
-        while let Some(nc_mv) = eliminate_non_centered_block_diag_mv(&current)? {
-            opts.admit(&nc_mv.rewrite, &nc_mv.certificate)?;
-            decisions.push(Decision {
-                pass: 2,
-                rule: RuleId::new("sufficient_stats"),
-                status: DecisionStatus::Fired,
-                reason: format!(
-                    "{} → {} k×k non-centered sufficient stats at data load",
-                    nc_mv.obs_dim_name, nc_mv.group_dim_name
-                ),
-                spans: nc_mv.rewrite.explain.spans.clone(),
-                predicted_cost: Some(0.0),
-            });
-            decisions.push(nc_mv.rewrite.explain.clone());
-            current = nc_mv.rewrite.post.clone();
-            nc_mv_eliminations.push(nc_mv);
-        }
-        if opts.enable_dense_gp {
+        if opts.is_pass_enabled(AblatablePass::DenseGp) {
             while let Some(gp) = eliminate_dense_gp(&current)? {
                 opts.admit(&gp.rewrite, &gp.certificate)?;
                 decisions.push(gp.rewrite.explain.clone());
@@ -833,7 +1101,7 @@ fn compile_with_passes(
             dense_gp_cert_declines = cert_declines;
             decisions.extend(decline_decisions);
         }
-        if opts.enable_kronecker_gp {
+        if opts.is_pass_enabled(AblatablePass::KroneckerGp) {
             let mut kgp_declines = Vec::new();
             while let Some(kgp) = eliminate_kronecker_gp(&current, &mut kgp_declines)? {
                 opts.admit(&kgp.rewrite, &kgp.certificate)?;
@@ -853,9 +1121,11 @@ fn compile_with_passes(
             }
             kronecker_gp_declines = kgp_declines;
         }
-        if opts.enable_dynamic_block {
+        if opts.is_pass_enabled(AblatablePass::DynamicBlock) {
+            let allow_markov = opts.is_pass_enabled(AblatablePass::Markov);
             let mut db_declines = Vec::new();
-            while let Some(db) = eliminate_dynamic_block_with_declines(&current, &mut db_declines)?
+            while let Some(db) =
+                eliminate_dynamic_block_with_options(&current, &mut db_declines, allow_markov)?
             {
                 opts.admit(&db.rewrite, &db.certificate)?;
                 decisions.push(db.rewrite.explain.clone());
@@ -864,17 +1134,19 @@ fn compile_with_passes(
             }
             decisions.extend(db_declines);
         }
-        while let Some(conj) = eliminate_non_gaussian_conjugate(&current)? {
-            opts.admit(&conj.rewrite, &conj.certificate)?;
-            decisions.push(conj.rewrite.explain.clone());
-            current = conj.rewrite.post.clone();
-            conjugate_eliminations.push(conj);
+        if opts.is_pass_enabled(AblatablePass::Conjugate) {
+            while let Some(conj) = eliminate_non_gaussian_conjugate(&current)? {
+                opts.admit(&conj.rewrite, &conj.certificate)?;
+                decisions.push(conj.rewrite.explain.clone());
+                current = conj.rewrite.post.clone();
+                conjugate_eliminations.push(conj);
+            }
         }
         decisions.extend(skipped_logquad_decisions(&current));
     }
 
-    // Pass 5: Non-centering chart — skipped for already-eliminated blocks,
-    // fired automatically on surviving hierarchical Gaussian funnels (RFC §4.3).
+    // Pass 5: Thin-QR, Helmert collapse, partial centering, and non-centering chart —
+    // skipped for already-eliminated blocks, fired automatically on surviving hierarchical funnels.
     if optimize >= 5 {
         for elim in &eliminations {
             decisions.push(Decision {
@@ -1115,7 +1387,7 @@ fn compile_with_passes(
                 );
             }
         }
-        if opts.enable_thin_qr
+        if opts.is_pass_enabled(AblatablePass::ThinQr)
             && let Some(bound_data) = data
         {
             let mut qr_done = nc_done.clone();
@@ -1135,13 +1407,13 @@ fn compile_with_passes(
                 thin_qr_rewrites.push(qr);
             }
         }
-        if opts.enable_helmert_collapse {
+        if opts.is_pass_enabled(AblatablePass::HelmertCollapse) {
             let mut hc_done = nc_done.clone();
             while let Some(hc) = helmert_collapse_one_with_options(
                 &current,
                 &hc_done,
                 &reserved_names,
-                if opts.enable_partial_centering {
+                if opts.is_pass_enabled(AblatablePass::PartialCenter) {
                     data
                 } else {
                     None
@@ -1158,7 +1430,7 @@ fn compile_with_passes(
                 helmert_collapses.push(hc);
             }
         }
-        if opts.enable_partial_centering
+        if opts.is_pass_enabled(AblatablePass::PartialCenter)
             && let Some(bound_data) = data
         {
             while let Some(pc) =
@@ -1170,7 +1442,7 @@ fn compile_with_passes(
                 current = pc.rewrite.post.clone();
                 partial_centerings.push(pc);
             }
-        } else {
+        } else if opts.is_pass_enabled(AblatablePass::NonCenter) {
             while let Some(nc) = non_center_one_with_reserved(&current, &nc_done, &reserved_names)?
             {
                 opts.admit(&nc.rewrite, &nc.certificate)?;
@@ -1240,6 +1512,7 @@ fn compile_with_passes(
         decisions,
         optimize,
         coordinates,
+        ablated_passes: opts.ablated,
     })
 }
 

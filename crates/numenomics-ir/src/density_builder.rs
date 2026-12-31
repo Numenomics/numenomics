@@ -185,6 +185,17 @@ impl NativeDensityBuilder {
         }
     }
 
+    /// Override IR optimization pass flags (e.g. from `--ablate-pass`).
+    pub fn set_opt_flags(&mut self, flags: crate::ProgramOptFlags) {
+        self.inner.set_opt_flags(flags);
+    }
+
+    /// Current IR optimization pass flags configured on this builder.
+    #[must_use]
+    pub const fn opt_flags(&self) -> crate::ProgramOptFlags {
+        self.inner.opt_flags()
+    }
+
     /// Memoize `expr` as a program node and return an [`Expr`] handle referencing it.
     ///
     /// # Errors
@@ -719,8 +730,9 @@ impl NativeDensityBuilder {
             ));
         }
         let n_cap = captured.len();
-        let (then_prog, then_out) = compile_subprogram(n_cap, then_outputs)?;
-        let (else_prog, else_out) = compile_subprogram(n_cap, else_outputs)?;
+        let opt_flags = self.opt_flags();
+        let (then_prog, then_out) = compile_subprogram(n_cap, then_outputs, opt_flags)?;
+        let (else_prog, else_out) = compile_subprogram(n_cap, else_outputs, opt_flags)?;
         let br = CondBranch {
             cmp: cmp.into(),
             n_captured: n_cap,
@@ -821,7 +833,7 @@ impl NativeDensityBuilder {
         for (_, _, je) in jacobian_exprs {
             all_exprs.push(je.clone());
         }
-        let (rhs, out_pos) = compile_subprogram(n_slots, &all_exprs)?;
+        let (rhs, out_pos) = compile_subprogram(n_slots, &all_exprs, self.opt_flags())?;
         let derivatives = out_pos[..n_states].to_vec();
         let jacobian: Vec<JacobianEntry> = jacobian_exprs
             .iter()
@@ -1063,8 +1075,13 @@ impl NativeDensityBuilder {
     }
 }
 
-fn compile_subprogram(n_slots: usize, outputs: &[Expr]) -> Result<(Program, Vec<u32>), String> {
+fn compile_subprogram(
+    n_slots: usize,
+    outputs: &[Expr],
+    opt_flags: crate::ProgramOptFlags,
+) -> Result<(Program, Vec<u32>), String> {
     let mut pb = ProgramBuilder::new(n_slots, Vec::new());
+    pb.set_opt_flags(opt_flags);
     let mut roots = Vec::with_capacity(outputs.len());
     for e in outputs {
         roots.push(pb.expr(e)?);
@@ -1202,5 +1219,97 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn opt_flags_propagate_to_cond_branch_and_rk45_subprograms() {
+        use crate::ProgramOptFlags;
+        use crate::compiled_density::DensityScratch;
+
+        let flags_on = ProgramOptFlags::default();
+        let flags_off = ProgramOptFlags {
+            hoist_inv_div: false,
+            ..ProgramOptFlags::default()
+        };
+
+        // 1. Direct `compile_subprogram` propagation check.
+        let sub_expr = [Expr::slot(0) / Expr::c(3.0)];
+        let (sub_on, _) = compile_subprogram(1, &sub_expr, flags_on).expect("sub on");
+        let (sub_off, _) = compile_subprogram(1, &sub_expr, flags_off).expect("sub off");
+        assert!(sub_on.hoist_inv_div);
+        assert!(!sub_off.hoist_inv_div);
+        assert!(!sub_on.exact_eq(&sub_off));
+
+        // 2. `NativeDensityBuilder::cond_branch` propagates `opt_flags` to `then_prog`/`else_prog`.
+        let build_branch = |flags: ProgramOptFlags| {
+            let mut b = NativeDensityBuilder::over_reals(2);
+            b.set_opt_flags(flags);
+            let out = b
+                .cond_branch(
+                    BranchCmp::Gt,
+                    Expr::slot(0),
+                    Expr::c(0.0),
+                    &[Expr::slot(0), Expr::slot(1)],
+                    &[Expr::slot(0) / Expr::c(3.0)],
+                    &[Expr::slot(1) / Expr::c(5.0)],
+                )
+                .expect("cond_branch");
+            b.add_log_density(&(-out[0].clone().square()))
+                .expect("add lp");
+            b.finish().expect("finish branch")
+        };
+        let br_on = build_branch(flags_on);
+        let br_off = build_branch(flags_off);
+        assert_ne!(
+            br_on.structural_fingerprint(),
+            br_off.structural_fingerprint(),
+            "cond_branch must propagate hoist_inv_div=false into branch subprograms"
+        );
+        let mut sc = DensityScratch::default();
+        let (v_on, v_off) = (
+            br_on.log_density(&[1.5, -0.7], &mut sc),
+            br_off.log_density(&[1.5, -0.7], &mut sc),
+        );
+        assert!((v_on - v_off).abs() < 1e-13);
+
+        // 3. `NativeDensityBuilder::rk45` propagates `opt_flags` to the ODE RHS subprogram.
+        let build_rk45 = |flags: ProgramOptFlags| {
+            let mut b = NativeDensityBuilder::over_reals(2);
+            b.set_opt_flags(flags);
+            // Slots in RHS: 0 = t, 1 = z0, 2 = theta0. dy/dt = -(theta0 * y) / 3.0.
+            let rhs = [-(Expr::slot(2) * Expr::slot(1)) / Expr::c(3.0)];
+            let jac = [
+                (0, 0, -Expr::slot(2) / Expr::c(3.0)),
+                (0, 1, -Expr::slot(1) / Expr::c(3.0)),
+            ];
+            let sol = b
+                .rk45(
+                    0.0,
+                    vec![0.5, 1.0],
+                    1e-8,
+                    1e-10,
+                    1000,
+                    &[Expr::slot(0)],
+                    &[Expr::slot(1)],
+                    &rhs,
+                    &jac,
+                )
+                .expect("rk45");
+            b.add_log_density(&(-sol[1].clone().square()))
+                .expect("add lp");
+            b.finish().expect("finish rk45")
+        };
+        let ode_on = build_rk45(flags_on);
+        let ode_off = build_rk45(flags_off);
+        assert_ne!(
+            ode_on.structural_fingerprint(),
+            ode_off.structural_fingerprint(),
+            "rk45 must propagate hoist_inv_div=false into its RHS subprogram"
+        );
+        let (vo_on, vo_off) = (
+            ode_on.log_density(&[1.0, 0.4], &mut sc),
+            ode_off.log_density(&[1.0, 0.4], &mut sc),
+        );
+        assert!((vo_on - vo_off).abs() < 1e-12);
     }
 }

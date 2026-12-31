@@ -39,7 +39,9 @@ struct Column {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SparseRows {
     n_in: usize,
-    c: Vec<f64>,
+    n_out: usize,
+    /// Constant offset per row (`None` when all entries are `+0.0`).
+    c: Option<Vec<f64>>,
     /// Columns with coefficients or a single atom per stretch.
     columns: Vec<Column>,
     /// Columns that read an atom per row with coefficient one.
@@ -52,16 +54,22 @@ impl SparseRows {
     ///
     /// # Panics
     /// Panics if a column does not have one entry per row or reads past `n_in`.
-    #[allow(clippy::float_cmp)] // Only coefficients of exactly one are left out.
+    #[allow(clippy::float_cmp)] // Only coefficients of exactly one / zero offsets are elided.
     pub(crate) fn new(n_in: usize, c: Vec<f64>, columns: Vec<(Vec<u32>, Vec<f64>)>) -> Self {
+        let n_out = c.len();
+        let c = c
+            .iter()
+            .any(|&v| v.to_bits() != 0.0_f64.to_bits())
+            .then_some(c);
         let mut out = Self {
             n_in,
+            n_out,
             c,
             columns: Vec::new(),
             plain: Vec::new(),
         };
         for (atoms, coefs) in columns {
-            let n = out.c.len();
+            let n = out.n_out;
             assert!(atoms.len() == n && coefs.len() == n, "ragged column");
             assert!(
                 atoms.iter().all(|&a| (a as usize) < n_in),
@@ -78,9 +86,7 @@ impl SparseRows {
             let atoms = match stretches[..] {
                 [] => continue,
                 [(a, _)] => Atoms::One(a as usize),
-                _ if stretches.len() * MIN_STRETCH <= n && coefs.is_none() => {
-                    Atoms::Stretches(stretches)
-                }
+                _ if stretches.len() * MIN_STRETCH <= n => Atoms::Stretches(stretches),
                 _ if coefs.is_none() => {
                     out.plain.push(atoms);
                     continue;
@@ -89,6 +95,16 @@ impl SparseRows {
             };
             out.columns.push(Column { atoms, coefs });
         }
+        // Order columns canonically so unit `One` / `Stretches` lead when `c` is zero,
+        // enabling a single-pass initializing write instead of zero-fill + read-modify-write.
+        out.columns
+            .sort_by_key(|col| match (&col.atoms, &col.coefs) {
+                (Atoms::One(_), None) => 0_u8,
+                (Atoms::Stretches(_), None) => 1,
+                (Atoms::One(_), Some(_)) => 2,
+                (Atoms::Stretches(_), Some(_)) => 3,
+                (Atoms::Each(_), _) => 4,
+            });
         out
     }
 
@@ -97,7 +113,7 @@ impl SparseRows {
     }
 
     pub(crate) const fn n_out(&self) -> usize {
-        self.c.len()
+        self.n_out
     }
 
     /// Mix all immutable structural content of [`SparseRows`] into `h`.
@@ -105,14 +121,22 @@ impl SparseRows {
         use crate::program::fnv_mix_u64;
         let Self {
             n_in,
+            n_out,
             c,
             columns,
             plain,
         } = self;
         fnv_mix_u64(h, *n_in as u64);
-        fnv_mix_u64(h, c.len() as u64);
-        for &v in c {
-            fnv_mix_u64(h, v.to_bits());
+        fnv_mix_u64(h, *n_out as u64);
+        match c {
+            None => fnv_mix_u64(h, 0),
+            Some(cs) => {
+                fnv_mix_u64(h, 1);
+                fnv_mix_u64(h, cs.len() as u64);
+                for &v in cs {
+                    fnv_mix_u64(h, v.to_bits());
+                }
+            }
         }
         fnv_mix_u64(h, columns.len() as u64);
         for col in columns {
@@ -163,40 +187,111 @@ impl SparseRows {
         let n = self.n_out() as f64;
         let column = |c: &Column| match &c.atoms {
             Atoms::One(_) => cycles::START + cycles::VECTOR * n,
-            Atoms::Stretches(s) => cycles::START * s.len() as f64 + cycles::VECTOR * n,
+            Atoms::Stretches(s) => {
+                let per_row = if c.coefs.is_some() {
+                    1.5 * cycles::VECTOR
+                } else {
+                    cycles::VECTOR
+                };
+                cycles::START * s.len() as f64 + per_row * n
+            }
             Atoms::Each(_) => cycles::START + (cycles::VECTOR + cycles::INDEXED) * n,
         };
+        let init_cost = if self.c.is_some() || self.columns.is_empty() {
+            cycles::VECTOR * n
+        } else {
+            0.0
+        };
         cycles::START
-            + cycles::VECTOR * n
+            + init_cost
             + self.columns.iter().map(column).sum::<f64>()
             + cycles::INDEXED * n * self.plain.len() as f64
     }
 
     pub(crate) fn forward(&self, x: &[f64], out: &mut [f64]) {
-        out.copy_from_slice(&self.c);
-        self.add_linear(x, out);
+        if let Some(c) = &self.c {
+            out.copy_from_slice(c);
+            self.add_linear_from(x, out, 0);
+        } else {
+            self.forward_linear(x, out);
+        }
     }
 
     /// Linear part of [`Self::forward`] (omitting constant offset `self.c`), used for tangent HVP.
     pub(crate) fn forward_linear(&self, dx: &[f64], d_out: &mut [f64]) {
+        let dx = &dx[..self.n_in];
+        if let Some(first) = self.columns.first() {
+            match (&first.atoms, &first.coefs) {
+                (Atoms::One(a), None) => {
+                    d_out.fill(dx[*a]);
+                    self.add_linear_from(dx, d_out, 1);
+                    return;
+                }
+                (Atoms::One(a), Some(k)) => {
+                    let v = dx[*a];
+                    for (o, &ki) in d_out.iter_mut().zip(k) {
+                        *o = ki * v;
+                    }
+                    self.add_linear_from(dx, d_out, 1);
+                    return;
+                }
+                (Atoms::Stretches(s), None) => {
+                    let mut start = 0;
+                    for &(a, end) in s {
+                        let end_u = end as usize;
+                        d_out[start..end_u].fill(dx[a as usize]);
+                        start = end_u;
+                    }
+                    self.add_linear_from(dx, d_out, 1);
+                    return;
+                }
+                (Atoms::Stretches(s), Some(k)) => {
+                    let mut start = 0;
+                    for &(a, end) in s {
+                        let v = dx[a as usize];
+                        let end_u = end as usize;
+                        for (o, &ki) in d_out[start..end_u].iter_mut().zip(&k[start..end_u]) {
+                            *o = ki * v;
+                        }
+                        start = end_u;
+                    }
+                    self.add_linear_from(dx, d_out, 1);
+                    return;
+                }
+                (Atoms::Each(_), _) => {}
+            }
+        }
         d_out.fill(0.0);
-        self.add_linear(dx, d_out);
+        self.add_linear_from(dx, d_out, 0);
     }
 
-    fn add_linear(&self, x: &[f64], out: &mut [f64]) {
+    fn add_linear_from(&self, x: &[f64], out: &mut [f64], start_col: usize) {
         let x = &x[..self.n_in];
-        for column in &self.columns {
+        for column in &self.columns[start_col..] {
             match (&column.atoms, &column.coefs) {
                 (Atoms::One(a), Some(k)) => {
                     vmath::add_product(out, k, Operand::Same(x[*a]));
                 }
                 (Atoms::One(a), None) => out.iter_mut().for_each(|o| *o += x[*a]),
-                (Atoms::Stretches(s), _) => {
+                (Atoms::Stretches(s), None) => {
                     let mut start = 0;
                     for &(a, end) in s {
                         let v = x[a as usize];
                         out[start..end as usize].iter_mut().for_each(|o| *o += v);
                         start = end as usize;
+                    }
+                }
+                (Atoms::Stretches(s), Some(k)) => {
+                    let mut start = 0;
+                    for &(a, end) in s {
+                        let v = x[a as usize];
+                        let end_u = end as usize;
+                        vmath::add_product(
+                            &mut out[start..end_u],
+                            &k[start..end_u],
+                            Operand::Same(v),
+                        );
+                        start = end_u;
                     }
                 }
                 (Atoms::Each(atoms), k) => {
@@ -230,12 +325,16 @@ impl SparseRows {
                     let k = k.as_deref().map_or(Operand::Same(1.0), Operand::Slice);
                     g_in[*a] += vmath::sum_product(g, k);
                 }
-                (Atoms::Stretches(s), _) => {
+                (Atoms::Stretches(s), k) => {
                     let mut start = 0;
                     for &(a, end) in s {
-                        let part = &g[start..end as usize];
-                        g_in[a as usize] += vmath::sum_product(part, Operand::Same(1.0));
-                        start = end as usize;
+                        let end_u = end as usize;
+                        let part = &g[start..end_u];
+                        let weight = k
+                            .as_deref()
+                            .map_or(Operand::Same(1.0), |ks| Operand::Slice(&ks[start..end_u]));
+                        g_in[a as usize] += vmath::sum_product(part, weight);
+                        start = end_u;
                     }
                 }
                 (Atoms::Each(atoms), k) => {
@@ -455,5 +554,88 @@ mod tests {
         assert!(g_in[0].is_finite());
         assert!(g_in[2].is_finite());
         assert!(g_in[3].is_finite());
+    }
+
+    #[test]
+    fn weighted_stretches_and_zero_offset_init_match_reference_across_sizes() {
+        for &(n, n_in) in &[(2, 2), (3, 3), (4, 4), (64, 8), (1000, 32)] {
+            for zero_c in [true, false] {
+                let c: Vec<f64> = if zero_c {
+                    vec![0.0; n]
+                } else {
+                    (0..n).map(|i| -0.3 + 0.01 * (i as f64)).collect()
+                };
+                let col_unsorted: Vec<u32> = (0..n)
+                    .map(|i| u32::try_from((i * 37 + 13) % n_in).unwrap())
+                    .collect();
+                let col_w_atoms: Vec<u32> = (0..n)
+                    .map(|i| u32::try_from(((i * n_in) / n.max(1)).min(n_in - 1)).unwrap())
+                    .collect();
+                let col_w_coefs: Vec<f64> =
+                    (0..n).map(|i| -1.2 + 0.07 * ((i % 23) as f64)).collect();
+                let cols = vec![
+                    (col_unsorted.clone(), vec![1.0; n]),
+                    (col_w_atoms.clone(), col_w_coefs.clone()),
+                ];
+                let sr = SparseRows::new(n_in, c.clone(), cols.clone());
+                let x: Vec<f64> = (0..n_in).map(|i| ((i as f64) * 0.73).sin()).collect();
+                let g: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.41).cos()).collect();
+                let mut ref_out = c.clone();
+                let mut ref_gin = vec![0.0; n_in];
+                for (atoms, coefs) in &cols {
+                    for i in 0..n {
+                        ref_out[i] += coefs[i] * x[atoms[i] as usize];
+                        ref_gin[atoms[i] as usize] += coefs[i] * g[i];
+                    }
+                }
+                let mut out = vec![0.0; n];
+                sr.forward(&x, &mut out);
+                for i in 0..n {
+                    assert!(
+                        (out[i] - ref_out[i]).abs() < 1e-13 * ref_out[i].abs().max(1.0),
+                        "n={n} zero_c={zero_c} row {i}: {} vs {}",
+                        out[i],
+                        ref_out[i]
+                    );
+                }
+                let mut g_in = vec![0.0; n_in];
+                sr.vjp(&g, &mut g_in);
+                for j in 0..n_in {
+                    assert!(
+                        (g_in[j] - ref_gin[j]).abs() < 1e-12 * ref_gin[j].abs().max(1.0),
+                        "n={n} zero_c={zero_c} grad {j}: {} vs {}",
+                        g_in[j],
+                        ref_gin[j]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_rows_mix_fingerprint_covers_n_out_and_offset_option() {
+        let fp = |sr: &SparseRows| {
+            let mut h = 0xcbf2_9ce4_8422_2325_u64;
+            sr.mix_fingerprint(&mut h);
+            h
+        };
+        // Different `n_out` with zero offsets (`c: None`) and empty columns MUST produce distinct fingerprints.
+        let sr_empty_2 = SparseRows::new(4, vec![0.0; 2], Vec::new());
+        let sr_empty_3 = SparseRows::new(4, vec![0.0; 3], Vec::new());
+        assert_ne!(
+            fp(&sr_empty_2),
+            fp(&sr_empty_3),
+            "SparseRows::mix_fingerprint must hash n_out"
+        );
+
+        // `c: None` (+0.0 elided) vs `c: Some([-0.0, 0.0])` MUST produce distinct fingerprints.
+        let cols = vec![(vec![0_u32, 1_u32], vec![1.0, 1.0])];
+        let sr_none = SparseRows::new(4, vec![0.0, 0.0], cols.clone());
+        let sr_some = SparseRows::new(4, vec![-0.0, 0.0], cols);
+        assert_ne!(
+            fp(&sr_none),
+            fp(&sr_some),
+            "SparseRows::mix_fingerprint must encode Option tag for c"
+        );
     }
 }

@@ -47,7 +47,8 @@ use numenomics_lower::{
 };
 use numenomics_model::{DecisionStatus, FileId, Model, VarKind, check_model};
 use numenomics_passes::{
-    BoundData, CompileOptions, CompiledPlan, PlanCache, ReducedPosterior, compile_plan,
+    AblatablePass, AblatedPasses, BoundData, CompileOptions, CompiledPlan, PlanCache,
+    ReducedPosterior, compile_plan,
 };
 use numenomics_ref::DataEnv;
 use numenomics_stan_import::import_stan;
@@ -170,6 +171,8 @@ pub struct ExplainArgs {
     pub mermaid: bool,
     /// Emit a `plan_validator`-compatible `inference-plan/v3` JSON document without running MCMC.
     pub plan_json: bool,
+    /// Compiler passes disabled via repeatable `--ablate-pass <name>`.
+    pub ablated: AblatedPasses,
     /// Emit structured JSON output.
     pub json: bool,
 }
@@ -195,6 +198,8 @@ pub struct PlanArgs {
     pub kernel: Option<numenomics_cert::PlanSamplerKernel>,
     /// Output format (`plan`, `contract`, or `rewrite-pair`).
     pub format: PlanOutputFormat,
+    /// Compiler passes disabled via repeatable `--ablate-pass <name>`.
+    pub ablated: AblatedPasses,
     /// Emit structured JSON output (always JSON for `plan`; accepted for CLI symmetry).
     pub json: bool,
 }
@@ -222,6 +227,8 @@ pub struct SampleArgs {
     pub save_fit: Option<PathBuf>,
     /// Emit a `plan_validator`-compatible `inference-plan/v3` JSON document without running MCMC.
     pub plan_json: bool,
+    /// Compiler passes disabled via repeatable `--ablate-pass <name>`.
+    pub ablated: AblatedPasses,
     /// Emit structured JSON output.
     pub json: bool,
 }
@@ -1431,6 +1438,17 @@ pub(crate) fn explain_model_json(
     dim_sizes: &BTreeMap<String, usize>,
     optimize: u8,
 ) -> Result<(Arc<CompiledPlan>, String, Value), String> {
+    explain_model_json_with_ablated(plans, model, dim_sizes, optimize, AblatedPasses::EMPTY)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn explain_model_json_with_ablated(
+    plans: &mut PlanCache,
+    model: &Model,
+    dim_sizes: &BTreeMap<String, usize>,
+    optimize: u8,
+    ablated: AblatedPasses,
+) -> Result<(Arc<CompiledPlan>, String, Value), String> {
     let t0 = Instant::now();
     let plan = plans
         .get_or_compile(
@@ -1438,6 +1456,7 @@ pub(crate) fn explain_model_json(
             CompileOptions {
                 optimize,
                 certified: true,
+                ablated,
                 ..CompileOptions::default()
             },
         )
@@ -1512,7 +1531,7 @@ pub(crate) fn explain_model_json(
     }));
 
     let compile_us_u64 = u64::try_from(compile_us).unwrap_or(u64::MAX);
-    let doc = json!({
+    let mut doc = json!({
         "ok": true,
         "model": model.name,
         "optimize": optimize,
@@ -1527,6 +1546,14 @@ pub(crate) fn explain_model_json(
         "mv_eliminations": mv_eliminations,
         "decisions": decisions,
     });
+    if !plan.ablated_passes.is_empty()
+        && let Some(obj) = doc.as_object_mut()
+    {
+        obj.insert(
+            "ablated_passes".to_owned(),
+            json!(plan.ablated_passes.names()),
+        );
+    }
     Ok((plan, explain_text, doc))
 }
 
@@ -1632,6 +1659,7 @@ fn cmd_explain(args: &ExplainArgs) -> Result<String, String> {
             bound.as_ref(),
             PlanEmitOptions {
                 optimize: args.optimize,
+                ablated: args.ablated,
                 ..PlanEmitOptions::default()
             },
         )?;
@@ -1644,8 +1672,13 @@ fn cmd_explain(args: &ExplainArgs) -> Result<String, String> {
         BTreeMap::new()
     };
 
-    let (plan, explain_text, doc) =
-        explain_model_json(&mut PlanCache::new(), &model, &dim_sizes, args.optimize)?;
+    let (plan, explain_text, doc) = explain_model_json_with_ablated(
+        &mut PlanCache::new(),
+        &model,
+        &dim_sizes,
+        args.optimize,
+        args.ablated,
+    )?;
     if args.json {
         return serde_json::to_string_pretty(&doc)
             .map_err(|e| format!("JSON serialization failed: {e}"));
@@ -1675,6 +1708,7 @@ fn cmd_plan(args: &PlanArgs) -> Result<String, String> {
         mode: args.mode,
         output_contract: args.output_contract,
         kernel: args.kernel,
+        ablated: args.ablated,
     };
     match args.format {
         PlanOutputFormat::Plan => {
@@ -1724,8 +1758,37 @@ pub(crate) fn sample_model_json_with_fit_mode(
     ),
     String,
 > {
+    sample_model_json_with_fit_mode_and_options(
+        model,
+        num_source,
+        bound,
+        config,
+        mode,
+        CompileOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn sample_model_json_with_fit_mode_and_options(
+    model: &Model,
+    num_source: &str,
+    bound: &BoundData,
+    config: &SampleConfig,
+    mode: InferenceMode,
+    compile_opts: CompileOptions,
+) -> Result<
+    (
+        String,
+        numenomics_lower::SampleOutput,
+        u128,
+        Value,
+        NumFit,
+        EngineMeta,
+    ),
+    String,
+> {
     let t0 = Instant::now();
-    let plan = compile_plan(model, CompileOptions::default()).map_err(|e| e.to_string())?;
+    let plan = compile_plan(model, compile_opts).map_err(|e| e.to_string())?;
     let model_hash_hex = plan.model_hash.to_hex();
     let orig_dim =
         try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
@@ -1853,6 +1916,7 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
                 mode: args.mode,
                 output_contract: OutputContract::IndependentBatch,
                 kernel: None,
+                ablated: args.ablated,
             },
         )?;
         return serde_json::to_string_pretty(&plan_doc)
@@ -1874,7 +1938,14 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
     };
 
     let (model_hash_hex, output, compile_us, mut doc, num_fit, meta) =
-        sample_model_json_with_fit_mode(&model, &raw_src, &bound, &config, args.mode)?;
+        sample_model_json_with_fit_mode_and_options(
+            &model,
+            &raw_src,
+            &bound,
+            &config,
+            args.mode,
+            CompileOptions::default().with_ablated_passes(args.ablated),
+        )?;
     let num_fit = num_fit.with_tabular_encodings(loaded.group_encodings, loaded.dim_encodings);
     if !num_fit.group_encodings.is_empty()
         && let Some(obj) = doc.as_object_mut()
@@ -3011,6 +3082,7 @@ fn parse_bench(args: &[String]) -> Result<BenchArgs, String> {
     let mut iters = bench::DEFAULT_BENCH_ITERS;
     let mut card = true;
     let mut svg: Option<PathBuf> = None;
+    let mut ablated = AblatedPasses::EMPTY;
     let mut json = false;
     let mut idx = 0;
 
@@ -3034,6 +3106,8 @@ fn parse_bench(args: &[String]) -> Result<BenchArgs, String> {
             iters = parsed;
         } else if let Some(val) = consume_flag_value(args, &mut idx, "--svg")? {
             svg = Some(PathBuf::from(val));
+        } else if let Some(val) = consume_flag_value(args, &mut idx, "--ablate-pass")? {
+            ablated.insert(AblatablePass::parse(val)?);
         } else if arg.starts_with('-') {
             return Err(format!("unknown flag `{arg}` for `bench`"));
         } else if file.is_none() {
@@ -3053,6 +3127,7 @@ fn parse_bench(args: &[String]) -> Result<BenchArgs, String> {
         iters,
         card,
         svg,
+        ablated,
         json,
     })
 }
@@ -3139,6 +3214,7 @@ fn parse_explain(args: &[String]) -> Result<ExplainArgs, String> {
     let mut optimize = 6u8;
     let mut mermaid = false;
     let mut plan_json = false;
+    let mut ablated = AblatedPasses::EMPTY;
     let mut json = false;
     let mut i = 0;
 
@@ -3165,6 +3241,8 @@ fn parse_explain(args: &[String]) -> Result<ExplainArgs, String> {
                 return Err(format!("`--optimize` must be in 0..=7, got {level}"));
             }
             optimize = level;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--ablate-pass")? {
+            ablated.insert(AblatablePass::parse(val)?);
         } else if arg.starts_with('-') {
             return Err(format!("unknown flag `{arg}` for `explain`"));
         } else if file.is_none() {
@@ -3184,6 +3262,7 @@ fn parse_explain(args: &[String]) -> Result<ExplainArgs, String> {
         optimize,
         mermaid,
         plan_json,
+        ablated,
         json,
     })
 }
@@ -3198,6 +3277,7 @@ fn parse_plan(args: &[String]) -> Result<PlanArgs, String> {
     let mut output_contract = OutputContract::IndependentBatch;
     let mut kernel: Option<numenomics_cert::PlanSamplerKernel> = None;
     let mut format = PlanOutputFormat::Plan;
+    let mut ablated = AblatedPasses::EMPTY;
     let mut json = true;
     let mut i = 0;
 
@@ -3239,6 +3319,8 @@ fn parse_plan(args: &[String]) -> Result<PlanArgs, String> {
             kernel = Some(plan_emit::parse_plan_kernel(val)?);
         } else if let Some(val) = consume_flag_value(args, &mut i, "--format")? {
             format = PlanOutputFormat::parse(val)?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--ablate-pass")? {
+            ablated.insert(AblatablePass::parse(val)?);
         } else if arg.starts_with('-') {
             return Err(format!("unknown flag `{arg}` for `plan`"));
         } else if file.is_none() {
@@ -3259,6 +3341,7 @@ fn parse_plan(args: &[String]) -> Result<PlanArgs, String> {
         output_contract,
         kernel,
         format,
+        ablated,
         json,
     })
 }
@@ -3274,6 +3357,7 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
     let mut seed: Option<u64> = None;
     let mut save_fit: Option<PathBuf> = None;
     let mut plan_json = false;
+    let mut ablated = AblatedPasses::EMPTY;
     let mut json = false;
     let mut i = 0;
 
@@ -3306,6 +3390,8 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
             );
         } else if let Some(val) = consume_flag_value(args, &mut i, "--save-fit")? {
             save_fit = Some(PathBuf::from(val));
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--ablate-pass")? {
+            ablated.insert(AblatablePass::parse(val)?);
         } else if arg.starts_with('-') {
             return Err(format!("unknown flag `{arg}` for `sample`"));
         } else if file.is_none() {
@@ -3333,6 +3419,7 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
         seed,
         save_fit,
         plan_json,
+        ablated,
         json,
     })
 }
@@ -4161,5 +4248,151 @@ model schools[School, Obs](school: index[School][Obs], y: real[Obs]) {
                 .expect_err("empty --out value")
                 .contains("must not be empty")
         );
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn ablate_pass_flag_parses_across_subcommands_rejects_unknown_and_disables_passes() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+
+        // 1. Repeatable parsing across explain, plan, bench, and sample.
+        let Command::Explain(ex) = parse_command(&s(&[
+            "explain",
+            "m.num",
+            "--ablate-pass",
+            "conjugate",
+            "--ablate-pass=hoist_inv_div",
+        ]))
+        .expect("parse explain") else {
+            panic!("expected Explain");
+        };
+        assert!(ex.ablated.contains(AblatablePass::Conjugate));
+        assert!(ex.ablated.contains(AblatablePass::HoistInvDiv));
+        assert!(!ex.ablated.contains(AblatablePass::SparseRows));
+
+        let Command::Plan(pl) = parse_command(&s(&[
+            "plan",
+            "m.num",
+            "--ablate-pass",
+            "markov",
+            "--ablate-pass",
+            "sparse_rows",
+        ]))
+        .expect("parse plan") else {
+            panic!("expected Plan");
+        };
+        assert!(pl.ablated.contains(AblatablePass::Markov));
+        assert!(pl.ablated.contains(AblatablePass::SparseRows));
+
+        let Command::Bench(bn) = parse_command(&s(&[
+            "bench",
+            "m.num",
+            "--data",
+            "d.json",
+            "--ablate-pass",
+            "dense_gp",
+        ]))
+        .expect("parse bench") else {
+            panic!("expected Bench");
+        };
+        assert!(bn.ablated.contains(AblatablePass::DenseGp));
+
+        let Command::Sample(sp) = parse_command(&s(&[
+            "sample",
+            "m.num",
+            "--data",
+            "d.json",
+            "--ablate-pass",
+            "non_center",
+            "--ablate-pass",
+            "affine_peel",
+        ]))
+        .expect("parse sample") else {
+            panic!("expected Sample");
+        };
+        assert!(sp.ablated.contains(AblatablePass::NonCenter));
+        assert!(sp.ablated.contains(AblatablePass::AffinePeel));
+
+        // 2. Unknown pass name produces a clear error listing valid names.
+        let err = parse_command(&s(&["explain", "m.num", "--ablate-pass", "bogus_pass"]))
+            .expect_err("unknown pass must fail");
+        assert!(err.contains("bogus_pass"), "err={err}");
+        assert!(err.contains("conjugate"), "err={err}");
+        assert!(err.contains("hoist_inv_div"), "err={err}");
+        assert!(err.contains("sparse_rows"), "err={err}");
+
+        // 3. `--help` lists valid `--ablate-pass` names on explain/plan/bench/sample.
+        for sub in ["explain", "plan", "bench", "sample"] {
+            let h = help::command(sub).expect("help");
+            assert!(
+                h.contains("--ablate-pass"),
+                "{sub} help missing --ablate-pass"
+            );
+            assert!(h.contains("hoist_inv_div"), "{sub} help missing pass list");
+        }
+
+        // 4. End-to-end `explain` & `plan` reflect `--ablate-pass` and suppress elimination.
+        let dir = std::env::temp_dir().join("numenomics_cli_ablate_pass_test");
+        let _ = fs::create_dir_all(&dir);
+        let num_path = dir.join("schools.num");
+        let data_path = dir.join("schools.json");
+        fs::write(
+            &num_path,
+            r"
+model schools[School](y: real[School]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(5)
+    plate g in School {
+        alpha[g] ~ normal(mu, tau)
+        observe y[g] ~ normal(alpha[g], 1)
+    }
+}
+",
+        )
+        .expect("write .num");
+        fs::write(&data_path, r#"{"School": 4, "y": [1.0, 2.0, -0.5, 0.5]}"#).expect("write .json");
+
+        let default_json = run_cli(&s(&[
+            "explain",
+            num_path.to_str().unwrap(),
+            "--data",
+            data_path.to_str().unwrap(),
+            "--json",
+        ]))
+        .expect("explain default");
+        let v_def: Value = serde_json::from_str(&default_json).expect("json");
+        assert_eq!(v_def["reduced_dim"], 2);
+
+        let ablated_json = run_cli(&s(&[
+            "explain",
+            num_path.to_str().unwrap(),
+            "--data",
+            data_path.to_str().unwrap(),
+            "--ablate-pass",
+            "logquad",
+            "--ablate-pass",
+            "non_center",
+            "--json",
+        ]))
+        .expect("explain ablated");
+        let v_abl: Value = serde_json::from_str(&ablated_json).expect("json");
+        assert_eq!(v_abl["reduced_dim"], 6);
+        assert_eq!(v_abl["ablated_passes"], json!(["logquad", "non_center"]));
+
+        let plan_abl = run_cli(&s(&[
+            "plan",
+            num_path.to_str().unwrap(),
+            "--data",
+            data_path.to_str().unwrap(),
+            "--ablate-pass",
+            "logquad",
+        ]))
+        .expect("plan ablated");
+        assert!(
+            plan_abl.contains("Ablated compiler passes (--ablate-pass): logquad"),
+            "plan output missing ablated pass note: {plan_abl}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
