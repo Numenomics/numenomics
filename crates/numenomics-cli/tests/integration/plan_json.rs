@@ -3,7 +3,8 @@
 
 use numenomics_cert::{
     CONTRACT_PROGRAM_V3_SCHEMA, ContractProgram, DeclarativeInferencePlan,
-    INFERENCE_PLAN_V3_SCHEMA, PINNED_PUDDING_COMMIT, PlanNode, PlanNormTag, RewritePlanPair,
+    INFERENCE_PLAN_V3_SCHEMA, PINNED_PUDDING_COMMIT, PlanNode, PlanNormTag, PlanSamplerKernel,
+    RewritePlanPair,
 };
 use numenomics_cli::run_cli;
 use numenomics_lower::{parse_bound_data_value, try_count_reduced_coords};
@@ -288,7 +289,11 @@ model simple_static {
     assert!(matches!(nuts_plan.nodes[0], PlanNode::Target { .. }));
     assert!(matches!(
         nuts_plan.nodes[1],
-        PlanNode::Sample { n_chains: 2, .. }
+        PlanNode::Sample {
+            n_chains: 2,
+            kernel: PlanSamplerKernel::Hmc,
+            ..
+        }
     ));
     assert!(
         !nuts_plan.nodes.iter().any(|n| matches!(
@@ -299,6 +304,47 @@ model simple_static {
                 | PlanNode::BasinEvidence { .. }
         )),
         "nuts plan must not invent Cascade transports or evidence nodes"
+    );
+
+    // Regression for Astra R2 P1 #2: Cascade skips multi-basin exploration above MAX_EXPLORED_DIM (80),
+    // so a 100-D continuous target must NOT emit BasinEvidence.
+    let hi_dim_path = dir.write(
+        "hi_dim_100.num",
+        r"
+model hi_dim_100[D] {
+    x: real[D] ~ normal(0.0, 1.0)
+}
+",
+    );
+    let hi_dim_data = dir.write("hi_dim_100.json", r#"{"D": 100}"#);
+    let hi_dim_out = run_cli(&s(&[
+        "plan",
+        hi_dim_path.to_str().expect("utf8"),
+        "--data",
+        hi_dim_data.to_str().expect("utf8"),
+        "--engine",
+        "cascade",
+    ]))
+    .expect("plan --engine cascade on 100-D model");
+    let hi_dim_plan: DeclarativeInferencePlan =
+        serde_json::from_str(&hi_dim_out).expect("deserialize 100-D plan");
+    assert_eq!(hi_dim_plan.schedule.reduced_dim, 100);
+    assert!(matches!(
+        hi_dim_plan
+            .nodes
+            .iter()
+            .find(|n| matches!(n, PlanNode::Sample { .. })),
+        Some(PlanNode::Sample {
+            kernel: PlanSamplerKernel::AdaptiveWalnuts,
+            ..
+        })
+    ));
+    assert!(
+        !hi_dim_plan
+            .nodes
+            .iter()
+            .any(|n| matches!(n, PlanNode::BasinEvidence { .. })),
+        "Cascade skips basin exploration for dim > MAX_EXPLORED_DIM (80), so 100-D must not emit BasinEvidence"
     );
 }
 

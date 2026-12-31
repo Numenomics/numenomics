@@ -357,11 +357,24 @@ impl CascadeConfig {
         matches!(self.output_contract, OutputContract::IntegralEstimate)
     }
 
+    /// Shared production eligibility predicate for multi-basin exploration (`BasinEvidence`):
+    /// continuous, uneliminated targets within [`basin_explorers::MAX_EXPLORED_DIM`] (80).
+    #[inline]
+    #[must_use]
+    pub const fn basin_exploration_eligible(dim: usize) -> bool {
+        dim > 0 && dim <= basin_explorers::MAX_EXPLORED_DIM
+    }
+
     /// Returns `true` iff Cascade's multi-basin explorer runs `BasinEvidence` on this target.
     #[inline]
     #[must_use]
-    pub const fn schedules_basin_evidence(&self, eliminated: bool, has_discrete: bool) -> bool {
-        !eliminated && !has_discrete
+    pub const fn schedules_basin_evidence(
+        &self,
+        dim: usize,
+        eliminated: bool,
+        has_discrete: bool,
+    ) -> bool {
+        !eliminated && !has_discrete && Self::basin_exploration_eligible(dim)
     }
 }
 

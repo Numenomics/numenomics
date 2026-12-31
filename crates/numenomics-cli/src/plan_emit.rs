@@ -671,7 +671,11 @@ fn analyze_compiled_plan(
             (
                 transport,
                 cascade_cfg.schedules_bridge_log_z(),
-                cascade_cfg.schedules_basin_evidence(eliminated, has_uneliminated_discrete),
+                cascade_cfg.schedules_basin_evidence(
+                    reduced_dim,
+                    eliminated,
+                    has_uneliminated_discrete,
+                ),
             )
         }
         InferenceMode::Nuts => (None, false, false),
@@ -680,7 +684,13 @@ fn analyze_compiled_plan(
         }
     };
 
-    let kernel = opts.kernel.unwrap_or(PlanSamplerKernel::AdaptiveWalnuts);
+    let kernel = opts.kernel.unwrap_or(match opts.mode {
+        InferenceMode::Cascade => PlanSamplerKernel::AdaptiveWalnuts,
+        InferenceMode::Nuts => PlanSamplerKernel::Hmc,
+        InferenceMode::Optimize | InferenceMode::Laplace | InferenceMode::Pathfinder => {
+            unreachable!("validated in validate_emit_options")
+        }
+    });
 
     Ok(AnalyzedPlan {
         compiled,
