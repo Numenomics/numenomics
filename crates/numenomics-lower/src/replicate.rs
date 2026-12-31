@@ -338,12 +338,19 @@ impl ReplicatedModel {
         observed: &BoundData,
         y_rep: &BTreeMap<String, Vec<f64>>,
     ) -> Result<BoundData, String> {
+        let continuation_lens = self.resolve_continuation_lens(observed)?;
         let mut out = observed.clone();
         for dim in &self.dims {
             let len = dim_len(&dim.source, observed)?;
-            let source: Vec<usize> = (0..2 * len).map(|i| i % len).collect();
+            let doubled = len.checked_mul(2).ok_or_else(|| {
+                format!(
+                    "Posterior SBC doubled dim overflow for `{}`",
+                    dim.source.name
+                )
+            })?;
+            let source: Vec<usize> = (0..doubled).map(|i| i % len).collect();
             out = out
-                .with_dim(dim.name.clone(), 2 * len)
+                .with_dim(dim.name.clone(), doubled)
                 .with_indices(dim.index_name.clone(), &source);
         }
         for var in &self.data {
@@ -419,23 +426,37 @@ impl ReplicatedModel {
                 }
             }
         }
-        for cont in &self.seq_continued {
-            let prefix_len = dim_len(&cont.source, observed)?;
-            let horizon = cont.horizon.unwrap_or(prefix_len);
-            let extended = prefix_len + horizon;
+        for (cont, &(_, _, _, extended)) in self.seq_continued.iter().zip(&continuation_lens) {
             out = out.with_dim(cont.source.name.clone(), extended);
             for target in &cont.local_targets {
                 let vals = y_rep
                     .get(&target.name)
                     .ok_or_else(|| format!("missing continuation data `{}`", target.name))?;
                 if matches!(target.ty.dtype, Dtype::Int | Dtype::Index(_) | Dtype::Bool) {
+                    let mut ints = Vec::new();
+                    ints.try_reserve_exact(vals.len()).map_err(|_| {
+                        format!(
+                            "Posterior SBC continuation allocation failed for `{}` ({} elements)",
+                            target.name,
+                            vals.len()
+                        )
+                    })?;
                     #[allow(clippy::cast_possible_truncation)]
-                    let ints: Vec<i64> = vals.iter().map(|x| x.round() as i64).collect();
+                    ints.extend(vals.iter().map(|x| x.round() as i64));
                     out.reals.remove(&target.name);
                     out.ints.insert(target.name.clone(), ints);
                 } else {
+                    let mut reals = Vec::new();
+                    reals.try_reserve_exact(vals.len()).map_err(|_| {
+                        format!(
+                            "Posterior SBC continuation allocation failed for `{}` ({} elements)",
+                            target.name,
+                            vals.len()
+                        )
+                    })?;
+                    reals.extend_from_slice(vals);
                     out.ints.remove(&target.name);
-                    out.reals.insert(target.name.clone(), vals.clone());
+                    out.reals.insert(target.name.clone(), reals);
                 }
             }
         }
@@ -448,6 +469,7 @@ impl ReplicatedModel {
     /// same dimension knowledge as the baseline model.
     #[allow(clippy::cast_precision_loss)]
     pub(crate) fn bind_template(&self, observed: &BoundData) -> Result<BoundData, String> {
+        let continuation_lens = self.resolve_continuation_lens(observed)?;
         let mut y_rep: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         let read_as_f64 = |name: &str, dtype: &Dtype| -> Result<Vec<f64>, String> {
             if matches!(dtype, Dtype::Int | Dtype::Index(_) | Dtype::Bool) {
@@ -478,13 +500,46 @@ impl ReplicatedModel {
                 }
             }
         }
-        for cont in &self.seq_continued {
-            let prefix_len = dim_len(&cont.source, observed)?;
-            let horizon = cont.horizon.unwrap_or(prefix_len);
+        for (cont, &(_, _, prefix_len, extended)) in
+            self.seq_continued.iter().zip(&continuation_lens)
+        {
+            let horizon = extended.checked_sub(prefix_len).ok_or_else(|| {
+                format!(
+                    "Posterior SBC continuation length underflow for `{}`",
+                    cont.source.name
+                )
+            })?;
             for target in &cont.local_targets {
                 let mut vals = read_as_f64(&target.name, &target.ty.dtype)?;
                 if prefix_len > 0 && horizon > 0 && !vals.is_empty() {
                     let step_len = (vals.len() / prefix_len).max(1);
+                    let extra_elems = horizon.checked_mul(step_len).ok_or_else(|| {
+                        format!(
+                            "Posterior SBC continuation element count overflow for `{}`",
+                            target.name
+                        )
+                    })?;
+                    let total_elems = vals.len().checked_add(extra_elems).ok_or_else(|| {
+                        format!(
+                            "Posterior SBC continuation total element count overflow for `{}`",
+                            target.name
+                        )
+                    })?;
+                    if total_elems
+                        .checked_mul(std::mem::size_of::<f64>())
+                        .is_none_or(|bytes| isize::try_from(bytes).is_err())
+                    {
+                        return Err(format!(
+                            "Posterior SBC continuation buffer size overflow for `{}`",
+                            target.name
+                        ));
+                    }
+                    vals.try_reserve(extra_elems).map_err(|_| {
+                        format!(
+                            "Posterior SBC continuation allocation failed for `{}` ({total_elems} elements)",
+                            target.name
+                        )
+                    })?;
                     let tail = vals[vals.len().saturating_sub(step_len)..].to_vec();
                     for _ in 0..horizon {
                         vals.extend_from_slice(&tail);
@@ -2502,5 +2557,46 @@ model circ[seq Time](y: real[Time]) {
         let circ_err = build_policy(circular_obs, Some(SeqSbcPolicy::IndependentSequence))
             .expect_err("must reject circular y[t]");
         assert!(circ_err.contains("non-causal"), "{circ_err}");
+    }
+
+    #[test]
+    fn continuation_bind_and_bind_template_reject_horizon_overflow_without_allocating() {
+        let src = r"
+model seq_ovf[seq Time](y: real[Time]) {
+    mu ~ normal(0, 1)
+    plate t in Time {
+        observe y[t] ~ normal(mu, 1)
+    }
+}
+";
+        let reg = numenomics_syntax::ModuleRegistry::new();
+        let model = numenomics_syntax::compile_source(src, &reg, Some("seq_ovf")).expect("compile");
+        let rep = ReplicatedModel::build_with_policy(
+            &model,
+            Some(SeqSbcPolicy::PrefixContinuation {
+                horizon: Some(usize::MAX),
+            }),
+        )
+        .expect("build replicated model");
+        let observed = BoundData::new()
+            .with_dim("Time", 3)
+            .with_reals("y", vec![0.5, 1.0, 1.5]);
+
+        let err_lens = rep
+            .resolve_continuation_lens(&observed)
+            .expect_err("resolve_continuation_lens must reject horizon=usize::MAX");
+        assert!(err_lens.contains("overflow"), "{err_lens}");
+
+        let err_tpl = rep
+            .bind_template(&observed)
+            .expect_err("bind_template must reject horizon=usize::MAX without allocating");
+        assert!(err_tpl.contains("overflow"), "{err_tpl}");
+
+        let mut y_rep = BTreeMap::new();
+        y_rep.insert("y".to_owned(), vec![0.5, 1.0, 1.5]);
+        let err_bind = rep
+            .bind(&observed, &y_rep)
+            .expect_err("bind must reject horizon=usize::MAX without overflowing");
+        assert!(err_bind.contains("overflow"), "{err_bind}");
     }
 }

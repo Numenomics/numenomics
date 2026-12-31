@@ -44,7 +44,7 @@ pub const JOINT_LOG_LIK_NAME: &str = "joint_log_lik";
 ///
 /// Bump it whenever a change to the simulation loop, tie-breaking, tracked quantities, or
 /// statistics alters the report for a fixed model, data, and configuration.
-pub const SBC_ABI_VERSION: u32 = 5;
+pub const SBC_ABI_VERSION: u32 = 6;
 
 /// Configuration for [`run_sbc`].
 #[derive(Debug, Clone)]
@@ -618,6 +618,7 @@ pub fn run_posterior_sbc(
         .map_err(|e| format!("Posterior SBC compile_plan failed: {e}"))?;
     let certificates_verified = verify_plan_certificates(&plan)?;
     let replicated = ReplicatedModel::build_with_policy(model, config.seq_policy)?;
+    let continuation_lens = replicated.resolve_continuation_lens(observed_data)?;
     let replicated_template = replicated
         .bind_template(observed_data)
         .map_err(|e| format!("Posterior SBC template bind of replicated model failed: {e}"))?;
@@ -626,7 +627,6 @@ pub fn run_posterior_sbc(
             |e| format!("Posterior SBC compile_plan of the replicated model failed: {e}"),
         )?;
     verify_plan_certificates(&replicated_plan)?;
-    let continuation_lens = replicated.resolve_continuation_lens(observed_data)?;
     let orig_dim = count_state_coords(
         &plan.pre_density.state_vars,
         &plan.model,

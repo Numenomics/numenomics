@@ -12,7 +12,7 @@ use std::sync::Arc;
 ///
 /// Bump it whenever a change to the pass stack alters the plan, or the reduced posterior bound from
 /// it, for an unchanged model and options.
-pub const COMPILER_ABI_VERSION: u32 = 12;
+pub const COMPILER_ABI_VERSION: u32 = 13;
 
 /// Default number of plans held by a [`PlanCache`].
 pub const DEFAULT_PLAN_CACHE_CAP: usize = 32;
@@ -227,8 +227,8 @@ mod tests {
     fn compiler_abi_version_bumped_and_plan_cache_keys_ablated_passes() {
         const {
             assert!(
-                COMPILER_ABI_VERSION >= 12,
-                "Wave 1C must bump COMPILER_ABI_VERSION to at least 12"
+                COMPILER_ABI_VERSION >= 13,
+                "Round 2 hostile gate must bump COMPILER_ABI_VERSION to at least 13"
             );
         }
         let src = r"

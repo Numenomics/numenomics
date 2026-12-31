@@ -3608,7 +3608,7 @@ impl FgLowerCtx<'_> {
                     }
                 }
                 if deps.is_empty() {
-                    return Ok(());
+                    return self.emit_opaque_deps(family.as_str(), &deps);
                 }
                 let arg_to_slot: Vec<usize> = deps.iter().copied().collect();
                 let args: Vec<Expr> = arg_to_slot.iter().map(|&s| Expr::slot(s)).collect();
@@ -8517,5 +8517,46 @@ model const_opaque_mass(y_const: real, y_obs: real) {
             mg.compile_density().is_err(),
             "ModelGraph::compile_density() MUST fail closed on parameter-independent opaque factor"
         );
+    }
+
+    #[test]
+    fn constant_mv_normal_and_mv_normal_chol_fail_compile_density_closed() {
+        // Constant `mv_normal` and `mv_normal_chol` observations contribute a non-zero constant
+        // log-density (`-0.5 * (2*ln(2*pi) + 1^2 + 2^2) ≈ -4.337877` nats) with empty parameter
+        // dependencies. Both MUST emit an `OpaqueLeaf` so `mg.compile_density()` fails closed
+        // instead of silently dropping constant mass under `ExactNorm`.
+        let reg = numenomics_syntax::ModuleRegistry::new();
+        for (name, dist_call) in [
+            ("const_mvn", "observe y ~ mv_normal(m0, S0)"),
+            ("const_mvn_chol", "observe y ~ mv_normal_chol(m0, S0)"),
+        ] {
+            let src = format!(
+                r"
+model {name}[D = 2](y: real[D], m0: real[D], S0: real[D, D]) {{
+    mu ~ normal(0, 2)
+    {dist_call}
+}}
+"
+            );
+            let model = numenomics_syntax::compile_source(&src, &reg, Some(name)).expect("compile");
+            let plan = crate::compile_plan(&model, crate::CompileOptions::default())
+                .expect("compile_plan");
+            let bound = BoundData::new()
+                .with_reals("y", vec![1.0, 2.0])
+                .with_reals("m0", vec![0.0, 0.0])
+                .with_reals("S0", vec![1.0, 0.0, 0.0, 1.0]);
+            let post = crate::ReducedPosterior::bind(plan, &bound).expect("bind");
+            let mg = post
+                .build_model_graph(&bound, "num")
+                .expect("build_model_graph");
+            assert!(
+                mg.graph.has_opaque(),
+                "{name}: constant multivariate normal factor MUST mark FactorGraph::has_opaque() = true"
+            );
+            assert!(
+                mg.compile_density().is_err(),
+                "{name}: ModelGraph::compile_density() MUST fail closed instead of dropping constant log-density mass"
+            );
+        }
     }
 }

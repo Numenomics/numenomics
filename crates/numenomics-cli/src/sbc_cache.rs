@@ -807,7 +807,7 @@ mod tests {
 
     #[test]
     fn previous_sbc_abi_version_entry_is_cache_miss() {
-        const { assert!(SBC_ABI_VERSION >= 5) };
+        const { assert!(SBC_ABI_VERSION >= 6) };
         let cache = TempCache::new("abi_bump");
         let (model, data) = (tiny_model(5), tiny_data());
         let run = SbcRun::Prior(tiny_config());
