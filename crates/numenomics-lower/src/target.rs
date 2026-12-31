@@ -5,10 +5,10 @@ use crate::effects::{
 };
 use numenomics_model::{
     Atom, DimId, DistFamily, DistModifier, Dtype, ExprId, ExprKind, Factor, FactorKind, FaultKind,
-    Model, Outcome, Support, VarDecl, project_broadcast_flat_index,
+    Model, Outcome, Support, VarDecl, expr_uses_plate_index, project_broadcast_flat_index,
 };
 use numenomics_ref::math::cholesky_lower;
-use numenomics_ref::tensor::{compute_strides, unflatten};
+use numenomics_ref::tensor::{Tensor, compute_strides, unflatten};
 
 /// Tolerance of the equality constraints, as in `numenomics-ref`.
 const CONSTRAINT_TOL: f64 = 1e-6;
@@ -243,7 +243,123 @@ pub(crate) fn distribution_inputs(factor: &Factor, args: &[ExprId]) -> Vec<ExprI
     inputs
 }
 
+enum PreparedBound {
+    Hoisted(Tensor),
+    Plated(ExprId),
+}
+
+impl PreparedBound {
+    fn prepare(env: &mut EffectEnv<'_>, expr: ExprId) -> Result<Self, Outcome> {
+        if expr_uses_plate_index(&env.model().exprs, expr) {
+            Ok(Self::Plated(expr))
+        } else {
+            Ok(Self::Hoisted(env.eval_expr(expr)?))
+        }
+    }
+
+    fn eval_at(
+        &self,
+        env: &mut EffectEnv<'_>,
+        var: &VarDecl,
+        coords: &[usize],
+    ) -> Result<f64, Outcome> {
+        match self {
+            Self::Hoisted(tensor) => project_bound_tensor(tensor, var, coords),
+            Self::Plated(expr) => {
+                let outer = std::mem::take(env.plate_indices_mut());
+                for (&dim, &coord) in var.ty.dims.iter().zip(coords) {
+                    // Plates come before the axes of the type itself.
+                    env.plate_indices_mut().entry(dim).or_insert(coord);
+                }
+                let res = env
+                    .eval_expr(*expr)
+                    .and_then(|tensor| project_bound_tensor(&tensor, var, coords));
+                *env.plate_indices_mut() = outer;
+                res
+            }
+        }
+    }
+}
+
+fn project_bound_tensor(tensor: &Tensor, var: &VarDecl, coords: &[usize]) -> Result<f64, Outcome> {
+    let value = if tensor.dims.is_empty() && tensor.data.len() == 1 {
+        tensor.data[0].as_f64(var.span)?
+    } else {
+        let idx = project_broadcast_flat_index(&tensor.dims, &tensor.shape, &var.ty.dims, coords)
+            .map_err(|message| Outcome::Fault {
+            site: var.span,
+            kind: FaultKind::DimensionMismatch,
+            message,
+        })?;
+        tensor.data[idx].as_f64(var.span)?
+    };
+    if value.is_nan() {
+        return Err(Outcome::Fault {
+            site: var.span,
+            kind: FaultKind::NaN,
+            message: format!("a bound of `{}` is NaN", var.name),
+        });
+    }
+    Ok(value)
+}
+
+enum PreparedSupportBounds {
+    Unbounded,
+    Lower(PreparedBound),
+    Upper(PreparedBound),
+    Interval(PreparedBound, PreparedBound),
+}
+
+impl PreparedSupportBounds {
+    fn prepare(env: &mut EffectEnv<'_>, support: &Support) -> Result<Self, Outcome> {
+        match *support {
+            Support::Lower(lo) => Ok(Self::Lower(PreparedBound::prepare(env, lo)?)),
+            Support::Upper(hi) => Ok(Self::Upper(PreparedBound::prepare(env, hi)?)),
+            Support::Interval(lo, hi) => Ok(Self::Interval(
+                PreparedBound::prepare(env, lo)?,
+                PreparedBound::prepare(env, hi)?,
+            )),
+            _ => Ok(Self::Unbounded),
+        }
+    }
+
+    fn eval_at(
+        &self,
+        env: &mut EffectEnv<'_>,
+        var: &VarDecl,
+        coords: &[usize],
+    ) -> Result<(f64, f64), Outcome> {
+        match self {
+            Self::Unbounded => Ok((f64::NEG_INFINITY, f64::INFINITY)),
+            Self::Lower(lo) => Ok((lo.eval_at(env, var, coords)?, f64::INFINITY)),
+            Self::Upper(hi) => Ok((f64::NEG_INFINITY, hi.eval_at(env, var, coords)?)),
+            Self::Interval(lo, hi) => {
+                Ok((lo.eval_at(env, var, coords)?, hi.eval_at(env, var, coords)?))
+            }
+        }
+    }
+}
+
+/// Bounds of elements `flats` of `var`, hoisting plate-independent bound expressions out of
+/// the per-element loop so vectorized bounds resolve in `O(N)` instead of `O(N²)`.
+pub(crate) fn element_bounds_many(
+    env: &mut EffectEnv<'_>,
+    var: &VarDecl,
+    flats: impl IntoIterator<Item = usize>,
+) -> Result<Vec<(f64, f64)>, Outcome> {
+    let shape = var_shape(&var.ty.dims, env.dim_sizes());
+    let strides = compute_strides(&shape);
+    let prepared = PreparedSupportBounds::prepare(env, &var.ty.support)?;
+    let mut out = Vec::new();
+    for flat in flats {
+        let coords = unflatten(flat, &strides, &shape);
+        out.push(prepared.eval_at(env, var, &coords)?);
+    }
+    Ok(out)
+}
+
 /// Bounds of element `flat` of `var`: `x[m]: interval(lo[m], hi[m])` has its own for every `m`.
+#[cfg(test)]
 pub(crate) fn element_bounds(
     env: &mut EffectEnv<'_>,
     var: &VarDecl,
@@ -251,42 +367,8 @@ pub(crate) fn element_bounds(
 ) -> Result<(f64, f64), Outcome> {
     let shape = var_shape(&var.ty.dims, env.dim_sizes());
     let coords = unflatten(flat, &compute_strides(&shape), &shape);
-    let outer = std::mem::take(env.plate_indices_mut());
-    for (&dim, &coord) in var.ty.dims.iter().zip(&coords) {
-        // Plates come before the axes of the type itself.
-        env.plate_indices_mut().entry(dim).or_insert(coord);
-    }
-    let mut bound = |expr: ExprId| {
-        let tensor = env.eval_expr(expr)?;
-        let value = if tensor.dims.is_empty() && tensor.data.len() == 1 {
-            tensor.data[0].as_f64(var.span)?
-        } else {
-            let idx =
-                project_broadcast_flat_index(&tensor.dims, &tensor.shape, &var.ty.dims, &coords)
-                    .map_err(|message| Outcome::Fault {
-                        site: var.span,
-                        kind: FaultKind::DimensionMismatch,
-                        message,
-                    })?;
-            tensor.data[idx].as_f64(var.span)?
-        };
-        if value.is_nan() {
-            return Err(Outcome::Fault {
-                site: var.span,
-                kind: FaultKind::NaN,
-                message: format!("a bound of `{}` is NaN", var.name),
-            });
-        }
-        Ok(value)
-    };
-    let bounds = match var.ty.support {
-        Support::Lower(lo) => bound(lo).map(|lo| (lo, f64::INFINITY)),
-        Support::Upper(hi) => bound(hi).map(|hi| (f64::NEG_INFINITY, hi)),
-        Support::Interval(lo, hi) => bound(lo).and_then(|lo| Ok((lo, bound(hi)?))),
-        _ => Ok((f64::NEG_INFINITY, f64::INFINITY)),
-    };
-    *env.plate_indices_mut() = outer;
-    bounds
+    let prepared = PreparedSupportBounds::prepare(env, &var.ty.support)?;
+    prepared.eval_at(env, var, &coords)
 }
 
 /// Checks a whole variable against its declared support.
@@ -315,8 +397,12 @@ pub(crate) fn check_support(
     }
     let bounds = var.ty.support.bound_exprs();
     if !bounds.is_empty() {
+        let shape = var_shape(&var.ty.dims, env.dim_sizes());
+        let strides = compute_strides(&shape);
+        let prepared = PreparedSupportBounds::prepare(env, &var.ty.support)?;
         for (flat, &v) in values.iter().enumerate() {
-            let limits = element_bounds(env, var, flat)?;
+            let coords = unflatten(flat, &strides, &shape);
+            let limits = prepared.eval_at(env, var, &coords)?;
             if limits.0 >= limits.1 || v <= limits.0 || v >= limits.1 {
                 return Err(Outcome::OutsideSupport);
             }
@@ -513,6 +599,76 @@ mod tests {
         assert_eq!(
             check_support(&mut env, &x_decl, &[2.0, 1.5, 4.0, 5.0]),
             Err(Outcome::OutsideSupport)
+        );
+    }
+
+    #[test]
+    fn check_support_and_element_bounds_many_hoist_large_vector_bounds() {
+        let mut m = Model::new("hoist_target", None, SourceSpan::SYNTHETIC);
+        let n_dim = m.add_dim(
+            "N",
+            Size::Dynamic("N".into()),
+            DimKind::Set,
+            SourceSpan::SYNTHETIC,
+        );
+        let lo_var = m.add_var(
+            "lo",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![n_dim],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            SourceSpan::SYNTHETIC,
+        );
+        let lo_expr = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(lo_var),
+                dims: vec![n_dim],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let x_id = m.add_var(
+            "x",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![n_dim],
+                support: Support::Lower(lo_expr),
+                stage: Stage::Param,
+            },
+            None,
+            SourceSpan::SYNTHETIC,
+        );
+        let x_decl = m.var(x_id).expect("x decl").clone();
+        let n = 2000usize;
+        let mut dim_sizes = BTreeMap::new();
+        dim_sizes.insert(n_dim, n);
+        #[allow(clippy::cast_precision_loss)]
+        let lo_vals: Vec<f64> = (0..n).map(|i| (i as f64) * 0.5).collect();
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            lo_var,
+            Tensor {
+                dims: vec![n_dim],
+                shape: vec![n],
+                data: lo_vals.iter().copied().map(Scalar::Real).collect(),
+            },
+        );
+        let mut env = EffectEnv::new(&m, dim_sizes, vars);
+
+        let ok_vals: Vec<f64> = lo_vals.iter().map(|&v| v + 1.0).collect();
+        assert!(check_support(&mut env, &x_decl, &ok_vals).is_ok());
+        let bounds = element_bounds_many(&mut env, &x_decl, [0, 999, 1999]).expect("many bounds");
+        assert_eq!(
+            bounds,
+            vec![
+                (0.0, f64::INFINITY),
+                (499.5, f64::INFINITY),
+                (999.5, f64::INFINITY)
+            ]
         );
     }
 }

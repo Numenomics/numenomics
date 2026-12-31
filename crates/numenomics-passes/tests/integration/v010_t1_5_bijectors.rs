@@ -905,6 +905,7 @@ model repeated_dim_param[K](target: real[K, K]) {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn compiled_positive_ordered_spd_chol_and_spd_reject_underflow_and_absorption() {
     // 1. PositiveOrdered: q = [0.0, -40.0] (FP absorption) and q = [-1000.0] (underflow)
     let po_src = r"
@@ -994,6 +995,108 @@ model spd_guard[D]() {
             .is_none(),
         "Spd 2x2 value_grad must reject FP absorption [20.0, 20.0, -40.0]"
     );
+
+    // 4. Opus R2 regression: near-singular rounded Σ = L Lᵀ that passes per-row
+    //    `Σ_ii - off_sq > 0` yet fails Cholesky PD factorization must be rejected across
+    //    `forward_transform`, compiled `value_grad`, AND `ModelGraph`, while preserving exact
+    //    AD gradients on ordinary PD points.
+    let q_r2_d2 = [
+        -0.476_061_473_293_768_7,
+        -1.909_090_164_533_801_6,
+        -17.655_113_749_241_092,
+    ];
+    let bound_d2 = BoundData::new().with_dim("D", 2);
+    assert!(
+        spd2.forward_transform(&q_r2_d2).is_err(),
+        "Spd D=2 forward_transform must reject indefinite rounded Σ"
+    );
+    assert!(
+        eval_spd2
+            .value_grad(&q_r2_d2, &mut g3)
+            .as_finite()
+            .is_none(),
+        "Spd D=2 compiled value_grad must reject indefinite rounded Σ"
+    );
+    let mg2 = spd2
+        .build_model_graph(&bound_d2, "spd_guard_d2")
+        .expect("ModelGraph D=2");
+    let cd_mg2 = numenomics_ir::CompiledDensity::compile(&mg2.graph).expect("compile mg D=2");
+    let mut sc2 = numenomics_ir::DensityScratch::default();
+    let mut g_mg2 = [0.0; 3];
+    let lp_mg2 = cd_mg2.log_density_grad(&q_r2_d2, &mut g_mg2, &mut sc2);
+    assert!(
+        !lp_mg2.is_finite(),
+        "Spd D=2 ModelGraph must reject indefinite rounded Σ, got {lp_mg2}"
+    );
+    // Verify exact AD gradient parity on an ordinary PD point for D=2
+    let q_ok_d2 = [0.25, -0.4, 0.15];
+    verify_grad_fd(&spd2, &q_ok_d2, "Spd D=2 PD guard AD");
+    let lp_post2 = eval_spd2
+        .value_grad(&q_ok_d2, &mut g3)
+        .as_finite()
+        .expect("finite D=2 PD");
+    let lp_mg2_ok = cd_mg2.log_density_grad(&q_ok_d2, &mut g_mg2, &mut sc2);
+    assert_close(lp_mg2_ok, lp_post2, 1e-12, "Spd D=2 ModelGraph lp parity");
+    for j in 0..3 {
+        assert_close(
+            g_mg2[j],
+            g3[j],
+            1e-12,
+            &format!("Spd D=2 ModelGraph grad[{j}] parity"),
+        );
+    }
+
+    let bound_d3 = BoundData::new().with_dim("D", 3);
+    let (_, spd3) = compile_and_bind(spd_src, &bound_d3);
+    let q_r2_d3 = [
+        -0.203_034_365_727_680_74,
+        -1.995_493_785_387_827_8,
+        -17.196_933_828_931_5,
+        -0.164_424_638_189_129_45,
+        -2.408_056_003_571_252,
+        0.381_830_793_870_156_6,
+    ];
+    assert!(
+        spd3.forward_transform(&q_r2_d3).is_err(),
+        "Spd D=3 forward_transform must reject indefinite rounded Σ"
+    );
+    let mut eval_spd3 = spd3.evaluator();
+    let mut g6 = [0.0; 6];
+    assert!(
+        eval_spd3
+            .value_grad(&q_r2_d3, &mut g6)
+            .as_finite()
+            .is_none(),
+        "Spd D=3 compiled value_grad must reject indefinite rounded Σ"
+    );
+    let mg3 = spd3
+        .build_model_graph(&bound_d3, "spd_guard_d3")
+        .expect("ModelGraph D=3");
+    let cd_mg3 = numenomics_ir::CompiledDensity::compile(&mg3.graph).expect("compile mg D=3");
+    let mut sc3 = numenomics_ir::DensityScratch::default();
+    let mut g_mg3 = [0.0; 6];
+    let lp_mg3 = cd_mg3.log_density_grad(&q_r2_d3, &mut g_mg3, &mut sc3);
+    assert!(
+        !lp_mg3.is_finite(),
+        "Spd D=3 ModelGraph must reject indefinite rounded Σ, got {lp_mg3}"
+    );
+    // Verify exact AD gradient parity on an ordinary PD point for D=3
+    let q_ok_d3 = [0.2, -0.35, 0.1, 0.45, -0.25, -0.15];
+    verify_grad_fd(&spd3, &q_ok_d3, "Spd D=3 PD guard AD");
+    let lp_post3 = eval_spd3
+        .value_grad(&q_ok_d3, &mut g6)
+        .as_finite()
+        .expect("finite D=3 PD");
+    let lp_mg3_ok = cd_mg3.log_density_grad(&q_ok_d3, &mut g_mg3, &mut sc3);
+    assert_close(lp_mg3_ok, lp_post3, 1e-12, "Spd D=3 ModelGraph lp parity");
+    for j in 0..6 {
+        assert_close(
+            g_mg3[j],
+            g6[j],
+            1e-12,
+            &format!("Spd D=3 ModelGraph grad[{j}] parity"),
+        );
+    }
 }
 
 #[test]

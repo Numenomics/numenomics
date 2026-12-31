@@ -2007,6 +2007,38 @@ impl<'a> LowerCtx<'a> {
                             }
                         }
                     }
+                    // Verify the rounded `Σ = L Lᵀ` itself is strictly positive definite via
+                    // Cholesky pivots; `AssertPosFinite` has zero derivative inside support, so
+                    // exact Bartlett + pullback AD gradients are preserved verbatim.
+                    let mut chol = vec![Expr::c(0.0); d * d];
+                    for i in 0..d {
+                        for j in 0..i {
+                            let num = if j == 0 {
+                                sigma[i * d + j].clone()
+                            } else {
+                                let dot = self.builder.bind(&sum_exprs(
+                                    (0..j)
+                                        .map(|k| chol[i * d + k].clone() * chol[j * d + k].clone())
+                                        .collect(),
+                                ))?;
+                                self.builder.bind(&(sigma[i * d + j].clone() - dot))?
+                            };
+                            chol[i * d + j] =
+                                self.builder.bind(&(num / chol[j * d + j].clone()))?;
+                        }
+                        let pivot = if i == 0 {
+                            sigma[0].clone()
+                        } else {
+                            let norm_sq = self.builder.bind(&sum_exprs(
+                                (0..i).map(|k| chol[i * d + k].clone().square()).collect(),
+                            ))?;
+                            self.builder.bind(&(sigma[i * d + i].clone() - norm_sq))?
+                        };
+                        jac_terms.push(pivot.clone().apply(UnOp::AssertPosFinite));
+                        if i + 1 < d {
+                            chol[i * d + i] = self.builder.bind(&pivot.sqrt())?;
+                        }
+                    }
                     out.extend(sigma);
                 }
                 out

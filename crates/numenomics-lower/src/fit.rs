@@ -7,7 +7,7 @@ use crate::effects::{
     EffectEnv, MAX_PRIOR_ATTEMPTS, outcome_to_string, root_var_id, sample_modified,
     sample_modified_checked, shape_len, try_eval_deterministics, var_shape,
 };
-use crate::target::{Target, check_prior_event, element_bounds, is_exchangeable};
+use crate::target::{Target, check_prior_event, element_bounds_many, is_exchangeable};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::stats::quantile_sorted;
 use numenomics_model::{
@@ -1104,9 +1104,7 @@ pub fn predict_with_kind(
                 for &aid in args {
                     arg_tensors.push(env.eval_expr(aid).map_err(outcome_to_string)?);
                 }
-                let bounds = (indices.iter())
-                    .map(|&i| element_bounds(&mut env, var, i))
-                    .collect::<Result<Vec<_>, _>>()
+                let bounds = element_bounds_many(&mut env, var, indices.iter().copied())
                     .map_err(outcome_to_string)?;
                 let shape = target.event_shape();
                 let untruncated = factor

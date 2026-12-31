@@ -1009,6 +1009,47 @@ impl FgLowerCtx<'_> {
                             }
                         }
                     }
+                    // Verify the rounded `Σ = L Lᵀ` itself is strictly positive definite via
+                    // Cholesky pivots (`AssertPosFinite` has zero derivative inside support).
+                    // Cap pure symbolic Cholesky expansion at `d <= 6` to keep AST size bounded;
+                    // larger matrices emit an opaque dependency witness while `lower_density.rs`
+                    // enforces the exact SSA-bound `O(D³)` Cholesky check for every dimension.
+                    if d <= 6 {
+                        let mut chol = vec![Expr::c(0.0); d * d];
+                        for i in 0..d {
+                            for j in 0..i {
+                                let num = if j == 0 {
+                                    sigma[i * d + j].clone()
+                                } else {
+                                    let dot = sum_pure_exprs(
+                                        (0..j)
+                                            .map(|k| {
+                                                chol[i * d + k].clone() * chol[j * d + k].clone()
+                                            })
+                                            .collect(),
+                                    );
+                                    sigma[i * d + j].clone() - dot
+                                };
+                                chol[i * d + j] = num / chol[j * d + j].clone();
+                            }
+                            let pivot = if i == 0 {
+                                sigma[0].clone()
+                            } else {
+                                let norm_sq = sum_pure_exprs(
+                                    (0..i).map(|k| chol[i * d + k].clone().square()).collect(),
+                                );
+                                sigma[i * d + i].clone() - norm_sq
+                            };
+                            jac_terms.push(FgVal::Pure(pivot.clone().apply(UnOp::AssertPosFinite)));
+                            if i + 1 < d {
+                                chol[i * d + i] = pivot.sqrt();
+                            }
+                        }
+                    } else {
+                        let mat_u_len = d * (d + 1) / 2;
+                        let mat_start = u_idx - mat_u_len;
+                        jac_terms.push(FgVal::Opaque((mat_start..u_idx).collect()));
+                    }
                     out.extend(sigma.into_iter().map(FgVal::Pure));
                 }
                 out
