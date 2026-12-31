@@ -77,6 +77,8 @@ jobs:
         run: python3 scripts/publish_crates.py --list
       - name: One implementation per maths routine
         run: python3 .github/scripts/math_routines.py
+      - name: Release notes extractor unit tests
+        run: python3 -m unittest -v scripts/test_extract_release_notes.py
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -344,11 +346,15 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.wasm == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Install wasm32 target
         run: rustup target add wasm32-unknown-unknown
@@ -367,6 +373,20 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings -C target-feature=+simd128"
         run: cargo check --locked --target wasm32-unknown-unknown -p numenomics-wasm
+      - name: Install pinned wasm-pack
+        run: bash scripts/install_wasm_pack.sh
+      - name: Build numenomics-wasm (wasm-pack --release --target web +simd128)
+        env:
+          CARGO_INCREMENTAL: "0"
+          RUSTFLAGS: "-D warnings -C target-feature=+simd128"
+        run: >-
+          wasm-pack build bindings/numenomics-wasm
+          --release
+          --target web
+          --out-dir ../../target/wasm-pkg-web
+          -- --locked
+      - name: Run headless Node.js WASM smoke test
+        run: node scripts/wasm_smoke_test.mjs target/wasm-pkg-web
 
   # Standalone binding manifests are excluded from the root workspace so root
   # commands do not require libpython or libR, and do not track their own Cargo.lock.

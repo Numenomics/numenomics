@@ -19,7 +19,9 @@
     clippy::type_complexity
 )]
 
-use numenomics_cascade::cascade::{DiscoveryConfig, discover_conditional_subspace};
+use numenomics_cascade::cascade::{
+    DiscoveryConfig, discover_conditional_subspace, discover_conditional_subspace_with_cancel,
+};
 use numenomics_cascade::target::FnTarget;
 use numenomics_core::rng::{PhaseDomain, Substream};
 
@@ -430,4 +432,64 @@ fn incompatible_first_anchor_stops_discovery() {
     assert_eq!(rep.rank, 0);
     // One center gradient and two Richardson Hessians (center and first anchor).
     assert_eq!(rep.grad_evals, rep.stage0_grad_evals + 1 + 8 * d);
+}
+
+#[test]
+fn discover_conditional_subspace_with_cancel_stops_cleanly() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    let d = 10;
+    let q = random_orthogonal(d, 77);
+    let q_val = q.clone();
+    let funnel_lp_grad_z = |z: &[f64], g: &mut [f64]| -> f64 {
+        let v = z[0];
+        let inv_var = (-v).exp();
+        let mut s2 = 0.0;
+        for i in 1..z.len() {
+            s2 += z[i] * z[i];
+            g[i] = -z[i] * inv_var;
+        }
+        g[0] = -v / 9.0 - 0.5 * (z.len() - 1) as f64 + 0.5 * s2 * inv_var;
+        -0.5 * v * v / 9.0 - 0.5 * (z.len() - 1) as f64 * v - 0.5 * s2 * inv_var
+    };
+    let target = FnTarget::new(
+        d,
+        move |theta: &[f64]| {
+            let z = mul_t(&q_val, d, theta);
+            let mut g = vec![0.0; d];
+            funnel_lp_grad_z(&z, &mut g)
+        },
+        move |theta: &[f64], grad: &mut [f64]| {
+            let z = mul_t(&q, d, theta);
+            let mut gz = vec![0.0; d];
+            let lp = funnel_lp_grad_z(&z, &mut gz);
+            let gt = mul(&q, d, &gz);
+            grad.copy_from_slice(&gt);
+            lp
+        },
+    );
+    let cfg = DiscoveryConfig::default();
+
+    // Immediate cancellation before Stage 0.
+    let rep_imm = discover_conditional_subspace_with_cancel(&target, &[0.0; 10], &cfg, || true)
+        .expect("immediate cancel must return Ok");
+    assert_eq!(rep_imm.rank, 0);
+    assert!(!rep_imm.certified);
+    assert!(rep_imm.map.is_identity());
+    assert_eq!(rep_imm.grad_evals, 0);
+
+    // Mid-run cancellation after a few cancel polls.
+    let polls = AtomicUsize::new(0);
+    let rep_mid = discover_conditional_subspace_with_cancel(&target, &[0.0; 10], &cfg, || {
+        polls.fetch_add(1, Ordering::Relaxed) >= 3
+    })
+    .expect("mid-run cancel must return Ok");
+    assert_eq!(rep_mid.rank, 0);
+    assert!(!rep_mid.certified);
+    assert!(rep_mid.map.is_identity());
+    assert!(
+        rep_mid.grad_evals < 400,
+        "expected early stop before full anchor sweep, got {} grads",
+        rep_mid.grad_evals
+    );
 }

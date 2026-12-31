@@ -19,13 +19,13 @@ use numenomics_core::oracle::{
     EvalOutcome, ExecutionAffinity, GradEvaluator, LocalOracle, OracleDescriptor, OracleError,
     OracleKind, SyncOracle,
 };
-use numenomics_core::plan::{ExecutionDevice, ExecutionPrecision, InferencePlan, OutputRequest};
-use numenomics_core::result::{InferenceResult, ResultPayload};
 use numenomics_core::special::HALF_LN_2PI;
+use numenomics_engine::cascade::target::SyncOracleTarget;
+use numenomics_engine::cascade::{CascadeConfig, CascadeOutput, OutputContract, run_cascade};
+use numenomics_engine::diag::{ess::bulk_tail_ess, rhat::rank_split_rhat};
 use numenomics_engine::stan::{gq_seed_from_root, model_construction_seed_from_root};
 use numenomics_engine::{
-    BridgeStanConfig, BridgeStanOracle, CascadeConfig, CascadeOutcome, ConstantAttestation,
-    NonThreadedPolicy, StanDomainAdapter, run_cascade_local, run_cascade_parallel,
+    BridgeStanConfig, BridgeStanOracle, ConstantAttestation, NonThreadedPolicy, StanDomainAdapter,
 };
 
 // ============================================================================
@@ -320,105 +320,78 @@ fn parse_args() -> Result<CliArgs, String> {
     Ok(cli)
 }
 
-fn build_plan(cli: &CliArgs) -> InferencePlan {
-    if cli.request_evidence {
-        InferencePlan {
-            method_name: "Numenomics Cascade".to_owned(),
-            output_request: OutputRequest::AbsoluteEvidence,
-            required_capabilities: CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD,
-            execution_precision: ExecutionPrecision::Fp64,
-            requires_continuous_lebesgue: true,
-            requires_unconstrained_jacobian: true,
-            n_chains: cli.n_chains.max(1),
-            n_warmup: cli.n_warmup,
-            n_draws: cli.n_draws.max(1),
-            seed: cli.seed,
-        }
-    } else {
-        let mut p = InferencePlan::nuts(
-            cli.n_chains.max(1),
-            cli.n_warmup,
-            cli.n_draws.max(1),
-            cli.seed,
-        );
-        "Numenomics Cascade".clone_into(&mut p.method_name);
-        p
+fn build_cascade_config(cli: &CliArgs, parallel_chains: bool) -> CascadeConfig {
+    CascadeConfig {
+        n_chains: cli.n_chains.max(1),
+        draws_per_chain: cli.n_draws.max(2),
+        warmup_steps: (cli.n_warmup > 0).then_some(cli.n_warmup),
+        seed: cli.seed,
+        parallel_chains,
+        output_contract: if cli.request_evidence {
+            OutputContract::IntegralEstimate
+        } else {
+            OutputContract::IndependentBatch
+        },
+        ..CascadeConfig::default()
     }
 }
 
-fn posterior_mean_sd(res: &InferenceResult, param_idx: usize) -> (f64, f64) {
-    match res.payload() {
-        ResultPayload::ChainDraws { data, .. } => {
-            let nd = data.n_draws();
-            let nc = data.n_chains();
-            let buf = data.draws_unconstrained();
-            let base = param_idx * nd * nc;
-            let slice = &buf[base..base + nd * nc];
-            let n = slice.len() as f64;
-            let mean = slice.iter().sum::<f64>() / n;
-            let var =
-                slice.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / (n - 1.0).max(1.0);
-            (mean, var.sqrt())
-        }
-        ResultPayload::WeightedParticles { data, .. } => {
-            let n = data.n_particles;
-            let np = data.n_params;
-            let max_lw = data
-                .log_weights
-                .iter()
-                .copied()
-                .fold(f64::NEG_INFINITY, f64::max);
-            let mut sum_w = 0.0;
-            let mut sum_wx = 0.0;
-            for i in 0..n {
-                let lw = data.log_weights[i];
-                if lw.is_finite() {
-                    let w = (lw - max_lw).exp();
-                    sum_w += w;
-                    sum_wx += w * data.particles[i * np + param_idx];
-                }
-            }
-            let mean = sum_wx / sum_w.max(1e-300);
-            let mut weighted_sq_dev = 0.0;
-            for i in 0..n {
-                let lw = data.log_weights[i];
-                if lw.is_finite() {
-                    let w = (lw - max_lw).exp();
-                    let d = data.particles[i * np + param_idx] - mean;
-                    weighted_sq_dev += w * d * d;
-                }
-            }
-            (mean, (weighted_sq_dev / sum_w.max(1e-300)).sqrt())
-        }
-        _ => (f64::NAN, f64::NAN),
+fn posterior_mean_sd(out: &CascadeOutput, param_idx: usize) -> (f64, f64) {
+    let vals: Vec<f64> = out
+        .chains
+        .iter()
+        .flatten()
+        .map(|row| row[param_idx])
+        .collect();
+    if vals.is_empty() {
+        return (f64::NAN, f64::NAN);
     }
+    let n = vals.len() as f64;
+    let mean = vals.iter().sum::<f64>() / n;
+    let var = vals.iter().map(|&x| (x - mean) * (x - mean)).sum::<f64>() / (n - 1.0).max(1.0);
+    (mean, var.sqrt())
 }
 
-fn print_parameter_summary(param_names: &[String], outcome: &CascadeOutcome) {
+fn print_parameter_summary(param_names: &[String], out: &CascadeOutput) {
+    let log_z = out
+        .integral_estimate
+        .as_ref()
+        .and_then(|est| est.absolute_log_z_hat);
     println!(
-        "\nCascade summary: route={:?}, evals={}, log_z={}",
-        outcome.route,
-        outcome.eval_count,
-        outcome
-            .companion_log_evidence
-            .map_or_else(|| "N/A".to_owned(), |v| format!("{v:.6}")),
+        "\nCascade summary: kernel={:?}, evals={}, log_z={}",
+        out.diagnostics.kernel,
+        out.diagnostics.total_evals,
+        log_z.map_or_else(|| "N/A".to_owned(), |v| format!("{v:.6}")),
     );
-    if let ResultPayload::ChainDraws { diagnostics, .. } = outcome.result.payload() {
-        let max_rhat = diagnostics
-            .split_rank_rhat
-            .iter()
-            .copied()
-            .fold(f64::NEG_INFINITY, f64::max);
-        let min_ess = diagnostics
-            .ess_bulk
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min);
+    if out.abstained {
         println!(
-            "  Diagnostics: max_rhat={max_rhat:.4}, min_bulk_ess={min_ess:.1}, divergences={}",
-            diagnostics.n_divergent
+            "  Abstained: {}",
+            out.abstain_reason.as_deref().unwrap_or("unspecified")
         );
+        return;
     }
+    let mut max_rhat = f64::NEG_INFINITY;
+    let mut min_ess = f64::INFINITY;
+    for p in 0..param_names.len() {
+        let per_chain: Vec<Vec<f64>> = out
+            .chains
+            .iter()
+            .map(|c| c.iter().map(|row| row[p]).collect())
+            .collect();
+        let refs: Vec<&[f64]> = per_chain.iter().map(Vec::as_slice).collect();
+        let r = rank_split_rhat(&refs).value;
+        let e = bulk_tail_ess(&refs).ess_bulk;
+        if r.is_finite() {
+            max_rhat = max_rhat.max(r);
+        }
+        if e.is_finite() {
+            min_ess = min_ess.min(e);
+        }
+    }
+    println!(
+        "  Diagnostics: max_rhat={max_rhat:.4}, min_bulk_ess={min_ess:.1}, divergences={}",
+        out.diagnostics.n_divergent
+    );
     println!(
         "\nPosterior summary (first {} parameters):",
         param_names.len().min(6)
@@ -426,7 +399,7 @@ fn print_parameter_summary(param_names: &[String], outcome: &CascadeOutcome) {
     println!("  {:<12} {:>10} {:>10}", "Parameter", "Mean", "SD");
     println!("  {}", "-".repeat(34));
     for (i, name) in param_names.iter().enumerate().take(6) {
-        let (mean, sd) = posterior_mean_sd(&outcome.result, i);
+        let (mean, sd) = posterior_mean_sd(out, i);
         println!("  {name:<12} {mean:>10.4} {sd:>10.4}");
     }
 }
@@ -439,16 +412,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let _ = cli.show_progress;
 
-    let device = ExecutionDevice::cpu();
-    let plan = build_plan(&cli);
-    let config = CascadeConfig {
-        show_progress: cli.show_progress,
-        ..CascadeConfig::default()
-    };
-
-    let outcome_and_names: Result<(CascadeOutcome, Vec<String>), String> = match cli.model.as_str()
-    {
+    let outcome_and_names: Result<(CascadeOutput, Vec<String>), String> = match cli.model.as_str() {
         "eight_schools" | "neals_funnel" | "gmm4" => {
             let model = match cli.model.as_str() {
                 "eight_schools" => BuiltinModel::EightSchools,
@@ -457,10 +423,9 @@ fn main() -> ExitCode {
             };
             let oracle = BuiltinOracle { model };
             let names = oracle.descriptor().param_names;
-            plan.prepare_parallel(&oracle, &device)
-                .map_err(|e| e.to_string())
-                .and_then(|prep| run_cascade_parallel(prep, &config).map_err(|e| e.to_string()))
-                .map(|o| (o, names))
+            let target = SyncOracleTarget::new(oracle);
+            let cfg = build_cascade_config(&cli, true);
+            Ok((run_cascade(&target, &cfg), names))
         }
         "stan" => {
             let Some(lib_path) = cli.stan_lib.as_deref() else {
@@ -485,23 +450,13 @@ fn main() -> ExitCode {
             BridgeStanOracle::open(bs_cfg)
                 .map(StanDomainAdapter::new)
                 .map_err(|e| e.to_string())
-                .and_then(|oracle| {
+                .map(|oracle| {
                     let desc = oracle.descriptor();
                     let names = desc.param_names;
-                    let out = if desc.affinity == ExecutionAffinity::ConcurrentWorkers {
-                        plan.prepare_parallel(&oracle, &device)
-                            .map_err(|e| e.to_string())
-                            .and_then(|prep| {
-                                run_cascade_parallel(prep, &config).map_err(|e| e.to_string())
-                            })?
-                    } else {
-                        plan.prepare(&oracle, &device)
-                            .map_err(|e| e.to_string())
-                            .and_then(|prep| {
-                                run_cascade_local(prep, &config).map_err(|e| e.to_string())
-                            })?
-                    };
-                    Ok((out, names))
+                    let parallel = desc.affinity == ExecutionAffinity::ConcurrentWorkers;
+                    let target = SyncOracleTarget::new(oracle);
+                    let cfg = build_cascade_config(&cli, parallel);
+                    (run_cascade(&target, &cfg), names)
                 })
         }
         other => Err(format!(

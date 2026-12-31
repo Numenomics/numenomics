@@ -1076,9 +1076,8 @@ fn stan_domain_adapter_translates_domain_error_and_recovers_posterior() {
         DensityEvaluator, DensityOracle, DensitySemantics, EvalOutcome, ExecutionAffinity,
         GradEvaluator, LocalOracle, OracleDescriptor, OracleError, OracleKind, SyncOracle,
     };
-    use numenomics_core::plan::{ExecutionDevice, InferencePlan};
-    use numenomics_core::result::ResultPayload;
-    use numenomics_engine::{CascadeConfig, run_cascade_local};
+    use numenomics_engine::cascade::target::SyncOracleTarget;
+    use numenomics_engine::cascade::{CascadeConfig, run_cascade};
     use numenomics_ffi::StanDomainAdapter;
 
     /// Mock Stan oracle: 2D standard Gaussian truncated to `|x_i| <= 3.0`,
@@ -1216,44 +1215,33 @@ fn stan_domain_adapter_translates_domain_error_and_recovers_posterior() {
     ));
 
     // 3. End-to-end Cascade run succeeds and recovers mean ~ [0.6, -0.4] despite DomainErrors!
-    let plan = InferencePlan::nuts(2, 120, 160, 2026);
-    let prepared = plan
-        .prepare(&adapted, &ExecutionDevice::cpu())
-        .expect("prepare");
-    let outcome = run_cascade_local(prepared, &CascadeConfig::default()).expect("cascade");
-    match outcome.result.payload() {
-        ResultPayload::ChainDraws { data, .. } => {
-            let n_total = (data.n_draws() * data.n_chains()) as f64;
-            let mut m0 = 0.0_f64;
-            let mut m1 = 0.0_f64;
-            for c in 0..data.n_chains() {
-                for d in 0..data.n_draws() {
-                    m0 += data.get(d, c, 0).expect("draw");
-                    m1 += data.get(d, c, 1).expect("draw");
-                }
-            }
-            m0 /= n_total;
-            m1 /= n_total;
-            assert!((m0 - 0.6).abs() < 0.25, "m0={m0} far from 0.6");
-            assert!((m1 - (-0.4)).abs() < 0.25, "m1={m1} far from -0.4");
+    let target = SyncOracleTarget::new(adapted);
+    let cfg = CascadeConfig {
+        n_chains: 2,
+        draws_per_chain: 160,
+        seed: 2026,
+        parallel_chains: false,
+        ..CascadeConfig::default()
+    };
+    let out = run_cascade(&target, &cfg);
+    assert!(
+        !out.abstained,
+        "cascade abstained: {:?}",
+        out.abstain_reason
+    );
+    let n_total = (out.n_chains() * out.draws_per_chain()) as f64;
+    let mut m0 = 0.0_f64;
+    let mut m1 = 0.0_f64;
+    for chain in &out.chains {
+        for draw in chain {
+            m0 += draw[0];
+            m1 += draw[1];
         }
-        ResultPayload::WeightedParticles { data, .. } => {
-            let log_w = &data.log_weights;
-            let max_lw = log_w.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let ws: Vec<f64> = log_w.iter().map(|&lw| (lw - max_lw).exp()).collect();
-            let wsum: f64 = ws.iter().sum();
-            let mut m0 = 0.0_f64;
-            let mut m1 = 0.0_f64;
-            for (i, &w) in ws.iter().enumerate() {
-                let row = &data.particles[i * data.n_params..(i + 1) * data.n_params];
-                m0 += (w / wsum) * row[0];
-                m1 += (w / wsum) * row[1];
-            }
-            assert!((m0 - 0.6).abs() < 0.25, "m0={m0} far from 0.6");
-            assert!((m1 - (-0.4)).abs() < 0.25, "m1={m1} far from -0.4");
-        }
-        other => panic!("unexpected payload: {other:?}"),
     }
+    m0 /= n_total;
+    m1 /= n_total;
+    assert!((m0 - 0.6).abs() < 0.25, "m0={m0} far from 0.6");
+    assert!((m1 - (-0.4)).abs() < 0.25, "m1={m1} far from -0.4");
 }
 
 #[test]
