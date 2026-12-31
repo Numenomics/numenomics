@@ -5,12 +5,14 @@ pub(crate) mod bijectors;
 mod collapsed_core;
 mod dense_gp;
 mod hmm;
+pub mod kronecker_gp;
 mod logquad_mv;
 mod logquad_scalar;
 mod model_graph;
 mod non_center;
 mod priors;
 
+use crate::helmert_collapse::helmert_conditional_redraw_moments;
 use bijectors::{VarBijector, resolve_var_bijector};
 pub use collapsed_core::{
     Pass4CollapsedCore1D, Pass4CollapsedGroup, Pass4CollapsedMu, Pass4ScalePrior1D,
@@ -28,6 +30,10 @@ pub use hmm::{
     HmmDeletionEvaluator, hmm_pointwise_deletion_log_lik,
     hmm_pointwise_deletion_log_lik_for_elimination, hmm_pointwise_deletion_log_lik_from_emissions,
 };
+use kronecker_gp::{
+    KroneckerGpBlock, KroneckerGpScratch, bind_kronecker_gp_block, kronecker_gp_block_val_grad,
+    kronecker_gp_conditional_moments, reconstruct_kronecker_gp_into,
+};
 use logquad_mv::{
     BlockDiagMvStats, BlockDiagNcMvStats, bind_mv_block, bind_nc_mv_block, mv_block_val_grad,
     mv_conditional_moments, nc_mv_block_val_grad, nc_mv_conditional_moments, reconstruct_mv_block,
@@ -38,9 +44,9 @@ use logquad_scalar::{
 };
 use non_center::{NonCenterBlock, NonCenterObsFactor, bind_nc_obs_factor};
 use priors::{
-    PriorFactor, PriorKind, certified_marginal_kernels, const_f64, extract_plate_gather_var,
-    extract_var_ref, has_scalar_prior, is_fatal_data_bind_error, resolve_dirichlet_alpha,
-    resolve_scalar_expr, scalar_prior_val_grad,
+    PriorFactor, PriorKind, ScalarParamRef, certified_marginal_kernels, const_f64,
+    extract_plate_gather_var, extract_var_ref, has_scalar_prior, is_fatal_data_bind_error,
+    resolve_dirichlet_alpha, resolve_scalar_expr, scalar_prior_val_grad,
 };
 
 use crate::lower_density::{
@@ -73,16 +79,46 @@ pub fn pass5_auxiliary_names(facts: &Facts) -> BTreeSet<String> {
 }
 
 fn build_posterior_facts(plan: &CompiledPlan, data: &BoundData) -> Facts {
-    let mut notes = Vec::with_capacity(1 + plan.non_centerings.len());
+    let mut notes = Vec::with_capacity(
+        1 + plan.non_centerings.len()
+            + plan.partial_centerings.len()
+            + plan.thin_qr_rewrites.len()
+            + 2 * plan.helmert_collapses.len(),
+    );
     notes.push(plan.explain(&data.dim_sizes));
     for nc in &plan.non_centerings {
         notes.push(format!("{PASS5_AUX_FACT_PREFIX}{}", nc.non_centered_name));
+    }
+    for pc in &plan.partial_centerings {
+        notes.push(format!("{PASS5_AUX_FACT_PREFIX}{}", pc.partial_name));
+    }
+    for qr in &plan.thin_qr_rewrites {
+        notes.push(format!("{PASS5_AUX_FACT_PREFIX}{}", qr.theta_name));
+    }
+    for hc in &plan.helmert_collapses {
+        notes.push(format!("{PASS5_AUX_FACT_PREFIX}{}", hc.mu_eff_name));
+        notes.push(format!("{PASS5_AUX_FACT_PREFIX}{}", hc.u_zs_name));
     }
     Facts {
         plate_count: plan.model.dims.len(),
         has_discrete_latents: false,
         notes,
     }
+}
+
+/// Precomputed data-bound representation of one certified Pass 5 Helmert intercept-mean collapse
+/// (`mu + u[g] = mu_eff + u_zs[g]`) for exact fiberwise conditional redraw `m | mu_eff`.
+#[derive(Debug, Clone)]
+struct HelmertBlock {
+    intercept_name: String,
+    group_name: String,
+    group_len: usize,
+    mu_eff_offset: usize,
+    u_zs_offset: usize,
+    mu_0: ScalarParamRef,
+    tau_0: ScalarParamRef,
+    sigma: ScalarParamRef,
+    non_centered_zs: bool,
 }
 
 /// Bound concrete data for executing a [`CompiledPlan`].
@@ -176,6 +212,7 @@ pub struct ReconstructScratch {
     hmm_scratch: Vec<f64>,
     hmm_path: Vec<usize>,
     dense_gp_scratch: DenseGpMatheronScratch,
+    kronecker_gp_scratch: KroneckerGpScratch,
 }
 
 /// Source specification for one contiguous segment of an original unconstrained parameter vector.
@@ -230,6 +267,8 @@ pub struct FlatReconstructPlan {
     mv_block_offsets: Vec<usize>,
     nc_mv_block_offsets: Vec<usize>,
     dense_gp_block_offsets: Vec<usize>,
+    kronecker_gp_block_offsets: Vec<Option<usize>>,
+    helmert_block_offsets: Vec<(usize, usize)>,
     dynamic_block_offsets: Vec<usize>,
     conjugate_block_offsets: Vec<usize>,
     hmm_block_offsets: Vec<usize>,
@@ -297,6 +336,7 @@ pub struct ReducedScratch {
     cd: DensityScratch,
     forward_prog: ProgramScratch,
     dense_gp: DenseGpScratch,
+    kronecker_gp: KroneckerGpScratch,
     hmm: HmmScratch,
     theta: Vec<f64>,
     g_theta: Vec<f64>,
@@ -327,6 +367,8 @@ pub struct ReducedPosterior {
     mv_blocks: Vec<BlockDiagMvStats>,
     nc_mv_blocks: Vec<BlockDiagNcMvStats>,
     dense_gp_blocks: Vec<DenseGpBlock>,
+    kronecker_gp_blocks: Vec<KroneckerGpBlock>,
+    helmert_blocks: Vec<HelmertBlock>,
     nc_blocks: Vec<NonCenterBlock>,
     nc_obs: Vec<NonCenterObsFactor>,
     compiled_general: Option<LoweredDensity>,
@@ -403,6 +445,11 @@ impl ReducedPosterior {
                 certified_pass34_factors.insert(w.marginal_factor_id);
             }
         }
+        for kgp in &plan.kronecker_gp_eliminations {
+            if let CertWitness::KroneckerGp(w) = &kgp.certificate.witness {
+                certified_pass34_factors.insert(w.marginal_factor_id);
+            }
+        }
         for db in &plan.dynamic_block_eliminations {
             if let CertWitness::DynamicBlock(w) = &db.certificate.witness {
                 certified_pass34_factors.insert(w.marginal_factor_id);
@@ -428,7 +475,11 @@ impl ReducedPosterior {
             == plan.non_centerings.len()
             && plan.multi_obs_eliminations.is_empty()
             && plan.dynamic_block_eliminations.is_empty()
-            && plan.conjugate_eliminations.is_empty();
+            && plan.conjugate_eliminations.is_empty()
+            && plan.kronecker_gp_eliminations.is_empty()
+            && plan.thin_qr_rewrites.is_empty()
+            && plan.helmert_collapses.is_empty()
+            && plan.partial_centerings.is_empty();
         if can_try_specialized {
             match Self::bind_specialized(plan.clone(), data) {
                 Ok(mut spec) => {
@@ -539,6 +590,39 @@ impl ReducedPosterior {
         for gp in &plan.dense_gp_eliminations {
             dense_gp_blocks.push(bind_dense_gp_block(gp, &plan, &var_c_offset_map, data)?);
         }
+        let mut kronecker_gp_blocks = Vec::with_capacity(plan.kronecker_gp_eliminations.len());
+        for kgp in &plan.kronecker_gp_eliminations {
+            kronecker_gp_blocks.push(bind_kronecker_gp_block(
+                kgp,
+                &plan,
+                &var_c_offset_map,
+                data,
+            )?);
+        }
+        let mut helmert_blocks = Vec::with_capacity(plan.helmert_collapses.len());
+        for hc in &plan.helmert_collapses {
+            let group_len = resolve_dim_len_checked(&plan.model, hc.plate_dim, &data.dim_sizes)?;
+            let &mu_eff_offset = var_c_offset_map
+                .get(&hc.mu_eff_var)
+                .ok_or_else(|| format!("missing state offset for `{}`", hc.mu_eff_name))?;
+            let &u_zs_offset = var_c_offset_map
+                .get(&hc.u_zs_var)
+                .ok_or_else(|| format!("missing state offset for `{}`", hc.u_zs_name))?;
+            let mu_0 = resolve_scalar_expr(&plan, hc.mu_0, &var_c_offset_map, data)?;
+            let tau_0 = resolve_scalar_expr(&plan, hc.tau_0, &var_c_offset_map, data)?;
+            let sigma = resolve_scalar_expr(&plan, hc.sigma, &var_c_offset_map, data)?;
+            helmert_blocks.push(HelmertBlock {
+                intercept_name: hc.intercept_name.clone(),
+                group_name: hc.group_name.clone(),
+                group_len,
+                mu_eff_offset,
+                u_zs_offset,
+                mu_0,
+                tau_0,
+                sigma,
+                non_centered_zs: hc.non_centered_zs,
+            });
+        }
 
         // Build `storage` for all surviving variables whenever all bijectors have
         // static/data bounds (used by `inverse_transform` and hybrid Pass 3/4 VJP).
@@ -572,6 +656,7 @@ impl ReducedPosterior {
                         || !mv_blocks.is_empty()
                         || !nc_mv_blocks.is_empty()
                         || !dense_gp_blocks.is_empty()
+                        || !kronecker_gp_blocks.is_empty()
                     {
                         return Err(e);
                     }
@@ -600,6 +685,8 @@ impl ReducedPosterior {
             mv_blocks,
             nc_mv_blocks,
             dense_gp_blocks,
+            kronecker_gp_blocks,
+            helmert_blocks,
             nc_blocks,
             nc_obs: Vec::new(),
             compiled_general: Some(lowered),
@@ -937,6 +1024,39 @@ impl ReducedPosterior {
         for gp in &plan.dense_gp_eliminations {
             dense_gp_blocks.push(bind_dense_gp_block(gp, &plan, &var_c_offset_map, data)?);
         }
+        let mut kronecker_gp_blocks = Vec::with_capacity(plan.kronecker_gp_eliminations.len());
+        for kgp in &plan.kronecker_gp_eliminations {
+            kronecker_gp_blocks.push(bind_kronecker_gp_block(
+                kgp,
+                &plan,
+                &var_c_offset_map,
+                data,
+            )?);
+        }
+        let mut helmert_blocks = Vec::with_capacity(plan.helmert_collapses.len());
+        for hc in &plan.helmert_collapses {
+            let group_len = resolve_dim_len_checked(&plan.model, hc.plate_dim, &data.dim_sizes)?;
+            let &mu_eff_offset = var_c_offset_map
+                .get(&hc.mu_eff_var)
+                .ok_or_else(|| format!("missing state offset for `{}`", hc.mu_eff_name))?;
+            let &u_zs_offset = var_c_offset_map
+                .get(&hc.u_zs_var)
+                .ok_or_else(|| format!("missing state offset for `{}`", hc.u_zs_name))?;
+            let mu_0 = resolve_scalar_expr(&plan, hc.mu_0, &var_c_offset_map, data)?;
+            let tau_0 = resolve_scalar_expr(&plan, hc.tau_0, &var_c_offset_map, data)?;
+            let sigma = resolve_scalar_expr(&plan, hc.sigma, &var_c_offset_map, data)?;
+            helmert_blocks.push(HelmertBlock {
+                intercept_name: hc.intercept_name.clone(),
+                group_name: hc.group_name.clone(),
+                group_len,
+                mu_eff_offset,
+                u_zs_offset,
+                mu_0,
+                tau_0,
+                sigma,
+                non_centered_zs: hc.non_centered_zs,
+            });
+        }
 
         let facts = build_posterior_facts(&plan, data);
 
@@ -953,6 +1073,8 @@ impl ReducedPosterior {
             mv_blocks,
             nc_mv_blocks,
             dense_gp_blocks,
+            kronecker_gp_blocks: Vec::new(),
+            helmert_blocks: Vec::new(),
             nc_blocks,
             nc_obs,
             compiled_general: None,
@@ -1057,6 +1179,8 @@ impl ReducedPosterior {
             || !self.blocks.is_empty()
             || !self.mv_blocks.is_empty()
             || !self.nc_mv_blocks.is_empty()
+            || !self.dense_gp_blocks.is_empty()
+            || !self.kronecker_gp_blocks.is_empty()
     }
 
     /// Returns the direct [`numenomics_ir::CompiledDensity`] when this posterior evaluates
@@ -1439,6 +1563,61 @@ impl ReducedPosterior {
         dense_gp_conditional_factor(blk, &theta)
     }
 
+    /// Computes exact analytical conditional posterior `(mu_post, cov_post)` for eliminated
+    /// Pass 4 latent Kronecker 2D GP block `block_idx` given unconstrained coordinates `q`.
+    ///
+    /// # Errors
+    /// Returns an error string if `q` has the wrong length, lies outside support,
+    /// or `block_idx` is out of range.
+    pub fn conditional_kronecker_gp_moments(
+        &self,
+        q: &[f64],
+        block_idx: usize,
+    ) -> Result<(Vec<f64>, Vec<f64>), String> {
+        let (theta, _) = self.unconstrain_to_constrained(q)?;
+        let blk = self
+            .kronecker_gp_blocks
+            .get(block_idx)
+            .ok_or_else(|| format!("Kronecker GP block {block_idx} out of range"))?;
+        kronecker_gp_conditional_moments(blk, &theta)
+    }
+
+    /// Computes exact conditional redraw moments `(mean_m, sd_m, mu_eff, u_zs)` for Pass 5
+    /// Helmert intercept-mean collapse block `block_idx` given unconstrained coordinates `q`.
+    ///
+    /// # Errors
+    /// Returns an error string if `q` has the wrong length, lies outside support,
+    /// or `block_idx` is out of range.
+    pub fn conditional_helmert_moments(
+        &self,
+        q: &[f64],
+        block_idx: usize,
+    ) -> Result<(f64, f64, f64, Vec<f64>), String> {
+        let (theta, _) = self.unconstrain_to_constrained(q)?;
+        let blk = self
+            .helmert_blocks
+            .get(block_idx)
+            .ok_or_else(|| format!("Helmert block {block_idx} out of range"))?;
+        let mu_eff = theta[blk.mu_eff_offset];
+        let mu_0 = blk.mu_0.eval(&theta);
+        let tau_0 = blk.tau_0.eval(&theta);
+        let sigma = blk.sigma.eval(&theta);
+        if !(tau_0 > 0.0 && tau_0.is_finite() && sigma > 0.0 && sigma.is_finite()) {
+            return Err("Helmert collapse prior scales must be strictly positive".into());
+        }
+        if blk.group_len == 0 {
+            return Ok((0.0, 0.0, mu_eff, Vec::new()));
+        }
+        let scale_u = if blk.non_centered_zs { sigma } else { 1.0 };
+        let u_zs: Vec<f64> = theta[blk.u_zs_offset..blk.u_zs_offset + blk.group_len]
+            .iter()
+            .map(|&v| scale_u * v)
+            .collect();
+        let (mean_m, sd_m) =
+            helmert_conditional_redraw_moments(mu_eff, mu_0, tau_0, sigma, blk.group_len);
+        Ok((mean_m, sd_m, mu_eff, u_zs))
+    }
+
     fn unconstrain_to_constrained_into(
         &self,
         q: &[f64],
@@ -1597,6 +1776,32 @@ impl ReducedPosterior {
             cursor += blk.n;
             dense_gp_block_offsets.push(off);
             var_ranges.insert(blk.eliminated_name.clone(), (off, blk.n));
+        }
+
+        // 2a3b. Pass 4 certified separable Kronecker 2D GP blocks (latent form only).
+        let mut kronecker_gp_block_offsets = Vec::with_capacity(self.kronecker_gp_blocks.len());
+        for blk in &self.kronecker_gp_blocks {
+            if let Some(name) = &blk.eliminated_name {
+                let off = cursor;
+                let len = blk.axis1.n * blk.axis2.n;
+                cursor += len;
+                kronecker_gp_block_offsets.push(Some(off));
+                var_ranges.insert(name.clone(), (off, len));
+            } else {
+                kronecker_gp_block_offsets.push(None);
+            }
+        }
+
+        // 2a3c. Pass 5 certified Helmert intercept-mean collapse blocks (`mu` + `u[K]`).
+        let mut helmert_block_offsets = Vec::with_capacity(self.helmert_blocks.len());
+        for blk in &self.helmert_blocks {
+            let mu_off = cursor;
+            cursor += 1;
+            let u_off = cursor;
+            cursor += blk.group_len;
+            helmert_block_offsets.push((mu_off, u_off));
+            var_ranges.insert(blk.intercept_name.clone(), (mu_off, 1));
+            var_ranges.insert(blk.group_name.clone(), (u_off, blk.group_len));
         }
 
         // 2a4. Pass 4 certified dynamic sparse Gaussian blocks (exact L^T triangular solve).
@@ -1768,6 +1973,8 @@ impl ReducedPosterior {
             mv_block_offsets,
             nc_mv_block_offsets,
             dense_gp_block_offsets,
+            kronecker_gp_block_offsets,
+            helmert_block_offsets,
             dynamic_block_offsets,
             conjugate_block_offsets,
             hmm_block_offsets,
@@ -1961,6 +2168,54 @@ impl ReducedPosterior {
             )?;
         }
 
+        // 2a3b. Exact spectral conditional reconstruction for every Pass 4 latent Kronecker 2D GP block.
+        for (b_idx, (blk, &opt_off)) in self
+            .kronecker_gp_blocks
+            .iter()
+            .zip(&plan.kronecker_gp_block_offsets)
+            .enumerate()
+        {
+            if let Some(abs_off) = opt_off {
+                let mut rng = ReconstructedBlock::KroneckerGp.stream(seed, b_idx);
+                let rel = abs_off - plan.theta_buf_len;
+                let len = blk.axis1.n * blk.axis2.n;
+                reconstruct_kronecker_gp_into(
+                    blk,
+                    theta,
+                    &mut rng,
+                    &mut scratch.kronecker_gp_scratch,
+                    &mut rest[rel..rel + len],
+                )?;
+            }
+        }
+
+        // 2a3c. Exact fiberwise Gaussian conditional redraw `m | mu_eff` for Pass 5 Helmert collapse.
+        for (b_idx, (blk, &(mu_abs, u_abs))) in self
+            .helmert_blocks
+            .iter()
+            .zip(&plan.helmert_block_offsets)
+            .enumerate()
+        {
+            let mut rng = ReconstructedBlock::Helmert.stream(seed, b_idx);
+            let mu_eff = theta[blk.mu_eff_offset];
+            if blk.group_len == 0 {
+                rest[mu_abs - plan.theta_buf_len] = mu_eff;
+                continue;
+            }
+            let mu_0 = blk.mu_0.eval(theta);
+            let tau_0 = blk.tau_0.eval(theta);
+            let sigma = blk.sigma.eval(theta);
+            let (mean_m, sd_m) =
+                helmert_conditional_redraw_moments(mu_eff, mu_0, tau_0, sigma, blk.group_len);
+            let m = mean_m + sd_m * rng.normal_f64();
+            rest[mu_abs - plan.theta_buf_len] = mu_eff - m;
+            let u_rel = u_abs - plan.theta_buf_len;
+            let scale_u = if blk.non_centered_zs { sigma } else { 1.0 };
+            for g in 0..blk.group_len {
+                rest[u_rel + g] = m + scale_u * theta[blk.u_zs_offset + g];
+            }
+        }
+
         // 2a4. Exact sparse Cholesky L^T conditional reconstruction for every Pass 4 dynamic block.
         if !self.plan.dynamic_block_eliminations.is_empty() {
             let recon = self
@@ -2151,6 +2406,7 @@ impl ReducedPosterior {
                 || !self.mv_blocks.is_empty()
                 || !self.nc_mv_blocks.is_empty()
                 || !self.dense_gp_blocks.is_empty()
+                || !self.kronecker_gp_blocks.is_empty()
             {
                 if scratch.theta.len() != self.constrained_dim + 1 {
                     scratch.theta.resize(self.constrained_dim + 1, 0.0);
@@ -2168,6 +2424,7 @@ impl ReducedPosterior {
                     &scratch.theta[..self.constrained_dim],
                     &mut scratch.g_theta,
                     &mut scratch.dense_gp,
+                    &mut scratch.kronecker_gp,
                     &mut scratch.hmm,
                 ) {
                     Ok(extra) => lp += extra,
@@ -2324,6 +2581,7 @@ impl ReducedPosterior {
                 || !self.mv_blocks.is_empty()
                 || !self.nc_mv_blocks.is_empty()
                 || !self.dense_gp_blocks.is_empty()
+                || !self.kronecker_gp_blocks.is_empty()
             {
                 if scratch.theta.len() != self.constrained_dim + 1 {
                     scratch.theta.resize(self.constrained_dim + 1, 0.0);
@@ -2344,6 +2602,7 @@ impl ReducedPosterior {
                     &scratch.theta[..self.constrained_dim],
                     &mut scratch.g_theta,
                     &mut scratch.dense_gp,
+                    &mut scratch.kronecker_gp,
                     &mut scratch.hmm,
                 ) {
                     Ok(extra) => lp += extra,
@@ -2383,6 +2642,7 @@ impl ReducedPosterior {
         theta: &[f64],
         g_theta: &mut [f64],
         dense_gp_scratch: &mut DenseGpScratch,
+        kronecker_gp_scratch: &mut KroneckerGpScratch,
         hmm_scratch: &mut HmmScratch,
     ) -> Result<f64, Outcome> {
         let mut logp = 0.0_f64;
@@ -2419,6 +2679,15 @@ impl ReducedPosterior {
                 g_theta,
                 self.plan.model.span,
                 dense_gp_scratch,
+            )?;
+        }
+        for kgp in &self.kronecker_gp_blocks {
+            logp += kronecker_gp_block_val_grad(
+                kgp,
+                theta,
+                g_theta,
+                self.plan.model.span,
+                kronecker_gp_scratch,
             )?;
         }
         Ok(logp)
@@ -2602,7 +2871,13 @@ impl ReducedPosterior {
         }
 
         // 2c–3b. Certified Pass 3 HMM and Pass 4 1D/MV BlockDiag marginal blocks
-        match self.eval_pass34_blocks(theta, g_theta, &mut scratch.dense_gp, &mut scratch.hmm) {
+        match self.eval_pass34_blocks(
+            theta,
+            g_theta,
+            &mut scratch.dense_gp,
+            &mut scratch.kronecker_gp,
+            &mut scratch.hmm,
+        ) {
             Ok(extra) => logp += extra,
             Err(outcome) => return outcome,
         }
@@ -2767,6 +3042,41 @@ impl Posterior for ReducedPosterior {
             draw.values.insert(blk.eliminated_name.clone(), samples);
         }
 
+        // 2a3b. Exact spectral conditional reconstruction for every Pass 4 latent Kronecker 2D GP block
+        for (b_idx, blk) in self.kronecker_gp_blocks.iter().enumerate() {
+            if let Some(name) = &blk.eliminated_name {
+                let mut rng = ReconstructedBlock::KroneckerGp.stream(seed, b_idx);
+                let mut scratch = KroneckerGpScratch::default();
+                let mut samples = vec![0.0_f64; blk.axis1.n * blk.axis2.n];
+                reconstruct_kronecker_gp_into(blk, &theta, &mut rng, &mut scratch, &mut samples)?;
+                draw.values.insert(name.clone(), samples);
+            }
+        }
+
+        // 2a3c. Exact fiberwise Gaussian conditional redraw `m | mu_eff` for Pass 5 Helmert collapse
+        for (b_idx, blk) in self.helmert_blocks.iter().enumerate() {
+            let mut rng = ReconstructedBlock::Helmert.stream(seed, b_idx);
+            let mu_eff = theta[blk.mu_eff_offset];
+            if blk.group_len == 0 {
+                draw.values.insert(blk.intercept_name.clone(), vec![mu_eff]);
+                draw.values.insert(blk.group_name.clone(), Vec::new());
+                continue;
+            }
+            let mu_0 = blk.mu_0.eval(&theta);
+            let tau_0 = blk.tau_0.eval(&theta);
+            let sigma = blk.sigma.eval(&theta);
+            let (mean_m, sd_m) =
+                helmert_conditional_redraw_moments(mu_eff, mu_0, tau_0, sigma, blk.group_len);
+            let m = mean_m + sd_m * rng.normal_f64();
+            draw.values
+                .insert(blk.intercept_name.clone(), vec![mu_eff - m]);
+            let scale_u = if blk.non_centered_zs { sigma } else { 1.0 };
+            let u_vals: Vec<f64> = (0..blk.group_len)
+                .map(|g| m + scale_u * theta[blk.u_zs_offset + g])
+                .collect();
+            draw.values.insert(blk.group_name.clone(), u_vals);
+        }
+
         // 2a4. Exact sparse Cholesky L^T conditional reconstruction for every Pass 4 dynamic block
         if !self.plan.dynamic_block_eliminations.is_empty() {
             let recon = self
@@ -2881,6 +3191,8 @@ enum ReconstructedBlock {
     DenseGp = 6,
     DynamicBlock = 7,
     NonGaussianConjugate = 8,
+    KroneckerGp = 9,
+    Helmert = 10,
 }
 
 /// Samples `ln(X)` where `X ~ Gamma(shape, rate = 1)` using exact Marsaglia–Tsang for

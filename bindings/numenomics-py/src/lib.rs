@@ -17,8 +17,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use numenomics_cert::{
-    RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
-    RULE_NON_CENTER,
+    RULE_DENSE_GP_MARGINAL, RULE_FP_STABILIZE, RULE_HELMERT_COLLAPSE, RULE_HMM_MARGINAL,
+    RULE_KRONECKER_GP_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
+    RULE_NON_CENTER, RULE_PARTIAL_CENTER, RULE_THIN_QR,
 };
 use numenomics_core::golden::{
     CorrelatedGaussian, NealsFunnel, Rosenbrock2D, StandardNormal, StudentT,
@@ -719,6 +720,11 @@ fn ppl_explain(
     let mut hmm_iter = plan.hmm_marginals.iter();
     let mut elim_iter = plan.eliminations.iter();
     let mut mv_iter = plan.mv_eliminations.iter();
+    let mut gp_iter = plan.dense_gp_eliminations.iter();
+    let mut kgp_iter = plan.kronecker_gp_eliminations.iter();
+    let mut qr_iter = plan.thin_qr_rewrites.iter();
+    let mut hc_iter = plan.helmert_collapses.iter();
+    let mut pc_iter = plan.partial_centerings.iter();
     let mut nc_iter = plan.non_centerings.iter();
     let decisions: Vec<Value> = plan
         .decisions
@@ -743,6 +749,21 @@ fn ppl_explain(
                         .map(|item| item.certificate.digest.to_hex()),
                     (4, RULE_LOGQUAD_BLOCK_DIAG_MV) => {
                         mv_iter.next().map(|item| item.certificate.digest.to_hex())
+                    }
+                    (4, RULE_DENSE_GP_MARGINAL) => {
+                        gp_iter.next().map(|item| item.certificate.digest.to_hex())
+                    }
+                    (4, RULE_KRONECKER_GP_MARGINAL) => {
+                        kgp_iter.next().map(|item| item.certificate.digest.to_hex())
+                    }
+                    (5, RULE_THIN_QR) => {
+                        qr_iter.next().map(|item| item.certificate.digest.to_hex())
+                    }
+                    (5, RULE_HELMERT_COLLAPSE) => {
+                        hc_iter.next().map(|item| item.certificate.digest.to_hex())
+                    }
+                    (5, RULE_PARTIAL_CENTER) => {
+                        pc_iter.next().map(|item| item.certificate.digest.to_hex())
                     }
                     (5, RULE_NON_CENTER) => {
                         nc_iter.next().map(|item| item.certificate.digest.to_hex())

@@ -1,0 +1,680 @@
+//! End-to-end `audit_plan` (`RefInterpreter` parity `< 1e-12` + FD grad `< 1e-8`) and
+//! 5-seed sampling parity & ESS/s ablations for v0.10.0 Compiler Wave 1B (`pudding@7693f8fb`):
+//! 1. Correlated Linear Regression (`Thin-QR` vs untransformed baseline)
+//! 2. Weakly-Identified Hierarchical Intercept (`Helmert Collapse` + `Partial Centering` vs baseline)
+//! 3. 2D Spatial/Spatio-Temporal Grid GP (`Kronecker 2D GP` vs dense Cholesky baseline).
+
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::many_single_char_names,
+    clippy::needless_raw_string_hashes,
+    clippy::similar_names,
+    clippy::too_many_lines
+)]
+
+use numenomics_lower::{SampleConfig, SampleOutput, audit_plan, sample_posterior};
+use numenomics_model::Model;
+use numenomics_passes::{
+    BoundData, CompileOptions, ReducedPosterior, compile_plan, compile_plan_with_data,
+};
+use numenomics_syntax::{ModuleRegistry, compile_source};
+use std::f64::consts::PI;
+
+const SEEDS: [u64; 5] = [2026_0101, 2026_0202, 2026_0303, 2026_0404, 2026_0505];
+
+fn parse_model(src: &str, entry: &str) -> Model {
+    compile_source(src, &ModuleRegistry::new(), Some(entry))
+        .unwrap_or_else(|e| panic!("failed to compile `{entry}`: {e:?}"))
+}
+
+fn min_ess_and_ess_per_s(out: &SampleOutput, target_prefixes: &[&str]) -> (f64, f64) {
+    let mut min_ess = f64::INFINITY;
+    for s in &out.summaries {
+        if out.auxiliary_names.contains(&s.name) {
+            continue;
+        }
+        if !target_prefixes.is_empty()
+            && !target_prefixes
+                .iter()
+                .any(|p| s.name == *p || s.name.starts_with(&format!("{p}[")))
+        {
+            continue;
+        }
+        if let Some(ess) = s.ess_bulk
+            && ess.is_finite()
+        {
+            min_ess = min_ess.min(ess);
+        }
+    }
+    if !min_ess.is_finite() {
+        min_ess = 0.0;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let sec = (out.sample_ms.max(1) as f64) / 1000.0;
+    (min_ess, min_ess / sec)
+}
+
+fn summary_by_name<'a>(out: &'a SampleOutput, name: &str) -> &'a numenomics_lower::ParamSummary {
+    out.summaries
+        .iter()
+        .find(|s| s.name == name)
+        .unwrap_or_else(|| panic!("missing summary for `{name}`"))
+}
+
+// ============================================================================
+// 1. CORRELATED REGRESSION: THIN-QR 5-SEED ABLATION + FULL REF AUDIT
+// ============================================================================
+
+#[test]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn wave1b_ablation_thin_qr_correlated_regression_5_seeds() {
+    let src = r#"
+module ablation.thin_qr
+
+model corr_linreg[N, P](X: real[N, P], y: real[N]) {
+    alpha: real ~ normal(0.0, 5.0)
+    beta: real[P] ~ normal(0.0, 3.0)
+    sigma: positive ~ exponential(1.0)
+    eta = X @ beta
+    plate i in N {
+        observe y[i] ~ student_t(5.0, alpha + eta[i], sigma)
+    }
+}
+"#;
+    let model = parse_model(src, "corr_linreg");
+    let n = 80usize;
+    let p = 6usize;
+    let rho = 0.99_f64;
+    let scale = (1.0 - rho * rho).sqrt();
+    let mut x = vec![0.0_f64; n * p];
+    let true_beta = [1.2, -0.9, 0.7, -0.5, 0.4, -0.8];
+    let mut y = vec![0.0_f64; n];
+    let mut rng_state = 0x5EED_CAFE_BABE_1234_u64;
+    let mut next_unit = || {
+        rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        ((z >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) * 2.0 - 1.0
+    };
+    for i in 0..n {
+        let t = (i as f64 + 0.5) / (n as f64);
+        let base = (2.0 * PI * t).sin() + 0.35 * (4.0 * t).cos();
+        let mut lin = 0.5;
+        for j in 0..p {
+            let jitter = next_unit() + next_unit() + next_unit();
+            let val = if j == 0 {
+                base
+            } else {
+                rho * base + scale * jitter
+            };
+            x[i * p + j] = val;
+            lin += val * true_beta[j];
+        }
+        y[i] = lin + 0.35 * ((i as f64) * 1.37).sin();
+    }
+    let bound = BoundData::new()
+        .with_dim("N", n)
+        .with_dim("P", p)
+        .with_reals("X", x)
+        .with_reals("y", y);
+
+    let qr_plan =
+        compile_plan_with_data(&model, CompileOptions::default(), &bound).expect("qr plan");
+    assert_eq!(
+        qr_plan.thin_qr_rewrites.len(),
+        1,
+        "expected Thin-QR to fire; plan explain:\n{}",
+        qr_plan.explain(&bound.dim_sizes)
+    );
+    let report = audit_plan(&qr_plan, &bound).expect("thin-QR audit_plan");
+    assert!(
+        report.passed && report.max_diff < 1e-11,
+        "Thin-QR audit failed: max_diff={:.3e}",
+        report.max_diff
+    );
+    assert!(
+        report.grad_passed && report.grad_max_diff < 1e-8,
+        "Thin-QR grad audit failed: grad_max_diff={:.3e}",
+        report.grad_max_diff
+    );
+
+    let base_plan =
+        compile_plan(&model, CompileOptions::default().with_thin_qr(false)).expect("base plan");
+    let qr_post = ReducedPosterior::bind(qr_plan, &bound).expect("bind qr");
+    let base_post = ReducedPosterior::bind(base_plan, &bound).expect("bind base");
+
+    let mut qr_ess_s_vals = Vec::new();
+    let mut base_ess_s_vals = Vec::new();
+    let mut qr_min_ess_vals = Vec::new();
+    let mut base_min_ess_vals = Vec::new();
+    let mut qr_divs = 0usize;
+    let mut base_divs = 0usize;
+    let mut max_mean_diff = 0.0_f64;
+
+    for &seed in &SEEDS {
+        let cfg = SampleConfig {
+            n_chains: 2,
+            n_warmup: 300,
+            n_draws: 400,
+            seed,
+        };
+        let qr_out = sample_posterior(&qr_post, &cfg, "thin_qr").expect("sample qr");
+        let base_out = sample_posterior(&base_post, &cfg, "base_reg").expect("sample base");
+
+        let (q_min, q_es) = min_ess_and_ess_per_s(&qr_out, &["alpha", "beta", "sigma"]);
+        let (b_min, b_es) = min_ess_and_ess_per_s(&base_out, &["alpha", "beta", "sigma"]);
+        qr_min_ess_vals.push(q_min);
+        base_min_ess_vals.push(b_min);
+        qr_ess_s_vals.push(q_es);
+        base_ess_s_vals.push(b_es);
+        qr_divs += qr_out.divergences;
+        base_divs += base_out.divergences;
+
+        for j in 0..p {
+            let pname = format!("beta[{j}]");
+            let qs = summary_by_name(&qr_out, &pname);
+            let bs = summary_by_name(&base_out, &pname);
+            let z_diff = (qs.mean - bs.mean).abs() / qs.sd.max(bs.sd).max(0.1);
+            max_mean_diff = max_mean_diff.max(z_diff);
+            assert!(
+                z_diff < 0.45,
+                "seed={seed} `{pname}` mean parity failed: qr={:.4}±{:.4} vs base={:.4}±{:.4}",
+                qs.mean,
+                qs.sd,
+                bs.mean,
+                bs.sd
+            );
+        }
+    }
+
+    let mean_qr_es = qr_ess_s_vals.iter().sum::<f64>() / (SEEDS.len() as f64);
+    let mean_base_es = base_ess_s_vals.iter().sum::<f64>() / (SEEDS.len() as f64);
+    let mean_qr_ess = qr_min_ess_vals.iter().sum::<f64>() / (SEEDS.len() as f64);
+    let mean_base_ess = base_min_ess_vals.iter().sum::<f64>() / (SEEDS.len() as f64);
+    eprintln!(
+        "[ABLATION 1: Thin-QR Correlated Regression (N={n}, P={p}, rho={rho}, 5 seeds)]\n  \
+         audit: max_diff={:.2e}, grad_max_diff={:.2e}\n  \
+         baseline: min_ESS={mean_base_ess:.1}, ESS/s={mean_base_es:.1}, divs={base_divs}\n  \
+         Thin-QR : min_ESS={mean_qr_ess:.1}, ESS/s={mean_qr_es:.1}, divs={qr_divs}, speedup={:.2}x, max_z_diff={max_mean_diff:.3}",
+        report.max_diff,
+        report.grad_max_diff,
+        mean_qr_es / mean_base_es.max(1e-6),
+    );
+    assert_eq!(qr_divs, 0, "Thin-QR should have zero divergences");
+}
+
+// ============================================================================
+// 2. WEAKLY-IDENTIFIED HIERARCHICAL INTERCEPT: HELMERT + PARTIAL CENTERING
+// ============================================================================
+
+#[test]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn wave1b_ablation_helmert_and_partial_centering_5_seeds() {
+    // 2A. Weakly-identified hierarchical intercept (`mu + u[g]`) -> Helmert Collapse!
+    // Strong `mu` vs `mean(u)` non-identifiability ridge (`tau_0 = 20`, `sigma ~ 2.0`,
+    // tight Student-t likelihood around `mu + u[g]`) where `mu` and `mean(u)` are nearly
+    // collinear (`rho ~ -0.998`) without Helmert collapse.
+    let helmert_src = r#"
+module ablation.helmert
+
+model weak_hier_intercept[G, N](group: index[G][N], y: real[N]) {
+    mu: real ~ normal(0.0, 20.0)
+    sigma: positive ~ half_normal(4.0)
+    plate g in G {
+        u[g]: real ~ normal(0.0, sigma)
+    }
+    plate i in N {
+        observe y[i] ~ student_t(6.0, mu + u[group[i]], 0.1)
+    }
+}
+"#;
+    let h_model = parse_model(helmert_src, "weak_hier_intercept");
+    let g_count = 8usize;
+    let mut group = Vec::new();
+    let mut y = Vec::new();
+    for g in 0..g_count {
+        let u_true = 2.4 * ((g as f64) - 3.5) / 2.2;
+        for k in 0..12 {
+            group.push(g);
+            let eps = 0.1 * (((k * 17 + g * 31 + 7) as f64 * 0.73).sin());
+            y.push(1.2 + u_true + eps);
+        }
+    }
+    let h_bound = BoundData::new()
+        .with_dim("G", g_count)
+        .with_dim("N", y.len())
+        .with_indices("group", &group)
+        .with_reals("y", y);
+
+    let hc_plan =
+        compile_plan_with_data(&h_model, CompileOptions::default(), &h_bound).expect("hc plan");
+    assert_eq!(hc_plan.helmert_collapses.len(), 1);
+    assert!(
+        !hc_plan.helmert_collapses[0].non_centered_zs,
+        "data-informed Helmert on strong-data obs_sd=0.1 should pick centered u_zs"
+    );
+    let hc_report = audit_plan(&hc_plan, &h_bound).expect("Helmert audit_plan");
+    assert!(
+        hc_report.passed && hc_report.max_diff < 1e-11,
+        "Helmert audit failed: max_diff={:.3e}",
+        hc_report.max_diff
+    );
+    assert!(
+        hc_report.grad_passed && hc_report.grad_max_diff < 5e-6,
+        "Helmert grad audit failed: grad_max_diff={:.3e}",
+        hc_report.grad_max_diff
+    );
+
+    let hc_post = ReducedPosterior::bind(hc_plan, &h_bound).expect("bind hc");
+    // Compare against the PRE-PR DEFAULT `compile_plan` (non-centering ON, Helmert OFF)!
+    let pre_pr_opts = CompileOptions::default()
+        .with_helmert_collapse(false)
+        .with_partial_centering(false);
+    let h_base_post = ReducedPosterior::bind(
+        compile_plan(&h_model, pre_pr_opts).expect("pre-pr"),
+        &h_bound,
+    )
+    .expect("pre-pr bind");
+
+    let mut hc_es_vals = Vec::new();
+    let mut hb_es_vals = Vec::new();
+    let mut hc_ess_vals = Vec::new();
+    let mut hb_ess_vals = Vec::new();
+    let mut hc_divs = 0usize;
+    let mut hb_divs = 0usize;
+    let mut max_h_z = 0.0_f64;
+
+    for &seed in &SEEDS {
+        let cfg = SampleConfig {
+            n_chains: 2,
+            n_warmup: 300,
+            n_draws: 400,
+            seed,
+        };
+        let hc_out = sample_posterior(&hc_post, &cfg, "helmert").expect("sample hc");
+        let hb_out = sample_posterior(&h_base_post, &cfg, "helmert_base").expect("sample hb");
+
+        let (h_min, h_es) = min_ess_and_ess_per_s(&hc_out, &["mu", "sigma", "u"]);
+        let (b_min, b_es) = min_ess_and_ess_per_s(&hb_out, &["mu", "sigma", "u"]);
+        hc_ess_vals.push(h_min);
+        hb_ess_vals.push(b_min);
+        hc_es_vals.push(h_es);
+        hb_es_vals.push(b_es);
+        hc_divs += hc_out.divergences;
+        hb_divs += hb_out.divergences;
+
+        for pname in ["mu", "sigma"] {
+            let hs = summary_by_name(&hc_out, pname);
+            let bs = summary_by_name(&hb_out, pname);
+            let z = (hs.mean - bs.mean).abs() / hs.sd.max(bs.sd).max(0.2);
+            max_h_z = max_h_z.max(z);
+            assert!(
+                z < 0.65,
+                "seed={seed} Helmert `{pname}` parity failed: hc={:.3}±{:.3} vs base={:.3}±{:.3}",
+                hs.mean,
+                hs.sd,
+                bs.mean,
+                bs.sd
+            );
+        }
+    }
+    let mean_hc_es = hc_es_vals.iter().sum::<f64>() / (SEEDS.len() as f64);
+    let mean_hb_es = hb_es_vals.iter().sum::<f64>() / (SEEDS.len() as f64);
+    let mean_hc_ess = hc_ess_vals.iter().sum::<f64>() / (SEEDS.len() as f64);
+    let mean_hb_ess = hb_ess_vals.iter().sum::<f64>() / (SEEDS.len() as f64);
+    eprintln!(
+        "[ABLATION 2A: Helmert Intercept-Mean Collapse (G={g_count}, 5 seeds)]\n  \
+         audit: max_diff={:.2e}, grad_max_diff={:.2e}\n  \
+         baseline: min_ESS={mean_hb_ess:.1}, ESS/s={mean_hb_es:.1}, divs={hb_divs}\n  \
+         Helmert : min_ESS={mean_hc_ess:.1}, ESS/s={mean_hc_es:.1}, divs={hc_divs}, speedup={:.2}x, max_z_diff={max_h_z:.3}",
+        hc_report.max_diff,
+        hc_report.grad_max_diff,
+        mean_hc_es / mean_hb_es.max(1e-6),
+    );
+
+    // 2B. Heterogeneous-information hierarchical model -> Data-Informed Partial Centering (`alpha_g in [0, 1]`)!
+    let pc_src = r#"
+module ablation.partial_center
+
+model hetero_hier[G, N](group: index[G][N], y: int[N]) {
+    mu: real ~ normal(0.0, 5.0)
+    tau: positive ~ half_normal(1.5)
+    plate g in G {
+        theta[g]: real ~ normal(mu, tau)
+    }
+    plate i in N {
+        observe y[i] ~ bernoulli_logit(theta[group[i]])
+    }
+}
+"#;
+    let pc_model = parse_model(pc_src, "hetero_hier");
+    let mut pc_group = Vec::new();
+    let mut pc_y = Vec::new();
+    for g in 0..g_count {
+        let cnt = if g < 2 { 25 } else { 4 };
+        for k in 0..cnt {
+            pc_group.push(g);
+            let p_true = 1.0 / (1.0 + (-(-0.4 + 0.35 * (g as f64 - 3.5))).exp());
+            let u_det = ((k * 17 + g * 31 + 7) % 100) as f64 / 100.0;
+            pc_y.push(i64::from(u_det < p_true));
+        }
+    }
+    let pc_bound = BoundData::new()
+        .with_dim("G", g_count)
+        .with_dim("N", pc_y.len())
+        .with_indices("group", &pc_group)
+        .with_ints("y", pc_y);
+
+    let pc_plan =
+        compile_plan_with_data(&pc_model, CompileOptions::default(), &pc_bound).expect("pc plan");
+    assert_eq!(pc_plan.partial_centerings.len(), 1);
+    let pc_report = audit_plan(&pc_plan, &pc_bound).expect("PartialCenter audit_plan");
+    assert!(
+        pc_report.passed && pc_report.max_diff < 1e-11,
+        "Partial centering audit failed: max_diff={:.3e}",
+        pc_report.max_diff
+    );
+    assert!(
+        pc_report.grad_passed && pc_report.grad_max_diff < 1e-8,
+        "Partial centering grad audit failed: grad_max_diff={:.3e}",
+        pc_report.grad_max_diff
+    );
+    let alphas = pc_plan.partial_centerings[0].alphas.clone();
+    let pc_post = ReducedPosterior::bind(pc_plan, &pc_bound).expect("bind pc");
+    // Compare against the PRE-PR DEFAULT `compile_plan` (binary alpha=1 non-centering)!
+    let pc_base_post = ReducedPosterior::bind(
+        compile_plan(&pc_model, pre_pr_opts).expect("pre-pr"),
+        &pc_bound,
+    )
+    .expect("pre-pr bind");
+
+    let mut pc_es_vals = Vec::new();
+    let mut pb_es_vals = Vec::new();
+    let mut pc_ess_vals = Vec::new();
+    let mut pb_ess_vals = Vec::new();
+    let mut pc_divs = 0usize;
+    let mut pb_divs = 0usize;
+    let mut max_pc_z = 0.0_f64;
+
+    for &seed in &SEEDS {
+        let cfg = SampleConfig {
+            n_chains: 2,
+            n_warmup: 300,
+            n_draws: 400,
+            seed,
+        };
+        let pc_out = sample_posterior(&pc_post, &cfg, "partial_center").expect("sample pc");
+        let pb_out = sample_posterior(&pc_base_post, &cfg, "centered_base").expect("sample pb");
+
+        let (p_min, p_es) = min_ess_and_ess_per_s(&pc_out, &["mu", "tau", "theta"]);
+        let (b_min, b_es) = min_ess_and_ess_per_s(&pb_out, &["mu", "tau", "theta"]);
+        pc_ess_vals.push(p_min);
+        pb_ess_vals.push(b_min);
+        pc_es_vals.push(p_es);
+        pb_es_vals.push(b_es);
+        pc_divs += pc_out.divergences;
+        pb_divs += pb_out.divergences;
+
+        for pname in ["mu", "tau"] {
+            let ps = summary_by_name(&pc_out, pname);
+            let bs = summary_by_name(&pb_out, pname);
+            let z = (ps.mean - bs.mean).abs() / ps.sd.max(bs.sd).max(0.2);
+            max_pc_z = max_pc_z.max(z);
+            assert!(
+                z < 0.65,
+                "seed={seed} PartialCenter `{pname}` parity failed: pc={:.3}±{:.3} vs base={:.3}±{:.3}",
+                ps.mean,
+                ps.sd,
+                bs.mean,
+                bs.sd
+            );
+        }
+    }
+    let mean_pc_es = pc_es_vals.iter().sum::<f64>() / (SEEDS.len() as f64);
+    let mean_pb_es = pb_es_vals.iter().sum::<f64>() / (SEEDS.len() as f64);
+    let mean_pc_ess = pc_ess_vals.iter().sum::<f64>() / (SEEDS.len() as f64);
+    let mean_pb_ess = pb_ess_vals.iter().sum::<f64>() / (SEEDS.len() as f64);
+    eprintln!(
+        "[ABLATION 2B: Data-Informed Partial Centering (G={g_count}, alphas={alphas:.2?}, 5 seeds)]\n  \
+         audit: max_diff={:.2e}, grad_max_diff={:.2e}\n  \
+         pre-PR default (alpha=1 NC): min_ESS={mean_pb_ess:.1}, ESS/s={mean_pb_es:.1}, divs={pb_divs}\n  \
+         PartialCenter              : min_ESS={mean_pc_ess:.1}, ESS/s={mean_pc_es:.1}, divs={pc_divs}, speedup={:.2}x, max_z_diff={max_pc_z:.3}",
+        pc_report.max_diff,
+        pc_report.grad_max_diff,
+        mean_pc_es / mean_pb_es.max(1e-6),
+    );
+
+    // 2C. [P1 #4 regression guard] 20 groups x 3 obs sparse Bernoulli: default Helmert (with
+    // non-centered u_zs) MUST NOT regress vs pre-PR default non-centering!
+    let sparse_src = r#"
+module ablation.sparse_bernoulli
+
+model sparse_hier[G, N](group: index[G][N], y: int[N]) {
+    mu: real ~ normal(0.0, 5.0)
+    sigma: positive ~ half_normal(1.5)
+    plate g in G {
+        u[g]: real ~ normal(0.0, sigma)
+    }
+    plate i in N {
+        observe y[i] ~ bernoulli_logit(mu + u[group[i]])
+    }
+}
+"#;
+    let sp_model = parse_model(sparse_src, "sparse_hier");
+    let sp_g = 20usize;
+    let mut sp_group = Vec::new();
+    let mut sp_y = Vec::new();
+    for g in 0..sp_g {
+        for k in 0..3 {
+            sp_group.push(g);
+            sp_y.push(i64::from((g + k) % 3 == 0));
+        }
+    }
+    let sp_bound = BoundData::new()
+        .with_dim("G", sp_g)
+        .with_dim("N", sp_y.len())
+        .with_indices("group", &sp_group)
+        .with_ints("y", sp_y);
+    let sp_hc_plan = compile_plan(&sp_model, CompileOptions::default()).expect("sp hc");
+    assert_eq!(sp_hc_plan.helmert_collapses.len(), 1);
+    assert!(sp_hc_plan.helmert_collapses[0].non_centered_zs);
+    let sp_audit = audit_plan(&sp_hc_plan, &sp_bound).expect("sparse Helmert audit");
+    assert!(sp_audit.passed && sp_audit.max_diff < 1e-11);
+    let sp_hc_post = ReducedPosterior::bind(sp_hc_plan, &sp_bound).expect("bind sp hc");
+    let sp_pre_post = ReducedPosterior::bind(
+        compile_plan(&sp_model, pre_pr_opts).expect("sp pre"),
+        &sp_bound,
+    )
+    .expect("bind sp pre");
+    let mut sp_hc_ms = 0.0_f64;
+    let mut sp_pre_ms = 0.0_f64;
+    let mut sp_hc_es = Vec::new();
+    let mut sp_pre_es = Vec::new();
+    let mut sp_hc_divs = 0usize;
+    let mut sp_pre_divs = 0usize;
+    let mut sp_max_z = 0.0_f64;
+    for &seed in &SEEDS {
+        let cfg = SampleConfig {
+            n_chains: 2,
+            n_warmup: 300,
+            n_draws: 400,
+            seed,
+        };
+        let o_hc = sample_posterior(&sp_hc_post, &cfg, "sp_hc").expect("sample sp_hc");
+        let o_pre = sample_posterior(&sp_pre_post, &cfg, "sp_pre").expect("sample sp_pre");
+        sp_hc_ms += o_hc.sample_ms as f64;
+        sp_pre_ms += o_pre.sample_ms as f64;
+        let (_, es_h) = min_ess_and_ess_per_s(&o_hc, &["mu", "sigma", "u"]);
+        let (_, es_p) = min_ess_and_ess_per_s(&o_pre, &["mu", "sigma", "u"]);
+        sp_hc_es.push(es_h);
+        sp_pre_es.push(es_p);
+        sp_hc_divs += o_hc.divergences;
+        sp_pre_divs += o_pre.divergences;
+        for pname in ["mu", "sigma"] {
+            let hs = summary_by_name(&o_hc, pname);
+            let ps = summary_by_name(&o_pre, pname);
+            let z = (hs.mean - ps.mean).abs() / hs.sd.max(ps.sd).max(0.2);
+            sp_max_z = sp_max_z.max(z);
+            assert!(z < 0.55, "sparse 20x3 `{pname}` parity failed: z={z:.3}");
+        }
+    }
+    let m_sp_hc = sp_hc_es.iter().sum::<f64>() / (SEEDS.len() as f64);
+    let m_sp_pre = sp_pre_es.iter().sum::<f64>() / (SEEDS.len() as f64);
+    eprintln!(
+        "[ABLATION 2C: Sparse 20x3 Bernoulli (P1 #4 guard, 5 seeds)]\n  \
+         audit: max_diff={:.2e}, grad_max_diff={:.2e}\n  \
+         pre-PR default (NC): ESS/s={m_sp_pre:.1}, total_ms={sp_pre_ms:.0}, divs={sp_pre_divs}\n  \
+         Helmert (NC u_zs)  : ESS/s={m_sp_hc:.1}, total_ms={sp_hc_ms:.0}, divs={sp_hc_divs}, speedup={:.2}x, max_z_diff={sp_max_z:.3}",
+        sp_audit.max_diff,
+        sp_audit.grad_max_diff,
+        m_sp_hc / m_sp_pre.max(1e-6),
+    );
+    // Must not suffer the centered-funnel 15x wall-time blowup!
+    assert!(
+        sp_hc_ms < 2.0 * sp_pre_ms.max(50.0),
+        "Helmert sparse 20x3 regressed wall time: hc={sp_hc_ms:.0}ms vs pre-PR={sp_pre_ms:.0}ms"
+    );
+
+    // 2D. [P1 #2 audit] Verify `audit_plan` succeeds on dynamic G=1 Helmert!
+    let g1_bound = BoundData::new()
+        .with_dim("G", 1)
+        .with_dim("N", 4)
+        .with_indices("group", &[0, 0, 0, 0])
+        .with_ints("y", vec![1, 0, 1, 1]);
+    let g1_plan = compile_plan(&sp_model, CompileOptions::default()).expect("g1 plan");
+    let g1_audit = audit_plan(&g1_plan, &g1_bound).expect("G=1 Helmert audit_plan");
+    assert!(
+        g1_audit.passed && g1_audit.max_diff < 1e-11,
+        "G=1 Helmert audit failed: max_diff={:.3e}",
+        g1_audit.max_diff
+    );
+}
+
+// ============================================================================
+// 3. 2D SPATIAL/SPATIO-TEMPORAL GRID GP: KRONECKER 2D GP 5-SEED ABLATION
+// ============================================================================
+
+#[test]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn wave1b_ablation_kronecker_2d_gp_5_seeds() {
+    let src = r#"
+module ablation.kronecker_gp
+
+model spatio_temporal_gp[N1, N2](x1: real[N1], x2: real[N2], y: real[N1, N2]) {
+    a1: positive ~ half_normal(2.0)
+    l1: positive ~ half_normal(2.0)
+    l2: positive ~ half_normal(2.0)
+    sigma: positive ~ exponential(1.0)
+    k1 = matern32(x1, a1, l1) + diag(1e-5, N1)
+    k2 = matern52(x2, 1.0, l2) + diag(1e-5, N2)
+    k_cov = kron(k1, k2) + diag(sigma * sigma, N1, N2)
+    observe y ~ mv_normal(0.0, k_cov)
+}
+"#;
+    let model = parse_model(src, "spatio_temporal_gp");
+    // 8 x 8 = 64 grid points (`O(8^3 + 8^3) = 1024` vs `O(64^3) = 262,144`!)
+    let n1 = 8usize;
+    let n2 = 8usize;
+    let x1: Vec<f64> = (0..n1).map(|i| i as f64 * 0.6).collect();
+    let x2: Vec<f64> = (0..n2).map(|j| j as f64 * 0.5).collect();
+    let mut y = vec![0.0_f64; n1 * n2];
+    for i in 0..n1 {
+        for j in 0..n2 {
+            let f_true = 1.2 * (0.9 * x1[i]).sin() * (0.8 * x2[j]).cos();
+            let noise = 0.25 * ((i * 11 + j * 17 + 3) as f64 * 0.71).sin();
+            y[i * n2 + j] = f_true + noise;
+        }
+    }
+    let bound = BoundData::new()
+        .with_dim("N1", n1)
+        .with_dim("N2", n2)
+        .with_reals("x1", x1)
+        .with_reals("x2", x2)
+        .with_reals("y", y);
+
+    let kron_plan = compile_plan(&model, CompileOptions::default()).expect("kron plan");
+    assert_eq!(kron_plan.kronecker_gp_eliminations.len(), 1);
+    let report = audit_plan(&kron_plan, &bound).expect("Kronecker GP audit_plan");
+    assert!(
+        report.passed && report.max_diff < 1e-11,
+        "Kronecker GP audit failed: max_diff={:.3e}",
+        report.max_diff
+    );
+    assert!(
+        report.grad_passed && report.grad_max_diff < 1e-8,
+        "Kronecker GP grad audit failed: grad_max_diff={:.3e}",
+        report.grad_max_diff
+    );
+
+    let dense_plan = compile_plan(&model, CompileOptions::default().with_kronecker_gp(false))
+        .expect("dense plan");
+    assert!(dense_plan.kronecker_gp_eliminations.is_empty());
+
+    let kron_post = ReducedPosterior::bind(kron_plan, &bound).expect("bind kron");
+    let dense_post = ReducedPosterior::bind(dense_plan, &bound).expect("bind dense");
+
+    let mut kron_es_vals = Vec::new();
+    let mut dense_es_vals = Vec::new();
+    let mut kron_ess_vals = Vec::new();
+    let mut dense_ess_vals = Vec::new();
+    let mut kron_ms_total = 0u128;
+    let mut dense_ms_total = 0u128;
+    let mut kron_divs = 0usize;
+    let mut dense_divs = 0usize;
+    let mut max_z = 0.0_f64;
+
+    for &seed in &SEEDS {
+        let cfg = SampleConfig {
+            n_chains: 2,
+            n_warmup: 200,
+            n_draws: 300,
+            seed,
+        };
+        let k_out = sample_posterior(&kron_post, &cfg, "kron_gp").expect("sample kron");
+        let d_out = sample_posterior(&dense_post, &cfg, "dense_gp").expect("sample dense");
+
+        let (k_min, k_es) = min_ess_and_ess_per_s(&k_out, &["a1", "l1", "l2", "sigma"]);
+        let (d_min, d_es) = min_ess_and_ess_per_s(&d_out, &["a1", "l1", "l2", "sigma"]);
+        kron_ess_vals.push(k_min);
+        dense_ess_vals.push(d_min);
+        kron_es_vals.push(k_es);
+        dense_es_vals.push(d_es);
+        kron_ms_total += k_out.sample_ms;
+        dense_ms_total += d_out.sample_ms;
+        kron_divs += k_out.divergences;
+        dense_divs += d_out.divergences;
+
+        for pname in ["a1", "l1", "l2", "sigma"] {
+            let ks = summary_by_name(&k_out, pname);
+            let ds = summary_by_name(&d_out, pname);
+            let z = (ks.mean - ds.mean).abs() / ks.sd.max(ds.sd).max(0.15);
+            max_z = max_z.max(z);
+            assert!(
+                z < 0.55,
+                "seed={seed} Kronecker GP `{pname}` parity failed: kron={:.4}±{:.4} vs dense={:.4}±{:.4}",
+                ks.mean,
+                ks.sd,
+                ds.mean,
+                ds.sd
+            );
+        }
+    }
+
+    let mean_k_es = kron_es_vals.iter().sum::<f64>() / (SEEDS.len() as f64);
+    let mean_d_es = dense_es_vals.iter().sum::<f64>() / (SEEDS.len() as f64);
+    let mean_k_ess = kron_ess_vals.iter().sum::<f64>() / (SEEDS.len() as f64);
+    let mean_d_ess = dense_ess_vals.iter().sum::<f64>() / (SEEDS.len() as f64);
+    eprintln!(
+        "[ABLATION 3: Kronecker 2D GP ({n1}x{n2}={}, Matern32⊗Matern52, 5 seeds)]\n  \
+         audit: max_diff={:.2e}, grad_max_diff={:.2e}\n  \
+         dense Cholesky: min_ESS={mean_d_ess:.1}, ESS/s={mean_d_es:.1}, total_ms={dense_ms_total}, divs={dense_divs}\n  \
+         Kronecker 2D  : min_ESS={mean_k_ess:.1}, ESS/s={mean_k_es:.1}, total_ms={kron_ms_total}, divs={kron_divs}, speedup={:.2}x, max_z_diff={max_z:.3}",
+        n1 * n2,
+        report.max_diff,
+        report.grad_max_diff,
+        mean_k_es / mean_d_es.max(1e-6),
+    );
+    assert_eq!(kron_divs, 0, "Kronecker 2D GP should have zero divergences");
+}

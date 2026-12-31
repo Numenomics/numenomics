@@ -7,7 +7,12 @@ use crate::dense_gp::{
 };
 use crate::dynamic_block::{DynamicBlockElimination, eliminate_dynamic_block_with_declines};
 use crate::fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
+use crate::helmert_collapse::{HelmertCollapseRewrite, helmert_collapse_one_with_options};
 use crate::hmm_marginal::{HmmEmissionArgSpec, HmmMarginalElimination, eliminate_hmm_marginal};
+use crate::kronecker_gp::{
+    KroneckerGpDecline, KroneckerGpElimination, collect_kronecker_gp_referenced_vars,
+    eliminate_kronecker_gp, kronecker_gp_bindable_in_density,
+};
 use crate::logquad::{
     BlockDiagElimination, collect_expr_vars, derive_bijectors, eliminate_block_diag_logquad,
     skipped_logquad_decisions,
@@ -20,7 +25,12 @@ use crate::logquad_nc::{
     BlockDiagNcMvElimination, eliminate_non_centered_block_diag_logquad,
     eliminate_non_centered_block_diag_mv,
 };
-use crate::non_center::{NonCenterRewrite, non_center_one_with_reserved};
+use crate::non_center::{
+    NonCenterRewrite, PartialCenterRewrite, non_center_one_with_reserved,
+    partial_center_one_with_data,
+};
+use crate::runtime::BoundData;
+use crate::thin_qr::{ThinQrConfig, ThinQrRewrite, thin_qr_one_with_data};
 use numenomics_cert::{
     CertError, CertWitness, ConjugateFamily, ConjugateObsAccess, ObsIndexSpec, RewriteCertificate,
     verify_certificate,
@@ -51,6 +61,7 @@ pub enum PassError {
 
 /// Configuration controlling the fixed pass stack prefix (`optimize = 0..=7`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct CompileOptions {
     /// Maximum pass number to run (`0..=7`). Default is `6`.
     pub optimize: u8,
@@ -68,6 +79,20 @@ pub struct CompileOptions {
     /// Enables certified Pass 4 dynamic sparse Gaussian block marginalization
     /// (`Numenomics/pudding#153`, `Cascade.Transforms.DynamicBlock` + Takahashi VJP).
     pub enable_dynamic_block: bool,
+    /// Enables certified Pass 4 separable Kronecker 2D GP spectral marginalization
+    /// (`pudding@7693f8fb`, `NumenomicsPPL.KroneckerGpV010`).
+    pub enable_kronecker_gp: bool,
+    /// Enables certified Pass 5 automatic Stan-scaled thin-QR orthogonalization when concrete
+    /// design-matrix data is supplied via [`compile_plan_with_data`] (`pudding@7693f8fb`,
+    /// `NumenomicsPPL.thinQR_soundRewrite`).
+    pub enable_thin_qr: bool,
+    /// Enables certified Pass 5 Helmert intercept-mean collapse (`pudding@7693f8fb`,
+    /// `NumenomicsPPL.helmert_interceptMean_collapse_fiberwise`).
+    pub enable_helmert_collapse: bool,
+    /// Enables certified Pass 5 data-informed continuous per-group partial centering
+    /// (`alpha_g in [0, 1]`) when concrete data is supplied via [`compile_plan_with_data`]
+    /// (`pudding@7693f8fb`, `NumenomicsPPL.partialCenter_hierarchical_sound`).
+    pub enable_partial_centering: bool,
 }
 
 impl Default for CompileOptions {
@@ -77,6 +102,10 @@ impl Default for CompileOptions {
             certified: true,
             enable_dense_gp: true,
             enable_dynamic_block: true,
+            enable_kronecker_gp: true,
+            enable_thin_qr: true,
+            enable_helmert_collapse: true,
+            enable_partial_centering: true,
         }
     }
 }
@@ -93,6 +122,34 @@ impl CompileOptions {
     #[must_use]
     pub const fn with_dynamic_block(mut self, enable: bool) -> Self {
         self.enable_dynamic_block = enable;
+        self
+    }
+
+    /// Returns a copy of these options with [`Self::enable_kronecker_gp`] set.
+    #[must_use]
+    pub const fn with_kronecker_gp(mut self, enable: bool) -> Self {
+        self.enable_kronecker_gp = enable;
+        self
+    }
+
+    /// Returns a copy of these options with [`Self::enable_thin_qr`] set.
+    #[must_use]
+    pub const fn with_thin_qr(mut self, enable: bool) -> Self {
+        self.enable_thin_qr = enable;
+        self
+    }
+
+    /// Returns a copy of these options with [`Self::enable_helmert_collapse`] set.
+    #[must_use]
+    pub const fn with_helmert_collapse(mut self, enable: bool) -> Self {
+        self.enable_helmert_collapse = enable;
+        self
+    }
+
+    /// Returns a copy of these options with [`Self::enable_partial_centering`] set.
+    #[must_use]
+    pub const fn with_partial_centering(mut self, enable: bool) -> Self {
+        self.enable_partial_centering = enable;
         self
     }
 }
@@ -151,6 +208,10 @@ pub struct CompiledPlan {
     pub nc_mv_eliminations: Vec<BlockDiagNcMvElimination>,
     /// Certified Pass 4 dense RBF GP eliminations (`NumenomicsPPL.denseGp_sound`) applied in order.
     pub dense_gp_eliminations: Vec<DenseGpElimination>,
+    /// Certified Pass 4 separable Kronecker 2D GP eliminations (`NumenomicsPPL.KroneckerGpV010`).
+    pub kronecker_gp_eliminations: Vec<KroneckerGpElimination>,
+    /// Decline diagnostics for 2D GP candidates outside the certified Kronecker 2D GP subset.
+    pub kronecker_gp_declines: Vec<KroneckerGpDecline>,
     /// Certified Pass 4 dynamic sparse Gaussian block eliminations
     /// (`Cascade.Transforms.DynamicBlock.dynamicBlock_logMarginal_deriv`) applied in order.
     pub dynamic_block_eliminations: Vec<DynamicBlockElimination>,
@@ -163,6 +224,12 @@ pub struct CompiledPlan {
     /// Explicit Lean soundness contract decline diagnostics for structurally matched GP blocks
     /// falling outside the certified `NumenomicsPPL.denseGp_sound` subset.
     pub dense_gp_cert_declines: Vec<DenseGpCertDecline>,
+    /// Certified Pass 5 automatic Stan-scaled thin-QR orthogonalizations applied in order.
+    pub thin_qr_rewrites: Vec<ThinQrRewrite>,
+    /// Certified Pass 5 Helmert intercept-mean collapses applied in order.
+    pub helmert_collapses: Vec<HelmertCollapseRewrite>,
+    /// Certified Pass 5 continuous per-group partial centerings (`alpha_g in [0, 1]`) applied in order.
+    pub partial_centerings: Vec<PartialCenterRewrite>,
     /// Certified Pass 5 automatic Gaussian non-centerings applied in order.
     pub non_centerings: Vec<NonCenterRewrite>,
     /// Typed Pass 6 bijectors applied (`Constrained -> Unconstrained`).
@@ -190,8 +257,12 @@ impl CompiledPlan {
                 + self.mv_eliminations.len()
                 + self.nc_mv_eliminations.len()
                 + self.dense_gp_eliminations.len()
+                + self.kronecker_gp_eliminations.len()
                 + self.dynamic_block_eliminations.len()
                 + self.conjugate_eliminations.len()
+                + self.thin_qr_rewrites.len()
+                + self.helmert_collapses.len()
+                + self.partial_centerings.len()
                 + self.non_centerings.len(),
         );
         for fp in &self.fp_stabilizations {
@@ -270,6 +341,20 @@ impl CompiledPlan {
                 certificate: &gp.certificate,
             });
         }
+        for kgp in &self.kronecker_gp_eliminations {
+            steps.push(PlanCertificateStep {
+                pass: 4,
+                target: Cow::Borrowed(
+                    kgp.eliminated_name
+                        .as_deref()
+                        .unwrap_or(kgp.obs_var_name.as_str()),
+                ),
+                family: "Kronecker 2D GP (spectral)",
+                evidence: &kgp.rewrite.evidence,
+                post: &kgp.rewrite.post,
+                certificate: &kgp.certificate,
+            });
+        }
         for db in &self.dynamic_block_eliminations {
             let names = db
                 .vars
@@ -299,6 +384,36 @@ impl CompiledPlan {
                 evidence: &conj.rewrite.evidence,
                 post: &conj.rewrite.post,
                 certificate: &conj.certificate,
+            });
+        }
+        for qr in &self.thin_qr_rewrites {
+            steps.push(PlanCertificateStep {
+                pass: 5,
+                target: Cow::Borrowed(&qr.beta_name),
+                family: "Stan-scaled thin-QR",
+                evidence: &qr.rewrite.evidence,
+                post: &qr.rewrite.post,
+                certificate: &qr.certificate,
+            });
+        }
+        for hc in &self.helmert_collapses {
+            steps.push(PlanCertificateStep {
+                pass: 5,
+                target: Cow::Owned(format!("{}+{}", hc.intercept_name, hc.group_name)),
+                family: "Helmert intercept-mean collapse",
+                evidence: &hc.rewrite.evidence,
+                post: &hc.rewrite.post,
+                certificate: &hc.certificate,
+            });
+        }
+        for pc in &self.partial_centerings {
+            steps.push(PlanCertificateStep {
+                pass: 5,
+                target: Cow::Borrowed(&pc.centered_name),
+                family: "partial centering",
+                evidence: &pc.rewrite.evidence,
+                post: &pc.rewrite.post,
+                certificate: &pc.certificate,
             });
         }
         for nc in &self.non_centerings {
@@ -340,16 +455,19 @@ impl CompiledPlan {
         Ok(steps)
     }
 
-    /// Validates every executable Pass 3 HMM and Pass 4 wrapper field (HMM forward/FFBS, 1D
-    /// centered, 1D non-centered, multi-obs, MV centered, MV non-centered, dense GP, and dynamic
-    /// block — including conditional reconstruction kernel metadata) against its certified witness
-    /// and step pre-density.
+    /// Validates every executable Pass 3, Pass 4, and Pass 5 rewrite wrapper field (HMM
+    /// forward/FFBS, 1D centered/non-centered/multi-obs `LogQuad`, MV centered/non-centered
+    /// `BlockDiag`, dense RBF GP, separable Kronecker 2D GP, dynamic sparse Gaussian block,
+    /// non-Gaussian conjugate elimination, Stan-scaled Thin-QR, Helmert intercept-mean collapse,
+    /// and continuous partial centering — including conditional reconstruction kernel metadata)
+    /// against its certified witness and step pre-density.
     ///
     /// Called by both [`Self::replay_certificates`] and [`crate::runtime::ReducedPosterior::bind`]
     /// so untrusted wrapper tampering can never bypass certified witnesses.
     ///
     /// # Errors
-    /// Returns [`CertError`] if any Pass 3 or Pass 4 wrapper diverges from its certified witness.
+    /// Returns [`CertError`] if any certified Pass 3, Pass 4, or Pass 5 wrapper diverges from its
+    /// certified witness.
     pub fn verify_pass4_wrappers(&self) -> Result<(), CertError> {
         let mut step_pre = &self.pre_density;
         for fp in &self.fp_stabilizations {
@@ -379,6 +497,10 @@ impl CompiledPlan {
             verify_dense_gp_wrapper_matches_cert(step_pre, gp)?;
             step_pre = &gp.rewrite.post;
         }
+        for kgp in &self.kronecker_gp_eliminations {
+            verify_kronecker_gp_wrapper_matches_cert(step_pre, kgp)?;
+            step_pre = &kgp.rewrite.post;
+        }
         for db in &self.dynamic_block_eliminations {
             verify_dynamic_block_wrapper_matches_cert(step_pre, db)?;
             step_pre = &db.rewrite.post;
@@ -386,6 +508,18 @@ impl CompiledPlan {
         for conj in &self.conjugate_eliminations {
             verify_conjugate_wrapper_matches_cert(step_pre, conj)?;
             step_pre = &conj.rewrite.post;
+        }
+        for qr in &self.thin_qr_rewrites {
+            verify_thin_qr_wrapper_matches_cert(step_pre, qr)?;
+            step_pre = &qr.rewrite.post;
+        }
+        for hc in &self.helmert_collapses {
+            verify_helmert_wrapper_matches_cert(step_pre, hc)?;
+            step_pre = &hc.rewrite.post;
+        }
+        for pc in &self.partial_centerings {
+            verify_partial_center_wrapper_matches_cert(step_pre, pc)?;
+            step_pre = &pc.rewrite.post;
         }
         Ok(())
     }
@@ -428,17 +562,24 @@ impl CompiledPlan {
             || !self.nc_mv_eliminations.is_empty()
             || !self.dynamic_block_eliminations.is_empty()
             || !self.conjugate_eliminations.is_empty();
-        let has_dense_gp = !self.dense_gp_eliminations.is_empty();
+        let has_dense_gp =
+            !self.dense_gp_eliminations.is_empty() || !self.kronecker_gp_eliminations.is_empty();
         let recon_note = if !self.hmm_marginals.is_empty() && (has_gauss_elim || has_dense_gp) {
             "FFBS + exact conditional reconstruction enabled"
         } else if !self.hmm_marginals.is_empty() {
             "FFBS discrete reconstruction enabled"
+        } else if !self.kronecker_gp_eliminations.is_empty() {
+            "Kronecker 2D GP spectral reconstruction enabled"
         } else if has_dense_gp && has_gauss_elim {
             "exact conditional + Matheron GP reconstruction enabled"
         } else if has_dense_gp {
             "non-deduplicating Matheron GP reconstruction enabled"
         } else if has_gauss_elim {
             "exact conditional reconstruction enabled"
+        } else if !self.helmert_collapses.is_empty() {
+            "Helmert exact conditional redraw enabled"
+        } else if !self.partial_centerings.is_empty() || !self.thin_qr_rewrites.is_empty() {
+            "certified Pass 5 reparameterization reconstruction enabled"
         } else if !self.non_centerings.is_empty() {
             "non-centered reconstruction enabled"
         } else {
@@ -484,13 +625,40 @@ impl CompileOptions {
     }
 }
 
-/// Runs the fixed pass stack (`0..=opts.optimize`) on `model`.
+/// Runs the fixed data-independent pass stack (`0..=opts.optimize`) on `model`.
+///
+/// This is the default entry point used by [`PlanCache`], CLI, Python, and WASM bindings because
+/// the resulting [`CompiledPlan`] depends only on `(model, opts)` and is safe to cache across
+/// datasets. Structural passes that do not require concrete data (including Pass 4 Kronecker 2D
+/// GP and Pass 5 Helmert intercept-mean collapse) run here automatically; data-informed passes
+/// (Stan-scaled Thin-QR and per-group continuous partial centering) are opt-in via
+/// [`compile_plan_with_data`] so dataset-specific decisions never leak into [`PlanCache`].
 ///
 /// # Errors
 /// Returns [`PassError::Check`] on static model errors, or [`PassError::Cert`] if any emitted
 /// certificate fails trusted replay or, under `opts.certified`, if a rewrite is not `Proved`.
 pub fn compile_plan(model: &Model, opts: CompileOptions) -> Result<CompiledPlan, PassError> {
-    compile_with_passes(model, opts, opts.optimize >= 6)
+    compile_with_passes(model, opts, opts.optimize >= 6, None)
+}
+
+/// Opt-in data-informed entry point running the fixed pass stack (`0..=opts.optimize`) on
+/// `model` with concrete `data`, enabling certified Pass 5 passes that depend on bound data:
+/// - Stan-scaled Thin-QR orthogonalization (`enable_thin_qr`, verifying `rank(X) == P`, `N >= 2`,
+///   `P >= 2`, scaled condition number `<= 1e8`, and collinearity/conditioning on `data`)
+/// - Continuous per-group partial centering (`enable_partial_centering`, computing closed-form
+///   empirical group information ratios `alpha_g in [0, 1]` from `data`).
+///
+/// Plans produced here are dataset-specific and must not be stored in [`PlanCache`].
+///
+/// # Errors
+/// Returns [`PassError::Check`] on static model errors, or [`PassError::Cert`] if any emitted
+/// certificate fails trusted replay or, under `opts.certified`, if a rewrite is not `Proved`.
+pub fn compile_plan_with_data(
+    model: &Model,
+    opts: CompileOptions,
+    data: &BoundData,
+) -> Result<CompiledPlan, PassError> {
+    compile_with_passes(model, opts, opts.optimize >= 6, Some(data))
 }
 
 /// Compiles `model` in pure black-box mode: Pass 0 static validation plus Pass 6
@@ -508,8 +676,13 @@ pub fn compile_black_box(model: &Model) -> Result<CompiledPlan, PassError> {
             certified: true,
             enable_dense_gp: false,
             enable_dynamic_block: false,
+            enable_kronecker_gp: false,
+            enable_thin_qr: false,
+            enable_helmert_collapse: false,
+            enable_partial_centering: false,
         },
         true,
+        None,
     )
 }
 
@@ -518,6 +691,7 @@ fn compile_with_passes(
     model: &Model,
     opts: CompileOptions,
     apply_bijectors: bool,
+    data: Option<&BoundData>,
 ) -> Result<CompiledPlan, PassError> {
     check_model(model).map_err(PassError::Check)?;
     let optimize = opts.optimize;
@@ -533,10 +707,15 @@ fn compile_with_passes(
     let mut mv_eliminations = Vec::new();
     let mut nc_mv_eliminations = Vec::new();
     let mut dense_gp_eliminations = Vec::new();
+    let mut kronecker_gp_eliminations = Vec::new();
+    let mut kronecker_gp_declines = Vec::new();
     let mut dynamic_block_eliminations = Vec::new();
     let mut conjugate_eliminations = Vec::new();
     let mut dense_gp_analysis = DenseGpAnalysis::default();
     let mut dense_gp_cert_declines = Vec::new();
+    let mut thin_qr_rewrites = Vec::new();
+    let mut helmert_collapses = Vec::new();
+    let mut partial_centerings = Vec::new();
     let mut non_centerings = Vec::new();
 
     // Pass 1: Floating-point expression stabilization (to fixed point).
@@ -653,6 +832,26 @@ fn compile_with_passes(
             dense_gp_analysis = analysis;
             dense_gp_cert_declines = cert_declines;
             decisions.extend(decline_decisions);
+        }
+        if opts.enable_kronecker_gp {
+            let mut kgp_declines = Vec::new();
+            while let Some(kgp) = eliminate_kronecker_gp(&current, &mut kgp_declines)? {
+                opts.admit(&kgp.rewrite, &kgp.certificate)?;
+                decisions.push(kgp.rewrite.explain.clone());
+                current = kgp.rewrite.post.clone();
+                kronecker_gp_eliminations.push(kgp);
+            }
+            for dec in &kgp_declines {
+                decisions.push(Decision {
+                    pass: 4,
+                    rule: RuleId::new(numenomics_cert::RULE_KRONECKER_GP_MARGINAL),
+                    status: DecisionStatus::Refused,
+                    reason: format!("{}: declined: {}", dec.target_name, dec.reason),
+                    spans: vec![dec.span],
+                    predicted_cost: None,
+                });
+            }
+            kronecker_gp_declines = kgp_declines;
         }
         if opts.enable_dynamic_block {
             let mut db_declines = Vec::new();
@@ -854,6 +1053,24 @@ fn compile_with_passes(
                 &gp.rewrite.explain.spans,
             );
         }
+        for kgp in &kronecker_gp_eliminations {
+            let mut kgp_refs = Vec::new();
+            collect_kronecker_gp_referenced_vars(&current, kgp, &mut kgp_refs);
+            let owner = format!(
+                "Pass 4 Kronecker GP `{}`",
+                kgp.eliminated_name
+                    .as_deref()
+                    .unwrap_or(kgp.obs_var_name.as_str())
+            );
+            reserve_nc_vars(
+                &current,
+                &kgp_refs,
+                &mut nc_done,
+                &mut decisions,
+                &owner,
+                &kgp.rewrite.explain.spans,
+            );
+        }
         // Reserve Markov prior parameter and missing-mask dependencies of certified `DynamicBlock`
         // calls in Pass 5 (non-Markov observation scale funnels such as `eta_s` in
         // `gdsem_heteroscedastic` remain eligible for Pass 5 non-centering because
@@ -898,12 +1115,70 @@ fn compile_with_passes(
                 );
             }
         }
-        while let Some(nc) = non_center_one_with_reserved(&current, &nc_done, &reserved_names)? {
-            opts.admit(&nc.rewrite, &nc.certificate)?;
-            nc_done.push(nc.non_centered_var);
-            decisions.push(nc.rewrite.explain.clone());
-            current = nc.rewrite.post.clone();
-            non_centerings.push(nc);
+        if opts.enable_thin_qr
+            && let Some(bound_data) = data
+        {
+            let mut qr_done = nc_done.clone();
+            while let Some(qr) = thin_qr_one_with_data(
+                &current,
+                bound_data,
+                &qr_done,
+                &reserved_names,
+                ThinQrConfig::default(),
+                &mut decisions,
+            )? {
+                opts.admit(&qr.rewrite, &qr.certificate)?;
+                qr_done.push(qr.theta_var);
+                nc_done.push(qr.theta_var);
+                decisions.push(qr.rewrite.explain.clone());
+                current = qr.rewrite.post.clone();
+                thin_qr_rewrites.push(qr);
+            }
+        }
+        if opts.enable_helmert_collapse {
+            let mut hc_done = nc_done.clone();
+            while let Some(hc) = helmert_collapse_one_with_options(
+                &current,
+                &hc_done,
+                &reserved_names,
+                if opts.enable_partial_centering {
+                    data
+                } else {
+                    None
+                },
+                &mut decisions,
+            )? {
+                opts.admit(&hc.rewrite, &hc.certificate)?;
+                hc_done.push(hc.mu_eff_var);
+                hc_done.push(hc.u_zs_var);
+                nc_done.push(hc.mu_eff_var);
+                nc_done.push(hc.u_zs_var);
+                decisions.push(hc.rewrite.explain.clone());
+                current = hc.rewrite.post.clone();
+                helmert_collapses.push(hc);
+            }
+        }
+        if opts.enable_partial_centering
+            && let Some(bound_data) = data
+        {
+            while let Some(pc) =
+                partial_center_one_with_data(&current, bound_data, &nc_done, &reserved_names)?
+            {
+                opts.admit(&pc.rewrite, &pc.certificate)?;
+                nc_done.push(pc.partial_var);
+                decisions.push(pc.rewrite.explain.clone());
+                current = pc.rewrite.post.clone();
+                partial_centerings.push(pc);
+            }
+        } else {
+            while let Some(nc) = non_center_one_with_reserved(&current, &nc_done, &reserved_names)?
+            {
+                opts.admit(&nc.rewrite, &nc.certificate)?;
+                nc_done.push(nc.non_centered_var);
+                decisions.push(nc.rewrite.explain.clone());
+                current = nc.rewrite.post.clone();
+                non_centerings.push(nc);
+            }
         }
     }
 
@@ -915,7 +1190,13 @@ fn compile_with_passes(
         .iter()
         .all(|gp| dense_gp_bindable_in_density(&current, gp))
     {
-        return compile_with_passes(model, opts.with_dense_gp(false), apply_bijectors);
+        return compile_with_passes(model, opts.with_dense_gp(false), apply_bijectors, data);
+    }
+    if !kronecker_gp_eliminations
+        .iter()
+        .all(|kgp| kronecker_gp_bindable_in_density(&current, kgp))
+    {
+        return compile_with_passes(model, opts.with_kronecker_gp(false), apply_bijectors, data);
     }
 
     // Pass 6: Support bijectors (`Constrained -> Unconstrained`), applied exactly once
@@ -945,10 +1226,15 @@ fn compile_with_passes(
         mv_eliminations,
         nc_mv_eliminations,
         dense_gp_eliminations,
+        kronecker_gp_eliminations,
+        kronecker_gp_declines,
         dynamic_block_eliminations,
         conjugate_eliminations,
         dense_gp_analysis,
         dense_gp_cert_declines,
+        thin_qr_rewrites,
+        helmert_collapses,
+        partial_centerings,
         non_centerings,
         bijectors,
         decisions,
@@ -1684,6 +1970,298 @@ fn verify_dense_gp_wrapper_matches_cert(
         return Err(CertError::InvalidPostFactors(format!(
             "DenseGpElimination `{}` reconstruction kernel diverges from certified Matheron witness",
             gp.eliminated_name
+        )));
+    }
+    Ok(())
+}
+
+fn verify_kronecker_gp_wrapper_matches_cert(
+    step_pre: &Density<Constrained>,
+    kgp: &KroneckerGpElimination,
+) -> Result<(), CertError> {
+    let CertWitness::KroneckerGp(w) = &kgp.certificate.witness else {
+        return Err(CertError::InvalidKroneckerGp(
+            "KroneckerGpElimination does not carry a KroneckerGpWitness".into(),
+        ));
+    };
+    let expected_elim_name = match w.eliminated_var {
+        Some(ev) => Some(lookup_var_name(step_pre, ev).ok_or_else(|| {
+            CertError::InvalidEliminatedVar(ev, "missing from step pre-density".into())
+        })?),
+        None => None,
+    };
+    let Some(dim1_name) = lookup_dim_name(step_pre, w.dim1) else {
+        return Err(CertError::InvalidKroneckerGp(
+            "dim1 missing from step pre-density".into(),
+        ));
+    };
+    let Some(dim2_name) = lookup_dim_name(step_pre, w.dim2) else {
+        return Err(CertError::InvalidKroneckerGp(
+            "dim2 missing from step pre-density".into(),
+        ));
+    };
+    let Some(obs_var_name) = lookup_var_name(step_pre, w.obs_var) else {
+        return Err(CertError::InvalidObsFactor(
+            "obs_var missing from step pre-density".into(),
+        ));
+    };
+    let lookup_inputs_name = |expr: ExprId| -> Option<&str> {
+        let ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } = &step_pre.exprs.get(expr)?.kind
+        else {
+            return None;
+        };
+        lookup_var_name(step_pre, *vid)
+    };
+    let Some(inputs1_name) = lookup_inputs_name(w.inputs1) else {
+        return Err(CertError::InvalidKroneckerGp(
+            "inputs1 missing from step pre-density".into(),
+        ));
+    };
+    let Some(inputs2_name) = lookup_inputs_name(w.inputs2) else {
+        return Err(CertError::InvalidKroneckerGp(
+            "inputs2 missing from step pre-density".into(),
+        ));
+    };
+    if kgp.eliminated_var != w.eliminated_var
+        || kgp.eliminated_name.as_deref() != expected_elim_name
+        || kgp.dim1 != w.dim1
+        || kgp.dim1_name != dim1_name
+        || kgp.dim2 != w.dim2
+        || kgp.dim2_name != dim2_name
+        || kgp.prior_factor_id != w.prior_factor_id
+        || kgp.obs_factor_id != w.obs_factor_id
+        || kgp.prior_mean != w.prior_mean
+        || kgp.kernel1 != w.kernel1
+        || kgp.inputs1 != w.inputs1
+        || kgp.inputs1_name != inputs1_name
+        || kgp.params1 != w.params1
+        || kgp.jitter1 != w.jitter1
+        || kgp.kernel2 != w.kernel2
+        || kgp.inputs2 != w.inputs2
+        || kgp.inputs2_name != inputs2_name
+        || kgp.params2 != w.params2
+        || kgp.jitter2 != w.jitter2
+        || kgp.obs_var != w.obs_var
+        || kgp.obs_var_name != obs_var_name
+        || kgp.obs_sd != w.obs_sd
+        || kgp.marginal_factor_id != w.marginal_factor_id
+        || kgp.reconstruct_expr != w.reconstruct_expr
+    {
+        return Err(CertError::InvalidKroneckerGp(format!(
+            "KroneckerGpElimination `{}` wrapper fields diverge from certified KroneckerGpWitness",
+            kgp.eliminated_name
+                .as_deref()
+                .unwrap_or(kgp.obs_var_name.as_str())
+        )));
+    }
+    let recon_ok = match (w.eliminated_var, w.reconstruct_expr) {
+        (Some(ev), Some(sp)) => matches!(
+            &kgp.rewrite.reconstruct.kind,
+            KernelKind::KroneckerGpConditional {
+                dim1,
+                dim2,
+                eliminated,
+                spec,
+            } if *dim1 == w.dim1 && *dim2 == w.dim2 && *eliminated == ev && *spec == sp
+        ),
+        (None, None) => matches!(&kgp.rewrite.reconstruct.kind, KernelKind::Identity),
+        _ => false,
+    };
+    if !recon_ok {
+        return Err(CertError::InvalidKroneckerGp(
+            "KroneckerGpElimination reconstruction kernel diverges from certified witness".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_thin_qr_wrapper_matches_cert(
+    step_pre: &Density<Constrained>,
+    qr: &ThinQrRewrite,
+) -> Result<(), CertError> {
+    let CertWitness::ThinQr(w) = &qr.certificate.witness else {
+        return Err(CertError::InvalidThinQr(format!(
+            "ThinQrRewrite `{}` does not carry a ThinQrWitness",
+            qr.beta_name
+        )));
+    };
+    let Some(beta_name) = lookup_var_name(step_pre, w.beta_var) else {
+        return Err(CertError::InvalidThinQr(
+            "beta_var missing from step pre-density".into(),
+        ));
+    };
+    let Some(design_name) = lookup_var_name(step_pre, w.design_var) else {
+        return Err(CertError::InvalidThinQr(
+            "design_var missing from step pre-density".into(),
+        ));
+    };
+    if qr.beta_var != w.beta_var
+        || qr.beta_name != beta_name
+        || qr.theta_var != w.theta_var
+        || qr.design_var != w.design_var
+        || qr.design_name != design_name
+        || qr.obs_dim != w.obs_dim
+        || qr.pred_dim != w.pred_dim
+        || qr.q_ast_expr != w.q_ast_expr
+        || qr.r_ast_inv_expr != w.r_ast_inv_expr
+        || qr.jacobian_factor_id != w.jacobian_factor_id
+    {
+        return Err(CertError::InvalidThinQr(format!(
+            "ThinQrRewrite `{}` wrapper fields diverge from certified ThinQrWitness",
+            qr.beta_name
+        )));
+    }
+    let post = &qr.rewrite.post;
+    let theta_ok = post.state_vars.iter().any(|v| {
+        v.id == qr.theta_var && v.name == qr.theta_name && v.ty.dims.as_slice() == [qr.pred_dim]
+    });
+    let det_ok = post.deterministic_vars.last().is_some_and(|dv| {
+        dv.id == qr.beta_var && dv.name == qr.beta_name && dv.ty.dims.as_slice() == [qr.pred_dim]
+    });
+    if !theta_ok || !det_ok {
+        return Err(CertError::InvalidThinQr(format!(
+            "ThinQrRewrite `{}` post state/deterministic bindings diverge from witness",
+            qr.beta_name
+        )));
+    }
+    Ok(())
+}
+
+fn verify_helmert_wrapper_matches_cert(
+    step_pre: &Density<Constrained>,
+    hc: &HelmertCollapseRewrite,
+) -> Result<(), CertError> {
+    let CertWitness::HelmertCollapse(w) = &hc.certificate.witness else {
+        return Err(CertError::InvalidHelmertCollapse(format!(
+            "HelmertCollapseRewrite `{}` does not carry a HelmertCollapseWitness",
+            hc.group_name
+        )));
+    };
+    let Some(intercept_name) = lookup_var_name(step_pre, w.intercept_var) else {
+        return Err(CertError::InvalidHelmertCollapse(
+            "intercept_var missing from step pre-density".into(),
+        ));
+    };
+    let Some(group_name) = lookup_var_name(step_pre, w.group_var) else {
+        return Err(CertError::InvalidHelmertCollapse(
+            "group_var missing from step pre-density".into(),
+        ));
+    };
+    let Some(plate_dim_name) = lookup_dim_name(step_pre, w.plate_dim) else {
+        return Err(CertError::InvalidHelmertCollapse(
+            "plate_dim missing from step pre-density".into(),
+        ));
+    };
+    if hc.intercept_var != w.intercept_var
+        || hc.intercept_name != intercept_name
+        || hc.group_var != w.group_var
+        || hc.group_name != group_name
+        || hc.plate_dim != w.plate_dim
+        || hc.plate_dim_name != plate_dim_name
+        || hc.mu_eff_var != w.mu_eff_var
+        || hc.u_zs_var != w.u_zs_var
+        || hc.intercept_prior_factor != w.intercept_prior_factor
+        || hc.group_prior_factor != w.group_prior_factor
+        || hc.mu_0 != w.mu_0
+        || hc.tau_0 != w.tau_0
+        || hc.sigma != w.sigma
+        || hc.collapsed_prior_factor != w.collapsed_prior_factor
+        || hc.non_centered_zs != w.non_centered_zs
+    {
+        return Err(CertError::InvalidHelmertCollapse(format!(
+            "HelmertCollapseRewrite `({}, {})` wrapper fields diverge from certified witness",
+            hc.intercept_name, hc.group_name
+        )));
+    }
+    let post = &hc.rewrite.post;
+    let mu_eff_ok = post
+        .state_vars
+        .iter()
+        .any(|v| v.id == hc.mu_eff_var && v.name == hc.mu_eff_name && v.ty.dims.is_empty());
+    let u_zs_ok = post.state_vars.iter().any(|v| {
+        v.id == hc.u_zs_var
+            && v.name == hc.u_zs_name
+            && v.ty.dims.as_slice() == [hc.plate_dim]
+            && v.ty.support == Support::ZeroSum(hc.plate_dim)
+    });
+    let recon_ok = matches!(
+        &hc.rewrite.reconstruct.kind,
+        KernelKind::HelmertConditional {
+            intercept,
+            group_var,
+            mu_eff_var,
+            u_zs_var,
+            plate_dim,
+        } if *intercept == w.intercept_var
+            && *group_var == w.group_var
+            && *mu_eff_var == w.mu_eff_var
+            && *u_zs_var == w.u_zs_var
+            && *plate_dim == w.plate_dim
+    );
+    if !mu_eff_ok || !u_zs_ok || !recon_ok {
+        return Err(CertError::InvalidHelmertCollapse(format!(
+            "HelmertCollapseRewrite `({}, {})` post bindings or reconstruction kernel diverge from witness",
+            hc.intercept_name, hc.group_name
+        )));
+    }
+    Ok(())
+}
+
+fn verify_partial_center_wrapper_matches_cert(
+    step_pre: &Density<Constrained>,
+    pc: &PartialCenterRewrite,
+) -> Result<(), CertError> {
+    let CertWitness::PartialCenter(w) = &pc.certificate.witness else {
+        return Err(CertError::InvalidPartialCenter(format!(
+            "PartialCenterRewrite `{}` does not carry a PartialCenterWitness",
+            pc.centered_name
+        )));
+    };
+    let Some(centered_name) = lookup_var_name(step_pre, w.centered_var) else {
+        return Err(CertError::InvalidPartialCenter(
+            "centered_var missing from step pre-density".into(),
+        ));
+    };
+    let Some(plate_dim_name) = lookup_dim_name(step_pre, w.plate_dim) else {
+        return Err(CertError::InvalidPartialCenter(
+            "plate_dim missing from step pre-density".into(),
+        ));
+    };
+    let wrapper_alpha_bits: Vec<u64> = pc.alphas.iter().map(|a| a.to_bits()).collect();
+    if pc.centered_var != w.centered_var
+        || pc.centered_name != centered_name
+        || pc.partial_var != w.partial_var
+        || pc.plate_dim != w.plate_dim
+        || pc.plate_dim_name != plate_dim_name
+        || pc.prior_factor_id != w.prior_factor_id
+        || pc.partial_prior_factor_id != w.partial_prior_factor_id
+        || pc.loc != w.loc
+        || pc.scale != w.scale
+        || wrapper_alpha_bits != w.alpha_bits
+    {
+        return Err(CertError::InvalidPartialCenter(format!(
+            "PartialCenterRewrite `{}` wrapper fields diverge from certified PartialCenterWitness",
+            pc.centered_name
+        )));
+    }
+    let post = &pc.rewrite.post;
+    let z_ok = post.state_vars.iter().any(|v| {
+        v.id == pc.partial_var
+            && v.name == pc.partial_name
+            && v.ty.dims.as_slice() == [pc.plate_dim]
+    });
+    let det_ok = post.deterministic_vars.last().is_some_and(|dv| {
+        dv.id == pc.centered_var
+            && dv.name == pc.centered_name
+            && dv.ty.dims.as_slice() == [pc.plate_dim]
+    });
+    if !z_ok || !det_ok {
+        return Err(CertError::InvalidPartialCenter(format!(
+            "PartialCenterRewrite `{}` post state/deterministic bindings diverge from witness",
+            pc.centered_name
         )));
     }
     Ok(())

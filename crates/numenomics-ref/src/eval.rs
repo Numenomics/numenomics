@@ -18,11 +18,12 @@ use crate::tensor::{
 };
 use numenomics_model::{
     Atom, DensityKernel, DimId, DistFamily, DistModifier, Dtype, Evaluator, ExprId, ExprKind,
-    FactorKind, FaultKind, GpKernel, Layout, LinOp, LinalgKernel, Literal, MATRIX_INVERSE_KERNEL,
-    MapOp, Model, Outcome, PotentialRole, QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, SCATTER_KERNEL,
-    ScanOutput, Size, SourceSpan, Support, VEC_LIKE_KERNEL, VarId, VarKind, VarLayout,
-    expr_uses_plate_index, infer_expr_dims, is_ode_kernel, parse_user_ode_kernel,
-    project_broadcast_flat_index,
+    FactorKind, FaultKind, GpKernel, HELMERT_COLLAPSED_PRIOR_KERNEL, Layout, LinOp, LinalgKernel,
+    Literal, MATRIX_INVERSE_KERNEL, MapOp, Model, Outcome, PARTIAL_CENTER_FWD_KERNEL,
+    PARTIAL_CENTER_PRIOR_KERNEL, PotentialRole, QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, SCATTER_KERNEL,
+    ScanOutput, Size, SourceSpan, Support, THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL,
+    THIN_QR_R_AST_INV_KERNEL, VEC_LIKE_KERNEL, VarId, VarKind, VarLayout, expr_uses_plate_index,
+    infer_expr_dims, is_ode_kernel, parse_user_ode_kernel, project_broadcast_flat_index,
 };
 use std::collections::BTreeMap;
 
@@ -2017,7 +2018,12 @@ impl<'a> EvalContext<'a> {
                             shape: base.shape,
                             data: out,
                         })
-                    } else if kernel.0 == QR_THIN_Q_KERNEL || kernel.0 == QR_THIN_R_KERNEL {
+                    } else if kernel.0 == QR_THIN_Q_KERNEL
+                        || kernel.0 == QR_THIN_R_KERNEL
+                        || kernel.0 == THIN_QR_Q_AST_KERNEL
+                        || kernel.0 == THIN_QR_R_AST_INV_KERNEL
+                        || kernel.0 == THIN_QR_LOG_ABS_DET_INV_KERNEL
+                    {
                         if args.len() != 1 {
                             return Err(Outcome::Fault {
                                 site,
@@ -2052,7 +2058,7 @@ impl<'a> EvalContext<'a> {
                                 shape: mat.shape,
                                 data: q.into_iter().map(Scalar::Real).collect(),
                             })
-                        } else {
+                        } else if kernel.0 == QR_THIN_R_KERNEL {
                             let k_dim = mat.dims[1];
                             let k_len = mat.shape[1];
                             Ok(Tensor {
@@ -2060,7 +2066,243 @@ impl<'a> EvalContext<'a> {
                                 shape: vec![k_len, k_len],
                                 data: r.into_iter().map(Scalar::Real).collect(),
                             })
+                        } else {
+                            if mat.shape[0] < 2 {
+                                return Err(Outcome::Fault {
+                                    site,
+                                    kind: FaultKind::DimensionMismatch,
+                                    message: format!(
+                                        "`{}` requires N >= 2, got {}",
+                                        kernel.0, mat.shape[0]
+                                    ),
+                                });
+                            }
+                            #[allow(clippy::cast_precision_loss)]
+                            let c = ((mat.shape[0] - 1) as f64).sqrt();
+                            let p = mat.shape[1];
+                            if kernel.0 == THIN_QR_Q_AST_KERNEL {
+                                Ok(Tensor {
+                                    dims: mat.dims,
+                                    shape: mat.shape,
+                                    data: q.into_iter().map(|v| Scalar::Real(c * v)).collect(),
+                                })
+                            } else {
+                                let r_ast: Vec<f64> = r.into_iter().map(|v| v / c).collect();
+                                if kernel.0 == THIN_QR_LOG_ABS_DET_INV_KERNEL {
+                                    let mut log_det = 0.0_f64;
+                                    for i in 0..p {
+                                        log_det -= r_ast[i * p + i].abs().ln();
+                                    }
+                                    Ok(Tensor::scalar(Scalar::Real(log_det)))
+                                } else {
+                                    let r_ast_inv = matrix_inverse_ref(p, &r_ast, site)?;
+                                    let k_dim = mat.dims[1];
+                                    Ok(Tensor {
+                                        dims: vec![k_dim, k_dim],
+                                        shape: vec![p, p],
+                                        data: r_ast_inv.into_iter().map(Scalar::Real).collect(),
+                                    })
+                                }
+                            }
                         }
+                    } else if kernel.0 == HELMERT_COLLAPSED_PRIOR_KERNEL {
+                        if args.len() != 5 && args.len() != 6 {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "`{HELMERT_COLLAPSED_PRIOR_KERNEL}` expects 5 or 6 arguments, got {}",
+                                    args.len()
+                                ),
+                            });
+                        }
+                        let mu_eff = self
+                            .eval_expr_inner(args[0], custom_kernel.as_deref_mut())?
+                            .to_scalar(site)?
+                            .as_f64(site)?;
+                        let u_zs_t = self.eval_expr_inner(args[1], custom_kernel.as_deref_mut())?;
+                        let u_zs = u_zs_t.to_f64_vec(site)?;
+                        let mu_0 = self
+                            .eval_expr_inner(args[2], custom_kernel.as_deref_mut())?
+                            .to_scalar(site)?
+                            .as_f64(site)?;
+                        let tau_0 = self
+                            .eval_expr_inner(args[3], custom_kernel.as_deref_mut())?
+                            .to_scalar(site)?
+                            .as_f64(site)?;
+                        let sigma = self
+                            .eval_expr_inner(args[4], custom_kernel.as_deref_mut())?
+                            .to_scalar(site)?
+                            .as_f64(site)?;
+                        let non_centered_zs = args.len() == 6
+                            && self
+                                .eval_expr_inner(args[5], custom_kernel.as_deref_mut())?
+                                .to_scalar(site)?
+                                .as_f64(site)?
+                                != 0.0;
+                        let k = u_zs.len();
+                        if !(tau_0 > 0.0 && tau_0.is_finite() && sigma > 0.0 && sigma.is_finite()) {
+                            return Err(Outcome::OutsideSupport);
+                        }
+                        let ln_2pi = (2.0 * std::f64::consts::PI).ln();
+                        if k == 0 {
+                            let v_tot = tau_0 * tau_0;
+                            let lp_mu = -0.5 * (ln_2pi + v_tot.ln())
+                                - 0.5 * (mu_eff - mu_0) * (mu_eff - mu_0) / v_tot;
+                            return Ok(Tensor::scalar(Scalar::Real(lp_mu)));
+                        }
+                        #[allow(clippy::cast_precision_loss)]
+                        let k_f = k as f64;
+                        let v_tot = tau_0 * tau_0 + (sigma * sigma) / k_f;
+                        let lp_mu = -0.5 * (ln_2pi + v_tot.ln())
+                            - 0.5 * (mu_eff - mu_0) * (mu_eff - mu_0) / v_tot;
+                        let lp_v = if k == 1 {
+                            0.0
+                        } else {
+                            #[allow(clippy::cast_precision_loss)]
+                            let g_f = (k - 1) as f64;
+                            let sum_sq: f64 = u_zs.iter().map(|v| v * v).sum();
+                            if non_centered_zs {
+                                -0.5 * g_f * ln_2pi - 0.5 * sum_sq
+                            } else {
+                                -0.5 * g_f * ln_2pi
+                                    - g_f * sigma.ln()
+                                    - 0.5 * sum_sq / (sigma * sigma)
+                            }
+                        };
+                        Ok(Tensor::scalar(Scalar::Real(lp_mu + lp_v)))
+                    } else if kernel.0 == PARTIAL_CENTER_FWD_KERNEL {
+                        if args.len() < 4 {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "`{PARTIAL_CENTER_FWD_KERNEL}` expects at least 4 arguments, got {}",
+                                    args.len()
+                                ),
+                            });
+                        }
+                        let loc_t = self.eval_expr_inner(args[0], custom_kernel.as_deref_mut())?;
+                        let scale_t =
+                            self.eval_expr_inner(args[1], custom_kernel.as_deref_mut())?;
+                        let z_t = self.eval_expr_inner(args[2], custom_kernel.as_deref_mut())?;
+                        let loc_v = loc_t.to_f64_vec(site)?;
+                        let scale_v = scale_t.to_f64_vec(site)?;
+                        let z_v = z_t.to_f64_vec(site)?;
+                        let mut alphas = Vec::with_capacity(args.len() - 3);
+                        for &a_expr in &args[3..] {
+                            alphas.push(
+                                self.eval_expr_inner(a_expr, custom_kernel.as_deref_mut())?
+                                    .to_scalar(site)?
+                                    .as_f64(site)?,
+                            );
+                        }
+                        let g_len = z_v.len();
+                        if alphas.len() != 1 && alphas.len() != g_len {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "`{PARTIAL_CENTER_FWD_KERNEL}` alpha len {} != 1 or {g_len}",
+                                    alphas.len()
+                                ),
+                            });
+                        }
+                        let mut out = Vec::with_capacity(g_len);
+                        for g in 0..g_len {
+                            let mu_g = if loc_v.len() == 1 { loc_v[0] } else { loc_v[g] };
+                            let s_g = if scale_v.len() == 1 {
+                                scale_v[0]
+                            } else {
+                                scale_v[g]
+                            };
+                            if !(s_g > 0.0 && s_g.is_finite()) {
+                                return Err(Outcome::OutsideSupport);
+                            }
+                            let alpha_g = if alphas.len() == 1 {
+                                alphas[0]
+                            } else {
+                                alphas[g]
+                            };
+                            #[allow(clippy::float_cmp)]
+                            let scale_pow = if alpha_g == 0.0 {
+                                1.0
+                            } else if alpha_g == 1.0 {
+                                s_g
+                            } else {
+                                s_g.powf(alpha_g)
+                            };
+                            out.push(Scalar::Real(mu_g + scale_pow * z_v[g]));
+                        }
+                        Ok(Tensor {
+                            dims: z_t.dims,
+                            shape: z_t.shape,
+                            data: out,
+                        })
+                    } else if kernel.0 == PARTIAL_CENTER_PRIOR_KERNEL {
+                        if args.len() < 3 {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "`{PARTIAL_CENTER_PRIOR_KERNEL}` expects at least 3 arguments, got {}",
+                                    args.len()
+                                ),
+                            });
+                        }
+                        let z_t = self.eval_expr_inner(args[0], custom_kernel.as_deref_mut())?;
+                        let scale_t =
+                            self.eval_expr_inner(args[1], custom_kernel.as_deref_mut())?;
+                        let z_v = z_t.to_f64_vec(site)?;
+                        let scale_v = scale_t.to_f64_vec(site)?;
+                        let mut alphas = Vec::with_capacity(args.len() - 2);
+                        for &a_expr in &args[2..] {
+                            alphas.push(
+                                self.eval_expr_inner(a_expr, custom_kernel.as_deref_mut())?
+                                    .to_scalar(site)?
+                                    .as_f64(site)?,
+                            );
+                        }
+                        let g_len = z_v.len();
+                        if alphas.len() != 1 && alphas.len() != g_len {
+                            return Err(Outcome::Fault {
+                                site,
+                                kind: FaultKind::DimensionMismatch,
+                                message: format!(
+                                    "`{PARTIAL_CENTER_PRIOR_KERNEL}` alpha len {} != 1 or {g_len}",
+                                    alphas.len()
+                                ),
+                            });
+                        }
+                        let half_ln_2pi = 0.5 * (2.0 * std::f64::consts::PI).ln();
+                        let mut lp = 0.0_f64;
+                        for g in 0..g_len {
+                            let s_g = if scale_v.len() == 1 {
+                                scale_v[0]
+                            } else {
+                                scale_v[g]
+                            };
+                            if !(s_g > 0.0 && s_g.is_finite()) {
+                                return Err(Outcome::OutsideSupport);
+                            }
+                            let alpha_g = if alphas.len() == 1 {
+                                alphas[0]
+                            } else {
+                                alphas[g]
+                            };
+                            let one_m_a = 1.0 - alpha_g;
+                            #[allow(clippy::float_cmp)]
+                            let prior_sd = if one_m_a == 0.0 {
+                                1.0
+                            } else if one_m_a == 1.0 {
+                                s_g
+                            } else {
+                                s_g.powf(one_m_a)
+                            };
+                            let ratio = z_v[g] / prior_sd;
+                            lp += -half_ln_2pi - one_m_a * s_g.ln() - 0.5 * ratio * ratio;
+                        }
+                        Ok(Tensor::scalar(Scalar::Real(lp)))
                     } else if kernel.0 == MATRIX_INVERSE_KERNEL {
                         if args.len() != 1 {
                             return Err(Outcome::Fault {
@@ -2847,15 +3089,52 @@ impl<'a> EvalContext<'a> {
                 }
                 Ok(Tensor::from_f64(vec![col_dim, col_dim], vec![n, n], &out))
             }
-            LinOp::Kron(_, _) | LinOp::BlockDiag { .. } | LinOp::StateSpace { .. } => {
-                Err(Outcome::Fault {
-                    site,
-                    kind: FaultKind::UnsupportedOperation,
-                    message: format!(
-                        "LinOp variant {op:?} materialization not yet implemented in Gate 1 ref"
-                    ),
-                })
+            LinOp::Kron(a, b) => {
+                let ta = self.materialize_linop(a, site, custom_kernel.as_deref_mut())?;
+                let tb = self.materialize_linop(b, site, custom_kernel)?;
+                if ta.shape.len() != 2
+                    || ta.shape[0] != ta.shape[1]
+                    || tb.shape.len() != 2
+                    || tb.shape[0] != tb.shape[1]
+                {
+                    return Err(Outcome::Fault {
+                        site,
+                        kind: FaultKind::DimensionMismatch,
+                        message: format!(
+                            "LinOp::Kron requires two square 2D matrices, got {:?} and {:?}",
+                            ta.shape, tb.shape
+                        ),
+                    });
+                }
+                let n1 = ta.shape[0];
+                let n2 = tb.shape[0];
+                let n = n1 * n2;
+                let a_vals = ta.to_f64_vec(site)?;
+                let b_vals = tb.to_f64_vec(site)?;
+                let mut out = vec![0.0_f64; n * n];
+                for i1 in 0..n1 {
+                    for i2 in 0..n2 {
+                        let row = (i1 * n2 + i2) * n;
+                        for j1 in 0..n1 {
+                            let a_ij = a_vals[i1 * n1 + j1];
+                            let col_base = j1 * n2;
+                            for j2 in 0..n2 {
+                                out[row + col_base + j2] = a_ij * b_vals[i2 * n2 + j2];
+                            }
+                        }
+                    }
+                }
+                let d1 = ta.dims[0];
+                let d2 = tb.dims[0];
+                Ok(Tensor::from_f64(vec![d1, d2, d1, d2], vec![n, n], &out))
             }
+            LinOp::BlockDiag { .. } | LinOp::StateSpace { .. } => Err(Outcome::Fault {
+                site,
+                kind: FaultKind::UnsupportedOperation,
+                message: format!(
+                    "LinOp variant {op:?} materialization not yet implemented in Gate 1 ref"
+                ),
+            }),
         }
     }
 }

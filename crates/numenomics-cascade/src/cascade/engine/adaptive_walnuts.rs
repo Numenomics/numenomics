@@ -65,10 +65,10 @@ use crate::cascade::engine::{
     CascadeConfig, CascadeDiagnostics, CascadeKernel, MAX_DENSE_TRANSPORT_DIM, OutputContract,
     RefTarget,
 };
-use crate::cascade::plan::{BudgetedTarget, Deadline, EvalBudget, Stopwatch};
+use crate::cascade::plan::{BudgetedTarget, Deadline, EvalBudget, LocalBudgetGuard, Stopwatch};
 use crate::par::{par_for_each_mut, par_map};
 use crate::sampling::{self, StreamTag};
-use crate::target::{EvalCounter, Target};
+use crate::target::{EvalCounter, LocalTargetEval, Target};
 
 /// Default uncapped warmup transitions per chain (fast 4-chain pooled convergence).
 const UNCAPPED_WARMUP_STEPS: usize = 640;
@@ -157,9 +157,13 @@ impl ConditionalTransport {
 /// Zero-allocation [`GradEvaluator`] of `target` in the coordinates of the innermost of
 /// `cond_gaussian` (outermost, optional) and `funnels` (`x = T_cg(T_0(T_1(...(w))))`).
 ///
-/// Restores the direct identity SIMD fast path when `funnels.is_empty() && cond_gaussian.is_none()`.
+/// Restores the direct identity SIMD fast path when `funnels.is_empty() && cond_gaussian.is_none()`,
+/// acquires any per-chain [`LocalTargetEval`] once to bypass TLS/downcast indirection, and pairs
+/// with [`LocalBudgetGuard`] for zero-atomic chunk-leased budget accounting.
 pub(super) struct CascadeTargetEval<'a, T: Target + ?Sized> {
     target: &'a T,
+    guard: Option<&'a LocalBudgetGuard<'a, T>>,
+    local_eval: Option<Box<dyn LocalTargetEval + 'a>>,
     cond_gaussian: Option<&'a ConditionalTransport>,
     funnels: &'a [SubspaceFunnel],
     /// `points[k] = T_k(points[k + 1])`, with `w` below the last one.
@@ -175,10 +179,30 @@ impl<'a, T: Target + ?Sized> CascadeTargetEval<'a, T> {
         cond_gaussian: Option<&'a ConditionalTransport>,
         funnels: &'a [SubspaceFunnel],
     ) -> Self {
+        Self::build(target, None, cond_gaussian, funnels)
+    }
+
+    pub(super) fn with_guard(
+        guard: &'a LocalBudgetGuard<'a, T>,
+        cond_gaussian: Option<&'a ConditionalTransport>,
+        funnels: &'a [SubspaceFunnel],
+    ) -> Self {
+        Self::build(guard.inner(), Some(guard), cond_gaussian, funnels)
+    }
+
+    fn build(
+        target: &'a T,
+        guard: Option<&'a LocalBudgetGuard<'a, T>>,
+        cond_gaussian: Option<&'a ConditionalTransport>,
+        funnels: &'a [SubspaceFunnel],
+    ) -> Self {
         let d = target.dim();
         let need_bufs = !funnels.is_empty() || cond_gaussian.is_some();
+        let local_eval = target.spawn_local_eval();
         Self {
             target,
+            guard,
+            local_eval,
             cond_gaussian,
             funnels,
             points: vec![vec![0.0_f64; d]; funnels.len()],
@@ -192,6 +216,35 @@ impl<'a, T: Target + ?Sized> CascadeTargetEval<'a, T> {
             } else {
                 Vec::new()
             },
+        }
+    }
+
+    #[inline]
+    fn eval_inner_density(&mut self, x: &[f64]) -> f64 {
+        if let Some(g) = self.guard
+            && !g.take()
+        {
+            return f64::NEG_INFINITY;
+        }
+        if let Some(local) = self.local_eval.as_deref_mut() {
+            local.log_density(x)
+        } else {
+            self.target.log_density(x)
+        }
+    }
+
+    #[inline]
+    fn eval_inner_grad(&mut self, x: &[f64], grad: &mut [f64]) -> f64 {
+        if let Some(g) = self.guard
+            && !g.take()
+        {
+            grad.fill(0.0);
+            return f64::NEG_INFINITY;
+        }
+        if let Some(local) = self.local_eval.as_deref_mut() {
+            local.log_density_grad(x, grad)
+        } else {
+            self.target.log_density_grad(x, grad)
         }
     }
 }
@@ -228,7 +281,7 @@ impl<T: Target + ?Sized> DensityEvaluator for CascadeTargetEval<'_, T> {
         }
         // Identity SIMD fast path when no black-box transform is active.
         if self.funnels.is_empty() && self.cond_gaussian.is_none() {
-            let total = self.target.log_density(w);
+            let total = self.eval_inner_density(w);
             return Ok(if total.is_finite() {
                 EvalOutcome::Finite(total)
             } else {
@@ -236,20 +289,44 @@ impl<T: Target + ?Sized> DensityEvaluator for CascadeTargetEval<'_, T> {
             });
         }
         let mut log_det = unflatten(self.funnels, w, &mut self.points);
-        let y = self.points.first().map_or(w, Vec::as_slice);
-        if !log_det.is_finite() || !simd::all_finite(y) {
+        let y_valid = log_det.is_finite()
+            && self
+                .points
+                .first()
+                .is_none_or(|p| simd::all_finite(p.as_slice()));
+        if !y_valid {
             return Ok(EvalOutcome::OutsideSupport);
         }
-        let z = if let Some(cg) = self.cond_gaussian {
+        let total = if let Some(cg) = self.cond_gaussian {
+            let y = self.points.first().map_or(w, Vec::as_slice);
             log_det += cg.forward_into(y, &mut self.cg_point);
             if !log_det.is_finite() || !simd::all_finite(&self.cg_point) {
                 return Ok(EvalOutcome::OutsideSupport);
             }
-            self.cg_point.as_slice()
+            let cg_lp = if let Some(g) = self.guard
+                && !g.take()
+            {
+                f64::NEG_INFINITY
+            } else if let Some(local) = self.local_eval.as_deref_mut() {
+                local.log_density(&self.cg_point)
+            } else {
+                self.target.log_density(&self.cg_point)
+            };
+            cg_lp + log_det
+        } else if let Some(first) = self.points.first() {
+            let lp = if let Some(g) = self.guard
+                && !g.take()
+            {
+                f64::NEG_INFINITY
+            } else if let Some(local) = self.local_eval.as_deref_mut() {
+                local.log_density(first.as_slice())
+            } else {
+                self.target.log_density(first.as_slice())
+            };
+            lp + log_det
         } else {
-            y
+            self.eval_inner_density(w) + log_det
         };
-        let total = self.target.log_density(z) + log_det;
         Ok(if total.is_finite() {
             EvalOutcome::Finite(total)
         } else {
@@ -270,7 +347,7 @@ impl<T: Target + ?Sized> GradEvaluator for CascadeTargetEval<'_, T> {
         }
         // Identity SIMD fast path when no black-box transform is active.
         if self.funnels.is_empty() && self.cond_gaussian.is_none() {
-            let total = self.target.log_density_grad(w, grad_out);
+            let total = self.eval_inner_grad(w, grad_out);
             return if total.is_finite() && simd::all_finite(grad_out) {
                 Ok(EvalOutcome::Finite(total))
             } else {
@@ -278,18 +355,87 @@ impl<T: Target + ?Sized> GradEvaluator for CascadeTargetEval<'_, T> {
                 Ok(EvalOutcome::OutsideSupport)
             };
         }
+        let total = self.eval_transformed_grad(w, grad_out);
+        if total.is_finite() && simd::all_finite(grad_out) {
+            Ok(EvalOutcome::Finite(total))
+        } else {
+            grad_out.fill(0.0);
+            Ok(EvalOutcome::OutsideSupport)
+        }
+    }
+
+    #[inline]
+    fn log_density_grad_checked_caller(
+        &mut self,
+        w: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<EvalOutcome<f64>, OracleError> {
+        // Caller (`leapfrog_step_in_place` / `omelyan_mn2_step_in_place`) already checked `w`
+        // finite in `leapfrog_diag_kick_drift` / `affine_update_checked` and immediately checks
+        // every element of `grad_out` in its closing kick, eliminating redundant scans.
+        if self.funnels.is_empty() && self.cond_gaussian.is_none() {
+            let total = self.eval_inner_grad(w, grad_out);
+            return if total.is_finite() {
+                Ok(EvalOutcome::Finite(total))
+            } else {
+                grad_out.fill(0.0);
+                Ok(EvalOutcome::OutsideSupport)
+            };
+        }
+        let total = self.eval_transformed_grad(w, grad_out);
+        if total.is_finite() {
+            Ok(EvalOutcome::Finite(total))
+        } else {
+            grad_out.fill(0.0);
+            Ok(EvalOutcome::OutsideSupport)
+        }
+    }
+}
+
+impl<T: Target + ?Sized> CascadeTargetEval<'_, T> {
+    fn eval_transformed_grad(&mut self, w: &[f64], grad_out: &mut [f64]) -> f64 {
         let mut total = f64::NAN;
         let mut log_det = unflatten(self.funnels, w, &mut self.points);
-        let y = self.points.first().map_or(w, Vec::as_slice);
-        if log_det.is_finite() && simd::all_finite(y) {
+        let y_valid = log_det.is_finite()
+            && self
+                .points
+                .first()
+                .is_none_or(|p| simd::all_finite(p.as_slice()));
+        if y_valid {
             if let Some(cg) = self.cond_gaussian {
+                let y = self.points.first().map_or(w, Vec::as_slice);
                 log_det += cg.forward_into(y, &mut self.cg_point);
                 if log_det.is_finite() && simd::all_finite(&self.cg_point) {
-                    total = self.target.log_density_grad(&self.cg_point, &mut self.grad) + log_det;
+                    let lp = if let Some(g) = self.guard
+                        && !g.take()
+                    {
+                        self.grad.fill(0.0);
+                        f64::NEG_INFINITY
+                    } else if let Some(local) = self.local_eval.as_deref_mut() {
+                        local.log_density_grad(&self.cg_point, &mut self.grad)
+                    } else {
+                        self.target.log_density_grad(&self.cg_point, &mut self.grad)
+                    };
+                    total = lp + log_det;
+                    let y = self.points.first().map_or(w, Vec::as_slice);
                     cg.pullback_grad_into(y, &self.grad, grad_out);
                 }
             } else {
-                total = self.target.log_density_grad(y, grad_out) + log_det;
+                let lp = if let Some(first) = self.points.first() {
+                    if let Some(g) = self.guard
+                        && !g.take()
+                    {
+                        grad_out.fill(0.0);
+                        f64::NEG_INFINITY
+                    } else if let Some(local) = self.local_eval.as_deref_mut() {
+                        local.log_density_grad(first.as_slice(), grad_out)
+                    } else {
+                        self.target.log_density_grad(first.as_slice(), grad_out)
+                    }
+                } else {
+                    self.eval_inner_grad(w, grad_out)
+                };
+                total = lp + log_det;
             }
             for (k, funnel) in self.funnels.iter().enumerate() {
                 self.grad.copy_from_slice(grad_out);
@@ -297,12 +443,7 @@ impl<T: Target + ?Sized> GradEvaluator for CascadeTargetEval<'_, T> {
                 funnel.pullback_grad_into(from, &self.grad, grad_out);
             }
         }
-        if total.is_finite() && simd::all_finite(grad_out) {
-            Ok(EvalOutcome::Finite(total))
-        } else {
-            grad_out.fill(0.0);
-            Ok(EvalOutcome::OutsideSupport)
-        }
+        total
     }
 }
 
@@ -869,22 +1010,24 @@ fn eps_is_aligned(states: &[PooledChainState]) -> bool {
 
 /// Check whether across-chain split-Rhat on the recent window log-densities is clean (`<= 1.05`).
 fn window_lp_rhat_clean(states: &[PooledChainState]) -> bool {
-    if states.len() < 2 {
+    let n_chains = states.len();
+    if n_chains < 2 {
         return false;
     }
     let min_len = states.iter().map(|s| s.window_lps.len()).min().unwrap_or(0);
     if min_len < 16 {
         return false;
     }
-    let tails: Vec<Vec<f64>> = states
-        .iter()
-        .map(|s| s.window_lps[s.window_lps.len() - min_len..].to_vec())
-        .collect();
-    if tails.iter().any(|t| t.iter().any(|v| !v.is_finite())) {
-        return false;
+    let mut flat = Vec::with_capacity(n_chains * min_len);
+    for s in states {
+        let tail = &s.window_lps[s.window_lps.len() - min_len..];
+        if !simd::all_finite(tail) {
+            return false;
+        }
+        flat.extend_from_slice(tail);
     }
-    let refs: Vec<&[f64]> = tails.iter().map(Vec::as_slice).collect();
-    let rhat = numenomics_diag::rhat::rank_split_rhat(&refs).value;
+    let mut ws = numenomics_diag::DiagnosticWorkspace::new(n_chains, min_len);
+    let rhat = ws.compute_rhat_contiguous(&flat, n_chains, min_len).value;
     rhat.is_finite() && rhat <= 1.05
 }
 
@@ -900,28 +1043,31 @@ struct Stage2MixingStats {
     n_draws_total: usize,
 }
 
-/// Measure Stage-2 mixing across `window_lps` and the tail 75% of Stage-2 draws.
+/// Measure Stage-2 mixing across `window_lps` and the tail 75% of Stage-2 draws, reusing one
+/// [`numenomics_diag::DiagnosticWorkspace`] and contiguous draw buffer across all coordinates.
 #[allow(clippy::cast_precision_loss)]
 fn measure_stage2_mixing(
     states: &[PooledChainState],
     symmetry: Option<&CoordinateSymmetry>,
 ) -> Option<Stage2MixingStats> {
-    if states.len() < 2 {
+    let n_chains = states.len();
+    if n_chains < 2 {
         return None;
     }
     let lp_min = states.iter().map(|s| s.window_lps.len()).min().unwrap_or(0);
     if lp_min < 32 {
         return None;
     }
-    let lp_tails: Vec<Vec<f64>> = states
-        .iter()
-        .map(|s| s.window_lps[s.window_lps.len() - lp_min..].to_vec())
-        .collect();
-    if lp_tails.iter().any(|t| t.iter().any(|v| !v.is_finite())) {
-        return None;
+    let mut lp_flat = Vec::with_capacity(n_chains * lp_min);
+    for s in states {
+        let tail = &s.window_lps[s.window_lps.len() - lp_min..];
+        if !simd::all_finite(tail) {
+            return None;
+        }
+        lp_flat.extend_from_slice(tail);
     }
-    let lp_refs: Vec<&[f64]> = lp_tails.iter().map(Vec::as_slice).collect();
-    let (lp_rhat, lp_ess) = numenomics_diag::rhat::rank_split_rhat_and_bulk_ess(&lp_refs);
+    let mut ws = numenomics_diag::DiagnosticWorkspace::new(n_chains, lp_min);
+    let (lp_rhat, lp_ess) = ws.compute_rhat_and_bulk_ess_contiguous(&lp_flat, n_chains, lp_min);
     let lp_rhat = lp_rhat.value;
 
     let min_len = states
@@ -945,22 +1091,11 @@ fn measure_stage2_mixing(
         return None;
     }
 
-    let mut rhats = Vec::new();
-    let mut esss = Vec::new();
-    let mut push_series = |vals: &[Vec<f64>]| -> bool {
-        if vals.iter().any(|v| v.iter().any(|x| !x.is_finite())) {
-            return false;
-        }
-        let refs: Vec<&[f64]> = vals.iter().map(Vec::as_slice).collect();
-        let (rh, es) = numenomics_diag::rhat::rank_split_rhat_and_bulk_ess(&refs);
-        let rh = rh.value;
-        if !rh.is_finite() || !es.is_finite() {
-            return false;
-        }
-        rhats.push(rh);
-        esss.push(es);
-        true
-    };
+    ws.prepare(n_chains, tail_len);
+    let mut flat = Vec::with_capacity(n_chains * tail_len);
+    let n_series = symmetry.map_or(d, |s| s.invariants().len());
+    let mut rhats = Vec::with_capacity(n_series);
+    let mut esss = Vec::with_capacity(n_series);
 
     if let Some(sym) = symmetry {
         let invariants = sym.invariants();
@@ -968,23 +1103,43 @@ fn measure_stage2_mixing(
             return None;
         }
         for inv in &invariants {
-            let vals: Vec<Vec<f64>> = chains
-                .iter()
-                .map(|ch| ch.iter().map(|x| inv(x)).collect())
-                .collect();
-            if !push_series(&vals) {
+            flat.clear();
+            for ch in &chains {
+                for x in *ch {
+                    let v = inv(x);
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    flat.push(v);
+                }
+            }
+            let (rh, es) = ws.compute_rhat_and_bulk_ess_contiguous(&flat, n_chains, tail_len);
+            let rh = rh.value;
+            if !rh.is_finite() || !es.is_finite() {
                 return None;
             }
+            rhats.push(rh);
+            esss.push(es);
         }
     } else {
         for coord in 0..d {
-            let vals: Vec<Vec<f64>> = chains
-                .iter()
-                .map(|ch| ch.iter().map(|x| x[coord]).collect())
-                .collect();
-            if !push_series(&vals) {
+            flat.clear();
+            for ch in &chains {
+                for x in *ch {
+                    let v = x[coord];
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    flat.push(v);
+                }
+            }
+            let (rh, es) = ws.compute_rhat_and_bulk_ess_contiguous(&flat, n_chains, tail_len);
+            let rh = rh.value;
+            if !rh.is_finite() || !es.is_finite() {
                 return None;
             }
+            rhats.push(rh);
+            esss.push(es);
         }
     }
 
@@ -995,34 +1150,36 @@ fn measure_stage2_mixing(
     Some(Stage2MixingStats {
         lp_rhat,
         lp_ess,
-        n_lp_total: lp_min * states.len(),
+        n_lp_total: lp_min * n_chains,
         med_rhat,
         med_ess,
-        n_draws_total: tail_len * states.len(),
+        n_draws_total: tail_len * n_chains,
     })
 }
 
 /// Measure Stage-3 `(lp_rhat, lp_ess, n_lp_total)` across chains.
 fn measure_window_lp_mixing(states: &[PooledChainState]) -> Option<(f64, f64, usize)> {
-    if states.len() < 2 {
+    let n_chains = states.len();
+    if n_chains < 2 {
         return None;
     }
     let min_len = states.iter().map(|s| s.window_lps.len()).min().unwrap_or(0);
     if min_len < 32 {
         return None;
     }
-    let tails: Vec<Vec<f64>> = states
-        .iter()
-        .map(|s| s.window_lps[s.window_lps.len() - min_len..].to_vec())
-        .collect();
-    if tails.iter().any(|t| t.iter().any(|v| !v.is_finite())) {
-        return None;
+    let mut flat = Vec::with_capacity(n_chains * min_len);
+    for s in states {
+        let tail = &s.window_lps[s.window_lps.len() - min_len..];
+        if !simd::all_finite(tail) {
+            return None;
+        }
+        flat.extend_from_slice(tail);
     }
-    let refs: Vec<&[f64]> = tails.iter().map(Vec::as_slice).collect();
-    let (rhat, ess) = numenomics_diag::rhat::rank_split_rhat_and_bulk_ess(&refs);
+    let mut ws = numenomics_diag::DiagnosticWorkspace::new(n_chains, min_len);
+    let (rhat, ess) = ws.compute_rhat_and_bulk_ess_contiguous(&flat, n_chains, min_len);
     let rhat = rhat.value;
     if rhat.is_finite() && ess.is_finite() {
-        Some((rhat, ess, min_len * states.len()))
+        Some((rhat, ess, min_len * n_chains))
     } else {
         None
     }
@@ -1312,8 +1469,8 @@ fn execute_rescue_plan<T: Target + Sync>(
     let run_one = |k: usize, st: &mut PooledChainState| {
         if let Some((donor_idx, proposed)) = &plan[k] {
             let (d_theta, d_lp, d_grad) = &donor_snapshots[*donor_idx];
-            let guard = BudgetedTarget::new(target, budget, stop, u64::MAX, deadline);
-            let mut eval = CascadeTargetEval::new(&guard, cond_gaussian, funnels);
+            let guard = LocalBudgetGuard::new(target, budget, stop, u64::MAX, deadline);
+            let mut eval = CascadeTargetEval::with_guard(&guard, cond_gaussian, funnels);
             if apply_chain_rescue(st, d_theta, *d_lp, d_grad, proposed, healthy_eps, &mut eval)
                 .is_ok()
             {
@@ -1376,8 +1533,8 @@ fn run_window_across_chains<T: Target + Sync>(
         .collect();
 
     let run_one = |k: usize, st: &mut PooledChainState| {
-        let guard = BudgetedTarget::new(target, budget, stop, per_chain_allowance, deadline);
-        let mut eval = CascadeTargetEval::new(&guard, cond_gaussian, funnels);
+        let guard = LocalBudgetGuard::new(target, budget, stop, per_chain_allowance, deadline);
+        let mut eval = CascadeTargetEval::with_guard(&guard, cond_gaussian, funnels);
         let ws = run_pooled_warmup_window_stats_until(
             st,
             &mut eval,
@@ -1455,8 +1612,8 @@ fn refresh_steps_across_chains<T: Target + Sync>(
             st.shift_step_size_scale(scale_ratio);
             return;
         }
-        let guard = BudgetedTarget::new(target, budget, stop, u64::MAX, deadline);
-        let mut eval = CascadeTargetEval::new(&guard, cond_gaussian, funnels);
+        let guard = LocalBudgetGuard::new(target, budget, stop, u64::MAX, deadline);
+        let mut eval = CascadeTargetEval::with_guard(&guard, cond_gaussian, funnels);
         let _ = adjust_step_size_after_metric_update_until(
             st,
             &mut eval,
@@ -2100,8 +2257,8 @@ fn map_chains_into_cond_gaussian<T: Target + Sync>(
         if !u.iter().all(|v| v.is_finite()) {
             return None;
         }
-        let guard = BudgetedTarget::new(target, budget, stop, u64::MAX, deadline);
-        let mut eval = CascadeTargetEval::new(&guard, Some(cg), funnels);
+        let guard = LocalBudgetGuard::new(target, budget, stop, u64::MAX, deadline);
+        let mut eval = CascadeTargetEval::with_guard(&guard, Some(cg), funnels);
         let mut gu = vec![0.0_f64; u.len()];
         match eval.log_density_grad(&u, &mut gu) {
             Ok(EvalOutcome::Finite(lp_u)) => Some((u, lp_u, gu)),
@@ -2767,8 +2924,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         let t_ref = &*target;
         let m_ref = &metric;
         let init_one = |k: usize| -> Result<PooledChainState, String> {
-            let guard = BudgetedTarget::new(t_ref, budget, warm_stop, u64::MAX, warm_deadline);
-            let mut eval = CascadeTargetEval::new(&guard, None, &[]);
+            let guard = LocalBudgetGuard::new(t_ref, budget, warm_stop, u64::MAX, warm_deadline);
+            let mut eval = CascadeTargetEval::with_guard(&guard, None, &[]);
             let cand: &[f64] = &init_starts[k];
             let fallback_zero = vec![0.0; d];
             let cands: [&[f64]; 2] = [cand, &fallback_zero];
@@ -3012,8 +3169,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         }
 
         let rplan = {
-            let guard = BudgetedTarget::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
-            let mut eval = CascadeTargetEval::new(&guard, cond_gaussian.as_ref(), &funnels);
+            let guard = LocalBudgetGuard::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
+            let mut eval = CascadeTargetEval::with_guard(&guard, cond_gaussian.as_ref(), &funnels);
             rescue_plan(
                 &states,
                 &metric,
@@ -3785,8 +3942,9 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
             let rplan2 = {
                 let guard =
-                    BudgetedTarget::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
-                let mut eval = CascadeTargetEval::new(&guard, cond_gaussian.as_ref(), &funnels);
+                    LocalBudgetGuard::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
+                let mut eval =
+                    CascadeTargetEval::with_guard(&guard, cond_gaussian.as_ref(), &funnels);
                 rescue_plan(
                     &states,
                     &metric,
@@ -4739,8 +4897,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
             &mut Option<Result<numenomics_algo::nuts::NutsChainOutput, String>>,
         )| {
             let guard =
-                BudgetedTarget::new(t_ref, budget, u64::MAX, per_chain_prod_allowance, deadline);
-            let mut eval = CascadeTargetEval::new(&guard, cg_ref, funnels_ref);
+                LocalBudgetGuard::new(t_ref, budget, u64::MAX, per_chain_prod_allowance, deadline);
+            let mut eval = CascadeTargetEval::with_guard(&guard, cg_ref, funnels_ref);
             let res = run_pooled_production_until(
                 pair.0,
                 &mut eval,

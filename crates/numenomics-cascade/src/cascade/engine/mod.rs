@@ -85,7 +85,7 @@ use crate::cascade::heavy_tail_probe::{
 use crate::cascade::multichart_tail::{ChartScale, StudentTComponent, StudentTMixture};
 use crate::cascade::plan::{
     BudgetedTarget, CascadeKernel as PlanCascadeKernel, CascadeRunConfig as PlanRunConfig,
-    Deadline, EvalBudget, Stopwatch, run_cascade_with_seeded_basins_and_plan,
+    Deadline, EvalBudget, LocalBudgetGuard, Stopwatch, run_cascade_with_seeded_basins_and_plan,
 };
 use crate::error::VNextError;
 use crate::par::par_map;
@@ -1220,6 +1220,10 @@ impl<T: Target + ?Sized> Target for RefTarget<'_, T> {
         self.0.log_density_grad(x, grad)
     }
     #[inline]
+    fn spawn_local_eval(&self) -> Option<Box<dyn crate::target::LocalTargetEval + '_>> {
+        self.0.spawn_local_eval()
+    }
+    #[inline]
     fn normalization(&self) -> NormalizationProvenance {
         self.0.normalization()
     }
@@ -1232,14 +1236,36 @@ impl<T: Target + ?Sized> Target for RefTarget<'_, T> {
 /// Largest R-hat of the functions of the draws that no symmetry changes, zero without draws.
 fn invariant_rhat(symmetry: &CoordinateSymmetry, chains: &[Vec<Vec<f64>>]) -> f64 {
     let invariants = symmetry.invariants();
-    let rhat = |f: &dyn Fn(&[f64]) -> f64| {
-        let values: Vec<Vec<f64>> = (chains.iter())
-            .map(|c| c.iter().map(|x| f(x)).collect())
-            .collect();
-        let values: Vec<&[f64]> = values.iter().map(Vec::as_slice).collect();
-        numenomics_diag::rhat::rank_split_rhat(&values).value
-    };
-    invariants.iter().map(|f| rhat(&**f)).fold(0.0, f64::max)
+    let n_chains = chains.len();
+    let n_draws = chains.first().map_or(0, Vec::len);
+    if invariants.is_empty()
+        || n_chains == 0
+        || n_draws < 4
+        || chains.iter().any(|c| c.len() != n_draws)
+    {
+        let rhat = |f: &dyn Fn(&[f64]) -> f64| {
+            let values: Vec<Vec<f64>> = (chains.iter())
+                .map(|c| c.iter().map(|x| f(x)).collect())
+                .collect();
+            let values: Vec<&[f64]> = values.iter().map(Vec::as_slice).collect();
+            numenomics_diag::rhat::rank_split_rhat(&values).value
+        };
+        return invariants.iter().map(|f| rhat(&**f)).fold(0.0, f64::max);
+    }
+    let mut ws = numenomics_diag::DiagnosticWorkspace::new(n_chains, n_draws);
+    let mut flat = Vec::with_capacity(n_chains * n_draws);
+    let mut max_rhat = 0.0_f64;
+    for inv in &invariants {
+        flat.clear();
+        for c in chains {
+            for x in c {
+                flat.push(inv(x));
+            }
+        }
+        let rh = ws.compute_rhat_contiguous(&flat, n_chains, n_draws).value;
+        max_rhat = max_rhat.max(rh);
+    }
+    max_rhat
 }
 
 /// Internal result returned by [`run_cascade_core`] / [`run_cascade_core_mut`], preserving any
@@ -2802,7 +2828,18 @@ fn run_frozen_student_imh<T: Target + Sync>(
         target_burnin.min(avail_for_burnin as usize).max(min_burnin)
     };
     let run_one_chain = |c_idx: usize| -> ImhChainRun {
-        let guard = BudgetedTarget::new(target, budget, cap, per_chain_evals, deadline);
+        let guard = LocalBudgetGuard::new(target, budget, cap, per_chain_evals, deadline);
+        let mut local_eval = target.spawn_local_eval();
+        let mut eval_lp = |pt: &[f64]| -> f64 {
+            if !guard.take() {
+                return f64::NEG_INFINITY;
+            }
+            if let Some(ev) = local_eval.as_deref_mut() {
+                ev.log_density(pt)
+            } else {
+                target.log_density(pt)
+            }
+        };
         let mut rng = sampling::stream(
             cfg.seed,
             PhaseDomain::Production,
@@ -2813,26 +2850,32 @@ fn run_frozen_student_imh<T: Target + Sync>(
         let mut chain_evals = 0_u64;
         let chain_done = |used: u64| guard.exhausted() || used >= per_chain_evals;
 
-        // Initialize chain state `(x, lp_cur, lq_cur)`.
+        // Initialize chain state `(x, lp_cur, lq_cur)` with reusable per-chain scratch buffers
+        // (zero inner-loop heap allocations for proposals and RWMH rescue moves).
         let mut x = plan.fallback_center.clone();
+        let mut x_prop = vec![0.0_f64; d];
+        let mut z_buf = vec![0.0_f64; d];
+        let mut delta_buf = vec![0.0_f64; d];
         let mut lp_cur = f64::NEG_INFINITY;
         let mut lq_cur = f64::NEG_INFINITY;
         for _ in 0..16 {
             if chain_done(chain_evals) {
                 break;
             }
-            let (cand, lq) = plan.proposal.sample_with_log_density(&mut rng);
-            let lp = guard.log_density(&cand);
+            let lq = plan
+                .proposal
+                .sample_with_log_density_into(&mut rng, &mut x_prop);
+            let lp = eval_lp(&x_prop);
             chain_evals += 1;
             if lp.is_finite() && lq.is_finite() {
-                x = cand;
+                core::mem::swap(&mut x, &mut x_prop);
                 lp_cur = lp;
                 lq_cur = lq;
                 break;
             }
         }
         if !lp_cur.is_finite() && !chain_done(chain_evals) {
-            lp_cur = guard.log_density(&x);
+            lp_cur = eval_lp(&x);
             chain_evals += 1;
             lq_cur = plan.proposal.log_density(&x);
         }
@@ -2853,15 +2896,17 @@ fn run_frozen_student_imh<T: Target + Sync>(
             if chain_done(chain_evals) {
                 break;
             }
-            let (x_prop, lq_prop) = plan.proposal.sample_with_log_density(&mut rng);
-            let lp_prop = guard.log_density(&x_prop);
+            let lq_prop = plan
+                .proposal
+                .sample_with_log_density_into(&mut rng, &mut x_prop);
+            let lp_prop = eval_lp(&x_prop);
             chain_evals += 1;
             if !lp_prop.is_finite() || !lq_prop.is_finite() {
                 continue;
             }
             let log_alpha = (lp_prop - lq_prop) - (lp_cur - lq_cur);
             if log_alpha >= 0.0 || rng.uniform_f64().ln() < log_alpha {
-                x = x_prop;
+                core::mem::swap(&mut x, &mut x_prop);
                 lp_cur = lp_prop;
                 lq_cur = lq_prop;
             }
@@ -2903,10 +2948,17 @@ fn run_frozen_student_imh<T: Target + Sync>(
                         }
                         chosen
                     };
-                    let z = sampling::std_normal_vec(&mut rng, d);
-                    let delta = crate::linalg::mul_lower(&plan.rescue_chols[rescue_idx], d, &z);
-                    let x_prop: Vec<f64> = x.iter().zip(delta).map(|(a, b)| a + b).collect();
-                    let lp_prop = guard.log_density(&x_prop);
+                    rng.fill_normal_f64(&mut z_buf);
+                    crate::linalg::mul_lower_into(
+                        &plan.rescue_chols[rescue_idx],
+                        d,
+                        &z_buf,
+                        &mut delta_buf,
+                    );
+                    for i in 0..d {
+                        x_prop[i] = x[i] + delta_buf[i];
+                    }
+                    let lp_prop = eval_lp(&x_prop);
                     chain_evals += 1;
                     if guard.exhausted() {
                         break 'draw_loop;
@@ -2916,7 +2968,7 @@ fn run_frozen_student_imh<T: Target + Sync>(
                         if log_alpha >= 0.0 || rng.uniform_f64().ln() < log_alpha {
                             let lq_prop = plan.proposal.log_density(&x_prop);
                             if lq_prop.is_finite() {
-                                x = x_prop;
+                                core::mem::swap(&mut x, &mut x_prop);
                                 lp_cur = lp_prop;
                                 lq_cur = lq_prop;
                                 rw_acc += 1;
@@ -2926,8 +2978,10 @@ fn run_frozen_student_imh<T: Target + Sync>(
                 } else {
                     // Cached Student-t IMH transition (1 log_density eval, 0 gradients).
                     imh_try += 1;
-                    let (x_prop, lq_prop) = plan.proposal.sample_with_log_density(&mut rng);
-                    let lp_prop = guard.log_density(&x_prop);
+                    let lq_prop = plan
+                        .proposal
+                        .sample_with_log_density_into(&mut rng, &mut x_prop);
+                    let lp_prop = eval_lp(&x_prop);
                     chain_evals += 1;
                     if guard.exhausted() {
                         break 'draw_loop;
@@ -2937,7 +2991,7 @@ fn run_frozen_student_imh<T: Target + Sync>(
                         prop_lws.push(lw_prop);
                         let log_alpha = lw_prop - (lp_cur - lq_cur);
                         if log_alpha >= 0.0 || rng.uniform_f64().ln() < log_alpha {
-                            x = x_prop;
+                            core::mem::swap(&mut x, &mut x_prop);
                             lp_cur = lp_prop;
                             lq_cur = lq_prop;
                             imh_acc += 1;

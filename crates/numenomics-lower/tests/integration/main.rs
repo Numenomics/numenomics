@@ -22,4 +22,5 @@ mod sbc_certified_passes;
 mod seq_posterior_sbc;
 mod v010_t1_5_sampling;
 mod v010_t1_6_rng_and_emit;
+mod v010_wave1b_ablations;
 mod v080_rc_blockers;

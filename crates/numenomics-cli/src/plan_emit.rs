@@ -221,9 +221,12 @@ fn resolve_var_sampling_len(
         }
         Support::ZeroSum(dim) => {
             let k = resolve_dim_len(model, *dim, &var.name, dim_sizes)?;
-            if k < 2 || c_len == 0 || !c_len.is_multiple_of(k) {
+            if k == 0 && c_len == 0 {
+                return Ok(0);
+            }
+            if k < 1 || c_len == 0 || !c_len.is_multiple_of(k) {
                 return Err(format!(
-                    "parameter `{}` has ZeroSum(K={k}) with constrained len {c_len}; requires K >= 2 and len % K == 0 for faithful unconstrained representation",
+                    "parameter `{}` has ZeroSum(K={k}) with constrained len {c_len}; requires K >= 1 and len % K == 0 for faithful unconstrained representation",
                     var.name
                 ));
             }
@@ -588,11 +591,16 @@ fn analyze_compiled_plan(
     }
 
     // Stage 2: Pass 4 continuous Gaussian elimination(s), grouped by Lean `ElimPass` tag.
-    let dense_gp_ids: BTreeSet<VarId> = compiled
+    let mut dense_gp_ids: BTreeSet<VarId> = compiled
         .dense_gp_eliminations
         .iter()
         .map(|g| g.eliminated_var)
         .collect();
+    for kgp in &compiled.kronecker_gp_eliminations {
+        if let Some(ev) = kgp.eliminated_var {
+            dense_gp_ids.insert(ev);
+        }
+    }
     if let Some((stage, kept_ids)) = build_elim_stage(
         &compiled.model,
         &active_vars,
@@ -650,6 +658,88 @@ fn analyze_compiled_plan(
         elim_stages.push(stage);
         let kept_set: BTreeSet<VarId> = kept_ids.into_iter().collect();
         active_vars.retain(|v| kept_set.contains(&v.id));
+    }
+
+    // Stage 3: Pass 5 Helmert intercept-mean collapse(s) (each eliminates 1 scalar Gaussian
+    // mean coordinate `m ~ N(0, sigma^2 / K)` via `NumenomicsPPL.helmert_interceptMean_collapse_fiberwise`
+    // whenever the group vector has at least 1 element (`K >= 1`) in unconstrained coordinates;
+    // at `K == 0` the group vector is empty and no coordinate is collapsed).
+    if !compiled.helmert_collapses.is_empty()
+        && compiled.coordinates == CoordinateSpace::Unconstrained
+    {
+        let mut var_supports = Vec::new();
+        let mut support_deps = Vec::new();
+        let mut kept_dim = 0usize;
+        let mut hc_intercepts: BTreeSet<VarId> = BTreeSet::new();
+        for hc in &compiled.helmert_collapses {
+            let group_var = compiled
+                .model
+                .vars
+                .iter()
+                .find(|v| v.id == hc.group_var)
+                .ok_or_else(|| {
+                    format!(
+                        "missing Helmert group variable {:?} on `{}`",
+                        hc.group_var, compiled.model.name
+                    )
+                })?;
+            if resolve_var_constrained_len(&compiled.model, group_var, dim_sizes)? > 0 {
+                hc_intercepts.insert(hc.intercept_var);
+            }
+        }
+        let mut coord_ranges: BTreeMap<VarId, (usize, usize)> = BTreeMap::new();
+        let mut ordered_vars: Vec<&VarDecl> = Vec::with_capacity(active_vars.len());
+        let mut elim_vars: Vec<&VarDecl> = Vec::new();
+        for &v in &active_vars {
+            if hc_intercepts.contains(&v.id) {
+                elim_vars.push(v);
+            } else {
+                ordered_vars.push(v);
+            }
+        }
+        let n_kept_vars = ordered_vars.len();
+        ordered_vars.extend(elim_vars);
+        for (idx, v) in ordered_vars.iter().enumerate() {
+            let len =
+                resolve_var_sampling_len(&compiled.model, v, dim_sizes, compiled.coordinates)?;
+            let start = var_supports.len();
+            let sup = map_support_kind(&v.ty.support);
+            for _ in 0..len {
+                var_supports.push(sup);
+            }
+            coord_ranges.insert(v.id, (start, len));
+            if idx < n_kept_vars {
+                kept_dim += len;
+            }
+        }
+        let total_dim = var_supports.len();
+        if kept_dim > 0 && kept_dim < total_dim {
+            for v in &ordered_vars {
+                let (_, len) = coord_ranges[&v.id];
+                let mut ref_vars = BTreeSet::new();
+                for bound_expr in v.ty.support.bound_exprs() {
+                    collect_expr_var_refs(&compiled.model, bound_expr, &mut ref_vars);
+                }
+                let mut dep_coords = Vec::new();
+                for rv in ref_vars {
+                    if let Some(&(r_start, r_len)) = coord_ranges.get(&rv) {
+                        for c in r_start..r_start + r_len {
+                            dep_coords.push(c);
+                        }
+                    }
+                }
+                for _ in 0..len {
+                    support_deps.push(dep_coords.clone());
+                }
+            }
+            elim_stages.push(ElimStage {
+                pass: PlanElimPass::LogQuad,
+                kept_dim,
+                var_supports,
+                support_deps,
+            });
+            active_vars.retain(|v| !hc_intercepts.contains(&v.id));
+        }
     }
 
     let staged_reduced_dim = elim_stages.last().map_or(orig_dim, |s| s.kept_dim);

@@ -22,11 +22,13 @@ pub use check::{
     expr_uses_plate_index, infer_expr_dims, is_subsequence, project_broadcast_flat_index,
 };
 pub use expr::{
-    Atom, DensityKernel, ExprKind, ExprNode, ExprStore, GpKernel, LinOp, LinalgKernel, Literal,
-    MATRIX_INVERSE_KERNEL, MapOp, ODE_BDF_TWO_POOL, ODE_BDF_USER_PREFIX, ODE_RK45_DEFAULT_ATOL,
-    ODE_RK45_DEFAULT_MAX_STEPS, ODE_RK45_DEFAULT_RTOL, ODE_RK45_LOTKA_VOLTERRA,
-    ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR, ODE_RK45_USER_PREFIX, PsdStatus, QR_THIN_Q_KERNEL,
-    QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL, ScanOutput, VEC_LIKE_KERNEL, is_ode_kernel,
+    Atom, DensityKernel, ExprKind, ExprNode, ExprStore, GpKernel, HELMERT_COLLAPSED_PRIOR_KERNEL,
+    LinOp, LinalgKernel, Literal, MATRIX_INVERSE_KERNEL, MapOp, ODE_BDF_TWO_POOL,
+    ODE_BDF_USER_PREFIX, ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS, ODE_RK45_DEFAULT_RTOL,
+    ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR, ODE_RK45_USER_PREFIX,
+    PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL, PsdStatus, QR_THIN_Q_KERNEL,
+    QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL, ScanOutput, THIN_QR_LOG_ABS_DET_INV_KERNEL,
+    THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL, VEC_LIKE_KERNEL, is_ode_kernel,
     is_rk45_ode_kernel, parse_user_ode_kernel,
 };
 pub use factor::{
