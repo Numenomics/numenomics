@@ -526,7 +526,7 @@ def render_release_body(
                 'c("https://numenomics.r-universe.dev", "https://cloud.r-project.org"))`'
             ),
             (
-                f'- **Julia (General Registry):** `Pkg.add("Numenomics")` '
+                '- **Julia:** `Pkg.add(url="https://github.com/Numenomics/numenomics", subdir="bindings/julia")` '
                 f"(backed by `Artifacts.toml` and `numenomics-ffi-{version_tag}-<target>.tar.gz`)"
             ),
             (

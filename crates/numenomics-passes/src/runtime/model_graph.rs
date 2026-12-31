@@ -39,7 +39,10 @@ use crate::lower_density::{
 };
 use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use crate::runtime::BoundData;
-use crate::runtime::bijectors::{UNIT_VECTOR_MIN_NORM_SQ, chol_cov_packed_len, decode_flat_coords};
+use crate::runtime::bijectors::{
+    UNIT_VECTOR_MIN_NORM_SQ, checked_chol_cov_packed_len, checked_lower_tri_len,
+    checked_strict_lower_tri_len, decode_flat_coords,
+};
 use crate::thin_qr::{ThinQrConfig, ThinQrDesignReport, stan_scaled_thin_qr};
 
 /// Element of a symbolic tensor lowered for `FactorGraph` construction.
@@ -132,6 +135,7 @@ pub(crate) fn build_native_model_graph(
     }
     if !plan.hmm_marginals.is_empty()
         || !plan.eliminations.is_empty()
+        || !plan.multi_obs_eliminations.is_empty()
         || !plan.mv_eliminations.is_empty()
         || !plan.nc_mv_eliminations.is_empty()
         || !plan.dense_gp_eliminations.is_empty()
@@ -772,9 +776,10 @@ impl FgLowerCtx<'_> {
     }
 
     fn emit_opaque_deps(&mut self, name: &str, deps: &BTreeSet<usize>) -> Result<(), String> {
-        if deps.is_empty() {
-            return Ok(());
-        }
+        // Always emit an `OpaqueLeaf` even when `deps` is empty (parameter-independent opaque
+        // factors such as constant `mv_normal`, `ode_rk45`, or constant marginals) so
+        // `FactorGraph::has_opaque()` stays true and `ModelGraph::compile_density()` fails closed
+        // instead of silently dropping constant log-density mass under `ExactNorm`.
         let args: Vec<Expr> = deps.iter().map(|&s| Expr::slot(s)).collect();
         let label = self.next_label("opaque");
         self.fg
@@ -3603,7 +3608,7 @@ impl FgLowerCtx<'_> {
                     }
                 }
                 if deps.is_empty() {
-                    return Ok(());
+                    return self.emit_opaque_deps(family.as_str(), &deps);
                 }
                 let arg_to_slot: Vec<usize> = deps.iter().copied().collect();
                 let args: Vec<Expr> = arg_to_slot.iter().map(|&s| Expr::slot(s)).collect();
@@ -6919,6 +6924,7 @@ fn load_data_tensors(
     Ok(vars)
 }
 
+#[allow(clippy::too_many_lines)]
 fn unconstrained_len_for_var(
     v: &VarDecl,
     bij: Option<&BijectorKind>,
@@ -6963,7 +6969,15 @@ fn unconstrained_len_for_var(
         }
         Some(BijectorKind::CholCorr { dim }) => {
             let k = dim_sizes[dim];
-            let mat_len = k * k;
+            let mat_len = k.checked_mul(k).ok_or_else(|| {
+                format!("CholCorr `{}` matrix size {k}*{k} overflows usize", v.name)
+            })?;
+            let packed = checked_strict_lower_tri_len(k).ok_or_else(|| {
+                format!(
+                    "CholCorr `{}` packed size for dim {k} overflows usize",
+                    v.name
+                )
+            })?;
             let n = v.ty.dims.len();
             if k == 0
                 || c_len == 0
@@ -6974,12 +6988,16 @@ fn unconstrained_len_for_var(
             {
                 return Err(format!("CholCorr `{}` invalid len", v.name));
             }
-            Ok((c_len / mat_len) * (k * k.saturating_sub(1) / 2))
+            (c_len / mat_len)
+                .checked_mul(packed)
+                .ok_or_else(|| format!("CholCorr `{}` unconstrained len overflows usize", v.name))
         }
         Some(BijectorKind::SpdChol { rows, cols }) => {
             let m = dim_sizes[rows];
             let k = dim_sizes[cols];
-            let mat_len = m * k;
+            let mat_len = m.checked_mul(k).ok_or_else(|| {
+                format!("SpdChol `{}` matrix size {m}*{k} overflows usize", v.name)
+            })?;
             let n = v.ty.dims.len();
             if m == 0
                 || k == 0
@@ -6992,11 +7010,24 @@ fn unconstrained_len_for_var(
             {
                 return Err(format!("SpdChol `{}` invalid len", v.name));
             }
-            Ok((c_len / mat_len) * chol_cov_packed_len(m, k))
+            let packed = checked_chol_cov_packed_len(m, k).ok_or_else(|| {
+                format!(
+                    "SpdChol `{}` packed size for {m}x{k} overflows usize",
+                    v.name
+                )
+            })?;
+            (c_len / mat_len)
+                .checked_mul(packed)
+                .ok_or_else(|| format!("SpdChol `{}` unconstrained len overflows usize", v.name))
         }
         Some(BijectorKind::Spd { dim }) => {
             let k = dim_sizes[dim];
-            let mat_len = k * k;
+            let mat_len = k
+                .checked_mul(k)
+                .ok_or_else(|| format!("Spd `{}` matrix size {k}*{k} overflows usize", v.name))?;
+            let packed = checked_lower_tri_len(k).ok_or_else(|| {
+                format!("Spd `{}` packed size for dim {k} overflows usize", v.name)
+            })?;
             let n = v.ty.dims.len();
             if k == 0
                 || c_len == 0
@@ -7007,7 +7038,9 @@ fn unconstrained_len_for_var(
             {
                 return Err(format!("Spd `{}` invalid len", v.name));
             }
-            Ok((c_len / mat_len) * (k * (k + 1) / 2))
+            (c_len / mat_len)
+                .checked_mul(packed)
+                .ok_or_else(|| format!("Spd `{}` unconstrained len overflows usize", v.name))
         }
     }
 }
@@ -8416,6 +8449,113 @@ model salted_peel_qr[seq D = 5](A: real[D, D], b: real[D], log_abs_det_A: real) 
                 "peeled grad[{col}] mismatch: peel={} post={}",
                 g_theta_from_peel[col],
                 g_post[col]
+            );
+        }
+    }
+
+    #[test]
+    fn build_native_model_graph_bails_out_on_multi_obs_eliminations() {
+        let src = r"
+model multi_obs_peel[G](y1: real[G], y2: real[G]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(2)
+    sigma: positive ~ half_normal(2)
+    plate g in G {
+        alpha[g] ~ normal(mu, tau)
+        observe y1[g] ~ normal(alpha[g], sigma)
+        observe y2[g] ~ normal(alpha[g], sigma)
+    }
+}
+";
+        let reg = numenomics_syntax::ModuleRegistry::new();
+        let model = numenomics_syntax::compile_source(src, &reg, None).expect("compile");
+        let plan =
+            crate::compile_plan(&model, crate::CompileOptions::default()).expect("compile_plan");
+        assert!(
+            !plan.multi_obs_eliminations.is_empty(),
+            "expected multi_obs_eliminations to fire on multi_obs_peel"
+        );
+        let bound = BoundData::new()
+            .with_dim("G", 3)
+            .with_reals("y1", vec![0.5, -0.3, 1.2])
+            .with_reals("y2", vec![0.7, -0.1, 0.9]);
+        let post = crate::ReducedPosterior::bind(plan, &bound).expect("bind");
+        assert!(
+            post.build_model_graph(&bound, "num").is_none(),
+            "build_native_model_graph MUST return None when multi_obs_eliminations is non-empty"
+        );
+    }
+
+    #[test]
+    fn parameter_independent_opaque_factor_emits_opaque_leaf_and_fails_compile_density_closed() {
+        // A constant (parameter-independent) truncated observation has empty parameter `deps`.
+        // `emit_opaque_deps` must still emit an `OpaqueLeaf` so `mg.compile_density()` fails
+        // closed instead of silently dropping constant log-density mass under `ExactNorm`.
+        let src = r"
+model const_opaque_mass(y_const: real, y_obs: real) {
+    mu ~ normal(0, 2)
+    observe y_obs ~ normal(mu, 1)
+    observe y_const ~ normal(0.0, 1.0) | trunc(-2.0, 2.0)
+}
+";
+        let reg = numenomics_syntax::ModuleRegistry::new();
+        let model = numenomics_syntax::compile_source(src, &reg, None).expect("compile");
+        let plan =
+            crate::compile_plan(&model, crate::CompileOptions::default()).expect("compile_plan");
+        let bound = BoundData::new()
+            .with_reals("y_const", vec![0.25])
+            .with_reals("y_obs", vec![0.5]);
+        let post = crate::ReducedPosterior::bind(plan, &bound).expect("bind");
+        let mg = post
+            .build_model_graph(&bound, "num")
+            .expect("build_model_graph");
+        assert!(
+            mg.graph.has_opaque(),
+            "parameter-independent opaque factor MUST mark FactorGraph::has_opaque() = true"
+        );
+        assert!(
+            mg.compile_density().is_err(),
+            "ModelGraph::compile_density() MUST fail closed on parameter-independent opaque factor"
+        );
+    }
+
+    #[test]
+    fn constant_mv_normal_and_mv_normal_chol_fail_compile_density_closed() {
+        // Constant `mv_normal` and `mv_normal_chol` observations contribute a non-zero constant
+        // log-density (`-0.5 * (2*ln(2*pi) + 1^2 + 2^2) ≈ -4.337877` nats) with empty parameter
+        // dependencies. Both MUST emit an `OpaqueLeaf` so `mg.compile_density()` fails closed
+        // instead of silently dropping constant mass under `ExactNorm`.
+        let reg = numenomics_syntax::ModuleRegistry::new();
+        for (name, dist_call) in [
+            ("const_mvn", "observe y ~ mv_normal(m0, S0)"),
+            ("const_mvn_chol", "observe y ~ mv_normal_chol(m0, S0)"),
+        ] {
+            let src = format!(
+                r"
+model {name}[D = 2](y: real[D], m0: real[D], S0: real[D, D]) {{
+    mu ~ normal(0, 2)
+    {dist_call}
+}}
+"
+            );
+            let model = numenomics_syntax::compile_source(&src, &reg, Some(name)).expect("compile");
+            let plan = crate::compile_plan(&model, crate::CompileOptions::default())
+                .expect("compile_plan");
+            let bound = BoundData::new()
+                .with_reals("y", vec![1.0, 2.0])
+                .with_reals("m0", vec![0.0, 0.0])
+                .with_reals("S0", vec![1.0, 0.0, 0.0, 1.0]);
+            let post = crate::ReducedPosterior::bind(plan, &bound).expect("bind");
+            let mg = post
+                .build_model_graph(&bound, "num")
+                .expect("build_model_graph");
+            assert!(
+                mg.graph.has_opaque(),
+                "{name}: constant multivariate normal factor MUST mark FactorGraph::has_opaque() = true"
+            );
+            assert!(
+                mg.compile_density().is_err(),
+                "{name}: ModelGraph::compile_density() MUST fail closed instead of dropping constant log-density mass"
             );
         }
     }

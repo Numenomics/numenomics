@@ -25,7 +25,7 @@ use numenomics_model::{
     Model, Outcome, PotentialRole, Size, Support, VarDecl, VarKind,
 };
 use numenomics_passes::{
-    BoundData, CompileOptions, CompiledPlan, ReducedPosterior, ReducedScratch, compile_plan,
+    BoundData, CompileOptions, CompiledPlan, ReducedPosterior, ReducedScratch,
     compile_plan_for_data,
 };
 use numenomics_ref::tensor::{compute_strides, unflatten};
@@ -44,7 +44,7 @@ pub const JOINT_LOG_LIK_NAME: &str = "joint_log_lik";
 ///
 /// Bump it whenever a change to the simulation loop, tie-breaking, tracked quantities, or
 /// statistics alters the report for a fixed model, data, and configuration.
-pub const SBC_ABI_VERSION: u32 = 5;
+pub const SBC_ABI_VERSION: u32 = 6;
 
 /// Configuration for [`run_sbc`].
 #[derive(Debug, Clone)]
@@ -618,10 +618,15 @@ pub fn run_posterior_sbc(
         .map_err(|e| format!("Posterior SBC compile_plan failed: {e}"))?;
     let certificates_verified = verify_plan_certificates(&plan)?;
     let replicated = ReplicatedModel::build_with_policy(model, config.seq_policy)?;
-    let replicated_plan = compile_plan(&replicated.model, options)
-        .map_err(|e| format!("Posterior SBC compile_plan of the replicated model failed: {e}"))?;
-    verify_plan_certificates(&replicated_plan)?;
     let continuation_lens = replicated.resolve_continuation_lens(observed_data)?;
+    let replicated_template = replicated
+        .bind_template(observed_data)
+        .map_err(|e| format!("Posterior SBC template bind of replicated model failed: {e}"))?;
+    let replicated_plan =
+        compile_plan_for_data(&replicated.model, options, Some(&replicated_template)).map_err(
+            |e| format!("Posterior SBC compile_plan of the replicated model failed: {e}"),
+        )?;
+    verify_plan_certificates(&replicated_plan)?;
     let orig_dim = count_state_coords(
         &plan.pre_density.state_vars,
         &plan.model,
@@ -3079,7 +3084,8 @@ model pass1_only(y: real) {
             None,
         )
         .expect("compile pass1_only");
-        let plan1 = compile_plan(&pass1_only, CompileOptions::default()).expect("compile plan1");
+        let plan1 = numenomics_passes::compile_plan(&pass1_only, CompileOptions::default())
+            .expect("compile plan1");
         assert_eq!(plan1.fp_stabilizations.len(), 1);
         assert_eq!(verify_plan_certificates(&plan1).expect("replay pass1"), 1);
 
@@ -3100,7 +3106,8 @@ model pass1_and_4[G](y: real[G], z: real) {
             None,
         )
         .expect("compile composed");
-        let plan2 = compile_plan(&composed, CompileOptions::default()).expect("compile plan2");
+        let plan2 = numenomics_passes::compile_plan(&composed, CompileOptions::default())
+            .expect("compile plan2");
         assert_eq!(plan2.fp_stabilizations.len(), 1);
         assert_eq!(plan2.eliminations.len(), 1);
         assert_eq!(

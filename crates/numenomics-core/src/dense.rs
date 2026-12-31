@@ -31,7 +31,10 @@ macro_rules! widest {
 /// # Panics
 /// Panics if a slice does not match its shape.
 pub fn gemm_add((r, k, c): (usize, usize, usize), a: &[f64], b: &[f64], out: &mut [f64]) {
-    assert_eq!((a.len(), b.len(), out.len()), (r * k, k * c, r * c));
+    let rk = r.checked_mul(k).expect("gemm_add: r * k overflows usize");
+    let kc = k.checked_mul(c).expect("gemm_add: k * c overflows usize");
+    let rc = r.checked_mul(c).expect("gemm_add: r * c overflows usize");
+    assert_eq!((a.len(), b.len(), out.len()), (rk, kc, rc));
     if r == 0 || k == 0 {
         return;
     }
@@ -66,12 +69,23 @@ fn gemm_loop<const FMA: bool>(r: usize, k: usize, a: &[f64], b: &[f64], out: &mu
 /// # Panics
 /// Panics if a slice does not have `r * c` elements.
 pub fn transpose(r: usize, c: usize, a: &[f64], out: &mut [f64]) {
-    assert_eq!((a.len(), out.len()), (r * c, r * c));
+    let rc = r.checked_mul(c).expect("transpose: r * c overflows usize");
+    assert_eq!((a.len(), out.len()), (rc, rc));
     for (j, col) in a.chunks_exact(r.max(1)).enumerate() {
         for (i, &x) in col.iter().enumerate() {
             out[j + c * i] = x;
         }
     }
+}
+
+fn validate_symmetric_eigen_dims(n: usize, a_len: usize, v_len: usize, work_len: usize) {
+    let nn = n
+        .checked_mul(n)
+        .expect("symmetric_eigen: n * n overflows usize");
+    let two_n = n
+        .checked_mul(2)
+        .expect("symmetric_eigen: 2 * n overflows usize");
+    assert_eq!((a_len, v_len, work_len), (nn, nn, two_n));
 }
 
 /// Eigendecomposition `A = V diag(w) V'` of a symmetric `n x n` matrix, eigenvalues ascending.
@@ -81,10 +95,10 @@ pub fn transpose(r: usize, c: usize, a: &[f64], out: &mut [f64]) {
 /// `false`, with unspecified outputs, if the matrix is not finite or the iteration stalls.
 ///
 /// # Panics
-/// Panics if `a` or `v` do not have `n * n` elements, `w` not `n`, or `work` not `2 * n`.
+/// Panics if `a` or `v` do not have `n * n` elements, `w` not `n`, or `work` not `2 * n`,
+/// or if `n * n` / `2 * n` overflows `usize`.
 pub fn symmetric_eigen(a: &mut [f64], w: &mut [f64], v: &mut [f64], work: &mut [f64]) -> bool {
-    let n = w.len();
-    assert_eq!((a.len(), v.len(), work.len()), (n * n, n * n, 2 * n));
+    validate_symmetric_eigen_dims(w.len(), a.len(), v.len(), work.len());
     widest!(eigen_loop(a: &mut [f64], w: &mut [f64], v: &mut [f64], work: &mut [f64]) -> bool)
 }
 
@@ -313,7 +327,10 @@ pub fn qr_thin_row_major(
     if ncols == 0 || nrows < ncols {
         return Err("qr_thin requires nrows >= ncols >= 1");
     }
-    if a.len() != nrows * ncols {
+    let Some(expected_len) = nrows.checked_mul(ncols) else {
+        return Err("qr_thin dimensions overflow usize");
+    };
+    if a.len() != expected_len {
         return Err("qr_thin input length does not match nrows * ncols");
     }
     if !a.iter().all(|x| x.is_finite()) {
@@ -419,7 +436,10 @@ pub fn matrix_inverse_row_major(n: usize, a: &[f64]) -> Result<Vec<f64>, &'stati
     if n == 0 {
         return Err("matrix inverse requires n >= 1");
     }
-    if a.len() != n * n {
+    let Some(expected_len) = n.checked_mul(n) else {
+        return Err("matrix inverse dimension overflows usize");
+    };
+    if a.len() != expected_len {
         return Err("matrix inverse input length does not match n * n");
     }
     if !a.iter().all(|x| x.is_finite()) {
@@ -659,5 +679,31 @@ mod tests {
         assert!(qr_thin_row_major(2, 2, &[0.0, 0.0, 0.0, 0.0]).is_err());
         assert!(qr_thin_row_major(2, 2, &[1.0, 2.0, 2.0, 4.0]).is_err());
         assert!(matrix_inverse_row_major(2, &[1.0, 2.0, 2.0, 4.0]).is_err());
+
+        // Overflowing dimensions must return Err cleanly (never wrap to 0 in release).
+        let huge = 1_usize << (usize::BITS / 2);
+        assert!(matrix_inverse_row_major(huge, &[]).is_err());
+        assert!(qr_thin_row_major(huge, huge, &[]).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "overflows usize")]
+    fn gemm_add_panics_cleanly_on_dim_overflow() {
+        let huge = 1_usize << (usize::BITS / 2);
+        gemm_add((huge, huge, 0), &[], &[], &mut []);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflows usize")]
+    fn transpose_panics_cleanly_on_dim_overflow() {
+        let huge = 1_usize << (usize::BITS / 2);
+        transpose(huge, huge, &[], &mut []);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflows usize")]
+    fn symmetric_eigen_panics_cleanly_on_dim_overflow() {
+        let huge = 1_usize << (usize::BITS / 2);
+        validate_symmetric_eigen_dims(huge, 0, 0, 0);
     }
 }

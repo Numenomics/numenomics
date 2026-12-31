@@ -12,7 +12,10 @@ use crate::logquad_multi_obs::MultiObsBlockDiagElimination;
 use crate::non_center::{NonCenterRewrite, PartialCenterRewrite};
 use crate::plan::{AblatablePass, CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use crate::runtime::BoundData;
-use crate::runtime::bijectors::{UNIT_VECTOR_MIN_NORM_SQ, chol_cov_packed_len, decode_flat_coords};
+use crate::runtime::bijectors::{
+    UNIT_VECTOR_MIN_NORM_SQ, checked_chol_cov_packed_len, checked_lower_tri_len,
+    checked_strict_lower_tri_len, decode_flat_coords,
+};
 use crate::thin_qr::{ThinQrConfig, ThinQrDesignReport, ThinQrRewrite, stan_scaled_thin_qr};
 use numenomics_cert::{ConjugateFamily, ConjugateObsAccess, DynamicBlockTermAccess, ObsIndexSpec};
 use numenomics_core::dense::{matrix_inverse_row_major, qr_thin_row_major};
@@ -1326,6 +1329,7 @@ fn resolve_all_dims(model: &Model, data: &BoundData) -> Result<BTreeMap<DimId, u
     Ok(out)
 }
 
+#[allow(clippy::too_many_lines)]
 fn unconstrained_len_for_var(
     v: &VarDecl,
     bij: Option<&BijectorKind>,
@@ -1373,7 +1377,15 @@ fn unconstrained_len_for_var(
         }
         Some(BijectorKind::CholCorr { dim }) => {
             let k = dim_sizes[dim];
-            let mat_len = k * k;
+            let mat_len = k.checked_mul(k).ok_or_else(|| {
+                format!("CholCorr `{}` matrix size {k}*{k} overflows usize", v.name)
+            })?;
+            let packed = checked_strict_lower_tri_len(k).ok_or_else(|| {
+                format!(
+                    "CholCorr `{}` packed size for dim {k} overflows usize",
+                    v.name
+                )
+            })?;
             let n = v.ty.dims.len();
             if k == 0
                 || !c_len.is_multiple_of(mat_len)
@@ -1386,12 +1398,16 @@ fn unconstrained_len_for_var(
                     v.name
                 ));
             }
-            Ok((c_len / mat_len) * (k * k.saturating_sub(1) / 2))
+            (c_len / mat_len)
+                .checked_mul(packed)
+                .ok_or_else(|| format!("CholCorr `{}` unconstrained len overflows usize", v.name))
         }
         Some(BijectorKind::SpdChol { rows, cols }) => {
             let m = dim_sizes[rows];
             let k = dim_sizes[cols];
-            let mat_len = m * k;
+            let mat_len = m.checked_mul(k).ok_or_else(|| {
+                format!("SpdChol `{}` matrix size {m}*{k} overflows usize", v.name)
+            })?;
             let n = v.ty.dims.len();
             if m == 0
                 || k == 0
@@ -1406,11 +1422,24 @@ fn unconstrained_len_for_var(
                     v.name
                 ));
             }
-            Ok((c_len / mat_len) * chol_cov_packed_len(m, k))
+            let packed = checked_chol_cov_packed_len(m, k).ok_or_else(|| {
+                format!(
+                    "SpdChol `{}` packed size for {m}x{k} overflows usize",
+                    v.name
+                )
+            })?;
+            (c_len / mat_len)
+                .checked_mul(packed)
+                .ok_or_else(|| format!("SpdChol `{}` unconstrained len overflows usize", v.name))
         }
         Some(BijectorKind::Spd { dim }) => {
             let k = dim_sizes[dim];
-            let mat_len = k * k;
+            let mat_len = k
+                .checked_mul(k)
+                .ok_or_else(|| format!("Spd `{}` matrix size {k}*{k} overflows usize", v.name))?;
+            let packed = checked_lower_tri_len(k).ok_or_else(|| {
+                format!("Spd `{}` packed size for dim {k} overflows usize", v.name)
+            })?;
             let n = v.ty.dims.len();
             if k == 0
                 || !c_len.is_multiple_of(mat_len)
@@ -1423,7 +1452,9 @@ fn unconstrained_len_for_var(
                     v.name
                 ));
             }
-            Ok((c_len / mat_len) * (k * (k + 1) / 2))
+            (c_len / mat_len)
+                .checked_mul(packed)
+                .ok_or_else(|| format!("Spd `{}` unconstrained len overflows usize", v.name))
         }
     }
 }
@@ -2345,11 +2376,14 @@ impl<'a> LowerCtx<'a> {
             }
             Some(BijectorKind::CholCorr { dim }) => {
                 let n = self.dim_sizes[dim];
-                let count = lv.c_len / (n * n);
+                let mat_len = n.checked_mul(n).filter(|&m| m > 0).ok_or_else(|| {
+                    format!("CholCorr matrix size {n}*{n} invalid or overflows usize")
+                })?;
+                let count = lv.c_len / mat_len;
                 let mut out = Vec::with_capacity(lv.c_len);
                 let mut u_idx = lv.u_offset;
                 for _ in 0..count {
-                    let mut mat = vec![Expr::c(0.0); n * n];
+                    let mut mat = vec![Expr::c(0.0); mat_len];
                     for i in 0..n {
                         let mut half_log_scale = Expr::c(0.0);
                         for j in 0..i {
@@ -2379,11 +2413,14 @@ impl<'a> LowerCtx<'a> {
             Some(BijectorKind::SpdChol { rows, cols }) => {
                 let m = self.dim_sizes[rows];
                 let n = self.dim_sizes[cols];
-                let count = lv.c_len / (m * n);
+                let mat_len = m.checked_mul(n).filter(|&l| l > 0).ok_or_else(|| {
+                    format!("SpdChol matrix size {m}*{n} invalid or overflows usize")
+                })?;
+                let count = lv.c_len / mat_len;
                 let mut out = Vec::with_capacity(lv.c_len);
                 let mut u_idx = lv.u_offset;
                 for _ in 0..count {
-                    let mut mat = vec![Expr::c(0.0); m * n];
+                    let mut mat = vec![Expr::c(0.0); mat_len];
                     for i in 0..m {
                         let max_j = i.min(n - 1);
                         for j in 0..=max_j {
@@ -2405,11 +2442,15 @@ impl<'a> LowerCtx<'a> {
             }
             Some(BijectorKind::Spd { dim }) => {
                 let d = self.dim_sizes[dim];
-                let count = lv.c_len / (d * d);
+                let mat_len = d
+                    .checked_mul(d)
+                    .filter(|&l| l > 0)
+                    .ok_or_else(|| format!("Spd matrix size {d}*{d} invalid or overflows usize"))?;
+                let count = lv.c_len / mat_len;
                 let mut out = Vec::with_capacity(lv.c_len);
                 let mut u_idx = lv.u_offset;
                 for _ in 0..count {
-                    let mut l_mat = vec![Expr::c(0.0); d * d];
+                    let mut l_mat = vec![Expr::c(0.0); mat_len];
                     for i in 0..d {
                         for j in 0..=i {
                             let u = Expr::slot(u_idx);
@@ -10154,6 +10195,17 @@ impl<'a> LowerCtx<'a> {
                 let log_p0 = self.lower_nb2_log_p0(mu.clone(), phi.clone())?;
                 self.lower_nb2_log_pmf_with_log_p0(x, mu, phi, log_p0)
             }
+            DistFamily::NegBinomial2Log => {
+                if let Some(yv) = x.as_const()
+                    && (!yv.is_finite() || yv < 0.0 || yv.fract() != 0.0)
+                {
+                    return Err(format!(
+                        "neg_binomial_2_log observation must be a non-negative integer, got {yv}"
+                    ));
+                }
+                let (eta, phi) = (args[0].clone(), args[1].clone());
+                self.lower_nb2_log_pmf_log_mu(x, eta, phi)
+            }
             DistFamily::ZeroInflatedNegBinomial => {
                 let (theta, mu, phi) = (args[0].clone(), args[1].clone(), args[2].clone());
                 let log_1m_theta = self.builder.bind(&(-theta.clone()).apply(UnOp::Ln1p))?;
@@ -10265,6 +10317,85 @@ impl<'a> LowerCtx<'a> {
             Expr::c(1e5) * x.fmax(Expr::c(1.0))
         };
         self.cond_or(BranchCmp::Gt, phi, threshold, large_phi_lp, small_phi_lp)
+    }
+
+    /// Overflow- and cancellation-free `NegBinomial2Log` log-PMF in log-mean parameterization
+    /// (`mu = exp(eta)`), avoiding `log_phi - log_add_exp(eta, log_phi)` and
+    /// `lgamma(x + phi) - lgamma(phi)` cancellation while preserving exact reverse-mode AD.
+    fn lower_nb2_log_pmf_log_mu(&mut self, x: Expr, eta: Expr, phi: Expr) -> Result<Expr, String> {
+        let log_phi = self.builder.bind(&phi.clone().ln())?;
+        let diff = self.builder.bind(&(eta.clone() - log_phi.clone()))?;
+        let log_p0 = self.cond_or(
+            BranchCmp::Le,
+            diff.clone(),
+            Expr::c(-37.0),
+            -eta.clone().exp(),
+            -phi.clone() * diff.clone().softplus(),
+        )?;
+        if let Some(xv) = x.as_const()
+            && xv == 0.0
+        {
+            return Ok(log_p0);
+        }
+        let neg_lgamma_xp1 = if let Some(xv) = x.as_const() {
+            Expr::c(-lgamma(xv + 1.0))
+        } else {
+            -(x.clone() + Expr::c(1.0)).apply(UnOp::Lgamma)
+        };
+        let log_harm = self.cond_or(
+            BranchCmp::Gt,
+            eta.clone(),
+            log_phi.clone(),
+            log_phi - (-diff.clone()).softplus(),
+            eta - diff.clone().softplus(),
+        )?;
+        let neg_diff_sp = self.builder.bind(&(-diff).softplus())?;
+        let threshold = if let Some(xv) = x.as_const() {
+            Expr::c(1e5 * xv.max(1.0))
+        } else {
+            Expr::c(1e5) * x.clone().fmax(Expr::c(1.0))
+        };
+        if let (Some(pv), Some(tv)) = (phi.as_const(), threshold.as_const()) {
+            let core = if pv > tv {
+                let rising_asym = if x.as_const().is_some_and(|xv| xv <= 1.0) {
+                    Expr::c(0.0)
+                } else {
+                    Self::nb2_rising_factorial_asym(&x, &phi)
+                };
+                rising_asym + x * log_harm
+            } else {
+                ((x.clone() + phi.clone()).apply(UnOp::Lgamma) - phi.apply(UnOp::Lgamma))
+                    - x * neg_diff_sp
+            };
+            return Ok(core + neg_lgamma_xp1 + log_p0);
+        }
+        // Capture `x` as a column input rather than baking per-observation constants into the
+        // branch bytecode so every positive count across a plate fuses into a single batched
+        // `CondBranch` (`scalar_count == 0`, O(1) batches regardless of distinct `y[i]` values).
+        let captured = [phi.clone(), x, log_harm, neg_diff_sp];
+        let s_phi = Expr::slot(0);
+        let s_x = Expr::slot(1);
+        let s_log_harm = Expr::slot(2);
+        let s_neg_diff_sp = Expr::slot(3);
+        let large_phi_core =
+            Self::nb2_rising_factorial_asym(&s_x, &s_phi) + s_x.clone() * s_log_harm;
+        let small_phi_core = ((s_x.clone() + s_phi.clone()).apply(UnOp::Lgamma)
+            - s_phi.apply(UnOp::Lgamma))
+            - s_x * s_neg_diff_sp;
+        let core = self
+            .builder
+            .cond_branch(
+                BranchCmp::Gt,
+                phi,
+                threshold,
+                &captured,
+                &[large_phi_core],
+                &[small_phi_core],
+            )?
+            .into_iter()
+            .next()
+            .unwrap();
+        Ok(core + neg_lgamma_xp1 + log_p0)
     }
 
     /// Navarro-Fuss (2009) small-time / large-time series for `ln f_0(t_star | w)`

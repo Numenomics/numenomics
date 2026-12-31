@@ -1393,6 +1393,47 @@ fn bind_missing_reals(model: &Model, data: &DataEnv, params: &ParamEnv) -> Param
     bound
 }
 
+fn build_post_eval_model(plan: &CompiledPlan, emits: Vec<EmitDecl>) -> Model {
+    let post_det_by_id: BTreeMap<numenomics_model::VarId, &numenomics_model::VarDecl> = plan
+        .post_constrained
+        .deterministic_vars
+        .iter()
+        .map(|v| (v.id, v))
+        .collect();
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut vars = Vec::with_capacity(
+        plan.model.vars.len()
+            + plan.post_constrained.state_vars.len()
+            + plan.post_constrained.deterministic_vars.len(),
+    );
+    for v in &plan.model.vars {
+        seen_ids.insert(v.id);
+        if v.kind == VarKind::Deterministic
+            && let Some(updated) = post_det_by_id.get(&v.id)
+        {
+            vars.push((*updated).clone());
+        } else {
+            vars.push(v.clone());
+        }
+    }
+    for v in plan
+        .post_constrained
+        .state_vars
+        .iter()
+        .chain(&plan.post_constrained.deterministic_vars)
+    {
+        if seen_ids.insert(v.id) {
+            vars.push(v.clone());
+        }
+    }
+    Model {
+        vars,
+        exprs: plan.post_constrained.exprs.clone(),
+        emits,
+        ..plan.model.clone()
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn apply_non_centerings(
     plan: &CompiledPlan,
@@ -1408,6 +1449,11 @@ fn apply_non_centerings(
         return Ok(0.0);
     }
     let mut scratch = bind_missing_reals(&plan.model, data, params);
+    for v in &plan.post_constrained.state_vars {
+        if let Some(vals) = probe.value(plan, v.id) {
+            scratch.reals.insert(v.name.clone(), vals.to_vec());
+        }
+    }
     let mut log_jacobian = 0.0;
 
     for qr in &plan.thin_qr_rewrites {
@@ -1464,16 +1510,15 @@ fn apply_non_centerings(
             log_jacobian += 0.5 * (k as f64).ln();
         }
         if hc.non_centered_zs && k > 1 {
-            let sig_model = Model {
-                exprs: plan.post_constrained.exprs.clone(),
-                emits: vec![EmitDecl {
+            let sig_model = build_post_eval_model(
+                plan,
+                vec![EmitDecl {
                     name: "sigma".to_owned(),
                     expr: hc.sigma,
                     ty: Ty::scalar_real(Stage::Param),
                     span: plan.model.span,
                 }],
-                ..plan.model.clone()
-            };
+            );
             let vals = RefInterpreter::new(&sig_model)
                 .eval_emits(data, &scratch)
                 .map_err(|o| format!("Helmert sigma eval for `{}` failed: {o:?}", hc.group_name))?;
@@ -1489,9 +1534,9 @@ fn apply_non_centerings(
         let zeta = probe
             .value(plan, pc.partial_var)
             .ok_or_else(|| format!("no state for `{}`", pc.partial_name))?;
-        let affine = Model {
-            exprs: plan.post_constrained.exprs.clone(),
-            emits: [("loc", pc.loc), ("scale", pc.scale)]
+        let affine = build_post_eval_model(
+            plan,
+            [("loc", pc.loc), ("scale", pc.scale)]
                 .map(|(name, expr)| EmitDecl {
                     name: name.to_owned(),
                     expr,
@@ -1499,8 +1544,7 @@ fn apply_non_centerings(
                     span: plan.model.span,
                 })
                 .to_vec(),
-            ..plan.model.clone()
-        };
+        );
         let values = RefInterpreter::new(&affine)
             .eval_emits(data, &scratch)
             .map_err(|outcome| {
@@ -1540,9 +1584,9 @@ fn apply_non_centerings(
         let zeta = probe
             .value(plan, nc.non_centered_var)
             .ok_or_else(|| format!("no state for `{}`", nc.non_centered_name))?;
-        let affine = Model {
-            exprs: plan.post_constrained.exprs.clone(),
-            emits: [("loc", nc.loc), ("scale", nc.scale)]
+        let affine = build_post_eval_model(
+            plan,
+            [("loc", nc.loc), ("scale", nc.scale)]
                 .map(|(name, expr)| EmitDecl {
                     name: name.to_owned(),
                     expr,
@@ -1550,8 +1594,7 @@ fn apply_non_centerings(
                     span: plan.model.span,
                 })
                 .to_vec(),
-            ..plan.model.clone()
-        };
+        );
         let values = RefInterpreter::new(&affine)
             .eval_emits(data, &scratch)
             .map_err(|outcome| {
@@ -2803,6 +2846,63 @@ model partial_idx[G, N](g: index[G][N], s: real[G], r: real[N], y: real[N]) {
         assert!(
             !err.contains("data `s`"),
             "unused s[1] = -2 must NOT be blamed, got: {err}"
+        );
+    }
+
+    #[test]
+    fn audit_plan_passes_when_helmert_collapse_cooccurs_with_partial_or_non_center() {
+        let src = r"
+model hc_pc_2level[G, N](g: index[G][N], y: int[N]) {
+    mu ~ normal(0, 5)
+    sigma_u: positive ~ half_normal(2)
+    sigma_v: positive ~ half_normal(2)
+    plate k in G {
+        u[k] ~ normal(0, sigma_u)
+        v[k] ~ normal(mu + u[k], sigma_v)
+    }
+    plate i in N {
+        observe y[i] ~ poisson_log(v[g[i]])
+    }
+}
+";
+        let model = compile_source(src, &ModuleRegistry::new(), Some("hc_pc_2level"))
+            .expect("compile hc_pc_2level");
+        let bound = BoundData::new()
+            .with_dim("G", 4)
+            .with_dim("N", 8)
+            .with_indices("g", &[0, 0, 1, 1, 2, 2, 3, 3])
+            .with_ints("y", vec![1, 2, 0, 1, 3, 2, 1, 0]);
+
+        // 1. Data-aware compilation: HelmertCollapse + PartialCenter.
+        let plan_data = numenomics_passes::compile_plan_for_data(
+            &model,
+            CompileOptions::default(),
+            Some(&bound),
+        )
+        .expect("compile_plan_for_data");
+        assert_eq!(plan_data.helmert_collapses.len(), 1);
+        assert_eq!(plan_data.partial_centerings.len(), 1);
+        let partial_report =
+            audit_plan(&plan_data, &bound).expect("audit_plan with Helmert+PartialCenter");
+        assert!(
+            partial_report.passed && partial_report.grad_passed,
+            "Helmert+PartialCenter audit failed: max_diff={}, grad_max_diff={}",
+            partial_report.max_diff,
+            partial_report.grad_max_diff
+        );
+
+        // 2. Data-less compilation: HelmertCollapse + NonCenter.
+        let plan_nc = numenomics_passes::compile_plan(&model, CompileOptions::default())
+            .expect("compile_plan");
+        assert_eq!(plan_nc.helmert_collapses.len(), 1);
+        assert_eq!(plan_nc.non_centerings.len(), 1);
+        let non_center_report =
+            audit_plan(&plan_nc, &bound).expect("audit_plan with Helmert+NonCenter");
+        assert!(
+            non_center_report.passed && non_center_report.grad_passed,
+            "Helmert+NonCenter audit failed: max_diff={}, grad_max_diff={}",
+            non_center_report.max_diff,
+            non_center_report.grad_max_diff
         );
     }
 }

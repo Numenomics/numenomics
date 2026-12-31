@@ -75,7 +75,7 @@ int numenomics_ppl_check(
 );
 
 /*
- * Compile a `.num` model with optimization level `optimize` (0..=6), replay all
+ * Compile a `.num` model with optimization level `optimize` (0..=7), replay all
  * rewrite certificates via `numenomics_lower::replay_plan_certificates`, and
  * return a JSON explanation report.
  *
@@ -84,8 +84,8 @@ int numenomics_ppl_check(
  *   and/or data variables so `orig_dim`, `reduced_dim`, and `explain` reflect
  *   concrete problem sizes.
  * - `model_name`: nullable model selector.
- * - `optimize`: optimization level (`0` disables rewrites, `6` enables full
- *   Pass 0..6 stack).
+ * - `optimize`: optimization level (`0` disables rewrites, `7` enables full
+ *   Pass 0..7 stack).
  * - `out_json`: required non-NULL out-pointer receiving JSON with keys
  *   `model`, `optimize`, `model_hash`, `orig_dim`, `reduced_dim`,
  *   `compile_us`, `certificates_verified`, `explain`, and `decisions`.
