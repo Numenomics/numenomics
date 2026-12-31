@@ -70,7 +70,7 @@ pub use model_graph::{
 };
 pub use oracle::GraphOracle;
 pub use planner::{BackSampler, CompiledModelPlan, PlannerConfig, compile};
-pub use program::{ExprBatch, ExprBatchScratch, ProgramScratch};
+pub use program::{ExprBatch, ExprBatchScratch, ProgramOptFlags, ProgramScratch};
 pub use schema::{SupportConstraint, VarType};
 pub use stan_mir::{
     AffinePeel, LiftLevel, LiftOptions, LiftedModel, lift_stan_mir, lift_stan_mir_with_options,

@@ -185,6 +185,11 @@ impl NativeDensityBuilder {
         }
     }
 
+    /// Override IR optimization pass flags (e.g. from `--ablate-pass`).
+    pub fn set_opt_flags(&mut self, flags: crate::ProgramOptFlags) {
+        self.inner.set_opt_flags(flags);
+    }
+
     /// Memoize `expr` as a program node and return an [`Expr`] handle referencing it.
     ///
     /// # Errors

@@ -10,7 +10,7 @@ use crate::conjugate::NonGaussianConjugateElimination;
 use crate::dynamic_block::{DynamicBlockElimination, extract_sole_obs_group_index_var};
 use crate::logquad_multi_obs::MultiObsBlockDiagElimination;
 use crate::non_center::NonCenterRewrite;
-use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
+use crate::plan::{AblatablePass, CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use crate::runtime::BoundData;
 use crate::runtime::bijectors::{UNIT_VECTOR_MIN_NORM_SQ, chol_cov_packed_len, decode_flat_coords};
 use numenomics_cert::{ConjugateFamily, ConjugateObsAccess, DynamicBlockTermAccess, ObsIndexSpec};
@@ -502,6 +502,10 @@ pub(crate) fn lower_post_constrained(
         total_unconstrained_dim,
         unconstrained,
     )?;
+    ctx.builder
+        .set_opt_flags(plan.ablated_passes.program_opt_flags());
+    ctx.enable_batched_mv_normal = !plan.ablated_passes.contains(AblatablePass::BatchedMvNormal);
+    ctx.enable_check_elision = !plan.ablated_passes.contains(AblatablePass::CheckElision);
     let mut fwd_ctx = LowerCtx::new(
         density,
         &plan.model,
@@ -1594,6 +1598,7 @@ impl WitnessAccum {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct LowerCtx<'a> {
     density: &'a Density<numenomics_model::Constrained>,
     model: &'a Model,
@@ -1620,6 +1625,18 @@ struct LowerCtx<'a> {
     has_mi_nonfinite_data: bool,
     /// `true` when lowering in unconstrained space (Pass 6 bijectors enforce param supports).
     unconstrained: bool,
+    /// `true` when currently lowering an unconditional top-level factor whose witnesses are
+    /// guaranteed to execute on every posterior evaluation (never inside `CondBranch`/`log_mix`).
+    unconditional_factor: bool,
+    /// Bound `Expr::Slot(sid)` handles for which `UnOp::AssertPosFinite` has ALREADY been
+    /// unconditionally emitted into the top-level log-density. Subsequent identical checks on
+    /// the same SSA handle are elided without ever weakening IEEE-754 boundary soundness
+    /// (`exp(-1000) == 0.0`, `sigmoid(40.0) == 1.0`).
+    asserted_pos_finite: BTreeSet<usize>,
+    /// Enable batched `MvNormalChol`/`MvNormal` (`SolveLowerMulti` + hoisted `log_det`).
+    enable_batched_mv_normal: bool,
+    /// Enable `AssertPosFinite` check deduplication / bijector-check elision.
+    enable_check_elision: bool,
     always_outside_support: bool,
 }
 
@@ -1735,6 +1752,10 @@ impl<'a> LowerCtx<'a> {
             positive_data_vars,
             has_mi_nonfinite_data,
             unconstrained,
+            unconditional_factor: false,
+            asserted_pos_finite: BTreeSet::new(),
+            enable_batched_mv_normal: true,
+            enable_check_elision: true,
             always_outside_support: false,
         })
     }
@@ -2188,6 +2209,11 @@ impl<'a> LowerCtx<'a> {
         };
 
         if add_jacobian && !jac_terms.is_empty() {
+            if self.enable_check_elision {
+                for term in &jac_terms {
+                    record_top_level_assert_pos_finite(term, &mut self.asserted_pos_finite);
+                }
+            }
             let lj = sum_exprs(jac_terms.clone());
             self.builder.add_log_density(&lj)?;
         }
@@ -2269,8 +2295,16 @@ impl<'a> LowerCtx<'a> {
         Ok(None)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn lower_expr(&mut self, id: ExprId) -> Result<SymTensor, String> {
+        let prev_uncond = self.unconditional_factor;
+        self.unconditional_factor = false;
+        let res = self.lower_expr_inner(id);
+        self.unconditional_factor = prev_uncond;
+        res
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lower_expr_inner(&mut self, id: ExprId) -> Result<SymTensor, String> {
         if let Some(pre) = self.expr_overrides.get(&id) {
             return Ok(slice_sym_tensor(pre, &self.slice_dims));
         }
@@ -3096,6 +3130,10 @@ impl<'a> LowerCtx<'a> {
             positive_data_vars: self.positive_data_vars.clone(),
             has_mi_nonfinite_data: self.has_mi_nonfinite_data,
             unconstrained: self.unconstrained,
+            unconditional_factor: false,
+            asserted_pos_finite: BTreeSet::new(),
+            enable_batched_mv_normal: false,
+            enable_check_elision: false,
             always_outside_support: false,
         };
         let else_ctx = Self {
@@ -3112,6 +3150,10 @@ impl<'a> LowerCtx<'a> {
             positive_data_vars: self.positive_data_vars.clone(),
             has_mi_nonfinite_data: self.has_mi_nonfinite_data,
             unconstrained: self.unconstrained,
+            unconditional_factor: false,
+            asserted_pos_finite: BTreeSet::new(),
+            enable_batched_mv_normal: false,
+            enable_check_elision: false,
             always_outside_support: false,
         };
         (captured, then_ctx, else_ctx)
@@ -6804,6 +6846,10 @@ impl<'a> LowerCtx<'a> {
             positive_data_vars: self.positive_data_vars.clone(),
             has_mi_nonfinite_data: self.has_mi_nonfinite_data,
             unconstrained: self.unconstrained,
+            unconditional_factor: false,
+            asserted_pos_finite: BTreeSet::new(),
+            enable_batched_mv_normal: false,
+            enable_check_elision: false,
             always_outside_support: false,
         };
         let rhs_t = rhs_ctx.lower_expr(ode_def.rhs)?;
@@ -7078,6 +7124,34 @@ impl<'a> LowerCtx<'a> {
         } else {
             plate_lens.iter().product()
         };
+
+        // Fast batched path for plated `MvNormalChol` / `MvNormal` sharing a plate-invariant
+        // Cholesky factor `L` or covariance `Sigma`: hoists Cholesky, positive-diagonal check,
+        // and `log_det(L)` once outside the plate and solves all `total` columns in a single
+        // `ArrayMap::SolveLowerMulti { n, rhs: total }`.
+        if self.enable_batched_mv_normal
+            && total >= 2
+            && f.modifier.is_none()
+            && let FactorKind::Dist {
+                family: fam @ (DistFamily::MvNormalChol | DistFamily::MvNormal),
+                value,
+                args,
+                ..
+            } = &f.kind
+            && args.len() == 2
+            && !expr_uses_plate_index(&self.density.exprs, args[1])
+        {
+            return self.lower_batched_mv_normal_factor(
+                *fam,
+                *value,
+                args[0],
+                args[1],
+                &f.plates,
+                &plate_lens,
+                total,
+            );
+        }
+
         let strides = row_major_strides(&plate_lens);
         let saved: Vec<(DimId, Option<usize>)> = f
             .plates
@@ -7085,77 +7159,85 @@ impl<'a> LowerCtx<'a> {
             .map(|&p| (p, self.plate_indices.get(&p).copied()))
             .collect();
 
-        for flat in 0..total {
-            for (ax, &p) in f.plates.iter().enumerate() {
-                let idx = (flat / strides[ax]) % plate_lens[ax];
-                self.plate_indices.insert(p, idx);
-            }
-            match &f.kind {
-                FactorKind::Dist {
-                    family,
-                    value,
-                    args,
-                    ..
-                } => self.lower_dist_factor(*family, *value, args, f.modifier.as_ref())?,
-                FactorKind::Potential { expr, role, .. } => {
-                    if f.modifier.is_some() {
+        let prev_uncond = self.unconditional_factor;
+        self.unconditional_factor =
+            f.modifier.is_none() && matches!(f.kind, FactorKind::Dist { .. });
+        let loop_res = (|| -> Result<(), String> {
+            for flat in 0..total {
+                for (ax, &p) in f.plates.iter().enumerate() {
+                    let idx = (flat / strides[ax]) % plate_lens[ax];
+                    self.plate_indices.insert(p, idx);
+                }
+                match &f.kind {
+                    FactorKind::Dist {
+                        family,
+                        value,
+                        args,
+                        ..
+                    } => self.lower_dist_factor(*family, *value, args, f.modifier.as_ref())?,
+                    FactorKind::Potential { expr, role, .. } => {
+                        if f.modifier.is_some() {
+                            return Err(format!(
+                                "unexpected modifier on Potential factor {:?}",
+                                f.id
+                            ));
+                        }
+                        let is_observed_mi = matches!(
+                            role,
+                            numenomics_model::PotentialRole::Observed {
+                                is_missing: Some(_),
+                                ..
+                            }
+                        );
+                        if let numenomics_model::PotentialRole::Observed {
+                            is_missing: Some(is_missing),
+                            ..
+                        } = role
+                            && self.eval_static_missing_indicator(*is_missing)?
+                        {
+                            continue;
+                        }
+                        let t = self.lower_expr(*expr)?;
+                        if self.has_mi_nonfinite_data
+                            && (t.data.iter().any(expr_contains_nan_const)
+                                || (is_observed_mi
+                                    && !t
+                                        .data
+                                        .iter()
+                                        .all(|e| e.as_const() == Some(f64::NEG_INFINITY))
+                                    && t.data.iter().any(expr_contains_nonfinite_const)))
+                        {
+                            return Err(
+                                "non-finite constant in observed potential factor".to_owned()
+                            );
+                        }
+                        let lp = sum_exprs(t.data);
+                        if lp
+                            .as_const()
+                            .is_some_and(|v| v.is_infinite() && v.is_sign_negative())
+                        {
+                            self.always_outside_support = true;
+                            continue;
+                        }
+                        self.builder.add_log_density(&lp)?;
+                    }
+                    FactorKind::LogQuad { .. } => {
                         return Err(format!(
-                            "unexpected modifier on Potential factor {:?}",
+                            "unsupported surviving LogQuad factor {:?} in CompiledDensity lowering",
                             f.id
                         ));
                     }
-                    let is_observed_mi = matches!(
-                        role,
-                        numenomics_model::PotentialRole::Observed {
-                            is_missing: Some(_),
-                            ..
-                        }
-                    );
-                    if let numenomics_model::PotentialRole::Observed {
-                        is_missing: Some(is_missing),
-                        ..
-                    } = role
-                        && self.eval_static_missing_indicator(*is_missing)?
-                    {
-                        continue;
+                    FactorKind::Table { .. } => {
+                        return Err(format!(
+                            "unsupported surviving Table factor {:?} in CompiledDensity lowering",
+                            f.id
+                        ));
                     }
-                    let t = self.lower_expr(*expr)?;
-                    if self.has_mi_nonfinite_data
-                        && (t.data.iter().any(expr_contains_nan_const)
-                            || (is_observed_mi
-                                && !t
-                                    .data
-                                    .iter()
-                                    .all(|e| e.as_const() == Some(f64::NEG_INFINITY))
-                                && t.data.iter().any(expr_contains_nonfinite_const)))
-                    {
-                        return Err("non-finite constant in observed potential factor".to_owned());
-                    }
-                    let lp = sum_exprs(t.data);
-                    if lp
-                        .as_const()
-                        .is_some_and(|v| v.is_infinite() && v.is_sign_negative())
-                    {
-                        self.always_outside_support = true;
-                        continue;
-                    }
-                    self.builder.add_log_density(&lp)?;
-                }
-                FactorKind::LogQuad { .. } => {
-                    return Err(format!(
-                        "unsupported surviving LogQuad factor {:?} in CompiledDensity lowering",
-                        f.id
-                    ));
-                }
-                FactorKind::Table { .. } => {
-                    return Err(format!(
-                        "unsupported surviving Table factor {:?} in CompiledDensity lowering",
-                        f.id
-                    ));
                 }
             }
-        }
-
+            Ok(())
+        })();
+        self.unconditional_factor = prev_uncond;
         for (p, prev) in saved {
             if let Some(v) = prev {
                 self.plate_indices.insert(p, v);
@@ -7163,7 +7245,157 @@ impl<'a> LowerCtx<'a> {
                 self.plate_indices.remove(&p);
             }
         }
-        Ok(())
+        loop_res
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn lower_batched_mv_normal_factor(
+        &mut self,
+        family: DistFamily,
+        value_expr: ExprId,
+        mu_expr: ExprId,
+        mat_expr: ExprId,
+        plates: &[DimId],
+        plate_lens: &[usize],
+        total: usize,
+    ) -> Result<(), String> {
+        let is_chol = matches!(family, DistFamily::MvNormalChol);
+        let mat_t = self.lower_expr(mat_expr)?;
+        if mat_t.data.iter().any(|e| {
+            if self.has_mi_nonfinite_data {
+                expr_contains_nonfinite_const(e)
+            } else {
+                e.as_const().is_some_and(|c| !c.is_finite())
+            }
+        }) {
+            return Err("non-finite constant argument in distribution factor".to_owned());
+        }
+
+        let strides = row_major_strides(plate_lens);
+        let saved: Vec<(DimId, Option<usize>)> = plates
+            .iter()
+            .map(|&p| (p, self.plate_indices.get(&p).copied()))
+            .collect();
+
+        let mut n_opt: Option<usize> = None;
+        let mut diff_col_major: Vec<Expr> = Vec::new();
+        let prev_uncond = self.unconditional_factor;
+        self.unconditional_factor = false;
+        let collect_res = (|| -> Result<(), String> {
+            for flat in 0..total {
+                for (ax, &p) in plates.iter().enumerate() {
+                    let idx = (flat / strides[ax]) % plate_lens[ax];
+                    self.plate_indices.insert(p, idx);
+                }
+                let val_t = self.lower_expr(value_expr)?;
+                if val_t.data.iter().any(|e| {
+                    if self.has_mi_nonfinite_data {
+                        expr_contains_nonfinite_const(e)
+                    } else {
+                        e.as_const().is_some_and(|c| !c.is_finite())
+                    }
+                }) {
+                    return Err("non-finite observed value in distribution factor".to_owned());
+                }
+                let mu_t = self.lower_expr(mu_expr)?;
+                if mu_t.data.iter().any(|e| {
+                    if self.has_mi_nonfinite_data {
+                        expr_contains_nonfinite_const(e)
+                    } else {
+                        e.as_const().is_some_and(|c| !c.is_finite())
+                    }
+                }) {
+                    return Err("non-finite constant argument in distribution factor".to_owned());
+                }
+                let n = val_t.data.len();
+                if let Some(prev_n) = n_opt {
+                    if prev_n != n {
+                        return Err(format!(
+                            "batched mv_normal dim mismatch across plate: {prev_n} vs {n}"
+                        ));
+                    }
+                } else {
+                    if n == 0 || mat_t.data.len() != n * n {
+                        return Err(format!(
+                            "mv_normal shape mismatch: x={n}, mat={}",
+                            mat_t.data.len()
+                        ));
+                    }
+                    n_opt = Some(n);
+                    diff_col_major.reserve(total * n);
+                }
+                if mu_t.data.len() != n && mu_t.data.len() != 1 {
+                    return Err(format!(
+                        "mv_normal mean len {} incompatible with dim {n}",
+                        mu_t.data.len()
+                    ));
+                }
+                for i in 0..n {
+                    let mu_i = if mu_t.data.len() == 1 {
+                        &mu_t.data[0]
+                    } else {
+                        &mu_t.data[i]
+                    };
+                    diff_col_major.push(val_t.data[i].clone() - mu_i.clone());
+                }
+            }
+            Ok(())
+        })();
+        self.unconditional_factor = prev_uncond;
+        for (p, prev) in saved {
+            if let Some(v) = prev {
+                self.plate_indices.insert(p, v);
+            } else {
+                self.plate_indices.remove(&p);
+            }
+        }
+        collect_res?;
+
+        let n = n_opt.expect("total >= 2 guarantees n_opt is populated");
+        let mut lower_mat = Vec::with_capacity(packed_lower_idx(n, 0));
+        for i in 0..n {
+            for j in 0..=i {
+                lower_mat.push(mat_t.data[i * n + j].clone());
+            }
+        }
+        let l_packed = if is_chol {
+            lower_mat
+        } else {
+            self.builder.cholesky_op(n, &lower_mat)?
+        };
+
+        // Hoist positive-diagonal check ONCE across all `total` plate observations.
+        let prev_uncond = self.unconditional_factor;
+        self.unconditional_factor = true;
+        let mut witnesses = WitnessAccum::default();
+        for i in 0..n {
+            let diag = &l_packed[packed_lower_idx(i, i)];
+            witnesses.push(self.witness_pos_finite(diag)?);
+        }
+        self.unconditional_factor = prev_uncond;
+        if witnesses.outside {
+            self.always_outside_support = true;
+            return Ok(());
+        }
+
+        // Single batched triangular solve `L Z = [y_0 - mu_0, ..., y_{N-1} - mu_{N-1}]`.
+        let z = self
+            .builder
+            .solve_lower_multi(n, total, &l_packed, &diff_col_major)?;
+        let quad = sum_exprs(z.into_iter().map(Expr::square).collect());
+        let log_det = self.builder.bind(&sum_exprs(
+            (0..n)
+                .map(|i| l_packed[packed_lower_idx(i, i)].clone().ln())
+                .collect(),
+        ))?;
+        #[allow(clippy::cast_precision_loss)]
+        let total_f = total as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let raw_lp = Expr::c(-0.5) * quad
+            - Expr::c(total_f) * log_det
+            - Expr::c(total_f * (n as f64) * HALF_LN_2PI);
+        let lp = witnesses.apply(raw_lp);
+        self.emit_modified_scalar_lp(lp, None)
     }
 
     /// Evaluates a static `| mi(...)` missingness indicator, rejecting dynamic or non-finite
@@ -8046,6 +8278,22 @@ impl<'a> LowerCtx<'a> {
             } else {
                 SupportWitness::OutsideSupport
             });
+        }
+        if self.enable_check_elision {
+            let bound_x = self.builder.bind(x)?;
+            if let Expr::Slot(sid) = bound_x {
+                if self.asserted_pos_finite.contains(&sid) {
+                    return Ok(SupportWitness::Valid);
+                }
+                if self.unconditional_factor {
+                    let w = self.builder.bind(&bound_x.apply(UnOp::AssertPosFinite))?;
+                    self.builder.add_log_density(&w)?;
+                    self.asserted_pos_finite.insert(sid);
+                    return Ok(SupportWitness::Valid);
+                }
+            }
+            let w = self.builder.bind(&bound_x.apply(UnOp::AssertPosFinite))?;
+            return Ok(SupportWitness::Runtime(w));
         }
         let w = self.builder.bind(&x.clone().apply(UnOp::AssertPosFinite))?;
         Ok(SupportWitness::Runtime(w))
@@ -9090,6 +9338,13 @@ impl<'a> LowerCtx<'a> {
                 mu.len()
             ));
         }
+        let mut witnesses = WitnessAccum::default();
+        for i in 0..n {
+            witnesses.push(self.witness_pos_finite(&l_packed[packed_lower_idx(i, i)])?);
+        }
+        if witnesses.outside {
+            return Ok(Expr::c(f64::NEG_INFINITY));
+        }
         let diff: Vec<Expr> = (0..n)
             .map(|i| {
                 let mu_i = if mu.len() == 1 { &mu[0] } else { &mu[i] };
@@ -9104,7 +9359,8 @@ impl<'a> LowerCtx<'a> {
                 .collect(),
         );
         #[allow(clippy::cast_precision_loss)]
-        let lp = Expr::c(-0.5) * quad - log_det - Expr::c((n as f64) * HALF_LN_2PI);
+        let lp =
+            witnesses.apply(Expr::c(-0.5) * quad - log_det - Expr::c((n as f64) * HALF_LN_2PI));
         self.builder.bind(&lp)
     }
 
@@ -13860,4 +14116,363 @@ fn sym_axis_positions(sub: &[DimId], sup: &[DimId]) -> Result<Vec<usize>, String
         start = pos + 1;
     }
     Ok(map)
+}
+
+/// Records every `UnOp::AssertPosFinite(Expr::Slot(sid))` appearing directly as an additive
+/// top-level term in `expr` so downstream unconditional factors can elide duplicate checks
+/// on the exact same SSA handle.
+fn record_top_level_assert_pos_finite(expr: &Expr, asserted: &mut BTreeSet<usize>) {
+    match expr {
+        Expr::Un(UnOp::AssertPosFinite, inner) => {
+            if let Expr::Slot(sid) = inner.as_ref() {
+                asserted.insert(*sid);
+            }
+        }
+        Expr::Bin(numenomics_ir::graph::BinOp::Add, lhs, rhs) => {
+            record_top_level_assert_pos_finite(lhs, asserted);
+            record_top_level_assert_pos_finite(rhs, asserted);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::float_cmp
+)]
+mod wave1c_tests {
+    use super::*;
+    use crate::plan::{AblatablePass, CompileOptions, compile_plan};
+    use crate::runtime::ReducedPosterior;
+    use numenomics_model::{Outcome, Posterior};
+    use numenomics_syntax::{ModuleRegistry, compile_source};
+
+    fn mv_normal_chol_model_and_data(n_obs: usize, dim: usize) -> (Model, BoundData) {
+        let src = r"
+model plated_mvn[N, D](y: real[N, D]) {
+    mu: real[D] ~ normal(0, 2)
+    L: chol_corr[D] ~ lkj_corr_chol(2.0)
+    plate i in N {
+        observe y[i] ~ mv_normal_chol(mu, L)
+    }
+}
+";
+        let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile");
+        let mut data = BoundData::default();
+        data.dim_sizes.insert("N".to_owned(), n_obs);
+        data.dim_sizes.insert("D".to_owned(), dim);
+        let y: Vec<f64> = (0..n_obs * dim)
+            .map(|k| ((k as f64) * 0.37 - 1.1).sin())
+            .collect();
+        data.reals.insert("y".to_owned(), y);
+        (model, data)
+    }
+
+    #[test]
+    fn batched_mv_normal_chol_matches_unbatched_value_grad_and_hvp_and_rejects_bad_diag() {
+        let (model, data) = mv_normal_chol_model_and_data(32, 4);
+        let plan_on = compile_plan(&model, CompileOptions::default()).expect("plan on");
+        let plan_off = compile_plan(
+            &model,
+            CompileOptions::default().with_ablated_pass(AblatablePass::BatchedMvNormal),
+        )
+        .expect("plan off");
+
+        let lowered_on =
+            lower_post_constrained(&plan_on, &data, &BTreeSet::new()).expect("lower on");
+        let lowered_off =
+            lower_post_constrained(&plan_off, &data, &BTreeSet::new()).expect("lower off");
+        let post_on = ReducedPosterior::bind(plan_on, &data).expect("bind on");
+        let post_off = ReducedPosterior::bind(plan_off, &data).expect("bind off");
+        let mut ev_on = post_on.evaluator();
+        let mut ev_off = post_off.evaluator();
+        let d = ev_on.dim();
+        assert_eq!(d, ev_off.dim());
+
+        let q: Vec<f64> = (0..d).map(|i| -0.4 + 0.13 * (i as f64)).collect();
+        let v: Vec<f64> = (0..d).map(|i| 0.3 * ((i as f64) * 0.7).cos()).collect();
+
+        let (mut g_on, mut g_off) = (vec![0.0; d], vec![0.0; d]);
+        let lp_on = match ev_on.value_grad(&q, &mut g_on) {
+            Outcome::Finite(v) => v,
+            other => panic!("expected Finite, got {other:?}"),
+        };
+        let lp_off = match ev_off.value_grad(&q, &mut g_off) {
+            Outcome::Finite(v) => v,
+            other => panic!("expected Finite, got {other:?}"),
+        };
+        assert!(
+            (lp_on - lp_off).abs() < 1e-12 * lp_off.abs().max(1.0),
+            "lp: on={lp_on} off={lp_off}"
+        );
+        for i in 0..d {
+            assert!(
+                (g_on[i] - g_off[i]).abs() < 1e-12 * g_off[i].abs().max(1.0),
+                "grad[{i}]: on={} off={}",
+                g_on[i],
+                g_off[i]
+            );
+        }
+
+        // Verify batched lowering does not increase scalar IR ops and matches central
+        // finite-difference gradients + directional Hessian along `v`.
+        assert!(
+            lowered_on.compiled.stats().operations <= lowered_off.compiled.stats().operations,
+            "batched MvNormalChol should not increase IR ops ({} vs {})",
+            lowered_on.compiled.stats().operations,
+            lowered_off.compiled.stats().operations
+        );
+        let eps = 1e-6;
+        let qp: Vec<f64> = q.iter().zip(&v).map(|(a, b)| a + eps * b).collect();
+        let qm: Vec<f64> = q.iter().zip(&v).map(|(a, b)| a - eps * b).collect();
+        let (mut gp_on, mut gm_on, mut gp_off, mut gm_off) =
+            (vec![0.0; d], vec![0.0; d], vec![0.0; d], vec![0.0; d]);
+        assert!(matches!(
+            ev_on.value_grad(&qp, &mut gp_on),
+            Outcome::Finite(_)
+        ));
+        assert!(matches!(
+            ev_on.value_grad(&qm, &mut gm_on),
+            Outcome::Finite(_)
+        ));
+        assert!(matches!(
+            ev_off.value_grad(&qp, &mut gp_off),
+            Outcome::Finite(_)
+        ));
+        assert!(matches!(
+            ev_off.value_grad(&qm, &mut gm_off),
+            Outcome::Finite(_)
+        ));
+        for i in 0..d {
+            let hvp_on = (gp_on[i] - gm_on[i]) / (2.0 * eps);
+            let hvp_off = (gp_off[i] - gm_off[i]) / (2.0 * eps);
+            assert!(
+                (hvp_on - hvp_off).abs() < 1e-6 * hvp_off.abs().max(1.0),
+                "fd-hvp[{i}]: on={hvp_on} off={hvp_off}"
+            );
+        }
+
+        // Adversarial non-positive-diagonal L rejection (tanh(1000) == 1.0 -> L_11 == 0.0!).
+        let mut q_underflow = q.clone();
+        q_underflow[4] = 1000.0;
+        let mut g_bad = vec![0.0; d];
+        assert!(
+            matches!(
+                ev_on.value_grad(&q_underflow, &mut g_bad),
+                Outcome::OutsideSupport
+            ),
+            "batched MvNormalChol MUST reject saturated CholCorr zero diagonal"
+        );
+
+        // Adversarial explicit constrained negative/zero diagonal L rejection.
+        let bad_src = r"
+model bad_chol[N, D](y: real[N, D], L: real[D, D]) {
+    mu: real[D] ~ normal(0, 2)
+    plate i in N {
+        observe y[i] ~ mv_normal_chol(mu, L)
+    }
+}
+";
+        let bad_model = compile_source(bad_src, &ModuleRegistry::new(), None).expect("compile");
+        let mut bad_data = BoundData::default();
+        bad_data.dim_sizes.insert("N".to_owned(), 4);
+        bad_data.dim_sizes.insert("D".to_owned(), 2);
+        bad_data.reals.insert("y".to_owned(), vec![0.1; 8]);
+        bad_data
+            .reals
+            .insert("L".to_owned(), vec![1.0, 0.0, 0.2, 0.0]); // L[1,1] == 0.0!
+        let bad_plan = compile_plan(&bad_model, CompileOptions::default()).expect("plan");
+        let bad_post = ReducedPosterior::bind(bad_plan, &bad_data).expect("bind");
+        let mut bad_ev = bad_post.evaluator();
+        let mut gb = vec![0.0; 2];
+        assert!(
+            matches!(
+                bad_ev.value_grad(&[0.0, 0.0], &mut gb),
+                Outcome::OutsideSupport
+            ),
+            "batched MvNormalChol MUST reject constant L with zero diagonal"
+        );
+    }
+
+    #[test]
+    fn check_elision_preserves_ieee754_underflow_and_overflow_boundaries() {
+        // Soundness trap test: `sigma: positive` (`exp(-1000) == 0.0`) and `p: unit`
+        // (`sigmoid(40.0) == 1.0`) MUST STILL be rejected as OutsideSupport with check elision on!
+        let src = r"
+model boundary_check[N](y: real[N], k: int[N]) {
+    sigma: positive ~ half_normal(2.0)
+    p: unit ~ beta(2.0, 2.0)
+    plate i in N {
+        observe y[i] ~ student_t(4.0, 0.0, sigma)
+        observe k[i] ~ bernoulli(p)
+    }
+}
+";
+        let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile");
+        let mut data = BoundData::default();
+        data.dim_sizes.insert("N".to_owned(), 100);
+        data.reals.insert("y".to_owned(), vec![0.5; 100]);
+        data.ints.insert("k".to_owned(), vec![1; 100]);
+
+        let plan_on = compile_plan(&model, CompileOptions::default()).expect("plan on");
+        let plan_off = compile_plan(
+            &model,
+            CompileOptions::default().with_ablated_pass(AblatablePass::CheckElision),
+        )
+        .expect("plan off");
+        let post_on = ReducedPosterior::bind(plan_on, &data).expect("bind on");
+        let post_off = ReducedPosterior::bind(plan_off, &data).expect("bind off");
+        let mut ev_on = post_on.evaluator();
+        let mut ev_off = post_off.evaluator();
+
+        // Interior point: exact value + gradient parity.
+        let q = [0.3, -0.4];
+        let (mut g_on, mut g_off) = ([0.0; 2], [0.0; 2]);
+        let lp_on = match ev_on.value_grad(&q, &mut g_on) {
+            Outcome::Finite(v) => v,
+            other => panic!("expected Finite, got {other:?}"),
+        };
+        let lp_off = match ev_off.value_grad(&q, &mut g_off) {
+            Outcome::Finite(v) => v,
+            other => panic!("expected Finite, got {other:?}"),
+        };
+        assert!((lp_on - lp_off).abs() < 1e-12 * lp_off.abs().max(1.0));
+        for i in 0..2 {
+            assert!((g_on[i] - g_off[i]).abs() < 1e-12 * g_off[i].abs().max(1.0));
+        }
+
+        // Adversarial IEEE-754 underflow: exp(-1000.0) == 0.0 MUST be rejected!
+        let mut g = [0.0; 2];
+        assert!(
+            matches!(
+                ev_on.value_grad(&[-1000.0, 0.0], &mut g),
+                Outcome::OutsideSupport
+            ),
+            "check elision MUST NOT elide exp(-1000) == 0.0 check"
+        );
+        // Adversarial IEEE-754 saturation: sigmoid(40.0) == 1.0 MUST be rejected!
+        assert!(
+            matches!(
+                ev_on.value_grad(&[0.0, 40.0], &mut g),
+                Outcome::OutsideSupport
+            ),
+            "check elision MUST NOT elide sigmoid(40.0) == 1.0 check"
+        );
+        // Adversarial IEEE-754 saturation: sigmoid(-1000.0) == 0.0 MUST be rejected!
+        assert!(
+            matches!(
+                ev_on.value_grad(&[0.0, -1000.0], &mut g),
+                Outcome::OutsideSupport
+            ),
+            "check elision MUST NOT elide sigmoid(-1000.0) == 0.0 check"
+        );
+    }
+
+    #[test]
+    #[ignore = "empirical 5-seed ablation for Batched MvNormalChol & Check Elision"]
+    fn bench_wave1c_mv_normal_and_check_elision_ablation() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for &(n_obs, dim) in &[(32, 4), (128, 4), (256, 8), (512, 8)] {
+            let (model, data) = mv_normal_chol_model_and_data(n_obs, dim);
+            let plan_on = compile_plan(&model, CompileOptions::default()).expect("plan on");
+            let plan_off = compile_plan(
+                &model,
+                CompileOptions::default().with_ablated_pass(AblatablePass::BatchedMvNormal),
+            )
+            .expect("plan off");
+            let post_on = ReducedPosterior::bind(plan_on, &data).expect("bind on");
+            let post_off = ReducedPosterior::bind(plan_off, &data).expect("bind off");
+            let mut ev_on = post_on.evaluator();
+            let mut ev_off = post_off.evaluator();
+            let d = ev_on.dim();
+            let iters = (40_000 / n_obs).max(200);
+            let (mut b_ns, mut o_ns) = (Vec::with_capacity(5), Vec::with_capacity(5));
+            let mut g = vec![0.0; d];
+            for seed in 0..5 {
+                let q: Vec<f64> = (0..d)
+                    .map(|i| -0.3 + 0.05 * f64::from(seed) + 0.07 * (i as f64))
+                    .collect();
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    let _ = black_box(ev_off.value_grad(black_box(&q), black_box(&mut g)));
+                }
+                b_ns.push(t0.elapsed().as_nanos() as f64 / iters as f64);
+
+                let t1 = Instant::now();
+                for _ in 0..iters {
+                    let _ = black_box(ev_on.value_grad(black_box(&q), black_box(&mut g)));
+                }
+                o_ns.push(t1.elapsed().as_nanos() as f64 / iters as f64);
+            }
+            b_ns.sort_by(f64::total_cmp);
+            o_ns.sort_by(f64::total_cmp);
+            println!(
+                "batched_mv_normal N={n_obs:3} D={dim}: base={:8.1}ns  opt={:8.1}ns  speedup={:.2}x",
+                b_ns[2],
+                o_ns[2],
+                b_ns[2] / o_ns[2]
+            );
+        }
+
+        // Check elision ablation on plated Student-t model.
+        for &n_obs in &[128_usize, 512, 2048] {
+            let src = r"
+model plated_t[N](y: real[N]) {
+    mu ~ normal(0, 2)
+    sigma: positive ~ half_normal(2)
+    nu: lower(2.0) ~ gamma(2.0, 0.1)
+    plate i in N {
+        observe y[i] ~ student_t(nu, mu, sigma)
+    }
+}
+";
+            let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile");
+            let mut data = BoundData::default();
+            data.dim_sizes.insert("N".to_owned(), n_obs);
+            data.reals.insert(
+                "y".to_owned(),
+                (0..n_obs).map(|i| ((i as f64) * 0.23).sin()).collect(),
+            );
+            let plan_on = compile_plan(&model, CompileOptions::default()).expect("plan on");
+            let plan_off = compile_plan(
+                &model,
+                CompileOptions::default().with_ablated_pass(AblatablePass::CheckElision),
+            )
+            .expect("plan off");
+            let post_on = ReducedPosterior::bind(plan_on, &data).expect("bind on");
+            let post_off = ReducedPosterior::bind(plan_off, &data).expect("bind off");
+            let mut ev_on = post_on.evaluator();
+            let mut ev_off = post_off.evaluator();
+            let iters = (100_000 / n_obs).max(200);
+            let (mut b_ns, mut o_ns) = (Vec::with_capacity(5), Vec::with_capacity(5));
+            let mut g = [0.0; 3];
+            for seed in 0..5 {
+                let q = [0.1 * f64::from(seed), 0.2, 1.5];
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    let _ = black_box(ev_off.value_grad(black_box(&q), black_box(&mut g)));
+                }
+                b_ns.push(t0.elapsed().as_nanos() as f64 / iters as f64);
+
+                let t1 = Instant::now();
+                for _ in 0..iters {
+                    let _ = black_box(ev_on.value_grad(black_box(&q), black_box(&mut g)));
+                }
+                o_ns.push(t1.elapsed().as_nanos() as f64 / iters as f64);
+            }
+            b_ns.sort_by(f64::total_cmp);
+            o_ns.sort_by(f64::total_cmp);
+            println!(
+                "check_elision     N={n_obs:4}    : base={:8.1}ns  opt={:8.1}ns  speedup={:.2}x",
+                b_ns[2],
+                o_ns[2],
+                b_ns[2] / o_ns[2]
+            );
+        }
+    }
 }

@@ -140,8 +140,15 @@ pub(crate) fn build_native_model_graph(
         .collect();
 
     // Try Pass 0 leading affine peel (`u = A @ z + b`) when `z` is the sole unconstrained
-    // continuous vector state variable.
-    let peeled_match = detect_leading_affine_peel(density, &dim_sizes, &data_vars, &bijector_map);
+    // continuous vector state variable (unless disabled via `--ablate-pass affine_peel`).
+    let peeled_match = if plan
+        .ablated_passes
+        .contains(crate::plan::AblatablePass::AffinePeel)
+    {
+        None
+    } else {
+        detect_leading_affine_peel(density, &dim_sizes, &data_vars, &bijector_map)
+    };
 
     let mut fg = FactorGraph::new();
     let mut ctx = FgLowerCtx {

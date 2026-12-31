@@ -20,6 +20,10 @@ const CHAINS: (&str, &str) = ("--chains <N>", "Number of Markov chains");
 const WARMUP: (&str, &str) = ("--warmup <N>", "Warmup iterations per chain");
 const DRAWS: (&str, &str) = ("--draws <N>", "Draws per chain after warmup");
 const SEED: (&str, &str) = ("--seed <S>", "Random seed");
+const ABLATE_PASS: (&str, &str) = (
+    "--ablate-pass <name>",
+    "Disable a named compiler pass (repeatable; valid: fp_stabilize, hmm, logquad, dense_gp, dynamic_block, markov, conjugate, non_center, affine_peel, hoist_inv_div, sparse_rows, batched_mv_normal, check_elision)",
+);
 
 const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
@@ -51,11 +55,12 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "explain",
         about: "Show which rewrite passes fire, and why",
-        synopsis: "<file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--mermaid] [--plan-json] [--json]",
+        synopsis: "<file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--ablate-pass <name>] [--mermaid] [--plan-json] [--json]",
         options: &[
             MODEL,
             DATA,
             ("--optimize <0..7>", "Last pass to run (default 6)"),
+            ABLATE_PASS,
             ("--mermaid", "Print a Mermaid flowchart of the rewrites"),
             (
                 "--plan-json",
@@ -67,11 +72,12 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "plan",
         about: "Emit a declarative inference-plan/v3 or contract-program/v3 JSON plan (0 ns runtime cost)",
-        synopsis: "<file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--chains N] [--engine cascade|nuts] [--mode cascade|nuts] [--output-contract independent-batch|integral-estimate] [--evidence] [--kernel hmc|adaptive-walnuts|mams] [--format plan|contract|rewrite-pair] [--contract] [--rewrite-pair] [--json]",
+        synopsis: "<file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--ablate-pass <name>] [--chains N] [--engine cascade|nuts] [--mode cascade|nuts] [--output-contract independent-batch|integral-estimate] [--evidence] [--kernel hmc|adaptive-walnuts|mams] [--format plan|contract|rewrite-pair] [--contract] [--rewrite-pair] [--json]",
         options: &[
             MODEL,
             DATA,
             ("--optimize <0..7>", "Last pass to run (default 6)"),
+            ABLATE_PASS,
             CHAINS,
             (
                 "--engine <mode>",
@@ -102,10 +108,11 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "bench",
         about: "Time gradients before and after the certified rewrites",
-        synopsis: "<file.num> --data <data.json> [--model <name>] [--iters N] [--card] [--svg <path>] [--json]",
+        synopsis: "<file.num> --data <data.json> [--model <name>] [--ablate-pass <name>] [--iters N] [--card] [--svg <path>] [--json]",
         options: &[
             DATA,
             MODEL,
+            ABLATE_PASS,
             ("--iters <N>", "Timed gradient evaluations (default 200)"),
             ("--card", "Print the receipt card (default)"),
             ("--svg <path>", "Also write the card as SVG"),
@@ -115,10 +122,11 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "sample",
         about: "Draw from the posterior (Cascade by default)",
-        synopsis: "<file.num> --data <data.json> [--model <name>] [--engine cascade|nuts|pathfinder|laplace|optimize] [--mode cascade|nuts|pathfinder|laplace|optimize] [--chains N] [--warmup N] [--draws N] [--seed S] [--save-fit <path.numfit>] [--plan-json] [--json]",
+        synopsis: "<file.num> --data <data.json> [--model <name>] [--ablate-pass <name>] [--engine cascade|nuts|pathfinder|laplace|optimize] [--mode cascade|nuts|pathfinder|laplace|optimize] [--chains N] [--warmup N] [--draws N] [--seed S] [--save-fit <path.numfit>] [--plan-json] [--json]",
         options: &[
             DATA,
             MODEL,
+            ABLATE_PASS,
             (
                 "--engine <mode>",
                 "Inference engine: cascade (default), nuts, pathfinder, laplace, or optimize",

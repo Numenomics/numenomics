@@ -19,13 +19,17 @@ use crate::sparse_rows::{MIN_STRETCH, SparseRows, cycles};
 
 /// Fewest rows worth an operation of their own.
 const MIN_ROWS: usize = 64;
-/// Terms per row. Shorter sums gain little next to the time the attempt takes. Longer ones, such as
-/// the states of a random walk written as partial sums, are better left as they are.
-const TERMS: core::ops::RangeInclusive<usize> = 4..=32;
+/// Terms per row. Lowered to `2..=32` (admission remains strictly cost-gated by `MIN_GAIN`) so
+/// 2-term and 3-term hierarchical linear predictors (`mu + alpha[g]`, `a[g] + b[g] * x`,
+/// 2-way crossed effects) fuse when sorting or weighted stretches reduce total program cost.
+const TERMS: core::ops::RangeInclusive<usize> = 2..=32;
 /// Most groups of rows that are tried; each try lays out the program again.
 const MAX_GROUPS: usize = 8;
 /// A rewrite has to bring the estimated cost below this share of the present one.
 const MIN_GAIN: f64 = 0.95;
+/// Stricter gain threshold for short sums (`2..=3` terms) so we only fuse when stretches
+/// genuinely eliminate indexed overhead and deliver a repeatable wall-clock win.
+const MIN_GAIN_SHORT: f64 = 0.75;
 /// Most pairs of cells that are looked at to join two blocks.
 const MAX_PAIRS: usize = 1 << 24;
 
@@ -104,23 +108,42 @@ impl ProgramBuilder {
         let mut cost = best.0.cost();
         let mut fused: HashMap<u32, u32> = HashMap::new();
         for group in &groups {
-            let blocks = blocks(group);
+            let merged_blocks = blocks(group);
+            let mut block_plans = vec![merged_blocks];
+            // Also test unmerged atom-keyed blocks so weighted varying-slope columns
+            // (`x[i] * b[g[i]]`) can sort into contiguous weighted stretches.
+            let unmerged = unmerged_blocks(group);
+            if block_plans[0].len() < group.columns.len()
+                || block_plans[0]
+                    .iter()
+                    .zip(&unmerged)
+                    .any(|(m, u)| m.cells != u.cells)
+            {
+                block_plans.push(unmerged);
+            }
+            let gain = if group.columns.len() < 4 {
+                MIN_GAIN_SHORT
+            } else {
+                MIN_GAIN
+            };
             let mut kept = None;
-            for sorted in [false, true] {
-                let Some(outputs) = self.fuse(group, &blocks, sorted) else {
-                    continue;
-                };
-                let mut replaced = fused.clone();
-                replaced.extend(outputs);
-                let (next, new_id) = self.substituted(roots, &replaced);
-                let next_roots: Vec<u32> = roots.iter().map(|&r| new_id[r as usize]).collect();
-                let (program, position) = next.lay_out(&next_roots);
-                let next_cost = program.cost();
-                if next_cost < MIN_GAIN * cost {
-                    let at = |&id: &u32| position.get(id as usize).copied().unwrap_or(u32::MAX);
-                    best = (program, new_id.iter().map(at).collect());
-                    cost = next_cost;
-                    kept = Some(replaced);
+            for cur_blocks in &block_plans {
+                for sorted in [false, true] {
+                    let Some(outputs) = self.fuse(group, cur_blocks, sorted) else {
+                        continue;
+                    };
+                    let mut replaced = fused.clone();
+                    replaced.extend(outputs);
+                    let (next, new_id) = self.substituted(roots, &replaced);
+                    let next_roots: Vec<u32> = roots.iter().map(|&r| new_id[r as usize]).collect();
+                    let (program, position) = next.lay_out(&next_roots);
+                    let next_cost = program.cost();
+                    if next_cost < gain * cost {
+                        let at = |&id: &u32| position.get(id as usize).copied().unwrap_or(u32::MAX);
+                        best = (program, new_id.iter().map(at).collect());
+                        cost = next_cost;
+                        kept = Some(replaced);
+                    }
                 }
             }
             fused = kept.unwrap_or(fused);
@@ -247,11 +270,19 @@ impl ProgramBuilder {
         let n = rows.ids.len();
         let mut order: Vec<usize> = (0..n).collect();
         if sorted {
-            let lead = blocks
+            let mut candidates: Vec<&Block> = blocks
                 .iter()
                 .filter(|b| b.cells > 1 && b.cells * MIN_STRETCH <= n)
-                .max_by_key(|b| b.cells)?;
-            order.sort_by_key(|&i| lead.cell[i]);
+                .collect();
+            candidates.sort_by_key(|b| core::cmp::Reverse(b.cells));
+            let lead = *candidates.first()?;
+            if let Some(second) = candidates.get(1) {
+                // Canonical lexicographical CSR group sort: primary lead block + secondary block
+                // so both columns hit contiguous cache lines with minimal random misses.
+                order.sort_by_key(|&i| (lead.cell[i], second.cell[i]));
+            } else {
+                order.sort_by_key(|&i| lead.cell[i]);
+            }
         }
         let mut columns: Vec<(Vec<u32>, Vec<f64>)> = Vec::new();
         for block in blocks {
@@ -293,6 +324,27 @@ impl ProgramBuilder {
         let rows = SparseRows::new(args.len(), c, columns);
         self.call(ArrayMap::SparseRows(Box::new(rows)), args)
     }
+}
+
+/// Single-column blocks keyed by atom node ID (ignoring varying coefficients) so sorting
+/// by a group column works even for weighted varying-slope columns `x[i] * beta[g[i]]`.
+fn unmerged_blocks(rows: &Predictors) -> Vec<Block> {
+    rows.columns
+        .iter()
+        .enumerate()
+        .map(|(j, (nodes, _coefs))| {
+            let mut index: HashMap<u32, u32> = HashMap::new();
+            let cell = nodes.iter().map(|&id| {
+                let next = node_id(index.len());
+                *index.entry(id).or_insert(next)
+            });
+            Block {
+                columns: vec![j],
+                cell: cell.collect(),
+                cells: index.len(),
+            }
+        })
+        .collect()
 }
 
 /// Partition the columns into blocks: start with one per column, and join the two that save most
@@ -505,9 +557,12 @@ mod tests {
     }
 
     #[test]
-    fn term_count_boundary_1_2_3_do_not_fuse_and_4_fuses() {
-        let n = 256;
-        let cards = [12usize, 10, 9, 8];
+    fn term_count_boundary_1_does_not_fuse_and_2_3_4_fuse_when_profitable() {
+        // Real hierarchical predictors with unique per-row covariates so `lay_out` cannot
+        // collapse rows by hash-consing; verifies k=1 never fuses while k=2,3,4 fuse cleanly
+        // when profitable with exact value, gradient, and finite-difference parity.
+        let n = 512;
+        let cards = [16usize, 12, 10, 8];
         for k in 1..=4 {
             let mut dim = 0;
             let mut offsets = Vec::with_capacity(k);
@@ -518,10 +573,22 @@ mod tests {
             let mut b = ProgramBuilder::new(dim, Vec::new());
             let mut roots = Vec::with_capacity(n);
             for i in 0..n {
-                let mut eta = b.slot(offsets[0] + level(i, 0, cards[0]));
+                let g0 = level(i, 0, cards[0]);
+                let mut eta = b.slot(offsets[0] + g0);
                 for f in 1..k {
-                    let term = b.slot(offsets[f] + level(i, f, cards[f]));
-                    eta = b.bin(BinOp::Add, eta, term);
+                    let idx = if f == 1 {
+                        g0 % cards[f]
+                    } else {
+                        level(i, f, cards[f])
+                    };
+                    let term = b.slot(offsets[f] + idx);
+                    let cov = b.constant(0.5 + 0.001 * ((i * (f + 1)) as f64));
+                    let weighted = if f == 1 {
+                        b.bin(BinOp::Mul, cov, term)
+                    } else {
+                        term
+                    };
+                    eta = b.bin(BinOp::Add, eta, weighted);
                 }
                 roots.push(b.un(UnOp::Softplus, eta));
             }
@@ -529,8 +596,8 @@ mod tests {
             let new = b.clone().lay_out_fused(&roots);
             assert_eq!(
                 fused(&new.0) > 0,
-                k >= 4,
-                "k={k} should fuse iff k >= 4 (found {} SparseRows batches)",
+                k >= 2,
+                "k={k} should fuse iff k >= 2 (found {} SparseRows batches)",
                 fused(&new.0)
             );
 
@@ -542,7 +609,7 @@ mod tests {
             for (i, (a, b)) in g.iter().zip(&h).enumerate() {
                 assert!((a - b).abs() < 1e-11, "k={k} grad {i}: {a} vs {b}");
             }
-            if k == 4 {
+            if k >= 2 {
                 // Verify fused gradient against central finite differences.
                 let eps = 1e-6;
                 let loss = |pt: &[f64]| -> f64 {
@@ -560,7 +627,7 @@ mod tests {
                     let fd = (loss(&xp) - loss(&xm)) / (2.0 * eps);
                     assert!(
                         (h[p] - fd).abs() < 1e-6 * fd.abs().max(1.0),
-                        "k=4 fd[{p}]: {} vs {fd}",
+                        "k={k} fd[{p}]: {} vs {fd}",
                         h[p]
                     );
                 }
@@ -647,6 +714,219 @@ mod tests {
         }
         for (i, (a, b)) in g.iter().zip(&h).enumerate() {
             assert!((a - b).abs() < 1e-10 * 8_000.0, "grad {i}: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn sparse_rows_floor2_density_grad_and_hvp_parity_n_2_3_4_1000() {
+        use super::super::ProgramOptFlags;
+        use crate::program::hvp::HvpScratch;
+
+        for &n in &[2_usize, 3, 4, 1000] {
+            let g1 = 10_usize.min(n);
+            let g2 = 8_usize.min(n);
+            let dim = g1 + g2;
+            let mut b_on = ProgramBuilder::new(dim, Vec::new());
+            let mut terms = Vec::with_capacity(n);
+            for i in 0..n {
+                // Unsorted groups + unique continuous covariate weight sharing the group index.
+                let g_idx = level(i, 0, g1);
+                let a_id = b_on.slot(g_idx);
+                let b_id = b_on.slot(g1 + g_idx % g2);
+                let x_cov = b_on.constant(-0.8 + 0.0017 * (i as f64));
+                let wb = b_on.bin(BinOp::Mul, x_cov, b_id);
+                let eta = b_on.bin(BinOp::Add, a_id, wb);
+                terms.push(b_on.un(UnOp::Softplus, eta));
+            }
+            // Balanced sum root for scalar log-density + HVP check.
+            let mut cur = terms;
+            while cur.len() > 1 {
+                let mut next = Vec::with_capacity(cur.len().div_ceil(2));
+                for ch in cur.chunks(2) {
+                    if ch.len() == 2 {
+                        next.push(b_on.bin(BinOp::Add, ch[0], ch[1]));
+                    } else {
+                        next.push(ch[0]);
+                    }
+                }
+                cur = next;
+            }
+            let root = cur[0];
+            let mut b_off = b_on.clone();
+            b_off.set_opt_flags(ProgramOptFlags {
+                sparse_rows: false,
+                ..ProgramOptFlags::default()
+            });
+            let (p_on, pos_on) = b_on.finish(&[root]);
+            let (p_off, pos_off) = b_off.finish(&[root]);
+            if n == 1000 {
+                assert!(
+                    fused(&p_on) > 0,
+                    "2-term varying-intercept + varying-slope N=1000 should fuse into SparseRows"
+                );
+            } else {
+                assert_eq!(
+                    fused(&p_on),
+                    0,
+                    "small N={n} must stay unfused (zero overhead)"
+                );
+            }
+
+            let x: Vec<f64> = (0..dim)
+                .map(|i| 0.15 * ((i as f64) * 1.3 + 0.2).sin())
+                .collect();
+            let v: Vec<f64> = (0..dim)
+                .map(|i| 0.25 * ((i as f64) * 0.7 - 0.5).cos())
+                .collect();
+            let r_on = pos_on[root as usize] as usize;
+            let r_off = pos_off[root as usize] as usize;
+
+            let (mut sc_on, mut sc_off) = (ProgramScratch::default(), ProgramScratch::default());
+            p_on.forward(&mut sc_on, |s| s.copy_from_slice(&x));
+            p_off.forward(&mut sc_off, |s| s.copy_from_slice(&x));
+            let val_on = sc_on.vals[r_on];
+            let val_off = sc_off.vals[r_off];
+            assert!(
+                (val_on - val_off).abs() < 1e-13 * val_off.abs().max(1.0),
+                "N={n} val: {val_on} vs {val_off}"
+            );
+
+            p_on.clear_adjoints(&mut sc_on);
+            sc_on.adj[r_on] = 1.0;
+            p_on.reverse(&mut sc_on);
+            p_off.clear_adjoints(&mut sc_off);
+            sc_off.adj[r_off] = 1.0;
+            p_off.reverse(&mut sc_off);
+            for j in 0..dim {
+                assert!(
+                    (sc_on.adj[j] - sc_off.adj[j]).abs() < 1e-13 * sc_off.adj[j].abs().max(1.0),
+                    "N={n} grad[{j}]: {} vs {}",
+                    sc_on.adj[j],
+                    sc_off.adj[j]
+                );
+            }
+
+            let (mut hsc_on, mut hsc_off) = (HvpScratch::default(), HvpScratch::default());
+            p_on.forward_hvp(&mut hsc_on, |s, ds| {
+                s.copy_from_slice(&x);
+                ds.copy_from_slice(&v);
+            });
+            p_on.clear_hvp_adjoints(&mut hsc_on);
+            hsc_on.adj[r_on] = 1.0;
+            p_on.reverse_hvp(&mut hsc_on);
+
+            p_off.forward_hvp(&mut hsc_off, |s, ds| {
+                s.copy_from_slice(&x);
+                ds.copy_from_slice(&v);
+            });
+            p_off.clear_hvp_adjoints(&mut hsc_off);
+            hsc_off.adj[r_off] = 1.0;
+            p_off.reverse_hvp(&mut hsc_off);
+            for j in 0..dim {
+                assert!(
+                    (hsc_on.d_adj[j] - hsc_off.d_adj[j]).abs()
+                        < 1e-13 * hsc_off.d_adj[j].abs().max(1.0),
+                    "N={n} hvp[{j}]: {} vs {}",
+                    hsc_on.d_adj[j],
+                    hsc_off.d_adj[j]
+                );
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "empirical 5-seed SparseRows floor 4->2 ablation; run with --release -- --ignored --nocapture"]
+    fn bench_wave1c_sparse_rows_floor2_ablation() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for &(label, n, factors, weighted_slope, expect_fuse) in &[
+            (
+                "2-term var-slope N=256",
+                256_usize,
+                &[12_usize, 12][..],
+                true,
+                true,
+            ),
+            ("2-term var-slope N=1000", 1000, &[30, 30], true, true),
+            ("2-term var-slope N=4096", 4096, &[64, 64], true, true),
+            ("3-term var-slope N=1000", 1000, &[30, 30, 12], true, true),
+            ("3-term crossed N=1000", 1000, &[30, 12, 10], false, false),
+            ("3-term crossed N=4096", 4096, &[50, 20, 15], false, false),
+        ] {
+            let dim: usize = factors.iter().sum();
+            let mut b = ProgramBuilder::new(dim, Vec::new());
+            let mut roots = Vec::with_capacity(n);
+            for i in 0..n {
+                let g0 = level(i, 0, factors[0]);
+                let mut eta = b.slot(g0);
+                let mut off = factors[0];
+                for (f, &c) in factors[1..].iter().enumerate() {
+                    let term = if weighted_slope && f == 0 {
+                        let s = b.slot(off + (g0 % c));
+                        let cov = b.constant(-0.5 + 0.0013 * (i as f64));
+                        b.bin(BinOp::Mul, cov, s)
+                    } else {
+                        b.slot(off + level(i, f + 1, c))
+                    };
+                    eta = b.bin(BinOp::Add, eta, term);
+                    off += c;
+                }
+                roots.push(b.un(UnOp::Softplus, eta));
+            }
+            let (p_plain, pos_plain) = b.lay_out(&roots);
+            let (p_fused, pos_fused) = b.clone().lay_out_fused(&roots);
+            let n_sr = fused(&p_fused);
+            assert_eq!(n_sr > 0, expect_fuse, "{label}: fused={n_sr}");
+
+            let r_plain: Vec<usize> = roots
+                .iter()
+                .map(|&r| pos_plain[r as usize] as usize)
+                .collect();
+            let r_fused: Vec<usize> = roots
+                .iter()
+                .map(|&r| pos_fused[r as usize] as usize)
+                .collect();
+            let iters = (200_000 / n).max(150);
+            let (mut b_ns, mut o_ns) = (Vec::with_capacity(5), Vec::with_capacity(5));
+            let (mut sc_p, mut sc_f) = (ProgramScratch::default(), ProgramScratch::default());
+            for seed in 0..5 {
+                let x: Vec<f64> = (0..dim)
+                    .map(|i| 0.2 * ((i as f64 + f64::from(seed)) * 1.1).sin())
+                    .collect();
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    p_plain.forward(&mut sc_p, |s| s.copy_from_slice(black_box(&x)));
+                    p_plain.clear_adjoints(&mut sc_p);
+                    for &rp in &r_plain {
+                        sc_p.adj[rp] = 1.0;
+                    }
+                    p_plain.reverse(&mut sc_p);
+                    black_box(sc_p.adj[0]);
+                }
+                b_ns.push(t0.elapsed().as_nanos() as f64 / iters as f64);
+
+                let t1 = Instant::now();
+                for _ in 0..iters {
+                    p_fused.forward(&mut sc_f, |s| s.copy_from_slice(black_box(&x)));
+                    p_fused.clear_adjoints(&mut sc_f);
+                    for &rf in &r_fused {
+                        sc_f.adj[rf] = 1.0;
+                    }
+                    p_fused.reverse(&mut sc_f);
+                    black_box(sc_f.adj[0]);
+                }
+                o_ns.push(t1.elapsed().as_nanos() as f64 / iters as f64);
+            }
+            b_ns.sort_by(f64::total_cmp);
+            o_ns.sort_by(f64::total_cmp);
+            println!(
+                "{label:24}: unfused={:8.1}ns  fused={:8.1}ns  speedup={:.2}x",
+                b_ns[2],
+                o_ns[2],
+                b_ns[2] / o_ns[2]
+            );
         }
     }
 }

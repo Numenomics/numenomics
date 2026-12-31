@@ -17,10 +17,12 @@ use numenomics_core::vmath::{self, Operand};
 use super::{
     Batch, Index, Op, OpKind, Program, ProgramBuilder, madd_fma, node_id,
     sigmoid_with_subnormal_tail, softplus_with_subnormal_tail, vmath_add_erf_grad_inlined,
-    vmath_add_lgamma_grad_inlined, vmath_erf_inlined, vmath_exp_inlined, vmath_hypot_grad_inlined,
-    vmath_hypot_inlined, vmath_lgamma_inlined, vmath_ln_inlined, vmath_ln1p_inlined,
-    vmath_log_add_exp_inlined, vmath_log1p_sq_div_inlined, vmath_log1p_sq_inlined,
-    vmath_normal_lccdf_inlined, vmath_normal_lcdf_inlined, vmath_tanh_inlined,
+    vmath_add_lgamma_grad_inlined, vmath_add_normal_lccdf_grad_inlined,
+    vmath_add_normal_lcdf_grad_inlined, vmath_erf_inlined, vmath_exp_inlined, vmath_expm1_inlined,
+    vmath_hypot_grad_inlined, vmath_hypot_inlined, vmath_lgamma_inlined, vmath_ln_inlined,
+    vmath_ln1p_inlined, vmath_log_add_exp_inlined, vmath_log_diff_exp_inlined,
+    vmath_log1p_sq_div_inlined, vmath_log1p_sq_inlined, vmath_normal_lccdf_inlined,
+    vmath_normal_lcdf_inlined, vmath_tanh_inlined,
 };
 use crate::array_map::{ArrayMap, CondBranch};
 use crate::graph::expr::{apply_bin, apply_un, bin_derivatives, un_derivative};
@@ -362,6 +364,10 @@ impl Program {
                         // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
                         unsafe { vmath_lgamma_inlined::<FMA>(a, out) };
                     }
+                    UnOp::Expm1 => {
+                        // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                        unsafe { vmath_expm1_inlined::<FMA>(a, out) };
+                    }
                     UnOp::Softplus => {
                         if let Some(d) = aux_out {
                             softplus_with_subnormal_tail::<FMA>(a, out, d);
@@ -414,7 +420,25 @@ impl Program {
                     BinOp::Add => vmath::zip_with_inlined(|x, y| x + y, a, b, out),
                     BinOp::Sub => vmath::zip_with_inlined(|x, y| x - y, a, b, out),
                     BinOp::Mul => vmath::zip_with_inlined(|x, y| x * y, a, b, out),
-                    BinOp::Div => vmath::zip_with_inlined(|x, y| x / y, a, b, out),
+                    BinOp::Div => {
+                        if self.hoist_inv_div
+                            && let Operand::Same(c) = b
+                        {
+                            let inv_c = 1.0 / c;
+                            if c.is_normal() && inv_c.is_normal() {
+                                vmath::zip_with_inlined(
+                                    |x, _| x * inv_c,
+                                    a,
+                                    Operand::Same(0.0),
+                                    out,
+                                );
+                            } else {
+                                vmath::zip_with_inlined(|x, y| x / y, a, b, out);
+                            }
+                        } else {
+                            vmath::zip_with_inlined(|x, y| x / y, a, b, out);
+                        }
+                    }
                     BinOp::Max => vmath::zip_with_inlined(
                         |x, y| {
                             if x.is_nan() || y.is_nan() {
@@ -443,7 +467,13 @@ impl Program {
                         b,
                         out,
                     ),
-                    BinOp::LogAddExp | BinOp::LogDiffExp => {
+                    BinOp::LogDiffExp => {
+                        let xa = self.slice_soa(done, k, a_pos, ta);
+                        let xb = self.slice_soa(done, k, b_pos, tb);
+                        // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                        unsafe { vmath_log_diff_exp_inlined::<FMA>(xa, xb, out) };
+                    }
+                    BinOp::LogAddExp => {
                         vmath::zip_with_inlined(|x, y| apply_bin(bop, x, y), a, b, out);
                     }
                     BinOp::Log1pSqDiv => {
@@ -923,7 +953,8 @@ impl Program {
                                 }
                             }
                         } else {
-                            vmath::add_normal_lcdf_grad_inlined::<FMA>(dst, g, xa, out);
+                            // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                            unsafe { vmath_add_normal_lcdf_grad_inlined::<FMA>(dst, g, xa, out) };
                         }
                     }
                     UnOp::NormalLccdf => {
@@ -938,7 +969,8 @@ impl Program {
                                 }
                             }
                         } else {
-                            vmath::add_normal_lccdf_grad_inlined::<FMA>(dst, g, xa, out);
+                            // SAFETY: `FMA == true` only inside `wide` (`avx2,fma`).
+                            unsafe { vmath_add_normal_lccdf_grad_inlined::<FMA>(dst, g, xa, out) };
                         }
                     }
                     UnOp::Erf => {
@@ -1077,9 +1109,11 @@ impl Program {
                         }
                         return;
                     }
-                    if let Operand::Same(yv) = y {
+                    if self.hoist_inv_div
+                        && let Operand::Same(yv) = y
+                    {
                         let inv_y = 1.0 / yv;
-                        if inv_y.is_finite() {
+                        if yv.is_normal() && inv_y.is_normal() {
                             if let Some(a_row) = self.dyn_row(a_pos) {
                                 vmath::add_product_inlined::<FMA>(
                                     &mut done_adj[a_row * k..(a_row + 1) * k],

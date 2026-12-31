@@ -918,6 +918,10 @@ impl DensityBuilder {
         }
     }
 
+    pub(crate) fn set_opt_flags(&mut self, flags: crate::program::ProgramOptFlags) {
+        self.program.set_opt_flags(flags);
+    }
+
     /// The values computed so far, if no factor was added.
     pub(crate) fn into_program(self) -> Result<ProgramBuilder, String> {
         if self.factors == 0 {

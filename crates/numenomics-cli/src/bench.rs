@@ -14,7 +14,7 @@ use numenomics_lower::{
 };
 use numenomics_model::{Model, Outcome, Posterior, Support};
 use numenomics_passes::{
-    BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan,
+    AblatedPasses, BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan,
     non_center_one_with_reserved,
 };
 use serde_json::{Value, json};
@@ -44,6 +44,8 @@ pub struct BenchArgs {
     pub card: bool,
     /// Optional output path for a self-contained dark-slate SVG receipt card.
     pub svg: Option<PathBuf>,
+    /// Compiler passes disabled via repeatable `--ablate-pass <name>`.
+    pub ablated: AblatedPasses,
     /// Emit structured JSON output.
     pub json: bool,
 }
@@ -141,6 +143,7 @@ fn run_bench(args: &BenchArgs) -> Result<BenchReceipt, String> {
         CompileOptions {
             optimize: 6,
             certified: true,
+            ablated: args.ablated,
             ..CompileOptions::default()
         },
     )
@@ -308,6 +311,9 @@ fn format_reproduce_cmd(args: &BenchArgs) -> String {
     );
     if let Some(model) = &args.model {
         let _ = write!(cmd, " --model {model}");
+    }
+    for name in args.ablated.names() {
+        let _ = write!(cmd, " --ablate-pass {name}");
     }
     let _ = write!(cmd, " --iters {} --card", args.iters);
     cmd
