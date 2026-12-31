@@ -181,8 +181,9 @@ Support types & data index types:
   unit              sugar for interval(0, 1)
   lower(lo)         (lo, +inf)           upper(hi)         (-inf, hi)
   interval(lo, hi)  (lo, hi)             ordered[Dim]      strictly increasing
-  simplex[Dim]      positive, sum = 1    zero_sum[Dim]     sum = 0
-  chol_corr[Dim]    LKJ Cholesky factor  spd[Dim]          SPD matrix
+  positive_ordered[Dim]  0 < x_0 < ...   simplex[Dim]      positive, sum = 1
+  zero_sum[Dim]     sum = 0              chol_corr[Dim]    LKJ Cholesky factor
+  chol_cov[M, N]    lower-tri Cholesky   spd[Dim]          SPD matrix
   unit_vector[Dim]  ||x||_2 = 1          finite[Dim]       discrete 0..size(Dim)-1
   index[Dim]        data index dtype referencing a declared `Dim`
 

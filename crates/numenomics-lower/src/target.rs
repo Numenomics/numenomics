@@ -5,10 +5,10 @@ use crate::effects::{
 };
 use numenomics_model::{
     Atom, DimId, DistFamily, DistModifier, Dtype, ExprId, ExprKind, Factor, FactorKind, FaultKind,
-    Model, Outcome, Support, VarDecl,
+    Model, Outcome, Support, VarDecl, expr_uses_plate_index, project_broadcast_flat_index,
 };
 use numenomics_ref::math::cholesky_lower;
-use numenomics_ref::tensor::{compute_strides, unflatten};
+use numenomics_ref::tensor::{Tensor, compute_strides, unflatten};
 
 /// Tolerance of the equality constraints, as in `numenomics-ref`.
 const CONSTRAINT_TOL: f64 = 1e-6;
@@ -148,6 +148,7 @@ pub(crate) fn check_prior(var: &VarDecl, family: DistFamily) -> Result<(), Strin
     match var.ty.support {
         Support::Simplex(_) => only(DistFamily::Dirichlet, "a `simplex`"),
         Support::CholCorr(_) => only(DistFamily::LkjCorrChol, "a `chol_corr`"),
+        Support::CholCov(_, _) => refuse("a `chol_cov` factor", none),
         Support::ZeroSum(_) => refuse("a `zero_sum` vector", none),
         Support::UnitVector(_) => refuse("a `unit_vector`", none),
         Support::Spd(_) => refuse("an `spd` matrix", none),
@@ -156,6 +157,7 @@ pub(crate) fn check_prior(var: &VarDecl, family: DistFamily) -> Result<(), Strin
         | Support::Upper(_)
         | Support::Interval(..)
         | Support::Ordered(_)
+        | Support::PositiveOrdered(_)
         | Support::Finite(_) => {
             let discrete =
                 matches!(var.ty.support, Support::Finite(_)) || var.ty.dtype != Dtype::Real;
@@ -241,7 +243,123 @@ pub(crate) fn distribution_inputs(factor: &Factor, args: &[ExprId]) -> Vec<ExprI
     inputs
 }
 
+enum PreparedBound {
+    Hoisted(Tensor),
+    Plated(ExprId),
+}
+
+impl PreparedBound {
+    fn prepare(env: &mut EffectEnv<'_>, expr: ExprId) -> Result<Self, Outcome> {
+        if expr_uses_plate_index(&env.model().exprs, expr) {
+            Ok(Self::Plated(expr))
+        } else {
+            Ok(Self::Hoisted(env.eval_expr(expr)?))
+        }
+    }
+
+    fn eval_at(
+        &self,
+        env: &mut EffectEnv<'_>,
+        var: &VarDecl,
+        coords: &[usize],
+    ) -> Result<f64, Outcome> {
+        match self {
+            Self::Hoisted(tensor) => project_bound_tensor(tensor, var, coords),
+            Self::Plated(expr) => {
+                let outer = std::mem::take(env.plate_indices_mut());
+                for (&dim, &coord) in var.ty.dims.iter().zip(coords) {
+                    // Plates come before the axes of the type itself.
+                    env.plate_indices_mut().entry(dim).or_insert(coord);
+                }
+                let res = env
+                    .eval_expr(*expr)
+                    .and_then(|tensor| project_bound_tensor(&tensor, var, coords));
+                *env.plate_indices_mut() = outer;
+                res
+            }
+        }
+    }
+}
+
+fn project_bound_tensor(tensor: &Tensor, var: &VarDecl, coords: &[usize]) -> Result<f64, Outcome> {
+    let value = if tensor.dims.is_empty() && tensor.data.len() == 1 {
+        tensor.data[0].as_f64(var.span)?
+    } else {
+        let idx = project_broadcast_flat_index(&tensor.dims, &tensor.shape, &var.ty.dims, coords)
+            .map_err(|message| Outcome::Fault {
+            site: var.span,
+            kind: FaultKind::DimensionMismatch,
+            message,
+        })?;
+        tensor.data[idx].as_f64(var.span)?
+    };
+    if value.is_nan() {
+        return Err(Outcome::Fault {
+            site: var.span,
+            kind: FaultKind::NaN,
+            message: format!("a bound of `{}` is NaN", var.name),
+        });
+    }
+    Ok(value)
+}
+
+enum PreparedSupportBounds {
+    Unbounded,
+    Lower(PreparedBound),
+    Upper(PreparedBound),
+    Interval(PreparedBound, PreparedBound),
+}
+
+impl PreparedSupportBounds {
+    fn prepare(env: &mut EffectEnv<'_>, support: &Support) -> Result<Self, Outcome> {
+        match *support {
+            Support::Lower(lo) => Ok(Self::Lower(PreparedBound::prepare(env, lo)?)),
+            Support::Upper(hi) => Ok(Self::Upper(PreparedBound::prepare(env, hi)?)),
+            Support::Interval(lo, hi) => Ok(Self::Interval(
+                PreparedBound::prepare(env, lo)?,
+                PreparedBound::prepare(env, hi)?,
+            )),
+            _ => Ok(Self::Unbounded),
+        }
+    }
+
+    fn eval_at(
+        &self,
+        env: &mut EffectEnv<'_>,
+        var: &VarDecl,
+        coords: &[usize],
+    ) -> Result<(f64, f64), Outcome> {
+        match self {
+            Self::Unbounded => Ok((f64::NEG_INFINITY, f64::INFINITY)),
+            Self::Lower(lo) => Ok((lo.eval_at(env, var, coords)?, f64::INFINITY)),
+            Self::Upper(hi) => Ok((f64::NEG_INFINITY, hi.eval_at(env, var, coords)?)),
+            Self::Interval(lo, hi) => {
+                Ok((lo.eval_at(env, var, coords)?, hi.eval_at(env, var, coords)?))
+            }
+        }
+    }
+}
+
+/// Bounds of elements `flats` of `var`, hoisting plate-independent bound expressions out of
+/// the per-element loop so vectorized bounds resolve in `O(N)` instead of `O(N²)`.
+pub(crate) fn element_bounds_many(
+    env: &mut EffectEnv<'_>,
+    var: &VarDecl,
+    flats: impl IntoIterator<Item = usize>,
+) -> Result<Vec<(f64, f64)>, Outcome> {
+    let shape = var_shape(&var.ty.dims, env.dim_sizes());
+    let strides = compute_strides(&shape);
+    let prepared = PreparedSupportBounds::prepare(env, &var.ty.support)?;
+    let mut out = Vec::new();
+    for flat in flats {
+        let coords = unflatten(flat, &strides, &shape);
+        out.push(prepared.eval_at(env, var, &coords)?);
+    }
+    Ok(out)
+}
+
 /// Bounds of element `flat` of `var`: `x[m]: interval(lo[m], hi[m])` has its own for every `m`.
+#[cfg(test)]
 pub(crate) fn element_bounds(
     env: &mut EffectEnv<'_>,
     var: &VarDecl,
@@ -249,31 +367,8 @@ pub(crate) fn element_bounds(
 ) -> Result<(f64, f64), Outcome> {
     let shape = var_shape(&var.ty.dims, env.dim_sizes());
     let coords = unflatten(flat, &compute_strides(&shape), &shape);
-    let outer = std::mem::take(env.plate_indices_mut());
-    for (&dim, coord) in var.ty.dims.iter().zip(coords) {
-        // Plates come before the axes of the type itself.
-        env.plate_indices_mut().entry(dim).or_insert(coord);
-    }
-    let mut bound = |expr: ExprId| {
-        let value = env.eval_expr(expr)?.to_scalar(var.span)?;
-        let value = value.as_f64(var.span)?;
-        if value.is_nan() {
-            return Err(Outcome::Fault {
-                site: var.span,
-                kind: FaultKind::NaN,
-                message: format!("a bound of `{}` is NaN", var.name),
-            });
-        }
-        Ok(value)
-    };
-    let bounds = match var.ty.support {
-        Support::Lower(lo) => bound(lo).map(|lo| (lo, f64::INFINITY)),
-        Support::Upper(hi) => bound(hi).map(|hi| (f64::NEG_INFINITY, hi)),
-        Support::Interval(lo, hi) => bound(lo).and_then(|lo| Ok((lo, bound(hi)?))),
-        _ => Ok((f64::NEG_INFINITY, f64::INFINITY)),
-    };
-    *env.plate_indices_mut() = outer;
-    bounds
+    let prepared = PreparedSupportBounds::prepare(env, &var.ty.support)?;
+    prepared.eval_at(env, var, &coords)
 }
 
 /// Checks a whole variable against its declared support.
@@ -302,29 +397,48 @@ pub(crate) fn check_support(
     }
     let bounds = var.ty.support.bound_exprs();
     if !bounds.is_empty() {
-        let per_element = any_reachable(env.model(), &bounds, |k| {
-            matches!(
-                k,
-                ExprKind::Atom {
-                    atom: Atom::PlateIndex(_),
-                    ..
-                }
-            )
-        });
-        let mut limits = element_bounds(env, var, 0)?;
+        let shape = var_shape(&var.ty.dims, env.dim_sizes());
+        let strides = compute_strides(&shape);
+        let prepared = PreparedSupportBounds::prepare(env, &var.ty.support)?;
         for (flat, &v) in values.iter().enumerate() {
-            if per_element && flat > 0 {
-                limits = element_bounds(env, var, flat)?;
-            }
-            if v <= limits.0 || v >= limits.1 {
+            let coords = unflatten(flat, &strides, &shape);
+            let limits = prepared.eval_at(env, var, &coords)?;
+            if limits.0 >= limits.1 || v <= limits.0 || v >= limits.1 {
                 return Err(Outcome::OutsideSupport);
             }
         }
         return Ok(());
     }
 
+    if let Support::CholCov(r, c) = var.ty.support {
+        let m = env.dim_sizes()[&r];
+        let n = env.dim_sizes()[&c];
+        if m == 0 || n == 0 || n > m {
+            return Err(Outcome::OutsideSupport);
+        }
+        let near = |x: f64, y: f64| (x - y).abs() <= CONSTRAINT_TOL;
+        let ok = values.chunks_exact(m * n).all(|mat| {
+            (0..m).all(|i| {
+                (0..n).all(|j| {
+                    let v = mat[i * n + j];
+                    match i.cmp(&j) {
+                        std::cmp::Ordering::Less => near(v, 0.0),
+                        std::cmp::Ordering::Equal => v > 0.0,
+                        std::cmp::Ordering::Greater => true,
+                    }
+                })
+            })
+        });
+        return if ok {
+            Ok(())
+        } else {
+            Err(Outcome::OutsideSupport)
+        };
+    }
+
     let (dim, axes) = match var.ty.support {
         Support::Ordered(d)
+        | Support::PositiveOrdered(d)
         | Support::Simplex(d)
         | Support::ZeroSum(d)
         | Support::UnitVector(d) => (d, 1),
@@ -333,6 +447,9 @@ pub(crate) fn check_support(
         _ => return Ok(()),
     };
     let k = env.dim_sizes()[&dim];
+    if k == 0 {
+        return Err(Outcome::OutsideSupport);
+    }
     let mut events = values.chunks(k.pow(axes));
     if events.all(|event| is_inside(&var.ty.support, k, event)) {
         Ok(())
@@ -347,6 +464,9 @@ fn is_inside(support: &Support, k: usize, x: &[f64]) -> bool {
     let sum_of_squares = |x: &[f64]| x.iter().map(|v| v * v).sum::<f64>();
     match support {
         Support::Ordered(_) => x.windows(2).all(|w| w[0] < w[1]),
+        Support::PositiveOrdered(_) => {
+            x.first().is_some_and(|&v| v > 0.0) && x.windows(2).all(|w| w[0] < w[1])
+        }
         Support::Simplex(_) => x.iter().all(|&v| v > 0.0) && near(x.iter().sum(), 1.0),
         Support::ZeroSum(_) => near(x.iter().sum(), 0.0),
         Support::UnitVector(_) => near(sum_of_squares(x), 1.0),
@@ -365,11 +485,190 @@ fn is_inside(support: &Support, k: usize, x: &[f64]) -> bool {
             x.iter()
                 .all(|v| (0.0..states).contains(v) && v.fract() == 0.0)
         }
-        Support::Real | Support::Lower(_) | Support::Upper(_) | Support::Interval(..) => true,
+        Support::CholCov(_, _)
+        | Support::Real
+        | Support::Lower(_)
+        | Support::Upper(_)
+        | Support::Interval(..) => true,
     }
 }
 
 /// Number of elements of `var`.
 pub(crate) fn var_len(env: &EffectEnv<'_>, var: &VarDecl) -> usize {
     shape_len(&var_shape(&var.ty.dims, env.dim_sizes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numenomics_model::{DimKind, Size, SourceSpan, Stage, Ty, VarId, VarKind};
+    use numenomics_ref::tensor::{Scalar, Tensor};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn element_bounds_and_check_support_preserve_asymmetric_repeated_dim_entries() {
+        let mut m = Model::new("asym_target", None, SourceSpan::SYNTHETIC);
+        let k = m.add_dim(
+            "K",
+            Size::Dynamic("K".into()),
+            DimKind::Set,
+            SourceSpan::SYNTHETIC,
+        );
+        let lo_var = m.add_var(
+            "lo",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![k, k],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            SourceSpan::SYNTHETIC,
+        );
+        let hi_var = m.add_var(
+            "hi",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![k, k],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            SourceSpan::SYNTHETIC,
+        );
+        let lo_expr = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(lo_var),
+                dims: vec![k, k],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let hi_expr = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(hi_var),
+                dims: vec![k, k],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let x_id = m.add_var(
+            "x",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![k, k],
+                support: Support::Interval(lo_expr, hi_expr),
+                stage: Stage::Param,
+            },
+            None,
+            SourceSpan::SYNTHETIC,
+        );
+        let x_decl = m.var(x_id).expect("x decl").clone();
+        let mut dim_sizes = BTreeMap::new();
+        dim_sizes.insert(k, 2);
+        let mut vars: BTreeMap<VarId, Tensor> = BTreeMap::new();
+        vars.insert(
+            lo_var,
+            Tensor {
+                dims: vec![k, k],
+                shape: vec![2, 2],
+                data: [1.0, 2.0, 3.0, 4.0].into_iter().map(Scalar::Real).collect(),
+            },
+        );
+        vars.insert(
+            hi_var,
+            Tensor {
+                dims: vec![k, k],
+                shape: vec![2, 2],
+                data: [5.0, 8.0, 9.0, 14.0]
+                    .into_iter()
+                    .map(Scalar::Real)
+                    .collect(),
+            },
+        );
+        let mut env = EffectEnv::new(&m, dim_sizes, vars);
+
+        let expected = [(1.0, 5.0), (2.0, 8.0), (3.0, 9.0), (4.0, 14.0)];
+        for (flat, &exp) in expected.iter().enumerate() {
+            let got = element_bounds(&mut env, &x_decl, flat).expect("element_bounds");
+            assert_eq!(got, exp, "flat={flat} bound mismatch");
+        }
+        assert!(check_support(&mut env, &x_decl, &[2.0, 3.0, 4.0, 5.0]).is_ok());
+        // x[0, 1] = 1.5 violates lo[0, 1] = 2.0 (would falsely pass if lo[0, 0] = 1.0 were used)
+        assert_eq!(
+            check_support(&mut env, &x_decl, &[2.0, 1.5, 4.0, 5.0]),
+            Err(Outcome::OutsideSupport)
+        );
+    }
+
+    #[test]
+    fn check_support_and_element_bounds_many_hoist_large_vector_bounds() {
+        let mut m = Model::new("hoist_target", None, SourceSpan::SYNTHETIC);
+        let n_dim = m.add_dim(
+            "N",
+            Size::Dynamic("N".into()),
+            DimKind::Set,
+            SourceSpan::SYNTHETIC,
+        );
+        let lo_var = m.add_var(
+            "lo",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![n_dim],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            SourceSpan::SYNTHETIC,
+        );
+        let lo_expr = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(lo_var),
+                dims: vec![n_dim],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let x_id = m.add_var(
+            "x",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![n_dim],
+                support: Support::Lower(lo_expr),
+                stage: Stage::Param,
+            },
+            None,
+            SourceSpan::SYNTHETIC,
+        );
+        let x_decl = m.var(x_id).expect("x decl").clone();
+        let n = 2000usize;
+        let mut dim_sizes = BTreeMap::new();
+        dim_sizes.insert(n_dim, n);
+        #[allow(clippy::cast_precision_loss)]
+        let lo_vals: Vec<f64> = (0..n).map(|i| (i as f64) * 0.5).collect();
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            lo_var,
+            Tensor {
+                dims: vec![n_dim],
+                shape: vec![n],
+                data: lo_vals.iter().copied().map(Scalar::Real).collect(),
+            },
+        );
+        let mut env = EffectEnv::new(&m, dim_sizes, vars);
+
+        let ok_vals: Vec<f64> = lo_vals.iter().map(|&v| v + 1.0).collect();
+        assert!(check_support(&mut env, &x_decl, &ok_vals).is_ok());
+        let bounds = element_bounds_many(&mut env, &x_decl, [0, 999, 1999]).expect("many bounds");
+        assert_eq!(
+            bounds,
+            vec![
+                (0.0, f64::INFINITY),
+                (499.5, f64::INFINITY),
+                (999.5, f64::INFINITY)
+            ]
+        );
+    }
 }

@@ -7,7 +7,7 @@ use crate::effects::{
     EffectEnv, MAX_PRIOR_ATTEMPTS, observed_multinomial_total, outcome_to_string, root_var_id,
     sample_modified, sample_modified_checked, shape_len, try_eval_deterministics, var_shape,
 };
-use crate::target::{Target, check_prior_event, element_bounds, is_exchangeable};
+use crate::target::{Target, check_prior_event, element_bounds_many, is_exchangeable};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::stats::quantile_sorted;
 use numenomics_model::{
@@ -158,9 +158,29 @@ pub struct NumFit {
     /// Whether spectral SPD regularization was required on `-H(q*)` in Laplace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hessian_regularized: Option<bool>,
+    /// Per-column hierarchical group label dictionaries captured when fitting from tabular data
+    /// (`label = group_encodings[col][id]` for 0-based `.num` ID `id`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_encodings: BTreeMap<String, Vec<String>>,
+    /// Per-codomain-dimension unified hierarchical group label dictionaries captured during
+    /// tabular fitting (`label = dim_encodings[Dim][id]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dim_encodings: BTreeMap<String, Vec<String>>,
 }
 
 impl NumFit {
+    /// Attaches hierarchical group-encoding dictionaries captured during tabular fitting so
+    /// saved `.numfit` artifacts can be reloaded for out-of-sample tabular `predict`.
+    #[must_use]
+    pub fn with_tabular_encodings(
+        mut self,
+        group_encodings: BTreeMap<String, Vec<String>>,
+        dim_encodings: BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        self.group_encodings = group_encodings;
+        self.dim_encodings = dim_encodings;
+        self
+    }
     /// Attaches engine/mode metadata and fast-mode diagnostics from [`EngineMeta`].
     #[must_use]
     pub fn with_engine_meta(mut self, meta: &EngineMeta) -> Self {
@@ -293,6 +313,8 @@ impl NumFit {
             converged: None,
             hessian_method: None,
             hessian_regularized: None,
+            group_encodings: BTreeMap::new(),
+            dim_encodings: BTreeMap::new(),
         };
         fit.refresh_summary_moments();
         Ok(fit)
@@ -587,6 +609,7 @@ impl PredictData {
     ///
     /// # Errors
     /// Returns an error string if `val` is not an object or any field has an invalid type.
+    #[allow(clippy::too_many_lines)]
     pub fn from_json_value(val: &Value, model: &Model) -> Result<Self, String> {
         let obj = val
             .as_object()
@@ -637,6 +660,7 @@ impl PredictData {
                     v,
                     &format!("reals.{k}"),
                     false,
+                    false,
                     &mut effective_dims,
                 )?;
             }
@@ -646,12 +670,16 @@ impl PredictData {
                 .as_object()
                 .ok_or_else(|| "JSON field `ints` must be an object".to_owned())?;
             for (k, v) in ints_obj {
+                let is_bool = model
+                    .var_by_name(k)
+                    .is_some_and(|var| matches!(var.ty.dtype, Dtype::Bool));
                 out.insert_json_array(
                     model,
                     k,
                     v,
                     &format!("ints.{k}"),
                     true,
+                    is_bool,
                     &mut effective_dims,
                 )?;
             }
@@ -663,6 +691,10 @@ impl PredictData {
             {
                 continue;
             }
+            let is_bool = model
+                .var_by_name(key)
+                .is_some_and(|v| matches!(v.ty.dtype, Dtype::Bool));
+            let is_int_like = is_int_like_var(model, key);
             match item {
                 Value::Array(_) => {
                     out.insert_json_array(
@@ -670,7 +702,8 @@ impl PredictData {
                         key,
                         item,
                         key,
-                        is_int_like_var(model, key),
+                        is_int_like,
+                        is_bool,
                         &mut effective_dims,
                     )?;
                 }
@@ -678,7 +711,12 @@ impl PredictData {
                     if is_dynamic_dim_name(model, key) && model.var_by_name(key).is_none() {
                         continue;
                     }
-                    if is_int_like_var(model, key) {
+                    if is_bool {
+                        let v = item.as_i64().filter(|&x| x == 0 || x == 1).ok_or_else(|| {
+                            format!("expected boolean (true/false/0/1) for `{key}`, got {item}")
+                        })?;
+                        out.ints.insert(key.clone(), vec![v]);
+                    } else if is_int_like {
                         let v = item
                             .as_i64()
                             .ok_or_else(|| format!("expected integer for `{key}`, got {item}"))?;
@@ -686,6 +724,9 @@ impl PredictData {
                     } else {
                         out.reals.insert(key.clone(), vec![json_as_f64(item, key)?]);
                     }
+                }
+                Value::Bool(b) if is_bool => {
+                    out.ints.insert(key.clone(), vec![i64::from(*b)]);
                 }
                 other => {
                     return Err(format!(
@@ -698,6 +739,7 @@ impl PredictData {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_json_array(
         &mut self,
         model: &Model,
@@ -705,9 +747,15 @@ impl PredictData {
         val: &Value,
         ctx: &str,
         is_int: bool,
+        is_bool: bool,
         effective_dims: &mut BTreeMap<String, usize>,
     ) -> Result<(), String> {
-        let shape = if is_int {
+        let shape = if is_bool {
+            let (vals, shape) = parse_json_tensor_bool_or_i64(val, ctx)?;
+            validate_json_tensor_shape(model, key, &shape, effective_dims)?;
+            self.ints.insert(key.to_owned(), vals);
+            shape
+        } else if is_int {
             let (vals, shape) = parse_json_tensor_i64(val, ctx)?;
             validate_json_tensor_shape(model, key, &shape, effective_dims)?;
             self.ints.insert(key.to_owned(), vals);
@@ -1104,9 +1152,7 @@ pub fn predict_with_kind(
                 for &aid in args {
                     arg_tensors.push(env.eval_expr(aid).map_err(outcome_to_string)?);
                 }
-                let bounds = (indices.iter())
-                    .map(|&i| element_bounds(&mut env, var, i))
-                    .collect::<Result<Vec<_>, _>>()
+                let bounds = element_bounds_many(&mut env, var, indices.iter().copied())
                     .map_err(outcome_to_string)?;
                 let shape = target.event_shape();
                 let untruncated = factor
@@ -1143,9 +1189,15 @@ pub fn predict_with_kind(
                     }
                     let in_bounds =
                         (draw.iter().zip(&bounds)).all(|(v, (lo, hi))| lo < v && v < hi);
-                    // One draw of a whole `ordered` vector, as from `mv_normal`.
-                    let in_order = !matches!(var.ty.support, Support::Ordered(_))
-                        || draw.windows(2).all(|w| w[0] < w[1]);
+                    // One draw of a whole `ordered` / `positive_ordered` vector, as from `mv_normal`.
+                    let in_order = match var.ty.support {
+                        Support::Ordered(_) => draw.windows(2).all(|w| w[0] < w[1]),
+                        Support::PositiveOrdered(_) => {
+                            draw.first().is_some_and(|&v| v > 0.0)
+                                && draw.windows(2).all(|w| w[0] < w[1])
+                        }
+                        _ => true,
+                    };
                     if in_bounds && in_order {
                         sampled = Some(draw);
                         break;
@@ -1167,7 +1219,7 @@ pub fn predict_with_kind(
             }
             env.plate_indices_mut().clear();
             if let Some(mut buf) = latent_bufs.remove(&vid) {
-                if let Support::Ordered(dim) = var.ty.support {
+                if let Support::Ordered(dim) | Support::PositiveOrdered(dim) = var.ty.support {
                     let sortable = is_exchangeable(&model, factor, dim);
                     order_new_rows(&mut buf, &fitted, dim_sizes[&dim], sortable)
                         .map_err(|e| format!("cannot draw new levels of `{}`: {e}", var.name))?;

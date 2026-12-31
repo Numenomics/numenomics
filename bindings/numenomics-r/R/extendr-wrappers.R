@@ -113,3 +113,11 @@ numenomics_ppl_loo_compare <- function(named_loos_json) {
 numenomics_ppl_priorsense <- function(fit_json, data_json, alpha) {
   .Call(wrap__numenomics_ppl_priorsense, fit_json, data_json, alpha)
 }
+
+numenomics_ppl_bind_tabular <- function(tabular_json, source, model, column_map_json) {
+  .Call(wrap__numenomics_ppl_bind_tabular, tabular_json, source, model, column_map_json)
+}
+
+numenomics_ppl_bind_tabular_predict <- function(fit_json, tabular_json, column_map_json, known_encodings_json) {
+  .Call(wrap__numenomics_ppl_bind_tabular_predict, fit_json, tabular_json, column_map_json, known_encodings_json)
+}

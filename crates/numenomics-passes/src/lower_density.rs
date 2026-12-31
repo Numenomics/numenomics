@@ -12,6 +12,7 @@ use crate::logquad_multi_obs::MultiObsBlockDiagElimination;
 use crate::non_center::NonCenterRewrite;
 use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use crate::runtime::BoundData;
+use crate::runtime::bijectors::{UNIT_VECTOR_MIN_NORM_SQ, chol_cov_packed_len, decode_flat_coords};
 use numenomics_cert::{ConjugateFamily, ConjugateObsAccess, DynamicBlockTermAccess, ObsIndexSpec};
 use numenomics_core::dense::{matrix_inverse_row_major, qr_thin_row_major};
 use numenomics_core::special::{HALF_LN_2PI, LN_PI, lgamma};
@@ -27,7 +28,7 @@ use numenomics_model::{
     MATRIX_INVERSE_KERNEL, MapOp, Model, ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS,
     ODE_RK45_DEFAULT_RTOL, ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR,
     QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL, ScanOutput, Support,
-    VEC_LIKE_KERNEL, VarDecl, VarId, VarKind,
+    VEC_LIKE_KERNEL, VarDecl, VarId, VarKind, expr_uses_plate_index, project_broadcast_flat_index,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_1_SQRT_2, LN_2, PI};
@@ -1142,43 +1143,89 @@ fn unconstrained_len_for_var(
             BijectorKind::Identity
             | BijectorKind::LowerExp { .. }
             | BijectorKind::UpperNegExp { .. }
-            | BijectorKind::IntervalLogit { .. }
-            | BijectorKind::OrderedExp { .. },
+            | BijectorKind::IntervalLogit { .. },
         ) => Ok(c_len),
-        Some(BijectorKind::Simplex { dim }) => {
+        Some(
+            BijectorKind::OrderedExp { dim }
+            | BijectorKind::PositiveOrdered { dim }
+            | BijectorKind::UnitVector { dim },
+        ) => {
             let k = dim_sizes[dim];
-            if k == 0 || c_len == 0 || !c_len.is_multiple_of(k) {
+            if k == 0 || c_len == 0 || !c_len.is_multiple_of(k) || v.ty.dims.last() != Some(dim) {
                 return Err(format!(
-                    "Simplex `{}` invalid len {c_len} for dim {k}",
+                    "{bij:?} `{}` invalid len {c_len} for trailing dim {k}",
+                    v.name
+                ));
+            }
+            Ok(c_len)
+        }
+        Some(BijectorKind::Simplex { dim } | BijectorKind::ZeroSum { dim }) => {
+            let k = dim_sizes[dim];
+            if k == 0 || c_len == 0 || !c_len.is_multiple_of(k) || v.ty.dims.last() != Some(dim) {
+                return Err(format!(
+                    "{bij:?} `{}` invalid len {c_len} for trailing dim {k}",
                     v.name
                 ));
             }
             Ok((c_len / k) * k.saturating_sub(1))
         }
-        Some(BijectorKind::ZeroSum { dim }) => {
-            let k = dim_sizes[dim];
-            if k == 0 || c_len != k {
-                return Err(format!(
-                    "ZeroSum `{}` invalid len {c_len} for dim {k}",
-                    v.name
-                ));
-            }
-            Ok(k.saturating_sub(1))
-        }
         Some(BijectorKind::CholCorr { dim }) => {
             let k = dim_sizes[dim];
-            if k == 0 || c_len != k * k {
+            let mat_len = k * k;
+            let n = v.ty.dims.len();
+            if k == 0
+                || c_len == 0
+                || !c_len.is_multiple_of(mat_len)
+                || n < 2
+                || v.ty.dims[n - 2] != *dim
+                || v.ty.dims[n - 1] != *dim
+            {
                 return Err(format!(
-                    "CholCorr `{}` invalid len {c_len} for dim {k}",
+                    "CholCorr `{}` invalid len {c_len} for trailing {k}x{k}",
                     v.name
                 ));
             }
-            Ok(k * k.saturating_sub(1) / 2)
+            Ok((c_len / mat_len) * (k * k.saturating_sub(1) / 2))
         }
-        Some(other) => Err(format!(
-            "unsupported Pass 6 bijector {other:?} on `{}`",
-            v.name
-        )),
+        Some(BijectorKind::SpdChol { rows, cols }) => {
+            let m = dim_sizes[rows];
+            let k = dim_sizes[cols];
+            let mat_len = m * k;
+            let n = v.ty.dims.len();
+            if m == 0
+                || k == 0
+                || k > m
+                || c_len == 0
+                || !c_len.is_multiple_of(mat_len)
+                || n < 2
+                || v.ty.dims[n - 2] != *rows
+                || v.ty.dims[n - 1] != *cols
+            {
+                return Err(format!(
+                    "SpdChol `{}` requires rows >= cols >= 1 and trailing [{m}, {k}], got len {c_len}",
+                    v.name
+                ));
+            }
+            Ok((c_len / mat_len) * chol_cov_packed_len(m, k))
+        }
+        Some(BijectorKind::Spd { dim }) => {
+            let k = dim_sizes[dim];
+            let mat_len = k * k;
+            let n = v.ty.dims.len();
+            if k == 0
+                || c_len == 0
+                || !c_len.is_multiple_of(mat_len)
+                || n < 2
+                || v.ty.dims[n - 2] != *dim
+                || v.ty.dims[n - 1] != *dim
+            {
+                return Err(format!(
+                    "Spd `{}` invalid len {c_len} for trailing {k}x{k}",
+                    v.name
+                ));
+            }
+            Ok((c_len / mat_len) * (k * (k + 1) / 2))
+        }
     }
 }
 
@@ -1775,11 +1822,10 @@ impl<'a> LowerCtx<'a> {
                 .map(Expr::slot)
                 .collect(),
             Some(BijectorKind::LowerExp { lower }) => {
-                let lo_t = self.lower_expr(*lower)?;
+                let lo_elems = self.lower_bound_for_var(*lower, &lv.dims, &lv.shape, lv.c_len)?;
                 let mut out = Vec::with_capacity(lv.c_len);
-                for k in 0..lv.c_len {
+                for (k, lo) in lo_elems.into_iter().enumerate() {
                     let u = Expr::slot(lv.u_offset + k);
-                    let lo = bcast_elem(&lo_t, k)?;
                     let x = self.builder.bind(&(lo + u.clone().exp()))?;
                     out.push(x);
                     jac_terms.push(u);
@@ -1787,11 +1833,10 @@ impl<'a> LowerCtx<'a> {
                 out
             }
             Some(BijectorKind::UpperNegExp { upper }) => {
-                let hi_t = self.lower_expr(*upper)?;
+                let hi_elems = self.lower_bound_for_var(*upper, &lv.dims, &lv.shape, lv.c_len)?;
                 let mut out = Vec::with_capacity(lv.c_len);
-                for k in 0..lv.c_len {
+                for (k, hi) in hi_elems.into_iter().enumerate() {
                     let u = Expr::slot(lv.u_offset + k);
-                    let hi = bcast_elem(&hi_t, k)?;
                     let x = self.builder.bind(&(hi - u.clone().exp()))?;
                     out.push(x);
                     jac_terms.push(u);
@@ -1799,17 +1844,17 @@ impl<'a> LowerCtx<'a> {
                 out
             }
             Some(BijectorKind::IntervalLogit { lower, upper }) => {
-                let lo_t = self.lower_expr(*lower)?;
+                let lo_elems = self.lower_bound_for_var(*lower, &lv.dims, &lv.shape, lv.c_len)?;
                 // Special stability check: when `upper` is `1 - alpha` where `alpha` is a
                 // `unit` IntervalLogit(0, 1) variable with slot `u_a`, compute `1 - alpha`
                 // directly as `sigmoid(-u_a)` to avoid cancellation at large positive `u_a`.
-                let hi_t = self
-                    .try_lower_one_minus_unit(*upper)?
-                    .unwrap_or(self.lower_expr(*upper)?);
-                let is_pure_unit = lo_t.is_scalar()
-                    && hi_t.is_scalar()
-                    && lo_t.data[0].as_const() == Some(0.0)
-                    && hi_t.data[0].as_const() == Some(1.0);
+                let hi_elems = if let Some(hi_t) = self.try_lower_one_minus_unit(*upper)? {
+                    project_sym_tensor_elems(&hi_t, &lv.dims, &lv.shape, lv.c_len)?
+                } else {
+                    self.lower_bound_for_var(*upper, &lv.dims, &lv.shape, lv.c_len)?
+                };
+                let is_pure_unit = lo_elems.iter().all(|e| e.as_const() == Some(0.0))
+                    && hi_elems.iter().all(|e| e.as_const() == Some(1.0));
                 if is_pure_unit {
                     let u_data: Vec<Expr> = (lv.u_offset..lv.u_offset + lv.c_len)
                         .map(Expr::slot)
@@ -1820,22 +1865,28 @@ impl<'a> LowerCtx<'a> {
                     );
                 }
                 let mut out = Vec::with_capacity(lv.c_len);
-                for k in 0..lv.c_len {
+                for (k, (lo, hi)) in lo_elems.into_iter().zip(hi_elems).enumerate() {
                     let u = Expr::slot(lv.u_offset + k);
-                    let lo = bcast_elem(&lo_t, k)?;
-                    let hi = bcast_elem(&hi_t, k)?;
                     let sig = self.builder.bind(&u.clone().sigmoid())?;
                     let x = if is_pure_unit {
                         sig
                     } else {
                         let w = self.builder.bind(&(hi - lo.clone()))?;
-                        let x_val = self.builder.bind(&(lo + w.clone() * sig))?;
-                        jac_terms.push(w.ln());
-                        x_val
+                        if let Some(c) = w.as_const() {
+                            if c <= 0.0 || !c.is_finite() {
+                                jac_terms.push(Expr::c(f64::NEG_INFINITY));
+                            } else {
+                                jac_terms.push(w.clone().ln());
+                            }
+                        } else {
+                            jac_terms.push(w.clone().apply(UnOp::AssertPosFinite) + w.clone().ln());
+                        }
+                        self.builder.bind(&(lo + w * sig))?
                     };
-                    // log(sigmoid(u) * sigmoid(-u)) = -softplus(-u) - softplus(u)
+                    // Exact overflow-safe branch-wise log-sigmoid (`vecIntervalLogitJac_log_abs_det`):
+                    // `log(sigmoid(u) * (1 - sigmoid(u))) = logSigmoid(u) + logSigmoid(-u)`.
                     let neg_u = -u.clone();
-                    jac_terms.push(-(neg_u.softplus()) - u.softplus());
+                    jac_terms.push(u.log_sigmoid() + neg_u.log_sigmoid());
                     out.push(x);
                 }
                 out
@@ -1874,6 +1925,34 @@ impl<'a> LowerCtx<'a> {
                 }
                 out
             }
+            Some(BijectorKind::PositiveOrdered { dim }) => {
+                let k_dim = self.dim_sizes[dim];
+                if k_dim == 0 || !lv.c_len.is_multiple_of(k_dim) {
+                    return Err(format!("PositiveOrdered `{}` shape mismatch", v.name));
+                }
+                let rows = lv.c_len / k_dim;
+                let mut out = Vec::with_capacity(lv.c_len);
+                for r in 0..rows {
+                    let base = lv.u_offset + r * k_dim;
+                    let mut acc = Expr::c(0.0);
+                    for j in 0..k_dim {
+                        let u = Expr::slot(base + j);
+                        let step = self.builder.bind(&u.clone().exp())?;
+                        if j == 0 {
+                            acc = step;
+                            jac_terms.push(acc.clone().apply(UnOp::AssertPosFinite));
+                        } else {
+                            let next = self.builder.bind(&(acc.clone() + step))?;
+                            let gap = self.builder.bind(&(next.clone() - acc))?;
+                            jac_terms.push(gap.apply(UnOp::AssertPosFinite));
+                            acc = next;
+                        }
+                        out.push(acc.clone());
+                        jac_terms.push(u);
+                    }
+                }
+                out
+            }
             Some(BijectorKind::Simplex { dim }) => {
                 let k_dim = self.dim_sizes[dim];
                 let rows = lv.c_len / k_dim;
@@ -1895,7 +1974,7 @@ impl<'a> LowerCtx<'a> {
                         if j > 0 {
                             jac_terms.push(rem.clone().ln());
                         }
-                        jac_terms.push(-(-logit.clone()).softplus() - logit.softplus());
+                        jac_terms.push(logit.clone().log_sigmoid() + (-logit).log_sigmoid());
                         rem = self.builder.bind(&(rem * omz))?;
                     }
                     out.push(rem);
@@ -1904,58 +1983,207 @@ impl<'a> LowerCtx<'a> {
             }
             Some(BijectorKind::ZeroSum { dim }) => {
                 let k_dim = self.dim_sizes[dim];
-                let u_len = k_dim.saturating_sub(1);
-                // Orthonormal Helmert matrix (matching runtime.rs zero_sum_forward), log|J| = 0.
-                let mut out = vec![Expr::c(0.0); k_dim];
-                for j in 0..u_len {
-                    #[allow(clippy::cast_precision_loss)]
-                    let jf = (j + 1) as f64;
-                    let u = Expr::slot(lv.u_offset + j);
-                    let pos = 1.0 / (jf * (jf + 1.0)).sqrt();
-                    let neg = -jf * pos;
-                    for slot in out.iter_mut().take(j + 1) {
-                        *slot = slot.clone() + Expr::c(pos) * u.clone();
+                let rows = lv.c_len / k_dim;
+                let u_row = k_dim.saturating_sub(1);
+                // Plated orthonormal Helmert matrix (`platedZeroSumFwd` in `BijectorsV010.lean`),
+                // exact isometry with `log|det J| = 0`.
+                let mut out = Vec::with_capacity(lv.c_len);
+                for r in 0..rows {
+                    let u_base = lv.u_offset + r * u_row;
+                    let mut row_out = vec![Expr::c(0.0); k_dim];
+                    for j in 0..u_row {
+                        #[allow(clippy::cast_precision_loss)]
+                        let jf = (j + 1) as f64;
+                        let u = Expr::slot(u_base + j);
+                        let pos = 1.0 / (jf * (jf + 1.0)).sqrt();
+                        let neg = -jf * pos;
+                        for slot in row_out.iter_mut().take(j + 1) {
+                            *slot = slot.clone() + Expr::c(pos) * u.clone();
+                        }
+                        row_out[j + 1] = row_out[j + 1].clone() + Expr::c(neg) * u;
                     }
-                    out[j + 1] = out[j + 1].clone() + Expr::c(neg) * u;
-                }
-                for e in &mut out {
-                    *e = self.builder.bind(e)?;
+                    for e in row_out {
+                        out.push(self.builder.bind(&e)?);
+                    }
                 }
                 out
             }
             Some(BijectorKind::CholCorr { dim }) => {
                 let n = self.dim_sizes[dim];
-                let mut mat = vec![Expr::c(0.0); n * n];
+                let count = lv.c_len / (n * n);
+                let mut out = Vec::with_capacity(lv.c_len);
                 let mut u_idx = lv.u_offset;
-                for i in 0..n {
-                    let mut half_log_scale = Expr::c(0.0);
-                    for j in 0..i {
-                        let u = Expr::slot(u_idx);
-                        u_idx += 1;
-                        let two_u = Expr::c(2.0) * u;
-                        let z = self
-                            .builder
-                            .bind(&(Expr::c(2.0) * two_u.clone().sigmoid() - Expr::c(1.0)))?;
-                        let half_l = self.builder.bind(
-                            &(Expr::c(LN_2) + Expr::c(0.5) * two_u.clone() - two_u.softplus()),
-                        )?;
-                        let entry = self.builder.bind(&(z * half_log_scale.clone().exp()))?;
-                        mat[i * n + j] = entry;
-                        jac_terms.push(Expr::c(2.0) * half_l.clone());
-                        if j > 0 {
-                            jac_terms.push(half_log_scale.clone());
+                for _ in 0..count {
+                    let mut mat = vec![Expr::c(0.0); n * n];
+                    for i in 0..n {
+                        let mut half_log_scale = Expr::c(0.0);
+                        for j in 0..i {
+                            let u = Expr::slot(u_idx);
+                            u_idx += 1;
+                            let two_u = Expr::c(2.0) * u;
+                            let z = self
+                                .builder
+                                .bind(&(Expr::c(2.0) * two_u.clone().sigmoid() - Expr::c(1.0)))?;
+                            let half_l = self.builder.bind(
+                                &(Expr::c(LN_2) + Expr::c(0.5) * two_u.clone() - two_u.softplus()),
+                            )?;
+                            let entry = self.builder.bind(&(z * half_log_scale.clone().exp()))?;
+                            mat[i * n + j] = entry;
+                            jac_terms.push(Expr::c(2.0) * half_l.clone());
+                            if j > 0 {
+                                jac_terms.push(half_log_scale.clone());
+                            }
+                            half_log_scale = self.builder.bind(&(half_log_scale + half_l))?;
                         }
-                        half_log_scale = self.builder.bind(&(half_log_scale + half_l))?;
+                        mat[i * n + i] = self.builder.bind(&half_log_scale.exp())?;
                     }
-                    mat[i * n + i] = self.builder.bind(&half_log_scale.exp())?;
+                    out.extend(mat);
                 }
-                mat
+                out
             }
-            Some(other) => {
-                return Err(format!(
-                    "unsupported Pass 6 bijector {other:?} on `{}`",
-                    v.name
-                ));
+            Some(BijectorKind::SpdChol { rows, cols }) => {
+                let m = self.dim_sizes[rows];
+                let n = self.dim_sizes[cols];
+                let count = lv.c_len / (m * n);
+                let mut out = Vec::with_capacity(lv.c_len);
+                let mut u_idx = lv.u_offset;
+                for _ in 0..count {
+                    let mut mat = vec![Expr::c(0.0); m * n];
+                    for i in 0..m {
+                        let max_j = i.min(n - 1);
+                        for j in 0..=max_j {
+                            let u = Expr::slot(u_idx);
+                            u_idx += 1;
+                            if i == j {
+                                let diag = self.builder.bind(&u.clone().exp())?;
+                                jac_terms.push(diag.clone().apply(UnOp::AssertPosFinite));
+                                mat[i * n + j] = diag;
+                                jac_terms.push(u);
+                            } else {
+                                mat[i * n + j] = u;
+                            }
+                        }
+                    }
+                    out.extend(mat);
+                }
+                out
+            }
+            Some(BijectorKind::Spd { dim }) => {
+                let d = self.dim_sizes[dim];
+                let count = lv.c_len / (d * d);
+                let mut out = Vec::with_capacity(lv.c_len);
+                let mut u_idx = lv.u_offset;
+                for _ in 0..count {
+                    let mut l_mat = vec![Expr::c(0.0); d * d];
+                    for i in 0..d {
+                        for j in 0..=i {
+                            let u = Expr::slot(u_idx);
+                            u_idx += 1;
+                            if i == j {
+                                let diag = self.builder.bind(&u.clone().exp())?;
+                                jac_terms.push(diag.clone().apply(UnOp::AssertPosFinite));
+                                l_mat[i * d + j] = diag;
+                                #[allow(clippy::cast_precision_loss)]
+                                let weight = (d - i + 1) as f64;
+                                jac_terms.push(Expr::c(weight) * u);
+                            } else {
+                                l_mat[i * d + j] = u;
+                            }
+                        }
+                    }
+                    #[allow(clippy::cast_precision_loss)]
+                    jac_terms.push(Expr::c((d as f64) * LN_2));
+                    let mut sigma = vec![Expr::c(0.0); d * d];
+                    for i in 0..d {
+                        for j in 0..=i {
+                            if i == j {
+                                let diag_sq =
+                                    self.builder.bind(&l_mat[i * d + i].clone().square())?;
+                                let entry = if i == 0 {
+                                    diag_sq
+                                } else {
+                                    let off_sq = self.builder.bind(&sum_exprs(
+                                        (0..i).map(|k| l_mat[i * d + k].clone().square()).collect(),
+                                    ))?;
+                                    let sum = self.builder.bind(&(off_sq.clone() + diag_sq))?;
+                                    let resid = self.builder.bind(&(sum.clone() - off_sq))?;
+                                    jac_terms.push(resid.apply(UnOp::AssertPosFinite));
+                                    sum
+                                };
+                                jac_terms.push(entry.clone().apply(UnOp::AssertPosFinite));
+                                sigma[i * d + i] = entry;
+                            } else {
+                                let dot = sum_exprs(
+                                    (0..=j)
+                                        .map(|k| {
+                                            l_mat[i * d + k].clone() * l_mat[j * d + k].clone()
+                                        })
+                                        .collect(),
+                                );
+                                let entry = self.builder.bind(&dot)?;
+                                sigma[i * d + j] = entry.clone();
+                                sigma[j * d + i] = entry;
+                            }
+                        }
+                    }
+                    // Verify the rounded `Σ = L Lᵀ` itself is strictly positive definite via
+                    // Cholesky pivots; `AssertPosFinite` has zero derivative inside support, so
+                    // exact Bartlett + pullback AD gradients are preserved verbatim.
+                    let mut chol = vec![Expr::c(0.0); d * d];
+                    for i in 0..d {
+                        for j in 0..i {
+                            let num = if j == 0 {
+                                sigma[i * d + j].clone()
+                            } else {
+                                let dot = self.builder.bind(&sum_exprs(
+                                    (0..j)
+                                        .map(|k| chol[i * d + k].clone() * chol[j * d + k].clone())
+                                        .collect(),
+                                ))?;
+                                self.builder.bind(&(sigma[i * d + j].clone() - dot))?
+                            };
+                            chol[i * d + j] =
+                                self.builder.bind(&(num / chol[j * d + j].clone()))?;
+                        }
+                        let pivot = if i == 0 {
+                            sigma[0].clone()
+                        } else {
+                            let norm_sq = self.builder.bind(&sum_exprs(
+                                (0..i).map(|k| chol[i * d + k].clone().square()).collect(),
+                            ))?;
+                            self.builder.bind(&(sigma[i * d + i].clone() - norm_sq))?
+                        };
+                        jac_terms.push(pivot.clone().apply(UnOp::AssertPosFinite));
+                        if i + 1 < d {
+                            chol[i * d + i] = self.builder.bind(&pivot.sqrt())?;
+                        }
+                    }
+                    out.extend(sigma);
+                }
+                out
+            }
+            Some(BijectorKind::UnitVector { dim }) => {
+                let k_dim = self.dim_sizes[dim];
+                let rows = lv.c_len / k_dim;
+                let mut out = Vec::with_capacity(lv.c_len);
+                for r in 0..rows {
+                    let base = lv.u_offset + r * k_dim;
+                    let norm_sq = self.builder.bind(&sum_exprs(
+                        (0..k_dim).map(|j| Expr::slot(base + j).square()).collect(),
+                    ))?;
+                    let guard = (norm_sq.clone() - Expr::c(UNIT_VECTOR_MIN_NORM_SQ))
+                        .apply(UnOp::AssertPosFinite);
+                    let inv_norm = self.builder.bind(&norm_sq.clone().sqrt().recip())?;
+                    for j in 0..k_dim {
+                        let xj = self
+                            .builder
+                            .bind(&(Expr::slot(base + j) * inv_norm.clone()))?;
+                        out.push(xj);
+                    }
+                    // Radial Gaussian potential `-0.5 * ‖z‖₂²` (`unitVecRadialPotential`).
+                    jac_terms.push(guard + Expr::c(-0.5) * norm_sq);
+                }
+                out
             }
         };
 
@@ -1968,6 +2196,35 @@ impl<'a> LowerCtx<'a> {
             SymTensor::from_vec(lv.dims.clone(), lv.shape.clone(), data),
         );
         Ok(jac_terms)
+    }
+
+    /// Lowers a support bound expression for every element of a state variable, supporting
+    /// scalar bounds, vector/array bounds broadcast by `DimId`, and plate-indexed bounds
+    /// (`x[m]: interval(lo[m], hi[m])`).
+    fn lower_bound_for_var(
+        &mut self,
+        bound: ExprId,
+        var_dims: &[DimId],
+        var_shape: &[usize],
+        c_len: usize,
+    ) -> Result<Vec<Expr>, String> {
+        if !expr_uses_plate_index(&self.density.exprs, bound) {
+            let t = self.lower_expr(bound)?;
+            return project_sym_tensor_elems(&t, var_dims, var_shape, c_len);
+        }
+        let saved_plates = self.plate_indices.clone();
+        let mut out = Vec::with_capacity(c_len);
+        for flat in 0..c_len {
+            let coords = decode_flat_coords(flat, var_shape);
+            self.plate_indices = saved_plates.clone();
+            for (&dim, &coord) in var_dims.iter().zip(&coords) {
+                self.plate_indices.entry(dim).or_insert(coord);
+            }
+            let t = self.lower_expr(bound)?;
+            out.push(project_sym_tensor_elem(&t, var_dims, &coords)?);
+        }
+        self.plate_indices = saved_plates;
+        Ok(out)
     }
 
     /// Recognizes `1.0 - v` where `v` is a scalar `IntervalLogit(0, 1)` variable and returns
@@ -10930,6 +11187,35 @@ fn sum_exprs(mut exprs: Vec<Expr>) -> Expr {
         exprs = next;
     }
     exprs.pop().unwrap_or_else(|| Expr::c(0.0))
+}
+
+fn project_sym_tensor_elem(
+    t: &SymTensor,
+    var_dims: &[DimId],
+    var_coords: &[usize],
+) -> Result<Expr, String> {
+    if t.dims.is_empty() && t.data.len() == 1 {
+        return Ok(t.data[0].clone());
+    }
+    let flat = project_broadcast_flat_index(&t.dims, &t.shape, var_dims, var_coords)?;
+    t.data
+        .get(flat)
+        .cloned()
+        .ok_or_else(|| format!("support bound index {flat} out of bounds {}", t.data.len()))
+}
+
+fn project_sym_tensor_elems(
+    t: &SymTensor,
+    var_dims: &[DimId],
+    var_shape: &[usize],
+    c_len: usize,
+) -> Result<Vec<Expr>, String> {
+    let mut out = Vec::with_capacity(c_len);
+    for flat in 0..c_len {
+        let coords = decode_flat_coords(flat, var_shape);
+        out.push(project_sym_tensor_elem(t, var_dims, &coords)?);
+    }
+    Ok(out)
 }
 
 fn bcast_elem(t: &SymTensor, k: usize) -> Result<Expr, String> {

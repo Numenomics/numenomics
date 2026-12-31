@@ -883,9 +883,11 @@ impl SeqExprCloner<'_> {
                 Support::Interval(self.clone_expr(dst, lo)?, self.clone_expr(dst, hi)?)
             }
             Support::Ordered(d) => Support::Ordered(self.map_dim(d)),
+            Support::PositiveOrdered(d) => Support::PositiveOrdered(self.map_dim(d)),
             Support::Simplex(d) => Support::Simplex(self.map_dim(d)),
             Support::ZeroSum(d) => Support::ZeroSum(self.map_dim(d)),
             Support::CholCorr(d) => Support::CholCorr(self.map_dim(d)),
+            Support::CholCov(r, c) => Support::CholCov(self.map_dim(r), self.map_dim(c)),
             Support::Spd(d) => Support::Spd(self.map_dim(d)),
             Support::UnitVector(d) => Support::UnitVector(self.map_dim(d)),
             Support::Finite(d) => Support::Finite(self.map_dim(d)),
@@ -1361,26 +1363,29 @@ fn is_causal_seq_index(model: &Model, index: ExprId, seq_dim: DimId, allow_curre
 }
 
 fn support_uses_dim(support: &Support, dim: DimId) -> bool {
-    matches!(
-        *support,
+    match *support {
         Support::Ordered(d)
-            | Support::Simplex(d)
-            | Support::ZeroSum(d)
-            | Support::CholCorr(d)
-            | Support::Spd(d)
-            | Support::UnitVector(d)
-            | Support::Finite(d)
-            if d == dim
-    )
+        | Support::PositiveOrdered(d)
+        | Support::Simplex(d)
+        | Support::ZeroSum(d)
+        | Support::CholCorr(d)
+        | Support::Spd(d)
+        | Support::UnitVector(d)
+        | Support::Finite(d) => d == dim,
+        Support::CholCov(r, c) => r == dim || c == dim,
+        Support::Real | Support::Lower(_) | Support::Upper(_) | Support::Interval(_, _) => false,
+    }
 }
 
 fn remap_support_dim(support: &Support, old_dim: DimId, new_dim: DimId) -> Support {
     let map = |d: DimId| if d == old_dim { new_dim } else { d };
     match *support {
         Support::Ordered(d) => Support::Ordered(map(d)),
+        Support::PositiveOrdered(d) => Support::PositiveOrdered(map(d)),
         Support::Simplex(d) => Support::Simplex(map(d)),
         Support::ZeroSum(d) => Support::ZeroSum(map(d)),
         Support::CholCorr(d) => Support::CholCorr(map(d)),
+        Support::CholCov(r, c) => Support::CholCov(map(r), map(c)),
         Support::Spd(d) => Support::Spd(map(d)),
         Support::UnitVector(d) => Support::UnitVector(map(d)),
         Support::Finite(d) => Support::Finite(map(d)),

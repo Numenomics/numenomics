@@ -952,6 +952,11 @@ pub enum BijectorKind {
         /// Ordered axis dimension.
         dim: DimId,
     },
+    /// Cumulative exp transform for `PositiveOrdered(dim)`: `x_k = ∑_{j ≤ k} exp(z_j)`.
+    PositiveOrdered {
+        /// Positive-ordered axis dimension.
+        dim: DimId,
+    },
     /// Stick-breaking / isometric simplex bijection for `Simplex(dim)`.
     Simplex {
         /// Simplex axis dimension.
@@ -967,12 +972,19 @@ pub enum BijectorKind {
         /// Matrix dimension.
         dim: DimId,
     },
-    /// Lower-triangular log-diagonal Cholesky bijection for `Spd(dim)`.
+    /// Lower-triangular log-diagonal Cholesky bijection for `CholCov(rows, cols)` (`cols ≤ rows`).
     SpdChol {
-        /// Matrix dimension.
+        /// Row dimension `M`.
+        rows: DimId,
+        /// Column dimension `N` (`N ≤ M`).
+        cols: DimId,
+    },
+    /// Composite SPD covariance bijection `z ↦ L(z) L(z)ᵀ` with exact Bartlett Jacobian for `Spd(dim)`.
+    Spd {
+        /// Matrix dimension `D`.
         dim: DimId,
     },
-    /// Unit-sphere / radial-Gaussian bijection for `UnitVector(dim)`.
+    /// Unit-sphere / radial-Gaussian projection embedding for `UnitVector(dim)`.
     UnitVector {
         /// Vector dimension.
         dim: DimId,
@@ -990,8 +1002,10 @@ impl BijectorKind {
             Self::Simplex { dim } => (5, &[dim.0]),
             Self::ZeroSum { dim } => (6, &[dim.0]),
             Self::CholCorr { dim } => (7, &[dim.0]),
-            Self::SpdChol { dim } => (8, &[dim.0]),
+            Self::SpdChol { rows, cols } => (8, &[rows.0, cols.0]),
             Self::UnitVector { dim } => (9, &[dim.0]),
+            Self::PositiveOrdered { dim } => (10, &[dim.0]),
+            Self::Spd { dim } => (11, &[dim.0]),
         };
         enc.write_tag(tag);
         for &operand in operands {

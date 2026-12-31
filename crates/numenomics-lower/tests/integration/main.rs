@@ -20,5 +20,6 @@ mod rng_53_and_ppc;
 mod sampling_and_effects;
 mod sbc_certified_passes;
 mod seq_posterior_sbc;
+mod v010_t1_5_sampling;
 mod v010_t1_6_rng_and_emit;
 mod v080_rc_blockers;

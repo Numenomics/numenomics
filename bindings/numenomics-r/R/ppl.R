@@ -698,10 +698,32 @@ format_num <- function(x) {
   .num_run_cli(c("fmt", tf))
 }
 
+.num_attach_tabular_encodings <- function(fit, resolved) {
+  has_grp <- !is.null(resolved$group_encodings) && length(resolved$group_encodings) > 0L
+  has_dim <- !is.null(resolved$dim_encodings) && length(resolved$dim_encodings) > 0L
+  if (has_grp) {
+    fit$group_encodings <- lapply(resolved$group_encodings, as.character)
+  }
+  if (has_dim) {
+    fit$dim_encodings <- lapply(resolved$dim_encodings, as.character)
+  }
+  if ((has_grp || has_dim) && !is.null(fit$raw_json) && nzchar(fit$raw_json)) {
+    doc <- jsonlite::fromJSON(fit$raw_json, simplifyVector = FALSE)
+    if (has_grp) {
+      doc$group_encodings <- lapply(fit$group_encodings, as.list)
+    }
+    if (has_dim) {
+      doc$dim_encodings <- lapply(fit$dim_encodings, as.list)
+    }
+    fit$raw_json <- as.character(.num_to_json(doc))
+  }
+  fit
+}
+
 #' Explain compiler rewrites and dimension reductions for a `.num` model
 #'
 #' @param x A `numenomics_model` or a `.num` character string.
-#' @param data Optional named list of data/dimension bindings.
+#' @param data Optional named list of data/dimension bindings, or a `data.frame`/`tibble`.
 #' @param model Optional entry model name.
 #' @param optimize Optimization pass level (`0L..7L`, default `6L`).
 #' @return Parsed JSON explain report list.
@@ -709,7 +731,8 @@ format_num <- function(x) {
 explain_num <- function(x, data = NULL, model = NULL, optimize = 6L) {
   src <- .num_as_source(x)
   mname <- .num_infer_model_name(x, model)
-  data_json <- .num_data_to_json(data)
+  resolved <- .num_resolve_data_for_model(data, x, model_name = mname)
+  data_json <- resolved$data_json
   fn <- .num_native_fn("numenomics_ppl_explain")
   res <- if (!is.null(fn)) {
     .num_from_json(fn(src, data_json, mname, as.integer(optimize)))
@@ -736,7 +759,7 @@ explain_num <- function(x, data = NULL, model = NULL, optimize = 6L) {
 #' opt-in support for `"nuts"`, `"pathfinder"`, `"laplace"`, and `"optimize"`.
 #'
 #' @param x A `numenomics_model` or a `.num` character string.
-#' @param data Named list of bound data and dimension sizes.
+#' @param data Named list of bound data and dimension sizes, or a `data.frame`/`tibble`.
 #' @param model Optional entry model name.
 #' @param chains Number of Markov chains (default `4L`).
 #' @param warmup Warmup iterations per chain (default `200L`).
@@ -765,7 +788,8 @@ sample_num <- function(
   }
   src <- .num_as_source(x)
   mname <- .num_infer_model_name(x, model)
-  data_json <- .num_data_to_json(data)
+  resolved <- .num_resolve_data_for_model(data, x, model_name = mname)
+  data_json <- resolved$data_json
   fn_mode <- .num_native_fn("numenomics_ppl_sample_with_mode")
   fn <- .num_native_fn("numenomics_ppl_sample")
   fit <- if (!is.null(fn_mode)) {
@@ -812,13 +836,14 @@ sample_num <- function(
     .num_run_cli(args)
     load_numfit(ff)
   }
+  fit <- .num_attach_tabular_encodings(fit, resolved)
   .num_attach_import_evidence(x, fit)
 }
 
 #' Compute an L-BFGS MAP or constrained penalized-MLE point estimate for a `.num` model
 #'
 #' @param x A `numenomics_model` or a `.num` character string.
-#' @param data Named list of bound data and dimension sizes.
+#' @param data Named list of bound data and dimension sizes, or a `data.frame`/`tibble`.
 #' @param model Optional entry model name.
 #' @param jacobian Logical; `TRUE` (default) includes the Pass 6 support Jacobian
 #'   (unconstrained MAP mode), `FALSE` computes the constrained penalized MLE.
@@ -838,7 +863,8 @@ optimize_num <- function(
     seed = 42) {
   src <- .num_as_source(x)
   mname <- .num_infer_model_name(x, model)
-  data_json <- .num_data_to_json(data)
+  resolved <- .num_resolve_data_for_model(data, x, model_name = mname)
+  data_json <- resolved$data_json
   fn <- .num_native_fn("numenomics_ppl_optimize")
   res <- if (!is.null(fn)) {
     .num_from_json(fn(
@@ -877,7 +903,7 @@ optimize_num <- function(
 #' transform back to the true constrained posterior measure.
 #'
 #' @param x A `numenomics_model` or a `.num` character string.
-#' @param data Named list of bound data and dimension sizes.
+#' @param data Named list of bound data and dimension sizes, or a `data.frame`/`tibble`.
 #' @param model Optional entry model name.
 #' @param draws Number of Gaussian draws (default `1000L`).
 #' @param max_iters Maximum L-BFGS iterations for mode finding (default `500L`).
@@ -897,7 +923,8 @@ laplace_num <- function(
     seed = 42) {
   src <- .num_as_source(x)
   mname <- .num_infer_model_name(x, model)
-  data_json <- .num_data_to_json(data)
+  resolved <- .num_resolve_data_for_model(data, x, model_name = mname)
+  data_json <- resolved$data_json
   fn <- .num_native_fn("numenomics_ppl_laplace")
   fit <- if (!is.null(fn)) {
     raw_json <- fn(
@@ -930,13 +957,14 @@ laplace_num <- function(
     .num_run_cli(args)
     load_numfit(ff)
   }
+  fit <- .num_attach_tabular_encodings(fit, resolved)
   .num_attach_import_evidence(x, fit)
 }
 
 #' Run multi-path Pathfinder with PSIS importance resampling for a `.num` model
 #'
 #' @param x A `numenomics_model` or a `.num` character string.
-#' @param data Named list of bound data and dimension sizes.
+#' @param data Named list of bound data and dimension sizes, or a `data.frame`/`tibble`.
 #' @param model Optional entry model name.
 #' @param paths Number of independent Pathfinder optimization paths (default `4L`).
 #' @param draws Number of PSIS-resampled posterior draws (default `1000L`).
@@ -957,7 +985,8 @@ pathfinder_num <- function(
     seed = 42) {
   src <- .num_as_source(x)
   mname <- .num_infer_model_name(x, model)
-  data_json <- .num_data_to_json(data)
+  resolved <- .num_resolve_data_for_model(data, x, model_name = mname)
+  data_json <- resolved$data_json
   fn <- .num_native_fn("numenomics_ppl_pathfinder")
   fit <- if (!is.null(fn)) {
     raw_json <- fn(
@@ -992,13 +1021,14 @@ pathfinder_num <- function(
     .num_run_cli(args)
     load_numfit(ff)
   }
+  fit <- .num_attach_tabular_encodings(fit, resolved)
   .num_attach_import_evidence(x, fit)
 }
 
 #' Run Simulation-Based Calibration (Talts / Säilynoja / Modrák + Primed-Prior & Posterior SBC)
 #'
 #' @param model A `numenomics_model` or a `.num` character string.
-#' @param data Named list of bound data and dimension sizes.
+#' @param data Named list of bound data and dimension sizes, or a `data.frame`/`tibble`.
 #' @param sims Number of SBC simulation replications (default `24L`).
 #' @param chains Number of Markov chains per simulation (default `2L`).
 #' @param warmup Warmup iterations per chain (default `80L`).
@@ -1022,7 +1052,8 @@ sbc_num <- function(
   mode <- match.arg(mode)
   src <- .num_as_source(model)
   mname <- .num_infer_model_name(model, NULL)
-  data_json <- .num_data_to_json(data)
+  resolved <- .num_resolve_data_for_model(data, model, model_name = mname)
+  data_json <- resolved$data_json
   pb_json <- if (is.null(primed_bounds)) NULL else .num_data_to_json(primed_bounds)
   fn <- .num_native_fn("numenomics_ppl_sbc")
   res <- if (!is.null(fn)) {
@@ -1131,7 +1162,8 @@ loo_num <- function(fit, data) {
   if (!inherits(fit, "numfit")) {
     stop("loo_num() expects a `numfit` object", call. = FALSE)
   }
-  data_json <- .num_data_to_json(data)
+  resolved <- .num_resolve_data_for_model(data, fit$num_source, model_name = fit$model_name)
+  data_json <- resolved$data_json
   fn <- .num_native_fn("numenomics_ppl_loo")
   if (!is.null(fn)) {
     return(.num_from_json(fn(.num_fit_to_json(fit), data_json)))
@@ -1188,7 +1220,8 @@ priorsense_num <- function(fit, data, alpha = 1.05) {
   if (!inherits(fit, "numfit")) {
     stop("priorsense_num() expects a `numfit` object", call. = FALSE)
   }
-  data_json <- .num_data_to_json(data)
+  resolved <- .num_resolve_data_for_model(data, fit$num_source, model_name = fit$model_name)
+  data_json <- resolved$data_json
   alpha_num <- as.numeric(alpha)[[1L]]
   fn <- .num_native_fn("numenomics_ppl_priorsense")
   if (!is.null(fn)) {
@@ -1213,7 +1246,8 @@ priorsense_num <- function(fit, data, alpha = 1.05) {
 audit_num <- function(x, data, model = NULL) {
   src <- .num_as_source(x)
   mname <- .num_infer_model_name(x, model)
-  data_json <- .num_data_to_json(data)
+  resolved <- .num_resolve_data_for_model(data, x, model_name = mname)
+  data_json <- resolved$data_json
   fn <- .num_native_fn("numenomics_ppl_audit")
   res <- if (!is.null(fn)) {
     .num_from_json(fn(src, data_json, mname))
@@ -1275,7 +1309,13 @@ predict_numfit <- function(
     stop("predict_numfit() expects a `numfit` object", call. = FALSE)
   }
   kind <- match.arg(kind)
-  nd <- newdata
+  nd <- if (inherits(newdata, "numenomics_tabular_data")) {
+    .num_validate_tabular_result_for_predict(fit, newdata)
+  } else if (.num_is_tabular_data(newdata)) {
+    .num_prepare_predict_tabular(fit, newdata)$data
+  } else {
+    newdata
+  }
   if (!is.null(allow_new_levels)) {
     nd$allow_new_levels <- isTRUE(allow_new_levels)
   }

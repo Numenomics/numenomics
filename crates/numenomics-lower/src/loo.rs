@@ -511,7 +511,7 @@ pub fn stacking_weights(models: &[&LooResult]) -> Result<Vec<f64>, String> {
         let step = exact_frank_wolfe_step(&likelihood_rows, &denom, best_idx);
         for (idx, (slot, &weight)) in fw_candidate.iter_mut().zip(&weights).enumerate() {
             let target = if idx == best_idx { 1.0 } else { 0.0 };
-            *slot = weight.mul_add(1.0 - step, target * step);
+            *slot = weight * (1.0 - step) + target * step;
         }
         normalize_simplex(&mut fw_candidate);
 
@@ -1138,7 +1138,7 @@ fn exact_frank_wolfe_step(likelihood_rows: &[Vec<f64>], denom: &[f64], best_idx:
         let mut sum = 0.0_f64;
         for (row, &mix) in likelihood_rows.iter().zip(denom) {
             let delta = row[best_idx] - mix;
-            let point = mix.mul_add(1.0 - step, row[best_idx] * step).max(1e-300);
+            let point = (mix * (1.0 - step) + row[best_idx] * step).max(1e-300);
             sum += delta / point;
         }
         sum
