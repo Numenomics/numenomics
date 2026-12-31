@@ -72,8 +72,23 @@ lin  <- posterior_linpred(fit, newdata, seed = 42)
 ep   <- posterior_epred(fit, newdata, seed = 42)
 pp   <- posterior_predict(fit, newdata, allow_new_levels = TRUE, seed = 42)
 
+# Compare against a Student-t alternative with PSIS-LOO and Bayesian stacking
+schools_t <- model({
+  G <- dim_set()
+  N <- dim_set()
+  g[N] <- data(index(G))
+  y[N] <- data(real())
+  mu ~ normal(0, 5)
+  tau: positive ~ half_normal(5)
+  sigma: positive ~ exponential(1)
+  for (j in G) { a[j] ~ normal(mu, tau) }
+  for (i in N) { observe(y[i] ~ student_t(4, a[g[i]], sigma)) }
+}, name = "schools_t")
+fit_t <- sample_num(schools_t, df, chains = 4L, warmup = 200L, draws = 500L, seed = 42)
+
 loo1 <- loo_num(fit, df)
-cmp  <- loo_compare_num(list(m1 = loo1, m2 = loo2))
+loo2 <- loo_num(fit_t, df)
+cmp  <- loo_compare_num(list(normal = loo1, student_t = loo2))
 ps   <- priorsense_num(fit, df, alpha = 1.05)
 sbc  <- sbc_num(schools, df, sims = 24L, chains = 2L, warmup = 80L, draws = 80L)
 ```

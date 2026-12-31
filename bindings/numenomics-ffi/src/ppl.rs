@@ -23,7 +23,9 @@ use numenomics_lower::{
     try_count_state_coords,
 };
 use numenomics_model::{DecisionStatus, Model, Outcome, Support, VarKind};
-use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan_for_data};
+use numenomics_passes::{
+    BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan_for_data,
+};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_stan_import::import_stan;
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
@@ -163,6 +165,13 @@ fn flatten_json_ints(val: &Value, key: &str, out: &mut Vec<i64>) -> Result<(), S
             "expected integer/bool or array for `{key}`, got {other}"
         )),
     }
+}
+
+fn normalized_explain_text(plan: &CompiledPlan, bound: &BoundData) -> String {
+    let orig_dim =
+        try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
+    let reduced_dim = try_count_reduced_coords(plan, &bound.dim_sizes);
+    normalize_explain_dim_header(&plan.explain(&bound.dim_sizes), orig_dim, reduced_dim)
 }
 
 fn parse_bound_data(data_json: &str, model: &Model) -> Result<BoundData, String> {
@@ -740,7 +749,7 @@ pub unsafe extern "C" fn numenomics_ppl_sample_with_mode(
             Ok(c) => c,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
         };
-        let explain_text = plan.explain(&bound.dim_sizes);
+        let explain_text = normalized_explain_text(&plan, &bound);
         let model_hash = plan.model_hash.to_hex();
         let dim_sizes = bound.dim_sizes.clone();
         let posterior = match ReducedPosterior::bind(plan, &bound) {
@@ -979,7 +988,7 @@ pub unsafe extern "C" fn numenomics_ppl_laplace(
             Ok(c) => c,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
         };
-        let explain_text = plan.explain(&bound.dim_sizes);
+        let explain_text = normalized_explain_text(&plan, &bound);
         let posterior = match ReducedPosterior::bind(plan, &bound) {
             Ok(p) => p,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
@@ -1100,7 +1109,7 @@ pub unsafe extern "C" fn numenomics_ppl_pathfinder(
             Ok(c) => c,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
         };
-        let explain_text = plan.explain(&bound.dim_sizes);
+        let explain_text = normalized_explain_text(&plan, &bound);
         let posterior = match ReducedPosterior::bind(plan, &bound) {
             Ok(p) => p,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),

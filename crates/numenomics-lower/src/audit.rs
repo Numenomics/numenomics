@@ -868,26 +868,152 @@ fn finite_with_data(
     }
 }
 
-fn extract_data_var_name(model: &Model, expr_id: ExprId) -> Option<&str> {
+enum ParticipatingData<'a> {
+    All(&'a str),
+    Indexed(&'a str, Vec<usize>),
+}
+
+/// Resolves which elements of a `Stage::Data` variable actually participate in `expr_id`
+/// for `factor`. Never returns unindexed/unused elements of a gathered array.
+fn resolve_participating_data<'a>(
+    model: &'a Model,
+    factor_plates: &[DimId],
+    expr_id: ExprId,
+    bound: &BoundData,
+) -> Option<ParticipatingData<'a>> {
     let expr = model.exprs.get(expr_id)?;
-    let vid = match &expr.kind {
+    match &expr.kind {
         ExprKind::Atom {
-            atom: Atom::Ref(v), ..
-        } => *v,
-        ExprKind::Gather { source, .. } => match &model.exprs.get(*source)?.kind {
-            ExprKind::Atom {
-                atom: Atom::Ref(v), ..
-            } => *v,
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let var = model.var(vid)?;
-    (var.kind == VarKind::Data).then_some(var.name.as_str())
+            atom: Atom::Ref(vid),
+            ..
+        } => {
+            let var = model.var(*vid)?;
+            (var.kind == VarKind::Data).then_some(ParticipatingData::All(var.name.as_str()))
+        }
+        ExprKind::Gather {
+            source, dim, index, ..
+        } => {
+            let ExprKind::Atom {
+                atom: Atom::Ref(src_vid),
+                ..
+            } = &model.exprs.get(*source)?.kind
+            else {
+                return None;
+            };
+            let src_var = model.var(*src_vid)?;
+            if src_var.kind != VarKind::Data || src_var.ty.dims.len() != 1 {
+                return None;
+            }
+            match &model.exprs.get(*index)?.kind {
+                ExprKind::Atom {
+                    atom: Atom::PlateIndex(p_dim),
+                    ..
+                } if p_dim == dim && factor_plates.contains(p_dim) => {
+                    Some(ParticipatingData::All(src_var.name.as_str()))
+                }
+                ExprKind::Atom {
+                    atom: Atom::Const(Literal::Int(k)),
+                    ..
+                } => usize::try_from(*k)
+                    .ok()
+                    .map(|idx| ParticipatingData::Indexed(src_var.name.as_str(), vec![idx])),
+                ExprKind::Gather {
+                    source: idx_src,
+                    dim: idx_dim,
+                    index: idx_inner,
+                    ..
+                } => {
+                    let ExprKind::Atom {
+                        atom: Atom::PlateIndex(p_dim),
+                        ..
+                    } = &model.exprs.get(*idx_inner)?.kind
+                    else {
+                        return None;
+                    };
+                    if p_dim != idx_dim || !factor_plates.contains(p_dim) {
+                        return None;
+                    }
+                    let ExprKind::Atom {
+                        atom: Atom::Ref(idx_vid),
+                        ..
+                    } = &model.exprs.get(*idx_src)?.kind
+                    else {
+                        return None;
+                    };
+                    let idx_var = model.var(*idx_vid)?;
+                    if idx_var.kind != VarKind::Data {
+                        return None;
+                    }
+                    let idx_vals = bound.ints.get(&idx_var.name)?;
+                    let indices: Vec<usize> = idx_vals
+                        .iter()
+                        .filter_map(|&k| usize::try_from(k).ok())
+                        .collect();
+                    Some(ParticipatingData::Indexed(src_var.name.as_str(), indices))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn find_non_positive_real(
+    part: &ParticipatingData<'_>,
+    bound: &BoundData,
+) -> Option<(String, f64)> {
+    match part {
+        ParticipatingData::All(name) => {
+            let vals = bound.reals.get(*name)?;
+            vals.iter()
+                .copied()
+                .find(|&v| v <= 0.0 || !v.is_finite())
+                .map(|bad| ((*name).to_owned(), bad))
+        }
+        ParticipatingData::Indexed(name, indices) => {
+            let vals = bound.reals.get(*name)?;
+            for &idx in indices {
+                if let Some(&v) = vals.get(idx)
+                    && (v <= 0.0 || !v.is_finite())
+                {
+                    return Some(((*name).to_owned(), v));
+                }
+            }
+            None
+        }
+    }
+}
+
+fn find_negative_int(part: &ParticipatingData<'_>, bound: &BoundData) -> Option<(String, i64)> {
+    match part {
+        ParticipatingData::All(name) => {
+            let vals = bound.ints.get(*name)?;
+            vals.iter()
+                .copied()
+                .find(|&v| v < 0)
+                .map(|bad| ((*name).to_owned(), bad))
+        }
+        ParticipatingData::Indexed(name, indices) => {
+            let vals = bound.ints.get(*name)?;
+            for &idx in indices {
+                if let Some(&v) = vals.get(idx)
+                    && v < 0
+                {
+                    return Some(((*name).to_owned(), v));
+                }
+            }
+            None
+        }
+    }
 }
 
 fn diagnose_outside_support_data(model: &Model, bound: &BoundData) -> Option<String> {
     for factor in &model.factors {
+        // Skip factors with modifiers (`| mi(...)`, `| trunc(...)`, etc.) where masked or
+        // conditionally excluded entries may hold placeholder values.
+        if factor.modifier.is_some() {
+            continue;
+        }
         let FactorKind::Dist {
             family,
             value,
@@ -919,9 +1045,8 @@ fn diagnose_outside_support_data(model: &Model, bound: &BoundData) -> Option<Str
         };
         for &idx in pos_indices {
             if let Some(&arg_id) = args.get(idx)
-                && let Some(name) = extract_data_var_name(model, arg_id)
-                && let Some(vals) = bound.reals.get(name)
-                && let Some(&bad) = vals.iter().find(|&&v| v <= 0.0 || !v.is_finite())
+                && let Some(part) = resolve_participating_data(model, &factor.plates, arg_id, bound)
+                && let Some((name, bad)) = find_non_positive_real(&part, bound)
             {
                 return Some(format!(
                     "data `{name}` must be strictly positive and finite, got {bad}"
@@ -936,9 +1061,8 @@ fn diagnose_outside_support_data(model: &Model, bound: &BoundData) -> Option<Str
                 | DistFamily::BinomialLogit
                 | DistFamily::NegBinomial2
                 | DistFamily::NegBinomial2Log
-        ) && let Some(name) = extract_data_var_name(model, *value)
-            && let Some(vals) = bound.ints.get(name)
-            && let Some(&bad) = vals.iter().find(|&&v| v < 0)
+        ) && let Some(part) = resolve_participating_data(model, &factor.plates, *value, bound)
+            && let Some((name, bad)) = find_negative_int(&part, bound)
         {
             return Some(format!(
                 "data `{name}` must be a non-negative count, got {bad}"
@@ -2644,5 +2768,41 @@ model mm_1d_param[seq Time, seq State = 1, seq Param = 4](
             mm_1d_report.grad_tolerance
         );
         assert_eq!(mm_1d_report.grad_coords_checked, 5);
+    }
+
+    #[test]
+    fn outside_support_diagnostic_ignores_unindexed_gather_elements() {
+        let src = r"
+model partial_idx[G, N](g: index[G][N], s: real[G], r: real[N], y: real[N]) {
+    mu ~ normal(0, 2)
+    plate i in N {
+        observe y[i] ~ normal(mu, s[g[i]])
+        observe y[i] ~ normal(mu, r[i])
+    }
+}
+";
+        let model = compile_source(src, &ModuleRegistry::new(), None).expect("compile");
+        let bound = BoundData::new()
+            .with_dim("G", 2)
+            .with_dim("N", 1)
+            .with_indices("g", &[0])
+            .with_reals("s", vec![1.0, -2.0])
+            .with_reals("r", vec![-3.0])
+            .with_reals("y", vec![0.0]);
+        let plan = numenomics_passes::compile_plan_for_data(
+            &model,
+            CompileOptions::default(),
+            Some(&bound),
+        )
+        .expect("plan");
+        let err = audit_plan(&plan, &bound).expect_err("r = [-3.0] must fail OutsideSupport");
+        assert!(
+            err.contains("data `r`") && err.contains("-3"),
+            "expected `r` (-3) to be blamed, got: {err}"
+        );
+        assert!(
+            !err.contains("data `s`"),
+            "unused s[1] = -2 must NOT be blamed, got: {err}"
+        );
     }
 }

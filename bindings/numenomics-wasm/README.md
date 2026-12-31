@@ -39,11 +39,11 @@ const formatted = format_num(modelSource);
 const bound = JSON.parse(
   parse_tabular_for_model(csvText, modelSource, null, null)
 );
-const dataJson = JSON.stringify(bound.data);
+const dataJson = bound.data_json;
 
 const explanation = JSON.parse(explain_num(modelSource, dataJson, null, 6));
 const estimate = JSON.parse(
-  estimate_fit_resources(modelSource, dataJson, null, 4, 500, 250)
+  estimate_fit_resources(modelSource, dataJson, 4, 500, 250, null)
 );
 ```
 
@@ -89,7 +89,7 @@ const checks = JSON.parse(
     42n
   )
 );
-// checks.ppc, checks.loo (elpd_loo, p_loo, max_pareto_k, pointwise Pareto-k)
+// checks.posterior_predictive, checks.loo (elpd_loo, p_loo, max_pareto_k, pointwise Pareto-k)
 ```
 
 ### 4. Arrow IPC & ZIP Fit Bundle Export

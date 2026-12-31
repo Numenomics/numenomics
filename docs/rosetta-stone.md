@@ -662,9 +662,21 @@ Numenomics supports chainable likelihood modifiers (`| trunc(lo, hi)`, `| cens(l
 
 ```num
 // Truncation, open-sided censoring (`_` leaves a bound open), and observation weights
-observe y[i] ~ normal(mu, sigma) | trunc(0, 10)
-observe t[i] ~ exponential(rate) | cens(censor_time[i], _)
-observe y[i] ~ normal(mu, sigma) | weight(w[i])
+model modifiers[Obs](
+    y: real[Obs],
+    t: positive[Obs],
+    censor_time: positive[Obs],
+    w: positive[Obs]
+) {
+    mu ~ normal(0, 5)
+    sigma: positive ~ exponential(1)
+    rate: positive ~ exponential(1)
+    plate i in Obs {
+        observe y[i] ~ normal(mu, sigma) | trunc(0, 10)
+        observe t[i] ~ exponential(rate) | cens(censor_time[i], _)
+        observe y[i] ~ normal(mu, sigma) | weight(w[i])
+    }
+}
 
 // Missing-value indicator (`is_missing: bool[Obs]` on parameter or `observe`)
 model masked[Obs](is_missing: bool[Obs], y: real[Obs] | mi(is_missing)) {

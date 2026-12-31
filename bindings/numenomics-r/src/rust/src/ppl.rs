@@ -15,7 +15,9 @@ use numenomics_lower::{
     sample_reduced_posterior, stacking_weights, try_count_reduced_coords, try_count_state_coords,
 };
 use numenomics_model::{DecisionStatus, Model, VarKind};
-use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan_for_data};
+use numenomics_passes::{
+    BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan_for_data,
+};
 use numenomics_stan_import::import_stan as stan_import_to_num;
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
 use serde_json::{Value, json};
@@ -33,6 +35,13 @@ fn validate_seed(seed: f64) -> extendr_api::Result<u64> {
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     Ok(seed as u64)
+}
+
+fn ppl_normalized_explain_text(plan: &CompiledPlan, bound: &BoundData) -> String {
+    let orig_dim =
+        try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
+    let reduced_dim = try_count_reduced_coords(plan, &bound.dim_sizes);
+    normalize_explain_dim_header(&plan.explain(&bound.dim_sizes), orig_dim, reduced_dim)
 }
 
 fn ppl_parse_bound_data(data_json: &str, model: &Model) -> std::result::Result<BoundData, String> {
@@ -272,7 +281,7 @@ pub fn numenomics_ppl_sample_with_mode(
     let plan = compile_plan_for_data(&m, CompileOptions::default(), Some(&bound))
         .map_err(|e| Error::Other(e.to_string()))?;
     let (certs, _) = replay_plan_certificates(&plan).map_err(Error::Other)?;
-    let explain_text = plan.explain(&bound.dim_sizes);
+    let explain_text = ppl_normalized_explain_text(&plan, &bound);
     let model_hash = plan.model_hash.to_hex();
     let dim_sizes = bound.dim_sizes.clone();
     let posterior = ReducedPosterior::bind(plan, &bound).map_err(Error::Other)?;
@@ -385,7 +394,7 @@ pub fn numenomics_ppl_laplace(
     let plan = compile_plan_for_data(&m, CompileOptions::default(), Some(&bound))
         .map_err(|e| Error::Other(e.to_string()))?;
     let (certs, _) = replay_plan_certificates(&plan).map_err(Error::Other)?;
-    let explain_text = plan.explain(&bound.dim_sizes);
+    let explain_text = ppl_normalized_explain_text(&plan, &bound);
     let posterior = ReducedPosterior::bind(plan, &bound).map_err(Error::Other)?;
     let defaults = PplLaplaceOptions::default();
     let opts = PplLaplaceOptions {
@@ -447,7 +456,7 @@ pub fn numenomics_ppl_pathfinder(
     let plan = compile_plan_for_data(&m, CompileOptions::default(), Some(&bound))
         .map_err(|e| Error::Other(e.to_string()))?;
     let (certs, _) = replay_plan_certificates(&plan).map_err(Error::Other)?;
-    let explain_text = plan.explain(&bound.dim_sizes);
+    let explain_text = ppl_normalized_explain_text(&plan, &bound);
     let posterior = ReducedPosterior::bind(plan, &bound).map_err(Error::Other)?;
     let defaults = PplPathfinderOptions::default();
     let opts = PplPathfinderOptions {

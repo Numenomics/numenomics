@@ -1674,3 +1674,50 @@ model glmm_pc[G, N](g: index[G][N], y: int[N]) {
         "pass5.partial_center"
     );
 }
+
+#[test]
+fn ppl_ffi_sample_normalizes_simplex_explain_dim_header() {
+    let src = CString::new(
+        r"
+model simplex_dir[K](y: real[K]) {
+    theta: simplex[K] ~ dirichlet(ones(K))
+    plate k in K { observe y[k] ~ normal(theta[k], 1.0) }
+}
+",
+    )
+    .unwrap();
+    let data = CString::new(r#"{"dims":{"K":3},"y":[0.2,0.5,0.3]}"#).unwrap();
+
+    let mut out_json: *mut c_char = ptr::null_mut();
+    let mut out_err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Valid C strings and non-null out_json.
+    let rc_exp = unsafe {
+        numenomics_ppl_explain(
+            src.as_ptr(),
+            data.as_ptr(),
+            ptr::null(),
+            6,
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc_exp, NUMENOMICS_OK);
+    let exp = take_json_string(out_json);
+    assert_eq!(exp["orig_dim"], 3);
+    assert_eq!(exp["reduced_dim"], 2);
+    assert!(
+        exp["explain"].as_str().unwrap().contains("3 → 2"),
+        "expected normalized header in explain JSON: {}",
+        exp["explain"]
+    );
+
+    let fit_str = sample_fit_json(src.to_str().unwrap(), data.to_str().unwrap(), 2, 20, 20, 42);
+    let fit: Value = serde_json::from_str(&fit_str).unwrap();
+    assert_eq!(fit["orig_dim"], 3);
+    assert_eq!(fit["reduced_dim"], 2);
+    assert!(
+        fit["explain_text"].as_str().unwrap().contains("3 → 2"),
+        "expected normalized unconstrained dim header (3 → 2) in fit.explain_text, got: {}",
+        fit["explain_text"]
+    );
+}

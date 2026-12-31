@@ -42,7 +42,9 @@ use numenomics_lower::{
     sample_reduced_posterior, stacking_weights, try_count_reduced_coords, try_count_state_coords,
 };
 use numenomics_model::{DecisionStatus, FactorKind, FactorRole, Model, Outcome, VarKind};
-use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan_for_data};
+use numenomics_passes::{
+    BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan_for_data,
+};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_stan_import::import_stan as stan_import_to_num;
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
@@ -760,6 +762,13 @@ fn ppl_explain(
     serde_json::to_string(&doc).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
+fn ppl_normalized_explain_text(plan: &CompiledPlan, bound: &BoundData) -> String {
+    let orig_dim =
+        try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
+    let reduced_dim = try_count_reduced_coords(plan, &bound.dim_sizes);
+    normalize_explain_dim_header(&plan.explain(&bound.dim_sizes), orig_dim, reduced_dim)
+}
+
 /// Compile, certify, and sample/approximate a `.num` model (`mode = "cascade"` [default],
 /// `"nuts"`, `"pathfinder"`, `"laplace"`, or `"optimize"`), returning a `numfit/v1` JSON artifact.
 #[pyfunction]
@@ -785,7 +794,7 @@ fn ppl_sample(
         let plan = compile_plan_for_data(&m, CompileOptions::default(), Some(&bound))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let (certs, _) = replay_plan_certificates(&plan).map_err(PyRuntimeError::new_err)?;
-        let explain_text = plan.explain(&bound.dim_sizes);
+        let explain_text = ppl_normalized_explain_text(&plan, &bound);
         let model_hash = plan.model_hash.to_hex();
         let dim_sizes = bound.dim_sizes.clone();
         let posterior = ReducedPosterior::bind(plan, &bound).map_err(PyValueError::new_err)?;
@@ -884,7 +893,7 @@ fn ppl_laplace(
         let plan = compile_plan_for_data(&m, CompileOptions::default(), Some(&bound))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let (certs, _) = replay_plan_certificates(&plan).map_err(PyRuntimeError::new_err)?;
-        let explain_text = plan.explain(&bound.dim_sizes);
+        let explain_text = ppl_normalized_explain_text(&plan, &bound);
         let posterior = ReducedPosterior::bind(plan, &bound).map_err(PyValueError::new_err)?;
         let opts = PplLaplaceOptions {
             n_draws: draws,
@@ -929,7 +938,7 @@ fn ppl_pathfinder(
         let plan = compile_plan_for_data(&m, CompileOptions::default(), Some(&bound))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         let (certs, _) = replay_plan_certificates(&plan).map_err(PyRuntimeError::new_err)?;
-        let explain_text = plan.explain(&bound.dim_sizes);
+        let explain_text = ppl_normalized_explain_text(&plan, &bound);
         let posterior = ReducedPosterior::bind(plan, &bound).map_err(PyValueError::new_err)?;
         let opts = PplPathfinderOptions {
             n_paths: paths,
