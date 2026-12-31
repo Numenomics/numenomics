@@ -10,7 +10,7 @@
 //! 2. Certified Lean subset: centered RBF kernel, `Stage::Data` inputs `X` (`Real[N]` or
 //!    `Real[N, D]`) and observations `y` (`Real[N]`), 1 observation per latent row (`H = I`,
 //!    unmodified, no offsets/scales), and scalar observation noise `σ > 0`.
-//! 3. Non-deduplicating Matheron conditional draw reconstruction (`DenseGp.matheron_map`).
+//! 3. Non-deduplicating Matheron conditional draw reconstruction (`NumenomicsPPL.DenseGp.matheron_map`).
 //! 4. Jitter `j` and noise `σ` kept strictly separate (never folded into `σ² + j`).
 //! 5. Exact amplitude gradient `∂_α C = 2 α R_ℓ = 2 K_signal / α` excluding jitter.
 //!

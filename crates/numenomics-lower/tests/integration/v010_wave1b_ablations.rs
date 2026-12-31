@@ -1,5 +1,5 @@
 //! End-to-end `audit_plan` (`RefInterpreter` parity `< 1e-12` + FD grad `< 1e-8`) and
-//! 5-seed sampling parity & ESS/s ablations for v0.10.0 Compiler Wave 1B (`pudding@7693f8fb`):
+//! 5-seed sampling parity & ESS/s ablations for v0.10.0 Compiler Wave 1B (`pudding@8c71b251`):
 //! 1. Correlated Linear Regression (`Thin-QR` vs untransformed baseline)
 //! 2. Weakly-Identified Hierarchical Intercept (`Helmert Collapse` + `Partial Centering` vs baseline)
 //! 3. 2D Spatial/Spatio-Temporal Grid GP (`Kronecker 2D GP` vs dense Cholesky baseline).

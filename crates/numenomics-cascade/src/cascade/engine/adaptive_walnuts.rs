@@ -4640,7 +4640,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                 }
             }
         }
-        // Warmup-only kernel selection (`pudding@7693f8fb` `V010OmelyanSymplectic`):
+        // Warmup-only kernel selection (`pudding@8c71b251` `V010OmelyanSymplectic`):
         // on verified-smooth, dense-whitened `d >= 64` targets with zero Stage-1/2 roughness or
         // divergences, promote Stage 3 to 2-stage `OmelyanMn2` (`lambda_c = 0.1931833275037836`)
         // and rescale each chain's step size by `1.25x` via `shift_step_size_scale(1.25)` while

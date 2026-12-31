@@ -3,7 +3,7 @@
 //! All v0.10.0 Tier-1 bijectors (`PositiveOrdered`, `ZeroSum` + plated, `SpdChol` square &
 //! rectangular, composite `Spd` with exact Bartlett Jacobian, `UnitVector` radial-projection
 //! embedding, and vector-valued `LowerExp`/`UpperNegExp`/`IntervalLogit`) match
-//! `pudding/lean/src/NumenomicsPPL/BijectorsV010.lean` (`pudding@7693f8fb`) 1-for-1.
+//! `pudding/lean/src/NumenomicsPPL/BijectorsV010.lean` (`pudding@8c71b251`) 1-for-1.
 
 use super::BoundData;
 use super::priors::const_f64;

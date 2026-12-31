@@ -1,7 +1,7 @@
 //! v0.10.0 Tier 1 track T1.5 — Bijectors & Plated Structured Supports verification suite.
 //!
 //! Verifies 1-for-1 compliance with `pudding/lean/src/NumenomicsPPL/BijectorsV010.lean`
-//! (`pudding@7693f8fb`):
+//! (`pudding@8c71b251`):
 //! 1. `PositiveOrdered` (`positive_ordered[K]` and plated `positive_ordered[K][G]`)
 //! 2. `ZeroSum` (`zero_sum[K]` and plated `zero_sum[K][G]` via orthonormal Helmert isometry)
 //! 3. `SpdChol` (`chol_cov[D]`, rectangular `chol_cov[M, N]`, and plated `chol_cov[M, N][G]`)

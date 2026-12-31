@@ -1,8 +1,8 @@
-//! Production `v0.10.0` Pillar 2 **`ESS + ASIS` (`C3-A3`)** sampler for uncollapsed
+//! Production `v0.10.0` **`ESS + ASIS`** sampler for uncollapsed
 //! latent-Gaussian GP / GMRF models (`f | φ ~ N(μ(φ), K(φ))` or `mv_normal_chol(μ(φ), L(φ))`,
 //! `y | f, φ ~ L(y | f, φ)`).
 //!
-//! Implements ONLY the winning **`C3-A3`** algorithm on CPU:
+//! Implements the production **`ESS + ASIS`** algorithm on CPU:
 //! 1. **Standard adaptive `while_loop` Elliptical Slice Sampling (ESS)** on `f | φ, y`
 //!    (zero Cholesky factorizations, zero gradients, bounded to [`ESS_MAX_SHRINK_ITERS`]
 //!    contractions with fail-closed fallback).
@@ -15,15 +15,15 @@
 //!    decided and frozen during warmup (`decided_in_warmup == true`); sharp/strong-data
 //!    posteriors fail closed cleanly to standard Cascade routing (e.g. `AdaptiveWalnuts`).
 //!
-//! ### Formal Lean 4 Provenance (`Numenomics/pudding@7693f8fb54c0c33fd9b522668e22d3805ab8a59d`)
+//! ### Formal Lean 4 Provenance (`Numenomics/pudding@8c71b251326b3822e9315233c6a683b9f505a550`)
 //! - **`NumenomicsPPL/V010EllipticalAsis.lean` (`pudding#189`)**:
 //!   - `shiftedEllipseRot_preserves_gaussJoint`: exact invariance of `N(μ, L Lᵀ) ⊗ N(0, L Lᵀ)`
 //!     under `μ`-shifted elliptical rotations.
 //!   - `essShrink` / `essShrink_shift_equivariance` / `essShrinkSeq_shift_equivariance`
-//!     (`essShrinkStep` bracket equivariance): exact reverse-angle bracket-coupling
+//!     (`essShrink` / `essShrinkSeq` bracket equivariance): exact reverse-angle bracket-coupling
 //!     equivariance of Murray–Adams–MacKay (2010) elliptical slice shrinkage.
-//!   - `asisInterweaveKernel_invariant` / `asisInterweaveKernel_soundRewrite` (`asisCycle`
-//!     invariance): exact invariance of `K_C ∘ₖ (T_* K_NC)` and `iterKernel`.
+//!   - `asisInterweaveKernel_invariant` / `asisInterweaveKernel_soundRewrite`
+//!     (`asisInterweaveKernel` invariance): exact invariance of `K_C ∘ₖ (T_* K_NC)` and `iterKernel`.
 //! - **`NumenomicsPPL/V010OmelyanSymplectic.lean` (`pudding#195`)**:
 //!   - `sharpnessGateThreshold` (`15 / 2 = 7.5`), `warmupSelectedKernel_invariant`,
 //!     `warmupSelectedKernel_iter_invariant`, and `essAsisSharpnessGate_invariant`: exact
@@ -57,6 +57,48 @@ use crate::target::Target;
 /// Default warmup-only sharpness gate threshold on mean ESS bracket likelihood evaluations
 /// per `f | φ` transition (`15 / 2 = 7.5`, matching `V010OmelyanSymplectic.sharpnessGateThreshold`).
 pub const ESS_ASIS_SHARPNESS_THRESHOLD: f64 = 7.5;
+
+/// Exact rational-scaled sharpness gate threshold (`7500 / 1000 = 7.5`, matching
+/// `NumenomicsPlan.DiffRef.essAsisSharpnessThresholdX1000`).
+pub const ESS_ASIS_SHARPNESS_THRESHOLD_X1000: u64 = 7500;
+
+/// Production warmup-only sharpness gate predicate deciding whether `ESS + ASIS` is admitted
+/// (`true`) or fails closed to `AdaptiveWalnuts` (`false`).
+///
+/// Called directly by [`run_ess_asis`] and by the offline Lean↔Rust differential checker
+/// (`check-sampler-gates`, `NumenomicsPlan.DiffRef.selectEssAsisOrWalnuts`).
+#[inline]
+#[must_use]
+pub fn ess_asis_sharpness_gate_admits(
+    decided_in_warmup: bool,
+    eligible_gaussian_prior: bool,
+    mean_f_lik_evals: f64,
+    threshold: f64,
+    asis_enabled: bool,
+) -> bool {
+    decided_in_warmup
+        && eligible_gaussian_prior
+        && asis_enabled
+        && mean_f_lik_evals.is_finite()
+        && threshold.is_finite()
+        && mean_f_lik_evals <= threshold
+}
+
+/// Integer-scaled (`x1000`) production warmup-only sharpness gate matching
+/// `NumenomicsPlan.DiffRef.selectEssAsisOrWalnuts` (`<= 7500` == `7.5`).
+#[inline]
+#[must_use]
+pub const fn check_ess_asis_sharpness_gate_x1000(
+    decided_in_warmup: bool,
+    eligible_gaussian_prior: bool,
+    mean_f_lik_evals_x1000: u64,
+    asis_enabled: bool,
+) -> bool {
+    decided_in_warmup
+        && eligible_gaussian_prior
+        && asis_enabled
+        && mean_f_lik_evals_x1000 <= ESS_ASIS_SHARPNESS_THRESHOLD_X1000
+}
 
 /// Hard upper bound on ESS bracket shrinkage iterations per `f | φ` transition.
 ///
@@ -246,7 +288,7 @@ pub enum EssAsisError {
     DeadlineExpired,
 }
 
-/// Configuration for production `ESS + ASIS` (`C3-A3`) sampling.
+/// Configuration for production `ESS + ASIS` sampling.
 #[derive(Clone, Copy, Debug)]
 pub struct EssAsisConfig {
     /// Number of independent MCMC chains.
@@ -751,7 +793,7 @@ struct ChainProdResult {
 }
 
 /// Single bounded standard Murray–Adams–MacKay (2010) Elliptical Slice Sampling transition
-/// (`NumenomicsPPL.V010EllipticalAsis.essShrink_shift_equivariance`).
+/// (`NumenomicsPPL.essShrink_shift_equivariance`).
 ///
 /// Charges `allowance` BEFORE every likelihood evaluation and increments `n_lik` immediately
 /// so ALL bracket contractions (including failed contractions prior to
@@ -1618,7 +1660,7 @@ fn run_chain_production<M: GaussianPriorLatentModel>(
     }
 }
 
-/// Run multi-chain production `ESS + ASIS` (`C3-A3`) with strict warmup-only sharpness gating
+/// Run multi-chain production `ESS + ASIS` with strict warmup-only sharpness gating
 /// (`mean_f_lik_evals <= cfg.sharpness_threshold`, default `7.5`) and frozen production RAM.
 #[allow(clippy::too_many_lines)]
 pub fn run_ess_asis<M: GaussianPriorLatentModel>(
@@ -1773,7 +1815,13 @@ pub fn run_ess_asis<M: GaussianPriorLatentModel>(
     }
 
     // Fail-closed sharpness gate (`V010OmelyanSymplectic.essAsisSharpnessGate_invariant`).
-    if !warmup_mean_f_lik_evals.is_finite() || warmup_mean_f_lik_evals > cfg.sharpness_threshold {
+    if !ess_asis_sharpness_gate_admits(
+        warmup_probe.decided_in_warmup,
+        true,
+        warmup_mean_f_lik_evals,
+        cfg.sharpness_threshold,
+        true,
+    ) {
         return EssAsisRunOutcome::DeclinedInWarmup {
             reason: EssAsisDeclineReason::WarmupSharpnessGateExceeded {
                 mean_f_lik_evals: warmup_mean_f_lik_evals,

@@ -1,6 +1,6 @@
 //! Pass 4 certified separable Kronecker 2D GP (`K = K_1 ⊗ K_2`, `C = K_1 ⊗ K_2 + sigma^2 I`)
 //! `O(n_1^3 + n_2^3 + n_1 n_2 (n_1 + n_2))` spectral evaluator, exact analytic reverse-mode
-//! gradients, and exact spectral conditional sampler (`pudding@7693f8fb`, `KroneckerGpV010.lean`).
+//! gradients, and exact spectral conditional sampler (`pudding@8c71b251`, `KroneckerGpV010.lean`).
 
 #![forbid(unsafe_code)]
 
@@ -487,14 +487,30 @@ pub(super) fn bind_kronecker_gp_block(
             elim.obs_var_name
         )
     })?;
-    if y.len() != n1 * n2 {
+    let kernel1 = crate::kronecker_gp::map_gp_kernel_to_cert(elim.kernel1)
+        .ok_or_else(|| format!("unsupported Kronecker GP kernel1 {:?}", elim.kernel1))?;
+    let kernel2 = crate::kronecker_gp::map_gp_kernel_to_cert(elim.kernel2)
+        .ok_or_else(|| format!("unsupported Kronecker GP kernel2 {:?}", elim.kernel2))?;
+    if !crate::kronecker_gp::check_kronecker_gp_production_gate(
+        &numenomics_cert::KroneckerGpInput {
+            n1,
+            n2,
+            total_obs: y.len(),
+            kernel1,
+            kernel2,
+            hyperparams_positive: true,
+            noise_positive: true,
+            period_positive1: true,
+            period_positive2: true,
+        },
+    ) {
         return Err(format!(
-            "Kronecker GP response `{}` len {} != {} * {} ({})",
+            "Kronecker GP response `{}` len {} invalid for grid {} * {} ({})",
             elim.obs_var_name,
             y.len(),
             n1,
             n2,
-            n1 * n2
+            n1.saturating_mul(n2)
         ));
     }
     if y.iter().any(|v| !v.is_finite()) {
