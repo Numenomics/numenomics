@@ -14,8 +14,13 @@ mod doc;
 mod help;
 pub mod mcp;
 mod sbc_cache;
+pub mod tabular_io;
 
 pub use bench::BenchArgs;
+pub use tabular_io::{
+    DataFileKind, detect_data_file_kind, load_model_data_file, load_predict_data_file,
+    load_table_file, load_tabular_data_file, read_parquet_table,
+};
 
 use atomic_write::write_atomic;
 use numenomics_cert::{
@@ -26,12 +31,12 @@ use numenomics_cert::{
 };
 use numenomics_lower::{
     AUDIT_TOL, DEFAULT_POWER_SCALE_ALPHA, EngineMeta, InferenceMode, LooResult, NumFit,
-    PplLaplaceOptions, PplOptimizeOptions, PplPathfinderOptions, PredictData, PredictKind,
-    SampleConfig, SbcConfig, SbcMode, attach_emits, audit_plan, compute_loo, laplace_posterior,
-    loo_compare, max_discrepancy, normalize_explain_dim_header, optimize_posterior,
-    parse_bound_data_value, parse_loo_result_value, parse_named_loos_value, pathfinder_posterior,
-    power_scale_sensitivity, predict_with_kind, replay_plan_certificates, sample_reduced_posterior,
-    stacking_weights, try_count_reduced_coords, try_count_state_coords, with_charts,
+    PplLaplaceOptions, PplOptimizeOptions, PplPathfinderOptions, PredictKind, SampleConfig,
+    SbcConfig, SbcMode, attach_emits, audit_plan, compute_loo, laplace_posterior, loo_compare,
+    max_discrepancy, normalize_explain_dim_header, optimize_posterior, parse_bound_data_value,
+    parse_loo_result_value, parse_named_loos_value, pathfinder_posterior, power_scale_sensitivity,
+    predict_with_kind, replay_plan_certificates, sample_reduced_posterior, stacking_weights,
+    try_count_reduced_coords, try_count_state_coords, with_charts,
 };
 use numenomics_model::{DecisionStatus, FileId, Model, VarKind, check_model};
 use numenomics_passes::{
@@ -532,11 +537,7 @@ fn unknown_subcommand(name: &str) -> String {
 /// Returns an error string if the file cannot be read, JSON is malformed, or a
 /// value does not match the expected type.
 pub fn load_json_data(path: &Path, model: &Model) -> Result<BoundData, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read data file `{}`: {e}", path.display()))?;
-    let val: Value = serde_json::from_str(&raw)
-        .map_err(|e| format!("failed to parse JSON data `{}`: {e}", path.display()))?;
-    load_json_value_data(&val, model)
+    load_model_data_file(path, model)
 }
 
 /// Loads bound data from an in-memory JSON value matching the declarations in `model`.
@@ -1976,19 +1977,7 @@ fn cmd_predict(args: &PredictArgs) -> Result<String, String> {
         Some(&fit.model_name),
         &args.fit.display().to_string(),
     )?;
-    let raw = fs::read_to_string(&args.newdata).map_err(|e| {
-        format!(
-            "failed to read newdata file `{}`: {e}",
-            args.newdata.display()
-        )
-    })?;
-    let val: Value = serde_json::from_str(&raw).map_err(|e| {
-        format!(
-            "failed to parse JSON newdata `{}`: {e}",
-            args.newdata.display()
-        )
-    })?;
-    let mut newdata = PredictData::from_json_value(&val, &model)?;
+    let mut newdata = load_predict_data_file(&args.newdata, &model)?;
     newdata.allow_new_levels = args.allow_new_levels;
     let pred = predict_with_kind(&fit, &newdata, args.kind, args.seed)?;
     if args.json {

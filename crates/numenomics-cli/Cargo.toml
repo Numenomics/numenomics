@@ -35,6 +35,7 @@ numenomics-passes = { version = "0.9.1", path = "../numenomics-passes" }
 numenomics-ref = { version = "0.9.1", path = "../numenomics-ref" }
 numenomics-stan-import = { version = "0.9.1", path = "../numenomics-stan-import" }
 numenomics-syntax = { version = "0.9.1", path = "../numenomics-syntax" }
+parquet = { version = "54", default-features = false, features = ["snap", "flate2", "zstd"] }
 serde.workspace = true
 serde_json.workspace = true
 

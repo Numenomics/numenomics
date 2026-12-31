@@ -12,7 +12,10 @@ struct CommandHelp {
 
 const JSON: (&str, &str) = ("--json", "Print one JSON document");
 const MODEL: (&str, &str) = ("--model <name>", "Entry model when the file has several");
-const DATA: (&str, &str) = ("--data <data.json>", "Dimension sizes and data values");
+const DATA: (&str, &str) = (
+    "--data <data.json|csv|tsv|parquet>",
+    "Dimension sizes and data values (JSON, CSV, TSV, or Parquet)",
+);
 const CHAINS: (&str, &str) = ("--chains <N>", "Number of Markov chains");
 const WARMUP: (&str, &str) = ("--warmup <N>", "Warmup iterations per chain");
 const DRAWS: (&str, &str) = ("--draws <N>", "Draws per chain after warmup");

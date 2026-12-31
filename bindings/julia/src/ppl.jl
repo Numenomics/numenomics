@@ -104,6 +104,8 @@ struct NumFit
     converged::Union{Bool, Nothing}
     hessian_method::Union{String, Nothing}
     hessian_regularized::Union{Bool, Nothing}
+    group_encodings::Dict{String, Vector{String}}
+    dim_encodings::Dict{String, Vector{String}}
 end
 
 function Base.show(io::IO, fit::NumFit)
@@ -283,7 +285,11 @@ function _float_or_nothing(v)::Union{Float64, Nothing}
     return v === nothing ? nothing : Float64(v)
 end
 
-function _parse_numfit(json_str::String)::NumFit
+function _parse_numfit(
+    json_str::String;
+    group_encodings::Dict{String, Vector{String}} = Dict{String, Vector{String}}(),
+    dim_encodings::Dict{String, Vector{String}} = Dict{String, Vector{String}}(),
+)::NumFit
     obj = JSON3.read(json_str)
     schema_version = String(obj[:schema_version])
     schema_version == "numfit/v1" ||
@@ -383,6 +389,8 @@ function _parse_numfit(json_str::String)::NumFit
         _bool_or_nothing(get(obj, :converged, nothing)),
         _str_or_nothing(get(obj, :hessian_method, nothing)),
         _bool_or_nothing(get(obj, :hessian_regularized, nothing)),
+        group_encodings,
+        dim_encodings,
     )
 end
 
@@ -443,7 +451,7 @@ function explain_num(
     optimize::Integer = 6,
 )::Dict{String, Any}
     src = String(source)
-    data_str = _ppl_encode_json(data)
+    data_str, _, _ = _resolve_ppl_data(src, data; model = model)
     m_arg = _opt_cstr(model)
     out_ref = Ref{Ptr{Cchar}}(C_NULL)
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
@@ -488,7 +496,7 @@ function audit_num(
     model::Union{Nothing, AbstractString} = nothing,
 )::Dict{String, Any}
     src = String(source)
-    data_str = _ppl_encode_json(data)
+    data_str, _, _ = _resolve_ppl_data(src, data; model = model)
     m_arg = _opt_cstr(model)
     out_ref = Ref{Ptr{Cchar}}(C_NULL)
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
@@ -579,7 +587,7 @@ function sample_num(
     mode::AbstractString = "cascade",
 )::NumFit
     src = String(source)
-    data_str = _ppl_encode_json(data)
+    data_str, group_enc, dim_enc = _resolve_ppl_data(src, data; model = model)
     m_arg = _opt_cstr(model)
     mode_str = String(mode)
     sym_name, sym_ptr = _resolve_sample_symbol(mode_str)
@@ -654,7 +662,11 @@ function sample_num(
         end
     end
     _check_status(status, err_ref)
-    return _parse_numfit(_ppl_take_json_string(out_ref))
+    return _parse_numfit(
+        _ppl_take_json_string(out_ref);
+        group_encodings = group_enc,
+        dim_encodings = dim_enc,
+    )
 end
 
 """
@@ -683,7 +695,7 @@ function optimize_num(
     seed::Integer = 42,
 )::Dict{String, Any}
     src = String(source)
-    data_str = _ppl_encode_json(data)
+    data_str, _, _ = _resolve_ppl_data(src, data; model = model)
     m_arg = _opt_cstr(model)
     sym_ptr = _require_v010_symbol(:numenomics_ppl_optimize, "optimize_num")
     out_ref = Ref{Ptr{Cchar}}(C_NULL)
@@ -746,7 +758,7 @@ function laplace_num(
     seed::Integer = 42,
 )::NumFit
     src = String(source)
-    data_str = _ppl_encode_json(data)
+    data_str, group_enc, dim_enc = _resolve_ppl_data(src, data; model = model)
     m_arg = _opt_cstr(model)
     sym_ptr = _require_v010_symbol(:numenomics_ppl_laplace, "laplace_num")
     out_ref = Ref{Ptr{Cchar}}(C_NULL)
@@ -783,7 +795,11 @@ function laplace_num(
         )
     end
     _check_status(status, err_ref)
-    return _parse_numfit(_ppl_take_json_string(out_ref))
+    return _parse_numfit(
+        _ppl_take_json_string(out_ref);
+        group_encodings = group_enc,
+        dim_encodings = dim_enc,
+    )
 end
 
 function laplace_num(lowered::TuringLoweringResult; kwargs...)::NumFit
@@ -808,7 +824,7 @@ function pathfinder_num(
     seed::Integer = 42,
 )::NumFit
     src = String(source)
-    data_str = _ppl_encode_json(data)
+    data_str, group_enc, dim_enc = _resolve_ppl_data(src, data; model = model)
     m_arg = _opt_cstr(model)
     sym_ptr = _require_v010_symbol(:numenomics_ppl_pathfinder, "pathfinder_num")
     out_ref = Ref{Ptr{Cchar}}(C_NULL)
@@ -847,7 +863,11 @@ function pathfinder_num(
         )
     end
     _check_status(status, err_ref)
-    return _parse_numfit(_ppl_take_json_string(out_ref))
+    return _parse_numfit(
+        _ppl_take_json_string(out_ref);
+        group_encodings = group_enc,
+        dim_encodings = dim_enc,
+    )
 end
 
 function pathfinder_num(lowered::TuringLoweringResult; kwargs...)::NumFit
@@ -932,7 +952,7 @@ function log_density_num(
     model::Union{Nothing, AbstractString} = nothing,
 )::Float64
     src = String(source)
-    data_str = _ppl_encode_json(data)
+    data_str, _, _ = _resolve_ppl_data(src, data; model = model)
     params_str = _ppl_encode_json(params)
     m_arg = _opt_cstr(model)
     out_ref = Ref{Ptr{Cchar}}(C_NULL)
@@ -1053,7 +1073,7 @@ Compute Hurwitz-Zeta debiased PSIS-LOO-CV and WAIC diagnostics for a [`NumFit`](
 artifact against `data`.
 """
 function loo_num(fit::NumFit, data = nothing)::Dict{String, Any}
-    data_str = _ppl_encode_json(data)
+    data_str, _, _ = _resolve_ppl_data(fit.num_source, data; model = fit.model_name)
     out_ref = Ref{Ptr{Cchar}}(C_NULL)
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
     status = ccall(
@@ -1109,7 +1129,7 @@ function priorsense_num(
     data = nothing;
     alpha::Real = 1.05,
 )::Dict{String, Any}
-    data_str = _ppl_encode_json(data)
+    data_str, _, _ = _resolve_ppl_data(fit.num_source, data; model = fit.model_name)
     out_ref = Ref{Ptr{Cchar}}(C_NULL)
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
     status = ccall(
@@ -1142,7 +1162,13 @@ function predict_num(
     seed::Integer = 42,
     kind::AbstractString = "predict",
 )::Dict{String, Any}
-    newdata_str = _ppl_encode_json(newdata)
+    newdata_str = if newdata isa TabularDataResult
+        newdata.data_json
+    elseif _is_tabular_input(newdata)
+        _prepare_predict_tabular(fit, newdata)
+    else
+        _ppl_encode_json(newdata)
+    end
     kind_str = String(kind)
     out_ref = Ref{Ptr{Cchar}}(C_NULL)
     err_ref = Ref{Ptr{Cvoid}}(C_NULL)
@@ -1227,7 +1253,7 @@ function sbc_num(
     mode::AbstractString = "prior",
 )::Dict{String, Any}
     src = String(source)
-    data_str = _ppl_encode_json(data)
+    data_str, _, _ = _resolve_ppl_data(src, data; model = model)
     m_arg = _opt_cstr(model)
     pb_arg = primed_bounds === nothing ? C_NULL : _ppl_encode_json(primed_bounds)
     mode_str = String(mode)

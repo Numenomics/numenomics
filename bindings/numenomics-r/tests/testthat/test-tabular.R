@@ -1,0 +1,181 @@
+schools_num <- "
+model schools[School, Obs](
+  school: index[School][Obs],
+  y: real[Obs]
+) {
+  mu ~ normal(0, 5)
+  tau: positive ~ half_normal(5)
+  sigma: positive ~ exponential(1)
+  plate g in School { alpha[g] ~ normal(mu, tau) }
+  plate i in Obs { observe y[i] ~ normal(alpha[school[i]], sigma) }
+}
+"
+
+design_num <- "
+model hier_reg[Group, K, Obs](
+  X: real[Obs, K],
+  group: index[Group][Obs],
+  y: real[Obs]
+) {
+  mu: real[K] ~ normal(0, 5)
+  sigma: positive ~ half_normal(2)
+  plate g in Group { alpha[g] ~ normal(0, 2) }
+  plate i in Obs { observe y[i] ~ normal(alpha[group[i]] + dot(X[i], mu), sigma) }
+}
+"
+
+bt_num <- "
+model bradley_terry[Team, Match](
+  home_team: index[Team][Match],
+  away_team: index[Team][Match],
+  y: real[Match]
+) {
+  sigma: positive ~ exponential(1)
+  plate t in Team { ability[t] ~ normal(0, 2) }
+  plate m in Match { observe y[m] ~ normal(ability[home_team[m]] - ability[away_team[m]], sigma) }
+}
+"
+
+test_that("prepare_tabular_data handles data.frame, tibble, character, and factor columns", {
+  df_char <- data.frame(
+    school = c("Lincoln", "Adams", "Lincoln", "O'Brien"),
+    y = c(12.5, 8.0, 14.0, -1.5),
+    stringsAsFactors = FALSE
+  )
+  res <- prepare_tabular_data(df_char, schools_num)
+  expect_equal(res$dims$School, 3L)
+  expect_equal(res$dims$Obs, 4L)
+  expect_equal(res$group_encodings$school, c("Adams", "Lincoln", "O'Brien"))
+  expect_equal(res$dim_encodings$School, c("Adams", "Lincoln", "O'Brien"))
+  expect_equal(as.integer(res$data$school), c(1L, 0L, 1L, 2L))
+  expect_equal(as.numeric(res$data$y), c(12.5, 8.0, 14.0, -1.5))
+
+  # Explicit factor level ordering (including unused level) is preserved deterministically
+  df_fac <- data.frame(
+    school = factor(c("Zeta", "Alpha", "Zeta"), levels = c("Zeta", "Alpha", "Unused")),
+    y = c(1.0, 2.0, 3.0)
+  )
+  res_fac <- prepare_tabular_data(df_fac, schools_num)
+  expect_equal(res_fac$dims$School, 3L)
+  expect_equal(res_fac$group_encodings$school, c("Zeta", "Alpha", "Unused"))
+  expect_equal(as.integer(res_fac$data$school), c(0L, 1L, 0L))
+
+  # Tibble subclass (tbl_df / tbl / data.frame) works identically without requiring tibble pkg
+  tbl_df <- structure(df_char, class = c("tbl_df", "tbl", "data.frame"))
+  res_tbl <- prepare_tabular_data(tbl_df, schools_num)
+  expect_equal(res_tbl$group_encodings$school, c("Adams", "Lincoln", "O'Brien"))
+  expect_equal(as.integer(res_tbl$data$school), c(1L, 0L, 1L, 2L))
+})
+
+test_that("prepare_tabular_data shares unified dictionary across index columns with same codomain", {
+  df_bt <- data.frame(
+    home_team = c("A", "B"),
+    away_team = c("B", "C"),
+    y = c(1.2, -0.5),
+    stringsAsFactors = FALSE
+  )
+  res <- prepare_tabular_data(df_bt, bt_num)
+  expect_equal(res$dims$Team, 3L)
+  expect_equal(res$dims$Match, 2L)
+  expect_equal(res$dim_encodings$Team, c("A", "B", "C"))
+  expect_equal(as.integer(res$data$home_team), c(0L, 1L))
+  expect_equal(as.integer(res$data$away_team), c(1L, 2L))
+
+  df_mixed <- data.frame(
+    home_team = c(0L, 1L),
+    away_team = c("B", "C"),
+    y = c(1.2, -0.5),
+    stringsAsFactors = FALSE
+  )
+  expect_error(prepare_tabular_data(df_mixed, bt_num), "cannot mix raw integer IDs")
+})
+
+test_that("tabular import strictly rejects automatic contrast coding for factors and strings", {
+  lin_num <- "
+model lin[Obs](x: real[Obs], y: real[Obs]) {
+  b ~ normal(0, 2)
+  plate i in Obs { observe y[i] ~ normal(b * x[i], 1) }
+}
+"
+  df_char <- data.frame(x = c("ctrl", "trt"), y = c(1.0, 2.5), stringsAsFactors = FALSE)
+  expect_error(prepare_tabular_data(df_char, lin_num), "contrast coding")
+
+  df_fac <- data.frame(x = factor(c("ctrl", "trt")), y = c(1.0, 2.5))
+  expect_error(prepare_tabular_data(df_fac, lin_num), "contrast coding")
+
+  df_design <- data.frame(
+    `X[0]` = c(1.0, 1.0),
+    `X[1]` = factor(c("urban", "rural")),
+    group = c("North", "South"),
+    y = c(2.1, 3.4),
+    check.names = FALSE,
+    stringsAsFactors = FALSE
+  )
+  expect_error(prepare_tabular_data(df_design, design_num), "contrast coding")
+})
+
+test_that("tabular import rejects NA, NaN, Inf, empty frames, duplicate names, and unsupported columns", {
+  expect_error(
+    prepare_tabular_data(data.frame(school = c("A", "B"), y = c(1.0, NA_real_), stringsAsFactors = FALSE), schools_num),
+    "row 2.*`y`"
+  )
+  expect_error(
+    prepare_tabular_data(data.frame(school = c("A", "B"), y = c(NaN, 2.0), stringsAsFactors = FALSE), schools_num),
+    "row 1.*`y`"
+  )
+  expect_error(
+    prepare_tabular_data(data.frame(school = c("A", "B"), y = c(1.0, Inf), stringsAsFactors = FALSE), schools_num),
+    "row 2.*`y`"
+  )
+  expect_error(
+    prepare_tabular_data(data.frame(school = factor(c("A", NA)), y = c(1.0, 2.0)), schools_num),
+    "row 2.*`school`"
+  )
+  expect_error(
+    prepare_tabular_data(data.frame(school = character(0), y = numeric(0)), schools_num),
+    "0 data rows"
+  )
+  expect_error(
+    prepare_tabular_data(data.frame(), schools_num),
+    "0 columns"
+  )
+
+  dup_df <- data.frame(a = c(1.0, 2.0), b = c(3.0, 4.0))
+  names(dup_df) <- c("y", "y")
+  expect_error(prepare_tabular_data(dup_df, schools_num), "duplicate column")
+
+  list_df <- data.frame(school = c("A", "B"), stringsAsFactors = FALSE)
+  list_df$y <- list(1.0, 2.0)
+  expect_error(prepare_tabular_data(list_df, schools_num), "unsupported list-column")
+
+  date_df <- data.frame(school = c("A", "B"), y = as.Date(c("2026-01-01", "2026-01-02")), stringsAsFactors = FALSE)
+  expect_error(prepare_tabular_data(date_df, schools_num), "unsupported date/time")
+})
+
+test_that("sample_num, explain_num, audit_num, loo_num, and predict accept data.frame directly", {
+  df <- data.frame(
+    school = factor(c("Lincoln", "Adams", "Lincoln", "Adams")),
+    y = c(12.5, 8.0, 14.0, 7.5)
+  )
+  exp_res <- explain_num(schools_num, df)
+  expect_equal(exp_res$model, "schools")
+
+  aud_res <- audit_num(schools_num, df)
+  expect_true(aud_res$passed)
+
+  fit <- sample_num(schools_num, df, chains = 2L, warmup = 40L, draws = 40L, seed = 42)
+  expect_s3_class(fit, "numfit")
+  expect_equal(fit$group_encodings$school, c("Adams", "Lincoln"))
+  expect_equal(fit$dim_encodings$School, c("Adams", "Lincoln"))
+  expect_equal(fit$dim_sizes$School, 2L)
+  expect_equal(fit$dim_sizes$Obs, 4L)
+
+  loo <- loo_num(fit, df)
+  expect_length(loo$pointwise_elpd, 4L)
+
+  # Predict with tabular newdata including 1 seen level ("Lincoln") and 1 unseen ("Zeta")
+  new_df <- data.frame(school = c("Lincoln", "Zeta"), stringsAsFactors = FALSE)
+  pred <- predict(fit, new_df, allow_new_levels = TRUE, seed = 7L)
+  expect_equal(pred$n_obs, 2L)
+  expect_equal(pred$n_unseen_groups_drawn, 1L)
+})
