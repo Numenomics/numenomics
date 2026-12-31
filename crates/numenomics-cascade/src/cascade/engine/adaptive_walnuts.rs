@@ -409,6 +409,64 @@ fn cascade_hist_cap(dim: usize) -> usize {
     }
 }
 
+/// Verify that Stage-0 draws in `metric`-whitened coordinates `(u = S^{-1} x, h = S^T g)` satisfy
+/// the Gaussian identity `Var(u_j) ≈ 1` and `Var(h_j) ≈ 1` individually (not merely their ratio
+/// `Var(u_j) / Var(h_j)`, which can cancel on skewed or curved non-Gaussian posteriors).
+/// Requires at least 64 pooled draws so short low-chain warmups never preserve a stale MAP factor.
+#[allow(clippy::cast_precision_loss)]
+fn whitened_stage0_matches_gaussian(u_list: &[Vec<f64>], h_list: &[Vec<f64>], d: usize) -> bool {
+    let n = u_list.len().min(h_list.len());
+    if n < 64 || d == 0 {
+        return false;
+    }
+    let inv_n = 1.0 / (n as f64);
+    let inv_nm1 = 1.0 / ((n - 1) as f64);
+    let mut abs_lu = Vec::with_capacity(d);
+    let mut abs_lh = Vec::with_capacity(d);
+    let mut log_det_ratio = 0.0_f64;
+    for j in 0..d {
+        let mut mu = 0.0_f64;
+        let mut mh = 0.0_f64;
+        for t in 0..n {
+            mu += u_list[t][j];
+            mh += h_list[t][j];
+        }
+        mu *= inv_n;
+        mh *= inv_n;
+        let mut vu = 0.0_f64;
+        let mut vh = 0.0_f64;
+        for t in 0..n {
+            let du = u_list[t][j] - mu;
+            let dh = h_list[t][j] - mh;
+            vu += du * du;
+            vh += dh * dh;
+        }
+        vu *= inv_nm1;
+        vh *= inv_nm1;
+        if !vu.is_finite()
+            || !vh.is_finite()
+            || !(0.30..=3.3).contains(&vu)
+            || !(0.30..=3.3).contains(&vh)
+        {
+            return false;
+        }
+        let lu = vu.ln();
+        let lh = vh.ln();
+        abs_lu.push(lu.abs());
+        abs_lh.push(lh.abs());
+        log_det_ratio += 0.5 * (lu - lh);
+    }
+    let w_scale = metric_scale_ratio(0.0, log_det_ratio, d);
+    if !w_scale.is_finite() || !(0.65..=1.55).contains(&w_scale) {
+        return false;
+    }
+    abs_lu.sort_by(f64::total_cmp);
+    abs_lh.sort_by(f64::total_cmp);
+    let med_u = abs_lu[abs_lu.len() / 2];
+    let med_h = abs_lh[abs_lh.len() / 2];
+    med_u <= 0.45 && med_h <= 0.45
+}
+
 /// Build a dense Fisher [`LowRankDiagMetric`] directly from a Phase-0 Laplace inverse-Hessian
 /// Cholesky factor `L` (`M^{-1} = L L^T`), clamping relative diagonal scales and validating
 /// correlation conditioning (`min_diag(L_corr) >= 1e-2`), dynamic range (`max_sd / min_sd <= 100`),
@@ -2617,13 +2675,17 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         None => (Vec::new(), None, None),
     };
     let explored = explored_metric.is_some();
+    // Reuse Phase-0 `local_chol` for medium-D single-basin targets (`8 <= d <= max_dense_dim`).
+    // At low dimension (`d < 8`), Stage-0/1 diagonal equilibration is negligible cost while a
+    // single skewed/boundary-hugging scale parameter (e.g. `sigma > 0`) can dominate the MAP
+    // Hessian relative to the bulk posterior.
     let mut metric_seeded_from_chol = false;
     let mut metric = if let Some(m) = explored_metric {
         m
     } else if let Some(b0) = basins.first() {
         if basins.len() == 1
             && cfg.allow_dense_metric
-            && d >= 2
+            && d >= 8
             && d <= cfg.max_dense_dim.min(MAX_DENSE_SPD_DIM)
             && let Some(ref chol) = b0.local_chol
             && let Some(m_chol) = metric_from_local_chol(chol, &b0.diag_scale, d)
@@ -2787,6 +2849,7 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     // Skipped when basin exploration already confirmed a single surviving basin and supplied
     // warm typical-set starts, fitted metric, and adapted step size.
     // ------------------------------------------------------------------------
+    let mut metric_is_map_chol = metric_seeded_from_chol;
     if explored_unimodal && explored_step_size.is_some() {
         step_cursor = s0;
     } else if s0 > 0 && !warm_deadline.is_some_and(|dl| dl.passed()) {
@@ -2827,13 +2890,14 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
 
         let old_ld = metric.log_det_inv_mass();
         // The search has fitted a metric to more draws than this stage has. When Stage 0 was
-        // seeded with Phase-0 `local_chol` (`d <= 96`) and equilibrated cleanly with zero
-        // divergences and well-matched whitened scales, preserve the dense correlation structure
-        // into Stage 1 instead of discarding it back to diagonal.
+        // seeded with Phase-0 `local_chol` (`8 <= d <= 96`) and equilibrated cleanly with zero
+        // divergences and `>= 64` draws whose whitened `(u, h)` coordinates individually satisfy
+        // `Var(u_j) ≈ 1` and `Var(h_j) ≈ 1`, preserve the dense correlation structure into Stage 1
+        // instead of discarding it back to diagonal.
         let s0_divs: u64 = ws0.iter().map(|w| w.stats.divergences).sum();
         let keep_chol_metric = metric_seeded_from_chol && s0_divs == 0 && {
             let (s0_pos, s0_grad) = collect_pooled_histories(&states, 512);
-            if s0_pos.len() >= 16 {
+            if s0_pos.len() >= 64 {
                 let mut u_list = Vec::with_capacity(s0_pos.len());
                 let mut h_list = Vec::with_capacity(s0_pos.len());
                 for (x, g) in s0_pos.iter().zip(&s0_grad) {
@@ -2844,28 +2908,12 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
                     u_list.push(u);
                     h_list.push(h);
                 }
-                let ones = vec![1.0_f64; d];
-                let w_diag = fit_fisher_diagonal_from_history(&u_list, &h_list, &ones);
-                let log_det_w: f64 = w_diag
-                    .iter()
-                    .map(|&v| {
-                        if v > 0.0 && v.is_finite() {
-                            v.ln()
-                        } else {
-                            f64::NAN
-                        }
-                    })
-                    .sum();
-                let w_scale = metric_scale_ratio(0.0, log_det_w, d);
-                w_scale.is_finite()
-                    && (0.35..=3.0).contains(&w_scale)
-                    && w_diag
-                        .iter()
-                        .all(|&v| v.is_finite() && (0.20..=5.0).contains(&v))
+                whitened_stage0_matches_gaussian(&u_list, &h_list, d)
             } else {
                 false
             }
         };
+        metric_is_map_chol = !explored && keep_chol_metric;
         let new_metric = if explored || keep_chol_metric {
             metric.clone()
         } else {
@@ -3339,7 +3387,8 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         let struct_changed = old_dense != new_metric.has_dense()
             || old_plate != new_metric.has_plate()
             || (old_rank == 0) != (new_metric.rank() == 0)
-            || !(0.35..=3.0).contains(&scale);
+            || !(0.35..=3.0).contains(&scale)
+            || (metric_is_map_chol && !metric_is_stable(&metric, &new_metric));
         metric = new_metric;
         for st in &mut states {
             st.reset_adapter_after_reparam();
@@ -6044,5 +6093,41 @@ mod tests {
         assert!(metric_from_local_chol(&l, &[20.0, 1.0], 2).is_none());
         assert!(metric_from_local_chol(&[1.0, 0.0, f64::NAN, 1.0], &[1.0, 1.0], 2).is_none());
         assert!(metric_from_local_chol(&[1.0], &[1.0], 1).is_none());
+    }
+
+    #[test]
+    fn whitened_stage0_matches_gaussian_rejects_cancelled_non_gaussian_variances() {
+        let d = 8_usize;
+        let n = 80_usize;
+        let mut rng = sampling::stream(0x57A6_E001, PhaseDomain::Pilot, 0, StreamTag::Proposal, 0);
+        // Unit-variance Gaussian `(u, h)`: Var(u_j) ≈ 1, Var(h_j) ≈ 1 -> accepted.
+        let mut u_ok = Vec::with_capacity(n);
+        let mut h_ok = Vec::with_capacity(n);
+        for _ in 0..n {
+            let u: Vec<f64> = (0..d).map(|_| rng.normal_f64()).collect();
+            let h: Vec<f64> = u.iter().map(|&v| -v).collect();
+            u_ok.push(u);
+            h_ok.push(h);
+        }
+        assert!(whitened_stage0_matches_gaussian(&u_ok, &h_ok, d));
+
+        // Too few draws (< 64) must fail closed.
+        assert!(!whitened_stage0_matches_gaussian(
+            &u_ok[..32],
+            &h_ok[..32],
+            d
+        ));
+
+        // Curved/non-Gaussian scaling where BOTH Var(u) ≈ 4 and Var(h) ≈ 4: their ratio
+        // Var(u)/Var(h) == 1 cancels out in Fisher diagonal, so individual checks must reject it.
+        let u_bad: Vec<Vec<f64>> = u_ok
+            .iter()
+            .map(|r| r.iter().map(|&v| 2.0 * v).collect())
+            .collect();
+        let h_bad: Vec<Vec<f64>> = h_ok
+            .iter()
+            .map(|r| r.iter().map(|&v| 2.0 * v).collect())
+            .collect();
+        assert!(!whitened_stage0_matches_gaussian(&u_bad, &h_bad, d));
     }
 }
