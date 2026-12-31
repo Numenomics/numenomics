@@ -1,11 +1,14 @@
-//! Layer-2 single-source-of-truth Rust admission gates and `plan_validator` differential
-//! wire types matching `NumenomicsPlan.DiffRef` in `Numenomics/pudding@7693f8fb`.
+//! Layer-2 `plan_validator` differential wire schemas and v0.10.0 spec-conformance helpers
+//! matching `NumenomicsPlan.DiffRef` in `Numenomics/pudding@7693f8fb`.
 //!
-//! Covers all four offline Layer-2 differential subcommands at **0 ns sampling hot-path cost**:
-//! - `walnuts-diff/v1` (`check-walnuts`)
-//! - `exact-norm-cert/v1` (`check-cert`)
-//! - `structural-diff/v1` (`check-structural`)
-//! - `sampler-gates-diff/v1` (`check-sampler-gates`)
+//! **Zero shadow predicates for shipped code**: all shipped production predicates live
+//! exclusively in their owning crates (`numenomics-kernels::walnuts`, `numenomics-algo::nuts`,
+//! `numenomics-passes::audit_normalization_provenance`) and are called directly by both
+//! production execution paths and the offline CI harness at **0 ns sampling hot-path cost**.
+//!
+//! Unshipped `v0.10.0` spec gates whose production pass/sampler is not yet merged on `main`
+//! live explicitly under [`spec_conformance`] and are tagged `spec_conformance` (never
+//! `production_backed`) in the differential fuzz manifest.
 
 use serde::{Deserialize, Serialize};
 
@@ -26,11 +29,11 @@ pub const SAMPLER_GATES_DIFF_V1_SCHEMA: &str = "sampler-gates-diff/v1";
 pub const ESS_ASIS_SHARPNESS_THRESHOLD_X1000: u64 = 7500;
 
 // ============================================================================
-// Part 1: WALNUTS Core Differential Primitives (`walnuts-diff/v1`)
+// Part 1: WALNUTS Core Differential Wire Types (`walnuts-diff/v1`)
 // ============================================================================
 
-/// Exact deterministic WALNUTS micro-step outcome matching `walnuts_leapfrog_step_with_h`
-/// in `crates/numenomics-algo/src/nuts.rs` when `level_rng` is `None`.
+/// Wire enum matching `numenomics_algo::nuts::WalnutsDeterministicVerdict` and
+/// `NumenomicsPlan.DiffRef.WalnutsStepVerdict`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WalnutsStepVerdict {
     /// Step accepted at dyadic level `k`.
@@ -39,34 +42,6 @@ pub enum WalnutsStepVerdict {
     ReversibilityRejected,
     /// Forward error exceeded `tol` while `k < k_max`; subdivide finer.
     ContinueFiner,
-}
-
-/// Exact overflow-free integer-scaled symmetric energy-error guard `|H_end - H_start| <= max_dh`.
-#[must_use]
-pub const fn walnuts_energy_guard_int(h_start: i64, h_end: i64, max_dh: u64) -> bool {
-    h_end.abs_diff(h_start) <= max_dh
-}
-
-/// Exact deterministic WALNUTS micro-step verdict at dyadic level `k <= k_max`, matching
-/// `walnuts_leapfrog_step_with_h` (`level_rng = None`) and `NumenomicsPlan.DiffRef`.
-#[must_use]
-pub fn walnuts_deterministic_step(
-    k: usize,
-    k_max: usize,
-    fwd_err: u64,
-    tol: u64,
-    rev_errors: &[Option<u64>],
-) -> WalnutsStepVerdict {
-    if k < k_max && fwd_err > tol {
-        WalnutsStepVerdict::ContinueFiner
-    } else if rev_errors
-        .iter()
-        .any(|e| matches!(*e, Some(err) if err <= tol))
-    {
-        WalnutsStepVerdict::ReversibilityRejected
-    } else {
-        WalnutsStepVerdict::Accepted
-    }
 }
 
 /// One differential test case for `plan_validator check-walnuts`.
@@ -213,11 +188,15 @@ pub enum CertModifier {
 }
 
 /// One factor entry inside an `exact-norm-cert/v1` test case.
+///
+/// Note: `RawPotential {}` uses an empty struct variant rather than a unit variant so Serde's
+/// internally tagged `#[serde(tag = "kind", deny_unknown_fields)]` strictly rejects any extra
+/// fields (e.g. `{"kind":"RawPotential","extra":1}`), matching `PlanValidator.lean:876-878`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
 pub enum CertFactor {
     /// Arbitrary unnormalized potential (`target += ...`).
-    RawPotential,
+    RawPotential {},
     /// Proper distribution prior factor targeting variable `target`.
     PriorDist {
         /// Target variable index.
@@ -295,7 +274,7 @@ impl ConjugatePair {
     }
 }
 
-/// Input specification for [`check_conjugate_collapse`].
+/// Input specification for [`spec_conformance::check_conjugate_collapse`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ConjugateCollapseInput {
@@ -317,7 +296,7 @@ pub struct ConjugateCollapseInput {
     pub support_bounds_ref_latent: bool,
 }
 
-/// Verdict returned by [`check_conjugate_collapse`].
+/// Verdict returned by [`spec_conformance::check_conjugate_collapse`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConjugateCollapseVerdict {
     /// Whether conjugate marginalization is admitted.
@@ -328,46 +307,7 @@ pub struct ConjugateCollapseVerdict {
     pub redraw: Option<RedrawFamily>,
 }
 
-/// Single-source-of-truth Rust admission gate for non-Gaussian conjugate collapse,
-/// matching `NumenomicsPlan.DiffRef.checkConjugateCollapse` 1-for-1.
-#[must_use]
-pub const fn check_conjugate_collapse(input: &ConjugateCollapseInput) -> ConjugateCollapseVerdict {
-    let dim_valid = if input.group_count == 0 {
-        false
-    } else {
-        match input.pair {
-            ConjugatePair::BetaBinomial | ConjugatePair::GammaPoisson => {
-                input.latent_dim == input.group_count
-            }
-            ConjugatePair::DirichletMultinomial => {
-                input.latent_dim.is_multiple_of(input.group_count)
-                    && input.latent_dim / input.group_count >= 2
-            }
-        }
-    };
-    let admitted = input.group_count >= 1
-        && dim_valid
-        && !input.has_factor_modifiers
-        && input.isolated_fiber
-        && input.hyperparams_positive
-        && input.obs_in_domain
-        && !input.support_bounds_ref_latent;
-    if admitted {
-        ConjugateCollapseVerdict {
-            admitted: true,
-            collapsed_dim: input.latent_dim,
-            redraw: Some(input.pair.redraw_family()),
-        }
-    } else {
-        ConjugateCollapseVerdict {
-            admitted: false,
-            collapsed_dim: 0,
-            redraw: None,
-        }
-    }
-}
-
-/// Input specification for [`check_thin_qr`].
+/// Input specification for [`spec_conformance::check_thin_qr`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ThinQrInput {
@@ -385,19 +325,7 @@ pub struct ThinQrInput {
     pub scaled_stan_qr: bool,
 }
 
-/// Single-source-of-truth Rust admission gate for Thin-QR orthogonalization,
-/// matching `NumenomicsPlan.DiffRef.checkThinQr` 1-for-1.
-#[must_use]
-pub const fn check_thin_qr(input: &ThinQrInput) -> bool {
-    input.n_pred >= 1
-        && input.n_pred <= input.n_obs
-        && input.data_only_design
-        && input.r_nonsingular
-        && input.linear_predictor_only
-        && (!input.scaled_stan_qr || input.n_obs >= 2)
-}
-
-/// Input specification for [`check_helmert_collapse`].
+/// Input specification for [`spec_conformance::check_helmert_collapse`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct HelmertCollapseInput {
@@ -415,7 +343,7 @@ pub struct HelmertCollapseInput {
     pub support_bounds_ref_group: bool,
 }
 
-/// Verdict returned by [`check_helmert_collapse`].
+/// Verdict returned by [`spec_conformance::check_helmert_collapse`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HelmertCollapseVerdict {
     /// Whether Helmert intercept-mean collapse is admitted.
@@ -424,29 +352,8 @@ pub struct HelmertCollapseVerdict {
     pub reduced_dim: usize,
 }
 
-/// Single-source-of-truth Rust admission gate for Helmert intercept-mean collapse,
-/// matching `NumenomicsPlan.DiffRef.checkHelmertCollapse` 1-for-1.
-#[must_use]
-pub const fn check_helmert_collapse(input: &HelmertCollapseInput) -> HelmertCollapseVerdict {
-    let admitted = input.n_groups >= 2
-        && input.gaussian_intercept_prior
-        && input.gaussian_group_prior
-        && input.additive_with_intercept
-        && input.isolated_from_other_factors
-        && !input.support_bounds_ref_group;
-    let reduced_dim = if admitted {
-        input.n_groups - 1
-    } else {
-        input.n_groups
-    };
-    HelmertCollapseVerdict {
-        admitted,
-        reduced_dim,
-    }
-}
-
-/// Input specification for [`check_partial_centering`] using exact rational scaling
-/// `alpha = alpha_num / alpha_den in [0, 1]`.
+/// Input specification for [`spec_conformance::check_partial_centering`] using exact rational
+/// scaling `alpha = alpha_num / alpha_den in [0, 1]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PartialCenteringInput {
     /// Rational numerator `alpha_num`.
@@ -459,17 +366,6 @@ pub struct PartialCenteringInput {
     pub scale_positive: bool,
     /// Whether any support bound references the partially centered variable.
     pub support_bounds_ref_var: bool,
-}
-
-/// Single-source-of-truth Rust admission gate for data-informed partial centering,
-/// matching `NumenomicsPlan.DiffRef.checkPartialCentering` 1-for-1.
-#[must_use]
-pub const fn check_partial_centering(input: &PartialCenteringInput) -> bool {
-    input.alpha_den > 0
-        && input.alpha_num <= input.alpha_den
-        && input.gaussian_parent
-        && input.scale_positive
-        && !input.support_bounds_ref_var
 }
 
 /// Supported dense and Kronecker-factorized GP covariance kernels in `v0.10.0`.
@@ -487,7 +383,7 @@ pub enum GpKernelKind {
     Matern52,
 }
 
-/// Input specification for [`check_kronecker_gp`].
+/// Input specification for [`spec_conformance::check_kronecker_gp`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct KroneckerGpInput {
@@ -509,23 +405,6 @@ pub struct KroneckerGpInput {
     pub period_positive1: bool,
     /// Whether axis-2 period is provably positive (required when `kernel2 == Periodic`).
     pub period_positive2: bool,
-}
-
-/// Single-source-of-truth Rust admission gate for Kronecker 2D GP factorization,
-/// matching `NumenomicsPlan.DiffRef.checkKroneckerGp` 1-for-1.
-#[must_use]
-pub const fn check_kronecker_gp(input: &KroneckerGpInput) -> bool {
-    let grid_matches = match input.n1.checked_mul(input.n2) {
-        Some(prod) => prod == input.total_obs,
-        None => false,
-    };
-    input.n1 >= 1
-        && input.n2 >= 1
-        && grid_matches
-        && input.hyperparams_positive
-        && input.noise_positive
-        && (!matches!(input.kernel1, GpKernelKind::Periodic) || input.period_positive1)
-        && (!matches!(input.kernel2, GpKernelKind::Periodic) || input.period_positive2)
 }
 
 /// One differential test case for `plan_validator check-structural`.
@@ -657,7 +536,7 @@ pub struct StructuralDiffBatch {
 // Part 4: `v0.10.0` Sampler Gates (`sampler-gates-diff/v1`)
 // ============================================================================
 
-/// Sampler kernel chosen by [`select_ess_asis_or_walnuts`].
+/// Sampler kernel chosen by [`spec_conformance::select_ess_asis_or_walnuts`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SelectedKernel {
     /// Elliptical Slice Sampling + Ancillarity-Sufficiency Interweaving Strategy (`ESS + ASIS`).
@@ -666,7 +545,7 @@ pub enum SelectedKernel {
     AdaptiveWalnuts,
 }
 
-/// Input specification for [`select_ess_asis_or_walnuts`].
+/// Input specification for [`spec_conformance::select_ess_asis_or_walnuts`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EssAsisGateInput {
     /// Must be `true` (warmup-only decision); `false` ALWAYS fails closed to `AdaptiveWalnuts`.
@@ -679,49 +558,136 @@ pub struct EssAsisGateInput {
     pub asis_enabled: bool,
 }
 
-/// Single-source-of-truth Rust warmup-only `ESS + ASIS` sharpness gate, matching
-/// `NumenomicsPlan.DiffRef.selectEssAsisOrWalnuts` 1-for-1.
-#[must_use]
-pub const fn select_ess_asis_or_walnuts(input: &EssAsisGateInput) -> SelectedKernel {
-    if input.decided_in_warmup
-        && input.eligible_gaussian_prior
-        && input.asis_enabled
-        && input.mean_f_lik_evals_x1000 <= ESS_ASIS_SHARPNESS_THRESHOLD_X1000
-    {
-        SelectedKernel::EssAsis
-    } else {
-        SelectedKernel::AdaptiveWalnuts
+/// Explicit `v0.10.0` **spec-conformance** reference predicates for passes and samplers
+/// whose production implementations have not yet merged on `main`.
+///
+/// These functions MUST be tagged `spec_conformance` (never `production_backed`) in the
+/// differential fuzz manifest, and MUST be replaced by calls to the owning production crate
+/// as each `v0.10.0` pass/sampler lands on `main`.
+pub mod spec_conformance {
+    use super::{
+        ConjugateCollapseInput, ConjugateCollapseVerdict, ConjugatePair,
+        ESS_ASIS_SHARPNESS_THRESHOLD_X1000, EssAsisGateInput, GpKernelKind, HelmertCollapseInput,
+        HelmertCollapseVerdict, KroneckerGpInput, PartialCenteringInput, SelectedKernel,
+        ThinQrInput,
+    };
+
+    /// `v0.10.0` spec-conformance gate for non-Gaussian conjugate collapse
+    /// (`NumenomicsPlan.DiffRef.checkConjugateCollapse`; production pass not yet on `main`).
+    #[must_use]
+    pub const fn check_conjugate_collapse(
+        input: &ConjugateCollapseInput,
+    ) -> ConjugateCollapseVerdict {
+        let dim_valid = if input.group_count == 0 {
+            false
+        } else {
+            match input.pair {
+                ConjugatePair::BetaBinomial | ConjugatePair::GammaPoisson => {
+                    input.latent_dim == input.group_count
+                }
+                ConjugatePair::DirichletMultinomial => {
+                    input.latent_dim.is_multiple_of(input.group_count)
+                        && input.latent_dim / input.group_count >= 2
+                }
+            }
+        };
+        let admitted = input.group_count >= 1
+            && dim_valid
+            && !input.has_factor_modifiers
+            && input.isolated_fiber
+            && input.hyperparams_positive
+            && input.obs_in_domain
+            && !input.support_bounds_ref_latent;
+        if admitted {
+            ConjugateCollapseVerdict {
+                admitted: true,
+                collapsed_dim: input.latent_dim,
+                redraw: Some(input.pair.redraw_family()),
+            }
+        } else {
+            ConjugateCollapseVerdict {
+                admitted: false,
+                collapsed_dim: 0,
+                redraw: None,
+            }
+        }
     }
-}
 
-/// Input specification for [`check_omelyan_mn2_gate`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(clippy::struct_excessive_bools)]
-pub struct OmelyanMn2GateInput {
-    /// Whether integrator parameters are frozen in production.
-    pub frozen_in_production: bool,
-    /// Whether the energy-error guard is symmetric (`|ΔH| <= max_dh`).
-    pub symmetric_dh_guard: bool,
-    /// Whether `max_dh > 0`.
-    pub max_dh_positive: bool,
-    /// Number of integration steps (`>= 1`).
-    pub num_steps: usize,
-    /// Whether palindromic stage weights sum to unity.
-    pub stage_weights_sum_unity: bool,
-    /// Whether the target log-density is smooth.
-    pub smooth_target: bool,
-}
+    /// `v0.10.0` spec-conformance gate for Thin-QR orthogonalization
+    /// (`NumenomicsPlan.DiffRef.checkThinQr`; production pass not yet on `main`).
+    #[must_use]
+    pub const fn check_thin_qr(input: &ThinQrInput) -> bool {
+        input.n_pred >= 1
+            && input.n_pred <= input.n_obs
+            && input.data_only_design
+            && input.r_nonsingular
+            && input.linear_predictor_only
+            && (!input.scaled_stan_qr || input.n_obs >= 2)
+    }
 
-/// Single-source-of-truth Rust `OmelyanMn2` production gate, matching
-/// `NumenomicsPlan.DiffRef.checkOmelyanMn2Gate` 1-for-1.
-#[must_use]
-pub const fn check_omelyan_mn2_gate(input: &OmelyanMn2GateInput) -> bool {
-    input.frozen_in_production
-        && input.symmetric_dh_guard
-        && input.max_dh_positive
-        && input.num_steps >= 1
-        && input.stage_weights_sum_unity
-        && input.smooth_target
+    /// `v0.10.0` spec-conformance gate for Helmert intercept-mean collapse
+    /// (`NumenomicsPlan.DiffRef.checkHelmertCollapse`; production pass not yet on `main`).
+    #[must_use]
+    pub const fn check_helmert_collapse(input: &HelmertCollapseInput) -> HelmertCollapseVerdict {
+        let admitted = input.n_groups >= 2
+            && input.gaussian_intercept_prior
+            && input.gaussian_group_prior
+            && input.additive_with_intercept
+            && input.isolated_from_other_factors
+            && !input.support_bounds_ref_group;
+        let reduced_dim = if admitted {
+            input.n_groups - 1
+        } else {
+            input.n_groups
+        };
+        HelmertCollapseVerdict {
+            admitted,
+            reduced_dim,
+        }
+    }
+
+    /// `v0.10.0` spec-conformance gate for data-informed partial centering
+    /// (`NumenomicsPlan.DiffRef.checkPartialCentering`; production compiler pass not yet on `main`).
+    #[must_use]
+    pub const fn check_partial_centering(input: &PartialCenteringInput) -> bool {
+        input.alpha_den > 0
+            && input.alpha_num <= input.alpha_den
+            && input.gaussian_parent
+            && input.scale_positive
+            && !input.support_bounds_ref_var
+    }
+
+    /// `v0.10.0` spec-conformance gate for Kronecker 2D GP factorization
+    /// (`NumenomicsPlan.DiffRef.checkKroneckerGp`; production pass not yet on `main`).
+    #[must_use]
+    pub const fn check_kronecker_gp(input: &KroneckerGpInput) -> bool {
+        let grid_matches = match input.n1.checked_mul(input.n2) {
+            Some(prod) => prod == input.total_obs,
+            None => false,
+        };
+        input.n1 >= 1
+            && input.n2 >= 1
+            && grid_matches
+            && input.hyperparams_positive
+            && input.noise_positive
+            && (!matches!(input.kernel1, GpKernelKind::Periodic) || input.period_positive1)
+            && (!matches!(input.kernel2, GpKernelKind::Periodic) || input.period_positive2)
+    }
+
+    /// `v0.10.0` spec-conformance warmup-only `ESS + ASIS` sharpness gate
+    /// (`NumenomicsPlan.DiffRef.selectEssAsisOrWalnuts`; production sampler not yet on `main`).
+    #[must_use]
+    pub const fn select_ess_asis_or_walnuts(input: &EssAsisGateInput) -> SelectedKernel {
+        if input.decided_in_warmup
+            && input.eligible_gaussian_prior
+            && input.asis_enabled
+            && input.mean_f_lik_evals_x1000 <= ESS_ASIS_SHARPNESS_THRESHOLD_X1000
+        {
+            SelectedKernel::EssAsis
+        } else {
+            SelectedKernel::AdaptiveWalnuts
+        }
+    }
 }
 
 /// One differential test case for `plan_validator check-sampler-gates`.
@@ -776,7 +742,32 @@ pub struct SamplerGateDiffBatch {
 
 #[cfg(test)]
 mod tests {
+    use super::spec_conformance::*;
     use super::*;
+    use serde::de::DeserializeOwned;
+    use serde_json::{Value, json};
+
+    fn assert_roundtrip_and_rejects_unknown_field<T>(value: &T, label: &str)
+    where
+        T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let mut serialized = serde_json::to_value(value).expect("serialize wire value");
+        let parsed: T = serde_json::from_value(serialized.clone())
+            .unwrap_or_else(|e| panic!("{label}: valid wire value failed roundtrip: {e}"));
+        assert_eq!(&parsed, value, "{label}: roundtrip mismatch");
+
+        let obj = serialized
+            .as_object_mut()
+            .unwrap_or_else(|| panic!("{label}: expected JSON object"));
+        obj.insert("__unknown_extra_field".to_owned(), Value::Bool(true));
+        let err = serde_json::from_value::<T>(serialized).expect_err(&format!(
+            "{label}: MUST reject unknown field `__unknown_extra_field`"
+        ));
+        assert!(
+            err.to_string().contains("unknown field"),
+            "{label}: expected `unknown field` error, got `{err}`"
+        );
+    }
 
     #[test]
     fn ess_asis_boundary_and_production_fail_closed() {
@@ -841,10 +832,206 @@ mod tests {
     }
 
     #[test]
-    fn walnuts_energy_guard_symmetry_and_extreme_ints() {
-        assert!(walnuts_energy_guard_int(-10, 10, 20));
-        assert!(walnuts_energy_guard_int(10, -10, 20));
-        assert!(!walnuts_energy_guard_int(-10, 10, 19));
-        assert!(walnuts_energy_guard_int(i64::MIN, i64::MAX, u64::MAX));
+    fn raw_potential_wire_parity_and_rejects_unknown_fields() {
+        // Exact wire parity with `PlanValidator.lean:876-878`: `{"kind":"RawPotential"}`.
+        let raw_json = serde_json::to_string(&CertFactor::RawPotential {}).expect("serialize");
+        assert_eq!(raw_json, r#"{"kind":"RawPotential"}"#);
+        let parsed: CertFactor = serde_json::from_str(&raw_json).expect("deserialize");
+        assert_eq!(parsed, CertFactor::RawPotential {});
+
+        // Regression for P2 #6: unit-variant bypass `{"kind":"RawPotential","extra":1}` MUST fail.
+        let err = serde_json::from_value::<CertFactor>(json!({
+            "kind": "RawPotential",
+            "extra": 1
+        }))
+        .expect_err("RawPotential with extra field must be rejected");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "expected unknown field error, got `{err}`"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn all_diffref_wire_variants_and_batches_reject_unknown_fields() {
+        // 1. Every `WalnutsDiffCase` variant + batch.
+        let walnuts_cases = vec![
+            WalnutsDiffCase::CapHalvings {
+                max_halvings: 12,
+                expected: 10,
+            },
+            WalnutsDiffCase::DyadicSteps { k: 3, expected: 8 },
+            WalnutsDiffCase::FoldStep {
+                peaks: 1,
+                inside: false,
+                below_low: false,
+                above_high: true,
+                expected_inside: true,
+                expected_peaks: 2,
+            },
+            WalnutsDiffCase::KeepWalnuts {
+                enable: true,
+                always_in_prod: false,
+                late_warmup_divergences: 1,
+                n_warmup: 100,
+                expected: true,
+            },
+            WalnutsDiffCase::EnergyGuard {
+                h_start: -5,
+                h_end: 5,
+                max_dh: 10,
+                expected: true,
+            },
+            WalnutsDiffCase::DeterministicStep {
+                k: 1,
+                k_max: 4,
+                fwd_err: 2,
+                tol: 5,
+                rev_errors: vec![Some(5)],
+                expected: WalnutsStepVerdict::ReversibilityRejected,
+            },
+        ];
+        for (i, case) in walnuts_cases.iter().enumerate() {
+            assert_roundtrip_and_rejects_unknown_field(case, &format!("WalnutsDiffCase[{i}]"));
+        }
+        assert_roundtrip_and_rejects_unknown_field(
+            &WalnutsDiffBatch {
+                schema: WALNUTS_DIFF_V1_SCHEMA.to_owned(),
+                cases: walnuts_cases,
+            },
+            "WalnutsDiffBatch",
+        );
+
+        // 2. Every `CertFactor` variant + case + batch.
+        let cert_factors = vec![
+            CertFactor::RawPotential {},
+            CertFactor::PriorDist {
+                target: 0,
+                family: CertDistFamily::Normal,
+                modifier: CertModifier::None,
+                args_in_domain: true,
+                parents: vec![],
+            },
+        ];
+        for (i, fac) in cert_factors.iter().enumerate() {
+            assert_roundtrip_and_rejects_unknown_field(fac, &format!("CertFactor[{i}]"));
+        }
+        let cert_case = CertCheckCase {
+            name: "c0".to_owned(),
+            var_supports: vec![CertSupportKind::Unconstrained],
+            factors: cert_factors,
+            expected_admitted: false,
+        };
+        assert_roundtrip_and_rejects_unknown_field(&cert_case, "CertCheckCase");
+        assert_roundtrip_and_rejects_unknown_field(
+            &CertCheckBatch {
+                schema: EXACT_NORM_CERT_V1_SCHEMA.to_owned(),
+                cases: vec![cert_case],
+            },
+            "CertCheckBatch",
+        );
+
+        // 3. Every `StructuralDiffCase` variant + batch.
+        let structural_cases = vec![
+            StructuralDiffCase::ConjugateCollapse {
+                name: "s0".to_owned(),
+                pair: ConjugatePair::BetaBinomial,
+                group_count: 2,
+                latent_dim: 2,
+                has_factor_modifiers: false,
+                isolated_fiber: true,
+                hyperparams_positive: true,
+                obs_in_domain: true,
+                support_bounds_ref_latent: false,
+                expected_admitted: true,
+                expected_collapsed_dim: 2,
+                expected_redraw: Some(RedrawFamily::Beta),
+            },
+            StructuralDiffCase::ThinQr {
+                name: "s1".to_owned(),
+                n_obs: 10,
+                n_pred: 3,
+                data_only_design: true,
+                r_nonsingular: true,
+                linear_predictor_only: true,
+                scaled_stan_qr: true,
+                expected_admitted: true,
+            },
+            StructuralDiffCase::HelmertCollapse {
+                name: "s2".to_owned(),
+                n_groups: 4,
+                gaussian_intercept_prior: true,
+                gaussian_group_prior: true,
+                additive_with_intercept: true,
+                isolated_from_other_factors: true,
+                support_bounds_ref_group: false,
+                expected_admitted: true,
+                expected_reduced_dim: 3,
+            },
+            StructuralDiffCase::PartialCentering {
+                name: "s3".to_owned(),
+                alpha_num: 1,
+                alpha_den: 2,
+                gaussian_parent: true,
+                scale_positive: true,
+                support_bounds_ref_var: false,
+                expected_admitted: true,
+            },
+            StructuralDiffCase::KroneckerGp {
+                name: "s4".to_owned(),
+                n1: 3,
+                n2: 4,
+                total_obs: 12,
+                kernel1: GpKernelKind::Rbf,
+                kernel2: GpKernelKind::Matern52,
+                hyperparams_positive: true,
+                noise_positive: true,
+                period_positive1: true,
+                period_positive2: true,
+                expected_admitted: true,
+            },
+        ];
+        for (i, case) in structural_cases.iter().enumerate() {
+            assert_roundtrip_and_rejects_unknown_field(case, &format!("StructuralDiffCase[{i}]"));
+        }
+        assert_roundtrip_and_rejects_unknown_field(
+            &StructuralDiffBatch {
+                schema: STRUCTURAL_DIFF_V1_SCHEMA.to_owned(),
+                cases: structural_cases,
+            },
+            "StructuralDiffBatch",
+        );
+
+        // 4. Every `SamplerGateDiffCase` variant + batch.
+        let sampler_cases = vec![
+            SamplerGateDiffCase::EssAsisGate {
+                name: "g0".to_owned(),
+                decided_in_warmup: true,
+                eligible_gaussian_prior: true,
+                mean_f_lik_evals_x1000: 7500,
+                asis_enabled: true,
+                expected_kernel: SelectedKernel::EssAsis,
+            },
+            SamplerGateDiffCase::OmelyanMn2Gate {
+                name: "g1".to_owned(),
+                frozen_in_production: true,
+                symmetric_dh_guard: true,
+                max_dh_positive: true,
+                num_steps: 4,
+                stage_weights_sum_unity: true,
+                smooth_target: true,
+                expected_admitted: true,
+            },
+        ];
+        for (i, case) in sampler_cases.iter().enumerate() {
+            assert_roundtrip_and_rejects_unknown_field(case, &format!("SamplerGateDiffCase[{i}]"));
+        }
+        assert_roundtrip_and_rejects_unknown_field(
+            &SamplerGateDiffBatch {
+                schema: SAMPLER_GATES_DIFF_V1_SCHEMA.to_owned(),
+                cases: sampler_cases,
+            },
+            "SamplerGateDiffBatch",
+        );
     }
 }

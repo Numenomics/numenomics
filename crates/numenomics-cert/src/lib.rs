@@ -45,13 +45,11 @@ pub use diffref::{
     CertCheckBatch, CertCheckCase, CertDistFamily, CertFactor, CertModifier, CertSupportKind,
     ConjugateCollapseInput, ConjugateCollapseVerdict, ConjugatePair,
     ESS_ASIS_SHARPNESS_THRESHOLD_X1000, EXACT_NORM_CERT_V1_SCHEMA, EssAsisGateInput, GpKernelKind,
-    HelmertCollapseInput, HelmertCollapseVerdict, KroneckerGpInput, OmelyanMn2GateInput,
-    PartialCenteringInput, RedrawFamily, SAMPLER_GATES_DIFF_V1_SCHEMA, STRUCTURAL_DIFF_V1_SCHEMA,
-    SamplerGateDiffBatch, SamplerGateDiffCase, SelectedKernel, StructuralDiffBatch,
-    StructuralDiffCase, ThinQrInput, WALNUTS_DIFF_V1_SCHEMA, WalnutsDiffBatch, WalnutsDiffCase,
-    WalnutsStepVerdict, check_conjugate_collapse, check_helmert_collapse, check_kronecker_gp,
-    check_omelyan_mn2_gate, check_partial_centering, check_thin_qr, select_ess_asis_or_walnuts,
-    walnuts_deterministic_step, walnuts_energy_guard_int,
+    HelmertCollapseInput, HelmertCollapseVerdict, KroneckerGpInput, PartialCenteringInput,
+    RedrawFamily, SAMPLER_GATES_DIFF_V1_SCHEMA, STRUCTURAL_DIFF_V1_SCHEMA, SamplerGateDiffBatch,
+    SamplerGateDiffCase, SelectedKernel, StructuralDiffBatch, StructuralDiffCase, ThinQrInput,
+    WALNUTS_DIFF_V1_SCHEMA, WalnutsDiffBatch, WalnutsDiffCase, WalnutsStepVerdict,
+    spec_conformance,
 };
 pub use fp::FpRewriteRule;
 pub use plan_v3::{

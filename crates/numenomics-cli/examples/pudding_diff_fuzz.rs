@@ -18,24 +18,28 @@
 
 #![forbid(unsafe_code)]
 
-use numenomics_algo::nuts::NutsConfig;
+use numenomics_algo::nuts::{
+    NutsConfig, WalnutsDeterministicVerdict, check_omelyan_mn2_production_gate,
+    walnuts_deterministic_step, walnuts_energy_guard_int,
+};
+use numenomics_cert::spec_conformance::{
+    check_conjugate_collapse, check_helmert_collapse, check_kronecker_gp, check_partial_centering,
+    check_thin_qr, select_ess_asis_or_walnuts,
+};
 use numenomics_cert::{
     CertCheckBatch, CertCheckCase, CertDistFamily, CertFactor, CertModifier, CertSupportKind,
     ConjugateCollapseInput, ConjugatePair, EXACT_NORM_CERT_V1_SCHEMA, EssAsisGateInput,
-    GpKernelKind, HelmertCollapseInput, KroneckerGpInput, OmelyanMn2GateInput,
-    PartialCenteringInput, PlanBasinMode, PlanFitScheme, PlanNode, PlanNormTag,
-    SAMPLER_GATES_DIFF_V1_SCHEMA, STRUCTURAL_DIFF_V1_SCHEMA, SamplerGateDiffBatch,
-    SamplerGateDiffCase, SelectedKernel, StructuralDiffBatch, StructuralDiffCase, ThinQrInput,
-    WALNUTS_DIFF_V1_SCHEMA, WalnutsDiffBatch, WalnutsDiffCase, check_conjugate_collapse,
-    check_helmert_collapse, check_kronecker_gp, check_omelyan_mn2_gate, check_partial_centering,
-    check_thin_qr, select_ess_asis_or_walnuts, walnuts_deterministic_step,
-    walnuts_energy_guard_int,
+    GpKernelKind, HelmertCollapseInput, KroneckerGpInput, PartialCenteringInput, PlanBasinMode,
+    PlanFitScheme, PlanNode, PlanNormTag, SAMPLER_GATES_DIFF_V1_SCHEMA, STRUCTURAL_DIFF_V1_SCHEMA,
+    SamplerGateDiffBatch, SamplerGateDiffCase, SelectedKernel, StructuralDiffBatch,
+    StructuralDiffCase, ThinQrInput, WALNUTS_DIFF_V1_SCHEMA, WalnutsDiffBatch, WalnutsDiffCase,
+    WalnutsStepVerdict,
 };
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_kernels::walnuts::{
     fold_inside_step, fold_peaks_step, walnuts_cap_halvings, walnuts_dyadic_steps,
 };
-use numenomics_lower::parse_bound_data_value;
+use numenomics_lower::{OutputContract, parse_bound_data_value};
 use numenomics_model::{
     Atom, Bounds, DistFamily, DistModifier, Dtype, ExprId, ExprKind, FactorKind, FactorRole,
     Literal, MapOp, Model, PotentialRole, SourceSpan, Stage, Support, Ty, VarId, VarKind,
@@ -78,10 +82,21 @@ impl SplitMix64 {
     }
 }
 
+const fn map_walnuts_verdict(v: WalnutsDeterministicVerdict) -> WalnutsStepVerdict {
+    match v {
+        WalnutsDeterministicVerdict::Accepted => WalnutsStepVerdict::Accepted,
+        WalnutsDeterministicVerdict::ReversibilityRejected => {
+            WalnutsStepVerdict::ReversibilityRejected
+        }
+        WalnutsDeterministicVerdict::ContinueFiner => WalnutsStepVerdict::ContinueFiner,
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct ManifestEntry {
     label: String,
     subcommand: String,
+    coverage_tier: String,
     path: String,
     expect_status: String,
     expect_code: Option<String>,
@@ -292,7 +307,8 @@ fn generate_walnuts(
     ];
     for &(k, k_max, fwd_err, tol, rev) in det_boundaries {
         let rev_vec = rev.to_vec();
-        let expected = walnuts_deterministic_step(k, k_max, fwd_err, tol, &rev_vec);
+        let expected =
+            map_walnuts_verdict(walnuts_deterministic_step(k, k_max, fwd_err, tol, &rev_vec));
         cases.push(WalnutsDiffCase::DeterministicStep {
             k,
             k_max,
@@ -320,7 +336,13 @@ fn generate_walnuts(
                 rev_errors.push(Some(rng.next_range(tol * 2 + 5)));
             }
         }
-        let expected = walnuts_deterministic_step(k, k_max, fwd_err, tol, &rev_errors);
+        let expected = map_walnuts_verdict(walnuts_deterministic_step(
+            k,
+            k_max,
+            fwd_err,
+            tol,
+            &rev_errors,
+        ));
         cases.push(WalnutsDiffCase::DeterministicStep {
             k,
             k_max,
@@ -341,8 +363,9 @@ fn generate_walnuts(
         },
     )?;
     entries.push(ManifestEntry {
-        label: format!("walnuts: {case_count}-case Rust->Lean diff batch"),
+        label: format!("walnuts: {case_count}-case production Rust->Lean diff batch"),
         subcommand: "check-walnuts".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
         path: good_rel.to_owned(),
         expect_status: "ACCEPTED".to_owned(),
         expect_code: None,
@@ -364,6 +387,7 @@ fn generate_walnuts(
     entries.push(ManifestEntry {
         label: "walnuts negative control: drifted cap_halvings".to_owned(),
         subcommand: "check-walnuts".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
         path: bad_drift_rel.to_owned(),
         expect_status: "REJECTED".to_owned(),
         expect_code: Some("WALNUTS_DIFF_MISMATCH".to_owned()),
@@ -381,6 +405,7 @@ fn generate_walnuts(
     entries.push(ManifestEntry {
         label: "walnuts negative control: shift overflow k=32".to_owned(),
         subcommand: "check-walnuts".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
         path: bad_shift_rel.to_owned(),
         expect_status: "REJECTED".to_owned(),
         expect_code: Some("PARSE_ERROR".to_owned()),
@@ -484,7 +509,7 @@ fn evaluate_real_cert_case(
 
     for fac in &factors {
         match fac {
-            CertFactor::RawPotential => {
+            CertFactor::RawPotential {} => {
                 let scope = var_ids.first().copied().into_iter().collect();
                 model.add_factor(
                     Vec::new(),
@@ -695,13 +720,13 @@ fn generate_cert(
                 args_in_domain: true,
                 parents: Vec::new(),
             },
-            CertFactor::RawPotential,
+            CertFactor::RawPotential {},
         ],
     ));
     cases.push(evaluate_real_cert_case(
         "raw_potential_only",
         vec![CertSupportKind::Unconstrained],
-        vec![CertFactor::RawPotential],
+        vec![CertFactor::RawPotential {}],
     ));
     for &fam in &[
         CertDistFamily::Normal,
@@ -949,7 +974,7 @@ fn generate_cert(
             });
         }
         if inject_fault && rng.next_range(4) == 2 {
-            facs.push(CertFactor::RawPotential);
+            facs.push(CertFactor::RawPotential {});
         }
         cases.push(evaluate_real_cert_case(
             format!("fuzz_cert_{idx}"),
@@ -970,6 +995,7 @@ fn generate_cert(
     entries.push(ManifestEntry {
         label: format!("cert: {case_count}-case real audit_normalization_provenance batch"),
         subcommand: "check-cert".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
         path: good_rel.to_owned(),
         expect_status: "ACCEPTED".to_owned(),
         expect_code: None,
@@ -999,6 +1025,7 @@ fn generate_cert(
     entries.push(ManifestEntry {
         label: "cert negative control: Normal on Positive drift".to_owned(),
         subcommand: "check-cert".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
         path: bad_rel.to_owned(),
         expect_status: "REJECTED".to_owned(),
         expect_code: Some("CERT_ADMISSION_MISMATCH".to_owned()),
@@ -1361,7 +1388,7 @@ fn generate_structural(
     }
 
     let case_count = cases.len();
-    let good_rel = "structural/structural_good.json";
+    let good_rel = "structural/structural_spec_conformance.json";
     write_json(
         &out_dir.join(good_rel),
         &StructuralDiffBatch {
@@ -1370,8 +1397,9 @@ fn generate_structural(
         },
     )?;
     entries.push(ManifestEntry {
-        label: format!("structural: {case_count}-case v0.10.0 structural rewrite batch"),
+        label: format!("structural [spec_conformance]: {case_count}-case v0.10.0 spec gate batch"),
         subcommand: "check-structural".to_owned(),
+        coverage_tier: "spec_conformance".to_owned(),
         path: good_rel.to_owned(),
         expect_status: "ACCEPTED".to_owned(),
         expect_code: None,
@@ -1398,8 +1426,10 @@ fn generate_structural(
         },
     )?;
     entries.push(ManifestEntry {
-        label: "structural negative control: drifted helmert reduced_dim".to_owned(),
+        label: "structural [spec_conformance] negative control: drifted helmert reduced_dim"
+            .to_owned(),
         subcommand: "check-structural".to_owned(),
+        coverage_tier: "spec_conformance".to_owned(),
         path: bad_rel.to_owned(),
         expect_status: "REJECTED".to_owned(),
         expect_code: Some("STRUCTURAL_DIFF_MISMATCH".to_owned()),
@@ -1411,6 +1441,8 @@ fn generate_structural(
 
 // ============================================================================
 // 4. Sampler Gate Corpus (`check-sampler-gates`)
+//    - `OmelyanMn2Gate`: production-backed (`numenomics_algo::nuts::check_omelyan_mn2_production_gate`)
+//    - `EssAsisGate`: v0.10.0 `spec_conformance` (production sampler not yet merged on `main`)
 // ============================================================================
 
 #[allow(clippy::too_many_lines)]
@@ -1419,9 +1451,71 @@ fn generate_sampler_gates(
     rng: &mut SplitMix64,
     entries: &mut Vec<ManifestEntry>,
 ) -> Result<(), String> {
-    let mut cases: Vec<SamplerGateDiffCase> = Vec::new();
+    // 4a. Production-backed OmelyanMn2 gate (`check_omelyan_mn2_production_gate` in `nuts.rs`):
+    //     exhaustive 2^5 boolean truth table + num_steps boundaries.
+    let mut omelyan_cases: Vec<SamplerGateDiffCase> = Vec::new();
+    for mask in 0_u8..32 {
+        let frozen_in_production = (mask & 1) != 0;
+        let symmetric_dh_guard = (mask & 2) != 0;
+        let max_dh_positive = (mask & 4) != 0;
+        let stage_weights_sum_unity = (mask & 8) != 0;
+        let smooth_target = (mask & 16) != 0;
+        omelyan_cases.push(SamplerGateDiffCase::OmelyanMn2Gate {
+            name: format!("omelyan_mask_{mask:02}"),
+            frozen_in_production,
+            symmetric_dh_guard,
+            max_dh_positive,
+            num_steps: 4,
+            stage_weights_sum_unity,
+            smooth_target,
+            expected_admitted: check_omelyan_mn2_production_gate(
+                frozen_in_production,
+                symmetric_dh_guard,
+                max_dh_positive,
+                4,
+                stage_weights_sum_unity,
+                smooth_target,
+            ),
+        });
+    }
+    for &num_steps in &[0_usize, 1, 2, 1024] {
+        omelyan_cases.push(SamplerGateDiffCase::OmelyanMn2Gate {
+            name: format!("omelyan_steps_{num_steps}"),
+            frozen_in_production: true,
+            symmetric_dh_guard: true,
+            max_dh_positive: true,
+            num_steps,
+            stage_weights_sum_unity: true,
+            smooth_target: true,
+            expected_admitted: check_omelyan_mn2_production_gate(
+                true, true, true, num_steps, true, true,
+            ),
+        });
+    }
 
-    // 4a. Exhaustive ESS + ASIS sharpness boundary matrix (exact 7500 == 7.5 threshold + production fail-closed).
+    let omelyan_count = omelyan_cases.len();
+    let omelyan_rel = "sampler_gates/omelyan_mn2_production.json";
+    write_json(
+        &out_dir.join(omelyan_rel),
+        &SamplerGateDiffBatch {
+            schema: SAMPLER_GATES_DIFF_V1_SCHEMA.to_owned(),
+            cases: omelyan_cases,
+        },
+    )?;
+    entries.push(ManifestEntry {
+        label: format!(
+            "sampler-gates [production_backed]: {omelyan_count}-case OmelyanMn2 production gate batch"
+        ),
+        subcommand: "check-sampler-gates".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
+        path: omelyan_rel.to_owned(),
+        expect_status: "ACCEPTED".to_owned(),
+        expect_code: None,
+        case_count: omelyan_count,
+    });
+
+    // 4b. v0.10.0 spec-conformance ESS + ASIS sharpness boundary matrix (`<= 7500` == `7.5`).
+    let mut ess_cases: Vec<SamplerGateDiffCase> = Vec::new();
     for &evals in &[0_u64, 1, 1000, 7499, 7500, 7501, 7502, 10_000, 100_000] {
         for decided_in_warmup in [false, true] {
             for eligible_gaussian_prior in [false, true] {
@@ -1433,11 +1527,10 @@ fn generate_sampler_gates(
                         asis_enabled,
                     };
                     let expected_kernel = select_ess_asis_or_walnuts(&input);
-                    // Production invariant sanity check on Rust side too.
                     if !decided_in_warmup {
                         assert_eq!(expected_kernel, SelectedKernel::AdaptiveWalnuts);
                     }
-                    cases.push(SamplerGateDiffCase::EssAsisGate {
+                    ess_cases.push(SamplerGateDiffCase::EssAsisGate {
                         name: format!(
                             "ess_asis_e{evals}_w{decided_in_warmup}_g{eligible_gaussian_prior}_a{asis_enabled}"
                         ),
@@ -1458,7 +1551,7 @@ fn generate_sampler_gates(
             mean_f_lik_evals_x1000: rng.next_range(15_000),
             asis_enabled: rng.next_bool(),
         };
-        cases.push(SamplerGateDiffCase::EssAsisGate {
+        ess_cases.push(SamplerGateDiffCase::EssAsisGate {
             name: format!("ess_asis_fuzz_{idx}"),
             decided_in_warmup: input.decided_in_warmup,
             eligible_gaussian_prior: input.eligible_gaussian_prior,
@@ -1468,72 +1561,56 @@ fn generate_sampler_gates(
         });
     }
 
-    // 4b. Exhaustive OmelyanMn2 2^5 boolean truth table + num_steps boundaries.
-    for mask in 0_u8..32 {
-        let frozen_in_production = (mask & 1) != 0;
-        let symmetric_dh_guard = (mask & 2) != 0;
-        let max_dh_positive = (mask & 4) != 0;
-        let stage_weights_sum_unity = (mask & 8) != 0;
-        let smooth_target = (mask & 16) != 0;
-        let input = OmelyanMn2GateInput {
-            frozen_in_production,
-            symmetric_dh_guard,
-            max_dh_positive,
-            num_steps: 4,
-            stage_weights_sum_unity,
-            smooth_target,
-        };
-        cases.push(SamplerGateDiffCase::OmelyanMn2Gate {
-            name: format!("omelyan_mask_{mask:02}"),
-            frozen_in_production,
-            symmetric_dh_guard,
-            max_dh_positive,
-            num_steps: 4,
-            stage_weights_sum_unity,
-            smooth_target,
-            expected_admitted: check_omelyan_mn2_gate(&input),
-        });
-    }
-    for &num_steps in &[0_usize, 1, 2, 1024] {
-        let input = OmelyanMn2GateInput {
-            frozen_in_production: true,
-            symmetric_dh_guard: true,
-            max_dh_positive: true,
-            num_steps,
-            stage_weights_sum_unity: true,
-            smooth_target: true,
-        };
-        cases.push(SamplerGateDiffCase::OmelyanMn2Gate {
-            name: format!("omelyan_steps_{num_steps}"),
-            frozen_in_production: true,
-            symmetric_dh_guard: true,
-            max_dh_positive: true,
-            num_steps,
-            stage_weights_sum_unity: true,
-            smooth_target: true,
-            expected_admitted: check_omelyan_mn2_gate(&input),
-        });
-    }
-
-    let case_count = cases.len();
-    let good_rel = "sampler_gates/sampler_gates_good.json";
+    let ess_count = ess_cases.len();
+    let ess_rel = "sampler_gates/ess_asis_spec_conformance.json";
     write_json(
-        &out_dir.join(good_rel),
+        &out_dir.join(ess_rel),
         &SamplerGateDiffBatch {
             schema: SAMPLER_GATES_DIFF_V1_SCHEMA.to_owned(),
-            cases,
+            cases: ess_cases,
         },
     )?;
     entries.push(ManifestEntry {
-        label: format!("sampler-gates: {case_count}-case ESS+ASIS & OmelyanMn2 batch"),
+        label: format!(
+            "sampler-gates [spec_conformance]: {ess_count}-case ESS+ASIS v0.10.0 spec gate batch"
+        ),
         subcommand: "check-sampler-gates".to_owned(),
-        path: good_rel.to_owned(),
+        coverage_tier: "spec_conformance".to_owned(),
+        path: ess_rel.to_owned(),
         expect_status: "ACCEPTED".to_owned(),
         expect_code: None,
-        case_count,
+        case_count: ess_count,
     });
 
-    // Negative controls: decided_in_warmup=false claiming EssAsis, and 7501 claiming EssAsis.
+    // Negative controls: production OmelyanMn2 drift + spec ESS+ASIS threshold/warmup drifts.
+    let bad_omelyan_rel = "sampler_gates/omelyan_mn2_bad_drift.json";
+    write_json(
+        &out_dir.join(bad_omelyan_rel),
+        &SamplerGateDiffBatch {
+            schema: SAMPLER_GATES_DIFF_V1_SCHEMA.to_owned(),
+            cases: vec![SamplerGateDiffCase::OmelyanMn2Gate {
+                name: "drift_omelyan_unfrozen_claimed_true".to_owned(),
+                frozen_in_production: false,
+                symmetric_dh_guard: true,
+                max_dh_positive: true,
+                num_steps: 4,
+                stage_weights_sum_unity: true,
+                smooth_target: true,
+                expected_admitted: true,
+            }],
+        },
+    )?;
+    entries.push(ManifestEntry {
+        label: "sampler-gates [production_backed] negative control: unfrozen OmelyanMn2 drift"
+            .to_owned(),
+        subcommand: "check-sampler-gates".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
+        path: bad_omelyan_rel.to_owned(),
+        expect_status: "REJECTED".to_owned(),
+        expect_code: Some("SAMPLER_GATE_DIFF_MISMATCH".to_owned()),
+        case_count: 1,
+    });
+
     let bad_rel = "sampler_gates/sampler_gates_bad_drift.json";
     write_json(
         &out_dir.join(bad_rel),
@@ -1560,9 +1637,10 @@ fn generate_sampler_gates(
         },
     )?;
     entries.push(ManifestEntry {
-        label: "sampler-gates negative control: production fail-closed & 7.5 threshold drift"
+        label: "sampler-gates [spec_conformance] negative control: production fail-closed & 7.5 threshold drift"
             .to_owned(),
         subcommand: "check-sampler-gates".to_owned(),
+        coverage_tier: "spec_conformance".to_owned(),
         path: bad_rel.to_owned(),
         expect_status: "REJECTED".to_owned(),
         expect_code: Some("SAMPLER_GATE_DIFF_MISMATCH".to_owned()),
@@ -1726,10 +1804,29 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
             expect_norm: PlanNormTag::UpToConstant,
             expect_elim: true,
         },
+        ModelFixture {
+            name: "whitebox_group_whitening_funnel",
+            src: r"
+model whitebox_group_whitening_funnel[seq Group = 4](y: real[Group]) {
+    mu: real ~ normal(0.0, 2.0)
+    log_tau: real ~ normal(0.0, 1.0)
+    theta: real[Group] ~ flat()
+    plate g in Group {
+        potential(theta) += normal_lpdf(theta[g], mu, 0.5 * exp(log_tau)) + normal_lpdf(y[g], theta[g], 1.5)
+    }
+}
+",
+            data: json!({
+                "y": [0.3, -1.1, 0.8, 2.0]
+            }),
+            expect_norm: PlanNormTag::UpToConstant,
+            expect_elim: false,
+        },
     ];
 
     let mut exact_plan_saved = None;
-    let mut exact_contract_saved = None;
+    let mut transport_plan_saved = None;
+    let mut transport_contract_saved = None;
     let mut trunc_plan_saved = None;
     let mut trunc_contract_saved = None;
     let mut elim_plan_saved = None;
@@ -1739,9 +1836,17 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
             .map_err(|e| format!("failed to compile fixture `{}`: {e}", fx.name))?;
         let bound = parse_bound_data_value(&fx.data, &model)
             .map_err(|e| format!("failed to bind data for `{}`: {e}", fx.name))?;
-        let opts = numenomics_cli::PlanEmitOptions::default();
+        let opts = numenomics_cli::PlanEmitOptions {
+            output_contract: OutputContract::IntegralEstimate,
+            ..numenomics_cli::PlanEmitOptions::default()
+        };
 
         let plan = numenomics_cli::emit_declarative_plan(&model, Some(&bound), opts)?;
+        assert_eq!(
+            plan.schedule.status, "UNVALIDATED",
+            "emitted plan `{}` must not claim external validator acceptance",
+            fx.name
+        );
         assert_eq!(
             plan.schedule.norm_tag, fx.expect_norm,
             "unexpected norm_tag for `{}`",
@@ -1759,6 +1864,12 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
 
         let contract = numenomics_cli::emit_contract_program(&model, Some(&bound), opts)?;
         let rewrite_pair = numenomics_cli::emit_rewrite_pair(&model, Some(&bound), opts)?;
+        assert_eq!(
+            rewrite_pair.before.schedule.rewrite_witnesses.len(),
+            0,
+            "rewrite baseline for `{}` must not retain optimized witnesses",
+            fx.name
+        );
 
         let plan_rel = format!("plans/{}.json", fx.name);
         let contract_rel = format!("contracts/{}.json", fx.name);
@@ -1770,6 +1881,7 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
         entries.push(ManifestEntry {
             label: format!("plan: {} ({:?})", fx.name, fx.expect_norm),
             subcommand: "check-plan".to_owned(),
+            coverage_tier: "production_backed".to_owned(),
             path: plan_rel,
             expect_status: "ACCEPTED".to_owned(),
             expect_code: None,
@@ -1778,6 +1890,7 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
         entries.push(ManifestEntry {
             label: format!("contract: {} ({:?})", fx.name, fx.expect_norm),
             subcommand: "check-contract".to_owned(),
+            coverage_tier: "production_backed".to_owned(),
             path: contract_rel,
             expect_status: "ACCEPTED".to_owned(),
             expect_code: None,
@@ -1786,15 +1899,24 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
         entries.push(ManifestEntry {
             label: format!("rewrite: {} (baseline -> optimized)", fx.name),
             subcommand: "check-rewrite".to_owned(),
+            coverage_tier: "production_backed".to_owned(),
             path: rewrite_rel,
             expect_status: "ACCEPTED".to_owned(),
             expect_code: None,
             case_count: 1,
         });
 
+        if plan
+            .nodes
+            .iter()
+            .any(|n| matches!(n, PlanNode::FitTransport { .. }))
+            && transport_plan_saved.is_none()
+        {
+            transport_plan_saved = Some(plan.clone());
+            transport_contract_saved = Some(contract.clone());
+        }
         if fx.name == "exact_norm_absolute_evidence" {
             exact_plan_saved = Some(plan);
-            exact_contract_saved = Some(contract);
         } else if fx.name == "truncated_uptoconstant" {
             trunc_plan_saved = Some(plan);
             trunc_contract_saved = Some(contract);
@@ -1805,22 +1927,30 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
 
     // Mutated negative-control plans derived directly from the REAL emitted plans!
     let exact_plan = exact_plan_saved.expect("exact plan fixture");
-    let exact_contract = exact_contract_saved.expect("exact contract fixture");
+    let transport_plan = transport_plan_saved
+        .expect("at least one fixture must schedule a production whitebox FitTransport/Pullback");
+    let transport_contract = transport_contract_saved.expect(
+        "at least one contract fixture must schedule a production whitebox FreezeTransport",
+    );
     let trunc_plan = trunc_plan_saved.expect("truncated plan fixture");
     let trunc_contract = trunc_contract_saved.expect("truncated contract fixture");
     let elim_plan = elim_plan_saved.expect("elim plan fixture");
 
     // N1. UpToConstant target requesting ExactNorm BridgeLogZ -> NORM_PROVENANCE_NOT_EXACT.
     let mut bad_norm = trunc_plan.clone();
+    let mut mutated_norm = false;
     for node in &mut bad_norm.nodes {
         if let PlanNode::BridgeLogZ { norm, .. } = node {
             *norm = PlanNormTag::ExactNorm;
+            mutated_norm = true;
         }
     }
+    assert!(mutated_norm, "N1 must mutate a BridgeLogZ node");
     write_json(&out_dir.join("plans/bad_norm_not_exact.json"), &bad_norm)?;
     entries.push(ManifestEntry {
         label: "plan negative control: UpToConstant -> ExactNorm BridgeLogZ".to_owned(),
         subcommand: "check-plan".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
         path: "plans/bad_norm_not_exact.json".to_owned(),
         expect_status: "REJECTED".to_owned(),
         expect_code: Some("NORM_PROVENANCE_NOT_EXACT".to_owned()),
@@ -1828,16 +1958,20 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
     });
 
     // N2. Drift A1: missing log_det on Pullback.
-    let mut bad_logdet = exact_plan.clone();
+    let mut bad_logdet = transport_plan.clone();
+    let mut mutated_logdet = false;
     for node in &mut bad_logdet.nodes {
         if let PlanNode::Pullback { log_det, .. } = node {
             *log_det = false;
+            mutated_logdet = true;
         }
     }
+    assert!(mutated_logdet, "N2 must mutate a Pullback node");
     write_json(&out_dir.join("plans/bad_missing_log_det.json"), &bad_logdet)?;
     entries.push(ManifestEntry {
         label: "plan negative control: Drift A1 missing log_det".to_owned(),
         subcommand: "check-plan".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
         path: "plans/bad_missing_log_det.json".to_owned(),
         expect_status: "REJECTED".to_owned(),
         expect_code: Some("DRIFT_A_MISSING_LOG_DET".to_owned()),
@@ -1845,16 +1979,20 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
     });
 
     // N3. Drift A2: unfrozen FitTransport.
-    let mut bad_unfrozen = exact_plan.clone();
+    let mut bad_unfrozen = transport_plan;
+    let mut mutated_unfrozen = false;
     for node in &mut bad_unfrozen.nodes {
         if let PlanNode::FitTransport { frozen, .. } = node {
             *frozen = false;
+            mutated_unfrozen = true;
         }
     }
+    assert!(mutated_unfrozen, "N3 must mutate a FitTransport node");
     write_json(&out_dir.join("plans/bad_unfrozen.json"), &bad_unfrozen)?;
     entries.push(ManifestEntry {
         label: "plan negative control: Drift A2 unfrozen transport".to_owned(),
         subcommand: "check-plan".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
         path: "plans/bad_unfrozen.json".to_owned(),
         expect_status: "REJECTED".to_owned(),
         expect_code: Some("DRIFT_A_UNFROZEN_TRANSPORT".to_owned()),
@@ -1863,15 +2001,19 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
 
     // N4. Drift B: BulkEss basin mode.
     let mut bad_bulk = exact_plan.clone();
+    let mut mutated_bulk = false;
     for node in &mut bad_bulk.nodes {
         if let PlanNode::BasinEvidence { mode, .. } = node {
             *mode = PlanBasinMode::BulkEss;
+            mutated_bulk = true;
         }
     }
+    assert!(mutated_bulk, "N4 must mutate a BasinEvidence node");
     write_json(&out_dir.join("plans/bad_bulk_ess.json"), &bad_bulk)?;
     entries.push(ManifestEntry {
         label: "plan negative control: Drift B BulkEss".to_owned(),
         subcommand: "check-plan".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
         path: "plans/bad_bulk_ess.json".to_owned(),
         expect_status: "REJECTED".to_owned(),
         expect_code: Some("DRIFT_B_OUTSIDE_PROVED_COVERAGE".to_owned()),
@@ -1892,6 +2034,7 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
     entries.push(ManifestEntry {
         label: "plan negative control: research-only GuardedIndepChains".to_owned(),
         subcommand: "check-plan".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
         path: "plans/bad_research_guarded.json".to_owned(),
         expect_status: "REJECTED".to_owned(),
         expect_code: Some("RESEARCH_ONLY_BASIN_MODE".to_owned()),
@@ -1909,6 +2052,7 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
     entries.push(ManifestEntry {
         label: "plan negative control: Drift E SameChainHalfSplit".to_owned(),
         subcommand: "check-plan".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
         path: "plans/bad_same_chain_split.json".to_owned(),
         expect_status: "REJECTED".to_owned(),
         expect_code: Some("DRIFT_E_SAME_CHAIN_HALF_SPLIT".to_owned()),
@@ -1940,6 +2084,7 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
     entries.push(ManifestEntry {
         label: "plan negative control: Drift D2 BasinEvidence after Eliminate".to_owned(),
         subcommand: "check-plan".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
         path: "plans/bad_basin_after_elim.json".to_owned(),
         expect_status: "REJECTED".to_owned(),
         expect_code: Some("DRIFT_D_BASIN_AFTER_ELIMINATE".to_owned()),
@@ -1947,10 +2092,15 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
     });
 
     // N8. Contract negative control: drop FreezeTransport.
-    let mut bad_contract_freeze = exact_contract;
+    let mut bad_contract_freeze = transport_contract;
+    let orig_len = bad_contract_freeze.stmts.len();
     bad_contract_freeze
         .stmts
         .retain(|s| !matches!(s, numenomics_cert::ContractStmt::FreezeTransport { .. }));
+    assert!(
+        bad_contract_freeze.stmts.len() < orig_len,
+        "N8 must remove at least one FreezeTransport statement"
+    );
     write_json(
         &out_dir.join("contracts/bad_missing_freeze.json"),
         &bad_contract_freeze,
@@ -1958,6 +2108,7 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
     entries.push(ManifestEntry {
         label: "contract negative control: missing FreezeTransport".to_owned(),
         subcommand: "check-contract".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
         path: "contracts/bad_missing_freeze.json".to_owned(),
         expect_status: "REJECTED".to_owned(),
         expect_code: Some("DRIFT_A_UNFROZEN_TRANSPORT".to_owned()),
@@ -1966,11 +2117,17 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
 
     // N9. Contract negative control: UpToConstant -> ExactNorm RunBridgeLogZ.
     let mut bad_contract_norm = trunc_contract;
+    let mut mutated_contract_norm = false;
     for s in &mut bad_contract_norm.stmts {
         if let numenomics_cert::ContractStmt::RunBridgeLogZ { norm, .. } = s {
             *norm = PlanNormTag::ExactNorm;
+            mutated_contract_norm = true;
         }
     }
+    assert!(
+        mutated_contract_norm,
+        "N9 must mutate a RunBridgeLogZ statement"
+    );
     write_json(
         &out_dir.join("contracts/bad_norm_not_exact.json"),
         &bad_contract_norm,
@@ -1978,6 +2135,7 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
     entries.push(ManifestEntry {
         label: "contract negative control: UpToConstant -> ExactNorm RunBridgeLogZ".to_owned(),
         subcommand: "check-contract".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
         path: "contracts/bad_norm_not_exact.json".to_owned(),
         expect_status: "REJECTED".to_owned(),
         expect_code: Some("NORM_PROVENANCE_NOT_EXACT".to_owned()),
@@ -1997,13 +2155,14 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
     entries.push(ManifestEntry {
         label: "plan negative control: strict deny_unknown_fields".to_owned(),
         subcommand: "check-plan".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
         path: "plans/bad_unknown_field.json".to_owned(),
         expect_status: "REJECTED".to_owned(),
         expect_code: Some("PARSE_ERROR".to_owned()),
         case_count: 1,
     });
 
-    // N11. Rewrite negative control: silent n_chains drop (4 -> 1) -> REWRITE_OUTPUT_MISMATCH.
+    // N11. Rewrite negative control: silent n_chains drop (4 -> 1) -> REWRITE_ESTIMAND_MISMATCH.
     let mut bad_rewrite_after = exact_plan.clone();
     for node in &mut bad_rewrite_after.nodes {
         if let PlanNode::Sample { n_chains, .. } = node {
@@ -2020,6 +2179,7 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
     entries.push(ManifestEntry {
         label: "rewrite negative control: silent n_chains drop (4 -> 1)".to_owned(),
         subcommand: "check-rewrite".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
         path: "rewrites/bad_chains_drop.json".to_owned(),
         expect_status: "REJECTED".to_owned(),
         expect_code: Some("REWRITE_ESTIMAND_MISMATCH".to_owned()),

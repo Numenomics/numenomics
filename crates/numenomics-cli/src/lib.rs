@@ -31,12 +31,13 @@ use numenomics_cert::{
 };
 use numenomics_lower::{
     AUDIT_TOL, DEFAULT_POWER_SCALE_ALPHA, EngineMeta, InferenceMode, LooResult, NumFit,
-    PplLaplaceOptions, PplOptimizeOptions, PplPathfinderOptions, PredictData, PredictKind,
-    SampleConfig, SbcConfig, SbcMode, attach_emits, audit_plan, compute_loo, laplace_posterior,
-    loo_compare, max_discrepancy, normalize_explain_dim_header, optimize_posterior,
-    parse_bound_data_value, parse_loo_result_value, parse_named_loos_value, pathfinder_posterior,
-    power_scale_sensitivity, predict_with_kind, replay_plan_certificates, sample_reduced_posterior,
-    stacking_weights, try_count_reduced_coords, try_count_state_coords, with_charts,
+    OutputContract, PplLaplaceOptions, PplOptimizeOptions, PplPathfinderOptions, PredictData,
+    PredictKind, SampleConfig, SbcConfig, SbcMode, attach_emits, audit_plan, compute_loo,
+    laplace_posterior, loo_compare, max_discrepancy, normalize_explain_dim_header,
+    optimize_posterior, parse_bound_data_value, parse_loo_result_value, parse_named_loos_value,
+    pathfinder_posterior, power_scale_sensitivity, predict_with_kind, replay_plan_certificates,
+    sample_reduced_posterior, stacking_weights, try_count_reduced_coords, try_count_state_coords,
+    with_charts,
 };
 use numenomics_model::{DecisionStatus, FileId, Model, VarKind, check_model};
 use numenomics_passes::{
@@ -182,6 +183,8 @@ pub struct PlanArgs {
     pub chains: usize,
     /// Inference engine (`cascade` [default] or `nuts`).
     pub mode: InferenceMode,
+    /// Production output contract (`independent-batch` [default] or `integral-estimate`).
+    pub output_contract: OutputContract,
     /// Optional explicit sampler kernel override (`hmc`, `adaptive-walnuts`, `mams`).
     pub kernel: Option<numenomics_cert::PlanSamplerKernel>,
     /// Output format (`plan`, `contract`, or `rewrite-pair`).
@@ -1539,6 +1542,7 @@ fn cmd_plan(args: &PlanArgs) -> Result<String, String> {
         optimize: args.optimize,
         n_chains: args.chains,
         mode: args.mode,
+        output_contract: args.output_contract,
         kernel: args.kernel,
     };
     match args.format {
@@ -1716,6 +1720,7 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
                 optimize: 6,
                 n_chains: args.chains.unwrap_or(defaults.n_chains),
                 mode: args.mode,
+                output_contract: OutputContract::IndependentBatch,
                 kernel: None,
             },
         )?;
@@ -3058,6 +3063,7 @@ fn parse_plan(args: &[String]) -> Result<PlanArgs, String> {
     let mut optimize = 6u8;
     let mut chains = SampleConfig::default().n_chains;
     let mut mode = InferenceMode::Cascade;
+    let mut output_contract = OutputContract::IndependentBatch;
     let mut kernel: Option<numenomics_cert::PlanSamplerKernel> = None;
     let mut format = PlanOutputFormat::Plan;
     let mut json = true;
@@ -3067,6 +3073,9 @@ fn parse_plan(args: &[String]) -> Result<PlanArgs, String> {
         let arg = args[i].as_str();
         if arg == "--json" || arg == "--plan-json" {
             json = true;
+            i += 1;
+        } else if arg == "--evidence" {
+            output_contract = OutputContract::IntegralEstimate;
             i += 1;
         } else if arg == "--contract" {
             format = PlanOutputFormat::Contract;
@@ -3092,6 +3101,8 @@ fn parse_plan(args: &[String]) -> Result<PlanArgs, String> {
             mode = InferenceMode::parse(val)?;
         } else if let Some(val) = consume_flag_value(args, &mut i, "--mode")? {
             mode = InferenceMode::parse(val)?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--output-contract")? {
+            output_contract = plan_emit::parse_output_contract(val)?;
         } else if let Some(val) = consume_flag_value(args, &mut i, "--kernel")? {
             kernel = Some(plan_emit::parse_plan_kernel(val)?);
         } else if let Some(val) = consume_flag_value(args, &mut i, "--format")? {
@@ -3113,6 +3124,7 @@ fn parse_plan(args: &[String]) -> Result<PlanArgs, String> {
         optimize,
         chains,
         mode,
+        output_contract,
         kernel,
         format,
         json,

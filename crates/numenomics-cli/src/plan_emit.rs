@@ -2,8 +2,9 @@
 //! emitter for `.num` models (`--plan-json` / `numenomics plan`).
 //!
 //! **Zero runtime overhead**: never invoked on the MCMC sampling hot path; compiles the
-//! model, replays certificates, audits `#361` normalization provenance, and emits strict
-//! JSON directly accepted by `Numenomics/pudding`'s Lean 4 `plan_validator`.
+//! model, replays certificates, audits `#361` normalization provenance, queries the
+//! production `CascadeConfig` / `try_count_reduced_coords` planners, and emits strict JSON
+//! directly accepted by `Numenomics/pudding`'s Lean 4 `plan_validator`.
 
 use numenomics_cert::{
     CONTRACT_PROGRAM_V3_SCHEMA, ContractProgram, ContractStmt, DeclarativeInferencePlan,
@@ -12,11 +13,17 @@ use numenomics_cert::{
     PlanVarSupport, RewritePlanPair, TransportFamily,
 };
 use numenomics_core::oracle::NormalizationProvenance;
-use numenomics_lower::{InferenceMode, replay_plan_certificates};
-use numenomics_model::{Atom, ExprId, ExprKind, Model, Size, Support, VarDecl, VarId};
+use numenomics_lower::{
+    CascadeConfig, InferenceMode, OutputContract, StaticWhiteboxTransport,
+    replay_plan_certificates, try_count_reduced_coords, try_count_state_coords,
+};
+use numenomics_model::{
+    Atom, DimId, ExprId, ExprKind, Model, Posterior, Size, Support, VarDecl, VarId,
+};
 use numenomics_passes::{
-    BoundData, CompileOptions, CompiledPlan, audit_normalization_provenance,
-    audit_normalization_provenance_with_data, compile_plan,
+    BoundData, CompileOptions, CompiledPlan, CoordinateSpace, ReducedPosterior,
+    audit_normalization_provenance, audit_normalization_provenance_with_data, compile_black_box,
+    compile_plan,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -55,8 +62,10 @@ pub struct PlanEmitOptions {
     pub optimize: u8,
     /// Number of Markov chains declared on `Sample` (`>= 1`, default `4`).
     pub n_chains: usize,
-    /// Target inference engine (`Cascade` emits frozen transports; `Nuts` samples directly).
+    /// Target MCMC inference engine (`Cascade` or `Nuts`; non-MCMC modes are rejected).
     pub mode: InferenceMode,
+    /// Production output contract (`IndependentBatch` default, or `IntegralEstimate` for `BridgeLogZ`).
+    pub output_contract: OutputContract,
     /// Optional explicit sampler kernel override.
     pub kernel: Option<PlanSamplerKernel>,
 }
@@ -67,6 +76,7 @@ impl Default for PlanEmitOptions {
             optimize: 6,
             n_chains: 4,
             mode: InferenceMode::Cascade,
+            output_contract: OutputContract::IndependentBatch,
             kernel: None,
         }
     }
@@ -89,6 +99,31 @@ pub fn parse_plan_kernel(raw: &str) -> Result<PlanSamplerKernel, String> {
     }
 }
 
+/// Parses `--output-contract <independent-batch|integral-estimate>` for `numenomics plan`.
+///
+/// # Errors
+/// Returns an error if `raw` does not name a supported output contract.
+pub fn parse_output_contract(raw: &str) -> Result<OutputContract, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "independent-batch" | "independent_batch" | "batch" | "draws" => {
+            Ok(OutputContract::IndependentBatch)
+        }
+        "integral-estimate" | "integral_estimate" | "evidence" | "bridge" => {
+            Ok(OutputContract::IntegralEstimate)
+        }
+        other => Err(format!(
+            "unknown `--output-contract` value `{other}` (expected `independent-batch` or `integral-estimate`)"
+        )),
+    }
+}
+
+const fn output_contract_label(contract: OutputContract) -> &'static str {
+    match contract {
+        OutputContract::IndependentBatch => "IndependentBatch",
+        OutputContract::IntegralEstimate => "IntegralEstimate",
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ElimStage {
     pass: PlanElimPass,
@@ -101,39 +136,119 @@ struct AnalyzedPlan {
     compiled: CompiledPlan,
     provenance: NormalizationProvenance,
     norm_tag: PlanNormTag,
+    orig_constrained_dim: usize,
+    reduced_constrained_dim: usize,
     orig_dim: usize,
     reduced_dim: usize,
     elim_stages: Vec<ElimStage>,
-    has_uneliminated_discrete: bool,
     witnesses: Vec<PlanRewriteWitness>,
     transport_family: Option<TransportFamily>,
+    emit_bridge_log_z: bool,
+    emit_basin_evidence: bool,
     kernel: PlanSamplerKernel,
 }
 
-fn resolve_var_coord_len(
+fn resolve_dim_len(
+    model: &Model,
+    did: DimId,
+    var_name: &str,
+    dim_sizes: &BTreeMap<String, usize>,
+) -> Result<usize, String> {
+    let dim = model
+        .dim(did)
+        .ok_or_else(|| format!("unknown dimension id {did:?} on parameter `{var_name}`"))?;
+    match &dim.size {
+        Size::Static(n) => Ok(*n),
+        Size::Dynamic(name) => dim_sizes
+            .get(name)
+            .or_else(|| dim_sizes.get(&dim.name))
+            .copied()
+            .ok_or_else(|| {
+                format!(
+                    "parameter `{var_name}` depends on dynamic dimension `{name}`; pass `--data <data.json>` to emit a concrete inference-plan/v3 document"
+                )
+            }),
+    }
+}
+
+fn resolve_var_constrained_len(
     model: &Model,
     var: &VarDecl,
     dim_sizes: &BTreeMap<String, usize>,
 ) -> Result<usize, String> {
     let mut prod = 1usize;
     for &did in &var.ty.dims {
-        let dim = model
-            .dim(did)
-            .ok_or_else(|| format!("unknown dimension id {did:?} on parameter `{}`", var.name))?;
-        let len = match &dim.size {
-            Size::Static(n) => *n,
-            Size::Dynamic(name) => *dim_sizes.get(name).ok_or_else(|| {
-                format!(
-                    "parameter `{}` depends on dynamic dimension `{name}`; pass `--data <data.json>` to emit a concrete inference-plan/v3 document",
-                    var.name
-                )
-            })?,
-        };
+        let len = resolve_dim_len(model, did, &var.name, dim_sizes)?;
         prod = prod
             .checked_mul(len)
             .ok_or_else(|| format!("dimension overflow on parameter `{}`", var.name))?;
     }
     Ok(prod)
+}
+
+/// Resolves the sampling coordinate length of `var` faithfully matching Pass 6 bijectors
+/// (`try_count_reduced_coords` / `VarBijector::unconstrained_len`), failing closed if a
+/// support transform cannot be faithfully represented in `inference-plan/v3` or runtime
+/// `ReducedPosterior`.
+fn resolve_var_sampling_len(
+    model: &Model,
+    var: &VarDecl,
+    dim_sizes: &BTreeMap<String, usize>,
+    coordinates: CoordinateSpace,
+) -> Result<usize, String> {
+    let c_len = resolve_var_constrained_len(model, var, dim_sizes)?;
+    if coordinates != CoordinateSpace::Unconstrained {
+        return Ok(c_len);
+    }
+    match &var.ty.support {
+        Support::Real
+        | Support::Finite(_)
+        | Support::Lower(_)
+        | Support::Upper(_)
+        | Support::Interval(_, _)
+        | Support::Ordered(_) => Ok(c_len),
+        Support::Simplex(dim) => {
+            let k = resolve_dim_len(model, *dim, &var.name, dim_sizes)?;
+            if k < 2 || c_len == 0 || !c_len.is_multiple_of(k) {
+                return Err(format!(
+                    "parameter `{}` has Simplex(K={k}) with constrained len {c_len}; requires K >= 2 and len % K == 0 for faithful unconstrained representation",
+                    var.name
+                ));
+            }
+            Ok((c_len / k) * (k - 1))
+        }
+        Support::ZeroSum(dim) => {
+            let k = resolve_dim_len(model, *dim, &var.name, dim_sizes)?;
+            if k < 2 || c_len == 0 || !c_len.is_multiple_of(k) {
+                return Err(format!(
+                    "parameter `{}` has ZeroSum(K={k}) with constrained len {c_len}; requires K >= 2 and len % K == 0 for faithful unconstrained representation",
+                    var.name
+                ));
+            }
+            Ok((c_len / k) * (k - 1))
+        }
+        Support::CholCorr(dim) => {
+            let k = resolve_dim_len(model, *dim, &var.name, dim_sizes)?;
+            let kk = k.checked_mul(k).ok_or_else(|| {
+                format!("dimension overflow on CholCorr parameter `{}`", var.name)
+            })?;
+            if k < 2 || c_len == 0 || !c_len.is_multiple_of(kk) {
+                return Err(format!(
+                    "parameter `{}` has CholCorr(K={k}) with constrained len {c_len}; requires K >= 2 and len % K^2 == 0 for faithful unconstrained representation",
+                    var.name
+                ));
+            }
+            Ok((c_len / kk) * (k * (k - 1) / 2))
+        }
+        Support::Spd(_) => Err(format!(
+            "parameter `{}` uses Support::Spd, which ReducedPosterior does not yet support at runtime; refusing to emit an unfaithful inference-plan/v3 dimension",
+            var.name
+        )),
+        Support::UnitVector(_) => Err(format!(
+            "parameter `{}` uses Support::UnitVector, which has no Pass 6 runtime bijector; refusing to emit an unfaithful inference-plan/v3 dimension",
+            var.name
+        )),
+    }
 }
 
 fn map_support_kind(support: &Support) -> PlanVarSupport {
@@ -197,6 +312,7 @@ fn build_elim_stage(
     elim_set: &BTreeSet<VarId>,
     pass: PlanElimPass,
     dim_sizes: &BTreeMap<String, usize>,
+    coordinates: CoordinateSpace,
 ) -> Result<Option<(ElimStage, Vec<VarId>)>, String> {
     let mut kept_vars: Vec<&VarDecl> = Vec::new();
     let mut elim_vars: Vec<&VarDecl> = Vec::new();
@@ -220,7 +336,7 @@ fn build_elim_stage(
     let mut var_supports: Vec<PlanVarSupport> = Vec::new();
     let mut kept_dim = 0usize;
     for (idx, v) in ordered_vars.iter().enumerate() {
-        let len = resolve_var_coord_len(model, v, dim_sizes)?;
+        let len = resolve_var_sampling_len(model, v, dim_sizes, coordinates)?;
         let start = var_supports.len();
         let sup = map_support_kind(&v.ty.support);
         for _ in 0..len {
@@ -280,12 +396,20 @@ fn provenance_label(p: &NormalizationProvenance) -> String {
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn analyze_plan(
-    model: &Model,
-    bound: Option<&BoundData>,
-    opts: PlanEmitOptions,
-) -> Result<AnalyzedPlan, String> {
+fn validate_emit_options(opts: PlanEmitOptions) -> Result<(), String> {
+    if !opts.mode.is_mcmc() {
+        return Err(format!(
+            "`--plan-json` / `inference-plan/v3` only supports MCMC engines (`cascade`, `nuts`); engine `{}` runs a non-MCMC point/approximate procedure that cannot be represented faithfully as an `inference-plan/v3` sampling DAG",
+            opts.mode
+        ));
+    }
+    if opts.mode == InferenceMode::Nuts && opts.output_contract == OutputContract::IntegralEstimate
+    {
+        return Err(
+            "`--engine nuts` does not schedule `BridgeLogZ` / `IntegralEstimate`; use `--engine cascade` for evidence estimation plans"
+                .to_owned(),
+        );
+    }
     if opts.n_chains == 0 {
         return Err("`--chains` must be >= 1 for inference-plan/v3".to_owned());
     }
@@ -295,17 +419,15 @@ fn analyze_plan(
             opts.optimize
         ));
     }
+    Ok(())
+}
 
-    let compiled = compile_plan(
-        model,
-        CompileOptions {
-            optimize: opts.optimize,
-            certified: true,
-            ..CompileOptions::default()
-        },
-    )
-    .map_err(|e| e.to_string())?;
-
+#[allow(clippy::too_many_lines)]
+fn analyze_compiled_plan(
+    compiled: CompiledPlan,
+    bound: Option<&BoundData>,
+    opts: PlanEmitOptions,
+) -> Result<AnalyzedPlan, String> {
     let (replayed, _) = replay_plan_certificates(&compiled)?;
     let witnesses: Vec<PlanRewriteWitness> = replayed
         .into_iter()
@@ -329,16 +451,91 @@ fn analyze_plan(
     let empty_dims = BTreeMap::new();
     let dim_sizes = bound.map_or(&empty_dims, |b| &b.dim_sizes);
 
+    // Constrained counts via production `try_count_state_coords`.
+    let mut orig_constrained_dim = 0usize;
+    for v in &compiled.pre_density.state_vars {
+        orig_constrained_dim = orig_constrained_dim
+            .checked_add(resolve_var_constrained_len(&compiled.model, v, dim_sizes)?)
+            .ok_or_else(|| "constrained parameter dimension sum overflow".to_owned())?;
+    }
+    if let Some(prod_orig_c) =
+        try_count_state_coords(&compiled.pre_density.state_vars, &compiled.model, dim_sizes)
+        && prod_orig_c != orig_constrained_dim
+    {
+        return Err(format!(
+            "internal dimension mismatch: pre constrained dim {orig_constrained_dim} != try_count_state_coords {prod_orig_c}"
+        ));
+    }
+    let reduced_constrained_dim = try_count_state_coords(
+        &compiled.post_constrained.state_vars,
+        &compiled.model,
+        dim_sizes,
+    )
+    .ok_or_else(|| {
+        format!(
+            "model `{}` has unresolved dynamic dimensions; pass `--data <data.json>`",
+            compiled.model.name
+        )
+    })?;
+
+    // Unconstrained/sampling pre-elimination dimension matching Pass 6 bijectors.
     let mut orig_dim = 0usize;
     for v in &compiled.pre_density.state_vars {
         orig_dim = orig_dim
-            .checked_add(resolve_var_coord_len(model, v, dim_sizes)?)
+            .checked_add(resolve_var_sampling_len(
+                &compiled.model,
+                v,
+                dim_sizes,
+                compiled.coordinates,
+            )?)
             .ok_or_else(|| "parameter dimension sum overflow".to_owned())?;
     }
     if orig_dim == 0 {
         return Err(format!(
             "model `{}` has 0 latent parameters; inference-plan/v3 requires dim >= 1",
-            model.name
+            compiled.model.name
+        ));
+    }
+
+    // Fail closed if all latent parameters were eliminated to a 0-D exact closed-form posterior
+    // (`run_exact_zero_dim` runs direct evaluation, not a positive-dimension `Sample` DAG).
+    if compiled.post_constrained.state_vars.is_empty() {
+        return Err(format!(
+            "model `{}` eliminates all latent parameters to reduced_dim = 0 (exact closed-form evaluation); inference-plan/v3 requires kept_dim >= 1",
+            compiled.model.name
+        ));
+    }
+
+    // Validate every surviving variable's transform before building elimination stages.
+    let mut expected_reduced_dim = 0usize;
+    for v in &compiled.post_constrained.state_vars {
+        expected_reduced_dim = expected_reduced_dim
+            .checked_add(resolve_var_sampling_len(
+                &compiled.model,
+                v,
+                dim_sizes,
+                compiled.coordinates,
+            )?)
+            .ok_or_else(|| "reduced parameter dimension sum overflow".to_owned())?;
+    }
+
+    // Reuse production `try_count_reduced_coords` as the authoritative sampling dimension.
+    let reduced_dim = try_count_reduced_coords(&compiled, dim_sizes).ok_or_else(|| {
+        format!(
+            "model `{}` has unresolved dynamic dimensions for reduced sampling coordinates; pass `--data <data.json>`",
+            compiled.model.name
+        )
+    })?;
+    if reduced_dim != expected_reduced_dim {
+        return Err(format!(
+            "reduced dimension disagreement on `{}`: production try_count_reduced_coords={reduced_dim} != per-variable sampling sum {expected_reduced_dim}",
+            compiled.model.name
+        ));
+    }
+    if reduced_dim == 0 {
+        return Err(format!(
+            "model `{}` has reduced_dim = 0 after Pass 6 bijectors; inference-plan/v3 requires sampling dim >= 1",
+            compiled.model.name
         ));
     }
 
@@ -352,9 +549,14 @@ fn analyze_plan(
             .iter()
             .map(|h| h.discrete_var)
             .collect();
-        if let Some((stage, kept_ids)) =
-            build_elim_stage(model, &active_vars, &hmm_ids, PlanElimPass::Hmm, dim_sizes)?
-        {
+        if let Some((stage, kept_ids)) = build_elim_stage(
+            &compiled.model,
+            &active_vars,
+            &hmm_ids,
+            PlanElimPass::Hmm,
+            dim_sizes,
+            compiled.coordinates,
+        )? {
             elim_stages.push(stage);
             let kept_set: BTreeSet<VarId> = kept_ids.into_iter().collect();
             active_vars.retain(|v| kept_set.contains(&v.id));
@@ -368,11 +570,12 @@ fn analyze_plan(
         .map(|g| g.eliminated_var)
         .collect();
     if let Some((stage, kept_ids)) = build_elim_stage(
-        model,
+        &compiled.model,
         &active_vars,
         &dense_gp_ids,
         PlanElimPass::DenseGp,
         dim_sizes,
+        compiled.coordinates,
     )? {
         elim_stages.push(stage);
         let kept_set: BTreeSet<VarId> = kept_ids.into_iter().collect();
@@ -385,11 +588,12 @@ fn analyze_plan(
         .flat_map(|db| db.vars.iter().map(|v| v.var_id))
         .collect();
     if let Some((stage, kept_ids)) = build_elim_stage(
-        model,
+        &compiled.model,
         &active_vars,
         &schur_ids,
         PlanElimPass::Schur,
         dim_sizes,
+        compiled.coordinates,
     )? {
         elim_stages.push(stage);
         let kept_set: BTreeSet<VarId> = kept_ids.into_iter().collect();
@@ -412,30 +616,68 @@ fn analyze_plan(
         }
     }
     if let Some((stage, kept_ids)) = build_elim_stage(
-        model,
+        &compiled.model,
         &active_vars,
         &logquad_ids,
         PlanElimPass::LogQuad,
         dim_sizes,
+        compiled.coordinates,
     )? {
         elim_stages.push(stage);
         let kept_set: BTreeSet<VarId> = kept_ids.into_iter().collect();
         active_vars.retain(|v| kept_set.contains(&v.id));
     }
 
-    let reduced_dim = elim_stages.last().map_or(orig_dim, |s| s.kept_dim);
+    let staged_reduced_dim = elim_stages.last().map_or(orig_dim, |s| s.kept_dim);
+    if staged_reduced_dim != reduced_dim {
+        return Err(format!(
+            "elimination stage kept_dim ({staged_reduced_dim}) != production try_count_reduced_coords ({reduced_dim}) on `{}`",
+            compiled.model.name
+        ));
+    }
+
+    let eliminated = !elim_stages.is_empty();
     let has_uneliminated_discrete = active_vars
         .iter()
         .any(|v| matches!(v.ty.support, Support::Finite(_)));
 
-    let transport_family = if opts.mode == InferenceMode::Cascade && !has_uneliminated_discrete {
-        Some(if !compiled.non_centerings.is_empty() || reduced_dim >= 3 {
-            TransportFamily::GroupWhitening
-        } else {
-            TransportFamily::AffineWhitening
-        })
-    } else {
-        None
+    // Derive transport, BridgeLogZ, and BasinEvidence strictly from the production planner
+    // (`CascadeConfig` + lifted `ModelGraph` for `Cascade`; direct NUTS with none for `Nuts`).
+    let (transport_family, emit_bridge_log_z, emit_basin_evidence) = match opts.mode {
+        InferenceMode::Cascade => {
+            let cascade_cfg = CascadeConfig {
+                n_chains: opts.n_chains,
+                output_contract: opts.output_contract,
+                ..CascadeConfig::default()
+            };
+            let model_graph = if has_uneliminated_discrete {
+                None
+            } else {
+                bound.and_then(|data| {
+                    ReducedPosterior::bind(compiled.clone(), data)
+                        .ok()
+                        .and_then(|post| {
+                            post.build_model_graph(data, "num")
+                                .filter(|mg| mg.dim == post.layout().total_dim)
+                        })
+                })
+            };
+            let transport = cascade_cfg
+                .planned_static_whitebox_transport(model_graph.as_ref())
+                .map(|t| match t {
+                    StaticWhiteboxTransport::GroupWhitening => TransportFamily::GroupWhitening,
+                    StaticWhiteboxTransport::AffineWhitening => TransportFamily::AffineWhitening,
+                });
+            (
+                transport,
+                cascade_cfg.schedules_bridge_log_z(),
+                cascade_cfg.schedules_basin_evidence(eliminated, has_uneliminated_discrete),
+            )
+        }
+        InferenceMode::Nuts => (None, false, false),
+        InferenceMode::Optimize | InferenceMode::Laplace | InferenceMode::Pathfinder => {
+            unreachable!("validated in validate_emit_options")
+        }
     };
 
     let kernel = opts.kernel.unwrap_or(PlanSamplerKernel::AdaptiveWalnuts);
@@ -444,20 +686,41 @@ fn analyze_plan(
         compiled,
         provenance,
         norm_tag,
+        orig_constrained_dim,
+        reduced_constrained_dim,
         orig_dim,
         reduced_dim,
         elim_stages,
-        has_uneliminated_discrete,
         witnesses,
         transport_family,
+        emit_bridge_log_z,
+        emit_basin_evidence,
         kernel,
     })
+}
+
+fn analyze_plan(
+    model: &Model,
+    bound: Option<&BoundData>,
+    opts: PlanEmitOptions,
+) -> Result<AnalyzedPlan, String> {
+    validate_emit_options(opts)?;
+    let compiled = compile_plan(
+        model,
+        CompileOptions {
+            optimize: opts.optimize,
+            certified: true,
+            ..CompileOptions::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    analyze_compiled_plan(compiled, bound, opts)
 }
 
 fn build_schedule_metadata(
     analyzed: &AnalyzedPlan,
     opts: PlanEmitOptions,
-    eliminated: bool,
+    extra_claim: Option<String>,
 ) -> PlanScheduleMetadata {
     let mut proved = Vec::new();
     for w in &analyzed.witnesses {
@@ -472,22 +735,18 @@ fn build_schedule_metadata(
     }
     match analyzed.norm_tag {
         PlanNormTag::ExactNorm => proved.push(
-            "NormalizationProvenance::Exact certified by audit_normalization_provenance (#361): BridgeLogZ(ExactNorm) unlocked for AbsoluteEvidence".to_owned(),
+            "NormalizationProvenance::Exact certified by audit_normalization_provenance (#361): BridgeLogZ(ExactNorm) eligible for AbsoluteEvidence".to_owned(),
         ),
         PlanNormTag::UpToConstant => proved.push(
             "NormalizationProvenance non-exact (#361): fail-closed to UpToConstant (RelativeLogZ only; AbsoluteEvidence rejected)".to_owned(),
         ),
     }
-    if analyzed.transport_family.is_some() {
-        proved.push(
-            "Frozen transport pullback preserves total mass with log_det=true (NumenomicsPlan.checkPlan_sound)".to_owned(),
-        );
-    }
-    if !eliminated {
-        proved.push(
-            "BasinEvidence(mode=One, fit_scheme=PilotFrozen) satisfies E-value soundness on un-eliminated target (NumenomicsPlan.checkPlan_basinEvidence_sound)".to_owned(),
-        );
-    }
+
+    let compiler_cert_replay = if analyzed.witnesses.is_empty() {
+        "NO_REWRITES".to_owned()
+    } else {
+        "PASSED".to_owned()
+    };
 
     let assumed = vec![
         "Runtime density evaluator faithfully realizes the Level-1 ModelGraph and Pass 6 support bijector Jacobians".to_owned(),
@@ -495,24 +754,33 @@ fn build_schedule_metadata(
         "PilotFrozen discipline discards pilot warmup draws prior to frozen production sampling".to_owned(),
     ];
 
-    let claimed_by_optimizer = vec![
+    let mut claimed_by_optimizer = vec![
+        "status=UNVALIDATED: proposed inference-plan/v3 schedule pending external Lean plan_validator check-plan verification".to_owned(),
         "schedule metadata block (uninterpreted by plan_validator check-plan; validated structurally via check-contract / check-trace)".to_owned(),
         format!(
-            "Zero runtime overhead: emitted offline without running MCMC (engine={}, optimize={}, chains={})",
+            "Zero runtime overhead: emitted offline from production planner without running MCMC (engine={}, output_contract={}, optimize={}, chains={})",
             opts.mode.as_str(),
+            output_contract_label(opts.output_contract),
             opts.optimize,
             opts.n_chains
         ),
         "IEEE-754 floating-point rounding, SIMD/codegen parity, and finite-sample MCMC mixing quality".to_owned(),
     ];
+    if let Some(note) = extra_claim {
+        claimed_by_optimizer.push(note);
+    }
 
     PlanScheduleMetadata {
-        status: "ACCEPTED".to_owned(),
+        status: "UNVALIDATED".to_owned(),
+        compiler_cert_replay,
         pudding_commit: PINNED_PUDDING_COMMIT.to_owned(),
         model: analyzed.compiled.model.name.clone(),
         model_hash: analyzed.compiled.model_hash.to_hex(),
         optimize: opts.optimize,
         engine: opts.mode.as_str().to_owned(),
+        output_contract: output_contract_label(opts.output_contract).to_owned(),
+        original_constrained_dim: analyzed.orig_constrained_dim,
+        reduced_constrained_dim: analyzed.reduced_constrained_dim,
         original_dim: analyzed.orig_dim,
         reduced_dim: analyzed.reduced_dim,
         certificates_verified: analyzed.witnesses.len(),
@@ -526,17 +794,11 @@ fn build_schedule_metadata(
     }
 }
 
-/// Emits a strict `inference-plan/v3` JSON document directly validated by
-/// `plan_validator check-plan`, without executing MCMC.
-///
-/// # Errors
-/// Returns an error if model compilation, certificate replay, or dynamic dimension resolution fails.
-pub fn emit_declarative_plan(
-    model: &Model,
-    bound: Option<&BoundData>,
+fn build_declarative_plan_from_analyzed(
+    analyzed: &AnalyzedPlan,
     opts: PlanEmitOptions,
-) -> Result<DeclarativeInferencePlan, String> {
-    let analyzed = analyze_plan(model, bound, opts)?;
+    extra_claim: Option<String>,
+) -> DeclarativeInferencePlan {
     let mut nodes: Vec<PlanNode> = Vec::new();
     nodes.push(PlanNode::Target {
         name: analyzed.compiled.model.name.clone(),
@@ -556,9 +818,8 @@ pub fn emit_declarative_plan(
         });
         cur_measure = idx;
     }
-    let eliminated = !analyzed.elim_stages.is_empty();
 
-    if let Some(family) = analyzed.transport_family {
+    let draws_idx = if let Some(family) = analyzed.transport_family {
         let tr_idx = nodes.len();
         nodes.push(PlanNode::FitTransport {
             measure: cur_measure,
@@ -571,50 +832,83 @@ pub fn emit_declarative_plan(
             transport: tr_idx,
             log_det: true,
         });
-        cur_measure = pb_idx;
+        let sample_idx = nodes.len();
+        nodes.push(PlanNode::Sample {
+            measure: pb_idx,
+            n_chains: opts.n_chains,
+            kernel: analyzed.kernel,
+        });
+        let push_fwd_idx = nodes.len();
+        nodes.push(PlanNode::PushForward {
+            draws: sample_idx,
+            transport: tr_idx,
+        });
+        push_fwd_idx
+    } else {
+        let sample_idx = nodes.len();
+        nodes.push(PlanNode::Sample {
+            measure: cur_measure,
+            n_chains: opts.n_chains,
+            kernel: analyzed.kernel,
+        });
+        sample_idx
+    };
+
+    let mut outputs = Vec::new();
+    if analyzed.emit_bridge_log_z {
+        let bridge_idx = nodes.len();
+        nodes.push(PlanNode::BridgeLogZ {
+            measure: cur_measure,
+            draws: draws_idx,
+            norm: analyzed.norm_tag,
+        });
+        outputs.push(bridge_idx);
+    } else {
+        outputs.push(draws_idx);
     }
 
-    let sample_idx = nodes.len();
-    nodes.push(PlanNode::Sample {
-        measure: cur_measure,
-        n_chains: opts.n_chains,
-        kernel: analyzed.kernel,
-    });
-
-    let bridge_idx = nodes.len();
-    nodes.push(PlanNode::BridgeLogZ {
-        measure: cur_measure,
-        draws: sample_idx,
-        norm: analyzed.norm_tag,
-    });
-    let mut outputs = vec![bridge_idx];
-
-    // `Core.lean` rejects `BasinEvidence` after `Eliminate` (`DRIFT_D_BASIN_AFTER_ELIMINATE`).
-    if !eliminated && !analyzed.has_uneliminated_discrete {
+    if analyzed.emit_basin_evidence {
         let basin_idx = nodes.len();
         nodes.push(PlanNode::BasinEvidence {
             measure: cur_measure,
-            draws: sample_idx,
+            draws: draws_idx,
             mode: PlanBasinMode::One,
             fit_scheme: PlanFitScheme::PilotFrozen,
         });
         outputs.push(basin_idx);
     }
 
-    let schedule = build_schedule_metadata(&analyzed, opts, eliminated);
-    Ok(DeclarativeInferencePlan {
+    let schedule = build_schedule_metadata(analyzed, opts, extra_claim);
+    DeclarativeInferencePlan {
         schema: INFERENCE_PLAN_V3_SCHEMA.to_owned(),
         nodes,
         outputs,
         schedule,
-    })
+    }
+}
+
+/// Emits a strict `inference-plan/v3` JSON document directly validated by
+/// `plan_validator check-plan`, without executing MCMC.
+///
+/// # Errors
+/// Returns an error if the engine is unsupported, model compilation/certificate replay fails,
+/// a support transform is unsupported, or dynamic dimension resolution fails.
+pub fn emit_declarative_plan(
+    model: &Model,
+    bound: Option<&BoundData>,
+    opts: PlanEmitOptions,
+) -> Result<DeclarativeInferencePlan, String> {
+    let analyzed = analyze_plan(model, bound, opts)?;
+    Ok(build_declarative_plan_from_analyzed(&analyzed, opts, None))
 }
 
 /// Emits a strict `contract-program/v3` imperative freeze & arena lifecycle program
 /// directly validated by `plan_validator check-contract`.
 ///
 /// # Errors
-/// Returns an error if model compilation, certificate replay, or dynamic dimension resolution fails.
+/// Returns an error if the engine is unsupported, model compilation/certificate replay fails,
+/// a support transform is unsupported, or dynamic dimension resolution fails.
+#[allow(clippy::too_many_lines)]
 pub fn emit_contract_program(
     model: &Model,
     bound: Option<&BoundData>,
@@ -642,9 +936,8 @@ pub fn emit_contract_program(
         });
         cur_measure = out;
     }
-    let eliminated = !analyzed.elim_stages.is_empty();
 
-    if let Some(family) = analyzed.transport_family {
+    let sample_measure = if let Some(family) = analyzed.transport_family {
         stmts.push(ContractStmt::FitTransport {
             out: "tr0".to_owned(),
             measure: cur_measure.clone(),
@@ -655,15 +948,19 @@ pub fn emit_contract_program(
         });
         stmts.push(ContractStmt::RunPullback {
             out: "m_pb".to_owned(),
-            measure: cur_measure,
+            measure: cur_measure.clone(),
             transport: "tr0".to_owned(),
             log_det: true,
         });
-        cur_measure = String::from("m_pb");
-    }
+        String::from("m_pb")
+    } else {
+        cur_measure.clone()
+    };
 
-    let buf_len = analyzed.reduced_dim.max(1);
-    let arena_size = buf_len * 2;
+    let buf_len = analyzed.reduced_dim;
+    let arena_size = buf_len
+        .checked_mul(2)
+        .ok_or_else(|| "arena size overflow".to_owned())?;
     stmts.push(ContractStmt::AllocSlice {
         name: "q_buf".to_owned(),
         offset: 0,
@@ -683,23 +980,44 @@ pub fn emit_contract_program(
         writes: vec!["g_buf".to_owned()],
     });
 
-    stmts.push(ContractStmt::RunSample {
-        out: "d0".to_owned(),
-        measure: cur_measure.clone(),
-        n_chains: opts.n_chains,
-        kernel: analyzed.kernel,
-        elide_interior_lp: analyzed.kernel == PlanSamplerKernel::Hmc,
-        state_dependent_guard: false,
-    });
-    stmts.push(ContractStmt::RunBridgeLogZ {
-        measure: cur_measure.clone(),
-        draws: "d0".to_owned(),
-        norm: analyzed.norm_tag,
-    });
-    if !eliminated && !analyzed.has_uneliminated_discrete {
+    let draws_var = if analyzed.transport_family.is_some() {
+        stmts.push(ContractStmt::RunSample {
+            out: "d_pb".to_owned(),
+            measure: sample_measure,
+            n_chains: opts.n_chains,
+            kernel: analyzed.kernel,
+            elide_interior_lp: analyzed.kernel == PlanSamplerKernel::Hmc,
+            state_dependent_guard: false,
+        });
+        stmts.push(ContractStmt::RunPushForward {
+            out: "d0".to_owned(),
+            draws: "d_pb".to_owned(),
+            transport: "tr0".to_owned(),
+        });
+        "d0".to_owned()
+    } else {
+        stmts.push(ContractStmt::RunSample {
+            out: "d0".to_owned(),
+            measure: sample_measure,
+            n_chains: opts.n_chains,
+            kernel: analyzed.kernel,
+            elide_interior_lp: analyzed.kernel == PlanSamplerKernel::Hmc,
+            state_dependent_guard: false,
+        });
+        "d0".to_owned()
+    };
+
+    if analyzed.emit_bridge_log_z {
+        stmts.push(ContractStmt::RunBridgeLogZ {
+            measure: cur_measure.clone(),
+            draws: draws_var.clone(),
+            norm: analyzed.norm_tag,
+        });
+    }
+    if analyzed.emit_basin_evidence {
         stmts.push(ContractStmt::RunBasinEvidence {
             measure: cur_measure,
-            draws: "d0".to_owned(),
+            draws: draws_var,
             mode: PlanBasinMode::One,
             fit_scheme: PlanFitScheme::PilotFrozen,
         });
@@ -718,61 +1036,89 @@ pub fn emit_contract_program(
     })
 }
 
-/// Emits a `{ "before": ..., "after": ... }` rewrite pair comparing the baseline
-/// uneliminated/untransformed plan against the optimized plan, directly validated by
-/// `plan_validator check-rewrite`.
+/// Emits a `{ "before": ..., "after": ... }` rewrite pair comparing an **independently
+/// compiled and audited** unoptimized baseline plan against the optimized plan, directly
+/// validated by `plan_validator check-rewrite`.
 ///
 /// # Errors
-/// Returns an error if model compilation, certificate replay, or dynamic dimension resolution fails.
+/// Returns an error if the engine is unsupported, model compilation/certificate replay fails,
+/// a support transform is unsupported, or dynamic dimension resolution fails.
 pub fn emit_rewrite_pair(
     model: &Model,
     bound: Option<&BoundData>,
     opts: PlanEmitOptions,
 ) -> Result<RewritePlanPair, String> {
-    let analyzed = analyze_plan(model, bound, opts)?;
-    let eliminated = !analyzed.elim_stages.is_empty();
-    let after = emit_declarative_plan(model, bound, opts)?;
+    validate_emit_options(opts)?;
 
-    let mut before_nodes = vec![
-        PlanNode::Target {
-            name: analyzed.compiled.model.name.clone(),
-            dim: analyzed.orig_dim,
-            norm: analyzed.norm_tag,
-        },
-        PlanNode::Sample {
-            measure: 0,
-            n_chains: opts.n_chains,
-            kernel: analyzed.kernel,
-        },
-        PlanNode::BridgeLogZ {
-            measure: 0,
-            draws: 1,
-            norm: analyzed.norm_tag,
-        },
-    ];
-    let mut before_outputs = vec![2];
-    if !eliminated && !analyzed.has_uneliminated_discrete {
-        before_nodes.push(PlanNode::BasinEvidence {
-            measure: 0,
-            draws: 1,
-            mode: PlanBasinMode::One,
-            fit_scheme: PlanFitScheme::PilotFrozen,
-        });
-        before_outputs.push(3);
-    }
+    // First analyze the optimized plan to see whether structural elimination fired.
+    let initial_after = analyze_plan(model, bound, opts)?;
+    let eliminated = !initial_after.elim_stages.is_empty();
 
-    let mut before_schedule = after.schedule.clone();
-    before_schedule.optimize = 0;
-    before_schedule.reduced_dim = analyzed.orig_dim;
-    before_schedule.certificates_verified = 0;
-    before_schedule.rewrite_witnesses.clear();
-
-    let before = DeclarativeInferencePlan {
-        schema: INFERENCE_PLAN_V3_SCHEMA.to_owned(),
-        nodes: before_nodes,
-        outputs: before_outputs,
-        schedule: before_schedule,
+    // `Core.lean` `checkRewrite` requires normalized base-space outputs (`baseDraws` or
+    // `bridgeLogZ`); across `Eliminate`, reduced-space `Draws` is non-base so rewrite
+    // equivalence compares `BridgeLogZ` (`IntegralEstimate`) total-mass invariance.
+    let (effective_opts, promoted_for_rewrite) = if eliminated
+        && opts.output_contract == OutputContract::IndependentBatch
+    {
+        if opts.mode == InferenceMode::Nuts {
+            return Err(
+                    "rewrite-pair equivalence across structural elimination requires `BridgeLogZ` (`--engine cascade --evidence`); `--engine nuts` does not schedule `BridgeLogZ`"
+                        .to_owned(),
+                );
+        }
+        (
+            PlanEmitOptions {
+                output_contract: OutputContract::IntegralEstimate,
+                ..opts
+            },
+            true,
+        )
+    } else {
+        (opts, false)
     };
+
+    let after_analyzed = if promoted_for_rewrite {
+        analyze_plan(model, bound, effective_opts)?
+    } else {
+        initial_after
+    };
+    let promo_note = promoted_for_rewrite.then(|| {
+        "Rewrite pair promoted to IntegralEstimate (BridgeLogZ) to compare total-mass invariance across structural Eliminate passes".to_owned()
+    });
+    let after =
+        build_declarative_plan_from_analyzed(&after_analyzed, effective_opts, promo_note.clone());
+
+    // Compile and audit the unoptimized baseline INDEPENDENTLY (never cloning `after.schedule`
+    // or retaining optimized Pass 1/3/4/5 proof claims!). Use `compile_black_box` when `after`
+    // runs in Pass 6 unconstrained coordinates so both sides share the exact same root target
+    // coordinate space with zero Passes 1..=5 rewrites.
+    let baseline_compiled = if after_analyzed.compiled.coordinates == CoordinateSpace::Unconstrained
+    {
+        compile_black_box(model).map_err(|e| e.to_string())?
+    } else {
+        compile_plan(
+            model,
+            CompileOptions {
+                optimize: 0,
+                certified: true,
+                ..CompileOptions::default()
+            },
+        )
+        .map_err(|e| e.to_string())?
+    };
+    let baseline_opts = PlanEmitOptions {
+        optimize: 0,
+        ..effective_opts
+    };
+    let mut baseline_analyzed = analyze_compiled_plan(baseline_compiled, bound, baseline_opts)?;
+    // The unoptimized baseline never applies whitebox transports (those are part of the optimized
+    // rewrite target), and matches `after`'s `BasinEvidence` output set so `check-rewrite`
+    // compares identical requested estimands.
+    baseline_analyzed.transport_family = None;
+    baseline_analyzed.emit_basin_evidence = after_analyzed.emit_basin_evidence;
+
+    let before =
+        build_declarative_plan_from_analyzed(&baseline_analyzed, baseline_opts, promo_note);
 
     Ok(RewritePlanPair { before, after })
 }

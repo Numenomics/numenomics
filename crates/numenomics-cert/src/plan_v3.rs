@@ -202,6 +202,7 @@ pub enum PlanNode {
 
 /// One replay-verified compiler rewrite witness recorded inside the opaque `schedule` block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlanRewriteWitness {
     /// Fixed compiler pass index (`1`, `3`, `4`, or `5`).
     pub pass: u8,
@@ -222,16 +223,21 @@ pub struct PlanRewriteWitness {
 /// Structured compiler metadata emitted in the opaque `schedule` block of `inference-plan/v3`.
 ///
 /// `plan_validator check-plan` validates the root schema strictly (`schema`, `nodes`, `outputs`,
-/// `schedule`) while treating `schedule` as an opaque JSON object. Recording the unified RFC
-/// epistemic partition (`status`, `proved_if_assumptions_hold`, `assumed`,
-/// `claimed_by_optimizer`), rewrite witnesses, and `#361` normalization provenance here keeps
-/// every emitted JSON document **directly pipeable** into `plan_validator check-plan` with zero
-/// wrapper unwrapping.
+/// `schedule`) while treating `schedule` as an opaque JSON object. Recording the proposed status
+/// (`"UNVALIDATED"` until externally checked by `plan_validator`), compiler certificate replay
+/// outcome (`compiler_cert_replay`), constrained/unconstrained dimensions, rewrite witnesses,
+/// and `#361` normalization provenance here keeps every emitted JSON document **directly
+/// pipeable** into `plan_validator check-plan` without claiming external validator acceptance
+/// before `plan_validator` runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlanScheduleMetadata {
-    /// Unified RFC status vocabulary (`"ACCEPTED"` when all compile certificates replayed;
-    /// never `"VERIFIED"`).
+    /// Plan validation status prior to `plan_validator` (`"UNVALIDATED"` for emitted plans;
+    /// `"ACCEPTED"` / `"REJECTED"` is produced exclusively by `plan_validator` receipts, and
+    /// `"VERIFIED"` is never emitted).
     pub status: String,
+    /// Outcome of local Rust compiler certificate replay (`"PASSED"` or `"NO_REWRITES"`).
+    pub compiler_cert_replay: String,
     /// Pinned `Numenomics/pudding` commit SHA defining the schema and Lean theorems.
     pub pudding_commit: String,
     /// Compiled model name.
@@ -240,11 +246,18 @@ pub struct PlanScheduleMetadata {
     pub model_hash: String,
     /// Optimization pass stack level (`0..=7`).
     pub optimize: u8,
-    /// Engine label (e.g., `"cascade"`, `"nuts"`).
+    /// Engine label (`"cascade"` or `"nuts"`).
     pub engine: String,
-    /// Full parameter coordinate count before structural elimination.
+    /// Production output contract (`"IndependentBatch"` or `"IntegralEstimate"`).
+    pub output_contract: String,
+    /// Full constrained parameter coordinate count before structural elimination.
+    pub original_constrained_dim: usize,
+    /// Constrained parameter coordinate count after structural elimination (before Pass 6 bijectors).
+    pub reduced_constrained_dim: usize,
+    /// Sampling-space coordinate count before structural elimination (accounting for Pass 6 bijectors).
     pub original_dim: usize,
-    /// Sampling coordinate count after structural elimination.
+    /// Sampling-space coordinate count after structural elimination & Pass 6 bijectors
+    /// (matches production `try_count_reduced_coords`).
     pub reduced_dim: usize,
     /// Number of replay-verified compiler rewrite certificates.
     pub certificates_verified: usize,
@@ -256,7 +269,7 @@ pub struct PlanScheduleMetadata {
     pub evidence_mode: String,
     /// Concrete replay-verified rewrite witnesses from Passes 1/3/4/5.
     pub rewrite_witnesses: Vec<PlanRewriteWitness>,
-    /// Claims proved by Lean 4 / replay-verified certificates under the listed assumptions.
+    /// Claims proved by compiler replay-verified certificates / `#361` audit under the listed assumptions.
     pub proved_if_assumptions_hold: Vec<String>,
     /// Explicit assumptions outside the formal proof chain.
     pub assumed: Vec<String>,
@@ -421,4 +434,220 @@ pub struct ContractProgram {
     pub arena_size: usize,
     /// Ordered imperative contract statements.
     pub stmts: Vec<ContractStmt>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::de::DeserializeOwned;
+    use serde_json::Value;
+
+    fn assert_roundtrip_and_rejects_unknown_field<T>(value: &T, label: &str)
+    where
+        T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let mut serialized = serde_json::to_value(value).expect("serialize wire value");
+        let parsed: T = serde_json::from_value(serialized.clone())
+            .unwrap_or_else(|e| panic!("{label}: valid wire value failed roundtrip: {e}"));
+        assert_eq!(&parsed, value, "{label}: roundtrip mismatch");
+
+        let obj = serialized
+            .as_object_mut()
+            .unwrap_or_else(|| panic!("{label}: expected JSON object"));
+        obj.insert("__unknown_extra_field".to_owned(), Value::Bool(true));
+        let err = serde_json::from_value::<T>(serialized).expect_err(&format!(
+            "{label}: MUST reject unknown field `__unknown_extra_field`"
+        ));
+        assert!(
+            err.to_string().contains("unknown field"),
+            "{label}: expected `unknown field` error, got `{err}`"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn all_plan_v3_and_contract_v3_wire_types_reject_unknown_fields() {
+        let plan_nodes = vec![
+            PlanNode::Target {
+                name: "m".to_owned(),
+                dim: 3,
+                norm: PlanNormTag::ExactNorm,
+            },
+            PlanNode::Eliminate {
+                measure: 0,
+                kept_dim: 1,
+                pass: PlanElimPass::LogQuad,
+                var_supports: vec![
+                    PlanVarSupport::Real,
+                    PlanVarSupport::Real,
+                    PlanVarSupport::Real,
+                ],
+                support_deps: vec![vec![], vec![], vec![]],
+            },
+            PlanNode::FitTransport {
+                measure: 1,
+                family: TransportFamily::GroupWhitening,
+                frozen: true,
+            },
+            PlanNode::Pullback {
+                measure: 1,
+                transport: 2,
+                log_det: true,
+            },
+            PlanNode::Sample {
+                measure: 3,
+                n_chains: 4,
+                kernel: PlanSamplerKernel::AdaptiveWalnuts,
+            },
+            PlanNode::PushForward {
+                draws: 4,
+                transport: 2,
+            },
+            PlanNode::BridgeLogZ {
+                measure: 1,
+                draws: 5,
+                norm: PlanNormTag::ExactNorm,
+            },
+            PlanNode::BasinEvidence {
+                measure: 0,
+                draws: 5,
+                mode: PlanBasinMode::One,
+                fit_scheme: PlanFitScheme::PilotFrozen,
+            },
+        ];
+        for (i, node) in plan_nodes.iter().enumerate() {
+            assert_roundtrip_and_rejects_unknown_field(node, &format!("PlanNode[{i}]"));
+        }
+
+        let witness = PlanRewriteWitness {
+            pass: 4,
+            rule: "logquad_block_diag".to_owned(),
+            theorem: "NumenomicsPPL.logquad_sound".to_owned(),
+            target: "theta".to_owned(),
+            cert_digest: "deadbeef".to_owned(),
+            pre_hash: "1111".to_owned(),
+            post_hash: "2222".to_owned(),
+        };
+        assert_roundtrip_and_rejects_unknown_field(&witness, "PlanRewriteWitness");
+
+        let schedule = PlanScheduleMetadata {
+            status: "UNVALIDATED".to_owned(),
+            compiler_cert_replay: "PASSED".to_owned(),
+            pudding_commit: PINNED_PUDDING_COMMIT.to_owned(),
+            model: "m".to_owned(),
+            model_hash: "abcd".to_owned(),
+            optimize: 6,
+            engine: "cascade".to_owned(),
+            output_contract: "IndependentBatch".to_owned(),
+            original_constrained_dim: 3,
+            reduced_constrained_dim: 1,
+            original_dim: 3,
+            reduced_dim: 1,
+            certificates_verified: 1,
+            norm_tag: PlanNormTag::ExactNorm,
+            normalization_provenance: "Exact".to_owned(),
+            evidence_mode: "AbsoluteEvidence".to_owned(),
+            rewrite_witnesses: vec![witness],
+            proved_if_assumptions_hold: vec!["claim".to_owned()],
+            assumed: vec!["assumption".to_owned()],
+            claimed_by_optimizer: vec!["schedule".to_owned()],
+        };
+        assert_roundtrip_and_rejects_unknown_field(&schedule, "PlanScheduleMetadata");
+
+        let plan = DeclarativeInferencePlan {
+            schema: INFERENCE_PLAN_V3_SCHEMA.to_owned(),
+            nodes: plan_nodes,
+            outputs: vec![5],
+            schedule,
+        };
+        assert_roundtrip_and_rejects_unknown_field(&plan, "DeclarativeInferencePlan");
+
+        let pair = RewritePlanPair {
+            before: plan.clone(),
+            after: plan,
+        };
+        assert_roundtrip_and_rejects_unknown_field(&pair, "RewritePlanPair");
+
+        let stmts = vec![
+            ContractStmt::DeclareTarget {
+                out: "t0".to_owned(),
+                name: "m".to_owned(),
+                dim: 3,
+                norm: PlanNormTag::ExactNorm,
+            },
+            ContractStmt::RunEliminate {
+                out: "m1".to_owned(),
+                measure: "t0".to_owned(),
+                kept_dim: 1,
+                pass: PlanElimPass::LogQuad,
+                var_supports: vec![
+                    PlanVarSupport::Real,
+                    PlanVarSupport::Real,
+                    PlanVarSupport::Real,
+                ],
+                support_deps: vec![vec![], vec![], vec![]],
+            },
+            ContractStmt::FitTransport {
+                out: "tr0".to_owned(),
+                measure: "m1".to_owned(),
+                family: TransportFamily::AffineWhitening,
+            },
+            ContractStmt::FreezeTransport {
+                transport: "tr0".to_owned(),
+            },
+            ContractStmt::RunPullback {
+                out: "m2".to_owned(),
+                measure: "m1".to_owned(),
+                transport: "tr0".to_owned(),
+                log_det: true,
+            },
+            ContractStmt::RunSample {
+                out: "d0".to_owned(),
+                measure: "m2".to_owned(),
+                n_chains: 4,
+                kernel: PlanSamplerKernel::Hmc,
+                elide_interior_lp: true,
+                state_dependent_guard: false,
+            },
+            ContractStmt::RunPushForward {
+                out: "d1".to_owned(),
+                draws: "d0".to_owned(),
+                transport: "tr0".to_owned(),
+            },
+            ContractStmt::RunBridgeLogZ {
+                measure: "m1".to_owned(),
+                draws: "d1".to_owned(),
+                norm: PlanNormTag::ExactNorm,
+            },
+            ContractStmt::RunBasinEvidence {
+                measure: "t0".to_owned(),
+                draws: "d1".to_owned(),
+                mode: PlanBasinMode::One,
+                fit_scheme: PlanFitScheme::PilotFrozen,
+            },
+            ContractStmt::AllocSlice {
+                name: "q_buf".to_owned(),
+                offset: 0,
+                len: 1,
+            },
+            ContractStmt::KernelWrite {
+                reads: vec![],
+                writes: vec!["q_buf".to_owned()],
+            },
+            ContractStmt::FreeSlice {
+                name: "q_buf".to_owned(),
+            },
+        ];
+        for (i, stmt) in stmts.iter().enumerate() {
+            assert_roundtrip_and_rejects_unknown_field(stmt, &format!("ContractStmt[{i}]"));
+        }
+        assert_roundtrip_and_rejects_unknown_field(
+            &ContractProgram {
+                schema: CONTRACT_PROGRAM_V3_SCHEMA.to_owned(),
+                arena_size: 2,
+                stmts,
+            },
+            "ContractProgram",
+        );
+    }
 }

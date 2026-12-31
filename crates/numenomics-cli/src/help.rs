@@ -64,7 +64,7 @@ const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "plan",
         about: "Emit a declarative inference-plan/v3 or contract-program/v3 JSON plan (0 ns runtime cost)",
-        synopsis: "<file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--chains N] [--engine cascade|nuts] [--mode cascade|nuts] [--kernel hmc|adaptive-walnuts|mams] [--format plan|contract|rewrite-pair] [--contract] [--rewrite-pair] [--json]",
+        synopsis: "<file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>] [--chains N] [--engine cascade|nuts] [--mode cascade|nuts] [--output-contract independent-batch|integral-estimate] [--evidence] [--kernel hmc|adaptive-walnuts|mams] [--format plan|contract|rewrite-pair] [--contract] [--rewrite-pair] [--json]",
         options: &[
             MODEL,
             DATA,
@@ -75,6 +75,14 @@ const COMMANDS: &[CommandHelp] = &[
                 "Target engine: cascade (default) or nuts",
             ),
             ("--mode <mode>", "Alias for --engine"),
+            (
+                "--output-contract <c>",
+                "Output contract: independent-batch (default) or integral-estimate",
+            ),
+            (
+                "--evidence",
+                "Shorthand for --output-contract integral-estimate (emits BridgeLogZ)",
+            ),
             (
                 "--kernel <kind>",
                 "Sampler kernel tag: hmc, adaptive-walnuts (default), or mams",

@@ -296,6 +296,17 @@ impl Default for CascadeConfig {
     }
 }
 
+/// Static white-box diffeomorphic transport family scheduled upfront by
+/// [`run_cascade_with_model`] from a lifted [`ModelGraph`] and [`CascadeConfig`] before
+/// warmup begins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StaticWhiteboxTransport {
+    /// Pass-1 structural funnel non-centering + Stage-1 group whitening (`GroupWhitening`).
+    GroupWhitening,
+    /// Pass-0 leading affine peeling (`AffineWhitening`).
+    AffineWhitening,
+}
+
 impl CascadeConfig {
     /// Effective parallel-chain flag given whether a pure-Rust `CompiledTarget` is active.
     ///
@@ -307,6 +318,50 @@ impl CascadeConfig {
         } else {
             self.parallel_chains
         }
+    }
+
+    /// Returns the static white-box transport family scheduled upfront by
+    /// [`run_cascade_with_model`] for `mg`, or `None` when no static white-box transport applies.
+    ///
+    /// Mirrors the exact Pass-0 (`enable_whitebox_peel`) + Pass-1 (`enable_whitebox_funnel` +
+    /// `enable_group_whitening`) eligibility gates used by `StructuralPulledTarget`.
+    #[inline]
+    #[must_use]
+    pub fn planned_static_whitebox_transport(
+        &self,
+        mg: Option<&ModelGraph>,
+    ) -> Option<StaticWhiteboxTransport> {
+        let mg = mg?;
+        let has_affine_peel = self.enable_whitebox_peel && mg.affine_peel.is_some();
+        let has_funnel = self.enable_whitebox_funnel
+            && !mg.funnel_edges.is_empty()
+            && mg.funnel_edges.iter().any(|edge| {
+                has_affine_peel
+                    || !(edge.requires_affine_peel
+                        || mg.requires_affine_peel
+                        || mg.affine_peel.is_some())
+            });
+        if has_funnel && self.enable_group_whitening {
+            Some(StaticWhiteboxTransport::GroupWhitening)
+        } else if has_affine_peel {
+            Some(StaticWhiteboxTransport::AffineWhitening)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` iff this configuration requests a `BridgeLogZ` / integral-estimate pass.
+    #[inline]
+    #[must_use]
+    pub const fn schedules_bridge_log_z(&self) -> bool {
+        matches!(self.output_contract, OutputContract::IntegralEstimate)
+    }
+
+    /// Returns `true` iff Cascade's multi-basin explorer runs `BasinEvidence` on this target.
+    #[inline]
+    #[must_use]
+    pub const fn schedules_basin_evidence(&self, eliminated: bool, has_discrete: bool) -> bool {
+        !eliminated && !has_discrete
     }
 }
 

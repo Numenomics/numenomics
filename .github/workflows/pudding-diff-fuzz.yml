@@ -13,6 +13,7 @@ on:
       - "crates/numenomics-lower/**"
       - "crates/numenomics-cli/**"
       - "scripts/run_pudding_diff_fuzz.py"
+      - "scripts/test_run_pudding_diff_fuzz.py"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/pudding-diff-fuzz.yml"
@@ -27,6 +28,7 @@ on:
       - "crates/numenomics-lower/**"
       - "crates/numenomics-cli/**"
       - "scripts/run_pudding_diff_fuzz.py"
+      - "scripts/test_run_pudding_diff_fuzz.py"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/pudding-diff-fuzz.yml"
@@ -88,17 +90,26 @@ jobs:
             .pudding/lean/.lake/build
           key: pudding-plan-validator-${{ runner.os }}-${{ runner.arch }}-7693f8fb54c0c33fd9b522668e22d3805ab8a59d
 
-      - name: Install elan if not cached
+      - name: Install pinned elan v4.5.0 if not cached
+        env:
+          ELAN_VERSION: "v4.5.0"
+          ELAN_SHA256: "797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4"
         run: |
           set -euo pipefail
           if [ ! -x "${HOME}/.elan/bin/lake" ]; then
+            tarball="${RUNNER_TEMP}/elan-${ELAN_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
             curl -fsSL \
-              -o "${RUNNER_TEMP}/elan-init.sh" \
-              "https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh"
-            sh "${RUNNER_TEMP}/elan-init.sh" -y --default-toolchain none
+              -o "${tarball}" \
+              "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-x86_64-unknown-linux-gnu.tar.gz"
+            printf '%s  %s\n' "${ELAN_SHA256}" "${tarball}" | sha256sum -c -
+            tar -xzf "${tarball}" -C "${RUNNER_TEMP}"
+            "${RUNNER_TEMP}/elan-init" -y --default-toolchain none
           fi
           echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
           (cd .pudding/lean && "${HOME}/.elan/bin/lake" --version)
+
+      - name: Run Python diff-fuzz harness fail-closed regression tests
+        run: python3 -m unittest discover -s scripts -p "test_run_pudding_diff_fuzz.py" -v
 
       - name: Build pinned pudding plan_validator (zero Mathlib build)
         working-directory: .pudding/lean
