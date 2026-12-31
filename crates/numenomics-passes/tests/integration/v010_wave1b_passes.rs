@@ -1298,6 +1298,42 @@ model hier_static_g1[G = 1, N](group: index[G][N], y: int[N]) {
     let (lp_sg1, grad_sg1) = eval_val_grad(&static_g1_post, &[0.3, -0.2, 0.1]);
     assert!(lp_sg1.is_finite() && grad_sg1.iter().all(|v| v.is_finite()));
 
+    // Static G = 0 (constructed directly on IR `Model`, since `.num` surface syntax requires
+    // positive static dim literals) also declines Helmert collapse at compile time!
+    let mut static_g0_model = static_g1_model.clone();
+    static_g0_model.name = "hier_static_g0".to_owned();
+    static_g0_model
+        .dims
+        .iter_mut()
+        .find(|d| d.name == "G")
+        .expect("G dim")
+        .size = numenomics_model::Size::Static(0);
+    let static_g0_plan =
+        compile_plan(&static_g0_model, CompileOptions::default()).expect("compile static G=0");
+    assert!(
+        static_g0_plan.helmert_collapses.is_empty(),
+        "static G=0 MUST decline Helmert collapse matching DiffRef (`n_groups >= 2`)"
+    );
+    assert!(
+        static_g0_plan
+            .decisions
+            .iter()
+            .any(|d| d.rule.0 == RULE_HELMERT_COLLAPSE
+                && d.status == numenomics_model::DecisionStatus::Refused
+                && d.reason.contains("group dimension size 0 < 2")),
+        "expected GroupDimTooSmall decision for static G=0, got {:?}",
+        static_g0_plan.decisions
+    );
+    let static_g0_bound = BoundData::new()
+        .with_dim("N", 0)
+        .with_indices("group", &[])
+        .with_ints("y", Vec::new());
+    let static_g0_post =
+        ReducedPosterior::bind(static_g0_plan, &static_g0_bound).expect("bind static G=0");
+    assert_eq!(static_g0_post.layout().total_dim, 2); // [mu, log_sigma]
+    let (lp_sg0, grad_sg0) = eval_val_grad(&static_g0_post, &[0.3, -0.2]);
+    assert!(lp_sg0.is_finite() && grad_sg0.iter().all(|v| v.is_finite()));
+
     // 1b. [P3 #1] Dynamic group dimension G = 0, N = 0 (empty data): declines Helmert under
     //     `compile_plan_with_data` AND binds safely with exact parity against raw baseline!
     let g0_bound = BoundData::new()
@@ -2338,8 +2374,19 @@ fn shared_v010_production_gates_agree_with_real_pass_admission_and_decline() {
         check_thin_qr_production_gate,
     };
 
-    // 1. Helmert G=1 parity: both production pass and shared DiffRef gate decline G=1,
+    // 1. Helmert G=0 & G=1 parity: both production pass and shared DiffRef gate decline G<2,
     //    and both admit G=2.
+    let helmert_g0_gate = check_helmert_collapse_production_gate(&HelmertCollapseInput {
+        n_groups: 0,
+        gaussian_intercept_prior: true,
+        gaussian_group_prior: true,
+        additive_with_intercept: true,
+        isolated_from_other_factors: true,
+        support_bounds_ref_group: false,
+    });
+    assert!(!helmert_g0_gate.admitted);
+    assert_eq!(helmert_g0_gate.reduced_dim, 0);
+
     let helmert_g1_gate = check_helmert_collapse_production_gate(&HelmertCollapseInput {
         n_groups: 1,
         gaussian_intercept_prior: true,

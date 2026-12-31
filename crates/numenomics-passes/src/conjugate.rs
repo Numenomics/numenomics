@@ -206,24 +206,25 @@ pub fn eliminate_non_gaussian_conjugate(
                 numenomics_cert::ConjugatePair::DirichletMultinomial
             }
         };
-        let group_count = match plate_dim.and_then(|pid| pre.dims.iter().find(|d| d.id == pid)) {
-            Some(dim) => match dim.size {
-                Size::Static(g) => g,
-                Size::Dynamic(_) => 1,
-            },
-            None => 1,
+        let static_group_count: Option<usize> = match plate_dim {
+            None => Some(1),
+            Some(pid) => pre
+                .dims
+                .iter()
+                .find(|d| d.id == pid)
+                .and_then(|dim| match dim.size {
+                    Size::Static(g) => Some(g),
+                    Size::Dynamic(_) => None,
+                }),
         };
-        let latent_dim = match family {
-            ConjugateFamily::BetaBinomial | ConjugateFamily::GammaPoisson => group_count,
-            ConjugateFamily::DirichletMultinomial => {
-                let k = event_dim
-                    .and_then(|eid| pre.dims.iter().find(|d| d.id == eid))
-                    .map_or(0, |dim| match dim.size {
-                        Size::Static(k) => k,
-                        Size::Dynamic(_) => 2,
-                    });
-                group_count.saturating_mul(k)
-            }
+        let static_event_len: Option<usize> = match family {
+            ConjugateFamily::BetaBinomial | ConjugateFamily::GammaPoisson => Some(1),
+            ConjugateFamily::DirichletMultinomial => event_dim
+                .and_then(|eid| pre.dims.iter().find(|d| d.id == eid))
+                .and_then(|dim| match dim.size {
+                    Size::Static(k) => Some(k),
+                    Size::Dynamic(_) => None,
+                }),
         };
 
         let support_bounds_ref_latent = support_bounds_use_var(pre, var.id);
@@ -245,7 +246,7 @@ pub fn eliminate_non_gaussian_conjugate(
 
         // 3. Scan every other factor referencing `var.id`: ALL must be valid unmodified conjugate
         //    observations; any extra use, modifier, non-conjugate link, or unsafe indexing refuses
-        //    elimination via `check_conjugate_collapse_production_gate`.
+        //    elimination.
         let mut matched_obs: Vec<MatchedObs> = Vec::new();
         let mut has_obs_modifiers = false;
         let mut all_obs_matched = true;
@@ -269,20 +270,35 @@ pub fn eliminate_non_gaussian_conjugate(
         }
         let has_factor_modifiers = prior_factor.modifier.is_some() || has_obs_modifiers;
         let isolated_fiber = !det_uses_var && all_obs_matched && !matched_obs.is_empty();
-        let obs_in_domain = !matched_obs.is_empty() && all_obs_matched;
 
-        let gate =
-            check_conjugate_collapse_production_gate(&numenomics_cert::ConjugateCollapseInput {
-                pair,
-                group_count,
-                latent_dim,
-                has_factor_modifiers,
-                isolated_fiber,
-                hyperparams_positive,
-                obs_in_domain,
-                support_bounds_ref_latent,
-            });
-        if !gate.admitted {
+        // Compile-time structural & static-dimension admission via the shared production gate
+        // (dynamic dimensions and concrete observation domain values `obs_in_domain` are validated
+        // through the same `check_conjugate_collapse_production_gate` in `bind_conjugate_stats`
+        // once `BoundData` is supplied — never synthesizing placeholder counts for dynamic dims).
+        if let (Some(group_count), Some(event_len)) = (static_group_count, static_event_len) {
+            let gate = check_conjugate_collapse_production_gate(
+                &numenomics_cert::ConjugateCollapseInput {
+                    pair,
+                    group_count,
+                    latent_dim: group_count.saturating_mul(event_len),
+                    has_factor_modifiers,
+                    isolated_fiber,
+                    hyperparams_positive,
+                    obs_in_domain: true,
+                    support_bounds_ref_latent,
+                },
+            );
+            if !gate.admitted {
+                continue;
+            }
+        } else if static_group_count == Some(0)
+            || (family == ConjugateFamily::DirichletMultinomial
+                && static_event_len.is_some_and(|k| k < 2))
+            || has_factor_modifiers
+            || !isolated_fiber
+            || !hyperparams_positive
+            || support_bounds_ref_latent
+        {
             continue;
         }
 

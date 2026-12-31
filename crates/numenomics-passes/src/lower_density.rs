@@ -12777,9 +12777,29 @@ impl LowerCtx<'_> {
             None => 1,
             Some(kdim) => self.dim_sizes[&kdim],
         };
-        if elim.family == ConjugateFamily::DirichletMultinomial && event_len == 0 {
+        let pair = match elim.family {
+            ConjugateFamily::BetaBinomial => numenomics_cert::ConjugatePair::BetaBinomial,
+            ConjugateFamily::GammaPoisson => numenomics_cert::ConjugatePair::GammaPoisson,
+            ConjugateFamily::DirichletMultinomial => {
+                numenomics_cert::ConjugatePair::DirichletMultinomial
+            }
+        };
+        let latent_dim = group_count.saturating_mul(event_len);
+        let dim_gate = crate::conjugate::check_conjugate_collapse_production_gate(
+            &numenomics_cert::ConjugateCollapseInput {
+                pair,
+                group_count,
+                latent_dim,
+                has_factor_modifiers: false,
+                isolated_fiber: true,
+                hyperparams_positive: true,
+                obs_in_domain: true,
+                support_bounds_ref_latent: false,
+            },
+        );
+        if !dim_gate.admitted {
             return Err(format!(
-                "Dirichlet-Multinomial `{}` requires non-empty category dim K > 0",
+                "conjugate elimination `{}` ({pair:?}) requires group_count >= 1 and valid latent_dim (got group_count={group_count}, event_len={event_len})",
                 elim.eliminated_name
             ));
         }
@@ -12793,6 +12813,8 @@ impl LowerCtx<'_> {
             log_const: vec![0.0_f64; group_count],
             outside_support: false,
         };
+        let mut obs_in_domain = true;
+        let mut obs_domain_err: Option<String> = None;
 
         for obs in &elim.obs_factors {
             let obs_plate = match obs.access {
@@ -12872,12 +12894,6 @@ impl LowerCtx<'_> {
                 match elim.family {
                     ConjugateFamily::BetaBinomial => {
                         let yv = y_raw[i];
-                        if !yv.is_finite() || yv < 0.0 || yv.fract() != 0.0 {
-                            return Err(format!(
-                                "Beta-Binomial count `{}[{i}]` must be a non-negative integer, got {yv}",
-                                obs.obs_var_name
-                            ));
-                        }
                         let n_expr = obs
                             .aux_expr
                             .ok_or_else(|| "Beta-Binomial missing trial count n".to_owned())?;
@@ -12888,16 +12904,34 @@ impl LowerCtx<'_> {
                             .ok_or_else(|| {
                                 "Beta-Binomial trial count n must be constant/data".to_owned()
                             })?;
+                        if !yv.is_finite() || yv < 0.0 || yv.fract() != 0.0 {
+                            obs_in_domain = false;
+                            obs_domain_err.get_or_insert_with(|| {
+                                format!(
+                                    "Beta-Binomial count `{}[{i}]` must be a non-negative integer, got {yv}",
+                                    obs.obs_var_name
+                                )
+                            });
+                            continue;
+                        }
                         if !nv.is_finite() || nv < 0.0 || nv.fract() != 0.0 {
-                            return Err(format!(
-                                "Beta-Binomial trial count n must be a non-negative integer, got {nv}"
-                            ));
+                            obs_in_domain = false;
+                            obs_domain_err.get_or_insert_with(|| {
+                                format!(
+                                    "Beta-Binomial trial count n must be a non-negative integer, got {nv}"
+                                )
+                            });
+                            continue;
                         }
                         if yv > nv {
-                            return Err(format!(
-                                "Beta-Binomial count `{}[{i}]` = {yv} exceeds trials {nv}",
-                                obs.obs_var_name
-                            ));
+                            obs_in_domain = false;
+                            obs_domain_err.get_or_insert_with(|| {
+                                format!(
+                                    "Beta-Binomial count `{}[{i}]` = {yv} exceeds trials {nv}",
+                                    obs.obs_var_name
+                                )
+                            });
+                            continue;
                         }
                         let y_int = if yv == 0.0 { 0.0 } else { yv };
                         let n_int = if nv == 0.0 { 0.0 } else { nv };
@@ -12911,10 +12945,14 @@ impl LowerCtx<'_> {
                     ConjugateFamily::GammaPoisson => {
                         let yv = y_raw[i];
                         if !yv.is_finite() || yv < 0.0 || yv.fract() != 0.0 {
-                            return Err(format!(
-                                "Gamma-Poisson count `{}[{i}]` must be a non-negative integer, got {yv}",
-                                obs.obs_var_name
-                            ));
+                            obs_in_domain = false;
+                            obs_domain_err.get_or_insert_with(|| {
+                                format!(
+                                    "Gamma-Poisson count `{}[{i}]` must be a non-negative integer, got {yv}",
+                                    obs.obs_var_name
+                                )
+                            });
+                            continue;
                         }
                         let ev = if let Some(exp_expr) = obs.aux_expr {
                             let e_val = self
@@ -12925,9 +12963,11 @@ impl LowerCtx<'_> {
                                     "Gamma-Poisson exposure must be constant/data".to_owned()
                                 })?;
                             if !e_val.is_finite() {
-                                return Err(format!(
-                                    "Gamma-Poisson exposure must be finite, got {e_val}"
-                                ));
+                                obs_in_domain = false;
+                                obs_domain_err.get_or_insert_with(|| {
+                                    format!("Gamma-Poisson exposure must be finite, got {e_val}")
+                                });
+                                continue;
                             }
                             e_val
                         } else {
@@ -12950,21 +12990,29 @@ impl LowerCtx<'_> {
                         let base = i * event_len;
                         let mut n_i = 0.0_f64;
                         let mut sum_lgamma_yk = 0.0_f64;
+                        let mut row_valid = true;
                         for k in 0..event_len {
                             let yv = y_raw[base + k];
                             if !yv.is_finite() || yv < 0.0 || yv.fract() != 0.0 {
-                                return Err(format!(
-                                    "Dirichlet-Multinomial count `{}[{i}, {k}]` must be a non-negative integer, got {yv}",
-                                    obs.obs_var_name
-                                ));
+                                obs_in_domain = false;
+                                row_valid = false;
+                                obs_domain_err.get_or_insert_with(|| {
+                                    format!(
+                                        "Dirichlet-Multinomial count `{}[{i}, {k}]` must be a non-negative integer, got {yv}",
+                                        obs.obs_var_name
+                                    )
+                                });
+                                break;
                             }
                             let y_int = if yv == 0.0 { 0.0 } else { yv };
                             n_i += y_int;
                             sum_lgamma_yk += lgamma(y_int + 1.0);
                             stats.sum_y[g * event_len + k] += y_int;
                         }
-                        stats.sum_n[g] += n_i;
-                        stats.log_const[g] += lgamma(n_i + 1.0) - sum_lgamma_yk;
+                        if row_valid {
+                            stats.sum_n[g] += n_i;
+                            stats.log_const[g] += lgamma(n_i + 1.0) - sum_lgamma_yk;
+                        }
                     }
                 }
             }
@@ -12975,6 +13023,27 @@ impl LowerCtx<'_> {
                     self.plate_indices.remove(&od);
                 }
             }
+        }
+
+        let obs_gate = crate::conjugate::check_conjugate_collapse_production_gate(
+            &numenomics_cert::ConjugateCollapseInput {
+                pair,
+                group_count,
+                latent_dim,
+                has_factor_modifiers: false,
+                isolated_fiber: true,
+                hyperparams_positive: true,
+                obs_in_domain,
+                support_bounds_ref_latent: false,
+            },
+        );
+        if !obs_gate.admitted {
+            return Err(obs_domain_err.unwrap_or_else(|| {
+                format!(
+                    "conjugate elimination `{}` ({pair:?}) rejected out-of-domain observations",
+                    elim.eliminated_name
+                )
+            }));
         }
 
         Ok(stats)
