@@ -1,5 +1,5 @@
 //! Untrusted Pass 4 non-Gaussian conjugate marginalization and certificate-emitting elimination
-//! (`pudding@7693f8fb`: `NumenomicsPPL/V010StructuralPasses.lean`, Section 1).
+//! (`pudding@8c71b251`: `NumenomicsPPL/V010StructuralPasses.lean`, Section 1).
 //!
 //! Matches three exact `FiberwiseSoundRewrite` conjugate families:
 //! - **Beta–Binomial** (`betaBinom_plate_fiberwise_sound`):
@@ -97,9 +97,53 @@ struct MatchedObs {
     aux_expr: Option<ExprId>,
 }
 
+/// Shared zero-overhead production admission gate for Pass 4 non-Gaussian conjugate collapse
+/// (`NumenomicsPlan.DiffRef.checkConjugateCollapse`, `pudding@8c71b251`).
+///
+/// Called both by [`eliminate_non_gaussian_conjugate`] and the offline Lean↔Rust differential
+/// checker (`check-structural`).
+#[inline]
+#[must_use]
+pub const fn check_conjugate_collapse_production_gate(
+    input: &numenomics_cert::ConjugateCollapseInput,
+) -> numenomics_cert::ConjugateCollapseVerdict {
+    let dim_valid = if input.group_count == 0 {
+        false
+    } else {
+        match input.pair {
+            numenomics_cert::ConjugatePair::BetaBinomial
+            | numenomics_cert::ConjugatePair::GammaPoisson => input.latent_dim == input.group_count,
+            numenomics_cert::ConjugatePair::DirichletMultinomial => {
+                input.latent_dim.is_multiple_of(input.group_count)
+                    && input.latent_dim / input.group_count >= 2
+            }
+        }
+    };
+    let admitted = input.group_count >= 1
+        && dim_valid
+        && !input.has_factor_modifiers
+        && input.isolated_fiber
+        && input.hyperparams_positive
+        && input.obs_in_domain
+        && !input.support_bounds_ref_latent;
+    if admitted {
+        numenomics_cert::ConjugateCollapseVerdict {
+            admitted: true,
+            collapsed_dim: input.latent_dim,
+            redraw: Some(input.pair.redraw_family()),
+        }
+    } else {
+        numenomics_cert::ConjugateCollapseVerdict {
+            admitted: false,
+            collapsed_dim: 0,
+            redraw: None,
+        }
+    }
+}
+
 /// Attempts one Pass 4 non-Gaussian conjugate elimination on `pre`.
 ///
-/// Emits a [`RewriteCertificate`] backed by `pudding@7693f8fb` (`V010StructuralPasses.lean`) and
+/// Emits a [`RewriteCertificate`] backed by `pudding@8c71b251` (`V010StructuralPasses.lean`) and
 /// immediately replays it through [`verify_certificate`] before returning `Evidence::Proved`.
 ///
 /// # Errors
@@ -113,16 +157,6 @@ pub fn eliminate_non_gaussian_conjugate(
         if var.ty.dtype != Dtype::Real {
             continue;
         }
-        // Reject if any support bound or deterministic variable references this latent.
-        if support_bounds_use_var(pre, var.id)
-            || pre
-                .deterministic_vars
-                .iter()
-                .any(|dv| dv.init.is_some_and(|init| expr_uses_var(pre, init, var.id)))
-        {
-            continue;
-        }
-
         // 1. Identify candidate conjugate family from exact natural support and rank.
         let (family, plate_dim, event_dim) = match &var.ty.support {
             Support::Interval(lo, hi)
@@ -141,12 +175,7 @@ pub fn eliminate_non_gaussian_conjugate(
                 var.ty.dims.first().copied(),
                 None,
             ),
-            Support::Simplex(k_dim)
-                if pre
-                    .dims
-                    .iter()
-                    .any(|d| d.id == *k_dim && !matches!(d.size, Size::Static(0))) =>
-            {
+            Support::Simplex(k_dim) => {
                 if var.ty.dims.as_slice() == [*k_dim] {
                     (ConjugateFamily::DirichletMultinomial, None, Some(*k_dim))
                 } else if var.ty.dims.len() == 2 && var.ty.dims[1] == *k_dim {
@@ -162,32 +191,65 @@ pub fn eliminate_non_gaussian_conjugate(
             _ => continue,
         };
 
-        // 2. Find the unique unmodified Latent conjugate prior factor on `var`.
+        // 2. Find the unique Latent conjugate prior factor on `var` (modifiers are checked via
+        //    the shared `check_conjugate_collapse_production_gate` below).
         let Some((prior_factor, prior_param1, prior_param2)) =
             find_conjugate_prior(pre, family, var.id, plate_dim)
         else {
             continue;
         };
 
+        let pair = match family {
+            ConjugateFamily::BetaBinomial => numenomics_cert::ConjugatePair::BetaBinomial,
+            ConjugateFamily::GammaPoisson => numenomics_cert::ConjugatePair::GammaPoisson,
+            ConjugateFamily::DirichletMultinomial => {
+                numenomics_cert::ConjugatePair::DirichletMultinomial
+            }
+        };
+        let static_group_count: Option<usize> = match plate_dim {
+            None => Some(1),
+            Some(pid) => pre
+                .dims
+                .iter()
+                .find(|d| d.id == pid)
+                .and_then(|dim| match dim.size {
+                    Size::Static(g) => Some(g),
+                    Size::Dynamic(_) => None,
+                }),
+        };
+        let static_event_len: Option<usize> = match family {
+            ConjugateFamily::BetaBinomial | ConjugateFamily::GammaPoisson => Some(1),
+            ConjugateFamily::DirichletMultinomial => event_dim
+                .and_then(|eid| pre.dims.iter().find(|d| d.id == eid))
+                .and_then(|dim| match dim.size {
+                    Size::Static(k) => Some(k),
+                    Size::Dynamic(_) => None,
+                }),
+        };
+
+        let support_bounds_ref_latent = support_bounds_use_var(pre, var.id);
+        let det_uses_var = pre
+            .deterministic_vars
+            .iter()
+            .any(|dv| dv.init.is_some_and(|init| expr_uses_var(pre, init, var.id)));
+
         // Verify strict algebraic positivity & freedom from `var.id` and foreign plates.
-        if expr_uses_var(pre, prior_param1, var.id)
-            || !is_strictly_positive_conjugate(pre, prior_param1, 0)
-            || !expr_plate_indices_subset(pre, prior_param1, plate_dim, 0)
-        {
-            continue;
-        }
-        if let Some(p2) = prior_param2
-            && (expr_uses_var(pre, p2, var.id)
-                || !is_strictly_positive_conjugate(pre, p2, 0)
-                || !expr_plate_indices_subset(pre, p2, plate_dim, 0))
-        {
-            continue;
-        }
+        let p1_ok = !expr_uses_var(pre, prior_param1, var.id)
+            && is_strictly_positive_conjugate(pre, prior_param1, 0)
+            && expr_plate_indices_subset(pre, prior_param1, plate_dim, 0);
+        let p2_ok = prior_param2.is_none_or(|p2| {
+            !expr_uses_var(pre, p2, var.id)
+                && is_strictly_positive_conjugate(pre, p2, 0)
+                && expr_plate_indices_subset(pre, p2, plate_dim, 0)
+        });
+        let hyperparams_positive = p1_ok && p2_ok;
 
         // 3. Scan every other factor referencing `var.id`: ALL must be valid unmodified conjugate
-        //    observations; any extra use, non-conjugate link, or unsafe indexing refuses elimination.
+        //    observations; any extra use, modifier, non-conjugate link, or unsafe indexing refuses
+        //    elimination.
         let mut matched_obs: Vec<MatchedObs> = Vec::new();
-        let mut sound = true;
+        let mut has_obs_modifiers = false;
+        let mut all_obs_matched = true;
         for factor in &pre.factors {
             if factor.id == prior_factor.id {
                 continue;
@@ -195,16 +257,48 @@ pub fn eliminate_non_gaussian_conjugate(
             if !factor_uses_var(pre, factor, var.id) {
                 continue;
             }
+            if factor.modifier.is_some() {
+                has_obs_modifiers = true;
+            }
             if let Some(obs) =
                 match_conjugate_obs(pre, factor, family, var.id, plate_dim, event_dim)
             {
                 matched_obs.push(obs);
             } else {
-                sound = false;
-                break;
+                all_obs_matched = false;
             }
         }
-        if !sound || matched_obs.is_empty() {
+        let has_factor_modifiers = prior_factor.modifier.is_some() || has_obs_modifiers;
+        let isolated_fiber = !det_uses_var && all_obs_matched && !matched_obs.is_empty();
+
+        // Compile-time structural & static-dimension admission via the shared production gate
+        // (dynamic dimensions and concrete observation domain values `obs_in_domain` are validated
+        // through the same `check_conjugate_collapse_production_gate` in `bind_conjugate_stats`
+        // once `BoundData` is supplied — never synthesizing placeholder counts for dynamic dims).
+        if let (Some(group_count), Some(event_len)) = (static_group_count, static_event_len) {
+            let gate = check_conjugate_collapse_production_gate(
+                &numenomics_cert::ConjugateCollapseInput {
+                    pair,
+                    group_count,
+                    latent_dim: group_count.saturating_mul(event_len),
+                    has_factor_modifiers,
+                    isolated_fiber,
+                    hyperparams_positive,
+                    obs_in_domain: true,
+                    support_bounds_ref_latent,
+                },
+            );
+            if !gate.admitted {
+                continue;
+            }
+        } else if static_group_count == Some(0)
+            || (family == ConjugateFamily::DirichletMultinomial
+                && static_event_len.is_some_and(|k| k < 2))
+            || has_factor_modifiers
+            || !isolated_fiber
+            || !hyperparams_positive
+            || support_bounds_ref_latent
+        {
             continue;
         }
 
@@ -439,7 +533,7 @@ fn find_conjugate_prior(
     };
     let mut found = None;
     for factor in &d.factors {
-        if factor.modifier.is_some() || factor.plates != expected_plates {
+        if factor.plates != expected_plates {
             continue;
         }
         let FactorKind::Dist {

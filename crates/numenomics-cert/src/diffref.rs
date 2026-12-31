@@ -1,14 +1,16 @@
-//! Layer-2 `plan_validator` differential wire schemas and v0.10.0 spec-conformance helpers
-//! matching `NumenomicsPlan.DiffRef` in `Numenomics/pudding@7693f8fb`.
+//! Layer-2 `plan_validator` differential wire schemas and standalone reference mirrors
+//! matching `NumenomicsPlan.DiffRef` in `Numenomics/pudding@8c71b251`.
 //!
-//! **Zero shadow predicates for shipped code**: all shipped production predicates live
-//! exclusively in their owning crates (`numenomics-kernels::walnuts`, `numenomics-algo::nuts`,
-//! `numenomics-passes::audit_normalization_provenance`) and are called directly by both
-//! production execution paths and the offline CI harness at **0 ns sampling hot-path cost**.
+//! **Zero shadow predicates in CI**: all shipped production predicates live in their owning
+//! crates (`numenomics-kernels::walnuts`, `numenomics-algo::nuts`,
+//! `numenomics-passes::{provenance, conjugate, thin_qr, helmert_collapse, non_center, kronecker_gp}`,
+//! `numenomics-cascade::cascade::engine::elliptical_asis`) and are called directly by both
+//! production execution paths and the offline CI harness (`pudding_diff_fuzz`) at **0 ns
+//! sampling hot-path cost**.
 //!
-//! Unshipped `v0.10.0` spec gates whose production pass/sampler is not yet merged on `main`
-//! live explicitly under [`spec_conformance`] and are tagged `spec_conformance` (never
-//! `production_backed`) in the differential fuzz manifest.
+//! Pure dependency-free mirrors of the `NumenomicsPlan.DiffRef` structural/sampler gate
+//! specifications remain available under [`spec_conformance`] strictly for standalone
+//! `numenomics-cert` unit tests (never tagged as `production_backed`).
 
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +27,8 @@ pub const STRUCTURAL_DIFF_V1_SCHEMA: &str = "structural-diff/v1";
 pub const SAMPLER_GATES_DIFF_V1_SCHEMA: &str = "sampler-gates-diff/v1";
 
 /// Exact rational-scaled sharpness threshold (`7500 / 1000 = 7.5` mean likelihood evaluations
-/// per ESS step) validated in the `C3-A3` ablation (`NumenomicsPlan.DiffRef`).
+/// per ESS step) matching `NumenomicsPlan.DiffRef.essAsisSharpnessThresholdX1000` and
+/// `numenomics_cascade::ESS_ASIS_SHARPNESS_THRESHOLD_X1000`.
 pub const ESS_ASIS_SHARPNESS_THRESHOLD_X1000: u64 = 7500;
 
 // ============================================================================
@@ -155,7 +158,8 @@ pub enum CertDistFamily {
     LogNormal,
     /// `Beta(alpha, beta)` on `Unit`.
     Beta,
-    /// `Uniform(lo, hi)` on `Bounded` or `Unit`.
+    /// `Uniform(lo, hi)` — conservatively rejected across all supports without endpoint
+    /// verification, matching `PassCerts.lean` and `numenomics-passes::provenance`.
     Uniform,
 }
 
@@ -558,12 +562,13 @@ pub struct EssAsisGateInput {
     pub asis_enabled: bool,
 }
 
-/// Explicit `v0.10.0` **spec-conformance** reference predicates for passes and samplers
-/// whose production implementations have not yet merged on `main`.
+/// Pure dependency-free **spec-conformance** reference mirrors of `NumenomicsPlan.DiffRef`
+/// retained for standalone `numenomics-cert` unit testing.
 ///
-/// These functions MUST be tagged `spec_conformance` (never `production_backed`) in the
-/// differential fuzz manifest, and MUST be replaced by calls to the owning production crate
-/// as each `v0.10.0` pass/sampler lands on `main`.
+/// The shipped `v0.10.0` production gates live in their owning crates
+/// (`numenomics-passes::{conjugate, thin_qr, helmert_collapse, non_center, kronecker_gp}` and
+/// `numenomics-cascade::cascade::engine::elliptical_asis`), and the offline CI differential
+/// fuzzing harness (`pudding_diff_fuzz`) invokes those shipped production predicates directly.
 pub mod spec_conformance {
     use super::{
         ConjugateCollapseInput, ConjugateCollapseVerdict, ConjugatePair,
@@ -572,8 +577,8 @@ pub mod spec_conformance {
         ThinQrInput,
     };
 
-    /// `v0.10.0` spec-conformance gate for non-Gaussian conjugate collapse
-    /// (`NumenomicsPlan.DiffRef.checkConjugateCollapse`; production pass not yet on `main`).
+    /// Pure-spec reference mirror of `NumenomicsPlan.DiffRef.checkConjugateCollapse`
+    /// (shipped production gate: `numenomics_passes::check_conjugate_collapse_production_gate`).
     #[must_use]
     pub const fn check_conjugate_collapse(
         input: &ConjugateCollapseInput,
@@ -613,8 +618,8 @@ pub mod spec_conformance {
         }
     }
 
-    /// `v0.10.0` spec-conformance gate for Thin-QR orthogonalization
-    /// (`NumenomicsPlan.DiffRef.checkThinQr`; production pass not yet on `main`).
+    /// Pure-spec reference mirror of `NumenomicsPlan.DiffRef.checkThinQr`
+    /// (shipped production gate: `numenomics_passes::check_thin_qr_production_gate`).
     #[must_use]
     pub const fn check_thin_qr(input: &ThinQrInput) -> bool {
         input.n_pred >= 1
@@ -625,8 +630,8 @@ pub mod spec_conformance {
             && (!input.scaled_stan_qr || input.n_obs >= 2)
     }
 
-    /// `v0.10.0` spec-conformance gate for Helmert intercept-mean collapse
-    /// (`NumenomicsPlan.DiffRef.checkHelmertCollapse`; production pass not yet on `main`).
+    /// Pure-spec reference mirror of `NumenomicsPlan.DiffRef.checkHelmertCollapse`
+    /// (shipped production gate: `numenomics_passes::check_helmert_collapse_production_gate`).
     #[must_use]
     pub const fn check_helmert_collapse(input: &HelmertCollapseInput) -> HelmertCollapseVerdict {
         let admitted = input.n_groups >= 2
@@ -646,8 +651,8 @@ pub mod spec_conformance {
         }
     }
 
-    /// `v0.10.0` spec-conformance gate for data-informed partial centering
-    /// (`NumenomicsPlan.DiffRef.checkPartialCentering`; production compiler pass not yet on `main`).
+    /// Pure-spec reference mirror of `NumenomicsPlan.DiffRef.checkPartialCentering`
+    /// (shipped production gate: `numenomics_passes::check_partial_centering_production_gate`).
     #[must_use]
     pub const fn check_partial_centering(input: &PartialCenteringInput) -> bool {
         input.alpha_den > 0
@@ -657,8 +662,8 @@ pub mod spec_conformance {
             && !input.support_bounds_ref_var
     }
 
-    /// `v0.10.0` spec-conformance gate for Kronecker 2D GP factorization
-    /// (`NumenomicsPlan.DiffRef.checkKroneckerGp`; production pass not yet on `main`).
+    /// Pure-spec reference mirror of `NumenomicsPlan.DiffRef.checkKroneckerGp`
+    /// (shipped production gate: `numenomics_passes::check_kronecker_gp_production_gate`).
     #[must_use]
     pub const fn check_kronecker_gp(input: &KroneckerGpInput) -> bool {
         let grid_matches = match input.n1.checked_mul(input.n2) {
@@ -674,8 +679,9 @@ pub mod spec_conformance {
             && (!matches!(input.kernel2, GpKernelKind::Periodic) || input.period_positive2)
     }
 
-    /// `v0.10.0` spec-conformance warmup-only `ESS + ASIS` sharpness gate
-    /// (`NumenomicsPlan.DiffRef.selectEssAsisOrWalnuts`; production sampler not yet on `main`).
+    /// Pure-spec reference mirror of `NumenomicsPlan.DiffRef.selectEssAsisOrWalnuts`
+    /// (shipped production gate: `numenomics_cascade::ess_asis_sharpness_gate_admits` /
+    /// `check_ess_asis_sharpness_gate_x1000`).
     #[must_use]
     pub const fn select_ess_asis_or_walnuts(input: &EssAsisGateInput) -> SelectedKernel {
         if input.decided_in_warmup

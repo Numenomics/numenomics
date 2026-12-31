@@ -96,10 +96,11 @@ pub use bym2_transport::{
 pub use elliptical_asis::{
     ESS_ASIS_CERT_PROBE_EVALS, ESS_ASIS_MAX_LATENT_DIM, ESS_ASIS_MAX_PHI_DIM,
     ESS_ASIS_MIN_LATENT_DIM, ESS_ASIS_MIN_WARMUP_RAM_ACCEPT, ESS_ASIS_POST_AUDIT_SPREAD_PER_CHAIN,
-    ESS_ASIS_SHARPNESS_THRESHOLD, ESS_MAX_SHRINK_ITERS, EssAsisConfig, EssAsisDeclineReason,
-    EssAsisError, EssAsisOutput, EssAsisRunOutcome, EssAsisSpecModel, GaussianPriorLatentModel,
-    WarmupSharpnessProbe, ess_asis_max_audit_evals_per_chain, run_ess_asis,
-    supports_output_request,
+    ESS_ASIS_SHARPNESS_THRESHOLD, ESS_ASIS_SHARPNESS_THRESHOLD_X1000, ESS_MAX_SHRINK_ITERS,
+    EssAsisConfig, EssAsisDeclineReason, EssAsisError, EssAsisOutput, EssAsisRunOutcome,
+    EssAsisSpecModel, GaussianPriorLatentModel, WarmupSharpnessProbe,
+    check_ess_asis_sharpness_gate_x1000, ess_asis_max_audit_evals_per_chain,
+    ess_asis_sharpness_gate_admits, run_ess_asis, supports_output_request,
 };
 pub use fisher_damping::{FisherDampingConfig, WarmupDisagreementConfig};
 pub use frozen_transport::{

@@ -212,7 +212,7 @@ model WienerCensMod[N](t_max: real[N]) {
 
 #[test]
 fn wiener_censored_lapse_mixture_integrates_to_exact_one() {
-    // Mirrors Lean `NumenomicsPPL.WienerSurvival.wiener_lapse_mixture_proper`:
+    // Mirrors Lean `NumenomicsPPL.wiener_lapse_mixture_proper`:
     //   (1 - eps) * (int_tau^{T_max} (f_u + f_l) dt + S(T_max))
     // + eps * (int_tau^{T_max} (1 - p_to) / (T_max - tau) dt + p_to) == 1.0
     let regimes = [

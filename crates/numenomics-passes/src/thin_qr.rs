@@ -1,7 +1,7 @@
 //! Pass 5 automatic Stan-scaled Thin-QR orthogonalization (`X = Q_ast R_ast`,
 //! `beta = R_ast^{-1} theta`, `log |det J| = -sum_i ln |R_ast[i, i]|`).
 //!
-//! Matches `NumenomicsPPL.V010StructuralPasses` Section 2 (`pudding@7693f8fb`) 1-for-1:
+//! Matches `NumenomicsPPL.V010StructuralPasses` Section 2 (`pudding@8c71b251`) 1-for-1:
 //! - `thinQR_linearPredictor_eq`: `X *ᵥ (R⁻¹ *ᵥ θ) = Q *ᵥ θ`
 //! - `stanScaledQR_eq`: `c = √(N - 1)`, `Q_ast = c • Q`, `R_ast = c⁻¹ • R`
 //! - `upperTriangular_inv_log_abs_det`: `log |det(R_ast⁻¹)| = -∑_i log |R_ast[i, i]|`
@@ -244,6 +244,22 @@ pub fn invert_upper_triangular(r: &[f64], p: usize) -> Result<Vec<f64>, &'static
     Ok(inv)
 }
 
+/// Shared zero-overhead production admission gate for Pass 5 Thin-QR orthogonalization
+/// (`NumenomicsPlan.DiffRef.checkThinQr`, `pudding@8c71b251`).
+///
+/// Called both by [`stan_scaled_thin_qr`] and the offline Lean↔Rust differential checker
+/// (`check-structural`).
+#[inline]
+#[must_use]
+pub const fn check_thin_qr_production_gate(input: &numenomics_cert::ThinQrInput) -> bool {
+    input.n_pred >= 1
+        && input.n_pred <= input.n_obs
+        && input.data_only_design
+        && input.r_nonsingular
+        && input.linear_predictor_only
+        && (!input.scaled_stan_qr || input.n_obs >= 2)
+}
+
 /// Computes Stan-scaled thin QR (`Q_ast = sqrt(N - 1) Q`, `R_ast = R / sqrt(N - 1)`,
 /// `R_ast^{-1}`, `log |det(R_ast^{-1})| = -sum_i ln |R_ast[i, i]|`) and checks full column rank
 /// and conditioning against `cfg`.
@@ -262,14 +278,30 @@ pub fn stan_scaled_thin_qr(
     p: usize,
     cfg: ThinQrConfig,
 ) -> Result<ThinQrDesignReport, ThinQrDeclineReason> {
+    // Dimension admission gate shared with `NumenomicsPlan.DiffRef.checkThinQr`:
+    // checks `p >= 1`, `p <= n`, and `n >= 2` (for Stan `sqrt(n - 1)` scaling) before
+    // applying the stricter heuristic `cfg.min_n` / `cfg.min_p` thresholds.
+    if !check_thin_qr_production_gate(&numenomics_cert::ThinQrInput {
+        n_obs: n,
+        n_pred: p,
+        data_only_design: true,
+        r_nonsingular: true,
+        linear_predictor_only: true,
+        scaled_stan_qr: true,
+    }) {
+        if n < 2 {
+            return Err(ThinQrDeclineReason::TooFewRows { n });
+        }
+        if p < 1 {
+            return Err(ThinQrDeclineReason::TooFewCols { p });
+        }
+        return Err(ThinQrDeclineReason::MoreColsThanRows { n, p });
+    }
     if n < cfg.min_n.max(2) {
         return Err(ThinQrDeclineReason::TooFewRows { n });
     }
     if p < cfg.min_p.max(2) {
         return Err(ThinQrDeclineReason::TooFewCols { p });
-    }
-    if n < p {
-        return Err(ThinQrDeclineReason::MoreColsThanRows { n, p });
     }
     if x.len() != n * p || !x.iter().all(|v| v.is_finite()) {
         return Err(ThinQrDeclineReason::NonFiniteDesign);
@@ -350,14 +382,26 @@ pub fn stan_scaled_thin_qr(
     let mut log_abs_det_inv = 0.0_f64;
     let mut diag_min = f64::INFINITY;
     let mut diag_max = 0.0_f64;
+    let mut r_nonsingular = true;
     for i in 0..p {
         let d = r_ast[i * p + i].abs();
         if !(d > 0.0 && d.is_finite()) {
-            return Err(ThinQrDeclineReason::RankDeficient);
+            r_nonsingular = false;
+            break;
         }
         log_abs_det_inv -= d.ln();
         diag_min = diag_min.min(d);
         diag_max = diag_max.max(d);
+    }
+    if !check_thin_qr_production_gate(&numenomics_cert::ThinQrInput {
+        n_obs: n,
+        n_pred: p,
+        data_only_design: true,
+        r_nonsingular,
+        linear_predictor_only: true,
+        scaled_stan_qr: true,
+    }) {
+        return Err(ThinQrDeclineReason::RankDeficient);
     }
 
     // Condition-number estimate: max(diag_max/diag_min, ||R_ast||_F * ||R_ast^{-1}||_F / P).
@@ -541,7 +585,29 @@ pub fn thin_qr_one_with_data(
             ));
             continue;
         };
-        let report = match stan_scaled_thin_qr(x_vals, n, p, cfg) {
+        let data_only_design = pre
+            .data_vars
+            .iter()
+            .any(|v| v.id == cand.design_var && matches!(v.ty.stage, Stage::Data | Stage::Static));
+        let linear_predictor_only =
+            !cand.sites.is_empty() && !support_bounds_use_var(pre, cand.beta_var);
+        let report_res = stan_scaled_thin_qr(x_vals, n, p, cfg);
+        let r_nonsingular = report_res.is_ok();
+        if !check_thin_qr_production_gate(&numenomics_cert::ThinQrInput {
+            n_obs: n,
+            n_pred: p,
+            data_only_design,
+            r_nonsingular,
+            linear_predictor_only,
+            scaled_stan_qr: true,
+        }) {
+            let reason = report_res
+                .err()
+                .unwrap_or(ThinQrDeclineReason::RankDeficient);
+            decisions_out.push(decline_decision(&cand, DecisionStatus::Refused, &reason));
+            continue;
+        }
+        let report = match report_res {
             Ok(r) => r,
             Err(reason) => {
                 decisions_out.push(decline_decision(&cand, DecisionStatus::Refused, &reason));

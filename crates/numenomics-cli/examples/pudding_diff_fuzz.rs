@@ -2,29 +2,28 @@
 //!
 //! Invoked offline in CI (0 ns sampling hot-path cost) to emit strict JSON corpora directly
 //! from the REAL production Rust implementations and validate them against
-//! `Numenomics/pudding@7693f8fb54c0c33fd9b522668e22d3805ab8a59d`'s `plan_validator`:
+//! `Numenomics/pudding@8c71b251326b3822e9315233c6a683b9f505a550`'s `plan_validator`:
 //!
 //! - `check-walnuts` (`walnuts-diff/v1`): `numenomics_kernels::walnuts`, `numenomics_algo::nuts`,
 //!   and `numenomics_cert::diffref` (>= 250 cases + negative controls)
 //! - `check-cert` (`exact-norm-cert/v1`): builds real `numenomics_model::Model`s and calls
-//!   `numenomics_passes::audit_normalization_provenance` (>= 110 cases + negative control)
-//! - `check-plan` / `check-contract` / `check-rewrite`: compiles 7 representative `.num` models
+//!   `numenomics_passes::audit_normalization_provenance` across all 11 families x 4 supports
+//!   (>= 110 cases + negative control)
+//! - `check-plan` / `check-contract` / `check-rewrite`: compiles 11 representative `.num` models
+//!   (including Beta-Binomial, Gamma-Poisson, and Dirichlet-Multinomial conjugate eliminations)
 //!   through `numenomics_cli` (`--plan-json` / `plan --contract` / `plan --rewrite-pair`)
-//!   plus 9 mutated negative-control drift files
-//! - `check-structural` (`structural-diff/v1`): all 5 v0.10.0 structural rewrite gates
-//!   (>= 150 cases + negative control)
-//! - `check-sampler-gates` (`sampler-gates-diff/v1`): `ESS + ASIS` (`<= 7.5` warmup-only) and
-//!   `OmelyanMn2` production gates (>= 120 cases + negative control)
+//!   plus 11 mutated negative-control drift files
+//! - `check-structural` (`structural-diff/v1`): all 5 shipped `v0.10.0` production structural
+//!   rewrite gates (`conjugate.rs`, `thin_qr.rs`, `helmert_collapse.rs`, `non_center.rs`,
+//!   `kronecker_gp.rs`) (>= 150 cases + negative control)
+//! - `check-sampler-gates` (`sampler-gates-diff/v1`): shipped `ESS + ASIS` (`<= 7.5` warmup-only,
+//!   `elliptical_asis.rs`) and `OmelyanMn2` (`nuts.rs`) production gates (>= 120 cases + negative controls)
 
 #![forbid(unsafe_code)]
 
 use numenomics_algo::nuts::{
     NutsConfig, WalnutsDeterministicVerdict, check_omelyan_mn2_production_gate,
     walnuts_deterministic_step, walnuts_energy_guard_int,
-};
-use numenomics_cert::spec_conformance::{
-    check_conjugate_collapse, check_helmert_collapse, check_kronecker_gp, check_partial_centering,
-    check_thin_qr, select_ess_asis_or_walnuts,
 };
 use numenomics_cert::{
     CertCheckBatch, CertCheckCase, CertDistFamily, CertFactor, CertModifier, CertSupportKind,
@@ -39,12 +38,19 @@ use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_kernels::walnuts::{
     fold_inside_step, fold_peaks_step, walnuts_cap_halvings, walnuts_dyadic_steps,
 };
-use numenomics_lower::{OutputContract, parse_bound_data_value};
+use numenomics_lower::{
+    ESS_ASIS_SHARPNESS_THRESHOLD, OutputContract, check_ess_asis_sharpness_gate_x1000,
+    ess_asis_sharpness_gate_admits, parse_bound_data_value,
+};
 use numenomics_model::{
     Atom, Bounds, DistFamily, DistModifier, Dtype, ExprId, ExprKind, FactorKind, FactorRole,
     Literal, MapOp, Model, PotentialRole, SourceSpan, Stage, Support, Ty, VarId, VarKind,
 };
-use numenomics_passes::audit_normalization_provenance;
+use numenomics_passes::{
+    audit_normalization_provenance, check_conjugate_collapse_production_gate,
+    check_helmert_collapse_production_gate, check_kronecker_gp_production_gate,
+    check_partial_centering_production_gate, check_thin_qr_production_gate,
+};
 use numenomics_syntax::{ModuleRegistry, compile_source};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -640,7 +646,9 @@ fn generate_cert(
 ) -> Result<(), String> {
     let mut cases: Vec<CertCheckCase> = Vec::new();
 
-    // 2a. Exhaustive 10-family x 4-support matrix directly audited by `audit_normalization_provenance`.
+    // 2a. Exhaustive 11-family x 4-support matrix directly audited by `audit_normalization_provenance`
+    //     (including `Uniform`, which conservatively returns `false` on `Bounded`/`Unit` matching
+    //     `pudding@8c71b251` `DiffRef.certFamilyMatchesSupport` and `provenance.rs`).
     let families = [
         CertDistFamily::Normal,
         CertDistFamily::HalfNormal,
@@ -652,6 +660,7 @@ fn generate_cert(
         CertDistFamily::Gamma,
         CertDistFamily::LogNormal,
         CertDistFamily::Beta,
+        CertDistFamily::Uniform,
     ];
     let supports = [
         CertSupportKind::Unconstrained,
@@ -1122,7 +1131,7 @@ fn generate_structural(
             ),
         ];
         for (suffix, input) in variants {
-            let v = check_conjugate_collapse(&input);
+            let v = check_conjugate_collapse_production_gate(&input);
             cases.push(StructuralDiffCase::ConjugateCollapse {
                 name: format!("conj_{pair:?}_{suffix}"),
                 pair: input.pair,
@@ -1158,7 +1167,7 @@ fn generate_structural(
             obs_in_domain: rng.next_range(5) != 0,
             support_bounds_ref_latent: rng.next_range(5) == 0,
         };
-        let v = check_conjugate_collapse(&input);
+        let v = check_conjugate_collapse_production_gate(&input);
         cases.push(StructuralDiffCase::ConjugateCollapse {
             name: format!("conj_fuzz_{idx}"),
             pair: input.pair,
@@ -1210,7 +1219,7 @@ fn generate_structural(
                 r_nonsingular: r_nonsing,
                 linear_predictor_only: lin_only,
                 scaled_stan_qr: scaled,
-                expected_admitted: check_thin_qr(&input),
+                expected_admitted: check_thin_qr_production_gate(&input),
             });
         }
     }
@@ -1264,7 +1273,7 @@ fn generate_structural(
             ),
         ];
         for (tag, input) in variants {
-            let v = check_helmert_collapse(&input);
+            let v = check_helmert_collapse_production_gate(&input);
             cases.push(StructuralDiffCase::HelmertCollapse {
                 name: format!("helmert_g{n_groups}_{tag}"),
                 n_groups: input.n_groups,
@@ -1310,7 +1319,7 @@ fn generate_structural(
                 gaussian_parent: gauss,
                 scale_positive: pos,
                 support_bounds_ref_var: sup_ref,
-                expected_admitted: check_partial_centering(&input),
+                expected_admitted: check_partial_centering_production_gate(&input),
             });
         }
     }
@@ -1347,7 +1356,7 @@ fn generate_structural(
                 noise_positive: input.noise_positive,
                 period_positive1: input.period_positive1,
                 period_positive2: input.period_positive2,
-                expected_admitted: check_kronecker_gp(&input),
+                expected_admitted: check_kronecker_gp_production_gate(&input),
             });
         }
     }
@@ -1383,12 +1392,12 @@ fn generate_structural(
             noise_positive: input.noise_positive,
             period_positive1: input.period_positive1,
             period_positive2: input.period_positive2,
-            expected_admitted: check_kronecker_gp(&input),
+            expected_admitted: check_kronecker_gp_production_gate(&input),
         });
     }
 
     let case_count = cases.len();
-    let good_rel = "structural/structural_spec_conformance.json";
+    let good_rel = "structural/structural_production.json";
     write_json(
         &out_dir.join(good_rel),
         &StructuralDiffBatch {
@@ -1397,9 +1406,11 @@ fn generate_structural(
         },
     )?;
     entries.push(ManifestEntry {
-        label: format!("structural [spec_conformance]: {case_count}-case v0.10.0 spec gate batch"),
+        label: format!(
+            "structural [production_backed]: {case_count}-case v0.10.0 production gate batch"
+        ),
         subcommand: "check-structural".to_owned(),
-        coverage_tier: "spec_conformance".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
         path: good_rel.to_owned(),
         expect_status: "ACCEPTED".to_owned(),
         expect_code: None,
@@ -1426,10 +1437,10 @@ fn generate_structural(
         },
     )?;
     entries.push(ManifestEntry {
-        label: "structural [spec_conformance] negative control: drifted helmert reduced_dim"
+        label: "structural [production_backed] negative control: drifted helmert reduced_dim"
             .to_owned(),
         subcommand: "check-structural".to_owned(),
-        coverage_tier: "spec_conformance".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
         path: bad_rel.to_owned(),
         expect_status: "REJECTED".to_owned(),
         expect_code: Some("STRUCTURAL_DIFF_MISMATCH".to_owned()),
@@ -1442,8 +1453,34 @@ fn generate_structural(
 // ============================================================================
 // 4. Sampler Gate Corpus (`check-sampler-gates`)
 //    - `OmelyanMn2Gate`: production-backed (`numenomics_algo::nuts::check_omelyan_mn2_production_gate`)
-//    - `EssAsisGate`: v0.10.0 `spec_conformance` (production sampler not yet merged on `main`)
+//    - `EssAsisGate`: production-backed (`numenomics_cascade::cascade::engine::elliptical_asis`)
 // ============================================================================
+
+#[allow(clippy::cast_precision_loss)]
+fn evaluate_ess_asis_production_gate(input: &EssAsisGateInput) -> SelectedKernel {
+    let admits_x1000 = check_ess_asis_sharpness_gate_x1000(
+        input.decided_in_warmup,
+        input.eligible_gaussian_prior,
+        input.mean_f_lik_evals_x1000,
+        input.asis_enabled,
+    );
+    let admits_f64 = ess_asis_sharpness_gate_admits(
+        input.decided_in_warmup,
+        input.eligible_gaussian_prior,
+        (input.mean_f_lik_evals_x1000 as f64) / 1000.0,
+        ESS_ASIS_SHARPNESS_THRESHOLD,
+        input.asis_enabled,
+    );
+    assert_eq!(
+        admits_x1000, admits_f64,
+        "ESS+ASIS integer x1000 gate must agree identically with f64 production gate for {input:?}"
+    );
+    if admits_x1000 {
+        SelectedKernel::EssAsis
+    } else {
+        SelectedKernel::AdaptiveWalnuts
+    }
+}
 
 #[allow(clippy::too_many_lines)]
 fn generate_sampler_gates(
@@ -1514,7 +1551,7 @@ fn generate_sampler_gates(
         case_count: omelyan_count,
     });
 
-    // 4b. v0.10.0 spec-conformance ESS + ASIS sharpness boundary matrix (`<= 7500` == `7.5`).
+    // 4b. Production-backed ESS + ASIS sharpness boundary matrix (`<= 7500` == `7.5`).
     let mut ess_cases: Vec<SamplerGateDiffCase> = Vec::new();
     for &evals in &[0_u64, 1, 1000, 7499, 7500, 7501, 7502, 10_000, 100_000] {
         for decided_in_warmup in [false, true] {
@@ -1526,7 +1563,7 @@ fn generate_sampler_gates(
                         mean_f_lik_evals_x1000: evals,
                         asis_enabled,
                     };
-                    let expected_kernel = select_ess_asis_or_walnuts(&input);
+                    let expected_kernel = evaluate_ess_asis_production_gate(&input);
                     if !decided_in_warmup {
                         assert_eq!(expected_kernel, SelectedKernel::AdaptiveWalnuts);
                     }
@@ -1557,12 +1594,12 @@ fn generate_sampler_gates(
             eligible_gaussian_prior: input.eligible_gaussian_prior,
             mean_f_lik_evals_x1000: input.mean_f_lik_evals_x1000,
             asis_enabled: input.asis_enabled,
-            expected_kernel: select_ess_asis_or_walnuts(&input),
+            expected_kernel: evaluate_ess_asis_production_gate(&input),
         });
     }
 
     let ess_count = ess_cases.len();
-    let ess_rel = "sampler_gates/ess_asis_spec_conformance.json";
+    let ess_rel = "sampler_gates/ess_asis_production.json";
     write_json(
         &out_dir.join(ess_rel),
         &SamplerGateDiffBatch {
@@ -1572,10 +1609,10 @@ fn generate_sampler_gates(
     )?;
     entries.push(ManifestEntry {
         label: format!(
-            "sampler-gates [spec_conformance]: {ess_count}-case ESS+ASIS v0.10.0 spec gate batch"
+            "sampler-gates [production_backed]: {ess_count}-case ESS+ASIS production gate batch"
         ),
         subcommand: "check-sampler-gates".to_owned(),
-        coverage_tier: "spec_conformance".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
         path: ess_rel.to_owned(),
         expect_status: "ACCEPTED".to_owned(),
         expect_code: None,
@@ -1637,10 +1674,10 @@ fn generate_sampler_gates(
         },
     )?;
     entries.push(ManifestEntry {
-        label: "sampler-gates [spec_conformance] negative control: production fail-closed & 7.5 threshold drift"
+        label: "sampler-gates [production_backed] negative control: production fail-closed & 7.5 threshold drift"
             .to_owned(),
         subcommand: "check-sampler-gates".to_owned(),
-        coverage_tier: "spec_conformance".to_owned(),
+        coverage_tier: "production_backed".to_owned(),
         path: bad_rel.to_owned(),
         expect_status: "REJECTED".to_owned(),
         expect_code: Some("SAMPLER_GATE_DIFF_MISMATCH".to_owned()),
@@ -1802,6 +1839,65 @@ model hmm_discrete_elim[seq Time, State](y: real[Time]) {
             }),
             // VarId-level `z[t] -> z[t-1]` recurrence conservatively audits as `UpToConstant`.
             expect_norm: PlanNormTag::UpToConstant,
+            expect_elim: true,
+        },
+        ModelFixture {
+            name: "beta_binomial_conjugate",
+            src: r"
+model beta_binomial_conjugate[Group](n: int[Group], y: int[Group]) {
+    alpha: positive ~ gamma(2.0, 1.0)
+    beta: positive ~ gamma(2.0, 1.0)
+    plate g in Group {
+        p[g]: unit ~ beta(alpha, beta)
+        observe y[g] ~ binomial(n[g], p[g])
+    }
+}
+",
+            data: json!({
+                "Group": 4,
+                "n": [10, 12, 8, 15],
+                "y": [3, 7, 2, 9]
+            }),
+            expect_norm: PlanNormTag::ExactNorm,
+            expect_elim: true,
+        },
+        ModelFixture {
+            name: "gamma_poisson_conjugate",
+            src: r"
+model gamma_poisson_conjugate[Group](y: int[Group]) {
+    alpha: positive ~ gamma(2.0, 1.0)
+    beta: positive ~ gamma(2.0, 1.0)
+    plate g in Group {
+        lam[g]: positive ~ gamma(alpha, beta)
+        observe y[g] ~ poisson(lam[g])
+    }
+}
+",
+            data: json!({
+                "Group": 4,
+                "y": [2, 5, 0, 7]
+            }),
+            expect_norm: PlanNormTag::ExactNorm,
+            expect_elim: true,
+        },
+        ModelFixture {
+            name: "dirichlet_multinomial_conjugate",
+            src: r"
+model dirichlet_multinomial_conjugate[Group, K = 4](y: int[Group, K]) {
+    plate k in K {
+        alpha[k]: positive ~ gamma(2.0, 1.0)
+    }
+    plate g in Group {
+        p[g]: simplex[K] ~ dirichlet(alpha)
+        observe y[g] ~ multinomial(p[g])
+    }
+}
+",
+            data: json!({
+                "Group": 3,
+                "y": [[2, 3, 1, 4], [0, 5, 2, 1], [4, 1, 3, 2]]
+            }),
+            expect_norm: PlanNormTag::ExactNorm,
             expect_elim: true,
         },
         ModelFixture {

@@ -32,7 +32,8 @@ pub use conjugate::{
     RULE_CONJUGATE_GAMMA_POISSON, THEOREM_CONJUGATE_BETA_BINOMIAL,
     THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED, THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL,
     THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY, THEOREM_CONJUGATE_GAMMA_POISSON,
-    THEOREM_CONJUGATE_GAMMA_POISSON_PLATED, eliminate_non_gaussian_conjugate,
+    THEOREM_CONJUGATE_GAMMA_POISSON_PLATED, check_conjugate_collapse_production_gate,
+    eliminate_non_gaussian_conjugate,
 };
 pub use dense_gp::{
     DenseGpAnalysis, DenseGpCertDecline, DenseGpCertDeclineReason, DenseGpDecline,
@@ -46,12 +47,13 @@ pub use dynamic_block::{
 };
 pub use fp_stabilize::{FpStabilizeRewrite, stabilize_fp_expressions};
 pub use helmert_collapse::{
-    HelmertCollapseDeclineReason, HelmertCollapseRewrite, helmert_collapse_one_with_reserved,
-    helmert_conditional_redraw_moments,
+    HelmertCollapseDeclineReason, HelmertCollapseRewrite, check_helmert_collapse_production_gate,
+    helmert_collapse_one_with_reserved, helmert_conditional_redraw_moments,
 };
 pub use hmm_marginal::{HmmEmissionArgSpec, HmmMarginalElimination, eliminate_hmm_marginal};
 pub use kronecker_gp::{
-    KroneckerGpDecline, KroneckerGpDeclineReason, KroneckerGpElimination, eliminate_kronecker_gp,
+    KroneckerGpDecline, KroneckerGpDeclineReason, KroneckerGpElimination,
+    check_kronecker_gp_production_gate, eliminate_kronecker_gp,
 };
 pub use logquad::{BlockDiagElimination, derive_bijectors, eliminate_block_diag_logquad};
 pub use logquad_multi_obs::{
@@ -63,9 +65,9 @@ pub use logquad_nc::{
     eliminate_non_centered_block_diag_mv,
 };
 pub use non_center::{
-    NonCenterRewrite, PartialCenterRewrite, estimate_partial_centering_alphas, non_center_one,
-    non_center_one_with_reserved, partial_center_log_abs_jac, partial_center_one_with_alphas,
-    partial_center_one_with_data,
+    NonCenterRewrite, PartialCenterRewrite, check_partial_centering_production_gate,
+    estimate_partial_centering_alphas, non_center_one, non_center_one_with_reserved,
+    partial_center_log_abs_jac, partial_center_one_with_alphas, partial_center_one_with_data,
 };
 pub use numenomics_cert::{
     CertError, CertWitness, DenseGpWitness, DynamicBlockLinearTermWitness, DynamicBlockMarkovPrior,
@@ -108,6 +110,6 @@ pub use runtime::{
 };
 pub use thin_qr::{
     ThinQrCandidate, ThinQrConfig, ThinQrDeclineReason, ThinQrDesignReport, ThinQrRewrite,
-    analyze_thin_qr, invert_upper_triangular, stan_scaled_thin_qr, thin_qr_one_with_data,
-    thin_qr_reconstruct_beta,
+    analyze_thin_qr, check_thin_qr_production_gate, invert_upper_triangular, stan_scaled_thin_qr,
+    thin_qr_one_with_data, thin_qr_reconstruct_beta,
 };

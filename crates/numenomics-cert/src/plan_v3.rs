@@ -9,7 +9,7 @@ use numenomics_core::oracle::NormalizationProvenance;
 use serde::{Deserialize, Serialize};
 
 /// Exact `Numenomics/pudding` commit SHA pinned by this schema and CI gate.
-pub const PINNED_PUDDING_COMMIT: &str = "7693f8fb54c0c33fd9b522668e22d3805ab8a59d";
+pub const PINNED_PUDDING_COMMIT: &str = "8c71b251326b3822e9315233c6a683b9f505a550";
 
 /// Schema identifier accepted by `plan_validator check-plan` and `check-rewrite`.
 pub const INFERENCE_PLAN_V3_SCHEMA: &str = "inference-plan/v3";
@@ -522,7 +522,7 @@ mod tests {
         let witness = PlanRewriteWitness {
             pass: 4,
             rule: "logquad_block_diag".to_owned(),
-            theorem: "NumenomicsPPL.logquad_sound".to_owned(),
+            theorem: "NumenomicsPPL.logQuad_blockDiag_sound".to_owned(),
             target: "theta".to_owned(),
             cert_digest: "deadbeef".to_owned(),
             pre_hash: "1111".to_owned(),

@@ -40,7 +40,7 @@ import sys
 import tempfile
 import time
 
-PINNED_PUDDING_COMMIT = "7693f8fb54c0c33fd9b522668e22d3805ab8a59d"
+PINNED_PUDDING_COMMIT = "8c71b251326b3822e9315233c6a683b9f505a550"
 
 REQUIRED_SUBCOMMANDS: frozenset[str] = frozenset(
     {

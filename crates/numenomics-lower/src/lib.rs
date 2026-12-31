@@ -46,8 +46,9 @@ pub use loo::{
     power_scale_sensitivity, stacking_weights,
 };
 pub use numenomics_cascade::{
-    CascadeConfig, InferenceMode, LaplaceConfig, OptimizeConfig, OutputContract,
-    PathfinderModeConfig, StaticWhiteboxTransport,
+    CascadeConfig, ESS_ASIS_SHARPNESS_THRESHOLD, ESS_ASIS_SHARPNESS_THRESHOLD_X1000, InferenceMode,
+    LaplaceConfig, OptimizeConfig, OutputContract, PathfinderModeConfig, StaticWhiteboxTransport,
+    check_ess_asis_sharpness_gate_x1000, ess_asis_sharpness_gate_admits,
 };
 pub use sbc::{
     BayesFactorSbcConfig, BayesFactorSbcReport, BayesFactorSimDraw, JOINT_LOG_LIK_NAME,
