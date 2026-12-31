@@ -96,6 +96,17 @@ pub(crate) struct Translator {
     pub(crate) recurrence_step_helpers: BTreeMap<String, (String, Expr)>,
     /// Counter for synthetic slice comprehension plate variables (`s_0`, `s_1`, ...).
     pub(crate) slice_counter: usize,
+    /// Whether we are currently translating inside Stan's `generated quantities` block.
+    pub(crate) in_generated_quantities: bool,
+    /// Top-level `generated quantities` variables whose definitions invoke `*_rng`, so later
+    /// `emit` expressions fail closed instead of silently drawing independent uncoupled variates.
+    pub(crate) rng_gq_vars: BTreeSet<String>,
+    /// Loop-local `generated quantities` variables whose definitions invoke `*_rng`.
+    /// Each may be substituted at most once; a second read fails closed instead of silently
+    /// drawing two independent realizations.
+    pub(crate) rng_local_vars: BTreeSet<String>,
+    /// Loop-local `generated quantities` RNG variables already substituted once.
+    pub(crate) rng_local_consumed: BTreeSet<String>,
 }
 
 impl Translator {
@@ -295,19 +306,42 @@ impl Translator {
                 if let Some(dist) = name.strip_suffix("_lpdf") {
                     let value = self.expr(value, line)?;
                     let args = self.exprs(args, line)?;
-                    return functions::lpdf(dist, value, args, self.need).map_err(at);
+                    return functions::lpdf(
+                        dist,
+                        value,
+                        args,
+                        self.need,
+                        self.in_generated_quantities,
+                    )
+                    .map_err(at);
                 }
                 if let Some(dist) = name.strip_suffix("_lpmf") {
                     let value = self.expr(value, line)?;
                     let args = self.exprs(args, line)?;
-                    return functions::lpmf(dist, value, args, self.need, false, &self.dims)
-                        .map_err(at);
+                    return functions::lpmf(
+                        dist,
+                        value,
+                        args,
+                        self.need,
+                        false,
+                        &self.dims,
+                        self.in_generated_quantities,
+                    )
+                    .map_err(at);
                 }
                 if let Some(dist) = name.strip_suffix("_lupmf") {
                     let value = self.expr(value, line)?;
                     let args = self.exprs(args, line)?;
-                    return functions::lpmf(dist, value, args, self.need, true, &self.dims)
-                        .map_err(at);
+                    return functions::lpmf(
+                        dist,
+                        value,
+                        args,
+                        self.need,
+                        true,
+                        &self.dims,
+                        self.in_generated_quantities,
+                    )
+                    .map_err(at);
                 }
                 if let Some(dist) = name.strip_suffix("_lccdf") {
                     let value = self.expr(value, line)?;
@@ -456,6 +490,23 @@ impl Translator {
 
     fn ident_unchecked(&mut self, name: &str, line: usize) -> Res<Expr> {
         self.reads.insert(name.to_owned());
+        if self.in_generated_quantities && self.rng_gq_vars.contains(name) {
+            return refuse(
+                format!("reuse of random generated quantity `{name}`"),
+                "each `.num` `emit` draws independently; compute derived summaries of posterior predictive draws after sampling",
+            )
+            .map_err(|r| r.at(line));
+        }
+        if self.in_generated_quantities
+            && self.rng_local_vars.contains(name)
+            && !self.rng_local_consumed.insert(name.to_owned())
+        {
+            return refuse(
+                format!("reuse of random local variable `{name}`"),
+                "a local variable holding a `*_rng` draw cannot be substituted more than once in `.num` `emit`, as each substitution would draw independently",
+            )
+            .map_err(|r| r.at(line));
+        }
         if let Some(rc) = &self.recurrence_carry
             && rc.var == name
         {
@@ -810,6 +861,21 @@ impl Translator {
                 let dim = self.dims.resolve(size).map_err(at)?;
                 Ok(Expr::diag(Expr::int(1), dim))
             }
+            ("lkj_corr_cholesky_rng", [size, eta]) if self.in_generated_quantities => {
+                let dim = self.dims.resolve(size).map_err(at)?;
+                let eta = self.expr(eta, line)?;
+                if !eta.ty.is_scalar() {
+                    return refuse(
+                        "lkj_corr_cholesky_rng",
+                        "expected a scalar concentration `eta`",
+                    )
+                    .map_err(at);
+                }
+                Ok(Expr::new(
+                    Node::Call("lkj_corr_chol_rng", vec![Expr::dim_size(dim.clone()), eta]),
+                    Ty::matrix(dim.clone(), dim),
+                ))
+            }
             ("rows" | "cols" | "size" | "num_elements", [x]) => {
                 let value = self.expr(x, line)?;
                 // A masked slice keeps the underlying array's `Ty`, so reporting `ty.dims()`
@@ -839,6 +905,9 @@ impl Translator {
             }
             _ => {
                 let args = self.exprs(args, line)?;
+                if self.in_generated_quantities && name.ends_with("_rng") {
+                    return functions::rng_call(name, args).map_err(at);
+                }
                 functions::call(name, args, self.need).map_err(at)
             }
         }
