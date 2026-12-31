@@ -1101,7 +1101,9 @@ model spd_guard[D]() {
 
 #[test]
 fn zero_sized_dims_and_empty_bound_tensors_never_panic() {
-    // 1. RefInterpreter must reject K = 0 structured supports cleanly without panicking in chunks_exact(0)
+    // 1. RefInterpreter must reject K = 0 non-ZeroSum structured supports cleanly without
+    //    panicking in chunks_exact(0), while ZeroSum(K = 0) matches the #377 empty-data
+    //    contract across RefInterpreter, VarBijector, and CompiledDensity.
     let cases: &[(&str, &str)] = &[
         (
             "ordered",
@@ -1114,10 +1116,6 @@ fn zero_sized_dims_and_empty_bound_tensors_never_panic() {
         (
             "simplex",
             "model m[K]() { x: simplex[K] ~ flat()\n potential(x) += 0.0 }",
-        ),
-        (
-            "zero_sum",
-            "model m[K]() { x: zero_sum[K] ~ normal(0.0, 1.0) }",
         ),
         (
             "unit_vector",
@@ -1149,6 +1147,27 @@ fn zero_sized_dims_and_empty_bound_tensors_never_panic() {
             "RefInterpreter must return OutsideSupport for K=0 {label}, got {outcome:?}"
         );
     }
+
+    // ZeroSum(K = 0): 3-surface parity (`RefInterpreter`, `VarBijector`, `CompiledDensity`).
+    let zs_empty_src = "model m[K]() { x: zero_sum[K] ~ normal(0.0, 1.0) }";
+    let (zs_model, zs_post) = compile_and_bind(zs_empty_src, &BoundData::new().with_dim("K", 0));
+    assert_eq!(zs_post.layout().total_dim, 0);
+    let (zs_x, zs_lj) = zs_post.forward_transform(&[]).expect("ZeroSum K=0 fwd");
+    assert_eq!(zs_x, [] as [f64; 0]);
+    assert_close(zs_lj, 0.0, 1e-15, "ZeroSum K=0 log_jac");
+    assert_eq!(
+        zs_post.inverse_transform(&[]).expect("ZeroSum K=0 inv"),
+        [] as [f64; 0]
+    );
+    let zs_compiled_lp = eval_finite(&zs_post, &[], "ZeroSum K=0 compiled");
+    let zs_ref_lp = RefInterpreter::new(&zs_model)
+        .eval_log_density(
+            &DataEnv::new().with_dim("K", 0),
+            &ParamEnv::new().with_reals("x", Vec::new()),
+        )
+        .as_finite()
+        .expect("RefInterpreter must accept ZeroSum K=0");
+    assert_close(zs_compiled_lp, zs_ref_lp, 1e-14, "ZeroSum K=0 parity");
 
     // 2. Empty vector-bounded parameter (`K = 0`) must not panic in resolve_bound_values
     let empty_bound_src = r"
@@ -1217,4 +1236,224 @@ model large_bounds[N](lo: real[N], hi: real[N]) {
         .expect("large N ref logp");
     let post_lp = eval_finite(&post, &q, "large N");
     assert_close(post_lp, ref_val + log_jac, 1e-9, "large N ref parity");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn plated_structured_supports_empty_leading_plate_parity() {
+    // Plated structured supports with empty leading plate `G = 0` and valid trailing dim `K = 3`
+    // (or `R = 3, C = 2` for `chol_cov`) must produce `u_len = 0`, `log_det_j = 0.0`, and agree
+    // across `CompiledDensity`, `VarBijector`, and `RefInterpreter`.
+    let cases: &[(&str, &str)] = &[
+        (
+            "plated_zero_sum",
+            r"
+model m[G, K]() {
+    mu ~ normal(0.0, 1.0)
+    plate g in G {
+        x[g]: zero_sum[K] ~ normal(0.0, 1.0)
+    }
+}
+",
+        ),
+        (
+            "plated_ordered",
+            r"
+model m[G, K]() {
+    mu ~ normal(0.0, 1.0)
+    plate g in G {
+        x[g]: ordered[K] ~ normal(0.0, 1.0)
+    }
+}
+",
+        ),
+        (
+            "plated_positive_ordered",
+            r"
+model m[G, K]() {
+    mu ~ normal(0.0, 1.0)
+    plate g in G {
+        x[g]: positive_ordered[K] ~ normal(0.0, 1.0)
+    }
+}
+",
+        ),
+        (
+            "plated_simplex",
+            r"
+model m[G, K]() {
+    mu ~ normal(0.0, 1.0)
+    plate g in G {
+        x[g]: simplex[K] ~ dirichlet(ones(K))
+    }
+}
+",
+        ),
+        (
+            "plated_unit_vector",
+            r"
+model m[G, K]() {
+    mu ~ normal(0.0, 1.0)
+    plate g in G {
+        x[g]: unit_vector[K] ~ normal(0.0, 1.0)
+    }
+}
+",
+        ),
+        (
+            "plated_chol_corr",
+            r"
+model m[G, K]() {
+    mu ~ normal(0.0, 1.0)
+    plate g in G {
+        x[g]: chol_corr[K] ~ lkj_corr_chol(2.0)
+    }
+}
+",
+        ),
+        (
+            "plated_spd",
+            r"
+model m[G, K]() {
+    mu ~ normal(0.0, 1.0)
+    plate g in G {
+        x[g]: spd[K] ~ flat()
+    }
+    potential(x) += 0.0
+}
+",
+        ),
+    ];
+
+    let bound = BoundData::new().with_dim("G", 0).with_dim("K", 3);
+    let data = DataEnv::new().with_dim("G", 0).with_dim("K", 3);
+    let q = [0.4_f64];
+    for &(label, src) in cases {
+        let (model, post) = compile_and_bind(src, &bound);
+        assert_eq!(
+            post.layout().total_dim,
+            1,
+            "{label}: only scalar `mu` should occupy unconstrained state when G=0"
+        );
+        let (x, lj) = post
+            .forward_transform(&q)
+            .unwrap_or_else(|e| panic!("{label} fwd: {e}"));
+        assert_eq!(x, vec![0.4], "{label} constrained values");
+        assert_close(lj, 0.0, 1e-15, &format!("{label} log_jac"));
+        let u_rt = post
+            .inverse_transform(&x)
+            .unwrap_or_else(|e| panic!("{label} inv: {e}"));
+        assert_eq!(u_rt, vec![0.4], "{label} inverse roundtrip");
+
+        let compiled_lp = eval_finite(&post, &q, label);
+        let ref_lp = RefInterpreter::new(&model)
+            .eval_log_density(
+                &data,
+                &ParamEnv::new()
+                    .with_real("mu", 0.4)
+                    .with_reals("x", Vec::new()),
+            )
+            .as_finite()
+            .unwrap_or_else(|| panic!("{label}: RefInterpreter must be finite for G=0, K=3"));
+        assert_close(compiled_lp, ref_lp, 1e-12, &format!("{label} parity"));
+    }
+
+    // Rectangular `chol_cov[R, C]` under empty plate `G = 0`, `R = 3`, `C = 2`.
+    let chol_cov_src = r"
+model m[G, R, C]() {
+    mu ~ normal(0.0, 1.0)
+    plate g in G {
+        x[g]: chol_cov[R, C] ~ flat()
+    }
+    potential(x) += 0.0
+}
+";
+    let bound_cc = BoundData::new()
+        .with_dim("G", 0)
+        .with_dim("R", 3)
+        .with_dim("C", 2);
+    let data_cc = DataEnv::new()
+        .with_dim("G", 0)
+        .with_dim("R", 3)
+        .with_dim("C", 2);
+    let (m_cc, p_cc) = compile_and_bind(chol_cov_src, &bound_cc);
+    assert_eq!(p_cc.layout().total_dim, 1);
+    let (x_cc, lj_cc) = p_cc.forward_transform(&q).expect("plated_chol_cov fwd");
+    assert_eq!(x_cc, vec![0.4]);
+    assert_close(lj_cc, 0.0, 1e-15, "plated_chol_cov log_jac");
+    assert_eq!(p_cc.inverse_transform(&x_cc).expect("inv"), vec![0.4]);
+    let compiled_cc = eval_finite(&p_cc, &q, "plated_chol_cov");
+    let ref_cc = RefInterpreter::new(&m_cc)
+        .eval_log_density(
+            &data_cc,
+            &ParamEnv::new()
+                .with_real("mu", 0.4)
+                .with_reals("x", Vec::new()),
+        )
+        .as_finite()
+        .expect("RefInterpreter plated_chol_cov G=0");
+    assert_close(compiled_cc, ref_cc, 1e-12, "plated_chol_cov parity");
+}
+
+#[test]
+fn chol_corr_and_spd_boundary_tolerances_agree_between_ref_and_bijectors() {
+    // Astra P1 #3: CholCorr row length `1.00000075` (`|norm - 1| = 7.5e-7 <= 1e-6`,
+    // `|norm^2 - 1| = 1.5e-6 > 1e-6`) must be accepted identically by both `RefInterpreter`
+    // and `VarBijector::CholCorr` (`inverse_transform`), while `1.000002` is rejected by both.
+    let cc_src = r"
+model cc_tol[K]() {
+    L: chol_corr[K] ~ lkj_corr_chol(2.0)
+}
+";
+    let (m_cc, p_cc) = compile_and_bind(cc_src, &BoundData::new().with_dim("K", 2));
+    let data = DataEnv::new().with_dim("K", 2);
+
+    let s_ok = 1.000_000_75_f64;
+    let l_border_ok = vec![1.0, 0.0, 0.6 * s_ok, 0.8 * s_ok];
+    assert!(
+        p_cc.inverse_transform(&l_border_ok).is_ok(),
+        "bijector must accept CholCorr row norm 1.00000075"
+    );
+    assert!(
+        RefInterpreter::new(&m_cc)
+            .eval_log_density(&data, &ParamEnv::new().with_reals("L", l_border_ok))
+            .as_finite()
+            .is_some(),
+        "RefInterpreter must accept CholCorr row norm 1.00000075"
+    );
+
+    let s_bad = 1.000_002_f64;
+    let l_border_bad = vec![1.0, 0.0, 0.6 * s_bad, 0.8 * s_bad];
+    assert!(
+        p_cc.inverse_transform(&l_border_bad).is_err(),
+        "bijector must reject CholCorr row norm 1.000002"
+    );
+    assert_eq!(
+        RefInterpreter::new(&m_cc)
+            .eval_log_density(&data, &ParamEnv::new().with_reals("L", l_border_bad)),
+        numenomics_model::Outcome::OutsideSupport,
+        "RefInterpreter must reject CholCorr row norm 1.000002"
+    );
+
+    // SPD: nearly-symmetric matrix whose symmetrized midpoint is PD (even though the raw
+    // lower triangle alone has pivot < 0) must agree across `RefInterpreter` and `VarBijector::Spd`.
+    let spd_src = r"
+model spd_tol[K]() {
+    S: spd[K] ~ flat()
+    potential(S) += -0.1 * sum(S * S)
+}
+";
+    let (m_spd, p_spd) = compile_and_bind(spd_src, &BoundData::new().with_dim("K", 2));
+    let near_sym_spd = vec![1.0, 0.999_999_5, 1.000_000_4, 1.0];
+    assert!(
+        p_spd.inverse_transform(&near_sym_spd).is_ok(),
+        "bijector must accept nearly-symmetric SPD whose midpoint is PD"
+    );
+    assert!(
+        RefInterpreter::new(&m_spd)
+            .eval_log_density(&data, &ParamEnv::new().with_reals("S", near_sym_spd))
+            .as_finite()
+            .is_some(),
+        "RefInterpreter must accept nearly-symmetric SPD whose midpoint is PD"
+    );
 }

@@ -1556,6 +1556,7 @@ fn solve_lower_multi_forward(n: usize, rhs: usize, x: &[f64], out: &mut [f64], w
             rhs_mat,
             faer::Par::Seq,
         );
+        simd::vzeroupper();
     }
     #[cfg(not(feature = "faer"))]
     {
@@ -1616,6 +1617,7 @@ fn solve_lower_multi_vjp(
             1.0,
             faer::Par::Seq,
         );
+        simd::vzeroupper();
         for j in 0..n {
             for i in j..n {
                 g_l[packed(i, j)] -= dl_full[i + n * j];
@@ -1698,6 +1700,7 @@ fn cholesky_faer(n: usize, a: &[f64], l: &mut [f64], work: &mut [f64]) -> bool {
             Spec::default(),
         )
     });
+    simd::vzeroupper();
     if factored.is_err() {
         return false;
     }
@@ -1765,6 +1768,7 @@ fn cholesky_vjp_faer(n: usize, work: &mut [f64], g_l: &[f64], g_a: &mut [f64]) {
     // Solve `L^T W^T = U^T` in place (unit stride on both matrices; `W` is symmetric).
     let wt_mat = MatMut::from_column_major_slice_mut(l_full, n, n);
     solve_upper_triangular_in_place(lt_mat, wt_mat, Par::Seq);
+    simd::vzeroupper();
     // Accumulate into packed symmetric gradient `g_a`.
     for i in 0..n {
         g_a[packed(i, i)] += 0.5 * l_full[i + n * i];

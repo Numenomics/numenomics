@@ -1147,3 +1147,230 @@ model par_near(m: real, x: real) {
         "pareto near-m lcdf={lcdf_ref}"
     );
 }
+
+#[test]
+fn cholesky_off_diagonal_read_preserves_dynamic_symmetry_guard_parity() {
+    // Regression for P1-1: reading ONLY off-diagonal `L[1, 0]` (or upper `L[0, 1]`) from
+    // `cholesky(A)` must NOT allow DCE to drop the symmetry check on non-symmetric dynamic `A`.
+    let reg = ModuleRegistry::new();
+    let src = r"
+model chol_offdiag[seq D]() {
+    A: real[D, D] ~ flat()
+    L = cholesky(A)
+    potential(A) += -0.5 * square(L[1, 0]) - 0.5 * log(2.0 * 3.141592653589793)
+}
+";
+    let model = compile_source(src, &reg, Some("chol_offdiag")).expect("compile");
+    let bound = BoundData::new().with_dim("D", 2);
+    let data = DataEnv::new().with_dim("D", 2);
+    let post = ReducedPosterior::bind(
+        compile_plan(&model, CompileOptions::default()).expect("plan"),
+        &bound,
+    )
+    .expect("bind");
+
+    // Non-symmetric dynamic `A = [[1.0, 99.0], [0.5, 1.0]]` must return OutsideSupport in BOTH.
+    let asym_q = [1.0, 99.0, 0.5, 1.0];
+    let mut ev = post.evaluator();
+    let mut g = [0.0; 4];
+    let compiled_asym = ev.value_grad(&asym_q, &mut g);
+    let ref_asym = ref_unconstrained_lp(&model, &post, &data, &asym_q);
+    assert!(
+        matches!(compiled_asym, Outcome::OutsideSupport),
+        "CompiledDensity must reject non-symmetric A when only L[1, 0] is read, got {compiled_asym:?}"
+    );
+    assert!(
+        matches!(ref_asym, Outcome::OutsideSupport),
+        "RefInterpreter must reject non-symmetric A, got {ref_asym:?}"
+    );
+
+    // Symmetric PD control `A = [[1.0, 0.5], [0.5, 1.0]]` must agree in value and gradient.
+    let sym_q = [1.0, 0.5, 0.5, 1.0];
+    let Outcome::Finite(c_lp) = ev.value_grad(&sym_q, &mut g) else {
+        panic!("CompiledDensity must accept symmetric PD A");
+    };
+    let Outcome::Finite(r_lp) = ref_unconstrained_lp(&model, &post, &data, &sym_q) else {
+        panic!("RefInterpreter must accept symmetric PD A");
+    };
+    assert!(
+        (c_lp - r_lp).abs() < 1e-12,
+        "symmetric A parity mismatch: compiled={c_lp}, ref={r_lp}"
+    );
+    // `L[1, 0] = A[1, 0] / sqrt(A[0, 0]) = 0.5`, so `d/dA[1, 0] (-0.5 * L[1,0]^2) = -0.5`,
+    // `d/dA[0, 0] = +0.5 * 0.25 = +0.125`, and `d/dA[0, 1] = d/dA[1, 1] = 0.0`.
+    assert!((g[0] - 0.125).abs() < 1e-12, "g[0]={}", g[0]);
+    assert!(g[1].abs() < 1e-12, "g[1]={}", g[1]);
+    assert!((g[2] - (-0.5)).abs() < 1e-12, "g[2]={}", g[2]);
+    assert!(g[3].abs() < 1e-12, "g[3]={}", g[3]);
+
+    // Upper-zero read `L[0, 1]` must also retain `sym_guard` on non-symmetric dynamic `A`.
+    let src_upper = r"
+model chol_upper[seq D]() {
+    A: real[D, D] ~ flat()
+    L = cholesky(A)
+    potential(A) += -0.5 * square(L[0, 1])
+}
+";
+    let m_up = compile_source(src_upper, &reg, Some("chol_upper")).expect("compile");
+    let p_up = ReducedPosterior::bind(
+        compile_plan(&m_up, CompileOptions::default()).expect("plan"),
+        &bound,
+    )
+    .expect("bind");
+    let mut ev_up = p_up.evaluator();
+    assert!(matches!(
+        ev_up.value_grad(&asym_q, &mut g),
+        Outcome::OutsideSupport
+    ));
+    assert!(matches!(
+        ref_unconstrained_lp(&m_up, &p_up, &data, &asym_q),
+        Outcome::OutsideSupport
+    ));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn neg_binomial_zinb_hnb_extreme_phi_over_mu_compiled_ref_parity() {
+    // Regression for Astra P1 #1 & P1 #2:
+    // 1. At `x = 1, phi = 1e200, mu = 1e-200`, both CompiledDensity and RefInterpreter must
+    //    match the TRUE analytic Poisson-limit log probabilities (no `lgamma(x+phi)-lgamma(phi)`
+    //    cancellation and no `phi/mu` overflow):
+    //      NB2:       ln(1e-200)          = -460.51701859880916
+    //      ZINB:      ln(0.7) + ln(1e-200)= -460.8736935427479
+    //      Hurdle NB: ln(0.7)             = -0.35667494393873245
+    //    Note: `q = [ln(mu), ln(phi)]` has `log_jac = ln(mu) + ln(phi) = 0.0`.
+    let reg = ModuleRegistry::new();
+    let mu = 1e-200_f64;
+    let phi = 1e200_f64;
+    let theta = 0.3_f64;
+    let expected_nb = mu.ln();
+    let expected_zinb = (-theta).ln_1p() + mu.ln();
+    let expected_hurdle = (-theta).ln_1p();
+
+    let models = [
+        (
+            "nb2_extreme",
+            r"
+model nb2_extreme(y: real) {
+    mu: positive ~ flat()
+    phi: positive ~ flat()
+    observe y ~ neg_binomial_2(mu, phi)
+}
+",
+            expected_nb,
+        ),
+        (
+            "zinb_extreme",
+            r"
+model zinb_extreme(y: real) {
+    mu: positive ~ flat()
+    phi: positive ~ flat()
+    observe y ~ zero_inflated_neg_binomial(0.3, mu, phi)
+}
+",
+            expected_zinb,
+        ),
+        (
+            "hnb_extreme",
+            r"
+model hnb_extreme(y: real) {
+    mu: positive ~ flat()
+    phi: positive ~ flat()
+    observe y ~ hurdle_neg_binomial(0.3, mu, phi)
+}
+",
+            expected_hurdle,
+        ),
+    ];
+
+    let q = [mu.ln(), phi.ln()];
+    let bound = BoundData::new().with_reals("y", vec![1.0]);
+    let data = DataEnv::new().with_real("y", 1.0);
+
+    for (name, src, expected) in models {
+        let m = compile_source(src, &reg, Some(name)).expect("compile");
+        let p = ReducedPosterior::bind(
+            compile_plan(&m, CompileOptions::default()).expect("plan"),
+            &bound,
+        )
+        .expect("bind");
+        let mut ev = p.evaluator();
+        let mut g = [0.0; 2];
+        let Outcome::Finite(c_lp) = ev.value_grad(&q, &mut g) else {
+            panic!("{name}: CompiledDensity must be finite at phi=1e200, mu=1e-200");
+        };
+        let Outcome::Finite(r_lp) = ref_unconstrained_lp(&m, &p, &data, &q) else {
+            panic!("{name}: RefInterpreter must be finite at phi=1e200, mu=1e-200");
+        };
+        assert!(
+            (c_lp - expected).abs() <= 1e-11,
+            "{name}: compiled={c_lp} vs true analytic={expected}"
+        );
+        assert!(
+            (r_lp - expected).abs() <= 1e-11,
+            "{name}: ref={r_lp} vs true analytic={expected}"
+        );
+        assert!(
+            g.iter().all(|v| v.is_finite()),
+            "{name}: gradients must remain finite at phi=1e200, mu=1e-200, got {g:?}"
+        );
+    }
+
+    // 2. Finite-difference gradient + Ref parity at moderate & large `phi` (`phi = 1e12`):
+    //    `(x = 1, mu = 1.5, phi = 1e12)`, `(x = 3, mu = 1.5, phi = 1e12)`, and
+    //    `(x = 1, mu = 1e-6, phi = 1e12)`.
+    for (name, src, _) in models {
+        for &(y_val, mu_val, phi_val) in &[
+            (1.0_f64, 1.5_f64, 1e12_f64),
+            (3.0, 1.5, 1e12),
+            (1.0, 1e-6, 1e12),
+            (2.0, 1.5, 5.0),
+        ] {
+            let b = BoundData::new().with_reals("y", vec![y_val]);
+            let d = DataEnv::new().with_real("y", y_val);
+            assert_compiled_ref_and_ad_parity(
+                src,
+                name,
+                &b,
+                &d,
+                &[vec![mu_val.ln(), phi_val.ln()]],
+                1e-4,
+                1e-6,
+            );
+        }
+    }
+
+    // 3. Astra P1 #2: plain `NegBinomial2` at `x = 0, mu = 1.0, phi = 1e20` MUST evaluate to
+    //    `-1.0` (not `0.0`) with exact AD gradient `-1.0` w.r.t. `mu`!
+    let nb2_zero_src = r"
+model nb2_zero_large_phi(y: real, phi: real) {
+    mu ~ flat()
+    observe y ~ neg_binomial_2(mu, phi)
+}
+";
+    let m_z = compile_source(nb2_zero_src, &reg, Some("nb2_zero_large_phi")).expect("compile");
+    let b_z = BoundData::new()
+        .with_reals("y", vec![0.0])
+        .with_reals("phi", vec![1e20]);
+    let d_z = DataEnv::new().with_real("y", 0.0).with_real("phi", 1e20);
+    let p_z = ReducedPosterior::bind(
+        compile_plan(&m_z, CompileOptions::default()).expect("plan"),
+        &b_z,
+    )
+    .expect("bind");
+    let mut ev_z = p_z.evaluator();
+    let mut g_z = [0.0; 1];
+    let Outcome::Finite(c_z) = ev_z.value_grad(&[1.0], &mut g_z) else {
+        panic!("nb2(0 | 1.0, 1e20) compiled must be finite");
+    };
+    let Outcome::Finite(r_z) = ref_unconstrained_lp(&m_z, &p_z, &d_z, &[1.0]) else {
+        panic!("nb2(0 | 1.0, 1e20) ref must be finite");
+    };
+    assert!((c_z - (-1.0)).abs() < 1e-13, "compiled nb2 zero={c_z}");
+    assert!((r_z - (-1.0)).abs() < 1e-13, "ref nb2 zero={r_z}");
+    assert!(
+        (g_z[0] - (-1.0)).abs() < 1e-13,
+        "compiled nb2 zero grad_mu={} (expected -1.0)",
+        g_z[0]
+    );
+}

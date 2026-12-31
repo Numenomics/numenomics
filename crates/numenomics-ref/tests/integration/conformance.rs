@@ -1634,3 +1634,67 @@ model caller[J, K](q: bool[J, K], x: real[J, K] | mi(q)) {
         "out-of-order 2D mi indexing in submodel",
     );
 }
+
+#[test]
+fn check_supports_enforces_spd_symmetry_and_chol_corr_structure() {
+    let reg = ModuleRegistry::new();
+
+    // 1. `Support::Spd` must reject asymmetric matrix `S = [[1.0, 99.0], [0.0, 1.0]]`
+    //    even though its lower triangle alone has a valid Cholesky factor.
+    let spd_src = r"
+model spd_check[K]() {
+    S: spd[K] ~ flat()
+    potential(S) += -0.1 * sum(S * S)
+}
+";
+    let m_spd = compile_source(spd_src, &reg, Some("spd_check")).expect("compile spd_check");
+    let data = DataEnv::new().with_dim("K", 2);
+    let asym_spd = RefInterpreter::new(&m_spd).eval_log_density(
+        &data,
+        &ParamEnv::new().with_reals("S", vec![1.0, 99.0, 0.0, 1.0]),
+    );
+    assert_eq!(
+        asym_spd,
+        Outcome::OutsideSupport,
+        "asymmetric Spd matrix must return OutsideSupport, got {asym_spd:?}"
+    );
+    let valid_spd = RefInterpreter::new(&m_spd).eval_log_density(
+        &data,
+        &ParamEnv::new().with_reals("S", vec![2.0, 0.5, 0.5, 1.5]),
+    );
+    assert!(
+        valid_spd.as_finite().is_some(),
+        "valid symmetric PD matrix must be accepted, got {valid_spd:?}"
+    );
+
+    // 2. `Support::CholCorr` must reject non-zero upper triangle `L = [[1.0, 5.0], [5.0, 1.0]]`
+    //    AND lower-triangular matrices whose rows do not have unit L2 norm.
+    let cc_src = r"
+model cc_check[K]() {
+    L: chol_corr[K] ~ lkj_corr_chol(2.0)
+}
+";
+    let m_cc = compile_source(cc_src, &reg, Some("cc_check")).expect("compile cc_check");
+    for (label, mat) in [
+        ("nonzero_upper_and_norm", vec![1.0, 5.0, 5.0, 1.0]),
+        ("nonzero_upper_unit_row0", vec![0.6, 0.8, 0.6, 0.8]),
+        ("non_unit_row1", vec![1.0, 0.0, 0.5, 0.5]),
+        ("non_unit_row0", vec![2.0, 0.0, 0.6, 0.8]),
+    ] {
+        let out = RefInterpreter::new(&m_cc)
+            .eval_log_density(&data, &ParamEnv::new().with_reals("L", mat));
+        assert_eq!(
+            out,
+            Outcome::OutsideSupport,
+            "CholCorr {label} must return OutsideSupport, got {out:?}"
+        );
+    }
+    let valid_cc = RefInterpreter::new(&m_cc).eval_log_density(
+        &data,
+        &ParamEnv::new().with_reals("L", vec![1.0, 0.0, 0.6, 0.8]),
+    );
+    assert!(
+        valid_cc.as_finite().is_some(),
+        "valid CholCorr must be accepted, got {valid_cc:?}"
+    );
+}

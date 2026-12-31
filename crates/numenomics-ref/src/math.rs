@@ -104,6 +104,123 @@ pub fn lgamma(z: f64) -> f64 {
     0.5 * (2.0 * PI).ln() + (zm1 + 0.5) * t.ln() - t + x.ln()
 }
 
+/// Overflow- and cancellation-safe `ln(1 + num / den)` for `num > 0, den > 0`.
+fn log1p_ratio(num: f64, den: f64) -> f64 {
+    if num > den {
+        num.ln() - den.ln() + (den / num).ln_1p()
+    } else {
+        (num / den).ln_1p()
+    }
+}
+
+/// Overflow- and cancellation-safe `ln(mu * phi / (mu + phi))` for `mu > 0, phi > 0`.
+fn log_harmonic_sum(mu: f64, phi: f64) -> f64 {
+    if mu > phi {
+        phi.ln() - (phi / mu).ln_1p()
+    } else {
+        mu.ln() - (mu / phi).ln_1p()
+    }
+}
+
+/// Overflow- and underflow-safe `-log P(Y = 0) = phi * ln(1 + mu / phi)` for `NegBinomial2`.
+fn nb2_neg_log_p0(mu: f64, phi: f64) -> f64 {
+    if mu <= 1e-16 * phi {
+        mu
+    } else {
+        phi * log1p_ratio(mu, phi)
+    }
+}
+
+/// Exact rising-factorial residual `lgamma(x + phi) - lgamma(phi) - x * ln(phi)` for integer
+/// `x >= 0` in the large-`phi` regime (`phi > 1e5 * x.max(1.0)`).
+fn nb2_rising_factorial_residual(x: f64, phi: f64) -> f64 {
+    if x <= 1.0 {
+        return 0.0;
+    }
+    if x <= 64.0 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let n = x as u32;
+        let mut acc = 0.0_f64;
+        for j in 1..n {
+            acc += (f64::from(j) / phi).ln_1p();
+        }
+        return acc;
+    }
+    let a = (x - 1.0) / phi;
+    let t1 = 0.5 * x * a;
+    let x_over_phi = x / phi;
+    let c2 = (2.0 * x_over_phi - 1.0 / phi) / 6.0;
+    let c3 = x_over_phi * (a / 6.0);
+    t1 * (1.0 - c2 + c3)
+}
+
+/// Overflow- and cancellation-safe `NegBinomial2` log-PMF for integer `x >= 0`, `mu > 0`, `phi > 0`.
+fn nb2_log_pmf(x: f64, mu: f64, phi: f64, log_p0: f64) -> f64 {
+    if x == 0.0 {
+        return log_p0;
+    }
+    if phi > 1e5 * x.max(1.0) {
+        nb2_rising_factorial_residual(x, phi) - lgamma(x + 1.0)
+            + x * log_harmonic_sum(mu, phi)
+            + log_p0
+    } else {
+        (lgamma(x + phi) - lgamma(phi)) - lgamma(x + 1.0) - x * log1p_ratio(phi, mu) + log_p0
+    }
+}
+
+/// Tolerance shared across `numenomics-ref`, `numenomics-lower`, and `numenomics-passes`
+/// bijectors for structured matrix supports (`Spd`, `CholCorr`).
+pub const MATRIX_SUPPORT_TOL: f64 = 1e-6;
+
+/// Validates that `mat` (`k x k` row-major) is symmetric positive definite within
+/// [`MATRIX_SUPPORT_TOL`] (relative to `1 + max(|a|, |b|)`), symmetrizing accepted nearly-symmetric
+/// entries via `f64::midpoint` before Cholesky factorization (matching `VarBijector::Spd`).
+#[must_use]
+pub fn is_valid_spd_matrix(k: usize, mat: &[f64]) -> bool {
+    if k == 0 || mat.len() != k * k || mat.iter().any(|v| !v.is_finite()) {
+        return false;
+    }
+    let mut sym = vec![0.0_f64; k * k];
+    for i in 0..k {
+        sym[i * k + i] = mat[i * k + i];
+        for j in (i + 1)..k {
+            let a = mat[i * k + j];
+            let b = mat[j * k + i];
+            let scale = 1.0 + a.abs().max(b.abs());
+            if (a - b).abs() > MATRIX_SUPPORT_TOL * scale {
+                return false;
+            }
+            let mid = f64::midpoint(a, b);
+            sym[i * k + j] = mid;
+            sym[j * k + i] = mid;
+        }
+    }
+    cholesky_lower(k, &sym).is_some()
+}
+
+/// Validates that `mat` (`k x k` row-major) is a Cholesky correlation factor: finite, strictly
+/// positive diagonal, upper-triangle entries `<= MATRIX_SUPPORT_TOL`, and each row's L2 norm
+/// within [`MATRIX_SUPPORT_TOL`] of `1.0` (matching `VarBijector::CholCorr`).
+#[must_use]
+pub fn is_valid_chol_corr_matrix(k: usize, mat: &[f64]) -> bool {
+    if k == 0 || mat.len() != k * k {
+        return false;
+    }
+    for (i, row) in mat.chunks_exact(k).enumerate() {
+        if row.iter().any(|v| !v.is_finite())
+            || row[i] <= 0.0
+            || row[i + 1..].iter().any(|&v| v.abs() > MATRIX_SUPPORT_TOL)
+        {
+            return false;
+        }
+        let norm = row[..=i].iter().fold(0.0_f64, |acc, &v| acc.hypot(v));
+        if !norm.is_finite() || (norm - 1.0).abs() > MATRIX_SUPPORT_TOL {
+            return false;
+        }
+    }
+    true
+}
+
 /// Textbook lower-triangular Cholesky factorization `A = L L^T` for an `n × n` row-major matrix.
 ///
 /// Returns `None` if `A` is not symmetric positive definite or contains non-finite values.
@@ -530,10 +647,8 @@ fn scalar_dist_ext_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
                     Outcome::OutsideSupport
                 };
             }
-            let denom = (mu + phi).ln();
-            lgamma(x + phi) - lgamma(x + 1.0) - lgamma(phi)
-                + x * (mu.ln() - denom)
-                + phi * (phi.ln() - denom)
+            let log_p0 = -nb2_neg_log_p0(mu, phi);
+            nb2_log_pmf(x, mu, phi, log_p0)
         }
         DistFamily::NegBinomial2Log => {
             let (eta, phi) = (args[0], args[1]);
@@ -541,10 +656,25 @@ fn scalar_dist_ext_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
                 return Outcome::OutsideSupport;
             }
             let log_phi = phi.ln();
-            let denom = log_sum_exp(&[eta, log_phi]);
-            lgamma(x + phi) - lgamma(x + 1.0) - lgamma(phi)
-                + x * (eta - denom)
-                + phi * (log_phi - denom)
+            let diff = eta - log_phi;
+            let log_p0 = if diff <= -37.0 {
+                -eta.exp()
+            } else {
+                -phi * softplus(diff)
+            };
+            if x == 0.0 {
+                log_p0
+            } else if phi > 1e5 * x.max(1.0) {
+                let log_harm = if eta > log_phi {
+                    log_phi - softplus(log_phi - eta)
+                } else {
+                    eta - softplus(diff)
+                };
+                nb2_rising_factorial_residual(x, phi) - lgamma(x + 1.0) + x * log_harm + log_p0
+            } else {
+                let denom = log_sum_exp(&[eta, log_phi]);
+                (lgamma(x + phi) - lgamma(phi)) - lgamma(x + 1.0) + x * (eta - denom) + log_p0
+            }
         }
         DistFamily::BetaBinomial => {
             let (n, alpha, beta) = (args[0], args[1], args[2]);
@@ -695,15 +825,11 @@ fn scalar_dist_ext_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
                 return Outcome::OutsideSupport;
             }
             let log_1m_theta = (-theta).ln_1p();
-            let log_p0 = -phi * (mu / phi).ln_1p();
+            let log_p0 = -nb2_neg_log_p0(mu, phi);
             if x == 0.0 {
                 log_add_exp(theta.ln(), log_1m_theta + log_p0)
             } else {
-                log_1m_theta + lgamma(x + phi)
-                    - lgamma(x + 1.0)
-                    - lgamma(phi)
-                    - x * (phi / mu).ln_1p()
-                    + log_p0
+                log_1m_theta + nb2_log_pmf(x, mu, phi, log_p0)
             }
         }
         DistFamily::HurdlePoisson => {
@@ -732,14 +858,9 @@ fn scalar_dist_ext_logp(family: DistFamily, x: f64, args: &[f64], site: SourceSp
             if x == 0.0 {
                 theta.ln()
             } else {
-                let neg_log_p0 = phi * (mu / phi).ln_1p();
+                let neg_log_p0 = nb2_neg_log_p0(mu, phi);
                 let log_1m_p0 = log1mexp_neg(neg_log_p0);
-                (-theta).ln_1p() + lgamma(x + phi)
-                    - lgamma(x + 1.0)
-                    - lgamma(phi)
-                    - x * (phi / mu).ln_1p()
-                    - neg_log_p0
-                    - log_1m_p0
+                (-theta).ln_1p() + (nb2_log_pmf(x, mu, phi, -neg_log_p0) - log_1m_p0)
             }
         }
         DistFamily::ExGaussian => {
@@ -1744,22 +1865,8 @@ pub fn lkj_corr_chol_logp(k: usize, l: &[f64], eta: f64, site: SourceSpan) -> Ou
             message: "non-finite input to lkj_corr_chol".into(),
         };
     }
-    if eta <= 0.0 {
+    if eta <= 0.0 || !is_valid_chol_corr_matrix(k, l) {
         return Outcome::OutsideSupport;
-    }
-    for i in 0..k {
-        if l[i * k + i] <= 0.0 {
-            return Outcome::OutsideSupport;
-        }
-        for j in (i + 1)..k {
-            if l[i * k + j].abs() > 1e-6 {
-                return Outcome::OutsideSupport;
-            }
-        }
-        let row_norm_sq: f64 = (0..=i).map(|j| l[i * k + j] * l[i * k + j]).sum();
-        if (row_norm_sq - 1.0).abs() > 1e-6 {
-            return Outcome::OutsideSupport;
-        }
     }
     let mut logp = 0.0_f64;
     let mut log_norm = 0.0_f64;
@@ -2916,7 +3023,7 @@ fn scalar_dist_lcdf_lccdf(
                         &[args[1], args[2]],
                         site,
                     )?;
-                    let neg_log_p0 = args[2] * (args[1] / args[2]).ln_1p();
+                    let neg_log_p0 = nb2_neg_log_p0(args[1], args[2]);
                     let lccdf = (-args[0]).ln_1p() + p_lccdf - log1mexp_neg(neg_log_p0);
                     Ok((log1mexp_neg(-lccdf), lccdf))
                 }
@@ -3399,5 +3506,132 @@ mod tests {
                 "expected rank-deficient rejection for {rank_def:?}"
             );
         }
+    }
+
+    #[test]
+    fn neg_binomial_family_overflow_safe_extreme_phi_over_mu() {
+        let site = SourceSpan::SYNTHETIC;
+        let mu = 1e-200_f64;
+        let phi = 1e200_f64;
+        let theta = 0.3_f64;
+
+        // At `x = 1, phi = 1e200, mu = 1e-200`, Poisson limit is exact:
+        //   NB2:       ln(mu) = -460.51701859880916
+        //   ZINB:      ln(1 - theta) + ln(mu) = -460.8736935427479
+        //   Hurdle NB: ln(1 - theta) = -0.35667494393873245
+        let Outcome::Finite(nb_lp) =
+            scalar_dist_logp(DistFamily::NegBinomial2, 1.0, &[mu, phi], site)
+        else {
+            panic!("NegBinomial2(1 | 1e-200, 1e200) must be finite");
+        };
+        let Outcome::Finite(nb_log_lp) =
+            scalar_dist_logp(DistFamily::NegBinomial2Log, 1.0, &[mu.ln(), phi], site)
+        else {
+            panic!("NegBinomial2Log(1 | ln(1e-200), 1e200) must be finite");
+        };
+        let Outcome::Finite(zinb_lp) = scalar_dist_logp(
+            DistFamily::ZeroInflatedNegBinomial,
+            1.0,
+            &[theta, mu, phi],
+            site,
+        ) else {
+            panic!("ZeroInflatedNegBinomial(1 | 0.3, 1e-200, 1e200) must be finite");
+        };
+        let Outcome::Finite(hnb_lp) =
+            scalar_dist_logp(DistFamily::HurdleNegBinomial, 1.0, &[theta, mu, phi], site)
+        else {
+            panic!("HurdleNegBinomial(1 | 0.3, 1e-200, 1e200) must be finite");
+        };
+
+        let expected_nb = mu.ln();
+        let expected_zinb = (-theta).ln_1p() + mu.ln();
+        let expected_hurdle = (-theta).ln_1p();
+        assert!(
+            (nb_lp - expected_nb).abs() < 1e-12,
+            "nb_lp={nb_lp} vs {expected_nb}"
+        );
+        assert!(
+            (nb_log_lp - expected_nb).abs() < 1e-12,
+            "nb_log_lp={nb_log_lp} vs {expected_nb}"
+        );
+        assert!(
+            (zinb_lp - expected_zinb).abs() < 1e-12,
+            "zinb_lp={zinb_lp} vs {expected_zinb}"
+        );
+        assert!(
+            (hnb_lp - expected_hurdle).abs() < 1e-12,
+            "hnb_lp={hnb_lp} vs {expected_hurdle}"
+        );
+
+        // Zero-count Poisson limit at `x = 0, mu = 1.0, phi = 1e20` must equal exact `-1.0`.
+        let Outcome::Finite(nb_zero) =
+            scalar_dist_logp(DistFamily::NegBinomial2, 0.0, &[1.0, 1e20], site)
+        else {
+            panic!("NegBinomial2(0 | 1.0, 1e20) must be finite");
+        };
+        assert!((nb_zero - (-1.0)).abs() < 1e-14, "nb_zero={nb_zero}");
+        let Outcome::Finite(nb_log_zero) =
+            scalar_dist_logp(DistFamily::NegBinomial2Log, 0.0, &[0.0, 1e20], site)
+        else {
+            panic!("NegBinomial2Log(0 | 0.0, 1e20) must be finite");
+        };
+        assert!(
+            (nb_log_zero - (-1.0)).abs() < 1e-14,
+            "nb_log_zero={nb_log_zero}"
+        );
+
+        // Larger `x = 100` in large-`phi` asymptotic branch (`phi = 1e12 > 1e5 * 100`):
+        // verify 3-term asymptotic agrees with exact sum_{j=1}^{99} ln1p(j / phi) to < 1e-14.
+        let phi_med = 1e12_f64;
+        let exact_rf: f64 = (1_u32..100).map(|j| (f64::from(j) / phi_med).ln_1p()).sum();
+        let asym_rf = nb2_rising_factorial_residual(100.0, phi_med);
+        assert!(
+            (asym_rf - exact_rf).abs() < 1e-14,
+            "asym_rf={asym_rf:e} vs exact_rf={exact_rf:e}"
+        );
+
+        // Also guard `mu + phi` overflow in `NegBinomial2` (`f64::MAX + 1e305` overflows `f64::MAX`)
+        // and equal-huge cancellation at `1e300`.
+        let Outcome::Finite(nb_big) =
+            scalar_dist_logp(DistFamily::NegBinomial2, 0.0, &[1e300, 1e300], site)
+        else {
+            panic!("NegBinomial2(0 | 1e300, 1e300) must be finite");
+        };
+        let expected_big = -1e300 * std::f64::consts::LN_2;
+        assert!(
+            (nb_big - expected_big).abs() / expected_big.abs() < 1e-14,
+            "nb_big={nb_big:e} vs {expected_big:e}"
+        );
+        let Outcome::Finite(nb_sum_ovf) =
+            scalar_dist_logp(DistFamily::NegBinomial2, 0.0, &[f64::MAX, 1e305], site)
+        else {
+            panic!("NegBinomial2(0 | f64::MAX, 1e305) must not overflow mu + phi");
+        };
+        assert!(nb_sum_ovf.is_finite(), "nb_sum_ovf={nb_sum_ovf:e}");
+    }
+
+    #[test]
+    fn shared_spd_and_chol_corr_validators_match_bijector_boundary_tolerances() {
+        // CholCorr row length `1.00000075` has `|norm - 1| = 7.5e-7 <= 1e-6` (accepted),
+        // whereas `1.000002` has `|norm - 1| = 2e-6 > 1e-6` (rejected).
+        let s_ok = 1.000_000_75_f64;
+        assert!(is_valid_chol_corr_matrix(
+            2,
+            &[1.0, 0.0, 0.6 * s_ok, 0.8 * s_ok]
+        ));
+        let s_bad = 1.000_002_f64;
+        assert!(!is_valid_chol_corr_matrix(
+            2,
+            &[1.0, 0.0, 0.6 * s_bad, 0.8 * s_bad]
+        ));
+
+        // SPD: nearly-symmetric matrix whose lower triangle alone is non-PD (`1.0000004^2 > 1`)
+        // yet whose symmetrized midpoint (`0.99999995`) IS positive definite must be accepted
+        // (matching `spd_inverse`), while gross asymmetry is rejected.
+        let near_sym = [1.0, 0.999_999_5, 1.000_000_4, 1.0];
+        assert!(is_valid_spd_matrix(2, &near_sym));
+        assert!(!is_valid_spd_matrix(2, &[1.0, 99.0, 0.0, 1.0]));
+        // Large-scale SPD within relative `1e-6 * (1 + max(|a|, |b|))` tolerance is accepted.
+        assert!(is_valid_spd_matrix(2, &[2e8, 1e8 + 5.0, 1e8, 2e8]));
     }
 }

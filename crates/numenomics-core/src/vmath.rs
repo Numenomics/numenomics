@@ -3827,7 +3827,10 @@ fn log_sum_exp_col_row_fallback(
 /// Panics if `x.len() != rows * cols`, `out.len() != rows`, or
 /// (`cols >= 2 && softmax.len() != rows * cols`).
 pub fn log_sum_exp_cols(rows: usize, cols: usize, x: &[f64], out: &mut [f64], softmax: &mut [f64]) {
-    assert_eq!(x.len(), rows * cols);
+    let total = rows
+        .checked_mul(cols)
+        .expect("log_sum_exp_cols: rows * cols overflowed usize");
+    assert_eq!(x.len(), total);
     assert_eq!(out.len(), rows);
     if rows == 0 {
         return;
@@ -3840,7 +3843,7 @@ pub fn log_sum_exp_cols(rows: usize, cols: usize, x: &[f64], out: &mut [f64], so
         out.copy_from_slice(x);
         return;
     }
-    assert_eq!(softmax.len(), rows * cols);
+    assert_eq!(softmax.len(), total);
 
     #[cfg(all(
         target_arch = "x86_64",
@@ -6292,6 +6295,16 @@ mod tests {
                 assert!(sm[j * rows + r].is_nan(), "sm[{r},{j}] expected NaN");
             }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "overflowed")]
+    fn log_sum_exp_cols_rejects_rows_cols_overflow() {
+        let cols = (usize::MAX / 2) + 2;
+        let x = [0.0_f64; 2];
+        let mut out = [0.0_f64; 2];
+        let mut softmax = [0.0_f64; 2];
+        log_sum_exp_cols(2, cols, &x, &mut out, &mut softmax);
     }
 
     #[test]
