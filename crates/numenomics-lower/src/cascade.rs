@@ -144,6 +144,10 @@ pub struct EngineMeta {
     /// Target evaluations spent in warmup / pilot adaptation (when reported by Cascade).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warmup_evals: Option<u64>,
+    /// Warmup-only sharpness probe `mean_f_lik_evals` recorded by Cascade `EssAsis`
+    /// (populated when `EssAsis` probed the model, whether frozen or declined by `> 7.5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_f_lik_evals: Option<f64>,
     /// PSIS Pareto `k_hat` diagnostic (populated for `pathfinder`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pareto_k: Option<f64>,
@@ -772,6 +776,7 @@ fn run_mode_on_target<T: Target + Sync>(
                 n_evals: Some(out.diagnostics.total_evals),
                 warmup_draws: Some(out.diagnostics.warmup_draws_per_chain),
                 warmup_evals: Some(out.diagnostics.warmup_evals),
+                mean_f_lik_evals: out.diagnostics.ess_asis_warmup_mean_f_lik_evals,
                 pareto_k: None,
                 elbo: None,
                 log_det_cov: None,
@@ -821,6 +826,7 @@ fn run_mode_on_target<T: Target + Sync>(
                 n_evals: Some(u64::try_from(lap.n_evals).unwrap_or(u64::MAX)),
                 warmup_draws: Some(0),
                 warmup_evals: None,
+                mean_f_lik_evals: None,
                 pareto_k: None,
                 elbo: None,
                 log_det_cov: Some(lap.log_det_cov),
@@ -866,6 +872,7 @@ fn run_mode_on_target<T: Target + Sync>(
                 n_evals: Some(u64::try_from(pf.n_evals).unwrap_or(u64::MAX)),
                 warmup_draws: Some(0),
                 warmup_evals: None,
+                mean_f_lik_evals: None,
                 pareto_k: Some(pf.pareto_k),
                 elbo: Some(pf.elbo),
                 log_det_cov: None,
@@ -896,6 +903,7 @@ fn run_mode_on_target<T: Target + Sync>(
                 n_evals: Some(u64::try_from(opt.n_evals).unwrap_or(u64::MAX)),
                 warmup_draws: Some(0),
                 warmup_evals: None,
+                mean_f_lik_evals: None,
                 pareto_k: None,
                 elbo: None,
                 log_det_cov: None,
@@ -945,6 +953,7 @@ fn run_exact_zero_dim(
         n_evals: Some(1),
         warmup_draws: Some(0),
         warmup_evals: Some(0),
+        mean_f_lik_evals: None,
         pareto_k: (mode == InferenceMode::Pathfinder).then_some(0.0),
         elbo: (mode == InferenceMode::Pathfinder).then_some(lp),
         log_det_cov: (mode == InferenceMode::Laplace).then_some(0.0),
@@ -1030,6 +1039,7 @@ fn run_nuts_mode(
         n_evals: None,
         warmup_draws: Some(config.n_warmup),
         warmup_evals: None,
+        mean_f_lik_evals: None,
         pareto_k: None,
         elbo: None,
         log_det_cov: None,
@@ -1189,6 +1199,7 @@ pub fn laplace_posterior(
         n_evals: Some(u64::try_from(lap.n_evals).unwrap_or(u64::MAX)),
         warmup_draws: Some(0),
         warmup_evals: None,
+        mean_f_lik_evals: None,
         pareto_k: None,
         elbo: None,
         log_det_cov: Some(lap.log_det_cov),
@@ -1274,6 +1285,7 @@ pub fn pathfinder_posterior(
         n_evals: Some(u64::try_from(pf.n_evals).unwrap_or(u64::MAX)),
         warmup_draws: Some(0),
         warmup_evals: None,
+        mean_f_lik_evals: None,
         pareto_k: Some(pf.pareto_k),
         elbo: Some(pf.elbo),
         log_det_cov: None,

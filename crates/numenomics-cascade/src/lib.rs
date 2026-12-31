@@ -70,14 +70,19 @@ pub mod tce;
 pub use cascade::engine::{
     Adapting, AdaptingTransport, CascadeConfig, CascadeDiagnostics, CascadeKernel, CascadeOutput,
     CertifiedLogZEnclosure, CollapsedCoreSampleOutput, CollapsedNormalGroup,
-    CollapsedNormalHierarchy, DEFAULT_SQUEEZE_BINS, ExactIntegralEstimate, FisherDampingConfig,
-    Frozen, FrozenDiffeomorphism, FrozenPullbackTarget, FrozenTransport, FrozenTransportCoords,
-    GaussianLocationPrior, GroupSuffBounds, LOG_Z_MCSE_RELIABILITY_THRESHOLD, LogZReliability,
+    CollapsedNormalHierarchy, DEFAULT_SQUEEZE_BINS, ESS_ASIS_CERT_PROBE_EVALS,
+    ESS_ASIS_MAX_LATENT_DIM, ESS_ASIS_MAX_PHI_DIM, ESS_ASIS_MIN_LATENT_DIM,
+    ESS_ASIS_MIN_WARMUP_RAM_ACCEPT, ESS_ASIS_SHARPNESS_THRESHOLD, ESS_MAX_SHRINK_ITERS,
+    EssAsisConfig, EssAsisDeclineReason, EssAsisError, EssAsisOutput, EssAsisRunOutcome,
+    EssAsisSpecModel, ExactIntegralEstimate, FisherDampingConfig, Frozen, FrozenDiffeomorphism,
+    FrozenPullbackTarget, FrozenTransport, FrozenTransportCoords, GaussianLocationPrior,
+    GaussianPriorLatentModel, GroupSuffBounds, LOG_Z_MCSE_RELIABILITY_THRESHOLD, LogZReliability,
     MAX_QUADRATIC_SHEAR_DIM, OutputContract, PiecewiseSqueezeEnvelope, QuadCrossTerm,
     QuadLinearTerm, QuadraticShearConfig, QuadraticShearDiagnostics, QuadraticShearTransport,
     RawSqueezeBin, RelativeIntegralEstimate, ScalePrior1D, SqueezeError, SqueezeTelemetry,
     StaticWhiteboxTransport, TaggedIntegralEstimate, TransportPipeline, WarmupDisagreementConfig,
-    run_cascade, run_cascade_with_model,
+    WarmupSharpnessProbe, run_cascade, run_cascade_with_model, run_ess_asis,
+    supports_output_request,
 };
 pub use cascade::fast_modes::{
     InferenceMode, LaplaceConfig, LaplaceTargetOutput, OptimizeConfig, OptimizeTargetOutput,

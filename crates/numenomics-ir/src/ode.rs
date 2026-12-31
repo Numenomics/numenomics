@@ -86,6 +86,56 @@ pub(crate) struct Rk45 {
     pub(crate) jacobian: RhsJacobian,
 }
 
+impl Rk45 {
+    /// Mix all immutable structural content of [`Rk45`] into `h`.
+    pub(crate) fn mix_fingerprint(&self, h: &mut u64) {
+        use crate::program::fnv_mix_u64;
+        let Self {
+            n_states,
+            n_params,
+            active,
+            t0,
+            ts,
+            rel_tol,
+            abs_tol,
+            max_steps,
+            rhs,
+            derivatives,
+            jacobian,
+        } = self;
+        fnv_mix_u64(h, *n_states as u64);
+        fnv_mix_u64(h, *n_params as u64);
+        fnv_mix_u64(h, u64::from(active[0]));
+        fnv_mix_u64(h, u64::from(active[1]));
+        fnv_mix_u64(h, t0.to_bits());
+        fnv_mix_u64(h, ts.len() as u64);
+        for &t in ts {
+            fnv_mix_u64(h, t.to_bits());
+        }
+        fnv_mix_u64(h, rel_tol.to_bits());
+        fnv_mix_u64(h, abs_tol.to_bits());
+        fnv_mix_u64(h, *max_steps as u64);
+        rhs.mix_fingerprint(h);
+        fnv_mix_u64(h, derivatives.len() as u64);
+        for &d in derivatives {
+            fnv_mix_u64(h, u64::from(d));
+        }
+        match jacobian {
+            RhsJacobian::Symbolic(entries) => {
+                fnv_mix_u64(h, 1);
+                fnv_mix_u64(h, entries.len() as u64);
+                for e in entries {
+                    let JacobianEntry { state, arg, at } = *e;
+                    fnv_mix_u64(h, state as u64);
+                    fnv_mix_u64(h, arg as u64);
+                    fnv_mix_u64(h, u64::from(at));
+                }
+            }
+            RhsJacobian::ReverseAd => fnv_mix_u64(h, 2),
+        }
+    }
+}
+
 /// Right-hand side of the coupled system: `n` states, then the sensitivities of each state.
 struct Coupled<'a> {
     ode: &'a Rk45,

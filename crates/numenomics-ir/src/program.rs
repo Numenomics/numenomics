@@ -404,6 +404,54 @@ const MIN_CHAIN: u32 = 16;
 const ANY: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
 
 /// Positions in the value vector read by consecutive elements of a batch.
+/// FNV-1a 64-bit mixing helper for content-based structural fingerprints (zero pointer hashing).
+#[inline]
+pub(crate) fn fnv_mix_u64(h: &mut u64, v: u64) {
+    *h ^= v;
+    *h = h.wrapping_mul(0x0100_0000_01b3);
+}
+
+/// FNV-1a 64-bit byte-slice mixing helper with length + terminator separation.
+#[inline]
+pub(crate) fn fnv_mix_bytes(h: &mut u64, bytes: &[u8]) {
+    fnv_mix_u64(h, bytes.len() as u64);
+    for &b in bytes {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    fnv_mix_u64(h, 0xff);
+}
+
+/// Deterministic FNV-1a 64-bit hasher implementing [`core::hash::Hasher`] for enum discriminants.
+#[derive(Default)]
+struct Fnv64(u64);
+
+impl core::hash::Hasher for Fnv64 {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 {
+            0xcbf2_9ce4_8422_2325_u64
+        } else {
+            self.0
+        };
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+}
+
+/// Mix any [`core::hash::Hash`] enum/value deterministically into `h`.
+#[inline]
+pub(crate) fn fnv_mix_hash<T: core::hash::Hash>(h: &mut u64, value: &T) {
+    let mut hasher = Fnv64(0xcbf2_9ce4_8422_2325_u64);
+    value.hash(&mut hasher);
+    fnv_mix_u64(h, core::hash::Hasher::finish(&hasher));
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Index {
     /// `start, start + 1, ...`.
@@ -415,6 +463,26 @@ pub(crate) enum Index {
 }
 
 impl Index {
+    pub(crate) fn mix_fingerprint(&self, h: &mut u64) {
+        match self {
+            Self::Run(s) => {
+                fnv_mix_u64(h, 1);
+                fnv_mix_u64(h, *s as u64);
+            }
+            Self::Same(i) => {
+                fnv_mix_u64(h, 2);
+                fnv_mix_u64(h, *i as u64);
+            }
+            Self::List(ids) => {
+                fnv_mix_u64(h, 3);
+                fnv_mix_u64(h, ids.len() as u64);
+                for &id in ids {
+                    fnv_mix_u64(h, u64::from(id));
+                }
+            }
+        }
+    }
+
     pub(crate) fn new(ids: &[u32]) -> Self {
         if ids.windows(2).all(|w| w[1] == w[0] + 1) {
             Self::Run(ids.first().map_or(0, |&i| i as usize))
@@ -732,6 +800,99 @@ impl Program {
     /// Scalar operations per evaluation.
     pub(crate) fn operations(&self) -> usize {
         self.batches.iter().map(|b| b.n).sum()
+    }
+
+    /// Mix all immutable structural content of this [`Program`] (ignoring runtime `id`) into `h`.
+    pub(crate) fn mix_fingerprint(&self, h: &mut u64) {
+        let Self {
+            id: _,
+            n_slots,
+            constants,
+            n_vals,
+            n_aux,
+            has_select_batch,
+            batches,
+        } = self;
+        fnv_mix_u64(h, *n_slots as u64);
+        fnv_mix_u64(h, constants.len() as u64);
+        for &c in constants {
+            fnv_mix_u64(h, c.to_bits());
+        }
+        fnv_mix_u64(h, *n_vals as u64);
+        fnv_mix_u64(h, *n_aux as u64);
+        fnv_mix_u64(h, u64::from(*has_select_batch));
+        fnv_mix_u64(h, batches.len() as u64);
+        for batch in batches {
+            let Batch { op, out, n, aux } = batch;
+            fnv_mix_u64(h, *out as u64);
+            fnv_mix_u64(h, *n as u64);
+            fnv_mix_u64(h, *aux as u64);
+            match op {
+                Op::Un(uop, idx) => {
+                    fnv_mix_u64(h, 1);
+                    fnv_mix_hash(h, uop);
+                    idx.mix_fingerprint(h);
+                }
+                Op::Tanh(idx) => {
+                    fnv_mix_u64(h, 2);
+                    idx.mix_fingerprint(h);
+                }
+                Op::Bin(bop, a, b) => {
+                    fnv_mix_u64(h, 3);
+                    fnv_mix_hash(h, bop);
+                    a.mix_fingerprint(h);
+                    b.mix_fingerprint(h);
+                }
+                Op::Steps(steps) => {
+                    fnv_mix_u64(h, 4);
+                    fnv_mix_u64(h, steps.len() as u64);
+                    for s in steps {
+                        let Step { op: sop, a, b } = *s;
+                        fnv_mix_hash(h, &sop);
+                        fnv_mix_u64(h, u64::from(a));
+                        fnv_mix_u64(h, u64::from(b));
+                    }
+                }
+                Op::Map(map, idx) => {
+                    fnv_mix_u64(h, 5);
+                    map.mix_fingerprint(h);
+                    idx.mix_fingerprint(h);
+                }
+                Op::Map2(map, a, b) => {
+                    fnv_mix_u64(h, 6);
+                    map.mix_fingerprint(h);
+                    a.mix_fingerprint(h);
+                    b.mix_fingerprint(h);
+                }
+                Op::CondBranchBatch {
+                    branch,
+                    cols,
+                    n_lanes,
+                } => {
+                    fnv_mix_u64(h, 7);
+                    branch.mix_fingerprint(h);
+                    fnv_mix_u64(h, *n_lanes as u64);
+                    fnv_mix_u64(h, cols.len() as u64);
+                    for col in cols {
+                        col.mix_fingerprint(h);
+                    }
+                }
+                Op::SelectBatch {
+                    cmp,
+                    lhs,
+                    rhs,
+                    then_v,
+                    else_v,
+                } => {
+                    fnv_mix_u64(h, 8);
+                    fnv_mix_u64(h, *cmp as u64);
+                    lhs.mix_fingerprint(h);
+                    rhs.mix_fingerprint(h);
+                    then_v.mix_fingerprint(h);
+                    else_v.mix_fingerprint(h);
+                }
+            }
+        }
     }
 
     /// Recursive summary of conditional branches, fusion, captures, and branch-program ops.

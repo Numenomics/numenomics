@@ -286,6 +286,133 @@ impl CompiledDensity {
         self.program.cond_branch_summary()
     }
 
+    /// Deterministic 64-bit content-only structural fingerprint of this [`CompiledDensity`]
+    /// (zero pointer-address hashing, independent of runtime [`Program`] IDs).
+    ///
+    /// Uses exhaustive destructuring so adding any future semantic field fails compilation
+    /// until accounted for here.
+    #[must_use]
+    pub fn structural_fingerprint(&self) -> u64 {
+        use crate::program::fnv_mix_u64;
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        let Self {
+            dim,
+            transforms,
+            program,
+            linear,
+            gaussians,
+            offset,
+            stats,
+        } = self;
+        fnv_mix_u64(&mut h, *dim as u64);
+        fnv_mix_u64(&mut h, transforms.len() as u64);
+        for &(slot, tr) in transforms {
+            fnv_mix_u64(&mut h, u64::from(slot));
+            match tr {
+                Transform::Lower(lo) => {
+                    fnv_mix_u64(&mut h, 1);
+                    fnv_mix_u64(&mut h, lo.to_bits());
+                }
+                Transform::Upper(hi) => {
+                    fnv_mix_u64(&mut h, 2);
+                    fnv_mix_u64(&mut h, hi.to_bits());
+                }
+                Transform::Bounded { lo, width } => {
+                    fnv_mix_u64(&mut h, 3);
+                    fnv_mix_u64(&mut h, lo.to_bits());
+                    fnv_mix_u64(&mut h, width.to_bits());
+                }
+            }
+        }
+        program.mix_fingerprint(&mut h);
+        let mix_coefs = |h: &mut u64, coefs: &Coefs| match coefs {
+            Coefs::Same(k) => {
+                fnv_mix_u64(h, 1);
+                fnv_mix_u64(h, k.to_bits());
+            }
+            Coefs::Each(ks) => {
+                fnv_mix_u64(h, 2);
+                fnv_mix_u64(h, ks.len() as u64);
+                for &k in ks {
+                    fnv_mix_u64(h, k.to_bits());
+                }
+            }
+        };
+        fnv_mix_u64(&mut h, linear.len() as u64);
+        for lin in linear {
+            let LinearTerms { n, atoms, coefs } = lin;
+            fnv_mix_u64(&mut h, *n as u64);
+            atoms.mix_fingerprint(&mut h);
+            mix_coefs(&mut h, coefs);
+        }
+        fnv_mix_u64(&mut h, gaussians.len() as u64);
+        for g in gaussians {
+            let Gaussian {
+                sigma,
+                log_sigma,
+                n,
+                rss_0,
+                res_0,
+                narrow,
+                wide,
+                dense,
+            } = g;
+            fnv_mix_u64(&mut h, sigma.map_or(u64::MAX, u64::from));
+            fnv_mix_u64(&mut h, log_sigma.map_or(u64::MAX, u64::from));
+            fnv_mix_u64(&mut h, n.to_bits());
+            fnv_mix_u64(&mut h, rss_0.to_bits());
+            fnv_mix_u64(&mut h, res_0.to_bits());
+            fnv_mix_u64(&mut h, narrow.len() as u64);
+            for cr in narrow {
+                let ColumnRows { c, columns } = cr;
+                fnv_mix_u64(&mut h, c.len() as u64);
+                for &v in c {
+                    fnv_mix_u64(&mut h, v.to_bits());
+                }
+                fnv_mix_u64(&mut h, columns.len() as u64);
+                for (idx, coefs) in columns {
+                    idx.mix_fingerprint(&mut h);
+                    mix_coefs(&mut h, coefs);
+                }
+            }
+            fnv_mix_u64(&mut h, wide.len() as u64);
+            for wr in wide {
+                let WideRow { c, atoms, coefs } = wr;
+                fnv_mix_u64(&mut h, c.to_bits());
+                atoms.mix_fingerprint(&mut h);
+                fnv_mix_u64(&mut h, coefs.len() as u64);
+                for &k in coefs {
+                    fnv_mix_u64(&mut h, k.to_bits());
+                }
+            }
+            fnv_mix_u64(&mut h, dense.len() as u64);
+            for dr in dense {
+                let DenseRows { atoms, r, q } = dr;
+                atoms.mix_fingerprint(&mut h);
+                fnv_mix_u64(&mut h, r.len() as u64);
+                for &v in r {
+                    fnv_mix_u64(&mut h, v.to_bits());
+                }
+                fnv_mix_u64(&mut h, q.len() as u64);
+                for &v in q {
+                    fnv_mix_u64(&mut h, v.to_bits());
+                }
+            }
+        }
+        fnv_mix_u64(&mut h, offset.to_bits());
+        let CompiledDensityStats {
+            factors,
+            operations,
+            gaussian_rows,
+            reduced_rows,
+        } = *stats;
+        fnv_mix_u64(&mut h, factors as u64);
+        fnv_mix_u64(&mut h, operations as u64);
+        fnv_mix_u64(&mut h, gaussian_rows as u64);
+        fnv_mix_u64(&mut h, reduced_rows as u64);
+        h
+    }
+
     /// Log-density at `theta`; `-inf` outside the support or where it is not finite.
     ///
     /// # Panics
@@ -1205,6 +1332,15 @@ impl DensityBuilder {
                     let ll = self.un(UnOp::Ln, a[0]);
                     self.term(ll, kf);
                 }
+            }
+            FactorKind::PoissonLog { k } => {
+                let kf = *k as f64;
+                self.offset -= special::lgamma(kf + 1.0);
+                if *k > 0 {
+                    self.term(a[0], kf);
+                }
+                let lam = self.un(UnOp::Exp, a[0]);
+                self.term(lam, -1.0);
             }
             FactorKind::BernoulliLogit { y } => self.binomial_logit(a[0], f64::from(*y), 1.0),
             FactorKind::BinomialLogit { y, n } => {

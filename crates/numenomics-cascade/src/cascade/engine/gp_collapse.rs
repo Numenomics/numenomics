@@ -907,6 +907,21 @@ impl<T: Target + ?Sized> Target for GpCollapsedTarget<'_, T> {
     }
 }
 
+/// Returns `true` iff `mg` is already collapsed (contains a `GaussianMarginal` factor) or
+/// carries a conjugate Gaussian [`UncollapsedGpSpec`] owned by [`GpCollapsedTarget`].
+///
+/// Used by fail-closed structural detection for `ESS + ASIS` (`whitebox::select_ess_asis_gp`)
+/// so `ESS + ASIS` never hijacks a Gaussian GP already handled by exact marginal collapse.
+#[must_use]
+pub fn is_gp_collapsed_model(mg: &numenomics_ir::ModelGraph) -> bool {
+    mg.uncollapsed_gp.is_some()
+        || mg
+            .graph
+            .factors()
+            .iter()
+            .any(|f| matches!(f.kind, numenomics_ir::FactorKind::GaussianMarginal(_)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
