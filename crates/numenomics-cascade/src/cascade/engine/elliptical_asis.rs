@@ -38,7 +38,7 @@ use core::cell::RefCell;
 use core::f64::consts::PI;
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use numenomics_core::plan::OutputRequest;
 use numenomics_core::rng::{PhaseDomain, Philox4x32, Substream};
@@ -76,13 +76,25 @@ pub const ESS_ASIS_MAX_PHI_DIM: usize = 8;
 /// Minimum healthy Vihola RAM acceptance rate (`max(acc_c, acc_nc)`) during warmup.
 pub const ESS_ASIS_MIN_WARMUP_RAM_ACCEPT: f64 = 0.02;
 
-/// Number of `inner.log_density` calls spent by [`EssAsisSpecModel::certify_against_inner`].
-pub const ESS_ASIS_CERT_PROBE_EVALS: u64 = 4;
+/// Number of `inner.log_density` calls spent by [`EssAsisSpecModel::certify_against_inner`]
+/// (4 small + 2 medium `~2.0` + 2 wide `~8.0` multi-scale probes).
+pub const ESS_ASIS_CERT_PROBE_EVALS: u64 = 8;
 
-/// Maximum number of draws per chain audited against the exact outer `Target` after
-/// `ESS + ASIS` sampling before releasing draws (including the draw with largest `||f||_inf`
-/// to catch tail-potential discrepancies outside local probe support).
-pub const ESS_ASIS_POST_AUDIT_PER_CHAIN: usize = 4;
+/// Number of evenly-spread draws per chain audited alongside per-coordinate min/max extrema
+/// in [`EssAsisSpecModel::audit_chains_against_inner`].
+pub const ESS_ASIS_POST_AUDIT_SPREAD_PER_CHAIN: usize = 8;
+
+/// Upper bound on post-sampling oracle audit evaluations per chain: at most
+/// `min(n_draws, 2 * total_dim + ESS_ASIS_POST_AUDIT_SPREAD_PER_CHAIN)` (covering both
+/// `argmin` and `argmax` of every coordinate in `phi_coords` and `latent_coords` plus 8
+/// evenly-spread draws).
+#[must_use]
+pub const fn ess_asis_max_audit_evals_per_chain(total_dim: usize, n_draws: usize) -> usize {
+    let cap = 2usize
+        .saturating_mul(total_dim)
+        .saturating_add(ESS_ASIS_POST_AUDIT_SPREAD_PER_CHAIN);
+    if n_draws < cap { n_draws } else { cap }
+}
 
 /// Strict relative tolerance for runtime joint-density certification against the outer `Target`.
 const CERT_REL_TOL: f64 = 1e-9;
@@ -2162,14 +2174,16 @@ impl<'a, T: Target + ?Sized> EssAsisSpecModel<'a, T> {
         lp_phi + lp_f + ell
     }
 
-    /// Fail-closed 4-probe runtime joint-density parity check against `self.inner`
+    /// Fail-closed multi-scale runtime joint-density parity check against `self.inner`
     /// (defense-in-depth atop compiler-verified structural provenance):
     ///
-    /// Evaluates 4 deterministic spread points `(phi_0, f_0)`, `(phi_0, f_1)`, `(phi_1, f_2)`,
-    /// `(phi_1, f_3)` varying both `φ` and `f` independently, verifying that centered density
-    /// differences `(spec(x_k) - spec(x_0)) - (oracle(x_k) - oracle(x_0))` agree within an
-    /// **offset-independent** tolerance (`1e-9 * max(1, |d_spec|, |d_oracle|)`) so an arbitrary
-    /// additive constant on `oracle` (e.g. `+1e12`) can never widen the tolerance.
+    /// Evaluates 8 deterministic multi-scale points (4 small `|f| <= 0.45`, 2 medium `|f| ~ 2.0`,
+    /// 2 wide `|f| ~ 8.0`) varying both `φ` and `f`, verifying that centered density differences
+    /// `(spec(x_k) - spec(x_0)) - (oracle(x_k) - oracle(x_0))` agree within an
+    /// **offset-independent** tolerance (`1e-9 * max(1, |d_spec|, |d_oracle|)`) so neither a
+    /// huge constant offset (e.g. `+1e12`) nor a local-box tail perturbation outside `|f| <= 0.5`
+    /// can bypass certification. Medium/wide probes skip cleanly only if BOTH `inner` and `spec`
+    /// overflow to non-finite (e.g. `exp`-link Poisson), rejecting any finiteness mismatch.
     pub fn certify_against_inner(&self) -> (bool, u64) {
         let (ok, evals, _anchor) = self.certify_against_inner_with_anchor();
         (ok, evals)
@@ -2191,62 +2205,120 @@ impl<'a, T: Target + ?Sized> EssAsisSpecModel<'a, T> {
                 .map(|j| base_phi[j] - 0.14 * (((j % 7) as f64) - 3.0) - 0.07)
                 .collect::<Vec<_>>(),
         ];
-        let f_probes = [
-            (0..n)
-                .map(|i| 0.35 * ((i as f64) * 1.13 + 0.37).sin() + 0.11)
-                .collect::<Vec<_>>(),
-            (0..n)
-                .map(|i| -0.41 * ((i as f64) * 0.89 + 1.11).cos() - 0.09)
-                .collect::<Vec<_>>(),
-            (0..n)
-                .map(|i| 0.29 * ((i as f64) * 0.73 - 0.51).cos() + 0.07)
-                .collect::<Vec<_>>(),
-            (0..n)
-                .map(|i| -0.33 * ((i as f64) * 1.27 + 0.19).sin() - 0.13)
-                .collect::<Vec<_>>(),
+        // Probes 0..4: small (`|f| <= 0.45`, required finite).
+        // Probes 4..6: medium (`|f| ~ 2.0`, both signs on `f[0]`).
+        // Probes 6..8: wide (`|f| ~ 8.0`, both signs on `f[0]`).
+        let f_probes: [(Vec<f64>, usize, bool); 8] = [
+            (
+                (0..n)
+                    .map(|i| 0.35 * ((i as f64) * 1.13 + 0.37).sin() + 0.11)
+                    .collect(),
+                0,
+                true,
+            ),
+            (
+                (0..n)
+                    .map(|i| -0.41 * ((i as f64) * 0.89 + 1.11).cos() - 0.09)
+                    .collect(),
+                0,
+                true,
+            ),
+            (
+                (0..n)
+                    .map(|i| 0.29 * ((i as f64) * 0.73 - 0.51).cos() + 0.07)
+                    .collect(),
+                1,
+                true,
+            ),
+            (
+                (0..n)
+                    .map(|i| -0.33 * ((i as f64) * 1.27 + 0.19).sin() - 0.13)
+                    .collect(),
+                1,
+                true,
+            ),
+            (
+                (0..n)
+                    .map(|i| 2.0 * ((i as f64) * 0.97 + 0.21).cos() + 0.15)
+                    .collect(),
+                0,
+                false,
+            ),
+            (
+                (0..n)
+                    .map(|i| -2.1 * ((i as f64) * 1.19 + 0.11).cos() - 0.15)
+                    .collect(),
+                1,
+                false,
+            ),
+            (
+                (0..n)
+                    .map(|i| 8.0 * ((i as f64) * 0.83 + 0.13).cos())
+                    .collect(),
+                0,
+                false,
+            ),
+            (
+                (0..n)
+                    .map(|i| -8.0 * ((i as f64) * 1.07 + 0.19).cos())
+                    .collect(),
+                1,
+                false,
+            ),
         ];
 
         let mut x = vec![0.0_f64; self.total_dim];
-        let mut lp_inners = [0.0_f64; 4];
-        let mut lp_models = [0.0_f64; 4];
+        let mut anchor: Option<(f64, f64)> = None;
         let mut evals = 0_u64;
 
-        for k in 0..4 {
-            let phi = &phi_probes[k / 2];
-            let f = &f_probes[k];
+        for (f, phi_idx, required_finite) in &f_probes {
+            let phi = &phi_probes[*phi_idx];
             self.to_reported_params(phi, f, &mut x);
             let lp_inner = self.inner.log_density(&x);
             evals += 1;
             let lp_model = self.eval_model_joint(phi, f);
-            if !lp_inner.is_finite() || !lp_model.is_finite() {
-                return (false, evals, None);
+            match (lp_inner.is_finite(), lp_model.is_finite()) {
+                (false, false) => {
+                    if *required_finite {
+                        return (false, evals, None);
+                    }
+                    continue;
+                }
+                (true, false) | (false, true) => {
+                    return (false, evals, None);
+                }
+                (true, true) => {}
             }
-            lp_inners[k] = lp_inner;
-            lp_models[k] = lp_model;
-        }
-
-        for k in 1..4 {
-            let d_spec = lp_models[k] - lp_models[0];
-            let d_oracle = lp_inners[k] - lp_inners[0];
-            let diff_err = (d_spec - d_oracle).abs();
-            let scale = 1.0_f64.max(d_spec.abs()).max(d_oracle.abs());
-            if !d_spec.is_finite()
-                || !d_oracle.is_finite()
-                || !diff_err.is_finite()
-                || diff_err > CERT_REL_TOL * scale
-            {
-                return (false, evals, None);
+            if let Some((in0, mod0)) = anchor {
+                let d_spec = lp_model - mod0;
+                let d_oracle = lp_inner - in0;
+                let diff_err = (d_spec - d_oracle).abs();
+                let scale = 1.0_f64.max(d_spec.abs()).max(d_oracle.abs());
+                if !d_spec.is_finite()
+                    || !d_oracle.is_finite()
+                    || !diff_err.is_finite()
+                    || diff_err > CERT_REL_TOL * scale
+                {
+                    return (false, evals, None);
+                }
+            } else {
+                anchor = Some((lp_inner, lp_model));
             }
         }
-        (true, evals, Some((lp_inners[0], lp_models[0])))
+        match anchor {
+            Some(a) => (true, evals, Some(a)),
+            None => (false, evals, None),
+        }
     }
 
     /// Post-sampling oracle audit on released `ESS + ASIS` draws (mirrors
-    /// `CompiledTarget::audit`): verifies up to [`ESS_ASIS_POST_AUDIT_PER_CHAIN`] draws per
-    /// chain (including the draw with largest `||f||_inf` in each chain to catch tail
-    /// potentials outside local probe support) against `self.inner.log_density` using the
-    /// same offset-independent centered tolerance anchored at `(lp_inner_0, lp_model_0)`.
+    /// `CompiledTarget::audit`): for every chain, audits the deduplicated union of:
+    /// - BOTH `argmin_t draw[j]` and `argmax_t draw[j]` for EVERY coordinate `j` in
+    ///   `latent_coords` AND `phi_coords` (guaranteeing any per-coordinate tail excursion on
+    ///   any coordinate reached by any draw in the chain is audited), AND
+    /// - [`ESS_ASIS_POST_AUDIT_SPREAD_PER_CHAIN`] (`8`) evenly-spread draws across the chain.
     ///
+    /// Uses the same offset-independent centered tolerance anchored at `(lp_inner_0, lp_model_0)`.
     /// Returns `(true, evals)` iff every audited draw is finite and matches `self.inner`.
     pub fn audit_chains_against_inner(
         &self,
@@ -2265,38 +2337,44 @@ impl<'a, T: Target + ?Sized> EssAsisSpecModel<'a, T> {
                 return (false, evals);
             }
             let len = ch.len();
-            // Pick evenly spaced draws plus the extreme-tail draw (max `||f||_inf`).
-            let mut max_f_idx = 0_usize;
-            let mut max_f_inf = -1.0_f64;
-            for (t, draw) in ch.iter().enumerate() {
+            if ch[0].len() != self.total_dim || !simd::all_finite(&ch[0]) {
+                return (false, evals);
+            }
+            let mut min_idx = vec![0_usize; self.total_dim];
+            let mut max_idx = vec![0_usize; self.total_dim];
+            let mut min_val = ch[0].clone();
+            let mut max_val = ch[0].clone();
+            for (t, draw) in ch.iter().enumerate().skip(1) {
                 if draw.len() != self.total_dim || !simd::all_finite(draw) {
                     return (false, evals);
                 }
-                let f_inf = self
-                    .spec
-                    .latent_coords()
-                    .iter()
-                    .map(|&idx| draw[idx].abs())
-                    .fold(0.0_f64, f64::max);
-                if f_inf > max_f_inf {
-                    max_f_inf = f_inf;
-                    max_f_idx = t;
+                for j in 0..self.total_dim {
+                    let v = draw[j];
+                    if v < min_val[j] {
+                        min_val[j] = v;
+                        min_idx[j] = t;
+                    }
+                    if v > max_val[j] {
+                        max_val[j] = v;
+                        max_idx[j] = t;
+                    }
                 }
             }
-            let mut indices = Vec::with_capacity(ESS_ASIS_POST_AUDIT_PER_CHAIN);
-            indices.push(max_f_idx);
-            let n_spread = ESS_ASIS_POST_AUDIT_PER_CHAIN.saturating_sub(1);
+
+            let mut indices = BTreeSet::new();
+            for j in 0..self.total_dim {
+                indices.insert(min_idx[j]);
+                indices.insert(max_idx[j]);
+            }
+            let n_spread = ESS_ASIS_POST_AUDIT_SPREAD_PER_CHAIN;
             for k in 0..n_spread {
                 let idx = if n_spread <= 1 || len <= 1 {
                     0
                 } else {
                     (k * (len - 1)) / (n_spread - 1)
                 };
-                if !indices.contains(&idx) {
-                    indices.push(idx);
-                }
+                indices.insert(idx);
             }
-            indices.truncate(ESS_ASIS_POST_AUDIT_PER_CHAIN);
 
             for idx in indices {
                 let draw = &ch[idx];

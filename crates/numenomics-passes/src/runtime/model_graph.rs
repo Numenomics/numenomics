@@ -10,28 +10,30 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::LN_2;
+use std::sync::Arc;
 
 use numenomics_core::dense::{matrix_inverse_row_major, qr_thin_row_major};
+use numenomics_core::special::lgamma;
 use numenomics_ir::density_builder::BranchCmp;
 use numenomics_ir::graph::{
     BinOp, Expr, FactorGraph, FactorKind as IrFactorKind, LinearGaussianSpec, LocalTape, NoiseKind,
-    OffsetKind, OpaqueLeafSpec, TNode, UnOp,
+    OffsetKind, OpaqueDensity, OpaqueLeafSpec, TNode, UnOp,
 };
 use numenomics_ir::schema::VarType;
 use numenomics_ir::sparse_gaussian::{fit_sv_laplace_obs_quadratic, is_graph_connected};
 use numenomics_ir::{
     AffinePeel, Bym2GuardedTransportSpec, Bym2LikelihoodSpec, CompiledDensity, CompiledScalarExpr,
-    EssAsisGpSpec, EssAsisKernelSpec, EssAsisLikelihoodSpec, EssAsisPriorParam, ModelGraph,
-    SvLatentParam, SvTridiagTransportSpec, TapeScratch,
+    DensityScratch, EssAsisGpSpec, EssAsisKernelSpec, EssAsisLikelihoodSpec, EssAsisPriorParam,
+    ModelGraph, SvLatentParam, SvTridiagTransportSpec, TapeScratch,
 };
 use numenomics_model::{
     Atom, BijectorKind, Density, DensityKernel, DimId, DistFamily, DistModifier, Dtype, ExprId,
-    ExprKind, Factor, FactorKind, FactorRole, GpKernel, LinOp, Literal, MATRIX_INVERSE_KERNEL,
-    MapOp, Model, QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL, ScanOutput,
-    Support, VEC_LIKE_KERNEL, VarDecl, VarId,
+    ExprKind, Factor, FactorId, FactorKind, FactorRole, GpKernel, LinOp, Literal,
+    MATRIX_INVERSE_KERNEL, MapOp, Model, QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp,
+    SCATTER_KERNEL, ScanOutput, Support, VEC_LIKE_KERNEL, VarDecl, VarId,
 };
 
-use crate::lower_density::lower_post_constrained_peeled;
+use crate::lower_density::{lower_post_constrained, lower_post_constrained_peeled};
 use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use crate::runtime::BoundData;
 
@@ -145,6 +147,9 @@ pub(crate) fn build_native_model_graph(
 
     let mut fg = FactorGraph::new();
     let mut ctx = FgLowerCtx {
+        plan: Some(plan),
+        data: Some(data),
+        expected_dim,
         density,
         model: &plan.model,
         dim_sizes: &dim_sizes,
@@ -656,7 +661,72 @@ fn expr_references_var(
     false
 }
 
+/// Exact `OpaqueDensity` evaluator for `PoissonLog(y | eta) = y * eta - exp(eta) - lgamma(y + 1)`.
+#[derive(Debug)]
+struct PoissonLogOpaque {
+    y: f64,
+    neg_lgamma_yp1: f64,
+}
+
+impl OpaqueDensity for PoissonLogOpaque {
+    fn log_density(&self, x: &[f64]) -> f64 {
+        let Some(&eta) = x.first() else {
+            return f64::NEG_INFINITY;
+        };
+        if !eta.is_finite() || eta > 500.0 {
+            return f64::NEG_INFINITY;
+        }
+        let lp = self.y * eta - eta.exp() + self.neg_lgamma_yp1;
+        if lp.is_finite() {
+            lp
+        } else {
+            f64::NEG_INFINITY
+        }
+    }
+}
+
+/// Independent `OpaqueDensity` evaluator for a single `Density<Constrained>` factor (such as
+/// `MvNormal` or `MvNormalChol`) lowered directly by `lower_post_constrained`.
+///
+/// Evaluates `log p_factor(u) = log p_{factor + jac}(u) - log p_{jac}(u)` so all block
+/// bijector Jacobians cancel identically and `numenomics-ir` can verify semantic parity of
+/// `EssAsisGpSpec` directly against the independently compiled AST factor.
+#[derive(Debug)]
+struct CompiledFactorOpaque {
+    with_factor: CompiledDensity,
+    jac_only: CompiledDensity,
+    arg_to_slot: Vec<usize>,
+    full_dim: usize,
+}
+
+impl OpaqueDensity for CompiledFactorOpaque {
+    fn log_density(&self, x: &[f64]) -> f64 {
+        if x.len() != self.arg_to_slot.len() {
+            return f64::NEG_INFINITY;
+        }
+        let mut u = vec![0.0_f64; self.full_dim];
+        for (&slot, &val) in self.arg_to_slot.iter().zip(x.iter()) {
+            if !val.is_finite() || slot >= self.full_dim {
+                return f64::NEG_INFINITY;
+            }
+            u[slot] = val;
+        }
+        let mut sc = DensityScratch::default();
+        let lp_with = self.with_factor.log_density(&u, &mut sc);
+        let lp_jac = self.jac_only.log_density(&u, &mut sc);
+        let lp = lp_with - lp_jac;
+        if lp.is_finite() {
+            lp
+        } else {
+            f64::NEG_INFINITY
+        }
+    }
+}
+
 struct FgLowerCtx<'a> {
+    plan: Option<&'a CompiledPlan>,
+    data: Option<&'a BoundData>,
+    expected_dim: usize,
     density: &'a Density<numenomics_model::Constrained>,
     model: &'a Model,
     dim_sizes: &'a BTreeMap<DimId, usize>,
@@ -1932,7 +2002,7 @@ impl FgLowerCtx<'_> {
                     value,
                     args,
                     ..
-                } => self.lower_dist_factor(*family, *value, args, f.modifier.as_ref())?,
+                } => self.lower_dist_factor(f.id, *family, *value, args, f.modifier.as_ref())?,
                 FactorKind::Potential { expr, .. } => {
                     self.lower_potential_expr(*expr)?;
                 }
@@ -2532,6 +2602,7 @@ impl FgLowerCtx<'_> {
     #[allow(clippy::too_many_lines)]
     fn lower_dist_factor(
         &mut self,
+        factor_id: FactorId,
         family: DistFamily,
         value_expr: ExprId,
         arg_exprs: &[ExprId],
@@ -2934,6 +3005,142 @@ impl FgLowerCtx<'_> {
                         }
                     }
                 }
+                Ok(())
+            }
+            DistFamily::PoissonLog if args_t.len() == 1 => {
+                let all = [val_t, args_t.remove(0)];
+                let (dims, shape) = broadcast_shape(&all)?;
+                let total: usize = shape
+                    .iter()
+                    .product::<usize>()
+                    .max(usize::from(shape.is_empty()));
+                for flat in 0..total {
+                    let y = index_broadcast(&all[0], &dims, &shape, flat)?;
+                    let eta = index_broadcast(&all[1], &dims, &shape, flat)?;
+                    if let (Some(yv), FgVal::Pure(ee)) = (y.as_const(), &eta)
+                        && yv.is_finite()
+                        && yv >= 0.0
+                        && yv.fract() == 0.0
+                    {
+                        let label = self.next_label("poisson_log");
+                        let handle: Arc<dyn OpaqueDensity> = Arc::new(PoissonLogOpaque {
+                            y: yv,
+                            neg_lgamma_yp1: -lgamma(yv + 1.0),
+                        });
+                        self.fg
+                            .add_factor(
+                                label,
+                                IrFactorKind::OpaqueLeaf(OpaqueLeafSpec {
+                                    name: "poisson_log".to_owned(),
+                                    handle: Some(handle),
+                                }),
+                                std::slice::from_ref(ee),
+                            )
+                            .map_err(|e| format!("add PoissonLog factor: {e}"))?;
+                    } else {
+                        let mut deps = BTreeSet::new();
+                        y.collect_slots(&mut deps);
+                        eta.collect_slots(&mut deps);
+                        self.emit_opaque_deps("poisson_log", &deps)?;
+                    }
+                }
+                Ok(())
+            }
+            DistFamily::BinomialLogit if args_t.len() == 2 => {
+                let all = [val_t, args_t.remove(0), args_t.remove(0)];
+                let (dims, shape) = broadcast_shape(&all)?;
+                let total: usize = shape
+                    .iter()
+                    .product::<usize>()
+                    .max(usize::from(shape.is_empty()));
+                for flat in 0..total {
+                    let y = index_broadcast(&all[0], &dims, &shape, flat)?;
+                    let n = index_broadcast(&all[1], &dims, &shape, flat)?;
+                    let eta = index_broadcast(&all[2], &dims, &shape, flat)?;
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    if let (Some(yv), Some(nv), FgVal::Pure(ee)) =
+                        (y.as_const(), n.as_const(), &eta)
+                        && yv.is_finite()
+                        && nv.is_finite()
+                        && yv >= 0.0
+                        && nv >= 0.0
+                        && yv <= nv
+                        && yv.fract() == 0.0
+                        && nv.fract() == 0.0
+                    {
+                        let label = self.next_label("binomial_logit");
+                        self.fg
+                            .add_factor(
+                                label,
+                                IrFactorKind::BinomialLogit {
+                                    y: yv as u64,
+                                    n: nv as u64,
+                                },
+                                std::slice::from_ref(ee),
+                            )
+                            .map_err(|e| format!("add BinomialLogit factor: {e}"))?;
+                    } else {
+                        let mut deps = BTreeSet::new();
+                        y.collect_slots(&mut deps);
+                        n.collect_slots(&mut deps);
+                        eta.collect_slots(&mut deps);
+                        self.emit_opaque_deps("binomial_logit", &deps)?;
+                    }
+                }
+                Ok(())
+            }
+            DistFamily::MvNormal | DistFamily::MvNormalChol => {
+                let mut deps = BTreeSet::new();
+                for v in &val_t.data {
+                    v.collect_slots(&mut deps);
+                }
+                for t in &args_t {
+                    for v in &t.data {
+                        v.collect_slots(&mut deps);
+                    }
+                }
+                if deps.is_empty() {
+                    return Ok(());
+                }
+                let arg_to_slot: Vec<usize> = deps.iter().copied().collect();
+                let args: Vec<Expr> = arg_to_slot.iter().map(|&s| Expr::slot(s)).collect();
+                let all_ids: BTreeSet<FactorId> =
+                    self.density.factors.iter().map(|f| f.id).collect();
+                let mut all_except = all_ids.clone();
+                all_except.remove(&factor_id);
+                let handle: Option<Arc<dyn OpaqueDensity>> =
+                    if let (Some(plan), Some(data)) = (self.plan, self.data) {
+                        match (
+                            lower_post_constrained(plan, data, &all_except),
+                            lower_post_constrained(plan, data, &all_ids),
+                        ) {
+                            (Ok(with_f), Ok(jac_only))
+                                if with_f.compiled.dim() == self.expected_dim
+                                    && jac_only.compiled.dim() == self.expected_dim =>
+                            {
+                                Some(Arc::new(CompiledFactorOpaque {
+                                    with_factor: with_f.compiled,
+                                    jac_only: jac_only.compiled,
+                                    arg_to_slot,
+                                    full_dim: self.expected_dim,
+                                }))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                let label = self.next_label("opaque");
+                self.fg
+                    .add_factor(
+                        label,
+                        IrFactorKind::OpaqueLeaf(OpaqueLeafSpec {
+                            name: family.as_str().to_owned(),
+                            handle,
+                        }),
+                        &args,
+                    )
+                    .map_err(|e| format!("opaque factor `{}`: {e}", family.as_str()))?;
                 Ok(())
             }
             _ => {
@@ -6984,6 +7191,9 @@ mod tests {
 
         let mut fg = FactorGraph::new();
         let mut ctx = FgLowerCtx {
+            plan: None,
+            data: None,
+            expected_dim: 0,
             density: &density,
             model: &model,
             dim_sizes: &dim_sizes,

@@ -22,10 +22,12 @@
     clippy::too_many_lines
 )]
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use numenomics_cascade::cascade::engine::elliptical_asis::{
-    ESS_ASIS_MIN_LATENT_DIM, ESS_ASIS_SHARPNESS_THRESHOLD, EssAsisSpecModel, trsv_lower_in_place,
+    ESS_ASIS_CERT_PROBE_EVALS, ESS_ASIS_MIN_LATENT_DIM, ESS_ASIS_SHARPNESS_THRESHOLD,
+    EssAsisSpecModel, trsv_lower_in_place,
 };
 use numenomics_cascade::cascade::engine::whitebox::select_ess_asis_gp;
 use numenomics_cascade::{
@@ -35,13 +37,13 @@ use numenomics_cascade::{
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::special::{HALF_LN_2PI, lgamma};
 use numenomics_diag::DiagnosticWorkspace;
-use numenomics_ir::graph::{Expr, FactorGraph, FactorKind, OpaqueLeafSpec};
+use numenomics_ir::graph::{Expr, FactorGraph, FactorKind, OpaqueDensity, OpaqueLeafSpec};
 use numenomics_ir::linalg::cholesky_f64;
 use numenomics_ir::model_graph::UncollapsedGpSpec;
-use numenomics_ir::schema::VarType;
+use numenomics_ir::schema::{SupportConstraint, VarType};
 use numenomics_ir::{
-    CompiledScalarExpr, EssAsisGpSpec, EssAsisKernelSpec, EssAsisLikelihoodSpec, EssAsisPriorParam,
-    EssAsisProvenance, ModelGraph,
+    AffinePeel, CompiledScalarExpr, EssAsisGpSpec, EssAsisKernelSpec, EssAsisLikelihoodSpec,
+    EssAsisPriorParam, EssAsisProvenance, ModelGraph,
 };
 
 const LN_2: f64 = core::f64::consts::LN_2;
@@ -49,6 +51,110 @@ const LN_2: f64 = core::f64::consts::LN_2;
 // -----------------------------------------------------------------------------
 // Helper: Exact Target + ModelGraph for `v09_synthetic_lgcp`-style Poisson Matérn-3/2 GP
 // -----------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct Matern32PriorOpaque {
+    n: usize,
+    dist: Vec<f64>,
+    jitter: f64,
+    mean_val: f64,
+}
+
+impl OpaqueDensity for Matern32PriorOpaque {
+    fn log_density(&self, x: &[f64]) -> f64 {
+        let log_a = x[0];
+        let log_l = x[1];
+        if !log_a.is_finite() || !log_l.is_finite() || log_a.abs() > 20.0 || log_l.abs() > 20.0 {
+            return f64::NEG_INFINITY;
+        }
+        let a2 = (2.0 * log_a).exp();
+        let s3 = 3.0_f64.sqrt() * (-log_l).exp();
+        let n = self.n;
+        let mut cov = vec![0.0_f64; n * n];
+        for i in 0..n {
+            cov[i * n + i] = a2 + self.jitter;
+            for j in 0..i {
+                let s = self.dist[i * n + j] * s3;
+                let v = a2 * (1.0 + s) * (-s).exp();
+                cov[i * n + j] = v;
+                cov[j * n + i] = v;
+            }
+        }
+        if cholesky_f64(&mut cov, n).is_err() {
+            return f64::NEG_INFINITY;
+        }
+        let mut work = vec![0.0_f64; n];
+        for i in 0..n {
+            work[i] = x[2 + i] - self.mean_val;
+        }
+        if !trsv_lower_in_place(&cov, n, &mut work) {
+            return f64::NEG_INFINITY;
+        }
+        let quad: f64 = work.iter().map(|v| v * v).sum();
+        let log_det_l: f64 = (0..n).map(|i| cov[i * n + i].ln()).sum();
+        -0.5 * quad - log_det_l - (n as f64) * HALF_LN_2PI
+    }
+}
+
+#[derive(Debug)]
+struct PoissonLogSiteOpaque {
+    y: f64,
+    neg_lgamma_yp1: f64,
+}
+
+impl OpaqueDensity for PoissonLogSiteOpaque {
+    fn log_density(&self, x: &[f64]) -> f64 {
+        let eta = x[0];
+        if !eta.is_finite() || eta > 500.0 {
+            return f64::NEG_INFINITY;
+        }
+        let lp = self.y * eta - eta.exp() + self.neg_lgamma_yp1;
+        if lp.is_finite() {
+            lp
+        } else {
+            f64::NEG_INFINITY
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RbfPriorOpaque {
+    n: usize,
+    sq_dist: Vec<f64>,
+    jitter: f64,
+}
+
+impl OpaqueDensity for RbfPriorOpaque {
+    fn log_density(&self, x: &[f64]) -> f64 {
+        let log_a = x[0];
+        let log_l = x[1];
+        if !log_a.is_finite() || !log_l.is_finite() || log_a.abs() > 15.0 || log_l.abs() > 15.0 {
+            return f64::NEG_INFINITY;
+        }
+        let a2 = (2.0 * log_a).exp();
+        let inv_2l2 = 0.5 * (-2.0 * log_l).exp();
+        let n = self.n;
+        let mut cov = vec![0.0_f64; n * n];
+        for i in 0..n {
+            cov[i * n + i] = a2 + self.jitter;
+            for j in 0..i {
+                let v = a2 * (-self.sq_dist[i * n + j] * inv_2l2).exp();
+                cov[i * n + j] = v;
+                cov[j * n + i] = v;
+            }
+        }
+        if cholesky_f64(&mut cov, n).is_err() {
+            return f64::NEG_INFINITY;
+        }
+        let mut work: Vec<f64> = x[2..2 + n].to_vec();
+        if !trsv_lower_in_place(&cov, n, &mut work) {
+            return f64::NEG_INFINITY;
+        }
+        let quad: f64 = work.iter().map(|v| v * v).sum();
+        let log_det_l: f64 = (0..n).map(|i| cov[i * n + i].ln()).sum();
+        -0.5 * quad - log_det_l - (n as f64) * HALF_LN_2PI
+    }
+}
 
 struct PoissonMatern32Target {
     n: usize,
@@ -126,25 +232,35 @@ impl PoissonMatern32Target {
             )
             .expect("full ell prior");
         let mv_args: Vec<Expr> = (0..dim).map(Expr::slot).collect();
+        let mv_handle: Arc<dyn OpaqueDensity> = Arc::new(Matern32PriorOpaque {
+            n: self.n,
+            dist: self.dist.clone(),
+            jitter: self.jitter,
+            mean_val: self.mean_log_intensity,
+        });
         full_fg
             .add_factor(
                 "gp_prior",
                 FactorKind::OpaqueLeaf(OpaqueLeafSpec {
                     name: "mv_normal".to_owned(),
-                    handle: None,
+                    handle: Some(mv_handle),
                 }),
                 &mv_args,
             )
             .expect("gp prior");
         for i in 0..self.n {
+            let lik_handle: Arc<dyn OpaqueDensity> = Arc::new(PoissonLogSiteOpaque {
+                y: self.counts[i],
+                neg_lgamma_yp1: -lgamma(self.counts[i] + 1.0),
+            });
             full_fg
                 .add_factor(
                     format!("lik_{i}"),
                     FactorKind::OpaqueLeaf(OpaqueLeafSpec {
                         name: "poisson_log".to_owned(),
-                        handle: None,
+                        handle: Some(lik_handle),
                     }),
-                    &[Expr::slot(2 + i)],
+                    &[Expr::c(self.log_offset[i]) + Expr::slot(2 + i)],
                 )
                 .expect("poisson lik");
         }
@@ -398,12 +514,17 @@ impl FriendsGpFunnelTarget {
             )
             .expect("full sigma");
         let mv_args: Vec<Expr> = [0, 1].into_iter().chain(3..dim).map(Expr::slot).collect();
+        let mv_handle: Arc<dyn OpaqueDensity> = Arc::new(RbfPriorOpaque {
+            n: self.n,
+            sq_dist: self.sq_dist.clone(),
+            jitter: self.jitter,
+        });
         full_fg
             .add_factor(
                 "gp_prior",
                 FactorKind::OpaqueLeaf(OpaqueLeafSpec {
                     name: "mv_normal".to_owned(),
-                    handle: None,
+                    handle: Some(mv_handle),
                 }),
                 &mv_args,
             )
@@ -834,7 +955,8 @@ fn structural_detection_excludes_collapsed_missing_modified_and_small_dim_models
         }
     );
 
-    // 6. Post-peel spec when affine peel is unavailable.
+    // 6. Peeled ModelGraph (`requires_affine_peel` or `affine_peel.is_some()`) is strictly
+    //    rejected by `verify_and_attach_ess_asis_gp` and invalidates `has_verified_ess_asis_gp()`.
     let mut peel_mg = base_mg.clone();
     peel_mg.clear_ess_asis_gp();
     peel_mg.requires_affine_peel = true;
@@ -851,12 +973,24 @@ fn structural_detection_excludes_collapsed_missing_modified_and_small_dim_models
         false,
         true,
     );
-    peel_mg
-        .verify_and_attach_ess_asis_gp(peel_spec)
-        .expect("peel spec structurally matches");
+    assert!(
+        peel_mg.verify_and_attach_ess_asis_gp(peel_spec).is_err(),
+        "peeled ModelGraph must be rejected by verify_and_attach_ess_asis_gp"
+    );
+    let mut affine_mutated_mg = base_mg.clone();
+    let d = affine_mutated_mg.dim;
+    let mut eye = vec![0.0_f64; d * d];
+    for i in 0..d {
+        eye[i * d + i] = 1.0;
+    }
+    affine_mutated_mg.affine_peel = AffinePeel::new(eye, vec![0.0; d], d, "u");
+    assert!(
+        !affine_mutated_mg.has_verified_ess_asis_gp(),
+        "attaching affine_peel after verification must invalidate ESS+ASIS provenance"
+    );
     assert_eq!(
-        select_ess_asis_gp(&peel_mg, false, false).unwrap_err(),
-        EssAsisDeclineReason::RequiresAffinePeelUnavailable
+        select_ess_asis_gp(&affine_mutated_mg, false, false).unwrap_err(),
+        EssAsisDeclineReason::UnverifiedProvenance
     );
 
     // 7. Empty FactorGraph and FactorGraph with extra latent potential MUST be rejected by
@@ -1335,7 +1469,7 @@ fn huge_constant_offset_1e12_does_not_widen_certification_tolerance() {
         !ok_wrong,
         "offset +1e12 must NOT widen tolerance to accept a wrong density (evals={evals_wrong})"
     );
-    assert_eq!(evals_wrong, 4);
+    assert!((2..=ESS_ASIS_CERT_PROBE_EVALS).contains(&evals_wrong));
 
     // End-to-end Cascade also declines ESS+ASIS on the shifted wrong oracle.
     let cfg = CascadeConfig {
@@ -1360,7 +1494,7 @@ fn huge_constant_offset_1e12_does_not_widen_certification_tolerance() {
         EssAsisSpecModel::from_model_spec(&shifted_exact, shifted_exact.dim(), spec).expect("spec");
     let (ok_exact, evals_exact) = ea_exact.certify_against_inner();
     assert!(ok_exact, "exact density with moderate offset must certify");
-    assert_eq!(evals_exact, 4);
+    assert_eq!(evals_exact, ESS_ASIS_CERT_PROBE_EVALS);
 }
 
 #[test]
@@ -1550,11 +1684,11 @@ fn cascade_ess_asis_production_budget_exhaustion_abstains_without_rerouting() {
         "baseline notes={:?}",
         baseline.diagnostics.notes
     );
-    // Upfront expected_required for 1 chain, 100 warmup + 200 draws (dep_lik_phi = false):
-    // 4 (probe) + 4 (audit) + 1 * (2 + 300 * 10) = 3010.
+    // Upfront expected_required for 1 chain, 100 warmup + 200 draws (d = 12, dep_lik_phi = false):
+    // 8 (probe) + 32 (audit = 2*12 + 8) + 1 * (2 + 300 * 10) = 3042.
     // Choose a cap strictly between `expected_required` and `baseline.diagnostics.total_evals`
     // so ESS+ASIS passes upfront affordability + warmup and exhausts mid-production!
-    let cap_u64 = 3020_u64.max(baseline.diagnostics.warmup_evals + 50);
+    let cap_u64 = 3060_u64.max(baseline.diagnostics.warmup_evals + 50);
     assert!(
         baseline.diagnostics.total_evals > cap_u64,
         "expected baseline total_evals ({}) > cap ({cap_u64}) to exercise mid-production exhaustion",
@@ -1781,4 +1915,297 @@ fn out_of_bounds_scalar_expr_slot_rejected_cleanly_without_panic() {
     assert!(!out.abstained);
     assert_ne!(out.diagnostics.kernel, Some(CascadeKernel::EssAsis));
     assert!(!out.diagnostics.ess_asis_active);
+}
+
+// -----------------------------------------------------------------------------
+// 7. Astra R3 Regression Tests (Semantic Verification, Fingerprint Coverage,
+//    Multi-Scale Certification, and Per-Coordinate Extrema Post-Audit)
+// -----------------------------------------------------------------------------
+
+#[test]
+fn verify_and_attach_rejects_mismatched_spec_and_fingerprint_detects_all_mutations() {
+    let target = weak_lgcp_target();
+    let base_mg = target.build_model_graph();
+    let valid_spec = base_mg.ess_asis_gp().expect("verified spec").clone();
+
+    // 1. Mismatched kernel (RBF instead of Matérn-3/2) on real `ModelGraph` MUST be rejected!
+    let mut wrong_kernel_mg = base_mg.clone();
+    wrong_kernel_mg.clear_ess_asis_gp();
+    let wrong_kernel_spec = EssAsisGpSpec::new_unverified(
+        valid_spec.n_latent(),
+        valid_spec.latent_coords().to_vec(),
+        valid_spec.phi_coords().to_vec(),
+        valid_spec.prior_param(),
+        valid_spec.mean_exprs().to_vec(),
+        EssAsisKernelSpec::Rbf {
+            sq_dist: target.dist.iter().map(|d| d * d).collect(),
+            diag_jitter: vec![target.jitter; target.n],
+            amplitude_expr: CompiledScalarExpr::from_expr(&Expr::slot(0).exp()),
+            length_scale_expr: CompiledScalarExpr::from_expr(&Expr::slot(1).exp()),
+        },
+        valid_spec.likelihood().clone(),
+        valid_spec.phi_prior_graph().clone(),
+        valid_spec.initial_phi().map(<[f64]>::to_vec),
+        false,
+        false,
+    );
+    assert!(
+        wrong_kernel_mg
+            .verify_and_attach_ess_asis_gp(wrong_kernel_spec)
+            .is_err(),
+        "wrong kernel (RBF vs Matern32) must be rejected by semantic verification"
+    );
+
+    // 2. Mismatched lengthscale expression (`2 * exp(phi[1])`) MUST be rejected!
+    let mut wrong_ell_mg = base_mg.clone();
+    wrong_ell_mg.clear_ess_asis_gp();
+    let wrong_ell_spec = EssAsisGpSpec::new_unverified(
+        valid_spec.n_latent(),
+        valid_spec.latent_coords().to_vec(),
+        valid_spec.phi_coords().to_vec(),
+        valid_spec.prior_param(),
+        valid_spec.mean_exprs().to_vec(),
+        EssAsisKernelSpec::Matern32 {
+            dist: target.dist.clone(),
+            diag_jitter: vec![target.jitter; target.n],
+            amplitude_expr: CompiledScalarExpr::from_expr(&Expr::slot(0).exp()),
+            length_scale_expr: CompiledScalarExpr::from_expr(&(Expr::c(2.0) * Expr::slot(1).exp())),
+        },
+        valid_spec.likelihood().clone(),
+        valid_spec.phi_prior_graph().clone(),
+        valid_spec.initial_phi().map(<[f64]>::to_vec),
+        false,
+        false,
+    );
+    assert!(
+        wrong_ell_mg
+            .verify_and_attach_ess_asis_gp(wrong_ell_spec)
+            .is_err(),
+        "wrong lengthscale expression must be rejected by semantic verification"
+    );
+
+    // 3. Mismatched observation counts (`counts[0] += 5.0`) MUST be rejected!
+    let mut wrong_counts = target.counts.clone();
+    wrong_counts[0] += 5.0;
+    let mut wrong_obs_mg = base_mg.clone();
+    wrong_obs_mg.clear_ess_asis_gp();
+    let wrong_obs_spec = EssAsisGpSpec::new_unverified(
+        valid_spec.n_latent(),
+        valid_spec.latent_coords().to_vec(),
+        valid_spec.phi_coords().to_vec(),
+        valid_spec.prior_param(),
+        valid_spec.mean_exprs().to_vec(),
+        valid_spec.kernel().clone(),
+        EssAsisLikelihoodSpec::PoissonLog {
+            counts: wrong_counts,
+            log_offset: target.log_offset.clone(),
+            linear_shift_expr: None,
+        },
+        valid_spec.phi_prior_graph().clone(),
+        valid_spec.initial_phi().map(<[f64]>::to_vec),
+        false,
+        false,
+    );
+    assert!(
+        wrong_obs_mg
+            .verify_and_attach_ess_asis_gp(wrong_obs_spec)
+            .is_err(),
+        "wrong observation counts must be rejected by semantic verification"
+    );
+
+    // 4. `OpaqueLeaf` with `handle: None` MUST be rejected!
+    let dim = target.dim();
+    let mut no_handle_fg = FactorGraph::new();
+    no_handle_fg
+        .add_block("u", VarType::Continuous, &[dim], false)
+        .expect("block");
+    no_handle_fg
+        .add_factor(
+            "prior_log_amp",
+            FactorKind::Normal,
+            &[
+                Expr::slot(0),
+                Expr::c(target.amp_mu),
+                Expr::c(target.amp_sd),
+            ],
+        )
+        .expect("amp");
+    no_handle_fg
+        .add_factor(
+            "prior_log_ell",
+            FactorKind::Normal,
+            &[
+                Expr::slot(1),
+                Expr::c(target.ell_mu),
+                Expr::c(target.ell_sd),
+            ],
+        )
+        .expect("ell");
+    let mv_args: Vec<Expr> = (0..dim).map(Expr::slot).collect();
+    no_handle_fg
+        .add_factor(
+            "gp_prior",
+            FactorKind::OpaqueLeaf(OpaqueLeafSpec {
+                name: "mv_normal".to_owned(),
+                handle: None,
+            }),
+            &mv_args,
+        )
+        .expect("gp");
+    for i in 0..target.n {
+        no_handle_fg
+            .add_factor(
+                format!("lik_{i}"),
+                FactorKind::OpaqueLeaf(OpaqueLeafSpec {
+                    name: "poisson_log".to_owned(),
+                    handle: None,
+                }),
+                &[Expr::slot(2 + i)],
+            )
+            .expect("lik");
+    }
+    let mut missing_handle_graph = ModelGraph::from_factor_graph("no_handle", no_handle_fg);
+    assert!(
+        missing_handle_graph
+            .verify_and_attach_ess_asis_gp(valid_spec.clone())
+            .is_err(),
+        "OpaqueLeaf without evaluator handle must be rejected"
+    );
+
+    // 5. Fingerprint detects `VarBlock.ty` mutation (`Constrained(LowerBound)` vs `Continuous`).
+    let mut constrained_fg = FactorGraph::new();
+    constrained_fg
+        .add_block(
+            "u",
+            VarType::Constrained(SupportConstraint::LowerBound(0.0)),
+            &[dim],
+            false,
+        )
+        .expect("constrained block");
+    for f in base_mg.graph.factors() {
+        constrained_fg
+            .add_compiled_factor(f.clone())
+            .expect("copy factor");
+    }
+    let mut ty_mutated_mg = base_mg.clone();
+    ty_mutated_mg.graph = constrained_fg;
+    assert_ne!(
+        base_mg.structural_fingerprint(),
+        ty_mutated_mg.structural_fingerprint(),
+        "VarBlock.ty change must alter structural_fingerprint"
+    );
+    assert!(!ty_mutated_mg.has_verified_ess_asis_gp());
+
+    // 6. Fingerprint detects swapping an `OpaqueLeaf` callback `Arc<dyn OpaqueDensity>` even
+    //    when the leaf name and factor arguments are identical.
+    let mut swapped_fg = FactorGraph::new();
+    swapped_fg
+        .add_block("u", VarType::Continuous, &[dim], false)
+        .expect("block");
+    for f in base_mg.graph.factors() {
+        let mut nf = f.clone();
+        if let FactorKind::OpaqueLeaf(op) = &mut nf.kind
+            && op.name == "mv_normal"
+        {
+            op.handle = Some(Arc::new(Matern32PriorOpaque {
+                n: target.n,
+                dist: target.dist.clone(),
+                jitter: target.jitter,
+                mean_val: target.mean_log_intensity,
+            }));
+        }
+        swapped_fg.add_compiled_factor(nf).expect("add factor");
+    }
+    let mut callback_swapped_model = base_mg.clone();
+    callback_swapped_model.graph = swapped_fg;
+    assert_ne!(
+        base_mg.structural_fingerprint(),
+        callback_swapped_model.structural_fingerprint(),
+        "swapping OpaqueLeaf callback Arc must alter structural_fingerprint"
+    );
+    assert!(!callback_swapped_model.has_verified_ess_asis_gp());
+}
+
+#[test]
+fn post_sampling_audit_catches_non_dominant_coordinate_tail_extremum() {
+    /// Oracle identical to `PoissonMatern32Target` on `|f[0]| <= 0.5`, plus a coordinate-0
+    /// tail penalty `-100 * max(0, |f[0]| - 0.5)^2`.
+    struct Coord0TailTarget {
+        base: PoissonMatern32Target,
+    }
+
+    impl Target for Coord0TailTarget {
+        fn dim(&self) -> usize {
+            self.base.dim()
+        }
+        fn log_density(&self, x: &[f64]) -> f64 {
+            let excess = (x[2].abs() - 0.5).max(0.0);
+            self.base.log_density(x) - 100.0 * excess * excess
+        }
+        fn log_density_grad(&self, x: &[f64], grad: &mut [f64]) -> f64 {
+            let lp = self.base.log_density_grad(x, grad);
+            let excess = (x[2].abs() - 0.5).max(0.0);
+            if excess > 0.0 {
+                grad[2] -= 200.0 * excess * x[2].signum();
+            }
+            lp - 100.0 * excess * excess
+        }
+    }
+
+    let base = weak_lgcp_target();
+    let mg = base.build_model_graph();
+    let spec = mg.ess_asis_gp().expect("verified spec");
+    let tail_target = Coord0TailTarget { base };
+
+    // 1. Multi-scale `certify_against_inner` itself immediately catches `-100 * max(0, |f[0]| - 0.5)^2`!
+    let ea_tail = EssAsisSpecModel::from_model_spec(&tail_target, tail_target.dim(), spec)
+        .expect("verified spec adapter");
+    let (cert_ok, _cert_evals) = ea_tail.certify_against_inner();
+    assert!(
+        !cert_ok,
+        "multi-scale certify_against_inner must catch coordinate-0 tail potential outside |f[0]| <= 0.5"
+    );
+
+    // 2. Get a valid anchor inside `|f[0]| <= 0.5` from the matching base target, then test
+    //    `audit_chains_against_inner` directly on a synthetic chain of length 40 where:
+    //    - Draw `k1 = 5` has `f[1] = 5.0` (dominates global `||f||_inf`), while `|f[0]| = 0.1 <= 0.5`.
+    //    - Draw `k2 = 17` (deliberately NOT among the 8 spread indices `0, 5, 11, 16, 22, 27, 33, 39`)
+    //      has `f[0] = 0.9 > 0.5` (triggering `-16.0` nats on `Coord0TailTarget`), while `|f[1]| = 0.2`.
+    //    - All other draws stay inside `|f[i]| <= 0.3`.
+    let ea_base = EssAsisSpecModel::from_model_spec(&tail_target.base, tail_target.dim(), spec)
+        .expect("base adapter");
+    let (base_ok, _, base_anchor) = ea_base.certify_against_inner_with_anchor();
+    assert!(base_ok);
+    let anchor = base_anchor.expect("anchor");
+
+    let dim = tail_target.dim();
+    let mut chain = Vec::with_capacity(40);
+    for t in 0..40_usize {
+        let mut draw = vec![0.0_f64; dim];
+        draw[0] = -0.7 + 0.05 * ((t as f64) * 0.3).sin();
+        draw[1] = -0.4 + 0.05 * ((t as f64) * 0.5).cos();
+        for i in 0..tail_target.base.n {
+            draw[2 + i] = 0.25 * (((t + i) as f64) * 0.7).sin();
+        }
+        chain.push(draw);
+    }
+    // `k1 = 5`: huge `f[1] = 5.0` (global `||f||_inf` winner), `f[0] = 0.1` (inside safe box).
+    chain[5][2] = 0.1;
+    chain[5][3] = 5.0;
+    // `k2 = 17`: `f[0] = 0.9` (triggers tail penalty on coord 0 only!), `f[1] = 0.2` (non-dominant).
+    chain[17][2] = 0.9;
+    chain[17][3] = 0.2;
+
+    // Positive control on matching base target passes audit cleanly.
+    let (base_audit_ok, _) =
+        ea_base.audit_chains_against_inner(std::slice::from_ref(&chain), anchor);
+    assert!(base_audit_ok, "matching base target must pass post-audit");
+
+    // On `Coord0TailTarget`, per-coordinate `argmax` guarantees draw `k2 = 17` is audited and caught!
+    let (tail_audit_ok, tail_audit_evals) =
+        ea_tail.audit_chains_against_inner(std::slice::from_ref(&chain), anchor);
+    assert!(
+        !tail_audit_ok,
+        "per-coordinate extrema post-audit must catch non-dominant coordinate-0 excursion at draw 17 (evals={tail_audit_evals})"
+    );
 }

@@ -6,15 +6,20 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use numenomics_core::special::{HALF_LN_2PI, lgamma};
 use numenomics_kernels::v06_checkers::{
     v06_cpr_color_conflict, v06_ir_pass_admit_structural, v06_schur_block_dims_valid,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::compiled_density::CompiledDensity;
+use crate::compiled_density::{CompiledDensity, DensityScratch};
 use crate::error::IrResult;
 use crate::graph::expr::apply_un;
-use crate::graph::{BinOp, Expr, FactorGraph, FactorKind, LocalTape, PrecisionKind, TNode, UnOp};
+use crate::graph::{
+    BinOp, Expr, FactorGraph, FactorKind, FactorNode, LocalTape, OpaqueLeafSpec, Plate,
+    PrecisionKind, TNode, UnOp, VarBlock,
+};
+use crate::linalg::cholesky_f64;
 use crate::scalar::Real;
 use crate::schema::{SupportConstraint, VarType};
 use crate::stan_mir::{AffinePeel, LiftLevel, LiftOptions, Prepared, RawUncollapsedGp};
@@ -1882,12 +1887,16 @@ impl ModelGraph {
     }
 
     /// Deterministic 64-bit structural fingerprint of this [`ModelGraph`]'s coordinate space,
-    /// peel/collapse flags, variable blocks, and exact `FactorGraph` factor list.
+    /// peel/collapse flags, variable blocks (including `VarBlock.ty`), plates, and exact
+    /// `FactorGraph` factor list (including `OpaqueLeaf` callback pointer identity).
     ///
-    /// Used to bind a verified [`EssAsisGpSpec`] to the exact `ModelGraph` it was verified
-    /// against; any post-verification mutation of `self.graph`, `self.dim`,
-    /// `self.requires_affine_peel`, or `self.uncollapsed_gp` changes this fingerprint and
-    /// immediately invalidates [`Self::has_verified_ess_asis_gp`].
+    /// Uses exhaustive destructuring on [`ModelGraph`], [`AffinePeel`], [`VarBlock`],
+    /// [`VarType`], [`SupportConstraint`], [`Plate`], [`FactorNode`], [`FactorKind`], and
+    /// [`OpaqueLeafSpec`] so adding any future field causes a compile error unless explicitly
+    /// accounted for. Any post-verification mutation of `self.graph`, `self.dim`,
+    /// `self.affine_peel`, `self.requires_affine_peel`, `self.uncollapsed_gp`, `VarBlock.ty`,
+    /// or an `OpaqueLeaf` callback immediately changes this fingerprint and invalidates
+    /// [`Self::has_verified_ess_asis_gp`].
     #[must_use]
     pub fn structural_fingerprint(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325_u64;
@@ -1903,47 +1912,279 @@ impl ModelGraph {
             mix_u64(h, 0xff);
         };
 
-        mix_u64(&mut h, self.dim as u64);
-        mix_u64(&mut h, u64::from(self.requires_affine_peel));
-        mix_u64(&mut h, u64::from(self.uncollapsed_gp.is_some()));
-        mix_u64(&mut h, self.graph.dim() as u64);
-        mix_u64(&mut h, self.graph.blocks().len() as u64);
-        for b in self.graph.blocks() {
-            mix_bytes(&mut h, b.name.as_bytes());
-            mix_u64(&mut h, b.con_offset as u64);
-            mix_u64(&mut h, b.con_dim as u64);
-            mix_u64(&mut h, b.unc_offset as u64);
-            mix_u64(&mut h, b.unc_dim as u64);
-            mix_u64(&mut h, b.shape.len() as u64);
-            for &s in &b.shape {
-                mix_u64(&mut h, s as u64);
+        // Exhaustive destructuring: adding any field to `ModelGraph` fails compilation until
+        // explicitly audited here.
+        let Self {
+            dim,
+            source_ppl: _,
+            lift_level: _,
+            affine_peel,
+            requires_affine_peel,
+            funnel_edges: _,
+            schur_blocks: _,
+            woodbury_blocks: _,
+            uncollapsed_gp,
+            sv_tridiag_transport: _,
+            bym2_guarded_transport: _,
+            ess_asis_gp: _,
+            has_log_sum_exp,
+            hoisted_linear_predictors: _,
+            graph,
+            graph_compiled_density: _,
+            source_density,
+            peeled_source_density,
+            peeled_density_from_graph,
+        } = self;
+
+        mix_u64(&mut h, *dim as u64);
+        mix_u64(&mut h, u64::from(*requires_affine_peel));
+        mix_u64(&mut h, u64::from(uncollapsed_gp.is_some()));
+        mix_u64(&mut h, u64::from(*has_log_sum_exp));
+        mix_u64(&mut h, u64::from(source_density.is_some()));
+        mix_u64(&mut h, u64::from(peeled_source_density.is_some()));
+        mix_u64(&mut h, u64::from(*peeled_density_from_graph));
+
+        match affine_peel {
+            None => mix_u64(&mut h, 0),
+            Some(peel) => {
+                mix_u64(&mut h, 1);
+                let AffinePeel {
+                    dim: p_dim,
+                    matrix_a,
+                    matrix_a_inv,
+                    shift_b,
+                    log_abs_det_a,
+                    peeled_var,
+                } = peel;
+                mix_u64(&mut h, *p_dim as u64);
+                mix_u64(&mut h, matrix_a.len() as u64);
+                for &v in matrix_a {
+                    mix_u64(&mut h, v.to_bits());
+                }
+                mix_u64(&mut h, matrix_a_inv.len() as u64);
+                for &v in matrix_a_inv {
+                    mix_u64(&mut h, v.to_bits());
+                }
+                mix_u64(&mut h, shift_b.len() as u64);
+                for &v in shift_b {
+                    mix_u64(&mut h, v.to_bits());
+                }
+                mix_u64(&mut h, log_abs_det_a.to_bits());
+                mix_bytes(&mut h, peeled_var.as_bytes());
             }
         }
-        mix_u64(&mut h, self.graph.factors().len() as u64);
-        for f in self.graph.factors() {
-            mix_bytes(&mut h, f.label.as_bytes());
-            mix_bytes(&mut h, f.kind.name().as_bytes());
-            match &f.kind {
-                FactorKind::OpaqueLeaf(op) => mix_bytes(&mut h, op.name.as_bytes()),
-                FactorKind::Poisson { k } => mix_u64(&mut h, *k),
-                FactorKind::BernoulliLogit { y } => mix_u64(&mut h, u64::from(*y)),
+
+        mix_u64(&mut h, graph.dim() as u64);
+        mix_u64(&mut h, graph.blocks().len() as u64);
+        for b in graph.blocks() {
+            let VarBlock {
+                name,
+                ty,
+                shape,
+                con_offset,
+                con_dim,
+                unc_offset,
+                unc_dim,
+                disc_offset,
+                replicated,
+                labels,
+            } = b;
+            mix_bytes(&mut h, name.as_bytes());
+            match ty {
+                VarType::Continuous => mix_u64(&mut h, 1),
+                VarType::Constrained(c) => {
+                    mix_u64(&mut h, 2);
+                    match c {
+                        SupportConstraint::LowerBound(lo) => {
+                            mix_u64(&mut h, 1);
+                            mix_u64(&mut h, lo.to_bits());
+                        }
+                        SupportConstraint::UpperBound(hi) => {
+                            mix_u64(&mut h, 2);
+                            mix_u64(&mut h, hi.to_bits());
+                        }
+                        SupportConstraint::Bounded { lo, hi } => {
+                            mix_u64(&mut h, 3);
+                            mix_u64(&mut h, lo.to_bits());
+                            mix_u64(&mut h, hi.to_bits());
+                        }
+                        SupportConstraint::Ordered => mix_u64(&mut h, 4),
+                        SupportConstraint::Simplex => mix_u64(&mut h, 5),
+                    }
+                }
+                VarType::Ordinal { lo, hi } => {
+                    mix_u64(&mut h, 3);
+                    mix_u64(&mut h, (*lo).cast_unsigned());
+                    mix_u64(&mut h, (*hi).cast_unsigned());
+                }
+                VarType::Categorical { k } => {
+                    mix_u64(&mut h, 4);
+                    mix_u64(&mut h, *k as u64);
+                }
+                VarType::DiracAtom { slab_scale } => {
+                    mix_u64(&mut h, 5);
+                    mix_u64(&mut h, slab_scale.to_bits());
+                }
+            }
+            mix_u64(&mut h, *con_offset as u64);
+            mix_u64(&mut h, *con_dim as u64);
+            mix_u64(&mut h, *unc_offset as u64);
+            mix_u64(&mut h, *unc_dim as u64);
+            mix_u64(&mut h, disc_offset.map_or(u64::MAX, |o| o as u64));
+            mix_u64(&mut h, u64::from(*replicated));
+            mix_u64(&mut h, shape.len() as u64);
+            for &s in shape {
+                mix_u64(&mut h, s as u64);
+            }
+            mix_u64(&mut h, labels.len() as u64);
+            for lbl in labels {
+                mix_bytes(&mut h, lbl.as_bytes());
+            }
+        }
+
+        mix_u64(&mut h, graph.plates().len() as u64);
+        for p in graph.plates() {
+            let Plate {
+                id,
+                count,
+                local_vars,
+                shared_vars,
+                instance_factors,
+            } = p;
+            mix_u64(&mut h, *id as u64);
+            mix_u64(&mut h, *count as u64);
+            mix_u64(&mut h, local_vars.len() as u64);
+            for lv in local_vars {
+                mix_u64(&mut h, lv.len() as u64);
+                for &v in lv {
+                    mix_u64(&mut h, v as u64);
+                }
+            }
+            mix_u64(&mut h, shared_vars.len() as u64);
+            for &v in shared_vars {
+                mix_u64(&mut h, v as u64);
+            }
+            mix_u64(&mut h, instance_factors.len() as u64);
+            for ifs in instance_factors {
+                mix_u64(&mut h, ifs.len() as u64);
+                for &fi in ifs {
+                    mix_u64(&mut h, fi as u64);
+                }
+            }
+        }
+
+        mix_u64(&mut h, graph.factors().len() as u64);
+        for f in graph.factors() {
+            let FactorNode {
+                label,
+                kind,
+                tape,
+                args,
+                slots,
+                scope,
+            } = f;
+            mix_bytes(&mut h, label.as_bytes());
+            mix_bytes(&mut h, kind.name().as_bytes());
+            match kind {
+                FactorKind::Normal
+                | FactorKind::StdNormal
+                | FactorKind::StudentT
+                | FactorKind::Gamma
+                | FactorKind::Beta
+                | FactorKind::Cauchy
+                | FactorKind::LogNormal
+                | FactorKind::InvGamma
+                | FactorKind::Exponential
+                | FactorKind::Expression => mix_u64(&mut h, 0),
+                FactorKind::OpaqueLeaf(op) => {
+                    let OpaqueLeafSpec {
+                        name: op_name,
+                        handle,
+                    } = op;
+                    mix_u64(&mut h, 1);
+                    mix_bytes(&mut h, op_name.as_bytes());
+                    match handle {
+                        None => mix_u64(&mut h, 0),
+                        Some(arc) => {
+                            mix_u64(&mut h, 1);
+                            // Hash data pointer identity of `Arc<dyn OpaqueDensity>` so swapping
+                            // an opaque callback immediately invalidates the fingerprint.
+                            mix_u64(&mut h, (Arc::as_ptr(arc).cast::<()>() as usize) as u64);
+                        }
+                    }
+                }
+                FactorKind::Poisson { k } => {
+                    mix_u64(&mut h, 2);
+                    mix_u64(&mut h, *k);
+                }
+                FactorKind::BernoulliLogit { y } => {
+                    mix_u64(&mut h, 3);
+                    mix_u64(&mut h, u64::from(*y));
+                }
+                FactorKind::OrderedLogistic { k, n_cat }
+                | FactorKind::OrderedProbit { k, n_cat }
+                | FactorKind::Categorical { k, n_cat }
+                | FactorKind::CategoricalLogit { k, n_cat } => {
+                    mix_u64(&mut h, 4);
+                    mix_u64(&mut h, *k as u64);
+                    mix_u64(&mut h, *n_cat as u64);
+                }
+                FactorKind::Multinomial { counts } | FactorKind::MultinomialLogit { counts } => {
+                    mix_u64(&mut h, 5);
+                    mix_u64(&mut h, counts.len() as u64);
+                    for &c in counts {
+                        mix_u64(&mut h, c);
+                    }
+                }
                 FactorKind::Binomial { y, n } | FactorKind::BinomialLogit { y, n } => {
+                    mix_u64(&mut h, 6);
                     mix_u64(&mut h, *y);
                     mix_u64(&mut h, *n);
                 }
-                FactorKind::LogBarrier { n } => mix_u64(&mut h, n.to_bits()),
-                _ => {}
+                FactorKind::WienerFirstPassage { rt, boundary } => {
+                    mix_u64(&mut h, 7);
+                    mix_u64(&mut h, rt.to_bits());
+                    mix_u64(&mut h, *boundary as u64);
+                }
+                FactorKind::WienerSurvival { rt } => {
+                    mix_u64(&mut h, 8);
+                    mix_u64(&mut h, rt.to_bits());
+                }
+                FactorKind::LogBarrier { n } => {
+                    mix_u64(&mut h, 9);
+                    mix_u64(&mut h, n.to_bits());
+                }
+                FactorKind::SelectExpression { cmp } => {
+                    mix_u64(&mut h, 10);
+                    mix_u64(&mut h, *cmp as u64);
+                }
+                FactorKind::AggregatedCell(_)
+                | FactorKind::LinearGaussian(_)
+                | FactorKind::MultiNormalPrec(_)
+                | FactorKind::FiniteDiscreteTable(_)
+                | FactorKind::GaussianMarginal(_)
+                | FactorKind::DiscreteMarginal(_)
+                | FactorKind::OrderedPrefixMarginal(_) => {
+                    mix_u64(&mut h, 11);
+                    if let Ok(bytes) = serde_json::to_vec(kind) {
+                        mix_bytes(&mut h, &bytes);
+                    }
+                }
             }
-            mix_u64(&mut h, f.scope.len() as u64);
-            for &s in &f.scope {
+            mix_u64(&mut h, slots.len() as u64);
+            for &s in slots {
                 mix_u64(&mut h, s as u64);
             }
-            mix_u64(&mut h, f.args.len() as u64);
-            for &a in &f.args {
+            mix_u64(&mut h, scope.len() as u64);
+            for &s in scope {
+                mix_u64(&mut h, s as u64);
+            }
+            mix_u64(&mut h, args.len() as u64);
+            for &a in args {
                 mix_u64(&mut h, u64::from(a));
             }
-            mix_u64(&mut h, f.tape.nodes.len() as u64);
-            for node in &f.tape.nodes {
+            mix_u64(&mut h, tape.nodes.len() as u64);
+            for node in &tape.nodes {
                 match *node {
                     TNode::Const(c) => {
                         mix_u64(&mut h, 1);
@@ -1977,28 +2218,43 @@ impl ModelGraph {
 
     /// Returns `true` iff this [`ModelGraph`] carries an [`EssAsisGpSpec`] with
     /// [`EssAsisProvenance::CompilerVerified`] whose bound structural fingerprint still
-    /// matches [`Self::structural_fingerprint`].
+    /// matches [`Self::structural_fingerprint`] (and the graph is unpeeled & uncollapsed).
     #[must_use]
     pub fn has_verified_ess_asis_gp(&self) -> bool {
-        self.ess_asis_gp.as_ref().is_some_and(|spec| {
-            spec.is_compiler_verified()
-                && spec.graph_fingerprint == Some(self.structural_fingerprint())
-                && spec.requires_affine_peel == self.requires_affine_peel
-                && self.uncollapsed_gp.is_none()
-        })
+        self.affine_peel.is_none()
+            && !self.requires_affine_peel
+            && self.uncollapsed_gp.is_none()
+            && self.ess_asis_gp.as_ref().is_some_and(|spec| {
+                spec.is_compiler_verified()
+                    && !spec.requires_affine_peel
+                    && spec.graph_fingerprint == Some(self.structural_fingerprint())
+            })
     }
 
-    /// Structurally verify a candidate [`EssAsisGpSpec`] against `self.graph` (checking
-    /// non-empty factor graph, valid disjoint partition, valid expression tapes, compiled
-    /// `phi_prior_graph` bit-for-bit parity against every non-latent factor of `self.graph`,
-    /// unique matching `mv_normal`/`mv_normal_chol` latent prior factor, and complete
-    /// exclusive likelihood coverage with zero extra latent potentials or modifiers) and
-    /// attach it bound to [`Self::structural_fingerprint`].
+    /// Structurally AND semantically verify a candidate [`EssAsisGpSpec`] against `self.graph`
+    /// and attach it bound to [`Self::structural_fingerprint`]:
+    /// 1. Rejects peeled (`affine_peel.is_some()` / `requires_affine_peel`), collapsed
+    ///    (`uncollapsed_gp.is_some()`), empty, or modifier-bearing graphs.
+    /// 2. Verifies valid coordinate partition, expression tape slot/root bounds, and bit-for-bit
+    ///    `phi_prior_graph` parity against every non-latent factor of `self.graph`.
+    /// 3. Verifies exclusive structural coverage of latent-touching factors (unique GP prior
+    ///    `OpaqueLeaf` with live evaluator handle + exact matching likelihood factors, verifying
+    ///    non-opaque observation constants such as `BernoulliLogit.y` and `BinomialLogit.(y,n)`,
+    ///    with zero extra potentials).
+    /// 4. Verifies exact **multi-scale numerical equivalence** (offset-independent centered
+    ///    tolerance `1e-9`) between `spec`'s joint density and `self.graph`'s direct evaluation
+    ///    (non-opaque factors + `OpaqueLeaf` handles + block bijector Jacobians) across small
+    ///    (`|f| <= 0.45`), medium (`|f| ~ 2.5`), wide (`|f| ~ 12.0`), and per-coordinate probes.
     ///
     /// # Errors
-    /// Returns a human-readable structural rejection reason if ANY factor or invariant fails
-    /// verification; `self.ess_asis_gp` is left untouched on error.
+    /// Returns a human-readable structural or semantic rejection reason if ANY check fails;
+    /// `self.ess_asis_gp` is left untouched on error.
     pub fn verify_and_attach_ess_asis_gp(&mut self, mut spec: EssAsisGpSpec) -> Result<(), String> {
+        if self.affine_peel.is_some() || self.requires_affine_peel || spec.requires_affine_peel {
+            return Err(
+                "ESS+ASIS requires an unpeeled ModelGraph (affine_peel must be None)".into(),
+            );
+        }
         if self.uncollapsed_gp.is_some() {
             return Err("ModelGraph already owns a conjugate UncollapsedGpSpec".into());
         }
@@ -2014,9 +2270,6 @@ impl ModelGraph {
         }
         if spec.has_unsupported_modifiers {
             return Err("spec reports unsupported distribution modifiers".into());
-        }
-        if spec.requires_affine_peel != self.requires_affine_peel {
-            return Err("spec requires_affine_peel disagrees with ModelGraph".into());
         }
         if !spec.is_valid_partition(self.dim) {
             return Err("spec coordinates do not partition 0..dim".into());
@@ -2035,6 +2288,12 @@ impl ModelGraph {
         }
 
         let latent_set: HashSet<usize> = spec.latent_coords.iter().copied().collect();
+        let latent_pos: HashMap<usize, usize> = spec
+            .latent_coords
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| (c, i))
+            .collect();
         let phi_pos: HashMap<usize, usize> = spec
             .phi_coords
             .iter()
@@ -2089,8 +2348,11 @@ impl ModelGraph {
         }
 
         // 2. Verify ALL latent-touching factors consist strictly of:
-        //    - exactly ONE GP prior factor (`mv_normal` or `mv_normal_chol`) covering all `latent_coords`, AND
-        //    - exact observation likelihood factors matching `spec.likelihood` covering all `latent_coords`,
+        //    - exactly ONE GP prior factor (`mv_normal` or `mv_normal_chol`) with a live
+        //      `OpaqueDensity` handle covering all `latent_coords`, AND
+        //    - exact observation likelihood factors matching `spec.likelihood` (with live
+        //      handles on any opaque likelihoods and exact parameter parity on non-opaque
+        //      likelihoods) covering all `latent_coords`,
         //    with ZERO extra latent potentials or unmatched factors.
         let expected_prior_opaque = match spec.prior_param {
             EssAsisPriorParam::Covariance => "mv_normal",
@@ -2110,6 +2372,12 @@ impl ModelGraph {
             if let FactorKind::OpaqueLeaf(op) = &gf.kind
                 && op.name == expected_prior_opaque
             {
+                if op.handle.is_none() {
+                    return Err(format!(
+                        "GP prior opaque factor `{}` has no evaluator handle for semantic verification",
+                        gf.label
+                    ));
+                }
                 if touched_latent.len() != spec.n_latent {
                     return Err(format!(
                         "GP prior factor `{}` covers {} latent coords, expected {}",
@@ -2124,16 +2392,33 @@ impl ModelGraph {
 
             let matched_lik = match &spec.likelihood {
                 EssAsisLikelihoodSpec::PoissonLog { .. } => {
-                    matches!(&gf.kind, FactorKind::OpaqueLeaf(op) if op.name == "poisson_log")
+                    matches!(&gf.kind, FactorKind::OpaqueLeaf(op) if op.name == "poisson_log" && op.handle.is_some())
                 }
-                EssAsisLikelihoodSpec::BinomialLogit { .. } => {
-                    matches!(&gf.kind, FactorKind::OpaqueLeaf(op) if op.name == "binomial_logit")
-                }
-                EssAsisLikelihoodSpec::BernoulliLogit { .. } => {
-                    matches!(&gf.kind, FactorKind::BernoulliLogit { .. })
-                        || (matches!(&gf.kind, FactorKind::Expression)
-                            && gf.label.starts_with("bern_logit"))
-                }
+                EssAsisLikelihoodSpec::BinomialLogit {
+                    successes, trials, ..
+                } => match &gf.kind {
+                    FactorKind::BinomialLogit { y, n } => {
+                        touched_latent.len() == 1
+                            && latent_pos.get(&touched_latent[0]).is_some_and(|&i| {
+                                (*y as f64).to_bits() == successes[i].to_bits()
+                                    && (*n as f64).to_bits() == trials[i].to_bits()
+                            })
+                    }
+                    FactorKind::OpaqueLeaf(op) => {
+                        op.name == "binomial_logit" && op.handle.is_some()
+                    }
+                    _ => false,
+                },
+                EssAsisLikelihoodSpec::BernoulliLogit { y, .. } => match &gf.kind {
+                    FactorKind::BernoulliLogit { y: fy } => {
+                        touched_latent.len() == 1
+                            && latent_pos
+                                .get(&touched_latent[0])
+                                .is_some_and(|&i| *fy == (y[i].to_bits() == 1.0_f64.to_bits()))
+                    }
+                    FactorKind::Expression => gf.label.starts_with("bern_logit"),
+                    _ => false,
+                },
                 EssAsisLikelihoodSpec::StudentT { .. } => {
                     matches!(&gf.kind, FactorKind::StudentT)
                 }
@@ -2143,7 +2428,7 @@ impl ModelGraph {
             };
             if !matched_lik {
                 return Err(format!(
-                    "unexpected latent factor `{}` ({}) not covered by EssAsisGpSpec",
+                    "unexpected or non-evaluable latent factor `{}` ({}) not matched by EssAsisGpSpec",
                     gf.label,
                     gf.kind.name()
                 ));
@@ -2179,6 +2464,10 @@ impl ModelGraph {
                 spec.n_latent
             ));
         }
+
+        // 3. Multi-scale numerical semantic equivalence check between `spec` and `self.graph`
+        //    (compiled non-opaque factors + live `OpaqueLeaf` handles + block bijectors).
+        verify_ess_asis_spec_matches_factor_graph(&self.graph, &spec, &compiled_phi)?;
 
         let fp = self.structural_fingerprint();
         spec.provenance = EssAsisProvenance::CompilerVerified;
@@ -2350,6 +2639,608 @@ impl ModelGraph {
     ) {
         apply_funnel_vjp(&self.funnel_edges, u, grad_lp_u, grad_v, adj_u, scratch);
     }
+}
+
+/// Evaluate a `LocalTape` at constrained slot values `con`, writing all node values into `vals`.
+fn eval_local_tape_vals(tape: &LocalTape, con: &[f64], vals: &mut Vec<f64>) -> Result<(), String> {
+    let n = tape.nodes.len();
+    vals.resize(n, 0.0);
+    for (i, node) in tape.nodes.iter().enumerate() {
+        vals[i] = match *node {
+            TNode::Const(x) => x,
+            TNode::Slot(s) => *con
+                .get(s)
+                .ok_or_else(|| format!("tape slot {s} out of bounds for len {}", con.len()))?,
+            TNode::Hole => return Err("tape contains Hole node".into()),
+            TNode::Un(op, a) => apply_un(op, &vals[a as usize]),
+            TNode::Bin(op, a, b) => match op {
+                BinOp::Add => vals[a as usize] + vals[b as usize],
+                BinOp::Sub => vals[a as usize] - vals[b as usize],
+                BinOp::Mul => vals[a as usize] * vals[b as usize],
+                BinOp::Div => vals[a as usize] / vals[b as usize],
+                BinOp::LogAddExp => f64::log_add_exp(&vals[a as usize], &vals[b as usize]),
+                BinOp::LogDiffExp => f64::log_diff_exp(&vals[a as usize], &vals[b as usize]),
+                BinOp::Max => f64::fmax(&vals[a as usize], &vals[b as usize]),
+                BinOp::Min => f64::fmin(&vals[a as usize], &vals[b as usize]),
+                BinOp::Log1pSqDiv => f64::log1p_sq_div(&vals[a as usize], &vals[b as usize]),
+            },
+        };
+    }
+    Ok(())
+}
+
+/// Evaluate `spec`'s exact joint log-density `log p(φ) + log N(f | μ(φ), L(φ) L(φ)ᵀ) + log L(y | f, φ)`
+/// at unconstrained point `(phi, f)` for semantic verification against `FactorGraph`.
+fn eval_ess_asis_spec_joint(
+    spec: &EssAsisGpSpec,
+    compiled_phi: &CompiledDensity,
+    phi: &[f64],
+    f: &[f64],
+    density_sc: &mut DensityScratch,
+    tape_sc: &mut TapeScratch,
+) -> f64 {
+    let n = spec.n_latent;
+    if !phi.iter().all(|v| v.is_finite()) || !f.iter().all(|v| v.is_finite()) {
+        return f64::NEG_INFINITY;
+    }
+    let lp_phi = compiled_phi.log_density(phi, density_sc);
+    if !lp_phi.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+
+    // Build prior Cholesky factor `L(φ)`.
+    let mut l_mat = vec![0.0_f64; n * n];
+    match &spec.kernel {
+        EssAsisKernelSpec::Rbf {
+            sq_dist,
+            diag_jitter,
+            amplitude_expr,
+            length_scale_expr,
+        } => {
+            if sq_dist.len() != n * n || diag_jitter.len() != n {
+                return f64::NEG_INFINITY;
+            }
+            let amp = amplitude_expr.eval_val(phi, tape_sc);
+            let ell = length_scale_expr.eval_val(phi, tape_sc);
+            if !(amp.is_finite() && amp > 0.0 && ell.is_finite() && ell > 0.0) {
+                return f64::NEG_INFINITY;
+            }
+            let a2 = amp * amp;
+            let inv_2l2 = 0.5 / (ell * ell);
+            for i in 0..n {
+                let d_ii = a2 + diag_jitter[i];
+                if !(d_ii.is_finite() && d_ii > 0.0) {
+                    return f64::NEG_INFINITY;
+                }
+                l_mat[i * n + i] = d_ii;
+                for j in 0..i {
+                    let v = a2 * (-sq_dist[i * n + j] * inv_2l2).exp();
+                    l_mat[i * n + j] = v;
+                    l_mat[j * n + i] = v;
+                }
+            }
+            if cholesky_f64(&mut l_mat, n).is_err() {
+                return f64::NEG_INFINITY;
+            }
+        }
+        EssAsisKernelSpec::Matern32 {
+            dist,
+            diag_jitter,
+            amplitude_expr,
+            length_scale_expr,
+        } => {
+            if dist.len() != n * n || diag_jitter.len() != n {
+                return f64::NEG_INFINITY;
+            }
+            let amp = amplitude_expr.eval_val(phi, tape_sc);
+            let ell = length_scale_expr.eval_val(phi, tape_sc);
+            if !(amp.is_finite() && amp > 0.0 && ell.is_finite() && ell > 0.0) {
+                return f64::NEG_INFINITY;
+            }
+            let a2 = amp * amp;
+            let s3 = 3.0_f64.sqrt() / ell;
+            for i in 0..n {
+                let d_ii = a2 + diag_jitter[i];
+                if !(d_ii.is_finite() && d_ii > 0.0) {
+                    return f64::NEG_INFINITY;
+                }
+                l_mat[i * n + i] = d_ii;
+                for j in 0..i {
+                    let s = dist[i * n + j] * s3;
+                    let v = a2 * (1.0 + s) * (-s).exp();
+                    l_mat[i * n + j] = v;
+                    l_mat[j * n + i] = v;
+                }
+            }
+            if cholesky_f64(&mut l_mat, n).is_err() {
+                return f64::NEG_INFINITY;
+            }
+        }
+        EssAsisKernelSpec::Matern52 {
+            dist,
+            diag_jitter,
+            amplitude_expr,
+            length_scale_expr,
+        } => {
+            if dist.len() != n * n || diag_jitter.len() != n {
+                return f64::NEG_INFINITY;
+            }
+            let amp = amplitude_expr.eval_val(phi, tape_sc);
+            let ell = length_scale_expr.eval_val(phi, tape_sc);
+            if !(amp.is_finite() && amp > 0.0 && ell.is_finite() && ell > 0.0) {
+                return f64::NEG_INFINITY;
+            }
+            let a2 = amp * amp;
+            let s5 = 5.0_f64.sqrt() / ell;
+            for i in 0..n {
+                let d_ii = a2 + diag_jitter[i];
+                if !(d_ii.is_finite() && d_ii > 0.0) {
+                    return f64::NEG_INFINITY;
+                }
+                l_mat[i * n + i] = d_ii;
+                for j in 0..i {
+                    let s = dist[i * n + j] * s5;
+                    let v = a2 * (1.0 + s + s * s / 3.0) * (-s).exp();
+                    l_mat[i * n + j] = v;
+                    l_mat[j * n + i] = v;
+                }
+            }
+            if cholesky_f64(&mut l_mat, n).is_err() {
+                return f64::NEG_INFINITY;
+            }
+        }
+        EssAsisKernelSpec::ScaledBaseMatrix {
+            base_matrix,
+            diag_jitter,
+            scale_expr,
+            is_cholesky,
+        } => {
+            if base_matrix.len() != n * n || diag_jitter.len() != n {
+                return f64::NEG_INFINITY;
+            }
+            let scale = scale_expr.eval_val(phi, tape_sc);
+            if !(scale.is_finite() && scale > 0.0) {
+                return f64::NEG_INFINITY;
+            }
+            if *is_cholesky {
+                for i in 0..n {
+                    for j in 0..=i {
+                        l_mat[i * n + j] = scale * base_matrix[i * n + j];
+                    }
+                    if !(l_mat[i * n + i] > 0.0 && l_mat[i * n + i].is_finite()) {
+                        return f64::NEG_INFINITY;
+                    }
+                }
+            } else {
+                for i in 0..n {
+                    let d_ii = scale * base_matrix[i * n + i] + diag_jitter[i];
+                    if !(d_ii.is_finite() && d_ii > 0.0) {
+                        return f64::NEG_INFINITY;
+                    }
+                    l_mat[i * n + i] = d_ii;
+                    for j in 0..i {
+                        let v = scale * base_matrix[i * n + j];
+                        l_mat[i * n + j] = v;
+                        l_mat[j * n + i] = v;
+                    }
+                }
+                if cholesky_f64(&mut l_mat, n).is_err() {
+                    return f64::NEG_INFINITY;
+                }
+            }
+        }
+    }
+
+    // Solve `L * work = f - mu(φ)` for `log N(f | mu, L L^T)`.
+    let mut work = vec![0.0_f64; n];
+    for i in 0..n {
+        let mu_i = spec.mean_exprs[i].eval_val(phi, tape_sc);
+        if !mu_i.is_finite() {
+            return f64::NEG_INFINITY;
+        }
+        let diag = l_mat[i * n + i];
+        if !(diag > 0.0 && diag.is_finite()) {
+            return f64::NEG_INFINITY;
+        }
+        let mut s = f[i] - mu_i;
+        for j in 0..i {
+            s -= l_mat[i * n + j] * work[j];
+        }
+        work[i] = s / diag;
+    }
+    let quad: f64 = work.iter().map(|v| v * v).sum();
+    let log_det_l: f64 = (0..n).map(|i| l_mat[i * n + i].ln()).sum();
+    let lp_f = -0.5 * quad - log_det_l - (n as f64) * HALF_LN_2PI;
+    if !lp_f.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+
+    // Evaluate observation log-likelihood `log L(y | f, φ)`.
+    let lp_lik = match &spec.likelihood {
+        EssAsisLikelihoodSpec::PoissonLog {
+            counts,
+            log_offset,
+            linear_shift_expr,
+        } => {
+            if counts.len() != n || log_offset.len() != n {
+                return f64::NEG_INFINITY;
+            }
+            let shift = linear_shift_expr
+                .as_ref()
+                .map_or(0.0, |e| e.eval_val(phi, tape_sc));
+            if !shift.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            let mut s = 0.0_f64;
+            for i in 0..n {
+                let eta = log_offset[i] + shift + f[i];
+                if !eta.is_finite() || eta > 500.0 || counts[i] < 0.0 || !counts[i].is_finite() {
+                    return f64::NEG_INFINITY;
+                }
+                s += counts[i] * eta - eta.exp() - lgamma(counts[i] + 1.0);
+            }
+            s
+        }
+        EssAsisLikelihoodSpec::BernoulliLogit {
+            y,
+            offset,
+            linear_shift_expr,
+        } => {
+            if y.len() != n || offset.len() != n {
+                return f64::NEG_INFINITY;
+            }
+            let shift = linear_shift_expr
+                .as_ref()
+                .map_or(0.0, |e| e.eval_val(phi, tape_sc));
+            if !shift.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            let mut s = 0.0_f64;
+            for i in 0..n {
+                let e = offset[i] + shift + f[i];
+                if !e.is_finite() {
+                    return f64::NEG_INFINITY;
+                }
+                let sp = if e >= 0.0 {
+                    e + (-e).exp().ln_1p()
+                } else {
+                    e.exp().ln_1p()
+                };
+                s += y[i] * e - sp;
+            }
+            s
+        }
+        EssAsisLikelihoodSpec::BinomialLogit {
+            successes,
+            trials,
+            offset,
+            linear_shift_expr,
+        } => {
+            if successes.len() != n || trials.len() != n || offset.len() != n {
+                return f64::NEG_INFINITY;
+            }
+            let shift = linear_shift_expr
+                .as_ref()
+                .map_or(0.0, |e| e.eval_val(phi, tape_sc));
+            if !shift.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            let mut s = 0.0_f64;
+            for i in 0..n {
+                let e = offset[i] + shift + f[i];
+                if !e.is_finite() {
+                    return f64::NEG_INFINITY;
+                }
+                let sp = if e >= 0.0 {
+                    e + (-e).exp().ln_1p()
+                } else {
+                    e.exp().ln_1p()
+                };
+                let c = lgamma(trials[i] + 1.0)
+                    - lgamma(successes[i] + 1.0)
+                    - lgamma(trials[i] - successes[i] + 1.0);
+                s += c + successes[i] * e - trials[i] * sp;
+            }
+            s
+        }
+        EssAsisLikelihoodSpec::StudentT {
+            y,
+            offset,
+            df_expr,
+            scale_expr,
+            linear_shift_expr,
+        } => {
+            if y.len() != n || offset.len() != n {
+                return f64::NEG_INFINITY;
+            }
+            let nu = df_expr.eval_val(phi, tape_sc);
+            let scale = scale_expr.eval_val(phi, tape_sc);
+            let shift = linear_shift_expr
+                .as_ref()
+                .map_or(0.0, |e| e.eval_val(phi, tape_sc));
+            if !(nu.is_finite()
+                && nu > 0.0
+                && scale.is_finite()
+                && scale > 0.0
+                && shift.is_finite())
+            {
+                return f64::NEG_INFINITY;
+            }
+            let half_nup1 = f64::midpoint(nu, 1.0);
+            let c0 = lgamma(half_nup1)
+                - lgamma(0.5 * nu)
+                - 0.5 * (nu * core::f64::consts::PI).ln()
+                - scale.ln();
+            let inv_nu_s2 = 1.0 / (nu * scale * scale);
+            let mut s = (n as f64) * c0;
+            for i in 0..n {
+                let r = y[i] - (offset[i] + shift + f[i]);
+                s -= half_nup1 * (r * r * inv_nu_s2).ln_1p();
+            }
+            s
+        }
+        EssAsisLikelihoodSpec::Normal {
+            y,
+            offset,
+            scale_expr,
+            linear_shift_expr,
+        } => {
+            if y.len() != n || offset.len() != n {
+                return f64::NEG_INFINITY;
+            }
+            let scale = scale_expr.eval_val(phi, tape_sc);
+            let shift = linear_shift_expr
+                .as_ref()
+                .map_or(0.0, |e| e.eval_val(phi, tape_sc));
+            if !(scale.is_finite() && scale > 0.0 && shift.is_finite()) {
+                return f64::NEG_INFINITY;
+            }
+            let inv_s2 = 1.0 / (scale * scale);
+            let mut rss = 0.0_f64;
+            for i in 0..n {
+                let r = y[i] - (offset[i] + shift + f[i]);
+                rss += r * r;
+            }
+            -0.5 * rss * inv_s2 - (n as f64) * (scale.ln() + HALF_LN_2PI)
+        }
+    };
+    let tot = lp_phi + lp_f + lp_lik;
+    if tot.is_finite() {
+        tot
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
+/// Verify multi-scale numerical equivalence between `spec` and `graph` (compiled non-opaque
+/// factors + live `OpaqueLeaf` handles + block bijector Jacobians) across small (`|f| <= 0.45`),
+/// medium (`|f| ~ 2.5`), wide (`|f| ~ 12.0`), and per-coordinate probes.
+fn verify_ess_asis_spec_matches_factor_graph(
+    graph: &FactorGraph,
+    spec: &EssAsisGpSpec,
+    compiled_phi: &CompiledDensity,
+) -> Result<(), String> {
+    const SEMANTIC_REL_TOL: f64 = 1e-9;
+
+    let total_dim = graph.dim();
+    let d_phi = spec.phi_coords.len();
+    let n = spec.n_latent;
+    let total_con: usize = graph.blocks().iter().map(|b| b.con_dim).sum();
+
+    // Build compiled evaluator for all non-opaque factors (preserving all `VarBlock` bijectors).
+    let mut non_opaque_fg = FactorGraph::new();
+    for b in graph.blocks() {
+        non_opaque_fg
+            .add_block(&b.name, b.ty.clone(), &b.shape, b.replicated)
+            .map_err(|e| format!("clone block `{}`: {e}", b.name))?;
+    }
+    let mut opaque_factors = Vec::new();
+    for gf in graph.factors() {
+        if let FactorKind::OpaqueLeaf(op) = &gf.kind {
+            let handle = op.handle.as_ref().ok_or_else(|| {
+                format!(
+                    "opaque factor `{}` (`{}`) lacks evaluator handle",
+                    gf.label, op.name
+                )
+            })?;
+            opaque_factors.push((gf, Arc::clone(handle)));
+        } else {
+            non_opaque_fg
+                .add_compiled_factor(gf.clone())
+                .map_err(|e| format!("clone factor `{}`: {e}", gf.label))?;
+        }
+    }
+    let compiled_non_opaque = if non_opaque_fg.factors().is_empty() {
+        None
+    } else {
+        Some(
+            CompiledDensity::compile(&non_opaque_fg)
+                .map_err(|e| format!("compile non-opaque graph factors: {e}"))?,
+        )
+    };
+
+    let mut graph_sc = DensityScratch::default();
+    let mut phi_sc = DensityScratch::default();
+    let mut tape_sc = TapeScratch::default();
+    let mut con_buf = vec![0.0_f64; total_con];
+    let mut tape_vals = Vec::new();
+    let mut arg_vals = Vec::new();
+
+    let mut eval_graph = |u: &[f64]| -> Result<f64, String> {
+        let mut bijector_jac = 0.0_f64;
+        for b in graph.blocks() {
+            if b.ty.is_discrete() {
+                return Err(format!("discrete block `{}` unsupported", b.name));
+            }
+            let jac = b.ty.constrain(
+                &u[b.unc_offset..b.unc_offset + b.unc_dim],
+                &mut con_buf[b.con_offset..b.con_offset + b.con_dim],
+            );
+            bijector_jac += jac;
+        }
+        let mut lp = match &compiled_non_opaque {
+            Some(cd) => cd.log_density(u, &mut graph_sc),
+            None => bijector_jac,
+        };
+        if !lp.is_finite() {
+            return Ok(f64::NEG_INFINITY);
+        }
+        for (gf, handle) in &opaque_factors {
+            eval_local_tape_vals(&gf.tape, &con_buf, &mut tape_vals)?;
+            arg_vals.clear();
+            for &a in &gf.args {
+                let v = *tape_vals.get(a as usize).ok_or_else(|| {
+                    format!("opaque factor `{}` arg root out of bounds", gf.label)
+                })?;
+                arg_vals.push(v);
+            }
+            let op_lp = handle.log_density(&arg_vals);
+            if !op_lp.is_finite() {
+                return Ok(f64::NEG_INFINITY);
+            }
+            lp += op_lp;
+        }
+        Ok(if lp.is_finite() {
+            lp
+        } else {
+            f64::NEG_INFINITY
+        })
+    };
+
+    let base_phi = match &spec.initial_phi {
+        Some(init) if init.len() == d_phi && init.iter().all(|v| v.is_finite()) => init.clone(),
+        _ => vec![0.0_f64; d_phi],
+    };
+    let phi_a: Vec<f64> = (0..d_phi)
+        .map(|j| base_phi[j] + 0.13 * (((j % 5) as f64) - 2.0) + 0.05)
+        .collect();
+    let phi_b: Vec<f64> = (0..d_phi)
+        .map(|j| base_phi[j] - 0.14 * (((j % 7) as f64) - 3.0) - 0.07)
+        .collect();
+
+    // Multi-scale probe suite: (phi, f, required_finite).
+    let mut probes: Vec<(Vec<f64>, Vec<f64>, bool)> = Vec::new();
+    let f_small: [Vec<f64>; 4] = [
+        (0..n)
+            .map(|i| 0.35 * ((i as f64) * 1.13 + 0.37).sin() + 0.11)
+            .collect(),
+        (0..n)
+            .map(|i| -0.41 * ((i as f64) * 0.89 + 1.11).cos() - 0.09)
+            .collect(),
+        (0..n)
+            .map(|i| 0.29 * ((i as f64) * 0.73 - 0.51).cos() + 0.07)
+            .collect(),
+        (0..n)
+            .map(|i| -0.33 * ((i as f64) * 1.27 + 0.19).sin() - 0.13)
+            .collect(),
+    ];
+    for (k, fv) in f_small.iter().enumerate() {
+        probes.push((
+            if k < 2 { phi_a.clone() } else { phi_b.clone() },
+            fv.clone(),
+            true,
+        ));
+    }
+    // Medium amplitude (`|f| ~ 2.5`) probes.
+    probes.push((
+        phi_a.clone(),
+        (0..n)
+            .map(|i| 2.4 * ((i as f64) * 0.97 + 0.41).cos() + 0.25)
+            .collect(),
+        false,
+    ));
+    probes.push((
+        phi_b.clone(),
+        (0..n)
+            .map(|i| -2.6 * ((i as f64) * 1.23 - 0.33).sin() - 0.2)
+            .collect(),
+        false,
+    ));
+    // Wide amplitude (`|f| ~ 12.0`) probes (both positive and negative tails).
+    probes.push((
+        phi_a.clone(),
+        (0..n)
+            .map(|i| 12.0 * ((i as f64) * 0.83 + 0.29).cos())
+            .collect(),
+        false,
+    ));
+    probes.push((
+        phi_b.clone(),
+        (0..n)
+            .map(|i| -12.0 * ((i as f64) * 1.07 + 0.17).sin())
+            .collect(),
+        false,
+    ));
+    // Per-coordinate perturbations on representative latent coords (`0`, `n/2`, `n-1`) and all `phi`.
+    for &idx in &[0_usize, n / 2, n - 1] {
+        for sign in [3.0_f64, -3.0_f64] {
+            let mut fv = f_small[0].clone();
+            fv[idx] = sign;
+            probes.push((phi_a.clone(), fv, false));
+        }
+    }
+    for j in 0..d_phi {
+        for delta in [0.35_f64, -0.35_f64] {
+            let mut pv = base_phi.clone();
+            pv[j] += delta;
+            probes.push((pv, f_small[1].clone(), false));
+        }
+    }
+
+    let mut u = vec![0.0_f64; total_dim];
+    let mut anchor: Option<(f64, f64)> = None;
+    let mut non_small_finite_checked = 0_usize;
+
+    for (p_idx, (phi, f, required_finite)) in probes.iter().enumerate() {
+        for (&idx, &val) in spec.phi_coords.iter().zip(phi.iter()) {
+            u[idx] = val;
+        }
+        for (&idx, &val) in spec.latent_coords.iter().zip(f.iter()) {
+            u[idx] = val;
+        }
+        let lp_graph = eval_graph(&u)?;
+        let lp_spec =
+            eval_ess_asis_spec_joint(spec, compiled_phi, phi, f, &mut phi_sc, &mut tape_sc);
+        match (lp_graph.is_finite(), lp_spec.is_finite()) {
+            (false, false) => {
+                if *required_finite {
+                    return Err(format!(
+                        "semantic probe {p_idx} produced non-finite density on both graph and spec"
+                    ));
+                }
+                continue;
+            }
+            (true, false) | (false, true) => {
+                return Err(format!(
+                    "semantic probe {p_idx} finiteness mismatch: graph={lp_graph}, spec={lp_spec}"
+                ));
+            }
+            (true, true) => {}
+        }
+        if let Some((g0, s0)) = anchor {
+            let d_graph = lp_graph - g0;
+            let d_spec = lp_spec - s0;
+            let err = (d_spec - d_graph).abs();
+            let scale = 1.0_f64.max(d_spec.abs()).max(d_graph.abs());
+            if !err.is_finite() || err > SEMANTIC_REL_TOL * scale {
+                return Err(format!(
+                    "semantic probe {p_idx} density mismatch: d_spec={d_spec}, d_graph={d_graph}, err={err}"
+                ));
+            }
+        } else {
+            anchor = Some((lp_graph, lp_spec));
+        }
+        if !*required_finite {
+            non_small_finite_checked += 1;
+        }
+    }
+
+    if anchor.is_none() || non_small_finite_checked == 0 {
+        return Err(
+            "semantic verification failed: insufficient finite multi-scale probes agreed".into(),
+        );
+    }
+    Ok(())
 }
 
 /// Verify two tape sub-DAGs are structurally identical up to `phi_pos` slot remapping.

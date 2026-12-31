@@ -97,10 +97,11 @@ pub use bym2_transport::{
 };
 pub use elliptical_asis::{
     ESS_ASIS_CERT_PROBE_EVALS, ESS_ASIS_MAX_LATENT_DIM, ESS_ASIS_MAX_PHI_DIM,
-    ESS_ASIS_MIN_LATENT_DIM, ESS_ASIS_MIN_WARMUP_RAM_ACCEPT, ESS_ASIS_POST_AUDIT_PER_CHAIN,
+    ESS_ASIS_MIN_LATENT_DIM, ESS_ASIS_MIN_WARMUP_RAM_ACCEPT, ESS_ASIS_POST_AUDIT_SPREAD_PER_CHAIN,
     ESS_ASIS_SHARPNESS_THRESHOLD, ESS_MAX_SHRINK_ITERS, EssAsisConfig, EssAsisDeclineReason,
     EssAsisError, EssAsisOutput, EssAsisRunOutcome, EssAsisSpecModel, GaussianPriorLatentModel,
-    WarmupSharpnessProbe, run_ess_asis, supports_output_request,
+    WarmupSharpnessProbe, ess_asis_max_audit_evals_per_chain, run_ess_asis,
+    supports_output_request,
 };
 pub use fisher_damping::{FisherDampingConfig, WarmupDisagreementConfig};
 pub use frozen_transport::{
@@ -5329,8 +5330,8 @@ fn run_on_target<T: Target + Sync>(
                     let n_warmup = cfg.warmup_steps.unwrap_or(600).max(100);
                     let ea_defaults = EssAsisConfig::default();
                     let dep_lik_phi = ea_spec.likelihood().depends_on_phi();
-                    let audit_reserve =
-                        (n_chains as u64).saturating_mul(ESS_ASIS_POST_AUDIT_PER_CHAIN as u64);
+                    let audit_reserve = (n_chains as u64)
+                        .saturating_mul(ess_asis_max_audit_evals_per_chain(d, n) as u64);
                     // Realistic expected cost per sweep per chain:
                     // ~4 ESS contractions per `f | φ` step + centered `φ | f` MH
                     // (1 Cholesky + optional likelihood) + non-centered `φ | ε` MH
