@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
+pub mod conjugate;
 pub mod dense_gp;
 pub mod dynamic_block;
 pub mod fp_stabilize;
@@ -21,6 +22,15 @@ pub mod provenance;
 pub mod runtime;
 
 pub use cache::{COMPILER_ABI_VERSION, DEFAULT_PLAN_CACHE_CAP, PlanCache};
+pub use conjugate::{
+    ConjugateFamily, ConjugateObsAccess, ConjugateObsFactor, ConjugateObsWitness,
+    ConjugateProofScope, NonGaussianConjugateElimination, NonGaussianConjugateWitness,
+    RULE_CONJUGATE_BETA_BINOMIAL, RULE_CONJUGATE_DIRICHLET_MULTINOMIAL,
+    RULE_CONJUGATE_GAMMA_POISSON, THEOREM_CONJUGATE_BETA_BINOMIAL,
+    THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED, THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL,
+    THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY, THEOREM_CONJUGATE_GAMMA_POISSON,
+    THEOREM_CONJUGATE_GAMMA_POISSON_PLATED, eliminate_non_gaussian_conjugate,
+};
 pub use dense_gp::{
     DenseGpAnalysis, DenseGpCertDecline, DenseGpCertDeclineReason, DenseGpDecline,
     DenseGpDeclineReason, DenseGpElimination, DenseGpKernelSummary, DenseGpMatch, DenseGpObsIndex,
@@ -47,19 +57,23 @@ pub use numenomics_cert::{
     CertError, CertWitness, DenseGpWitness, DynamicBlockLinearTermWitness, DynamicBlockMarkovPrior,
     DynamicBlockObsWitness, DynamicBlockTermAccess, DynamicBlockVarWitness, DynamicBlockWitness,
     FpRewriteRule, FpRewriteSite, FpStabilizeWitness, HmmEmissionArg, HmmMarginalWitness,
-    KERNEL_DENSE_GP_MARGINAL, KERNEL_DENSE_GP_MATHERON, KERNEL_DYNAMIC_BLOCK_MARGINAL,
-    KERNEL_DYNAMIC_BLOCK_RECONSTRUCT, KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR,
-    KERNEL_LOGQUAD_MULTI_OBS_COND_PREC, KERNEL_LOGQUAD_MULTI_OBS_MARGINAL,
-    LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness, LogQuadMultiObsBlockDiagWitness,
-    LogQuadNonCenteredBlockDiagMvWitness, LogQuadNonCenteredBlockDiagWitness,
-    MultiObsFactorWitness, NonCenterWitness, NonCenteredMvTermWitness, ObsIndexSpec,
-    RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
-    RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV,
-    RULE_NON_CENTER, RewriteCertificate, THEOREM_DENSE_GP_MARGINAL, THEOREM_DYNAMIC_BLOCK_MARGINAL,
-    THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG,
-    THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
-    THEOREM_LOGQUAD_NC_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
-    dense_gp_positivity_obligation, emit_dense_gp_positivity_cert, verify_certificate,
+    KERNEL_CONJUGATE_BETA_BINOMIAL_MARGINAL, KERNEL_CONJUGATE_BETA_BINOMIAL_RECONSTRUCT,
+    KERNEL_CONJUGATE_DIRICHLET_MULTINOMIAL_MARGINAL,
+    KERNEL_CONJUGATE_DIRICHLET_MULTINOMIAL_RECONSTRUCT, KERNEL_CONJUGATE_GAMMA_POISSON_MARGINAL,
+    KERNEL_CONJUGATE_GAMMA_POISSON_RECONSTRUCT, KERNEL_DENSE_GP_MARGINAL, KERNEL_DENSE_GP_MATHERON,
+    KERNEL_DYNAMIC_BLOCK_MARGINAL, KERNEL_DYNAMIC_BLOCK_RECONSTRUCT,
+    KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR, KERNEL_LOGQUAD_MULTI_OBS_COND_PREC,
+    KERNEL_LOGQUAD_MULTI_OBS_MARGINAL, LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness,
+    LogQuadMultiObsBlockDiagWitness, LogQuadNonCenteredBlockDiagMvWitness,
+    LogQuadNonCenteredBlockDiagWitness, MultiObsFactorWitness, NonCenterWitness,
+    NonCenteredMvTermWitness, ObsIndexSpec, RULE_FP_STABILIZE, RULE_HMM_MARGINAL,
+    RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
+    RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate,
+    THEOREM_DENSE_GP_MARGINAL, THEOREM_DYNAMIC_BLOCK_MARGINAL, THEOREM_FP_STABILIZE,
+    THEOREM_HMM_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV,
+    THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG,
+    THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER, dense_gp_positivity_obligation,
+    emit_dense_gp_positivity_cert, verify_certificate,
 };
 pub use numenomics_ir::ModelGraph;
 pub use plan::{

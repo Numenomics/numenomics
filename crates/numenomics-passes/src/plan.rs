@@ -1,5 +1,6 @@
 //! Fixed pass stack (Passes 0..6) and user-facing `explain()` reporting (RFC §4.3, §5.2).
 
+use crate::conjugate::{NonGaussianConjugateElimination, eliminate_non_gaussian_conjugate};
 use crate::dense_gp::{
     DenseGpAnalysis, DenseGpCertDecline, DenseGpElimination, collect_dense_gp_referenced_vars,
     dense_gp_bindable_in_density, dense_gp_decline_decisions, eliminate_dense_gp,
@@ -21,7 +22,8 @@ use crate::logquad_nc::{
 };
 use crate::non_center::{NonCenterRewrite, non_center_one_with_reserved};
 use numenomics_cert::{
-    CertError, CertWitness, ObsIndexSpec, RewriteCertificate, verify_certificate,
+    CertError, CertWitness, ConjugateFamily, ConjugateObsAccess, ObsIndexSpec, RewriteCertificate,
+    verify_certificate,
 };
 use numenomics_model::{
     Atom, BijectorKind, BijectorTerm, CheckError, Constrained, ContentHash, Decision,
@@ -152,6 +154,9 @@ pub struct CompiledPlan {
     /// Certified Pass 4 dynamic sparse Gaussian block eliminations
     /// (`Cascade.Transforms.DynamicBlock.dynamicBlock_logMarginal_deriv`) applied in order.
     pub dynamic_block_eliminations: Vec<DynamicBlockElimination>,
+    /// Certified Pass 4 non-Gaussian conjugate eliminations
+    /// (`NumenomicsPPL.V010StructuralPasses` Section 1, `pudding@7693f8fb`) applied in order.
+    pub conjugate_eliminations: Vec<NonGaussianConjugateElimination>,
     /// Read-only Pass 4 dense GP structural discovery & decline diagnostics for uneliminated
     /// candidate GP blocks (`#186`).
     pub dense_gp_analysis: DenseGpAnalysis,
@@ -186,6 +191,7 @@ impl CompiledPlan {
                 + self.nc_mv_eliminations.len()
                 + self.dense_gp_eliminations.len()
                 + self.dynamic_block_eliminations.len()
+                + self.conjugate_eliminations.len()
                 + self.non_centerings.len(),
         );
         for fp in &self.fp_stabilizations {
@@ -280,6 +286,21 @@ impl CompiledPlan {
                 certificate: &db.certificate,
             });
         }
+        for conj in &self.conjugate_eliminations {
+            let family = match conj.family {
+                ConjugateFamily::BetaBinomial => "Beta-Binomial conjugacy",
+                ConjugateFamily::GammaPoisson => "Gamma-Poisson conjugacy",
+                ConjugateFamily::DirichletMultinomial => "Dirichlet-Multinomial conjugacy",
+            };
+            steps.push(PlanCertificateStep {
+                pass: 4,
+                target: Cow::Borrowed(&conj.eliminated_name),
+                family,
+                evidence: &conj.rewrite.evidence,
+                post: &conj.rewrite.post,
+                certificate: &conj.certificate,
+            });
+        }
         for nc in &self.non_centerings {
             steps.push(PlanCertificateStep {
                 pass: 5,
@@ -362,6 +383,10 @@ impl CompiledPlan {
             verify_dynamic_block_wrapper_matches_cert(step_pre, db)?;
             step_pre = &db.rewrite.post;
         }
+        for conj in &self.conjugate_eliminations {
+            verify_conjugate_wrapper_matches_cert(step_pre, conj)?;
+            step_pre = &conj.rewrite.post;
+        }
         Ok(())
     }
 
@@ -401,7 +426,8 @@ impl CompiledPlan {
             || !self.multi_obs_eliminations.is_empty()
             || !self.mv_eliminations.is_empty()
             || !self.nc_mv_eliminations.is_empty()
-            || !self.dynamic_block_eliminations.is_empty();
+            || !self.dynamic_block_eliminations.is_empty()
+            || !self.conjugate_eliminations.is_empty();
         let has_dense_gp = !self.dense_gp_eliminations.is_empty();
         let recon_note = if !self.hmm_marginals.is_empty() && (has_gauss_elim || has_dense_gp) {
             "FFBS + exact conditional reconstruction enabled"
@@ -508,6 +534,7 @@ fn compile_with_passes(
     let mut nc_mv_eliminations = Vec::new();
     let mut dense_gp_eliminations = Vec::new();
     let mut dynamic_block_eliminations = Vec::new();
+    let mut conjugate_eliminations = Vec::new();
     let mut dense_gp_analysis = DenseGpAnalysis::default();
     let mut dense_gp_cert_declines = Vec::new();
     let mut non_centerings = Vec::new();
@@ -637,6 +664,12 @@ fn compile_with_passes(
                 dynamic_block_eliminations.push(db);
             }
             decisions.extend(db_declines);
+        }
+        while let Some(conj) = eliminate_non_gaussian_conjugate(&current)? {
+            opts.admit(&conj.rewrite, &conj.certificate)?;
+            decisions.push(conj.rewrite.explain.clone());
+            current = conj.rewrite.post.clone();
+            conjugate_eliminations.push(conj);
         }
         decisions.extend(skipped_logquad_decisions(&current));
     }
@@ -837,6 +870,9 @@ fn compile_with_passes(
                         collect_expr_vars(&current, coef, &mut db_refs);
                     }
                     collect_expr_vars(&current, v.prior_sd, &mut db_refs);
+                    if let Some(sd0) = mp.init_sd {
+                        collect_expr_vars(&current, sd0, &mut db_refs);
+                    }
                 }
             }
             for o in &db.obs_factors {
@@ -910,6 +946,7 @@ fn compile_with_passes(
         nc_mv_eliminations,
         dense_gp_eliminations,
         dynamic_block_eliminations,
+        conjugate_eliminations,
         dense_gp_analysis,
         dense_gp_cert_declines,
         non_centerings,
@@ -1749,6 +1786,102 @@ fn verify_dynamic_block_wrapper_matches_cert(
     Ok(())
 }
 
+fn verify_conjugate_wrapper_matches_cert(
+    step_pre: &Density<Constrained>,
+    conj: &NonGaussianConjugateElimination,
+) -> Result<(), CertError> {
+    let CertWitness::NonGaussianConjugate(w) = &conj.certificate.witness else {
+        return Err(CertError::InvalidConjugate(
+            "NonGaussianConjugateElimination does not carry a NonGaussianConjugateWitness".into(),
+        ));
+    };
+    let Some(name) = lookup_var_name(step_pre, w.eliminated_var) else {
+        return Err(CertError::InvalidEliminatedVar(
+            w.eliminated_var,
+            "missing from step pre-density".into(),
+        ));
+    };
+    let expected_plate_name = match w.plate_dim {
+        None => None,
+        Some(d) => Some(
+            lookup_dim_name(step_pre, d)
+                .ok_or_else(|| CertError::InvalidConjugate("plate_dim missing from pre".into()))?
+                .to_owned(),
+        ),
+    };
+    let expected_event_name = match w.event_dim {
+        None => None,
+        Some(d) => Some(
+            lookup_dim_name(step_pre, d)
+                .ok_or_else(|| CertError::InvalidConjugate("event_dim missing from pre".into()))?
+                .to_owned(),
+        ),
+    };
+    if conj.family != w.family
+        || conj.eliminated_var != w.eliminated_var
+        || conj.eliminated_name != name
+        || conj.plate_dim != w.plate_dim
+        || conj.plate_dim_name != expected_plate_name
+        || conj.event_dim != w.event_dim
+        || conj.event_dim_name != expected_event_name
+        || conj.prior_factor_id != w.prior_factor_id
+        || conj.prior_param1 != w.prior_param1
+        || conj.prior_param2 != w.prior_param2
+        || conj.marginal_factor_id != w.marginal_factor_id
+        || conj.reconstruct_expr != w.reconstruct_expr
+        || conj.obs_factors.len() != w.obs_factors.len()
+    {
+        return Err(CertError::InvalidConjugate(format!(
+            "NonGaussianConjugateElimination `{}` diverges from certified witness",
+            conj.eliminated_name
+        )));
+    }
+    for (o, wo) in conj.obs_factors.iter().zip(&w.obs_factors) {
+        let Some(obs_var_name) = lookup_var_name(step_pre, wo.obs_var) else {
+            return Err(CertError::InvalidObsFactor(
+                "obs_var missing from step pre-density".into(),
+            ));
+        };
+        let expected_index_name = match wo.access {
+            ConjugateObsAccess::IndexedMap { index_map_var, .. } => Some(
+                lookup_var_name(step_pre, index_map_var)
+                    .ok_or_else(|| {
+                        CertError::InvalidObsFactor("index_map_var missing from pre".into())
+                    })?
+                    .to_owned(),
+            ),
+            ConjugateObsAccess::Shared { .. } | ConjugateObsAccess::DirectPlate => None,
+        };
+        if o.factor_id != wo.factor_id
+            || o.access != wo.access
+            || o.obs_var != wo.obs_var
+            || o.obs_var_name != obs_var_name
+            || o.aux_expr != wo.aux_expr
+            || o.index_map_name != expected_index_name
+        {
+            return Err(CertError::InvalidConjugate(format!(
+                "NonGaussianConjugateElimination obs factor {:?} diverges from certified witness",
+                o.factor_id
+            )));
+        }
+    }
+    match &conj.rewrite.reconstruct.kind {
+        KernelKind::ConjugateConditional {
+            eliminated,
+            family,
+            spec,
+        } if *eliminated == w.eliminated_var
+            && *family == w.family.posterior_dist()
+            && *spec == w.reconstruct_expr => {}
+        _ => {
+            return Err(CertError::InvalidConjugate(
+                "NonGaussianConjugateElimination reconstruct kernel diverges from witness".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn verify_non_center_wrapper_matches_post(nc: &NonCenterRewrite) -> Result<(), CertError> {
     let CertWitness::NonCenter(w) = &nc.certificate.witness else {
         return Err(CertError::InvalidNonCenter(format!(
@@ -1885,9 +2018,11 @@ fn apply_pass6_bijectors(
                 BijectorKind::IntervalLogit { .. } => "Logit",
                 BijectorKind::Simplex { .. } => "Simplex",
                 BijectorKind::OrderedExp { .. } => "OrderedExp",
+                BijectorKind::PositiveOrdered { .. } => "PositiveOrdered",
                 BijectorKind::ZeroSum { .. } => "ZeroSum",
                 BijectorKind::CholCorr { .. } => "CholCorr",
                 BijectorKind::SpdChol { .. } => "SpdChol",
+                BijectorKind::Spd { .. } => "Spd",
                 BijectorKind::UnitVector { .. } => "UnitVector",
                 BijectorKind::Identity => "Id",
             };

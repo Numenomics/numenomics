@@ -44,7 +44,9 @@
 
 use crate::any_reachable;
 use crate::effects::operands;
-use numenomics_cert::{AssumedEntry, ProvenRewriteEntry, UnverifiedEntry, VerificationReceipt};
+use numenomics_cert::{
+    AssumedEntry, CertWitness, ProvenRewriteEntry, UnverifiedEntry, VerificationReceipt,
+};
 use numenomics_model::{
     Atom, BijectorKind, DimId, EmitDecl, Evidence, ExprId, ExprKind, FactorKind, Literal, Model,
     ODE_RK45_LOTKA_VOLTERRA, Outcome, Posterior as _, Size, Stage, Support, Ty, VarDecl, VarId,
@@ -304,6 +306,15 @@ pub fn replay_plan_certificates(
                 ),
             });
         }
+        if let CertWitness::NonGaussianConjugate(w) = &cert.witness
+            && let Some(note) = w.trusted_composition_note()
+        {
+            assumed.push(AssumedEntry {
+                key: format!("{}:{target}:trusted_composition", cert.rule_id),
+                by: "numenomics-passes/conjugate".to_owned(),
+                reason: note.to_owned(),
+            });
+        }
         replayed.push(VerifiedCertificate {
             pass: step.pass,
             rule_id: cert.rule_id.clone(),
@@ -555,7 +566,16 @@ pub fn try_count_reduced_coords(
                     c_len
                 }
             }
-            Some(BijectorKind::SpdChol { dim }) => {
+            Some(BijectorKind::SpdChol { rows, cols }) => {
+                let m = try_resolve_dim_len(&plan.model, *rows, dim_sizes)?;
+                let n = try_resolve_dim_len(&plan.model, *cols, dim_sizes)?;
+                if m > 0 && n > 0 && n <= m && c_len.is_multiple_of(m * n) {
+                    (c_len / (m * n)) * (m * n - n * (n - 1) / 2)
+                } else {
+                    c_len
+                }
+            }
+            Some(BijectorKind::Spd { dim }) => {
                 let k = try_resolve_dim_len(&plan.model, *dim, dim_sizes)?;
                 if k > 0 && c_len.is_multiple_of(k * k) {
                     (c_len / (k * k)) * (k * (k + 1) / 2)
@@ -888,9 +908,13 @@ enum ProbeSupport {
     Upper(f64),
     Interval(f64, f64),
     Ordered(usize),
+    PositiveOrdered(usize),
     Simplex(usize),
     ZeroSum(usize),
     CholCorr(usize),
+    CholCov(usize, usize),
+    Spd(usize),
+    UnitVector(usize),
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -905,10 +929,14 @@ impl ProbeSupport {
                 Self::Interval(const_bound(plan, lo)?, const_bound(plan, hi)?)
             }
             Support::Ordered(dim) => Self::Ordered(axis(dim)),
+            Support::PositiveOrdered(dim) => Self::PositiveOrdered(axis(dim)),
             Support::Simplex(dim) => Self::Simplex(axis(dim)),
             Support::ZeroSum(dim) => Self::ZeroSum(axis(dim)),
             Support::CholCorr(dim) => Self::CholCorr(axis(dim)),
-            ref other @ (Support::Spd(_) | Support::UnitVector(_) | Support::Finite(_)) => {
+            Support::CholCov(r, c) => Self::CholCov(axis(r), axis(c)),
+            Support::Spd(dim) => Self::Spd(axis(dim)),
+            Support::UnitVector(dim) => Self::UnitVector(axis(dim)),
+            ref other @ Support::Finite(_) => {
                 return Err(format!(
                     "audit has no probe for support {other:?} of `{}`",
                     var.name
@@ -921,8 +949,13 @@ impl ProbeSupport {
     const fn row_len(&self) -> usize {
         match *self {
             Self::Real | Self::Lower(_) | Self::Upper(_) | Self::Interval(..) => 1,
-            Self::Ordered(k) | Self::Simplex(k) | Self::ZeroSum(k) => k,
-            Self::CholCorr(k) => k * k,
+            Self::Ordered(k)
+            | Self::PositiveOrdered(k)
+            | Self::Simplex(k)
+            | Self::ZeroSum(k)
+            | Self::UnitVector(k) => k,
+            Self::CholCorr(k) | Self::Spd(k) => k * k,
+            Self::CholCov(m, n) => m * n,
         }
     }
 
@@ -955,6 +988,12 @@ impl ProbeSupport {
                     Some(*acc)
                 })
                 .collect(),
+            Self::PositiveOrdered(k) => (0..k)
+                .scan(0.0, |acc, idx| {
+                    *acc += 0.25 + wave(idx);
+                    Some(*acc)
+                })
+                .collect(),
             Self::Simplex(k) => {
                 let weights: Vec<f64> = (0..k).map(|idx| 0.3 + wave(idx)).collect();
                 let total: f64 = weights.iter().sum();
@@ -979,6 +1018,46 @@ impl ProbeSupport {
                 }
                 factor
             }
+            Self::CholCov(m, n) => {
+                let mut factor = vec![0.0; m * n];
+                for i in 0..m {
+                    let max_j = i.min(n.saturating_sub(1));
+                    for j in 0..=max_j {
+                        factor[i * n + j] = if i == j {
+                            0.5 + wave(i * n + j)
+                        } else {
+                            0.5 * (2.0 * wave(i * n + j) - 1.0)
+                        };
+                    }
+                }
+                factor
+            }
+            Self::Spd(k) => {
+                let mut factor = vec![0.0; k * k];
+                for i in 0..k {
+                    for j in 0..=i {
+                        factor[i * k + j] = if i == j {
+                            0.5 + wave(i * k + j)
+                        } else {
+                            0.4 * (2.0 * wave(i * k + j) - 1.0)
+                        };
+                    }
+                }
+                let mut sigma = vec![0.0; k * k];
+                for i in 0..k {
+                    for j in 0..=i {
+                        let dot: f64 = (0..=j).map(|p| factor[i * k + p] * factor[j * k + p]).sum();
+                        sigma[i * k + j] = dot;
+                        sigma[j * k + i] = dot;
+                    }
+                }
+                sigma
+            }
+            Self::UnitVector(k) => {
+                let raw: Vec<f64> = (0..k).map(|idx| 0.3 + wave(idx)).collect();
+                let norm = raw.iter().map(|v| v * v).sum::<f64>().sqrt();
+                raw.into_iter().map(|v| v / norm).collect()
+            }
         }
     }
 
@@ -1001,6 +1080,14 @@ impl ProbeSupport {
                     (-(-d).exp()).ln_1p()
                 })
                 .sum(),
+            Self::PositiveOrdered(k) => x
+                .chunks_exact(k.max(1))
+                .map(|row| {
+                    let first = row.first().map_or(0.0, |v| v.ln());
+                    let rest: f64 = row.windows(2).map(|w| (w[1] - w[0]).ln()).sum();
+                    first + rest
+                })
+                .sum(),
             Self::Simplex(_) => x.iter().map(|v| v.ln()).sum(),
             Self::CholCorr(k) => x
                 .chunks_exact((k * k).max(1))
@@ -1018,6 +1105,28 @@ impl ProbeSupport {
                         .sum::<f64>()
                 })
                 .sum(),
+            Self::CholCov(m, n) => x
+                .chunks_exact((m * n).max(1))
+                .map(|l| (0..n).map(|i| l[i * n + i].ln()).sum::<f64>())
+                .sum(),
+            Self::Spd(k) => x
+                .chunks_exact((k * k).max(1))
+                .map(|sigma| {
+                    let mut packed = Vec::with_capacity(k * (k + 1) / 2);
+                    for i in 0..k {
+                        for j in 0..=i {
+                            packed.push(f64::midpoint(sigma[i * k + j], sigma[j * k + i]));
+                        }
+                    }
+                    let _ = numenomics_core::simd::cholesky_packed_in_place(&mut packed, k);
+                    let mut acc = (k as f64) * std::f64::consts::LN_2;
+                    for i in 0..k {
+                        acc += ((k - i + 1) as f64) * packed[i * (i + 1) / 2 + i].ln();
+                    }
+                    acc
+                })
+                .sum(),
+            Self::UnitVector(k) => -0.5 * (x.len() / k.max(1)) as f64,
         }
     }
 }
@@ -1237,6 +1346,14 @@ fn place_gaussian_latents(
         for (name, values) in var_draws {
             params.reals.insert(name, values);
         }
+    }
+
+    for (block, _conj) in plan.conjugate_eliminations.iter().enumerate() {
+        let seed = 0x9E37_79B9_7F4A_7C15_u64 ^ ((block as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+        let (name, values, block_log_cond) =
+            posterior.conditional_conjugate_draw_log_density(q, block, seed)?;
+        log_cond += block_log_cond;
+        params.reals.insert(name, values);
     }
     Ok(log_cond)
 }

@@ -276,7 +276,7 @@ impl Default for CascadeConfig {
             enable_funnel: true,
             enable_quadratic_shear: true,
             allow_dense_metric: true,
-            max_dense_dim: 100,
+            max_dense_dim: 160,
             fisher_damping: FisherDampingConfig::default(),
             warmup_disagreement_guard: WarmupDisagreementConfig::default(),
             use_omelyan_mn2: false,
@@ -1924,7 +1924,7 @@ fn run_cascade_core_mut_impl<T: Target + Sync>(
 /// `g ∈ B_d` maps `mode` within `1e-4` squared diagonal-scale units of `mode` (matching
 /// `keeps_basin_for_unfold`), certified by `‖g(m) - m‖² ≤ 4 ‖m‖²` (`signedPerm_displacement_sq_le`
 /// in `CoordinateSymmetry.lean`).
-fn mode_fixed_at_origin(basin: &DiscoveredBasin) -> bool {
+pub(super) fn mode_fixed_at_origin(basin: &DiscoveredBasin) -> bool {
     if basin.mode.is_empty() || basin.mode.len() != basin.diag_scale.len() {
         return false;
     }
@@ -2175,12 +2175,32 @@ fn try_admit_frozen_student_imh(
             return None;
         }
         if !forced && !probe_routed {
-            // Clean multimodal light-tailed mixtures (`valid.len() >= 2`, `d <= 16`) can still
-            // achieve high-acceptance frozen IMH using a high-`nu` (`nu = 30.0`) mixture + 5%
-            // defensive `nu = 3.0` component, gated by the far-shell dominance check and the exact
-            // same 96-draw held-out pilot (`emp_stat_acc >= 0.70`, `ess >= 0.35`, `k_hat <= 0.50`).
+            // Clean multimodal light-tailed mixtures (`d <= 16`) can still achieve
+            // high-acceptance frozen IMH using a high-`nu` (`nu = 30.0`) mixture + 5% defensive
+            // `nu = 3.0` component, gated by the per-basin whitened Gaussian gradient check,
+            // far-shell dominance check, and 96-draw held-out pilot (`emp_stat_acc >= 0.70`,
+            // `ess >= 0.35`, `k_hat <= 0.50`).
+            //
+            // When `CoordinateSymmetry` folded symmetric copies down to `valid.len() == 1`, check
+            // whether `valid[0]` has a non-trivial symmetry orbit (`ln_copies > 1e-6`) before
+            // declining, then unfold all symmetric copies in Step 1b with Cholesky-transformed
+            // `local_chol` so the full mixture proposal is 100% measure-preserving & unbiased.
+            let has_symmetric_orbit = j == 0
+                && valid.len() == 1
+                && d <= FROZEN_IMH_LIGHT_TAIL_MAX_DIM
+                && !probe.is_heavy_tailed
+                && !probe.rejected_by_product_t_guard
+                && !mode_fixed_at_origin(&valid[0])
+                && symmetry.is_some_and(|sym| {
+                    sym.ln_copies(&valid[0].mode, |g| {
+                        keeps_basin_for_unfold(g, &valid[0], &mut |x| probe_guard.log_density(x))
+                    }) > 1e-6
+                });
+            if probe_guard.exhausted() {
+                return None;
+            }
             if j == 0
-                && valid.len() >= 2
+                && (valid.len() >= 2 || has_symmetric_orbit)
                 && d <= FROZEN_IMH_LIGHT_TAIL_MAX_DIM
                 && !probe.is_heavy_tailed
                 && !probe.rejected_by_product_t_guard
@@ -2248,6 +2268,9 @@ fn try_admit_frozen_student_imh(
             }
             valid_with_nu = unfolded_with_nu;
         }
+    }
+    if light_tail_multimodal && valid_with_nu.len() < 2 {
+        return None;
     }
 
     // 2. Build the frozen Student-t mixture proposal (plus small defensive component if multimodal).
@@ -6237,14 +6260,31 @@ mod tests {
     #[test]
     fn v06_samples_one_of_two_mirrored_basins_and_spreads_the_draws() {
         let target = SymmetricBimodal { dim: 4, shift: 5.0 };
-        let cfg = CascadeConfig {
+        let base_cfg = CascadeConfig {
             n_chains: 2,
             draws_per_chain: 400,
             seed: 7,
             parallel_chains: false,
             ..CascadeConfig::default()
         };
-        let out = run_cascade(&target, &cfg);
+        // Default routing unfolds the symmetric orbit into `FrozenStudentImh` on clean low-D
+        // light-tailed symmetric mixtures while preserving exact 50/50 mode balance.
+        let imh_out = run_cascade(&target, &base_cfg);
+        assert!(!imh_out.abstained);
+        assert_eq!(
+            imh_out.diagnostics.kernel,
+            Some(CascadeKernel::FrozenStudentImh)
+        );
+        assert_eq!(imh_out.diagnostics.n_basins_effective, 1);
+        for share in shares(&imh_out, |x| x[0] > 0.0) {
+            assert!((share - 0.5).abs() < 0.1, "{share}");
+        }
+        // When `AdaptiveWalnuts` is selected, it samples one folded copy and spreads draws.
+        let aw_cfg = CascadeConfig {
+            force_kernel: Some(CascadeKernel::AdaptiveWalnuts),
+            ..base_cfg.clone()
+        };
+        let out = run_cascade(&target, &aw_cfg);
         assert!(!out.abstained);
         assert_eq!(out.diagnostics.kernel, Some(CascadeKernel::AdaptiveWalnuts));
         assert_eq!(out.diagnostics.n_basins_effective, 1);
@@ -6252,10 +6292,10 @@ mod tests {
         for share in shares(&out, |x| x[0] > 0.0) {
             assert!((share - 0.5).abs() < 0.1, "{share}");
         }
-        // Without it, the basins are two.
+        // Without symmetry, the basins are two.
         let cfg = CascadeConfig {
             enable_symmetry: false,
-            ..cfg
+            ..base_cfg
         };
         let out = run_cascade(&target, &cfg);
         assert!(matches!(
@@ -6269,20 +6309,48 @@ mod tests {
     /// labels exchanges the coordinates in pairs.
     #[test]
     fn v06_covers_both_labellings_of_a_mixture() {
-        let out = run_mixture(
-            &[
-                (&[-4.0, 4.0, 1.0, 2.5], &[0.4, 0.6, 0.2, 0.3]),
-                (&[4.0, -4.0, 2.5, 1.0], &[0.6, 0.4, 0.3, 0.2]),
-            ],
-            true,
-        );
-        assert_eq!(out.diagnostics.kernel, Some(CascadeKernel::AdaptiveWalnuts));
+        let parts: [(&[f64], &[f64]); 2] = [
+            (&[-4.0, 4.0, 1.0, 2.5], &[0.4, 0.6, 0.2, 0.3]),
+            (&[4.0, -4.0, 2.5, 1.0], &[0.6, 0.4, 0.3, 0.2]),
+        ];
+        // Default routing unfolds the symmetric orbit into `FrozenStudentImh` with exact balance.
+        let out = run_mixture(&parts, true);
+        assert!(matches!(
+            out.diagnostics.kernel,
+            Some(CascadeKernel::FrozenStudentImh | CascadeKernel::AdaptiveWalnuts)
+        ));
         for share in shares(&out, |x| x[0] > 0.0) {
             assert!((share - 0.5).abs() < 0.1, "{share}");
         }
         // A labelling is exchanged as a whole.
         let whole = |x: &[f64]| (x[0] > 0.0) == (x[1] < 0.0) && (x[0] > 0.0) == (x[2] > x[3]);
         assert!(shares(&out, whole).iter().all(|&s| s > 0.99));
+
+        // Explicit `AdaptiveWalnuts` path also covers both labellings via symmetry spreading.
+        let aw_cfg = CascadeConfig {
+            n_chains: 2,
+            draws_per_chain: 400,
+            seed: 7,
+            parallel_chains: false,
+            enable_symmetry: true,
+            force_kernel: Some(CascadeKernel::AdaptiveWalnuts),
+            ..CascadeConfig::default()
+        };
+        let aw_parts = parts
+            .iter()
+            .map(|&(m, s)| (m.to_vec(), s.to_vec()))
+            .collect();
+        let aw_out = run_cascade(&GaussianMixture(aw_parts), &aw_cfg);
+        assert!(!aw_out.abstained);
+        assert_eq!(
+            aw_out.diagnostics.kernel,
+            Some(CascadeKernel::AdaptiveWalnuts)
+        );
+        assert!(aw_out.diagnostics.symmetry_spread);
+        for share in shares(&aw_out, |x| x[0] > 0.0) {
+            assert!((share - 0.5).abs() < 0.1, "{share}");
+        }
+        assert!(shares(&aw_out, whole).iter().all(|&s| s > 0.99));
     }
 
     #[test]
@@ -9089,6 +9157,73 @@ mod tests {
         assert!(
             max_rel_err < 1e-9,
             "symmetry-spread T^-1 re-pull mismatch: max_rel_err={max_rel_err:.3e}"
+        );
+    }
+
+    #[test]
+    fn symmetric_bimodal_2d_admits_frozen_student_imh_with_unbiased_moments() {
+        // M1_exact_bimodal_2d: 0.5 N((-3.5, -3.5), I_2) + 0.5 N((+3.5, +3.5), I_2).
+        // CoordinateSymmetry folds both modes into a single orbit representative; FrozenStudentImh
+        // must unfold the symmetric orbit before checking `valid.len() >= 2` and sample both modes
+        // with exact unbiased moments (`E[x_j] = 0`, `Var(x_j) = 3.5^2 + 1 = 13.25`).
+        let mu = 3.5_f64;
+        let target = crate::target::FnTarget::new(
+            2,
+            move |x: &[f64]| {
+                let d1 = -0.5 * ((x[0] - mu).powi(2) + (x[1] - mu).powi(2));
+                let d2 = -0.5 * ((x[0] + mu).powi(2) + (x[1] + mu).powi(2));
+                let m = d1.max(d2);
+                m + ((d1 - m).exp() + (d2 - m).exp()).ln() - core::f64::consts::LN_2
+            },
+            move |x: &[f64], g: &mut [f64]| {
+                let d1 = -0.5 * ((x[0] - mu).powi(2) + (x[1] - mu).powi(2));
+                let d2 = -0.5 * ((x[0] + mu).powi(2) + (x[1] + mu).powi(2));
+                let m = d1.max(d2);
+                let e1 = (d1 - m).exp();
+                let e2 = (d2 - m).exp();
+                let s = e1 + e2;
+                let w1 = e1 / s;
+                let w2 = e2 / s;
+                g[0] = -w1 * (x[0] - mu) - w2 * (x[0] + mu);
+                g[1] = -w1 * (x[1] - mu) - w2 * (x[1] + mu);
+                m + s.ln() - core::f64::consts::LN_2
+            },
+        );
+        let cfg = CascadeConfig {
+            n_chains: 4,
+            draws_per_chain: 500,
+            seed: 101,
+            parallel_chains: true,
+            enable_symmetry: true,
+            ..CascadeConfig::default()
+        };
+        let out = run_cascade(&target, &cfg);
+        assert!(
+            !out.abstained,
+            "symmetric bimodal 2D abstained: {:?}",
+            out.abstain_reason
+        );
+        assert_eq!(
+            out.diagnostics.kernel,
+            Some(CascadeKernel::FrozenStudentImh),
+            "expected FrozenStudentImh on symmetric bimodal 2D, got {:?} (notes: {:?})",
+            out.diagnostics.kernel,
+            out.diagnostics.notes
+        );
+        let all_x0: Vec<f64> = out
+            .chains
+            .iter()
+            .flat_map(|ch| ch.iter().map(|x| x[0]))
+            .collect();
+        let n = all_x0.len() as f64;
+        let mean0 = all_x0.iter().sum::<f64>() / n;
+        let var0 = all_x0.iter().map(|v| (v - mean0).powi(2)).sum::<f64>() / n;
+        let pos_frac = all_x0.iter().filter(|&&v| v > 0.0).count() as f64 / n;
+        assert!(mean0.abs() < 0.35, "mean0={mean0} far from 0");
+        assert!((var0 - 13.25).abs() < 1.2, "var0={var0} far from 13.25");
+        assert!(
+            (pos_frac - 0.5).abs() < 0.06,
+            "pos_frac={pos_frac} far from 0.5"
         );
     }
 }

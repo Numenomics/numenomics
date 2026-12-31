@@ -514,14 +514,28 @@ impl Parser {
                 span = span.merge(end.span);
                 SupportSpec::Interval(Box::new(lo), Box::new(hi))
             }
-            "ordered" | "simplex" | "zero_sum" | "chol_corr" | "spd" | "unit_vector" | "finite"
-            | "index" => {
+            "chol_cov" => {
+                self.expect(&TokenKind::LBracket, "`[`")?;
+                let (rows, _) = self.expect_ident("dimension name")?;
+                let cols = if self.eat(&TokenKind::Comma).is_some() {
+                    let (c, _) = self.expect_ident("dimension name")?;
+                    c
+                } else {
+                    rows.clone()
+                };
+                let end = self.expect(&TokenKind::RBracket, "`]`")?;
+                span = span.merge(end.span);
+                SupportSpec::CholCov(rows, cols)
+            }
+            "ordered" | "positive_ordered" | "simplex" | "zero_sum" | "chol_corr" | "spd"
+            | "unit_vector" | "finite" | "index" => {
                 self.expect(&TokenKind::LBracket, "`[`")?;
                 let (dim, _) = self.expect_ident("dimension name")?;
                 let end = self.expect(&TokenKind::RBracket, "`]`")?;
                 span = span.merge(end.span);
                 match head.as_str() {
                     "ordered" => SupportSpec::Ordered(dim),
+                    "positive_ordered" => SupportSpec::PositiveOrdered(dim),
                     "simplex" => SupportSpec::Simplex(dim),
                     "zero_sum" => SupportSpec::ZeroSum(dim),
                     "chol_corr" => SupportSpec::CholCorr(dim),

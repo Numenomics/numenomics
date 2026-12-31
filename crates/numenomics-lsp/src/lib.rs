@@ -873,6 +873,17 @@ fn format_var_hover(
                 out,
                 "\n\n⚡ Automatically eliminated by Pass 4 (Dense RBF GP, Proved@{short_hash})\n- Non-deduplicating Matheron reconstruction enabled"
             );
+        } else if let Some(conj) = plan
+            .conjugate_eliminations
+            .iter()
+            .find(|e| e.eliminated_var == var.id)
+        {
+            let short_hash = &conj.certificate.digest.to_hex()[..6];
+            let _ = write!(
+                out,
+                "\n\n⚡ Automatically eliminated by Pass 4 ({:?} conjugacy, Proved@{short_hash})\n- Exact conditional reconstruction enabled",
+                conj.family
+            );
         } else if let Some(bij) = plan.bijectors.iter().find(|b| b.var == var.id) {
             let _ = write!(
                 out,
@@ -895,6 +906,10 @@ fn format_support(model: &Model, support: &Support) -> String {
             "Ordered[{}]",
             model.dim(*d).map_or("?", |x| x.name.as_str())
         ),
+        Support::PositiveOrdered(d) => format!(
+            "PositiveOrdered[{}]",
+            model.dim(*d).map_or("?", |x| x.name.as_str())
+        ),
         Support::Simplex(d) => format!(
             "Simplex[{}]",
             model.dim(*d).map_or("?", |x| x.name.as_str())
@@ -908,6 +923,20 @@ fn format_support(model: &Model, support: &Support) -> String {
                 "CholCorr[{}]",
                 model.dim(*d).map_or("?", |x| x.name.as_str())
             )
+        }
+        Support::CholCov(r, c) => {
+            if r == c {
+                format!(
+                    "CholCov[{}]",
+                    model.dim(*r).map_or("?", |x| x.name.as_str())
+                )
+            } else {
+                format!(
+                    "CholCov[{}, {}]",
+                    model.dim(*r).map_or("?", |x| x.name.as_str()),
+                    model.dim(*c).map_or("?", |x| x.name.as_str())
+                )
+            }
         }
         Support::Spd(d) => format!("Spd[{}]", model.dim(*d).map_or("?", |x| x.name.as_str())),
         Support::Finite(d) => format!("Finite[{}]", model.dim(*d).map_or("?", |x| x.name.as_str())),
@@ -934,9 +963,11 @@ const fn format_bijector_kind(kind: &BijectorKind) -> &'static str {
         BijectorKind::IntervalLogit { .. } => "Logit",
         BijectorKind::Simplex { .. } => "Simplex",
         BijectorKind::OrderedExp { .. } => "OrderedExp",
+        BijectorKind::PositiveOrdered { .. } => "PositiveOrdered",
         BijectorKind::ZeroSum { .. } => "ZeroSum",
         BijectorKind::CholCorr { .. } => "CholCorr",
         BijectorKind::SpdChol { .. } => "SpdChol",
+        BijectorKind::Spd { .. } => "Spd",
         BijectorKind::UnitVector { .. } => "UnitVector",
         BijectorKind::Identity => "Id",
     }

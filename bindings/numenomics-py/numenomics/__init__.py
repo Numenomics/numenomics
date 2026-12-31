@@ -16,6 +16,7 @@ from .import_pymc import (
     from_pymc,
 )
 from .jax_backend import sample_jax
+from .tabular import TabularDataResult, is_tabular, prepare_tabular_data
 from .ppl import (
     BernoulliLogit,
     Beta,
@@ -112,6 +113,7 @@ __all__ = [
     "Real",
     "Simplex",
     "StudentT",
+    "TabularDataResult",
     "TypeSpec",
     "Uniform",
     "Unit",
@@ -124,6 +126,7 @@ __all__ = [
     "from_numpyro",
     "from_pymc",
     "import_stan",
+    "is_tabular",
     "laplace_num",
     "log",
     "loo_compare",
@@ -132,6 +135,7 @@ __all__ = [
     "ones",
     "optimize_num",
     "pathfinder_num",
+    "prepare_tabular_data",
     "rbf",
     "sample_jax",
     "sample_num",
@@ -145,6 +149,8 @@ __all__ = [
 try:
     from ._numenomics import (
         ppl_audit,
+        ppl_bind_tabular,
+        ppl_bind_tabular_predict,
         ppl_check,
         ppl_explain,
         ppl_format,
@@ -170,6 +176,8 @@ try:
 
     __all__ += [
         "ppl_audit",
+        "ppl_bind_tabular",
+        "ppl_bind_tabular_predict",
         "ppl_check",
         "ppl_explain",
         "ppl_format",

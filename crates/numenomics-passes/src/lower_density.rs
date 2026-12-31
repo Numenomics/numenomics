@@ -6,12 +6,14 @@
 //! module and never shares evaluation kernels with the independent `numenomics-ref`
 //! Reference Interpreter.
 
+use crate::conjugate::NonGaussianConjugateElimination;
 use crate::dynamic_block::{DynamicBlockElimination, extract_sole_obs_group_index_var};
 use crate::logquad_multi_obs::MultiObsBlockDiagElimination;
 use crate::non_center::NonCenterRewrite;
 use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use crate::runtime::BoundData;
-use numenomics_cert::{DynamicBlockTermAccess, ObsIndexSpec};
+use crate::runtime::bijectors::{UNIT_VECTOR_MIN_NORM_SQ, chol_cov_packed_len, decode_flat_coords};
+use numenomics_cert::{ConjugateFamily, ConjugateObsAccess, DynamicBlockTermAccess, ObsIndexSpec};
 use numenomics_core::dense::{matrix_inverse_row_major, qr_thin_row_major};
 use numenomics_core::special::{HALF_LN_2PI, LN_PI, lgamma};
 use numenomics_ir::density_builder::{
@@ -26,7 +28,7 @@ use numenomics_model::{
     MATRIX_INVERSE_KERNEL, MapOp, Model, ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS,
     ODE_RK45_DEFAULT_RTOL, ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR,
     QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL, ScanOutput, Support,
-    VEC_LIKE_KERNEL, VarDecl, VarId, VarKind,
+    VEC_LIKE_KERNEL, VarDecl, VarId, VarKind, expr_uses_plate_index, project_broadcast_flat_index,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_1_SQRT_2, LN_2, PI};
@@ -284,6 +286,66 @@ impl DynamicBlockReconEvaluator {
     }
 }
 
+/// Precomputed data-load sufficient statistics for one Pass 4 non-Gaussian conjugate elimination.
+struct BoundConjugateStats {
+    group_count: usize,
+    event_len: usize,
+    /// Per-group (or per-(group, category)) count sums `S_{y,g}`.
+    sum_y: Vec<f64>,
+    /// Per-group auxiliary sum: failures `∑(n - y)` for Beta-Binomial, exposures `∑ e_i` for
+    /// Gamma-Poisson, unused for Dirichlet-Multinomial.
+    sum_aux: Vec<f64>,
+    /// Per-group total trials/counts `∑ n_i`.
+    sum_n: Vec<f64>,
+    /// Exact combinatorial/exposure log constant `C_g` (`ExactNorm`).
+    log_const: Vec<f64>,
+    /// True if any bound count/trial/exposure violates distribution support.
+    outside_support: bool,
+}
+
+/// One bound non-Gaussian conjugate block inside [`ConjugateReconEvaluator`].
+#[derive(Debug, Clone)]
+pub(crate) struct ConjugateReconBlock {
+    pub(crate) family: ConjugateFamily,
+    pub(crate) eliminated_name: String,
+    /// Number of independent groups `G` (`1` for an unplated scalar or simplex latent).
+    pub(crate) group_count: usize,
+    /// Number of simplex categories `K` for `DirichletMultinomial` (`1` for scalar families).
+    pub(crate) event_len: usize,
+    /// Start offset of this block's posterior parameters inside `map`'s output vector:
+    /// - `BetaBinomial`: `2 * group_count` slots (`[alpha'_0, beta'_0, ...]`)
+    /// - `GammaPoisson`: `2 * group_count` slots (`[shape'_0, rate'_0, ...]`)
+    /// - `DirichletMultinomial`: `group_count * event_len` slots (`[alpha'_{0,0}, ...]`)
+    pub(crate) param_offset: usize,
+}
+
+/// Compiled pure-Rust evaluator for Pass 4 non-Gaussian conjugate posterior parameters
+/// (`theta -> posterior Beta / Gamma / Dirichlet hyperparameters`).
+#[derive(Debug, Clone)]
+pub(crate) struct ConjugateReconEvaluator {
+    pub(crate) blocks: Vec<ConjugateReconBlock>,
+    pub(crate) map: CompiledVectorMap,
+}
+
+impl ConjugateReconEvaluator {
+    pub(crate) fn eval_flat_with_scratch(
+        &self,
+        theta: &[f64],
+        flat_out: &mut [f64],
+        scratch: &mut ProgramScratch,
+    ) -> Result<(), String> {
+        if theta.len() != self.map.dim() {
+            return Err(format!(
+                "conjugate_recon input len {} != expected {}",
+                theta.len(),
+                self.map.dim()
+            ));
+        }
+        self.map.eval_with_scratch(theta, flat_out, scratch);
+        Ok(())
+    }
+}
+
 /// Result of lowering `plan.post_constrained` (minus certified Pass 3/4/5 factors)
 /// into a batched SIMD [`CompiledDensity`].
 #[derive(Debug, Clone)]
@@ -305,6 +367,8 @@ pub(crate) struct LoweredDensity {
     pub(crate) multi_obs_recon: Option<MultiObsReconEvaluator>,
     /// Optional compiled evaluator for Pass 4 dynamic sparse Gaussian conditional sampling.
     pub(crate) dynamic_block_recon: Option<DynamicBlockReconEvaluator>,
+    /// Optional compiled evaluator for Pass 4 non-Gaussian conjugate posterior redraw parameters.
+    pub(crate) conjugate_recon: Option<ConjugateReconEvaluator>,
     pub(crate) total_u_dim: usize,
     pub(crate) total_c_dim: usize,
 }
@@ -654,6 +718,55 @@ pub(crate) fn lower_post_constrained(
         Some(DynamicBlockReconEvaluator { blocks, map })
     };
 
+    // 5e. When Pass 4 non-Gaussian conjugate eliminations are present, compute data-load
+    //     sufficient statistics once and compile a direct constrained-space posterior-parameter
+    //     map `theta -> [posterior_params...]` for exact fiberwise conditional redraws.
+    let mut bound_conjugates = Vec::with_capacity(plan.conjugate_eliminations.len());
+    for elim in &plan.conjugate_eliminations {
+        bound_conjugates.push(ctx.bind_conjugate_stats(elim, data)?);
+    }
+    let conjugate_recon = if plan.conjugate_eliminations.is_empty() {
+        None
+    } else {
+        let mut conj_ctx = LowerCtx::new(
+            density,
+            &plan.model,
+            &dim_sizes,
+            data,
+            total_constrained_dim,
+            false,
+        )?;
+        for lv in &lowered_vars {
+            let slots: Vec<Expr> = (lv.c_offset..lv.c_offset + lv.c_len)
+                .map(Expr::slot)
+                .collect();
+            conj_ctx.vars.insert(
+                lv.id,
+                SymTensor::from_vec(lv.dims.clone(), lv.shape.clone(), slots),
+            );
+        }
+        for &idx in &det_topo_order {
+            let dv = &density.deterministic_vars[idx];
+            let _ = conj_ctx.lower_det_var(dv, &nc_by_centered)?;
+        }
+        let mut blocks = Vec::with_capacity(plan.conjugate_eliminations.len());
+        let mut out_exprs = Vec::new();
+        for (elim, stats) in plan.conjugate_eliminations.iter().zip(&bound_conjugates) {
+            let param_offset = out_exprs.len();
+            let param_exprs = conj_ctx.lower_conjugate_recon_params(elim, stats)?;
+            out_exprs.extend(param_exprs);
+            blocks.push(ConjugateReconBlock {
+                family: elim.family,
+                eliminated_name: elim.eliminated_name.clone(),
+                group_count: stats.group_count,
+                event_len: stats.event_len,
+                param_offset,
+            });
+        }
+        let map = conj_ctx.builder.finish_vector_map(&out_exprs)?;
+        Some(ConjugateReconEvaluator { blocks, map })
+    };
+
     // 6. Lower EVERY surviving factor not in `claimed_factors` (strict claim-every-factor invariant).
     for f in &density.factors {
         if claimed_factors.contains(&f.id) {
@@ -678,6 +791,12 @@ pub(crate) fn lower_post_constrained(
         ctx.lower_dynamic_block_marginal(elim, data, bound)?;
     }
 
+    // 6d. Lower exact marginalized log-PMFs for every Pass 4 non-Gaussian conjugate elimination
+    //     (`NumenomicsPPL.V010StructuralPasses` Section 1, exact `ExactNorm` normalization).
+    for (elim, stats) in plan.conjugate_eliminations.iter().zip(&bound_conjugates) {
+        ctx.lower_conjugate_marginal(elim, stats)?;
+    }
+
     let always_outside_support = ctx.always_outside_support;
     let compiled = ctx.builder.finish()?;
     Ok(LoweredDensity {
@@ -688,6 +807,7 @@ pub(crate) fn lower_post_constrained(
         nc_recon,
         multi_obs_recon,
         dynamic_block_recon,
+        conjugate_recon,
         total_u_dim: total_unconstrained_dim,
         total_c_dim: total_constrained_dim,
     })
@@ -1023,43 +1143,89 @@ fn unconstrained_len_for_var(
             BijectorKind::Identity
             | BijectorKind::LowerExp { .. }
             | BijectorKind::UpperNegExp { .. }
-            | BijectorKind::IntervalLogit { .. }
-            | BijectorKind::OrderedExp { .. },
+            | BijectorKind::IntervalLogit { .. },
         ) => Ok(c_len),
-        Some(BijectorKind::Simplex { dim }) => {
+        Some(
+            BijectorKind::OrderedExp { dim }
+            | BijectorKind::PositiveOrdered { dim }
+            | BijectorKind::UnitVector { dim },
+        ) => {
             let k = dim_sizes[dim];
-            if k == 0 || c_len == 0 || !c_len.is_multiple_of(k) {
+            if k == 0 || c_len == 0 || !c_len.is_multiple_of(k) || v.ty.dims.last() != Some(dim) {
                 return Err(format!(
-                    "Simplex `{}` invalid len {c_len} for dim {k}",
+                    "{bij:?} `{}` invalid len {c_len} for trailing dim {k}",
+                    v.name
+                ));
+            }
+            Ok(c_len)
+        }
+        Some(BijectorKind::Simplex { dim } | BijectorKind::ZeroSum { dim }) => {
+            let k = dim_sizes[dim];
+            if k == 0 || c_len == 0 || !c_len.is_multiple_of(k) || v.ty.dims.last() != Some(dim) {
+                return Err(format!(
+                    "{bij:?} `{}` invalid len {c_len} for trailing dim {k}",
                     v.name
                 ));
             }
             Ok((c_len / k) * k.saturating_sub(1))
         }
-        Some(BijectorKind::ZeroSum { dim }) => {
-            let k = dim_sizes[dim];
-            if k == 0 || c_len != k {
-                return Err(format!(
-                    "ZeroSum `{}` invalid len {c_len} for dim {k}",
-                    v.name
-                ));
-            }
-            Ok(k.saturating_sub(1))
-        }
         Some(BijectorKind::CholCorr { dim }) => {
             let k = dim_sizes[dim];
-            if k == 0 || c_len != k * k {
+            let mat_len = k * k;
+            let n = v.ty.dims.len();
+            if k == 0
+                || c_len == 0
+                || !c_len.is_multiple_of(mat_len)
+                || n < 2
+                || v.ty.dims[n - 2] != *dim
+                || v.ty.dims[n - 1] != *dim
+            {
                 return Err(format!(
-                    "CholCorr `{}` invalid len {c_len} for dim {k}",
+                    "CholCorr `{}` invalid len {c_len} for trailing {k}x{k}",
                     v.name
                 ));
             }
-            Ok(k * k.saturating_sub(1) / 2)
+            Ok((c_len / mat_len) * (k * k.saturating_sub(1) / 2))
         }
-        Some(other) => Err(format!(
-            "unsupported Pass 6 bijector {other:?} on `{}`",
-            v.name
-        )),
+        Some(BijectorKind::SpdChol { rows, cols }) => {
+            let m = dim_sizes[rows];
+            let k = dim_sizes[cols];
+            let mat_len = m * k;
+            let n = v.ty.dims.len();
+            if m == 0
+                || k == 0
+                || k > m
+                || c_len == 0
+                || !c_len.is_multiple_of(mat_len)
+                || n < 2
+                || v.ty.dims[n - 2] != *rows
+                || v.ty.dims[n - 1] != *cols
+            {
+                return Err(format!(
+                    "SpdChol `{}` requires rows >= cols >= 1 and trailing [{m}, {k}], got len {c_len}",
+                    v.name
+                ));
+            }
+            Ok((c_len / mat_len) * chol_cov_packed_len(m, k))
+        }
+        Some(BijectorKind::Spd { dim }) => {
+            let k = dim_sizes[dim];
+            let mat_len = k * k;
+            let n = v.ty.dims.len();
+            if k == 0
+                || c_len == 0
+                || !c_len.is_multiple_of(mat_len)
+                || n < 2
+                || v.ty.dims[n - 2] != *dim
+                || v.ty.dims[n - 1] != *dim
+            {
+                return Err(format!(
+                    "Spd `{}` invalid len {c_len} for trailing {k}x{k}",
+                    v.name
+                ));
+            }
+            Ok((c_len / mat_len) * (k * (k + 1) / 2))
+        }
     }
 }
 
@@ -1656,11 +1822,10 @@ impl<'a> LowerCtx<'a> {
                 .map(Expr::slot)
                 .collect(),
             Some(BijectorKind::LowerExp { lower }) => {
-                let lo_t = self.lower_expr(*lower)?;
+                let lo_elems = self.lower_bound_for_var(*lower, &lv.dims, &lv.shape, lv.c_len)?;
                 let mut out = Vec::with_capacity(lv.c_len);
-                for k in 0..lv.c_len {
+                for (k, lo) in lo_elems.into_iter().enumerate() {
                     let u = Expr::slot(lv.u_offset + k);
-                    let lo = bcast_elem(&lo_t, k)?;
                     let x = self.builder.bind(&(lo + u.clone().exp()))?;
                     out.push(x);
                     jac_terms.push(u);
@@ -1668,11 +1833,10 @@ impl<'a> LowerCtx<'a> {
                 out
             }
             Some(BijectorKind::UpperNegExp { upper }) => {
-                let hi_t = self.lower_expr(*upper)?;
+                let hi_elems = self.lower_bound_for_var(*upper, &lv.dims, &lv.shape, lv.c_len)?;
                 let mut out = Vec::with_capacity(lv.c_len);
-                for k in 0..lv.c_len {
+                for (k, hi) in hi_elems.into_iter().enumerate() {
                     let u = Expr::slot(lv.u_offset + k);
-                    let hi = bcast_elem(&hi_t, k)?;
                     let x = self.builder.bind(&(hi - u.clone().exp()))?;
                     out.push(x);
                     jac_terms.push(u);
@@ -1680,17 +1844,17 @@ impl<'a> LowerCtx<'a> {
                 out
             }
             Some(BijectorKind::IntervalLogit { lower, upper }) => {
-                let lo_t = self.lower_expr(*lower)?;
+                let lo_elems = self.lower_bound_for_var(*lower, &lv.dims, &lv.shape, lv.c_len)?;
                 // Special stability check: when `upper` is `1 - alpha` where `alpha` is a
                 // `unit` IntervalLogit(0, 1) variable with slot `u_a`, compute `1 - alpha`
                 // directly as `sigmoid(-u_a)` to avoid cancellation at large positive `u_a`.
-                let hi_t = self
-                    .try_lower_one_minus_unit(*upper)?
-                    .unwrap_or(self.lower_expr(*upper)?);
-                let is_pure_unit = lo_t.is_scalar()
-                    && hi_t.is_scalar()
-                    && lo_t.data[0].as_const() == Some(0.0)
-                    && hi_t.data[0].as_const() == Some(1.0);
+                let hi_elems = if let Some(hi_t) = self.try_lower_one_minus_unit(*upper)? {
+                    project_sym_tensor_elems(&hi_t, &lv.dims, &lv.shape, lv.c_len)?
+                } else {
+                    self.lower_bound_for_var(*upper, &lv.dims, &lv.shape, lv.c_len)?
+                };
+                let is_pure_unit = lo_elems.iter().all(|e| e.as_const() == Some(0.0))
+                    && hi_elems.iter().all(|e| e.as_const() == Some(1.0));
                 if is_pure_unit {
                     let u_data: Vec<Expr> = (lv.u_offset..lv.u_offset + lv.c_len)
                         .map(Expr::slot)
@@ -1701,22 +1865,28 @@ impl<'a> LowerCtx<'a> {
                     );
                 }
                 let mut out = Vec::with_capacity(lv.c_len);
-                for k in 0..lv.c_len {
+                for (k, (lo, hi)) in lo_elems.into_iter().zip(hi_elems).enumerate() {
                     let u = Expr::slot(lv.u_offset + k);
-                    let lo = bcast_elem(&lo_t, k)?;
-                    let hi = bcast_elem(&hi_t, k)?;
                     let sig = self.builder.bind(&u.clone().sigmoid())?;
                     let x = if is_pure_unit {
                         sig
                     } else {
                         let w = self.builder.bind(&(hi - lo.clone()))?;
-                        let x_val = self.builder.bind(&(lo + w.clone() * sig))?;
-                        jac_terms.push(w.ln());
-                        x_val
+                        if let Some(c) = w.as_const() {
+                            if c <= 0.0 || !c.is_finite() {
+                                jac_terms.push(Expr::c(f64::NEG_INFINITY));
+                            } else {
+                                jac_terms.push(w.clone().ln());
+                            }
+                        } else {
+                            jac_terms.push(w.clone().apply(UnOp::AssertPosFinite) + w.clone().ln());
+                        }
+                        self.builder.bind(&(lo + w * sig))?
                     };
-                    // log(sigmoid(u) * sigmoid(-u)) = -softplus(-u) - softplus(u)
+                    // Exact overflow-safe branch-wise log-sigmoid (`vecIntervalLogitJac_log_abs_det`):
+                    // `log(sigmoid(u) * (1 - sigmoid(u))) = logSigmoid(u) + logSigmoid(-u)`.
                     let neg_u = -u.clone();
-                    jac_terms.push(-(neg_u.softplus()) - u.softplus());
+                    jac_terms.push(u.log_sigmoid() + neg_u.log_sigmoid());
                     out.push(x);
                 }
                 out
@@ -1755,6 +1925,34 @@ impl<'a> LowerCtx<'a> {
                 }
                 out
             }
+            Some(BijectorKind::PositiveOrdered { dim }) => {
+                let k_dim = self.dim_sizes[dim];
+                if k_dim == 0 || !lv.c_len.is_multiple_of(k_dim) {
+                    return Err(format!("PositiveOrdered `{}` shape mismatch", v.name));
+                }
+                let rows = lv.c_len / k_dim;
+                let mut out = Vec::with_capacity(lv.c_len);
+                for r in 0..rows {
+                    let base = lv.u_offset + r * k_dim;
+                    let mut acc = Expr::c(0.0);
+                    for j in 0..k_dim {
+                        let u = Expr::slot(base + j);
+                        let step = self.builder.bind(&u.clone().exp())?;
+                        if j == 0 {
+                            acc = step;
+                            jac_terms.push(acc.clone().apply(UnOp::AssertPosFinite));
+                        } else {
+                            let next = self.builder.bind(&(acc.clone() + step))?;
+                            let gap = self.builder.bind(&(next.clone() - acc))?;
+                            jac_terms.push(gap.apply(UnOp::AssertPosFinite));
+                            acc = next;
+                        }
+                        out.push(acc.clone());
+                        jac_terms.push(u);
+                    }
+                }
+                out
+            }
             Some(BijectorKind::Simplex { dim }) => {
                 let k_dim = self.dim_sizes[dim];
                 let rows = lv.c_len / k_dim;
@@ -1776,7 +1974,7 @@ impl<'a> LowerCtx<'a> {
                         if j > 0 {
                             jac_terms.push(rem.clone().ln());
                         }
-                        jac_terms.push(-(-logit.clone()).softplus() - logit.softplus());
+                        jac_terms.push(logit.clone().log_sigmoid() + (-logit).log_sigmoid());
                         rem = self.builder.bind(&(rem * omz))?;
                     }
                     out.push(rem);
@@ -1785,58 +1983,207 @@ impl<'a> LowerCtx<'a> {
             }
             Some(BijectorKind::ZeroSum { dim }) => {
                 let k_dim = self.dim_sizes[dim];
-                let u_len = k_dim.saturating_sub(1);
-                // Orthonormal Helmert matrix (matching runtime.rs zero_sum_forward), log|J| = 0.
-                let mut out = vec![Expr::c(0.0); k_dim];
-                for j in 0..u_len {
-                    #[allow(clippy::cast_precision_loss)]
-                    let jf = (j + 1) as f64;
-                    let u = Expr::slot(lv.u_offset + j);
-                    let pos = 1.0 / (jf * (jf + 1.0)).sqrt();
-                    let neg = -jf * pos;
-                    for slot in out.iter_mut().take(j + 1) {
-                        *slot = slot.clone() + Expr::c(pos) * u.clone();
+                let rows = lv.c_len / k_dim;
+                let u_row = k_dim.saturating_sub(1);
+                // Plated orthonormal Helmert matrix (`platedZeroSumFwd` in `BijectorsV010.lean`),
+                // exact isometry with `log|det J| = 0`.
+                let mut out = Vec::with_capacity(lv.c_len);
+                for r in 0..rows {
+                    let u_base = lv.u_offset + r * u_row;
+                    let mut row_out = vec![Expr::c(0.0); k_dim];
+                    for j in 0..u_row {
+                        #[allow(clippy::cast_precision_loss)]
+                        let jf = (j + 1) as f64;
+                        let u = Expr::slot(u_base + j);
+                        let pos = 1.0 / (jf * (jf + 1.0)).sqrt();
+                        let neg = -jf * pos;
+                        for slot in row_out.iter_mut().take(j + 1) {
+                            *slot = slot.clone() + Expr::c(pos) * u.clone();
+                        }
+                        row_out[j + 1] = row_out[j + 1].clone() + Expr::c(neg) * u;
                     }
-                    out[j + 1] = out[j + 1].clone() + Expr::c(neg) * u;
-                }
-                for e in &mut out {
-                    *e = self.builder.bind(e)?;
+                    for e in row_out {
+                        out.push(self.builder.bind(&e)?);
+                    }
                 }
                 out
             }
             Some(BijectorKind::CholCorr { dim }) => {
                 let n = self.dim_sizes[dim];
-                let mut mat = vec![Expr::c(0.0); n * n];
+                let count = lv.c_len / (n * n);
+                let mut out = Vec::with_capacity(lv.c_len);
                 let mut u_idx = lv.u_offset;
-                for i in 0..n {
-                    let mut half_log_scale = Expr::c(0.0);
-                    for j in 0..i {
-                        let u = Expr::slot(u_idx);
-                        u_idx += 1;
-                        let two_u = Expr::c(2.0) * u;
-                        let z = self
-                            .builder
-                            .bind(&(Expr::c(2.0) * two_u.clone().sigmoid() - Expr::c(1.0)))?;
-                        let half_l = self.builder.bind(
-                            &(Expr::c(LN_2) + Expr::c(0.5) * two_u.clone() - two_u.softplus()),
-                        )?;
-                        let entry = self.builder.bind(&(z * half_log_scale.clone().exp()))?;
-                        mat[i * n + j] = entry;
-                        jac_terms.push(Expr::c(2.0) * half_l.clone());
-                        if j > 0 {
-                            jac_terms.push(half_log_scale.clone());
+                for _ in 0..count {
+                    let mut mat = vec![Expr::c(0.0); n * n];
+                    for i in 0..n {
+                        let mut half_log_scale = Expr::c(0.0);
+                        for j in 0..i {
+                            let u = Expr::slot(u_idx);
+                            u_idx += 1;
+                            let two_u = Expr::c(2.0) * u;
+                            let z = self
+                                .builder
+                                .bind(&(Expr::c(2.0) * two_u.clone().sigmoid() - Expr::c(1.0)))?;
+                            let half_l = self.builder.bind(
+                                &(Expr::c(LN_2) + Expr::c(0.5) * two_u.clone() - two_u.softplus()),
+                            )?;
+                            let entry = self.builder.bind(&(z * half_log_scale.clone().exp()))?;
+                            mat[i * n + j] = entry;
+                            jac_terms.push(Expr::c(2.0) * half_l.clone());
+                            if j > 0 {
+                                jac_terms.push(half_log_scale.clone());
+                            }
+                            half_log_scale = self.builder.bind(&(half_log_scale + half_l))?;
                         }
-                        half_log_scale = self.builder.bind(&(half_log_scale + half_l))?;
+                        mat[i * n + i] = self.builder.bind(&half_log_scale.exp())?;
                     }
-                    mat[i * n + i] = self.builder.bind(&half_log_scale.exp())?;
+                    out.extend(mat);
                 }
-                mat
+                out
             }
-            Some(other) => {
-                return Err(format!(
-                    "unsupported Pass 6 bijector {other:?} on `{}`",
-                    v.name
-                ));
+            Some(BijectorKind::SpdChol { rows, cols }) => {
+                let m = self.dim_sizes[rows];
+                let n = self.dim_sizes[cols];
+                let count = lv.c_len / (m * n);
+                let mut out = Vec::with_capacity(lv.c_len);
+                let mut u_idx = lv.u_offset;
+                for _ in 0..count {
+                    let mut mat = vec![Expr::c(0.0); m * n];
+                    for i in 0..m {
+                        let max_j = i.min(n - 1);
+                        for j in 0..=max_j {
+                            let u = Expr::slot(u_idx);
+                            u_idx += 1;
+                            if i == j {
+                                let diag = self.builder.bind(&u.clone().exp())?;
+                                jac_terms.push(diag.clone().apply(UnOp::AssertPosFinite));
+                                mat[i * n + j] = diag;
+                                jac_terms.push(u);
+                            } else {
+                                mat[i * n + j] = u;
+                            }
+                        }
+                    }
+                    out.extend(mat);
+                }
+                out
+            }
+            Some(BijectorKind::Spd { dim }) => {
+                let d = self.dim_sizes[dim];
+                let count = lv.c_len / (d * d);
+                let mut out = Vec::with_capacity(lv.c_len);
+                let mut u_idx = lv.u_offset;
+                for _ in 0..count {
+                    let mut l_mat = vec![Expr::c(0.0); d * d];
+                    for i in 0..d {
+                        for j in 0..=i {
+                            let u = Expr::slot(u_idx);
+                            u_idx += 1;
+                            if i == j {
+                                let diag = self.builder.bind(&u.clone().exp())?;
+                                jac_terms.push(diag.clone().apply(UnOp::AssertPosFinite));
+                                l_mat[i * d + j] = diag;
+                                #[allow(clippy::cast_precision_loss)]
+                                let weight = (d - i + 1) as f64;
+                                jac_terms.push(Expr::c(weight) * u);
+                            } else {
+                                l_mat[i * d + j] = u;
+                            }
+                        }
+                    }
+                    #[allow(clippy::cast_precision_loss)]
+                    jac_terms.push(Expr::c((d as f64) * LN_2));
+                    let mut sigma = vec![Expr::c(0.0); d * d];
+                    for i in 0..d {
+                        for j in 0..=i {
+                            if i == j {
+                                let diag_sq =
+                                    self.builder.bind(&l_mat[i * d + i].clone().square())?;
+                                let entry = if i == 0 {
+                                    diag_sq
+                                } else {
+                                    let off_sq = self.builder.bind(&sum_exprs(
+                                        (0..i).map(|k| l_mat[i * d + k].clone().square()).collect(),
+                                    ))?;
+                                    let sum = self.builder.bind(&(off_sq.clone() + diag_sq))?;
+                                    let resid = self.builder.bind(&(sum.clone() - off_sq))?;
+                                    jac_terms.push(resid.apply(UnOp::AssertPosFinite));
+                                    sum
+                                };
+                                jac_terms.push(entry.clone().apply(UnOp::AssertPosFinite));
+                                sigma[i * d + i] = entry;
+                            } else {
+                                let dot = sum_exprs(
+                                    (0..=j)
+                                        .map(|k| {
+                                            l_mat[i * d + k].clone() * l_mat[j * d + k].clone()
+                                        })
+                                        .collect(),
+                                );
+                                let entry = self.builder.bind(&dot)?;
+                                sigma[i * d + j] = entry.clone();
+                                sigma[j * d + i] = entry;
+                            }
+                        }
+                    }
+                    // Verify the rounded `Σ = L Lᵀ` itself is strictly positive definite via
+                    // Cholesky pivots; `AssertPosFinite` has zero derivative inside support, so
+                    // exact Bartlett + pullback AD gradients are preserved verbatim.
+                    let mut chol = vec![Expr::c(0.0); d * d];
+                    for i in 0..d {
+                        for j in 0..i {
+                            let num = if j == 0 {
+                                sigma[i * d + j].clone()
+                            } else {
+                                let dot = self.builder.bind(&sum_exprs(
+                                    (0..j)
+                                        .map(|k| chol[i * d + k].clone() * chol[j * d + k].clone())
+                                        .collect(),
+                                ))?;
+                                self.builder.bind(&(sigma[i * d + j].clone() - dot))?
+                            };
+                            chol[i * d + j] =
+                                self.builder.bind(&(num / chol[j * d + j].clone()))?;
+                        }
+                        let pivot = if i == 0 {
+                            sigma[0].clone()
+                        } else {
+                            let norm_sq = self.builder.bind(&sum_exprs(
+                                (0..i).map(|k| chol[i * d + k].clone().square()).collect(),
+                            ))?;
+                            self.builder.bind(&(sigma[i * d + i].clone() - norm_sq))?
+                        };
+                        jac_terms.push(pivot.clone().apply(UnOp::AssertPosFinite));
+                        if i + 1 < d {
+                            chol[i * d + i] = self.builder.bind(&pivot.sqrt())?;
+                        }
+                    }
+                    out.extend(sigma);
+                }
+                out
+            }
+            Some(BijectorKind::UnitVector { dim }) => {
+                let k_dim = self.dim_sizes[dim];
+                let rows = lv.c_len / k_dim;
+                let mut out = Vec::with_capacity(lv.c_len);
+                for r in 0..rows {
+                    let base = lv.u_offset + r * k_dim;
+                    let norm_sq = self.builder.bind(&sum_exprs(
+                        (0..k_dim).map(|j| Expr::slot(base + j).square()).collect(),
+                    ))?;
+                    let guard = (norm_sq.clone() - Expr::c(UNIT_VECTOR_MIN_NORM_SQ))
+                        .apply(UnOp::AssertPosFinite);
+                    let inv_norm = self.builder.bind(&norm_sq.clone().sqrt().recip())?;
+                    for j in 0..k_dim {
+                        let xj = self
+                            .builder
+                            .bind(&(Expr::slot(base + j) * inv_norm.clone()))?;
+                        out.push(xj);
+                    }
+                    // Radial Gaussian potential `-0.5 * ‖z‖₂²` (`unitVecRadialPotential`).
+                    jac_terms.push(guard + Expr::c(-0.5) * norm_sq);
+                }
+                out
             }
         };
 
@@ -1849,6 +2196,35 @@ impl<'a> LowerCtx<'a> {
             SymTensor::from_vec(lv.dims.clone(), lv.shape.clone(), data),
         );
         Ok(jac_terms)
+    }
+
+    /// Lowers a support bound expression for every element of a state variable, supporting
+    /// scalar bounds, vector/array bounds broadcast by `DimId`, and plate-indexed bounds
+    /// (`x[m]: interval(lo[m], hi[m])`).
+    fn lower_bound_for_var(
+        &mut self,
+        bound: ExprId,
+        var_dims: &[DimId],
+        var_shape: &[usize],
+        c_len: usize,
+    ) -> Result<Vec<Expr>, String> {
+        if !expr_uses_plate_index(&self.density.exprs, bound) {
+            let t = self.lower_expr(bound)?;
+            return project_sym_tensor_elems(&t, var_dims, var_shape, c_len);
+        }
+        let saved_plates = self.plate_indices.clone();
+        let mut out = Vec::with_capacity(c_len);
+        for flat in 0..c_len {
+            let coords = decode_flat_coords(flat, var_shape);
+            self.plate_indices = saved_plates.clone();
+            for (&dim, &coord) in var_dims.iter().zip(&coords) {
+                self.plate_indices.entry(dim).or_insert(coord);
+            }
+            let t = self.lower_expr(bound)?;
+            out.push(project_sym_tensor_elem(&t, var_dims, &coords)?);
+        }
+        self.plate_indices = saved_plates;
+        Ok(out)
     }
 
     /// Recognizes `1.0 - v` where `v` is a scalar `IntervalLogit(0, 1)` variable and returns
@@ -7558,13 +7934,20 @@ impl<'a> LowerCtx<'a> {
                 if norm.as_const().is_some_and(|v| !v.is_finite()) {
                     Expr::c(f64::NEG_INFINITY)
                 } else {
-                    let mut guarded = self.apply_family_support_guards(
-                        family,
-                        &x,
-                        &a,
-                        unit_u.is_some(),
-                        raw - norm,
-                    )?;
+                    let diff = if modifier.and_then(DistModifier::weight_expr).is_some() {
+                        let norm_b = self.builder.bind(&norm)?;
+                        self.cond_or(
+                            BranchCmp::Le,
+                            norm_b.clone(),
+                            Expr::c(-f64::MAX),
+                            Expr::c(f64::NEG_INFINITY),
+                            raw - norm_b,
+                        )?
+                    } else {
+                        raw - norm
+                    };
+                    let mut guarded =
+                        self.apply_family_support_guards(family, &x, &a, unit_u.is_some(), diff)?;
                     let mut bound_witnesses = WitnessAccum::default();
                     if let Some(lo_e) = bounds.lo {
                         let lo = self.lower_expr(lo_e)?.as_scalar()?.clone();
@@ -8751,52 +9134,369 @@ impl<'a> LowerCtx<'a> {
         self.cond_or(BranchCmp::Gt, z, Expr::c(1.0), pos_tail, neg_or_mid)
     }
 
+    /// Tail-stable `log F_Laplace(z)` and `log S_Laplace(z)` with `cond_or` branch isolation
+    /// so `exp(+|z|)` never overflows on untaken branches.
+    fn laplace_lcdf_expr(&mut self, z: &Expr) -> Result<Expr, String> {
+        let z = self.builder.bind(z)?;
+        let neg_half = Expr::c(-LN_2) + z.clone();
+        let pos_half = (Expr::c(-0.5) * (-z.clone()).exp()).apply(UnOp::Ln1p);
+        self.cond_or(BranchCmp::Le, z, Expr::c(0.0), neg_half, pos_half)
+    }
+
+    /// Natural support classification for support-aware CDF/CCDF clamping.
+    fn family_cdf_support(family: DistFamily, args: &[Expr]) -> Option<CdfSupport> {
+        match family {
+            DistFamily::Normal
+            | DistFamily::StudentT
+            | DistFamily::Cauchy
+            | DistFamily::Laplace => Some(CdfSupport::Unbounded),
+            DistFamily::HalfNormal
+            | DistFamily::HalfCauchy
+            | DistFamily::HalfStudentT
+            | DistFamily::Exponential
+            | DistFamily::Gamma
+            | DistFamily::InvGamma
+            | DistFamily::LogNormal
+            | DistFamily::Weibull
+            | DistFamily::Frechet
+            | DistFamily::Gompertz => Some(CdfSupport::LowerBounded(Expr::c(0.0))),
+            DistFamily::Pareto => Some(CdfSupport::LowerBounded(args[0].clone())),
+            DistFamily::ShiftedLogNormal => Some(CdfSupport::LowerBounded(args[2].clone())),
+            DistFamily::Beta => Some(CdfSupport::Bounded(Expr::c(0.0), Expr::c(1.0))),
+            DistFamily::Uniform => Some(CdfSupport::Bounded(args[0].clone(), args[1].clone())),
+            DistFamily::Poisson | DistFamily::NegBinomial2 => Some(CdfSupport::DiscreteNonNeg),
+            DistFamily::Binomial => Some(CdfSupport::DiscreteBounded(args[0].clone())),
+            _ => None,
+        }
+    }
+
+    /// Raw `log F(x)` assuming `x` is strictly inside the family's open natural support
+    /// (or for discrete families, `x` is integer `k >= 0` and for `Binomial`, `k < n`).
+    fn scalar_dist_lcdf_raw(
+        &mut self,
+        family: DistFamily,
+        x: Expr,
+        args: &[Expr],
+    ) -> Result<Expr, String> {
+        match family {
+            DistFamily::Normal => Ok(((x - args[0].clone()) / args[1].clone()).normal_lcdf()),
+            DistFamily::HalfNormal => {
+                let z = self.builder.bind(&(x / args[0].clone()))?;
+                let small = (z.clone() * Expr::c(FRAC_1_SQRT_2)).apply(UnOp::Erf).ln();
+                let large = Expr::c(0.0).log_diff_exp(Expr::c(LN_2) + (-z.clone()).normal_lcdf());
+                self.cond_or(BranchCmp::Lt, z, Expr::c(1.0), small, large)
+            }
+            DistFamily::StudentT => {
+                self.builder
+                    .student_t_lccdf(-x, args[0].clone(), -args[1].clone(), args[2].clone())
+            }
+            DistFamily::HalfStudentT => {
+                self.builder
+                    .half_student_t_lcdf(x, args[0].clone(), args[1].clone())
+            }
+            DistFamily::Cauchy => {
+                let z = (x - args[0].clone()) / args[1].clone();
+                self.cauchy_lcdf_expr(&z)
+            }
+            DistFamily::HalfCauchy => {
+                let z = self.builder.bind(&(x / args[0].clone()))?;
+                let two_over_pi = Expr::c(2.0 / PI);
+                let small = (z.clone().apply(UnOp::Atan) * two_over_pi.clone()).ln();
+                let large = (-(z.clone().apply(UnOp::Recip).apply(UnOp::Atan) * two_over_pi))
+                    .apply(UnOp::Ln1p);
+                self.cond_or(BranchCmp::Le, z, Expr::c(1.0), small, large)
+            }
+            DistFamily::Laplace => {
+                let z = (x - args[0].clone()) / args[1].clone();
+                self.laplace_lcdf_expr(&z)
+            }
+            DistFamily::Uniform => {
+                Ok(((x - args[0].clone()) / (args[1].clone() - args[0].clone())).ln())
+            }
+            DistFamily::Exponential => {
+                let neg_rx = -(args[0].clone() * x);
+                Ok(Expr::c(0.0).log_diff_exp(neg_rx))
+            }
+            DistFamily::Gamma => self
+                .builder
+                .log_gamma_p(args[0].clone(), args[1].clone() * x),
+            DistFamily::InvGamma => self
+                .builder
+                .log_gamma_q(args[0].clone(), args[1].clone() / x),
+            DistFamily::Beta => self
+                .builder
+                .log_inc_beta(args[0].clone(), args[1].clone(), x),
+            DistFamily::LogNormal => {
+                Ok(((x.ln() - args[0].clone()) / args[1].clone()).normal_lcdf())
+            }
+            DistFamily::ShiftedLogNormal => Ok((((x - args[2].clone()).ln() - args[0].clone())
+                / args[1].clone())
+            .normal_lcdf()),
+            DistFamily::Weibull => {
+                let (alpha, sigma) = (args[0].clone(), args[1].clone());
+                let neg_h = -((alpha * (x / sigma).ln()).exp());
+                Ok(Expr::c(0.0).log_diff_exp(neg_h))
+            }
+            DistFamily::Frechet => {
+                let (alpha, sigma) = (args[0].clone(), args[1].clone());
+                Ok(-((-alpha * (x / sigma).ln()).exp()))
+            }
+            DistFamily::Gompertz => {
+                let (eta, b) = (args[0].clone(), args[1].clone());
+                let neg_u = -(eta * (b * x).apply(UnOp::Expm1));
+                Ok(Expr::c(0.0).log_diff_exp(neg_u))
+            }
+            DistFamily::Pareto => {
+                let (m, alpha) = (args[0].clone(), args[1].clone());
+                Ok(Expr::c(0.0).log_diff_exp(alpha * (m.ln() - x.ln())))
+            }
+            DistFamily::Poisson => self.builder.log_gamma_q(x + Expr::c(1.0), args[0].clone()),
+            DistFamily::Binomial => self.builder.log_inc_beta_comp(
+                x.clone() + Expr::c(1.0),
+                args[0].clone() - x,
+                args[1].clone(),
+            ),
+            DistFamily::NegBinomial2 => self.builder.log_inc_beta_ratio(
+                args[1].clone(),
+                x + Expr::c(1.0),
+                args[1].clone(),
+                args[0].clone(),
+            ),
+            other => Err(format!(
+                "lcdf for `{}` is not yet supported in CompiledDensity lowering",
+                other.as_str()
+            )),
+        }
+    }
+
+    /// Raw `log(1 - F(x))` assuming `x` is strictly inside the family's open natural support
+    /// (or for discrete families, `x` is integer `k >= 0` and for `Binomial`, `k < n`).
+    fn scalar_dist_lccdf_raw(
+        &mut self,
+        family: DistFamily,
+        x: Expr,
+        args: &[Expr],
+    ) -> Result<Expr, String> {
+        match family {
+            DistFamily::Normal => Ok(((x - args[0].clone()) / args[1].clone()).normal_lccdf()),
+            DistFamily::HalfNormal => Ok(Expr::c(LN_2) + (-(x / args[0].clone())).normal_lcdf()),
+            DistFamily::StudentT => {
+                self.builder
+                    .student_t_lccdf(x, args[0].clone(), args[1].clone(), args[2].clone())
+            }
+            DistFamily::HalfStudentT => {
+                let lccdf = self.builder.student_t_lccdf(
+                    x,
+                    args[0].clone(),
+                    Expr::c(0.0),
+                    args[1].clone(),
+                )?;
+                Ok(Expr::c(LN_2) + lccdf)
+            }
+            DistFamily::Cauchy => {
+                let neg_z = (args[0].clone() - x) / args[1].clone();
+                self.cauchy_lcdf_expr(&neg_z)
+            }
+            DistFamily::HalfCauchy => {
+                let neg_z = -(x / args[0].clone());
+                let c = self.cauchy_lcdf_expr(&neg_z)?;
+                Ok(Expr::c(LN_2) + c)
+            }
+            DistFamily::Laplace => {
+                let neg_z = (args[0].clone() - x) / args[1].clone();
+                self.laplace_lcdf_expr(&neg_z)
+            }
+            DistFamily::Uniform => {
+                Ok(((args[1].clone() - x) / (args[1].clone() - args[0].clone())).ln())
+            }
+            DistFamily::Exponential => Ok(-(args[0].clone() * x)),
+            DistFamily::Gamma => self
+                .builder
+                .log_gamma_q(args[0].clone(), args[1].clone() * x),
+            DistFamily::InvGamma => self
+                .builder
+                .log_gamma_p(args[0].clone(), args[1].clone() / x),
+            DistFamily::Beta => self
+                .builder
+                .log_inc_beta_comp(args[0].clone(), args[1].clone(), x),
+            DistFamily::LogNormal => {
+                Ok(((x.ln() - args[0].clone()) / args[1].clone()).normal_lccdf())
+            }
+            DistFamily::ShiftedLogNormal => Ok((((x - args[2].clone()).ln() - args[0].clone())
+                / args[1].clone())
+            .normal_lccdf()),
+            DistFamily::Weibull => {
+                let (alpha, sigma) = (args[0].clone(), args[1].clone());
+                Ok(-((alpha * (x / sigma).ln()).exp()))
+            }
+            DistFamily::Frechet => {
+                let (alpha, sigma) = (args[0].clone(), args[1].clone());
+                let neg_u = -((-alpha * (x / sigma).ln()).exp());
+                Ok(Expr::c(0.0).log_diff_exp(neg_u))
+            }
+            DistFamily::Gompertz => {
+                let (eta, b) = (args[0].clone(), args[1].clone());
+                Ok(-(eta * (b * x).apply(UnOp::Expm1)))
+            }
+            DistFamily::Pareto => {
+                let (m, alpha) = (args[0].clone(), args[1].clone());
+                Ok(alpha * (m.ln() - x.ln()))
+            }
+            DistFamily::Poisson => self.builder.log_gamma_p(x + Expr::c(1.0), args[0].clone()),
+            DistFamily::Binomial => self.builder.log_inc_beta(
+                x.clone() + Expr::c(1.0),
+                args[0].clone() - x,
+                args[1].clone(),
+            ),
+            DistFamily::NegBinomial2 => self.builder.log_inc_beta_ratio(
+                x + Expr::c(1.0),
+                args[1].clone(),
+                args[0].clone(),
+                args[1].clone(),
+            ),
+            other => Err(format!(
+                "lccdf for `{}` is not yet supported in CompiledDensity lowering",
+                other.as_str()
+            )),
+        }
+    }
+
+    /// Evaluates support-clamped `log F(x)` without ever executing `raw_lcdf` outside support.
+    #[allow(clippy::too_many_lines)]
     fn scalar_lcdf_clamped(
         &mut self,
         family: DistFamily,
         x: &Expr,
         args: &[Expr],
     ) -> Result<Expr, String> {
-        if family == DistFamily::Cauchy {
-            let z = (x.clone() - args[0].clone()) / args[1].clone();
-            return self.cauchy_lcdf_expr(&z);
-        }
-        if family == DistFamily::Pareto {
-            let m = self.builder.bind(&args[0])?;
-            let xb = self.builder.bind(x)?;
-            let x_safe = self.cond_or(
-                BranchCmp::Gt,
-                xb.clone(),
-                m.clone(),
-                xb.clone(),
-                m.clone() + Expr::c(1.0),
-            )?;
-            let raw = scalar_dist_lcdf(family, x_safe, &[m.clone(), args[1].clone()])?;
-            return self.cond_or(BranchCmp::Le, xb, m, Expr::c(f64::NEG_INFINITY), raw);
-        }
-        let raw = scalar_dist_lcdf(family, x.clone(), args)?;
-        if matches!(
-            family,
-            DistFamily::Exponential | DistFamily::LogNormal | DistFamily::Weibull
-        ) {
-            let mut witnesses = WitnessAccum::default();
-            witnesses.push(self.witness_pos_finite(x)?);
-            Ok(witnesses.apply(raw))
-        } else {
-            Ok(raw)
+        let Some(support) = Self::family_cdf_support(family, args) else {
+            return Err(format!(
+                "lcdf for `{}` is not yet supported in CompiledDensity lowering",
+                family.as_str()
+            ));
+        };
+        let xb = self.builder.bind(x)?;
+        match support {
+            CdfSupport::Unbounded => self.scalar_dist_lcdf_raw(family, xb, args),
+            CdfSupport::LowerBounded(lo) => {
+                let lo = self.builder.bind(&lo)?;
+                let x_safe = self.cond_or(
+                    BranchCmp::Gt,
+                    xb.clone(),
+                    lo.clone(),
+                    xb.clone(),
+                    lo.clone() + Expr::c(1.0),
+                )?;
+                let raw = self.scalar_dist_lcdf_raw(family, x_safe, args)?;
+                self.cond_or(BranchCmp::Le, xb, lo, Expr::c(f64::NEG_INFINITY), raw)
+            }
+            CdfSupport::Bounded(lo, hi) => {
+                let lo = self.builder.bind(&lo)?;
+                let hi = self.builder.bind(&hi)?;
+                let hi_safe = self.cond_or(
+                    BranchCmp::Gt,
+                    hi.clone(),
+                    lo.clone(),
+                    hi.clone(),
+                    lo.clone() + Expr::c(2.0),
+                )?;
+                let mid = self
+                    .builder
+                    .bind(&(Expr::c(0.5) * (lo.clone() + hi_safe.clone())))?;
+                let x_above = self.cond_or(
+                    BranchCmp::Gt,
+                    xb.clone(),
+                    lo.clone(),
+                    xb.clone(),
+                    mid.clone(),
+                )?;
+                let x_safe = self.cond_or(
+                    BranchCmp::Lt,
+                    x_above.clone(),
+                    hi_safe.clone(),
+                    x_above,
+                    mid,
+                )?;
+                let raw_args = if family == DistFamily::Uniform {
+                    vec![lo.clone(), hi_safe]
+                } else {
+                    args.to_vec()
+                };
+                let raw = self.scalar_dist_lcdf_raw(family, x_safe, &raw_args)?;
+                let hi_clamped = self.cond_or(BranchCmp::Ge, xb.clone(), hi, Expr::c(0.0), raw)?;
+                self.cond_or(
+                    BranchCmp::Le,
+                    xb,
+                    lo,
+                    Expr::c(f64::NEG_INFINITY),
+                    hi_clamped,
+                )
+            }
+            CdfSupport::DiscreteNonNeg => {
+                let k = self.builder.floor(xb)?;
+                let k = self.builder.bind(&k)?;
+                let k_safe = self.cond_or(
+                    BranchCmp::Ge,
+                    k.clone(),
+                    Expr::c(0.0),
+                    k.clone(),
+                    Expr::c(0.0),
+                )?;
+                let raw = self.scalar_dist_lcdf_raw(family, k_safe, args)?;
+                self.cond_or(
+                    BranchCmp::Lt,
+                    k,
+                    Expr::c(0.0),
+                    Expr::c(f64::NEG_INFINITY),
+                    raw,
+                )
+            }
+            CdfSupport::DiscreteBounded(n) => {
+                let k = self.builder.floor(xb)?;
+                let k = self.builder.bind(&k)?;
+                let n = self.builder.bind(&n)?;
+                let n_safe = self.cond_or(
+                    BranchCmp::Gt,
+                    n.clone(),
+                    Expr::c(0.0),
+                    n.clone(),
+                    Expr::c(1.0),
+                )?;
+                let k_ge0 = self.cond_or(
+                    BranchCmp::Ge,
+                    k.clone(),
+                    Expr::c(0.0),
+                    k.clone(),
+                    Expr::c(0.0),
+                )?;
+                let k_safe = self.cond_or(
+                    BranchCmp::Lt,
+                    k_ge0.clone(),
+                    n_safe.clone(),
+                    k_ge0,
+                    Expr::c(0.0),
+                )?;
+                let raw = self.scalar_dist_lcdf_raw(family, k_safe, &[n_safe, args[1].clone()])?;
+                let hi_clamped = self.cond_or(BranchCmp::Ge, k.clone(), n, Expr::c(0.0), raw)?;
+                self.cond_or(
+                    BranchCmp::Lt,
+                    k,
+                    Expr::c(0.0),
+                    Expr::c(f64::NEG_INFINITY),
+                    hi_clamped,
+                )
+            }
         }
     }
 
+    /// Evaluates support-clamped `log(1 - F(x))` without ever executing `raw_lccdf` outside support.
+    #[allow(clippy::too_many_lines)]
     fn scalar_lccdf_clamped(
         &mut self,
         family: DistFamily,
         x: Expr,
         args: &[Expr],
     ) -> Result<Expr, String> {
-        if family == DistFamily::Cauchy {
-            let neg_z = (args[0].clone() - x) / args[1].clone();
-            return self.cauchy_lcdf_expr(&neg_z);
-        }
         if family == DistFamily::Wiener {
             return self.wiener_lccdf_expr(
                 x,
@@ -8806,104 +9506,400 @@ impl<'a> LowerCtx<'a> {
                 args[3].clone(),
             );
         }
-        if family == DistFamily::Pareto {
-            let m = self.builder.bind(&args[0])?;
-            let xb = self.builder.bind(&x)?;
-            let x_safe = self.cond_or(
-                BranchCmp::Gt,
-                xb.clone(),
-                m.clone(),
-                xb.clone(),
-                m.clone() + Expr::c(1.0),
-            )?;
-            let raw = scalar_dist_lccdf(family, x_safe, &[m.clone(), args[1].clone()])?;
-            return self.cond_or(BranchCmp::Le, xb, m, Expr::c(0.0), raw);
-        }
-        let raw = scalar_dist_lccdf(family, x.clone(), args)?;
-        if matches!(
-            family,
-            DistFamily::Exponential | DistFamily::LogNormal | DistFamily::Weibull
-        ) {
-            self.cond_or(BranchCmp::Le, x, Expr::c(0.0), Expr::c(0.0), raw)
-        } else {
-            Ok(raw)
+        let Some(support) = Self::family_cdf_support(family, args) else {
+            return Err(format!(
+                "lccdf for `{}` is not yet supported in CompiledDensity lowering",
+                family.as_str()
+            ));
+        };
+        let xb = self.builder.bind(&x)?;
+        match support {
+            CdfSupport::Unbounded => self.scalar_dist_lccdf_raw(family, xb, args),
+            CdfSupport::LowerBounded(lo) => {
+                let lo = self.builder.bind(&lo)?;
+                let x_safe = self.cond_or(
+                    BranchCmp::Gt,
+                    xb.clone(),
+                    lo.clone(),
+                    xb.clone(),
+                    lo.clone() + Expr::c(1.0),
+                )?;
+                let raw = self.scalar_dist_lccdf_raw(family, x_safe, args)?;
+                self.cond_or(BranchCmp::Le, xb, lo, Expr::c(0.0), raw)
+            }
+            CdfSupport::Bounded(lo, hi) => {
+                let lo = self.builder.bind(&lo)?;
+                let hi = self.builder.bind(&hi)?;
+                let hi_safe = self.cond_or(
+                    BranchCmp::Gt,
+                    hi.clone(),
+                    lo.clone(),
+                    hi.clone(),
+                    lo.clone() + Expr::c(2.0),
+                )?;
+                let mid = self
+                    .builder
+                    .bind(&(Expr::c(0.5) * (lo.clone() + hi_safe.clone())))?;
+                let x_above = self.cond_or(
+                    BranchCmp::Gt,
+                    xb.clone(),
+                    lo.clone(),
+                    xb.clone(),
+                    mid.clone(),
+                )?;
+                let x_safe = self.cond_or(
+                    BranchCmp::Lt,
+                    x_above.clone(),
+                    hi_safe.clone(),
+                    x_above,
+                    mid,
+                )?;
+                let raw_args = if family == DistFamily::Uniform {
+                    vec![lo.clone(), hi_safe]
+                } else {
+                    args.to_vec()
+                };
+                let raw = self.scalar_dist_lccdf_raw(family, x_safe, &raw_args)?;
+                let hi_clamped = self.cond_or(
+                    BranchCmp::Ge,
+                    xb.clone(),
+                    hi,
+                    Expr::c(f64::NEG_INFINITY),
+                    raw,
+                )?;
+                self.cond_or(BranchCmp::Le, xb, lo, Expr::c(0.0), hi_clamped)
+            }
+            CdfSupport::DiscreteNonNeg => {
+                let k = self.builder.floor(xb)?;
+                let k = self.builder.bind(&k)?;
+                let k_safe = self.cond_or(
+                    BranchCmp::Ge,
+                    k.clone(),
+                    Expr::c(0.0),
+                    k.clone(),
+                    Expr::c(0.0),
+                )?;
+                let raw = self.scalar_dist_lccdf_raw(family, k_safe, args)?;
+                self.cond_or(BranchCmp::Lt, k, Expr::c(0.0), Expr::c(0.0), raw)
+            }
+            CdfSupport::DiscreteBounded(n) => {
+                let k = self.builder.floor(xb)?;
+                let k = self.builder.bind(&k)?;
+                let n = self.builder.bind(&n)?;
+                let n_safe = self.cond_or(
+                    BranchCmp::Gt,
+                    n.clone(),
+                    Expr::c(0.0),
+                    n.clone(),
+                    Expr::c(1.0),
+                )?;
+                let k_ge0 = self.cond_or(
+                    BranchCmp::Ge,
+                    k.clone(),
+                    Expr::c(0.0),
+                    k.clone(),
+                    Expr::c(0.0),
+                )?;
+                let k_safe = self.cond_or(
+                    BranchCmp::Lt,
+                    k_ge0.clone(),
+                    n_safe.clone(),
+                    k_ge0,
+                    Expr::c(0.0),
+                )?;
+                let raw = self.scalar_dist_lccdf_raw(family, k_safe, &[n_safe, args[1].clone()])?;
+                let hi_clamped =
+                    self.cond_or(BranchCmp::Ge, k.clone(), n, Expr::c(f64::NEG_INFINITY), raw)?;
+                self.cond_or(BranchCmp::Lt, k, Expr::c(0.0), Expr::c(0.0), hi_clamped)
+            }
         }
     }
 
-    fn scalar_cens_logp(
+    /// Tail-switched `log(F(hi_safe) - F(lo_safe))`: uses `log_diff_exp(lccdf(lo), lccdf(hi))`
+    /// in the upper half (`lcdf(lo) > -ln 2`) and `log_diff_exp(lcdf(hi), lcdf(lo))` in the
+    /// lower half so neither deep lower nor deep upper tails suffer cancellation or underflow.
+    fn scalar_interior_interval_log_prob(
+        &mut self,
+        family: DistFamily,
+        lo_safe: Expr,
+        hi_safe: Expr,
+        args: &[Expr],
+    ) -> Result<(Expr, Expr, Expr), String> {
+        let l_lo = self.scalar_dist_lcdf_raw(family, lo_safe.clone(), args)?;
+        let l_lo = self.builder.bind(&l_lo)?;
+        let l_hi = self.scalar_dist_lcdf_raw(family, hi_safe.clone(), args)?;
+        let l_hi = self.builder.bind(&l_hi)?;
+        let u_lo = self.scalar_dist_lccdf_raw(family, lo_safe, args)?;
+        let u_lo = self.builder.bind(&u_lo)?;
+        let u_hi = self.scalar_dist_lccdf_raw(family, hi_safe, args)?;
+        let u_hi = self.builder.bind(&u_hi)?;
+        let upper_diff = u_lo.clone().log_diff_exp(u_hi);
+        let lower_diff = l_hi.clone().log_diff_exp(l_lo.clone());
+        let both = self.cond_or(BranchCmp::Gt, l_lo, Expr::c(-LN_2), upper_diff, lower_diff)?;
+        Ok((both, l_hi, u_lo))
+    }
+
+    /// Evaluates support-clamped, tail-switched `log(F(hi) - F(lo))` (for one- or two-sided bounds).
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn scalar_interval_log_prob_expr(
         &mut self,
         family: DistFamily,
         args: &[Expr],
-        bounds: &Bounds,
+        lo: Option<Expr>,
+        hi: Option<Expr>,
     ) -> Result<Expr, String> {
-        let raw = match (bounds.lo, bounds.hi) {
-            (Some(lo_e), None) => {
-                let lo = self.lower_expr(lo_e)?.as_scalar()?.clone();
-                if self.has_mi_nonfinite_data && expr_contains_nonfinite_const(&lo) {
-                    return Err("non-finite censoring/truncation bound in modifier".to_owned());
-                }
-                self.scalar_lccdf_clamped(family, lo, args)?
-            }
-            (None, Some(hi_e)) => {
-                let hi = self.lower_expr(hi_e)?.as_scalar()?.clone();
-                if self.has_mi_nonfinite_data && expr_contains_nonfinite_const(&hi) {
-                    return Err("non-finite censoring/truncation bound in modifier".to_owned());
-                }
-                self.scalar_lcdf_clamped(family, &hi, args)?
-            }
-            (Some(lo_e), Some(hi_e)) => {
-                let lo = self.lower_expr(lo_e)?.as_scalar()?.clone();
-                let hi = self.lower_expr(hi_e)?.as_scalar()?.clone();
-                if self.has_mi_nonfinite_data
-                    && (expr_contains_nonfinite_const(&lo) || expr_contains_nonfinite_const(&hi))
-                {
-                    return Err("non-finite censoring/truncation bound in modifier".to_owned());
-                }
-                let interval_lp = if family == DistFamily::Pareto {
-                    let m = self.builder.bind(&args[0])?;
-                    let lo_b = self.builder.bind(&lo)?;
-                    let hi_b = self.builder.bind(&hi)?;
-                    let fallback_hi = lo_b.clone().fmax(m.clone()) + Expr::c(1.0);
-                    let hi_safe = self.cond_or(
-                        BranchCmp::Gt,
-                        hi_b.clone(),
-                        m.clone(),
-                        hi_b.clone(),
-                        fallback_hi,
-                    )?;
-                    let safe_args = [m.clone(), args[1].clone()];
-                    let l_hi_raw = scalar_dist_lcdf(family, hi_safe.clone(), &safe_args)?;
-                    let l_lo_ccdf = scalar_dist_lccdf(family, lo_b.clone(), &safe_args)?;
-                    let l_hi_ccdf = scalar_dist_lccdf(family, hi_safe, &safe_args)?;
-                    let both_above_m = l_lo_ccdf.log_diff_exp(l_hi_ccdf);
-                    let when_hi_above_m =
-                        self.cond_or(BranchCmp::Le, lo_b, m.clone(), l_hi_raw, both_above_m)?;
-                    self.cond_or(
-                        BranchCmp::Le,
-                        hi_b,
-                        m,
-                        Expr::c(f64::NEG_INFINITY),
-                        when_hi_above_m,
-                    )?
-                } else if matches!(
-                    family,
-                    DistFamily::Exponential | DistFamily::LogNormal | DistFamily::Weibull
-                ) {
-                    let l_hi = self.scalar_lcdf_clamped(family, &hi, args)?;
-                    let l_lo_raw = scalar_dist_lcdf(family, lo.clone(), args)?;
-                    let both_pos = l_hi.clone().log_diff_exp(l_lo_raw);
-                    let with_lo_clamp =
-                        self.cond_or(BranchCmp::Le, lo.clone(), Expr::c(0.0), l_hi, both_pos)?;
-                    let mut w = WitnessAccum::default();
-                    w.push(self.witness_pos_finite(&hi)?);
-                    w.apply(with_lo_clamp)
-                } else {
-                    let l_hi = self.scalar_lcdf_clamped(family, &hi, args)?;
-                    let l_lo = self.scalar_lcdf_clamped(family, &lo, args)?;
-                    l_hi.log_diff_exp(l_lo)
+        let raw = match (lo, hi) {
+            (Some(lo), None) => self.scalar_lccdf_clamped(family, lo, args)?,
+            (None, Some(hi)) => self.scalar_lcdf_clamped(family, &hi, args)?,
+            (Some(lo), Some(hi)) => {
+                let Some(support) = Self::family_cdf_support(family, args) else {
+                    return Err(format!(
+                        "interval CDF for `{}` is not yet supported in CompiledDensity lowering",
+                        family.as_str()
+                    ));
                 };
+                let lo_b = self.builder.bind(&lo)?;
+                let hi_b = self.builder.bind(&hi)?;
+                let interval_lp = match support {
+                    CdfSupport::Unbounded => {
+                        let (both, _, _) = self.scalar_interior_interval_log_prob(
+                            family,
+                            lo_b.clone(),
+                            hi_b.clone(),
+                            args,
+                        )?;
+                        both
+                    }
+                    CdfSupport::LowerBounded(a_min) => {
+                        let a_min = self.builder.bind(&a_min)?;
+                        let lo_safe = self.cond_or(
+                            BranchCmp::Gt,
+                            lo_b.clone(),
+                            a_min.clone(),
+                            lo_b.clone(),
+                            a_min.clone() + Expr::c(1.0),
+                        )?;
+                        let hi_safe = self.cond_or(
+                            BranchCmp::Gt,
+                            hi_b.clone(),
+                            a_min.clone(),
+                            hi_b.clone(),
+                            a_min.clone() + Expr::c(2.0),
+                        )?;
+                        let (both, l_hi, _) =
+                            self.scalar_interior_interval_log_prob(family, lo_safe, hi_safe, args)?;
+                        let when_hi_above =
+                            self.cond_or(BranchCmp::Le, lo_b.clone(), a_min.clone(), l_hi, both)?;
+                        self.cond_or(
+                            BranchCmp::Le,
+                            hi_b.clone(),
+                            a_min,
+                            Expr::c(f64::NEG_INFINITY),
+                            when_hi_above,
+                        )?
+                    }
+                    CdfSupport::Bounded(a_min, a_max) => {
+                        let a_min = self.builder.bind(&a_min)?;
+                        let a_max = self.builder.bind(&a_max)?;
+                        let a_max_safe = self.cond_or(
+                            BranchCmp::Gt,
+                            a_max.clone(),
+                            a_min.clone(),
+                            a_max.clone(),
+                            a_min.clone() + Expr::c(2.0),
+                        )?;
+                        let mid = self
+                            .builder
+                            .bind(&(Expr::c(0.5) * (a_min.clone() + a_max_safe.clone())))?;
+                        let lo_gt = self.cond_or(
+                            BranchCmp::Gt,
+                            lo_b.clone(),
+                            a_min.clone(),
+                            lo_b.clone(),
+                            mid.clone(),
+                        )?;
+                        let lo_safe = self.cond_or(
+                            BranchCmp::Lt,
+                            lo_gt.clone(),
+                            a_max_safe.clone(),
+                            lo_gt,
+                            mid.clone(),
+                        )?;
+                        let hi_gt = self.cond_or(
+                            BranchCmp::Gt,
+                            hi_b.clone(),
+                            a_min.clone(),
+                            hi_b.clone(),
+                            mid.clone(),
+                        )?;
+                        let hi_safe = self.cond_or(
+                            BranchCmp::Lt,
+                            hi_gt.clone(),
+                            a_max_safe.clone(),
+                            hi_gt,
+                            mid,
+                        )?;
+                        let raw_args = if family == DistFamily::Uniform {
+                            vec![a_min.clone(), a_max_safe]
+                        } else {
+                            args.to_vec()
+                        };
+                        let (both, l_hi, u_lo) = self.scalar_interior_interval_log_prob(
+                            family, lo_safe, hi_safe, &raw_args,
+                        )?;
+                        let when_lo_below = self.cond_or(
+                            BranchCmp::Ge,
+                            hi_b.clone(),
+                            a_max.clone(),
+                            Expr::c(0.0),
+                            l_hi,
+                        )?;
+                        let when_lo_in =
+                            self.cond_or(BranchCmp::Ge, hi_b.clone(), a_max.clone(), u_lo, both)?;
+                        let when_valid = self.cond_or(
+                            BranchCmp::Le,
+                            lo_b.clone(),
+                            a_min.clone(),
+                            when_lo_below,
+                            when_lo_in,
+                        )?;
+                        let not_empty_hi = self.cond_or(
+                            BranchCmp::Le,
+                            hi_b.clone(),
+                            a_min,
+                            Expr::c(f64::NEG_INFINITY),
+                            when_valid,
+                        )?;
+                        self.cond_or(
+                            BranchCmp::Ge,
+                            lo_b.clone(),
+                            a_max,
+                            Expr::c(f64::NEG_INFINITY),
+                            not_empty_hi,
+                        )?
+                    }
+                    CdfSupport::DiscreteNonNeg => {
+                        let ka = self.builder.floor(lo_b.clone())?;
+                        let ka = self.builder.bind(&ka)?;
+                        let kb = self.builder.floor(hi_b.clone())?;
+                        let kb = self.builder.bind(&kb)?;
+                        let ka_safe = self.cond_or(
+                            BranchCmp::Ge,
+                            ka.clone(),
+                            Expr::c(0.0),
+                            ka.clone(),
+                            Expr::c(0.0),
+                        )?;
+                        let kb_safe = self.cond_or(
+                            BranchCmp::Ge,
+                            kb.clone(),
+                            Expr::c(0.0),
+                            kb.clone(),
+                            Expr::c(0.0),
+                        )?;
+                        let (both, l_hi, _) =
+                            self.scalar_interior_interval_log_prob(family, ka_safe, kb_safe, args)?;
+                        let when_kb_ge0 =
+                            self.cond_or(BranchCmp::Lt, ka.clone(), Expr::c(0.0), l_hi, both)?;
+                        let not_empty_kb = self.cond_or(
+                            BranchCmp::Lt,
+                            kb.clone(),
+                            Expr::c(0.0),
+                            Expr::c(f64::NEG_INFINITY),
+                            when_kb_ge0,
+                        )?;
+                        self.cond_or(
+                            BranchCmp::Le,
+                            kb,
+                            ka,
+                            Expr::c(f64::NEG_INFINITY),
+                            not_empty_kb,
+                        )?
+                    }
+                    CdfSupport::DiscreteBounded(n) => {
+                        let ka = self.builder.floor(lo_b.clone())?;
+                        let ka = self.builder.bind(&ka)?;
+                        let kb = self.builder.floor(hi_b.clone())?;
+                        let kb = self.builder.bind(&kb)?;
+                        let n = self.builder.bind(&n)?;
+                        let n_safe = self.cond_or(
+                            BranchCmp::Gt,
+                            n.clone(),
+                            Expr::c(0.0),
+                            n.clone(),
+                            Expr::c(1.0),
+                        )?;
+                        let ka_ge0 = self.cond_or(
+                            BranchCmp::Ge,
+                            ka.clone(),
+                            Expr::c(0.0),
+                            ka.clone(),
+                            Expr::c(0.0),
+                        )?;
+                        let ka_safe = self.cond_or(
+                            BranchCmp::Lt,
+                            ka_ge0.clone(),
+                            n_safe.clone(),
+                            ka_ge0,
+                            Expr::c(0.0),
+                        )?;
+                        let kb_ge0 = self.cond_or(
+                            BranchCmp::Ge,
+                            kb.clone(),
+                            Expr::c(0.0),
+                            kb.clone(),
+                            Expr::c(0.0),
+                        )?;
+                        let kb_safe = self.cond_or(
+                            BranchCmp::Lt,
+                            kb_ge0.clone(),
+                            n_safe.clone(),
+                            kb_ge0,
+                            Expr::c(0.0),
+                        )?;
+                        let safe_args = [n_safe, args[1].clone()];
+                        let (both, l_hi, u_lo) = self.scalar_interior_interval_log_prob(
+                            family, ka_safe, kb_safe, &safe_args,
+                        )?;
+                        let when_ka_neg =
+                            self.cond_or(BranchCmp::Ge, kb.clone(), n.clone(), Expr::c(0.0), l_hi)?;
+                        let when_ka_in =
+                            self.cond_or(BranchCmp::Ge, kb.clone(), n.clone(), u_lo, both)?;
+                        let when_valid = self.cond_or(
+                            BranchCmp::Lt,
+                            ka.clone(),
+                            Expr::c(0.0),
+                            when_ka_neg,
+                            when_ka_in,
+                        )?;
+                        let not_empty_kb = self.cond_or(
+                            BranchCmp::Lt,
+                            kb.clone(),
+                            Expr::c(0.0),
+                            Expr::c(f64::NEG_INFINITY),
+                            when_valid,
+                        )?;
+                        let not_empty_ka = self.cond_or(
+                            BranchCmp::Ge,
+                            ka.clone(),
+                            n,
+                            Expr::c(f64::NEG_INFINITY),
+                            not_empty_kb,
+                        )?;
+                        self.cond_or(
+                            BranchCmp::Le,
+                            kb,
+                            ka,
+                            Expr::c(f64::NEG_INFINITY),
+                            not_empty_ka,
+                        )?
+                    }
+                };
+                // Enforce `hi > lo` AND finiteness of both endpoints via `witness_gt(hi, lo)`
+                // (branchless `AssertPosFinite`, rejecting `(+inf, finite)`, `(finite, -inf)`,
+                // `(+inf, -inf)`, and `hi <= lo` without adding a `CondBranch`).
                 let mut w = WitnessAccum::default();
-                w.push(self.witness_gt(&hi, &lo)?);
+                w.push(self.witness_gt(&hi_b, &lo_b)?);
                 w.apply(interval_lp)
             }
             (None, None) => return Err("empty censoring bounds".into()),
@@ -8919,6 +9915,31 @@ impl<'a> LowerCtx<'a> {
         self.apply_family_param_guards(family, args, raw)
     }
 
+    fn lower_bound_scalar(&mut self, eid: ExprId) -> Result<Expr, String> {
+        let e = self.lower_expr(eid)?.as_scalar()?.clone();
+        if self.has_mi_nonfinite_data && expr_contains_nonfinite_const(&e) {
+            return Err("non-finite censoring/truncation bound in modifier".to_owned());
+        }
+        Ok(e)
+    }
+
+    fn scalar_cens_logp(
+        &mut self,
+        family: DistFamily,
+        args: &[Expr],
+        bounds: &Bounds,
+    ) -> Result<Expr, String> {
+        let lo = match bounds.lo {
+            Some(eid) => Some(self.lower_bound_scalar(eid)?),
+            None => None,
+        };
+        let hi = match bounds.hi {
+            Some(eid) => Some(self.lower_bound_scalar(eid)?),
+            None => None,
+        };
+        self.scalar_interval_log_prob_expr(family, args, lo, hi)
+    }
+
     fn scalar_trunc_log_norm(
         &mut self,
         family: DistFamily,
@@ -8930,8 +9951,39 @@ impl<'a> LowerCtx<'a> {
                 "truncation (`| trunc(...)`) is not supported for defective upper-boundary `wiener`; use right-censoring `| cens(lo, _)` or `wiener_lccdf(...)`".into(),
             );
         }
-        self.scalar_cens_logp(family, args, bounds)
+        let lo = match bounds.lo {
+            Some(eid) => {
+                let raw = self.lower_bound_scalar(eid)?;
+                if family.is_discrete() {
+                    Some(self.builder.ceil(raw)? - Expr::c(1.0))
+                } else {
+                    Some(raw)
+                }
+            }
+            None => None,
+        };
+        let hi = match bounds.hi {
+            Some(eid) => {
+                let raw = self.lower_bound_scalar(eid)?;
+                if family.is_discrete() {
+                    Some(self.builder.floor(raw)?)
+                } else {
+                    Some(raw)
+                }
+            }
+            None => None,
+        };
+        self.scalar_interval_log_prob_expr(family, args, lo, hi)
     }
+}
+
+/// Natural support geometry of a scalar distribution for CDF/CCDF boundary clamping.
+enum CdfSupport {
+    Unbounded,
+    LowerBounded(Expr),
+    Bounded(Expr, Expr),
+    DiscreteNonNeg,
+    DiscreteBounded(Expr),
 }
 
 #[allow(clippy::too_many_lines)]
@@ -9249,74 +10301,6 @@ fn scalar_dist_expr(
     }
 }
 
-fn scalar_dist_lcdf(family: DistFamily, x: Expr, args: &[Expr]) -> Result<Expr, String> {
-    match family {
-        DistFamily::Normal => Ok(((x - args[0].clone()) / args[1].clone()).normal_lcdf()),
-        DistFamily::LogNormal => Ok(((x.ln() - args[0].clone()) / args[1].clone()).normal_lcdf()),
-        DistFamily::ShiftedLogNormal => {
-            Ok((((x - args[2].clone()).ln() - args[0].clone()) / args[1].clone()).normal_lcdf())
-        }
-        DistFamily::Exponential => {
-            let neg_rx = -(args[0].clone() * x);
-            Ok(Expr::c(0.0).log_diff_exp(neg_rx))
-        }
-        DistFamily::Weibull => {
-            let (alpha, sigma) = (args[0].clone(), args[1].clone());
-            let neg_h = -((alpha * (x / sigma).ln()).exp());
-            Ok(Expr::c(0.0).log_diff_exp(neg_h))
-        }
-        DistFamily::Frechet => {
-            let (alpha, sigma) = (args[0].clone(), args[1].clone());
-            Ok(-((-alpha * (x / sigma).ln()).exp()))
-        }
-        DistFamily::Gompertz => {
-            let (eta, b) = (args[0].clone(), args[1].clone());
-            let neg_u = -(eta * (b * x).apply(UnOp::Expm1));
-            Ok(Expr::c(0.0).log_diff_exp(neg_u))
-        }
-        DistFamily::Pareto => {
-            let (m, alpha) = (args[0].clone(), args[1].clone());
-            Ok(Expr::c(0.0).log_diff_exp(alpha * (m.ln() - x.ln())))
-        }
-        other => Err(format!(
-            "lcdf for `{}` is not yet supported in CompiledDensity lowering",
-            other.as_str()
-        )),
-    }
-}
-
-fn scalar_dist_lccdf(family: DistFamily, x: Expr, args: &[Expr]) -> Result<Expr, String> {
-    match family {
-        DistFamily::Normal => Ok(((x - args[0].clone()) / args[1].clone()).normal_lccdf()),
-        DistFamily::LogNormal => Ok(((x.ln() - args[0].clone()) / args[1].clone()).normal_lccdf()),
-        DistFamily::ShiftedLogNormal => {
-            Ok((((x - args[2].clone()).ln() - args[0].clone()) / args[1].clone()).normal_lccdf())
-        }
-        DistFamily::Exponential => Ok(-(args[0].clone() * x)),
-        DistFamily::Weibull => {
-            let (alpha, sigma) = (args[0].clone(), args[1].clone());
-            Ok(-((alpha * (x / sigma).ln()).exp()))
-        }
-        DistFamily::Frechet => {
-            let (alpha, sigma) = (args[0].clone(), args[1].clone());
-            let neg_u = -((-alpha * (x / sigma).ln()).exp());
-            Ok(Expr::c(0.0).log_diff_exp(neg_u))
-        }
-        DistFamily::Gompertz => {
-            let (eta, b) = (args[0].clone(), args[1].clone());
-            Ok(-(eta * (b * x).apply(UnOp::Expm1)))
-        }
-        DistFamily::Pareto => {
-            let (m, alpha) = (args[0].clone(), args[1].clone());
-            Ok(alpha * (m.ln() - x.ln()))
-        }
-        other => Err(format!(
-            "lccdf for `{}` is not yet supported in CompiledDensity lowering",
-            other.as_str()
-        )),
-    }
-}
-
 fn is_gather_oob_error(err: &str) -> bool {
     err.starts_with("gather index ") && err.contains(" out of bounds for axis len ")
 }
@@ -9421,6 +10405,35 @@ fn sum_exprs(mut exprs: Vec<Expr>) -> Expr {
         exprs = next;
     }
     exprs.pop().unwrap_or_else(|| Expr::c(0.0))
+}
+
+fn project_sym_tensor_elem(
+    t: &SymTensor,
+    var_dims: &[DimId],
+    var_coords: &[usize],
+) -> Result<Expr, String> {
+    if t.dims.is_empty() && t.data.len() == 1 {
+        return Ok(t.data[0].clone());
+    }
+    let flat = project_broadcast_flat_index(&t.dims, &t.shape, var_dims, var_coords)?;
+    t.data
+        .get(flat)
+        .cloned()
+        .ok_or_else(|| format!("support bound index {flat} out of bounds {}", t.data.len()))
+}
+
+fn project_sym_tensor_elems(
+    t: &SymTensor,
+    var_dims: &[DimId],
+    var_shape: &[usize],
+    c_len: usize,
+) -> Result<Vec<Expr>, String> {
+    let mut out = Vec::with_capacity(c_len);
+    for flat in 0..c_len {
+        let coords = decode_flat_coords(flat, var_shape);
+        out.push(project_sym_tensor_elem(t, var_dims, &coords)?);
+    }
+    Ok(out)
 }
 
 fn bcast_elem(t: &SymTensor, k: usize) -> Result<Expr, String> {
@@ -10080,6 +11093,498 @@ impl LowerCtx<'_> {
         Ok(out)
     }
 
+    /// Computes exact data-load sufficient statistics and validates all observation counts,
+    /// exposures, and `IndexMap` bounds for a Pass 4 non-Gaussian conjugate elimination.
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    fn bind_conjugate_stats(
+        &mut self,
+        elim: &NonGaussianConjugateElimination,
+        data: &BoundData,
+    ) -> Result<BoundConjugateStats, String> {
+        let group_count = match elim.plate_dim {
+            None => 1,
+            Some(pdim) => self.dim_sizes[&pdim],
+        };
+        let event_len = match elim.event_dim {
+            None => 1,
+            Some(kdim) => self.dim_sizes[&kdim],
+        };
+        if elim.family == ConjugateFamily::DirichletMultinomial && event_len == 0 {
+            return Err(format!(
+                "Dirichlet-Multinomial `{}` requires non-empty category dim K > 0",
+                elim.eliminated_name
+            ));
+        }
+
+        let mut stats = BoundConjugateStats {
+            group_count,
+            event_len,
+            sum_y: vec![0.0_f64; group_count * event_len],
+            sum_aux: vec![0.0_f64; group_count],
+            sum_n: vec![0.0_f64; group_count],
+            log_const: vec![0.0_f64; group_count],
+            outside_support: false,
+        };
+
+        for obs in &elim.obs_factors {
+            let obs_plate = match obs.access {
+                ConjugateObsAccess::Shared { obs_dim } => obs_dim,
+                ConjugateObsAccess::DirectPlate => elim.plate_dim,
+                ConjugateObsAccess::IndexedMap { obs_dim, .. } => Some(obs_dim),
+            };
+            let obs_count = match obs_plate {
+                None => 1,
+                Some(od) => self.dim_sizes[&od],
+            };
+
+            let y_raw: Vec<f64> = if let Some(iv) = data.ints.get(&obs.obs_var_name) {
+                iv.iter().map(|&v| v as f64).collect()
+            } else if let Some(rv) = data.reals.get(&obs.obs_var_name) {
+                rv.clone()
+            } else {
+                return Err(format!("missing observed data `{}`", obs.obs_var_name));
+            };
+            let expected_y_len = obs_count * event_len;
+            if y_raw.len() != expected_y_len {
+                return Err(format!(
+                    "observed `{}` len {} != expected {expected_y_len}",
+                    obs.obs_var_name,
+                    y_raw.len()
+                ));
+            }
+
+            let idx_map: Option<Vec<usize>> = if let ConjugateObsAccess::IndexedMap { .. } =
+                obs.access
+            {
+                let idx_name = obs
+                    .index_map_name
+                    .as_deref()
+                    .ok_or_else(|| "missing conjugate index map name".to_owned())?;
+                let raw_idx = data
+                    .ints
+                    .get(idx_name)
+                    .ok_or_else(|| format!("missing index map `{idx_name}`"))?;
+                if raw_idx.len() != obs_count {
+                    return Err(format!(
+                        "index map `{idx_name}` len {} != obs len {obs_count}",
+                        raw_idx.len()
+                    ));
+                }
+                let mut out_idx = Vec::with_capacity(obs_count);
+                for (i, &g) in raw_idx.iter().enumerate() {
+                    if g < 0 {
+                        return Err(format!(
+                            "index map `{idx_name}[{i}]` = {g} is negative (out of bounds for 0..{group_count})"
+                        ));
+                    }
+                    let gu = usize::try_from(g)
+                        .map_err(|_| format!("index map `{idx_name}[{i}]` = {g} out of bounds"))?;
+                    if gu >= group_count {
+                        return Err(format!(
+                            "index map `{idx_name}[{i}]` = {gu} >= group count {group_count}"
+                        ));
+                    }
+                    out_idx.push(gu);
+                }
+                Some(out_idx)
+            } else {
+                None
+            };
+
+            let prev_idx = obs_plate.and_then(|od| self.plate_indices.get(&od).copied());
+            for i in 0..obs_count {
+                if let Some(od) = obs_plate {
+                    self.plate_indices.insert(od, i);
+                }
+                let g = match &obs.access {
+                    ConjugateObsAccess::Shared { .. } => 0,
+                    ConjugateObsAccess::DirectPlate => i,
+                    ConjugateObsAccess::IndexedMap { .. } => idx_map.as_ref().unwrap()[i],
+                };
+                match elim.family {
+                    ConjugateFamily::BetaBinomial => {
+                        let yv = y_raw[i];
+                        if !yv.is_finite() || yv < 0.0 || yv.fract() != 0.0 {
+                            return Err(format!(
+                                "Beta-Binomial count `{}[{i}]` must be a non-negative integer, got {yv}",
+                                obs.obs_var_name
+                            ));
+                        }
+                        let n_expr = obs
+                            .aux_expr
+                            .ok_or_else(|| "Beta-Binomial missing trial count n".to_owned())?;
+                        let nv = self
+                            .lower_expr(n_expr)?
+                            .as_scalar()?
+                            .as_const()
+                            .ok_or_else(|| {
+                                "Beta-Binomial trial count n must be constant/data".to_owned()
+                            })?;
+                        if !nv.is_finite() || nv < 0.0 || nv.fract() != 0.0 {
+                            return Err(format!(
+                                "Beta-Binomial trial count n must be a non-negative integer, got {nv}"
+                            ));
+                        }
+                        if yv > nv {
+                            return Err(format!(
+                                "Beta-Binomial count `{}[{i}]` = {yv} exceeds trials {nv}",
+                                obs.obs_var_name
+                            ));
+                        }
+                        let y_int = if yv == 0.0 { 0.0 } else { yv };
+                        let n_int = if nv == 0.0 { 0.0 } else { nv };
+                        let f_int = n_int - y_int;
+                        stats.sum_y[g] += y_int;
+                        stats.sum_aux[g] += f_int;
+                        stats.sum_n[g] += n_int;
+                        stats.log_const[g] +=
+                            lgamma(n_int + 1.0) - lgamma(y_int + 1.0) - lgamma(f_int + 1.0);
+                    }
+                    ConjugateFamily::GammaPoisson => {
+                        let yv = y_raw[i];
+                        if !yv.is_finite() || yv < 0.0 || yv.fract() != 0.0 {
+                            return Err(format!(
+                                "Gamma-Poisson count `{}[{i}]` must be a non-negative integer, got {yv}",
+                                obs.obs_var_name
+                            ));
+                        }
+                        let ev = if let Some(exp_expr) = obs.aux_expr {
+                            let e_val = self
+                                .lower_expr(exp_expr)?
+                                .as_scalar()?
+                                .as_const()
+                                .ok_or_else(|| {
+                                    "Gamma-Poisson exposure must be constant/data".to_owned()
+                                })?;
+                            if !e_val.is_finite() {
+                                return Err(format!(
+                                    "Gamma-Poisson exposure must be finite, got {e_val}"
+                                ));
+                            }
+                            e_val
+                        } else {
+                            1.0
+                        };
+                        let y_int = if yv == 0.0 { 0.0 } else { yv };
+                        // Match `numenomics-ref` & `CompiledDensity` `DistFamily::Poisson` semantics:
+                        // `rate = e_i * lam` must be strictly positive (`e_i <= 0.0 => OutsideSupport`).
+                        if ev <= 0.0 {
+                            stats.outside_support = true;
+                        } else {
+                            stats.sum_y[g] += y_int;
+                            stats.sum_aux[g] += ev;
+                            stats.sum_n[g] += 1.0;
+                            let y_ln_e = if y_int > 0.0 { y_int * ev.ln() } else { 0.0 };
+                            stats.log_const[g] += y_ln_e - lgamma(y_int + 1.0);
+                        }
+                    }
+                    ConjugateFamily::DirichletMultinomial => {
+                        let base = i * event_len;
+                        let mut n_i = 0.0_f64;
+                        let mut sum_lgamma_yk = 0.0_f64;
+                        for k in 0..event_len {
+                            let yv = y_raw[base + k];
+                            if !yv.is_finite() || yv < 0.0 || yv.fract() != 0.0 {
+                                return Err(format!(
+                                    "Dirichlet-Multinomial count `{}[{i}, {k}]` must be a non-negative integer, got {yv}",
+                                    obs.obs_var_name
+                                ));
+                            }
+                            let y_int = if yv == 0.0 { 0.0 } else { yv };
+                            n_i += y_int;
+                            sum_lgamma_yk += lgamma(y_int + 1.0);
+                            stats.sum_y[g * event_len + k] += y_int;
+                        }
+                        stats.sum_n[g] += n_i;
+                        stats.log_const[g] += lgamma(n_i + 1.0) - sum_lgamma_yk;
+                    }
+                }
+            }
+            if let Some(od) = obs_plate {
+                if let Some(old) = prev_idx {
+                    self.plate_indices.insert(od, old);
+                } else {
+                    self.plate_indices.remove(&od);
+                }
+            }
+        }
+
+        Ok(stats)
+    }
+
+    /// Cancellation-free log rising factorial `ln Gamma(a + k) - ln Gamma(a)` for positive `a`
+    /// and an exact non-negative bind-time integer `k`.
+    ///
+    /// - `k == 0`: exact `0.0` (zero ops, zero derivative).
+    /// - `1 <= k <= 64`: exact direct sum `sum_{j=0}^{k-1} ln(a + j)` (exact in both value and
+    ///   reverse-mode AD derivative `sum_{j=0}^{k-1} 1/(a + j)` with zero cancellation even on
+    ///   concentrated priors like `a = 1e16`).
+    /// - `k > 64`: uses a 6-term normalized Faulhaber power-series expansion in `t = k / a` when
+    ///   `a > 1000 * k` (full IEEE-754 precision in value and derivative, error `< 1e-18`), and
+    ///   `lgamma(a + k) - lgamma(a)` otherwise (`a <= 1000 * k`, where cancellation is bounded).
+    fn lower_log_rising_factorial(&mut self, a: &Expr, k: f64) -> Result<Expr, String> {
+        if k == 0.0 {
+            return Ok(Expr::c(0.0));
+        }
+        if k <= 64.0 {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let ku = k as usize;
+            let mut terms = Vec::with_capacity(ku);
+            for j in 0..ku {
+                #[allow(clippy::cast_precision_loss)]
+                let term = if j == 0 {
+                    a.clone().ln()
+                } else {
+                    (a.clone() + Expr::c(j as f64)).ln()
+                };
+                terms.push(term);
+            }
+            return Ok(sum_exprs(terms));
+        }
+        // For `k > 64` and `a > 1000 * k`, `t = k / a < 1e-3`, so:
+        // `sum_{j=0}^{k-1} ln(a + j) = k * (ln(a) + sum_{m=1}^{6} (-1)^{m-1} * (c_m / m) * t^m)`
+        // where `c_m = (1 / k^{m+1}) * sum_{j=0}^{k-1} j^m` are exact normalized Faulhaber coeffs.
+        let r = 1.0 / k;
+        let omr = 1.0 - r;
+        let tmr = 2.0 - r;
+        let c1 = 0.5 * omr;
+        let c2 = omr * tmr / 6.0;
+        let c3 = 0.25 * omr * omr;
+        let c4 = omr * tmr * (3.0 - 3.0 * r - r * r) / 30.0;
+        let c5 = omr * omr * (2.0 - 2.0 * r - r * r) / 12.0;
+        let c6 = omr * tmr * (3.0 * omr * omr - 3.0 * r * r * omr + r * r * r * r) / 42.0;
+
+        let t = self.builder.bind(&(Expr::c(k) / a.clone()))?;
+        let poly = Expr::c(c1)
+            + t.clone()
+                * (Expr::c(-c2 / 2.0)
+                    + t.clone()
+                        * (Expr::c(c3 / 3.0)
+                            + t.clone()
+                                * (Expr::c(-c4 / 4.0)
+                                    + t.clone()
+                                        * (Expr::c(c5 / 5.0) + t.clone() * Expr::c(-c6 / 6.0)))));
+        let asym = Expr::c(k) * (a.clone().ln() + t * poly);
+        let direct_lgamma =
+            (a.clone() + Expr::c(k)).apply(UnOp::Lgamma) - a.clone().apply(UnOp::Lgamma);
+        self.cond_or(
+            BranchCmp::Gt,
+            a.clone(),
+            Expr::c(1e3 * k),
+            asym,
+            direct_lgamma,
+        )
+    }
+
+    /// Lowers the exact marginalized log-PMF for a Pass 4 non-Gaussian conjugate elimination
+    /// (`NumenomicsPPL.V010StructuralPasses` Section 1, exact `ExactNorm` normalization).
+    #[allow(clippy::too_many_lines)]
+    fn lower_conjugate_marginal(
+        &mut self,
+        elim: &NonGaussianConjugateElimination,
+        stats: &BoundConjugateStats,
+    ) -> Result<(), String> {
+        if stats.outside_support {
+            self.always_outside_support = true;
+            return Ok(());
+        }
+        let prev_idx = elim
+            .plate_dim
+            .and_then(|pd| self.plate_indices.get(&pd).copied());
+
+        match elim.family {
+            ConjugateFamily::BetaBinomial => {
+                let p2 = elim
+                    .prior_param2
+                    .ok_or_else(|| "Beta-Binomial missing beta hyperparameter".to_owned())?;
+                for g in 0..stats.group_count {
+                    if let Some(pd) = elim.plate_dim {
+                        self.plate_indices.insert(pd, g);
+                    }
+                    let a_raw = self.lower_expr(elim.prior_param1)?.as_scalar()?.clone();
+                    let b_raw = self.lower_expr(p2)?.as_scalar()?.clone();
+                    let a = self.builder.bind(&a_raw)?;
+                    let b = self.builder.bind(&b_raw)?;
+                    let mut witnesses = WitnessAccum::default();
+                    witnesses.push(self.witness_pos_finite(&a)?);
+                    witnesses.push(self.witness_pos_finite(&b)?);
+                    let sy = stats.sum_y[g];
+                    let sf = stats.sum_aux[g];
+                    let sn = stats.sum_n[g];
+                    let raw_lp = if sn == 0.0 {
+                        Expr::c(stats.log_const[g])
+                    } else {
+                        let ab = self.builder.bind(&(a.clone() + b.clone()))?;
+                        let num_a = self.lower_log_rising_factorial(&a, sy)?;
+                        let num_b = self.lower_log_rising_factorial(&b, sf)?;
+                        let den_ab = self.lower_log_rising_factorial(&ab, sn)?;
+                        Expr::c(stats.log_const[g]) + num_a + num_b - den_ab
+                    };
+                    let lp = witnesses.apply(raw_lp);
+                    self.builder.add_log_density(&lp)?;
+                }
+            }
+            ConjugateFamily::GammaPoisson => {
+                let p2 = elim
+                    .prior_param2
+                    .ok_or_else(|| "Gamma-Poisson missing rate hyperparameter".to_owned())?;
+                for g in 0..stats.group_count {
+                    if let Some(pd) = elim.plate_dim {
+                        self.plate_indices.insert(pd, g);
+                    }
+                    let a_raw = self.lower_expr(elim.prior_param1)?.as_scalar()?.clone();
+                    let b_raw = self.lower_expr(p2)?.as_scalar()?.clone();
+                    let a = self.builder.bind(&a_raw)?;
+                    let b = self.builder.bind(&b_raw)?;
+                    let mut witnesses = WitnessAccum::default();
+                    witnesses.push(self.witness_pos_finite(&a)?);
+                    witnesses.push(self.witness_pos_finite(&b)?);
+                    let sy = stats.sum_y[g];
+                    let se = stats.sum_aux[g];
+                    let raw_lp = if sy == 0.0 && se == 0.0 {
+                        Expr::c(stats.log_const[g])
+                    } else {
+                        let rf = self.lower_log_rising_factorial(&a, sy)?;
+                        let rate_term = if se == 0.0 {
+                            Expr::c(0.0)
+                        } else {
+                            let se_expr = Expr::c(se);
+                            let b_plus_e = self.builder.bind(&(b.clone() + se_expr.clone()))?;
+                            let log_b_plus_e = self.builder.bind(&b_plus_e.ln())?;
+                            let s_term = if sy == 0.0 {
+                                Expr::c(0.0)
+                            } else {
+                                -(Expr::c(sy) * log_b_plus_e.clone())
+                            };
+                            // Cancellation-free `a * ln(b) - a * ln(b + E)`:
+                            // - `E <= b`: `-a * ln1p(E / b)` (exact value & AD even at `a=b=1e16`).
+                            // - `E > b`: `a * (ln(b) - ln(b + E))` (overflow-free, gap >= ln 2).
+                            let small_e =
+                                -(a.clone() * (se_expr.clone() / b.clone()).apply(UnOp::Ln1p));
+                            let large_e = a.clone() * (b.clone().ln() - log_b_plus_e);
+                            let alpha_rate =
+                                self.cond_or(BranchCmp::Le, se_expr, b.clone(), small_e, large_e)?;
+                            alpha_rate + s_term
+                        };
+                        Expr::c(stats.log_const[g]) + rf + rate_term
+                    };
+                    let lp = witnesses.apply(raw_lp);
+                    self.builder.add_log_density(&lp)?;
+                }
+            }
+            ConjugateFamily::DirichletMultinomial => {
+                let k_len = stats.event_len;
+                for g in 0..stats.group_count {
+                    if let Some(pd) = elim.plate_dim {
+                        self.plate_indices.insert(pd, g);
+                    }
+                    let alpha_t = self.lower_expr(elim.prior_param1)?;
+                    if alpha_t.data.len() != k_len {
+                        return Err(format!(
+                            "Dirichlet-Multinomial `{}` alpha len {} != event_len {k_len}",
+                            elim.eliminated_name,
+                            alpha_t.data.len()
+                        ));
+                    }
+                    let mut witnesses = WitnessAccum::default();
+                    let mut bound_a = Vec::with_capacity(k_len);
+                    for a_raw in &alpha_t.data {
+                        let a = self.builder.bind(a_raw)?;
+                        witnesses.push(self.witness_pos_finite(&a)?);
+                        bound_a.push(a);
+                    }
+                    let sn = stats.sum_n[g];
+                    let raw_lp = if sn == 0.0 {
+                        Expr::c(stats.log_const[g])
+                    } else {
+                        let sum_a = self.builder.bind(&sum_exprs(bound_a.clone()))?;
+                        let mut terms = Vec::with_capacity(k_len + 2);
+                        terms.push(Expr::c(stats.log_const[g]));
+                        terms.push(-self.lower_log_rising_factorial(&sum_a, sn)?);
+                        for (k, a_k) in bound_a.into_iter().enumerate() {
+                            let sy_k = stats.sum_y[g * k_len + k];
+                            if sy_k != 0.0 {
+                                terms.push(self.lower_log_rising_factorial(&a_k, sy_k)?);
+                            }
+                        }
+                        sum_exprs(terms)
+                    };
+                    let lp = witnesses.apply(raw_lp);
+                    self.builder.add_log_density(&lp)?;
+                }
+            }
+        }
+
+        if let Some(pd) = elim.plate_dim {
+            if let Some(old) = prev_idx {
+                self.plate_indices.insert(pd, old);
+            } else {
+                self.plate_indices.remove(&pd);
+            }
+        }
+        Ok(())
+    }
+
+    /// Lowers exact posterior conditional parameters for [`ConjugateReconEvaluator`]:
+    /// - `BetaBinomial`: `[α_g + S_{y,g}, β_g + S_{f,g}]` per group `g`
+    /// - `GammaPoisson`: `[α_g + S_{y,g}, β_g + E_g]` per group `g`
+    /// - `DirichletMultinomial`: `[α_{g,0} + S_{g,0}, ..., α_{g,K-1} + S_{g,K-1}]` per group `g`
+    fn lower_conjugate_recon_params(
+        &mut self,
+        elim: &NonGaussianConjugateElimination,
+        stats: &BoundConjugateStats,
+    ) -> Result<Vec<Expr>, String> {
+        let prev_idx = elim
+            .plate_dim
+            .and_then(|pd| self.plate_indices.get(&pd).copied());
+        let mut out = Vec::new();
+        match elim.family {
+            ConjugateFamily::BetaBinomial | ConjugateFamily::GammaPoisson => {
+                let p2 = elim
+                    .prior_param2
+                    .ok_or_else(|| "missing second conjugate prior param".to_owned())?;
+                out.reserve(stats.group_count * 2);
+                for g in 0..stats.group_count {
+                    if let Some(pd) = elim.plate_dim {
+                        self.plate_indices.insert(pd, g);
+                    }
+                    let a = self.lower_expr(elim.prior_param1)?.as_scalar()?.clone();
+                    let b = self.lower_expr(p2)?.as_scalar()?.clone();
+                    out.push(a + Expr::c(stats.sum_y[g]));
+                    out.push(b + Expr::c(stats.sum_aux[g]));
+                }
+            }
+            ConjugateFamily::DirichletMultinomial => {
+                let k_len = stats.event_len;
+                out.reserve(stats.group_count * k_len);
+                for g in 0..stats.group_count {
+                    if let Some(pd) = elim.plate_dim {
+                        self.plate_indices.insert(pd, g);
+                    }
+                    let alpha_t = self.lower_expr(elim.prior_param1)?;
+                    if alpha_t.data.len() != k_len {
+                        return Err(format!(
+                            "Dirichlet-Multinomial `{}` alpha len {} != event_len {k_len}",
+                            elim.eliminated_name,
+                            alpha_t.data.len()
+                        ));
+                    }
+                    for (k, a_k) in alpha_t.data.into_iter().enumerate() {
+                        out.push(a_k + Expr::c(stats.sum_y[g * k_len + k]));
+                    }
+                }
+            }
+        }
+        if let Some(pd) = elim.plate_dim {
+            if let Some(old) = prev_idx {
+                self.plate_indices.insert(pd, old);
+            } else {
+                self.plate_indices.remove(&pd);
+            }
+        }
+        Ok(out)
+    }
+
     /// Lowers the dynamic sparse Gaussian precision `q_lower(θ)`, linear term `b(θ)`, and
     /// base scalar `base(θ)` for `elim` into `self.builder` using the precomputed AMD-ordered
     /// [`SparseGaussianPlan`].
@@ -10115,10 +11620,11 @@ impl LowerCtx<'_> {
                     continue;
                 }
                 let prev_idx = self.plate_indices.get(&ev.plate_dim).copied();
-                // t = 0: `x[0] ~ normal(init_mean, prior_sd(0))`
+                // t = 0: `x[0] ~ normal(init_mean, init_sd)`
                 self.plate_indices.insert(ev.plate_dim, 0);
                 let mu0 = self.lower_expr(mp.init_mean)?.as_scalar()?.clone();
-                let sd0 = self.lower_expr(ev.prior_sd)?.as_scalar()?.clone();
+                let sd0_expr = mp.init_sd.unwrap_or(ev.prior_sd);
+                let sd0 = self.lower_expr(sd0_expr)?.as_scalar()?.clone();
                 let sd0_b = self.builder.bind(&sd0)?;
                 let w0 = self
                     .builder

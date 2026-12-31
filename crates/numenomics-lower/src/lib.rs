@@ -13,6 +13,7 @@ pub mod fit;
 pub mod loo;
 mod replicate;
 pub mod sbc;
+pub mod tabular;
 mod target;
 
 pub use audit::{
@@ -54,4 +55,10 @@ pub use sbc::{
     SbcReport, SeqSbcPolicy, evaluate_bayes_factor_calibration, evaluate_sbc_ranks,
     run_bayes_factor_sbc, run_bayes_factor_sbc_models, run_bayes_factor_sbc_with_models,
     run_posterior_sbc, run_sbc,
+};
+pub use tabular::{
+    TABULAR_WIRE_KEY, TabularColumn, TabularColumnData, TabularFormat, TabularImportResult,
+    TabularPredictResult, TabularTable, bind_tabular_payload_json,
+    bind_tabular_predict_payload_json, bind_tabular_to_model, bind_tabular_to_predict_data,
+    parse_column_map, parse_delimited_table, parse_known_encodings, parse_tabular_for_model_json,
 };

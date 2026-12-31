@@ -3066,12 +3066,22 @@ impl LowRankDiagMetric {
         Self::fit_ranked(positions, grads, inv_mass_diag, FIT_MAX_LOW_RANK_DIRECTIONS)
     }
 
-    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
     fn fit_ranked(
         positions: &[Vec<f64>],
         grads: &[Vec<f64>],
         inv_mass_diag: &[f64],
         rank: usize,
+    ) -> Self {
+        Self::fit_ranked_inner(positions, grads, inv_mass_diag, rank, false)
+    }
+
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    fn fit_ranked_inner(
+        positions: &[Vec<f64>],
+        grads: &[Vec<f64>],
+        inv_mass_diag: &[f64],
+        rank: usize,
+        balanced_rank_budget: bool,
     ) -> Self {
         let dim = inv_mass_diag.len();
         let base = Self::diagonal(inv_mass_diag);
@@ -3217,7 +3227,15 @@ impl LowRankDiagMetric {
         }
 
         let (kept_basis, kept_delta) = fit_low_rank_from_whitened(
-            &w_flat, &g_flat, has_grads, tr_w, tr_g, n, dim, rank, false,
+            &w_flat,
+            &g_flat,
+            has_grads,
+            tr_w,
+            tr_g,
+            n,
+            dim,
+            rank,
+            balanced_rank_budget,
         );
 
         if kept_basis.is_empty() {
@@ -3427,6 +3445,8 @@ impl LowRankDiagMetric {
         apply_dplr_rank_budget: bool,
     ) -> Self {
         const CORR_TILE: usize = 256;
+        const HIGH_DIM_FULL_CORR_CAP: usize = 2048;
+        const HIGH_DIM_BAND_HALF_WIDTH: usize = 32;
 
         let dim = inv_mass_diag.len();
         let has_grads = grads.len() == positions.len();
@@ -3441,12 +3461,13 @@ impl LowRankDiagMetric {
                 max_rank
             }
         };
-        if !has_grads || !(4..=2048).contains(&dim) || positions.len() < 48 {
-            return Self::fit_ranked(
+        if !has_grads || dim < 4 || positions.len() < 48 {
+            return Self::fit_ranked_inner(
                 positions,
                 grads,
                 inv_mass_diag,
                 fallback_rank(positions.len()),
+                apply_dplr_rank_budget,
             );
         }
 
@@ -3460,91 +3481,198 @@ impl LowRankDiagMetric {
         }
         let n = valid_idx.len();
         if n < 48 {
-            return Self::fit_ranked(positions, grads, inv_mass_diag, fallback_rank(n));
+            return Self::fit_ranked_inner(
+                positions,
+                grads,
+                inv_mass_diag,
+                fallback_rank(n),
+                apply_dplr_rank_budget,
+            );
         }
 
         let denom = (n as f64) - 1.0;
         let (mut w_flat, mut g_flat, norm_u_sq, norm_v_sq) =
             prepare_whitened_history_with_norms(positions, grads, &valid_idx, &base);
 
-        // Build unit-norm column matrices U_hat, V_hat (n x dim) for tiled SIMD correlation GEMM.
-        let mut inv_norm_u = vec![0.0_f64; dim];
-        let mut inv_norm_v = vec![0.0_f64; dim];
-        let mut valid_col = vec![false; dim];
-        for j in 0..dim {
-            let nu = norm_u_sq[j].sqrt();
-            let nv = norm_v_sq[j].sqrt();
-            if nu.is_finite() && nu > 1e-12 && nv.is_finite() && nv > 1e-12 {
-                inv_norm_u[j] = nu.recip();
-                inv_norm_v[j] = nv.recip();
-                valid_col[j] = true;
-            }
-        }
-
-        let u_hat = Mat::from_fn(n, dim, |r, c| w_flat[r * dim + c] * inv_norm_u[c]);
-        let v_hat = Mat::from_fn(n, dim, |r, c| g_flat[r * dim + c] * inv_norm_v[c]);
-
-        let mut tile_u = Mat::zeros(CORR_TILE.min(dim), CORR_TILE.min(dim));
-        let mut tile_v = Mat::zeros(CORR_TILE.min(dim), CORR_TILE.min(dim));
+        // Smooth correlation edge discovery without any `d > 2048` cliff or `O(n d^2)` wall-time
+        // spike:
+        // - For `dim <= 2048`, subsample up to `n_corr = 256` evenly strided rows for the tiled
+        //   pairwise correlation GEMM when `dim > 256` (8x faster at `d = 2048` while preserving
+        //   all `n` rows for exact block Fisher estimation and low-rank residual extraction).
+        // - For `dim > 2048`, scan adjacent/local-band pairs `|i - j| <= 32` in
+        //   `O(n_corr * 32 * dim)` with zero `d x d` allocation, eliminating the local-band
+        //   correlation cliff at `d > 2048` while arbitrary long-range non-local pairs
+        //   `(i, j)` with `|i - j| > 32` stay outside the local band and are captured by the
+        //   balanced low-rank residual factor.
         let mut edges: Vec<(f64, usize, usize)> = Vec::new();
-
-        let mut bi = 0;
-        while bi < dim {
-            let ni = (dim - bi).min(CORR_TILE);
-            let u_bi = u_hat.submatrix(0, bi, n, ni);
-            let v_bi = v_hat.submatrix(0, bi, n, ni);
-            let mut bj = bi;
-            while bj < dim {
-                let nj = (dim - bj).min(CORR_TILE);
-                let u_bj = u_hat.submatrix(0, bj, n, nj);
-                let v_bj = v_hat.submatrix(0, bj, n, nj);
-
-                let mut tu = tile_u.submatrix_mut(0, 0, ni, nj);
-                let mut tv = tile_v.submatrix_mut(0, 0, ni, nj);
-                faer::linalg::matmul::matmul(
-                    tu.as_mut(),
-                    faer::Accum::Replace,
-                    u_bi.transpose(),
-                    u_bj,
-                    1.0,
-                    faer::Par::Seq,
-                );
-                faer::linalg::matmul::matmul(
-                    tv.as_mut(),
-                    faer::Accum::Replace,
-                    v_bi.transpose(),
-                    v_bj,
-                    1.0,
-                    faer::Par::Seq,
-                );
-                simd::vzeroupper();
-
-                for li in 0..ni {
-                    let i = bi + li;
-                    if !valid_col[i] {
-                        continue;
-                    }
-                    let lj_start = if bi == bj { li + 1 } else { 0 };
-                    for lj in lj_start..nj {
-                        let j = bj + lj;
-                        if !valid_col[j] {
-                            continue;
-                        }
-                        let ru = tu[(li, lj)];
-                        let rv = tv[(li, lj)];
-                        if ru.is_finite()
-                            && rv.is_finite()
-                            && ru.abs() > corr_thresh
-                            && rv.abs() > corr_thresh
-                            && ru * rv < 0.0
-                        {
-                            edges.push((ru.abs() + rv.abs(), i, j));
-                        }
+        if dim <= HIGH_DIM_FULL_CORR_CAP {
+            let n_corr = if dim > 256 { n.min(256) } else { n };
+            let corr_rows: Vec<usize> = if n_corr == n {
+                (0..n).collect()
+            } else {
+                (0..n_corr).map(|k| (k * n) / n_corr).collect()
+            };
+            let mut inv_norm_u = vec![0.0_f64; dim];
+            let mut inv_norm_v = vec![0.0_f64; dim];
+            let mut valid_col = vec![false; dim];
+            if n_corr == n {
+                for j in 0..dim {
+                    let nu = norm_u_sq[j].sqrt();
+                    let nv = norm_v_sq[j].sqrt();
+                    if nu.is_finite() && nu > 1e-12 && nv.is_finite() && nv > 1e-12 {
+                        inv_norm_u[j] = nu.recip();
+                        inv_norm_v[j] = nv.recip();
+                        valid_col[j] = true;
                     }
                 }
-                bj += CORR_TILE;
+            } else {
+                let mut su = vec![0.0_f64; dim];
+                let mut sv = vec![0.0_f64; dim];
+                for &r in &corr_rows {
+                    let wr = &w_flat[r * dim..(r + 1) * dim];
+                    let gr = &g_flat[r * dim..(r + 1) * dim];
+                    for j in 0..dim {
+                        su[j] += wr[j] * wr[j];
+                        sv[j] += gr[j] * gr[j];
+                    }
+                }
+                for j in 0..dim {
+                    let nu = su[j].sqrt();
+                    let nv = sv[j].sqrt();
+                    if nu.is_finite() && nu > 1e-12 && nv.is_finite() && nv > 1e-12 {
+                        inv_norm_u[j] = nu.recip();
+                        inv_norm_v[j] = nv.recip();
+                        valid_col[j] = true;
+                    }
+                }
             }
-            bi += CORR_TILE;
+
+            let u_hat = Mat::from_fn(n_corr, dim, |ri, c| {
+                w_flat[corr_rows[ri] * dim + c] * inv_norm_u[c]
+            });
+            let v_hat = Mat::from_fn(n_corr, dim, |ri, c| {
+                g_flat[corr_rows[ri] * dim + c] * inv_norm_v[c]
+            });
+
+            let mut tile_u = Mat::zeros(CORR_TILE.min(dim), CORR_TILE.min(dim));
+            let mut tile_v = Mat::zeros(CORR_TILE.min(dim), CORR_TILE.min(dim));
+
+            let mut bi = 0;
+            while bi < dim {
+                let ni = (dim - bi).min(CORR_TILE);
+                let u_bi = u_hat.submatrix(0, bi, n_corr, ni);
+                let v_bi = v_hat.submatrix(0, bi, n_corr, ni);
+                let mut bj = bi;
+                while bj < dim {
+                    let nj = (dim - bj).min(CORR_TILE);
+                    let u_bj = u_hat.submatrix(0, bj, n_corr, nj);
+                    let v_bj = v_hat.submatrix(0, bj, n_corr, nj);
+
+                    let mut tu = tile_u.submatrix_mut(0, 0, ni, nj);
+                    let mut tv = tile_v.submatrix_mut(0, 0, ni, nj);
+                    faer::linalg::matmul::matmul(
+                        tu.as_mut(),
+                        faer::Accum::Replace,
+                        u_bi.transpose(),
+                        u_bj,
+                        1.0,
+                        faer::Par::Seq,
+                    );
+                    faer::linalg::matmul::matmul(
+                        tv.as_mut(),
+                        faer::Accum::Replace,
+                        v_bi.transpose(),
+                        v_bj,
+                        1.0,
+                        faer::Par::Seq,
+                    );
+                    simd::vzeroupper();
+
+                    for li in 0..ni {
+                        let i = bi + li;
+                        if !valid_col[i] {
+                            continue;
+                        }
+                        let lj_start = if bi == bj { li + 1 } else { 0 };
+                        for lj in lj_start..nj {
+                            let j = bj + lj;
+                            if !valid_col[j] {
+                                continue;
+                            }
+                            let ru = tu[(li, lj)];
+                            let rv = tv[(li, lj)];
+                            if ru.is_finite()
+                                && rv.is_finite()
+                                && ru.abs() > corr_thresh
+                                && rv.abs() > corr_thresh
+                                && ru * rv < 0.0
+                            {
+                                edges.push((ru.abs() + rv.abs(), i, j));
+                            }
+                        }
+                    }
+                    bj += CORR_TILE;
+                }
+                bi += CORR_TILE;
+            }
+        } else {
+            // O(n_corr * 32 * dim) column-major local-band correlation scan for `d > 2048`:
+            // eliminates the adjacent/local-band correlation cliff without `O(d^2)` memory (long-
+            // range non-local pairs with `|i - j| > 32` remain out of band and are left to the
+            // balanced low-rank residual factor).
+            let n_corr = n.min(128);
+            let corr_rows: Vec<usize> = (0..n_corr).map(|k| (k * n) / n_corr).collect();
+            let mut u_cols = vec![0.0_f64; dim * n_corr];
+            let mut v_cols = vec![0.0_f64; dim * n_corr];
+            let mut valid_col = vec![false; dim];
+            for (ri, &r) in corr_rows.iter().enumerate() {
+                let wr = &w_flat[r * dim..(r + 1) * dim];
+                let gr = &g_flat[r * dim..(r + 1) * dim];
+                for j in 0..dim {
+                    u_cols[j * n_corr + ri] = wr[j];
+                    v_cols[j * n_corr + ri] = gr[j];
+                }
+            }
+            for j in 0..dim {
+                let uc = &mut u_cols[j * n_corr..(j + 1) * n_corr];
+                let vc = &mut v_cols[j * n_corr..(j + 1) * n_corr];
+                let nu = norm_sq_slice(uc).sqrt();
+                let nv = norm_sq_slice(vc).sqrt();
+                if nu.is_finite() && nu > 1e-12 && nv.is_finite() && nv > 1e-12 {
+                    let inv_u = nu.recip();
+                    let inv_v = nv.recip();
+                    for x in uc.iter_mut() {
+                        *x *= inv_u;
+                    }
+                    for x in vc.iter_mut() {
+                        *x *= inv_v;
+                    }
+                    valid_col[j] = true;
+                }
+            }
+            for i in 0..dim {
+                if !valid_col[i] {
+                    continue;
+                }
+                let ui = &u_cols[i * n_corr..(i + 1) * n_corr];
+                let vi = &v_cols[i * n_corr..(i + 1) * n_corr];
+                let j_end = (i + 1 + HIGH_DIM_BAND_HALF_WIDTH).min(dim);
+                for j in (i + 1)..j_end {
+                    if !valid_col[j] {
+                        continue;
+                    }
+                    let ru = simd::dot(ui, &u_cols[j * n_corr..(j + 1) * n_corr]);
+                    let rv = simd::dot(vi, &v_cols[j * n_corr..(j + 1) * n_corr]);
+                    if ru.is_finite()
+                        && rv.is_finite()
+                        && ru.abs() > corr_thresh
+                        && rv.abs() > corr_thresh
+                        && ru * rv < 0.0
+                    {
+                        edges.push((ru.abs() + rv.abs(), i, j));
+                    }
+                }
+            }
         }
 
         // Greedy union-find grouping of strongest Fisher-coherent edges into disjoint blocks (b <= 12).
@@ -8214,6 +8342,9 @@ fn validate_nuts_config(config: &NutsConfig) -> Result<(), OracleError> {
             message: format!("NutsConfig::initial_step_size must be finite and > 0, got {eps}"),
         });
     }
+    // `validate_nuts_config` checks static config-level invariants (positive `max_delta_h`,
+    // `max_tree_depth >= 1`, unit stage weights); callers such as `adaptive_walnuts.rs` supply
+    // the empirical warmup-only `smooth_target` verdict via `check_omelyan_mn2_production_gate`.
     if config.integrator == SymplecticIntegrator::OmelyanMn2 {
         let stage_weights_sum_unity =
             ((LAMBDA_MN2 + (1.0 - 2.0 * LAMBDA_MN2) + LAMBDA_MN2) - 1.0).abs() <= 1e-12;
@@ -13668,6 +13799,59 @@ mod tests {
                     "diag vs dense vel U-turn mismatch (cross={cross})"
                 );
             }
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::many_single_char_names
+    )]
+    fn fit_block_diag_low_rank_with_budget_has_no_d2048_cliff() {
+        // Verify smooth local-band block discovery across the d = 2048 -> 2049 boundary with
+        // paired adjacent correlations (0.85 within adjacent pairs) and zero OOM / cliff collapse.
+        for &dim in &[2048_usize, 2049_usize] {
+            let n = 64_usize;
+            let mut rng = Substream::new(0x2048_0001, PhaseDomain::Pilot, dim as u32, 0);
+            let mut positions = Vec::with_capacity(n);
+            let mut grads = Vec::with_capacity(n);
+            let rho = 0.85_f64;
+            let s_perp = (1.0 - rho * rho).sqrt();
+            let inv_omr2 = 1.0 / (1.0 - rho * rho);
+            for _ in 0..n {
+                let mut q = vec![0.0_f64; dim];
+                let mut g = vec![0.0_f64; dim];
+                let mut i = 0;
+                while i + 1 < dim {
+                    let z0 = rng.normal_f64();
+                    let z1 = rng.normal_f64();
+                    let x0 = z0;
+                    let x1 = rho * z0 + s_perp * z1;
+                    q[i] = x0;
+                    q[i + 1] = x1;
+                    g[i] = -inv_omr2 * (x0 - rho * x1);
+                    g[i + 1] = -inv_omr2 * (x1 - rho * x0);
+                    i += 2;
+                }
+                if dim % 2 == 1 {
+                    let z = rng.normal_f64();
+                    q[dim - 1] = z;
+                    g[dim - 1] = -z;
+                }
+                positions.push(q);
+                grads.push(g);
+            }
+            let diag = vec![1.0_f64; dim];
+            let m = LowRankDiagMetric::fit_block_diag_low_rank_with_budget(
+                &positions, &grads, &diag, 48, 0.30,
+            );
+            assert!(
+                m.num_blocks() >= dim / 4,
+                "dim={dim}: expected banded/tiled block discovery without cliff, got {} blocks",
+                m.num_blocks()
+            );
+            assert!(m.log_det_inv_mass().is_finite());
         }
     }
 

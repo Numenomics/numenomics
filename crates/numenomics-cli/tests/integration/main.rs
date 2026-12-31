@@ -8,3 +8,4 @@ mod issue_253_regressions;
 mod mcp_smoke;
 mod model_zoo;
 mod plan_json;
+mod tabular_cli;

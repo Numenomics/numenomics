@@ -22,6 +22,7 @@ using JSON3
 using Libdl
 using LinearAlgebra
 using LogDensityProblems
+using Tables
 import Base: summary
 
 export NumenomicsOracleHandle,
@@ -52,8 +53,10 @@ export NumenomicsOracleHandle,
        # Native PPL API & Turing/MCMCChains interop
        UnsupportedTuringModelError,
        TuringLoweringResult,
+       TabularDataResult,
        NumFitParamSummary,
        NumFit,
+       prepare_tabular_data,
        check_num,
        explain_num,
        audit_num,
@@ -932,5 +935,6 @@ function diagnostics_dict(res::NumenomicsResultHandle)::Dict{String, Any}
 end
 
 include("ppl.jl")
+include("tabular.jl")
 
 end # module Numenomics

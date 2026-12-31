@@ -1,7 +1,7 @@
 //! Data-load sufficient statistics, fast reduced-space evaluator (`Posterior`/`Evaluator`),
 //! and exact Gaussian conditional reconstruction kernel `K(q, seed)` for Gate 2.
 
-mod bijectors;
+pub(crate) mod bijectors;
 mod collapsed_core;
 mod dense_gp;
 mod hmm;
@@ -44,10 +44,11 @@ use priors::{
 };
 
 use crate::lower_density::{
-    EmitsEvaluator, LoweredDensity, compile_emits_evaluator, lower_post_constrained,
+    ConjugateReconBlock, EmitsEvaluator, LoweredDensity, compile_emits_evaluator,
+    lower_post_constrained,
 };
 use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
-use numenomics_cert::CertWitness;
+use numenomics_cert::{CertWitness, ConjugateFamily};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::special::{HALF_LN_2PI, LN_PI, digamma, lgamma, sigmoid, softplus};
 use numenomics_ir::sparse_gaussian::SparseGaussianWorkspace;
@@ -156,6 +157,7 @@ pub struct ReconstructScratch {
     nc_prog: ProgramScratch,
     multi_obs_prog: ProgramScratch,
     dynamic_block_prog: ProgramScratch,
+    conjugate_prog: ProgramScratch,
     emits_prog: ProgramScratch,
     values: Vec<f64>,
     multi_obs_moments: Vec<f64>,
@@ -163,6 +165,8 @@ pub struct ReconstructScratch {
     dynamic_block_z: Vec<f64>,
     dynamic_block_x_perm: Vec<f64>,
     dynamic_block_ws: SparseGaussianWorkspace,
+    conjugate_params: Vec<f64>,
+    conjugate_log_g: Vec<f64>,
     emits_in: Vec<f64>,
     mv_work: Vec<f64>,
     mv_z: Vec<f64>,
@@ -227,6 +231,7 @@ pub struct FlatReconstructPlan {
     nc_mv_block_offsets: Vec<usize>,
     dense_gp_block_offsets: Vec<usize>,
     dynamic_block_offsets: Vec<usize>,
+    conjugate_block_offsets: Vec<usize>,
     hmm_block_offsets: Vec<usize>,
     run_emits: bool,
     emits_input_ranges: Vec<(usize, usize)>,
@@ -403,6 +408,11 @@ impl ReducedPosterior {
                 certified_pass34_factors.insert(w.marginal_factor_id);
             }
         }
+        for conj in &plan.conjugate_eliminations {
+            if let CertWitness::NonGaussianConjugate(w) = &conj.certificate.witness {
+                certified_pass34_factors.insert(w.marginal_factor_id);
+            }
+        }
 
         for nc in &plan.non_centerings {
             verify_nc_matches_post_det(&plan.post_constrained, nc)?;
@@ -417,7 +427,8 @@ impl ReducedPosterior {
         let can_try_specialized = plan.post_constrained.deterministic_vars.len()
             == plan.non_centerings.len()
             && plan.multi_obs_eliminations.is_empty()
-            && plan.dynamic_block_eliminations.is_empty();
+            && plan.dynamic_block_eliminations.is_empty()
+            && plan.conjugate_eliminations.is_empty();
         if can_try_specialized {
             match Self::bind_specialized(plan.clone(), data) {
                 Ok(mut spec) => {
@@ -542,7 +553,7 @@ impl ReducedPosterior {
             let bij_res = if !unconstrained {
                 Ok(VarBijector::Identity)
             } else if let Some(&bij_kind) = bijector_map.get(&v.id) {
-                resolve_var_bijector(&plan, data, &v.name, lv.c_len, bij_kind)
+                resolve_var_bijector(&plan, data, v, lv.c_len, bij_kind)
             } else {
                 Ok(VarBijector::Identity)
             };
@@ -648,7 +659,7 @@ impl ReducedPosterior {
                 }
                 VarBijector::Identity
             } else if let Some(&bij_kind) = bijector_map.get(&v.id) {
-                resolve_var_bijector(&plan, data, &v.name, c_len, bij_kind)?
+                resolve_var_bijector(&plan, data, v, c_len, bij_kind)?
             } else if matches!(v.ty.support, Support::Real) {
                 VarBijector::Identity
             } else {
@@ -849,9 +860,9 @@ impl ReducedPosterior {
                     PriorKind::Dirichlet(alpha)
                 }
                 DistFamily::LkjCorrChol => {
-                    let VarBijector::CholCorr { dim } = st.bijector else {
+                    let VarBijector::CholCorr { count: 1, dim } = st.bijector else {
                         return Err(format!(
-                            "lkj_corr_chol factor {:?} requires CholCorr variable",
+                            "lkj_corr_chol factor {:?} requires unplated CholCorr variable",
                             f.id
                         ));
                     };
@@ -885,8 +896,9 @@ impl ReducedPosterior {
             };
             #[allow(clippy::float_cmp)]
             let is_unit_interval = matches!(
-                st.bijector,
-                VarBijector::IntervalLogit(lo, hi) if lo == 0.0 && hi == 1.0
+                &st.bijector,
+                VarBijector::IntervalLogit(lo, hi)
+                    if lo.as_scalar() == Some(0.0) && hi.as_scalar() == Some(1.0)
             );
             priors.push(PriorFactor {
                 c_offset: st.c_offset,
@@ -1311,6 +1323,41 @@ impl ReducedPosterior {
         Ok((draws, log_cond))
     }
 
+    /// Evaluates one exact conditional draw `x | q, y` and its exact conditional log-density
+    /// `log p(x | q, y)` for Pass 4 non-Gaussian conjugate block `block_idx` (used by
+    /// `numenomics-lower` Bayes-identity audits).
+    ///
+    /// # Errors
+    /// Returns an error string if `q` has the wrong length, `q` lies outside support,
+    /// `block_idx` is out of range, or posterior hyperparameters are non-positive/non-finite.
+    pub fn conditional_conjugate_draw_log_density(
+        &self,
+        q: &[f64],
+        block_idx: usize,
+        seed: u64,
+    ) -> Result<(String, Vec<f64>, f64), String> {
+        let (theta, _) = self.unconstrain_to_constrained(q)?;
+        let recon = self
+            .compiled_general
+            .as_ref()
+            .and_then(|l| l.conjugate_recon.as_ref())
+            .ok_or_else(|| format!("conjugate block {block_idx} out of range"))?;
+        let blk = recon
+            .blocks
+            .get(block_idx)
+            .ok_or_else(|| format!("conjugate block {block_idx} out of range"))?;
+        let mut flat_params = vec![0.0_f64; recon.map.out_dim()];
+        let mut prog_scratch = ProgramScratch::default();
+        recon.eval_flat_with_scratch(&theta, &mut flat_params, &mut prog_scratch)?;
+        let len = blk.group_count * blk.event_len;
+        let mut out = vec![0.0_f64; len];
+        let mut log_buf = vec![0.0_f64; blk.event_len];
+        let mut rng = ReconstructedBlock::NonGaussianConjugate.stream(seed, block_idx);
+        let log_cond =
+            sample_conjugate_block_into(blk, &flat_params, &mut rng, &mut log_buf, &mut out, true)?;
+        Ok((blk.eliminated_name.clone(), out, log_cond))
+    }
+
     /// Computes exact analytical conditional multivariate Gaussian posterior `(mean_g, precision_g)`
     /// for each group `g` in eliminated non-centered multi-block `block_idx` given `q`.
     ///
@@ -1575,6 +1622,24 @@ impl ReducedPosterior {
             }
         }
 
+        // 2a5. Pass 4 certified non-Gaussian conjugate blocks (exact Beta/Gamma/Dirichlet redraw).
+        let mut conjugate_block_offsets =
+            Vec::with_capacity(self.plan.conjugate_eliminations.len());
+        if !self.plan.conjugate_eliminations.is_empty() {
+            let recon = self
+                .compiled_general
+                .as_ref()
+                .and_then(|l| l.conjugate_recon.as_ref())
+                .ok_or_else(|| "missing compiled conjugate reconstruction evaluator".to_owned())?;
+            for blk in &recon.blocks {
+                let off = cursor;
+                let len = blk.group_count * blk.event_len;
+                cursor += len;
+                conjugate_block_offsets.push(off);
+                var_ranges.insert(blk.eliminated_name.clone(), (off, len));
+            }
+        }
+
         // 2b. Pass 3 HMM discrete blocks.
         let mut hmm_block_offsets = Vec::with_capacity(self.hmm_blocks.len());
         for hmm in &self.hmm_blocks {
@@ -1704,6 +1769,7 @@ impl ReducedPosterior {
             nc_mv_block_offsets,
             dense_gp_block_offsets,
             dynamic_block_offsets,
+            conjugate_block_offsets,
             hmm_block_offsets,
             run_emits,
             emits_input_ranges,
@@ -1936,6 +2002,43 @@ impl ReducedPosterior {
                     &mut scratch.dynamic_block_ws,
                     &mut scratch.dynamic_block_x_perm[..dim],
                     &mut rest[rel..rel + dim],
+                )?;
+            }
+        }
+
+        // 2a5. Exact conditional redraw for every Pass 4 non-Gaussian conjugate block.
+        if !self.plan.conjugate_eliminations.is_empty() {
+            let recon = self
+                .compiled_general
+                .as_ref()
+                .and_then(|l| l.conjugate_recon.as_ref())
+                .ok_or_else(|| "conjugate block 0 out of range".to_owned())?;
+            if scratch.conjugate_params.len() != recon.map.out_dim() {
+                scratch.conjugate_params.resize(recon.map.out_dim(), 0.0);
+            }
+            recon.eval_flat_with_scratch(
+                theta,
+                &mut scratch.conjugate_params,
+                &mut scratch.conjugate_prog,
+            )?;
+            for (b_idx, &abs_off) in plan.conjugate_block_offsets.iter().enumerate() {
+                let blk = recon
+                    .blocks
+                    .get(b_idx)
+                    .ok_or_else(|| format!("conjugate block {b_idx} out of range"))?;
+                if scratch.conjugate_log_g.len() < blk.event_len {
+                    scratch.conjugate_log_g.resize(blk.event_len, 0.0);
+                }
+                let mut rng = ReconstructedBlock::NonGaussianConjugate.stream(seed, b_idx);
+                let rel = abs_off - plan.theta_buf_len;
+                let len = blk.group_count * blk.event_len;
+                let _ = sample_conjugate_block_into(
+                    blk,
+                    &scratch.conjugate_params,
+                    &mut rng,
+                    &mut scratch.conjugate_log_g[..blk.event_len],
+                    &mut rest[rel..rel + len],
+                    false,
                 )?;
             }
         }
@@ -2696,6 +2799,33 @@ impl Posterior for ReducedPosterior {
             }
         }
 
+        // 2a5. Exact conditional redraw for every Pass 4 non-Gaussian conjugate block
+        if !self.plan.conjugate_eliminations.is_empty() {
+            let recon = self
+                .compiled_general
+                .as_ref()
+                .and_then(|l| l.conjugate_recon.as_ref())
+                .ok_or_else(|| "conjugate block 0 out of range".to_owned())?;
+            let mut flat_params = vec![0.0_f64; recon.map.out_dim()];
+            let mut prog_scratch = ProgramScratch::default();
+            recon.eval_flat_with_scratch(&theta, &mut flat_params, &mut prog_scratch)?;
+            for (b_idx, blk) in recon.blocks.iter().enumerate() {
+                let mut rng = ReconstructedBlock::NonGaussianConjugate.stream(seed, b_idx);
+                let len = blk.group_count * blk.event_len;
+                let mut out = vec![0.0_f64; len];
+                let mut log_buf = vec![0.0_f64; blk.event_len];
+                let _ = sample_conjugate_block_into(
+                    blk,
+                    &flat_params,
+                    &mut rng,
+                    &mut log_buf,
+                    &mut out,
+                    false,
+                )?;
+                draw.values.insert(blk.eliminated_name.clone(), out);
+            }
+        }
+
         // 2b. Exact FFBS discrete state reconstruction for every Pass 3 HMM block
         if !self.hmm_blocks.is_empty() {
             for (idx, hmm) in self.hmm_blocks.iter().enumerate() {
@@ -2750,6 +2880,164 @@ enum ReconstructedBlock {
     GaussianMultiObs = 5,
     DenseGp = 6,
     DynamicBlock = 7,
+    NonGaussianConjugate = 8,
+}
+
+/// Samples `ln(X)` where `X ~ Gamma(shape, rate = 1)` using exact Marsaglia–Tsang for
+/// `shape >= 1` and the exact log-space boost `ln(Gamma(shape + 1, 1)) + ln(U) / shape` for
+/// `0 < shape < 1`, preventing underflow to `0.0` at tiny shapes.
+#[allow(clippy::many_single_char_names)]
+fn sample_log_gamma_unit(shape: f64, rng: &mut Substream) -> f64 {
+    if shape < 1.0 {
+        let log_g = sample_log_gamma_unit(shape + 1.0, rng);
+        let u = rng.uniform_f64_half_open().max(f64::MIN_POSITIVE);
+        return log_g + u.ln() / shape;
+    }
+    let d = shape - 1.0 / 3.0;
+    let c = 1.0 / (9.0 * d).sqrt();
+    loop {
+        let x = rng.normal_f64();
+        let v = (1.0 + c * x).powi(3);
+        if v <= 0.0 {
+            continue;
+        }
+        let u = rng.uniform_f64_half_open();
+        let x2 = x * x;
+        if u < 1.0 - 0.0331 * x2 * x2 {
+            return (d * v).ln();
+        }
+        if u.ln() < 0.5 * x2 + d * (1.0 - v + v.ln()) {
+            return (d * v).ln();
+        }
+    }
+}
+
+#[allow(clippy::many_single_char_names)]
+fn sample_gamma_exact(shape: f64, rate: f64, rng: &mut Substream) -> f64 {
+    if shape >= 1.0 {
+        let d = shape - 1.0 / 3.0;
+        let c = 1.0 / (9.0 * d).sqrt();
+        loop {
+            let x = rng.normal_f64();
+            let v = (1.0 + c * x).powi(3);
+            if v <= 0.0 {
+                continue;
+            }
+            let u = rng.uniform_f64_half_open();
+            let x2 = x * x;
+            if u < 1.0 - 0.0331 * x2 * x2 {
+                return (d * v / rate).max(f64::MIN_POSITIVE);
+            }
+            if u.ln() < 0.5 * x2 + d * (1.0 - v + v.ln()) {
+                return (d * v / rate).max(f64::MIN_POSITIVE);
+            }
+        }
+    }
+    let log_val = sample_log_gamma_unit(shape, rng) - rate.ln();
+    log_val.exp().max(f64::MIN_POSITIVE)
+}
+
+#[allow(clippy::too_many_lines)]
+fn sample_conjugate_block_into(
+    blk: &ConjugateReconBlock,
+    flat_params: &[f64],
+    rng: &mut Substream,
+    log_buf: &mut [f64],
+    out: &mut [f64],
+    compute_log_density: bool,
+) -> Result<f64, String> {
+    let mut log_cond = 0.0_f64;
+    match blk.family {
+        ConjugateFamily::BetaBinomial => {
+            for (g, dst) in out.iter_mut().enumerate().take(blk.group_count) {
+                let a = flat_params[blk.param_offset + 2 * g];
+                let b = flat_params[blk.param_offset + 2 * g + 1];
+                if !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0 {
+                    return Err(format!(
+                        "invalid Beta-Binomial posterior params for `{}[{g}]`: a={a}, b={b}",
+                        blk.eliminated_name
+                    ));
+                }
+                let lg1 = sample_log_gamma_unit(a, rng);
+                let lg2 = sample_log_gamma_unit(b, rng);
+                let delta = lg1 - lg2;
+                let p = sigmoid(delta).clamp(f64::MIN_POSITIVE, 1.0 - 0.5 * f64::EPSILON);
+                *dst = p;
+                if compute_log_density {
+                    let ln_p = p.ln();
+                    let ln_1mp = (-p).ln_1p();
+                    log_cond += lgamma(a + b) - lgamma(a) - lgamma(b)
+                        + (a - 1.0) * ln_p
+                        + (b - 1.0) * ln_1mp;
+                }
+            }
+        }
+        ConjugateFamily::GammaPoisson => {
+            for (g, dst) in out.iter_mut().enumerate().take(blk.group_count) {
+                let shape = flat_params[blk.param_offset + 2 * g];
+                let rate = flat_params[blk.param_offset + 2 * g + 1];
+                if !shape.is_finite() || !rate.is_finite() || shape <= 0.0 || rate <= 0.0 {
+                    return Err(format!(
+                        "invalid Gamma-Poisson posterior params for `{}[{g}]`: shape={shape}, rate={rate}",
+                        blk.eliminated_name
+                    ));
+                }
+                let lam = sample_gamma_exact(shape, rate, rng);
+                *dst = lam;
+                if compute_log_density {
+                    log_cond +=
+                        shape * rate.ln() - lgamma(shape) + (shape - 1.0) * lam.ln() - rate * lam;
+                }
+            }
+        }
+        ConjugateFamily::DirichletMultinomial => {
+            let k_len = blk.event_len;
+            for g in 0..blk.group_count {
+                let p_off = blk.param_offset + g * k_len;
+                let out_off = g * k_len;
+                let mut max_lg = f64::NEG_INFINITY;
+                let mut sum_alpha = 0.0_f64;
+                for k in 0..k_len {
+                    let a_k = flat_params[p_off + k];
+                    if !a_k.is_finite() || a_k <= 0.0 {
+                        return Err(format!(
+                            "invalid Dirichlet-Multinomial posterior param for `{}[{g},{k}]`: alpha={a_k}",
+                            blk.eliminated_name
+                        ));
+                    }
+                    sum_alpha += a_k;
+                    let lg = sample_log_gamma_unit(a_k, rng);
+                    log_buf[k] = lg;
+                    if lg > max_lg {
+                        max_lg = lg;
+                    }
+                }
+                let mut sum_w = 0.0_f64;
+                for k in 0..k_len {
+                    let w = (log_buf[k] - max_lg).exp();
+                    out[out_off + k] = w;
+                    sum_w += w;
+                }
+                if !sum_w.is_finite() || sum_w <= 0.0 {
+                    return Err(format!(
+                        "Dirichlet-Multinomial redraw normalization failed for `{}[{g}]`",
+                        blk.eliminated_name
+                    ));
+                }
+                for k in 0..k_len {
+                    out[out_off + k] = (out[out_off + k] / sum_w).max(f64::MIN_POSITIVE);
+                }
+                if compute_log_density {
+                    log_cond += lgamma(sum_alpha);
+                    for k in 0..k_len {
+                        let a_k = flat_params[p_off + k];
+                        log_cond += -lgamma(a_k) + (a_k - 1.0) * out[out_off + k].ln();
+                    }
+                }
+            }
+        }
+    }
+    Ok(log_cond)
 }
 
 impl ReconstructedBlock {
