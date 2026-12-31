@@ -79,6 +79,8 @@ jobs:
         run: python3 .github/scripts/math_routines.py
       - name: Release notes extractor unit tests
         run: python3 -m unittest -v scripts/test_extract_release_notes.py
+      - name: CI change-filter unit tests
+        run: python3 -m unittest discover -s .github/scripts -p "test_ci_changes.py" -v
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -111,6 +113,8 @@ jobs:
   # Splitting numenomics-cascade into --lib + 2 integration shards prevents a single
   # 4-vCPU runner from compiling the crate twice (lib + unit-test harness)
   # plus all integration test binaries serially.
+  # Each job uses a distinct Swatinem/rust-cache shared-key because shared-key
+  # overrides add-job-id-key.
   test-workspace-core:
     name: Test (workspace core & IR)
     needs: [changes]
@@ -128,7 +132,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test-opt2-workspace"
+          shared-key: "test-opt2-workspace-core"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test kernels, core, diag, and IR
         run: >-
@@ -153,7 +157,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test-opt2-workspace"
+          shared-key: "test-opt2-workspace-runtime"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test sbi, gpu, stan, engine, ffi, and wasm
         run: >-
@@ -218,7 +222,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test-opt2-cascade"
+          shared-key: "test-opt2-cascade-lib"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test numenomics-cascade unit tests
         run: cargo test --locked -p numenomics-cascade --lib
@@ -240,7 +244,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test-opt2-cascade"
+          shared-key: "test-opt2-cascade-int-1"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test numenomics-cascade integration tests (shard 1/2)
         run: |
@@ -278,7 +282,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test-opt2-cascade"
+          shared-key: "test-opt2-cascade-int-2"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test numenomics-cascade integration tests (shard 2/2)
         run: |
@@ -336,7 +340,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "test-opt2-algo"
+          shared-key: "test-opt2-algo-no-default"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test numenomics-algo (no default features)
         run: cargo test --locked -p numenomics-algo --no-default-features
