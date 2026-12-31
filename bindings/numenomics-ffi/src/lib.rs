@@ -51,6 +51,7 @@ use numenomics_engine::cascade::{
 };
 use numenomics_engine::prism::{
     ObservationSchema, ParamSupport, Prism, PrismArtifact, PrismConfig,
+    prior_shift_resample_from_log_ratios,
 };
 use numenomics_engine::sbi::SbiError;
 pub use numenomics_engine::stan::{StanDomainAdapter, StanDomainEvaluator};
@@ -5583,12 +5584,13 @@ pub unsafe extern "C" fn numenomics_prism_fit_sets(
         let schema = match schema_kind {
             1 => ObservationSchema::ExchangeableSet { item_dim },
             2 => ObservationSchema::Sequence1D { channels: item_dim },
+            3 => ObservationSchema::NestedSet { item_dim },
             other => {
                 return write_error(
                     out_err,
                     NUMENOMICS_ERR_INVALID_ARG,
                     format!(
-                        "invalid schema_kind {other} in numenomics_prism_fit_sets (expected 1=ExchangeableSet or 2=Sequence1D)"
+                        "invalid schema_kind {other} in numenomics_prism_fit_sets (expected 1=ExchangeableSet, 2=Sequence1D, or 3=NestedSet)"
                     ),
                 );
             }
@@ -6242,6 +6244,96 @@ pub unsafe extern "C" fn numenomics_prism_from_json(
             out_err,
             NUMENOMICS_ERR_PANIC,
             "panic in numenomics_prism_from_json",
+        )
+    })
+}
+
+/// Zero-retrain HZ-PSIS prior-shift importance resampling from pre-drawn candidates and log
+/// importance ratios `log p_new(theta_i) - log p_train(theta_i)`.
+///
+/// Writes `out_draws [n_out * d_theta]`, `*out_ess`, and `*out_psis_k_hat` (`NaN` if unavailable).
+///
+/// # Safety
+/// Pointer lengths must match `n_candidates * d_theta`, `n_candidates`, and `n_out * d_theta`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn numenomics_prism_prior_shift_resample(
+    candidates: *const f64,
+    log_ratios: *const f64,
+    n_candidates: usize,
+    d_theta: usize,
+    n_out: usize,
+    seed: u64,
+    out_draws: *mut f64,
+    out_ess: *mut f64,
+    out_psis_k_hat: *mut f64,
+    out_err: *mut *mut NumenomicsError,
+) -> c_int {
+    clear_out_err(out_err);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if candidates.is_null()
+            || log_ratios.is_null()
+            || out_draws.is_null()
+            || out_ess.is_null()
+            || out_psis_k_hat.is_null()
+        {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_NULL_POINTER,
+                "required pointer is null in numenomics_prism_prior_shift_resample",
+            );
+        }
+        let Some(cand_len) = n_candidates.checked_mul(d_theta) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_candidates * d_theta overflow",
+            );
+        };
+        let Some(out_len) = n_out.checked_mul(d_theta) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "n_out * d_theta overflow",
+            );
+        };
+        // SAFETY: Caller guarantees valid readable/writable buffers of stated lengths.
+        let cand_slice = unsafe { std::slice::from_raw_parts(candidates, cand_len) };
+        let lr_slice = unsafe { std::slice::from_raw_parts(log_ratios, n_candidates) };
+        let draws_out = unsafe { std::slice::from_raw_parts_mut(out_draws, out_len) };
+
+        let mut rng = numenomics_core::rng::Substream::new(
+            seed,
+            numenomics_core::rng::PhaseDomain::Production,
+            0x5053_4646,
+            0,
+        );
+        match prior_shift_resample_from_log_ratios(
+            cand_slice,
+            lr_slice,
+            n_candidates,
+            d_theta,
+            n_out,
+            &mut rng,
+        ) {
+            Ok(shifted) => {
+                for (i, row) in shifted.draws.iter().enumerate() {
+                    draws_out[i * d_theta..(i + 1) * d_theta].copy_from_slice(row);
+                }
+                // SAFETY: `out_ess` and `out_psis_k_hat` are non-null writable pointers.
+                unsafe {
+                    *out_ess = shifted.ess;
+                    *out_psis_k_hat = shifted.psis_k_hat.unwrap_or(f64::NAN);
+                }
+                NUMENOMICS_OK
+            }
+            Err(e) => write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e.to_string()),
+        }
+    }));
+    res.unwrap_or_else(|_| {
+        write_error(
+            out_err,
+            NUMENOMICS_ERR_PANIC,
+            "panic in numenomics_prism_prior_shift_resample",
         )
     })
 }

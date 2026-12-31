@@ -25,7 +25,11 @@ use crate::prism::chart_mixture_rqs::{
     PrismMdn, PrismMdnConfig,
 };
 use crate::prism::encoder::{ObservationSchema, PrismEncoder, validate_csr_offsets};
+use crate::prism::joint_deepsets::{JointSetMafRqs, JointSetMafRqsConfig};
 use crate::prism::local_kde::{LocalBankKde, LocalKdeQuery};
+use crate::prism::maf_rqs::{
+    MAF_RQS_MAX_AUTO_DIM, MaskedAutoregressiveRqs, MaskedAutoregressiveRqsConfig,
+};
 use crate::prism::support::{ParamSupport, SupportTransform};
 
 /// Maximum summaries stored in the compact OOD reference bank.
@@ -76,6 +80,11 @@ pub struct PrismConfig {
     pub enable_mdn: bool,
     /// Enable [`PrismHaarRqs`] candidate in portfolio.
     pub enable_haar_rqs: bool,
+    /// Enable [`MaskedAutoregressiveRqs`] (MAF-RQS) candidate in portfolio (auto-gated to `d_theta <= 16`).
+    pub enable_maf_rqs: bool,
+    /// Enable end-to-end jointly trained [`JointSetMafRqs`] (`CountAwareDeepSets` + `MAF-RQS`) on
+    /// `ExchangeableSet` observations (`2 <= d_theta <= 16`, `n_tr >= 256`).
+    pub enable_joint_deepsets: bool,
     /// Enable [`ChartMixtureRqs`] candidate in portfolio.
     pub enable_cm_rqs: bool,
     /// Enable [`PrismLinearGaussian`] candidate in portfolio.
@@ -108,6 +117,8 @@ impl Default for PrismConfig {
             cm_bins: 10,
             enable_mdn: true,
             enable_haar_rqs: true,
+            enable_maf_rqs: true,
+            enable_joint_deepsets: true,
             enable_cm_rqs: true,
             enable_linear_gaussian: true,
             enable_local_kde: true,
@@ -126,6 +137,7 @@ enum ConditionedMemberCache {
     CmChartRaw(Vec<f64>),
     LinearMean(Vec<f64>),
     LocalKde(LocalKdeQuery),
+    JointSummary(Vec<f64>),
 }
 
 /// Active density head member inside a stacked [`PrismArtifact`] portfolio.
@@ -135,6 +147,10 @@ pub enum PrismMember {
     Mdn(PrismMdn),
     /// Multi-block Haar-orthogonal RQS conditional normalizing flow.
     HaarRqs(PrismHaarRqs),
+    /// Masked Autoregressive RQS (`MAF-RQS`) conditional normalizing flow (`d_theta <= 16`).
+    MafRqs(MaskedAutoregressiveRqs),
+    /// End-to-end jointly trained `CountAwareDeepSets` + `MAF-RQS` for `ExchangeableSet`.
+    JointSetMafRqs(JointSetMafRqs),
     /// 2-stage warm-started Conditional Chart-Mixture RQS (`CM-RQS`).
     ChartMixtureRqs(ChartMixtureRqs),
     /// Fast closed-form CV-ridge conditional linear-Gaussian head.
@@ -159,6 +175,8 @@ impl PrismMember {
         match self {
             Self::Mdn(_) => "prism_mdn",
             Self::HaarRqs(_) => "prism_haar_rqs",
+            Self::MafRqs(_) => "prism_maf_rqs",
+            Self::JointSetMafRqs(_) => "joint_deepsets_maf_rqs",
             Self::ChartMixtureRqs(_) => "chart_mixture_rqs",
             Self::LinearGaussian(_) => "prism_linear_gaussian",
             Self::LocalKde(_) => "local_bank_kde",
@@ -176,7 +194,23 @@ impl PrismMember {
                 ConditionedMemberCache::LinearMean(lg.predict_mean(summary))
             }
             Self::LocalKde(kde) => ConditionedMemberCache::LocalKde(kde.query(summary)),
-            Self::HaarRqs(_) | Self::DefensivePrior { .. } => ConditionedMemberCache::None,
+            Self::HaarRqs(_)
+            | Self::MafRqs(_)
+            | Self::JointSetMafRqs(_)
+            | Self::DefensivePrior { .. } => ConditionedMemberCache::None,
+        }
+    }
+
+    fn prepare_cache_ragged(
+        &self,
+        summary: &[f64],
+        ragged: Option<(&[f64], usize)>,
+    ) -> ConditionedMemberCache {
+        match (self, ragged) {
+            (Self::JointSetMafRqs(j), Some((items, n_items))) => {
+                ConditionedMemberCache::JointSummary(j.build_joint_summary(summary, items, n_items))
+            }
+            _ => self.prepare_cache(summary),
         }
     }
 
@@ -187,6 +221,11 @@ impl PrismMember {
                 _ => m.log_prob_u(u, summary),
             },
             Self::HaarRqs(f) => f.log_prob_u(u, summary),
+            Self::MafRqs(f) => f.log_prob_u(u, summary),
+            Self::JointSetMafRqs(j) => match cache {
+                ConditionedMemberCache::JointSummary(js) => j.log_prob_u_from_joint(u, js),
+                _ => f64::NEG_INFINITY,
+            },
             Self::ChartMixtureRqs(cm) => match cache {
                 ConditionedMemberCache::CmChartRaw(raw) => cm.log_prob_u_from_raw(u, summary, raw),
                 _ => cm.log_prob_u(u, summary),
@@ -224,6 +263,13 @@ impl PrismMember {
         }
         match self {
             Self::HaarRqs(f) => f.log_prob_u_batch(us, summary, n, out),
+            Self::MafRqs(f) => f.log_prob_u_batch(us, summary, n, out),
+            Self::JointSetMafRqs(j) => match cache {
+                ConditionedMemberCache::JointSummary(js) => {
+                    j.log_prob_u_batch_from_joint(us, js, n, out);
+                }
+                _ => out[..n].fill(f64::NEG_INFINITY),
+            },
             Self::ChartMixtureRqs(cm) => match cache {
                 ConditionedMemberCache::CmChartRaw(raw) => {
                     cm.log_prob_u_batch_from_raw(us, summary, raw, n, out);
@@ -253,6 +299,7 @@ impl PrismMember {
         match self {
             Self::Mdn(m) => m.log_prob_u_pairs_batch(us, ss, n, out),
             Self::HaarRqs(f) => f.log_prob_u_pairs_batch(us, ss, n, out),
+            Self::MafRqs(f) => f.log_prob_u_pairs_batch(us, ss, n, out),
             Self::ChartMixtureRqs(cm) => cm.log_prob_u_pairs_batch(us, ss, n, out),
             _ => {
                 for i in 0..n {
@@ -278,6 +325,11 @@ impl PrismMember {
                 _ => m.sample_u(summary, rng),
             },
             Self::HaarRqs(f) => f.sample_u(summary, rng),
+            Self::MafRqs(f) => f.sample_u(summary, rng),
+            Self::JointSetMafRqs(j) => match cache {
+                ConditionedMemberCache::JointSummary(js) => j.sample_u_from_joint(js, rng),
+                _ => vec![0.0; summary.len().min(1)],
+            },
             Self::ChartMixtureRqs(cm) => match cache {
                 ConditionedMemberCache::CmChartRaw(raw) => cm.sample_u_from_raw(summary, raw, rng),
                 _ => cm.sample_u(summary, rng),
@@ -563,6 +615,7 @@ impl Prism {
             &sel_u,
             &sel_log_jac,
             n_sel,
+            None,
             config,
         )?;
 
@@ -603,6 +656,7 @@ impl Prism {
             &cal_th,
             n_cal,
             n_total,
+            None,
             chosen_cand,
             config,
         )
@@ -622,6 +676,29 @@ impl Prism {
         d_theta: usize,
         supports: Option<Vec<ParamSupport>>,
         config: &PrismConfig,
+    ) -> Result<PrismArtifact, SbiError> {
+        Self::fit_ragged_inner(
+            schema,
+            items_flat,
+            set_offsets,
+            train_theta,
+            d_theta,
+            supports,
+            config,
+            20,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(crate) fn fit_ragged_inner(
+        schema: ObservationSchema,
+        items_flat: &[f64],
+        set_offsets: &[usize],
+        train_theta: &[f64],
+        d_theta: usize,
+        supports: Option<Vec<ParamSupport>>,
+        config: &PrismConfig,
+        max_extra: usize,
     ) -> Result<PrismArtifact, SbiError> {
         schema.validate()?;
         if matches!(schema, ObservationSchema::DenseVector { .. }) {
@@ -685,36 +762,67 @@ impl Prism {
             tr_offsets.push(tr_offsets.last().copied().unwrap_or(0) + (s1 - s0));
         }
 
-        let (encoder, tr_s) = PrismEncoder::fit_ragged_with_train_summaries(
+        let (encoder, tr_s) = PrismEncoder::fit_ragged_with_train_summaries_budget(
             schema,
             &tr_items,
             &tr_offsets,
             &tr_u,
             d_theta,
             config.seed,
+            max_extra,
         )?;
         let s_dim = encoder.summary_dim();
 
         let mut sel_s = vec![0.0; n_sel * s_dim];
+        let mut sel_items = Vec::new();
+        let mut sel_offsets = Vec::with_capacity(n_sel + 1);
+        sel_offsets.push(0);
         for (i, &orig) in sel_idx.iter().enumerate() {
             let s0 = set_offsets[orig];
             let s1 = set_offsets[orig + 1];
-            encoder.encode_ragged_into(
-                &items_flat[s0 * elem_dim..s1 * elem_dim],
-                s1 - s0,
-                &mut sel_s[i * s_dim..(i + 1) * s_dim],
-            )?;
+            let slice = &items_flat[s0 * elem_dim..s1 * elem_dim];
+            encoder.encode_ragged_into(slice, s1 - s0, &mut sel_s[i * s_dim..(i + 1) * s_dim])?;
+            sel_items.extend_from_slice(slice);
+            sel_offsets.push(sel_offsets.last().copied().unwrap_or(0) + (s1 - s0));
         }
         let mut cal_s = vec![0.0; n_cal * s_dim];
+        let mut cal_items = Vec::new();
+        let mut cal_offsets = Vec::with_capacity(n_cal + 1);
+        cal_offsets.push(0);
         for (i, &orig) in cal_idx.iter().enumerate() {
             let s0 = set_offsets[orig];
             let s1 = set_offsets[orig + 1];
-            encoder.encode_ragged_into(
-                &items_flat[s0 * elem_dim..s1 * elem_dim],
-                s1 - s0,
-                &mut cal_s[i * s_dim..(i + 1) * s_dim],
-            )?;
+            let slice = &items_flat[s0 * elem_dim..s1 * elem_dim];
+            encoder.encode_ragged_into(slice, s1 - s0, &mut cal_s[i * s_dim..(i + 1) * s_dim])?;
+            cal_items.extend_from_slice(slice);
+            cal_offsets.push(cal_offsets.last().copied().unwrap_or(0) + (s1 - s0));
         }
+
+        let ragged_ctx = if matches!(schema, ObservationSchema::ExchangeableSet { .. }) {
+            Some((
+                RaggedSplit {
+                    items: &tr_items,
+                    offsets: &tr_offsets,
+                    item_dim: elem_dim,
+                },
+                RaggedSplit {
+                    items: &sel_items,
+                    offsets: &sel_offsets,
+                    item_dim: elem_dim,
+                },
+            ))
+        } else {
+            None
+        };
+        let cal_ragged = if matches!(schema, ObservationSchema::ExchangeableSet { .. }) {
+            Some(RaggedSplit {
+                items: &cal_items,
+                offsets: &cal_offsets,
+                item_dim: elem_dim,
+            })
+        } else {
+            None
+        };
 
         let selected = fit_portfolio_candidate(
             &support,
@@ -726,18 +834,35 @@ impl Prism {
             &sel_u,
             &sel_log_jac,
             n_sel,
+            ragged_ctx,
             config,
         )?;
 
         finalize_portfolio_artifact(
             support, encoder, &tr_s, n_tr, &sel_s, n_sel, &cal_s, &cal_th, n_cal, n_total,
-            selected, config,
+            cal_ragged, selected, config,
         )
     }
 }
 
 type ThreeWaySplit = (Vec<usize>, Vec<usize>, Vec<usize>);
 type BatchSampleResult = (Vec<f64>, Vec<f64>, Vec<f64>);
+
+#[derive(Clone, Copy)]
+struct RaggedSplit<'a> {
+    items: &'a [f64],
+    offsets: &'a [usize],
+    item_dim: usize,
+}
+
+impl<'a> RaggedSplit<'a> {
+    #[inline]
+    fn obs(&self, idx: usize) -> (&'a [f64], usize) {
+        let s0 = self.offsets[idx];
+        let s1 = self.offsets[idx + 1];
+        (&self.items[s0 * self.item_dim..s1 * self.item_dim], s1 - s0)
+    }
+}
 
 /// Deterministic strict 3-way disjoint index partition: 75% Train / 15% Selection / 10% Calibration.
 fn build_three_way_split(n_total: usize, seed: u64) -> Result<ThreeWaySplit, SbiError> {
@@ -930,6 +1055,7 @@ fn try_select_discrete_interaction_candidate(
         sel_u,
         sel_log_jac,
         sel_idx.len(),
+        None,
         config,
     )?;
     if interaction_candidate_clears_margin(base_cand, &int_cand) {
@@ -951,6 +1077,7 @@ fn fit_portfolio_candidate(
     sel_u: &[f64],
     sel_log_jac: &[f64],
     n_sel: usize,
+    ragged_ctx: Option<(RaggedSplit<'_>, RaggedSplit<'_>)>,
     config: &PrismConfig,
 ) -> Result<SelectedPortfolioCandidate, SbiError> {
     let d_theta = support.dim();
@@ -1114,13 +1241,93 @@ fn fit_portfolio_candidate(
         )
     };
 
+    let fit_maf = || -> Option<Result<PrismMember, String>> {
+        if !config.enable_maf_rqs
+            || !(2..=MAF_RQS_MAX_AUTO_DIM).contains(&d_theta)
+            || n_tr < 256
+        {
+            return None;
+        }
+        let maf_blocks = if n_tr < 160 {
+            2
+        } else if n_tr < 1200 {
+            4
+        } else {
+            5
+        };
+        let maf_cfg = MaskedAutoregressiveRqsConfig {
+            n_blocks: maf_blocks,
+            n_bins: config.flow_bins.clamp(8, 14).max(12),
+            bound: 5.0,
+            base_df: Some(7.0),
+            hidden_dim: hidden_dim.max(4 * d_theta),
+            max_epochs,
+            batch_size: config.batch_size,
+            learning_rate: config.learning_rate,
+            weight_decay: eff_weight_decay,
+            seed: config.seed.wrapping_add(283),
+        };
+        Some(
+            MaskedAutoregressiveRqs::fit(tr_s, tr_u, n_tr, s_dim, d_theta, &maf_cfg)
+                .map(PrismMember::MafRqs)
+                .map_err(|e| e.to_string()),
+        )
+    };
+
+    let fit_joint_ds = || -> Option<Result<PrismMember, String>> {
+        let (tr_rag, _) = ragged_ctx?;
+        if !config.enable_joint_deepsets
+            || !(2..=MAF_RQS_MAX_AUTO_DIM).contains(&d_theta)
+            || n_tr < 256
+        {
+            return None;
+        }
+        let ds_blocks = if n_tr < 1200 { 4 } else { 5 };
+        let ds_cfg = JointSetMafRqsConfig {
+            set_hidden_dim: 24,
+            embed_dim: 16,
+            n_blocks: ds_blocks,
+            n_bins: config.flow_bins.clamp(8, 14).max(12),
+            bound: 5.0,
+            base_df: Some(7.0),
+            flow_hidden_dim: hidden_dim.max(4 * d_theta),
+            max_epochs: max_epochs.min(95),
+            batch_size: config.batch_size,
+            learning_rate: config.learning_rate,
+            weight_decay: eff_weight_decay,
+            seed: config.seed.wrapping_add(293),
+        };
+        Some(
+            JointSetMafRqs::fit(
+                tr_rag.items,
+                tr_rag.offsets,
+                tr_rag.item_dim,
+                tr_s,
+                tr_u,
+                n_tr,
+                s_dim,
+                d_theta,
+                &ds_cfg,
+            )
+            .map(PrismMember::JointSetMafRqs)
+            .map_err(|e| e.to_string()),
+        )
+    };
+
     #[cfg(feature = "parallel")]
-    let ((mdn_res, flow_t_res), (flow_res, cm_res)) = rayon::join(
-        || rayon::join(fit_mdn, fit_flow_t),
+    let (((mdn_res, flow_t_res), (maf_res, joint_ds_res)), (flow_res, cm_res)) = rayon::join(
+        || rayon::join(|| rayon::join(fit_mdn, fit_flow_t), || rayon::join(fit_maf, fit_joint_ds)),
         || rayon::join(fit_flow, fit_cm),
     );
     #[cfg(not(feature = "parallel"))]
-    let (mdn_res, flow_t_res, flow_res, cm_res) = (fit_mdn(), fit_flow_t(), fit_flow(), fit_cm());
+    let (mdn_res, flow_t_res, maf_res, joint_ds_res, flow_res, cm_res) = (
+        fit_mdn(),
+        fit_flow_t(),
+        fit_maf(),
+        fit_joint_ds(),
+        fit_flow(),
+        fit_cm(),
+    );
 
     let mut candidates: Vec<PrismMember> = Vec::new();
     let mut failed_candidates: Vec<(String, String)> = Vec::new();
@@ -1128,6 +1335,8 @@ fn fit_portfolio_candidate(
         ("prism_mdn", mdn_res),
         ("prism_haar_rqs", flow_res),
         ("prism_haar_rqs_t7", flow_t_res),
+        ("prism_maf_rqs", maf_res),
+        ("joint_deepsets_maf_rqs", joint_ds_res),
         ("chart_mixture_rqs", cm_res),
     ] {
         match outcome {
@@ -1174,9 +1383,24 @@ fn fit_portfolio_candidate(
     let mut candidate_selection_nlls = Vec::with_capacity(m_tot);
     let inv_sel = 1.0 / (n_sel as f64);
 
+    let sel_ragged = ragged_ctx.map(|(_, s)| s);
     let mut lp_u_buf = vec![0.0; n_sel];
     for (m, member) in candidates.iter().enumerate() {
-        member.log_prob_u_pairs_batch(sel_u, sel_s, d_theta, s_dim, n_sel, &mut lp_u_buf);
+        match (member, sel_ragged) {
+            (PrismMember::JointSetMafRqs(j), Some(s_rag)) => {
+                j.log_prob_u_ragged_split(
+                    sel_u,
+                    sel_s,
+                    s_rag.items,
+                    s_rag.offsets,
+                    n_sel,
+                    &mut lp_u_buf,
+                );
+            }
+            _ => {
+                member.log_prob_u_pairs_batch(sel_u, sel_s, d_theta, s_dim, n_sel, &mut lp_u_buf);
+            }
+        }
         let mut nll = 0.0;
         let mut all_finite = true;
         for i in 0..n_sel {
@@ -1214,6 +1438,7 @@ fn fit_portfolio_candidate(
             nll_opt,
             prior_idx,
             defensive_floor,
+            sel_ragged,
             config.seed,
         );
     let stacked_sel_lps = eval_stacked_sel_lps(&sel_lps, &raw_weights);
@@ -1256,6 +1481,7 @@ fn finalize_portfolio_artifact(
     cal_th: &[f64],
     n_cal: usize,
     n_total: usize,
+    cal_ragged: Option<RaggedSplit<'_>>,
     selected: SelectedPortfolioCandidate,
     config: &PrismConfig,
 ) -> Result<PrismArtifact, SbiError> {
@@ -1320,6 +1546,7 @@ fn finalize_portfolio_artifact(
         cal_s,
         cal_th,
         n_cal,
+        cal_ragged,
         config.conformal_alpha,
         config.seed,
     )?;
@@ -1506,6 +1733,7 @@ fn refine_weights_energy_constrained(
     nll_opt: f64,
     prior_idx: usize,
     defensive_floor: f64,
+    sel_ragged: Option<RaggedSplit<'_>>,
     seed: u64,
 ) -> (Vec<f64>, f64, f64) {
     const N_DRAWS_ES: usize = 32;
@@ -1581,11 +1809,12 @@ fn refine_weights_energy_constrained(
             return (w_nll.to_vec(), nll_opt, f64::INFINITY);
         }
 
+        let obs_rag = sel_ragged.map(|r| r.obs(idx));
         for m in 0..m_tot {
             if !eligible[m] {
                 continue;
             }
-            let cache = candidates[m].prepare_cache(s_row);
+            let cache = candidates[m].prepare_cache_ragged(s_row, obs_rag);
             let m_draws = &mut draws[m];
             for r in 0..N_DRAWS_ES {
                 let u_d = candidates[m].sample_u(s_row, &cache, &mut rng);
@@ -1766,9 +1995,9 @@ fn refine_weights_energy_constrained(
         trial
     };
 
-    // Prune negligible non-prior weights `< 1e-3` and renormalize while preserving `defensive_floor`.
+    // Prune negligible non-prior weights `< 1e-2` and renormalize while preserving `defensive_floor`.
     for m in 0..m_tot {
-        if m != prior_idx && chosen[m] < 1e-3 {
+        if m != prior_idx && chosen[m] < 1e-2 {
             chosen[m] = 0.0;
         }
     }
@@ -1900,6 +2129,7 @@ fn evaluate_calibration_split(
     cal_s: &[f64],
     cal_th: &[f64],
     n_cal: usize,
+    cal_ragged: Option<RaggedSplit<'_>>,
     alpha: f64,
     seed: u64,
 ) -> Result<PrismCalibrationSummary, SbiError> {
@@ -1912,7 +2142,8 @@ fn evaluate_calibration_split(
     for i in 0..n_cal {
         let s = &cal_s[i * s_dim..(i + 1) * s_dim];
         let th = &cal_th[i * d_theta..(i + 1) * d_theta];
-        let cond = artifact.condition_from_summary(s.to_vec());
+        let obs_rag = cal_ragged.map(|r| r.obs(i));
+        let cond = artifact.condition_from_summary_and_ragged(s.to_vec(), obs_rag);
         let lp = cond.log_prob(th)?;
         cal_lps.push(lp);
 
@@ -1978,10 +2209,18 @@ impl PrismArtifact {
     }
 
     fn condition_from_summary(&self, summary_s: Vec<f64>) -> ConditionedPrism<'_> {
+        self.condition_from_summary_and_ragged(summary_s, None)
+    }
+
+    fn condition_from_summary_and_ragged(
+        &self,
+        summary_s: Vec<f64>,
+        ragged: Option<(&[f64], usize)>,
+    ) -> ConditionedPrism<'_> {
         let member_caches: Vec<ConditionedMemberCache> = self
             .members
             .iter()
-            .map(|m| m.prepare_cache(&summary_s))
+            .map(|m| m.prepare_cache_ragged(&summary_s, ragged))
             .collect();
         let ood_distance = nearest_summary_distance(
             &self.ood_bank_s,
@@ -2049,7 +2288,7 @@ impl PrismArtifact {
         n_items: usize,
     ) -> Result<ConditionedPrism<'_>, SbiError> {
         let s = self.encoder.encode_ragged(items, n_items)?;
-        Ok(self.condition_from_summary(s))
+        Ok(self.condition_from_summary_and_ragged(s, Some((items, n_items))))
     }
 
     /// Batch-sample `n_samples_per_eval` posterior draws for each of `n_eval` dense observations
@@ -2490,6 +2729,10 @@ impl ConditionedPrism<'_> {
         // Collect latent draws in exact sequential RNG order, then batch-invert RQS members.
         let mut haar_indices: Vec<Vec<usize>> = vec![Vec::new(); n_m];
         let mut haar_zs: Vec<Vec<f64>> = vec![Vec::new(); n_m];
+        let mut maf_indices: Vec<Vec<usize>> = vec![Vec::new(); n_m];
+        let mut maf_zs: Vec<Vec<f64>> = vec![Vec::new(); n_m];
+        let mut jds_indices: Vec<Vec<usize>> = vec![Vec::new(); n_m];
+        let mut jds_zs: Vec<Vec<f64>> = vec![Vec::new(); n_m];
         let mut cm_indices: Vec<Vec<usize>> = vec![Vec::new(); n_m];
         let mut cm_ks: Vec<Vec<usize>> = vec![Vec::new(); n_m];
         let mut cm_zs: Vec<Vec<f64>> = vec![Vec::new(); n_m];
@@ -2502,6 +2745,16 @@ impl ConditionedPrism<'_> {
                     f.sample_base_z(rng, &mut z_tmp);
                     haar_indices[m].push(i);
                     haar_zs[m].extend_from_slice(&z_tmp);
+                }
+                PrismMember::MafRqs(f) => {
+                    f.sample_base_z(rng, &mut z_tmp);
+                    maf_indices[m].push(i);
+                    maf_zs[m].extend_from_slice(&z_tmp);
+                }
+                PrismMember::JointSetMafRqs(j) => {
+                    j.sample_base_z(rng, &mut z_tmp);
+                    jds_indices[m].push(i);
+                    jds_zs[m].extend_from_slice(&z_tmp);
                 }
                 PrismMember::ChartMixtureRqs(cm) => {
                     let raw = match &self.member_caches[m] {
@@ -2537,6 +2790,29 @@ impl ConditionedPrism<'_> {
                 let mut u_batch = vec![0.0; count * d];
                 f.sample_u_batch_from_z(&haar_zs[m], &self.summary_s, count, &mut u_batch);
                 for (pos, &i) in haar_indices[m].iter().enumerate() {
+                    us[i * d..(i + 1) * d].copy_from_slice(&u_batch[pos * d..(pos + 1) * d]);
+                }
+            }
+            if !maf_indices[m].is_empty()
+                && let PrismMember::MafRqs(f) = &self.artifact.members[m]
+            {
+                let count = maf_indices[m].len();
+                let mut u_batch = vec![0.0; count * d];
+                f.sample_u_batch_from_z(&maf_zs[m], &self.summary_s, count, &mut u_batch);
+                for (pos, &i) in maf_indices[m].iter().enumerate() {
+                    us[i * d..(i + 1) * d].copy_from_slice(&u_batch[pos * d..(pos + 1) * d]);
+                }
+            }
+            if !jds_indices[m].is_empty()
+                && let (
+                    PrismMember::JointSetMafRqs(j),
+                    ConditionedMemberCache::JointSummary(js),
+                ) = (&self.artifact.members[m], &self.member_caches[m])
+            {
+                let count = jds_indices[m].len();
+                let mut u_batch = vec![0.0; count * d];
+                j.sample_u_batch_from_joint(&jds_zs[m], js, count, &mut u_batch);
+                for (pos, &i) in jds_indices[m].iter().enumerate() {
                     us[i * d..(i + 1) * d].copy_from_slice(&u_batch[pos * d..(pos + 1) * d]);
                 }
             }
@@ -2616,51 +2892,111 @@ impl ConditionedPrism<'_> {
             });
         }
 
-        let psis = compute_hz_psis(&log_ratios, TiedWeightsPolicy::Undefined);
-        let use_log_w: &[f64] = if psis.smoothed_log_weights.len() == n_candidates
-            && psis.smoothed_log_weights.iter().any(|v| v.is_finite())
-        {
-            &psis.smoothed_log_weights
-        } else {
-            &log_ratios
-        };
-
-        let lse = log_sum_exp(use_log_w);
-        let mut norm_w = Vec::with_capacity(n_candidates);
-        let mut sum_w2 = 0.0;
-        for &lw in use_log_w {
-            let w = if lw.is_finite() {
-                (lw - lse).exp()
-            } else {
-                0.0
-            };
-            sum_w2 += w * w;
-            norm_w.push(w);
+        let mut flat_candidates = Vec::with_capacity(n_candidates * self.artifact.dim());
+        for th in &candidates {
+            flat_candidates.extend_from_slice(th);
         }
-        let ess = if sum_w2 > 0.0 { 1.0 / sum_w2 } else { 0.0 };
-
-        // Deterministic systematic resampling.
-        let mut draws = Vec::with_capacity(n_out);
-        let u0 = rng.uniform_f64() / (n_out as f64);
-        let step = 1.0 / (n_out as f64);
-        let mut cdf = norm_w[0];
-        let mut idx = 0_usize;
-        for j in 0..n_out {
-            let target = u0 + (j as f64) * step;
-            while target > cdf && idx + 1 < n_candidates {
-                idx += 1;
-                cdf += norm_w[idx];
-            }
-            draws.push(candidates[idx].clone());
-        }
-
-        Ok(PriorShiftDraws {
-            draws,
-            candidate_log_ratios: log_ratios,
-            ess,
-            psis_k_hat: psis.k_hat,
-        })
+        prior_shift_resample_from_log_ratios(
+            &flat_candidates,
+            &log_ratios,
+            n_candidates,
+            self.artifact.dim(),
+            n_out,
+            rng,
+        )
     }
+}
+
+/// Zero-retrain HZ-PSIS prior-shift importance resampling from pre-drawn candidate samples
+/// `candidates [n_candidates, d_theta]` and precomputed log importance ratios
+/// `log_ratios[i] = log p_new(theta_i) - log p_train(theta_i)`.
+///
+/// # Errors
+/// Returns [`SbiError`] on invalid dimensions or if all importance weights are non-finite.
+pub fn prior_shift_resample_from_log_ratios(
+    candidates: &[f64],
+    log_ratios: &[f64],
+    n_candidates: usize,
+    d_theta: usize,
+    n_out: usize,
+    rng: &mut Substream,
+) -> Result<PriorShiftDraws, SbiError> {
+    if n_candidates < 2 || d_theta == 0 || n_out == 0 {
+        return Err(SbiError::InvalidConfig {
+            detail: "prior_shift_resample_from_log_ratios requires n_candidates >= 2, d_theta >= 1, n_out >= 1".to_owned(),
+        });
+    }
+    let expected = n_candidates
+        .checked_mul(d_theta)
+        .ok_or_else(|| SbiError::InvalidConfig {
+            detail: "n_candidates * d_theta overflow".to_owned(),
+        })?;
+    if candidates.len() != expected {
+        return Err(SbiError::DimensionMismatch {
+            expected,
+            actual: candidates.len(),
+        });
+    }
+    if log_ratios.len() != n_candidates {
+        return Err(SbiError::DimensionMismatch {
+            expected: n_candidates,
+            actual: log_ratios.len(),
+        });
+    }
+    let clean_lr: Vec<f64> = log_ratios
+        .iter()
+        .map(|&v| if v.is_finite() { v } else { f64::NEG_INFINITY })
+        .collect();
+    if !clean_lr.iter().any(|v| v.is_finite()) {
+        return Err(SbiError::NumericalFailure {
+            detail: "zero finite importance weights under new prior".to_owned(),
+        });
+    }
+
+    let psis = compute_hz_psis(&clean_lr, TiedWeightsPolicy::Undefined);
+    let use_log_w: &[f64] = if psis.smoothed_log_weights.len() == n_candidates
+        && psis.smoothed_log_weights.iter().any(|v| v.is_finite())
+    {
+        &psis.smoothed_log_weights
+    } else {
+        &clean_lr
+    };
+
+    let lse = log_sum_exp(use_log_w);
+    let mut norm_w = Vec::with_capacity(n_candidates);
+    let mut sum_w2 = 0.0;
+    for &lw in use_log_w {
+        let w = if lw.is_finite() {
+            (lw - lse).exp()
+        } else {
+            0.0
+        };
+        sum_w2 += w * w;
+        norm_w.push(w);
+    }
+    let ess = if sum_w2 > 0.0 { 1.0 / sum_w2 } else { 0.0 };
+
+    // Deterministic systematic resampling.
+    let mut draws = Vec::with_capacity(n_out);
+    let u0 = rng.uniform_f64() / (n_out as f64);
+    let step = 1.0 / (n_out as f64);
+    let mut cdf = norm_w[0];
+    let mut idx = 0_usize;
+    for j in 0..n_out {
+        let target = u0 + (j as f64) * step;
+        while target > cdf && idx + 1 < n_candidates {
+            idx += 1;
+            cdf += norm_w[idx];
+        }
+        draws.push(candidates[idx * d_theta..(idx + 1) * d_theta].to_vec());
+    }
+
+    Ok(PriorShiftDraws {
+        draws,
+        candidate_log_ratios: clean_lr,
+        ess,
+        psis_k_hat: psis.k_hat,
+    })
 }
 
 // ============================================================================
@@ -2685,6 +3021,7 @@ impl ExternalProposalAdapter for PrismArtifact {
         let cond = match *self.schema() {
             ObservationSchema::DenseVector { .. } => self.condition_dense(context.data)?,
             ObservationSchema::ExchangeableSet { item_dim }
+            | ObservationSchema::NestedSet { item_dim }
             | ObservationSchema::Sequence1D { channels: item_dim } => {
                 if !context.data.len().is_multiple_of(item_dim) || context.data.is_empty() {
                     return Err(SbiError::DimensionMismatch {
@@ -2703,6 +3040,7 @@ impl ExternalProposalAdapter for PrismArtifact {
         let cond = match *self.schema() {
             ObservationSchema::DenseVector { .. } => self.condition_dense(context.data).ok()?,
             ObservationSchema::ExchangeableSet { item_dim }
+            | ObservationSchema::NestedSet { item_dim }
             | ObservationSchema::Sequence1D { channels: item_dim } => {
                 if !context.data.len().is_multiple_of(item_dim) || context.data.is_empty() {
                     return None;
@@ -2791,12 +3129,13 @@ mod discrete_interaction_tests {
             &sel_u,
             &sel_log_jac,
             n_sel,
+            None,
             config,
         )
         .expect("base cand");
         finalize_portfolio_artifact(
-            support, encoder, &tr_s, n_tr, &sel_s, n_sel, &cal_s, &cal_th, n_cal, n_total, cand,
-            config,
+            support, encoder, &tr_s, n_tr, &sel_s, n_sel, &cal_s, &cal_th, n_cal, n_total, None,
+            cand, config,
         )
         .expect("base art")
     }

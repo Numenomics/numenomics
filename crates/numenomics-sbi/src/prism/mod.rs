@@ -17,7 +17,9 @@
 
 pub mod chart_mixture_rqs;
 pub mod encoder;
+pub mod joint_deepsets;
 pub mod local_kde;
+pub mod maf_rqs;
 pub mod portfolio;
 pub mod support;
 
@@ -26,10 +28,12 @@ pub use chart_mixture_rqs::{
     PrismLinearGaussian, PrismMdn, PrismMdnConfig,
 };
 pub use encoder::{ObservationSchema, PrismEncoder};
+pub use joint_deepsets::{CountAwareDeepSets, JointSetMafRqs, JointSetMafRqsConfig};
 pub use local_kde::{LocalBankKde, LocalKdeQuery};
+pub use maf_rqs::{MAF_RQS_MAX_AUTO_DIM, MaskedAutoregressiveRqs, MaskedAutoregressiveRqsConfig};
 pub use portfolio::{
     ConditionedPrism, PriorShiftDraws, Prism, PrismArtifact, PrismCalibrationSummary, PrismConfig,
-    PrismMember, PrismPortfolioSummary,
+    PrismMember, PrismPortfolioSummary, prior_shift_resample_from_log_ratios,
 };
 pub use support::{ParamSupport, SupportTransform};
 
@@ -1803,5 +1807,402 @@ mod tests {
                 2 * k + 1
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn nested_set_wreath_product_invariance_and_edge_cases() {
+        // Fit a NestedSet encoder on variable-(J, N_j) unbalanced hierarchical data.
+        let n_train = 128;
+        let item_dim = 3; // col 0 = group_id, cols 1..3 = 2D values
+        let d_theta = 3;
+        let mut rng = Substream::new(2026_1231, PhaseDomain::Pilot, 83, 0);
+        let mut items = Vec::new();
+        let mut offsets = vec![0_usize];
+        let mut train_u = Vec::with_capacity(n_train * d_theta);
+        for _ in 0..n_train {
+            let mu = rng.normal_f64();
+            let log_tau = -0.3 + 0.5 * rng.normal_f64();
+            let log_sig = -0.2 + 0.4 * rng.normal_f64();
+            train_u.extend_from_slice(&[mu, log_tau, log_sig]);
+            let tau = log_tau.exp();
+            let sig = log_sig.exp();
+            let j_cnt = 3 + ((rng.next_u64() as usize) % 6);
+            for g in 0..j_cnt {
+                let alpha = mu + tau * rng.normal_f64();
+                let n_j = 1 + ((rng.next_u64() as usize) % 6); // includes singletons!
+                for _ in 0..n_j {
+                    items.push((g as f64) / 15.0);
+                    items.push(alpha + sig * rng.normal_f64());
+                    items.push(-0.5 * alpha + 0.8 * sig * rng.normal_f64());
+                }
+            }
+            offsets.push(items.len() / item_dim);
+        }
+
+        let schema = ObservationSchema::NestedSet { item_dim };
+        let enc = PrismEncoder::fit_ragged(schema, &items, &offsets, &train_u, d_theta, 42)
+            .expect("fit NestedSet encoder");
+
+        // (a) Exact bit-identical wreath-product S_J ≀ S_{N_j} + arbitrary group-ID renaming invariance!
+        let base_obs: Vec<f64> = vec![
+            0.0, 1.2, -0.4, // g0 item 0
+            0.0, 1.8, -0.9, // g0 item 1
+            0.0, 1.5, -0.6, // g0 item 2
+            1.0, -0.7, 0.3, // g1 item 0 (singleton)
+            2.0, 0.2, 0.8, // g2 item 0
+            2.0, 0.9, 1.1, // g2 item 1
+        ];
+        // Permute item order within groups, permute group order, AND rename group IDs to {7.5, -3.0, 42.0}
+        let permuted_renamed_obs: Vec<f64> = vec![
+            42.0, 0.9, 1.1, // old g2 item 1
+            -3.0, 1.5, -0.6, // old g0 item 2
+            7.5, -0.7, 0.3, // old g1 item 0
+            -3.0, 1.2, -0.4, // old g0 item 0
+            42.0, 0.2, 0.8, // old g2 item 0
+            -3.0, 1.8, -0.9, // old g0 item 1
+        ];
+        let s_base = enc.encode_ragged(&base_obs, 6).expect("encode base");
+        let s_perm = enc
+            .encode_ragged(&permuted_renamed_obs, 6)
+            .expect("encode permuted+renamed");
+        assert_eq!(
+            s_base, s_perm,
+            "NestedSet encoder must be bit-identical under wreath-product permutation & group-ID renaming"
+        );
+        assert!(s_base.iter().all(|v| v.is_finite()));
+
+        // (b) J = 1 single group (zero divide-by-zero in J - 1).
+        let j1_obs = vec![5.0, 0.3, -0.2, 5.0, 0.7, -0.5, 5.0, 0.5, -0.1];
+        let s_j1 = enc.encode_ragged(&j1_obs, 3).expect("encode J=1");
+        assert!(
+            s_j1.iter().all(|v| v.is_finite()),
+            "J=1 summary must be finite"
+        );
+
+        // (c) All singleton groups (N_j = 1 for all j => df_within = 0).
+        let sing_obs = vec![0.0, 0.1, 0.2, 1.0, -0.4, 0.5, 2.0, 1.2, -0.9];
+        let s_sing = enc
+            .encode_ragged(&sing_obs, 3)
+            .expect("encode all singletons");
+        assert!(
+            s_sing.iter().all(|v| v.is_finite()),
+            "all-singleton summary must be finite"
+        );
+
+        // (d) Zero-variance identical items within every group.
+        let const_obs = vec![
+            0.0, 1.0, -1.0, 0.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0,
+        ];
+        let s_const = enc
+            .encode_ragged(&const_obs, 4)
+            .expect("encode constant items");
+        assert!(
+            s_const.iter().all(|v| v.is_finite()),
+            "zero-variance summary must be finite"
+        );
+    }
+
+    #[test]
+    fn support_per_point_saturation_and_prior_shift_resample_contracts() {
+        let supports = [
+            ParamSupport::Bounded { lo: 0.0, hi: 1.0 },
+            ParamSupport::LowerBounded { lo: 0.5 },
+        ];
+        // Interior point: zero saturation.
+        let (_, _, sat_ok) = supports[0].w_to_theta_checked(0.5);
+        assert!(!sat_ok);
+        // Extreme positive w rounds sigmoid(w) onto hi = 1.0 => MUST flag saturation!
+        let (th_hi, _, sat_hi) = supports[0].w_to_theta_checked(40.0);
+        assert!(sat_hi, "Bounded w=40.0 must flag endpoint saturation (theta={th_hi})");
+        // LowerBounded extreme negative w clamps => MUST flag saturation!
+        let (_, _, sat_lo) = supports[1].w_to_theta_checked(-750.0);
+        assert!(sat_lo, "LowerBounded w=-750.0 must flag clamp saturation");
+        // Inverse theta at exact boundary flags saturation without producing NaN.
+        let (w_b, ld_b, sat_b) = supports[0].theta_to_w_checked(0.0);
+        assert!(w_b.is_finite() && ld_b.is_finite() && sat_b);
+
+        // Prior-shift HZ-PSIS resampling from flat candidates + log ratios.
+        let n_cand = 64;
+        let d_theta = 2;
+        let mut rng = Substream::new(2026_1231, PhaseDomain::Pilot, 0x5053_0001, 0);
+        let mut cands = Vec::with_capacity(n_cand * d_theta);
+        let mut lrs = Vec::with_capacity(n_cand);
+        for _ in 0..n_cand {
+            let x0 = rng.normal_f64();
+            let x1 = rng.normal_f64();
+            cands.push(x0);
+            cands.push(x1);
+            // Shift mean of x0 from 0 -> +0.8
+            lrs.push(0.8 * x0 - 0.32);
+        }
+        let res = prior_shift_resample_from_log_ratios(&cands, &lrs, n_cand, d_theta, 32, &mut rng)
+            .expect("prior shift resample");
+        assert_eq!(res.draws.len(), 32);
+        assert!(res.ess.is_finite() && res.ess > 1.0);
+        let mean_x0: f64 = res.draws.iter().map(|d| d[0]).sum::<f64>() / 32.0;
+        assert!(
+            mean_x0 > 0.2,
+            "prior-shift resampled draws should shift toward +0.8, got {mean_x0:.3}"
+        );
+    }
+
+    #[test]
+    fn nested_set_schema_rejects_item_dim_lt_2() {
+        let err = ObservationSchema::NestedSet { item_dim: 1 }
+            .validate()
+            .expect_err("item_dim=1 must fail for NestedSet");
+        assert!(matches!(err, crate::SbiError::InvalidConfig { .. }));
+    }
+
+    #[test]
+    #[ignore = "inner-loop Wave 1/2 Stage 1 benchmark (run with --ignored --nocapture)"]
+    #[allow(clippy::cast_possible_truncation)]
+    fn bench_stage1_nested_and_ddm() {
+        use std::time::Instant;
+
+        // 1. Nested Hierarchical Normal (exact match to apin `nested_hierarchical_normal_varn`)
+        let sim_nested = |n_obs: usize, seed: u64| -> (Vec<f64>, Vec<usize>, Vec<f64>) {
+            let mut rng = Substream::new(seed, PhaseDomain::Pilot, 901, 0);
+            let mut items = Vec::new();
+            let mut offsets = vec![0_usize];
+            let mut thetas = Vec::with_capacity(n_obs * 3);
+            let max_groups = 16_usize;
+            for _ in 0..n_obs {
+                let mu = 1.5 * rng.normal_f64();
+                let lt = -0.3 + 0.55 * rng.normal_f64();
+                let ls = -0.2 + 0.45 * rng.normal_f64();
+                thetas.extend_from_slice(&[mu, lt, ls]);
+                let tau = lt.exp();
+                let sig = ls.exp();
+                let n = 24 + ((rng.next_u64() as usize) % (96 - 24 + 1));
+                let j_max = max_groups.min((n / 2).max(4));
+                let j_cnt = if j_max > 4 {
+                    4 + ((rng.next_u64() as usize) % (j_max - 4 + 1))
+                } else {
+                    4
+                };
+                let mut counts = vec![2_usize; j_cnt];
+                for _ in 0..(n - 2 * j_cnt) {
+                    let g = (rng.next_u64() as usize) % j_cnt;
+                    counts[g] += 1;
+                }
+                let mut obs_pairs: Vec<(f64, f64)> = Vec::with_capacity(n);
+                for (g, &cnt) in counts.iter().enumerate() {
+                    let alpha = mu + tau * rng.normal_f64();
+                    let g_norm = (g as f64) / ((max_groups - 1) as f64);
+                    for _ in 0..cnt {
+                        obs_pairs.push((g_norm, alpha + sig * rng.normal_f64()));
+                    }
+                }
+                // Shuffle items
+                for i in (1..obs_pairs.len()).rev() {
+                    let j = (rng.next_u64() as usize) % (i + 1);
+                    obs_pairs.swap(i, j);
+                }
+                for (g, x) in obs_pairs {
+                    items.push(g);
+                    items.push(x);
+                }
+                offsets.push(items.len() / 2);
+            }
+            (items, offsets, thetas)
+        };
+
+        let eval_es_and_lq = |art: &PrismArtifact,
+                              items: &[f64],
+                              offsets: &[usize],
+                              thetas: &[f64],
+                              item_dim: usize,
+                              d_theta: usize|
+         -> (f64, f64) {
+            let n_eval = offsets.len() - 1;
+            let n_draws = 256_usize;
+            let mut rng = Substream::new(2026_9999, PhaseDomain::Pilot, 902, 0);
+            let mut es_sum = 0.0;
+            let mut lq_sum = 0.0;
+            for i in 0..n_eval {
+                let s0 = offsets[i] * item_dim;
+                let s1 = offsets[i + 1] * item_dim;
+                let cond = art
+                    .condition_ragged(&items[s0..s1], offsets[i + 1] - offsets[i])
+                    .expect("condition");
+                let th_true = &thetas[i * d_theta..(i + 1) * d_theta];
+                lq_sum += cond.log_prob(th_true).expect("lp");
+                let (draws, _) = cond.sample(n_draws, &mut rng).expect("sample");
+                let mut d_true = 0.0;
+                for r in 0..n_draws {
+                    let mut sq = 0.0;
+                    for j in 0..d_theta {
+                        let d = draws[r][j] - th_true[j];
+                        sq += d * d;
+                    }
+                    d_true += sq.sqrt();
+                }
+                let mut d_pair = 0.0;
+                for r1 in 0..n_draws {
+                    for r2 in (r1 + 1)..n_draws {
+                        let mut sq = 0.0;
+                        for j in 0..d_theta {
+                            let d = draws[r1][j] - draws[r2][j];
+                            sq += d * d;
+                        }
+                        d_pair += 2.0 * sq.sqrt();
+                    }
+                }
+                es_sum +=
+                    d_true / (n_draws as f64) - 0.5 * d_pair / ((n_draws * (n_draws - 1)) as f64);
+            }
+            (es_sum / (n_eval as f64), lq_sum / (n_eval as f64))
+        };
+
+        let (tr_items, tr_off, tr_th) = sim_nested(1000, 2026_1231);
+        let (ev_items, ev_off, ev_th) = sim_nested(48, 2026_5555);
+        let cfg = PrismConfig {
+            seed: 2026_1231,
+            ..PrismConfig::default()
+        };
+
+        for (label, schema) in [
+            ("flat_ExchangeableSet", ObservationSchema::ExchangeableSet { item_dim: 2 }),
+            ("native_NestedSet", ObservationSchema::NestedSet { item_dim: 2 }),
+        ] {
+            let t0 = Instant::now();
+            let art = Prism::fit_ragged(schema, &tr_items, &tr_off, &tr_th, 3, None, &cfg)
+                .expect("fit nested");
+            let dt = t0.elapsed().as_secs_f64();
+            let (es, lq) = eval_es_and_lq(&art, &ev_items, &ev_off, &ev_th, 2, 3);
+            println!(
+                "[nested_hierarchical_normal_varn N=1000] {label:22} ES={es:.4} log_q={lq:+.3} train={dt:.2}s s_dim={} members={:?}",
+                art.summary().summary_dim,
+                art.summary()
+                    .active_members
+                    .iter()
+                    .zip(&art.summary().member_weights)
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // 2. DDM varN (exact match to apin `ddm_varn`)
+        let sim_ddm = |n_obs: usize, seed: u64| -> (Vec<f64>, Vec<usize>, Vec<f64>) {
+            let mut rng = Substream::new(seed, PhaseDomain::Pilot, 903, 0);
+            let mut items = Vec::new();
+            let mut offsets = vec![0_usize];
+            let mut thetas = Vec::with_capacity(n_obs * 4);
+            let dt_step = 0.005_f64;
+            let sq_dt = dt_step.sqrt();
+            for _ in 0..n_obs {
+                let v = 1.5 * rng.normal_f64();
+                let a = 0.6 + 1.9 * rng.uniform_f64();
+                let w = 0.25 + 0.5 * rng.uniform_f64();
+                let t0 = 0.1 + 0.4 * rng.uniform_f64();
+                thetas.extend_from_slice(&[v, a, w, t0]);
+                let n = 24 + ((rng.next_u64() as usize) % (96 - 24 + 1));
+                for _ in 0..n {
+                    let mut x = w * a;
+                    let mut rt = t0 + 5.0;
+                    for step in 1..=1000 {
+                        x += dt_step * v + sq_dt * rng.normal_f64();
+                        if x <= 0.0 || x >= a {
+                            rt = t0 + dt_step * f64::from(step);
+                            break;
+                        }
+                    }
+                    let choice = if x >= 0.5 * a { 1.0 } else { -1.0 };
+                    items.push(choice);
+                    items.push(rt);
+                }
+                offsets.push(items.len() / 2);
+            }
+            (items, offsets, thetas)
+        };
+
+        let (ddm_tr_i, ddm_tr_o, ddm_tr_th) = sim_ddm(1000, 2026_1231);
+        let (ddm_ev_i, ddm_ev_o, ddm_ev_th) = sim_ddm(48, 2026_5555);
+        let ddm_sup = vec![
+            ParamSupport::Unbounded,
+            ParamSupport::Bounded { lo: 0.6, hi: 2.5 },
+            ParamSupport::Bounded { lo: 0.25, hi: 0.75 },
+            ParamSupport::Bounded { lo: 0.1, hi: 0.5 },
+        ];
+        for max_extra in [20_usize, 64] {
+            let t0 = Instant::now();
+            let art = Prism::fit_ragged_inner(
+                ObservationSchema::ExchangeableSet { item_dim: 2 },
+                &ddm_tr_i,
+                &ddm_tr_o,
+                &ddm_tr_th,
+                4,
+                Some(ddm_sup.clone()),
+                &cfg,
+                max_extra,
+            )
+            .expect("fit ddm");
+            let dt = t0.elapsed().as_secs_f64();
+            let (es, lq) = eval_es_and_lq(&art, &ddm_ev_i, &ddm_ev_o, &ddm_ev_th, 2, 4);
+            println!(
+                "[ddm_varn N=1000] max_extra={max_extra:<3} ES={es:.4} log_q={lq:+.3} train={dt:.2}s s_dim={} cand_nlls={:?} members={:?}",
+                art.summary().summary_dim,
+                art.summary().candidate_selection_nlls,
+                art.summary()
+                    .active_members
+                    .iter()
+                    .zip(&art.summary().member_weights)
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // 3. SLCP (4-point 2D set, 5D params in [-3, 3]^5)
+        let sim_slcp = |n_obs: usize, seed: u64| -> (Vec<f64>, Vec<usize>, Vec<f64>) {
+            let mut rng = Substream::new(seed, PhaseDomain::Pilot, 904, 0);
+            let mut items = Vec::with_capacity(n_obs * 8);
+            let mut offsets = vec![0_usize];
+            let mut thetas = Vec::with_capacity(n_obs * 5);
+            for _ in 0..n_obs {
+                let mut th = [0.0; 5];
+                for k in 0..5 {
+                    th[k] = -3.0 + 6.0 * rng.uniform_f64();
+                }
+                thetas.extend_from_slice(&th);
+                let s1 = th[2] * th[2] + 1e-4;
+                let s2 = th[3] * th[3] + 1e-4;
+                let rho = th[4].tanh();
+                let r_rem = (1.0 - rho * rho).max(0.0).sqrt();
+                for _ in 0..4 {
+                    let z1 = rng.normal_f64();
+                    let z2 = rng.normal_f64();
+                    items.push(th[0] + s1 * z1);
+                    items.push(th[1] + s2 * (rho * z1 + r_rem * z2));
+                }
+                offsets.push(items.len() / 2);
+            }
+            (items, offsets, thetas)
+        };
+        let (slcp_tr_i, slcp_tr_o, slcp_tr_th) = sim_slcp(1000, 2026_1231);
+        let (slcp_ev_i, slcp_ev_o, slcp_ev_th) = sim_slcp(48, 2026_5555);
+        let slcp_sup = vec![ParamSupport::Bounded { lo: -3.0, hi: 3.0 }; 5];
+        let t0 = Instant::now();
+        let art = Prism::fit_ragged(
+            ObservationSchema::ExchangeableSet { item_dim: 2 },
+            &slcp_tr_i,
+            &slcp_tr_o,
+            &slcp_tr_th,
+            5,
+            Some(slcp_sup),
+            &cfg,
+        )
+        .expect("fit slcp");
+        let dt = t0.elapsed().as_secs_f64();
+        let (es, lq) = eval_es_and_lq(&art, &slcp_ev_i, &slcp_ev_o, &slcp_ev_th, 2, 5);
+        println!(
+            "[slcp N=1000] current ES={es:.4} log_q={lq:+.3} train={dt:.2}s s_dim={} cand_nlls={:?} members={:?}",
+            art.summary().summary_dim,
+            art.summary().candidate_selection_nlls,
+            art.summary()
+                .active_members
+                .iter()
+                .zip(&art.summary().member_weights)
+                .collect::<Vec<_>>()
+        );
     }
 }
