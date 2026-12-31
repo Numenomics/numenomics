@@ -80,8 +80,9 @@ pub use cascade::engine::{
     MAX_QUADRATIC_SHEAR_DIM, OutputContract, PiecewiseSqueezeEnvelope, QuadCrossTerm,
     QuadLinearTerm, QuadraticShearConfig, QuadraticShearDiagnostics, QuadraticShearTransport,
     RawSqueezeBin, RelativeIntegralEstimate, ScalePrior1D, SqueezeError, SqueezeTelemetry,
-    TaggedIntegralEstimate, TransportPipeline, WarmupDisagreementConfig, WarmupSharpnessProbe,
-    run_cascade, run_cascade_with_model, run_ess_asis, supports_output_request,
+    StaticWhiteboxTransport, TaggedIntegralEstimate, TransportPipeline, WarmupDisagreementConfig,
+    WarmupSharpnessProbe, run_cascade, run_cascade_with_model, run_ess_asis,
+    supports_output_request,
 };
 pub use cascade::fast_modes::{
     InferenceMode, LaplaceConfig, LaplaceTargetOutput, OptimizeConfig, OptimizeTargetOutput,

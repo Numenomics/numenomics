@@ -13,9 +13,14 @@ mod diagnostic;
 mod doc;
 mod help;
 pub mod mcp;
+pub mod plan_emit;
 mod sbc_cache;
 
 pub use bench::BenchArgs;
+pub use plan_emit::{
+    PlanEmitOptions, PlanOutputFormat, emit_contract_program, emit_declarative_plan,
+    emit_rewrite_pair,
+};
 
 use atomic_write::write_atomic;
 use numenomics_cert::{
@@ -26,12 +31,13 @@ use numenomics_cert::{
 };
 use numenomics_lower::{
     AUDIT_TOL, DEFAULT_POWER_SCALE_ALPHA, EngineMeta, InferenceMode, LooResult, NumFit,
-    PplLaplaceOptions, PplOptimizeOptions, PplPathfinderOptions, PredictData, PredictKind,
-    SampleConfig, SbcConfig, SbcMode, attach_emits, audit_plan, compute_loo, laplace_posterior,
-    loo_compare, max_discrepancy, normalize_explain_dim_header, optimize_posterior,
-    parse_bound_data_value, parse_loo_result_value, parse_named_loos_value, pathfinder_posterior,
-    power_scale_sensitivity, predict_with_kind, replay_plan_certificates, sample_reduced_posterior,
-    stacking_weights, try_count_reduced_coords, try_count_state_coords, with_charts,
+    OutputContract, PplLaplaceOptions, PplOptimizeOptions, PplPathfinderOptions, PredictData,
+    PredictKind, SampleConfig, SbcConfig, SbcMode, attach_emits, audit_plan, compute_loo,
+    laplace_posterior, loo_compare, max_discrepancy, normalize_explain_dim_header,
+    optimize_posterior, parse_bound_data_value, parse_loo_result_value, parse_named_loos_value,
+    pathfinder_posterior, power_scale_sensitivity, predict_with_kind, replay_plan_certificates,
+    sample_reduced_posterior, stacking_weights, try_count_reduced_coords, try_count_state_coords,
+    with_charts,
 };
 use numenomics_model::{DecisionStatus, FileId, Model, VarKind, check_model};
 use numenomics_passes::{
@@ -69,6 +75,8 @@ pub enum Command {
     Fmt(FmtArgs),
     /// Compile and display the RFC §5.2 `explain()` report.
     Explain(ExplainArgs),
+    /// Emit a declarative `inference-plan/v3` / `contract-program/v3` JSON plan without running MCMC.
+    Plan(PlanArgs),
     /// Benchmark `optimize=0` vs `optimize=6` and emit a verifiable speedup receipt.
     Bench(BenchArgs),
     /// Compile, bind, and sample posterior draws.
@@ -154,7 +162,34 @@ pub struct ExplainArgs {
     pub optimize: u8,
     /// Emit a `lang.foundation`-style Mermaid `flowchart LR` rewrite graph.
     pub mermaid: bool,
+    /// Emit a `plan_validator`-compatible `inference-plan/v3` JSON document without running MCMC.
+    pub plan_json: bool,
     /// Emit structured JSON output.
+    pub json: bool,
+}
+
+/// Arguments for `numenomics plan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanArgs {
+    /// Path to `.num` source file.
+    pub file: PathBuf,
+    /// Optional entry model name.
+    pub model: Option<String>,
+    /// Optional JSON data file for concrete dimension sizes and verified data supports.
+    pub data: Option<PathBuf>,
+    /// Pass stack optimization level (`0..=7`, default `6`).
+    pub optimize: u8,
+    /// Number of Markov chains declared on `Sample` (default `4`).
+    pub chains: usize,
+    /// Inference engine (`cascade` [default] or `nuts`).
+    pub mode: InferenceMode,
+    /// Production output contract (`independent-batch` [default] or `integral-estimate`).
+    pub output_contract: OutputContract,
+    /// Optional explicit sampler kernel override (`hmc`, `adaptive-walnuts`, `mams`).
+    pub kernel: Option<numenomics_cert::PlanSamplerKernel>,
+    /// Output format (`plan`, `contract`, or `rewrite-pair`).
+    pub format: PlanOutputFormat,
+    /// Emit structured JSON output (always JSON for `plan`; accepted for CLI symmetry).
     pub json: bool,
 }
 
@@ -163,8 +198,8 @@ pub struct ExplainArgs {
 pub struct SampleArgs {
     /// Path to `.num` source file.
     pub file: PathBuf,
-    /// Path to JSON data file.
-    pub data: PathBuf,
+    /// Path to JSON data file (required unless `--plan-json` is set on a static-dim model).
+    pub data: Option<PathBuf>,
     /// Optional entry model name.
     pub model: Option<String>,
     /// Inference engine / mode (`cascade` [default], `nuts`, `pathfinder`, `laplace`, `optimize`).
@@ -179,6 +214,8 @@ pub struct SampleArgs {
     pub seed: Option<u64>,
     /// Optional path to write a self-contained `.numfit` JSON artifact.
     pub save_fit: Option<PathBuf>,
+    /// Emit a `plan_validator`-compatible `inference-plan/v3` JSON document without running MCMC.
+    pub plan_json: bool,
     /// Emit structured JSON output.
     pub json: bool,
 }
@@ -428,7 +465,8 @@ fn cli_wants_json_errors(args: &[String]) -> bool {
     if matches!(first.as_str(), "mcp" | "help" | "--help" | "-h") {
         return false;
     }
-    args.iter().any(|a| a == "--json") && !args.iter().any(|a| a == "--help" || a == "-h")
+    args.iter().any(|a| a == "--json" || a == "--plan-json")
+        && !args.iter().any(|a| a == "--help" || a == "-h")
 }
 
 fn format_cli_json_error(err: &str) -> String {
@@ -449,6 +487,7 @@ fn execute(command: Command, stdin_text: Option<&str>) -> Result<String, String>
         Command::Check(a) => cmd_check(&a),
         Command::Fmt(a) => cmd_fmt(&a, stdin_text),
         Command::Explain(a) => cmd_explain(&a),
+        Command::Plan(a) => cmd_plan(&a),
         Command::Bench(a) => bench::cmd_bench(&a),
         Command::Sample(a) => cmd_sample(&a),
         Command::Optimize(a) => cmd_optimize(&a),
@@ -486,6 +525,7 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         "check" => Ok(Command::Check(parse_check(rest)?)),
         "fmt" => Ok(Command::Fmt(parse_fmt(rest)?)),
         "explain" => Ok(Command::Explain(parse_explain(rest)?)),
+        "plan" => Ok(Command::Plan(parse_plan(rest)?)),
         "bench" => Ok(Command::Bench(parse_bench(rest)?)),
         "sample" => Ok(Command::Sample(parse_sample(rest)?)),
         "optimize" | "map" => Ok(Command::Optimize(parse_optimize(rest)?)),
@@ -1451,6 +1491,22 @@ fn collect_explain_decisions(plan: &CompiledPlan) -> Vec<Value> {
 
 fn cmd_explain(args: &ExplainArgs) -> Result<String, String> {
     let model = compile_file(&args.file, args.model.as_deref())?;
+    if args.plan_json {
+        let bound = match &args.data {
+            Some(data_path) => Some(load_json_data(data_path, &model)?),
+            None => None,
+        };
+        let plan_doc = emit_declarative_plan(
+            &model,
+            bound.as_ref(),
+            PlanEmitOptions {
+                optimize: args.optimize,
+                ..PlanEmitOptions::default()
+            },
+        )?;
+        return serde_json::to_string_pretty(&plan_doc)
+            .map_err(|e| format!("JSON serialization failed: {e}"));
+    }
     let dim_sizes = if let Some(data_path) = &args.data {
         load_json_data(data_path, &model)?.dim_sizes
     } else {
@@ -1474,6 +1530,38 @@ fn cmd_explain(args: &ExplainArgs) -> Result<String, String> {
     let _ = writeln!(out, "  SHA-256: {}", plan.model_hash.to_hex());
     let _ = writeln!(out, "  Compile time: {compile_us} µs");
     Ok(out)
+}
+
+fn cmd_plan(args: &PlanArgs) -> Result<String, String> {
+    let model = compile_file(&args.file, args.model.as_deref())?;
+    let bound = match &args.data {
+        Some(data_path) => Some(load_json_data(data_path, &model)?),
+        None => None,
+    };
+    let opts = PlanEmitOptions {
+        optimize: args.optimize,
+        n_chains: args.chains,
+        mode: args.mode,
+        output_contract: args.output_contract,
+        kernel: args.kernel,
+    };
+    match args.format {
+        PlanOutputFormat::Plan => {
+            let doc = emit_declarative_plan(&model, bound.as_ref(), opts)?;
+            serde_json::to_string_pretty(&doc)
+                .map_err(|e| format!("JSON serialization failed: {e}"))
+        }
+        PlanOutputFormat::Contract => {
+            let doc = emit_contract_program(&model, bound.as_ref(), opts)?;
+            serde_json::to_string_pretty(&doc)
+                .map_err(|e| format!("JSON serialization failed: {e}"))
+        }
+        PlanOutputFormat::RewritePair => {
+            let doc = emit_rewrite_pair(&model, bound.as_ref(), opts)?;
+            serde_json::to_string_pretty(&doc)
+                .map_err(|e| format!("JSON serialization failed: {e}"))
+        }
+    }
 }
 
 pub(crate) fn sample_model_json_with_fit(
@@ -1619,7 +1707,31 @@ fn cmd_sample(args: &SampleArgs) -> Result<String, String> {
         args.model.as_deref(),
         &args.file.display().to_string(),
     )?;
-    let bound = load_json_data(&args.data, &model)?;
+    if args.plan_json {
+        let bound = match &args.data {
+            Some(data_path) => Some(load_json_data(data_path, &model)?),
+            None => None,
+        };
+        let defaults = SampleConfig::default();
+        let plan_doc = emit_declarative_plan(
+            &model,
+            bound.as_ref(),
+            PlanEmitOptions {
+                optimize: 6,
+                n_chains: args.chains.unwrap_or(defaults.n_chains),
+                mode: args.mode,
+                output_contract: OutputContract::IndependentBatch,
+                kernel: None,
+            },
+        )?;
+        return serde_json::to_string_pretty(&plan_doc)
+            .map_err(|e| format!("JSON serialization failed: {e}"));
+    }
+    let data_path = args
+        .data
+        .as_ref()
+        .ok_or_else(|| "missing required `--data <data.json>` for `sample`".to_owned())?;
+    let bound = load_json_data(data_path, &model)?;
 
     let defaults = SampleConfig::default();
     let config = SampleConfig {
@@ -2894,6 +3006,7 @@ fn parse_explain(args: &[String]) -> Result<ExplainArgs, String> {
     let mut data: Option<PathBuf> = None;
     let mut optimize = 6u8;
     let mut mermaid = false;
+    let mut plan_json = false;
     let mut json = false;
     let mut i = 0;
 
@@ -2901,6 +3014,9 @@ fn parse_explain(args: &[String]) -> Result<ExplainArgs, String> {
         let arg = args[i].as_str();
         if arg == "--json" {
             json = true;
+            i += 1;
+        } else if arg == "--plan-json" {
+            plan_json = true;
             i += 1;
         } else if arg == "--mermaid" {
             mermaid = true;
@@ -2935,6 +3051,82 @@ fn parse_explain(args: &[String]) -> Result<ExplainArgs, String> {
         data,
         optimize,
         mermaid,
+        plan_json,
+        json,
+    })
+}
+
+fn parse_plan(args: &[String]) -> Result<PlanArgs, String> {
+    let mut file: Option<PathBuf> = None;
+    let mut model: Option<String> = None;
+    let mut data: Option<PathBuf> = None;
+    let mut optimize = 6u8;
+    let mut chains = SampleConfig::default().n_chains;
+    let mut mode = InferenceMode::Cascade;
+    let mut output_contract = OutputContract::IndependentBatch;
+    let mut kernel: Option<numenomics_cert::PlanSamplerKernel> = None;
+    let mut format = PlanOutputFormat::Plan;
+    let mut json = true;
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--json" || arg == "--plan-json" {
+            json = true;
+            i += 1;
+        } else if arg == "--evidence" {
+            output_contract = OutputContract::IntegralEstimate;
+            i += 1;
+        } else if arg == "--contract" {
+            format = PlanOutputFormat::Contract;
+            i += 1;
+        } else if arg == "--rewrite-pair" {
+            format = PlanOutputFormat::RewritePair;
+            i += 1;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
+            model = Some(val.to_owned());
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--data")? {
+            data = Some(PathBuf::from(val));
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--optimize")? {
+            let level: u8 = val
+                .parse()
+                .map_err(|_| format!("invalid `--optimize` value `{val}` (expected 0..=7)"))?;
+            if level > 7 {
+                return Err(format!("`--optimize` must be in 0..=7, got {level}"));
+            }
+            optimize = level;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--chains")? {
+            chains = parse_usize_flag("--chains", val)?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--engine")? {
+            mode = InferenceMode::parse(val)?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--mode")? {
+            mode = InferenceMode::parse(val)?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--output-contract")? {
+            output_contract = plan_emit::parse_output_contract(val)?;
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--kernel")? {
+            kernel = Some(plan_emit::parse_plan_kernel(val)?);
+        } else if let Some(val) = consume_flag_value(args, &mut i, "--format")? {
+            format = PlanOutputFormat::parse(val)?;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag `{arg}` for `plan`"));
+        } else if file.is_none() {
+            file = Some(PathBuf::from(arg));
+            i += 1;
+        } else {
+            return Err(format!("unexpected positional argument `{arg}` for `plan`"));
+        }
+    }
+
+    Ok(PlanArgs {
+        file: file.ok_or_else(|| "missing <file.num> for `plan`".to_owned())?,
+        model,
+        data,
+        optimize,
+        chains,
+        mode,
+        output_contract,
+        kernel,
+        format,
         json,
     })
 }
@@ -2949,6 +3141,7 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
     let mut draws: Option<usize> = None;
     let mut seed: Option<u64> = None;
     let mut save_fit: Option<PathBuf> = None;
+    let mut plan_json = false;
     let mut json = false;
     let mut i = 0;
 
@@ -2956,6 +3149,9 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
         let arg = args[i].as_str();
         if arg == "--json" {
             json = true;
+            i += 1;
+        } else if arg == "--plan-json" {
+            plan_json = true;
             i += 1;
         } else if let Some(val) = consume_flag_value(args, &mut i, "--model")? {
             model = Some(val.to_owned());
@@ -2990,10 +3186,13 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
         }
     }
 
+    if !plan_json && data.is_none() {
+        return Err("missing required `--data <data.json>` for `sample`".to_owned());
+    }
+
     Ok(SampleArgs {
         file: file.ok_or_else(|| "missing <file.num> for `sample`".to_owned())?,
-        data: data
-            .ok_or_else(|| "missing required `--data <data.json>` for `sample`".to_owned())?,
+        data,
         model,
         mode,
         chains,
@@ -3001,6 +3200,7 @@ fn parse_sample(args: &[String]) -> Result<SampleArgs, String> {
         draws,
         seed,
         save_fit,
+        plan_json,
         json,
     })
 }
