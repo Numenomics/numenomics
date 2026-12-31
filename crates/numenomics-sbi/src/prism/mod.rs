@@ -18,6 +18,7 @@
 pub mod chart_mixture_rqs;
 pub mod encoder;
 pub mod joint_deepsets;
+pub mod joint_dense;
 pub mod local_kde;
 pub mod maf_rqs;
 pub mod portfolio;
@@ -29,6 +30,7 @@ pub use chart_mixture_rqs::{
 };
 pub use encoder::{ObservationSchema, PrismEncoder};
 pub use joint_deepsets::{CountAwareDeepSets, JointSetMafRqs, JointSetMafRqsConfig};
+pub use joint_dense::{DenseEmbeddingNet, JointDenseMafRqs, JointDenseMafRqsConfig};
 pub use local_kde::{LocalBankKde, LocalKdeQuery};
 pub use maf_rqs::{MAF_RQS_MAX_AUTO_DIM, MaskedAutoregressiveRqs, MaskedAutoregressiveRqsConfig};
 pub use portfolio::{
@@ -2202,6 +2204,95 @@ mod tests {
                 .active_members
                 .iter()
                 .zip(&art.summary().member_weights)
+                .collect::<Vec<_>>()
+        );
+
+        // 4. SLCP Distractors (8 signal + 92 Student-t(2) distractors, dense 100D)
+        let sim_slcp_dist = |n_obs: usize, seed: u64| -> (Vec<f64>, Vec<f64>) {
+            let mut rng = Substream::new(seed, PhaseDomain::Pilot, 905, 0);
+            let sig_cols = [10_usize, 18, 24, 31, 43, 45, 49, 81];
+            let mut ys = vec![0.0; n_obs * 100];
+            let mut thetas = Vec::with_capacity(n_obs * 5);
+            for i in 0..n_obs {
+                let mut th = [0.0; 5];
+                for k in 0..5 {
+                    th[k] = -3.0 + 6.0 * rng.uniform_f64();
+                }
+                thetas.extend_from_slice(&th);
+                for j in 0..100 {
+                    let exp1 = (-rng.uniform_f64().clamp(1e-12, 1.0 - 1e-12).ln()).max(1e-6);
+                    ys[i * 100 + j] = rng.normal_f64() / exp1.sqrt();
+                }
+                let s1 = th[2] * th[2] + 1e-4;
+                let s2 = th[3] * th[3] + 1e-4;
+                let rho = th[4].tanh();
+                let r_rem = (1.0 - rho * rho).max(0.0).sqrt();
+                for p in 0..4 {
+                    let z1 = rng.normal_f64();
+                    let z2 = rng.normal_f64();
+                    ys[i * 100 + sig_cols[2 * p]] = th[0] + s1 * z1;
+                    ys[i * 100 + sig_cols[2 * p + 1]] = th[1] + s2 * (rho * z1 + r_rem * z2);
+                }
+            }
+            (ys, thetas)
+        };
+        let (sd_tr_y, sd_tr_th) = sim_slcp_dist(1000, 2026_1231);
+        let (sd_ev_y, sd_ev_th) = sim_slcp_dist(48, 2026_5555);
+        let t0 = Instant::now();
+        let art_sd = Prism::fit_dense(
+            &sd_tr_y,
+            1000,
+            100,
+            &sd_tr_th,
+            5,
+            Some(vec![ParamSupport::Bounded { lo: -3.0, hi: 3.0 }; 5]),
+            &cfg,
+        )
+        .expect("fit slcp_distractors");
+        let dt_sd = t0.elapsed().as_secs_f64();
+        let mut es_sd = 0.0;
+        let mut lq_sd = 0.0;
+        let mut erng = Substream::new(2026_9999, PhaseDomain::Pilot, 906, 0);
+        for i in 0..48 {
+            let cond = art_sd
+                .condition_dense(&sd_ev_y[i * 100..(i + 1) * 100])
+                .expect("cond sd");
+            let th_true = &sd_ev_th[i * 5..(i + 1) * 5];
+            lq_sd += cond.log_prob(th_true).expect("lp sd");
+            let (draws, _) = cond.sample(256, &mut erng).expect("samp sd");
+            let mut d_t = 0.0;
+            for r in 0..256 {
+                let mut sq = 0.0;
+                for j in 0..5 {
+                    let d = draws[r][j] - th_true[j];
+                    sq += d * d;
+                }
+                d_t += sq.sqrt();
+            }
+            let mut d_p = 0.0;
+            for r1 in 0..256 {
+                for r2 in (r1 + 1)..256 {
+                    let mut sq = 0.0;
+                    for j in 0..5 {
+                        let d = draws[r1][j] - draws[r2][j];
+                        sq += d * d;
+                    }
+                    d_p += 2.0 * sq.sqrt();
+                }
+            }
+            es_sd += d_t / 256.0 - 0.5 * d_p / (256.0 * 255.0);
+        }
+        println!(
+            "[slcp_distractors N=1000] ES={:.4} log_q={:+.3} train={dt_sd:.2}s s_dim={} cand_nlls={:?} members={:?}",
+            es_sd / 48.0,
+            lq_sd / 48.0,
+            art_sd.summary().summary_dim,
+            art_sd.summary().candidate_selection_nlls,
+            art_sd
+                .summary()
+                .active_members
+                .iter()
+                .zip(&art_sd.summary().member_weights)
                 .collect::<Vec<_>>()
         );
     }
