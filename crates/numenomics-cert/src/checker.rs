@@ -37,8 +37,8 @@ use numenomics_model::{
     Atom, Constrained, Density, DensityKernel, DimId, DimKind, DistFamily, DistModifier, Dtype,
     ExprId, ExprKind, Factor, FactorId, FactorKind, FactorRole, GpKernel,
     HELMERT_COLLAPSED_PRIOR_KERNEL, LinOp, Literal, MapOp, PARTIAL_CENTER_FWD_KERNEL,
-    PARTIAL_CENTER_PRIOR_KERNEL, PotentialRole, Stage, Support, THIN_QR_LOG_ABS_DET_INV_KERNEL,
-    THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL, VarId, VarKind,
+    PARTIAL_CENTER_PRIOR_KERNEL, PotentialRole, ReduceOp, Stage, Support,
+    THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL, VarId, VarKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -8323,6 +8323,63 @@ fn is_matvec_contract(
     check_pair(&inputs[0], &inputs[1]) || check_pair(&inputs[1], &inputs[0])
 }
 
+/// Returns `true` iff `expr` is provably scalar (0-dimensional) so `Gather { source: X, axis: 0, index: expr }`
+/// selects a single 1D row of `X` (`real[P]`) rather than a 2D batch slice (`real[M, P]`).
+fn is_scalar_gather_index(d: &Density<Constrained>, expr: ExprId, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    let Some(node) = d.exprs.get(expr) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom: Atom::Const(_) | Atom::PlateIndex(_) | Atom::Fill { .. },
+            dims,
+        } => dims.is_empty(),
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            dims,
+        } => {
+            dims.is_empty()
+                && d.state_vars
+                    .iter()
+                    .chain(&d.data_vars)
+                    .chain(&d.deterministic_vars)
+                    .find(|v| v.id == *vid)
+                    .is_some_and(|v| v.ty.dims.is_empty())
+        }
+        ExprKind::Gather {
+            source,
+            dim,
+            axis: 0,
+            index,
+        } => {
+            let source_is_1d_dim = matches!(
+                d.exprs.get(*source).map(|n| &n.kind),
+                Some(ExprKind::Atom {
+                    atom: Atom::Ref(vid),
+                    dims,
+                }) if dims.is_empty()
+                    && d.state_vars
+                        .iter()
+                        .chain(&d.data_vars)
+                        .chain(&d.deterministic_vars)
+                        .find(|v| v.id == *vid)
+                        .is_some_and(|v| v.ty.dims.as_slice() == [*dim])
+            );
+            source_is_1d_dim && is_scalar_gather_index(d, *index, depth + 1)
+        }
+        ExprKind::Map { op, args } if !matches!(op, MapOp::Expand(_)) => {
+            !args.is_empty()
+                && args
+                    .iter()
+                    .all(|&a| is_scalar_gather_index(d, a, depth + 1))
+        }
+        _ => false,
+    }
+}
+
 fn is_row_dot_contract(
     d: &Density<Constrained>,
     expr: ExprId,
@@ -8349,11 +8406,96 @@ fn is_row_dot_contract(
                 dim,
                 axis: 0,
                 index,
-            } if *source == mat_expr && *dim == obs_dim => Some(*index),
+            } if *source == mat_expr && *dim == obs_dim && is_scalar_gather_index(d, *index, 0) => {
+                Some(*index)
+            }
             _ => None,
         }
     };
     check_pair(&inputs[0], &inputs[1]).or_else(|| check_pair(&inputs[1], &inputs[0]))
+}
+
+fn is_matvec_sum_mul_var(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    design_var: VarId,
+    pred_dim: DimId,
+    vec_var: VarId,
+) -> bool {
+    let Some(ExprKind::Reduce {
+        op: ReduceOp::Sum,
+        dims,
+        arg,
+    }) = d.exprs.get(expr).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    if dims.as_slice() != [pred_dim] {
+        return false;
+    }
+    let Some(ExprKind::Map {
+        op: MapOp::Mul,
+        args,
+    }) = d.exprs.get(*arg).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    if args.len() != 2 {
+        return false;
+    }
+    (is_direct_var_ref(d, args[0], design_var) && is_direct_var_ref(d, args[1], vec_var))
+        || (is_direct_var_ref(d, args[1], design_var) && is_direct_var_ref(d, args[0], vec_var))
+}
+
+fn is_row_sum_mul_var(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    design_var: VarId,
+    obs_dim: DimId,
+    pred_dim: DimId,
+    vec_var: VarId,
+) -> Option<ExprId> {
+    let ExprKind::Reduce {
+        op: ReduceOp::Sum,
+        dims,
+        arg,
+    } = &d.exprs.get(expr)?.kind
+    else {
+        return None;
+    };
+    if dims.as_slice() != [pred_dim] {
+        return None;
+    }
+    let ExprKind::Map {
+        op: MapOp::Mul,
+        args,
+    } = &d.exprs.get(*arg)?.kind
+    else {
+        return None;
+    };
+    if args.len() != 2 {
+        return None;
+    }
+    let check_pair = |r_e: ExprId, v_e: ExprId| -> Option<ExprId> {
+        if !is_direct_var_ref(d, v_e, vec_var) {
+            return None;
+        }
+        match &d.exprs.get(r_e)?.kind {
+            ExprKind::Gather {
+                source,
+                dim,
+                axis: 0,
+                index,
+            } if is_direct_var_ref(d, *source, design_var)
+                && *dim == obs_dim
+                && is_scalar_gather_index(d, *index, 0) =>
+            {
+                Some(*index)
+            }
+            _ => None,
+        }
+    };
+    check_pair(args[0], args[1]).or_else(|| check_pair(args[1], args[0]))
 }
 
 /// Checks that `post_e` equals `pre_e` modulo exact replacement of every `(k -> v)` in `subst`.
@@ -8462,12 +8604,16 @@ fn factors_match_with_subst(
         }
         (
             FactorKind::Potential {
-                expr: e1, role: r1, ..
+                expr: e1,
+                scope: s1,
+                role: r1,
             },
             FactorKind::Potential {
-                expr: e2, role: r2, ..
+                expr: e2,
+                scope: s2,
+                role: r2,
             },
-        ) => r1 == r2 && exprs_match_with_subst(pre, post, *e1, *e2, subst),
+        ) => r1 == r2 && s1 == s2 && exprs_match_with_subst(pre, post, *e1, *e2, subst),
         _ => pre_f == post_f,
     }
 }
@@ -8581,8 +8727,9 @@ fn verify_thin_qr(
         ));
     }
 
-    // 4. Verify every rewritten site `(pre_e, post_e)` is `X @ beta -> Q_ast @ theta` or
-    //    `dot(X[i], beta) -> dot(Q_ast[i], theta)`.
+    // 4. Verify every rewritten site `(pre_e, post_e)` is `X @ beta -> Q_ast @ theta`,
+    //    `sum(X * beta, P) -> Q_ast @ theta`, `dot(X[i], beta) -> dot(Q_ast[i], theta)`, or
+    //    `sum(X[i] * beta) -> dot(Q_ast[i], theta)`.
     if w.rewritten_sites.is_empty() {
         return Err(invalid(
             "rewritten_sites must contain at least one X @ beta site".into(),
@@ -8605,15 +8752,20 @@ fn verify_thin_qr(
             }),
             _ => None,
         };
-        let Some(design_ref) = pre_design_ref else {
-            return Err(invalid(format!(
-                "rewritten pre_expr {pre_e:?} is not a design-matrix contraction with beta"
-            )));
-        };
-        let valid_matvec = is_matvec_contract(pre, pre_e, design_ref, w.beta_var)
-            && is_matvec_contract(post, post_e, w.q_ast_expr, w.theta_var);
+        let pre_matvec = pre_design_ref
+            .is_some_and(|design_ref| is_matvec_contract(pre, pre_e, design_ref, w.beta_var))
+            || is_matvec_sum_mul_var(pre, pre_e, w.design_var, w.pred_dim, w.beta_var);
+        let pre_row_idx = pre_design_ref
+            .and_then(|design_ref| {
+                is_row_dot_contract(pre, pre_e, design_ref, w.obs_dim, w.beta_var)
+            })
+            .or_else(|| {
+                is_row_sum_mul_var(pre, pre_e, w.design_var, w.obs_dim, w.pred_dim, w.beta_var)
+            });
+        let valid_matvec =
+            pre_matvec && is_matvec_contract(post, post_e, w.q_ast_expr, w.theta_var);
         let valid_row_dot = match (
-            is_row_dot_contract(pre, pre_e, design_ref, w.obs_dim, w.beta_var),
+            pre_row_idx,
             is_row_dot_contract(post, post_e, w.q_ast_expr, w.obs_dim, w.theta_var),
         ) {
             (Some(i1), Some(i2)) => i1 == i2,
@@ -8624,7 +8776,11 @@ fn verify_thin_qr(
                 "rewritten site ({pre_e:?} -> {post_e:?}) is not a valid X @ beta -> Q_ast @ theta rewrite"
             )));
         }
-        subst.insert(pre_e, post_e);
+        if subst.insert(pre_e, post_e).is_some() {
+            return Err(invalid(format!(
+                "duplicate rewritten_sites entry for {pre_e:?}"
+            )));
+        }
     }
 
     // 5. `post.deterministic_vars` preserves `pre.deterministic_vars` (modulo `subst`) and appends
@@ -8706,10 +8862,11 @@ fn verify_thin_qr(
     match &jac_f.kind {
         FactorKind::Potential {
             expr,
+            scope,
             role: PotentialRole::Raw,
-            ..
         } if jac_f.plates.is_empty()
             && jac_f.modifier.is_none()
+            && scope.as_slice() == [w.design_var]
             && is_single_var_kernel_call(
                 post,
                 *expr,
