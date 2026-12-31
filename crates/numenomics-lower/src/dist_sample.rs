@@ -1366,17 +1366,32 @@ fn sample_inv_gaussian(mu: f64, lambda: f64, rng: &mut Substream) -> f64 {
     }
 }
 
-/// Wraps `mu + delta` onto `[-pi, pi]` without overflowing `mu + pi` for huge finite `mu`.
+/// Wraps `mu + delta` onto `[-pi, pi]` without overflowing or losing angular precision
+/// for huge finite `mu` (e.g. `±f64::MAX`), relying on `sin`/`cos` Payne-Hanek range reduction.
 fn wrap_angle_pi(mu: f64, delta: f64) -> Result<f64, SampleError> {
     if !mu.is_finite() || !delta.is_finite() {
         return Err(SampleError::Invalid(format!(
             "`von_mises` requires finite angle terms, got mu={mu}, delta={delta}"
         )));
     }
-    let two_pi = 2.0 * PI;
-    let mu_mod = mu.rem_euclid(two_pi);
-    let delta_mod = delta.rem_euclid(two_pi);
-    let wrapped = (mu_mod + delta_mod + PI).rem_euclid(two_pi) - PI;
+    let mu_red = if (-PI..=PI).contains(&mu) {
+        mu
+    } else {
+        mu.sin().atan2(mu.cos())
+    };
+    let delta_red = if (-PI..=PI).contains(&delta) {
+        delta
+    } else {
+        delta.sin().atan2(delta.cos())
+    };
+    let sum = mu_red + delta_red;
+    let wrapped = if sum > PI {
+        sum - 2.0 * PI
+    } else if sum < -PI {
+        sum + 2.0 * PI
+    } else {
+        sum
+    };
     Ok(wrapped.clamp(-PI, PI))
 }
 
@@ -3148,6 +3163,38 @@ mod tests {
             assert!(
                 (x - expected_wrapped).abs() < 1e-12,
                 "von_mises(4.0, 1e308) drew {x}, expected near {expected_wrapped}"
+            );
+        }
+
+        // Astra R3 P1: extreme finite locations `±f64::MAX` must preserve full angular accuracy
+        // via Payne-Hanek range reduction (`sin().atan2(cos())`), not lose precision in `rem_euclid`.
+        for &extreme_mu in &[f64::MAX, -f64::MAX] {
+            let expected_extreme = extreme_mu.sin().atan2(extreme_mu.cos());
+            let wrapped_zero =
+                wrap_angle_pi(extreme_mu, 0.0).expect("wrap_angle_pi(±f64::MAX, 0.0) must succeed");
+            assert!(
+                (wrapped_zero - expected_extreme).abs() < 1e-12,
+                "wrap_angle_pi({extreme_mu}, 0.0) = {wrapped_zero}, expected {expected_extreme}"
+            );
+            let args_extreme = [
+                Tensor::scalar(Scalar::Real(extreme_mu)),
+                Tensor::scalar(Scalar::Real(1e308)),
+            ];
+            let x = sample_dist(
+                DistFamily::VonMises,
+                &args_extreme,
+                None,
+                &mut rng,
+                SourceSpan::SYNTHETIC,
+            )
+            .expect("von_mises(±f64::MAX, 1e308) must succeed")[0];
+            assert!(
+                x.is_finite() && (-PI..=PI).contains(&x),
+                "von_mises({extreme_mu}, 1e308) drew {x} outside [-pi, pi]"
+            );
+            assert!(
+                (x - expected_extreme).abs() < 1e-12,
+                "von_mises({extreme_mu}, 1e308) drew {x}, expected near {expected_extreme}"
             );
         }
 
