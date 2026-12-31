@@ -1666,12 +1666,79 @@ enum BetaTail {
     Comp(f64),
 }
 
+/// Exact `O(b^{-2})` Gamma-limit asymptotic for `ln I_{1-x}(b, a)` when `b >= 1e8` and
+/// `s = (a + 1) / (a + b + 2) <= 1e-7` (where `1 - s` loses precision in `beta_fraction(b, a, 1-s)`):
+///   `I_{1-x}(b, a) = Q(a, z) + ((1 - a - z) * z^a * exp(-z)) / (2 * b * Gamma(a)) + O(b^{-2})`,
+/// where `z = b * x` (the `a*(1-a)/(2b) * Q(a, z)` factors cancel identically).
+fn log_inc_beta_comp_large_b_gamma(a: f64, b: f64, x: f64, log_x: f64) -> f64 {
+    let z = b * x;
+    let ln_q = log_gamma_q(a, z);
+    if !ln_q.is_finite() {
+        return ln_q;
+    }
+    let ln_z = b.ln() + log_x;
+    let ln_ratio = a * ln_z - z - lgamma(a) - ln_q;
+    let corr = if ln_ratio > -700.0 && ln_ratio.is_finite() {
+        let r = ((1.0 - a - z) / (2.0 * b)) * ln_ratio.exp();
+        if r.is_finite() && r > -0.5 {
+            r.ln_1p()
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    fmin_nan(ln_q + corr, 0.0)
+}
+
+/// Exact `O(b^{-2})` Gamma-limit asymptotic `(ln I_{1-x}(b, a), d/da, d/db, inv_h)` for `b >= 1e8`
+/// and `x < s = (a + 1) / (a + b + 2)`.
+fn log_inc_beta_comp_large_b_gamma_with_grad(
+    a: f64,
+    b: f64,
+    x: f64,
+    log_x: f64,
+    log_y: f64,
+) -> (f64, f64, f64, f64) {
+    let z = b * x;
+    let (ln_q, d_ln_q_da, d_ln_q_dz) = log_gamma_q_and_grad(a, z);
+    if !ln_q.is_finite() {
+        return (ln_q, f64::NAN, f64::NAN, f64::NAN);
+    }
+    let ln_z = b.ln() + log_x;
+    let ln_ratio = a * ln_z - z - lgamma(a) - ln_q;
+    let mut ln_c = ln_q;
+    let mut d_ln_c_da = d_ln_q_da;
+    let mut d_ln_c_db = d_ln_q_dz * x;
+    if ln_ratio > -700.0 && ln_ratio.is_finite() {
+        let e = ln_ratio.exp();
+        let coeff = 1.0 - a - z;
+        let r = (coeff / (2.0 * b)) * e;
+        if r.is_finite() && r > -0.5 {
+            ln_c = fmin_nan(ln_q + r.ln_1p(), 0.0);
+            let inv_1pr = 1.0 / (1.0 + r);
+            // `dr/da = (e / (2b)) * (-1 + coeff * (ln_z - digamma(a) - d_ln_q_da))`
+            let dr_da = (e / (2.0 * b)) * (-1.0 + coeff * (ln_z - digamma(a) - d_ln_q_da));
+            // `dr/db = (e / (2b)) * (-x - coeff / b + coeff * (a / b - x - d_ln_q_dz * x))`
+            let dr_db = (e / (2.0 * b)) * (-x - coeff / b + coeff * (a / b - x - d_ln_q_dz * x));
+            d_ln_c_da += dr_da * inv_1pr;
+            d_ln_c_db += dr_db * inv_1pr;
+        }
+    }
+    // Exact `inv_h` satisfying `-b * inv_h / (x * y) = d/dx ln I_{1-x}(b, a)`.
+    let inv_h = (neg_ln_a_beta(b, a) + a * log_x + b * log_y - ln_c).exp();
+    (fmin_nan(ln_c, 0.0), d_ln_c_da, d_ln_c_db, inv_h)
+}
+
 /// Exact cancellation-free `ln I_y(b, a)` when `x < s = min((a+1)/(a+b+2), 0.5)` and
 /// `I_x(a, b) > 0.905` (tiny `a`), splitting at `s`:
 /// `I_y(b, a) = I_{1-s}(b, a) + int_x^s u^{a-1}(1-u)^{b-1} du / B(a, b)`.
 /// Because `1 - s >= (b + 1) / (a + b + 2)`, `beta_fraction(b, a, 1 - s)` converges rapidly, and
 /// because `b * s <= 1`, the binomial series for `(1 - u)^{b - 1}` on `[x, s]` has no cancellation.
 fn log_inc_beta_comp_split(a: f64, b: f64, x: f64, log_x: f64, s: f64) -> f64 {
+    if b >= 1e8 && a <= 1.0 && b * x <= 2.0 {
+        return log_inc_beta_comp_large_b_gamma(a, b, x, log_x);
+    }
     let ln_s = s.ln();
     let ln_1ms = (-s).ln_1p();
     let neg_ln_ab = neg_ln_a_beta(a, b);
@@ -1685,17 +1752,18 @@ fn log_inc_beta_comp_split(a: f64, b: f64, x: f64, log_x: f64, s: f64) -> f64 {
     let x_a = (a * log_x).exp();
     let (g0, _) = neg_expm1_div_a_and_deriv(a, log_x - ln_s, 0.0);
     let mut integral = s_a * g0;
-    //   n >= 1 terms: `w_n * (s^(a+n) - x^(a+n)) / (a + n)`, `w_n = prod_{j=1}^n (j - b) / j`
-    let mut w_n = 1.0;
-    let mut pow_s = s_a;
-    let mut pow_x = x_a;
+    //   n >= 1 terms: `w_n * (s^(a+n) - x^(a+n)) / (a + n)`, `w_n = prod_{j=1}^n (j - b) / j`.
+    //   Combine `w_n` with `s^n` / `x^n` at each step (`t_s = w_n * s^(a+n)`, `t_x = w_n * x^(a+n)`)
+    //   because `b * s <= 1` keeps `((n - b) * s) / n` bounded even when `b = 1e30, s = 1e-30`
+    //   (preventing `w_n` overflow × `pow_s` underflow -> `inf * 0 = NaN`).
+    let mut t_s = s_a;
+    let mut t_x = x_a;
     let mut converged = false;
     for n in 1..=500_u32 {
         let fn_ = f64::from(n);
-        w_n *= (fn_ - b) / fn_;
-        pow_s *= s;
-        pow_x *= x;
-        let term = w_n * (pow_s - pow_x) / (a + fn_);
+        t_s *= ((fn_ - b) * s) / fn_;
+        t_x *= ((fn_ - b) * x) / fn_;
+        let term = (t_s - t_x) / (a + fn_);
         integral += term;
         if term.abs() <= integral.abs() * (0.25 * f64::EPSILON) {
             converged = true;
@@ -1724,6 +1792,9 @@ fn log_inc_beta_comp_split_with_grad(
     log_y: f64,
     s: f64,
 ) -> (f64, f64, f64, f64) {
+    if b >= 1e8 && a <= 1.0 && b * x <= 2.0 {
+        return log_inc_beta_comp_large_b_gamma_with_grad(a, b, x, log_x, log_y);
+    }
     let ln_s = s.ln();
     let ln_1ms = (-s).ln_1p();
     let neg_ln_ab = neg_ln_a_beta(a, b);
@@ -1745,27 +1816,28 @@ fn log_inc_beta_comp_split_with_grad(
     let mut dint_da = s_a * (ln_s * g0 + dg0_da);
     let mut dint_db = 0.0;
 
-    let mut w_n = 1.0;
-    let mut dw_n_db = 0.0;
-    let mut pow_s = s_a;
-    let mut pow_x = x_a;
+    // Combine `w_n` with `s^n` and `x^n` (`t_s = w_n * s^(a+n)`, `t_x = w_n * x^(a+n)`)
+    // and propagate `dt_s_db = dw_n_db * s^(a+n)`, `dt_x_db = dw_n_db * x^(a+n)` so factors
+    // `((n - b) * s) / n` remain O(1) even for extreme `b = 1e30, s = 1e-30`.
+    let mut t_s = s_a;
+    let mut t_x = x_a;
+    let mut dt_s_db = 0.0;
+    let mut dt_x_db = 0.0;
     let mut converged = false;
     for n in 1..=500_u32 {
         let fn_ = f64::from(n);
-        let factor = (fn_ - b) / fn_;
-        let dfactor_db = -1.0 / fn_;
-        dw_n_db = dw_n_db * factor + w_n * dfactor_db;
-        w_n *= factor;
-        pow_s *= s;
-        pow_x *= x;
+        let fs = ((fn_ - b) * s) / fn_;
+        let fx = ((fn_ - b) * x) / fn_;
+        let dfs_db = -s / fn_;
+        let dfx_db = -x / fn_;
+        dt_s_db = dt_s_db * fs + t_s * dfs_db;
+        dt_x_db = dt_x_db * fx + t_x * dfx_db;
+        t_s *= fs;
+        t_x *= fx;
         let inv_apn = 1.0 / (a + fn_);
-        let diff_pow = pow_s - pow_x;
-        let ddiff_pow_da = pow_s * ln_s - pow_x * log_x;
-        let j_n = diff_pow * inv_apn;
-        let dj_n_da = (ddiff_pow_da - j_n) * inv_apn;
-        let term = w_n * j_n;
-        let dterm_da = w_n * dj_n_da;
-        let dterm_db = dw_n_db * j_n;
+        let term = (t_s - t_x) * inv_apn;
+        let dterm_da = ((t_s * ln_s - t_x * log_x) - term) * inv_apn;
+        let dterm_db = (dt_s_db - dt_x_db) * inv_apn;
         integral += term;
         dint_da += dterm_da;
         dint_db += dterm_db;
@@ -3332,6 +3404,43 @@ mod student_t_lccdf_tests {
         assert!(
             dnu.is_finite() && (dnu - expected_dnu).abs() < 1e-8 * expected_dnu.abs(),
             "student_t_lccdf d/dnu(1e10, 1e30): got {dnu:.12e}, expected ≈ {expected_dnu:.12e}"
+        );
+    }
+
+    #[test]
+    fn astra_r2_p1_beta_comp_split_huge_b_no_overflow() {
+        // Astra R2 P1: `a = 1e-20, b = 1e30, x = 1e-31` (`b * x = 0.1`):
+        // previously `w_n` (~ (-b)^n / n!) overflowed while `s^n` underflowed, giving `inf * 0 = NaN`.
+        // In the `b -> inf, b*x = z = 0.1` limit, `1 - I_x(a, b) -> Q(a, z) ~ a * E_1(z)`.
+        let a = 1e-20_f64;
+        let b = 1e30_f64;
+        let x = 1e-31_f64;
+        let e1_01 = 1.822_923_958_419_390_6_f64;
+        let expected_lc = a.ln() + e1_01.ln(); // ≈ -45.451260077386
+        let lc_val = log_inc_beta_comp(a, b, x);
+        let (lc, da, db, dx) = log_inc_beta_comp_and_grad(a, b, x);
+        assert!(
+            lc_val.is_finite() && (lc_val - expected_lc).abs() < 1e-10,
+            "log_inc_beta_comp(1e-20, 1e30, 1e-31) = {lc_val:.15}, expected ≈ {expected_lc:.15}"
+        );
+        assert!(
+            lc.is_finite() && (lc - lc_val).abs() < 1e-12,
+            "log_inc_beta_comp_and_grad value {lc:.15} != value-only {lc_val:.15}"
+        );
+        let expected_da = 1.0 / a;
+        let expected_db = -(-0.1_f64).exp() / (b * e1_01);
+        let expected_dx = -(-0.1_f64).exp() / (x * e1_01);
+        assert!(
+            da.is_finite() && (da - expected_da).abs() < 1e-10 * expected_da,
+            "da = {da:.12e}, expected ≈ {expected_da:.12e}"
+        );
+        assert!(
+            db.is_finite() && (db - expected_db).abs() < 1e-10 * expected_db.abs(),
+            "db = {db:.12e}, expected ≈ {expected_db:.12e}"
+        );
+        assert!(
+            dx.is_finite() && (dx - expected_dx).abs() < 1e-10 * expected_dx.abs(),
+            "dx = {dx:.12e}, expected ≈ {expected_dx:.12e}"
         );
     }
 }
