@@ -2070,9 +2070,11 @@ fn recover_driver_from_cluster(
         .map(|j| (0..d).map(|i| q_mat[(i, j)]).collect())
         .collect();
 
-    // Use two deterministic orthogonal balanced combinations of `Q_B` columns first (falling back
-    // to random directions only if a deterministic direction is numerically degenerate `qe <= 0`
-    // after deflation), while remaining strictly fail-closed on non-Gaussianity or leakage.
+    // Use two deterministic sign-balanced combinations of `Q_B` columns first (`all +1` and
+    // alternating `+1/-1`, orthogonal for even `c` and linearly independent for `c >= 2`), falling
+    // back to random directions only if a deterministic direction becomes near-zero after
+    // deflation (`0 <= qe <= 1e-12`). Fail closed immediately on non-finite or clearly negative
+    // curvature (`qe < -1e-12`), non-Gaussianity, or leakage.
     let mut estimates: Vec<(Vec<f64>, f64)> = Vec::with_capacity(2);
     for probe in 0..4_usize {
         if estimates.len() >= 2 {
@@ -2112,9 +2114,14 @@ fn recover_driver_from_cluster(
             }
         }
         // Negative Hessian quadratic form q_e = -e^T H_1 e (precision along e).
+        // Fail closed on non-finite or clearly negative curvature; retry only near-zero
+        // post-deflation degeneracy.
         let h1_e = linalg::matvec(h1, d, d, &e);
         let qe = -simd::dot(&e, &h1_e);
-        if !qe.is_finite() || qe <= 1e-12 {
+        if !qe.is_finite() || qe < -1e-12 {
+            return None;
+        }
+        if qe <= 1e-12 {
             continue;
         }
         let inv_sqrt_qe = 1.0 / qe.sqrt();

@@ -405,6 +405,21 @@ impl Tensor {
         reduce_dims: &[DimId],
         site: SourceSpan,
     ) -> Result<Self, Outcome> {
+        self.reduce_with_opts(op, reduce_dims, site, false)
+    }
+
+    /// Reduces `self` along the named `reduce_dims`, optionally allowing exact `-inf`
+    /// propagation from `-inf` inputs during `emit` evaluation.
+    ///
+    /// # Errors
+    /// Returns [`Outcome::Fault`] if any dimension in `reduce_dims` is missing or the reduction is non-finite.
+    pub(crate) fn reduce_with_opts(
+        &self,
+        op: ReduceOp,
+        reduce_dims: &[DimId],
+        site: SourceSpan,
+        allow_log_zero: bool,
+    ) -> Result<Self, Outcome> {
         let mut out_dims = Vec::new();
         let mut out_shape = Vec::new();
         let mut keep_axes = Vec::new();
@@ -460,7 +475,7 @@ impl Tensor {
                 }
                 vals.push(self.data[src_flat].as_f64(site)?);
             }
-            let acc = reduce_slice(op, &vals, site)?;
+            let acc = reduce_slice_with_opts(op, &vals, site, allow_log_zero)?;
             out_data.push(Scalar::Real(acc));
         }
 
@@ -588,7 +603,12 @@ pub fn eval_contract(
     })
 }
 
-fn reduce_slice(op: ReduceOp, vals: &[f64], site: SourceSpan) -> Result<f64, Outcome> {
+fn reduce_slice_with_opts(
+    op: ReduceOp,
+    vals: &[f64],
+    site: SourceSpan,
+    allow_log_zero: bool,
+) -> Result<f64, Outcome> {
     if vals.is_empty() {
         return Err(Outcome::Fault {
             site,
@@ -608,7 +628,14 @@ fn reduce_slice(op: ReduceOp, vals: &[f64], site: SourceSpan) -> Result<f64, Out
         ReduceOp::Min => vals.iter().copied().fold(f64::INFINITY, f64::min),
         ReduceOp::LogSumExp => crate::math::log_sum_exp(vals),
     };
-    if !res.is_finite() {
+    let propagated_log_zero = allow_log_zero
+        && res == f64::NEG_INFINITY
+        && matches!(
+            op,
+            ReduceOp::Sum | ReduceOp::Min | ReduceOp::Max | ReduceOp::LogSumExp
+        )
+        && vals.contains(&f64::NEG_INFINITY);
+    if !res.is_finite() && !propagated_log_zero {
         return Err(Outcome::Fault {
             site,
             kind: if res.is_nan() {

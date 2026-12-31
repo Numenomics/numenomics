@@ -24,9 +24,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use numenomics_algo::nuts::{
     LowRankDiagMetric, MAX_DENSE_SPD_DIM, MetricAdaptation, NutsConfig, PooledChainState,
     PooledWarmupStats, SymplecticIntegrator, adjust_step_size_after_metric_update_until,
-    apply_chain_rescue, clamp_pooled_step_sizes_after_refresh, fit_fisher_diagonal_from_history,
-    healthy_geometric_mean_eps, init_pooled_chain_with_metric, metric_scale_ratio,
-    pooled_fisher_diag_with_incumbent, run_pooled_production_until,
+    apply_chain_rescue, check_omelyan_mn2_production_gate, clamp_pooled_step_sizes_after_refresh,
+    fit_fisher_diagonal_from_history, healthy_geometric_mean_eps, init_pooled_chain_with_metric,
+    metric_scale_ratio, pooled_fisher_diag_with_incumbent, run_pooled_production_until,
     run_pooled_warmup_window_stats_until,
 };
 use numenomics_core::oracle::{DensityEvaluator, EvalOutcome, GradEvaluator, OracleError};
@@ -40,7 +40,7 @@ use numenomics_kernels::v06_schedule::{
 use numenomics_kernels::v08_envelope::v06_cond_gauss_affordable;
 
 use crate::cascade::engine::basin_evidence::align_chains;
-use crate::cascade::engine::basin_explorers::{MAX_EXPLORED_DIM, explore_basins, rescue_plan};
+use crate::cascade::engine::basin_explorers::{explore_basins, rescue_plan};
 use crate::cascade::engine::child_funnels::{self, ChildFunnels};
 use crate::cascade::engine::cond_gaussian::CondGaussianTransport;
 #[doc(hidden)]
@@ -2529,7 +2529,10 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         clock,
         deadline,
     };
-    let scouted = if uncapped && d <= MAX_EXPLORED_DIM && !window.over(budget) {
+    let scouted = if uncapped
+        && super::CascadeConfig::basin_exploration_eligible(d)
+        && !window.over(budget)
+    {
         let guard = BudgetedTarget::new(&*target, budget, warm_stop, u64::MAX, warm_deadline);
         basins_to_weigh(basins, pruned_basins, |b| reaches_a_mode(&guard, b))
     } else {
@@ -4408,10 +4411,11 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
         }
         // Warmup-only kernel selection (`pudding@7693f8fb` `V010OmelyanSymplectic`):
         // on verified-smooth, dense-whitened `d >= 64` targets with zero Stage-1/2 roughness or
-        // divergences, promote Stage 3 + Production to 2-stage `OmelyanMn2`
-        // (`lambda_c = 0.1931833275037836`) and initialize Stage 3 via Algorithm-4 step search
-        // under `frozen_metric` so dual averaging starts directly at `OmelyanMn2`'s target step
-        // size without overshooting.
+        // divergences, promote Stage 3 to 2-stage `OmelyanMn2` (`lambda_c = 0.1931833275037836`)
+        // and rescale each chain's step size by `1.25x` via `shift_step_size_scale(1.25)` while
+        // preserving dual-averaging momentum so Stage 3 adapts smoothly to `OmelyanMn2`'s larger
+        // stability step without overshooting (reverting via `shift_step_size_scale(0.5)` to
+        // `Leapfrog` + WALNUTS if Stage 3 fails the production gate).
         if d >= 64
             && frozen_metric.has_dense()
             && !cfg.use_omelyan_mn2
@@ -4557,7 +4561,19 @@ pub(crate) fn run_adaptive_walnuts_mut<T: Target + Sync>(
     ) as usize;
     let mut prod_cfg = base_cfg.clone();
     if auto_mn2_tried {
-        if smooth_disable {
+        // Wire the shared Lean<->Rust production gate (`check_omelyan_mn2_production_gate`,
+        // `V010OmelyanSymplectic.lean`): `validate_nuts_config` checks config-level invariants,
+        // while here `adaptive_walnuts` supplies the empirical warmup-only `smooth_disable`
+        // verdict so any Stage-3 roughness/divergence reverts cleanly to `Leapfrog` + WALNUTS.
+        let mn2_production_admitted = check_omelyan_mn2_production_gate(
+            true,
+            true,
+            prod_cfg.max_delta_h.is_finite() && prod_cfg.max_delta_h > 0.0,
+            prod_max_tree_depth,
+            true,
+            smooth_disable,
+        );
+        if mn2_production_admitted {
             prod_cfg.integrator = SymplecticIntegrator::OmelyanMn2;
         } else {
             prod_cfg.integrator = SymplecticIntegrator::Leapfrog;

@@ -2,24 +2,24 @@
 //! auditable, zero `unsafe`, zero floating-point heuristics).
 
 use crate::cert::{
-    CertWitness, DenseGpWitness, DynamicBlockLinearTermWitness, DynamicBlockMarkovPrior,
-    DynamicBlockTermAccess, DynamicBlockWitness, FpStabilizeWitness, HmmEmissionArg,
-    HmmMarginalWitness, KERNEL_DENSE_GP_MARGINAL, KERNEL_DENSE_GP_MATHERON,
-    KERNEL_DYNAMIC_BLOCK_MARGINAL, KERNEL_DYNAMIC_BLOCK_RECONSTRUCT, KERNEL_LOGQUAD_COND_LINEAR,
-    KERNEL_LOGQUAD_COND_PREC, KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR,
-    KERNEL_LOGQUAD_MULTI_OBS_COND_PREC, KERNEL_LOGQUAD_MULTI_OBS_MARGINAL,
-    KERNEL_LOGQUAD_MV_COND_LINEAR, KERNEL_LOGQUAD_MV_COND_PREC, KERNEL_LOGQUAD_NC_COND_LINEAR,
-    KERNEL_LOGQUAD_NC_COND_PREC, KERNEL_LOGQUAD_NC_MV_COND_LINEAR, KERNEL_LOGQUAD_NC_MV_COND_PREC,
-    LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness, LogQuadMultiObsBlockDiagWitness,
-    LogQuadNonCenteredBlockDiagMvWitness, LogQuadNonCenteredBlockDiagWitness,
-    MultiObsFactorWitness, NonCenterWitness, ObsIndexSpec, RULE_DENSE_GP_MARGINAL,
-    RULE_DYNAMIC_BLOCK_MARGINAL, RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
-    RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG,
-    RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate, THEOREM_DENSE_GP_MARGINAL,
-    THEOREM_DYNAMIC_BLOCK_MARGINAL, THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL,
-    THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV,
-    THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG,
-    THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
+    CertWitness, ConjugateFamily, ConjugateObsAccess, DenseGpWitness,
+    DynamicBlockLinearTermWitness, DynamicBlockMarkovPrior, DynamicBlockTermAccess,
+    DynamicBlockWitness, FpStabilizeWitness, HmmEmissionArg, HmmMarginalWitness,
+    KERNEL_DENSE_GP_MARGINAL, KERNEL_DENSE_GP_MATHERON, KERNEL_DYNAMIC_BLOCK_MARGINAL,
+    KERNEL_DYNAMIC_BLOCK_RECONSTRUCT, KERNEL_LOGQUAD_COND_LINEAR, KERNEL_LOGQUAD_COND_PREC,
+    KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR, KERNEL_LOGQUAD_MULTI_OBS_COND_PREC,
+    KERNEL_LOGQUAD_MULTI_OBS_MARGINAL, KERNEL_LOGQUAD_MV_COND_LINEAR, KERNEL_LOGQUAD_MV_COND_PREC,
+    KERNEL_LOGQUAD_NC_COND_LINEAR, KERNEL_LOGQUAD_NC_COND_PREC, KERNEL_LOGQUAD_NC_MV_COND_LINEAR,
+    KERNEL_LOGQUAD_NC_MV_COND_PREC, LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness,
+    LogQuadMultiObsBlockDiagWitness, LogQuadNonCenteredBlockDiagMvWitness,
+    LogQuadNonCenteredBlockDiagWitness, MultiObsFactorWitness, NonCenterWitness,
+    NonGaussianConjugateWitness, ObsIndexSpec, RULE_DENSE_GP_MARGINAL, RULE_DYNAMIC_BLOCK_MARGINAL,
+    RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG, RULE_LOGQUAD_BLOCK_DIAG_MV,
+    RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG_MV,
+    RULE_NON_CENTER, RewriteCertificate, THEOREM_DENSE_GP_MARGINAL, THEOREM_DYNAMIC_BLOCK_MARGINAL,
+    THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG,
+    THEOREM_LOGQUAD_BLOCK_DIAG_MV, THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG,
+    THEOREM_LOGQUAD_NC_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
 };
 use crate::fp::{
     bitwise_eq_tainted_exprs, expr_kind_bits_eq, map_expr_children, map_factor_exprs, zip_children,
@@ -29,9 +29,9 @@ use crate::tono::{
     block_diag_precision_obligation, dense_gp_positivity_obligation, replay_tono_cert,
 };
 use numenomics_model::{
-    Atom, Constrained, Density, DimId, DimKind, DistFamily, DistModifier, Dtype, ExprId, ExprKind,
-    Factor, FactorKind, FactorRole, GpKernel, LinOp, Literal, MapOp, PotentialRole, Stage, Support,
-    VarId, VarKind,
+    Atom, Constrained, Density, DensityKernel, DimId, DimKind, DistFamily, DistModifier, Dtype,
+    ExprId, ExprKind, Factor, FactorId, FactorKind, FactorRole, GpKernel, LinOp, Literal, MapOp,
+    PotentialRole, Stage, Support, VarId, VarKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -118,6 +118,9 @@ pub enum CertError {
     /// Pass 4 dynamic Gaussian block witness failed `DynamicBlock.lean` soundness verification.
     #[error("invalid dynamic Gaussian block elimination: {0}")]
     InvalidDynamicBlock(String),
+    /// Pass 4 non-Gaussian conjugate witness failed `V010StructuralPasses.lean` verification.
+    #[error("invalid non-Gaussian conjugate elimination: {0}")]
+    InvalidConjugate(String),
 }
 
 /// Verifies `cert` against `(pre, post)` directly, rejecting any tampered or unsound rewrite.
@@ -278,6 +281,15 @@ pub fn verify_certificate(
                 });
             }
             verify_dynamic_block(pre, post, w)
+        }
+        CertWitness::NonGaussianConjugate(w) => {
+            if cert.rule_id != w.family.rule_id() || cert.theorem != w.expected_theorem() {
+                return Err(CertError::UnknownTheorem {
+                    rule: cert.rule_id.clone(),
+                    theorem: cert.theorem.clone(),
+                });
+            }
+            verify_non_gaussian_conjugate(pre, post, w)
         }
     }
 }
@@ -5107,6 +5119,22 @@ fn verify_dynamic_block(
                 "duplicate prior_factor_id in DynamicBlockWitness".into(),
             ));
         }
+        if let Some(mp) = &ev.markov_prior {
+            if let Some(init_fid) = mp.init_factor_id
+                && !elim_factor_set.insert(init_fid)
+            {
+                return Err(invalid(
+                    "duplicate init_factor_id in DynamicBlockWitness".into(),
+                ));
+            }
+            if let Some(flat_fid) = mp.flat_prior_factor_id
+                && !elim_factor_set.insert(flat_fid)
+            {
+                return Err(invalid(
+                    "duplicate flat_prior_factor_id in DynamicBlockWitness".into(),
+                ));
+            }
+        }
         let var = pre
             .state_vars
             .iter()
@@ -5164,15 +5192,23 @@ fn verify_dynamic_block(
         }
     }
 
-    // Check each prior factor: unmodified Latent Normal(x, prior_mean, prior_sd), with
-    // prior_sd strictly positive and free of ALL eliminated vars, and prior_mean either free of
-    // all eliminated vars (independent prior) or a certified first-order linear-Gaussian Markov
-    // prior on a `DimKind::Seq` plate (`x[t] ~ normal(select(t == 0, mu0, drift + phi * x[t - 1]), sd)`).
+    // Check each prior factor: either
+    // - unmodified Latent Normal(x, prior_mean, prior_sd) on var's plate (independent or Markov),
+    //   OR
+    // - unmodified Raw Potential on a `DimKind::Seq` plate encoding a first-order linear-Gaussian
+    //   Markov chain via `normal_lpdf` (`select(t == 0, normal_lpdf(...), normal_lpdf(...))`,
+    //   direct `normal_lpdf`, or split `init_factor_id` + `select(t > 0, normal_lpdf(...), 0.0)`).
     for ev in &w.eliminated_vars {
         let prior = find_factor(&pre.factors, ev.prior_factor_id).ok_or_else(|| {
             CertError::InvalidPriorFactor("dynamic block prior factor not found".into())
         })?;
         let expected_plates: Vec<DimId> = ev.plate_dim.into_iter().collect();
+        if expr_refs_any_var(pre, ev.prior_sd, &elim_var_ids) {
+            return Err(CertError::LeakedVariableReference(ev.var_id));
+        }
+        if !is_strictly_positive_dynamic(pre, ev.prior_sd, 0) {
+            return Err(CertError::UnprovedPositiveDefiniteness(ev.prior_sd));
+        }
         match &prior.kind {
             FactorKind::Dist {
                 family: DistFamily::Normal,
@@ -5187,34 +5223,76 @@ fn verify_dynamic_block(
                 && match ev.plate_dim {
                     None => is_direct_var_ref(pre, *value, ev.var_id),
                     Some(dim) => is_plate_gather(pre, *value, ev.var_id, dim),
-                } => {}
-            _ => {
-                return Err(CertError::InvalidPriorFactor(
-                    "dynamic block prior must be unmodified Latent Normal on var's plate".into(),
-                ));
-            }
-        }
-        if expr_refs_any_var(pre, ev.prior_sd, &elim_var_ids) {
-            return Err(CertError::LeakedVariableReference(ev.var_id));
-        }
-        if !is_strictly_positive_dynamic(pre, ev.prior_sd, 0) {
-            return Err(CertError::UnprovedPositiveDefiniteness(ev.prior_sd));
-        }
-        match &ev.markov_prior {
-            None => {
-                if expr_refs_any_var(pre, ev.prior_mean, &elim_var_ids) {
-                    return Err(CertError::LeakedVariableReference(ev.var_id));
+                } =>
+            {
+                match &ev.markov_prior {
+                    None => {
+                        if expr_refs_any_var(pre, ev.prior_mean, &elim_var_ids) {
+                            return Err(CertError::LeakedVariableReference(ev.var_id));
+                        }
+                        if ev.is_non_centered
+                            && (!is_const_real_val(pre, ev.prior_mean, 0.0)
+                                || !is_const_real_val(pre, ev.prior_sd, 1.0))
+                        {
+                            return Err(CertError::InvalidPriorFactor(
+                                "is_non_centered=true requires normal(0, 1) prior".into(),
+                            ));
+                        }
+                    }
+                    Some(mp) => {
+                        if ev.is_non_centered {
+                            return Err(CertError::InvalidPriorFactor(
+                                "markov_prior cannot have is_non_centered=true".into(),
+                            ));
+                        }
+                        if mp.init_sd.is_some()
+                            || mp.init_factor_id.is_some()
+                            || mp.flat_prior_factor_id.is_some()
+                        {
+                            return Err(CertError::InvalidPriorFactor(
+                                "Dist(Normal) markov_prior must not set init_sd, init_factor_id, or flat_prior_factor_id"
+                                    .into(),
+                            ));
+                        }
+                        let Some(time_dim) = ev.plate_dim else {
+                            return Err(CertError::InvalidPriorFactor(
+                                "markov_prior requires a 1D Seq plate_dim".into(),
+                            ));
+                        };
+                        if !pre
+                            .dims
+                            .iter()
+                            .any(|d| d.id == time_dim && d.kind == DimKind::Seq)
+                        {
+                            return Err(CertError::InvalidPriorFactor(
+                                "markov_prior plate_dim must have DimKind::Seq".into(),
+                            ));
+                        }
+                        verify_dynamic_markov_prior_mean(
+                            pre,
+                            post,
+                            ev,
+                            mp,
+                            time_dim,
+                            &elim_var_ids,
+                            &pruned_det_set,
+                        )?;
+                    }
                 }
-                if ev.is_non_centered
-                    && (!is_const_real_val(pre, ev.prior_mean, 0.0)
-                        || !is_const_real_val(pre, ev.prior_sd, 1.0))
-                {
+            }
+            FactorKind::Potential {
+                expr,
+                role: PotentialRole::Raw,
+                ..
+            } if prior.modifier.is_none()
+                && prior.plates == expected_plates
+                && *expr == ev.prior_mean =>
+            {
+                let Some(mp) = &ev.markov_prior else {
                     return Err(CertError::InvalidPriorFactor(
-                        "is_non_centered=true requires normal(0, 1) prior".into(),
+                        "Potential prior factor requires markov_prior witness".into(),
                     ));
-                }
-            }
-            Some(mp) => {
+                };
                 if ev.is_non_centered {
                     return Err(CertError::InvalidPriorFactor(
                         "markov_prior cannot have is_non_centered=true".into(),
@@ -5234,15 +5312,62 @@ fn verify_dynamic_block(
                         "markov_prior plate_dim must have DimKind::Seq".into(),
                     ));
                 }
-                verify_dynamic_markov_prior_mean(
+                if !dynamic_expr_is_scalar_in_plate(pre, ev.prior_sd, Some(time_dim), 0) {
+                    return Err(CertError::InvalidPriorFactor(
+                        "markov_prior prior_sd must be scalar in time_dim".into(),
+                    ));
+                }
+                if let Some(sd0) = mp.init_sd {
+                    if expr_refs_any_var(pre, sd0, &elim_var_ids) {
+                        return Err(CertError::LeakedVariableReference(ev.var_id));
+                    }
+                    if !is_strictly_positive_dynamic(pre, sd0, 0) {
+                        return Err(CertError::UnprovedPositiveDefiniteness(sd0));
+                    }
+                    if !dynamic_expr_is_scalar_in_plate(pre, sd0, Some(time_dim), 0) {
+                        return Err(CertError::InvalidPriorFactor(
+                            "markov_prior init_sd must be scalar in time_dim".into(),
+                        ));
+                    }
+                }
+                if let Some(flat_fid) = mp.flat_prior_factor_id {
+                    let flat_f = find_factor(&pre.factors, flat_fid).ok_or_else(|| {
+                        CertError::InvalidPriorFactor(
+                            "markov_prior flat_prior_factor_id not found".into(),
+                        )
+                    })?;
+                    let ok = flat_f.modifier.is_none()
+                        && matches!(
+                            &flat_f.kind,
+                            FactorKind::Potential {
+                                expr: fexpr,
+                                role: PotentialRole::FlatPrior { target },
+                                ..
+                            } if *target == ev.var_id && is_const_real_val(pre, *fexpr, 0.0)
+                        );
+                    if !ok {
+                        return Err(CertError::InvalidPriorFactor(
+                            "markov_prior flat_prior_factor_id must be a zero-valued FlatPrior for var_id"
+                                .into(),
+                        ));
+                    }
+                }
+                verify_dynamic_markov_potential_prior(
                     pre,
                     post,
                     ev,
                     mp,
+                    *expr,
                     time_dim,
                     &elim_var_ids,
                     &pruned_det_set,
                 )?;
+            }
+            _ => {
+                return Err(CertError::InvalidPriorFactor(
+                    "dynamic block prior must be unmodified Latent Normal or Markov normal_lpdf Potential on var's plate"
+                        .into(),
+                ));
             }
         }
     }
@@ -5613,7 +5738,7 @@ fn verify_dynamic_block(
     let mut expected_args = Vec::new();
     for ev in &w.eliminated_vars {
         if let Some(mp) = &ev.markov_prior {
-            collect_expr_vars(pre, mp.init_mean, &mut expected_scope);
+            collect_expr_vars(post, mp.init_mean, &mut expected_scope);
             expected_args.push(ExpectedDynamicCallArg::ExactExpr(mp.init_mean));
             if let Some(drift) = mp.step_drift {
                 collect_expr_vars(post, drift, &mut expected_scope);
@@ -5625,6 +5750,10 @@ fn verify_dynamic_block(
             }
             collect_expr_vars(pre, ev.prior_sd, &mut expected_scope);
             expected_args.push(ExpectedDynamicCallArg::ExactExpr(ev.prior_sd));
+            if let Some(sd0) = mp.init_sd {
+                collect_expr_vars(pre, sd0, &mut expected_scope);
+                expected_args.push(ExpectedDynamicCallArg::ExactExpr(sd0));
+            }
         } else {
             collect_expr_vars(pre, ev.prior_mean, &mut expected_scope);
             collect_expr_vars(pre, ev.prior_sd, &mut expected_scope);
@@ -6027,6 +6156,1273 @@ fn verify_dynamic_markov_prior_mean(
         }
     }
     Ok(())
+}
+
+fn extract_normal_lpdf_args(
+    d: &Density<Constrained>,
+    expr: ExprId,
+) -> Option<(ExprId, ExprId, ExprId)> {
+    let ExprKind::Call { kernel, args } = &d.exprs.get(expr)?.kind else {
+        return None;
+    };
+    if DensityKernel::from_name(&kernel.0) == Some(DensityKernel::NormalLpdf) && args.len() == 3 {
+        Some((args[0], args[1], args[2]))
+    } else {
+        None
+    }
+}
+
+fn is_dynamic_zero_index_gather(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    var_id: VarId,
+    time_dim: DimId,
+) -> bool {
+    let Some(ExprKind::Gather {
+        source,
+        dim,
+        axis: 0,
+        index,
+    }) = d.exprs.get(expr).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    *dim == time_dim
+        && is_direct_var_ref(d, *source, var_id)
+        && (is_dynamic_int_or_real_const(d, *index, 0)
+            || is_dynamic_plate_index(d, *index, time_dim))
+}
+
+fn verify_dynamic_leaves_match_expr(
+    post: &Density<Constrained>,
+    expected_leaves: &[(bool, ExprId)],
+    witness_expr: Option<ExprId>,
+    pruned_det_set: &BTreeSet<VarId>,
+    label: &str,
+) -> Result<(), CertError> {
+    let filtered: Vec<(bool, ExprId)> = expected_leaves
+        .iter()
+        .copied()
+        .filter(|&(_, e)| !is_const_real_val(post, e, 0.0))
+        .collect();
+    match witness_expr {
+        None => {
+            if !filtered.is_empty() {
+                return Err(CertError::InvalidPriorFactor(format!(
+                    "{label}: residual has non-zero leaves but witness expr is None"
+                )));
+            }
+        }
+        Some(w_expr) => {
+            let mut w_leaves = Vec::new();
+            decompose_dynamic_additive_leaves(
+                post,
+                w_expr,
+                pruned_det_set,
+                false,
+                &mut w_leaves,
+                0,
+            );
+            let w_filtered: Vec<(bool, ExprId)> = w_leaves
+                .into_iter()
+                .filter(|&(_, e)| !is_const_real_val(post, e, 0.0))
+                .collect();
+            if w_filtered.len() != filtered.len() {
+                return Err(CertError::InvalidPriorFactor(format!(
+                    "{label}: witness leaf count mismatch"
+                )));
+            }
+            let mut used = vec![false; w_filtered.len()];
+            for &(lneg, lexpr) in &filtered {
+                let Some(pos) = w_filtered
+                    .iter()
+                    .enumerate()
+                    .position(|(i, &(eneg, eexpr))| {
+                        !used[i] && eneg == lneg && exprs_structurally_equal(post, lexpr, eexpr, 0)
+                    })
+                else {
+                    return Err(CertError::InvalidPriorFactor(format!(
+                        "{label}: witness expr does not match parsed leaves"
+                    )));
+                };
+                used[pos] = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_normal_lpdf_init_branch(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    ev: &crate::cert::DynamicBlockVarWitness,
+    mp: &DynamicBlockMarkovPrior,
+    branch_expr: ExprId,
+    time_dim: DimId,
+    elim_var_ids: &[VarId],
+    pruned_det_set: &BTreeSet<VarId>,
+) -> Result<(), CertError> {
+    let Some((lhs, rhs, sd)) = extract_normal_lpdf_args(pre, branch_expr) else {
+        return Err(CertError::InvalidPriorFactor(
+            "markov potential init branch must call normal_lpdf(x, mu, sd)".into(),
+        ));
+    };
+    let expected_sd0 = mp.init_sd.unwrap_or(ev.prior_sd);
+    if !exprs_structurally_equal(pre, sd, expected_sd0, 0) {
+        return Err(CertError::InvalidPriorFactor(
+            "markov potential init sd does not match witness".into(),
+        ));
+    }
+    let mut leaves = Vec::new();
+    decompose_dynamic_additive_leaves(pre, lhs, pruned_det_set, false, &mut leaves, 0);
+    decompose_dynamic_additive_leaves(pre, rhs, pruned_det_set, true, &mut leaves, 0);
+
+    let mut x_sign: Option<bool> = None;
+    let mut other_leaves = Vec::new();
+    for (neg, leaf) in leaves {
+        if !expr_refs_any_var(pre, leaf, elim_var_ids) {
+            other_leaves.push((neg, leaf));
+            continue;
+        }
+        if x_sign.is_some() {
+            return Err(CertError::InvalidPriorFactor(
+                "markov potential init branch must contain exactly one x[0] term".into(),
+            ));
+        }
+        let core = unwrap_pruned_det(pre, leaf, pruned_det_set, 0);
+        if !is_dynamic_zero_index_gather(pre, core, ev.var_id, time_dim) {
+            return Err(CertError::InvalidPriorFactor(
+                "markov potential init branch variable term must be x[0] or x[t]".into(),
+            ));
+        }
+        x_sign = Some(neg);
+    }
+    let Some(neg_x) = x_sign else {
+        return Err(CertError::InvalidPriorFactor(
+            "markov potential init branch missing x[0] term".into(),
+        ));
+    };
+    let init_mean_leaves: Vec<(bool, ExprId)> = other_leaves
+        .into_iter()
+        .map(|(neg, e)| (if neg_x { neg } else { !neg }, e))
+        .collect();
+    verify_dynamic_leaves_match_expr(
+        post,
+        &init_mean_leaves,
+        Some(mp.init_mean),
+        pruned_det_set,
+        "markov potential init_mean",
+    )
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn verify_normal_lpdf_step_branch(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    ev: &crate::cert::DynamicBlockVarWitness,
+    mp: &DynamicBlockMarkovPrior,
+    branch_expr: ExprId,
+    time_dim: DimId,
+    elim_var_ids: &[VarId],
+    pruned_det_set: &BTreeSet<VarId>,
+) -> Result<(), CertError> {
+    let Some((lhs, rhs, sd)) = extract_normal_lpdf_args(pre, branch_expr) else {
+        return Err(CertError::InvalidPriorFactor(
+            "markov potential step branch must call normal_lpdf(x, mu, sd)".into(),
+        ));
+    };
+    if !exprs_structurally_equal(pre, sd, ev.prior_sd, 0) {
+        return Err(CertError::InvalidPriorFactor(
+            "markov potential step sd does not match witness prior_sd".into(),
+        ));
+    }
+    let mut leaves = Vec::new();
+    decompose_dynamic_additive_leaves(pre, lhs, pruned_det_set, false, &mut leaves, 0);
+    decompose_dynamic_additive_leaves(pre, rhs, pruned_det_set, true, &mut leaves, 0);
+
+    let mut cur_sign: Option<bool> = None;
+    let mut lag_term: Option<(bool, ExprId)> = None;
+    let mut other_leaves = Vec::new();
+    for (neg, leaf) in leaves {
+        if !expr_refs_any_var(pre, leaf, elim_var_ids) {
+            other_leaves.push((neg, leaf));
+            continue;
+        }
+        let core = unwrap_pruned_det(pre, leaf, pruned_det_set, 0);
+        if is_plate_gather(pre, core, ev.var_id, time_dim) {
+            if cur_sign.is_some() {
+                return Err(CertError::InvalidPriorFactor(
+                    "markov potential step branch has duplicate x[t] term".into(),
+                ));
+            }
+            cur_sign = Some(neg);
+        } else {
+            if lag_term.is_some() {
+                return Err(CertError::InvalidPriorFactor(
+                    "markov potential step branch must have exactly one lag-1 term".into(),
+                ));
+            }
+            lag_term = Some((neg, core));
+        }
+    }
+    let Some(neg_cur) = cur_sign else {
+        return Err(CertError::InvalidPriorFactor(
+            "markov potential step branch missing x[t] term".into(),
+        ));
+    };
+    let Some((neg_lag_raw, lag_core)) = lag_term else {
+        return Err(CertError::InvalidPriorFactor(
+            "markov potential step branch missing x[t - 1] term".into(),
+        ));
+    };
+    let neg_lag_norm = if neg_cur { !neg_lag_raw } else { neg_lag_raw };
+    let expected_negate_coef = !neg_lag_norm;
+    if expected_negate_coef != mp.negate_coef {
+        return Err(CertError::InvalidPriorFactor(
+            "markov potential lag-1 sign does not match witness negate_coef".into(),
+        ));
+    }
+    let lag_ok = match mp.step_coef {
+        None => is_dynamic_lag_one_gather(pre, lag_core, ev.var_id, time_dim),
+        Some(expected_coef) => {
+            if let Some(ExprKind::Map {
+                op: MapOp::Mul,
+                args: margs,
+            }) = pre.exprs.get(lag_core).map(|n| &n.kind)
+                && margs.len() == 2
+            {
+                (exprs_structurally_equal(pre, margs[0], expected_coef, 0)
+                    && is_dynamic_lag_one_gather(pre, margs[1], ev.var_id, time_dim))
+                    || (exprs_structurally_equal(pre, margs[1], expected_coef, 0)
+                        && is_dynamic_lag_one_gather(pre, margs[0], ev.var_id, time_dim))
+            } else {
+                false
+            }
+        }
+    };
+    if !lag_ok {
+        return Err(CertError::InvalidPriorFactor(
+            "markov potential step term must be (±coef *) x[t - 1]".into(),
+        ));
+    }
+    let drift_leaves: Vec<(bool, ExprId)> = other_leaves
+        .into_iter()
+        .map(|(neg, e)| {
+            let norm = if neg_cur { !neg } else { neg };
+            (!norm, e)
+        })
+        .collect();
+    verify_dynamic_leaves_match_expr(
+        post,
+        &drift_leaves,
+        mp.step_drift,
+        pruned_det_set,
+        "markov potential step_drift",
+    )
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn verify_dynamic_markov_potential_prior(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    ev: &crate::cert::DynamicBlockVarWitness,
+    mp: &DynamicBlockMarkovPrior,
+    pot_expr: ExprId,
+    time_dim: DimId,
+    elim_var_ids: &[VarId],
+    pruned_det_set: &BTreeSet<VarId>,
+) -> Result<(), CertError> {
+    if post.exprs.get(mp.init_mean).is_none() {
+        return Err(CertError::InvalidPriorFactor(
+            "markov_prior init_mean not found in post.exprs".into(),
+        ));
+    }
+    if expr_refs_any_var(post, mp.init_mean, elim_var_ids) {
+        return Err(CertError::LeakedVariableReference(ev.var_id));
+    }
+    if !dynamic_expr_is_scalar_in_plate(post, mp.init_mean, Some(time_dim), 0) {
+        return Err(CertError::InvalidPriorFactor(
+            "markov_prior init_mean must be scalar in time_dim".into(),
+        ));
+    }
+    if let Some(coef) = mp.step_coef {
+        if expr_refs_any_var(pre, coef, elim_var_ids) {
+            return Err(CertError::LeakedVariableReference(ev.var_id));
+        }
+        if !dynamic_expr_is_scalar_in_plate(pre, coef, Some(time_dim), 0) {
+            return Err(CertError::InvalidPriorFactor(
+                "markov_prior step_coef must be scalar in time_dim".into(),
+            ));
+        }
+    }
+    if let Some(drift) = mp.step_drift {
+        if post.exprs.get(drift).is_none() {
+            return Err(CertError::InvalidPriorFactor(
+                "markov_prior step_drift not found in post.exprs".into(),
+            ));
+        }
+        if expr_refs_any_var(post, drift, elim_var_ids) {
+            return Err(CertError::LeakedVariableReference(ev.var_id));
+        }
+        if !dynamic_expr_is_scalar_in_plate(post, drift, Some(time_dim), 0) {
+            return Err(CertError::InvalidPriorFactor(
+                "markov_prior step_drift must be scalar in time_dim".into(),
+            ));
+        }
+    }
+
+    // Case A: Split two-factor form (unplated `t == 0` factor + plated `select(t == 0, 0.0, normal_lpdf(...))`).
+    if let Some(init_fid) = mp.init_factor_id {
+        let init_factor = find_factor(&pre.factors, init_fid).ok_or_else(|| {
+            CertError::InvalidPriorFactor("markov_prior init_factor_id not found".into())
+        })?;
+        if !init_factor.plates.is_empty() || init_factor.modifier.is_some() {
+            return Err(CertError::InvalidPriorFactor(
+                "markov_prior init_factor must be unplated and unmodified".into(),
+            ));
+        }
+        let expected_sd0 = mp.init_sd.unwrap_or(ev.prior_sd);
+        match &init_factor.kind {
+            FactorKind::Dist {
+                family: DistFamily::Normal,
+                value,
+                args,
+                role: FactorRole::Latent,
+            } if args.len() == 2
+                && is_dynamic_zero_index_gather(pre, *value, ev.var_id, time_dim)
+                && exprs_structurally_equal(post, args[0], mp.init_mean, 0)
+                && exprs_structurally_equal(pre, args[1], expected_sd0, 0) => {}
+            FactorKind::Potential {
+                expr: init_expr,
+                role: PotentialRole::Raw,
+                ..
+            } => {
+                verify_normal_lpdf_init_branch(
+                    pre,
+                    post,
+                    ev,
+                    mp,
+                    *init_expr,
+                    time_dim,
+                    elim_var_ids,
+                    pruned_det_set,
+                )?;
+            }
+            _ => {
+                return Err(CertError::InvalidPriorFactor(
+                    "markov_prior init_factor must be Latent Normal(x[0], ...) or normal_lpdf Potential"
+                        .into(),
+                ));
+            }
+        }
+        let Some(ExprKind::Map {
+            op: MapOp::Select,
+            args,
+        }) = pre.exprs.get(pot_expr).map(|n| &n.kind)
+        else {
+            return Err(CertError::InvalidPriorFactor(
+                "split markov potential must be select(t == 0 / t > 0, 0.0, normal_lpdf(...))"
+                    .into(),
+            ));
+        };
+        if args.len() != 3 {
+            return Err(CertError::InvalidPriorFactor(
+                "markov potential select must have 3 arguments".into(),
+            ));
+        }
+        let (zero_branch, step_branch) = if is_dynamic_time_eq_zero(pre, args[0], time_dim) {
+            (args[1], args[2])
+        } else if is_dynamic_time_gt_zero(pre, args[0], time_dim) {
+            (args[2], args[1])
+        } else {
+            return Err(CertError::InvalidPriorFactor(
+                "markov potential select condition must test t == 0 or t > 0".into(),
+            ));
+        };
+        if !is_const_real_val(pre, zero_branch, 0.0) {
+            return Err(CertError::InvalidPriorFactor(
+                "split markov potential t == 0 branch must be 0.0".into(),
+            ));
+        }
+        return verify_normal_lpdf_step_branch(
+            pre,
+            post,
+            ev,
+            mp,
+            step_branch,
+            time_dim,
+            elim_var_ids,
+            pruned_det_set,
+        );
+    }
+
+    // Case B: Single plated `select(t == 0 / t > 0, normal_lpdf(...), normal_lpdf(...))`.
+    if let Some(ExprKind::Map {
+        op: MapOp::Select,
+        args,
+    }) = pre.exprs.get(pot_expr).map(|n| &n.kind)
+    {
+        if args.len() != 3 {
+            return Err(CertError::InvalidPriorFactor(
+                "markov potential select must have 3 arguments".into(),
+            ));
+        }
+        let (init_branch, step_branch) = if is_dynamic_time_eq_zero(pre, args[0], time_dim) {
+            (args[1], args[2])
+        } else if is_dynamic_time_gt_zero(pre, args[0], time_dim) {
+            (args[2], args[1])
+        } else {
+            return Err(CertError::InvalidPriorFactor(
+                "markov potential select condition must test t == 0 or t > 0".into(),
+            ));
+        };
+        verify_normal_lpdf_init_branch(
+            pre,
+            post,
+            ev,
+            mp,
+            init_branch,
+            time_dim,
+            elim_var_ids,
+            pruned_det_set,
+        )?;
+        return verify_normal_lpdf_step_branch(
+            pre,
+            post,
+            ev,
+            mp,
+            step_branch,
+            time_dim,
+            elim_var_ids,
+            pruned_det_set,
+        );
+    }
+
+    // Case C: Direct plated `normal_lpdf(x[t], select(t == 0, init_mean, step_mean), sd)`.
+    if let Some((lhs, rhs, sd)) = extract_normal_lpdf_args(pre, pot_expr) {
+        if mp.init_sd.is_some() {
+            return Err(CertError::InvalidPriorFactor(
+                "direct normal_lpdf markov potential must not set init_sd".into(),
+            ));
+        }
+        if !is_plate_gather(pre, lhs, ev.var_id, time_dim)
+            || !exprs_structurally_equal(pre, sd, ev.prior_sd, 0)
+        {
+            return Err(CertError::InvalidPriorFactor(
+                "direct normal_lpdf markov potential must have form normal_lpdf(x[t], select(...), prior_sd)"
+                    .into(),
+            ));
+        }
+        let mut fake_ev = ev.clone();
+        fake_ev.prior_mean = rhs;
+        return verify_dynamic_markov_prior_mean(
+            pre,
+            post,
+            &fake_ev,
+            mp,
+            time_dim,
+            elim_var_ids,
+            pruned_det_set,
+        );
+    }
+
+    Err(CertError::InvalidPriorFactor(
+        "markov potential must be select(t == 0, normal_lpdf(...), normal_lpdf(...)) or normal_lpdf(x[t], select(...), sd)"
+            .into(),
+    ))
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_non_gaussian_conjugate(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    w: &NonGaussianConjugateWitness,
+) -> Result<(), CertError> {
+    let invalid = |msg: String| CertError::InvalidConjugate(msg);
+    if pre.dims != post.dims
+        || pre.data_vars != post.data_vars
+        || pre.deterministic_vars != post.deterministic_vars
+    {
+        return Err(invalid(
+            "non-Gaussian conjugate rewrite must preserve dims, data_vars, and deterministic_vars"
+                .into(),
+        ));
+    }
+    if pre.exprs.len() > post.exprs.len()
+        || !(0..pre.exprs.len()).all(|i| {
+            #[allow(clippy::cast_possible_truncation)]
+            let eid = ExprId(i as u32);
+            pre.exprs.get(eid) == post.exprs.get(eid)
+        })
+    {
+        return Err(invalid("post.exprs must extend pre.exprs verbatim".into()));
+    }
+    if w.obs_factors.is_empty() {
+        return Err(invalid(
+            "non-Gaussian conjugate witness requires at least one observation factor".into(),
+        ));
+    }
+
+    // 1. Validate eliminated latent variable shape and exact natural support.
+    let var = pre
+        .state_vars
+        .iter()
+        .find(|v| v.id == w.eliminated_var)
+        .ok_or_else(|| {
+            CertError::InvalidEliminatedVar(w.eliminated_var, "not found in pre.state_vars".into())
+        })?;
+    if var.ty.dtype != Dtype::Real {
+        return Err(CertError::InvalidEliminatedVar(
+            w.eliminated_var,
+            "conjugate latent variable must have Dtype::Real".into(),
+        ));
+    }
+    if let Some(pdim) = w.plate_dim
+        && !pre.dims.iter().any(|d| d.id == pdim)
+    {
+        return Err(invalid("plate_dim not found in pre.dims".into()));
+    }
+    match w.family {
+        ConjugateFamily::BetaBinomial => {
+            if w.event_dim.is_some() {
+                return Err(invalid("BetaBinomial must have event_dim = None".into()));
+            }
+            let expected_dims: Vec<DimId> = w.plate_dim.into_iter().collect();
+            if var.ty.dims != expected_dims {
+                return Err(CertError::InvalidEliminatedVar(
+                    w.eliminated_var,
+                    "Beta latent dims do not match plate_dim".into(),
+                ));
+            }
+            let valid_unit = matches!(
+                var.ty.support,
+                Support::Interval(lo, hi)
+                    if is_const_real_val(pre, lo, 0.0) && is_const_real_val(pre, hi, 1.0)
+            );
+            if !valid_unit {
+                return Err(CertError::InvalidEliminatedVar(
+                    w.eliminated_var,
+                    "Beta latent must have exact natural support Interval(0, 1)".into(),
+                ));
+            }
+        }
+        ConjugateFamily::GammaPoisson => {
+            if w.event_dim.is_some() {
+                return Err(invalid("GammaPoisson must have event_dim = None".into()));
+            }
+            let expected_dims: Vec<DimId> = w.plate_dim.into_iter().collect();
+            if var.ty.dims != expected_dims {
+                return Err(CertError::InvalidEliminatedVar(
+                    w.eliminated_var,
+                    "Gamma latent dims do not match plate_dim".into(),
+                ));
+            }
+            let valid_pos =
+                matches!(var.ty.support, Support::Lower(lo) if is_const_real_val(pre, lo, 0.0));
+            if !valid_pos {
+                return Err(CertError::InvalidEliminatedVar(
+                    w.eliminated_var,
+                    "Gamma latent must have exact natural support Lower(0)".into(),
+                ));
+            }
+        }
+        ConjugateFamily::DirichletMultinomial => {
+            let Some(k_dim) = w.event_dim else {
+                return Err(invalid(
+                    "DirichletMultinomial requires event_dim = Some(K)".into(),
+                ));
+            };
+            if !pre
+                .dims
+                .iter()
+                .any(|d| d.id == k_dim && !matches!(d.size, numenomics_model::Size::Static(0)))
+            {
+                return Err(invalid(
+                    "DirichletMultinomial event_dim missing or zero-sized".into(),
+                ));
+            }
+            let mut expected_dims: Vec<DimId> = w.plate_dim.into_iter().collect();
+            expected_dims.push(k_dim);
+            if var.ty.dims != expected_dims {
+                return Err(CertError::InvalidEliminatedVar(
+                    w.eliminated_var,
+                    "Dirichlet latent dims do not match [plate_dim..., event_dim]".into(),
+                ));
+            }
+            if var.ty.support != Support::Simplex(k_dim) {
+                return Err(CertError::InvalidEliminatedVar(
+                    w.eliminated_var,
+                    "Dirichlet latent must have exact natural support Simplex(K)".into(),
+                ));
+            }
+        }
+    }
+
+    // 2. Verify no support bounds or deterministic initializers leak `eliminated_var`.
+    if support_bounds_ref_var(pre, w.eliminated_var) {
+        return Err(CertError::LeakedVariableReference(w.eliminated_var));
+    }
+    for dv in &pre.deterministic_vars {
+        if let Some(init) = dv.init
+            && expr_refs_var(pre, init, w.eliminated_var)
+        {
+            return Err(CertError::LeakedVariableReference(w.eliminated_var));
+        }
+    }
+
+    // 3. Validate conjugate prior factor and strict positivity of hyperparameters.
+    let prior = find_factor(&pre.factors, w.prior_factor_id)
+        .ok_or_else(|| CertError::InvalidPriorFactor("conjugate prior factor not found".into()))?;
+    let expected_prior_plates: Vec<DimId> = w.plate_dim.into_iter().collect();
+    if prior.modifier.is_some() || prior.plates != expected_prior_plates {
+        return Err(CertError::InvalidPriorFactor(
+            "conjugate prior must be unmodified and match plate_dim".into(),
+        ));
+    }
+    let matches_latent_access = |expr: ExprId| match w.plate_dim {
+        None => is_direct_var_ref(pre, expr, w.eliminated_var),
+        Some(pdim) => is_plate_gather(pre, expr, w.eliminated_var, pdim),
+    };
+    match (w.family, &prior.kind) {
+        (
+            ConjugateFamily::BetaBinomial,
+            FactorKind::Dist {
+                family: DistFamily::Beta,
+                value,
+                args,
+                role: FactorRole::Latent,
+            },
+        ) if args.len() == 2
+            && matches_latent_access(*value)
+            && args[0] == w.prior_param1
+            && w.prior_param2 == Some(args[1]) => {}
+        (
+            ConjugateFamily::GammaPoisson,
+            FactorKind::Dist {
+                family: DistFamily::Gamma,
+                value,
+                args,
+                role: FactorRole::Latent,
+            },
+        ) if args.len() == 2
+            && matches_latent_access(*value)
+            && args[0] == w.prior_param1
+            && w.prior_param2 == Some(args[1]) => {}
+        (
+            ConjugateFamily::DirichletMultinomial,
+            FactorKind::Dist {
+                family: DistFamily::Dirichlet,
+                value,
+                args,
+                role: FactorRole::Latent,
+            },
+        ) if args.len() == 1
+            && matches_latent_access(*value)
+            && args[0] == w.prior_param1
+            && w.prior_param2.is_none() => {}
+        _ => {
+            return Err(CertError::InvalidPriorFactor(
+                "prior factor does not match conjugate family and witness params".into(),
+            ));
+        }
+    }
+    if expr_refs_var(pre, w.prior_param1, w.eliminated_var) {
+        return Err(CertError::LeakedVariableReference(w.eliminated_var));
+    }
+    if !is_strictly_positive_conjugate(pre, w.prior_param1, 0) {
+        return Err(CertError::UnprovedPositiveDefiniteness(w.prior_param1));
+    }
+    if !dynamic_expr_plate_indices_subset(pre, w.prior_param1, w.plate_dim, 0) {
+        return Err(CertError::InvalidPriorFactor(
+            "conjugate prior_param1 references foreign plate index".into(),
+        ));
+    }
+    if let Some(p2) = w.prior_param2 {
+        if expr_refs_var(pre, p2, w.eliminated_var) {
+            return Err(CertError::LeakedVariableReference(w.eliminated_var));
+        }
+        if !is_strictly_positive_conjugate(pre, p2, 0) {
+            return Err(CertError::UnprovedPositiveDefiniteness(p2));
+        }
+        if !dynamic_expr_plate_indices_subset(pre, p2, w.plate_dim, 0) {
+            return Err(CertError::InvalidPriorFactor(
+                "conjugate prior_param2 references foreign plate index".into(),
+            ));
+        }
+    }
+
+    // 4. Validate every absorbed conjugate observation factor.
+    let mut elim_factor_set: BTreeSet<FactorId> = BTreeSet::new();
+    elim_factor_set.insert(w.prior_factor_id);
+
+    for obs in &w.obs_factors {
+        if !elim_factor_set.insert(obs.factor_id) {
+            return Err(invalid(
+                "duplicate or colliding obs factor_id in NonGaussianConjugateWitness".into(),
+            ));
+        }
+        let factor = find_factor(&pre.factors, obs.factor_id).ok_or_else(|| {
+            CertError::InvalidObsFactor("conjugate observation factor not found".into())
+        })?;
+        if factor.modifier.is_some() {
+            return Err(CertError::InvalidObsFactor(
+                "conjugate observation factor must be unmodified".into(),
+            ));
+        }
+        let obs_plate: Option<DimId> = match obs.access {
+            ConjugateObsAccess::Shared { obs_dim } => {
+                if w.plate_dim.is_some() {
+                    return Err(CertError::InvalidObsFactor(
+                        "Shared access requires unplated conjugate latent".into(),
+                    ));
+                }
+                if let Some(od) = obs_dim
+                    && !pre.dims.iter().any(|d| d.id == od)
+                {
+                    return Err(CertError::InvalidObsFactor(
+                        "obs_dim not found in pre.dims".into(),
+                    ));
+                }
+                obs_dim
+            }
+            ConjugateObsAccess::DirectPlate => {
+                let Some(pdim) = w.plate_dim else {
+                    return Err(CertError::InvalidObsFactor(
+                        "DirectPlate access requires plated conjugate latent".into(),
+                    ));
+                };
+                Some(pdim)
+            }
+            ConjugateObsAccess::IndexedMap {
+                obs_dim,
+                index_map_var,
+            } => {
+                let Some(pdim) = w.plate_dim else {
+                    return Err(CertError::InvalidObsFactor(
+                        "IndexedMap access requires plated conjugate latent".into(),
+                    ));
+                };
+                if !pre.data_vars.iter().any(|v| {
+                    v.id == index_map_var
+                        && v.ty.dtype == Dtype::Index(pdim)
+                        && v.ty.dims.as_slice() == [obs_dim]
+                        && matches!(v.ty.stage, Stage::Static | Stage::Data)
+                }) {
+                    return Err(CertError::InvalidObsFactor(
+                        "conjugate IndexedMap requires validated Stage::Data Index(plate_dim)[obs_dim]"
+                            .into(),
+                    ));
+                }
+                Some(obs_dim)
+            }
+        };
+        let expected_obs_plates: Vec<DimId> = obs_plate.into_iter().collect();
+        if factor.plates != expected_obs_plates {
+            return Err(CertError::InvalidObsFactor(
+                "conjugate observation factor plates do not match access".into(),
+            ));
+        }
+
+        let mut expected_obs_dims = expected_obs_plates.clone();
+        if let Some(k_dim) = w.event_dim {
+            expected_obs_dims.push(k_dim);
+        }
+        if !pre.data_vars.iter().any(|v| {
+            v.id == obs.obs_var
+                && matches!(v.ty.dtype, Dtype::Int | Dtype::Real)
+                && v.ty.dims == expected_obs_dims
+                && matches!(v.ty.stage, Stage::Static | Stage::Data)
+        }) {
+            return Err(CertError::InvalidObsFactor(
+                "conjugate obs_var must be Stage::Data count array matching observation dims"
+                    .into(),
+            ));
+        }
+
+        let matches_obs_value = |expr: ExprId| match obs_plate {
+            None => is_direct_var_ref(pre, expr, obs.obs_var),
+            Some(od) => is_plate_gather(pre, expr, obs.obs_var, od),
+        };
+        let matches_latent_obs = |expr: ExprId| match obs.access {
+            ConjugateObsAccess::Shared { .. } => is_direct_var_ref(pre, expr, w.eliminated_var),
+            ConjugateObsAccess::DirectPlate => w
+                .plate_dim
+                .is_some_and(|pdim| is_plate_gather(pre, expr, w.eliminated_var, pdim)),
+            ConjugateObsAccess::IndexedMap {
+                obs_dim,
+                index_map_var,
+            } => w.plate_dim.is_some_and(|pdim| {
+                matches_indexed_ref(
+                    pre,
+                    expr,
+                    w.eliminated_var,
+                    pdim,
+                    &ObsIndexSpec::IndexedMap {
+                        obs_dim,
+                        index_map_var,
+                    },
+                )
+            }),
+        };
+
+        match (w.family, &factor.kind) {
+            (
+                ConjugateFamily::BetaBinomial,
+                FactorKind::Dist {
+                    family: DistFamily::Binomial,
+                    value,
+                    args,
+                    role: FactorRole::Observed,
+                },
+            ) if args.len() == 2 && matches_obs_value(*value) => {
+                let Some(n_expr) = obs.aux_expr else {
+                    return Err(CertError::InvalidObsFactor(
+                        "BetaBinomial observation requires aux_expr = Some(n)".into(),
+                    ));
+                };
+                if args[0] != n_expr || !matches_latent_obs(args[1]) {
+                    return Err(CertError::InvalidObsFactor(
+                        "BetaBinomial observation must be binomial(n, p)".into(),
+                    ));
+                }
+                if !is_strictly_data_expr_in_plate(pre, n_expr, obs_plate) {
+                    return Err(CertError::InvalidObsFactor(
+                        "BetaBinomial trial count n must be Stage::Data/Static scalar in obs plate"
+                            .into(),
+                    ));
+                }
+            }
+            (
+                ConjugateFamily::GammaPoisson,
+                FactorKind::Dist {
+                    family: DistFamily::Poisson,
+                    value,
+                    args,
+                    role: FactorRole::Observed,
+                },
+            ) if args.len() == 1 && matches_obs_value(*value) => {
+                let rate_expr = args[0];
+                match obs.aux_expr {
+                    None => {
+                        if !matches_latent_obs(rate_expr) {
+                            return Err(CertError::InvalidObsFactor(
+                                "GammaPoisson observation without exposure must be poisson(lam)"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    Some(exp_expr) => {
+                        let mul_ok = matches!(
+                            pre.exprs.get(rate_expr).map(|n| &n.kind),
+                            Some(ExprKind::Map {
+                                op: MapOp::Mul,
+                                args: margs,
+                            }) if margs.len() == 2
+                                && ((margs[0] == exp_expr && matches_latent_obs(margs[1]))
+                                    || (margs[1] == exp_expr && matches_latent_obs(margs[0])))
+                        );
+                        if !mul_ok {
+                            return Err(CertError::InvalidObsFactor(
+                                "GammaPoisson observation with exposure must be poisson(e * lam)"
+                                    .into(),
+                            ));
+                        }
+                        if !is_strictly_data_expr_in_plate(pre, exp_expr, obs_plate)
+                            || expr_is_negative_const(pre, exp_expr)
+                        {
+                            return Err(CertError::InvalidObsFactor(
+                                "GammaPoisson exposure must be non-negative Stage::Data/Static scalar"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            (
+                ConjugateFamily::DirichletMultinomial,
+                FactorKind::Dist {
+                    family: DistFamily::Multinomial,
+                    value,
+                    args,
+                    role: FactorRole::Observed,
+                },
+            ) if args.len() == 1
+                && obs.aux_expr.is_none()
+                && matches_obs_value(*value)
+                && matches_latent_obs(args[0]) => {}
+            _ => {
+                return Err(CertError::InvalidObsFactor(
+                    "observation factor does not match conjugate family and witness".into(),
+                ));
+            }
+        }
+    }
+
+    // 5. Verify no other factor in `pre.factors` references `eliminated_var`.
+    for factor in &pre.factors {
+        if !elim_factor_set.contains(&factor.id) && factor_refs_var(pre, factor, w.eliminated_var) {
+            return Err(CertError::LeakedVariableReference(w.eliminated_var));
+        }
+    }
+
+    // 6. Verify `post.state_vars` and `post.factors` + marginal & reconstruct calls.
+    let expected_post_state: Vec<_> = pre
+        .state_vars
+        .iter()
+        .filter(|v| v.id != w.eliminated_var)
+        .cloned()
+        .collect();
+    if post.state_vars != expected_post_state {
+        return Err(CertError::SurvivingStateMismatch);
+    }
+
+    ensure_fresh_factor_id(pre, w.marginal_factor_id, "marginal_factor_id")?;
+    let surviving_pre: Vec<_> = pre
+        .factors
+        .iter()
+        .filter(|f| !elim_factor_set.contains(&f.id))
+        .collect();
+    if post.factors.len() != surviving_pre.len() + 1 {
+        return Err(CertError::InvalidPostFactors(
+            "post.factors count mismatch for non-Gaussian conjugate elimination".into(),
+        ));
+    }
+    for f in surviving_pre {
+        if !post.factors.iter().any(|pf| pf == f) {
+            return Err(CertError::InvalidPostFactors(format!(
+                "surviving factor {:?} missing or altered in post",
+                f.id
+            )));
+        }
+    }
+    let marginal = find_factor(&post.factors, w.marginal_factor_id).ok_or_else(|| {
+        CertError::InvalidPostFactors("marginal_factor_id not found in post.factors".into())
+    })?;
+
+    let mut expected_scope = Vec::new();
+    let mut expected_args = Vec::new();
+    collect_expr_vars(pre, w.prior_param1, &mut expected_scope);
+    expected_args.push(ExpectedDynamicCallArg::ExactExpr(w.prior_param1));
+    if let Some(p2) = w.prior_param2 {
+        collect_expr_vars(pre, p2, &mut expected_scope);
+        expected_args.push(ExpectedDynamicCallArg::ExactExpr(p2));
+    }
+    for obs in &w.obs_factors {
+        expected_args.push(ExpectedDynamicCallArg::ObsVarRef(obs.obs_var));
+        if let Some(aux) = obs.aux_expr {
+            collect_expr_vars(pre, aux, &mut expected_scope);
+            expected_args.push(ExpectedDynamicCallArg::ExactExpr(aux));
+        }
+        if let ConjugateObsAccess::IndexedMap { index_map_var, .. } = obs.access {
+            expected_args.push(ExpectedDynamicCallArg::ObsVarRef(index_map_var));
+        }
+    }
+    expected_scope.retain(|&vid| vid != w.eliminated_var);
+    let marg_expr = extract_raw_marginal_potential(marginal, expected_scope, "conjugate")?;
+
+    let check_call = |expr_id: ExprId, expected_kernel: &str| {
+        post.exprs.get(expr_id).is_some_and(|node| {
+            let ExprKind::Call { kernel, args } = &node.kind else {
+                return false;
+            };
+            if kernel.0 != expected_kernel || args.len() != expected_args.len() {
+                return false;
+            }
+            args.iter()
+                .zip(&expected_args)
+                .all(|(&arg, exp)| match *exp {
+                    ExpectedDynamicCallArg::ExactExpr(eid) => arg == eid,
+                    ExpectedDynamicCallArg::ObsVarRef(vid) => is_direct_var_ref(post, arg, vid),
+                })
+        })
+    };
+    if !check_call(marg_expr, w.family.marginal_kernel()) {
+        return Err(CertError::InvalidPostFactors(format!(
+            "marginal potential must call `{}` with canonical witness args",
+            w.family.marginal_kernel()
+        )));
+    }
+    if !check_call(w.reconstruct_expr, w.family.reconstruct_kernel()) {
+        return Err(CertError::InvalidPostFactors(format!(
+            "reconstruct_expr must call `{}` with canonical witness args",
+            w.family.reconstruct_kernel()
+        )));
+    }
+    if factor_refs_var(post, marginal, w.eliminated_var)
+        || expr_refs_var(post, w.reconstruct_expr, w.eliminated_var)
+    {
+        return Err(CertError::LeakedVariableReference(w.eliminated_var));
+    }
+    Ok(())
+}
+
+fn expr_const_f64_cert(d: &Density<Constrained>, expr: ExprId) -> Option<f64> {
+    match d.exprs.get(expr).map(|n| &n.kind)? {
+        ExprKind::Atom {
+            atom:
+                Atom::Const(Literal::Real(v))
+                | Atom::Fill {
+                    value: Literal::Real(v),
+                },
+            ..
+        } if v.is_finite() => Some(*v),
+        #[allow(clippy::cast_precision_loss)]
+        ExprKind::Atom {
+            atom:
+                Atom::Const(Literal::Int(v))
+                | Atom::Fill {
+                    value: Literal::Int(v),
+                },
+            ..
+        } => Some(*v as f64),
+        ExprKind::Map {
+            op: MapOp::Neg,
+            args,
+        } if args.len() == 1 => expr_const_f64_cert(d, args[0]).map(|v| -v),
+        _ => None,
+    }
+}
+
+fn expr_is_negative_const(d: &Density<Constrained>, expr: ExprId) -> bool {
+    expr_const_f64_cert(d, expr).is_some_and(|v| v < 0.0)
+}
+
+fn expr_support_bounds_cert(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    depth: usize,
+) -> (Option<f64>, Option<f64>) {
+    if depth > 16 {
+        return (None, None);
+    }
+    if let Some(c) = expr_const_f64_cert(d, expr) {
+        return (Some(c), Some(c));
+    }
+    match d.exprs.get(expr).map(|n| &n.kind) {
+        Some(ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        }) => {
+            if let Some(v) = d
+                .state_vars
+                .iter()
+                .chain(&d.data_vars)
+                .find(|v| v.id == *vid)
+            {
+                return match v.ty.support {
+                    Support::Lower(lo) => (expr_const_f64_cert(d, lo), None),
+                    Support::Upper(hi) => (None, expr_const_f64_cert(d, hi)),
+                    Support::Interval(lo, hi) => {
+                        (expr_const_f64_cert(d, lo), expr_const_f64_cert(d, hi))
+                    }
+                    Support::Simplex(_) => (Some(0.0), Some(1.0)),
+                    _ => (None, None),
+                };
+            }
+            if let Some(init) = d
+                .deterministic_vars
+                .iter()
+                .find(|v| v.id == *vid)
+                .and_then(|v| v.init)
+            {
+                return expr_support_bounds_cert(d, init, depth + 1);
+            }
+            (None, None)
+        }
+        Some(ExprKind::Gather { source, .. }) => expr_support_bounds_cert(d, *source, depth + 1),
+        _ => (None, None),
+    }
+}
+
+/// Conservative algebraic strict-positivity checker for conjugate hyperparameters (`α > 0`, `β > 0`).
+///
+/// Extends `is_strictly_positive_dynamic` with bounded-interval difference rules such as
+/// `1.0 - m > 0` for `m: unit` (`Interval(0, 1)`), `Simplex` support, and `Fill`/`vec_like`.
+#[allow(clippy::too_many_lines)]
+fn is_strictly_positive_conjugate(d: &Density<Constrained>, expr: ExprId, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let Some(node) = d.exprs.get(expr) else {
+        return false;
+    };
+    match &node.kind {
+        ExprKind::Atom {
+            atom:
+                Atom::Const(Literal::Real(v))
+                | Atom::Fill {
+                    value: Literal::Real(v),
+                },
+            ..
+        } => *v > 0.0 && v.is_finite(),
+        ExprKind::Atom {
+            atom:
+                Atom::Const(Literal::Int(v))
+                | Atom::Fill {
+                    value: Literal::Int(v),
+                },
+            ..
+        } => *v > 0,
+        ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            ..
+        } => {
+            if let Some(v) = d
+                .state_vars
+                .iter()
+                .chain(&d.data_vars)
+                .find(|v| v.id == *vid)
+            {
+                return match v.ty.support {
+                    Support::Lower(lo) => expr_const_f64_cert(d, lo).is_some_and(|c| c >= 0.0),
+                    Support::Interval(lo, hi) => matches!(
+                        (expr_const_f64_cert(d, lo), expr_const_f64_cert(d, hi)),
+                        (Some(a), Some(b)) if a >= 0.0 && b > a
+                    ),
+                    Support::Simplex(_) => true,
+                    _ => false,
+                };
+            }
+            if let Some(init) = d
+                .deterministic_vars
+                .iter()
+                .find(|v| v.id == *vid)
+                .and_then(|v| v.init)
+            {
+                return is_strictly_positive_conjugate(d, init, depth + 1);
+            }
+            false
+        }
+        ExprKind::Gather { source, .. } => is_strictly_positive_conjugate(d, *source, depth + 1),
+        ExprKind::Map {
+            op: MapOp::Exp | MapOp::Softplus | MapOp::Log1pExp | MapOp::Sigmoid,
+            args,
+        } => args.len() == 1,
+        ExprKind::Map {
+            op: MapOp::Sqrt | MapOp::Inv | MapOp::Expand(_),
+            args,
+        } => args.len() == 1 && is_strictly_positive_conjugate(d, args[0], depth + 1),
+        ExprKind::Map {
+            op: MapOp::Mul | MapOp::Div | MapOp::Add,
+            args,
+        } => {
+            args.len() == 2
+                && is_strictly_positive_conjugate(d, args[0], depth + 1)
+                && is_strictly_positive_conjugate(d, args[1], depth + 1)
+        }
+        ExprKind::Map {
+            op: MapOp::Sub,
+            args,
+        } if args.len() == 2 => {
+            if let Some(a_const) = expr_const_f64_cert(d, args[0])
+                && let (_, Some(b_hi)) = expr_support_bounds_cert(d, args[1], depth + 1)
+                && expr_const_f64_cert(d, args[1]).is_none()
+                && a_const >= b_hi
+            {
+                return true;
+            }
+            if let Some(b_const) = expr_const_f64_cert(d, args[1])
+                && let (Some(a_lo), _) = expr_support_bounds_cert(d, args[0], depth + 1)
+                && expr_const_f64_cert(d, args[0]).is_none()
+                && a_lo >= b_const
+            {
+                return true;
+            }
+            if let (Some(a_c), Some(b_c)) = (
+                expr_const_f64_cert(d, args[0]),
+                expr_const_f64_cert(d, args[1]),
+            ) {
+                return a_c > b_c;
+            }
+            false
+        }
+        ExprKind::Map {
+            op: MapOp::Pow,
+            args,
+        } => args.len() == 2 && is_strictly_positive_conjugate(d, args[0], depth + 1),
+        ExprKind::Map {
+            op: MapOp::Select,
+            args,
+        } => {
+            args.len() == 3
+                && is_strictly_positive_conjugate(d, args[1], depth + 1)
+                && is_strictly_positive_conjugate(d, args[2], depth + 1)
+        }
+        ExprKind::Call { kernel, args }
+            if kernel.0 == numenomics_model::VEC_LIKE_KERNEL && args.len() >= 2 =>
+        {
+            args[1..]
+                .iter()
+                .all(|&a| is_strictly_positive_conjugate(d, a, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn is_strictly_data_expr_in_plate(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    obs_plate: Option<DimId>,
+) -> bool {
+    fn walk(
+        d: &Density<Constrained>,
+        expr: ExprId,
+        obs_plate: Option<DimId>,
+        visited: &mut Vec<VarId>,
+    ) -> bool {
+        let Some(node) = d.exprs.get(expr) else {
+            return false;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Const(_) | Atom::Fill { .. },
+                ..
+            } => true,
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(p),
+                ..
+            } => obs_plate == Some(*p),
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => {
+                if d.state_vars.iter().any(|v| v.id == *vid) {
+                    return false;
+                }
+                if d.data_vars
+                    .iter()
+                    .any(|v| v.id == *vid && matches!(v.ty.stage, Stage::Static | Stage::Data))
+                {
+                    return true;
+                }
+                if visited.contains(vid) {
+                    return false;
+                }
+                visited.push(*vid);
+                let ok = d
+                    .deterministic_vars
+                    .iter()
+                    .find(|v| v.id == *vid && matches!(v.ty.stage, Stage::Static | Stage::Data))
+                    .and_then(|v| v.init)
+                    .is_some_and(|init| walk(d, init, obs_plate, visited));
+                visited.pop();
+                ok
+            }
+            ExprKind::Gather { source, index, .. } => {
+                *source < expr
+                    && *index < expr
+                    && walk(d, *source, obs_plate, visited)
+                    && walk(d, *index, obs_plate, visited)
+            }
+            ExprKind::Map { args, .. } => args
+                .iter()
+                .all(|&a| a < expr && walk(d, a, obs_plate, visited)),
+            _ => false,
+        }
+    }
+    let mut visited = Vec::new();
+    walk(d, expr, obs_plate, &mut visited) && dynamic_expr_is_scalar_in_plate(d, expr, obs_plate, 0)
 }
 
 fn is_dynamic_plate_index(d: &Density<Constrained>, expr: ExprId, dim: DimId) -> bool {
@@ -9191,6 +10587,9 @@ mod tests {
                     step_drift: None,
                     step_coef: None,
                     negate_coef: false,
+                    init_sd: None,
+                    init_factor_id: None,
+                    flat_prior_factor_id: None,
                 }),
             }],
             obs_factors: vec![DynamicBlockObsWitness {
@@ -10083,5 +11482,439 @@ mod tests {
                 Err(CertError::InvalidHmmMarginal(_))
             ));
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn red_team_non_gaussian_conjugate_mutants_always_rejected() {
+        use crate::cert::{
+            ConjugateFamily, ConjugateObsAccess, ConjugateObsWitness, NonGaussianConjugateWitness,
+            RULE_CONJUGATE_BETA_BINOMIAL, RULE_CONJUGATE_DIRICHLET_MULTINOMIAL,
+            RULE_CONJUGATE_GAMMA_POISSON, THEOREM_CONJUGATE_BETA_BINOMIAL,
+            THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED,
+            THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY, THEOREM_CONJUGATE_GAMMA_POISSON,
+            THEOREM_CONJUGATE_GAMMA_POISSON_PLATED,
+        };
+        use numenomics_model::{KernelId, Model, Size, Ty};
+
+        let sp = SourceSpan::SYNTHETIC;
+        let mut model = Model::new("conj_cert_test", None, sp);
+        let g_dim = model.add_dim("G", Size::Static(4), DimKind::Set, sp);
+        let zero = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(0.0)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let one = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(1.0)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let m_var = model.add_var(
+            "m",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![],
+                support: Support::Interval(zero, one),
+                stage: Stage::Param,
+            },
+            None,
+            sp,
+        );
+        let kappa_var = model.add_var(
+            "kappa",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![],
+                support: Support::Lower(one),
+                stage: Stage::Param,
+            },
+            None,
+            sp,
+        );
+        let p_var = model.add_var(
+            "p",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![g_dim],
+                support: Support::Interval(zero, one),
+                stage: Stage::Param,
+            },
+            None,
+            sp,
+        );
+        let n_var = model.add_var(
+            "n",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Int,
+                dims: vec![g_dim],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            sp,
+        );
+        let y_var = model.add_var(
+            "y",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Int,
+                dims: vec![g_dim],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            sp,
+        );
+
+        let m_ref = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(m_var),
+                dims: vec![],
+            },
+            sp,
+        );
+        let k_ref = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(kappa_var),
+                dims: vec![],
+            },
+            sp,
+        );
+        let one_minus_m = model.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Sub,
+                args: vec![one, m_ref],
+            },
+            sp,
+        );
+        let alpha_expr = model.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Mul,
+                args: vec![m_ref, k_ref],
+            },
+            sp,
+        );
+        let beta_expr = model.exprs.push(
+            ExprKind::Map {
+                op: MapOp::Mul,
+                args: vec![one_minus_m, k_ref],
+            },
+            sp,
+        );
+        let p_ref = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(p_var),
+                dims: vec![],
+            },
+            sp,
+        );
+        let n_ref = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(n_var),
+                dims: vec![],
+            },
+            sp,
+        );
+        let y_ref = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(y_var),
+                dims: vec![],
+            },
+            sp,
+        );
+        let g_idx = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::PlateIndex(g_dim),
+                dims: vec![],
+            },
+            sp,
+        );
+        let p_g = model.exprs.push(
+            ExprKind::Gather {
+                source: p_ref,
+                dim: g_dim,
+                axis: 0,
+                index: g_idx,
+            },
+            sp,
+        );
+        let n_g = model.exprs.push(
+            ExprKind::Gather {
+                source: n_ref,
+                dim: g_dim,
+                axis: 0,
+                index: g_idx,
+            },
+            sp,
+        );
+        let y_g = model.exprs.push(
+            ExprKind::Gather {
+                source: y_ref,
+                dim: g_dim,
+                axis: 0,
+                index: g_idx,
+            },
+            sp,
+        );
+
+        model.add_factor(
+            vec![g_dim],
+            FactorKind::Dist {
+                family: DistFamily::Beta,
+                value: p_g,
+                args: vec![alpha_expr, beta_expr],
+                role: FactorRole::Latent,
+            },
+            sp,
+        );
+        model.add_factor(
+            vec![g_dim],
+            FactorKind::Dist {
+                family: DistFamily::Binomial,
+                value: y_g,
+                args: vec![n_g, p_g],
+                role: FactorRole::Observed,
+            },
+            sp,
+        );
+
+        let pre = model.to_constrained_density();
+        let mut post = pre.clone();
+        post.state_vars.retain(|v| v.id != p_var);
+        post.factors.clear();
+        let y_call_ref = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(y_var),
+                dims: vec![],
+            },
+            sp,
+        );
+        let call_args = vec![alpha_expr, beta_expr, y_call_ref, n_g];
+        let marg_expr = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId(ConjugateFamily::BetaBinomial.marginal_kernel().to_owned()),
+                args: call_args.clone(),
+            },
+            sp,
+        );
+        let recon_expr = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId(
+                    ConjugateFamily::BetaBinomial
+                        .reconstruct_kernel()
+                        .to_owned(),
+                ),
+                args: call_args,
+            },
+            sp,
+        );
+        let mut scope = vec![m_var, kappa_var, n_var];
+        scope.sort_unstable();
+        post.factors.push(Factor {
+            id: FactorId(2),
+            plates: vec![],
+            kind: FactorKind::Potential {
+                expr: marg_expr,
+                scope,
+                role: PotentialRole::Raw,
+            },
+            modifier: None,
+            span: sp,
+        });
+
+        let valid_w = NonGaussianConjugateWitness {
+            family: ConjugateFamily::BetaBinomial,
+            eliminated_var: p_var,
+            plate_dim: Some(g_dim),
+            event_dim: None,
+            prior_factor_id: FactorId(0),
+            prior_param1: alpha_expr,
+            prior_param2: Some(beta_expr),
+            obs_factors: vec![ConjugateObsWitness {
+                factor_id: FactorId(1),
+                access: ConjugateObsAccess::DirectPlate,
+                obs_var: y_var,
+                aux_expr: Some(n_g),
+            }],
+            marginal_factor_id: FactorId(2),
+            reconstruct_expr: recon_expr,
+        };
+        let seal = |pr: &Density<Constrained>,
+                    po: &Density<Constrained>,
+                    rule: &str,
+                    thm: &str,
+                    w: NonGaussianConjugateWitness| {
+            RewriteCertificate::seal(
+                rule,
+                thm,
+                pr.model_hash,
+                pr.content_hash(),
+                po.content_hash(),
+                CertWitness::NonGaussianConjugate(w),
+            )
+        };
+
+        // 1. Valid Beta-Binomial certificate passes.
+        verify_certificate(
+            &pre,
+            &post,
+            &seal(
+                &pre,
+                &post,
+                RULE_CONJUGATE_BETA_BINOMIAL,
+                THEOREM_CONJUGATE_BETA_BINOMIAL,
+                valid_w.clone(),
+            ),
+        )
+        .expect("valid Beta-Binomial conjugate cert must pass");
+
+        // 2. Mutant: mismatched theorem name -> UnknownTheorem!
+        assert!(matches!(
+            verify_certificate(
+                &pre,
+                &post,
+                &seal(
+                    &pre,
+                    &post,
+                    RULE_CONJUGATE_BETA_BINOMIAL,
+                    THEOREM_CONJUGATE_GAMMA_POISSON,
+                    valid_w.clone()
+                )
+            ),
+            Err(CertError::UnknownTheorem { .. })
+        ));
+
+        // 3. Mutant: non-natural truncated support on `p` -> InvalidEliminatedVar!
+        let mut trunc_pre = pre.clone();
+        trunc_pre.state_vars[2].ty.support = Support::Real;
+        assert!(matches!(
+            verify_certificate(
+                &trunc_pre,
+                &post,
+                &seal(
+                    &trunc_pre,
+                    &post,
+                    RULE_CONJUGATE_BETA_BINOMIAL,
+                    THEOREM_CONJUGATE_BETA_BINOMIAL,
+                    valid_w.clone()
+                )
+            ),
+            Err(CertError::InvalidEliminatedVar(_, _))
+        ));
+
+        // 4. Mutant: unproved positivity on `kappa` (Support::Real) -> UnprovedPositiveDefiniteness!
+        let mut unpos_pre = pre.clone();
+        unpos_pre.state_vars[1].ty.support = Support::Real;
+        let mut unpos_post = post.clone();
+        unpos_post.state_vars[1].ty.support = Support::Real;
+        assert!(matches!(
+            verify_certificate(
+                &unpos_pre,
+                &unpos_post,
+                &seal(
+                    &unpos_pre,
+                    &unpos_post,
+                    RULE_CONJUGATE_BETA_BINOMIAL,
+                    THEOREM_CONJUGATE_BETA_BINOMIAL,
+                    valid_w.clone()
+                )
+            ),
+            Err(CertError::UnprovedPositiveDefiniteness(_))
+        ));
+
+        // 5. Mutant: tampered reconstruct_expr pointing to marg_expr -> InvalidPostFactors!
+        let mut bad_recon = valid_w.clone();
+        bad_recon.reconstruct_expr = marg_expr;
+        assert!(matches!(
+            verify_certificate(
+                &pre,
+                &post,
+                &seal(
+                    &pre,
+                    &post,
+                    RULE_CONJUGATE_BETA_BINOMIAL,
+                    THEOREM_CONJUGATE_BETA_BINOMIAL,
+                    bad_recon
+                )
+            ),
+            Err(CertError::InvalidPostFactors(_))
+        ));
+
+        // 6. Mutant: multi-observation Beta-Binomial claiming raw 1-obs-per-latent
+        //    `betaBinom_plate_fiberwise_sound` instead of the aggregated receipt tag -> UnknownTheorem!
+        let mut multi_obs_w = valid_w.clone();
+        let dup_obs = multi_obs_w.obs_factors[0].clone();
+        multi_obs_w.obs_factors.push(dup_obs);
+        assert_eq!(
+            multi_obs_w.expected_theorem(),
+            THEOREM_CONJUGATE_BETA_BINOMIAL_AGGREGATED
+        );
+        assert!(matches!(
+            verify_certificate(
+                &pre,
+                &post,
+                &seal(
+                    &pre,
+                    &post,
+                    RULE_CONJUGATE_BETA_BINOMIAL,
+                    THEOREM_CONJUGATE_BETA_BINOMIAL,
+                    multi_obs_w
+                )
+            ),
+            Err(CertError::UnknownTheorem { .. })
+        ));
+
+        // 7. Mutant: Dirichlet-Multinomial claiming raw pointwise identity without the
+        //    explicit trusted simplex fiberwise composition tag -> UnknownTheorem!
+        let mut dm_w = valid_w.clone();
+        dm_w.family = ConjugateFamily::DirichletMultinomial;
+        assert!(matches!(
+            verify_certificate(
+                &pre,
+                &post,
+                &seal(
+                    &pre,
+                    &post,
+                    RULE_CONJUGATE_DIRICHLET_MULTINOMIAL,
+                    THEOREM_CONJUGATE_DIRICHLET_MULTINOMIAL_IDENTITY,
+                    dm_w
+                )
+            ),
+            Err(CertError::UnknownTheorem { .. })
+        ));
+
+        // 8. Mutant: plated Gamma-Poisson (`plate_dim.is_some()`) claiming raw scalar
+        //    `gammaPoisson_prod_fiberwise_sound` without `+trusted:plate_fiberwise_composition`
+        //    -> UnknownTheorem!
+        let mut plated_gp_w = valid_w;
+        plated_gp_w.family = ConjugateFamily::GammaPoisson;
+        assert!(plated_gp_w.plate_dim.is_some());
+        assert_eq!(
+            plated_gp_w.expected_theorem(),
+            THEOREM_CONJUGATE_GAMMA_POISSON_PLATED
+        );
+        assert!(matches!(
+            verify_certificate(
+                &pre,
+                &post,
+                &seal(
+                    &pre,
+                    &post,
+                    RULE_CONJUGATE_GAMMA_POISSON,
+                    THEOREM_CONJUGATE_GAMMA_POISSON,
+                    plated_gp_w
+                )
+            ),
+            Err(CertError::UnknownTheorem { .. })
+        ));
     }
 }
