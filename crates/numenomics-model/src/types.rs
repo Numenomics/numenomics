@@ -214,12 +214,16 @@ pub enum Support {
     Interval(ExprId, ExprId),
     /// Strictly increasing vector over `DimId`.
     Ordered(DimId),
+    /// Strictly positive increasing vector over `DimId` (`0 < x_0 < x_1 < ...`).
+    PositiveOrdered(DimId),
     /// Probability simplex over `DimId` (strictly positive entries summing to `1`).
     Simplex(DimId),
     /// Zero-sum constrained vector over `DimId`.
     ZeroSum(DimId),
     /// Cholesky factor of a correlation matrix over `DimId × DimId`.
     CholCorr(DimId),
+    /// Lower-triangular Cholesky covariance factor over `(rows, cols)` with positive diagonal (`cols ≤ rows`).
+    CholCov(DimId, DimId),
     /// Symmetric positive-definite matrix over `DimId × DimId`.
     Spd(DimId),
     /// Unit-length vector over `DimId` (`‖x‖₂ = 1`).
@@ -237,9 +241,11 @@ impl Support {
             Self::Interval(lo, hi) => vec![lo, hi],
             Self::Real
             | Self::Ordered(_)
+            | Self::PositiveOrdered(_)
             | Self::Simplex(_)
             | Self::ZeroSum(_)
             | Self::CholCorr(_)
+            | Self::CholCov(_, _)
             | Self::Spd(_)
             | Self::UnitVector(_)
             | Self::Finite(_) => Vec::new(),
@@ -295,6 +301,15 @@ impl Support {
             Self::UnitVector(d) => {
                 enc.write_tag(10);
                 enc.write_u32(d.0);
+            }
+            Self::PositiveOrdered(d) => {
+                enc.write_tag(11);
+                enc.write_u32(d.0);
+            }
+            Self::CholCov(r, c) => {
+                enc.write_tag(12);
+                enc.write_u32(r.0);
+                enc.write_u32(c.0);
             }
         }
     }

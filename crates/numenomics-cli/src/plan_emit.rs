@@ -206,7 +206,9 @@ fn resolve_var_sampling_len(
         | Support::Lower(_)
         | Support::Upper(_)
         | Support::Interval(_, _)
-        | Support::Ordered(_) => Ok(c_len),
+        | Support::Ordered(_)
+        | Support::PositiveOrdered(_)
+        | Support::UnitVector(_) => Ok(c_len),
         Support::Simplex(dim) => {
             let k = resolve_dim_len(model, *dim, &var.name, dim_sizes)?;
             if k < 2 || c_len == 0 || !c_len.is_multiple_of(k) {
@@ -240,14 +242,34 @@ fn resolve_var_sampling_len(
             }
             Ok((c_len / kk) * (k * (k - 1) / 2))
         }
-        Support::Spd(_) => Err(format!(
-            "parameter `{}` uses Support::Spd, which ReducedPosterior does not yet support at runtime; refusing to emit an unfaithful inference-plan/v3 dimension",
-            var.name
-        )),
-        Support::UnitVector(_) => Err(format!(
-            "parameter `{}` uses Support::UnitVector, which has no Pass 6 runtime bijector; refusing to emit an unfaithful inference-plan/v3 dimension",
-            var.name
-        )),
+        Support::CholCov(rows, cols) => {
+            let m = resolve_dim_len(model, *rows, &var.name, dim_sizes)?;
+            let n = resolve_dim_len(model, *cols, &var.name, dim_sizes)?;
+            let mn = m
+                .checked_mul(n)
+                .ok_or_else(|| format!("dimension overflow on CholCov parameter `{}`", var.name))?;
+            if m == 0 || n == 0 || n > m || c_len == 0 || !c_len.is_multiple_of(mn) {
+                return Err(format!(
+                    "parameter `{}` has CholCov(M={m}, N={n}) with constrained len {c_len}; requires M >= N >= 1 and len % (M*N) == 0 for faithful unconstrained representation",
+                    var.name
+                ));
+            }
+            let u_block = n * (n + 1) / 2 + (m - n) * n;
+            Ok((c_len / mn) * u_block)
+        }
+        Support::Spd(dim) => {
+            let d = resolve_dim_len(model, *dim, &var.name, dim_sizes)?;
+            let dd = d
+                .checked_mul(d)
+                .ok_or_else(|| format!("dimension overflow on Spd parameter `{}`", var.name))?;
+            if d == 0 || c_len == 0 || !c_len.is_multiple_of(dd) {
+                return Err(format!(
+                    "parameter `{}` has Spd(D={d}) with constrained len {c_len}; requires D >= 1 and len % D^2 == 0 for faithful unconstrained representation",
+                    var.name
+                ));
+            }
+            Ok((c_len / dd) * (d * (d + 1) / 2))
+        }
     }
 }
 
@@ -259,9 +281,11 @@ fn map_support_kind(support: &Support) -> PlanVarSupport {
         | Support::Upper(_)
         | Support::Interval(_, _)
         | Support::Ordered(_)
+        | Support::PositiveOrdered(_)
         | Support::Simplex(_)
         | Support::ZeroSum(_)
         | Support::CholCorr(_)
+        | Support::CholCov(_, _)
         | Support::Spd(_)
         | Support::UnitVector(_) => PlanVarSupport::Bounded,
     }

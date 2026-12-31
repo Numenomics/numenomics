@@ -3530,6 +3530,7 @@ fn verify_mv_vars(
             .find(|v| v.id == chol_id)
             .ok_or_else(|| CertError::InvalidBlockDiagMv("prior_chol_corr_var not found".into()))?;
         let valid_support = chol_decl.ty.support == Support::CholCorr(w.feature_dim)
+            || chol_decl.ty.support == Support::CholCov(w.feature_dim, w.feature_dim)
             || chol_decl.ty.support == Support::Spd(w.feature_dim);
         if chol_decl.ty.dtype != Dtype::Real
             || chol_decl.ty.dims != [w.feature_dim, w.feature_dim]

@@ -7,7 +7,7 @@ use crate::effects::{
     EffectEnv, MAX_PRIOR_ATTEMPTS, observed_multinomial_total, outcome_to_string, root_var_id,
     sample_modified, sample_modified_checked, shape_len, try_eval_deterministics, var_shape,
 };
-use crate::target::{Target, check_prior_event, element_bounds, is_exchangeable};
+use crate::target::{Target, check_prior_event, element_bounds_many, is_exchangeable};
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_core::stats::quantile_sorted;
 use numenomics_model::{
@@ -1104,9 +1104,7 @@ pub fn predict_with_kind(
                 for &aid in args {
                     arg_tensors.push(env.eval_expr(aid).map_err(outcome_to_string)?);
                 }
-                let bounds = (indices.iter())
-                    .map(|&i| element_bounds(&mut env, var, i))
-                    .collect::<Result<Vec<_>, _>>()
+                let bounds = element_bounds_many(&mut env, var, indices.iter().copied())
                     .map_err(outcome_to_string)?;
                 let shape = target.event_shape();
                 let untruncated = factor
@@ -1143,9 +1141,15 @@ pub fn predict_with_kind(
                     }
                     let in_bounds =
                         (draw.iter().zip(&bounds)).all(|(v, (lo, hi))| lo < v && v < hi);
-                    // One draw of a whole `ordered` vector, as from `mv_normal`.
-                    let in_order = !matches!(var.ty.support, Support::Ordered(_))
-                        || draw.windows(2).all(|w| w[0] < w[1]);
+                    // One draw of a whole `ordered` / `positive_ordered` vector, as from `mv_normal`.
+                    let in_order = match var.ty.support {
+                        Support::Ordered(_) => draw.windows(2).all(|w| w[0] < w[1]),
+                        Support::PositiveOrdered(_) => {
+                            draw.first().is_some_and(|&v| v > 0.0)
+                                && draw.windows(2).all(|w| w[0] < w[1])
+                        }
+                        _ => true,
+                    };
                     if in_bounds && in_order {
                         sampled = Some(draw);
                         break;
@@ -1167,7 +1171,7 @@ pub fn predict_with_kind(
             }
             env.plate_indices_mut().clear();
             if let Some(mut buf) = latent_bufs.remove(&vid) {
-                if let Support::Ordered(dim) = var.ty.support {
+                if let Support::Ordered(dim) | Support::PositiveOrdered(dim) = var.ty.support {
                     let sortable = is_exchangeable(&model, factor, dim);
                     order_new_rows(&mut buf, &fitted, dim_sizes[&dim], sortable)
                         .map_err(|e| format!("cannot draw new levels of `{}`: {e}", var.name))?;

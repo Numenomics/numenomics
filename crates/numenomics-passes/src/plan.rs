@@ -2018,9 +2018,11 @@ fn apply_pass6_bijectors(
                 BijectorKind::IntervalLogit { .. } => "Logit",
                 BijectorKind::Simplex { .. } => "Simplex",
                 BijectorKind::OrderedExp { .. } => "OrderedExp",
+                BijectorKind::PositiveOrdered { .. } => "PositiveOrdered",
                 BijectorKind::ZeroSum { .. } => "ZeroSum",
                 BijectorKind::CholCorr { .. } => "CholCorr",
                 BijectorKind::SpdChol { .. } => "SpdChol",
+                BijectorKind::Spd { .. } => "Spd",
                 BijectorKind::UnitVector { .. } => "UnitVector",
                 BijectorKind::Identity => "Id",
             };
