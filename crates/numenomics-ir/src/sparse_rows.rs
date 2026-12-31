@@ -100,6 +100,64 @@ impl SparseRows {
         self.c.len()
     }
 
+    /// Mix all immutable structural content of [`SparseRows`] into `h`.
+    pub(crate) fn mix_fingerprint(&self, h: &mut u64) {
+        use crate::program::fnv_mix_u64;
+        let Self {
+            n_in,
+            c,
+            columns,
+            plain,
+        } = self;
+        fnv_mix_u64(h, *n_in as u64);
+        fnv_mix_u64(h, c.len() as u64);
+        for &v in c {
+            fnv_mix_u64(h, v.to_bits());
+        }
+        fnv_mix_u64(h, columns.len() as u64);
+        for col in columns {
+            let Column { atoms, coefs } = col;
+            match atoms {
+                Atoms::One(a) => {
+                    fnv_mix_u64(h, 1);
+                    fnv_mix_u64(h, *a as u64);
+                }
+                Atoms::Stretches(st) => {
+                    fnv_mix_u64(h, 2);
+                    fnv_mix_u64(h, st.len() as u64);
+                    for &(a, end) in st {
+                        fnv_mix_u64(h, u64::from(a));
+                        fnv_mix_u64(h, u64::from(end));
+                    }
+                }
+                Atoms::Each(es) => {
+                    fnv_mix_u64(h, 3);
+                    fnv_mix_u64(h, es.len() as u64);
+                    for &e in es {
+                        fnv_mix_u64(h, u64::from(e));
+                    }
+                }
+            }
+            match coefs {
+                None => fnv_mix_u64(h, 0),
+                Some(ks) => {
+                    fnv_mix_u64(h, 1);
+                    fnv_mix_u64(h, ks.len() as u64);
+                    for &k in ks {
+                        fnv_mix_u64(h, k.to_bits());
+                    }
+                }
+            }
+        }
+        fnv_mix_u64(h, plain.len() as u64);
+        for p in plain {
+            fnv_mix_u64(h, p.len() as u64);
+            for &a in p {
+                fnv_mix_u64(h, u64::from(a));
+            }
+        }
+    }
+
     /// Estimated [`cycles`] of one forward and one reverse pass.
     pub(crate) fn cost(&self) -> f64 {
         let n = self.n_out() as f64;
