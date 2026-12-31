@@ -587,6 +587,21 @@ pub trait GradEvaluator: DensityEvaluator {
         theta: &[f64],
         grad_out: &mut [f64],
     ) -> Result<EvalOutcome<f64>, OracleError>;
+
+    /// Fast-path gradient evaluation where the caller guarantees `theta` is already finite and
+    /// will check finiteness of `grad_out` before consuming it (e.g., fused into the closing
+    /// symplectic momentum kick). Defaults to [`Self::log_density_grad`].
+    ///
+    /// # Errors
+    /// Returns [`OracleError`] on evaluation failure or dimension mismatch.
+    #[inline]
+    fn log_density_grad_checked_caller(
+        &mut self,
+        theta: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<EvalOutcome<f64>, OracleError> {
+        self.log_density_grad(theta, grad_out)
+    }
 }
 
 /// Tier 2a Hessian-vector product evaluator trait.

@@ -101,6 +101,7 @@ pub fn chol_inverse(l: &[f64], n: usize) -> Vec<f64> {
             Par::Seq,
             MemStack::new(&mut mem),
         );
+        simd::vzeroupper();
         let mut inv = vec![0.0_f64; n * n];
         for j in 0..n {
             let col = inv_mat.col(j);
@@ -202,15 +203,16 @@ fn sym_eigvals_faer(a: &[f64], n: usize) -> Option<Vec<f64>> {
         par,
         spec,
     ));
-    self_adjoint_evd(
+    let res = self_adjoint_evd(
         mat.as_ref(),
         s.as_mut(),
         None,
         par,
         MemStack::new(&mut mem),
         spec,
-    )
-    .ok()?;
+    );
+    simd::vzeroupper();
+    res.ok()?;
     let s_col = s.column_vector();
     let mut vals = Vec::with_capacity(n);
     for k in 0..n {
@@ -271,15 +273,16 @@ fn sym_eig_faer(a: &[f64], n: usize) -> Option<(Vec<f64>, Vec<f64>)> {
         par,
         spec,
     ));
-    self_adjoint_evd(
+    let res = self_adjoint_evd(
         mat.as_ref(),
         s.as_mut(),
         Some(u.as_mut()),
         par,
         MemStack::new(&mut mem),
         spec,
-    )
-    .ok()?;
+    );
+    simd::vzeroupper();
+    res.ok()?;
     let s_col = s.column_vector();
     let mut vals = Vec::with_capacity(n);
     for k in 0..n {
@@ -577,6 +580,7 @@ pub fn eig_rebuild(vals: &[f64], vecs: &[f64], n: usize, f: impl Fn(f64) -> f64)
             1.0,
             Par::Seq,
         );
+        simd::vzeroupper();
         let mut out = vec![0.0_f64; n * n];
         for j in 0..n {
             let col = out_mat.col(j);

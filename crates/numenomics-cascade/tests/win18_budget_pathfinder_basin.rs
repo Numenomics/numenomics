@@ -1072,3 +1072,45 @@ fn bench_win18_budget_and_pathfinder() {
         );
     }
 }
+
+/// Fail-closed check: once `EvalBudget::abort()` trips, a `LocalBudgetGuard` holding an active
+/// chunk lease must immediately stop granting evaluations and refund its unspent lease on drop.
+#[test]
+fn local_budget_guard_respects_abort_mid_lease() {
+    use numenomics_cascade::cascade::plan::LocalBudgetGuard;
+
+    let calls = AtomicU64::new(0);
+    let target = FnTarget::new(
+        3,
+        |x: &[f64]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+        },
+        |x: &[f64], g: &mut [f64]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            for (gi, &xi) in g.iter_mut().zip(x) {
+                *gi = -xi;
+            }
+            -0.5 * x.iter().map(|v| v * v).sum::<f64>()
+        },
+    );
+    let budget = EvalBudget::new(10_000);
+    {
+        let guard = LocalBudgetGuard::new(&target, &budget, 10_000, u64::MAX, None);
+        // Take a few evals so `guard` holds a non-empty chunk lease (> 1 remaining).
+        assert!(guard.take());
+        assert!(guard.take());
+        assert!(!guard.exhausted());
+
+        // Abort the shared budget externally; guard must fail closed immediately.
+        budget.abort();
+        assert!(guard.exhausted());
+        assert!(!guard.take());
+        let lp = guard.log_density(&[0.1, 0.2, 0.3]);
+        assert!(lp.is_infinite() && lp.is_sign_negative());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(guard.used(), 2);
+    }
+    // Unspent lease refunded accurately on drop.
+    assert_eq!(budget.used(), 2);
+}

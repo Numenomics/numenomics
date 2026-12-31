@@ -16,8 +16,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use numenomics_cascade::cascade::engine::{
@@ -25,7 +25,7 @@ use numenomics_cascade::cascade::engine::{
     CollapsedNormalHierarchy, DEFAULT_SQUEEZE_BINS, GaussianLocationPrior, GroupSuffBounds,
     LogZReliability, OutputContract, ScalePrior1D, SqueezeError, run_cascade_with_model,
 };
-use numenomics_cascade::target::Target;
+use numenomics_cascade::target::{LocalTargetEval, Target};
 use numenomics_cascade::{
     LaplaceConfig, OptimizeConfig, PathfinderModeConfig, run_laplace, run_optimize, run_pathfinder,
 };
@@ -45,6 +45,32 @@ use serde_json::{Map, Value};
 
 thread_local! {
     static NATIVE_TARGET_SCRATCH: RefCell<Option<ReducedScratch>> = const { RefCell::new(None) };
+}
+
+/// Return a cached, pre-warmed Rayon thread pool of size `k` so repeated `NativeCascadeSession`
+/// calls with `threads = Some(k)` avoid OS thread spawn/teardown and cold-worker wakeup stalls.
+fn cached_rayon_pool(k: usize) -> Result<Arc<rayon::ThreadPool>, String> {
+    static POOLS: OnceLock<Mutex<BTreeMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
+    let cache = POOLS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Some(pool) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&k)
+    {
+        return Ok(Arc::clone(pool));
+    }
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(k)
+            .build()
+            .map_err(|e| format!("build rayon thread pool ({k}): {e}"))?,
+    );
+    // Pre-warm worker threads once so the first parallel stage sees zero thread-boot stall.
+    pool.broadcast(|_| {});
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok(Arc::clone(guard.entry(k).or_insert(pool)))
 }
 
 /// Evaluation regime separating white-box compiler wins from pure black-box Cascade.
@@ -369,7 +395,7 @@ impl Target for ReducedPosteriorTarget {
                 .eval_value_grad_with_jacobian(x, grad, scratch, self.include_jacobian)
         });
         match outcome {
-            Outcome::Finite(v) if v.is_finite() && grad.iter().all(|g| g.is_finite()) => v,
+            Outcome::Finite(v) if v.is_finite() && numenomics_core::simd::all_finite(grad) => v,
             Outcome::OutsideSupport => {
                 grad.fill(0.0);
                 f64::NEG_INFINITY
@@ -389,7 +415,7 @@ impl Target for ReducedPosteriorTarget {
         let outcome =
             Self::with_scratch(|scratch| self.posterior.eval_hvp(x, v, hvp_out, scratch))?;
         match outcome {
-            Outcome::Finite(lp) if lp.is_finite() && hvp_out.iter().all(|h| h.is_finite()) => {
+            Outcome::Finite(lp) if lp.is_finite() && numenomics_core::simd::all_finite(hvp_out) => {
                 Some(lp)
             }
             Outcome::OutsideSupport => {
@@ -404,12 +430,77 @@ impl Target for ReducedPosteriorTarget {
         }
     }
 
+    fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
+        Some(Box::new(ReducedPosteriorLocalEval {
+            target: self,
+            scratch: ReducedScratch::default(),
+            dummy_grad: if self.include_jacobian {
+                Vec::new()
+            } else {
+                vec![0.0_f64; self.dim()]
+            },
+        }))
+    }
+
     fn normalization(&self) -> NormalizationProvenance {
         self.provenance.clone()
     }
 
     fn param_names(&self) -> Vec<String> {
         self.param_names.clone()
+    }
+}
+
+struct ReducedPosteriorLocalEval<'a> {
+    target: &'a ReducedPosteriorTarget,
+    scratch: ReducedScratch,
+    dummy_grad: Vec<f64>,
+}
+
+impl LocalTargetEval for ReducedPosteriorLocalEval<'_> {
+    #[inline]
+    fn dim(&self) -> usize {
+        self.target.dim()
+    }
+
+    #[inline]
+    fn log_density(&mut self, x: &[f64]) -> f64 {
+        if !self.target.include_jacobian {
+            let mut g = core::mem::take(&mut self.dummy_grad);
+            let v = self.log_density_grad(x, &mut g);
+            self.dummy_grad = g;
+            return v;
+        }
+        match self.target.posterior.eval_value(x, &mut self.scratch) {
+            Outcome::Finite(v) if v.is_finite() => v,
+            Outcome::OutsideSupport => f64::NEG_INFINITY,
+            Outcome::Finite(_) | Outcome::Fault { .. } => {
+                self.target.faults.fetch_add(1, Ordering::Relaxed);
+                f64::NEG_INFINITY
+            }
+        }
+    }
+
+    #[inline]
+    fn log_density_grad(&mut self, x: &[f64], grad: &mut [f64]) -> f64 {
+        let outcome = self.target.posterior.eval_value_grad_with_jacobian(
+            x,
+            grad,
+            &mut self.scratch,
+            self.target.include_jacobian,
+        );
+        match outcome {
+            Outcome::Finite(v) if v.is_finite() && numenomics_core::simd::all_finite(grad) => v,
+            Outcome::OutsideSupport => {
+                grad.fill(0.0);
+                f64::NEG_INFINITY
+            }
+            Outcome::Finite(_) | Outcome::Fault { .. } => {
+                grad.fill(0.0);
+                self.target.faults.fetch_add(1, Ordering::Relaxed);
+                f64::NEG_INFINITY
+            }
+        }
     }
 }
 
@@ -1285,10 +1376,7 @@ impl NativeCascadeSession {
             && let Some(k) = cfg.threads
             && k > 1
         {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(k)
-                .build()
-                .map_err(|e| format!("build rayon thread pool ({k}): {e}"))?;
+            let pool = cached_rayon_pool(k)?;
             pool.install(run_body)?
         } else {
             run_body()?
@@ -1590,10 +1678,7 @@ impl NativeCascadeSession {
             && let Some(k) = cfg.threads
             && k > 1
         {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(k)
-                .build()
-                .map_err(|e| format!("build rayon thread pool ({k}): {e}"))?;
+            let pool = cached_rayon_pool(k)?;
             pool.install(run_body)?
         } else {
             run_body()?
@@ -2234,10 +2319,7 @@ impl NativeCascadeSession {
             && let Some(k) = cfg.threads
             && k > 1
         {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(k)
-                .build()
-                .map_err(|e| format!("build rayon thread pool ({k}): {e}"))?;
+            let pool = cached_rayon_pool(k)?;
             pool.install(run_body)?
         } else {
             run_body()?
@@ -2468,10 +2550,7 @@ impl NativeCascadeSession {
             && let Some(k) = cfg.threads
             && k > 1
         {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(k)
-                .build()
-                .map_err(|e| format!("build rayon thread pool ({k}): {e}"))?;
+            let pool = cached_rayon_pool(k)?;
             pool.install(run_body)?
         } else {
             run_body()?

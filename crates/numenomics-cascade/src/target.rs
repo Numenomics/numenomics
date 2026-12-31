@@ -28,6 +28,17 @@ use numenomics_ir::graph::FactorGraph;
 use numenomics_ir::schema::VarType;
 use numenomics_ir::{CompiledDensity, DensityScratch};
 
+/// Single-threaded per-chain evaluator bypassing per-call TLS lookups, `RefCell` borrows,
+/// and `Box<dyn Any>` downcasts inside tight sampler loops.
+pub trait LocalTargetEval {
+    /// Parameter dimension `d`.
+    fn dim(&self) -> usize;
+    /// Evaluate `ln p(x)` (`-inf` outside the support or on a fault).
+    fn log_density(&mut self, x: &[f64]) -> f64;
+    /// Evaluate `ln p(x)` and write its gradient into `grad`.
+    fn log_density_grad(&mut self, x: &[f64], grad: &mut [f64]) -> f64;
+}
+
 /// Log-density target on unconstrained coordinates.
 pub trait Target: Send + Sync {
     /// Dimension `d`.
@@ -39,6 +50,12 @@ pub trait Target: Send + Sync {
     /// Optional Hessian-vector product `H(x) v` written into `hvp_out`, returning `Some(ln p(x))`
     /// when supported (`None` by default for first-order-only targets).
     fn log_density_hvp(&self, _x: &[f64], _v: &[f64], _hvp_out: &mut [f64]) -> Option<f64> {
+        None
+    }
+    /// Spawn a dedicated per-chain [`LocalTargetEval`] handle so tight sampler loops bypass
+    /// per-evaluation TLS/cache/downcast indirection. Returns `None` when `&self` is already
+    /// direct and stateless.
+    fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
         None
     }
     /// Normalization provenance of `ln p` (gates evidence claims).
@@ -145,6 +162,10 @@ impl<T: Target + ?Sized> Target for TargetNormRef<'_, T> {
         self.0.log_density_hvp(x, v, hvp_out)
     }
     #[inline]
+    fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
+        self.0.spawn_local_eval()
+    }
+    #[inline]
     fn normalization(&self) -> NormalizationProvenance {
         self.0.normalization()
     }
@@ -194,6 +215,10 @@ impl<T: Target + ?Sized, N: NormTag> Target for NormGuard<'_, T, N> {
         self.inner().log_density_hvp(x, v, hvp_out)
     }
     #[inline]
+    fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
+        self.inner().spawn_local_eval()
+    }
+    #[inline]
     fn normalization(&self) -> NormalizationProvenance {
         if N::IS_EXACT {
             NormalizationProvenance::Exact
@@ -220,6 +245,9 @@ impl<T: Target + ?Sized> Target for &T {
     fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
         (**self).log_density_hvp(x, v, hvp_out)
     }
+    fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
+        (**self).spawn_local_eval()
+    }
     fn normalization(&self) -> NormalizationProvenance {
         (**self).normalization()
     }
@@ -240,6 +268,9 @@ impl<T: Target + ?Sized> Target for Arc<T> {
     }
     fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
         (**self).log_density_hvp(x, v, hvp_out)
+    }
+    fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
+        (**self).spawn_local_eval()
     }
     fn normalization(&self) -> NormalizationProvenance {
         (**self).normalization()
@@ -410,11 +441,18 @@ impl<T: Target + ?Sized> Target for Counted<'_, T> {
         let lp = self.inner.log_density_hvp(x, v, hvp_out)?;
         // `apin#79` metering rule: 1 HVP = 2 gradient-equivalents.
         self.counter.add_grads(2);
-        if lp.is_nan() || (lp.is_finite() && hvp_out.iter().any(|h| !h.is_finite())) {
+        if lp.is_nan() || (lp.is_finite() && !numenomics_core::simd::all_finite(hvp_out)) {
             self.counter.fault();
             return Some(f64::NEG_INFINITY);
         }
         Some(lp)
+    }
+    fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
+        let inner = self.inner.spawn_local_eval()?;
+        Some(Box::new(CountedLocalEval {
+            inner,
+            counter: self.counter,
+        }))
     }
     fn normalization(&self) -> NormalizationProvenance {
         self.inner.normalization()
@@ -428,6 +466,40 @@ impl<T: Target + ?Sized> HasNormalization for Counted<'_, T> {
     #[inline]
     fn normalization_provenance(&self) -> NormalizationProvenance {
         self.inner.normalization()
+    }
+}
+
+struct CountedLocalEval<'a> {
+    inner: Box<dyn LocalTargetEval + 'a>,
+    counter: &'a EvalCounter,
+}
+
+impl LocalTargetEval for CountedLocalEval<'_> {
+    #[inline]
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+
+    #[inline]
+    fn log_density(&mut self, x: &[f64]) -> f64 {
+        self.counter.value();
+        let v = self.inner.log_density(x);
+        if v.is_nan() {
+            self.counter.fault();
+            return f64::NEG_INFINITY;
+        }
+        v
+    }
+
+    #[inline]
+    fn log_density_grad(&mut self, x: &[f64], grad: &mut [f64]) -> f64 {
+        self.counter.grad();
+        let v = self.inner.log_density_grad(x, grad);
+        if v.is_nan() || (v.is_finite() && !numenomics_core::simd::all_finite(grad)) {
+            self.counter.fault();
+            return f64::NEG_INFINITY;
+        }
+        v
     }
 }
 
@@ -631,10 +703,18 @@ impl Target for GraphTarget {
             }
         }
         let v = sanitize(&self.graph.eval_log_density_grad_mixed(x, &self.disc, grad));
-        if v.is_finite() && grad.iter().any(|g| !g.is_finite()) {
+        if v.is_finite() && !numenomics_core::simd::all_finite(grad) {
             return f64::NEG_INFINITY;
         }
         v
+    }
+    fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
+        let compiled = self.compiled.as_deref()?;
+        Some(Box::new(GraphLocalEval {
+            target: self,
+            compiled,
+            scratch: DensityScratch::default(),
+        }))
     }
     fn normalization(&self) -> NormalizationProvenance {
         if self.graph.has_opaque() {
@@ -652,6 +732,54 @@ impl HasNormalization for GraphTarget {
     #[inline]
     fn normalization_provenance(&self) -> NormalizationProvenance {
         Target::normalization(self)
+    }
+}
+
+struct GraphLocalEval<'a> {
+    target: &'a GraphTarget,
+    compiled: &'a CompiledDensity,
+    scratch: DensityScratch,
+}
+
+impl LocalTargetEval for GraphLocalEval<'_> {
+    #[inline]
+    fn dim(&self) -> usize {
+        self.compiled.dim()
+    }
+
+    #[inline]
+    fn log_density(&mut self, x: &[f64]) -> f64 {
+        if x.len() == self.compiled.dim() {
+            let lp = self.compiled.log_density(x, &mut self.scratch);
+            if lp.is_finite() {
+                return lp;
+            }
+        }
+        sanitize(
+            &self
+                .target
+                .graph
+                .eval_log_density_mixed(x, &self.target.disc),
+        )
+    }
+
+    #[inline]
+    fn log_density_grad(&mut self, x: &[f64], grad: &mut [f64]) -> f64 {
+        if x.len() == self.compiled.dim() && grad.len() == self.compiled.dim() {
+            let lp = self.compiled.log_density_grad(x, grad, &mut self.scratch);
+            if lp.is_finite() {
+                return lp;
+            }
+        }
+        let v = sanitize(&self.target.graph.eval_log_density_grad_mixed(
+            x,
+            &self.target.disc,
+            grad,
+        ));
+        if v.is_finite() && !numenomics_core::simd::all_finite(grad) {
+            return f64::NEG_INFINITY;
+        }
+        v
     }
 }
 
@@ -869,8 +997,40 @@ where
             _ => f64::NEG_INFINITY,
         }
     }
+    fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
+        let ev = self.oracle.spawn_worker_evaluator().ok()?;
+        Some(Box::new(SyncOracleLocalEval { ev, dim: self.dim }))
+    }
     fn normalization(&self) -> NormalizationProvenance {
         self.normalization.clone()
+    }
+}
+
+struct SyncOracleLocalEval<E> {
+    ev: E,
+    dim: usize,
+}
+
+impl<E: GradEvaluator> LocalTargetEval for SyncOracleLocalEval<E> {
+    #[inline]
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    #[inline]
+    fn log_density(&mut self, x: &[f64]) -> f64 {
+        match self.ev.log_density(x) {
+            Ok(EvalOutcome::Finite(v)) if v.is_finite() => v,
+            _ => f64::NEG_INFINITY,
+        }
+    }
+
+    #[inline]
+    fn log_density_grad(&mut self, x: &[f64], grad: &mut [f64]) -> f64 {
+        match self.ev.log_density_grad(x, grad) {
+            Ok(EvalOutcome::Finite(v)) if v.is_finite() => v,
+            _ => f64::NEG_INFINITY,
+        }
     }
 }
 
@@ -931,7 +1091,7 @@ where
     fn log_density_hvp(&self, x: &[f64], v: &[f64], hvp_out: &mut [f64]) -> Option<f64> {
         match self.inner.with_eval(|e| e.log_density_hvp(x, v, hvp_out)) {
             Some(Ok(EvalOutcome::Finite(val)))
-                if val.is_finite() && hvp_out.iter().all(|h| h.is_finite()) =>
+                if val.is_finite() && numenomics_core::simd::all_finite(hvp_out) =>
             {
                 Some(val)
             }
@@ -940,6 +1100,9 @@ where
                 Some(f64::NEG_INFINITY)
             }
         }
+    }
+    fn spawn_local_eval(&self) -> Option<Box<dyn LocalTargetEval + '_>> {
+        self.inner.spawn_local_eval()
     }
     fn normalization(&self) -> NormalizationProvenance {
         self.inner.normalization()
@@ -1021,5 +1184,49 @@ mod tests {
             assert_eq!(re_grad[0].to_bits(), want_grad[0].to_bits());
             assert_eq!(re_grad[1].to_bits(), want_grad[1].to_bits());
         });
+
+        // Dedicated `LocalTargetEval` matches `Target` bit-exactly without TLS contention.
+        let mut local = target
+            .spawn_local_eval()
+            .expect("compiled GraphTarget should spawn local eval");
+        assert_eq!(local.dim(), 2);
+        assert_eq!(local.log_density(&pt).to_bits(), want_lp.to_bits());
+        let mut loc_grad = [0.0; 2];
+        let loc_lp = local.log_density_grad(&pt, &mut loc_grad);
+        assert_eq!(loc_lp.to_bits(), want_lp.to_bits());
+        assert_eq!(loc_grad[0].to_bits(), want_grad[0].to_bits());
+        assert_eq!(loc_grad[1].to_bits(), want_grad[1].to_bits());
+    }
+
+    #[test]
+    fn sync_oracle_target_local_eval_matches_direct_target() {
+        let oracle = numenomics_core::golden::StandardNormal::new(5);
+        let target = SyncOracleTarget::new(oracle);
+        let mut local = target
+            .spawn_local_eval()
+            .expect("SyncOracleTarget should spawn local eval");
+        assert_eq!(local.dim(), 5);
+
+        let pt = [0.3, -1.2, 2.5, -0.4, 0.9];
+        let mut g_shared = [0.0; 5];
+        let mut g_local = [0.0; 5];
+        assert_eq!(
+            local.log_density(&pt).to_bits(),
+            target.log_density(&pt).to_bits()
+        );
+        assert_eq!(
+            local.log_density_grad(&pt, &mut g_local).to_bits(),
+            target.log_density_grad(&pt, &mut g_shared).to_bits()
+        );
+        assert_eq!(g_local, g_shared);
+
+        // Non-finite input produces -inf identically to `SyncOracleTarget`.
+        let bad = [0.3, f64::NAN, 1.0, 0.0, 0.0];
+        let mut g_bad_local = [1.0; 5];
+        let mut g_bad_shared = [1.0; 5];
+        let lp_bad_local = local.log_density_grad(&bad, &mut g_bad_local);
+        let lp_bad_shared = target.log_density_grad(&bad, &mut g_bad_shared);
+        assert!(lp_bad_local.is_infinite() && lp_bad_local.is_sign_negative());
+        assert_eq!(lp_bad_local.to_bits(), lp_bad_shared.to_bits());
     }
 }
