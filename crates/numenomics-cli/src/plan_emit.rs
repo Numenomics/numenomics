@@ -351,37 +351,25 @@ fn map_support_kind_for_plan(var: &VarDecl, conjugate_ids: &BTreeSet<VarId>) -> 
     map_support_kind(&var.ty.support)
 }
 
-fn build_elim_stage(
+/// Build an [`ElimStage`] dropping the contiguous suffix `active_vars[kept_count..]` without
+/// permuting any surviving coordinate's index or support.
+fn build_suffix_elim_stage(
     model: &Model,
     active_vars: &[&VarDecl],
-    elim_set: &BTreeSet<VarId>,
+    kept_count: usize,
     conjugate_ids: &BTreeSet<VarId>,
     pass: PlanElimPass,
     dim_sizes: &BTreeMap<String, usize>,
     coordinates: CoordinateSpace,
-) -> Result<Option<(ElimStage, Vec<VarId>)>, String> {
-    let mut kept_vars: Vec<&VarDecl> = Vec::new();
-    let mut elim_vars: Vec<&VarDecl> = Vec::new();
-    for &v in active_vars {
-        if elim_set.contains(&v.id) {
-            elim_vars.push(v);
-        } else {
-            kept_vars.push(v);
-        }
-    }
-    if elim_vars.is_empty() || kept_vars.is_empty() {
+) -> Result<Option<ElimStage>, String> {
+    if kept_count == 0 || kept_count >= active_vars.len() {
         return Ok(None);
     }
-
-    // Order coordinates as [kept_prefix..., eliminated_suffix...] to match `Core.lean`.
-    let mut ordered_vars: Vec<&VarDecl> = Vec::with_capacity(active_vars.len());
-    ordered_vars.extend(kept_vars.iter().copied());
-    ordered_vars.extend(elim_vars.iter().copied());
 
     let mut coord_ranges: BTreeMap<VarId, (usize, usize)> = BTreeMap::new();
     let mut var_supports: Vec<PlanVarSupport> = Vec::new();
     let mut kept_dim = 0usize;
-    for (idx, v) in ordered_vars.iter().enumerate() {
+    for (idx, v) in active_vars.iter().enumerate() {
         let len = resolve_var_sampling_len(model, v, dim_sizes, coordinates)?;
         let start = var_supports.len();
         let sup = map_support_kind_for_plan(v, conjugate_ids);
@@ -389,7 +377,7 @@ fn build_elim_stage(
             var_supports.push(sup);
         }
         coord_ranges.insert(v.id, (start, len));
-        if idx < kept_vars.len() {
+        if idx < kept_count {
             kept_dim += len;
         }
     }
@@ -400,7 +388,7 @@ fn build_elim_stage(
 
     // Build exact per-coordinate `support_deps` from `v.ty.support.bound_exprs()`.
     let mut support_deps: Vec<Vec<usize>> = Vec::with_capacity(total_dim);
-    for v in &ordered_vars {
+    for v in active_vars {
         let (_, len) = coord_ranges[&v.id];
         let mut ref_vars = BTreeSet::new();
         for bound_expr in v.ty.support.bound_exprs() {
@@ -419,16 +407,12 @@ fn build_elim_stage(
         }
     }
 
-    let kept_ids = kept_vars.into_iter().map(|v| v.id).collect();
-    Ok(Some((
-        ElimStage {
-            pass,
-            kept_dim,
-            var_supports,
-            support_deps,
-        },
-        kept_ids,
-    )))
+    Ok(Some(ElimStage {
+        pass,
+        kept_dim,
+        var_supports,
+        support_deps,
+    }))
 }
 
 fn provenance_label(p: &NormalizationProvenance) -> String {
@@ -585,38 +569,27 @@ fn analyze_compiled_plan(
         ));
     }
 
-    let mut active_vars: Vec<&VarDecl> = compiled.pre_density.state_vars.iter().collect();
-    let mut elim_stages = Vec::new();
     let conjugate_ids: BTreeSet<VarId> = compiled
         .conjugate_eliminations
         .iter()
         .map(|c| c.eliminated_var)
         .collect();
 
-    // Stage 1: Pass 3 discrete HMM elimination(s), if any.
+    // Collect elimination stage specs in pass order:
+    //   1. Pass 3 discrete HMM elimination(s)
+    //   2. Pass 4 continuous Gaussian (DenseGp, Schur, LogQuad) & non-Gaussian conjugate elimination(s)
+    //   3. Pass 5 Helmert intercept-mean collapse(s)
+    let mut stage_specs: Vec<(PlanElimPass, BTreeSet<VarId>)> = Vec::new();
+
     if !compiled.hmm_marginals.is_empty() {
         let hmm_ids: BTreeSet<VarId> = compiled
             .hmm_marginals
             .iter()
             .map(|h| h.discrete_var)
             .collect();
-        if let Some((stage, kept_ids)) = build_elim_stage(
-            &compiled.model,
-            &active_vars,
-            &hmm_ids,
-            &conjugate_ids,
-            PlanElimPass::Hmm,
-            dim_sizes,
-            compiled.coordinates,
-        )? {
-            elim_stages.push(stage);
-            let kept_set: BTreeSet<VarId> = kept_ids.into_iter().collect();
-            active_vars.retain(|v| kept_set.contains(&v.id));
-        }
+        stage_specs.push((PlanElimPass::Hmm, hmm_ids));
     }
 
-    // Stage 2: Pass 4 continuous Gaussian & non-Gaussian conjugate elimination(s), grouped by
-    // Lean `ElimPass` tag.
     let mut dense_gp_ids: BTreeSet<VarId> = compiled
         .dense_gp_eliminations
         .iter()
@@ -627,18 +600,8 @@ fn analyze_compiled_plan(
             dense_gp_ids.insert(ev);
         }
     }
-    if let Some((stage, kept_ids)) = build_elim_stage(
-        &compiled.model,
-        &active_vars,
-        &dense_gp_ids,
-        &conjugate_ids,
-        PlanElimPass::DenseGp,
-        dim_sizes,
-        compiled.coordinates,
-    )? {
-        elim_stages.push(stage);
-        let kept_set: BTreeSet<VarId> = kept_ids.into_iter().collect();
-        active_vars.retain(|v| kept_set.contains(&v.id));
+    if !dense_gp_ids.is_empty() {
+        stage_specs.push((PlanElimPass::DenseGp, dense_gp_ids));
     }
 
     let schur_ids: BTreeSet<VarId> = compiled
@@ -646,18 +609,8 @@ fn analyze_compiled_plan(
         .iter()
         .flat_map(|db| db.vars.iter().map(|v| v.var_id))
         .collect();
-    if let Some((stage, kept_ids)) = build_elim_stage(
-        &compiled.model,
-        &active_vars,
-        &schur_ids,
-        &conjugate_ids,
-        PlanElimPass::Schur,
-        dim_sizes,
-        compiled.coordinates,
-    )? {
-        elim_stages.push(stage);
-        let kept_set: BTreeSet<VarId> = kept_ids.into_iter().collect();
-        active_vars.retain(|v| kept_set.contains(&v.id));
+    if !schur_ids.is_empty() {
+        stage_specs.push((PlanElimPass::Schur, schur_ids));
     }
 
     let mut logquad_ids: BTreeSet<VarId> = BTreeSet::new();
@@ -675,47 +628,17 @@ fn analyze_compiled_plan(
             logquad_ids.insert(t.eliminated_var);
         }
     }
-    if let Some((stage, kept_ids)) = build_elim_stage(
-        &compiled.model,
-        &active_vars,
-        &logquad_ids,
-        &conjugate_ids,
-        PlanElimPass::LogQuad,
-        dim_sizes,
-        compiled.coordinates,
-    )? {
-        elim_stages.push(stage);
-        let kept_set: BTreeSet<VarId> = kept_ids.into_iter().collect();
-        active_vars.retain(|v| kept_set.contains(&v.id));
+    if !logquad_ids.is_empty() {
+        stage_specs.push((PlanElimPass::LogQuad, logquad_ids));
     }
 
-    if !conjugate_ids.is_empty()
-        && let Some((stage, kept_ids)) = build_elim_stage(
-            &compiled.model,
-            &active_vars,
-            &conjugate_ids,
-            &conjugate_ids,
-            PlanElimPass::LogQuad,
-            dim_sizes,
-            compiled.coordinates,
-        )?
-    {
-        elim_stages.push(stage);
-        let kept_set: BTreeSet<VarId> = kept_ids.into_iter().collect();
-        active_vars.retain(|v| kept_set.contains(&v.id));
+    if !conjugate_ids.is_empty() {
+        stage_specs.push((PlanElimPass::LogQuad, conjugate_ids.clone()));
     }
 
-    // Stage 3: Pass 5 Helmert intercept-mean collapse(s) (each eliminates 1 scalar Gaussian
-    // mean coordinate `m ~ N(0, sigma^2 / K)` via `NumenomicsPPL.helmert_interceptMean_collapse_fiberwise`;
-    // `helmert_collapse.rs` aligns with `pudding@8c71b251` by requiring `K >= 2` whenever `K`
-    // is known at compile time, while `ZeroSum(K)` collapses 1 coordinate for any `K >= 1` if a
-    // data-less dynamic plan is later bound).
     if !compiled.helmert_collapses.is_empty()
         && compiled.coordinates == CoordinateSpace::Unconstrained
     {
-        let mut var_supports = Vec::new();
-        let mut support_deps = Vec::new();
-        let mut kept_dim = 0usize;
         let mut hc_intercepts: BTreeSet<VarId> = BTreeSet::new();
         for hc in &compiled.helmert_collapses {
             let group_var = compiled
@@ -733,59 +656,50 @@ fn analyze_compiled_plan(
                 hc_intercepts.insert(hc.intercept_var);
             }
         }
-        let mut coord_ranges: BTreeMap<VarId, (usize, usize)> = BTreeMap::new();
-        let mut ordered_vars: Vec<&VarDecl> = Vec::with_capacity(active_vars.len());
-        let mut elim_vars: Vec<&VarDecl> = Vec::new();
-        for &v in &active_vars {
-            if hc_intercepts.contains(&v.id) {
-                elim_vars.push(v);
-            } else {
-                ordered_vars.push(v);
-            }
+        if !hc_intercepts.is_empty() {
+            stage_specs.push((PlanElimPass::LogQuad, hc_intercepts));
         }
-        let n_kept_vars = ordered_vars.len();
-        ordered_vars.extend(elim_vars);
-        for (idx, v) in ordered_vars.iter().enumerate() {
-            let len =
-                resolve_var_sampling_len(&compiled.model, v, dim_sizes, compiled.coordinates)?;
-            let start = var_supports.len();
-            let sup = map_support_kind_for_plan(v, &conjugate_ids);
-            for _ in 0..len {
-                var_supports.push(sup);
-            }
-            coord_ranges.insert(v.id, (start, len));
-            if idx < n_kept_vars {
-                kept_dim += len;
-            }
+    }
+
+    // Pre-order `active_vars` ONCE in canonical suffix-elimination order:
+    // `[final_surviving..., stage_k_elim..., ..., stage_1_elim..., stage_0_elim...]`
+    // so every chained `Eliminate` stage drops a contiguous suffix without permuting any
+    // surviving coordinate's index or support.
+    let mut stage_elim_vars: Vec<Vec<&VarDecl>> = vec![Vec::new(); stage_specs.len()];
+    let mut final_surviving: Vec<&VarDecl> = Vec::new();
+    for v in &compiled.pre_density.state_vars {
+        if let Some(stage_idx) = stage_specs.iter().position(|(_, ids)| ids.contains(&v.id)) {
+            stage_elim_vars[stage_idx].push(v);
+        } else {
+            final_surviving.push(v);
         }
-        let total_dim = var_supports.len();
-        if kept_dim > 0 && kept_dim < total_dim {
-            for v in &ordered_vars {
-                let (_, len) = coord_ranges[&v.id];
-                let mut ref_vars = BTreeSet::new();
-                for bound_expr in v.ty.support.bound_exprs() {
-                    collect_expr_var_refs(&compiled.model, bound_expr, &mut ref_vars);
-                }
-                let mut dep_coords = Vec::new();
-                for rv in ref_vars {
-                    if let Some(&(r_start, r_len)) = coord_ranges.get(&rv) {
-                        for c in r_start..r_start + r_len {
-                            dep_coords.push(c);
-                        }
-                    }
-                }
-                for _ in 0..len {
-                    support_deps.push(dep_coords.clone());
-                }
-            }
-            elim_stages.push(ElimStage {
-                pass: PlanElimPass::LogQuad,
-                kept_dim,
-                var_supports,
-                support_deps,
-            });
-            active_vars.retain(|v| !hc_intercepts.contains(&v.id));
+    }
+
+    let mut active_vars: Vec<&VarDecl> = Vec::with_capacity(compiled.pre_density.state_vars.len());
+    active_vars.extend(final_surviving);
+    for elim_group in stage_elim_vars.iter().rev() {
+        active_vars.extend(elim_group.iter().copied());
+    }
+
+    let mut elim_stages = Vec::new();
+    for ((pass, _), elim_group) in stage_specs.iter().zip(&stage_elim_vars) {
+        let elim_count = elim_group.len();
+        if elim_count == 0 {
+            continue;
         }
+        let kept_count = active_vars.len() - elim_count;
+        if let Some(stage) = build_suffix_elim_stage(
+            &compiled.model,
+            &active_vars,
+            kept_count,
+            &conjugate_ids,
+            *pass,
+            dim_sizes,
+            compiled.coordinates,
+        )? {
+            elim_stages.push(stage);
+        }
+        active_vars.truncate(kept_count);
     }
 
     let staged_reduced_dim = elim_stages.last().map_or(orig_dim, |s| s.kept_dim);
@@ -1305,4 +1219,94 @@ pub fn emit_rewrite_pair(
         build_declarative_plan_from_analyzed(&baseline_analyzed, baseline_opts, promo_note);
 
     Ok(RewritePlanPair { before, after })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numenomics_syntax::{ModuleRegistry, compile_source};
+
+    #[test]
+    fn multi_stage_conjugate_plus_helmert_preserves_coordinate_supports_without_permutation() {
+        // `mu` (Real, eliminated in Stage 2: HelmertCollapse) is declared BEFORE `rate`
+        // (Bounded, eliminated in Stage 1: Conjugate), followed by `sigma_u` (Bounded) and `u`
+        // (Real[G]). Pre-ordering `active_vars` once in canonical suffix-elimination order keeps
+        // every surviving coordinate's index and support identical across chained `Eliminate` stages.
+        let src = r"
+model all_pv[G, N](g: index[G][N], y: int[N], k_obs: int) {
+    mu ~ normal(0, 5)
+    rate: positive ~ gamma(2, 1)
+    observe k_obs ~ poisson(rate)
+    sigma_u: positive ~ half_normal(2)
+    u: real[G] ~ normal(0, sigma_u)
+    plate i in N {
+        observe y[i] ~ poisson_log(mu + u[g[i]])
+    }
+}
+";
+        let reg = ModuleRegistry::new();
+        let model = compile_source(src, &reg, Some("all_pv")).expect("compile all_pv");
+        let bound = BoundData::new()
+            .with_dim("G", 3)
+            .with_dim("N", 6)
+            .with_indices("g", &[0, 0, 1, 1, 2, 2])
+            .with_ints("y", vec![1, 2, 0, 3, 2, 1])
+            .with_ints("k_obs", vec![4]);
+        let opts = PlanEmitOptions::default();
+
+        let analyzed = analyze_plan(&model, Some(&bound), opts).expect("analyze_plan");
+        assert!(
+            !analyzed.compiled.conjugate_eliminations.is_empty(),
+            "expected Conjugate elimination on all_pv"
+        );
+        assert!(
+            !analyzed.compiled.helmert_collapses.is_empty(),
+            "expected HelmertCollapse on all_pv"
+        );
+        assert_eq!(
+            analyzed.elim_stages.len(),
+            2,
+            "expected 2 chained Eliminate stages (Conjugate + Helmert)"
+        );
+        let stage0 = &analyzed.elim_stages[0];
+        let stage1 = &analyzed.elim_stages[1];
+        assert_eq!(
+            stage1.var_supports.len(),
+            stage0.kept_dim,
+            "stage 1 input dim must match stage 0 kept_dim"
+        );
+        assert_eq!(
+            stage1.var_supports.as_slice(),
+            &stage0.var_supports[..stage0.kept_dim],
+            "chained Eliminate stages MUST NOT permute surviving coordinate supports"
+        );
+
+        let plan =
+            emit_declarative_plan(&model, Some(&bound), opts).expect("emit_declarative_plan");
+        let pair = emit_rewrite_pair(&model, Some(&bound), opts).expect("emit_rewrite_pair");
+
+        // Verify serialized JSON structure of chained Eliminate nodes in both `plan` and `pair.after`.
+        for doc in [&plan, &pair.after] {
+            let val = serde_json::to_value(doc).expect("serialize plan JSON");
+            let nodes = val["nodes"].as_array().expect("nodes array");
+            let elim_nodes: Vec<&serde_json::Value> = nodes
+                .iter()
+                .filter(|n| n["op"] == "Eliminate" || n["kind"] == "Eliminate")
+                .collect();
+            assert_eq!(
+                elim_nodes.len(),
+                2,
+                "expected 2 Eliminate nodes in plan: {val}"
+            );
+            let s0_sup = elim_nodes[0]["var_supports"]
+                .as_array()
+                .expect("s0 var_supports");
+            let s0_kept = usize::try_from(elim_nodes[0]["kept_dim"].as_u64().expect("s0 kept_dim"))
+                .expect("s0 kept_dim fits usize");
+            let s1_sup = elim_nodes[1]["var_supports"]
+                .as_array()
+                .expect("s1 var_supports");
+            assert_eq!(s1_sup.as_slice(), &s0_sup[..s0_kept]);
+        }
+    }
 }

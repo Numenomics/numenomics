@@ -8663,12 +8663,14 @@ fn verify_thin_qr(
         if pre_v.id == w.beta_var {
             if post_v.id != w.theta_var
                 || post_v.kind != VarKind::Param
+                || post_v.ty.stage != Stage::Param
                 || post_v.ty.dtype != Dtype::Real
                 || post_v.ty.support != Support::Real
                 || post_v.ty.dims.as_slice() != [w.pred_dim]
+                || post_v.init.is_some()
             {
                 return Err(invalid(
-                    "replacement state var theta must be unconstrained Param Real[pred_dim]".into(),
+                    "replacement state var theta must be unconstrained Param Real[pred_dim] with Stage::Param and no init".into(),
                 ));
             }
             if post_v.name.trim().is_empty()
@@ -14884,6 +14886,249 @@ mod tests {
         assert!(
             verify_certificate(&kgp_pre, &kgp_extra, &seal_kgp(&kgp_extra)).is_err(),
             "verify_kronecker_gp MUST reject extra variable in Potential.scope"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn verify_thin_qr_rejects_tampered_theta_stage_or_init() {
+        use numenomics_model::{KernelId, Size, Ty, VarDecl};
+
+        let sp = SourceSpan::SYNTHETIC;
+        let mut model = Model::new("thin_qr_tamper", None, sp);
+        let n_dim = model.add_dim("N", Size::Static(4), DimKind::Set, sp);
+        let p_dim = model.add_dim("P", Size::Static(2), DimKind::Set, sp);
+        let x_v = model.add_var(
+            "X",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![n_dim, p_dim],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            sp,
+        );
+        let y_v = model.add_var(
+            "y",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![n_dim],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            sp,
+        );
+        let beta_v = model.add_var(
+            "beta",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![p_dim],
+                support: Support::Real,
+                stage: Stage::Param,
+            },
+            None,
+            sp,
+        );
+        let x_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(x_v),
+                dims: vec![],
+            },
+            sp,
+        );
+        let beta_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(beta_v),
+                dims: vec![],
+            },
+            sp,
+        );
+        let y_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(y_v),
+                dims: vec![],
+            },
+            sp,
+        );
+        let zero_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(0.0)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let one_e = model.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(1.0)),
+                dims: vec![],
+            },
+            sp,
+        );
+        let x_beta_e = model.exprs.push(
+            ExprKind::Contract {
+                inputs: vec![(x_e, vec![0, 1]), (beta_e, vec![1])],
+                output: vec![0],
+            },
+            sp,
+        );
+        model.factors = vec![
+            Factor {
+                id: FactorId(0),
+                plates: vec![],
+                kind: FactorKind::Dist {
+                    value: beta_e,
+                    family: DistFamily::Normal,
+                    args: vec![zero_e, one_e],
+                    role: FactorRole::Latent,
+                },
+                modifier: None,
+                span: sp,
+            },
+            Factor {
+                id: FactorId(1),
+                plates: vec![],
+                kind: FactorKind::Dist {
+                    value: y_e,
+                    family: DistFamily::Normal,
+                    args: vec![x_beta_e, one_e],
+                    role: FactorRole::Observed,
+                },
+                modifier: None,
+                span: sp,
+            },
+        ];
+
+        let pre = model.to_constrained_density();
+        let theta_v = VarId(99);
+        let mut post = pre.clone();
+        post.state_vars[0] = VarDecl {
+            id: theta_v,
+            name: "beta__qr_theta".into(),
+            kind: VarKind::Param,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: vec![p_dim],
+                support: Support::Real,
+                stage: Stage::Param,
+            },
+            init: None,
+            span: sp,
+        };
+        let q_ast_e = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(THIN_QR_Q_AST_KERNEL),
+                args: vec![x_e],
+            },
+            sp,
+        );
+        let r_ast_inv_e = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(THIN_QR_R_AST_INV_KERNEL),
+                args: vec![x_e],
+            },
+            sp,
+        );
+        let theta_e = post.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(theta_v),
+                dims: vec![],
+            },
+            sp,
+        );
+        let beta_init = post.exprs.push(
+            ExprKind::Contract {
+                inputs: vec![(r_ast_inv_e, vec![0, 1]), (theta_e, vec![1])],
+                output: vec![0],
+            },
+            sp,
+        );
+        let q_theta_e = post.exprs.push(
+            ExprKind::Contract {
+                inputs: vec![(q_ast_e, vec![0, 1]), (theta_e, vec![1])],
+                output: vec![0],
+            },
+            sp,
+        );
+        let jac_e = post.exprs.push(
+            ExprKind::Call {
+                kernel: KernelId::new(THIN_QR_LOG_ABS_DET_INV_KERNEL),
+                args: vec![x_e],
+            },
+            sp,
+        );
+        post.deterministic_vars.push(VarDecl {
+            id: beta_v,
+            name: "beta".into(),
+            kind: VarKind::Deterministic,
+            ty: Ty {
+                dtype: Dtype::Real,
+                dims: vec![p_dim],
+                support: Support::Real,
+                stage: Stage::Param,
+            },
+            init: Some(beta_init),
+            span: sp,
+        });
+        post.factors[1].kind = FactorKind::Dist {
+            value: y_e,
+            family: DistFamily::Normal,
+            args: vec![q_theta_e, one_e],
+            role: FactorRole::Observed,
+        };
+        post.factors.push(Factor {
+            id: FactorId(2),
+            plates: vec![],
+            kind: FactorKind::Potential {
+                expr: jac_e,
+                scope: vec![x_v],
+                role: PotentialRole::Raw,
+            },
+            modifier: None,
+            span: sp,
+        });
+
+        let w = ThinQrWitness {
+            beta_var: beta_v,
+            theta_var: theta_v,
+            design_var: x_v,
+            obs_dim: n_dim,
+            pred_dim: p_dim,
+            q_ast_expr: q_ast_e,
+            r_ast_inv_expr: r_ast_inv_e,
+            jacobian_factor_id: FactorId(2),
+            rewritten_sites: vec![(x_beta_e, q_theta_e)],
+        };
+        let seal = |po: &Density<Constrained>| {
+            RewriteCertificate::seal(
+                RULE_THIN_QR,
+                THEOREM_THIN_QR,
+                pre.model_hash,
+                pre.content_hash(),
+                po.content_hash(),
+                CertWitness::ThinQr(w.clone()),
+            )
+        };
+        verify_certificate(&pre, &post, &seal(&post)).expect("valid thin_qr must pass");
+
+        // Tamper 1: forge `theta.ty.stage = Stage::Data` -> MUST be rejected.
+        let mut bad_stage = post.clone();
+        bad_stage.state_vars[0].ty.stage = Stage::Data;
+        assert!(
+            verify_certificate(&pre, &bad_stage, &seal(&bad_stage)).is_err(),
+            "verify_thin_qr MUST reject theta with Stage::Data"
+        );
+
+        // Tamper 2: forge `theta.init = Some(...)` -> MUST be rejected.
+        let mut bad_init = post;
+        bad_init.state_vars[0].init = Some(zero_e);
+        assert!(
+            verify_certificate(&pre, &bad_init, &seal(&bad_init)).is_err(),
+            "verify_thin_qr MUST reject theta with non-None init"
         );
     }
 }

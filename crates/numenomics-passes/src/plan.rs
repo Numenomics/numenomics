@@ -2508,9 +2508,20 @@ fn verify_thin_qr_wrapper_matches_cert(
     let det_ok = post.deterministic_vars.last().is_some_and(|dv| {
         dv.id == qr.beta_var && dv.name == qr.beta_name && dv.ty.dims.as_slice() == [qr.pred_dim]
     });
-    if !theta_ok || !det_ok {
+    let recon_ok = post
+        .deterministic_vars
+        .last()
+        .and_then(|dv| dv.init)
+        .is_some_and(|init| {
+            matches!(
+                &qr.rewrite.reconstruct.kind,
+                KernelKind::Deterministic { bindings }
+                    if bindings.as_slice() == [(qr.beta_var, init)]
+            )
+        });
+    if !theta_ok || !det_ok || !recon_ok {
         return Err(CertError::InvalidThinQr(format!(
-            "ThinQrRewrite `{}` post state/deterministic bindings diverge from witness",
+            "ThinQrRewrite `{}` post state/deterministic bindings or reconstruct kernel diverge from witness",
             qr.beta_name
         )));
     }
@@ -2993,6 +3004,19 @@ fn verify_non_center_wrapper_matches_post(nc: &NonCenterRewrite) -> Result<(), C
             nc.centered_name
         )));
     }
+    let recon_ok = binding.init.is_some_and(|init| {
+        matches!(
+            &nc.rewrite.reconstruct.kind,
+            KernelKind::Deterministic { bindings }
+                if bindings.as_slice() == [(nc.centered_var, init)]
+        )
+    });
+    if !recon_ok {
+        return Err(CertError::InvalidNonCenter(format!(
+            "NonCenterRewrite `{}` reconstruct kernel diverges from certified deterministic binding",
+            nc.centered_name
+        )));
+    }
     Ok(())
 }
 
@@ -3152,5 +3176,74 @@ model schools[School](y: real[School]) {
                 .admit(&rewrite, &elim.certificate)
                 .expect("allowed without --certified");
         }
+    }
+
+    #[test]
+    fn verify_plan_certificates_rejects_forged_identity_reconstruct_on_thin_qr_and_non_center() {
+        let reg = ModuleRegistry::new();
+
+        // 1. ThinQrRewrite with forged `KernelKind::Identity` reconstruct kernel -> REJECTED.
+        let qr_src = r"
+model qr_tamper[N, P](X: real[N, P], y: real[N]) {
+    beta: real[P] ~ normal(0, 5)
+    sigma: positive ~ exponential(1)
+    eta = X @ beta
+    plate i in N {
+        observe y[i] ~ normal(eta[i], sigma)
+    }
+}
+";
+        let qr_model = compile_source(qr_src, &reg, Some("qr_tamper")).expect("compile qr");
+        // Strongly correlated 2-column design matrix to trigger Thin-QR.
+        let x_data = vec![
+            1.0, 1.01, 2.0, 2.02, 3.0, 2.98, 4.0, 4.01, 5.0, 4.99, 6.0, 6.02,
+        ];
+        let qr_bound = BoundData::new()
+            .with_dim("N", 6)
+            .with_dim("P", 2)
+            .with_reals("X", x_data)
+            .with_reals("y", vec![1.0, 2.1, 2.9, 4.2, 5.0, 6.1]);
+        let mut qr_plan =
+            compile_plan_for_data(&qr_model, CompileOptions::default(), Some(&qr_bound))
+                .expect("compile qr plan");
+        assert!(
+            !qr_plan.thin_qr_rewrites.is_empty(),
+            "expected Thin-QR to fire on correlated X"
+        );
+        qr_plan
+            .replay_certificates()
+            .expect("untampered Thin-QR plan passes");
+        qr_plan.thin_qr_rewrites[0].rewrite.reconstruct.kind = KernelKind::Identity;
+        assert!(
+            qr_plan.replay_certificates().is_err(),
+            "verify_thin_qr_wrapper_matches_cert MUST reject forged KernelKind::Identity"
+        );
+
+        // 2. NonCenterRewrite with forged `KernelKind::Identity` reconstruct kernel -> REJECTED.
+        let nc_src = r"
+model nc_tamper[G, N](g: index[G][N], y: int[N]) {
+    mu ~ normal(0, 5)
+    tau: positive ~ half_normal(2)
+    alpha: real[G] ~ normal(mu, tau)
+    plate i in N {
+        observe y[i] ~ poisson_log(alpha[g[i]])
+    }
+}
+";
+        let nc_model = compile_source(nc_src, &reg, Some("nc_tamper")).expect("compile nc");
+        let mut nc_plan =
+            compile_plan(&nc_model, CompileOptions::default()).expect("compile nc plan");
+        assert!(
+            !nc_plan.non_centerings.is_empty(),
+            "expected NonCenter to fire on hierarchical Poisson model"
+        );
+        nc_plan
+            .replay_certificates()
+            .expect("untampered NonCenter plan passes");
+        nc_plan.non_centerings[0].rewrite.reconstruct.kind = KernelKind::Identity;
+        assert!(
+            nc_plan.replay_certificates().is_err(),
+            "verify_non_center_wrapper_matches_post MUST reject forged KernelKind::Identity"
+        );
     }
 }

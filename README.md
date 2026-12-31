@@ -308,7 +308,7 @@ python3 scripts/bump_version.py --check
 bash crates/numenomics-kernels/proofs/verify.sh
 ```
 
-**Cargo build profiles:** `--release` uses parallel incremental compilation (`lto = "off"`, `codegen-units = 16`, `incremental = true`) for fast local iteration. Use `--profile dist` (`cargo build --profile dist`) for final distribution and official bake-off binaries (`lto = "fat"`, `codegen-units = 1`, `panic = "unwind"`). For standalone batch CLI and benchmark binaries only (never shared FFI/Python/R libraries or `numenomics mcp`), an opt-in `--profile dist-bin` (`panic = "abort"`) is also provided, alongside the profile-guided optimization pipeline in [`scripts/build_pgo.py`](scripts/build_pgo.py).
+**Cargo build profiles:** `--release` uses parallel incremental compilation (`lto = "off"`, `codegen-units = 16`, `incremental = true`) for fast local iteration. Use `--profile dist` (`cargo build --profile dist`) for final distribution and benchmark binaries (`lto = "fat"`, `codegen-units = 1`, `panic = "unwind"`). For standalone batch CLI and benchmark binaries only (never shared FFI/Python/R libraries or `numenomics mcp`), an opt-in `--profile dist-bin` (`panic = "abort"`) is also provided, alongside the profile-guided optimization pipeline in [`scripts/build_pgo.py`](scripts/build_pgo.py).
 
 ## License
 

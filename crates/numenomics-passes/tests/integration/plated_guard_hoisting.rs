@@ -260,6 +260,9 @@ model student_t_reg[N](x: real[N], y: real[N]) {
         1,
     );
 
+    // 0 scalar CondBranches (support guards hoisted); at most 3 batched CondBranches for the
+    // cancellation-free `NegBinomial2Log` numerical-stability switches (`log_p0` Poisson limit,
+    // `log_harm`, and large-`phi` rising-factorial asymptotic).
     assert_full_parity(
         r"
 model neg_binom2_log_reg[N](x: real[N], y: int[N]) {
@@ -280,7 +283,7 @@ model neg_binom2_log_reg[N](x: real[N], y: int[N]) {
             .with_ints("y", y_counts.clone()),
         &[0.8, 0.25, 0.5],
         0,
-        0,
+        3,
     );
 
     assert_full_parity(

@@ -1389,14 +1389,18 @@ impl Program {
                     n_lanes,
                 } => {
                     let nw = branch.batch_work_len(*n_lanes);
-                    branch.forward_batch_cols_with_scratch::<FMA>(
-                        cols,
-                        *n_lanes,
-                        done,
-                        out,
-                        &mut aux[batch.aux..batch.aux + nw],
-                        lane_scratch,
-                    );
+                    // SAFETY: `FMA == true` is only instantiated inside the runtime-checked
+                    // AVX2 + FMA runner.
+                    unsafe {
+                        branch.forward_batch_cols_with_scratch::<FMA>(
+                            cols,
+                            *n_lanes,
+                            done,
+                            out,
+                            &mut aux[batch.aux..batch.aux + nw],
+                            lane_scratch,
+                        );
+                    }
                 }
                 Op::SelectBatch {
                     cmp,
@@ -2479,15 +2483,19 @@ impl Program {
                     n_lanes,
                 } => {
                     let nw = branch.batch_work_len(*n_lanes);
-                    branch.vjp_batch_cols_with_scratch::<FMA>(
-                        cols,
-                        *n_lanes,
-                        constants.clone(),
-                        done,
-                        &mut aux[batch.aux..batch.aux + nw],
-                        g,
-                        lane_scratch,
-                    );
+                    // SAFETY: `FMA == true` is only instantiated inside the runtime-checked
+                    // AVX2 + FMA runner.
+                    unsafe {
+                        branch.vjp_batch_cols_with_scratch::<FMA>(
+                            cols,
+                            *n_lanes,
+                            constants.clone(),
+                            done,
+                            &mut aux[batch.aux..batch.aux + nw],
+                            g,
+                            lane_scratch,
+                        );
+                    }
                 }
                 Op::SelectBatch {
                     cmp,

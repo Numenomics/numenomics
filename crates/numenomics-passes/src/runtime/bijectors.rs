@@ -89,10 +89,52 @@ pub(super) enum VarBijector {
     },
 }
 
+/// Overflow-checked strictly lower-triangular entry count `k * (k - 1) / 2`.
+#[inline]
+pub(crate) const fn checked_strict_lower_tri_len(k: usize) -> Option<usize> {
+    if k < 2 {
+        return Some(0);
+    }
+    let km1 = k - 1;
+    if k.is_multiple_of(2) {
+        (k / 2).checked_mul(km1)
+    } else {
+        k.checked_mul(km1 / 2)
+    }
+}
+
+/// Overflow-checked lower-triangular entry count `k * (k + 1) / 2`.
+#[inline]
+pub(crate) const fn checked_lower_tri_len(k: usize) -> Option<usize> {
+    if k.is_multiple_of(2) {
+        match k.checked_add(1) {
+            Some(kp1) => (k / 2).checked_mul(kp1),
+            None => None,
+        }
+    } else {
+        k.checked_mul(k / 2 + 1)
+    }
+}
+
+/// Overflow-checked packed lower-triangular entry count in a `rows × cols` matrix (`cols ≤ rows`).
+#[inline]
+pub(crate) const fn checked_chol_cov_packed_len(rows: usize, cols: usize) -> Option<usize> {
+    if cols > rows {
+        return None;
+    }
+    match (rows.checked_mul(cols), checked_strict_lower_tri_len(cols)) {
+        (Some(rc), Some(tri)) => rc.checked_sub(tri),
+        _ => None,
+    }
+}
+
 /// Number of unconstrained packed lower-triangular entries in an `rows × cols` matrix (`cols ≤ rows`).
 #[inline]
 pub(crate) const fn chol_cov_packed_len(rows: usize, cols: usize) -> usize {
-    rows * cols - cols * cols.saturating_sub(1) / 2
+    match checked_chol_cov_packed_len(rows, cols) {
+        Some(len) => len,
+        None => panic!("chol_cov_packed_len overflow or cols > rows"),
+    }
 }
 
 impl VarBijector {
@@ -108,9 +150,19 @@ impl VarBijector {
             Self::Simplex { rows, dim } | Self::ZeroSum { rows, dim } => {
                 rows * dim.saturating_sub(1)
             }
-            Self::CholCorr { count, dim } => count * (dim * dim.saturating_sub(1) / 2),
+            Self::CholCorr { count, dim } => {
+                let Some(tri) = checked_strict_lower_tri_len(dim) else {
+                    panic!("CholCorr unconstrained_len overflow");
+                };
+                count * tri
+            }
             Self::SpdChol { count, rows, cols } => count * chol_cov_packed_len(rows, cols),
-            Self::Spd { count, dim } => count * (dim * (dim + 1) / 2),
+            Self::Spd { count, dim } => {
+                let Some(tri) = checked_lower_tri_len(dim) else {
+                    panic!("Spd unconstrained_len overflow");
+                };
+                count * tri
+            }
         }
     }
 
@@ -631,7 +683,12 @@ pub(super) fn resolve_var_bijector(
         }
         BijectorKind::CholCorr { dim } => {
             let dim_len = resolve_dim_len_checked(&plan.model, *dim, &data.dim_sizes)?;
-            let mat_len = dim_len * dim_len;
+            let mat_len = dim_len.checked_mul(dim_len).ok_or_else(|| {
+                format!("CholCorr `{var_name}` matrix size {dim_len}*{dim_len} overflows usize")
+            })?;
+            let packed = checked_strict_lower_tri_len(dim_len).ok_or_else(|| {
+                format!("CholCorr `{var_name}` packed size for dim {dim_len} overflows usize")
+            })?;
             let n = var.ty.dims.len();
             if dim_len == 0
                 || !c_len.is_multiple_of(mat_len)
@@ -643,15 +700,23 @@ pub(super) fn resolve_var_bijector(
                     "CholCorr `{var_name}` constrained len {c_len} incompatible with trailing {dim_len}*{dim_len}"
                 ));
             }
+            let count = c_len / mat_len;
+            if count.checked_mul(packed).is_none() {
+                return Err(format!(
+                    "CholCorr `{var_name}` unconstrained len {count}*{packed} overflows usize"
+                ));
+            }
             Ok(VarBijector::CholCorr {
-                count: c_len / mat_len,
+                count,
                 dim: dim_len,
             })
         }
         BijectorKind::SpdChol { rows, cols } => {
             let m = resolve_dim_len_checked(&plan.model, *rows, &data.dim_sizes)?;
             let n = resolve_dim_len_checked(&plan.model, *cols, &data.dim_sizes)?;
-            let mat_len = m * n;
+            let mat_len = m.checked_mul(n).ok_or_else(|| {
+                format!("SpdChol `{var_name}` matrix size {m}*{n} overflows usize")
+            })?;
             let nd = var.ty.dims.len();
             if m == 0
                 || n == 0
@@ -665,15 +730,29 @@ pub(super) fn resolve_var_bijector(
                     "SpdChol `{var_name}` requires rows >= cols >= 1 and trailing dims [{m}, {n}], got len {c_len}"
                 ));
             }
+            let packed = checked_chol_cov_packed_len(m, n).ok_or_else(|| {
+                format!("SpdChol `{var_name}` packed size for {m}x{n} overflows usize")
+            })?;
+            let count = c_len / mat_len;
+            if count.checked_mul(packed).is_none() {
+                return Err(format!(
+                    "SpdChol `{var_name}` unconstrained len {count}*{packed} overflows usize"
+                ));
+            }
             Ok(VarBijector::SpdChol {
-                count: c_len / mat_len,
+                count,
                 rows: m,
                 cols: n,
             })
         }
         BijectorKind::Spd { dim } => {
             let dim_len = resolve_dim_len_checked(&plan.model, *dim, &data.dim_sizes)?;
-            let mat_len = dim_len * dim_len;
+            let mat_len = dim_len.checked_mul(dim_len).ok_or_else(|| {
+                format!("Spd `{var_name}` matrix size {dim_len}*{dim_len} overflows usize")
+            })?;
+            let packed = checked_lower_tri_len(dim_len).ok_or_else(|| {
+                format!("Spd `{var_name}` packed size for dim {dim_len} overflows usize")
+            })?;
             let n = var.ty.dims.len();
             if dim_len == 0
                 || !c_len.is_multiple_of(mat_len)
@@ -685,8 +764,14 @@ pub(super) fn resolve_var_bijector(
                     "Spd `{var_name}` constrained len {c_len} incompatible with trailing {dim_len}*{dim_len}"
                 ));
             }
+            let count = c_len / mat_len;
+            if count.checked_mul(packed).is_none() {
+                return Err(format!(
+                    "Spd `{var_name}` unconstrained len {count}*{packed} overflows usize"
+                ));
+            }
             Ok(VarBijector::Spd {
-                count: c_len / mat_len,
+                count,
                 dim: dim_len,
             })
         }
@@ -2017,5 +2102,39 @@ mod tests {
             spd2.forward(&[20.0, 20.0, -40.0], &mut x4).is_err(),
             "Spd 2x2 must reject singular matrix from FP absorption"
         );
+    }
+
+    #[test]
+    fn plated_matrix_supports_overflow_dim_returns_err_without_panic() {
+        let huge_k = 1_usize << (usize::BITS / 2);
+        let reg = numenomics_syntax::ModuleRegistry::new();
+        for (name, decl) in [
+            (
+                "plated_chol_corr_ovf",
+                "plate g in G { L[g]: chol_corr[K] ~ flat() }",
+            ),
+            ("plated_spd_ovf", "plate g in G { S[g]: spd[K] ~ flat() }"),
+            (
+                "plated_chol_cov_ovf",
+                "plate g in G { C[g]: chol_cov[K, K] ~ flat() }",
+            ),
+        ] {
+            let src = format!(
+                r"
+model {name}[G, K] {{
+    {decl}
+}}
+"
+            );
+            let model = numenomics_syntax::compile_source(&src, &reg, Some(name)).expect("compile");
+            let plan = crate::compile_plan(&model, crate::CompileOptions::default()).expect("plan");
+            let bound = BoundData::new().with_dim("G", 0).with_dim("K", huge_k);
+            let err = crate::ReducedPosterior::bind(plan, &bound)
+                .expect_err("G=0, K=2^(BITS/2) matrix bijector MUST return Err without panic");
+            assert!(
+                err.contains("overflow") || err.contains("incompatible") || err.contains("invalid"),
+                "{name}: unexpected error message: {err}"
+            );
+        }
     }
 }
