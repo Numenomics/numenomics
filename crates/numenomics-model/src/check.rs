@@ -8,8 +8,10 @@
 //! - Rejects cyclic `Support` bound dependencies and stage violations (`Static < Data < Param < Draw`).
 
 use crate::expr::{
-    Atom, DensityKernel, ExprKind, ExprStore, LinOp, Literal, MATRIX_INVERSE_KERNEL, MapOp,
-    QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, SCATTER_KERNEL, ScanOutput, VEC_LIKE_KERNEL, is_ode_kernel,
+    Atom, DensityKernel, ExprKind, ExprStore, HELMERT_COLLAPSED_PRIOR_KERNEL, LinOp, Literal,
+    MATRIX_INVERSE_KERNEL, MapOp, PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL,
+    QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, SCATTER_KERNEL, ScanOutput, THIN_QR_LOG_ABS_DET_INV_KERNEL,
+    THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL, VEC_LIKE_KERNEL, is_ode_kernel,
     is_rk45_ode_kernel, parse_user_ode_kernel,
 };
 use crate::factor::{DistFamily, DistModifier, Factor, FactorKind, FactorRole, PotentialRole};
@@ -1015,7 +1017,12 @@ impl<'a> Checker<'a> {
         // Inside `plates`, `value` is already evaluated per plate instance (via `PlateIndex`),
         // so `val_ty.dims` must match the distribution's intrinsic event rank directly.
         let expected_event_rank = family.event_rank();
-        if val_ty.dims.len() != expected_event_rank {
+        let allow_2d_kron_mv_normal = matches!(
+            family,
+            DistFamily::MvNormal | DistFamily::MvNormalChol | DistFamily::MvNormalPrec
+        ) && val_ty.dims.len() == 2
+            && arg_tys.get(1).is_some_and(|cov_ty| cov_ty.dims.len() == 4);
+        if val_ty.dims.len() != expected_event_rank && !allow_2d_kron_mv_normal {
             self.err(
                 CheckErrorKind::PlateMismatch,
                 factor.span,
@@ -1148,6 +1155,31 @@ impl<'a> Checker<'a> {
                             factor.span,
                             format!(
                                 "`{}` matrix/LinOp dims {:?} must be [{d:?}, {d:?}]",
+                                family.as_str(),
+                                arg_tys[1].dims
+                            ),
+                        );
+                    }
+                } else if val_ty.dims.len() == 2 {
+                    let d1 = val_ty.dims[0];
+                    let d2 = val_ty.dims[1];
+                    if !arg_tys[0].dims.is_empty() && arg_tys[0].dims != [d1, d2] {
+                        self.err(
+                            CheckErrorKind::DimMismatch,
+                            factor.span,
+                            format!(
+                                "`{}` 2D grid mean dims {:?} must be scalar or [{d1:?}, {d2:?}]",
+                                family.as_str(),
+                                arg_tys[0].dims
+                            ),
+                        );
+                    }
+                    if arg_tys[1].dims != [d1, d2, d1, d2] {
+                        self.err(
+                            CheckErrorKind::DimMismatch,
+                            factor.span,
+                            format!(
+                                "`{}` 2D grid Kronecker LinOp dims {:?} must be [{d1:?}, {d2:?}, {d1:?}, {d2:?}]",
                                 family.as_str(),
                                 arg_tys[1].dims
                             ),
@@ -1686,8 +1718,28 @@ impl<'a> Checker<'a> {
         if kernel == SCATTER_KERNEL {
             return self.infer_scatter_call(&arg_tys, stage, span);
         }
-        if kernel == QR_THIN_Q_KERNEL || kernel == QR_THIN_R_KERNEL {
+        if kernel == QR_THIN_Q_KERNEL
+            || kernel == QR_THIN_R_KERNEL
+            || kernel == THIN_QR_Q_AST_KERNEL
+            || kernel == THIN_QR_R_AST_INV_KERNEL
+            || kernel == THIN_QR_LOG_ABS_DET_INV_KERNEL
+        {
             return self.infer_qr_thin_call(kernel, &arg_tys, span);
+        }
+        if kernel == HELMERT_COLLAPSED_PRIOR_KERNEL {
+            return Ty::scalar_real(stage);
+        }
+        if kernel == PARTIAL_CENTER_FWD_KERNEL {
+            let out_dims = arg_tys.get(2).map_or_else(Vec::new, |t| t.dims.clone());
+            return Ty {
+                dtype: Dtype::Real,
+                dims: out_dims,
+                support: Support::Real,
+                stage,
+            };
+        }
+        if kernel == PARTIAL_CENTER_PRIOR_KERNEL {
+            return Ty::scalar_real(stage);
         }
         if kernel == MATRIX_INVERSE_KERNEL {
             return self.infer_matrix_inverse_call(&arg_tys, span);
@@ -2501,8 +2553,10 @@ impl<'a> Checker<'a> {
                 format!("`{kernel}` matrix must be numeric, got {:?}", mat_ty.dtype),
             );
         }
-        let out_dims = if kernel == QR_THIN_Q_KERNEL {
+        let out_dims = if kernel == QR_THIN_Q_KERNEL || kernel == THIN_QR_Q_AST_KERNEL {
             vec![mat_ty.dims[0], mat_ty.dims[1]]
+        } else if kernel == THIN_QR_LOG_ABS_DET_INV_KERNEL {
+            Vec::new()
         } else {
             vec![mat_ty.dims[1], mat_ty.dims[1]]
         };
@@ -3073,9 +3127,26 @@ impl<'a> Checker<'a> {
             LinOp::Kron(a, b) => {
                 let ta = self.check_linop(a, active_plates, span);
                 let tb = self.check_linop(b, active_plates, span);
+                let dims = if ta.dims.len() == 2
+                    && ta.dims[0] == ta.dims[1]
+                    && tb.dims.len() == 2
+                    && tb.dims[0] == tb.dims[1]
+                {
+                    vec![ta.dims[0], tb.dims[0], ta.dims[0], tb.dims[0]]
+                } else {
+                    self.err(
+                        CheckErrorKind::InvalidLinOp,
+                        span,
+                        format!(
+                            "LinOp::Kron expects two 2D square operators, got {:?} and {:?}",
+                            ta.dims, tb.dims
+                        ),
+                    );
+                    ta.dims
+                };
                 Ty {
                     dtype: Dtype::Real,
-                    dims: ta.dims,
+                    dims,
                     support: Support::Real,
                     stage: ta.stage.join(tb.stage),
                 }
@@ -3525,7 +3596,16 @@ where
             | LinOp::LowRank { dim, .. }
             | LinOp::Kernel { dim, .. } => Ok(vec![*dim, *dim]),
             LinOp::StateSpace { seq_dim, .. } => Ok(vec![*seq_dim, *seq_dim]),
-            LinOp::Kron(a, _) | LinOp::Scale { op: a, .. } => linop_dims(exprs, a, var_dims),
+            LinOp::Kron(a, b) => {
+                let da = linop_dims(exprs, a, var_dims)?;
+                let db = linop_dims(exprs, b, var_dims)?;
+                if da.len() == 2 && da[0] == da[1] && db.len() == 2 && db[0] == db[1] {
+                    Ok(vec![da[0], db[0], da[0], db[0]])
+                } else {
+                    Ok(da)
+                }
+            }
+            LinOp::Scale { op: a, .. } => linop_dims(exprs, a, var_dims),
             LinOp::BlockDiag { dim, block } => {
                 let mut dims = vec![*dim];
                 dims.extend(linop_dims(exprs, block, var_dims)?);
@@ -3654,14 +3734,17 @@ where
             if (name == VEC_LIKE_KERNEL || name == SCATTER_KERNEL) && !args.is_empty() {
                 return infer_expr_dims(exprs, args[0], var_dims);
             }
-            if name == QR_THIN_Q_KERNEL && args.len() == 1 {
+            if (name == QR_THIN_Q_KERNEL || name == THIN_QR_Q_AST_KERNEL) && args.len() == 1 {
                 return infer_expr_dims(exprs, args[0], var_dims);
             }
-            if name == QR_THIN_R_KERNEL && args.len() == 1 {
+            if (name == QR_THIN_R_KERNEL || name == THIN_QR_R_AST_INV_KERNEL) && args.len() == 1 {
                 let dims = infer_expr_dims(exprs, args[0], var_dims)?;
                 if dims.len() == 2 {
                     return Ok(vec![dims[1], dims[1]]);
                 }
+            }
+            if name == PARTIAL_CENTER_FWD_KERNEL && args.len() >= 4 {
+                return infer_expr_dims(exprs, args[2], var_dims);
             }
             if name == MATRIX_INVERSE_KERNEL && args.len() == 1 {
                 return infer_expr_dims(exprs, args[0], var_dims);

@@ -850,13 +850,38 @@ impl<'a> Lowerer<'a> {
             value_expr = self.gather_expr(&value_expr, d, 0, &p_idx, target.span);
         }
 
+        // Pre-lower builtin distribution arguments (implicit plates are never in `scope`) so
+        // 2D Kronecker `mv_normal(m, kron(K1, K2))` can detect its rank-4 covariance LinOp and
+        // preserve event rank 2 instead of lifting the leading grid dimension into a plate.
+        let lowered_builtin_args = if builtin_family.is_some() {
+            let mut lowered = Vec::with_capacity(dist.args.len());
+            for arg in &dist.args {
+                lowered.push(self.lower_expr(arg, scope)?);
+            }
+            Some(lowered)
+        } else {
+            None
+        };
+
         // Lift any remaining non-event extra_dims into implicit plates (e.g. `w1: real[In, H] ~ normal(0, 1)`).
         // For custom `dist` definitions that index, reduce, or contract their value binder
         // (directly or via helper `fn`s, such as Spatial ICAR `phi: real[Region] ~ icar_prior(tau, node1, node2)`),
         // pass the full unlifted tensor value instead of gathering it down to a scalar.
         // Elementwise custom `dist`s keep `event_rank = 0` so `ordered[K]`/`simplex[K]` still lift cleanly.
         let event_rank = if let Some(family) = builtin_family {
-            family.event_rank()
+            let is_2d_kron_mv_normal = matches!(
+                family,
+                DistFamily::MvNormal | DistFamily::MvNormalChol | DistFamily::MvNormalPrec
+            ) && value_expr.ty.dims.len() == 2
+                && lowered_builtin_args
+                    .as_ref()
+                    .and_then(|a| a.get(1))
+                    .is_some_and(|cov| cov.ty.dims.len() == 4);
+            if is_2d_kron_mv_normal {
+                2
+            } else {
+                family.event_rank()
+            }
         } else if let Some((_, dist_def, dist_file)) = custom_dist {
             if self.dist_uses_tensor_value(dist_def, dist_file) {
                 value_expr.ty.dims.len()
@@ -931,12 +956,11 @@ impl<'a> Lowerer<'a> {
         }
 
         let family = builtin_family.expect("checked above");
-        // Lower distribution arguments
-        let mut arg_ids = Vec::with_capacity(dist.args.len());
-        for arg in &dist.args {
-            let lowered = self.lower_expr(arg, scope)?;
-            arg_ids.push(lowered.id);
-        }
+        let arg_ids: Vec<ExprId> = lowered_builtin_args
+            .expect("pre-lowered above")
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
 
         let lowered_mod = self.lower_dist_modifiers(modifiers, None, scope)?;
         self.model.add_factor_with_modifier(
@@ -1574,17 +1598,26 @@ impl<'a> Lowerer<'a> {
                     expr.span,
                 )),
                 Some(Binding::Var(vid)) => {
-                    let ty = self
-                        .model
-                        .var(*vid)
-                        .map_or_else(|| Ty::scalar_real(Stage::Static), |v| v.ty.clone());
+                    let (ty, linop) = self.model.var(*vid).map_or_else(
+                        || (Ty::scalar_real(Stage::Static), None),
+                        |v| {
+                            let lo = if v.kind == VarKind::Deterministic {
+                                v.init
+                                    .and_then(|eid| self.expr_info.get(eid.0 as usize))
+                                    .and_then(|info| info.linop.clone())
+                            } else {
+                                None
+                            };
+                            (v.ty.clone(), lo)
+                        },
+                    );
                     let mut out = self.push_expr(
                         ExprKind::Atom {
                             atom: Atom::Ref(*vid),
                             dims: Vec::new(),
                         },
                         ty,
-                        None,
+                        linop,
                         expr.span,
                     );
                     out.missing_mask = scope.missing_masks.get(vid).cloned();
@@ -2240,7 +2273,75 @@ impl<'a> Lowerer<'a> {
             return Ok(self.push_expr(ExprKind::LinOp(linop.clone()), ty, Some(linop), span));
         }
 
+        if name == "kron" {
+            if args.len() != 2 {
+                return Err(LowerError {
+                    span,
+                    message: format!("`kron(A, B)` expects 2 LinOp arguments, got {}", args.len()),
+                });
+            }
+            let a = self.lower_expr(&args[0], scope)?;
+            let b = self.lower_expr(&args[1], scope)?;
+            let lo_a = a.linop.ok_or_else(|| LowerError {
+                span: args[0].span,
+                message: "first argument to `kron(A, B)` must be a structured LinOp".into(),
+            })?;
+            let lo_b = b.linop.ok_or_else(|| LowerError {
+                span: args[1].span,
+                message: "second argument to `kron(A, B)` must be a structured LinOp".into(),
+            })?;
+            if a.ty.dims.len() != 2
+                || a.ty.dims[0] != a.ty.dims[1]
+                || b.ty.dims.len() != 2
+                || b.ty.dims[0] != b.ty.dims[1]
+            {
+                return Err(LowerError {
+                    span,
+                    message: format!(
+                        "`kron(A, B)` requires two 2D square LinOps, got {:?} and {:?}",
+                        a.ty.dims, b.ty.dims
+                    ),
+                });
+            }
+            let d1 = a.ty.dims[0];
+            let d2 = b.ty.dims[0];
+            let linop = LinOp::Kron(Box::new(lo_a), Box::new(lo_b));
+            let ty = Ty {
+                dtype: Dtype::Real,
+                dims: vec![d1, d2, d1, d2],
+                support: Support::Real,
+                stage: a.ty.stage.join(b.ty.stage),
+            };
+            return Ok(self.push_expr(ExprKind::LinOp(linop.clone()), ty, Some(linop), span));
+        }
+
         if name == "diag" {
+            if let [v_ast, d1_ast, d2_ast] = args {
+                let v = self.lower_expr(v_ast, scope)?;
+                let d1 = expect_dim_arg(d1_ast, scope)?;
+                let d2 = expect_dim_arg(d2_ast, scope)?;
+                let one = self.model.exprs.push(
+                    ExprKind::Atom {
+                        atom: Atom::Const(Literal::Real(1.0)),
+                        dims: Vec::new(),
+                    },
+                    span,
+                );
+                let linop = LinOp::Kron(
+                    Box::new(LinOp::Diag {
+                        dim: d1,
+                        diag: v.id,
+                    }),
+                    Box::new(LinOp::Diag { dim: d2, diag: one }),
+                );
+                let ty = Ty {
+                    dtype: Dtype::Real,
+                    dims: vec![d1, d2, d1, d2],
+                    support: Support::Real,
+                    stage: v.ty.stage,
+                };
+                return Ok(self.push_expr(ExprKind::LinOp(linop.clone()), ty, Some(linop), span));
+            }
             let (v, dim) = match args {
                 [v_ast] => {
                     let v = self.lower_expr(v_ast, scope)?;
@@ -2802,6 +2903,7 @@ impl<'a> Lowerer<'a> {
                             | "softmax"
                             | "diag"
                             | "dense"
+                            | "kron"
                             | "quad_form"
                             | "log_det"
                             | "trace"

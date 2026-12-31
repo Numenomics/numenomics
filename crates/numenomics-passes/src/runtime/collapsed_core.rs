@@ -125,6 +125,8 @@ impl ReducedPosterior {
             || !self.mv_blocks.is_empty()
             || !self.nc_mv_blocks.is_empty()
             || !self.dense_gp_blocks.is_empty()
+            || !self.kronecker_gp_blocks.is_empty()
+            || !self.helmert_blocks.is_empty()
             || !self.nc_blocks.is_empty()
             || !self.nc_obs.is_empty()
         {

@@ -188,6 +188,40 @@ pub const KERNEL_DYNAMIC_BLOCK_MARGINAL: &str = "dynamic_block.sparse_marginal";
 /// (`L^T x = L^T m + z`, `z ~ N(0, I)`).
 pub const KERNEL_DYNAMIC_BLOCK_RECONSTRUCT: &str = "dynamic_block.sparse_reconstruct";
 
+/// Canonical rule identifier for Pass 5 automatic Stan-scaled thin-QR orthogonalization
+/// (`X = Q_ast R_ast`, `beta = R_ast^{-1} theta`, `pudding@7693f8fb`).
+pub const RULE_THIN_QR: &str = "pass5.thin_qr";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/V010StructuralPasses.lean`.
+pub const THEOREM_THIN_QR: &str = "NumenomicsPPL.thinQR_soundRewrite";
+
+/// Canonical rule identifier for Pass 5 Helmert intercept-mean collapse
+/// (`mu + u = mu_eff + H v`, `m | mu_eff` exact redraw, `pudding@7693f8fb`).
+pub const RULE_HELMERT_COLLAPSE: &str = "pass5.helmert_intercept_collapse";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/V010StructuralPasses.lean`.
+pub const THEOREM_HELMERT_COLLAPSE: &str = "NumenomicsPPL.helmert_interceptMean_collapse_fiberwise";
+
+/// Canonical rule identifier for Pass 5 data-informed partial centering (`alpha_g in [0, 1]`,
+/// `theta[g] = mu + sigma^(alpha_g) z[g]`, `pudding@7693f8fb`).
+pub const RULE_PARTIAL_CENTER: &str = "pass5.partial_center";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/V010StructuralPasses.lean`.
+pub const THEOREM_PARTIAL_CENTER: &str = "NumenomicsPPL.partialCenter_hierarchical_sound";
+
+/// Canonical rule identifier for Pass 4 separable Kronecker 2D GP spectral marginalization
+/// (`K_1 ⊗ K_2 + sigma^2 I`, `pudding@7693f8fb`).
+pub const RULE_KRONECKER_GP_MARGINAL: &str = "pass4.kronecker_gp_marginal";
+
+/// Canonical Lean 4 theorem proved in `pudding/lean/src/NumenomicsPPL/KroneckerGpV010.lean`.
+pub const THEOREM_KRONECKER_GP_MARGINAL: &str = "NumenomicsPPL.kron_add_noise_quadForm";
+
+/// Canonical marginal potential kernel for Pass 4 separable Kronecker 2D GP evaluation.
+pub const KERNEL_KRONECKER_GP_MARGINAL: &str = "kronecker_gp.marginal";
+
+/// Canonical spectral conditional reconstruction kernel for Pass 4 separable Kronecker 2D GP.
+pub const KERNEL_KRONECKER_GP_RECONSTRUCT: &str = "kronecker_gp.reconstruct";
+
 /// How observed data indexes into an eliminated Gaussian plate variable `alpha[plate_dim]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ObsIndexSpec {
@@ -1003,6 +1037,231 @@ impl DynamicBlockWitness {
     }
 }
 
+/// Witness payload for [`THEOREM_THIN_QR`] (`NumenomicsPPL.thinQR_soundRewrite`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThinQrWitness {
+    /// Original unconstrained regression coefficient vector `beta: real[pred_dim]`.
+    pub beta_var: VarId,
+    /// Fresh orthogonalized parameter vector `theta: real[pred_dim]` (`theta = R_ast beta`).
+    pub theta_var: VarId,
+    /// `Stage::Data` design matrix `X: real[obs_dim, pred_dim]`.
+    pub design_var: VarId,
+    /// Observation row dimension `N` (`N >= 2`).
+    pub obs_dim: DimId,
+    /// Predictor column dimension `P` (`P >= 2`, `N >= P`).
+    pub pred_dim: DimId,
+    /// Certified expression `thin_qr.q_ast(X)` in `post.exprs`.
+    pub q_ast_expr: ExprId,
+    /// Certified expression `thin_qr.r_ast_inv(X)` in `post.exprs`.
+    pub r_ast_inv_expr: ExprId,
+    /// Fresh Jacobian potential factor ID `Potential(thin_qr.log_abs_det_inv(X))` in `post.factors`.
+    pub jacobian_factor_id: FactorId,
+    /// Rewritten linear-predictor `(pre_expr, post_expr)` pairs (`X @ beta -> Q_ast @ theta`).
+    pub rewritten_sites: Vec<(ExprId, ExprId)>,
+}
+
+impl ThinQrWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.beta_var.0);
+        enc.write_u32(self.theta_var.0);
+        enc.write_u32(self.design_var.0);
+        enc.write_u32(self.obs_dim.0);
+        enc.write_u32(self.pred_dim.0);
+        enc.write_u32(self.q_ast_expr.0);
+        enc.write_u32(self.r_ast_inv_expr.0);
+        enc.write_u32(self.jacobian_factor_id.0);
+        enc.write_slice(&self.rewritten_sites, |e, &(pre_e, post_e)| {
+            e.write_u32(pre_e.0);
+            e.write_u32(post_e.0);
+        });
+    }
+}
+
+/// Witness payload for [`THEOREM_HELMERT_COLLAPSE`]
+/// (`NumenomicsPPL.helmert_interceptMean_collapse_fiberwise`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelmertCollapseWitness {
+    /// Original global intercept variable `mu: real ~ normal(mu_0, tau_0)`.
+    pub intercept_var: VarId,
+    /// Original group vector variable `u: real[plate_dim] ~ normal(0, sigma)`.
+    pub group_var: VarId,
+    /// Group plate dimension (`K = G + 1 >= 2`).
+    pub plate_dim: DimId,
+    /// Fresh effective intercept variable `mu_eff = mu + m`.
+    pub mu_eff_var: VarId,
+    /// Fresh zero-sum Helmert variable `u_zs: zero_sum[plate_dim] = H v`.
+    pub u_zs_var: VarId,
+    /// Original Gaussian prior factor on `mu`.
+    pub intercept_prior_factor: FactorId,
+    /// Original zero-mean Gaussian prior factor on `u`.
+    pub group_prior_factor: FactorId,
+    /// Prior mean `mu_0` of `mu`.
+    pub mu_0: ExprId,
+    /// Prior standard deviation `tau_0` of `mu`.
+    pub tau_0: ExprId,
+    /// Group prior standard deviation `sigma` of `u`.
+    pub sigma: ExprId,
+    /// Fresh replacement joint collapsed prior factor in `post.factors`.
+    pub collapsed_prior_factor: FactorId,
+}
+
+impl HelmertCollapseWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.intercept_var.0);
+        enc.write_u32(self.group_var.0);
+        enc.write_u32(self.plate_dim.0);
+        enc.write_u32(self.mu_eff_var.0);
+        enc.write_u32(self.u_zs_var.0);
+        enc.write_u32(self.intercept_prior_factor.0);
+        enc.write_u32(self.group_prior_factor.0);
+        enc.write_u32(self.mu_0.0);
+        enc.write_u32(self.tau_0.0);
+        enc.write_u32(self.sigma.0);
+        enc.write_u32(self.collapsed_prior_factor.0);
+    }
+}
+
+/// Witness payload for [`THEOREM_PARTIAL_CENTER`]
+/// (`NumenomicsPPL.partialCenter_hierarchical_sound`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartialCenterWitness {
+    /// Original centered hierarchical latent variable `theta[plate_dim]`.
+    pub centered_var: VarId,
+    /// Fresh partially centered latent variable `z[plate_dim]`.
+    pub partial_var: VarId,
+    /// Plate dimension over which `centered_var` is independent.
+    pub plate_dim: DimId,
+    /// Factor ID of the original centered prior `theta[g] ~ normal(loc, scale)`.
+    pub prior_factor_id: FactorId,
+    /// Factor ID of the replacement partial-centering prior potential in `post.factors`.
+    pub partial_prior_factor_id: FactorId,
+    /// Location expression `mu` in `pre.exprs`.
+    pub loc: ExprId,
+    /// Scale expression `sigma` in `pre.exprs` (algebraically strictly positive).
+    pub scale: ExprId,
+    /// Bit-exact per-group centering exponents `alpha_g in [0, 1]` (length 1 for uniform or `G`).
+    pub alpha_bits: Vec<u64>,
+}
+
+impl PartialCenterWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        enc.write_u32(self.centered_var.0);
+        enc.write_u32(self.partial_var.0);
+        enc.write_u32(self.plate_dim.0);
+        enc.write_u32(self.prior_factor_id.0);
+        enc.write_u32(self.partial_prior_factor_id.0);
+        enc.write_u32(self.loc.0);
+        enc.write_u32(self.scale.0);
+        enc.write_slice(&self.alpha_bits, |e, &b| e.write_u64(b));
+    }
+}
+
+/// Witness payload for [`THEOREM_KRONECKER_GP_MARGINAL`] (`KroneckerGpV010.lean`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KroneckerGpWitness {
+    /// Eliminated latent 2D GP variable `f: real[dim1, dim2]` (`None` for direct marginalized `y`).
+    pub eliminated_var: Option<VarId>,
+    /// First grid axis dimension `N1`.
+    pub dim1: DimId,
+    /// Second grid axis dimension `N2`.
+    pub dim2: DimId,
+    /// Prior factor ID (`Some` iff `eliminated_var.is_some()`).
+    pub prior_factor_id: Option<FactorId>,
+    /// Observation factor ID in `pre.factors`.
+    pub obs_factor_id: FactorId,
+    /// Prior mean expression `m` (scalar or `[dim1, dim2]`).
+    pub prior_mean: ExprId,
+    /// First axis PSD kernel family (`Rbf`, `Matern32`, `Matern52`, `OrnsteinUhlenbeck`, or 1D `Periodic`).
+    pub kernel1: numenomics_model::GpKernel,
+    /// First axis `Stage::Data` inputs (`Real[dim1]` or `Real[dim1, D1]`; strictly 1D for `Periodic`).
+    pub inputs1: ExprId,
+    /// First axis hyperparameter expressions (`[alpha1, ell1]` or `[alpha1, ell1, period1]`).
+    pub params1: Vec<ExprId>,
+    /// Optional first axis `Stage::Data` positive scalar jitter `j1`.
+    pub jitter1: Option<ExprId>,
+    /// Second axis PSD kernel family (`Rbf`, `Matern32`, `Matern52`, `OrnsteinUhlenbeck`, or 1D `Periodic`).
+    pub kernel2: numenomics_model::GpKernel,
+    /// Second axis `Stage::Data` inputs (`Real[dim2]` or `Real[dim2, D2]`; strictly 1D for `Periodic`).
+    pub inputs2: ExprId,
+    /// Second axis hyperparameter expressions (`[alpha2, ell2]` or `[alpha2, ell2, period2]`).
+    pub params2: Vec<ExprId>,
+    /// Optional second axis `Stage::Data` positive scalar jitter `j2`.
+    pub jitter2: Option<ExprId>,
+    /// Observed response variable `y: real[dim1, dim2]` in `pre.data_vars`.
+    pub obs_var: VarId,
+    /// Observation noise scale `sigma` (algebraically positive scalar).
+    pub obs_sd: ExprId,
+    /// Replacement marginal potential factor ID in `post.factors`.
+    pub marginal_factor_id: FactorId,
+    /// Optional certified expression in `post.exprs` calling [`KERNEL_KRONECKER_GP_RECONSTRUCT`].
+    pub reconstruct_expr: Option<ExprId>,
+}
+
+impl KroneckerGpWitness {
+    pub(crate) fn encode_canonical(&self, enc: &mut CanonicalEncoder) {
+        match self.eliminated_var {
+            None => enc.write_tag(0),
+            Some(v) => {
+                enc.write_tag(1);
+                enc.write_u32(v.0);
+            }
+        }
+        enc.write_u32(self.dim1.0);
+        enc.write_u32(self.dim2.0);
+        match self.prior_factor_id {
+            None => enc.write_tag(0),
+            Some(f) => {
+                enc.write_tag(1);
+                enc.write_u32(f.0);
+            }
+        }
+        enc.write_u32(self.obs_factor_id.0);
+        enc.write_u32(self.prior_mean.0);
+        enc.write_tag(gp_kernel_tag(self.kernel1));
+        enc.write_u32(self.inputs1.0);
+        enc.write_slice(&self.params1, |e, &p| e.write_u32(p.0));
+        match self.jitter1 {
+            None => enc.write_tag(0),
+            Some(j) => {
+                enc.write_tag(1);
+                enc.write_u32(j.0);
+            }
+        }
+        enc.write_tag(gp_kernel_tag(self.kernel2));
+        enc.write_u32(self.inputs2.0);
+        enc.write_slice(&self.params2, |e, &p| e.write_u32(p.0));
+        match self.jitter2 {
+            None => enc.write_tag(0),
+            Some(j) => {
+                enc.write_tag(1);
+                enc.write_u32(j.0);
+            }
+        }
+        enc.write_u32(self.obs_var.0);
+        enc.write_u32(self.obs_sd.0);
+        enc.write_u32(self.marginal_factor_id.0);
+        match self.reconstruct_expr {
+            None => enc.write_tag(0),
+            Some(e_id) => {
+                enc.write_tag(1);
+                enc.write_u32(e_id.0);
+            }
+        }
+    }
+}
+
+const fn gp_kernel_tag(k: numenomics_model::GpKernel) -> u8 {
+    match k {
+        numenomics_model::GpKernel::Rbf => 0,
+        numenomics_model::GpKernel::Matern32 => 1,
+        numenomics_model::GpKernel::Matern52 => 2,
+        numenomics_model::GpKernel::Linear => 3,
+        numenomics_model::GpKernel::WhiteNoise => 4,
+        numenomics_model::GpKernel::OrnsteinUhlenbeck => 5,
+        numenomics_model::GpKernel::Periodic => 6,
+    }
+}
+
 /// Rule-specific structural witness carried inside a [`RewriteCertificate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CertWitness {
@@ -1032,6 +1291,14 @@ pub enum CertWitness {
     /// Dynamic conditionally Gaussian block marginalization + exact Takahashi VJP
     /// (`Cascade.Transforms.DynamicBlock.dynamicBlock_logMarginal_deriv`).
     DynamicBlock(DynamicBlockWitness),
+    /// Automatic Stan-scaled thin-QR orthogonalization (`NumenomicsPPL.thinQR_soundRewrite`).
+    ThinQr(ThinQrWitness),
+    /// Helmert intercept-mean collapse (`NumenomicsPPL.helmert_interceptMean_collapse_fiberwise`).
+    HelmertCollapse(HelmertCollapseWitness),
+    /// Continuous per-group partial centering (`NumenomicsPPL.partialCenter_hierarchical_sound`).
+    PartialCenter(PartialCenterWitness),
+    /// Separable Kronecker 2D GP spectral marginalization (`NumenomicsPPL.kron_add_noise_quadForm`).
+    KroneckerGp(KroneckerGpWitness),
 }
 
 impl CertWitness {
@@ -1075,6 +1342,22 @@ impl CertWitness {
             }
             Self::DynamicBlock(w) => {
                 enc.write_tag(9);
+                w.encode_canonical(enc);
+            }
+            Self::ThinQr(w) => {
+                enc.write_tag(10);
+                w.encode_canonical(enc);
+            }
+            Self::HelmertCollapse(w) => {
+                enc.write_tag(11);
+                w.encode_canonical(enc);
+            }
+            Self::PartialCenter(w) => {
+                enc.write_tag(12);
+                w.encode_canonical(enc);
+            }
+            Self::KroneckerGp(w) => {
+                enc.write_tag(13);
                 w.encode_canonical(enc);
             }
         }

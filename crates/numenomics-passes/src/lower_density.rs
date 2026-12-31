@@ -8,9 +8,10 @@
 
 use crate::dynamic_block::{DynamicBlockElimination, extract_sole_obs_group_index_var};
 use crate::logquad_multi_obs::MultiObsBlockDiagElimination;
-use crate::non_center::NonCenterRewrite;
+use crate::non_center::{NonCenterRewrite, PartialCenterRewrite};
 use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use crate::runtime::BoundData;
+use crate::thin_qr::{ThinQrRewrite, invert_upper_triangular};
 use numenomics_cert::{DynamicBlockTermAccess, ObsIndexSpec};
 use numenomics_core::dense::{matrix_inverse_row_major, qr_thin_row_major};
 use numenomics_core::special::{HALF_LN_2PI, LN_PI, lgamma};
@@ -22,10 +23,12 @@ use numenomics_ir::sparse_gaussian::{SparseGaussianPlan, SparseGaussianWorkspace
 use numenomics_ir::{CompiledDensity, ProgramScratch};
 use numenomics_model::{
     Atom, BijectorKind, Bounds, Density, DensityKernel, DimId, DistFamily, DistModifier, Dtype,
-    ExprId, ExprKind, Factor, FactorId, FactorKind, GpKernel, LinOp, Literal,
-    MATRIX_INVERSE_KERNEL, MapOp, Model, ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS,
-    ODE_RK45_DEFAULT_RTOL, ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR,
+    ExprId, ExprKind, Factor, FactorId, FactorKind, GpKernel, HELMERT_COLLAPSED_PRIOR_KERNEL,
+    LinOp, Literal, MATRIX_INVERSE_KERNEL, MapOp, Model, ODE_RK45_DEFAULT_ATOL,
+    ODE_RK45_DEFAULT_MAX_STEPS, ODE_RK45_DEFAULT_RTOL, ODE_RK45_LOTKA_VOLTERRA,
+    ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR, PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL,
     QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL, ScanOutput, Support,
+    THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL,
     VEC_LIKE_KERNEL, VarDecl, VarId, VarKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -482,15 +485,29 @@ pub(crate) fn lower_post_constrained(
         .iter()
         .map(|nc| (nc.centered_var, nc))
         .collect();
+    let pc_by_centered: BTreeMap<VarId, &PartialCenterRewrite> = plan
+        .partial_centerings
+        .iter()
+        .map(|pc| (pc.centered_var, pc))
+        .collect();
+    let qr_by_beta: BTreeMap<VarId, &ThinQrRewrite> = plan
+        .thin_qr_rewrites
+        .iter()
+        .map(|qr| (qr.beta_var, qr))
+        .collect();
     let det_topo_order = topo_sort_deterministic_vars(density, &plan.model, &nc_by_centered)?;
     for &idx in &det_topo_order {
         let dv = &density.deterministic_vars[idx];
-        let _ = ctx.lower_det_var(dv, &nc_by_centered)?;
+        let _ = ctx.lower_det_var(dv, &nc_by_centered, &pc_by_centered, &qr_by_beta)?;
     }
 
-    // 5b. When Pass 5 non-centerings are present, compile a direct constrained-space
-    //     reconstruction map `theta -> [centered_0..., ..., nc_log_jacobian]`.
-    let nc_recon = if plan.non_centerings.is_empty() {
+    // 5b. When Pass 5 deterministic reparameterizations (non-centerings, partial centerings,
+    //     or thin-QR) are present, compile a direct constrained-space reconstruction map
+    //     `theta -> [reconstructed_0..., ..., pass5_log_jacobian]`.
+    let nc_recon = if plan.non_centerings.is_empty()
+        && plan.partial_centerings.is_empty()
+        && plan.thin_qr_rewrites.is_empty()
+    {
         None
     } else {
         let mut nc_ctx = LowerCtx::new(
@@ -513,12 +530,38 @@ pub(crate) fn lower_post_constrained(
         let mut nc_jac_terms = Vec::new();
         for &idx in &det_topo_order {
             let dv = &density.deterministic_vars[idx];
-            if let Some(jac_terms) = nc_ctx.lower_det_var(dv, &nc_by_centered)? {
+            if let Some(jac_terms) =
+                nc_ctx.lower_det_var(dv, &nc_by_centered, &pc_by_centered, &qr_by_beta)?
+            {
                 nc_jac_terms.extend(jac_terms);
             }
         }
-        let mut slices = Vec::with_capacity(plan.non_centerings.len());
+        let mut slices = Vec::with_capacity(
+            plan.non_centerings.len() + plan.partial_centerings.len() + plan.thin_qr_rewrites.len(),
+        );
         let mut out_exprs = Vec::new();
+        for qr in &plan.thin_qr_rewrites {
+            let t = nc_ctx
+                .vars
+                .get(&qr.beta_var)
+                .ok_or_else(|| format!("missing lowered thin-QR variable `{}`", qr.beta_name))?;
+            let off = out_exprs.len();
+            let len = t.data.len();
+            out_exprs.extend(t.data.iter().cloned());
+            slices.push((qr.beta_name.clone(), off, len));
+        }
+        for pc in &plan.partial_centerings {
+            let t = nc_ctx.vars.get(&pc.centered_var).ok_or_else(|| {
+                format!(
+                    "missing lowered partial-centered variable `{}`",
+                    pc.centered_name
+                )
+            })?;
+            let off = out_exprs.len();
+            let len = t.data.len();
+            out_exprs.extend(t.data.iter().cloned());
+            slices.push((pc.centered_name.clone(), off, len));
+        }
         for nc in &plan.non_centerings {
             let t = nc_ctx.vars.get(&nc.centered_var).ok_or_else(|| {
                 format!(
@@ -560,7 +603,7 @@ pub(crate) fn lower_post_constrained(
         }
         for &idx in &det_topo_order {
             let dv = &density.deterministic_vars[idx];
-            let _ = mo_ctx.lower_det_var(dv, &nc_by_centered)?;
+            let _ = mo_ctx.lower_det_var(dv, &nc_by_centered, &pc_by_centered, &qr_by_beta)?;
         }
         let mut blocks = Vec::with_capacity(plan.multi_obs_eliminations.len());
         let mut out_exprs = Vec::new();
@@ -604,7 +647,7 @@ pub(crate) fn lower_post_constrained(
         }
         for &idx in &det_topo_order {
             let dv = &density.deterministic_vars[idx];
-            let _ = db_ctx.lower_det_var(dv, &nc_by_centered)?;
+            let _ = db_ctx.lower_det_var(dv, &nc_by_centered, &pc_by_centered, &qr_by_beta)?;
         }
         let mut blocks = Vec::with_capacity(plan.dynamic_block_eliminations.len());
         let mut out_exprs = Vec::new();
@@ -719,6 +762,8 @@ pub(crate) fn lower_post_constrained_peeled(
         .map(|nc| (nc.centered_var, nc))
         .collect();
     let det_topo_order = topo_sort_deterministic_vars(density, &plan.model, &nc_by_centered)?;
+    let empty_pc = BTreeMap::new();
+    let empty_qr = BTreeMap::new();
     for &idx in &det_topo_order {
         let dv = &density.deterministic_vars[idx];
         if dv.id == peeled_var {
@@ -728,7 +773,7 @@ pub(crate) fn lower_post_constrained_peeled(
                 .insert(dv.id, SymTensor::from_vec(dv.ty.dims.clone(), shape, slots));
             continue;
         }
-        let _ = ctx.lower_det_var(dv, &nc_by_centered)?;
+        let _ = ctx.lower_det_var(dv, &nc_by_centered, &empty_pc, &empty_qr)?;
     }
 
     for f in &density.factors {
@@ -760,6 +805,8 @@ pub(crate) fn eval_static_data_mask_over_plate(
     let dim_sizes = resolve_all_dims(&plan.model, data)?;
     let mut ctx = LowerCtx::new(density, &plan.model, &dim_sizes, data, 0, false)?;
     let empty_nc = BTreeMap::new();
+    let empty_partial = BTreeMap::new();
+    let empty_qr = BTreeMap::new();
     let det_topo_order = topo_sort_deterministic_vars(density, &plan.model, &empty_nc)?;
     for &idx in &det_topo_order {
         let dv = &density.deterministic_vars[idx];
@@ -767,7 +814,7 @@ pub(crate) fn eval_static_data_mask_over_plate(
             dv.ty.stage,
             numenomics_model::Stage::Static | numenomics_model::Stage::Data
         ) {
-            let _ = ctx.lower_det_var(dv, &empty_nc)?;
+            let _ = ctx.lower_det_var(dv, &empty_nc, &empty_partial, &empty_qr)?;
         }
     }
     let mut out = Vec::with_capacity(plate_len);
@@ -1576,10 +1623,13 @@ impl<'a> LowerCtx<'a> {
     /// Lowers one deterministic variable into `self.vars` from its certified `dv.init`.
     /// For Pass 5 non-centered bindings, verifies `dv.init` matches the certified affine
     /// form `loc + scale * z` and returns the per-block log-Jacobian terms `∑ ln(scale_g)`.
+    #[allow(clippy::too_many_lines)]
     fn lower_det_var(
         &mut self,
         dv: &VarDecl,
         nc_by_centered: &BTreeMap<VarId, &NonCenterRewrite>,
+        pc_by_centered: &BTreeMap<VarId, &PartialCenterRewrite>,
+        qr_by_beta: &BTreeMap<VarId, &ThinQrRewrite>,
     ) -> Result<Option<Vec<Expr>>, String> {
         let init = dv
             .init
@@ -1635,6 +1685,75 @@ impl<'a> LowerCtx<'a> {
                 }
             }
             return Ok(Some(jac_terms));
+        }
+
+        if let Some(pc) = pc_by_centered.get(&dv.id) {
+            let tensor = self.lower_expr(init)?;
+            let g_len = self.dim_sizes[&pc.plate_dim];
+            if tensor.data.len() != g_len {
+                return Err(format!(
+                    "partial-centered variable `{}` lowered len {} != plate dim `{}` len {g_len}",
+                    pc.centered_name,
+                    tensor.data.len(),
+                    pc.plate_dim_name
+                ));
+            }
+            self.vars.insert(dv.id, tensor);
+
+            let scale_t = self.lower_expr(pc.scale)?;
+            if scale_t.data.len() != 1 && scale_t.data.len() != g_len {
+                return Err(format!(
+                    "partial-centered scale for `{}` len {} != 1 or {g_len}",
+                    pc.centered_name,
+                    scale_t.data.len()
+                ));
+            }
+            let mut jac_terms = Vec::new();
+            for g in 0..g_len {
+                let alpha_g = if pc.alphas.len() == 1 {
+                    pc.alphas[0]
+                } else {
+                    pc.alphas[g]
+                };
+                if alpha_g != 0.0 {
+                    let s_g = if scale_t.data.len() == 1 {
+                        scale_t.data[0].clone()
+                    } else {
+                        scale_t.data[g].clone()
+                    };
+                    jac_terms.push(Expr::c(alpha_g) * s_g.ln());
+                }
+            }
+            return Ok(Some(jac_terms));
+        }
+
+        if let Some(qr) = qr_by_beta.get(&dv.id) {
+            let tensor = self.lower_expr(init)?;
+            self.vars.insert(dv.id, tensor);
+            // Constant Jacobian `-sum_i ln |R_ast[i, i]|` for `beta = R_ast^{-1} theta`.
+            let design_t =
+                self.vars.get(&qr.design_var).cloned().ok_or_else(|| {
+                    format!("missing design matrix `{}` for thin-QR", qr.design_name)
+                })?;
+            let raw: Vec<f64> = design_t
+                .data
+                .iter()
+                .map(|e| {
+                    e.as_const().ok_or_else(|| {
+                        format!("thin-QR design `{}` must be Stage::Data", qr.design_name)
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let n = design_t.shape[0];
+            let p = design_t.shape[1];
+            let (_, r) = qr_thin_row_major(n, p, &raw).map_err(|e| format!("thin-QR: {e}"))?;
+            #[allow(clippy::cast_precision_loss)]
+            let c = ((n - 1) as f64).sqrt();
+            let mut log_det_inv = 0.0_f64;
+            for i in 0..p {
+                log_det_inv -= (r[i * p + i] / c).abs().ln();
+            }
+            return Ok(Some(vec![Expr::c(log_det_inv)]));
         }
 
         let tensor = self.lower_expr(init)?;
@@ -5215,6 +5334,41 @@ impl<'a> LowerCtx<'a> {
                 inputs,
                 params,
             } => self.lower_gp_kernel(*dim, *kernel, *inputs, params),
+            LinOp::Kron(a, b) => {
+                let ta = self.lower_linop(a)?;
+                let tb = self.lower_linop(b)?;
+                if ta.shape.len() != 2
+                    || ta.shape[0] != ta.shape[1]
+                    || tb.shape.len() != 2
+                    || tb.shape[0] != tb.shape[1]
+                {
+                    return Err(format!(
+                        "LinOp::Kron requires square 2D operators, got {:?} and {:?}",
+                        ta.shape, tb.shape
+                    ));
+                }
+                let n1 = ta.shape[0];
+                let n2 = tb.shape[0];
+                let n = n1 * n2;
+                let mut out = vec![Expr::c(0.0); n * n];
+                for i1 in 0..n1 {
+                    for i2 in 0..n2 {
+                        let row = (i1 * n2 + i2) * n;
+                        for j1 in 0..n1 {
+                            let a_ij = &ta.data[i1 * n1 + j1];
+                            let col_base = j1 * n2;
+                            for j2 in 0..n2 {
+                                let b_ij = &tb.data[i2 * n2 + j2];
+                                out[row + col_base + j2] =
+                                    self.builder.bind(&(a_ij.clone() * b_ij.clone()))?;
+                            }
+                        }
+                    }
+                }
+                let d1 = ta.dims[0];
+                let d2 = tb.dims[0];
+                Ok(SymTensor::from_vec(vec![d1, d2, d1, d2], vec![n, n], out))
+            }
             other => Err(format!(
                 "LinOp::{other:?} is not yet supported in CompiledDensity lowering"
             )),
@@ -5511,7 +5665,12 @@ impl<'a> LowerCtx<'a> {
             }
             return Ok(SymTensor::from_vec(base.dims, base.shape, out));
         }
-        if kernel == QR_THIN_Q_KERNEL || kernel == QR_THIN_R_KERNEL {
+        if kernel == QR_THIN_Q_KERNEL
+            || kernel == QR_THIN_R_KERNEL
+            || kernel == THIN_QR_Q_AST_KERNEL
+            || kernel == THIN_QR_R_AST_INV_KERNEL
+            || kernel == THIN_QR_LOG_ABS_DET_INV_KERNEL
+        {
             if args.len() != 1 {
                 return Err(format!(
                     "`{kernel}` expects 1 matrix argument, got {}",
@@ -5535,21 +5694,182 @@ impl<'a> LowerCtx<'a> {
                 .collect::<Result<Vec<_>, _>>()?;
             let (q, r) = qr_thin_row_major(mat.shape[0], mat.shape[1], &raw)
                 .map_err(|e| format!("`{kernel}`: {e}"))?;
-            return if kernel == QR_THIN_Q_KERNEL {
-                Ok(SymTensor::from_vec(
+            if kernel == QR_THIN_Q_KERNEL {
+                return Ok(SymTensor::from_vec(
                     mat.dims,
                     mat.shape,
                     q.into_iter().map(Expr::c).collect(),
-                ))
-            } else {
+                ));
+            }
+            if kernel == QR_THIN_R_KERNEL {
                 let k_dim = mat.dims[1];
                 let k_len = mat.shape[1];
-                Ok(SymTensor::from_vec(
+                return Ok(SymTensor::from_vec(
                     vec![k_dim, k_dim],
                     vec![k_len, k_len],
                     r.into_iter().map(Expr::c).collect(),
-                ))
-            };
+                ));
+            }
+            if mat.shape[0] < 2 {
+                return Err(format!("`{kernel}` requires N >= 2, got {}", mat.shape[0]));
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let c = ((mat.shape[0] - 1) as f64).sqrt();
+            let p = mat.shape[1];
+            if kernel == THIN_QR_Q_AST_KERNEL {
+                return Ok(SymTensor::from_vec(
+                    mat.dims,
+                    mat.shape,
+                    q.into_iter().map(|v| Expr::c(c * v)).collect(),
+                ));
+            }
+            let r_ast: Vec<f64> = r.into_iter().map(|v| v / c).collect();
+            if kernel == THIN_QR_LOG_ABS_DET_INV_KERNEL {
+                let mut log_det = 0.0_f64;
+                for i in 0..p {
+                    log_det -= r_ast[i * p + i].abs().ln();
+                }
+                return Ok(SymTensor::scalar(Expr::c(log_det)));
+            }
+            let r_ast_inv =
+                invert_upper_triangular(&r_ast, p).map_err(|e| format!("`{kernel}`: {e}"))?;
+            let k_dim = mat.dims[1];
+            return Ok(SymTensor::from_vec(
+                vec![k_dim, k_dim],
+                vec![p, p],
+                r_ast_inv.into_iter().map(Expr::c).collect(),
+            ));
+        }
+        if kernel == HELMERT_COLLAPSED_PRIOR_KERNEL {
+            if args.len() != 5 {
+                return Err(format!(
+                    "`{HELMERT_COLLAPSED_PRIOR_KERNEL}` expects 5 args, got {}",
+                    args.len()
+                ));
+            }
+            let mu_eff = self.lower_expr(args[0])?.as_scalar()?.clone();
+            let u_zs = self.lower_expr(args[1])?;
+            let mu_0 = self.lower_expr(args[2])?.as_scalar()?.clone();
+            let tau_0 = self.lower_expr(args[3])?.as_scalar()?.clone();
+            let sigma = self.lower_expr(args[4])?.as_scalar()?.clone();
+            let k = u_zs.data.len();
+            if k < 2 {
+                return Err(format!(
+                    "`{HELMERT_COLLAPSED_PRIOR_KERNEL}` requires K >= 2, got {k}"
+                ));
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let k_f = k as f64;
+            #[allow(clippy::cast_precision_loss)]
+            let g_f = (k - 1) as f64;
+            let s2 = self.builder.bind(&sigma.clone().square())?;
+            let v_tot = self
+                .builder
+                .bind(&(tau_0.square() + s2.clone() * Expr::c(1.0 / k_f)))?;
+            let diff = mu_eff - mu_0;
+            let lp_mu = Expr::c(-HALF_LN_2PI)
+                - Expr::c(0.5) * v_tot.clone().ln()
+                - Expr::c(0.5) * diff.square() / v_tot;
+            let sum_sq = sum_exprs(u_zs.data.into_iter().map(Expr::square).collect());
+            let lp_v = Expr::c(-g_f * HALF_LN_2PI)
+                - Expr::c(g_f) * sigma.ln()
+                - Expr::c(0.5) * sum_sq / s2;
+            let total = self.builder.bind(&(lp_mu + lp_v))?;
+            return Ok(SymTensor::scalar(total));
+        }
+        if kernel == PARTIAL_CENTER_FWD_KERNEL {
+            if args.len() < 4 {
+                return Err(format!(
+                    "`{PARTIAL_CENTER_FWD_KERNEL}` expects >= 4 args, got {}",
+                    args.len()
+                ));
+            }
+            let loc_t = self.lower_expr(args[0])?;
+            let scale_t = self.lower_expr(args[1])?;
+            let z_t = self.lower_expr(args[2])?;
+            let mut alphas = Vec::with_capacity(args.len() - 3);
+            for &a in &args[3..] {
+                let a_val =
+                    self.lower_expr(a)?.as_scalar()?.as_const().ok_or_else(|| {
+                        format!("`{PARTIAL_CENTER_FWD_KERNEL}` alpha must be const")
+                    })?;
+                alphas.push(a_val);
+            }
+            let g_len = z_t.data.len();
+            if alphas.len() != 1 && alphas.len() != g_len {
+                return Err(format!(
+                    "`{PARTIAL_CENTER_FWD_KERNEL}` alpha len {} != 1 or {g_len}",
+                    alphas.len()
+                ));
+            }
+            let mut out = Vec::with_capacity(g_len);
+            for g in 0..g_len {
+                let mu_g = bcast_elem(&loc_t, g)?;
+                let s_g = bcast_elem(&scale_t, g)?;
+                let alpha_g = if alphas.len() == 1 {
+                    alphas[0]
+                } else {
+                    alphas[g]
+                };
+                #[allow(clippy::float_cmp)]
+                let scaled_z = if alpha_g == 0.0 {
+                    z_t.data[g].clone()
+                } else if alpha_g == 1.0 {
+                    s_g * z_t.data[g].clone()
+                } else {
+                    (Expr::c(alpha_g) * s_g.ln()).exp() * z_t.data[g].clone()
+                };
+                let val = self.builder.bind(&(mu_g + scaled_z))?;
+                out.push(val);
+            }
+            return Ok(SymTensor::from_vec(z_t.dims, z_t.shape, out));
+        }
+        if kernel == PARTIAL_CENTER_PRIOR_KERNEL {
+            if args.len() < 3 {
+                return Err(format!(
+                    "`{PARTIAL_CENTER_PRIOR_KERNEL}` expects >= 3 args, got {}",
+                    args.len()
+                ));
+            }
+            let z_t = self.lower_expr(args[0])?;
+            let scale_t = self.lower_expr(args[1])?;
+            let mut alphas = Vec::with_capacity(args.len() - 2);
+            for &a in &args[2..] {
+                let a_val = self.lower_expr(a)?.as_scalar()?.as_const().ok_or_else(|| {
+                    format!("`{PARTIAL_CENTER_PRIOR_KERNEL}` alpha must be const")
+                })?;
+                alphas.push(a_val);
+            }
+            let g_len = z_t.data.len();
+            if alphas.len() != 1 && alphas.len() != g_len {
+                return Err(format!(
+                    "`{PARTIAL_CENTER_PRIOR_KERNEL}` alpha len {} != 1 or {g_len}",
+                    alphas.len()
+                ));
+            }
+            let mut terms = Vec::with_capacity(g_len);
+            for g in 0..g_len {
+                let s_g = bcast_elem(&scale_t, g)?;
+                let alpha_g = if alphas.len() == 1 {
+                    alphas[0]
+                } else {
+                    alphas[g]
+                };
+                let one_m_a = 1.0 - alpha_g;
+                let z2 = z_t.data[g].clone().square();
+                #[allow(clippy::float_cmp)]
+                let term = if one_m_a == 0.0 {
+                    Expr::c(-HALF_LN_2PI) - Expr::c(0.5) * z2
+                } else if one_m_a == 1.0 {
+                    Expr::c(-HALF_LN_2PI) - s_g.clone().ln() - Expr::c(0.5) * z2 / s_g.square()
+                } else {
+                    let ln_s = self.builder.bind(&s_g.ln())?;
+                    let inv_var = (Expr::c(-2.0 * one_m_a) * ln_s.clone()).exp();
+                    Expr::c(-HALF_LN_2PI) - Expr::c(one_m_a) * ln_s - Expr::c(0.5) * z2 * inv_var
+                };
+                terms.push(self.builder.bind(&term)?);
+            }
+            return Ok(SymTensor::scalar(sum_exprs(terms)));
         }
         if kernel == MATRIX_INVERSE_KERNEL {
             if args.len() != 1 {

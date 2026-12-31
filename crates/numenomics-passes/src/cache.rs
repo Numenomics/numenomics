@@ -12,7 +12,7 @@ use std::sync::Arc;
 ///
 /// Bump it whenever a change to the pass stack alters the plan, or the reduced posterior bound from
 /// it, for an unchanged model and options.
-pub const COMPILER_ABI_VERSION: u32 = 9;
+pub const COMPILER_ABI_VERSION: u32 = 10;
 
 /// Default number of plans held by a [`PlanCache`].
 pub const DEFAULT_PLAN_CACHE_CAP: usize = 32;
@@ -145,6 +145,10 @@ fn plan_key(model: &Model, opts: CompileOptions) -> ContentHash {
         certified,
         enable_dense_gp,
         enable_dynamic_block,
+        enable_kronecker_gp,
+        enable_thin_qr,
+        enable_helmert_collapse,
+        enable_partial_centering,
     } = opts;
     let mut enc = CanonicalEncoder::new("numenomics.cache.plan.v1");
     enc.write_u32(COMPILER_ABI_VERSION);
@@ -153,6 +157,10 @@ fn plan_key(model: &Model, opts: CompileOptions) -> ContentHash {
     enc.write_bool(certified);
     enc.write_bool(enable_dense_gp);
     enc.write_bool(enable_dynamic_block);
+    enc.write_bool(enable_kronecker_gp);
+    enc.write_bool(enable_thin_qr);
+    enc.write_bool(enable_helmert_collapse);
+    enc.write_bool(enable_partial_centering);
     enc.write_slice(&source_fingerprint(model).0, |e, &b| e.write_tag(b));
     enc.finish_hash()
 }

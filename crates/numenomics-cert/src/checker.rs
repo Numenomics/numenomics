@@ -3,23 +3,26 @@
 
 use crate::cert::{
     CertWitness, DenseGpWitness, DynamicBlockLinearTermWitness, DynamicBlockMarkovPrior,
-    DynamicBlockTermAccess, DynamicBlockWitness, FpStabilizeWitness, HmmEmissionArg,
-    HmmMarginalWitness, KERNEL_DENSE_GP_MARGINAL, KERNEL_DENSE_GP_MATHERON,
-    KERNEL_DYNAMIC_BLOCK_MARGINAL, KERNEL_DYNAMIC_BLOCK_RECONSTRUCT, KERNEL_LOGQUAD_COND_LINEAR,
-    KERNEL_LOGQUAD_COND_PREC, KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR,
-    KERNEL_LOGQUAD_MULTI_OBS_COND_PREC, KERNEL_LOGQUAD_MULTI_OBS_MARGINAL,
-    KERNEL_LOGQUAD_MV_COND_LINEAR, KERNEL_LOGQUAD_MV_COND_PREC, KERNEL_LOGQUAD_NC_COND_LINEAR,
-    KERNEL_LOGQUAD_NC_COND_PREC, KERNEL_LOGQUAD_NC_MV_COND_LINEAR, KERNEL_LOGQUAD_NC_MV_COND_PREC,
-    LogQuadBlockDiagMvWitness, LogQuadBlockDiagWitness, LogQuadMultiObsBlockDiagWitness,
-    LogQuadNonCenteredBlockDiagMvWitness, LogQuadNonCenteredBlockDiagWitness,
-    MultiObsFactorWitness, NonCenterWitness, ObsIndexSpec, RULE_DENSE_GP_MARGINAL,
-    RULE_DYNAMIC_BLOCK_MARGINAL, RULE_FP_STABILIZE, RULE_HMM_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
+    DynamicBlockTermAccess, DynamicBlockWitness, FpStabilizeWitness, HelmertCollapseWitness,
+    HmmEmissionArg, HmmMarginalWitness, KERNEL_DENSE_GP_MARGINAL, KERNEL_DENSE_GP_MATHERON,
+    KERNEL_DYNAMIC_BLOCK_MARGINAL, KERNEL_DYNAMIC_BLOCK_RECONSTRUCT, KERNEL_KRONECKER_GP_MARGINAL,
+    KERNEL_KRONECKER_GP_RECONSTRUCT, KERNEL_LOGQUAD_COND_LINEAR, KERNEL_LOGQUAD_COND_PREC,
+    KERNEL_LOGQUAD_MULTI_OBS_COND_LINEAR, KERNEL_LOGQUAD_MULTI_OBS_COND_PREC,
+    KERNEL_LOGQUAD_MULTI_OBS_MARGINAL, KERNEL_LOGQUAD_MV_COND_LINEAR, KERNEL_LOGQUAD_MV_COND_PREC,
+    KERNEL_LOGQUAD_NC_COND_LINEAR, KERNEL_LOGQUAD_NC_COND_PREC, KERNEL_LOGQUAD_NC_MV_COND_LINEAR,
+    KERNEL_LOGQUAD_NC_MV_COND_PREC, KroneckerGpWitness, LogQuadBlockDiagMvWitness,
+    LogQuadBlockDiagWitness, LogQuadMultiObsBlockDiagWitness, LogQuadNonCenteredBlockDiagMvWitness,
+    LogQuadNonCenteredBlockDiagWitness, MultiObsFactorWitness, NonCenterWitness, ObsIndexSpec,
+    PartialCenterWitness, RULE_DENSE_GP_MARGINAL, RULE_DYNAMIC_BLOCK_MARGINAL, RULE_FP_STABILIZE,
+    RULE_HELMERT_COLLAPSE, RULE_HMM_MARGINAL, RULE_KRONECKER_GP_MARGINAL, RULE_LOGQUAD_BLOCK_DIAG,
     RULE_LOGQUAD_BLOCK_DIAG_MV, RULE_LOGQUAD_MULTI_OBS_BLOCK_DIAG, RULE_LOGQUAD_NC_BLOCK_DIAG,
-    RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RewriteCertificate, THEOREM_DENSE_GP_MARGINAL,
-    THEOREM_DYNAMIC_BLOCK_MARGINAL, THEOREM_FP_STABILIZE, THEOREM_HMM_MARGINAL,
-    THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV,
+    RULE_LOGQUAD_NC_BLOCK_DIAG_MV, RULE_NON_CENTER, RULE_PARTIAL_CENTER, RULE_THIN_QR,
+    RewriteCertificate, THEOREM_DENSE_GP_MARGINAL, THEOREM_DYNAMIC_BLOCK_MARGINAL,
+    THEOREM_FP_STABILIZE, THEOREM_HELMERT_COLLAPSE, THEOREM_HMM_MARGINAL,
+    THEOREM_KRONECKER_GP_MARGINAL, THEOREM_LOGQUAD_BLOCK_DIAG, THEOREM_LOGQUAD_BLOCK_DIAG_MV,
     THEOREM_LOGQUAD_MULTI_OBS_BLOCK_DIAG, THEOREM_LOGQUAD_NC_BLOCK_DIAG,
-    THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER,
+    THEOREM_LOGQUAD_NC_BLOCK_DIAG_MV, THEOREM_NON_CENTER, THEOREM_PARTIAL_CENTER, THEOREM_THIN_QR,
+    ThinQrWitness,
 };
 use crate::fp::{
     bitwise_eq_tainted_exprs, expr_kind_bits_eq, map_expr_children, map_factor_exprs, zip_children,
@@ -30,8 +33,9 @@ use crate::tono::{
 };
 use numenomics_model::{
     Atom, Constrained, Density, DimId, DimKind, DistFamily, DistModifier, Dtype, ExprId, ExprKind,
-    Factor, FactorKind, FactorRole, GpKernel, LinOp, Literal, MapOp, PotentialRole, Stage, Support,
-    VarId, VarKind,
+    Factor, FactorKind, FactorRole, GpKernel, HELMERT_COLLAPSED_PRIOR_KERNEL, LinOp, Literal,
+    MapOp, PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL, PotentialRole, Stage, Support,
+    THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL, VarId, VarKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -118,6 +122,18 @@ pub enum CertError {
     /// Pass 4 dynamic Gaussian block witness failed `DynamicBlock.lean` soundness verification.
     #[error("invalid dynamic Gaussian block elimination: {0}")]
     InvalidDynamicBlock(String),
+    /// Pass 5 automatic thin-QR orthogonalization witness failed verification.
+    #[error("invalid thin-QR orthogonalization rewrite: {0}")]
+    InvalidThinQr(String),
+    /// Pass 5 Helmert intercept-mean collapse witness failed verification.
+    #[error("invalid Helmert intercept-mean collapse rewrite: {0}")]
+    InvalidHelmertCollapse(String),
+    /// Pass 5 partial centering witness failed verification.
+    #[error("invalid partial centering rewrite: {0}")]
+    InvalidPartialCenter(String),
+    /// Pass 4 Kronecker 2D GP witness failed `KroneckerGpV010.lean` soundness verification.
+    #[error("invalid Kronecker 2D GP elimination: {0}")]
+    InvalidKroneckerGp(String),
 }
 
 /// Verifies `cert` against `(pre, post)` directly, rejecting any tampered or unsound rewrite.
@@ -278,6 +294,44 @@ pub fn verify_certificate(
                 });
             }
             verify_dynamic_block(pre, post, w)
+        }
+        CertWitness::ThinQr(w) => {
+            if cert.rule_id != RULE_THIN_QR || cert.theorem != THEOREM_THIN_QR {
+                return Err(CertError::UnknownTheorem {
+                    rule: cert.rule_id.clone(),
+                    theorem: cert.theorem.clone(),
+                });
+            }
+            verify_thin_qr(pre, post, w)
+        }
+        CertWitness::HelmertCollapse(w) => {
+            if cert.rule_id != RULE_HELMERT_COLLAPSE || cert.theorem != THEOREM_HELMERT_COLLAPSE {
+                return Err(CertError::UnknownTheorem {
+                    rule: cert.rule_id.clone(),
+                    theorem: cert.theorem.clone(),
+                });
+            }
+            verify_helmert_collapse(pre, post, w)
+        }
+        CertWitness::PartialCenter(w) => {
+            if cert.rule_id != RULE_PARTIAL_CENTER || cert.theorem != THEOREM_PARTIAL_CENTER {
+                return Err(CertError::UnknownTheorem {
+                    rule: cert.rule_id.clone(),
+                    theorem: cert.theorem.clone(),
+                });
+            }
+            verify_partial_center(pre, post, w)
+        }
+        CertWitness::KroneckerGp(w) => {
+            if cert.rule_id != RULE_KRONECKER_GP_MARGINAL
+                || cert.theorem != THEOREM_KRONECKER_GP_MARGINAL
+            {
+                return Err(CertError::UnknownTheorem {
+                    rule: cert.rule_id.clone(),
+                    theorem: cert.theorem.clone(),
+                });
+            }
+            verify_kronecker_gp(pre, post, w)
         }
     }
 }
@@ -6788,6 +6842,1616 @@ fn is_data_stage_gp_inputs(d: &Density<Constrained>, expr: ExprId, latent_dim: D
         cur = init;
     }
     false
+}
+
+/// Checks that `expr` resolves to a 1D `Stage::Data` / `Stage::Static` real vector on `[dim]`
+/// (required by `KroneckerGpV010.periodicKernel_posSemidef`; 2D+ periodic kernels are indefinite).
+fn is_data_stage_1d_gp_inputs(d: &Density<Constrained>, expr: ExprId, dim: DimId) -> bool {
+    let mut visited = Vec::new();
+    let mut cur = expr;
+    for _ in 0..32 {
+        let Some(ExprKind::Atom {
+            atom: Atom::Ref(vid),
+            dims,
+        }) = d.exprs.get(cur).map(|n| &n.kind)
+        else {
+            return false;
+        };
+        if !dims.is_empty() {
+            return false;
+        }
+        if let Some(dv) = d.data_vars.iter().find(|v| v.id == *vid) {
+            return dv.ty.dtype == Dtype::Real
+                && matches!(dv.ty.stage, Stage::Static | Stage::Data)
+                && dv.ty.dims.as_slice() == [dim];
+        }
+        if visited.contains(vid) {
+            return false;
+        }
+        visited.push(*vid);
+        let Some(det) = d.deterministic_vars.iter().find(|v| v.id == *vid) else {
+            return false;
+        };
+        if !matches!(det.ty.stage, Stage::Static | Stage::Data) {
+            return false;
+        }
+        let Some(init) = det.init else {
+            return false;
+        };
+        cur = init;
+    }
+    false
+}
+
+fn is_single_var_kernel_call(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    expected_kernel: &str,
+    expected_var: VarId,
+) -> bool {
+    matches!(
+        d.exprs.get(expr).map(|n| &n.kind),
+        Some(ExprKind::Call { kernel, args })
+            if kernel.0 == expected_kernel
+                && args.len() == 1
+                && is_direct_var_ref(d, args[0], expected_var)
+    )
+}
+
+fn is_matvec_contract(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    mat_expr: ExprId,
+    vec_var: VarId,
+) -> bool {
+    let Some(ExprKind::Contract { inputs, output }) = d.exprs.get(expr).map(|n| &n.kind) else {
+        return false;
+    };
+    if inputs.len() != 2 || output.len() != 1 {
+        return false;
+    }
+    let out_lbl = output[0];
+    let check_pair = |(m_e, m_lbls): &(ExprId, Vec<u8>), (v_e, v_lbls): &(ExprId, Vec<u8>)| {
+        *m_e == mat_expr
+            && is_direct_var_ref(d, *v_e, vec_var)
+            && m_lbls.len() == 2
+            && v_lbls.len() == 1
+            && m_lbls[0] == out_lbl
+            && m_lbls[1] == v_lbls[0]
+            && m_lbls[0] != m_lbls[1]
+    };
+    check_pair(&inputs[0], &inputs[1]) || check_pair(&inputs[1], &inputs[0])
+}
+
+fn is_row_dot_contract(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    mat_expr: ExprId,
+    obs_dim: DimId,
+    vec_var: VarId,
+) -> Option<ExprId> {
+    let ExprKind::Contract { inputs, output } = &d.exprs.get(expr)?.kind else {
+        return None;
+    };
+    if inputs.len() != 2 || !output.is_empty() {
+        return None;
+    }
+    let check_pair = |(r_e, r_lbls): &(ExprId, Vec<u8>), (v_e, v_lbls): &(ExprId, Vec<u8>)| {
+        if r_lbls.len() != 1 || v_lbls.len() != 1 || r_lbls[0] != v_lbls[0] {
+            return None;
+        }
+        if !is_direct_var_ref(d, *v_e, vec_var) {
+            return None;
+        }
+        match &d.exprs.get(*r_e)?.kind {
+            ExprKind::Gather {
+                source,
+                dim,
+                axis: 0,
+                index,
+            } if *source == mat_expr && *dim == obs_dim => Some(*index),
+            _ => None,
+        }
+    };
+    check_pair(&inputs[0], &inputs[1]).or_else(|| check_pair(&inputs[1], &inputs[0]))
+}
+
+/// Checks that `post_e` equals `pre_e` modulo exact replacement of every `(k -> v)` in `subst`.
+fn exprs_match_with_subst(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    pre_e: ExprId,
+    post_e: ExprId,
+    subst: &BTreeMap<ExprId, ExprId>,
+) -> bool {
+    if let Some(&expected_post) = subst.get(&pre_e) {
+        return post_e == expected_post;
+    }
+    if pre_e == post_e && pre.exprs.get(pre_e).is_some() {
+        return true;
+    }
+    let (Some(pre_n), Some(post_n)) = (pre.exprs.get(pre_e), post.exprs.get(post_e)) else {
+        return false;
+    };
+    let (Some(pre_ch), Some(post_ch)) = (zip_expr_children(&pre_n.kind, &post_n.kind), Some(true))
+    else {
+        return false;
+    };
+    let _ = post_ch;
+    pre_ch
+        .into_iter()
+        .all(|(a, b)| exprs_match_with_subst(pre, post, a, b, subst))
+}
+
+fn modifiers_match_with_fn(
+    m1: Option<&DistModifier>,
+    m2: Option<&DistModifier>,
+    check: &dyn Fn(ExprId, ExprId) -> bool,
+) -> bool {
+    match (m1, m2) {
+        (None, None) => true,
+        (Some(DistModifier::Trunc(b1)), Some(DistModifier::Trunc(b2)))
+        | (Some(DistModifier::Cens(b1)), Some(DistModifier::Cens(b2))) => {
+            let l_ok = match (b1.lo, b2.lo) {
+                (None, None) => true,
+                (Some(a), Some(b)) => check(a, b),
+                _ => false,
+            };
+            let u_ok = match (b1.hi, b2.hi) {
+                (None, None) => true,
+                (Some(a), Some(b)) => check(a, b),
+                _ => false,
+            };
+            l_ok && u_ok
+        }
+        (Some(DistModifier::Weight(a)), Some(DistModifier::Weight(b)))
+        | (Some(DistModifier::Mi { is_missing: a }), Some(DistModifier::Mi { is_missing: b })) => {
+            check(*a, *b)
+        }
+        (Some(DistModifier::Chain(v1)), Some(DistModifier::Chain(v2))) => {
+            v1.len() == v2.len()
+                && v1
+                    .iter()
+                    .zip(v2)
+                    .all(|(x, y)| modifiers_match_with_fn(Some(x), Some(y), check))
+        }
+        _ => false,
+    }
+}
+
+fn factors_match_with_subst(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    pre_f: &Factor,
+    post_f: &Factor,
+    subst: &BTreeMap<ExprId, ExprId>,
+) -> bool {
+    if pre_f.id != post_f.id || pre_f.plates != post_f.plates {
+        return false;
+    }
+    if !modifiers_match_with_fn(
+        pre_f.modifier.as_ref(),
+        post_f.modifier.as_ref(),
+        &|a, b| exprs_match_with_subst(pre, post, a, b, subst),
+    ) {
+        return false;
+    }
+    match (&pre_f.kind, &post_f.kind) {
+        (
+            FactorKind::Dist {
+                family: f1,
+                value: v1,
+                args: a1,
+                role: r1,
+            },
+            FactorKind::Dist {
+                family: f2,
+                value: v2,
+                args: a2,
+                role: r2,
+            },
+        ) => {
+            f1 == f2
+                && r1 == r2
+                && a1.len() == a2.len()
+                && exprs_match_with_subst(pre, post, *v1, *v2, subst)
+                && a1
+                    .iter()
+                    .zip(a2)
+                    .all(|(&x, &y)| exprs_match_with_subst(pre, post, x, y, subst))
+        }
+        (
+            FactorKind::Potential {
+                expr: e1, role: r1, ..
+            },
+            FactorKind::Potential {
+                expr: e2, role: r2, ..
+            },
+        ) => r1 == r2 && exprs_match_with_subst(pre, post, *e1, *e2, subst),
+        _ => pre_f == post_f,
+    }
+}
+
+/// Verifies [`THEOREM_THIN_QR`] (`NumenomicsPPL.thinQR_soundRewrite`).
+#[allow(clippy::too_many_lines)]
+fn verify_thin_qr(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    w: &ThinQrWitness,
+) -> Result<(), CertError> {
+    let invalid = |msg: String| CertError::InvalidThinQr(msg);
+
+    // 1. Validate `beta_var`, `design_var`, and freshness of `theta_var`.
+    let beta = pre
+        .state_vars
+        .iter()
+        .find(|v| v.id == w.beta_var)
+        .ok_or_else(|| invalid("beta_var not found in pre.state_vars".into()))?;
+    if beta.kind != VarKind::Param
+        || beta.ty.dtype != Dtype::Real
+        || beta.ty.support != Support::Real
+        || beta.ty.dims.as_slice() != [w.pred_dim]
+    {
+        return Err(invalid(
+            "beta_var must be unconstrained Param Real[pred_dim]".into(),
+        ));
+    }
+    let design = pre
+        .data_vars
+        .iter()
+        .find(|v| v.id == w.design_var)
+        .ok_or_else(|| invalid("design_var not found in pre.data_vars".into()))?;
+    if design.ty.dtype != Dtype::Real
+        || !matches!(design.ty.stage, Stage::Static | Stage::Data)
+        || design.ty.dims.as_slice() != [w.obs_dim, w.pred_dim]
+    {
+        return Err(invalid(
+            "design_var must be Stage::Data Real[obs_dim, pred_dim]".into(),
+        ));
+    }
+    if support_bounds_ref_var(pre, w.beta_var) {
+        return Err(CertError::LeakedVariableReference(w.beta_var));
+    }
+    let id_exists_in_pre = pre
+        .state_vars
+        .iter()
+        .chain(&pre.data_vars)
+        .chain(&pre.deterministic_vars)
+        .any(|v| v.id == w.theta_var);
+    if id_exists_in_pre {
+        return Err(invalid(
+            "theta_var ID collides with an existing pre variable".into(),
+        ));
+    }
+
+    // 2. Frame preservation and state variable replacement (`beta -> theta`).
+    ensure_frame_preserved(pre, post, FrameDetVars::VerifiedByPass, invalid)?;
+    if post.state_vars.len() != pre.state_vars.len() {
+        return Err(CertError::SurvivingStateMismatch);
+    }
+    let mut saw_theta = false;
+    for (pre_v, post_v) in pre.state_vars.iter().zip(&post.state_vars) {
+        if pre_v.id == w.beta_var {
+            if post_v.id != w.theta_var
+                || post_v.kind != VarKind::Param
+                || post_v.ty.dtype != Dtype::Real
+                || post_v.ty.support != Support::Real
+                || post_v.ty.dims.as_slice() != [w.pred_dim]
+            {
+                return Err(invalid(
+                    "replacement state var theta must be unconstrained Param Real[pred_dim]".into(),
+                ));
+            }
+            if post_v.name.trim().is_empty()
+                || pre
+                    .state_vars
+                    .iter()
+                    .chain(&pre.data_vars)
+                    .chain(&pre.deterministic_vars)
+                    .any(|v| v.name == post_v.name)
+            {
+                return Err(invalid(format!(
+                    "theta_var name `{}` is blank or collides with an existing pre variable",
+                    post_v.name
+                )));
+            }
+            saw_theta = true;
+        } else if pre_v != post_v {
+            return Err(CertError::SurvivingStateMismatch);
+        }
+    }
+    if !saw_theta {
+        return Err(CertError::SurvivingStateMismatch);
+    }
+
+    // 3. Verify `q_ast_expr` and `r_ast_inv_expr`.
+    if !is_single_var_kernel_call(post, w.q_ast_expr, THIN_QR_Q_AST_KERNEL, w.design_var) {
+        return Err(invalid(
+            "q_ast_expr must call thin_qr.q_ast(design_var)".into(),
+        ));
+    }
+    if !is_single_var_kernel_call(
+        post,
+        w.r_ast_inv_expr,
+        THIN_QR_R_AST_INV_KERNEL,
+        w.design_var,
+    ) {
+        return Err(invalid(
+            "r_ast_inv_expr must call thin_qr.r_ast_inv(design_var)".into(),
+        ));
+    }
+
+    // 4. Verify every rewritten site `(pre_e, post_e)` is `X @ beta -> Q_ast @ theta` or
+    //    `dot(X[i], beta) -> dot(Q_ast[i], theta)`.
+    if w.rewritten_sites.is_empty() {
+        return Err(invalid(
+            "rewritten_sites must contain at least one X @ beta site".into(),
+        ));
+    }
+    let mut subst = BTreeMap::new();
+    for &(pre_e, post_e) in &w.rewritten_sites {
+        let pre_design_ref = match pre.exprs.get(pre_e).map(|n| &n.kind) {
+            Some(ExprKind::Contract { inputs, .. }) => inputs.iter().find_map(|&(e, _)| {
+                if is_direct_var_ref(pre, e, w.design_var) {
+                    Some(e)
+                } else if let Some(ExprKind::Gather { source, .. }) =
+                    pre.exprs.get(e).map(|n| &n.kind)
+                    && is_direct_var_ref(pre, *source, w.design_var)
+                {
+                    Some(*source)
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        };
+        let Some(design_ref) = pre_design_ref else {
+            return Err(invalid(format!(
+                "rewritten pre_expr {pre_e:?} is not a design-matrix contraction with beta"
+            )));
+        };
+        let valid_matvec = is_matvec_contract(pre, pre_e, design_ref, w.beta_var)
+            && is_matvec_contract(post, post_e, w.q_ast_expr, w.theta_var);
+        let valid_row_dot = match (
+            is_row_dot_contract(pre, pre_e, design_ref, w.obs_dim, w.beta_var),
+            is_row_dot_contract(post, post_e, w.q_ast_expr, w.obs_dim, w.theta_var),
+        ) {
+            (Some(i1), Some(i2)) => i1 == i2,
+            _ => false,
+        };
+        if !valid_matvec && !valid_row_dot {
+            return Err(invalid(format!(
+                "rewritten site ({pre_e:?} -> {post_e:?}) is not a valid X @ beta -> Q_ast @ theta rewrite"
+            )));
+        }
+        subst.insert(pre_e, post_e);
+    }
+
+    // 5. `post.deterministic_vars` preserves `pre.deterministic_vars` (modulo `subst`) and appends
+    //    `beta = R_ast^{-1} @ theta`.
+    if post.deterministic_vars.len() != pre.deterministic_vars.len() + 1 {
+        return Err(invalid(
+            "post.deterministic_vars must equal pre plus the deterministic beta = R_ast^{-1} @ theta binding"
+                .into(),
+        ));
+    }
+    for (pre_d, post_d) in pre.deterministic_vars.iter().zip(&post.deterministic_vars) {
+        if pre_d.id != post_d.id
+            || pre_d.name != post_d.name
+            || pre_d.kind != post_d.kind
+            || pre_d.ty != post_d.ty
+        {
+            return Err(invalid(
+                "existing deterministic variable metadata altered during thin-QR".into(),
+            ));
+        }
+        match (pre_d.init, post_d.init) {
+            (None, None) => {}
+            (Some(a), Some(b)) if exprs_match_with_subst(pre, post, a, b, &subst) => {}
+            _ => {
+                return Err(invalid(
+                    "existing deterministic variable init altered beyond certified X @ beta substitution"
+                        .into(),
+                ));
+            }
+        }
+    }
+    let beta_det = post
+        .deterministic_vars
+        .last()
+        .ok_or_else(|| invalid("missing deterministic beta reconstruction binding".into()))?;
+    if beta_det.id != w.beta_var
+        || beta_det.name != beta.name
+        || beta_det.kind != VarKind::Deterministic
+        || beta_det.ty != beta.ty
+    {
+        return Err(invalid(
+            "deterministic beta binding must preserve original beta id, name, and type".into(),
+        ));
+    }
+    let Some(beta_init) = beta_det.init else {
+        return Err(invalid("deterministic beta binding missing init".into()));
+    };
+    if !is_matvec_contract(post, beta_init, w.r_ast_inv_expr, w.theta_var) {
+        return Err(invalid(
+            "deterministic beta binding init must equal `thin_qr.r_ast_inv(X) @ theta`".into(),
+        ));
+    }
+
+    // 6. `post.factors` preserves every pre factor (modulo `subst`) and appends the fresh
+    //    constant log-Jacobian potential `-sum_i ln |R_ast[i, i]|`.
+    ensure_fresh_factor_id(pre, w.jacobian_factor_id, "jacobian_factor_id")?;
+    if post.factors.len() != pre.factors.len() + 1 {
+        return Err(CertError::InvalidPostFactors(
+            "post.factors count mismatch for thin-QR".into(),
+        ));
+    }
+    for pre_f in &pre.factors {
+        let Some(post_f) = find_factor(&post.factors, pre_f.id) else {
+            return Err(CertError::InvalidPostFactors(format!(
+                "surviving factor {:?} missing in post",
+                pre_f.id
+            )));
+        };
+        if !factors_match_with_subst(pre, post, pre_f, post_f, &subst) {
+            return Err(CertError::InvalidPostFactors(format!(
+                "surviving factor {:?} altered beyond certified X @ beta substitution",
+                pre_f.id
+            )));
+        }
+    }
+    let jac_f = find_factor(&post.factors, w.jacobian_factor_id).ok_or_else(|| {
+        CertError::InvalidPostFactors("jacobian_factor_id not found in post.factors".into())
+    })?;
+    match &jac_f.kind {
+        FactorKind::Potential {
+            expr,
+            role: PotentialRole::Raw,
+            ..
+        } if jac_f.plates.is_empty()
+            && jac_f.modifier.is_none()
+            && is_single_var_kernel_call(
+                post,
+                *expr,
+                THIN_QR_LOG_ABS_DET_INV_KERNEL,
+                w.design_var,
+            ) => {}
+        _ => {
+            return Err(invalid(
+                "jacobian_factor_id must be unmodified plate-free Potential(thin_qr.log_abs_det_inv(X))"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Checks that `post_e` equals `pre_e` with every additive combination `mu + u[idx]` / `u[idx] + mu`
+/// (or `mu + u` / `u + mu`) replaced by `mu_eff + u_zs[idx]` / `u_zs[idx] + mu_eff`, and that
+/// neither `mu` nor `u` appears standalone anywhere.
+#[allow(clippy::too_many_arguments)]
+fn exprs_match_helmert_sum(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    pre_e: ExprId,
+    post_e: ExprId,
+    mu: VarId,
+    u: VarId,
+    mu_eff: VarId,
+    u_zs: VarId,
+) -> bool {
+    let is_u_use =
+        |d: &Density<Constrained>, e: ExprId, target: VarId| -> Option<Option<(DimId, ExprId)>> {
+            if is_direct_var_ref(d, e, target) {
+                return Some(None);
+            }
+            if let Some(ExprKind::Gather {
+                source,
+                dim,
+                axis: 0,
+                index,
+            }) = d.exprs.get(e).map(|n| &n.kind)
+                && is_direct_var_ref(d, *source, target)
+            {
+                return Some(Some((*dim, *index)));
+            }
+            None
+        };
+
+    if let (
+        Some(ExprKind::Map {
+            op: MapOp::Add,
+            args: a1,
+        }),
+        Some(ExprKind::Map {
+            op: MapOp::Add,
+            args: a2,
+        }),
+    ) = (
+        pre.exprs.get(pre_e).map(|n| &n.kind),
+        post.exprs.get(post_e).map(|n| &n.kind),
+    ) && a1.len() == 2
+        && a2.len() == 2
+    {
+        // Check `mu + u[idx] -> mu_eff + u_zs[idx]` or `u[idx] + mu -> u_zs[idx] + mu_eff`.
+        let check_pair = |m1: ExprId, u1: ExprId, m2: ExprId, u2: ExprId| -> bool {
+            if !is_direct_var_ref(pre, m1, mu) || !is_direct_var_ref(post, m2, mu_eff) {
+                return false;
+            }
+            match (is_u_use(pre, u1, u), is_u_use(post, u2, u_zs)) {
+                (Some(None), Some(None)) => true,
+                (Some(Some((d1, i1))), Some(Some((d2, i2)))) => {
+                    d1 == d2 && exprs_match_helmert_sum(pre, post, i1, i2, mu, u, mu_eff, u_zs)
+                }
+                _ => false,
+            }
+        };
+        if check_pair(a1[0], a1[1], a2[0], a2[1])
+            || check_pair(a1[1], a1[0], a2[1], a2[0])
+            || check_pair(a1[0], a1[1], a2[1], a2[0])
+            || check_pair(a1[1], a1[0], a2[0], a2[1])
+        {
+            return true;
+        }
+    }
+
+    // Standalone reference to `mu` or `u` outside `mu + u[...]` is FORBIDDEN!
+    if is_direct_var_ref(pre, pre_e, mu) || is_direct_var_ref(pre, pre_e, u) {
+        return false;
+    }
+    if pre_e == post_e && !expr_refs_var(pre, pre_e, mu) && !expr_refs_var(pre, pre_e, u) {
+        return true;
+    }
+    let (Some(pre_n), Some(post_n)) = (pre.exprs.get(pre_e), post.exprs.get(post_e)) else {
+        return false;
+    };
+    let Some(pairs) = zip_expr_children(&pre_n.kind, &post_n.kind) else {
+        return false;
+    };
+    pairs
+        .into_iter()
+        .all(|(a, b)| exprs_match_helmert_sum(pre, post, a, b, mu, u, mu_eff, u_zs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn factors_match_helmert_sum(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    pre_f: &Factor,
+    post_f: &Factor,
+    mu: VarId,
+    u: VarId,
+    mu_eff: VarId,
+    u_zs: VarId,
+) -> bool {
+    if pre_f.id != post_f.id || pre_f.plates != post_f.plates {
+        return false;
+    }
+    let check = |a, b| exprs_match_helmert_sum(pre, post, a, b, mu, u, mu_eff, u_zs);
+    if !modifiers_match_with_fn(pre_f.modifier.as_ref(), post_f.modifier.as_ref(), &check) {
+        return false;
+    }
+    match (&pre_f.kind, &post_f.kind) {
+        (
+            FactorKind::Dist {
+                family: f1,
+                value: v1,
+                args: a1,
+                role: r1,
+            },
+            FactorKind::Dist {
+                family: f2,
+                value: v2,
+                args: a2,
+                role: r2,
+            },
+        ) => {
+            f1 == f2
+                && r1 == r2
+                && a1.len() == a2.len()
+                && check(*v1, *v2)
+                && a1.iter().zip(a2).all(|(&x, &y)| check(x, y))
+        }
+        (
+            FactorKind::Potential {
+                expr: e1, role: r1, ..
+            },
+            FactorKind::Potential {
+                expr: e2, role: r2, ..
+            },
+        ) => r1 == r2 && check(*e1, *e2),
+        _ => pre_f == post_f && !factor_refs_var(pre, pre_f, mu) && !factor_refs_var(pre, pre_f, u),
+    }
+}
+
+/// Verifies [`THEOREM_HELMERT_COLLAPSE`] (`NumenomicsPPL.helmert_interceptMean_collapse_fiberwise`).
+#[allow(clippy::too_many_lines)]
+fn verify_helmert_collapse(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    w: &HelmertCollapseWitness,
+) -> Result<(), CertError> {
+    let invalid = |msg: String| CertError::InvalidHelmertCollapse(msg);
+
+    if w.intercept_var == w.group_var || w.mu_eff_var == w.u_zs_var {
+        return Err(invalid(
+            "intercept/group and mu_eff/u_zs IDs must be distinct".into(),
+        ));
+    }
+    if w.intercept_prior_factor == w.group_prior_factor {
+        return Err(invalid("prior factor IDs must be distinct".into()));
+    }
+
+    // 1. Validate `mu: real` and `u: real[plate_dim]` in `pre.state_vars`.
+    let mu_decl = pre
+        .state_vars
+        .iter()
+        .find(|v| v.id == w.intercept_var)
+        .ok_or_else(|| invalid("intercept_var not found in pre.state_vars".into()))?;
+    if mu_decl.kind != VarKind::Param
+        || mu_decl.ty.dtype != Dtype::Real
+        || mu_decl.ty.support != Support::Real
+        || !mu_decl.ty.dims.is_empty()
+    {
+        return Err(invalid(
+            "intercept_var must be unconstrained scalar Param Real".into(),
+        ));
+    }
+    let u_decl = pre
+        .state_vars
+        .iter()
+        .find(|v| v.id == w.group_var)
+        .ok_or_else(|| invalid("group_var not found in pre.state_vars".into()))?;
+    if u_decl.kind != VarKind::Param
+        || u_decl.ty.dtype != Dtype::Real
+        || u_decl.ty.support != Support::Real
+        || u_decl.ty.dims.as_slice() != [w.plate_dim]
+    {
+        return Err(invalid(
+            "group_var must be unconstrained Param Real[plate_dim]".into(),
+        ));
+    }
+    if support_bounds_ref_var(pre, w.intercept_var) || support_bounds_ref_var(pre, w.group_var) {
+        return Err(invalid(
+            "intercept_var or group_var is referenced in support bounds".into(),
+        ));
+    }
+
+    // 2. Verify fresh IDs for `mu_eff_var` and `u_zs_var`.
+    for &(label, vid) in &[("mu_eff_var", w.mu_eff_var), ("u_zs_var", w.u_zs_var)] {
+        if pre
+            .state_vars
+            .iter()
+            .chain(&pre.data_vars)
+            .chain(&pre.deterministic_vars)
+            .any(|v| v.id == vid)
+        {
+            return Err(invalid(format!("{label} ID collides with pre variable")));
+        }
+    }
+
+    // 3. Verify Gaussian priors `mu ~ normal(mu_0, tau_0)` and `u[g] ~ normal(0, sigma)`.
+    let mu_prior = find_factor(&pre.factors, w.intercept_prior_factor)
+        .ok_or_else(|| CertError::InvalidPriorFactor("intercept prior factor not found".into()))?;
+    match &mu_prior.kind {
+        FactorKind::Dist {
+            family: DistFamily::Normal,
+            value,
+            args,
+            role: FactorRole::Latent,
+        } if mu_prior.modifier.is_none()
+            && mu_prior.plates.is_empty()
+            && args.as_slice() == [w.mu_0, w.tau_0]
+            && is_direct_var_ref(pre, *value, w.intercept_var) => {}
+        _ => {
+            return Err(CertError::InvalidPriorFactor(
+                "intercept prior must be unmodified plate-free Latent Normal(mu_0, tau_0)".into(),
+            ));
+        }
+    }
+    let u_prior = find_factor(&pre.factors, w.group_prior_factor)
+        .ok_or_else(|| CertError::InvalidPriorFactor("group prior factor not found".into()))?;
+    match &u_prior.kind {
+        FactorKind::Dist {
+            family: DistFamily::Normal,
+            value,
+            args,
+            role: FactorRole::Latent,
+        } if u_prior.modifier.is_none()
+            && u_prior.plates.as_slice() == [w.plate_dim]
+            && args.len() == 2
+            && is_const_real_val(pre, args[0], 0.0)
+            && args[1] == w.sigma
+            && is_plate_gather(pre, *value, w.group_var, w.plate_dim) => {}
+        _ => {
+            return Err(CertError::InvalidPriorFactor(
+                "group prior must be unmodified plated Latent Normal(0, sigma) on group_var".into(),
+            ));
+        }
+    }
+
+    // 4. Acyclicity, plate-freeness, and algebraic positivity of `tau_0` and `sigma`.
+    for &e in &[w.mu_0, w.tau_0, w.sigma] {
+        if expr_refs_var(pre, e, w.intercept_var)
+            || expr_refs_var(pre, e, w.group_var)
+            || expr_has_free_plate_index(pre, e)
+        {
+            return Err(invalid(
+                "prior hyperparameters (mu_0, tau_0, sigma) must be plate-free and independent of mu, u"
+                    .into(),
+            ));
+        }
+    }
+    if !is_algebraically_positive(pre, w.tau_0) {
+        return Err(CertError::UnprovedPositiveDefiniteness(w.tau_0));
+    }
+    if !is_algebraically_positive(pre, w.sigma) {
+        return Err(CertError::UnprovedPositiveDefiniteness(w.sigma));
+    }
+
+    // 5. Frame preservation & `post.state_vars` replacement.
+    ensure_frame_preserved(pre, post, FrameDetVars::VerifiedByPass, invalid)?;
+    if post.state_vars.len() != pre.state_vars.len() {
+        return Err(CertError::SurvivingStateMismatch);
+    }
+    let mut saw_mu_eff = false;
+    let mut saw_u_zs = false;
+    let pre_names: BTreeSet<&str> = pre
+        .state_vars
+        .iter()
+        .chain(&pre.data_vars)
+        .chain(&pre.deterministic_vars)
+        .map(|v| v.name.as_str())
+        .collect();
+    for (pre_v, post_v) in pre.state_vars.iter().zip(&post.state_vars) {
+        if pre_v.id == w.intercept_var {
+            if post_v.id != w.mu_eff_var
+                || post_v.kind != VarKind::Param
+                || post_v.ty.dtype != Dtype::Real
+                || post_v.ty.support != Support::Real
+                || !post_v.ty.dims.is_empty()
+                || post_v.name.trim().is_empty()
+                || pre_names.contains(post_v.name.as_str())
+            {
+                return Err(invalid("invalid mu_eff replacement state variable".into()));
+            }
+            saw_mu_eff = true;
+        } else if pre_v.id == w.group_var {
+            if post_v.id != w.u_zs_var
+                || post_v.kind != VarKind::Param
+                || post_v.ty.dtype != Dtype::Real
+                || post_v.ty.support != Support::ZeroSum(w.plate_dim)
+                || post_v.ty.dims.as_slice() != [w.plate_dim]
+                || post_v.name.trim().is_empty()
+                || pre_names.contains(post_v.name.as_str())
+            {
+                return Err(invalid(
+                    "invalid u_zs replacement state variable (must have Support::ZeroSum(plate_dim))"
+                        .into(),
+                ));
+            }
+            saw_u_zs = true;
+        } else if pre_v != post_v {
+            return Err(CertError::SurvivingStateMismatch);
+        }
+    }
+    if !saw_mu_eff || !saw_u_zs {
+        return Err(CertError::SurvivingStateMismatch);
+    }
+
+    // 6. Verify deterministic variables and surviving factors ONLY use `mu` and `u` via `mu + u[...]`.
+    if post.deterministic_vars.len() != pre.deterministic_vars.len() {
+        return Err(invalid(
+            "deterministic_vars count must be preserved by Helmert collapse".into(),
+        ));
+    }
+    for (pre_d, post_d) in pre.deterministic_vars.iter().zip(&post.deterministic_vars) {
+        if pre_d.id != post_d.id
+            || pre_d.name != post_d.name
+            || pre_d.kind != post_d.kind
+            || pre_d.ty != post_d.ty
+        {
+            return Err(invalid(
+                "deterministic variable metadata altered during Helmert collapse".into(),
+            ));
+        }
+        match (pre_d.init, post_d.init) {
+            (None, None) => {}
+            (Some(a), Some(b))
+                if exprs_match_helmert_sum(
+                    pre,
+                    post,
+                    a,
+                    b,
+                    w.intercept_var,
+                    w.group_var,
+                    w.mu_eff_var,
+                    w.u_zs_var,
+                ) => {}
+            _ => {
+                return Err(invalid(
+                    "deterministic variable uses mu or u outside combined mu + u[...] sum".into(),
+                ));
+            }
+        }
+    }
+
+    ensure_fresh_factor_id(pre, w.collapsed_prior_factor, "collapsed_prior_factor")?;
+    if post.factors.len() != pre.factors.len() - 1 {
+        return Err(CertError::InvalidPostFactors(
+            "post.factors count mismatch for Helmert collapse".into(),
+        ));
+    }
+    for pre_f in &pre.factors {
+        if pre_f.id == w.intercept_prior_factor || pre_f.id == w.group_prior_factor {
+            continue;
+        }
+        let Some(post_f) = find_factor(&post.factors, pre_f.id) else {
+            return Err(CertError::InvalidPostFactors(format!(
+                "surviving factor {:?} missing in post",
+                pre_f.id
+            )));
+        };
+        if !factors_match_helmert_sum(
+            pre,
+            post,
+            pre_f,
+            post_f,
+            w.intercept_var,
+            w.group_var,
+            w.mu_eff_var,
+            w.u_zs_var,
+        ) {
+            return Err(invalid(format!(
+                "factor {:?} uses mu or u outside combined mu + u[...] sum",
+                pre_f.id
+            )));
+        }
+    }
+
+    let collapsed_f = find_factor(&post.factors, w.collapsed_prior_factor).ok_or_else(|| {
+        CertError::InvalidPostFactors("collapsed_prior_factor not found in post.factors".into())
+    })?;
+    match &collapsed_f.kind {
+        FactorKind::Potential {
+            expr,
+            role: PotentialRole::Raw,
+            ..
+        } if collapsed_f.plates.is_empty() && collapsed_f.modifier.is_none() => {
+            let valid_call = matches!(
+                post.exprs.get(*expr).map(|n| &n.kind),
+                Some(ExprKind::Call { kernel, args })
+                    if kernel.0 == HELMERT_COLLAPSED_PRIOR_KERNEL
+                        && args.len() == 5
+                        && is_direct_var_ref(post, args[0], w.mu_eff_var)
+                        && is_direct_var_ref(post, args[1], w.u_zs_var)
+                        && args[2] == w.mu_0
+                        && args[3] == w.tau_0
+                        && args[4] == w.sigma
+            );
+            if !valid_call {
+                return Err(invalid(
+                    "collapsed_prior_factor must call helmert.intercept_mean_prior(mu_eff, u_zs, mu_0, tau_0, sigma)"
+                        .into(),
+                ));
+            }
+        }
+        _ => {
+            return Err(invalid(
+                "collapsed_prior_factor must be unmodified plate-free Potential".into(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn check_alpha_const_args(d: &Density<Constrained>, args: &[ExprId], alpha_bits: &[u64]) -> bool {
+    if args.len() != alpha_bits.len() {
+        return false;
+    }
+    args.iter().zip(alpha_bits).all(|(&e, &bits)| {
+        matches!(
+            d.exprs.get(e).map(|n| &n.kind),
+            Some(ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(v)),
+                dims,
+            }) if dims.is_empty() && v.to_bits() == bits
+        )
+    })
+}
+
+/// Verifies [`THEOREM_PARTIAL_CENTER`] (`NumenomicsPPL.partialCenter_hierarchical_sound`).
+#[allow(clippy::too_many_lines)]
+fn verify_partial_center(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    w: &PartialCenterWitness,
+) -> Result<(), CertError> {
+    let invalid = |msg: String| CertError::InvalidPartialCenter(msg);
+
+    // 1. Validate `alpha_bits` in `[0.0, 1.0]`.
+    if w.alpha_bits.is_empty() {
+        return Err(invalid("alpha_bits must be non-empty".into()));
+    }
+    for &bits in &w.alpha_bits {
+        let a = f64::from_bits(bits);
+        if !(a.is_finite() && (0.0..=1.0).contains(&a)) {
+            return Err(invalid(format!(
+                "partial-centering exponent alpha={a} must be finite and in [0, 1]"
+            )));
+        }
+    }
+
+    // 2. Centered var must be unconstrained Real[plate_dim] in `pre.state_vars`.
+    let centered = pre
+        .state_vars
+        .iter()
+        .find(|v| v.id == w.centered_var)
+        .ok_or_else(|| invalid("centered_var not found in pre.state_vars".into()))?;
+    if centered.ty.dtype != Dtype::Real
+        || centered.ty.support != Support::Real
+        || centered.ty.dims.as_slice() != [w.plate_dim]
+    {
+        return Err(invalid(
+            "centered_var must be Real[plate_dim] with Support::Real".into(),
+        ));
+    }
+
+    // 3. Freshness of `partial_var`.
+    if pre
+        .state_vars
+        .iter()
+        .chain(&pre.data_vars)
+        .chain(&pre.deterministic_vars)
+        .any(|v| v.id == w.partial_var)
+    {
+        return Err(invalid(
+            "partial_var ID collides with existing pre variable".into(),
+        ));
+    }
+
+    // 4. Prior factor matches unmodified `theta[g] ~ normal(loc, scale)`.
+    let prior = find_factor(&pre.factors, w.prior_factor_id)
+        .ok_or_else(|| CertError::InvalidPriorFactor("prior factor not found".into()))?;
+    match &prior.kind {
+        FactorKind::Dist {
+            family: DistFamily::Normal,
+            value,
+            args,
+            role: FactorRole::Latent,
+        } if prior.modifier.is_none()
+            && prior.plates.as_slice() == [w.plate_dim]
+            && args.as_slice() == [w.loc, w.scale]
+            && is_plate_gather(pre, *value, w.centered_var, w.plate_dim) => {}
+        _ => {
+            return Err(CertError::InvalidPriorFactor(
+                "must be unmodified Latent Normal over Gather(centered_var, plate_dim, PlateIndex)"
+                    .into(),
+            ));
+        }
+    }
+
+    // 5. Acyclicity & algebraic strict positivity of `scale`.
+    if expr_refs_var(pre, w.loc, w.centered_var)
+        || expr_refs_var(pre, w.scale, w.centered_var)
+        || support_bounds_ref_var(pre, w.centered_var)
+    {
+        return Err(CertError::LeakedVariableReference(w.centered_var));
+    }
+    if !is_algebraically_positive(pre, w.scale) {
+        return Err(CertError::UnprovedPositiveDefiniteness(w.scale));
+    }
+
+    // 6. Frame & state var replacement (`centered_var -> partial_var`).
+    ensure_frame_preserved(pre, post, FrameDetVars::VerifiedByPass, invalid)?;
+    if post.state_vars.len() != pre.state_vars.len() {
+        return Err(CertError::SurvivingStateMismatch);
+    }
+    let mut saw_z = false;
+    for (pre_v, post_v) in pre.state_vars.iter().zip(&post.state_vars) {
+        if pre_v.id == w.centered_var {
+            if post_v.id != w.partial_var
+                || post_v.ty.dtype != Dtype::Real
+                || post_v.ty.support != Support::Real
+                || post_v.ty.dims.as_slice() != [w.plate_dim]
+                || post_v.name.trim().is_empty()
+                || pre
+                    .state_vars
+                    .iter()
+                    .chain(&pre.data_vars)
+                    .chain(&pre.deterministic_vars)
+                    .any(|v| v.name == post_v.name)
+            {
+                return Err(invalid("invalid partial_var replacement".into()));
+            }
+            saw_z = true;
+        } else if pre_v != post_v {
+            return Err(CertError::SurvivingStateMismatch);
+        }
+    }
+    if !saw_z {
+        return Err(CertError::SurvivingStateMismatch);
+    }
+
+    // 7. `post.deterministic_vars` appends `centered_var = partial_center.fwd(loc, scale, z, alpha...)`.
+    if post.deterministic_vars.len() != pre.deterministic_vars.len() + 1 {
+        return Err(invalid(
+            "post.deterministic_vars must equal pre plus the partial-centering binding".into(),
+        ));
+    }
+    for (pre_d, post_d) in pre.deterministic_vars.iter().zip(&post.deterministic_vars) {
+        if pre_d != post_d {
+            return Err(invalid(
+                "existing deterministic variable altered during partial centering".into(),
+            ));
+        }
+    }
+    let binding = post
+        .deterministic_vars
+        .last()
+        .ok_or_else(|| invalid("missing partial-centering deterministic binding".into()))?;
+    if binding.id != w.centered_var
+        || binding.name != centered.name
+        || binding.kind != VarKind::Deterministic
+        || binding.ty != centered.ty
+    {
+        return Err(invalid(
+            "partial-centering deterministic binding must preserve centered_var id/name/type"
+                .into(),
+        ));
+    }
+    let Some(init_expr) = binding.init else {
+        return Err(invalid("partial-centering binding missing init".into()));
+    };
+    let (post_loc, post_scale) = match post.exprs.get(init_expr).map(|n| &n.kind) {
+        Some(ExprKind::Call { kernel, args })
+            if kernel.0 == PARTIAL_CENTER_FWD_KERNEL
+                && args.len() == 3 + w.alpha_bits.len()
+                && is_direct_var_ref(post, args[2], w.partial_var)
+                && check_alpha_const_args(post, &args[3..], &w.alpha_bits) =>
+        {
+            (args[0], args[1])
+        }
+        _ => {
+            return Err(invalid(
+                "deterministic init must call partial_center.fwd(loc, scale, partial_var, alpha...)"
+                    .into(),
+            ));
+        }
+    };
+    if check_lifted_plate_expr(pre, post, w.loc, post_loc, w.plate_dim).is_none() {
+        return Err(invalid(
+            "partial-centering loc is not a valid plate-free lifting of witness loc".into(),
+        ));
+    }
+    if check_lifted_plate_expr(pre, post, w.scale, post_scale, w.plate_dim).is_none() {
+        return Err(invalid(
+            "partial-centering scale is not a valid plate-free lifting of witness scale".into(),
+        ));
+    }
+
+    // 8. `post.factors` replaces `prior_factor_id` with `partial_prior_factor_id`.
+    ensure_fresh_factor_id(pre, w.partial_prior_factor_id, "partial_prior_factor_id")?;
+    if post.factors.len() != pre.factors.len() {
+        return Err(CertError::InvalidPostFactors(
+            "post.factors count mismatch for partial centering".into(),
+        ));
+    }
+    for pre_f in pre.factors.iter().filter(|f| f.id != w.prior_factor_id) {
+        if !post.factors.iter().any(|pf| pf == pre_f) {
+            return Err(CertError::InvalidPostFactors(format!(
+                "surviving factor {:?} missing or altered in post",
+                pre_f.id
+            )));
+        }
+    }
+    let partial_prior = find_factor(&post.factors, w.partial_prior_factor_id).ok_or_else(|| {
+        CertError::InvalidPostFactors("partial_prior_factor_id not found in post.factors".into())
+    })?;
+    match &partial_prior.kind {
+        FactorKind::Potential {
+            expr,
+            role: PotentialRole::Raw,
+            ..
+        } if partial_prior.plates.is_empty() && partial_prior.modifier.is_none() => {
+            let valid = matches!(
+                post.exprs.get(*expr).map(|n| &n.kind),
+                Some(ExprKind::Call { kernel, args })
+                    if kernel.0 == PARTIAL_CENTER_PRIOR_KERNEL
+                        && args.len() == 2 + w.alpha_bits.len()
+                        && is_direct_var_ref(post, args[0], w.partial_var)
+                        && args[1] == post_scale
+                        && check_alpha_const_args(post, &args[2..], &w.alpha_bits)
+            );
+            if !valid {
+                return Err(invalid(
+                    "partial_prior_factor must call partial_center.prior(partial_var, scale, alpha...)"
+                        .into(),
+                ));
+            }
+        }
+        _ => {
+            return Err(invalid(
+                "partial_prior_factor must be unmodified plate-free Potential".into(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn is_supported_kronecker_kernel(k: GpKernel) -> bool {
+    matches!(
+        k,
+        GpKernel::Rbf
+            | GpKernel::Matern32
+            | GpKernel::Matern52
+            | GpKernel::OrnsteinUhlenbeck
+            | GpKernel::Periodic
+    )
+}
+
+fn match_kronecker_factor_linop(
+    op: &LinOp,
+    dim: DimId,
+    kernel: GpKernel,
+    inputs: ExprId,
+    params: &[ExprId],
+    jitter: Option<ExprId>,
+) -> bool {
+    match jitter {
+        None => matches!(
+            op,
+            LinOp::Kernel {
+                dim: d,
+                kernel: k,
+                inputs: inp,
+                params: ps,
+            } if *d == dim && *k == kernel && *inp == inputs && ps.as_slice() == params
+        ),
+        Some(j_expr) => {
+            let LinOp::Sum(terms) = op else {
+                return false;
+            };
+            if terms.len() != 2 {
+                return false;
+            }
+            let check = |a: &LinOp, b: &LinOp| {
+                matches!(
+                    (a, b),
+                    (
+                        LinOp::Kernel {
+                            dim: d,
+                            kernel: k,
+                            inputs: inp,
+                            params: ps,
+                        },
+                        LinOp::Diag { dim: dd, diag }
+                    ) if *d == dim
+                        && *k == kernel
+                        && *inp == inputs
+                        && ps.as_slice() == params
+                        && *dd == dim
+                        && *diag == j_expr
+                )
+            };
+            check(&terms[0], &terms[1]) || check(&terms[1], &terms[0])
+        }
+    }
+}
+
+fn is_squared_expr_of(d: &Density<Constrained>, sq_expr: ExprId, base: ExprId) -> bool {
+    match d.exprs.get(sq_expr).map(|n| &n.kind) {
+        Some(ExprKind::Map {
+            op: MapOp::Square,
+            args,
+        }) => args.len() == 1 && kron_expr_structurally_eq(d, args[0], base),
+        Some(ExprKind::Map {
+            op: MapOp::Mul,
+            args,
+        }) => {
+            args.len() == 2
+                && kron_expr_structurally_eq(d, args[0], base)
+                && kron_expr_structurally_eq(d, args[1], base)
+        }
+        _ => false,
+    }
+}
+
+fn kron_expr_structurally_eq(d: &Density<Constrained>, a: ExprId, b: ExprId) -> bool {
+    if a == b {
+        return true;
+    }
+    match (
+        d.exprs.get(a).map(|n| &n.kind),
+        d.exprs.get(b).map(|n| &n.kind),
+    ) {
+        (
+            Some(ExprKind::Atom { atom: a1, dims: d1 }),
+            Some(ExprKind::Atom { atom: a2, dims: d2 }),
+        ) => a1 == a2 && d1 == d2,
+        (Some(ExprKind::Map { op: o1, args: a1 }), Some(ExprKind::Map { op: o2, args: a2 })) => {
+            o1 == o2
+                && a1.len() == a2.len()
+                && a1
+                    .iter()
+                    .zip(a2.iter())
+                    .all(|(&x, &y)| kron_expr_structurally_eq(d, x, y))
+        }
+        _ => false,
+    }
+}
+
+fn is_2d_plate_gather(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    var: VarId,
+    dim1: DimId,
+    dim2: DimId,
+) -> bool {
+    let Some(ExprKind::Gather {
+        source: inner,
+        dim: d2,
+        axis: 0,
+        index: i2,
+    }) = d.exprs.get(expr).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    if *d2 != dim2
+        || !matches!(
+            d.exprs.get(*i2).map(|n| &n.kind),
+            Some(ExprKind::Atom {
+                atom: Atom::PlateIndex(p),
+                ..
+            }) if *p == dim2
+        )
+    {
+        return false;
+    }
+    is_plate_gather(d, *inner, var, dim1)
+}
+
+/// Verifies [`THEOREM_KRONECKER_GP_MARGINAL`] (`NumenomicsPPL.KroneckerGpV010`).
+#[allow(clippy::too_many_lines)]
+fn verify_kronecker_gp(
+    pre: &Density<Constrained>,
+    post: &Density<Constrained>,
+    w: &KroneckerGpWitness,
+) -> Result<(), CertError> {
+    let invalid = |msg: String| CertError::InvalidKroneckerGp(msg);
+
+    // 1. Validate dimensions and kernel families.
+    if !pre.dims.iter().any(|d| d.id == w.dim1) || !pre.dims.iter().any(|d| d.id == w.dim2) {
+        return Err(invalid("unknown Kronecker grid dim1 or dim2".into()));
+    }
+    if !is_supported_kronecker_kernel(w.kernel1) || !is_supported_kronecker_kernel(w.kernel2) {
+        return Err(invalid(
+            "Kronecker GP factors must use Lean-proved PSD kernels (Rbf/Matern32/Matern52/OU/Periodic)"
+                .into(),
+        ));
+    }
+    if w.params1.len() != w.kernel1.param_count() || w.params2.len() != w.kernel2.param_count() {
+        return Err(invalid("kernel parameter arity mismatch".into()));
+    }
+
+    // 2. Validate Stage::Data inputs (strictly 1D for Periodic per KroneckerGpV010!).
+    let inp1_ok = if w.kernel1 == GpKernel::Periodic {
+        is_data_stage_1d_gp_inputs(pre, w.inputs1, w.dim1)
+    } else {
+        is_data_stage_gp_inputs(pre, w.inputs1, w.dim1)
+    };
+    let inp2_ok = if w.kernel2 == GpKernel::Periodic {
+        is_data_stage_1d_gp_inputs(pre, w.inputs2, w.dim2)
+    } else {
+        is_data_stage_gp_inputs(pre, w.inputs2, w.dim2)
+    };
+    if !inp1_ok || !inp2_ok {
+        return Err(invalid(
+            "Kronecker GP inputs must be Stage::Data on [dim1]/[dim2] (strictly 1D for Periodic)"
+                .into(),
+        ));
+    }
+
+    // 3. Validate hyperparameters, optional jitters, obs_sd, and obs_var.
+    for &p in w
+        .params1
+        .iter()
+        .chain(&w.params2)
+        .chain(std::iter::once(&w.obs_sd))
+    {
+        if expr_has_free_plate_index(pre, p) {
+            return Err(invalid(
+                "Kronecker GP hyperparameter has free plate index".into(),
+            ));
+        }
+        if !is_algebraically_positive(pre, p) {
+            return Err(CertError::UnprovedPositiveDefiniteness(p));
+        }
+        if let Some(elim) = w.eliminated_var
+            && expr_refs_var(pre, p, elim)
+        {
+            return Err(CertError::LeakedVariableReference(elim));
+        }
+    }
+    for j_opt in [w.jitter1, w.jitter2] {
+        if let Some(j) = j_opt
+            && !is_strictly_positive_scalar_data_expr(pre, j)
+        {
+            return Err(invalid(
+                "Kronecker GP factor jitter must be strictly positive Stage::Data scalar".into(),
+            ));
+        }
+    }
+    let obs_decl = pre
+        .data_vars
+        .iter()
+        .find(|v| v.id == w.obs_var)
+        .ok_or_else(|| invalid("obs_var not found in pre.data_vars".into()))?;
+    if obs_decl.ty.dtype != Dtype::Real
+        || !matches!(obs_decl.ty.stage, Stage::Static | Stage::Data)
+        || obs_decl.ty.dims.as_slice() != [w.dim1, w.dim2]
+    {
+        return Err(invalid(
+            "obs_var must be Stage::Data Real[dim1, dim2]".into(),
+        ));
+    }
+    if expr_has_free_plate_index(pre, w.prior_mean) {
+        return Err(invalid("prior_mean must be plate-free".into()));
+    }
+    if let Some(elim) = w.eliminated_var
+        && expr_refs_var(pre, w.prior_mean, elim)
+    {
+        return Err(CertError::LeakedVariableReference(elim));
+    }
+
+    // 4. Frame preservation & state_vars check.
+    ensure_frame_preserved(pre, post, FrameDetVars::Unchanged, invalid)?;
+    let expected_state: Vec<_> = pre
+        .state_vars
+        .iter()
+        .filter(|v| Some(v.id) != w.eliminated_var)
+        .cloned()
+        .collect();
+    if post.state_vars != expected_state {
+        return Err(CertError::SurvivingStateMismatch);
+    }
+
+    // 5. Verify pre factors for Latent vs Direct Marginalized form.
+    let mut captured = BTreeSet::new();
+    match (w.eliminated_var, w.prior_factor_id, w.reconstruct_expr) {
+        (Some(elim_var), Some(pf_id), Some(recon_expr)) => {
+            if pf_id == w.obs_factor_id {
+                return Err(invalid(
+                    "prior_factor_id and obs_factor_id must be distinct".into(),
+                ));
+            }
+            let elim = pre
+                .state_vars
+                .iter()
+                .find(|v| v.id == elim_var)
+                .ok_or_else(|| {
+                    CertError::InvalidEliminatedVar(elim_var, "not in pre.state_vars".into())
+                })?;
+            if elim.kind != VarKind::Param
+                || elim.ty.dtype != Dtype::Real
+                || elim.ty.support != Support::Real
+                || elim.ty.dims.as_slice() != [w.dim1, w.dim2]
+            {
+                return Err(CertError::InvalidEliminatedVar(
+                    elim_var,
+                    "must be unconstrained Param Real[dim1, dim2]".into(),
+                ));
+            }
+            if support_bounds_ref_var(pre, elim_var) {
+                return Err(CertError::LeakedVariableReference(elim_var));
+            }
+            let prior = find_factor(&pre.factors, pf_id).ok_or_else(|| {
+                CertError::InvalidPriorFactor("Kronecker GP prior factor not found".into())
+            })?;
+            let cov_expr = match &prior.kind {
+                FactorKind::Dist {
+                    family: DistFamily::MvNormal,
+                    value,
+                    args,
+                    role: FactorRole::Latent,
+                } if prior.modifier.is_none()
+                    && prior.plates.is_empty()
+                    && args.len() == 2
+                    && args[0] == w.prior_mean
+                    && is_direct_var_ref(pre, *value, elim_var) =>
+                {
+                    args[1]
+                }
+                _ => {
+                    return Err(CertError::InvalidPriorFactor(
+                        "Kronecker GP prior must be unmodified unplated mv_normal(mean, kron(K1, K2))"
+                            .into(),
+                    ));
+                }
+            };
+            let cov_resolved = resolve_det_expr_acyclic(pre, cov_expr)
+                .ok_or_else(|| invalid("cyclic or dangling covariance expr".into()))?;
+            let Some(ExprKind::LinOp(LinOp::Kron(op1, op2))) =
+                pre.exprs.get(cov_resolved).map(|n| &n.kind)
+            else {
+                return Err(invalid(
+                    "Kronecker GP prior covariance must resolve to LinOp::Kron(K1, K2)".into(),
+                ));
+            };
+            if !match_kronecker_factor_linop(
+                op1, w.dim1, w.kernel1, w.inputs1, &w.params1, w.jitter1,
+            ) || !match_kronecker_factor_linop(
+                op2, w.dim2, w.kernel2, w.inputs2, &w.params2, w.jitter2,
+            ) {
+                return Err(invalid(
+                    "LinOp::Kron factors do not match witness kernel/inputs/params/jitter".into(),
+                ));
+            }
+            let obs = find_factor(&pre.factors, w.obs_factor_id).ok_or_else(|| {
+                CertError::InvalidObsFactor("Kronecker GP obs factor not found".into())
+            })?;
+            match &obs.kind {
+                FactorKind::Dist {
+                    family: DistFamily::Normal,
+                    value,
+                    args,
+                    role: FactorRole::Observed,
+                } if obs.modifier.is_none()
+                    && (obs.plates.as_slice() == [w.dim1, w.dim2]
+                        || obs.plates.as_slice() == [w.dim2, w.dim1])
+                    && args.len() == 2
+                    && args[1] == w.obs_sd
+                    && is_2d_plate_gather(pre, *value, w.obs_var, w.dim1, w.dim2)
+                    && is_2d_plate_gather(pre, args[0], elim_var, w.dim1, w.dim2) => {}
+                _ => {
+                    return Err(CertError::InvalidObsFactor(
+                        "Kronecker GP obs must be unmodified 2D plated observe y[i, j] ~ normal(f[i, j], sigma)"
+                            .into(),
+                    ));
+                }
+            }
+            captured.insert(pf_id);
+            captured.insert(w.obs_factor_id);
+            for f in &pre.factors {
+                if !captured.contains(&f.id) && factor_refs_var(pre, f, elim_var) {
+                    return Err(CertError::LeakedVariableReference(elim_var));
+                }
+            }
+            for dv in &pre.deterministic_vars {
+                if dv.init.is_some_and(|e| expr_refs_var(pre, e, elim_var)) {
+                    return Err(CertError::LeakedVariableReference(elim_var));
+                }
+            }
+            if !matches!(
+                post.exprs.get(recon_expr).map(|n| &n.kind),
+                Some(ExprKind::Call { kernel, .. }) if kernel.0 == KERNEL_KRONECKER_GP_RECONSTRUCT
+            ) {
+                return Err(invalid(
+                    "reconstruct_expr must call kronecker_gp.reconstruct".into(),
+                ));
+            }
+        }
+        (None, None, None) => {
+            let obs = find_factor(&pre.factors, w.obs_factor_id).ok_or_else(|| {
+                CertError::InvalidObsFactor("Kronecker GP obs factor not found".into())
+            })?;
+            let cov_expr = match &obs.kind {
+                FactorKind::Dist {
+                    family: DistFamily::MvNormal,
+                    value,
+                    args,
+                    role: FactorRole::Observed,
+                } if obs.modifier.is_none()
+                    && obs.plates.is_empty()
+                    && args.len() == 2
+                    && args[0] == w.prior_mean
+                    && is_direct_var_ref(pre, *value, w.obs_var) =>
+                {
+                    args[1]
+                }
+                _ => {
+                    return Err(CertError::InvalidObsFactor(
+                        "direct Kronecker GP obs must be unmodified unplated observe y ~ mv_normal(mean, kron(K1, K2) + diag(sigma^2, N1, N2))"
+                            .into(),
+                    ));
+                }
+            };
+            let cov_resolved = resolve_det_expr_acyclic(pre, cov_expr)
+                .ok_or_else(|| invalid("cyclic or dangling covariance expr".into()))?;
+            let Some(ExprKind::LinOp(LinOp::Sum(terms))) =
+                pre.exprs.get(cov_resolved).map(|n| &n.kind)
+            else {
+                return Err(invalid(
+                    "direct Kronecker GP covariance must resolve to LinOp::Sum([Kron(K1, K2), Kron(Diag(sigma^2), Diag(1))])"
+                        .into(),
+                ));
+            };
+            if terms.len() != 2 {
+                return Err(invalid(
+                    "direct Kronecker GP covariance sum must have 2 terms".into(),
+                ));
+            }
+            let check_pair = |kron_term: &LinOp, noise_term: &LinOp| -> bool {
+                let LinOp::Kron(op1, op2) = kron_term else {
+                    return false;
+                };
+                if !match_kronecker_factor_linop(
+                    op1, w.dim1, w.kernel1, w.inputs1, &w.params1, w.jitter1,
+                ) || !match_kronecker_factor_linop(
+                    op2, w.dim2, w.kernel2, w.inputs2, &w.params2, w.jitter2,
+                ) {
+                    return false;
+                }
+                let LinOp::Kron(n1, n2) = noise_term else {
+                    return false;
+                };
+                matches!(
+                    (n1.as_ref(), n2.as_ref()),
+                    (
+                        LinOp::Diag { dim: d1, diag: s2 },
+                        LinOp::Diag { dim: d2, diag: one }
+                    ) if *d1 == w.dim1
+                        && *d2 == w.dim2
+                        && is_squared_expr_of(pre, *s2, w.obs_sd)
+                        && is_const_real_val(pre, *one, 1.0)
+                )
+            };
+            if !check_pair(&terms[0], &terms[1]) && !check_pair(&terms[1], &terms[0]) {
+                return Err(invalid(
+                    "direct Kronecker GP covariance does not match K1 ⊗ K2 + sigma^2 I".into(),
+                ));
+            }
+            captured.insert(w.obs_factor_id);
+        }
+        _ => {
+            return Err(invalid(
+                "eliminated_var, prior_factor_id, and reconstruct_expr must be all Some or all None"
+                    .into(),
+            ));
+        }
+    }
+
+    // 6. Verify `post.factors` replaces captured factors with `marginal_factor_id`.
+    ensure_fresh_factor_id(pre, w.marginal_factor_id, "marginal_factor_id")?;
+    let expected_len = pre.factors.len() - captured.len() + 1;
+    if post.factors.len() != expected_len {
+        return Err(CertError::InvalidPostFactors(
+            "post.factors count mismatch for Kronecker GP".into(),
+        ));
+    }
+    for f in &pre.factors {
+        if !captured.contains(&f.id) && !post.factors.iter().any(|pf| pf == f) {
+            return Err(CertError::InvalidPostFactors(format!(
+                "surviving factor {:?} missing or altered in post",
+                f.id
+            )));
+        }
+    }
+    let marg = find_factor(&post.factors, w.marginal_factor_id).ok_or_else(|| {
+        CertError::InvalidPostFactors("marginal_factor_id not found in post.factors".into())
+    })?;
+    match &marg.kind {
+        FactorKind::Potential {
+            expr,
+            role: PotentialRole::Raw,
+            ..
+        } if marg.plates.is_empty()
+            && marg.modifier.is_none()
+            && matches!(
+                post.exprs.get(*expr).map(|n| &n.kind),
+                Some(ExprKind::Call { kernel, .. }) if kernel.0 == KERNEL_KRONECKER_GP_MARGINAL
+            ) => {}
+        _ => {
+            return Err(invalid(
+                "marginal_factor_id must be unmodified plate-free Potential calling kronecker_gp.marginal"
+                    .into(),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

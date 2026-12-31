@@ -1,0 +1,1192 @@
+//! Pass 5 automatic Stan-scaled Thin-QR orthogonalization (`X = Q_ast R_ast`,
+//! `beta = R_ast^{-1} theta`, `log |det J| = -sum_i ln |R_ast[i, i]|`).
+//!
+//! Matches `NumenomicsPPL.V010StructuralPasses` Section 2 (`pudding@7693f8fb`) 1-for-1:
+//! - `thinQR_linearPredictor_eq`: `X *ᵥ (R⁻¹ *ᵥ θ) = Q *ᵥ θ`
+//! - `stanScaledQR_eq`: `c = √(N - 1)`, `Q_ast = c • Q`, `R_ast = c⁻¹ • R`
+//! - `upperTriangular_inv_log_abs_det`: `log |det(R_ast⁻¹)| = -∑_i log |R_ast[i, i]|`
+//! - `thinQR_soundRewrite`: exact `SoundRewrite` for arbitrary prior `p_beta` and likelihood `lik`.
+
+#![forbid(unsafe_code)]
+
+use crate::logquad::support_bounds_use_var;
+use crate::runtime::BoundData;
+use numenomics_cert::{
+    CertError, CertWitness, RULE_THIN_QR, RewriteCertificate, THEOREM_THIN_QR, ThinQrWitness,
+    verify_certificate,
+};
+use numenomics_core::dense::qr_thin_row_major;
+use numenomics_model::{
+    Atom, Constrained, Decision, DecisionStatus, Density, DimId, DistModifier, Dtype, Evidence,
+    ExprId, ExprKind, ExprStore, Factor, FactorId, FactorKind, Kernel, KernelId, KernelKind,
+    PotentialRole, Rewrite, RuleId, Size, SourceSpan, Stage, Support,
+    THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL, VarDecl, VarId,
+    VarKind,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+/// Threshold configuration controlling when automatic Stan-scaled Thin-QR fires on a design matrix.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThinQrConfig {
+    /// Minimum required row count (`N >= 2` required by `stanScaledQR_eq`).
+    pub min_n: usize,
+    /// Minimum required column count (`P >= 2` required for orthogonalization benefit).
+    pub min_p: usize,
+    /// Minimum maximum off-diagonal absolute column correlation to trigger Thin-QR.
+    pub min_max_abs_corr: f64,
+    /// Minimum condition-number estimate to trigger Thin-QR.
+    pub min_cond_est: f64,
+    /// If `true`, bypasses the collinearity/conditioning threshold (still strictly enforces
+    /// `N >= 2`, `P >= 2`, `N >= P`, finiteness, and full column rank `rank(X) == P`!).
+    pub force: bool,
+}
+
+impl Default for ThinQrConfig {
+    fn default() -> Self {
+        Self {
+            min_n: 2,
+            min_p: 2,
+            min_max_abs_corr: 0.25,
+            min_cond_est: 5.0,
+            force: false,
+        }
+    }
+}
+
+/// Explicit soundness or heuristic reason why a Thin-QR candidate was declined.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ThinQrDeclineReason {
+    /// Design matrix has fewer than `min_n` rows (`N < 2` violates `stanScaledQR_eq`).
+    TooFewRows {
+        /// Actual row count.
+        n: usize,
+    },
+    /// Design matrix has fewer than `min_p` columns (`P < 2`).
+    TooFewCols {
+        /// Actual column count.
+        p: usize,
+    },
+    /// Design matrix is wide (`N < P`), so thin QR cannot have full column rank.
+    MoreColsThanRows {
+        /// Row count `N`.
+        n: usize,
+        /// Column count `P`.
+        p: usize,
+    },
+    /// Design matrix contains NaN or Inf entries.
+    NonFiniteDesign,
+    /// Design matrix is rank-deficient (`rank(X) < P`, violating `R.det != 0`).
+    RankDeficient,
+    /// Design matrix is already well-conditioned / nearly orthogonal.
+    WellConditioned {
+        /// Maximum absolute off-diagonal column correlation.
+        max_abs_col_corr: f64,
+        /// Estimated condition number of `R_ast`.
+        cond_est: f64,
+    },
+    /// Missing design matrix values or dimension sizes in `BoundData`.
+    MissingData {
+        /// Description of missing binding.
+        detail: String,
+    },
+}
+
+impl fmt::Display for ThinQrDeclineReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooFewRows { n } => write!(f, "design matrix has N={n} < 2 rows"),
+            Self::TooFewCols { p } => write!(f, "design matrix has P={p} < 2 columns"),
+            Self::MoreColsThanRows { n, p } => {
+                write!(f, "design matrix has N={n} < P={p} (wide matrix)")
+            }
+            Self::NonFiniteDesign => write!(f, "design matrix contains non-finite entries"),
+            Self::RankDeficient => write!(f, "design matrix is rank-deficient (det R == 0)"),
+            Self::WellConditioned {
+                max_abs_col_corr,
+                cond_est,
+            } => write!(
+                f,
+                "design matrix is already well-conditioned (max|corr|={max_abs_col_corr:.3}, cond={cond_est:.2})"
+            ),
+            Self::MissingData { detail } => write!(f, "missing design data: {detail}"),
+        }
+    }
+}
+
+/// Verified Stan-scaled thin-QR decomposition and conditioning diagnostics for a design matrix `X`.
+#[derive(Debug, Clone)]
+pub struct ThinQrDesignReport {
+    /// Row count `N >= 2`.
+    pub n: usize,
+    /// Column count `P >= 2` (`N >= P`).
+    pub p: usize,
+    /// Stan-scaled orthogonal factor `Q_ast = sqrt(N - 1) * Q` (row-major `N x P`).
+    pub q_ast: Vec<f64>,
+    /// Stan-scaled upper-triangular factor `R_ast = R / sqrt(N - 1)` (row-major `P x P`).
+    pub r_ast: Vec<f64>,
+    /// Exact upper-triangular inverse `R_ast^{-1}` (row-major `P x P`).
+    pub r_ast_inv: Vec<f64>,
+    /// Exact log-Jacobian `log |det(R_ast^{-1})| = -sum_i ln |R_ast[i, i]|`.
+    pub log_abs_det_inv: f64,
+    /// Maximum absolute off-diagonal column correlation / cosine similarity.
+    pub max_abs_col_corr: f64,
+    /// Estimated condition number of `R_ast`.
+    pub cond_est: f64,
+    /// `true` iff `max_abs_col_corr` or `cond_est` exceeds the configured threshold.
+    pub is_ill_conditioned: bool,
+}
+
+/// Structural Thin-QR candidate discovered in a [`Density<Constrained>`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThinQrCandidate {
+    /// Unconstrained regression coefficient vector `beta: real[pred_dim]`.
+    pub beta_var: VarId,
+    /// Name of `beta_var`.
+    pub beta_name: String,
+    /// `Stage::Data` design matrix `X: real[obs_dim, pred_dim]`.
+    pub design_var: VarId,
+    /// Name of `design_var`.
+    pub design_name: String,
+    /// Observation dimension `N`.
+    pub obs_dim: DimId,
+    /// Predictor dimension `P`.
+    pub pred_dim: DimId,
+    /// All linear-predictor expression IDs matching `X @ beta` or `dot(X[i], beta)`.
+    pub sites: Vec<ExprId>,
+    /// Span of `beta_var`.
+    pub span: SourceSpan,
+}
+
+/// Certified Pass 5 automatic Thin-QR orthogonalization rewrite.
+#[derive(Debug, Clone)]
+pub struct ThinQrRewrite {
+    /// Original coefficient vector name (`beta`).
+    pub beta_name: String,
+    /// Original coefficient vector ID (becomes deterministic `beta = R_ast^{-1} @ theta`).
+    pub beta_var: VarId,
+    /// Fresh orthogonalized parameter name (`beta_theta`).
+    pub theta_name: String,
+    /// Fresh orthogonalized parameter ID (`theta`).
+    pub theta_var: VarId,
+    /// Design matrix data variable name (`X`).
+    pub design_name: String,
+    /// Design matrix data variable ID.
+    pub design_var: VarId,
+    /// Observation row dimension `N`.
+    pub obs_dim: DimId,
+    /// Predictor column dimension `P`.
+    pub pred_dim: DimId,
+    /// `thin_qr.q_ast(X)` expression in `post.exprs`.
+    pub q_ast_expr: ExprId,
+    /// `thin_qr.r_ast_inv(X)` expression in `post.exprs`.
+    pub r_ast_inv_expr: ExprId,
+    /// Fresh Jacobian potential factor ID in `post.factors`.
+    pub jacobian_factor_id: FactorId,
+    /// Certified `(pre_expr, post_expr)` linear-predictor substitutions.
+    pub rewritten_sites: Vec<(ExprId, ExprId)>,
+    /// Verified rewrite certificate (`NumenomicsPPL.thinQR_soundRewrite`).
+    pub certificate: RewriteCertificate,
+    /// Proof-carrying rewrite (`Density<Constrained> -> Density<Constrained>`).
+    pub rewrite: Rewrite<Constrained, Constrained>,
+}
+
+/// Inverts an upper-triangular `p x p` row-major matrix `R` with strictly positive diagonal
+/// via exact back-substitution.
+///
+/// # Errors
+/// Returns `Err` if any diagonal entry is non-finite or `<= 0.0`, or if any entry overflows.
+pub fn invert_upper_triangular(r: &[f64], p: usize) -> Result<Vec<f64>, &'static str> {
+    if r.len() != p * p || p == 0 {
+        return Err("invert_upper_triangular dimension mismatch");
+    }
+    let mut inv = vec![0.0_f64; p * p];
+    for j in 0..p {
+        let diag_j = r[j * p + j];
+        if !(diag_j > 0.0 && diag_j.is_finite()) {
+            return Err("upper-triangular matrix has non-positive or non-finite diagonal");
+        }
+        inv[j * p + j] = 1.0 / diag_j;
+        for i in (0..j).rev() {
+            let mut acc = 0.0_f64;
+            for k in (i + 1)..=j {
+                acc += r[i * p + k] * inv[k * p + j];
+            }
+            let diag_i = r[i * p + i];
+            if !(diag_i > 0.0 && diag_i.is_finite()) {
+                return Err("upper-triangular matrix has non-positive or non-finite diagonal");
+            }
+            inv[i * p + j] = -acc / diag_i;
+        }
+    }
+    if !inv.iter().all(|v| v.is_finite()) {
+        return Err("upper-triangular inverse overflowed");
+    }
+    Ok(inv)
+}
+
+/// Computes Stan-scaled thin QR (`Q_ast = sqrt(N - 1) Q`, `R_ast = R / sqrt(N - 1)`,
+/// `R_ast^{-1}`, `log |det(R_ast^{-1})| = -sum_i ln |R_ast[i, i]|`) and checks full column rank
+/// and conditioning against `cfg`.
+///
+/// # Errors
+/// Returns [`ThinQrDeclineReason`] if `N < 2`, `P < 2`, `N < P`, any entry is non-finite, or
+/// `X` is rank-deficient (`det R == 0`).
+#[allow(clippy::cast_precision_loss, clippy::many_single_char_names)]
+pub fn stan_scaled_thin_qr(
+    x: &[f64],
+    n: usize,
+    p: usize,
+    cfg: ThinQrConfig,
+) -> Result<ThinQrDesignReport, ThinQrDeclineReason> {
+    if n < cfg.min_n.max(2) {
+        return Err(ThinQrDeclineReason::TooFewRows { n });
+    }
+    if p < cfg.min_p.max(2) {
+        return Err(ThinQrDeclineReason::TooFewCols { p });
+    }
+    if n < p {
+        return Err(ThinQrDeclineReason::MoreColsThanRows { n, p });
+    }
+    if x.len() != n * p || !x.iter().all(|v| v.is_finite()) {
+        return Err(ThinQrDeclineReason::NonFiniteDesign);
+    }
+
+    let (q, r) = qr_thin_row_major(n, p, x).map_err(|_| ThinQrDeclineReason::RankDeficient)?;
+    let c = ((n - 1) as f64).sqrt();
+    let q_ast: Vec<f64> = q.into_iter().map(|v| c * v).collect();
+    let r_ast: Vec<f64> = r.into_iter().map(|v| v / c).collect();
+    let r_ast_inv =
+        invert_upper_triangular(&r_ast, p).map_err(|_| ThinQrDeclineReason::RankDeficient)?;
+
+    // Exact log |det(R_ast^{-1})| = -sum_i ln |R_ast[i, i]| (`upperTriangular_inv_log_abs_det`).
+    let mut log_abs_det_inv = 0.0_f64;
+    let mut diag_min = f64::INFINITY;
+    let mut diag_max = 0.0_f64;
+    for i in 0..p {
+        let d = r_ast[i * p + i].abs();
+        if !(d > 0.0 && d.is_finite()) {
+            return Err(ThinQrDeclineReason::RankDeficient);
+        }
+        log_abs_det_inv -= d.ln();
+        diag_min = diag_min.min(d);
+        diag_max = diag_max.max(d);
+    }
+
+    // Condition-number estimate: max(diag_max/diag_min, ||R_ast||_F * ||R_ast^{-1}||_F / P).
+    let norm_r = r_ast.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let norm_rinv = r_ast_inv.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let frob_cond = (norm_r * norm_rinv) / (p as f64);
+    let diag_cond = if diag_min > 0.0 {
+        diag_max / diag_min
+    } else {
+        f64::INFINITY
+    };
+    let cond_est = frob_cond.max(diag_cond);
+
+    // Maximum absolute off-diagonal column correlation (Pearson for non-constant columns,
+    // cosine similarity when either column is constant such as an intercept column).
+    let mut max_abs_col_corr = 0.0_f64;
+    let mut col_means = vec![0.0_f64; p];
+    let mut col_stds = vec![0.0_f64; p];
+    let mut col_norms = vec![0.0_f64; p];
+    for j in 0..p {
+        let mut s = 0.0;
+        let mut sq = 0.0;
+        for i in 0..n {
+            let v = x[i * p + j];
+            s += v;
+            sq += v * v;
+        }
+        let mean = s / (n as f64);
+        col_means[j] = mean;
+        col_norms[j] = sq.sqrt();
+        let mut var = 0.0;
+        for i in 0..n {
+            let d = x[i * p + j] - mean;
+            var += d * d;
+        }
+        col_stds[j] = var.sqrt();
+    }
+    for j1 in 0..p {
+        for j2 in (j1 + 1)..p {
+            let corr =
+                if col_stds[j1] > 1e-12 * col_norms[j1] && col_stds[j2] > 1e-12 * col_norms[j2] {
+                    let mut cov = 0.0;
+                    for i in 0..n {
+                        cov += (x[i * p + j1] - col_means[j1]) * (x[i * p + j2] - col_means[j2]);
+                    }
+                    (cov / (col_stds[j1] * col_stds[j2])).abs()
+                } else if col_norms[j1] > 0.0 && col_norms[j2] > 0.0 {
+                    let mut dot = 0.0;
+                    for i in 0..n {
+                        dot += x[i * p + j1] * x[i * p + j2];
+                    }
+                    (dot / (col_norms[j1] * col_norms[j2])).abs()
+                } else {
+                    0.0
+                };
+            max_abs_col_corr = max_abs_col_corr.max(corr);
+        }
+    }
+
+    let is_ill_conditioned =
+        max_abs_col_corr >= cfg.min_max_abs_corr || cond_est >= cfg.min_cond_est;
+
+    Ok(ThinQrDesignReport {
+        n,
+        p,
+        q_ast,
+        r_ast,
+        r_ast_inv,
+        log_abs_det_inv,
+        max_abs_col_corr,
+        cond_est,
+        is_ill_conditioned,
+    })
+}
+
+/// Deterministically reconstructs `beta = R_ast^{-1} *ᵥ theta`.
+#[must_use]
+pub fn thin_qr_reconstruct_beta(r_ast_inv: &[f64], p: usize, theta: &[f64]) -> Vec<f64> {
+    let mut beta = vec![0.0_f64; p];
+    for i in 0..p {
+        let mut s = 0.0;
+        for j in i..p {
+            s += r_ast_inv[i * p + j] * theta[j];
+        }
+        beta[i] = s;
+    }
+    beta
+}
+
+/// Discovers structural Thin-QR candidates `(beta, X)` in `pre`.
+#[must_use]
+pub fn analyze_thin_qr(pre: &Density<Constrained>) -> Vec<ThinQrCandidate> {
+    let mut out = Vec::new();
+    for beta in &pre.state_vars {
+        if beta.kind != VarKind::Param
+            || beta.ty.dtype != Dtype::Real
+            || beta.ty.support != Support::Real
+            || beta.ty.dims.len() != 1
+        {
+            continue;
+        }
+        if support_bounds_use_var(pre, beta.id) {
+            continue;
+        }
+        let pred_dim = beta.ty.dims[0];
+
+        // Collect all `X @ beta` or `dot(X[i], beta)` sites grouped by `design_var`.
+        let mut by_design: BTreeMap<VarId, (DimId, Vec<ExprId>)> = BTreeMap::new();
+        for (idx, node) in pre.exprs.nodes().iter().enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            let eid = ExprId(idx as u32);
+            if let Some((design_var, obs_dim)) =
+                match_design_beta_site(pre, &node.kind, beta.id, pred_dim)
+            {
+                let entry = by_design
+                    .entry(design_var)
+                    .or_insert_with(|| (obs_dim, Vec::new()));
+                if !entry.1.contains(&eid) {
+                    entry.1.push(eid);
+                }
+            }
+        }
+
+        // Keep only sites reachable from active factors or deterministic vars.
+        let reachable = collect_reachable_exprs(pre);
+        for (design_var, (obs_dim, mut sites)) in by_design {
+            sites.retain(|e| reachable.contains(e));
+            if sites.is_empty() {
+                continue;
+            }
+            let Some(design_decl) = pre.data_vars.iter().find(|v| v.id == design_var) else {
+                continue;
+            };
+            out.push(ThinQrCandidate {
+                beta_var: beta.id,
+                beta_name: beta.name.clone(),
+                design_var,
+                design_name: design_decl.name.clone(),
+                obs_dim,
+                pred_dim,
+                sites,
+                span: beta.span,
+            });
+        }
+    }
+    out
+}
+
+/// Attempts Pass 5 automatic Stan-scaled Thin-QR orthogonalization on one candidate in `pre`,
+/// validating full column rank (`rank(X) == P`), `N >= 2`, `P >= 2`, and collinearity /
+/// conditioning on `data` before emitting and replaying a certified [`ThinQrWitness`].
+///
+/// # Errors
+/// Returns [`CertError`] only if an emitted certificate fails trusted replay verification.
+#[allow(clippy::too_many_lines)]
+pub fn thin_qr_one_with_data(
+    pre: &Density<Constrained>,
+    data: &BoundData,
+    already_done: &[VarId],
+    reserved_names: &[&str],
+    cfg: ThinQrConfig,
+    decisions_out: &mut Vec<Decision>,
+) -> Result<Option<ThinQrRewrite>, CertError> {
+    let candidates = analyze_thin_qr(pre);
+    for cand in candidates {
+        if already_done.contains(&cand.beta_var) {
+            continue;
+        }
+        let n = match resolve_dim_for_qr(pre, cand.obs_dim, data) {
+            Ok(v) => v,
+            Err(detail) => {
+                decisions_out.push(decline_decision(
+                    &cand,
+                    DecisionStatus::Skipped,
+                    &ThinQrDeclineReason::MissingData { detail },
+                ));
+                continue;
+            }
+        };
+        let p = match resolve_dim_for_qr(pre, cand.pred_dim, data) {
+            Ok(v) => v,
+            Err(detail) => {
+                decisions_out.push(decline_decision(
+                    &cand,
+                    DecisionStatus::Skipped,
+                    &ThinQrDeclineReason::MissingData { detail },
+                ));
+                continue;
+            }
+        };
+        let Some(x_vals) = data.reals.get(&cand.design_name) else {
+            decisions_out.push(decline_decision(
+                &cand,
+                DecisionStatus::Skipped,
+                &ThinQrDeclineReason::MissingData {
+                    detail: format!("data `{}` not bound", cand.design_name),
+                },
+            ));
+            continue;
+        };
+        let report = match stan_scaled_thin_qr(x_vals, n, p, cfg) {
+            Ok(r) => r,
+            Err(reason) => {
+                decisions_out.push(decline_decision(&cand, DecisionStatus::Refused, &reason));
+                continue;
+            }
+        };
+        if !cfg.force && !report.is_ill_conditioned {
+            decisions_out.push(decline_decision(
+                &cand,
+                DecisionStatus::Skipped,
+                &ThinQrDeclineReason::WellConditioned {
+                    max_abs_col_corr: report.max_abs_col_corr,
+                    cond_est: report.cond_est,
+                },
+            ));
+            continue;
+        }
+
+        let rewrite = build_certified_thin_qr(pre, &cand, &report, reserved_names)?;
+        return Ok(Some(rewrite));
+    }
+    Ok(None)
+}
+
+fn decline_decision(
+    cand: &ThinQrCandidate,
+    status: DecisionStatus,
+    reason: &ThinQrDeclineReason,
+) -> Decision {
+    Decision {
+        pass: 5,
+        rule: RuleId::new(RULE_THIN_QR),
+        status,
+        reason: format!("{} ({}): {reason}", cand.beta_name, cand.design_name),
+        spans: vec![cand.span],
+        predicted_cost: None,
+    }
+}
+
+fn resolve_dim_for_qr(
+    pre: &Density<Constrained>,
+    dim_id: DimId,
+    data: &BoundData,
+) -> Result<usize, String> {
+    let dim = pre
+        .dims
+        .iter()
+        .find(|d| d.id == dim_id)
+        .ok_or_else(|| format!("unknown dim {dim_id:?}"))?;
+    match &dim.size {
+        Size::Static(n) => Ok(*n),
+        Size::Dynamic(name) => data
+            .dim_sizes
+            .get(name)
+            .or_else(|| data.dim_sizes.get(&dim.name))
+            .copied()
+            .ok_or_else(|| format!("dynamic dim `{}` not bound", dim.name)),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_certified_thin_qr(
+    pre: &Density<Constrained>,
+    cand: &ThinQrCandidate,
+    report: &ThinQrDesignReport,
+    reserved_names: &[&str],
+) -> Result<ThinQrRewrite, CertError> {
+    let beta_decl = pre
+        .state_vars
+        .iter()
+        .find(|v| v.id == cand.beta_var)
+        .expect("candidate beta_var exists in pre.state_vars");
+
+    let next_var_id = VarId(
+        pre.state_vars
+            .iter()
+            .chain(&pre.data_vars)
+            .chain(&pre.deterministic_vars)
+            .map(|v| v.id.0)
+            .max()
+            .map_or(0, |m| m + 1),
+    );
+    let next_factor_id = FactorId(
+        pre.factors
+            .iter()
+            .map(|f| f.id.0)
+            .max()
+            .map_or(0, |m| m + 1),
+    );
+    let theta_name = allocate_fresh_name(pre, &format!("{}_theta", beta_decl.name), reserved_names);
+    let theta_decl = VarDecl {
+        id: next_var_id,
+        name: theta_name.clone(),
+        kind: VarKind::Param,
+        ty: beta_decl.ty.clone(),
+        init: None,
+        span: beta_decl.span,
+    };
+
+    let mut post = pre.clone();
+    if let Some(slot) = post.state_vars.iter_mut().find(|v| v.id == cand.beta_var) {
+        *slot = theta_decl;
+    }
+
+    let span = cand.span;
+    let design_ref = post.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(cand.design_var),
+            dims: Vec::new(),
+        },
+        span,
+    );
+    let q_ast_expr = post.exprs.push(
+        ExprKind::Call {
+            kernel: KernelId::new(THIN_QR_Q_AST_KERNEL),
+            args: vec![design_ref],
+        },
+        span,
+    );
+    let r_ast_inv_expr = post.exprs.push(
+        ExprKind::Call {
+            kernel: KernelId::new(THIN_QR_R_AST_INV_KERNEL),
+            args: vec![design_ref],
+        },
+        span,
+    );
+    let log_jac_expr = post.exprs.push(
+        ExprKind::Call {
+            kernel: KernelId::new(THIN_QR_LOG_ABS_DET_INV_KERNEL),
+            args: vec![design_ref],
+        },
+        span,
+    );
+    let theta_ref = post.exprs.push(
+        ExprKind::Atom {
+            atom: Atom::Ref(next_var_id),
+            dims: Vec::new(),
+        },
+        span,
+    );
+
+    // Build exact rewritten linear-predictor expressions `Q_ast @ theta` / `dot(Q_ast[i], theta)`.
+    let mut subst = BTreeMap::new();
+    let mut rewritten_sites = Vec::with_capacity(cand.sites.len());
+    for &pre_e in &cand.sites {
+        let post_e = build_rewritten_site(&mut post.exprs, pre, pre_e, cand, q_ast_expr, theta_ref);
+        subst.insert(pre_e, post_e);
+        rewritten_sites.push((pre_e, post_e));
+    }
+
+    // Rewrite existing deterministic vars and factors bottom-up using `subst`.
+    let mut memo = subst.clone();
+    for dv in &mut post.deterministic_vars {
+        if let Some(init) = dv.init {
+            dv.init = Some(rewrite_expr_with_subst(
+                &mut post.exprs,
+                pre,
+                init,
+                &mut memo,
+            ));
+        }
+    }
+    for f in &mut post.factors {
+        rewrite_factor_with_subst(&mut post.exprs, pre, f, &mut memo);
+    }
+
+    // Append deterministic reconstruction binding `beta = R_ast^{-1} @ theta`.
+    let beta_init = post.exprs.push(
+        ExprKind::Contract {
+            inputs: vec![(r_ast_inv_expr, vec![0, 1]), (theta_ref, vec![1])],
+            output: vec![0],
+        },
+        span,
+    );
+    let mut beta_det = beta_decl.clone();
+    beta_det.kind = VarKind::Deterministic;
+    beta_det.init = Some(beta_init);
+    post.deterministic_vars.push(beta_det);
+
+    // Append constant Jacobian potential `-sum_i ln |R_ast[i, i]|`.
+    post.factors.push(Factor {
+        id: next_factor_id,
+        plates: Vec::new(),
+        kind: FactorKind::Potential {
+            expr: log_jac_expr,
+            scope: vec![cand.design_var],
+            role: PotentialRole::Raw,
+        },
+        modifier: None,
+        span,
+    });
+
+    let witness = ThinQrWitness {
+        beta_var: cand.beta_var,
+        theta_var: next_var_id,
+        design_var: cand.design_var,
+        obs_dim: cand.obs_dim,
+        pred_dim: cand.pred_dim,
+        q_ast_expr,
+        r_ast_inv_expr,
+        jacobian_factor_id: next_factor_id,
+        rewritten_sites: rewritten_sites.clone(),
+    };
+
+    let cert = RewriteCertificate::seal(
+        RULE_THIN_QR,
+        THEOREM_THIN_QR,
+        pre.model_hash,
+        pre.content_hash(),
+        post.content_hash(),
+        CertWitness::ThinQr(witness),
+    );
+    verify_certificate(pre, &post, &cert)?;
+
+    let reconstruct = Kernel::new(KernelKind::Deterministic {
+        bindings: vec![(cand.beta_var, beta_init)],
+    });
+    let short_hash = &cert.digest.to_hex()[..6];
+    let decision = Decision {
+        pass: 5,
+        rule: RuleId::new(RULE_THIN_QR),
+        status: DecisionStatus::Fired,
+        reason: format!(
+            "{} = R_ast^-1 @ {theta_name} (X={}, N={}, P={}, max|corr|={:.3}, cond={:.1}), cert=Proved@{short_hash}",
+            cand.beta_name,
+            cand.design_name,
+            report.n,
+            report.p,
+            report.max_abs_col_corr,
+            report.cond_est,
+        ),
+        spans: vec![span],
+        predicted_cost: Some(0.0),
+    };
+    let rewrite = Rewrite {
+        post,
+        reconstruct,
+        rule: RuleId::new(RULE_THIN_QR),
+        evidence: Evidence::Proved {
+            theorem: THEOREM_THIN_QR.to_owned(),
+            witness_hash: cert.digest,
+        },
+        explain: decision,
+    };
+
+    Ok(ThinQrRewrite {
+        beta_name: cand.beta_name.clone(),
+        beta_var: cand.beta_var,
+        theta_name,
+        theta_var: next_var_id,
+        design_name: cand.design_name.clone(),
+        design_var: cand.design_var,
+        obs_dim: cand.obs_dim,
+        pred_dim: cand.pred_dim,
+        q_ast_expr,
+        r_ast_inv_expr,
+        jacobian_factor_id: next_factor_id,
+        rewritten_sites,
+        certificate: cert,
+        rewrite,
+    })
+}
+
+fn match_design_beta_site(
+    d: &Density<Constrained>,
+    kind: &ExprKind,
+    beta_var: VarId,
+    pred_dim: DimId,
+) -> Option<(VarId, DimId)> {
+    let ExprKind::Contract { inputs, output } = kind else {
+        return None;
+    };
+    if inputs.len() != 2 {
+        return None;
+    }
+    let is_beta = |e: ExprId| {
+        matches!(
+            d.exprs.get(e).map(|n| &n.kind),
+            Some(ExprKind::Atom {
+                atom: Atom::Ref(v),
+                dims,
+            }) if *v == beta_var && dims.is_empty()
+        )
+    };
+    let check_design_var = |vid: VarId| -> Option<(VarId, DimId)> {
+        let dv = d.data_vars.iter().find(|v| v.id == vid)?;
+        if dv.ty.dtype == Dtype::Real
+            && matches!(dv.ty.stage, Stage::Static | Stage::Data)
+            && dv.ty.dims.len() == 2
+            && dv.ty.dims[1] == pred_dim
+        {
+            Some((vid, dv.ty.dims[0]))
+        } else {
+            None
+        }
+    };
+
+    if output.len() == 1 {
+        let out_lbl = output[0];
+        let check = |(m_e, m_lbls): &(ExprId, Vec<u8>), (v_e, v_lbls): &(ExprId, Vec<u8>)| {
+            if !is_beta(*v_e)
+                || m_lbls.len() != 2
+                || v_lbls.len() != 1
+                || m_lbls[0] != out_lbl
+                || m_lbls[1] != v_lbls[0]
+                || m_lbls[0] == m_lbls[1]
+            {
+                return None;
+            }
+            match d.exprs.get(*m_e).map(|n| &n.kind) {
+                Some(ExprKind::Atom {
+                    atom: Atom::Ref(vid),
+                    dims,
+                }) if dims.is_empty() => check_design_var(*vid),
+                _ => None,
+            }
+        };
+        return check(&inputs[0], &inputs[1]).or_else(|| check(&inputs[1], &inputs[0]));
+    }
+
+    if output.is_empty() {
+        let check = |(r_e, r_lbls): &(ExprId, Vec<u8>), (v_e, v_lbls): &(ExprId, Vec<u8>)| {
+            if !is_beta(*v_e) || r_lbls.len() != 1 || v_lbls.len() != 1 || r_lbls[0] != v_lbls[0] {
+                return None;
+            }
+            match d.exprs.get(*r_e).map(|n| &n.kind) {
+                Some(ExprKind::Gather {
+                    source,
+                    dim,
+                    axis: 0,
+                    ..
+                }) => match d.exprs.get(*source).map(|n| &n.kind) {
+                    Some(ExprKind::Atom {
+                        atom: Atom::Ref(vid),
+                        dims,
+                    }) if dims.is_empty() => {
+                        let (dv, obs_dim) = check_design_var(*vid)?;
+                        (*dim == obs_dim).then_some((dv, obs_dim))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        return check(&inputs[0], &inputs[1]).or_else(|| check(&inputs[1], &inputs[0]));
+    }
+    None
+}
+
+fn build_rewritten_site(
+    exprs: &mut ExprStore,
+    pre: &Density<Constrained>,
+    pre_e: ExprId,
+    cand: &ThinQrCandidate,
+    q_ast_expr: ExprId,
+    theta_ref: ExprId,
+) -> ExprId {
+    let node = pre.exprs.get(pre_e).expect("valid site ExprId");
+    let span = node.span;
+    let ExprKind::Contract { inputs, output } = &node.kind else {
+        unreachable!("matched site is always Contract");
+    };
+    if output.len() == 1 {
+        let out_lbl = output[0];
+        let contract_lbl = u8::from(out_lbl == 0);
+        exprs.push(
+            ExprKind::Contract {
+                inputs: vec![
+                    (q_ast_expr, vec![out_lbl, contract_lbl]),
+                    (theta_ref, vec![contract_lbl]),
+                ],
+                output: vec![out_lbl],
+            },
+            span,
+        )
+    } else {
+        // Row dot `dot(X[i], beta)` -> `dot(Q_ast[i], theta)`.
+        let index = inputs
+            .iter()
+            .find_map(|&(e, _)| match pre.exprs.get(e).map(|n| &n.kind) {
+                Some(ExprKind::Gather { index, .. }) => Some(*index),
+                _ => None,
+            })
+            .expect("row dot site has Gather");
+        let q_row = exprs.push(
+            ExprKind::Gather {
+                source: q_ast_expr,
+                dim: cand.obs_dim,
+                axis: 0,
+                index,
+            },
+            span,
+        );
+        exprs.push(
+            ExprKind::Contract {
+                inputs: vec![(q_row, vec![0]), (theta_ref, vec![0])],
+                output: Vec::new(),
+            },
+            span,
+        )
+    }
+}
+
+fn collect_reachable_exprs(d: &Density<Constrained>) -> BTreeSet<ExprId> {
+    fn walk(d: &Density<Constrained>, e: ExprId, out: &mut BTreeSet<ExprId>) {
+        if !out.insert(e) {
+            return;
+        }
+        let Some(node) = d.exprs.get(e) else {
+            return;
+        };
+        match &node.kind {
+            ExprKind::Atom { .. } => {}
+            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+                for &a in args {
+                    walk(d, a, out);
+                }
+            }
+            ExprKind::Reduce { arg, .. } => walk(d, *arg, out),
+            ExprKind::Gather { source, index, .. } => {
+                walk(d, *source, out);
+                walk(d, *index, out);
+            }
+            ExprKind::Contract { inputs, .. } => {
+                for &(inp, _) in inputs {
+                    walk(d, inp, out);
+                }
+            }
+            ExprKind::Scan { init, body, .. } => {
+                walk(d, *init, out);
+                walk(d, *body, out);
+            }
+            ExprKind::LinOp(lo) => {
+                let mut child = Vec::new();
+                lo.collect_exprs(&mut child);
+                for c in child {
+                    walk(d, c, out);
+                }
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    for dv in &d.deterministic_vars {
+        if let Some(init) = dv.init {
+            walk(d, init, &mut out);
+        }
+    }
+    for f in &d.factors {
+        match &f.kind {
+            FactorKind::Dist { value, args, .. } => {
+                walk(d, *value, &mut out);
+                for &a in args {
+                    walk(d, a, &mut out);
+                }
+            }
+            FactorKind::Potential { expr, .. } => walk(d, *expr, &mut out),
+            _ => {}
+        }
+        if let Some(m) = &f.modifier {
+            walk_modifier(d, m, &mut out);
+        }
+    }
+    out
+}
+
+fn walk_modifier(d: &Density<Constrained>, m: &DistModifier, out: &mut BTreeSet<ExprId>) {
+    fn walk_e(d: &Density<Constrained>, e: ExprId, out: &mut BTreeSet<ExprId>) {
+        if !out.insert(e) {
+            return;
+        }
+        let Some(node) = d.exprs.get(e) else {
+            return;
+        };
+        match &node.kind {
+            ExprKind::Atom { .. } => {}
+            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
+                for &a in args {
+                    walk_e(d, a, out);
+                }
+            }
+            ExprKind::Reduce { arg, .. } => walk_e(d, *arg, out),
+            ExprKind::Gather { source, index, .. } => {
+                walk_e(d, *source, out);
+                walk_e(d, *index, out);
+            }
+            ExprKind::Contract { inputs, .. } => {
+                for &(inp, _) in inputs {
+                    walk_e(d, inp, out);
+                }
+            }
+            ExprKind::Scan { init, body, .. } => {
+                walk_e(d, *init, out);
+                walk_e(d, *body, out);
+            }
+            ExprKind::LinOp(lo) => {
+                let mut child = Vec::new();
+                lo.collect_exprs(&mut child);
+                for c in child {
+                    walk_e(d, c, out);
+                }
+            }
+        }
+    }
+    match m {
+        DistModifier::Trunc(b) | DistModifier::Cens(b) => {
+            if let Some(l) = b.lo {
+                walk_e(d, l, out);
+            }
+            if let Some(u) = b.hi {
+                walk_e(d, u, out);
+            }
+        }
+        DistModifier::Weight(e) | DistModifier::Mi { is_missing: e } => walk_e(d, *e, out),
+        DistModifier::Chain(v) => {
+            for item in v {
+                walk_modifier(d, item, out);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn rewrite_expr_with_subst(
+    exprs: &mut ExprStore,
+    pre: &Density<Constrained>,
+    e: ExprId,
+    memo: &mut BTreeMap<ExprId, ExprId>,
+) -> ExprId {
+    if let Some(&mapped) = memo.get(&e) {
+        return mapped;
+    }
+    let Some(node) = pre.exprs.get(e) else {
+        return e;
+    };
+    let span = node.span;
+    let new_kind = match &node.kind {
+        ExprKind::Atom { .. } | ExprKind::LinOp(_) => {
+            memo.insert(e, e);
+            return e;
+        }
+        ExprKind::Map { op, args } => {
+            let new_args: Vec<ExprId> = args
+                .iter()
+                .map(|&a| rewrite_expr_with_subst(exprs, pre, a, memo))
+                .collect();
+            if new_args == *args {
+                memo.insert(e, e);
+                return e;
+            }
+            ExprKind::Map {
+                op: *op,
+                args: new_args,
+            }
+        }
+        ExprKind::Call { kernel, args } => {
+            let new_args: Vec<ExprId> = args
+                .iter()
+                .map(|&a| rewrite_expr_with_subst(exprs, pre, a, memo))
+                .collect();
+            if new_args == *args {
+                memo.insert(e, e);
+                return e;
+            }
+            ExprKind::Call {
+                kernel: kernel.clone(),
+                args: new_args,
+            }
+        }
+        ExprKind::Reduce { op, dims, arg } => {
+            let new_arg = rewrite_expr_with_subst(exprs, pre, *arg, memo);
+            if new_arg == *arg {
+                memo.insert(e, e);
+                return e;
+            }
+            ExprKind::Reduce {
+                op: *op,
+                dims: dims.clone(),
+                arg: new_arg,
+            }
+        }
+        ExprKind::Gather {
+            source,
+            dim,
+            axis,
+            index,
+        } => {
+            let ns = rewrite_expr_with_subst(exprs, pre, *source, memo);
+            let ni = rewrite_expr_with_subst(exprs, pre, *index, memo);
+            if ns == *source && ni == *index {
+                memo.insert(e, e);
+                return e;
+            }
+            ExprKind::Gather {
+                source: ns,
+                dim: *dim,
+                axis: *axis,
+                index: ni,
+            }
+        }
+        ExprKind::Contract { inputs, output } => {
+            let new_inputs: Vec<(ExprId, Vec<u8>)> = inputs
+                .iter()
+                .map(|(inp, lbls)| {
+                    (
+                        rewrite_expr_with_subst(exprs, pre, *inp, memo),
+                        lbls.clone(),
+                    )
+                })
+                .collect();
+            if new_inputs == *inputs {
+                memo.insert(e, e);
+                return e;
+            }
+            ExprKind::Contract {
+                inputs: new_inputs,
+                output: output.clone(),
+            }
+        }
+        ExprKind::Scan {
+            seq_dim,
+            init,
+            carry_var,
+            body,
+            output,
+        } => {
+            let ni = rewrite_expr_with_subst(exprs, pre, *init, memo);
+            let nb = rewrite_expr_with_subst(exprs, pre, *body, memo);
+            if ni == *init && nb == *body {
+                memo.insert(e, e);
+                return e;
+            }
+            ExprKind::Scan {
+                seq_dim: *seq_dim,
+                init: ni,
+                carry_var: *carry_var,
+                body: nb,
+                output: *output,
+            }
+        }
+    };
+    let id = exprs.push(new_kind, span);
+    memo.insert(e, id);
+    id
+}
+
+fn rewrite_factor_with_subst(
+    exprs: &mut ExprStore,
+    pre: &Density<Constrained>,
+    f: &mut Factor,
+    memo: &mut BTreeMap<ExprId, ExprId>,
+) {
+    match &mut f.kind {
+        FactorKind::Dist { value, args, .. } => {
+            *value = rewrite_expr_with_subst(exprs, pre, *value, memo);
+            for a in args {
+                *a = rewrite_expr_with_subst(exprs, pre, *a, memo);
+            }
+        }
+        FactorKind::Potential { expr, .. } => {
+            *expr = rewrite_expr_with_subst(exprs, pre, *expr, memo);
+        }
+        _ => {}
+    }
+    if let Some(m) = &mut f.modifier {
+        rewrite_modifier_with_subst(exprs, pre, m, memo);
+    }
+}
+
+fn rewrite_modifier_with_subst(
+    exprs: &mut ExprStore,
+    pre: &Density<Constrained>,
+    m: &mut DistModifier,
+    memo: &mut BTreeMap<ExprId, ExprId>,
+) {
+    match m {
+        DistModifier::Trunc(b) | DistModifier::Cens(b) => {
+            if let Some(l) = &mut b.lo {
+                *l = rewrite_expr_with_subst(exprs, pre, *l, memo);
+            }
+            if let Some(u) = &mut b.hi {
+                *u = rewrite_expr_with_subst(exprs, pre, *u, memo);
+            }
+        }
+        DistModifier::Weight(e) | DistModifier::Mi { is_missing: e } => {
+            *e = rewrite_expr_with_subst(exprs, pre, *e, memo);
+        }
+        DistModifier::Chain(v) => {
+            for item in v {
+                rewrite_modifier_with_subst(exprs, pre, item, memo);
+            }
+        }
+    }
+}
+
+fn allocate_fresh_name(
+    pre: &Density<Constrained>,
+    primary: &str,
+    reserved_names: &[&str],
+) -> String {
+    let mut taken: BTreeSet<&str> = pre
+        .state_vars
+        .iter()
+        .chain(&pre.data_vars)
+        .chain(&pre.deterministic_vars)
+        .map(|v| v.name.as_str())
+        .collect();
+    taken.extend(reserved_names.iter().copied());
+    if !taken.contains(primary) {
+        return primary.to_owned();
+    }
+    for suffix in 1usize.. {
+        let candidate = format!("{primary}_{suffix}");
+        if !taken.contains(candidate.as_str()) {
+            return candidate;
+        }
+    }
+    unreachable!("unbounded suffix iterator")
+}

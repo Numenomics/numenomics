@@ -92,6 +92,32 @@ pub enum KernelKind {
         /// Certified expression calling `dense_gp.rbf_matheron_reconstruct` in `post.exprs`.
         spec: ExprId,
     },
+    /// Exact Gaussian conditional redraw `m | mu_eff` for Helmert intercept-mean collapse
+    /// (`NumenomicsPPL.helmert_interceptMean_collapse_fiberwise`).
+    HelmertConditional {
+        /// Collapsed global intercept variable `mu`.
+        intercept: VarId,
+        /// Group effect vector `u[plate_dim]`.
+        group_var: VarId,
+        /// Group plate dimension (`K = G + 1 >= 2`).
+        plate_dim: DimId,
+        /// Effective intercept state variable `mu_eff = mu + m`.
+        mu_eff_var: VarId,
+        /// Zero-sum Helmert state variable `u_zs = H * v`.
+        u_zs_var: VarId,
+    },
+    /// Exact spectral Gaussian conditional reconstruction for a separable Kronecker 2D GP block
+    /// (`NumenomicsPPL.KroneckerGpV010`).
+    KroneckerGpConditional {
+        /// First grid axis dimension `N1`.
+        dim1: DimId,
+        /// Second grid axis dimension `N2`.
+        dim2: DimId,
+        /// Eliminated latent 2D GP variable `f: real[N1, N2]`.
+        eliminated: VarId,
+        /// Certified expression calling `kronecker_gp.reconstruct` in `post.exprs`.
+        spec: ExprId,
+    },
     /// Uniform random permutation over a `DimKind::Set` symmetry group.
     UniformGroup {
         /// Symmetric `Set` dimension.
