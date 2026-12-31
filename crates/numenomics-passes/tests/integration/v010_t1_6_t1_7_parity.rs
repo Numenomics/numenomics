@@ -1373,4 +1373,105 @@ model nb2_zero_large_phi(y: real, phi: real) {
         "compiled nb2 zero grad_mu={} (expected -1.0)",
         g_z[0]
     );
+
+    // 4. NegBinomial2Log cancellation-free parity & exact AD gradients at extreme tails:
+    //    (y = 0, eta = 0.0, phi = 1e20) -> lp = -1.0, grad_eta = -1.0;
+    //    (y = 1, eta = ln(1e-200), phi = 1e200) -> lp = ln(1e-200), grad_eta = 1.0.
+    let nb2_log_src = r"
+model nb2_log_extreme(y: real, phi: real) {
+    eta ~ flat()
+    observe y ~ neg_binomial_2_log(eta, phi)
+}
+";
+    let m_nbl = compile_source(nb2_log_src, &reg, Some("nb2_log_extreme")).expect("compile");
+    let plan_nbl = compile_plan(&m_nbl, CompileOptions::default()).expect("plan");
+
+    // Case (a): (y = 0, eta = 0.0, phi = 1e20)
+    let b_nbl_0 = BoundData::new()
+        .with_reals("y", vec![0.0])
+        .with_reals("phi", vec![1e20]);
+    let d_nbl_0 = DataEnv::new().with_real("y", 0.0).with_real("phi", 1e20);
+    let p_nbl_0 = ReducedPosterior::bind(plan_nbl.clone(), &b_nbl_0).expect("bind");
+    assert!(
+        p_nbl_0.direct_compiled_density().is_some(),
+        "nb2_log_extreme must lower directly to CompiledDensity"
+    );
+    let mut ev_nbl_0 = p_nbl_0.evaluator();
+    let mut g_nbl_0 = [0.0; 1];
+    let Outcome::Finite(c_nbl_0) = ev_nbl_0.value_grad(&[0.0], &mut g_nbl_0) else {
+        panic!("nb2_log(0 | 0.0, 1e20) compiled must be finite");
+    };
+    let Outcome::Finite(r_nbl_0) = ref_unconstrained_lp(&m_nbl, &p_nbl_0, &d_nbl_0, &[0.0]) else {
+        panic!("nb2_log(0 | 0.0, 1e20) ref must be finite");
+    };
+    assert!(
+        (c_nbl_0 - (-1.0)).abs() < 1e-13,
+        "compiled nb2_log(0 | 0, 1e20)={c_nbl_0} (expected -1.0)"
+    );
+    assert!(
+        (r_nbl_0 - (-1.0)).abs() < 1e-13,
+        "ref nb2_log(0 | 0, 1e20)={r_nbl_0} (expected -1.0)"
+    );
+    assert!(
+        (g_nbl_0[0] - (-1.0)).abs() < 1e-13,
+        "compiled nb2_log(0 | 0, 1e20) grad_eta={} (expected -1.0)",
+        g_nbl_0[0]
+    );
+
+    // Case (b): (y = 1, eta = ln(1e-200), phi = 1e200)
+    let eta_tiny = 1e-200_f64.ln();
+    let b_nbl_1 = BoundData::new()
+        .with_reals("y", vec![1.0])
+        .with_reals("phi", vec![1e200]);
+    let d_nbl_1 = DataEnv::new().with_real("y", 1.0).with_real("phi", 1e200);
+    let p_nbl_1 = ReducedPosterior::bind(plan_nbl, &b_nbl_1).expect("bind");
+    let mut ev_nbl_1 = p_nbl_1.evaluator();
+    let mut g_nbl_1 = [0.0; 1];
+    let Outcome::Finite(c_nbl_1) = ev_nbl_1.value_grad(&[eta_tiny], &mut g_nbl_1) else {
+        panic!("nb2_log(1 | ln(1e-200), 1e200) compiled must be finite");
+    };
+    let Outcome::Finite(r_nbl_1) = ref_unconstrained_lp(&m_nbl, &p_nbl_1, &d_nbl_1, &[eta_tiny])
+    else {
+        panic!("nb2_log(1 | ln(1e-200), 1e200) ref must be finite");
+    };
+    assert!(
+        (c_nbl_1 - eta_tiny).abs() < 1e-11,
+        "compiled nb2_log(1 | ln(1e-200), 1e200)={c_nbl_1} vs {eta_tiny}"
+    );
+    assert!(
+        (c_nbl_1 - r_nbl_1).abs() < 1e-11,
+        "compiled={c_nbl_1} vs ref={r_nbl_1}"
+    );
+    assert!(
+        (g_nbl_1[0] - 1.0).abs() < 1e-12,
+        "compiled nb2_log(1 | ln(1e-200), 1e200) grad_eta={} (expected 1.0)",
+        g_nbl_1[0]
+    );
+
+    // Case (c): full AD + FD parity across moderate and large phi regimes for NegBinomial2Log.
+    let nb2_log_both_src = r"
+model nb2_log_both(y: real) {
+    eta ~ normal(0.0, 2.0)
+    phi: positive ~ log_normal(0.0, 10.0)
+    observe y ~ neg_binomial_2_log(eta, phi)
+}
+";
+    for (y_val, eta_val, phi_val) in [
+        (0.0_f64, -0.5_f64, 2.0_f64),
+        (1.0, 1.2, 3.5),
+        (5.0, 2.0, 1e6),
+        (3.0, -1.5, 1e8),
+    ] {
+        let b = BoundData::new().with_reals("y", vec![y_val]);
+        let d = DataEnv::new().with_real("y", y_val);
+        assert_compiled_ref_and_ad_parity(
+            nb2_log_both_src,
+            "nb2_log_both",
+            &b,
+            &d,
+            &[vec![eta_val, phi_val.ln()]],
+            1e-4,
+            1e-6,
+        );
+    }
 }

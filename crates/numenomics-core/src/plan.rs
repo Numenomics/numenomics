@@ -451,6 +451,19 @@ impl InferencePlan {
                 detail: "n_chains and n_draws must both be >= 1".to_owned(),
             });
         }
+        let total_draw_bytes = self
+            .n_chains
+            .checked_mul(self.n_draws)
+            .and_then(|v| v.checked_mul(descriptor.dim))
+            .and_then(|v| v.checked_mul(std::mem::size_of::<f64>()));
+        if total_draw_bytes.is_none_or(|bytes| isize::try_from(bytes).is_err()) {
+            return Err(PlanValidationError::InvalidPlanParameter {
+                detail: format!(
+                    "draw buffer size overflows addressable memory (n_chains={}, n_draws={}, dim={})",
+                    self.n_chains, self.n_draws, descriptor.dim
+                ),
+            });
+        }
 
         // 1. Problem kind gate
         match self.output_request {

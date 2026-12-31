@@ -1377,7 +1377,10 @@ impl CondBranch {
 
     /// Batched forward pass reading each column through its own [`Index`] (zero-copy for `Run`/`Same`),
     /// compiled for AVX2+FMA when `FMA` is true without bloating `Program::run`.
-    pub(super) fn forward_batch_cols_with_scratch<const FMA: bool>(
+    ///
+    /// # Safety
+    /// When `FMA` is `true` on `x86_64`, the caller must have confirmed AVX2 + FMA CPU support.
+    pub(super) unsafe fn forward_batch_cols_with_scratch<const FMA: bool>(
         &self,
         cols: &[Index],
         n_lanes: usize,
@@ -1483,8 +1486,11 @@ impl CondBranch {
 
     /// Batched reverse pass accumulating into `done` through per-column [`Index`]es,
     /// compiled for AVX2+FMA when `FMA` is true without bloating `Program::reverse`.
+    ///
+    /// # Safety
+    /// When `FMA` is `true` on `x86_64`, the caller must have confirmed AVX2 + FMA CPU support.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn vjp_batch_cols_with_scratch<const FMA: bool>(
+    pub(super) unsafe fn vjp_batch_cols_with_scratch<const FMA: bool>(
         &self,
         cols: &[Index],
         n_lanes: usize,

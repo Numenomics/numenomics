@@ -911,9 +911,52 @@ fn oracle_error_code(err: &OracleError) -> c_int {
     }
 }
 
+/// Safely construct an immutable slice from an FFI pointer and length, returning `None`
+/// if `len > 0` and `ptr` is null, misaligned, or `len * size_of::<T>() > isize::MAX`.
+///
+/// # Safety
+/// When `len > 0`, the caller must guarantee `ptr` points to `len` initialized, readable
+/// values of `T` valid for lifetime `'a`.
+unsafe fn checked_slice<'a, T>(ptr: *const T, len: usize) -> Option<&'a [T]> {
+    if len == 0 {
+        return Some(&[]);
+    }
+    let max_len = (isize::MAX as usize)
+        .checked_div(size_of::<T>())
+        .unwrap_or(usize::MAX);
+    if ptr.is_null() || !ptr.is_aligned() || len > max_len {
+        return None;
+    }
+    // SAFETY: `len > 0`, `ptr` is non-null and aligned, `len * size_of::<T>() <= isize::MAX`,
+    // and caller guarantees `ptr` is valid for `len` initialized reads for `'a`.
+    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+/// Safely construct a mutable slice from an FFI pointer and length, returning `None`
+/// if `len > 0` and `ptr` is null, misaligned, or `len * size_of::<T>() > isize::MAX`.
+///
+/// # Safety
+/// When `len > 0`, the caller must guarantee `ptr` points to `len` initialized, exclusively
+/// accessible values of `T` valid for lifetime `'a`.
+unsafe fn checked_slice_mut<'a, T>(ptr: *mut T, len: usize) -> Option<&'a mut [T]> {
+    if len == 0 {
+        return Some(&mut []);
+    }
+    let max_len = (isize::MAX as usize)
+        .checked_div(size_of::<T>())
+        .unwrap_or(usize::MAX);
+    if ptr.is_null() || !ptr.is_aligned() || len > max_len {
+        return None;
+    }
+    // SAFETY: `len > 0`, `ptr` is non-null and aligned, `len * size_of::<T>() <= isize::MAX`,
+    // and caller guarantees `ptr` is valid for `len` exclusive accesses for `'a`.
+    Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
+}
+
 fn plan_error_code(err: &PlanValidationError) -> c_int {
     match err {
         PlanValidationError::AffinityViolation { .. } => NUMENOMICS_ERR_WRONG_THREAD,
+        PlanValidationError::InvalidPlanParameter { .. } => NUMENOMICS_ERR_INVALID_ARG,
         _ => NUMENOMICS_ERR_PLAN_VALIDATION,
     }
 }
@@ -2491,14 +2534,28 @@ pub unsafe extern "C" fn numenomics_sbi_mdn_fit_and_sample(
         };
 
         // SAFETY: Caller guarantees `train_y` points to `train_y_len` readable `f64`s.
-        let train_y_slice = unsafe { std::slice::from_raw_parts(train_y, train_y_len) };
+        let Some(train_y_slice) = (unsafe { checked_slice(train_y, train_y_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned train_y slice",
+            );
+        };
         // SAFETY: Caller guarantees `train_theta` points to `train_th_len` readable `f64`s.
-        let train_th_slice = unsafe { std::slice::from_raw_parts(train_theta, train_th_len) };
-        let eval_y_slice = if eval_y_len == 0 {
-            &[]
-        } else {
-            // SAFETY: Caller guarantees `eval_y` points to `eval_y_len` readable `f64`s.
-            unsafe { std::slice::from_raw_parts(eval_y, eval_y_len) }
+        let Some(train_th_slice) = (unsafe { checked_slice(train_theta, train_th_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned train_theta slice",
+            );
+        };
+        // SAFETY: Caller guarantees `eval_y` points to `eval_y_len` readable `f64`s when non-empty.
+        let Some(eval_y_slice) = (unsafe { checked_slice(eval_y, eval_y_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned eval_y slice",
+            );
         };
 
         let mut cfg = CascadeMdnConfig {
@@ -2593,7 +2650,7 @@ pub struct NumenomicsSbiModel {
 /// - `out_model` must be a valid non-null writable pointer.
 /// - `out_summary_json` and `out_err`, if non-null, must be valid writable pointers.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub unsafe extern "C" fn numenomics_sbi_auto_fit(
     train_y: *const f64,
     n_train: usize,
@@ -2646,9 +2703,21 @@ pub unsafe extern "C" fn numenomics_sbi_auto_fit(
         };
 
         // SAFETY: Caller guarantees `train_y` points to `train_y_len` readable `f64`s.
-        let train_y_slice = unsafe { std::slice::from_raw_parts(train_y, train_y_len) };
+        let Some(train_y_slice) = (unsafe { checked_slice(train_y, train_y_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned train_y slice",
+            );
+        };
         // SAFETY: Caller guarantees `train_theta` points to `train_th_len` readable `f64`s.
-        let train_th_slice = unsafe { std::slice::from_raw_parts(train_theta, train_th_len) };
+        let Some(train_th_slice) = (unsafe { checked_slice(train_theta, train_th_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned train_theta slice",
+            );
+        };
 
         let mut cfg = CascadeSbiAutoConfig {
             seed,
@@ -2774,7 +2843,13 @@ pub unsafe extern "C" fn numenomics_sbi_model_sample(
         }
 
         // SAFETY: Caller guarantees `eval_y` points to `eval_y_len` readable `f64`s.
-        let eval_y_slice = unsafe { std::slice::from_raw_parts(eval_y, eval_y_len) };
+        let Some(eval_y_slice) = (unsafe { checked_slice(eval_y, eval_y_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned eval_y slice",
+            );
+        };
         let (samples, log_q) =
             match handle
                 .model
@@ -2904,14 +2979,28 @@ pub unsafe extern "C" fn numenomics_sbi_auto_fit_and_sample(
         };
 
         // SAFETY: Caller guarantees `train_y` points to `train_y_len` readable `f64`s.
-        let train_y_slice = unsafe { std::slice::from_raw_parts(train_y, train_y_len) };
+        let Some(train_y_slice) = (unsafe { checked_slice(train_y, train_y_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned train_y slice",
+            );
+        };
         // SAFETY: Caller guarantees `train_theta` points to `train_th_len` readable `f64`s.
-        let train_th_slice = unsafe { std::slice::from_raw_parts(train_theta, train_th_len) };
-        let eval_y_slice = if eval_y_len == 0 {
-            &[]
-        } else {
-            // SAFETY: Caller guarantees `eval_y` points to `eval_y_len` readable `f64`s.
-            unsafe { std::slice::from_raw_parts(eval_y, eval_y_len) }
+        let Some(train_th_slice) = (unsafe { checked_slice(train_theta, train_th_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned train_theta slice",
+            );
+        };
+        // SAFETY: Caller guarantees `eval_y` points to `eval_y_len` readable `f64`s when non-empty.
+        let Some(eval_y_slice) = (unsafe { checked_slice(eval_y, eval_y_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned eval_y slice",
+            );
         };
 
         let mut cfg = CascadeSbiAutoConfig {
@@ -3039,7 +3128,13 @@ pub unsafe extern "C" fn numenomics_sbi_deepset_fit_and_sample(
             );
         }
         // SAFETY: Caller guarantees `train_set_lens` points to `n_train_sets` readable `usize`s.
-        let lens = unsafe { std::slice::from_raw_parts(train_set_lens, n_train_sets) };
+        let Some(lens) = (unsafe { checked_slice(train_set_lens, n_train_sets) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned train_set_lens slice",
+            );
+        };
         let mut total_obs = 0_usize;
         for &l in lens {
             let Some(next) = total_obs.checked_add(l) else {
@@ -3081,9 +3176,21 @@ pub unsafe extern "C" fn numenomics_sbi_deepset_fit_and_sample(
         };
 
         // SAFETY: Caller guarantees `train_sets_flat` points to `total_x_len` readable `f64`s.
-        let flat_x = unsafe { std::slice::from_raw_parts(train_sets_flat, total_x_len) };
+        let Some(flat_x) = (unsafe { checked_slice(train_sets_flat, total_x_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned train_sets_flat slice",
+            );
+        };
         // SAFETY: Caller guarantees `train_theta` points to `train_th_len` readable `f64`s.
-        let train_th_slice = unsafe { std::slice::from_raw_parts(train_theta, train_th_len) };
+        let Some(train_th_slice) = (unsafe { checked_slice(train_theta, train_th_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned train_theta slice",
+            );
+        };
 
         let mut set_slices: Vec<&[f64]> = Vec::with_capacity(n_train_sets);
         let mut off = 0_usize;
@@ -3121,7 +3228,13 @@ pub unsafe extern "C" fn numenomics_sbi_deepset_fit_and_sample(
 
         if n_samples > 0 {
             // SAFETY: Caller guarantees `eval_set` points to `eval_x_len` readable `f64`s.
-            let eval_slice = unsafe { std::slice::from_raw_parts(eval_set, eval_x_len) };
+            let Some(eval_slice) = (unsafe { checked_slice(eval_set, eval_x_len) }) else {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    "invalid or misaligned eval_set slice",
+                );
+            };
             let (samples, log_q) = match model.sample(eval_slice, eval_set_len, n_samples, seed) {
                 Ok(pair) => pair,
                 Err(e) => return write_error(out_err, oracle_error_code(&e), e.to_string()),
@@ -3479,10 +3592,14 @@ pub unsafe extern "C" fn numenomics_run_vulkan_cascade_raw(
                 );
             }
             // SAFETY: `out_draws` is non-null and writable for at least `batch_res.draws.len()` f64s.
-            unsafe {
-                std::slice::from_raw_parts_mut(out_draws, batch_res.draws.len())
-                    .copy_from_slice(&batch_res.draws);
-            }
+            let Some(dst) = (unsafe { checked_slice_mut(out_draws, batch_res.draws.len()) }) else {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    "invalid or misaligned out_draws buffer",
+                );
+            };
+            dst.copy_from_slice(&batch_res.draws);
         }
         if !out_log_weights.is_null() {
             if weights_cap < batch_res.log_weights.len() {
@@ -3496,10 +3613,16 @@ pub unsafe extern "C" fn numenomics_run_vulkan_cascade_raw(
                 );
             }
             // SAFETY: `out_log_weights` is non-null and writable for at least `batch_res.log_weights.len()` f64s.
-            unsafe {
-                std::slice::from_raw_parts_mut(out_log_weights, batch_res.log_weights.len())
-                    .copy_from_slice(&batch_res.log_weights);
-            }
+            let Some(dst) =
+                (unsafe { checked_slice_mut(out_log_weights, batch_res.log_weights.len()) })
+            else {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    "invalid or misaligned out_log_weights buffer",
+                );
+            };
+            dst.copy_from_slice(&batch_res.log_weights);
         }
 
         let device_label = if batch_res.backend_used == "Vulkan(SHADER_F64)" {
@@ -3934,19 +4057,26 @@ pub unsafe extern "C" fn numenomics_audit_probes_json(
             }
         };
 
-        let draws_slice: &[f64] = if n_draws == 0 {
-            &[]
-        } else {
-            // SAFETY: `draws` is non-null and has length `nd = n_draws * dim`.
-            unsafe { std::slice::from_raw_parts(draws, nd) }
+        // SAFETY: Caller guarantees `draws` points to `nd` readable `f64`s when non-empty.
+        let Some(draws_slice) = (unsafe { checked_slice(draws, nd) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned draws slice",
+            );
         };
         let lw_opt: Option<&[f64]> = if log_weights.is_null() {
             None
-        } else if n_draws == 0 {
-            Some(&[])
         } else {
-            // SAFETY: `log_weights` is non-null and has length `n_draws`.
-            Some(unsafe { std::slice::from_raw_parts(log_weights, n_draws) })
+            // SAFETY: Caller guarantees `log_weights` points to `n_draws` readable `f64`s when non-empty.
+            let Some(lw) = (unsafe { checked_slice(log_weights, n_draws) }) else {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    "invalid or misaligned log_weights slice",
+                );
+            };
+            Some(lw)
         };
 
         // Check whether input is a short-circuit anomaly before spending oracle calls on scores.
@@ -3959,12 +4089,15 @@ pub unsafe extern "C" fn numenomics_audit_probes_json(
 
         let owned_scores: Vec<f64>;
         let scores_slice: &[f64] = if !scores.is_null() {
-            if n_draws == 0 {
-                &[]
-            } else {
-                // SAFETY: `scores` is non-null and has length `nd = n_draws * dim`.
-                unsafe { std::slice::from_raw_parts(scores, nd) }
-            }
+            // SAFETY: Caller guarantees `scores` points to `nd` readable `f64`s when non-empty.
+            let Some(sc) = (unsafe { checked_slice(scores, nd) }) else {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    "invalid or misaligned scores slice",
+                );
+            };
+            sc
         } else if !short_circuit && let Some(cb) = oracle_fn {
             let mut s = vec![0.0_f64; nd];
             let mut grad = vec![0.0_f64; dim];
@@ -4156,19 +4289,26 @@ pub unsafe extern "C" fn numenomics_audit_probes_batch_json(
             }
         };
 
-        let draws_slice: &[f64] = if n_draws == 0 {
-            &[]
-        } else {
-            // SAFETY: `draws` is non-null and has length `nd = n_draws * dim`.
-            unsafe { std::slice::from_raw_parts(draws, nd) }
+        // SAFETY: Caller guarantees `draws` points to `nd` readable `f64`s when non-empty.
+        let Some(draws_slice) = (unsafe { checked_slice(draws, nd) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned draws slice",
+            );
         };
         let lw_opt: Option<&[f64]> = if log_weights.is_null() {
             None
-        } else if n_draws == 0 {
-            Some(&[])
         } else {
-            // SAFETY: `log_weights` is non-null and has length `n_draws`.
-            Some(unsafe { std::slice::from_raw_parts(log_weights, n_draws) })
+            // SAFETY: Caller guarantees `log_weights` points to `n_draws` readable `f64`s when non-empty.
+            let Some(lw) = (unsafe { checked_slice(log_weights, n_draws) }) else {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    "invalid or misaligned log_weights slice",
+                );
+            };
+            Some(lw)
         };
 
         // Check whether input is a short-circuit anomaly before spending oracle calls on scores.
@@ -4181,12 +4321,15 @@ pub unsafe extern "C" fn numenomics_audit_probes_batch_json(
 
         let owned_scores: Vec<f64>;
         let scores_slice: &[f64] = if !scores.is_null() {
-            if n_draws == 0 {
-                &[]
-            } else {
-                // SAFETY: `scores` is non-null and has length `nd = n_draws * dim`.
-                unsafe { std::slice::from_raw_parts(scores, nd) }
-            }
+            // SAFETY: Caller guarantees `scores` points to `nd` readable `f64`s when non-empty.
+            let Some(sc) = (unsafe { checked_slice(scores, nd) }) else {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    "invalid or misaligned scores slice",
+                );
+            };
+            sc
         } else if !short_circuit && let Some(cb) = oracle_batch_fn {
             let mut lps = vec![f64::NEG_INFINITY; n_draws];
             let mut s = vec![0.0_f64; nd];
@@ -4467,24 +4610,34 @@ pub unsafe extern "C" fn numenomics_stein_cv_mean(
                 "n_draws * dim overflow in numenomics_stein_cv_mean",
             );
         };
-        let (draws_slice, scores_slice): (&[f64], &[f64]) = if n_draws == 0 {
-            (&[], &[])
-        } else {
-            // SAFETY: `draws` and `scores` are non-null and have length `nd = n_draws * dim`.
-            unsafe {
-                (
-                    std::slice::from_raw_parts(draws, nd),
-                    std::slice::from_raw_parts(scores, nd),
-                )
-            }
+        // SAFETY: Caller guarantees `draws` points to `nd` readable `f64`s when non-empty.
+        let Some(draws_slice) = (unsafe { checked_slice(draws, nd) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned draws slice",
+            );
+        };
+        // SAFETY: Caller guarantees `scores` points to `nd` readable `f64`s when non-empty.
+        let Some(scores_slice) = (unsafe { checked_slice(scores, nd) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned scores slice",
+            );
         };
         let lw_opt: Option<&[f64]> = if log_weights.is_null() {
             None
-        } else if n_draws == 0 {
-            Some(&[])
         } else {
-            // SAFETY: `log_weights` is non-null and has length `n_draws`.
-            Some(unsafe { std::slice::from_raw_parts(log_weights, n_draws) })
+            // SAFETY: Caller guarantees `log_weights` points to `n_draws` readable `f64`s when non-empty.
+            let Some(lw) = (unsafe { checked_slice(log_weights, n_draws) }) else {
+                return write_error(
+                    out_err,
+                    NUMENOMICS_ERR_INVALID_ARG,
+                    "invalid or misaligned log_weights slice",
+                );
+            };
+            Some(lw)
         };
         let mean = stein_control_variate_mean(draws_slice, scores_slice, lw_opt, n_draws, dim);
         // SAFETY: `out_mean` is non-null with capacity `dim`.
@@ -4895,12 +5048,21 @@ pub unsafe extern "C" fn numenomics_pde_eval_batch(
                 "n_queries * dim overflow in numenomics_pde_eval_batch",
             );
         };
-        // SAFETY: `xs` has length `xs_len` and `ts` has length `n_queries`.
-        let (xs_slice, ts_slice) = unsafe {
-            (
-                std::slice::from_raw_parts(xs, xs_len),
-                std::slice::from_raw_parts(ts, n_queries),
-            )
+        // SAFETY: `xs` has length `xs_len` per caller contract.
+        let Some(xs_slice) = (unsafe { checked_slice(xs, xs_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned xs slice in numenomics_pde_eval_batch",
+            );
+        };
+        // SAFETY: `ts` has length `n_queries` per caller contract.
+        let Some(ts_slice) = (unsafe { checked_slice(ts, n_queries) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned ts slice in numenomics_pde_eval_batch",
+            );
         };
         let mut guard = handle
             .inner
@@ -5135,7 +5297,12 @@ unsafe fn parse_prism_supports(
         return Ok(None);
     }
     // SAFETY: Caller guarantees `support_kinds` points to `d_theta` readable `i32`s.
-    let kinds = unsafe { std::slice::from_raw_parts(support_kinds, d_theta) };
+    let Some(kinds) = (unsafe { checked_slice(support_kinds, d_theta) }) else {
+        return Err((
+            NUMENOMICS_ERR_INVALID_ARG,
+            "invalid or misaligned support_kinds slice".to_owned(),
+        ));
+    };
     let needs_lo = kinds.iter().any(|&k| k == 1 || k == 2);
     let needs_hi = kinds.iter().any(|&k| k == 1 || k == 3);
     if needs_lo && support_lo.is_null() {
@@ -5152,13 +5319,25 @@ unsafe fn parse_prism_supports(
     }
     let lo_slice = if needs_lo {
         // SAFETY: Caller guarantees `support_lo` points to `d_theta` readable `f64`s.
-        unsafe { std::slice::from_raw_parts(support_lo, d_theta) }
+        let Some(s) = (unsafe { checked_slice(support_lo, d_theta) }) else {
+            return Err((
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned support_lo slice".to_owned(),
+            ));
+        };
+        s
     } else {
         &[]
     };
     let hi_slice = if needs_hi {
         // SAFETY: Caller guarantees `support_hi` points to `d_theta` readable `f64`s.
-        unsafe { std::slice::from_raw_parts(support_hi, d_theta) }
+        let Some(s) = (unsafe { checked_slice(support_hi, d_theta) }) else {
+            return Err((
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned support_hi slice".to_owned(),
+            ));
+        };
+        s
     } else {
         &[]
     };
@@ -5283,9 +5462,21 @@ pub unsafe extern "C" fn numenomics_prism_fit_dense(
             );
         };
         // SAFETY: Caller guarantees `train_y` and `train_theta` are valid readable slices.
-        let train_y_slice = unsafe { std::slice::from_raw_parts(train_y, train_y_len) };
+        let Some(train_y_slice) = (unsafe { checked_slice(train_y, train_y_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned train_y slice",
+            );
+        };
         // SAFETY: Caller guarantees `train_theta` points to `train_th_len` readable `f64`s.
-        let train_th_slice = unsafe { std::slice::from_raw_parts(train_theta, train_th_len) };
+        let Some(train_th_slice) = (unsafe { checked_slice(train_theta, train_th_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned train_theta slice",
+            );
+        };
 
         // SAFETY: Caller satisfies `support_*` pointer preconditions.
         let supports =
@@ -5346,7 +5537,7 @@ pub unsafe extern "C" fn numenomics_prism_fit_dense(
 /// - `support_*`, `config_json`, `out_model`, `out_summary_json`, and `out_err` follow the
 ///   same safety contracts as [`numenomics_prism_fit_dense`].
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub unsafe extern "C" fn numenomics_prism_fit_sets(
     schema_kind: i32,
     items_flat: *const f64,
@@ -5406,7 +5597,13 @@ pub unsafe extern "C" fn numenomics_prism_fit_sets(
             return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, "n_train + 1 overflow");
         };
         // SAFETY: Caller guarantees `set_offsets` points to `n_train + 1` readable `usize`s.
-        let offsets_slice = unsafe { std::slice::from_raw_parts(set_offsets, offsets_len) };
+        let Some(offsets_slice) = (unsafe { checked_slice(set_offsets, offsets_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned set_offsets slice",
+            );
+        };
         let total_items = offsets_slice[n_train];
         let Some(flat_len) = total_items.checked_mul(item_dim) else {
             return write_error(
@@ -5423,9 +5620,21 @@ pub unsafe extern "C" fn numenomics_prism_fit_sets(
             );
         };
         // SAFETY: Caller guarantees `items_flat` points to `flat_len` readable `f64`s.
-        let flat_slice = unsafe { std::slice::from_raw_parts(items_flat, flat_len) };
+        let Some(flat_slice) = (unsafe { checked_slice(items_flat, flat_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned items_flat slice",
+            );
+        };
         // SAFETY: Caller guarantees `train_theta` points to `train_th_len` readable `f64`s.
-        let train_th_slice = unsafe { std::slice::from_raw_parts(train_theta, train_th_len) };
+        let Some(train_th_slice) = (unsafe { checked_slice(train_theta, train_th_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned train_theta slice",
+            );
+        };
 
         // SAFETY: Caller satisfies `support_*` pointer preconditions.
         let supports =
@@ -5541,7 +5750,13 @@ pub unsafe extern "C" fn numenomics_prism_sample_dense(
         };
 
         // SAFETY: Caller guarantees `eval_y` points to `eval_y_len` readable `f64`s.
-        let eval_y_slice = unsafe { std::slice::from_raw_parts(eval_y, eval_y_len) };
+        let Some(eval_y_slice) = (unsafe { checked_slice(eval_y, eval_y_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned eval_y slice",
+            );
+        };
         let (samples, log_q, ood) =
             match handle
                 .artifact
@@ -5635,7 +5850,13 @@ pub unsafe extern "C" fn numenomics_prism_sample_sets(
             return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, "n_eval + 1 overflow");
         };
         // SAFETY: Caller guarantees `set_offsets` points to `n_eval + 1` readable `usize`s.
-        let offsets_slice = unsafe { std::slice::from_raw_parts(set_offsets, offsets_len) };
+        let Some(offsets_slice) = (unsafe { checked_slice(set_offsets, offsets_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned set_offsets slice",
+            );
+        };
         let Some(flat_len) = offsets_slice[n_eval].checked_mul(elem_dim) else {
             return write_error(
                 out_err,
@@ -5658,7 +5879,13 @@ pub unsafe extern "C" fn numenomics_prism_sample_sets(
             );
         };
         // SAFETY: Caller guarantees `items_flat` points to `flat_len` readable `f64`s.
-        let flat_slice = unsafe { std::slice::from_raw_parts(items_flat, flat_len) };
+        let Some(flat_slice) = (unsafe { checked_slice(items_flat, flat_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned items_flat slice",
+            );
+        };
         let (samples, log_q, ood) = match handle.artifact.sample_ragged_batch(
             flat_slice,
             offsets_slice,
@@ -5761,9 +5988,21 @@ pub unsafe extern "C" fn numenomics_prism_log_prob_dense(
             );
         };
         // SAFETY: Caller guarantees `eval_y` and `eval_theta` are valid readable slices.
-        let eval_y_slice = unsafe { std::slice::from_raw_parts(eval_y, eval_y_len) };
+        let Some(eval_y_slice) = (unsafe { checked_slice(eval_y, eval_y_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned eval_y slice",
+            );
+        };
         // SAFETY: Caller guarantees `eval_theta` points to `eval_th_len` readable `f64`s.
-        let eval_th_slice = unsafe { std::slice::from_raw_parts(eval_theta, eval_th_len) };
+        let Some(eval_th_slice) = (unsafe { checked_slice(eval_theta, eval_th_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned eval_theta slice",
+            );
+        };
 
         let log_q = match handle.artifact.log_prob_dense_batch(
             eval_y_slice,
@@ -5844,7 +6083,13 @@ pub unsafe extern "C" fn numenomics_prism_log_prob_sets(
             return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, "n_eval + 1 overflow");
         };
         // SAFETY: Caller guarantees `set_offsets` points to `n_eval + 1` readable `usize`s.
-        let offsets_slice = unsafe { std::slice::from_raw_parts(set_offsets, offsets_len) };
+        let Some(offsets_slice) = (unsafe { checked_slice(set_offsets, offsets_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned set_offsets slice",
+            );
+        };
         let Some(flat_len) = offsets_slice[n_eval].checked_mul(elem_dim) else {
             return write_error(
                 out_err,
@@ -5867,9 +6112,21 @@ pub unsafe extern "C" fn numenomics_prism_log_prob_sets(
             );
         };
         // SAFETY: Caller guarantees `items_flat` points to `flat_len` readable `f64`s.
-        let flat_slice = unsafe { std::slice::from_raw_parts(items_flat, flat_len) };
+        let Some(flat_slice) = (unsafe { checked_slice(items_flat, flat_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned items_flat slice",
+            );
+        };
         // SAFETY: Caller guarantees `eval_theta` points to `eval_th_len` readable `f64`s.
-        let eval_th_slice = unsafe { std::slice::from_raw_parts(eval_theta, eval_th_len) };
+        let Some(eval_th_slice) = (unsafe { checked_slice(eval_theta, eval_th_len) }) else {
+            return write_error(
+                out_err,
+                NUMENOMICS_ERR_INVALID_ARG,
+                "invalid or misaligned eval_theta slice",
+            );
+        };
 
         let log_q = match handle.artifact.log_prob_ragged_batch(
             flat_slice,
@@ -6092,5 +6349,150 @@ mod tests {
         assert!(json_none["log_evidence"].is_null());
         assert!(json_none["log_z_se"].is_null());
         assert!(json_none["log_z_reliability"].is_null());
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        clippy::cast_ptr_alignment,
+        clippy::undocumented_unsafe_blocks
+    )]
+    fn checked_slice_and_run_plan_reject_overflow_and_misaligned_pointers() {
+        unsafe extern "C" fn dummy_release(_ctx: *mut c_void) {}
+        unsafe extern "C" fn dummy_lp(
+            _ctx: *mut c_void,
+            theta: *const f64,
+            _dim: usize,
+            out_lp: *mut f64,
+            _err_buf: *mut u8,
+            _err_len: usize,
+            _err_written: *mut usize,
+        ) -> c_int {
+            unsafe {
+                let x = *theta;
+                *out_lp = -0.5 * x * x;
+            }
+            NUMENOMICS_EVAL_OK
+        }
+        unsafe extern "C" fn dummy_grad(
+            _ctx: *mut c_void,
+            theta: *const f64,
+            _dim: usize,
+            out_lp: *mut f64,
+            out_grad: *mut f64,
+            _err_buf: *mut u8,
+            _err_len: usize,
+            _err_written: *mut usize,
+        ) -> c_int {
+            unsafe {
+                let x = *theta;
+                *out_lp = -0.5 * x * x;
+                *out_grad = -x;
+            }
+            NUMENOMICS_EVAL_OK
+        }
+
+        // 1. `checked_slice` / `checked_slice_mut`: len = usize::MAX and misaligned pointers -> None.
+        let aligned_buf = [1.0_f64, 2.0];
+        let mut aligned_mut = [1.0_f64, 2.0];
+        let misaligned_const = aligned_buf
+            .as_ptr()
+            .cast::<u8>()
+            .wrapping_add(1)
+            .cast::<f64>();
+        let misaligned_mut = aligned_mut
+            .as_mut_ptr()
+            .cast::<u8>()
+            .wrapping_add(1)
+            .cast::<f64>();
+        unsafe {
+            assert!(checked_slice(aligned_buf.as_ptr(), usize::MAX).is_none());
+            assert!(checked_slice_mut(aligned_mut.as_mut_ptr(), usize::MAX).is_none());
+            assert!(checked_slice(misaligned_const, 1).is_none());
+            assert!(checked_slice_mut(misaligned_mut, 1).is_none());
+            assert!(checked_slice(ptr::null::<f64>(), 0).is_some());
+            assert!(checked_slice(ptr::null::<f64>(), 1).is_none());
+        }
+
+        // 2. FFI entrypoint (`numenomics_stein_cv_mean`) with len = usize::MAX or misaligned pointer
+        //    must return `NUMENOMICS_ERR_INVALID_ARG` cleanly without aborting.
+        let mut out_mean = vec![0.0_f64; 1];
+        let mut out_err: *mut NumenomicsError = ptr::null_mut();
+        let rc_huge = unsafe {
+            numenomics_stein_cv_mean(
+                aligned_buf.as_ptr(),
+                aligned_buf.as_ptr(),
+                ptr::null(),
+                usize::MAX,
+                1,
+                out_mean.as_mut_ptr(),
+                &raw mut out_err,
+            )
+        };
+        assert_eq!(rc_huge, NUMENOMICS_ERR_INVALID_ARG);
+        unsafe { numenomics_error_free(out_err) };
+
+        out_err = ptr::null_mut();
+        let rc_misaligned = unsafe {
+            numenomics_stein_cv_mean(
+                misaligned_const,
+                aligned_buf.as_ptr(),
+                ptr::null(),
+                1,
+                1,
+                out_mean.as_mut_ptr(),
+                &raw mut out_err,
+            )
+        };
+        assert_eq!(rc_misaligned, NUMENOMICS_ERR_INVALID_ARG);
+        unsafe { numenomics_error_free(out_err) };
+
+        // 3. `numenomics_run_nuts` with overflowing `n_chains * n_draws` must return
+        //    `NUMENOMICS_ERR_INVALID_ARG` cleanly without attempting allocation.
+        let vtable = NumenomicsOracleVTable {
+            struct_size: size_of::<NumenomicsOracleVTable>(),
+            abi_version: NUMENOMICS_ABI_VERSION,
+            affinity: NUMENOMICS_AFFINITY_CALLER_THREAD_ONLY,
+            capabilities: (CapabilitySet::LOG_DENSITY | CapabilitySet::GRAD).bits(),
+            dim: 1,
+            normalization: NUMENOMICS_NORM_EXACT,
+            reference_measure: NUMENOMICS_MEASURE_LEBESGUE,
+            context: ptr::null_mut(),
+            retain_context: None,
+            release_context: Some(dummy_release),
+            log_density: Some(dummy_lp),
+            log_density_grad: Some(dummy_grad),
+            log_density_hvp: None,
+            log_density_hessian: None,
+        };
+        let mut oracle: *mut NumenomicsOracle = ptr::null_mut();
+        out_err = ptr::null_mut();
+        let reg_rc = unsafe {
+            numenomics_oracle_register(&raw const vtable, &raw mut oracle, &raw mut out_err)
+        };
+        assert_eq!(reg_rc, NUMENOMICS_OK);
+        assert!(!oracle.is_null());
+
+        let huge = 1_usize << (usize::BITS / 2);
+        let mut result: *mut NumenomicsResult = ptr::null_mut();
+        out_err = ptr::null_mut();
+        let run_rc = unsafe {
+            numenomics_run_nuts(
+                oracle,
+                huge,
+                10,
+                huge,
+                42,
+                &raw mut result,
+                &raw mut out_err,
+            )
+        };
+        assert_eq!(run_rc, NUMENOMICS_ERR_INVALID_ARG);
+        assert!(result.is_null());
+        unsafe {
+            numenomics_error_free(out_err);
+            let free_rc = numenomics_oracle_free(oracle, &raw mut out_err);
+            assert_eq!(free_rc, NUMENOMICS_OK);
+        }
     }
 }

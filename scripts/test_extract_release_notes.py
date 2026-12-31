@@ -436,6 +436,11 @@ class ExtractReleaseNotesTests(unittest.TestCase):
         self.assertLess(idx_quick, idx_assets)
         self.assertIn("numenomics-wasm-v0.9.1.tar.gz", body)
         self.assertIn("numenomics-wasm-v0.9.1.tar.gz.sha256", body)
+        self.assertIn(
+            'Pkg.add(url="https://github.com/Numenomics/numenomics", subdir="bindings/julia")',
+            body,
+        )
+        self.assertNotIn('Pkg.add("Numenomics")', body)
 
     def test_cli_writes_output_file_and_discovers_git_tags_hermetically(self) -> None:
         env = _isolated_git_env()

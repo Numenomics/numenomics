@@ -441,6 +441,60 @@ impl ReplicatedModel {
         }
         Ok(out)
     }
+
+    /// Construct a representative [`BoundData`] matching `self.model`'s dimensions and data
+    /// variables (including `G = 1` dynamic dims, doubled exchangeable dims, and extended
+    /// continuation dims) so `compile_plan_for_data` compiles `self.model` with the exact
+    /// same dimension knowledge as the baseline model.
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn bind_template(&self, observed: &BoundData) -> Result<BoundData, String> {
+        let mut y_rep: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        let read_as_f64 = |name: &str, dtype: &Dtype| -> Result<Vec<f64>, String> {
+            if matches!(dtype, Dtype::Int | Dtype::Index(_) | Dtype::Bool) {
+                let ints = observed
+                    .ints
+                    .get(name)
+                    .ok_or_else(|| format!("missing observed data `{name}`"))?;
+                Ok(ints.iter().map(|&v| v as f64).collect())
+            } else {
+                observed
+                    .reals
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("missing observed data `{name}`"))
+            }
+        };
+        for var in &self.data {
+            if var.is_target {
+                let name = &var.source.name;
+                y_rep.insert(name.clone(), read_as_f64(name, &var.source.ty.dtype)?);
+            }
+        }
+        for seq in &self.seq_independent {
+            for var in &seq.data {
+                if var.is_target {
+                    let name = &var.source.name;
+                    y_rep.insert(name.clone(), read_as_f64(name, &var.source.ty.dtype)?);
+                }
+            }
+        }
+        for cont in &self.seq_continued {
+            let prefix_len = dim_len(&cont.source, observed)?;
+            let horizon = cont.horizon.unwrap_or(prefix_len);
+            for target in &cont.local_targets {
+                let mut vals = read_as_f64(&target.name, &target.ty.dtype)?;
+                if prefix_len > 0 && horizon > 0 && !vals.is_empty() {
+                    let step_len = (vals.len() / prefix_len).max(1);
+                    let tail = vals[vals.len().saturating_sub(step_len)..].to_vec();
+                    for _ in 0..horizon {
+                        vals.extend_from_slice(&tail);
+                    }
+                }
+                y_rep.insert(target.name.clone(), vals);
+            }
+        }
+        self.bind(observed, &y_rep)
+    }
 }
 
 /// Outcome variables. Each must occur only as the value of its own observed factor, except

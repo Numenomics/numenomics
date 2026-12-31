@@ -1754,16 +1754,6 @@ fn run_bridgestan_mode(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let parallel_chains = par_policy.parallel_chains;
     let target = SyncHvpOracleTarget::new(oracle);
 
-    if cfg_file.require_coupled_burnin.unwrap_or(false) {
-        return write_v2_abstention_files(
-            &out_path,
-            target.dim(),
-            max_evals,
-            max_draws.max(2),
-            COUPLED_BURNIN_ABSTAIN_REASON,
-        );
-    }
-
     let model_graph = try_extract_model_graph(&args);
     let trace = args
         .trace

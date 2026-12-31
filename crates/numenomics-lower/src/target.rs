@@ -401,9 +401,17 @@ pub(crate) fn check_support(
         let strides = compute_strides(&shape);
         let prepared = PreparedSupportBounds::prepare(env, &var.ty.support)?;
         for (flat, &v) in values.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(Outcome::OutsideSupport);
+            }
             let coords = unflatten(flat, &strides, &shape);
             let limits = prepared.eval_at(env, var, &coords)?;
-            if limits.0 >= limits.1 || v <= limits.0 || v >= limits.1 {
+            if limits.0.is_nan()
+                || limits.1.is_nan()
+                || limits.0 >= limits.1
+                || v <= limits.0
+                || v >= limits.1
+            {
                 return Err(Outcome::OutsideSupport);
             }
         }
@@ -475,9 +483,11 @@ fn is_inside(support: &Support, k: usize, x: &[f64]) -> bool {
     let near = |x: f64, y: f64| (x - y).abs() <= CONSTRAINT_TOL;
     let sum_of_squares = |x: &[f64]| x.iter().map(|v| v * v).sum::<f64>();
     match support {
-        Support::Ordered(_) => x.windows(2).all(|w| w[0] < w[1]),
+        Support::Ordered(_) => x.iter().all(|v| v.is_finite()) && x.windows(2).all(|w| w[0] < w[1]),
         Support::PositiveOrdered(_) => {
-            x.first().is_some_and(|&v| v > 0.0) && x.windows(2).all(|w| w[0] < w[1])
+            x.iter().all(|v| v.is_finite())
+                && x.first().is_some_and(|&v| v > 0.0)
+                && x.windows(2).all(|w| w[0] < w[1])
         }
         Support::Simplex(_) => x.iter().all(|&v| v > 0.0) && near(x.iter().sum(), 1.0),
         Support::ZeroSum(_) => near(x.iter().sum(), 0.0),
@@ -801,6 +811,135 @@ mod tests {
         assert_eq!(
             check_var(&[2], &|ds| Support::Spd(ds[0]), &[2e8, 1e8 + 5.0, 1e8, 2e8]),
             Ok(())
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn check_support_rejects_nan_and_inf_in_bounded_ordered_and_positive_ordered() {
+        use numenomics_model::{Atom, ExprKind, Literal};
+
+        // 1. Bounded supports (`Interval`, `Lower`, `Upper`) must reject NaN and ±Inf.
+        let mut m_bounds = Model::new("nan_inf_bounds", None, SourceSpan::SYNTHETIC);
+        let zero = m_bounds.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(0.0)),
+                dims: vec![],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let one = m_bounds.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Real(1.0)),
+                dims: vec![],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let v_interval = VarDecl {
+            id: VarId(0),
+            name: "p".into(),
+            kind: VarKind::Param,
+            ty: Ty {
+                stage: Stage::Param,
+                dtype: numenomics_model::Dtype::Real,
+                dims: vec![],
+                support: Support::Interval(zero, one),
+            },
+            init: None,
+            span: SourceSpan::SYNTHETIC,
+        };
+        let v_lower = VarDecl {
+            id: VarId(1),
+            name: "pos".into(),
+            kind: VarKind::Param,
+            ty: Ty {
+                stage: Stage::Param,
+                dtype: numenomics_model::Dtype::Real,
+                dims: vec![],
+                support: Support::Lower(zero),
+            },
+            init: None,
+            span: SourceSpan::SYNTHETIC,
+        };
+        let v_upper = VarDecl {
+            id: VarId(2),
+            name: "neg".into(),
+            kind: VarKind::Param,
+            ty: Ty {
+                stage: Stage::Param,
+                dtype: numenomics_model::Dtype::Real,
+                dims: vec![],
+                support: Support::Upper(one),
+            },
+            init: None,
+            span: SourceSpan::SYNTHETIC,
+        };
+        m_bounds.vars = vec![v_interval.clone(), v_lower.clone(), v_upper.clone()];
+        let mut env = EffectEnv::new(&m_bounds, BTreeMap::new(), BTreeMap::new());
+        assert_eq!(
+            check_support(&mut env, &v_interval, &[f64::NAN]),
+            Err(Outcome::OutsideSupport)
+        );
+        assert_eq!(
+            check_support(&mut env, &v_interval, &[f64::INFINITY]),
+            Err(Outcome::OutsideSupport)
+        );
+        assert_eq!(
+            check_support(&mut env, &v_lower, &[f64::INFINITY]),
+            Err(Outcome::OutsideSupport)
+        );
+        assert_eq!(
+            check_support(&mut env, &v_lower, &[f64::NAN]),
+            Err(Outcome::OutsideSupport)
+        );
+        assert_eq!(
+            check_support(&mut env, &v_upper, &[f64::NEG_INFINITY]),
+            Err(Outcome::OutsideSupport)
+        );
+
+        // 2. Ordered & PositiveOrdered must reject NaN and ±Inf (even for K=1 or [-inf, +inf]).
+        let check_k = |k: usize, mk: fn(numenomics_model::DimId) -> Support, vals: &[f64]| {
+            let mut m = Model::new("ord_nan_inf", None, SourceSpan::SYNTHETIC);
+            let d = m.add_dim(
+                "K",
+                Size::Dynamic("K".into()),
+                DimKind::Set,
+                SourceSpan::SYNTHETIC,
+            );
+            let v = VarDecl {
+                id: VarId(0),
+                name: "x".into(),
+                kind: VarKind::Param,
+                ty: Ty {
+                    stage: Stage::Param,
+                    dtype: numenomics_model::Dtype::Real,
+                    dims: vec![d],
+                    support: mk(d),
+                },
+                init: None,
+                span: SourceSpan::SYNTHETIC,
+            };
+            m.vars.push(v.clone());
+            let mut dims = BTreeMap::new();
+            dims.insert(d, k);
+            let mut e = EffectEnv::new(&m, dims, BTreeMap::new());
+            check_support(&mut e, &v, vals)
+        };
+        assert_eq!(
+            check_k(1, Support::Ordered, &[f64::NAN]),
+            Err(Outcome::OutsideSupport)
+        );
+        assert_eq!(
+            check_k(2, Support::Ordered, &[f64::NEG_INFINITY, f64::INFINITY]),
+            Err(Outcome::OutsideSupport)
+        );
+        assert_eq!(
+            check_k(1, Support::PositiveOrdered, &[f64::INFINITY]),
+            Err(Outcome::OutsideSupport)
+        );
+        assert_eq!(
+            check_k(2, Support::PositiveOrdered, &[1.0, f64::INFINITY]),
+            Err(Outcome::OutsideSupport)
         );
     }
 }
