@@ -976,11 +976,7 @@ impl ArrayMap {
                     }
                 }
             }
-            Self::Floor | Self::Ceil => {
-                if x[0].is_nan() && g_out[0] != 0.0 {
-                    g_in[0] += f64::NAN;
-                }
-            }
+            Self::Floor | Self::Ceil => {}
             Self::SolveLower { .. }
             | Self::HypotBatch { .. }
             | Self::MatMul { .. }
@@ -2232,6 +2228,27 @@ mod tests {
                     "slm({n},{rhs}) g[{i}]: {a} vs {b}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn floor_and_ceil_vjp_unconditionally_zero_on_nan() {
+        for map in [ArrayMap::Floor, ArrayMap::Ceil] {
+            let x = [f64::NAN];
+            let mut out = [0.0];
+            let mut work = [];
+            map.forward(&x, &mut out, &mut work);
+            assert!(out[0].is_nan());
+            let mut g_in = [0.0];
+            map.vjp(&x, &out, &mut work, &mut [1.0], &mut g_in);
+            assert_eq!(
+                g_in[0], 0.0,
+                "{map:?} VJP must return 0.0 even on NaN input"
+            );
+            // Also preserves pre-existing finite accumulator in `g_in`.
+            let mut g_acc = [3.5];
+            map.vjp(&x, &out, &mut work, &mut [1.0], &mut g_acc);
+            assert_eq!(g_acc[0], 3.5);
         }
     }
 }

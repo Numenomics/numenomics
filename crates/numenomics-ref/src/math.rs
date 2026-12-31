@@ -1993,11 +1993,20 @@ fn log1mexp_neg(u: f64) -> f64 {
 }
 
 /// Self-contained textbook log-space regularized incomplete gamma `(ln P(a, x), ln Q(a, x))`
-/// for `a > 0, x > 0` (series for `x < a + 1`, Lentz CF for `x >= a + 1`).
+/// for `a > 0, x >= 0` (series for `x < a + 1`, Lentz CF for `x >= a + 1`).
 #[allow(clippy::many_single_char_names, clippy::similar_names)]
 fn log_gamma_pq_ref(a: f64, x: f64) -> (f64, f64) {
     const MAX_ITERS: u32 = 200_000;
     const TINY: f64 = 1e-300;
+    if !(a > 0.0 && a.is_finite()) || x.is_nan() {
+        return (f64::NAN, f64::NAN);
+    }
+    if x <= 0.0 {
+        return (f64::NEG_INFINITY, 0.0);
+    }
+    if x.is_infinite() {
+        return (0.0, f64::NEG_INFINITY);
+    }
     if x < a + 1.0 {
         let ln_k = a * x.ln() - x - lgamma(a + 1.0);
         let mut denom = a;

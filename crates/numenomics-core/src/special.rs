@@ -775,29 +775,396 @@ fn ln_gamma_kernel_div_a(a: f64, x: f64) -> f64 {
     }
 }
 
-/// Series for the lower tail if `x < a + 1`, else Lentz's continued fraction for the upper one.
-/// Needs `a > 0` and `0 < x < inf`.
-fn gamma_tail(a: f64, x: f64) -> GammaTail {
-    if x < a + 1.0 {
-        let ln_k_div_a = ln_gamma_kernel_div_a(a, x);
-        let mut denominator = a;
-        let mut term = 1.0;
-        let mut sum = 1.0;
-        for _ in 0..MAX_TERMS {
-            denominator += 1.0;
-            term *= x / denominator;
-            sum += term;
-            if term < sum * (0.25 * f64::EPSILON) {
-                break;
-            }
-        }
-        return GammaTail::Lower(fmin_nan(ln_k_div_a + sum.ln(), 0.0));
+/// Exact Temme (1979) uniform asymptotic polynomial tables `c_k(eta)` (highest degree first
+/// for Horner evaluation), derived via exact rational recurrence from `mu * dmu/deta = eta*(1+mu)`.
+/// Accurate to `< 1e-15` across `a >= 200` and `0.7 <= x / a <= 1.4` (`|eta| <= 0.46`).
+#[allow(clippy::excessive_precision)]
+const TEMME_C0: [f64; 21] = [
+    3.371_763_262_400_985_14e-13,
+    1.100_439_203_195_613_48e-13,
+    -5.027_669_280_114_175_51e-12,
+    2.436_194_802_066_741_50e-11,
+    -5.830_772_132_550_425_61e-11,
+    -2.551_419_399_494_624_82e-11,
+    9.147_699_582_236_790_21e-10,
+    -4.382_036_018_453_352_94e-9,
+    1.026_180_978_424_030_86e-8,
+    6.707_853_543_401_498_41e-9,
+    -1.766_595_273_682_607_82e-7,
+    8.296_711_340_953_086_52e-7,
+    -1.854_062_210_715_159_97e-6,
+    -2.185_448_510_679_991_98e-6,
+    3.919_263_178_522_437_67e-5,
+    -1.787_551_440_329_217_98e-4,
+    3.527_336_860_670_194_24e-4,
+    1.157_407_407_407_407_34e-3,
+    -1.481_481_481_481_481_54e-2,
+    8.333_333_333_333_332_87e-2,
+    -3.333_333_333_333_333_15e-1,
+];
+#[allow(clippy::excessive_precision)]
+const TEMME_C1: [f64; 19] = [
+    7.162_498_964_811_485_57e-12,
+    6.067_215_101_604_758_23e-14,
+    -8.563_907_026_492_980_13e-11,
+    4.162_792_991_842_582_80e-10,
+    -1.009_154_371_060_041_26e-9,
+    -1.754_324_171_974_764_67e-11,
+    1.195_162_859_977_814_77e-8,
+    -5.752_545_603_517_704_71e-8,
+    1.378_633_446_915_720_92e-7,
+    4.647_127_802_807_434_02e-9,
+    -1.612_090_089_456_344_65e-6,
+    7.649_160_916_081_109_82e-6,
+    -1.809_855_033_448_997_67e-5,
+    -4.018_775_720_164_608_97e-7,
+    2.057_613_168_724_279_79e-4,
+    -9.902_263_374_485_596_30e-4,
+    2.645_502_645_502_645_36e-3,
+    -3.472_222_222_222_222_03e-3,
+    -1.851_851_851_851_851_92e-3,
+];
+#[allow(clippy::excessive_precision)]
+const TEMME_C2: [f64; 17] = [
+    1.287_225_240_008_931_80e-10,
+    9.428_356_159_014_677_95e-13,
+    -1.367_048_839_661_711_41e-9,
+    6.228_974_084_922_021_84e-9,
+    -1.409_252_991_086_752_03e-8,
+    -2.047_709_842_199_086_61e-10,
+    1.428_061_420_606_424_25e-7,
+    -6.298_992_138_380_054_82e-7,
+    1.372_195_730_906_293_42e-6,
+    3.423_578_734_096_137_81e-8,
+    -1.276_063_518_861_872_84e-5,
+    5.292_344_882_912_012_50e-5,
+    -1.073_665_322_636_515_99e-4,
+    2.009_387_860_082_304_70e-6,
+    7.716_049_382_716_048_95e-4,
+    -2.681_327_160_493_827_27e-3,
+    4.133_597_883_597_883_37e-3,
+];
+#[allow(clippy::excessive_precision)]
+const TEMME_C3: [f64; 15] = [
+    2.062_013_181_548_879_67e-9,
+    2.392_862_043_980_811_80e-12,
+    -1.911_116_848_597_365_45e-8,
+    8.099_464_905_388_082_68e-8,
+    -1.695_840_409_193_027_82e-7,
+    -2.786_108_029_152_814_34e-11,
+    1.423_090_073_243_588_33e-6,
+    -5.674_952_826_991_596_55e-6,
+    1.108_265_411_534_730_25e-5,
+    -2.396_505_113_867_296_80e-7,
+    -7.561_801_671_883_976_62e-5,
+    2.677_206_320_628_388_54e-4,
+    -4.691_894_943_952_557_02e-4,
+    2.294_720_936_213_991_68e-4,
+    6.494_341_563_786_007_73e-4,
+];
+#[allow(clippy::excessive_precision)]
+const TEMME_C4: [f64; 13] = [
+    2.886_582_974_270_878_31e-8,
+    2.956_794_137_544_049_24e-11,
+    -2.292_934_834_000_804_94e-7,
+    8.907_507_532_205_309_41e-7,
+    -1.695_414_953_655_830_54e-6,
+    2.507_497_226_237_532_94e-10,
+    1.137_572_697_067_841_87e-5,
+    -3.968_365_047_179_434_71e-5,
+    6.641_498_215_465_121_89e-5,
+    -1.463_845_257_884_341_81e-6,
+    -2.990_724_803_031_901_77e-4,
+    7.840_392_217_200_666_15e-4,
+    -8.618_882_909_167_117_26e-4,
+];
+#[allow(clippy::excessive_precision)]
+const TEMME_C5: [f64; 10] = [
+    -3.252_473_551_298_453_77e-10,
+    -2.291_481_176_508_095_16e-6,
+    8.018_470_256_334_202_00e-6,
+    -1.359_404_818_976_869_26e-5,
+    1.419_062_920_643_967_13e-7,
+    6.797_780_477_937_208_00e-5,
+    -1.993_257_051_618_884_69e-4,
+    2.772_753_244_959_391_83e-4,
+    -6.972_813_758_365_857_11e-5,
+    -3.367_985_533_663_581_31e-4,
+];
+#[allow(clippy::excessive_precision)]
+const TEMME_C6: [f64; 8] = [
+    -3.079_613_450_603_304_74e-9,
+    -1.832_911_658_284_337_52e-5,
+    5.611_682_753_106_249_70e-5,
+    -8.153_969_367_561_969_15e-5,
+    7.902_353_232_660_328_15e-7,
+    2.708_782_096_718_045_00e-4,
+    -5.921_664_373_536_939_32e-4,
+    5.313_079_364_639_922_49e-4,
+];
+#[allow(clippy::excessive_precision)]
+const TEMME_C7: [f64; 5] = [
+    -1.097_658_224_468_473_11e-4,
+    2.812_695_154_763_236_88e-4,
+    -3.349_316_108_114_223_38e-4,
+    5.171_790_908_260_591_87e-5,
+    3.443_676_068_923_776_52e-4,
+];
+const TEMME_TABLES: [&[f64]; 8] = [
+    &TEMME_C0, &TEMME_C1, &TEMME_C2, &TEMME_C3, &TEMME_C4, &TEMME_C5, &TEMME_C6, &TEMME_C7,
+];
+
+/// Evaluates polynomial and its first derivative via Horner's method (highest degree first).
+#[inline]
+fn horner_val_deriv(coeffs: &[f64], x: f64) -> (f64, f64) {
+    let mut v = 0.0;
+    let mut dv = 0.0;
+    for &c in coeffs {
+        dv = dv * x + v;
+        v = v * x + c;
     }
+    (v, dv)
+}
+
+/// Cancellation-free `(eta, sigma, ln1p_mu, ln1p_over_mu, deta_da)` for Temme's expansion.
+#[inline]
+fn temme_eta_vars(a: f64, x: f64) -> (f64, f64, f64, f64, f64) {
+    let mu = (x - a) / a;
+    let ln1p_mu = mu.ln_1p();
+    if mu.abs() < 0.05 {
+        // `2 * (mu - ln(1 + mu)) / mu^2 = 1 - 2/3 mu + 1/2 mu^2 - ...` (12 terms, < 1e-17 error).
+        let r2 = 1.0
+            + mu * (-2.0 / 3.0
+                + mu * (0.5
+                    + mu * (-0.4
+                        + mu * (1.0 / 3.0
+                            + mu * (-2.0 / 7.0
+                                + mu * (0.25
+                                    + mu * (-2.0 / 9.0
+                                        + mu * (0.2
+                                            + mu * (-2.0 / 11.0
+                                                + mu * (1.0 / 6.0 - (2.0 / 13.0) * mu))))))))));
+        let r = r2.sqrt();
+        let eta = mu * r;
+        let sigma = 0.5 * eta * eta;
+        let ln1p_over_mu = if mu.abs() > 1e-8 {
+            ln1p_mu / mu
+        } else {
+            1.0 + mu * (-0.5 + mu * (1.0 / 3.0 - 0.25 * mu))
+        };
+        let deta_da = -1.0 / (a * r);
+        (eta, sigma, ln1p_mu, ln1p_over_mu, deta_da)
+    } else {
+        let sigma = mu - ln1p_mu;
+        let eta = (2.0 * sigma).sqrt().copysign(mu);
+        let ln1p_over_mu = ln1p_mu / mu;
+        let deta_da = -mu / (a * eta);
+        (eta, sigma, ln1p_mu, ln1p_over_mu, deta_da)
+    }
+}
+
+/// Temme's uniform asymptotic expansion (DLMF 8.12) for `a >= 200` and `0.7 * a <= x <= 1.4 * a`.
+fn gamma_temme_tail(a: f64, x: f64) -> GammaTail {
+    let (eta, sigma, _, _, _) = temme_eta_vars(a, x);
+    let inv_a = 1.0 / a;
+    let mut s_val = 0.0;
+    let mut pow_a = 1.0;
+    for table in TEMME_TABLES {
+        s_val += horner(table, eta) * pow_a;
+        pow_a *= inv_a;
+    }
+    let w = eta.abs() * (0.5 * a).sqrt();
+    let inv_sqrt_2pia = (2.0 * PI * a).sqrt().recip();
+    if x >= a {
+        let m_q = 0.5 * erfcx_nonneg(w) + inv_sqrt_2pia * s_val;
+        GammaTail::Upper(fmin_nan(-a * sigma + m_q.ln(), 0.0))
+    } else {
+        let m_p = 0.5 * erfcx_nonneg(w) - inv_sqrt_2pia * s_val;
+        GammaTail::Lower(fmin_nan(-a * sigma + m_p.ln(), 0.0))
+    }
+}
+
+/// Temme's uniform asymptotic expansion with exact analytical `(d/da, d/dx)` log-tail derivatives.
+fn gamma_temme_tail_with_grad(a: f64, x: f64) -> GammaTailGrad {
+    let (eta, sigma, ln1p_mu, ln1p_over_mu, deta_da) = temme_eta_vars(a, x);
+    let inv_a = 1.0 / a;
+    let mut s_val = 0.0;
+    let mut s_ge1 = 0.0;
+    let mut ds_deta = 0.0;
+    let mut ds_da_explicit = 0.0;
+    let mut pow_a = 1.0;
+    for (k, table) in TEMME_TABLES.iter().enumerate() {
+        let (ck, dck) = horner_val_deriv(table, eta);
+        let term = ck * pow_a;
+        s_val += term;
+        if k >= 1 {
+            s_ge1 += term;
+            ds_da_explicit -= f64::from(u32::try_from(k).unwrap_or(0)) * term * inv_a;
+        }
+        ds_deta += dck * pow_a;
+        pow_a *= inv_a;
+    }
+    let ds_da = ds_da_explicit + ds_deta * deta_da;
+    let w = eta.abs() * (0.5 * a).sqrt();
+    let inv_sqrt_2pia = (2.0 * PI * a).sqrt().recip();
+    let kernel_pref = (0.5 * a.ln() - HALF_LN_2PI - stirling_tail(a)).exp();
+    // Exact cancellation-free bracket for `dQ/da = exp(-z^2) / sqrt(2*pi*a) * bracket`
+    // (after analytical cancellation of `± ln(1 + mu) / eta`).
+    let bracket = ln1p_over_mu + ln1p_mu * s_ge1 + ds_da - 0.5 * inv_a * s_val;
+    if x >= a {
+        let m_q = 0.5 * erfcx_nonneg(w) + inv_sqrt_2pia * s_val;
+        let ln_q = fmin_nan(-a * sigma + m_q.ln(), 0.0);
+        let d_ln_q_da = (inv_sqrt_2pia * bracket) / m_q;
+        let d_ln_q_dx = -(kernel_pref / m_q) / x;
+        GammaTailGrad::Upper {
+            ln_q,
+            d_ln_q_da,
+            d_ln_q_dx,
+        }
+    } else {
+        let m_p = 0.5 * erfcx_nonneg(w) - inv_sqrt_2pia * s_val;
+        let ln_p = fmin_nan(-a * sigma + m_p.ln(), 0.0);
+        let d_ln_p_da = -(inv_sqrt_2pia * bracket) / m_p;
+        let d_ln_p_dx = (kernel_pref / m_p) / x;
+        GammaTailGrad::Lower {
+            ln_p,
+            d_ln_p_da,
+            d_ln_p_dx,
+        }
+    }
+}
+
+/// Cancellation-free `(ln Gamma(1 + a) / a, d/da (ln Gamma(1 + a) / a))` for `0 < a < 1`.
+#[inline]
+fn lgamma1p_div_a_and_deriv(a: f64) -> (f64, f64) {
+    // Maclaurin coefficients `(-1)^k * zeta(k) / k` for `k = 1..=7`:
+    //   ln Gamma(1 + a) / a = -gamma + (zeta(2)/2) a - (zeta(3)/3) a^2 + ...
+    #[allow(clippy::approx_constant)]
+    const C0: f64 = -0.577_215_664_901_532_9; // -Euler-Mascheroni gamma
+    const C1: f64 = 0.822_467_033_424_113_2; // pi^2 / 12
+    const C2: f64 = -0.400_685_634_386_531_4; // -zeta(3) / 3
+    const C3: f64 = 0.270_580_808_427_784_55; // pi^4 / 360
+    const C4: f64 = -0.207_385_551_028_673_98; // -zeta(5) / 5
+    const C5: f64 = 0.169_557_176_997_408_2; // pi^6 / 5670
+    const C6: f64 = -0.144_049_896_768_846_1; // -zeta(7) / 7
+    if a < 1e-3 {
+        let coeffs = [C6, C5, C4, C3, C2, C1, C0];
+        horner_val_deriv(&coeffs, a)
+    } else {
+        let lg = lgamma(1.0 + a);
+        let val = lg / a;
+        let deriv = (digamma(1.0 + a) * a - lg) / (a * a);
+        (val, deriv)
+    }
+}
+
+/// Cancellation-free `((1 - exp(t)) / a, d/da ((1 - exp(t)) / a))` where `t = a * u(a)` with
+/// `u'(a) = du_da`, used for tiny-`a` small-`x` `Q(a, x) / a` and `0.5`-split incomplete beta.
+#[inline]
+fn neg_expm1_div_a_and_deriv(a: f64, u: f64, du_da: f64) -> (f64, f64) {
+    let t = a * u;
+    let dt_da = u + a * du_da;
+    if t.abs() < 1e-4 {
+        // `-expm1(t) / t = 1 + t/2 + t^2/6 + t^3/24 + t^4/120 + t^5/720`
+        let coeffs = [1.0 / 720.0, 1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 0.5, 1.0];
+        let (f, df_dt) = horner_val_deriv(&coeffs, t);
+        let val = -u * f;
+        let deriv = -du_da * f - u * df_dt * dt_da;
+        (val, deriv)
+    } else {
+        let em1 = t.exp_m1();
+        let val = -em1 / a;
+        let deriv = (-t.exp() * dt_da * a + em1) / (a * a);
+        (val, deriv)
+    }
+}
+
+/// Exact small-`x` (`0 < x < 0.25`) upper gamma `Q(a, x)` for tiny `a` where `P(a, x)` is near `1`.
+/// Computes `Q(a, x) / a` cancellation-free via `1 - x^a / Gamma(a + 1)` + alternating series
+/// (reduces directly to `E_1(x)` as `a -> 0+`).
+fn gamma_q_small_x_tiny_a(a: f64, x: f64) -> GammaTail {
+    let (lg_div_a, _) = lgamma1p_div_a_and_deriv(a);
+    let u = x.ln() - lg_div_a;
+    let (t0_div_a, _) = neg_expm1_div_a_and_deriv(a, u, 0.0);
+    // `-x^a / Gamma(a + 1) * sum_{n>=1} (-x)^n / (n! * (a + n))`
+    let pref = (a * u).exp();
+    let mut term = 1.0;
+    let mut sum = 0.0;
+    for n in 1..=200_u32 {
+        let fn_ = f64::from(n);
+        term *= -x / fn_;
+        let contrib = term / (a + fn_);
+        sum += contrib;
+        if contrib.abs() <= sum.abs() * (0.25 * f64::EPSILON) {
+            break;
+        }
+    }
+    let q_div_a = t0_div_a - pref * sum;
+    if q_div_a > 0.0 && q_div_a.is_finite() {
+        GammaTail::Upper(fmin_nan(a.ln() + q_div_a.ln(), 0.0))
+    } else {
+        GammaTail::Upper(f64::NAN)
+    }
+}
+
+/// Exact small-`x` (`0 < x < 0.25`) upper gamma `Q(a, x)` with exact dual-number `(d/da, d/dx)`
+/// for tiny `a` where `P(a, x)` is near `1`.
+fn gamma_q_small_x_tiny_a_with_grad(a: f64, x: f64) -> GammaTailGrad {
+    let (lg_div_a, dlg_div_a) = lgamma1p_div_a_and_deriv(a);
+    let u = x.ln() - lg_div_a;
+    let du_da = -dlg_div_a;
+    let (t0_div_a, dt0_div_a) = neg_expm1_div_a_and_deriv(a, u, du_da);
+    let t = a * u;
+    let dt_da = u + a * du_da;
+    let pref = t.exp();
+    let dpref_da = pref * dt_da;
+
+    let mut term = 1.0;
+    let mut sum = 0.0;
+    let mut dsum_da = 0.0;
+    for n in 1..=200_u32 {
+        let fn_ = f64::from(n);
+        term *= -x / fn_;
+        let inv_apn = 1.0 / (a + fn_);
+        let contrib = term * inv_apn;
+        let dcontrib = -contrib * inv_apn;
+        sum += contrib;
+        dsum_da += dcontrib;
+        if contrib.abs() <= sum.abs() * (0.25 * f64::EPSILON)
+            && dcontrib.abs() <= (dsum_da.abs() + 1e-300) * (0.25 * f64::EPSILON)
+        {
+            break;
+        }
+    }
+    let q_div_a = t0_div_a - pref * sum;
+    let dq_div_a = dt0_div_a - (dpref_da * sum + pref * dsum_da);
+    if !(q_div_a > 0.0 && q_div_a.is_finite()) {
+        return GammaTailGrad::Upper {
+            ln_q: f64::NAN,
+            d_ln_q_da: f64::NAN,
+            d_ln_q_dx: f64::NAN,
+        };
+    }
+    let ln_q_div_a = q_div_a.ln();
+    let ln_q = fmin_nan(a.ln() + ln_q_div_a, 0.0);
+    let d_ln_q_da = 1.0 / a + dq_div_a / q_div_a;
+    // `d/dx ln Q = -x^(a-1) e^-x / (Gamma(a) * Q) = -exp(ln_kernel_div_a - ln(Q/a)) / x`.
+    let d_ln_q_dx = -(ln_gamma_kernel_div_a(a, x) - ln_q_div_a).exp() / x;
+    GammaTailGrad::Upper {
+        ln_q,
+        d_ln_q_da,
+        d_ln_q_dx,
+    }
+}
+
+/// Lentz continued fraction for upper incomplete gamma `ln Q(a, x)` (`x > 0, a > 0`).
+fn gamma_cf_upper(a: f64, x: f64) -> GammaTail {
     let ln_kernel = ln_gamma_kernel(a, x);
     let mut b = x + 1.0 - a;
     let mut inv_c = 0.0;
-    let mut d = 1.0 / b;
+    let mut d = 1.0 / lentz_nonzero(b);
     let mut h = d;
+    let mut converged = false;
     for i in 1..MAX_TERMS {
         let i = f64::from(i);
         let numerator = -i * (i - a);
@@ -808,56 +1175,29 @@ fn gamma_tail(a: f64, x: f64) -> GammaTail {
         let step = d * wc;
         h *= step;
         if (step - 1.0).abs() <= f64::EPSILON {
+            converged = true;
             break;
         }
+    }
+    if !converged {
+        return GammaTail::Upper(f64::NAN);
     }
     GammaTail::Upper(fmin_nan(ln_kernel + h.ln(), 0.0))
 }
 
-/// Series (`x < a + 1`) or Lentz continued fraction (`x >= a + 1`) with exact dual-number
-/// differentiation in `a` and exact analytical log-derivative in `x`.
-fn gamma_tail_with_grad(a: f64, x: f64) -> GammaTailGrad {
-    if x < a + 1.0 {
-        let ln_k_div_a = ln_gamma_kernel_div_a(a, x);
-        let d_ln_k_da = ln_x_minus_digamma_plus1(a, x);
-        let mut denom = a;
-        let mut term = 1.0;
-        let mut dterm = 0.0;
-        let mut sum = 1.0;
-        let mut dsum = 0.0;
-        for _ in 0..MAX_TERMS {
-            denom += 1.0;
-            let ratio = x / denom;
-            let next_term = term * ratio;
-            let next_dterm = dterm * ratio - next_term / denom;
-            term = next_term;
-            dterm = next_dterm;
-            sum += term;
-            dsum += dterm;
-            if term <= sum * (0.25 * f64::EPSILON)
-                && dterm.abs() <= (dsum.abs() + 1e-300) * (0.25 * f64::EPSILON)
-            {
-                break;
-            }
-        }
-        let ln_p = fmin_nan(ln_k_div_a + sum.ln(), 0.0);
-        let d_ln_p_da = d_ln_k_da + dsum / sum;
-        let d_ln_p_dx = a / (x * sum);
-        return GammaTailGrad::Lower {
-            ln_p,
-            d_ln_p_da,
-            d_ln_p_dx,
-        };
-    }
+/// Lentz continued fraction for upper incomplete gamma `ln Q(a, x)` with exact dual-number
+/// `(d/da, d/dx)` derivatives.
+fn gamma_cf_upper_with_grad(a: f64, x: f64) -> GammaTailGrad {
     let ln_kernel = ln_gamma_kernel(a, x);
     let d_ln_k_da = ln_x_minus_digamma(a, x);
     let mut b = x + 1.0 - a;
     let mut inv_c = 0.0;
     let mut d_inv_c = 0.0;
-    let mut d = 1.0 / b;
+    let mut d = 1.0 / lentz_nonzero(b);
     let mut dd = d * d;
     let mut h = d;
     let mut d_ln_h = d;
+    let mut converged = false;
     for i in 1..MAX_TERMS {
         let fi = f64::from(i);
         let ni = -fi * (fi - a);
@@ -885,8 +1225,16 @@ fn gamma_tail_with_grad(a: f64, x: f64) -> GammaTailGrad {
         if (step - 1.0).abs() <= f64::EPSILON
             && d_ln_step.abs() <= f64::EPSILON * (1.0 + d_ln_h.abs())
         {
+            converged = true;
             break;
         }
+    }
+    if !converged {
+        return GammaTailGrad::Upper {
+            ln_q: f64::NAN,
+            d_ln_q_da: f64::NAN,
+            d_ln_q_dx: f64::NAN,
+        };
     }
     let ln_q = fmin_nan(ln_kernel + h.ln(), 0.0);
     let d_ln_q_da = d_ln_k_da + d_ln_h;
@@ -896,6 +1244,103 @@ fn gamma_tail_with_grad(a: f64, x: f64) -> GammaTailGrad {
         d_ln_q_da,
         d_ln_q_dx,
     }
+}
+
+/// Temme uniform asymptotic (`a >= 200, 0.7a <= x <= 1.4a`), series (`x < a + 1`), or Lentz CF
+/// (`x >= a + 1`), switching to direct upper tail when `ln_p > -0.1` (tiny `a`) to prevent
+/// `ln1mexp(0.0) = -inf` cancellation. Never returns an unconverged partial sum.
+fn gamma_tail(a: f64, x: f64) -> GammaTail {
+    if a >= 200.0 && x >= 0.7 * a && x <= 1.4 * a {
+        return gamma_temme_tail(a, x);
+    }
+    if x < a + 1.0 {
+        let ln_k_div_a = ln_gamma_kernel_div_a(a, x);
+        let mut denominator = a;
+        let mut term = 1.0;
+        let mut sum = 1.0;
+        let mut converged = false;
+        for _ in 0..MAX_TERMS {
+            denominator += 1.0;
+            term *= x / denominator;
+            sum += term;
+            if term < sum * (0.25 * f64::EPSILON) {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            return GammaTail::Lower(f64::NAN);
+        }
+        let ln_p = fmin_nan(ln_k_div_a + sum.ln(), 0.0);
+        if ln_p > -0.1 {
+            // Tiny-`a` regime where `P(a, x) > 0.905`: evaluate small tail `Q(a, x)` directly
+            // without `ln1mexp` cancellation.
+            return if x >= 0.25 {
+                gamma_cf_upper(a, x)
+            } else {
+                gamma_q_small_x_tiny_a(a, x)
+            };
+        }
+        return GammaTail::Lower(ln_p);
+    }
+    gamma_cf_upper(a, x)
+}
+
+/// Temme (`a >= 200, 0.7a <= x <= 1.4a`), series (`x < a + 1`), or Lentz CF (`x >= a + 1`)
+/// with exact log-space `(d/da, d/dx)` derivatives and tiny-`a` upper-tail switching.
+fn gamma_tail_with_grad(a: f64, x: f64) -> GammaTailGrad {
+    if a >= 200.0 && x >= 0.7 * a && x <= 1.4 * a {
+        return gamma_temme_tail_with_grad(a, x);
+    }
+    if x < a + 1.0 {
+        let ln_k_div_a = ln_gamma_kernel_div_a(a, x);
+        let d_ln_k_da = ln_x_minus_digamma_plus1(a, x);
+        let mut denom = a;
+        let mut term = 1.0;
+        let mut dterm = 0.0;
+        let mut sum = 1.0;
+        let mut dsum = 0.0;
+        let mut converged = false;
+        for _ in 0..MAX_TERMS {
+            denom += 1.0;
+            let ratio = x / denom;
+            let next_term = term * ratio;
+            let next_dterm = dterm * ratio - next_term / denom;
+            term = next_term;
+            dterm = next_dterm;
+            sum += term;
+            dsum += dterm;
+            if term <= sum * (0.25 * f64::EPSILON)
+                && dterm.abs() <= (dsum.abs() + 1e-300) * (0.25 * f64::EPSILON)
+            {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            return GammaTailGrad::Lower {
+                ln_p: f64::NAN,
+                d_ln_p_da: f64::NAN,
+                d_ln_p_dx: f64::NAN,
+            };
+        }
+        let ln_p = fmin_nan(ln_k_div_a + sum.ln(), 0.0);
+        if ln_p > -0.1 {
+            return if x >= 0.25 {
+                gamma_cf_upper_with_grad(a, x)
+            } else {
+                gamma_q_small_x_tiny_a_with_grad(a, x)
+            };
+        }
+        let d_ln_p_da = d_ln_k_da + dsum / sum;
+        let d_ln_p_dx = a / (x * sum);
+        return GammaTailGrad::Lower {
+            ln_p,
+            d_ln_p_da,
+            d_ln_p_dx,
+        };
+    }
+    gamma_cf_upper_with_grad(a, x)
 }
 
 /// Replaces a vanishing Lentz denominator by a tiny one.
@@ -1221,14 +1666,173 @@ enum BetaTail {
     Comp(f64),
 }
 
+/// Exact cancellation-free `ln I_y(b, a)` when `x < s = min((a+1)/(a+b+2), 0.5)` and
+/// `I_x(a, b) > 0.905` (tiny `a`), splitting at `s`:
+/// `I_y(b, a) = I_{1-s}(b, a) + int_x^s u^{a-1}(1-u)^{b-1} du / B(a, b)`.
+/// Because `1 - s >= (b + 1) / (a + b + 2)`, `beta_fraction(b, a, 1 - s)` converges rapidly, and
+/// because `b * s <= 1`, the binomial series for `(1 - u)^{b - 1}` on `[x, s]` has no cancellation.
+fn log_inc_beta_comp_split(a: f64, b: f64, x: f64, log_x: f64, s: f64) -> f64 {
+    let ln_s = s.ln();
+    let ln_1ms = (-s).ln_1p();
+    let neg_ln_ab = neg_ln_a_beta(a, b);
+    // `I_{1-s}(b, a) / a = exp(neg_ln_ab - ln(b) + a ln(s) + b ln(1 - s)) * H(b, a, 1 - s)`.
+    let h_s = beta_fraction(b, a, 1.0 - s);
+    let ln_i_s_div_a = neg_ln_ab - b.ln() + a * ln_s + b * ln_1ms + h_s.ln();
+    let i_s_div_a = ln_i_s_div_a.exp();
+    // `int_x^s u^{a-1} (1 - u)^{b-1} du`:
+    //   n = 0 term: `(s^a - x^a) / a = s^a * (-expm1(a * (log_x - ln_s))) / a`
+    let s_a = (a * ln_s).exp();
+    let x_a = (a * log_x).exp();
+    let (g0, _) = neg_expm1_div_a_and_deriv(a, log_x - ln_s, 0.0);
+    let mut integral = s_a * g0;
+    //   n >= 1 terms: `w_n * (s^(a+n) - x^(a+n)) / (a + n)`, `w_n = prod_{j=1}^n (j - b) / j`
+    let mut w_n = 1.0;
+    let mut pow_s = s_a;
+    let mut pow_x = x_a;
+    let mut converged = false;
+    for n in 1..=500_u32 {
+        let fn_ = f64::from(n);
+        w_n *= (fn_ - b) / fn_;
+        pow_s *= s;
+        pow_x *= x;
+        let term = w_n * (pow_s - pow_x) / (a + fn_);
+        integral += term;
+        if term.abs() <= integral.abs() * (0.25 * f64::EPSILON) {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return f64::NAN;
+    }
+    let iy_div_a = i_s_div_a + neg_ln_ab.exp() * integral;
+    if iy_div_a > 0.0 && iy_div_a.is_finite() {
+        fmin_nan(a.ln() + iy_div_a.ln(), 0.0)
+    } else {
+        f64::NAN
+    }
+}
+
+/// Exact cancellation-free `(ln I_y(b, a), d/da, d/db, inv_h)` when `x < s = min((a+1)/(a+b+2), 0.5)`
+/// and `I_x(a, b) > 0.905`. By Leibniz's rule, `d/ds [I_{1-s}(b,a) + int_x^s ... / B(a,b)] == 0`,
+/// so `s` is held fixed when differentiating with respect to `(a, b)`.
+fn log_inc_beta_comp_split_with_grad(
+    a: f64,
+    b: f64,
+    x: f64,
+    log_x: f64,
+    log_y: f64,
+    s: f64,
+) -> (f64, f64, f64, f64) {
+    let ln_s = s.ln();
+    let ln_1ms = (-s).ln_1p();
+    let neg_ln_ab = neg_ln_a_beta(a, b);
+    let d_neg_ln_ab_da = digamma_sum_minus_plus1(a, b);
+    let d_neg_ln_ab_db = digamma_sum_minus(b, a);
+
+    // Part 1: `p1 = I_{1-s}(b, a) / a` with exact `(da, db)` via `beta_fraction_and_grad(b, a, 1-s)`.
+    let (h_s, dh_db, dh_da) = beta_fraction_and_grad(b, a, 1.0 - s);
+    let ln_p1 = neg_ln_ab - b.ln() + a * ln_s + b * ln_1ms + h_s.ln();
+    let p1 = ln_p1.exp();
+    let dp1_da = p1 * (d_neg_ln_ab_da + ln_s + dh_da);
+    let dp1_db = p1 * (d_neg_ln_ab_db - 1.0 / b + ln_1ms + dh_db);
+
+    // Part 2: `p2 = exp(neg_ln_ab) * integral(a, b, x)`.
+    let s_a = (a * ln_s).exp();
+    let x_a = (a * log_x).exp();
+    let (g0, dg0_da) = neg_expm1_div_a_and_deriv(a, log_x - ln_s, 0.0);
+    let mut integral = s_a * g0;
+    let mut dint_da = s_a * (ln_s * g0 + dg0_da);
+    let mut dint_db = 0.0;
+
+    let mut w_n = 1.0;
+    let mut dw_n_db = 0.0;
+    let mut pow_s = s_a;
+    let mut pow_x = x_a;
+    let mut converged = false;
+    for n in 1..=500_u32 {
+        let fn_ = f64::from(n);
+        let factor = (fn_ - b) / fn_;
+        let dfactor_db = -1.0 / fn_;
+        dw_n_db = dw_n_db * factor + w_n * dfactor_db;
+        w_n *= factor;
+        pow_s *= s;
+        pow_x *= x;
+        let inv_apn = 1.0 / (a + fn_);
+        let diff_pow = pow_s - pow_x;
+        let ddiff_pow_da = pow_s * ln_s - pow_x * log_x;
+        let j_n = diff_pow * inv_apn;
+        let dj_n_da = (ddiff_pow_da - j_n) * inv_apn;
+        let term = w_n * j_n;
+        let dterm_da = w_n * dj_n_da;
+        let dterm_db = dw_n_db * j_n;
+        integral += term;
+        dint_da += dterm_da;
+        dint_db += dterm_db;
+        if term.abs() <= integral.abs() * (0.25 * f64::EPSILON)
+            && dterm_da.abs() <= (dint_da.abs() + 1e-300) * (0.25 * f64::EPSILON)
+            && dterm_db.abs() <= (dint_db.abs() + 1e-300) * (0.25 * f64::EPSILON)
+        {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    }
+    let scale = neg_ln_ab.exp();
+    let p2 = scale * integral;
+    let dp2_da = scale * (d_neg_ln_ab_da * integral + dint_da);
+    let dp2_db = scale * (d_neg_ln_ab_db * integral + dint_db);
+
+    let iy_div_a = p1 + p2;
+    if !(iy_div_a > 0.0 && iy_div_a.is_finite()) {
+        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    }
+    let ln_iy_div_a = iy_div_a.ln();
+    let ln_c = fmin_nan(a.ln() + ln_iy_div_a, 0.0);
+    let d_ln_c_da = 1.0 / a + (dp1_da + dp2_da) / iy_div_a;
+    let d_ln_c_db = (dp1_db + dp2_db) / iy_div_a;
+    // Exact `inv_h` matching `-b * inv_h / (x * y) = d/dx ln I_y(b, a)`:
+    //   `inv_h = (1 / b) * exp(neg_ln_ab + a * log_x + b * log_y - ln(I_y / a))`.
+    let inv_h = (neg_ln_ab + a * log_x + b * log_y - ln_iy_div_a).exp() / b;
+    (ln_c, d_ln_c_da, d_ln_c_db, inv_h)
+}
+
 fn log_inc_beta_tail(a: f64, b: f64, x: f64, y: f64, log_x: f64, log_y: f64) -> BetaTail {
     if x < (a + 1.0) / (a + b + 2.0) {
         let h = beta_fraction(a, b, x);
         let ln_i = fmin_nan(neg_ln_a_beta(a, b) + a * log_x + b * log_y + h.ln(), 0.0);
+        if ln_i > -0.1 {
+            // Tiny-`a` regime where `I_x(a, b) > 0.905`: evaluate the small tail `I_y(b, a)`
+            // directly to avoid `ln1mexp(0.0) = -inf` cancellation.
+            let s = ((a + 1.0) / (a + b + 2.0)).min(0.5);
+            let ln_c = if x >= s {
+                fmin_nan(
+                    neg_ln_a_beta(b, a) + a * log_x + b * log_y + beta_fraction(b, a, y).ln(),
+                    0.0,
+                )
+            } else {
+                log_inc_beta_comp_split(a, b, x, log_x, s)
+            };
+            return BetaTail::Comp(ln_c);
+        }
         BetaTail::Direct(ln_i)
     } else {
         let h = beta_fraction(b, a, y);
         let ln_c = fmin_nan(neg_ln_a_beta(b, a) + a * log_x + b * log_y + h.ln(), 0.0);
+        if ln_c > -0.1 {
+            let s = ((b + 1.0) / (a + b + 2.0)).min(0.5);
+            let ln_i = if y >= s {
+                fmin_nan(
+                    neg_ln_a_beta(a, b) + a * log_x + b * log_y + beta_fraction(a, b, x).ln(),
+                    0.0,
+                )
+            } else {
+                log_inc_beta_comp_split(b, a, y, log_y, s)
+            };
+            return BetaTail::Direct(ln_i);
+        }
         BetaTail::Comp(ln_c)
     }
 }
@@ -1250,7 +1854,8 @@ enum BetaTailGrad {
 
 /// Evaluates the direct or complementary log incomplete beta tail together with exact
 /// `(d/da, d/db)` derivatives via dual-number Lentz CF and `inv_h = 1 / H` for cancellation-free
-/// `x` / ratio / Student-t derivatives.
+/// `x` / ratio / Student-t derivatives. Switches to direct small-tail evaluation when the
+/// primary log-probability exceeds `-0.1` (tiny shape) to avoid `ln1mexp(0.0)` cancellation.
 fn log_inc_beta_tail_with_grad(
     a: f64,
     b: f64,
@@ -1262,6 +1867,29 @@ fn log_inc_beta_tail_with_grad(
     if x < (a + 1.0) / (a + b + 2.0) {
         let (h, d_ln_h_da, d_ln_h_db) = beta_fraction_and_grad(a, b, x);
         let ln_i = fmin_nan(neg_ln_a_beta(a, b) + a * log_x + b * log_y + h.ln(), 0.0);
+        if ln_i > -0.1 {
+            let s = ((a + 1.0) / (a + b + 2.0)).min(0.5);
+            if x >= s {
+                let (hc, d_ln_hc_db, d_ln_hc_da) = beta_fraction_and_grad(b, a, y);
+                let ln_c = fmin_nan(neg_ln_a_beta(b, a) + a * log_x + b * log_y + hc.ln(), 0.0);
+                let d_ln_c_db = digamma_sum_minus_plus1(b, a) + log_y + d_ln_hc_db;
+                let d_ln_c_da = digamma_sum_minus(a, b) + log_x + d_ln_hc_da;
+                return BetaTailGrad::Comp {
+                    ln_c,
+                    d_ln_c_da,
+                    d_ln_c_db,
+                    inv_h: 1.0 / hc,
+                };
+            }
+            let (ln_c, d_ln_c_da, d_ln_c_db, inv_h) =
+                log_inc_beta_comp_split_with_grad(a, b, x, log_x, log_y, s);
+            return BetaTailGrad::Comp {
+                ln_c,
+                d_ln_c_da,
+                d_ln_c_db,
+                inv_h,
+            };
+        }
         let d_ln_i_da = digamma_sum_minus_plus1(a, b) + log_x + d_ln_h_da;
         let d_ln_i_db = digamma_sum_minus(b, a) + log_y + d_ln_h_db;
         BetaTailGrad::Direct {
@@ -1273,6 +1901,29 @@ fn log_inc_beta_tail_with_grad(
     } else {
         let (h, d_ln_h_db, d_ln_h_da) = beta_fraction_and_grad(b, a, y);
         let ln_c = fmin_nan(neg_ln_a_beta(b, a) + a * log_x + b * log_y + h.ln(), 0.0);
+        if ln_c > -0.1 {
+            let s = ((b + 1.0) / (a + b + 2.0)).min(0.5);
+            if y >= s {
+                let (hd, d_ln_hd_da, d_ln_hd_db) = beta_fraction_and_grad(a, b, x);
+                let ln_i = fmin_nan(neg_ln_a_beta(a, b) + a * log_x + b * log_y + hd.ln(), 0.0);
+                let d_ln_i_da = digamma_sum_minus_plus1(a, b) + log_x + d_ln_hd_da;
+                let d_ln_i_db = digamma_sum_minus(b, a) + log_y + d_ln_hd_db;
+                return BetaTailGrad::Direct {
+                    ln_i,
+                    d_ln_i_da,
+                    d_ln_i_db,
+                    inv_h: 1.0 / hd,
+                };
+            }
+            let (ln_i, d_ln_i_db, d_ln_i_da, inv_h) =
+                log_inc_beta_comp_split_with_grad(b, a, y, log_y, log_x, s);
+            return BetaTailGrad::Direct {
+                ln_i,
+                d_ln_i_da,
+                d_ln_i_db,
+                inv_h,
+            };
+        }
         let d_ln_c_db = digamma_sum_minus_plus1(b, a) + log_y + d_ln_h_db;
         let d_ln_c_da = digamma_sum_minus(a, b) + log_x + d_ln_h_da;
         BetaTailGrad::Comp {
@@ -1660,7 +2311,14 @@ pub fn student_t_lccdf_and_grad(x: f64, nu: f64, mu: f64, sigma: f64) -> (f64, f
             let (mag, dmag_dt_abs, dmag_dnu) = student_t_hill_mag_and_grad(abs_t, nu);
             let s_mag = if t > 0.0 { mag } else { -mag };
             let lccdf = normal_lccdf(s_mag);
-            let d_lccdf_dsmag = -(-0.5 * s_mag * s_mag - HALF_LN_2PI - lccdf).exp();
+            // Exact cancellation-free inverse Mills ratio `-phi(w) / Phi(-w)`:
+            // for `w >= 0`, `Phi(-w) = 0.5 * exp(-w^2/2) * erfcx(w / sqrt(2))` cancels `exp(-w^2/2)`
+            // identically so extreme tails (`w = 1e10`) stay exact (`~ -w`) instead of collapsing to `-1`.
+            let d_lccdf_dsmag = if s_mag >= 0.0 {
+                -(2.0 / PI).sqrt() / erfcx_nonneg(s_mag * FRAC_1_SQRT_2)
+            } else {
+                -(-0.5 * s_mag * s_mag - HALF_LN_2PI - lccdf).exp()
+            };
             let d_t = d_lccdf_dsmag * dmag_dt_abs;
             let d_nu = d_lccdf_dsmag * if t > 0.0 { dmag_dnu } else { -dmag_dnu };
             let d_x = d_t / sigma;
@@ -1806,10 +2464,12 @@ pub fn half_student_t_lcdf_and_grad(x: f64, nu: f64, sigma: f64) -> (f64, f64, f
 }
 
 /// Continued fraction of the incomplete beta function, by Lentz's recurrence.
+/// Returns `NaN` if the iteration cap is exhausted before convergence.
 fn beta_fraction(a: f64, b: f64, x: f64) -> f64 {
     let mut c = 1.0;
     let mut d = 1.0 / lentz_nonzero(1.0 - (a + b) * x / (a + 1.0));
     let mut h = d;
+    let mut converged = false;
     for m in 1..MAX_TERMS {
         let m = f64::from(m);
         let k = a + 2.0 * m;
@@ -1824,14 +2484,16 @@ fn beta_fraction(a: f64, b: f64, x: f64) -> f64 {
             h *= step;
         }
         if (step - 1.0).abs() <= 2.0 * f64::EPSILON {
+            converged = true;
             break;
         }
     }
-    h
+    if converged { h } else { f64::NAN }
 }
 
 /// Lentz continued fraction `H(a, b, x)` together with exact log-derivatives
 /// `(H, d ln H / da, d ln H / db)` by forward-mode dual differentiation.
+/// Returns `(NaN, NaN, NaN)` if the iteration cap is exhausted before convergence.
 fn beta_fraction_and_grad(a: f64, b: f64, x: f64) -> (f64, f64, f64) {
     let ap1 = a + 1.0;
     let mut w0 = 1.0 - (a + b) * x / ap1;
@@ -1851,6 +2513,7 @@ fn beta_fraction_and_grad(a: f64, b: f64, x: f64) -> (f64, f64, f64) {
     let mut h = d;
     let mut d_ln_h_a = -w0_a * d;
     let mut d_ln_h_b = -w0_b * d;
+    let mut converged = false;
 
     for m in 1..MAX_TERMS {
         let m = f64::from(m);
@@ -1909,10 +2572,15 @@ fn beta_fraction_and_grad(a: f64, b: f64, x: f64) -> (f64, f64, f64) {
             && last_da.abs() <= 2.0 * f64::EPSILON * (1.0 + d_ln_h_a.abs())
             && last_db.abs() <= 2.0 * f64::EPSILON * (1.0 + d_ln_h_b.abs())
         {
+            converged = true;
             break;
         }
     }
-    (h, d_ln_h_a, d_ln_h_b)
+    if converged {
+        (h, d_ln_h_a, d_ln_h_b)
+    } else {
+        (f64::NAN, f64::NAN, f64::NAN)
+    }
 }
 
 #[cfg(test)]
@@ -2413,5 +3081,257 @@ mod student_t_lccdf_tests {
                 "half_student_t d/ds ({x},{nu},{sigma}): {ds:.12e} vs {fd_s:.12e}"
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn large_a_gamma_temme_accuracy_grad_and_boundary_continuity() {
+        // Exact Temme asymptotic at a = x = 1e12:
+        // P(a, a) = 1/2 + 1 / (3 * sqrt(2 * pi * a)) + O(a^{-3/2}) = 0.5000001329807602.
+        let a_huge = 1e12_f64;
+        let expected_p = 0.5 + 1.0 / (3.0 * (2.0 * PI * a_huge).sqrt());
+        let expected_q = 0.5 - 1.0 / (3.0 * (2.0 * PI * a_huge).sqrt());
+        let (p_h, dp_da, dp_dx) = gamma_p_and_grad(a_huge, a_huge);
+        let (q_h, dq_da, dq_dx) = gamma_q_and_grad(a_huge, a_huge);
+        assert!(
+            (p_h - expected_p).abs() < 1e-12,
+            "P(1e12, 1e12): got {p_h:.16}, expected {expected_p:.16}"
+        );
+        assert!(
+            (q_h - expected_q).abs() < 1e-12,
+            "Q(1e12, 1e12): got {q_h:.16}, expected {expected_q:.16}"
+        );
+        assert!((p_h + q_h - 1.0).abs() < 1e-15);
+        // Exact analytical derivatives at a = x = 1e12:
+        // dP/dx = +1 / sqrt(2 * pi * a), dP/da = -1 / sqrt(2 * pi * a) + O(1 / a).
+        let inv_sqrt_2pia = 1.0 / (2.0 * PI * a_huge).sqrt();
+        assert!(
+            (dp_dx - inv_sqrt_2pia).abs() < 1e-10 * inv_sqrt_2pia,
+            "dP/dx(1e12, 1e12): got {dp_dx:.12e} vs {inv_sqrt_2pia:.12e}"
+        );
+        assert!(
+            (dp_da + inv_sqrt_2pia).abs() < 1e-5 * inv_sqrt_2pia,
+            "dP/da(1e12, 1e12): got {dp_da:.12e} vs -{inv_sqrt_2pia:.12e}"
+        );
+        assert!((dq_da + dp_da).abs() < 1e-15);
+        assert!((dq_dx + dp_dx).abs() < 1e-15);
+
+        // 4th-order central finite-difference check at (1e12, 1e12) with step 3e3 (3e-3 * std).
+        let fd_std = |f: &dyn Fn(f64) -> f64, center: f64, h: f64| {
+            (8.0 * (f(center + h) - f(center - h)) - (f(center + 2.0 * h) - f(center - 2.0 * h)))
+                / (12.0 * h)
+        };
+        let h_huge = 3e3_f64;
+        let fd_p_da = fd_std(&|aa| gamma_p(aa, a_huge), a_huge, h_huge);
+        let fd_p_dx = fd_std(&|xx| gamma_p(a_huge, xx), a_huge, h_huge);
+        assert!(
+            (dp_da - fd_p_da).abs() < 1e-10 * fd_p_da.abs(),
+            "dP/da FD at 1e12: got {dp_da:.12e} vs fd {fd_p_da:.12e}"
+        );
+        assert!(
+            (dp_dx - fd_p_dx).abs() < 1e-10 * fd_p_dx.abs(),
+            "dP/dx FD at 1e12: got {dp_dx:.12e} vs fd {fd_p_dx:.12e}"
+        );
+
+        // (a = 1e6, x = 1e6 ± 1e3) and deep-tail Temme (a = 1e6, x = 0.85e6 and 1.15e6).
+        for &(a, x) in &[
+            (1e6_f64, 1e6 - 1e3),
+            (1e6, 1e6),
+            (1e6, 1e6 + 1e3),
+            (1e6, 0.85e6),
+            (1e6, 1.15e6),
+            (1e12, 1e12 - 2e6),
+            (1e12, 1e12 + 2e6),
+        ] {
+            let h = 1e-2 * a.sqrt();
+            let (lp, dlp_da, dlp_dx) = log_gamma_p_and_grad(a, x);
+            let (lq, dlq_da, dlq_dx) = log_gamma_q_and_grad(a, x);
+            assert!(lp.is_finite() && lq.is_finite());
+            assert!((lp - log_gamma_p(a, x)).abs() <= 1e-13 * (1.0 + lp.abs()));
+            assert!((lq - log_gamma_q(a, x)).abs() <= 1e-13 * (1.0 + lq.abs()));
+            let fd_lp_da = fd_std(&|aa| log_gamma_p(aa, x), a, h);
+            let fd_lp_dx = fd_std(&|xx| log_gamma_p(a, xx), x, h);
+            let fd_lq_da = fd_std(&|aa| log_gamma_q(aa, x), a, h);
+            let fd_lq_dx = fd_std(&|xx| log_gamma_q(a, xx), x, h);
+            assert!(
+                (dlp_da - fd_lp_da).abs() <= 1e-8 * (1.0 + fd_lp_da.abs()),
+                "Temme log_gamma_p d/da ({a:e},{x:e}): {dlp_da:.12e} vs {fd_lp_da:.12e}"
+            );
+            assert!(
+                (dlp_dx - fd_lp_dx).abs() <= 1e-8 * (1.0 + fd_lp_dx.abs()),
+                "Temme log_gamma_p d/dx ({a:e},{x:e}): {dlp_dx:.12e} vs {fd_lp_dx:.12e}"
+            );
+            assert!(
+                (dlq_da - fd_lq_da).abs() <= 1e-8 * (1.0 + fd_lq_da.abs()),
+                "Temme log_gamma_q d/da ({a:e},{x:e}): {dlq_da:.12e} vs {fd_lq_da:.12e}"
+            );
+            assert!(
+                (dlq_dx - fd_lq_dx).abs() <= 1e-8 * (1.0 + fd_lq_dx.abs()),
+                "Temme log_gamma_q d/dx ({a:e},{x:e}): {dlq_dx:.12e} vs {fd_lq_dx:.12e}"
+            );
+        }
+
+        // Transition continuity across Temme <-> series/CF boundaries:
+        // (1) a = 200 at x in {150, 200, 250}, (2) x = 0.7 * a and x = 1.4 * a at a = 300.
+        for x in [150.0_f64, 200.0, 250.0] {
+            let eps = 1e-8;
+            let (lp_lo, da_lo, dx_lo) = log_gamma_p_and_grad(200.0 - eps, x);
+            let (lp_hi, da_hi, dx_hi) = log_gamma_p_and_grad(200.0 + eps, x);
+            assert!(
+                (lp_lo - lp_hi).abs() < 1e-7 * (1.0 + lp_lo.abs()),
+                "a=200 boundary lp jump at x={x}: {lp_lo} vs {lp_hi}"
+            );
+            assert!(
+                (da_lo - da_hi).abs() < 1e-7 * (1.0 + da_lo.abs()),
+                "a=200 boundary da jump at x={x}: {da_lo} vs {da_hi}"
+            );
+            assert!(
+                (dx_lo - dx_hi).abs() < 1e-7 * (1.0 + dx_lo.abs()),
+                "a=200 boundary dx jump at x={x}: {dx_lo} vs {dx_hi}"
+            );
+        }
+        for (a, x0) in [(300.0_f64, 0.7 * 300.0), (300.0, 1.4 * 300.0)] {
+            let eps = 1e-8 * x0;
+            let (lp_l, da_l, dx_l) = log_gamma_p_and_grad(a, x0 - eps);
+            let (lp_r, da_r, dx_r) = log_gamma_p_and_grad(a, x0 + eps);
+            let (lq_l, qda_l, qdx_l) = log_gamma_q_and_grad(a, x0 - eps);
+            let (lq_r, qda_r, qdx_r) = log_gamma_q_and_grad(a, x0 + eps);
+            assert!((lp_l - lp_r).abs() < 1e-6 * (1.0 + lp_l.abs()));
+            assert!((da_l - da_r).abs() < 1e-6 * (1.0 + da_l.abs()));
+            assert!((dx_l - dx_r).abs() < 1e-6 * (1.0 + dx_l.abs()));
+            assert!((lq_l - lq_r).abs() < 1e-6 * (1.0 + lq_l.abs()));
+            assert!((qda_l - qda_r).abs() < 1e-6 * (1.0 + qda_l.abs()));
+            assert!((qdx_l - qdx_r).abs() < 1e-6 * (1.0 + qdx_l.abs()));
+        }
+    }
+
+    #[test]
+    fn tiny_shape_beta_and_gamma_complement_no_cancellation() {
+        // Beta: I_x(a, 1) = x^a, so 1 - I_x(a, 1) = 1 - x^a = -expm1(a * ln(x)).
+        // For a = 1e-20, b = 1.0, x = 0.1:
+        //   ln(1 - 0.1^{1e-20}) = ln(a * ln(10)) = ln(ln(10)) - 20 * ln(10) ≈ -45.21766941463296
+        //   d/da ln(1 - x^a) = 1/a + 0.5 * ln(x) + O(a) ≈ 1e20
+        //   d/dx ln(1 - x^a) = 1 / (x * ln(x)) ≈ -4.342944819032518
+        for &(a, x) in &[(1e-20_f64, 0.1_f64), (1e-20, 1e-10), (1e-20, 0.9)] {
+            let expected_lc = a.ln() + (-x.ln()).ln();
+            let expected_da = 1.0 / a + 0.5 * x.ln();
+            let expected_dx = 1.0 / (x * x.ln());
+            let lc_val = log_inc_beta_comp(a, 1.0, x);
+            let (lc, da, db, dx) = log_inc_beta_comp_and_grad(a, 1.0, x);
+            assert!(
+                lc.is_finite() && lc_val.is_finite(),
+                "tiny beta comp non-finite at a={a:e}, x={x:e}: {lc}, {lc_val}"
+            );
+            assert!(
+                (lc - expected_lc).abs() < 1e-12 * expected_lc.abs(),
+                "log_inc_beta_comp({a:e}, 1, {x:e}): got {lc:.15}, expected {expected_lc:.15}"
+            );
+            assert!(
+                (lc_val - expected_lc).abs() < 1e-12 * expected_lc.abs(),
+                "log_inc_beta_comp value({a:e}, 1, {x:e}): got {lc_val:.15}, expected {expected_lc:.15}"
+            );
+            assert!(
+                (da - expected_da).abs() < 1e-12 * expected_da.abs(),
+                "d/da({a:e}, 1, {x:e}): got {da:.12e}, expected {expected_da:.12e}"
+            );
+            assert!(
+                (dx - expected_dx).abs() < 1e-12 * expected_dx.abs(),
+                "d/dx({a:e}, 1, {x:e}): got {dx:.12e}, expected {expected_dx:.12e}"
+            );
+            // FD check on `b` around 1.0 (h = 1e-4) since `b = 1` has closed form only at `b = 1`.
+            let hb = 1e-4;
+            let fd_db = (log_inc_beta_comp(a, 1.0 + hb, x) - log_inc_beta_comp(a, 1.0 - hb, x))
+                / (2.0 * hb);
+            assert!(
+                (db - fd_db).abs() < 1e-8 * (1.0 + fd_db.abs()),
+                "d/db({a:e}, 1, {x:e}): got {db:.12e}, fd {fd_db:.12e}"
+            );
+        }
+
+        // Tiny shape with large `b` (e.g. a = 1e-20, b = 500.0, x = 1e-5): finite, exact FD grads.
+        let (lc_lb, da_lb, db_lb, dx_lb) = log_inc_beta_comp_and_grad(1e-20, 500.0, 1e-5);
+        assert!(lc_lb.is_finite() && lc_lb < -40.0);
+        let fd_lb_da = (log_inc_beta_comp(1e-20 * 1.001, 500.0, 1e-5)
+            - log_inc_beta_comp(1e-20 * 0.999, 500.0, 1e-5))
+            / (2e-23);
+        let fd_lb_db = (log_inc_beta_comp(1e-20, 500.01, 1e-5)
+            - log_inc_beta_comp(1e-20, 499.99, 1e-5))
+            / 0.02;
+        let fd_lb_dx = (log_inc_beta_comp(1e-20, 500.0, 1e-5 * 1.0001)
+            - log_inc_beta_comp(1e-20, 500.0, 1e-5 * 0.9999))
+            / (2e-9);
+        assert!((da_lb - fd_lb_da).abs() < 1e-5 * fd_lb_da.abs());
+        assert!((db_lb - fd_lb_db).abs() < 1e-5 * (1.0 + fd_lb_db.abs()));
+        assert!((dx_lb - fd_lb_dx).abs() < 1e-5 * fd_lb_dx.abs());
+
+        // Symmetric tiny-`b` case: `log_inc_beta(1.0, 1e-20, 0.9) == log_inc_beta_comp(1e-20, 1.0, 0.1)`.
+        let (li_sym, dli_da, dli_db, dli_dx) = log_inc_beta_and_grad(1.0, 1e-20, 0.9);
+        let (lc_ref, dlc_da, dlc_db, dlc_dx) = log_inc_beta_comp_and_grad(1e-20, 1.0, 0.1);
+        assert!((li_sym - lc_ref).abs() < 1e-12 * lc_ref.abs());
+        assert!((dli_da - dlc_db).abs() < 1e-10 * (1.0 + dlc_db.abs()));
+        assert!((dli_db - dlc_da).abs() < 1e-10 * dlc_da.abs());
+        assert!((dli_dx + dlc_dx).abs() < 1e-10 * dlc_dx.abs());
+
+        // Gamma: as `a -> 0+`, `Q(a, x) = a * E_1(x) * (1 + O(a))`.
+        // At x = 0.5: E_1(0.5) = 0.5597735947761608, so ln Q(1e-20, 0.5) ≈ -46.63192466084208.
+        let e1_half = 0.559_773_594_776_160_8_f64;
+        let expected_lq_half = (1e-20_f64).ln() + e1_half.ln();
+        let lq_half_val = log_gamma_q(1e-20, 0.5);
+        let (lq_half, dlq_da, dlq_dx) = log_gamma_q_and_grad(1e-20, 0.5);
+        assert!(lq_half.is_finite() && lq_half_val.is_finite());
+        assert!(
+            (lq_half - expected_lq_half).abs() < 1e-12 * expected_lq_half.abs(),
+            "log_gamma_q(1e-20, 0.5): got {lq_half:.15}, expected {expected_lq_half:.15}"
+        );
+        assert!(
+            (lq_half_val - expected_lq_half).abs() < 1e-12 * expected_lq_half.abs(),
+            "log_gamma_q value(1e-20, 0.5): got {lq_half_val:.15}, expected {expected_lq_half:.15}"
+        );
+        // Exact asymptotic derivatives: `d/da ln Q ≈ 1 / a = 1e20`, `d/dx ln Q ≈ -e^{-x} / (x * E_1(x))`.
+        let expected_dq_dx = -(-0.5_f64).exp() / (0.5 * e1_half);
+        assert!(
+            (dlq_da - 1e20).abs() < 1e-10 * 1e20,
+            "log_gamma_q d/da(1e-20, 0.5): got {dlq_da:.12e}"
+        );
+        assert!(
+            (dlq_dx - expected_dq_dx).abs() < 1e-12 * expected_dq_dx.abs(),
+            "log_gamma_q d/dx(1e-20, 0.5): got {dlq_dx:.12e}, expected {expected_dq_dx:.12e}"
+        );
+
+        // Small-`x` tiny-`a` Gamma (`x = 1e-10 < 0.25`, exercises `E_1`-factored series):
+        // E_1(1e-10) ≈ -gamma - ln(1e-10) + 1e-10 = 22.448635265178926.
+        #[allow(clippy::approx_constant)]
+        let euler_gamma = 0.577_215_664_901_532_9;
+        let e1_tiny = -euler_gamma - (1e-10_f64).ln() + 1e-10;
+        let expected_lq_tiny = (1e-20_f64).ln() + e1_tiny.ln();
+        let (lq_tiny, dlq_t_da, dlq_t_dx) = log_gamma_q_and_grad(1e-20, 1e-10);
+        assert!(lq_tiny.is_finite());
+        assert!(
+            (lq_tiny - expected_lq_tiny).abs() < 1e-12 * expected_lq_tiny.abs(),
+            "log_gamma_q(1e-20, 1e-10): got {lq_tiny:.15}, expected {expected_lq_tiny:.15}"
+        );
+        assert!((dlq_t_da - 1e20).abs() < 1e-10 * 1e20);
+        let expected_dt_dx = -(-1e-10_f64).exp() / (1e-10 * e1_tiny);
+        assert!((dlq_t_dx - expected_dt_dx).abs() < 1e-12 * expected_dt_dx.abs());
+    }
+
+    #[test]
+    fn student_t_hill_extreme_tail_inverse_mills_ratio() {
+        // At nu = 1e30, t = 1e10: T ≈ N(0, 1), so d/dx ln P(T > x) = -phi(x) / Phi(-x) ≈ -x = -1e10.
+        // Previously exp(log_pdf - log_sf) collapsed toward -1 due to `-0.5*x^2 - lccdf` cancellation.
+        let (lccdf, dx, dnu, dmu, dsigma) = student_t_lccdf_and_grad(1e10, 1e30, 0.0, 1.0);
+        assert!(lccdf.is_finite() && lccdf < -1e19);
+        assert!(
+            (dx + 1e10).abs() < 1e-10 * 1e10,
+            "student_t_lccdf d/dx(1e10, 1e30): got {dx:.12e}, expected ≈ -1e10"
+        );
+        assert!((dmu - 1e10).abs() < 1e-10 * 1e10);
+        assert!((dsigma - 1e20).abs() < 1e-10 * 1e20);
+        // Larger `nu` lightens tails so `P(T > t)` decreases: `d/dnu ln P(T > t) ≈ -t^4 / (4 * nu^2)`.
+        let expected_dnu = -1e40 / (4.0 * 1e60);
+        assert!(
+            dnu.is_finite() && (dnu - expected_dnu).abs() < 1e-8 * expected_dnu.abs(),
+            "student_t_lccdf d/dnu(1e10, 1e30): got {dnu:.12e}, expected ≈ {expected_dnu:.12e}"
+        );
     }
 }

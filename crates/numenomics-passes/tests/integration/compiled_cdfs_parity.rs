@@ -576,6 +576,11 @@ fn parity_inv_gamma_trunc_cens_edges_and_deep_tails() {
             "observe 0.0 ~ inv_gamma(a, b) | cens(0.0, _)",
             0.0,
         ),
+        (
+            "cens_lo_subnormal_overflow_ratio",
+            "observe 0.0 ~ inv_gamma(2.0, 1.0) | cens(1e-310, _)",
+            0.0,
+        ),
     ] {
         let src = format!(
             "model M() {{\n\
@@ -599,6 +604,10 @@ fn parity_inv_gamma_trunc_cens_edges_and_deep_tails() {
         (
             "cens_iv_below",
             "observe 0.0 ~ inv_gamma(a, b) | cens(-2.0, 0.0)",
+        ),
+        (
+            "cens_hi_subnormal_overflow_ratio",
+            "observe 0.0 ~ inv_gamma(2.0, 1.0) | cens(_, 1e-310)",
         ),
     ] {
         let src = format!(
