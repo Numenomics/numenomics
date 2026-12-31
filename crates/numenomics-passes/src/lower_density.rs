@@ -11,9 +11,7 @@ use crate::logquad_multi_obs::MultiObsBlockDiagElimination;
 use crate::non_center::NonCenterRewrite;
 use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use crate::runtime::BoundData;
-use crate::runtime::bijectors::{
-    UNIT_VECTOR_MIN_NORM_SQ, chol_cov_packed_len, decode_flat_coords, expr_uses_plate_index,
-};
+use crate::runtime::bijectors::{UNIT_VECTOR_MIN_NORM_SQ, chol_cov_packed_len, decode_flat_coords};
 use numenomics_cert::{DynamicBlockTermAccess, ObsIndexSpec};
 use numenomics_core::dense::{matrix_inverse_row_major, qr_thin_row_major};
 use numenomics_core::special::{HALF_LN_2PI, LN_PI, lgamma};
@@ -29,7 +27,7 @@ use numenomics_model::{
     MATRIX_INVERSE_KERNEL, MapOp, Model, ODE_RK45_DEFAULT_ATOL, ODE_RK45_DEFAULT_MAX_STEPS,
     ODE_RK45_DEFAULT_RTOL, ODE_RK45_LOTKA_VOLTERRA, ODE_RK45_ONE_COMP_MM, ODE_RK45_SIR,
     QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL, ScanOutput, Support,
-    VEC_LIKE_KERNEL, VarDecl, VarId, VarKind,
+    VEC_LIKE_KERNEL, VarDecl, VarId, VarKind, expr_uses_plate_index, project_broadcast_flat_index,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_1_SQRT_2, LN_2, PI};
@@ -1821,11 +1819,15 @@ impl<'a> LowerCtx<'a> {
                     for j in 0..k_dim {
                         let u = Expr::slot(base + j);
                         let step = self.builder.bind(&u.clone().exp())?;
-                        acc = if j == 0 {
-                            step
+                        if j == 0 {
+                            acc = step;
+                            jac_terms.push(acc.clone().apply(UnOp::AssertPosFinite));
                         } else {
-                            self.builder.bind(&(acc + step))?
-                        };
+                            let next = self.builder.bind(&(acc.clone() + step))?;
+                            let gap = self.builder.bind(&(next.clone() - acc))?;
+                            jac_terms.push(gap.apply(UnOp::AssertPosFinite));
+                            acc = next;
+                        }
                         out.push(acc.clone());
                         jac_terms.push(u);
                     }
@@ -1934,7 +1936,9 @@ impl<'a> LowerCtx<'a> {
                             let u = Expr::slot(u_idx);
                             u_idx += 1;
                             if i == j {
-                                mat[i * n + j] = self.builder.bind(&u.clone().exp())?;
+                                let diag = self.builder.bind(&u.clone().exp())?;
+                                jac_terms.push(diag.clone().apply(UnOp::AssertPosFinite));
+                                mat[i * n + j] = diag;
                                 jac_terms.push(u);
                             } else {
                                 mat[i * n + j] = u;
@@ -1957,7 +1961,9 @@ impl<'a> LowerCtx<'a> {
                             let u = Expr::slot(u_idx);
                             u_idx += 1;
                             if i == j {
-                                l_mat[i * d + j] = self.builder.bind(&u.clone().exp())?;
+                                let diag = self.builder.bind(&u.clone().exp())?;
+                                jac_terms.push(diag.clone().apply(UnOp::AssertPosFinite));
+                                l_mat[i * d + j] = diag;
                                 #[allow(clippy::cast_precision_loss)]
                                 let weight = (d - i + 1) as f64;
                                 jac_terms.push(Expr::c(weight) * u);
@@ -1971,14 +1977,32 @@ impl<'a> LowerCtx<'a> {
                     let mut sigma = vec![Expr::c(0.0); d * d];
                     for i in 0..d {
                         for j in 0..=i {
-                            let dot = sum_exprs(
-                                (0..=j)
-                                    .map(|k| l_mat[i * d + k].clone() * l_mat[j * d + k].clone())
-                                    .collect(),
-                            );
-                            let entry = self.builder.bind(&dot)?;
-                            sigma[i * d + j] = entry.clone();
-                            if i != j {
+                            if i == j {
+                                let diag_sq =
+                                    self.builder.bind(&l_mat[i * d + i].clone().square())?;
+                                let entry = if i == 0 {
+                                    diag_sq
+                                } else {
+                                    let off_sq = self.builder.bind(&sum_exprs(
+                                        (0..i).map(|k| l_mat[i * d + k].clone().square()).collect(),
+                                    ))?;
+                                    let sum = self.builder.bind(&(off_sq.clone() + diag_sq))?;
+                                    let resid = self.builder.bind(&(sum.clone() - off_sq))?;
+                                    jac_terms.push(resid.apply(UnOp::AssertPosFinite));
+                                    sum
+                                };
+                                jac_terms.push(entry.clone().apply(UnOp::AssertPosFinite));
+                                sigma[i * d + i] = entry;
+                            } else {
+                                let dot = sum_exprs(
+                                    (0..=j)
+                                        .map(|k| {
+                                            l_mat[i * d + k].clone() * l_mat[j * d + k].clone()
+                                        })
+                                        .collect(),
+                                );
+                                let entry = self.builder.bind(&dot)?;
+                                sigma[i * d + j] = entry.clone();
                                 sigma[j * d + i] = entry;
                             }
                         }
@@ -9632,16 +9656,7 @@ fn project_sym_tensor_elem(
     if t.dims.is_empty() && t.data.len() == 1 {
         return Ok(t.data[0].clone());
     }
-    let mut flat = 0usize;
-    for (&d, &sz) in t.dims.iter().zip(&t.shape) {
-        let coord = var_dims
-            .iter()
-            .zip(var_coords)
-            .find(|&(&vd, _)| vd == d)
-            .map(|(_, &c)| c)
-            .ok_or_else(|| format!("support bound dim {d:?} not present in variable dims"))?;
-        flat = flat * sz + coord;
-    }
+    let flat = project_broadcast_flat_index(&t.dims, &t.shape, var_dims, var_coords)?;
     t.data
         .get(flat)
         .cloned()

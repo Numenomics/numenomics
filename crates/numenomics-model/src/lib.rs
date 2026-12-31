@@ -19,7 +19,7 @@ pub mod types;
 
 pub use check::{
     CheckError, CheckErrorKind, CheckedModel, check_model, combine_dims_nary, combine_dims_strict,
-    infer_expr_dims, is_subsequence,
+    expr_uses_plate_index, infer_expr_dims, is_subsequence, project_broadcast_flat_index,
 };
 pub use expr::{
     Atom, DensityKernel, ExprKind, ExprNode, ExprStore, GpKernel, LinOp, Literal,

@@ -27,15 +27,13 @@ use numenomics_model::{
     Atom, BijectorKind, Density, DensityKernel, DimId, DistFamily, DistModifier, Dtype, ExprId,
     ExprKind, Factor, FactorKind, Literal, MATRIX_INVERSE_KERNEL, MapOp, Model, QR_THIN_Q_KERNEL,
     QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL, ScanOutput, Support, VEC_LIKE_KERNEL, VarDecl,
-    VarId,
+    VarId, expr_uses_plate_index, project_broadcast_flat_index,
 };
 
 use crate::lower_density::lower_post_constrained_peeled;
 use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use crate::runtime::BoundData;
-use crate::runtime::bijectors::{
-    UNIT_VECTOR_MIN_NORM_SQ, chol_cov_packed_len, decode_flat_coords, expr_uses_plate_index,
-};
+use crate::runtime::bijectors::{UNIT_VECTOR_MIN_NORM_SQ, chol_cov_packed_len, decode_flat_coords};
 
 /// Element of a symbolic tensor lowered for `FactorGraph` construction.
 #[derive(Clone, Debug)]
@@ -829,11 +827,16 @@ impl FgLowerCtx<'_> {
                     let mut acc = Expr::c(0.0);
                     for j in 0..k_dim {
                         let u = Expr::slot(base + j);
-                        acc = if j == 0 {
-                            u.clone().exp()
+                        let step = u.clone().exp();
+                        if j == 0 {
+                            acc = step;
+                            jac_terms.push(FgVal::Pure(acc.clone().apply(UnOp::AssertPosFinite)));
                         } else {
-                            acc + u.clone().exp()
-                        };
+                            let next = acc.clone() + step;
+                            let gap = next.clone() - acc;
+                            jac_terms.push(FgVal::Pure(gap.apply(UnOp::AssertPosFinite)));
+                            acc = next;
+                        }
                         out.push(FgVal::Pure(acc.clone()));
                         jac_terms.push(FgVal::Pure(u));
                     }
@@ -934,7 +937,10 @@ impl FgLowerCtx<'_> {
                             let u = Expr::slot(u_idx);
                             u_idx += 1;
                             if i == j {
-                                mat[i * n + j] = u.clone().exp();
+                                let diag = u.clone().exp();
+                                jac_terms
+                                    .push(FgVal::Pure(diag.clone().apply(UnOp::AssertPosFinite)));
+                                mat[i * n + j] = diag;
                                 jac_terms.push(FgVal::Pure(u));
                             } else {
                                 mat[i * n + j] = u;
@@ -957,7 +963,10 @@ impl FgLowerCtx<'_> {
                             let u = Expr::slot(u_idx);
                             u_idx += 1;
                             if i == j {
-                                l_mat[i * d + j] = u.clone().exp();
+                                let diag = u.clone().exp();
+                                jac_terms
+                                    .push(FgVal::Pure(diag.clone().apply(UnOp::AssertPosFinite)));
+                                l_mat[i * d + j] = diag;
                                 #[allow(clippy::cast_precision_loss)]
                                 let weight = (d - i + 1) as f64;
                                 jac_terms.push(FgVal::Pure(Expr::c(weight) * u));
@@ -971,13 +980,31 @@ impl FgLowerCtx<'_> {
                     let mut sigma = vec![Expr::c(0.0); d * d];
                     for i in 0..d {
                         for j in 0..=i {
-                            let dot = sum_pure_exprs(
-                                (0..=j)
-                                    .map(|k| l_mat[i * d + k].clone() * l_mat[j * d + k].clone())
-                                    .collect(),
-                            );
-                            sigma[i * d + j] = dot.clone();
-                            if i != j {
+                            if i == j {
+                                let diag_sq = l_mat[i * d + i].clone().square();
+                                let entry = if i == 0 {
+                                    diag_sq
+                                } else {
+                                    let off_sq = sum_pure_exprs(
+                                        (0..i).map(|k| l_mat[i * d + k].clone().square()).collect(),
+                                    );
+                                    let sum = off_sq.clone() + diag_sq;
+                                    let resid = sum.clone() - off_sq;
+                                    jac_terms.push(FgVal::Pure(resid.apply(UnOp::AssertPosFinite)));
+                                    sum
+                                };
+                                jac_terms
+                                    .push(FgVal::Pure(entry.clone().apply(UnOp::AssertPosFinite)));
+                                sigma[i * d + i] = entry;
+                            } else {
+                                let dot = sum_pure_exprs(
+                                    (0..=j)
+                                        .map(|k| {
+                                            l_mat[i * d + k].clone() * l_mat[j * d + k].clone()
+                                        })
+                                        .collect(),
+                                );
+                                sigma[i * d + j] = dot.clone();
                                 sigma[j * d + i] = dot;
                             }
                         }
@@ -5510,16 +5537,7 @@ fn project_fg_tensor_elem(
     if t.dims.is_empty() && t.data.len() == 1 {
         return Ok(t.data[0].clone());
     }
-    let mut flat = 0usize;
-    for (&d, &sz) in t.dims.iter().zip(&t.shape) {
-        let coord = var_dims
-            .iter()
-            .zip(var_coords)
-            .find(|&(&vd, _)| vd == d)
-            .map(|(_, &c)| c)
-            .ok_or_else(|| format!("support bound dim {d:?} not present in variable dims"))?;
-        flat = flat * sz + coord;
-    }
+    let flat = project_broadcast_flat_index(&t.dims, &t.shape, var_dims, var_coords)?;
     t.data
         .get(flat)
         .cloned()

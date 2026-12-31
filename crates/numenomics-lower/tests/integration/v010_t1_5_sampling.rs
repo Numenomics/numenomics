@@ -156,3 +156,37 @@ model t15_all[G, K, M, N, D](
         );
     }
 }
+
+#[test]
+fn sampling_respects_asymmetric_repeated_dim_matrix_bounds() {
+    // Disjoint per-entry intervals across a square [K, K] matrix:
+    // if repeated dim K collapsed onto the diagonal, x[0, 1] would land in (0, 1) instead
+    // of (10, 11) and x[1, 0] in (30, 31) instead of (20, 21).
+    let src = r"
+model asym_mat_bounds[K](lo: real[K, K], hi: real[K, K]) {
+    x: interval(lo, hi)[K, K] ~ flat()
+    potential(x) += -0.01 * sum(x * x)
+}
+";
+    let lo = vec![0.0, 10.0, 20.0, 30.0];
+    let hi = vec![1.0, 11.0, 21.0, 31.0];
+    let data = BoundData::new()
+        .with_dim("K", 2)
+        .with_reals("lo", lo.clone())
+        .with_reals("hi", hi.clone());
+    let out = run_smoke(src, &data);
+    assert_eq!(out.reconstructed_draws.len(), 80);
+    for (draw_idx, draw) in out.reconstructed_draws.iter().enumerate() {
+        let x = &draw.values["x"];
+        assert_eq!(x.len(), 4);
+        for i in 0..4 {
+            assert!(
+                x[i] > lo[i] && x[i] < hi[i],
+                "draw {draw_idx}: x[{i}]={} outside ({}, {})",
+                x[i],
+                lo[i],
+                hi[i]
+            );
+        }
+    }
+}

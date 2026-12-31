@@ -5,7 +5,7 @@ use crate::effects::{
 };
 use numenomics_model::{
     Atom, DimId, DistFamily, DistModifier, Dtype, ExprId, ExprKind, Factor, FactorKind, FaultKind,
-    Model, Outcome, Support, VarDecl,
+    Model, Outcome, Support, VarDecl, project_broadcast_flat_index,
 };
 use numenomics_ref::math::cholesky_lower;
 use numenomics_ref::tensor::{compute_strides, unflatten};
@@ -261,22 +261,13 @@ pub(crate) fn element_bounds(
         let value = if tensor.dims.is_empty() && tensor.data.len() == 1 {
             tensor.data[0].as_f64(var.span)?
         } else {
-            let mut idx = 0usize;
-            for (&d, &sz) in tensor.dims.iter().zip(&tensor.shape) {
-                let c = var
-                    .ty
-                    .dims
-                    .iter()
-                    .zip(&coords)
-                    .find(|&(&vd, _)| vd == d)
-                    .map(|(_, &c)| c)
-                    .ok_or_else(|| Outcome::Fault {
+            let idx =
+                project_broadcast_flat_index(&tensor.dims, &tensor.shape, &var.ty.dims, &coords)
+                    .map_err(|message| Outcome::Fault {
                         site: var.span,
                         kind: FaultKind::DimensionMismatch,
-                        message: format!("support bound dim {d:?} missing from `{}`", var.name),
+                        message,
                     })?;
-                idx = idx * sz + c;
-            }
             tensor.data[idx].as_f64(var.span)?
         };
         if value.is_nan() {
@@ -370,6 +361,9 @@ pub(crate) fn check_support(
         _ => return Ok(()),
     };
     let k = env.dim_sizes()[&dim];
+    if k == 0 {
+        return Err(Outcome::OutsideSupport);
+    }
     let mut events = values.chunks(k.pow(axes));
     if events.all(|event| is_inside(&var.ty.support, k, event)) {
         Ok(())
@@ -416,4 +410,109 @@ fn is_inside(support: &Support, k: usize, x: &[f64]) -> bool {
 /// Number of elements of `var`.
 pub(crate) fn var_len(env: &EffectEnv<'_>, var: &VarDecl) -> usize {
     shape_len(&var_shape(&var.ty.dims, env.dim_sizes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use numenomics_model::{DimKind, Size, SourceSpan, Stage, Ty, VarId, VarKind};
+    use numenomics_ref::tensor::{Scalar, Tensor};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn element_bounds_and_check_support_preserve_asymmetric_repeated_dim_entries() {
+        let mut m = Model::new("asym_target", None, SourceSpan::SYNTHETIC);
+        let k = m.add_dim(
+            "K",
+            Size::Dynamic("K".into()),
+            DimKind::Set,
+            SourceSpan::SYNTHETIC,
+        );
+        let lo_var = m.add_var(
+            "lo",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![k, k],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            SourceSpan::SYNTHETIC,
+        );
+        let hi_var = m.add_var(
+            "hi",
+            VarKind::Data,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![k, k],
+                support: Support::Real,
+                stage: Stage::Data,
+            },
+            None,
+            SourceSpan::SYNTHETIC,
+        );
+        let lo_expr = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(lo_var),
+                dims: vec![k, k],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let hi_expr = m.exprs.push(
+            ExprKind::Atom {
+                atom: Atom::Ref(hi_var),
+                dims: vec![k, k],
+            },
+            SourceSpan::SYNTHETIC,
+        );
+        let x_id = m.add_var(
+            "x",
+            VarKind::Param,
+            Ty {
+                dtype: Dtype::Real,
+                dims: vec![k, k],
+                support: Support::Interval(lo_expr, hi_expr),
+                stage: Stage::Param,
+            },
+            None,
+            SourceSpan::SYNTHETIC,
+        );
+        let x_decl = m.var(x_id).expect("x decl").clone();
+        let mut dim_sizes = BTreeMap::new();
+        dim_sizes.insert(k, 2);
+        let mut vars: BTreeMap<VarId, Tensor> = BTreeMap::new();
+        vars.insert(
+            lo_var,
+            Tensor {
+                dims: vec![k, k],
+                shape: vec![2, 2],
+                data: [1.0, 2.0, 3.0, 4.0].into_iter().map(Scalar::Real).collect(),
+            },
+        );
+        vars.insert(
+            hi_var,
+            Tensor {
+                dims: vec![k, k],
+                shape: vec![2, 2],
+                data: [5.0, 8.0, 9.0, 14.0]
+                    .into_iter()
+                    .map(Scalar::Real)
+                    .collect(),
+            },
+        );
+        let mut env = EffectEnv::new(&m, dim_sizes, vars);
+
+        let expected = [(1.0, 5.0), (2.0, 8.0), (3.0, 9.0), (4.0, 14.0)];
+        for (flat, &exp) in expected.iter().enumerate() {
+            let got = element_bounds(&mut env, &x_decl, flat).expect("element_bounds");
+            assert_eq!(got, exp, "flat={flat} bound mismatch");
+        }
+        assert!(check_support(&mut env, &x_decl, &[2.0, 3.0, 4.0, 5.0]).is_ok());
+        // x[0, 1] = 1.5 violates lo[0, 1] = 2.0 (would falsely pass if lo[0, 0] = 1.0 were used)
+        assert_eq!(
+            check_support(&mut env, &x_decl, &[2.0, 1.5, 4.0, 5.0]),
+            Err(Outcome::OutsideSupport)
+        );
+    }
 }

@@ -11,9 +11,11 @@ use crate::plan::{CompiledPlan, resolve_dim_len_checked};
 use numenomics_core::simd::cholesky_packed_in_place;
 use numenomics_core::special::{log_sigmoid, sigmoid, softplus};
 use numenomics_model::{
-    Atom, BijectorKind, DimId, ExprId, ExprKind, ExprStore, LinOp, Literal, MapOp, VarDecl,
+    Atom, BijectorKind, DimId, ExprId, ExprKind, Literal, MapOp, VarDecl, VarId,
+    expr_uses_plate_index, project_broadcast_flat_index,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::f64::consts::LN_2;
 
 /// Minimum squared Euclidean norm `‖z‖₂²` accepted by the `UnitVector` radial projection
@@ -749,32 +751,59 @@ fn resolve_bound_values(
         );
     }
     let var_shape: Vec<usize> = var.ty.dims.iter().map(|d| dim_sizes[d]).collect();
+    if c_len == 0 {
+        return Ok(BoundValues::PerElem(Vec::new()));
+    }
+
+    // Build a borrow-backed data cache once so evaluating plate-indexed or vectorized bounds
+    // never clones length-N data vectors inside the per-element loop (O(N) total, not O(N^2)).
+    let data_cache = build_bound_data_cache(plan, data, &dim_sizes)?;
 
     let mut out = Vec::with_capacity(c_len);
-    for flat in 0..c_len {
-        let coords = decode_flat_coords(flat, &var_shape);
+    if expr_uses_plate_index(&plan.post_constrained.exprs, expr) {
         let mut plate_indices = BTreeMap::new();
-        for (&dim, &coord) in var.ty.dims.iter().zip(&coords) {
-            plate_indices.entry(dim).or_insert(coord);
+        for flat in 0..c_len {
+            let coords = decode_flat_coords(flat, &var_shape);
+            plate_indices.clear();
+            for (&dim, &coord) in var.ty.dims.iter().zip(&coords) {
+                plate_indices.entry(dim).or_insert(coord);
+            }
+            let tensor =
+                eval_static_data_bound_tensor(plan, &data_cache, &dim_sizes, &plate_indices, expr)?;
+            let val = tensor.project_elem(&var.ty.dims, &coords)?;
+            if !val.is_finite() {
+                return Err(format!(
+                    "non-finite support bound value at element {flat} of `{}`",
+                    var.name
+                ));
+            }
+            out.push(val);
         }
-        let val = eval_static_data_bound_elem(
-            plan,
-            data,
-            &dim_sizes,
-            &var.ty.dims,
-            &coords,
-            &plate_indices,
-            expr,
-        )?;
-        if !val.is_finite() {
-            return Err(format!(
-                "non-finite support bound value at element {flat} of `{}`",
-                var.name
-            ));
+    } else {
+        let tensor =
+            eval_static_data_bound_tensor(plan, &data_cache, &dim_sizes, &BTreeMap::new(), expr)?;
+        if tensor.dims.is_empty() && tensor.data.len() == 1 {
+            let v = tensor.data[0];
+            if !v.is_finite() {
+                return Err(format!("non-finite support bound value for `{}`", var.name));
+            }
+            return Ok(BoundValues::Scalar(v));
         }
-        out.push(val);
+        for flat in 0..c_len {
+            let coords = decode_flat_coords(flat, &var_shape);
+            let val = tensor.project_elem(&var.ty.dims, &coords)?;
+            if !val.is_finite() {
+                return Err(format!(
+                    "non-finite support bound value at element {flat} of `{}`",
+                    var.name
+                ));
+            }
+            out.push(val);
+        }
     }
-    if out.len() == 1 || out.windows(2).all(|w| w[0].to_bits() == w[1].to_bits()) {
+    if out.is_empty() {
+        Ok(BoundValues::PerElem(out))
+    } else if out.len() == 1 || out.windows(2).all(|w| w[0].to_bits() == w[1].to_bits()) {
         Ok(BoundValues::Scalar(out[0]))
     } else {
         Ok(BoundValues::PerElem(out))
@@ -791,83 +820,64 @@ pub(crate) fn decode_flat_coords(mut flat: usize, shape: &[usize]) -> Vec<usize>
     coords
 }
 
-/// Returns `true` if `id` transitively references any `Atom::PlateIndex(_)`.
-pub(crate) fn expr_uses_plate_index(exprs: &ExprStore, id: ExprId) -> bool {
-    fn walk(exprs: &ExprStore, id: ExprId, seen: &mut BTreeSet<ExprId>) -> bool {
-        if !seen.insert(id) {
-            return false;
-        }
-        let Some(node) = exprs.get(id) else {
-            return false;
+struct CachedDataVar<'a> {
+    dims: Vec<DimId>,
+    shape: Vec<usize>,
+    data: Cow<'a, [f64]>,
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn build_bound_data_cache<'a>(
+    plan: &CompiledPlan,
+    data: &'a BoundData,
+    dim_sizes: &BTreeMap<DimId, usize>,
+) -> Result<BTreeMap<VarId, CachedDataVar<'a>>, String> {
+    let mut cache = BTreeMap::new();
+    for dv in &plan.post_constrained.data_vars {
+        let shape: Vec<usize> = dv.ty.dims.iter().map(|d| dim_sizes[d]).collect();
+        let expected: usize = shape
+            .iter()
+            .product::<usize>()
+            .max(usize::from(shape.is_empty()));
+        let raw: Cow<'a, [f64]> = if let Some(v) = data.reals.get(&dv.name) {
+            Cow::Borrowed(v.as_slice())
+        } else if let Some(v) = data.ints.get(&dv.name) {
+            Cow::Owned(v.iter().map(|&x| x as f64).collect())
+        } else {
+            continue;
         };
-        match &node.kind {
-            ExprKind::Atom {
-                atom: Atom::PlateIndex(_),
-                ..
-            } => true,
-            ExprKind::Atom { .. } => false,
-            ExprKind::Map { args, .. } | ExprKind::Call { args, .. } => {
-                args.iter().any(|&a| walk(exprs, a, seen))
-            }
-            ExprKind::Reduce { arg, .. } => walk(exprs, *arg, seen),
-            ExprKind::Gather { source, index, .. } => {
-                walk(exprs, *source, seen) || walk(exprs, *index, seen)
-            }
-            ExprKind::Contract { inputs, .. } => inputs.iter().any(|&(e, _)| walk(exprs, e, seen)),
-            ExprKind::Scan { init, body, .. } => {
-                walk(exprs, *init, seen) || walk(exprs, *body, seen)
-            }
-            ExprKind::LinOp(op) => linop_uses_plate_index(exprs, op, seen),
+        if raw.len() != expected {
+            return Err(format!(
+                "data bound `{}` len {} != expected {expected}",
+                dv.name,
+                raw.len()
+            ));
         }
+        cache.insert(
+            dv.id,
+            CachedDataVar {
+                dims: dv.ty.dims.clone(),
+                shape,
+                data: raw,
+            },
+        );
     }
-    fn linop_uses_plate_index(exprs: &ExprStore, op: &LinOp, seen: &mut BTreeSet<ExprId>) -> bool {
-        match op {
-            LinOp::Diag { diag, .. } => walk(exprs, *diag, seen),
-            LinOp::Dense { matrix, .. } => walk(exprs, *matrix, seen),
-            LinOp::Sparse { values, .. } => walk(exprs, *values, seen),
-            LinOp::LowRank { factor, diag, .. } => {
-                walk(exprs, *factor, seen) || walk(exprs, *diag, seen)
-            }
-            LinOp::Kron(a, b) => {
-                linop_uses_plate_index(exprs, a, seen) || linop_uses_plate_index(exprs, b, seen)
-            }
-            LinOp::BlockDiag { block, .. } => linop_uses_plate_index(exprs, block, seen),
-            LinOp::Kernel { inputs, params, .. } => {
-                walk(exprs, *inputs, seen) || params.iter().any(|&e| walk(exprs, e, seen))
-            }
-            LinOp::StateSpace {
-                transition,
-                process_cov,
-                ..
-            } => walk(exprs, *transition, seen) || walk(exprs, *process_cov, seen),
-            LinOp::Sum(ops) => ops.iter().any(|o| linop_uses_plate_index(exprs, o, seen)),
-            LinOp::Scale { scalar, op } => {
-                walk(exprs, *scalar, seen) || linop_uses_plate_index(exprs, op, seen)
-            }
-            LinOp::Congruence { design, inner } => {
-                walk(exprs, *design, seen)
-                    || inner
-                        .as_deref()
-                        .is_some_and(|m| linop_uses_plate_index(exprs, m, seen))
-            }
-        }
-    }
-    walk(exprs, id, &mut BTreeSet::new())
+    Ok(cache)
 }
 
 #[derive(Clone)]
-struct DataTensor {
+struct DataTensor<'a> {
     dims: Vec<DimId>,
     shape: Vec<usize>,
-    data: Vec<f64>,
+    data: Cow<'a, [f64]>,
 }
 
-impl DataTensor {
+impl DataTensor<'_> {
     fn scalar(v: f64) -> Self {
         Self {
             dims: Vec::new(),
             shape: Vec::new(),
-            data: vec![v],
+            data: Cow::Owned(vec![v]),
         }
     }
 
@@ -875,16 +885,7 @@ impl DataTensor {
         if self.dims.is_empty() && self.data.len() == 1 {
             return Ok(self.data[0]);
         }
-        let mut flat = 0usize;
-        for (&d, &sz) in self.dims.iter().zip(&self.shape) {
-            let coord = var_dims
-                .iter()
-                .zip(var_coords)
-                .find(|&(&vd, _)| vd == d)
-                .map(|(_, &c)| c)
-                .ok_or_else(|| format!("support bound dim {d:?} not present in variable dims"))?;
-            flat = flat * sz + coord;
-        }
+        let flat = project_broadcast_flat_index(&self.dims, &self.shape, var_dims, var_coords)?;
         self.data
             .get(flat)
             .copied()
@@ -893,13 +894,13 @@ impl DataTensor {
 }
 
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
-fn eval_static_data_bound_tensor(
+fn eval_static_data_bound_tensor<'a>(
     plan: &CompiledPlan,
-    data: &BoundData,
+    data_cache: &'a BTreeMap<VarId, CachedDataVar<'a>>,
     dim_sizes: &BTreeMap<DimId, usize>,
     plate_indices: &BTreeMap<DimId, usize>,
     expr: ExprId,
-) -> Result<DataTensor, String> {
+) -> Result<DataTensor<'a>, String> {
     let node = plan
         .post_constrained
         .exprs
@@ -917,35 +918,21 @@ fn eval_static_data_bound_tensor(
                 Ok(DataTensor::scalar(idx as f64))
             }
             Atom::Ref(vid) => {
-                let dv = plan
-                    .post_constrained
-                    .data_vars
-                    .iter()
-                    .find(|v| v.id == *vid)
-                    .ok_or_else(|| format!("parameter-dependent bound references {vid:?}"))?;
-                let shape: Vec<usize> = dv.ty.dims.iter().map(|d| dim_sizes[d]).collect();
-                let expected: usize = shape
-                    .iter()
-                    .product::<usize>()
-                    .max(usize::from(shape.is_empty()));
-                let raw: Vec<f64> = if let Some(v) = data.reals.get(&dv.name) {
-                    v.clone()
-                } else if let Some(v) = data.ints.get(&dv.name) {
-                    v.iter().map(|&x| x as f64).collect()
-                } else {
-                    return Err(format!("missing data variable `{}` in bound", dv.name));
+                let Some(entry) = data_cache.get(vid) else {
+                    if let Some(dv) = plan
+                        .post_constrained
+                        .data_vars
+                        .iter()
+                        .find(|v| v.id == *vid)
+                    {
+                        return Err(format!("missing data variable `{}` in bound", dv.name));
+                    }
+                    return Err(format!("parameter-dependent bound references {vid:?}"));
                 };
-                if raw.len() != expected {
-                    return Err(format!(
-                        "data bound `{}` len {} != expected {expected}",
-                        dv.name,
-                        raw.len()
-                    ));
-                }
                 Ok(DataTensor {
-                    dims: dv.ty.dims.clone(),
-                    shape,
-                    data: raw,
+                    dims: entry.dims.clone(),
+                    shape: entry.shape.clone(),
+                    data: Cow::Borrowed(entry.data.as_ref()),
                 })
             }
             _ => Err(format!("unsupported atom {atom:?} in static support bound")),
@@ -956,9 +943,10 @@ fn eval_static_data_bound_tensor(
             axis,
             index,
         } => {
-            let src = eval_static_data_bound_tensor(plan, data, dim_sizes, plate_indices, *source)?;
+            let src =
+                eval_static_data_bound_tensor(plan, data_cache, dim_sizes, plate_indices, *source)?;
             let idx_t =
-                eval_static_data_bound_tensor(plan, data, dim_sizes, plate_indices, *index)?;
+                eval_static_data_bound_tensor(plan, data_cache, dim_sizes, plate_indices, *index)?;
             if !idx_t.dims.is_empty() || idx_t.data.len() != 1 {
                 return Err("non-scalar gather index in static support bound".into());
             }
@@ -995,7 +983,7 @@ fn eval_static_data_bound_tensor(
             Ok(DataTensor {
                 dims: out_dims,
                 shape: out_shape,
-                data: out_data,
+                data: Cow::Owned(out_data),
             })
         }
         ExprKind::Map { op, args } => {
@@ -1003,7 +991,7 @@ fn eval_static_data_bound_tensor(
             for &a in args {
                 arg_tensors.push(eval_static_data_bound_tensor(
                     plan,
-                    data,
+                    data_cache,
                     dim_sizes,
                     plate_indices,
                     a,
@@ -1042,26 +1030,13 @@ fn eval_static_data_bound_tensor(
             Ok(DataTensor {
                 dims: out_dims,
                 shape: out_shape,
-                data: out_data,
+                data: Cow::Owned(out_data),
             })
         }
         other => Err(format!(
             "unsupported expr {other:?} in static support bound"
         )),
     }
-}
-
-fn eval_static_data_bound_elem(
-    plan: &CompiledPlan,
-    data: &BoundData,
-    dim_sizes: &BTreeMap<DimId, usize>,
-    var_dims: &[DimId],
-    var_coords: &[usize],
-    plate_indices: &BTreeMap<DimId, usize>,
-    expr: ExprId,
-) -> Result<f64, String> {
-    let t = eval_static_data_bound_tensor(plan, data, dim_sizes, plate_indices, expr)?;
-    t.project_elem(var_dims, var_coords)
 }
 
 // ============================================================================
@@ -1123,16 +1098,22 @@ fn positive_ordered_forward(dim: usize, u: &[f64], x_out: &mut [f64]) -> Result<
     if dim == 0 {
         return Ok(0.0);
     }
-    let mut acc = 0.0;
+    let mut prev = 0.0_f64;
     let mut log_jac = 0.0;
     for idx in 0..dim {
         let step = u[idx].exp();
-        acc += step;
+        let acc = prev + step;
+        if !acc.is_finite() || acc <= prev {
+            return Err(format!(
+                "PositiveOrdered forward produced non-increasing or non-finite value at index {idx}"
+            ));
+        }
         x_out[idx] = acc;
+        prev = acc;
         log_jac += u[idx];
     }
-    if x_out.iter().take(dim).any(|v| !v.is_finite()) || !log_jac.is_finite() {
-        return Err("PositiveOrdered forward overflowed".into());
+    if !log_jac.is_finite() {
+        return Err("PositiveOrdered forward produced non-finite log_jac".into());
     }
     Ok(log_jac)
 }
@@ -1530,6 +1511,11 @@ fn spd_chol_forward(
             u_idx += 1;
             if i == j {
                 let d = z.exp();
+                if !(d > 0.0 && d.is_finite()) {
+                    return Err(format!(
+                        "SpdChol forward produced non-positive or non-finite diagonal {d} at ({i}, {i})"
+                    ));
+                }
                 mat_out[i * cols + j] = d;
                 log_jac += z;
             } else {
@@ -1641,7 +1627,13 @@ fn spd_forward(dim: usize, u: &[f64], mat_out: &mut [f64]) -> Result<f64, String
         for j in 0..=i {
             let z = u[u_idx];
             if i == j {
-                l_packed[u_idx] = z.exp();
+                let d = z.exp();
+                if !(d > 0.0 && d.is_finite()) {
+                    return Err(format!(
+                        "Spd forward produced non-positive or non-finite Cholesky diagonal {d} at ({i}, {i})"
+                    ));
+                }
+                l_packed[u_idx] = d;
                 log_jac += ((dim - i + 1) as f64) * z;
             } else {
                 l_packed[u_idx] = z;
@@ -1651,21 +1643,59 @@ fn spd_forward(dim: usize, u: &[f64], mat_out: &mut [f64]) -> Result<f64, String
     }
 
     // Σ[i, j] = Σ[j, i] = ∑_{k=0}^{j} L[i, k] * L[j, k] for j <= i.
+    let mut stack_sigma = [0.0_f64; 136];
+    let mut heap_sigma = Vec::new();
+    let sigma_packed: &mut [f64] = if packed_len <= stack_sigma.len() {
+        &mut stack_sigma[..packed_len]
+    } else {
+        heap_sigma.resize(packed_len, 0.0);
+        &mut heap_sigma
+    };
+    let mut p_idx = 0usize;
     for i in 0..dim {
         let row_i = i * (i + 1) / 2;
         for j in 0..=i {
-            let row_j = j * (j + 1) / 2;
-            let mut sum = 0.0;
-            for k in 0..=j {
-                sum += l_packed[row_i + k] * l_packed[row_j + k];
-            }
+            let sum = if i == j {
+                let mut off_sq = 0.0;
+                for k in 0..i {
+                    let v = l_packed[row_i + k];
+                    off_sq += v * v;
+                }
+                let diag = l_packed[row_i + i];
+                let total = off_sq + diag * diag;
+                if !total.is_finite() || total <= 0.0 || total - off_sq <= 0.0 {
+                    return Err(format!(
+                        "Spd forward diagonal underflowed or absorbed at ({i}, {i})"
+                    ));
+                }
+                total
+            } else {
+                let row_j = j * (j + 1) / 2;
+                let mut dot = 0.0;
+                for k in 0..=j {
+                    dot += l_packed[row_i + k] * l_packed[row_j + k];
+                }
+                if !dot.is_finite() {
+                    return Err(format!(
+                        "Spd forward produced non-finite entry {dot} at ({i}, {j})"
+                    ));
+                }
+                dot
+            };
             mat_out[i * dim + j] = sum;
             mat_out[j * dim + i] = sum;
+            sigma_packed[p_idx] = sum;
+            p_idx += 1;
         }
     }
 
-    if mat_out.iter().any(|v| !v.is_finite()) || !log_jac.is_finite() {
-        return Err("Spd forward produced non-finite value".into());
+    // Reject numerically singular / rank-deficient Σ (e.g. diagonal underflow or FP absorption).
+    cholesky_packed_in_place(sigma_packed, dim).map_err(|(row, pivot)| {
+        format!("Spd forward produced non-positive-definite matrix at row {row} (pivot={pivot})")
+    })?;
+
+    if !log_jac.is_finite() {
+        return Err("Spd forward produced non-finite log_jac".into());
     }
     Ok(log_jac)
 }
@@ -1962,6 +1992,49 @@ mod tests {
             3,
             &[-0.8, 0.3, 1.4],
             "VecIntervalLogit",
+        );
+    }
+
+    #[test]
+    fn numeric_underflow_and_absorption_guards_reject_invalid_outputs() {
+        // PositiveOrdered: FP absorption `[0.0, -40.0] -> [1.0, 1.0]` and underflow `[-1000.0] -> [0.0]`
+        let po2 = VarBijector::PositiveOrdered { rows: 1, dim: 2 };
+        let mut x2 = [0.0; 2];
+        assert!(
+            po2.forward(&[0.0, -40.0], &mut x2).is_err(),
+            "PositiveOrdered must reject FP absorption q=[0.0, -40.0], got x={x2:?}"
+        );
+        let po1 = VarBijector::PositiveOrdered { rows: 1, dim: 1 };
+        let mut x1 = [0.0; 1];
+        assert!(
+            po1.forward(&[-1000.0], &mut x1).is_err(),
+            "PositiveOrdered must reject underflow q=[-1000.0], got x={x1:?}"
+        );
+
+        // SpdChol: diagonal underflow `q = [-1000.0] -> L_00 = 0.0`
+        let sc1 = VarBijector::SpdChol {
+            count: 1,
+            rows: 1,
+            cols: 1,
+        };
+        assert!(
+            sc1.forward(&[-1000.0], &mut x1).is_err(),
+            "SpdChol must reject diagonal underflow q=[-1000.0]"
+        );
+
+        // Spd: diagonal square underflow `q = [-400.0]` (`exp(-400) > 0`, `exp(-400)^2 == 0.0`)
+        let spd1 = VarBijector::Spd { count: 1, dim: 1 };
+        assert!(
+            spd1.forward(&[-400.0], &mut x1).is_err(),
+            "Spd must reject Sigma_00 underflow q=[-400.0]"
+        );
+
+        // Spd 2x2: FP absorption of L_11^2 into L_10^2 (`q = [20.0, 20.0, -40.0]`)
+        let spd2 = VarBijector::Spd { count: 1, dim: 2 };
+        let mut x4 = [0.0; 4];
+        assert!(
+            spd2.forward(&[20.0, 20.0, -40.0], &mut x4).is_err(),
+            "Spd 2x2 must reject singular matrix from FP absorption"
         );
     }
 }

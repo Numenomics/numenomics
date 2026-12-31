@@ -19,8 +19,8 @@ use numenomics_model::{
     Atom, DensityKernel, DimId, DistFamily, DistModifier, Dtype, Evaluator, ExprId, ExprKind,
     FactorKind, FaultKind, GpKernel, Layout, LinOp, Literal, MATRIX_INVERSE_KERNEL, MapOp, Model,
     Outcome, PotentialRole, QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, SCATTER_KERNEL, ScanOutput, Size,
-    SourceSpan, Support, VEC_LIKE_KERNEL, VarId, VarKind, VarLayout, infer_expr_dims,
-    is_ode_kernel, parse_user_ode_kernel,
+    SourceSpan, Support, VEC_LIKE_KERNEL, VarId, VarKind, VarLayout, expr_uses_plate_index,
+    infer_expr_dims, is_ode_kernel, parse_user_ode_kernel, project_broadcast_flat_index,
 };
 use std::collections::BTreeMap;
 
@@ -716,6 +716,9 @@ impl<'a> EvalContext<'a> {
                 }
                 Support::Ordered(dim) => {
                     let k = self.dim_sizes[&dim];
+                    if k == 0 {
+                        return Err(Outcome::OutsideSupport);
+                    }
                     let vals = tensor.to_f64_vec(var.span)?;
                     for chunk in vals.chunks_exact(k) {
                         for w in chunk.windows(2) {
@@ -727,6 +730,9 @@ impl<'a> EvalContext<'a> {
                 }
                 Support::PositiveOrdered(dim) => {
                     let k = self.dim_sizes[&dim];
+                    if k == 0 {
+                        return Err(Outcome::OutsideSupport);
+                    }
                     let vals = tensor.to_f64_vec(var.span)?;
                     for chunk in vals.chunks_exact(k) {
                         if chunk.first().is_some_and(|&v| v <= 0.0) {
@@ -741,6 +747,9 @@ impl<'a> EvalContext<'a> {
                 }
                 Support::Simplex(dim) => {
                     let k = self.dim_sizes[&dim];
+                    if k == 0 {
+                        return Err(Outcome::OutsideSupport);
+                    }
                     let vals = tensor.to_f64_vec(var.span)?;
                     for chunk in vals.chunks_exact(k) {
                         if chunk.iter().any(|&v| v <= 0.0) {
@@ -754,6 +763,9 @@ impl<'a> EvalContext<'a> {
                 }
                 Support::ZeroSum(dim) => {
                     let k = self.dim_sizes[&dim];
+                    if k == 0 {
+                        return Err(Outcome::OutsideSupport);
+                    }
                     let vals = tensor.to_f64_vec(var.span)?;
                     for chunk in vals.chunks_exact(k) {
                         let sum: f64 = chunk.iter().sum();
@@ -764,6 +776,9 @@ impl<'a> EvalContext<'a> {
                 }
                 Support::UnitVector(dim) => {
                     let k = self.dim_sizes[&dim];
+                    if k == 0 {
+                        return Err(Outcome::OutsideSupport);
+                    }
                     let vals = tensor.to_f64_vec(var.span)?;
                     for chunk in vals.chunks_exact(k) {
                         let norm_sq: f64 = chunk.iter().map(|v| v * v).sum();
@@ -774,6 +789,9 @@ impl<'a> EvalContext<'a> {
                 }
                 Support::Spd(dim) => {
                     let k = self.dim_sizes[&dim];
+                    if k == 0 {
+                        return Err(Outcome::OutsideSupport);
+                    }
                     let vals = tensor.to_f64_vec(var.span)?;
                     for chunk in vals.chunks_exact(k * k) {
                         if cholesky_lower(k, chunk).is_none() {
@@ -783,6 +801,9 @@ impl<'a> EvalContext<'a> {
                 }
                 Support::CholCorr(dim) => {
                     let k = self.dim_sizes[&dim];
+                    if k == 0 {
+                        return Err(Outcome::OutsideSupport);
+                    }
                     let vals = tensor.to_f64_vec(var.span)?;
                     for chunk in vals.chunks_exact(k * k) {
                         for i in 0..k {
@@ -795,7 +816,7 @@ impl<'a> EvalContext<'a> {
                 Support::CholCov(rows_dim, cols_dim) => {
                     let m = self.dim_sizes[&rows_dim];
                     let n = self.dim_sizes[&cols_dim];
-                    if n > m {
+                    if m == 0 || n == 0 || n > m {
                         return Err(Outcome::OutsideSupport);
                     }
                     let vals = tensor.to_f64_vec(var.span)?;
@@ -837,7 +858,39 @@ impl<'a> EvalContext<'a> {
         span: SourceSpan,
     ) -> Result<Vec<f64>, Outcome> {
         let total = var_tensor.data.len();
+        if total == 0 {
+            return Ok(Vec::new());
+        }
         let strides = compute_strides(&var_tensor.shape);
+        let project = |bound_t: &Tensor, coords: &[usize]| -> Result<f64, Outcome> {
+            if bound_t.dims.is_empty() && bound_t.data.len() == 1 {
+                return bound_t.data[0].as_f64(span);
+            }
+            let idx = project_broadcast_flat_index(
+                &bound_t.dims,
+                &bound_t.shape,
+                &var_tensor.dims,
+                coords,
+            )
+            .map_err(|message| Outcome::Fault {
+                site: span,
+                kind: FaultKind::DimensionMismatch,
+                message,
+            })?;
+            bound_t.data[idx].as_f64(span)
+        };
+        if !expr_uses_plate_index(&self.model.exprs, bound_id) {
+            let bound_t = self.eval_expr(bound_id)?;
+            if bound_t.dims.is_empty() && bound_t.data.len() == 1 {
+                return Ok(vec![bound_t.data[0].as_f64(span)?; total]);
+            }
+            let mut out = Vec::with_capacity(total);
+            for flat in 0..total {
+                let coords = unflatten(flat, &strides, &var_tensor.shape);
+                out.push(project(&bound_t, &coords)?);
+            }
+            return Ok(out);
+        }
         let saved_plates = std::mem::take(&mut self.plate_indices);
         let mut out = Vec::with_capacity(total);
         let result = (|| -> Result<(), Outcome> {
@@ -848,27 +901,7 @@ impl<'a> EvalContext<'a> {
                     self.plate_indices.entry(dim).or_insert(coord);
                 }
                 let bound_t = self.eval_expr(bound_id)?;
-                let val = if bound_t.dims.is_empty() && bound_t.data.len() == 1 {
-                    bound_t.data[0].as_f64(span)?
-                } else {
-                    let mut idx = 0usize;
-                    for (&d, &sz) in bound_t.dims.iter().zip(&bound_t.shape) {
-                        let c = var_tensor
-                            .dims
-                            .iter()
-                            .zip(&coords)
-                            .find(|&(&vd, _)| vd == d)
-                            .map(|(_, &c)| c)
-                            .ok_or_else(|| Outcome::Fault {
-                                site: span,
-                                kind: FaultKind::DimensionMismatch,
-                                message: format!("support bound dim {d:?} missing from variable"),
-                            })?;
-                        idx = idx * sz + c;
-                    }
-                    bound_t.data[idx].as_f64(span)?
-                };
-                out.push(val);
+                out.push(project(&bound_t, &coords)?);
             }
             Ok(())
         })();
@@ -1661,6 +1694,22 @@ impl<'a> EvalContext<'a> {
                 axis,
                 index,
             } => {
+                // Zero-clone fast path when gathering directly from a variable with no active slice.
+                if self.slice_coords.is_empty()
+                    && let Some(ExprKind::Atom {
+                        atom: Atom::Ref(vid),
+                        ..
+                    }) = self.model.exprs.get(source).map(|n| &n.kind)
+                {
+                    let vid = *vid;
+                    let idx = self.eval_expr_inner(index, custom_kernel)?;
+                    let src = self.vars.get(&vid).ok_or_else(|| Outcome::Fault {
+                        site,
+                        kind: FaultKind::MissingBinding,
+                        message: format!("unbound variable {vid:?}"),
+                    })?;
+                    return src.gather(dim, axis, &idx, site);
+                }
                 let saved = self.slice_coords.remove(&dim);
                 let src_res = self.eval_expr_inner(source, custom_kernel.as_deref_mut());
                 if let Some(c) = saved {

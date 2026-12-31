@@ -800,3 +800,318 @@ model dep_vec_bounds[K]() {
     let q_dep = [-0.5, 0.2, 0.7, 0.1, -0.3, 0.5, -0.4, 0.6, -0.2];
     verify_grad_fd(&post_dep, &q_dep, "ParamDependentVectorBounds[3]");
 }
+
+// ============================================================================
+// 6. Astra R1 Regressions (repeated dims, underflow/absorption, zero dims, O(N))
+// ============================================================================
+
+#[test]
+fn repeated_dim_square_matrix_bounds_select_all_entries_and_route_gradients() {
+    // Data-bound asymmetric square matrix `x: lower(lo)[K, K]` and `y: interval(lo, hi)[K, K]`
+    let src = r"
+model repeated_dim_data[K](lo: real[K, K], hi: real[K, K]) {
+    x: lower(lo)[K, K] ~ flat()
+    y: interval(lo, hi)[K, K] ~ flat()
+    potential(x) += -0.125 * sum(x * x)
+    potential(y) += -0.125 * sum(y * y)
+}
+";
+    let lo = vec![1.0, 2.0, 3.0, 4.0];
+    let hi = vec![5.0, 8.0, 9.0, 14.0];
+    let bound = BoundData::new()
+        .with_dim("K", 2)
+        .with_reals("lo", lo.clone())
+        .with_reals("hi", hi.clone());
+    let (model, post) = compile_and_bind(src, &bound);
+
+    // At q = 0: x_ij = lo_ij + exp(0) = lo_ij + 1 -> [[2, 3], [4, 5]] (NOT [[2, 2], [5, 5]]!)
+    //           y_ij = 0.5 * (lo_ij + hi_ij) -> [[3, 5], [6, 9]]
+    let q_zero = [0.0; 8];
+    let (x, log_jac) = post.forward_transform(&q_zero).expect("repeated dim fwd");
+    let expected_x = [2.0, 3.0, 4.0, 5.0, 3.0, 5.0, 6.0, 9.0];
+    for (i, (&got, &exp)) in x.iter().zip(&expected_x).enumerate() {
+        assert_close(got, exp, 1e-13, &format!("repeated_dim_data x[{i}]"));
+    }
+    let q_rt = post.inverse_transform(&x).expect("repeated dim inv");
+    for (i, &v) in q_rt.iter().enumerate() {
+        assert_close(v, 0.0, 1e-13, &format!("repeated_dim_data inv[{i}]"));
+    }
+
+    // Verify RefInterpreter parity with an asymmetric value that passes true bounds [[1,2],[3,4]]
+    // (`x = [1.5, 2.5, 3.5, 4.5]`) and would FAIL if diagonal bounds [[1,1],[4,4]] were used!
+    let ref_val = RefInterpreter::new(&model)
+        .eval_log_density(
+            &DataEnv::new()
+                .with_dim("K", 2)
+                .with_reals("lo", lo.clone())
+                .with_reals("hi", hi.clone()),
+            &ParamEnv::new()
+                .with_reals("x", x[0..4].to_vec())
+                .with_reals("y", x[4..8].to_vec()),
+        )
+        .as_finite()
+        .expect("finite ref logp for repeated [K, K] bounds");
+    let post_lp = eval_finite(&post, &q_zero, "repeated_dim_data");
+    assert_close(
+        post_lp,
+        ref_val + log_jac,
+        1e-11,
+        "repeated_dim_data ref parity",
+    );
+
+    // Explicitly verify RefInterpreter rejects x[0,1] = 1.5 <= lo[0,1] = 2.0 (would be accepted if lo[0,0]=1.0 were used!)
+    let bad_offdiag = RefInterpreter::new(&model).eval_log_density(
+        &DataEnv::new()
+            .with_dim("K", 2)
+            .with_reals("lo", lo)
+            .with_reals("hi", hi),
+        &ParamEnv::new()
+            .with_reals("x", vec![1.5, 1.5, 4.5, 4.5])
+            .with_reals("y", vec![3.0, 5.0, 6.0, 9.0]),
+    );
+    assert!(
+        bad_offdiag.as_finite().is_none(),
+        "RefInterpreter must reject x[0,1]=1.5 <= lo[0,1]=2.0"
+    );
+
+    // Parameter-dependent asymmetric square matrix bounds:
+    // `lo: real[K, K]` and `x: lower(lo)[K, K]` — verify constrained entries AND exact AD
+    // gradients for off-diagonal `lo[0,1]` and `lo[1,0]`!
+    let dep_src = r"
+model repeated_dim_param[K](target: real[K, K]) {
+    lo: real[K, K] ~ flat()
+    x: lower(lo)[K, K] ~ flat()
+    potential(lo) += -0.125 * sum(lo * lo)
+    potential(x) += -0.5 * sum((x - target) * (x - target))
+}
+";
+    let bound_dep = BoundData::new()
+        .with_dim("K", 2)
+        .with_reals("target", vec![1.0, 5.0, -3.0, 2.0]);
+    let (_, post_dep) = compile_and_bind(dep_src, &bound_dep);
+    // q = [lo00, lo01, lo10, lo11, u00, u01, u10, u11]
+    let q_dep = [1.0, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0];
+    let (x_dep, _) = post_dep.forward_transform(&q_dep).expect("dep [K,K] fwd");
+    assert_close(x_dep[4], 2.0, 1e-13, "dep x[0,0]");
+    assert_close(x_dep[5], 3.0, 1e-13, "dep x[0,1]");
+    assert_close(x_dep[6], 4.0, 1e-13, "dep x[1,0]");
+    assert_close(x_dep[7], 5.0, 1e-13, "dep x[1,1]");
+    verify_grad_fd(&post_dep, &q_dep, "ParamDependentRepeatedDim[K, K]");
+    // Also exercise ModelGraph lowering on repeated-dim param-dependent bounds
+    let mg = post_dep
+        .build_model_graph(&bound_dep, "repeated_dim_param")
+        .expect("model_graph for [K, K] dep");
+    assert_eq!(mg.dim, 8);
+}
+
+#[test]
+fn compiled_positive_ordered_spd_chol_and_spd_reject_underflow_and_absorption() {
+    // 1. PositiveOrdered: q = [0.0, -40.0] (FP absorption) and q = [-1000.0] (underflow)
+    let po_src = r"
+model po_guard[K]() {
+    x: positive_ordered[K] ~ normal(0.0, 2.0)
+}
+";
+    let (po_m2, po2) = compile_and_bind(po_src, &BoundData::new().with_dim("K", 2));
+    assert!(po2.forward_transform(&[0.0, -40.0]).is_err());
+    let mut eval_po2 = po2.evaluator();
+    let mut g2 = [0.0; 2];
+    assert!(
+        eval_po2
+            .value_grad(&[0.0, -40.0], &mut g2)
+            .as_finite()
+            .is_none(),
+        "PositiveOrdered value_grad must reject FP absorption [0.0, -40.0]"
+    );
+    assert!(
+        RefInterpreter::new(&po_m2)
+            .eval_log_density(
+                &DataEnv::new().with_dim("K", 2),
+                &ParamEnv::new().with_reals("x", vec![1.0, 1.0]),
+            )
+            .as_finite()
+            .is_none()
+    );
+
+    let (_, po1) = compile_and_bind(po_src, &BoundData::new().with_dim("K", 1));
+    assert!(po1.forward_transform(&[-1000.0]).is_err());
+    let mut eval_po1 = po1.evaluator();
+    let mut g1 = [0.0; 1];
+    assert!(
+        eval_po1
+            .value_grad(&[-1000.0], &mut g1)
+            .as_finite()
+            .is_none(),
+        "PositiveOrdered value_grad must reject underflow [-1000.0]"
+    );
+
+    // 2. SpdChol: q = [-1000.0] underflows L_00 to 0.0
+    let sc_src = r"
+model sc_guard[D]() {
+    L: chol_cov[D, D] ~ flat()
+    potential(L) += -0.125 * sum(L * L)
+}
+";
+    let (_, sc1) = compile_and_bind(sc_src, &BoundData::new().with_dim("D", 1));
+    assert!(sc1.forward_transform(&[-1000.0]).is_err());
+    let mut eval_sc1 = sc1.evaluator();
+    assert!(
+        eval_sc1
+            .value_grad(&[-1000.0], &mut g1)
+            .as_finite()
+            .is_none(),
+        "SpdChol value_grad must reject diagonal underflow [-1000.0]"
+    );
+
+    // 3. Spd: q = [-400.0] underflows Sigma_00 = exp(-400)^2 to 0.0, and
+    //    D = 2 q = [20.0, 20.0, -40.0] absorbs L_11^2 into L_10^2
+    let spd_src = r"
+model spd_guard[D]() {
+    S: spd[D] ~ flat()
+    potential(S) += -0.1 * sum(S * S)
+}
+";
+    let (_, spd1) = compile_and_bind(spd_src, &BoundData::new().with_dim("D", 1));
+    assert!(spd1.forward_transform(&[-400.0]).is_err());
+    let mut eval_spd1 = spd1.evaluator();
+    assert!(
+        eval_spd1
+            .value_grad(&[-400.0], &mut g1)
+            .as_finite()
+            .is_none(),
+        "Spd value_grad must reject Sigma_00 underflow [-400.0]"
+    );
+
+    let (_, spd2) = compile_and_bind(spd_src, &BoundData::new().with_dim("D", 2));
+    let q_absorb = [20.0, 20.0, -40.0];
+    assert!(spd2.forward_transform(&q_absorb).is_err());
+    let mut eval_spd2 = spd2.evaluator();
+    let mut g3 = [0.0; 3];
+    assert!(
+        eval_spd2
+            .value_grad(&q_absorb, &mut g3)
+            .as_finite()
+            .is_none(),
+        "Spd 2x2 value_grad must reject FP absorption [20.0, 20.0, -40.0]"
+    );
+}
+
+#[test]
+fn zero_sized_dims_and_empty_bound_tensors_never_panic() {
+    // 1. RefInterpreter must reject K = 0 structured supports cleanly without panicking in chunks_exact(0)
+    let cases: &[(&str, &str)] = &[
+        (
+            "ordered",
+            "model m[K]() { x: ordered[K] ~ normal(0.0, 1.0) }",
+        ),
+        (
+            "positive_ordered",
+            "model m[K]() { x: positive_ordered[K] ~ normal(0.0, 1.0) }",
+        ),
+        (
+            "simplex",
+            "model m[K]() { x: simplex[K] ~ flat()\n potential(x) += 0.0 }",
+        ),
+        (
+            "zero_sum",
+            "model m[K]() { x: zero_sum[K] ~ normal(0.0, 1.0) }",
+        ),
+        (
+            "unit_vector",
+            "model m[K]() { x: unit_vector[K] ~ normal(0.0, 1.0) }",
+        ),
+        (
+            "spd",
+            "model m[K]() { x: spd[K] ~ flat()\n potential(x) += 0.0 }",
+        ),
+        (
+            "chol_corr",
+            "model m[K]() { x: chol_corr[K] ~ lkj_corr_chol(2.0) }",
+        ),
+        (
+            "chol_cov",
+            "model m[K]() { x: chol_cov[K, K] ~ flat()\n potential(x) += 0.0 }",
+        ),
+    ];
+    for &(label, src) in cases {
+        let model = compile_source(src, &ModuleRegistry::new(), None)
+            .unwrap_or_else(|e| panic!("parse {label}: {e}"));
+        let outcome = RefInterpreter::new(&model).eval_log_density(
+            &DataEnv::new().with_dim("K", 0),
+            &ParamEnv::new().with_reals("x", Vec::new()),
+        );
+        assert_eq!(
+            outcome,
+            numenomics_model::Outcome::OutsideSupport,
+            "RefInterpreter must return OutsideSupport for K=0 {label}, got {outcome:?}"
+        );
+    }
+
+    // 2. Empty vector-bounded parameter (`K = 0`) must not panic in resolve_bound_values
+    let empty_bound_src = r"
+model empty_bounds[K](lo: real[K]) {
+    x: lower(lo)[K] ~ normal(0.0, 1.0)
+}
+";
+    let model =
+        compile_source(empty_bound_src, &ModuleRegistry::new(), None).expect("parse empty_bounds");
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile empty_bounds");
+    let bound = BoundData::new().with_dim("K", 0).with_reals("lo", vec![]);
+    let post = ReducedPosterior::bind(plan, &bound).expect("bind K=0 empty_bounds without panic");
+    let (x, lj) = post.forward_transform(&[]).expect("fwd K=0");
+    assert_eq!(x, [] as [f64; 0]);
+    assert_close(lj, 0.0, 1e-15, "empty log_jac");
+
+    let ref_empty = RefInterpreter::new(&model).eval_log_density(
+        &DataEnv::new().with_dim("K", 0).with_reals("lo", vec![]),
+        &ParamEnv::new().with_reals("x", vec![]),
+    );
+    assert!(
+        ref_empty.as_finite().is_some(),
+        "RefInterpreter empty_bounds finite"
+    );
+}
+
+#[test]
+fn large_n_static_data_bounds_resolve_in_linear_time() {
+    // Regression test ensuring both vectorized `lower(lo)[N]` and plate-indexed
+    // `interval(lo[n], hi[n])` avoid O(N^2) cloning at N = 2000.
+    let src = r"
+model large_bounds[N](lo: real[N], hi: real[N]) {
+    x: lower(lo)[N] ~ normal(0.0, 2.0)
+    plate n in N {
+        y[n]: interval(lo[n], hi[n]) ~ normal(0.0, 2.0)
+    }
+}
+";
+    let n = 2000usize;
+    #[allow(clippy::cast_precision_loss)]
+    let lo: Vec<f64> = (0..n).map(|i| (i as f64) * 0.01 - 10.0).collect();
+    #[allow(clippy::cast_precision_loss)]
+    let hi: Vec<f64> = (0..n).map(|i| (i as f64) * 0.01 - 5.0).collect();
+    let bound = BoundData::new()
+        .with_dim("N", n)
+        .with_reals("lo", lo.clone())
+        .with_reals("hi", hi.clone());
+    let (model, post) = compile_and_bind(src, &bound);
+    let q = vec![0.0; 2 * n];
+    let (x, log_jac) = post.forward_transform(&q).expect("large N fwd");
+    for i in 0..n {
+        assert_close(x[i], lo[i] + 1.0, 1e-13, "large N x[i]");
+        assert_close(x[n + i], f64::midpoint(lo[i], hi[i]), 1e-13, "large N y[i]");
+    }
+    let ref_val = RefInterpreter::new(&model)
+        .eval_log_density(
+            &DataEnv::new()
+                .with_dim("N", n)
+                .with_reals("lo", lo)
+                .with_reals("hi", hi),
+            &ParamEnv::new()
+                .with_reals("x", x[0..n].to_vec())
+                .with_reals("y", x[n..2 * n].to_vec()),
+        )
+        .as_finite()
+        .expect("large N ref logp");
+    let post_lp = eval_finite(&post, &q, "large N");
+    assert_close(post_lp, ref_val + log_jac, 1e-9, "large N ref parity");
+}
