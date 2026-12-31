@@ -24,6 +24,7 @@ on:
       - "crates/numenomics-engine/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/config.toml"
       - ".github/workflows/bindings-integration.yml"
   pull_request:
     paths:
@@ -47,6 +48,7 @@ on:
       - "crates/numenomics-engine/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/config.toml"
       - ".github/workflows/bindings-integration.yml"
   schedule:
     - cron: "17 4 * * *"

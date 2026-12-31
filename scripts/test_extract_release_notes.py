@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import io
+import os
 import pathlib
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,9 +20,44 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 CHANGELOG_PATH = REPO_ROOT / "CHANGELOG.md"
 
 
+def _isolated_git_env() -> dict[str, str]:
+    return {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_AUTHOR_NAME": "Test User",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test User",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+
+
 class ExtractReleaseNotesTests(unittest.TestCase):
-    def test_extracts_real_changelog_versions(self) -> None:
+    def test_extracts_real_changelog_versions_and_user_facing_cleanliness(self) -> None:
         changelog = CHANGELOG_PATH.read_text(encoding="utf-8")
+
+        # Verify no internal dev-process artifacts remain anywhere in CHANGELOG.md.
+        for forbidden in (
+            "Hostile Audit",
+            "13-Shard",
+            "COMPILER_ABI_VERSION",
+            "Greenlight",
+            "paranoid.yml",
+            "18/18 green",
+            "pudding#",
+            ".github/workflows/",
+            "CI guardrail",
+            "run `52747500498`",
+        ):
+            self.assertNotIn(forbidden, changelog)
+
+        # No raw commit SHAs on release headings.
+        for line in changelog.splitlines():
+            if line.startswith("## ["):
+                self.assertIsNone(
+                    re.search(r"`[0-9a-f]{7,40}`", line),
+                    f"Release heading should not contain a raw commit SHA: {line}",
+                )
 
         sec_091 = ern.extract_changelog_section(changelog, "0.9.1")
         self.assertIn("First-class Julia `Pkg.Artifacts` packaging", sec_091)
@@ -31,14 +69,13 @@ class ExtractReleaseNotesTests(unittest.TestCase):
         sec_090 = ern.extract_changelog_section(changelog, "0.9.0")
         self.assertIn("### Soundness & Numerical Hardening", sec_090)
         self.assertIn("### Everyday-CPU Zero-Alloc & Compiler Fast Paths", sec_090)
-        self.assertNotIn("Hostile Audit", sec_090)
-        self.assertNotIn("13-Shard", sec_090)
         self.assertNotIn("P0", sec_090)
         self.assertNotIn("P1", sec_090)
         self.assertNotIn("P2", sec_090)
-        self.assertNotIn("COMPILER_ABI_VERSION", sec_090)
-        self.assertNotIn("Greenlight", sec_090)
         self.assertNotIn("## [0.8.1]", sec_090)
+
+        sec_081 = ern.extract_changelog_section(changelog, "0.8.1")
+        self.assertIn("Certified Pass 4 dense RBF GP marginalization", sec_081)
 
         sec_080 = ern.extract_changelog_section(changelog, "0.8.0")
         self.assertIn("Unified multi-language ecosystem release", sec_080)
@@ -67,8 +104,8 @@ class ExtractReleaseNotesTests(unittest.TestCase):
         self.assertIn("missing", stderr.getvalue().lower())
         self.assertIn("0.99.0", stderr.getvalue())
 
-    def test_empty_section_fails_fast(self) -> None:
-        sample = (
+    def test_empty_section_and_heading_only_section_fail_fast(self) -> None:
+        comment_only = (
             "# Changelog\n\n"
             "## [0.10.0] - 2027-01-01\n\n"
             "<!-- TODO: fill in -->\n\n"
@@ -76,12 +113,26 @@ class ExtractReleaseNotesTests(unittest.TestCase):
             "- Something real.\n"
         )
         with self.assertRaises(ern.ReleaseNotesError) as ctx:
-            ern.extract_changelog_section(sample, "0.10.0")
+            ern.extract_changelog_section(comment_only, "0.10.0")
         self.assertIn("empty", str(ctx.exception).lower())
+
+        headings_only = (
+            "# Changelog\n\n"
+            "## [0.10.0] - 2027-01-01\n\n"
+            "### Added\n\n"
+            "### Fixed\n"
+            "<!-- pending -->\n\n"
+            "---\n\n"
+            "## [0.9.1] - 2026-12-30\n\n"
+            "- Something real.\n"
+        )
+        with self.assertRaises(ern.ReleaseNotesError) as ctx2:
+            ern.extract_changelog_section(headings_only, "0.10.0")
+        self.assertIn("substantive", str(ctx2.exception).lower())
 
         with tempfile.TemporaryDirectory() as tmp:
             cl = pathlib.Path(tmp) / "CHANGELOG.md"
-            cl.write_text(sample, encoding="utf-8")
+            cl.write_text(headings_only, encoding="utf-8")
             stderr = io.StringIO()
             with redirect_stderr(stderr):
                 rc = ern.main(
@@ -95,7 +146,57 @@ class ExtractReleaseNotesTests(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc, 1)
-            self.assertIn("empty", stderr.getvalue().lower())
+            self.assertIn("substantive", stderr.getvalue().lower())
+
+    def test_ignores_h2_inside_multiline_comments_and_fenced_code_blocks(self) -> None:
+        sample = (
+            "# Changelog\n\n"
+            "<!--\n"
+            "## [0.10.0] - commented draft\n"
+            "- Should not be matched as a real heading.\n"
+            "-->\n\n"
+            "## [0.10.0] - 2027-01-01\n\n"
+            "- Added markdown example:\n\n"
+            "```markdown\n"
+            "## [0.10.0] - inside backtick fence\n"
+            "## [0.9.1] - also inside backtick fence\n"
+            "```\n\n"
+            "~~~\n"
+            "## [0.9.0] - inside tilde fence\n"
+            "~~~\n\n"
+            "- Final bullet after fences.\n\n"
+            "## [0.9.1] - 2026-12-30\n\n"
+            "- Previous release.\n"
+        )
+        sec = ern.extract_changelog_section(sample, "0.10.0")
+        self.assertIn("Added markdown example", sec)
+        self.assertIn("## [0.9.1] - also inside backtick fence", sec)
+        self.assertIn("## [0.9.0] - inside tilde fence", sec)
+        self.assertIn("Final bullet after fences.", sec)
+        self.assertNotIn("Previous release.", sec)
+
+        # Commented-out only heading must be rejected as missing.
+        commented_only = "# Changelog\n\n<!--\n## [0.11.0]\n- Hidden\n-->\n"
+        with self.assertRaises(ern.ReleaseNotesError) as ctx:
+            ern.extract_changelog_section(commented_only, "0.11.0")
+        self.assertIn("missing", str(ctx.exception).lower())
+
+    def test_commonmark_h2_leading_space_indentation(self) -> None:
+        sample = (
+            "# Changelog\n\n"
+            "  ## [0.10.0] - 2027-01-01\n\n"
+            "- Leading 2-space H2 is valid CommonMark.\n\n"
+            "    ## [0.9.9] - indented 4 spaces is a code block, not an H2\n\n"
+            "   ## [0.9.1] - 2026-12-30\n\n"
+            "- Next release bounded by 3-space H2.\n"
+        )
+        sec = ern.extract_changelog_section(sample, "0.10.0")
+        self.assertIn("Leading 2-space H2 is valid CommonMark.", sec)
+        self.assertIn("## [0.9.9] - indented 4 spaces", sec)
+        self.assertNotIn("Next release bounded by 3-space H2.", sec)
+
+        with self.assertRaises(ern.ReleaseNotesError):
+            ern.extract_changelog_section(sample, "0.9.9")
 
     def test_duplicate_section_fails_fast(self) -> None:
         sample = "# Changelog\n\n## [0.10.0]\n- First\n\n## [0.10.0]\n- Second\n"
@@ -128,6 +229,29 @@ class ExtractReleaseNotesTests(unittest.TestCase):
             self.assertIn("Rolling nightly build", body)
             self.assertIn("`abc1234`", body)
 
+    def test_strict_semver_prerelease_validation(self) -> None:
+        # Numeric prerelease identifiers with leading zeroes violate SemVer 2.0.0 §9.
+        for invalid in (
+            "v0.10.0-rc.01",
+            "v0.10.0-01",
+            "v0.10.0-00",
+            "v0.10.0-alpha.007",
+        ):
+            self.assertIsNone(
+                ern.parse_semver_tag(invalid), f"expected {invalid} to be rejected"
+            )
+            with self.assertRaises(ern.ReleaseNotesError):
+                ern.normalize_version_tag(invalid)
+
+        # Single zero and alphanumeric identifiers starting with digits are valid.
+        for valid in ("v0.10.0-rc.0", "v0.10.0-rc.1", "v0.10.0-01a", "v0.10.0-0a.10"):
+            self.assertIsNotNone(
+                ern.parse_semver_tag(valid), f"expected {valid} to be accepted"
+            )
+            ver, tag = ern.normalize_version_tag(valid)
+            self.assertEqual(tag, valid)
+            self.assertEqual(f"v{ver}", valid)
+
     def test_previous_tag_selection_and_compare_link(self) -> None:
         tags = [
             "nightly",
@@ -138,6 +262,7 @@ class ExtractReleaseNotesTests(unittest.TestCase):
             "v0.8.1",
             "v0.9.0",
             "v0.9.1",
+            "v0.10.0-rc.01",  # invalid SemVer prerelease, must be ignored
             "v0.10.0-rc.1",
             "v0.10.0-rc.2",
         ]
@@ -173,15 +298,54 @@ class ExtractReleaseNotesTests(unittest.TestCase):
         self.assertIn("numenomics-wasm-v0.9.1.tar.gz", body)
         self.assertIn("numenomics-wasm-v0.9.1.tar.gz.sha256", body)
 
-    def test_cli_writes_output_file_and_discovers_git_tags(self) -> None:
+    def test_cli_writes_output_file_and_discovers_git_tags_hermetically(self) -> None:
+        env = _isolated_git_env()
         with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "fixture-repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "--quiet"], cwd=repo, env=env, check=True)
+
+            changelog = repo / "CHANGELOG.md"
+            for tag, body in [
+                (
+                    "v0.8.0",
+                    "# Changelog\n\n## [0.8.0] - 2026-12-29\n\n- Initial release.\n",
+                ),
+                (
+                    "v0.9.0",
+                    (
+                        "# Changelog\n\n## [0.9.0] - 2026-12-30\n\n- Second release.\n\n"
+                        "## [0.8.0] - 2026-12-29\n\n- Initial release.\n"
+                    ),
+                ),
+                (
+                    "v0.9.1",
+                    (
+                        "# Changelog\n\n## [0.9.1] - 2026-12-30\n\n- Patch release notes.\n\n"
+                        "## [0.9.0] - 2026-12-30\n\n- Second release.\n\n"
+                        "## [0.8.0] - 2026-12-29\n\n- Initial release.\n"
+                    ),
+                ),
+            ]:
+                changelog.write_text(body, encoding="utf-8")
+                subprocess.run(
+                    ["git", "add", "CHANGELOG.md"], cwd=repo, env=env, check=True
+                )
+                subprocess.run(
+                    ["git", "commit", "--quiet", "-m", f"release {tag}"],
+                    cwd=repo,
+                    env=env,
+                    check=True,
+                )
+                subprocess.run(["git", "tag", tag], cwd=repo, env=env, check=True)
+
             out_path = pathlib.Path(tmp) / "notes.md"
             rc = ern.main(
                 [
                     "--tag",
                     "v0.9.1",
                     "--repo-root",
-                    str(REPO_ROOT),
+                    str(repo),
                     "--output",
                     str(out_path),
                 ]
@@ -189,6 +353,7 @@ class ExtractReleaseNotesTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             text = out_path.read_text(encoding="utf-8")
             self.assertIn("## Numenomics v0.9.1", text)
+            self.assertIn("- Patch release notes.", text)
             self.assertIn(
                 "**Full Changelog**: https://github.com/Numenomics/numenomics/compare/v0.9.0...v0.9.1",
                 text,

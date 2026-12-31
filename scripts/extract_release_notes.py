@@ -6,7 +6,11 @@ Zero external dependencies (Python 3.11+ stdlib only).
 Behavior:
   - For versioned `v*` tags (e.g. `v0.9.1`, `v0.10.0`, `v0.10.0-rc.1`), extracts
     the exact matching `## [<version>]` section from `CHANGELOG.md` and fails fast
-    (exit code 1) if the section is missing, duplicated, or empty.
+    (exit code 1) if the section is missing, duplicated, empty, or contains only
+    empty subheadings/comments.
+  - Ignores `##` headings inside fenced code blocks (backtick or tilde) and
+    single/multiline HTML comments, while honoring CommonMark 0-3 space H2
+    indentation.
   - Appends a `**Full Changelog**: https://github.com/<repo>/compare/<prev>...<tag>`
     link against the immediately preceding `v*` SemVer tag when available, followed
     by Quick Install and Included assets sections.
@@ -33,15 +37,19 @@ from collections.abc import Iterable
 
 DEFAULT_REPO = "Numenomics/numenomics"
 
+# SemVer 2.0.0 §9: numeric pre-release identifiers MUST NOT include leading zeroes.
+_PRERELEASE_IDENT = r"(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)"
 SEMVER_RE = re.compile(
-    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
-    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
-    r"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
+    rf"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    rf"(?:-({_PRERELEASE_IDENT}(?:\.{_PRERELEASE_IDENT})*))?"
+    rf"(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$"
 )
 
-H2_HEADING_RE = re.compile(r"^##\s+")
+H2_BOUNDARY_RE = re.compile(r"^ {0,3}##(?:\s+|$)")
+ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:\s+.*)?$")
+THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$")
+FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 LINK_REF_RE = re.compile(r"^\[[^\]]+\]:\s+\S+")
-HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 
 
 class ReleaseNotesError(ValueError):
@@ -69,7 +77,7 @@ def is_nightly_tag(tag: str) -> bool:
 
 
 def parse_semver(version: str) -> SemVerKey | None:
-    """Parse a SemVer string (without leading `v`) into a sortable `SemVerKey`."""
+    """Parse a strict SemVer 2.0.0 string (without leading `v`) into a `SemVerKey`."""
     match = SEMVER_RE.match(version)
     if not match:
         return None
@@ -83,6 +91,8 @@ def parse_semver(version: str) -> SemVerKey | None:
     pre_parts: list[tuple[int, int | str]] = []
     for ident in pre_raw.split("."):
         if ident.isdigit():
+            if len(ident) > 1 and ident.startswith("0"):
+                return None
             # SemVer 2.0.0 §11.4.1/11.4.3: numeric identifiers compare as integers
             # and always have lower precedence than non-numeric identifiers.
             pre_parts.append((0, int(ident)))
@@ -168,15 +178,114 @@ def list_git_version_tags(repo_root: pathlib.Path) -> list[str]:
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
+def _strip_html_comments_line(line: str, in_comment: bool) -> tuple[str, bool]:
+    """Strip HTML comments from `line`, tracking multiline comment state."""
+    out: list[str] = []
+    pos = 0
+    length = len(line)
+    while pos < length:
+        if in_comment:
+            end = line.find("-->", pos)
+            if end == -1:
+                return "".join(out), True
+            pos = end + 3
+            in_comment = False
+        else:
+            start = line.find("<!--", pos)
+            if start == -1:
+                out.append(line[pos:])
+                break
+            out.append(line[pos:start])
+            pos = start + 4
+            in_comment = True
+    return "".join(out), in_comment
+
+
+def _match_fence_open(line: str) -> tuple[str, int] | None:
+    """Return `(fence_char, fence_len)` if `line` opens a CommonMark fenced code block."""
+    match = FENCE_OPEN_RE.match(line)
+    if not match:
+        return None
+    fence, info = match.group(1), match.group(2)
+    fence_char = fence[0]
+    # CommonMark §4.5: backtick info strings cannot contain backticks.
+    if fence_char == "`" and "`" in info:
+        return None
+    return fence_char, len(fence)
+
+
+def _is_fence_close(line: str, fence_char: str, fence_len: int) -> bool:
+    """Return True if `line` closes the active CommonMark fenced code block."""
+    stripped = line.rstrip(" \t")
+    leading = len(stripped) - len(stripped.lstrip(" "))
+    if leading > 3:
+        return False
+    marker = stripped[leading:]
+    return len(marker) >= fence_len and set(marker) == {fence_char}
+
+
+def _has_substantive_content(section_lines: list[str]) -> bool:
+    """Return True iff `section_lines` contains real release content beyond empty headings/comments."""
+    fence: tuple[str, int] | None = None
+    in_comment = False
+
+    for line in section_lines:
+        if fence is not None:
+            if _is_fence_close(line, fence[0], fence[1]):
+                fence = None
+            elif line.strip():
+                return True
+            continue
+
+        visible, in_comment = _strip_html_comments_line(line, in_comment)
+        if not visible.strip():
+            continue
+
+        opened = _match_fence_open(visible)
+        if opened is not None:
+            fence = opened
+            continue
+
+        if ATX_HEADING_RE.match(visible) or THEMATIC_BREAK_RE.match(visible):
+            continue
+
+        return True
+
+    return False
+
+
 def extract_changelog_section(changelog_text: str, version: str) -> str:
     """Extract the exact `## [<version>]` section body from `CHANGELOG.md`.
 
-    Raises `ReleaseNotesError` if the section is missing, duplicated, or empty.
+    Ignores headings inside fenced code blocks or HTML comments, supports CommonMark
+    0-3 leading spaces on H2 headings, and raises `ReleaseNotesError` if the section
+    is missing, duplicated, or lacks substantive release notes.
     """
-    heading_re = re.compile(rf"^##\s+\[v?{re.escape(version)}\](?:\s|$|\(|-)")
+    heading_re = re.compile(rf"^ {{0,3}}##\s+\[v?{re.escape(version)}\](?:\s|$|\(|-)")
     lines = changelog_text.splitlines()
 
-    match_indices = [idx for idx, line in enumerate(lines) if heading_re.match(line)]
+    h2_indices: list[int] = []
+    match_indices: list[int] = []
+    fence: tuple[str, int] | None = None
+    in_comment = False
+
+    for idx, line in enumerate(lines):
+        if fence is not None:
+            if _is_fence_close(line, fence[0], fence[1]):
+                fence = None
+            continue
+
+        visible, in_comment = _strip_html_comments_line(line, in_comment)
+        opened = _match_fence_open(visible)
+        if opened is not None:
+            fence = opened
+            continue
+
+        if H2_BOUNDARY_RE.match(visible):
+            h2_indices.append(idx)
+            if heading_re.match(visible):
+                match_indices.append(idx)
+
     if not match_indices:
         raise ReleaseNotesError(
             f"CHANGELOG.md is missing a '## [{version}]' section. "
@@ -187,11 +296,12 @@ def extract_changelog_section(changelog_text: str, version: str) -> str:
             f"CHANGELOG.md contains duplicate '## [{version}]' sections."
         )
 
-    start = match_indices[0] + 1
+    start_heading_idx = match_indices[0]
+    start = start_heading_idx + 1
     end = len(lines)
-    for idx in range(start, len(lines)):
-        if H2_HEADING_RE.match(lines[idx]):
-            end = idx
+    for h2_idx in h2_indices:
+        if h2_idx > start_heading_idx:
+            end = h2_idx
             break
 
     section_lines = lines[start:end]
@@ -202,10 +312,9 @@ def extract_changelog_section(changelog_text: str, version: str) -> str:
         section_lines.pop()
 
     body = "\n".join(section_lines).strip()
-    meaningful = HTML_COMMENT_RE.sub("", body).strip()
-    if not meaningful:
+    if not body or not _has_substantive_content(section_lines):
         raise ReleaseNotesError(
-            f"CHANGELOG.md section '## [{version}]' is empty. "
+            f"CHANGELOG.md section '## [{version}]' is empty or has no substantive release notes. "
             f"Document user-facing changes for version {version} before tagging v{version}."
         )
     return body
