@@ -4,8 +4,8 @@
 
 Numenomics is a Rust probabilistic programming language (**Numenomics PPL**, `.num`) and Bayesian posterior inference engine (**Cascade**), with prebuilt packages for **Python** (PyPI), **R** (R-universe), and **CLI / LSP / C ABI** (GitHub Releases), plus bindings for Julia, BridgeStan, Vulkan GPUs, and WebAssembly.
 
-- **Numenomics PPL (`.num`):** Structure-preserving declarative modeling with certificate-checked graph rewrites (Pass 4 `LogQuad`/`BlockDiag` elimination), an independent Reference Interpreter (`audit` / `bisect`), Stan/PyMC/`brms` importers, `numenomics` CLI/MCP server, and `numenomics-lsp`. See [docs/rosetta-stone.md](docs/rosetta-stone.md) and [docs/llms.txt](docs/llms.txt).
-- **Flagship sampler:** **Cascade** (`numenomics_engine::cascade`, v0.8) adapts to computational budgets and model geometry, with versioned submodules (`cascade::v05` and `cascade::v02`) kept for reproducibility. See [docs/CASCADE.md](docs/CASCADE.md) for version details and extended examples.
+- **Numenomics PPL (`.num`):** Structure-preserving declarative modeling with **62 built-in distributions** (with `62/62` `<dist>_rng` samplers & Stan `generated quantities` → `emit`), 13 typed supports (`positive_ordered`, `chol_cov`, `spd`, `unit_vector`, etc.), 16 linear-algebra ops + `kron`, certificate-checked graph rewrites (Pass 1 FP stabilization, Pass 3 HMM, Pass 4 `LogQuad`/dense & Kronecker GPs/dynamic sparse blocks/non-Gaussian conjugacy, Pass 5 Thin-QR/Helmert collapse/partial centering), fast inference modes (`optimize`, `laplace`, `pathfinder`), tabular inputs (CSV/TSV/Parquet, pandas/Polars/Arrow, `data.frame`/`tibble`, `Tables.jl`), `plan`/`--plan-json` and `--ablate-pass`, an independent Reference Interpreter (`audit` / `bisect`), Stan/PyMC/NumPyro/Turing/`brms` importers, `numenomics` CLI/MCP server, and `numenomics-lsp`. See [docs/rosetta-stone.md](docs/rosetta-stone.md) and [docs/llms.txt](docs/llms.txt).
+- **Flagship sampler:** **Cascade** (`numenomics_engine::cascade`) adapts to computational budgets and model geometry, combining Layer-1 Adaptive-WALNUTS + `FrozenStudentImh` + `ESS+ASIS` for uncollapsed GPs with Layer-2 always-on white-box `ModelGraph` structural passes and compiled densities. See [docs/CASCADE.md](docs/CASCADE.md) for architecture details and extended examples.
 - **Ecosystem:** [numenomics.com](https://numenomics.com) · [Docs](https://numenomics.com/docs/) · [PyPI](https://pypi.org/project/numenomics/) · [R-universe](https://numenomics.r-universe.dev) · [APIN benchmarks](https://apin.numenomics.com) · [Inference Atlas](https://atlas.numenomics.com) · [Research papers](https://papers.numenomics.com) · [Mechanized proofs (`pudding`)](https://github.com/Numenomics/pudding)
 
 The logo was painted by my [lovely mom](https://www.artandfun.net/).
@@ -50,7 +50,7 @@ print(m.explain(data))
 fit = m.sample(data, chains=4, warmup=200, draws=500, seed=42)
 ```
 
-PyMC and Stan models can also be translated directly to `.num` via `nm.from_pymc(...)` and `nm.import_stan(...)`.
+PyMC, NumPyro, and Stan models can also be translated directly to `.num` via `nm.from_pymc(...)`, `nm.from_numpyro(...)`, and `nm.import_stan(...)`. Tabular data frames (`pandas`, `polars`, `pyarrow`) can be passed directly to `m.sample(...)`, `m.explain(...)`, `nm.optimize_num(...)`, `nm.laplace_num(...)`, and `nm.pathfinder_num(...)`.
 
 #### Direct Sampling & BridgeStan
 
@@ -97,7 +97,7 @@ fit <- sample_num(schools, dat, chains = 4L, warmup = 200L, draws = 500L)
 loo_num(fit, dat)
 ```
 
-Stan and `brms` models can also be imported into `.num` via `import_stan()` and `brms_to_num()`.
+Stan and `brms` models can also be imported into `.num` via `import_stan()` and `brms_to_num()`. `data.frame` / `tibble` inputs work directly with `sample_num()`, `explain_num()`, `optimize_num()`, `laplace_num()`, and `pathfinder_num()`.
 
 #### BridgeStan & `brms` with Cascade
 
@@ -137,10 +137,14 @@ Download prebuilt archives (`numenomics`, `numenomics-lsp`, `numenomics-worker`,
 # Build release binaries from source
 cargo build --profile dist -p numenomics-cli --bin numenomics -p numenomics-lsp --bin numenomics-lsp
 
-# Core CLI workflow
+# Core CLI workflow (`--data` / `--newdata` accept JSON, CSV, TSV, or Parquet)
 numenomics check model.num
 numenomics fmt --check model.num
 numenomics explain model.num --data data.json
+numenomics plan model.num --data data.json
+numenomics optimize model.num --data data.json
+numenomics laplace model.num --data data.json --draws 1000
+numenomics pathfinder model.num --data data.json --draws 1000
 numenomics sample model.num --data data.json --chains 4 --draws 500 --save-fit fit.numfit
 numenomics loo fit.numfit --data data.json
 numenomics audit model.num --data data.json
@@ -228,7 +232,7 @@ Key claims, certified rewrites, and benchmark results in Numenomics are backed b
   - [`crates/numenomics-kernels/README.md`](crates/numenomics-kernels/README.md) — `#![no_std]` primitives verified directly from compiled Rust MIR with `cargo-anneal` (24 proof units across all 16 modules + 29 seeded mutant rejections in [`proofs/verify.sh`](crates/numenomics-kernels/proofs/verify.sh)) and Miri UB / Tree Borrows checks
   - [Compiler Certificates](https://numenomics.com/docs/compiler/certificates/) — Pass 0–6 structural certificates, `numenomics-cert` replay verifier, and zero-shared-kernel Reference Interpreter differential auditing
 - **Independent Benchmarks & Parity Receipts:**
-  - [Evaluation Dashboard](https://eval.numenomics.com/) and raw release JSON ([`v0.8.0.json`](https://eval.numenomics.com/data/releases/v0.8.0.json))
+  - [Evaluation Dashboard](https://eval.numenomics.com/) (interactive release & sampler comparisons at `eval.numenomics.com`)
   - [APIN Benchmark Suite](https://apin.numenomics.com/) and model-level parity receipts ([`parity_receipts.json`](https://github.com/Numenomics/apin/blob/main/models/num/parity_receipts.json))
 
 ### Audit an arbitrary `.stan` model locally
@@ -264,7 +268,7 @@ cargo run --profile dist -p numenomics-engine --bin num_bench -- \
 
 | Crate | Role |
 | :--- | :--- |
-| [`numenomics-cli`](crates/numenomics-cli/src/lib.rs) | Unified CLI & MCP server (`doc`, `check`, `fmt`, `explain`, `bench`, `sample`, `predict`, `loo`, `loo-compare`, `priorsense`, `sbc`, `audit`, `bisect`, `import-stan`, `mcp`) |
+| [`numenomics-cli`](crates/numenomics-cli/src/lib.rs) | Unified CLI & MCP server (`doc`, `check`, `fmt`, `explain`, `plan`, `bench`, `sample`, `optimize`, `laplace`, `pathfinder`, `predict`, `loo`, `loo-compare`, `priorsense`, `sbc`, `audit`, `bisect`, `import-stan`, `mcp`) |
 | [`numenomics-lsp`](crates/numenomics-lsp/src/main.rs) | Zero-dependency stdio LSP server for `.num` models (diagnostics with `N30` counterexamples, canonical formatting, elimination/bijector hover) |
 | [`numenomics-lower`](crates/numenomics-lower/src/lib.rs) | PPL posterior sampling, `NumFit` persistence, predictions, PSIS-LOO/WAIC, `priorsense`, and SBC |
 | [`numenomics-passes`](crates/numenomics-passes/src/lib.rs) | Fixed Pass 0–6 compiler stack: sufficient statistics, certificate-emitting `LogQuad`/`BlockDiag` elimination, bijectors, and `explain()` |
@@ -273,8 +277,8 @@ cargo run --profile dist -p numenomics-engine --bin num_bench -- \
 | [`numenomics-stan-import`](crates/numenomics-stan-import/src/lib.rs) | Quarantined Stan / `brms` importer lowering supported `.stan` models directly to canonical `.num` (zero C++ required) |
 | [`numenomics-syntax`](crates/numenomics-syntax/src/lib.rs) | `.num` lexer, span-preserving parser, canonical formatter, and module/submodel resolver (portable to `wasm32`) |
 | [`numenomics-model`](crates/numenomics-model/src/lib.rs) | `ModelGraph` v2 IR, typed supports, dimensions, and stage checks (portable to `wasm32`) |
-| [`numenomics-engine`](crates/numenomics-engine/src/lib.rs) | Top-level Rust facade, versioned `cascade` module, `numenomics-worker` binary, and runnable examples |
-| [`numenomics-cascade`](crates/numenomics-cascade/src/lib.rs) | Cascade v0.8 two-layer posterior inference engine (`cascade::engine`, default) and Cascade v0.5 (`cascade`, CGTT + ROW-MHMC + multi-chart bridge) |
+| [`numenomics-engine`](crates/numenomics-engine/src/lib.rs) | Top-level Rust facade, canonical `cascade` module, `numenomics-worker` binary, and runnable examples |
+| [`numenomics-cascade`](crates/numenomics-cascade/src/lib.rs) | Canonical two-layer Cascade posterior inference engine (`Adaptive-WALNUTS`, `FrozenStudentImh`, `ESS+ASIS`, fast modes `optimize`/`laplace`/`pathfinder`, and always-on white-box `ModelGraph` passes) |
 | [`numenomics-algo`](crates/numenomics-algo/src/lib.rs) | NUTS, MAMS, importance sampling, and specialized samplers (`default-features = false` portable to `wasm32`) |
 | [`numenomics-sbi`](crates/numenomics-sbi/src/lib.rs) | `Prism` simulation-based posterior estimation and `DeFinettiEpistemicPFN` joint predictive networks |
 | [`numenomics-ir`](crates/numenomics-ir/src/lib.rs) | Factor-graph intermediate representation and exact structural reductions |
@@ -304,7 +308,7 @@ python3 scripts/bump_version.py --check
 bash crates/numenomics-kernels/proofs/verify.sh
 ```
 
-**Cargo build profiles:** `--release` uses parallel incremental compilation (`lto = "off"`, `codegen-units = 16`, `incremental = true`) for fast local iteration. Use `--profile dist` (`cargo build --profile dist`) for final distribution and official bake-off binaries (`lto = "thin"`, `codegen-units = 1`).
+**Cargo build profiles:** `--release` uses parallel incremental compilation (`lto = "off"`, `codegen-units = 16`, `incremental = true`) for fast local iteration. Use `--profile dist` (`cargo build --profile dist`) for final distribution and official bake-off binaries (`lto = "fat"`, `codegen-units = 1`, `panic = "unwind"`). For standalone batch CLI and benchmark binaries only (never shared FFI/Python/R libraries or `numenomics mcp`), an opt-in `--profile dist-bin` (`panic = "abort"`) is also provided, alongside the profile-guided optimization pipeline in [`scripts/build_pgo.py`](scripts/build_pgo.py).
 
 ## License
 

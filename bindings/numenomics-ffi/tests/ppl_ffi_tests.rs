@@ -1540,3 +1540,184 @@ fn ppl_bind_tabular_and_predict_c_abi() {
     assert_eq!(nd_v["group"], serde_json::json!([1, 2]));
     assert_eq!(nd_v["dims"]["G"], 3);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ppl_ffi_data_informed_thin_qr_and_partial_center_parity() {
+    // 1. Collinear regression fires Pass 5 Thin-QR via `explain`, `audit`, and `sample`.
+    let reg_src = CString::new(
+        r"
+model linreg_qr[N, P](X: real[N, P], y: real[N]) {
+    alpha ~ normal(0, 5)
+    beta: real[P] ~ normal(0, 2)
+    sigma: positive ~ exponential(1)
+    plate i in N { observe y[i] ~ normal(alpha + dot(X[i], beta), sigma) }
+}
+",
+    )
+    .unwrap();
+    let n = 20u32;
+    let p = 3u32;
+    let mut x = Vec::with_capacity((n * p) as usize);
+    let mut y = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let base = (f64::from(i) - 10.0) / 20.0;
+        let x0 = base;
+        let x1 = base + 0.01 * (f64::from((i * 7 + 1) % 5) - 2.0);
+        let x2 = base + 0.01 * (f64::from((i * 11 + 3) % 5) - 2.0);
+        x.extend_from_slice(&[x0, x1, x2]);
+        y.push(0.5 + x0 - 0.3 * x1 + 0.05 * (f64::from(i % 3) - 1.0));
+    }
+    let reg_data =
+        CString::new(serde_json::json!({ "dims": { "N": n, "P": p }, "X": x, "y": y }).to_string())
+            .unwrap();
+
+    let mut out_json: *mut c_char = ptr::null_mut();
+    let mut out_err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Valid C strings and non-null out_json.
+    let rc_exp = unsafe {
+        numenomics_ppl_explain(
+            reg_src.as_ptr(),
+            reg_data.as_ptr(),
+            ptr::null(),
+            6,
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc_exp, NUMENOMICS_OK);
+    assert!(out_err.is_null());
+    let exp = take_json_string(out_json);
+    assert!(
+        exp["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["rule"] == "pass5.thin_qr" && d["status"] == "fired"),
+        "expected pass5.thin_qr via FFI explain: {exp}"
+    );
+
+    let fit_str = sample_fit_json(
+        reg_src.to_str().unwrap(),
+        reg_data.to_str().unwrap(),
+        2,
+        30,
+        30,
+        42,
+    );
+    let fit: Value = serde_json::from_str(&fit_str).unwrap();
+    assert!(fit["certificates_verified"].as_u64().unwrap() >= 1);
+    let names: Vec<&str> = fit["param_names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(names.contains(&"beta[0]") && names.contains(&"beta[2]"));
+
+    // 2. Hierarchical GLMM fires Pass 5 Partial Centering via FFI `explain` + `audit`.
+    let glmm_src = CString::new(
+        r"
+model glmm_pc[G, N](g: index[G][N], y: int[N]) {
+    mu ~ normal(0, 2)
+    tau: positive ~ half_normal(1)
+    plate j in G { u[j] ~ normal(mu, tau) }
+    plate i in N { observe y[i] ~ bernoulli_logit(u[g[i]]) }
+}
+",
+    )
+    .unwrap();
+    let glmm_data =
+        CString::new(r#"{"dims":{"G":3,"N":6},"g":[0,0,1,1,2,2],"y":[1,0,1,1,0,0]}"#).unwrap();
+
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: Valid C strings and non-null out_json.
+    let rc_glmm_explain = unsafe {
+        numenomics_ppl_explain(
+            glmm_src.as_ptr(),
+            glmm_data.as_ptr(),
+            ptr::null(),
+            6,
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc_glmm_explain, NUMENOMICS_OK);
+    let glmm_exp = take_json_string(out_json);
+    assert!(
+        glmm_exp["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["rule"] == "pass5.partial_center" && d["status"] == "fired"),
+        "expected pass5.partial_center via FFI explain: {glmm_exp}"
+    );
+
+    out_json = ptr::null_mut();
+    out_err = ptr::null_mut();
+    // SAFETY: Valid C strings and non-null out_json.
+    let rc_glmm_audit = unsafe {
+        numenomics_ppl_audit(
+            glmm_src.as_ptr(),
+            glmm_data.as_ptr(),
+            ptr::null(),
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc_glmm_audit, NUMENOMICS_OK);
+    let glmm_audit = take_json_string(out_json);
+    assert_eq!(glmm_audit["passed"], true);
+    assert_eq!(
+        glmm_audit["certificates"][0]["rule_id"],
+        "pass5.partial_center"
+    );
+}
+
+#[test]
+fn ppl_ffi_sample_normalizes_simplex_explain_dim_header() {
+    let src = CString::new(
+        r"
+model simplex_dir[K](y: real[K]) {
+    theta: simplex[K] ~ dirichlet(ones(K))
+    plate k in K { observe y[k] ~ normal(theta[k], 1.0) }
+}
+",
+    )
+    .unwrap();
+    let data = CString::new(r#"{"dims":{"K":3},"y":[0.2,0.5,0.3]}"#).unwrap();
+
+    let mut out_json: *mut c_char = ptr::null_mut();
+    let mut out_err: *mut NumenomicsError = ptr::null_mut();
+    // SAFETY: Valid C strings and non-null out_json.
+    let rc_exp = unsafe {
+        numenomics_ppl_explain(
+            src.as_ptr(),
+            data.as_ptr(),
+            ptr::null(),
+            6,
+            &raw mut out_json,
+            &raw mut out_err,
+        )
+    };
+    assert_eq!(rc_exp, NUMENOMICS_OK);
+    let exp = take_json_string(out_json);
+    assert_eq!(exp["orig_dim"], 3);
+    assert_eq!(exp["reduced_dim"], 2);
+    assert!(
+        exp["explain"].as_str().unwrap().contains("3 → 2"),
+        "expected normalized header in explain JSON: {}",
+        exp["explain"]
+    );
+
+    let fit_str = sample_fit_json(src.to_str().unwrap(), data.to_str().unwrap(), 2, 20, 20, 42);
+    let fit: Value = serde_json::from_str(&fit_str).unwrap();
+    assert_eq!(fit["orig_dim"], 3);
+    assert_eq!(fit["reduced_dim"], 2);
+    assert!(
+        fit["explain_text"].as_str().unwrap().contains("3 → 2"),
+        "expected normalized unconstrained dim header (3 → 2) in fit.explain_text, got: {}",
+        fit["explain_text"]
+    );
+}

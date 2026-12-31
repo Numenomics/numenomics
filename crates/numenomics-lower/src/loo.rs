@@ -39,7 +39,7 @@ use numenomics_model::{
     Support, VarKind,
 };
 use numenomics_passes::{
-    BoundData, CertWitness, CompileOptions, HmmDeletionEvaluator, compile_plan,
+    BoundData, CertWitness, CompileOptions, HmmDeletionEvaluator, compile_plan_for_data,
 };
 use numenomics_ref::math::log_sum_exp;
 use numenomics_ref::{DataEnv, RefInterpreter};
@@ -693,7 +693,7 @@ fn evaluate_loo_log_lik_matrix(
     };
 
     let hmm_by_factor: BTreeMap<FactorId, HmmDeletionEvaluator> = if has_finite_latent {
-        match compile_plan(&model, CompileOptions::default()) {
+        match compile_plan_for_data(&model, CompileOptions::default(), Some(&merged_bound)) {
             Ok(plan) => {
                 let mut map = BTreeMap::new();
                 for hmm in &plan.hmm_marginals {

@@ -1,19 +1,20 @@
 # Numenomics PPL (`.num`)
 
-> Structure-preserving, formally verified probabilistic programming language backed by Rust (`ModelGraph` v2), certified Pass 4 `LogQuad`/`BlockDiag` elimination, and an independent Reference Interpreter.
+> Structure-preserving, formally verified probabilistic programming language backed by Rust (`ModelGraph` v2), certified Pass 1–5 compiler rewrites, fast inference modes (`optimize`, `laplace`, `pathfinder`), and an independent Reference Interpreter.
 
 This index follows the `llms.txt` format so coding agents can write valid `.num` models, invoke the CLI/MCP toolchain cleanly, and avoid common static-checking pitfalls.
 
 ## Docs
 
 - [Rosetta Stone](rosetta-stone.md): Side-by-side Stan, PyMC, R (`model({})`), and Python (`with model(...)`) translations to canonical `.num`.
+- [Cascade Engine Guide](CASCADE.md): Canonical Cascade sampler architecture, white-box `ModelGraph` passes, `ESS+ASIS`, fast modes, and Rust examples.
 - [Architecture RFC-000](RFC-000-numenomics-ppl.md): Three-level IR (`Model -> Density<Frame> -> Program`), certified rewrites, Pass 0..6 stack, and formal verification design.
-- [Astro Starlight Docs Plan](astro-docs-plan.md): Hosting blueprint for `numenomics.com` docs, `/llms.txt`, `/llms-full.txt`, raw `.md` mirrors, and WASM playground.
 
 ## Installation
 
 - **Python (PyPI, `cp310-abi3` wheels for Python 3.10+):** `pip install numenomics`
 - **R (R-universe, prebuilt binaries):** `install.packages("numenomics", repos = c("https://numenomics.r-universe.dev", "https://cloud.r-project.org"))`
+- **Julia:** `using Pkg; Pkg.add(url="https://github.com/Numenomics/numenomics", subdir="bindings/julia")`
 - **Rust (crates.io):** `cargo add numenomics-engine`
 - **CLI & LSP (`numenomics`, `numenomics-lsp`):** Prebuilt archives on [GitHub Releases](https://github.com/Numenomics/numenomics/releases) (Linux `x86_64`/`aarch64`, macOS `arm64`, Windows `x86_64`), `cargo binstall numenomics-cli numenomics-lsp`, `cargo install numenomics-cli numenomics-lsp` (crates.io), or `cargo build --profile dist -p numenomics-cli -p numenomics-lsp`
 
@@ -27,15 +28,16 @@ Param    := Ident : TypeExpr (| mi(Ident))?
 TypeExpr := Support ([Dim, ...])?
 Support  := real | positive | unit | int | bool
           | lower(Expr) | upper(Expr) | interval(Expr, Expr)
-          | ordered[Dim] | simplex[Dim] | zero_sum[Dim]
-          | chol_corr[Dim] | spd[Dim] | unit_vector[Dim] | finite[Dim] | index[Dim]
+          | ordered[Dim] | positive_ordered[Dim] | simplex[Dim] | zero_sum[Dim]
+          | chol_corr[Dim] | chol_cov[M, N] | spd[Dim] | unit_vector[Dim]
+          | finite[Dim] | index[Dim]
 Modifier := trunc(Expr | _, Expr | _) | cens(Expr | _, Expr | _)
           | weight(Expr) | mi(Expr)
 Stmt     := LValue (: TypeExpr)? ~ Dist(Args) (| Modifier)*  // latent prior
           | observe Expr ~ Dist(Args) (| Modifier)*          // observed likelihood
           | Ident (: TypeExpr)? = Expr                  // deterministic bind or submodel call
           | plate var in Dim { Stmt* }                  // parallel plate over Set/Seq/Nested dim
-          | emit Ident = Expr                           // generated quantity (Stage::Draw)
+          | emit Ident = Expr                           // generated quantity (Stage::Draw; supports <dist>_rng)
           | return Expr                                 // submodel return value
           | potential(v1, v2) += Expr                   // explicit log-potential escape hatch
 Expr     := literals | ident | path.name | -e | !e | e op e | e[i, ...]
@@ -46,34 +48,50 @@ Expr     := literals | ident | path.name | -e | !e | e op e | e[i, ...]
 
 Comments: `// line` and `/* block */`. Binary ops: `||`, `&&`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/`, `@` (matmul/contract), `^` (right-assoc).
 
-### Built-in Distributions
+### Built-in Distributions (All 62 + `62/62` `<dist>_rng` in `emit`)
 
-`normal(mu, sigma)`, `half_normal(sigma)`, `student_t(nu, mu, sigma)`, `half_student_t(nu, sigma)`, `cauchy(loc, scale)`, `half_cauchy(scale)`, `exponential(rate)`, `gamma(alpha, beta)`, `inv_gamma(alpha, beta)`, `beta(alpha, beta)`, `uniform(lo, hi)`, `log_normal(mu, sigma)`, `bernoulli(p)`, `bernoulli_logit(eta)`, `binomial(n, p)`, `binomial_logit(n, eta)`, `poisson(lambda)`, `poisson_log(eta)`, `categorical(probs)`, `categorical_logit(logits)`, `dirichlet(alpha)`, `mv_normal(mu, cov)`, `mv_normal_chol(mu, L)`, `mv_normal_prec(mu, P)`, `lkj_corr_chol(eta)`.
+- **Continuous — unbounded (7):** `normal(mu, sigma)`, `student_t(nu, mu, sigma)`, `cauchy(loc, scale)`, `laplace(mu, b)`, `asym_laplace(mu, sigma, p)`, `logistic(mu, s)`, `gumbel(mu, beta)`
+- **Continuous — skewed / response-time / circular / extreme (6):** `skew_normal(xi, omega, alpha)`, `exgaussian(mu, sigma, beta)`, `von_mises(mu, kappa)`, `shifted_lognormal(mu, sigma, ndt)`, `gen_extreme_value(mu, sigma, xi)`, `wiener(alpha, tau, beta, delta)` (plus `wiener_lccdf(y, alpha, tau, beta, delta)`)
+- **Continuous — positive `(0, +inf)` (11):** `half_normal(sigma)`, `half_student_t(nu, sigma)`, `half_cauchy(scale)`, `exponential(rate)`, `gamma(alpha, beta)`, `inv_gamma(alpha, beta)`, `log_normal(mu, sigma)`, `weibull(alpha, sigma)`, `scaled_inv_chi_square(nu, s)`, `beta_prime(alpha, beta)`, `frechet(alpha, sigma)`
+- **Continuous — positive / unit / bounded (7):** `gompertz(eta, b)`, `inv_gaussian(mu, lambda)`, `pareto(m, alpha)`, `beta(alpha, beta)`, `beta_proportion(mu, kappa)`, `kumaraswamy(a, b)`, `uniform(lo, hi)`
+- **Discrete — binary & binomial (6):** `bernoulli(p)`, `bernoulli_logit(eta)`, `binomial(n, p)`, `binomial_logit(n, eta)`, `beta_binomial(n, alpha, beta)`, `beta_binomial_logit(n, eta, phi)`
+- **Discrete — counts (8):** `poisson(lambda)`, `poisson_log(eta)`, `neg_binomial_2(mu, phi)`, `neg_binomial_2_log(eta, phi)`, `zero_inflated_poisson(theta, lambda)`, `zero_inflated_neg_binomial(theta, mu, phi)`, `hurdle_poisson(theta, lambda)`, `hurdle_neg_binomial(theta, mu, phi)`
+- **Discrete — categorical & multinomial (5):** `categorical(probs)`, `categorical_logit(logits)`, `multinomial(probs)`, `multinomial_logit(logits)`, `dirichlet_multinomial(alpha)`
+- **Discrete — ordinal (5):** `ordered_logistic(eta, c)`, `ordered_probit(eta, c)`, `ordered_sratio(eta, c)`, `ordered_cratio(eta, c)`, `ordered_acat(eta, c)`
+- **Multivariate & constrained (7):** `dirichlet(alpha)`, `mv_normal(mu, cov)`, `mv_normal_chol(mu, L)`, `mv_normal_prec(mu, P)`, `mv_student_t(nu, mu, Sigma)`, `mv_student_t_chol(nu, mu, L)`, `lkj_corr_chol(eta)`
 
-### Built-in Primitives, `*_lpdf` Kernels, ODEs & `LinOp` Constructors
+Every built-in distribution also has a corresponding `<dist>_rng(...)` random-variate generator legal inside `emit` blocks (e.g., `emit y_rep = normal_rng(mu, sigma)`).
 
-- Pointwise: `exp`, `log`, `log1p`, `sqrt`, `abs`, `tanh`, `sigmoid` (`inv_logit`), `softplus`, `logit`, `cauchit_inv`, `log_add_exp`, `sin`, `cos`, `square`, `inv`, `relu`
-- Control: `select(cond, then_expr, else_expr)` (provides flow-sensitive guard refinement for `seq` lags)
-- Reductions: `sum`, `prod`, `log_sum_exp`, `mean`, `max`, `min` (optional trailing `Dim...` args)
-- Linear algebra / fills: `dot(a, b)`, `zeros(D...)`, `ones(D...)`, `expand(expr, Dim)`
-- Density (`*_lpdf`) kernels: `normal_lpdf(x, mu, sigma)`, `mv_normal_lpdf(x, mu, Sigma)`, `mv_normal_chol_lpdf(x, mu, L)`, `mv_student_t_lpdf(x, nu, mu, Sigma)`, `mv_normal_mix_lpdf(x, log_w, mu, Sigma)`, `mv_student_t_mix_lpdf(x, log_w, nu, mu, Sigma)`
-- ODE solvers: `ode_rk45(y0, t0, ts) with |t, y| { ... }`, `ode_bdf(y0, t0, ts) with |t, y| { ... }`, and built-ins including 7-arg `ode_rk45_lotka_volterra(y0, t0, ts, theta, rtol, atol, max_steps)` (or 4-arg default tolerances)
-- Structured SPD `LinOp`s (composable with `+` and scalar `*`): `rbf(x, alpha, ell)`, `matern32(x, alpha, ell)`, `matern52(x, alpha, ell)`, `ou(x, alpha, ell)`, `periodic(x, alpha, ell, period)`, `linear_kernel(x, alpha)`, `diag(vec)` / `diag(scalar, Dim)`, `dense(mat)`
+### Built-in Primitives, Linear Algebra, `*_lpdf` Kernels, ODEs & `LinOp` Constructors
+
+- **Pointwise:** `exp`, `log`, `log1p`, `sqrt`, `abs`, `tanh`, `sigmoid` (`inv_logit`), `softplus`, `logit`, `cauchit_inv`, `log_add_exp`, `hypot`, `floor`, `ceil`, `sin`, `cos`, `square`, `inv`, `relu`
+- **Control:** `select(cond, then_expr, else_expr)` (provides flow-sensitive guard refinement for `seq` lags)
+- **Reductions:** `sum`, `prod`, `log_sum_exp`, `mean`, `max`, `min` (optional trailing `Dim...` args)
+- **Linear algebra & fills (16 linalg ops + fills):** `dot(a, b)`, `zeros(D...)`, `ones(D...)`, `expand(expr, Dim)`, `cholesky(A)`, `solve_lower(L, b)`, `lower_self_transpose(L)`, `eigenvalues_sym(A)`, `eigenvectors_sym(A)`, `log_determinant(A)`, `quad_form(A, B)`, `tcrossprod(A)`, `crossprod(A)`, `diag_pre_multiply(v, M)`, `diag_post_multiply(M, v)`, `trace(A)`, `diagonal(A)`, `cumulative_sum(v)`, `variance(x)`, `sd(x)`
+- **Density (`*_lpdf`) kernels:** `normal_lpdf(x, mu, sigma)`, `mv_normal_lpdf(x, mu, Sigma)`, `mv_normal_chol_lpdf(x, mu, L)`, `mv_student_t_lpdf(x, nu, mu, Sigma)`, `mv_student_t_chol_lpdf(x, nu, mu, L)`, `mv_normal_mix_lpdf(x, log_w, mu, Sigma)`, `mv_student_t_mix_lpdf(x, log_w, nu, mu, Sigma)`
+- **ODE solvers:** `ode_rk45(y0, t0, ts) with |t, y| { ... }`, `ode_bdf(y0, t0, ts) with |t, y| { ... }`, and built-ins including 7-arg `ode_rk45_lotka_volterra(y0, t0, ts, theta, rtol, atol, max_steps)` (or 4-arg default tolerances)
+- **Structured SPD `LinOp`s (composable with `+`, `kron`, and scalar `*`):** `rbf(x, alpha, ell)`, `matern32(x, alpha, ell)`, `matern52(x, alpha, ell)`, `ou(x, alpha, ell)`, `periodic(x, alpha, ell, period)`, `linear_kernel(x, alpha)`, `diag(vec)` / `diag(scalar, Dim)`, `dense(mat)`, `kron(A, B)`
 
 ## CLI & MCP Tooling
+
+All `--data` and `--newdata` flags accept JSON, CSV, TSV, and Parquet files (`<data.json|csv|tsv|parquet>`).
 
 - `numenomics doc [topic] [--json]` — Print offline agent-learnable `.num` documentation.
 - `numenomics check <file.num> [--model <name>] [--json]` — Parse, lower, Pass-0 validate, emit canonical SHA-256 IR hash or structured JSON error diagnostics (`N00`–`N30`).
 - `numenomics fmt <file.num> [--check] [--write]` — Canonical idempotent formatter.
-- `numenomics explain <file.num> [--model <name>] [--data <data.json>] [--optimize <0..7>]` — Show Pass 2/4/5/6 decisions and sampling dimension reduction.
-- `numenomics bench <file.num> --data <data.json>` — Benchmark `optimize=0` vs `optimize=6` and emit a verifiable speedup receipt.
-- `numenomics sample <file.num> --data <data.json> [--chains N] [--warmup N] [--draws N] [--seed S] [--save-fit fit.numfit]` — Compile and draw posterior samples.
-- `numenomics predict <fit.numfit> --newdata <data.json> [--kind linpred|epred|predict]` — Posterior predictions from a persisted `.numfit` artifact.
-- `numenomics loo <fit.numfit> --data <data.json>` / `numenomics loo-compare <m1.numfit> <m2.numfit> --data <data.json> [--names a,b]` / `numenomics priorsense <fit.numfit> --data <data.json>` — PSIS-LOO/WAIC, pairwise ELPD model comparison, and power-scaling prior sensitivity.
-- `numenomics sbc <file.num> --data <data.json>` — Simulation-Based Calibration (prior & posterior SBC).
-- `numenomics audit <file.num> --data <data.json>` — Replay certificates and verify Bayes factorization against the Reference Interpreter.
-- `numenomics bisect <file.num> --data <data.json>` — Binary-search `optimize=0..6` to isolate any discrepancy.
-- `numenomics import-stan <file.stan> [-o|--out <out.num>] [--model <name>] [--module <name>] [--json]` — Translate supported Stan / `brms` models to canonical `.num` (zero C++ required).
+- `numenomics explain <file.num> [--model <name>] [--data <data.json|csv|tsv|parquet>] [--optimize <0..7>] [--ablate-pass <name>] [--mermaid] [--plan-json] [--json]` — Show Pass 1–6 decisions (including data-informed Thin-QR and partial centering when `--data` is supplied) and sampling dimension reduction.
+- `numenomics plan <file.num> [--model <name>] [--data <data.json|csv|tsv|parquet>] [--optimize <0..7>] [--ablate-pass <name>] [--engine|--mode cascade|nuts] [--evidence] [--format plan|contract|rewrite-pair] [--json]` — Emit declarative `inference-plan/v3` or `contract-program/v3` JSON without running MCMC.
+- `numenomics bench <file.num> --data <data.json|csv|tsv|parquet> [--ablate-pass <name>]` — Benchmark `optimize=0` vs `optimize=6` and emit a verifiable speedup receipt.
+- `numenomics optimize <file.num> --data <data.json|csv|tsv|parquet> [--jacobian|--no-jacobian] [--max-iters N] [--grad-tol TOL] [--seed S] [--json]` — L-BFGS MAP or penalized-MLE point estimate.
+- `numenomics laplace <file.num> --data <data.json|csv|tsv|parquet> [--draws N] [--seed S] [--save-fit fit.numfit] [--json]` — Laplace Gaussian approximation at the MAP mode.
+- `numenomics pathfinder <file.num> --data <data.json|csv|tsv|parquet> [--paths N] [--draws N] [--seed S] [--save-fit fit.numfit] [--json]` — Multi-path Pathfinder with PSIS importance resampling.
+- `numenomics sample <file.num> --data <data.json|csv|tsv|parquet> [--engine|--mode cascade|nuts|pathfinder|laplace|optimize] [--ablate-pass <name>] [--chains N] [--warmup N] [--draws N] [--seed S] [--save-fit fit.numfit] [--plan-json] [--json]` — Compile and draw posterior samples (or run a fast mode).
+- `numenomics predict <fit.numfit> --newdata <data.json|csv|tsv|parquet> [--kind linpred|epred|predict]` — Posterior predictions from a persisted `.numfit` artifact.
+- `numenomics loo <fit.numfit> --data <data.json|csv|tsv|parquet>` / `numenomics loo-compare <m1.numfit> <m2.numfit> --data <data.json|csv|tsv|parquet> [--names a,b]` / `numenomics priorsense <fit.numfit> --data <data.json|csv|tsv|parquet>` — PSIS-LOO/WAIC, pairwise ELPD model comparison, and power-scaling prior sensitivity.
+- `numenomics sbc <file.num> --data <data.json|csv|tsv|parquet>` — Simulation-Based Calibration (prior, primed-prior & posterior SBC).
+- `numenomics audit <file.num> --data <data.json|csv|tsv|parquet>` — Replay certificates and verify Bayes factorization against the Reference Interpreter.
+- `numenomics bisect <file.num> --data <data.json|csv|tsv|parquet>` — Binary-search `optimize=0..6` to isolate any discrepancy.
+- `numenomics import-stan <file.stan> [-o|--out <out.num>] [--model <name>] [--module <name>] [--json]` — Translate supported Stan / `brms` models (including `generated quantities` → `emit`) to canonical `.num` (zero C++ required).
 - `numenomics mcp` — JSON-RPC 2.0 stdio MCP server exposing check, fmt, explain, sample, audit, and workflow tools for coding agents.
 - `numenomics-lsp` — Zero-dependency stdio LSP server (`initialize`, `didOpen`/`didChange` diagnostics with `N30` JSON counterexamples, `formatting`, and `hover` with Pass 4 elimination & Pass 6 bijector insights).
 
@@ -81,9 +99,9 @@ Comments: `// line` and `/* block */`. Binary ops: `||`, `&&`, `==`, `!=`, `<`, 
 
 - **`N10` (`SetIndexRead`)**: Reading numeric values of a `set` plate index (e.g., `g + 1` or `t == 0` when `Time` is not `seq`). Declare `seq Time` if order matters.
 - **`N11` (`DimMismatch`)**: Strict `DimId`-identity broadcasting forbids adding `[A] + [B]` even when sizes match. Use matching named dimensions or `expand(x, Dim)`.
-- **`N14` (`StageViolation`)**: `Static < Data < Param < Draw`. Observed values must be `Static` or `Data`; `Draw` values cannot appear in density factors.
+- **`N14` (`StageViolation`)**: `Static < Data < Param < Draw`. Observed values must be `Static` or `Data`; `Draw` values (including `<dist>_rng`) belong inside `emit` and cannot appear in density factors.
 - **`N16` (`PlateMismatch`)**: Every `observe` inside a `plate` must consume the enclosing plate index (e.g., `observe y[i] ~ normal(...)`, not `observe y ~ ...`).
 - **`N30` (`UnguardedIndex`)**: Sequence lags like `z[t - 1]` require a dominating guard (`select(t == 0, pi, trans[z[t - 1]])`). Emits JSON `{"status":"refused","code":"N30","counterexample":{"Time":0},"missing_fact":"1 <= Time"}`.
 - **No indexed deterministic assignment**: `h[i] = expr` is a syntax error (`N01`). Inline expressions inside `observe` or bind whole-tensor expressions outside `plate`.
-- **Likelihood modifiers (v0.8.0):** `| trunc(lo, hi)`, `| cens(lo, hi)` (use `_` for an open bound, e.g., `| cens(y[i], _)` for right-censoring), `| weight(w[i])`, and `| mi(mask)` (either on data params `y: real[Obs] | mi(is_missing)` with `is_missing: bool[Obs]` or inline on `observe`) are supported end-to-end and chainable.
-- **Keep centered parameterizations**: Write `alpha[g] ~ normal(mu, tau)` naturally; Pass 4 automatically eliminates `BlockDiag` Gaussian random effects (1D, MV, non-centered, and multi-obs masked) with certified proof replay.
+- **Likelihood modifiers:** `| trunc(lo, hi)`, `| cens(lo, hi)` (use `_` for an open bound, e.g., `| cens(y[i], _)` for right-censoring), `| weight(w[i])`, and `| mi(mask)` (either on data params `y: real[Obs] | mi(is_missing)` with `is_missing: bool[Obs]` or inline on `observe`) are supported end-to-end and chainable.
+- **Keep centered parameterizations**: Write `alpha[g] ~ normal(mu, tau)` naturally; Pass 4 automatically eliminates `BlockDiag` Gaussian, dense/Kronecker GP, dynamic sparse, and conjugate blocks with certified proof replay, while Pass 5 applies data-informed Thin-QR, Helmert intercept-mean collapse, and continuous partial centering to surviving blocks.

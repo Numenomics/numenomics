@@ -143,6 +143,12 @@ impl BoundData {
         }
     }
 
+    /// Returns `true` iff no dimensions, real data arrays, or integer data arrays are bound.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.dim_sizes.is_empty() && self.reals.is_empty() && self.ints.is_empty()
+    }
+
     /// Binds a dynamic dimension size.
     #[must_use]
     pub fn with_dim(mut self, name: impl Into<String>, size: usize) -> Self {

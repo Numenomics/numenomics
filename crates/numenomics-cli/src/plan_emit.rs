@@ -23,7 +23,7 @@ use numenomics_model::{
 use numenomics_passes::{
     AblatedPasses, BoundData, CompileOptions, CompiledPlan, CoordinateSpace, ReducedPosterior,
     audit_normalization_provenance, audit_normalization_provenance_with_data, compile_black_box,
-    compile_plan,
+    compile_plan, compile_plan_for_data,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -875,7 +875,7 @@ fn analyze_plan(
     opts: PlanEmitOptions,
 ) -> Result<AnalyzedPlan, String> {
     validate_emit_options(opts)?;
-    let compiled = compile_plan(
+    let compiled = compile_plan_for_data(
         model,
         CompileOptions {
             optimize: opts.optimize,
@@ -883,6 +883,7 @@ fn analyze_plan(
             ablated: opts.ablated,
             ..CompileOptions::default()
         },
+        bound,
     )
     .map_err(|e| e.to_string())?;
     analyze_compiled_plan(compiled, bound, opts)

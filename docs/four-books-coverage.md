@@ -1,7 +1,7 @@
 # Four-Books Expressiveness Coverage & Minimal Primitive Closure (`v0.1` Milestone)
 
 > [!NOTE]
-> **Historical v0.1 Audit:** This document records the original v0.1 gap audit and has been superseded by **v0.8.0**, which ships **52 distributions**, **11 supports**, chainable `| trunc` / `| cens` / `| weight` / `| mi` modifiers, `cauchit_inv`, `log_add_exp`, `*_lpdf` kernels, `ode_rk45` / `ode_bdf`, and `loo-compare`. Run `numenomics doc` (or see [docs/llms.txt](llms.txt)) for the current language and toolchain reference.
+> **Historical v0.1 Audit:** This document records the original v0.1 gap analysis and has been superseded by **v0.10.0**, which ships **62 distributions** (with `62/62` `<dist>_rng` samplers), **13 supports**, 16 linear-algebra ops + `kron`, chainable `| trunc` / `| cens` / `| weight` / `| mi` modifiers, `cauchit_inv`, `log_add_exp`, `*_lpdf` kernels, `ode_rk45` / `ode_bdf`, fast inference modes (`optimize` / `laplace` / `pathfinder`), tabular inputs, and `loo-compare`. Run `numenomics doc` (or see [docs/llms.txt](llms.txt)) for the current language and toolchain reference.
 
 > **Goal:** `.num` must be able to express, type-check, reference-evaluate, compile, and diagnose every model family in:
 > 1. **SR2** — McElreath, *Statistical Rethinking* (2nd ed.)
@@ -9,13 +9,13 @@
 > 3. **ROS** — Gelman, Hill & Vehtari, *Regression and Other Stories*
 > 4. **BW** — Gelman, Vehtari, Simpson et al., *Bayesian Workflow* (book / arXiv:2011.01808)
 
-All statuses below are grounded directly in the current codebase:
-- Level 1 IR & checker: [numenomics-model/src/lib.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-model/src/lib.rs), [types.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-model/src/types.rs), [expr.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-model/src/expr.rs), [factor.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-model/src/factor.rs)
-- Surface AST & lowering: [numenomics-syntax/src/ast.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-syntax/src/ast.rs), [lower.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-syntax/src/lower.rs)
-- Reference interpreter: [numenomics-ref/src/math.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-ref/src/math.rs), [eval.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-ref/src/eval.rs)
-- Pass 4/6 lowering & runtime: [numenomics-passes/src/logquad.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-passes/src/logquad.rs), [runtime.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-passes/src/runtime.rs)
-- Effect handlers & diagnostics: [numenomics-lower/src/effects.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-lower/src/effects.rs), [numenomics-diag/src/psis.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-diag/src/psis.rs)
-- Existing legacy solver assets: [numenomics-ir/src/ode.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-ir/src/ode.rs) (note: the existing Boost-exact `Rk45` solver lives in `numenomics-ir`, not `numenomics-kernels`), [numenomics-ir/src/wiener.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-ir/src/wiener.rs)
+All statuses below are grounded directly in the codebase at the time of the v0.1 analysis:
+- Level 1 IR & checker: [numenomics-model/src/lib.rs](../crates/numenomics-model/src/lib.rs), [types.rs](../crates/numenomics-model/src/types.rs), [expr.rs](../crates/numenomics-model/src/expr.rs), [factor.rs](../crates/numenomics-model/src/factor.rs)
+- Surface AST & lowering: [numenomics-syntax/src/ast.rs](../crates/numenomics-syntax/src/ast.rs), [lower.rs](../crates/numenomics-syntax/src/lower.rs)
+- Reference interpreter: [numenomics-ref/src/math.rs](../crates/numenomics-ref/src/math.rs), [eval.rs](../crates/numenomics-ref/src/eval.rs)
+- Pass 4/6 lowering & runtime: [numenomics-passes/src/logquad.rs](../crates/numenomics-passes/src/logquad.rs), [runtime/mod.rs](../crates/numenomics-passes/src/runtime/mod.rs)
+- Effect handlers & diagnostics: [numenomics-lower/src/effects.rs](../crates/numenomics-lower/src/effects.rs), [numenomics-diag/src/psis.rs](../crates/numenomics-diag/src/psis.rs)
+- Existing legacy solver assets: [numenomics-ir/src/ode.rs](../crates/numenomics-ir/src/ode.rs) (note: the existing Boost-exact `Rk45` solver lives in `numenomics-ir`, not `numenomics-kernels`), [numenomics-ir/src/wiener.rs](../crates/numenomics-ir/src/wiener.rs)
 
 > **Key Audit Finding — Layer Skew Is Bigger Than IR Gaps:**
 > `DistFamily` already declares **25 distributions** and `Support` already declares **10 supports**, yet end-to-end execution lags sharply behind the IR:
@@ -100,7 +100,7 @@ All statuses below are grounded directly in the current codebase:
 | Log-normal / log-transformed positive regression (earnings) | 12 | `Supported Today` (ref) / `Gap` (runtime) | `log_normal` exists in IR + `ref` + `PriorPredictive`; missing from `passes/src/runtime.rs`. |
 | Hurdle / two-stage regression (positive continuous outcomes) | 15 | `Gap (op + dist)` | Needs `select` + `log_mix` (or `bernoulli_logit` + `log_normal` conditional on `y > 0`). |
 | Missing data & simple/multiple imputation | 17 | `In Progress (Gate 4)` | `mi()` landing in Gate 4. |
-| Causal inference, potential outcomes, `do()` interventions, propensity/matching | 18–21 | `Supported Today` | `Condition` (`do`) handler exists in [effects.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-lower/src/effects.rs#L334) + `emit` for ATE/ATT. |
+| Causal inference, potential outcomes, `do()` interventions, propensity/matching | 18–21 | `Supported Today` | `Condition` (`do`) handler exists in [effects.rs](../crates/numenomics-lower/src/effects.rs) + `emit` for ATE/ATT. |
 | Multilevel regression & Poststratification (MRP) | 17, 22 | `Supported Today` (partial) | Hierarchical `Set` dims + `emit` work; needs unseen-group `predict(fit, poststrat_df)` & `.numfit` artifact persistence. |
 | Out-of-sample prediction, `posterior_epred`, `posterior_predict`, `LOO-CV` | 9, 11 | `Supported Today` (partial) | `PriorPredictive` + `PointwiseLogLik` + `compute_hz_psis`; needs unified `predict(fit, newdata)` (including posterior predictive draw loop). |
 
@@ -121,7 +121,7 @@ All statuses below are grounded directly in the current codebase:
 | Censored, truncated, & missing-data case studies | §6 | `In Progress (Gate 4)` | `\| trunc`, `\| cens`, `mi()` landing in Gate 4. |
 | Time-series / AR(1) / state-space / random walk forecasting | §6, §8 | `Supported Today` (ref) / `Gap (runtime + Pass 4)` | `Seq` dims, `scan`/`scan_all`, `LinOp::StateSpace` exist in IR + `ref`; need `StateSpace` Kalman lowering in Pass 4 & runtime. |
 | Model comparison, stacking, & Bayesian model averaging | §8 | `Gap (workflow)` | Needs `loo_compare` (ELPD diff + SE) and `stacking_weights` in `numenomics-diag`. |
-| Sub-model debugging via `optimize=0..7` and `numenomics bisect` | §3 | `Supported Today` | Already exposed in `numenomics-cli` ([lib.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-cli/src/lib.rs#L156-L165)). |
+| Sub-model debugging via `optimize=0..7` and `numenomics bisect` | §3 | `Supported Today` | Already exposed in `numenomics-cli` ([lib.rs](../crates/numenomics-cli/src/lib.rs)). |
 
 ---
 
@@ -168,7 +168,7 @@ This is the **smallest greenfield addition** to `numenomics-model` / `numenomics
 | `multinomial_logit(logits)` | 1 | 1 | Yes | SR2 Ch. 11, BDA3 Ch. 16 |
 | `ordered_logistic(eta, c)` | 2 | 0 | Yes | SR2 Ch. 12, ROS Ch. 15 (cutpoints `ordered[K-1]`) |
 | `ordered_probit(eta, c)` | 2 | 0 | Yes | ROS Ch. 15 |
-| `wiener(alpha, ndt, beta, delta)` | 4 | 0 | No | Reuse existing [numenomics-ir/src/wiener.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-ir/src/wiener.rs) (optional bonus, already paid for!) |
+| `wiener(alpha, ndt, beta, delta)` | 4 | 0 | No | Reuse existing [numenomics-ir/src/wiener.rs](../crates/numenomics-ir/src/wiener.rs) (optional bonus, already paid for!) |
 | `lkj_corr(eta)` | 1 | 2 | No | Optional convenience; prefer `lkj_corr_chol` as canonical |
 
 > **Design Note — Zero-Inflated / Hurdle / Finite Mixtures:** Do **not** explode `DistFamily` with `zi_poisson`, `zi_neg_binomial_2`, `hurdle_poisson`, `hurdle_gamma`, `hurdle_lognormal`, `gmm_normal`, etc. A single **`log_mix(p, lp1, lp2)`** primitive (plus `Dist::lcdf`/`Dist::lccdf` from Gate 4) expresses every zero-inflated, hurdle, and K-component finite mixture cleanly—while keeping `DistFamily` small and auditable!
@@ -179,7 +179,7 @@ This is the **smallest greenfield addition** to `numenomics-model` / `numenomics
 
 **Already present (no IR change needed):**
 - `log_sum_exp(x, Dim)` — already `ReduceOp::LogSumExp`!
-- `inv_logit(x)` — already aliased to `MapOp::Sigmoid` in [lower.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-syntax/src/lower.rs#L1371)!
+- `inv_logit(x)` — already aliased to `MapOp::Sigmoid` in [lower.rs](../crates/numenomics-syntax/src/lower.rs)!
 - `rbf`, `matern32`, `matern52`, `linear_kernel` — already `GpKernel` variants in `LinOp::Kernel`!
 - `select(cond, a, b)` — already guarded `MapOp::Select`!
 
@@ -196,7 +196,7 @@ This is the **smallest greenfield addition** to `numenomics-model` / `numenomics
 | `GpKernel::OrnsteinUhlenbeck` & `GpKernel::Periodic` | Extend `GpKernel` enum (+ precomputed distance-matrix overload) | Phylogenetic OU / oceanic islands (SR2 Ch. 14) and periodic GPs (BDA3 Ch. 21 births). |
 | `cov_exp_quad(x, alpha, rho)` / `cov_exp_quad_dist(D, alpha, rho)` | Syntax aliases / `LinOp::Kernel` lowering | Familiar Stan/Rethinking GP surface syntax; distance-matrix overload for spatial/phylo trees. |
 | `b_spline(x, knots, degree)` | `KernelId("b_spline")` (Data-stage constant fold!) | B-splines & GAMs (SR2 Ch. 4, BDA3 Ch. 20) — zero runtime param-stage AD cost when knots are Data! |
-| `ode_rk45(rhs, y0, t0, ts, theta, tol)` | `KernelId("ode_rk45")` reusing [numenomics-ir/src/ode.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-ir/src/ode.rs) | Lotka-Volterra (SR2 Ch. 16, BW), SIR epidemics (BW), non-stiff PK/PD (BDA3 Ch. 19). |
+| `ode_rk45(rhs, y0, t0, ts, theta, tol)` | `KernelId("ode_rk45")` reusing [numenomics-ir/src/ode.rs](../crates/numenomics-ir/src/ode.rs) | Lotka-Volterra (SR2 Ch. 16, BW), SIR epidemics (BW), non-stiff PK/PD (BDA3 Ch. 19). |
 | `ode_bdf(...)` | `KernelId("ode_bdf")` (Wave 3) | Stiff PK/PD & epidemic ODEs (BDA3 Ch. 19, BW). |
 | `dist_lcdf` / `dist_lccdf` | Gate 4 (`In Progress`) | Truncation `\| trunc(lo, hi)` and censoring `\| cens(lo, hi)`. |
 
@@ -204,10 +204,10 @@ This is the **smallest greenfield addition** to `numenomics-model` / `numenomics
 
 | Primitive | Current Status | Action Needed |
 | :--- | :--- | :--- |
-| `PriorPredictive` | `Supported Today` ([effects.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-lower/src/effects.rs#L37)) | Add `MvNormalPrec` & `LkjCorrChol` + new Wave 1/2 dist samplers. |
-| `PointwiseLogLik` | `Supported Today` ([effects.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-lower/src/effects.rs#L251)) | Support `\| trunc`, `\| cens`, `log_mix` observed factors; expose via CLI/MCP `num_loo`. |
-| `Condition` (`do` / counterfactual) | `Supported Today` ([effects.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-lower/src/effects.rs#L334)) | Wire into R/Python bindings. |
-| `compute_hz_psis` (PSIS-LOO) | `Supported Today` ([psis.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-diag/src/psis.rs)) | Add `waic`, `loo_compare` (ELPD diff + SE), and `stacking_weights` helpers; expose `numenomics loo --json`. |
+| `PriorPredictive` | `Supported Today` ([effects.rs](../crates/numenomics-lower/src/effects.rs)) | Add `MvNormalPrec` & `LkjCorrChol` + new Wave 1/2 dist samplers. |
+| `PointwiseLogLik` | `Supported Today` ([effects.rs](../crates/numenomics-lower/src/effects.rs)) | Support `\| trunc`, `\| cens`, `log_mix` observed factors; expose via CLI/MCP `num_loo`. |
+| `Condition` (`do` / counterfactual) | `Supported Today` ([effects.rs](../crates/numenomics-lower/src/effects.rs)) | Wire into R/Python bindings. |
+| `compute_hz_psis` (PSIS-LOO) | `Supported Today` ([psis.rs](../crates/numenomics-diag/src/psis.rs)) | Add `waic`, `loo_compare` (ELPD diff + SE), and `stacking_weights` helpers; expose `numenomics loo --json`. |
 | `PosteriorPredictive` & `predict(fit, newdata)` | **Gap** | Evaluate `Model` observed dists + `emit` (including MRP poststratification & unseen hierarchical groups drawn from the conditional prior). |
 | `.numfit` artifact serialization | **Gap** (RFC-001 §2) | Bundle `model_hash`, bound metadata, draws, `explain()` plan, and `log_lik` summary for offline `predict()` / `loo()`. |
 | `SbcRunner` (Simulation-Based Calibration) | **Gap** | Automate `PriorPredictive` → `sample` → rank statistic & ECDF uniformity test (`numenomics sbc --json` + MCP tool). |
@@ -222,7 +222,7 @@ This is the **smallest greenfield addition** to `numenomics-model` / `numenomics
 | **Wave 1** | **Gate 4.5a** (GLM & Parity Closure) | Close `passes/src/runtime.rs` to cover all 25 existing `DistFamily` + 4 vector bijectors (`OrderedExp`, `Simplex`, `ZeroSum`, `CholCorr`); add `LkjCorrChol` to `ref` & `effects`; add `diag_pre_multiply`, `cholesky`, `softmax`, `cumsum`, `normal_cdf`/`Phi_approx`, `log_diff_exp`. | ~85% of SR2, ROS, and BDA3 (every GLM, varying slopes, LKJ, dyads, monotonic predictors, horseshoe, Dirichlet). | Zero `UnsupportedOperation` on all Wave 1 golden `.num` models across `ref`, `PriorPredictive`, and `ReducedPosterior`. |
 | **Wave 2** | **Gate 4.5b** (Discrete-Count, Mixtures & Workflow) | Add `neg_binomial_2(_log)`, `beta_binomial(_logit)`, `multinomial(_logit)`, `ordered_logistic`, `ordered_probit`, `weibull`, `scaled_inv_chi_square`, and `log_mix` (with `lcdf`/`lccdf` from Gate 4). Ship `PosteriorPredictive`, `.numfit`, `predict(fit, newdata)` (MRP), `loo`/`waic`/`loo_compare`/`stacking_weights` CLI+MCP commands, and `SbcRunner`. | **100% of ROS**, **100% of non-ODE SR2**, **100% of BW workflow primitives**. | All count/mixture/ordered/survival models match `ref` & analytic moments; SBC rank uniformity passes on Eight Schools & logistic regression; MRP `emit` works on unseen strata. |
 | **Wave 3** | **Gate 5a** (Spatial, Phylo, Splines & State-Space) | Add `GpKernel::OrnsteinUhlenbeck`, `GpKernel::Periodic`, precomputed distance-matrix GP lowering, `b_spline` Data-stage kernel, `UnitVector` support (if BDA3 directional required), Pass 3 exact HMM elimination, and Pass 4 `LinOp::StateSpace` Kalman collapse. | Remaining SR2 Ch. 14/16, BDA3 Ch. 20–21, BW time-series/HMM models. | Exact log-density match vs `ref` + certificate check on HMM and Kalman; GP spatial/phylo models recover hyperparameters on simulated data. |
-| **Wave 4** | **Gate 5b** (ODEs & Optional Legacy Dists) | Promote [numenomics-ir/src/ode.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-ir/src/ode.rs) (`Rk45`) behind `KernelId("ode_rk45")` with recorded adjoints; add `ode_bdf` for stiff PK/PD/SIR; optional `wiener` & `inv_wishart`. | **100% of all four books** (Lotka-Volterra, SIR, PK/PD, DDM). | Lynx-Hare Lotka-Volterra and SIR `.num` models match `numenomics-ir` `Rk45` reference to machine precision and recover posterior parameters. |
+| **Wave 4** | **Gate 5b** (ODEs & Optional Legacy Dists) | Promote [numenomics-ir/src/ode.rs](../crates/numenomics-ir/src/ode.rs) (`Rk45`) behind `KernelId("ode_rk45")` with recorded adjoints; add `ode_bdf` for stiff PK/PD/SIR; optional `wiener` & `inv_wishart`. | **100% of all four books** (Lotka-Volterra, SIR, PK/PD, DDM). | Lynx-Hare Lotka-Volterra and SIR `.num` models match `numenomics-ir` `Rk45` reference to machine precision and recover posterior parameters. |
 
 ---
 
@@ -358,9 +358,9 @@ numenomics-diag::sbc::evaluate(ranks, test_quantities)    // Talts 2018 + Säily
 
 ## 6. `posteriordb`, `brms`, and `bayesfam` Closure Audit
 
-> **Scope & Grounding:** Audited against the live `numenomics-model` IR ([types.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-model/src/types.rs), [factor.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-model/src/factor.rs), [expr.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-model/src/expr.rs)) and Sections 1–5 above. **Only genuinely missing / net-new items** are proposed as new primitives; items already declared in IR or already queued in Sections 2 and 5 are cross-referenced rather than duplicated.
+> **Scope & Grounding:** Audited against the `numenomics-model` IR ([types.rs](../crates/numenomics-model/src/types.rs), [factor.rs](../crates/numenomics-model/src/factor.rs), [expr.rs](../crates/numenomics-model/src/expr.rs)) and Sections 1–5 above. **Only genuinely missing / net-new items** are proposed as new primitives; items already declared in IR or already queued in Sections 2 and 5 are cross-referenced rather than duplicated.
 >
-> **Note on `DistModifier`:** `Trunc`, `Cens`, and `Mi` are already implemented in [factor.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-model/src/factor.rs#L376-L398).
+> **Note on `DistModifier`:** `Trunc`, `Cens`, and `Mi` are already implemented in [factor.rs](../crates/numenomics-model/src/factor.rs).
 >
 > **Catalog Grounding:** `stan-dev/posteriordb` comprises ~120 representative Stan models and ~147 posteriors (Magnusson et al., [arXiv:2407.04967](https://arxiv.org/abs/2407.04967), *AISTATS* 2025). The table below audits every major unique model family; automated per-file `.stan` conformance should be verified against a local clone of `stan-dev/posteriordb`.
 
@@ -378,7 +378,7 @@ numenomics-diag::sbc::evaluate(ranks, test_quantities)    // Talts 2018 + Säily
 | **Bayesian neural networks** (`bnn`) | `Supported` (`Contract` + `MapOp::{Tanh, Relu}` + `normal`) | None (pure composition of existing IR ops). |
 | **Time series & stochastic volatility** (`arK`, `arma11`, `garch11`) | `Gap (Scan lag window)` | `ExprKind::Scan` currently carries a single `carry_var: VarId`. General `AR(K)` and `GARCH(p, q)` need **lag-window / vector-carry `Scan`** (or `lag(x, k)` indexing) — queued in **Gate 5b**. |
 | **Legacy covariance priors** (any Stan models using `wishart` / `inv_wishart`) | `Gap (optional dist)` | Sec. 2 noted `inv_wishart` as low-priority Wave 3; pair with `wishart(nu, S)` only if literal legacy Stan reproduction is required. |
-| **Non-stiff ODEs** (`hudson_lynx_hare` / `lotka_volterra`, `sir`, `one_comp_mm_elim_abs`) | `Wave 4` (`ode_rk45` wrapping [ode.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-ir/src/ode.rs)) | Expose existing Boost-exact `Rk45` forward-sensitivity solver behind `KernelId("ode_rk45")` — queued in **Gate 5b**. |
+| **Non-stiff ODEs** (`hudson_lynx_hare` / `lotka_volterra`, `sir`, `one_comp_mm_elim_abs`) | `Wave 4` (`ode_rk45` wrapping [ode.rs](../crates/numenomics-ir/src/ode.rs)) | Expose existing Boost-exact `Rk45` forward-sensitivity solver behind `KernelId("ode_rk45")` — queued in **Gate 5b**. |
 | **Stiff / high-curvature ODEs** (`soil_incubation` / `soil_carbon`, stiff PK/PD) | `Wave 4` (`ode_bdf`) | Add BDF stiff ODE solver kernel `KernelId("ode_bdf")` — queued in **Gate 5b** (note: `algebra_solver` is also optional only for steady-state PK/PD models outside core `posteriordb`). |
 
 ### 6.2 `brms` & `bayesfam` Response Families Audit (Net-New Beyond Sec. 2 & 5)
@@ -395,7 +395,7 @@ numenomics-diag::sbc::evaluate(ranks, test_quantities)    // Talts 2018 + Säily
 | `gen_extreme_value(mu, sigma, xi)` (`gev`) | `brms` | Extreme values, `ℝ` (bounded when `xi != 0`) | **Net-new** | **Add to Gate 5a** (`DistFamily::GenExtremeValue`; guarded `select` for `xi → 0` Gumbel branch). |
 | `dirichlet_multinomial(n, alpha)` | `brms` / `bayesfam` / Stan | Overdispersed multinomial counts | **Net-new** | **Add to Gate 5a** (`DistFamily::DirichletMultinomial`; closed-form via `lgamma`, avoids discrete latent blowup). |
 | `von_mises(mu, kappa)` | `brms` | Circular, `[-π, π]` | **Net-new** | **Add to Gate 5a** (`DistFamily::VonMises`; requires `log_bessel_i0` kernel + `tan_half_inv` link). |
-| `wiener(alpha, ndt, beta, delta)` | `brms` | Drift-diffusion RT + choice | Queued in Sec. 2 (already built in [wiener.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-ir/src/wiener.rs)) | **Gate 5b** — wrap existing `numenomics-ir/src/wiener.rs` exact density + Girsanov drift collapse. |
+| `wiener(alpha, ndt, beta, delta)` | `brms` | Drift-diffusion RT + choice | Queued in Sec. 2 (already built in [wiener.rs](../crates/numenomics-ir/src/wiener.rs)) | **Gate 5b** — wrap existing `numenomics-ir/src/wiener.rs` exact density + Girsanov drift collapse. |
 | `sratio`, `cratio`, `acat` | `brms` | Non-cumulative ordinal | **Net-new** | **Add to Gate 5a** as compact ordinal helpers/variants (`ordered_sratio`, `ordered_cratio`, `ordered_acat`) reusing `ordered[K-1]` cutpoints + link. |
 | `lomax(alpha, lambda)` | `bayesfam` | Heavy-tailed positive / Pareto II, `(0, ∞)` | **Net-new** | **Optional / low-priority** (`DistFamily::Lomax`; 3-line closed-form log-PDF). |
 | `generalized_gamma(mu, sigma, q)`, `generalized_normal(mu, alpha, beta)` | `bayesfam` | Flexible positive / symmetric | **Net-new** | **Optional / low-priority** (`generalized_normal` subsumes `normal` at `beta=2` & `laplace` at `beta=1`). |
@@ -410,13 +410,13 @@ numenomics-diag::sbc::evaluate(ranks, test_quantities)    // Talts 2018 + Säily
 
 | Feature / Link | Source | Current Status | Action / IR Representation |
 | :--- | :---: | :--- | :--- |
-| `identity`, `log`, `logit`, `softplus`, `sqrt`, `inverse`, `1/mu^2` | `brms` | **Already in IR** | Covered by `MapOp::{Exp, Sigmoid, Softplus, Square, Inv, Pow}` in [expr.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-model/src/expr.rs#L61-L113). |
+| `identity`, `log`, `logit`, `softplus`, `sqrt`, `inverse`, `1/mu^2` | `brms` | **Already in IR** | Covered by `MapOp::{Exp, Sigmoid, Softplus, Square, Inv, Pow}` in [expr.rs](../crates/numenomics-model/src/expr.rs). |
 | `probit` / `probit_approx` (`Phi`, `Phi_approx`), `cloglog`, `cauchit` | `brms` / `bayesfam` | Queued in Sec. 2 & 5 | `MapOp::NormalCdf`, `MapOp::PhiApprox`, `MapOp::Atan` (for `cauchit_inv`), `expm1` (for stable `cloglog_inv`). |
 | `tan_half` (`2 * atan(eta)`) | `brms` (`von_mises`) | **Net-new** | Sugar over **`MapOp::Atan`** (same op needed for `cauchit_inv`!). |
 | `logm1` (`ln(x - 1)` / inverse `1 + exp(eta)`) | `brms` (`student_t` `nu` default) | **Net-new (trivial sugar)** | Lower inverse directly to `1 + exp(eta)`; no new `MapOp` needed. |
 | `log_bessel_i0(x)` & `erfcx(x)` | `brms` (`von_mises`, `exgaussian`) | **Net-new** | Scalar math kernels / `MapOp` with analytic derivatives (`I₁/I₀` for `log_bessel_i0`, `2x·erfcx(x) - 2/√π` for `erfcx`). |
-| **`\| weight(w)`** (observation weights) | `brms` / `posteriordb` | **Net-new** | **Add `DistModifier::Weight(ExprId)`** in [factor.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-model/src/factor.rs#L376). Multiplies factor log-density (and `LogQuad` precision/linear/constant terms) by `w >= 0`. |
-| `\| trunc`, `\| cens`, `\| mi` | `brms` | **Already in IR** | `DistModifier::{Trunc, Cens, Mi}` landed in [factor.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-model/src/factor.rs#L376-L398). |
+| **`\| weight(w)`** (observation weights) | `brms` / `posteriordb` | **Net-new** | **Add `DistModifier::Weight(ExprId)`** in [factor.rs](../crates/numenomics-model/src/factor.rs). Multiplies factor log-density (and `LogQuad` precision/linear/constant terms) by `w >= 0`. |
+| `\| trunc`, `\| cens`, `\| mi` | `brms` | **Already in IR** | `DistModifier::{Trunc, Cens, Mi}` landed in [factor.rs](../crates/numenomics-model/src/factor.rs). |
 | `mo()` monotonic effects | `brms` | Queued in Sec. 2 | Express via `simplex[K]` + `cumsum` (`ScanOutput::All`). |
 | `me()` measurement error | `brms` | **Already expressible** | Latent `x_true ~ normal(...)` + observed `x_obs ~ normal(x_true, sdx)` (paired with `mi()` when missing). |
 | `mm()` multi-membership random effects | `brms` | **Already expressible** | Weighted `Gather` sum `Σ w_m * u[g_m]` or sparse `LinOp::Congruence` with membership matrix `Z` (no new IR). |
@@ -444,9 +444,9 @@ numenomics-diag::sbc::evaluate(ranks, test_quantities)    // Talts 2018 + Säily
 
 | Solver / Feature | Reuse Asset / Design | Models Unlocked |
 | :--- | :--- | :--- |
-| **`ode_rk45`** (`KernelId`) | Wrap existing Boost-exact forward-sensitivity solver in [numenomics-ir/src/ode.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-ir/src/ode.rs) | `hudson_lynx_hare` / `lotka_volterra`, `sir`, `one_comp_mm_elim_abs`, non-stiff PK/PD |
+| **`ode_rk45`** (`KernelId`) | Wrap existing Boost-exact forward-sensitivity solver in [numenomics-ir/src/ode.rs](../crates/numenomics-ir/src/ode.rs) | `hudson_lynx_hare` / `lotka_volterra`, `sir`, `one_comp_mm_elim_abs`, non-stiff PK/PD |
 | **`ode_bdf`** (`KernelId`) | Add stiff BDF solver with Jacobian sensitivities | `soil_incubation` (`soil_carbon`), stiff PK/PD & epidemic ODEs |
-| **`wiener`** (`DistFamily`) | Wrap existing exact first-passage density & Girsanov drift collapse in [numenomics-ir/src/wiener.rs](file:///home/m0hawk/.t3/worktrees/numenomics/feat-numenomics-ppl-v2-eebad559a0ed6538/numenomics/crates/numenomics-ir/src/wiener.rs) | `brms` Wiener drift-diffusion models |
+| **`wiener`** (`DistFamily`) | Wrap existing exact first-passage density & Girsanov drift collapse in [numenomics-ir/src/wiener.rs](../crates/numenomics-ir/src/wiener.rs) | `brms` Wiener drift-diffusion models |
 | **`Scan` lag window `K`** | Extend `ExprKind::Scan` with lag window `K` / vector carry state (preserving static `N30` checks) | `posteriordb` `arK`, `arma11`, `garch11`; `brms` `ar(p)`, `ma(q)`, `arma(p, q)` |
 
 #### Explicitly Deferred / Optional / Derived

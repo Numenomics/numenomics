@@ -23,7 +23,9 @@ use numenomics_lower::{
     try_count_state_coords,
 };
 use numenomics_model::{DecisionStatus, Model, Outcome, Support, VarKind};
-use numenomics_passes::{BoundData, CompileOptions, ReducedPosterior, compile_plan};
+use numenomics_passes::{
+    BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan_for_data,
+};
 use numenomics_ref::{DataEnv, ParamEnv, RefInterpreter};
 use numenomics_stan_import::import_stan;
 use numenomics_syntax::{CompileError, ModuleRegistry, compile_source, format_source};
@@ -163,6 +165,13 @@ fn flatten_json_ints(val: &Value, key: &str, out: &mut Vec<i64>) -> Result<(), S
             "expected integer/bool or array for `{key}`, got {other}"
         )),
     }
+}
+
+fn normalized_explain_text(plan: &CompiledPlan, bound: &BoundData) -> String {
+    let orig_dim =
+        try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
+    let reduced_dim = try_count_reduced_coords(plan, &bound.dim_sizes);
+    normalize_explain_dim_header(&plan.explain(&bound.dim_sizes), orig_dim, reduced_dim)
 }
 
 fn parse_bound_data(data_json: &str, model: &Model) -> Result<BoundData, String> {
@@ -450,18 +459,20 @@ pub unsafe extern "C" fn numenomics_ppl_explain(
             Ok(m) => m,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e.to_string()),
         };
-        let dim_sizes = match parse_bound_data(data_str, &m) {
-            Ok(b) => b.dim_sizes,
+        let bound = match parse_bound_data(data_str, &m) {
+            Ok(b) => b,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
         };
+        let dim_sizes = &bound.dim_sizes;
         let t0 = Instant::now();
-        let plan = match compile_plan(
+        let plan = match compile_plan_for_data(
             &m,
             CompileOptions {
                 optimize,
                 certified: true,
                 ..CompileOptions::default()
             },
+            Some(&bound),
         ) {
             Ok(p) => p,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e.to_string()),
@@ -471,11 +482,10 @@ pub unsafe extern "C" fn numenomics_ppl_explain(
             Ok(c) => c,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
         };
-        let orig_dim =
-            try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &dim_sizes);
-        let reduced_dim = try_count_reduced_coords(&plan, &dim_sizes);
+        let orig_dim = try_count_state_coords(&plan.pre_density.state_vars, &plan.model, dim_sizes);
+        let reduced_dim = try_count_reduced_coords(&plan, dim_sizes);
         let explain_text =
-            normalize_explain_dim_header(&plan.explain(&dim_sizes), orig_dim, reduced_dim);
+            normalize_explain_dim_header(&plan.explain(dim_sizes), orig_dim, reduced_dim);
 
         let mut cert_digests: BTreeMap<(u8, String), VecDeque<String>> = BTreeMap::new();
         for step in plan.certificate_steps() {
@@ -587,7 +597,7 @@ pub unsafe extern "C" fn numenomics_ppl_audit(
             Ok(b) => b,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
         };
-        let plan = match compile_plan(&m, CompileOptions::default()) {
+        let plan = match compile_plan_for_data(&m, CompileOptions::default(), Some(&bound)) {
             Ok(p) => p,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e.to_string()),
         };
@@ -731,7 +741,7 @@ pub unsafe extern "C" fn numenomics_ppl_sample_with_mode(
             Ok(b) => b,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
         };
-        let plan = match compile_plan(&m, CompileOptions::default()) {
+        let plan = match compile_plan_for_data(&m, CompileOptions::default(), Some(&bound)) {
             Ok(p) => p,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e.to_string()),
         };
@@ -739,7 +749,7 @@ pub unsafe extern "C" fn numenomics_ppl_sample_with_mode(
             Ok(c) => c,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
         };
-        let explain_text = plan.explain(&bound.dim_sizes);
+        let explain_text = normalized_explain_text(&plan, &bound);
         let model_hash = plan.model_hash.to_hex();
         let dim_sizes = bound.dim_sizes.clone();
         let posterior = match ReducedPosterior::bind(plan, &bound) {
@@ -856,7 +866,7 @@ pub unsafe extern "C" fn numenomics_ppl_optimize(
             Ok(b) => b,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
         };
-        let plan = match compile_plan(&m, CompileOptions::default()) {
+        let plan = match compile_plan_for_data(&m, CompileOptions::default(), Some(&bound)) {
             Ok(p) => p,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e.to_string()),
         };
@@ -970,7 +980,7 @@ pub unsafe extern "C" fn numenomics_ppl_laplace(
             Ok(b) => b,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
         };
-        let plan = match compile_plan(&m, CompileOptions::default()) {
+        let plan = match compile_plan_for_data(&m, CompileOptions::default(), Some(&bound)) {
             Ok(p) => p,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e.to_string()),
         };
@@ -978,7 +988,7 @@ pub unsafe extern "C" fn numenomics_ppl_laplace(
             Ok(c) => c,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
         };
-        let explain_text = plan.explain(&bound.dim_sizes);
+        let explain_text = normalized_explain_text(&plan, &bound);
         let posterior = match ReducedPosterior::bind(plan, &bound) {
             Ok(p) => p,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
@@ -1091,7 +1101,7 @@ pub unsafe extern "C" fn numenomics_ppl_pathfinder(
             Ok(b) => b,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),
         };
-        let plan = match compile_plan(&m, CompileOptions::default()) {
+        let plan = match compile_plan_for_data(&m, CompileOptions::default(), Some(&bound)) {
             Ok(p) => p,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e.to_string()),
         };
@@ -1099,7 +1109,7 @@ pub unsafe extern "C" fn numenomics_ppl_pathfinder(
             Ok(c) => c,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_ORACLE_EVAL, e),
         };
-        let explain_text = plan.explain(&bound.dim_sizes);
+        let explain_text = normalized_explain_text(&plan, &bound);
         let posterior = match ReducedPosterior::bind(plan, &bound) {
             Ok(p) => p,
             Err(e) => return write_error(out_err, NUMENOMICS_ERR_INVALID_ARG, e),

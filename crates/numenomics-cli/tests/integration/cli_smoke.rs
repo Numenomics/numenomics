@@ -956,3 +956,423 @@ fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
         }
     }
 }
+
+fn make_collinear_design_json(n: u32, p: u32) -> serde_json::Value {
+    let mut x = Vec::with_capacity((n * p) as usize);
+    let mut y = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let base = (f64::from(i) - f64::from(n) * 0.5) / f64::from(n).max(1.0);
+        let mut row = Vec::with_capacity(p as usize);
+        for j in 0..p {
+            let eps = f64::from((i * 13 + j * 7 + 3) % 11) * 1e-2 - 0.05;
+            let val = if j == 0 { base } else { base + 0.08 * eps };
+            row.push(val);
+            x.push(val);
+        }
+        let noise = f64::from((i * 17 + 5) % 9) * 0.05 - 0.2;
+        y.push(0.5 + 1.2 * row[0] - 0.4 * row[1] + noise);
+    }
+    serde_json::json!({
+        "dims": { "N": n, "P": p },
+        "X": x,
+        "y": y,
+    })
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_collinear_regression_fires_thin_qr_and_ablates() {
+    let model_src = r"
+module test.cli_thin_qr
+
+model linreg[N, P](X: real[N, P], y: real[N]) {
+    alpha ~ normal(0, 5)
+    beta: real[P] ~ normal(0, 2)
+    sigma: positive ~ exponential(1)
+    plate i in N {
+        observe y[i] ~ normal(alpha + dot(X[i], beta), sigma)
+    }
+}
+";
+    let dir = TempDir::new("cli_thin_qr");
+    let model_path = dir.write("linreg.num", model_src);
+    let data_val = make_collinear_design_json(24, 3);
+    let data_path = dir.write("data.json", &data_val.to_string());
+    let newdata_val = serde_json::json!({
+        "dims": { "N": 4, "P": 3 },
+        "X": [0.1, 0.11, 0.09, -0.2, -0.19, -0.21, 0.3, 0.31, 0.29, 0.0, 0.01, -0.01],
+    });
+    let newdata_path = dir.write("newdata.json", &newdata_val.to_string());
+    let fit_path = dir.path.join("linreg.numfit");
+    let model_str = model_path.to_str().expect("utf8 model path");
+    let data_str = data_path.to_str().expect("utf8 data path");
+    let newdata_str = newdata_path.to_str().expect("utf8 newdata path");
+    let fit_str = fit_path.to_str().expect("utf8 fit path");
+
+    // 1. `explain --data` fires Pass 5 `thin_qr` automatically.
+    let exp_out = run_cli(&s(&["explain", model_str, "--data", data_str, "--json"]))
+        .expect("explain collinear regression");
+    let exp_doc: serde_json::Value = serde_json::from_str(&exp_out).expect("explain JSON");
+    let decisions = exp_doc["decisions"].as_array().expect("decisions");
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d["rule"] == "pass5.thin_qr" && d["status"] == "fired"),
+        "expected pass5.thin_qr to fire with collinear X:\n{exp_out}"
+    );
+
+    // 2. `--ablate-pass thin_qr` suppresses `thin_qr`.
+    let exp_abl_out = run_cli(&s(&[
+        "explain",
+        model_str,
+        "--data",
+        data_str,
+        "--ablate-pass",
+        "thin_qr",
+        "--json",
+    ]))
+    .expect("explain --ablate-pass thin_qr");
+    let exp_abl_doc: serde_json::Value =
+        serde_json::from_str(&exp_abl_out).expect("ablated explain JSON");
+    let abl_decisions = exp_abl_doc["decisions"].as_array().expect("abl decisions");
+    assert!(
+        !abl_decisions
+            .iter()
+            .any(|d| d["rule"] == "pass5.thin_qr" && d["status"] == "fired"),
+        "expected --ablate-pass thin_qr to suppress pass5.thin_qr:\n{exp_abl_out}"
+    );
+
+    // 3. `plan --data` emits a valid `inference-plan/v3` carrying the Thin-QR rewrite witness.
+    let plan_out = run_cli(&s(&["plan", model_str, "--data", data_str, "--json"]))
+        .expect("plan collinear regression");
+    let plan_doc: serde_json::Value = serde_json::from_str(&plan_out).expect("plan JSON");
+    assert_eq!(plan_doc["schema"], "inference-plan/v3");
+    let witnesses = plan_doc["schedule"]["rewrite_witnesses"]
+        .as_array()
+        .expect("rewrite_witnesses");
+    assert!(
+        witnesses.iter().any(|w| w["rule"] == "pass5.thin_qr"),
+        "expected pass5.thin_qr witness in plan:\n{plan_out}"
+    );
+
+    // 4. `sample --data` fires Thin-QR, reconstructs original `beta[0..3]`, and feeds
+    //    `predict`, `loo`, and `priorsense` cleanly.
+    let sample_out = run_cli(&s(&[
+        "sample",
+        model_str,
+        "--data",
+        data_str,
+        "--chains",
+        "2",
+        "--warmup",
+        "40",
+        "--draws",
+        "40",
+        "--seed",
+        "42",
+        "--save-fit",
+        fit_str,
+        "--json",
+    ]))
+    .expect("sample collinear regression");
+    let sample_doc: serde_json::Value = serde_json::from_str(&sample_out).expect("sample JSON");
+    assert_eq!(sample_doc["ok"], true);
+    assert!(
+        sample_doc["certificates_verified"].as_u64().unwrap_or(0) >= 1,
+        "expected Thin-QR certificate verified during sample:\n{sample_out}"
+    );
+    let summary_names: Vec<&str> = sample_doc["summaries"]
+        .as_array()
+        .expect("summaries")
+        .iter()
+        .filter_map(|row| row["name"].as_str())
+        .collect();
+    assert!(
+        summary_names.contains(&"alpha")
+            && summary_names.contains(&"beta[0]")
+            && summary_names.contains(&"beta[1]")
+            && summary_names.contains(&"beta[2]")
+            && summary_names.contains(&"sigma"),
+        "expected original constrained parameter names in summaries, got: {summary_names:?}"
+    );
+    assert!(
+        !summary_names.iter().any(|n| n.contains("theta_qr")),
+        "internal Thin-QR auxiliary must not leak into summaries: {summary_names:?}"
+    );
+
+    let pred_out = run_cli(&s(&[
+        "predict",
+        fit_str,
+        "--newdata",
+        newdata_str,
+        "--kind",
+        "epred",
+        "--json",
+    ]))
+    .expect("predict epred after thin_qr");
+    let pred_doc: serde_json::Value = serde_json::from_str(&pred_out).expect("predict JSON");
+    assert_eq!(
+        pred_doc["summaries"].as_array().map(Vec::len),
+        Some(4),
+        "predict JSON:\n{pred_out}"
+    );
+
+    let loo_out =
+        run_cli(&s(&["loo", fit_str, "--data", data_str, "--json"])).expect("loo after thin_qr");
+    let loo_doc: serde_json::Value = serde_json::from_str(&loo_out).expect("loo JSON");
+    assert!(
+        loo_doc["elpd_loo"].as_f64().is_some_and(f64::is_finite),
+        "loo JSON:\n{loo_out}"
+    );
+
+    let ps_out = run_cli(&s(&["priorsense", fit_str, "--data", data_str, "--json"]))
+        .expect("priorsense after thin_qr");
+    let ps_doc: serde_json::Value = serde_json::from_str(&ps_out).expect("priorsense JSON");
+    assert!(
+        ps_doc["params"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "priorsense JSON:\n{ps_out}"
+    );
+
+    // 5. `sample --ablate-pass thin_qr` suppresses Thin-QR cleanly.
+    let sample_abl_out = run_cli(&s(&[
+        "sample",
+        model_str,
+        "--data",
+        data_str,
+        "--ablate-pass",
+        "thin_qr",
+        "--chains",
+        "2",
+        "--warmup",
+        "30",
+        "--draws",
+        "30",
+        "--seed",
+        "42",
+        "--json",
+    ]))
+    .expect("sample --ablate-pass thin_qr");
+    let sample_abl_doc: serde_json::Value =
+        serde_json::from_str(&sample_abl_out).expect("ablated sample JSON");
+    assert_eq!(sample_abl_doc["ok"], true);
+    assert_eq!(sample_abl_doc["certificates_verified"], 0);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_hierarchical_model_fires_partial_center_ablates_and_nested_pc_samples() {
+    let glmm_src = r"
+module test.cli_partial_center
+
+model glmm_pc[G, N](g: index[G][N], y: int[N]) {
+    mu ~ normal(0, 2)
+    tau: positive ~ half_normal(1)
+    plate j in G {
+        u[j] ~ normal(mu, tau)
+    }
+    plate i in N {
+        observe y[i] ~ bernoulli_logit(u[g[i]])
+    }
+}
+";
+    let glmm_data = r#"{"dims":{"G":3,"N":6},"g":[0,0,1,1,2,2],"y":[1,0,1,1,0,0]}"#;
+    let glmm_newdata = r#"{"dims":{"G":3,"N":2},"g":[0,2]}"#;
+
+    let dir = TempDir::new("cli_partial_center");
+    let model_path = dir.write("glmm.num", glmm_src);
+    let data_path = dir.write("data.json", glmm_data);
+    let newdata_path = dir.write("newdata.json", glmm_newdata);
+    let fit_path = dir.path.join("glmm.numfit");
+    let model_str = model_path.to_str().expect("utf8 model path");
+    let data_str = data_path.to_str().expect("utf8 data path");
+    let newdata_str = newdata_path.to_str().expect("utf8 newdata path");
+    let fit_str = fit_path.to_str().expect("utf8 fit path");
+
+    // 1. `explain --data` fires `pass5.partial_center`.
+    let exp_out = run_cli(&s(&["explain", model_str, "--data", data_str, "--json"]))
+        .expect("explain glmm_pc");
+    let exp_doc: serde_json::Value = serde_json::from_str(&exp_out).expect("explain JSON");
+    assert!(
+        exp_doc["decisions"]
+            .as_array()
+            .expect("decisions")
+            .iter()
+            .any(|d| d["rule"] == "pass5.partial_center" && d["status"] == "fired"),
+        "expected pass5.partial_center to fire:\n{exp_out}"
+    );
+
+    // 2. `--ablate-pass partial_center` suppresses `pass5.partial_center`.
+    let exp_abl_out = run_cli(&s(&[
+        "explain",
+        model_str,
+        "--data",
+        data_str,
+        "--ablate-pass",
+        "partial_center",
+        "--json",
+    ]))
+    .expect("explain --ablate-pass partial_center");
+    let exp_abl_doc: serde_json::Value =
+        serde_json::from_str(&exp_abl_out).expect("ablated explain JSON");
+    assert!(
+        !exp_abl_doc["decisions"]
+            .as_array()
+            .expect("abl decisions")
+            .iter()
+            .any(|d| d["rule"] == "pass5.partial_center" && d["status"] == "fired"),
+        "expected --ablate-pass partial_center to suppress pass5.partial_center:\n{exp_abl_out}"
+    );
+
+    // 3. `plan --data` emits valid `inference-plan/v3` carrying `pass5.partial_center`.
+    let plan_out =
+        run_cli(&s(&["plan", model_str, "--data", data_str, "--json"])).expect("plan glmm_pc");
+    let plan_doc: serde_json::Value = serde_json::from_str(&plan_out).expect("plan JSON");
+    assert_eq!(plan_doc["schema"], "inference-plan/v3");
+    assert!(
+        plan_doc["schedule"]["rewrite_witnesses"]
+            .as_array()
+            .expect("witnesses")
+            .iter()
+            .any(|w| w["rule"] == "pass5.partial_center"),
+        "expected pass5.partial_center witness in plan:\n{plan_out}"
+    );
+
+    // 4. `sample`, `predict`, `loo`, and `priorsense` reconstruct original `u[0..3]` cleanly.
+    let sample_out = run_cli(&s(&[
+        "sample",
+        model_str,
+        "--data",
+        data_str,
+        "--chains",
+        "2",
+        "--warmup",
+        "40",
+        "--draws",
+        "40",
+        "--seed",
+        "42",
+        "--save-fit",
+        fit_str,
+        "--json",
+    ]))
+    .expect("sample glmm_pc");
+    let sample_doc: serde_json::Value = serde_json::from_str(&sample_out).expect("sample JSON");
+    assert_eq!(sample_doc["ok"], true);
+    assert_eq!(sample_doc["certificates_verified"], 1);
+    let summary_names: Vec<&str> = sample_doc["summaries"]
+        .as_array()
+        .expect("summaries")
+        .iter()
+        .filter_map(|row| row["name"].as_str())
+        .collect();
+    assert!(
+        summary_names.contains(&"mu")
+            && summary_names.contains(&"tau")
+            && summary_names.contains(&"u[0]")
+            && summary_names.contains(&"u[1]")
+            && summary_names.contains(&"u[2]"),
+        "expected original constrained names in summaries, got: {summary_names:?}"
+    );
+    assert!(
+        !summary_names.iter().any(|n| n.contains("_pc")),
+        "internal partial-centering auxiliary leaked: {summary_names:?}"
+    );
+
+    let pred_out = run_cli(&s(&[
+        "predict",
+        fit_str,
+        "--newdata",
+        newdata_str,
+        "--kind",
+        "epred",
+        "--json",
+    ]))
+    .expect("predict epred after partial_center");
+    let pred_doc: serde_json::Value = serde_json::from_str(&pred_out).expect("pred json");
+    assert_eq!(
+        pred_doc["summaries"].as_array().map(Vec::len),
+        Some(2),
+        "pred JSON:\n{pred_out}"
+    );
+
+    let loo_out = run_cli(&s(&["loo", fit_str, "--data", data_str, "--json"]))
+        .expect("loo after partial_center");
+    let loo_doc: serde_json::Value = serde_json::from_str(&loo_out).expect("loo json");
+    assert!(
+        loo_doc["elpd_loo"].as_f64().is_some_and(f64::is_finite),
+        "loo JSON:\n{loo_out}"
+    );
+
+    let ps_out = run_cli(&s(&["priorsense", fit_str, "--data", data_str, "--json"]))
+        .expect("priorsense after partial_center");
+    let ps_doc: serde_json::Value = serde_json::from_str(&ps_out).expect("ps json");
+    assert!(
+        ps_doc["params"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "ps JSON:\n{ps_out}"
+    );
+
+    // 5. Nested hierarchical `nested_pc[H, J, N]` explains, audits, and samples cleanly.
+    let nested_src = r"
+module test.cli_nested_pc
+
+model nested_pc[H, J, N](
+    h: index[H][J],
+    j_idx: index[J][N],
+    y: int[N],
+) {
+    mu: real ~ normal(0.0, 3.0)
+    tau_v: positive ~ half_normal(1.5)
+    plate k in H {
+        v[k]: real ~ normal(mu, tau_v)
+        tau_u[k]: positive ~ half_normal(1.0)
+    }
+    plate j in J {
+        u[j]: real ~ normal(v[h[j]], tau_u[h[j]])
+    }
+    plate i in N {
+        observe y[i] ~ bernoulli_logit(u[j_idx[i]])
+    }
+}
+";
+    let nested_data = r#"{"dims":{"H":3,"J":6,"N":12},"h":[0,0,1,1,2,2],"j_idx":[0,0,1,2,2,3,4,4,5,5,0,3],"y":[1,0,1,1,0,0,1,1,0,1,0,1]}"#;
+    let nested_path = dir.write("nested_pc.num", nested_src);
+    let nested_data_path = dir.write("nested_data.json", nested_data);
+    let nested_str = nested_path.to_str().expect("utf8 nested path");
+    let nested_data_str = nested_data_path.to_str().expect("utf8 nested data path");
+
+    let nested_audit_out = run_cli(&s(&[
+        "audit",
+        nested_str,
+        "--data",
+        nested_data_str,
+        "--json",
+    ]))
+    .expect("audit nested_pc");
+    let nested_audit: serde_json::Value =
+        serde_json::from_str(&nested_audit_out).expect("nested audit JSON");
+    assert_eq!(nested_audit["passed"], true, "{nested_audit_out}");
+
+    let nested_sample_out = run_cli(&s(&[
+        "sample",
+        nested_str,
+        "--data",
+        nested_data_str,
+        "--chains",
+        "2",
+        "--warmup",
+        "30",
+        "--draws",
+        "30",
+        "--seed",
+        "42",
+        "--json",
+    ]))
+    .expect("sample nested_pc");
+    let nested_sample: serde_json::Value =
+        serde_json::from_str(&nested_sample_out).expect("nested sample JSON");
+    assert_eq!(nested_sample["ok"], true, "{nested_sample_out}");
+}

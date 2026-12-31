@@ -872,6 +872,139 @@ pub(crate) fn lower_post_constrained(
 ///
 /// # Errors
 /// Returns an error string if dimensions/data are missing or lowering fails.
+fn collect_modifier_exprs(m: &DistModifier, out: &mut Vec<ExprId>) {
+    match m {
+        DistModifier::Trunc(b) | DistModifier::Cens(b) => {
+            if let Some(lo) = b.lo {
+                out.push(lo);
+            }
+            if let Some(hi) = b.hi {
+                out.push(hi);
+            }
+        }
+        DistModifier::Mi { is_missing } => out.push(*is_missing),
+        DistModifier::Weight(w) => out.push(*w),
+        DistModifier::Chain(items) => {
+            for item in items {
+                collect_modifier_exprs(item, out);
+            }
+        }
+    }
+}
+
+/// Collects all deterministic variable IDs in `density` that are transitively reachable from
+/// active (unclaimed) factors or state-variable support bounds.
+///
+/// Traverses `density.exprs` iteratively with a shared visited `ExprId` set so deeply shared
+/// DAGs run in `O(|DAG|)` time. Reconstruction-only deterministic variables (such as
+/// `z = thin_qr.r_ast_inv(A) @ theta` when no factor reads `z` directly) are omitted so leading
+/// affine peeling can safely skip them.
+pub(crate) fn collect_live_det_vars(
+    density: &Density<numenomics_model::Constrained>,
+    model: &Model,
+    claimed_factors: &BTreeSet<FactorId>,
+) -> BTreeSet<VarId> {
+    let det_by_id: BTreeMap<VarId, ExprId> = density
+        .deterministic_vars
+        .iter()
+        .filter_map(|dv| dv.init.map(|init| (dv.id, init)))
+        .collect();
+    let mut visited_exprs = vec![false; density.exprs.len()];
+    let mut expr_stack = Vec::new();
+    let mut var_stack = Vec::new();
+
+    for sv in &density.state_vars {
+        expr_stack.extend(sv.ty.support.bound_exprs());
+    }
+    for f in &density.factors {
+        if claimed_factors.contains(&f.id) {
+            continue;
+        }
+        match &f.kind {
+            FactorKind::Dist { value, args, .. } => {
+                expr_stack.push(*value);
+                expr_stack.extend(args.iter().copied());
+            }
+            FactorKind::Potential { expr, .. } => {
+                expr_stack.push(*expr);
+            }
+            FactorKind::LogQuad {
+                block,
+                precision,
+                linear,
+                constant,
+            } => {
+                var_stack.extend(block.iter().copied());
+                precision.collect_exprs(&mut expr_stack);
+                expr_stack.push(*linear);
+                expr_stack.push(*constant);
+            }
+            FactorKind::Table {
+                finite_vars,
+                logits,
+            } => {
+                var_stack.extend(finite_vars.iter().copied());
+                expr_stack.push(*logits);
+            }
+        }
+        if let Some(m) = &f.modifier {
+            collect_modifier_exprs(m, &mut expr_stack);
+        }
+    }
+
+    let mut live = BTreeSet::new();
+    loop {
+        while let Some(eid) = expr_stack.pop() {
+            let idx = eid.0 as usize;
+            if idx >= visited_exprs.len() || visited_exprs[idx] {
+                continue;
+            }
+            visited_exprs[idx] = true;
+            let Some(node) = density.exprs.get(eid) else {
+                continue;
+            };
+            match &node.kind {
+                ExprKind::Atom {
+                    atom: Atom::Ref(vid),
+                    ..
+                } => var_stack.push(*vid),
+                ExprKind::Atom { .. } => {}
+                ExprKind::Map { args, .. } => expr_stack.extend(args.iter().copied()),
+                ExprKind::Call { kernel, args } => {
+                    expr_stack.extend(args.iter().copied());
+                    if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                        && let Some(ode) = model.user_ode(ode_id)
+                    {
+                        expr_stack.push(ode.rhs);
+                    }
+                }
+                ExprKind::Reduce { arg, .. } => expr_stack.push(*arg),
+                ExprKind::Gather { source, index, .. } => {
+                    expr_stack.push(*source);
+                    expr_stack.push(*index);
+                }
+                ExprKind::Contract { inputs, .. } => {
+                    expr_stack.extend(inputs.iter().map(|(e, _)| *e));
+                }
+                ExprKind::Scan { init, body, .. } => {
+                    expr_stack.push(*init);
+                    expr_stack.push(*body);
+                }
+                ExprKind::LinOp(lo) => lo.collect_exprs(&mut expr_stack),
+            }
+        }
+        let Some(vid) = var_stack.pop() else {
+            break;
+        };
+        if let Some(&init) = det_by_id.get(&vid)
+            && live.insert(vid)
+        {
+            expr_stack.push(init);
+        }
+    }
+    live
+}
+
 pub(crate) fn lower_post_constrained_peeled(
     plan: &CompiledPlan,
     data: &BoundData,
@@ -892,6 +1025,7 @@ pub(crate) fn lower_post_constrained_peeled(
         .iter()
         .map(|nc| (nc.centered_var, nc))
         .collect();
+    let live_dets = collect_live_det_vars(density, &plan.model, claimed_factors);
     let det_topo_order = topo_sort_deterministic_vars(density, &plan.model, &nc_by_centered)?;
     let empty_pc = BTreeMap::new();
     let empty_qr = BTreeMap::new();
@@ -902,6 +1036,9 @@ pub(crate) fn lower_post_constrained_peeled(
             let slots: Vec<Expr> = (0..dim).map(Expr::slot).collect();
             ctx.vars
                 .insert(dv.id, SymTensor::from_vec(dv.ty.dims.clone(), shape, slots));
+            continue;
+        }
+        if !live_dets.contains(&dv.id) {
             continue;
         }
         let _ = ctx.lower_det_var(dv, &nc_by_centered, &empty_pc, &empty_qr)?;
@@ -1446,50 +1583,43 @@ fn collect_direct_vars_in_expr(
     expr: ExprId,
     out: &mut Vec<VarId>,
 ) {
-    let Some(node) = density.exprs.get(expr) else {
-        return;
-    };
-    match &node.kind {
-        ExprKind::Atom {
-            atom: Atom::Ref(vid),
-            ..
-        } => out.push(*vid),
-        ExprKind::Atom { .. } => {}
-        ExprKind::Map { args, .. } => {
-            for &a in args {
-                collect_direct_vars_in_expr(density, model, a, out);
-            }
+    let mut visited_exprs = std::collections::HashSet::new();
+    let mut stack = vec![expr];
+    while let Some(id) = stack.pop() {
+        if !visited_exprs.insert(id) {
+            continue;
         }
-        ExprKind::Call { kernel, args } => {
-            for &a in args {
-                collect_direct_vars_in_expr(density, model, a, out);
+        let Some(node) = density.exprs.get(id) else {
+            continue;
+        };
+        match &node.kind {
+            ExprKind::Atom {
+                atom: Atom::Ref(vid),
+                ..
+            } => out.push(*vid),
+            ExprKind::Atom { .. } => {}
+            ExprKind::Map { args, .. } => stack.extend(args.iter().copied()),
+            ExprKind::Call { kernel, args } => {
+                stack.extend(args.iter().copied());
+                if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
+                    && let Some(ode) = model.user_ode(ode_id)
+                {
+                    stack.push(ode.rhs);
+                }
             }
-            if let Some((_, ode_id)) = numenomics_model::parse_user_ode_kernel(&kernel.0)
-                && let Some(ode) = model.user_ode(ode_id)
-            {
-                collect_direct_vars_in_expr(density, model, ode.rhs, out);
+            ExprKind::Reduce { arg, .. } => stack.push(*arg),
+            ExprKind::Gather { source, index, .. } => {
+                stack.push(*source);
+                stack.push(*index);
             }
-        }
-        ExprKind::Reduce { arg, .. } => collect_direct_vars_in_expr(density, model, *arg, out),
-        ExprKind::Gather { source, index, .. } => {
-            collect_direct_vars_in_expr(density, model, *source, out);
-            collect_direct_vars_in_expr(density, model, *index, out);
-        }
-        ExprKind::Contract { inputs, .. } => {
-            for &(e, _) in inputs {
-                collect_direct_vars_in_expr(density, model, e, out);
+            ExprKind::Contract { inputs, .. } => {
+                stack.extend(inputs.iter().map(|(e, _)| *e));
             }
-        }
-        ExprKind::Scan { init, body, .. } => {
-            collect_direct_vars_in_expr(density, model, *init, out);
-            collect_direct_vars_in_expr(density, model, *body, out);
-        }
-        ExprKind::LinOp(lo) => {
-            let mut exprs = Vec::new();
-            lo.collect_exprs(&mut exprs);
-            for e in exprs {
-                collect_direct_vars_in_expr(density, model, e, out);
+            ExprKind::Scan { init, body, .. } => {
+                stack.push(*init);
+                stack.push(*body);
             }
+            ExprKind::LinOp(lo) => lo.collect_exprs(&mut stack),
         }
     }
 }

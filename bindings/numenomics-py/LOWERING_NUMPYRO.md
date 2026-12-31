@@ -70,6 +70,7 @@ Because NumPyro models are arbitrary Python callables executing JAX operations i
 | `HalfCauchy(scale)` | `half_cauchy(scale)` | `positive` | Exact |
 | `LogNormal(loc, scale)` | `log_normal(loc, scale)` | `positive` | Exact |
 | `Laplace(loc, scale)` | `laplace(loc, scale)` | `real` | Exact |
+| `Pareto(scale, alpha)` | `pareto(scale, alpha)` | `lower(scale)` | Exact; truncation of `Pareto` raises |
 | `Weibull(scale, concentration)` | `weibull(concentration, scale)` | `positive` | **Argument order swapped** to match `.num` `weibull(alpha, sigma)` |
 | `BernoulliProbs(probs)` | `bernoulli(probs)` (or `bernoulli_logit(eta)` if `probs = sigmoid(eta)`) | observed only | Constant `probs` outside `(0, 1)` rejected |
 | `BernoulliLogits(logits)` | `bernoulli_logit(logits)` | observed only | Exact |
@@ -111,25 +112,31 @@ Because NumPyro models are arbitrary Python callables executing JAX operations i
 ## 5. Supported JAX Primitives & Arithmetic
 
 - **Binary elementwise:** `add`, `sub`, `mul`, `div`, `pow`, `integer_pow`, comparisons `eq`, `ne`, `lt`, `le`, `gt`, `ge`.
-- **Unary elementwise:** `neg`, `exp`, `log`, `log1p`, `expm1`, `sqrt`, `abs`, `tanh`, `sin`, `cos`, `atan`, `logistic` (`jax.nn.sigmoid` / `expit`), `square` (`integer_pow[y=2]`), `inv` (`integer_pow[y=-1]`), `lgamma`.
+- **Unary elementwise:** `neg`, `exp`, `log`, `log1p`, `expm1`, `sqrt`, `abs`, `tanh`, `sin`, `cos`, `atan`, `logistic` (`jax.nn.sigmoid` / `expit`), `square` (`integer_pow[y=2]`), `inv` (`integer_pow[y=-1]`), `lgamma`, `erfc`.
 - **Recognized composite `jit` / `custom_jvp_call` calls:**
   - `softplus` (`jax.nn.softplus`) -> `softplus(x)`
   - `logit` (`jax.scipy.special.logit`) -> `logit(x)`
+  - `ndtr` (`jax.scipy.special.ndtr` / standard normal CDF) and `log_ndtr` (`jax.scipy.special.log_ndtr`) -> exact `.num` normal CDF / log-CDF lowering
   - `_softmax` (`jax.nn.softmax` over last axis `-1` only; other axes raise!) -> `softmax(x)`
   - `_where` / `select_n` (`jnp.where`) -> `select(cond, then_e, else_e)`
   - `_diag` (`jnp.diag` on 1D vector with `k=0` only; off-diagonal or matrix-to-diag extraction raises!) -> `diag(v)`
   - `logsumexp` over the last axis -> `log_sum_exp(x)`
   - `relu` -> `relu(x)`
+- **Constants & `iota`:**
+  - Closed-over Python/NumPy/JAX array constants captured from the model closure are preserved and folded or lifted automatically into `builder.extracted_data`.
+  - Static `iota` (`jnp.arange(N)` with positive shape and integer/float dtype) is folded to a constant array.
 - **Linear algebra & contractions:**
   - `dot_general` corresponding to standard vector-vector inner product (`@`), matrix-vector product (`@`), or matrix-matrix product (`@`) with matching named contracting dims. Arbitrary batched/transposed `einsum` contractions raise.
+  - `transpose`: 2D matrix transpose `(1, 0)` (plus arbitrary constant-array transposes); non-identity transposes on rank `> 2` dynamic arrays raise.
 - **Reductions:**
   - `reduce_sum` over last axis (or all axes for `factor` / scalar reductions) -> `sum(x)` or `dot(a, b)` where exact; reductions over non-trailing axes raise.
-- **Indexing & slicing:**
+- **Indexing, slicing, concatenation & stacking:**
   - `gather` corresponding to `a[idx]` or `a[idx, k]` where `idx` is an integer data array over a declared dim (inferred as `index[TargetDim][ObsDim]`) and `k` is a non-negative integer constant (marking that dim as `seq`).
-  - `slice` selecting a single static non-negative integer index along a named axis (marking that dim as `seq`); partial slices (`a[1:4]`) or negative/strided slices raise.
+  - `slice`: single-index static integer selection and contiguous unit-stride partial slices (`a[start:stop]`) along a named axis (chained singleton slices across axes supported); strided or empty/out-of-bounds slices raise.
+  - `concatenate` (axis `0`, up to 16 operands of matching rank and compatible non-concat dims, plus arbitrary constant-array concatenation) and `stack` (`jnp.stack`, up to 16 same-shape operands, plus constant-array stacking).
 - **Broadcasting & shape ops:**
   - `broadcast_in_dim` is accepted ONLY when every axis aligns unambiguously by named dim; introducing unmatched unnamed axes or broadcasting mismatched dims raises.
-  - `transpose`, `reshape` (except trivial rank-preserving or proven vector-view no-ops), `concatenate`, `pad` (outside recognized `_diag`), `scatter`, `sort`, `fft`, `cholesky`, `triangular_solve`, `cond`, `scan`, `while`, `pjit` (unrecognized), `pure_callback`, etc. raise `UnsupportedNumPyroModelError`.
+  - `reshape` (except pure unnamed size-1 axis insertion/removal without transpose or constant reshapes), `pad` (outside recognized `_diag`), `scatter`, `sort`, `fft`, `cholesky`, `triangular_solve`, `cond`, `scan`, `while`, `pjit` (unrecognized), `pure_callback`, etc. raise `UnsupportedNumPyroModelError`.
 - **Numeric precision & casts (`convert_element_type`):**
   - Safe widening casts (e.g. `int32 -> float64`, `int64 -> float64`, `float32 -> float64`, `int32 -> int64`, `bool -> float64`? No, bool->float changes semantics unless explicitly handled; reject `bool` casts and any lossy float->int, float64->float32, or narrowing int casts!).
   - When `jax_enable_x64=False` (JAX default), `float32` inputs are promoted to `.num`'s `float64` evaluation; explicit `float64 -> float32` downcasts always raise `UnsupportedNumPyroModelError`.

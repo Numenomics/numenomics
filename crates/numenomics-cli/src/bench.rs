@@ -15,7 +15,7 @@ use numenomics_lower::{
 use numenomics_model::{Model, Outcome, Posterior, Support};
 use numenomics_passes::{
     AblatedPasses, BoundData, CompileOptions, CompiledPlan, ReducedPosterior, compile_plan,
-    non_center_one_with_reserved,
+    compile_plan_for_data, non_center_one_with_reserved,
 };
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -138,7 +138,7 @@ fn run_bench(args: &BenchArgs) -> Result<BenchReceipt, String> {
 
     let (before_dim, before_us, baseline) = measure_baseline(&model, &bound, args.iters)?;
 
-    let opt_plan = compile_plan(
+    let opt_plan = compile_plan_for_data(
         &model,
         CompileOptions {
             optimize: 6,
@@ -146,6 +146,7 @@ fn run_bench(args: &BenchArgs) -> Result<BenchReceipt, String> {
             ablated: args.ablated,
             ..CompileOptions::default()
         },
+        Some(&bound),
     )
     .map_err(|err| format!("optimized compile_plan (optimize=6) failed: {err}"))?;
 

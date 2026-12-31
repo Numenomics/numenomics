@@ -72,8 +72,17 @@ impl SbcRun {
 
     /// Digest of everything that determines the report of [`Self::execute`].
     fn cache_key(&self, model: &Model, bound: &BoundData) -> ContentHash {
+        self.cache_key_with_abi_version(model, bound, SBC_ABI_VERSION)
+    }
+
+    fn cache_key_with_abi_version(
+        &self,
+        model: &Model,
+        bound: &BoundData,
+        sbc_abi_version: u32,
+    ) -> ContentHash {
         let mut enc = CanonicalEncoder::new("numenomics.cache.sbc.v1");
-        enc.write_u32(SBC_ABI_VERSION);
+        enc.write_u32(sbc_abi_version);
         enc.write_u32(COMPILER_ABI_VERSION);
         enc.write_u32(SAMPLER_ABI_VERSION);
         enc.write_u32(RNG_ABI_VERSION);
@@ -794,6 +803,44 @@ mod tests {
             .get_or_execute(&run, &tiny_model(5), &tiny_data())
             .expect("run without cache");
         assert!(!cached);
+    }
+
+    #[test]
+    fn previous_sbc_abi_version_entry_is_cache_miss() {
+        const { assert!(SBC_ABI_VERSION >= 5) };
+        let cache = TempCache::new("abi_bump");
+        let (model, data) = (tiny_model(5), tiny_data());
+        let run = SbcRun::Prior(tiny_config());
+
+        let old_key = run
+            .cache_key_with_abi_version(&model, &data, SBC_ABI_VERSION - 1)
+            .to_hex();
+        let cur_key = run.cache_key(&model, &data).to_hex();
+        assert_ne!(
+            old_key, cur_key,
+            "bumping SBC_ABI_VERSION must produce a distinct cache key"
+        );
+
+        let (fresh, cached) = cache.0.get_or_execute(&run, &model, &data).expect("run");
+        assert!(!cached);
+        // Move the cached file under the previous ABI version's key to simulate a pre-bump cache.
+        let cur_path = cache.0.entry_path(&cur_key);
+        fs::remove_file(&cur_path).expect("remove current entry");
+        cache.0.store(&old_key, &fresh).expect("store old entry");
+        assert!(cache.0.load(&old_key).is_some());
+        assert_eq!(
+            cache.0.load(&cur_key),
+            None,
+            "cache entry stored under previous SBC_ABI_VERSION must miss"
+        );
+        let (_, hit_after_bump) = cache
+            .0
+            .get_or_execute(&run, &model, &data)
+            .expect("recompute after bump");
+        assert!(
+            !hit_after_bump,
+            "stale previous-ABI cache entry must not be returned as a cache hit"
+        );
     }
 
     #[test]

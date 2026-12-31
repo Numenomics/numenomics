@@ -1,5 +1,26 @@
 """Python bindings and declarative PPL builder for Numenomics."""
 
+import re as _re
+from importlib.metadata import PackageNotFoundError as _PackageNotFoundError
+from importlib.metadata import version as _pkg_version
+from pathlib import Path as _Path
+
+
+def _resolve_version() -> str:
+    try:
+        return _pkg_version("numenomics")
+    except _PackageNotFoundError:
+        pyproject = _Path(__file__).resolve().parent.parent / "pyproject.toml"
+        if pyproject.is_file():
+            text = pyproject.read_text(encoding="utf-8")
+            m = _re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
+            if m:
+                return m.group(1)
+        return "0.0.0+unknown"
+
+
+__version__: str = _resolve_version()
+
 from .arviz import to_arviz
 from .import_numpyro import (
     UnsupportedNumPyroModelError,
@@ -16,7 +37,6 @@ from .import_pymc import (
     from_pymc,
 )
 from .jax_backend import sample_jax
-from .tabular import TabularDataResult, is_tabular, prepare_tabular_data
 from .ppl import (
     BernoulliLogit,
     Beta,
@@ -73,6 +93,7 @@ from .ppl import (
     tanh,
     zeros,
 )
+from .tabular import TabularDataResult, is_tabular, prepare_tabular_data
 
 __all__ = [
     "BernoulliLogit",
@@ -106,9 +127,9 @@ __all__ = [
     "Positive",
     "PyMcData",
     "PyMcDeterministic",
-    "PyMcPotential",
     "PyMcExpr",
     "PyMcModel",
+    "PyMcPotential",
     "PyMcRV",
     "Real",
     "Simplex",
@@ -119,6 +140,7 @@ __all__ = [
     "Unit",
     "UnsupportedNumPyroModelError",
     "Upper",
+    "__version__",
     "diag",
     "dot",
     "exp",

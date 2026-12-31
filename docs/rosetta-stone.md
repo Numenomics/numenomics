@@ -2,7 +2,7 @@
 
 Side-by-side translation guide mapping **Stan**, **PyMC**, **R (`model({})`)**, and **Python (`with model(...)`)** idioms directly to canonical **`.num`** models.
 
-Every `.num` snippet in Sections 1–13 matches the current v0.8.0 `numenomics-syntax` lexer, parser, lowerer, and Pass-0 static checker verbatim. Install the CLI via `cargo binstall numenomics-cli numenomics-lsp` or `cargo install numenomics-cli numenomics-lsp` (crates.io) and compare fits with `numenomics loo-compare`.
+Every `.num` snippet in Sections 1–13 matches the current `numenomics-syntax` lexer, parser, lowerer, and Pass-0 static checker verbatim. Install the CLI via `cargo binstall numenomics-cli numenomics-lsp` or `cargo install numenomics-cli numenomics-lsp` (crates.io) and compare fits with `numenomics loo-compare`.
 
 ---
 
@@ -462,9 +462,9 @@ def varying_intercept(prefix, dim, mu):
 
 ---
 
-## 8. Generated Quantities (`emit`)
+## 8. Generated Quantities (`emit`) & `<dist>_rng`
 
-`emit` always evaluates against the immutable Level 1 `Model` using reconstructed constrained draws (never invalidated by Pass 2/4 eliminations).
+`emit` always evaluates against the immutable Level 1 `Model` using reconstructed constrained draws (never invalidated by Pass 2/4 eliminations). All **62/62** built-in distributions provide `<dist>_rng(...)` random-variate generators inside `emit` (and `import-stan` translates Stan `generated quantities` blocks directly into `emit` statements).
 
 ### `.num`
 ```num
@@ -481,6 +481,7 @@ model logistic[Obs, P](
     }
     emit odds_ratio = exp(beta)
     emit intercept_prob = sigmoid(alpha)
+    emit y_rep = bernoulli_logit_rng(alpha + X @ beta)
 }
 ```
 
@@ -489,6 +490,7 @@ model logistic[Obs, P](
 generated quantities {
   vector[P] odds_ratio = exp(beta);
   real intercept_prob = inv_logit(alpha);
+  array[N] int y_rep = bernoulli_logit_rng(alpha + X * beta);
 }
 ```
 
@@ -654,15 +656,27 @@ with pm.Model() as m:
 
 ---
 
-## 13. Likelihood Modifiers, `*_lpdf` Kernels & ODEs (v0.8.0)
+## 13. Likelihood Modifiers, Supports, Linear Algebra, `*_lpdf` Kernels, ODEs & Tabular Inputs
 
-v0.8.0 supports chainable likelihood modifiers (`| trunc(lo, hi)`, `| cens(lo, hi)`, `| weight(w)`, `| mi(mask)`), `log_add_exp` / `cauchit_inv`, the six built-in `*_lpdf` density kernels (`normal_lpdf`, `mv_normal_lpdf`, `mv_normal_chol_lpdf`, `mv_student_t_lpdf`, `mv_normal_mix_lpdf`, `mv_student_t_mix_lpdf`), and 7-arg `ode_rk45_lotka_volterra(y0, t0, ts, theta, rtol, atol, max_steps)`:
+Numenomics supports chainable likelihood modifiers (`| trunc(lo, hi)`, `| cens(lo, hi)`, `| weight(w)`, `| mi(mask)`), 13 typed supports (including `positive_ordered[K]`, `chol_cov[M, N]`, `spd[K]`, `unit_vector[K]`), 16 linear-algebra ops + `kron(A, B)`, seven built-in `*_lpdf` density kernels (`normal_lpdf`, `mv_normal_lpdf`, `mv_normal_chol_lpdf`, `mv_student_t_lpdf`, `mv_student_t_chol_lpdf`, `mv_normal_mix_lpdf`, `mv_student_t_mix_lpdf`), 7-arg `ode_rk45_lotka_volterra(y0, t0, ts, theta, rtol, atol, max_steps)`, and direct tabular data inputs (CLI CSV/TSV/Parquet, Python `pandas`/`polars`/`pyarrow`, R `data.frame`/`tibble`, and Julia `Tables.jl`/`DataFrames.jl`):
 
 ```num
 // Truncation, open-sided censoring (`_` leaves a bound open), and observation weights
-observe y[i] ~ normal(mu, sigma) | trunc(0, 10)
-observe t[i] ~ exponential(rate) | cens(censor_time[i], _)
-observe y[i] ~ normal(mu, sigma) | weight(w[i])
+model modifiers[Obs](
+    y: real[Obs],
+    t: positive[Obs],
+    censor_time: positive[Obs],
+    w: positive[Obs]
+) {
+    mu ~ normal(0, 5)
+    sigma: positive ~ exponential(1)
+    rate: positive ~ exponential(1)
+    plate i in Obs {
+        observe y[i] ~ normal(mu, sigma) | trunc(0, 10)
+        observe t[i] ~ exponential(rate) | cens(censor_time[i], _)
+        observe y[i] ~ normal(mu, sigma) | weight(w[i])
+    }
+}
 
 // Missing-value indicator (`is_missing: bool[Obs]` on parameter or `observe`)
 model masked[Obs](is_missing: bool[Obs], y: real[Obs] | mi(is_missing)) {
@@ -673,10 +687,16 @@ model masked[Obs](is_missing: bool[Obs], y: real[Obs] | mi(is_missing)) {
     }
 }
 
-// Built-in log-density kernels, math helpers, and 7-arg RK45 ODE tolerances
-// log_add_exp(a, b), cauchit_inv(eta)
+// Structured supports: positive_ordered[K], chol_cov[M, N], spd[K], unit_vector[K]
+// Built-in linear algebra & math helpers:
+// cholesky(A), solve_lower(L, b), lower_self_transpose(L), eigenvalues_sym(A),
+// eigenvectors_sym(A), log_determinant(A), quad_form(A, B), tcrossprod(A), crossprod(A),
+// diag_pre_multiply(v, M), diag_post_multiply(M, v), trace(A), diagonal(A),
+// cumulative_sum(v), variance(x), sd(x), kron(A, B), log_add_exp(a, b),
+// cauchit_inv(eta), hypot(x, y), floor(x), ceil(x)
+// Built-in log-density kernels & 7-arg RK45 ODE tolerances:
 // normal_lpdf(x, mu, sigma), mv_normal_lpdf(x, mu, Sigma), mv_normal_chol_lpdf(x, mu, L),
-// mv_student_t_lpdf(x, nu, mu, Sigma), mv_normal_mix_lpdf(x, log_w, mu, Sigma),
-// mv_student_t_mix_lpdf(x, log_w, nu, mu, Sigma)
+// mv_student_t_lpdf(x, nu, mu, Sigma), mv_student_t_chol_lpdf(x, nu, mu, L),
+// mv_normal_mix_lpdf(x, log_w, mu, Sigma), mv_student_t_mix_lpdf(x, log_w, nu, mu, Sigma)
 // sol = ode_rk45_lotka_volterra(y0, t0, ts, theta, 1e-6, 1e-6, 1000000)
 ```

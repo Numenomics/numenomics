@@ -35,7 +35,7 @@ use numenomics_model::{DecisionStatus, Dtype, Model, Outcome, Posterior, Size, S
 use numenomics_passes::{
     BoundData, CompileOptions, CompiledPlan, FlatReconstructPlan, FlatUncSource,
     Pass4CollapsedCore1D, Pass4ScalePrior1D, ReconstructScratch, ReducedPosterior, ReducedScratch,
-    compile_black_box, compile_plan,
+    compile_black_box, compile_plan_for_data,
 };
 use numenomics_stan_import::{import_stan, sanitize_model_name};
 use numenomics_syntax::{ModuleRegistry, compile_source};
@@ -1021,13 +1021,14 @@ impl NativeCascadeSession {
             .map_err(|e| format!("compile .num source: {e}"))?;
         let data = load_bound_data_from_value(data_json, &model, rebase_1based)?;
         let plan = match regime {
-            CascadeRegime::FullNative => compile_plan(
+            CascadeRegime::FullNative => compile_plan_for_data(
                 &model,
                 CompileOptions {
                     optimize: 6,
                     certified: true,
                     ..CompileOptions::default()
                 },
+                Some(&data),
             )
             .map_err(|e| format!("compile_plan failed: {e}"))?,
             CascadeRegime::BlackBox => {
@@ -1102,13 +1103,14 @@ impl NativeCascadeSession {
             }
         }
         let data = load_bound_data_from_value(data_json, &imported.model, &merged_rebase)?;
-        let plan = compile_plan(
+        let plan = compile_plan_for_data(
             &imported.model,
             CompileOptions {
                 optimize: 6,
                 certified: true,
                 ..CompileOptions::default()
             },
+            Some(&data),
         )
         .map_err(|e| format!("compile_plan on imported stan failed: {e}"))?;
         Self::from_plan(

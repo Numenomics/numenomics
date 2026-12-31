@@ -49,7 +49,7 @@ use numenomics_lower::{
 use numenomics_model::{DecisionStatus, FileId, Model, VarKind, check_model};
 use numenomics_passes::{
     AblatablePass, AblatedPasses, BoundData, CompileOptions, CompiledPlan, PlanCache,
-    ReducedPosterior, compile_plan,
+    ReducedPosterior, compile_plan, compile_plan_for_data, compile_plan_with_data,
 };
 use numenomics_ref::DataEnv;
 use numenomics_stan_import::import_stan;
@@ -1436,32 +1436,40 @@ pub(crate) fn short_hex(hex: &str) -> &str {
 pub(crate) fn explain_model_json(
     plans: &mut PlanCache,
     model: &Model,
-    dim_sizes: &BTreeMap<String, usize>,
+    bound: Option<&BoundData>,
     optimize: u8,
 ) -> Result<(Arc<CompiledPlan>, String, Value), String> {
-    explain_model_json_with_ablated(plans, model, dim_sizes, optimize, AblatedPasses::EMPTY)
+    explain_model_json_with_ablated(plans, model, bound, optimize, AblatedPasses::EMPTY)
 }
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn explain_model_json_with_ablated(
     plans: &mut PlanCache,
     model: &Model,
-    dim_sizes: &BTreeMap<String, usize>,
+    bound: Option<&BoundData>,
     optimize: u8,
     ablated: AblatedPasses,
 ) -> Result<(Arc<CompiledPlan>, String, Value), String> {
+    let empty_dims = BTreeMap::new();
+    let dim_sizes = bound.map_or(&empty_dims, |b| &b.dim_sizes);
+    let opts = CompileOptions {
+        optimize,
+        certified: true,
+        ablated,
+        ..CompileOptions::default()
+    };
     let t0 = Instant::now();
-    let plan = plans
-        .get_or_compile(
-            model,
-            CompileOptions {
-                optimize,
-                certified: true,
-                ablated,
-                ..CompileOptions::default()
-            },
-        )
-        .map_err(|e| e.to_string())?;
+    // Strict `PlanCache` isolation: concrete bound data enables dataset-specific Pass 5
+    // rewrites (`thin_qr`, `partial_center`, data-informed Helmert) that must never leak
+    // into the data-independent `PlanCache`.
+    let plan = match bound {
+        Some(data) if !data.is_empty() => {
+            Arc::new(compile_plan_with_data(model, opts, data).map_err(|e| e.to_string())?)
+        }
+        _ => plans
+            .get_or_compile(model, opts)
+            .map_err(|e| e.to_string())?,
+    };
     let compile_us = t0.elapsed().as_micros();
     let (certs, _) = replay_plan_certificates(&plan)?;
     let orig_dim = try_count_state_coords(&plan.pre_density.state_vars, &plan.model, dim_sizes);
@@ -1669,16 +1677,17 @@ fn cmd_explain(args: &ExplainArgs) -> Result<String, String> {
         return serde_json::to_string_pretty(&plan_doc)
             .map_err(|e| format!("JSON serialization failed: {e}"));
     }
-    let dim_sizes = if let Some(data_path) = &args.data {
-        load_json_data(data_path, &model)?.dim_sizes
-    } else {
-        BTreeMap::new()
+    let bound = match &args.data {
+        Some(data_path) => Some(load_json_data(data_path, &model)?),
+        None => None,
     };
+    let empty_dims = BTreeMap::new();
+    let dim_sizes = bound.as_ref().map_or(&empty_dims, |b| &b.dim_sizes);
 
     let (plan, explain_text, doc) = explain_model_json_with_ablated(
         &mut PlanCache::new(),
         &model,
-        &dim_sizes,
+        bound.as_ref(),
         args.optimize,
         args.ablated,
     )?;
@@ -1687,7 +1696,7 @@ fn cmd_explain(args: &ExplainArgs) -> Result<String, String> {
             .map_err(|e| format!("JSON serialization failed: {e}"));
     }
     if args.mermaid {
-        return Ok(plan_to_mermaid(&plan, &dim_sizes));
+        return Ok(plan_to_mermaid(&plan, dim_sizes));
     }
 
     let compile_us = doc["compile_us"].as_u64().unwrap_or(0);
@@ -1791,7 +1800,8 @@ pub(crate) fn sample_model_json_with_fit_mode_and_options(
     String,
 > {
     let t0 = Instant::now();
-    let plan = compile_plan(model, compile_opts).map_err(|e| e.to_string())?;
+    let plan =
+        compile_plan_for_data(model, compile_opts, Some(bound)).map_err(|e| e.to_string())?;
     let model_hash_hex = plan.model_hash.to_hex();
     let orig_dim =
         try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
@@ -2007,7 +2017,8 @@ fn cmd_optimize(args: &OptimizeArgs) -> Result<String, String> {
         &args.file.display().to_string(),
     )?;
     let bound = load_json_data(&args.data, &model)?;
-    let plan = compile_plan(&model, CompileOptions::default()).map_err(|e| e.to_string())?;
+    let plan = compile_plan_for_data(&model, CompileOptions::default(), Some(&bound))
+        .map_err(|e| e.to_string())?;
     let certs_verified = count_verified_certificates(&plan)?;
     let posterior = ReducedPosterior::bind(plan, &bound)?;
     let opts = PplOptimizeOptions {
@@ -2073,7 +2084,8 @@ fn cmd_laplace(args: &LaplaceArgs) -> Result<String, String> {
     )?;
     let loaded = load_model_data_with_encodings(&args.data, &model)?;
     let bound = loaded.bound;
-    let plan = compile_plan(&model, CompileOptions::default()).map_err(|e| e.to_string())?;
+    let plan = compile_plan_for_data(&model, CompileOptions::default(), Some(&bound))
+        .map_err(|e| e.to_string())?;
     let orig_dim =
         try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
     let reduced_dim = try_count_reduced_coords(&plan, &bound.dim_sizes);
@@ -2175,7 +2187,8 @@ fn cmd_pathfinder(args: &PathfinderArgs) -> Result<String, String> {
     )?;
     let loaded = load_model_data_with_encodings(&args.data, &model)?;
     let bound = loaded.bound;
-    let plan = compile_plan(&model, CompileOptions::default()).map_err(|e| e.to_string())?;
+    let plan = compile_plan_for_data(&model, CompileOptions::default(), Some(&bound))
+        .map_err(|e| e.to_string())?;
     let orig_dim =
         try_count_state_coords(&plan.pre_density.state_vars, &plan.model, &bound.dim_sizes);
     let reduced_dim = try_count_reduced_coords(&plan, &bound.dim_sizes);
@@ -2917,7 +2930,8 @@ fn reconcile_ledger_file(
 fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
     let model = compile_file(&args.file, args.model.as_deref())?;
     let bound = load_json_data(&args.data, &model)?;
-    let plan = compile_plan(&model, CompileOptions::default()).map_err(|e| e.to_string())?;
+    let plan = compile_plan_for_data(&model, CompileOptions::default(), Some(&bound))
+        .map_err(|e| e.to_string())?;
     let report = audit_plan(&plan, &bound)?;
     let passed = report.passed;
     let mut doc = serde_json::to_value(&report)
@@ -3005,13 +3019,14 @@ fn cmd_audit(args: &AuditArgs) -> Result<String, String> {
 
 /// Audits the plan of one optimization level: `(status, JSON fields)`.
 fn bisect_level(model: &Model, bound: &BoundData, opt: u8) -> Result<(LevelStatus, Value), String> {
-    let plan = compile_plan(
+    let plan = compile_plan_for_data(
         model,
         CompileOptions {
             optimize: opt,
             certified: true,
             ..CompileOptions::default()
         },
+        Some(bound),
     )
     .map_err(|e| format!("compile_plan failed at optimize={opt}: {e}"))?;
 

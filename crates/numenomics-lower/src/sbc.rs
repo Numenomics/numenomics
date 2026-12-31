@@ -26,6 +26,7 @@ use numenomics_model::{
 };
 use numenomics_passes::{
     BoundData, CompileOptions, CompiledPlan, ReducedPosterior, ReducedScratch, compile_plan,
+    compile_plan_for_data,
 };
 use numenomics_ref::tensor::{compute_strides, unflatten};
 use numenomics_ref::{DataEnv, EvalContext, ParamEnv};
@@ -43,7 +44,7 @@ pub const JOINT_LOG_LIK_NAME: &str = "joint_log_lik";
 ///
 /// Bump it whenever a change to the simulation loop, tie-breaking, tracked quantities, or
 /// statistics alters the report for a fixed model, data, and configuration.
-pub const SBC_ABI_VERSION: u32 = 4;
+pub const SBC_ABI_VERSION: u32 = 5;
 
 /// Configuration for [`run_sbc`].
 #[derive(Debug, Clone)]
@@ -387,13 +388,14 @@ pub fn run_sbc(
     let model_hash = model.content_hash();
     let model = &prime_model(model, &cfg.primed_bounds)?;
     check_simulable(model, SbcMode::Prior)?;
-    let plan = compile_plan(
+    let plan = compile_plan_for_data(
         model,
         CompileOptions {
             optimize: cfg.optimize_level,
             certified: true,
             ..CompileOptions::default()
         },
+        Some(template_data),
     )
     .map_err(|e| format!("SBC compile_plan failed: {e}"))?;
     let certificates_verified = verify_plan_certificates(&plan)?;
@@ -612,7 +614,7 @@ pub fn run_posterior_sbc(
         certified: true,
         ..CompileOptions::default()
     };
-    let plan = compile_plan(model, options)
+    let plan = compile_plan_for_data(model, options, Some(observed_data))
         .map_err(|e| format!("Posterior SBC compile_plan failed: {e}"))?;
     let certificates_verified = verify_plan_certificates(&plan)?;
     let replicated = ReplicatedModel::build_with_policy(model, config.seq_policy)?;
@@ -2433,13 +2435,13 @@ pub fn run_bayes_factor_sbc_models(
         certified: true,
         ..CompileOptions::default()
     };
-    let plan_0 = compile_plan(model_0, options).map_err(|e| {
+    let plan_0 = compile_plan_for_data(model_0, options, Some(template_data)).map_err(|e| {
         format!(
             "Bayes-factor SBC compile_plan for `{}` failed: {e}",
             model_0.name
         )
     })?;
-    let plan_1 = compile_plan(model_1, options).map_err(|e| {
+    let plan_1 = compile_plan_for_data(model_1, options, Some(template_data)).map_err(|e| {
         format!(
             "Bayes-factor SBC compile_plan for `{}` failed: {e}",
             model_1.name
