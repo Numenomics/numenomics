@@ -163,6 +163,7 @@ fn eval_random_emits(
     let mut env = EffectEnv::build(model, data, params).map_err(outcome_to_string)?;
     env.rng_seed = Some(seed);
     try_eval_deterministics(model, &mut env);
+    env.set_allow_log_zero(true);
     model
         .emits
         .iter()

@@ -370,6 +370,9 @@ struct Emitter {
     globals: BTreeSet<String>,
     /// Every declared Stan name; generated plate variables avoid them.
     idents: BTreeSet<String>,
+    /// Top-level names declared in `generated quantities {}`; `model {}` locals sharing a name
+    /// with a `generated quantities` `emit` are disambiguated so `.num` never collides.
+    gq_names: BTreeSet<String>,
     /// Local residual bindings `err = y - loc` (parameter-free data `y`) eligible for exact
     /// location-family rewrite `err ~ d(m, ...)` -> `observe y ~ d(loc + m, ...)`.
     residuals: BTreeMap<String, (Expr, Expr)>,
@@ -379,6 +382,7 @@ struct Emitter {
     warnings: Vec<String>,
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn emit_num(
     program: &StanProgram,
     model_name: &str,
@@ -424,6 +428,15 @@ pub(crate) fn emit_num(
         }
     });
 
+    let gq_names: BTreeSet<String> = program
+        .generated_quantities
+        .iter()
+        .filter_map(|s| match s {
+            StanStmt::Decl(d) => Some(d.name.clone()),
+            _ => None,
+        })
+        .collect();
+
     let mut emitter = Emitter {
         scope: Translator {
             names: BTreeMap::new(),
@@ -439,6 +452,10 @@ pub(crate) fn emit_num(
             outer_plate_siblings: BTreeMap::new(),
             recurrence_step_helpers: BTreeMap::new(),
             slice_counter: 0,
+            in_generated_quantities: false,
+            rng_gq_vars: BTreeSet::new(),
+            rng_local_vars: BTreeSet::new(),
+            rng_local_consumed: BTreeSet::new(),
         },
         block: Block::TransformedData,
         loops: Vec::new(),
@@ -455,6 +472,7 @@ pub(crate) fn emit_num(
         facts: Facts::default(),
         globals,
         idents,
+        gq_names,
         residuals: BTreeMap::new(),
         omitted: Vec::new(),
         warnings: Vec::new(),
@@ -467,10 +485,19 @@ pub(crate) fn emit_num(
     }
     emitter.block = Block::TransformedParameters;
     emitter.statements(&program.transformed_parameters)?;
+    let pre_model_names: BTreeSet<String> = emitter.scope.names.keys().cloned().collect();
     emitter.block = Block::Model;
     emitter.statements(&program.model)?;
     emitter.implicit_priors(first_param_leaf)?;
     emitter.check_everything_counted()?;
+    // Stan `model {}` locals are block-scoped and not visible in `generated quantities {}`.
+    emitter
+        .scope
+        .names
+        .retain(|k, _| pre_model_names.contains(k));
+    emitter
+        .locals_meta
+        .retain(|k, _| pre_model_names.contains(k));
     let emits = emitter.generated_quantities(&program.generated_quantities);
     let safe_name = crate::sanitize_model_name(model_name);
     emitter.print(&data, &emits, &safe_name, module)
@@ -1082,13 +1109,24 @@ impl Emitter {
             .insert(var.to_owned(), Name::Value(Expr::plate(&plate)));
         let frame = self.new_frame(plate);
         self.loops.push(frame);
-        let result = self.statements(body);
+        let result = if self.block == Block::GeneratedQuantities {
+            for (idx, stmt) in body.iter().enumerate() {
+                if let Err(err) = self.statement(stmt, &body[idx + 1..]) {
+                    self.taint_written_vars(stmt, &err);
+                }
+            }
+            Ok(())
+        } else {
+            self.statements(body)
+        };
         self.loops.pop();
         let mut locals = BTreeSet::new();
         for_each_decl(body, &mut |d| {
             locals.insert(d.name.clone());
             self.scope.names.remove(&d.name);
             self.locals_meta.remove(&d.name);
+            self.scope.rng_local_vars.remove(&d.name);
+            self.scope.rng_local_consumed.remove(&d.name);
         });
         let (left, kept) = std::mem::take(&mut self.partial)
             .into_iter()
@@ -3462,8 +3500,10 @@ impl Emitter {
                 Expr::new(node, ty)
             }
         } else {
-            let effective_name = if !self.if_guards.is_empty()
-                && self.leaves.iter().any(|l| l.defines() == Some(emit_name))
+            let collides_with_gq = self.block == Block::Model && self.gq_names.contains(emit_name);
+            let effective_name = if collides_with_gq
+                || (!self.if_guards.is_empty()
+                    && self.leaves.iter().any(|l| l.defines() == Some(emit_name)))
             {
                 self.fresh_ssa_name(emit_name, 1)
             } else {
@@ -3480,6 +3520,14 @@ impl Emitter {
                 }
             }
         };
+        if self.block == Block::GeneratedQuantities && bound.has_rng() {
+            if self.gq_names.contains(stan_name) {
+                self.scope.rng_gq_vars.insert(stan_name.to_owned());
+            } else {
+                self.scope.rng_local_vars.insert(stan_name.to_owned());
+                self.scope.rng_local_consumed.remove(stan_name);
+            }
+        }
         self.scope
             .names
             .insert(stan_name.to_owned(), Name::Value(bound));
@@ -3924,7 +3972,7 @@ impl Emitter {
                 );
             }
         };
-        let mut lp = crate::functions::lpdf(stan_dist, target, lpdf_args, self.scope.need)?;
+        let mut lp = crate::functions::lpdf(stan_dist, target, lpdf_args, self.scope.need, false)?;
         if half_offset {
             lp = Expr::bin(BinOp::Add, lp, Expr::real(std::f64::consts::LN_2))?;
         }
@@ -4258,7 +4306,7 @@ impl Emitter {
                         })
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(at)?;
-                    let lp = crate::functions::lpdf(dist, elem, elem_args, self.scope.need)
+                    let lp = crate::functions::lpdf(dist, elem, elem_args, self.scope.need, false)
                         .map_err(at)?;
                     total = Some(match total {
                         Some(acc) => Expr::bin(BinOp::Add, acc, lp).map_err(at)?,
@@ -4499,6 +4547,7 @@ impl Emitter {
                     target.clone(),
                     density.args.clone(),
                     self.scope.need,
+                    false,
                 )
             {
                 if !is_target_role {
@@ -4611,7 +4660,7 @@ impl Emitter {
         }
         let target = target.lift_comps().map_err(at)?;
         let mut lp_expr =
-            crate::functions::lpdf(dist, target, drawn, self.scope.need).map_err(at)?;
+            crate::functions::lpdf(dist, target, drawn, self.scope.need, false).map_err(at)?;
         if let Role::Target(Some(w), _) = role {
             lp_expr = Expr::bin(BinOp::Mul, w, lp_expr).map_err(at)?;
         }
@@ -4859,34 +4908,75 @@ impl Emitter {
 
     // ---- Generated quantities ---------------------------------------------
 
+    /// Marks every variable written or mutated inside a rejected `generated quantities`
+    /// statement (such as a parameter-dependent `if` or `while`) as `Name::Refused`, so
+    /// an earlier initializer binding is never silently emitted as a stale constant.
+    fn taint_written_vars(&mut self, stmt: &StanStmt, err: &StanImportError) {
+        let mut mutated = BTreeSet::new();
+        collect_written_names(stmt, &mut mutated);
+        for var in mutated {
+            self.scope
+                .names
+                .insert(var.clone(), Name::Refused(err.clone()));
+            self.locals_meta.remove(&var);
+            self.scope.rng_gq_vars.remove(&var);
+            self.scope.rng_local_vars.remove(&var);
+            self.scope.rng_local_consumed.remove(&var);
+        }
+    }
+
     /// Generated quantities cannot change the posterior, so one without a
     /// `.num` form is omitted with a warning.
     fn generated_quantities(&mut self, stmts: &[StanStmt]) -> Vec<(String, Expr)> {
         self.block = Block::GeneratedQuantities;
+        self.scope.in_generated_quantities = true;
         let mut last_error = None;
         for (index, stmt) in stmts.iter().enumerate() {
             if let Err(err) = self.statement(stmt, &stmts[index + 1..]) {
+                self.taint_written_vars(stmt, &err);
                 last_error = Some(err);
             }
         }
+        let reserved_emit_names: BTreeSet<String> = self
+            .globals
+            .iter()
+            .cloned()
+            .chain(
+                self.leaves
+                    .iter()
+                    .filter_map(|l| l.defines().map(str::to_owned)),
+            )
+            .collect();
+        let mut seen_emits = BTreeSet::new();
         let mut emits = Vec::new();
         for stmt in stmts {
             let StanStmt::Decl(decl) = stmt else {
                 continue;
             };
-            let result = match self.scope.names.get(&decl.name).cloned() {
-                Some(Name::Value(value)) => {
-                    let mut facts = self.facts.clone();
-                    value
-                        .lift_comps()
-                        .and_then(|value| facts.check(&value).map(|()| value))
-                        .inspect(|_| self.facts = facts)
-                        .map_err(|r| r.at(decl.line))
+            let result = if reserved_emit_names.contains(&decl.name)
+                || !seen_emits.insert(decl.name.clone())
+            {
+                Err(Refusal::new(
+                    format!("emit `{}` collides with an existing model variable", decl.name),
+                    "`.num` `emit` names must be distinct from data, parameters, and deterministic bindings",
+                )
+                .at(decl.line))
+            } else {
+                match self.scope.names.get(&decl.name).cloned() {
+                    Some(Name::Value(value)) => {
+                        let mut facts = self.facts.clone();
+                        value
+                            .lift_comps()
+                            .and_then(|value| facts.check(&value).map(|()| value))
+                            .inspect(|_| self.facts = facts)
+                            .map_err(|r| r.at(decl.line))
+                    }
+                    Some(Name::Refused(err)) => Err(err),
+                    _ => Err(last_error.clone().unwrap_or_else(|| {
+                        Refusal::new("unassigned variable", "it never receives a value")
+                            .at(decl.line)
+                    })),
                 }
-                Some(Name::Refused(err)) => Err(err),
-                _ => Err(last_error.clone().unwrap_or_else(|| {
-                    Refusal::new("unassigned variable", "it never receives a value").at(decl.line)
-                })),
             };
             match result {
                 Ok(value) => emits.push((decl.name.clone(), value)),
@@ -4896,6 +4986,7 @@ impl Emitter {
                 )),
             }
         }
+        self.scope.in_generated_quantities = false;
         emits
     }
 
@@ -6791,6 +6882,35 @@ fn for_each_decl<'a>(stmts: &'a [StanStmt], f: &mut dyn FnMut(&'a StanDecl)) {
             }
             _ => {}
         }
+    }
+}
+
+fn collect_written_names(stmt: &StanStmt, out: &mut BTreeSet<String>) {
+    match stmt {
+        StanStmt::Decl(d) => {
+            out.insert(d.name.clone());
+        }
+        StanStmt::Assign { target, .. } | StanStmt::IndexPlusEq { target, .. } => {
+            out.insert(target.clone());
+        }
+        StanStmt::VarPlusEq { name, .. } => {
+            out.insert(name.clone());
+        }
+        StanStmt::For { body, .. } | StanStmt::Unsupported { body, .. } => {
+            for s in body {
+                collect_written_names(s, out);
+            }
+        }
+        StanStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            for s in then_body.iter().chain(else_body) {
+                collect_written_names(s, out);
+            }
+        }
+        StanStmt::Sample { .. } | StanStmt::TargetPlusEq { .. } => {}
     }
 }
 

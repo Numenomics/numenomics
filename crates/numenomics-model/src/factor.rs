@@ -317,6 +317,22 @@ impl DistFamily {
         }
     }
 
+    /// Expected number of arguments to `<family>_rng(...)` in `emit` expressions.
+    ///
+    /// Matches [`Self::arity`] for every family whose density arguments already determine the
+    /// draw shape and total count; adds the trial count `N` for `multinomial*` /
+    /// `dirichlet_multinomial`, and the matrix dimension `K` for `lkj_corr_chol`.
+    #[must_use]
+    pub const fn rng_arity(self) -> usize {
+        match self {
+            Self::Multinomial
+            | Self::MultinomialLogit
+            | Self::DirichletMultinomial
+            | Self::LkjCorrChol => 2,
+            _ => self.arity(),
+        }
+    }
+
     /// Number of intrinsic event dimensions consumed by a single draw (beyond plate dims).
     #[must_use]
     pub const fn event_rank(self) -> usize {

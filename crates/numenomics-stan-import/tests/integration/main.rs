@@ -3,6 +3,7 @@
 
 mod brms_unblockers;
 mod common;
+mod generated_quantities;
 mod issue_195;
 mod lpmf_and_2d_recurrences;
 mod soundness;
