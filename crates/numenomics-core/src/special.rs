@@ -1666,67 +1666,70 @@ enum BetaTail {
     Comp(f64),
 }
 
-/// Exact `O(b^{-2})` Gamma-limit asymptotic for `ln I_{1-x}(b, a)` when `b >= 1e8` and
-/// `s = (a + 1) / (a + b + 2) <= 1e-7` (where `1 - s` loses precision in `beta_fraction(b, a, 1-s)`):
-///   `I_{1-x}(b, a) = Q(a, z) + ((1 - a - z) * z^a * exp(-z)) / (2 * b * Gamma(a)) + O(b^{-2})`,
-/// where `z = b * x` (the `a*(1-a)/(2b) * Q(a, z)` factors cancel identically).
-fn log_inc_beta_comp_large_b_gamma(a: f64, b: f64, x: f64, log_x: f64) -> f64 {
-    let z = b * x;
-    let ln_q = log_gamma_q(a, z);
+/// Exact `O((a^4 + (a^2 + 1) t0^2) / b^2)` Gamma-limit asymptotic for `ln I_{1-x}(b, a)` via the
+/// exact change of variables `u = 1 - exp(-t / b)` (`t0 = -b * ln(1 - x)`):
+///   `I_{1-x}(b, a) = Q(a, t0) * (1 + r) + O((a^4 + (a^2 + 1) t0^2) / b^2)`,
+/// where `r = ((1 - a) / (2 b)) * h0` and `h0 = t0^a e^{-t0} / (Gamma(a) Q(a, t0)) = -t0 * d/dt0 ln Q(a, t0)`.
+/// Valid for arbitrary `a > 0` and `t0` whenever `b >= 1e8`, `a^2 <= 1e-7 * b`, and `(a + 1) * x <= 1e-7`.
+fn log_inc_beta_comp_large_b_gamma(a: f64, b: f64, x: f64) -> f64 {
+    let neg_ln_1mx = -(-x).ln_1p();
+    let t0 = b * neg_ln_1mx;
+    if !(t0 > 0.0 && t0.is_finite()) {
+        return f64::NAN;
+    }
+    let (ln_q, _d_ln_q_da, d_ln_q_dt0) = log_gamma_q_and_grad(a, t0);
     if !ln_q.is_finite() {
         return ln_q;
     }
-    let ln_z = b.ln() + log_x;
-    let ln_ratio = a * ln_z - z - lgamma(a) - ln_q;
-    let corr = if ln_ratio > -700.0 && ln_ratio.is_finite() {
-        let r = ((1.0 - a - z) / (2.0 * b)) * ln_ratio.exp();
-        if r.is_finite() && r > -0.5 {
-            r.ln_1p()
-        } else {
-            0.0
-        }
+    let h0 = (-t0 * d_ln_q_dt0).max(0.0);
+    let r = ((1.0 - a) / (2.0 * b)) * h0;
+    let corr = if r.is_finite() && r > -0.5 {
+        r.ln_1p()
     } else {
         0.0
     };
     fmin_nan(ln_q + corr, 0.0)
 }
 
-/// Exact `O(b^{-2})` Gamma-limit asymptotic `(ln I_{1-x}(b, a), d/da, d/db, inv_h)` for `b >= 1e8`
-/// and `x < s = (a + 1) / (a + b + 2)`.
-fn log_inc_beta_comp_large_b_gamma_with_grad(
-    a: f64,
-    b: f64,
-    x: f64,
-    log_x: f64,
-    log_y: f64,
-) -> (f64, f64, f64, f64) {
-    let z = b * x;
-    let (ln_q, d_ln_q_da, d_ln_q_dz) = log_gamma_q_and_grad(a, z);
+/// Exact `O((a^4 + (a^2 + 1) t0^2) / b^2)` Gamma-limit asymptotic `(ln I_{1-x}(b, a), d/da, d/db, inv_h)`
+/// via `t0 = -b * ln(1 - x)`, computing `inv_h = -x * d/dt0 ln c` directly to avoid large-`z` cancellation.
+fn log_inc_beta_comp_large_b_gamma_with_grad(a: f64, b: f64, x: f64) -> (f64, f64, f64, f64) {
+    let neg_ln_1mx = -(-x).ln_1p();
+    let t0 = b * neg_ln_1mx;
+    if !(t0 > 0.0 && t0.is_finite()) {
+        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    }
+    let (ln_q, d_ln_q_da, d_ln_q_dt0) = log_gamma_q_and_grad(a, t0);
     if !ln_q.is_finite() {
         return (ln_q, f64::NAN, f64::NAN, f64::NAN);
     }
-    let ln_z = b.ln() + log_x;
-    let ln_ratio = a * ln_z - z - lgamma(a) - ln_q;
+    let h0 = (-t0 * d_ln_q_dt0).max(0.0);
+    let r = ((1.0 - a) / (2.0 * b)) * h0;
     let mut ln_c = ln_q;
     let mut d_ln_c_da = d_ln_q_da;
-    let mut d_ln_c_db = d_ln_q_dz * x;
-    if ln_ratio > -700.0 && ln_ratio.is_finite() {
-        let e = ln_ratio.exp();
-        let coeff = 1.0 - a - z;
-        let r = (coeff / (2.0 * b)) * e;
-        if r.is_finite() && r > -0.5 {
-            ln_c = fmin_nan(ln_q + r.ln_1p(), 0.0);
-            let inv_1pr = 1.0 / (1.0 + r);
-            // `dr/da = (e / (2b)) * (-1 + coeff * (ln_z - digamma(a) - d_ln_q_da))`
-            let dr_da = (e / (2.0 * b)) * (-1.0 + coeff * (ln_z - digamma(a) - d_ln_q_da));
-            // `dr/db = (e / (2b)) * (-x - coeff / b + coeff * (a / b - x - d_ln_q_dz * x))`
-            let dr_db = (e / (2.0 * b)) * (-x - coeff / b + coeff * (a / b - x - d_ln_q_dz * x));
+    let mut d_ln_c_dt0 = d_ln_q_dt0;
+    let mut dr_db_explicit = 0.0;
+    if r.is_finite() && r > -0.5 {
+        ln_c = fmin_nan(ln_q + r.ln_1p(), 0.0);
+        let inv_1pr = 1.0 / (1.0 + r);
+        let dr_da = ((-h0) + (1.0 - a) * h0 * (t0.ln() - digamma(a) - d_ln_q_da)) / (2.0 * b);
+        let dr_dt0 = if t0 > 1e6 * (a + 1.0) {
+            // Asymptotically `a - t0 + h0 = 1 + O(1/t0)` and `h0 / t0 = 1 + O(1/t0)`.
+            (1.0 - a) / (2.0 * b)
+        } else {
+            ((1.0 - a) * h0 * (a - t0 + h0)) / (2.0 * b * t0)
+        };
+        if dr_da.is_finite() {
             d_ln_c_da += dr_da * inv_1pr;
-            d_ln_c_db += dr_db * inv_1pr;
         }
+        if dr_dt0.is_finite() {
+            d_ln_c_dt0 += dr_dt0 * inv_1pr;
+        }
+        dr_db_explicit = (-r / b) * inv_1pr;
     }
-    // Exact `inv_h` satisfying `-b * inv_h / (x * y) = d/dx ln I_{1-x}(b, a)`.
-    let inv_h = (neg_ln_a_beta(b, a) + a * log_x + b * log_y - ln_c).exp();
+    let d_ln_c_db = d_ln_c_dt0 * neg_ln_1mx + dr_db_explicit;
+    // Exact zero-cancellation `inv_h` satisfying `-b * inv_h / (x * y) = d/dx ln c = (b / y) * d_ln_c_dt0`.
+    let inv_h = -x * d_ln_c_dt0;
     (fmin_nan(ln_c, 0.0), d_ln_c_da, d_ln_c_db, inv_h)
 }
 
@@ -1865,25 +1868,31 @@ fn log_inc_beta_comp_split_with_grad(
     (ln_c, d_ln_c_da, d_ln_c_db, inv_h)
 }
 
-/// Predicate for the exact `O(b^{-2})` Gamma-limit regime where `1 - x` loses precision in
-/// `beta_fraction(b, a, 1 - x)` (covers both `x < s` and `x >= s`).
+/// Predicate for the exact `O((a^4 + (a^2 + 1) t0^2) / b^2)` Gamma-limit regime where `1 - x`
+/// loses precision in `beta_fraction(b, a, 1 - x)` (covers arbitrary `a > 0`, both `x < s` and
+/// `x >= s`, and arbitrarily large `t0 = -b * ln(1 - x)`).
 #[inline]
 fn use_large_b_gamma_beta_limit(a: f64, b: f64, x: f64) -> bool {
-    b >= 1e8 && a <= 1.0 && x > 0.0 && (b * x) * x <= 1e-6 && (b * x).is_finite()
+    b >= 1e8
+        && a > 0.0
+        && a * a <= 1e-7 * b
+        && x > 0.0
+        && (a + 1.0) * x <= 1e-7
+        && (b * x).is_finite()
 }
 
 fn log_inc_beta_tail(a: f64, b: f64, x: f64, y: f64, log_x: f64, log_y: f64) -> BetaTail {
-    // Dispatch the `O(b^{-2})` Gamma-limit asymptotic BEFORE the `x < s` branch so points above
-    // `s = (a + 1) / (a + b + 2)` (e.g. `a=1e-20, b=1e30, x=1.5e-30`) never pass `y = 1.0` to
-    // `beta_fraction(b, a, y)`.
+    // Dispatch the exact `u = 1 - exp(-t/b)` Gamma-limit asymptotic BEFORE the `x < s` branch so
+    // large-`b` small-`x` points (both below and above `s`, including `a > 1` and huge `b*x`)
+    // never lose `x` in `y = 1 - x` inside `beta_fraction(b, a, y)`.
     if use_large_b_gamma_beta_limit(a, b, x) {
-        let ln_c = log_inc_beta_comp_large_b_gamma(a, b, x, log_x);
+        let ln_c = log_inc_beta_comp_large_b_gamma(a, b, x);
         if ln_c < -0.05 || !ln_c.is_finite() {
             return BetaTail::Comp(ln_c);
         }
     }
     if use_large_b_gamma_beta_limit(b, a, y) {
-        let ln_i = log_inc_beta_comp_large_b_gamma(b, a, y, log_y);
+        let ln_i = log_inc_beta_comp_large_b_gamma(b, a, y);
         if ln_i < -0.05 || !ln_i.is_finite() {
             return BetaTail::Direct(ln_i);
         }
@@ -1954,7 +1963,7 @@ fn log_inc_beta_tail_with_grad(
 ) -> BetaTailGrad {
     if use_large_b_gamma_beta_limit(a, b, x) {
         let (ln_c, d_ln_c_da, d_ln_c_db, inv_h) =
-            log_inc_beta_comp_large_b_gamma_with_grad(a, b, x, log_x, log_y);
+            log_inc_beta_comp_large_b_gamma_with_grad(a, b, x);
         if ln_c < -0.05 || !ln_c.is_finite() {
             return BetaTailGrad::Comp {
                 ln_c,
@@ -1966,7 +1975,7 @@ fn log_inc_beta_tail_with_grad(
     }
     if use_large_b_gamma_beta_limit(b, a, y) {
         let (ln_i, d_ln_i_db, d_ln_i_da, inv_h) =
-            log_inc_beta_comp_large_b_gamma_with_grad(b, a, y, log_y, log_x);
+            log_inc_beta_comp_large_b_gamma_with_grad(b, a, y);
         if ln_i < -0.05 || !ln_i.is_finite() {
             return BetaTailGrad::Direct {
                 ln_i,
@@ -3513,5 +3522,55 @@ mod student_t_lccdf_tests {
             dx2.is_finite() && (dx2 - expected_dx2).abs() < 1e-10 * expected_dx2.abs(),
             "dx2 = {dx2:.12e}, expected ≈ {expected_dx2:.12e}"
         );
+
+        // Opus R4 P1 & P2 regressions: ordinary `a > 1`, huge `b * x`, and zero-cancellation `inv_h`.
+        // 1. (a=2, b=1e20, x=5e-20): z = 5, Q(2, 5) = 6 * e^-5 => ln_c = ln(6) - 5, d/dx / b = -5/6.
+        let expected_2_5 = 6.0_f64.ln() - 5.0;
+        for &(b_big, x_big) in &[(1e20_f64, 5e-20_f64), (1e30_f64, 5e-30_f64)] {
+            let v = log_inc_beta_comp(2.0, b_big, x_big);
+            let (vg, da_g, db_g, dx_g) = log_inc_beta_comp_and_grad(2.0, b_big, x_big);
+            assert!(
+                v.is_finite() && (v - expected_2_5).abs() < 1e-12,
+                "(2, {b_big:e}, {x_big:e}) got {v:.15}, expected {expected_2_5:.15}"
+            );
+            assert!((vg - v).abs() < 1e-12);
+            assert!(da_g.is_finite() && db_g.is_finite());
+            assert!(
+                ((dx_g / b_big) + 5.0 / 6.0).abs() < 1e-12,
+                "(2, {b_big:e}, {x_big:e}) dx/b = {}, expected -5/6",
+                dx_g / b_big
+            );
+        }
+        // 2. (a=1.01, b=1e30, x=3e-30): finite value & grads matching log_gamma_q(1.01, 3.0).
+        let (lq_101, _, d_lq_101) = log_gamma_q_and_grad(1.01, 3.0);
+        let (lc_101, da_101, db_101, dx_101) = log_inc_beta_comp_and_grad(1.01, 1e30, 3e-30);
+        assert!(lc_101.is_finite() && (lc_101 - lq_101).abs() < 1e-12);
+        assert!(da_101.is_finite() && db_101.is_finite());
+        assert!(((dx_101 / 1e30) - d_lq_101).abs() < 1e-12);
+
+        // 3. Huge `b * x`: (0.5, 1e30, 1.1e-18) => z = 1.1e12, and (0.5, 1e100, 1e-40) => z = 1e60.
+        let lc_huge = log_inc_beta_comp(0.5, 1e30, 1.1e-18);
+        assert!(
+            lc_huge.is_finite() && (lc_huge + 1.1e12).abs() < 1e-8 * 1.1e12,
+            "(0.5, 1e30, 1.1e-18) got {lc_huge:e}"
+        );
+        assert_eq!(inc_beta(0.5, 1e30, 1.1e-18), 1.0);
+        let lc_giant = log_inc_beta_comp(0.5, 1e100, 1e-40);
+        assert!(
+            lc_giant.is_finite() && (lc_giant + 1e60).abs() < 1e-8 * 1e60,
+            "(0.5, 1e100, 1e-40) got {lc_giant:e}"
+        );
+        assert_eq!(inc_beta(0.5, 1e100, 1e-40), 1.0);
+
+        // 4. Opus R4 P2 zero-cancellation `inv_h` at large z: (1, 1e30, 1e-20) and (1, 1e40, 1e-23).
+        for &(b_z, x_z) in &[(1e30_f64, 1e-20_f64), (1e40_f64, 1e-23_f64)] {
+            let (lc_z, _, _, dx_z) = log_inc_beta_comp_and_grad(1.0, b_z, x_z);
+            assert!(lc_z.is_finite() && (lc_z + b_z * x_z).abs() < 1e-12 * b_z * x_z);
+            assert!(
+                ((dx_z / b_z) + 1.0).abs() < 1e-12,
+                "(1, {b_z:e}, {x_z:e}) dx/b = {}, expected -1.0",
+                dx_z / b_z
+            );
+        }
     }
 }
