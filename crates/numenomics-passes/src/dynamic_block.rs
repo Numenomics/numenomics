@@ -25,10 +25,10 @@ use numenomics_cert::{
     THEOREM_DYNAMIC_BLOCK_MARGINAL, verify_certificate,
 };
 use numenomics_model::{
-    Atom, Constrained, Decision, DecisionStatus, Density, DimId, DimKind, DistFamily, DistModifier,
-    Dtype, Evidence, ExprId, ExprKind, Factor, FactorId, FactorKind, FactorRole, Kernel, KernelId,
-    KernelKind, LinOp, Literal, MapOp, PotentialRole, Rewrite, RuleId, Size, SourceSpan, Stage,
-    Support, VarId,
+    Atom, Constrained, Decision, DecisionStatus, Density, DensityKernel, DimId, DimKind,
+    DistFamily, DistModifier, Dtype, Evidence, ExprId, ExprKind, Factor, FactorId, FactorKind,
+    FactorRole, Kernel, KernelId, KernelKind, LinOp, Literal, MapOp, PotentialRole, Rewrite,
+    RuleId, Size, SourceSpan, Stage, Support, VarId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -118,10 +118,15 @@ pub struct DynamicBlockElimination {
 }
 
 struct ParsedMarkovPrior {
-    init_mean: ExprId,
+    init_mean: Option<ExprId>,
+    init_mean_leaves: Vec<(bool, ExprId)>,
     step_drift_leaves: Vec<(bool, ExprId)>,
     step_coef: Option<ExprId>,
     negate_coef: bool,
+    init_sd: Option<ExprId>,
+    init_factor_id: Option<FactorId>,
+    init_span: Option<SourceSpan>,
+    flat_prior_factor_id: Option<FactorId>,
 }
 
 struct CandVarInfo {
@@ -187,32 +192,60 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
         if support_bounds_use_var(pre, var.id) {
             continue;
         }
-        let Some((prior_factor, prior_mean, prior_sd)) =
-            find_latent_normal_prior(pre, var.id, plate_dim)
-        else {
-            continue;
-        };
-        if !is_strictly_positive_dynamic(pre, prior_sd, 0) {
-            continue;
-        }
-        if expr_uses_var(pre, prior_sd, var.id) {
-            continue;
-        }
-        let markov_prior = if expr_uses_var(pre, prior_mean, var.id) {
-            let is_seq = pre
-                .dims
-                .iter()
-                .any(|d| d.id == plate_dim && d.kind == DimKind::Seq);
-            if !is_seq {
-                continue;
-            }
-            let Some(mp) = parse_markov_prior_mean(pre, var.id, plate_dim, prior_mean) else {
-                continue;
+        let (prior_factor_id, prior_span, prior_mean, prior_sd, markov_prior) =
+            if let Some((prior_factor, prior_mean, prior_sd)) =
+                find_latent_normal_prior(pre, var.id, plate_dim)
+            {
+                if !is_strictly_positive_dynamic(pre, prior_sd, 0) {
+                    continue;
+                }
+                if expr_uses_var(pre, prior_sd, var.id) {
+                    continue;
+                }
+                let markov_prior = if expr_uses_var(pre, prior_mean, var.id) {
+                    let is_seq = pre
+                        .dims
+                        .iter()
+                        .any(|d| d.id == plate_dim && d.kind == DimKind::Seq);
+                    if !is_seq {
+                        continue;
+                    }
+                    let Some(mp) = parse_markov_prior_mean(pre, var.id, plate_dim, prior_mean)
+                    else {
+                        continue;
+                    };
+                    Some(mp)
+                } else {
+                    None
+                };
+                (
+                    prior_factor.id,
+                    prior_factor.span,
+                    prior_mean,
+                    prior_sd,
+                    markov_prior,
+                )
+            } else {
+                let is_seq = pre
+                    .dims
+                    .iter()
+                    .any(|d| d.id == plate_dim && d.kind == DimKind::Seq);
+                if !is_seq {
+                    continue;
+                }
+                let Some((prior_factor, prior_mean, prior_sd, mp)) =
+                    find_markov_potential_prior(pre, var.id, plate_dim)
+                else {
+                    continue;
+                };
+                (
+                    prior_factor.id,
+                    prior_factor.span,
+                    prior_mean,
+                    prior_sd,
+                    Some(mp),
+                )
             };
-            Some(mp)
-        } else {
-            None
-        };
         let is_non_centered = markov_prior.is_none()
             && is_const_real(pre, prior_mean, 0.0)
             && is_const_real(pre, prior_sd, 1.0);
@@ -220,8 +253,8 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
             var_id: var.id,
             name: var.name.clone(),
             plate_dim,
-            prior_factor_id: prior_factor.id,
-            prior_span: prior_factor.span,
+            prior_factor_id,
+            prior_span,
             prior_mean,
             prior_sd,
             is_non_centered,
@@ -265,7 +298,12 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
                         }
                     }
                     Some(mp) => {
-                        let bad_hyper = expr_uses_var(pre, mp.init_mean, other)
+                        let bad_hyper = mp.init_mean.is_some_and(|e| expr_uses_var(pre, e, other))
+                            || mp
+                                .init_mean_leaves
+                                .iter()
+                                .any(|&(_, e)| expr_uses_var(pre, e, other))
+                            || mp.init_sd.is_some_and(|e| expr_uses_var(pre, e, other))
                             || mp.step_coef.is_some_and(|e| expr_uses_var(pre, e, other))
                             || mp
                                 .step_drift_leaves
@@ -285,10 +323,19 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
         // 1D Observed Normal (unmodified or single Stage::Data `| mi(mask)`) with Stage::Data
         // obs_var, strictly positive obs_sd free of all active vars, and purely linear mean in
         // active vars.
-        let active_prior_fids: BTreeSet<FactorId> = active
-            .iter()
-            .map(|vid| cands[cand_by_id[vid]].prior_factor_id)
-            .collect();
+        let mut active_prior_fids: BTreeSet<FactorId> = BTreeSet::new();
+        for &vid in &active {
+            let c = &cands[cand_by_id[&vid]];
+            active_prior_fids.insert(c.prior_factor_id);
+            if let Some(mp) = &c.markov_prior {
+                if let Some(init_fid) = mp.init_factor_id {
+                    active_prior_fids.insert(init_fid);
+                }
+                if let Some(flat_fid) = mp.flat_prior_factor_id {
+                    active_prior_fids.insert(flat_fid);
+                }
+            }
+        }
 
         for factor in &pre.factors {
             if active_prior_fids.contains(&factor.id) {
@@ -349,10 +396,19 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
     // 3. Parse all absorbed Observed Normal factors touching `active` and find connected components.
     let active_vec: Vec<VarId> = active.iter().copied().collect();
     let all_pruned_dets = collect_dependent_det_vars(pre, &active_vec);
-    let active_prior_fids: BTreeSet<FactorId> = active
-        .iter()
-        .map(|vid| cands[cand_by_id[vid]].prior_factor_id)
-        .collect();
+    let mut active_prior_fids: BTreeSet<FactorId> = BTreeSet::new();
+    for &vid in &active {
+        let c = &cands[cand_by_id[&vid]];
+        active_prior_fids.insert(c.prior_factor_id);
+        if let Some(mp) = &c.markov_prior {
+            if let Some(init_fid) = mp.init_factor_id {
+                active_prior_fids.insert(init_fid);
+            }
+            if let Some(flat_fid) = mp.flat_prior_factor_id {
+                active_prior_fids.insert(flat_fid);
+            }
+        }
+    }
 
     let mut parsed_obs: Vec<ParsedObsFactor> = Vec::new();
     for factor in &pre.factors {
@@ -631,7 +687,16 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
 
     let mut eliminated_fids: BTreeSet<FactorId> = BTreeSet::new();
     for &vid in &comp_var_ids {
-        eliminated_fids.insert(cands[cand_by_id[&vid]].prior_factor_id);
+        let c = &cands[cand_by_id[&vid]];
+        eliminated_fids.insert(c.prior_factor_id);
+        if let Some(mp) = &c.markov_prior {
+            if let Some(init_fid) = mp.init_factor_id {
+                eliminated_fids.insert(init_fid);
+            }
+            if let Some(flat_fid) = mp.flat_prior_factor_id {
+                eliminated_fids.insert(flat_fid);
+            }
+        }
     }
     for obs in &comp_obs {
         eliminated_fids.insert(obs.factor_id);
@@ -659,9 +724,26 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
         span = span.merge(c.prior_span);
         spans.push(c.prior_span);
         let markov_prior = if let Some(mp) = &c.markov_prior {
+            if let Some(init_sp) = mp.init_span {
+                span = span.merge(init_sp);
+                spans.push(init_sp);
+            }
+            let init_mean = match mp.init_mean {
+                Some(e) => e,
+                None => build_offset_expr(&mut post, &mp.init_mean_leaves, c.prior_span)
+                    .unwrap_or_else(|| {
+                        post.exprs.push(
+                            ExprKind::Atom {
+                                atom: Atom::Const(Literal::Real(0.0)),
+                                dims: Vec::new(),
+                            },
+                            c.prior_span,
+                        )
+                    }),
+            };
             let step_drift = build_offset_expr(&mut post, &mp.step_drift_leaves, c.prior_span);
-            collect_expr_vars(pre, mp.init_mean, &mut scope);
-            call_args.push(mp.init_mean);
+            collect_expr_vars(&post, init_mean, &mut scope);
+            call_args.push(init_mean);
             if let Some(drift) = step_drift {
                 collect_expr_vars(&post, drift, &mut scope);
                 call_args.push(drift);
@@ -672,11 +754,18 @@ pub(crate) fn eliminate_dynamic_block_with_declines(
             }
             collect_expr_vars(pre, c.prior_sd, &mut scope);
             call_args.push(c.prior_sd);
+            if let Some(sd0) = mp.init_sd {
+                collect_expr_vars(pre, sd0, &mut scope);
+                call_args.push(sd0);
+            }
             Some(DynamicBlockMarkovPrior {
-                init_mean: mp.init_mean,
+                init_mean,
                 step_drift,
                 step_coef: mp.step_coef,
                 negate_coef: mp.negate_coef,
+                init_sd: mp.init_sd,
+                init_factor_id: mp.init_factor_id,
+                flat_prior_factor_id: mp.flat_prior_factor_id,
             })
         } else {
             collect_expr_vars(pre, c.prior_mean, &mut scope);
@@ -1124,11 +1213,359 @@ fn parse_markov_prior_mean(
 
     let (step_coef, negate_coef) = lag_term?;
     Some(ParsedMarkovPrior {
-        init_mean: init_branch,
+        init_mean: Some(init_branch),
+        init_mean_leaves: Vec::new(),
         step_drift_leaves: drift_leaves,
         step_coef,
         negate_coef,
+        init_sd: None,
+        init_factor_id: None,
+        init_span: None,
+        flat_prior_factor_id: None,
     })
+}
+
+fn extract_normal_lpdf_args(
+    d: &Density<Constrained>,
+    expr: ExprId,
+) -> Option<(ExprId, ExprId, ExprId)> {
+    let ExprKind::Call { kernel, args } = &d.exprs.get(expr)?.kind else {
+        return None;
+    };
+    if DensityKernel::from_name(&kernel.0) == Some(DensityKernel::NormalLpdf) && args.len() == 3 {
+        Some((args[0], args[1], args[2]))
+    } else {
+        None
+    }
+}
+
+fn is_zero_index_gather(
+    d: &Density<Constrained>,
+    expr: ExprId,
+    var_id: VarId,
+    time_dim: DimId,
+) -> bool {
+    let Some(ExprKind::Gather {
+        source,
+        dim,
+        axis: 0,
+        index,
+    }) = d.exprs.get(expr).map(|n| &n.kind)
+    else {
+        return false;
+    };
+    *dim == time_dim
+        && is_direct_var_ref(d, *source, var_id)
+        && (is_int_or_real_const(d, *index, 0) || is_plate_index_expr(d, *index, time_dim))
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_normal_lpdf_init_branch(
+    d: &Density<Constrained>,
+    var_id: VarId,
+    time_dim: DimId,
+    branch_expr: ExprId,
+) -> Option<(Option<ExprId>, Vec<(bool, ExprId)>, ExprId)> {
+    let (lhs, rhs, sd) = extract_normal_lpdf_args(d, branch_expr)?;
+    if !is_strictly_positive_dynamic(d, sd, 0)
+        || expr_uses_var(d, sd, var_id)
+        || !expr_is_scalar_in_plate(d, sd, time_dim, 0)
+    {
+        return None;
+    }
+    // Fast path: `normal_lpdf(x[0], mu0, sd)` or `normal_lpdf(x[t], mu0, sd)` with `mu0` free of `x`.
+    if is_zero_index_gather(d, lhs, var_id, time_dim)
+        && !expr_uses_var(d, rhs, var_id)
+        && expr_is_scalar_in_plate(d, rhs, time_dim, 0)
+    {
+        return Some((Some(rhs), Vec::new(), sd));
+    }
+
+    let empty_pruned = BTreeSet::new();
+    let mut leaves = Vec::new();
+    decompose_additive(d, lhs, &empty_pruned, false, &mut leaves, 0);
+    decompose_additive(d, rhs, &empty_pruned, true, &mut leaves, 0);
+
+    let mut x_sign: Option<bool> = None;
+    let mut other_leaves = Vec::new();
+    for (neg, leaf) in leaves {
+        if !expr_uses_var(d, leaf, var_id) {
+            if !expr_is_scalar_in_plate(d, leaf, time_dim, 0) {
+                return None;
+            }
+            if !is_const_real(d, leaf, 0.0) {
+                other_leaves.push((neg, leaf));
+            }
+            continue;
+        }
+        if x_sign.is_some() || !is_zero_index_gather(d, leaf, var_id, time_dim) {
+            return None;
+        }
+        x_sign = Some(neg);
+    }
+    let neg_x = x_sign?;
+    let init_mean_leaves: Vec<(bool, ExprId)> = other_leaves
+        .into_iter()
+        .map(|(neg, e)| (if neg_x { neg } else { !neg }, e))
+        .collect();
+    let direct_mean = if init_mean_leaves.len() == 1 && !init_mean_leaves[0].0 {
+        Some(init_mean_leaves[0].1)
+    } else {
+        None
+    };
+    Some((direct_mean, init_mean_leaves, sd))
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_normal_lpdf_step_branch(
+    d: &Density<Constrained>,
+    var_id: VarId,
+    time_dim: DimId,
+    branch_expr: ExprId,
+) -> Option<(Vec<(bool, ExprId)>, Option<ExprId>, bool, ExprId)> {
+    let (lhs, rhs, sd) = extract_normal_lpdf_args(d, branch_expr)?;
+    if !is_strictly_positive_dynamic(d, sd, 0)
+        || expr_uses_var(d, sd, var_id)
+        || !expr_is_scalar_in_plate(d, sd, time_dim, 0)
+    {
+        return None;
+    }
+
+    let empty_pruned = BTreeSet::new();
+    let mut leaves = Vec::new();
+    decompose_additive(d, lhs, &empty_pruned, false, &mut leaves, 0);
+    decompose_additive(d, rhs, &empty_pruned, true, &mut leaves, 0);
+
+    let mut cur_sign: Option<bool> = None;
+    let mut lag_term: Option<(bool, ExprId)> = None;
+    let mut other_leaves = Vec::new();
+    for (neg, leaf) in leaves {
+        if !expr_uses_var(d, leaf, var_id) {
+            if !expr_is_scalar_in_plate(d, leaf, time_dim, 0) {
+                return None;
+            }
+            if !is_const_real(d, leaf, 0.0) {
+                other_leaves.push((neg, leaf));
+            }
+            continue;
+        }
+        if is_plate_gather(d, leaf, var_id, time_dim) {
+            if cur_sign.is_some() {
+                return None;
+            }
+            cur_sign = Some(neg);
+        } else {
+            if lag_term.is_some() {
+                return None;
+            }
+            lag_term = Some((neg, leaf));
+        }
+    }
+    let neg_cur = cur_sign?;
+    let (neg_lag_raw, lag_leaf) = lag_term?;
+    let neg_lag_norm = if neg_cur { !neg_lag_raw } else { neg_lag_raw };
+    let negate_coef = !neg_lag_norm;
+
+    let step_coef = if is_lag_one_gather(d, lag_leaf, var_id, time_dim) {
+        None
+    } else if let Some(ExprKind::Map {
+        op: MapOp::Mul,
+        args: margs,
+    }) = d.exprs.get(lag_leaf).map(|n| &n.kind)
+        && margs.len() == 2
+    {
+        if is_lag_one_gather(d, margs[1], var_id, time_dim)
+            && !expr_uses_var(d, margs[0], var_id)
+            && expr_is_scalar_in_plate(d, margs[0], time_dim, 0)
+        {
+            Some(margs[0])
+        } else if is_lag_one_gather(d, margs[0], var_id, time_dim)
+            && !expr_uses_var(d, margs[1], var_id)
+            && expr_is_scalar_in_plate(d, margs[1], time_dim, 0)
+        {
+            Some(margs[1])
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    let drift_leaves: Vec<(bool, ExprId)> = other_leaves
+        .into_iter()
+        .map(|(neg, e)| {
+            let norm = if neg_cur { !neg } else { neg };
+            (!norm, e)
+        })
+        .collect();
+    Some((drift_leaves, step_coef, negate_coef, sd))
+}
+
+#[allow(clippy::too_many_lines)]
+fn find_markov_potential_prior(
+    d: &Density<Constrained>,
+    var_id: VarId,
+    time_dim: DimId,
+) -> Option<(&Factor, ExprId, ExprId, ParsedMarkovPrior)> {
+    let mut found = None;
+    for factor in &d.factors {
+        if factor.modifier.is_some() || factor.plates.as_slice() != [time_dim] {
+            continue;
+        }
+        let FactorKind::Potential {
+            expr,
+            role: PotentialRole::Raw,
+            ..
+        } = &factor.kind
+        else {
+            continue;
+        };
+        if !expr_uses_var(d, *expr, var_id) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some((factor, *expr));
+    }
+    let (factor, pot_expr) = found?;
+
+    // Check for optional zero-valued `PotentialRole::FlatPrior { target: var_id }` emitted by `x ~ flat()`.
+    let mut flat_prior_factor_id = None;
+    for f in &d.factors {
+        if f.modifier.is_none()
+            && let FactorKind::Potential {
+                expr: fexpr,
+                role: PotentialRole::FlatPrior { target },
+                ..
+            } = &f.kind
+            && *target == var_id
+            && is_const_real(d, *fexpr, 0.0)
+        {
+            if flat_prior_factor_id.is_some() {
+                return None;
+            }
+            flat_prior_factor_id = Some(f.id);
+        }
+    }
+
+    // Case B & Case A: `select(t == 0 / t > 0, branch0, branch1)`.
+    if let Some(ExprKind::Map {
+        op: MapOp::Select,
+        args,
+    }) = d.exprs.get(pot_expr).map(|n| &n.kind)
+        && args.len() == 3
+    {
+        let (init_branch, step_branch) = if is_time_eq_zero(d, args[0], time_dim) {
+            (args[1], args[2])
+        } else if is_time_gt_zero(d, args[0], time_dim) {
+            (args[2], args[1])
+        } else {
+            return None;
+        };
+        let (step_drift_leaves, step_coef, negate_coef, step_sd) =
+            parse_normal_lpdf_step_branch(d, var_id, time_dim, step_branch)?;
+
+        // Case B: single plated `select(t == 0, normal_lpdf(...), normal_lpdf(...))`.
+        if let Some((init_mean, init_mean_leaves, sd0)) =
+            parse_normal_lpdf_init_branch(d, var_id, time_dim, init_branch)
+        {
+            let init_sd = if sd0 == step_sd { None } else { Some(sd0) };
+            return Some((
+                factor,
+                pot_expr,
+                step_sd,
+                ParsedMarkovPrior {
+                    init_mean,
+                    init_mean_leaves,
+                    step_drift_leaves,
+                    step_coef,
+                    negate_coef,
+                    init_sd,
+                    init_factor_id: None,
+                    init_span: None,
+                    flat_prior_factor_id,
+                },
+            ));
+        }
+
+        // Case A: split two-factor form (`t == 0` branch is `0.0`, paired with a unique unplated
+        // `x[0] ~ normal(mu0, sd0)` or `potential += normal_lpdf(x[0], mu0, sd0)` factor).
+        if is_const_real(d, init_branch, 0.0) {
+            let mut init_found = None;
+            for f in &d.factors {
+                if f.id == factor.id
+                    || flat_prior_factor_id == Some(f.id)
+                    || !f.plates.is_empty()
+                    || f.modifier.is_some()
+                {
+                    continue;
+                }
+                if !factor_uses_var(d, f, var_id) {
+                    continue;
+                }
+                let parsed = match &f.kind {
+                    FactorKind::Dist {
+                        family: DistFamily::Normal,
+                        value,
+                        args: dargs,
+                        role: FactorRole::Latent,
+                    } if dargs.len() == 2
+                        && is_zero_index_gather(d, *value, var_id, time_dim)
+                        && !expr_uses_var(d, dargs[0], var_id)
+                        && !expr_uses_var(d, dargs[1], var_id)
+                        && is_strictly_positive_dynamic(d, dargs[1], 0)
+                        && expr_is_scalar_in_plate(d, dargs[0], time_dim, 0)
+                        && expr_is_scalar_in_plate(d, dargs[1], time_dim, 0) =>
+                    {
+                        Some((Some(dargs[0]), Vec::new(), dargs[1]))
+                    }
+                    FactorKind::Potential {
+                        expr: init_expr,
+                        role: PotentialRole::Raw,
+                        ..
+                    } => parse_normal_lpdf_init_branch(d, var_id, time_dim, *init_expr),
+                    _ => None,
+                }?;
+                if init_found.is_some() {
+                    return None;
+                }
+                init_found = Some((f, parsed));
+            }
+            let (init_f, (init_mean, init_mean_leaves, sd0)) = init_found?;
+            let init_sd = if sd0 == step_sd { None } else { Some(sd0) };
+            return Some((
+                factor,
+                pot_expr,
+                step_sd,
+                ParsedMarkovPrior {
+                    init_mean,
+                    init_mean_leaves,
+                    step_drift_leaves,
+                    step_coef,
+                    negate_coef,
+                    init_sd,
+                    init_factor_id: Some(init_f.id),
+                    init_span: Some(init_f.span),
+                    flat_prior_factor_id,
+                },
+            ));
+        }
+    }
+
+    // Case C: direct plated `normal_lpdf(x[t], select(t == 0, mu0, step_mean), sd)`.
+    if let Some((lhs, rhs, sd)) = extract_normal_lpdf_args(d, pot_expr)
+        && is_plate_gather(d, lhs, var_id, time_dim)
+        && is_strictly_positive_dynamic(d, sd, 0)
+        && !expr_uses_var(d, sd, var_id)
+        && expr_is_scalar_in_plate(d, sd, time_dim, 0)
+        && let Some(mut mp) = parse_markov_prior_mean(d, var_id, time_dim, rhs)
+    {
+        mp.flat_prior_factor_id = flat_prior_factor_id;
+        return Some((factor, pot_expr, sd, mp));
+    }
+
+    None
 }
 
 fn is_plate_index_expr(d: &Density<Constrained>, expr: ExprId, dim: DimId) -> bool {

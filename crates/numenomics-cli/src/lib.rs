@@ -1277,6 +1277,42 @@ pub fn plan_to_mermaid(plan: &CompiledPlan, dim_sizes: &BTreeMap<String, usize>)
         prev = id;
     }
 
+    for db in &plan.dynamic_block_eliminations {
+        step += 1;
+        let id = format!("P4DB_{step}");
+        let names = db
+            .vars
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let target = escape_mermaid_label(&names);
+        let theorem = escape_mermaid_label(&db.certificate.theorem);
+        let digest_hex = db.certificate.digest.to_hex();
+        let short_digest = short_hex(&digest_hex);
+        let _ = writeln!(
+            out,
+            "  {id}[\"Pass 4: DynamicBlock [{target}]<br/>{theorem} ({short_digest})\"]"
+        );
+        let _ = writeln!(out, "  {prev} --> {id}");
+        prev = id;
+    }
+
+    for conj in &plan.conjugate_eliminations {
+        step += 1;
+        let id = format!("P4CONJ_{step}");
+        let target = escape_mermaid_label(&conj.eliminated_name);
+        let theorem = escape_mermaid_label(&conj.certificate.theorem);
+        let digest_hex = conj.certificate.digest.to_hex();
+        let short_digest = short_hex(&digest_hex);
+        let _ = writeln!(
+            out,
+            "  {id}[\"Pass 4: Conjugate {target}<br/>{theorem} ({short_digest})\"]"
+        );
+        let _ = writeln!(out, "  {prev} --> {id}");
+        prev = id;
+    }
+
     for nc in &plan.non_centerings {
         step += 1;
         let id = format!("P5_{step}");
@@ -1436,6 +1472,8 @@ fn collect_explain_decisions(plan: &CompiledPlan) -> Vec<Value> {
     let mut mv_iter = plan.mv_eliminations.iter();
     let mut nc_mv_iter = plan.nc_mv_eliminations.iter();
     let mut gp_iter = plan.dense_gp_eliminations.iter();
+    let mut db_iter = plan.dynamic_block_eliminations.iter();
+    let mut conj_iter = plan.conjugate_eliminations.iter();
     let mut nc_iter = plan.non_centerings.iter();
     plan.decisions
         .iter()
@@ -1469,6 +1507,17 @@ fn collect_explain_decisions(plan: &CompiledPlan) -> Vec<Value> {
                     (4, numenomics_passes::RULE_DENSE_GP_MARGINAL) => {
                         gp_iter.next().map(|item| item.certificate.digest.to_hex())
                     }
+                    (4, numenomics_passes::RULE_DYNAMIC_BLOCK_MARGINAL) => {
+                        db_iter.next().map(|item| item.certificate.digest.to_hex())
+                    }
+                    (
+                        4,
+                        numenomics_passes::RULE_CONJUGATE_BETA_BINOMIAL
+                        | numenomics_passes::RULE_CONJUGATE_GAMMA_POISSON
+                        | numenomics_passes::RULE_CONJUGATE_DIRICHLET_MULTINOMIAL,
+                    ) => conj_iter
+                        .next()
+                        .map(|item| item.certificate.digest.to_hex()),
                     (5, RULE_NON_CENTER) => {
                         nc_iter.next().map(|item| item.certificate.digest.to_hex())
                     }
