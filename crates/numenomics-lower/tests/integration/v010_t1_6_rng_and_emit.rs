@@ -409,3 +409,85 @@ model hnb_reg(y_heavy: int, y_tiny: int, y_ultra: int) {
         "Branch C positive mean={ultra_mean} out of expected heavy-tail range"
     );
 }
+
+#[test]
+fn t1_6_neg_binomial_huge_phi_overflow_regression() {
+    // Regression for Astra R2 P1 #1:
+    // At `mu = 0.5, phi = 1e308`, `phi / mu` overflows to +inf; NB2 / ZINB / Hurdle-NB RNGs
+    // must succeed with finite draws matching the exact Poisson(0.5) / zero-truncated Poisson(0.5)
+    // moments.
+    let src = r"
+model nb_huge_phi(y_nb: int, y_zinb: int, y_hnb: int) {
+    x ~ normal(0.0, 1.0)
+    observe y_nb ~ neg_binomial_2(0.5, 1e308)
+    observe y_zinb ~ zero_inflated_neg_binomial(0.25, 0.5, 1e308)
+    observe y_hnb ~ hurdle_neg_binomial(0.25, 0.5, 1e308)
+}
+";
+    let reg = ModuleRegistry::new();
+    let model = compile_source(src, &reg, Some("nb_huge_phi")).expect("compile");
+    let data = DataEnv::new()
+        .with_ints("y_nb", vec![0])
+        .with_ints("y_zinb", vec![0])
+        .with_ints("y_hnb", vec![1]);
+
+    let n = 3_000usize;
+    let mut nb_draws = Vec::with_capacity(n);
+    let mut zinb_draws = Vec::with_capacity(n);
+    let mut hnb_draws = Vec::with_capacity(n);
+    let mut hnb_pos = Vec::with_capacity(n);
+    for i in 0..n {
+        let draw = PriorPredictive
+            .sample(&model, &data, 30_800_000 + i as u64)
+            .unwrap_or_else(|e| panic!("huge-phi draw {i} failed: {e}"));
+        let nb = draw.y_sim["y_nb"][0];
+        let zi = draw.y_sim["y_zinb"][0];
+        let hn = draw.y_sim["y_hnb"][0];
+        assert!(nb.is_finite() && nb >= 0.0 && nb.fract() == 0.0);
+        assert!(zi.is_finite() && zi >= 0.0 && zi.fract() == 0.0);
+        assert!(hn.is_finite() && hn >= 0.0 && hn.fract() == 0.0);
+        nb_draws.push(nb);
+        zinb_draws.push(zi);
+        hnb_draws.push(hn);
+        if hn > 0.0 {
+            hnb_pos.push(hn);
+        }
+    }
+
+    let mean = |xs: &[f64]| xs.iter().sum::<f64>() / xs.len() as f64;
+    let var = |xs: &[f64], m: f64| {
+        xs.iter().map(|&x| (x - m) * (x - m)).sum::<f64>() / (xs.len() - 1) as f64
+    };
+
+    // NB2(0.5, 1e308) == Poisson(0.5): mean = 0.5, var = 0.5, P(Y = 0) = exp(-0.5) ~= 0.6065.
+    let nb_m = mean(&nb_draws);
+    let nb_v = var(&nb_draws, nb_m);
+    let nb_p0 = nb_draws.iter().filter(|&&x| x == 0.0).count() as f64 / n as f64;
+    assert!((nb_m - 0.5).abs() < 0.04, "nb huge-phi mean={nb_m}");
+    assert!((nb_v - 0.5).abs() < 0.06, "nb huge-phi var={nb_v}");
+    assert!(
+        (nb_p0 - (-0.5_f64).exp()).abs() < 0.03,
+        "nb huge-phi p0={nb_p0}"
+    );
+
+    // ZINB(0.25, 0.5, 1e308) == ZIP(0.25, 0.5): mean = 0.75 * 0.5 = 0.375,
+    // P(Y = 0) = 0.25 + 0.75 * exp(-0.5) ~= 0.7049.
+    let zi_m = mean(&zinb_draws);
+    let zi_p0 = zinb_draws.iter().filter(|&&x| x == 0.0).count() as f64 / n as f64;
+    assert!((zi_m - 0.375).abs() < 0.04, "zinb huge-phi mean={zi_m}");
+    assert!(
+        (zi_p0 - (0.25 + 0.75 * (-0.5_f64).exp())).abs() < 0.03,
+        "zinb huge-phi p0={zi_p0}"
+    );
+
+    // Hurdle-NB(0.25, 0.5, 1e308) == Hurdle-Poisson(0.25, 0.5):
+    // P(Y = 0) = 0.25, E[Y | Y >= 1] = 0.5 / (1 - exp(-0.5)) ~= 1.2707.
+    let hn_p0 = hnb_draws.iter().filter(|&&x| x == 0.0).count() as f64 / n as f64;
+    let hn_pos_m = mean(&hnb_pos);
+    let exp_pos_m = 0.5 / -(-0.5_f64).exp_m1();
+    assert!((hn_p0 - 0.25).abs() < 0.03, "hnb huge-phi p0={hn_p0}");
+    assert!(
+        (hn_pos_m - exp_pos_m).abs() < 0.05,
+        "hnb huge-phi pos mean={hn_pos_m} vs {exp_pos_m}"
+    );
+}

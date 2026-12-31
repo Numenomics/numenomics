@@ -1287,10 +1287,11 @@ fn sample_zero_truncated_poisson(lambda: f64, rng: &mut Substream) -> Result<f64
     }
     // Exact inverse-CDF on k >= 1: p(1 | k >= 1) = lambda / expm1(lambda) > 0.582 for lambda < 1.
     let u = rng.uniform_f64_half_open();
-    let mut p = if lambda < 1e-15 {
+    let expm1_lam = lambda.exp_m1();
+    let mut p = if expm1_lam == 0.0 {
         1.0
     } else {
-        lambda / lambda.exp_m1()
+        lambda / expm1_lam
     };
     let mut cdf = p;
     let mut k = 1.0_f64;
@@ -1310,12 +1311,14 @@ fn sample_zero_truncated_poisson(lambda: f64, rng: &mut Substream) -> Result<f64
 /// Exact zero-truncated Negative-Binomial-2 sampler on `{1, 2, ...}` for `mu > 0, phi > 0`.
 ///
 /// Covers the entire `(mu, phi) in (0, +inf)^2` parameter space in O(1) expected time with
-/// zero tail truncation:
-/// 1. When `p(0) <= 0.9` (`-ln p(0) >= -ln(0.9)`): plain rejection on `NB2(mu, phi)`
+/// zero tail truncation and zero `phi / mu` overflow:
+/// 1. Poisson limit when `phi >= 1e16 && mu / phi <= 1e-16` (both `1 / phi` and `mu / phi`
+///    below machine epsilon, matching `ZeroTruncatedPoisson(mu)` to `< 1e-15` everywhere).
+/// 2. When `p(0) <= 0.9` (`-ln p(0) >= -ln(0.9)`): plain rejection on `NB2(mu, phi)`
 ///    (acceptance rate >= 10%, expected <= 10 trials, exact for arbitrarily heavy tails).
-/// 2. When `p(0) > 0.9` and `q = mu / (mu + phi) <= 0.9`: exact inverse-CDF on `k >= 1`
+/// 3. When `p(0) > 0.9` and `q = mu / (mu + phi) <= 0.9`: exact inverse-CDF on `k >= 1`
 ///    (exponentially decaying geometric tail `q^k <= 0.9^k`).
-/// 3. When `p(0) > 0.9` and `q > 0.9` (which guarantees `phi < 0.05 < 1` and
+/// 4. When `p(0) > 0.9` and `q > 0.9` (which guarantees `phi < 0.05 < 1` and
 ///    `beta = phi / mu < 1/9 < 1`): exact 3-region Gamma-mixture rejection for
 ///    `lambda | (Y >= 1) ~ lambda^(phi-1) (1 - exp(-lambda)) exp(-beta * lambda)`
 ///    (uniform acceptance rate >= 23%), followed by exact `ZeroTruncatedPoisson(lambda)`.
@@ -1330,7 +1333,19 @@ fn sample_zero_truncated_neg_binomial_2(
             "`hurdle_neg_binomial` needs mu > 0 and phi > 0, got ({mu}, {phi})"
         )));
     }
-    let neg_log_p0 = phi * (mu / phi).ln_1p();
+    // Exact Poisson limit: requires BOTH `1/phi <= 1e-16` AND `mu/phi <= 1e-16` so that
+    // `p(k+1)/p(k) = (mu/(k+1)) * ((1 + k/phi) / (1 + mu/phi))` matches ZeroTruncatedPoisson(mu)
+    // to full f64 precision (< 1e-15) for every k >= 1 and avoids `phi / mu` overflow.
+    if phi >= 1e16 && mu / phi <= 1e-16 {
+        return sample_zero_truncated_poisson(mu, rng);
+    }
+    // Overflow- and cancellation-free `-ln p(0) = phi * ln(1 + mu / phi)`.
+    let neg_log_p0 = if mu <= phi {
+        let r = mu / phi;
+        if r < 1e-16 { mu } else { phi * r.ln_1p() }
+    } else {
+        phi * (mu.ln() - phi.ln() + (phi / mu).ln_1p())
+    };
     // -ln(0.9) = 0.10536051565782628: whenever p(0) <= 0.9, plain NB2 rejection accepts >= 10%.
     let neg_ln_09 = -(0.9_f64.ln());
     if neg_log_p0 >= neg_ln_09 {
@@ -1344,21 +1359,28 @@ fn sample_zero_truncated_neg_binomial_2(
             "`hurdle_neg_binomial` zero-truncated rejection exceeded 100000 draws for mu={mu}, phi={phi}"
         )));
     }
-    let q = mu / (mu + phi);
+    // Overflow-free `q = mu / (mu + phi)`.
+    let q = if mu <= phi {
+        let r = mu / phi;
+        r / (1.0 + r)
+    } else {
+        1.0 / (1.0 + phi / mu)
+    };
     if q <= 0.9 {
-        // Light geometric tail (q <= 0.9): exact inverse-CDF converges rapidly.
-        //   p(1 | k >= 1) = phi * q * p(0) / (1 - p(0)),
-        //   with exact phi -> 0+ / q -> 0+ limit q / (-ln(1 - q)).
-        let mut p = if neg_log_p0 < 1e-12 {
+        // Light geometric tail (q <= 0.9): exact inverse-CDF on k >= 1.
+        //   p(1 | k >= 1) = (phi * q * p(0)) / (1 - p(0)) = (phi * q) / expm1(neg_log_p0).
+        // Only fall back to the exact phi -> 0+ limit `q / (-ln(1 - q))` when `expm1(neg_log_p0)`
+        // underflows to 0 (neg_log_p0 < 1e-308, error << 1e-15).
+        let denom_expm1 = neg_log_p0.exp_m1();
+        let mut p = if denom_expm1 > 0.0 && denom_expm1.is_finite() {
+            (phi * q) / denom_expm1
+        } else {
             let denom = -(-q).ln_1p();
             if denom > 0.0 && denom.is_finite() {
                 q / denom
             } else {
                 1.0
             }
-        } else {
-            let one_minus_p0 = -(-neg_log_p0).exp_m1();
-            (phi * q * (-neg_log_p0).exp()) / one_minus_p0
         };
         let u = rng.uniform_f64_half_open();
         let mut cdf = p;
@@ -1388,7 +1410,8 @@ fn sample_zero_truncated_neg_binomial_2(
     let log_inv_beta = -beta.ln();
     let x = phi * log_inv_beta;
     let a1 = 1.0 / (phi + 1.0);
-    let a2 = if x < 1e-12 {
+    // `expm1(x) / x = 1 + x/2 + ...`; only use the x -> 0 limit when x < 1e-16 (error < 0.5 ULP).
+    let a2 = if x < 1e-16 {
         log_inv_beta
     } else {
         x.exp_m1() / phi
@@ -1404,7 +1427,7 @@ fn sample_zero_truncated_neg_binomial_2(
             (lam, ratio)
         } else if w < a1 + a2 {
             let u = rng.uniform_f64();
-            let lam = if x < 1e-12 {
+            let lam = if x < 1e-16 {
                 (u * log_inv_beta).exp()
             } else {
                 ((u * x.exp_m1()).ln_1p() / phi).exp()
@@ -1561,13 +1584,70 @@ fn poisson_ln_pmf(count: f64, rate: f64) -> f64 {
     -poisson_deviance(count, rate) - HALF_LN_2PI - 0.5 * count.ln() - stirling_err
 }
 
+/// Overflow-free unit-mean Gamma sampler returning `Gamma(shape, 1.0) / shape` for all
+/// finite `shape > 0` up to `f64::MAX` (never forms `rate = shape / mu` or `9 * shape`).
+#[allow(clippy::many_single_char_names)]
+fn sample_gamma_unit_mean(shape: f64, rng: &mut Substream) -> Result<f64, SampleError> {
+    const MAX_GAMMA_ITERS: usize = 100_000;
+    if !(shape.is_finite() && shape > 0.0) {
+        return Err(SampleError::Invalid(format!(
+            "`gamma` requires finite shape > 0, got {shape}"
+        )));
+    }
+    if shape <= 1e100 {
+        return Ok(sample_gamma(shape, 1.0, rng)? / shape);
+    }
+    // For huge `shape > 1e100`, Marsaglia-Tsang in scale-normalized coordinates avoids
+    // overflowing `9 * shape` while remaining exact to binary64 precision.
+    let d_over_shape = 1.0 - 1.0 / (3.0 * shape);
+    let c = 1.0 / (3.0 * shape.sqrt() * d_over_shape.sqrt());
+    for _ in 0..MAX_GAMMA_ITERS {
+        let x = rng.normal_f64();
+        let cx = c * x;
+        let base = 1.0 + cx;
+        if base <= 0.0 {
+            continue;
+        }
+        let v = base.powi(3);
+        let u = rng.uniform_f64_half_open();
+        let x2 = x * x;
+        if u < 1.0 - 0.0331 * x2 * x2 {
+            return Ok(d_over_shape * v);
+        }
+        let w = cx * (3.0 + cx * (3.0 + cx));
+        let log1p_minus_w = if w.abs() < 1e-4 {
+            -w * w * (0.5 - w * (1.0 / 3.0 - w * (0.25 - w * 0.2)))
+        } else {
+            w.ln_1p() - w
+        };
+        if u.ln() < 0.5 * x2 + (shape * d_over_shape) * log1p_minus_w {
+            return Ok(d_over_shape * v);
+        }
+    }
+    Err(SampleError::Numerical(format!(
+        "`gamma` rejection sampler exceeded {MAX_GAMMA_ITERS} iterations for shape={shape}"
+    )))
+}
+
 /// Gamma-Poisson mixture sampler for `NegBinomial2(mu, phi)`.
+///
+/// Uses the scale form `lambda = mu * (Gamma(phi, 1) / phi)` (and the exact `Poisson(mu)`
+/// limit when `phi >= 1e16 && mu / phi <= 1e-16`) so huge `phi` (e.g. `mu = 0.5, phi = 1e308`)
+/// never overflows `phi / mu`.
 fn sample_neg_binomial_2(mu: f64, phi: f64, rng: &mut Substream) -> Result<f64, String> {
+    if !(mu.is_finite() && mu >= 0.0 && phi.is_finite() && phi > 0.0) {
+        return Err(format!(
+            "`neg_binomial_2` requires finite mu >= 0 and phi > 0, got ({mu}, {phi})"
+        ));
+    }
     if mu == 0.0 {
         return Ok(0.0);
     }
-    let lambda = sample_gamma(phi, phi / mu, rng).map_err(SampleError::into_message)?;
-    sample_poisson(lambda, rng)
+    if phi >= 1e16 && mu / phi <= 1e-16 {
+        return sample_poisson(mu, rng);
+    }
+    let unit_g = sample_gamma_unit_mean(phi, rng).map_err(SampleError::into_message)?;
+    sample_poisson(mu * unit_g, rng)
 }
 
 /// Exact conditional-binomial decomposition for `Multinomial(probs, n)`.
