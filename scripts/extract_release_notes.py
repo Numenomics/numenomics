@@ -178,8 +178,25 @@ def list_git_version_tags(repo_root: pathlib.Path) -> list[str]:
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
+def _find_closing_backticks(line: str, start: int, tick_count: int) -> int | None:
+    """Return index right after a matching CommonMark closing backtick run, or None."""
+    length = len(line)
+    pos = start
+    while pos < length:
+        if line[pos] == "`":
+            run_end = pos
+            while run_end < length and line[run_end] == "`":
+                run_end += 1
+            if run_end - pos == tick_count:
+                return run_end
+            pos = run_end
+        else:
+            pos += 1
+    return None
+
+
 def _strip_html_comments_line(line: str, in_comment: bool) -> tuple[str, bool]:
-    """Strip HTML comments from `line`, tracking multiline comment state."""
+    """Strip HTML comments from `line`, tracking multiline state and ignoring inline code spans."""
     out: list[str] = []
     pos = 0
     length = len(line)
@@ -190,15 +207,55 @@ def _strip_html_comments_line(line: str, in_comment: bool) -> tuple[str, bool]:
                 return "".join(out), True
             pos = end + 3
             in_comment = False
-        else:
-            start = line.find("<!--", pos)
-            if start == -1:
-                out.append(line[pos:])
-                break
-            out.append(line[pos:start])
-            pos = start + 4
+            continue
+
+        ch = line[pos]
+        if ch == "\\" and pos + 1 < length:
+            out.append(line[pos : pos + 2])
+            pos += 2
+            continue
+
+        if ch == "`":
+            run_end = pos
+            while run_end < length and line[run_end] == "`":
+                run_end += 1
+            tick_count = run_end - pos
+            close_end = _find_closing_backticks(line, run_end, tick_count)
+            if close_end is not None:
+                out.append(line[pos:close_end])
+                pos = close_end
+            else:
+                out.append(line[pos:run_end])
+                pos = run_end
+            continue
+
+        if line.startswith("<!--", pos):
+            pos += 4
             in_comment = True
+            continue
+
+        out.append(ch)
+        pos += 1
+
     return "".join(out), in_comment
+
+
+def _strip_leading_comment_continuation(section_lines: list[str]) -> list[str]:
+    """Strip the remainder of a multiline HTML comment opened on the preceding heading line."""
+    cleaned: list[str] = []
+    in_comment = True
+    for line in section_lines:
+        if not in_comment:
+            cleaned.append(line)
+            continue
+        end = line.find("-->")
+        if end == -1:
+            continue
+        in_comment = False
+        remainder = line[end + 3 :]
+        if remainder.strip():
+            cleaned.append(remainder)
+    return cleaned
 
 
 def _match_fence_open(line: str) -> tuple[str, int] | None:
@@ -265,7 +322,7 @@ def extract_changelog_section(changelog_text: str, version: str) -> str:
     lines = changelog_text.splitlines()
 
     h2_indices: list[int] = []
-    match_indices: list[int] = []
+    match_entries: list[tuple[int, bool]] = []
     fence: tuple[str, int] | None = None
     in_comment = False
 
@@ -284,19 +341,19 @@ def extract_changelog_section(changelog_text: str, version: str) -> str:
         if H2_BOUNDARY_RE.match(visible):
             h2_indices.append(idx)
             if heading_re.match(visible):
-                match_indices.append(idx)
+                match_entries.append((idx, in_comment))
 
-    if not match_indices:
+    if not match_entries:
         raise ReleaseNotesError(
             f"CHANGELOG.md is missing a '## [{version}]' section. "
             f"Add release notes for version {version} before tagging v{version}."
         )
-    if len(match_indices) > 1:
+    if len(match_entries) > 1:
         raise ReleaseNotesError(
             f"CHANGELOG.md contains duplicate '## [{version}]' sections."
         )
 
-    start_heading_idx = match_indices[0]
+    start_heading_idx, heading_opens_comment = match_entries[0]
     start = start_heading_idx + 1
     end = len(lines)
     for h2_idx in h2_indices:
@@ -305,6 +362,8 @@ def extract_changelog_section(changelog_text: str, version: str) -> str:
             break
 
     section_lines = lines[start:end]
+    if heading_opens_comment:
+        section_lines = _strip_leading_comment_continuation(section_lines)
     # Strip trailing Keep-a-Changelog reference link definitions (e.g. `[0.9.1]: https://...`).
     while section_lines and (
         not section_lines[-1].strip() or LINK_REF_RE.match(section_lines[-1].strip())

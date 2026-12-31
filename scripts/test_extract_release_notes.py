@@ -181,6 +181,51 @@ class ExtractReleaseNotesTests(unittest.TestCase):
             ern.extract_changelog_section(commented_only, "0.11.0")
         self.assertIn("missing", str(ctx.exception).lower())
 
+    def test_inline_code_span_comment_delimiter_does_not_open_html_comment(
+        self,
+    ) -> None:
+        sample = (
+            "# Changelog\n\n"
+            "## [1.0.0]\n"
+            "- Use `<!--` to start a comment and `` `<!--` `` for nested ticks.\n"
+            "## [0.9.0]\n"
+            "- Old notes\n"
+        )
+        sec_100 = ern.extract_changelog_section(sample, "1.0.0")
+        self.assertEqual(
+            sec_100,
+            "- Use `<!--` to start a comment and `` `<!--` `` for nested ticks.",
+        )
+        sec_090 = ern.extract_changelog_section(sample, "0.9.0")
+        self.assertEqual(sec_090, "- Old notes")
+
+    def test_multiline_html_comment_starting_on_heading_line(self) -> None:
+        comment_only_from_heading = (
+            "# Changelog\n\n"
+            "## [1.0.0] <!--\n"
+            "hidden notes\n"
+            "-->\n"
+            "## [0.9.0]\n"
+            "- Old notes\n"
+        )
+        with self.assertRaises(ern.ReleaseNotesError) as ctx:
+            ern.extract_changelog_section(comment_only_from_heading, "1.0.0")
+        self.assertIn("empty", str(ctx.exception).lower())
+
+        comment_then_real = (
+            "# Changelog\n\n"
+            "## [1.0.0] <!--\n"
+            "internal draft note\n"
+            "-->\n"
+            "- Real user-facing change.\n"
+            "## [0.9.0]\n"
+            "- Old notes\n"
+        )
+        sec = ern.extract_changelog_section(comment_then_real, "1.0.0")
+        self.assertEqual(sec, "- Real user-facing change.")
+        self.assertNotIn("internal draft note", sec)
+        self.assertNotIn("-->", sec)
+
     def test_commonmark_h2_leading_space_indentation(self) -> None:
         sample = (
             "# Changelog\n\n"
