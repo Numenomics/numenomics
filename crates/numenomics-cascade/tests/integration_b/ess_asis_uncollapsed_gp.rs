@@ -18,7 +18,8 @@
 #![allow(
     clippy::cast_precision_loss,
     clippy::many_single_char_names,
-    clippy::too_many_arguments
+    clippy::too_many_arguments,
+    clippy::too_many_lines
 )]
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,7 +35,7 @@ use numenomics_cascade::{
 use numenomics_core::oracle::NormalizationProvenance;
 use numenomics_core::special::{HALF_LN_2PI, lgamma};
 use numenomics_diag::DiagnosticWorkspace;
-use numenomics_ir::graph::{Expr, FactorGraph, FactorKind};
+use numenomics_ir::graph::{Expr, FactorGraph, FactorKind, OpaqueLeafSpec};
 use numenomics_ir::linalg::cholesky_f64;
 use numenomics_ir::model_graph::UncollapsedGpSpec;
 use numenomics_ir::schema::VarType;
@@ -110,7 +111,43 @@ impl PoissonMatern32Target {
         full_fg
             .add_block("u", VarType::Continuous, &[dim], false)
             .expect("full block");
-        // Mark opaque so `CompiledDensity` does not try to bypass `target`.
+        full_fg
+            .add_factor(
+                "prior_log_amp",
+                FactorKind::Normal,
+                &[Expr::slot(0), Expr::c(self.amp_mu), Expr::c(self.amp_sd)],
+            )
+            .expect("full amp prior");
+        full_fg
+            .add_factor(
+                "prior_log_ell",
+                FactorKind::Normal,
+                &[Expr::slot(1), Expr::c(self.ell_mu), Expr::c(self.ell_sd)],
+            )
+            .expect("full ell prior");
+        let mv_args: Vec<Expr> = (0..dim).map(Expr::slot).collect();
+        full_fg
+            .add_factor(
+                "gp_prior",
+                FactorKind::OpaqueLeaf(OpaqueLeafSpec {
+                    name: "mv_normal".to_owned(),
+                    handle: None,
+                }),
+                &mv_args,
+            )
+            .expect("gp prior");
+        for i in 0..self.n {
+            full_fg
+                .add_factor(
+                    format!("lik_{i}"),
+                    FactorKind::OpaqueLeaf(OpaqueLeafSpec {
+                        name: "poisson_log".to_owned(),
+                        handle: None,
+                    }),
+                    &[Expr::slot(2 + i)],
+                )
+                .expect("poisson lik");
+        }
         let mut mg = ModelGraph::from_factor_graph("test_poisson_gp", full_fg);
 
         let mut phi_fg = FactorGraph::new();
@@ -134,7 +171,7 @@ impl PoissonMatern32Target {
             )
             .expect("ell prior");
 
-        let spec = EssAsisGpSpec::from_compiler_lift(
+        let spec = EssAsisGpSpec::new_unverified(
             self.n,
             (2..dim).collect(),
             vec![0, 1],
@@ -156,26 +193,15 @@ impl PoissonMatern32Target {
             false,
             false,
         );
-        mg.ess_asis_gp = Some(spec);
+        mg.verify_and_attach_ess_asis_gp(spec)
+            .expect("structurally verified Poisson GP spec");
         mg
     }
 
     fn build_unverified_model_graph(&self) -> ModelGraph {
         let mut mg = self.build_model_graph();
-        let s = mg.ess_asis_gp.take().expect("spec");
-        mg.ess_asis_gp = Some(EssAsisGpSpec::new_unverified(
-            s.n_latent,
-            s.latent_coords,
-            s.phi_coords,
-            s.prior_param,
-            s.mean_exprs,
-            s.kernel,
-            s.likelihood,
-            s.phi_prior_graph,
-            s.initial_phi,
-            s.has_unsupported_modifiers,
-            s.requires_affine_peel,
-        ));
+        let spec = mg.ess_asis_gp().expect("spec").clone();
+        mg.attach_unverified_ess_asis_gp(spec);
         mg
     }
 
@@ -337,26 +363,69 @@ impl FriendsGpFunnelTarget {
 
     fn build_model_graph(&self) -> ModelGraph {
         let dim = 3 + self.n;
+        let log_a = Expr::slot(0);
+        let a = log_a.clone().exp();
+        let lp_a = Expr::c(-0.5) * (a / Expr::c(2.0)).square()
+            - Expr::c(2.0_f64.ln() + HALF_LN_2PI - LN_2)
+            + log_a;
+        let log_s = Expr::slot(2);
+        let s = log_s.clone().exp();
+        let lp_s = Expr::c(-0.5) * s.square() - Expr::c(HALF_LN_2PI - LN_2) + log_s;
+
         let mut full_fg = FactorGraph::new();
         full_fg
             .add_block("u", VarType::Continuous, &[dim], false)
             .expect("full block");
+        full_fg
+            .add_factor(
+                "prior_alpha",
+                FactorKind::Expression,
+                std::slice::from_ref(&lp_a),
+            )
+            .expect("full alpha");
+        full_fg
+            .add_factor(
+                "prior_log_ell",
+                FactorKind::Normal,
+                &[Expr::slot(1), Expr::c(0.0), Expr::c(0.7)],
+            )
+            .expect("full ell");
+        full_fg
+            .add_factor(
+                "prior_sigma",
+                FactorKind::Expression,
+                std::slice::from_ref(&lp_s),
+            )
+            .expect("full sigma");
+        let mv_args: Vec<Expr> = [0, 1].into_iter().chain(3..dim).map(Expr::slot).collect();
+        full_fg
+            .add_factor(
+                "gp_prior",
+                FactorKind::OpaqueLeaf(OpaqueLeafSpec {
+                    name: "mv_normal".to_owned(),
+                    handle: None,
+                }),
+                &mv_args,
+            )
+            .expect("full gp prior");
+        for (i, &y_i) in self.y_obs.iter().enumerate().take(self.n) {
+            full_fg
+                .add_factor(
+                    format!("lik_{i}"),
+                    FactorKind::Normal,
+                    &[Expr::c(y_i), Expr::slot(3 + i), Expr::slot(2).exp()],
+                )
+                .expect("full normal lik");
+        }
         let mut mg = ModelGraph::from_factor_graph("test_friends_gp_funnel", full_fg);
 
         let mut phi_fg = FactorGraph::new();
         phi_fg
             .add_block("phi", VarType::Continuous, &[3], false)
             .expect("phi block");
-        // alpha = exp(phi[0]) ~ HalfNormal(2.0) + Jacobian phi[0]
-        let log_a = Expr::slot(0);
-        let a = log_a.clone().exp();
-        let lp_a = Expr::c(-0.5) * (a / Expr::c(2.0)).square()
-            - Expr::c(2.0_f64.ln() + HALF_LN_2PI - LN_2)
-            + log_a;
         phi_fg
             .add_factor("prior_alpha", FactorKind::Expression, &[lp_a])
             .expect("alpha");
-        // log_ell = phi[1] ~ Normal(0.0, 0.7)
         phi_fg
             .add_factor(
                 "prior_log_ell",
@@ -364,15 +433,11 @@ impl FriendsGpFunnelTarget {
                 &[Expr::slot(1), Expr::c(0.0), Expr::c(0.7)],
             )
             .expect("ell");
-        // sigma = exp(phi[2]) ~ HalfNormal(1.0) + Jacobian phi[2]
-        let log_s = Expr::slot(2);
-        let s = log_s.clone().exp();
-        let lp_s = Expr::c(-0.5) * s.square() - Expr::c(HALF_LN_2PI - LN_2) + log_s;
         phi_fg
             .add_factor("prior_sigma", FactorKind::Expression, &[lp_s])
             .expect("sigma");
 
-        let spec = EssAsisGpSpec::from_compiler_lift(
+        let spec = EssAsisGpSpec::new_unverified(
             self.n,
             (3..dim).collect(),
             vec![0, 1, 2],
@@ -395,7 +460,8 @@ impl FriendsGpFunnelTarget {
             false,
             false,
         );
-        mg.ess_asis_gp = Some(spec);
+        mg.verify_and_attach_ess_asis_gp(spec)
+            .expect("structurally verified RBF GP funnel spec");
         mg
     }
 
@@ -720,33 +786,46 @@ fn structural_detection_excludes_collapsed_missing_modified_and_small_dim_models
 
     // 3. Model with no uncollapsed latent Gaussian block (`ess_asis_gp = None`).
     let mut no_gp_mg = base_mg.clone();
-    no_gp_mg.ess_asis_gp = None;
+    no_gp_mg.clear_ess_asis_gp();
     assert_eq!(
         select_ess_asis_gp(&no_gp_mg, false, false).unwrap_err(),
         EssAsisDeclineReason::NoUncollapsedLatentGaussianBlock
     );
 
-    // 4. Model with unsupported distribution modifiers (`has_unsupported_modifiers = true`).
+    // 4. Model with unsupported distribution modifiers (`has_unsupported_modifiers = true`)
+    //    is rejected by structural verification.
+    let base_spec = base_mg.ess_asis_gp().expect("base spec");
     let mut mod_mg = base_mg.clone();
-    mod_mg
-        .ess_asis_gp
-        .as_mut()
-        .unwrap()
-        .has_unsupported_modifiers = true;
-    assert_eq!(
-        select_ess_asis_gp(&mod_mg, false, false).unwrap_err(),
-        EssAsisDeclineReason::UnsupportedModifier
+    mod_mg.clear_ess_asis_gp();
+    let mod_spec = EssAsisGpSpec::new_unverified(
+        base_spec.n_latent(),
+        base_spec.latent_coords().to_vec(),
+        base_spec.phi_coords().to_vec(),
+        base_spec.prior_param(),
+        base_spec.mean_exprs().to_vec(),
+        base_spec.kernel().clone(),
+        base_spec.likelihood().clone(),
+        base_spec.phi_prior_graph().clone(),
+        base_spec.initial_phi().map(<[f64]>::to_vec),
+        true,
+        false,
     );
+    assert!(mod_mg.verify_and_attach_ess_asis_gp(mod_spec).is_err());
+    assert!(mod_mg.ess_asis_gp().is_none());
 
     // 5. Latent dimension strictly below `ESS_ASIS_MIN_LATENT_DIM` (`dim_f = 3 < 4`).
-    let mut small_mg = base_mg.clone();
-    small_mg.dim = 5;
-    {
-        let s = small_mg.ess_asis_gp.as_mut().unwrap();
-        s.n_latent = 3;
-        s.latent_coords = vec![2, 3, 4];
-        s.mean_exprs.truncate(3);
-    }
+    let small_coords = [[0.0, 0.0], [0.4, 0.1], [0.8, 0.2]];
+    let small_target = PoissonMatern32Target::new(
+        &small_coords,
+        vec![0.0; 3],
+        vec![1.0, 2.0, 1.0],
+        0.5,
+        -0.7,
+        0.5,
+        -0.4,
+        0.6,
+    );
+    let small_mg = small_target.build_model_graph();
     assert_eq!(
         select_ess_asis_gp(&small_mg, false, false).unwrap_err(),
         EssAsisDeclineReason::LatentDimTooSmall {
@@ -757,10 +836,75 @@ fn structural_detection_excludes_collapsed_missing_modified_and_small_dim_models
 
     // 6. Post-peel spec when affine peel is unavailable.
     let mut peel_mg = base_mg.clone();
-    peel_mg.ess_asis_gp.as_mut().unwrap().requires_affine_peel = true;
+    peel_mg.clear_ess_asis_gp();
+    peel_mg.requires_affine_peel = true;
+    let peel_spec = EssAsisGpSpec::new_unverified(
+        base_spec.n_latent(),
+        base_spec.latent_coords().to_vec(),
+        base_spec.phi_coords().to_vec(),
+        base_spec.prior_param(),
+        base_spec.mean_exprs().to_vec(),
+        base_spec.kernel().clone(),
+        base_spec.likelihood().clone(),
+        base_spec.phi_prior_graph().clone(),
+        base_spec.initial_phi().map(<[f64]>::to_vec),
+        false,
+        true,
+    );
+    peel_mg
+        .verify_and_attach_ess_asis_gp(peel_spec)
+        .expect("peel spec structurally matches");
     assert_eq!(
         select_ess_asis_gp(&peel_mg, false, false).unwrap_err(),
         EssAsisDeclineReason::RequiresAffinePeelUnavailable
+    );
+
+    // 7. Empty FactorGraph and FactorGraph with extra latent potential MUST be rejected by
+    //    `verify_and_attach_ess_asis_gp`, and mutating `mg.graph` post-verification MUST
+    //    invalidate `has_verified_ess_asis_gp()`.
+    let mut blank_fg = FactorGraph::new();
+    blank_fg
+        .add_block("u", VarType::Continuous, &[base_mg.dim], false)
+        .expect("block");
+    let mut empty_mg = ModelGraph::from_factor_graph("empty", blank_fg);
+    assert!(
+        empty_mg
+            .verify_and_attach_ess_asis_gp(base_spec.clone())
+            .is_err(),
+        "empty FactorGraph must never mint CompilerVerified provenance"
+    );
+
+    let mut extra_pot_mg = base_mg.clone();
+    extra_pot_mg.clear_ess_asis_gp();
+    extra_pot_mg
+        .graph
+        .add_factor(
+            "tail_potential",
+            FactorKind::Expression,
+            &[Expr::c(-100.0) * Expr::slot(2).square()],
+        )
+        .expect("extra latent potential");
+    assert!(
+        extra_pot_mg
+            .verify_and_attach_ess_asis_gp(base_spec.clone())
+            .is_err(),
+        "extra latent potential in FactorGraph must reject ESS+ASIS structural verification"
+    );
+
+    let mut tampered_mg = base_mg.clone();
+    assert!(tampered_mg.has_verified_ess_asis_gp());
+    tampered_mg
+        .graph
+        .add_factor(
+            "post_verify_mutation",
+            FactorKind::Expression,
+            &[Expr::c(-1.0) * Expr::slot(2).square()],
+        )
+        .expect("mutate graph");
+    assert!(!tampered_mg.has_verified_ess_asis_gp());
+    assert_eq!(
+        select_ess_asis_gp(&tampered_mg, false, false).unwrap_err(),
+        EssAsisDeclineReason::UnverifiedProvenance
     );
 }
 
@@ -1066,7 +1210,7 @@ fn uncertified_spec_never_replaces_oracle_with_extra_tail_potential() {
     let base = weak_lgcp_target();
     let tail_target = TailPotentialTarget { base };
     let unverified_mg = tail_target.base.build_unverified_model_graph();
-    let spec = unverified_mg.ess_asis_gp.as_ref().expect("spec");
+    let spec = unverified_mg.ess_asis_gp().expect("spec");
     assert_eq!(spec.provenance(), EssAsisProvenance::Unverified);
     assert!(unverified_mg.global_transport_only_clone().is_none());
     assert!(
@@ -1087,11 +1231,7 @@ fn uncertified_spec_never_replaces_oracle_with_extra_tail_potential() {
     let json = serde_json::to_string(&verified_mg).expect("serialize ModelGraph");
     let deserialized_mg: ModelGraph = serde_json::from_str(&json).expect("deserialize ModelGraph");
     assert_eq!(
-        deserialized_mg
-            .ess_asis_gp
-            .as_ref()
-            .expect("spec")
-            .provenance(),
+        deserialized_mg.ess_asis_gp().expect("spec").provenance(),
         EssAsisProvenance::Unverified
     );
     assert!(
@@ -1100,7 +1240,8 @@ fn uncertified_spec_never_replaces_oracle_with_extra_tail_potential() {
             .is_none()
     );
 
-    // Cascade must refuse density replacement under BOTH `require_certified_lift = true` and `false`.
+    // Cascade must refuse density replacement under BOTH `require_certified_lift = true` and `false`
+    // for an unverified spec.
     for require_certified_lift in [true, false] {
         let cfg = CascadeConfig {
             n_chains: 2,
@@ -1118,6 +1259,42 @@ fn uncertified_spec_never_replaces_oracle_with_extra_tail_potential() {
             "unverified spec must never replace oracle (require_certified_lift={require_certified_lift})"
         );
         assert!(!out.diagnostics.ess_asis_active);
+    }
+
+    // Even if a genuinely verified `ModelGraph` from `base` is mis-paired against
+    // `tail_target` (whose extra `-100 * max(0, |f[0]| - 0.5)^2` potential is zero on all 4
+    // local probe points), the post-sampling oracle audit catches extreme-tail draws and
+    // refuses to release draws from the wrong posterior!
+    let mispaired_out = run_cascade_with_model(
+        &tail_target,
+        Some(&verified_mg),
+        &CascadeConfig {
+            n_chains: 2,
+            draws_per_chain: 80,
+            warmup_steps: Some(120),
+            seed: 17,
+            parallel_chains: false,
+            require_certified_lift: true,
+            ..CascadeConfig::default()
+        },
+    );
+    assert!(
+        mispaired_out.abstained || mispaired_out.diagnostics.kernel != Some(CascadeKernel::EssAsis),
+        "mis-paired verified ModelGraph + tail-potential oracle must NEVER release unverified ESS+ASIS draws: {:?}",
+        mispaired_out.diagnostics.notes
+    );
+    if mispaired_out.diagnostics.kernel == Some(CascadeKernel::EssAsis) {
+        assert!(mispaired_out.abstained);
+        assert_eq!(mispaired_out.chains.len(), 0);
+        assert!(
+            mispaired_out
+                .diagnostics
+                .notes
+                .iter()
+                .any(|n| n.contains("post-sampling oracle audit failed")),
+            "expected post-sampling oracle audit note, got {:?}",
+            mispaired_out.diagnostics.notes
+        );
     }
 }
 
@@ -1142,7 +1319,7 @@ fn huge_constant_offset_1e12_does_not_widen_certification_tolerance() {
 
     let mut wrong_target = weak_lgcp_target();
     let mg = wrong_target.build_model_graph();
-    let spec = mg.ess_asis_gp.as_ref().expect("spec");
+    let spec = mg.ess_asis_gp().expect("spec");
     // Perturb `wrong_target` by ~0.03 nats across probes and add a huge +1e12 constant offset.
     // Previously `CERT_REL_TOL * 1e12 = 1000` nats falsely accepted this wrong density!
     wrong_target.perturb_f0_quad = 0.25;
@@ -1264,36 +1441,133 @@ fn cascade_ess_asis_respects_small_finite_eval_budgets_serial_and_parallel() {
 }
 
 #[test]
-fn cascade_ess_asis_production_budget_exhaustion_abstains_without_rerouting() {
+fn weak_lgcp_finite_budgets_5k_10k_20k_produce_draws_and_40k_uses_ess_asis() {
     let target = weak_lgcp_target();
     let mg = target.build_model_graph();
 
-    // First measure exact warmup evals for 1 chain, 100 warmup sweeps on `weak_lgcp_target`.
+    // Small/moderate finite budgets (5k, 10k, 20k) on 2x1000 weak LGCP cannot complete full
+    // ESS+ASIS warmup+production (~32k evals) — the upfront affordability gate must decline
+    // ESS+ASIS cleanly so standard Cascade routing produces draws instead of abstaining with 0 draws.
+    for max_evals in [5_000_usize, 10_000, 20_000] {
+        let out = run_cascade_with_model(
+            &target,
+            Some(&mg),
+            &CascadeConfig {
+                max_evals,
+                n_chains: 2,
+                draws_per_chain: 1000,
+                seed: 42,
+                parallel_chains: true,
+                ..CascadeConfig::default()
+            },
+        );
+        assert!(
+            !out.abstained && !out.chains.is_empty() && out.chains.iter().all(|c| !c.is_empty()),
+            "max_evals={max_evals}: expected Cascade fallback to produce draws, abstained={} reason={:?} notes={:?}",
+            out.abstained,
+            out.abstain_reason,
+            out.diagnostics.notes
+        );
+        assert_ne!(
+            out.diagnostics.kernel,
+            Some(CascadeKernel::EssAsis),
+            "max_evals={max_evals}: should decline ESS+ASIS upfront"
+        );
+        assert!(
+            out.diagnostics.total_evals <= max_evals as u64,
+            "max_evals={max_evals}: total_evals={} exceeded cap",
+            out.diagnostics.total_evals
+        );
+    }
+
+    // At 40,000 evals, ESS+ASIS affords full warmup + 2x1000 draws + post-audit and succeeds cleanly.
+    let out_40k = run_cascade_with_model(
+        &target,
+        Some(&mg),
+        &CascadeConfig {
+            max_evals: 40_000,
+            n_chains: 2,
+            draws_per_chain: 1000,
+            seed: 42,
+            parallel_chains: true,
+            ..CascadeConfig::default()
+        },
+    );
+    assert!(
+        !out_40k.abstained,
+        "40k budget should succeed cleanly with ESS+ASIS: reason={:?} notes={:?}",
+        out_40k.abstain_reason, out_40k.diagnostics.notes
+    );
+    assert_eq!(out_40k.diagnostics.kernel, Some(CascadeKernel::EssAsis));
+    assert_eq!(out_40k.chains.len(), 2);
+    assert_eq!(out_40k.chains[0].len(), 1000);
+    assert_eq!(out_40k.chains[1].len(), 1000);
+    assert!(
+        out_40k.diagnostics.total_evals <= 40_000,
+        "40k budget exceeded: total_evals={}",
+        out_40k.diagnostics.total_evals
+    );
+}
+
+#[test]
+fn cascade_ess_asis_production_budget_exhaustion_abstains_without_rerouting() {
+    // Moderate-sharpness 10-site Poisson GP (`mean_f_lik_evals` ~ 5.5 <= 7.5): passes warmup
+    // sharpness gate cleanly, while actual evals/sweep (~11.5) slightly exceed the upfront
+    // expected estimate (10/sweep), allowing a tight budget just above the upfront gate to
+    // pass warmup and exhaust mid-production.
+    let coords = [
+        [0.0, 0.0],
+        [0.35, 0.10],
+        [0.70, 0.05],
+        [1.05, 0.15],
+        [0.10, 0.45],
+        [0.50, 0.50],
+        [0.90, 0.55],
+        [0.15, 0.90],
+        [0.55, 0.95],
+        [0.95, 0.90],
+    ];
+    let log_offset = vec![2.5; coords.len()];
+    let counts = vec![12.0, 18.0, 10.0, 24.0, 15.0, 30.0, 18.0, 11.0, 19.0, 22.0];
+    let target = PoissonMatern32Target::new(&coords, log_offset, counts, 0.0, -0.3, 0.5, -0.3, 0.5);
+    let mg = target.build_model_graph();
+
     let baseline = run_cascade_with_model(
         &target,
         Some(&mg),
         &CascadeConfig {
             n_chains: 1,
-            draws_per_chain: 10,
+            draws_per_chain: 200,
             warmup_steps: Some(100),
             seed: 55,
             parallel_chains: false,
             ..CascadeConfig::default()
         },
     );
-    assert_eq!(baseline.diagnostics.kernel, Some(CascadeKernel::EssAsis));
-    let warmup_evals = baseline.diagnostics.warmup_evals;
-
-    // Set `max_evals` so certification + warmup finish and freeze `EssAsis`, then production
-    // hits the hard budget cap partway through 500 production draws.
-    let cap = usize::try_from(warmup_evals + 40).expect("cap fits usize");
+    assert_eq!(
+        baseline.diagnostics.kernel,
+        Some(CascadeKernel::EssAsis),
+        "baseline notes={:?}",
+        baseline.diagnostics.notes
+    );
+    // Upfront expected_required for 1 chain, 100 warmup + 200 draws (dep_lik_phi = false):
+    // 4 (probe) + 4 (audit) + 1 * (2 + 300 * 10) = 3010.
+    // Choose a cap strictly between `expected_required` and `baseline.diagnostics.total_evals`
+    // so ESS+ASIS passes upfront affordability + warmup and exhausts mid-production!
+    let cap_u64 = 3020_u64.max(baseline.diagnostics.warmup_evals + 50);
+    assert!(
+        baseline.diagnostics.total_evals > cap_u64,
+        "expected baseline total_evals ({}) > cap ({cap_u64}) to exercise mid-production exhaustion",
+        baseline.diagnostics.total_evals
+    );
+    let cap = usize::try_from(cap_u64).expect("cap fits usize");
     let out = run_cascade_with_model(
         &target,
         Some(&mg),
         &CascadeConfig {
             max_evals: cap,
             n_chains: 1,
-            draws_per_chain: 500,
+            draws_per_chain: 200,
             warmup_steps: Some(100),
             seed: 55,
             parallel_chains: false,
@@ -1353,6 +1627,36 @@ fn out_of_bounds_scalar_expr_slot_rejected_cleanly_without_panic() {
     full_fg
         .add_block("u", VarType::Continuous, &[dim], false)
         .expect("full block");
+    full_fg
+        .add_factor(
+            "prior_phi0",
+            FactorKind::Normal,
+            &[Expr::slot(0), Expr::c(0.0), Expr::c(1.0)],
+        )
+        .expect("full phi prior");
+    let mv_args: Vec<Expr> = (0..dim).map(Expr::slot).collect();
+    full_fg
+        .add_factor(
+            "gp_prior",
+            FactorKind::OpaqueLeaf(OpaqueLeafSpec {
+                name: "mv_normal".to_owned(),
+                handle: None,
+            }),
+            &mv_args,
+        )
+        .expect("gp prior");
+    for i in 0..n {
+        full_fg
+            .add_factor(
+                format!("lik_{i}"),
+                FactorKind::OpaqueLeaf(OpaqueLeafSpec {
+                    name: "poisson_log".to_owned(),
+                    handle: None,
+                }),
+                &[Expr::slot(1 + i)],
+            )
+            .expect("poisson lik");
+    }
     let mut mg = ModelGraph::from_factor_graph("test_oob_slot", full_fg);
 
     let mut phi_fg = FactorGraph::new();
@@ -1371,7 +1675,7 @@ fn out_of_bounds_scalar_expr_slot_rejected_cleanly_without_panic() {
     // Out-of-bounds slot index 1 when `d_phi == 1`!
     mean_exprs[0] = CompiledScalarExpr::from_expr(&Expr::slot(1));
 
-    let bad_mean_spec = EssAsisGpSpec::from_compiler_lift(
+    let bad_mean_spec = EssAsisGpSpec::new_unverified(
         n,
         (1..dim).collect(),
         vec![0],
@@ -1394,33 +1698,72 @@ fn out_of_bounds_scalar_expr_slot_rejected_cleanly_without_panic() {
         false,
     );
     assert!(!bad_mean_spec.validate_expr_tapes());
-    mg.ess_asis_gp = Some(bad_mean_spec.clone());
-
-    assert!(matches!(
-        select_ess_asis_gp(&mg, false, false),
-        Err(EssAsisDeclineReason::InvalidSpecification(_))
-    ));
+    // Structural verification MUST reject out-of-bounds expression slot cleanly without panic.
+    assert!(
+        mg.verify_and_attach_ess_asis_gp(bad_mean_spec.clone())
+            .is_err()
+    );
+    // Even if attached unverified, selector & adapter reject cleanly without panicking.
+    mg.attach_unverified_ess_asis_gp(bad_mean_spec.clone());
+    assert!(select_ess_asis_gp(&mg, false, false).is_err());
 
     let target = SimpleTarget(dim);
     assert!(EssAsisSpecModel::from_model_spec(&target, dim, &bad_mean_spec).is_none());
 
-    // Also verify invalid kernel expr, invalid likelihood shift expr, and out-of-bounds root.
-    let mut bad_kernel_spec = bad_mean_spec.clone();
-    bad_kernel_spec.mean_exprs[0] = CompiledScalarExpr::from_expr(&Expr::c(0.0));
-    bad_kernel_spec.kernel = EssAsisKernelSpec::Rbf {
-        sq_dist: vec![0.0; n * n],
-        diag_jitter: vec![1e-4; n],
-        amplitude_expr: CompiledScalarExpr::from_expr(&Expr::slot(1).exp()),
-        length_scale_expr: CompiledScalarExpr::from_expr(&Expr::c(1.0)),
-    };
+    // Also verify invalid kernel expr and corrupted out-of-bounds root.
+    let bad_kernel_spec = EssAsisGpSpec::new_unverified(
+        n,
+        (1..dim).collect(),
+        vec![0],
+        EssAsisPriorParam::Covariance,
+        vec![CompiledScalarExpr::from_expr(&Expr::c(0.0)); n],
+        EssAsisKernelSpec::Rbf {
+            sq_dist: vec![0.0; n * n],
+            diag_jitter: vec![1e-4; n],
+            amplitude_expr: CompiledScalarExpr::from_expr(&Expr::slot(1).exp()),
+            length_scale_expr: CompiledScalarExpr::from_expr(&Expr::c(1.0)),
+        },
+        EssAsisLikelihoodSpec::PoissonLog {
+            counts: vec![1.0; n],
+            log_offset: vec![0.0; n],
+            linear_shift_expr: None,
+        },
+        phi_fg.clone(),
+        None,
+        false,
+        false,
+    );
     assert!(!bad_kernel_spec.validate_expr_tapes());
-    assert!(EssAsisSpecModel::from_model_spec(&target, dim, &bad_kernel_spec).is_none());
+    assert!(mg.verify_and_attach_ess_asis_gp(bad_kernel_spec).is_err());
 
-    let mut bad_root_spec = bad_mean_spec.clone();
-    bad_root_spec.mean_exprs[0] = CompiledScalarExpr::from_expr(&Expr::c(0.0));
-    bad_root_spec.mean_exprs[0].root = 99;
+    let mut bad_root_expr = CompiledScalarExpr::from_expr(&Expr::c(0.0));
+    bad_root_expr.root = 99;
+    let mut bad_root_means = vec![CompiledScalarExpr::from_expr(&Expr::c(0.0)); n];
+    bad_root_means[0] = bad_root_expr;
+    let bad_root_spec = EssAsisGpSpec::new_unverified(
+        n,
+        (1..dim).collect(),
+        vec![0],
+        EssAsisPriorParam::Covariance,
+        bad_root_means,
+        EssAsisKernelSpec::Rbf {
+            sq_dist: vec![0.0; n * n],
+            diag_jitter: vec![1e-4; n],
+            amplitude_expr: CompiledScalarExpr::from_expr(&Expr::slot(0).exp()),
+            length_scale_expr: CompiledScalarExpr::from_expr(&Expr::c(1.0)),
+        },
+        EssAsisLikelihoodSpec::PoissonLog {
+            counts: vec![1.0; n],
+            log_offset: vec![0.0; n],
+            linear_shift_expr: None,
+        },
+        phi_fg,
+        None,
+        false,
+        false,
+    );
     assert!(!bad_root_spec.validate_expr_tapes());
-    assert!(EssAsisSpecModel::from_model_spec(&target, dim, &bad_root_spec).is_none());
+    assert!(mg.verify_and_attach_ess_asis_gp(bad_root_spec).is_err());
 
     // End-to-end Cascade must cleanly exclude the invalid spec without panicking.
     let out = run_cascade_with_model(

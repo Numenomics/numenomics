@@ -79,6 +79,11 @@ pub const ESS_ASIS_MIN_WARMUP_RAM_ACCEPT: f64 = 0.02;
 /// Number of `inner.log_density` calls spent by [`EssAsisSpecModel::certify_against_inner`].
 pub const ESS_ASIS_CERT_PROBE_EVALS: u64 = 4;
 
+/// Maximum number of draws per chain audited against the exact outer `Target` after
+/// `ESS + ASIS` sampling before releasing draws (including the draw with largest `||f||_inf`
+/// to catch tail-potential discrepancies outside local probe support).
+pub const ESS_ASIS_POST_AUDIT_PER_CHAIN: usize = 4;
+
 /// Strict relative tolerance for runtime joint-density certification against the outer `Target`.
 const CERT_REL_TOL: f64 = 1e-9;
 
@@ -1950,9 +1955,9 @@ pub struct EssAsisSpecModel<'a, T: Target + ?Sized> {
 impl<T: Target + ?Sized> fmt::Debug for EssAsisSpecModel<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EssAsisSpecModel")
-            .field("n_latent", &self.spec.n_latent)
-            .field("phi_dim", &self.spec.phi_coords.len())
-            .field("prior_param", &self.spec.prior_param)
+            .field("n_latent", &self.spec.n_latent())
+            .field("phi_dim", &self.spec.phi_coords().len())
+            .field("prior_param", &self.spec.prior_param())
             .field("total_dim", &self.total_dim)
             .finish_non_exhaustive()
     }
@@ -1967,19 +1972,19 @@ impl<'a, T: Target + ?Sized> EssAsisSpecModel<'a, T> {
     /// kernel/likelihood geometry.
     #[must_use]
     pub fn from_model_spec(inner: &'a T, total_dim: usize, spec: &EssAsisGpSpec) -> Option<Self> {
-        let n = spec.n_latent;
-        let d_phi = spec.phi_coords.len();
+        let n = spec.n_latent();
+        let d_phi = spec.phi_coords().len();
         if !spec.is_compiler_verified()
             || !(ESS_ASIS_MIN_LATENT_DIM..=ESS_ASIS_MAX_LATENT_DIM).contains(&n)
             || d_phi == 0
             || d_phi > ESS_ASIS_MAX_PHI_DIM
-            || spec.has_unsupported_modifiers
+            || spec.has_unsupported_modifiers()
             || !spec.is_valid_partition(total_dim)
             || !spec.validate_expr_tapes()
         {
             return None;
         }
-        let phi_prior = CompiledDensity::compile(&spec.phi_prior_graph).ok()?;
+        let phi_prior = CompiledDensity::compile(spec.phi_prior_graph()).ok()?;
         if phi_prior.dim() != d_phi {
             return None;
         }
@@ -1987,7 +1992,7 @@ impl<'a, T: Target + ?Sized> EssAsisSpecModel<'a, T> {
         // Validate kernel geometry & build bitwise-deduplicated lower-triangle distance table.
         let mut unique_dist = Vec::new();
         let mut pair_unique_idx = Vec::new();
-        match &spec.kernel {
+        match spec.kernel() {
             EssAsisKernelSpec::Rbf {
                 sq_dist: mat,
                 diag_jitter,
@@ -2048,7 +2053,7 @@ impl<'a, T: Target + ?Sized> EssAsisSpecModel<'a, T> {
         }
 
         // Validate likelihood lengths & precompute constant terms.
-        let lik_const = match &spec.likelihood {
+        let lik_const = match spec.likelihood() {
             EssAsisLikelihoodSpec::PoissonLog {
                 counts, log_offset, ..
             } => {
@@ -2121,7 +2126,7 @@ impl<'a, T: Target + ?Sized> EssAsisSpecModel<'a, T> {
 
     #[inline]
     fn with_scratch<R>(&self, f: impl FnOnce(&mut SpecScratch) -> R) -> R {
-        let n = self.spec.n_latent;
+        let n = self.spec.n_latent();
         let n_uniq = self.unique_dist.len();
         ESS_ASIS_SPEC_TLS.with(|cell| {
             if let Ok(mut sc) = cell.try_borrow_mut() {
@@ -2137,7 +2142,7 @@ impl<'a, T: Target + ?Sized> EssAsisSpecModel<'a, T> {
 
     /// Evaluate the exact joint log-density `log p(φ) + log N(f | μ(φ), L(φ) L(φ)ᵀ) + log L(y | f, φ)`.
     fn eval_model_joint(&self, phi: &[f64], f: &[f64]) -> f64 {
-        let n = self.spec.n_latent;
+        let n = self.spec.n_latent();
         let lp_phi = self.log_prior_phi(phi);
         if !lp_phi.is_finite() {
             return f64::NEG_INFINITY;
@@ -2166,8 +2171,15 @@ impl<'a, T: Target + ?Sized> EssAsisSpecModel<'a, T> {
     /// **offset-independent** tolerance (`1e-9 * max(1, |d_spec|, |d_oracle|)`) so an arbitrary
     /// additive constant on `oracle` (e.g. `+1e12`) can never widen the tolerance.
     pub fn certify_against_inner(&self) -> (bool, u64) {
-        let d_phi = self.spec.phi_coords.len();
-        let n = self.spec.n_latent;
+        let (ok, evals, _anchor) = self.certify_against_inner_with_anchor();
+        (ok, evals)
+    }
+
+    /// Same as [`Self::certify_against_inner`], also returning the anchor pair
+    /// `(lp_inner_0, lp_model_0)` for subsequent [`Self::audit_chains_against_inner`].
+    pub fn certify_against_inner_with_anchor(&self) -> (bool, u64, Option<(f64, f64)>) {
+        let d_phi = self.spec.phi_coords().len();
+        let n = self.spec.n_latent();
         let mut base_phi = vec![0.0_f64; d_phi];
         self.initial_phi(&mut base_phi);
 
@@ -2207,7 +2219,7 @@ impl<'a, T: Target + ?Sized> EssAsisSpecModel<'a, T> {
             evals += 1;
             let lp_model = self.eval_model_joint(phi, f);
             if !lp_inner.is_finite() || !lp_model.is_finite() {
-                return (false, evals);
+                return (false, evals, None);
             }
             lp_inners[k] = lp_inner;
             lp_models[k] = lp_model;
@@ -2223,7 +2235,94 @@ impl<'a, T: Target + ?Sized> EssAsisSpecModel<'a, T> {
                 || !diff_err.is_finite()
                 || diff_err > CERT_REL_TOL * scale
             {
+                return (false, evals, None);
+            }
+        }
+        (true, evals, Some((lp_inners[0], lp_models[0])))
+    }
+
+    /// Post-sampling oracle audit on released `ESS + ASIS` draws (mirrors
+    /// `CompiledTarget::audit`): verifies up to [`ESS_ASIS_POST_AUDIT_PER_CHAIN`] draws per
+    /// chain (including the draw with largest `||f||_inf` in each chain to catch tail
+    /// potentials outside local probe support) against `self.inner.log_density` using the
+    /// same offset-independent centered tolerance anchored at `(lp_inner_0, lp_model_0)`.
+    ///
+    /// Returns `(true, evals)` iff every audited draw is finite and matches `self.inner`.
+    pub fn audit_chains_against_inner(
+        &self,
+        chains: &[Vec<Vec<f64>>],
+        anchor: (f64, f64),
+    ) -> (bool, u64) {
+        let (anchor_inner, anchor_model) = anchor;
+        let d_phi = self.spec.phi_coords().len();
+        let n = self.spec.n_latent();
+        let mut phi = vec![0.0_f64; d_phi];
+        let mut f = vec![0.0_f64; n];
+        let mut evals = 0_u64;
+
+        for ch in chains {
+            if ch.is_empty() {
                 return (false, evals);
+            }
+            let len = ch.len();
+            // Pick evenly spaced draws plus the extreme-tail draw (max `||f||_inf`).
+            let mut max_f_idx = 0_usize;
+            let mut max_f_inf = -1.0_f64;
+            for (t, draw) in ch.iter().enumerate() {
+                if draw.len() != self.total_dim || !simd::all_finite(draw) {
+                    return (false, evals);
+                }
+                let f_inf = self
+                    .spec
+                    .latent_coords()
+                    .iter()
+                    .map(|&idx| draw[idx].abs())
+                    .fold(0.0_f64, f64::max);
+                if f_inf > max_f_inf {
+                    max_f_inf = f_inf;
+                    max_f_idx = t;
+                }
+            }
+            let mut indices = Vec::with_capacity(ESS_ASIS_POST_AUDIT_PER_CHAIN);
+            indices.push(max_f_idx);
+            let n_spread = ESS_ASIS_POST_AUDIT_PER_CHAIN.saturating_sub(1);
+            for k in 0..n_spread {
+                let idx = if n_spread <= 1 || len <= 1 {
+                    0
+                } else {
+                    (k * (len - 1)) / (n_spread - 1)
+                };
+                if !indices.contains(&idx) {
+                    indices.push(idx);
+                }
+            }
+            indices.truncate(ESS_ASIS_POST_AUDIT_PER_CHAIN);
+
+            for idx in indices {
+                let draw = &ch[idx];
+                for (k, &c) in self.spec.phi_coords().iter().enumerate() {
+                    phi[k] = draw[c];
+                }
+                for (i, &c) in self.spec.latent_coords().iter().enumerate() {
+                    f[i] = draw[c];
+                }
+                let lp_inner = self.inner.log_density(draw);
+                evals += 1;
+                let lp_model = self.eval_model_joint(&phi, &f);
+                if !lp_inner.is_finite() || !lp_model.is_finite() {
+                    return (false, evals);
+                }
+                let d_spec = lp_model - anchor_model;
+                let d_oracle = lp_inner - anchor_inner;
+                let diff_err = (d_spec - d_oracle).abs();
+                let scale = 1.0_f64.max(d_spec.abs()).max(d_oracle.abs());
+                if !d_spec.is_finite()
+                    || !d_oracle.is_finite()
+                    || !diff_err.is_finite()
+                    || diff_err > CERT_REL_TOL * scale
+                {
+                    return (false, evals);
+                }
             }
         }
         (true, evals)
@@ -2232,15 +2331,15 @@ impl<'a, T: Target + ?Sized> EssAsisSpecModel<'a, T> {
 
 impl<T: Target + ?Sized> GaussianPriorLatentModel for EssAsisSpecModel<'_, T> {
     fn phi_dim(&self) -> usize {
-        self.spec.phi_coords.len()
+        self.spec.phi_coords().len()
     }
 
     fn latent_dim(&self) -> usize {
-        self.spec.n_latent
+        self.spec.n_latent()
     }
 
     fn initial_phi(&self, out: &mut [f64]) {
-        if let Some(init) = &self.spec.initial_phi
+        if let Some(init) = self.spec.initial_phi()
             && init.len() == out.len()
             && simd::all_finite(init)
         {
@@ -2259,7 +2358,7 @@ impl<T: Target + ?Sized> GaussianPriorLatentModel for EssAsisSpecModel<'_, T> {
 
     fn prior_mean(&self, phi: &[f64], out: &mut [f64]) {
         self.with_scratch(|sc| {
-            for (i, expr) in self.spec.mean_exprs.iter().enumerate() {
+            for (i, expr) in self.spec.mean_exprs().iter().enumerate() {
                 out[i] = expr.eval_val(phi, &mut sc.tape);
             }
         });
@@ -2269,8 +2368,8 @@ impl<T: Target + ?Sized> GaussianPriorLatentModel for EssAsisSpecModel<'_, T> {
         if !simd::all_finite(phi) {
             return false;
         }
-        let n = self.spec.n_latent;
-        self.with_scratch(|sc| match &self.spec.kernel {
+        let n = self.spec.n_latent();
+        self.with_scratch(|sc| match self.spec.kernel() {
             EssAsisKernelSpec::Rbf {
                 diag_jitter,
                 amplitude_expr,
@@ -2435,12 +2534,12 @@ impl<T: Target + ?Sized> GaussianPriorLatentModel for EssAsisSpecModel<'_, T> {
             scale_expr,
             is_cholesky: true,
             ..
-        } = &self.spec.kernel
+        } = self.spec.kernel()
         {
             if !simd::all_finite(phi) {
                 return false;
             }
-            let n = self.spec.n_latent;
+            let n = self.spec.n_latent();
             return self.with_scratch(|sc| {
                 let scale = scale_expr.eval_val(phi, &mut sc.tape);
                 if !(scale.is_finite() && scale > 0.0) {
@@ -2459,7 +2558,7 @@ impl<T: Target + ?Sized> GaussianPriorLatentModel for EssAsisSpecModel<'_, T> {
                 true
             });
         }
-        let n = self.spec.n_latent;
+        let n = self.spec.n_latent();
         if !self.prior_cov(phi, out) {
             return false;
         }
@@ -2467,8 +2566,8 @@ impl<T: Target + ?Sized> GaussianPriorLatentModel for EssAsisSpecModel<'_, T> {
     }
 
     fn log_likelihood(&self, phi: &[f64], f: &[f64]) -> f64 {
-        let n = self.spec.n_latent;
-        self.with_scratch(|sc| match &self.spec.likelihood {
+        let n = self.spec.n_latent();
+        self.with_scratch(|sc| match self.spec.likelihood() {
             EssAsisLikelihoodSpec::PoissonLog {
                 counts,
                 log_offset,
@@ -2625,14 +2724,14 @@ impl<T: Target + ?Sized> GaussianPriorLatentModel for EssAsisSpecModel<'_, T> {
     }
 
     fn likelihood_depends_on_phi(&self) -> bool {
-        self.spec.likelihood.depends_on_phi()
+        self.spec.likelihood().depends_on_phi()
     }
 
     fn to_reported_params(&self, phi: &[f64], f: &[f64], out: &mut [f64]) {
-        for (&idx, &val) in self.spec.phi_coords.iter().zip(phi.iter()) {
+        for (&idx, &val) in self.spec.phi_coords().iter().zip(phi.iter()) {
             out[idx] = val;
         }
-        for (&idx, &val) in self.spec.latent_coords.iter().zip(f.iter()) {
+        for (&idx, &val) in self.spec.latent_coords().iter().zip(f.iter()) {
             out[idx] = val;
         }
     }

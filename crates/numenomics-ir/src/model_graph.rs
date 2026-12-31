@@ -1241,46 +1241,70 @@ pub enum EssAsisProvenance {
 /// `f | φ, y` + centered/non-centered ASIS interweaving + warmup-only Vihola RAM on `φ`,
 /// formally verified in `NumenomicsPPL.V010EllipticalAsis` (`pudding#189`) and
 /// `NumenomicsPPL.V010OmelyanSymplectic` (`pudding#195`)).
+///
+/// All fields are private and exposed strictly via read-only getters so external crates
+/// cannot mutate `likelihood`, `kernel`, `phi_prior_graph`, or `mean_exprs` after
+/// structural verification:
+///
+/// ```compile_fail
+/// use numenomics_ir::{EssAsisGpSpec, CompiledScalarExpr, graph::Expr};
+/// fn mutate(spec: &mut EssAsisGpSpec) {
+///     spec.mean_exprs[0] = CompiledScalarExpr::from_expr(&Expr::c(0.0));
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use numenomics_ir::{EssAsisGpSpec, EssAsisLikelihoodSpec};
+/// fn mutate_lik(spec: &mut EssAsisGpSpec, lik: EssAsisLikelihoodSpec) {
+///     spec.likelihood = lik;
+/// }
+/// ```
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EssAsisGpSpec {
     /// Dimension `N` of the latent Gaussian field `f` (`N == latent_coords.len()`).
-    pub n_latent: usize,
+    n_latent: usize,
     /// Unconstrained coordinate indices of `f` (length `n_latent`).
-    pub latent_coords: Vec<usize>,
+    latent_coords: Vec<usize>,
     /// Unconstrained coordinate indices of hyperparameters `φ` (length `d_phi`).
-    pub phi_coords: Vec<usize>,
+    phi_coords: Vec<usize>,
     /// Prior parameterization (`mv_normal` covariance or `mv_normal_chol` Cholesky factor).
-    pub prior_param: EssAsisPriorParam,
+    prior_param: EssAsisPriorParam,
     /// Prior mean `μ_i(φ)` expressions in `phi_coords` indexing (`0..d_phi`, length `n_latent`).
-    pub mean_exprs: Vec<CompiledScalarExpr>,
+    mean_exprs: Vec<CompiledScalarExpr>,
     /// Parametric covariance or Cholesky-factor kernel `K(φ)` / `L(φ)`.
-    pub kernel: EssAsisKernelSpec,
+    kernel: EssAsisKernelSpec,
     /// Observation likelihood `L(y | f, φ)`.
-    pub likelihood: EssAsisLikelihoodSpec,
+    likelihood: EssAsisLikelihoodSpec,
     /// Factor graph over `0..d_phi` encoding the exact unconstrained prior `log p(φ)`
     /// (including Pass-6 support bijector log-Jacobians).
-    pub phi_prior_graph: FactorGraph,
+    phi_prior_graph: FactorGraph,
     /// Optional initial unconstrained hyperparameter center `φ_0` (length `d_phi`); defaults
     /// to zeros when `None`.
     #[serde(default)]
-    pub initial_phi: Option<Vec<f64>>,
+    initial_phi: Option<Vec<f64>>,
     /// `true` iff any factor in the model carried an unsupported distribution modifier
     /// (truncation, censoring, missingness, power scaling) — causes fail-closed rejection.
     #[serde(default)]
-    pub has_unsupported_modifiers: bool,
+    has_unsupported_modifiers: bool,
     /// `true` iff coordinates and expressions are bound to the post-affine-peel frame.
     #[serde(default)]
-    pub requires_affine_peel: bool,
+    requires_affine_peel: bool,
     /// Non-serialized structural provenance; deserialized specs always default to
     /// [`EssAsisProvenance::Unverified`].
     #[serde(skip)]
     provenance: EssAsisProvenance,
+    /// Structural fingerprint of the exact [`ModelGraph`] that verified this spec.
+    /// Non-serialized so deserialized or cross-graph specs never inherit verification.
+    #[serde(skip)]
+    graph_fingerprint: Option<u64>,
 }
 
 impl EssAsisGpSpec {
     /// Construct an externally supplied / unverified [`EssAsisGpSpec`].
     ///
-    /// Carries [`EssAsisProvenance::Unverified`] and is declined before density replacement.
+    /// Carries [`EssAsisProvenance::Unverified`] and `graph_fingerprint = None`. Must pass
+    /// [`ModelGraph::verify_and_attach_ess_asis_gp`] against a matching [`ModelGraph`]
+    /// before density replacement is permitted.
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn new_unverified(
@@ -1309,40 +1333,74 @@ impl EssAsisGpSpec {
             has_unsupported_modifiers,
             requires_affine_peel,
             provenance: EssAsisProvenance::Unverified,
+            graph_fingerprint: None,
         }
     }
 
-    /// Construct a compiler-verified [`EssAsisGpSpec`] minted directly by a structural
-    /// compiler lift that has verified complete factor coverage of the exact target model.
-    #[allow(clippy::too_many_arguments)]
+    /// Dimension `N` of the latent Gaussian field `f`.
     #[must_use]
-    pub fn from_compiler_lift(
-        n_latent: usize,
-        latent_coords: Vec<usize>,
-        phi_coords: Vec<usize>,
-        prior_param: EssAsisPriorParam,
-        mean_exprs: Vec<CompiledScalarExpr>,
-        kernel: EssAsisKernelSpec,
-        likelihood: EssAsisLikelihoodSpec,
-        phi_prior_graph: FactorGraph,
-        initial_phi: Option<Vec<f64>>,
-        has_unsupported_modifiers: bool,
-        requires_affine_peel: bool,
-    ) -> Self {
-        Self {
-            n_latent,
-            latent_coords,
-            phi_coords,
-            prior_param,
-            mean_exprs,
-            kernel,
-            likelihood,
-            phi_prior_graph,
-            initial_phi,
-            has_unsupported_modifiers,
-            requires_affine_peel,
-            provenance: EssAsisProvenance::CompilerVerified,
-        }
+    pub const fn n_latent(&self) -> usize {
+        self.n_latent
+    }
+
+    /// Unconstrained coordinate indices of `f`.
+    #[must_use]
+    pub fn latent_coords(&self) -> &[usize] {
+        &self.latent_coords
+    }
+
+    /// Unconstrained coordinate indices of hyperparameters `φ`.
+    #[must_use]
+    pub fn phi_coords(&self) -> &[usize] {
+        &self.phi_coords
+    }
+
+    /// Prior parameterization (`mv_normal` covariance or `mv_normal_chol` Cholesky factor).
+    #[must_use]
+    pub const fn prior_param(&self) -> EssAsisPriorParam {
+        self.prior_param
+    }
+
+    /// Prior mean `μ_i(φ)` scalar expression tapes in `0..d_phi` indexing.
+    #[must_use]
+    pub fn mean_exprs(&self) -> &[CompiledScalarExpr] {
+        &self.mean_exprs
+    }
+
+    /// Parametric covariance or Cholesky-factor kernel `K(φ)` / `L(φ)`.
+    #[must_use]
+    pub const fn kernel(&self) -> &EssAsisKernelSpec {
+        &self.kernel
+    }
+
+    /// Observation likelihood `L(y | f, φ)`.
+    #[must_use]
+    pub const fn likelihood(&self) -> &EssAsisLikelihoodSpec {
+        &self.likelihood
+    }
+
+    /// Factor graph over `0..d_phi` encoding the exact unconstrained prior `log p(φ)`.
+    #[must_use]
+    pub const fn phi_prior_graph(&self) -> &FactorGraph {
+        &self.phi_prior_graph
+    }
+
+    /// Optional initial unconstrained hyperparameter center `φ_0`.
+    #[must_use]
+    pub fn initial_phi(&self) -> Option<&[f64]> {
+        self.initial_phi.as_deref()
+    }
+
+    /// `true` iff the model carried an unsupported distribution modifier.
+    #[must_use]
+    pub const fn has_unsupported_modifiers(&self) -> bool {
+        self.has_unsupported_modifiers
+    }
+
+    /// `true` iff coordinates and expressions are bound to the post-affine-peel frame.
+    #[must_use]
+    pub const fn requires_affine_peel(&self) -> bool {
+        self.requires_affine_peel
     }
 
     /// Structural provenance of this specification.
@@ -1351,10 +1409,18 @@ impl EssAsisGpSpec {
         self.provenance
     }
 
-    /// Returns `true` iff this specification carries [`EssAsisProvenance::CompilerVerified`].
+    /// Returns `true` iff this specification carries [`EssAsisProvenance::CompilerVerified`]
+    /// bound to a [`ModelGraph`] structural fingerprint.
     #[must_use]
     pub const fn is_compiler_verified(&self) -> bool {
         matches!(self.provenance, EssAsisProvenance::CompilerVerified)
+            && self.graph_fingerprint.is_some()
+    }
+
+    /// Structural fingerprint of the [`ModelGraph`] that verified this specification, if any.
+    #[must_use]
+    pub const fn graph_fingerprint(&self) -> Option<u64> {
+        self.graph_fingerprint
     }
 
     /// Verify that `latent_coords` and `phi_coords` form a disjoint, complete partition of
@@ -1506,8 +1572,11 @@ pub struct ModelGraph {
     pub bym2_guarded_transport: Option<Bym2GuardedTransportSpec>,
     /// Candidate uncollapsed latent-Gaussian GP / GMRF block eligible for Layer-2 `ESS + ASIS`
     /// (`NumenomicsPPL.V010EllipticalAsis`, `V010OmelyanSymplectic`), if recognized.
+    ///
+    /// Sealed private field (read-only via [`Self::ess_asis_gp`]) so external callers cannot
+    /// transplant a verified spec onto a mismatched [`ModelGraph`].
     #[serde(default)]
-    pub ess_asis_gp: Option<EssAsisGpSpec>,
+    ess_asis_gp: Option<EssAsisGpSpec>,
     /// `true` if `log_sum_exp` or `log_mix` appeared in the model body.
     pub has_log_sum_exp: bool,
     /// Number of hoistable `LinearGaussian` linear predictors in the graph.
@@ -1783,15 +1852,350 @@ impl ModelGraph {
         Some(stripped)
     }
 
-    /// Return a clone retaining ONLY a compiler-verified [`Self::ess_asis_gp`] specification
-    /// ([`EssAsisProvenance::CompilerVerified`]), with all other unverified graph-derived
-    /// certificates stripped.
+    /// Read-only access to the attached [`EssAsisGpSpec`], if any.
     ///
-    /// Returns `None` when `ess_asis_gp` is absent, requires an affine peel, or lacks
-    /// [`EssAsisProvenance::CompilerVerified`] structural provenance.
+    /// The field is private so external callers cannot overwrite or cross-attach a verified
+    /// spec onto a different [`ModelGraph`]:
+    ///
+    /// ```compile_fail
+    /// use numenomics_ir::{EssAsisGpSpec, ModelGraph};
+    /// fn hijack(mg: &mut ModelGraph, spec: EssAsisGpSpec) {
+    ///     mg.ess_asis_gp = Some(spec);
+    /// }
+    /// ```
+    #[must_use]
+    pub const fn ess_asis_gp(&self) -> Option<&EssAsisGpSpec> {
+        self.ess_asis_gp.as_ref()
+    }
+
+    /// Remove any attached [`EssAsisGpSpec`].
+    pub fn clear_ess_asis_gp(&mut self) {
+        self.ess_asis_gp = None;
+    }
+
+    /// Attach an unverified [`EssAsisGpSpec`] (always resetting provenance to
+    /// [`EssAsisProvenance::Unverified`] and clearing its graph fingerprint).
+    pub fn attach_unverified_ess_asis_gp(&mut self, mut spec: EssAsisGpSpec) {
+        spec.provenance = EssAsisProvenance::Unverified;
+        spec.graph_fingerprint = None;
+        self.ess_asis_gp = Some(spec);
+    }
+
+    /// Deterministic 64-bit structural fingerprint of this [`ModelGraph`]'s coordinate space,
+    /// peel/collapse flags, variable blocks, and exact `FactorGraph` factor list.
+    ///
+    /// Used to bind a verified [`EssAsisGpSpec`] to the exact `ModelGraph` it was verified
+    /// against; any post-verification mutation of `self.graph`, `self.dim`,
+    /// `self.requires_affine_peel`, or `self.uncollapsed_gp` changes this fingerprint and
+    /// immediately invalidates [`Self::has_verified_ess_asis_gp`].
+    #[must_use]
+    pub fn structural_fingerprint(&self) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        let mix_u64 = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        let mix_bytes = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            mix_u64(h, 0xff);
+        };
+
+        mix_u64(&mut h, self.dim as u64);
+        mix_u64(&mut h, u64::from(self.requires_affine_peel));
+        mix_u64(&mut h, u64::from(self.uncollapsed_gp.is_some()));
+        mix_u64(&mut h, self.graph.dim() as u64);
+        mix_u64(&mut h, self.graph.blocks().len() as u64);
+        for b in self.graph.blocks() {
+            mix_bytes(&mut h, b.name.as_bytes());
+            mix_u64(&mut h, b.con_offset as u64);
+            mix_u64(&mut h, b.con_dim as u64);
+            mix_u64(&mut h, b.unc_offset as u64);
+            mix_u64(&mut h, b.unc_dim as u64);
+            mix_u64(&mut h, b.shape.len() as u64);
+            for &s in &b.shape {
+                mix_u64(&mut h, s as u64);
+            }
+        }
+        mix_u64(&mut h, self.graph.factors().len() as u64);
+        for f in self.graph.factors() {
+            mix_bytes(&mut h, f.label.as_bytes());
+            mix_bytes(&mut h, f.kind.name().as_bytes());
+            match &f.kind {
+                FactorKind::OpaqueLeaf(op) => mix_bytes(&mut h, op.name.as_bytes()),
+                FactorKind::Poisson { k } => mix_u64(&mut h, *k),
+                FactorKind::BernoulliLogit { y } => mix_u64(&mut h, u64::from(*y)),
+                FactorKind::Binomial { y, n } | FactorKind::BinomialLogit { y, n } => {
+                    mix_u64(&mut h, *y);
+                    mix_u64(&mut h, *n);
+                }
+                FactorKind::LogBarrier { n } => mix_u64(&mut h, n.to_bits()),
+                _ => {}
+            }
+            mix_u64(&mut h, f.scope.len() as u64);
+            for &s in &f.scope {
+                mix_u64(&mut h, s as u64);
+            }
+            mix_u64(&mut h, f.args.len() as u64);
+            for &a in &f.args {
+                mix_u64(&mut h, u64::from(a));
+            }
+            mix_u64(&mut h, f.tape.nodes.len() as u64);
+            for node in &f.tape.nodes {
+                match *node {
+                    TNode::Const(c) => {
+                        mix_u64(&mut h, 1);
+                        mix_u64(&mut h, c.to_bits());
+                    }
+                    TNode::Slot(s) => {
+                        mix_u64(&mut h, 2);
+                        mix_u64(&mut h, s as u64);
+                    }
+                    TNode::Hole => mix_u64(&mut h, 3),
+                    TNode::Un(op, a) => {
+                        mix_u64(&mut h, 4);
+                        let mut oh = FastHasher::default();
+                        std::hash::Hash::hash(&op, &mut oh);
+                        mix_u64(&mut h, oh.finish());
+                        mix_u64(&mut h, u64::from(a));
+                    }
+                    TNode::Bin(op, a, b) => {
+                        mix_u64(&mut h, 5);
+                        let mut oh = FastHasher::default();
+                        std::hash::Hash::hash(&op, &mut oh);
+                        mix_u64(&mut h, oh.finish());
+                        mix_u64(&mut h, u64::from(a));
+                        mix_u64(&mut h, u64::from(b));
+                    }
+                }
+            }
+        }
+        h
+    }
+
+    /// Returns `true` iff this [`ModelGraph`] carries an [`EssAsisGpSpec`] with
+    /// [`EssAsisProvenance::CompilerVerified`] whose bound structural fingerprint still
+    /// matches [`Self::structural_fingerprint`].
+    #[must_use]
+    pub fn has_verified_ess_asis_gp(&self) -> bool {
+        self.ess_asis_gp.as_ref().is_some_and(|spec| {
+            spec.is_compiler_verified()
+                && spec.graph_fingerprint == Some(self.structural_fingerprint())
+                && spec.requires_affine_peel == self.requires_affine_peel
+                && self.uncollapsed_gp.is_none()
+        })
+    }
+
+    /// Structurally verify a candidate [`EssAsisGpSpec`] against `self.graph` (checking
+    /// non-empty factor graph, valid disjoint partition, valid expression tapes, compiled
+    /// `phi_prior_graph` bit-for-bit parity against every non-latent factor of `self.graph`,
+    /// unique matching `mv_normal`/`mv_normal_chol` latent prior factor, and complete
+    /// exclusive likelihood coverage with zero extra latent potentials or modifiers) and
+    /// attach it bound to [`Self::structural_fingerprint`].
+    ///
+    /// # Errors
+    /// Returns a human-readable structural rejection reason if ANY factor or invariant fails
+    /// verification; `self.ess_asis_gp` is left untouched on error.
+    pub fn verify_and_attach_ess_asis_gp(&mut self, mut spec: EssAsisGpSpec) -> Result<(), String> {
+        if self.uncollapsed_gp.is_some() {
+            return Err("ModelGraph already owns a conjugate UncollapsedGpSpec".into());
+        }
+        if self.dim != self.graph.dim() {
+            return Err(format!(
+                "ModelGraph dim {} != FactorGraph dim {}",
+                self.dim,
+                self.graph.dim()
+            ));
+        }
+        if self.graph.factors().is_empty() {
+            return Err("FactorGraph has no factors to structurally verify".into());
+        }
+        if spec.has_unsupported_modifiers {
+            return Err("spec reports unsupported distribution modifiers".into());
+        }
+        if spec.requires_affine_peel != self.requires_affine_peel {
+            return Err("spec requires_affine_peel disagrees with ModelGraph".into());
+        }
+        if !spec.is_valid_partition(self.dim) {
+            return Err("spec coordinates do not partition 0..dim".into());
+        }
+        if !spec.validate_expr_tapes() {
+            return Err("spec scalar expression tapes failed slot/bounds validation".into());
+        }
+        let compiled_phi = CompiledDensity::compile(&spec.phi_prior_graph)
+            .map_err(|e| format!("phi_prior_graph failed compilation: {e}"))?;
+        if compiled_phi.dim() != spec.phi_coords.len() {
+            return Err(format!(
+                "phi_prior_graph dim {} != d_phi {}",
+                compiled_phi.dim(),
+                spec.phi_coords.len()
+            ));
+        }
+
+        let latent_set: HashSet<usize> = spec.latent_coords.iter().copied().collect();
+        let phi_pos: HashMap<usize, usize> = spec
+            .phi_coords
+            .iter()
+            .enumerate()
+            .map(|(k, &c)| (c, k))
+            .collect();
+
+        // 1. Verify ALL non-latent factors in `self.graph` match `spec.phi_prior_graph` bit-for-bit.
+        let mut phi_graph_factors = Vec::new();
+        let mut latent_graph_factors = Vec::new();
+        for f in self.graph.factors() {
+            if f.scope.iter().any(|c| latent_set.contains(c)) {
+                latent_graph_factors.push(f);
+            } else {
+                phi_graph_factors.push(f);
+            }
+        }
+        if phi_graph_factors.len() != spec.phi_prior_graph.factors().len() {
+            return Err(format!(
+                "non-latent factor count {} != phi_prior_graph factor count {}",
+                phi_graph_factors.len(),
+                spec.phi_prior_graph.factors().len()
+            ));
+        }
+        for (gf, pf) in phi_graph_factors
+            .iter()
+            .zip(spec.phi_prior_graph.factors().iter())
+        {
+            if matches!(gf.kind, FactorKind::OpaqueLeaf(_)) {
+                return Err(format!(
+                    "non-latent factor `{}` is opaque and cannot be verified",
+                    gf.label
+                ));
+            }
+            if gf.label != pf.label
+                || gf.kind.name() != pf.kind.name()
+                || gf.args.len() != pf.args.len()
+            {
+                return Err(format!(
+                    "non-latent factor `{}` does not match phi_prior_graph factor `{}`",
+                    gf.label, pf.label
+                ));
+            }
+            for (&ga, &pa) in gf.args.iter().zip(pf.args.iter()) {
+                if !tape_nodes_match_remapped(&gf.tape, ga, &pf.tape, pa, &phi_pos) {
+                    return Err(format!(
+                        "non-latent factor `{}` tape disagrees with phi_prior_graph",
+                        gf.label
+                    ));
+                }
+            }
+        }
+
+        // 2. Verify ALL latent-touching factors consist strictly of:
+        //    - exactly ONE GP prior factor (`mv_normal` or `mv_normal_chol`) covering all `latent_coords`, AND
+        //    - exact observation likelihood factors matching `spec.likelihood` covering all `latent_coords`,
+        //    with ZERO extra latent potentials or unmatched factors.
+        let expected_prior_opaque = match spec.prior_param {
+            EssAsisPriorParam::Covariance => "mv_normal",
+            EssAsisPriorParam::Cholesky => "mv_normal_chol",
+        };
+        let mut prior_count = 0_usize;
+        let mut lik_covered = HashSet::with_capacity(spec.n_latent);
+
+        for gf in latent_graph_factors {
+            let touched_latent: Vec<usize> = gf
+                .scope
+                .iter()
+                .copied()
+                .filter(|c| latent_set.contains(c))
+                .collect();
+
+            if let FactorKind::OpaqueLeaf(op) = &gf.kind
+                && op.name == expected_prior_opaque
+            {
+                if touched_latent.len() != spec.n_latent {
+                    return Err(format!(
+                        "GP prior factor `{}` covers {} latent coords, expected {}",
+                        gf.label,
+                        touched_latent.len(),
+                        spec.n_latent
+                    ));
+                }
+                prior_count += 1;
+                continue;
+            }
+
+            let matched_lik = match &spec.likelihood {
+                EssAsisLikelihoodSpec::PoissonLog { .. } => {
+                    matches!(&gf.kind, FactorKind::OpaqueLeaf(op) if op.name == "poisson_log")
+                }
+                EssAsisLikelihoodSpec::BinomialLogit { .. } => {
+                    matches!(&gf.kind, FactorKind::OpaqueLeaf(op) if op.name == "binomial_logit")
+                }
+                EssAsisLikelihoodSpec::BernoulliLogit { .. } => {
+                    matches!(&gf.kind, FactorKind::BernoulliLogit { .. })
+                        || (matches!(&gf.kind, FactorKind::Expression)
+                            && gf.label.starts_with("bern_logit"))
+                }
+                EssAsisLikelihoodSpec::StudentT { .. } => {
+                    matches!(&gf.kind, FactorKind::StudentT)
+                }
+                EssAsisLikelihoodSpec::Normal { .. } => {
+                    matches!(&gf.kind, FactorKind::Normal | FactorKind::LinearGaussian(_))
+                }
+            };
+            if !matched_lik {
+                return Err(format!(
+                    "unexpected latent factor `{}` ({}) not covered by EssAsisGpSpec",
+                    gf.label,
+                    gf.kind.name()
+                ));
+            }
+            // Every latent coordinate must be covered at most once by the likelihood
+            // (either plated 1-per-site or a single vectorized factor over all N sites).
+            if touched_latent.len() != 1 && touched_latent.len() != spec.n_latent {
+                return Err(format!(
+                    "likelihood factor `{}` touches {} latent coords (expected 1 or {})",
+                    gf.label,
+                    touched_latent.len(),
+                    spec.n_latent
+                ));
+            }
+            for c in touched_latent {
+                if !lik_covered.insert(c) {
+                    return Err(format!(
+                        "duplicate likelihood factor touching latent coordinate {c}"
+                    ));
+                }
+            }
+        }
+
+        if prior_count != 1 {
+            return Err(format!(
+                "expected exactly 1 `{expected_prior_opaque}` prior factor, found {prior_count}"
+            ));
+        }
+        if lik_covered.len() != spec.n_latent {
+            return Err(format!(
+                "likelihood factors covered {}/{} latent coordinates",
+                lik_covered.len(),
+                spec.n_latent
+            ));
+        }
+
+        let fp = self.structural_fingerprint();
+        spec.provenance = EssAsisProvenance::CompilerVerified;
+        spec.graph_fingerprint = Some(fp);
+        self.ess_asis_gp = Some(spec);
+        Ok(())
+    }
+
+    /// Return a clone retaining ONLY a compiler-verified [`Self::ess_asis_gp`] specification
+    /// ([`EssAsisProvenance::CompilerVerified`]) whose structural fingerprint still matches
+    /// this [`ModelGraph`], with all other unverified graph-derived certificates stripped.
+    ///
+    /// Returns `None` when `ess_asis_gp` is absent, requires an affine peel, lacks
+    /// [`EssAsisProvenance::CompilerVerified`], or has an invalid structural fingerprint.
     #[must_use]
     pub fn compiler_verified_ess_asis_only_clone(&self) -> Option<Self> {
-        if self.requires_affine_peel {
+        if self.requires_affine_peel || !self.has_verified_ess_asis_gp() {
             return None;
         }
         let ea = self
@@ -1809,6 +2213,7 @@ impl ModelGraph {
         stripped.sv_tridiag_transport = None;
         stripped.bym2_guarded_transport = None;
         stripped.ess_asis_gp = Some(ea);
+        debug_assert!(stripped.has_verified_ess_asis_gp());
         Some(stripped)
     }
 
@@ -1945,6 +2350,55 @@ impl ModelGraph {
     ) {
         apply_funnel_vjp(&self.funnel_edges, u, grad_lp_u, grad_v, adj_u, scratch);
     }
+}
+
+/// Verify two tape sub-DAGs are structurally identical up to `phi_pos` slot remapping.
+fn tape_nodes_match_remapped(
+    g_tape: &LocalTape,
+    g_root: u32,
+    p_tape: &LocalTape,
+    p_root: u32,
+    phi_pos: &HashMap<usize, usize>,
+) -> bool {
+    let mut stack = vec![(g_root, p_root)];
+    let mut steps = 0_usize;
+    while let Some((gi, pi)) = stack.pop() {
+        steps += 1;
+        if steps > 100_000 {
+            return false;
+        }
+        let (Some(gn), Some(pn)) = (g_tape.nodes.get(gi as usize), p_tape.nodes.get(pi as usize))
+        else {
+            return false;
+        };
+        match (*gn, *pn) {
+            (TNode::Const(a), TNode::Const(b)) => {
+                if a.to_bits() != b.to_bits() {
+                    return false;
+                }
+            }
+            (TNode::Slot(gs), TNode::Slot(ps)) => {
+                if phi_pos.get(&gs) != Some(&ps) {
+                    return false;
+                }
+            }
+            (TNode::Un(go, ga), TNode::Un(po, pa)) => {
+                if go != po {
+                    return false;
+                }
+                stack.push((ga, pa));
+            }
+            (TNode::Bin(go, ga, gb), TNode::Bin(po, pa, pb)) => {
+                if go != po {
+                    return false;
+                }
+                stack.push((ga, pa));
+                stack.push((gb, pb));
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Whether [`CompiledDensity::compile`] covers `graph` and gives a program about as small as

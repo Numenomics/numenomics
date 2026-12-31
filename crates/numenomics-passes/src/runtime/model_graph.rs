@@ -275,7 +275,11 @@ pub(crate) fn build_native_model_graph(
     if mg.dim == expected_dim {
         mg.sv_tridiag_transport = sv_transport;
         mg.bym2_guarded_transport = bym2_transport;
-        mg.ess_asis_gp = ess_asis_gp;
+        if let Some(spec) = ess_asis_gp {
+            // Structurally verify complete factor coverage against `mg.graph` and bind
+            // provenance to `mg.structural_fingerprint()`; fail closed on any mismatch.
+            let _ = mg.verify_and_attach_ess_asis_gp(spec);
+        }
         Some(mg)
     } else {
         None
@@ -4641,7 +4645,7 @@ impl FgLowerCtx<'_> {
                 continue;
             };
 
-            let spec = EssAsisGpSpec::from_compiler_lift(
+            let spec = EssAsisGpSpec::new_unverified(
                 n_latent,
                 latent_coords,
                 phi_coords,

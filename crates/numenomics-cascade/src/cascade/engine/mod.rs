@@ -97,10 +97,10 @@ pub use bym2_transport::{
 };
 pub use elliptical_asis::{
     ESS_ASIS_CERT_PROBE_EVALS, ESS_ASIS_MAX_LATENT_DIM, ESS_ASIS_MAX_PHI_DIM,
-    ESS_ASIS_MIN_LATENT_DIM, ESS_ASIS_MIN_WARMUP_RAM_ACCEPT, ESS_ASIS_SHARPNESS_THRESHOLD,
-    ESS_MAX_SHRINK_ITERS, EssAsisConfig, EssAsisDeclineReason, EssAsisError, EssAsisOutput,
-    EssAsisRunOutcome, EssAsisSpecModel, GaussianPriorLatentModel, WarmupSharpnessProbe,
-    run_ess_asis, supports_output_request,
+    ESS_ASIS_MIN_LATENT_DIM, ESS_ASIS_MIN_WARMUP_RAM_ACCEPT, ESS_ASIS_POST_AUDIT_PER_CHAIN,
+    ESS_ASIS_SHARPNESS_THRESHOLD, ESS_MAX_SHRINK_ITERS, EssAsisConfig, EssAsisDeclineReason,
+    EssAsisError, EssAsisOutput, EssAsisRunOutcome, EssAsisSpecModel, GaussianPriorLatentModel,
+    WarmupSharpnessProbe, run_ess_asis, supports_output_request,
 };
 pub use fisher_damping::{FisherDampingConfig, WarmupDisagreementConfig};
 pub use frozen_transport::{
@@ -5320,7 +5320,7 @@ fn run_on_target<T: Target + Sync>(
         // `V010OmelyanSymplectic`; fails closed cleanly to standard Cascade routing).
         if cfg.enable_ess_asis
             && cfg.force_kernel.is_none_or(|k| k == CascadeKernel::EssAsis)
-            && mg.ess_asis_gp.is_some()
+            && mg.ess_asis_gp().is_some()
         {
             match whitebox::select_ess_asis_gp(mg, peeled_for_schur.has_affine_peel(), false) {
                 Ok(ea_spec) => {
@@ -5328,18 +5328,43 @@ fn run_on_target<T: Target + Sync>(
                     let n_chains = cfg.n_chains.max(1);
                     let n_warmup = cfg.warmup_steps.unwrap_or(600).max(100);
                     let ea_defaults = EssAsisConfig::default();
-                    let min_evals_per_sweep = (ea_defaults.n_sub_sweeps.max(1) as u64)
-                        .saturating_mul(ea_defaults.n_f_steps.max(1) as u64);
-                    let min_ess_evals = (n_chains as u64).saturating_mul(2_u64.saturating_add(
-                        ((n_warmup.saturating_add(n)) as u64).saturating_mul(min_evals_per_sweep),
-                    ));
-                    let can_afford = cfg.max_evals == 0
-                        || budget.remaining() >= probe_cost.saturating_add(min_ess_evals);
+                    let dep_lik_phi = ea_spec.likelihood().depends_on_phi();
+                    let audit_reserve =
+                        (n_chains as u64).saturating_mul(ESS_ASIS_POST_AUDIT_PER_CHAIN as u64);
+                    // Realistic expected cost per sweep per chain:
+                    // ~4 ESS contractions per `f | φ` step + centered `φ | f` MH
+                    // (1 Cholesky + optional likelihood) + non-centered `φ | ε` MH
+                    // (1 Cholesky + 1 likelihood).
+                    const EXPECTED_ESS_CONTRACTIONS_PER_STEP: u64 = 4;
+                    let phi_c_cost_per_step = 1_u64 + u64::from(dep_lik_phi);
+                    let phi_nc_cost_per_step = 2_u64;
+                    let expected_evals_per_sweep = (ea_defaults.n_sub_sweeps.max(1) as u64)
+                        .saturating_mul(
+                            (ea_defaults.n_f_steps.max(1) as u64)
+                                .saturating_mul(EXPECTED_ESS_CONTRACTIONS_PER_STEP)
+                                .saturating_add(
+                                    (ea_defaults.n_phi_centered_steps as u64)
+                                        .saturating_mul(phi_c_cost_per_step),
+                                )
+                                .saturating_add(
+                                    (ea_defaults.n_phi_noncentered_steps as u64)
+                                        .saturating_mul(phi_nc_cost_per_step),
+                                ),
+                        );
+                    let expected_ess_evals = (n_chains as u64).saturating_mul(
+                        2_u64.saturating_add(
+                            ((n_warmup.saturating_add(n)) as u64)
+                                .saturating_mul(expected_evals_per_sweep),
+                        ),
+                    );
+                    let min_required = probe_cost
+                        .saturating_add(audit_reserve)
+                        .saturating_add(expected_ess_evals);
+                    let can_afford = cfg.max_evals == 0 || budget.remaining() >= min_required;
                     if !can_afford {
                         diag.notes.push(format!(
-                            "Layer-2 ESS+ASIS skipped before certification: insufficient evaluation budget (remaining={}, min_required={})",
+                            "Layer-2 ESS+ASIS skipped before certification: insufficient evaluation budget (remaining={}, expected_required={min_required})",
                             budget.remaining(),
-                            probe_cost.saturating_add(min_ess_evals),
                         ));
                     } else {
                         let ea_counter = EvalCounter::new();
@@ -5347,18 +5372,17 @@ fn run_on_target<T: Target + Sync>(
                         if let Some(ea_model) =
                             EssAsisSpecModel::from_model_spec(&counted_peeled, d, ea_spec)
                         {
-                            let (verified, _probe_evals) = ea_model.certify_against_inner();
-                            let cert_spent = ea_counter.total();
+                            let (verified, probe_evals, cert_anchor) =
+                                ea_model.certify_against_inner_with_anchor();
+                            let cert_spent = ea_counter.total().max(probe_evals);
                             if cert_spent > 0 {
                                 budget.add(cert_spent);
                             }
-                            if !verified || ea_counter.n_faults() > 0 {
-                                diag.notes.push(format!(
-                                    "Layer-2 ESS+ASIS declined: {} (falling back to standard Cascade routing)",
-                                    EssAsisDeclineReason::CertificationProbeFailed
-                                ));
-                            } else {
-                                let rem_for_ess = (cfg.max_evals > 0).then(|| budget.remaining());
+                            if let Some(anchor) =
+                                cert_anchor.filter(|_| verified && ea_counter.n_faults() == 0)
+                            {
+                                let rem_for_ess = (cfg.max_evals > 0)
+                                    .then(|| budget.remaining().saturating_sub(audit_reserve));
                                 let ea_cfg = EssAsisConfig {
                                     n_chains,
                                     n_warmup,
@@ -5373,6 +5397,60 @@ fn run_on_target<T: Target + Sync>(
                                 let t_warm_start = clock.elapsed();
                                 match run_ess_asis(&ea_model, &ea_cfg) {
                                     EssAsisRunOutcome::Sampled(ea_out) => {
+                                        budget.add(ea_out.n_forward_evals);
+                                        // Post-sampling oracle audit on released draws (including
+                                        // extreme `||f||_inf` tail draws) before releasing chains.
+                                        let pre_audit_counter = ea_counter.total();
+                                        let pre_audit_faults = ea_counter.n_faults();
+                                        let (audit_ok, audit_evals) = ea_model
+                                            .audit_chains_against_inner(&ea_out.chains, anchor);
+                                        let audit_spent = ea_counter
+                                            .total()
+                                            .saturating_sub(pre_audit_counter)
+                                            .max(audit_evals);
+                                        if audit_spent > 0 {
+                                            budget.add(audit_spent);
+                                        }
+                                        if !audit_ok || ea_counter.n_faults() > pre_audit_faults {
+                                            let mut ea_diag = diag.clone();
+                                            ea_diag.kernel = Some(CascadeKernel::EssAsis);
+                                            ea_diag.whitebox_active = true;
+                                            ea_diag.whitebox_affine_peeled =
+                                                peeled_for_schur.has_affine_peel();
+                                            ea_diag.ess_asis_active = true;
+                                            ea_diag.ess_asis_warmup_mean_f_lik_evals =
+                                                Some(ea_out.warmup_probe.warmup_mean_f_lik_evals);
+                                            ea_diag.warmup_draws_per_chain =
+                                                ea_out.warmup_draws_per_chain;
+                                            let warm_evals = prior_evals
+                                                .saturating_add(ea_out.warmup_cholesky_evals)
+                                                .saturating_add(ea_out.warmup_lik_evals);
+                                            let total_evals = budget.used();
+                                            ea_diag.warmup_evals = warm_evals;
+                                            ea_diag.kernel_warmup_evals = ea_out
+                                                .warmup_cholesky_evals
+                                                .saturating_add(ea_out.warmup_lik_evals);
+                                            ea_diag.sampling_evals =
+                                                total_evals.saturating_sub(warm_evals);
+                                            ea_diag.total_evals = total_evals;
+                                            ea_diag.total_seconds = clock.elapsed();
+                                            ea_diag.notes.push(
+                                                "Layer-2 ESS+ASIS post-sampling oracle audit failed: sampled chains contradicted target density; discarding draws and abstaining"
+                                                    .to_owned(),
+                                            );
+                                            return CascadeOutput {
+                                                chains: Vec::new(),
+                                                log_weights: None,
+                                                integral_estimate: None,
+                                                abstained: true,
+                                                abstain_reason: Some(
+                                                    "Layer-2 ESS+ASIS post-sampling oracle audit failed"
+                                                        .to_owned(),
+                                                ),
+                                                diagnostics: ea_diag,
+                                            };
+                                        }
+
                                         let chains =
                                             peeled_for_schur.push_forward_chains(ea_out.chains);
                                         let mut ea_diag = diag.clone();
@@ -5389,7 +5467,6 @@ fn run_on_target<T: Target + Sync>(
                                         ea_diag.n_max_treedepth = 0;
                                         ea_diag.log_z_lb = None;
                                         ea_diag.log_z_ub = None;
-                                        budget.add(ea_out.n_forward_evals);
                                         let warm_evals = prior_evals
                                             .saturating_add(ea_out.warmup_cholesky_evals)
                                             .saturating_add(ea_out.warmup_lik_evals);
@@ -5418,8 +5495,8 @@ fn run_on_target<T: Target + Sync>(
                                             chains.first().map_or(0, Vec::len);
                                         ea_diag.notes.push(format!(
                                             "Layer-2 ESS+ASIS (C3-A3) active: dim_phi={} dim_f={} warmup_mean_f_lik_evals={:.3} (<= {:.1}) prod_mean_f_lik_evals={:.3} acc_c={:.2} acc_nc={:.2} decided_in_warmup={}",
-                                            ea_spec.phi_coords.len(),
-                                            ea_spec.n_latent,
+                                            ea_spec.phi_coords().len(),
+                                            ea_spec.n_latent(),
                                             ea_out.warmup_probe.warmup_mean_f_lik_evals,
                                             ea_out.warmup_probe.threshold,
                                             ea_out.prod_mean_f_lik_evals,
@@ -5546,6 +5623,11 @@ fn run_on_target<T: Target + Sync>(
                                         };
                                     }
                                 }
+                            } else {
+                                diag.notes.push(format!(
+                                    "Layer-2 ESS+ASIS declined: {} (falling back to standard Cascade routing)",
+                                    EssAsisDeclineReason::CertificationProbeFailed
+                                ));
                             }
                         }
                     }

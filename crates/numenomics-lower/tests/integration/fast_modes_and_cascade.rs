@@ -792,8 +792,8 @@ model trunc_gp[N](x: real[N], log_ext: real[N], y: int[N]) {
         .build_model_graph(&data, "num")
         .expect("uncollapsed Poisson GP must build ModelGraph");
     assert!(
-        mg.ess_asis_gp.is_some(),
-        "expected ModelGraph::ess_asis_gp to be structurally detected"
+        mg.ess_asis_gp().is_some() && mg.has_verified_ess_asis_gp(),
+        "expected compiler-verified ModelGraph::ess_asis_gp to be structurally detected"
     );
 
     let cfg = SampleConfig {
@@ -834,7 +834,7 @@ model trunc_gp[N](x: real[N], log_ext: real[N], y: int[N]) {
         .build_model_graph(&small_data, "num")
         .expect("small ModelGraph");
     assert!(
-        small_mg.ess_asis_gp.is_none(),
+        small_mg.ess_asis_gp().is_none(),
         "dim_f=3 < 4 must be structurally excluded from ESS+ASIS"
     );
 
@@ -844,7 +844,16 @@ model trunc_gp[N](x: real[N], log_ext: real[N], y: int[N]) {
         .build_model_graph(&data, "num")
         .expect("truncated ModelGraph");
     assert!(
-        trunc_mg.ess_asis_gp.is_none(),
+        trunc_mg.ess_asis_gp().is_none(),
         "model with truncated modifier must be structurally excluded from ESS+ASIS"
+    );
+
+    // Negative control 3: mutating `ModelGraph` metadata post-verification invalidates fingerprint.
+    let mut tampered_mg = mg.clone();
+    assert!(tampered_mg.has_verified_ess_asis_gp());
+    tampered_mg.requires_affine_peel = true;
+    assert!(
+        !tampered_mg.has_verified_ess_asis_gp(),
+        "mutating ModelGraph after verification must immediately invalidate ESS+ASIS provenance"
     );
 }

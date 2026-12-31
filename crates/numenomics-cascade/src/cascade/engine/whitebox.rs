@@ -1206,33 +1206,33 @@ pub fn select_ess_asis_gp(
     if gp_collapsed_already || is_gp_collapsed_model(mg) {
         return Err(EssAsisDeclineReason::AlreadyCollapsedByGpCollapse);
     }
-    let Some(spec) = mg.ess_asis_gp.as_ref() else {
+    let Some(spec) = mg.ess_asis_gp() else {
         return Err(EssAsisDeclineReason::NoUncollapsedLatentGaussianBlock);
     };
-    if !spec.is_compiler_verified() {
+    if !mg.has_verified_ess_asis_gp() {
         return Err(EssAsisDeclineReason::UnverifiedProvenance);
     }
-    if spec.has_unsupported_modifiers {
+    if spec.has_unsupported_modifiers() {
         return Err(EssAsisDeclineReason::UnsupportedModifier);
     }
-    if (spec.requires_affine_peel || mg.requires_affine_peel || mg.affine_peel.is_some())
+    if (spec.requires_affine_peel() || mg.requires_affine_peel || mg.affine_peel.is_some())
         && !has_affine_peel
     {
         return Err(EssAsisDeclineReason::RequiresAffinePeelUnavailable);
     }
-    if spec.n_latent < ESS_ASIS_MIN_LATENT_DIM {
+    if spec.n_latent() < ESS_ASIS_MIN_LATENT_DIM {
         return Err(EssAsisDeclineReason::LatentDimTooSmall {
-            dim_f: spec.n_latent,
+            dim_f: spec.n_latent(),
             min_dim: ESS_ASIS_MIN_LATENT_DIM,
         });
     }
-    if spec.n_latent > ESS_ASIS_MAX_LATENT_DIM {
+    if spec.n_latent() > ESS_ASIS_MAX_LATENT_DIM {
         return Err(EssAsisDeclineReason::LatentDimTooLarge {
-            dim_f: spec.n_latent,
+            dim_f: spec.n_latent(),
             max_dim: ESS_ASIS_MAX_LATENT_DIM,
         });
     }
-    let d_phi = spec.phi_coords.len();
+    let d_phi = spec.phi_coords().len();
     if d_phi == 0 || d_phi > ESS_ASIS_MAX_PHI_DIM {
         return Err(EssAsisDeclineReason::HyperDimOutOfRange {
             dim_phi: d_phi,
@@ -1242,7 +1242,7 @@ pub fn select_ess_asis_gp(
     if !spec.is_valid_partition(mg.dim) {
         return Err(EssAsisDeclineReason::InvalidSpecification(format!(
             "phi_coords ({d_phi}) + latent_coords ({}) do not partition 0..{}",
-            spec.latent_coords.len(),
+            spec.latent_coords().len(),
             mg.dim
         )));
     }
@@ -1251,7 +1251,7 @@ pub fn select_ess_asis_gp(
             "scalar expression tape failed slot/bounds validation".to_owned(),
         ));
     }
-    if numenomics_ir::CompiledDensity::compile(&spec.phi_prior_graph)
+    if numenomics_ir::CompiledDensity::compile(spec.phi_prior_graph())
         .map_or(true, |cd| cd.dim() != d_phi)
     {
         return Err(EssAsisDeclineReason::InvalidSpecification(
