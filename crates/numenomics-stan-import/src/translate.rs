@@ -101,6 +101,12 @@ pub(crate) struct Translator {
     /// Top-level `generated quantities` variables whose definitions invoke `*_rng`, so later
     /// `emit` expressions fail closed instead of silently drawing independent uncoupled variates.
     pub(crate) rng_gq_vars: BTreeSet<String>,
+    /// Loop-local `generated quantities` variables whose definitions invoke `*_rng`.
+    /// Each may be substituted at most once; a second read fails closed instead of silently
+    /// drawing two independent realizations.
+    pub(crate) rng_local_vars: BTreeSet<String>,
+    /// Loop-local `generated quantities` RNG variables already substituted once.
+    pub(crate) rng_local_consumed: BTreeSet<String>,
 }
 
 impl Translator {
@@ -488,6 +494,16 @@ impl Translator {
             return refuse(
                 format!("reuse of random generated quantity `{name}`"),
                 "each `.num` `emit` draws independently; compute derived summaries of posterior predictive draws after sampling",
+            )
+            .map_err(|r| r.at(line));
+        }
+        if self.in_generated_quantities
+            && self.rng_local_vars.contains(name)
+            && !self.rng_local_consumed.insert(name.to_owned())
+        {
+            return refuse(
+                format!("reuse of random local variable `{name}`"),
+                "a local variable holding a `*_rng` draw cannot be substituted more than once in `.num` `emit`, as each substitution would draw independently",
             )
             .map_err(|r| r.at(line));
         }

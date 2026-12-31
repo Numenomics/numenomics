@@ -16,9 +16,9 @@ use crate::target::{
 };
 use numenomics_core::rng::{PhaseDomain, Substream};
 use numenomics_model::{
-    Atom, DimId, DistFamily, DistModifier, Draw, Dtype, ExprId, ExprKind, Factor, FactorId,
-    FactorKind, FactorRole, FaultKind, Model, Outcome, PotentialRole, Size, SourceSpan, Support,
-    VarDecl, VarId, VarKind, parse_user_ode_kernel,
+    Atom, DimId, DimKind, DistFamily, DistModifier, Draw, Dtype, ExprId, ExprKind, Factor,
+    FactorId, FactorKind, FactorRole, FaultKind, Literal, Model, Outcome, PotentialRole, ReduceOp,
+    Size, SourceSpan, Support, VarDecl, VarId, VarKind, parse_user_ode_kernel,
 };
 use numenomics_ref::tensor::{Scalar, Tensor, compute_strides, unflatten};
 use numenomics_ref::{DataEnv, EvalContext, ParamEnv, RefInterpreter};
@@ -1294,6 +1294,7 @@ impl<'a> EffectEnv<'a> {
                 let arity = rng_family(kernel)?.rng_arity().min(args.len());
                 let step_key = plate_step_key(&own_scan_steps(model, call_id, plate_indices));
                 Some(eval_rng_call(
+                    model,
                     call_id,
                     kernel,
                     &args[..arity],
@@ -1355,7 +1356,9 @@ fn plate_step_key(plate_indices: &BTreeMap<DimId, usize>) -> u64 {
 /// The Philox substream is keyed by `(expr_id, step_key)`, so a random quantity that several
 /// emits or scan steps refer to shares one value per posterior draw, while a call written
 /// inside a `scan` or `scan_all` draws an independent variate at each step.
+#[allow(clippy::too_many_arguments)]
 fn eval_rng_call(
+    model: &Model,
     expr_id: ExprId,
     kernel: &str,
     args: &[Tensor],
@@ -1407,7 +1410,8 @@ fn eval_rng_call(
             Tensor::from_f64(Vec::new(), Vec::new(), &draw)
         } else if family.event_rank() == 2 {
             let dim = draw.len().isqrt();
-            Tensor::from_f64(Vec::new(), vec![dim, dim], &draw)
+            let resolved = resolve_lkj_call_dim(model, expr_id, dim);
+            Tensor::from_f64(vec![resolved, resolved], vec![dim, dim], &draw)
         } else {
             let dims = args.iter().find_map(|a| a.dims.first().copied());
             Tensor::from_f64(dims.into_iter().collect(), vec![draw.len()], &draw)
@@ -1502,6 +1506,62 @@ fn bind_data_var(
 /// Family sampled by a `<family>_rng` generated-quantity kernel name.
 pub(crate) fn rng_family(kernel: &str) -> Option<DistFamily> {
     DistFamily::from_name(kernel.strip_suffix("_rng")?)
+}
+
+/// Resolves the [`DimId`] for a 2D `lkj_corr_chol_rng(dim_arg, eta)` tensor so its `dims`
+/// match the model's `K × K` dimension identifiers (matching `check.rs::resolve_lkj_rng_dim`).
+fn resolve_lkj_call_dim(model: &Model, expr_id: ExprId, dim_size: usize) -> DimId {
+    if let Some(ExprKind::Call { args, .. }) = model.exprs.get(expr_id).map(|n| &n.kind)
+        && let Some(&dim_arg) = args.first()
+        && let Some(arg_node) = model.exprs.get(dim_arg)
+    {
+        match &arg_node.kind {
+            ExprKind::Reduce {
+                op: ReduceOp::Sum,
+                arg,
+                dims,
+            } => {
+                if let [d] = dims.as_slice() {
+                    return *d;
+                }
+                if let Some(fill) = model.exprs.get(*arg)
+                    && let ExprKind::Atom {
+                        atom: Atom::Fill { .. },
+                        dims: fill_dims,
+                    } = &fill.kind
+                    && let [d] = fill_dims.as_slice()
+                {
+                    return *d;
+                }
+            }
+            ExprKind::Atom {
+                atom: Atom::Const(Literal::Int(n)),
+                ..
+            } if *n >= 1 => {
+                if let Ok(target) = usize::try_from(*n)
+                    && let Some(found) = model
+                        .dims
+                        .iter()
+                        .find(|d| d.size == Size::Static(target) && d.kind == DimKind::Seq)
+                        .or_else(|| model.dims.iter().find(|d| d.size == Size::Static(target)))
+                        .map(|d| d.id)
+                {
+                    return found;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(found) = model
+        .dims
+        .iter()
+        .find(|d| d.size == Size::Static(dim_size) && d.kind == DimKind::Seq)
+        .or_else(|| model.dims.iter().find(|d| d.size == Size::Static(dim_size)))
+        .map(|d| d.id)
+    {
+        return found;
+    }
+    DimId(u32::try_from(model.dims.len()).unwrap_or(0))
 }
 
 /// Sums observed counts for a multinomial / Dirichlet-multinomial event from caller-supplied

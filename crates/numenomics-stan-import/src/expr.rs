@@ -1480,6 +1480,13 @@ impl Expr {
     /// `var`'s dimension as the first axis.
     fn lift(self, var: &Plate) -> Res<Self> {
         if !self.mentions(&var.var) {
+            // A loop-invariant `*_rng` subexpression (e.g. `normal_rng(0, 1)` inside
+            // `y_rep[n] = mu[n] + normal_rng(0, 1)`) must NOT be lifted to a scalar and
+            // broadcast across all loop iterations; force `scan_all` so every step draws
+            // an independent variate.
+            if self.has_rng() {
+                return Err(not_liftable());
+            }
             return Ok(self);
         }
         let mut ty = self.ty.clone();
@@ -1542,7 +1549,9 @@ impl Expr {
             }
             // A `select` has the shape of its branches, not of its condition.
             Node::Map(op @ "select", mut args)
-                if self.ty.is_scalar() && !args[1..].iter().any(|a| a.mentions(&var.var)) =>
+                if self.ty.is_scalar()
+                    && !args[1..].iter().any(|a| a.mentions(&var.var))
+                    && !args[1..].iter().any(Self::has_rng) =>
             {
                 let shape = Ty {
                     scalar: args[1].ty.scalar,
@@ -1566,6 +1575,9 @@ impl Expr {
                     (false, true) => (rhs, lhs),
                     _ => return Err(not_liftable()),
                 };
+                if fixed.has_rng() {
+                    return Err(not_liftable());
+                }
                 Node::MatMul {
                     lhs: Box::new(varying.lift(var)?),
                     rhs: fixed,

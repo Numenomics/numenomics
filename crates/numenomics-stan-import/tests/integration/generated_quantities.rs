@@ -666,3 +666,243 @@ generated quantities {
     };
     assert_same_density(&imported, &data, &[point(0.5, 1.2), point(-1.3, 0.7)]);
 }
+
+/// Astra R1 P1 #1: loop-invariant `*_rng` inside a loop expression (`mu[n] + normal_rng(0, 1)`)
+/// must lower via `scan_all` (independent per `n`), never broadcast a single scalar draw.
+#[test]
+fn astra_r1_p1_broadcast_rng_inside_gq_loop_forces_scan_all() {
+    let stan = r"
+data {
+  int<lower=1> N;
+  vector[N] x;
+  vector[N] y;
+}
+parameters {
+  real alpha;
+  real beta;
+  real<lower=0> sigma;
+}
+model {
+  alpha ~ normal(0, 2);
+  beta ~ normal(0, 2);
+  sigma ~ exponential(1);
+  y ~ normal(alpha + beta * x, sigma);
+}
+generated quantities {
+  vector[N] mu = alpha + beta * x;
+  vector[N] y_rep;
+  for (n in 1:N) {
+    y_rep[n] = mu[n] + normal_rng(0, 1);
+  }
+}
+";
+    let imported = import(stan);
+    let num = &imported.num_source;
+    assert!(
+        num.contains("emit y_rep = scan_all"),
+        "loop-invariant `normal_rng(0, 1)` inside `mu[n] + normal_rng(0, 1)` must force `scan_all`:\n{num}"
+    );
+    assert!(
+        !num.contains("emit y_rep = mu + normal_rng"),
+        "must NEVER broadcast one scalar `normal_rng(0, 1)` across `mu`:\n{num}"
+    );
+}
+
+/// Astra R1 P1 #2: GQ `lpdf` / `lpmf` support checks must NOT silently emit finite densities
+/// outside support (`uniform_lpdf(2 | 0, 1)`, `pareto_lpdf(0.5 | 2.0, 3.0)`, etc. must fault
+/// with `FaultKind::Infinity` representing `-inf`).
+#[test]
+fn astra_r1_p1_gq_lpdf_out_of_support_returns_neg_inf_fault() {
+    use numenomics_model::FaultKind;
+
+    for (label, gq_expr) in [
+        ("uniform_oob", "uniform_lpdf(2.0 | 0.0, 1.0)"),
+        ("pareto_oob", "pareto_lpdf(0.5 | 2.0, 3.0)"),
+        ("exponential_oob", "exponential_lpdf(-1.0 | 1.0)"),
+        ("beta_oob", "beta_lpdf(1.5 | 2.0, 2.0)"),
+    ] {
+        let stan = format!(
+            r"
+parameters {{
+  real mu;
+}}
+model {{
+  mu ~ std_normal();
+}}
+generated quantities {{
+  real ll = {gq_expr};
+}}
+"
+        );
+        let imported = import(&stan);
+        let res = RefInterpreter::new(&imported.model)
+            .eval_emits(&DataEnv::new(), &ParamEnv::new().with_real("mu", 0.0));
+        match res {
+            Err(Outcome::Fault {
+                kind: FaultKind::Infinity,
+                ..
+            }) => {}
+            other => panic!(
+                "{label}: expected FaultKind::Infinity (-inf) for `{gq_expr}`, got {other:?}\n{}",
+                imported.num_source
+            ),
+        }
+    }
+
+    // In-support values for the exact same unannotated `uniform_lpdf` / `pareto_lpdf` evaluate cleanly.
+    let stan_ok = r"
+data {
+  real x_u;
+  real x_p;
+}
+parameters {
+  real mu;
+}
+model {
+  mu ~ std_normal();
+}
+generated quantities {
+  real ll_u = uniform_lpdf(x_u | 0.0, 1.0);
+  real ll_p = pareto_lpdf(x_p | 2.0, 3.0);
+}
+";
+    let imp_ok = import(stan_ok);
+    let data_in = DataEnv::new().with_real("x_u", 0.4).with_real("x_p", 3.5);
+    let params = ParamEnv::new().with_real("mu", 0.0);
+    assert_close_slice(
+        &eval_emit_vec(&imp_ok, &data_in, &params, "ll_u"),
+        &[0.0],
+        1e-12,
+        "uniform_in",
+    );
+    assert_close_slice(
+        &eval_emit_vec(&imp_ok, &data_in, &params, "ll_p"),
+        &[exact_scalar_logp(DistFamily::Pareto, 3.5, &[2.0, 3.0])],
+        1e-12,
+        "pareto_in",
+    );
+    // Out-of-support runtime data values trigger `-inf` (`FaultKind::Infinity`).
+    let data_oob = DataEnv::new().with_real("x_u", 2.0).with_real("x_p", 0.5);
+    assert!(matches!(
+        RefInterpreter::new(&imp_ok.model).eval_emits(&data_oob, &params),
+        Err(Outcome::Fault {
+            kind: FaultKind::Infinity,
+            ..
+        })
+    ));
+}
+
+/// Astra R1 P1 #3: Variables mutated by a rejected `if` / control-flow statement in GQ must
+/// be invalidated/tainted so their earlier initializer is NEVER silently emitted as a stale constant.
+#[test]
+fn astra_r1_p1_rejected_gq_if_invalidates_mutated_variables() {
+    let stan = r"
+data {
+  int<lower=1> N;
+  vector[N] y;
+}
+parameters {
+  real mu;
+}
+model {
+  mu ~ std_normal();
+  y ~ normal(mu, 1);
+}
+generated quantities {
+  real x = 0;
+  if (mu > 0) {
+    x = 1;
+  }
+  real dep = x + 5;
+  vector[N] loop_mut;
+  for (n in 1:N) {
+    loop_mut[n] = 0;
+    if (mu > 0) {
+      loop_mut[n] = 1;
+    }
+  }
+  real good = mu * 2;
+}
+";
+    let imported = import(stan);
+    let num = &imported.num_source;
+    assert!(
+        !num.contains("emit x"),
+        "mutated `x` must NOT be emitted as stale `0`:\n{num}"
+    );
+    assert!(
+        !num.contains("emit dep"),
+        "dependent `dep` reading tainted `x` must NOT be emitted:\n{num}"
+    );
+    assert!(
+        !num.contains("emit loop_mut"),
+        "`loop_mut` mutated by rejected loop `if` must NOT be emitted:\n{num}"
+    );
+    assert!(
+        num.contains("emit good = mu * 2"),
+        "unaffected sibling `good` must still be emitted:\n{num}"
+    );
+    for omitted in ["`x`", "`dep`", "`loop_mut`"] {
+        assert!(
+            imported.warnings.iter().any(|w| w.contains(omitted)),
+            "expected warning naming {omitted}, got {:?}",
+            imported.warnings
+        );
+    }
+}
+
+/// Astra R1 P1 #4: A loop-local RNG variable (`real z = normal_rng(0, 1);`) must NEVER be
+/// substituted twice across statements (`a[n] = z; b[n] = z + 1;`) or within one expression
+/// (`c[n] = w + w;`), which would draw independent uncoupled variates.
+#[test]
+fn astra_r1_p1_loop_local_rng_reuse_fails_closed() {
+    let stan = r"
+data {
+  int<lower=1> N;
+  vector[N] y;
+}
+parameters {
+  real mu;
+}
+model {
+  mu ~ std_normal();
+  y ~ normal(mu, 1);
+}
+generated quantities {
+  vector[N] a;
+  vector[N] b;
+  vector[N] c;
+  for (n in 1:N) {
+    real z = normal_rng(0, 1);
+    a[n] = z;
+    b[n] = z + 1;
+    real w = normal_rng(0, 1);
+    c[n] = w + w;
+  }
+}
+";
+    let imported = import(stan);
+    let num = &imported.num_source;
+    assert!(
+        num.contains("emit a ="),
+        "first single-use `a` should still be emitted:\n{num}"
+    );
+    assert!(
+        !num.contains("emit b"),
+        "second use `b` of loop-local RNG `z` must fail closed:\n{num}"
+    );
+    assert!(
+        !num.contains("emit c"),
+        "double use `c = w + w` of loop-local RNG `w` must fail closed:\n{num}"
+    );
+    assert!(
+        imported.warnings.iter().any(|w| w.contains("`b`")),
+        "expected warning naming `b`, got {:?}",
+        imported.warnings
+    );
+    assert!(
+        imported.warnings.iter().any(|w| w.contains("`c`")),
+        "expected warning naming `c`, got {:?}",
+        imported.warnings
+    );
+}

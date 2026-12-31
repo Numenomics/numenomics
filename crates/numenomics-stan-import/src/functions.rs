@@ -742,12 +742,6 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need, in_gq: 
     let half_ln_2pi = Expr::real(0.5 * (2.0 * std::f64::consts::PI).ln());
     let ln_pi = Expr::real(std::f64::consts::PI.ln());
     let ln_2 = Expr::real(std::f64::consts::LN_2);
-    let x_pos_ok = |e: &Expr| e.range().is_positive() || (in_gq && !e.depends_on_param());
-    let x_nonneg_ok = |e: &Expr| e.range().is_nonnegative() || (in_gq && !e.depends_on_param());
-    let x_unit_ok = |e: &Expr| {
-        (e.range().is_positive() && crate::range::Range::closed(1.0, 1.0).is_above(e.range()))
-            || (in_gq && !e.depends_on_param())
-    };
     let invalid_domain = || {
         refuse(
             format!("{name} with a possibly invalid argument"),
@@ -799,22 +793,31 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need, in_gq: 
         }
         "exponential" => {
             let [rate] = take(&name, args)?;
-            // Even for fixed/data `x`, `x < 0` returns `LOG_ZERO` in Stan (leaving e.g. `log_mix`
-            // finite) rather than rejecting the draw, so `range.rs` must prove `x >= 0` outside GQ.
-            if !x_nonneg_ok(&x) || !rate.is_valid_scale(need) {
+            if !rate.is_valid_scale(need) {
                 return invalid_domain();
             }
-            let term = Expr::bin(BinOp::Mul, rate.clone(), x)?;
-            Expr::bin(BinOp::Sub, Expr::map1("log", rate), term)
+            let proven = x.range().is_nonnegative();
+            if !proven && !in_gq {
+                return invalid_domain();
+            }
+            let term = Expr::bin(BinOp::Mul, rate.clone(), x.clone())?;
+            let density = Expr::bin(BinOp::Sub, Expr::map1("log", rate), term)?;
+            if proven {
+                Ok(density)
+            } else {
+                guard_gq_support(Expr::bin(BinOp::Ge, x, Expr::real(0.0))?, density)
+            }
         }
         "lognormal" => {
             let [mu, sigma] = take(&name, args)?;
-            // Even for fixed/data `x`, `x <= 0` returns `LOG_ZERO` in Stan rather than rejecting,
-            // while `.num` faults on `log(0)`; require strictly positive `x > 0` outside GQ.
-            if !x_pos_ok(&x) || !sigma.is_valid_scale(need) {
+            if !sigma.is_valid_scale(need) {
                 return invalid_domain();
             }
-            let log_x = Expr::map1("log", x);
+            let proven = x.range().is_positive();
+            if !proven && !in_gq {
+                return invalid_domain();
+            }
+            let log_x = Expr::map1("log", x.clone());
             let z = Expr::bin(
                 BinOp::Div,
                 Expr::bin(BinOp::Sub, log_x.clone(), mu)?,
@@ -823,7 +826,12 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need, in_gq: 
             let head = Expr::bin(BinOp::Sub, Expr::neg(half_ln_2pi), Expr::map1("log", sigma))?;
             let head = Expr::bin(BinOp::Sub, head, log_x)?;
             let quad = Expr::bin(BinOp::Mul, Expr::real(0.5), Expr::map1("square", z))?;
-            Expr::bin(BinOp::Sub, head, quad)
+            let density = Expr::bin(BinOp::Sub, head, quad)?;
+            if proven {
+                Ok(density)
+            } else {
+                guard_gq_support(Expr::bin(BinOp::Gt, x, Expr::real(0.0))?, density)
+            }
         }
         "student_t" => {
             let [nu, mu, sigma] = take(&name, args)?;
@@ -864,7 +872,11 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need, in_gq: 
         }
         "gamma" => {
             let [alpha, beta] = take(&name, args)?;
-            if !x_pos_ok(&x) || !alpha.is_valid_scale(need) || !beta.is_valid_scale(need) {
+            if !alpha.is_valid_scale(need) || !beta.is_valid_scale(need) {
+                return invalid_domain();
+            }
+            let proven = x.range().is_positive();
+            if !proven && !in_gq {
                 return invalid_domain();
             }
             let t1 = Expr::bin(BinOp::Mul, alpha.clone(), Expr::map1("log", beta.clone()))?;
@@ -874,16 +886,25 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need, in_gq: 
                 Expr::bin(BinOp::Sub, alpha, Expr::int(1))?,
                 Expr::map1("log", x.clone()),
             )?;
-            let t4 = Expr::bin(BinOp::Mul, beta, x)?;
-            Expr::bin(
+            let t4 = Expr::bin(BinOp::Mul, beta, x.clone())?;
+            let density = Expr::bin(
                 BinOp::Sub,
                 Expr::bin(BinOp::Add, Expr::bin(BinOp::Sub, t1, t2)?, t3)?,
                 t4,
-            )
+            )?;
+            if proven {
+                Ok(density)
+            } else {
+                guard_gq_support(Expr::bin(BinOp::Gt, x, Expr::real(0.0))?, density)
+            }
         }
         "inv_gamma" => {
             let [alpha, beta] = take(&name, args)?;
-            if !x_pos_ok(&x) || !alpha.is_valid_scale(need) || !beta.is_valid_scale(need) {
+            if !alpha.is_valid_scale(need) || !beta.is_valid_scale(need) {
+                return invalid_domain();
+            }
+            let proven = x.range().is_positive();
+            if !proven && !in_gq {
                 return invalid_domain();
             }
             let t1 = Expr::bin(BinOp::Mul, alpha.clone(), Expr::map1("log", beta.clone()))?;
@@ -893,16 +914,25 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need, in_gq: 
                 Expr::bin(BinOp::Add, alpha, Expr::int(1))?,
                 Expr::map1("log", x.clone()),
             )?;
-            let t4 = Expr::bin(BinOp::Div, beta, x)?;
-            Expr::bin(
+            let t4 = Expr::bin(BinOp::Div, beta, x.clone())?;
+            let density = Expr::bin(
                 BinOp::Sub,
                 Expr::bin(BinOp::Sub, Expr::bin(BinOp::Sub, t1, t2)?, t3)?,
                 t4,
-            )
+            )?;
+            if proven {
+                Ok(density)
+            } else {
+                guard_gq_support(Expr::bin(BinOp::Gt, x, Expr::real(0.0))?, density)
+            }
         }
         "scaled_inv_chi_square" => {
             let [nu, s] = take(&name, args)?;
-            if !x_pos_ok(&x) || !nu.is_valid_scale(need) || !s.is_valid_scale(need) {
+            if !nu.is_valid_scale(need) || !s.is_valid_scale(need) {
+                return invalid_domain();
+            }
+            let proven = x.range().is_positive();
+            if !proven && !in_gq {
                 return invalid_domain();
             }
             let half_nu = Expr::bin(BinOp::Mul, Expr::real(0.5), nu.clone())?;
@@ -925,9 +955,9 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need, in_gq: 
                     Expr::bin(BinOp::Mul, Expr::real(0.5), nu)?,
                     Expr::map1("square", s),
                 )?,
-                x,
+                x.clone(),
             )?;
-            Expr::bin(
+            let density = Expr::bin(
                 BinOp::Sub,
                 Expr::bin(
                     BinOp::Sub,
@@ -935,11 +965,21 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need, in_gq: 
                     t4,
                 )?,
                 t5,
-            )
+            )?;
+            if proven {
+                Ok(density)
+            } else {
+                guard_gq_support(Expr::bin(BinOp::Gt, x, Expr::real(0.0))?, density)
+            }
         }
         "beta" => {
             let [alpha, beta] = take(&name, args)?;
-            if !x_unit_ok(&x) || !alpha.is_valid_scale(need) || !beta.is_valid_scale(need) {
+            if !alpha.is_valid_scale(need) || !beta.is_valid_scale(need) {
+                return invalid_domain();
+            }
+            let proven = x.range().is_positive()
+                && crate::range::Range::closed(1.0, 1.0).is_above(x.range());
+            if !proven && !in_gq {
                 return invalid_domain();
             }
             let sum_ab = Expr::bin(BinOp::Add, alpha.clone(), beta.clone())?;
@@ -960,16 +1000,30 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need, in_gq: 
             let t2 = Expr::bin(
                 BinOp::Mul,
                 Expr::bin(BinOp::Sub, beta, Expr::int(1))?,
-                Expr::map1("log1p", Expr::neg(x)),
+                Expr::map1("log1p", Expr::neg(x.clone())),
             )?;
-            Expr::bin(BinOp::Add, Expr::bin(BinOp::Add, norm, t1)?, t2)
+            let density = Expr::bin(BinOp::Add, Expr::bin(BinOp::Add, norm, t1)?, t2)?;
+            if proven {
+                Ok(density)
+            } else {
+                let cond = Expr::bin(
+                    BinOp::And,
+                    Expr::bin(BinOp::Gt, x.clone(), Expr::real(0.0))?,
+                    Expr::bin(BinOp::Lt, x, Expr::real(1.0))?,
+                )?;
+                guard_gq_support(cond, density)
+            }
         }
         "weibull" => {
             let [alpha, sigma] = take(&name, args)?;
-            if !x_pos_ok(&x) || !alpha.is_valid_scale(need) || !sigma.is_valid_scale(need) {
+            if !alpha.is_valid_scale(need) || !sigma.is_valid_scale(need) {
                 return invalid_domain();
             }
-            let r = Expr::bin(BinOp::Div, x, sigma.clone())?;
+            let proven = x.range().is_positive();
+            if !proven && !in_gq {
+                return invalid_domain();
+            }
+            let r = Expr::bin(BinOp::Div, x.clone(), sigma.clone())?;
             let head = Expr::bin(
                 BinOp::Sub,
                 Expr::map1("log", alpha.clone()),
@@ -981,14 +1035,23 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need, in_gq: 
                 Expr::map1("log", r.clone()),
             )?;
             let tail = Expr::bin(BinOp::Pow, r, alpha)?;
-            Expr::bin(BinOp::Sub, Expr::bin(BinOp::Add, head, mid)?, tail)
+            let density = Expr::bin(BinOp::Sub, Expr::bin(BinOp::Add, head, mid)?, tail)?;
+            if proven {
+                Ok(density)
+            } else {
+                guard_gq_support(Expr::bin(BinOp::Gt, x, Expr::real(0.0))?, density)
+            }
         }
         "frechet" => {
             let [alpha, sigma] = take(&name, args)?;
-            if !x_pos_ok(&x) || !alpha.is_valid_scale(need) || !sigma.is_valid_scale(need) {
+            if !alpha.is_valid_scale(need) || !sigma.is_valid_scale(need) {
                 return invalid_domain();
             }
-            let r = Expr::bin(BinOp::Div, x, sigma.clone())?;
+            let proven = x.range().is_positive();
+            if !proven && !in_gq {
+                return invalid_domain();
+            }
+            let r = Expr::bin(BinOp::Div, x.clone(), sigma.clone())?;
             let head = Expr::bin(
                 BinOp::Sub,
                 Expr::map1("log", alpha.clone()),
@@ -1000,39 +1063,57 @@ pub(crate) fn lpdf(dist: &str, mut x: Expr, args: Vec<Expr>, need: Need, in_gq: 
                 Expr::map1("log", r.clone()),
             )?;
             let tail = Expr::bin(BinOp::Pow, r, Expr::neg(alpha))?;
-            Expr::bin(BinOp::Sub, Expr::bin(BinOp::Sub, head, mid)?, tail)
+            let density = Expr::bin(BinOp::Sub, Expr::bin(BinOp::Sub, head, mid)?, tail)?;
+            if proven {
+                Ok(density)
+            } else {
+                guard_gq_support(Expr::bin(BinOp::Gt, x, Expr::real(0.0))?, density)
+            }
         }
         "pareto" => {
             let [m, alpha] = take(&name, args)?;
-            if !x_pos_ok(&x) || !m.is_valid_scale(need) || !alpha.is_valid_scale(need) {
+            if !m.is_valid_scale(need) || !alpha.is_valid_scale(need) {
                 return invalid_domain();
             }
-            if !in_gq && !x.range().is_above(m.range()) {
+            let proven = x.range().is_positive() && x.range().is_above(m.range());
+            if !proven && !in_gq {
                 return invalid_domain();
             }
             let t1 = Expr::map1("log", alpha.clone());
-            let t2 = Expr::bin(BinOp::Mul, alpha.clone(), Expr::map1("log", m))?;
+            let t2 = Expr::bin(BinOp::Mul, alpha.clone(), Expr::map1("log", m.clone()))?;
             let t3 = Expr::bin(
                 BinOp::Mul,
                 Expr::bin(BinOp::Add, alpha, Expr::int(1))?,
-                Expr::map1("log", x),
+                Expr::map1("log", x.clone()),
             )?;
-            Expr::bin(BinOp::Sub, Expr::bin(BinOp::Add, t1, t2)?, t3)
+            let density = Expr::bin(BinOp::Sub, Expr::bin(BinOp::Add, t1, t2)?, t3)?;
+            if proven {
+                Ok(density)
+            } else {
+                guard_gq_support(Expr::bin(BinOp::Ge, x, m)?, density)
+            }
         }
         "uniform" => {
             let [a, b] = take(&name, args)?;
             let diff = Expr::bin(BinOp::Sub, b.clone(), a.clone())?;
-            if !in_gq
-                && (!diff.is_valid_scale(need)
-                    || x.range().lo < a.range().hi
-                    || x.range().hi > b.range().lo)
-            {
+            if !diff.is_valid_scale(need) {
                 return invalid_domain();
             }
-            if in_gq && !diff.is_valid_scale(need) {
+            let proven = x.range().lo >= a.range().hi && x.range().hi <= b.range().lo;
+            if !proven && !in_gq {
                 return invalid_domain();
             }
-            Ok(Expr::neg(Expr::map1("log", diff)))
+            let density = Expr::neg(Expr::map1("log", diff));
+            if proven {
+                Ok(density)
+            } else {
+                let cond = Expr::bin(
+                    BinOp::And,
+                    Expr::bin(BinOp::Ge, x.clone(), a)?,
+                    Expr::bin(BinOp::Le, x, b)?,
+                )?;
+                guard_gq_support(cond, density)
+            }
         }
         _ => refuse(
             format!("{name} inside an expression"),
@@ -1615,6 +1696,9 @@ pub(crate) fn lpmf(
                     "Stan requires integer trial counts `N` in `beta_binomial`",
                 ));
             }
+            let proven = x_range.is_nonnegative()
+                && n_arg.range().is_nonnegative()
+                && x_range.hi <= n_arg.range().lo;
             if !in_gq && (!x_range.is_nonnegative() || !n_arg.range().is_nonnegative()) {
                 return Err(invalid_domain(
                     "Stan rejects negative counts in `beta_binomial`; declare them with `<lower=0>`",
@@ -1625,6 +1709,7 @@ pub(crate) fn lpmf(
                     "Stan rejects non-positive `alpha` or `beta` in `beta_binomial`; declare them with `<lower=0>`",
                 ));
             }
+            let n_int = n_arg.clone();
             let mut n_real = n_arg;
             n_real.ty.scalar = Scalar::Real;
             let n_minus_k = Expr::bin(BinOp::Sub, n_real.clone(), x_real.clone())?;
@@ -1654,11 +1739,26 @@ pub(crate) fn lpmf(
                 )?,
                 lg_beta,
             )?;
-            if unnormalized {
+            let density = if unnormalized {
                 core
             } else {
                 let lc = binomial_lchoose(n_real, x_real, n_minus_k)?;
                 Expr::bin(BinOp::Add, lc, core)?
+            };
+            if !in_gq || proven {
+                density
+            } else if density.ty.is_scalar() {
+                let nonneg = Expr::bin(
+                    BinOp::And,
+                    Expr::bin(BinOp::Ge, n_int.clone(), Expr::int(0))?,
+                    Expr::bin(BinOp::Ge, x_int.clone(), Expr::int(0))?,
+                )?;
+                let in_bounds = Expr::bin(BinOp::And, nonneg, Expr::bin(BinOp::Le, x_int, n_int)?)?;
+                guard_gq_support(in_bounds, density)?
+            } else {
+                return Err(invalid_domain(
+                    "unproven vectorized `beta_binomial` bounds; write an explicit loop or declare `<lower=0>` bounds",
+                ));
             }
         }
         _ => {
@@ -2019,7 +2119,8 @@ fn multinomial_lpmf(
             "multinomial outcomes and probabilities must be 1D vectors of the same size",
         );
     }
-    if !in_gq && !x.range().is_nonnegative() {
+    let nonneg_proven = x.range().is_nonnegative();
+    if !nonneg_proven && !in_gq {
         return refuse(
             format!("{name} with possibly negative counts"),
             "Stan rejects negative multinomial counts; declare them with `<lower=0>`",
@@ -2046,22 +2147,31 @@ fn multinomial_lpmf(
     } else {
         // Guard `log(theta)` with `select(y == 0, 1.0, theta)` so zero-count categories
         // with `theta[k] == 0` evaluate `0 * log(1.0) = 0.0` without `0 * log(0)` NaNs!
-        let is_zero = Expr::bin(BinOp::Eq, x_int, Expr::int(0))?;
+        let is_zero = Expr::bin(BinOp::Eq, x_int.clone(), Expr::int(0))?;
         let safe_theta = Expr::map("select", vec![is_zero, Expr::real(1.0), param])?;
         Expr::map1("log", safe_theta)
     };
     let core = Expr::reduce("sum", Expr::bin(BinOp::Mul, x_real.clone(), log_probs)?);
-    if unnormalized {
-        return Ok(core);
+    let density = if unnormalized {
+        core
+    } else {
+        let total = Expr::reduce("sum", x_real.clone());
+        let lg_total = Expr::map1("lgamma", Expr::bin(BinOp::Add, total, Expr::int(1))?);
+        let lg_each = Expr::reduce(
+            "sum",
+            Expr::map1("lgamma", Expr::bin(BinOp::Add, x_real, Expr::int(1))?),
+        );
+        let norm = Expr::bin(BinOp::Sub, lg_total, lg_each)?;
+        Expr::bin(BinOp::Add, norm, core)?
+    };
+    if nonneg_proven {
+        Ok(density)
+    } else {
+        guard_gq_support(
+            Expr::bin(BinOp::Ge, Expr::reduce("min", x_int), Expr::int(0))?,
+            density,
+        )
     }
-    let total = Expr::reduce("sum", x_real.clone());
-    let lg_total = Expr::map1("lgamma", Expr::bin(BinOp::Add, total, Expr::int(1))?);
-    let lg_each = Expr::reduce(
-        "sum",
-        Expr::map1("lgamma", Expr::bin(BinOp::Add, x_real, Expr::int(1))?),
-    );
-    let norm = Expr::bin(BinOp::Sub, lg_total, lg_each)?;
-    Expr::bin(BinOp::Add, norm, core)
 }
 
 fn dirichlet_lpdf(name: &str, x: Expr, alpha: Expr, need: Need, in_gq: bool) -> Res<Expr> {
@@ -2071,7 +2181,8 @@ fn dirichlet_lpdf(name: &str, x: Expr, alpha: Expr, need: Need, in_gq: bool) -> 
             "dirichlet outcome and concentration must be 1D vectors of the same size",
         );
     }
-    if !in_gq && !is_valid_simplex(&x) {
+    let simplex_proven = is_valid_simplex(&x);
+    if !simplex_proven && !in_gq {
         return refuse(
             format!("{name} with an outcome that may not be a simplex"),
             "Stan requires a simplex outcome in `dirichlet_lpdf`; declare it as `simplex[K]`",
@@ -2093,10 +2204,24 @@ fn dirichlet_lpdf(name: &str, x: Expr, alpha: Expr, need: Need, in_gq: bool) -> 
         Expr::bin(
             BinOp::Mul,
             Expr::bin(BinOp::Sub, alpha, Expr::int(1))?,
-            Expr::map1("log", x),
+            Expr::map1("log", x.clone()),
         )?,
     );
-    Expr::bin(BinOp::Add, norm, core)
+    let density = Expr::bin(BinOp::Add, norm, core)?;
+    if simplex_proven {
+        Ok(density)
+    } else {
+        let pos = Expr::bin(BinOp::Gt, Expr::reduce("min", x.clone()), Expr::real(0.0))?;
+        let unit_sum = Expr::bin(
+            BinOp::Le,
+            Expr::map1(
+                "abs",
+                Expr::bin(BinOp::Sub, Expr::reduce("sum", x), Expr::real(1.0))?,
+            ),
+            Expr::real(1e-6),
+        )?;
+        guard_gq_support(Expr::bin(BinOp::And, pos, unit_sum)?, density)
+    }
 }
 
 fn dirichlet_multinomial_lpmf(
@@ -2113,7 +2238,8 @@ fn dirichlet_multinomial_lpmf(
             "dirichlet_multinomial counts and concentrations must be 1D vectors of the same size",
         );
     }
-    if !in_gq && !x.range().is_nonnegative() {
+    let nonneg_proven = x.range().is_nonnegative();
+    if !nonneg_proven && !in_gq {
         return refuse(
             format!("{name} with possibly negative counts"),
             "Stan rejects negative counts in `dirichlet_multinomial`; declare them with `<lower=0>`",
@@ -2125,6 +2251,7 @@ fn dirichlet_multinomial_lpmf(
             "Stan rejects non-positive `alpha` in `dirichlet_multinomial`; declare it with `<lower=0>`",
         );
     }
+    let x_int = x.clone();
     let mut x_real = x;
     x_real.ty.scalar = Scalar::Real;
     let total_n = Expr::reduce("sum", x_real.clone());
@@ -2146,16 +2273,35 @@ fn dirichlet_multinomial_lpmf(
         Expr::map1("lgamma", Expr::bin(BinOp::Add, total_n.clone(), total_a)?),
     )?;
     let core = Expr::bin(BinOp::Add, term_a, term_norm_a)?;
-    if unnormalized {
-        return Ok(core);
+    let density = if unnormalized {
+        core
+    } else {
+        let lg_n = Expr::map1("lgamma", Expr::bin(BinOp::Add, total_n, Expr::int(1))?);
+        let lg_each = Expr::reduce(
+            "sum",
+            Expr::map1("lgamma", Expr::bin(BinOp::Add, x_real, Expr::int(1))?),
+        );
+        let multinom_coeff = Expr::bin(BinOp::Sub, lg_n, lg_each)?;
+        Expr::bin(BinOp::Add, multinom_coeff, core)?
+    };
+    if nonneg_proven {
+        Ok(density)
+    } else {
+        guard_gq_support(
+            Expr::bin(BinOp::Ge, Expr::reduce("min", x_int), Expr::int(0))?,
+            density,
+        )
     }
-    let lg_n = Expr::map1("lgamma", Expr::bin(BinOp::Add, total_n, Expr::int(1))?);
-    let lg_each = Expr::reduce(
-        "sum",
-        Expr::map1("lgamma", Expr::bin(BinOp::Add, x_real, Expr::int(1))?),
-    );
-    let multinom_coeff = Expr::bin(BinOp::Sub, lg_n, lg_each)?;
-    Expr::bin(BinOp::Add, multinom_coeff, core)
+}
+
+/// Guards a `generated quantities` density expression with an exact runtime support predicate.
+///
+/// When `in_support` holds, `.num`'s short-circuiting `select` evaluates only `density`; when
+/// `in_support` is false, it takes `log_diff_exp(0.0, 0.0)` (`-inf` / `FaultKind::Infinity`)
+/// instead of silently emitting a bogus finite value outside the distribution's support.
+fn guard_gq_support(in_support: Expr, density: Expr) -> Res<Expr> {
+    let neg_inf = Expr::map("log_diff_exp", vec![Expr::real(0.0), Expr::real(0.0)])?;
+    Expr::map("select", vec![in_support, density, neg_inf])
 }
 
 fn variance(name: &str, x: Expr) -> Res<Expr> {

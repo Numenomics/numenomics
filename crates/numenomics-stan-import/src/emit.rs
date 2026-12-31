@@ -413,6 +413,8 @@ pub(crate) fn emit_num(
             slice_counter: 0,
             in_generated_quantities: false,
             rng_gq_vars: BTreeSet::new(),
+            rng_local_vars: BTreeSet::new(),
+            rng_local_consumed: BTreeSet::new(),
         },
         block: Block::TransformedData,
         loops: Vec::new(),
@@ -1077,13 +1079,24 @@ impl Emitter {
             .insert(var.to_owned(), Name::Value(Expr::plate(&plate)));
         let frame = self.new_frame(plate);
         self.loops.push(frame);
-        let result = self.statements(body);
+        let result = if self.block == Block::GeneratedQuantities {
+            for (idx, stmt) in body.iter().enumerate() {
+                if let Err(err) = self.statement(stmt, &body[idx + 1..]) {
+                    self.taint_written_vars(stmt, &err);
+                }
+            }
+            Ok(())
+        } else {
+            self.statements(body)
+        };
         self.loops.pop();
         let mut locals = BTreeSet::new();
         for_each_decl(body, &mut |d| {
             locals.insert(d.name.clone());
             self.scope.names.remove(&d.name);
             self.locals_meta.remove(&d.name);
+            self.scope.rng_local_vars.remove(&d.name);
+            self.scope.rng_local_consumed.remove(&d.name);
         });
         let (left, kept) = std::mem::take(&mut self.partial)
             .into_iter()
@@ -3475,11 +3488,13 @@ impl Emitter {
                 }
             }
         };
-        if self.block == Block::GeneratedQuantities
-            && self.gq_names.contains(stan_name)
-            && bound.has_rng()
-        {
-            self.scope.rng_gq_vars.insert(stan_name.to_owned());
+        if self.block == Block::GeneratedQuantities && bound.has_rng() {
+            if self.gq_names.contains(stan_name) {
+                self.scope.rng_gq_vars.insert(stan_name.to_owned());
+            } else {
+                self.scope.rng_local_vars.insert(stan_name.to_owned());
+                self.scope.rng_local_consumed.remove(stan_name);
+            }
         }
         self.scope
             .names
@@ -4843,6 +4858,23 @@ impl Emitter {
 
     // ---- Generated quantities ---------------------------------------------
 
+    /// Marks every variable written or mutated inside a rejected `generated quantities`
+    /// statement (such as a parameter-dependent `if` or `while`) as `Name::Refused`, so
+    /// an earlier initializer binding is never silently emitted as a stale constant.
+    fn taint_written_vars(&mut self, stmt: &StanStmt, err: &StanImportError) {
+        let mut mutated = BTreeSet::new();
+        collect_written_names(stmt, &mut mutated);
+        for var in mutated {
+            self.scope
+                .names
+                .insert(var.clone(), Name::Refused(err.clone()));
+            self.locals_meta.remove(&var);
+            self.scope.rng_gq_vars.remove(&var);
+            self.scope.rng_local_vars.remove(&var);
+            self.scope.rng_local_consumed.remove(&var);
+        }
+    }
+
     /// Generated quantities cannot change the posterior, so one without a
     /// `.num` form is omitted with a warning.
     fn generated_quantities(&mut self, stmts: &[StanStmt]) -> Vec<(String, Expr)> {
@@ -4851,6 +4883,7 @@ impl Emitter {
         let mut last_error = None;
         for (index, stmt) in stmts.iter().enumerate() {
             if let Err(err) = self.statement(stmt, &stmts[index + 1..]) {
+                self.taint_written_vars(stmt, &err);
                 last_error = Some(err);
             }
         }
@@ -6772,6 +6805,35 @@ fn for_each_decl<'a>(stmts: &'a [StanStmt], f: &mut dyn FnMut(&'a StanDecl)) {
             }
             _ => {}
         }
+    }
+}
+
+fn collect_written_names(stmt: &StanStmt, out: &mut BTreeSet<String>) {
+    match stmt {
+        StanStmt::Decl(d) => {
+            out.insert(d.name.clone());
+        }
+        StanStmt::Assign { target, .. } | StanStmt::IndexPlusEq { target, .. } => {
+            out.insert(target.clone());
+        }
+        StanStmt::VarPlusEq { name, .. } => {
+            out.insert(name.clone());
+        }
+        StanStmt::For { body, .. } | StanStmt::Unsupported { body, .. } => {
+            for s in body {
+                collect_written_names(s, out);
+            }
+        }
+        StanStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            for s in then_body.iter().chain(else_body) {
+                collect_written_names(s, out);
+            }
+        }
+        StanStmt::Sample { .. } | StanStmt::TargetPlusEq { .. } => {}
     }
 }
 

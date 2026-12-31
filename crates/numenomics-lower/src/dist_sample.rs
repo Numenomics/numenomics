@@ -332,7 +332,7 @@ pub(crate) fn sample_dist_checked(
                     v.is_finite() && v >= 0.0
                 })?,
             );
-            vec![sample_von_mises(mu, kappa, rng)]
+            vec![sample_von_mises(mu, kappa, rng)?]
         }
         DistFamily::Wiener => {
             let (alpha, tau, beta, delta) = (
@@ -512,10 +512,14 @@ pub(crate) fn sample_dist_checked(
             let mut acc = 0.0_f64;
             for &cut in &cuts {
                 acc += eta - cut;
+                if !acc.is_finite() {
+                    return Err(SampleError::Numerical(
+                        "`ordered_acat` cumulative logits overflowed".to_owned(),
+                    ));
+                }
                 unnorm.push(acc);
             }
-            let lse = log_sum_exp(&unnorm);
-            let probs: Vec<f64> = unnorm.iter().map(|u| (u - lse).exp()).collect();
+            let probs = softmax_checked(&unnorm, "ordered_acat")?;
             vec![sample_category(&probs, rng)]
         }
         DistFamily::Categorical => {
@@ -533,13 +537,7 @@ pub(crate) fn sample_dist_checked(
         }
         DistFamily::CategoricalLogit => {
             let logits = vector_arg(family, args, 0, site).map_err(SampleError::Invalid)?;
-            let total = log_sum_exp(&logits);
-            if logits.is_empty() || !total.is_finite() {
-                return Err(SampleError::Invalid(format!(
-                    "`categorical_logit` needs finite logits, got {logits:?}"
-                )));
-            }
-            let probs: Vec<f64> = logits.iter().map(|l| (l - total).exp()).collect();
+            let probs = softmax_checked(&logits, "categorical_logit")?;
             vec![sample_category(&probs, rng)]
         }
         DistFamily::Multinomial => {
@@ -564,12 +562,7 @@ pub(crate) fn sample_dist_checked(
         }
         DistFamily::MultinomialLogit => {
             let logits = vector_arg(family, args, 0, site).map_err(SampleError::Invalid)?;
-            let lse = log_sum_exp(&logits);
-            if logits.is_empty() || !lse.is_finite() {
-                return Err(SampleError::Invalid(format!(
-                    "`multinomial_logit` needs non-empty finite logits, got {logits:?}"
-                )));
-            }
+            let probs = softmax_checked(&logits, "multinomial_logit")?;
             let n = trials(1).map_err(|_| {
                 SampleError::Invalid(
                     "`multinomial_logit` requires a whole number of trials N >= 0 as second \
@@ -577,7 +570,6 @@ pub(crate) fn sample_dist_checked(
                         .to_owned(),
                 )
             })?;
-            let probs: Vec<f64> = logits.iter().map(|l| (l - lse).exp()).collect();
             sample_multinomial(&probs, n, rng)
         }
         DistFamily::DirichletMultinomial => {
@@ -955,6 +947,34 @@ fn sample_category(probs: &[f64], rng: &mut Substream) -> f64 {
     }
 }
 
+/// Max-shifted softmax normalization `exp(l_i - max_l) / sum_j exp(l_j - max_l)`.
+///
+/// Avoids floating-point loss of `log(k)` in `max_l + log(k)` when large shifted logits
+/// (e.g. `1e20`) would otherwise cause `l_i - log_sum_exp(l) == 0.0` across tied modes and
+/// yield unnormalized unit weights.
+fn softmax_checked(logits: &[f64], family_name: &str) -> Result<Vec<f64>, SampleError> {
+    if logits.is_empty() || logits.iter().any(|l| !l.is_finite()) {
+        return Err(SampleError::Invalid(format!(
+            "`{family_name}` needs non-empty finite logits, got {logits:?}"
+        )));
+    }
+    let max_logit = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let weights: Vec<f64> = logits.iter().map(|&l| (l - max_logit).exp()).collect();
+    let sum: f64 = weights.iter().sum();
+    if !sum.is_finite() || sum <= 0.0 || weights.iter().any(|w| !w.is_finite()) {
+        return Err(SampleError::Numerical(format!(
+            "`{family_name}` logit normalization produced non-finite weights"
+        )));
+    }
+    let probs: Vec<f64> = weights.into_iter().map(|w| w / sum).collect();
+    if probs.iter().any(|p| !p.is_finite() || *p < 0.0) {
+        return Err(SampleError::Numerical(format!(
+            "`{family_name}` produced non-finite probabilities"
+        )));
+    }
+    Ok(probs)
+}
+
 /// Samples a `dim x dim` lower-triangular Cholesky correlation factor from
 /// `LKJ_corr_chol(eta)` via the exact onion-method polar/Beta decomposition
 /// (Lewandowski, Kurowicka, and Joe 2009, Section 3.2).
@@ -1321,19 +1341,33 @@ fn sample_inv_gaussian(mu: f64, lambda: f64, rng: &mut Substream) -> f64 {
 }
 
 /// Exact Best & Fisher (1979) wrapped-Cauchy rejection sampler for `VonMises(mu, kappa)`
-/// returning values in `[mu - pi, mu + pi]`, with cancellation-free small/large `kappa` branches.
-fn sample_von_mises(mu: f64, kappa: f64, rng: &mut Substream) -> f64 {
+/// returning values in `[mu - pi, mu + pi]`, with cancellation-free small-`kappa`,
+/// overflow-safe large-`kappa` (`kappa > 1e8`), and bounded rejection loops.
+fn sample_von_mises(mu: f64, kappa: f64, rng: &mut Substream) -> Result<f64, SampleError> {
+    const MAX_VON_MISES_ITERS: usize = 100_000;
     if kappa == 0.0 {
-        return mu + (2.0 * rng.uniform_f64_half_open() - 1.0) * PI;
+        return Ok(mu + (2.0 * rng.uniform_f64_half_open() - 1.0) * PI);
     }
     if kappa < 1e-4 {
         // Exact uniform rejection (`acceptance rate > 99.98%`) avoids `r -> inf` as `kappa -> 0`.
-        loop {
+        for _ in 0..MAX_VON_MISES_ITERS {
             let delta = (2.0 * rng.uniform_f64_half_open() - 1.0) * PI;
             if rng.uniform_f64().ln() <= kappa * (delta.cos() - 1.0) {
-                return mu + delta;
+                return Ok(mu + delta);
             }
         }
+        return Err(SampleError::Numerical(
+            "`von_mises` small-kappa rejection sampler exceeded maximum iterations".to_owned(),
+        ));
+    }
+    if kappa > 1e8 {
+        // Overflow-safe high-concentration asymptotic normal branch (`TV distance < 1/(4*kappa) < 2.5e-9`):
+        // avoids `2.0 * kappa` overflow for huge finite `kappa` up to `f64::MAX`.
+        let mut delta = rng.normal_f64() / kappa.sqrt();
+        if delta.abs() > PI {
+            delta = (delta + PI).rem_euclid(2.0 * PI) - PI;
+        }
+        return Ok(mu + delta);
     }
     let hyp = (2.0 * kappa).hypot(1.0);
     let tau = 1.0 + hyp;
@@ -1346,7 +1380,12 @@ fn sample_von_mises(mu: f64, kappa: f64, rng: &mut Substream) -> f64 {
     let r_minus_1 = (one_minus_rho * one_minus_rho) / (2.0 * rho);
     let r = 1.0 + r_minus_1;
     let r_sq_minus_1 = r_minus_1 * (r + 1.0);
-    loop {
+    if !r.is_finite() || !r_sq_minus_1.is_finite() {
+        return Err(SampleError::Numerical(format!(
+            "`von_mises` envelope parameters overflowed for kappa={kappa}"
+        )));
+    }
+    for _ in 0..MAX_VON_MISES_ITERS {
         let u1 = rng.uniform_f64();
         let z = (PI * u1).cos();
         let r_plus_z = r + z;
@@ -1360,9 +1399,12 @@ fn sample_von_mises(mu: f64, kappa: f64, rng: &mut Substream) -> f64 {
             } else {
                 theta
             };
-            return mu + delta;
+            return Ok(mu + delta);
         }
     }
+    Err(SampleError::Numerical(
+        "`von_mises` rejection sampler exceeded maximum iterations".to_owned(),
+    ))
 }
 
 /// Exact sampler for `Z ~ Normal(0, 1) | Z >= a` (`a >= 0`) via Robert (1995) optimal
@@ -1467,6 +1509,7 @@ fn wiener_f0_log(t_star: f64, w: f64) -> Option<f64> {
 /// Gaussian envelope and on `(t_c, +inf)` by the exact spectral exponential bound
 /// `M(t_c) * pi * sin(pi * w) * exp(-0.5 * (pi^2 + mu^2) * t)` where
 /// `M(0.25) = 1 + sum_{k >= 2} k^2 exp(-0.5 (k^2 - 1) pi^2 * 0.25) < 1.10`.
+#[allow(clippy::too_many_lines)]
 fn sample_wiener(
     alpha: f64,
     tau: f64,
@@ -1476,13 +1519,31 @@ fn sample_wiener(
 ) -> Result<f64, SampleError> {
     const T_C: f64 = 0.25;
     const M_TC: f64 = 1.10;
-    const MAX_WIENER_ITERS: usize = 1_000_000;
+    const MAX_WIENER_ITERS: usize = 100_000;
+    const MAX_IG_TRUNC_ITERS: usize = 1_024;
+    const MAX_DENSITY_FAILS: usize = 1_024;
 
     let w = 1.0 - beta;
+    if !(beta > 0.0 && beta < 1.0 && w > 0.0 && w < 1.0) {
+        return Err(SampleError::Invalid(format!(
+            "`wiener` relative starting point beta={beta} is not representably inside open (0, 1) (1 - beta = {w})"
+        )));
+    }
+    let alpha_sq = alpha * alpha;
     let mu = (delta * alpha).abs();
+    if !alpha_sq.is_finite() || alpha_sq <= 0.0 || !mu.is_finite() {
+        return Err(SampleError::Invalid(format!(
+            "`wiener` parameters (alpha={alpha}, delta={delta}) overflowed or underflowed"
+        )));
+    }
     let sqrt_tc = T_C.sqrt();
     let lambda1 = f64::midpoint(PI * PI, mu * mu);
     let sin_pi_w = (PI * w.min(beta)).sin();
+    if !lambda1.is_finite() || !sin_pi_w.is_finite() || sin_pi_w <= 0.0 {
+        return Err(SampleError::Invalid(format!(
+            "`wiener` parameters (alpha={alpha}, beta={beta}, delta={delta}) yield degenerate upper-boundary mass"
+        )));
+    }
     let log_tail_pref = (M_TC * PI * sin_pi_w).ln();
     let log_mass_large = log_tail_pref - lambda1.ln() - lambda1 * T_C;
 
@@ -1495,21 +1556,42 @@ fn sample_wiener(
         let z = w / (2.0 * T_C).sqrt();
         -z * z + erfcx_fn(z).ln()
     };
+    if !log_mass_small.is_finite() && !log_mass_large.is_finite() {
+        return Err(SampleError::Invalid(format!(
+            "`wiener` envelope mass underflowed for (alpha={alpha}, beta={beta}, delta={delta})"
+        )));
+    }
     let p1 = sigmoid(log_mass_small - log_mass_large);
 
+    let mut density_fails = 0usize;
     for _ in 0..MAX_WIENER_ITERS {
         let (t, log_accept) = if rng.uniform_f64_half_open() < p1 {
             let t = if use_ig_small {
-                let mut draw = sample_inv_gaussian(w / mu, w * w, rng);
-                while draw > T_C {
-                    draw = sample_inv_gaussian(w / mu, w * w, rng);
+                let mut found = None;
+                for _ in 0..MAX_IG_TRUNC_ITERS {
+                    let draw = sample_inv_gaussian(w / mu, w * w, rng);
+                    if draw.is_finite() && draw > 0.0 && draw <= T_C {
+                        found = Some(draw);
+                        break;
+                    }
                 }
+                let Some(draw) = found else {
+                    return Err(SampleError::Invalid(format!(
+                        "`wiener` truncated inverse-Gaussian proposal exceeded {MAX_IG_TRUNC_ITERS} iterations"
+                    )));
+                };
                 draw
             } else {
                 let z = sample_trunc_half_normal(w / sqrt_tc, rng);
                 (w * w) / (z * z)
             };
             let Some(log_density) = wiener_f0_log(t, w) else {
+                density_fails += 1;
+                if density_fails >= MAX_DENSITY_FAILS {
+                    return Err(SampleError::Invalid(format!(
+                        "`wiener` density evaluation underflowed repeatedly for (alpha={alpha}, beta={beta}, delta={delta})"
+                    )));
+                }
                 continue;
             };
             let log_env = w.ln() - HALF_LN_2PI - 1.5 * t.ln() - (w * w) / (2.0 * t);
@@ -1522,13 +1604,19 @@ fn sample_wiener(
         } else {
             let t = T_C - rng.uniform_f64().ln() / lambda1;
             let Some(log_density) = wiener_f0_log(t, w) else {
+                density_fails += 1;
+                if density_fails >= MAX_DENSITY_FAILS {
+                    return Err(SampleError::Invalid(format!(
+                        "`wiener` density evaluation underflowed repeatedly for (alpha={alpha}, beta={beta}, delta={delta})"
+                    )));
+                }
                 continue;
             };
             let log_env = log_tail_pref - 0.5 * PI * PI * t;
             (t, log_density - log_env)
         };
-        if rng.uniform_f64().ln() <= log_accept {
-            let y = tau + alpha * alpha * t;
+        if log_accept.is_finite() && rng.uniform_f64().ln() <= log_accept {
+            let y = tau + alpha_sq * t;
             if y.is_finite() && y > tau {
                 return Ok(y);
             }
@@ -1537,9 +1625,9 @@ fn sample_wiener(
             )));
         }
     }
-    Err(SampleError::Numerical(
-        "`wiener` rejection sampler exceeded maximum iterations".to_owned(),
-    ))
+    Err(SampleError::Invalid(format!(
+        "`wiener` rejection sampler exceeded {MAX_WIENER_ITERS} iterations for (alpha={alpha}, beta={beta}, delta={delta})"
+    )))
 }
 
 #[cfg(test)]
@@ -2949,5 +3037,198 @@ mod tests {
             };
             assert_ks_cdf(&draws, num_cdf, 0.016, &format!("wiener_case_{idx}"));
         }
+    }
+
+    /// Astra R1 P1 #5: `von_mises` at huge `kappa` (`1e308`, `1e12`) must never overflow
+    /// `2.0 * kappa` or hang, and must match the high-concentration asymptotic normal limit.
+    #[test]
+    fn astra_r1_p1_von_mises_huge_kappa_no_overflow_and_accurate() {
+        const N: usize = 20_000;
+        let mut rng = Substream::new(501, PhaseDomain::Production, 0, 0);
+        let args_huge = [
+            Tensor::scalar(Scalar::Real(0.5)),
+            Tensor::scalar(Scalar::Real(1e308)),
+        ];
+        for _ in 0..100 {
+            let x = sample_dist(
+                DistFamily::VonMises,
+                &args_huge,
+                None,
+                &mut rng,
+                SourceSpan::SYNTHETIC,
+            )
+            .expect("von_mises(0.5, 1e308) must succeed")[0];
+            assert!(
+                x.is_finite() && (x - 0.5).abs() <= PI,
+                "von_mises(0.5, 1e308) drew {x}"
+            );
+        }
+
+        let mu = -1.2_f64;
+        let kappa = 1e12_f64;
+        let args_1e12 = [
+            Tensor::scalar(Scalar::Real(mu)),
+            Tensor::scalar(Scalar::Real(kappa)),
+        ];
+        let mut rng = Substream::new(502, PhaseDomain::Production, 0, 0);
+        let draws: Vec<f64> = (0..N)
+            .map(|_| {
+                let x = sample_dist(
+                    DistFamily::VonMises,
+                    &args_1e12,
+                    None,
+                    &mut rng,
+                    SourceSpan::SYNTHETIC,
+                )
+                .expect("von_mises(-1.2, 1e12)")[0];
+                assert!(x.is_finite() && (x - mu).abs() <= PI);
+                x
+            })
+            .collect();
+        assert_mean_var(&draws, mu, 1.0 / kappa, 0.06, "von_mises_1e12");
+    }
+
+    /// Astra R1 P2 #6: `wiener` with unrepresentably tiny `beta` (`1e-20`, where `1 - beta == 1`)
+    /// or `1 - 1e-20` must fail fast with `SampleError::Invalid` instead of burning 1M x 128 iterations.
+    #[test]
+    fn astra_r1_p2_wiener_tiny_beta_fails_fast() {
+        let mut rng = Substream::new(601, PhaseDomain::Production, 0, 0);
+        for bad_beta in [1e-20_f64, 1.0 - 1e-20, 0.0, 1.0] {
+            let args = [
+                Tensor::scalar(Scalar::Real(1.0)),
+                Tensor::scalar(Scalar::Real(0.1)),
+                Tensor::scalar(Scalar::Real(bad_beta)),
+                Tensor::scalar(Scalar::Real(0.5)),
+            ];
+            let err = sample_dist_with_redraw(
+                DistFamily::Wiener,
+                &args,
+                None,
+                &mut rng,
+                SourceSpan::SYNTHETIC,
+            )
+            .expect_err("degenerate wiener beta must fail fast");
+            assert!(
+                matches!(err, SampleError::Invalid(_)),
+                "beta={bad_beta}: expected immediate SampleError::Invalid, got {err:?}"
+            );
+        }
+    }
+
+    /// Astra R1 P2 #8: `ordered_acat`, `categorical_logit`, and `multinomial_logit` must use
+    /// max-shifted softmax normalization so huge shifted logits (`~1e20`, `+-1e15`) never lose
+    /// `log(k)` in `max + log(k)` and bias category probabilities.
+    #[test]
+    #[cfg_attr(miri, ignore = "too many draws")]
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    fn astra_r1_p2_large_shifted_logits_are_unbiased() {
+        const N: usize = 20_000;
+        let s = |v: f64| Tensor::scalar(Scalar::Real(v));
+        let vec_t = |xs: &[f64]| Tensor::from_f64(vec![DimId(0)], vec![xs.len()], xs);
+
+        // `ordered_acat(1e20, [0.0, 1e20])` => `unnorm = [0.0, 1e20, 1e20]` => exact [0, 0.5, 0.5].
+        let mut rng = Substream::new(801, PhaseDomain::Production, 0, 0);
+        let acat_args = [s(1e20), vec_t(&[0.0, 1e20])];
+        let mut counts = [0_usize; 3];
+        for _ in 0..N {
+            let k = sample_dist(
+                DistFamily::OrderedAcat,
+                &acat_args,
+                None,
+                &mut rng,
+                SourceSpan::SYNTHETIC,
+            )
+            .expect("ordered_acat 1e20")[0] as usize;
+            counts[k] += 1;
+        }
+        assert_eq!(counts[0], 0);
+        let p1 = counts[1] as f64 / N as f64;
+        let p2 = counts[2] as f64 / N as f64;
+        assert!(
+            (p1 - 0.5).abs() < 0.02 && (p2 - 0.5).abs() < 0.02,
+            "ordered_acat(1e20, [0, 1e20]) biased: p1={p1}, p2={p2}"
+        );
+
+        // `ordered_acat(1e15, [1e15, 1e15])` => `unnorm = [0, 0, 0]` => exact [1/3, 1/3, 1/3].
+        let mut rng = Substream::new(802, PhaseDomain::Production, 0, 0);
+        let acat_tie = [s(1e15), vec_t(&[1e15, 1e15])];
+        let mut tie_counts = [0_usize; 3];
+        for _ in 0..N {
+            let k = sample_dist(
+                DistFamily::OrderedAcat,
+                &acat_tie,
+                None,
+                &mut rng,
+                SourceSpan::SYNTHETIC,
+            )
+            .expect("ordered_acat tie")[0] as usize;
+            tie_counts[k] += 1;
+        }
+        for (idx, &c) in tie_counts.iter().enumerate() {
+            let p = c as f64 / N as f64;
+            assert!(
+                (p - 1.0 / 3.0).abs() < 0.02,
+                "ordered_acat(1e15, [1e15, 1e15]) cat {idx}: p={p}"
+            );
+        }
+
+        // `categorical_logit([1e20, 1e20])` => exact [0.5, 0.5].
+        let mut rng = Substream::new(803, PhaseDomain::Production, 0, 0);
+        let cat_args = [vec_t(&[1e20, 1e20])];
+        let mut c0 = 0_usize;
+        for _ in 0..N {
+            let k = sample_dist(
+                DistFamily::CategoricalLogit,
+                &cat_args,
+                None,
+                &mut rng,
+                SourceSpan::SYNTHETIC,
+            )
+            .expect("categorical_logit 1e20")[0] as usize;
+            if k == 0 {
+                c0 += 1;
+            }
+        }
+        let p0 = c0 as f64 / N as f64;
+        assert!(
+            (p0 - 0.5).abs() < 0.02,
+            "categorical_logit([1e20, 1e20]) biased: p0={p0}"
+        );
+
+        // `multinomial_logit([1e20, 1e20], 20)` => exact mean [10, 10].
+        let mut rng = Substream::new(804, PhaseDomain::Production, 0, 0);
+        let ml_args = [vec_t(&[1e20, 1e20]), s(20.0)];
+        let m0: Vec<f64> = (0..N)
+            .map(|_| {
+                sample_dist(
+                    DistFamily::MultinomialLogit,
+                    &ml_args,
+                    None,
+                    &mut rng,
+                    SourceSpan::SYNTHETIC,
+                )
+                .expect("multinomial_logit 1e20")[0]
+            })
+            .collect();
+        assert_mean_var(&m0, 10.0, 5.0, 0.06, "multinomial_logit_1e20");
+
+        // Overflowed cumulative logits in `ordered_acat` fail cleanly.
+        let mut rng = Substream::new(805, PhaseDomain::Production, 0, 0);
+        let bad_acat = [s(1e308), vec_t(&[-1e308, -1e308])];
+        assert!(
+            sample_dist(
+                DistFamily::OrderedAcat,
+                &bad_acat,
+                None,
+                &mut rng,
+                SourceSpan::SYNTHETIC,
+            )
+            .is_err(),
+            "overflowing ordered_acat cumulative logits must return error"
+        );
     }
 }

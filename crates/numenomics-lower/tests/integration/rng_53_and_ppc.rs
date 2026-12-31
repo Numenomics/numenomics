@@ -2,7 +2,7 @@
 //! and improper `flat()` fail-closed verification across the newly completed `53/53`
 //! `DistFamily` generative samplers.
 
-#![allow(clippy::too_many_lines)]
+#![allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 
 use numenomics_lower::{
     NumFit, PredictData, PredictKind, PriorPredictive, SampleConfig, attach_emits,
@@ -232,4 +232,86 @@ model flat_prior[N](y: real[N]) {
         err.contains("improper `flat()`"),
         "expected improper flat() error, got: {err}"
     );
+}
+
+/// Astra R1 P1 #1 + P2 #7:
+/// - `y_rep[n] = mu[n] + normal_rng(0, 1)` lowered via `scan_all` produces independent draws
+///   across `n = 0..N-1` (not constant `y_rep[n] - mu[n]`).
+/// - `lkj_corr_chol_rng(3, 2.0)` and `lkj_corr_chol_rng(K, 2.0)` populate proper 2D `[K, K]`
+///   dimension identifiers so downstream tensor ops (`L[0, 0]`, `sum(L)`, `L @ x`,
+///   `L @ transpose(L)`) compile and evaluate cleanly.
+#[test]
+fn astra_r1_scan_rng_independence_and_lkj_downstream_tensor_ops() {
+    let src = r"
+model lkj_and_scan_rng[seq N, K](x: real[K], y: real[N]) {
+    mu ~ normal(0.0, 2.0)
+    eta: positive ~ gamma(3.0, 1.0)
+    plate i in N {
+        observe y[i] ~ normal(mu, 1.0)
+    }
+    emit y_rep = scan_all n in N init 0.0 with |s_n| { (mu + y[n] * 0.1) + normal_rng(0.0, 1.0) }
+    emit l_00 = lkj_corr_chol_rng(3, eta)[0, 0]
+    emit l_sum = sum(lkj_corr_chol_rng(3, eta))
+    emit l_x = lkj_corr_chol_rng(K, eta) @ x
+    emit l_corr = lkj_corr_chol_rng(3, eta) @ transpose(lkj_corr_chol_rng(3, eta))
+}
+";
+    let reg = ModuleRegistry::new();
+    let model = compile_source(src, &reg, Some("lkj_and_scan_rng")).expect("compile model");
+    let data = BoundData::new()
+        .with_dim("N", 8)
+        .with_dim("K", 3)
+        .with_reals("x", vec![1.0, -0.5, 2.0])
+        .with_reals("y", vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]);
+    let plan = compile_plan(&model, CompileOptions::default()).expect("compile plan");
+    let post = ReducedPosterior::bind(plan, &data).expect("bind");
+    let cfg = SampleConfig {
+        n_chains: 1,
+        n_warmup: 20,
+        n_draws: 16,
+        seed: 707,
+    };
+    let mut output = sample_posterior(&post, &cfg, "lkj_and_scan_rng").expect("sample");
+    let warnings = attach_emits(&model, &data, &cfg, &mut output).expect("attach_emits");
+    assert!(
+        warnings.is_empty(),
+        "unexpected emit warnings: {warnings:?}"
+    );
+
+    for draw in &output.reconstructed_draws {
+        let mu = draw.values["mu"][0];
+        let y_rep = &draw.values["y_rep"];
+        assert_eq!(y_rep.len(), 8);
+        let residuals: Vec<f64> = y_rep
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v - (mu + (i as f64 + 1.0) * 0.01))
+            .collect();
+        let spread = residuals.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+            - residuals.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(
+            spread > 1e-6,
+            "y_rep residuals must vary independently across n, got {residuals:?}"
+        );
+
+        let l00 = &draw.values["l_00"];
+        assert_eq!(l00.len(), 1);
+        assert!(
+            (l00[0] - 1.0).abs() < 1e-12,
+            "L[0, 0] of Cholesky correlation factor must be 1.0, got {}",
+            l00[0]
+        );
+
+        let l_sum = &draw.values["l_sum"];
+        assert_eq!(l_sum.len(), 1);
+        assert!(l_sum[0].is_finite());
+
+        let l_x = &draw.values["l_x"];
+        assert_eq!(l_x.len(), 3);
+        assert!(l_x.iter().all(|v| v.is_finite()));
+
+        let l_corr = &draw.values["l_corr"];
+        assert_eq!(l_corr.len(), 9);
+        assert!(l_corr.iter().all(|v| v.is_finite()));
+    }
 }
