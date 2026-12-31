@@ -118,8 +118,12 @@ pub(crate) fn build_native_model_graph(
         || !plan.mv_eliminations.is_empty()
         || !plan.nc_mv_eliminations.is_empty()
         || !plan.dense_gp_eliminations.is_empty()
+        || !plan.kronecker_gp_eliminations.is_empty()
         || !plan.dynamic_block_eliminations.is_empty()
         || !plan.conjugate_eliminations.is_empty()
+        || !plan.thin_qr_rewrites.is_empty()
+        || !plan.helmert_collapses.is_empty()
+        || !plan.partial_centerings.is_empty()
     {
         return None;
     }
@@ -6583,10 +6587,20 @@ fn unconstrained_len_for_var(
             }
             Ok(c_len)
         }
-        Some(BijectorKind::Simplex { dim } | BijectorKind::ZeroSum { dim }) => {
+        Some(BijectorKind::Simplex { dim }) => {
             let k = dim_sizes[dim];
             if k == 0 || c_len == 0 || !c_len.is_multiple_of(k) || v.ty.dims.last() != Some(dim) {
                 return Err(format!("{bij:?} `{}` invalid len", v.name));
+            }
+            Ok((c_len / k) * k.saturating_sub(1))
+        }
+        Some(BijectorKind::ZeroSum { dim }) => {
+            let k = dim_sizes[dim];
+            if k == 0 && c_len == 0 && v.ty.dims.last() == Some(dim) {
+                return Ok(0);
+            }
+            if k == 0 || c_len == 0 || !c_len.is_multiple_of(k) || v.ty.dims.last() != Some(dim) {
+                return Err(format!("ZeroSum `{}` invalid len", v.name));
             }
             Ok((c_len / k) * k.saturating_sub(1))
         }

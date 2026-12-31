@@ -322,6 +322,11 @@ pub(super) fn certified_marginal_kernels(
         .chain(plan.nc_mv_eliminations.iter().map(|e| &e.certificate))
         .chain(plan.dense_gp_eliminations.iter().map(|e| &e.certificate))
         .chain(
+            plan.kronecker_gp_eliminations
+                .iter()
+                .map(|e| &e.certificate),
+        )
+        .chain(
             plan.dynamic_block_eliminations
                 .iter()
                 .map(|e| &e.certificate),
@@ -352,6 +357,10 @@ pub(super) fn certified_marginal_kernels(
                 w.marginal_factor_id,
                 numenomics_cert::KERNEL_DENSE_GP_MARGINAL,
             )),
+            CertWitness::KroneckerGp(w) => Some((
+                w.marginal_factor_id,
+                numenomics_cert::KERNEL_KRONECKER_GP_MARGINAL,
+            )),
             CertWitness::DynamicBlock(w) => Some((
                 w.marginal_factor_id,
                 numenomics_cert::KERNEL_DYNAMIC_BLOCK_MARGINAL,
@@ -362,7 +371,11 @@ pub(super) fn certified_marginal_kernels(
             CertWitness::HmmMarginal(w) => {
                 Some((w.marginal_factor, numenomics_cert::RULE_HMM_MARGINAL))
             }
-            CertWitness::NonCenter(_) | CertWitness::FpStabilize(_) => None,
+            CertWitness::NonCenter(_)
+            | CertWitness::FpStabilize(_)
+            | CertWitness::ThinQr(_)
+            | CertWitness::HelmertCollapse(_)
+            | CertWitness::PartialCenter(_) => None,
         };
         if let Some((fid, kernel)) = entry
             && out.insert(fid, kernel).is_some()
