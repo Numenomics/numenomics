@@ -872,6 +872,104 @@ pub(crate) fn lower_post_constrained(
 ///
 /// # Errors
 /// Returns an error string if dimensions/data are missing or lowering fails.
+fn collect_modifier_exprs(m: &DistModifier, out: &mut Vec<ExprId>) {
+    match m {
+        DistModifier::Trunc(b) | DistModifier::Cens(b) => {
+            if let Some(lo) = b.lo {
+                out.push(lo);
+            }
+            if let Some(hi) = b.hi {
+                out.push(hi);
+            }
+        }
+        DistModifier::Mi { is_missing } => out.push(*is_missing),
+        DistModifier::Weight(w) => out.push(*w),
+        DistModifier::Chain(items) => {
+            for item in items {
+                collect_modifier_exprs(item, out);
+            }
+        }
+    }
+}
+
+/// Collects all deterministic variable IDs in `density` that are transitively reachable from
+/// active (unclaimed) factors or state-variable support bounds.
+///
+/// Reconstruction-only deterministic variables (such as `z = thin_qr.r_ast_inv(A) @ theta` when
+/// no factor reads `z` directly) are omitted so leading affine peeling can safely skip them.
+pub(crate) fn collect_live_det_vars(
+    density: &Density<numenomics_model::Constrained>,
+    model: &Model,
+    claimed_factors: &BTreeSet<FactorId>,
+) -> BTreeSet<VarId> {
+    let det_by_id: BTreeMap<VarId, ExprId> = density
+        .deterministic_vars
+        .iter()
+        .filter_map(|dv| dv.init.map(|init| (dv.id, init)))
+        .collect();
+    let mut stack = Vec::new();
+    for sv in &density.state_vars {
+        for b in sv.ty.support.bound_exprs() {
+            collect_direct_vars_in_expr(density, model, b, &mut stack);
+        }
+    }
+    let mut mod_exprs = Vec::new();
+    for f in &density.factors {
+        if claimed_factors.contains(&f.id) {
+            continue;
+        }
+        match &f.kind {
+            FactorKind::Dist { value, args, .. } => {
+                collect_direct_vars_in_expr(density, model, *value, &mut stack);
+                for &a in args {
+                    collect_direct_vars_in_expr(density, model, a, &mut stack);
+                }
+            }
+            FactorKind::Potential { expr, .. } => {
+                collect_direct_vars_in_expr(density, model, *expr, &mut stack);
+            }
+            FactorKind::LogQuad {
+                block,
+                precision,
+                linear,
+                constant,
+            } => {
+                stack.extend(block.iter().copied());
+                let mut exprs = Vec::new();
+                precision.collect_exprs(&mut exprs);
+                for e in exprs {
+                    collect_direct_vars_in_expr(density, model, e, &mut stack);
+                }
+                collect_direct_vars_in_expr(density, model, *linear, &mut stack);
+                collect_direct_vars_in_expr(density, model, *constant, &mut stack);
+            }
+            FactorKind::Table {
+                finite_vars,
+                logits,
+            } => {
+                stack.extend(finite_vars.iter().copied());
+                collect_direct_vars_in_expr(density, model, *logits, &mut stack);
+            }
+        }
+        if let Some(m) = &f.modifier {
+            mod_exprs.clear();
+            collect_modifier_exprs(m, &mut mod_exprs);
+            for &e in &mod_exprs {
+                collect_direct_vars_in_expr(density, model, e, &mut stack);
+            }
+        }
+    }
+    let mut live = BTreeSet::new();
+    while let Some(vid) = stack.pop() {
+        if let Some(&init) = det_by_id.get(&vid)
+            && live.insert(vid)
+        {
+            collect_direct_vars_in_expr(density, model, init, &mut stack);
+        }
+    }
+    live
+}
+
 pub(crate) fn lower_post_constrained_peeled(
     plan: &CompiledPlan,
     data: &BoundData,
@@ -892,6 +990,7 @@ pub(crate) fn lower_post_constrained_peeled(
         .iter()
         .map(|nc| (nc.centered_var, nc))
         .collect();
+    let live_dets = collect_live_det_vars(density, &plan.model, claimed_factors);
     let det_topo_order = topo_sort_deterministic_vars(density, &plan.model, &nc_by_centered)?;
     let empty_pc = BTreeMap::new();
     let empty_qr = BTreeMap::new();
@@ -902,6 +1001,9 @@ pub(crate) fn lower_post_constrained_peeled(
             let slots: Vec<Expr> = (0..dim).map(Expr::slot).collect();
             ctx.vars
                 .insert(dv.id, SymTensor::from_vec(dv.ty.dims.clone(), shape, slots));
+            continue;
+        }
+        if !live_dets.contains(&dv.id) {
             continue;
         }
         let _ = ctx.lower_det_var(dv, &nc_by_centered, &empty_pc, &empty_qr)?;

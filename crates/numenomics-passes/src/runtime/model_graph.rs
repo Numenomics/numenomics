@@ -28,15 +28,19 @@ use numenomics_ir::{
 use numenomics_model::{
     Atom, BijectorKind, Density, DensityKernel, DimId, DistFamily, DistModifier, Dtype, ExprId,
     ExprKind, Factor, FactorId, FactorKind, FactorRole, GpKernel, LinOp, Literal,
-    MATRIX_INVERSE_KERNEL, MapOp, Model, QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp,
-    SCATTER_KERNEL, ScanOutput, Support, VEC_LIKE_KERNEL, VarDecl, VarId, expr_uses_plate_index,
-    project_broadcast_flat_index,
+    MATRIX_INVERSE_KERNEL, MapOp, Model, PARTIAL_CENTER_FWD_KERNEL, PARTIAL_CENTER_PRIOR_KERNEL,
+    QR_THIN_Q_KERNEL, QR_THIN_R_KERNEL, ReduceOp, SCATTER_KERNEL, ScanOutput, Support,
+    THIN_QR_LOG_ABS_DET_INV_KERNEL, THIN_QR_Q_AST_KERNEL, THIN_QR_R_AST_INV_KERNEL,
+    VEC_LIKE_KERNEL, VarDecl, VarId, expr_uses_plate_index, project_broadcast_flat_index,
 };
 
-use crate::lower_density::{lower_post_constrained, lower_post_constrained_peeled};
+use crate::lower_density::{
+    collect_live_det_vars, lower_post_constrained, lower_post_constrained_peeled,
+};
 use crate::plan::{CompiledPlan, CoordinateSpace, resolve_dim_len_checked};
 use crate::runtime::BoundData;
 use crate::runtime::bijectors::{UNIT_VECTOR_MIN_NORM_SQ, chol_cov_packed_len, decode_flat_coords};
+use crate::thin_qr::{ThinQrConfig, ThinQrDesignReport, stan_scaled_thin_qr};
 
 /// Element of a symbolic tensor lowered for `FactorGraph` construction.
 #[derive(Clone, Debug)]
@@ -100,6 +104,19 @@ impl FgTensor {
     }
 }
 
+fn fg_bcast_elem(t: &FgTensor, idx: usize) -> Result<&FgVal, String> {
+    if t.data.len() == 1 {
+        Ok(&t.data[0])
+    } else if idx < t.data.len() {
+        Ok(&t.data[idx])
+    } else {
+        Err(format!(
+            "broadcast index {idx} out of bounds for tensor len {}",
+            t.data.len()
+        ))
+    }
+}
+
 /// Build a PPL-agnostic [`ModelGraph`] for `plan` bound to `data`, returning `None` if
 /// `plan` is not in unconstrained coordinates, has Pass 3/4 runtime eliminations, or fails
 /// structural lifting.
@@ -121,9 +138,7 @@ pub(crate) fn build_native_model_graph(
         || !plan.kronecker_gp_eliminations.is_empty()
         || !plan.dynamic_block_eliminations.is_empty()
         || !plan.conjugate_eliminations.is_empty()
-        || !plan.thin_qr_rewrites.is_empty()
         || !plan.helmert_collapses.is_empty()
-        || !plan.partial_centerings.is_empty()
     {
         return None;
     }
@@ -154,7 +169,7 @@ pub(crate) fn build_native_model_graph(
     {
         None
     } else {
-        detect_leading_affine_peel(density, &dim_sizes, &data_vars, &bijector_map)
+        detect_leading_affine_peel(density, &plan.model, &dim_sizes, &data_vars, &bijector_map)
     };
 
     let mut fg = FactorGraph::new();
@@ -168,6 +183,7 @@ pub(crate) fn build_native_model_graph(
         vars: data_vars,
         plate_indices: BTreeMap::new(),
         unit_u_tensors: BTreeMap::new(),
+        thin_qr_cache: BTreeMap::new(),
         non_normal_slots: BTreeSet::new(),
         has_log_sum_exp: false,
         fg: &mut fg,
@@ -238,7 +254,10 @@ pub(crate) fn build_native_model_graph(
     };
 
     // Lower deterministic variables in topological order (binding `peeled_var_id` to
-    // `[Slot(0), ..., Slot(dim - 1)]` directly when peeled).
+    // `[Slot(0), ..., Slot(dim - 1)]` directly when peeled and skipping dead
+    // reconstruction-only deterministics such as `z = thin_qr.r_ast_inv(A) @ theta`).
+    let live_dets =
+        peeled_var_id.map(|_| collect_live_det_vars(density, &plan.model, &BTreeSet::new()));
     let det_order = topo_sort_deterministic_vars(density).ok()?;
     for idx in det_order {
         let dv = &density.deterministic_vars[idx];
@@ -249,6 +268,11 @@ pub(crate) fn build_native_model_graph(
                 .collect();
             ctx.vars
                 .insert(dv.id, FgTensor::from_vec(dv.ty.dims.clone(), shape, slots));
+            continue;
+        }
+        if let Some(ref live) = live_dets
+            && !live.contains(&dv.id)
+        {
             continue;
         }
         let init = dv.init?;
@@ -307,6 +331,7 @@ pub(crate) fn build_native_model_graph(
 /// Detect Pass 0 leading affine reparameterization `u = A @ z + b` on `density`.
 fn detect_leading_affine_peel(
     density: &Density<numenomics_model::Constrained>,
+    model: &Model,
     dim_sizes: &BTreeMap<DimId, usize>,
     data_vars: &BTreeMap<VarId, FgTensor>,
     bijector_map: &BTreeMap<VarId, &BijectorKind>,
@@ -341,8 +366,8 @@ fn detect_leading_affine_peel(
         else {
             continue;
         };
-        // Verify nothing else in `density` reads `z_var.id` directly.
-        if other_code_reads_var(density, z_var.id, dv.id) {
+        // Verify nothing live in `density` reads `z_var.id` directly.
+        if other_code_reads_var(density, model, z_var.id, dv.id) {
             continue;
         }
         if let Some(peel) = AffinePeel::new(matrix_a, shift_b, d, &dv.name) {
@@ -524,15 +549,46 @@ fn eval_const_tensor(
             }
             Some((shape, vals))
         }
+        ExprKind::Call { kernel, args }
+            if args.len() == 1
+                && (kernel.0 == THIN_QR_Q_AST_KERNEL
+                    || kernel.0 == THIN_QR_R_AST_INV_KERNEL
+                    || kernel.0 == THIN_QR_LOG_ABS_DET_INV_KERNEL) =>
+        {
+            let (shape, raw) = eval_const_tensor(density, args[0], dim_sizes, data_vars)?;
+            if shape.len() != 2 {
+                return None;
+            }
+            let (n, p) = (shape[0], shape[1]);
+            let report = stan_scaled_thin_qr(
+                &raw,
+                n,
+                p,
+                ThinQrConfig {
+                    force: true,
+                    ..ThinQrConfig::default()
+                },
+            )
+            .ok()?;
+            if kernel.0 == THIN_QR_Q_AST_KERNEL {
+                Some((vec![n, p], report.q_ast))
+            } else if kernel.0 == THIN_QR_R_AST_INV_KERNEL {
+                Some((vec![p, p], report.r_ast_inv))
+            } else {
+                Some((Vec::new(), vec![report.log_abs_det_inv]))
+            }
+        }
         _ => None,
     }
 }
 
 fn other_code_reads_var(
     density: &Density<numenomics_model::Constrained>,
+    model: &Model,
     z_var: VarId,
     allowed_det: VarId,
 ) -> bool {
+    let live_dets = collect_live_det_vars(density, model, &BTreeSet::new());
     for sv in &density.state_vars {
         for b in sv.ty.support.bound_exprs() {
             if expr_references_var(density, b, z_var) {
@@ -541,7 +597,7 @@ fn other_code_reads_var(
         }
     }
     for dv in &density.deterministic_vars {
-        if dv.id == allowed_det {
+        if dv.id == allowed_det || !live_dets.contains(&dv.id) {
             continue;
         }
         if let Some(init) = dv.init
@@ -683,6 +739,7 @@ struct FgLowerCtx<'a> {
     vars: BTreeMap<VarId, FgTensor>,
     plate_indices: BTreeMap<DimId, usize>,
     unit_u_tensors: BTreeMap<VarId, FgTensor>,
+    thin_qr_cache: BTreeMap<ExprId, (Vec<DimId>, Vec<usize>, ThinQrDesignReport)>,
     non_normal_slots: BTreeSet<usize>,
     has_log_sum_exp: bool,
     fg: &'a mut FactorGraph,
@@ -1209,6 +1266,43 @@ impl FgLowerCtx<'_> {
         }
     }
 
+    fn get_or_compute_thin_qr(
+        &mut self,
+        x_expr: ExprId,
+        kernel: &str,
+    ) -> Result<&(Vec<DimId>, Vec<usize>, ThinQrDesignReport), String> {
+        if !self.thin_qr_cache.contains_key(&x_expr) {
+            let mat = self.lower_expr(x_expr)?;
+            if mat.dims.len() != 2 {
+                return Err(format!(
+                    "`{kernel}` requires a 2D matrix, got shape {:?}",
+                    mat.shape
+                ));
+            }
+            let raw: Vec<f64> = mat
+                .data
+                .iter()
+                .map(|v| {
+                    v.as_const()
+                        .ok_or_else(|| format!("`{kernel}` requires a Static or Data stage matrix"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let report = stan_scaled_thin_qr(
+                &raw,
+                mat.shape[0],
+                mat.shape[1],
+                ThinQrConfig {
+                    force: true,
+                    ..ThinQrConfig::default()
+                },
+            )
+            .map_err(|reason| format!("`{kernel}`: {reason}"))?;
+            self.thin_qr_cache
+                .insert(x_expr, (mat.dims, mat.shape, report));
+        }
+        Ok(&self.thin_qr_cache[&x_expr])
+    }
+
     fn lower_gather(
         &mut self,
         source: ExprId,
@@ -1216,6 +1310,45 @@ impl FgLowerCtx<'_> {
         axis: usize,
         index: ExprId,
     ) -> Result<FgTensor, String> {
+        // Fast path for row-dot Thin-QR (`Q_ast[i]` inside `plate i in N`): compute and cache
+        // `stan_scaled_thin_qr` once per design matrix and slice only row `i`.
+        if axis == 0
+            && let Some(ExprKind::Call { kernel, args }) =
+                self.density.exprs.get(source).map(|n| &n.kind)
+            && kernel.0 == THIN_QR_Q_AST_KERNEL
+            && args.len() == 1
+        {
+            let x_expr = args[0];
+            let idx_t = self.lower_expr(index)?;
+            if idx_t.dims.is_empty()
+                && let Some(raw_idx) = idx_t.data[0].as_const()
+            {
+                let (dims, shape, report) =
+                    self.get_or_compute_thin_qr(x_expr, THIN_QR_Q_AST_KERNEL)?;
+                if dims.len() == 2 && dims[0] == dim {
+                    let n = shape[0];
+                    let p = shape[1];
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    if !raw_idx.is_finite()
+                        || raw_idx < 0.0
+                        || raw_idx.fract() != 0.0
+                        || (raw_idx as usize) >= n
+                    {
+                        return Err(format!(
+                            "gather index {raw_idx} out of bounds for `{THIN_QR_Q_AST_KERNEL}` dim size {n}"
+                        ));
+                    }
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let row = raw_idx as usize;
+                    let row_slice: Vec<FgVal> = report.q_ast[row * p..(row + 1) * p]
+                        .iter()
+                        .copied()
+                        .map(|c| FgVal::Pure(Expr::c(c)))
+                        .collect();
+                    return Ok(FgTensor::from_vec(vec![dims[1]], vec![p], row_slice));
+                }
+            }
+        }
         let src_ref = expr_ref_var(self.density, source);
         let idx_ref = expr_ref_var(self.density, index);
         match (src_ref, idx_ref) {
@@ -1969,6 +2102,168 @@ impl FgLowerCtx<'_> {
             }
             return Ok(FgTensor::from_vec(base.dims, base.shape, out));
         }
+        if kernel == THIN_QR_Q_AST_KERNEL
+            || kernel == THIN_QR_R_AST_INV_KERNEL
+            || kernel == THIN_QR_LOG_ABS_DET_INV_KERNEL
+        {
+            if args.len() != 1 {
+                return Err(format!(
+                    "`{kernel}` expects 1 matrix argument, got {}",
+                    args.len()
+                ));
+            }
+            let (dims, shape, report) = self.get_or_compute_thin_qr(args[0], kernel)?;
+            if kernel == THIN_QR_Q_AST_KERNEL {
+                return Ok(FgTensor::from_vec(
+                    dims.clone(),
+                    shape.clone(),
+                    report
+                        .q_ast
+                        .iter()
+                        .copied()
+                        .map(|c| FgVal::Pure(Expr::c(c)))
+                        .collect(),
+                ));
+            }
+            if kernel == THIN_QR_LOG_ABS_DET_INV_KERNEL {
+                return Ok(FgTensor::scalar(FgVal::Pure(Expr::c(
+                    report.log_abs_det_inv,
+                ))));
+            }
+            let k_dim = dims[1];
+            let p = shape[1];
+            return Ok(FgTensor::from_vec(
+                vec![k_dim, k_dim],
+                vec![p, p],
+                report
+                    .r_ast_inv
+                    .iter()
+                    .copied()
+                    .map(|c| FgVal::Pure(Expr::c(c)))
+                    .collect(),
+            ));
+        }
+        if kernel == PARTIAL_CENTER_FWD_KERNEL {
+            if args.len() < 4 {
+                return Err(format!(
+                    "`{PARTIAL_CENTER_FWD_KERNEL}` expects >= 4 args, got {}",
+                    args.len()
+                ));
+            }
+            let loc_t = self.lower_expr(args[0])?;
+            let scale_t = self.lower_expr(args[1])?;
+            let z_t = self.lower_expr(args[2])?;
+            let mut alphas = Vec::with_capacity(args.len() - 3);
+            for &a in &args[3..] {
+                let a_val =
+                    self.lower_expr(a)?.as_scalar()?.as_const().ok_or_else(|| {
+                        format!("`{PARTIAL_CENTER_FWD_KERNEL}` alpha must be const")
+                    })?;
+                alphas.push(a_val);
+            }
+            let g_len = z_t.data.len();
+            if alphas.len() != 1 && alphas.len() != g_len {
+                return Err(format!(
+                    "`{PARTIAL_CENTER_FWD_KERNEL}` alpha len {} != 1 or {g_len}",
+                    alphas.len()
+                ));
+            }
+            let mut out = Vec::with_capacity(g_len);
+            for g in 0..g_len {
+                let mu_g = fg_bcast_elem(&loc_t, g)?;
+                let s_g = fg_bcast_elem(&scale_t, g)?;
+                let z_g = &z_t.data[g];
+                let alpha_g = if alphas.len() == 1 {
+                    alphas[0]
+                } else {
+                    alphas[g]
+                };
+                let val =
+                    if let (FgVal::Pure(me), FgVal::Pure(se), FgVal::Pure(ze)) = (mu_g, s_g, z_g) {
+                        #[allow(clippy::float_cmp)]
+                        let scaled_z = if alpha_g == 0.0 {
+                            ze.clone()
+                        } else if alpha_g == 1.0 {
+                            se.clone() * ze.clone()
+                        } else {
+                            (Expr::c(alpha_g) * se.clone().ln()).exp() * ze.clone()
+                        };
+                        FgVal::Pure(me.clone() + scaled_z)
+                    } else {
+                        let mut deps = BTreeSet::new();
+                        mu_g.collect_slots(&mut deps);
+                        s_g.collect_slots(&mut deps);
+                        z_g.collect_slots(&mut deps);
+                        FgVal::Opaque(deps)
+                    };
+                out.push(val);
+            }
+            return Ok(FgTensor::from_vec(z_t.dims, z_t.shape, out));
+        }
+        if kernel == PARTIAL_CENTER_PRIOR_KERNEL {
+            if args.len() < 3 {
+                return Err(format!(
+                    "`{PARTIAL_CENTER_PRIOR_KERNEL}` expects >= 3 args, got {}",
+                    args.len()
+                ));
+            }
+            let z_t = self.lower_expr(args[0])?;
+            let scale_t = self.lower_expr(args[1])?;
+            let mut alphas = Vec::with_capacity(args.len() - 2);
+            for &a in &args[2..] {
+                let a_val = self.lower_expr(a)?.as_scalar()?.as_const().ok_or_else(|| {
+                    format!("`{PARTIAL_CENTER_PRIOR_KERNEL}` alpha must be const")
+                })?;
+                alphas.push(a_val);
+            }
+            let g_len = z_t.data.len();
+            if alphas.len() != 1 && alphas.len() != g_len {
+                return Err(format!(
+                    "`{PARTIAL_CENTER_PRIOR_KERNEL}` alpha len {} != 1 or {g_len}",
+                    alphas.len()
+                ));
+            }
+            let mut sum_pure: Option<Expr> = Some(Expr::c(0.0));
+            let mut opaque_deps = BTreeSet::new();
+            for g in 0..g_len {
+                let s_g = fg_bcast_elem(&scale_t, g)?;
+                let z_g = &z_t.data[g];
+                let alpha_g = if alphas.len() == 1 {
+                    alphas[0]
+                } else {
+                    alphas[g]
+                };
+                let one_m_a = 1.0 - alpha_g;
+                if let (Some(acc), FgVal::Pure(ze), FgVal::Pure(se)) = (sum_pure.as_mut(), z_g, s_g)
+                {
+                    let z2 = ze.clone().square();
+                    #[allow(clippy::float_cmp)]
+                    let term = if one_m_a == 0.0 {
+                        Expr::c(-numenomics_core::special::HALF_LN_2PI) - Expr::c(0.5) * z2
+                    } else if one_m_a == 1.0 {
+                        Expr::c(-numenomics_core::special::HALF_LN_2PI)
+                            - se.clone().ln()
+                            - Expr::c(0.5) * z2 / se.clone().square()
+                    } else {
+                        let ln_s = se.clone().ln();
+                        let inv_var = (Expr::c(-2.0 * one_m_a) * ln_s.clone()).exp();
+                        Expr::c(-numenomics_core::special::HALF_LN_2PI)
+                            - Expr::c(one_m_a) * ln_s
+                            - Expr::c(0.5) * z2 * inv_var
+                    };
+                    *acc = if g == 0 { term } else { acc.clone() + term };
+                } else {
+                    if let Some(prev) = sum_pure.take() {
+                        collect_expr_slots(&prev, &mut opaque_deps);
+                    }
+                    z_g.collect_slots(&mut opaque_deps);
+                    s_g.collect_slots(&mut opaque_deps);
+                }
+            }
+            return Ok(FgTensor::scalar(
+                sum_pure.map_or(FgVal::Opaque(opaque_deps), FgVal::Pure),
+            ));
+        }
         if kernel == QR_THIN_Q_KERNEL || kernel == QR_THIN_R_KERNEL {
             if args.len() != 1 {
                 return Err(format!(
@@ -2444,6 +2739,7 @@ impl FgLowerCtx<'_> {
     /// Recursively splits additive `Potential` expressions so every `normal_lpdf(x, mu, sig)`
     /// term (including those inside static `select(is_obs[i] == 1, normal_lpdf(...), 0.0)`)
     /// becomes a native [`IrFactorKind::Normal`] factor in `FactorGraph`.
+    #[allow(clippy::too_many_lines)]
     fn lower_potential_expr(&mut self, expr: ExprId) -> Result<(), String> {
         let Some(node) = self.density.exprs.get(expr) else {
             return Err(format!("missing ExprId {expr:?}"));
@@ -2471,6 +2767,60 @@ impl FgLowerCtx<'_> {
                 if self.try_lower_dynamic_select_potential(args[0], args[1], args[2])? {
                     return Ok(());
                 }
+            }
+            ExprKind::Call { kernel, args }
+                if kernel.0 == PARTIAL_CENTER_PRIOR_KERNEL && args.len() >= 3 =>
+            {
+                let z_t = self.lower_expr(args[0])?;
+                let scale_t = self.lower_expr(args[1])?;
+                let mut alphas = Vec::with_capacity(args.len() - 2);
+                for &a in &args[2..] {
+                    let a_val = self.lower_expr(a)?.as_scalar()?.as_const().ok_or_else(|| {
+                        format!("`{PARTIAL_CENTER_PRIOR_KERNEL}` alpha must be const")
+                    })?;
+                    alphas.push(a_val);
+                }
+                let g_len = z_t.data.len();
+                if alphas.len() != 1 && alphas.len() != g_len {
+                    return Err(format!(
+                        "`{PARTIAL_CENTER_PRIOR_KERNEL}` alpha len {} != 1 or {g_len}",
+                        alphas.len()
+                    ));
+                }
+                for g in 0..g_len {
+                    let s_g = fg_bcast_elem(&scale_t, g)?;
+                    let z_g = &z_t.data[g];
+                    let alpha_g = if alphas.len() == 1 {
+                        alphas[0]
+                    } else {
+                        alphas[g]
+                    };
+                    let one_m_a = 1.0 - alpha_g;
+                    if let (FgVal::Pure(ze), FgVal::Pure(se)) = (z_g, s_g) {
+                        #[allow(clippy::float_cmp)]
+                        let sd = if one_m_a == 0.0 {
+                            Expr::c(1.0)
+                        } else if one_m_a == 1.0 {
+                            se.clone()
+                        } else {
+                            (Expr::c(one_m_a) * se.clone().ln()).exp()
+                        };
+                        let label = self.next_label("partial_center_prior");
+                        self.fg
+                            .add_factor(
+                                label,
+                                IrFactorKind::Normal,
+                                &[ze.clone(), Expr::c(0.0), sd],
+                            )
+                            .map_err(|e| format!("add partial_center Normal factor: {e}"))?;
+                    } else {
+                        let mut deps = BTreeSet::new();
+                        z_g.collect_slots(&mut deps);
+                        s_g.collect_slots(&mut deps);
+                        self.emit_opaque_deps(PARTIAL_CENTER_PRIOR_KERNEL, &deps)?;
+                    }
+                }
+                return Ok(());
             }
             ExprKind::Call { kernel, args }
                 if matches!(
@@ -7417,6 +7767,7 @@ mod tests {
             vars,
             plate_indices: BTreeMap::from([(d_obs, 2)]),
             unit_u_tensors: BTreeMap::new(),
+            thin_qr_cache: BTreeMap::new(),
             non_normal_slots: BTreeSet::new(),
             has_log_sum_exp: false,
             fg: &mut fg,
@@ -7852,5 +8203,220 @@ model sparse_crossed[N, G1, G2](g1: index[G1][N], g2: index[G2][N], y: real[N]) 
             .map(|i| 0.05 * ((i as f64) * 0.19).cos())
             .collect();
         assert_mg_parity(&post5, &mg5, &[q5]);
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn partial_centering_lowers_to_l2_model_graph_with_exact_parity() {
+        use numenomics_model::Posterior;
+
+        // Non-Gaussian hierarchical GLMM: Pass 4 Gaussian collapse does not apply, so Pass 5
+        // continuous partial centering fires with per-group alphas across heterogeneous counts.
+        let src = r"
+model hier_glmm_pc[G, N](g: index[G][N], y: int[N]) {
+    mu ~ normal(0.0, 2.0)
+    tau: positive ~ half_normal(1.5)
+    plate j in G {
+        alpha[j] ~ normal(mu, tau)
+    }
+    plate i in N {
+        observe y[i] ~ bernoulli_logit(alpha[g[i]])
+    }
+}
+";
+        let mut g_idx = Vec::new();
+        let mut y_vals = Vec::new();
+        let counts = [1_usize, 2, 5, 12, 20];
+        for (grp, &cnt) in counts.iter().enumerate() {
+            for k in 0..cnt {
+                g_idx.push(grp);
+                y_vals.push(i64::from((grp + k) % 2 == 0));
+            }
+        }
+        let data = BoundData::new()
+            .with_dim("G", counts.len())
+            .with_dim("N", g_idx.len())
+            .with_indices("g", &g_idx)
+            .with_ints("y", y_vals);
+        let reg = numenomics_syntax::ModuleRegistry::new();
+        let model = numenomics_syntax::compile_source(src, &reg, None).expect("compile .num");
+        let plan =
+            crate::compile_plan_for_data(&model, crate::CompileOptions::default(), Some(&data))
+                .expect("compile_plan_for_data");
+        assert!(
+            !plan.partial_centerings.is_empty(),
+            "expected partial_center to fire on heterogeneous hierarchical GLMM"
+        );
+        let post = crate::ReducedPosterior::bind(plan, &data).expect("bind posterior");
+        let mg = post
+            .build_model_graph(&data, "num")
+            .expect("partial_center plan must build ModelGraph");
+        assert_eq!(mg.dim, post.layout().total_dim);
+        let q1: Vec<f64> = (0..mg.dim)
+            .map(|i| 0.15 * ((i as f64) + 1.0).sin())
+            .collect();
+        let q2: Vec<f64> = (0..mg.dim)
+            .map(|i| -0.25 + 0.1 * ((i as f64) * 0.7).cos())
+            .collect();
+        assert_mg_parity(&post, &mg, &[q1, q2]);
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn thin_qr_regression_lowers_to_l2_model_graph_with_exact_parity() {
+        use numenomics_model::Posterior;
+
+        let src = r"
+model collinear_lm[N, P](X: real[N, P], y: real[N]) {
+    alpha ~ normal(0.0, 5.0)
+    beta: real[P] ~ normal(0.0, 3.0)
+    sigma: positive ~ half_normal(2.0)
+    mu = alpha + X @ beta
+    plate i in N {
+        observe y[i] ~ normal(mu[i], sigma)
+    }
+}
+";
+        let n_obs = 16_usize;
+        let n_pred = 3_usize;
+        let mut x_vals = Vec::with_capacity(n_obs * n_pred);
+        let mut y_vals = Vec::with_capacity(n_obs);
+        for row in 0..n_obs {
+            let t_row = (row as f64 - 7.5) / 5.0;
+            let x0 = t_row;
+            let x1 = 0.95 * t_row + 0.08 * ((row as f64) * 0.9).sin();
+            let x2 = -0.85 * t_row + 0.12 * ((row as f64) * 1.3).cos();
+            x_vals.extend_from_slice(&[x0, x1, x2]);
+            y_vals.push(0.5 + 1.2 * x0 - 0.4 * x1 + 0.2 * x2 + 0.1 * ((row as f64) * 0.5).sin());
+        }
+        let data = BoundData::new()
+            .with_dim("N", n_obs)
+            .with_dim("P", n_pred)
+            .with_reals("X", x_vals)
+            .with_reals("y", y_vals);
+        let reg = numenomics_syntax::ModuleRegistry::new();
+        let model = numenomics_syntax::compile_source(src, &reg, None).expect("compile .num");
+        let plan =
+            crate::compile_plan_for_data(&model, crate::CompileOptions::default(), Some(&data))
+                .expect("compile_plan_for_data");
+        assert!(
+            !plan.thin_qr_rewrites.is_empty(),
+            "expected thin_qr to fire on collinear design matrix"
+        );
+        let post = crate::ReducedPosterior::bind(plan, &data).expect("bind posterior");
+        let mg = post
+            .build_model_graph(&data, "num")
+            .expect("thin_qr plan must build ModelGraph");
+        assert_eq!(mg.dim, post.layout().total_dim);
+        let q1: Vec<f64> = (0..mg.dim)
+            .map(|i| 0.2 * ((i as f64) * 0.8 + 0.3).sin())
+            .collect();
+        let q2: Vec<f64> = (0..mg.dim)
+            .map(|i| -0.15 + 0.12 * ((i as f64) * 1.1).cos())
+            .collect();
+        assert_mg_parity(&post, &mg, &[q1, q2]);
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn thin_qr_with_leading_affine_peel_lowers_and_matches_peeled_density_parity() {
+        use numenomics_model::Posterior;
+
+        let src = r"
+model salted_peel_qr[seq D = 5](A: real[D, D], b: real[D], log_abs_det_A: real) {
+    z: real[D] ~ flat()
+    u = A @ z + b
+    mu = u[0]
+    log_tau = u[1]
+    tau = exp(log_tau)
+    potential(z) += normal_lpdf(mu, 0.0, 2.0)
+        + normal_lpdf(tau, 0.0, 1.0) + log(2.0) + log_tau
+        + normal_lpdf(u[2], mu, tau)
+        + normal_lpdf(u[3], mu, tau)
+        + normal_lpdf(u[4], mu, tau)
+        + log_abs_det_A
+}
+";
+        let dim = 5_usize;
+        let mut flat_a = vec![0.0_f64; dim * dim];
+        for row in 0..dim {
+            flat_a[row * dim + row] = 1.2 + 0.05 * (row % 5) as f64;
+            if row + 1 < dim {
+                flat_a[(row + 1) * dim + row] = 0.15 * if row % 2 == 0 { 1.0 } else { -1.0 };
+                flat_a[row * dim + (row + 1)] = 0.07;
+            }
+        }
+        let shift: Vec<f64> = (0..dim).map(|i| -0.25 + 0.1 * (i % 4) as f64).collect();
+        let orig_peel =
+            AffinePeel::new(flat_a.clone(), shift.clone(), dim, "u").expect("invertible A");
+        let data = BoundData::new()
+            .with_reals("A", flat_a)
+            .with_reals("b", shift)
+            .with_reals("log_abs_det_A", vec![orig_peel.log_abs_det_a]);
+        let reg = numenomics_syntax::ModuleRegistry::new();
+        let model = numenomics_syntax::compile_source(src, &reg, None).expect("compile .num");
+        let plan =
+            crate::compile_plan_for_data(&model, crate::CompileOptions::default(), Some(&data))
+                .expect("compile_plan_for_data");
+        assert!(
+            !plan.thin_qr_rewrites.is_empty(),
+            "expected thin_qr on 5x5 salted matrix"
+        );
+        let post = crate::ReducedPosterior::bind(plan, &data).expect("bind posterior");
+        let mg = post
+            .build_model_graph(&data, "num")
+            .expect("thin_qr + affine peel must still build ModelGraph");
+        let peel = mg
+            .affine_peel
+            .as_ref()
+            .expect("expected Pass 0 affine peel after Thin-QR");
+        assert_eq!(
+            mg.funnel_edges.len(),
+            3,
+            "expected 3 funnel edges in u-space"
+        );
+
+        let peeled_cd = mg
+            .compile_peeled_density()
+            .expect("peeled density present")
+            .expect("compile_peeled_density");
+        let mut sc = numenomics_ir::DensityScratch::default();
+        let mut eval = post.evaluator();
+        let theta = vec![0.1, -0.2, 0.3, -0.15, 0.25];
+        let mut g_post = vec![0.0; dim];
+        let numenomics_model::Outcome::Finite(lp_post) = eval.value_grad(&theta, &mut g_post)
+        else {
+            panic!("posterior eval failed");
+        };
+        let mut u_vec = vec![0.0; dim];
+        for row in 0..dim {
+            let mut acc = peel.shift_b[row];
+            for col in 0..dim {
+                acc += peel.matrix_a[row * dim + col] * theta[col];
+            }
+            u_vec[row] = acc;
+        }
+        let mut g_u = vec![0.0; dim];
+        let lp_u = peeled_cd.log_density_grad(&u_vec, &mut g_u, &mut sc);
+        assert!(
+            (lp_u - lp_post).abs() < 1e-11 * (1.0 + lp_post.abs()),
+            "peeled logp mismatch: lp_u={lp_u}, lp_post={lp_post}"
+        );
+        let mut g_theta_from_peel = vec![0.0; dim];
+        for col in 0..dim {
+            let mut acc = 0.0;
+            for row in 0..dim {
+                acc += peel.matrix_a[row * dim + col] * g_u[row];
+            }
+            g_theta_from_peel[col] = acc;
+        }
+        for col in 0..dim {
+            assert!(
+                (g_theta_from_peel[col] - g_post[col]).abs() < 1e-11 * (1.0 + g_post[col].abs()),
+                "peeled grad[{col}] mismatch: peel={} post={}",
+                g_theta_from_peel[col],
+                g_post[col]
+            );
+        }
     }
 }

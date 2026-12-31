@@ -5079,6 +5079,30 @@ impl SparsePrecision {
 }
 
 #[allow(clippy::too_many_lines)]
+fn record_spd_expr_clause(
+    coeffs: &[(usize, Expr)],
+    solo_diag_spd: &mut [bool],
+    spd_clauses: &mut Vec<Vec<usize>>,
+) {
+    let mut active = Vec::with_capacity(coeffs.len());
+    for (k, c) in coeffs {
+        if c.as_const() == Some(0.0) {
+            continue;
+        }
+        if !prove_strictly_positive(c) && !prove_strictly_negative(c) {
+            return;
+        }
+        active.push(*k);
+    }
+    active.sort_unstable();
+    active.dedup();
+    if active.len() == 1 {
+        solo_diag_spd[active[0]] = true;
+    } else if active.len() >= 2 {
+        spd_clauses.push(active);
+    }
+}
+
 fn certify_schur_block(
     graph: &FactorGraph,
     elim_coords: &[usize],
@@ -5154,7 +5178,7 @@ fn certify_schur_block(
     let mut non_diag_terms_psd = true;
     let mut has_positive_quad_diag = vec![false; elim_dim];
     let mut solo_diag_spd = vec![false; elim_dim];
-    let mut spd_edges: Vec<Vec<usize>> = vec![Vec::new(); elim_dim];
+    let mut spd_clauses: Vec<Vec<usize>> = Vec::new();
     let mut prec_acc = compute_diag_prec.then(SparsePrecision::new);
 
     // Dense bitmatrix for `elim_dim <= 512`, flat off-diagonal list otherwise.
@@ -5246,21 +5270,7 @@ fn certify_schur_block(
                     }
                 }
                 if all_coeffs_ok {
-                    if coeffs.len() == 1 {
-                        let (k, ref ce_s) = coeffs[0];
-                        if prove_strictly_positive(ce_s) || prove_strictly_negative(ce_s) {
-                            solo_diag_spd[k] = true;
-                        }
-                    } else if coeffs.len() == 2 {
-                        let (k0, ref c0) = coeffs[0];
-                        let (k1, ref c1) = coeffs[1];
-                        if (prove_strictly_positive(c0) || prove_strictly_negative(c0))
-                            && (prove_strictly_positive(c1) || prove_strictly_negative(c1))
-                        {
-                            spd_edges[k0].push(k1);
-                            spd_edges[k1].push(k0);
-                        }
-                    }
+                    record_spd_expr_clause(&coeffs, &mut solo_diag_spd, &mut spd_clauses);
                     if let Some(acc) = prec_acc.as_mut()
                         && !acc.add_rank1(&coeffs, &Expr::c(1.0))
                     {
@@ -5326,22 +5336,8 @@ fn certify_schur_block(
                     }
                 }
                 if all_coeffs_ok && let Some(se_s) = sig {
-                    let sig_pos = prove_strictly_positive(&se_s);
-                    if coeffs.len() == 1 {
-                        let (k, ref ce) = coeffs[0];
-                        if sig_pos && (prove_strictly_positive(ce) || prove_strictly_negative(ce)) {
-                            solo_diag_spd[k] = true;
-                        }
-                    } else if coeffs.len() == 2 {
-                        let (k0, ref c0) = coeffs[0];
-                        let (k1, ref c1) = coeffs[1];
-                        if sig_pos
-                            && (prove_strictly_positive(c0) || prove_strictly_negative(c0))
-                            && (prove_strictly_positive(c1) || prove_strictly_negative(c1))
-                        {
-                            spd_edges[k0].push(k1);
-                            spd_edges[k1].push(k0);
-                        }
+                    if prove_strictly_positive(&se_s) {
+                        record_spd_expr_clause(&coeffs, &mut solo_diag_spd, &mut spd_clauses);
                     }
                     if let Some(acc) = prec_acc.as_mut() {
                         let inv_sig2 = simplify_expr(&(Expr::c(1.0) / se_s.square()));
@@ -5618,20 +5614,18 @@ fn certify_schur_block(
                                 }
                             }
                             if all_coeffs_ok && let Some(we) = w_in_core {
-                                if active_jts.len() == 1 {
-                                    let (k, jt) = active_jts[0];
-                                    if sq.weight_strictly_neg && jt.cnode_strict_sign {
-                                        solo_diag_spd[k] = true;
-                                    }
-                                } else if active_jts.len() == 2 {
-                                    let (k0, jt0) = active_jts[0];
-                                    let (k1, jt1) = active_jts[1];
-                                    if sq.weight_strictly_neg
-                                        && jt0.cnode_strict_sign
-                                        && jt1.cnode_strict_sign
-                                    {
-                                        spd_edges[k0].push(k1);
-                                        spd_edges[k1].push(k0);
+                                if sq.weight_strictly_neg
+                                    && !active_jts.is_empty()
+                                    && active_jts.iter().all(|(_, jt)| jt.cnode_strict_sign)
+                                {
+                                    let mut clause: Vec<usize> =
+                                        active_jts.iter().map(|&(k, _)| k).collect();
+                                    clause.sort_unstable();
+                                    clause.dedup();
+                                    if clause.len() == 1 {
+                                        solo_diag_spd[clause[0]] = true;
+                                    } else if clause.len() >= 2 {
+                                        spd_clauses.push(clause);
                                     }
                                 }
                                 if let Some(acc) = prec_acc.as_mut() {
@@ -5667,24 +5661,12 @@ fn certify_schur_block(
                             }
                         }
                         if all_coeffs_ok && let Some(we) = w_in_core {
-                            if coeffs.len() == 1 {
-                                let (k, ref ce_s) = coeffs[0];
-                                if sq.weight_strictly_neg
-                                    && (prove_strictly_positive(ce_s)
-                                        || prove_strictly_negative(ce_s))
-                                {
-                                    solo_diag_spd[k] = true;
-                                }
-                            } else if coeffs.len() == 2 {
-                                let (k0, ref c0) = coeffs[0];
-                                let (k1, ref c1) = coeffs[1];
-                                if sq.weight_strictly_neg
-                                    && (prove_strictly_positive(c0) || prove_strictly_negative(c0))
-                                    && (prove_strictly_positive(c1) || prove_strictly_negative(c1))
-                                {
-                                    spd_edges[k0].push(k1);
-                                    spd_edges[k1].push(k0);
-                                }
+                            if sq.weight_strictly_neg {
+                                record_spd_expr_clause(
+                                    &coeffs,
+                                    &mut solo_diag_spd,
+                                    &mut spd_clauses,
+                                );
                             }
                             if let Some(acc) = prec_acc.as_mut() {
                                 let neg_two_we = simplify_expr(&(Expr::c(-2.0) * we));
@@ -5762,20 +5744,32 @@ fn certify_schur_block(
 
     // Separate structural eligibility from established SPD: for diagonal blocks positive
     // quadratic diagonals suffice; for non-diagonal blocks require every off-diagonal term
-    // to be provably PSD and every coordinate to be grounded by a strictly positive solo
-    // diagonal term (directly or via a chain of strictly-positive 2-variable factors).
-    let mut grounded_spd = solo_diag_spd.clone();
-    if !is_diagonal && non_diag_terms_psd {
+    // to be provably PSD and every coordinate to be grounded by triangular unit propagation
+    // from strictly positive solo diagonal terms through strictly-positive-weight affine
+    // clauses with provably nonzero coefficients (generalizing 2-variable edges to full-rank
+    // triangular factors such as Thin-QR `R_ast^{-1} @ theta` priors).
+    let mut grounded_spd = solo_diag_spd;
+    if !is_diagonal && non_diag_terms_psd && !spd_clauses.is_empty() {
+        let mut remaining: Vec<usize> = spd_clauses.iter().map(Vec::len).collect();
+        let mut coord_to_clauses: Vec<Vec<usize>> = vec![Vec::new(); elim_dim];
+        for (ci, clause) in spd_clauses.iter().enumerate() {
+            for &k in clause {
+                coord_to_clauses[k].push(ci);
+            }
+        }
         let mut queue: VecDeque<usize> = grounded_spd
             .iter()
             .enumerate()
             .filter_map(|(i, &ok)| ok.then_some(i))
             .collect();
         while let Some(v) = queue.pop_front() {
-            for &nbr in &spd_edges[v] {
-                if !grounded_spd[nbr] {
-                    grounded_spd[nbr] = true;
-                    queue.push_back(nbr);
+            for &ci in &coord_to_clauses[v] {
+                remaining[ci] = remaining[ci].saturating_sub(1);
+                if remaining[ci] == 1
+                    && let Some(&u) = spd_clauses[ci].iter().find(|&&k| !grounded_spd[k])
+                {
+                    grounded_spd[u] = true;
+                    queue.push_back(u);
                 }
             }
         }
@@ -7461,5 +7455,108 @@ mod tests {
         assert_eq!(scanned_big, 3 + MAX_WOODBURY_P_DIM);
         let mg_big = ModelGraph::from_factor_graph("test", g_big);
         assert_eq!(mg_big.woodbury_blocks.len(), 0);
+    }
+
+    #[test]
+    fn schur_triangular_unit_propagation_certifies_full_rank_and_rejects_underdetermined() {
+        // 1. Upper-triangular 4-variable prior (like Thin-QR `R_ast^{-1} @ theta`):
+        //    row 3 has 1 var, row 2 has 2, row 1 has 3, row 0 has 4 -> provably SPD.
+        let mut g_tri = FactorGraph::new();
+        let theta = g_tri
+            .add_block("theta", VarType::Continuous, &[4], true)
+            .unwrap();
+        let log_sig = g_tri
+            .add_block("log_sig", VarType::Continuous, &[], false)
+            .unwrap();
+        let sig = g_tri.var(log_sig, 0).exp();
+        g_tri
+            .add_factor(
+                "prior_sig",
+                FactorKind::Normal,
+                &[g_tri.var(log_sig, 0), Expr::c(0.0), Expr::c(1.0)],
+            )
+            .unwrap();
+        let r_rows: [&[(usize, f64)]; 4] = [
+            &[(0, 1.1), (1, -0.3), (2, 0.2), (3, -0.15)],
+            &[(1, 0.9), (2, 0.4), (3, -0.25)],
+            &[(2, 1.3), (3, 0.5)],
+            &[(3, 0.8)],
+        ];
+        for (row_idx, terms) in r_rows.iter().enumerate() {
+            let lin = terms
+                .iter()
+                .map(|&(j, c)| Expr::c(c) * g_tri.var(theta, j))
+                .reduce(|a, b| a + b)
+                .unwrap();
+            g_tri
+                .add_factor(
+                    format!("r_prior_{row_idx}"),
+                    FactorKind::Normal,
+                    &[lin, Expr::c(0.0), Expr::c(1.0)],
+                )
+                .unwrap();
+        }
+        g_tri
+            .add_factor(
+                "lik",
+                FactorKind::Normal,
+                &[
+                    Expr::c(0.5),
+                    g_tri.var(theta, 0)
+                        + g_tri.var(theta, 1)
+                        + g_tri.var(theta, 2)
+                        + g_tri.var(theta, 3),
+                    sig,
+                ],
+            )
+            .unwrap();
+        let mg_tri = ModelGraph::from_factor_graph("test", g_tri);
+        assert_eq!(
+            mg_tri.schur_blocks.len(),
+            1,
+            "full-rank triangular prior must certify SPD Schur block"
+        );
+        assert_eq!(mg_tri.schur_blocks[0].elim_coords, vec![0, 1, 2, 3]);
+        assert!(mg_tri.schur_blocks[0].sparse_prec_exprs.is_some());
+
+        // 2. Underdetermined negative control: only 2 factors on 3 variables
+        //    (`x[0] ~ N(0, 1)` and `x[0] + x[1] + x[2] ~ N(0, 1)`) -> rank 2, singular -> reject.
+        let mut g_sing = FactorGraph::new();
+        let x = g_sing
+            .add_block("x", VarType::Continuous, &[3], true)
+            .unwrap();
+        let hyper = g_sing
+            .add_block("hyper", VarType::Continuous, &[], false)
+            .unwrap();
+        g_sing
+            .add_factor(
+                "prior_hyper",
+                FactorKind::Normal,
+                &[g_sing.var(hyper, 0), Expr::c(0.0), Expr::c(1.0)],
+            )
+            .unwrap();
+        g_sing
+            .add_factor(
+                "f0",
+                FactorKind::Normal,
+                &[g_sing.var(x, 0), Expr::c(0.0), Expr::c(1.0)],
+            )
+            .unwrap();
+        g_sing
+            .add_factor(
+                "f_sum",
+                FactorKind::Normal,
+                &[
+                    g_sing.var(x, 0) + g_sing.var(x, 1) + g_sing.var(x, 2),
+                    g_sing.var(hyper, 0),
+                    Expr::c(1.0),
+                ],
+            )
+            .unwrap();
+        let mg_sing = ModelGraph::from_factor_graph("test", g_sing);
+        assert!(
+            mg_sing.schur_blocks.is_empty(),
+            "underdetermined rank-deficient 3-var block must fail closed"
+        );
     }
 }
